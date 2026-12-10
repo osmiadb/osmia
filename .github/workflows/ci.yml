@@ -23,8 +23,9 @@ jobs:
   # skips, because static runs doccheck, defgen, and archcheck (including its
   # tests against architecture.ja.md). When a merge_group entry matches a
   # verified pull_request run and touches no files under .github/, every job
-  # that checks the change skips. workflow_dispatch always runs every job so
-  # caches.yml can warm all caches on main.
+  # that checks the change skips. workflow_dispatch always runs every job
+  # except new-tests, which runs only on pull_request, so caches.yml can warm
+  # the caches of ci.yml on main.
   #
   # changes also finds out whether the run has the job harness. It runs the
   # tests of test/harness with the flag -processes, so that they start
@@ -152,8 +153,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
 
-  # The jobs static, test, conformance, race, and harness check a change.
-  # The job milestone needs them all.
+  # The jobs static, test, conformance, harness, and new-tests check a
+  # change. The job milestone needs them all.
 
   static:
     needs: [changes]
@@ -184,7 +185,7 @@ jobs:
         env:
           GOFLAGS: -tags=osmiatest
       - name: Run static analyzer and tool tests
-        run: go test -count=2 -shuffle=on ./tools/...
+        run: go test -count=1 ./tools/...
       - name: Check that test code writes no wait by hand
         run: go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...
       - name: Check that the test code of the test-only build writes no wait by hand
@@ -285,46 +286,32 @@ jobs:
           args: --build-tags osmiatest ./... ./api/go/... ./sdk/go/...
           skip-cache: true
 
+  # test runs the package tests of the test-only build once, in a fixed
+  # order. The conformance tests have a job of their own. The job runs the
+  # tests of test/harness without the flag -processes: the tests that start a
+  # child process or a server process skip, and the job harness and
+  # explore.yml run them. The tests of the scale of test/harness, whose names
+  # start with TestScale, measure the memory and the disk of a node, which
+  # the load of the runner changes. The job leaves them out by name, and the
+  # part harness-no-race of explore.yml runs them. explore.yml runs the
+  # package tests again and again with the race detector, -cpu 1,4, and a
+  # random order, and the package tests of the release build.
   test:
-    name: test (${{ matrix.build }})
+    name: test (osmiatest)
     needs: [changes]
     if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Each build runs the tests of test/harness once, without the flag
-    # -processes: the tests that start a child process or a server process
-    # skip, and the job harness and explore.yml run them. The tests of the
-    # scale of test/harness, whose names start with TestScale, measure the
-    # memory and the disk of a node, which the load of the runner changes.
-    # The job leaves them out by name, and the part harness-no-race of
-    # explore.yml runs them.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - build: release
-            kind: test-release
-          - build: osmiatest
-            kind: test-osmiatest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go
         with:
-          kind: ${{ matrix.kind }}
-      # Each test binary runs its tests in a random order, and writes the seed
-      # of the order on a line that starts with "-test.shuffle".
-      - name: Run the tests of the build
+          kind: test-osmiatest
+      - name: Run the tests of the test-only build
         run: |
-          case "${{ matrix.build }}" in
-            release)
-              packages=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
-              go test -count=2 -shuffle=on $packages
-              go test -count=1 -shuffle=on ./test/harness ;;
-            osmiatest)
-              packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
-              go test -count=2 -shuffle=on -tags osmiatest $packages
-              go test -count=1 -shuffle=on -tags osmiatest -skip '^TestScale' ./test/harness ;;
-          esac
+          packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
+          go test -count=1 -tags osmiatest $packages
+          go test -count=1 -tags osmiatest -skip '^TestScale' ./test/harness
         env:
           CGO_ENABLED: "0"
           OSMIA_HARNESS_KEEP: ${{ runner.temp }}/harness
@@ -333,7 +320,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: harness-runs-test-${{ matrix.build }}
+          name: harness-runs-test-osmiatest
           path: ${{ runner.temp }}/harness
           if-no-files-found: ignore
       # The file of a crash has its recording. A test of test/recovery checks
@@ -342,7 +329,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: recovery-crashes-test-${{ matrix.build }}
+          name: recovery-crashes-test-osmiatest
           path: ${{ runner.temp }}/recovery
           if-no-files-found: ignore
 
@@ -350,8 +337,10 @@ jobs:
   # build both binaries of osmia themselves, the release binary and the
   # test-only binary, so one build of the tests checks both. They have a job
   # of their own, apart from the other tests of the build, because they are
-  # the longest package. -timeout 20m leaves room inside timeout-minutes: 25
-  # for setup, and makes go test print goroutine stacks on timeout.
+  # the longest package. They run once, in a fixed order, and explore.yml
+  # runs them again and again in a random order. -timeout 20m leaves room
+  # inside timeout-minutes: 25 for setup, and makes go test print goroutine
+  # stacks on timeout.
   conformance:
     name: conformance (osmiatest)
     needs: [changes]
@@ -364,43 +353,9 @@ jobs:
         with:
           kind: test-osmiatest
       - name: Run the conformance tests
-        run: go test -count=1 -shuffle=on -timeout 20m -tags osmiatest ./test/conformance
+        run: go test -count=1 -timeout 20m -tags osmiatest ./test/conformance
         env:
           CGO_ENABLED: "0"
-
-  # race runs the tests of the test-only build with the race detector. It
-  # leaves out the conformance tests: they build osmia without the race
-  # detector, so the race detector would see only the tests. It also leaves
-  # out test/harness, which the job harness and explore.yml run with the race
-  # detector. Each test binary runs its tests in a random order, and writes
-  # "-test.shuffle" with the seed.
-  race:
-    name: race (rest)
-    needs: [changes]
-    if: ${{ needs.changes.outputs.already_verified != 'true' && needs.changes.outputs.docs_only != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/go
-        with:
-          kind: race-rest
-      # -timeout 25m leaves room inside timeout-minutes: 30 for setup and
-      # artifact upload. It also makes go test print goroutine stacks on
-      # timeout.
-      - name: Run the tests with the race detector
-        run: |
-          packages=$(go list -tags osmiatest ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
-          go test -race -count=1 -shuffle=on -timeout 25m -tags osmiatest $packages
-        env:
-          OSMIA_RECOVERY_KEEP: ${{ runner.temp }}/recovery
-      - name: Keep the crashes that the recovery tests could not recover from
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: recovery-crashes-race-rest
-          path: ${{ runner.temp }}/recovery
-          if-no-files-found: ignore
 
   # harness runs the tests of test/harness that start processes, with the
   # flag -processes, in three runners. Each runner repeats its tests with
@@ -460,44 +415,203 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # new-tests repeats the Test functions that a pull request adds, so that a
+  # test that fails only in some runs fails the change that adds it, and not
+  # a later change in the merge queue. tools/newtests lists the top-level
+  # Test functions that the merge commit has and its base does not, in each
+  # package, in both builds. A test that the change renames or moves counts
+  # as added. The job builds the tests of each package of the list once,
+  # with the race detector, and runs only the added tests of the package
+  # through tools/stress, with -cpu 1,4 and in a random order. stress starts
+  # a pass while the next pass fits in the budget of the package: 4 minutes,
+  # or what is left of the 10 minutes of the job when that is less. The
+  # first pass of each package always runs. So the job runs no other test,
+  # and each of its failures is a failure of an added test. With no added
+  # test, the job ends after the list. The merge queue does not run it.
+  #
+  # A run of the job again does not pass after a test failed. The step
+  # "Failed <base> <tree>" records the failure, and the job reads the steps
+  # of the earlier attempts of the run, and fails when one has it.
+  new-tests:
+    needs: [changes]
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    # A limit for a broken tool, not tied to the amount of work.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # To read the steps of the earlier attempts of the run.
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      # The base is the first parent of the merge commit that the pull
+      # request runs on, or the base of the pull request when the commit is
+      # not a merge.
+      - id: base
+        name: Find the base, and check that no earlier attempt of the run failed
+        run: |
+          set -euo pipefail
+          . "$GITHUB_WORKSPACE/tools/ghretry/ghretry.sh"
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            base=$(git rev-parse HEAD^1)
+          else
+            git fetch --no-tags --depth=1 origin "$PR_BASE"
+            base=$PR_BASE
+          fi
+          tree=$(git rev-parse 'HEAD^{tree}')
+          marker="Failed $base $tree"
+          for ((attempt = 1; attempt < GITHUB_RUN_ATTEMPT; attempt++)); do
+            steps=$(gh_retry api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$attempt/jobs" --jq '.jobs[] | select(.name == "new-tests") | .steps[] | select(.conclusion == "success") | .name')
+            if grep -Fxq "$marker" <<< "$steps"; then
+              echo "::error::an added test failed in the attempt $attempt of this run, and a run again does not pass: push a change that fixes the test"
+              exit 1
+            fi
+          done
+          {
+            echo "base=$base"
+            echo "tree=$tree"
+          } | tee -a "$GITHUB_OUTPUT"
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+      # The list needs Go and no cache. The cache of the tests comes after
+      # it, when the change adds a test.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - id: list
+        name: List the added Test functions
+        run: |
+          set -euo pipefail
+          before="$RUNNER_TEMP/base"
+          mkdir "$before"
+          git archive "$BASE" -- ':(glob)**/*_test.go' | tar -x -C "$before"
+          go run ./tools/newtests "$before" > "$RUNNER_TEMP/new-tests.tsv"
+          count=$(wc -l < "$RUNNER_TEMP/new-tests.tsv")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [ "$count" -eq 0 ]; then
+            echo "the change adds no Test function" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "| Package | Added tests |"
+            echo "| --- | --- |"
+            awk -F '\t' '{ gsub(/\|/, ", ", $2); printf "| `%s` | %s |\n", $1, $2 }' "$RUNNER_TEMP/new-tests.tsv"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+          CGO_ENABLED: "0"
+      - if: steps.list.outputs.count != '0'
+        uses: ./.github/actions/go
+        with:
+          kind: race-rest
+          save: "false"
+      # -exec /bin/true builds each test and runs none.
+      - if: steps.list.outputs.count != '0'
+        name: Build the tests of the packages with the race detector
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(cut -f 1 "$RUNNER_TEMP/new-tests.tsv")
+          go test -race -tags osmiatest -exec /bin/true "${packages[@]}"
+          go build -o "$RUNNER_TEMP/stress" ./tools/stress
+      # stress exits with 1 when a test failed or a pass was stopped, and
+      # with 2 when it could not run go test. Only a failure of a test
+      # counts for the step "Failed <base> <tree>".
+      - id: run
+        if: steps.list.outputs.count != '0'
+        name: Repeat the added tests of each package
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/results"
+          mkdir -p "$out"
+          start=$SECONDS
+          failed=false
+          errors=0
+          n=0
+          while IFS=$'\t' read -r dir tests <&3; do
+            n=$((n + 1))
+            left=$((JOB_BUDGET - (SECONDS - start)))
+            budget=$((left < PACKAGE_BUDGET ? left : PACKAGE_BUDGET))
+            # A budget of 1 second runs the first pass only.
+            budget=$((budget > 0 ? budget : 1))
+            code=0
+            "$RUNNER_TEMP/stress" -budget "${budget}s" -deadline 30m -stall 10m -failures "$out/$n.failures" -- \
+              -race -tags osmiatest -cpu 1,4 -shuffle=on -count=1 -run "^($tests)\$" "$dir" || code=$?
+            case "$code" in
+              0) ;;
+              1) failed=true ;;
+              *) errors=$((errors + 1)) ;;
+            esac
+          done 3< "$RUNNER_TEMP/new-tests.tsv"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          if [ "$failed" = true ]; then
+            {
+              echo ""
+              echo "| Package | Test | Kind | Runs |"
+              echo "| --- | --- | --- | --- |"
+              cat "$out"/*.failures | awk -F '\t' '{ printf "| `%s` | `%s` | %s | %s |\n", $1, $2, $3, $4 }'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::an added test failed; a run of this job again does not pass: push a change that fixes the test"
+            exit 1
+          fi
+          if [ "$errors" -gt 0 ]; then
+            echo "::error::stress could not run go test for $errors packages"
+            exit 1
+          fi
+        env:
+          PACKAGE_BUDGET: "240"
+          JOB_BUDGET: "600"
+      - name: Failed ${{ steps.base.outputs.base }} ${{ steps.base.outputs.tree }}
+        if: ${{ failure() && steps.run.outputs.failed == 'true' }}
+        run: ":"
+
   # milestone is the check that a pull request needs to merge. It passes when
   # each job that checks the change passed or skipped, as the outputs of the
   # job changes say: the job harness must pass when the output harness is
-  # true, and must be skipped when it is false. It runs when one of them
-  # failed, or did not run, too: a job that is skipped counts as passed for
-  # a pull request.
+  # true, and must be skipped when it is false. The job new-tests must pass
+  # in a pull request that changes more than documentation, and must be
+  # skipped in the other runs. milestone runs when one of them failed, or did
+  # not run, too: a job that is skipped counts as passed for a pull request.
   milestone:
     if: ${{ always() }}
-    needs: [changes, static, test, conformance, race, harness]
+    needs: [changes, static, test, conformance, harness, new-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check that every job of the change passed
         run: |
-          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, harness: $HARNESS, static: $STATIC, test: $TEST, conformance: $CONFORMANCE, race: $RACE, harness job: $HARNESS_JOB"
+          echo "changes: $CHANGES, docs_only: $DOCS_ONLY, already_verified: $ALREADY_VERIFIED, harness: $HARNESS, static: $STATIC, test: $TEST, conformance: $CONFORMANCE, harness job: $HARNESS_JOB, new-tests: $NEW_TESTS"
           [ "$CHANGES" = "success" ]
           if [ "$ALREADY_VERIFIED" = "true" ]; then
             [ "$EVENT_NAME" = "merge_group" ]
             [ "$STATIC" = "skipped" ] || [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
-            [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
             [ "$HARNESS_JOB" = "skipped" ] || [ "$HARNESS_JOB" = "success" ]
+            [ "$NEW_TESTS" = "skipped" ]
           elif [ "$DOCS_ONLY" = "true" ]; then
             [ "$STATIC" = "success" ]
             [ "$TEST" = "skipped" ] || [ "$TEST" = "success" ]
             [ "$CONFORMANCE" = "skipped" ] || [ "$CONFORMANCE" = "success" ]
-            [ "$RACE" = "skipped" ] || [ "$RACE" = "success" ]
             [ "$HARNESS_JOB" = "skipped" ] || [ "$HARNESS_JOB" = "success" ]
+            [ "$NEW_TESTS" = "skipped" ]
           else
             [ "$STATIC" = "success" ]
             [ "$TEST" = "success" ]
             [ "$CONFORMANCE" = "success" ]
-            [ "$RACE" = "success" ]
             if [ "$HARNESS" = "true" ]; then
               [ "$HARNESS_JOB" = "success" ]
             else
               [ "$HARNESS_JOB" = "skipped" ]
+            fi
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              [ "$NEW_TESTS" = "success" ]
+            else
+              [ "$NEW_TESTS" = "skipped" ]
             fi
           fi
         env:
@@ -509,8 +623,8 @@ jobs:
           STATIC: ${{ needs.static.result }}
           TEST: ${{ needs.test.result }}
           CONFORMANCE: ${{ needs.conformance.result }}
-          RACE: ${{ needs.race.result }}
           HARNESS_JOB: ${{ needs.harness.result }}
+          NEW_TESTS: ${{ needs.new-tests.result }}
       # Record the verified base and tree in the step name so a merge_group
       # run for the exact same merge result can skip the jobs that check the
       # change.

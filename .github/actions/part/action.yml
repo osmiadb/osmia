@@ -24,7 +24,7 @@ inputs:
     description: The number of runners of the part.
     default: "1"
   kind:
-    description: The kind of job of ci.yml whose cache has what the part builds. A kind that starts with race- builds with cgo, and the others without.
+    description: The kind of the cache of the action .github/actions/go that has what the part builds. A kind that starts with race- builds with cgo, and the others without.
     required: true
   budget:
     description: The budget of stress. A budget of 1s runs one pass. A fuzz runner fuzzes each of its targets for an equal share of it.
@@ -87,8 +87,8 @@ runs:
         : > "$output"
         case "$KIND" in
           race-*) ;;
-          # The jobs of ci.yml without the race detector build without
-          # cgo, and their caches have that build.
+          # The kinds without the race detector build without cgo, and
+          # their caches have that build.
           *) export CGO_ENABLED=0 ;;
         esac
         budget=$BUDGET
@@ -215,9 +215,9 @@ runs:
             unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./tools/... ;;
           units-query)
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/queryprocessor ./test/querygen ;;
-          # The package tests of the release build, as the job test
-          # (release) of ci.yml runs them, without the conformance tests and
-          # test/harness, which have parts of their own.
+          # The package tests of the release build, without the
+          # conformance tests and test/harness, which have parts of their
+          # own.
           units-release)
             list=$(go list ./... ./api/go/... ./sdk/go/... | grep -v -e '/test/conformance$' -e '/test/harness$')
             mapfile -t packages <<< "$list"

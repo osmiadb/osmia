@@ -85,21 +85,22 @@ env:
   # PARTS is the table of the parts of a round. Each line is a part: its
   # name, its width (the number of runners that run it; runner k of a part
   # of width n has the shard k, from 0 to n-1, and the name <part>-<k> when
-  # n is more than 1), the kind of job of ci.yml whose cache has what it
-  # builds, its budget, and its deadline. Each runner of a part runs the
-  # same command line, so a wider part gets more passes; the runners of the
-  # part fuzz share its fuzz targets instead. stress starts a pass while the
-  # pass fits in the budget, and each pass ends by the deadline. A budget of
-  # 1s runs one pass: the part has a fixed amount, and it fails when the
-  # amount does not finish by the deadline. A fuzz runner fuzzes each of its
-  # targets for an equal share of the budget, in a pass of its own that ends
-  # by the deadline. "save" marks the part whose first runner saves the
-  # cache of its kind on main. A line that starts with # is a comment. The
-  # action .github/actions/part gives the command lines of each part.
+  # n is more than 1), the kind of the cache of the action
+  # .github/actions/go that has what it builds, its budget, and its
+  # deadline. Each runner of a part runs the same command line, so a wider
+  # part gets more passes; the runners of the part fuzz share its fuzz
+  # targets instead. stress starts a pass while the pass fits in the budget,
+  # and each pass ends by the deadline. A budget of 1s runs one pass: the
+  # part has a fixed amount, and it fails when the amount does not finish by
+  # the deadline. A fuzz runner fuzzes each of its targets for an equal
+  # share of the budget, in a pass of its own that ends by the deadline.
+  # "save" marks the part whose first runner saves the cache of its kind on
+  # main. A line that starts with # is a comment. The action
+  # .github/actions/part gives the command lines of each part.
   #
   # The widths give each group of parts a share of the runner time of a
   # round. With the median time of a runner of each part, measured on the
-  # runners of GitHub, or estimated from the jobs of ci.yml that run the
+  # runners of GitHub, or estimated from the jobs of ci.yml that ran the
   # same tests, the shares are about:
   #   the harness with the race detector and new seeds   47%
   #     (harness-a to harness-d, harness-short-1, harness-short-4: 36
@@ -107,7 +108,7 @@ env:
   #   the harness without the race detector               16%
   #     (harness-no-race, harness-defects, harness-short-fixed,
   #     harness-release: 15 runners of about 12 minutes)
-  #   the tests of the merge queue again                  26%
+  #   the package tests and the conformance tests         26%
   #     (units*, recovery, conformance*, early-connection: 20 runners of 7
   #     to 26 minutes)
   #   fuzz                                                11%
@@ -121,7 +122,7 @@ env:
       units-adjudicator             1      race-rest       12m     35m
       units-tools                   1      race-rest       13m     25m
       units-query                   1      race-rest       13m     25m
-      units-release                 1      test-release    13m     25m
+      units-release                 1      test-release    13m     25m       save
       recovery                      1      race-rest       12m     25m
       harness-a                     6      race-harness    12m     30m       save
       harness-b                     6      race-harness    12m     30m
@@ -234,11 +235,11 @@ jobs:
         with:
           kind: ${{ matrix.kind }}
           save: ${{ matrix.save && needs.plan.outputs.main == 'true' && 'true' || 'false' }}
-      # The cache of the kind race-rest has what the job race (rest) of
-      # ci.yml builds: the tests of every package except test/conformance
-      # and test/harness, with the race detector. The part units runs only
-      # some of them, so the runner that saves the cache builds the others
-      # first. -exec /bin/true builds each test and runs none.
+      # The cache of the kind race-rest has the tests of every package
+      # except test/conformance and test/harness, with the race detector:
+      # the job new-tests of ci.yml builds some of them. The part units runs
+      # only some of them, so the runner that saves the cache builds the
+      # others first. -exec /bin/true builds each test and runs none.
       - name: Build the tests of the cache of the kind
         if: matrix.save && matrix.kind == 'race-rest' && needs.plan.outputs.main == 'true' && steps.go.outputs.cache-hit != 'true'
         run: |

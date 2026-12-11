@@ -377,7 +377,7 @@ ORDER BY _completed_at DESC;
 | `<TENANT KEY の列>` | 対象のテナント型 | 購読先 Stream または対象 Queue が `TENANT KEY` を宣言している場合のみ末尾にその定義列名とテナント型で返す（グローバル対象では持たない） |
 
 * **保持・容量上限・可観測性・消去：**
-  * 各シャードで `completed_max_age` を過ぎた記録と `completed_max_size` を超えた古い記録（`_completed_at` 昇順）を自動削除する。この容量は Stream・Queue の `max_size`・`max_size_per_tenant` および `dead_letter_max_size` には数えない。`ALTER { CONSUMER | QUEUE } ... SET (completed_max_age = '0 seconds')` に変更すると新規記録を止め、既存の記録もバックグラウンドで回収する。現在保持されている完了記録の件数と使用バイト数は [`system.consumers`](system-views.ja.md#systemconsumers) / [`system.queues`](system-views.ja.md#systemqueues) の `completed_count`・`completed_size_bytes` および `osmia_completed_events`・`osmia_completed_size_bytes`（[監視指標](operations.ja.md#監視指標)）で確認でき、リングバッファの上限飽和を外から検知できる。
+  * 各シャードで `completed_max_age` を過ぎた記録と `completed_max_size` を超えた古い記録（`_completed_at` 昇順）を自動削除する。この容量は Stream・Queue の `max_size`・`max_size_per_tenant` および `dead_letter_max_size` には数えない。`ALTER { CONSUMER | QUEUE } ... SET (completed_max_age = '0 seconds')` に変更すると新規記録を止め、既存の記録もバックグラウンドで回収する。現在保持されている完了記録の件数と使用バイト数は [`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) / [`system.queue_stats`](system-views.ja.md#systemqueue_stats)（テナント別は [`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants) / [`system.queue_tenants`](system-views.ja.md#systemqueue_tenants)）の `completed_count`・`completed_size_bytes` および `osmia_completed_events`・`osmia_completed_size_bytes`（[監視指標](operations.ja.md#監視指標)）で確認でき、リングバッファの上限飽和を外から検知できる。
   * `TRUNCATE STREAM`、`TRUNCATE QUEUE`、`PURGE TENANT`（物理消去 24 時間上限 `SE-8` を含む）、`DROP CONSUMER`、および `DROP QUEUE` は、対象範囲の完了記録も即座に消す。
 * **`Query` RPC 専用・権限・ページング：**
   * `completed_events(<consumer|queue>)` は [`FROM <consumer|queue>`](#未決着イベントを読む)と同じく読み取り専用の **`Query` RPC 専用**（単一パーティションおよび `CROSS TENANT` クエリ）とし、`ExecuteTx` または `Transaction` の中で参照した場合はエラー（`INVALID_REQUEST`）とする。有界のリングバッファであるため、書き込みトランザクション内の業務冪等判定に誤用させず、完了記録の追加・エビクションを OCC の競合履歴に含めないためである。
@@ -442,4 +442,4 @@ Consumer の配信を、一時的に止める。依存先の障害の間に処�
 * `SEEK CONSUMER`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()` は、止めている間も実行できる。
 * 止めた状態は、再起動、リーダーの交代、復元の後も変わらない。
 * 止まっている Consumer への `PAUSE CONSUMER` と、止まっていない Consumer への `RESUME CONSUMER` は、エラー（`INVALID_STATE`）とする。
-* 状態は、[`system.consumers`](system-views.ja.md#systemconsumers) で見られる。
+* 状態は、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) で見られる。

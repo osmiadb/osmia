@@ -117,7 +117,7 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
 * `TENANT KEY` を宣言していない非テナントテーブル（`GLOBAL` および `SHARED`）に対する DML のジョブは、`StartJobRequest.tenant` を省略し、`CROSS TENANT` を付けない `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る（Global Shard で動く。非テナントテーブルに `CROSS TENANT` を付けた場合、または `TENANT KEY` テーブルに `CROSS TENANT` も `tenant` も付けなかった場合はエラー `INVALID_REQUEST` とする）。
 * `TENANT KEY` を宣言したテーブルに対する DML のジョブ（単一テナント・全テナント横断のどちらも）のサブクエリ・`WITH`・リンクパスで読めるのは、同じテナント型の `TENANT KEY` テーブル（常にその塊のテナントの行だけを読む）と、`SHARED` を宣言した共有テーブルだけである。`GLOBAL` テーブルや異なるテナント型のテーブルを読む文は、エラー（`INVALID_REQUEST`）とする。`SHARED` テーブルを読む塊の読み取り一貫性と競合検査は、通常のトランザクションと同じ規則（[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)、[競合の条件](transactions.ja.md#競合の条件)）に従う。
 * 非テナントテーブル（`GLOBAL` または `SHARED`）を対象とする DML のジョブはどちらも単一の Global Shard 内で動くため、サブクエリ・`WITH`・リンクパスで `GLOBAL` テーブルと `SHARED` テーブルの双方を読める（`TENANT KEY` テーブルを読む文は `INVALID_REQUEST`）。
-* 必要な権限は、`START JOB` を付けない同じ DML 文と同じテーブル権限に加え、`TENANT KEY` テーブルに対するジョブ（全テナント横断、およびテナントに縛られていない認証情報による単一テナント指定）では対象テーブルのテナント型に対する `ANY TENANT` 権限を要する（テナントに縛られた JWT は自分のテナントを指定した単一テナント DML ジョブだけを登録でき、`START JOB CROSS TENANT` や非テナントテーブルのジョブおよび `START JOB ALTER TABLE` は `PERMISSION_DENIED` とする）。登録のときと、塊ごとに確かめる。
+* 必要な権限は、`START JOB` を付けない同じ DML 文と同じテーブル権限に加え、`TENANT KEY` テーブルを対象とする DML のジョブ（単一テナント・全テナント横断のどちらも）では対象テーブルのテナント型に対する `ANY TENANT` 権限を要し、すべてのジョブ登録（`StartJob`）はテナントに縛られた JWT からは実行できない（足りない場合やテナント束縛 JWT は `PERMISSION_DENIED`）。登録のときと、塊ごとに確かめる。
 
 ## バックグラウンドの `INSERT ... SELECT`
 
@@ -218,7 +218,7 @@ KILL JOB $job_id;
 | `RESUME JOB` | `PAUSED`。DML のジョブの `FAILED` | 止まった位置から続ける。`RUNNING` になる |
 | `KILL JOB` | `RUNNING`、`PAUSED`。DML のジョブの `FAILED` | 処理中の塊を終えて、`KILLED` になる。続けられない |
 
-* 上の表にない状態での操作は、エラー（`INVALID_STATE`）とする。その ID のジョブがない場合は、エラー（`OBJECT_NOT_FOUND`）とする。見えないジョブを名指しした場合も、同じである（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
+* 上の表にない状態での操作は、エラー（`INVALID_STATE`）とする。操作できるのは、`admin` ロールを持つテナント非束縛の認証情報、またはそのジョブの登録・実行に必要な対象スキーマ／テーブル権限（対象が `TENANT KEY` テーブルの DML ジョブではそのテナント型の `ANY TENANT` も）を現在持つテナント非束縛の認証情報であり、登録したトークン本人かどうか（所有者）にはよらない（トークンの入れ替え後も同じロールで続けて操作できる）。テナントに縛られた JWT は常に `PERMISSION_DENIED` とし、それ以外の認証情報では、そのジョブが属するスコープの `system.jobs` を読む権限を持たない場合またはその ID のジョブが存在しない場合は `OBJECT_NOT_FOUND`、閲覧権限を持つが操作に必要な対象権限を持たない場合（`monitor` ロールなど）は `PERMISSION_DENIED` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
 * `PAUSE JOB` と `KILL JOB` が成功を返した後は、そのジョブの塊は、確定しない。
 * DML のジョブは、塊がエラーになると、`FAILED` になる。失敗した塊は、何も適用されない。確定した塊は、そのまま残る。原因を直して `RESUME JOB` を実行すると、失敗した塊から続く。
   * エラーの例：制約の違反、権限の `REVOKE`、文が使う列やサブクエリ参照先テーブルの削除、対象テナントの `FENCE TENANT` による遮断（`TENANT_FENCED`）、ディスクの空きの不足。
@@ -231,4 +231,4 @@ KILL JOB $job_id;
 * ジョブは、登録した認証情報のロールの権限で動く。権限は塊ごとに確かめ、途中で `REVOKE` されたら、ジョブを失敗として止める。
 * ジョブを見られる範囲と、操作できる範囲は、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)にある。
 * **終了したジョブ記録の保持期間と容量上限：** 終了状態に達したジョブの記録（`'SUCCEEDED'`、`'KILLED'`、および再開を持たない DDL ジョブの `'FAILED'`。再開可能な DML ジョブの `'FAILED'` は未完了枠であり保持対象外）は、終了時刻から **`14 日`**、かつ **1 シャード（Meta Shard・Global Shard・各 Tenant Shard）あたり最大 `128 MiB`** の範囲で保持し、期間または容量を超えた古い終了記録から自動削除する（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。[`system.migrations`](system-views.ja.md#systemmigrations) の `job_id` から参照されているジョブが終了状態に達したとき、およびその終了済みジョブ記録を保持上限で回収するときは、その最終状態（`'APPLIED'`、`'FAILED'`、または `'KILLED'`）を Meta Shard のマイグレーション台帳エントリ自身へ確定保存するため、記録の回収後も `osmia migrate status` や `osmia migrate up` の判定が変わることはない。現在のジョブ数と記録容量は `osmia_jobs` と `osmia_job_records_bytes` で監視できる（[監視指標](operations.ja.md#監視指標)）。
-* CLI では、`osmia jobs` で一覧を見られ、`osmia jobs wait <id>` で進み具合を表示しながら完了を待てる。
+* CLI では、`osmia jobs` で一覧を見られ、`osmia jobs wait <id>` で進み具合を表示しながら完了を待てる（`--tenant <型名>:<ID>` を指定したときはそのテナントの単一テナント DML ジョブをモード ① の `Query` で読み、省略したときは `CROSS TENANT SELECT ... FROM system.jobs` で全パーティションのジョブを読む）。

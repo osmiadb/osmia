@@ -146,7 +146,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、通常テーブルの行の `TTL` と Append-Only テーブルの `TTL` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、通常テーブルの行の `TTL` と Append-Only テーブルの `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。
@@ -217,7 +217,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
   * `PAUSE BACKGROUND` は Meta Shard のカタログで `background_paused = TRUE` を確定した後、全データシャード（Global Shard および全 Tenant Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、静止していないときの `RESUME BACKGROUND` は `INVALID_STATE` とする。
   * サーバー起動フラグ `--quiesce`（実装する Milestone で [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) に加える）を指定して起動した場合、または `osmia restore --quiesce` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
   * **`background_paused = TRUE` の間に止まる処理と動く処理：**
-    * **止まる自律遷移（`OP-4`）：** Consumer および Queue への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（テーブル行・列の `TTL`、Append-Only テーブルの `TTL`、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
+    * **止まる自律遷移（`OP-4`）：** Consumer および Queue への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（通常テーブルの行・列の `TTL`、Append-Only テーブルの `max_age` 削除、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
     * **通常どおり動く処理：** クライアントが明示的に送る `Query`、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`Settle`、`Control`、Raft レプリケーション、WAL のチェックポイント、および物理ストレージのコンパクション。そのため、静止させた複製 DB の上で状態を SQL で調査したり、マイグレーションや修復 DML をそのまま検証したりできる。
 * **物理インスタンス複製（`osmia clone`）：**
   * `osmia clone --from <接続先アドレスまたは停止中データディレクトリ> --data-dir <新しいディレクトリ>` は、バックアップストレージ（`--backup-url`）を経由せずに、稼働中のサーバー（`admin` ロールが必要）または停止中のローカルデータディレクトリから、新しい独立インスタンスのデータディレクトリを直接作成する（[CLI](cli.ja.md#osmia-clone)）。
@@ -234,12 +234,12 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 | データディレクトリのすべてのファイル | 24 時間 |
 | バックアップの送り先のすべてのファイル | 保持の期間（`--backup-retention`）に、8 日を足した時間 |
 
-* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、`DROP OUTBOX`、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の配送完了済み送信 Outbox ペイロードおよび退役した受信重複排除記録、Append-Only テーブルの `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `TTL` 期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Append-Only テーブル](tables.ja.md#操作の規則)、[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。
+* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、`DROP OUTBOX`、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の配送完了済み送信 Outbox ペイロードおよび退役した受信重複排除記録、Append-Only テーブルの `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `max_age` 保持期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Append-Only テーブル](tables.ja.md#操作の規則)、[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)）。
 * 上限を過ぎた後は、その場所のどのファイルも、消したデータのバイト列を持たない。
 * 時間は、その文のエントリを適用した時点から数える。高可用性構成では、ノードごとに、そのノードが適用した時点から数える。送り先では、リーダーが適用した時点から数える。
 * WAL の上限は、チェックポイントで守る。DB は、前のチェックポイントの後にエントリを適用したら、WAL の上限の時間の中で、次のチェックポイントを取る。
   * 理由：チェックポイントの費用は、KV Store の memtable のフラッシュで、小さい。上限を短くすると、小さなファイルが増える。高可用性構成では、止まっていたフォロワーに、ログの代わりにチェックポイントを送ることが増える。
-* データディレクトリの上限は、範囲の削除のフラッシュと、ファイルの書き直しで守る（[範囲の削除](storage-engine.ja.md#範囲の削除)、[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。消したデータを、残るデータと一緒に持つファイルは、消したデータを除いて書き直す。Stream のセグメント、KV Store のデータファイルと値ファイル、Columnar Store の `.cpart` ファイルが、これに当たる。
+* データディレクトリの上限は、範囲の削除のフラッシュと、ファイルの書き直しで守る（[範囲の削除](storage-engine.ja.md#範囲の削除)、[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)）。消したデータを、残るデータと一緒に持つファイルは、消したデータを除いて書き直す。Stream のセグメント、KV Store のデータファイルと値ファイル、Columnar Store の `.cpart` ファイルが、これに当たる。
   * 理由：24 時間は、それより前のスナップショットを待つ時間（[スナップショットを保持できる時間](limits.ja.md#大きさと時間の上限)）と、書き直しの時間を含む。書き直しの費用は、書き直すファイルの大きさに比例し、消したデータの量によらない。`PURGE TENANT` は、そのテナントのデータを持つ、多くのファイルを書き直させる。24 時間にすれば、書き直しをまとめて行える。テナントを何度も消す使い方でも、1 つのファイルを書き直す回数は、消した回数ではなく、時間で決まる。
 * 送り先の上限は、データディレクトリの上限の後に作るベースのチェックポイントで守る。そのチェックポイントは、消したデータを持たない。それより前のファイルは、そのチェックポイントの時刻から保持の期間がたつと、どの復元にも使わなくなり、消える（[バックアップと復元](#バックアップと復元)）。
   * 理由：保持の期間の中の時点へ戻せるように、消す前の時点への復元に使うファイルは、消せない。8 日は、データディレクトリの上限と、ベースのチェックポイントを送る間隔の上限（[バックアップと復元](#バックアップと復元)）の和である。消したデータを持たない最初のベースのチェックポイントは、適用から、この和の時間がたつまでに作る。

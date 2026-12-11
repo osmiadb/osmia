@@ -41,7 +41,7 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
 | Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row/column `TTL` |
 | `WHERE tenant_id = $tenant_id`, noisy-neighbor guards, and manual sharding | `TENANT KEY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
-| Separate analytics DB for in-app dashboards and audit logs | Built-in `APPEND ONLY` columnar tables with automatic `TTL` |
+| Separate analytics DB for in-app dashboards and audit logs | Built-in `APPEND ONLY` columnar tables with automatic `max_age` retention |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
 | Composite-index explosion, query-plan surprises, and index hints | Single-column `INDEX (<column>)` declared in `CREATE TABLE`, combined automatically at read time |
 | Third-party migration tools, backup sidecars, and `sleep` tests | One `osmia` binary with `osmia migrate`, S3 backups, and a virtual clock |
@@ -53,7 +53,7 @@ OsmiaDB organizes everything into six first-class objects inside SQL namespaces 
 | Object | Role | What you use it for |
 | --- | --- | --- |
 | **Table** (`CREATE TABLE`) | Current state | Mutable app data with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, and optional row/column `TTL` |
-| **Append-Only Table** (`CREATE APPEND ONLY TABLE`) | Historical facts | Immutable audit logs, activity history, and dashboard metrics stored in columnar format with `TTL` |
+| **Append-Only Table** (`CREATE APPEND ONLY TABLE`) | Historical facts | Immutable audit logs, activity history, and dashboard metrics stored in columnar format with `max_age` retention |
 | **Stream** (`CREATE STREAM`) | Domain event log | Durable 1-to-many event logs for domain facts and replayable projections (`EMIT`, `VISIBLE AFTER` / `AT`) |
 | **Queue** (`CREATE QUEUE`) | Competing work queue | Single-object 1-to-1 job queues with built-in retries, `ORDERING KEY`, per-tenant fairness, DLQ, and immediate cleanup on `ACK` |
 | **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`, `SEEK CONSUMER`) with retries, fairness, and its own DLQ |
@@ -107,7 +107,7 @@ CREATE TABLE subtasks (
   LINK task (task_id) TO tasks           -- declared link to parent task
 ) TENANT KEY (tenant_id);
 
--- Historical facts: append-only columnar table with automatic TTL cleanup
+-- Historical facts: append-only columnar table with automatic max_age retention
 CREATE APPEND ONLY TABLE activity_logs (
   tenant_id   workspace_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
@@ -115,7 +115,9 @@ CREATE APPEND ONLY TABLE activity_logs (
   action      STRING,
   TIME KEY (occurred_at),
   INDEX (task_id)
-) TENANT KEY (tenant_id) TTL occurred_at + INTERVAL '180 days';
+) TENANT KEY (tenant_id) WITH (
+  max_age = '180 days'
+);
 
 -- Async jobs & domain events: competing Queue for 1-to-1 tasks, Stream + Consumer for 1-to-many events
 CREATE QUEUE task_jobs (
@@ -135,7 +137,7 @@ CREATE CONSUMER notification_worker ON notifications;
 CREATE QUEUE digest_ticks;
 
 -- Recurring trigger: emits a daily event into digest_ticks on a cron schedule
-CREATE SCHEDULE daily_digest ON digest_ticks (
+CREATE SCHEDULE daily_digest ON digest_ticks WITH (
   cron      = '0 9 * * *',
   time_zone = 'Asia/Tokyo'
 );
@@ -190,7 +192,7 @@ OsmiaDB separates time-based work into three dedicated features so you always ha
 
 | What you want to do | Feature | Why it fits |
 | --- | --- | --- |
-| Delete expired rows or wipe PII columns after N days | Row `TTL` and Column `TTL` | Runs automatically in the database with zero worker code (for example, expire sessions or clear `address` 90 days after shipping while keeping the order row) |
+| Delete expired rows, wipe PII columns, or age out historical logs | Row/Column `TTL` and Append-Only `WITH (max_age)` | Runs automatically in the database with zero worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or retain 180 days of logs) |
 | Schedule a per-user or per-record deadline or reminder | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | Commits atomically with your tenant data and can be canceled with `CANCEL` |
 | Run a system-wide recurring job (daily digest, cleanup) | `CREATE SCHEDULE` | Fires reliably without external cron or distributed locks, and supports `PAUSE` / `RESUME` during maintenance |
 
@@ -296,7 +298,7 @@ OsmiaDB fits any application where state, history, and background work belong to
 
 * **Consumer and personal apps (`tenant` = user or player).** Personal finance, habit or study trackers, game player state and timed events, and member portals. Millions of idle accounts cost nothing, and `PURGE TENANT` deletes an account cleanly in one statement.
 * **Workspaces and storefronts (`tenant` = workspace, project, or shop).** Collaborative tools, booking platforms, and creator storefronts. Each workspace or shop gets per-tenant numbering from 1, built-in activity history, and one-command shard isolation (`PIN TENANT`) as large teams grow.
-* **AI agent and automation backends (`tenant` = user, agent, or project).** Agent state and memory, tool-execution queues with retries and DLQs, self-scheduled timers (`VISIBLE AFTER` / `CANCEL`), trace history with `TTL`, and noisy-neighbor protection so one runaway agent never stalls others.
+* **AI agent and automation backends (`tenant` = user, agent, or project).** Agent state and memory, tool-execution queues with retries and DLQs, self-scheduled timers (`VISIBLE AFTER` / `CANCEL`), trace history with `max_age` retention, and noisy-neighbor protection so one runaway agent never stalls others.
 * **Business and team applications (`tenant` = company or organization).** Billing, CRM, HR, and operational workflows with strict tenant isolation from day one.
 
 ### When not to use OsmiaDB

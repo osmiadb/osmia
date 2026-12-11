@@ -2,24 +2,32 @@
 
 ## DDL の設定項目の書き方
 
-DDL の設定項目は、名前と値の組で書く。値の型は項目ごとに決まっている。この書き方は、Stream、Queue、Consumer、Schedule、トークン、トークン発行元に共通である。
+オブジェクトの保持・容量・配信・発火・検証に関する可変の運用設定は、すべての対象オブジェクト（Append-Only テーブル、Stream、Queue、Consumer、Schedule、トークン、トークン発行元）で共通して、作成時は `WITH (<項目> = <値>, ...)`、変更時は `ALTER ... SET (<項目> = <値>, ...)` で書く。値の型は項目ごとに決まっている。
 
 ```sql
+CREATE APPEND ONLY TABLE <テーブル> (<列・キー・制約・リンク・索引>, ...) [TENANT KEY (<列>)] [WITH (<項目> = <値>, ...)];
+ALTER TABLE <テーブル> SET (<項目> = <値>, ...);
 CREATE STREAM <stream> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [WITH (<項目> = <値>, ...)];
 ALTER STREAM <stream> SET (<項目> = <値>, ...);
 CREATE QUEUE <queue> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [WITH (<項目> = <値>, ...)];
 ALTER QUEUE <queue> SET (<項目> = <値>, ...);
-CREATE CONSUMER <consumer> ON <stream> [START AT ...] [(<項目> = <値>, ...)];
+CREATE CONSUMER <consumer> ON <stream> [START AT ...] [WITH (<項目> = <値>, ...)];
 ALTER CONSUMER <consumer> SET (<項目> = <値>, ...);
+CREATE SCHEDULE <schedule> ON <stream|queue> WITH (<項目> = <値>, ...);
+ALTER SCHEDULE <schedule> SET (<項目> = <値>, ...);
+CREATE TOKEN <トークン> WITH (<項目> = <値>, ...);
+ALTER TOKEN <トークン> SET (<項目> = <値>, ...);
+CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> WITH (<項目> = <値>, ...);
+ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
 ```
 
-* 作成する文では、かっこの中に項目を並べる（`CREATE STREAM` と `CREATE QUEUE` は列定義のリスト `(...)` と区別するため、`WITH (<項目> = <値>, ...)` で書く）。書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`WITH (...)` または `(...)` ごと省く（必須項目を持たないオブジェクトに限る）。
-* 変更する文では、`SET` に続けて、かっこの中に項目を並べる。書かなかった項目は、変わらない。
-* 知らない項目、変更できない項目、同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする。
+* 作成する文では、常に `WITH (<項目> = <値>, ...)` のかっこの中に項目を並べる（裸の `(...)` はタプル構造の定義だけに使い、設定リストには使わない。空の `WITH ()` は `SQL_SYNTAX` とする）。書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`WITH (...)` ごと省く（必須項目を持たない Append-Only テーブル、Stream、Queue、Consumer に限る。必須項目を持つ Schedule、トークン、トークン発行元では `WITH (...)` を必須とする）。
+* 変更する文では、`SET (<項目> = <値>, ...)` のかっこの中に項目を並べる（`IN BACKGROUND` は書けない）。書かなかった項目は、変わらない。作成時に一度だけ決まる対象・初期位置・識別子・スコープ（`ON <stream|queue>`、`START AT ...`、`FOR <issuer文字列リテラル>`、`TENANT KEY (<列>)`）はすべて `WITH (...)` の外に置くため、`WITH (...)` に書ける項目と `ALTER ... SET (...)` でオンライン変更できる項目（および対応する `system.*` ビューの設定列）は全オブジェクトで 1 対 1 に一致する。
+* 知らない項目、または同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする（通常テーブルは `WITH (...)` 設定項目を持たないため、通常テーブルに対する `ALTER TABLE <テーブル> SET (...)` も `INVALID_REQUEST` とする）。
 * 整数は、`5` のように、整数のリテラルで書く。
 * 文字列の配列を受け付ける項目（トークン発行元の `roles`。[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）は、`ARRAY['app_user', 'viewer']` のように文字列リテラルだけを要素とする `ARRAY[...]` で書く（空の配列、文字列リテラル以外の要素、または `NULL` 要素を書いた場合は `INVALID_VALUE` とする）。
 * それ以外の値は、文字列のリテラルで書く。
-  * 期間は、`'30 seconds'` や `'7 days'` のように、`INTERVAL` のリテラルと同じ書式で書く。
+  * 期間は、`'30 seconds'` や `'7 days'` のように、`INTERVAL` のリテラルと同じ書式で書く（Append-Only テーブルの `max_age` は `'1 day'` の正の整数倍のみ受け付ける。[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。
   * 容量は、`'10 GiB'` や `'100 MiB'` のように、数と単位を空白で区切って書く。単位は `B`、`KiB`、`MiB`、`GiB`、`TiB` のどれかで、大文字と小文字を区別する。数には小数を書ける。バイトの整数にならない場合は、エラー（`INVALID_VALUE`）とする。
   * 時刻は、`'2026-01-15T09:00:00+09:00'` のように、`TIMESTAMP` のリテラルと同じ書式で書く。
 * 上限を設けない場合、または省略可能な文字列項目を未設定にする場合は、`NULL` と書く。`NULL` を書けるのは、`NULL` を許す項目だけである。
@@ -48,6 +56,7 @@ DDL、認証・権限の文、および全テナント横断の `IN BACKGROUND` 
 ## 変更できるもの
 
 ```sql
+ALTER TABLE <テーブル> SET (<項目> = <値>, ...);
 ALTER TABLE <テーブル> <操作> [IN BACKGROUND];
 ALTER STREAM <stream> SET (<項目> = <値>, ...);
 ALTER STREAM <stream> <操作>;
@@ -77,13 +86,13 @@ ALTER QUEUE <queue> <操作>;
 | `ADD [CONSTRAINT <名前>] CHECK (<条件>)` | `CHECK` 制約を足す |
 | `DROP CONSTRAINT <名前>` | ユニーク制約または `CHECK` 制約を消す |
 | `REBUILD CONSTRAINT <名前>` | ユニーク制約を、最新のキーの符号化の版で作り直す（通常テーブルのみ） |
-| `SET TTL <timestamp式>` | テーブルの行の TTL または Append-Only テーブルの TTL を設定または変更する（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)） |
-| `DROP TTL` | テーブルの行の TTL または Append-Only テーブルの TTL を解除して無期限にする |
-| `ALTER COLUMN <列> SET TTL <timestamp式> SET <式>` | 通常テーブルの列の TTL を設定または変更する（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)） |
+| `SET TTL (<timestamp式>)` | 通常テーブルの行の TTL を設定または変更する（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)。Append-Only テーブルでは `INVALID_REQUEST` とし、保持期間は `ALTER TABLE <テーブル> SET (max_age = <値>)` で変更する） |
+| `DROP TTL` | 通常テーブルの行の TTL を解除して無期限にする（Append-Only テーブルでは `INVALID_REQUEST` とし、無期限化は `ALTER TABLE <テーブル> SET (max_age = NULL)` で行う） |
+| `ALTER COLUMN <列> SET TTL (<timestamp式>) SET <式>` | 通常テーブルの列の TTL を設定または変更する（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)） |
 | `ALTER COLUMN <列> DROP TTL` | 通常テーブルの列の TTL を解除する |
 
-* 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { STREAM | QUEUE } ... SET (<項目> = <値>, ...)` では設定項目を複数まとめて書ける）。
-* Append-Only テーブルでは、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張）、`ADD / DROP CHECK`、`ADD LINK`（`ENFORCED` なし、即時） / `DROP LINK`、`SET TTL`、`DROP TTL`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `IN BACKGROUND`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列は型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・強制リンク（`LINK ... ENFORCED`）・`AUTO_INCREMENT` は追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
+* 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { TABLE | STREAM | QUEUE } ... SET (<項目> = <値>, ...)` では設定項目を複数まとめて書ける）。
+* Append-Only テーブルでは、`SET (max_age = <値>)`（保持期間の変更または `NULL` への解除）、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張）、`ADD / DROP CHECK`、`ADD LINK`（`ENFORCED` なし、即時） / `DROP LINK`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `IN BACKGROUND`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える（`SET TTL`・`DROP TTL`・列の `TTL` は `INVALID_REQUEST`）。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列は型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・強制リンク（`LINK ... ENFORCED`）・`AUTO_INCREMENT` は追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
 * **Stream と Queue の変更（すべて物理書き換えなしの即時操作）：** Stream・Queue と DLQ のイベントは不変ログでありバックグラウンド書き換えジョブ（`IN BACKGROUND`）を持たないため、`ALTER STREAM` および `ALTER QUEUE` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`IN BACKGROUND` や対象外の操作を指定した場合は `INVALID_REQUEST`）。
   * `ALTER STREAM ... SET (max_age = ..., max_size = ..., max_size_per_tenant = ..., on_full = ...)` および `ALTER QUEUE ... SET (...)`：それぞれの `WITH` 設定項目をオンライン変更する（[Stream](streams.ja.md#create-stream)、[Queue](queues.ja.md#create-queue)）。
   * `ADD COLUMN <列の定義>`：既存の Stream・Queue には、`Nullable` の通常列（定数または `NOW()` の `DEFAULT` 付きも可）または定数もしくは `NOW()` を `DEFAULT` に持つ非 `Nullable` の通常列だけを追加できる（`uuidv7()` / `uuidv4()` を `DEFAULT` に持つ列と生成列 `AS (...) STORED` は既存の Stream・Queue には追加できない。ただし、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限り制約なく追加できる）。追加前に `.seg`・未可視予約・DLQ にあったイベントは、読み取りと配信の双方で追加時点の既定値（なければ `NULL`、`NOW()` は DDL 実行時刻）を返す。
@@ -103,7 +112,7 @@ ALTER QUEUE <queue> <操作>;
 | | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、`ExecuteCatalogTx` の終わりで行う（[参照されている列](#参照されている列)） |
 | | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`） | 既存行・イベントの検査を行わず、通常テーブル・Append-Only テーブル・Stream・Queue のすべてで即座に終わる（`IN BACKGROUND` は書けない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空の通常テーブルへの `ADD LINK ... ENFORCED` も、必要な構成列の `INDEX (<列>)` がそろっていれば即座に終わる） |
 | | リンクの削除（`DROP LINK`） | カタログからリンク定義を即座に消す（強制リンク `LINK ... ENFORCED` では参照検査も止まる。構成列の `INDEX (<列>)` は自動では消さない。[リンクと索引](tables.ja.md#リンクと索引)） |
-| | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルと列の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの TTL 処理に任せる |
+| | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、Append-Only テーブルの `max_age` の設定・変更・解除、通常テーブルの行と列の `TTL` の設定・変更・解除 | `max_age` および `TTL` の設定・変更は、既存の行や `.cpart` をその場で書き換えず、バックグラウンドの期限切れ処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする） | |
 | | `DECIMAL` の桁を広げる（`DECIMAL(12, 2)` を `DECIMAL(18, 2)` にする） | 小数点以下の桁数は変えられない。行・イベントと索引を書き直さないための符号化の規則は、[値の符号化](architecture.ja.md#値の符号化)にある |
 | | 生成列を普通の列に変える | 保存済みの値は、そのまま残る。以後の書き込みでは、式を適用しない。列に、値を直接書き込めるようになる |

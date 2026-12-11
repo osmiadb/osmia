@@ -24,7 +24,9 @@ func (p *parser) createTable() *CreateTable {
 		c.TenantKeys = append(c.TenantKeys, p.tenantKey())
 		c.TrailingScope = true
 	}
-	if t := p.peek(); isWord(t, "TTL") {
+	if c.AppendOnly && p.acceptKeyword("WITH") {
+		c.Settings = p.settings()
+	} else if t := p.peek(); isWord(t, "TTL") {
 		c.TTLAt = t.pos
 		p.acceptKeyword("TTL")
 		c.TTL = p.expr()
@@ -60,6 +62,14 @@ func (p *parser) tableElements(c *CreateTable) {
 			c.DedupKeys = append(c.DedupKeys, p.dedupKey())
 		case isWord(t, "SUBJECT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
 			c.SubjectKeys = append(c.SubjectKeys, p.subjectKey())
+		case isWord(t, "TTL") && p.peekAt(1).kind == tLParen:
+			p.advance()
+			p.expect(tLParen)
+			p.enter()
+			e := p.expr()
+			p.leave()
+			p.expect(tRParen)
+			c.InTupleTTLs = append(c.InTupleTTLs, e)
 		default:
 			c.Columns = append(c.Columns, p.columnDef())
 		}

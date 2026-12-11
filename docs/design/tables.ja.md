@@ -6,16 +6,17 @@ Table・Stream・Queue の関係および名前空間の規則は、[オブジ�
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | <制約の定義> | <リンクの定義> | <索引の定義> }, ...
-) [ TENANT KEY (<列>) | SHARED ] [ TTL <timestamp式> ];
+  { <列の定義> | <制約の定義> | <リンクの定義> | <索引の定義> | TTL (<timestamp式>) }, ...
+) [ TENANT KEY (<列>) | SHARED ];
 ```
 
 | 要素・後置句 | 構文 |
 | --- | --- |
-| `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AUTO_INCREMENT \| AS (<式>) STORED ] [ TTL <timestamp式> SET <式> ]` |
+| `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AUTO_INCREMENT \| AS (<式>) STORED ] [ TTL (<timestamp式>) SET <式> ]` |
 | `<制約の定義>` | `[CONSTRAINT <名前>] { PRIMARY KEY (<列>, ...) \| UNIQUE (<列>, ...) \| CHECK (<条件>) }` |
 | `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` |
 | `<索引の定義>` | `INDEX (<列>)` |
+| `TTL (<timestamp式>)` | 行の有効期限（1 つの通常テーブルにつき最大 1 つ。[通常テーブルの行の TTL と列の TTL](#通常テーブルの行の-ttl-と列の-ttl)） |
 | `[ TENANT KEY (<列>) \| SHARED ]` | クラスタ上の配置と可視性スコープ（`TENANT KEY` は Tenant Shard 分割、`SHARED` は全テナント参照可能な共有マスタ、省略時は非公開の Global Shard） |
 
 ```sql
@@ -34,7 +35,7 @@ CREATE TABLE invoices (
 ) TENANT KEY (tenant_id);
 ```
 
-* DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造：列・主キー・制約・リンク・索引のみ）、および `)` 直後の後置句（配置・可視性スコープと `TTL`）の 3 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定は文法上成立しない（`SQL_SYNTAX`）。
+* DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造と行単位の規則：列・主キー・制約・リンク・索引・通常テーブルの行 `TTL`）、`)` 直後のスコープ句（配置・可視性スコープ `TENANT KEY` / `SHARED`）、および末尾の運用設定 `WITH (<項目> = <値>, ...)`（コンテナ全体の保持・容量ポリシー。通常テーブルは持たず、Append-Only テーブル・Stream・Queue が持つ）の 4 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、および通常テーブルでの閉じ括弧後の `TTL` や `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、行の `TTL (<timestamp式>)`、列の `TTL (<timestamp式>) SET <式>`）は、すべて `(...)` の中で外側のかっこを必須とする形に統一する。
 * 列は名前と型を持つ。列は既定で `NULL` を許さない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
 * 後置句 `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
@@ -290,24 +291,25 @@ CREATE TABLE sessions (
   id         UUID DEFAULT uuidv7(),
   expires_at TIMESTAMP,
   ...
-  PRIMARY KEY (id)
-) TENANT KEY (tenant_id) TTL expires_at;
+  PRIMARY KEY (id),
+  TTL (expires_at)
+) TENANT KEY (tenant_id);
 ```
 
 ```sql
 -- 列の TTL の宣言例（CREATE TABLE の列定義）
-address STRING           TTL shipped_at + INTERVAL '90 days' SET ''
-memo    Nullable(STRING) TTL created_at + INTERVAL '30 days' SET NULL
-tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
+address STRING           TTL (shipped_at + INTERVAL '90 days') SET ''
+memo    Nullable(STRING) TTL (created_at + INTERVAL '30 days') SET NULL
+tags    Array(STRING)    TTL (created_at + INTERVAL '30 days') SET ARRAY[]
 ```
 
 ### 宣言の規則
 
-* **期限の式（`TTL <timestamp式>`）：**
-  * 行の TTL と列の TTL のどちらにも、同じ行の通常列と決定論的な式だけを書ける。生成列、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリ、リンクをたどるパスは書けない（`INVALID_REQUEST`）。
+* **期限の式（`TTL (<timestamp式>)`）：**
+  * 行の TTL と列の TTL のどちらにも、外側のかっこ `(...)` を必須とし、同じ行の通常列と決定論的な式だけを書ける。生成列、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリ、リンクをたどるパスは書けない（`INVALID_REQUEST`）。
   * 式の型は `TIMESTAMP`、`TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)、またはそれらの `Nullable` でなければならない（それ以外の型は `TYPE_MISMATCH`）。
   * 評価結果が `NULL` の行または列は、期限切れにならない。たとえば `shipped_at` が `NULL` の間は `shipped_at + INTERVAL '90 days'` が `NULL` になり、上書きされない。
-  * 1 つの通常テーブルに、行の TTL と複数の列の TTL を同時に宣言できる。
+  * 1 つの通常テーブルに宣言できる行の `TTL (<timestamp式>)` は最大 1 つとし（2 つ以上書いた場合は `INVALID_REQUEST`）、行の TTL と複数の列の TTL を同時に宣言できる。
 * **列の TTL の置換値（`SET <式>`）：**
   * 置換値には、その列の型に一致する定数式を書く。列参照、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリは書けない（`INVALID_REQUEST`）。型が合わない場合は `TYPE_MISMATCH` とする。
   * `Nullable` でない列に `SET NULL` は書けない（`TYPE_MISMATCH`）。
@@ -347,8 +349,9 @@ CREATE APPEND ONLY TABLE [IF NOT EXISTS] <テーブル> (
   | <CHECK 制約>
   | LINK <リンク名> (<列>, ...) TO <テーブル>
   | INDEX (<列>) }, ...
-) [ TENANT KEY (<列>) ] [ TTL <timestamp式> ];
+) [ TENANT KEY (<列>) ] [ WITH (max_age = <値>) ];
 
+ALTER TABLE <テーブル> SET (max_age = <値>);
 PURGE SUBJECT <式> FROM <テーブル>;
 ```
 
@@ -371,7 +374,9 @@ CREATE APPEND ONLY TABLE order_facts (
   INDEX (category),
   INDEX (tags),
   CHECK (amount >= 0)
-) TENANT KEY (tenant_id) TTL occurred_at + INTERVAL '180 days';
+) TENANT KEY (tenant_id) WITH (
+  max_age = '180 days'
+);
 ```
 
 ### 宣言と制約の規則
@@ -386,17 +391,17 @@ CREATE APPEND ONLY TABLE order_facts (
   * 深夜 `00:00:00Z` をまたぐ再送でも重複排除を働かせるには、`TIME KEY` の列に `DEFAULT NOW()` ではなく事象発生時の固定タイムスタンプを渡す。
 * **`SUBJECT KEY (<列>)`（任意、最大 1 つ）：** 契約テナントを維持したまま特定のエンドユーザー（個人・被験者）の事実データだけを [`PURGE SUBJECT`](#操作の規則) で消去するための対象列を宣言する。
   * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の 1 列に限る（違反は `INVALID_REQUEST`）。
-* **リンク（`LINK <リンク名> (<列>, ...) TO <テーブル>`）：** 同じテナント型の通常テーブル（非テナント表では Global Shard の `GLOBAL` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](#リンク) を宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）を通常テーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。`ENFORCED` は指定できない（指定した場合はエラー `INVALID_REQUEST`。Append-Only テーブルの行は `TTL`・`TRUNCATE`・`PURGE` でしか消えないため、強制リンクを持つと親の通常テーブル行の削除を止め続けるためである）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
+* **リンク（`LINK <リンク名> (<列>, ...) TO <テーブル>`）：** 同じテナント型の通常テーブル（非テナント表では Global Shard の `GLOBAL` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](#リンク) を宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）を通常テーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。`ENFORCED` は指定できない（指定した場合はエラー `INVALID_REQUEST`。Append-Only テーブルの行は `max_age`・`TRUNCATE`・`PURGE` でしか消えないため、強制リンクを持つと親の通常テーブル行の削除を止め続けるためである）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
 * **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` / `DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
   * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）、およびそれを要素とする `Array(T)`（multi-valued index）とする。`JSON`、`Struct`、`Map`、および `TIME KEY` の列には張れない（指定した場合は `INVALID_REQUEST`）。
   * この索引は、スカラー列への `=`・`IS NOT DISTINCT FROM`・`IN (<式>, ...)`・`IN (<query>)`・`IS NULL`・`has(<配列式>, <列>)`・範囲比較（`<`、`<=`、`>`、`>=`、`BETWEEN`）、`Array(T)` 列への `has`・`has_any`・`has_all`、および複数索引列の `AND`・`OR`・`NOT` 結合（[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) で有効になった項を含む）によるパート内行オフセットの絞り込み（遅延実体化）に使い、`ORDER BY` の並べ替えには使われない。読み取りの結果および競合の条件（`(tenant_id, time_key の範囲)`）は変えない。
   * 1 テーブルあたりの索引数の上限は通常テーブルと同じく 64 とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * `TENANT KEY (<列>)`、`DEFAULT <式>`、`CHECK (<条件>)`、`AS (<式>) STORED` は通常テーブルと同じ規則で宣言できる。
-* **`TTL <timestamp式>`** は省略できる（省略時は自動削除しない）。
-  * 指定できる形は `<time_key列> + <正の INTERVAL 定数>` とし、期間の下限は [設定値の範囲](limits.ja.md#設定値の範囲) に従う（最小 `1 day`）。
-  * Append-Only テーブルは追記専用で行を更新しないため、列の TTL（`TTL ... SET ...`）は持たない（指定した場合は `INVALID_REQUEST`）。
-  * 期限を過ぎたデータは UTC 暦日単位でバックグラウンド自動削除し、多日併合済みの `.cpart` で先頭日だけが期限を過ぎた場合は論理期限下限の更新と 24 時間以内の先頭日トリミング書き直しを行う（[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)）。UTC 暦日単位の削除であるため、期限到達から最大 24 時間は行が残って読み取りからも見える。厳密に直近 N 日だけを読み取る場合は `WHERE` 条件で絞り込む。
-* `APPEND ONLY` の有無、`TENANT KEY`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は作成後に変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。`TTL` は `ALTER TABLE ... SET TTL` / `DROP TTL` でオンライン変更できる。
+* **`WITH (max_age = <値>)`（保持期間、任意、既定値 `NULL`）：** `TIME KEY` の列を基準にデータを保持する期間を、`WITH` 設定項目（[DDL の設定項目の書き方](schema-changes.ja.md#ddl-の設定項目の書き方)）として宣言する。省略時または `max_age = NULL` のときは自動削除しない。
+  * 非 `NULL` の `<値>` は、`INTERVAL` のリテラルと同じ書式の文字列リテラルで、**`'1 day'`（`86,400` 秒）の正の整数倍**（`'1 day'`、`'180 days'` など。[設定値の範囲](limits.ja.md#設定値の範囲)）でなければならない。日未満や端数を含む期間（`'12 hours'`、`'36 hours'`、`'7 days 12 hours'` など）、`0`、または負の値はエラー（`INVALID_VALUE`）とする。
+  * Append-Only テーブルは `TIME KEY` の UTC 暦日単位で不変 `.cpart` を分割・一括回収する列指向ストアであり、行ごとの任意の時刻式による削除も列の上書きも行わないため、行の `TTL (<timestamp式>)`、列の `TTL (<timestamp式>) SET <式>`、および `ALTER TABLE ... SET TTL` / `DROP TTL` は持たない（指定した場合はエラー `INVALID_REQUEST`。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
+  * `TIME KEY` の値が保持期限を過ぎたデータは UTC 暦日単位でバックグラウンド自動削除し、多日併合済みの `.cpart` で先頭日だけが保持期限を過ぎた場合は論理期限下限の更新と 24 時間以内の先頭日トリミング書き直しを行う（[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)）。UTC 暦日単位の削除であるため、期限到達から最大 24 時間は行が残って読み取りからも見える。厳密に直近 N 日だけを読み取る場合は `WHERE` 条件で絞り込む。
+* `APPEND ONLY` の有無、`TENANT KEY`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は作成後に変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。`max_age` は `ALTER TABLE <テーブル> SET (max_age = <値>)`（無期限化は `SET (max_age = NULL)`）でオンライン変更できる。
 * Append-Only テーブルの 1 行の大きさの上限は **1 MiB** とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。添付ファイルのような大きな値は通常テーブルに保存し、その参照 ID を入れる。
 
 ### 操作の規則
@@ -408,7 +413,7 @@ CREATE APPEND ONLY TABLE order_facts (
 * **`PURGE SUBJECT <式> FROM <テーブル>`：** `SUBJECT KEY` を宣言した Append-Only テーブルから、指定した被験者の行を消去する（未宣言または通常テーブルは `INVALID_REQUEST`）。
   * `<式>` は `SUBJECT KEY` の列と同じ型の式とし（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）、評価結果が `NULL` の場合はエラー（`INVALID_VALUE`）とする。
   * `TENANT KEY` を宣言したテーブルではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナントテーブルでは `tenant` を指定しないトランザクション（Global Shard）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。
-  * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文（および構造化 `AppendBatch`）や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[TTL 削除と範囲の削除](columnar-storage.ja.md#ttl-削除と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
+  * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文（および構造化 `AppendBatch`）や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
   * 必要な権限は対象テーブルの `PURGE` 権限（`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も必要）とし、テナントに縛られた JWT からの実行は常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。ノードが `DISK_FULL` の間は `DISK_FULL` で拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **`TRUNCATE TABLE` および `PURGE TENANT`：** 通常テーブルと同じく使える。コミット時点で読み取りから即座に見えなくなり、物理ファイルは上限時間内にディスクから消去する（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
 * **競合判定（OCC）：** `DEDUP KEY` を持たないテーブルへの `INSERT` と構造化 `AppendBatch` は読んだ範囲を持たず、他の並行追記と競合しない。`DEDUP KEY` を持つテーブルへの追記、`PURGE SUBJECT`、およびトランザクション内の `SELECT` の競合範囲は [競合の条件](transactions.ja.md#競合の条件) にある。

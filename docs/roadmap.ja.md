@@ -873,7 +873,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **作るもの**
 
-* `CREATE APPEND ONLY TABLE`、`TIME INDEX`、`TTL`、単一列等価検索用の `INDEX (<列>)`、および操作の規則（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[Table・Stream・Queue](design/objects.ja.md#tablestreamqueue)）（`TIME KEY` への改名、パート内転置 Roaring Bitmap 索引、`DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT` への拡張は [Milestone 26](#milestone-26append-only-テーブルの拡張と分析クエリ) で行う）。
+* `CREATE APPEND ONLY TABLE`、`TIME INDEX`、`TTL`、単一列等価検索用の `INDEX (<列>)`、および操作の規則（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[Table・Stream・Queue](design/objects.ja.md#tablestreamqueue)）（`TIME KEY` への改名、`TTL` から `WITH (max_age = ...)` / `system.tables.max_age` への置き換え、パート内転置 Roaring Bitmap 索引、`DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT` への拡張は [Milestone 26](#milestone-26append-only-テーブルの拡張と分析クエリ) で行う）。
 * Columnar Store（`.cpart`、内部連番 `_seq` を含む `(tenant_id, time_index, _seq)` 整列、UTC 日パーティション、Row Group、ZoneMap、**Binary Fuse Filter** による索引付き列の等価スキップフィルタ、**ALP** による `FLOAT64` の完全可逆圧縮を含む決定論的列圧縮、Active MemPart、フラッシュ・併合・書き直し・TTL 期限切れ削除ステップ、KV Store マニフェスト単一根への統合、OLTP キャッシュ隔離）（[列指向ストレージ](design/columnar-storage.ja.md)）（多日階層 `.cpart` 併合・先頭日 `TTL` トリミングとパート内転置 Roaring Bitmap 索引への刷新は [Milestone 26](#milestone-26append-only-テーブルの拡張と分析クエリ)）。
 * 構造化 `AppendBatch`（`ExecuteTxRequest.appends`、`AppendResult`、`appendIndex` / `rowIndex` メタデータ）（[設計方針](design/api.ja.md#設計方針)、[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[エラー](design/api.ja.md#エラー)）。
 * 列バッチによるフィルタ・`GROUP BY` 集計実行器、`TIME INDEX` 走査の早期打ち切り（`ORDER BY <time_index> DESC LIMIT N`）と `ORDER BY <time_index>` のページング、および時系列集計関数（`date_trunc`、`time_bucket`、`date_part`、`percentile`）（[ページング](design/api.ja.md#ページング)、[時刻](design/expressions.ja.md#時刻)、[集計関数](design/expressions.ja.md#集計関数)）（`date_trunc`・`date_part` のタイムゾーン引数必須化・`STRING` 式対応・`DATE` 対応と、`to_date`・`to_timestamp`・`parse_timestamp`・`add_months` の追加は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で行う）。
@@ -911,7 +911,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **作るもの**
 
-* 変更できるものと、できないもの（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[主キーと `TENANT KEY`](design/schema-changes.ja.md#主キーと-tenant-key)）。通常テーブルと Append-Only テーブルの両方の、すぐ終わる操作を対象とする（Append-Only テーブルの `SET TTL` / `DROP TTL` を含む。`TIMESTAMP` のタイムゾーン変更に関する `ALTER COLUMN` 規則の廃止は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で行う）。
+* 変更できるものと、できないもの（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[主キーと `TENANT KEY`](design/schema-changes.ja.md#主キーと-tenant-key)）。通常テーブルと Append-Only テーブルの両方の、すぐ終わる操作を対象とする（Append-Only テーブルの `SET TTL` / `DROP TTL` を含む。`TIMESTAMP` のタイムゾーン変更に関する `ALTER COLUMN` 規則の廃止は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で、[Milestone 26](#milestone-26append-only-テーブルの拡張と分析クエリ) で Append-Only テーブルの保持期間変更は `ALTER TABLE ... SET (max_age = ...)` に置き換える）。
 * 参照されている列の規則（[参照されている列](design/schema-changes.ja.md#参照されている列)）。
 * 実行中のトランザクションへの影響（[実行中のトランザクションへの影響](design/schema-changes.ja.md#実行中のトランザクションへの影響)）。
 
@@ -998,7 +998,7 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 
 **作るもの**
 
-* Consumer の定義と、フィルタ（[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)）（`filter` と `unmatched_*` の廃止、`START AT` 句の分離、1 オブジェクト完結の `CREATE QUEUE` への競合ワークキュー分離、グローバル対象の `max_inflight`、`ack_wait` 期限切れバックオフ、および DLQ 保持既定値の無制限化は [Milestone 25](#milestone-25型付き-stream-と即時-alter-stream) で行う）。
+* Consumer の定義と、フィルタ（[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)）（`filter` と `unmatched_*` の廃止、`START AT` 句の分離と `WITH (...)` 設定句への統一、1 オブジェクト完結の `CREATE QUEUE` への競合ワークキュー分離、グローバル対象の `max_inflight`、`ack_wait` 期限切れバックオフ、および DLQ 保持既定値の無制限化は [Milestone 25](#milestone-25型付き-stream-と即時-alter-stream) で行う）。
 * イベントの状態と、`receipt`（[イベントの状態](design/consumers.ja.md#イベントの状態)）。
 * `Consume` と `Settle`（[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)）。未可視イベントの `CANCEL` と `EXTEND` を含む。
 * 配信と順序（[配信と順序](design/consumers.ja.md#配信と順序)）。テナントの間の公平な配信、`max_inflight_per_tenant`、順序キーによる直列配信、再配信の待ち時間を含む。
@@ -1063,7 +1063,7 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 **作るもの**
 
 * `Control` RPC と、運用制御の文の送り方（[文の送り方](design/sql.ja.md#文の送り方)）、および `Control` のテナントの規則（[トランザクションの外の RPC](design/tenants.ja.md#トランザクションの外の-rpc)）。`osmia sql` からの送り方を含む（[`osmia sql`](design/cli.ja.md#osmia-sql)）。
-* `Schedule` の定義（`TENANT KEY` を宣言していないグローバル Stream またはグローバル Queue のみを対象とすることの検査、および対象の全通常列省略可能検査を含む）、型付きイベントシステム列（`_schedule`・`_scheduled_at`・`_schedule_trigger` および `DeliveredMessage` の対応フィールド）への発火属性記録、自動発火、`TRIGGER SCHEDULE`、`PAUSE SCHEDULE` / `RESUME SCHEDULE`、`DROP SCHEDULE`、および `DROP { STREAM | QUEUE }`・`ALTER { STREAM | QUEUE }` 時の依存検査（[Schedule](design/schedules.ja.md)、[Stream を読む](design/streams.ja.md#stream-を読む)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[削除](design/schema-changes.ja.md#削除)）。
+* `Schedule` の定義（`CREATE SCHEDULE ... ON <stream|queue> WITH (...)`、`TENANT KEY` を宣言していないグローバル Stream またはグローバル Queue のみを対象とすることの検査、および対象の全通常列省略可能検査を含む）、型付きイベントシステム列（`_schedule`・`_scheduled_at`・`_schedule_trigger` および `DeliveredMessage` の対応フィールド）への発火属性記録、自動発火、`TRIGGER SCHEDULE`、`PAUSE SCHEDULE` / `RESUME SCHEDULE`、`DROP SCHEDULE`、および `DROP { STREAM | QUEUE }`・`ALTER { STREAM | QUEUE }` 時の依存検査（[Schedule](design/schedules.ja.md)、[Stream を読む](design/streams.ja.md#stream-を読む)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[削除](design/schema-changes.ja.md#削除)）。
 * 定義ファイルの更新：`defs/statements.txtpb`（`CREATE / ALTER / DROP / PAUSE / RESUME / TRIGGER SCHEDULE`、`PAUSE / RESUME QUEUE`）、`defs/systemviews.txtpb`（`system.streams` の旧 `cron_*` 列の削除と `system.schedules`（`target_kind`・`target_schema`・`target_name`・`blocked_reason = 'BUFFER_FULL'`）の追加）、`defs/metrics.txtpb`（`osmia_stream_cron_*` から `osmia_schedule_*` への置き換え）、`defs/keys.txtpb`（`stream_state` から `schedule_state` への置き換え）。
 * Consumer および Queue の一時停止（[一時停止](design/consumers.ja.md#一時停止)、[一時停止](design/queues.ja.md#一時停止)）。
 * テスト用サービスの、仮想時計の読み取りと固定（`GetClock`、`FreezeClock`、`UnfreezeClock`）（[テスト用サービス](design/api.ja.md#テスト用サービス)、[開発とテスト](design/operations.ja.md#開発とテスト)）。cron の分の境目と夏時間の切り替えを、`--in-memory` のサーバーに対するテストで確かめるためである。
@@ -1231,7 +1231,7 @@ Stream の文字列 `TYPE`・`BYTES` ペイロード・`retention = 'WORKQUEUE'`
 * 型付き `CREATE STREAM` と `CREATE QUEUE`・後置 `TENANT KEY (<列>)`・非強制 `LINK` 統一：`0..1,000` 個の通常列・`STORED` 生成列、閉じ括弧直後の任意の `TENANT KEY (<列>)`（省略時は Global Shard のグローバル対象）、`0..64` 個の `CHECK` 制約、同一テナント型通常テーブル（グローバル対象では `GLOBAL` 通常テーブル）または `SHARED` 通常テーブルへの非強制 `LINK`、Stream の 4 保持設定（`retention` を廃止）と Queue の 12 設定（単一 `ObjectID` による競合消費・DLQ・完了記録内包、`ACK` / DLQ 移行時の即時回収、`CREATE CONSUMER` / `SEEK` の `OBJECT_NOT_FOUND` 拒否）、ならびに `DROP QUEUE`・`TRUNCATE QUEUE`・名目型とテーブルの依存検査（[`CREATE STREAM`](design/streams.ja.md#create-stream)、[`CREATE QUEUE`](design/queues.ja.md#create-queue)、[削除](design/schema-changes.ja.md#削除)）。
 * `.seg` 列 ID タグ付き TLV 格納と物理書き換えなしの即時オンライン `ALTER STREAM` / `ALTER QUEUE`：`SET (...)`、既存 Stream・Queue への即時 `ADD COLUMN`（`origin_default` 補完）・`DROP COLUMN`・`RENAME`・`ALTER COLUMN`・`ADD / DROP LINK`・`DROP CONSTRAINT`・追加列に対する $O(1)$ `ADD CHECK`、および `system.streams`（`scope`・`tenant_type`・`tenant_key_column`）・`system.stream_columns`・`system.stream_constraints`・`system.queues`・`system.queue_tenants`・`system.queue_columns`・`system.queue_constraints`・`system.links`（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[システムビュー](design/system-views.ja.md)）。
 * 型付き同期 `EMIT`・構造化 `EmitMutation.target` と純粋利用者 `_headers`・11 個の型付きイベントシステム列：`TENANT KEY` Stream・Queue への同一 `TenantKey` トランザクションからの発行とグローバル Stream・Queue への Global Shard トランザクションからの発行、満杯時の `BUFFER_FULL`（旧 `STREAM_FULL` を退役）、`NOT NULL` / `CHECK` 違反時の統一 `objectType`（`"table" | "stream" | "queue"`）・`objectName` メタデータ、DB 予約キーを持たない純粋利用者 `_headers`、ならびに `FROM <stream>`・`Query` 専用の未決着読み取り面 `FROM <consumer|queue>`（基本 11 列＋配送状態 7 列 `_state`・`_delivered_at`・`_due_at`・`_deliver_count`・`_defer_count`・`_redrive_count`・`_last_error`＋定義列と非強制 `LINK`、`ExecuteTx` / `Transaction` での `INVALID_REQUEST` 拒否、`ORDERING_KEY`・`DELIVERY_STATE`・`EVENT_SEQ` の静的走査パスと `_seq`／処理中限定 `_due_at` キー順ページング）・`scheduled_events(<stream|queue>)`（`_seq`・`_name`・`_event_id` による範囲絞り込みを含む）・`dead_letters(<consumer|queue>)`（正規列順 `_dead_lettered_at, _dead_letter_reason, _deliver_count, _defer_count, _redrive_count, _last_error` と `_ordering_key` による範囲絞り込みを含む）・`REDRIVE FROM dead_letters(<consumer|queue>) [AS ...] [WHERE ...] [LIMIT ...] [RETURNING ...]`・`DELETE FROM dead_letters(<consumer|queue>)`・`osmia dlq <redrive|delete> <consumer|queue>`（Queue の `REDRIVE` における `max_size` / `max_size_per_tenant` 上限検査を含む）の統一（[`EMIT`](design/streams.ja.md#emit)、[未決着イベントを読む](design/consumers.ja.md#未決着イベントを読む)、[Queue を読む](design/queues.ja.md#queue-を読む)、[再投入](design/consumers.ja.md#再投入)）。
-* Consumer の `START AT` 分離・`max_inflight*` 値域統一・`ack_wait` 期限切れバックオフ：`CREATE CONSUMER <consumer> ON <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <リテラル> }] [(...)]` への初期位置句分離、`TENANT KEY` 対象の `max_inflight_per_tenant`（`1..10,000` に引き締め、既存 `consumer_ddl_test.go` の上限境界テストを更新）とグローバル対象の `max_inflight`（`1..10,000`）の分離、`ack_wait` 期限切れ到達時の即時 `receipt` 失効と `deliver_count < max_deliver` での指数バックオフ適用（既存 `consumers_test.go` / `consumers_lifecycle_test.go` をバックオフ経過後の再配信検査へ更新）、`dead_letter_max_age`・`dead_letter_max_size` 既定値の `NULL` 化、および `SubscribeInit.target` による Consumer・Queue 共通 `Consume`（[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)、[配信と順序](design/consumers.ja.md#配信と順序)）。
+* Consumer の `START AT` 分離・`WITH (...)` 統一・`max_inflight*` 値域統一・`ack_wait` 期限切れバックオフ：`CREATE CONSUMER <consumer> ON <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <リテラル> }] [WITH (...)]` への初期位置句分離と `WITH` 設定句統一、`TENANT KEY` 対象の `max_inflight_per_tenant`（`1..10,000` に引き締め、既存 `consumer_ddl_test.go` の上限境界テストを更新）とグローバル対象の `max_inflight`（`1..10,000`）の分離、`ack_wait` 期限切れ到達時の即時 `receipt` 失効と `deliver_count < max_deliver` での指数バックオフ適用（既存 `consumers_test.go` / `consumers_lifecycle_test.go` をバックオフ経過後の再配信検査へ更新）、`dead_letter_max_age`・`dead_letter_max_size` 既定値の `NULL` 化、および `SubscribeInit.target` による Consumer・Queue 共通 `Consume`（[`CREATE CONSUMER`](design/consumers.ja.md#create-consumer)、[配信と順序](design/consumers.ja.md#配信と順序)）。
 * 対象を明示した決着・取り消し・`DEFER`・構造化 `DeadLetterMutation.target`：`ACK / NAK / DEFER / TERM ON <consumer|queue> <receipt>`・`CANCEL ON <stream|queue> <receipt>` および必須の `Settlement.target`、`'DEFERRED'` 状態と `max_defer`、ならびに指定した Consumer または Queue の DLQ へ直接投入する `DeadLetterMutation.target`（[`ACK` / `NAK` / `DEFER` / `TERM`](design/consumers.ja.md#ack--nak--defer--term)、[DLQ](design/consumers.ja.md#dlq)）。
 * 定義ファイルと Protobuf の更新：`defs/reasons.txtpb`（`STREAM_FULL` を `retired` に移し `BUFFER_FULL` を追加、`objectType` に `"queue"` を追加）、`defs/statements.txtpb`（`CREATE / ALTER / DROP / TRUNCATE QUEUE`、`DEFER`、`REDRIVE` の名前解決区分更新）、`defs/systemviews.txtpb`（`system.streams` の `retention`・`unmatched_*` と `system.consumers.filter` および `system.inflight` の退役、`system.consumers`・`system.consumer_tenants`・`system.queues`・`system.queue_tenants` への `delivering_count`・`retry_waiting_count`・`deferred_count` 追加と `system.queue_columns`・`system.queue_constraints`、`EXPLAIN.key_type` の `'EVENT_SEQ'`・`'DELIVERY_STATE'`・`'ORDERING_KEY'`）、`defs/metrics.txtpb`（`state` ラベル付き `osmia_delivery_inflight_events` を含む `osmia_buffer_*`・`osmia_emitted_events_total`・`osmia_delivery_*` 等への共通化）、`proto/osmia/v1/database_service.proto`（`EmitMutation.target`、`SubscribeInit.target`、`DeadLetterMutation.target`、`Settlement.target` / `defer`）、`proto/internal/v1/`。
 
@@ -1248,7 +1248,7 @@ Stream の文字列 `TYPE`・`BYTES` ペイロード・`retention = 'WORKQUEUE'`
 
 **完了の条件**
 
-* 旧 `CREATE STREAM s (<項目> = <値>)`、`retention`、`EMIT ... TYPE ... [PAYLOAD ...]`、`CREATE / ALTER CONSUMER` の設定リスト内 `start_at` と `filter`、`_tenant` を含む未定義システム列名、グローバル対象への `max_size_per_tenant` / `max_inflight_per_tenant`、`TENANT KEY` 対象への `max_inflight`、`10,000` を超える `max_inflight_per_tenant` / `max_inflight`、および Queue に対する `CREATE CONSUMER` / `SEEK CONSUMER` がすべて定めた `reason` で拒否される。
+* 旧 `CREATE STREAM s (<項目> = <値>)`、旧 `CREATE CONSUMER c ON s (<項目> = <値>)`、`retention`、`EMIT ... TYPE ... [PAYLOAD ...]`、`CREATE / ALTER CONSUMER` の設定リスト内 `start_at` と `filter`、`_tenant` を含む未定義システム列名、グローバル対象への `max_size_per_tenant` / `max_inflight_per_tenant`、`TENANT KEY` 対象への `max_inflight`、`10,000` を超える `max_inflight_per_tenant` / `max_inflight`、および Queue に対する `CREATE CONSUMER` / `SEEK CONSUMER` がすべて定めた `reason` で拒否される。
 * 複数の `TENANT TYPE` を持つ `TENANT KEY` Stream・Queue とグローバル Stream・Queue（名目型、`DECIMAL`、`Struct`、`Array`、`STORED` 生成列、`CHECK` 制約、0 列グローバル対象を含む）について、`EMIT`（単発・複数行・`FROM` 一括・列省略・構造化 `EmitMutation`）、`FROM <stream>`、`Query` 専用の `FROM <consumer>` と `FROM <queue>`（`ExecuteTx` / `Transaction` での `INVALID_REQUEST` 拒否と `ORDERING_KEY`・`DELIVERY_STATE`・`EVENT_SEQ` キー順ページングを含む）、`scheduled_events()`、`Consume`、`dead_letters()`、`REDRIVE FROM dead_letters()`（`RETURNING` と Queue 容量上限検査を含む）、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、`osmia dlq` が同じ型システムと普遍列順の `_` 始まりシステム列で一貫して動作し、異種 `TENANT TYPE` の混同や `NOT NULL` / `CHECK` 違反（統一 `objectType`・`objectName` 付き）が拒否される（TX-5、TN-1、TN-2）。
 * 規模の検査：保持中・未可視・DLQ に多数のイベントがある Stream および Queue に対して、許可されたすべての `ALTER STREAM` / `ALTER QUEUE` にかかる時間がイベント件数によらない。`ADD COLUMN` 前に発行・退避されたイベントの読み取りと配信が追加時点の既定値（または `NULL`）を返し、`DROP COLUMN` した列が現れない。
 * Queue で `ACK` または DLQ 移行したイベントが `FROM <queue>` と `max_size` / `max_size_per_tenant` から即座に除かれること、および `ack_wait` 期限切れ後の再配信に `retry_delay_min`〜`retry_delay_max` の指数バックオフが適用されることが確かめられる。
@@ -1258,7 +1258,7 @@ Stream の文字列 `TYPE`・`BYTES` ペイロード・`retention = 'WORKQUEUE'`
 
 ### Milestone 26：Append-Only テーブルの拡張と分析クエリ
 
-Append-Only テーブルの時間軸宣言を `TIME KEY` に統一し、`.cpart` の索引をパート内転置 Roaring Bitmap 索引（`Array(T)` 対応）へ刷新するとともに、多日階層 `.cpart` 併合と先頭日 `TTL` トリミング、事象日スコープの `DEDUP KEY`（`ON CONFLICT DO NOTHING`）、被験者単位の消去を行う `SUBJECT KEY` と `PURGE SUBJECT`、および `AGG(...) FILTER (WHERE ...)`・`GROUP BY ... FILL`・決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`）を単一ノード構成で完成させる。
+Append-Only テーブルの時間軸宣言を `TIME KEY` に、保持期間設定を `WITH (max_age = ...)` / `ALTER TABLE ... SET (max_age = ...)`（および `system.tables.max_age`）に統一し、`.cpart` の索引をパート内転置 Roaring Bitmap 索引（`Array(T)` 対応）へ刷新するとともに、多日階層 `.cpart` 併合と先頭日保持期限トリミング、事象日スコープの `DEDUP KEY`（`ON CONFLICT DO NOTHING`）、被験者単位の消去を行う `SUBJECT KEY` と `PURGE SUBJECT`、および `AGG(...) FILTER (WHERE ...)`・`GROUP BY ... FILL`・決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`）を単一ノード構成で完成させる。
 
 **前提と並行実行**
 
@@ -1267,14 +1267,14 @@ Append-Only テーブルの時間軸宣言を `TIME KEY` に統一し、`.cpart`
 
 **作るもの**
 
-* `TIME KEY` への統一とパート内転置 Roaring Bitmap 索引・多日階層 `.cpart` 併合：`TIME INDEX` を廃止して `TIME KEY (<列>)` に統一し、`.cpart` の Binary Fuse 等価スキップフィルタをソート済み辞書＋パート内行オフセット（`0 .. total_rows - 1`）の圧縮 Roaring Bitmap 索引（スカラー列の `=`・`IN`・`IS NULL`・範囲比較・`<列> IS NOT DISTINCT FROM <式>`・`has(<配列式>, <列>)`、`Array(T)` 列の `has`・`has_any`・`has_all`、および `AND`・`OR`・`NOT` 結合による遅延実体化）へ置き換え、過去の完了済み日次 `.cpart` の多日階層併合（`[min_day, max_day]` 上限付き）と先頭日 `TTL` 期限切れ時の論理期限下限 `expired_before_ts` 更新＋24 時間以内のトリミング書き直しを実装する（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[索引の選び方](design/sql.ja.md#索引の選び方)、[パーティションとファイル構造](design/columnar-storage.ja.md#パーティションとファイル構造)、[書き込み・スナップショット・併合](design/columnar-storage.ja.md#書き込みスナップショット併合)、[TTL 削除と範囲の削除](design/columnar-storage.ja.md#ttl-削除と範囲の削除)）。
+* `TIME KEY`・`WITH (max_age = ...)` への統一とパート内転置 Roaring Bitmap 索引・多日階層 `.cpart` 併合：`TIME INDEX` を廃止して `TIME KEY (<列>)` に統一し、Append-Only テーブルの旧 `TTL <式>` / `SET TTL` / `DROP TTL` を廃止して `'1 day'` の正の整数倍（または `NULL`）をとる `WITH (max_age = <値>)` / `ALTER TABLE ... SET (max_age = <値>)` へ統一する（あわせて `sql/syntax` の通常テーブル用 `TTL (<timestamp式>)` をタプル内要素および外側括弧必須の文法へ引き締める）。`.cpart` の Binary Fuse 等価スキップフィルタをソート済み辞書＋パート内行オフセット（`0 .. total_rows - 1`）の圧縮 Roaring Bitmap 索引（スカラー列の `=`・`IN`・`IS NULL`・範囲比較・`<列> IS NOT DISTINCT FROM <式>`・`has(<配列式>, <列>)`、`Array(T)` 列の `has`・`has_any`・`has_all`、および `AND`・`OR`・`NOT` 結合による遅延実体化）へ置き換え、過去の完了済み日次 `.cpart` の多日階層併合（`[min_day, max_day]` 上限付き）と先頭日 `max_age` 期限切れ時の論理期限下限 `expired_before_ts` 更新＋24 時間以内のトリミング書き直しを実装する（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[索引の選び方](design/sql.ja.md#索引の選び方)、[パーティションとファイル構造](design/columnar-storage.ja.md#パーティションとファイル構造)、[書き込み・スナップショット・併合](design/columnar-storage.ja.md#書き込みスナップショット併合)、[保持期限と範囲の削除](design/columnar-storage.ja.md#保持期限と範囲の削除)）。
 * 事象日スコープの `DEDUP KEY` と `SUBJECT KEY` / `PURGE SUBJECT`：KV Store を汚さない `.cpart` 事象日 Dedup 索引＋Active MemPart 照合による `DEDUP KEY (<列>, ...)`（`INSERT ... ON CONFLICT DO NOTHING`・`AppendBatch.on_conflict`・24 バイト OCC 重複排除点と `keyType = 'DEDUP_KEY'`）、ならびに `.cpart` 内 `_lsn` 列・被験者 Binary Fuse Filter・`<epoch_hour>` プレフィックス付き `columnar_subject_tombstone`・6 時間窓 Coalesced Batch Rewrite・エポック単位の KV `DeleteRange` 一括消去・未回収上限 `SERVER_BUSY`（`limit = 'pending_subject_tombstones'`）による `SUBJECT KEY (<列>)` と `PURGE SUBJECT <式> FROM <テーブル>`（[宣言と制約の規則](design/tables.ja.md#宣言と制約の規則)、[操作の規則](design/tables.ja.md#操作の規則)、[設計方針](design/api.ja.md#設計方針)、[競合の条件](design/transactions.ja.md#競合の条件)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
 * 条件付き集計・時系列バケット補完・決定論的スケッチ集計：全集計関数の `AGG(...) FILTER (WHERE <条件>)`（短絡評価を含む）、`GROUP BY <時刻バケット> FILL FROM <開始> TO <終了> STEP <間隔> [TIME ZONE <tz式>]`（`date_trunc` バケットでの `TIME ZONE` 必須化と `$<名前>` を含む `STRING` 式対応、`time_bucket` バケットでの `TIME ZONE` 禁止、100,000 バケット上限、および単調 `TIME KEY` バケットの `O(1)` メモリストリーミング実行）、`xxHash64(seed = 0)` Sparse-to-Dense HyperLogLog（$p = 14$）による `approx_count_distinct(x)`、および IEEE 754 静的指数・上位仮数バケット＋厳密 `min`/`max` による `approx_percentile(x, p)`（`CROSS TENANT` シャード横断部分スケッチ結合を含む）（[評価の順](design/expressions.ja.md#評価の順)、[集計関数](design/expressions.ja.md#集計関数)、[時系列バケットの補完（`GROUP BY ... FILL`）](design/sql.ja.md#時系列バケットの補完group-by--fill)）。
-* 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`PURGE SUBJECT` の追加）、`defs/functions.txtpb`（`approx_count_distinct`・`approx_percentile` の追加）、`defs/systemviews.txtpb`（`system.tables` の `time_key_column`・`dedup_key_columns`・`subject_key_column`・`ttl_expr` と `EXPLAIN.key_type = 'TIME_KEY'`）、`defs/keys.txtpb`（`columnar_subject_tombstone` の追加）、`defs/metrics.txtpb`、`proto/osmia/v1/database_service.proto`（`AppendBatch.on_conflict`）、`proto/internal/v1/`。
+* 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`PURGE SUBJECT` の追加）、`defs/functions.txtpb`（`approx_count_distinct`・`approx_percentile` の追加）、`defs/systemviews.txtpb`（`system.tables` の `time_key_column`・`dedup_key_columns`・`subject_key_column` と旧 `ttl_interval` から `max_age` への置き換え、および `EXPLAIN.key_type = 'TIME_KEY'`）、`defs/keys.txtpb`（`columnar_subject_tombstone` の追加）、`defs/metrics.txtpb`、`proto/osmia/v1/database_service.proto`（`AppendBatch.on_conflict`）、`proto/internal/v1/`。
 
 **後に回すもの**
 
-* `PURGE SUBJECT`・多日併合 `.cpart` 先頭日 `TTL` トリミングを含む 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の `PURGE SUBJECT` 拒否・Rewrite 待機（[Milestone 29](#milestone-29ディスクの空き)）。
+* `PURGE SUBJECT`・多日併合 `.cpart` 先頭日 `max_age` トリミングを含む 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の `PURGE SUBJECT` 拒否・Rewrite 待機（[Milestone 29](#milestone-29ディスクの空き)）。
 * バックアップと復元での拡張済み Columnar Store の照合（[Milestone 30](#milestone-30バックアップと復元)）。
 * テーブルの `PURGE` 権限と監査、およびテナント束縛 JWT からの `PURGE SUBJECT` 拒否（[Milestone 31](#milestone-31認証と権限)、[Milestone 32](#milestone-32外部の-jwt)）。
 * 既存 Append-Only テーブルへのオンライン `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND`（[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)）と、Append-Only テーブルを読む元または入れる先とする `INSERT ... SELECT IN BACKGROUND`（32 パーティション塊分割・バックプレッシャ付き）（[Milestone 36](#milestone-36dml-のジョブと通常テーブルの-ttl)）。
@@ -1283,12 +1283,12 @@ Append-Only テーブルの時間軸宣言を `TIME KEY` に統一し、`.cpart`
 
 **完了の条件**
 
-* 旧 `TIME INDEX` 構文が拒否され、`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の型・非 `Nullable`・変更不可規則および `ALTER TABLE` 制約が適合テストを通る。
-* 索引と多日併合の照合：スカラー列および `Array(T)` 列の転置 Roaring Bitmap 索引を持つ Append-Only テーブルと索引のないテーブルに複数 UTC 日にまたがる同じ行を入れ、フラッシュ・多日階層併合・先頭日 `TTL` トリミングの前後で、`AND` / `OR` / `NOT`、範囲比較、`IS NULL`、`has` / `has_any` / `has_all`、`<列> IS NOT DISTINCT FROM $p`（`NULL` と非 `NULL`）、`has($arr, <列>)`（空配列と複数要素）、`OPTIONAL` 条件、`ORDER BY <time_key>` ページングの結果が常に一致し、同一操作列で `.cpart` の SHA-256 ファイル名が一致する（TX-5、CL-2、CL-3）。
+* 旧 `TIME INDEX` 構文、Append-Only テーブルへの `TTL` / `SET TTL` / `DROP TTL`、通常テーブルへの `WITH (...)` / `ALTER TABLE ... SET (...)`、および `'1 day'` の正の整数倍でない `max_age` が拒否され、`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY`・`WITH (max_age = ...)` の規則および `ALTER TABLE` 制約が適合テストを通る。
+* 索引と多日併合の照合：スカラー列および `Array(T)` 列の転置 Roaring Bitmap 索引を持つ Append-Only テーブルと索引のないテーブルに複数 UTC 日にまたがる同じ行を入れ、フラッシュ・多日階層併合・先頭日 `max_age` トリミングの前後で、`AND` / `OR` / `NOT`、範囲比較、`IS NULL`、`has` / `has_any` / `has_all`、`<列> IS NOT DISTINCT FROM $p`（`NULL` と非 `NULL`）、`has($arr, <列>)`（空配列と複数要素）、`OPTIONAL` 条件、`ORDER BY <time_key>` ページングの結果が常に一致し、同一操作列で `.cpart` の SHA-256 ファイル名が一致する（TX-5、CL-2、CL-3）。
 * `DEDUP KEY` を持つテーブルで、同一テナント・同一 `TIME KEY` UTC 暦日内の重複（単発・同一バッチ内重複・並行トランザクション・フラッシュおよび多日併合後）が `UNIQUE_VIOLATION` または `ON CONFLICT DO NOTHING` / `ON_CONFLICT_DO_NOTHING` で正しく処理され、異なる UTC 暦日の同一キーは両方保持される（CL-1）。
 * `PURGE SUBJECT` のコミット直後に該当被験者の確定済み行と同一トランザクション内の先行追記行が見えなくなり、同一トランザクションの後続追記行と他被験者・他テナントの行が残り、仮想時計で 6 時間窓 Coalesced Batch Rewrite と `<epoch_hour>` の KV `DeleteRange` が完了した後に `.cpart` と KV Store から該当被験者のバイト列と Tombstone が消える（CL-1、CL-4）。
 * `AGG(...) FILTER (WHERE ...)`（0 で割る引数式の短絡評価を含む）、夏時間遷移をまたぐ `GROUP BY ... FILL`（単調 `TIME KEY` バケットの定数作業メモリ実行と `100,000` バケット上限超過の `SIZE_LIMIT_EXCEEDED` を含む）、および入力順・バッチ分割・シャード分割を変えたときの `approx_count_distinct`・`approx_percentile` のビット単位完全一致が確かめられる。
-* 検証ハーネスを更新し、複数の `TENANT TYPE`・複数テナント・複数日にまたがる並行 `INSERT` / `AppendBatch`（`DEDUP KEY` 付きを含む）・`PURGE SUBJECT`・`TRUNCATE`・`PURGE TENANT`・多日併合・`TTL` トリミング・スケッチ集計の負荷の下で、TX-2〜TX-5、CL-1〜CL-4、TN-1、TN-2、およびチェックポイント再生照合がすべて通る。
+* 検証ハーネスを更新し、複数の `TENANT TYPE`・複数テナント・複数日にまたがる並行 `INSERT` / `AppendBatch`（`DEDUP KEY` 付きを含む）・`PURGE SUBJECT`・`TRUNCATE`・`PURGE TENANT`・多日併合・`max_age` トリミング・スケッチ集計の負荷の下で、TX-2〜TX-5、CL-1〜CL-4、TN-1、TN-2、およびチェックポイント再生照合がすべて通る。
 
 ### Milestone 27：テナントの遮断と自動採番の設定
 
@@ -1368,7 +1368,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* 書き込みを断る閾値と、その間の振る舞い（[ディスクの空きと書き込みの失敗](design/operations.ja.md#ディスクの空きと書き込みの失敗)）。容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`DROP OUTBOX`、`PURGE TENANT`、Append-Only テーブルの `TTL` 削除）、`UNFENCE TENANT` と `PURGE TENANT` を伴う `FENCE TENANT`、および `ACK` / `NAK` / `DEFER` / `TERM` の受け入れと、Schedule および宛先 `DISK_FULL` 時の非同期 Outbox 配送待機を含む。
+* 書き込みを断る閾値と、その間の振る舞い（[ディスクの空きと書き込みの失敗](design/operations.ja.md#ディスクの空きと書き込みの失敗)）。容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`DROP OUTBOX`、`PURGE TENANT`、Append-Only テーブルの `max_age` 削除）、`UNFENCE TENANT` と `PURGE TENANT` を伴う `FENCE TENANT`、および `ACK` / `NAK` / `DEFER` / `TERM` の受け入れと、Schedule および宛先 `DISK_FULL` 時の非同期 Outbox 配送待機を含む。
 * 消したデータが、WAL とデータディレクトリ（KV Store・Columnar Store・Stream Store のすべてのファイル）から消えるまでの上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。この時点にある、データを消す文で確かめる。データを消す文が増える Milestone で、広げる。
 
 **後に回すもの**
@@ -1428,7 +1428,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **作るもの**
 
 * 認証が有効になる条件と、TLS（[既定の状態](design/security.ja.md#既定の状態)）。
-* 静的トークン（`CREATE TOKEN` / `ALTER TOKEN` / `DROP TOKEN`、`osmia_tok_<43文字>` と `sha256` 検証子登録、`system.tokens.sha256`）と、最初の管理者（[静的トークン](design/security.ja.md#静的トークン)、[最初の管理者](design/security.ja.md#最初の管理者)）。`--admin-token` の正規形式検査と `osmia create-admin-token`、ならびに `defs/statements.txtpb`（`CREATE TOKEN`・`ALTER TOKEN`）と `defs/systemviews.txtpb`（`system.tokens.sha256`）の更新を含む。
+* 静的トークン（`CREATE TOKEN ... WITH (...)` / `ALTER TOKEN ... SET (...)` / `DROP TOKEN`、`osmia_tok_<43文字>` と `sha256` 検証子登録、`system.tokens.sha256`）と、最初の管理者（[静的トークン](design/security.ja.md#静的トークン)、[最初の管理者](design/security.ja.md#最初の管理者)）。`--admin-token` の正規形式検査と `osmia create-admin-token`、ならびに `defs/statements.txtpb`（`CREATE TOKEN`・`ALTER TOKEN`）と `defs/systemviews.txtpb`（`system.tokens.sha256`）の更新を含む。
 * ロールと権限（[権限](design/security.ja.md#権限)、[組み込みのロール](design/security.ja.md#組み込みのロール)）。
 * 認証情報とテナント ID（[テナント ID を指定できる認証情報](design/tenants.ja.md#テナント-id-を指定できる認証情報)、[読み書きできる範囲](design/tenants.ja.md#読み書きできる範囲)）。
 * システムビューの閲覧範囲と、`/metrics` の認証（[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)、[エンドポイントと認証](design/operations.ja.md#エンドポイントと認証)）。
@@ -1462,7 +1462,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* トークン発行元 `CREATE TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`（8 項目：`issuer`・`jwks_url`・`audience`・`roles`・`subject`・`role_claim`・`tenant_type`・`tenant_claim`、`(issuer, audience)` 排他規則、発行元別 JWKS キャッシュ、15 段階 `authfailures` 順序、`DROP ROLE` / 最後の `admin` 検査との統合、`system.token_issuers` 11 列）と、JWT の検証（[外部の認証基盤が発行する JWT](design/security.ja.md#外部の認証基盤が発行する-jwt)）。
+* トークン発行元 `CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> WITH (...)` / `ALTER TOKEN ISSUER <発行元> SET (...)` / `DROP TOKEN ISSUER`（不変の `FOR <issuer>` と可変の `WITH` 7 項目：`jwks_url`・`audience`・`roles`・`subject`・`role_claim`・`tenant_type`・`tenant_claim`、`(issuer, audience)` 排他規則、発行元別 JWKS キャッシュ、15 段階 `authfailures` 順序、`DROP ROLE` / 最後の `admin` 検査との統合、`system.token_issuers` 11 列）と、JWT の検証（[外部の認証基盤が発行する JWT](design/security.ja.md#外部の認証基盤が発行する-jwt)）。
 * テナント（種類と ID の組）に縛られた JWT の規則（[テナント ID を指定できる認証情報](design/tenants.ja.md#テナント-id-を指定できる認証情報)、[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)）。
 * 認証マニフェスト `auth.toml`（`[[token]]` と `[[token_issuer]]`、`{ env = "<変数名>" }` による型付き環境変数参照を含む）と `osmia auth sync`（`--dry-run`、および単一 `ExecuteCatalogTx` による静的トークン（予約名 `admin` を除く）とトークン発行元の追加・更新・削除の原子的収束）（[`osmia auth`](design/cli.ja.md#osmia-auth)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に `auth sync` を加える。
 
@@ -1568,7 +1568,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * バックグラウンドの `UPDATE` と `DELETE`（[バックグラウンドの `UPDATE` と `DELETE`](design/jobs.ja.md#バックグラウンドの-update-と-delete)）。
 * バックグラウンドの `INSERT ... SELECT`（[バックグラウンドの `INSERT ... SELECT`](design/jobs.ja.md#バックグラウンドの-insert--select)）。
 * 復元した DB でのジョブの状態と、`PURGE TENANT` のジョブへの拡張（[状態と操作](design/jobs.ja.md#状態と操作)、[`TRUNCATE` と `PURGE`](design/tenants.ja.md#truncate-と-purge)）。
-* 通常テーブルの行の TTL と列の TTL（宣言、`LINK` DAG の子→親順と自己参照木の同一チャンク内一括検査を含むバックグラウンドの削除・上書き、`ALTER TABLE` での設定・変更・解除、参照されている列の規則、制約・リンク違反時のスキップと監視指標）（[通常テーブルの行の TTL と列の TTL](design/tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。
+* 通常テーブルの行の TTL と列の TTL（タプル内の行 `TTL (<timestamp式>)` および列の `TTL (<timestamp式>) SET <式>` 宣言、`LINK` DAG の子→親順と自己参照木の同一チャンク内一括検査を含むバックグラウンドの削除・上書き、`ALTER TABLE ... SET TTL (<timestamp式>)` / `DROP TTL` / `ALTER COLUMN ... SET TTL (<timestamp式>) SET <式>` / `DROP TTL`、参照されている列の規則、制約・リンク違反時のスキップと監視指標）（[通常テーブルの行の TTL と列の TTL](design/tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。
 * 定義ファイルの更新：`defs/systemviews.txtpb`（`system.tables` の `ttl_expr`、`system.columns` の `ttl_expr` と `ttl_set_expr`、`system.jobs` の `failed_tenant_type` と `failed_tenant`）、`defs/keys.txtpb`（全テナント横断 DML ジョブの進捗キー `job_progress`）、`defs/metrics.txtpb`（`osmia_table_ttl_*`）。
 
 **完了の条件**

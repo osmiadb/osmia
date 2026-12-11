@@ -5,19 +5,19 @@
 ## `CREATE SCHEDULE`
 
 ```sql
-CREATE SCHEDULE [IF NOT EXISTS] <schedule> ON <stream|queue> (
+CREATE SCHEDULE [IF NOT EXISTS] <schedule> ON <stream|queue> WITH (
   <項目> = <値>, ...
 );
 ALTER SCHEDULE <schedule> SET (<項目> = <値>, ...);
 ```
 
 ```sql
-CREATE SCHEDULE billing.daily_report ON billing.daily_report_ticks (
+CREATE SCHEDULE billing.daily_report ON billing.daily_report_ticks WITH (
   cron      = '0 3 * * *',
   time_zone = 'Asia/Tokyo'
 );
 
-CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks (
+CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks WITH (
   cron      = '0 4 * * *',
   time_zone = 'Asia/Tokyo'
 );
@@ -39,7 +39,7 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks (
   2. すべての通常列が省略可能（`0` 列、またはすべての通常列が `Nullable` もしくは `DEFAULT` を持つ）である。
   3. 生成列（`AS (<式>) STORED`）または `CHECK` 制約の式から参照される通常列の `DEFAULT` が、`NOW()`、`uuidv7()`、`uuidv4()` を使わない定数式である（生成列からも `CHECK` 制約からも参照されない通常列の `DEFAULT` には、`NOW()`、`uuidv7()`、`uuidv4()` を使える）。
   4. 全列を省略した行（定数の `DEFAULT` と `NULL` を入れた行）に対して DDL 実行時に試行評価を行ったとき、すべての生成列がエラーなく計算でき、どの `CHECK` 制約も `FALSE` にならず、符号化した列の大きさがイベントの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に収まる。
-* `ALTER SCHEDULE` で変更できるのは、`cron` と `time_zone` とする。発行先のオブジェクトは作成後に変更できない。変えたい場合は Schedule を作り直す。
+* `WITH (...)` の 2 項目（`cron` と `time_zone`）はどちらも `ALTER SCHEDULE <schedule> SET (...)` でオンライン変更でき、[`system.schedules`](system-views.ja.md#systemschedules) の設定列と 1 対 1 に一致する。発行先のオブジェクトは作成後に変更できない。変えたい場合は Schedule を作り直す。
 * `CREATE SCHEDULE` には、Schedule を置く名前空間の `CREATE` 権限と、発行先 Stream または Queue の `EMIT` 権限が要る（[権限](security.ja.md#権限)）。
 
 ## 発行するイベントの中身
@@ -152,7 +152,7 @@ Schedule の自動発火を、一時的に止める。メンテナンス中な�
 
 | やりたいこと | 使う仕組み | 理由 |
 | --- | --- | --- |
-| 期限切れの履歴や行の削除、特定列の消去 | テーブルの `TTL`（[テーブル](tables.ja.md)） | ワーカーを立てずに DB 側で完結できる |
+| 期限切れの履歴や行の削除、特定列の消去 | 通常テーブルの行・列の `TTL`、または Append-Only テーブルの `WITH (max_age = ...)`（[テーブル](tables.ja.md)） | ワーカーを立てずに DB 側で完結できる |
 | 顧客・エンティティごとの繰り返し（契約更新日、顧客別の通知時刻など） | `EMIT ... VISIBLE AT` ＋ `NAMED` による自己再スケジュール（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)） | 処理の `ACK` と次回の予約を同一テナント・同一シャードの 1 トランザクションで原子的に確定できる。設定変更時は `scheduled_events()` の `_receipt` と `CANCEL` で取り消せる |
 | システム全体の一斉定期実行（日次バッチ、全テナント走査など） | `SCHEDULE` | 外部のスケジューラや分散ロックを持たずに、HA リーダーから確実に 1 回発火できる |
 

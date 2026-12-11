@@ -200,6 +200,12 @@ func checkTableKind(s *syntax.CreateTable, full string) error {
 	if s.TrailingScope {
 		return notBuilt("this server does not build trailing TENANT KEY or SHARED clauses")
 	}
+	if len(s.InTupleTTLs) > 0 {
+		return notBuilt("this server does not build in-tuple TTL clauses")
+	}
+	if len(s.Settings) > 0 {
+		return notBuilt("this server does not build WITH settings on CREATE APPEND ONLY TABLE")
+	}
 	if len(s.TimeKeys) > 0 || len(s.DedupKeys) > 0 || len(s.SubjectKeys) > 0 {
 		return notBuilt("this server does not build TIME KEY, DEDUP KEY, or SUBJECT KEY")
 	}

@@ -384,10 +384,14 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"CREATE TABLE tr_sh (id INT64, PRIMARY KEY (id)) SHARED",
 		"CROSS TENANT SELECT * FROM t",
 		"EXPLAIN CROSS TENANT SELECT * FROM t",
+		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
+		"CREATE APPEND ONLY TABLE ao_with (ts TIMESTAMP, TIME INDEX (ts)) WITH (max_age = '180 days')",
+		"ALTER TABLE t SET (max_age = '30 days')",
 		"CREATE CONSUMER c2 ON s START AT EARLIEST",
+		"CREATE CONSUMER c3 ON s WITH (ack_wait = '30 seconds')",
 		"REDRIVE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
 		"DELETE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
-		"CREATE TOKEN ISSUER company_auth (issuer = 'https://auth.example.com', roles = ARRAY['app'])",
+		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)

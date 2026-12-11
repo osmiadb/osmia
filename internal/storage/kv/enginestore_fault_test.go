@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // nth is a vfs.Injector that fails the n-th operation of one class, from 1,
@@ -182,9 +183,9 @@ type faultRun struct {
 // runFault runs the work on a store whose n-th operation of the class fails,
 // in a bubble, and checks the store after the failure: OnBroken ran once,
 // with no lock held, since it closes the store; every call returns the first
-// error, Close too; the hook of the breaks ran once, and no write or sync
-// reached the disk after it started; and the owner goroutine ended. It
-// returns the error of a failed check.
+// error, Close too; and the hook of the breaks ran once, and no write or
+// sync reached the disk after it started. The bubble fails the test when a
+// goroutine of the store remains. It returns the error of a failed check.
 func runFault(t *testing.T, class vfs.Class, n int) (run faultRun, failure error) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
@@ -212,7 +213,7 @@ func checkFault(class vfs.Class, n int, run *faultRun) error {
 	calls.then = func() error { return s.Close() }
 	inj.set(true)
 	var err error
-	s, err = kv.OpenWith(fsys, "kv", kv.Options{OnBroken: calls.on, Clock: clock.Real{}, Group: keyspace.Group}, &f, false)
+	s, err = kv.OpenWith(fsys, "kv", kv.Options{OnBroken: calls.on, Clock: clock.Real{}, Group: keyspace.Group}, &f)
 	if err != nil {
 		run.seen, run.failed, _ = inj.state()
 		if !run.failed {
@@ -264,16 +265,13 @@ func checkFault(class vfs.Class, n int, run *faultRun) error {
 	if len(later) > 0 {
 		return fmt.Errorf("after the break, %d writes and syncs reached the disk: %s", len(later), strings.Join(later, ", "))
 	}
-	if !s.OwnerEnded() {
-		return errors.New("the owner goroutine did not end after the break")
-	}
 	return nil
 }
 
 // TestAFailureAtEachPlaceBreaksTheStore fails the n-th write, sync, and read
 // of the disk, for each n that the work reaches. The store breaks: OnBroken
-// runs once, from the owner goroutine with no lock held, and may close the
-// store; the calls return the first error; no write or sync reaches the disk
+// runs once, from the failure function of the task with no lock held, and
+// may close the store; the calls return the first error; no write or sync reaches the disk
 // after the break (SE-10); and no goroutine of the store remains.
 func TestAFailureAtEachPlaceBreaksTheStore(t *testing.T) {
 	for _, class := range []vfs.Class{vfs.ClassWrite, vfs.ClassSync, vfs.ClassRead} {
@@ -345,7 +343,7 @@ func (f *lateFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // TestASwitchThatRunsWhenAReadFailsComesBeforeTheBreak fails a read of a Get
-// while the owner goroutine switches the manifest at the end of a flush. The
+// while the stage switches the manifest at the end of a flush. The
 // goroutine of the Get breaks the store at once, or after the switch reached
 // the disk. In both orders, the switch comes before the break: no write or
 // sync reaches the disk after the break (SE-10), and OnBroken runs once.
@@ -394,18 +392,16 @@ func TestASwitchThatRunsWhenAReadFailsComesBeforeTheBreak(t *testing.T) {
 				if errs := calls.all(); len(errs) != 1 || !errors.Is(errs[0], err) {
 					t.Fatalf("OnBroken got %v, want the error of the read once", errs)
 				}
-				if !s.OwnerEnded() {
-					t.Fatal("the owner goroutine did not end after the break")
-				}
 			})
 		})
 	}
 }
 
-// TestAFailedReadOnAnIdleStoreReachesTheOwner breaks the store with a read
-// of a View, with no Write after it. The owner goroutine hears of the break
-// from the goroutine of the read, and calls OnBroken (EL-3).
-func TestAFailedReadOnAnIdleStoreReachesTheOwner(t *testing.T) {
+// TestAFailedReadOnAnIdleStoreReachesTheTask breaks the store with a read
+// of a View, with no Write after it. The task of the store hears of the
+// break from the goroutine of the read, and its failure function calls
+// OnBroken (EL-3).
+func TestAFailedReadOnAnIdleStoreReachesTheTask(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		inj := &nth{class: vfs.ClassRead, n: 1}
 		fsys := vfs.NewFault(vfs.NewMem(), inj.inject)
@@ -428,9 +424,6 @@ func TestAFailedReadOnAnIdleStoreReachesTheOwner(t *testing.T) {
 		if errs := calls.all(); len(errs) != 1 || !errors.Is(errs[0], err) {
 			t.Fatalf("after the failed read, OnBroken got %v, want the error of the read once", errs)
 		}
-		if !s.OwnerEnded() {
-			t.Fatal("the owner goroutine did not end after the break")
-		}
 		if err := s.Close(); !errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Fatalf("Close returned %v, want the first error", err)
 		}
@@ -442,7 +435,7 @@ func TestAFailedReadOnAnIdleStoreReachesTheOwner(t *testing.T) {
 // close it: a test that breaks the store expects any error of that Close.
 func openOwnedBroken(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) *kv.EngineStore {
 	t.Helper()
-	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Group: keyspace.Group}, &f, false)
+	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Group: keyspace.Group}, &f)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -502,14 +495,54 @@ func TestAWaitingWriteAndFlushReturnTheFirstError(t *testing.T) {
 	})
 }
 
-// TestTheFailureTestFindsAnOwnerThatDoesNotReport turns on the deliberate
-// defect that makes the owner goroutine end after a break without OnBroken.
-// The check of the failure test reports it.
-func TestTheFailureTestFindsAnOwnerThatDoesNotReport(t *testing.T) {
+// TestTheFailureTestFindsAStoreThatDoesNotReport turns on the deliberate
+// defect that makes the task of the store end after a break without
+// OnBroken. The check of the failure test reports it.
+func TestTheFailureTestFindsAStoreThatDoesNotReport(t *testing.T) {
 	kv.SetSkipReport(true)
 	t.Cleanup(func() { kv.SetSkipReport(false) })
 	run, err := runFault(t, vfs.ClassSync, 10)
 	if !run.failed || err == nil || !strings.Contains(err.Error(), "OnBroken ran 0 times") {
 		t.Fatalf("the failure test with the defect returned %v, want the report of no call of OnBroken", err)
+	}
+}
+
+// TestAFailedStepOfTheTaskReportsTheBreak makes the merge of level 0, a step
+// of the task, fail to open a data file: the hook of the steps turns the
+// failure on when the merge starts. The step breaks the store, and the
+// failure function of the task calls OnBroken once with the error. Each
+// call after it returns the error, Close too, which calls OnBroken no more.
+func TestAFailedStepOfTheTaskReportsTheBreak(t *testing.T) {
+	fsys := &failingFS{FS: vfs.NewMem()}
+	kv.SetStepHook(func(kind string) {
+		if kind == kv.StepKindNames[1] {
+			fsys.open.Store(true)
+		}
+	})
+	t.Cleanup(func() { kv.SetStepHook(nil) })
+	var broken brokenLog
+	s, ex, v := openOnExecutor(t, fsys, broken.on)
+	writeKeys(t, s, 0, 100)
+	flush(t, s)
+	writeKeys(t, s, 50, 100)
+	flush(t, s)
+	backgroundtest.RunFor(t, ex, v, time.Minute)
+	errs := broken.all()
+	if len(errs) != 1 || !errors.Is(errs[0], diskerr.ErrDataCorrupted) || !errors.Is(errs[0], syscall.EIO) {
+		t.Fatalf("after the failed merge, OnBroken got %v, want the failed read once", errs)
+	}
+	if !fsys.open.Load() {
+		t.Fatal("the merge of level 0 did not start")
+	}
+	var b kv.Batch
+	b.Set([]byte("after"), nil)
+	if err := s.Write(&b); !errors.Is(err, errs[0]) {
+		t.Errorf("Write after the break = %v, want the first error", err)
+	}
+	if err := s.Close(); !errors.Is(err, errs[0]) {
+		t.Errorf("Close = %v, want the first error", err)
+	}
+	if got := broken.all(); len(got) != 1 {
+		t.Errorf("after Close, OnBroken ran %d times, want once", len(got))
 	}
 }

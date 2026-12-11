@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/kvtest"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // The contract tests check the properties that the package documentation
@@ -39,8 +40,9 @@ func openStore(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
 const reclaim = storagefixed.RewriteStartAge + time.Minute
 
 // modelFixed returns the fixed values of the model test: small data files
-// and blocks, so that a flush writes several files, and a small base size,
-// so that the steps merge.
+// and blocks, so that a flush writes several files, a small base size, so
+// that the steps merge, and no background speed, so that the steps wait for
+// no pace, and each step of the runner runs all the steps that have work.
 func modelFixed() base.Fixed {
 	f := base.LoadFixed(0)
 	f.DataFileSizeTarget = 256
@@ -48,21 +50,33 @@ func modelFixed() base.Fixed {
 	f.BaseSize = 1 << 10
 	f.LevelMultiplier = 2
 	f.OverlapMax = 4 << 10
+	f.BackgroundSpeed = 0
 	return f
 }
 
 // openStepped returns the function that opens the Store with the fixed
-// values f, whose steps the runner gives. Each Store that it opens reads one
-// TestClock, so the time goes on across the opens.
-func openStepped(f base.Fixed) kvtest.Factory {
-	c := kv.NewTestClock(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC))
+// values f and the groups of the Table / State layer, whose steps the runner
+// gives, as openSteppedWith does.
+func openStepped(t *testing.T, f base.Fixed) kvtest.Factory {
+	return openSteppedWith(t, f, keyspace.Group)
+}
+
+// openSteppedWith returns the function that opens the Store with the fixed
+// values f and the function of the groups group, on an executor of
+// backgroundtest, which runs the steps of the task when the runner asks for
+// them. Each Store that it opens reads one Virtual clock, which stands until
+// the runner moves it, so the time goes on across the opens.
+func openSteppedWith(t *testing.T, f base.Fixed, group func(key []byte) int) kvtest.Factory {
+	v := clock.NewVirtual(kv.NewTestClock(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)))
+	v.Freeze()
+	ex := backgroundtest.New(t, v)
 	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
-		o.Clock, o.Group = c, keyspace.Group
-		s, err := kv.OpenWith(fsys, dir, o, &f, true)
+		o.Clock, o.Group, o.Executor = v, group, ex
+		s, err := kv.OpenWith(fsys, dir, o, &f)
 		if err != nil {
 			return nil, err
 		}
-		return kv.SteppedStore{EngineStore: s, Clock: c}, nil
+		return kv.SteppedStore{EngineStore: s, Clock: v, Executor: ex}, nil
 	}
 }
 

@@ -58,7 +58,23 @@ type stepBytes struct {
 func (e *Engine) StepIfRoom() (Result, error) {
 	e.stepMu.Lock()
 	defer e.stepMu.Unlock()
-	return e.step(true)
+	return e.step(true, anyStep)
+}
+
+// StepIfRoomWhile runs the next step, as StepIfRoom does, only while a
+// frozen memtable waits for its flush when frozen is true, and only while
+// none waits when it is false. Otherwise it runs no step, and reports no
+// step (StepNone). It decides with the lock of the steps held, so two
+// owners that share the steps, one for each value of frozen, never run a
+// step of the other.
+func (e *Engine) StepIfRoomWhile(frozen bool) (Result, error) {
+	e.stepMu.Lock()
+	defer e.stepMu.Unlock()
+	when := whileUnfrozen
+	if frozen {
+		when = whileFrozen
+	}
+	return e.step(true, when)
 }
 
 // room reports whether the disk of the engine has at least need bytes of
@@ -360,8 +376,8 @@ type Plan struct {
 	Kind StepKind
 	// Urgent is true when the owner runs the next step with no wait: a
 	// frozen memtable waits for its flush, or the row 2 or the row 3 of the
-	// order chose the step.
-	Urgent bool
+	// order chose the step. Frozen is true when a frozen memtable waits.
+	Urgent, Frozen bool
 	// Rewrite is the earliest time of the engine at which the age of the
 	// time of a range deletion of a file reaches RewriteStartAge, so that
 	// the row 7 holds for it. It is zero when no file has such a time.
@@ -379,7 +395,7 @@ func (e *Engine) Plan() (Plan, error) {
 		return Plan{}, err
 	}
 	st := nextStep(cur, frozen, e.tick(), e.floor, &e.fixed)
-	p := Plan{Kind: st.kind, Urgent: frozen || st.row == 2 || st.row == 3}
+	p := Plan{Kind: st.kind, Urgent: frozen || st.row == 2 || st.row == 3, Frozen: frozen}
 	if at, ok := oldestDeleted(cur, e.floor); ok {
 		p.Rewrite = at.Add(e.fixed.RewriteStartAge)
 	}

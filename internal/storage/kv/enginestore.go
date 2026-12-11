@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -19,14 +20,15 @@ import (
 // Options are the options of Open.
 type Options struct {
 	// OnBroken is the function that the Store calls once when it breaks,
-	// with the error that broke it. The owner goroutine of the Store calls
-	// it with no lock of the Store or of the storage engine held, so it may
-	// call the Store, also Close. Close calls it when the Store breaks while
-	// Close runs. The Store does not call it for a failure while Open runs:
-	// Open returns that error. It can be nil.
+	// with the error that broke it. The task of the Store calls it from the
+	// failure function of the task, with no lock of the Store, of the
+	// storage engine, or of the executor held, so it may call the Store,
+	// also Close. Close calls it when the Store breaks while Close runs, or
+	// broke before and did not call it yet. The Store does not call it for
+	// a failure while Open runs: Open returns that error. It can be nil.
 	OnBroken func(err error)
-	// Clock gives the time of the storage engine, and the timers on which
-	// the owner goroutine waits, through clock.NewTimer.
+	// Clock gives the time of the storage engine, and the time of the
+	// deadlines of the task of the Store on the executor.
 	Clock clock.Clock
 	// Group gives the group of a key: the length of the prefix of the key
 	// that names its group. The storage engine puts the large values of one
@@ -54,18 +56,17 @@ type Options struct {
 	// background_speed, and pinned_memtable_memory_max across all stores on the
 	// Pool, while each store keeps its own LSM structural limits. When nil,
 	// Open allocates an internal single-store Pool owned by this EngineStore.
+	// The stores on one Pool run on one executor.
 	Pool *Pool
-	// Executor is the executor of the background work of the Store. When
-	// it is nil, Open makes one of its own in the free mode, and Close
-	// closes it.
+	// Executor is the executor of the background work of the Store: the
+	// stage of its flushes, and the task of its other steps. It runs on
+	// Clock. When it is nil, Open makes one of its own in the free mode on
+	// Clock, and Close closes it last.
 	Executor *background.Executor
 
 	// fixed, when it is not nil, takes the place of the fixed values of
 	// the memory budget, for a test.
 	fixed *base.Fixed
-	// stepped makes the owner goroutine run steps only when a test asks
-	// for them, through step.
-	stepped bool
 }
 
 // EngineStore is the Store on the storage engine of this module, as the
@@ -80,19 +81,46 @@ type EngineStore struct {
 	onBroken func(err error)
 
 	// executor is the executor of Options. ownsExecutor is true when Open
-	// made it.
+	// made it. task runs the steps while no frozen memtable waits, and
+	// stage the steps while one waits. turn is the place of the task in the
+	// queue of the turns of the Pool.
 	executor     *background.Executor
 	ownsExecutor bool
+	task         *background.Task
+	stage        *background.Stage
+	turn         *Turn
 
 	// writeMu lets one Write at a time use ops, the operations of a batch
 	// for the storage engine.
 	writeMu sync.Mutex
 	ops     []memtable.Op
 
-	// wake gets a value when a Write froze a memtable or asked for a freeze,
-	// and at each Freeze and Flush. released gets a value at the Close of
-	// each View. Both hold one value at most, so that a send never waits.
-	wake, released chan struct{}
+	// flushWake gets a value when the stage has work: at a freeze, when the
+	// disk may have room, and when the store breaks. It holds one value at
+	// most, so that a send never waits. flushMu guards the fields after it.
+	flushWake chan struct{}
+	flushMu   sync.Mutex
+	// flushWanted is true when a wake came that the stage did not take yet,
+	// and flushBusy while the stage runs its steps. caught is closed when
+	// the stage holds no work, for the waiters of flushCaughtUp, and is nil
+	// when none waits.
+	flushWanted, flushBusy bool
+	caught                 chan struct{}
+	// roomRetry is the reading of Executor.Elapsed at which the stage reads
+	// the free space again, while flushNoRoom is true: the stage found no
+	// room for its step, and the task wakes it at that time.
+	flushNoRoom bool
+	roomRetry   time.Duration
+
+	// released counts the Closes of the Views, and roomWait is true while a
+	// step waits for room on the disk: the Close of a View, which can free
+	// space, then wakes the stage and the task.
+	released atomic.Uint64
+	roomWait atomic.Bool
+	// paceEnd is the reading of Executor.Elapsed at which the pace of the
+	// last urgent step ends, in nanoseconds.
+	paceEnd atomic.Int64
+
 	// broken is closed when the storage engine breaks, and err holds the
 	// error that broke it.
 	broken     chan struct{}
@@ -100,12 +128,7 @@ type EngineStore struct {
 	err        atomic.Pointer[error]
 	// reported is true after the Store called OnBroken.
 	reported atomic.Bool
-	// quit is closed by Close, and done when the owner goroutine returns.
-	quit, done chan struct{}
-	closed     atomic.Bool
-	// steps takes the steps that a test asks for, when the options ask for
-	// steps.
-	steps chan chan error
+	closed   atomic.Bool
 
 	// stalled is the time in nanoseconds for which Writes waited for a
 	// flush, and stepBytes the bytes that the steps wrote, by their kinds.
@@ -154,12 +177,20 @@ var _ Store = (*EngineStore)(nil)
 // froze because it was full, while no call of Flush or Freeze asked for it.
 const sceneMemTableFlushed = "memtable_flushed"
 
+// closedChan is a closed channel, which flushCaughtUp returns when the stage
+// holds no work.
+var closedChan = func() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
 // Open opens the Store in the directory dir on fsys, and makes the directory
 // when it does not exist. A Store that opens finds every batch that a Flush
 // or a Close made durable before. The size of the cache of blocks comes from
-// o.MemoryBudget. The Store starts its owner goroutine,
-// which ends at Close, and after the Store broke. Only one Store can be open
-// on a directory at a time.
+// o.MemoryBudget. The Store registers its task and starts its stage on the
+// executor, and closes them at Close. Only one Store can be open on a
+// directory at a time.
 func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	if o.Clock == nil || o.Group == nil {
 		return nil, fmt.Errorf("open the key-value store in %s: the options have no clock or no function for the groups of the keys", dir)
@@ -185,16 +216,12 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	s := &EngineStore{
 		pool: pool, ownsPool: ownsPool,
 		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
-		wake: make(chan struct{}, 1), released: make(chan struct{}, 1),
-		broken: make(chan struct{}), quit: make(chan struct{}), done: make(chan struct{}),
-	}
-	if o.stepped {
-		s.steps = make(chan chan error)
+		flushWake: make(chan struct{}, 1), broken: make(chan struct{}),
 	}
 	e, err := engine.Open(engine.Options{
 		FS: fsys, Dir: dir, Fixed: fixed, Group: o.Group, Clock: o.Clock,
 		OnBroken:    s.brokenBy,
-		Wake:        func() { signal(s.wake) },
+		Wake:        s.wakeFlush,
 		OnStall:     s.stall,
 		BeforeFlush: o.BeforeFlush,
 		AfterFlush:  o.AfterFlush,
@@ -211,14 +238,18 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	if s.executor == nil {
 		s.executor, s.ownsExecutor = background.New(background.Options{Clock: o.Clock}), true
 	}
-	//detcheck:allow background flush and compaction owner goroutine
-	go s.run()
+	s.task = s.executor.Register("kv store "+dir, background.Maintenance, s.step, s.stepFailed)
+	s.turn = pool.Turn(s.task.Wake)
+	s.stage = s.executor.Stage("kv flush "+dir, s.flushLoop, s.flushCaughtUp)
+	// The state that the Store opens on can hold steps, such as the
+	// rewrites of the files that a range deletion narrowed before a Close.
+	s.task.Wake()
 	return s, nil
 }
 
 // signal puts a value in c, unless it holds one. It does not wait.
 func signal(c chan struct{}) {
-	//detcheck:allow non-blocking wakeup signal to background owner goroutine
+	//detcheck:allow non-blocking wakeup signal to the stage of the flushes
 	select {
 	case c <- struct{}{}:
 	default:
@@ -227,12 +258,15 @@ func signal(c chan struct{}) {
 
 // brokenBy is the function that the storage engine calls once, from the
 // goroutine that broke it, which can hold a lock of the storage engine. It
-// keeps the error and wakes the owner goroutine, which calls OnBroken. It
-// does not wait.
+// keeps the error, and wakes the stage, which ends, and the task, whose
+// failure function calls OnBroken. It does not wait.
 func (s *EngineStore) brokenBy(err error) {
 	s.brokenOnce.Do(func() {
 		s.err.Store(&err)
 		close(s.broken)
+		if s.task != nil {
+			s.task.Wake()
+		}
 	})
 }
 
@@ -256,6 +290,13 @@ func (s *EngineStore) report() {
 	s.onBroken(*s.err.Load())
 }
 
+// stepFailed is the failure function of the task: a step of the task fails
+// only when the Store broke. It calls OnBroken.
+func (s *EngineStore) stepFailed(err error) {
+	s.brokenBy(err)
+	s.report()
+}
+
 // stall is the function OnStall of the storage engine: it measures the
 // wait of a Write on the clock of the Store.
 func (s *EngineStore) stall() func() {
@@ -263,257 +304,200 @@ func (s *EngineStore) stall() func() {
 	return func() { s.stalled.Add(int64(s.clock.Now().Sub(start))) }
 }
 
-// run is the owner goroutine. It runs the steps one after another, and waits
-// between them, until Close or until the Store breaks. After a break, it
-// calls OnBroken, and returns.
-func (s *EngineStore) run() {
-	defer close(s.done)
-	for {
-		//detcheck:allow background loop stop check on broken or quit channel
-		select {
-		case <-s.broken:
-			s.report()
-			return
-		case <-s.quit:
-			return
-		default:
-		}
-		if s.steps != nil {
-			s.serve()
-			continue
-		}
-		s.next()
-	}
-}
-
-// next runs the next step and coordinates background pacing on the shared Pool,
-// or waits when there is no step to run. A failure ends next: the storage
-// engine broke, or it closed.
-func (s *EngineStore) next() {
+// step is the step of the task. It runs one step of the storage engine
+// while no frozen memtable waits, as the package documentation says, and
+// returns when the task has work again. It returns the error that broke
+// the Store.
+func (s *EngineStore) step(context.Context) (background.Next, error) {
 	p, err := s.e.Plan()
 	if err != nil {
-		s.waitEnd()
-		return
+		s.turn.Leave()
+		return background.Next{}, err
 	}
-	if p.Kind == engine.StepNone {
-		s.idle(p.Rewrite)
-		return
+	switch {
+	case p.Frozen:
+		s.turn.Leave()
+		return s.retryFlush(), nil
+	case p.Kind == engine.StepNone:
+		s.turn.Leave()
+		return background.Next{At: p.Rewrite}, nil
 	}
-	paced := false
-	if !p.Urgent && s.pool.pacer.speed > 0 {
-		proceed, urgent := s.acquirePace()
-		if !proceed {
-			return
+	held := false
+	if p.Urgent {
+		s.turn.Leave()
+	} else {
+		now := s.executor.Elapsed()
+		if rest := time.Duration(s.paceEnd.Load()) - now; rest > 0 {
+			s.turn.Leave()
+			return background.Next{After: rest}, nil
 		}
-		paced = !urgent
+		ok, rest := s.turn.Claim(now)
+		if !ok {
+			return background.Next{After: rest}, nil
+		}
+		held = true
 	}
-	r, err := s.e.StepIfRoom()
-	var nonUrgentBytes uint64
-	if err == nil && r.Ran() && !stepWasUrgent(r) {
-		nonUrgentBytes = r.Read + r.Written
-	}
-	if paced {
-		s.pool.pacer.release(s.clock, nonUrgentBytes)
-	} else if nonUrgentBytes > 0 && s.pool.pacer.speed > 0 {
-		s.pool.pacer.charge(s.clock, nonUrgentBytes)
+	seen := s.released.Load()
+	r, err := s.e.StepIfRoomWhile(false)
+	if held {
+		var bytes uint64
+		if err == nil && r.Ran() && !stepWasUrgent(r) {
+			bytes = r.Read + r.Written
+		}
+		s.turn.Done(s.executor.Elapsed(), bytes)
 	}
 	switch {
 	case err != nil:
-		s.waitEnd()
+		return background.Next{}, err
 	case r.NoRoom:
-		s.noRoom()
+		if s.roomFreed(seen) {
+			return background.Next{More: true}, nil
+		}
+		return background.Next{After: s.fixed.RoomRetryInterval}, nil
 	case r.Ran():
-		if k, ok := kindIndex(r.Kind); ok {
-			s.stepBytes[k].Add(r.Written)
-		}
-		if r.Kind == engine.StepFlush && r.Full {
-			testport.Scene(sceneMemTableFlushed)
-		}
-		if stepWasUrgent(r) {
-			s.pace(r)
-		}
+		s.ran(r, held)
 	}
+	return background.Next{More: true}, nil
 }
 
+// retryFlush returns when the task has work while a frozen memtable waits
+// for the stage: when the stage found no room for its step, at the time to
+// read the free space again, which the stage has no timer for. When that
+// time came, it wakes the stage. Otherwise the stage wakes the task after
+// its steps.
+func (s *EngineStore) retryFlush() background.Next {
+	s.flushMu.Lock()
+	waits, at := s.flushNoRoom, s.roomRetry
+	s.flushMu.Unlock()
+	if !waits {
+		return background.Next{}
+	}
+	if rest := at - s.executor.Elapsed(); rest > 0 {
+		return background.Next{After: rest}
+	}
+	s.wakeFlush()
+	return background.Next{}
+}
+
+// roomFreed reports whether a View closed since released counted seen,
+// after a step found no room: then the disk may have room now. Otherwise
+// the step waits for room, and the next Close of a View wakes it.
+func (s *EngineStore) roomFreed(seen uint64) bool {
+	s.roomWait.Store(true)
+	return s.released.Load() != seen
+}
+
+// stepWasUrgent reports whether the step r runs with no pace: a flush, or a
+// step of the row 2 or the row 3 of the order of the steps.
 func stepWasUrgent(r engine.Result) bool {
 	return r.Kind == engine.StepFlush || r.Row == 2 || r.Row == 3
 }
 
-// pace waits after an urgent step r for the bytes that r read and wrote
-// divided by the background speed, before a non-urgent step runs. A timer of
-// the clock of the Store measures the wait, so a clock that goes back or
-// stops does not lengthen it. It ends early if another urgent step arrives or
-// there is no next step.
-func (s *EngineStore) pace(r engine.Result) {
-	d := paceOf(r.Read+r.Written, s.fixed.BackgroundSpeed)
-	if d <= 0 {
-		return
+// ran counts the step r that ran, and its pace: an urgent step paces the
+// next step of the store that is not urgent, and another step that did not
+// hold the turn, as held says, paces the steps of the Pool.
+func (s *EngineStore) ran(r engine.Result, held bool) {
+	if k, ok := kindIndex(r.Kind); ok {
+		s.stepBytes[k].Add(r.Written)
 	}
-	t := clock.NewTimer(s.clock, d)
-	defer t.Stop()
+	if r.Kind == engine.StepFlush && r.Full {
+		testport.Scene(sceneMemTableFlushed)
+	}
+	now := s.executor.Elapsed()
+	switch {
+	case stepWasUrgent(r):
+		s.paceEnd.Store(int64(addPace(now, paceOf(r.Read+r.Written, s.fixed.BackgroundSpeed))))
+	case !held:
+		s.pool.pacer.charge(now, r.Read+r.Written)
+	}
+}
+
+// wakeFlush wakes the stage. It is the function Wake of the storage engine,
+// and does not wait.
+func (s *EngineStore) wakeFlush() {
+	s.flushMu.Lock()
+	s.flushWanted = true
+	s.flushMu.Unlock()
+	signal(s.flushWake)
+}
+
+// flushCaughtUp returns a channel that is closed once the stage holds no
+// work: no wake that it did not take, and no steps that run.
+func (s *EngineStore) flushCaughtUp() <-chan struct{} {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	if !s.flushWanted && !s.flushBusy {
+		return closedChan
+	}
+	if s.caught == nil {
+		s.caught = make(chan struct{})
+	}
+	return s.caught
+}
+
+// flushLoop is the loop of the stage. It runs the steps while a frozen
+// memtable waits for its flush, with no pace, after each wake, until ctx
+// ends or the Store breaks. The task reports the break.
+func (s *EngineStore) flushLoop(ctx context.Context) error {
 	for {
-		p, err := s.e.Plan()
-		if err != nil || p.Urgent || p.Kind == engine.StepNone {
-			return
+		s.flushMu.Lock()
+		s.flushWanted, s.flushBusy = false, true
+		s.flushMu.Unlock()
+		ran, err := s.flushSteps()
+		s.flushMu.Lock()
+		s.flushBusy = false
+		if !s.flushWanted && s.caught != nil {
+			close(s.caught)
+			s.caught = nil
 		}
-		//detcheck:allow background compaction pacing wait
+		s.flushMu.Unlock()
+		if ran || err != nil {
+			s.task.Wake()
+		}
+		if err != nil {
+			return nil
+		}
+		//detcheck:allow the stage of the flushes waits for its next wake, the break, or its stop
 		select {
-		case <-t.C():
-			return
-		case <-s.wake:
+		case <-s.flushWake:
 		case <-s.broken:
-			return
-		case <-s.quit:
-			return
+		case <-ctx.Done():
+			return nil
 		}
 	}
 }
 
-// waitEnd waits until the Store breaks or Close starts, after a call of the
-// storage engine failed. A failed call broke the storage engine, or found it
-// closed, so the wait is short.
-func (s *EngineStore) waitEnd() {
-	//detcheck:allow background owner waits for break or close signal
-	select {
-	case <-s.broken:
-	case <-s.quit:
-	}
-}
-
-// idle waits while there is no step: until a Write freezes a memtable or
-// asks for a freeze, a Freeze, a Flush, the Close of a View, or the time
-// rewrite of the engine, when it is not zero.
-func (s *EngineStore) idle(rewrite time.Time) {
-	var at <-chan time.Time
-	if !rewrite.IsZero() {
-		t := clock.NewTimer(s.clock, rewrite.Sub(s.clock.Now()))
-		defer t.Stop()
-		at = t.C()
-	}
-	//detcheck:allow background owner idle wait for flush, rewrite, break, or close
-	select {
-	case <-s.wake:
-	case <-s.released:
-	case <-at:
-	case <-s.broken:
-	case <-s.quit:
-	}
-}
-
-// noRoom waits after the disk had no room for the next step: until a Write
-// freezes a memtable or asks for a freeze, a Freeze, a Flush, the Close of a
-// View, or RoomRetryInterval of the fixed values. A file that leaves the
-// disk of the Store wakes the owner goroutine at once through the Close of a
-// View, but another process can free space with no such wake.
-func (s *EngineStore) noRoom() {
-	t := clock.NewTimer(s.clock, s.fixed.RoomRetryInterval)
-	defer t.Stop()
-	//detcheck:allow background owner retry wait when disk has no room
-	select {
-	case <-s.wake:
-	case <-s.released:
-	case <-t.C():
-	case <-s.broken:
-	case <-s.quit:
-	}
-}
-
-// acquirePace waits until the shared Pool pacer grants a background-step slot,
-// or returns immediately with urgent=true if the next step becomes urgent.
-// proceed is false when there is no step left, the store broke, or Close ran.
-// A wake plans the next step again, and the step keeps its place in the
-// queue of the pacer while it is still not urgent.
-func (s *EngineStore) acquirePace() (proceed, urgent bool) {
-	var w *waiter
-	defer func() { w.leave() }()
+// flushSteps runs the steps while a frozen memtable waits for its flush, and
+// reports whether one ran. When the disk has no room for a step, it keeps
+// the time at which the task wakes it, and wakes the task. It returns the
+// error that broke the Store.
+func (s *EngineStore) flushSteps() (bool, error) {
+	ran := false
 	for {
-		p, err := s.e.Plan()
+		seen := s.released.Load()
+		r, err := s.e.StepIfRoomWhile(true)
 		if err != nil {
-			w.leave()
-			s.waitEnd()
-			return false, false
+			return ran, err
 		}
-		if p.Kind == engine.StepNone {
-			return false, false
-		}
-		if p.Urgent {
-			return true, true
-		}
-		if w == nil {
-			w = s.pool.pacer.join(s.clock)
-		}
-		claimed, timer := w.poll()
-		if claimed {
-			return true, false
-		}
-		//detcheck:allow background compaction pacer turn wait
-		select {
-		case <-w.signal:
-		case <-timer:
-			w.elapsed()
-		case <-s.wake:
-		case <-s.broken:
-			return false, false
-		case <-s.quit:
-			return false, false
-		}
-	}
-}
-
-// serve takes the steps that a test asks for, until Close or until the Store
-// breaks.
-func (s *EngineStore) serve() {
-	//detcheck:allow stepped-mode test driver channel handshake
-	select {
-	case req := <-s.steps:
-		req <- s.runSteps()
-	case <-s.broken:
-	case <-s.quit:
-	}
-}
-
-// runSteps runs the steps of the storage engine until there is none, or
-// until a step made more batches durable. When there was no step, it
-// freezes the active memtable, so that the next step flushes it. So each
-// call makes the batches of one flush durable at most.
-func (s *EngineStore) runSteps() error {
-	before, err := s.e.DurableApplied()
-	if err != nil {
-		return err
-	}
-	for n := 0; ; n++ {
-		r, err := s.e.StepIfRoom()
-		if err != nil {
-			return err
-		}
-		if !r.Ran() {
-			if n == 0 {
-				return s.e.Freeze()
+		if r.NoRoom {
+			if s.roomFreed(seen) {
+				continue
 			}
-			return nil
+			s.flushMu.Lock()
+			s.flushNoRoom, s.roomRetry = true, s.executor.Elapsed()+s.fixed.RoomRetryInterval
+			s.flushMu.Unlock()
+			s.task.Wake()
+			return ran, nil
 		}
-		after, err := s.e.DurableApplied()
-		if err != nil {
-			return err
+		s.flushMu.Lock()
+		s.flushNoRoom = false
+		s.flushMu.Unlock()
+		if !r.Ran() {
+			return ran, nil
 		}
-		if string(before) != string(after) || (before == nil) != (after == nil) {
-			return nil
-		}
+		ran = true
+		s.ran(r, false)
 	}
-}
-
-// step asks the owner goroutine to run steps, as runSteps says, and waits
-// for them. It returns the error that broke the Store, or ErrClosed after
-// Close.
-func (s *EngineStore) step() error {
-	req := make(chan error, 1)
-	//detcheck:allow stepped-mode test driver channel send or done check
-	select {
-	case s.steps <- req:
-	case <-s.done:
-		return s.check()
-	}
-	return s.storeErr(<-req)
 }
 
 // check returns the error that every method returns now, or nil.
@@ -627,8 +611,8 @@ func (s *EngineStore) DurableApplied() ([]byte, error) {
 	return rec, s.storeErr(err)
 }
 
-// Freeze freezes the active memtable, so that the owner goroutine flushes
-// it, and does not wait for the flush. Flush is Freeze, and then a wait
+// Freeze freezes the active memtable, so that the stage flushes it, and
+// does not wait for the flush. Flush is Freeze, and then a wait
 // until DurableApplied returns the applied record of each batch that a Write
 // made before.
 func (s *EngineStore) Freeze() error {
@@ -638,8 +622,7 @@ func (s *EngineStore) Freeze() error {
 	return s.storeErr(s.e.Freeze())
 }
 
-// Flush freezes the active memtable and waits until the owner goroutine
-// flushed it, so that each batch that a Write made before is durable. A
+// Flush freezes the active memtable and waits until the stage flushed it, so that each batch that a Write made before is durable. A
 // Flush that waits when the Store breaks returns the error that broke it.
 func (s *EngineStore) Flush() error {
 	if s.closed.Load() {
@@ -660,33 +643,32 @@ func (s *EngineStore) View() (View, error) {
 }
 
 // Close makes each batch durable, as Flush does, and closes the Store and
-// each View of it. It stops the owner goroutine first, and runs the flushes
-// itself. After the Store broke, it flushes nothing, and returns the error
-// that broke the Store. Then the owner goroutine ends after OnBroken
-// returns, so OnBroken may call Close.
+// each View of it. It closes the task and the stage first, and runs the
+// flushes itself. After the Store broke, it flushes nothing, and returns
+// the error that broke the Store. OnBroken may call Close: the task is not
+// in a step then, and the stage ends at the break.
 func (s *EngineStore) Close() error {
 	if s.closed.Swap(true) {
 		return ErrClosed
 	}
-	close(s.quit)
-	if !s.isBroken() {
-		<-s.done
-	}
-	err := s.e.Close()
+	err := s.task.Close()
+	s.turn.Leave()
+	err = errors.Join(err, s.stage.Stop(), s.e.Close())
 	if s.ownsPool {
-		if perr := s.pool.Close(); err == nil {
-			err = perr
-		}
+		err = errors.Join(err, s.pool.Close())
 	}
+	var xerr error
 	if s.ownsExecutor {
-		if xerr := s.executor.Close(); err == nil {
-			err = xerr
-		}
+		xerr = s.executor.Close()
 	}
 	if s.isBroken() {
 		s.report()
+		if xerr != nil {
+			return errors.Join(*s.err.Load(), xerr)
+		}
 		return *s.err.Load()
 	}
+	err = errors.Join(err, xerr)
 	if errors.Is(err, engine.ErrClosed) {
 		return ErrClosed
 	}
@@ -819,10 +801,16 @@ func (v *engineView) Applied() ([]byte, error) {
 	return rec, v.s.storeErr(err)
 }
 
-// Close releases the snapshot, which removes the files that only it kept,
-// and wakes the owner goroutine: the free space can let a step start.
+// Close releases the snapshot, which removes the files that only it kept.
+// When a step waits for room on the disk, it wakes the stage and the task:
+// the free space can let the step start.
 func (v *engineView) Close() error {
 	err := v.snap.Close()
-	signal(v.s.released)
-	return v.s.storeErr(err)
+	s := v.s
+	s.released.Add(1)
+	if s.roomWait.Load() && s.roomWait.Swap(false) {
+		s.wakeFlush()
+		s.task.Wake()
+	}
+	return s.storeErr(err)
 }

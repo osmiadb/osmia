@@ -81,8 +81,8 @@ var valueStopSeeds = []uint64{48, 54, 56}
 // values around the threshold of a large value, whose steps write, copy,
 // and rewrite value files, and stops the disk at each boundary of each
 // recording. After each stop, the engine that opens holds exactly the
-// batches that the last step, Flush, or Close made durable, or the batches
-// of the one that ran at the stop (SE-1), and its directory holds only the
+// batches of the last flush that ended, or the batches of the flush that ran
+// at the stop (SE-1), and its directory holds only the
 // manifest, the files that it names, and the lock file (SE-5). Each step
 // checks its reads, its runs, and its value references (SE-3, SE-4, SE-7).
 // The last recording has merges.

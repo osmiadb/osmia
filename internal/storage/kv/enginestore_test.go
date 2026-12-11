@@ -1,9 +1,10 @@
 package kv_test
 
-// The tests of the owner goroutine of the store on the storage engine. They
-// run in bubbles of testing/synctest, on the clock of the operating system,
-// which is the virtual time of the bubble: synctest.Wait returns when the
-// owner goroutine waits, and a sleep moves the time.
+// The tests of the background work of the store on the storage engine, on
+// the executor that Open makes in the free mode. They run in bubbles of
+// testing/synctest, on the clock of the operating system, which is the
+// virtual time of the bubble: synctest.Wait returns when the stage and the
+// task wait, and a sleep moves the time.
 
 import (
 	"bytes"
@@ -40,7 +41,7 @@ func (s *spaceFS) set(avail uint64) {
 	s.avail = avail
 }
 
-// ownerFixed returns the fixed values of the tests of the owner goroutine:
+// ownerFixed returns the fixed values of the tests of the background work:
 // small data files, a merge of level 0 at two runs, and a background speed
 // of 1 MiB/s.
 func ownerFixed() base.Fixed {
@@ -57,7 +58,7 @@ func ownerFixed() base.Fixed {
 // of the test unless the test closed it.
 func openOwned(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) *kv.EngineStore {
 	t.Helper()
-	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Group: keyspace.Group}, &f, false)
+	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Group: keyspace.Group}, &f)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -91,12 +92,12 @@ func writeKeys(t *testing.T, s kv.Store, first, n int) {
 	}
 }
 
-// TestTheOwnerWaitsBetweenBackgroundStepsAtTheBackgroundSpeed flushes two
+// TestTheStoreWaitsBetweenBackgroundStepsAtTheBackgroundSpeed flushes two
 // runs of level 0. The merge of level 0 that follows is not urgent, so the
-// owner goroutine waits for the bytes of the second flush divided by the
-// background speed, and then merges. A Write that freezes no memtable does
+// task waits for the bytes of the second flush divided by the background
+// speed, and then merges. A Write that freezes no memtable does
 // not end the wait. A Flush during the wait runs at once.
-func TestTheOwnerWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
+func TestTheStoreWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := ownerFixed()
 		s := openOwned(t, vfs.NewMem(), f, nil)
@@ -106,8 +107,8 @@ func TestTheOwnerWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 		synctest.Wait()
 		before := stats(t, s).StepBytes[0]
 		flush(t, s)
-		// The owner goroutine counts the bytes of the flush after Flush
-		// returned, and then waits, with no time of the bubble between.
+		// The stage counts the bytes of the flush after Flush returned, and
+		// the task then waits, with no time of the bubble between.
 		synctest.Wait()
 		start := clock.Real{}.Now()
 		written := stats(t, s).StepBytes[0] - before
@@ -138,11 +139,11 @@ func TestTheOwnerWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 	})
 }
 
-// TestTheOwnerRunsTheRewriteAtItsTime deletes a range that narrows a data
+// TestTheStoreRunsTheRewriteAtItsTime deletes a range that narrows a data
 // file. The flush of the deletion runs at once. The rewrite of the file runs
 // when the time of the deletion is RewriteStartAge old, and not before, with
 // no other call.
-func TestTheOwnerRunsTheRewriteAtItsTime(t *testing.T) {
+func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := ownerFixed()
 		s := openOwned(t, vfs.NewMem(), f, nil)
@@ -168,12 +169,12 @@ func TestTheOwnerRunsTheRewriteAtItsTime(t *testing.T) {
 	})
 }
 
-// TestTheOwnerStartsAStepWhenTheSpaceComesBack freezes a memtable on a disk
-// with no free space. The owner goroutine does not start the flush, and the
-// store does not break. When the space comes back, the owner starts the
-// flush after the time of its next look, with no other call. The Close of a
-// View makes the owner look at once.
-func TestTheOwnerStartsAStepWhenTheSpaceComesBack(t *testing.T) {
+// TestTheStoreStartsAStepWhenTheSpaceComesBack freezes a memtable on a disk
+// with no free space. The stage does not start the flush, and the store
+// does not break. When the space comes back, the stage starts the flush
+// after the time of its next look, which the task keeps, with no other
+// call. The Close of a View makes the stage look at once.
+func TestTheStoreStartsAStepWhenTheSpaceComesBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := &spaceFS{FS: vfs.NewMem()}
 		s := openOwned(t, fsys, ownerFixed(), nil)
@@ -250,7 +251,7 @@ func TestAWriteThatWaitsCountsItsStall(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got := stats(t, s).WriteStall; got != 2*time.Second {
-			t.Fatalf("the Write waited %s, want the 2 s until the owner looked at the space again after it came back", got)
+			t.Fatalf("the Write waited %s, want the 2 s until the stage looked at the space again after it came back", got)
 		}
 	})
 }

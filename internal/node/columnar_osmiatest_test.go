@@ -188,6 +188,18 @@ func TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing(t *testing.T) {
 	})
 }
 
+// owePace takes the turn of the KV Pool of n, and ends it with a step of
+// about 2^62 bytes, so that the steps that are not urgent owe a pace of
+// about a century.
+func owePace(t *testing.T, n *Node) {
+	t.Helper()
+	turn := n.pool.Turn(func() {})
+	if ok, _ := turn.Claim(n.o.Executor.Elapsed()); !ok {
+		t.Fatal("the KV Pool of a new node gave no turn")
+	}
+	turn.Done(n.o.Executor.Elapsed(), 1<<62)
+}
+
 // TestAPriorityMergeRunsWhileAStepWaitsForItsPace makes the background
 // steps of the Pool owe a pace of about a century, and appends rows of one
 // day, which the small thresholds flush into a part at each commit. The merge
@@ -200,11 +212,7 @@ func TestAPriorityMergeRunsWhileAStepWaitsForItsPace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, _ := columnarNode(t, clock.Real{}, nil)
 		createAppendOnlyTable(t, n, 0)
-		done, err := n.pool.Background(t.Context(), clock.Real{}, false, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done(1 << 62)
+		owePace(t, n)
 		day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 		const parts, rows = 5, 200
 		for i := range parts {
@@ -239,11 +247,7 @@ func TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n, _ := columnarNode(t, clock.Real{}, nil)
 				createAppendOnlyTable(t, n, 0)
-				done, err := n.pool.Background(t.Context(), clock.Real{}, false, nil, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				done(1 << 62)
+				owePace(t, n)
 				const rows = 200
 				part := func(sh *shardUnit, day time.Time, i int) {
 					times := make([]time.Time, rows)

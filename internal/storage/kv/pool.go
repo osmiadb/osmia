@@ -1,15 +1,12 @@
 package kv
 
 import (
-	"context"
-	"errors"
 	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 )
@@ -84,51 +81,104 @@ func (p *Pool) Stats() PoolStats {
 	}
 }
 
-// ErrWoken is the error of Background when its channel wake signals before
-// the step gets its turn, and the caller plans again. The step then has no
-// place in the queue of the turns.
-var ErrWoken = errors.New("the wait of a background step for its turn ended, because the caller woke")
-
-// Background waits until the shared pacer of background_speed lets a
-// background step of another store on the node start, and returns the
-// function that ends the step with the bytes that it read and wrote. The
-// pacer lets one step of all the stores on the Pool run at a time, gives
-// the turn to the steps in the order in which they asked for it, and waits
-// after each step for its bytes divided by the speed, on a timer of the
-// clock c. An urgent step does not wait and does not take the turn, as an
-// urgent step of a store on the Pool does not, and its done does nothing.
+// Turn is the place of an owner of background steps in the queue of the
+// turns of a Pool, such as the task of a store on the Pool, or the steps of
+// the Columnar Stores of a node. The steps that are not urgent of all the
+// places of a Pool run one at a time, and get their turns in the order in
+// which they ask for them. After each step, the next one waits for the
+// bytes of the step divided by background_speed: the pace.
 //
-// Background returns the error of ctx when ctx ends while it waits. When
-// wake signals while it waits, it calls again, and returns ErrWoken when
-// again reports true, so that the caller can plan an urgent step in place of
-// the step that waits; otherwise the step keeps its place in the queue, and
-// waits on. With again nil, each signal of wake returns ErrWoken. wake can be
-// nil.
-func (p *Pool) Background(ctx context.Context, c clock.Clock, urgent bool, wake <-chan struct{}, again func() bool) (done func(bytes uint64), err error) {
-	if urgent || p.pacer.speed <= 0 {
-		return func(uint64) {}, nil
+// A Turn never waits. Claim gives the turn, or says how long to wait, and
+// the Pool calls the function wake of the place when the place can claim
+// the turn again. The owner measures the time that passes on one source,
+// the readings of Executor.Elapsed of its executor, and all the places of a
+// Pool measure it on the same source.
+type Turn struct {
+	p    *pacer
+	wake func()
+	// queued is true while the place is in the queue. The lock of the
+	// pacer guards it.
+	queued bool
+}
+
+// Turn returns a place in the queue of the turns of the Pool, which is not
+// in the queue yet. The Pool calls wake when the place becomes the first of
+// the queue while no step holds the turn, and when the step that holds the
+// turn ends it while the place is the first. It calls wake with no lock
+// held. wake must not wait, and must not call the Pool.
+func (p *Pool) Turn(wake func()) *Turn { return &Turn{p: p.pacer, wake: wake} }
+
+// Claim asks for the turn of a step that is not urgent, at the reading now
+// of the time that passes. It gives the turn, takes the place out of the
+// queue, and returns true, when the place is the first of the queue, no
+// step holds the turn, and no pace runs. Otherwise it puts the place at the
+// end of the queue, unless it is in it, and returns the time to wait: the
+// rest of the pace when the place is the first and no step holds the turn,
+// and 0 when the place waits for a call of wake. A place that waits keeps
+// its place when it claims again. With no background speed, Claim always
+// gives the turn. The step that gets the turn ends it with Done.
+func (t *Turn) Claim(now time.Duration) (bool, time.Duration) {
+	p := t.p
+	if p.speed <= 0 {
+		return true, 0
 	}
-	w := p.pacer.join(c)
-	for {
-		claimed, timer := w.poll()
-		if claimed {
-			return func(n uint64) { p.pacer.release(c, n) }, nil
-		}
-		//detcheck:allow shared background compaction pacer wait
-		select {
-		case <-w.signal:
-		case <-timer:
-			w.elapsed()
-		case <-wake:
-			if again == nil || again() {
-				w.leave()
-				return nil, ErrWoken
-			}
-		case <-ctx.Done():
-			w.leave()
-			return nil, ctx.Err()
-		}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !t.queued {
+		p.queue = append(p.queue, t)
+		t.queued = true
 	}
+	if p.queue[0] != t || p.busy {
+		return false, 0
+	}
+	if p.paced && now < p.until {
+		return false, p.until - now
+	}
+	p.busy = true
+	p.queue = slices.Delete(p.queue, 0, 1)
+	t.queued = false
+	return true, 0
+}
+
+// Done ends the turn that Claim gave, at the reading now of the time that
+// passes, after a step that read and wrote bytes. The next step waits for
+// the pace of the bytes. A step that holds the turn and runs as an urgent
+// step gives 0 bytes.
+func (t *Turn) Done(now time.Duration, bytes uint64) {
+	p := t.p
+	if p.speed <= 0 {
+		return
+	}
+	p.mu.Lock()
+	if d := paceOf(bytes, p.speed); d > 0 {
+		p.addLocked(now, d)
+	}
+	p.busy = false
+	wake := p.headLocked()
+	p.mu.Unlock()
+	wake()
+}
+
+// Leave takes the place out of the queue, when its owner does not take the
+// turn: the next step of the owner is urgent, there is none, or the owner
+// closes. When the place was the first, the next place becomes the first,
+// and wakes. Leave does nothing when the place is not in the queue.
+func (t *Turn) Leave() {
+	p := t.p
+	p.mu.Lock()
+	if !t.queued {
+		p.mu.Unlock()
+		return
+	}
+	i := slices.Index(p.queue, t)
+	p.queue = slices.Delete(p.queue, i, i+1)
+	t.queued = false
+	wake := func() {}
+	if i == 0 {
+		wake = p.headLocked()
+	}
+	p.mu.Unlock()
+	wake()
 }
 
 // Close closes any remaining unused open files across the Pool. Stores
@@ -147,178 +197,81 @@ func (p *Pool) Close() error {
 // step that it charges, the next step waits for the bytes divided by the
 // speed: the pace.
 //
-// The steps that wait for their turn wait in a queue, and get the turn in
-// the order in which they joined it: a step that ends its turn and asks for
-// the next one joins the queue behind the steps that wait. So the order of
-// the turns does not depend on which goroutine runs first. The first waiter
-// of the queue, the head, takes the turn when no step holds it and no pace
-// runs. While a pace runs, the head alone receives from the timer of the
-// pace, and starts the pace that steps added meanwhile after it. A waiter
-// that leaves the queue as the head makes the next waiter the head, and
-// wakes it, so a pace always has a waiter that watches it while any waits.
+// The places that wait for the turn wait in a queue, and get the turn in
+// the order in which they joined it: a place whose step ends its turn and
+// asks for the next one joins the queue behind the places that wait. So the
+// order of the turns does not depend on which owner runs first. The first
+// place of the queue takes the turn when no step holds it and no pace runs.
+// While a pace runs, the first place alone waits for its end, as a duration
+// of its owner, and the others wait for a wake. A place that leaves the
+// queue as the first wakes the next one, so a pace always has a place that
+// waits for it while any waits.
 //
-// A pace is a duration, and a timer of the clock of the caller measures it,
-// which on the clock of the operating system measures the time that passed
-// and not the time that the clock shows. So a clock that goes back does not
-// lengthen a pace, and a clock that stops does not hold it. The timer of the
-// pace starts when the pace begins: a step that comes after the pace passed
-// does not wait. A pace that a step adds while another runs starts when the
-// one that runs ends.
+// A pace is a time that passes, on the readings that the owners give, and
+// not an instant of a clock: on the monotonic clock of the operating system
+// in the server, so a clock that goes back does not lengthen a pace, and a
+// clock that stops does not hold it. A pace starts when it begins: a step
+// that comes after the pace passed does not wait. A pace that a step adds
+// while another runs starts when the one that runs ends.
 type pacer struct {
 	speed int64
 
 	mu   sync.Mutex
 	busy bool
-	// timer measures the pace that runs, or is nil when none runs, and owed
-	// is the pace after it.
-	timer clock.Timer
-	owed  time.Duration
-	// queue holds the waiters in the order in which they joined it.
-	queue []*waiter
+	// paced is true when a pace began, and until is the reading at which
+	// the last pace ends.
+	paced bool
+	until time.Duration
+	// queue holds the places in the order in which they joined it.
+	queue []*Turn
 }
 
 func newPacer(speed int64) *pacer {
 	return &pacer{speed: speed}
 }
 
-// waiter is a step in the queue of a pacer, on the clock c.
-type waiter struct {
-	p *pacer
-	c clock.Clock
-	// signal wakes the waiter when it becomes the head, and the head when
-	// the step that holds the turn ends it. It holds one signal, and a
-	// waiter that receives one polls again.
-	signal chan struct{}
+// headLocked returns the function wake of the first place, when one waits
+// and no step holds the turn, or a function that does nothing. The caller
+// holds mu, and calls the function after it unlocks mu.
+func (p *pacer) headLocked() func() {
+	if len(p.queue) == 0 || p.busy {
+		return func() {}
+	}
+	return p.queue[0].wake
 }
 
-// join puts a step on the clock c at the end of the queue.
-func (p *pacer) join(c clock.Clock) *waiter {
-	w := &waiter{p: p, c: c, signal: make(chan struct{}, 1)}
-	p.mu.Lock()
-	p.queue = append(p.queue, w)
-	p.mu.Unlock()
-	return w
-}
-
-// poll gives w the turn, and takes it out of the queue, when w is the head,
-// no step holds the turn, and no pace runs. Otherwise it returns the channel
-// of the timer of the pace to the head when no step holds the turn: the head
-// receives from it, and then calls elapsed. A waiter that gets no channel
-// waits for signal. A timer that fired while the head did not receive from
-// it ends its pace here.
-func (w *waiter) poll() (claimed bool, timer <-chan time.Time) {
-	p := w.p
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.queue[0] != w || p.busy {
-		return false, nil
-	}
-	if p.timer != nil {
-		//detcheck:allow non-blocking check whether background pacer timer already elapsed
-		select {
-		case <-p.timer.C():
-			p.elapsedLocked(w.c)
-		default:
-		}
-	}
-	if p.timer != nil {
-		return false, p.timer.C()
-	}
-	p.busy = true
-	p.queue = slices.Delete(p.queue, 0, 1)
-	return true, nil
-}
-
-// elapsed ends the part of the pace that the timer measured, after the head
-// w received from the timer, and starts the pace that steps added meanwhile.
-func (w *waiter) elapsed() {
-	w.p.mu.Lock()
-	defer w.p.mu.Unlock()
-	w.p.elapsedLocked(w.c)
-}
-
-// elapsedLocked ends the part of the pace that the timer measured, and
-// starts the pace owed after it on the clock c. The caller holds mu.
-func (p *pacer) elapsedLocked(c clock.Clock) {
-	p.timer = nil
-	if p.owed > 0 {
-		p.timer = clock.NewTimer(c, p.owed)
-		p.owed = 0
-	}
-}
-
-// leave takes w out of the queue, when its step does not take the turn.
-// When w was the head, the next waiter becomes the head, and wakes. It does
-// nothing when w is nil or not in the queue.
-func (w *waiter) leave() {
-	if w == nil {
-		return
-	}
-	p := w.p
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	i := slices.Index(p.queue, w)
-	if i < 0 {
-		return
-	}
-	p.queue = slices.Delete(p.queue, i, i+1)
-	if i == 0 {
-		p.wakeHeadLocked()
-	}
-}
-
-// wakeHeadLocked wakes the head, when one waits. The caller holds mu.
-func (p *pacer) wakeHeadLocked() {
-	if len(p.queue) == 0 {
-		return
-	}
-	//detcheck:allow non-blocking wakeup signal to next background pacer waiter
-	select {
-	case p.queue[0].signal <- struct{}{}:
-	default:
-	}
-}
-
-// charge adds the pace of n bytes that a step read and wrote, on the clock
-// c, without the turn. The head needs no wake: it receives from the timer of
-// a pace that runs, and a pace that starts here starts while no pace runs,
-// when a step holds the turn, whose end wakes the head, or when no waiter
-// waits.
-func (p *pacer) charge(c clock.Clock, n uint64) {
+// charge adds the pace of n bytes that a step read and wrote, at the
+// reading now, without the turn. The first place needs no wake: it waits
+// for the end of a pace that runs, and a pace that starts here starts
+// while no pace runs, when a step holds the turn, whose end wakes the
+// first place, or when the first place waits for the end of a pace that
+// passed, which it finds when it claims again.
+func (p *pacer) charge(now time.Duration, n uint64) {
 	d := paceOf(n, p.speed)
 	if d <= 0 {
 		return
 	}
 	p.mu.Lock()
-	p.addLocked(c, d)
+	p.addLocked(now, d)
 	p.mu.Unlock()
 }
 
-// release adds the pace of n bytes that the step that holds the turn read
-// and wrote, on the clock c, gives up the turn, and wakes the head.
-func (p *pacer) release(c clock.Clock, n uint64) {
-	d := paceOf(n, p.speed)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if d > 0 {
-		p.addLocked(c, d)
+// addLocked adds the pace d at the reading now: it starts now when no pace
+// runs, and after the pace that runs otherwise. The caller holds mu.
+func (p *pacer) addLocked(now, d time.Duration) {
+	if !p.paced || p.until <= now {
+		p.paced, p.until = true, addPace(now, d)
+		return
 	}
-	p.busy = false
-	p.wakeHeadLocked()
+	p.until = addPace(p.until, d)
 }
 
-// addLocked adds the pace d: it starts now when no pace runs, and after the
-// pace that runs otherwise. The caller holds mu.
-func (p *pacer) addLocked(c clock.Clock, d time.Duration) {
-	if p.timer == nil {
-		p.timer = clock.NewTimer(c, d)
-		return
+// addPace returns a + d, or the longest pace when the sum is larger.
+func addPace(a, d time.Duration) time.Duration {
+	if d > maxPace-max(a, 0) {
+		return maxPace
 	}
-	if d > maxPace-p.owed {
-		p.owed = maxPace
-		return
-	}
-	p.owed += d
+	return a + d
 }
 
 // maxPace is the longest pace, which a step of more bytes than the speed

@@ -259,9 +259,9 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 
 // beforeFlush makes the events that the Machine appended and the parts of
 // the flushes of the MemParts durable. The Table / State layer calls it
-// before each flush, from its owner goroutine, so that a flush never makes
-// durable the end of a stream before the events up to that end, or the name
-// of a part before the part.
+// before each flush, from the goroutine of the flush, so that a flush never
+// makes durable the end of a stream before the events up to that end, or
+// the name of a part before the part.
 func (m *Machine) beforeFlush() error {
 	if streams := m.streams.Load(); streams != nil {
 		if err := streams.Sync(); err != nil {

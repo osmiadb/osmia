@@ -19,8 +19,8 @@
 //
 // Write does not make a batch durable. The storage engine has no write-ahead
 // log of its own, because the Journal keeps the entries. A batch is
-// durable when a flush of the storage engine wrote its memtable. The owner
-// goroutine flushes a memtable that a Write froze, because it was full or
+// durable when a flush of the storage engine wrote its memtable. The stage
+// of the store flushes a memtable that a Write froze, because it was full or
 // because it holds a delete of a range, and a memtable that Flush or Freeze
 // froze. Flush freezes the active memtable and waits until the batches that
 // a Write finished before it are durable. When Flush returns nil, every
@@ -30,8 +30,8 @@
 // durability with no stop of the writes.
 //
 // Each flush first calls BeforeFlush of the options, and then writes its
-// files and switches the manifest. The flushes that the owner goroutine runs
-// by itself call it too, not only Flush and Close. The memtable of the flush
+// files and switches the manifest. The flushes that the stage runs by itself
+// call it too, not only Flush and Close. The memtable of the flush
 // takes no batch after its freeze, so each batch that the flush makes durable
 // came before the call. The owner of the Store makes durable there the data
 // of other stores that the batches name, so that no crash leaves a durable
@@ -61,12 +61,15 @@
 //
 // The storage engine calls a function of the store from the goroutine that
 // found the failure, which can hold a lock of the storage engine. That
-// function keeps the error and wakes the owner goroutine, with no wait, so a
-// failed read of an idle store also reaches it. The owner goroutine calls
-// OnBroken once, with no lock held, and ends. OnBroken may call the store,
-// also Close. Each call after the break returns the first error, and a Write
-// or a Flush that waits returns it. No write reaches the disk after the
-// break, and no goroutine of the store remains.
+// function keeps the error and wakes the stage and the task, with no wait,
+// so a failed read of an idle store also reaches them. The stage ends. The
+// next step of the task returns the error, and the failure function of the
+// task calls OnBroken once, with no lock held: in the free mode of the
+// executor at once, and in the stepped mode at the next step that the test
+// asks for, or at Close. OnBroken may call the store, also Close. Each call
+// after the break returns the first error, and a Write or a Flush that waits
+// returns it. No write reaches the disk after the break, and the store
+// starts no step.
 //
 // A Write of a batch with a key, or a bound of a range, of more than 4 KiB,
 // the largest key of the Table / State layer, is not a failure of the store.
@@ -81,8 +84,8 @@
 //
 // The space of the keys that DeleteRange removes comes back with no other
 // write and no other call. The batch of the delete freezes its memtable, and
-// the owner goroutine flushes it at once, or when the flush of the memtable
-// before it ended. The flush takes each data file and value file that the
+// the stage flushes it at once, or when the flush of the memtable before it
+// ended. The flush takes each data file and value file that the
 // deleted range holds whole out of the state. Such a file leaves the disk
 // when the flush ends, unless a View holds it. A file that the range holds
 // in part keeps the deleted data until its rewrite: when the time of the
@@ -114,36 +117,47 @@
 // batch in the copy, and it can be older than the applied record of the
 // Store.
 //
-// # The owner goroutine
+// # The background work
 //
-// The store has one goroutine, the owner of the storage engine, which runs
-// the steps one after another. Before a step, it reads the free space of the
-// disk, and does not start a step that may write more bytes than that: the
-// storage engine reports no room, and does not break. Then the owner waits
-// for a Write that freezes a memtable or asks for a freeze, a Freeze, a
-// Flush, the Close of a View, or RoomRetryInterval of the fixed values on
-// the clock of the store, and reads the free space again: another process
-// can free space with no wake of the owner.
+// The store runs its steps on the executor of the options, as two parts.
+// The stage runs the steps while a frozen memtable waits for its flush: the
+// flush, and the steps that the order of the steps puts before it. A Write
+// and a Flush can wait for them, so they run at once, with no pace, in both
+// modes of the executor: a Write never waits for a task. Each freeze, by a
+// Write, a Freeze, or a Flush, wakes the stage. The task, of the class
+// Maintenance, runs the steps while no frozen memtable waits: the merges and
+// the rewrites. No request waits for them, so in the stepped mode of the
+// executor they run when the test asks. The storage engine runs one step at
+// a time, and each part runs only its own steps. The stage wakes the task
+// after its steps, and the task leaves the steps of a frozen memtable to the
+// stage.
 //
-// After a step, the owner waits for the bytes that the step read and wrote
-// divided by BackgroundSpeed before the next step. A timer of the clock of
-// the store measures the wait as a duration, so a clock that goes back or
-// stops neither lengthens the wait nor holds it. It does not wait when the
-// next step is urgent: a frozen memtable waits for its flush, or the row 2
-// or the row 3 of the order of the steps holds. A Write wakes the owner
-// only when it freezes a memtable or asks for a freeze, and each Freeze and
-// Flush wakes it. A wake ends the wait when the next step is then urgent;
-// otherwise the owner keeps the rest of the wait. So a flush never waits for
-// the background speed, and the writes that freeze no memtable do not end
-// the wait of the background steps, and do not wake the owner. With no
-// step, the owner waits for a Write that freezes a memtable or asks for a
-// freeze, a Freeze, a Flush, the Close of a View, or the time at which the
-// next rewrite starts.
+// Before a step, the store reads the free space of the disk, and does not
+// start a step that may write more bytes than that: the storage engine
+// reports no room, and does not break. The step then waits for the Close of
+// a View, which can free space, or for RoomRetryInterval of the fixed
+// values: another process can free space with no wake. The task waits for
+// that time as a duration, and wakes the stage at its end when the stage
+// found no room, because the stage has no timer.
 //
-// Close stops the owner goroutine and waits for it, and then runs the
-// flushes itself. After a break, Close does not wait for the owner
-// goroutine, which ends after OnBroken returns, so that OnBroken may call
-// Close.
+// After a step, the next step that is not urgent waits for the bytes that
+// the step read and wrote divided by BackgroundSpeed: the pace. A step is
+// urgent when a frozen memtable waits, or when the row 2 or the row 3 of the
+// order of the steps holds. An urgent step does not wait. The pace is a
+// duration of the time that passes, as the executor measures it for
+// Next.After: on the monotonic clock of the operating system in the server,
+// so a clock that goes back does not lengthen it, and a clock that stops
+// does not hold it. The pace of an urgent step is the pace of the next step
+// of its store that is not urgent, and the pace of the other steps is the
+// pace of the Pool, which the next section describes. A Write wakes the
+// stage only when it freezes a memtable or asks for a freeze, so the writes
+// that freeze no memtable do not end a pace. With no step, the task waits
+// for a wake, or for the time at which the next rewrite starts, on the
+// clock of the store: that time comes from the time of the data.
+//
+// Close closes the task, the stage, and then runs the flushes itself. An
+// executor that Open made closes last. After a break, the task is not in a
+// step when OnBroken runs, and the stage ended, so OnBroken may call Close.
 //
 // # Shared node resource pool
 //
@@ -164,11 +178,13 @@
 // that EngineStore.
 //
 // The steps that are not urgent of all the stores on a Pool, and the steps
-// that Pool.Background paces, run one at a time, and get their turns in the
-// order in which they ask for them: a step that ends its turn and asks for
-// the next one waits behind the steps that asked before it. A wake of the
-// owner while its step waits for the turn plans again, and the step keeps
-// its place while it is still not urgent.
+// of the other owners of a Turn of the Pool, run one at a time, and get
+// their turns in the order in which they ask for them: a step that ends its
+// turn and asks for the next one waits behind the steps that asked before
+// it. After each step, the next one waits for its pace. A wake of the task
+// while its step waits for the turn plans again, and the step keeps its
+// place while it is still not urgent. All the owners of the Turns of a Pool
+// measure the time that passes on the readings of one executor.
 //
 // The cache of blocks takes its size from the memory budget in the options,
 // as the fixed values say. The owner of the process decides the budget: the

@@ -87,6 +87,39 @@ func TestStepIfRoomRunsNoStepWithoutRoom(t *testing.T) {
 	}
 }
 
+// TestStepIfRoomWhileRunsOnlyTheStepsOfItsSide puts a merge of level 0 and
+// a frozen memtable before the engine. The side of the frozen memtable runs
+// the flush and not the merge, and the other side the merge and not the
+// flush.
+func TestStepIfRoomWhileRunsOnlyTheStepsOfItsSide(t *testing.T) {
+	f := testFixed()
+	f.Level0MergeRuns = 2
+	e := mustOpen(t, options(vfs.NewMem(), f, nil))
+	step := func(frozen bool, want StepKind) {
+		t.Helper()
+		r, err := e.StepIfRoomWhile(frozen)
+		if err != nil || r.Kind != want || (want != StepNone) != r.Ran() {
+			t.Fatalf("StepIfRoomWhile(%t) = %+v, %v, want %v", frozen, r, err, want)
+		}
+	}
+	for i := range 2 {
+		mustWrite(t, e, fmt.Sprintf("r%d", i), set(fmt.Sprintf("key %d", i), "value"))
+		if err := e.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		step(false, StepNone)
+		step(true, StepFlush)
+	}
+	mustWrite(t, e, "r2", set("key 2", "value"))
+	if err := e.Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	step(false, StepNone)
+	step(true, StepFlush)
+	step(true, StepNone)
+	step(false, StepMergeLevel0)
+}
+
 // TestAFailedReadOfTheFreeSpaceBreaksTheEngine makes the read of the free
 // space fail. StepIfRoom breaks the engine with the mark of a failed read.
 func TestAFailedReadOfTheFreeSpaceBreaksTheEngine(t *testing.T) {
@@ -124,11 +157,11 @@ func TestPlanGivesTheUrgentStepsAndTheTimeOfTheNextRewrite(t *testing.T) {
 	if err := e.Freeze(); err != nil {
 		t.Fatal(err)
 	}
-	plan("with a frozen memtable", Plan{Kind: StepFlush, Urgent: true})
+	plan("with a frozen memtable", Plan{Kind: StepFlush, Urgent: true, Frozen: true})
 	mustSteps(t, e)
 	mustWrite(t, e, "r2", delRange("b", "bb"))
 	deleted := c.Now()
-	plan("with a frozen memtable of a range deletion", Plan{Kind: StepFlush, Urgent: true})
+	plan("with a frozen memtable of a range deletion", Plan{Kind: StepFlush, Urgent: true, Frozen: true})
 	mustSteps(t, e)
 	start := deleted.Add(f.RewriteStartAge)
 	plan("after the flush that narrowed the data file", Plan{Rewrite: start})

@@ -57,8 +57,8 @@ var rewriteStopSeeds = []uint64{21, 22, 23}
 // TestTheEngineWithRewritesMatchesTheModelAfterAStop records lists with
 // deletes of ranges, advances of the clock, and steps that rewrite, and
 // stops the disk at each boundary of each recording. After each stop, the
-// engine that opens holds exactly the batches that the last step, Flush, or
-// Close made durable, or the batches of the one that ran at the stop (SE-1),
+// engine that opens holds exactly the batches of the last flush that ended,
+// or the batches of the flush that ran at the stop (SE-1),
 // and its directory holds only the manifest, the files that it names, and
 // the lock file (SE-5). A rewrite changes no batch, so a stop in a rewrite
 // leaves the batches of the flush before it. Each step checks its reads and

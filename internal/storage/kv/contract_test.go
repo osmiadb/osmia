@@ -5,9 +5,11 @@ package kv_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -50,8 +52,8 @@ const tableFiles, tableBatches, tableKeys = 4, 20, 50
 func tableKey(f, b, k int) []byte { return fmt.Appendf(nil, "f%02d b%03d k%03d", f, b, k) }
 
 // fillTables writes the keys of the tables to s, and flushes after each file.
-// It waits until the steps of the owner goroutine that need no time ended,
-// and returns the space that the files use then.
+// It waits until the background steps that need no time ended, and returns
+// the space that the files use then.
 func fillTables(t *testing.T, s kv.Store, fsys *vfs.Mem) uint64 {
 	t.Helper()
 	writeFiles(t, s, tableFiles, tableKey)
@@ -286,12 +288,29 @@ func TestContractAViewDelaysTheSpaceOfARangeDeletion(t *testing.T) {
 // TestContractAViewFromBeforeTheFlushOfADeletionDelaysTheSpace writes keys,
 // makes them durable, and deletes all of them. It takes a View after the
 // Write of the deletion and before the flush of the deletion switches the
-// state: the store runs its steps only when the test asks for them. The View
-// reads no key, and holds the files of the keys, which stay on the disk
+// state: BeforeFlush holds that flush until the test took the View. The
+// View reads no key, and holds the files of the keys, which stay on the disk
 // after the flush. When the View closes, they leave the disk.
 func TestContractAViewFromBeforeTheFlushOfADeletionDelaysTheSpace(t *testing.T) {
 	fsys := vfs.NewMem()
-	s := open(t, openStepped(modelFixed()), fsys)
+	var held atomic.Bool
+	release := make(chan struct{})
+	hold := func() error {
+		if held.Load() {
+			<-release
+		}
+		return nil
+	}
+	st, err := openStepped(t, modelFixed())(fsys, "kv", kv.Options{BeforeFlush: hold})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	stepped := st.(kv.SteppedStore)
+	t.Cleanup(func() {
+		if err := stepped.Close(); err != nil && !errors.Is(err, kv.ErrClosed) {
+			t.Errorf("Close: %v", err)
+		}
+	})
 	var keys [][]byte
 	for b := range tableBatches {
 		var batch kv.Batch
@@ -301,21 +320,22 @@ func TestContractAViewFromBeforeTheFlushOfADeletionDelaysTheSpace(t *testing.T) 
 			batch.Set(key, tableValue(key))
 		}
 		batch.SetApplied(fmt.Appendf(nil, "batch %d", b))
-		write(t, s, &batch)
+		write(t, stepped, &batch)
 	}
-	flush(t, s)
+	flush(t, stepped)
 	if names := filesHolding(t, fsys, keys); len(names) == 0 {
 		t.Fatal("after the Flush, no file holds the values of the keys")
 	}
+	held.Store(true)
 	var del kv.Batch
 	del.DeleteRange(nil, nil)
 	del.SetApplied([]byte("deletion"))
-	write(t, s, &del)
-	v := view(t, s)
+	write(t, stepped, &del)
+	v := view(t, stepped)
 	if got := count(t, v); got != 0 {
 		t.Errorf("the View from after the Write of the deletion reads %d keys, want 0", got)
 	}
-	stepped := s.(kv.SteppedStore)
+	close(release)
 	if err := stepped.Step(); err != nil {
 		t.Fatalf("Step: %v", err)
 	}

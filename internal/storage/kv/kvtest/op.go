@@ -71,8 +71,8 @@ const (
 	// OpReopen closes the Store and opens it again in the same directory.
 	// The Close of the Store closes each View of it.
 	OpReopen
-	// OpStep runs one step of the work of a Store that is a Stepper. Other
-	// Stores ignore it.
+	// OpStep runs the work of a Store that is a Stepper. Other Stores ignore
+	// it.
 	OpStep
 	// OpAdvance moves the clock of a Store that is an Advancer forward by
 	// Advance. Other Stores ignore it.

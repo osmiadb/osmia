@@ -517,7 +517,7 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 // The receipt and the name take STRING. A statement with a receipt names no
 // Stream: the receipt names it when the statement runs.
 func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
-	if s.Stream != nil && s.Name == nil {
+	if s.On {
 		return nil, notBuilt("this server does not build CANCEL ON <stream>")
 	}
 	if s.Stream == nil {

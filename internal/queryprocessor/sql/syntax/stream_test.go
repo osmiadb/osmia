@@ -95,7 +95,8 @@ func TestStreamStatements(t *testing.T) {
 
 		// CANCEL.
 		{"CANCEL ?", "(cancel ?0)"},
-		{"CANCEL ON orders.payment_timers $receipt", "(cancel (on orders.payment_timers) $receipt)"},
+		{"CANCEL ON orders.payment_timers RECEIPT $receipt", "(cancel (on orders.payment_timers) (receipt $receipt))"},
+		{"CANCEL ON orders.payment_timers NAMED 'order:123:expire'", "(cancel (on orders.payment_timers) (named 'order:123:expire'))"},
 		{"cancel 'abc';", "(cancel 'abc')"},
 		{"CANCEL (SELECT receipt FROM scheduled_events(s) WHERE name = ?)", "(cancel (subquery (query (select [receipt] (from (func scheduled_events s)) (where (= name ?0))))))"},
 		{"CANCEL r || x", "(cancel (|| r x))"},
@@ -192,6 +193,9 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"CANCEL FROM s NAMED", "", "expected an expression, found the end of the statement"},
 		{"CANCEL FROM NAMED 'n'", "'n'", "expected NAMED, found a string literal"},
 		{"CANCEL FROM s 'n'", "'n'", "expected NAMED, found a string literal"},
+		{"CANCEL ON s 'n'", "'n'", "expected RECEIPT or NAMED, found a string literal"},
+		{"CANCEL ON s RECEIPT", "", "expected an expression, found the end of the statement"},
+		{"CANCEL ON s NAMED", "", "expected an expression, found the end of the statement"},
 		{"CANCEL ? 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
 		{"CANCEL ?, ?", ",", "expected the end of the statement, found ','"},
 	}

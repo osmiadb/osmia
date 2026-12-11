@@ -595,10 +595,12 @@ func dumpTo(b *strings.Builder, n any) {
 		list("emit", items...)
 	case *Cancel:
 		switch {
+		case n.On && n.Name != nil:
+			list("cancel", "(on "+dump(n.Stream)+")", "(named "+dump(n.Name)+")")
+		case n.On:
+			list("cancel", "(on "+dump(n.Stream)+")", "(receipt "+dump(n.Receipt)+")")
 		case n.Stream != nil && n.Name != nil:
 			list("cancel", n.Stream, "(named "+dump(n.Name)+")")
-		case n.Stream != nil:
-			list("cancel", "(on "+dump(n.Stream)+")", n.Receipt)
 		default:
 			list("cancel", n.Receipt)
 		}

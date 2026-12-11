@@ -230,7 +230,7 @@ GROUP BY fingerprint, statement, reason;
 
 ### 数え方
 
-* 対象は、`Query`、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、および `ExecuteCatalogTx` で実行したすべての SQL 文である。すべてのトランザクション操作が `SqlStep` に統一されているため、一括追記・イベント発行・DLQ 直接投入・トランザクション内決着も例外なく同じ規則で集計される。`Control` と `Settle`（トランザクション外 RPC）は、ここでは数えない。
+* 対象は、`Query`、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、および `ExecuteCatalogTx` で実行したすべての SQL 文である。すべてのトランザクション操作が `SqlStep` に統一されているため、一括追記・イベント発行・未可視予約取り消し・DLQ 直接投入・決着も例外なく同じ規則で集計される。`Control` と `Extend`（トランザクション外 RPC）は、ここでは数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
 * 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では、結果を返し終えるまでを含む。
 * 失敗として数えるのは、文の実行で起きた失敗だけである。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
@@ -289,7 +289,7 @@ GROUP BY fingerprint, statement, reason;
   * `write_bytes`（`UINT64`）：コミットしたトランザクション（コミットした DML のジョブの塊を含む）が書き込んだバイト数の合計（バイト）。
   * `emitted_event_count`（`UINT64`）：送信元のコミットで確定した `EMIT` イベント（`EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含む）の件数。
   * `delivered_event_count`（`UINT64`）：Consumer および Queue が配信したイベント（再配信を含む）の件数。
-  * `settled_event_count`（`UINT64`）：コミットしたトランザクションと `Settle` で適用した決着（`ACK`、`NAK`、`DEFER`、`TERM`）の件数。
+  * `settled_event_count`（`UINT64`）：コミットしたトランザクションで適用した決着（`ACK`、`NAK`、`DEFER`、`TERM`）の件数。
 
 ```sql
 -- 直近 10 分の区切りで、実行時間の合計が大きいテナント
@@ -308,15 +308,15 @@ LIMIT 20;
 
 ### テナントの統計の数え方
 
-* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、一括トランザクション、対話型トランザクション（`CommitTx.steps` を含む）、DML のジョブの塊、Schedule の自動発火、Consumer・Queue の配信、および `Settle` である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
-* Meta Shard で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` で送った文、および通常テーブル・Append-Only テーブル・Stream・DLQ・完了記録のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
+* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、一括トランザクション、対話型トランザクション（`CommitTx.steps` を含む）、DML のジョブの塊、Schedule の自動発火、および Consumer・Queue の配信である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
+* Meta Shard で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` で送った文、`Extend` で送ったリース延長、および通常テーブル・Append-Only テーブル・Stream・DLQ・完了記録のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
 * 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、`TENANT_FENCED`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
 * `PURGE TENANT` をコミットしたトランザクション自身と、そのコミットより前のスナップショットで開始していたそのテナントの操作は、コミットの後に終わっても数えない。消したテナントの行が、進行中だった操作の完了で再び現れないようにするためである。
-* どの区切り（`period_start`）に数えるかは、担当シャードのリーダーの時刻で決める。コミットしたトランザクション（DML のジョブの塊を含む）、Schedule の自動発火、Consumer の配信、および `Settle` の決着は、確定エントリのコミット時刻が属する区切りに一括で数える。読み取り専用 `Query`（スナップショットを取った後に途中で失敗したものを含む）とコミットせずに終わったトランザクションは、取得したスナップショットのリーダー時刻に実行の経過時間を足した完了時刻が属する区切りに一括で数える。
+* どの区切り（`period_start`）に数えるかは、担当シャードのリーダーの時刻で決める。コミットしたトランザクション（DML のジョブの塊と決着を含む）、Schedule の自動発火、および Consumer・Queue の配信は、確定エントリのコミット時刻が属する区切りに一括で数える。読み取り専用 `Query`（スナップショットを取った後に途中で失敗したものを含む）とコミットせずに終わったトランザクションは、取得したスナップショットのリーダー時刻に実行の経過時間を足した完了時刻が属する区切りに一括で数える。
 * 一括トランザクション（および DML のジョブの塊）をサーバーが自動でやり直した場合は、途中の競合を `tx_conflict_count` に数え、やり直した試行の実行時間と走査量も `execution_time_us` と `scan_bytes` に足し合わせる。`tx_commit_count` と `tx_abort_count` は最終結果で 1 回だけ数え、`write_bytes`、`emitted_event_count`、`settled_event_count` はコミットした最終試行の分だけを数える。
 * `execution_time_us` は、サーバーが `Query`、一括トランザクションの各試行、対話型トランザクションの各ステップ、DML のジョブの各塊を実行していた時間の合計である。対話型トランザクションでクライアントの次の要求を待つ時間、Consumer がイベントを待つ時間、およびコミットの確定を待つ時間は含まない。
 * `scan_bytes` は、ページングの有無にかかわらず、`Query` とトランザクションの文がストレージから読んだ量を、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の走査量と同じ対象と単位で足し合わせた値である。テナント ID を指定したリクエストが `SHARED` テーブルを読んだ分もそのテナントに数え、システムビューの読み取りは `0` とする。
-* `write_bytes` は、コミットしたトランザクション（DML のジョブの塊を含む）について、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)のトランザクションの書き込みと同じ数え方で数える（`TRUNCATE` と `PURGE TENANT` が消す量は含めない）。`Settle` はトランザクションではないため `write_bytes` には含めず、適用した `ACK`・`NAK`・`DEFER`・`TERM` の件数を `receipt` が属するテナント（テナントなしのイベントは `tenant` が `NULL`、`is_other` が `FALSE`）の `settled_event_count` に数える。
+* `write_bytes` は、コミットしたトランザクション（DML のジョブの塊を含む）について、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)のトランザクションの書き込みと同じ数え方で数える（`TRUNCATE` と `PURGE TENANT` が消す量は含めない）。コミットしたトランザクションの中で適用した `ACK`・`NAK`・`DEFER`・`TERM` の件数は、そのトランザクションの対象テナント（テナントなしの Global Shard トランザクションでは `tenant` が `NULL`、`is_other` が `FALSE`）の `settled_event_count` に数える。
 * Schedule の自動発火は、`tenant` が `NULL`、`is_other` が `FALSE` の行の `emitted_event_count` にだけ数える（`TRIGGER SCHEDULE` は Global Shard のトランザクションとして数える）。Consumer・Queue の配信は、配信したイベントが属するテナント（テナントなしのイベントは `tenant` が `NULL`、`is_other` が `FALSE`）の `delivered_event_count` に数える。
 * `CROSS TENANT` クエリは、Global Shard の `tenant` が `NULL`、`is_other` が `FALSE` の行に、`query_count` をリクエスト全体で 1 回、`execution_time_us` と `scan_bytes` を実行したすべてのシャードの合計で数える。システムビューを読むために入口ノードが他のノードへ送る内部の転送は、`query_count` に数えない。
 

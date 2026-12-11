@@ -206,7 +206,7 @@ Schedule ごとの一時停止状態と発火進行状態を 1 行ずつ返す�
 
 ### `system.queries` と `KILL QUERY`
 
-現在実行中の `Query`・一括トランザクション（`ExecuteTx`・`ExecuteCatalogTx`）・対話型トランザクション（`Transaction`）・ジョブ登録リクエスト（`StartJob`）ごとに 1 行を返す。
+現在スナップショットを保持して実行中の `Query`・`Watch` の初回評価（`kind = 'WATCH'`）・一括トランザクション（`ExecuteTx`・`ExecuteCatalogTx`）・対話型トランザクション（`Transaction`）・ジョブ登録リクエスト（`StartJob`）ごとに 1 行を返す（スナップショットを解放して変更待機に移った `Watch` は [`system.watches`](#systemwatches-と-kill-watch) に現れる）。
 
 * テナントを指定した実行では `tenant_type`（`Nullable(STRING)`、`<schema>.<type>`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）と `tenant`（`Nullable(STRING)`）を返し、未指定の実行ではどちらも `NULL` とする。
 * `tag` は、[`tag`](api.ja.md#tag)にある。
@@ -227,6 +227,37 @@ KILL QUERY $query_id;
 * `KILL QUERY` は、運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。高可用性構成では、入口ノードが対象クエリを実行しているノードへ転送して強制終了する。
 * `KILL QUERY` で、実行中の `Query` またはトランザクションを強制終了できる。終了されたクライアントには `QUERY_KILLED` を返し、トランザクションはアボートする（呼び出し元のクライアント自身が自分の実行中リクエストを中断するときは、gRPC ストリームのキャンセルを使う）。
 * `KILL QUERY` を実行できるのは `admin` ロールを持つテナント非束縛の認証情報だけとする。`admin` でない認証情報（テナントに縛られた JWT、`monitor`、`system.queries` の閲覧権限を持たない認証情報のすべて）からの実行は、他ノードへの問い合わせや実行 ID の存在確認を行わずに入口で一律に `PERMISSION_DENIED` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。テナント非束縛の `admin` が実行したとき（`<式>` が `NULL` の場合は `INVALID_VALUE`）は、該当する実行中のクエリまたはトランザクションを終了できた場合は `ControlResponse.changed = true`、クラスタ内の全ノードが応答しどのノードにもその実行 ID がすでに存在しなかった場合（直前に正常終了・アボート済み、または再送）はエラーとせず `changed = false` で成功を返す（応答したノードで見つからず、かつ応答しないノードがある場合は未確認として `LEADER_UNAVAILABLE` を返す）。
+
+### `system.watches` と `KILL WATCH`
+
+初回評価を終えてスナップショットを解放し、現在変更の通知を待機している [`Watch`](api.ja.md#watch-とウォーターマーク) ごとに 1 行を返す（スナップショットを保持して走査中のクエリを見つける `system.queries` が、長時間の変更待機ストリームで埋もれないように分離する）。
+
+* クラスタ・全体稼働ビュー（モード ② の通常 `Query` 専用）であり、高可用性構成では入口ノードがクラスタ内の全ノードへ並列に問い合わせ、認証情報による絞り込みを行わずに待機中の全行を集約して返す（必要な権限は `SELECT ON TABLE system.watches`、`monitor`、または `admin`。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
+* 列は次のとおりである（データの値やリテラル・ウォーターマークは含めない。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+  * `id`（`UUID`）：この `Watch` 実行の ID。
+  * `node_id`（`STRING`）：待機を保持しているノードの ID（[`system.cluster`](#systemcluster) の `node_id` と同じ値）。
+  * `shard_id`（`STRING`）：監視しているデータシャードの ID（`'global'`、`'shard_1'` など）。
+  * `tenant_type`（`Nullable(STRING)`）：テナントを指定した `Watch` では `<schema>.<type>`、未指定では `NULL`。
+  * `tenant`（`Nullable(STRING)`）：テナント ID。未指定では `NULL`。
+  * `tag`（`Nullable(STRING)`）：リクエストの [`tag`](api.ja.md#tag)。未指定では `NULL`。
+  * `role_names`（`Array(STRING)`）、`token_name`（`Nullable(STRING)`）、`token_issuer_name`（`Nullable(STRING)`）、`subject`（`Nullable(STRING)`）：`system.queries` の同名の列と同じ認証情報の項目。
+  * `started_at`（`TIMESTAMP`）：`Watch` リクエストを受け付けた時刻。
+  * `fingerprint`（`STRING`）、`statement`（`STRING`）、`statement_truncated`（`BOOL`）：[文の形](#文の形)で正規化した SQL 文のハッシュと先頭文字列。
+  * `read_record_bytes`（`UINT64`）：保持している読取範囲の記録のバイト数（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の `256 KiB` と同じ数え方）。
+  * `reads_shared`（`BOOL`）：`SHARED` テーブルの読取範囲を含むかどうか。
+
+```sql
+KILL WATCH <式>;
+```
+
+```sql
+SELECT * FROM system.watches;
+KILL WATCH $watch_id;
+```
+
+* `<式>` は、`system.watches.id` を表す `UUID` の式である。
+* `KILL WATCH` は運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)。実装する Milestone で [`defs/statements.txtpb`](../../defs/statements.txtpb) に加える）。高可用性構成では、入口ノードが対象の `Watch` を保持しているノードへ転送して強制終了し、終了されたクライアントには `QUERY_KILLED` を返す。
+* `KILL WATCH` を実行できるのは `admin` ロールを持つテナント非束縛の認証情報だけとする。`admin` でない認証情報（テナントに縛られた JWT、`monitor`、`system.watches` の閲覧権限を持たない認証情報のすべて）からの実行は、他ノードへの問い合わせや実行 ID の存在確認を行わずに入口で一律に `PERMISSION_DENIED` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。テナント非束縛の `admin` が実行したとき（`<式>` が `NULL` の場合は `INVALID_VALUE`）は、該当する待機中の `Watch` を終了できた場合は `ControlResponse.changed = true`、クラスタ内の全ノードが応答しどのノードにもその実行 ID がすでに存在しなかった場合（直前に通知完了・切断済み、または再送）はエラーとせず `changed = false` で成功を返す（応答したノードで見つからず、かつ応答しないノードがある場合は未確認として `LEADER_UNAVAILABLE` を返す）。
 
 ## 文の統計
 
@@ -259,9 +290,9 @@ GROUP BY fingerprint, statement, reason;
 
 ### 数え方
 
-* 対象は、`Query`、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、`ExecuteCatalogTx`、および `StartJob` で実行したすべての SQL 文である。すべてのトランザクション操作とジョブ起動が SQL 文に統一されているため、一括追記・イベント発行・未可視予約取り消し・DLQ 直接投入・決着・ジョブ登録も例外なく同じ規則で集計される。`Control`、`ControlJob`、および `Extend`（トランザクション外 RPC）は、ここでは数えない。
+* 対象は、`Query`、`Watch`（初回評価の SQL 走査）、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、`ExecuteCatalogTx`、および `StartJob` で実行したすべての SQL 文である。すべてのトランザクション操作とジョブ起動が SQL 文に統一されているため、一括追記・イベント発行・未可視予約取り消し・DLQ 直接投入・決着・ジョブ登録も例外なく同じ規則で集計される。`Control`、`ControlJob`、および `Extend`（トランザクション外 RPC）は、ここでは数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
-* 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では、結果を返し終えるまでを含む。
+* 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では結果を返し終えるまでを含み、`Watch` では初回評価を終えてスナップショットを閉じるまで（`total_count` は `0`）とし、その後の変更待機の時間は含まない。
 * 失敗として数えるのは、文の実行で起きた失敗だけである。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
 * `grpc_code` と `reason` の値は、[`osmia_rpc_requests_total`](operations.ja.md#監視指標) のラベルと同じ意味である。
 
@@ -337,7 +368,7 @@ LIMIT 20;
 
 ### テナントの統計の数え方
 
-* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、一括トランザクション、対話型トランザクション（`CommitTx.steps` を含む）、DML のジョブの塊、Schedule の自動発火、および Consumer・Queue の配信である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
+* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、`Watch` の初回評価（`execution_time_us` と `scan_bytes` に初回評価分だけを計上し、`query_count` と変更待機時間は含めない）、一括トランザクション、対話型トランザクション（`CommitTx.steps` を含む）、DML のジョブの塊、Schedule の自動発火、および Consumer・Queue の配信である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
 * Meta Shard で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` および `ControlJob` で送った文、`Extend` で送ったリース延長、および通常テーブル・Append-Only テーブル・Stream・DLQ・完了記録のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
 * 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、`TENANT_FENCED`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
 * `PURGE TENANT` をコミットしたトランザクション自身と、そのコミットより前のスナップショットで開始していたそのテナントの操作は、コミットの後に終わっても数えない。消したテナントの行が、進行中だった操作の完了で再び現れないようにするためである。

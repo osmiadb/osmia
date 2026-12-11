@@ -15,20 +15,21 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 3. **Consumer および Queue の購読ストリームと単一パーティションのリアルタイムリース延長（`Extend`）：**
    * Consumer および Queue の購読は同一 gRPC サービス上の双方向ストリーム `Consume`（開始メッセージ `SubscribeInit.target` に対象の Consumer 名または Queue 名を指定）で提供する。HTTP/2 の多重化により 1 本の TCP 接続で複数の Consumer・Queue を並列に処理でき、クライアントが送るクレジットで配信量を制御する。
    * 進行中の処理がコミット前に期限だけをリアルタイムに延ばすリース延長は、トランザクションに含めず単一パーティション・単一 `receipt` の単一 RPC `Extend`（`ExtendRequest.tenant` と、配信リース延長 `delivery` または未可視 `VISIBLE AFTER` 予約延長 `scheduled` を明示する `oneof target`）で提供する。1 リクエストを 1 パーティション・1 リースに閉じることで、`receipt` の中身を覗かない `tenant` ルーティング、カタログに基づく事前の静的権限判定、および全 RPC 共通の単一エラーモデル（部分成功なし）を保つ。公式 SDK は処理中の自動リース延長と Graceful Shutdown を標準提供する。
-4. **読み取り専用 RPC、HTTP/JSON の対応範囲、認証：**
-   * `Query` RPC は、読み取り専用である。どの文をどの RPC で送れるかは、[文の送り方](sql.ja.md#文の送り方)にある。
-   * HTTP/JSON 補助口は単一 RPC（`ExecuteTx`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Extend`、`Control`、`GetServerInfo`）とサーバーストリーミングの `Query` に対応する。双方向ストリーム（`Transaction`、`Consume`）は gRPC 専用とする。
+4. **読み取り専用 RPC（`Query` と `Watch`）、HTTP/JSON の対応範囲、認証：**
+   * `Query` RPC と `Watch` RPC は、読み取り専用である。どの文をどの RPC で送れるかは、[文の送り方](sql.ja.md#文の送り方)および[`Watch` とウォーターマーク](#watch-とウォーターマーク)にある。
+   * HTTP/JSON 補助口は単一 RPC（`ExecuteTx`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Extend`、`Control`、`GetServerInfo`）と単方向サーバーストリーミングの `Query` および `Watch` に対応する。双方向ストリーム（`Transaction`、`Consume`）は gRPC 専用とする。
    * 認証トークンは gRPC メタデータまたは HTTP ヘッダの `Authorization: Bearer <token>` で渡す（[認証の方式](security.ja.md#認証の方式)）。
    * リクエストには、`traceparent` ヘッダ（W3C Trace Context）を付けられる（[エラーとログの突き合わせ](errors-and-logs.ja.md#エラーとログの突き合わせ)）。
-   * `x-osmia-min-catalog-version` ヘッダは、`ExecuteTx`、`Transaction`、`Query` に加え、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Consume`、`Extend`、`Control` でも指定できる。10 進の非負整数として不正な値は `INVALID_VALUE`、追いつき中に Meta Shard へ到達できない場合は `LEADER_UNAVAILABLE` を返す。
+   * `x-osmia-min-catalog-version` ヘッダは、`ExecuteTx`、`Transaction`、`Query`、`Watch` に加え、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Consume`、`Extend`、`Control` でも指定できる。10 進の非負整数として不正な値は `INVALID_VALUE`、追いつき中に Meta Shard へ到達できない場合は `LEADER_UNAVAILABLE` を返す。
 
 ## gRPC サービス定義
 
 サービスの定義は [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) にある。
 
-* `QueryRequest`、`SqlStep`、`StartJobRequest`、`ControlJobRequest`、`ControlRequest` の `params` は `repeated Value` ではなく `map<string, Value>`（キーは先頭の `$` を除いたパラメータ名）を持ち、キーの不在で未指定（Omitted）、`null_value` で明示的な `NULL`、各型のフィールドで値を表す（HTTP/JSON の補助口でも標準の JSON オブジェクト `"params": {"status": ...}` へそのまま変換され、種類未設定の空オブジェクト `{}`・未知キー・必須キー不在は `INVALID_REQUEST` とする。[実行規則](sql.ja.md#実行規則)。実装する変更で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* `QueryRequest`、`WatchRequest`、`SqlStep`、`StartJobRequest`、`ControlJobRequest`、`ControlRequest` の `params` は `repeated Value` ではなく `map<string, Value>`（キーは先頭の `$` を除いたパラメータ名）を持ち、キーの不在で未指定（Omitted）、`null_value` で明示的な `NULL`、各型のフィールドで値を表す（HTTP/JSON の補助口でも標準の JSON オブジェクト `"params": {"status": ...}` へそのまま変換され、種類未設定の空オブジェクト `{}`・未知キー・必須キー不在は `INVALID_REQUEST` とする。[実行規則](sql.ja.md#実行規則)。実装する変更で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * `ExecuteTxRequest.steps`（`repeated SqlStep`）、`TransactionRequest.execute`（`SqlStep`）、および対話型コミット同乗用の `CommitTx.steps`（`repeated SqlStep`）はすべて `SqlStep`（任意の `Assertion assert` 付き）に統一し、`ExecuteTxResponse` と `CommitTxResult` はどちらも完全に同型な `{ repeated StepResult results; bool replayed; }`（旧 `ExecuteTxRequest` の `appends`・`emits`・`settlements`、構造化メッセージ `AppendBatch`・`AppendResult`・`EmitMutation`・`EmitResult`・`Settlement`、および `CommitTxResult.emits` は廃止する）として、`TransactionResponse.step`（`StepResult`）と同じく各ステップの `StepResult` を返す。`ExecuteTxRequest` は事前検証用の `bool dry_run`（[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)）を持ち、Meta Shard 専用の `ExecuteCatalogTxRequest` は `repeated SqlStep statements`・`idempotency_key` / `idempotency_ttl`・`tag`・`bool dry_run`・任意の `MigrationRecord migration`（[記録](migrations.ja.md#記録)）を持って `ExecuteCatalogTxResponse { repeated StepResult results; bool replayed; }` を返す。ジョブ起動専用の `StartJobRequest` は任意の `TenantKey tenant`・`string sql`・`map<string, Value> params`・`idempotency_key` / `idempotency_ttl`・`tag`・`bool dry_run` を持って `StartJobResponse { string job_id; bool replayed; }` を返し（Meta Shard に登録するジョブでは応答ヘッダに `x-osmia-catalog-version` も返す。[登録](jobs.ja.md#登録)）、ジョブ状態操作専用の `ControlJobRequest` は任意の `TenantKey tenant`・`string sql`・`map<string, Value> params` を持って `ControlJobResponse { string state; bool changed; }` を返し（[状態と操作](jobs.ja.md#状態と操作)）、`ControlResponse` は `uint64 count` と `bool changed`（[文の結果](sql.ja.md#文の結果)）を持つ（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
-* `ExecuteTxRequest`、`BeginTx`、`QueryRequest`、`StartJobRequest`、`ControlJobRequest`、`ExtendRequest`、および `DeliveredMessage` の `tenant` は単なる `string` ではなく `TenantKey { string type = 1; string id = 2; }`（`type` は `<schema>.<type>`、`id` は正規化済みの [テナント ID](tenants.ja.md#テナント-id)。テナントなしの Global Shard 操作、`CROSS TENANT` クエリ、Meta Shard へ送る `START JOB ALTER TABLE` / `START JOB CROSS TENANT`、および非テナントジョブを対象とする `ControlJob` では未設定）を持つ。また `QueryRequest`、`BeginTx`、および `ExecuteTxRequest` は、単一テナント遮断時の操作用の `string fence_token`（[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)。`tenant` 未設定のリクエストに空でない `fence_token` を指定した場合は `INVALID_REQUEST`）を持ち、`BeginTx` は同一スコープ内の異なる対話型操作や Consumer 間で同じ `idempotency_key` を使った誤用を検出するための任意の `bytes idempotency_fingerprint`（0〜64 バイト。`idempotency_key` が空のリクエストに空でない値を指定した場合は `INVALID_REQUEST`、64 バイト超過は `INVALID_VALUE`。[冪等キー](transactions.ja.md#冪等キーidempotency_key)）を持つ（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* `ExecuteTxRequest`、`BeginTx`、`QueryRequest`、`WatchRequest`、`StartJobRequest`、`ControlJobRequest`、`ExtendRequest`、および `DeliveredMessage` の `tenant` は単なる `string` ではなく `TenantKey { string type = 1; string id = 2; }`（`type` は `<schema>.<type>`、`id` は正規化済みの [テナント ID](tenants.ja.md#テナント-id)。テナントなしの Global Shard 操作、`CROSS TENANT` クエリ、Meta Shard へ送る `START JOB ALTER TABLE` / `START JOB CROSS TENANT`、および非テナントジョブを対象とする `ControlJob` では未設定）を持つ。また `QueryRequest`、`WatchRequest`、`BeginTx`、および `ExecuteTxRequest` は、単一テナント遮断時の操作用の `string fence_token`（[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)。`tenant` 未設定のリクエストに空でない `fence_token` を指定した場合は `INVALID_REQUEST`）を持ち、`BeginTx` は同一スコープ内の異なる対話型操作や Consumer 間で同じ `idempotency_key` を使った誤用を検出するための任意の `bytes idempotency_fingerprint`（0〜64 バイト。`idempotency_key` が空のリクエストに空でない値を指定した場合は `INVALID_REQUEST`、64 バイト超過は `INVALID_VALUE`。[冪等キー](transactions.ja.md#冪等キーidempotency_key)）を持つ（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* 単一パーティションの `QueryResponse`（最後のフレーム）は読んだスナップショットの位置を表す不透明な `string watermark` を返し、`QueryRequest` はその位置以上での読み取りを指定する任意の `string min_watermark` を持つ。`Watch` RPC（`rpc Watch(WatchRequest) returns (stream WatchResponse)`）の `WatchRequest` は任意の `TenantKey tenant`・`string fence_token`・`string sql`・`map<string, Value> params`・`uint32 page_size`・`string page_token`・任意の基準位置 `string after_watermark`・任意の `string tag` を持ち、`WatchResponse` は状態 `WatchState state`（`WATCH_STATE_WATCHING`、`WATCH_STATE_HEARTBEAT`、`WATCH_STATE_CHANGED`）と `string watermark`（`WATCH_STATE_HEARTBEAT` では空）を持つ（[`Watch` とウォーターマーク](#watch-とウォーターマーク)。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * `SubscribeInit` は対象オブジェクト名を `string target`（`<consumer>` または `<queue>`）で指定する。旧 `Settle` RPC（`SettleRequest`・`SettleAction`・`SettleResponse`・`SettleResult`）は廃止し、トランザクション外のリアルタイムリース延長は単一パーティション・単一 `receipt` の `Extend` RPC（`ExtendRequest { TenantKey tenant; string receipt; oneof target { string delivery; string scheduled; } }` → 空の `ExtendResponse {}`。`delivery` は `<consumer>` または `<queue>`、`scheduled` は `<stream>` または `<queue>`）で送る。`DeliveredMessage` は `columns`（`repeated Column`）と `values`（`repeated Value`）、型付きの Schedule・因果属性（`optional string schedule`、`optional google.protobuf.Timestamp scheduled_at`、`optional string schedule_trigger`、`repeated string caused_by`。[Stream を読む](streams.ja.md#stream-を読む)）、および `defer_count`（`uint64`：先送りした回数）を持ち、`deliver_count` は先送り後の再配信を除いた配信回数を運ぶ（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 
 ## `Query` の結果
@@ -39,6 +40,33 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 * サーバーは、送った行を取り消せない。続きが要る場合は、アプリが、受け取った最後のキーから新しいクエリを始めるか、[ページング](#ページング)を使う。新しいクエリは、別のスナップショットを読む。
 * サーバーは、gRPC のフロー制御に従う。クライアントが読むのを止めると、サーバーは走査を止める。
 * 公式 SDK がやり直す時点は、[自動やり直しと冪等性](sdk.ja.md#自動やり直しと冪等性)にある。
+
+## `Watch` とウォーターマーク
+
+`Watch` は、単一パーティションの決定論的な `SELECT` が読んだ OCC キー範囲と参照オブジェクト定義を登録し、その結果を変えうる**最初の確定した変更**が適用された時点で無効化通知（新しい `watermark`）を 1 件返して正常終了する単方向サーバーストリーミング RPC である（サーバー側での SQL の自動再実行や行データの配信は行わず、2 回目以降の変化でも `LINK`・サブクエリ・`LIMIT` の参照先変化による偽陰性を起こさないよう、通知を受けたクライアントが `Query` で最新状態を読み直して次の `Watch` を張る。[状態変化の通知と再読取の一貫性](../guarantees.ja.md#状態変化の通知と再読取の一貫性)、[トランザクション API](sdk.ja.md#トランザクション-api)）。
+
+* **受け付ける文と拒否する文：**
+  * 送れるのは、単一パーティション（リクエストの `tenant` を指定するモード ① の Tenant Shard、または `tenant` を省略するモード ② の Global Shard。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）で実行する読み取り専用の `SELECT` 1 文（`WITH`・サブクエリ・集合演算・[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional)・[`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch)・[`GROUP BY ... FILL`](sql.ja.md#時系列バケットの補完group-by--fill)・[`LINK`](expressions.ja.md#リンクをたどる)・`SHARED` テーブル参照・`page_size` と `page_token` による 1 ページ分の監視を含む）に限る。
+  * 対象として参照できるのは、通常テーブル、Append-Only テーブル、[`FROM <stream>`](streams.ja.md#stream-を読む)、[`scheduled_events(<stream|queue>)`](streams.ja.md#時刻指定のイベント)、および [`dead_letters(<consumer|queue>)`](consumers.ja.md#dlq) である。必要な権限とテナント検査は、同じ文を `Query` で送る場合と同じである（[権限](security.ja.md#権限)、[テナント ID を指定できる認証情報](tenants.ja.md#テナント-id-を指定できる認証情報)）。
+  * 次の文や参照を含むリクエストは、偽陰性または単一パーティション境界からの逸脱を防ぐため、すべてエラー（`INVALID_REQUEST`）とする。
+    1. `SELECT` 以外の文（`EXPLAIN` を含む）。
+    2. `CROSS TENANT <query>`（全テナント横断読み取り）。
+    3. OCC の競合履歴を持たない読み取り面：[`FROM <consumer>`・`FROM <queue>`](consumers.ja.md#未決着イベントを読む)、[`completed_events(<consumer|queue>)`](consumers.ja.md#完了したイベントの記録と因果リンク)、および `system.*` システムビュー（`system.auto_increments` を含む `system` 名前空間のすべてのビュー）。
+    4. 実時間の経過や呼び出しごとに値が変わる関数：`NOW()`、`uuidv7()`、`uuidv4()`。
+* **ウォーターマーク（`watermark` / `min_watermark` / `after_watermark`）：**
+  * `watermark` は、`page_token` や `receipt` と同じく不透明な ASCII 文字列であり、利用者は中身を解釈しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)のデータの値として扱う）。内部には対象パーティションの識別子（モード ① の `(tenant_type, tenant_id)` またはモード ② の Global Shard）と、担当データシャードの位置・ローカル `RefKV` の参照位置（`SHARED` テーブルを参照した場合）・ローカルカタログ版・シャード配置の世代（`epoch`）・チェックサムを保持する。
+  * 単一データシャードのスナップショットを読む `Query`（モード ① のすべての `Query`、およびモード ② のうち非テナントのユーザーオブジェクトまたは `system.auto_increments` だけを読む `Query`）は、最後の `QueryResponse` フレームに読んだスナップショットの `watermark` を返す。複数シャードや複数ノードを集約する `Query`（`CROSS TENANT <query>`、および上記以外のモード ② `system.*` ビューを読む `Query`）では `watermark` は空文字列とする。
+  * 形式が正しくないトークン、またはリクエストのパーティション（`tenant` の型・ID、または `tenant` 省略の区別）と一致しないトークンを `min_watermark` または `after_watermark` に渡した場合は、エラー（`INVALID_VALUE`）とする。単一データシャードのスナップショットを持たない上記の `Query` に空でない `min_watermark` を渡した場合は、エラー（`INVALID_REQUEST`）とする。
+  * 単一パーティションの `Query` に `min_watermark` を指定した場合、実行するレプリカは担当データシャード（およびトークンまたは文が `SHARED` テーブルに関わる場合はローカル `RefKV`）とカタログ版がその位置以上に適用されてからスナップショットを開く（シャードの分割や移動で `epoch` が進んでいる場合は、移動元の遮断位置以降を引き継いだ新しいシャードの最新スナップショットを読む。[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)）。
+* **二段階の実行とストリームの振る舞い：**
+  1. **初回評価と隙間検査（第 1 段階）：** レプリカは `Query` と同じ一貫性バリア（`ReadIndex`、および文が `SHARED` テーブルを参照する場合は `RefReadIndex`）で最新スナップショット $W_{\text{now}}$（`after_watermark` 指定時はそのカタログ版以上）を開き、出力行を捨てながら文を走査して読んだキー範囲（担当シャードの範囲と `SHARED` テーブルの範囲）および参照したカタログオブジェクト ID 集合を記録する。記録の大きさが上限（`256 KiB`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超えた場合は `TX_TOO_LARGE`（`metadata` の `limit = "watch_read_record"`）で終了する。走査が終わった時点でスナップショットはただちに解放し、待機中に古い版のデータを保持し続けることはない。
+  2. **`after_watermark` との照合：** 空でない `after_watermark`（$W_{\text{after}}$）が渡された場合、区間 $(W_{\text{after}}, W_{\text{now}}]$ の適用履歴を照合する。その区間に記録した読取範囲と交差する書き込み（通常テーブルの `TTL`、Append-Only テーブルの `max_age` 削除と `PURGE SUBJECT`、Stream・Queue の時刻指定イベント可視化と保持上限削除、`TRUNCATE`、`PURGE TENANT` を含む）もしくは参照オブジェクトの定義変更（`ALTER`・`DROP`）があるとき、シャードの `epoch` が変わっているとき、または適用履歴の上限（`128 MiB`）やスナップショット適用によって $W_{\text{after}}$ 以降の履歴をすべてたどれないときは、ただちに `WATCH_STATE_CHANGED`（`watermark = W_now`）を 1 件返してストリームを正常終了する（隙間 $(W_{\text{after}}, W_{\text{now}}]$ に変更がなければ $W_{\text{after}}$ と $W_{\text{now}}$ の読取結果および読取範囲は一致するため、通常の `Query` 側に読取範囲の記録負荷を課さずに `Query` から `Watch` への引き継ぎで変更を取りこぼさない）。
+  3. **変更待機と完了（第 2 段階）：** `after_watermark` が空であるか、上の照合で無変化が確認された場合は、まず `WATCH_STATE_WATCHING`（`watermark = W_now`）を 1 件返して監視の成立を伝え、インメモリの待機枠（上限は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に登録する。変化がない間は経路上のプロキシの無通信切断を防ぐため 30 秒ごとに `WATCH_STATE_HEARTBEAT`（`watermark` は空）を送り、登録した範囲と交差する確定エントリ・参照オブジェクトの定義変更・レプリカのスナップショット適用（`InstallSnapshot` または `RefSnapshot`）のいずれかが最初に適用・公開された時点で `WATCH_STATE_CHANGED`（`watermark` はその適用済み位置）を 1 件返して登録を解除し、ストリームを正常終了する。
+* **待機中の切断条件：**
+  * **権限・認証の失効：** 待機中に `REVOKE` によって必要な読み取り権限（またはテナント非束縛認証情報における対象テナント型の `ANY TENANT`）を失った場合は `PERMISSION_DENIED` で、トークンまたは発行元の削除・変更（`DROP / ALTER TOKEN`、`DROP / ALTER TOKEN ISSUER`）や有効期限到来（静的トークンの `expires_at`、JWT の `exp`）が起きた場合は `UNAUTHENTICATED` で、ただちにストリームを切る（[権限の変更・失効が効くタイミング](security.ja.md#権限の変更失効が効くタイミング)）。
+  * **テナントの遮断：** 対象テナントで [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)（`REPLACE` による更新を含む）が適用され、リクエストの `fence_token` が新しい有効な値と一致しなくなった場合は、ただちに `TENANT_FENCED` でストリームを切る。
+  * **運用者による強制終了：** [`KILL WATCH`](system-views.ja.md#systemwatches-と-kill-watch) で終了された場合は `QUERY_KILLED` を返す。
+  * **サーバー停止・レプリカ疎通喪失：** ノードが `SIGTERM` / `SIGINT` で停止を始めるとき（[起動と設定](operations.ja.md#起動と設定)）、または実行レプリカが担当データシャード（もしくは `SHARED` テーブル参照時の Global Shard）のリーダーとの疎通を失ったとき（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）は、古い状態で無音のまま留まらないよう `LEADER_UNAVAILABLE` でストリームを切る（公式 SDK は最新の `watermark` を `after_watermark` に添えて別レプリカへ自動でつなぎ直す）。
 
 ## ページング
 
@@ -71,7 +99,7 @@ OsmiaDB は、**gRPC（Protobuf）を正規プロトコル**とし、**HTTP/JSON
 
 `tag` は、アプリのどの処理が送ったリクエストかを表す名前である（例：`checkout.create_order`）。文の統計と、実行中のクエリの一覧で、絞り込みと集計に使う（[文の統計](system-views.ja.md#文の統計)）。
 
-* `Query`、一括トランザクション（`ExecuteTx`・`ExecuteCatalogTx`）、対話型トランザクション（`Transaction`）、およびジョブ起動（`StartJob`）に、1 つずつ付けられる。省略できる。
+* `Query`、`Watch`、一括トランザクション（`ExecuteTx`・`ExecuteCatalogTx`）、対話型トランザクション（`Transaction`）、およびジョブ起動（`StartJob`）に、1 つずつ付けられる。省略できる。
 * トランザクションの中の文は、そのトランザクションの `tag` を引き継ぐ。文ごとには付けられない。文は、文の形で見分けられるためである。
 * `tag` は、リクエストの項目として渡す。SQL のコメントには書かない。コメントに意味を持たせると、コメントを消したときに統計のまとまり方が変わるためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * 書式は、[名前の規則](limits.ja.md#名前の規則)にある。合わない場合は、エラー（`INVALID_VALUE`）とする。切り詰めたり、文字を置き換えたりはしない。
@@ -117,7 +145,7 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 各エラーの詳しい規則は、次の節にある。
 
 * `TX_CONFLICT`：[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)
-* `QUERY_KILLED`：[`KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)
+* `QUERY_KILLED`：[`KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[`KILL WATCH`](system-views.ja.md#systemwatches-と-kill-watch)
 * `ASSERTION_FAILED`：[`assert`](sql.ja.md#assert)
 * `RECEIPT_INVALID`：[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)
 * `IDEMPOTENCY_KEY_REUSED`：[冪等キー](transactions.ja.md#冪等キーidempotency_key)
@@ -152,7 +180,7 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
   * `NOT_NULL_VIOLATION`：`objectType`（`"TABLE"`、`"STREAM"`、または `"QUEUE"`）、`objectName = "<名前空間>.<名前>"`、`column`（[`non_null(<式>)`](expressions.ja.md#null-の剥がしnon_null) の評価結果が `NULL` になった場合は列の違反ではないため 3 つとも付けない）。
   * `REFERENCE_VIOLATION`：`objectType = "TABLE"`、`objectName = "<名前空間>.<テーブル>"`（`LINK ... ENFORCED` を持つ側のテーブル）、`link`。
   * `NAMED_EVENT_EXISTS`、`BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`：対象が Stream または Queue の場合は `objectType`（`"STREAM"` または `"QUEUE"`）と `objectName`（`<名前空間>.<名前>`）を付ける。[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) が送信元 Outbox の保持上限に達した `TENANT_QUOTA_EXCEEDED` または `BUFFER_FULL` では、特定の 1 つの Stream・Queue の上限ではないため `objectType` と `objectName` を付けず `limit = "outbox"` を付ける。
-* 対話型トランザクションおよび単一文 RPC（`Query`、`StartJob`、`ControlJob`、`Control`）では、`stepIndex` を付けない。文を 1 つずつ送るためである。
+* 対話型トランザクションおよび単一文 RPC（`Query`、`Watch`、`StartJob`、`ControlJob`、`Control`）では、`stepIndex` を付けない。文を 1 つずつ送るためである。
 * `stepIndex` を文の構文解析とパラメータのエラーにも付けるのは、どちらも位置が 1 つの文に決まるためである。
 * 削除されたテーブルや列に書き込んだトランザクションが、コミットで受け取る `OBJECT_NOT_FOUND`（[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)）には、`stepIndex` を付けない。このエラーは、文を実行したときではなく、すべての文を実行した後のコミットで起きるためである。そのテーブルや列に書いた文が、2 つ以上あることもある。
 * `sqlOffset` は、エラーの位置がその文の中で分かる場合に付ける。バイト数で数えるのは、文が UTF-8 のバイト列として届き、どのクライアントでも同じ位置を指すためである。行と列の組は、タブと行の終わりの規則が要るため、使わない。

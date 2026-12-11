@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // A scan of a View whose Select fails, as a Select does when the request is
@@ -22,7 +23,7 @@ import (
 func TestAFailureOfASelectLeavesTheMachineWhole(t *testing.T) {
 	var broken error
 	onBroken := func(err error) { broken = err }
-	m, err := Open(vfs.NewMem(), "state", Options{Tables: kv.Options{Clock: clock.Real{}, OnBroken: onBroken}, Columnar: columnar.Options{OnBroken: onBroken}})
+	m, err := Open(vfs.NewMem(), "state", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: onBroken}, Columnar: columnar.Options{OnBroken: onBroken}})
 	if err != nil {
 		t.Fatal(err)
 	}

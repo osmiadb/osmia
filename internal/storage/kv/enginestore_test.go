@@ -1,10 +1,10 @@
 package kv_test
 
-// The tests of the background work of the store on the storage engine, on
-// the executor that Open makes in the free mode. They run in bubbles of
-// testing/synctest, on the clock of the operating system, which is the
-// virtual time of the bubble: synctest.Wait returns when the stage and the
-// task wait, and a sleep moves the time.
+// The tests of the background work of the store on the storage engine. The
+// stores run on an executor of backgroundtest, on a Virtual clock that
+// stands until the test moves it through the deadlines of the background
+// work. They run in bubbles of testing/synctest, so that the time that the
+// free mode of the executor waits for is virtual too.
 
 import (
 	"bytes"
@@ -15,11 +15,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // spaceFS is a vfs.FS whose disk has the free space that the test sets.
@@ -54,20 +56,42 @@ func ownerFixed() base.Fixed {
 }
 
 // openOwned opens the store on the storage engine on fsys with the fixed
-// values f, on the clock of the operating system, and closes it at the end
-// of the test unless the test closed it.
-func openOwned(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) *kv.EngineStore {
+// values f, as openOn does, and closes it at the end of the test unless the
+// test closed it.
+func openOwned(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) (*kv.EngineStore, *background.Executor, *clock.Virtual) {
 	t.Helper()
-	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Group: keyspace.Group}, &f)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	s, ex, v := openOn(t, fsys, f, onBroken)
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil && !errors.Is(err, kv.ErrClosed) {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	return s
+	return s, ex, v
+}
+
+// openOwnedBroken opens the store as openOwned does, and closes it at the
+// end of the test, when the test did not close it: a test that breaks the
+// store expects any error of that Close.
+func openOwnedBroken(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) (*kv.EngineStore, *background.Executor, *clock.Virtual) {
+	t.Helper()
+	s, ex, v := openOn(t, fsys, f, onBroken)
+	t.Cleanup(func() { _ = s.Close() })
+	return s, ex, v
+}
+
+// openOn opens the store in the directory "kv" on fsys with the fixed values
+// f, on a Virtual clock that stands, and on an executor of backgroundtest on
+// that clock. It returns the store, the executor, and the clock.
+func openOn(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) (*kv.EngineStore, *background.Executor, *clock.Virtual) {
+	t.Helper()
+	v := clock.NewVirtual(clock.Real{})
+	v.Freeze()
+	ex := backgroundtest.New(t, v)
+	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: v, Group: keyspace.Group, Executor: ex}, &f)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return s, ex, v
 }
 
 // stats returns the numbers of the metrics of s.
@@ -100,36 +124,35 @@ func writeKeys(t *testing.T, s kv.Store, first, n int) {
 func TestTheStoreWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := ownerFixed()
-		s := openOwned(t, vfs.NewMem(), f, nil)
+		s, ex, v := openOwned(t, vfs.NewMem(), f, nil)
 		writeKeys(t, s, 0, 100)
 		flush(t, s)
 		writeKeys(t, s, 50, 100)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		before := stats(t, s).StepBytes[0]
 		flush(t, s)
 		// The stage counts the bytes of the flush after Flush returned, and
-		// the task then waits, with no time of the bubble between.
-		synctest.Wait()
-		start := clock.Real{}.Now()
+		// the task then waits.
+		ex.RunUntilQuiet()
+		start := v.Now()
 		written := stats(t, s).StepBytes[0] - before
 		pace := time.Duration(written) * time.Second / time.Duration(f.BackgroundSpeed)
 		if st := stats(t, s); st.Level0Runs != 2 || pace <= 2*time.Millisecond {
 			t.Fatalf("after the second flush, Stats = %+v, and the wait is %s: want two runs, and a wait of more than 2 ms", st, pace)
 		}
 		writeKeys(t, s, 1000, 1)
-		sleep(t, pace-time.Millisecond)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, pace-time.Millisecond)
 		if got := stats(t, s).Level0Runs; got != 2 {
-			t.Fatalf("%s after the flush, before the end of the wait of %s, level 0 has %d runs, want the two runs that wait for their merge", clock.Real{}.Now().Sub(start), pace, got)
+			t.Fatalf("%s after the flush, before the end of the wait of %s, level 0 has %d runs, want the two runs that wait for their merge", v.Now().Sub(start), pace, got)
 		}
 		writeKeys(t, s, 2000, 1)
+		// A Flush that waited for a timer would take time of the bubble.
 		at := clock.Real{}.Now()
 		flush(t, s)
 		if d := (clock.Real{}).Now().Sub(at); d != 0 {
 			t.Fatalf("a Flush during the wait took %s, want no time", d)
 		}
-		sleep(t, 2*time.Millisecond)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, 2*time.Millisecond)
 		if got := stats(t, s).Level0Runs; got != 0 {
 			t.Fatalf("after the end of the wait, level 0 has %d runs, want none after the merge", got)
 		}
@@ -146,23 +169,21 @@ func TestTheStoreWaitsBetweenBackgroundStepsAtTheBackgroundSpeed(t *testing.T) {
 func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := ownerFixed()
-		s := openOwned(t, vfs.NewMem(), f, nil)
+		s, ex, v := openOwned(t, vfs.NewMem(), f, nil)
 		writeKeys(t, s, 0, 100)
 		flush(t, s)
 		var b kv.Batch
 		b.DeleteRange([]byte("key 00010"), []byte("key 00012"))
 		write(t, s, &b)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if st := stats(t, s); st.DeletedDataFiles != 1 || st.WriteBufferRangeDeletions != 0 {
 			t.Fatalf("after the flush of the deletion, Stats = %+v, want one file that waits for its rewrite", st)
 		}
-		sleep(t, f.RewriteStartAge-time.Second)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, f.RewriteStartAge-time.Second)
 		if st := stats(t, s); st.DeletedDataFiles != 1 || st.DeletedDataOldestAge != f.RewriteStartAge-time.Second {
 			t.Fatalf("before the time of the rewrite, Stats = %+v, want the file that waits", st)
 		}
-		sleep(t, time.Second)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, time.Second)
 		if st := stats(t, s); st.DeletedDataFiles != 0 || st.StepBytes[3] == 0 {
 			t.Fatalf("at the time of the rewrite, Stats = %+v, want the file rewritten", st)
 		}
@@ -171,9 +192,11 @@ func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 
 // TestTheCloseOfAViewMakesAnIdleStoreLookAtTheTimeAgain narrows a data file
 // with a delete of a range, on a clock that stands, and then moves the clock
-// past the time at which the rewrite of the file starts. A clock that
-// stands and moves fires no timer, so the task, which has no step, waits
-// for its timer. The Close of a View wakes it, and it rewrites the file.
+// past the time at which the rewrite of the file starts. The store runs on
+// the executor that Open makes, in the free mode, as in the server. A clock
+// that stands and moves fires no timer, so the task, which has no step,
+// waits for its timer. The Close of a View wakes it, and it rewrites the
+// file.
 func TestTheCloseOfAViewMakesAnIdleStoreLookAtTheTimeAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := kv.NewTestClock(clock.Real{}.Now())
@@ -219,12 +242,12 @@ func TestTheCloseOfAViewMakesAnIdleStoreLookAtTheTimeAgain(t *testing.T) {
 func TestTheStoreStartsAStepWhenTheSpaceComesBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := &spaceFS{FS: vfs.NewMem()}
-		s := openOwned(t, fsys, ownerFixed(), nil)
+		s, ex, v := openOwned(t, fsys, ownerFixed(), nil)
 		writeKeys(t, s, 0, 10)
 		if err := s.Freeze(); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		durable := func() []byte {
 			t.Helper()
 			rec, err := s.DurableApplied()
@@ -237,13 +260,11 @@ func TestTheStoreStartsAStepWhenTheSpaceComesBack(t *testing.T) {
 			t.Fatalf("with no free space, the durable applied record is %q, want none", rec)
 		}
 		fsys.set(1 << 40)
-		sleep(t, time.Second-time.Millisecond)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, time.Second-time.Millisecond)
 		if rec := durable(); rec != nil {
 			t.Fatalf("before the next look at the free space, the durable applied record is %q, want none", rec)
 		}
-		sleep(t, time.Millisecond)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, time.Millisecond)
 		if rec := durable(); string(rec) != "batch 9" {
 			t.Fatalf("after the space came back, the durable applied record is %q, want \"batch 9\"", rec)
 		}
@@ -253,13 +274,13 @@ func TestTheStoreStartsAStepWhenTheSpaceComesBack(t *testing.T) {
 		if err := s.Freeze(); err != nil {
 			t.Fatal(err)
 		}
-		v := view(t, s)
-		synctest.Wait()
+		held := view(t, s)
+		ex.RunUntilQuiet()
 		fsys.set(1 << 40)
-		if err := v.Close(); err != nil {
+		if err := held.Close(); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if rec := durable(); string(rec) != "batch 10" {
 			t.Fatalf("after the Close of a View with the space back, the durable applied record is %q, want \"batch 10\"", rec)
 		}
@@ -274,7 +295,7 @@ func TestAWriteThatWaitsCountsItsStall(t *testing.T) {
 		fsys := &spaceFS{FS: vfs.NewMem()}
 		f := ownerFixed()
 		f.MemtableSize = 16 << 10
-		s := openOwned(t, fsys, f, nil)
+		s, ex, v := openOwned(t, fsys, f, nil)
 		i := 0
 		for stats(t, s).WriteBufferBytes < 2*f.MemtableSize {
 			writeKeys(t, s, i, 1)
@@ -286,9 +307,11 @@ func TestAWriteThatWaitsCountsItsStall(t *testing.T) {
 			b.Set([]byte("last"), nil)
 			done <- s.Write(&b)
 		}()
+		// The Write waits for room.
 		synctest.Wait()
-		sleep(t, 1500*time.Millisecond)
+		backgroundtest.RunFor(t, ex, v, 1500*time.Millisecond)
 		fsys.set(1 << 40)
+		backgroundtest.RunFor(t, ex, v, 500*time.Millisecond)
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
@@ -301,7 +324,7 @@ func TestAWriteThatWaitsCountsItsStall(t *testing.T) {
 // TestTheCacheIsAQuarterOfTheMemoryBudget opens the store with a memory
 // budget in its options. The cache of blocks takes a quarter of it.
 func TestTheCacheIsAQuarterOfTheMemoryBudget(t *testing.T) {
-	s, err := kv.Open(vfs.NewMem(), "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group, MemoryBudget: 4 << 30})
+	s, err := kv.Open(vfs.NewMem(), "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group, MemoryBudget: 4 << 30, Executor: backgroundtest.New(t, clock.Real{})})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,13 +356,12 @@ func TestOpenNeedsAClockAndGroups(t *testing.T) {
 func TestTheStatsOfTheStoreCountItsFiles(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		s := openOwned(t, fsys, ownerFixed(), nil)
+		s, ex, v := openOwned(t, fsys, ownerFixed(), nil)
 		writeKeys(t, s, 0, 100)
 		flush(t, s)
 		writeKeys(t, s, 50, 100)
 		flush(t, s)
-		sleep(t, time.Minute)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, time.Minute)
 		names, err := fsys.List("kv")
 		if err != nil {
 			t.Fatal(err)

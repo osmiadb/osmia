@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // orderFS is a vfs.FS that writes a line to its log at each rename to the
@@ -72,8 +73,9 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		f := ownerFixed()
 		f.MemtableSize = 16 << 10
 		f.Level0MergeRuns, f.Level0RunsMax, f.BaseSize = 1<<20, 1<<20, 1<<40
+		ex := backgroundtest.New(t, clock.Real{})
 		s, err := kv.OpenWith(fsys, "kv", kv.Options{
-			Clock: clock.Real{}, Group: keyspace.Group,
+			Clock: clock.Real{}, Group: keyspace.Group, Executor: ex,
 			BeforeFlush: func() error { fsys.add("before"); return nil },
 			AfterFlush:  func(uint64) { fsys.add("after") },
 		}, &f)
@@ -92,7 +94,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 			}
 			writeKeys(t, s, i, 1)
 			i++
-			synctest.Wait()
+			ex.RunUntilQuiet()
 		}
 		if got := fsys.lines(); len(got) == 0 {
 			t.Fatal("the stage made batches durable, and switched no manifest")
@@ -101,7 +103,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		b.DeleteRange([]byte("key 00000"), []byte("key 00010"))
 		b.SetApplied([]byte("delete"))
 		write(t, s, &b)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if durable, err := s.DurableApplied(); err != nil || !bytes.Equal(durable, []byte("delete")) {
 			t.Fatalf("DurableApplied after the delete of a range = %q, %v, want the record of the delete, which the stage flushes at once", durable, err)
 		}
@@ -148,16 +150,18 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 }
 
 // TestAFailedBeforeFlushBreaksTheStoreAndSwitchesNoManifest makes
-// BeforeFlush fail with a failed write. Flush returns that error, the Store
-// calls OnBroken with it, and the next open finds no batch durable.
+// BeforeFlush fail with a failed write. Flush returns that error, the task of
+// the Store calls OnBroken with it, and the next open finds no batch
+// durable.
 func TestAFailedBeforeFlushBreaksTheStoreAndSwitchesNoManifest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
 		failed := diskerr.WriteFailed(errors.New("the sync of the other store failed"))
-		broken := make(chan error, 1)
+		var broken brokenLog
+		ex := backgroundtest.New(t, clock.Real{})
 		s, err := kv.Open(fsys, "kv", kv.Options{
-			Clock: clock.Real{}, Group: keyspace.Group,
-			OnBroken:    func(err error) { broken <- err },
+			Clock: clock.Real{}, Group: keyspace.Group, Executor: ex,
+			OnBroken:    broken.on,
 			BeforeFlush: func() error { return failed },
 		})
 		if err != nil {
@@ -168,8 +172,9 @@ func TestAFailedBeforeFlushBreaksTheStoreAndSwitchesNoManifest(t *testing.T) {
 		if !errors.Is(err, failed) || !errors.Is(err, diskerr.ErrWriteFailed) {
 			t.Fatalf("Flush = %v, want the error of BeforeFlush", err)
 		}
-		if got := <-broken; !errors.Is(got, failed) {
-			t.Fatalf("OnBroken got %v, want the error of BeforeFlush", got)
+		ex.RunUntilQuiet()
+		if got := broken.all(); len(got) != 1 || !errors.Is(got[0], failed) {
+			t.Fatalf("OnBroken got %v, want the error of BeforeFlush once", got)
 		}
 		var b kv.Batch
 		b.Set([]byte("after"), nil)
@@ -179,7 +184,7 @@ func TestAFailedBeforeFlushBreaksTheStoreAndSwitchesNoManifest(t *testing.T) {
 		if err := s.Close(); !errors.Is(err, failed) {
 			t.Fatalf("Close = %v, want the error of BeforeFlush", err)
 		}
-		again, err := kv.Open(fsys, "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group})
+		again, err := kv.Open(fsys, "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group, Executor: ex})
 		if err != nil {
 			t.Fatalf("Open again: %v", err)
 		}

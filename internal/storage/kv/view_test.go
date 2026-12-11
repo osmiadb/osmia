@@ -38,7 +38,7 @@ func readAll(r kv.Reader) ([]pair, error) {
 // the files of the disk, the View still reads the keys, the values, and the
 // applied record of the first batch, and the Store reads those of the second.
 func TestViewReadsTheStoreAsItWasWhenTheViewWasTaken(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	var first kv.Batch
 	for _, k := range []string{"a", "b", "c", "c\x00", "d"} {
 		first.Set([]byte(k), []byte("1"))
@@ -134,7 +134,7 @@ func TestViewReadsTheStoreAsItWasWhenTheViewWasTaken(t *testing.T) {
 // TestAViewOfAnEmptyStoreHasNoAppliedRecord takes a View of a Store that got
 // no batch.
 func TestAViewOfAnEmptyStoreHasNoAppliedRecord(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	v := view(t, s)
 	if record, err := v.Applied(); err != nil || record != nil {
 		t.Errorf("Applied of a View of an empty Store = %q, %v, want nil", record, err)
@@ -158,7 +158,7 @@ func viewCalls(v kv.View) map[string]error {
 }
 
 func TestViewFailsAfterItsClose(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	v := view(t, s)
 	if err := v.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -176,7 +176,7 @@ func TestViewFailsAfterItsClose(t *testing.T) {
 // open. The Close succeeds, and the View and the Store then fail with
 // ErrClosed.
 func TestCloseOfTheStoreClosesItsViews(t *testing.T) {
-	s, err := openStore(vfs.NewMem(), "kv", kv.Options{})
+	s, err := openStore(t)(vfs.NewMem(), "kv", kv.Options{})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -204,7 +204,7 @@ func TestCloseOfTheStoreClosesItsViews(t *testing.T) {
 // hold the same number.
 func TestViewsReadWholeBatchesWhileTheStoreWrites(t *testing.T) {
 	const batches, readers, viewsPerReader, keys = 200, 4, 50, 5
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	err := testworkers.Start(1+readers, func(i int) error {
 		if i == 0 {
 			for n := range batches {

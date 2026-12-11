@@ -21,7 +21,7 @@ import (
 func TestAWriteOfAKeyLongerThanTheLargestKeyIsRefused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var broke atomic.Bool
-		s := openOwned(t, vfs.NewMem(), ownerFixed(), func(error) { broke.Store(true) })
+		s, ex, _ := openOwned(t, vfs.NewMem(), ownerFixed(), func(error) { broke.Store(true) })
 		var b kv.Batch
 		b.Set([]byte("good"), []byte("v"))
 		b.Set(bytes.Repeat([]byte{'k'}, base.MaxKeySize+1), []byte("v"))
@@ -30,7 +30,7 @@ func TestAWriteOfAKeyLongerThanTheLargestKeyIsRefused(t *testing.T) {
 		if err == nil || errors.Is(err, diskerr.ErrWriteFailed) || errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Fatalf("Write of a key of %d bytes = %v, want an error with no mark of the disk", base.MaxKeySize+1, err)
 		}
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if broke.Load() {
 			t.Fatal("the refused Write broke the Store")
 		}

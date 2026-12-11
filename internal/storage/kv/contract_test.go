@@ -15,7 +15,11 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/storage/kv/kvtest"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // flush flushes s, and fails the test on an error.
@@ -51,13 +55,28 @@ const tableFiles, tableBatches, tableKeys = 4, 20, 50
 
 func tableKey(f, b, k int) []byte { return fmt.Appendf(nil, "f%02d b%03d k%03d", f, b, k) }
 
+// openTimed returns the function that opens the Store with the fixed values
+// of the build and the groups of the Table / State layer, as Open does, on
+// an executor of backgroundtest whose steps the test runs, as
+// openSteppedWith does.
+func openTimed(t *testing.T) kvtest.Factory {
+	return openSteppedWith(t, base.LoadFixed(0), keyspace.Group)
+}
+
+// openTimedStore opens a Store with f in the directory "kv" on fsys, as open
+// does.
+func openTimedStore(t *testing.T, f kvtest.Factory, fsys vfs.FS) kv.SteppedStore {
+	t.Helper()
+	return open(t, f, fsys).(kv.SteppedStore)
+}
+
 // fillTables writes the keys of the tables to s, and flushes after each file.
-// It waits until the background steps that need no time ended, and returns
-// the space that the files use then.
-func fillTables(t *testing.T, s kv.Store, fsys *vfs.Mem) uint64 {
+// It runs the background steps that need no time, and returns the space
+// that the files use then.
+func fillTables(t *testing.T, s kv.SteppedStore, fsys *vfs.Mem) uint64 {
 	t.Helper()
 	writeFiles(t, s, tableFiles, tableKey)
-	synctest.Wait()
+	s.Executor.RunUntilQuiet()
 	return used(t, fsys)
 }
 
@@ -210,33 +229,33 @@ func count(t *testing.T, reader kv.Reader) int {
 // takes each file that the range holds whole out of the state, so the space
 // of the range of all the keys comes back with no time. The Store rewrites
 // each file that the range holds in part at RewriteStartAge, so the test
-// moves the clock past it for the other ranges. The test runs in a bubble,
-// so that synctest.Wait waits until the steps end, and the time is virtual.
+// moves the clock past it for the other ranges, through the deadlines of the
+// background work.
 func TestContractTheSpaceOfARangeDeletionComesBackWithNoOtherCall(t *testing.T) {
 	for _, r := range deletedRanges {
 		t.Run(r.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				fsys := vfs.NewMem()
-				s := open(t, openStore, fsys)
+				s := openTimedStore(t, openTimed(t), fsys)
 				full := fillTables(t, s, fsys)
 				r.del(t, s)
-				r.reclaimWait(t)
+				r.reclaimWait(t, s)
 				r.checkReclaimed(t, fsys, full, 0, "after the Write of the deletion")
 			})
 		})
 	}
 }
 
-// reclaimWait waits until the space of r can come back, and until the store
-// does nothing more: the end of the work in the bubble, and reclaim of
-// virtual time when r holds files in part.
-func (r deletedRange) reclaimWait(t *testing.T) {
+// reclaimWait runs the background work of s until the space of r can come
+// back, and the store does nothing more: until the executor is quiet, and
+// through reclaim of the clock when r holds files in part.
+func (r deletedRange) reclaimWait(t *testing.T, s kv.SteppedStore) {
 	t.Helper()
-	synctest.Wait()
 	if r.kept > 0 {
-		sleep(t, reclaim)
-		synctest.Wait()
+		backgroundtest.RunFor(t, s.Executor, s.Clock, reclaim)
+		return
 	}
+	s.Executor.RunUntilQuiet()
 }
 
 // TestContractAViewDelaysTheSpaceOfARangeDeletion takes a View before a
@@ -249,14 +268,13 @@ func TestContractAViewDelaysTheSpaceOfARangeDeletion(t *testing.T) {
 	r := deletedRanges[0]
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		s := open(t, openStore, fsys)
+		s := openTimedStore(t, openTimed(t), fsys)
 		full := fillTables(t, s, fsys)
 		before := view(t, s)
 		r.del(t, s)
-		synctest.Wait()
+		s.Executor.RunUntilQuiet()
 		after := view(t, s)
-		sleep(t, time.Hour+reclaim)
-		synctest.Wait()
+		backgroundtest.RunFor(t, s.Executor, s.Clock, time.Hour+reclaim)
 		if names := filesHolding(t, fsys, r.keys()); len(names) == 0 {
 			t.Errorf("an hour after the Write of the deletion, with a View from before it, no file holds the values of the deleted keys")
 		}
@@ -273,14 +291,14 @@ func TestContractAViewDelaysTheSpaceOfARangeDeletion(t *testing.T) {
 		if err := after.Close(); err != nil {
 			t.Fatalf("Close of the View from after the deletion: %v", err)
 		}
-		synctest.Wait()
+		s.Executor.RunUntilQuiet()
 		if names := filesHolding(t, fsys, r.keys()); len(names) == 0 {
 			t.Errorf("after the Close of the View from after the deletion, no file holds the values of the deleted keys: the space did not wait for the View from before")
 		}
 		if err := before.Close(); err != nil {
 			t.Fatalf("Close of the View from before the deletion: %v", err)
 		}
-		r.reclaimWait(t)
+		r.reclaimWait(t, s)
 		r.checkReclaimed(t, fsys, full, 0, "after the Close of the View from before the deletion")
 	})
 }
@@ -365,7 +383,8 @@ func TestContractTheSpaceOfARangeDeletionComesBackAfterAnOpen(t *testing.T) {
 		t.Run(r.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				fsys := vfs.NewMem()
-				s := open(t, openStore, fsys)
+				timed := openTimed(t)
+				s := openTimedStore(t, timed, fsys)
 				full := fillTables(t, s, fsys)
 				view(t, s)
 				r.del(t, s)
@@ -373,8 +392,8 @@ func TestContractTheSpaceOfARangeDeletionComesBackAfterAnOpen(t *testing.T) {
 				if err := s.Close(); err != nil {
 					t.Fatalf("Close: %v", err)
 				}
-				open(t, openStore, fsys)
-				r.reclaimWait(t)
+				again := openTimedStore(t, timed, fsys)
+				r.reclaimWait(t, again)
 				r.checkReclaimed(t, fsys, full, 0, "after the open")
 			})
 		})
@@ -386,15 +405,15 @@ func TestContractTheSpaceOfARangeDeletionComesBackAfterAnOpen(t *testing.T) {
 // memtable for it and starts no flush, and the Store keeps working.
 func TestADeleteOfAnEmptyRangeStartsNoFlush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := open(t, openStore, vfs.NewMem())
+		s := openTimedStore(t, openTimed(t), vfs.NewMem())
 		var b kv.Batch
 		b.Set([]byte("b"), []byte("1"))
 		b.DeleteRange([]byte("b"), []byte("b"))
 		write(t, s, &b)
-		synctest.Wait()
+		s.Executor.RunUntilQuiet()
 		// StepBytes[0] is the bytes of the flushes, the first kind of
 		// StepKindNames.
-		st := stats(t, s.(*kv.EngineStore))
+		st := stats(t, s.EngineStore)
 		if st.StepBytes[0] != 0 || st.DeletedDataFiles != 0 {
 			t.Errorf("after a delete of an empty range, the Store flushed %d bytes, and %d files wait for their rewrite, want none", st.StepBytes[0], st.DeletedDataFiles)
 		}

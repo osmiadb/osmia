@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // stateItem is one item of the state of a Machine: a part that the state
@@ -198,7 +199,7 @@ func fullState(t *testing.T) (*Machine, vfs.FS) {
 // Machine at the end of the test.
 func openState(t *testing.T, fsys vfs.FS) *Machine {
 	t.Helper()
-	m, err := Open(fsys, "state", Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := Open(fsys, "state", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
@@ -148,7 +149,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 			return
 		}
 		fsA := vfs.NewMem()
-		mA, err := Open(fsA, "sm", Options{Tables: kv.Options{Clock: clock.Real{}}, StreamSegmentSize: 128})
+		mA, err := Open(fsA, "sm", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: 128})
 		if err != nil {
 			t.Fatalf("Open mA: %v", err)
 		}
@@ -406,7 +407,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 						t.Fatalf("Digest after Split Flush: %v", err)
 					}
 					snap := fsA.Clone()
-					recM, err := Open(snap, "sm", Options{Tables: kv.Options{Clock: clock.Real{}}, StreamSegmentSize: 128})
+					recM, err := Open(snap, "sm", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: 128})
 					if err != nil {
 						t.Fatalf("Open split-flush clone at LSN %d: %v", lsn, err)
 					}
@@ -541,7 +542,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 		}
 
 		// Replay all committed entries into a fresh Machine with a different segment size.
-		mB, err := Open(vfs.NewMem(), "sm-replay", Options{Tables: kv.Options{Clock: clock.Real{}}, StreamSegmentSize: 1024})
+		mB, err := Open(vfs.NewMem(), "sm-replay", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: 1024})
 		if err != nil {
 			t.Fatalf("Open mB: %v", err)
 		}

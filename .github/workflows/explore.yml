@@ -109,11 +109,11 @@ env:
   #     (harness-no-race, harness-defects, harness-short-fixed,
   #     harness-release: 15 runners of about 12 minutes)
   #   the package tests and the conformance tests         26%
-  #     (units*, recovery, conformance*, early-connection: 20 runners of 7
+  #     (units*, recovery, conformance*, early-connection: 21 runners of 7
   #     to 26 minutes)
   #   fuzz                                                11%
   #     (fuzz: 4 runners of about 30 minutes)
-  # A round takes about 1,110 runner-minutes: about three hours on 6
+  # A round takes about 1,120 runner-minutes: about three hours on 6
   # runners.
   PARTS: |
     # part                          width  kind            budget  deadline  cache
@@ -122,6 +122,7 @@ env:
       units-adjudicator             1      race-rest       12m     35m
       units-tools                   1      race-rest       13m     25m
       units-query                   1      race-rest       13m     25m
+      units-background-free         1      race-rest       13m     25m
       units-release                 1      test-release    13m     25m       save
       recovery                      1      race-rest       12m     25m
       harness-a                     6      race-harness    12m     30m       save

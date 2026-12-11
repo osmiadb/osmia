@@ -215,6 +215,33 @@ runs:
             unit -cpu 1,4 -shuffle=on -race -count=5 -tags osmiatest -- ./tools/... ;;
           units-query)
             unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- ./internal/queryprocessor ./test/querygen ;;
+          # The tests of a package whose test binary links
+          # internal/testkit/backgroundtest run their background work in
+          # the stepped mode in the parts above and in ci.yml: only where
+          # a test asks for it, on the goroutine of the test. This part
+          # runs the tests of these packages again with the flag
+          # -background-free, which runs the background work on goroutines
+          # of its own, as the server does, beside the work of the tests.
+          # A pass runs each test once with each -cpu: on a runner of
+          # GitHub, a pass took 6m48s, of which the tests of test/querygen
+          # took 339 seconds, so the budget holds one pass.
+          units-background-free)
+            list=$(go list -tags osmiatest -test -f '{{.ImportPath}}{{range .Deps}} {{.}}{{end}}' ./... ./api/go/... ./sdk/go/... | awk '
+              $1 ~ /[.]test$/ {
+                for (i = 2; i <= NF; i++) {
+                  if ($i == "github.com/osmiadb/osmia/internal/testkit/backgroundtest") {
+                    sub(/[.]test$/, "", $1)
+                    print $1
+                    next
+                  }
+                }
+              }')
+            if [ -z "$list" ]; then
+              echo "no test binary links internal/testkit/backgroundtest"
+              exit 1
+            fi
+            mapfile -t packages <<< "$list"
+            unit -cpu 1,4 -shuffle=on -race -count=1 -tags osmiatest -- "${packages[@]}" -args -background-free ;;
           # The package tests of the release build, without the
           # conformance tests and test/harness, which have parts of their
           # own.

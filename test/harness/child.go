@@ -312,14 +312,35 @@ func (sm stateMachines) finish(ctx context.Context, m *machine) (State, Model, *
 	return state, layers, files, nil
 }
 
+// lifeLoad returns the load of a life with Load: the entries of its script,
+// as the operations of one worker, or the load of the seed.
+func lifeLoad(spec childSpec) (load, error) {
+	if spec.Script == nil {
+		return newLoad(spec.Seed), nil
+	}
+	ops := make([]plannedOp, len(spec.Script))
+	for i, data := range spec.Script {
+		e, err := logentry.DecodeEntry(0, data)
+		if err != nil {
+			return load{}, fmt.Errorf("entry %d of the script: %w", i, err)
+		}
+		ops[i] = plannedOp{mutations: e.Mutations}
+	}
+	return load{workers: [][]plannedOp{ops}}, nil
+}
+
 // errCut is why the outcome of the entry of a life with TornTail is unknown.
 var errCut = errors.New("the harness cuts the write of the entry in the middle, as a crash during the write does")
 
-// loadLife runs the load of the seed on l, and records the history in rec.
-// After the load, it waits until every entry that got an LSN is committed,
-// and the State Machine of the life applied it. Then it appends the foreign
-// entries and the entry of a torn tail.
+// loadLife runs the load of the life on l (lifeLoad), and records the
+// history in rec. After the load, it waits until every entry that got an LSN
+// is committed, and the State Machine of the life applied it. Then it
+// appends the foreign entries and the entry of a torn tail.
 func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines stateMachines, rec *recorder) (_ *lifeRecord, err error) {
+	plan, err := lifeLoad(spec)
+	if err != nil {
+		return nil, err
+	}
 	lm, err := machines.open(ctx)
 	if err != nil {
 		return nil, err
@@ -336,7 +357,6 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 	live := &liveMachine{m: lm.Machine, every: spec.Checkpoint, hold: true, steps: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	ld := newLeader(l, newSeedClock(spec.Seed), rec)
-	plan := newLoad(spec.Seed)
 	if err := runWorkers(ctx, ld, plan); err != nil {
 		if serr := stopRun(liveRun); serr != nil {
 			err = errors.Join(err, fmt.Errorf("the state machine of the life stopped: %w", serr))

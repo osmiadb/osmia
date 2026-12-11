@@ -187,9 +187,10 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("send PullCredit: %v", err)
 		}
-		// Never call stream.Receive(): wait until the 64 KiB window saturates
-		// and the server's Consume handler blocks inside http2 flow control.
-		synctest.Wait()
+		// The dispatcher of c gives the events to the stream. Never call
+		// stream.Receive(): wait until the 64 KiB window saturates and the
+		// server's Consume handler blocks inside http2 flow control.
+		env.runBackground()
 		fc := getConn()
 		fc.mu.Lock()
 		br := fc.bytesRead
@@ -223,9 +224,10 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 //   - an abandoned interactive transaction,
 //   - a flow-stalled Consume stream (64 KiB window exhausted),
 //   - a VFS-sync-stalled commit (getting COMMIT_RESULT_UNKNOWN at +25s), and
-//   - active background work (the tasks of the transitions, of the removal
-//     of the expired records, and of the dispatchers, and the
-//     CatalogSyncer),
+//   - active background work: before SIGTERM, the dispatcher of the
+//     Consumer fills the stream, and the removal of the expired records
+//     runs; while the server drains, at +3s, the pass of the transitions
+//     makes the scheduled event visible,
 //
 // proving zero false Halter.Stop, zero snapshot/goroutine leaks, and clean
 // post-restart durability.
@@ -302,7 +304,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 		}
 
 		// 3. Flow-stalled Consume stream (64 KiB window exhausted).
-		bpClient, bpTr, _ := newBackpressureClient(env.ln)
+		bpClient, bpTr, getConn := newBackpressureClient(env.ln)
 		defer bpTr.CloseIdleConnections()
 		consumeStream, err := bpClient.Consume(t.Context())
 		if err != nil {
@@ -342,7 +344,15 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 		if _, err := txStalled.Receive(); err != nil {
 			t.Fatalf("txStalled execute = %v", err)
 		}
-		synctest.Wait()
+		// The dispatcher of c fills the window of the Consume stream.
+		env.runBackground()
+		fc := getConn()
+		fc.mu.Lock()
+		br := fc.bytesRead
+		fc.mu.Unlock()
+		if br < 64<<10 {
+			t.Fatalf("the Consume stream read only %d bytes before SIGTERM, want >= 64 KiB to saturate its HTTP/2 window", br)
+		}
 
 		// T = 0s: Trigger SIGTERM (cancel serve context).
 		env.cancel()
@@ -356,9 +366,12 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 			t.Fatalf("new RPC after SIGTERM reason = %q, want %q", got, reasons.LeaderUnavailable.Reason())
 		}
 
-		// T = +3s: Complete txComplete cleanly, then arm WAL Sync stall and commit txStalled.
+		// T = +3s: The background work runs while the server drains.
 		sleepBubble(3 * time.Second)
-		synctest.Wait()
+		if ran := env.runBackground(); ran["stream transitions"] == 0 {
+			t.Fatalf("no step of the transitions ran while the server drained: %v", ran)
+		}
+		// Complete txComplete cleanly, then arm WAL Sync stall and commit txStalled.
 		if err := txComplete.Send(&osmiav1.TransactionRequest{
 			Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}},
 		}); err != nil {

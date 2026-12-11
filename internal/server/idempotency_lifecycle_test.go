@@ -21,6 +21,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -29,6 +30,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // syncGateFS wraps a vfs.FS and optionally pauses Sync() calls on WAL files
@@ -105,11 +107,12 @@ func (f *syncGateFile) Sync() error {
 }
 
 // testServerEnv runs a full OsmiaDB server (HTTP/2 over in-memory pipes +
-// Node + Adjudicators + QueryProcessors + background loops) inside a synctest
-// bubble.
+// Node + Adjudicators + QueryProcessors) inside a synctest bubble. The
+// background work of the node runs on ex, an executor of backgroundtest.
 type testServerEnv struct {
 	t      *testing.T
 	fs     *syncGateFS
+	ex     *background.Executor
 	ln     *pipeListener
 	st     *state
 	hs     *http.Server
@@ -154,7 +157,8 @@ func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
 	go func() { served <- hs.Serve(ln) }()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	n, err := openNode(ctx, d, gate, reg, nil)
+	ex := backgroundtest.New(t, d.Clock)
+	n, err := openNode(ctx, d, gate, reg, ex)
 	if err != nil {
 		cancel()
 		_ = closeHTTP(hs, served, "pipe")
@@ -206,6 +210,7 @@ func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
 	return &testServerEnv{
 		t:      t,
 		fs:     gate,
+		ex:     ex,
 		ln:     ln,
 		st:     st,
 		hs:     hs,
@@ -228,6 +233,17 @@ func (e *testServerEnv) stop() error {
 	err := <-e.done
 	e.tr.CloseIdleConnections()
 	return err
+}
+
+// runBackground waits until the requests in flight block, runs the
+// background work of the node until the executor is quiet, and waits until
+// the requests that the work woke block again. It returns the steps that
+// ran since the last quiet, by the name of the task.
+func (e *testServerEnv) runBackground() map[string]int {
+	synctest.Wait()
+	ran := e.ex.RunUntilQuiet()
+	synctest.Wait()
+	return ran
 }
 
 // sleepBubble advances virtual time inside a testing/synctest bubble by d.

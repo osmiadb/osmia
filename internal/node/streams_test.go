@@ -20,15 +20,25 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // streamNode opens a node in memory on clk, with the metrics in reg when it
-// is not nil, and leads. It returns when every goroutine of the node waits.
-// It closes the node at the end of the test.
+// is not nil and an executor of backgroundtest, and leads. It returns when
+// the executor is quiet. It closes the node at the end of the test.
 func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 	t.Helper()
+	return leadNode(t, withExecutor(t, Options{InMemory: true, Clock: clk, Metrics: reg}))
+}
+
+// leadNode opens a node with o and the stop function of a test halter, and
+// leads. It returns when the executor of the node is quiet. It closes the
+// node at the end of the test.
+func leadNode(t *testing.T, o Options) *Node {
+	t.Helper()
 	h, _, codes := testHalter()
-	n, err := Open(Options{InMemory: true, Clock: clk, Metrics: reg, Stop: h.Stop})
+	o.Stop = h.Stop
+	n, err := Open(o)
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -43,16 +53,16 @@ func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 	if _, err := n.Lead(t.Context()); err != nil {
 		t.Fatalf("lead: %v", err)
 	}
-	// Lead runs the first steps of the tasks of the leader, which take
-	// snapshots of the Data Shards. A snapshot after the next expiry wakes
-	// the pass, so those steps end here, before a test moves the clock.
-	synctest.Wait()
+	// The first steps of the tasks of the leader take snapshots of the Data
+	// Shards. A snapshot after the next expiry wakes the pass, so those
+	// steps end here, before a test moves the clock.
+	n.o.Executor.RunUntilQuiet()
 	return n
 }
 
 // changeCatalog commits mutations that change the catalog on Meta, and syncs
 // them to every Data Shard. The sync wakes the pass of the transitions, so
-// changeCatalog returns when every goroutine of the node waits: the pass ran
+// changeCatalog returns when the executor of the node is quiet: the pass ran
 // before the test moves the clock.
 func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks []commitrequest.Mark) {
 	t.Helper()
@@ -75,7 +85,7 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 	if err := n.syncer.SyncAllTo(t.Context(), ans.LSN); err != nil {
 		t.Fatalf("sync the catalog: %v", err)
 	}
-	synctest.Wait()
+	n.o.Executor.RunUntilQuiet()
 }
 
 // createStream creates the Stream def with the name name in the namespace
@@ -291,16 +301,16 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 	})
 }
 
-// The timer of the transitions deletes the expired events on the clock of
-// the operating system, without a call of AdvanceTransitions.
-func TestTheTimerDeletesTheExpiredEvents(t *testing.T) {
+// The pass of the transitions deletes the expired events at their time,
+// without a call of AdvanceTransitions.
+func TestThePassDeletesTheExpiredEventsAtTheirTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		n := streamNode(t, clock.Real{}, nil)
+		clk := clock.NewVirtual(clock.Real{})
+		n := streamNode(t, clk, nil)
 		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
-		sleep(t, 2*transitionInterval+time.Duration(def.MaxAgeMicros)*time.Microsecond)
-		synctest.Wait()
+		backgroundtest.RunFor(t, n.o.Executor, clk, 2*transitionInterval+time.Duration(def.MaxAgeMicros)*time.Microsecond)
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 || len(got.live) != 0 {
 			t.Errorf("after max_age, shard_0 has %d events at %v, want none", got.stats.VisibleCount, got.live)
 		}
@@ -311,17 +321,23 @@ func TestTheTimerDeletesTheExpiredEvents(t *testing.T) {
 // wakes the pass at once, without the timer. The clock of the node jumps
 // past the expiry and makes no timers, as the clock of the operating system
 // that a test of the test-only build moves, so the timer of the pass does
-// not fire at the jump.
+// not fire at the jump. The test checks the free mode of the executor, the
+// one with a timer, so the node runs on the executor that Open makes: in
+// the stepped mode, a step of the pass is due at the jump.
 func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		n := streamNode(t, struct{ clock.Clock }{clk}, nil)
+		n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
 		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
 			t.Fatal(err)
 		}
+		// The goroutine of the timers of the executor reads the clock again
+		// at each wake, also at a wake that the last steps gave it before
+		// they ended: it waits before the clock jumps.
+		synctest.Wait()
 		if _, err := clk.Advance(2 * time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -474,9 +490,9 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 				if err := n.checkpoint(); err != nil {
 					t.Fatalf("checkpoint: %v", err)
 				}
-				// The goroutines of the Table / State layers remove the
-				// files after their flushes.
-				synctest.Wait()
+				// The stages of the Table / State layers remove the files
+				// after their flushes.
+				n.o.Executor.RunUntilQuiet()
 				// A read before the drop finds no event once the Stream
 				// layer removed the dropped stream.
 				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
@@ -639,11 +655,12 @@ func visibleOn(t *testing.T, n *Node, id catalog.ObjectID, tenant string, seq ui
 // they are visible. The time of the next transition of a shard is the time
 // of its next scheduled event, and a snapshot after it wakes the pass. The
 // clock of the node jumps and makes no timers, as in
-// TestASnapshotAfterTheNextExpiryWakesThePass.
+// TestASnapshotAfterTheNextExpiryWakesThePass, so the node runs on the
+// executor in the free mode that Open makes, as there.
 func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
-		n := streamNode(t, struct{ clock.Clock }{clk}, nil)
+		n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
 		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
 		id := createStream(t, n, "s", def)
 		due := clk.Now().Add(5 * time.Second)
@@ -656,6 +673,9 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 			t.Fatalf("the next transition of shard_0 is at %d, want the visible_at %d", got, want)
 		}
 		before := committed(n)
+		// As in TestASnapshotAfterTheNextExpiryWakesThePass, the goroutine
+		// of the timers waits before the clock jumps.
+		synctest.Wait()
 		if _, err := clk.Advance(5 * time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -775,7 +795,7 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 		h, _, codes := testHalter()
 		open := func() *Node {
 			t.Helper()
-			n, err := Open(Options{FS: fsys, Dir: "data", Clock: clk, Stop: h.Stop})
+			n, err := Open(withExecutor(t, Options{FS: fsys, Dir: "data", Clock: clk, Stop: h.Stop}))
 			if err != nil {
 				t.Fatalf("open the node: %v", err)
 			}
@@ -784,7 +804,7 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 			}
 			// The first removal of the expired idempotency records ends
 			// before the test moves the clock, as in streamNode.
-			synctest.Wait()
+			n.o.Executor.RunUntilQuiet()
 			return n
 		}
 		n := open()

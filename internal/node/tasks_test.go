@@ -51,7 +51,7 @@ func failingNode(t *testing.T, fsys vfs.FS) (*Node, *stopCalls) {
 	if fsys != nil {
 		o.InMemory, o.FS, o.Dir = false, fsys, "data"
 	}
-	n, err := Open(o)
+	n, err := Open(withExecutor(t, o))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestAFailedStepOfTheTasksOfTheStreamsStopsTheProcess(t *testing.T) {
 		if err := w.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 		for _, part := range []string{"run the transitions of the streams of shard", "retire the positions of the streams of shard", "deliver the events of the consumer public.w"} {
 			if got := calls.with(part); len(got) != 1 || !strings.Contains(got[0].Error(), "names no definition of a stream") {
 				t.Errorf("the stops with %q are %v, want one with the name that names no definition", part, got)
@@ -125,13 +125,13 @@ func TestAFailedStepOfTheTTLExpiryStopsTheProcess(t *testing.T) {
 
 // Close of the node waits for the dispatcher that the Close of its last
 // worker closes, while a step of the dispatcher runs: the hook holds the
-// step, and the Close of the worker, which took the Consumer from the
-// engine, waits for it. Close of the node returns after the step, and the
-// executor that Open made closes with no task left.
+// step, which runs on a goroutine of the test, and the Close of the worker,
+// which took the Consumer from the engine, waits for it. Close of the node
+// returns after the step, and the executor closes with no task left.
 func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
-		n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop})
+		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open the node: %v", err)
 		}
@@ -159,6 +159,11 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 		if err := w.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
+		quiet := make(chan struct{})
+		go func() {
+			n.o.Executor.RunUntilQuiet()
+			close(quiet)
+		}()
 		<-entered
 		detached := make(chan struct{})
 		go func() {
@@ -177,6 +182,7 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 		if err := <-closed; err != nil {
 			t.Errorf("close the node: %v", err)
 		}
+		<-quiet
 		if len(*codes) != 0 {
 			t.Errorf("the node stopped the process with the codes %v", *codes)
 		}

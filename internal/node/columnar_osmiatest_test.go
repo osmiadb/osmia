@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -90,14 +91,14 @@ func closeStopped(t *testing.T, n *Node) {
 // makes the Table / State layer durable, and crashes. The node on the disk
 // of the crash applies the last entry to the Columnar Store alone, which
 // plans no merge, so the stall must not hold the apply of a committed entry.
-// Then the merges end the stall.
+// Then the merges end the stall, in an hour of a virtual clock.
 func TestARestartAppliesTheEntriesOfADayWithTheUnmergedPartsOfAStall(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
 		rec := vfs.NewRecording(vfs.NewMem())
-		n, err := Open(Options{FS: rec, Dir: "data", Clock: clock.Real{}, Stop: h.Stop})
+		n, err := Open(withExecutor(t, Options{FS: rec, Dir: "data", Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,11 +135,12 @@ func TestARestartAppliesTheEntriesOfADayWithTheUnmergedPartsOfAStall(t *testing.
 		}
 		closeStopped(t, n)
 
-		n, err = Open(Options{FS: disk, Dir: "data", Clock: clock.Real{}, Stop: h.Stop})
+		clk := clock.NewVirtual(clock.Real{})
+		n, err = Open(withExecutor(t, Options{FS: disk, Dir: "data", Clock: clk, Stop: h.Stop}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-clock.NewTimer(clock.Real{}, time.Hour).C()
+		backgroundtest.RunFor(t, n.o.Executor, clk, time.Hour)
 		m := n.global.machine
 		if applied, err := m.Views().Applied(); err != nil || applied != parts+1 {
 			t.Errorf("an hour after the start, the shard applied up to LSN %d, %v, want %d (the columnar store from LSN %d, the table / state layer at LSN %d)", applied, err, parts+1, m.AppliedLSN(), m.StateLSN())
@@ -168,7 +170,7 @@ func TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing(t *testing.T) {
 		n.colPool.SetMemoryLimit(1)
 		appendEvents(t, n, day)
 		appendEvents(t, n, day.Add(time.Second))
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 		if st := n.global.machine.Columnar().Stats(); st.Parts != 0 {
 			t.Fatalf("the appends at the memory limit flushed %d parts", st.Parts)
 		}
@@ -215,12 +217,14 @@ func owePace(t *testing.T, n *Node) {
 // day, which the small thresholds flush into a part at each commit. The merge
 // of the first parts is not urgent, and waits for that pace. Each new part
 // ends the wait, and the steps plan again, so the merge of the parts of a
-// priority merge, which is urgent, runs at once.
+// priority merge, which is urgent, runs at once. The background work runs
+// after each part.
 func TestAPriorityMergeRunsWhileAStepWaitsForItsPace(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	synctest.Test(t, func(t *testing.T) {
-		n, _ := columnarNode(t, clock.Real{}, nil)
+		clk := clock.NewVirtual(clock.Real{})
+		n, _ := columnarNode(t, clk, nil)
 		createAppendOnlyTable(t, n, 0)
 		owePace(t, n)
 		day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -231,9 +235,9 @@ func TestAPriorityMergeRunsWhileAStepWaitsForItsPace(t *testing.T) {
 				times[j] = day.Add(time.Duration(i*rows+j) * time.Second)
 			}
 			appendEvents(t, n, times...)
+			n.o.Executor.RunUntilQuiet()
 		}
-		<-clock.NewTimer(clock.Real{}, time.Minute).C()
-		synctest.Wait()
+		backgroundtest.RunFor(t, n.o.Executor, clk, time.Minute)
 		st := n.global.machine.Columnar().Stats()
 		if st.StepBytes[1] == 0 || st.MaxUnmerged >= parts-1 {
 			t.Errorf("a minute after %d flushes of one day, the merges wrote %d bytes, and the day has %d unmerged parts: the priority merge waits behind the pace of a merge that is not urgent", parts, st.StepBytes[1], st.MaxUnmerged)
@@ -255,7 +259,8 @@ func TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards(t *testing.T) {
 	for _, more := range []bool{false, true} {
 		t.Run(fmt.Sprintf("one more part of the other shard %v", more), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				n, _ := columnarNode(t, clock.Real{}, nil)
+				clk := clock.NewVirtual(clock.Real{})
+				n, _ := columnarNode(t, clk, nil)
 				createAppendOnlyTable(t, n, 0)
 				owePace(t, n)
 				const rows = 200
@@ -265,7 +270,7 @@ func TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards(t *testing.T) {
 						times[j] = day.Add(time.Duration(i*rows+j) * time.Second)
 					}
 					appendEventsTo(t, sh, times...)
-					synctest.Wait()
+					n.o.Executor.RunUntilQuiet()
 				}
 				other := n.dataShards[1]
 				first := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -279,8 +284,7 @@ func TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards(t *testing.T) {
 					part(other, first, 2)
 				}
 				part(n.global, second, 3)
-				<-clock.NewTimer(clock.Real{}, time.Minute).C()
-				synctest.Wait()
+				backgroundtest.RunFor(t, n.o.Executor, clk, time.Minute)
 				st := n.global.machine.Columnar().Stats()
 				if st.StepBytes[1] == 0 || st.MaxUnmerged >= 3 {
 					t.Errorf("a minute after the fourth part of a day of Global, its merges wrote %d bytes, and the day has %d unmerged parts: the priority merge waits behind the pace of a step of another shard", st.StepBytes[1], st.MaxUnmerged)

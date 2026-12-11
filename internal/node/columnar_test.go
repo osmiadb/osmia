@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"slices"
@@ -18,7 +19,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
@@ -552,5 +555,117 @@ func TestTheSyncOfAChangeOfAnAppendOnlyTableChangesItsColumns(t *testing.T) {
 	want := append(append(binary.AppendUvarint(nil, 2), byte(len(payload)+1)), payload...)
 	if len(values) != 1 || !strings.HasSuffix(string(values[0]), string(want)) {
 		t.Errorf("the row from before the column reads %x, want it to end with the field %x", values, want)
+	}
+}
+
+// A transaction that read rows of an Append-Only table at a snapshot
+// before an expiry of their day, and commits after it, conflicts: the
+// expiry writes the range of the rows that it removes. A transaction that
+// read only rows of a day that stays commits.
+func TestTheExpiryConflictsWithAReadOfTheRowsThatItRemoves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		vc := clock.NewVirtual(fixedClock{start})
+		n, _ := columnarNode(t, vc, nil)
+		createAppendOnlyTable(t, n, 24*time.Hour)
+		appendEvents(t, n, start.Add(time.Hour), start.Add(2*time.Hour))
+		appendEvents(t, n, start.Add(25*time.Hour))
+		def := eventsTable(t, n)
+		read := func(lo, hi time.Time) commitrequest.Request {
+			lower, upper, err := txn.ColumnarRange(def, tenant.ID{}, lo.UnixMicro(), hi.UnixMicro())
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := appendRequest(t, n.global, start.Add(26*time.Hour))
+			req.Reads = []commitrequest.Range{{Lower: lower, Upper: upper}}
+			return req
+		}
+		expired := read(start.Add(time.Hour), start.Add(time.Hour))
+		kept := read(start.Add(25*time.Hour), start.Add(25*time.Hour))
+
+		lsn := n.global.log.CommittedLSN()
+		if _, err := vc.Advance(30 * time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), vc.Now()); err != nil {
+			t.Fatalf("AdvanceTransitions: %v", err)
+		}
+		if got := n.global.log.CommittedLSN(); got != lsn+1 {
+			t.Fatalf("the expiry committed the entries %d to %d, want one entry", lsn+1, got)
+		}
+
+		ans, err := n.global.adj.Commit(t.Context(), expired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.Conflict {
+			t.Errorf("a transaction that read an expired row = %+v, want an abort of a conflict", ans)
+		}
+		ans, err = n.global.adj.Commit(t.Context(), kept)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ans.Kind != commitrequest.Committed {
+			t.Fatalf("a transaction that read only a row that stays = %+v, want a commit", ans)
+		}
+		n.global.adj.Release(ans.LSN)
+	})
+}
+
+// In a table with a tenant column, an expiry removes the rows of a day of
+// every tenant, so its writes meet a read of the rows of any tenant. In a
+// table with no tenant column, they meet a read of the expired rows, and
+// not a read of the rows after them.
+func TestExpiryWritesMeetTheReadsOfTheExpiredRows(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	day := logentry.PartitionDayOf(start.UnixMicro())
+	x := logentry.ExpireColumnarParts{TableID: columnarTableID, Partitions: []logentry.ExpiredPartition{
+		{PartitionDay: day, MaxTimestamp: start.Add(2 * time.Hour).UnixMicro()},
+		{PartitionDay: day + 1, MaxTimestamp: start.Add(26 * time.Hour).UnixMicro()},
+	}}
+	acme, err := tenant.Parse("acme", "the tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meets := func(def *catalog.Table, ten tenant.ID, at time.Time) bool {
+		t.Helper()
+		writes, err := expiryWrites(def, x)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lower, upper, err := txn.ColumnarRange(def, ten, at.UnixMicro(), at.UnixMicro())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(writes, func(w commitrequest.Range) bool {
+			return bytes.Compare(w.Lower, upper) < 0 && bytes.Compare(lower, w.Upper) < 0
+		})
+	}
+
+	plain := catalog.NewTable(columnarTableID)
+	plain.AppendOnly = true
+	for _, c := range []struct {
+		at   time.Time
+		want bool
+	}{
+		{start, true},
+		{start.Add(2 * time.Hour), true},
+		{start.Add(3 * time.Hour), false},
+		{start.Add(25 * time.Hour), true},
+		{start.Add(27 * time.Hour), false},
+		{start.Add(-time.Microsecond), false},
+	} {
+		if got := meets(plain, tenant.ID{}, c.at); got != c.want {
+			t.Errorf("with no tenant column, the writes meet a read at %v = %v, want %v", c.at, got, c.want)
+		}
+	}
+
+	tenanted := plain.Clone()
+	tenanted.TenantColumn = 1
+	if !meets(tenanted, acme, start.Add(time.Hour)) {
+		t.Errorf("with a tenant column, the writes do not meet a read of one tenant")
+	}
+	if !meets(tenanted, tenant.ID{}, start.Add(time.Hour)) {
+		t.Errorf("with a tenant column, the writes do not meet a read of every tenant")
 	}
 }

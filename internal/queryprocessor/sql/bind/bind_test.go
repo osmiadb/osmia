@@ -208,10 +208,11 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 }
 
 // Single-shard boundaries in bind reject:
-// - tenant transactions and queries accessing shared tables,
-// - no-tenant transactions accessing TENANT KEY tables, system.table_tenants,
-//   or PURGE TENANT,
-// - EXPLAIN of DML on TENANT KEY tables in no-tenant queries.
+//   - tenant transactions and queries accessing shared tables,
+//   - no-tenant transactions accessing TENANT KEY tables, system.table_tenants,
+//     or PURGE TENANT,
+//   - EXPLAIN of DML on TENANT KEY tables in no-tenant queries.
+//
 // No-tenant Query reads of TENANT KEY tables and system.table_tenants bind.
 func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	shared := items(t)
@@ -372,6 +373,7 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT",
 		"PURGE TENANT FORCE",
+		"PURGE TENANT FORCE KEEP OUTBOX DEDUP",
 		"CREATE TABLE e_lnk (id INT64, PRIMARY KEY (id), LINK p (id) TO t ENFORCED)",
 		"CREATE APPEND ONLY TABLE ao_lnk (ts TIMESTAMP, id INT64, TIME INDEX (ts), LINK p (id) TO t ENFORCED)",
 		"ALTER TABLE t ADD LINK p (id) TO t ENFORCED",

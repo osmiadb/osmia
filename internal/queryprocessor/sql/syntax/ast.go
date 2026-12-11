@@ -636,9 +636,9 @@ func (*TableFunc) tableRef() {}
 // OrderSwitch is ORDER BY SWITCH $<param> [DEFAULT '<label>'] WHEN '<label>'
 // THEN <order_item>, ... END.
 type OrderSwitch struct {
-	At      int
-	Param   *Param
-	Default *Literal
+	At       int
+	Param    *Param
+	Default  *Literal
 	Branches []*OrderWhen
 }
 
@@ -738,10 +738,10 @@ type CreateTable struct {
 	AppendOnly    bool
 	TrailingScope bool
 	Name          *ObjectName
-	Columns     []*ColumnDef
-	Constraints []*Constraint
-	Indexes     []*IndexDef
-	Links       []*LinkDef
+	Columns       []*ColumnDef
+	Constraints   []*Constraint
+	Indexes       []*IndexDef
+	Links         []*LinkDef
 	// Shares holds the byte offsets of SHARED declarations in CREATE TABLE.
 	Shares []int
 	// TenantKeys are the columns of the TENANT KEY declarations, TimeIndexes
@@ -858,11 +858,12 @@ type TruncateTable struct {
 	Table *ObjectName
 }
 
-// PurgeTenant is PURGE TENANT [<expression> | FORCE].
+// PurgeTenant is PURGE TENANT [<expression> | FORCE [KEEP OUTBOX DEDUP]].
 type PurgeTenant struct {
-	At     int
-	Tenant Expr
-	Force  bool
+	At              int
+	Tenant          Expr
+	Force           bool
+	KeepOutboxDedup bool
 }
 
 // Explain is EXPLAIN <statement>.

@@ -136,12 +136,17 @@ func (p *parser) truncateTable() *TruncateTable {
 	return tr
 }
 
-// purgeTenant parses PURGE TENANT [<expression> | FORCE].
+// purgeTenant parses PURGE TENANT [<expression> | FORCE [KEEP OUTBOX DEDUP]].
 func (p *parser) purgeTenant() *PurgeTenant {
 	pt := &PurgeTenant{At: p.advance().pos}
 	p.expectKeyword("TENANT")
 	if p.acceptKeyword("FORCE") {
 		pt.Force = true
+		if p.acceptKeyword("KEEP") {
+			p.expectKeyword("OUTBOX")
+			p.expectKeyword("DEDUP")
+			pt.KeepOutboxDedup = true
+		}
 		return pt
 	}
 	if k := p.peek().kind; k != tEOF && k != tSemicolon {

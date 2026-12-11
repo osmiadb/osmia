@@ -45,6 +45,7 @@ func FuzzParse(f *testing.F) {
 		"TRUNCATE TABLE s.t",
 		"PURGE TENANT;",
 		"PURGE TENANT FORCE;",
+		"PURGE TENANT FORCE KEEP OUTBOX DEDUP;",
 		"PURGE TENANT 'tenant_42';",
 		"EXPLAIN UPDATE t SET a = ? WHERE b = ?",
 		"CREATE STREAM IF NOT EXISTS s.e (retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = -1)",

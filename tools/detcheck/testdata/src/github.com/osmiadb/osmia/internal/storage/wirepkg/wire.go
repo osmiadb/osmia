@@ -19,6 +19,7 @@ func badWiring() ifacepkg.Store { // want badWiring:"binds .*implpkg.BadStore.Ap
 	_ = holder{s: &implpkg.BadStore{}}        // want `binds .*implpkg\.BadStore\.Apply to deterministic interface method Apply`
 	_ = []ifacepkg.Store{&implpkg.BadStore{}} // want `binds .*implpkg\.BadStore\.Apply to deterministic interface method Apply`
 	consumerpkg.RunExt(&implpkg.BadStore{})   // want `binds .*implpkg\.BadStore\.Step to deterministic interface method Step`
+	ifacepkg.UseStore(&implpkg.BadWeakStore{}) // want `binds .*implpkg\.BadWeakStore\.Apply to deterministic interface method Apply`
 	return &implpkg.BadStore{}                // want `binds .*implpkg\.BadStore\.Apply to deterministic interface method Apply`
 }
 

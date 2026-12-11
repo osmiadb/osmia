@@ -3,14 +3,19 @@ package statemachine // want package:"imports github.com/osmiadb/osmia/internal/
 import (
 	"cmp"
 	crand "crypto/rand"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"hash/maphash"
+	"io"
 	"maps"
 	. "maps"
 	mrand "math/rand/v2"
 	"reflect"
+	"runtime"
 	"slices"
 	"sync"
 	"uuid"
+	"weak"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -118,9 +123,56 @@ func protobufAndRand(msg proto.Message, opts proto.MarshalOptions) { // want pro
 }
 
 func transitiveCalls(m map[string]int, ch chan struct{}, xs []int) { // want transitiveCalls:"uses IndirectMap"
-	_ = dep.IndirectMap(m) // want `uses .*dep\.IndirectMap which uses LeafMap`
+	_ = dep.IndirectMap(m)  // want `uses .*dep\.IndirectMap which uses LeafMap`
+	_ = dep.IndirectJSON(m) // want `uses .*dep\.IndirectJSON which uses LeafJSON`
 	dep.AllowedWorker(ch)
 	_ = dep.CleanHelper(xs)
 	fn := dep.UnallowedSelect // want `uses .*dep\.UnallowedSelect which`
 	_ = fn
+}
+
+func jsonV2Invalid(v map[string]int, w io.Writer, enc *jsontext.Encoder, flag bool, opaque json.Options, spread []json.Options) { // want jsonV2Invalid:`calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v)                                                               // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(false))                                    // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(flag))                                     // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, spread...)                                                    // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(true), opaque)                             // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.Deterministic(true), json.DefaultOptionsV2())            // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_, _ = json.Marshal(v, json.JoinOptions(json.Deterministic(true), opaque))           // want `calls encoding/json/v2\.Marshal only with json\.Deterministic\(true\)`
+	_ = json.MarshalWrite(w, v)                                                          // want `calls encoding/json/v2\.MarshalWrite only with json\.Deterministic\(true\)`
+	_ = json.MarshalEncode(enc, v, json.OmitZeroStructFields(true))                      // want `calls encoding/json/v2\.MarshalEncode only with json\.Deterministic\(true\)`
+	fn1 := json.Marshal                                                                  // want `uses encoding/json/v2\.Marshal only in a direct call with json\.Deterministic\(true\)`
+	fn2 := json.MarshalWrite                                                             // want `uses encoding/json/v2\.MarshalWrite only in a direct call with json\.Deterministic\(true\)`
+	fn3 := json.MarshalEncode                                                            // want `uses encoding/json/v2\.MarshalEncode only in a direct call with json\.Deterministic\(true\)`
+	_, _, _ = fn1, fn2, fn3
+}
+
+func jsonV2Valid(v map[string]int, w io.Writer, enc *jsontext.Encoder, opaque json.Options, raw []byte) {
+	_, _ = json.Marshal(v, json.Deterministic(true))
+	_, _ = json.Marshal(v, json.Deterministic(true), json.OmitZeroStructFields(true), jsontext.SpaceAfterColon(true))
+	_, _ = json.Marshal(v, opaque, json.Deterministic(true))
+	_, _ = json.Marshal(v, json.JoinOptions(opaque, json.Deterministic(true)), jsontext.Multiline(true))
+	_, _ = json.Marshal(v, nil, (json.Deterministic(true)))
+	_ = json.MarshalWrite(w, v, json.Deterministic(true))
+	_ = json.MarshalEncode(enc, v, json.Deterministic(true))
+	var out map[string]int
+	_ = json.Unmarshal(raw, &out)
+}
+
+func gcAndEnvInspection(p *int, rv reflect.Value) { // want gcAndEnvInspection:"calls no runtime.SetFinalizer"
+	runtime.SetFinalizer(p, func(*int) {})   // want `calls no runtime\.SetFinalizer`
+	_ = runtime.AddCleanup(p, func(int) {}, 1) // want `calls no runtime\.AddCleanup`
+	_ = weak.Make(p)                         // want `calls no weak\.Make`
+	_ = weak.Make[int](p)                    // want `calls no weak\.Make`
+	_ = runtime.NumGoroutine()               // want `calls no runtime\.NumGoroutine`
+	_ = rv.Pointer()                         // want `calls no reflect\.Value\.Pointer`
+	_ = rv.UnsafeAddr()                      // want `calls no reflect\.Value\.UnsafeAddr`
+
+	f1 := runtime.SetFinalizer        // want `uses no runtime\.SetFinalizer`
+	f2 := runtime.AddCleanup[int, int] // want `uses no runtime\.AddCleanup`
+	f3 := weak.Make[int]              // want `uses no weak\.Make`
+	f4 := runtime.NumGoroutine        // want `uses no runtime\.NumGoroutine`
+	f5 := rv.Pointer                  // want `uses no reflect\.Value\.Pointer`
+	f6 := (reflect.Value).UnsafeAddr  // want `uses no reflect\.Value\.UnsafeAddr`
+	_, _, _, _, _, _ = f1, f2, f3, f4, f5, f6
 }

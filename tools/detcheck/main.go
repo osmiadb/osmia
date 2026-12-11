@@ -10,6 +10,11 @@
 //     slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or
 //     slices.Sorted(maps.Values(m)),
 //   - proto.Marshal or proto.MarshalOptions without Deterministic: true,
+//   - encoding/json/v2 Marshal, MarshalWrite, or MarshalEncode without an
+//     effective json.Deterministic(true) option,
+//   - runtime.SetFinalizer, runtime.AddCleanup, or weak.Make,
+//   - reflect.Value.Pointer, reflect.Value.UnsafeAddr, or
+//     runtime.NumGoroutine,
 //   - calls to math/rand, math/rand/v2, crypto/rand, hash/maphash, or
 //     uuid.New*.
 //
@@ -18,7 +23,8 @@
 // //detcheck:allow with a reason on the line above or at the end of its line.
 // Inside internal/adjudicator, explicit crypto/rand calls for leader-side
 // UUIDv7 and delivery tokens may also carry //detcheck:allow. No allowance
-// silences map iteration, non-deterministic marshaling, or math/rand.
+// silences map iteration, non-deterministic marshaling, GC callbacks, weak
+// pointers, address or goroutine-count inspection, or math/rand.
 //
 // It also exports determinism requirements on interface methods invoked from
 // deterministic code and checks concrete-to-interface bindings across packages.

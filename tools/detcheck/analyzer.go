@@ -20,7 +20,7 @@ import (
 // or transitively across internal dependencies.
 var Analyzer = &analysis.Analyzer{
 	Name:      "detcheck",
-	Doc:       "report goroutines, select, map-order iteration, non-deterministic protobuf marshaling, randomness, and non-deterministic interface bindings directly or transitively reachable",
+	Doc:       "report goroutines, select, map-order iteration, non-deterministic protobuf or encoding/json/v2 marshaling, GC callbacks, weak pointers, reflect pointer addresses, runtime.NumGoroutine, randomness, and non-deterministic interface bindings directly or transitively reachable",
 	Requires:  []*analysis.Analyzer{inspect.Analyzer},
 	FactTypes: []analysis.Fact{(*nonDetFact)(nil), (*pkgNonDetFact)(nil), (*detRequiredFact)(nil), (*paramDetReqFact)(nil)},
 	Run:       run,
@@ -87,6 +87,32 @@ var mapCallbacks = []string{"DeleteFunc", "EqualFunc"}
 // randPkgs are standard library packages whose functions draw from random or
 // process-seeded sources.
 var randPkgs = []string{"math/rand", "math/rand/v2", "crypto/rand", "hash/maphash"}
+
+// jsonMarshalers are the functions of encoding/json/v2 that serialize Go
+// values and default to non-deterministic map key order unless
+// json.Deterministic(true) is in effect.
+var jsonMarshalers = []string{"Marshal", "MarshalWrite", "MarshalEncode"}
+
+// jsonSafeOptionSetters are the option constructors of encoding/json/v2 whose
+// returned Options never modify the Deterministic property.
+var jsonSafeOptionSetters = []string{
+	"FormatNilMapAsNull",
+	"FormatNilSliceAsNull",
+	"MatchCaseInsensitiveNames",
+	"OmitZeroStructFields",
+	"RejectUnknownMembers",
+	"StringifyNumbers",
+	"WithMarshalers",
+	"WithUnmarshalers",
+}
+
+// runtimeGCCallbacks are functions of package runtime whose callbacks run at
+// garbage-collection time.
+var runtimeGCCallbacks = []string{"SetFinalizer", "AddCleanup"}
+
+// reflectAddrMethods are methods of reflect.Value that expose runtime memory
+// addresses.
+var reflectAddrMethods = []string{"Pointer", "UnsafeAddr"}
 
 // place is a line of a file.
 type place struct {
@@ -204,6 +230,10 @@ func run(pass *analysis.Pass) (any, error) {
 	// to a total-order sorter: slices.Sorted(maps.Keys(m)),
 	// slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m)).
 	sorted := map[*ast.Ident]bool{}
+	// checkedCallIdent holds callee identifiers already inspected as direct
+	// call expressions so *ast.Ident reports only uncalled function or method
+	// values.
+	checkedCallIdent := map[*ast.Ident]bool{}
 
 	insp := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
 	nodeFilter := []ast.Node{
@@ -300,10 +330,27 @@ func run(pass *analysis.Pass) (any, error) {
 				if !hasDeterministicMarshalOption(pass, n.Fun) {
 					checkAndRecord(n.Pos(), "the state machine calls proto.MarshalOptions only with Deterministic: true, because otherwise its output can change from run to run", false)
 				}
+			case isFunc(pass, id, "encoding/json/v2", jsonMarshalers):
+				checkedCallIdent[id] = true
+				if !hasDeterministicJSONOption(pass, n, id) {
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls encoding/json/v2.%s only with json.Deterministic(true), because otherwise map key order can change from run to run", id.Name), false)
+				}
+			case isFunc(pass, id, "runtime", runtimeGCCallbacks):
+				checkedCallIdent[id] = true
+				checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no runtime.%s, because garbage collection timing changes from run to run", id.Name), false)
+			case isFunc(pass, id, "weak", []string{"Make"}):
+				checkedCallIdent[id] = true
+				checkAndRecord(n.Pos(), "the state machine calls no weak.Make, because garbage collection timing changes from run to run", false)
+			case isFunc(pass, id, "runtime", []string{"NumGoroutine"}):
+				checkedCallIdent[id] = true
+				checkAndRecord(n.Pos(), "the state machine calls no runtime.NumGoroutine, because the number of goroutines changes from run to run", false)
 			case isMethod(pass, id, "sync", "Map", []string{"Range"}):
 				checkAndRecord(n.Pos(), "the state machine calls no sync.Map.Range, because its iteration order changes from run to run", false)
 			case isMethod(pass, id, "reflect", "Value", []string{"MapRange", "MapKeys"}):
 				checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no reflect.Value.%s, because the order of a map changes from run to run", id.Name), false)
+			case isMethod(pass, id, "reflect", "Value", reflectAddrMethods):
+				checkedCallIdent[id] = true
+				checkAndRecord(n.Pos(), fmt.Sprintf("the state machine calls no reflect.Value.%s, because memory addresses change from run to run", id.Name), false)
 			case id != nil:
 				if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() != nil {
 					if slices.Contains(randPkgs, fn.Pkg().Path()) {
@@ -316,8 +363,21 @@ func run(pass *analysis.Pass) (any, error) {
 				}
 			}
 		case *ast.Ident:
-			if isFunc(pass, n, "maps", mapIterators) && !sorted[n] {
-				checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses maps.%s only as slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m)), because the order of a map changes from run to run", n.Name), false)
+			if !checkedCallIdent[n] {
+				switch {
+				case isFunc(pass, n, "maps", mapIterators) && !sorted[n]:
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses maps.%s only as slices.Sorted(maps.Keys(m)), slices.SortedFunc(maps.Keys(m), cmp), or slices.Sorted(maps.Values(m)), because the order of a map changes from run to run", n.Name), false)
+				case isFunc(pass, n, "encoding/json/v2", jsonMarshalers):
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses encoding/json/v2.%s only in a direct call with json.Deterministic(true), because otherwise map key order can change from run to run", n.Name), false)
+				case isFunc(pass, n, "runtime", runtimeGCCallbacks):
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses no runtime.%s, because garbage collection timing changes from run to run", n.Name), false)
+				case isFunc(pass, n, "weak", []string{"Make"}):
+					checkAndRecord(n.Pos(), "the state machine uses no weak.Make, because garbage collection timing changes from run to run", false)
+				case isFunc(pass, n, "runtime", []string{"NumGoroutine"}):
+					checkAndRecord(n.Pos(), "the state machine uses no runtime.NumGoroutine, because the number of goroutines changes from run to run", false)
+				case isMethod(pass, n, "reflect", "Value", reflectAddrMethods):
+					checkAndRecord(n.Pos(), fmt.Sprintf("the state machine uses no reflect.Value.%s, because memory addresses change from run to run", n.Name), false)
+				}
 			}
 			if im, ok := pass.TypesInfo.Uses[n].(*types.Func); ok && isTrackedIfaceMethod(im) {
 				if _, exists := localDetRequired[im]; !exists {
@@ -946,6 +1006,91 @@ func hasDeterministicMarshalOption(pass *analysis.Pass, fun ast.Expr) bool {
 		}
 	}
 	return false
+}
+
+type jsonDetEffect uint8
+
+const (
+	jsonDetUnchanged jsonDetEffect = iota
+	jsonDetTrue
+	jsonDetMayUnset
+)
+
+// hasDeterministicJSONOption reports whether call, a call to an
+// encoding/json/v2 marshaling function identified by id, sets
+// json.Deterministic(true) without any later option argument able to override
+// it.
+func hasDeterministicJSONOption(pass *analysis.Pass, call *ast.CallExpr, id *ast.Ident) bool {
+	if call.Ellipsis.IsValid() || id == nil {
+		return false
+	}
+	fn, ok := pass.TypesInfo.Uses[id].(*types.Func)
+	if !ok {
+		return false
+	}
+	params := fn.Signature().Params()
+	if params.Len() == 0 {
+		return false
+	}
+	optStart := params.Len() - 1
+	if len(call.Args) <= optStart {
+		return false
+	}
+	det := false
+	for _, arg := range call.Args[optStart:] {
+		switch evalJSONOption(pass, arg) {
+		case jsonDetTrue:
+			det = true
+		case jsonDetMayUnset:
+			det = false
+		case jsonDetUnchanged:
+		}
+	}
+	return det
+}
+
+// evalJSONOption classifies how one encoding/json/v2 Options argument affects
+// the Deterministic property under JoinOptions left-to-right precedence.
+func evalJSONOption(pass *analysis.Pass, expr ast.Expr) jsonDetEffect {
+	expr = ast.Unparen(expr)
+	if tv, ok := pass.TypesInfo.Types[expr]; ok {
+		if b, isBasic := tv.Type.(*types.Basic); isBasic && b.Kind() == types.UntypedNil {
+			return jsonDetUnchanged
+		}
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || call.Ellipsis.IsValid() {
+		return jsonDetMayUnset
+	}
+	id := funcIdent(call.Fun)
+	switch {
+	case isFunc(pass, id, "encoding/json/v2", []string{"Deterministic"}):
+		if len(call.Args) == 1 {
+			if tv, ok := pass.TypesInfo.Types[call.Args[0]]; ok && tv.Value != nil && constant.BoolVal(tv.Value) {
+				return jsonDetTrue
+			}
+		}
+		return jsonDetMayUnset
+	case isFunc(pass, id, "encoding/json/v2", []string{"JoinOptions"}):
+		eff := jsonDetUnchanged
+		for _, arg := range call.Args {
+			switch evalJSONOption(pass, arg) {
+			case jsonDetTrue:
+				eff = jsonDetTrue
+			case jsonDetMayUnset:
+				eff = jsonDetMayUnset
+			case jsonDetUnchanged:
+			}
+		}
+		return eff
+	case isFunc(pass, id, "encoding/json/v2", jsonSafeOptionSetters):
+		return jsonDetUnchanged
+	case id != nil:
+		if fn, ok := pass.TypesInfo.Uses[id].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "encoding/json/jsontext" && fn.Signature().Recv() == nil && !strings.HasPrefix(fn.Name(), "Default") {
+			return jsonDetUnchanged
+		}
+	}
+	return jsonDetMayUnset
 }
 
 // funcIdent returns the identifier that names the function of a call: f in

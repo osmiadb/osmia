@@ -14,7 +14,7 @@ import (
 // acknowledges entries before it syncs them would. A crash at the start then
 // keeps no entry, and the check reports each acknowledged entry as lost.
 func TestCrashPointReportsAnAcknowledgedEntryThatTheCrashLost(t *testing.T) {
-	sc, err := recordScenario(Context(t), 5)
+	sc, err := recordScenario(Context(t), 5, crashRunOf(5))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -21,9 +21,9 @@ import (
 
 // A crash point run records a scenario on a disk in memory that records each
 // write and each sync (vfs.Recording): the WAL, and a State Machine that keeps
-// its layers on the disk and makes checkpoints, under a short load of the
-// seed. Then it rebuilds the disk that a crash leaves at every boundary of
-// the recording, starts the WAL and the State Machine on it, and checks
+// its layers on the disk and makes checkpoints, under a short load
+// (crashRun). Then it rebuilds the disk that a crash leaves at every boundary
+// of the recording, starts the WAL and the State Machine on it, and checks
 // TX-1 and TX-2 at the unit of an entry: the history at the boundary, the
 // committed entries, the state, and the two layers.
 
@@ -40,15 +40,24 @@ const crashSegmentSize = 512
 // crashLogLayer is the name of the Journal of a crash point run.
 const crashLogLayer = "wal-recording"
 
-// crashLoad returns the load of a crash scenario: the first operations of the
-// first workers of the load of the seed, so that the recording stays short.
-func crashLoad(s Seed) load {
+// crashRun is what a crash scenario runs: the load of its workers, and the
+// interval of the checkpoints of its State Machine, which makes a
+// checkpoint after each entry whose LSN is a multiple of every.
+type crashRun struct {
+	load  load
+	every int
+}
+
+// crashRunOf returns the crash scenario of the seed s: the first operations
+// of the first workers of the load of the seed, so that the recording stays
+// short, and the interval of the checkpoints of the seed.
+func crashRunOf(s Seed) crashRun {
 	l := newLoad(s)
 	l.workers = l.workers[:min(3, len(l.workers))]
 	for w, ops := range l.workers {
 		l.workers[w] = ops[:min(6, len(ops))]
 	}
-	return l
+	return crashRun{load: l, every: checkpointEvery(s.Rand(StreamFaults))}
 }
 
 // scenario is the record of a crash scenario.
@@ -59,8 +68,8 @@ type scenario struct {
 	rec *recorder
 }
 
-// recordScenario runs the crash scenario of the seed s on a new recording.
-func recordScenario(ctx context.Context, s Seed) (_ *scenario, err error) {
+// recordScenario runs run on a new recording, with the clock of the seed s.
+func recordScenario(ctx context.Context, s Seed, run crashRun) (_ *scenario, err error) {
 	disk := vfs.NewRecording(vfs.NewMem())
 	sc := &scenario{disk: disk, rec: &recorder{mark: func() int { return len(disk.Ops()) }}}
 	cl, err := commitlog.Open(disk, crashWAL, commitlog.Options{SegmentSize: crashSegmentSize})
@@ -83,10 +92,10 @@ func recordScenario(ctx context.Context, s Seed) (_ *scenario, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("open the state machine: %w", err)
 	}
-	live := &liveMachine{m: m.Machine, every: checkpointEvery(s.Rand(StreamFaults)), steps: true}
+	live := &liveMachine{m: m.Machine, every: run.every, steps: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	ld := newLeader(l, newSeedClock(s), sc.rec)
-	werr := runWorkers(ctx, ld, crashLoad(s))
+	werr := runWorkers(ctx, ld, run.load)
 	var last logentry.LSN
 	for _, ev := range sc.rec.history() {
 		last = max(last, ev.LSN)
@@ -168,7 +177,13 @@ func randomFate(r *rand.Rand) vfs.Crash {
 // the record of the run, and the number of crash points. A run that finds a
 // violation is kept in its directory under root.
 func runCrashPoints(ctx context.Context, root string, s Seed, parallel int) (*Result, int, error) {
-	sc, err := recordScenario(ctx, s)
+	return runCrashPointsOf(ctx, root, s, parallel, crashRunOf(s))
+}
+
+// runCrashPointsOf is runCrashPoints with the scenario run in place of the
+// scenario of the seed. The seed gives the clock and the fate of each crash.
+func runCrashPointsOf(ctx context.Context, root string, s Seed, parallel int, run crashRun) (*Result, int, error) {
+	sc, err := recordScenario(ctx, s, run)
 	if err != nil {
 		return nil, 0, fmt.Errorf("record the crash scenario: %w", err)
 	}

@@ -256,8 +256,8 @@ func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 
 // bindPurgeTenant binds PURGE TENANT <expression>.
 func (b *binder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
-	if s.Type != nil || s.Force {
-		return nil, notBuilt("this server does not build typed PURGE TENANT or FORCE")
+	if s.Tenant == nil || s.Force {
+		return nil, notBuilt("this server does not build operand-less PURGE TENANT or FORCE")
 	}
 	if _, ok := b.tenant.Get(); !ok {
 		return nil, dberr.New(reasons.InvalidRequest, "a transaction without a tenant ID cannot run PURGE TENANT; specify the tenant ID on the request")

@@ -209,16 +209,17 @@ ACK ON shop.card_refresh $receipt;
 
 ### テナント ID を指定できる認証情報
 
-| 認証情報 | `tenant` に `(T, id)` を指定した | `tenant` を省いた |
-| --- | --- | --- |
-| JWT がテナント `(T_jwt, id_jwt)` に縛られている | `T = T_jwt` かつ `id = id_jwt` なら通る。型または ID が異なれば断る | 断る |
-| 縛られていない。テナント型 `T` に対する `ANY TENANT` を持つ | 通る | テナントを指定していないトランザクション、`Query`、または `Extend` になる |
-| 縛られていない。テナント型 `T` に対する `ANY TENANT` を持たない | 断る | テナントを指定していないトランザクション、`Query`、または `Extend` になる |
+| 認証情報 | `tenant` に `(T, id)` を指定した `Query` / `Extend` | `tenant` に `(T, id)` を指定した `ExecuteTx` / `Transaction` | `tenant` を省いた |
+| --- | --- | --- | --- |
+| JWT がテナント `(T_jwt, id_jwt)` に縛られている | `T = T_jwt` かつ `id = id_jwt` なら通る。型または ID が異なれば断る | `T = T_jwt` かつ `id = id_jwt` なら通る（ただし `FENCE TENANT`・`UNFENCE TENANT`・`PURGE TENANT` は不可）。型または ID が異なれば断る | 断る |
+| 縛られていない。テナント型 `T` に対する `ANY TENANT` を持つ | 通る | 通る（`FENCE TENANT`・`UNFENCE TENANT` には `T` の `FENCE`、`PURGE TENANT` には `T` の `PURGE` が別途要る） | テナントを指定していないトランザクション、`Query`、または `Extend` になる |
+| 縛られていない。`T` の `ANY TENANT` は持たないが、`T` の `FENCE` または `PURGE` を持つ | 断る | 通る（トランザクション内で実行できるのは保持する `FENCE` / `PURGE` に対応するテナント操作の文に限られ、テーブル・Stream・Queue・システムビューの操作は `PERMISSION_DENIED` で断る） | テナントを指定していないトランザクション、`Query`、または `Extend` になる |
+| 縛られていない。`T` に対する `ANY TENANT`・`FENCE`・`PURGE` のいずれも持たない | 断る | 断る | テナントを指定していないトランザクション、`Query`、または `Extend` になる |
 
-* `ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT` の 3 つの権限は、インスタンス一括ではなく**テナント型ごと**に付与する（`GRANT ... ON TENANT TYPE <型名>`。[権限](security.ja.md#権限)）。これにより、顧客側のサービスに `account.customer_id` の `ANY TENANT` だけを与え、`shop.shop_id` のテナント指定を遮断できる。
+* `ANY TENANT`、`CROSS TENANT SELECT`、`FENCE`、`PURGE` の 4 つの権限は、インスタンス一括ではなく**テナント型ごと**に付与する（`GRANT ... ON TENANT TYPE <型名>`。[権限](security.ja.md#権限)）。いずれもパーティション軸そのものに対する権限であるためテナントに縛られていない認証情報でのみ有効であり、`FENCE` と `PURGE` はそれぞれ単独で（`ANY TENANT` によるデータ読み書き権限を与えずに）対象テナントの遮断・解除と一括消去を実行できる。また顧客側のサービスに `account.customer_id` の `ANY TENANT` だけを与え、`shop.shop_id` のテナント指定を遮断することもできる。
 * 断る場合は、`PERMISSION_DENIED` を返す。開始時に判定し、文は 1 つも実行しない。
 * 断るかどうかは、そのテナントのデータがあるかどうかに、よらない。他のテナントがあるかどうかを、エラーから分からないようにするためである。
-* リクエスト開始時にこの判定を通過した単一テナントの `Query`・`ExecuteTx`・`Transaction` の中では、実行できる文や対象は認証情報に付与された**ロールの権限だけ**で決まる（JWT がテナントに縛られているか、テナント非束縛トークンであるかによってトランザクション内の文の可否が変わることはない。[権限](security.ja.md#権限)）。
+* リクエスト開始時にこの判定を通過した単一テナントの `Query`・`ExecuteTx`・`Transaction`・`Extend` のうち、テーブル・Stream・Queue・システムビューに対するデータ操作では、実行できる文や対象は認証情報に付与された**ロールの権限だけ**で決まる（パーティション軸そのものを操作する `FENCE TENANT`・`UNFENCE TENANT`・`PURGE TENANT` を除き、JWT がテナントに縛られているかテナント非束縛トークンであるかによってトランザクション内のデータ文の可否が変わることはない。[権限](security.ja.md#権限)）。
 * JWT がテナントに縛られる条件と想定する使いどころは、[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)にある。
 * JWT がテナントに縛られていても、`tenant` を省いたリクエストに、その値を補わない。補うと、同じリクエストの対象が、認証情報によって変わるためである。認証なしで動かす開発環境と、JWT を使う本番で、同じコードが別の行を対象にしてしまう（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 
@@ -266,7 +267,7 @@ GROUP BY workspace_id;
 * **`INSERT`（テナント型 `T` の `TENANT KEY` テーブル）：** `TENANT KEY` の列を省略すると、トランザクションの `id` が自動で設定される。明示した値が `id` と異なる場合は `TENANT_MISMATCH`（`NULL` は `NOT_NULL_VIOLATION`）とする。
 * **同期 `EMIT INTO` および `INSERT INTO dead_letters()`（テナント型 `T` の `TENANT KEY` Stream・Queue およびその Consumer）：** `TENANT KEY` の列を省略すると、トランザクションの `id` が自動で設定される。明示した値が `id` と異なる場合は `TENANT_MISMATCH`（`NULL` は `NOT_NULL_VIOLATION`）とする。
 * **非同期 `EMIT ASYNC INTO`：** 対象が `TENANT KEY` Stream・Queue の場合は、同じテナント型 `T` であっても宛先の `TENANT KEY` 列を省略できず（省略は `INVALID_REQUEST`、`NULL` は `NOT_NULL_VIOLATION`）、任意の宛先テナント ID を指定できる（`TENANT_MISMATCH` にはならない。[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）。
-* **`PURGE TENANT <型名> <式> [FORCE]` / `FENCE TENANT <型名> <式> [REPLACE]` / `UNFENCE TENANT <型名> <式> [FORCE]`：** `<型名>` に `T` と同じテナント型を、`<式>` に `id` と一致する値を指定する（存在しない型は `OBJECT_NOT_FOUND`、テナント型でない型は `INVALID_REQUEST`、`T` と異なるテナント型は `TYPE_MISMATCH`、`<式>` が `NULL` は `INVALID_VALUE`、`id` と異なる値は `TENANT_MISMATCH`）。誤って別テナントを操作する事故を防ぐため、文でもテナント型と対象 ID を明示する。対象テナント型 `T` の `PURGE TENANT` 権限を要する（[権限](security.ja.md#権限)）。
+* **`PURGE TENANT [FORCE]` / `FENCE TENANT [REPLACE]` / `UNFENCE TENANT [FORCE]`：** トランザクションの `tenant = (T, id)` が指すその単一テナント全体を対象とする（SQL 文中にテナント型やテナント ID は重ねて書かない）。`PURGE TENANT` にはテナント型 `T` の `PURGE` 権限、`FENCE TENANT` と `UNFENCE TENANT` にはテナント型 `T` の `FENCE` 権限を要し（`ANY TENANT` は不要）、テナントに縛られた JWT からはいずれも実行できない（`PERMISSION_DENIED`。[権限](security.ja.md#権限)）。
 * **`CANCEL`：** 同じテナント `(T, id)` の、まだ見えていないイベントだけを取り消せる（対象 Stream または Queue の `EMIT` 権限を要する）。
 * **`ACK` / `NAK` / `DEFER` / `TERM`：** 同じテナント `(T, id)` のイベントだけを決着できる（対象 Consumer または Queue の `CONSUME` 権限を要する。[権限](security.ja.md#権限)）。
 * 別のテナント（別のテナント型または別のテナント ID）のイベントやグローバル Stream・グローバル Queue のイベントの `receipt` を含めた場合は、エラー（`TENANT_MISMATCH`）とし、トランザクション全体をアボートする。
@@ -349,7 +350,7 @@ COMMIT;
 TRUNCATE TABLE <テーブル>;
 TRUNCATE STREAM <stream>;
 TRUNCATE QUEUE <queue>;
-PURGE TENANT <型名> <式> [FORCE];
+PURGE TENANT [FORCE];
 ```
 
 ```sql
@@ -358,11 +359,11 @@ TRUNCATE TABLE invoices;
 TRUNCATE STREAM invoice_paid;
 TRUNCATE QUEUE payment_retries;
 
--- 未処理イベントと送信 Outbox が空であることを確かめてテナントを消す
-PURGE TENANT account.customer_id $customer_id;
+-- 未処理イベントと送信 Outbox が空であることを確かめて、リクエストの tenant が指すテナントを消す
+PURGE TENANT;
 
 -- 未完了のイベントや送信 Outbox ごと強制的にテナントを消す
-PURGE TENANT account.customer_id $customer_id FORCE;
+PURGE TENANT FORCE;
 ```
 
 * `TRUNCATE TABLE`、`TRUNCATE STREAM`、`TRUNCATE QUEUE` は、そのトランザクションが対象とする 1 パーティション内のデータだけを消す（全テナントを一括で消す操作は持たない）。
@@ -372,8 +373,8 @@ PURGE TENANT account.customer_id $customer_id FORCE;
 * 他のテーブルの**強制リンク**（`LINK ... ENFORCED`）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（`ENFORCED` を付けない既定の `LINK` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、指している強制リンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、強制リンクで指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` はまだ見えていないイベント、その Stream の Consumer の DLQ にあるイベント、および完了イベントの記録（`completed_events()`）も消し、`TRUNCATE QUEUE` は待機・処理中の可視イベント、まだ見えていないイベント、DLQ イベント、および完了イベントの記録を一括で消して有効だった `receipt` を失効させる（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。
-* **`PURGE TENANT <型名> <式> [FORCE]` のドレイン確認と消去範囲：**
-  * `<型名>` にはリクエストの `tenant.type` と同じテナント型を、`<式>` には `tenant.id` と一致するそのテナント型の値を指定し、対象テナント型の `PURGE TENANT` 権限を要する（トランザクション開始時のテナント指定可否は [テナント ID を指定できる認証情報](#テナント-id-を指定できる認証情報)、権限は [権限](security.ja.md#権限)）。
+* **`PURGE TENANT [FORCE]` の対象・権限・ドレイン確認・消去範囲：**
+  * 対象テナントはリクエストの `tenant = (T, id)` だけで決まる（`tenant` を省いたリクエストや `EXPLAIN` 付きは `INVALID_REQUEST`）。実行にはテナントに縛られていない認証情報と対象テナント型 `T` の `PURGE` 権限を要し（`ANY TENANT` は不要、テナントに縛られた JWT からは `PERMISSION_DENIED`。[権限](security.ja.md#権限)）、コミットの時点で権限が `REVOKE` されていればアボートする。
   * **`FORCE` を付けない場合（既定）：** `PURGE TENANT` を実行する時点の**トランザクション内状態**（同じトランザクションの前の文で行った `ACK`、`TERM`、`CANCEL`、`DELETE FROM dead_letters()` を反映し、かつ同じトランザクションの前の文で行った `EMIT` や `EMIT ASYNC INTO` も含めた状態）において、当該テナントに次の未完了イベントが 1 件も残っていないことを確かめる。
     1. いずれかの Consumer または Queue の未処理イベント（待機・配信中・再配信待ち・先送り待ち）：`pendingCategory = 'pending'`
     2. いずれかの Consumer または Queue の DLQ にあるイベント：`pendingCategory = 'dlq'`
@@ -399,30 +400,32 @@ PURGE TENANT account.customer_id $customer_id FORCE;
 ## `FENCE TENANT` と `UNFENCE TENANT`
 
 ```sql
-FENCE TENANT <型名> <式> [REPLACE];
-UNFENCE TENANT <型名> <式> [FORCE];
+FENCE TENANT [REPLACE];
+UNFENCE TENANT [FORCE];
 ```
 
 ```sql
-FENCE TENANT workspace_id $workspace_id REPLACE;
-UNFENCE TENANT workspace_id $workspace_id;
+FENCE TENANT;
+FENCE TENANT REPLACE;
+UNFENCE TENANT;
+UNFENCE TENANT FORCE;
 ```
 
-単一テナントの上書き復元（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import)）や保守の間、指定した 1 つのテナントに対する通常の読み書きと配信をその担当 Tenant Shard 上で一時的に遮断し、`fence_token` を持つ操作だけを通す（他のテナントと Global Shard には一切影響しない）。
+単一テナントの上書き復元（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import)）や保守の間、リクエストの `tenant` で指定した 1 つのテナントに対する通常の読み書きと配信をその担当 Tenant Shard 上で一時的に遮断し、`fence_token` を持つ操作だけを通す（他のテナントと Global Shard には一切影響しない）。
 
-* `<型名>` は対象の[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の式であり、`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。リクエストの `tenant` を省略した場合（`INVALID_REQUEST`）、`<型名>` が `tenant.type` と異なる場合（`TYPE_MISMATCH`）、または `<式>` の値が `tenant.id` と一致しない場合（`TENANT_MISMATCH`）はエラーとする。
-* 必要な権限は対象テナント型の `PURGE TENANT` 権限であり（トランザクション開始時のテナント指定可否は [テナント ID を指定できる認証情報](#テナント-id-を指定できる認証情報)、権限は [権限](security.ja.md#権限)）、コミットしたときは監査イベントを出力する（[監査](security.ja.md#監査)）。
+* 対象テナントはリクエストの `tenant = (T, id)` だけで決まる（`tenant` を省いたリクエストや `EXPLAIN` 付きは `INVALID_REQUEST`）。
+* 実行にはテナントに縛られていない認証情報と対象テナント型 `T` の `FENCE` 権限を要し（`ANY TENANT` は不要、テナントに縛られた JWT からは常に `PERMISSION_DENIED` で拒否する。[権限](security.ja.md#権限)）、コミットしたときは対象テナント（`tenant_type`・`tenant`）を含む監査イベントを出力する（[監査](security.ja.md#監査)、[監査](errors-and-logs.ja.md#監査)）。
 * **`fence_token` の正規形式と `FENCE TENANT` の振る舞い：**
   * `fence_token` の値は、接頭辞 `osmia_fence_` に 32 バイト（256 ビット）の暗号論的乱数のパディングなし RFC 4648 base64url 符号化（`[A-Za-z0-9_-]{43}`、末尾文字の未使用下位 2 ビットが `0` である正規形のみ）を続けた固定 55 バイトの ASCII 文字列とする（[`osmia auth keygen --fence`](cli.ja.md#osmia-auth)、[`osmia import --replace`](cli.ja.md#osmia-export-と-osmia-import)、または[公式 SDK](sdk.ja.md#接続認証機能レベル)がトランザクション開始前に手元で生成する。認証トークンや JWT とは接頭辞で区別される）。リクエスト（[gRPC サービス定義](api.ja.md#grpc-サービス定義)）に空でない `fence_token` を指定し、かつこの正規形式を満たさない場合は、エラー（`INVALID_VALUE`）とする。
   * `FENCE TENANT` を実行するトランザクション（`ExecuteTxRequest` または対話型 `BeginTx`）は、リクエストの `fence_token` に正規形式の値を必ず指定して送る（空の場合は `INVALID_REQUEST`）。DB はトランザクションの中で `fence_token` を生成せず、文の結果の行も返さない（`FENCE TENANT` と `UNFENCE TENANT` はいずれも 0 行を返し、[冪等キー](transactions.ja.md#冪等キーidempotency_key)による再送でも同じ応答を返す）。
   * 対象テナントがまだ Fence されていない場合、`REPLACE` を付けた場合、またはリクエストの `fence_token` が現在の有効な記録と一致する場合は、リクエストの `fence_token` の SHA-256 ダイジェストだけを担当 Tenant Shard に記録して成功する（すでに同じ `fence_token` で Fence されている場合は再採番せずそのまま遮断状態を維持する）。すでに別の `fence_token` で Fence されているテナントに対して `REPLACE` を付けずに実行した場合は、エラー（`TENANT_FENCED`）とする。
-  * `REPLACE` で新しい `fence_token` に置き換えると、前の `fence_token` はコミットと同時に無効になる。呼び出し側が新しく生成した `fence_token` をリクエストに添えて `FENCE TENANT <型名> <式> REPLACE` と `PURGE TENANT <型名> <式> FORCE` を同じ一括トランザクションに並べることで、古い復元プロセスの `fence_token` の失効と途中データの消去を原子的に確定でき、通信断による自動やり直しでも手元の `fence_token` が失われない。
+  * `REPLACE` で新しい `fence_token` に置き換えると、前の `fence_token` はコミットと同時に無効になる。呼び出し側が新しく生成した `fence_token` をリクエストに添えて `FENCE TENANT REPLACE` と `PURGE TENANT FORCE` を同じ一括トランザクションに並べることで、古い復元プロセスの `fence_token` の失効と途中データの消去を原子的に確定でき、通信断による自動やり直しでも手元の `fence_token` が失われない。
   * DB は `fence_token` の SHA-256 ダイジェストだけを永続化し、平文の値そのものはディスク・WAL・バックアップ・システムビュー・冪等キーの応答記録・エラー・ログに一切残さない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。
 * **`UNFENCE TENANT` の振る舞い：**
   * 対象テナントの Fence 状態を解除する。Fence されていないテナントに対する実行は、エラー（`INVALID_STATE`）とする。
   * `FORCE` を付けない場合は、リクエストの `fence_token` が現在の有効な値と一致するときだけ成功し、省略または不一致の場合はエラー（`TENANT_FENCED`）とする。`FORCE` を付けた場合は、`fence_token` なしで解除できる（途中失敗した復元の手動解除に使う）。
 * **Fence 中の遮断と影響範囲：**
-  * **単一テナントの `Query` とトランザクション：** 対象テナントが Fence されている間、リクエストの `fence_token`（[gRPC サービス定義](api.ja.md#grpc-サービス定義)）が現在の有効な値と一致しないリクエストは、文を 1 つも実行せずに `TENANT_FENCED` で拒否する。ただし、先頭の文が正規形式の `fence_token` を添えた `FENCE TENANT <型名> <式> REPLACE` であるトランザクション、または先頭の文が `UNFENCE TENANT <型名> <式> FORCE`（`fence_token` 省略可）であるトランザクションに限り、現在の値と一致しなくても開始を受け付ける（先頭の文の実行によって新しい `fence_token` への置き換えまたは解除が行われるため、同じトランザクションの後続の文もそのまま実行できる）。`FENCE TENANT` がコミットした時点で進行中だった当該テナントの対話型トランザクション（新しい `fence_token` と一致しないもの）も、次のステップまたはコミットで `TENANT_FENCED` によりアボートする。
+  * **単一テナントの `Query` とトランザクション：** 対象テナントが Fence されている間、リクエストの `fence_token`（[gRPC サービス定義](api.ja.md#grpc-サービス定義)）が現在の有効な値と一致しないリクエストは、文を 1 つも実行せずに `TENANT_FENCED` で拒否する。ただし、先頭のステップが正規形式の `fence_token` を添えた `FENCE TENANT REPLACE` であるトランザクション、または先頭のステップが `UNFENCE TENANT FORCE`（`fence_token` 省略可）であるトランザクションに限り、現在の値と一致しなくても受け付ける（一括 `ExecuteTx` では先頭ステップで、対話型 `Transaction` では `BeginTx` 後の最初のステップまたは空コミット時点で文を実行する前に判定し、先頭の `FENCE TENANT REPLACE` または `UNFENCE TENANT FORCE` の実行によって新しい `fence_token` への置き換えまたは解除が行われるため、同じトランザクションの後続のステップもそのまま実行できる）。`FENCE TENANT` がコミットした時点で進行中だった当該テナントの対話型トランザクション（新しい `fence_token` と一致しないもの）も、次のステップまたはコミットで `TENANT_FENCED` によりアボートする。
   * **横断 `Query`：** ユーザーの `TENANT KEY` オブジェクト（テーブル・Stream・Queue・Consumer およびそれらの `scheduled_events()`・`dead_letters()`・`completed_events()`）を読む `CROSS TENANT` クエリは、読む範囲に Fence 中のテナントが含まれる場合、中途半端な行を返さず対象を黙って絞ることもしないため、`TENANT_FENCED` で失敗する（`WHERE` の `TENANT KEY` 列の条件でそのテナントが読む範囲から除かれていれば成功する）。一方、`system.*` システムビューだけを読む `CROSS TENANT` クエリは、Fence 中のテナントの遮断状態や滞留状況を運用者・[`osmia ui`](cli.ja.md#osmia-ui)・[`osmia import --dry-run`](cli.ja.md#osmia-import) から観測できるよう、Fence 中のテナントが存在しても `TENANT_FENCED` にはならずそのまま全行を返す。
   * **配信・決着・Outbox・バックグラウンド処理：** Fence 中のテナントは、担当 Tenant Shard の Consumer・Queue 配信対象およびラウンドロビン公平配分から一時除外され（[配信と順序](consumers.ja.md#配信と順序)）、`Extend` RPC でそのテナントを指定したリクエストは `TENANT_FENCED` で拒否する。Fence 中のテナントが発行元の未配送 Outbox イベント（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）は `UNFENCE TENANT` まで送信を保留し、他シャード（または自シャード）から Fence 中のテナント宛てに届いた Outbox 配送は宛先シャードが `TENANT_FENCED` で一時拒否して送信側 Outbox に留め、`UNFENCE TENANT` の後に自動再試行して配送する（宛先 Consumer・Queue の `max_deliver` は消費しない）。通常テーブルのバックグラウンド `TTL` は Fence 中のテナントをスキップして `UNFENCE TENANT` の後に再開し（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）、Fence 中のテナントを `tenant` に指定した `StartJob` は `TENANT_FENCED` で拒否され（`StartJobRequest` は `fence_token` を持たない）、未完了の DML のジョブが Fence 中のテナントの塊を実行しようとした場合は `TENANT_FENCED` で `FAILED` になって止まり、`UNFENCE TENANT` の後に `RESUME JOB` でその塊から再開できる（[状態と操作](jobs.ja.md#状態と操作)）。
   * **永続性と状態移動：** Fence 状態は担当 Tenant Shard の永続状態の一部であり、再起動、リーダーの交代、シャードの移動・分割、`PIN TENANT` / `UNPIN TENANT` の後も保たれる。現在 Fence 中のテナントは [`system.tenant_fences`](system-views.ja.md#systemtenant_fences) と `osmia_fenced_tenants`（[監視指標](operations.ja.md#監視指標)）で確認できる。

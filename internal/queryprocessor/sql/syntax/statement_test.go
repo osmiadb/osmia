@@ -57,11 +57,10 @@ func TestStatements(t *testing.T) {
 		{"truncate table s.t;", "(truncate-table s.t)"},
 
 		// PURGE TENANT.
+		{"PURGE TENANT", "(purge-tenant)"},
+		{"purge tenant force;", "(purge-tenant force)"},
 		{"PURGE TENANT 'tenant_42'", "(purge-tenant 'tenant_42')"},
 		{"purge tenant ?;", "(purge-tenant ?0)"},
-		{"PURGE TENANT shop.shop_id $shop_id", "(purge-tenant (type shop.shop_id) $shop_id)"},
-		{"purge tenant shop_id 'shop_42' force;", "(purge-tenant (type shop_id) 'shop_42' force)"},
-		{"PURGE TENANT account.customer_id UUID '019512ef-0000-7000-8000-000000000001' FORCE", "(purge-tenant (type account.customer_id) (UUID '019512ef-0000-7000-8000-000000000001') force)"},
 
 		// CREATE TABLE.
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id))", "(create-table t (column id INT64) (primary-key (id)))"},
@@ -285,7 +284,7 @@ func TestStatementErrors(t *testing.T) {
 		{"TRUNCATE TABLE", 14, "expected the name of a table, found the end of the statement"},
 		{"TRUNCATE TABLE t FOR TENANT 'a'", 17, "expected the end of the statement, found a reserved word"},
 		{"TRUNCATE TABLE t CASCADE", 17, "expected the end of the statement, found a name"},
-		{"PURGE TENANT", 12, "expected an expression, found the end of the statement"},
+		{"PURGE TENANT FORCE 'a'", 19, "expected the end of the statement, found a string literal"},
 		{"PURGE TENANT 'a' 'b'", 17, "expected the end of the statement, found a string literal"},
 	}
 	for _, tt := range tests {

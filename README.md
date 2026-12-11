@@ -237,7 +237,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
 * **Built-in noisy-neighbor protection.** Because event delivery, concurrency limits, and storage caps are managed per tenant inside the database, a traffic spike from one heavy tenant does not starve or block everyone else. You do not have to build per-tenant queues, custom fair schedulers, or throttling glue in your app.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.
-* **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT workspace_id 'tenant_42'` deletes all of their rows, history, and events together.
+* **One-statement tenant cleanup.** When a user or organization leaves, `PURGE TENANT` deletes all of that tenant's rows, history, and events together.
 
 ## A natural fit for AI coding agents
 

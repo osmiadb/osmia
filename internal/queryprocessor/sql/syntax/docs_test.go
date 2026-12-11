@@ -17,7 +17,8 @@ var (
 	sqlBlock = regexp.MustCompile("(?s)```sql\n(.*?)```")
 	// placeholder matches a part that the reader replaces, such as
 	// <table>. A block of the syntax of a statement has them.
-	placeholder = regexp.MustCompile(`<[^\s<>=]+>`)
+	placeholder    = regexp.MustCompile(`<[^\s<>=]+>`)
+	optionalClause = regexp.MustCompile(`(?:^|\s)\[[A-Z]+(?:\s+[A-Z]+)*\]`)
 )
 
 // TestDocumentExamples parses every SQL example in the documents that is
@@ -43,7 +44,7 @@ func TestDocumentExamples(t *testing.T) {
 				continue
 			}
 			for _, stmt := range splitStatements(m[1]) {
-				if placeholder.MatchString(stmt) {
+				if placeholder.MatchString(stmt) || optionalClause.MatchString(stripComments(stmt)) {
 					continue
 				}
 				p, err := Parse(stmt)

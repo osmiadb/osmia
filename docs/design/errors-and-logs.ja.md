@@ -200,6 +200,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * 行のフィールドの一覧は [`defs/events.txtpb`](../../defs/events.txtpb)（`audit`）にある。
 
 * `role_names`、`token_name`、`token_issuer_name`、`subject` の意味は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の列と同じである。
+* リクエストに `tenant` を指定したトランザクションで監査対象の文（`FENCE TENANT`・`UNFENCE TENANT`）がコミットしたときは、そのリクエストの `tenant_type`（`<名前空間>.<型名>`）と正規化後の `tenant`（テナント ID）もあわせて出力する（`tenant` を持たない `ExecuteCatalogTx` や `Control` の監査イベントでは省略する。実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) の `audit` に加える）。
 * `subject` は、アプリが決める値ではなく、認証基盤が実行者を見分けるために付ける ID である。監査の目的は、誰が変えたかを残すことなので、監査イベントには書く。監査イベント以外のログの行には、書かない。
 * 拒否された操作と、認証の失敗は、監査イベントにしない。件数は、`/metrics` で分かる。認証の失敗は、原因ごとに数える（[認証の失敗](security.ja.md#認証の失敗)）。1 回ごとに行を出すと、ログの量が、外から送られるリクエストの数で決まってしまうためである（[量](#量)）。
 

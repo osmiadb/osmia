@@ -437,10 +437,9 @@ func dumpTo(b *strings.Builder, n any) {
 		list("truncate-table", n.Table)
 	case *PurgeTenant:
 		items := []any{}
-		if n.Type != nil {
-			items = append(items, "(type "+dump(n.Type)+")")
+		if n.Tenant != nil {
+			items = append(items, n.Tenant)
 		}
-		items = append(items, n.Tenant)
 		if n.Force {
 			items = append(items, "force")
 		}

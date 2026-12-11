@@ -379,7 +379,7 @@ SDK の契約テストは、[公式 SDK の契約](design/sdk.ja.md)を確かめ
 | 5：認証、権限、観測 | [31：認証と権限](#milestone-31認証と権限) | 15、20、24〜28 | 29、30 | [認証と権限](design/security.ja.md)、[CLI](design/cli.ja.md) |
 | | [32：外部の JWT](#milestone-32外部の-jwt) | 31 | 29、30、33〜37、39、45 | [認証と権限](design/security.ja.md) |
 | | [33：実行中のクエリと文の統計](#milestone-33実行中のクエリと文の統計) | 20、30、31 | 32、35〜37、45 | [システムビュー](design/system-views.ja.md) |
-| | [34：Watch クエリ](#milestone-34watch-クエリ) | 31 | 29、30、32、33、35〜37、45 | [API](design/api.ja.md)、[トランザクション](design/transactions.ja.md) |
+| | [34：Watch クエリ](#milestone-34watch-クエリ) | 20、31 | 29、30、32、33、35〜37、45 | [API](design/api.ja.md)、[システムビュー](design/system-views.ja.md)、[上限と名前の規則](design/limits.ja.md) |
 | 6：ジョブとマイグレーション | [35：ジョブと、バックグラウンドの DDL](#milestone-35ジョブとバックグラウンドの-ddl) | 15、20、31 | 29、30、32、33、45 | [ジョブ](design/jobs.ja.md) |
 | | [36：DML のジョブと通常テーブルの TTL](#milestone-36dml-のジョブと通常テーブルの-ttl) | 29、30、35 | 32、33、39、45 | [ジョブ](design/jobs.ja.md)、[テーブル](design/tables.ja.md) |
 | | [37：マイグレーション](#milestone-37マイグレーション) | 36 | 32、33、39、45 | [マイグレーション](design/migrations.ja.md)、[CLI](design/cli.ja.md) |
@@ -1507,29 +1507,31 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 ### Milestone 34：Watch クエリ
 
-登録した読み取り専用の `SELECT` に関わる変化を、ストリームで受け取れるようにする。アプリケーションが、ポーリングや別の通知の仕組みなしに、表示やキャッシュを新しくできるようにするためである。
+単一パーティションの決定論的な `SELECT` に対する最初の確定変更をストリームで受け取れるようにし、アプリケーションがポーリングや外部の通知基盤なしに表示更新・キャッシュ無効化・状態変化待機を行えるようにする。
 
 **前提と並行実行**
 
-* **開始の前提：** [Milestone 31](#milestone-31認証と権限) の完了（`SELECT` の権限と、権限の変更・失効が効く時点）。
+* **開始の前提：** [Milestone 20](#milestone-20schedule-とconsumer-の一時停止)（`Control` RPC）および [Milestone 31](#milestone-31認証と権限)（`SELECT`・`ANY TENANT` の権限、実行中 `REVOKE` とトークン失効、システムビューの閲覧範囲）の完了。
 * **並行できる Milestone：** [Milestone 29](#milestone-29ディスクの空き)、[Milestone 30](#milestone-30バックアップと復元)、[Milestone 32](#milestone-32外部の-jwt)、[Milestone 33](#milestone-33実行中のクエリと文の統計)、[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)〜[Milestone 37](#milestone-37マイグレーション)、[Milestone 45](#milestone-45osmia-sql-の対話シェル)。
 
 **作るもの**
 
-* `Watch` の gRPC ストリーム：単一パーティション（単一 `TenantKey` 指定、または Global Shard のテナント未指定。`SHARED` テーブル参照を含む）の読み取り専用 `SELECT` が記録する有界な OCC 読取キー範囲を登録し、コミットの書き込みキーとの交差時にサーバー側で SQL を再実行せず軽量な合流済み無効化通知（`changed_at_lsn`）をプッシュする。受け付けるクエリの細目、背圧、接続あたり・シャードあたりの上限は、この Milestone を計画するときに仕様に書く（[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[競合の条件](design/transactions.ja.md#競合の条件)）。
-* `Watch` の権限と監査。
+* 単一パーティション `Query` の `watermark` / `min_watermark` と、`Watch` RPC（gRPC および HTTP/JSON NDJSON ストリーム）：不透明な一貫性ウォーターマーク、`after_watermark` による隙間検査、受け付けるクエリと静的拒否規則（`CROSS TENANT`・`FROM <consumer|queue>`・`completed_events()`・`system.*`・`EXPLAIN`・`NOW()`・`uuidv7()`・`uuidv4()` の `INVALID_REQUEST` 拒否）、二段階アドミッション（初回評価後の即時スナップショット解放、読取範囲上限 `256 KiB` の `TX_TOO_LARGE` `watch_read_record`、ノードあたり同時待機上限 `10,000` の `SERVER_BUSY` `watches_in_progress`）、`WATCH_STATE_WATCHING`・30 秒 `WATCH_STATE_HEARTBEAT`・初回交差または定義変更適用完了後の 1 回限りの `WATCH_STATE_CHANGED` 完了、および `node` 層の確定エントリ適用駆動検知（`ApplyHistory` `128 MiB` と `RefCommitHistory` 照合）（[`Watch` とウォーターマーク](design/api.ja.md#watch-とウォーターマーク)、[`Watch` の状態適用駆動検知と `ApplyHistory`](design/architecture.ja.md#watch-の状態適用駆動検知と-applyhistory)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
+* `Watch` の権限・即時切断・運用制御：対象オブジェクトの `SELECT`（および非束縛認証情報での `ANY TENANT`）検査、待機中の `REVOKE`・トークン／発行元の削除や変更・有効期限到来による即時切断、不一致 `FENCE TENANT` 適用時の `TENANT_FENCED` 即時切断、`SIGTERM` 停止時の `LEADER_UNAVAILABLE` 即時クローズ、`system.watches` と `admin` 専用の収束 `KILL WATCH`（非 `admin` 入口 `PERMISSION_DENIED`、終了時 `changed = true` / 終了済み `changed = false`、`DISK_FULL` 中の受け入れ、`audit.watch_id` を含む）、および `osmia_watches_active`・`osmia_watch_read_record_bytes`・`osmia_watch_events_total` 指標（[権限の変更・失効が効くタイミング](design/security.ja.md#権限の変更失効が効くタイミング)、[`FENCE TENANT` と `UNFENCE TENANT`](design/tenants.ja.md#fence-tenant-と-unfence-tenant)、[`system.watches` と `KILL WATCH`](design/system-views.ja.md#systemwatches-と-kill-watch)、[監視指標](design/operations.ja.md#監視指標)）。
+* 定義ファイルと Protobuf の更新：`proto/osmia/v1/database_service.proto`（`QueryRequest.min_watermark`、`QueryResponse.watermark`、`Watch` RPC、`WatchRequest`、`WatchResponse`、`WatchState`）、`defs/statements.txtpb`（`KILL WATCH`）、`defs/systemviews.txtpb`（`system.watches`、および `system.queries.kind` の `'WATCH'`）、`defs/reasons.txtpb`（`limit` の `"watch_read_record"`・`"watches_in_progress"`）、`defs/metrics.txtpb`（`osmia_watches_active`、`osmia_watch_read_record_bytes`、`osmia_watch_events_total`）、`defs/events.txtpb`（`audit` の `watch_id`）。
 
 **後に回すもの**
 
-* 公式 SDK の `Watch`（[Milestone 39](#milestone-39公式-sdk)）。
-* 高可用性構成での `Watch` と、リーダーの交代（[Milestone 41](#milestone-41raft-による複製)）。
+* `system.statement_stats`・`system.tenant_stats` への `Watch` 初回評価の計上（[Milestone 33](#milestone-33実行中のクエリと文の統計) と並行する場合は後から統合する側で結線する）。
+* 公式 SDK の `Watch` / `WatchQuery`（[Milestone 39](#milestone-39公式-sdk)）および `osmia query check` の `watchable` 静的検証・コード生成（[Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)）。
+* 高可用性構成でのフォロワー／Read-only Learner `Watch`、リーダー疎通喪失時の `LEADER_UNAVAILABLE` 切断、`InstallSnapshot` / `RefSnapshot` 時の安全側完了、およびシャード移動・分割をまたぐ `epoch` 引き継ぎ（[Milestone 41](#milestone-41raft-による複製)、[Milestone 42](#milestone-42メンバー変更と復旧)）。
 
 **完了の条件**
 
-* `Watch` の仕様を、メンテナーが承認している。
-* 検証ハーネスに `Watch` を加える。届いた変化が、コミットの順と食い違わず、通知を受けた後に同じクエリを読み直すと、その変化を含む結果になることを確かめる。
-* 権限のないクエリの `Watch` が断られ、権限の取り消しで `Watch` が止まることを確かめる。
-* 規模の検査：登録した `Watch` の数を上限まで増やしても、コミットにかかる時間が、上限の導き方が示す時間に収まる。
+* 検証ハーネスに `Watch` と `watermark` 引き継ぎ再読取ループを加え、WT-1、WT-2、WT-3（単一ノード範囲）、WT-4、WT-5 の照合を始め、TN-4 を待機中 `Watch` の即時切断に広げる。
+* 多段 `LINK`・`SHARED` テーブル参照・サブクエリ・`LIMIT`・ページングを含むクエリで、参照先切り替えと新参照先更新が連続しても `Query` と `Watch(after_watermark)` の反復が 1 件も変化を取りこぼさず最新状態へ収束すること、ならびに Append-Only テーブルの `max_age` 削除・`PURGE SUBJECT`、Stream の時刻指定可視化・保持上限削除、および対象テーブルの `ALTER TABLE` / `DROP TABLE` で確実に発火することを確かめる。
+* 禁止構文（`CROSS TENANT`、`FROM <consumer|queue>`、`completed_events()`、`system.*`、`EXPLAIN`、`NOW()`、`uuidv7()`、`uuidv4()`）が `INVALID_REQUEST` で、不正または別パーティションの `watermark` が `INVALID_VALUE` で、`256 KiB` を超える読取範囲が `TX_TOO_LARGE`（`limit = "watch_read_record"`）で、`10,000` を超える待機が `SERVER_BUSY`（`limit = "watches_in_progress"`）で拒否されることを確かめる（gRPC と HTTP/JSON の両方）。
+* 権限のないクエリの `Watch` 拒否、待機中の `REVOKE`・トークン失効・不一致 `FENCE TENANT`・`KILL WATCH`（非 `admin` からの入口 `PERMISSION_DENIED`、終了時の `changed = true` と終了済み ID への `changed = false`、`DISK_FULL` 中の受け入れを含む）による即時終了、および待機中に `osmia_snapshot_oldest_age_seconds` が増えず上限 `10,000` 本の登録と受信停止クライアントの下でも OLTP コミット時間が上限の導き方の範囲に収まることを確かめる。
 
 ## 段階 6：ジョブとマイグレーション
 
@@ -1649,7 +1651,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 * 公式 SDK（[公式 SDK の契約](design/sdk.ja.md)）。型付き `TenantKey` と単一テナント `fence_token` 指定、静的トークン＋`sha256` および `fence_token` の生成ヘルパー、通常の対話型トランザクション `Transaction`（内部自動キー・任意のコールバック戻り値）と外部冪等キー付き `IdempotentTransaction`（利用者キー必須・`CommitTxResult` 返却）の型分離、`ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Control` API（サーバー保証の未実行一時エラーでの自動やり直しと、`ErrorInfo` のない通信切断 `UNAVAILABLE`・`UNKNOWN`・`DEADLINE_EXCEEDED` での `Control` / `ControlJob` 非自動やり直しを含む）、Consumer・Queue 共通の配信テナント固定トランザクション `msg.Transaction` / `msg.IdempotentTransaction`（`CommitTx.steps` / 末尾 `ExecuteTxRequest.steps` への `ACK ON <target> $receipt` `SqlStep` 自動添付と返却 `results` からの自動添付分除外、購読対象名からの `idempotency_fingerprint` 自動導出、および初回 `BeginTx` が `replayed = true` で短絡した配信の決着補完を含む）、3 値状態（未指定 / `NULL` / 値）の名前付きパラメータマップ（非 `Nullable` コレクションへの言語 `nil` スライス／マップの空値正規化と `Nullable` コレクションの区別を含む）と `unnest` 用 `Array(Struct(...))` 値構築ヘルパー、ページング API、ジョブ完了待機ヘルパー（`Tenant` 指定時はモード ①、省略時はモード ② の非ファンアウト `Query` で `system.jobs` を監視する `WaitJob`）、列名照合と未知の追加列読み飛ばしによる前方互換な型付き `Consume` 復号、Consumer 自動再接続を含む（`osmia query check` の正規 JSON IR を入力とする型付きコード生成器は [Milestone 40](#milestone-40静的クエリ検証と型付きコード生成) で作る）。高可用性構成での再接続・`min_catalog_version` 伝播は、[Milestone 41](#milestone-41raft-による複製) で確かめる。
 * [SDK の契約テスト](#sdk-の契約テスト)。
-* 公式 SDK の `Watch`。
+* 公式 SDK の単発無効化待機 `Watch` とデバウンス・自動再接続付きの連続ライブクエリ `WatchQuery`（[自動やり直しと冪等性](design/sdk.ja.md#自動やり直しと冪等性)、[トランザクション API](design/sdk.ja.md#トランザクション-api)）。
 
 **完了の条件**
 
@@ -1667,8 +1669,8 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* `osmia query check` とクエリマニフェスト（`queries.toml`）：サーバーにもデータディレクトリにも触れないファイル専用コマンドとして `schema.sql` と厳格な TOML マニフェスト（`DisallowUnknownFields`、`[[query]]`・`[[batch_tx]]`・`[[interactive_tx]]`・`[[catalog_tx]]`・`[[job]]`・`[[job_control]]`・`[[control]]`、`optional_groups`、`[schedule_policy]`）を読み込み、5 つの静的証明（1. 名前付きパラメータと `OPTIONAL` 3 値状態・結果列・名目型の入出力型解決、2. `OPTIONAL` 最小極・最大極の双極 OCC 競合爆発半径と残余 `OPTIONAL` 検査、3. `ORDER BY SWITCH` 全分岐のキー順ページング検査、4. Stream 全体購読 Consumer に対する未購読 `EMIT`・`Schedule` 検査（自己消費する Queue は対象外）、5. `CROSS TENANT` 構文と `GRANT SELECT ON TABLE system.<ビュー名>` を含む `ROLE`・`GRANT`・`TENANT` 最小権限検査）と上限・秘密非混入（EL-1）を検証し、決定論的な正規 JSON IR（`schema_version: 1`。スコープと名目型 `TENANT KEY` 情報、テーブル・Stream・Queue の制約とリンク一覧、Stream・Queue 列スキーマを含む）を出力する（[`osmia query check`](design/cli.ja.md#osmia-query-check)、この Milestone での [`defs/cli.txtpb`](../defs/cli.txtpb) への追加、および[互換性](design/operations.ja.md#互換性)の検査対象への追加を含む）。
-* 公式 Go SDK コード生成器（`sdk/go/cmd/osmiadb-codegen-go`）：`osmia query check --format json` が出力する正規 JSON IR のみを入力とし、`CREATE TYPE` 名目型ごとの区別された型、`TENANT KEY` 名目型との単一化（および `tenant = "none"` 操作での `tenant` 引数省略）、3 値状態（必須・省略可・`NULL` クリア可）と `optional_groups` 構造体、`ORDER BY SWITCH` の閉じたソート列挙型、`[[interactive_tx]]` の途中ステップ `steps` とコミット同乗 `commit_steps`（コミット時確定列の `RETURNING` 対応、通常版と外部冪等キー版の両ラッパー生成、`replayed = true` 時を含む型付きコミット結果復号、および `name` 非依存の正規化ステップ集合からの `idempotency_fingerprint` 自動設定）を備えたステップハンドル、区別された `JobID` 型を返す `[[job]]` ラッパー、`ControlJob` と `Control` を呼び出す `[[job_control]]`・`[[control]]` ラッパー、制約・リンク違反判定ヘルパー、列名照合・未知追加列読み飛ばしを備えた型付き Stream（Consumer）および Queue の `Consume` ラッパー、および `tag` 自動付与コードを生成する（[静的クエリ検証と型付きコード生成](design/sdk.ja.md#静的クエリ検証と型付きコード生成)）。
+* `osmia query check` とクエリマニフェスト（`queries.toml`）：サーバーにもデータディレクトリにも触れないファイル専用コマンドとして `schema.sql` と厳格な TOML マニフェスト（`DisallowUnknownFields`、`[[query]]`・`[[batch_tx]]`・`[[interactive_tx]]`・`[[catalog_tx]]`・`[[job]]`・`[[job_control]]`・`[[control]]`、`optional_groups`、`[schedule_policy]`）を読み込み、5 つの静的証明（1. 名前付きパラメータと `OPTIONAL` 3 値状態・結果列・名目型の入出力型解決、2. `OPTIONAL` 最小極・最大極の双極 OCC 競合爆発半径・`watchable = true` の `FULL_SCAN_IN_WATCH` と禁止対象検査・残余 `OPTIONAL` 検査、3. `ORDER BY SWITCH` 全分岐のキー順ページング検査、4. Stream 全体購読 Consumer に対する未購読 `EMIT`・`Schedule` 検査（自己消費する Queue は対象外）、5. `CROSS TENANT` 構文と `GRANT SELECT ON TABLE system.<ビュー名>` を含む `ROLE`・`GRANT`・`TENANT` 最小権限検査）と上限・秘密非混入（EL-1）を検証し、決定論的な正規 JSON IR（`schema_version: 1`。スコープと名目型 `TENANT KEY` 情報、テーブル・Stream・Queue の制約とリンク一覧、Stream・Queue 列スキーマを含む）を出力する（[`osmia query check`](design/cli.ja.md#osmia-query-check)、この Milestone での [`defs/cli.txtpb`](../defs/cli.txtpb) への追加、および[互換性](design/operations.ja.md#互換性)の検査対象への追加を含む）。
+* 公式 Go SDK コード生成器（`sdk/go/cmd/osmiadb-codegen-go`）：`osmia query check --format json` が出力する正規 JSON IR のみを入力とし、`CREATE TYPE` 名目型ごとの区別された型、`TENANT KEY` 名目型との単一化（および `tenant = "none"` 操作での `tenant` 引数省略）、3 値状態（必須・省略可・`NULL` クリア可）と `optional_groups` 構造体、`ORDER BY SWITCH` の閉じたソート列挙型、`[[interactive_tx]]` の途中ステップ `steps` とコミット同乗 `commit_steps`（コミット時確定列の `RETURNING` 対応、通常版と外部冪等キー版の両ラッパー生成、`replayed = true` 時を含む型付きコミット結果復号、および `name` 非依存の正規化ステップ集合からの `idempotency_fingerprint` 自動設定）を備えたステップハンドル、区別された `JobID` 型を返す `[[job]]` ラッパー、`ControlJob` と `Control` を呼び出す `[[job_control]]`・`[[control]]` ラッパー、制約・リンク違反判定ヘルパー、列名照合・未知追加列読み飛ばしを備えた型付き Stream（Consumer）および Queue の `Consume` ラッパー、`watchable = true` クエリの型付き `Watch` / `WatchQuery` ラッパー、および `tag` 自動付与コードを生成する（[静的クエリ検証と型付きコード生成](design/sdk.ja.md#静的クエリ検証と型付きコード生成)）。
 * 公式の AI Agent Skill と、アプリケーションの設計パターン集。AI Agent Skill の文・関数・システムビューの一覧は、定義ファイルから生成する。設計パターン集は、仕様の約束と分けた利用者向けの文書とする。どちらの SQL の例も、文書の検査で確かめる。中身は、この Milestone を計画するときに決める（[マイグレーション](design/migrations.ja.md)、[公式 SDK の契約](design/sdk.ja.md)）。
 
 **完了の条件**
@@ -1695,7 +1697,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 * 耐えられる障害（[耐えられる障害](design/high-availability.ja.md#耐えられる障害)）。
 * 起動と、ノードの間の通信（[起動と通信](design/high-availability.ja.md#起動と通信)）。
 * クライアントからの接続、API / Router 層による透過プロキシ、リーダーの交代（[クライアントからの接続](design/high-availability.ja.md#クライアントからの接続)、[リーダーが替わるとき](design/high-availability.ja.md#リーダーが替わるとき)）。
-* 読み取りの一貫性、フォロワー／Read-only Learner による `ReadIndex` 読み取り、単一 Global Shard から全ノードの `RefKV`（および `RefCommitHistory` `128 MiB`）への `SHARED` テーブル差分投影（値ファイル解決済み論理 `RefSnapshot` と `RefDelta` `128 MiB` リング、`RefReadIndex(min_catalog_version)`、Adjudicator ロック外の単調 `inflight_ref_ticket` バリア、対話型 `Transaction` の初回 `SHARED` 参照時遅延 `RefReadIndex`、24 時間全ノード状態照合での `ref_digest` LtHash 検証）、遅れたフォロワー／Learner 向けのチェックポイント済み Raft ログ保持上限（`4 GiB`、`InstallSnapshot` フォールバック、`osmia_wal_retained_bytes`、`osmia_raft_peer_lag_bytes`）、複数シャード横断 `Consume`（[読み取りの一貫性](design/high-availability.ja.md#読み取りの一貫性)、[`SHARED` テーブルの参照投影（`RefKV`）](design/architecture.ja.md#shared-テーブルの参照投影refkv)、[メンバー変更とリーダー移譲](design/high-availability.ja.md#メンバー変更とリーダー移譲)）。
+* 読み取りの一貫性、フォロワー／Read-only Learner による `ReadIndex` 読み取り、単一 Global Shard から全ノードの `RefKV`（および `RefCommitHistory` `128 MiB`）への `SHARED` テーブル差分投影（値ファイル解決済み論理 `RefSnapshot` と `RefDelta` `128 MiB` リング、`RefReadIndex(min_catalog_version)`、Adjudicator ロック外の単調 `inflight_ref_ticket` バリア、対話型 `Transaction` の初回 `SHARED` 参照時遅延 `RefReadIndex`、24 時間全ノード状態照合での `ref_digest` LtHash 検証）、遅れたフォロワー／Learner 向けのチェックポイント済み Raft ログ保持上限（`4 GiB`、`InstallSnapshot` フォールバック、`osmia_wal_retained_bytes`、`osmia_raft_peer_lag_bytes`）、フォロワー／Read-only Learner 上の `Watch`（リーダー疎通喪失時の `LEADER_UNAVAILABLE` 即時切断と `InstallSnapshot` / `RefSnapshot` 適用時の安全側 `WATCH_STATE_CHANGED` 完了を含む）、複数シャード横断 `Consume`（[読み取りの一貫性](design/high-availability.ja.md#読み取りの一貫性)、[`SHARED` テーブルの参照投影（`RefKV`）](design/architecture.ja.md#shared-テーブルの参照投影refkv)、[メンバー変更とリーダー移譲](design/high-availability.ja.md#メンバー変更とリーダー移譲)）。
 * シャードリーダーが行うバックアップ送信と、**LtHash**（Lattice Hash）を用いたシャードごとの状態の照合（KV Store・Stream Store・Columnar Store の並列物理スクラブと順不同集約、および検証ハーネスの再生の照合との統一）（[バックアップとアップグレード](design/high-availability.ja.md#バックアップとアップグレード)、[状態の照合](design/high-availability.ja.md#状態の照合)、[Raft の Journal](design/architecture.ja.md#raft-の-journal)）。
 * 公式 SDK の `min_catalog_version` 伝播（[接続・認証・機能レベル](design/sdk.ja.md#接続認証機能レベル)）。
 * クラスタとシャードの状態（[`system.cluster`](design/system-views.ja.md#systemcluster)、[`system.shards`](design/system-views.ja.md#systemshards)）。

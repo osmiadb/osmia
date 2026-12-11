@@ -50,12 +50,12 @@
 | [スキーマの変更](design/schema-changes.ja.md) | DDL とトランザクション、オンラインの変更、列の値の変換、削除 |
 | [ジョブ](design/jobs.ja.md) | ジョブの種類、登録、バックグラウンドの `UPDATE`、`DELETE`、`INSERT ... SELECT`、状態と操作 |
 | [マイグレーション](design/migrations.ja.md) | スキーマの宣言、マイグレーションのファイル、差分の規則、`osmia migrate`、`osmia schema inspect` |
-| [API](design/api.ja.md) | gRPC の設計方針とサービス定義、ページング、`tag`、型の Protobuf 表現、エラー |
-| [公式 SDK の契約](design/sdk.ja.md) | 接続と認証、自動やり直し、トランザクション API、Consumer ランタイム、型付きコード生成、テスト支援 |
+| [API](design/api.ja.md) | gRPC の設計方針とサービス定義、`Watch` とウォーターマーク、ページング、`tag`、型の Protobuf 表現、エラー |
+| [公式 SDK の契約](design/sdk.ja.md) | 接続と認証、自動やり直し、トランザクションと `Watch` の API、Consumer ランタイム、型付きコード生成、テスト支援 |
 | [認証と権限](design/security.ja.md) | トークンと JWT、権限、組み込みのロール、システムビューの閲覧範囲、監査 |
 | [運用](design/operations.ja.md) | 起動と設定、エンドポイント、監視指標、ログ、ディスク、バックアップ、消したデータが残る時間、アップグレード、テスト |
 | [CLI](design/cli.ja.md) | サブコマンド一覧、共通オプションと環境変数、`osmia sql`、`osmia ui`、`osmia export` と `osmia import`、`osmia clone`、`osmia ready`、`osmia fmt`・`osmia lint`・`osmia query check`・`osmia auth`、安全規則 |
-| [システムビュー](design/system-views.ja.md) | `system` 名前空間の読み取り専用ビュー、`KILL QUERY`、文の統計、テナントの統計、ノードの指標の履歴 |
+| [システムビュー](design/system-views.ja.md) | `system` 名前空間の読み取り専用ビュー、`KILL QUERY` と `KILL WATCH`、文の統計、テナントの統計、ノードの指標の履歴 |
 | [高可用性構成](design/high-availability.ja.md) | Tenant-Sharded Multi-Raft、シャードとテナント配置、耐えられる障害、クライアント接続、フォロワー読み取り、シャード移動と分割、復旧 |
 | [上限と名前の規則](design/limits.ja.md) | 大きさと時間の上限、エラーコード、設定値の範囲、型の上限、名前に使える文字 |
 | [エラーとログ](design/errors-and-logs.ja.md) | 伝える手段、失敗の分け方、プロセスを止める場合と復旧、エラーの規則、ログの行と `event` の一覧、監査、書かないもの |

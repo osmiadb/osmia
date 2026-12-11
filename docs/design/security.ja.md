@@ -198,7 +198,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 * 与えた権限（`system.<ビュー名>` への `SELECT` を含む）は [`system.grants`](system-views.ja.md#systemgrants) で、ロールの入れ子は [`system.roles`](system-views.ja.md#systemroles) で見られる。
 * **認証情報のスコープとロール権限の直交性：**
   * 認証済みの各接続は、① **パーティションのスコープ**（テナント非束縛：[静的トークン](#静的トークン)、`tenant_type IS NULL` の `TOKEN ISSUER`、および認証なし起動時の接続。または単一テナント `(T_0, id_0)` 束縛：`tenant_type` と `tenant_claim` を持つ `TOKEN ISSUER` の JWT）と、② **ロールの権限**（付与されたロールの継承閉包および組み込みロール）の独立した 2 軸を持つ。
-  * 実行できる操作は常に**スコープとロール権限の積集合**で決まる。スコープは外側の到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Consume`・`Control`・非テナントおよび横断のシステムビューには一切触れられない）だけを定め、その単一テナントスコープのデータ操作（`Query`・`ExecuteTx`・`Transaction`・`Extend`）の中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナントデータ文を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
+  * 実行できる操作は常に**スコープとロール権限の積集合**で決まる。スコープは外側の到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Consume`・`Control`・非テナントおよび横断のシステムビューには一切触れられない）だけを定め、その単一テナントスコープのデータ操作（`Query`・`Watch`・`ExecuteTx`・`Transaction`・`Extend`）の中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナントデータ文を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
 
 | 対象 | 権限 |
 | --- | --- |
@@ -213,7 +213,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してテーブル・Stream・Queue・システムビューに対するトランザクション、`Query`、`Extend`、ならびに単一テナントの `StartJob` および `ControlJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録し、`ControlJob` でそれを操作できる。`Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に対するデータ操作リクエストと `Extend` では `ANY TENANT` を要さず、それ以外のテナントや `ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Consume`・`Control` には `ANY TENANT` の有無にかかわらず到達できない） |
+| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してテーブル・Stream・Queue・システムビューに対するトランザクション、`Query`、`Watch`、`Extend`、ならびに単一テナントの `StartJob` および `ControlJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録し、`ControlJob` でそれを操作できる。`Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に対するデータ操作リクエストと `Extend` では `ANY TENANT` を要さず、それ以外のテナントや `ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Consume`・`Control` には `ANY TENANT` の有無にかかわらず到達できない） |
 | `CROSS TENANT SELECT` | テナントに縛られていない認証情報が、テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）を横断して読める |
 | `FENCE` | テナントに縛られていない認証情報が、対象テナントを指定したトランザクションでそのテナント型のテナントに対して `FENCE TENANT`（`REPLACE` を含む）および `UNFENCE TENANT`（`FORCE` を含む）を実行できる（同じテナント型の `ANY TENANT` は要らない） |
 | `PURGE` | テナントに縛られていない認証情報が、対象テナントを指定したトランザクションでそのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）を実行できる（同じテナント型の `ANY TENANT` は要らない） |
@@ -244,8 +244,9 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | --- | --- |
 | `REVOKE` | 次の文から効く（[冪等キー](transactions.ja.md#冪等キーidempotency_key)による記録済み応答の再送でも、元の操作が要した権限が失われていれば `PERMISSION_DENIED` で断る）。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
 | Consumer または Queue の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
-| `DROP TOKEN` / `ALTER TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続を、すぐに切る |
-| トークンの有効期限切れ（`expires_at` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
+| `Watch` が参照するオブジェクトの `SELECT`（およびテナント非束縛認証情報での対象テナント型の `ANY TENANT`）の `REVOKE` | 該当する認証情報で待機している `Watch` ストリームを `PERMISSION_DENIED` で切る |
+| `DROP TOKEN` / `ALTER TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続（待機中の `Watch` ストリームを含む）を、すぐに切る |
+| トークンの有効期限切れ（`expires_at` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`・`Watch`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
 
 * 文による変更（`REVOKE`、`DROP TOKEN` など）は、その文を含む `ExecuteCatalogTx` がコミットしたときに起きる。
 
@@ -268,7 +269,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | --- | --- | --- |
 | **1A. スキーマカタログ定義ビュー（12 ビュー）** | `schemas`、`migrations`、`types`、`tables`、`columns`、`indexes`、`links`、`constraints`、`streams`、`queues`、`consumers`、`schedules` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT SELECT ON TABLE system.<ビュー名>`、`read_all`、`monitor`、または `admin`）を持つこと |
 | **1B. 認証カタログ定義ビュー（4 ビュー）** | `roles`、`grants`、`tokens`、`token_issuers` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`。`read_all` には含めない）を持つこと |
-| **2. クラスタ・全体稼働ビュー（13 ビュー）** | `server`、`settings`、`cluster`、`shards`、`node_metrics`、`statement_stats`、`table_stats`、`stream_stats`、`queue_stats`、`consumer_stats`、`schedule_stats`、`token_issuer_stats`、`queries` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと |
+| **2. クラスタ・全体稼働ビュー（14 ビュー）** | `server`、`settings`、`cluster`、`shards`、`node_metrics`、`statement_stats`、`table_stats`、`stream_stats`、`queue_stats`、`consumer_stats`、`schedule_stats`、`token_issuer_stats`、`queries`、`watches` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと |
 | **3A. テナント別パーティションビュー（4 ビュー）** | `table_tenants`、`stream_tenants`、`queue_tenants`、`consumer_tenants` | **モード ①（`tenant = (T, id)` 指定・通常 `Query`）：** 入口のテナント検査（非束縛の `T` に対する `ANY TENANT`、または `(T, id)` に縛られた JWT）を通過し、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと。<br>**モード ③（`tenant` 省略・`CROSS TENANT` `Query`）：** テナント非束縛であり、かつ `monitor` または `admin` ロールを持つこと（モード ② は `INVALID_REQUEST`） |
 | **3B. テナント横断専用運用ビュー（3 ビュー）** | `tenant_fences`、`tenant_stats`、`outbox` | モード ③（`tenant` 省略・`CROSS TENANT` `Query`）のみ有効（モード ①・② は `INVALID_REQUEST`）。テナント非束縛であり、かつ `monitor` または `admin` ロールを持つこと |
 | **4. デュアルパーティション状態ビュー（2 ビュー）** | `auto_increments`、`jobs` | **モード ①（`tenant = (T, id)` 指定）：** 入口のテナント検査を通過し（ただし `jobs` はテナントに縛られた JWT からは常に `PERMISSION_DENIED`）、対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと（そのテナントの単一シャード行のみを返す）。<br>**モード ②（`tenant` 省略・通常 SQL）：** テナント非束縛であり、対象ビューの `SELECT` 権限を持つこと（非テナント領域の `tenant IS NULL` の行のみを返し、テーブル別の暗黙絞り込みや Tenant Shard 走査は行わない）。<br>**モード ③（`tenant` 省略・`CROSS TENANT` `Query`）：** テナント非束縛であり、`monitor` または `admin` ロールを持つこと（非テナント領域と全 Tenant Shard を合わせた全行を返す） |

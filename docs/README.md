@@ -50,12 +50,12 @@ The specification is what a user or an operator can depend on. It exists because
 | [Schema changes](design/schema-changes.ja.md) | DDL and transactions, online changes, converting column values, and drops |
 | [Jobs](design/jobs.ja.md) | Kinds of jobs, registration, background `UPDATE`, `DELETE`, and `INSERT ... SELECT`, states, and operations |
 | [Migrations](design/migrations.ja.md) | The schema declaration, migration files, rules for the difference, `osmia migrate`, and `osmia schema inspect` |
-| [API](design/api.ja.md) | The design of the gRPC API, the service definition, pagination, `tag`, Protobuf type representations, and errors |
-| [Official SDK contract](design/sdk.ja.md) | Connection and authentication, automatic retries, transaction APIs, the consumer runtime, typed code generation, and test helpers |
+| [API](design/api.ja.md) | The design of the gRPC API, the service definition, `Watch` and watermarks, pagination, `tag`, Protobuf type representations, and errors |
+| [Official SDK contract](design/sdk.ja.md) | Connection and authentication, automatic retries, transaction and `Watch` APIs, the consumer runtime, typed code generation, and test helpers |
 | [Authentication and authorization](design/security.ja.md) | Tokens and JWTs, privileges, built-in roles, system view visibility, and auditing |
 | [Operations](design/operations.ja.md) | Startup and configuration, endpoints, metrics, logging, disks, backups, how long deleted data stays, upgrades, and testing |
 | [CLI](design/cli.ja.md) | Subcommands, shared options and environment variables, `osmia sql`, `osmia ui`, `osmia export` and `osmia import`, `osmia clone`, `osmia ready`, `osmia fmt`, `osmia lint`, `osmia query check`, and `osmia auth`, and safety rules |
-| [System views](design/system-views.ja.md) | Read-only views in the `system` namespace, `KILL QUERY`, statement statistics, tenant statistics, and node metric history |
+| [System views](design/system-views.ja.md) | Read-only views in the `system` namespace, `KILL QUERY` and `KILL WATCH`, statement statistics, tenant statistics, and node metric history |
 | [High availability](design/high-availability.ja.md) | Tenant-Sharded Multi-Raft, shards and tenant placement, fault tolerance, client routing, follower reads, shard move and split, and recovery |
 | [Limits and naming rules](design/limits.ja.md) | Size and time limits, error codes, ranges of setting values, type limits, and the characters allowed in names |
 | [Errors and logs](design/errors-and-logs.ja.md) | Channels for each kind of information, kinds of failure, when the process stops and how to recover, rules for errors, log lines and the list of events, audit lines, and what errors and logs must not contain |

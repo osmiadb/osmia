@@ -40,8 +40,8 @@
   * 新しいリクエストを断った後、実行中のトランザクションを最大 25 秒待つ（一般的なコンテナ環境の停止猶予 30 秒に対して 5 秒の余裕を残す）。
   * トランザクションでない実行中のリクエストも、同じ上限まで待つ。上限を過ぎたら、残った接続を閉じて、終了コード `0` で終了する。
   * 上限を過ぎた時点で Journal の確定を待っているコミットには、接続を閉じる前に、`COMMIT_RESULT_UNKNOWN` を返す。Journal がエントリを受け取った後なので、確定したかどうかが分からないためである（[責務と、その境界](architecture.ja.md#責務とその境界)）。
-  * トランザクションを待った後、`Consume` ストリームを閉じて、ワーカーにつなぎ直させる。
-  * `Consume` ストリームを閉じた後、WAL を書き切り、ノードの指標の履歴を保存してから終了する（[指標の履歴の保存](system-views.ja.md#指標の履歴の保存)）。
+  * 新しいリクエストを断ると同時に、変更待機中の `Watch` ストリームを `LEADER_UNAVAILABLE` で閉じて別レプリカへつなぎ直させ、25 秒の待機猶予を消費しないようにする。実行中のトランザクションを待った後、`Consume` ストリームも閉じてワーカーにつなぎ直させる。
+  * ストリームを閉じた後、WAL を書き切り、ノードの指標の履歴を保存してから終了する（[指標の履歴の保存](system-views.ja.md#指標の履歴の保存)）。
   * 高可用性構成のリーダーは、可能ならフォロワーへリーダー権限を移譲してから終了する。
 * `SIGINT` は、`SIGTERM` と同じに扱う。端末の Ctrl-C でも、`SIGINT` を送るプロセスの管理の仕組みでも、同じ止まり方にするためである。
 * 止まる途中で、2 回目の `SIGTERM` か `SIGINT` を受けたら、待たずに、すぐにプロセスを終える。プロセスは、そのシグナルで終わり、終了コードを持たない。残ったリクエストの接続は切れる。WAL を書き切る処理と、チェックポイントは、行わない。それでもデータは失わない。コミットは、応答を返す前に永続化しているためである。
@@ -136,6 +136,7 @@
 * [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断中のテナント数は、`osmia_fenced_tenants`（シャードのリーダーが返すゲージ。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）で示す。
 * [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の送信 Outbox の状態は、Meta Shard リーダーが返す一時停止状態 `osmia_outbox_paused`（`0` または `1`）、各シャードのリーダーが返す `osmia_outbox_pending_events`、`osmia_outbox_pending_bytes`、`osmia_outbox_oldest_age_seconds`、`osmia_outbox_delivered_events_total`（いずれもラベルは `shard_id`）、および破棄件数 `osmia_outbox_discarded_events_total`（ラベルは `shard_id`：`'global'`・`'shard_1'` 等と `cause`：`target_dropped`、`schema_incompatible`、`tenant_purged`、`manual_drop`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 * インスタンス全体のバックグラウンド静止状態（[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)）は Meta Shard リーダーが返す `osmia_background_paused`（`0` または `1`）で、ジョブの状態別件数と保持記録容量（[状態と操作](jobs.ja.md#状態と操作)）は各 Raft グループリーダーが返す `osmia_jobs`（ラベルは `shard_id` と `state`）および `osmia_job_records_bytes`（ラベルは `shard_id`）で、遅れたレプリカ向けの Raft ログ保持量と遅れ（[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）は `osmia_wal_retained_bytes`（ラベルは `shard_id`）および `osmia_raft_peer_lag_bytes`（ラベルは `shard_id` と `peer_node_id`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
+* 各ノードで待機中の [`Watch`](api.ja.md#watch-とウォーターマーク) の数と読取範囲の記録の合計バイト数は各ノードが返す `osmia_watches_active` および `osmia_watch_read_record_bytes`（いずれもラベルは `shard_id`）で、無効化通知の送出件数は `osmia_watch_events_total`（ラベルは `shard_id` と発火要因 `outcome`：`"changed"`、`"catalog_changed"`、`"history_overflow"`、`"snapshot_restored"`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 
 ## ログ
 
@@ -146,7 +147,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、`CANCEL`、通常テーブルの行の `TTL` と Append-Only テーブルの `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、進行中の処理や自律書き込みを止める制御操作（`KILL QUERY`、`ControlJob` の `PAUSE JOB` と `KILL JOB`、`PAUSE { BACKGROUND | OUTBOX | SCHEDULE | CONSUMER | QUEUE }`）と容量確保・退避のためのクラスタ操作（`ALTER CLUSTER { ADD NODE | REMOVE NODE | TRANSFER LEADER | REMOVE LEARNER }`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step、および `ControlJob` の `RESUME JOB` は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、`CANCEL`、通常テーブルの行の `TTL` と Append-Only テーブルの `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、進行中の処理や自律書き込みを止める制御操作（`KILL QUERY`、`KILL WATCH`、`ControlJob` の `PAUSE JOB` と `KILL JOB`、`PAUSE { BACKGROUND | OUTBOX | SCHEDULE | CONSUMER | QUEUE }`）と容量確保・退避のためのクラスタ操作（`ALTER CLUSTER { ADD NODE | REMOVE NODE | TRANSFER LEADER | REMOVE LEARNER }`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step、および `ControlJob` の `RESUME JOB` は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。
@@ -218,7 +219,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
   * サーバー起動フラグ `--quiesce`（実装する Milestone で [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) に加える）を指定して起動した場合、または `osmia restore --quiesce` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
   * **`background_paused = TRUE` の間に止まる処理と動く処理：**
     * **止まる自律遷移（`OP-4`）：** Consumer および Queue への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（通常テーブルの行・列の `TTL`、Append-Only テーブルの `max_age` 削除、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
-    * **通常どおり動く処理：** クライアントが明示的に送る `Query`、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Extend`、`Control`、Raft レプリケーション、WAL のチェックポイント、および物理ストレージのコンパクション。そのため、静止させた複製 DB の上で状態を SQL で調査したり、マイグレーションや修復 DML をそのまま検証したりできる。
+    * **通常どおり動く処理：** クライアントが明示的に送る `Query`、`Watch`（静止中は自律遷移が確定しないためそれらの変化は起きず、明示的な書き込みコミットにのみ発火する）、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Extend`、`Control`、Raft レプリケーション、WAL のチェックポイント、および物理ストレージのコンパクション。そのため、静止させた複製 DB の上で状態を SQL で調査したり、マイグレーションや修復 DML をそのまま検証したりできる。
 * **物理インスタンス複製（`osmia clone`）：**
   * `osmia clone --from <接続先アドレスまたは停止中データディレクトリ> --data-dir <新しいディレクトリ>` は、バックアップストレージ（`--backup-url`）を経由せずに、稼働中のサーバー（`admin` ロールが必要）または停止中のローカルデータディレクトリから、新しい独立インスタンスのデータディレクトリを直接作成する（[CLI](cli.ja.md#osmia-clone)）。
   * 稼働中サーバーからのオンライン複製では、各シャードのチェックポイントと追従 WAL を転送し、すべてのシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む整合した Meta Shard 位置まで揃えて再生する（元のサーバーの読み書きは止めない）。

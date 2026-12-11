@@ -226,6 +226,15 @@ KV Store のキーの種類の一覧は [`defs/keys.txtpb`](../../defs/keys.txtp
 4. **対話型 `Transaction` の遅延 `RefReadIndex`（障害隔離）：** カタログに `SHARED` テーブルが存在するだけで全テナントの `BeginTx` が毎回 Global Shard と通信すると、Global Shard の一時的なクォーラム喪失で純テナントの対話型トランザクションまで停止する。そのため Tenant Shard の `BeginTx` はローカルの `(d_snap, local_ref_floor)` 記録のみで即座に開始し、実際に `SHARED` テーブルに触れた最初のステップでだけ `RefReadIndex` を行う（ステップ 2 以降で初めて `SHARED` テーブルに触れ、かつ `BeginTx` 後に `SHARED` テーブルが更新されていた場合は `TX_CONFLICT` で安全に再試行させる）。
 5. **24 時間全ノード状態一致検証への `ref_digest` 追加（`OP-3`）：** Global Shard のレプリカを持たないノードも `RefKV` の無破損・完全一致を検証できるよう、Global Shard の定期状態照合（[状態の照合](high-availability.ja.md#状態の照合)）ではシャード全体の LtHash に加えて `SHARED` テーブルキー範囲のみの LtHash（`ref_digest`）も確定記録し、全ノードが自ノードの `RefKV` の同一 `last_ref_lsn` 視点と照合する。
 
+### `Watch` の状態適用駆動検知と `ApplyHistory`
+
+[`Watch`](api.ja.md#watch-とウォーターマーク) の無効化検知は、リーダー専用の Adjudicator ではなく、各ノード（リーダー・フォロワー・Read-only Learner）の `node` 層における確定エントリ適用完了経路で行い、次の規範規則を守る。
+
+1. **Adjudicator 非干渉と公開後通知（`WT-1`）：** Adjudicator は `Watch` の状態を持たず、コミット直列区間の中で `Watch` の照合を行わない。無効化の判定と `WATCH_STATE_CHANGED` の送出は、必ず Journal で確定したエントリをそのノードの State Machine（`SHARED` テーブルの変更ではローカル `RefKV`）が適用して読み取り視点（`Views` / `RefKV`）に公開した**後**に行い、未確定エントリでの誤発火と通知直後の再読取での古い状態の観測を構造的に防ぐ。
+2. **確定エントリからの決定論的な書き込み範囲復元（`WT-2`）：** 各レプリカは、フォロワーや Learner にも届く `logentry.Entry` の全 mutation（KV の `TablePut` / `TableDelete` / `TableDeleteRange`、Append-Only テーブルの `ColumnarAppend`・`ColumnarDelete`・`ExpireColumnarParts`・`ColumnarAlterTable`、およびカタログの `descriptor` 更新を含む）から書き込みキー範囲と変更オブジェクト ID を決定論的に導出して `128 MiB` のシャード別 `ApplyHistory` と待機中 `Watch` の区間索引に照合する（Adjudicator の conflict history も同じ導出規則と整合させ、Append-Only テーブルの `ExpireColumnarParts` による保持期限削除も合成 `table_row` 範囲として記録する）。
+3. **スナップショット即時解放とノンブロッキング起床（`SE-5`）：** `Watch` は初回評価で読取範囲と参照オブジェクト ID 集合を記録した直後にストレージのスナップショット（`View`）を閉じ、待機中は古い版のファイルを一切保持しない。エントリ適用完了時の起床は該当 `Watch` を登録解除して容量 1 の通知路へ非閉塞で書き込むだけとし、遅いクライアントが State Machine の適用や `RefKV` の投影を止めないようにする。
+4. **スナップショット追いつき時の安全側完了（`WT-3`）：** 遅れたレプリカが `InstallSnapshot`（`Restore`）または `RefSnapshot` を適用して中間の個別エントリを飛び越した場合は、`ApplyHistory`（または `RefCommitHistory`）の下限位置をそのスナップショット位置へ引き上げ、該当シャード（または `SHARED` テーブル）を監視していた待機中 `Watch` にその位置の `WATCH_STATE_CHANGED` を送出して取りこぼしを防ぐ。
+
 ## ルーティング・公平スケジューラ・領域回収（GC）
 
 位置づけ：参考
@@ -312,7 +321,7 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | TN-1 | テナントを指定したトランザクションは、他のテナント（異なるテナント型または異なるテナント ID）の行とイベントを読まず、直接書かない（他パーティションへの連携は `EMIT ASYNC INTO` の Outbox 配送に限る） | [トランザクションとテナント](tenants.ja.md#トランザクションとテナント) |
 | TN-2 | `PURGE TENANT` をコミットした後、そのテナントの、それまでの行とイベント（未配送の送信 Outbox を含む）は、読み取りにも配信にも現れない。`FORCE` を付けない `PURGE TENANT` は、未処理イベント・DLQ・未可視イベント・未配送の送信 Outbox が残っている間は成功しない | [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge) |
 | TN-3 | 文が成功したとき、その対象と結果は、リクエストと DB の状態だけで決まる。認証情報と権限は、成功するかどうかだけを変える | [トランザクションとテナント](tenants.ja.md#トランザクションとテナント)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲) |
-| TN-4 | `FENCE TENANT` が確定してから `UNFENCE TENANT` が確定するまでの間、有効な `fence_token` を持たないそのテナントへの読み書き（先頭が `FENCE TENANT REPLACE` または `UNFENCE TENANT FORCE` のトランザクションを除く）・単一テナントジョブの登録（`StartJob`）と再開（`ControlJob` の `RESUME JOB`）・決着・リース延長（`Extend`）は成功せず、そのテナントのイベントの配信およびそのテナントを発行元または宛先とする Outbox 配送は行われない | [`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) |
+| TN-4 | `FENCE TENANT` が確定してから `UNFENCE TENANT` が確定するまでの間、有効な `fence_token` を持たないそのテナントへの読み書き（先頭が `FENCE TENANT REPLACE` または `UNFENCE TENANT FORCE` のトランザクションを除く）・`Watch`（待機中だった不一致ストリームの即時切断を含む）・単一テナントジョブの登録（`StartJob`）と再開（`ControlJob` の `RESUME JOB`）・決着・リース延長（`Extend`）は成功せず、そのテナントのイベントの配信およびそのテナントを発行元または宛先とする Outbox 配送は行われない | [`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) |
 | OP-1 | オンラインのスキーマ変更の間も、この表の不変条件が成り立つ。失敗または強制終了した DDL のジョブの後は、変更前のスキーマの状態になる | [スキーマの変更](schema-changes.ja.md)、[ジョブ](jobs.ja.md) |
 | OP-2 | ある時点への復元の結果は、各データシャードについてその時点までにコミットしたトランザクションをコミット順に実行した状態と一致し、Meta Shard は全データシャードが参照するカタログ版および `ShardMap` と整合している。Consumer と Queue の消費状態、最後に数えた予定の時刻、採番のカウンタ、冪等キー、テナント遮断状態、その時点までに保存した文の統計とテナントの統計を含む | [バックアップと復元](operations.ja.md#バックアップと復元) |
 | OP-3 | 高可用性構成のすべてのノードは、同じ位置まで適用したとき、同じ状態になる | [高可用性構成](high-availability.ja.md) |
@@ -345,8 +354,13 @@ Table・Row ID カウンタと対応表・単一列ビットマップ索引・St
 | CL-2 | Columnar Store のフラッシュ・多日階層併合・転置ビットマップ索引構築・書き直しステップの前後で、同じ `LSN` のスナップショットが返す行と集計（`approx_count_distinct`・`approx_percentile` を含む）の結果は一致する | [列指向ストレージ](columnar-storage.ja.md) |
 | CL-3 | 同じ呼び出し列と時刻から生成される `.cpart` ファイル名（SHA-256）は、シャード内の全レプリカで完全一致する | [列指向ストレージ](columnar-storage.ja.md) |
 | CL-4 | `PURGE TENANT`、`PURGE SUBJECT`、`TRUNCATE`、`DROP`、Append-Only テーブルの `max_age`（多日併合 `.cpart` の先頭日期限切れを含む）で消したデータは、上限時間後にどの `.cpart` にも KV Store（Subject Tombstone を含む）にもバイト列が残らない | [列指向ストレージ](columnar-storage.ja.md)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間) |
+| WT-1 | `Watch` が `WATCH_STATE_CHANGED`（`watermark = W`）を返した後に始めた同じパーティションの `Query`（任意のレプリカでの実行を含む）およびトランザクションは、必ず `W` 以上のコミット状態を読む | [状態変化の通知と再読取の一貫性](../guarantees.ja.md#状態変化の通知と再読取の一貫性)、[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク) |
+| WT-2 | `Watch` が受け付ける単一パーティションの `SELECT`（多段 `LINK`・`SHARED` テーブル参照・サブクエリ・`LIMIT`・ページング・Append-Only テーブル・`FROM <stream>`・`scheduled_events()`・`dead_letters()` を含む）について、基準の `watermark`（$W_0$）以降にその結果を変えた確定変更（データ書き込み、論理期限切れ・可視化、参照オブジェクトの定義変更）が存在するとき、`Watch(after_watermark = W_0)`（または $W_0$ から待機していた `Watch`）は必ず `WATCH_STATE_CHANGED` を返し、変更を取りこぼさない | [`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク) |
+| WT-3 | `Query` と `Watch` の間へのコミット注入、リーダー交代、レプリカ分断、履歴上限（`128 MiB`）の超過、`InstallSnapshot`・`RefSnapshot` の適用、およびシャードの移動・分割を挟んでも、`watermark` で引き継ぐ `Query` と `Watch` の反復が最終的なコミット状態と食い違ったまま静止することはない | [`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)、[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性) |
+| WT-4 | 待機中の `Watch` は、必要な読み取り権限（または `ANY TENANT`）の `REVOKE` で `PERMISSION_DENIED`、トークン・発行元の削除・変更または有効期限切れで `UNAUTHENTICATED`、不一致の `FENCE TENANT` 適用で `TENANT_FENCED`、`KILL WATCH` で `QUERY_KILLED` によりただちに終了し、それ以後に `WATCH_STATE_CHANGED` を返さない | [`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)、[`system.watches` と `KILL WATCH`](system-views.ja.md#systemwatches-と-kill-watch) |
+| WT-5 | 待機中の `Watch` を上限（`10,000`）まで登録しクライアントが受信を止めていても、ストレージのスナップショットを保持し続けず、State Machine の適用・`RefKV` の投影・OLTP トランザクションの実行枠（`1,000`）を塞がない | [大きさと時間の上限](limits.ja.md#大きさと時間の上限)、[`Watch` の状態適用駆動検知と `ApplyHistory`](#watch-の状態適用駆動検知と-applyhistory) |
 
-検証ハーネスは、障害を注入しながら、並行の更新・対話型トランザクション・一括トランザクション・冪等キーの再送・テナント隔離と `PURGE TENANT`・Append-Only テーブルへの追記と集計・`EMIT`・公平消費・`SEEK`・`REDRIVE`・Schedule の自動発火と一時停止・Consumer・Queue の一時停止・オンラインのスキーマ変更・DML のジョブと通常テーブルの TTL・シャードの移動と分割を回し、この表の不変条件が 1 件も破られないことを確かめ続ける。注入する障害、照合の方法、合格の基準、作る時期は、[ロードマップ](../roadmap.ja.md#検証ハーネス)にある。新しく機能を追加するときは、その機能の不変条件をこの表に足し、検証ハーネスに加える。
+検証ハーネスは、障害を注入しながら、並行の更新・対話型トランザクション・一括トランザクション・冪等キーの再送・テナント隔離と `PURGE TENANT`・Append-Only テーブルへの追記と集計・`EMIT`・公平消費・`SEEK`・`REDRIVE`・Schedule の自動発火と一時停止・Consumer・Queue の一時停止・`Watch` による無効化待機と再読取・オンラインのスキーマ変更・DML のジョブと通常テーブルの TTL・シャードの移動と分割を回し、この表の不変条件が 1 件も破られないことを確かめ続ける。注入する障害、照合の方法、合格の基準、作る時期は、[ロードマップ](../roadmap.ja.md#検証ハーネス)にある。新しく機能を追加するときは、その機能の不変条件をこの表に足し、検証ハーネスに加える。
 
 ## 技術選定
 

@@ -842,3 +842,72 @@ func TestPassLetsTheStalledGoroutinesGoOnAndKeepsTheFaultOn(t *testing.T) {
 		}
 	})
 }
+
+// Each clock request that moves the clock of the operating system calls the
+// functions of OnOSClockMove after the move, until they are removed. A
+// request that fails moves nothing, and calls none.
+func TestAMoveOfTheClockCallsTheFunctionsOfOnOSClockMove(t *testing.T) {
+	keepState(t)
+	useNames(t, map[string]testports.Port{osClockName: testports.PortClockFault})
+	var seen []time.Time
+	remove := OnOSClockMove(func() { seen = append(seen, OSClock(time.Time{})) })
+	set := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, req := range []string{
+		`{"op":"clock","name":"os_clock","set":"2100-01-01T00:00:00Z"}`,
+		`{"op":"clock","name":"os_clock","advance":"-1s"}`,
+		`{"op":"clock","name":"os_clock","advance":"1h"}`,
+	} {
+		handle([]byte(req), func() { t.Errorf("%s resumed the process", req) })
+	}
+	if want := []time.Time{set, set.Add(time.Hour)}; !slices.Equal(seen, want) {
+		t.Fatalf("the function saw the clock at %v, want %v: once after each move, at the time after it", seen, want)
+	}
+	remove()
+	handle([]byte(`{"op":"clock","name":"os_clock","advance":"1h"}`), func() { t.Error("the clock request resumed the process") })
+	if len(seen) != 2 {
+		t.Errorf("a removed function was called at a move, and saw the clock at %v", seen[2:])
+	}
+}
+
+// Hold counts a waiter that does not wait as a stall, while the fault of its
+// point is on, and calls its function wake when a stall would go on: at the
+// answer to a pass request, which leaves the fault on, and when the fault
+// goes off. With the fault off, it counts nothing.
+func TestHoldCountsAStallAndWakesItWhenItGoesOn(t *testing.T) {
+	keepState(t)
+	useNames(t, map[string]testports.Port{"turn": testports.PortClockFault})
+	mu.Lock()
+	before := released
+	mu.Unlock()
+	setReleased(false)
+	t.Cleanup(func() { setReleased(before) })
+	woken := 0
+	wake := func() { woken++ }
+	if Hold(Clock, "turn", wake) {
+		t.Fatal("Hold = true with the fault off")
+	}
+	SetFault(Clock, "turn", true)
+	if !Hold(Clock, "turn", wake) {
+		t.Fatal("Hold = false with the fault on")
+	}
+	if n := Stalled(Clock, "turn"); n != 1 || woken != 0 {
+		t.Fatalf("after Hold, Stalled = %d and wake ran %d times, want 1 stall and no wake", n, woken)
+	}
+	if resp := handle([]byte(`{"op":"pass","kind":"clock","name":"turn"}`), func() {}); resp.Count == nil || *resp.Count != 1 {
+		t.Fatalf("the pass request got %+v, want the count 1", resp)
+	}
+	if woken != 0 {
+		t.Fatal("the hold went on before the answer to the pass request")
+	}
+	answered()
+	if n := Stalled(Clock, "turn"); n != 0 || woken != 1 {
+		t.Fatalf("after the answer to the pass request, Stalled = %d and wake ran %d times, want no stall and one wake", n, woken)
+	}
+	if !Hold(Clock, "turn", wake) {
+		t.Fatal("Hold = false after the pass request, which leaves the fault on")
+	}
+	SetFault(Clock, "turn", false)
+	if n := Stalled(Clock, "turn"); n != 0 || woken != 2 {
+		t.Fatalf("after the fault went off, Stalled = %d and wake ran %d times, want no stall and two wakes", n, woken)
+	}
+}

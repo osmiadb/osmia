@@ -18,54 +18,66 @@
 // # Checkpoints
 //
 // When pending CommitLog bytes reach Options.CheckpointAmount, or when
-// checkpointTime elapses after the first uncheckpointed entry, the node
-// checkpoints every shard whose AppliedLSN() advanced past its saved LSN and
-// reports each shard's checkpointed LSN to its ShardLog so CommitLog reclaims
-// old segments and resets pending WAL bytes to 0.
+// checkpointTime elapses on the clock of the node after the first
+// uncheckpointed entry, the node checkpoints every shard whose AppliedLSN()
+// advanced past its saved LSN and reports each shard's checkpointed LSN to
+// its ShardLog so CommitLog reclaims old segments and resets pending WAL
+// bytes to 0.
+//
+// # Background work
+//
+// The background work of the node runs as tasks of the executor of
+// Options.Executor, as tasks.go says.
 //
 // # Streams over time
 //
 // Each Data Shard leader runs the transitions of each Stream over time with
-// requests to its Adjudicator. A StreamPromote makes the scheduled events
-// whose visible_at came visible, and a StreamExpire deletes the visible
-// events of a Stream with a max_age that have been visible for max_age or
-// longer. Each entry of either changes at most
-// commitrequest.MaxPromotedEvents or commitrequest.MaxExpiredEvents events,
-// and the leader sends requests until one changes no event and writes no
-// entry. So a pass over the shards writes nothing when no event became
-// visible or expired. The Adjudicator also makes the due events of a Stream
-// visible before it decides any request that references the Stream, with
-// the same StreamPromote, so the pass only finds the events that no request
-// needed.
+// requests to its Adjudicator, in a pass over the Data Shards. A
+// StreamPromote makes the scheduled events whose visible_at came visible,
+// and a StreamExpire deletes the visible events of a Stream with a max_age
+// that have been visible for max_age or longer. Each entry of either changes
+// at most commitrequest.MaxPromotedEvents or commitrequest.MaxExpiredEvents
+// events, and the pass sends requests until one changes no event and writes
+// no entry, one request in each step. So a pass over the shards writes
+// nothing when no event became visible or expired. The Adjudicator also
+// makes the due events of a Stream visible before it decides any request
+// that references the Stream, with the same StreamPromote, so the pass only
+// finds the events that no request needed. When the pass leaves a shard, it
+// sets the time of the next transition of the shard: the time at which its
+// next scheduled event becomes visible, its next event expires, or its
+// Consumers change.
 //
-// The same pass retires the positions of the Stream layer that TRUNCATE
-// STREAM and PURGE TENANT left: those delete only the keys of the events,
-// because the positions of one tenant are scattered. The first key of the
-// index of the lowest positions of the live events of the tenants of a
-// Stream is the lowest position of a live event, visible or scheduled. A
-// scheduled event can be at a lower position than every visible event,
-// because it becomes visible after the events emitted after it. Every
-// position below the lowest live one is dead, and the pass deletes the ones
-// that are not deleted yet with a StreamDelete, at most maxRetiredRanges
-// ranges in one entry. Then the deleted positions below the lowest live
-// event are one run, and the segments wholly below it retire.
+// A pass of its own, the retirement, retires the positions of the Stream
+// layer that TRUNCATE STREAM and PURGE TENANT left: those delete only the
+// keys of the events, because the positions of one tenant are scattered.
+// The first key of the index of the lowest positions of the live events of
+// the tenants of a Stream is the lowest position of a live event, visible
+// or scheduled. A scheduled event can be at a lower position than every
+// visible event, because it becomes visible after the events emitted after
+// it. Every position below the lowest live one is dead, and the retirement
+// deletes the ones that are not deleted yet with a StreamDelete, at most
+// maxRetiredRanges ranges in one entry. Then the deleted positions below the
+// lowest live event are one run, and the segments wholly below it retire.
+// The retirement changes no answer, so it runs also while the autonomous
+// work is paused.
 //
-// The pass runs on a timer every transitionInterval, at once when
-// AdvanceTransitions asks for it, and when a snapshot of a Data Shard is
-// taken after the time of the next transition of the shard: the time at
-// which its next scheduled event becomes visible or its next event expires.
-// The last wakes the pass and does not wait for it: a snapshot can be taken
-// while a run alone holds the Adjudicator, which the pass needs.
+// The pass of the transitions runs at the earliest time of the next
+// transition of the shards, at most transitionInterval after the end of the
+// last pass, on the clock of the node, at once when AdvanceTransitions asks
+// for it, and when a snapshot of a Data Shard is taken after the time of
+// the next transition of the shard. The last wakes the pass and does not
+// wait for it: a snapshot can be taken while a run alone holds the
+// Adjudicator, which the pass needs.
 //
-// A write that leaves work for the pass that no time drives wakes it too,
-// so that the work does not wait for the timer: a SEEK, a TRUNCATE STREAM,
-// or a PURGE TENANT that the Query Processor of a Data Shard commits, and a
-// change of the catalog that a Data Shard applies, which can add a Consumer
-// or change where it starts. A commit wakes the pass once the Journal
-// committed its entry, which the shard can apply later, so the pass on each
-// shard first waits until the shard applied every committed entry. The
-// timer serves the times: the next transition of each shard, and the
-// deadlines of the deliveries.
+// A write that leaves work for a pass that no time drives wakes it too: a
+// SEEK that the Query Processor of a Data Shard commits, and a change of the
+// catalog that a Data Shard applies, which can add a Consumer or change
+// where it starts, wake the pass of the transitions, and a TRUNCATE STREAM
+// or a PURGE TENANT wakes the retirement. The retirement runs only on such
+// wakes, at the start of the leader, and transitionInterval after an entry
+// of it that did not commit. A commit wakes a pass once the Journal
+// committed its entry, which the shard can apply later, so each step of a
+// pass first waits until its shard applied every committed entry.
 //
 // The drop of a Stream on Meta reaches each Data Shard through the
 // CatalogSyncer, which adds the deletion of the keys of the events and of
@@ -80,13 +92,13 @@
 // TYPE with catalog.MatchTopic. A worker attaches to a Consumer with
 // Subscribe and asks for events with credits, and the node asks the shards
 // that can have events to deliver for deliveries, in turn, and gives the
-// events to the workers with credits. The same pass runs the backfill of
-// the Consumers, the expiry of their deliveries, and the limits of their
-// DLQs, and sleeps until the next deadline of a delivery, at most
-// transitionInterval. Each request of a Consumer first catches the catalog
-// of its shard up with Meta, so that it takes the last settings of the
-// Consumer. A SIGTERM ends the workers through the server, and Close stops
-// the dispatchers before the shards.
+// events to the workers with credits. The pass of the transitions runs the
+// backfill of the Consumers, the expiry of their deliveries, and the limits
+// of their DLQs, and runs again at the next deadline of a delivery, at most
+// transitionInterval later. Each request of a Consumer first catches the
+// catalog of its shard up with Meta, so that it takes the last settings of
+// the Consumer. A SIGTERM ends the workers through the server, and Close
+// closes the dispatchers before the shards.
 package node
 
 import (
@@ -210,15 +222,15 @@ func (sh *shardUnit) catalogVersion() logentry.LSN {
 
 // Node is a multi-shard node. Open returns it.
 type Node struct {
-	commitLog  *commitlog.CommitLog
-	pool       *kv.Pool
-	catalogs   *catalog.Versions
-	holding    atomic.Bool
-	shards     []*shardUnit
-	byID       map[string]*shardUnit
-	meta       *shardUnit
-	global     *shardUnit
-	dataShards []*shardUnit // shard_0 and shard_1..shard_8
+	commitLog     *commitlog.CommitLog
+	pool          *kv.Pool
+	catalogs      *catalog.Versions
+	holding       atomic.Bool
+	shards        []*shardUnit
+	byID          map[string]*shardUnit
+	meta          *shardUnit
+	global        *shardUnit
+	dataShards    []*shardUnit // shard_0 and shard_1..shard_8
 	router        *nodeRouter
 	syncer        *CatalogSyncer
 	metaAdj       *metaAdjudicator
@@ -227,46 +239,35 @@ type Node struct {
 	// consumers holds the workers of the Consumers.
 	consumers *consumerEngine
 
-	durable     bool
-	amount      int64
-	stopRun     context.CancelFunc
-	failed      chan error
-	stopOnce    sync.Once
-	stopCh      chan struct{}
-	stopErrMu   sync.Mutex
-	stopErr     error
-	leader      *queryprocessor.Processor
-	stopRemoval context.CancelFunc
-	removed     chan struct{}
-	o           Options
+	durable   bool
+	amount    int64
+	failed    chan error
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	stopErrMu sync.Mutex
+	stopErr   error
+	leader    *queryprocessor.Processor
+	o         Options
 	// ownExecutor is the executor that Open made, or nil when the options
 	// gave one.
 	ownExecutor *background.Executor
 
+	// The tasks of the node, as tasks.go says: checkpointTask makes the
+	// checkpoint by time, columnar runs the steps of the Columnar Stores,
+	// removal removes the expired records of the idempotency keys, expiry
+	// runs the TTL expiry, and transitions and retirement run the passes of
+	// the Streams. Lead registers removal and the passes.
+	checkpointTask                  *background.Task
+	columnar                        columnarSteps
+	removal                         *background.Task
+	expiry, transitions, retirement shardPass
+
 	// streamDefs keeps the Streams of the catalog for the passes of the
-	// transitions, which transitionMu makes run one at a time.
-	streamDefs      streamCatalog
-	transitionMu    sync.Mutex
-	transitionWake  chan struct{}
-	stopTransitions context.CancelFunc
-	transitioned    chan struct{}
+	// transitions and of the retirement.
+	streamDefs streamCatalog
 
-	dueSet chan struct{}
-	timed  chan struct{}
-
-	// runCtx ends when Close starts to stop the shards. colPool is the
-	// Pool of the Columnar Stores of the shards, colWake wakes the loop of
-	// the background steps of the Columnar Stores, and colDone is closed
-	// when that loop returns. stopExpiry stops the loop of the TTL expiry,
-	// expiryDone is closed when it returns, and expiryMu makes the rounds of
-	// the TTL expiry run one at a time.
-	runCtx     context.Context
-	colPool    *columnar.Pool
-	colWake    chan struct{}
-	colDone    chan struct{}
-	stopExpiry context.CancelFunc
-	expiryDone chan struct{}
-	expiryMu   sync.Mutex
+	// colPool is the Pool of the Columnar Stores of the shards.
+	colPool *columnar.Pool
 
 	checkpointMu sync.Mutex
 	dueMu        sync.Mutex
@@ -303,7 +304,15 @@ func open(o Options) (*Node, error) {
 	}
 	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget})
 	colPool := columnar.NewPool(columnar.PoolOptions{MemoryBudget: o.MemoryBudget, Clock: o.Clock})
-	colWake := make(chan struct{}, 1)
+	// The Columnar Stores can change their parts while they open, before
+	// the task of their steps registers: startNode wakes the task when a
+	// shard has a step then.
+	var colTask atomic.Pointer[background.Task]
+	colChanged := func() {
+		if t := colTask.Load(); t != nil {
+			t.Wake()
+		}
+	}
 	stop := func(err error) { _ = o.Stop(context.Background(), err) }
 	opts := statemachine.Options{
 		Tables: kv.Options{
@@ -314,7 +323,7 @@ func open(o Options) (*Node, error) {
 			Executor:     o.Executor,
 		},
 		Streams:  stream.Options{OnBroken: stop},
-		Columnar: columnar.Options{Pool: colPool, OnBroken: stop, OnChange: func() { signal(colWake) }},
+		Columnar: columnar.Options{Pool: colPool, OnBroken: stop, OnChange: colChanged},
 	}
 
 	ids := AllShardIDs()
@@ -432,7 +441,7 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(firstErr)
 	}
 
-	n := startNode(cl, pool, shards, !o.InMemory, o, colPool, colWake)
+	n := startNode(cl, pool, shards, !o.InMemory, o, colPool, &colTask)
 	return n, nil
 }
 
@@ -450,8 +459,11 @@ func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) erro
 	return diskerr.Corrupted(fmt.Errorf("the state of shard %q holds the entries up to LSN %d, and its WAL ends at LSN %d", id, state, committed))
 }
 
-func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options, colPool *columnar.Pool, colWake chan struct{}) *Node {
-	ctx, stopRun := context.WithCancel(context.Background())
+// startNode starts the node on the opened parts. It registers the tasks of
+// the node that need no leader, and starts the runs of the Journals. The
+// Columnar Stores wake the task that colTask names, which startNode stores
+// there.
+func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options, colPool *columnar.Pool, colTask *atomic.Pointer[background.Task]) *Node {
 	byID := make(map[string]*shardUnit, len(shards))
 	for _, sh := range shards {
 		byID[sh.id] = sh
@@ -473,20 +485,15 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		global:        byID[shardmap.GlobalID],
 		shard0History: adjudicator.NewCommitHistory(byID[shardmap.GlobalID].machine.AppliedLSN()),
 		dataShards:    dataShards,
-		durable:    durable,
-		amount:     o.CheckpointAmount,
-		stopRun:    stopRun,
-		failed:     failed,
-		stopCh:     make(chan struct{}),
-		o:          o,
-		dueSet:     make(chan struct{}, 1),
-		timed:      make(chan struct{}),
-		runCtx:     ctx,
-		colPool:    colPool,
-		colWake:    colWake,
-		colDone:    make(chan struct{}),
-
-		transitionWake: make(chan struct{}, 1),
+		durable:       durable,
+		amount:        o.CheckpointAmount,
+		failed:        failed,
+		stopCh:        make(chan struct{}),
+		o:             o,
+		colPool:       colPool,
+		expiry:        shardPass{name: "ttl expiry"},
+		transitions:   shardPass{name: "stream transitions"},
+		retirement:    shardPass{name: "position retirement"},
 	}
 	for _, sh := range shards {
 		sh.node = n
@@ -502,11 +509,11 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		o.Metrics.ObserveShards(n.shardMetrics)
 		o.Metrics.ObserveColumnar(n.columnarMetrics)
 	}
+	n.checkpointTask = o.Executor.Register("checkpoint by time", background.Maintenance, n.checkpointStep, n.stopOnFailure)
+	n.startColumnarSteps(colTask)
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)
 	}
-	go n.keepTime(ctx)
-	go n.runColumnarSteps(ctx)
 	return n
 }
 
@@ -535,46 +542,25 @@ func (n *Node) failureErr() error {
 	return dberr.New(reasons.LeaderUnavailable, "the node stopped")
 }
 
-func (n *Node) keepTime(ctx context.Context) {
-	defer close(n.timed)
-	for {
-		n.dueMu.Lock()
-		due := n.due
-		n.dueMu.Unlock()
-		if !n.wait(ctx, due) {
-			return
-		}
-		if err := n.checkpointIfDue(); err != nil {
-			_ = n.o.Stop(context.WithoutCancel(ctx), err)
-			return
-		}
+// checkpointStep is the step of the checkpoint by time. It makes a
+// checkpoint when the time due came, and returns the time due, a time on
+// the clock of the node, or no time while no entry waits for a checkpoint.
+func (n *Node) checkpointStep(context.Context) (background.Next, error) {
+	if due := n.checkpointDue(); due.IsZero() || n.o.Clock.Now().Before(due) {
+		return background.Next{At: due}, nil
 	}
+	if err := n.checkpoint(); err != nil {
+		return background.Next{}, err
+	}
+	return background.Next{At: n.checkpointDue()}, nil
 }
 
-func (n *Node) wait(ctx context.Context, due time.Time) bool {
-	var at <-chan time.Time
-	if !due.IsZero() {
-		t := clock.NewTimer(n.o.Clock, due.Sub(n.o.Clock.Now()))
-		defer t.Stop()
-		at = t.C()
-	}
-	select {
-	case <-ctx.Done():
-		return false
-	case <-n.dueSet:
-	case <-at:
-	}
-	return true
-}
-
-func (n *Node) checkpointIfDue() error {
+// checkpointDue returns the time at which the checkpoint by time is due, or
+// the zero time while no entry waits for a checkpoint.
+func (n *Node) checkpointDue() time.Time {
 	n.dueMu.Lock()
-	due := n.due
-	n.dueMu.Unlock()
-	if due.IsZero() || n.o.Clock.Now().Before(due) {
-		return nil
-	}
-	return n.checkpoint()
+	defer n.dueMu.Unlock()
+	return n.due
 }
 
 // Failed receives the error of a stop triggered by a shard Journal before Close.
@@ -732,9 +718,12 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		n.o.Metrics.ObserveConsumers(n.consumerMetrics)
 	}
 	n.leader = metaProc
-	n.removeExpiredRecords(metaProc)
-	n.expireColumnarParts()
-	n.startTransitions()
+	r := metaProc.Removal(func() { n.removal.Wake() })
+	n.removal = n.o.Executor.Register("idempotency removal", background.Maintenance, r.Step, n.stopOnFailure)
+	n.removal.Wake()
+	n.expiry.register(n, background.Autonomous, n.expiryStep)
+	n.transitions.register(n, background.Autonomous, n.transitionStep)
+	n.retirement.register(n, background.Maintenance, n.retireStep)
 	return metaProc, nil
 }
 
@@ -815,17 +804,6 @@ func (n *Node) validateShardMapOwnership(sm shardmap.Map) error {
 	return nil
 }
 
-func (n *Node) removeExpiredRecords(lead *queryprocessor.Processor) {
-	ctx, stop := context.WithCancel(context.Background())
-	n.stopRemoval, n.removed = stop, make(chan struct{})
-	go func() {
-		defer close(n.removed)
-		if err := lead.RemoveExpiredRecords(ctx); err != nil {
-			_ = n.o.Stop(context.WithoutCancel(ctx), err)
-		}
-	}()
-}
-
 type stateViews struct{ *statemachine.Views }
 
 func (s stateViews) View() (queryprocessor.View, error) {
@@ -836,22 +814,17 @@ func (s stateViews) View() (queryprocessor.View, error) {
 	return v, nil
 }
 
-// Close stops expired record removal, the TTL expiry of the Columnar Store,
-// and the transitions of the Streams, drains all shard processors, optionally
-// syncs pending catalog changes and checkpoints all dirty shards, stops shard
-// Run loops, and closes ShardLogs, CommitLog, State Machines, and kv.Pool.
+// Close closes the tasks of the leader and the dispatchers of the
+// Consumers, drains all shard processors, optionally syncs pending catalog
+// changes, stops shard Run loops, closes the checkpoint by time and the
+// steps of the Columnar Stores, optionally checkpoints all dirty shards, and
+// closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
 	if n.leader != nil {
-		n.stopRemoval()
-		<-n.removed
-		n.stopExpiry()
-		<-n.expiryDone
-		n.stopTransitions()
-		<-n.transitioned
-		n.consumers.stop()
+		err = errors.Join(closeTask("idempotency removal", n.removal), n.expiry.close(), n.transitions.close(), n.retirement.close(), n.consumers.stop())
 		if derr := n.leader.Drain(ctx); derr != nil {
-			err = fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr)
+			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
 		syncStopped := false
 		if n.meta.adj != nil {
@@ -871,15 +844,13 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			}
 		}
 	}
-	n.stopRun()
 	for _, sh := range n.shards {
 		rerr := sh.run.stage.Stop()
 		if !errors.Is(rerr, context.Canceled) {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	<-n.timed
-	<-n.colDone
+	err = errors.Join(err, closeTask("checkpoint by time", n.checkpointTask), n.columnar.close())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr
@@ -958,7 +929,9 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 		return err
 	}
 	for _, id := range droppedConsumers {
-		n.consumers.drop(id)
+		if err := n.consumers.drop(id); err != nil {
+			n.stopOnFailure(err)
+		}
 	}
 	if fn := n.afterApply.Load(); fn != nil {
 		(*fn)(lsn)
@@ -1003,10 +976,7 @@ func (n *Node) setDue() {
 		return
 	}
 	n.due = n.o.Clock.Now().Add(checkpointTime)
-	select {
-	case n.dueSet <- struct{}{}:
-	default:
-	}
+	n.checkpointTask.Wake()
 }
 
 func (n *Node) checkpoint() error {

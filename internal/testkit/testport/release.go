@@ -17,6 +17,9 @@ func Fault(FaultKind, string) bool { return false }
 // Stall does nothing in the release build.
 func Stall(FaultKind, string) {}
 
+// Hold reports false in the release build.
+func Hold(FaultKind, string, func()) bool { return false }
+
 // Scene does nothing in the release build.
 func Scene(string) {}
 
@@ -43,3 +46,7 @@ func SceneCount(string) uint64 { return 0 }
 
 // OSClock returns now in the release build.
 func OSClock(now time.Time) time.Time { return now }
+
+// OnOSClockMove does nothing in the release build, where no test moves the
+// clock of the operating system.
+func OnOSClockMove(func()) (remove func()) { return func() {} }

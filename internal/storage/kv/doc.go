@@ -152,10 +152,8 @@
 // pace of the Pool, which the next section describes. A Write wakes the
 // stage only when it freezes a memtable or asks for a freeze, so the writes
 // that freeze no memtable do not end a pace. With no step, the task waits
-// for a wake, for the Close of a View, after which it plans again, or for
-// the time at which the next rewrite starts, on the clock of the store:
-// that time comes from the time of the data. So a View that closes after a
-// clock that stands moved makes the task look at the new time.
+// for a wake, or for the time at which the next rewrite starts, on the
+// clock of the store: that time comes from the time of the data.
 //
 // Close closes the task, the stage, and then runs the flushes itself. An
 // executor that Open made closes last. After a break, the task is not in a

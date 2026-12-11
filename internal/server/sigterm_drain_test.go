@@ -223,8 +223,9 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 //   - an abandoned interactive transaction,
 //   - a flow-stalled Consume stream (64 KiB window exhausted),
 //   - a VFS-sync-stalled commit (getting COMMIT_RESULT_UNKNOWN at +25s), and
-//   - active background loops (startTransitions, RemoveExpiredRecords,
-//     CatalogSyncer, consumers.dispatch),
+//   - active background work (the tasks of the transitions, of the removal
+//     of the expired records, and of the dispatchers, and the
+//     CatalogSyncer),
 //
 // proving zero false Halter.Stop, zero snapshot/goroutine leaks, and clean
 // post-restart durability.
@@ -245,7 +246,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 				{Sql: "CREATE CONSUMER c ON s (filter = '#')"},
 			},
 		})
-		// Seed an expired idempotency key, a scheduled event (for startTransitions),
+		// Seed an expired idempotency key, a scheduled event (for the transitions),
 		// and 4 x 64 KiB incompressible events (to saturate the 64 KiB Consume HTTP/2 window).
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
 			IdempotencyKey: "k-expire",

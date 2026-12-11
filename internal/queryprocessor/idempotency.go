@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -329,8 +331,7 @@ const removalInterval = 30 * time.Minute
 
 // faultRemovalTurn is the clock fault that makes the leader wait between two
 // removals until the test lets it go on, in place of removalInterval. A test
-// that holds the leader there passes it once for each removal, and turns the
-// fault off before the server stops.
+// that holds the leader there passes it once for each removal.
 const faultRemovalTurn = "idempotency_removal_turn"
 
 // removalChunk is the largest number of records that one read of a removal
@@ -339,75 +340,126 @@ const faultRemovalTurn = "idempotency_removal_turn"
 // holds at most this number of deletes.
 const removalChunk = 1000
 
-// RemoveExpiredRecords removes the records of the idempotency keys whose
-// expiry time passed, and counts the records, at once and then every
-// removalInterval of leader time, until ctx ends. It returns nil when ctx
-// ends. A removal that fails with an error of the DB, such as a leader that
-// stops or a commit whose result is not known, removes the rest at the next
-// removal. RemoveExpiredRecords returns any other failure, which the owner
-// treats as a stop of the leader.
-func (p *Processor) RemoveExpiredRecords(ctx context.Context) error {
-	for {
-		for _, sp := range p.allShardProcessors() {
-			err := sp.removeExpired(ctx)
-			if ctx.Err() != nil {
-				return nil
-			}
-			if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok {
-				return err
-			}
-		}
-		if !p.waitRemoval(ctx) {
-			return nil
-		}
-	}
+// Removal removes the records of the idempotency keys whose expiry time
+// passed, and counts the records, as a task of the background executor
+// runs it: one step at a time. A removal goes over the shards in turn, and
+// over the records of each shard a chunk at a time. Each step reads one
+// chunk on a snapshot of the last committed state, and removes the records
+// of the chunk that are not valid at the leader time at which the removal
+// of the shard began, in one entry. After the last chunk, the removal
+// counts the records of the shard that it read, less the ones that it
+// removed. The next removal starts removalInterval of the clock of the
+// leader after the end of the last one, or, in the test-only build with
+// faultRemovalTurn on, when the test lets the leader go on.
+//
+// A step that fails with an error of the DB, such as a leader that stops
+// or a commit whose result is not known, leaves the rest of the records of
+// its shard to the next removal, and the removal goes on with the next
+// shard. A step returns any other failure, which the owner treats as a stop
+// of the leader.
+type Removal struct {
+	p    *Processor
+	wake func()
+	// held is true while the test port holds the leader between two
+	// removals.
+	held atomic.Bool
+
+	// The removal in progress: the shards, nil between two removals, the
+	// index of the shard of the next step, the key from which that step
+	// reads, the end of the keys of the records, the leader time at which
+	// the removal of the shard began, and the records of the shard that the
+	// removal read, and their bytes. Only the steps use them, one at a
+	// time.
+	shards       []*Processor
+	shard        int
+	lower, upper []byte
+	now          time.Time
+	n, bytes     int64
 }
 
-// waitRemoval waits removalInterval of the clock of the processor, or, in
-// the test-only build with faultRemovalTurn on, until the test lets the
-// leader go on. It reports false when ctx ended.
-func (p *Processor) waitRemoval(ctx context.Context) bool {
-	if testport.Enabled && testport.Fault(testport.Clock, faultRemovalTurn) {
-		testport.Stall(testport.Clock, faultRemovalTurn)
-		return ctx.Err() == nil
+// Removal returns the removal of the expired records of the shards of the
+// leader p. wake wakes the task that runs its steps.
+func (p *Processor) Removal(wake func()) *Removal { return &Removal{p: p, wake: wake} }
+
+// Step runs one step of the removal, as the doc of Removal says, and returns
+// when the removal has work again.
+func (r *Removal) Step(ctx context.Context) (background.Next, error) {
+	if r.held.Load() {
+		return background.Next{}, nil
 	}
-	t := clock.NewTimer(p.wall, removalInterval)
-	defer t.Stop()
-	select {
-	case <-t.C():
-		return true
-	case <-ctx.Done():
-		return false
+	if r.shards == nil {
+		r.shards = r.p.allShardProcessors()
+		if err := r.begin(0); err != nil {
+			r.shards = nil
+			return background.Next{}, err
+		}
 	}
+	sp := r.shards[r.shard]
+	expired, next, err := sp.readRecords(ctx, r.lower, r.upper, r.now, &r.n, &r.bytes)
+	if err == nil {
+		err = sp.removeRecords(ctx, expired, r.now)
+	}
+	if err == nil && next != nil {
+		r.lower = next
+		return background.Next{More: true}, nil
+	}
+	sp.records.counted(r.n, r.bytes)
+	if err != nil {
+		if ctx.Err() != nil {
+			r.shards = nil
+			return background.Next{}, ctx.Err()
+		}
+		if _, ok := errors.AsType[*dberr.Error](err); !ok {
+			r.shards = nil
+			return background.Next{}, err
+		}
+	}
+	if r.shard+1 < len(r.shards) {
+		if err := r.begin(r.shard + 1); err != nil {
+			r.shards = nil
+			return background.Next{}, err
+		}
+		return background.Next{More: true}, nil
+	}
+	r.shards = nil
+	return r.after(), nil
 }
 
-// removeExpired reads every record of the idempotency keys, a chunk at a
-// time, and removes each record whose expiry time is at the leader time of
-// the start or before it, with ordinary deletes in entries. Then it counts
-// the records that it read, less the ones that it removed.
-func (p *Processor) removeExpired(ctx context.Context) error {
-	now := p.adj.LeaderTime()
+// begin starts the removal of the shard i: at the leader time of the shard,
+// from the first record, with no record counted.
+func (r *Removal) begin(i int) error {
 	span, err := keyspace.IdempotencyKeySpan(keyspace.AllTenants())
 	if err != nil {
 		return err
 	}
-	p.records.begin()
-	var n, bytes int64
-	for lower := span.Start; lower != nil; {
-		var expired [][]byte
-		var err error
-		expired, lower, err = p.readRecords(ctx, lower, span.End, now, &n, &bytes)
-		if err != nil {
-			p.records.counted(n, bytes)
-			return err
-		}
-		if err := p.removeRecords(ctx, expired, now); err != nil {
-			p.records.counted(n, bytes)
-			return err
-		}
-	}
-	p.records.counted(n, bytes)
+	sp := r.shards[i]
+	r.shard, r.lower, r.upper = i, span.Start, span.End
+	r.now = sp.adj.LeaderTime()
+	r.n, r.bytes = 0, 0
+	sp.records.begin()
 	return nil
+}
+
+// after returns when the next removal starts, after the end of one. In the
+// test-only build with faultRemovalTurn on, the test holds the leader there,
+// and the removal starts when the test lets it go on.
+func (r *Removal) after() background.Next {
+	if testport.Enabled {
+		// held comes before the hold, so that a test that lets the leader
+		// go on at once finds it set, and clears it.
+		r.held.Store(true)
+		if testport.Hold(testport.Clock, faultRemovalTurn, r.goOn) {
+			return background.Next{}
+		}
+		r.held.Store(false)
+	}
+	return background.Next{At: r.p.wall.Now().Add(removalInterval)}
+}
+
+// goOn starts the next removal, when the test lets the leader go on.
+func (r *Removal) goOn() {
+	r.held.Store(false)
+	r.wake()
 }
 
 // readRecords reads up to removalChunk records from lower up to upper on a

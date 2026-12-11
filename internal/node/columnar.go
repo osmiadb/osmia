@@ -4,17 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
-	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
@@ -38,36 +37,39 @@ import (
 // and a stop always end. The flushes of a shard come at points of its
 // entries alone, so the waits change no part.
 //
-// One goroutine runs the background steps of the Columnar Stores of all the
-// shards, one at a time: it plans a step under the lock of the shard, runs
-// it with no lock held, at the pace of background_speed of the KV Pool
-// unless it is urgent, and commits it under the lock of the shard. The pace
-// is a time that passes on the readings of Executor.Elapsed of the node,
-// which the goroutine waits for on a timer of the monotonic clock, so a
-// clock that goes back or stops neither lengthens it nor holds it. A change
-// of the parts of a shard wakes it. In each round, it runs the urgent steps
-// of all the shards first, and then one step of each shard. A change of the
-// parts while a step waits for its pace plans the steps of all the shards
-// again: when one is urgent, the step that waits leaves its place in the
-// queue of the Pool, and the next round starts, so that an urgent step, such
-// as the merge of a day at the stall, never waits behind the pace of a step
-// that is not urgent. Otherwise the step keeps its place.
+// One task of the executor of the node runs the background steps of the
+// Columnar Stores of all the shards, one step of one shard at a time: it
+// plans a step under the lock of the shard, runs it with no lock held, at
+// the pace of background_speed of the KV Pool unless it is urgent, and
+// commits it under the lock of the shard. A change of the parts of a shard
+// wakes the task. Each step of the task runs the first urgent step of the
+// shards, when one has one, and otherwise the step of the next shard in
+// turn. A step that is not urgent claims the turn of the task in the queue
+// of the Pool first. When the turn is not free, the task waits for it: for
+// the rest of the pace, as a duration that the executor measures on its
+// Elapsed, so a clock that goes back or stops neither lengthens it nor
+// holds it, or for the wake of the Pool. A change of the parts while the
+// task waits plans the steps of all the shards again: an urgent step, such
+// as the merge of a day at the stall, runs at once, and leaves the place of
+// the task in the queue, so that it never waits behind the pace of a step
+// that is not urgent. Otherwise the task keeps its place.
 //
 // The leader expires the days of the Append-Only tables with a TTL in
-// rounds. A round reads the TTLs from the catalog of Meta, which a Data
-// Shard can follow by a version: after ALTER TABLE ... SET TTL or DROP TTL
-// commits, no round expires by the TTL before it. Then, for each Data Shard,
-// a round reads the days of each such table,
-// commits an ExpireColumnarParts for the days whose highest time index value
-// plus the TTL is before the leader time, and waits until the shard applied
-// it. A round runs each expiryInterval, and at once when AdvanceTransitions
-// asks for it. expiryMu makes the rounds run one at a time, so a round reads
-// the state after the entries of the round before it. A round that fails
-// with an error of the DB, as when the Adjudicators stopped waiting while the
-// server stops, leaves the days to the next round. Any other failure of a
-// round stops the process.
+// passes. Each step of a pass reads the TTLs from the catalog of Meta,
+// which a Data Shard can follow by a version: after ALTER TABLE ... SET TTL
+// or DROP TTL commits, no step expires by the TTL before it. Then it reads
+// the days of each such table on one Data Shard, commits an
+// ExpireColumnarParts for the days whose highest time index value plus the
+// TTL is before the leader time, and waits until the shard applied it. So
+// the next step reads the state after the entries of the step before it. A
+// pass runs at the start of the leader, each expiryInterval of the clock of
+// the node after the end of the last one, and at once when
+// AdvanceTransitions asks for it. A step that fails with an error of the
+// DB, as when the Adjudicators stopped waiting while the server stops,
+// leaves the days to a new pass, expiryInterval later. Any other failure of
+// a step stops the process.
 
-// expiryInterval is the time between two rounds of the TTL expiry.
+// expiryInterval is the time between two passes of the TTL expiry.
 const expiryInterval = time.Minute
 
 // signal puts a value in c, unless it holds one. It does not wait.
@@ -99,7 +101,7 @@ func (n *Node) admitAppends(ctx context.Context, sh *shardUnit) error {
 		}
 		if start.IsZero() {
 			start = n.o.Clock.Now()
-			signal(n.colWake)
+			n.columnar.task.Wake()
 		}
 		select {
 		case <-changed:
@@ -178,62 +180,93 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 	return ans, err
 }
 
-// runColumnarSteps runs the background steps of the Columnar Stores until
-// ctx ends. A failure of a step stops the node.
-func (n *Node) runColumnarSteps(ctx context.Context) {
-	defer close(n.colDone)
-	for {
-		worked, err := n.columnarRound(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			_ = n.o.Stop(context.WithoutCancel(ctx), err)
-			return
-		}
-		if worked {
-			continue
-		}
-		select {
-		case <-n.colWake:
-		case <-ctx.Done():
+// columnarSteps is the task of the background steps of the Columnar Stores
+// of the shards, as the doc of this file says. turn is its place in the
+// queue of the turns of the KV Pool, and next the index of the shard whose
+// step that is not urgent runs next. Only the steps use next.
+type columnarSteps struct {
+	task *background.Task
+	turn *kv.Turn
+	next int
+}
+
+// startColumnarSteps registers the task of the steps of the Columnar Stores,
+// stores it in colTask for the wakes of the stores, and wakes it when a
+// shard has a step, as after a start on parts that wait for a merge.
+func (n *Node) startColumnarSteps(colTask *atomic.Pointer[background.Task]) {
+	c := &n.columnar
+	c.task = n.o.Executor.Register("columnar steps", background.Maintenance, n.columnarStep, n.stopOnFailure)
+	c.turn = n.pool.Turn(c.task.Wake)
+	colTask.Store(c.task)
+	for _, sh := range n.shards {
+		st, err := planColumnarStep(sh)
+		if err != nil || st != nil {
+			if st != nil {
+				st.Release()
+			}
+			c.task.Wake()
 			return
 		}
 	}
 }
 
-// columnarRound runs the urgent step of each shard that has one, and then
-// one step of each shard that has one, and reports whether one ran. When a
-// shard has an urgent step while a step waits for its pace, it ends the
-// round with no more steps, and reports true, so that the next round runs
-// the urgent step first.
-func (n *Node) columnarRound(ctx context.Context) (bool, error) {
-	worked := false
-	for _, urgentOnly := range []bool{true, false} {
-		for _, sh := range n.shards {
-			st, err := planColumnarStep(sh)
-			if err != nil {
-				return worked, err
-			}
-			if st == nil {
-				continue
-			}
-			if urgentOnly && !st.Urgent {
+// close closes the task, and leaves the queue of the Pool.
+func (c *columnarSteps) close() error {
+	err := closeTask("columnar steps", c.task)
+	c.turn.Leave()
+	return err
+}
+
+// columnarStep is the step of the task of the steps of the Columnar Stores,
+// as the doc of this file says. It plans the step of each shard, and runs
+// the first urgent one, or else the one of the next shard in turn.
+func (n *Node) columnarStep(context.Context) (background.Next, error) {
+	c := &n.columnar
+	plans := make([]*columnar.Step, len(n.shards))
+	defer func() {
+		for _, st := range plans {
+			if st != nil {
 				st.Release()
-				continue
 			}
-			ok, err := n.runStep(ctx, sh, st)
-			st.Release()
-			if errors.Is(err, errStepWoken) {
-				return true, nil
-			}
-			if err != nil {
-				return worked, err
-			}
-			worked = worked || ok
+		}
+	}()
+	for i, sh := range n.shards {
+		st, err := planColumnarStep(sh)
+		if err != nil {
+			c.turn.Leave()
+			return background.Next{}, err
+		}
+		plans[i] = st
+	}
+	pick := slices.IndexFunc(plans, func(st *columnar.Step) bool { return st != nil && st.Urgent })
+	urgent := pick >= 0
+	for i := 0; pick < 0 && i < len(plans); i++ {
+		if k := (c.next + i) % len(plans); plans[k] != nil {
+			pick = k
 		}
 	}
-	return worked, nil
+	if pick < 0 {
+		c.turn.Leave()
+		return background.Next{}, nil
+	}
+	if urgent {
+		c.turn.Leave()
+	} else {
+		ok, rest := c.turn.Claim(n.o.Executor.Elapsed())
+		if !ok {
+			return background.Next{After: rest}, nil
+		}
+		c.next = (pick + 1) % len(plans)
+	}
+	st := plans[pick]
+	plans[pick] = nil
+	for i, other := range plans {
+		if other != nil {
+			other.Release()
+			plans[i] = nil
+		}
+	}
+	return background.Next{More: true}, n.runColumnarStep(n.shards[pick], st, !urgent)
 }
 
 // planColumnarStep plans the next step of the Columnar Store of sh under
@@ -248,149 +281,57 @@ func planColumnarStep(sh *shardUnit) (*columnar.Step, error) {
 	return st, nil
 }
 
-// urgentColumnarStep reports whether a shard has an urgent step, or a plan
-// that fails, which the next round reports.
-func (n *Node) urgentColumnarStep() bool {
-	for _, sh := range n.shards {
-		st, err := planColumnarStep(sh)
-		if err != nil {
-			return true
-		}
-		if st == nil {
-			continue
-		}
-		urgent := st.Urgent
-		st.Release()
-		if urgent {
-			return true
-		}
-	}
-	return false
-}
-
-// errStepWoken is the error of waitTurn when a shard has an urgent step
-// after a change of the parts while a step waits for its turn.
-var errStepWoken = errors.New("the wait of a columnar step for its turn ended, because a shard has an urgent step")
-
-// runStep runs the step st of sh at the pace of the KV Pool, and commits
-// it. It reports false when ctx ended first. When a shard has an urgent step
-// after a change of the parts while st waits for its pace, it runs nothing,
-// and returns errStepWoken.
-func (n *Node) runStep(ctx context.Context, sh *shardUnit, st *columnar.Step) (bool, error) {
-	turn, err := n.waitTurn(ctx, st.Urgent)
-	if errors.Is(err, errStepWoken) {
-		return false, err
+// runColumnarStep runs the step st of sh, ends the turn of the Pool that it
+// holds with its bytes, as held says, and commits it. It releases st.
+func (n *Node) runColumnarStep(sh *shardUnit, st *columnar.Step, held bool) error {
+	defer st.Release()
+	err := st.Run()
+	if held {
+		n.columnar.turn.Done(n.o.Executor.Elapsed(), st.Bytes())
 	}
 	if err != nil {
-		return false, nil
-	}
-	err = st.Run()
-	if turn != nil {
-		turn.Done(n.o.Executor.Elapsed(), st.Bytes())
-	}
-	if err != nil {
-		return false, fmt.Errorf("run a step of the columnar store of shard %q: %w", sh.id, err)
+		return fmt.Errorf("run a step of the columnar store of shard %q: %w", sh.id, err)
 	}
 	sh.applyMu.Lock()
 	err = sh.machine.CommitColumnarStep(st)
 	sh.applyMu.Unlock()
 	if err != nil {
-		return false, fmt.Errorf("commit a step of the columnar store of shard %q: %w", sh.id, err)
+		return fmt.Errorf("commit a step of the columnar store of shard %q: %w", sh.id, err)
 	}
-	return true, nil
+	return nil
 }
 
-// waitTurn waits for the turn of a step of the Columnar Stores on the KV
-// Pool, and returns it, or nil for an urgent step, which takes no turn. It
-// waits for the rest of a pace on a timer of the monotonic clock, and for a
-// wake of the Pool. A change of the parts while it waits plans the steps of
-// all the shards again: when one is urgent, it leaves its place, and returns
-// errStepWoken; otherwise the step keeps its place. It returns the error of
-// ctx when ctx ends first.
-func (n *Node) waitTurn(ctx context.Context, urgent bool) (*kv.Turn, error) {
-	if urgent {
-		return nil, nil
+// expiryStep is the step of the pass of the TTL expiry, as the doc of this
+// file says.
+func (n *Node) expiryStep(ctx context.Context) (background.Next, error) {
+	p := &n.expiry
+	more, err := n.expireNext(ctx, p.at(n))
+	if err != nil {
+		return p.failed(ctx, expiryInterval, err)
 	}
-	wake := make(chan struct{}, 1)
-	turn := n.pool.Turn(func() { signal(wake) })
-	for {
-		ok, rest := turn.Claim(n.o.Executor.Elapsed())
-		if ok {
-			return turn, nil
-		}
-		var paced <-chan time.Time
-		var timer clock.Timer
-		if rest > 0 {
-			timer = clock.NewElapsedTimer(rest)
-			paced = timer.C()
-		}
-		var err error
-		select {
-		case <-wake:
-		case <-paced:
-		case <-n.colWake:
-			if n.urgentColumnarStep() {
-				err = errStepWoken
-			}
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-		if timer != nil {
-			timer.Stop()
-		}
-		if err != nil {
-			turn.Leave()
-			return nil, err
-		}
+	if more && p.advance(n) || !more && p.stop() {
+		return background.Next{More: true}, nil
 	}
+	return background.Next{At: n.o.Clock.Now().Add(expiryInterval)}, nil
 }
 
-// expireColumnarParts starts the loop of the TTL expiry of the leader.
-func (n *Node) expireColumnarParts() {
-	ctx, stop := context.WithCancel(context.Background())
-	n.stopExpiry, n.expiryDone = stop, make(chan struct{})
-	go func() {
-		defer close(n.expiryDone)
-		for {
-			err := n.expireRound(ctx)
-			if ctx.Err() != nil {
-				return
-			}
-			if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok {
-				_ = n.o.Stop(context.WithoutCancel(ctx), err)
-				return
-			}
-			if !n.waitExpiry(ctx) {
-				return
-			}
-		}
-	}()
-}
-
-// expireRound runs one round of the TTL expiry over the Data Shards, as the
-// doc of this file says.
-func (n *Node) expireRound(ctx context.Context) error {
-	n.expiryMu.Lock()
-	defer n.expiryMu.Unlock()
+// expireNext expires the days past their TTL on sh. It reports false when
+// no Append-Only table has a TTL, and then the pass ends.
+func (n *Node) expireNext(ctx context.Context, sh *shardUnit) (bool, error) {
 	if err := waitShardCatalogApplied(ctx, n.meta); err != nil {
-		return err
+		return false, err
 	}
 	ttls, err := appendOnlyTTLs(n.meta)
 	if err != nil {
-		return fmt.Errorf("read the TTLs of the Append-Only tables: %w", err)
+		return false, fmt.Errorf("read the TTLs of the Append-Only tables: %w", err)
 	}
 	if len(ttls) == 0 {
-		return nil
+		return false, nil
 	}
-	for _, sh := range n.dataShards {
-		if err := n.expireShard(ctx, sh, ttls); err != nil {
-			return fmt.Errorf("expire the days past their TTL on shard %q: %w", sh.id, err)
-		}
-		if err := waitShardApplied(ctx, sh); err != nil {
-			return err
-		}
+	if err := n.expireShard(ctx, sh, ttls); err != nil {
+		return false, fmt.Errorf("expire the days past their TTL on shard %q: %w", sh.id, err)
 	}
-	return nil
+	return true, waitShardApplied(ctx, sh)
 }
 
 // appendOnlyTTLs returns the length of the TTL in microseconds of each
@@ -420,23 +361,10 @@ func appendOnlyTTLs(meta *shardUnit) (map[uint64]int64, error) {
 	return ttls, err
 }
 
-// waitExpiry waits expiryInterval of the clock of the node. It reports false
-// when ctx ended.
-func (n *Node) waitExpiry(ctx context.Context) bool {
-	t := clock.NewTimer(n.o.Clock, expiryInterval)
-	defer t.Stop()
-	select {
-	case <-t.C():
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
 // expireShard commits one ExpireColumnarParts for each Append-Only table of
 // ttls, the TTLs of the catalog of Meta, that has days to expire on sh at
 // the leader time. An entry that the Adjudicator does not commit waits for
-// the next round.
+// the next pass.
 func (n *Node) expireShard(ctx context.Context, sh *shardUnit, ttls map[uint64]int64) error {
 	if sh.adj == nil {
 		return nil

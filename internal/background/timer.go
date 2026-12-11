@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // armLocked makes the timers wait for the earliest deadline and the
@@ -55,13 +56,23 @@ func (e *Executor) signalTimer() {
 	}
 }
 
+// osClockMoves makes each move of the clock of the operating system that a
+// test of the test-only build makes call a function, until the function
+// that it returns is called. Such a move fires no timer of the operating
+// system.
+var osClockMoves = testport.OnOSClockMove
+
 // timer is the goroutine of the timers. It runs each task whose deadline
 // came or whose duration passed, and waits for the earliest deadline and
 // the earliest end of a duration that remain. It ends when no task whose
 // class is not paused waits for either, and when the executor closes. A
 // wake, a close, or a pause that leaves no such task wakes it, so that it
-// ends then.
+// ends then. A move of the clock of the operating system by a test of the
+// test-only build wakes it too, so that it reads the clock again.
 func (e *Executor) timer() {
+	if testport.Enabled {
+		defer osClockMoves(e.signalTimer)()
+	}
 	e.mu.Lock()
 	for !e.closed {
 		e.fireDueLocked(e.clock.Now())

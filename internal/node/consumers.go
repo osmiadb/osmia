@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -44,6 +45,12 @@ const defectConsumerColdStartIgnoresInflight = "consumer_cold_start_ignores_infl
 // one never waits on a shard with nothing to deliver. A worker that
 // detaches leaves its deliveries in progress: they wait for their ack_wait,
 // and come again after it.
+//
+// Each Consumer with workers has a dispatcher: a task of the executor of
+// the node, which the attach of its first worker registers. Each step asks
+// one shard for deliveries. The attach of a worker, its credits, and a shard
+// that can deliver more wake the task. The detach of its last worker, the
+// drop of the Consumer, and Close close the task.
 
 // maxDeliverBatch is the most events of one request of the deliveries.
 const maxDeliverBatch = 256
@@ -237,11 +244,12 @@ type consumerEngine struct {
 	n    *Node
 	mu   sync.Mutex
 	subs map[uint64]*subscription
-	// ctx ends when the node stops the engine, and wg waits for the
-	// dispatchers.
+	// live holds the subscriptions whose dispatcher is registered: those of
+	// subs, and those that left subs while their dispatcher closes.
+	live map[*subscription]bool
+	// ctx ends when the node stops the engine.
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
 	// asked, when it is not nil, runs in a dispatcher after each request of
 	// deliveries to sh returns with ans, before the dispatcher gives the
 	// deliveries to the workers. Only tests set it.
@@ -250,13 +258,26 @@ type consumerEngine struct {
 
 func newConsumerEngine(n *Node) *consumerEngine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &consumerEngine{n: n, subs: map[uint64]*subscription{}, ctx: ctx, cancel: cancel}
+	return &consumerEngine{n: n, subs: map[uint64]*subscription{}, live: map[*subscription]bool{}, ctx: ctx, cancel: cancel}
 }
 
-// stop ends the dispatchers and waits for them.
-func (e *consumerEngine) stop() {
+// stop detaches each worker, and closes the dispatchers, also the ones that
+// another goroutine closes, so that it returns after each dispatcher
+// closed. A subscription that attaches after stop has no dispatcher, and
+// its workers are detached.
+func (e *consumerEngine) stop() error {
+	e.mu.Lock()
 	e.cancel()
-	e.wg.Wait()
+	subs := make([]*subscription, 0, len(e.live))
+	for sub := range e.live {
+		subs = append(subs, sub)
+	}
+	e.mu.Unlock()
+	var err error
+	for _, sub := range subs {
+		err = errors.Join(err, sub.end(nil))
+	}
+	return err
 }
 
 // subscription is a Consumer with workers. Its dispatcher asks the shards
@@ -266,6 +287,9 @@ type subscription struct {
 	id     uint64
 	stream logentry.StreamID
 	name   string
+	// task is the dispatcher, or nil for a subscription that attached after
+	// the engine stopped.
+	task *background.Task
 	// The fields below are under the mutex of the engine. ready holds the
 	// shards that can have events to deliver, signals counts the signals of
 	// each shard that it can, and next is the index of the shard to ask
@@ -275,7 +299,49 @@ type subscription struct {
 	ready   map[*shardUnit]bool
 	signals map[*shardUnit]uint64
 	next    int
-	wake    chan struct{}
+}
+
+// wake wakes the dispatcher. It does not wait.
+func (sub *subscription) wake() {
+	if sub.task != nil {
+		sub.task.Wake()
+	}
+}
+
+// end detaches each worker of sub, with the error closeErr or with none,
+// removes sub from the engine, and closes its dispatcher. The caller holds
+// no mutex of the engine.
+func (sub *subscription) end(closeErr error) error {
+	e := sub.e
+	e.mu.Lock()
+	for _, w := range sub.workers {
+		w.closed = true
+		w.closeErr = closeErr
+		if closeErr != nil {
+			w.queue = nil
+		}
+		signal(w.signal)
+	}
+	sub.workers = nil
+	if e.subs[sub.id] == sub {
+		delete(e.subs, sub.id)
+	}
+	e.mu.Unlock()
+	return sub.closeDispatcher()
+}
+
+// closeDispatcher closes the dispatcher of sub, which left the engine, and
+// waits for its step in flight. The caller holds no mutex of the engine.
+func (sub *subscription) closeDispatcher() error {
+	if sub.task == nil {
+		return nil
+	}
+	err := closeTask("dispatcher of the consumer "+sub.name, sub.task)
+	e := sub.e
+	e.mu.Lock()
+	delete(e.live, sub)
+	e.mu.Unlock()
+	return err
 }
 
 // Worker is a worker attached to a Consumer: the deliveries for it, and its
@@ -400,17 +466,21 @@ func (n *Node) consumerNamed(name string) (*catalog.Consumer, string, logentry.L
 }
 
 // attach adds a worker to the subscription of the Consumer id of the Stream
-// stream, and starts its dispatcher when it has none. Every shard can then
-// have events to deliver.
+// stream, and registers its dispatcher when it has none. Every shard can
+// then have events to deliver. After the engine stopped, the worker is
+// detached.
 func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string) *Worker {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	sub, ok := e.subs[id]
 	if !ok {
-		sub = &subscription{e: e, id: id, stream: stream, name: name, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}, wake: make(chan struct{}, 1)}
+		sub = &subscription{e: e, id: id, stream: stream, name: name, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}}
+		if e.ctx.Err() != nil {
+			return &Worker{sub: sub, closed: true, signal: make(chan struct{}, 1)}
+		}
+		sub.task = e.n.o.Executor.Register("dispatcher of the consumer "+name, background.Autonomous, sub.step, sub.failed)
 		e.subs[id] = sub
-		e.wg.Add(1)
-		go sub.dispatch()
+		e.live[sub] = true
 	}
 	w := &Worker{sub: sub, signal: make(chan struct{}, 1)}
 	sub.workers = append(sub.workers, w)
@@ -418,30 +488,22 @@ func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string
 		sub.ready[sh] = true
 		sub.signals[sh]++
 	}
-	signal(sub.wake)
+	sub.wake()
 	return w
 }
 
-// drop removes the subscription of a dropped Consumer id and fails all
-// attached workers immediately with OBJECT_NOT_FOUND so idle workers wake
-// and the dispatcher exits cleanly.
-func (e *consumerEngine) drop(id uint64) {
+// drop removes the subscription of a dropped Consumer id, and fails all
+// attached workers at once with OBJECT_NOT_FOUND, so that the workers that
+// wait wake, and closes its dispatcher. A step of the dispatcher in flight
+// ends its waits with the end of its context.
+func (e *consumerEngine) drop(id uint64) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	sub, ok := e.subs[id]
+	e.mu.Unlock()
 	if !ok {
-		return
+		return nil
 	}
-	err := catalog.NotFound("consumer", sub.name)
-	for _, w := range sub.workers {
-		w.closed = true
-		w.closeErr = err
-		w.queue = nil
-		signal(w.signal)
-	}
-	sub.workers = nil
-	delete(e.subs, id)
-	signal(sub.wake)
+	return sub.end(catalog.NotFound("consumer", sub.name))
 }
 
 // ready records that the Consumers ids can have events to deliver on sh.
@@ -452,7 +514,7 @@ func (e *consumerEngine) ready(sh *shardUnit, ids []uint64) {
 		if sub, ok := e.subs[id]; ok {
 			sub.ready[sh] = true
 			sub.signals[sh]++
-			signal(sub.wake)
+			sub.wake()
 		}
 	}
 }
@@ -468,7 +530,7 @@ func (w *Worker) AddCredits(n uint64) error {
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the credits of the stream would pass the largest value of %d; send credits after the worker received events", uint64(math.MaxUint64)))
 	}
 	w.credits = sum
-	signal(w.sub.wake)
+	w.sub.wake()
 	return nil
 }
 
@@ -505,15 +567,35 @@ func (w *Worker) Next(ctx context.Context) (Delivered, error) {
 }
 
 // Close detaches w. Its deliveries that it did not receive stay in
-// progress until their ack_wait passes.
+// progress until their ack_wait passes. The detach of the last worker of a
+// Consumer closes its dispatcher, and waits for a step of the dispatcher in
+// flight, which ends its waits with the end of its context. So a step of
+// the dispatcher must not call it.
 func (w *Worker) Close() {
-	e := w.sub.e
+	if !w.detach() {
+		return
+	}
+	if err := w.sub.closeDispatcher(); err != nil {
+		w.sub.e.n.stopOnFailure(err)
+	}
+}
+
+// detach takes w from the workers of its Consumer. When the Consumer has no
+// worker left, it takes the Consumer from the engine, so that the next
+// attach registers a new dispatcher, and reports true: the caller closes the
+// dispatcher.
+func (w *Worker) detach() bool {
+	sub := w.sub
+	e := sub.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	w.closed = true
-	sub := w.sub
 	sub.workers = slices.DeleteFunc(sub.workers, func(x *Worker) bool { return x == w })
-	signal(sub.wake)
+	if len(sub.workers) > 0 || e.subs[sub.id] != sub {
+		return false
+	}
+	delete(e.subs, sub.id)
+	return true
 }
 
 // credits returns the credits of the workers of sub. The caller holds the
@@ -552,67 +634,49 @@ func (sub *subscription) readyShards() uint64 {
 	return max(n, 1)
 }
 
-// dispatch asks the shards for deliveries while the workers of sub have
-// credits, and gives them the events. It ends when sub has no worker, or
-// the engine stops.
-func (sub *subscription) dispatch() {
+// step is the step of the dispatcher of sub. It asks the next shard that
+// can have events to deliver for deliveries, while the workers of sub have
+// credits, and gives them the events.
+func (sub *subscription) step(ctx context.Context) (background.Next, error) {
 	e := sub.e
-	defer e.wg.Done()
-	for {
-		e.mu.Lock()
-		if len(sub.workers) == 0 {
-			if e.subs[sub.id] == sub {
-				delete(e.subs, sub.id)
-			}
-			e.mu.Unlock()
-			return
+	e.mu.Lock()
+	var sh *shardUnit
+	if credits := sub.credits(); credits > 0 {
+		sh = sub.pickShard()
+	}
+	if sh == nil {
+		e.mu.Unlock()
+		return background.Next{}, nil
+	}
+	limit := int(min(max(sub.credits()/sub.readyShards(), 1), maxDeliverBatch))
+	signals := sub.signals[sh]
+	e.mu.Unlock()
+	more, err := sub.deliver(ctx, sh, limit)
+	if err != nil {
+		if ctx.Err() != nil {
+			return background.Next{}, ctx.Err()
 		}
-		credits := sub.credits()
-		var sh *shardUnit
-		limit := 0
-		var signals uint64
-		if credits > 0 {
-			sh = sub.pickShard()
-			limit = int(min(max(credits/sub.readyShards(), 1), maxDeliverBatch))
-			signals = sub.signals[sh]
+		if _, ok := errors.AsType[*dberr.Error](err); !ok {
+			return background.Next{}, fmt.Errorf("deliver the events of the consumer %s on shard %q: %w", sub.name, sh.id, err)
+		}
+		more = false
+	}
+	if !more {
+		// A signal during the request can come from an entry after the
+		// decision of the request, so the shard stays ready after it.
+		e.mu.Lock()
+		if sub.signals[sh] == signals {
+			sub.ready[sh] = false
 		}
 		e.mu.Unlock()
-		if sh == nil {
-			select {
-			case <-sub.wake:
-				continue
-			case <-e.ctx.Done():
-				sub.detachAll()
-				return
-			}
-		}
-		more, err := sub.deliver(sh, limit)
-		if err != nil {
-			if e.ctx.Err() != nil {
-				sub.detachAll()
-				return
-			}
-			if _, ok := errors.AsType[*dberr.Error](err); !ok {
-				_ = e.n.o.Stop(context.WithoutCancel(e.ctx), err)
-				sub.detachAll()
-				return
-			}
-			more = false
-		}
-		if !more {
-			// A signal during the request can come from an entry after the
-			// decision of the request, so the shard stays ready after it.
-			e.mu.Lock()
-			if sub.signals[sh] == signals {
-				sub.ready[sh] = false
-			}
-			e.mu.Unlock()
-		}
 	}
+	return background.Next{More: true}, nil
 }
 
-// detachAll detaches each worker of sub when the engine stops.
-func (sub *subscription) detachAll() {
+// failed is the failure function of the dispatcher of sub: a step that
+// failed stops the process, and the workers of sub are detached.
+func (sub *subscription) failed(err error) {
+	sub.e.n.stopOnFailure(err)
 	e := sub.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -621,15 +685,11 @@ func (sub *subscription) detachAll() {
 		signal(w.signal)
 	}
 	sub.workers = nil
-	if e.subs[sub.id] == sub {
-		delete(e.subs, sub.id)
-	}
 }
 
 // deliver asks sh for at most limit deliveries of sub, and gives them to the
 // workers. more is true when sh can have more events to deliver now.
-func (sub *subscription) deliver(sh *shardUnit, limit int) (more bool, err error) {
-	ctx := sub.e.ctx
+func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) (more bool, err error) {
 	ans, err := sub.e.n.consumerCommit(ctx, sh, commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit})
 	if sub.e.asked != nil {
 		sub.e.asked(sh, ans)
@@ -910,36 +970,81 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 	return c.Stream, ok, nil
 }
 
-// consumerTransitions runs the changes over time of the Consumers of sh, as
-// the state v shows them: the backfill of a Consumer that takes the events
+// consumerTransition runs the first change over time of the Consumers of
+// sh that is due at the leader time now, as the state v shows it, and that
+// the pass did not finish, in one request: the backfill of a Consumer that takes the events
 // from before it was on the shard, the backfills of the SEEKs that give
-// their events in later entries, the expiry of the deliveries whose
-// ack_wait passed, and the limits of the DLQs. A Consumer whose redelivery
-// became due can deliver again. It returns the earliest time of a change of
-// the Consumers that is not due yet, or noTransition.
-func (n *Node) consumerTransitions(ctx context.Context, sh *shardUnit, v *statemachine.View) (int64, error) {
+// their events in later entries, or the expiry of the deliveries whose
+// ack_wait passed and the limits of the DLQs. A Consumer whose redelivery
+// became due can deliver again. It reports false when there is none.
+func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (bool, error) {
+	p := &n.transitions
 	set, err := sh.consumers.at(v)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
-	now := sh.adj.LeaderTime().UnixMicro()
-	next := int64(noTransition)
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		c := set.consumers[id]
 		workQueue, _, _ := set.Stream(c.Stream)
 		meta, found, err := consumerMeta(v, id)
 		if err != nil {
-			return 0, err
+			return false, err
 		}
 		_, _, seeking, err := firstKey(v, keyspace.ConsumerSeekSpan(id))
 		if err != nil {
-			return 0, err
+			return false, err
 		}
-		if seeking || ((workQueue || c.Start != adjudicator.ConsumerStartLatest) && (!found || !meta.BackfillDone)) {
-			if err := n.repeatConsumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}); err != nil {
-				return 0, err
-			}
-			found = true
+		if w := (passWork{backfillWork, id}); !p.finished(w) && (seeking || ((workQueue || c.Start != adjudicator.ConsumerStartLatest) && (!found || !meta.BackfillDone))) {
+			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w)
+		}
+		if !found {
+			continue
+		}
+		st, err := sh.adj.ConsumerState(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		_, dlqDue, err := dlqDue(v, c, meta, now)
+		if err != nil {
+			return false, err
+		}
+		coldInflight := !st.Loaded && meta.ShardInflightCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
+		if w := (passWork{consumerExpireWork, id}); !p.finished(w) && (st.Due || dlqDue || coldInflight) {
+			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w)
+		}
+	}
+	return false, nil
+}
+
+// consumerOp commits one request of the operation op of a Consumer on sh, a
+// ConsumerBackfill or a ConsumerExpire. The pass finishes the work w when
+// the answer has no more work. Then, after an expiry, the Consumer can
+// deliver again.
+func (n *Node) consumerOp(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp, w passWork) error {
+	ans, err := n.consumerCommit(ctx, sh, op)
+	if err != nil || ans.More {
+		return err
+	}
+	n.transitions.finish(w)
+	if w.kind == consumerExpireWork {
+		n.consumers.ready(sh, []uint64{w.id})
+	}
+	return nil
+}
+
+// consumerNext returns the earliest time of a change of the Consumers of sh
+// that is not due at the leader time now, as the state v shows it, or
+// noTransition.
+func (n *Node) consumerNext(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (int64, error) {
+	set, err := sh.consumers.at(v)
+	if err != nil {
+		return 0, err
+	}
+	next := int64(noTransition)
+	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
+		meta, found, err := consumerMeta(v, id)
+		if err != nil {
+			return 0, err
 		}
 		if !found {
 			continue
@@ -948,19 +1053,9 @@ func (n *Node) consumerTransitions(ctx context.Context, sh *shardUnit, v *statem
 		if err != nil {
 			return 0, err
 		}
-		dlqAt, dlqDue, err := dlqDue(v, c, meta, now)
+		dlqAt, _, err := dlqDue(v, set.consumers[id], meta, now)
 		if err != nil {
 			return 0, err
-		}
-		coldInflight := !st.Loaded && meta.ShardInflightCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
-		if st.Due || dlqDue || coldInflight {
-			if err := n.repeatConsumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}); err != nil {
-				return 0, err
-			}
-			n.consumers.ready(sh, []uint64{id})
-			if st, err = sh.adj.ConsumerState(ctx, id); err != nil {
-				return 0, err
-			}
 		}
 		if st.HasNextDue {
 			next = min(next, st.NextDue)
@@ -970,19 +1065,6 @@ func (n *Node) consumerTransitions(ctx context.Context, sh *shardUnit, v *statem
 		}
 	}
 	return next, nil
-}
-
-// repeatConsumerOp commits op on sh until its answer has no more work.
-func (n *Node) repeatConsumerOp(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp) error {
-	for {
-		ans, err := n.consumerCommit(ctx, sh, op)
-		if err != nil {
-			return err
-		}
-		if !ans.More {
-			return nil
-		}
-	}
 }
 
 // consumerMeta reads the state of the Consumer id on the shard of v.

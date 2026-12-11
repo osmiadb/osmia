@@ -58,8 +58,10 @@
 // tasks whose class is not paused, so a clock.Virtual fires it on virtual
 // time; and one from clock.NewElapsedTimer, for the earliest end of their
 // durations. When a timer fires, the executor reads the clock and the
-// monotonic clock again, and runs each task whose time came. In the
-// stepped mode, the executor has no timer: a duration is the deadline at
+// monotonic clock again, and runs each task whose time came. A test of the
+// test-only build can stop the clock of the operating system and move it,
+// which fires no timer, so each such move also makes the executor read the
+// clock again. In the stepped mode, the executor has no timer: a duration is the deadline at
 // the time of the clock at the end of the step plus the duration, and the
 // executor compares the deadlines with the clock when the test asks for a
 // step.

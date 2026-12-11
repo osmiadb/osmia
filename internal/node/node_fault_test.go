@@ -117,14 +117,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	// The Journal stops passing entries, and the steps of the Columnar
 	// Store stop, so that only the test calls the State Machine, and no
 	// call runs when the write fails.
-	s.stopRun()
-	for _, sh := range s.shards {
-		if err := sh.run.stage.Stop(); !errors.Is(err, context.Canceled) {
-			t.Fatalf("the journal stopped passing entries with %v, want %v", err, context.Canceled)
-		}
-	}
-	<-s.timed
-	<-s.colDone
+	stopBackground(t, s)
 	// Each entry has one put of 1 MiB. The Table / State layer freezes its
 	// memtable at the first write after the memtable is full, and its
 	// goroutine flushes it. It makes a write wait only when the next

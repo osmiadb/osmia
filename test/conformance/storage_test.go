@@ -140,9 +140,9 @@ type dropCheck struct {
 // checkDroppedTable inserts rows into the tables kept and gone of a new
 // server, so that the data files hold rows of both, drops gone, and stops
 // the server, which makes the drop durable. Then it starts the server again,
-// moves its clock forward by rewriteUrgentAge, and wakes the storage engine
-// with a Query until no file waits for the rewrite of deleted data. Then it
-// stops the server, and reads every file of the storage engine. It returns
+// moves its clock forward by rewriteUrgentAge, and waits until no file
+// waits for the rewrite of deleted data. Then it stops the server, and
+// reads every file of the storage engine. It returns
 // the problems: a file that holds the bytes of a row of gone, no file that
 // holds the bytes of a row of kept, and space that did not come back. The
 // defect switches defects are on in the server of the drop.
@@ -176,16 +176,11 @@ func checkDroppedTable(t *testing.T, defects ...string) dropCheck {
 	three := startStorageServer(t, dir)
 	c.waiting = gauge(t, three.s, "osmia_storage_deleted_data_files")
 	three.advance(rewriteUrgentAge + time.Second)
-	// The engine runs no step on its own time while the clock of the test
-	// stands still, so the close of the view of each Query wakes it. It
-	// rewrites each file whose deleted data is past the urgent age, one
-	// after another, with no wait between them. The Query and /metrics end
-	// the wait when the rewrites end; a server that keeps such a file fails
-	// the test at the limit of the time of the tests.
+	// The engine rewrites each file whose deleted data is past the urgent
+	// age, one after another, with no wait between them. /metrics ends the
+	// wait when the rewrites end; a server that keeps such a file fails the
+	// test at the limit of the time of the tests.
 	for gauge(t, three.s, "osmia_storage_deleted_data_files") != 0 {
-		if got, _ := three.cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT id FROM kept WHERE id = 0"}); got.code != 0 {
-			t.Fatalf("a Query of the kept table = %v, want its rows", got)
-		}
 	}
 	three.stopped(t)
 

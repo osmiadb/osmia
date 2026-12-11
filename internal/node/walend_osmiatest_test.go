@@ -41,14 +41,7 @@ func TestAStartOnAStatePastTheEndOfTheWALStopsWithDataCorrupted(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				n.stopRun()
-				for _, sh := range n.shards {
-					if err := sh.run.stage.Stop(); !errors.Is(err, context.Canceled) {
-						t.Fatalf("the journal stopped with %v", err)
-					}
-				}
-				<-n.timed
-				<-n.colDone
+				stopBackground(t, n)
 				t.Cleanup(func() { testport.SetDefect("commit_without_fsync", false) })
 				for i := range 4 {
 					testport.SetDefect("commit_without_fsync", i >= 2)

@@ -28,8 +28,7 @@ import (
 const columnarTableID = 1 << 20
 
 // columnarNode opens a node on a disk in memory with the clock c and the
-// registry reg, leads it, and stops its loop of the TTL expiry, so that a
-// test runs the expiry itself.
+// registry reg, and leads it.
 func columnarNode(t *testing.T, c clock.Clock, reg *metrics.Registry) (*Node, vfs.FS) {
 	t.Helper()
 	h, _, codes := testHalter()
@@ -49,8 +48,6 @@ func columnarNode(t *testing.T, c clock.Clock, reg *metrics.Registry) (*Node, vf
 	if _, err := n.Lead(t.Context()); err != nil {
 		t.Fatalf("lead: %v", err)
 	}
-	n.stopExpiry()
-	<-n.expiryDone
 	return n, fsys
 }
 

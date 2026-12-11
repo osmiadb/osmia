@@ -11,11 +11,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // keyedRun is a batch with an idempotency key that a test sends: its tenant
@@ -326,7 +329,7 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	}
 	wantRecords(t, metrics, 2, -1)
 	c.set(t0.Add(time.Second))
-	if err := l.removeExpired(t.Context()); err != nil {
+	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := readRecord(t, e, "short"); ok {
@@ -362,14 +365,14 @@ func TestARemovalLeavesTheKeyOfATransactionInProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	release, _ := l.inProgress.try(key)
-	if err := l.removeExpired(t.Context()); err != nil {
+	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := readRecord(t, e, "k"); !ok {
 		t.Fatal("the removal removed the record of a key in progress")
 	}
 	release()
-	if err := l.removeExpired(t.Context()); err != nil {
+	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := readRecord(t, e, "k"); ok {
@@ -399,8 +402,37 @@ func TestARemovalKeepsTheNewRecordOfAnExpiredKey(t *testing.T) {
 	}
 }
 
-// The removal runs at once, and then every removalInterval, until its
-// context ends.
+// removeAll runs the steps of a removal of the expired records of l until
+// the removal ended, and returns the error of a step that failed.
+func removeAll(ctx context.Context, l *Processor) error {
+	r := l.Removal(func() {})
+	for {
+		next, err := r.Step(ctx)
+		if err != nil || !next.More {
+			return err
+		}
+	}
+}
+
+// removalTask registers the removal of the expired records of l as a task of
+// a new executor on the clock c, and closes the task when the test ends. A
+// step that fails fails the test.
+func removalTask(t *testing.T, l *Processor, c clock.Clock) (*background.Executor, *background.Task) {
+	t.Helper()
+	ex := backgroundtest.New(t, c)
+	var task *background.Task
+	r := l.Removal(func() { task.Wake() })
+	task = ex.Register("idempotency removal", background.Maintenance, r.Step, func(err error) { t.Errorf("a step of the removal failed: %v", err) })
+	t.Cleanup(func() {
+		if err := task.Close(); err != nil {
+			t.Errorf("close the task of the removal: %v", err)
+		}
+	})
+	return ex, task
+}
+
+// The removal runs at once, and then removalInterval of the clock of the
+// leader after the end of the last one.
 func TestTheRemovalRunsEveryInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		metrics := newRecordedMetrics()
@@ -411,37 +443,34 @@ func TestTheRemovalRunsEveryInterval(t *testing.T) {
 			t.Fatal(err)
 		}
 		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
-		ctx, stop := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		var wg sync.WaitGroup
-		wg.Go(func() { done <- l.RemoveExpiredRecords(ctx) })
-		synctest.Wait()
+		ex, task := removalTask(t, l, c)
+		task.Wake()
+		if ran := ex.RunUntilQuiet(); ran["idempotency removal"] == 0 {
+			t.Fatalf("RunUntilQuiet ran %v after the wake, want the steps of the removal", ran)
+		}
 		if _, ok := readRecord(t, e, "k"); !ok {
 			t.Fatal("the first removal removed a valid record")
 		}
-		c.set(t0.Add(time.Hour))
-		sleep(t, removalInterval-time.Nanosecond)
-		synctest.Wait()
+		if quiet, next := ex.Quiet(); !quiet || !next.Equal(t0.Add(removalInterval)) {
+			t.Fatalf("after the first removal, Quiet() = %t, %s, want the next removal at %s", quiet, next, t0.Add(removalInterval))
+		}
+		c.set(t0.Add(removalInterval - time.Nanosecond))
+		ex.RunUntilQuiet()
 		if _, ok := readRecord(t, e, "k"); !ok {
 			t.Fatal("a removal ran before the interval passed")
 		}
-		sleep(t, time.Nanosecond)
-		synctest.Wait()
+		c.set(t0.Add(removalInterval))
+		ex.RunUntilQuiet()
 		if _, ok := readRecord(t, e, "k"); ok {
 			t.Fatal("no removal ran after the interval")
 		}
 		wantRecords(t, metrics, 0, 0)
-		stop()
-		wg.Wait()
-		if err := <-done; err != nil {
-			t.Fatalf("RemoveExpiredRecords = %v after its context ended, want nil", err)
-		}
 	})
 }
 
 // A record whose value does not decode is committed data that the leader
-// cannot read correctly. A batch with its key fails, and the removal returns
-// the error to its owner, which stops the leader.
+// cannot read correctly. A batch with its key fails, and the step of the
+// removal returns the error to its owner, which stops the leader.
 func TestARecordThatDoesNotDecodeFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newEnv(t, true).start(t, &fixedClock{t0})
@@ -457,15 +486,15 @@ func TestARecordThatDoesNotDecodeFails(t *testing.T) {
 		if _, err := (&keyedRun{key: "k", hash: 1}).send(t, l, step("SELECT 1")); err == nil {
 			t.Error("a batch with the key of a record that does not decode ran")
 		}
-		if err := l.RemoveExpiredRecords(t.Context()); err == nil {
+		if err := removeAll(t.Context(), l); err == nil {
 			t.Error("the removal of a record that does not decode returned nil")
 		}
 	})
 }
 
 // A removal whose commit fails with an error of the DB, such as a Journal
-// that is closed, removes the records at the next removal. A removal whose
-// commit fails with another error returns it.
+// that is closed, ends, and removes the records at the next removal. A
+// removal whose commit fails with another error returns it.
 func TestARemovalThatFailsToCommit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t, true)
@@ -474,25 +503,15 @@ func TestARemovalThatFailsToCommit(t *testing.T) {
 		(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
 		c.set(t0.Add(time.Hour))
 		e.log.appendErr = journal.ErrClosed
-		ctx, stop := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		var wg sync.WaitGroup
-		wg.Go(func() { done <- l.RemoveExpiredRecords(ctx) })
-		synctest.Wait()
-		if len(done) != 0 {
-			t.Fatalf("the removal returned %v after a commit that the closed Journal refused, want a wait for the next removal", <-done)
-		}
-		stop()
-		wg.Wait()
-		if err := <-done; err != nil {
-			t.Fatalf("RemoveExpiredRecords = %v after its context ended, want nil", err)
+		if err := removeAll(t.Context(), l); err != nil {
+			t.Fatalf("the removal returned %v after a commit that the closed Journal refused, want its end", err)
 		}
 		if _, ok := readRecord(t, e, "k"); !ok {
 			t.Fatal("the removal that failed removed the record")
 		}
 
 		e.log.appendErr = errors.New("the disk failed")
-		if err := l.RemoveExpiredRecords(t.Context()); err == nil {
+		if err := removeAll(t.Context(), l); err == nil {
 			t.Fatal("the removal returned nil after a commit that failed with an error outside the DB")
 		}
 	})
@@ -664,7 +683,7 @@ func TestARemovalHoldsNoLiveSnapshot(t *testing.T) {
 	c.set(t0.Add(time.Hour))
 	reads := &snapshotsAtReads{Storage: l.storage, l: l}
 	l.storage = reads
-	if err := l.removeExpired(t.Context()); err != nil {
+	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := readRecord(t, e, "k"); ok {
@@ -894,7 +913,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 	batchKV := kvRecordBytes("batch-metric")
 	wantRecords(t, metrics, 2, itKV+batchKV)
 
-	// 3. Expire both records. Overwrite "it-metric" (without RemoveExpiredRecords)
+	// 3. Expire both records. Overwrite "it-metric" (without a removal)
 	// and verify exact zero-drift replacement, then remove both via removeRecords
 	// and verify the byte metric returns to exact 0.
 	c.set(t0.Add(2 * time.Second))
@@ -918,7 +937,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 
 	// Expire the replacement and run full removeExpired.
 	c.set(t0.Add(5 * time.Second))
-	if err := l.removeExpired(t.Context()); err != nil {
+	if err := removeAll(t.Context(), l); err != nil {
 		t.Fatal(err)
 	}
 	wantRecords(t, metrics, 0, 0)

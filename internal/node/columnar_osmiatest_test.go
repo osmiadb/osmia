@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -43,6 +45,21 @@ func rowEntry(t *testing.T, seq uint64, sec int64, size int) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// stopBackground stops the runs of the Journals of n, and closes the
+// checkpoint by time and the steps of the Columnar Stores, as Close does
+// before its checkpoint, so that only the test calls the State Machines.
+func stopBackground(t *testing.T, n *Node) {
+	t.Helper()
+	for _, sh := range n.shards {
+		if err := sh.run.stage.Stop(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("the journal of shard %q stopped with %v, want %v", sh.id, err, context.Canceled)
+		}
+	}
+	if err := errors.Join(closeTask("checkpoint by time", n.checkpointTask), n.columnar.close()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // closeStopped closes the parts of a node whose run loops the test stopped,
@@ -86,14 +103,7 @@ func TestARestartAppliesTheEntriesOfADayWithTheUnmergedPartsOfAStall(t *testing.
 		}
 		// The Journal passes no entry, and no step runs, as after the
 		// start of Close.
-		n.stopRun()
-		for _, sh := range n.shards {
-			if err := sh.run.stage.Stop(); !errors.Is(err, context.Canceled) {
-				t.Fatalf("the journal stopped with %v", err)
-			}
-		}
-		<-n.timed
-		<-n.colDone
+		stopBackground(t, n)
 		const parts = 12
 		for i := range parts + 1 {
 			size := 5000
@@ -278,4 +288,57 @@ func TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A step of the Columnar Stores that cannot read its parts stops the
+// process through the stop function of the node. The executor runs in the
+// stepped mode, so that no merge reads the parts before the disk fails.
+func TestAFailedStepOfTheColumnarStoresStopsTheProcess(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	synctest.Test(t, func(t *testing.T) {
+		errDisk := errors.New("the disk failed")
+		var failing atomic.Bool
+		fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, name string) error {
+			if failing.Load() && class == vfs.ClassRead && strings.Contains(name, "/columnar/") {
+				return errDisk
+			}
+			return nil
+		})
+		ex := background.New(background.Options{Clock: clock.Real{}, Stepped: true})
+		calls := &stopCalls{}
+		n, err := Open(Options{FS: fsys, Dir: "data", Clock: clock.Real{}, Stop: calls.stop, Executor: ex})
+		if err != nil {
+			t.Fatalf("open the node: %v", err)
+		}
+		defer func() {
+			failing.Store(false)
+			if err := n.Close(context.Background(), false); !errors.Is(err, errDisk) {
+				t.Errorf("close the node after the failed step = %v, want an error with %v", err, errDisk)
+			}
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if _, err := n.Lead(t.Context()); err != nil {
+			t.Fatalf("lead: %v", err)
+		}
+		createAppendOnlyTable(t, n, 0)
+		day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		const parts, rows = 3, 200
+		for i := range parts {
+			times := make([]time.Time, rows)
+			for j := range times {
+				times[j] = day.Add(time.Duration(i*rows+j) * time.Second)
+			}
+			appendEvents(t, n, times...)
+		}
+		failing.Store(true)
+		if ran := ex.RunUntilQuiet(); ran["columnar steps"] == 0 {
+			t.Fatalf("RunUntilQuiet ran %v, want a step of the columnar store", ran)
+		}
+		if got := calls.with("columnar store"); len(got) != 1 || !errors.Is(got[0], errDisk) {
+			t.Errorf("the stops are %v, want one of a step of the columnar store with %v", calls.errs, errDisk)
+		}
+	})
 }

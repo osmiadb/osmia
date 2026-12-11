@@ -65,9 +65,9 @@ func (s *CatalogSyncer) RecordDelta(version logentry.LSN, mutations []logentry.M
 		return err
 	}
 	for _, id := range dropped {
-		s.node.consumers.drop(id)
+		err = errors.Join(err, s.node.consumers.drop(id))
 	}
-	return nil
+	return err
 }
 
 // recordDelta records the catalog delta of mutations at version and returns
@@ -416,7 +416,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		}
 		// The change can add a Consumer, or change where it starts, and
 		// the pass of the transitions backfills it.
-		signal(s.node.transitionWake)
+		s.node.transitions.wake()
 		return nil
 	}
 }

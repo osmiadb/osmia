@@ -118,8 +118,8 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	// Store stop, so that only the test calls the State Machine, and no
 	// call runs when the write fails.
 	s.stopRun()
-	for range s.shards {
-		if err := <-s.ran; !errors.Is(err, context.Canceled) {
+	for _, sh := range s.shards {
+		if err := sh.run.stage.Stop(); !errors.Is(err, context.Canceled) {
 			t.Fatalf("the journal stopped passing entries with %v, want %v", err, context.Canceled)
 		}
 	}

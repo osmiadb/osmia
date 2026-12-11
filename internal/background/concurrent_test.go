@@ -291,6 +291,85 @@ func TestQuietWaitsForTheStages(t *testing.T) {
 	}
 }
 
+// chained is a stage of a test that does one unit of work: it waits until
+// it gets the unit, and then until the test lets it do the unit. next, when
+// not nil, gets a unit from it before its own unit counts as done.
+type chained struct {
+	got, let, did chan struct{}
+	next          *chained
+}
+
+func newChained(next *chained) *chained {
+	return &chained{got: make(chan struct{}), let: make(chan struct{}), did: make(chan struct{}), next: next}
+}
+
+func (c *chained) loop(ctx context.Context) error {
+	<-c.got
+	<-c.let
+	if c.next != nil {
+		close(c.next.got)
+	}
+	close(c.did)
+	<-ctx.Done()
+	return nil
+}
+
+// caughtUp is closed at once while the stage has no unit, and else when it
+// did the unit.
+func (c *chained) caughtUp() <-chan struct{} {
+	if !closed(c.got) {
+		none := make(chan struct{})
+		close(none)
+		return none
+	}
+	return c.did
+}
+
+// A stage can give work to a stage that started before it, which
+// RunUntilQuiet waited for already. RunUntilQuiet returns only after that
+// work too.
+func TestRunUntilQuietWaitsForTheWorkThatALaterStageGives(t *testing.T) {
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ex := background.New(background.Options{Clock: frozen(), Stepped: m.stepped})
+				down := newChained(nil)
+				up := newChained(down)
+				downStage := ex.Stage("down", down.loop, down.caughtUp)
+				upStage := ex.Stage("up", up.loop, up.caughtUp)
+				close(up.got)
+				quiet := make(chan struct{})
+				go func() {
+					ex.RunUntilQuiet()
+					close(quiet)
+				}()
+				synctest.Wait()
+				close(up.let)
+				synctest.Wait()
+				if closed(quiet) {
+					t.Fatal("RunUntilQuiet returned while the stage that started first holds the work that the later stage gave it")
+				}
+				close(down.let)
+				synctest.Wait()
+				if !closed(quiet) {
+					t.Fatal("RunUntilQuiet did not return after each stage did its work")
+				}
+				if quiet, _ := ex.Quiet(); !quiet {
+					t.Fatal("Quiet() = false after each stage did its work")
+				}
+				for _, s := range []*background.Stage{upStage, downStage} {
+					if err := s.Stop(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := ex.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
 func TestStageThatReturnedIsCaughtUp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ex := background.New(background.Options{Clock: frozen()})

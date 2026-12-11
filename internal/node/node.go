@@ -185,6 +185,7 @@ type shardUnit struct {
 	id       string
 	log      journal.Log
 	machine  *statemachine.Machine
+	run      *journalRun
 	applyMu  sync.Mutex
 	saved    logentry.LSN
 	syncGate chan struct{}
@@ -229,7 +230,6 @@ type Node struct {
 	durable     bool
 	amount      int64
 	stopRun     context.CancelFunc
-	ran         chan error
 	failed      chan error
 	stopOnce    sync.Once
 	stopCh      chan struct{}
@@ -476,7 +476,6 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		durable:    durable,
 		amount:     o.CheckpointAmount,
 		stopRun:    stopRun,
-		ran:        make(chan error, len(shards)),
 		failed:     failed,
 		stopCh:     make(chan struct{}),
 		o:          o,
@@ -504,13 +503,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		o.Metrics.ObserveColumnar(n.columnarMetrics)
 	}
 	for _, sh := range n.shards {
-		go func(shard *shardUnit) {
-			err := shard.log.Run(ctx, shardApplier{n: n, sh: shard})
-			if ctx.Err() == nil {
-				n.recordFailure(err)
-			}
-			n.ran <- err
-		}(sh)
+		sh.run = startJournalRun(n, sh)
 	}
 	go n.keepTime(ctx)
 	go n.runColumnarSteps(ctx)
@@ -879,8 +872,8 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 		}
 	}
 	n.stopRun()
-	for range n.shards {
-		rerr := <-n.ran
+	for _, sh := range n.shards {
+		rerr := sh.run.stage.Stop()
 		if !errors.Is(rerr, context.Canceled) {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}

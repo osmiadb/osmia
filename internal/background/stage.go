@@ -23,7 +23,9 @@ type Stage struct {
 // Stage starts loop on a goroutine, in both modes, and returns the stage.
 // The context of loop ends at Stop. caughtUp returns a channel that is
 // closed once the stage did the work that it had when caughtUp was called.
-// The executor is not quiet while that channel is open. A nil caughtUp means
+// The executor is not quiet while that channel is open. A stage that gives
+// work to another stage gives it before its own channel closes, so that the
+// executor sees the work in one of the two. A nil caughtUp means
 // that the stage never holds work that quiet waits for. A stage that
 // returned holds no work. Stage panics on a closed executor, and when loop
 // is nil.

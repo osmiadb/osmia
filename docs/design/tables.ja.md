@@ -36,7 +36,7 @@ CREATE TABLE invoices (
 ```
 
 * DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造と行単位の規則：列・主キー・制約・リンク・索引・通常テーブルの行 `TTL`）、`)` 直後のスコープ句（配置・可視性スコープ `TENANT KEY` / `SHARED`）、および末尾の運用設定 `WITH (<項目> = <値>, ...)`（コンテナ全体の保持・容量ポリシー。通常テーブルは持たず、Append-Only テーブル・Stream・Queue が持つ）の 4 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、および通常テーブルでの閉じ括弧後の `TTL` や `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、行の `TTL (<timestamp式>)`、列の `TTL (<timestamp式>) SET <式>`）は、すべて `(...)` の中で外側のかっこを必須とする形に統一する。
-* 列は名前と型を持つ。列は既定で `NULL` を許さない（[NULL](types.ja.md#null)）。
+* 列は名前と型を持つ。列は既定で `NULL` を許さず、列の型（および列内の `Struct` のフィールドの型）に `Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
 * 後置句 `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
 * 後置句 `SHARED` で、テナントを指定した `Query`（および `CROSS TENANT` クエリ）やトランザクションからも `SELECT` できる共有マスタテーブルを宣言できる。規則は[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)にある。
@@ -228,7 +228,7 @@ CREATE TABLE orders (
   id       UUID DEFAULT uuidv7(),
   body     JSON,
   customer STRING AS (body->>'customer_id') STORED,
-  tags     Array(STRING) AS (CAST(body->'tags' AS Array(STRING))) STORED,
+  tags     Array(STRING) AS (COALESCE(CAST(body->'tags' AS Array(STRING)), ARRAY[])) STORED,
   ...
   PRIMARY KEY (id),
   INDEX (customer),

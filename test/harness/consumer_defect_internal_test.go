@@ -141,6 +141,13 @@ func (d *consumerDrive) advance(by time.Duration) error {
 	return err
 }
 
+// holdExpiry turns the clock fault delivery_expiry_hold of the server on or
+// off: while it is on, the server ends no delivery whose ack_wait passed.
+func (d *consumerDrive) holdExpiry(on bool) error {
+	_, err := d.s.ctl.do(controlRequest{Op: "fault", Kind: "clock", Name: testports.DeliveryExpiryHold.Name(), On: on})
+	return err
+}
+
 // expired sends Queries of the events in process of c_fan until none is in
 // process with a deadline that passed: the server ends such a delivery in
 // its next pass over the times of its Consumers.
@@ -212,11 +219,16 @@ func TestRunFaultsReportsAnAcknowledgedEventDeliveredAgain(t *testing.T) {
 // TestRunFaultsReportsASettlementAfterItsAckWait runs an ACK of a delivery
 // of c_fan after its ack_wait passed, with a defect of the Adjudicator: a
 // settlement of a delivery whose ack_wait passed still takes effect. The
-// worker keeps the delivery, moves the clock past its deadline, and ACKs it
-// at once, and the check of the Consumers reports EV-4 for the settlement
-// that commits after the deadline of its delivery.
+// worker keeps the delivery, moves the clock past its deadline, and ACKs it,
+// and the check of the Consumers reports EV-4 for the settlement that
+// commits after the deadline of its delivery. The server holds the end of
+// the deliveries whose ack_wait passed until the ACK returned, so the ACK
+// comes before the end of its delivery in every run.
 func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 	checkDefect(t, "ack_after_expiry", ofInvariant("EV-4"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
+		if err := d.holdExpiry(true); err != nil {
+			return err
+		}
 		if err := d.send(ctx, d.events(d.l.tenants[0], cwJobType, 1, 8, "")); err != nil {
 			return err
 		}
@@ -230,7 +242,10 @@ func TestRunFaultsReportsASettlementAfterItsAckWait(t *testing.T) {
 		if err := d.advance(consumerJump); err != nil {
 			return err
 		}
-		return d.settle(ctx, SettleAck, got...)
+		if err := d.settle(ctx, SettleAck, got...); err != nil {
+			return err
+		}
+		return d.holdExpiry(false)
 	}))
 }
 

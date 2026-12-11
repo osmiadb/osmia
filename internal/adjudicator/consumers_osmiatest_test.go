@@ -106,6 +106,36 @@ func TestTheDefectAckAfterExpiryTakesAStaleReceipt(t *testing.T) {
 	}
 }
 
+// The clock fault delivery_expiry_hold holds the end of a delivery whose
+// ack_wait passed: while it is on, neither a ConsumerExpire nor a
+// ConsumerDeliver ends it, and the ConsumerDeliver delivers no other event.
+// Once the fault is off, a ConsumerExpire ends it.
+func TestTheFaultDeliveryExpiryHoldKeepsAnExpiredDeliveryInProcess(t *testing.T) {
+	testport.SetFault(testport.Clock, "delivery_expiry_hold", true)
+	t.Cleanup(func() { testport.SetFault(testport.Clock, "delivery_expiry_hold", false) })
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	m := &countMetrics{counts: map[uint64]ConsumerCounts{}}
+	e.a.streams.cons.metrics = m
+	e.mustCommit(t, e.event(1, "a", "e1", ""), e.event(1, "b", "e2", ""))
+	if ds := e.deliver(t, c, 1); len(ds) != 1 {
+		t.Fatalf("the Consumer delivered %d events, want 1", len(ds))
+	}
+	e.clk.add(time.Minute)
+	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if ds := e.deliver(t, c, 1); len(ds) != 0 {
+		t.Fatalf("with the fault on, the deliveries after the deadline are %+v, want none", ds)
+	}
+	if got := m.of(c.ID); got.Expired != 0 {
+		t.Fatalf("with the fault on, %d deliveries ended after their deadline, want none", got.Expired)
+	}
+	testport.SetFault(testport.Clock, "delivery_expiry_hold", false)
+	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if got := m.of(c.ID); got.Expired != 1 {
+		t.Fatalf("with the fault off, %d deliveries ended after their deadline, want 1", got.Expired)
+	}
+}
+
 // Over its budget, a Consumer that walks its tenants goes on with the scan
 // of a tenant past a long run of held events in the next decision, so the
 // event of a free key after the run and the tenants after it are delivered,

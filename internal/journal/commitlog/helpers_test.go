@@ -11,10 +11,12 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 const dir = "/commitlog"
@@ -33,8 +35,13 @@ func payloads(shard string, from, to int) [][]byte {
 	return out
 }
 
+// mustOpen opens the CommitLog in dir on fsys with opts, on an executor of
+// backgroundtest when opts has none, and closes it at the end of the test.
 func mustOpen(t *testing.T, fsys vfs.FS, opts Options) *CommitLog {
 	t.Helper()
+	if opts.Executor == nil {
+		opts.Executor = backgroundtest.New(t, clock.Real{})
+	}
 	c, err := Open(fsys, dir, opts)
 	if err != nil {
 		t.Fatalf("Open: %v", err)

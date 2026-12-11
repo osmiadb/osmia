@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -29,10 +30,8 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
 		counts := map[string]int{}
-		armed, blocked := false, false
-		release := make(chan struct{})
-		endSync := sync.OnceFunc(func() { close(release) })
-		defer endSync()
+		counting := false
+		gates := newSyncGates(1)
 
 		clk := clock.NewVirtual(clock.Real{})
 		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
@@ -40,23 +39,17 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 			t.Fatalf("NewRegistry: %v", err)
 		}
 
-		fsys := &hookFS{FS: vfs.NewMem(), hook: func(op, _ string) error {
+		fsys := &hookFS{FS: vfs.NewMem(), hook: func(op, path string) error {
 			mu.Lock()
-			if !armed {
-				mu.Unlock()
-				return nil
+			if counting {
+				counts[op]++
 			}
-			counts[op]++
-			block := op == opSync && !blocked
-			blocked = blocked || block
 			mu.Unlock()
-			if block {
-				<-release
-			}
-			return nil
+			return gates.hook(op, path)
 		}}
 
 		c := mustOpen(t, fsys, Options{Clock: clk, Metrics: reg})
+		gates.freeAtEnd(t)
 		s0 := mustShard(t, c, "meta")
 		s1 := mustShard(t, c, "shard_0")
 		s2 := mustShard(t, c, "shard_1")
@@ -68,19 +61,13 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 		appendCommitted(t, s2, payload("shard_1", 1))
 
 		mu.Lock()
-		armed = true
+		counting = true
 		mu.Unlock()
+		gates.arm()
 
-		// First write triggers sync and blocks on release.
+		// The first write starts a sync, which the gate holds.
 		mustAppend(t, s0, payload("meta", 2))
-		synctest.Wait()
-
-		mu.Lock()
-		inSync := blocked
-		mu.Unlock()
-		if !inSync {
-			t.Fatal("CommitLog did not enter first sync")
-		}
+		<-gates.entered[0]
 
 		// Queue entries across all three shards while the first sync is blocked.
 		mustAppend(t, s0, payload("meta", 3))
@@ -110,7 +97,7 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 		if _, err := clk.Advance(15 * time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
-		endSync()
+		gates.free(0)
 
 		if err := s0.WaitCommitted(t.Context(), 3); err != nil {
 			t.Fatalf("s0.WaitCommitted(3): %v", err)
@@ -123,7 +110,7 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 		}
 
 		mu.Lock()
-		armed = false
+		counting = false
 		writes, syncs := counts[opWrite], counts[opSync]
 		mu.Unlock()
 		if writes != 2 || syncs != 2 {
@@ -389,7 +376,7 @@ func TestOpenReportsCorruptedData(t *testing.T) {
 	}
 	wantCorrupted := func(t *testing.T, fsys vfs.FS, what string) {
 		t.Helper()
-		c, err := Open(fsys, dir, Options{SegmentSize: 1})
+		c, err := Open(fsys, dir, Options{SegmentSize: 1, Executor: backgroundtest.New(t, clock.Real{})})
 		if !errors.Is(err, journal.ErrDataCorrupted) {
 			if err == nil {
 				mustClose(t, c)
@@ -543,7 +530,7 @@ func TestOpenFormatVersionLockAndDirErrors(t *testing.T) {
 	t.Run("LOCK contention", func(t *testing.T) {
 		fsys := vfs.NewMem()
 		mustOpen(t, fsys, Options{})
-		if c2, err := Open(fsys, dir, Options{}); err == nil {
+		if c2, err := Open(fsys, dir, Options{Executor: backgroundtest.New(t, clock.Real{})}); err == nil {
 			mustClose(t, c2)
 			t.Fatal("second Open succeeded while locked")
 		} else if errors.Is(err, journal.ErrDataCorrupted) || errors.Is(err, journal.ErrWriteFailed) {
@@ -963,7 +950,7 @@ func TestScanShard(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		c, err := Open(liveFS, liveDir, Options{SegmentSize: 80})
+		c, err := Open(liveFS, liveDir, Options{SegmentSize: 80, Executor: backgroundtest.New(t, clock.Real{})})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1020,7 +1007,7 @@ func TestScanShard(t *testing.T) {
 
 		// Opening the archived segments records checkpointed=4 in the later
 		// segment headers, yet ScanShard replays from LSN 1.
-		archived, err := Open(archiveFS, archiveDir, Options{})
+		archived, err := Open(archiveFS, archiveDir, Options{Executor: backgroundtest.New(t, clock.Real{})})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1034,7 +1021,7 @@ func TestScanShard(t *testing.T) {
 
 		// Opening only the live directory (whose LSN 1..4 segments were deleted)
 		// fails ScanShard with ErrDataCorrupted.
-		live, err := Open(liveFS, liveDir, Options{})
+		live, err := Open(liveFS, liveDir, Options{Executor: backgroundtest.New(t, clock.Real{})})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1069,28 +1056,9 @@ func TestScanShard(t *testing.T) {
 
 func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var mu sync.Mutex
-		armed, blocked := false, false
-		release := make(chan struct{})
-		endSync := sync.OnceFunc(func() { close(release) })
-		defer endSync()
-
-		fsys := &hookFS{FS: vfs.NewMem(), hook: func(op, _ string) error {
-			mu.Lock()
-			if !armed {
-				mu.Unlock()
-				return nil
-			}
-			block := op == opSync && !blocked
-			blocked = blocked || block
-			mu.Unlock()
-			if block {
-				<-release
-			}
-			return nil
-		}}
-
-		c := mustOpen(t, fsys, Options{})
+		gates := newSyncGates(1)
+		c := mustOpen(t, &hookFS{FS: vfs.NewMem(), hook: gates.hook}, Options{})
+		gates.freeAtEnd(t)
 		sMeta := mustShard(t, c, "meta")
 		s0 := mustShard(t, c, "shard_0")
 		s1 := mustShard(t, c, "shard_1")
@@ -1099,16 +1067,13 @@ func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
 		appendCommitted(t, s0, payload("shard_0", 1))
 		appendCommitted(t, s1, payload("shard_1", 1))
 
-		mu.Lock()
-		armed = true
-		mu.Unlock()
-
+		gates.arm()
 		mustAppend(t, sMeta, payload("meta", 2))
-		synctest.Wait()
+		<-gates.entered[0]
 
 		mustAppend(t, s0, payload("shard_0", 2))
 		mustAppend(t, s1, payload("shard_1", 2))
-		endSync()
+		gates.free(0)
 
 		if err := s0.WaitCommitted(t.Context(), 2); err != nil {
 			t.Fatal(err)

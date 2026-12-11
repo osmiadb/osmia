@@ -3,7 +3,6 @@
 package commitlog
 
 import (
-	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -67,45 +66,23 @@ func TestDropsSecondShardDefectPort(t *testing.T) {
 		testport.SetDefect("commitlog_drops_second_shard", true)
 		defer testport.SetDefect("commitlog_drops_second_shard", false)
 
-		var mu sync.Mutex
-		armed, blocked := false, false
-		release := make(chan struct{})
-		endSync := sync.OnceFunc(func() { close(release) })
-		defer endSync()
-
+		gates := newSyncGates(1)
 		mem := vfs.NewMem()
-		fsys := &hookFS{FS: mem, hook: func(op, _ string) error {
-			mu.Lock()
-			if !armed {
-				mu.Unlock()
-				return nil
-			}
-			block := op == opSync && !blocked
-			blocked = blocked || block
-			mu.Unlock()
-			if block {
-				<-release
-			}
-			return nil
-		}}
-
-		c := mustOpen(t, fsys, Options{})
+		c := mustOpen(t, &hookFS{FS: mem, hook: gates.hook}, Options{})
+		gates.freeAtEnd(t)
 		s0 := mustShard(t, c, "meta")
 		s1 := mustShard(t, c, "shard_0")
 		appendCommitted(t, s0, payload("meta", 1))
 		appendCommitted(t, s1, payload("shard_0", 1))
 
-		mu.Lock()
-		armed = true
-		mu.Unlock()
-
+		gates.arm()
 		mustAppend(t, s0, payload("meta", 2))
-		synctest.Wait()
+		<-gates.entered[0]
 
 		// Queue entries for both shards in the same group frame.
 		mustAppend(t, s0, payload("meta", 3))
 		mustAppend(t, s1, payload("shard_0", 2))
-		endSync()
+		gates.free(0)
 
 		if err := s0.WaitCommitted(t.Context(), 3); err != nil {
 			t.Fatal(err)
@@ -113,9 +90,6 @@ func TestDropsSecondShardDefectPort(t *testing.T) {
 		if err := s1.WaitCommitted(t.Context(), 2); err != nil {
 			t.Fatal(err)
 		}
-		mu.Lock()
-		armed = false
-		mu.Unlock()
 		mustClose(t, c)
 
 		// After restart, shard_0's entry 2 was dropped from the frame despite

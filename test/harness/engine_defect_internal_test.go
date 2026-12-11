@@ -4,10 +4,12 @@ package harness
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"syscall"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
 )
 
@@ -28,21 +30,30 @@ func processLoad(ctx context.Context, root string, s Seed, defects []string) (*R
 	})(ctx, root, s, defects)
 }
 
-// crashPointsInProcess is the run of the crash points of the scenario of
-// the Log Layer and the State Machine in this process, at each boundary of
-// its recording.
-func crashPointsInProcess(ctx context.Context, root string, s Seed, _ []string) (*Result, int, error) {
-	return runCrashPoints(ctx, root, s, runtime.GOMAXPROCS(0))
-}
+// putsRun is a crash scenario of the Log Layer and the State Machine in
+// which one worker puts a new key in each entry, and the State Machine
+// makes a checkpoint after every second entry. Each checkpoint flushes a
+// memtable that holds rows alone, so the item that a flush leaves out is a
+// row. A put applies on any state, so a start after a crash applies the
+// later entries, and the harness checks the layer that it opened.
+var putsRun = func() crashRun {
+	ops := make([]plannedOp, 6)
+	for i := range ops {
+		ops[i] = plannedOp{mutations: []logentry.Mutation{logentry.TablePut{Key: fmt.Appendf(nil, "k%02d", i), Value: fmt.Appendf(nil, "w0.%d.0", i)}}}
+	}
+	return crashRun{load: load{workers: [][]plannedOp{ops}}, every: 2}
+}()
 
-// TestRunFaultsReportsAFlushThatDropsAnItem runs the crash points of the
-// scenario in this process with a defect of the flush: it leaves out the
+// TestRunFaultsReportsAFlushThatDropsAnItem runs the crash points of
+// putsRun in this process with a defect of the flush: it leaves out the
 // first item that it would write, and still writes the applied record of
-// its memtable. The scenario flushes, and a crash after the flush opens a
-// Table / State layer that names batches whose writes it does not hold.
-// The harness reports SE-1.
+// its memtable. The first checkpoint flushes, and a crash after the flush
+// opens a Table / State layer that names the batch of the row that the
+// flush left out, without the row. The harness reports SE-1.
 func TestRunFaultsReportsAFlushThatDropsAnItem(t *testing.T) {
-	checkDefect(t, "flush_drops_an_item", ofInvariant("SE-1"), crashPointsInProcess)
+	checkDefect(t, "flush_drops_an_item", ofInvariant("SE-1"), func(ctx context.Context, root string, s Seed, _ []string) (*Result, int, error) {
+		return runCrashPointsOf(ctx, root, s, runtime.GOMAXPROCS(0), putsRun)
+	})
 }
 
 // TestRunFaultsReportsASnapshotThatReadsLaterBatches runs the load in a

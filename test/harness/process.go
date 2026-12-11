@@ -41,12 +41,19 @@ const ProcessLogLayer = "wal"
 
 // Life is one life of the DB in a run in child processes.
 type Life struct {
-	// Load says that the life runs the load of the seed on the empty data
-	// directory. Only the first life can have it. The history of the run is
-	// the history of this life. A life without Load reads back every
-	// committed entry, and applies the entries to a new State Machine, as a
-	// server does when it starts.
+	// Load says that the life runs the load of the seed, or Script, on the
+	// empty data directory. Only the first life can have it. The history of
+	// the run is the history of this life. A life without Load reads back
+	// every committed entry, and applies the entries to a new State Machine,
+	// as a server does when it starts.
 	Load bool
+	// Script, when it is not nil, holds the entries that a life with Load
+	// appends in place of the load of the seed: one worker appends them one
+	// after the other, and waits for the commit of each. Each is an entry
+	// that logentry.EncodeEntry encodes. The leader of the life gives it its
+	// leader time, the positions of its stream appends, and the first
+	// sequence numbers of its Columnar appends.
+	Script [][]byte
 	// Foreign holds the bytes of entries that a life with Load appends after
 	// the load, as another build of the DB does. The State Machine of the
 	// life does not apply them, and the history does not have them.
@@ -204,6 +211,7 @@ type childSpec struct {
 	Seed       Seed        `json:"seed"`
 	Data       string      `json:"data"`
 	Load       bool        `json:"load"`
+	Script     [][]byte    `json:"script,omitempty"`
 	Foreign    [][]byte    `json:"foreign,omitempty"`
 	TornTail   bool        `json:"torn_tail,omitempty"`
 	Disk       []DiskFault `json:"disk,omitempty"`
@@ -290,8 +298,8 @@ func (cfg ProcessConfig) check() error {
 		if life.Load && i > 0 {
 			return fmt.Errorf("life %d has Load, and only the first life runs the load", i)
 		}
-		if !life.Load && (len(life.Foreign) > 0 || life.TornTail) {
-			return fmt.Errorf("life %d has Foreign or TornTail without Load", i)
+		if !life.Load && (len(life.Foreign) > 0 || life.TornTail || life.Script != nil) {
+			return fmt.Errorf("life %d has Foreign, Script, or TornTail without Load", i)
 		}
 		for _, f := range life.Disk {
 			if f.Op != DiskWrite && f.Op != DiskSync && f.Op != DiskRead {
@@ -417,7 +425,7 @@ func runLives(ctx context.Context, cfg ProcessConfig, dir string, res *Result) e
 			}
 		}
 		spec := childSpec{
-			Seed: cfg.Seed, Data: dataDir, Load: life.Load, Foreign: life.Foreign, TornTail: life.TornTail, Disk: life.Disk,
+			Seed: cfg.Seed, Data: dataDir, Load: life.Load, Script: life.Script, Foreign: life.Foreign, TornTail: life.TornTail, Disk: life.Disk,
 			Checkpoint: life.Checkpoint, Defects: cfg.Defects, History: historyPath,
 			Trace: filepath.Join(dir, fmt.Sprintf("life-%d.trace", i)), Out: filepath.Join(dir, fmt.Sprintf("life-%d.json", i)),
 		}

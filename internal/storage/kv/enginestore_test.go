@@ -401,3 +401,39 @@ func TestTheStageOfTheFlushesRunsNoPassBeforeAWake(t *testing.T) {
 		}
 	})
 }
+
+// The stage of the flushes wakes the task of the store before it reports
+// that it caught up, so that a wait for a quiet executor that the end of a
+// pass lets return finds the work that the flush left for the task. The
+// function of the test holds the stage after it reported that it caught
+// up: a wake after that point would not reach the task before the wait
+// returns.
+func TestTheStageOfTheFlushesWakesTheTaskBeforeItCatchesUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := backgroundtest.New(t, v)
+		hold := make(chan struct{})
+		release := sync.OnceFunc(func() { close(hold) })
+		o := kv.WithFlushPassEnd(kv.Options{Clock: v, Group: keyspace.Group, Executor: ex}, func() { <-hold })
+		s, err := kv.Open(vfs.NewMem(), "kv", o)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+		t.Cleanup(release)
+		ex.RunUntilQuiet()
+
+		writeKeys(t, s, 0, 1)
+		if err := s.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		if n := ex.RunUntilQuiet()["kv store kv"]; n == 0 {
+			t.Errorf("after the pass of a Flush, the task of the store ran no step")
+		}
+	})
+}

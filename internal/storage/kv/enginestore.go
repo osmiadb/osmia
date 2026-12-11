@@ -69,8 +69,11 @@ type Options struct {
 	fixed *base.Fixed
 	// flushPass, when it is not nil, is called by the stage of the flushes
 	// at the start of each pass, while the stage reports that it holds
-	// work, for a test that holds a pass there.
-	flushPass func()
+	// work, for a test that holds a pass there. flushPassEnd, when it is
+	// not nil, is called by the stage at the end of each pass, after the
+	// stage reports that it caught up, for a test that holds the stage
+	// there.
+	flushPass, flushPassEnd func()
 }
 
 // EngineStore is the Store on the storage engine of this module, as the
@@ -110,8 +113,8 @@ type EngineStore struct {
 	// when none waits.
 	flushWanted, flushBusy bool
 	caught                 chan struct{}
-	// flushPass is Options.flushPass.
-	flushPass func()
+	// flushPass and flushPassEnd are those of Options.
+	flushPass, flushPassEnd func()
 	// roomRetry is the reading of Executor.Elapsed at which the stage reads
 	// the free space again, while flushNoRoom is true: the stage found no
 	// room for its step, and the task wakes it at that time.
@@ -223,7 +226,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		pool: pool, ownsPool: ownsPool,
 		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
 		flushWake: make(chan struct{}, 1), broken: make(chan struct{}),
-		flushPass: o.flushPass,
+		flushPass: o.flushPass, flushPassEnd: o.flushPassEnd,
 	}
 	e, err := engine.Open(engine.Options{
 		FS: fsys, Dir: dir, Fixed: fixed, Group: o.Group, Clock: o.Clock,
@@ -467,6 +470,12 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 			s.flushPass()
 		}
 		ran, err := s.flushSteps()
+		// The task gets the work that the steps left before the stage
+		// reports that it caught up, so that a wait for a quiet executor
+		// sees the work in one of the two.
+		if ran || err != nil {
+			s.task.Wake()
+		}
 		s.flushMu.Lock()
 		s.flushBusy = false
 		if !s.flushWanted && s.caught != nil {
@@ -474,8 +483,8 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 			s.caught = nil
 		}
 		s.flushMu.Unlock()
-		if ran || err != nil {
-			s.task.Wake()
+		if s.flushPassEnd != nil {
+			s.flushPassEnd()
 		}
 		if err != nil {
 			return nil

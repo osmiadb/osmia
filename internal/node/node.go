@@ -102,6 +102,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -174,6 +175,10 @@ type Options struct {
 	SegmentSize      int64
 	MemoryBudget     int64
 	MemoryLimit      int64
+	// Executor is the executor of the background work of the node, of its
+	// CommitLog, and of its KV Stores. When it is nil, Open makes one of
+	// its own in the free mode, and Close closes it.
+	Executor *background.Executor
 }
 
 type shardUnit struct {
@@ -234,6 +239,9 @@ type Node struct {
 	stopRemoval context.CancelFunc
 	removed     chan struct{}
 	o           Options
+	// ownExecutor is the executor that Open made, or nil when the options
+	// gave one.
+	ownExecutor *background.Executor
 
 	// streamDefs keeps the Streams of the catalog for the passes of the
 	// transitions, which transitionMu makes run one at a time.
@@ -272,6 +280,24 @@ type Node struct {
 // Machine. It fails with diskerr.ErrDataCorrupted when the state of a shard
 // holds an entry after the last committed entry of the WAL of the shard.
 func Open(o Options) (*Node, error) {
+	if o.Executor != nil {
+		return open(o)
+	}
+	own := background.New(background.Options{Clock: o.Clock})
+	o.Executor = own
+	n, err := open(o)
+	if err != nil {
+		if cerr := own.Close(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+		return nil, err
+	}
+	n.ownExecutor = own
+	return n, nil
+}
+
+// open is Open with the executor of o.
+func open(o Options) (*Node, error) {
 	if o.CheckpointAmount <= 0 {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
 	}
@@ -285,6 +311,7 @@ func Open(o Options) (*Node, error) {
 			Clock:        o.Clock,
 			MemoryBudget: o.MemoryBudget,
 			Pool:         pool,
+			Executor:     o.Executor,
 		},
 		Streams:  stream.Options{OnBroken: stop},
 		Columnar: columnar.Options{Pool: colPool, OnBroken: stop, OnChange: func() { signal(colWake) }},
@@ -312,6 +339,7 @@ func Open(o Options) (*Node, error) {
 			SegmentSize: o.SegmentSize,
 			Clock:       o.Clock,
 			Metrics:     o.Metrics,
+			Executor:    o.Executor,
 		})
 		if err != nil {
 			_ = pool.Close()
@@ -887,6 +915,11 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	if n.pool != nil {
 		if cerr := n.pool.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close the KV pool: %w", cerr))
+		}
+	}
+	if n.ownExecutor != nil {
+		if cerr := n.ownExecutor.Close(); cerr != nil {
+			err = errors.Join(err, cerr)
 		}
 	}
 	return err

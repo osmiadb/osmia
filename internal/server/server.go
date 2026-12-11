@@ -13,6 +13,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -85,9 +86,13 @@ func Run(ctx context.Context, d Deps) error {
 	fsys := disk(d.Disk, d.Halt)
 	// The node writes nothing after Run returns.
 	defer fsys.Close()
-	n, err := openNode(ctx, d, fsys, reg)
+	ex := background.New(background.Options{Clock: d.Clock})
+	n, err := openNode(ctx, d, fsys, reg, ex)
 	if err != nil {
 		if cerr := closeHTTP(hs, served, d.Config.Listen); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+		if cerr := ex.Close(); cerr != nil {
 			err = errors.Join(err, cerr)
 		}
 		return err
@@ -109,7 +114,11 @@ func Run(ctx context.Context, d Deps) error {
 	// the server stops itself. After a stop that SIGTERM began, it also makes
 	// a checkpoint. A server that stops itself makes none, because its state
 	// can be wrong.
-	if cerr := n.Close(context.WithoutCancel(ctx), err == nil); cerr != nil {
+	cerr := n.Close(context.WithoutCancel(ctx), err == nil)
+	if xerr := ex.Close(); xerr != nil {
+		cerr = errors.Join(cerr, xerr)
+	}
+	if cerr != nil {
 		if err != nil {
 			return errors.Join(err, cerr)
 		}
@@ -123,15 +132,17 @@ func Run(ctx context.Context, d Deps) error {
 }
 
 // openNode opens the node of the settings of d on fsys, which records its
-// metrics in reg. With --in-memory, the node keeps its data in memory.
+// metrics in reg, and gives its background work to ex. With --in-memory, the
+// node keeps its data in memory.
 // Otherwise, it keeps it in the data directory, which it makes when it does
 // not exist. The node stops the process through d.Halt after a failure. When
 // opening finds such a failure, openNode also stops the process. Any other
 // failure to open returns a *StartupError.
-func openNode(ctx context.Context, d Deps, fsys vfs.FS, reg *metrics.Registry) (*node.Node, error) {
+func openNode(ctx context.Context, d Deps, fsys vfs.FS, reg *metrics.Registry, ex *background.Executor) (*node.Node, error) {
 	n, err := node.Open(node.Options{
 		FS: fsys, Dir: d.Config.DataDir, InMemory: d.Config.InMemory,
 		Clock: d.Clock, Metrics: reg, Stop: d.Halt.Stop, MemoryBudget: d.MemoryLimit, MemoryLimit: d.MemoryLimit,
+		Executor: ex,
 	})
 	if err != nil {
 		if halt.Fatal(err) {

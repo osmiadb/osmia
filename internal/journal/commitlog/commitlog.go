@@ -30,6 +30,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -68,6 +69,11 @@ type Options struct {
 	// observations on every physical group fsync.
 	Metrics *metrics.Registry
 
+	// Executor is the executor of the background work of the CommitLog.
+	// When it is nil, Open makes one of its own in the free mode, and Close
+	// closes it.
+	Executor *background.Executor
+
 	maxEntry int
 	maxGroup int
 }
@@ -84,6 +90,10 @@ type CommitLog struct {
 	clock       clock.Clock
 	metrics     *metrics.Registry
 	lock        io.Closer
+	// executor is the executor of Options. ownsExecutor is true when Open
+	// made it.
+	executor     *background.Executor
+	ownsExecutor bool
 
 	// Lock ordering: checkpointMu -> removeMu -> readMu -> mu.
 	// removeMu must never be held across <-rotateDone.
@@ -226,6 +236,10 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 			err = errors.Join(err, fmt.Errorf("unlock the CommitLog directory %s: %w", dir, cerr))
 		}
 		return nil, fmt.Errorf("open the CommitLog in %s: %w", dir, err)
+	}
+	c.executor = opts.Executor
+	if c.executor == nil {
+		c.executor, c.ownsExecutor = background.New(background.Options{Clock: c.clock}), true
 	}
 	go c.write()
 	return c, nil
@@ -387,6 +401,11 @@ func (c *CommitLog) Close() error {
 	if c.lock != nil {
 		if cerr := c.lock.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("unlock the CommitLog directory %s: %w", c.dir, cerr))
+		}
+	}
+	if c.ownsExecutor {
+		if xerr := c.executor.Close(); xerr != nil {
+			err = errors.Join(err, xerr)
 		}
 	}
 	return err

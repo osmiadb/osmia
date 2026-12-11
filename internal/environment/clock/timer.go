@@ -18,6 +18,35 @@ type Timers interface {
 	NewTimer(d time.Duration) Timer
 }
 
+// TimersAt is a Clock that makes its own timers for a time, such as a
+// Virtual. Such a timer fires when the time of the clock reaches its time,
+// also when the clock moved between the read of the time and the start of
+// the timer.
+type TimersAt interface {
+	Clock
+	NewTimerAt(at time.Time) Timer
+}
+
+// NewTimerAt returns a Timer that fires once the time of c reached at: the
+// timer of c when c is a TimersAt, a timer of c for the time from c.Now() to
+// at when c is a Timers, and a timer of the operating system for that time
+// otherwise. A timer whose time came has fired.
+//
+// A waiter that read the time of c to choose at waits on NewTimerAt rather
+// than on NewTimer for the time until at: a clock that moves between the
+// read and the start of the timer, such as a Virtual that a test advances,
+// adds its move to a duration, and a timer for the duration fires late by
+// that move.
+func NewTimerAt(c Clock, at time.Time) Timer {
+	switch t := c.(type) {
+	case TimersAt:
+		return t.NewTimerAt(at)
+	case Timers:
+		return t.NewTimer(at.Sub(c.Now()))
+	}
+	return osTimer{time.NewTimer(at.Sub(c.Now()))}
+}
+
 // NewTimer returns a Timer that fires once d has passed on c: the timer of c
 // when c is a Timers, and a timer of the operating system otherwise.
 //

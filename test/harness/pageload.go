@@ -537,7 +537,7 @@ func runSQLCLIPagination(ctx context.Context, addr string, ctl *control, target 
 	var ctlErr error
 
 	if ctl != nil {
-		// Park RemoveExpiredRecords before jumping os_clock past 5 minutes so no
+		// Park the removal of the expired records before jumping os_clock past 5 minutes so no
 		// background WAL write overlaps the forward clock jump and trips vfs.StallLimit.
 		if _, err := ctl.do(controlRequest{Op: "stalled", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name()}); err != nil {
 			return false, nil, fmt.Errorf("wait for idempotency removal turn stall: %w", err)

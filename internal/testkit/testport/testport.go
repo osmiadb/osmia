@@ -31,6 +31,8 @@
 // that stall at the point go on, with the number of them, and leaves the
 // fault on. So a goroutine that comes to the point again stalls there
 // again, and the test can stop a loop of the process at each of its turns.
+// A waiter that must not wait, such as a step of a background task, counts
+// as a stall through Hold, and the ports wake it when a stall would go on.
 //
 // The clock request is the fault of the clock of the operating system, as
 // the process reads it through OSClock. Its name is the clock fault
@@ -39,7 +41,9 @@
 // stops it there. From then on, it moves only when a clock request sets it
 // to a time, or advances it by a duration. So a test can put the time
 // exactly where a limit is. The response has the time of the clock after
-// the request.
+// the request. A move fires no timer of the operating system, so a waiter
+// for a time of that clock reads the clock again at each move, through
+// OnOSClockMove.
 //
 //	{"op":"ports"}                                   {"ports":["fault","scene","defect","threshold"],"fault_kinds":["disk","clock","network"]}
 //	{"op":"fault","kind":"disk","name":"n","on":true} {}

@@ -1,0 +1,55 @@
+//go:build osmiatest
+
+package background_test
+
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+)
+
+// TestAMoveOfTheClockRunsTheTasksWhoseDeadlineItPassed waits for a deadline
+// an hour away in the free mode, on a clock that stands, as the clock of the
+// operating system does after a test of the test-only build stopped it. The
+// test moves the clock past the deadline, which fires no timer, and tells
+// the goroutine of the timers, as the test-only build does at each move.
+// The task runs then, and not when the timer of the hour fires.
+func TestAMoveOfTheClockRunsTheTasksWhoseDeadlineItPassed(t *testing.T) {
+	var moves []func()
+	background.SetOSClockMoves(t.Cleanup, &moves)
+	synctest.Test(t, func(t *testing.T) {
+		c := &settable{}
+		start := clock.Real{}.Now()
+		c.set(start)
+		ex := background.New(background.Options{Clock: c})
+		at := start.Add(time.Hour)
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{At: at}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		if len(moves) != 1 {
+			t.Fatalf("the goroutine of the timers took %d functions for the moves of the clock, want 1", len(moves))
+		}
+		c.set(at.Add(time.Minute))
+		begun := clock.Monotonic()
+		for _, moved := range moves {
+			moved()
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 2})
+		if got := clock.Monotonic().Sub(begun); got != 0 {
+			t.Errorf("the task ran %s after the move of the clock, want at once", got)
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

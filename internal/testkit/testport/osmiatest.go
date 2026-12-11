@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"slices"
@@ -107,7 +108,17 @@ var (
 	// connection ends. It also wakes the stalled requests when a stall
 	// begins.
 	changed = sync.NewCond(&mu)
+	// holds holds the waiters that Hold counts as stalls, until they go on.
+	holds []*hold
 )
+
+// hold is a waiter that Hold counts as a stall at the point p, after the
+// pass request at p counted pass. The ports call wake when it goes on.
+type hold struct {
+	p    faultPoint
+	pass uint64
+	wake func()
+}
 
 // osClockName is the name of the clock fault that the clock request takes:
 // the clock of the operating system, as the process reads it.
@@ -115,11 +126,15 @@ const osClockName = "os_clock"
 
 // The clock of the operating system, as the process reads it through
 // OSClock. clockMu guards it. clockStopped is false until the first clock
-// request. After it, the clock stands still at clockAt.
+// request. After it, the clock stands still at clockAt. moved holds the
+// functions that each move calls, by the number that OnOSClockMove gave
+// them, and lastMoved is the last such number.
 var (
 	clockMu      sync.Mutex
 	clockStopped bool
 	clockAt      time.Time
+	moved        = map[uint64]func(){}
+	lastMoved    uint64
 )
 
 // OSClock returns the time of the clock of the operating system, as the
@@ -135,13 +150,49 @@ func OSClock(now time.Time) time.Time {
 	return clockAt
 }
 
+// OnOSClockMove makes each move of the clock of the operating system by a
+// clock request call f, after the move, until remove is called. A move fires
+// no timer of the operating system, so a goroutine that waits on such a
+// timer for a time of that clock calls OnOSClockMove to read the clock again
+// at each move. f runs on the goroutine of the request, with no lock of the
+// ports held, and must not wait.
+func OnOSClockMove(f func()) (remove func()) {
+	clockMu.Lock()
+	defer clockMu.Unlock()
+	lastMoved++
+	id := lastMoved
+	moved[id] = f
+	return func() {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		delete(moved, id)
+	}
+}
+
 // moveClock stops the clock of the operating system at the time set, or
 // advances it by the duration advance, and returns its time after the move.
 // The request gives exactly one of set and advance. Only a clock that a set
 // stopped can advance, so the test always knows the time of the clock.
 // advance must be positive, because an advance moves the clock forward. set
-// can be before the time of the clock.
+// can be before the time of the clock. After the move, it calls the
+// functions of OnOSClockMove.
 func moveClock(set, advance string) (time.Time, error) {
+	at, err := setClock(set, advance)
+	if err != nil {
+		return time.Time{}, err
+	}
+	clockMu.Lock()
+	calls := slices.Collect(maps.Values(moved))
+	clockMu.Unlock()
+	for _, f := range calls {
+		f()
+	}
+	return at, nil
+}
+
+// setClock moves the clock of the operating system as moveClock says, and
+// returns its time after the move.
+func setClock(set, advance string) (time.Time, error) {
 	switch {
 	case set != "" && advance != "":
 		return time.Time{}, errors.New("the clock request has both set and advance; it takes one of them")
@@ -239,6 +290,53 @@ func Stall(kind FaultKind, name string) {
 	}
 }
 
+// Hold is Stall for a waiter that must not wait, such as a step of a task of
+// the background executor. When the test has the fault of the kind at the
+// point name on, it counts the waiter as a stall at the point, and returns
+// true. The waiter then goes on when a stall would: the ports call wake
+// once, with no lock of the ports held, and wake must not wait. When the
+// fault is off, Hold counts nothing, and returns false. It panics when name
+// is not a fault of the kind in the list of names.
+func Hold(kind FaultKind, name string, wake func()) bool {
+	mustName(faultPorts[kind], "the "+string(kind)+" fault", name)
+	p := faultPoint{kind, name}
+	mu.Lock()
+	defer mu.Unlock()
+	if !faults[p] || released {
+		return false
+	}
+	stalled[p]++
+	holds = append(holds, &hold{p: p, pass: passes[p], wake: wake})
+	changed.Broadcast()
+	return true
+}
+
+// goOnLocked takes the holds that go on now off the list, as a stall would
+// go on, and returns their functions wake, which the caller calls after it
+// unlocked mu. The caller holds mu.
+func goOnLocked() []func() {
+	var wakes []func()
+	holds = slices.DeleteFunc(holds, func(h *hold) bool {
+		if !released && (answering || faults[h.p] && passes[h.p] == h.pass) {
+			return false
+		}
+		// The pass request took the holds that it let go off the count.
+		if passes[h.p] == h.pass {
+			stalled[h.p]--
+		}
+		wakes = append(wakes, h.wake)
+		return true
+	})
+	return wakes
+}
+
+// wakeAll calls each of wakes.
+func wakeAll(wakes []func()) {
+	for _, wake := range wakes {
+		wake()
+	}
+}
+
 // Scene adds one to the counter of the scene name. It panics when name is
 // not a scene in the list of names.
 func Scene(name string) {
@@ -279,9 +377,11 @@ func SetFault(kind FaultKind, name string, on bool) {
 		panic(clockByRequest)
 	}
 	mu.Lock()
-	defer mu.Unlock()
 	faults[faultPoint{kind, name}] = on
 	changed.Broadcast()
+	wakes := goOnLocked()
+	mu.Unlock()
+	wakeAll(wakes)
 }
 
 // Stalled returns the number of the goroutines that stall at the fault of
@@ -365,20 +465,25 @@ func serve(conn io.ReadWriteCloser, resumed chan<- struct{}) (err error) {
 // answered lets the stalls go on after the answer to a request.
 func answered() {
 	mu.Lock()
-	defer mu.Unlock()
+	var wakes []func()
 	if answering {
 		answering = false
 		changed.Broadcast()
+		wakes = goOnLocked()
 	}
+	mu.Unlock()
+	wakeAll(wakes)
 }
 
 // setReleased sets released, and wakes the stalls.
 func setReleased(r bool) {
 	mu.Lock()
-	defer mu.Unlock()
 	released = r
 	answering = false
 	changed.Broadcast()
+	wakes := goOnLocked()
+	mu.Unlock()
+	wakeAll(wakes)
 }
 
 // request is one request on the control connection.

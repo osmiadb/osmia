@@ -43,10 +43,9 @@ func streamNode(t *testing.T, clk clock.Clock, reg *metrics.Registry) *Node {
 	if _, err := n.Lead(t.Context()); err != nil {
 		t.Fatalf("lead: %v", err)
 	}
-	// Lead starts the removal of the expired idempotency records, whose
-	// first round takes a snapshot of every Data Shard. A snapshot after the
-	// next expiry wakes the pass, so the round ends here, before a test moves
-	// the clock.
+	// Lead runs the first steps of the tasks of the leader, which take
+	// snapshots of the Data Shards. A snapshot after the next expiry wakes
+	// the pass, so those steps end here, before a test moves the clock.
 	synctest.Wait()
 	return n
 }

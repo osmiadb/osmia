@@ -6,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -22,7 +21,8 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
-// transitionInterval is the time between two passes of the timer.
+// transitionInterval is the longest time on the clock of the node between
+// two passes of the transitions.
 const transitionInterval = time.Second
 
 // maxRetiredRanges is the most ranges of positions that one entry of the
@@ -225,171 +225,172 @@ func deadRanges(root stream.StreamRoot, below uint64, limit int) []logentry.Stre
 	return out
 }
 
-// startTransitions starts the goroutine of the passes of the timer.
-func (n *Node) startTransitions() {
-	ctx, stop := context.WithCancel(context.Background())
-	n.stopTransitions, n.transitioned = stop, make(chan struct{})
-	go func() {
-		defer close(n.transitioned)
-		for {
-			t := clock.NewTimer(n.o.Clock, n.transitionWait())
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-t.C():
-			case <-n.transitionWake:
-				t.Stop()
-			}
-			if err := n.transitions(ctx); err != nil && ctx.Err() == nil {
-				if _, ok := errors.AsType[*dberr.Error](err); !ok {
-					_ = n.o.Stop(context.WithoutCancel(ctx), err)
-					return
-				}
-			}
-		}
-	}()
-}
-
-// transitionWait returns the time until the next pass of the timer: the
-// time until the earliest next transition of the Data Shards, and at most
-// transitionInterval.
-func (n *Node) transitionWait() time.Duration {
-	now := n.o.Clock.Now().UnixMicro()
-	next := int64(noTransition)
+// transitionStep is the step of the pass of the transitions over time, as
+// the package documentation says. It runs the next transition that is due
+// on the Data Shard of the pass, in one request. When the shard has
+// none, it sets the time of the next transition of the shard, and the pass
+// goes on with the next shard. After the last shard, the task has work at
+// the earliest next transition of the shards, and at most
+// transitionInterval later: a time on the clock of the node.
+func (n *Node) transitionStep(ctx context.Context) (background.Next, error) {
+	p := &n.transitions
+	sh := p.at(n)
+	ran, err := n.shardTransition(ctx, sh)
+	if err != nil {
+		return p.failed(ctx, transitionInterval, fmt.Errorf("run the transitions of the streams of shard %q: %w", sh.id, err))
+	}
+	if ran || p.advance(n) {
+		return background.Next{More: true}, nil
+	}
+	now := n.o.Clock.Now()
+	next := now.Add(transitionInterval)
 	for _, sh := range n.dataShards {
-		next = min(next, sh.nextTransition.Load())
-	}
-	if next >= now+transitionInterval.Microseconds() {
-		return transitionInterval
-	}
-	return max(time.Millisecond, time.Duration(next-now)*time.Microsecond)
-}
-
-// AdvanceTransitions runs the changes of the state over time at once, after
-// the clock moved to now: a pass of the transitions of the Streams, which
-// makes the scheduled events whose visible_at came visible, deletes the
-// events whose max_age passed, and retires the positions that no live event
-// holds, and then a round of the TTL expiry of the Append-Only tables. It
-// returns after the entries of both were applied.
-func (n *Node) AdvanceTransitions(ctx context.Context, now time.Time) error {
-	if n.leader == nil {
-		return nil
-	}
-	err := n.transitions(ctx)
-	if err == nil {
-		err = n.expireRound(ctx)
-	}
-	if _, ok := errors.AsType[*dberr.Error](err); err != nil && !ok && ctx.Err() == nil {
-		return n.o.Stop(context.WithoutCancel(ctx), err)
-	}
-	return err
-}
-
-// wakeTransitions makes the goroutine of the passes run a pass, when the
-// time of the next transition of sh has come. It does not wait.
-func (n *Node) wakeTransitions(sh *shardUnit) {
-	if sh.nextTransition.Load() > n.o.Clock.Now().UnixMicro() {
-		return
-	}
-	select {
-	case n.transitionWake <- struct{}{}:
-	default:
-	}
-}
-
-// wakeForWork makes the goroutine of the passes run a pass when req, which
-// committed with the answer ans and the error err, leaves work that only the
-// pass does and that no time drives: a SEEK leaves the backfill of the
-// events after the ones that its entry gives, and TRUNCATE STREAM and PURGE
-// TENANT leave positions to retire. It does not wait.
-func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, err error) {
-	if err != nil || ans.Kind != commitrequest.Committed {
-		return
-	}
-	if slices.ContainsFunc(req.StreamOps, leavesWork) {
-		signal(n.transitionWake)
-	}
-}
-
-// leavesWork reports whether op leaves work for the pass of the
-// transitions, as wakeForWork says.
-func leavesWork(op commitrequest.StreamOp) bool {
-	switch op.(type) {
-	case commitrequest.ConsumerSeek, commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant:
-		return true
-	}
-	return false
-}
-
-// transitions runs one pass over the Data Shards, one pass at a time.
-func (n *Node) transitions(ctx context.Context) error {
-	n.transitionMu.Lock()
-	defer n.transitionMu.Unlock()
-	for _, sh := range n.dataShards {
-		if err := n.shardTransitions(ctx, sh); err != nil {
-			return fmt.Errorf("run the transitions of the streams of shard %q: %w", sh.id, err)
+		if at := sh.nextTransition.Load(); at < next.UnixMicro() {
+			next = time.UnixMicro(at)
 		}
 	}
-	return nil
+	return background.Next{At: next}, nil
 }
 
-// shardTransitions runs the pass on the shard sh, and then sets the time of
-// the next transition of sh.
-func (n *Node) shardTransitions(ctx context.Context, sh *shardUnit) error {
+// shardTransition runs the next transition that is due on sh at the leader
+// time and that the pass did not finish, and reports true. When sh has
+// none, it sets the time of the next transition of sh, and reports false.
+func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error) {
 	if err := waitShardApplied(ctx, sh); err != nil {
-		return err
+		return false, err
 	}
 	v, err := sh.machine.Views().View()
 	if err != nil {
-		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
+		return false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
 	}
+	now := sh.adj.LeaderTime().UnixMicro()
 	defs, err := n.streamDefs.of(v)
+	ran := false
 	if err == nil {
-		err = n.runTransitions(ctx, sh, v, defs)
+		ran, err = n.streamTransition(ctx, sh, v, defs, now)
 	}
-	consumerNext := int64(noTransition)
-	if err == nil {
-		consumerNext, err = n.consumerTransitions(ctx, sh, v)
+	if err == nil && !ran {
+		ran, err = n.consumerTransition(ctx, sh, v, now)
 	}
-	err = errors.Join(err, v.Close())
-	if err != nil {
-		return err
+	if err = errors.Join(err, v.Close()); err != nil || ran {
+		return ran, err
 	}
-	// The next pass, a request after AdvanceTransitions, and the time of
-	// the next transition read the state after the entries of the pass.
-	if err := waitShardApplied(ctx, sh); err != nil {
-		return err
-	}
-	return n.setNextTransition(sh, defs, consumerNext)
+	return false, n.setNextTransition(ctx, sh, defs, now)
 }
 
-// runTransitions makes the due scheduled events visible, deletes the
-// expired events, and retires the dead positions of each stream of defs on
-// sh, as the state v shows them. The positions below the lowest position of
-// the live events, visible or scheduled, are dead: TRUNCATE STREAM and PURGE
-// TENANT left them.
-func (n *Node) runTransitions(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []streamDef) error {
-	now := sh.adj.LeaderTime().UnixMicro()
+// streamTransition runs the first transition of the streams of defs on sh
+// that is due at the leader time now, as the state v shows it, and that the
+// pass did not finish: it makes the due scheduled events of a stream
+// visible, or deletes its expired events. It reports false when there is
+// none.
+func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []streamDef, now int64) (bool, error) {
+	p := &n.transitions
 	for _, d := range defs {
 		id := uint64(d.def.ID)
 		st, err := readStreamTimes(v, id)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if st.hasNext && st.next <= now {
-			if err := n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}); err != nil {
-				return err
-			}
+		if w := (passWork{promoteWork, id}); st.hasNext && st.next <= now && !p.finished(w) {
+			return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
 		}
 		if at, ok := st.nextExpiry(d.def); ok && at <= now {
-			if err := n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: d.def.MaxAgeMicros}); err != nil {
-				return err
+			if w := (passWork{expireWork, id}); !p.finished(w) {
+				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: d.def.MaxAgeMicros}, w)
 			}
+		}
+	}
+	return false, nil
+}
+
+// transition commits one request of the operation op on sh, a StreamPromote
+// or a StreamExpire. The pass finishes the work w when the request changes
+// no event and writes no entry, or does not commit.
+func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, op commitrequest.StreamOp, w passWork) error {
+	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
+		Snapshot:  sh.log.CommittedLSN(),
+		StreamOps: []commitrequest.StreamOp{op},
+		Catalog:   catalogVersion,
+	})
+	if err != nil {
+		return err
+	}
+	switch ans.Kind {
+	case commitrequest.Committed:
+		if ans.LSN != 0 {
+			sh.adj.Release(ans.LSN)
+			return nil
+		}
+	case commitrequest.Unknown:
+		return ans.Err
+	case commitrequest.BuildAgain, commitrequest.Aborted:
+		// The catalog changed, or the request lost to another: the next
+		// pass reads the state again.
+	}
+	n.transitions.finish(w)
+	return nil
+}
+
+// retireStep is the step of the pass of the retirement of the positions,
+// as the package documentation says. It deletes the dead positions of one
+// stream of the Data Shard of the pass, in one entry. When the shard has
+// none that the pass did not finish, the pass goes on with the next shard.
+// After the last shard, the task has work only when something wakes it, or
+// transitionInterval later when an entry of the pass did not commit.
+func (n *Node) retireStep(ctx context.Context) (background.Next, error) {
+	p := &n.retirement
+	sh := p.at(n)
+	ran, err := n.shardRetire(ctx, sh)
+	if err != nil {
+		return p.failed(ctx, transitionInterval, fmt.Errorf("retire the positions of the streams of shard %q: %w", sh.id, err))
+	}
+	if ran || p.advance(n) {
+		return background.Next{More: true}, nil
+	}
+	if p.retry {
+		p.retry = false
+		return background.Next{After: transitionInterval}, nil
+	}
+	return background.Next{}, nil
+}
+
+// shardRetire deletes the dead positions of the first stream of sh that has
+// dead positions, as the state shows them, and that the pass did not
+// finish, and reports true. It reports false when there is none.
+func (n *Node) shardRetire(ctx context.Context, sh *shardUnit) (bool, error) {
+	if err := waitShardApplied(ctx, sh); err != nil {
+		return false, err
+	}
+	v, err := sh.machine.Views().View()
+	if err != nil {
+		return false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server retires no position of the streams")
+	}
+	ran, err := n.retireFirst(ctx, sh, v)
+	return ran, errors.Join(err, v.Close())
+}
+
+// retireFirst deletes the dead positions of the first stream of sh that has
+// dead positions in the state v, and that the pass did not finish. The
+// positions below the lowest position of the live events, visible or
+// scheduled, are dead: TRUNCATE STREAM and PURGE TENANT left them.
+func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.View) (bool, error) {
+	defs, err := n.streamDefs.of(v)
+	if err != nil {
+		return false, err
+	}
+	for _, d := range defs {
+		id := uint64(d.def.ID)
+		w := passWork{retireWork, id}
+		if n.retirement.finished(w) {
+			continue
+		}
+		st, err := readStreamTimes(v, id)
+		if err != nil {
+			return false, err
 		}
 		root, ok, err := v.StreamRoot(logentry.StreamID(id))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !ok {
 			continue
@@ -399,46 +400,63 @@ func (n *Node) runTransitions(ctx context.Context, sh *shardUnit, v *statemachin
 			below = st.minPos
 		}
 		if ranges := deadRanges(root, below, maxRetiredRanges); len(ranges) > 0 {
-			if err := n.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}); err != nil {
-				return err
-			}
+			return true, n.retire(ctx, sh, v, logentry.StreamDelete{Stream: logentry.StreamID(id), Ranges: ranges}, w)
 		}
 	}
+	return false, nil
+}
+
+// AdvanceTransitions runs the changes of the state over time at once, after
+// the clock moved to now: it wakes the passes of the transitions of the
+// Streams, which make the scheduled events whose visible_at came visible,
+// delete the events whose max_age passed, and retire the positions that no
+// live event holds, and the pass of the TTL expiry of the Append-Only
+// tables. Then it waits until the executor of the node is quiet, so it
+// returns after the entries of each task that had work were applied.
+func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
+	if n.leader == nil {
+		return nil
+	}
+	n.transitions.wake()
+	n.retirement.wake()
+	n.expiry.wake()
+	n.o.Executor.RunUntilQuiet()
 	return nil
 }
 
-// transition commits requests of the operation op on sh until one changes
-// no event and writes no entry. op is a StreamPromote or a StreamExpire.
-func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, op commitrequest.StreamOp) error {
-	for {
-		ans, err := sh.adj.Commit(ctx, commitrequest.Request{
-			Snapshot:  sh.log.CommittedLSN(),
-			StreamOps: []commitrequest.StreamOp{op},
-			Catalog:   catalogVersion,
-		})
-		if err != nil {
-			return err
-		}
-		switch ans.Kind {
-		case commitrequest.Committed:
-			if ans.LSN == 0 {
-				return nil
-			}
-			sh.adj.Release(ans.LSN)
-		case commitrequest.BuildAgain:
-			// The catalog changed: the next pass reads it again.
-			return nil
-		case commitrequest.Unknown:
-			return ans.Err
-		case commitrequest.Aborted:
-			return nil
+// wakeTransitions wakes the pass of the transitions, when the time of the
+// next transition of sh has come. It does not wait.
+func (n *Node) wakeTransitions(sh *shardUnit) {
+	if sh.nextTransition.Load() > n.o.Clock.Now().UnixMicro() {
+		return
+	}
+	n.transitions.wake()
+}
+
+// wakeForWork wakes a pass when req, which committed with the answer ans
+// and the error err, leaves work that only the pass does and that no time
+// drives: a SEEK leaves the backfill of the events after the ones that its
+// entry gives to the pass of the transitions, and TRUNCATE STREAM and PURGE
+// TENANT leave positions to the pass of the retirement. It does not wait.
+func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, err error) {
+	if err != nil || ans.Kind != commitrequest.Committed {
+		return
+	}
+	for _, op := range req.StreamOps {
+		switch op.(type) {
+		case commitrequest.ConsumerSeek:
+			n.transitions.wake()
+		case commitrequest.StreamTruncate, commitrequest.StreamPurgeTenant:
+			n.retirement.wake()
 		}
 	}
 }
 
 // retire commits the StreamDelete d of the dead positions of a stream on sh,
-// built from the state v.
-func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, d logentry.StreamDelete) error {
+// built from the state v. The pass finishes the work w when d deletes every
+// dead position of the stream. When the entry does not commit, the pass
+// tries again later.
+func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, d logentry.StreamDelete, w passWork) error {
 	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
 		Snapshot:  v.LSN(),
 		Writes:    []commitrequest.Range{commitrequest.Point(keyspace.StreamEndKey(uint64(d.Stream)))},
@@ -451,27 +469,38 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 	switch ans.Kind {
 	case commitrequest.Committed:
 		sh.adj.Release(ans.LSN)
+		if len(d.Ranges) == maxRetiredRanges {
+			return nil
+		}
 	case commitrequest.Unknown:
 		return ans.Err
 	case commitrequest.Aborted, commitrequest.BuildAgain:
+		n.retirement.retry = true
 	}
+	n.retirement.finish(w)
 	return nil
 }
 
 // setNextTransition sets the time of the next transition of the streams of
 // defs on sh, from the state after the pass: the time at which the next
 // scheduled event becomes visible, or the next event expires, and the time
-// consumerNext of the next change of the Consumers.
-func (n *Node) setNextTransition(sh *shardUnit, defs []streamDef, consumerNext int64) error {
+// of the next change of the Consumers. A transition that is due at the
+// leader time now is one that the pass ran, and that did not change the
+// state, such as a request that lost to another: it runs again
+// transitionInterval after now.
+func (n *Node) setNextTransition(ctx context.Context, sh *shardUnit, defs []streamDef, now int64) error {
 	v, err := sh.machine.Views().View()
 	if err != nil {
 		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
 	}
-	next := consumerNext
+	next, err := n.consumerNext(ctx, sh, v, now)
 	for _, d := range defs {
-		st, err := readStreamTimes(v, uint64(d.def.ID))
 		if err != nil {
-			return errors.Join(err, v.Close())
+			break
+		}
+		var st streamTimes
+		if st, err = readStreamTimes(v, uint64(d.def.ID)); err != nil {
+			break
 		}
 		if st.hasNext {
 			next = min(next, st.next)
@@ -480,8 +509,14 @@ func (n *Node) setNextTransition(sh *shardUnit, defs []streamDef, consumerNext i
 			next = min(next, at)
 		}
 	}
+	if err = errors.Join(err, v.Close()); err != nil {
+		return err
+	}
+	if next <= now {
+		next = now + transitionInterval.Microseconds()
+	}
 	sh.nextTransition.Store(next)
-	return v.Close()
+	return nil
 }
 
 // expiringViews is the state of a Data Shard that its Query Processor

@@ -1,0 +1,177 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/dberr"
+)
+
+// The background work of the node runs as tasks of the executor of its
+// options. Each task is a step function: a step does a bounded amount of
+// work, at most one request to the Adjudicator of a shard, one step of a
+// Columnar Store, or one checkpoint, and returns when the task has work
+// again. Its class says whether it stops at a pause of the autonomous work.
+//
+//   - The checkpoint by time (Maintenance) waits for the time at which the
+//     checkpoint is due, on the clock of the node. The apply of the first
+//     entry after a checkpoint sets that time, and wakes it.
+//   - The steps of the Columnar Stores (Maintenance) run one step of one
+//     shard each, as columnar.go says.
+//   - The removal of the expired records of the idempotency keys
+//     (Maintenance) reads and removes one chunk of the records each, as the
+//     Removal of the Query Processor says.
+//   - The TTL expiry of the Append-Only tables (Autonomous) expires the days
+//     of one Data Shard each, as columnar.go says.
+//   - The transitions of the Streams and of their Consumers (Autonomous),
+//     and the retirement of the positions of the Streams (Maintenance), run
+//     one request each, as streams.go says.
+//   - Each Consumer with workers has a dispatcher (Autonomous), which runs
+//     one request of deliveries each, as consumers.go says.
+//
+// startNode registers the checkpoint by time and the steps of the Columnar
+// Stores, Lead the tasks that need the leader, and the attach of the first
+// worker of a Consumer its dispatcher. A step that fails with an error of
+// the DB tries again: the next pass, or a retry after a time. A step that
+// fails with any other error stops the process through Stop of the options,
+// and its task runs no more steps. Close closes the tasks of the leader and
+// the dispatchers before the leader drains, and the others after the
+// Journals stopped, before the stores that the tasks use close.
+
+// shardPass is a task that goes over the Data Shards, one step at a time:
+// each step works on one shard, and the pass ends after the last shard. A
+// wake that comes during a pass makes another pass after it, so that the
+// shards before the one that the pass works on see the work of the wake.
+// Only the steps of the task use the fields after wakes, one at a time.
+type shardPass struct {
+	name string
+	task atomic.Pointer[background.Task]
+	// wakes counts the wakes, and seen holds wakes at the start of the
+	// pass.
+	wakes atomic.Uint64
+	seen  uint64
+	// shard is the index of the Data Shard of the next step, and 0 at the
+	// start of a pass. done holds the work on that shard that the pass
+	// finished, which the pass does not run again. retry is true when a
+	// work of the pass did not commit, and the task tries it again later.
+	shard int
+	done  map[passWork]bool
+	retry bool
+}
+
+// passWork names the work of a pass on one stream or one Consumer of a
+// shard: the kind of the operation, and the ID of the object.
+type passWork struct {
+	kind passKind
+	id   uint64
+}
+
+// passKind is the kind of the operation of a passWork.
+type passKind uint8
+
+const (
+	promoteWork passKind = iota
+	expireWork
+	backfillWork
+	consumerExpireWork
+	retireWork
+)
+
+// register registers the task of the pass on n with the class and the step,
+// and runs a pass at once.
+func (p *shardPass) register(n *Node, class background.Class, step background.Step) {
+	p.task.Store(n.o.Executor.Register(p.name, class, step, n.stopOnFailure))
+	p.wake()
+}
+
+// wake makes the pass run, and another pass after a pass in progress. It
+// does not wait. Before the task registers, it does nothing: the task runs
+// a pass when it registers.
+func (p *shardPass) wake() {
+	t := p.task.Load()
+	if t == nil {
+		return
+	}
+	p.wakes.Add(1)
+	t.Wake()
+}
+
+// at returns the Data Shard of the next step of n, and starts a pass when
+// no pass is in progress.
+func (p *shardPass) at(n *Node) *shardUnit {
+	if p.shard == 0 && p.done == nil {
+		p.seen = p.wakes.Load()
+		p.done = map[passWork]bool{}
+	}
+	return n.dataShards[p.shard]
+}
+
+// finished reports whether the pass finished the work w on its shard.
+func (p *shardPass) finished(w passWork) bool { return p.done[w] }
+
+// finish records that the pass finished the work w on its shard.
+func (p *shardPass) finish(w passWork) { p.done[w] = true }
+
+// advance moves the pass to the next Data Shard of n, and reports whether
+// the task has work now: the pass has a next shard, or, after the last
+// shard, a wake came during the pass, and another pass starts at the next
+// step.
+func (p *shardPass) advance(n *Node) bool {
+	p.done = map[passWork]bool{}
+	p.shard++
+	if p.shard < len(n.dataShards) {
+		return true
+	}
+	return p.stop()
+}
+
+// stop ends the pass, and reports whether a wake came during it, and then
+// another pass starts at the next step.
+func (p *shardPass) stop() bool {
+	p.end()
+	return p.wakes.Load() != p.seen
+}
+
+// end ends the pass, so that the next step starts a pass at the first shard.
+func (p *shardPass) end() { p.shard, p.done = 0, nil }
+
+// failed returns what a step of the pass that failed with err returns: the
+// error, when the context of the step ended or the error is not an error of
+// the DB, and otherwise a new pass after retry.
+func (p *shardPass) failed(ctx context.Context, retry time.Duration, err error) (background.Next, error) {
+	if ctx.Err() != nil {
+		return background.Next{}, ctx.Err()
+	}
+	if _, ok := errors.AsType[*dberr.Error](err); !ok {
+		return background.Next{}, err
+	}
+	p.end()
+	return background.Next{After: retry}, nil
+}
+
+// close closes the task of the pass, when it registered.
+func (p *shardPass) close() error {
+	t := p.task.Load()
+	if t == nil {
+		return nil
+	}
+	return closeTask(p.name, t)
+}
+
+// stopOnFailure is the failure function of the tasks of the node: it stops
+// the process through Stop of the options.
+func (n *Node) stopOnFailure(err error) { _ = n.o.Stop(context.Background(), err) }
+
+// closeTask closes the task t with the name, and returns the error of a
+// step that ended while Close waited, unless the step ended because Close
+// ended its context.
+func closeTask(name string, t *background.Task) error {
+	if err := t.Close(); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("close the background task %s: %w", name, err)
+	}
+	return nil
+}

@@ -303,19 +303,28 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		detached := false
+		// The hook runs in the step of the dispatcher, which Close would wait
+		// for: it detaches w1 as the Close of another goroutine does before
+		// that wait, and the test closes the dispatcher after the step.
+		detached, last := false, false
 		n.consumers.asked = func(sh *shardUnit, ans commitrequest.Answer) {
 			if sh != n.global || len(ans.Deliveries) == 0 || detached {
 				return
 			}
 			detached = true
-			w1.Close()
+			last = w1.detach()
 		}
 		if err := w1.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
 		n.consumers.asked = nil
+		if !last {
+			t.Fatal("w1 was not the last worker of the Consumer")
+		}
+		if err := w1.sub.closeDispatcher(); err != nil {
+			t.Fatal(err)
+		}
 		if !detached {
 			t.Fatal("the dispatcher got no delivery of the event")
 		}

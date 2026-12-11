@@ -272,7 +272,6 @@ type Node struct {
 	checkpointMu sync.Mutex
 	dueMu        sync.Mutex
 	due          time.Time
-	onCheckpoint func()
 	afterApply   atomic.Pointer[func(logentry.LSN)]
 }
 
@@ -1054,9 +1053,6 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 	}
 	if pendingCommit {
 		n.setDue()
-	}
-	if n.onCheckpoint != nil {
-		n.onCheckpoint()
 	}
 	return nil
 }

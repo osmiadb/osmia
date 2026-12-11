@@ -44,6 +44,14 @@ func WithFlushPass(o Options, f func()) Options {
 	return o
 }
 
+// WithFlushPassEnd returns o with the function f, which the stage of the
+// flushes calls at the end of each pass, after it reports that it caught
+// up.
+func WithFlushPassEnd(o Options, f func()) Options {
+	o.flushPassEnd = f
+	return o
+}
+
 // ChargePool adds the pace of n bytes of a step that holds no turn to the
 // Pool, at the reading now of the time that passes, as an urgent step that
 // is no flush does.

@@ -390,7 +390,10 @@ const (
 // Table / State layer use at the end, less the space that they used when it
 // took the snapshot. It flushes the layer before each measure, so that the
 // measure holds the writes that the layer keeps only in memory, and it runs
-// the background work of the layer until it is quiet.
+// the background work of the layer until it is quiet. It takes the snapshot
+// after the first measure, so that the snapshot holds the data file of its
+// rows: a snapshot of rows that are only in a memtable keeps them in
+// memory, and a merge may then remove their file from the disk.
 func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 	t.Helper()
 	var growth uint64
@@ -415,11 +418,11 @@ func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 			}
 			return space.Used
 		}
+		start := measure()
 		held := begin(t, l)
 		if res := runIn(t, held, step("SELECT * FROM u")); len(res[0].Rows) != scaleRows {
 			t.Fatalf("the snapshot reads %d rows, want %d", len(res[0].Rows), scaleRows)
 		}
-		start := measure()
 		n := 0
 		for range snapshotHoldMax / time.Second {
 			for range rate {

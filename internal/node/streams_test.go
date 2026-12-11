@@ -334,6 +334,10 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
 			t.Fatal(err)
 		}
+		// The goroutine of the timers of the executor reads the clock again
+		// at each wake, also at a wake that the last steps gave it before
+		// they ended: it waits before the clock jumps.
+		synctest.Wait()
 		if _, err := clk.Advance(2 * time.Second); err != nil {
 			t.Fatal(err)
 		}
@@ -669,6 +673,9 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 			t.Fatalf("the next transition of shard_0 is at %d, want the visible_at %d", got, want)
 		}
 		before := committed(n)
+		// As in TestASnapshotAfterTheNextExpiryWakesThePass, the goroutine
+		// of the timers waits before the clock jumps.
+		synctest.Wait()
 		if _, err := clk.Advance(5 * time.Second); err != nil {
 			t.Fatal(err)
 		}

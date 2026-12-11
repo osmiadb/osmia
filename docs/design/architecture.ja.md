@@ -357,7 +357,7 @@ Go の型検査では防げない誤りを抑えるため、静的解析で次�
 * `internal/storage/statemachine` から、`os`、`net`、`runtime`、`math/rand`、`math/rand/v2`、`crypto/rand` を参照することを禁止する（`depguard`）。
 * 時計の抽象を通さない時刻の取得と待ち（`time.Now`、`time.Since`、`time.Until`、`time.After`、`time.AfterFunc`、`time.NewTimer`、`time.NewTicker`、`time.Tick`、`time.Sleep`）と、`fmt.Print*` を禁止する（`forbidigo`）。`time.Time` と `time.Duration` の型は使ってよい。
 * `internal/storage/statemachine` で、UUID の生成（`uuid.New*`）を禁止する（`forbidigo`）。生成はリーダーの前処理で行う。
-* `internal/storage/statemachine` で、`map` の巡回順に依存する処理、goroutine の起動、`select` を禁止する。`map` を巡回するときは、キーを並べ替えてから巡回する。Go の `map` の巡回順と `select` の選択は実行ごとに変わり、`golangci-lint` の既存の検査では防げないため、自作の analyzer（`tools/detcheck`）で検査する。
+* `internal/storage/statemachine`（およびそれが推移的に呼ぶ内部パッケージ）で、`map` の巡回順に依存する処理、決定論オプションのない Protobuf・`encoding/json/v2` の直列化、goroutine の起動、`select`、GC タイミング依存（`runtime.SetFinalizer`・`runtime.AddCleanup`・`weak.Make`）、ポインタアドレス（`reflect.Value.Pointer`・`UnsafeAddr`）や `runtime.NumGoroutine` の参照を禁止する。`map` を巡回するときは、キーを並べ替えてから巡回する。これらは実行ごとに結果が変わり、`golangci-lint` の既存の検査では防げないため、自作の analyzer（`tools/detcheck`）で推移的に検査する。
 * エラーとログを組み立てる呼び出し（`dberr.New`、`dberr.Field`、`logging` の `Debug`、生成した `event` の関数）で、`message` を定数に限り、引数を定数と整数・浮動小数点数・真偽値の型に限る（自作の analyzer `tools/msgcheck`）。データの値が入らないことを、テストが通らない経路も含めて確かめるためである（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。名前など書いてよい値を渡す場所には、理由を添えた印（`//msgcheck:allow`）を付ける。
 * パッケージの依存方向は、自作の検査（`tools/archcheck`）で強制する。`go list -deps` の結果を、[ディレクトリ構成](#ディレクトリ構成)の依存方向と照合する。`depguard` は許可と禁止の一覧であり、層の方向を表しにくいためである。
 

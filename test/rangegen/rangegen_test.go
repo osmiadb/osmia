@@ -39,6 +39,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 	"github.com/osmiadb/osmia/test/rangegen"
 )
@@ -401,6 +402,7 @@ func openTestNode(t *testing.T) *testNodeEnv {
 		Clock:    clock.Real{},
 		Metrics:  reg,
 		Stop:     func(_ context.Context, err error) error { return err },
+		Executor: backgroundtest.New(t, clock.Real{}),
 	})
 	if err != nil {
 		t.Fatal(err)

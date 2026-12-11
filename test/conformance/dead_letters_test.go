@@ -89,24 +89,6 @@ func terminate(t *testing.T, g *client, cs *consumeStream, advance func(time.Dur
 	}
 }
 
-// awaitDLQ waits until the Query sql, with the tenant ID tenant, gives the
-// rows want, which a pass of the timer of a server makes. It fails the test
-// when it does not in streamPatience.
-func awaitDLQ(t *testing.T, cl *client, tenant, sql string, want []*osmiav1.Row) {
-	t.Helper()
-	deadline := osClock.Now().Add(streamPatience)
-	for {
-		got := cl.queryNotRecorded(t, tenant, sql)
-		if slices.EqualFunc(got, want, rowsEqual) {
-			return
-		}
-		if osClock.Now().After(deadline) {
-			t.Fatalf("Query of %s gave %v for %s, want %v", sql, got, streamPatience, want)
-		}
-		pause(t, 10*time.Millisecond)
-	}
-}
-
 // dead_letters(<consumer>) gives each event in the DLQ of the Consumer: the
 // columns of the event, the time of its move, the reason of its move, the
 // last reason of a NAK or a TERM, the number of its deliveries, and the
@@ -190,10 +172,10 @@ func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 		terminate(t, g, g.consume(t, "l"), advance, 1, "")
 		advance(2 * time.Minute)
 		cl.emitIn(t, "", sqlStep("EMIT INTO lim TYPE 'l2' PAYLOAD X'03'"))
-		awaitDLQ(t, cl, "", "SELECT type FROM lim", typeRows("l2"))
+		checkAfterAdvance(t, c.configuration, cl, "", "SELECT type FROM lim", typeRows("l2"))
 		cl.checkQueryIn(t, "", "SELECT type, payload FROM dead_letters(l)", []*osmiav1.Column{typeColumn[0], streamColumns[9]}, []*osmiav1.Row{values(stringValue("l1"), bytesValue(2))}, true)
 		advance(10 * time.Minute)
-		awaitDLQ(t, cl, "", "SELECT type FROM dead_letters(l)", nil)
+		checkAfterAdvance(t, c.configuration, cl, "", "SELECT type FROM dead_letters(l)", nil)
 		cl.checkQueryIn(t, "", "SELECT dead_letter_count, dead_letter_dropped_count FROM system.consumers WHERE consumer_name = 'l'",
 			[]*osmiav1.Column{{Name: "dead_letter_count", Type: "UINT64"}, {Name: "dead_letter_dropped_count", Type: "UINT64"}},
 			[]*osmiav1.Row{values(uint64Value(0), uint64Value(1))}, true)
@@ -201,7 +183,10 @@ func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 		half := bytesValue(make([]byte, 600<<10)...)
 		cl.emitIn(t, "", sqlStep("EMIT INTO small TYPE 's1' PAYLOAD ?", half), sqlStep("EMIT INTO small TYPE 's2' PAYLOAD ?", half))
 		terminate(t, g, g.consume(t, "s"), advance, 2, "")
-		awaitDLQ(t, cl, "", "SELECT type FROM dead_letters(s)", typeRows("s2"))
+		// A pass deletes the oldest event of the DLQ after the TERM that
+		// passed dead_letter_max_size, and no move of the clock comes after
+		// that TERM, so the test waits for the pass.
+		awaitRows(t, cl, "", "SELECT type FROM dead_letters(s)", typeRows("s2"))
 	}))
 }
 
@@ -350,7 +335,7 @@ func TestDeadLettersPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 			t.Fatalf("the first page of %s = %v, want e1 and e2 and a next_page_token", sql, got)
 		}
 		advance(40 * time.Second)
-		awaitDLQ(t, cl, "", "SELECT type FROM dead_letters(w) ORDER BY type", typeRows("e3", "e4"))
+		checkAfterAdvance(t, c.configuration, cl, "", "SELECT type FROM dead_letters(w) ORDER BY type", typeRows("e3", "e4"))
 		next := queryPageNotRecorded(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 2, PageToken: first.GetNextPageToken()})
 		if got := rowStrings(next.GetRows(), 0); !slices.Equal(got, []string{"e3", "e4"}) {
 			t.Errorf("the page after the boundary that left the DLQ = %v, want e3 and e4", got)
@@ -537,7 +522,7 @@ func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
 			if tc.evict {
 				advance(time.Minute - 3*time.Second)
-				awaitDLQ(t, cl, "", "SELECT seq FROM dead_letters("+consumer+") WHERE tenant IS NULL ORDER BY seq", []*osmiav1.Row{values(uint64Value(2)), values(uint64Value(3)), values(uint64Value(4))})
+				checkAfterAdvance(t, c.configuration, cl, "", "SELECT seq FROM dead_letters("+consumer+") WHERE tenant IS NULL ORDER BY seq", []*osmiav1.Row{values(uint64Value(2)), values(uint64Value(3)), values(uint64Value(4))})
 			} else {
 				advance(time.Second)
 				g.settleOK(t, termAction(last.GetReceipt(), ""))

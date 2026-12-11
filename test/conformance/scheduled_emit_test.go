@@ -40,7 +40,7 @@ func checkVisible(t *testing.T, c combination, cl *client, sql string, columns [
 		cl.checkQueryIn(t, "", sql, columns, want, true)
 		return
 	}
-	awaitRows(t, cl, sql, want)
+	awaitRows(t, cl, "", sql, want)
 }
 
 // checkCount fails the test when the result r of a statement that returns no

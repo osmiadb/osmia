@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/test/harness"
 )
 
@@ -49,11 +50,12 @@ type record struct {
 	m       *statemachine.Machine
 }
 
-// newRecord returns an empty record. Its Machine is on layers in memory, and
-// closes at the end of the test.
+// newRecord returns an empty record. Its Machine is on layers in memory, on
+// an executor of backgroundtest, and closes at the end of the test.
 func newRecord(t *testing.T) *record {
 	t.Helper()
-	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	ex := backgroundtest.New(t, clock.Real{})
+	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}})
 	if err != nil {
 		t.Fatalf("Open the state machine: %v", err)
 	}

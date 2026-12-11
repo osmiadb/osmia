@@ -38,6 +38,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -250,7 +251,7 @@ type multiEnv struct {
 
 func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, catalogs *catalog.Versions) *instrumentedShard {
 	t.Helper()
-	machine, err := statemachine.Open(vfs.NewMem(), "state_"+id, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	machine, err := openStateMachine(vfs.NewMem(), "state_"+id, clock.Real{}, backgroundtest.New(t, clock.Real{}))
 	if err != nil {
 		t.Fatalf("open state machine %s: %v", id, err)
 	}

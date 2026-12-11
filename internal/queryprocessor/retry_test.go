@@ -15,8 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/storage/kv"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // The tests in this file run a batch A whose check of its results, fit,
@@ -221,7 +220,8 @@ func TestALongBatchWhoseTableWasDroppedFailsWithObjectNotFound(t *testing.T) {
 func TestARunAfterAConflictWaitsForTheEntryThatItConflictedWith(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := &gatedFS{FS: vfs.NewMem()}
-		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{})
+		ex := backgroundtest.New(t, clock.Real{})
+		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{Executor: ex})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -230,7 +230,7 @@ func TestARunAfterAConflictWaitsForTheEntryThatItConflictedWith(t *testing.T) {
 			_ = cl.Close()
 			t.Fatal(err)
 		}
-		m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+		m, err := openStateMachine(vfs.NewMem(), "state", clock.Real{}, ex)
 		if err != nil {
 			t.Fatal(err)
 		}

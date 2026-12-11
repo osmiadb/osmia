@@ -5,6 +5,7 @@ package queryprocessor
 import (
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -18,7 +19,7 @@ import (
 // of the Journal are what the other nodes get.
 func TestASnapshotStaysInTheMemoryOfTheLeader(t *testing.T) {
 	disk := vfs.NewRecording(vfs.NewMem())
-	e := openLife(t, disk)
+	e := openLife(t, disk, clock.Real{})
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step(createT))
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"), step("INSERT INTO t (id, name, ok) VALUES (2, 'b', TRUE)"))

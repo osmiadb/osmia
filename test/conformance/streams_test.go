@@ -753,32 +753,52 @@ func TestMaxAgeDeletesTheEventsThatAreTooOld(t *testing.T) {
 			if c.configuration == configInMemory {
 				cl.checkQueryIn(t, "", "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", typed, want, true)
 			} else {
-				awaitRows(t, cl, "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", want)
+				awaitRows(t, cl, "", "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", want)
 			}
 			cl.checkQueryIn(t, "", "SELECT tenant, type FROM kept", typed, []*osmiav1.Row{values(nullValue(), stringValue("old"))}, true)
 		},
 	})
 }
 
-// streamPatience is how long a test waits for a pass of the expiry of the
-// events, which runs on a timer of the server.
+// streamPatience is how long a test waits for a pass of the changes over
+// time, such as the expiry of the events, which runs on a timer of the
+// server.
 const streamPatience = 30 * time.Second
 
-// awaitRows waits until the query sql gives the rows want, and fails the
-// test when it does not give them within streamPatience. It does not record
-// the calls.
-func awaitRows(t *testing.T, cl *client, sql string, want []*osmiav1.Row) {
+// awaitRows waits until the Query sql, with the tenant ID tenant, gives the
+// rows want, which a pass of the changes over time makes, and fails the test
+// when it does not give them within streamPatience. It does not record the
+// calls.
+func awaitRows(t *testing.T, cl *client, tenant, sql string, want []*osmiav1.Row) {
 	t.Helper()
 	deadline := osClock.Now().Add(streamPatience)
 	for {
-		got := cl.queryNotRecorded(t, "", sql)
-		if slices.EqualFunc(got, want, func(a, b *osmiav1.Row) bool { return proto.Equal(a, b) }) {
+		got := cl.queryNotRecorded(t, tenant, sql)
+		if slices.EqualFunc(got, want, rowsEqual) {
 			return
 		}
 		if osClock.Now().After(deadline) {
-			t.Fatalf("%s gives %v after %s, want %v", sql, got, streamPatience, want)
+			t.Fatalf("Query of %s gave %v for %s, want %v", sql, got, streamPatience, want)
 		}
-		pause(t, 50*time.Millisecond)
+		pause(t, 10*time.Millisecond)
+	}
+}
+
+// checkAfterAdvance checks that the Query sql, with the tenant ID tenant,
+// gives the rows want, which the changes over time make after the test moved
+// the clock of the server of the configuration cf. It does not record the
+// calls. The AdvanceClock of a server in memory returns after those changes,
+// so the Query gives the rows at once. A server on a data directory makes
+// them on its timers after its clock moved, and no request waits for them,
+// so checkAfterAdvance waits for them with awaitRows.
+func checkAfterAdvance(t *testing.T, cf configuration, cl *client, tenant, sql string, want []*osmiav1.Row) {
+	t.Helper()
+	if cf != configInMemory {
+		awaitRows(t, cl, tenant, sql, want)
+		return
+	}
+	if got := cl.queryNotRecorded(t, tenant, sql); !slices.EqualFunc(got, want, rowsEqual) {
+		t.Fatalf("Query of %s gave %v after AdvanceClock, want %v", sql, got, want)
 	}
 }
 

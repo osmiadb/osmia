@@ -17,8 +17,8 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 func checkpointEntries(t *testing.T, n int) [][]byte {
@@ -78,7 +78,7 @@ func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 
 func wantCheckpointDigest(t *testing.T, entries [][]byte) statemachine.Digest {
 	t.Helper()
-	m, err := statemachine.Open(vfs.NewMem(), shardmap.GlobalID, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := openMachineOn(vfs.NewMem(), shardmap.GlobalID, clock.Real{}, backgroundtest.New(t, clock.Real{}))
 	if err != nil {
 		t.Fatalf("open a state machine in memory: %v", err)
 	}
@@ -145,7 +145,7 @@ func checkpointState(t *testing.T, dir string) (logentry.LSN, statemachine.Diges
 		}
 	}
 	checkWALFiles(t, dir)
-	m, err := statemachine.Open(vfs.OS{}, node.ShardDir(dir, shardmap.GlobalID), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := openMachineOn(vfs.OS{}, node.ShardDir(dir, shardmap.GlobalID), clock.Real{}, backgroundtest.New(t, clock.Real{}))
 	if err != nil {
 		t.Fatalf("open the state machine of the data directory: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 	want := wantCheckpointDigest(t, entries)
 
 	for i := range 2 {
-		nd, err := node.Open(node.Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}})
+		nd, err := node.Open(node.Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})})
 		if err != nil {
 			t.Fatalf("open node %d: %v", i+1, err)
 		}

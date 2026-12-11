@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
@@ -21,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // The tests in this file drop a table, and look at the files of the Table /
@@ -40,15 +42,17 @@ type life struct {
 	stopped bool
 }
 
-// openLife opens the State Machine in stateDir on fsys, and starts the run
-// of a Journal in memory. The test stops the life with stop, or at its end.
-func openLife(t *testing.T, fsys vfs.FS) *life {
+// openLife opens the State Machine in stateDir on fsys, with its Table /
+// State layer on the clock c, and starts the run of a Journal in memory. The
+// test stops the life with stop, or at its end.
+func openLife(t *testing.T, fsys vfs.FS, c clock.Clock) *life {
 	t.Helper()
-	m, err := statemachine.Open(fsys, stateDir, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	ex := backgroundtest.New(t, c)
+	m, err := openStateMachine(fsys, stateDir, c, ex)
 	if err != nil {
 		t.Fatalf("open the state machine: %v", err)
 	}
-	e := &life{env: &env{log: &recordingLog{Log: mem.New()}, machine: m}}
+	e := &life{env: &env{log: &recordingLog{Log: mem.New()}, machine: m, ex: ex}}
 	e.run = journaltest.Start(t.Context(), e.log, m)
 	t.Cleanup(func() { e.stop(t) })
 	return e
@@ -171,11 +175,13 @@ func readState(t *testing.T, e *life, read func(state kv.Reader)) {
 }
 
 // openMachine opens the State Machine in stateDir on fsys, as a start of a
-// server does before its Journal passes the entries after the checkpoint.
-// The test closes it at its end.
-func openMachine(t *testing.T, fsys vfs.FS) *statemachine.Machine {
+// server does before its Journal passes the entries after the checkpoint,
+// with its Table / State layer on the clock c. It returns the Machine and the
+// executor of its background work. The test closes it at its end.
+func openMachine(t *testing.T, fsys vfs.FS, c clock.Clock) (*statemachine.Machine, *background.Executor) {
 	t.Helper()
-	m, err := statemachine.Open(fsys, stateDir, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	ex := backgroundtest.New(t, c)
+	m, err := openStateMachine(fsys, stateDir, c, ex)
 	if err != nil {
 		t.Fatalf("open the state machine: %v", err)
 	}
@@ -184,7 +190,7 @@ func openMachine(t *testing.T, fsys vfs.FS) *statemachine.Machine {
 			t.Errorf("close the state machine: %v", err)
 		}
 	})
-	return m
+	return m, ex
 }
 
 // keysOfTable returns the keys of the table id in the ranges that its drop
@@ -218,13 +224,15 @@ func checkRowsRead(t *testing.T, tx *txn.Tx, names [][]byte, when string) {
 // reads every row after the drop, and the files of the Table / State layer
 // keep the rows, also an hour later. When the transaction ends, no file
 // holds the bytes of a row RewriteStartAge later with no other write, and
-// the state has no key of the table, also after a restart. The test runs in
-// a bubble, so that the time is virtual, and synctest.Wait waits until the
-// steps end.
+// the state has no key of the table, also after a restart. The Table / State
+// layer runs on a virtual clock, and RunFor runs its steps through each
+// time. The test runs in a bubble, for the steps that wait on the monotonic
+// clock in the free mode of the executor.
 func TestTheFilesDropTheRowsOfADroppedTableAfterTheOlderSnapshots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		e := openLife(t, fsys)
+		v := clock.NewVirtual(clock.Real{})
+		e := openLife(t, fsys, v)
 		l := e.start(t, &fixedClock{t0})
 		names := fillT(t, e, l)
 		var id catalog.ObjectID
@@ -234,16 +242,14 @@ func TestTheFilesDropTheRowsOfADroppedTableAfterTheOlderSnapshots(t *testing.T) 
 
 		batch(t, l, step("DROP TABLE t"))
 		checkRowsRead(t, a, names, "after the drop")
-		sleep(t, time.Hour)
-		synctest.Wait()
+		backgroundtest.RunFor(t, e.ex, v, time.Hour)
 		if files := filesWithNames(t, fsys, names); len(files) == 0 {
 			t.Errorf("an hour after the drop, while a snapshot from before it is open, no file holds the rows of t")
 		}
 		if err := a.Close(); err != nil {
 			t.Fatalf("close the transaction: %v", err)
 		}
-		sleep(t, storagefixed.RewriteStartAge)
-		synctest.Wait()
+		backgroundtest.RunFor(t, e.ex, v, storagefixed.RewriteStartAge)
 		if files := filesWithNames(t, fsys, names); len(files) > 0 {
 			t.Errorf("RewriteStartAge after the snapshot from before the drop closed, the files %v hold rows of t", files)
 		}
@@ -254,11 +260,12 @@ func TestTheFilesDropTheRowsOfADroppedTableAfterTheOlderSnapshots(t *testing.T) 
 		})
 		e.stop(t)
 
-		tables, _ := openMachine(t, fsys).Layers()
+		restarted, ex := openMachine(t, fsys, v)
+		tables, _ := restarted.Layers()
 		if keys := keysOfTable(t, tables, id); len(keys) > 0 {
 			t.Errorf("after a restart, the state has the keys %x of t", keys)
 		}
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if files := filesWithNames(t, fsys, names); len(files) > 0 {
 			t.Errorf("after a restart, the files %v hold rows of t", files)
 		}
@@ -318,12 +325,13 @@ func copyTree(t *testing.T, from, to vfs.FS, dir string) {
 // leaves them. After a start on the copy, the state has no key of the
 // table, and RewriteStartAge later with no write, no file holds the bytes of
 // a row. The test runs in a bubble, so that synctest.Wait waits until no
-// goroutine writes, the copy is the disk at one moment, and the time is
-// virtual.
+// goroutine writes, and the copy is the disk at one moment. The Table / State
+// layer runs on a virtual clock, and RunFor runs its steps through the time.
 func TestTheFilesDropTheRowsOfADroppedTableAfterARestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		e := openLife(t, fsys)
+		v := clock.NewVirtual(clock.Real{})
+		e := openLife(t, fsys, v)
 		l := e.start(t, &fixedClock{t0})
 		names := fillT(t, e, l)
 		var id catalog.ObjectID
@@ -342,9 +350,9 @@ func TestTheFilesDropTheRowsOfADroppedTableAfterARestart(t *testing.T) {
 			t.Fatalf("when the process stops, no file holds the rows of t, so the test checks no rewrite after the start")
 		}
 
-		tables, _ = openMachine(t, disk).Layers()
-		sleep(t, storagefixed.RewriteStartAge)
-		synctest.Wait()
+		started, ex := openMachine(t, disk, v)
+		tables, _ = started.Layers()
+		backgroundtest.RunFor(t, ex, v, storagefixed.RewriteStartAge)
 		if files := filesWithNames(t, disk, names); len(files) > 0 {
 			t.Errorf("RewriteStartAge after the start, the files %v hold rows of t", files)
 		}
@@ -381,14 +389,14 @@ const (
 // limit. It returns the space that the files of the
 // Table / State layer use at the end, less the space that they used when it
 // took the snapshot. It flushes the layer before each measure, so that the
-// measure holds the writes that the layer keeps only in memory, and it waits
-// until the steps of the layer end.
+// measure holds the writes that the layer keeps only in memory, and it runs
+// the background work of the layer until it is quiet.
 func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 	t.Helper()
 	var growth uint64
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		e := openLife(t, fsys)
+		e := openLife(t, fsys, clock.Real{})
 		l := e.start(t, clock.Real{})
 		r := rand.New(rand.NewPCG(5, 6))
 		batch(t, l, step("CREATE TABLE u (id INT64, v STRING, PRIMARY KEY (id))"))
@@ -400,7 +408,7 @@ func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 			if err := tables.Flush(); err != nil {
 				t.Fatalf("flush the table / state layer: %v", err)
 			}
-			synctest.Wait()
+			e.ex.RunUntilQuiet()
 			space, err := fsys.Statfs(kvDir)
 			if err != nil {
 				t.Fatal(err)

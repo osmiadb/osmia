@@ -14,7 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // The indexed table of the tests: a tenant column, a column that allows NULL,
@@ -278,7 +278,7 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 // entries of the rows.
 func TestTheIndexesSurviveACheckpointAndAReplay(t *testing.T) {
 	fsys := vfs.NewMem()
-	e := openLife(t, fsys)
+	e := openLife(t, fsys, clock.Real{})
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, createDocsDDL...)
 	seedDocs(t, l)
@@ -303,14 +303,14 @@ func TestTheIndexesSurviveACheckpointAndAReplay(t *testing.T) {
 	entries := slices.Clone(e.log.entries)
 	e.stop(t)
 
-	restarted := openMachine(t, fsys)
+	restarted, _ := openMachine(t, fsys, clock.Real{})
 	if got, err := restarted.Digest(); err != nil || got != want {
 		t.Errorf("the digest of the state after a restart from the checkpoint = %v, %v; want %v", got, err, want)
 	}
 	tables, _ := restarted.Layers()
 	checkDocEntries(t, "after a restart", tables)
 
-	replayed, err := statemachine.Open(vfs.NewMem(), stateDir, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	replayed, err := openStateMachine(vfs.NewMem(), stateDir, clock.Real{}, backgroundtest.New(t, clock.Real{}))
 	if err != nil {
 		t.Fatal(err)
 	}

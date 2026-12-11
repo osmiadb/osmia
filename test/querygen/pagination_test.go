@@ -22,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/test/querygen"
 )
 
@@ -323,6 +324,7 @@ func openInMemoryProcessor(t *testing.T) *queryprocessor.Processor {
 		Clock:    clock.Real{},
 		Metrics:  reg,
 		Stop:     func(_ context.Context, err error) error { return err },
+		Executor: backgroundtest.New(t, clock.Real{}),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -804,11 +806,12 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 			t.Fatal(err)
 		}
 		n, err := node.Open(node.Options{
-			FS:      vfs.OS{},
-			Dir:     dir,
-			Clock:   clock.Real{},
-			Metrics: reg,
-			Stop:    func(_ context.Context, err error) error { return err },
+			FS:       vfs.OS{},
+			Dir:      dir,
+			Clock:    clock.Real{},
+			Metrics:  reg,
+			Stop:     func(_ context.Context, err error) error { return err },
+			Executor: backgroundtest.New(t, clock.Real{}),
 		})
 		if err != nil {
 			t.Fatal(err)

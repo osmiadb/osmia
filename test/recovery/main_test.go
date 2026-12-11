@@ -9,9 +9,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -20,6 +22,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // t0 is the leader time of the first entry.
@@ -143,14 +146,42 @@ func tryRunTo(ctx context.Context, l journal.Log, m *statemachine.Machine, targe
 	return journaltest.RunTo(ctx, l, m, target)
 }
 
-// openMachine opens the Machine in dir on disk.
+// openMachine opens the Machine in dir on disk, on a new executor of
+// backgroundtest. The test closes the Machine.
 func openMachine(t testing.TB, disk vfs.FS, dir string) *statemachine.Machine {
 	t.Helper()
-	m, err := statemachine.Open(disk, dir, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := openMachineOn(disk, dir, clock.Real{}, backgroundtest.New(t, clock.Real{}))
 	if err != nil {
 		t.Fatalf("Open the state machine in %s: %v", dir, err)
 	}
 	return m
+}
+
+// openMachineOn opens the Machine in dir on disk, with its Table / State
+// layer on the clock c and on the executor ex, which runs on c too.
+func openMachineOn(disk vfs.FS, dir string, c clock.Clock, ex *background.Executor) (*statemachine.Machine, error) {
+	return statemachine.Open(disk, dir, statemachine.Options{Tables: kv.Options{Clock: c, Executor: ex}})
+}
+
+// recordingBackgroundTime is how long a recording runs the background work
+// of its Machines after each part of its entries and after each checkpoint,
+// on their virtual clock: long enough for each step that the writes left, at
+// the pace of the background work, and far shorter than the age at which the
+// stores rewrite their files.
+const recordingBackgroundTime = time.Second
+
+// runStores runs the background work of the stores on ex for
+// recordingBackgroundTime of v, and returns the number of the steps of the
+// KV Stores that ran.
+func runStores(t testing.TB, ex *background.Executor, v *clock.Virtual) int {
+	t.Helper()
+	n := 0
+	for name, steps := range backgroundtest.RunFor(t, ex, v, recordingBackgroundTime) {
+		if strings.HasPrefix(name, "kv store ") {
+			n += steps
+		}
+	}
+	return n
 }
 
 // closeMachine closes m, and fails the test on an error.

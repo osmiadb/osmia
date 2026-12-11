@@ -403,7 +403,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 			cs.take(t, events)
 			advance(2 * time.Second)
 			count := "SELECT count(*) AS n FROM dead_letters(w)"
-			awaitDLQ(t, cl, "", count, []*osmiav1.Row{values(int64Value(events))})
+			checkAfterAdvance(t, c.configuration, cl, "", count, []*osmiav1.Row{values(int64Value(events))})
 
 			// The rows leave about 300 KiB of the 64 MiB, and the REDRIVE of
 			// 1000 events writes more.

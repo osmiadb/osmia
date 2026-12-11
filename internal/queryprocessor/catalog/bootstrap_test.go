@@ -11,13 +11,16 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
-// openMachineOn returns a State Machine in the directory "state" on fsys. It
-// closes the Machine at the end of the test, unless the test closed it.
+// openMachineOn returns a State Machine in the directory "state" on fsys,
+// on an executor of backgroundtest. It closes the Machine at the end of the
+// test, unless the test closed it.
 func openMachineOn(t *testing.T, fsys vfs.FS) *statemachine.Machine {
 	t.Helper()
-	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	ex := backgroundtest.New(t, clock.Real{})
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

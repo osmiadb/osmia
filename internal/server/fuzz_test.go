@@ -334,7 +334,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 		f.Fatalf("make metrics registry: %v", err)
 	}
 	fsys := disk(vfs.NewMem(), d.Halt)
-	n, err := openNode(context.Background(), d, fsys, reg)
+	n, err := openNode(context.Background(), d, fsys, reg, nil)
 	if err != nil {
 		f.Fatalf("openNode: %v", err)
 	}

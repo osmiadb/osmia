@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
@@ -54,6 +55,10 @@ type Options struct {
 	// Pool, while each store keeps its own LSM structural limits. When nil,
 	// Open allocates an internal single-store Pool owned by this EngineStore.
 	Pool *Pool
+	// Executor is the executor of the background work of the Store. When
+	// it is nil, Open makes one of its own in the free mode, and Close
+	// closes it.
+	Executor *background.Executor
 
 	// fixed, when it is not nil, takes the place of the fixed values of
 	// the memory budget, for a test.
@@ -73,6 +78,11 @@ type EngineStore struct {
 	clock    clock.Clock
 	fixed    base.Fixed
 	onBroken func(err error)
+
+	// executor is the executor of Options. ownsExecutor is true when Open
+	// made it.
+	executor     *background.Executor
+	ownsExecutor bool
 
 	// writeMu lets one Write at a time use ops, the operations of a batch
 	// for the storage engine.
@@ -197,6 +207,10 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		return nil, fmt.Errorf("open the key-value store in %s: %w", dir, err)
 	}
 	s.e = e
+	s.executor = o.Executor
+	if s.executor == nil {
+		s.executor, s.ownsExecutor = background.New(background.Options{Clock: o.Clock}), true
+	}
 	//detcheck:allow background flush and compaction owner goroutine
 	go s.run()
 	return s, nil
@@ -662,6 +676,11 @@ func (s *EngineStore) Close() error {
 	if s.ownsPool {
 		if perr := s.pool.Close(); err == nil {
 			err = perr
+		}
+	}
+	if s.ownsExecutor {
+		if xerr := s.executor.Close(); err == nil {
+			err = xerr
 		}
 	}
 	if s.isBroken() {

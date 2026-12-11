@@ -154,7 +154,7 @@ func startTestServer(t *testing.T, baseFS vfs.FS) *testServerEnv {
 	go func() { served <- hs.Serve(ln) }()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	n, err := openNode(ctx, d, gate, reg)
+	n, err := openNode(ctx, d, gate, reg, nil)
 	if err != nil {
 		cancel()
 		_ = closeHTTP(hs, served, "pipe")

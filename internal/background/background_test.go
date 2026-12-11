@@ -1,0 +1,534 @@
+package background_test
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+)
+
+// modes are the two modes of the executor, for the tests that check a rule
+// in both.
+var modes = []struct {
+	name    string
+	stepped bool
+}{{"stepped", true}, {"free", false}}
+
+// probe is a task whose step counts its runs, and returns what next returns
+// for the run with that number, from 1.
+type probe struct {
+	runs atomic.Int64
+	next func(run int64) (background.Next, error)
+}
+
+func (p *probe) step(context.Context) (background.Next, error) {
+	n := p.runs.Add(1)
+	if p.next == nil {
+		return background.Next{}, nil
+	}
+	return p.next(n)
+}
+
+// noFailure is the failure function of a task whose steps must not fail.
+func noFailure(t *testing.T) func(error) {
+	return func(err error) { t.Errorf("a step failed: %v", err) }
+}
+
+// frozen returns a virtual clock that moves only when the test advances it.
+func frozen() *clock.Virtual {
+	v := clock.NewVirtual(clock.Real{})
+	v.Freeze()
+	return v
+}
+
+// inBoth runs f in a bubble for each mode, with an executor on a frozen
+// virtual clock, and closes the executor after f.
+func inBoth(t *testing.T, f func(t *testing.T, ex *background.Executor, v *clock.Virtual)) {
+	t.Helper()
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				v := frozen()
+				ex := background.New(background.Options{Clock: v, Stepped: m.stepped})
+				f(t, ex, v)
+				if err := ex.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+// closeTask closes task, and fails the test on an error.
+func closeTask(t *testing.T, task *background.Task) {
+	t.Helper()
+	if err := task.Close(); err != nil {
+		t.Fatalf("close the task: %v", err)
+	}
+}
+
+// wantSteps checks the counts of RunUntilQuiet.
+func wantSteps(t *testing.T, got map[string]int, want map[string]int) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("RunUntilQuiet() = %v, want %v", got, want)
+	}
+	for name, n := range want {
+		if got[name] != n {
+			t.Fatalf("RunUntilQuiet() = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestRegisteredTaskWaitsForAWake(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		p := &probe{}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+		if quiet, next := ex.Quiet(); !quiet || !next.IsZero() {
+			t.Fatalf("Quiet() = %t, %s, want true and no deadline", quiet, next)
+		}
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		closeTask(t, task)
+	})
+}
+
+func TestWakesDuringAPauseMakeOneStep(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		p := &probe{}
+		task := ex.Register("probe", background.Autonomous, p.step, noFailure(t))
+		ex.Pause(background.Autonomous)
+		for range 3 {
+			task.Wake()
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+		ex.Resume(background.Autonomous)
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		closeTask(t, task)
+	})
+}
+
+func TestWakeDuringAStepRunsOneMoreStep(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		var task *background.Task
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				task.Wake()
+				task.Wake()
+			}
+			return background.Next{}, nil
+		}}
+		task = ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 2})
+		closeTask(t, task)
+	})
+}
+
+func TestMoreRunsTheNextStepAtOnce(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		p := &probe{next: func(run int64) (background.Next, error) {
+			return background.Next{More: run < 3}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 3})
+		closeTask(t, task)
+	})
+}
+
+func TestDeadlineRunsTheTaskOnTheVirtualClock(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
+		at := v.Now().Add(10 * time.Second)
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{At: at}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
+			t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
+		}
+		if _, err := v.Advance(10*time.Second - time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+		if _, err := v.Advance(time.Nanosecond); err != nil {
+			t.Fatal(err)
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		if quiet, next := ex.Quiet(); !quiet || !next.IsZero() {
+			t.Fatalf("Quiet() = %t, %s, want true and no deadline", quiet, next)
+		}
+		closeTask(t, task)
+	})
+}
+
+func TestEarlierDeadlineRunsFirst(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
+		start := v.Now()
+		var order []string
+		register := func(name string, after time.Duration) *background.Task {
+			p := &probe{next: func(run int64) (background.Next, error) {
+				if run == 1 {
+					return background.Next{At: start.Add(after)}, nil
+				}
+				order = append(order, name)
+				return background.Next{}, nil
+			}}
+			return ex.Register(name, background.Maintenance, p.step, noFailure(t))
+		}
+		late := register("late", 10*time.Second)
+		late.Wake()
+		ex.RunUntilQuiet()
+		early := register("early", 5*time.Second)
+		early.Wake()
+		ex.RunUntilQuiet()
+		if _, next := ex.Quiet(); !next.Equal(start.Add(5 * time.Second)) {
+			t.Fatalf("the earliest deadline is %s, want %s", next, start.Add(5*time.Second))
+		}
+		if _, err := v.Advance(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"early": 1})
+		if _, err := v.Advance(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"late": 1})
+		if !slices.Equal(order, []string{"early", "late"}) {
+			t.Fatalf("the tasks ran in the order %v, want early, late", order)
+		}
+		closeTask(t, early)
+		closeTask(t, late)
+	})
+}
+
+func TestDeadlineThatCameIsNow(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{At: v.Now().Add(-time.Second)}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 2})
+		closeTask(t, task)
+	})
+}
+
+func TestWakeBeforeTheDeadlineRunsTheTaskNow(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
+		at := v.Now().Add(time.Hour)
+		p := &probe{next: func(int64) (background.Next, error) { return background.Next{At: at}, nil }}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		ex.RunUntilQuiet()
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		if _, next := ex.Quiet(); !next.Equal(at) {
+			t.Fatalf("the earliest deadline is %s, want %s", next, at)
+		}
+		closeTask(t, task)
+	})
+}
+
+func TestStepsOfTasksWithOneNameAddUp(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		a := ex.Register("same", background.Maintenance, (&probe{}).step, noFailure(t))
+		b := ex.Register("same", background.Autonomous, (&probe{}).step, noFailure(t))
+		a.Wake()
+		b.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"same": 2})
+		closeTask(t, a)
+		closeTask(t, b)
+	})
+}
+
+// TestPauseStopsOnlyItsClass checks each class: a pause of it stops its
+// tasks, keeps their wakes and deadlines out of quiet, and leaves the tasks
+// of the other class running.
+func TestPauseStopsOnlyItsClass(t *testing.T) {
+	classes := []background.Class{background.Autonomous, background.Maintenance}
+	for _, paused := range classes {
+		t.Run(paused.String(), func(t *testing.T) {
+			inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
+				start := v.Now()
+				other := classes[1-int(paused)]
+				// The deadline of the paused class comes first, so that a
+				// deadline of a paused class in the earliest one shows.
+				deadline := map[background.Class]time.Time{paused: start.Add(time.Minute), other: start.Add(2 * time.Minute)}
+				var tasks []*background.Task
+				for _, c := range classes {
+					p := &probe{next: func(run int64) (background.Next, error) {
+						if run == 1 {
+							return background.Next{At: deadline[c]}, nil
+						}
+						return background.Next{}, nil
+					}}
+					tasks = append(tasks, ex.Register(c.String(), c, p.step, noFailure(t)))
+				}
+				for _, task := range tasks {
+					task.Wake()
+				}
+				wantSteps(t, ex.RunUntilQuiet(), map[string]int{"autonomous": 1, "maintenance": 1})
+				ex.Pause(paused)
+				if quiet, next := ex.Quiet(); !quiet || !next.Equal(deadline[other]) {
+					t.Fatalf("Quiet() during the pause = %t, %s, want true and %s, the deadline of the class that runs", quiet, next, deadline[other])
+				}
+				if _, err := v.Advance(time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+				if _, err := v.Advance(time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				wantSteps(t, ex.RunUntilQuiet(), map[string]int{other.String(): 1})
+				for _, task := range tasks {
+					task.Wake()
+				}
+				wantSteps(t, ex.RunUntilQuiet(), map[string]int{other.String(): 1})
+				ex.Resume(paused)
+				wantSteps(t, ex.RunUntilQuiet(), map[string]int{paused.String(): 1})
+				for _, task := range tasks {
+					closeTask(t, task)
+				}
+			})
+		})
+	}
+}
+
+func TestPausedClassRunsNoStepOfTasksThatRegisterLater(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		ex.Pause(background.Autonomous)
+		p := &probe{}
+		task := ex.Register("probe", background.Autonomous, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+		if p.runs.Load() != 0 {
+			t.Fatalf("the paused task ran %d steps", p.runs.Load())
+		}
+		closeTask(t, task)
+	})
+}
+
+func TestFailedStepStopsTheTask(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		broken := errors.New("broken")
+		p := &probe{next: func(int64) (background.Next, error) { return background.Next{More: true}, broken }}
+		var reported []error
+		task := ex.Register("probe", background.Maintenance, p.step, func(err error) { reported = append(reported, err) })
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+		if len(reported) != 1 || !errors.Is(reported[0], broken) {
+			t.Fatalf("the failure function got %v, want one %v", reported, broken)
+		}
+		closeTask(t, task)
+	})
+}
+
+func TestWakeOfAClosedTaskDoesNothing(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
+		p := &probe{next: func(int64) (background.Next, error) { return background.Next{At: v.Now().Add(time.Second)}, nil }}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		ex.RunUntilQuiet()
+		closeTask(t, task)
+		closeTask(t, task)
+		task.Wake()
+		if _, err := v.Advance(time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+		if quiet, next := ex.Quiet(); !quiet || !next.IsZero() {
+			t.Fatalf("Quiet() after the close = %t, %s, want true and no deadline", quiet, next)
+		}
+	})
+}
+
+func TestCloseOfTheExecutorFailsWithRegistrations(t *testing.T) {
+	ex := background.New(background.Options{Stepped: true})
+	task := ex.Register("probe", background.Maintenance, (&probe{}).step, noFailure(t))
+	stage := ex.Stage("loop", func(ctx context.Context) error {
+		<-ctx.Done()
+		return nil
+	}, nil)
+	err := ex.Close()
+	if err == nil || !strings.Contains(err.Error(), "task probe") || !strings.Contains(err.Error(), "stage loop") {
+		t.Fatalf("Close() = %v, want an error that names the task probe and the stage loop", err)
+	}
+	closeTask(t, task)
+	if err := stage.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ex.Close(); err != nil {
+		t.Fatalf("Close() after the task and the stage stopped = %v", err)
+	}
+	if err := ex.Close(); err != nil {
+		t.Fatalf("second Close() = %v", err)
+	}
+}
+
+func TestMisuseOfTheExecutorPanics(t *testing.T) {
+	closedEx := background.New(background.Options{Stepped: true})
+	if err := closedEx.Close(); err != nil {
+		t.Fatal(err)
+	}
+	free := background.New(background.Options{})
+	defer func() {
+		if err := free.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	step := (&probe{}).step
+	loop := func(context.Context) error { return nil }
+	for name, f := range map[string]func(){
+		"register on a closed executor": func() { closedEx.Register("probe", background.Maintenance, step, noFailure(t)) },
+		"register with no class":        func() { free.Register("probe", background.Class(9), step, noFailure(t)) },
+		"register with no step":         func() { free.Register("probe", background.Maintenance, nil, noFailure(t)) },
+		"register with no failure":      func() { free.Register("probe", background.Maintenance, step, nil) },
+		"stage on a closed executor":    func() { closedEx.Stage("loop", loop, nil) },
+		"stage with no loop":            func() { free.Stage("loop", nil, nil) },
+		"step in the free mode":         func() { free.Step() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("no panic")
+				}
+			}()
+			f()
+		})
+	}
+}
+
+func TestStepPicksInTheOrderOfTheWakes(t *testing.T) {
+	v := frozen()
+	ex := background.New(background.Options{Clock: v, Stepped: true})
+	start := v.Now()
+	tasks := map[string]*background.Task{}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		after := map[string]time.Duration{"d": 2 * time.Second, "e": time.Second}[name]
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 && after > 0 {
+				return background.Next{At: start.Add(after)}, nil
+			}
+			return background.Next{}, nil
+		}}
+		// d and e are of different classes, so that the order of the
+		// deadlines holds across the classes too.
+		class := background.Maintenance
+		if name == "d" {
+			class = background.Autonomous
+		}
+		tasks[name] = ex.Register(name, class, p.step, noFailure(t))
+	}
+	tasks["d"].Wake()
+	tasks["e"].Wake()
+	ex.RunUntilQuiet()
+	for _, name := range []string{"c", "a", "b"} {
+		tasks[name].Wake()
+	}
+	if _, err := v.Advance(2 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for {
+		name, ok := ex.Step()
+		if !ok {
+			break
+		}
+		order = append(order, name)
+	}
+	if want := []string{"c", "a", "b", "e", "d"}; !slices.Equal(order, want) {
+		t.Fatalf("Step ran %v, want %v: the woken tasks in the order of their wakes, then the due ones in the order of their deadlines", order, want)
+	}
+	for _, task := range tasks {
+		closeTask(t, task)
+	}
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPickChoosesTheTask(t *testing.T) {
+	var offered [][]string
+	ex := background.New(background.Options{Stepped: true, Pick: func(ready []string) int {
+		offered = append(offered, slices.Clone(ready))
+		return len(ready) - 1
+	}})
+	var tasks []*background.Task
+	for _, name := range []string{"a", "b", "c"} {
+		task := ex.Register(name, background.Maintenance, (&probe{}).step, noFailure(t))
+		task.Wake()
+		tasks = append(tasks, task)
+	}
+	var order []string
+	for {
+		name, ok := ex.Step()
+		if !ok {
+			break
+		}
+		order = append(order, name)
+	}
+	if !slices.Equal(order, []string{"c", "b", "a"}) {
+		t.Fatalf("Step ran %v, want c, b, a", order)
+	}
+	want := [][]string{{"a", "b", "c"}, {"a", "b"}, {"a"}}
+	if !slices.EqualFunc(offered, want, slices.Equal) {
+		t.Fatalf("Pick got %v, want %v", offered, want)
+	}
+	for _, task := range tasks {
+		closeTask(t, task)
+	}
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPickOutOfRangePanics(t *testing.T) {
+	ex := background.New(background.Options{Stepped: true, Pick: func(ready []string) int { return len(ready) }})
+	task := ex.Register("probe", background.Maintenance, (&probe{}).step, noFailure(t))
+	task.Wake()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("Step did not panic on an index that Pick returned out of range")
+			}
+		}()
+		ex.Step()
+	}()
+	closeTask(t, task)
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStepWithNoWorkReturnsFalse(t *testing.T) {
+	ex := background.New(background.Options{Stepped: true})
+	if name, ok := ex.Step(); ok {
+		t.Fatalf("Step() = %q, true, with no task", name)
+	}
+	task := ex.Register("probe", background.Maintenance, (&probe{}).step, noFailure(t))
+	if name, ok := ex.Step(); ok {
+		t.Fatalf("Step() = %q, true, with no woken task", name)
+	}
+	closeTask(t, task)
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

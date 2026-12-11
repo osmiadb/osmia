@@ -541,7 +541,9 @@ osmiadb/
 │   │   ├── fuzzcheck/              # ディスク・WAL 復号の正規符号化と割り当て上限の検査
 │   │   ├── leakcheck/              # テストの後に残った goroutine の検出
 │   │   ├── testworkers/            # テストの部分を複数の goroutine で動かす
+│   │   ├── backgroundtest/         # テストのバックグラウンドの実行器（既定は 1 歩ずつ）と仮想時計の進め方
 │   │   └── testport/               # //go:build osmiatest のテスト用の口
+│   ├── background/                 # バックグラウンドの仕事の実行器（タスク・段・停止・静止）と要求の fork-join
 │   ├── dberr/                      # AIP-193 reason・metadata・上限・秘密非混入ガード
 │   ├── logging/                    # slog JSON ラッパー（event 定数制約・監査ログ）
 │   ├── metrics/                    # 独自 Prometheus Registry
@@ -596,11 +598,11 @@ osmiadb/
 | 12 | `format/logentry`、`format/keyspace` | | 使わない：責務のパッケージ、`commitrequest` |
 | 3 | `backup`、`process/config`、`process/halt` | | |
 | 4 | `cron` | | |
-| 13 | `dberr`、`logging`、`metrics` | | |
+| 13 | `dberr`、`logging`、`metrics`、`background` | | |
 | 14 | `environment/clock` | | |
 | 15 | `environment/vfs`、`environment/diskerr`、`tzdata`、`version`、`process/memlimit`、`testkit/testport` | | |
 | 16 | `gen` | | |
-| テスト | `testkit/testworkers`、`testkit/leakcheck`、`testkit/fuzzcheck` | | |
+| テスト | `testkit/testworkers`、`testkit/leakcheck`、`testkit/fuzzcheck`、`testkit/backgroundtest` | | |
 
 ## 外部の部品の障害
 

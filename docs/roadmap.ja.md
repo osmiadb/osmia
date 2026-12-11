@@ -1077,7 +1077,7 @@ Stream、Consumer、Schedule を作る。テーブルの更新、イベントの
 **完了の条件**
 
 * CR-1、CR-2、CR-3、CR-4、EV-10 の照合を始める。
-* cron 式の予定の時刻を、1 分ずつ調べる単純な計算と照らす。式は、機械的に作る。次の予定の時刻は、`system.schedules` で読む。
+* cron 式の予定の時刻を、1 分ずつ調べる単純な計算と照らす。式は、機械的に作る。次の予定の時刻は、`system.schedule_stats` で読む。
 * 夏時間の規則を、タイムゾーンの切り替えの前後に時計を合わせて確かめる。切り替えは、IANA Time Zone Database から、機械的に選ぶ。
 * `TRIGGER SCHEDULE` が自動発火の状態を変えず、一時停止中でも動作し、冪等キーで重複発火しないことを確かめる。
 * テスト用サービスの時計の読み取りと固定の規則を、適合テストで確かめる。時計を固定している間は、OS の時計が進んでも、時刻で決まる遷移が起きない。
@@ -1278,7 +1278,7 @@ Append-Only テーブルの時間軸宣言を `TIME KEY` に、保持期間設�
 
 * `PURGE SUBJECT`・多日併合 `.cpart` 先頭日 `max_age` トリミングを含む 24 時間以内の物理消去の規模検査と `DISK_FULL` 時の `PURGE SUBJECT` 拒否・Rewrite 待機（[Milestone 29](#milestone-29ディスクの空き)）。
 * バックアップと復元での拡張済み Columnar Store の照合（[Milestone 30](#milestone-30バックアップと復元)）。
-* テーブルの `PURGE` 権限と監査、およびテナント束縛 JWT からの `PURGE SUBJECT` 拒否（[Milestone 31](#milestone-31認証と権限)、[Milestone 32](#milestone-32外部の-jwt)）。
+* テーブルの `PURGE` 権限と監査（[Milestone 31](#milestone-31認証と権限)）。
 * 既存 Append-Only テーブルへのオンライン `START JOB ALTER TABLE ... ADD INDEX (<列>)`（[Milestone 35](#milestone-35ジョブとバックグラウンドの-ddl)）と、Append-Only テーブルを読む元または入れる先とする `START JOB [CROSS TENANT] INSERT INTO ... SELECT ...`（32 パーティション塊分割・バックプレッシャ付き）（[Milestone 36](#milestone-36dml-のジョブと通常テーブルの-ttl)）。
 * `TIME KEY`・`DEDUP KEY`・`SUBJECT KEY`・`Array(T)` 索引を含む `osmia migrate`・`osmia schema inspect` および `osmia export` / `osmia import`（[Milestone 37](#milestone-37マイグレーション)）。
 * Multi-Raft 構成でのシャード分割・`PIN TENANT`・`UNPIN TENANT` をまたぐ `columnar_subject_tombstone`・多日 `.cpart`・スケッチ決定論性の維持（[Milestone 42](#milestone-42メンバー変更と復旧)）。
@@ -1347,7 +1347,7 @@ Append-Only テーブルの時間軸宣言を `TIME KEY` に、保持期間設�
 
 * `DISK_FULL` 中の `DROP OUTBOX` 受け入れと、配送済み `outbox_payload` および `retired_dedup` を含む 24 時間以内の物理消去の規模検査（[Milestone 29](#milestone-29ディスクの空き)）。
 * バックアップからの時点復元（PITR）におけるシャード横断の因果整合カット（$T_{\text{source}} \le T_{\text{dest}}$ による孤児副作用防止）の照合（[Milestone 30](#milestone-30バックアップと復元)）。
-* `EMIT ASYNC INTO` の対象 Stream `EMIT` 権限と `DROP OUTBOX` の `admin` 権限・監査、および `system.outbox` の閲覧範囲（[Milestone 31](#milestone-31認証と権限)）。
+* `EMIT ASYNC INTO` の対象 Stream・Queue の `EMIT ASYNC` 権限と `DROP OUTBOX` の `admin` 権限・監査、および `system.outbox` の閲覧範囲（[Milestone 31](#milestone-31認証と権限)）。
 * `osmia import --tenant <型名>:<ID> --replace --discard-incoming-outbox`（[Milestone 37](#milestone-37マイグレーション)）、公式 SDK の配信テナント固定 `msg.Transaction`（[Milestone 39](#milestone-39公式-sdk)）、`osmia query check` の `EMIT ASYNC INTO` 静的証明（[Milestone 40](#milestone-40静的クエリ検証と型付きコード生成)）、Multi-Raft 構成でのノード間 Outbox 配送とシャード移動・分割をまたぐ `(origin_shard_map_epoch, source_lsn, emit_ordinal)` 順序維持（[Milestone 41](#milestone-41raft-による複製)、[Milestone 42](#milestone-42メンバー変更と復旧)）、および `osmia ui` での `system.outbox` 表示（[Milestone 44](#milestone-44指標の履歴と-webui)）。
 
 **完了の条件**
@@ -1437,7 +1437,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 監査（[監査](design/errors-and-logs.ja.md#監査)）。
 * リモート操作コマンドの、`--token`、`--tls-ca`、`--insecure`（[リモート操作コマンド共通](design/cli.ja.md#リモート操作コマンド共通)）。
 * `osmia ready`（[`osmia ready`](design/cli.ja.md#osmia-ready)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
-* これまでに作ったすべての文と RPC（名目型、テナント型と `ON TENANT TYPE <型名>` の `ANY TENANT`・`CROSS TENANT SELECT`・`PURGE TENANT` 権限、通常テーブル、`LINK`、`SHARED` テーブル、Append-Only テーブル、オンライン `ALTER TABLE`、型付き Stream（`SUBSCRIBE` 権限を含む）、Queue（`ON QUEUE` 権限一式）、`EMIT ASYNC INTO`、`DROP OUTBOX`、オンライン `ALTER { STREAM | QUEUE }`、Consumer（`INSERT` 権限を含む）、`DEFER`、`INSERT INTO dead_letters()`、Schedule、`FENCE TENANT`、`UNFENCE TENANT`、`SET AUTO_INCREMENT`、`Consume`、`Extend`、`Control`）の、権限と監査。
+* これまでに作ったすべての文と RPC（名目型、テナント型と `ON TENANT TYPE <型名>` の `ANY TENANT`・`CROSS TENANT SELECT`・`PURGE TENANT` 権限、通常テーブル、`LINK`、`SHARED` テーブル、Append-Only テーブル（`PURGE` を含む）、オンライン `ALTER TABLE`、型付き Stream（`EMIT ASYNC`・`SUBSCRIBE` 権限を含む）、Queue（`EMIT ASYNC` を含む `ON QUEUE` 権限一式）、`EMIT ASYNC INTO`、`DROP OUTBOX`、オンライン `ALTER { STREAM | QUEUE }`、Consumer（`INSERT` 権限を含む）、`DEFER`、`INSERT INTO dead_letters()`、Schedule、`FENCE TENANT`、`UNFENCE TENANT`、`SET AUTO_INCREMENT`、`Consume`、`Extend`、`Control`）の、権限と監査。
 
 **後に回すもの**
 
@@ -1465,7 +1465,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **作るもの**
 
 * トークン発行元 `CREATE TOKEN ISSUER <発行元> FOR <issuer文字列リテラル> WITH (...)` / `ALTER TOKEN ISSUER <発行元> SET (...)` / `DROP TOKEN ISSUER`（不変の `FOR <issuer>` と可変の `WITH` 7 項目：`jwks_url`・`audience`・`roles`・`subject`・`role_claim`・`tenant_type`・`tenant_claim`、`(issuer, audience)` 排他規則、発行元別 JWKS キャッシュ、15 段階 `authfailures` 順序、`DROP ROLE` / 最後の `admin` 検査との統合、`system.token_issuers` 11 列）と、JWT の検証（[外部の認証基盤が発行する JWT](design/security.ja.md#外部の認証基盤が発行する-jwt)）。
-* テナント（種類と ID の組）に縛られた JWT の規則（[テナント ID を指定できる認証情報](design/tenants.ja.md#テナント-id-を指定できる認証情報)、[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)）。
+* テナント（種類と ID の組）に縛られた JWT のスコープとロール権限の直交規則（単一テナントリクエスト入口検査、同一テナントの `Extend`、`/metrics` 拒否、およびテナント非束縛 `TOKEN ISSUER` のみを対象とする最後の `admin` 検査）（[権限](design/security.ja.md#権限)、[テナント ID を指定できる認証情報](design/tenants.ja.md#テナント-id-を指定できる認証情報)、[トランザクションの外の RPC](design/tenants.ja.md#トランザクションの外の-rpc)、[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)）。
 * 認証マニフェスト `auth.toml`（`[[token]]` と `[[token_issuer]]`、`{ env = "<変数名>" }` による型付き環境変数参照を含む）と `osmia auth sync`（`--dry-run`、および単一 `ExecuteCatalogTx` による静的トークン（予約名 `admin` を除く）とトークン発行元の追加・更新・削除の原子的収束）（[`osmia auth`](design/cli.ja.md#osmia-auth)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に `auth sync` を加える。
 
 **後に回すもの**
@@ -1668,12 +1668,12 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **作るもの**
 
 * `osmia query check` とクエリマニフェスト（`queries.toml`）：サーバーにもデータディレクトリにも触れないファイル専用コマンドとして `schema.sql` と厳格な TOML マニフェスト（`DisallowUnknownFields`、`[[query]]`・`[[batch_tx]]`・`[[interactive_tx]]`・`[[catalog_tx]]`・`[[job]]`・`[[control]]`、`optional_groups`、`[schedule_policy]`）を読み込み、5 つの静的証明（1. 名前付きパラメータと `OPTIONAL` 3 値状態・結果列・名目型の入出力型解決、2. `OPTIONAL` 最小極・最大極の双極 OCC 競合爆発半径と残余 `OPTIONAL` 検査、3. `ORDER BY SWITCH` 全分岐のキー順ページング検査、4. Stream 全体購読 Consumer に対する未購読 `EMIT`・`Schedule` 検査（自己消費する Queue は対象外）、5. `CROSS TENANT` 構文を含む `ROLE`・`GRANT`・`TENANT` 最小権限検査）と上限・秘密非混入（EL-1）を検証し、決定論的な正規 JSON IR（`schema_version: 1`。スコープと名目型 `TENANT KEY` 情報、テーブル・Stream・Queue の制約とリンク一覧、Stream・Queue 列スキーマを含む）を出力する（[`osmia query check`](design/cli.ja.md#osmia-query-check)、この Milestone での [`defs/cli.txtpb`](../defs/cli.txtpb) への追加、および[互換性](design/operations.ja.md#互換性)の検査対象への追加を含む）。
-* 公式 Go SDK コード生成器（`sdk/go/cmd/osmiadb-codegen-go`）：`osmia query check --format json` が出力する正規 JSON IR のみを入力とし、`CREATE TYPE` 名目型ごとの区別された型、`TENANT KEY` 名目型との単一化（およびテナント不要／束縛操作での `tenant` 引数省略）、3 値状態（必須・省略可・`NULL` クリア可）と `optional_groups` 構造体、`ORDER BY SWITCH` の閉じたソート列挙型、未検証 SQL の混入を構造で防ぐ `interactive_tx` ステップハンドル、区別された `JobID` 型を返す `[[job]]` ラッパー、制約・リンク違反判定ヘルパー、列名照合・未知追加列読み飛ばしを備えた型付き Stream（Consumer）および Queue の `Consume` ラッパー、および `tag` 自動付与コードを生成する（[静的クエリ検証と型付きコード生成](design/sdk.ja.md#静的クエリ検証と型付きコード生成)）。
+* 公式 Go SDK コード生成器（`sdk/go/cmd/osmiadb-codegen-go`）：`osmia query check --format json` が出力する正規 JSON IR のみを入力とし、`CREATE TYPE` 名目型ごとの区別された型、`TENANT KEY` 名目型との単一化（および `tenant = "none"` 操作での `tenant` 引数省略）、3 値状態（必須・省略可・`NULL` クリア可）と `optional_groups` 構造体、`ORDER BY SWITCH` の閉じたソート列挙型、未検証 SQL の混入を構造で防ぐ `interactive_tx` ステップハンドル、区別された `JobID` 型を返す `[[job]]` ラッパー、制約・リンク違反判定ヘルパー、列名照合・未知追加列読み飛ばしを備えた型付き Stream（Consumer）および Queue の `Consume` ラッパー、および `tag` 自動付与コードを生成する（[静的クエリ検証と型付きコード生成](design/sdk.ja.md#静的クエリ検証と型付きコード生成)）。
 * 公式の AI Agent Skill と、アプリケーションの設計パターン集。AI Agent Skill の文・関数・システムビューの一覧は、定義ファイルから生成する。設計パターン集は、仕様の約束と分けた利用者向けの文書とする。どちらの SQL の例も、文書の検査で確かめる。中身は、この Milestone を計画するときに決める（[マイグレーション](design/migrations.ja.md)、[公式 SDK の契約](design/sdk.ja.md)）。
 
 **完了の条件**
 
-* 5 つの静的証明のすべてについて、違反マニフェスト（曖昧なパラメータ型、`OPTIONAL` 最小極での `FULL_SCAN_IN_RW_TX`、最大極での `WIDE_BITMAP_CONFLICT_IN_RW_TX`、通常・Append-Only テーブル上の `UNINDEXED_OPTIONAL_PREDICATE`、`ORDER BY SWITCH` の一部ソート分岐だけの非キー順ページング、未購読 Stream への `EMIT` / `Schedule`、`ROLE`・`GRANT`・`bound_jwt` 違反、識別子衝突、上限超過）がすべてエラーコードと位置付きで収集・拒否され、リテラル値がエラー文面に一切漏れない（EL-1）こと、および明示オプトイン指定時に `opt_ins` へ記録されて通過することを確かめる。
+* 5 つの静的証明のすべてについて、違反マニフェスト（曖昧なパラメータ型、`OPTIONAL` 最小極での `FULL_SCAN_IN_RW_TX`、最大極での `WIDE_BITMAP_CONFLICT_IN_RW_TX`、通常・Append-Only テーブル上の `UNINDEXED_OPTIONAL_PREDICATE`、`ORDER BY SWITCH` の一部ソート分岐だけの非キー順ページング、未購読 Stream への `EMIT` / `Schedule`、`ROLE`・`GRANT`・`tenant_scoped` 違反、識別子衝突、上限超過）がすべてエラーコードと位置付きで収集・拒否され、リテラル値がエラー文面に一切漏れない（EL-1）こと、および明示オプトイン指定時に `opt_ins` へ記録されて通過することを確かめる。
 * 同じ入力から `osmia query check --format json` が出力する正規 JSON IR がバイト単位で決定論的であり、互換性の検査に記録される。
 * `osmiadb-codegen-go` が生成したコードを用いて `osmia --in-memory` に対して検索（`OPTIONAL` 3 値フィルタ＋`ORDER BY SWITCH` 全分岐の前後ページング）、PATCH 部分 `UPDATE`（全項目省略を含む）、DML＋`EMIT`＋`ACK` トランザクション、およびオンライン `ALTER STREAM ADD COLUMN` 前後の型付き `Consume` を実行し、自動付与された `tag` と正規化された `$<名前>` 付き `statement` が `system.statement_stats` と `TX_CONFLICT` の `metadata` に 1 対 1 で記録されることを `spec/sdk-contract/` と結合テストで確かめる。
 * AI Agent Skill と設計パターン集のすべての SQL の例が、文書の検査（`tools/doccheck -sql`）を通る。

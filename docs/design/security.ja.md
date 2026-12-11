@@ -108,8 +108,8 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
   * `roles` はその発行元が与えうる DB ロールの明示的な上限（allowlist）である。外部 IdP 側で想定外のロール名（`'admin'` など）がクレームに混入しても、`roles` に含まれない権限へ昇格することは構造的に起きない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。`TOKEN ISSUER` の `roles` が参照しているロールは `DROP ROLE` できない（`DEPENDENTS_EXIST`）。
   * `role_claim IS NULL` のときは `roles` の全ロールの権限を合わせたものを付与する。`role_claim IS NOT NULL` のときは、JWT ペイロード最上位オブジェクトのそのリテラルキー（ドットやスラッシュを含んでいても入れ子パスとしては解釈しない）の値を取り出し、文字列または 1 要素以上の文字列配列でなければ `UNAUTHENTICATED`（`claim_invalid`）とし、その値と `roles` の**積集合**（かつ現時点でカタログに存在するロール）が 1 つ以上あればその和集合を付与し、空であれば `UNAUTHENTICATED`（`role_unknown`）とする。
   * `tenant_type` と `tenant_claim` が非 `NULL` の発行元では、JWT ペイロード最上位のリテラルキー `tenant_claim` の値が文字列であり、かつ `tenant_type` の正規文字列形式（[テナント ID](tenants.ja.md#テナント-id)）を満たすことを必須とし、解決された**テナント型とテナント ID の組 `(tenant_type, id)`** にそのトークンを縛る。**クレームが欠落している場合や型・形式が合わない場合は必ず `UNAUTHENTICATED`（`claim_invalid`）で拒否し、テナント非束縛へフォールバックすることはしない。** 発行元が `tenant_type` で参照しているテナント型は `DROP TYPE` できない（`DEPENDENTS_EXIST`）。
-  * `tenant_type` と `tenant_claim` がともに `NULL` の発行元だけが、テナントに縛られないサーバー間トークンを発行できる。
-  * テナントに縛られた JWT は、そのテナント全体に対するテーブル・Stream・Queue 単位の権限を与える（1 ユーザー 1 テナントのアプリでのクライアント接続、またはアプリのサーバーが処理中のテナント以外に誤って触れないようにする権限の絞り込みに使う）。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+  * `tenant_type` と `tenant_claim` がともに `NULL` の発行元だけが、テナントに縛られないトークンを発行できる。
+  * `tenant_type` と `tenant_claim` は認証情報の**パーティションのスコープ**だけをその単一テナント `(tenant_type, id)` に絞り、その中で何の操作を許すかは付与された**ロールの権限**だけで直交して決まる（[権限](#権限)）。1 ユーザー 1 テナントのクライアント（ブラウザやモバイル）に直接渡す JWT には読み取りや同期 `EMIT` などの最小ロールを与え、テナント単位で影響範囲（Blast Radius）を隔離したい BFF・エッジワーカー・テナント管理ジョブ用の JWT には `EMIT ASYNC`・`CONSUME`・`PURGE`・`PURGE TENANT` などの必要なロールを与える使い分けを、同じ仕組みの上で行える。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * **変更と削除：**
   * `FOR <issuer文字列リテラル>` を `WITH (...)` の外へ分離しているため、`WITH (...)` の 7 項目はすべて `ALTER TOKEN ISSUER <発行元> SET (...)` でオンライン変更できる（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`FOR` の `issuer` 文字列自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
   * 発行元は `DROP TOKEN ISSUER` で削除でき、削除した発行元名で張られている接続はすぐに切る。一覧は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で見られる。
@@ -145,11 +145,11 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
 
 ### 最初の管理者
 
-* 認証が有効な状態で起動したとき、`admin` のロール（ロールの入れ子による継承を含む）を持ちうる認証手段（有効期限切れでない静的トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなければ、サーバーが、最初の `admin` のトークンを登録する。トークンの名前は、`admin` である。
+* 認証が有効な状態で起動したとき、テナントに縛られずに `admin` のロール（ロールの入れ子による継承を含む）を持ちうる認証手段（有効期限切れでない静的トークン、または `tenant_type IS NULL` で `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなければ、サーバーが、最初の `admin` のトークンを登録する。トークンの名前は、`admin` である（テナントに縛られた `TOKEN ISSUER` は Meta Shard のカタログ操作を実行できないため、ここでは数えない）。
 * トークンの名前 `admin` は、最初の管理者のトークンのために予約する。`CREATE TOKEN admin` および `ALTER TOKEN admin` はエラー（`INVALID_REQUEST`）とし、[`osmia auth sync`](cli.ja.md#osmia-auth) も名前が `admin` のトークンを変更・削除しない。`DROP TOKEN admin` は実行できる。別のロールのトークンが同じ名前を使っていて最初のトークンを登録できなくなるのを防ぎ、かつ起動設定で管理する初期管理者トークンと `auth.toml` の宣言対象が衝突しないようにするためである。
 * `--admin-token` を指定した場合は、その SHA-256 ダイジェストを登録する。ファイルは、書かない。
 * 指定していない場合は、[静的トークン](#静的トークン)の正規形式（`osmia_tok_<43文字>`）の値を自動で生成してその SHA-256 ダイジェストを登録し、平文値を `<データディレクトリ>/admin-token` に所有者だけが読み書きできるファイル（権限 `0600`）として保存する。起動時のログには、ファイルの場所だけを表示する。`--in-memory` で起動した場合も、このファイルは書く。
-* `admin` のロールを持ちうる有効な認証手段がすでにある場合は、`--admin-token` の値を使わない。エラーにもしない。再起動のたびに、同じ設定が渡るためである。
+* テナントに縛られずに `admin` のロールを持ちうる有効な認証手段がすでにある場合は、`--admin-token` の値を使わない。エラーにもしない。再起動のたびに、同じ設定が渡るためである。
 * `--admin-token` の値も、[静的トークン](#静的トークン)の正規形式（`osmia_tok_<43文字>`）に従う（[`osmia auth keygen`](cli.ja.md#osmia-auth) で生成できる）。正規形式に合わない場合は、終了コード `3` で起動しない（低エントロピーな文字列の設定や JWT との形式衝突を起動時に構造で防ぐ）。
 * 高可用性構成では、すべてのノードに、同じ値を渡す。どのノードが最初のリーダーになっても、同じトークンが登録されるようにするためである。
 * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** 最初の管理者トークンの受け渡し方を、起動設定（`--admin-token`）と自動生成ファイルの 2 つ持つ。サーバーが RPC を受け付ける前の鶏と卵を解くための初期ブートストラップであり、ローカル開発ではフラグなしで即座に始められ、コンテナや高可用性構成ではファイルを取り出さずに宣言だけで組めるようにするためである。稼働後のその他のトークンと発行元の宣言的管理は [`auth.toml`](cli.ja.md#osmia-auth) に一本化する。
@@ -180,6 +180,7 @@ GRANT SUBSCRIBE ON STREAM billing.invoice_paid TO shipping_module;
 GRANT CONSUME, SEEK ON CONSUMER shipping.billing_listener TO shipping_worker;
 GRANT SELECT, REDRIVE ON CONSUMER shipping.billing_listener TO shipping_oncall;
 GRANT EMIT, CONSUME ON QUEUE billing.payment_retries TO billing_module;
+GRANT EMIT ASYNC ON QUEUE audit.security_events TO billing_module;
 
 GRANT CREATE SCHEMA TO billing_admin;
 GRANT ANY TENANT ON TENANT TYPE billing.workspace_id TO app_server;
@@ -194,23 +195,26 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 * オブジェクトの所有者という概念は持たない。作った人かどうかに関係なく、権限だけで判断する。
 * 新しく作ったロールは、何の権限も持たない。全員に自動で与えられる既定の権限は持たない。
 * 与えた権限は [`system.grants`](system-views.ja.md#systemgrants) で、ロールの入れ子は [`system.roles`](system-views.ja.md#systemroles) で見られる。
+* **認証情報のスコープとロール権限の直交性：**
+  * 認証済みの各接続は、① **パーティションのスコープ**（テナント非束縛：[静的トークン](#静的トークン)、`tenant_type IS NULL` の `TOKEN ISSUER`、および認証なし起動時の接続。または単一テナント `(T_0, id_0)` 束縛：`tenant_type` と `tenant_claim` を持つ `TOKEN ISSUER` の JWT）と、② **ロールの権限**（付与されたロールの継承閉包および組み込みロール）の独立した 2 軸を持つ。
+  * 実行できる操作は常に**スコープとロール権限の積集合**で決まる。スコープは外側の到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx`・`Consume`・インスタンス全体の運用制御や全体集計ビューには一切触れられない）だけを定め、そのスコープの中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナントデータ文を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
 
 | 対象 | 権限 |
 | --- | --- |
 | インスタンス | `CREATE SCHEMA`（名前空間を作る） |
-| 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Queue、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。ただし `ON TENANT TYPE` の権限は含まない） |
+| 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Queue、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。`EMIT ASYNC` を含み、`ON TENANT TYPE` の権限は含まない） |
 | テナント型（`TENANT TYPE`） | `ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT`（下表） |
-| テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`PURGE`（`SUBJECT KEY` を宣言した Append-Only テーブルでの `PURGE SUBJECT`。`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も要り、テナントに縛られた JWT からは実行不可） |
-| Stream | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成。`EMIT ASYNC INTO` では宛先 Stream の `EMIT` 権限があれば宛先テナント型の `ANY TENANT` は要らないが、テナントに縛られた JWT からは実行不可）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>` および `scheduled_events(<stream>)` で読む）、`TRUNCATE` |
-| Queue | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Queue への Schedule の作成。`EMIT ASYNC INTO` の規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。`TENANT KEY` Queue ではそのテナント型の `ANY TENANT` も必要）、`SELECT`（`FROM <queue>`、`scheduled_events(<queue>)`、`dead_letters(<queue>)`、および `completed_events(<queue>)` で読む）、`INSERT`（`INSERT INTO dead_letters(<queue>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
-| Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクションの中での決着もこの権限で判断し、`TENANT KEY` Stream 上の Consumer ではそのテナント型の `ANY TENANT` も必要）、`SEEK`（`SEEK CONSUMER`）、`SELECT`（`FROM <consumer>`、`dead_letters(<consumer>)`、および `completed_events(<consumer>)` で未決着イベント・DLQ・終結記録を読む）、`INSERT`（`INSERT INTO dead_letters(<consumer>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
+| テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`PURGE`（`SUBJECT KEY` を宣言した Append-Only テーブルでの `PURGE SUBJECT`） |
+| Stream | `EMIT`（同一パーティションへの同期 `EMIT INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成）、`EMIT ASYNC`（パーティションをまたぐ非同期 `EMIT ASYNC INTO`。宛先 Stream が `TENANT KEY` 付きであっても宛先テナント型の `ANY TENANT` は要らない）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>` および `scheduled_events(<stream>)` で読む）、`TRUNCATE` |
+| Queue | `EMIT`（同一パーティションへの同期 `EMIT INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Queue への Schedule の作成）、`EMIT ASYNC`（非同期 `EMIT ASYNC INTO`。規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`FROM <queue>`、`scheduled_events(<queue>)`、`dead_letters(<queue>)`、および `completed_events(<queue>)` で読む）、`INSERT`（`INSERT INTO dead_letters(<queue>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
+| Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SEEK`（`SEEK CONSUMER`）、`SELECT`（`FROM <consumer>`、`dead_letters(<consumer>)`、および `completed_events(<consumer>)` で未決着イベント・DLQ・終結記録を読む）、`INSERT`（`INSERT INTO dead_letters(<consumer>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
 | Schedule | `TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | そのテナント型の任意のテナント ID を指定してトランザクション、`Query`、および単一テナントの `StartJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。そのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue の購読・決着を行える（テナントに縛られた JWT からは不可） |
-| `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）を横断して読める |
-| `PURGE TENANT` | そのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）、`FENCE TENANT`、`UNFENCE TENANT` を実行できる（同じテナント型の `ANY TENANT` も必要） |
+| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してトランザクション、`Query`、`Extend`、および単一テナントの `StartJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。`Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に対するリクエストと `Extend` では `ANY TENANT` を要さず、それ以外のテナントや `ExecuteCatalogTx`・`Consume` には `ANY TENANT` の有無にかかわらず到達できない） |
+| `CROSS TENANT SELECT` | テナントに縛られていない認証情報が、テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）を横断して読める |
+| `PURGE TENANT` | 対象テナントを指定したトランザクションの中で、そのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）、`FENCE TENANT`、`UNFENCE TENANT` を実行できる（トランザクション自体の開始可否は [テナント ID を指定できる認証情報](tenants.ja.md#テナント-id-を指定できる認証情報)に従う） |
 
 * テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
 
@@ -249,10 +253,10 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | --- | --- |
 | `admin` | すべての権限 |
 | `read_all` | 全テーブル・全 Stream・全 Queue・全 Consumer の `SELECT`、および全テナント型に対する `CROSS TENANT SELECT` |
-| `monitor` | 全システムビューの読み取りと `/metrics` の取得 |
+| `monitor` | 認証情報のスコープ内にあるシステムビューの読み取りと（テナントに縛られていない認証情報では）`/metrics` の取得 |
 
 * 組み込みのロールは、削除も、権限の変更もできない。
-* `admin` のロール（ロールの入れ子による継承を含む）を持つ有効な認証手段（有効期限切れでない静的トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなくなる操作は、エラー（`INVALID_STATE`）とする。
+* テナントに縛られずに `admin` のロール（ロールの入れ子による継承を含む）を持つ有効な認証手段（有効期限切れでない静的トークン、または `tenant_type IS NULL` で `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなくなる操作は、エラー（`INVALID_STATE`）とする。
 
 ## システムビューの閲覧範囲
 

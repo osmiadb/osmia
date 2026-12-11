@@ -183,7 +183,7 @@ EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
   * 送信元と宛先がたまたま同じテナント（または同じ Global Shard）である場合も、同期パスへ暗黙に短絡せず**常に Outbox を経由して非同期に配送**する。宛先の値によって配送タイミングの前提や `RETURNING` の規則が変わらないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * **宛先テナント列の指定と権限：**
   * 対象が `TENANT KEY (<col>)` を宣言した Stream または Queue の場合、`EMIT ASYNC INTO` では `(<列>, ...)` に `<col>` を**必ず明示**しなければならない。省略した場合は、送信元トランザクションが同じテナント型であっても自動補完せずエラー（`INVALID_REQUEST`）とする。`<col>` の評価結果が `NULL` の場合は `NOT_NULL_VIOLATION` とする。対象がグローバル Stream・グローバル Queue の場合は `TENANT KEY` 列がないため通常の列指定に従う。
-  * 必要な権限は、送信元トランザクション自身の実行権限（送信元がテナント指定トランザクションであればその送信元テナント型の `ANY TENANT` 権限）に加えて、**宛先 Stream または宛先 Queue の `EMIT` 権限だけ**である（宛先が `TENANT KEY` 付きであっても、宛先テナント型に対する `ANY TENANT` 権限は要らない。別テナント軸のサービスへ自身の軸の直接操作権限を渡さずにイベント連携だけを許可できるようにするためである。[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。テナントに縛られた JWT からの `EMIT ASYNC INTO` は、宛先にかかわらず常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)）。
+  * 必要な権限は、送信元トランザクション自身の実行権限（[テナント ID を指定できる認証情報](tenants.ja.md#テナント-id-を指定できる認証情報)）に加えて、**宛先 Stream または宛先 Queue の `EMIT ASYNC` 権限だけ**である（宛先が `TENANT KEY` 付きであっても、宛先テナント型に対する `ANY TENANT` 権限は要らない。同一パーティション限定の `EMIT` 権限と分離することで、クライアント向けロールには自テナントの同期 `EMIT` だけを許しつつ、テナント束縛の BFF ロールや別テナント軸のサービスロールには相手軸の直接操作権限を渡さずに非同期イベント連携だけを許可できる。[権限](security.ja.md#権限)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 * **使えない句と `RETURNING`：**
   * `VISIBLE AT`、`VISIBLE AFTER`、`NAMED`、`ON CONFLICT` は `EMIT ASYNC INTO` には指定できない（`INVALID_REQUEST`）。配送遅延を伴う非同期転送と、宛先シャード上の未可視タイマー予約や `receipt` 取り消しを混ぜないためである（遅延実行が要る場合は、宛先ワーカーがイベントを受け取ったトランザクションの中で同期 `EMIT INTO ... VISIBLE AT / AFTER` を使う）。
   * `_seq` と `_visible_at` は宛先シャードへの格納確定時に決まり、`_receipt` は発行されないため、`EMIT ASYNC INTO` の `RETURNING` に `_seq`、`_visible_at`、`_receipt`、およびそれらを含む `RETURNING *` は書けない（`INVALID_REQUEST`）。書けるのは `_event_id`、`_emitted_at` と `_caused_by`（一括トランザクションの `ExecuteTx` と対話型トランザクションの `CommitTx.steps` に限る。対話型トランザクションの途中ステップ `TransactionRequest.execute` ではコミット前のため `INVALID_REQUEST`）、`_ordering_key`、`_name`（常に `NULL`）、`_headers`、`_schedule`（常に `NULL`）、`_scheduled_at`（常に `NULL`）、`_schedule_trigger`（常に `NULL`）、および定義列である。
@@ -212,7 +212,7 @@ DROP OUTBOX TO TENANT shop.shop_id '019512ef-0000-7000-8000-000000000002';
 DROP OUTBOX FROM GLOBAL ON shop.card_refresh;
 ```
 
-いずれも運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は `admin` ロール（すべての権限）とし、テナントに縛られた JWT からは実行できない（`PERMISSION_DENIED`）。実行時は監査イベントを出力する（[監査](security.ja.md#監査)）。
+いずれもインスタンス・シャード横断の運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限はテナントに縛られていない認証情報の `admin` ロール（テナントに縛られた JWT からは `PERMISSION_DENIED`。[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）とし、実行時は監査イベントを出力する（[監査](security.ja.md#監査)）。
 
 * **非破壊の一時停止（`PAUSE OUTBOX` / `RESUME OUTBOX`）：**
   * インシデント調査や下流軸の切り分け時に、イベントを破棄せず全シャードの Outbox バックグラウンド配送だけを一時停止する（インスタンス全体のバックグラウンド処理をまとめて止める場合は [`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) を使う）。

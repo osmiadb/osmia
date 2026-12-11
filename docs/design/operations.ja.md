@@ -104,7 +104,7 @@
 * `/readyz` は、オーケストレータとロードバランサに「このノードは構成の一員としてリクエストを受け付け、API / Router 層で担当シャードへ転送できる」ことを伝える。特定の Tenant Shard や Global Shard の一時的な遅延や障害だけでノード全体を `503` にしないことで、健全な他シャードのリクエストがロードバランサから外れる巻き添えを防ぐ（個別のシャード状態は `system.shards` と `/metrics` で監視する）。
 * `DISK_FULL` の間も、`/readyz` は `200` を返す。読み取りと、空きを作る削除は続けられる。ロードバランサから外すと、書き込みのクライアントは、理由の分かる `DISK_FULL` の代わりに、接続の失敗を受けることになるためである。
 * シェルや `curl` を持たない最小コンテナイメージ（distroless など）の内部から準備完了を確かめるヘルスチェック（Docker Compose の `healthcheck` など）には、`/readyz` を呼び出す [`osmia ready`](cli.ja.md#osmia-ready) を使う。公式コンテナイメージには固定の `HEALTHCHECK` を埋め込まない。待ち受けアドレスや TLS の変更、および長い WAL の再生中に、固定の検査が失敗してコンテナが異常と判定されたり再起動されたりするのを防ぐためである。
-* `/metrics` はオブジェクト名や稼働量を含むため、認証有効時は `monitor` または `admin` ロールのトークンを必須とする（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
+* `/metrics` はオブジェクト名や全テナント合算の稼働量を含むため、認証有効時は**テナントに縛られていない認証情報**の `monitor` または `admin` ロールを必須とする（テナントに縛られた JWT からは取得できない。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)、[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
 * `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.queue_tenants`、`system.consumer_tenants`、`system.outbox`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
 
 ## 監視指標
@@ -213,7 +213,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 障害調査、マイグレーションのリハーサル、ステージング環境への物理複製において、外部通知ワーカーへの配信や定期発火・TTL 削除が勝手に進んで証拠状態が変わってしまうのを防ぐため、**インスタンス全体の自律バックグラウンド処理を 1 つのカタログ状態 `background_paused` で静止・再開する機構**と、**最初から静止状態で独立インスタンスを作る `osmia clone`** を提供する（`OP-4`）。
 
 * **バックグラウンド静止（`PAUSE BACKGROUND` / `RESUME BACKGROUND`、`--quiesce`）：**
-  * `PAUSE BACKGROUND` と `RESUME BACKGROUND` は運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は `admin` ロール（テナント縛り JWT からは `PERMISSION_DENIED`）とし、監査イベントを出力する。
+  * `PAUSE BACKGROUND` と `RESUME BACKGROUND` は運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限はテナントに縛られていない認証情報の `admin` ロール（テナントに縛られた JWT からは `PERMISSION_DENIED`。[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）とし、監査イベントを出力する。
   * `PAUSE BACKGROUND` は Meta Shard のカタログで `background_paused = TRUE` を確定した後、全データシャード（Global Shard および全 Tenant Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、静止していないときの `RESUME BACKGROUND` は `INVALID_STATE` とする。
   * サーバー起動フラグ `--quiesce`（実装する Milestone で [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) に加える）を指定して起動した場合、または `osmia restore --quiesce` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
   * **`background_paused = TRUE` の間に止まる処理と動く処理：**

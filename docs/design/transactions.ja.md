@@ -98,7 +98,7 @@
 * 結果（`ExecuteTxResponse.results`）は、`ExecuteTxRequest.steps` の各ステップと 1 対 1 に対応し、送った順に `TxStepResult` として返す。
   * SQL ステップ（`TxStep.sql`）：`StepResult`（[文の結果](sql.ja.md#文の結果)）。
   * 構造化 `AppendBatch`（`TxStep.append`）：実際に追記された行数（`AppendResult.count`）。
-  * 構造化 `EmitMutation`（`TxStep.emit`）：`EmitResult`。`ON_CONFLICT_IGNORE` により出さなかった要素は `ignored = true` を付けて他の項目を空にし、`async = true`（非同期 Outbox 発行）の要素は `event_id`、`emitted_at`、および `queued_in_outbox = true` を返して `seq` と `visible_at` は持たない。
+  * 構造化 `EmitMutation`（`TxStep.emit`）：`EmitResult`（`event_id`、`emitted_at`、`caused_by`、ならびに同期発行では `seq`・`visible_at` と時刻指定時の `receipt`、`async = true` の非同期 Outbox 発行では `queued_in_outbox = true` で `seq` と `visible_at` は未設定。`ON_CONFLICT_IGNORE` により出さなかった要素は `ignored = true` を付けて他の項目を空または未設定とする）。
   * 構造化 `DeadLetterMutation`（`TxStep.dead_letter`）：`DeadLetterResult`（`event_id` と `seq`。SQL の列名は `_event_id` と `_seq`）。
   * 構造化 `Settlement`（`TxStep.settle`）：空の成功結果 `SettleStepResult`（`assert` の判定件数は `1`）。
 * `ExecuteTxRequest.dry_run = true` または `ExecuteCatalogTxRequest.dry_run = true` を指定した場合は、担当シャードの最新スナップショット（`ExecuteCatalogTx` ではオーバーレイカタログ）の上で権限検査・型検査・制約検査・`assert`・ジョブ枠検査を含む全ステップを実行し、Journal への提案を行わずに書き込みを破棄して結果だけを返す（状態は一切変更されず、イベントも出ず、トークンも永続化されない。`dry_run = true` に空でない `idempotency_key` または `migration` を併用した場合は `INVALID_REQUEST` とする）。
@@ -111,9 +111,8 @@
 ## 対話型トランザクションの結果
 
 * 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `TxStep`（`sql`、`append`、`emit`、`dead_letter`、`settle`、および任意の `assert`）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
-* コミットのときに決まる項目は、途中の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および構造化 `TxStep.emit` / `TxStep.dead_letter` の途中応答では返せない（[`EMIT`](streams.ja.md#emit)。途中の `EmitResult` は `event_id` と、該当時の `receipt`・`ignored`・`queued_in_outbox` だけを返し、`seq`・`emitted_at`・`visible_at` は未設定とする）。それらの確定値は、コミットの応答の `emits` で返す。`_event_id`、`_receipt`、および Stream・Queue の定義列は途中でも返せる。
-* コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（構造化 `Settlement`、`EmitMutation`、`AppendBatch`、SQL 文など任意の `repeated TxStep steps`）を同乗させて同じコミットで原子的に確定でき、そのステップごとの結果は `CommitTxResult.results` に順に返る（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。
-* コミットの応答の `emits` には、そのトランザクションの `EMIT`、`TRIGGER SCHEDULE`、および構造化 `TxStep.emit` で出したイベントをすべて、出した順に並べる。各要素は `event_id` と `emitted_at` を持ち、同一パーティションへの同期発行では `seq` と `visible_at`（および時刻指定があれば `receipt`）を、非同期 `EMIT ASYNC INTO`（`async = true`）では `queued_in_outbox = true` を持つ。途中の `RETURNING _event_id` または `EmitResult.event_id` で受け取った値と照らせば、どのステップで出したイベントかが分かる。
+* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、および `AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および構造化 `TxStep.emit` / `TxStep.dead_letter` の途中応答（`TransactionResponse.step`）では返せない（[`EMIT`](streams.ja.md#emit)。途中の `EmitResult` は `event_id` と、該当時の `receipt`・`ignored`・`queued_in_outbox` だけを返して `seq`・`emitted_at`・`visible_at`・`caused_by` は未設定または空とし、途中の `DeadLetterResult` は `event_id` だけを返して `seq` は未設定とする）。`_event_id`、`_receipt`、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
+* コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（構造化 `Settlement`、`EmitMutation`、`AppendBatch`、SQL 文など任意の `repeated TxStep steps`）を同乗させて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。コミットの応答（`CommitTxResult`）は一括の `ExecuteTxResponse` と完全に同型な `{ repeated TxStepResult results; bool replayed; }` であり（トランザクション全体の全発行イベントを別配列に複製する `CommitTxResult.emits` は持たない）、`CommitTx.steps` に載せた各ステップの結果はコミット確定後に構築されるため、`ExecuteTx` と同じくコミットのときに決まる項目もすべて `CommitTxResult.results` に含めて返る。
 
 ## 冪等キー（`idempotency_key`）
 
@@ -133,7 +132,7 @@
   * 理由：リーダーのない間と、止まっている間は、記録を消せない。
 * 記録の量の上限と、それを示す指標は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 * 対話型トランザクションでは、開始のときにキーを指定する。次の点が、一括トランザクションと異なる。
-  * 開始のときにキーが記録済みなら、文を実行せずに、最初のコミットの応答を返し、`replayed` を付ける。最初の実行の、文ごとの結果は返さない。
+  * 開始のときにキーが記録済みなら、文を実行せずに、最初のコミットの応答（`CommitTxResult`）を返し、`replayed` を付ける。最初の実行の途中ステップ（`TransactionRequest.execute`）の結果は返さない（`CommitTx.steps` の結果は最初のコミットの応答に含まれる）。
   * 同じキーのトランザクションが進行中なら、それが終わるまで開始を待つ。進行中のコミットが成功したかどうかを、確かめてから答えるためである。待つ時間は、長くても、スナップショットを保持できる時間までである（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
   * 中身は比べない。キーと対象スコープ（テナント型とテナント ID の組、またはテナント未指定の Global Shard）が同じなら、同じ操作とみなす。やり直すたびに、送る文が変わりうるためである。
 

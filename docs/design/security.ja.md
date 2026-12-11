@@ -109,7 +109,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
   * `role_claim IS NULL` のときは `roles` の全ロールの権限を合わせたものを付与する。`role_claim IS NOT NULL` のときは、JWT ペイロード最上位オブジェクトのそのリテラルキー（ドットやスラッシュを含んでいても入れ子パスとしては解釈しない）の値を取り出し、文字列または 1 要素以上の文字列配列でなければ `UNAUTHENTICATED`（`claim_invalid`）とし、その値と `roles` の**積集合**（かつ現時点でカタログに存在するロール）が 1 つ以上あればその和集合を付与し、空であれば `UNAUTHENTICATED`（`role_unknown`）とする。
   * `tenant_type` と `tenant_claim` が非 `NULL` の発行元では、JWT ペイロード最上位のリテラルキー `tenant_claim` の値が文字列であり、かつ `tenant_type` の正規文字列形式（[テナント ID](tenants.ja.md#テナント-id)）を満たすことを必須とし、解決された**テナント型とテナント ID の組 `(tenant_type, id)`** にそのトークンを縛る。**クレームが欠落している場合や型・形式が合わない場合は必ず `UNAUTHENTICATED`（`claim_invalid`）で拒否し、テナント非束縛へフォールバックすることはしない。** 発行元が `tenant_type` で参照しているテナント型は `DROP TYPE` できない（`DEPENDENTS_EXIST`）。
   * `tenant_type` と `tenant_claim` がともに `NULL` の発行元だけが、テナントに縛られないトークンを発行できる。
-  * `tenant_type` と `tenant_claim` は認証情報の**パーティションのスコープ**だけをその単一テナント `(tenant_type, id)` に絞り、その中で何の操作を許すかは付与された**ロールの権限**だけで直交して決まる（[権限](#権限)）。1 ユーザー 1 テナントのクライアント（ブラウザやモバイル）に直接渡す JWT には読み取りや同期 `EMIT` などの最小ロールを与え、テナント単位で影響範囲（Blast Radius）を隔離したい BFF・エッジワーカー・テナント管理ジョブ用の JWT には `EMIT ASYNC`・`CONSUME`・`PURGE`・`PURGE TENANT` などの必要なロールを与える使い分けを、同じ仕組みの上で行える。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+  * `tenant_type` と `tenant_claim` は認証情報の**パーティションのスコープ**だけをその単一テナント `(tenant_type, id)` に絞り、その単一テナントのデータ操作の中で何を許すかは付与された**ロールの権限**だけで直交して決まる（[権限](#権限)）。1 ユーザー 1 テナントのクライアント（ブラウザやモバイル）に直接渡す JWT には読み取りや同期 `EMIT` などの最小ロールを与え、テナント単位で影響範囲（Blast Radius）を隔離したい BFF やエッジワーカー用の JWT には `EMIT ASYNC`・`CONSUME`・`PURGE` などの必要なロールを与える使い分けを、同じ仕組みの上で行える。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * **変更と削除：**
   * `FOR <issuer文字列リテラル>` を `WITH (...)` の外へ分離しているため、`WITH (...)` の 7 項目はすべて `ALTER TOKEN ISSUER <発行元> SET (...)` でオンライン変更できる（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`FOR` の `issuer` 文字列自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
   * 発行元は `DROP TOKEN ISSUER` で削除でき、削除した発行元名で張られている接続はすぐに切る。一覧は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で見られる。
@@ -185,13 +185,13 @@ GRANT EMIT ASYNC ON QUEUE audit.security_events TO billing_module;
 GRANT CREATE SCHEMA TO billing_admin;
 GRANT ANY TENANT ON TENANT TYPE billing.workspace_id TO app_server;
 GRANT CROSS TENANT SELECT ON TENANT TYPE billing.workspace_id TO analyst;
-GRANT ANY TENANT, PURGE TENANT ON TENANT TYPE billing.workspace_id TO tenant_ops;
+GRANT FENCE, PURGE ON TENANT TYPE billing.workspace_id TO tenant_ops;
 
 REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 ```
 
 * `REVOKE` は、`GRANT` と同じ形で、`TO` の代わりに `FROM` と書く。
-* `ON` のない `GRANT <権限>` には、インスタンスに対する権限（`CREATE SCHEMA`）を書く。テナントに対する権限（`ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT`）は、`ON TENANT TYPE <型名>` で[テナント型](types.ja.md#テナント型)ごとに付与する（存在しない型は `OBJECT_NOT_FOUND`、通常の `CREATE TYPE` や組み込み型は `INVALID_REQUEST`）。
+* `ON` のない `GRANT <権限>` には、インスタンスに対する権限（`CREATE SCHEMA`）を書く。テナント型に対する権限（`ANY TENANT`、`CROSS TENANT SELECT`、`FENCE`、`PURGE`）は、`ON TENANT TYPE <型名>` で[テナント型](types.ja.md#テナント型)ごとに付与する（存在しない型は `OBJECT_NOT_FOUND`、通常の `CREATE TYPE` や組み込み型は `INVALID_REQUEST`）。
 * オブジェクトの所有者という概念は持たない。作った人かどうかに関係なく、権限だけで判断する。
 * 新しく作ったロールは、`system.*` システムビューに対する読み取りを含めて、何の権限も持たない。全員に自動で与えられる既定の権限は持たない。
 * `system` 名前空間の各システムビューに対する読み取り権限は、通常テーブルと同じ形の `GRANT SELECT ON TABLE system.<ビュー名> TO <ロール>`（取り消しは `REVOKE SELECT ON TABLE system.<ビュー名> FROM <ロール>`）で個別に付与できる（存在しないビュー名は `OBJECT_NOT_FOUND`、`system` 名前空間またはシステムビューに対する `SELECT` 以外の権限の `GRANT` / `REVOKE` は `INVALID_REQUEST`）。
@@ -204,7 +204,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | --- | --- |
 | インスタンス | `CREATE SCHEMA`（名前空間を作る） |
 | 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Queue、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。`EMIT ASYNC` を含み、`ON TENANT TYPE` の権限は含まない） |
-| テナント型（`TENANT TYPE`） | `ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT`（下表） |
+| テナント型（`TENANT TYPE`） | `ANY TENANT`、`CROSS TENANT SELECT`、`FENCE`、`PURGE`（下表） |
 | テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`PURGE`（`SUBJECT KEY` を宣言した Append-Only テーブルでの `PURGE SUBJECT`） |
 | Stream | `EMIT`（同一パーティションへの同期 `EMIT INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成）、`EMIT ASYNC`（パーティションをまたぐ非同期 `EMIT ASYNC INTO`。宛先 Stream が `TENANT KEY` 付きであっても宛先テナント型の `ANY TENANT` は要らない）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>` および `scheduled_events(<stream>)` で読む）、`TRUNCATE` |
 | Queue | `EMIT`（同一パーティションへの同期 `EMIT INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Queue への Schedule の作成）、`EMIT ASYNC`（非同期 `EMIT ASYNC INTO`。規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクション内の決着もこの権限で判断する）、`SELECT`（`FROM <queue>`、`scheduled_events(<queue>)`、`dead_letters(<queue>)`、および `completed_events(<queue>)` で読む）、`INSERT`（`INSERT INTO dead_letters(<queue>)` で DLQ へイベントを直接格納する）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
@@ -213,11 +213,12 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してトランザクション、`Query`、`Extend`、および単一テナントの `StartJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。`Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に対するリクエストと `Extend` では `ANY TENANT` を要さず、それ以外のテナントや `ExecuteCatalogTx`・`Consume` には `ANY TENANT` の有無にかかわらず到達できない） |
+| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してテーブル・Stream・Queue・システムビューに対するトランザクション、`Query`、`Extend`、および単一テナントの `StartJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。`Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に対するデータ操作リクエストと `Extend` では `ANY TENANT` を要さず、それ以外のテナントや `ExecuteCatalogTx`・`StartJob`・`Consume`・`Control` には `ANY TENANT` の有無にかかわらず到達できない） |
 | `CROSS TENANT SELECT` | テナントに縛られていない認証情報が、テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）を横断して読める |
-| `PURGE TENANT` | 対象テナントを指定したトランザクションの中で、そのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）、`FENCE TENANT`、`UNFENCE TENANT` を実行できる（トランザクション自体の開始可否は [テナント ID を指定できる認証情報](tenants.ja.md#テナント-id-を指定できる認証情報)に従う） |
+| `FENCE` | テナントに縛られていない認証情報が、対象テナントを指定したトランザクションでそのテナント型のテナントに対して `FENCE TENANT`（`REPLACE` を含む）および `UNFENCE TENANT`（`FORCE` を含む）を実行できる（同じテナント型の `ANY TENANT` は要らない） |
+| `PURGE` | テナントに縛られていない認証情報が、対象テナントを指定したトランザクションでそのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）を実行できる（同じテナント型の `ANY TENANT` は要らない） |
 
-* テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
+* `ON TENANT TYPE <型名>` の 4 つの権限はいずれもテナント型のパーティション軸そのものを管理・横断する権限であり、テナントに縛られていない認証情報でのみ有効とする（単一テナントに縛られた JWT が `FENCE`・`UNFENCE` や `PURGE TENANT` を実行することはロールにかかわらず `PERMISSION_DENIED` とする）。テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
 
 ### リンクと権限
 

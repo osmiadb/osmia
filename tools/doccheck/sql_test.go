@@ -29,6 +29,7 @@ DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
 SELECT <列> FROM <テーブル> [WHERE <条件>];
 DROP { SCHEMA | TABLE } x;
+PURGE TENANT [FORCE];
 UPDATE x SET a = '<value with spaces>' WHERE;
 -- A part left out with "..." is not checked.
 CREATE TABLE t ( ... );
@@ -74,6 +75,7 @@ func TestSQLExamplesFailAtTheirLines(t *testing.T) {
 			"> CREATE TABLE t (a INT64,\n" +
 			">   b);\n" +
 			"> SELECT '{' FROM;\n" +
+			"> SELECT '[FORCE]' FROM;\n" +
 			"> ```\n",
 	})
 	code, stdout, _ := runDoccheck("-sql", root)
@@ -83,7 +85,7 @@ func TestSQLExamplesFailAtTheirLines(t *testing.T) {
 		kind, _, _ := strings.Cut(strings.TrimPrefix(rest, "the "), " example")
 		got = append(got, file+" "+kind)
 	}
-	want := []string{"docs/a.md:8 INSERT", "docs/a.md:13 CREATE TABLE", "docs/a.md:14 SELECT"}
+	want := []string{"docs/a.md:8 INSERT", "docs/a.md:13 CREATE TABLE", "docs/a.md:14 SELECT", "docs/a.md:15 SELECT"}
 	if code != exitBroken || strings.Join(got, ", ") != strings.Join(want, ", ") {
 		t.Errorf("doccheck = %d, stdout %q; want %d and the problems %q", code, stdout, exitBroken, want)
 	}

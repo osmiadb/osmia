@@ -858,10 +858,9 @@ type TruncateTable struct {
 	Table *ObjectName
 }
 
-// PurgeTenant is PURGE TENANT [<type_name>] <expression> [FORCE].
+// PurgeTenant is PURGE TENANT [<expression> | FORCE].
 type PurgeTenant struct {
 	At     int
-	Type   *ObjectName
 	Tenant Expr
 	Force  bool
 }

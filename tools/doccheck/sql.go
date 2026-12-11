@@ -20,11 +20,38 @@ import (
 // "<>", "<=", and a "<" followed by a space are operators.
 var placeholder = regexp.MustCompile(`<[^\s<>=](?:[^<>\n]*[^\s<>=])?>`)
 
+// optionalClause matches an optional uppercase keyword clause in syntax
+// notation, such as [FORCE] or [IF NOT EXISTS].
+var optionalClause = regexp.MustCompile(`(?:^|\s)\[[A-Z]+(?:\s+[A-Z]+)*\]`)
+
+// hasOptionalClause reports whether code (with comments and quoted text
+// blanked) holds an optional keyword clause rather than an ARRAY[...] or
+// MAP[...] literal.
+func hasOptionalClause(code string) bool {
+	for _, loc := range optionalClause.FindAllStringIndex(code, -1) {
+		bracket := loc[0]
+		if code[bracket] != '[' {
+			bracket++
+		}
+		prev := strings.TrimRight(code[:bracket], " \t\n\r")
+		j := len(prev)
+		for j > 0 && isWordByte(prev[j-1]) {
+			j--
+		}
+		w := prev[j:]
+		if !strings.EqualFold(w, "ARRAY") && !strings.EqualFold(w, "MAP") {
+			return true
+		}
+	}
+	return false
+}
+
 // checkSQL parses the SQL examples of the Markdown files under root. It
 // checks each statement of a fenced code block with the language sql whose
 // kind the parser parses in full. It does not check a statement that holds
 // "...", which leaves out a part, nor the syntax of a statement, which holds
-// a placeholder such as <table> or a choice such as { A | B }. It does not
+// a placeholder such as <table>, an optional clause such as [FORCE], or a
+// choice such as { A | B }. It does not
 // check a statement that begins with no keyword of a kind, such as a column
 // definition shown alone.
 func checkSQL(root string) ([]problem, error) {
@@ -54,7 +81,7 @@ func checkSQL(root string) ([]problem, error) {
 // in the statement that the reason points to, or "" when it passes or is not
 // checked.
 func checkStatement(s statement) (string, int) {
-	if strings.Contains(s.text, "...") || placeholder.MatchString(s.prose) || strings.Contains(s.code, "{") {
+	if strings.Contains(s.text, "...") || placeholder.MatchString(s.prose) || strings.Contains(s.code, "{") || hasOptionalClause(s.code) {
 		return "", 0
 	}
 	_, perr := syntax.Parse(s.text)

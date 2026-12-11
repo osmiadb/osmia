@@ -222,8 +222,9 @@ runs:
           # runs the tests of these packages again with the flag
           # -background-free, which runs the background work on goroutines
           # of its own, as the server does, beside the work of the tests.
-          # A pass runs each test once with each -cpu, as units-query does:
-          # the part has internal/queryprocessor and test/querygen too.
+          # A pass runs each test once with each -cpu: on a runner of
+          # GitHub, a pass took 6m48s, of which the tests of test/querygen
+          # took 339 seconds, so the budget holds one pass.
           units-background-free)
             list=$(go list -tags osmiatest -test -f '{{.ImportPath}}{{range .Deps}} {{.}}{{end}}' ./... ./api/go/... ./sdk/go/... | awk '
               $1 ~ /[.]test$/ {

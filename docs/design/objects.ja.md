@@ -69,6 +69,6 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 | 列、リンク、制約 | 列とリンクはテーブル・Stream・Queue の中で同じ範囲で一意。制約もテーブル・Stream・Queue の中で一意（単一列の索引は独立した名前を持たず、対象の列で一意に決まる） |
 | ロール、トークン、トークン発行元 | インスタンスの中で一意。名前空間には属さない |
 
-* `CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE QUEUE` に同じ名前の列やリンクを 2 つ書いた場合は、エラー（`OBJECT_ALREADY_EXISTS`、`objectType` は `column` または `link`）とする。同じ名前のオブジェクトがすでにあるという点で、テーブルや制約の名前の重複と同じだからである。列とリンクの名前を同じ範囲で一意にするのは、`t.<名前>` が列（`Struct` を含む）とリンクのどちらを指すか曖昧にならないようにするためである。
+* `CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE QUEUE` に同じ名前の列やリンクを 2 つ書いた場合は、エラー（`OBJECT_ALREADY_EXISTS`、`objectType` は `"COLUMN"` または `"LINK"`）とする。同じ名前のオブジェクトがすでにあるという点で、テーブルや制約の名前の重複と同じだからである。列とリンクの名前を同じ範囲で一意にするのは、`t.<名前>` が列（`Struct` を含む）とリンクのどちらを指すか曖昧にならないようにするためである。
 * 名前空間内一意性により、`FROM <target>` の読み取り対象（テーブル、Stream、Queue、または Consumer）、`EMIT`・`CANCEL`・`scheduled_events()` の対象（Stream または Queue）、および `Consume`・決着・`dead_letters()`・`completed_events()` の対象（Consumer または Queue）は、オブジェクト種別キーワードなしに名前だけで一意に定まる。
 * Consumer と Schedule は、対象の Stream や Queue とは別の名前空間に置ける。その場合も、それぞれの名前は、自分が置かれた名前空間の中で一意であればよい。

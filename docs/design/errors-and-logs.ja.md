@@ -112,7 +112,7 @@
 
 ```text
 reason:   UNIQUE_VIOLATION
-metadata: table = "public.users", constraint = "users_email_key"
+metadata: objectType = "TABLE", objectName = "public.users", constraint = "users_email_key"
 message:  unique constraint "users_email_key" on table "public.users" is violated
 ```
 
@@ -188,7 +188,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * `kind` と `state` の値は、[`system.jobs`](system-views.ja.md#systemjobs) の列と同じである。
 * `disk_space_low` と `writes_rejected` の条件は、[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)にある。
 * 最初の `admin` のトークンを登録する手順は、[最初の管理者](security.ja.md#最初の管理者)にある。
-* `outbox_event_discarded`（レベル `warn`）は、宛先 Stream または Queue の削除（`cause = 'target_dropped'`）または非互換なスキーマ変更（`cause = 'schema_incompatible'`）によって [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の未配送イベントを破棄したときに `shard_id`、`dest_kind`（`'STREAM'` または `'QUEUE'`）、`dest_schema`、`dest_name`、`cause` を記録する（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）。
+* `outbox_event_discarded`（レベル `warn`）は、宛先 Stream または Queue の削除（`cause = 'target_dropped'`）または非互換なスキーマ変更（`cause = 'schema_incompatible'`）によって [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の未配送イベントを破棄したときに `shard_id`、`target_type`（`'STREAM'` または `'QUEUE'`）、`target_schema`、`target_name`、`cause` を記録する（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）。
 * `audit` のフィールドの内容は、[監査](#監査)にある。
 
 ### 監査

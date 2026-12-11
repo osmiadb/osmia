@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -28,6 +29,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // t0 is the time of the clock of the tests.
@@ -59,12 +61,22 @@ func (l *recordingLog) Append(ctx context.Context, data []byte) (logentry.LSN, e
 	return lsn, err
 }
 
+// openStateMachine opens the State Machine in the directory dir on fsys,
+// with its Table / State layer on the clock c and on the executor ex, which
+// runs the background work of the layer. ex runs on c too. The caller closes
+// the Machine before ex closes.
+func openStateMachine(fsys vfs.FS, dir string, c clock.Clock, ex *background.Executor) (*statemachine.Machine, error) {
+	return statemachine.Open(fsys, dir, statemachine.Options{Tables: kv.Options{Clock: c, Executor: ex}})
+}
+
 // env is a Journal in memory and a State Machine in memory that the Log
-// Layer feeds.
+// Layer feeds. The executor ex runs the background work of the State
+// Machine.
 type env struct {
 	log     *recordingLog
 	machine *statemachine.Machine
 	run     *journaltest.Run
+	ex      *background.Executor
 }
 
 // newEnv returns an env with the empty state. With feed, a run of the Log
@@ -72,11 +84,12 @@ type env struct {
 // run and closes both at its end.
 func newEnv(t testing.TB, feed bool) *env {
 	t.Helper()
-	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	ex := backgroundtest.New(t, clock.Real{})
+	m, err := openStateMachine(vfs.NewMem(), "state", clock.Real{}, ex)
 	if err != nil {
 		t.Fatalf("open the state machine: %v", err)
 	}
-	e := &env{log: &recordingLog{Log: mem.New()}, machine: m}
+	e := &env{log: &recordingLog{Log: mem.New()}, machine: m, ex: ex}
 	if feed {
 		e.run = journaltest.Start(t.Context(), e.log, m)
 	}

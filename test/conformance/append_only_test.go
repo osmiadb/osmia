@@ -625,7 +625,7 @@ func TestTheTTLOfAnAppendOnlyTableRemovesTheDaysThatPassedIt(t *testing.T) {
 			advanceAndSweep(time.Hour)
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, ns(1, 9), false)
 			advanceAndSweep(3 * 24 * time.Hour)
-			awaitRows(t, cl, "SELECT n FROM metrics", ns(9, 9))
+			checkAfterAdvance(t, c.configuration, cl, "", "SELECT n FROM metrics", ns(9, 9))
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, ns(9, 9), false)
 			cl.checkBoth(t, "SELECT count(*) AS n FROM metrics WHERE at < ?", []*osmiav1.Value{epochAt(now + daySeconds)}, nColumns, ns(0, 0), false)
 		},

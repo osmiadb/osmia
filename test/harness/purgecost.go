@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -134,23 +135,33 @@ type stoppedTimer struct{}
 func (stoppedTimer) C() <-chan time.Time { return nil }
 func (stoppedTimer) Stop() bool          { return true }
 
+// Executors makes the executor of the background work of a node that a
+// measure opens in the process, on the clock c of the node. A test gives one
+// that makes the executors of backgroundtest, so that the background work of
+// the node runs where the measure asks for it.
+type Executors func(c clock.Clock) *background.Executor
+
 // MeasurePurgeCost measures the cost that the range deletions of PURGE
-// TENANT add to the reads of a tenant that stays, on a node in memory. It
+// TENANT add to the reads of a tenant that stays, on a node in memory, whose
+// background work runs on an executor of ex. It
 // purges one tenant, measures, purges until the storage engine keeps
 // PurgeCostFactor times as many range deletions, and measures again. After
 // each purge it waits for the flush of the deletion, and the storage engine
 // then has no step to run. So what it runs is the same in each call; only
 // the times change.
-func MeasurePurgeCost(ctx context.Context) (_ PurgeCost, err error) {
+func MeasurePurgeCost(ctx context.Context, ex Executors) (_ PurgeCost, err error) {
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
 		return PurgeCost{}, err
 	}
+	stopped := stoppedClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	executor := ex(stopped)
 	n, err := node.Open(node.Options{
 		InMemory: true,
-		Clock:    stoppedClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
+		Clock:    stopped,
 		Metrics:  reg,
 		Stop:     func(_ context.Context, err error) error { return err },
+		Executor: executor,
 	})
 	if err != nil {
 		return PurgeCost{}, err
@@ -164,7 +175,7 @@ func MeasurePurgeCost(ctx context.Context) (_ PurgeCost, err error) {
 	if err != nil {
 		return PurgeCost{}, err
 	}
-	m := purgeCostRun{ctx: ctx, n: n, p: p, reg: reg}
+	m := purgeCostRun{ctx: ctx, n: n, p: p, reg: reg, ex: executor}
 	if err := m.fill(); err != nil {
 		return PurgeCost{}, err
 	}
@@ -184,6 +195,7 @@ type purgeCostRun struct {
 	n   *node.Node
 	p   *queryprocessor.Processor
 	reg *metrics.Registry
+	ex  *background.Executor
 	// purged is the number of tenants that the run purged.
 	purged int
 }
@@ -289,25 +301,21 @@ func (m *purgeCostRun) flush() error {
 	return nil
 }
 
-// waitMerged waits until level 0 of the target shard's storage engine has no
-// run: the merge of level 0 that fill starts ended. The storage engine then
-// has no step to run.
+// waitMerged runs the background work of the node until it is quiet, and
+// checks that level 0 of the target shard's storage engine then has no run:
+// the merge of level 0 that fill starts ended. The storage engine then has no
+// step to run.
 func (m *purgeCostRun) waitMerged() error {
+	m.ex.RunUntilQuiet()
 	tables, _ := m.n.ShardMachine(purgeTargetShard).Layers()
-	for {
-		st, err := tables.Stats()
-		if err != nil {
-			return err
-		}
-		if st.Level0Runs == 0 {
-			return nil
-		}
-		if err := m.ctx.Err(); err != nil {
-			return fmt.Errorf("wait for the merge of level 0: %w", err)
-		}
-		t := clock.NewTimer(clock.Real{}, time.Millisecond)
-		<-t.C()
+	st, err := tables.Stats()
+	if err != nil {
+		return err
 	}
+	if st.Level0Runs != 0 {
+		return fmt.Errorf("level 0 of the storage engine of %s has %d runs when the background work of the node is quiet, want none: the merge of level 0 did not run", purgeTargetShard, st.Level0Runs)
+	}
+	return nil
 }
 
 // purge runs PURGE TENANT for the tenant name, and waits until the storage

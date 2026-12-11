@@ -15,8 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -132,15 +135,16 @@ func crashOfFile(path string) (keptCrash, *vfs.Mem, error) {
 
 // checkKeptCrash checks the recovery from the disk of the crash of the file
 // at path. digests[n] is the state digest after the first n entries of the
-// scenario. A check that fails has the message of the crash test.
-func checkKeptCrash(ctx context.Context, path string, digests []statemachine.Digest) error {
+// scenario. A check that fails has the message of the crash test. The
+// Machine of the check runs its background work on ex.
+func checkKeptCrash(ctx context.Context, ex *background.Executor, path string, digests []statemachine.Digest) error {
 	c, disk, err := crashOfFile(path)
 	if err != nil {
 		return err
 	}
 	ops := c.Recording.Ops()
 	var splits atomic.Int64
-	if err := checkRecovery(ctx, disk, c.MustHave, c.Checkpoint, digests, &splits); err != nil {
+	if err := checkRecovery(ctx, ex, disk, c.MustHave, c.Checkpoint, digests, &splits); err != nil {
 		return fmt.Errorf("crash at boundary %d of %d, after %v, with the fate %q: %w", c.Boundary, len(ops), opBefore(ops, c.Boundary), c.Crash, err)
 	}
 	return nil
@@ -161,7 +165,7 @@ func TestRecoversFromAKeptCrash(t *testing.T) {
 	if *recordingFile == "" {
 		t.Skip("the test runs only with the flag -recording and the file of a crash")
 	}
-	if err := checkKeptCrash(t.Context(), *recordingFile, replayDigests(t, entries(t, crashEntries))); err != nil {
+	if err := checkKeptCrash(t.Context(), backgroundtest.New(t, clock.Real{}), *recordingFile, replayDigests(t, entries(t, crashEntries))); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -187,7 +191,7 @@ func TestACrashThatFailsTheCheckFailsAgainFromItsFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("keep the crash: %v", err)
 	}
-	again := checkKeptCrash(t.Context(), path, sc.digests)
+	again := checkKeptCrash(t.Context(), sc.ex, path, sc.digests)
 	if again == nil || again.Error() != failed.Error() {
 		t.Errorf("the check of the crash from its file = %v, want the failure of the first check: %v", again, failed)
 	}
@@ -332,13 +336,13 @@ func TestCheckOfAKeptCrashFailsOnAFileThatDoesNotFit(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			err := checkKeptCrash(t.Context(), path, sc.digests)
+			err := checkKeptCrash(t.Context(), sc.ex, path, sc.digests)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("the check of the file = %v, want an error with %q", err, tc.want)
 			}
 		})
 	}
-	if err := checkKeptCrash(t.Context(), filepath.Join(t.TempDir(), "missing.json"), sc.digests); err == nil || !errors.Is(err, os.ErrNotExist) {
+	if err := checkKeptCrash(t.Context(), sc.ex, filepath.Join(t.TempDir(), "missing.json"), sc.digests); err == nil || !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the check of a file that does not exist = %v, want an error that the file does not exist", err)
 	}
 }

@@ -15,8 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/storage/kv"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // batchKey marks the context of a batch, so that the test finds it among
@@ -32,7 +31,8 @@ type batchKey struct{}
 func TestStopWaitingEndsTheWaitsForTheLogLayer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := &gatedFS{FS: vfs.NewMem()}
-		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{})
+		ex := backgroundtest.New(t, clock.Real{})
+		cl, err := commitlog.Open(fsys, "wal", commitlog.Options{Executor: ex})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -41,7 +41,7 @@ func TestStopWaitingEndsTheWaitsForTheLogLayer(t *testing.T) {
 			_ = cl.Close()
 			t.Fatal(err)
 		}
-		m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+		m, err := openStateMachine(vfs.NewMem(), "state", clock.Real{}, ex)
 		if err != nil {
 			t.Fatal(err)
 		}

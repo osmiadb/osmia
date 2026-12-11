@@ -12,14 +12,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
-	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -49,10 +51,10 @@ var crashCheckpoints = []int{6, 12}
 // LSN, so the Machine then builds the digest of a replay of every committed
 // entry. No crash leaves data that Open reports as corrupted.
 //
-// The stores of the Machine write in a goroutine of their own, so the
-// recording is not the same in each run. When a check fails, the test keeps
-// the recording and the crash in a file. TestRecoversFromAKeptCrash checks
-// the crash of such a file again.
+// The writer of the WAL and the flushes of the stores of the Machine write
+// on goroutines of their own, so the recording is not the same in each run.
+// When a check fails, the test keeps the recording and the crash in a file.
+// TestRecoversFromAKeptCrash checks the crash of such a file again.
 func TestRecoversFromACrashAtEveryBoundaryOfTheCheckpoint(t *testing.T) {
 	sc := recordScenario(t)
 	t.Logf("the recording has %d operations", len(sc.ops))
@@ -96,6 +98,9 @@ type scenario struct {
 	checkpointed []int
 	// digests[n] is the state digest after the first n entries.
 	digests []statemachine.Digest
+	// ex runs the background work of the Machines that the checks of the
+	// crashes open.
+	ex *background.Executor
 	// splits counts the disks whose Columnar Store starts before their
 	// Table / State layer.
 	splits atomic.Int64
@@ -106,7 +111,7 @@ type scenario struct {
 func recordScenario(t *testing.T) *scenario {
 	t.Helper()
 	all := entries(t, crashEntries)
-	sc := &scenario{digests: replayDigests(t, all)}
+	sc := &scenario{digests: replayDigests(t, all), ex: backgroundtest.New(t, clock.Real{})}
 
 	// The recording starts after the first Open of each, so that its
 	// boundaries are the boundaries of the writes of the run.
@@ -121,14 +126,23 @@ func recordScenario(t *testing.T) *scenario {
 	sc.rec = rec
 
 	l = openWAL(t, rec)
-	live := openMachine(t, rec, "live")
-	next := crashStartAt
+	// The stores of the Machine run their background work, such as the
+	// merges of their files, after each part of the entries and after each
+	// checkpoint, so that the recording has their writes.
+	v := clock.NewVirtual(clock.Real{})
+	liveEx := backgroundtest.New(t, v)
+	live, err := openMachineOn(rec, "live", v, liveEx)
+	if err != nil {
+		t.Fatalf("Open the state machine of the recording: %v", err)
+	}
+	next, kvSteps := crashStartAt, 0
 	applyTo := func(to int) {
 		for _, data := range all[next:to] {
 			appendCommitted(t, l, data)
 			sc.acked = append(sc.acked, len(rec.Ops()))
 		}
 		runTo(t, l, live, logentry.LSN(to))
+		kvSteps += runStores(t, liveEx, v)
 		next = to
 	}
 	steps := 0
@@ -136,16 +150,41 @@ func recordScenario(t *testing.T) *scenario {
 		applyTo(at)
 		checkpoint(t, l, live)
 		sc.checkpointed = append(sc.checkpointed, len(rec.Ops()))
+		kvSteps += runStores(t, liveEx, v)
 		steps += runSteps(t, live)
 	}
 	if steps == 0 {
 		t.Fatalf("the recording runs no step of the columnar store, so it has no replacement of a part")
+	}
+	if kvSteps == 0 {
+		t.Fatalf("the recording runs no step of the KV Store, so it has none of its merges")
 	}
 	applyTo(crashEntries)
 	closeMachine(t, live)
 	closeWAL(t, l)
 	sc.ops = rec.Ops()
 	return sc
+}
+
+// recordingBackgroundTime is how long a recording runs the background work
+// of its Machines after each part of its entries and after each checkpoint,
+// on their virtual clock: long enough for each step that the writes left, at
+// the pace of the background work, and far shorter than the age at which the
+// stores rewrite their files.
+const recordingBackgroundTime = time.Second
+
+// runStores runs the background work of the stores on ex for
+// recordingBackgroundTime of v, and returns the number of the steps of the
+// KV Stores that ran.
+func runStores(t testing.TB, ex *background.Executor, v *clock.Virtual) int {
+	t.Helper()
+	n := 0
+	for name, steps := range backgroundtest.RunFor(t, ex, v, recordingBackgroundTime) {
+		if strings.HasPrefix(name, "kv store ") {
+			n += steps
+		}
+	}
+	return n
 }
 
 // crashes are the crashes of each boundary: a name, and the fates of the
@@ -263,7 +302,7 @@ func (sc *scenario) checkEveryCrash(ctx context.Context) (int64, error) {
 			}
 			checked[key] = true
 			disks.Add(1)
-			if err := checkRecovery(ctx, disk, mustHave, checkpoint, sc.digests, &sc.splits); err != nil {
+			if err := checkRecovery(ctx, sc.ex, disk, mustHave, checkpoint, sc.digests, &sc.splits); err != nil {
 				return &crashFailure{
 					boundary: b, crash: c.name, fates: fates, mustHave: mustHave, checkpoint: checkpoint,
 					err: fmt.Errorf("crash at boundary %d of %d, after %v, with the fate %q: %w", b, len(sc.ops), opBefore(sc.ops, b), c.name, err),
@@ -311,7 +350,8 @@ func opBefore(ops []vfs.Op, b int) string {
 	return ops[b-1].String()
 }
 
-// checkRecovery opens the WAL and the Machine on the disk that a crash left.
+// checkRecovery opens the WAL and the Machine on the disk that a crash left,
+// with the background work of the Machine on ex.
 // The Machine must start at the LSN checkpoint or after it, with every store
 // at that LSN: the digest of the replay of the entries up to it. The WAL must
 // have the entries up to LSN mustHave, and the Machine must then build the
@@ -319,7 +359,7 @@ func opBefore(ops []vfs.Op, b int) string {
 //
 // checkRecovery runs on a goroutine that is not the one of the test. So it
 // returns each failure, and fails no test.
-func checkRecovery(ctx context.Context, disk *vfs.Mem, mustHave, checkpoint int, digests []statemachine.Digest, splits *atomic.Int64) (err error) {
+func checkRecovery(ctx context.Context, ex *background.Executor, disk *vfs.Mem, mustHave, checkpoint int, digests []statemachine.Digest, splits *atomic.Int64) (err error) {
 	l, err := openWALOn(disk)
 	if err != nil {
 		return err
@@ -333,7 +373,7 @@ func checkRecovery(ctx context.Context, disk *vfs.Mem, mustHave, checkpoint int,
 	if int(committed) < mustHave || int(committed) >= len(digests) {
 		return fmt.Errorf("the WAL has the entries up to LSN %d, want from LSN %d to LSN %d", committed, mustHave, len(digests)-1)
 	}
-	m, err := statemachine.Open(disk, "live", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := openMachineOn(disk, "live", clock.Real{}, ex)
 	if err != nil {
 		return fmt.Errorf("open the state machine: %w", err)
 	}

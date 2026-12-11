@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // walDir is the directory of the WAL on the disk of the node.
@@ -133,10 +134,13 @@ type node struct {
 // Machine with the empty state. The State Machine of each start has its own
 // directory, generation gen, because it starts from the empty state. When
 // the State Machine has every committed entry, startNode starts the clock
-// of the leader at the leader time of that state.
+// of the leader at the leader time of that state. The CommitLog and the
+// State Machine run their background work on one executor of
+// backgroundtest, as the stores of a node do.
 func startNode(t *testing.T, disk vfs.FS, base clock.Clock, gen int) *node {
 	t.Helper()
-	cl, err := commitlog.Open(disk, walDir, commitlog.Options{})
+	ex := backgroundtest.New(t, clock.Real{})
+	cl, err := commitlog.Open(disk, walDir, commitlog.Options{Executor: ex})
 	if err != nil {
 		t.Fatalf("open the CommitLog: %v", err)
 	}
@@ -144,7 +148,7 @@ func startNode(t *testing.T, disk vfs.FS, base clock.Clock, gen int) *node {
 	if err != nil {
 		t.Fatalf("open shard %q: %v", shardmap.GlobalID, errors.Join(err, cl.Close()))
 	}
-	m, err := statemachine.Open(disk, fmt.Sprintf("state-%d", gen), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(disk, fmt.Sprintf("state-%d", gen), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}})
 	if err != nil {
 		t.Fatalf("open the state machine: %v", errors.Join(err, l.Close(), cl.Close()))
 	}

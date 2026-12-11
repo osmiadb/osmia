@@ -263,7 +263,7 @@ func TestSetTTLAndDropTTLChangeTheExpiryOfAnAppendOnlyTable(t *testing.T) {
 			cl.execDDL(t, sqlStep("ALTER TABLE metrics SET TTL at + INTERVAL '2 days'"))
 			ttl(intervalValue(2*daySeconds, 0))
 			advanceAndSweep(time.Hour)
-			awaitRows(t, cl, "SELECT n FROM metrics", int64Rows(9))
+			checkAfterAdvance(t, c.configuration, cl, "", "SELECT n FROM metrics", int64Rows(9))
 			cl.checkBoth(t, "SELECT n FROM metrics", nil, nColumns, int64Rows(9), false)
 			cl.execDDL(t, sqlStep("ALTER TABLE metrics DROP TTL"))
 			ttl(nullValue())

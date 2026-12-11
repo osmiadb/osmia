@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // t0 is the leader time of the first entry.
@@ -143,14 +145,21 @@ func tryRunTo(ctx context.Context, l journal.Log, m *statemachine.Machine, targe
 	return journaltest.RunTo(ctx, l, m, target)
 }
 
-// openMachine opens the Machine in dir on disk.
+// openMachine opens the Machine in dir on disk, on a new executor of
+// backgroundtest. The test closes the Machine.
 func openMachine(t testing.TB, disk vfs.FS, dir string) *statemachine.Machine {
 	t.Helper()
-	m, err := statemachine.Open(disk, dir, statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := openMachineOn(disk, dir, clock.Real{}, backgroundtest.New(t, clock.Real{}))
 	if err != nil {
 		t.Fatalf("Open the state machine in %s: %v", dir, err)
 	}
 	return m
+}
+
+// openMachineOn opens the Machine in dir on disk, with its Table / State
+// layer on the clock c and on the executor ex, which runs on c too.
+func openMachineOn(disk vfs.FS, dir string, c clock.Clock, ex *background.Executor) (*statemachine.Machine, error) {
+	return statemachine.Open(disk, dir, statemachine.Options{Tables: kv.Options{Clock: c, Executor: ex}})
 }
 
 // closeMachine closes m, and fails the test on an error.

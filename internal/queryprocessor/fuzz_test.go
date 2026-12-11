@@ -13,6 +13,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -34,6 +35,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
@@ -46,11 +48,13 @@ type fuzzHarness struct {
 	seededLSN logentry.LSN
 }
 
-func newFuzzHarness(tb testing.TB) *fuzzHarness {
+// newFuzzHarness returns a harness on the clock clk, whose State Machine runs
+// its background work on the executor ex. Each harness starts from the same
+// seeded state.
+func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fuzzHarness {
 	tb.Helper()
-	clk := clock.NewVirtual(&fixedClock{t0})
 	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{
-		Tables: kv.Options{Clock: clk},
+		Tables: kv.Options{Clock: clk, Executor: ex},
 	})
 	if err != nil {
 		tb.Fatalf("open state machine: %v", err)
@@ -821,7 +825,11 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		f.Add(s.sql, s.tenant, s.params, s.pageSize, s.pageToken)
 	}
 
-	h := newFuzzHarness(f)
+	// The harness outlives the input that rebuilds it, so its executor
+	// belongs to the fuzz target.
+	clk := clock.NewVirtual(&fixedClock{t0})
+	ex := backgroundtest.New(f, clk)
+	h := newFuzzHarness(f, clk, ex)
 	f.Cleanup(func() {
 		if h != nil {
 			h.close(f)
@@ -968,7 +976,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		// fuzz input runs against the identical seeded state.
 		if mutated {
 			h.close(t)
-			h = newFuzzHarness(t)
+			h = newFuzzHarness(t, clk, ex)
 		}
 	})
 }
@@ -989,6 +997,10 @@ type cowMultiFuzzBase struct {
 	ref       cowShardSnap
 	tenants   []string
 	placement shardmap.Map
+	// ex runs the background work of the State Machines of the base and of
+	// each clone. It belongs to the fuzz target, which the clones that the
+	// inputs make outlive.
+	ex *background.Executor
 }
 
 type cowShardNode struct {
@@ -1007,11 +1019,9 @@ type cowMultiFuzzCluster struct {
 	mutated  bool
 }
 
-func openCowShardNode(tb testing.TB, id, dir string, memFS *vfs.Mem, baseLSN logentry.LSN, clk clock.Clock, catalogs *catalog.Versions) *cowShardNode {
+func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, memFS *vfs.Mem, baseLSN logentry.LSN, clk clock.Clock, catalogs *catalog.Versions) *cowShardNode {
 	tb.Helper()
-	machine, err := statemachine.Open(memFS, dir, statemachine.Options{
-		Tables: kv.Options{Clock: clock.Real{}},
-	})
+	machine, err := openStateMachine(memFS, dir, clock.Real{}, ex)
 	if err != nil {
 		tb.Fatalf("open state machine %s: %v", id, err)
 	}
@@ -1097,6 +1107,7 @@ func (n *cowShardNode) close(tb testing.TB) {
 
 func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	tb.Helper()
+	ex := backgroundtest.New(tb, clock.Real{})
 	clk := &fixedClock{t0}
 	placement := shardmap.Default()
 	byShard := tenantsAcrossAllDataShards(placement, 1)
@@ -1118,12 +1129,12 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		if id == shardmap.MetaID {
 			cat = catalogs
 		}
-		n := openCowShardNode(tb, id, "state_"+id, memFS, 0, clk, cat)
+		n := openCowShardNode(tb, ex, id, "state_"+id, memFS, 0, clk, cat)
 		nodes[i] = n
 		byID[id] = n.inst
 	}
 	refFS := vfs.NewMem()
-	refNode := openCowShardNode(tb, "ref", "state_ref", refFS, 0, clk, nil)
+	refNode := openCowShardNode(tb, ex, "ref", "state_ref", refFS, 0, clk, nil)
 
 	dataShards := make([]*instrumentedShard, len(sids))
 	for i, id := range sids {
@@ -1212,6 +1223,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		ref:       refSnap,
 		tenants:   tenants,
 		placement: placement,
+		ex:        ex,
 	}
 }
 
@@ -1226,11 +1238,11 @@ func (b *cowMultiFuzzBase) clone(tb testing.TB) *cowMultiFuzzCluster {
 		if sn.id == shardmap.MetaID {
 			cat = catalogs
 		}
-		n := openCowShardNode(tb, sn.id, sn.dir, sn.fs.Clone(), sn.lsn, clk, cat)
+		n := openCowShardNode(tb, b.ex, sn.id, sn.dir, sn.fs.Clone(), sn.lsn, clk, cat)
 		nodes[i] = n
 		byID[sn.id] = n.inst
 	}
-	refNode := openCowShardNode(tb, b.ref.id, b.ref.dir, b.ref.fs.Clone(), b.ref.lsn, clk, nil)
+	refNode := openCowShardNode(tb, b.ex, b.ref.id, b.ref.dir, b.ref.fs.Clone(), b.ref.lsn, clk, nil)
 	sids := shardmap.DefaultDataShardIDs()
 	dataShards := make([]*instrumentedShard, len(sids))
 	for i, id := range sids {

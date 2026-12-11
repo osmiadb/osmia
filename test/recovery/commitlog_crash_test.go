@@ -22,8 +22,8 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
-	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -606,13 +606,21 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	handles := make(map[string]*commitlog.ShardLog, len(shardIDs))
 	machines := make(map[string]*statemachine.Machine, len(shardIDs))
 	nextIdx := make(map[string]int, len(shardIDs))
+	// The stores of the Machines run their background work on one
+	// executor, as the stores of a node do, after the entries of each burst
+	// and after each checkpoint, so that the recording has their writes.
+	v := clock.NewVirtual(clock.Real{})
+	liveEx := backgroundtest.New(t, v)
+	kvSteps := 0
 	for _, id := range shardIDs {
 		s, err := cl.Shard(id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		handles[id] = s
-		machines[id] = openMachine(t, rec, filepath.Join("shards", id))
+		if machines[id], err = openMachineOn(rec, filepath.Join("shards", id), v, liveEx); err != nil {
+			t.Fatalf("open the state machine of %s: %v", id, err)
+		}
 		nextIdx[id] = warm
 	}
 
@@ -656,6 +664,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 		for _, id := range shardIDs {
 			runTo(t, handles[id], machines[id], logentry.LSN(nextIdx[id]))
 		}
+		kvSteps += runStores(t, liveEx, v)
 	}
 	steps := 0
 	doCheckpoint := func(id string) {
@@ -663,6 +672,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 		at := logentry.LSN(nextIdx[id])
 		checkpoint(t, handles[id], machines[id])
 		cps = append(cps, clCheckpoint{shard: id, lsn: at, startBoundary: startB, endBoundary: len(rec.Ops())})
+		kvSteps += runStores(t, liveEx, v)
 		steps += runSteps(t, machines[id])
 	}
 
@@ -696,6 +706,9 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	if steps == 0 {
 		t.Fatalf("recording ran 0 columnar steps across %d ops, want at least 1", len(ops))
 	}
+	if kvSteps == 0 {
+		t.Fatalf("recording ran 0 steps of the KV Stores across %d ops, so it has none of their merges", len(ops))
+	}
 	removedSeg := false
 	for _, op := range ops {
 		if op.Kind == vfs.OpRemove && strings.HasSuffix(op.Path, ".wal") {
@@ -715,6 +728,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 
 	var disks atomic.Int64
 	var splits atomic.Int64
+	ex := backgroundtest.New(t, clock.Real{})
 	err = testworkers.Each(len(ops)+1, func(b int) error {
 		mustHave := make(map[string]logentry.LSN, len(shardIDs))
 		for _, a := range acks {
@@ -762,7 +776,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 					_ = clRe.Close()
 					return fmt.Errorf("boundary %d shard %q with %q: CommittedLSN=%d, want [%d, %d]", b, id, c.name, committed, mustHave[id], len(digests[id])-1)
 				}
-				m, err := statemachine.Open(disk, filepath.Join("shards", id), statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+				m, err := openMachineOn(disk, filepath.Join("shards", id), clock.Real{}, ex)
 				if err != nil {
 					_ = clRe.Close()
 					return fmt.Errorf("boundary %d shard %q with %q: statemachine.Open: %w", b, id, c.name, err)

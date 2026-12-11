@@ -4,7 +4,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -21,11 +20,10 @@ const modelOps = 300
 
 // TestTheStoreMatchesTheModel gives lists of operations to the Store and to
 // the model, on a disk in memory, and compares each read. The Store gives
-// the runner its steps, so that the runner knows each point at which
-// batches become durable.
+// the runner the steps of its task, and tells it of each flush.
 func TestTheStoreMatchesTheModel(t *testing.T) {
 	for _, seed := range modelSeeds {
-		if err := kvtest.Run(openStepped(modelFixed()), vfs.NewMem(), kvtest.Options{Seed: seed, Ops: modelOps, Exact: true}); err != nil {
+		if err := kvtest.Run(openStepped(t, modelFixed()), vfs.NewMem(), kvtest.Options{Seed: seed, Ops: modelOps, Exact: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -44,7 +42,7 @@ func TestTheModelTestFindsAWrongRead(t *testing.T) {
 	}
 	for _, d := range defects {
 		t.Run(d.name, func(t *testing.T) {
-			err := kvtest.Run(withDefect(openStepped(modelFixed()), d.defect), vfs.NewMem(), kvtest.Options{Seed: modelSeeds[0], Ops: modelOps, Exact: true})
+			err := kvtest.Run(withDefect(openStepped(t, modelFixed()), d.defect), vfs.NewMem(), kvtest.Options{Seed: modelSeeds[0], Ops: modelOps, Exact: true})
 			if !errors.Is(err, kvtest.ErrMismatch) {
 				t.Fatalf("the model test of the store with the defect returned %v, want an error with %v", err, kvtest.ErrMismatch)
 			}
@@ -100,15 +98,7 @@ func TestTheGroupsOfTheKeysChangeNoRead(t *testing.T) {
 	}
 	for _, g := range groups {
 		t.Run(g.name, func(t *testing.T) {
-			c := kv.NewTestClock(time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC))
-			open := func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
-				o.Clock, o.Group = c, g.group
-				s, err := kv.OpenWith(fsys, dir, o, &f, true)
-				if err != nil {
-					return nil, err
-				}
-				return kv.SteppedStore{EngineStore: s, Clock: c}, nil
-			}
+			open := openSteppedWith(t, f, g.group)
 			values := 0
 			for _, seed := range modelSeeds {
 				disk := vfs.NewMem()

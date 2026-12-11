@@ -58,14 +58,14 @@ func (o *orderFS) lines() []string {
 	return append([]string(nil), o.log...)
 }
 
-// TestEachFlushCallsBeforeFlushBeforeItsManifest writes until the owner
-// goroutine flushes full memtables by itself, writes a delete of a range,
-// which the owner flushes at once, and then calls Flush and Close. Merges do
+// TestEachFlushCallsBeforeFlushBeforeItsManifest writes until the stage
+// flushes full memtables by itself, writes a delete of a range, which the
+// stage flushes at once, and then calls Flush and Close. Merges do
 // not run, so each switch of the manifest is a flush. Each switch has a call
 // of BeforeFlush after the switch before it, and a call of AfterFlush after
 // it. So the rule "make the data of the other stores durable before each
-// flush, and drop it only after" holds with an owner goroutine that flushes
-// when a Write froze a memtable, and not only for Flush.
+// flush, and drop it only after" holds with a stage that flushes when a
+// Write froze a memtable, and not only for Flush.
 func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := &orderFS{FS: vfs.NewMem()}
@@ -76,7 +76,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 			Clock: clock.Real{}, Group: keyspace.Group,
 			BeforeFlush: func() error { fsys.add("before"); return nil },
 			AfterFlush:  func(uint64) { fsys.add("after") },
-		}, &f, false)
+		}, &f)
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
@@ -95,7 +95,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 			synctest.Wait()
 		}
 		if got := fsys.lines(); len(got) == 0 {
-			t.Fatal("the owner goroutine made batches durable, and switched no manifest")
+			t.Fatal("the stage made batches durable, and switched no manifest")
 		}
 		var b kv.Batch
 		b.DeleteRange([]byte("key 00000"), []byte("key 00010"))
@@ -103,7 +103,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		write(t, s, &b)
 		synctest.Wait()
 		if durable, err := s.DurableApplied(); err != nil || !bytes.Equal(durable, []byte("delete")) {
-			t.Fatalf("DurableApplied after the delete of a range = %q, %v, want the record of the delete, which the owner flushes at once", durable, err)
+			t.Fatalf("DurableApplied after the delete of a range = %q, %v, want the record of the delete, which the stage flushes at once", durable, err)
 		}
 		writeKeys(t, s, i, 1)
 		if err := s.Flush(); err != nil {
@@ -139,7 +139,7 @@ func TestEachFlushCallsBeforeFlushBeforeItsManifest(t *testing.T) {
 		if !after {
 			t.Fatalf("the last switch of the manifest has no call of AfterFlush: %v", lines)
 		}
-		// The memtables that the owner flushed by itself, the delete of a
+		// The memtables that the stage flushed by itself, the delete of a
 		// range, Flush, and Close.
 		if switches < 4 {
 			t.Fatalf("the test switched the manifest %d times, want 4 or more: %v", switches, lines)

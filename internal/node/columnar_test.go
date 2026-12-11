@@ -249,7 +249,7 @@ func TestAdvanceTransitionsExpiresTheDaysPastTheirTTL(t *testing.T) {
 		if err := n.checkpoint(); err != nil {
 			t.Fatal(err)
 		}
-		// The owner goroutine of the KV Store tells the Columnar Store that
+		// The stage of the KV Store tells the Columnar Store that
 		// the state without the part is durable after the flush that the
 		// checkpoint waits for, so the part is free to leave only after it
 		// did: the test waits until each goroutine of the node is blocked.

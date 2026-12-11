@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -78,14 +79,39 @@ func poolTestFixed() base.Fixed {
 	return f
 }
 
-func openPooled(t *testing.T, fsys vfs.FS, dir string, pool *kv.Pool, f *base.Fixed, onBroken func(error)) *kv.EngineStore {
+// sharedExecutor returns an executor in the free mode on the clock of the
+// operating system, for the stores of one Pool, which measure their paces
+// on its readings. It closes the executor at the end of the test, after the
+// stores that the test opens after the call.
+func sharedExecutor(t *testing.T) *background.Executor {
+	t.Helper()
+	return sharedExecutorOn(t, clock.Real{})
+}
+
+// sharedExecutorOn returns an executor in the free mode on the clock c, as
+// sharedExecutor does.
+func sharedExecutorOn(t *testing.T, c clock.Clock) *background.Executor {
+	t.Helper()
+	ex := background.New(background.Options{Clock: c})
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Errorf("close the executor: %v", err)
+		}
+	})
+	return ex
+}
+
+// openPooled opens the store in dir on fsys with the fixed values f, on the
+// Pool and the executor ex, and closes it at the end of the test.
+func openPooled(t *testing.T, fsys vfs.FS, dir string, pool *kv.Pool, ex *background.Executor, f *base.Fixed, onBroken func(error)) *kv.EngineStore {
 	t.Helper()
 	s, err := kv.OpenWith(fsys, dir, kv.Options{
 		OnBroken: onBroken,
 		Clock:    clock.Real{},
 		Group:    keyspace.Group,
 		Pool:     pool,
-	}, f, false)
+		Executor: ex,
+	}, f)
 	if err != nil {
 		t.Fatalf("Open(%s): %v", dir, err)
 	}
@@ -102,6 +128,7 @@ func TestPoolBoundsResourcesAcrossTenConcurrentStores(t *testing.T) {
 		const numStores = 10
 		f := poolTestFixed()
 		pool := kv.NewPoolWith(f)
+		ex := sharedExecutor(t)
 		t.Cleanup(func() {
 			if err := pool.Close(); err != nil {
 				t.Errorf("Pool.Close: %v", err)
@@ -112,7 +139,7 @@ func TestPoolBoundsResourcesAcrossTenConcurrentStores(t *testing.T) {
 		stores := make([]*kv.EngineStore, numStores)
 		for i := range numStores {
 			fses[i] = &countingFS{FS: vfs.NewMem()}
-			stores[i] = openPooled(t, fses[i], fmt.Sprintf("s%d", i), pool, &f, nil)
+			stores[i] = openPooled(t, fses[i], fmt.Sprintf("s%d", i), pool, ex, &f, nil)
 		}
 
 		totalVFSOpen := func() int64 {
@@ -173,7 +200,7 @@ func TestPoolBoundsResourcesAcrossTenConcurrentStores(t *testing.T) {
 				}
 			}
 		})
-		// Let every owner goroutine finish post-switch movePinned() and settle.
+		// Let every stage finish post-switch movePinned() and settle.
 		synctest.Wait()
 
 		ps := pool.Stats()
@@ -256,6 +283,7 @@ func TestPoolBackgroundPacingAcrossTenStoresInSynctest(t *testing.T) {
 		f := ownerFixed()
 		f.BackgroundSpeed = 1 << 20
 		pool := kv.NewPoolWith(f)
+		ex := sharedExecutor(t)
 		t.Cleanup(func() {
 			if err := pool.Close(); err != nil {
 				t.Errorf("Pool.Close: %v", err)
@@ -264,7 +292,7 @@ func TestPoolBackgroundPacingAcrossTenStoresInSynctest(t *testing.T) {
 
 		stores := make([]*kv.EngineStore, numStores)
 		for i := range numStores {
-			stores[i] = openPooled(t, vfs.NewMem(), fmt.Sprintf("s%d", i), pool, &f, nil)
+			stores[i] = openPooled(t, vfs.NewMem(), fmt.Sprintf("s%d", i), pool, ex, &f, nil)
 		}
 
 		// First flush leaves 1 L0 run per store (below Level0MergeRuns=2).
@@ -359,7 +387,8 @@ func measurePinnedMemtableSize(t *testing.T, f base.Fixed) int64 {
 	t.Helper()
 	f.PinnedMemtableMemoryMax = 1 << 30
 	pool := kv.NewPoolWith(f)
-	s := openPooled(t, vfs.NewMem(), "measure", pool, &f, nil)
+	ex := sharedExecutor(t)
+	s := openPooled(t, vfs.NewMem(), "measure", pool, ex, &f, nil)
 	writeBatchKeys(t, s, "s", 0)
 	v := view(t, s)
 	flush(t, s)
@@ -400,12 +429,13 @@ func TestPoolCrossStoreOldestPinnedMemtableSpillAndFaultIsolation(t *testing.T) 
 	t.Run("oldest pinned memtable spills to owning store tmp", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pool := kv.NewPoolWith(baseFixed)
+			ex := sharedExecutor(t)
 			t.Cleanup(func() { _ = pool.Close() })
 
 			fs0, fs1, fs2 := vfs.NewMem(), vfs.NewMem(), vfs.NewMem()
-			s0 := openPooled(t, fs0, "s0", pool, &baseFixed, nil)
-			s1 := openPooled(t, fs1, "s1", pool, &baseFixed, nil)
-			s2 := openPooled(t, fs2, "s2", pool, &baseFixed, nil)
+			s0 := openPooled(t, fs0, "s0", pool, ex, &baseFixed, nil)
+			s1 := openPooled(t, fs1, "s1", pool, ex, &baseFixed, nil)
+			s2 := openPooled(t, fs2, "s2", pool, ex, &baseFixed, nil)
 
 			want0 := writeBatchKeys(t, s0, "s0", 0)
 			v0 := view(t, s0)
@@ -479,6 +509,7 @@ func TestPoolCrossStoreOldestPinnedMemtableSpillAndFaultIsolation(t *testing.T) 
 	t.Run("disk fault spilling one store tmp does not break sibling stores", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			pool := kv.NewPoolWith(baseFixed)
+			ex := sharedExecutor(t)
 			t.Cleanup(func() { _ = pool.Close() })
 
 			var failTmp atomic.Bool
@@ -486,14 +517,14 @@ func TestPoolCrossStoreOldestPinnedMemtableSpillAndFaultIsolation(t *testing.T) 
 			var badErrMu sync.Mutex
 			var badErr error
 			badDone := make(chan struct{})
-			sBad := openPooled(t, badFS, "bad", pool, &baseFixed, func(err error) {
+			sBad := openPooled(t, badFS, "bad", pool, ex, &baseFixed, func(err error) {
 				badErrMu.Lock()
 				badErr = err
 				badErrMu.Unlock()
 				close(badDone)
 			})
-			sGood1 := openPooled(t, vfs.NewMem(), "g1", pool, &baseFixed, nil)
-			sGood2 := openPooled(t, vfs.NewMem(), "g2", pool, &baseFixed, nil)
+			sGood1 := openPooled(t, vfs.NewMem(), "g1", pool, ex, &baseFixed, nil)
+			sGood2 := openPooled(t, vfs.NewMem(), "g2", pool, ex, &baseFixed, nil)
 
 			writeBatchKeys(t, sBad, "bad", 0)
 			vBad := view(t, sBad)
@@ -612,7 +643,7 @@ func TestPoolBlockCacheIsolatesIdenticalFilesAcrossStores(t *testing.T) {
 	// Build a clean flushed store directory and clone its exact files into a
 	// second store directory so both hold identical .data SHA-256 filenames.
 	mem1, mem2 := vfs.NewMem(), vfs.NewMem()
-	seed := openPooled(t, mem1, "s1", nil, &f, nil)
+	seed := openPooled(t, mem1, "s1", nil, nil, &f, nil)
 	var b kv.Batch
 	for i := range 20 {
 		b.Set(fmt.Appendf(nil, "k%03d", i), fmt.Appendf(nil, "value-%03d", i))
@@ -651,11 +682,12 @@ func TestPoolBlockCacheIsolatesIdenticalFilesAcrossStores(t *testing.T) {
 	}
 
 	pool := kv.NewPoolWith(f)
+	ex := sharedExecutor(t)
 	t.Cleanup(func() { _ = pool.Close() })
-	s1 := openPooled(t, mem1, "s1", pool, &f, nil)
+	s1 := openPooled(t, mem1, "s1", pool, ex, &f, nil)
 	var b2Err error
 	b2Done := make(chan struct{})
-	s2 := openPooled(t, mem2, "s2", pool, &f, func(err error) {
+	s2 := openPooled(t, mem2, "s2", pool, ex, &f, func(err error) {
 		b2Err = err
 		close(b2Done)
 	})
@@ -692,7 +724,8 @@ func TestPoolBlockCacheIsolatesIdenticalFilesAcrossStores(t *testing.T) {
 
 func TestPoolOptionsAndClosedPool(t *testing.T) {
 	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: 4 << 30})
-	s1 := openPooled(t, vfs.NewMem(), "s1", pool, nil, nil)
+	ex := sharedExecutor(t)
+	s1 := openPooled(t, vfs.NewMem(), "s1", pool, ex, nil, nil)
 	if got := s1.Fixed().BlockCacheSize; got != 1<<30 {
 		t.Fatalf("BlockCacheSize = %d, want 1 GiB", got)
 	}
@@ -702,7 +735,7 @@ func TestPoolOptionsAndClosedPool(t *testing.T) {
 	fCustom.MemtableSize = 128 << 10
 	fCustom.Level0RunsMax = 12
 	fCustom.BlockCacheSize = 1 << 20 // overridden by Pool
-	s2 := openPooled(t, vfs.NewMem(), "s2", pool, &fCustom, nil)
+	s2 := openPooled(t, vfs.NewMem(), "s2", pool, ex, &fCustom, nil)
 	if s2.Fixed().MemtableSize != 128<<10 || s2.Fixed().Level0RunsMax != 12 {
 		t.Fatalf("s2 structural limits = %+v, want MemtableSize=128KiB Level0RunsMax=12", s2.Fixed())
 	}

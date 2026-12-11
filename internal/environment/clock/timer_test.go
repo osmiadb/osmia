@@ -101,3 +101,33 @@ func TestNewTimerTakesTheTimerOfAClockThatMakesTimers(t *testing.T) {
 		}
 	})
 }
+
+// TestAnElapsedTimerFiresWhenItsDurationPassed waits on the virtual time of
+// a bubble. A Virtual that the test advances by an hour moves neither the
+// reading of Monotonic nor the elapsed timer, which fires when its minute
+// passed on the time of the bubble.
+func TestAnElapsedTimerFiresWhenItsDurationPassed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		start := clock.Monotonic()
+		tm := clock.NewElapsedTimer(time.Minute)
+		if _, err := v.Advance(time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if got := clock.Monotonic().Sub(start); got != 0 {
+			t.Fatalf("an advance of a Virtual moved the monotonic clock by %s", got)
+		}
+		sleep(t, time.Minute-time.Nanosecond)
+		if fired(tm) {
+			t.Fatal("the elapsed timer of a minute fired before the minute passed")
+		}
+		sleep(t, time.Nanosecond)
+		if !fired(tm) {
+			t.Fatal("the elapsed timer of a minute did not fire when the minute passed")
+		}
+		if got := clock.Monotonic().Sub(start); got != time.Minute {
+			t.Errorf("the monotonic clock moved by %s in a minute of the bubble", got)
+		}
+	})
+}

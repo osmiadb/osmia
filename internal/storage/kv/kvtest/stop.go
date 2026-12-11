@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -27,12 +28,14 @@ type Recording struct {
 	// starts[i] is the boundary at the start of the operation i, and
 	// starts[len(ops)] is the boundary at the start of the last Close.
 	starts []int
-	// flushes are the Flushes, the Closes, and the steps of the run, in
-	// their order.
-	flushes []flush
+	// promises are the Flushes and the Closes of the run, and flushes the
+	// flushes that the Store reported through BeforeFlush and AfterFlush,
+	// each in their order.
+	promises, flushes []flush
 }
 
-// flush is a Flush, a Close, or a step of the Store in a run.
+// flush is a Flush or a Close of the Store in a run, or a flush that the
+// Store reported.
 type flush struct {
 	// start is the boundary at its start, and end is the boundary after it
 	// returned.
@@ -46,14 +49,27 @@ type flush struct {
 func Record(open Factory, o Options) (*Recording, error) {
 	ops := generate(o)
 	r := &Recording{open: open, o: o, ops: ops, rec: vfs.NewRecording(vfs.NewMem())}
-	start := 0
+	// The goroutine of a flush of the Store calls flushing and flushed, so
+	// mu guards flushStart and flushes. One flush runs at a time.
+	var mu sync.Mutex
+	start, flushStart := 0, 0
 	run := &runner{
 		open:     open,
 		fsys:     r.rec,
 		at:       func(int) { r.starts = append(r.starts, len(r.rec.Ops())) },
 		starting: func() { start = len(r.rec.Ops()) },
 		durable: func(batches int) {
-			r.flushes = append(r.flushes, flush{start: start, end: len(r.rec.Ops()), batches: batches})
+			r.promises = append(r.promises, flush{start: start, end: len(r.rec.Ops()), batches: batches})
+		},
+		flushing: func() {
+			mu.Lock()
+			defer mu.Unlock()
+			flushStart = len(r.rec.Ops())
+		},
+		flushed: func(batches int) {
+			mu.Lock()
+			defer mu.Unlock()
+			r.flushes = append(r.flushes, flush{start: flushStart, end: len(r.rec.Ops()), batches: batches})
 		},
 	}
 	if err := run.run(ops); err != nil {
@@ -73,15 +89,17 @@ func (r *Recording) Boundaries() int { return len(r.disk) + 1 }
 // with the model. The fates decide what the disk keeps of each operation
 // that was not durable at b: none of them, all of them, a random subset
 // from the seed and b, or all of them with the last write torn. The applied
-// record of the Store names a batch j. j is not before the last Flush,
-// Close, or step that returned before b, and the keys of the Store are the
-// state after batch j. With Exact, j is the batch of that Flush, Close, or
-// step, or of a Flush, a Close, or a step that ran at b.
+// record of the Store names a batch j. j is not before the last Flush or
+// Close that returned before b, and the keys of the Store are the state
+// after batch j. With Exact, j is the batch of the last flush that the Store
+// reported as ended before b, or of a flush that it reported as started and
+// not ended at b.
 //
 // CheckStop is safe for concurrent use. The error of a failed check names
 // the seed, the boundary, and the fate, and lists the operations.
 func (r *Recording) CheckStop(b int) error {
-	durable, running := r.durableAt(b)
+	promised, _ := durableAt(r.promises, b)
+	durable, running := durableAt(r.flushes, b)
 	// Two fates that decide the same for each operation leave the same
 	// disk, so the check runs once for them. At a boundary where every
 	// operation is durable, each fate leaves the same disk.
@@ -100,7 +118,7 @@ func (r *Recording) CheckStop(b int) error {
 			continue
 		}
 		checked[decided.String()] = true
-		if err := r.checkDisk(disk, durable, running); err != nil {
+		if err := r.checkDisk(disk, promised, durable, running); err != nil {
 			return fmt.Errorf("the run of the seed %d, stopped at boundary %d of %d during operation %d after %s, with the fate %q: %w\nthe operations of the seed %d:\n%s",
 				r.o.Seed, b, len(r.disk), r.opAt(b), r.diskOpBefore(b), f.name, err, r.o.Seed, formatOps(r.ops))
 		}
@@ -108,12 +126,13 @@ func (r *Recording) CheckStop(b int) error {
 	return nil
 }
 
-// durableAt returns the number of the batches that a Flush or a Close made
-// durable before the boundary b. It also returns the number of the batches
-// of a Flush or a Close that ran at b, or the first number when none ran.
-func (r *Recording) durableAt(b int) (durable, running int) {
+// durableAt returns the number of the batches that the last of flushes
+// that ended before the boundary b made durable. It also returns the number
+// of the batches of one of flushes that ran at b, or the first number when
+// none ran.
+func durableAt(flushes []flush, b int) (durable, running int) {
 	running = -1
-	for _, f := range r.flushes {
+	for _, f := range flushes {
 		switch {
 		case f.end <= b:
 			durable = f.batches
@@ -129,7 +148,7 @@ func (r *Recording) durableAt(b int) (durable, running int) {
 
 // checkDisk opens the Store on disk, and compares it with the model, as
 // CheckStop says.
-func (r *Recording) checkDisk(disk *vfs.Mem, durable, running int) (err error) {
+func (r *Recording) checkDisk(disk *vfs.Mem, promised, durable, running int) (err error) {
 	s, err := r.open(disk, dir, kv.Options{})
 	if err != nil {
 		return fmt.Errorf("open the store: %w", err)
@@ -149,10 +168,10 @@ func (r *Recording) checkDisk(disk *vfs.Mem, durable, running int) (err error) {
 		return mismatch("%v", err)
 	case j > r.h.Batches():
 		return mismatch("the applied record names batch %d, and the run wrote %d batches", j, r.h.Batches())
-	case j < durable:
-		return mismatch("the store holds the batches up to %d, and a Flush or a Close made the batches up to %d durable", j, durable)
+	case j < promised:
+		return mismatch("the store holds the batches up to %d, and a Flush or a Close made the batches up to %d durable", j, promised)
 	case r.o.Exact && j != durable && j != running:
-		return mismatch("the store holds the batches up to %d, want exactly the batches up to %d that a Flush or a Close made durable, or up to %d of the Flush or the Close that ran", j, durable, running)
+		return mismatch("the store holds the batches up to %d, want exactly the batches up to %d of the last flush that ended, or up to %d of the flush that ran", j, durable, running)
 	}
 	got, err := scan(s, nil, nil)
 	if err != nil {

@@ -4,8 +4,8 @@ package kv
 
 import "github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
 
-// skipReport is the deliberate defect of the tests that makes the owner
-// goroutine end after a break without OnBroken. Only the test-only build
+// skipReport is the deliberate defect of the tests that makes the task of
+// the Store end after a break without OnBroken. Only the test-only build
 // has it.
 var skipReport bool
 

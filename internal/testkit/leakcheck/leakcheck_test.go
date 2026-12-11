@@ -113,16 +113,16 @@ created by os/signal.Notify.func2.1 in goroutine 33
 }
 
 // TestNoEntryAllowsAGoroutineOfTheStore checks the entries of a test binary,
-// with and without -test.fuzz: none allows a goroutine of the store of the
-// Table / State layer or of its storage engine. The owner goroutine of the
-// store ends at Close and after a break.
+// with and without -test.fuzz: none allows a goroutine of the executor of
+// the background work, which runs the stage and the task of the store of the
+// Table / State layer, or of its storage engine. They end at Close.
 func TestNoEntryAllowsAGoroutineOfTheStore(t *testing.T) {
 	created := func(fn string) string {
 		return "goroutine 9 [select]:\nexample.loop()\n\t/x.go:1 +0x1\ncreated by " + fn + " in goroutine 1\n\t/x.go:2 +0x2"
 	}
 	for _, fn := range []string{
-		"github.com/osmiadb/osmia/internal/storage/kv.Open",
-		"github.com/osmiadb/osmia/internal/storage/kv.(*EngineStore).run",
+		"github.com/osmiadb/osmia/internal/background.(*Executor).Stage",
+		"github.com/osmiadb/osmia/internal/background.(*Executor).startLocked",
 		"github.com/osmiadb/osmia/internal/storage/kv/internal/engine.(*Engine).x",
 	} {
 		for _, fuzz := range []bool{false, true} {

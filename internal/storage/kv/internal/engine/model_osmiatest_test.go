@@ -25,9 +25,8 @@ const stopOps = 150
 
 // TestTheEngineMatchesTheModelAfterAStop records lists with steps at random
 // places, and stops the disk at each boundary of each recording. After each
-// stop, the engine that opens holds exactly the batches that the last step,
-// Flush, or Close made durable, or the batches of the one that ran at the
-// stop (SE-1), and its directory holds only the manifest, the files that it
+// stop, the engine that opens holds exactly the batches of the last flush
+// that ended, or the batches of the flush that ran at the stop (SE-1), and its directory holds only the manifest, the files that it
 // names, and the lock file (SE-5). The fates of a stop lose and keep the
 // changes of the names of one directory in any order.
 func TestTheEngineMatchesTheModelAfterAStop(t *testing.T) {
@@ -55,12 +54,14 @@ func TestTheModelTestFindsAFlushThatDropsDeleteMarks(t *testing.T) {
 	}
 }
 
-// TestExactFindsAFlushThatNoStepMadeVisible gives a list to an adapter that
-// also flushes after each Write, out of the sight of the runner. A stop after
-// such a flush leaves batches that no step, Flush, or Close made durable,
-// and the option Exact finds them.
-func TestExactFindsAFlushThatNoStepMadeVisible(t *testing.T) {
+// TestExactFindsAFlushThatTheRunnerDidNotHearOf gives a list to an adapter
+// that also flushes after each Write, and gives the engine no BeforeFlush
+// and no AfterFlush, so that the runner hears of no flush. A stop after such
+// a flush leaves batches of a flush that the runner did not hear of, and
+// the option Exact finds them.
+func TestExactFindsAFlushThatTheRunnerDidNotHearOf(t *testing.T) {
 	open := func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
+		o.BeforeFlush, o.AfterFlush = nil, nil
 		s, err := openStore(modelFixed())(fsys, dir, o)
 		if err != nil {
 			return nil, err

@@ -9,9 +9,11 @@
 // recording, opens the Store again, and compares it with the model.
 //
 // A Store whose owner runs its work in steps is a Stepper. The lists have
-// operations that run one step, which the other Stores ignore. A Store whose
-// clock the runner moves is an Advancer. The lists have operations that
-// advance the clock, which the other Stores ignore.
+// operations that run the steps, which the other Stores ignore. A Store
+// whose clock the runner moves is an Advancer. The lists have operations
+// that advance the clock, which the other Stores ignore. The runner learns
+// of each flush of a Store from BeforeFlush and AfterFlush of the options
+// that it gives the Store.
 //
 // The package fails no test itself. Each check returns its failure, so that
 // a test can run the checks of many boundaries on several goroutines.

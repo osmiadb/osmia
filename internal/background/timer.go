@@ -6,66 +6,101 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
-// armLocked makes the timer wait for the earliest deadline of the tasks
-// whose class is not paused, in the free mode: it starts the goroutine of
-// the timer, or wakes it when the earliest deadline is before the one for
-// which it waits. A timer that waits for a later deadline than the earliest
-// one, because that task woke or closed, fires early and waits again. The
-// caller holds mu.
+// armLocked makes the timers wait for the earliest deadline and the
+// earliest end of a duration of the tasks whose class is not paused, in the
+// free mode: it starts the goroutine of the timers, or wakes it when one of
+// them is before the one for which it waits. A timer that waits for a later
+// time than the earliest one, because that task woke or closed, fires early
+// and waits again. The caller holds mu.
 func (e *Executor) armLocked() {
 	if e.stepped || e.closed {
 		return
 	}
-	at, ok := e.earliestLocked()
+	at, okAt := earliestOf(&e.waiting, &e.paused)
+	end, okEnd := earliestOf(&e.elapsing, &e.paused)
 	switch {
-	case !ok:
+	case !okAt && !okEnd:
 	case !e.timerOn:
 		e.timerOn = true
-		//detcheck:allow the goroutine of the timer of the deadlines of the background tasks
+		//detcheck:allow the goroutine of the timers of the deadlines and the durations of the background tasks
 		go e.timer()
-	case at.Before(e.armedAt):
+	case okAt && (e.armedAt.IsZero() || at.Before(e.armedAt)),
+		okEnd && (e.armedEnd.IsZero() || end.Before(e.armedEnd)):
 		e.signalTimer()
 	}
 }
 
-// signalTimer wakes the goroutine of the timer. It does not wait.
+// disarmLocked wakes the goroutine of the timers when no task whose class is
+// not paused waits for a time any more, so that it ends at once, and not
+// when its timer fires. The caller holds mu.
+func (e *Executor) disarmLocked() {
+	if !e.timerOn {
+		return
+	}
+	if _, ok := earliestOf(&e.waiting, &e.paused); ok {
+		return
+	}
+	if _, ok := earliestOf(&e.elapsing, &e.paused); ok {
+		return
+	}
+	e.signalTimer()
+}
+
+// signalTimer wakes the goroutine of the timers. It does not wait.
 func (e *Executor) signalTimer() {
-	//detcheck:allow non-blocking wake of the goroutine of the timer
+	//detcheck:allow non-blocking wake of the goroutine of the timers
 	select {
 	case e.rearm <- struct{}{}:
 	default:
 	}
 }
 
-// timer is the goroutine of the timer. It runs each task whose deadline
-// came, and waits for the earliest deadline that remains. It ends when no
-// task whose class is not paused has a deadline, and when the executor
-// closes.
+// timer is the goroutine of the timers. It runs each task whose deadline
+// came or whose duration passed, and waits for the earliest deadline and
+// the earliest end of a duration that remain. It ends when no task whose
+// class is not paused waits for either, and when the executor closes. A
+// wake, a close, or a pause that leaves no such task wakes it, so that it
+// ends then.
 func (e *Executor) timer() {
 	e.mu.Lock()
 	for !e.closed {
-		now := e.clock.Now()
-		e.fireDueLocked(now)
-		at, ok := e.earliestLocked()
-		if !ok {
+		e.fireDueLocked(e.clock.Now())
+		at, okAt := earliestOf(&e.waiting, &e.paused)
+		end, okEnd := earliestOf(&e.elapsing, &e.paused)
+		if !okAt && !okEnd {
 			break
 		}
-		e.armedAt = at
-		// A timer for the time, and not for the duration from now: the
-		// clock can move before the timer starts, as when a test
-		// advances a Virtual, and a duration would fire late by the move.
-		t := clock.NewTimerAt(e.clock, at)
+		e.armedAt, e.armedEnd = time.Time{}, time.Time{}
+		var atC, endC <-chan time.Time
+		var timers []clock.Timer
+		if okAt {
+			// A timer for the time, and not for the duration from now: the
+			// clock can move before the timer starts, as when a test
+			// advances a Virtual, and a duration would fire late by the
+			// move.
+			t := clock.NewTimerAt(e.clock, at)
+			e.armedAt, atC = at, t.C()
+			timers = append(timers, t)
+		}
+		if okEnd {
+			t := clock.NewElapsedTimer(end.Sub(clock.Monotonic()))
+			e.armedEnd, endC = end, t.C()
+			timers = append(timers, t)
+		}
 		e.mu.Unlock()
-		//detcheck:allow the timer waits for the deadline or for a new earlier one
+		//detcheck:allow the timers wait for the deadline, for the end of a duration, or for an earlier one
 		select {
-		case <-t.C():
+		case <-atC:
+		case <-endC:
 		case <-e.rearm:
+		}
+		for _, t := range timers {
 			t.Stop()
 		}
 		e.mu.Lock()
 	}
 	e.timerOn = false
-	e.armedAt = time.Time{}
+	e.armedAt, e.armedEnd = time.Time{}, time.Time{}
 	e.cond.Broadcast()
 	e.mu.Unlock()
 }

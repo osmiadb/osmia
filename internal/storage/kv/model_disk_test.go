@@ -38,7 +38,7 @@ func checkEveryStop(f kvtest.Factory, o kvtest.Options) (int, error) {
 // file system that keeps the changes of the names in their order.
 func TestTheStoreMatchesTheModelAfterAStop(t *testing.T) {
 	for _, seed := range stopSeeds {
-		n, err := checkEveryStop(openStepped(modelFixed()), kvtest.Options{Seed: seed, Ops: stopOps, Exact: true})
+		n, err := checkEveryStop(openStepped(t, modelFixed()), kvtest.Options{Seed: seed, Ops: stopOps, Exact: true})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -51,7 +51,7 @@ func TestTheStoreMatchesTheModelAfterAStop(t *testing.T) {
 // matches the model, so only a stop shows the defect: the Store that opens
 // after it lacks batches that a Flush returned for.
 func TestTheModelTestFindsAFlushThatIsNotDurable(t *testing.T) {
-	f := withDefect(openStepped(modelFixed()), func(s kv.Store) kv.Store { return noFlush{s} })
+	f := withDefect(openStepped(t, modelFixed()), func(s kv.Store) kv.Store { return noFlush{s} })
 	o := kvtest.Options{Seed: stopSeeds[0], Ops: stopOps, Exact: true}
 	if err := kvtest.Run(f, vfs.NewMem(), o); err != nil {
 		t.Fatalf("without a stop, the model test of the store with the defect failed: %v", err)
@@ -61,12 +61,14 @@ func TestTheModelTestFindsAFlushThatIsNotDurable(t *testing.T) {
 	}
 }
 
-// TestExactFindsABatchThatIsDurableBeforeAFlush gives a list of operations
-// to a store that flushes after each Write. The store passes the model test
-// without the option Exact, and fails it with Exact, because a stop after a
-// Write leaves a batch that no Flush made durable.
-func TestExactFindsABatchThatIsDurableBeforeAFlush(t *testing.T) {
-	f := withDefect(openStepped(modelFixed()), func(s kv.Store) kv.Store { return flushEachWrite{s} })
+// TestExactFindsAFlushThatTheStoreDoesNotReport gives a list of operations
+// to a store that flushes after each Write, and calls neither BeforeFlush
+// nor AfterFlush. The store passes the model test without the option
+// Exact, which takes only the Flushes and the Closes as points at which
+// batches become durable, and fails it with Exact, because a stop leaves the
+// batches of a flush that the store did not report.
+func TestExactFindsAFlushThatTheStoreDoesNotReport(t *testing.T) {
+	f := unreported(withDefect(openStepped(t, modelFixed()), func(s kv.Store) kv.Store { return flushEachWrite{s} }))
 	o := kvtest.Options{Seed: stopSeeds[0], Ops: stopOps / 3}
 	if _, err := checkEveryStop(f, o); err != nil {
 		t.Fatalf("without Exact: %v", err)
@@ -86,8 +88,7 @@ func (noFlush) Flush() error { return nil }
 
 // flushEachWrite is a Store that flushes after each Write. It breaks no
 // property of the contract, which lets a Store hold the batches after the
-// last Flush after a stop. It breaks the property of the option Exact of the
-// model test.
+// last Flush after a stop.
 type flushEachWrite struct{ kv.Store }
 
 func (s flushEachWrite) Write(b *kv.Batch) error {
@@ -95,4 +96,14 @@ func (s flushEachWrite) Write(b *kv.Batch) error {
 		return err
 	}
 	return s.Flush()
+}
+
+// unreported returns the function that opens a Store with f, with no
+// BeforeFlush and no AfterFlush in its options, so that the Store reports
+// no flush.
+func unreported(f kvtest.Factory) kvtest.Factory {
+	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
+		o.BeforeFlush, o.AfterFlush = nil, nil
+		return f(fsys, dir, o)
+	}
 }

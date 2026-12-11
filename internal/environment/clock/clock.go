@@ -26,6 +26,14 @@ type Real struct{}
 // Now returns the current time of the operating system.
 func (Real) Now() time.Time { return testport.OSClock(time.Now()) }
 
+// Monotonic returns a reading of the monotonic clock of the operating
+// system, which measures the time that passes. No Clock moves it: a clock
+// of the operating system that a test of the test-only build stops or
+// sets, and a Virtual that a test advances, do not change it. Compare and
+// subtract a reading only with other readings of Monotonic. In a bubble of
+// testing/synctest, it runs on the virtual time of the bubble.
+func Monotonic() time.Time { return time.Now() }
+
 // Virtual is a clock that a test can advance, freeze, and unfreeze. It
 // starts at the time of a base clock, and runs with it: its time is the time
 // of the base clock plus the total of the advances. A frozen Virtual stands

@@ -538,13 +538,24 @@ func (e *Engine) DurableApplied() ([]byte, error) {
 func (e *Engine) Step() (bool, error) {
 	e.stepMu.Lock()
 	defer e.stepMu.Unlock()
-	r, err := e.step(false)
+	r, err := e.step(false, anyStep)
 	return r.Ran(), err
 }
 
-// step runs the next step. With checkRoom, it runs no step when the disk has
-// less free space than the step may write. The caller holds stepMu.
-func (e *Engine) step(checkRoom bool) (Result, error) {
+// stepWhen says when a call runs the next step: always, only while a frozen
+// memtable waits for its flush, or only while none waits.
+type stepWhen uint8
+
+const (
+	anyStep stepWhen = iota
+	whileFrozen
+	whileUnfrozen
+)
+
+// step runs the next step, when when allows it. With checkRoom, it runs no
+// step when the disk has less free space than the step may write. The
+// caller holds stepMu.
+func (e *Engine) step(checkRoom bool, when stepWhen) (Result, error) {
 	e.mu.Lock()
 	err := e.usable()
 	f, cur := e.frozen, e.state
@@ -556,6 +567,9 @@ func (e *Engine) step(checkRoom bool) (Result, error) {
 	e.mu.Unlock()
 	if err != nil {
 		return Result{}, err
+	}
+	if (when == whileFrozen && f == nil) || (when == whileUnfrozen && f != nil) {
+		return Result{}, nil
 	}
 	st := nextStep(cur, f != nil, e.tick(), e.floor, &e.fixed)
 	if st.kind == StepNone {
@@ -670,7 +684,7 @@ func (e *Engine) flushAll() error {
 		if !waits {
 			return nil
 		}
-		r, err := e.step(false)
+		r, err := e.step(false, anyStep)
 		if err != nil {
 			return err
 		}

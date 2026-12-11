@@ -28,12 +28,14 @@
 //
 // # Calls
 //
-// The engine starts no goroutine. The owner has one goroutine that calls
-// Step or StepIfRoom while they report that they ran a step. A step is the
-// flush of the frozen memtable, the rewrite of a data file, the merge of
-// level 0, a push-down, or the rewrite of a value file, in the order of the
-// steps below. Freeze and Flush call the function Wake of the owner, so that
-// it calls a step. A Write calls Wake only when it froze the active memtable
+// The engine starts no goroutine. The owner calls Step or StepIfRoom while
+// they report that they ran a step. A step is the flush of the frozen
+// memtable, the rewrite of a data file, the merge of level 0, a push-down,
+// or the rewrite of a value file, in the order of the steps below. One step
+// runs at a time. StepIfRoomWhile lets two owners share the steps: one runs
+// them while a frozen memtable waits for its flush, which a Write and a
+// Flush can wait for, and the other runs them while none waits. Freeze and
+// Flush call the function Wake of the owner, so that it calls a step. A Write calls Wake only when it froze the active memtable
 // or asked for a freeze: a Write that does neither changes no step that the
 // order chooses, so it does not wake the owner.
 //
@@ -46,9 +48,9 @@
 // a Write froze because it was full.
 //
 // Plan returns what the owner needs to wait between the steps: the kind of
-// the next step, whether it is urgent (a frozen memtable waits, or the row 2
-// or the row 3 chose it), and the earliest time at which the row 7 holds for
-// a file. StepBytesMax returns the most bytes that a step may write on the
+// the next step, whether a frozen memtable waits, whether the step is urgent
+// (a frozen memtable waits, or the row 2 or the row 3 chose it), and the
+// earliest time at which the row 7 holds for a file. StepBytesMax returns the most bytes that a step may write on the
 // current state: the largest of the bound of the flush of each memtable, of
 // the merge of level 0 with all the data files of the base level, of the
 // push-down of each data file, and of the rewrite of each file. The

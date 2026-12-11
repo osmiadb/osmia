@@ -41,7 +41,10 @@ import (
 // One goroutine runs the background steps of the Columnar Stores of all the
 // shards, one at a time: it plans a step under the lock of the shard, runs
 // it with no lock held, at the pace of background_speed of the KV Pool
-// unless it is urgent, and commits it under the lock of the shard. A change
+// unless it is urgent, and commits it under the lock of the shard. The pace
+// is a time that passes on the readings of Executor.Elapsed of the node,
+// which the goroutine waits for on a timer of the monotonic clock, so a
+// clock that goes back or stops neither lengthens it nor holds it. A change
 // of the parts of a shard wakes it. In each round, it runs the urgent steps
 // of all the shards first, and then one step of each shard. A change of the
 // parts while a step waits for its pace plans the steps of all the shards
@@ -221,7 +224,7 @@ func (n *Node) columnarRound(ctx context.Context) (bool, error) {
 			}
 			ok, err := n.runStep(ctx, sh, st)
 			st.Release()
-			if errors.Is(err, kv.ErrWoken) {
+			if errors.Is(err, errStepWoken) {
 				return true, nil
 			}
 			if err != nil {
@@ -265,20 +268,26 @@ func (n *Node) urgentColumnarStep() bool {
 	return false
 }
 
+// errStepWoken is the error of waitTurn when a shard has an urgent step
+// after a change of the parts while a step waits for its turn.
+var errStepWoken = errors.New("the wait of a columnar step for its turn ended, because a shard has an urgent step")
+
 // runStep runs the step st of sh at the pace of the KV Pool, and commits
 // it. It reports false when ctx ended first. When a shard has an urgent step
 // after a change of the parts while st waits for its pace, it runs nothing,
-// and returns kv.ErrWoken.
+// and returns errStepWoken.
 func (n *Node) runStep(ctx context.Context, sh *shardUnit, st *columnar.Step) (bool, error) {
-	done, err := n.pool.Background(ctx, n.o.Clock, st.Urgent, n.colWake, n.urgentColumnarStep)
-	if errors.Is(err, kv.ErrWoken) {
+	turn, err := n.waitTurn(ctx, st.Urgent)
+	if errors.Is(err, errStepWoken) {
 		return false, err
 	}
 	if err != nil {
 		return false, nil
 	}
 	err = st.Run()
-	done(st.Bytes())
+	if turn != nil {
+		turn.Done(n.o.Executor.Elapsed(), st.Bytes())
+	}
 	if err != nil {
 		return false, fmt.Errorf("run a step of the columnar store of shard %q: %w", sh.id, err)
 	}
@@ -289,6 +298,51 @@ func (n *Node) runStep(ctx context.Context, sh *shardUnit, st *columnar.Step) (b
 		return false, fmt.Errorf("commit a step of the columnar store of shard %q: %w", sh.id, err)
 	}
 	return true, nil
+}
+
+// waitTurn waits for the turn of a step of the Columnar Stores on the KV
+// Pool, and returns it, or nil for an urgent step, which takes no turn. It
+// waits for the rest of a pace on a timer of the monotonic clock, and for a
+// wake of the Pool. A change of the parts while it waits plans the steps of
+// all the shards again: when one is urgent, it leaves its place, and returns
+// errStepWoken; otherwise the step keeps its place. It returns the error of
+// ctx when ctx ends first.
+func (n *Node) waitTurn(ctx context.Context, urgent bool) (*kv.Turn, error) {
+	if urgent {
+		return nil, nil
+	}
+	wake := make(chan struct{}, 1)
+	turn := n.pool.Turn(func() { signal(wake) })
+	for {
+		ok, rest := turn.Claim(n.o.Executor.Elapsed())
+		if ok {
+			return turn, nil
+		}
+		var paced <-chan time.Time
+		var timer clock.Timer
+		if rest > 0 {
+			timer = clock.NewElapsedTimer(rest)
+			paced = timer.C()
+		}
+		var err error
+		select {
+		case <-wake:
+		case <-paced:
+		case <-n.colWake:
+			if n.urgentColumnarStep() {
+				err = errStepWoken
+			}
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if err != nil {
+			turn.Leave()
+			return nil, err
+		}
+	}
 }
 
 // expireColumnarParts starts the loop of the TTL expiry of the leader.

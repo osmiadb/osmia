@@ -60,7 +60,10 @@ func modelOptions(seed uint64, n int) kvtest.Options {
 func openStore(f base.Fixed) kvtest.Factory {
 	c := engine.NewTestClock()
 	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
-		e, err := engine.Open(engine.Options{FS: fsys, Dir: dir, Fixed: f, Group: firstByte, Clock: c, OnBroken: o.OnBroken})
+		e, err := engine.Open(engine.Options{
+			FS: fsys, Dir: dir, Fixed: f, Group: firstByte, Clock: c, OnBroken: o.OnBroken,
+			BeforeFlush: o.BeforeFlush, AfterFlush: o.AfterFlush,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +91,10 @@ var (
 )
 
 // Advance moves the clock of the engine forward by d.
-func (s *store) Advance(d time.Duration) { s.clock.Advance(d) }
+func (s *store) Advance(d time.Duration) error {
+	s.clock.Advance(d)
+	return nil
+}
 
 // check returns err, or else the error of the check of the names of the
 // directory, or of the check of the memory of the pinned memtables.
@@ -164,10 +170,9 @@ func (s *store) Close() error {
 
 // Step runs the steps of the engine until there is none, or until a step
 // made more batches durable, and checks the directory after each. So each
-// Step makes durable the batches of one flush at most, and the runner knows
-// each point at which batches become durable: a memtable with a delete of a
-// range freezes at the end of the flush before it, and its flush is the next
-// step. When there was no step, Step freezes the active memtable, so that
+// Step makes durable the batches of one flush at most: a memtable with a
+// delete of a range freezes at the end of the flush before it, and its flush
+// is the next step. When there was no step, Step freezes the active memtable, so that
 // the next step flushes it: the owner of the model test calls Freeze at the
 // places of the list where it finds no step.
 func (s *store) Step() error {

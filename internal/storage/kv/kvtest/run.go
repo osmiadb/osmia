@@ -29,19 +29,19 @@ type Options struct {
 	// Ops is the number of the operations of the list.
 	Ops int
 	// Exact asks that a Store that opens after a stop holds exactly the
-	// batches that the last Flush, Close, or step of a Stepper made durable.
-	// A stop while one of them runs may also leave the batches that it makes
-	// durable. Without Exact, the Store may also hold any number of the
-	// batches after the last Flush.
+	// batches of the last flush that ended, as AfterFlush of the options
+	// reports it, or of the flush that ran at the stop, from its call of
+	// BeforeFlush. The runner gives these two functions in the options of
+	// each open. Without Exact, the Store may hold any number of the
+	// batches after the last Flush or Close.
 	Exact bool
 }
 
 // Stepper is a Store whose owner runs its work in steps. The runner gives
-// it OpStep, and makes it run its steps before a Flush and a Close, so that
-// each step that makes batches durable is a point of its own. With Exact, a
-// stop after a step may leave the batches that the step made durable.
+// it OpStep, and makes it run its steps before a Flush and a Close until
+// each batch is durable.
 type Stepper interface {
-	// Step runs one step of the work of the Store.
+	// Step runs the work of the Store that waits for it.
 	Step() error
 	// DurableApplied returns the applied record of the last batch that is
 	// durable, or nil when none is.
@@ -52,8 +52,12 @@ type Stepper interface {
 // each OpAdvance.
 type Advancer interface {
 	// Advance moves the clock of the Store forward by d.
-	Advance(d time.Duration)
+	Advance(d time.Duration) error
 }
+
+// stepsMax is the most steps that the runner runs to make each batch durable
+// before a Flush or a Close. A Stepper that needs more makes no progress.
+const stepsMax = 8
 
 // BatchWriter is a Store that takes a batch as the Writes of this package.
 // The runner gives each batch to WriteBatch in place of Write. A Store under
@@ -63,10 +67,6 @@ type BatchWriter interface {
 	// with the applied record.
 	WriteBatch(writes []Write, applied []byte) error
 }
-
-// stepsMax is the most steps that the runner runs to make each batch durable
-// before a Flush or a Close. A Stepper that needs more makes no progress.
-const stepsMax = 8
 
 // ErrMismatch is in the chain of the error of a check when the Store holds
 // or reads what the model does not hold.
@@ -105,12 +105,17 @@ type runner struct {
 	// index, and before the last Close of the Store with the number of the
 	// operations.
 	at func(i int)
-	// starting, when it is not nil, is called before each Flush, each
-	// Close, and each step of the Store. durable, when it is not nil, is
-	// called after each of them returned, with the number of the batches
-	// that are durable.
+	// starting, when it is not nil, is called before each Flush and each
+	// Close of the Store. durable, when it is not nil, is called after each
+	// of them returned, with the number of the batches that are durable.
 	starting func()
 	durable  func(batches int)
+	// flushing and flushed, when they are not nil, are called at the start
+	// and at the end of each flush of the Store, from BeforeFlush and
+	// AfterFlush of its options, with the number of the batches that are
+	// durable after the flush. The goroutine of the flush calls them.
+	flushing func()
+	flushed  func(batches int)
 
 	// s is the Store while it is open, and h holds the batches.
 	s kv.Store
@@ -132,7 +137,7 @@ type openView struct {
 // run gives the operations of ops, and closes the Store at the end.
 func (r *runner) run(ops []Op) (err error) {
 	r.views = map[int]openView{}
-	if r.s, err = r.open(r.fsys, dir, kv.Options{}); err != nil {
+	if r.s, err = r.open(r.fsys, dir, r.options()); err != nil {
 		return fmt.Errorf("open the store: %w", err)
 	}
 	defer func() {
@@ -154,6 +159,26 @@ func (r *runner) run(ops []Op) (err error) {
 		return err
 	}
 	return r.close()
+}
+
+// options returns the options of an open of the Store: BeforeFlush and
+// AfterFlush tell flushing and flushed of each flush. The Store numbers its
+// batches from 1 at each open, after the batches of the run so far.
+func (r *runner) options() kv.Options {
+	base := r.h.Batches()
+	return kv.Options{
+		BeforeFlush: func() error {
+			if r.flushing != nil {
+				r.flushing()
+			}
+			return nil
+		},
+		AfterFlush: func(durable uint64) {
+			if r.flushed != nil {
+				r.flushed(base + int(durable))
+			}
+		},
+	}
 }
 
 // mark calls at, when it is not nil.
@@ -199,31 +224,30 @@ func (r *runner) close() error {
 	return nil
 }
 
-// step runs one step of a Stepper, and returns the number of the batches
-// that are durable after it.
-func (r *runner) step(st Stepper) (int, error) {
-	r.start()
+// step runs the work of a Stepper, and checks that the durable applied
+// record names a batch of the run.
+func (r *runner) step(st Stepper) error {
 	if err := st.Step(); err != nil {
-		return 0, fmt.Errorf("step: %w", err)
+		return fmt.Errorf("step: %w", err)
 	}
 	record, err := st.DurableApplied()
 	if err != nil {
-		return 0, fmt.Errorf("read the durable applied record: %w", err)
+		return fmt.Errorf("read the durable applied record: %w", err)
 	}
 	n, err := batchOf(record)
 	switch {
 	case err != nil:
-		return 0, mismatch("after a step, %v", err)
+		return mismatch("after a step, %v", err)
 	case n > r.h.Batches():
-		return 0, mismatch("after a step, the durable applied record names batch %d, and the run wrote %d batches", n, r.h.Batches())
+		return mismatch("after a step, the durable applied record names batch %d, and the run wrote %d batches", n, r.h.Batches())
 	}
-	r.madeDurable(n)
-	return n, nil
+	return nil
 }
 
 // drain runs the steps of a Stepper until each batch is durable, so that a
-// Flush or a Close that follows has nothing to make durable. It does nothing
-// for a Store that is not a Stepper.
+// Flush or a Close that follows has nothing to make durable, also for a
+// Stepper with no owner of its own that would flush for the Flush. It does
+// nothing for a Store that is not a Stepper.
 func (r *runner) drain() error {
 	st, ok := r.s.(Stepper)
 	if !ok {
@@ -241,7 +265,7 @@ func (r *runner) drain() error {
 		if n == r.h.Batches() {
 			return nil
 		}
-		if _, err := r.step(st); err != nil {
+		if err := r.step(st); err != nil {
 			return err
 		}
 	}
@@ -288,12 +312,13 @@ func (r *runner) do(o Op) error {
 		r.madeDurable(r.h.Batches())
 	case OpStep:
 		if st, ok := r.s.(Stepper); ok {
-			_, err := r.step(st)
-			return err
+			return r.step(st)
 		}
 	case OpAdvance:
 		if a, ok := r.s.(Advancer); ok {
-			a.Advance(o.Advance)
+			if err := a.Advance(o.Advance); err != nil {
+				return fmt.Errorf("advance the clock: %w", err)
+			}
 		}
 	case OpView:
 		if _, ok := r.views[o.View]; ok || o.View < 1 {
@@ -326,7 +351,7 @@ func (r *runner) do(o Op) error {
 		if err := r.close(); err != nil {
 			return err
 		}
-		s, err := r.open(r.fsys, dir, kv.Options{})
+		s, err := r.open(r.fsys, dir, r.options())
 		if err != nil {
 			return fmt.Errorf("open the store again: %w", err)
 		}

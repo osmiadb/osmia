@@ -37,7 +37,11 @@ func New(t testing.TB, c clock.Clock) *background.Executor {
 // RunFor runs ex until quiet, moves v to the next deadline of a task, and
 // runs ex until quiet again, until v moved by d. It returns the number of
 // the steps that ran, by the name of the task. A deadline at the end of d
-// runs. No step waits on real time.
+// runs. A task that waits for a duration has a deadline on v, which RunFor
+// moves v to: in the stepped mode, the duration is that deadline, and no
+// step waits on real time; in the free mode, the step runs when the
+// duration passed on the monotonic clock, as in the server, and RunFor
+// waits for it.
 func RunFor(t testing.TB, ex *background.Executor, v *clock.Virtual, d time.Duration) map[string]int {
 	t.Helper()
 	ran := make(map[string]int)

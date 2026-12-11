@@ -2,17 +2,19 @@ package kv_test
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // standingClock is a clock that shows one time, as the clock of the
@@ -28,55 +30,109 @@ func backAndStopped() standingClock {
 	return standingClock{at: clock.Real{}.Now().Add(-2 * time.Hour)}
 }
 
+// pacedFixed returns the fixed values of the tests of the pace: those of
+// ownerFixed, with a background speed of 1 MiB/s, so that a step of 1 MiB
+// has a pace of a second.
+func pacedFixed() base.Fixed {
+	f := ownerFixed()
+	f.BackgroundSpeed = 1 << 20
+	return f
+}
+
+// newPool returns a Pool with the fixed values f, which the test closes at
+// its end.
+func newPool(t *testing.T, f base.Fixed) *kv.Pool {
+	t.Helper()
+	pool := kv.NewPoolWith(f)
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("Pool.Close: %v", err)
+		}
+	})
+	return pool
+}
+
+// turnTaker is a task on an executor that takes a turn of a Pool after each
+// wake, as a store and the columnar steps of a node do: its step claims the
+// turn, waits for the rest of a pace as a duration, and ends its turn with
+// a step of bytes.
+type turnTaker struct {
+	ex    *background.Executor
+	turn  *kv.Turn
+	task  *background.Task
+	bytes uint64
+	// turns counts the turns that it took. again makes it ask for the next
+	// turn at once after each turn, and taken, when it is not nil, is
+	// called at each turn.
+	turns atomic.Int64
+	again bool
+	taken func()
+}
+
+// newTurnTaker registers a turnTaker with the name on ex, for the Pool,
+// with steps of bytes. The test closes it at its end.
+func newTurnTaker(t *testing.T, ex *background.Executor, pool *kv.Pool, name string, bytes uint64) *turnTaker {
+	t.Helper()
+	tt := &turnTaker{ex: ex, bytes: bytes}
+	tt.task = ex.Register(name, background.Maintenance, tt.step, func(err error) {
+		t.Errorf("the step of %s failed: %v", name, err)
+	})
+	tt.turn = pool.Turn(tt.task.Wake)
+	t.Cleanup(func() {
+		if err := tt.task.Close(); err != nil {
+			t.Errorf("close the task %s: %v", name, err)
+		}
+		tt.turn.Leave()
+	})
+	return tt
+}
+
+func (tt *turnTaker) step(context.Context) (background.Next, error) {
+	ok, rest := tt.turn.Claim(tt.ex.Elapsed())
+	if !ok {
+		return background.Next{After: rest}, nil
+	}
+	tt.turns.Add(1)
+	if tt.taken != nil {
+		tt.taken()
+	}
+	tt.turn.Done(tt.ex.Elapsed(), tt.bytes)
+	return background.Next{More: tt.again}, nil
+}
+
+// owe takes a turn of the Pool at once, and ends it with a step of bytes, on
+// the readings of ex.
+func owe(t *testing.T, pool *kv.Pool, ex *background.Executor, bytes uint64) {
+	t.Helper()
+	turn := pool.Turn(func() {})
+	if ok, rest := turn.Claim(ex.Elapsed()); !ok {
+		t.Fatalf("Claim on an idle Pool = false, %s, want the turn", rest)
+	}
+	turn.Done(ex.Elapsed(), bytes)
+}
+
 // TestAPaceOfThePoolWaitsNoLongerThanItselfWhenTheClockGoesBackAndStops ends
-// a step of the Pool whose pace is one second, on the clock of the operating
-// system, and asks for the turn of the next step on a clock that went back
-// by two hours and stopped. The next step gets its turn one second after
-// the first, and not when the clock that stands reaches the end of the
-// pace. A step that wakes before its turn gets ErrWoken.
+// a step of the Pool whose pace is one second, and asks for the turn of the
+// next step from a task on an executor whose clock went back by two hours
+// and stopped. The next step gets its turn one second after the first, and
+// not when the clock that stands reaches the end of the pace.
 func TestAPaceOfThePoolWaitsNoLongerThanItselfWhenTheClockGoesBackAndStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := ownerFixed()
-		f.BackgroundSpeed = 1 << 20
-		pool := kv.NewPoolWith(f)
-		t.Cleanup(func() {
-			if err := pool.Close(); err != nil {
-				t.Errorf("Pool.Close: %v", err)
-			}
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done(1 << 20)
-
-		wake := make(chan struct{}, 1)
-		wake <- struct{}{}
-		if _, err := pool.Background(ctx, backAndStopped(), false, wake, nil); !errors.Is(err, kv.ErrWoken) {
-			t.Fatalf("Background with a wake during the pace = %v, want ErrWoken", err)
-		}
-
-		var turned atomic.Bool
-		go func() {
-			done, err := pool.Background(ctx, backAndStopped(), false, nil, nil)
-			if err == nil {
-				turned.Store(true)
-				done(0)
-			}
-		}()
+		pool := newPool(t, pacedFixed())
+		ex := sharedExecutorOn(t, backAndStopped())
+		owe(t, pool, ex, 1<<20)
+		next := newTurnTaker(t, ex, pool, "next", 0)
+		next.task.Wake()
 		sleep(t, time.Second-time.Millisecond)
 		synctest.Wait()
-		if turned.Load() {
+		if next.turns.Load() != 0 {
 			t.Fatal("the next step got its turn before the pace of one second passed")
 		}
 		sleep(t, 2*time.Millisecond)
 		synctest.Wait()
-		if !turned.Load() {
+		if next.turns.Load() != 1 {
 			t.Error("one second after a step with a pace of one second, the next step on a clock that went back and stopped has no turn")
 		}
-		cancel()
 	})
 }
 
@@ -87,15 +143,9 @@ func TestAPaceOfThePoolWaitsNoLongerThanItselfWhenTheClockGoesBackAndStops(t *te
 // milliseconds, so the merge runs within a second.
 func TestTheStepsOfAStoreRunAfterTheirPaceWhenTheClockGoesBackAndStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := ownerFixed()
-		f.BackgroundSpeed = 1 << 20
-		pool := kv.NewPoolWith(f)
-		t.Cleanup(func() {
-			if err := pool.Close(); err != nil {
-				t.Errorf("Pool.Close: %v", err)
-			}
-		})
-		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: backAndStopped(), Group: keyspace.Group, Pool: pool}, &f, false)
+		f := pacedFixed()
+		pool := newPool(t, f)
+		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: backAndStopped(), Group: keyspace.Group, Pool: pool}, &f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,152 +166,141 @@ func TestTheStepsOfAStoreRunAfterTheirPaceWhenTheClockGoesBackAndStops(t *testin
 	})
 }
 
-// TestAStepGetsItsTurnAfterTheWatcherOfThePaceLeaves makes two steps wait
-// for a pace of one second. The first watches the timer of the pace, and
-// leaves when it wakes. The second then watches the timer, and gets its turn
-// when the pace ends.
-func TestAStepGetsItsTurnAfterTheWatcherOfThePaceLeaves(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := ownerFixed()
-		f.BackgroundSpeed = 1 << 20
-		pool := kv.NewPoolWith(f)
-		t.Cleanup(func() {
-			if err := pool.Close(); err != nil {
-				t.Errorf("Pool.Close: %v", err)
-			}
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done(1 << 20)
-		wake := make(chan struct{})
-		var woken atomic.Bool
-		go func() {
-			_, err := pool.Background(ctx, clock.Real{}, false, wake, nil)
-			woken.Store(errors.Is(err, kv.ErrWoken))
-		}()
-		synctest.Wait()
-		var turned atomic.Bool
-		go func() {
-			done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-			if err == nil {
-				turned.Store(true)
-				done(0)
-			}
-		}()
-		synctest.Wait()
-		close(wake)
-		synctest.Wait()
-		if !woken.Load() {
-			t.Fatal("the first step did not leave with ErrWoken")
-		}
-		sleep(t, time.Second+time.Millisecond)
-		synctest.Wait()
-		if !turned.Load() {
-			t.Error("after the watcher of the pace left, the other step got no turn when the pace ended")
-		}
-		cancel()
-	})
+// TestTheNextPlaceWaitsForThePaceAfterTheFirstLeaves makes two places wait
+// for a pace of one second. The first waits for the rest of the pace, and
+// the second for a wake. When the first leaves, the second wakes, waits for
+// the rest of the pace, and gets the turn when it ends.
+func TestTheNextPlaceWaitsForThePaceAfterTheFirstLeaves(t *testing.T) {
+	pool := newPool(t, pacedFixed())
+	hold := pool.Turn(func() {})
+	if ok, _ := hold.Claim(0); !ok {
+		t.Fatal("Claim on an idle Pool gave no turn")
+	}
+	hold.Done(0, 1<<20)
+	var woken atomic.Int64
+	first, second := pool.Turn(func() {}), pool.Turn(func() { woken.Add(1) })
+	if ok, rest := first.Claim(0); ok || rest != time.Second {
+		t.Fatalf("the first place got %t, %s, want the rest of the pace of a second", ok, rest)
+	}
+	if ok, rest := second.Claim(0); ok || rest != 0 {
+		t.Fatalf("the second place got %t, %s, want a wait for a wake", ok, rest)
+	}
+	first.Leave()
+	if woken.Load() != 1 {
+		t.Fatalf("the second place woke %d times when the first left, want once", woken.Load())
+	}
+	if ok, rest := second.Claim(400 * time.Millisecond); ok || rest != 600*time.Millisecond {
+		t.Fatalf("the second place got %t, %s at 400 ms, want the rest of the pace, 600 ms", ok, rest)
+	}
+	if ok, _ := second.Claim(time.Second); !ok {
+		t.Fatal("the second place got no turn when the pace ended")
+	}
+	second.Done(time.Second, 0)
 }
 
-// TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk runs four loops
-// of steps that are not urgent on one Pool for a minute. The test holds the
-// turn until each loop asks for its first turn, so the four loops wait in
-// the queue in some order. A loop that ends its step asks for the next turn
-// at once, and waits behind the loops that asked before it, so the loops
-// get their turns one after another, in the same order in each round.
+// TestAPaceThatAStepAddsDuringAnotherStartsAfterIt charges the pace of an
+// urgent step while a pace runs, and ends a step after a pace passed. The
+// pace that the urgent step adds starts when the one that runs ends, and a
+// step after a pace that passed starts its pace from its end.
+func TestAPaceThatAStepAddsDuringAnotherStartsAfterIt(t *testing.T) {
+	pool := newPool(t, pacedFixed())
+	turn := pool.Turn(func() {})
+	if ok, _ := turn.Claim(0); !ok {
+		t.Fatal("Claim on an idle Pool gave no turn")
+	}
+	turn.Done(0, 1<<20)
+	kv.ChargePool(pool, 500*time.Millisecond, 1<<20)
+	if ok, rest := turn.Claim(500 * time.Millisecond); ok || rest != 1500*time.Millisecond {
+		t.Fatalf("Claim at 500 ms = %t, %s, want the rest of two paces of a second, 1.5 s", ok, rest)
+	}
+	if ok, _ := turn.Claim(2 * time.Second); !ok {
+		t.Fatal("Claim at the end of the two paces gave no turn")
+	}
+	turn.Done(5*time.Second, 1<<20)
+	if ok, rest := turn.Claim(5 * time.Second); ok || rest != time.Second {
+		t.Fatalf("Claim after a step at 5 s = %t, %s, want the pace of that step, a second", ok, rest)
+	}
+	turn.Leave()
+}
+
+// TestWithNoBackgroundSpeedEachClaimGetsTheTurn gives a Pool no background
+// speed. Each place gets the turn at once, also while another holds it.
+func TestWithNoBackgroundSpeedEachClaimGetsTheTurn(t *testing.T) {
+	f := pacedFixed()
+	f.BackgroundSpeed = 0
+	pool := newPool(t, f)
+	a, b := pool.Turn(func() {}), pool.Turn(func() {})
+	if ok, _ := a.Claim(0); !ok {
+		t.Fatal("the first place got no turn")
+	}
+	if ok, _ := b.Claim(0); !ok {
+		t.Fatal("the second place got no turn while the first held it, with no background speed")
+	}
+	a.Done(0, 1<<30)
+	b.Done(0, 1<<30)
+}
+
+// TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk runs four tasks
+// that take turns that are not urgent on one Pool for a minute. The test
+// holds the turn until each task asks for its first turn, so the four tasks
+// wait in the queue in some order. A task that ends its step asks for the
+// next turn at once, and waits behind the tasks that asked before it, so the
+// tasks get their turns one after another, in the same order in each round.
 func TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := ownerFixed()
-		f.BackgroundSpeed = 1 << 20
-		pool := kv.NewPoolWith(f)
-		t.Cleanup(func() {
-			if err := pool.Close(); err != nil {
-				t.Errorf("Pool.Close: %v", err)
-			}
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		hold, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-		if err != nil {
-			t.Fatalf("Pool.Background: %v", err)
+		pool := newPool(t, pacedFixed())
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := backgroundtest.New(t, v)
+		hold := pool.Turn(func() {})
+		if ok, _ := hold.Claim(ex.Elapsed()); !ok {
+			t.Fatal("Claim on an idle Pool gave no turn")
 		}
-		const loops = 4
-		// order is the loop of each turn, in the order of the turns. One
-		// step holds the turn at a time, so the loops append to it one at a
+		const tasks = 4
+		// order is the task of each turn, in the order of the turns. One
+		// step holds the turn at a time, so the tasks append to it one at a
 		// time.
 		var order []int
-		ended := make(chan struct{}, loops)
-		for i := range loops {
-			go func() {
-				defer func() { ended <- struct{}{} }()
-				for {
-					done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-					if err != nil {
-						return
-					}
-					order = append(order, i)
-					done(64 << 10)
-				}
-			}()
+		for i := range tasks {
+			tt := newTurnTaker(t, ex, pool, "taker", 64<<10)
+			tt.again = true
+			tt.taken = func() { order = append(order, i) }
+			tt.task.Wake()
 		}
-		synctest.Wait()
-		hold(0)
-		sleep(t, time.Minute)
-		cancel()
-		for range loops {
-			<-ended
+		ex.RunUntilQuiet()
+		hold.Done(ex.Elapsed(), 0)
+		backgroundtest.RunFor(t, ex, v, time.Minute)
+		if len(order) < 2*tasks {
+			t.Fatalf("in a minute, the tasks got %d turns; want %d at least", len(order), 2*tasks)
 		}
-		if len(order) < 2*loops {
-			t.Fatalf("in a minute, the loops got %d turns; want %d at least", len(order), 2*loops)
+		if first := slices.Clone(order[:tasks]); len(slices.Compact(slices.Sorted(slices.Values(first)))) != tasks {
+			t.Errorf("the first %d turns went to the tasks %v; want each task once", tasks, first)
 		}
-		if first := slices.Clone(order[:loops]); len(slices.Compact(slices.Sorted(slices.Values(first)))) != loops {
-			t.Errorf("the first %d turns went to the loops %v; want each loop once", loops, first)
-		}
-		for k := loops; k < len(order); k++ {
-			if order[k] != order[k-loops] {
-				t.Errorf("turn %d went to loop %d, and turn %d to loop %d; want the same loop, as the loops ask in the same order in each round", k-loops, order[k-loops], k, order[k])
+		for k := tasks; k < len(order); k++ {
+			if order[k] != order[k-tasks] {
+				t.Errorf("turn %d went to task %d, and turn %d to task %d; want the same task, as the tasks ask in the same order in each round", k-tasks, order[k-tasks], k, order[k])
 				break
 			}
 		}
 	})
 }
 
-// TestAMergeOfAStoreGetsATurnWhileALoopOfStepsRuns runs a loop of steps that
+// TestAMergeOfAStoreGetsATurnWhileALoopOfStepsRuns runs a task of steps that
 // are not urgent on a Pool, as the columnar steps of a node run, and flushes
 // a store on the Pool twice. The merge of the two runs of level 0 is not
-// urgent, and gets a turn after the step of the loop that runs, before the
-// next step of the loop.
+// urgent, and gets a turn after the step of the task that runs, before the
+// next step of the task.
 func TestAMergeOfAStoreGetsATurnWhileALoopOfStepsRuns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := ownerFixed()
-		f.BackgroundSpeed = 1 << 20
-		pool := kv.NewPoolWith(f)
-		t.Cleanup(func() {
-			if err := pool.Close(); err != nil {
-				t.Errorf("Pool.Close: %v", err)
-			}
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		ended := make(chan struct{})
-		go func() {
-			defer close(ended)
-			for {
-				done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-				if err != nil {
-					return
-				}
-				done(64 << 10)
-			}
-		}()
-		t.Cleanup(func() {
-			cancel()
-			<-ended
-		})
-		synctest.Wait()
-		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group, Pool: pool}, &f, false)
+		f := pacedFixed()
+		pool := newPool(t, f)
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := backgroundtest.New(t, v)
+		loop := newTurnTaker(t, ex, pool, "loop", 64<<10)
+		loop.again = true
+		loop.task.Wake()
+		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Group: keyspace.Group, Pool: pool, Executor: ex}, &f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,168 +313,117 @@ func TestAMergeOfAStoreGetsATurnWhileALoopOfStepsRuns(t *testing.T) {
 		flush(t, s)
 		writeKeys(t, s, 50, 100)
 		flush(t, s)
-		sleep(t, time.Second)
-		synctest.Wait()
+		backgroundtest.RunFor(t, ex, v, time.Second)
 		if st := stats(t, s); st.StepBytes[1] == 0 {
 			t.Errorf("a second after the flushes, the merge of level 0 has not run, and the store has %d runs of level 0", st.Level0Runs)
+		}
+		if loop.turns.Load() < 2 {
+			t.Errorf("in a second, the loop got %d turns, want 2 at least", loop.turns.Load())
 		}
 	})
 }
 
-// TestAStepGetsItsTurnAfterTheFirstWaiterLeavesForAnUrgentStep makes a
-// store A wait first for the turn, with a rewrite that is not urgent, behind
-// a pace of one second. A merge of level 0 of a store C, which a frozen
-// memtable makes urgent, adds a pace after it. A step of the Pool then
-// waits behind A. The clock of A moves two hours with no wake, so that the
-// rewrite of A is urgent by its age alone. When the first pace ends, A
-// starts the pace after it, plans again, and leaves the queue for its
-// urgent step. The step of the Pool then waits for that pace, and gets its
-// turn when it ends.
-func TestAStepGetsItsTurnAfterTheFirstWaiterLeavesForAnUrgentStep(t *testing.T) {
+// TestAPlaceThatLeavesForAnUrgentStepWakesTheNext makes a store A wait
+// first for the turn, with a rewrite that is not urgent, behind a pace of
+// one second. A merge of level 0 of a store C, which a frozen memtable makes
+// urgent, adds a pace after it. A task then waits behind A. The rewrite of A
+// becomes urgent by its age alone, with no wake. When the first pace ends,
+// A plans again, and leaves the queue for its urgent step. The task then
+// waits for the pace of C, and gets its turn when it ends.
+func TestAPlaceThatLeavesForAnUrgentStepWakesTheNext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := ownerFixed()
-		f.BackgroundSpeed = 1 << 20
+		f := pacedFixed()
 		f.RewriteStartAge = 0
-		f.RewriteUrgentAge = time.Hour
-		pool := kv.NewPoolWith(f)
-		t.Cleanup(func() {
-			if err := pool.Close(); err != nil {
-				t.Errorf("Pool.Close: %v", err)
+		f.RewriteUrgentAge = 500 * time.Millisecond
+		pool := newPool(t, f)
+		v := clock.NewVirtual(clock.Real{})
+		start := v.Freeze().Now
+		ex := backgroundtest.New(t, v)
+		open := func(f base.Fixed) *kv.EngineStore {
+			t.Helper()
+			s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: v, Group: keyspace.Group, Pool: pool, Executor: ex}, &f)
+			if err != nil {
+				t.Fatal(err)
 			}
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-		if err != nil {
-			t.Fatal(err)
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			})
+			return s
 		}
-		done(1 << 20)
-
-		ca := kv.NewTestClock(clock.Real{}.Now())
-		a, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: ca, Group: keyspace.Group, Pool: pool}, &f, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := a.Close(); err != nil {
-				t.Errorf("Close A: %v", err)
-			}
-		})
+		owe(t, pool, ex, 1<<20)
+		a := open(f)
 		writeKeys(t, a, 0, 100)
 		flush(t, a)
 		var b kv.Batch
 		b.DeleteRange([]byte("key 00010"), []byte("key 00012"))
 		write(t, a, &b)
-		sleep(t, 50*time.Millisecond)
-		synctest.Wait()
+		// The flushes of A pace its next step for a few microseconds, and
+		// then A waits for the rest of the pace of a second.
+		backgroundtest.RunFor(t, ex, v, 10*time.Millisecond)
+		if st := stats(t, a); st.DeletedDataFiles != 1 || st.StepBytes[3] != 0 {
+			t.Fatalf("before the end of the pace, A has %+v, want one file that waits for its rewrite", st)
+		}
 
 		fc := f
 		fc.Level0RunsMax = 2
 		fc.Level0MergeRuns = 2
-		c, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group, Pool: pool}, &fc, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := c.Close(); err != nil {
-				t.Errorf("Close C: %v", err)
-			}
-		})
+		c := open(fc)
 		writeKeys(t, c, 0, 100)
 		flush(t, c)
-		sleep(t, 20*time.Millisecond)
 		writeKeys(t, c, 50, 100)
 		flush(t, c)
-		sleep(t, 20*time.Millisecond)
-		synctest.Wait()
 		writeKeys(t, c, 200, 10)
 		if err := c.Freeze(); err != nil {
 			t.Fatal(err)
 		}
-		sleep(t, 50*time.Millisecond)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if st := stats(t, c); st.StepBytes[1] == 0 {
 			t.Fatalf("the merge of level 0 of C did not run: %+v", st)
 		}
 
-		var turned atomic.Bool
-		go func() {
-			done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-			if err == nil {
-				turned.Store(true)
-				done(0)
-			}
-		}()
-		synctest.Wait()
-		ca.Advance(2 * time.Hour)
-		sleep(t, 10*time.Second)
-		synctest.Wait()
-		if !turned.Load() {
-			t.Errorf("10 seconds after a pace of one second and the pace after it, the step of the Pool has no turn; A rewrote %d bytes", stats(t, a).StepBytes[3])
+		next := newTurnTaker(t, ex, pool, "next", 0)
+		var turned time.Time
+		next.taken = func() { turned = v.Now() }
+		next.task.Wake()
+		ex.RunUntilQuiet()
+		backgroundtest.RunFor(t, ex, v, 10*time.Second)
+		if next.turns.Load() != 1 || !turned.After(start.Add(time.Second)) {
+			t.Errorf("the task got %d turns, the last %s after the start, want one turn after the pace of a second and the pace of C", next.turns.Load(), turned.Sub(start))
 		}
-		cancel()
-		synctest.Wait()
+		if st := stats(t, a); st.StepBytes[3] == 0 || st.DeletedDataFiles != 0 {
+			t.Errorf("the urgent rewrite of A did not run: %+v", st)
+		}
 	})
 }
 
-// TestAWakeAfterWhichTheStepStaysKeepsItsPlace makes two steps wait for a
-// pace of one second, and wakes the first. Its caller plans no other step,
-// so the first keeps its place, and gets the turn when the pace ends, before
-// the second.
+// TestAWakeAfterWhichTheStepStaysKeepsItsPlace makes two places wait for a
+// pace of one second, and makes the first claim again before the pace ends,
+// as after a wake that plans no other step. The first keeps its place, and
+// gets the turn when the pace ends, before the second.
 func TestAWakeAfterWhichTheStepStaysKeepsItsPlace(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := ownerFixed()
-		f.BackgroundSpeed = 1 << 20
-		pool := kv.NewPoolWith(f)
-		t.Cleanup(func() {
-			if err := pool.Close(); err != nil {
-				t.Errorf("Pool.Close: %v", err)
-			}
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done(1 << 20)
-		wake := make(chan struct{}, 1)
-		var asked atomic.Int64
-		var first, second atomic.Bool
-		go func() {
-			done, err := pool.Background(ctx, clock.Real{}, false, wake, func() bool {
-				asked.Add(1)
-				return false
-			})
-			if err == nil {
-				first.Store(true)
-				done(1 << 20)
-			}
-		}()
-		synctest.Wait()
-		go func() {
-			done, err := pool.Background(ctx, clock.Real{}, false, nil, nil)
-			if err == nil {
-				second.Store(true)
-				done(0)
-			}
-		}()
-		synctest.Wait()
-		wake <- struct{}{}
-		synctest.Wait()
-		if asked.Load() != 1 {
-			t.Fatalf("the wake asked the caller %d times whether to plan again, want 1", asked.Load())
-		}
-		sleep(t, time.Second+time.Millisecond)
-		synctest.Wait()
-		if !first.Load() || second.Load() {
-			t.Errorf("when the pace ended, the first step turned: %v, and the second: %v; want the first alone", first.Load(), second.Load())
-		}
-		sleep(t, time.Second)
-		synctest.Wait()
-		if !second.Load() {
-			t.Error("after the pace of the first step, the second has no turn")
-		}
-		cancel()
-	})
+	pool := newPool(t, pacedFixed())
+	hold := pool.Turn(func() {})
+	if ok, _ := hold.Claim(0); !ok {
+		t.Fatal("Claim on an idle Pool gave no turn")
+	}
+	hold.Done(0, 1<<20)
+	first, second := pool.Turn(func() {}), pool.Turn(func() {})
+	first.Claim(0)
+	second.Claim(0)
+	if ok, rest := first.Claim(500 * time.Millisecond); ok || rest != 500*time.Millisecond {
+		t.Fatalf("the first place claimed again during the pace, and got %t, %s, want the rest of the pace", ok, rest)
+	}
+	if ok, _ := second.Claim(time.Second); ok {
+		t.Fatal("when the pace ended, the second place got the turn before the first")
+	}
+	if ok, _ := first.Claim(time.Second); !ok {
+		t.Fatal("when the pace ended, the first place got no turn")
+	}
+	first.Done(time.Second, 0)
+	if ok, _ := second.Claim(time.Second); !ok {
+		t.Fatal("after the step of the first place, the second got no turn")
+	}
+	second.Done(time.Second, 0)
 }

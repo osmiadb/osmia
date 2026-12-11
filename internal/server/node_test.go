@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // testHalter returns a Halter whose exit function records the codes instead
@@ -35,8 +36,9 @@ func nodeDeps(dir string, h *halt.Halter) Deps {
 // write or corrupted data fails the start, and does not stop the process.
 func TestOpenNodeFailureIsAStartupError(t *testing.T) {
 	h, _, codes := testHalter()
+	ex := backgroundtest.New(t, clock.Real{})
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, nil)
+	first, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -46,7 +48,7 @@ func TestOpenNodeFailureIsAStartupError(t *testing.T) {
 		}
 	})
 	// The WAL of the first node holds the lock of the directory.
-	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, nil)
+	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
 	if _, ok := errors.AsType[*StartupError](err); !ok {
 		t.Errorf("open a locked data directory = %v, want a *StartupError", err)
 	}
@@ -59,8 +61,9 @@ func TestOpenNodeFailureIsAStartupError(t *testing.T) {
 // the node.
 func TestOpenNodeStopsTheProcessOnACorruptedWAL(t *testing.T) {
 	h, buf, codes := testHalter()
+	ex := backgroundtest.New(t, clock.Real{})
 	dir := filepath.Join(t.TempDir(), "data")
-	n, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, nil)
+	n, err := openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -74,7 +77,7 @@ func TestOpenNodeStopsTheProcessOnACorruptedWAL(t *testing.T) {
 	if err := os.WriteFile(segments[0], bytes.Repeat([]byte{0xab}, 64), 0o600); err != nil {
 		t.Fatalf("corrupt the WAL segment: %v", err)
 	}
-	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, nil)
+	_, err = openNode(t.Context(), nodeDeps(dir, h), vfs.OS{}, nil, ex)
 	if e, ok := errors.AsType[*halt.Error](err); !ok || e.Event != "data_corrupted" {
 		t.Errorf("open a corrupted WAL = %v, want the *halt.Error of data_corrupted", err)
 	}

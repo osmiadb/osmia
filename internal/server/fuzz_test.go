@@ -32,6 +32,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/config"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 const fuzzSentinel = "osmia_fuzz_secret_sentinel_921"
@@ -334,7 +335,7 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 		f.Fatalf("make metrics registry: %v", err)
 	}
 	fsys := disk(vfs.NewMem(), d.Halt)
-	n, err := openNode(context.Background(), d, fsys, reg, nil)
+	n, err := openNode(context.Background(), d, fsys, reg, backgroundtest.New(f, d.Clock))
 	if err != nil {
 		f.Fatalf("openNode: %v", err)
 	}

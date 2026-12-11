@@ -279,7 +279,6 @@ EXPLAIN SELECT e.name,
 * 文ごとの件数と行の定義は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * `INSERT` の `DO NOTHING` と `DO UPDATE` は、[upsert](#upsert)にある。
-* `CREATE TOKEN` が返す行は、[DB が発行するトークン](security.ja.md#db-が発行するトークン)にある。
 * 結果の列のうち、`AS` がないものの列名は、列への参照、単純な `.` チェーン `a.b.c`（既定名 `c`）、および複数項目射影 `a.b.(...)`（既定名 `b`）ではその末尾の名前とし（[リンクをたどる](expressions.ja.md#リンクをたどる)）、それ以外の式では空の文字列とする。任意の演算式の字面から名前を作ると、同じ意味の文でも書き方によって名前が変わるためである。
 * `IN BACKGROUND` を付けた文は、件数を持たない。`job_id`（`UUID`）の列を持つ行を 1 つ返す（[登録](jobs.ja.md#登録)）。`IN BACKGROUND` を付けた `UPDATE`、`DELETE`、`INSERT ... SELECT` と DDL が、これに当たる。
 * `UPDATE` では、値が変わらなかった行（すべての `SET` 項目が [`OPTIONAL`](#オプショナルな条件と代入optional) で省略された場合を含む）も数える。`WHERE version = $version` のような条件で対象行が存在・一致したかどうかを、件数で確かめられるようにするためである。

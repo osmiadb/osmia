@@ -1299,10 +1299,10 @@ Append-Only テーブルの時間軸宣言を `TIME KEY` に統一し、`.cpart`
 
 **作るもの**
 
-* `FENCE TENANT <型名> <式> [REPLACE]` と `UNFENCE TENANT <型名> <式> [FORCE]`、`fence_token`、`TENANT_FENCED`（[`FENCE TENANT` と `UNFENCE TENANT`](design/tenants.ja.md#fence-tenant-と-unfence-tenant)、[パラメータと型推論](design/expressions.ja.md#パラメータと型推論)、[競合の条件](design/transactions.ja.md#競合の条件)、[配信と順序](design/consumers.ja.md#配信と順序)）。遮断したテナントへの `Query`・トランザクション・決着の拒否と、配信の停止を含む。
+* `FENCE TENANT <型名> <式> [REPLACE]` と `UNFENCE TENANT <型名> <式> [FORCE]`、呼び出し側生成の正規形式 `fence_token`（`osmia_fence_<43文字>`）、`TENANT_FENCED`、ならびに `osmia auth keygen [--fence]` とリモート共通オプション `--fence-token`（`OSMIA_FENCE_TOKEN`）（[`FENCE TENANT` と `UNFENCE TENANT`](design/tenants.ja.md#fence-tenant-と-unfence-tenant)、[リモート操作コマンド共通](design/cli.ja.md#リモート操作コマンド共通)、[`osmia auth`](design/cli.ja.md#osmia-auth)、[パラメータと型推論](design/expressions.ja.md#パラメータと型推論)、[競合の条件](design/transactions.ja.md#競合の条件)、[配信と順序](design/consumers.ja.md#配信と順序)）。遮断したテナントへの `Query`・トランザクション・決着の拒否と、配信の停止を含む。
 * `system.tenant_fences`（`tenant_type` 列を含む）と `osmia_fenced_tenants`（[`system.tenant_fences`](design/system-views.ja.md#systemtenant_fences)、[監視指標](design/operations.ja.md#監視指標)）。
 * `SET AUTO_INCREMENT` と `system.auto_increments`（[自動採番](design/tables.ja.md#自動採番)、[`system.auto_increments`](design/system-views.ja.md#systemauto_increments)）。
-* 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`FENCE TENANT`、`UNFENCE TENANT`、`SET AUTO_INCREMENT`）、`defs/reasons.txtpb`（`TENANT_FENCED`）、`defs/keys.txtpb`（`tenant_fence`）、`defs/systemviews.txtpb`（`system.tenant_fences`、`system.auto_increments`）、`defs/metrics.txtpb`（`osmia_fenced_tenants`）、`proto/osmia/v1/database_service.proto`（`QueryRequest`・`BeginTx`・`ExecuteTxRequest` の `fence_token`）。
+* 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`FENCE TENANT`、`UNFENCE TENANT`、`SET AUTO_INCREMENT`）、`defs/reasons.txtpb`（`TENANT_FENCED`）、`defs/keys.txtpb`（`tenant_fence`）、`defs/systemviews.txtpb`（`system.tenant_fences`、`system.auto_increments`）、`defs/metrics.txtpb`（`osmia_fenced_tenants`）、`defs/cli.txtpb`（`auth keygen`、`--fence-token`）、`proto/osmia/v1/database_service.proto`（`QueryRequest`・`BeginTx`・`ExecuteTxRequest` の `fence_token`）。
 
 **後に回すもの**
 
@@ -1318,7 +1318,7 @@ Append-Only テーブルの時間軸宣言を `TIME KEY` に統一し、`.cpart`
 * TN-4 の照合を始める。
 * 遮断したテナントへの読み書きと決着が、有効な `fence_token` を持つリクエストと、先頭が `FENCE TENANT ... REPLACE` または `UNFENCE TENANT ... FORCE` のトランザクションを除いて、`TENANT_FENCED` になることを確かめる。そのテナントのイベントは配信されず、同じ ID 文字列を持つ別の `TENANT TYPE` のテナント・ほかのテナント・Global Shard は止まらない。
 * `fence_token` の値が、WAL、KV Store、システムビュー、冪等キーのために記録した応答、エラー、ログに現れないことを確かめる（EL-1）。
-* `FENCE TENANT <型名> <式> REPLACE` と `PURGE TENANT <型名> <式>` を 1 つの一括トランザクションで送ると、遮断を保ったまま `fence_token` が替わり、そのテナントのデータとイベントが消えることを確かめる。並行する `FENCE TENANT ... REPLACE` と `UNFENCE TENANT` は競合する（TX-3）。
+* 新しい正規形式 `fence_token` を添えて `FENCE TENANT <型名> <式> REPLACE` と `PURGE TENANT <型名> <式>` を 1 つの一括トランザクションで送ると、遮断を保ったまま `fence_token` が替わってそのテナントのデータとイベントが消え、同じ冪等キーでの再送でも応答が変わらないことを確かめる（TX-6）。並行する `FENCE TENANT ... REPLACE` と `UNFENCE TENANT` は競合する（TX-3）。
 * `SET AUTO_INCREMENT` が採番の値を減らさず、同じトランザクションの後の `INSERT` に効き、`system.auto_increments` に現れることを確かめる。再起動の後も残る。
 * 検証ハーネスに、複数の `TENANT TYPE` にわたるテナントの遮断と解除、および遮断中の `fence_token` を持つ書き込みを加える。TN-1、TN-2、TN-4、EV-8、およびチェックポイント再生照合が通る。
 * 場面：遮断と、そのテナントの対話型トランザクションの競り合い。遮断の後の、プロセスの強制終了と再起動。
@@ -1426,7 +1426,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 **作るもの**
 
 * 認証が有効になる条件と、TLS（[既定の状態](design/security.ja.md#既定の状態)）。
-* DB が発行するトークンと、最初の管理者（[DB が発行するトークン](design/security.ja.md#db-が発行するトークン)、[最初の管理者](design/security.ja.md#最初の管理者)）。`osmia create-admin-token` を含む。
+* 静的トークン（`CREATE TOKEN` / `ALTER TOKEN` / `DROP TOKEN`、`osmia_tok_<43文字>` と `sha256` 検証子登録、`system.tokens.sha256`）と、最初の管理者（[静的トークン](design/security.ja.md#静的トークン)、[最初の管理者](design/security.ja.md#最初の管理者)）。`--admin-token` の正規形式検査と `osmia create-admin-token`、ならびに `defs/statements.txtpb`（`CREATE TOKEN`・`ALTER TOKEN`）と `defs/systemviews.txtpb`（`system.tokens.sha256`）の更新を含む。
 * ロールと権限（[権限](design/security.ja.md#権限)、[組み込みのロール](design/security.ja.md#組み込みのロール)）。
 * 認証情報とテナント ID（[テナント ID を指定できる認証情報](design/tenants.ja.md#テナント-id-を指定できる認証情報)、[読み書きできる範囲](design/tenants.ja.md#読み書きできる範囲)）。
 * システムビューの閲覧範囲と、`/metrics` の認証（[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)、[エンドポイントと認証](design/operations.ja.md#エンドポイントと認証)）。
@@ -1449,7 +1449,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 権限の変更と失効が、定めた時点で効く（[権限の変更・失効が効くタイミング](design/security.ja.md#権限の変更失効が効くタイミング)）。Consumer の `CONSUME` 取り消しによる `Consume` ストリーム切断、および期限切れ（仮想時計）を含む。
 * 出力の照合の目印に、トークンの値を加える。トークンの値が、システムビューと、冪等キーのために記録した応答にも現れないことを、適合テストで確かめる。
 * `localhost` 以外で待ち受けるときの起動の条件、`--insecure` と `--tls-cert`・`--tls-key`・`--raft-ca` の排他、および TLS 有効時・平文時の両方で 1 つの `--listen` ポートが gRPC（HTTP/2）と HTTP/JSON・`/metrics`・`/healthz`・`/readyz`（HTTP/1.1 と HTTP/2）を受け付けることを確かめる。
-* `osmia ready` が、起動中（`503`）と停止中のサーバーに対して終了コード `1` を返し、準備完了したサーバー（認証有効の構成と TLS 構成を含む）に対して認証なしで終了コード `0` を返すこと、`--token`（`OSMIA_TOKEN`）を指定してもリクエストにトークンの値を送らないこと、および `--tenant`（`OSMIA_TENANT`）と `--tls-ca`・`--insecure` の同時指定を終了コード `3` で断ることを確かめる。
+* `osmia ready` が、起動中（`503`）と停止中のサーバーに対して終了コード `1` を返し、準備完了したサーバー（認証有効の構成と TLS 構成を含む）に対して認証なしで終了コード `0` を返すこと、`--token`（`OSMIA_TOKEN`）を指定してもリクエストにトークンの値を送らないこと、および `--tenant`（`OSMIA_TENANT`）・`--fence-token`（`OSMIA_FENCE_TOKEN`）と `--tls-ca`・`--insecure` の同時指定を終了コード `3` で断ることを確かめる。
 
 ### Milestone 32：外部の JWT
 
@@ -1462,7 +1462,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 * トークン発行元 `CREATE TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`（8 項目：`issuer`・`jwks_url`・`audience`・`roles`・`subject`・`role_claim`・`tenant_type`・`tenant_claim`、`(issuer, audience)` 排他規則、発行元別 JWKS キャッシュ、15 段階 `authfailures` 順序、`DROP ROLE` / 最後の `admin` 検査との統合、`system.token_issuers` 11 列）と、JWT の検証（[外部の認証基盤が発行する JWT](design/security.ja.md#外部の認証基盤が発行する-jwt)）。
 * テナント（種類と ID の組）に縛られた JWT の規則（[テナント ID を指定できる認証情報](design/tenants.ja.md#テナント-id-を指定できる認証情報)、[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)）。
-* 発行元マニフェスト `issuers.toml`（`{ env = "<変数名>" }` による型付き環境変数参照を含む）と `osmia auth sync`（`--dry-run`、および単一 `ExecuteCatalogTx` による追加・更新・削除の原子的収束）（[`osmia auth check` と `osmia auth sync`](design/cli.ja.md#osmia-auth-check-と-osmia-auth-sync)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に `auth sync` を加える。
+* 認証マニフェスト `auth.toml`（`[[token]]` と `[[token_issuer]]`、`{ env = "<変数名>" }` による型付き環境変数参照を含む）と `osmia auth sync`（`--dry-run`、および単一 `ExecuteCatalogTx` による静的トークン（予約名 `admin` を除く）とトークン発行元の追加・更新・削除の原子的収束）（[`osmia auth`](design/cli.ja.md#osmia-auth)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に `auth sync` を加える。
 
 **後に回すもの**
 
@@ -1474,7 +1474,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 時刻の境目を、仮想時計で確かめる。
 * 検証ハーネスに、公開鍵の取得先の障害を加える。
 * 権限の総当たりと、TN-3 の照合に、テナントに縛られた JWT を加える。
-* `osmia auth sync` が、`{ env = "<変数名>" }` の解決（未設定・空文字での終了コード `3` と秘密値非露出を含む）、追加・変更（`jwks_url` 不変時の JWKS キャッシュ維持と `issuer` 変更時の同一トランザクション再作成を含む）・削除・変更なし（No-Op）の収束、`--dry-run`、および最後の `admin` 保護をすべて満たすことを確かめる。
+* `osmia auth sync` が、`{ env = "<変数名>" }` の解決（未設定・空文字での終了コード `3` と秘密値非露出を含む）、静的トークン（予約名 `admin` 保護と `sha256` 重複検査を含む）およびトークン発行元の追加・変更（`jwks_url` 不変時の JWKS キャッシュ維持と `issuer` 変更時の同一トランザクション再作成を含む）・削除・変更なし（No-Op）の単一 `ExecuteCatalogTx` 収束、`--dry-run`、ならびに最後の `admin` 保護をすべて満たすことを確かめる。
 
 ### Milestone 33：実行中のクエリと文の統計
 
@@ -1588,7 +1588,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * マイグレーションのすべて：Meta Shard カタログ内のマイグレーション台帳（[`system.migrations`](design/system-views.ja.md#systemmigrations)、`ExecuteCatalogTxRequest.migration` による Meta Shard DDL / 横断 DML ジョブとの単一コミット記録、終了ジョブ記録の保持期限回収時の最終状態確定保存、および Global Shard データ DML の `'APPLYING'` 予約＋決定論的 `idempotency_key` 回復）、`Queue` と後置スコープ DDL・`START AT` の `diff` / `schema inspect` 対応（`TOKEN` と `TOKEN ISSUER` の宣言・マイグレーション禁止を含む）、ならびにサーバー上の 2 層 `(CatalogOverlay, GlobalShardOverlay)` による即時 DDL〜初期データ DML 連続通しの `osmia migrate up --dry-run` を含む（[マイグレーション](design/migrations.ja.md)、[`defs/systemviews.txtpb`](../defs/systemviews.txtpb)、[`defs/keys.txtpb`](../defs/keys.txtpb)、[`proto/osmia/v1/database_service.proto`](../proto/osmia/v1/database_service.proto)）。
 * メモリだけで動かす、バイナリの中のエンジン（[全体の形](design/migrations.ja.md#全体の形)）。
 * `osmia export` と `osmia import`（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
-* `osmia fmt`、`osmia lint`、および `osmia auth check`（[`osmia fmt`](design/cli.ja.md#osmia-fmt)、[`osmia lint`](design/cli.ja.md#osmia-lint)、[`osmia auth check` と `osmia auth sync`](design/cli.ja.md#osmia-auth-check-と-osmia-auth-sync)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
+* `osmia fmt`、`osmia lint`、および `osmia auth check`（[`osmia fmt`](design/cli.ja.md#osmia-fmt)、[`osmia lint`](design/cli.ja.md#osmia-lint)、[`osmia auth`](design/cli.ja.md#osmia-auth)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
 * 書き出しの形式：`osmia export` の Parquet・JSONL・CSV 形式と、バックアップの送り先から、動いているサーバーに負荷をかけずに Parquet を書き出す、オフラインの書き出し。型の対応は、この Milestone を計画するときに仕様に書く（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)、[バックアップと復元](design/operations.ja.md#バックアップと復元)）。
 
 **後に回すもの**
@@ -1643,7 +1643,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* 公式 SDK（[公式 SDK の契約](design/sdk.ja.md)）。型付き `TenantKey` 指定、`ExecuteCatalogTx` API、Consumer・Queue 共通の配信テナント固定トランザクション `msg.Transaction`（`CommitTx.steps` / 末尾 `TxStep.settle` への対象名明示の自動 `ACK` 添付を含む）、3 値状態（未指定 / `NULL` / 値）の名前付きパラメータマップ、ページング API、構造化 `AppendBatch`・`EmitMutation`（`async` を含む）送信、ジョブ完了待機ヘルパー、列名照合と未知の追加列読み飛ばしによる前方互換な型付き `Consume` 復号、Consumer 自動再接続を含む（`osmia query check` の正規 JSON IR を入力とする型付きコード生成器は [Milestone 40](#milestone-40静的クエリ検証と型付きコード生成) で作る）。高可用性構成での再接続・`min_catalog_version` 伝播は、[Milestone 41](#milestone-41raft-による複製) で確かめる。
+* 公式 SDK（[公式 SDK の契約](design/sdk.ja.md)）。型付き `TenantKey` と単一テナント `fence_token` 指定、静的トークン＋`sha256` および `fence_token` の生成ヘルパー、`ExecuteCatalogTx` API、Consumer・Queue 共通の配信テナント固定トランザクション `msg.Transaction`（`CommitTx.steps` / 末尾 `TxStep.settle` への対象名明示の自動 `ACK` 添付を含む）、3 値状態（未指定 / `NULL` / 値）の名前付きパラメータマップ、ページング API、構造化 `AppendBatch`・`EmitMutation`（`async` を含む）送信、ジョブ完了待機ヘルパー、列名照合と未知の追加列読み飛ばしによる前方互換な型付き `Consume` 復号、Consumer 自動再接続を含む（`osmia query check` の正規 JSON IR を入力とする型付きコード生成器は [Milestone 40](#milestone-40静的クエリ検証と型付きコード生成) で作る）。高可用性構成での再接続・`min_catalog_version` 伝播は、[Milestone 41](#milestone-41raft-による複製) で確かめる。
 * [SDK の契約テスト](#sdk-の契約テスト)。
 * 公式 SDK の `Watch`。
 

@@ -431,7 +431,9 @@ ORDER BY period_start ASC;
 
 ### `system.tokens`
 
-DB が発行したトークンごとに 1 行を返す（[DB が発行するトークン](security.ja.md#db-が発行するトークン)）。トークンの値自体は表示しない。
+登録済みの[静的トークン](security.ja.md#静的トークン)ごとに 1 行を返す。トークンの平文値は保持せず表示しない。
+
+* 列は、`name`（`STRING`）、`role_name`（`STRING`）、`sha256`（`STRING`：トークン平文値の SHA-256 ダイジェストの小文字 16 進数 64 桁）、`created_at`（`TIMESTAMP`）、`expires_at`（`Nullable(TIMESTAMP)`）、`last_used_at`（`Nullable(TIMESTAMP)`）の 6 列とする（`sha256` は実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 
 ### `system.token_issuers`

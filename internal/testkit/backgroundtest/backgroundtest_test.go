@@ -134,3 +134,41 @@ func TestRunForMovesTheClockThroughTheDeadlines(t *testing.T) {
 		})
 	}
 }
+
+// TestRunForMovesTheClockThroughTheDurations runs a task that waits for a
+// duration of ten seconds after each step, as a pace does. RunFor runs it
+// at the same times in both modes: the free mode measures the duration on
+// the monotonic clock, and RunUntilQuiet waits for it once the clock passed
+// its end.
+func TestRunForMovesTheClockThroughTheDurations(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(fmt.Sprintf("free=%t", on), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				withFree(t, on, func() {
+					v := clock.NewVirtual(clock.Real{})
+					start := v.Freeze().Now
+					ex := New(t, v)
+					var at []time.Duration
+					task := ex.Register("paced", background.Maintenance, func(context.Context) (background.Next, error) {
+						at = append(at, v.Now().Sub(start))
+						return background.Next{After: 10 * time.Second}, nil
+					}, func(err error) {
+						t.Errorf("the step failed: %v", err)
+					})
+					task.Wake()
+					ran := RunFor(t, ex, v, 35*time.Second)
+					if ran["paced"] != 4 || len(ran) != 1 {
+						t.Errorf("RunFor(35s) = %v, want 4 steps of paced", ran)
+					}
+					want := []time.Duration{0, 10 * time.Second, 20 * time.Second, 30 * time.Second}
+					if !slices.Equal(at, want) {
+						t.Errorf("the task ran at %v, want %v", at, want)
+					}
+					if err := task.Close(); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		})
+	}
+}

@@ -7,18 +7,26 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
-// Next says when a task has work again. A step returns it.
+// Next says when a task has work again. A step returns it. When More is
+// false, At is zero, and After is not positive, the task has work only when
+// something wakes it. A step sets one field at most: the executor takes
+// More first, then At, then After.
 type Next struct {
 	// More is true when the task has work now: its next step runs without a
 	// wake or a deadline.
 	More bool
-	// At, when More is false and At is not zero, is the time on the clock
-	// of the executor at which the task has work. A time that came already
-	// is now. When More is false and At is zero, the task has work only
-	// when something wakes it.
+	// At, when it is not zero, is the time on the clock of the executor at
+	// which the task has work: work that the time of the data makes due,
+	// such as an expiry. A time that came already is now.
 	At time.Time
+	// After, when it is positive, is the time that passes after the end of
+	// the step before the task has work, such as a pace. The executor
+	// measures it as Elapsed does.
+	After time.Duration
 }
 
 // Step is one step of a task. It does a bounded amount of work, and returns
@@ -37,6 +45,10 @@ const (
 	// waiting: the task has work at its deadline, in the heap of the
 	// deadlines of its class.
 	waiting
+	// elapsing: the task has work once a time passed on the monotonic
+	// clock of the operating system, in the free mode, in the heap of the
+	// durations of its class.
+	elapsing
 	// running: a step of the task runs.
 	running
 	// failed: a step of the task returned an error. No more steps run.
@@ -64,10 +76,12 @@ type Task struct {
 	closing bool
 	// closeErr is the error of a step that ended while Close waited.
 	closeErr error
-	// at is the deadline of the task while it is waiting, and index its
-	// place in the heap of the deadlines, or -1.
-	at    time.Time
-	index int
+	// at is the deadline of the task while it is waiting, or the reading
+	// of clock.Monotonic at which its duration passed while it is
+	// elapsing. clockAt is the deadline on the clock of an elapsing task,
+	// for quiet. index is its place in the heap that holds it, or -1.
+	at, clockAt time.Time
+	index       int
 	// slot is the place of the task in the tasks of the executor.
 	slot int
 }
@@ -118,6 +132,11 @@ func (t *Task) Wake() {
 	case waiting:
 		heap.Remove(&e.waiting[t.class], t.index)
 		e.readyLocked(t)
+		e.disarmLocked()
+	case elapsing:
+		heap.Remove(&e.elapsing[t.class], t.index)
+		e.readyLocked(t)
+		e.disarmLocked()
 	case ready, running, failed, closed:
 	}
 }
@@ -145,6 +164,10 @@ func (t *Task) Close() error {
 		e.ready = slices.DeleteFunc(e.ready, func(r *Task) bool { return r == t })
 	case waiting:
 		heap.Remove(&e.waiting[t.class], t.index)
+		e.disarmLocked()
+	case elapsing:
+		heap.Remove(&e.elapsing[t.class], t.index)
+		e.disarmLocked()
 	case idle, failed, running:
 	}
 	t.state = closed
@@ -156,6 +179,34 @@ func (t *Task) Close() error {
 	err := t.closeErr
 	t.closeErr = nil
 	return err
+}
+
+// waitLocked makes t wait for the work that next says, and reports true, or
+// reports false when t has work now. The caller holds the lock of e.
+func (e *Executor) waitLocked(t *Task, next Next) bool {
+	switch {
+	case !next.At.IsZero():
+		if !next.At.After(e.clock.Now()) {
+			return false
+		}
+		e.holdLocked(t, waiting, &e.waiting[t.class], next.At)
+	case next.After > 0 && e.stepped:
+		e.holdLocked(t, waiting, &e.waiting[t.class], e.clock.Now().Add(next.After))
+	case next.After > 0:
+		t.clockAt = e.clock.Now().Add(next.After)
+		e.holdLocked(t, elapsing, &e.elapsing[t.class], clock.Monotonic().Add(next.After))
+	default:
+		t.state = idle
+	}
+	return true
+}
+
+// holdLocked puts t into the heap h in the state st, until at. The caller
+// holds the lock of e.
+func (e *Executor) holdLocked(t *Task, st taskState, h *deadlines, at time.Time) {
+	t.state, t.at = st, at
+	heap.Push(h, t)
+	e.armLocked()
 }
 
 // readyLocked makes t able to run: in the free mode, its step starts at
@@ -223,14 +274,7 @@ func (e *Executor) endStepLocked(t *Task, next Next, err error) (again, report b
 		t.state = failed
 		e.reporting++
 		return false, true
-	case next.More || t.awake.Load() || (!next.At.IsZero() && !next.At.After(e.clock.Now())):
-	case !next.At.IsZero():
-		t.state, t.at = waiting, next.At
-		heap.Push(&e.waiting[t.class], t)
-		e.armLocked()
-		return false, false
-	default:
-		t.state = idle
+	case !next.More && !t.awake.Load() && e.waitLocked(t, next):
 		return false, false
 	}
 	if e.stepped || e.paused[t.class] {

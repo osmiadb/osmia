@@ -245,6 +245,89 @@ func TestWakeBeforeTheDeadlineRunsTheTaskNow(t *testing.T) {
 	})
 }
 
+// TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode waits for a
+// duration in the stepped mode, which measures it on the clock, as Elapsed
+// does: the task runs when the clock passed the duration after its step.
+func TestAfterRunsTheTaskWhenTheClockPassesItInTheSteppedMode(t *testing.T) {
+	v := frozen()
+	ex := background.New(background.Options{Clock: v, Stepped: true})
+	p := &probe{next: func(run int64) (background.Next, error) {
+		if run == 1 {
+			return background.Next{After: 10 * time.Second}, nil
+		}
+		return background.Next{}, nil
+	}}
+	task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+	task.Wake()
+	wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+	at := v.Now().Add(10 * time.Second)
+	if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
+		t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
+	}
+	before := ex.Elapsed()
+	if _, err := v.Advance(10*time.Second - time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	wantSteps(t, ex.RunUntilQuiet(), map[string]int{})
+	if got := ex.Elapsed() - before; got != 10*time.Second-time.Nanosecond {
+		t.Fatalf("Elapsed moved by %s while the clock moved by 10s less 1ns", got)
+	}
+	if _, err := v.Advance(time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+	closeTask(t, task)
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAStepTakesMoreThenAtThenAfter returns two kinds of time at once from
+// a step. More wins over At, and At over After.
+func TestAStepTakesMoreThenAtThenAfter(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, v *clock.Virtual) {
+		at := v.Now().Add(time.Hour)
+		p := &probe{next: func(run int64) (background.Next, error) {
+			switch run {
+			case 1:
+				return background.Next{More: true, At: at, After: time.Hour}, nil
+			case 2:
+				return background.Next{At: at, After: time.Minute}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 2})
+		if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
+			t.Fatalf("Quiet() = %t, %s, want true and the deadline %s of At", quiet, next, at)
+		}
+		closeTask(t, task)
+	})
+}
+
+// TestWakeBeforeTheEndOfADurationRunsTheTaskNow wakes a task that waits for
+// a duration. Its step runs at once, and its duration no longer counts.
+func TestWakeBeforeTheEndOfADurationRunsTheTaskNow(t *testing.T) {
+	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{After: time.Hour}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		if quiet, next := ex.Quiet(); !quiet || !next.IsZero() {
+			t.Fatalf("Quiet() = %t, %s, want true and no deadline", quiet, next)
+		}
+		closeTask(t, task)
+	})
+}
+
 func TestStepsOfTasksWithOneNameAddUp(t *testing.T) {
 	inBoth(t, func(t *testing.T, ex *background.Executor, _ *clock.Virtual) {
 		a := ex.Register("same", background.Maintenance, (&probe{}).step, noFailure(t))

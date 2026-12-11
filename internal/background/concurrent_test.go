@@ -23,6 +23,14 @@ func closed(c chan struct{}) bool {
 	}
 }
 
+// sleep waits for d of the virtual time of the bubble of t, and then until
+// each goroutine that the time woke is done.
+func sleep(t *testing.T, d time.Duration) {
+	t.Helper()
+	<-clock.NewElapsedTimer(d).C()
+	synctest.Wait()
+}
+
 // blocker is a task whose first step tells that it began, and waits until
 // the test releases it.
 type blocker struct {
@@ -436,4 +444,178 @@ func TestDeadlineHoldsWhenTheClockMovesWhileTheTimerArms(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// settable is a clock that shows the time that the test sets, as the clock
+// of the operating system shows after a test of the test-only build stops
+// it or sets it back. It counts its reads.
+type settable struct {
+	at    atomic.Int64
+	reads atomic.Int64
+}
+
+func (c *settable) set(at time.Time) { c.at.Store(at.UnixNano()) }
+
+func (c *settable) Now() time.Time {
+	c.reads.Add(1)
+	return time.Unix(0, c.at.Load()).UTC()
+}
+
+// TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops waits for a
+// duration of one second in the free mode, and sets the clock back by two
+// hours and stops it while the task waits. The task runs when the second
+// passed on the monotonic clock, not when the clock reaches the end of the
+// duration. While it waits, the executor reads the clock no more, so a clock
+// that stands does not make a timer fire again and again. Elapsed follows
+// the monotonic clock, not the clock.
+func TestAfterRunsOnElapsedTimeWhenTheClockGoesBackAndStops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &settable{}
+		start := clock.Real{}.Now()
+		c.set(start)
+		ex := background.New(background.Options{Clock: c})
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{After: time.Second}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		if p.runs.Load() != 1 {
+			t.Fatalf("the task ran %d steps after its wake, want 1", p.runs.Load())
+		}
+		before := ex.Elapsed()
+		c.set(start.Add(-2 * time.Hour))
+		reads := c.reads.Load()
+		sleep(t, time.Second-time.Millisecond)
+		if p.runs.Load() != 1 {
+			t.Fatal("the task ran before its second passed")
+		}
+		if got := c.reads.Load() - reads; got != 0 {
+			t.Fatalf("the executor read the clock %d times while the task waited for its duration", got)
+		}
+		sleep(t, time.Millisecond)
+		if p.runs.Load() != 2 {
+			t.Fatalf("a second after its step, on a clock that went back and stopped, the task ran %d steps, want 2", p.runs.Load())
+		}
+		if got := ex.Elapsed() - before; got != time.Second {
+			t.Errorf("Elapsed moved by %s in a second of the monotonic clock, on a clock that went back and stopped", got)
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestRunUntilQuietWaitsForADurationThatTheClockPassed moves the clock past
+// the deadline of a task that waits for a duration in the free mode, before
+// the duration passed on the monotonic clock. The executor is not quiet
+// then, and RunUntilQuiet returns after the duration passed and the step
+// ran.
+func TestRunUntilQuietWaitsForADurationThatTheClockPassed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := frozen()
+		ex := background.New(background.Options{Clock: v})
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{After: time.Minute}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		task.Wake()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		at := v.Now().Add(time.Minute)
+		if quiet, next := ex.Quiet(); !quiet || !next.Equal(at) {
+			t.Fatalf("Quiet() = %t, %s, want true and %s", quiet, next, at)
+		}
+		if _, err := v.Advance(time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if quiet, _ := ex.Quiet(); quiet {
+			t.Fatal("Quiet() = true after the clock passed the deadline of the duration")
+		}
+		start := clock.Monotonic()
+		wantSteps(t, ex.RunUntilQuiet(), map[string]int{"probe": 1})
+		if got := clock.Monotonic().Sub(start); got != time.Minute {
+			t.Errorf("RunUntilQuiet returned after %s, want the minute of the duration", got)
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestADurationThatPassedDuringAPauseRunsAtResume pauses the class of a task
+// that waits for a duration in the free mode. The duration passes during
+// the pause, and the task runs at Resume.
+func TestADurationThatPassedDuringAPauseRunsAtResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ex := background.New(background.Options{Clock: frozen()})
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{After: time.Second}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Autonomous, p.step, noFailure(t))
+		task.Wake()
+		synctest.Wait()
+		ex.Pause(background.Autonomous)
+		sleep(t, time.Minute)
+		if p.runs.Load() != 1 {
+			t.Fatalf("the paused task ran %d steps, want 1", p.runs.Load())
+		}
+		ex.Resume(background.Autonomous)
+		synctest.Wait()
+		if p.runs.Load() != 2 {
+			t.Fatalf("after Resume, the task ran %d steps, want 2", p.runs.Load())
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestTheTimerEndsWhenNoTaskWaitsForATime makes a task wait for a deadline
+// an hour away, and for a duration of an hour, in the free mode, and then
+// wakes it, closes it, or pauses its class. The goroutine of the timers ends
+// then, and not when its timer fires: the bubble ends with no goroutine left
+// while the executor is still open.
+func TestTheTimerEndsWhenNoTaskWaitsForATime(t *testing.T) {
+	waits := map[string]func(v *clock.Virtual) background.Next{
+		"deadline": func(v *clock.Virtual) background.Next { return background.Next{At: v.Now().Add(time.Hour)} },
+		"duration": func(*clock.Virtual) background.Next { return background.Next{After: time.Hour} },
+	}
+	ends := map[string]func(ex *background.Executor, task *background.Task){
+		"wake":  func(_ *background.Executor, task *background.Task) { task.Wake() },
+		"close": func(_ *background.Executor, task *background.Task) { closeTask(t, task) },
+		"pause": func(ex *background.Executor, _ *background.Task) { ex.Pause(background.Maintenance) },
+	}
+	for wait, next := range waits {
+		for end, f := range ends {
+			t.Run(wait+" "+end, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					v := frozen()
+					ex := background.New(background.Options{Clock: v})
+					p := &probe{next: func(run int64) (background.Next, error) {
+						if run == 1 {
+							return next(v), nil
+						}
+						return background.Next{}, nil
+					}}
+					task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+					task.Wake()
+					synctest.Wait()
+					f(ex, task)
+					synctest.Wait()
+				})
+			})
+		}
+	}
 }

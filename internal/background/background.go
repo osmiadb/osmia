@@ -18,11 +18,11 @@
 //
 // The owner of a task registers it with Executor.Register. A step does a
 // bounded amount of work, and returns a Next: the task has work again now,
-// at a time on the clock of the executor, or only when something wakes it.
-// A step never waits for time: it returns the time instead. A step can wait
-// for a stage, for a lock of a request, or for the disk. It never waits for
-// another task, because in the stepped mode that task runs only when the
-// test asks for it.
+// at a time on the clock of the executor, once a duration passed, or only
+// when something wakes it. A step never waits for time: it returns the
+// time instead. A step can wait for a stage, for a lock of a request, or
+// for the disk. It never waits for another task, because in the stepped
+// mode that task runs only when the test asks for it.
 //
 // The steps of one task never overlap. The steps of different tasks run at
 // the same time in the free mode.
@@ -41,15 +41,28 @@
 // while it waited, because the cancel can make the step fail. The owner
 // closes its tasks in the order that it needs; the executor knows no order.
 //
-// # Deadlines
+// # Deadlines and durations
 //
-// In the free mode, the executor keeps one timer, from clock.NewTimerAt on
-// its clock, for the earliest deadline of the tasks whose class is not
-// paused.
-// So a clock.Virtual fires it on virtual time. When the timer fires, the
-// executor reads the clock again, and runs each task whose deadline is at
-// that time or before it. In the stepped mode, the executor has no timer: it
-// compares the deadlines with the clock when the test asks for a step.
+// A task waits for one of two kinds of time. Next.At is a time on the clock
+// of the executor, for work that the time of the data makes due, such as an
+// expiry: a clock that goes back delays it, and a clock that stops holds
+// it, as they hold the data. Next.After is a duration that passes after the
+// step, for work that only spaces itself out, such as a pace. The executor
+// measures it as Elapsed does: on its clock in the stepped mode, so that a
+// test moves through it with the clock; and on the monotonic clock of the
+// operating system in the free mode, never on its clock, so that a clock
+// that goes back or stops neither delays it nor holds it.
+//
+// In the free mode, the goroutine of the timer waits on two timers: one
+// from clock.NewTimerAt on the clock, for the earliest deadline of the
+// tasks whose class is not paused, so a clock.Virtual fires it on virtual
+// time; and one from clock.NewElapsedTimer, for the earliest end of their
+// durations. When a timer fires, the executor reads the clock and the
+// monotonic clock again, and runs each task whose time came. In the
+// stepped mode, the executor has no timer: a duration is the deadline at
+// the time of the clock at the end of the step plus the duration, and the
+// executor compares the deadlines with the clock when the test asks for a
+// step.
 //
 // # Classes and pause
 //
@@ -66,6 +79,14 @@
 // break quiet. Executor.Quiet also returns the earliest deadline, so a test
 // can check that nothing happens later. Work of requests is not counted:
 // quiet says whether something moves when no request runs.
+//
+// For quiet, a task that waits for a duration in the free mode has the
+// deadline of the time of the clock at the end of its step plus the
+// duration, as in the stepped mode, and also has work once the duration
+// passed on the monotonic clock. So a test that moves the clock past that
+// deadline, as backgroundtest.RunFor does, waits in RunUntilQuiet until the
+// duration passed and the step ran, and the clock does not have to move
+// again for it.
 //
 // # Modes
 //
@@ -172,8 +193,9 @@ type Executor struct {
 	// only tasks of a paused class.
 	ready []*Task
 	// waiting holds the tasks with a deadline of each class, with the
-	// earliest deadline first.
-	waiting [classCount]deadlines
+	// earliest deadline first, and elapsing the tasks that wait for a
+	// duration in the free mode, with the earliest end first.
+	waiting, elapsing [classCount]deadlines
 	// gen changes when a task wakes or a step starts.
 	gen uint64
 	// steps is the number of the steps that ended since the last return of
@@ -181,10 +203,16 @@ type Executor struct {
 	steps map[string]int
 
 	// timerOn is true while the goroutine of the timer runs, in the free
-	// mode, and armedAt is the deadline for which it waits. rearm wakes it.
-	timerOn bool
-	armedAt time.Time
-	rearm   chan struct{}
+	// mode. armedAt is the deadline for which it waits, and armedEnd the
+	// end of a duration, as clock.Monotonic reads it; each is zero when it
+	// waits for none. rearm wakes it.
+	timerOn           bool
+	armedAt, armedEnd time.Time
+	rearm             chan struct{}
+
+	// started is the time of the clock at New in the stepped mode, and the
+	// reading of clock.Monotonic at New in the free mode.
+	started time.Time
 }
 
 // New returns an executor with the settings of o.
@@ -199,7 +227,25 @@ func New(o Options) *Executor {
 		rearm: make(chan struct{}, 1),
 	}
 	e.cond.L = &e.mu
+	e.started = e.elapsedNow()
 	return e
+}
+
+// Elapsed returns the time that passed since New, as the executor measures
+// Next.After: on its clock in the stepped mode, and on the monotonic clock
+// of the operating system in the free mode, which no clock moves. A step
+// that spaces work out over several steps, such as a pace that began in an
+// earlier step, takes the readings of Elapsed, and returns the rest of the
+// time as After.
+func (e *Executor) Elapsed() time.Duration { return e.elapsedNow().Sub(e.started) }
+
+// elapsedNow returns the time of the clock in the stepped mode, and the
+// reading of clock.Monotonic in the free mode.
+func (e *Executor) elapsedNow() time.Time {
+	if e.stepped {
+		return e.clock.Now()
+	}
+	return clock.Monotonic()
 }
 
 // Pause starts no more steps of the tasks of class c, and returns after the
@@ -209,6 +255,7 @@ func (e *Executor) Pause(c Class) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.paused[c] = true
+	e.disarmLocked()
 	for e.running[c] > 0 {
 		e.cond.Wait()
 	}
@@ -244,7 +291,7 @@ func (e *Executor) Resume(c Class) {
 func (e *Executor) Quiet() (bool, time.Time) {
 	e.mu.Lock()
 	quiet := e.tasksQuietLocked(e.clock.Now())
-	next, _ := e.earliestLocked()
+	next := e.earliestLocked()
 	stages := slices.Clone(e.stages)
 	e.mu.Unlock()
 	for _, s := range stages {
@@ -283,16 +330,21 @@ func (e *Executor) Close() error {
 }
 
 // tasksQuietLocked reports whether no step runs, and no task whose class is
-// not paused can run at now. The caller holds mu.
+// not paused can run at now, or at the reading of clock.Monotonic. The
+// caller holds mu.
 func (e *Executor) tasksQuietLocked(now time.Time) bool {
 	if e.reporting > 0 {
 		return false
 	}
+	mono := clock.Monotonic()
 	for c := range classCount {
 		if e.running[c] > 0 {
 			return false
 		}
-		if !e.paused[c] && e.waiting[c].dueAt(now) {
+		if e.paused[c] {
+			continue
+		}
+		if e.waiting[c].dueAt(now) || e.elapsing[c].dueAt(mono) || e.elapsing[c].clockDueAt(now) {
 			return false
 		}
 	}
@@ -305,44 +357,73 @@ func (e *Executor) tasksQuietLocked(now time.Time) bool {
 }
 
 // earliestLocked returns the earliest deadline of the tasks whose class is
-// not paused, and false when they have none. The caller holds mu.
-func (e *Executor) earliestLocked() (time.Time, bool) {
+// not paused, with the deadline of a task that waits for a duration in the
+// free mode as the package documentation says, or the zero time when they
+// have none. The caller holds mu.
+func (e *Executor) earliestLocked() time.Time {
+	at, ok := earliestOf(&e.waiting, &e.paused)
+	for c := range classCount {
+		if e.paused[c] {
+			continue
+		}
+		for _, t := range e.elapsing[c] {
+			if !ok || t.clockAt.Before(at) {
+				at, ok = t.clockAt, true
+			}
+		}
+	}
+	return at
+}
+
+// earliestOf returns the earliest time of the heaps hs of the classes that
+// are not paused, and false when they hold none.
+func earliestOf(hs *[classCount]deadlines, paused *[classCount]bool) (time.Time, bool) {
 	var at time.Time
 	found := false
 	for c := range classCount {
-		if e.paused[c] || len(e.waiting[c]) == 0 {
+		if paused[c] || len(hs[c]) == 0 {
 			continue
 		}
-		if top := e.waiting[c][0].at; !found || top.Before(at) {
+		if top := hs[c][0].at; !found || top.Before(at) {
 			at, found = top, true
 		}
 	}
 	return at, found
 }
 
-// fireDueLocked makes each task whose class is not paused and whose
-// deadline is at now or before it able to run, in the order of the
-// deadlines. The caller holds mu.
+// fireDueLocked makes each task whose class is not paused, and whose
+// deadline is at now or before it, or whose duration passed, able to run:
+// the deadlines first, each kind in the order of its times. The caller
+// holds mu.
 func (e *Executor) fireDueLocked(now time.Time) {
+	e.fireLocked(&e.waiting, now)
+	e.fireLocked(&e.elapsing, clock.Monotonic())
+}
+
+// fireLocked makes each task of the heaps hs whose class is not paused and
+// whose time is at now or before it able to run, in the order of the
+// times. The caller holds mu.
+func (e *Executor) fireLocked(hs *[classCount]deadlines, now time.Time) {
 	for {
 		first := -1
 		for c := range classCount {
-			if e.paused[c] || !e.waiting[c].dueAt(now) {
+			if e.paused[c] || !hs[c].dueAt(now) {
 				continue
 			}
-			if first < 0 || e.waiting[c][0].at.Before(e.waiting[first][0].at) {
+			if first < 0 || hs[c][0].at.Before(hs[first][0].at) {
 				first = c
 			}
 		}
 		if first < 0 {
 			return
 		}
-		t := heap.Pop(&e.waiting[first]).(*Task)
+		t := heap.Pop(&hs[first]).(*Task)
 		e.readyLocked(t)
 	}
 }
 
-// deadlines is a heap of tasks with the earliest deadline first.
+// deadlines is a heap of tasks with the earliest time first: the deadlines
+// on the clock, or the ends of the durations on the monotonic clock.
 type deadlines []*Task
 
 func (h deadlines) Len() int { return len(h) }
@@ -369,5 +450,16 @@ func (h *deadlines) Pop() any {
 	return t
 }
 
-// dueAt reports whether the earliest deadline of h is at now or before it.
+// dueAt reports whether the earliest time of h is at now or before it.
 func (h deadlines) dueAt(now time.Time) bool { return len(h) > 0 && !h[0].at.After(now) }
+
+// clockDueAt reports whether a task of h that waits for a duration has its
+// deadline on the clock at now or before it.
+func (h deadlines) clockDueAt(now time.Time) bool {
+	for _, t := range h {
+		if !t.clockAt.After(now) {
+			return true
+		}
+	}
+	return false
+}

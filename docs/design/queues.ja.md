@@ -78,7 +78,7 @@ CREATE QUEUE email.welcome_jobs (
   * `ALTER QUEUE` による設定変更と列・`Struct` フィールド・リンク・`CHECK` 制約・名前の即時オンライン変更、`DROP QUEUE [IF EXISTS] <queue> [CASCADE]`、および `TRUNCATE QUEUE <queue>` の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)、および [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge) にある。
 * **発行・決着・DLQ・Schedule：**
   * イベントの発行（同期 `EMIT INTO <queue>`、非同期 `EMIT ASYNC INTO <queue>`、時刻指定 `VISIBLE AT` / `VISIBLE AFTER`、`NAMED`）、未可視予約の取り消し（`CANCEL ON <queue> <receipt>` / `CANCEL FROM <queue> NAMED <式>`）、およびグローバル Queue への [`CREATE SCHEDULE ... ON <queue>`](schedules.ja.md#create-schedule) は Stream と同じ構文・同じ規則で働く。
-  * 配信状態、`receipt`、テナント間ラウンドロビン公平配信、順序キー（`ORDERING KEY`）、決着（`ACK / NAK / DEFER / TERM ON <queue> <receipt>`）、DLQ からの再投入（`REDRIVE FROM dead_letters(<queue>)`）と削除（`DELETE FROM dead_letters(<queue>)`）、および `completed_events(<queue>)` と `_caused_by` は [Consumer](consumers.ja.md) と同じ規則で働く。ただし Queue での `REDRIVE FROM dead_letters(<queue>)` は DLQ から Queue 本体の待機列へイベントを戻すため、`max_size`（超過時は `BUFFER_FULL`）と `max_size_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）の上限検査を行う（`EV-9`）。
+  * 配信状態、`receipt`、テナント間ラウンドロビン公平配信、順序キー（`ORDERING KEY`）、決着（`ACK / NAK / DEFER / TERM ON <queue> <receipt>`）、DLQ への直接投入（`INSERT INTO dead_letters(<queue>)`）・再投入（`REDRIVE FROM dead_letters(<queue>)`）・削除（`DELETE FROM dead_letters(<queue>)`）、および `completed_events(<queue>)` と `_caused_by` は [Consumer](consumers.ja.md) と同じ規則で働く。ただし Queue での `REDRIVE FROM dead_letters(<queue>)` は DLQ から Queue 本体の待機列へイベントを戻すため、`max_size`（超過時は `BUFFER_FULL`）と `max_size_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）の上限検査を行う（`EV-9`）。
 
 ## Queue を読む
 
@@ -113,7 +113,7 @@ RESUME QUEUE email.welcome_jobs;
 
 * Queue の配信を一時的に止める運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は対象 Queue の `PAUSE` 権限である（[権限](security.ja.md#権限)）。
 * `PAUSE QUEUE` は Meta Shard で確定した後、全データシャードへ停止を通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。成功を返した後、`RESUME QUEUE` まで、その Queue はどのシャードからも配信しない（`EV-10`）。
-* 配信中イベントの決着・`EXTEND` 受付、停止中の `ack_wait` 期限経過、`EMIT` の受付、`REDRIVE`・`DELETE FROM dead_letters()`、`Consume` ストリームを維持する振る舞い、およびすでに同状態にあるときの `INVALID_STATE` は、[`PAUSE / RESUME CONSUMER`](consumers.ja.md#一時停止) と同じである。状態は [`system.queues`](system-views.ja.md#systemqueues) で見られる。
+* 配信中イベントの決着・`EXTEND` 受付、停止中の `ack_wait` 期限経過、`EMIT` の受付、`INSERT INTO dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`、`Consume` ストリームを維持する振る舞い、およびすでに同状態にあるときの `INVALID_STATE` は、[`PAUSE / RESUME CONSUMER`](consumers.ja.md#一時停止) と同じである。状態は [`system.queues`](system-views.ja.md#systemqueues) で見られる。
 
 ## Queue から Stream への移行
 

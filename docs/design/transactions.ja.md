@@ -30,15 +30,15 @@
 | `SELECT` | 走査したキーの範囲。キーの順に読める[ページング](api.ja.md#ページング)では、そのページが実際に走査した範囲に限る。その範囲は、走査を始めた境界（初回の端、または渡されたトークンの境界）から、先読みで確かめたエントリ、走査量の上限で打ち切った位置、範囲の終端のうち、実際に達した位置までである |
 | `UPDATE`、`DELETE` | `WHERE` で走査したキーの範囲 |
 | `INSERT`（通常テーブル） | 主キーのキーと、挿入する行の制約の列の値がどれも `NULL` でないユニーク制約の、その値の範囲（[キーの種類](architecture.ja.md#キーの種類)）。そこにキーがまだないことを読んだとみなす |
-| `INSERT` / 構造化 `AppendBatch`（Append-Only テーブル、`DEDUP KEY` なし） | 含めない。一意性制約を持たないため、他の並行追記とは競合しない（書き込みとしては `(tenant_id, time_key)` の点を記録し、同じ範囲を読んだ並行 `SELECT` と交差させる） |
-| `INSERT` / 構造化 `AppendBatch`（Append-Only テーブル、`DEDUP KEY` あり） | 各行の事象日重複排除点 `(table_id, bucket_id, tenant_id, utc_day(time_key), hash128(dedup_cols))`（固定 24 バイト。`ON CONFLICT DO NOTHING` で重複スキップされた行も含める。直後の `TRUNCATE` や同一事象日・同一キーの並行追記と直列化するため）。実際に挿入された行は、書き込みとして従来の `(tenant_id, time_key)` の点と事象日重複排除点の両方を記録する |
+| `INSERT`（Append-Only テーブル、`DEDUP KEY` なし） | 含めない。一意性制約を持たないため、他の並行追記とは競合しない（書き込みとしては `(tenant_id, time_key)` の点を記録し、同じ範囲を読んだ並行 `SELECT` と交差させる） |
+| `INSERT`（Append-Only テーブル、`DEDUP KEY` あり） | 各行の事象日重複排除点 `(table_id, bucket_id, tenant_id, utc_day(time_key), hash128(dedup_cols))`（固定 24 バイト。`ON CONFLICT DO NOTHING` で重複スキップされた行も含める。直後の `TRUNCATE` や同一事象日・同一キーの並行追記と直列化するため）。実際に挿入された行は、書き込みとして従来の `(tenant_id, time_key)` の点と事象日重複排除点の両方を記録する |
 | `PURGE SUBJECT`（Append-Only テーブル） | 含めない。コミットの時点の状態に対して働き、書き込みとしてそのテーブルの対象テナント全体（非テナントテーブルではテーブル全体）の範囲を記録して並行する読み書きトランザクションの `SELECT` と競合させる |
 | `SELECT`（Append-Only テーブル） | 走査した `(tenant_id, time_key の範囲)`（キーの順に読める[ページング](api.ja.md#ページング)では、そのページの走査開始境界から先読み・打ち切り・終端まで実際に走査した `time_key` の範囲）。その範囲への並行追記または `PURGE SUBJECT`・`TRUNCATE`・`PURGE TENANT` があれば競合する |
 | リンクをたどる読み取り（[リンクをたどる](expressions.ja.md#リンクをたどる)） | たどった先の行のキー（既定の非強制 `LINK` で対象行が不在だった主キーの点、および関係横断の `WHERE` / `ORDER BY` で走査した索引または主キーの範囲を含む） |
 | 強制リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)） | 強制リンク（`LINK ... ENFORCED`）に非 `NULL` の値の組を書く文では、値が指す行の主キーのキー。文の中で指す行ごとに 1 回読む。行の削除と、行の主キーを変える `UPDATE` では、そのテーブルを指す強制リンクごとに、その行を指す行の範囲。後から、その範囲に行が足されると、競合する（既定の非強制 `LINK` は書き込み時・削除時の検査を行わない） |
 | `SHARED` テーブルの読み取り（[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)） | Global Shard のトランザクションでは同一シャード内の通常テーブル読み取りと同じ規則に従う。Tenant Shard の書き込みトランザクションが `SHARED` テーブルを読んだ場合（`SELECT`、サブクエリ、および非強制 `LINK` によるパス参照を含む）は、ローカル参照ミラー `RefKV` 上で走査・参照したその `SHARED` テーブルのキーの範囲。固定した `RefKV` スナップショットより後に、Global Shard でその範囲への書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`、バックグラウンド `TTL`）がコミットされていればローカル `RefCommitHistory` により競合とする（`SHARED` テーブルや列の定義変更・削除は[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)に従う） |
 | 自動採番、`SET AUTO_INCREMENT`、ID 生成関数 | 含めない。採番はトランザクションの外で行い、`SET AUTO_INCREMENT` は現在のカウンタより大きい値へ単調に進めるだけとする（欠番を許すため、これで問題ない） |
-| `NAMED` のない `EMIT`、構造化 `DeadLetterMutation` | 含めない |
+| `NAMED` のない `EMIT`、`INSERT INTO dead_letters()` | 含めない |
 | `NAMED` を付けた `EMIT` | その名前。その名前の、まだ見えていないイベントがあるかどうかを読んだとみなす。その名前のイベントが、足される、取り消される、見えるようになることを、書き込みとして数える |
 | `FROM <stream>`、`scheduled_events()`、`dead_letters()` | 読んだイベントの範囲（キーの順に読める[ページング](api.ja.md#ページング)では、そのページの走査開始境界から先読み・打ち切り・終端まで実際に走査した範囲）。その範囲にイベントが足される、消える、見えるようになることを、書き込みとして数える（並行ワーカーの配信・`EXTEND`・決着や完了リング回収で絶えず変化する `FROM <consumer>`・`FROM <queue>`・`completed_events()` は `Query` RPC 専用であり、トランザクション内では実行できないため競合範囲を持たない） |
 | `REDRIVE`、`DELETE FROM dead_letters()` | `WHERE` で読んだ DLQ の範囲 |
@@ -95,24 +95,19 @@
 ## 一括トランザクションの結果
 
 * `steps` が空の一括（`ExecuteTx` で `steps` が 0 件、または `ExecuteCatalogTx` で `statements` が 0 件かつ `migration` も未設定）は、エラー（`INVALID_REQUEST`）とする。空の一括は、クライアントの誤りであることが多いためである。
-* 結果（`ExecuteTxResponse.results`）は、`ExecuteTxRequest.steps` の各ステップと 1 対 1 に対応し、送った順に `TxStepResult` として返す。
-  * SQL ステップ（`TxStep.sql`）：`StepResult`（[文の結果](sql.ja.md#文の結果)）。
-  * 構造化 `AppendBatch`（`TxStep.append`）：実際に追記された行数（`AppendResult.count`）。
-  * 構造化 `EmitMutation`（`TxStep.emit`）：`EmitResult`（`event_id`、`emitted_at`、`caused_by`、ならびに同期発行では `seq`・`visible_at` と時刻指定時の `receipt`、`async = true` の非同期 Outbox 発行では `queued_in_outbox = true` で `seq` と `visible_at` は未設定。`ON_CONFLICT_IGNORE` により出さなかった要素は `ignored = true` を付けて他の項目を空または未設定とする）。
-  * 構造化 `DeadLetterMutation`（`TxStep.dead_letter`）：`DeadLetterResult`（`event_id` と `seq`。SQL の列名は `_event_id` と `_seq`）。
-  * 構造化 `Settlement`（`TxStep.settle`）：空の成功結果 `SettleStepResult`（`assert` の判定件数は `1`）。
+* 結果（`ExecuteTxResponse.results`）は、`ExecuteTxRequest.steps` の各ステップ（`SqlStep`）と 1 対 1 に対応し、送った順に `StepResult`（[文の結果](sql.ja.md#文の結果)）として返す。
 * `ExecuteTxRequest.dry_run = true` または `ExecuteCatalogTxRequest.dry_run = true` を指定した場合は、担当シャードの最新スナップショット（`ExecuteCatalogTx` ではオーバーレイカタログ）の上で権限検査・型検査・制約検査・`assert`・ジョブ枠検査を含む全ステップを実行し、Journal への提案を行わずに書き込みを破棄して結果だけを返す（状態は一切変更されず、イベントも出ず、トークンも永続化されない。`dry_run = true` に空でない `idempotency_key` または `migration` を併用した場合は `INVALID_REQUEST` とする）。
 * 途中で失敗した場合は全体を取り消し、部分的な結果は返さない。エラーだけを返す。
-* 一括の中に `SELECT` を書ける。同じ一括の中で先に実行した SQL ステップや構造化 `AppendBatch` ステップがテーブルに書いた内容もそのまま読める。
+* 一括の中に `SELECT` を書ける。同じ一括の中で先に実行したステップがテーブルに書いた内容もそのまま読める。
 * 応答の大きさには上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。大量の行を読む場合は `Query` を使う。
 * 応答が上限を超える一括は、コミットしない。何も反映しない。エラーを返したトランザクションの効果は現れないためである（[原子性・分離性・永続性](../guarantees.ja.md#原子性分離性永続性)）。
 * 前のステップの結果を、後のステップのパラメータとして使うことはできない。前のステップの結果によって後のステップを実行するかを変える条件分岐も持たない。後のステップで使いたい値は、サブクエリや `last_insert_value` で書く。アプリのコードで判断する必要があれば、対話型トランザクションを使う。
 
 ## 対話型トランザクションの結果
 
-* 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `TxStep`（`sql`、`append`、`emit`、`dead_letter`、`settle`、および任意の `assert`）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
-* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、および `AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および構造化 `TxStep.emit` / `TxStep.dead_letter` の途中応答（`TransactionResponse.step`）では返せない（[`EMIT`](streams.ja.md#emit)。途中の `EmitResult` は `event_id` と、該当時の `receipt`・`ignored`・`queued_in_outbox` だけを返して `seq`・`emitted_at`・`visible_at`・`caused_by` は未設定または空とし、途中の `DeadLetterResult` は `event_id` だけを返して `seq` は未設定とする）。`_event_id`、`_receipt`、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
-* コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（構造化 `Settlement`、`EmitMutation`、`AppendBatch`、SQL 文など任意の `repeated TxStep steps`）を同乗させて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。コミットの応答（`CommitTxResult`）は一括の `ExecuteTxResponse` と完全に同型な `{ repeated TxStepResult results; bool replayed; }` であり（トランザクション全体の全発行イベントを別配列に複製する `CommitTxResult.emits` は持たない）、`CommitTx.steps` に載せた各ステップの結果はコミット確定後に構築されるため、`ExecuteTx` と同じくコミットのときに決まる項目もすべて `CommitTxResult.results` に含めて返る。
+* 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `SqlStep`（任意の `assert` および `page_size` / `page_token` を含む）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
+* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、および `AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO dead_letters() ... RETURNING` では返せない（`INVALID_REQUEST`。[`EMIT`](streams.ja.md#emit)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
+* コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（決着・`EMIT`・DML など任意の `repeated SqlStep steps`）を同乗させて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。コミットの応答（`CommitTxResult`）は一括の `ExecuteTxResponse` と完全に同型な `{ repeated StepResult results; bool replayed; }` であり（`CommitTxResult.emits` は持たない）、`CommitTx.steps` に載せた各ステップの `RETURNING` はコミット確定後に構築されるため、`ExecuteTx` と同じくコミットのときに決まる項目もすべて `CommitTxResult.results` に含めて返せる。
 
 ## 冪等キー（`idempotency_key`）
 

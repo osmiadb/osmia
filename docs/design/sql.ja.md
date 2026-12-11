@@ -39,7 +39,7 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 
 * クエリ：`SELECT`（`Query` RPC 専用の `CROSS TENANT <query>`、`FROM <consumer>`、`FROM <queue>`、`completed_events()` を含む）は、テーブル、`FROM <stream>`、`FROM <consumer>`、`FROM <queue>`、`scheduled_events()`、`dead_letters()`、`completed_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)、[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)、[システムビュー](system-views.ja.md)である。
 * テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む（全テナント横断の `IN BACKGROUND` DML ジョブ登録は `ExecuteCatalogTx`、単一パーティションは `ExecuteTx` / `Transaction` で送る）。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* イベント操作（Stream / Queue / Consumer DML）：`EMIT [ASYNC] INTO <stream|queue>`、対象を明示した `ACK / NAK / DEFER / TERM ON <consumer|queue>`、`CANCEL ON <stream|queue>`、`CANCEL FROM <stream|queue> NAMED`、`REDRIVE FROM dead_letters(<consumer|queue>)`、`DELETE FROM dead_letters(<consumer|queue>)`、`SEEK CONSUMER <consumer>`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`TRIGGER SCHEDULE`、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
+* イベント操作（Stream / Queue / Consumer DML）：`EMIT [ASYNC] INTO <stream|queue>`、対象を明示した `ACK / NAK / DEFER / TERM ON <consumer|queue>`、`CANCEL ON <stream|queue>`、`CANCEL FROM <stream|queue> NAMED`、`INSERT INTO dead_letters(<consumer|queue>)`、`REDRIVE FROM dead_letters(<consumer|queue>)`、`DELETE FROM dead_letters(<consumer|queue>)`、`SEEK CONSUMER <consumer>`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`TRIGGER SCHEDULE`、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
 * DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE / ALTER / DROP STREAM`、`CREATE / ALTER / DROP QUEUE`、`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` は、後置スコープ句 `TENANT KEY` / `SHARED`、`WITH (...)` 設定句、`LINK ... [ENFORCED]`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`START AT`、通常テーブルの `TTL (...)`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Shard 専用の `ExecuteCatalogTx` として実行し、データプレーンの `ExecuteTx` / `Transaction` とは分離する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
 * 運用制御（`PAUSE / RESUME QUEUE` を含む）：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
@@ -95,7 +95,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 * パラメータは `$<名前>` で名前指定する（位置指定の `?` は持たず、`SQL_SYNTAX` とする）。`<名前>` は[名前の規則](limits.ja.md#名前の規則)に従う（違反は `INVALID_VALUE`）。
   * リクエストの `params`（`map<string, Value>`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）におけるキー不在は**未指定（Omitted）**、`null_value` を持つ `Value` は**明示的な `NULL`**、型付きの値を持つ `Value` は**値**を表す。種類（`Value.kind`）が未設定の空の `Value`、文の中に一度も現れないパラメータ名のキー、または必須パラメータ（下記の [`OPTIONAL`](#オプショナルな条件と代入optional) および `DEFAULT` 付きの [`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) の制御対象でないパラメータ）のキー不在は、エラー（`INVALID_REQUEST`）とする。
   * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 標準 SQL や多くの DB は `?` や `$1` の位置指定パラメータを持つ。OsmiaDB は `$<名前>` の名前付きパラメータだけを持つ（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。位置指定は引数の順番の取り違えと型付きコード生成時の引数名欠落を招き、同じ値を文の複数箇所で参照するときも重複渡しが必要になるためである（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
-* `INSERT`、`INSERT ... SELECT`、および `VALUES` を伴う `EMIT` は、テーブル・Stream・Queue の名前の後に、書き込む列の一覧を書く。一覧のない文は、エラー（`SQL_SYNTAX`）とする（全通常列が省略可能な Stream・Queue で `VALUES` ごと省略する `EMIT` を除く。[`EMIT`](streams.ja.md#emit)）。
+* `INSERT`、`INSERT ... SELECT`（`INSERT INTO dead_letters(<consumer|queue>)` を含む）、および `VALUES` を伴う `EMIT` は、対象（テーブル・`dead_letters(...)`・Stream・Queue）の後に、書き込む列の一覧を書く。一覧のない文は、エラー（`SQL_SYNTAX`）とする（全通常列が省略可能な Stream・Queue で `VALUES` ごと省略する `EMIT` を除く。[`EMIT`](streams.ja.md#emit)）。
 * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 多くの DB は、列の一覧のない `INSERT` を受け付け、値をテーブルの列の順に割り当てる。OsmiaDB は受け付けない。
   * 列の順と数に頼る文は、列を足す（[変更できるもの](schema-changes.ja.md#変更できるもの)の `ADD COLUMN`）と、失敗するか、型が合えば値を別の列へ黙って入れる。列の一覧を書いた文では、列を足した後も、値が別の列へずれない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
   * 値を列の順に割り当てる形がないので、生成列を飛ばすような、その形のためだけの規則も要らない。
@@ -277,7 +277,7 @@ EXPLAIN SELECT e.name,
 ## 文の結果
 
 * 各文は、件数を 1 つ返す。行を返す文は、行も返す。
-* トランザクションの SQL ステップでは、件数を `StepResult` の `count` で返し、行を `rows` で返す（構造化ステップの結果は[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)にある）。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#outbox-の一時停止と手動破棄) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* トランザクションの各ステップ（`SqlStep`）では、件数を `StepResult` の `count` で返し、行を `rows` で返す。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#outbox-の一時停止と手動破棄) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * 文ごとの件数と行の定義は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * `INSERT` の `DO NOTHING` と `DO UPDATE` は、[upsert](#upsert)にある。
@@ -287,13 +287,13 @@ EXPLAIN SELECT e.name,
 
 ### `assert`
 
-* `assert` は、トランザクションの各ステップ（`TxStep`）が返す件数に付ける条件である。条件は `count_eq`（ちょうど n）、`count_min`（n 以上）、`count_max`（n 以下）のどれか 1 つとする。
-* `assert` は、そのステップを実行した時点の件数で判定する。SQL ステップでは文の `count`、構造化 `AppendBatch` では実際に追記された行数（`AppendResult.count`）、構造化 `EmitMutation` では発行件数（`ON_CONFLICT_IGNORE` で出さなかったときは `0`、それ以外は `1`）、構造化 `DeadLetterMutation` と構造化 `Settlement` では `1` が判定対象となる。
+* `assert` は、トランザクションの各ステップ（`SqlStep`）が返す件数（`StepResult.count`）に付ける条件である。条件は `count_eq`（ちょうど n）、`count_min`（n 以上）、`count_max`（n 以下）のどれか 1 つとする。
+* `assert` は、そのステップの文を実行した時点の `count` で判定する。
 * 件数が条件を満たさなければ、トランザクション全体をアボートする（`ASSERTION_FAILED`）。
 * 件数を持たない SQL 文（`IN BACKGROUND` を付けたジョブ登録など）のステップに `assert` を付けた場合は、エラー（`INVALID_REQUEST`）とする。
 * この判定は、ステップを実行した後に、その結果で行う。そのため、ステップそのものが失敗した場合は、そのエラーを返す。件数を持つかどうかを実行結果で決めれば、文の種類から決める規則を別に持たなくてよいためである。
 * 条件を持たない `assert` は、エラー（`INVALID_REQUEST`）とする。何も確かめない `assert` は、送り手の誤りであることが多いためである。
-* `assert` は、一括トランザクション（`ExecuteTxRequest.steps`）でも対話型トランザクション（`TransactionRequest.execute`）でも同じ規則で使える。
+* `assert` は、一括トランザクション（`ExecuteTxRequest.steps`）でも対話型トランザクション（`TransactionRequest.execute` および `CommitTx.steps`）でも同じ規則で使える。
 
 ## upsert
 

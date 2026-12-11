@@ -293,7 +293,7 @@ func TestQuietWaitsForTheStages(t *testing.T) {
 
 // chained is a stage of a test that does one unit of work: it waits until
 // it gets the unit, and then until the test lets it do the unit. next, when
-// not nil, gets a unit from it after it did its own.
+// not nil, gets a unit from it before its own unit counts as done.
 type chained struct {
 	got, let, did chan struct{}
 	next          *chained
@@ -306,10 +306,10 @@ func newChained(next *chained) *chained {
 func (c *chained) loop(ctx context.Context) error {
 	<-c.got
 	<-c.let
-	close(c.did)
 	if c.next != nil {
 		close(c.next.got)
 	}
+	close(c.did)
 	<-ctx.Done()
 	return nil
 }

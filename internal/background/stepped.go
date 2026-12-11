@@ -76,9 +76,12 @@ func (e *Executor) takeLocked(now time.Time) *Task {
 // that the free mode ran before the call. The steps of tasks with the same
 // name add up. In the stepped mode, it runs the steps
 // on the goroutine of the caller. In both modes, it waits for the stages to
-// catch up, and for the steps that other goroutines run. A task that always
-// has work keeps it from returning. A step must not call it, because it
-// would wait for that step.
+// catch up, and for the steps that other goroutines run. A stage can give
+// work to a stage that RunUntilQuiet waited for before it, as the writer of
+// a log gives entries to the loop that applies them, so RunUntilQuiet waits
+// again until it finds each stage caught up after the waits. A task that
+// always has work keeps it from returning. A step must not call it, because
+// it would wait for that step.
 func (e *Executor) RunUntilQuiet() map[string]int {
 	for {
 		if e.stepped {
@@ -96,6 +99,9 @@ func (e *Executor) RunUntilQuiet() map[string]int {
 		e.mu.Unlock()
 		for _, s := range stages {
 			s.wait()
+		}
+		if slices.ContainsFunc(stages, func(s *Stage) bool { return !s.caughtUpNow() }) {
+			continue
 		}
 		e.mu.Lock()
 		if e.gen == gen && e.tasksQuietLocked(e.clock.Now()) {

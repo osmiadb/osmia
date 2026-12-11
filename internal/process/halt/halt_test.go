@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/gen/defs/serverexitcodes"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/logging"
@@ -304,5 +305,71 @@ func TestNoLineFollowsTheLineOfTheStop(t *testing.T) {
 				t.Errorf("the log has the lines of %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+// A stop that began before End decides the exit code of the process. The
+// output of the stop is a pipe that the test reads, so the stop holds the
+// Halter in the middle of its line while End comes: the order in which a
+// process that ended with no failure would exit with 0 after the line of a
+// stop. End waits for the stop, calls no exit of its own, and returns the
+// exit code 1 of the stop.
+func TestEndWaitsForAStopThatBeganBeforeIt(t *testing.T) {
+	r, w := io.Pipe()
+	e := &exits{}
+	h := halt.New(logging.New(w, slog.LevelDebug), e.exit)
+	var stopErr error
+	stop := testworkers.Start(1, func(int) error {
+		stopErr = h.Stop(t.Context(), fmt.Errorf("read a block: %w", journal.ErrDataCorrupted))
+		return nil
+	})
+	// The logger writes the line in one write, which blocks until the pipe
+	// is read whole: the first byte says that the stop holds the Halter.
+	first := make([]byte, 1)
+	if _, err := io.ReadFull(r, first); err != nil {
+		t.Fatal(err)
+	}
+	var code serverexitcodes.Item
+	end := testworkers.Start(1, func(int) error {
+		code = h.End()
+		return nil
+	})
+	rest, err := bufio.NewReader(r).ReadBytes('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(stop.Wait(), end.Wait(), r.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if code != serverexitcodes.Code1 {
+		t.Errorf("End during a stop returned the exit code %d, want the exit code 1 of the stop", code.Code())
+	}
+	if got := e.got(); !slices.Equal(got, []int{1}) {
+		t.Errorf("the stop and End called exit with %v, want exit(1) once", got)
+	}
+	if he, ok := errors.AsType[*halt.Error](stopErr); !ok || he.Event != "data_corrupted" {
+		t.Errorf("Stop returned %v, want the *halt.Error of data_corrupted", stopErr)
+	}
+	if b := append(first, rest...); !bytes.Contains(b, []byte(`"event":"data_corrupted"`)) {
+		t.Errorf("the stop wrote %q, want the line of data_corrupted", b)
+	}
+}
+
+// End ends the process with the exit code 0 when no stop began. A Stop
+// after End writes no line, calls no exit, and returns ErrEnded.
+func TestAStopAfterEndWritesNoLine(t *testing.T) {
+	var b bytes.Buffer
+	h, e := newHalter(&b)
+	if code := h.End(); code != serverexitcodes.Code0 {
+		t.Fatalf("End returned the exit code %d, want 0", code.Code())
+	}
+	if err := h.Stop(t.Context(), fmt.Errorf("read a block: %w", journal.ErrDataCorrupted)); !errors.Is(err, halt.ErrEnded) {
+		t.Errorf("Stop after End = %v, want ErrEnded", err)
+	}
+	if got := e.got(); !slices.Equal(got, []int{0}) {
+		t.Errorf("End and a later Stop called exit with %v, want exit(0) once", got)
+	}
+	if b.Len() != 0 {
+		t.Errorf("a Stop after End wrote %q, want no line", b.String())
 	}
 }

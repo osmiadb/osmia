@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -543,21 +544,15 @@ func openShardsParallel(ctx context.Context, shards []Shard) ([]*shardSnap, erro
 
 	snaps := make([]*shardSnap, len(shards))
 	errs := make([]error, len(shards))
-	var wg sync.WaitGroup
-	for i, sh := range shards {
-		wg.Add(1)
-		go func(idx int, s Shard) {
-			defer wg.Done()
-			sn, err := openShardSnapshot(openCtx, s)
-			if err != nil {
-				errs[idx] = err
-				cancel()
-				return
-			}
-			snaps[idx] = sn
-		}(i, sh)
-	}
-	wg.Wait()
+	background.ForkJoin(len(shards), func(i int) {
+		sn, err := openShardSnapshot(openCtx, shards[i])
+		if err != nil {
+			errs[i] = err
+			cancel()
+			return
+		}
+		snaps[i] = sn
+	})
 
 	var firstErr, cancelErr error
 	for _, err := range errs {
@@ -1457,20 +1452,14 @@ func (mv *MultiView) scanMerged(shards []*shardSnap, lower, upper []byte, fn fun
 	defer cancelScan()
 
 	initChunks := make([]scanChunk, len(shards))
-	var wg sync.WaitGroup
-	for i, sn := range shards {
-		wg.Add(1)
-		go func(idx int, s *shardSnap) {
-			defer wg.Done()
-			chunk, err := scanChunkFromSnap(scanCtx, s, lower, upper, true, getScanner)
-			if err != nil {
-				chunk.err = err
-				cancelScan()
-			}
-			initChunks[idx] = chunk
-		}(i, sn)
-	}
-	wg.Wait()
+	background.ForkJoin(len(shards), func(i int) {
+		chunk, err := scanChunkFromSnap(scanCtx, shards[i], lower, upper, true, getScanner)
+		if err != nil {
+			chunk.err = err
+			cancelScan()
+		}
+		initChunks[i] = chunk
+	})
 
 	heap := make([]*shardStream, 0, len(shards))
 	for i, chunk := range initChunks {

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -349,6 +350,54 @@ func TestTheStatsOfTheStoreCountItsFiles(t *testing.T) {
 		}
 		if got := s.StepBytesMax(); got < largestData {
 			t.Fatalf("StepBytesMax = %d, want at least the %d bytes of the largest data file, which its rewrite may write", got, largestData)
+		}
+	})
+}
+
+// The stage of the flushes runs a pass only after a wake. A memtable
+// freezes only in a call that wakes the stage, so a store that opens holds
+// no work for it, and its executor is quiet at once. A pass that no wake
+// asked for would report work while it runs. The function of the test holds
+// each pass, so that such a pass would stay in flight while the test reads
+// Quiet.
+func TestTheStageOfTheFlushesRunsNoPassBeforeAWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := backgroundtest.New(t, v)
+		var passes atomic.Int64
+		hold := make(chan struct{})
+		release := sync.OnceFunc(func() { close(hold) })
+		o := kv.WithFlushPass(kv.Options{Clock: v, Group: keyspace.Group, Executor: ex}, func() {
+			passes.Add(1)
+			<-hold
+		})
+		s, err := kv.Open(vfs.NewMem(), "kv", o)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+		t.Cleanup(release)
+		synctest.Wait()
+		if n := passes.Load(); n != 0 {
+			t.Errorf("the stage of the flushes ran %d passes before a wake, want 0", n)
+		}
+		if quiet, _ := ex.Quiet(); !quiet {
+			t.Fatal("Quiet() = false after the Open of a store with no work")
+		}
+
+		release()
+		writeKeys(t, s, 0, 1)
+		if err := s.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		ex.RunUntilQuiet()
+		if passes.Load() == 0 {
+			t.Fatal("the stage of the flushes ran no pass after the wake of a Flush")
 		}
 	})
 }

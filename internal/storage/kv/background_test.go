@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
-	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // failingFS is a vfs.FS whose Create of a file, and Open of a data file,
@@ -57,24 +56,6 @@ func (b *brokenLog) all() []error {
 	return append([]error(nil), b.errs...)
 }
 
-// openOnExecutor opens the store in the directory "kv" on fsys with the
-// fixed values of ownerFixed, on a Virtual clock that stands, and on an
-// executor of backgroundtest. It closes the store at the end of the test,
-// unless the test closed it, and expects any error of that Close.
-func openOnExecutor(t *testing.T, fsys vfs.FS, onBroken func(error)) (*kv.EngineStore, *background.Executor, *clock.Virtual) {
-	t.Helper()
-	v := clock.NewVirtual(clock.Real{})
-	v.Freeze()
-	ex := backgroundtest.New(t, v)
-	f := ownerFixed()
-	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: v, Group: keyspace.Group, Executor: ex}, &f)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s, ex, v
-}
-
 // TestAFailedFlushOfTheStageReportsTheBreak makes the flush of the stage
 // fail to create a file. The Flush that waits for it returns the error. The
 // stage ends, and the task calls OnBroken with the error: at once in the
@@ -83,7 +64,7 @@ func openOnExecutor(t *testing.T, fsys vfs.FS, onBroken func(error)) (*kv.Engine
 func TestAFailedFlushOfTheStageReportsTheBreak(t *testing.T) {
 	fsys := &failingFS{FS: vfs.NewMem()}
 	var broken brokenLog
-	s, _, _ := openOnExecutor(t, fsys, broken.on)
+	s, _, _ := openOwnedBroken(t, fsys, ownerFixed(), broken.on)
 	writeKeys(t, s, 0, 10)
 	fsys.create.Store(true)
 	err := s.Flush()

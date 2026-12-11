@@ -135,7 +135,7 @@ func TestTheEntryAtLSN1FlushesItsRows(t *testing.T) {
 // checkpoint, with the same digest, and CheckpointLSN names it.
 func TestACheckpointMakesTheRowsDurable(t *testing.T) {
 	fsys := vfs.NewMem()
-	m := openMachine(t, fsys, 0)
+	m, _ := openMachine(t, fsys, 0)
 	applyAll(t, m, entry{t0, nil}, entry{t0, []logentry.Mutation{appendRows(7, "a", 1, 1), appendRows(8, "", 1, 2)}}, entry{t0, []logentry.Mutation{appendRows(7, "b", 1, 3)}})
 	if lsn, err := m.CheckpointLSN(); err != nil || lsn != 0 {
 		t.Errorf("before the checkpoint, CheckpointLSN = %d, %v, want 0", lsn, err)
@@ -150,7 +150,7 @@ func TestACheckpointMakesTheRowsDurable(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	m = openMachine(t, fsys, 0)
+	m, _ = openMachine(t, fsys, 0)
 	if m.AppliedLSN() != 3 {
 		t.Errorf("the Machine starts at LSN %d, want 3", m.AppliedLSN())
 	}

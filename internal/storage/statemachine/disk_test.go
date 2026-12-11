@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // errDisk is the error of the disk in the tests of failures.
@@ -51,7 +52,7 @@ func TestApplyStopsAfterAFailedWrite(t *testing.T) {
 				}
 				return nil
 			})
-			m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}, StreamSegmentSize: smallSegments})
+			m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: smallSegments})
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
@@ -100,7 +101,7 @@ func TestOpenStopsAfterAFailedWriteOfTheTables(t *testing.T) {
 		}
 		return nil
 	})
-	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if !errors.Is(err, errDisk) || !errors.Is(err, diskerr.ErrWriteFailed) {
 		t.Errorf("Open returned %v, want an error with %v and %v", err, errDisk, diskerr.ErrWriteFailed)
 	}
@@ -136,7 +137,7 @@ func TestCheckpointStopsAfterAFailedWrite(t *testing.T) {
 				}
 				return nil
 			})
-			m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+			m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
@@ -159,7 +160,7 @@ func TestCheckpointStopsAfterAFailedWrite(t *testing.T) {
 			if err := m.Close(); !errors.Is(err, errDisk) {
 				t.Errorf("Close after the failed Checkpoint returned %v, want %v", err, errDisk)
 			}
-			again, err := statemachine.Open(disk, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+			again, err := statemachine.Open(disk, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 			if err != nil {
 				t.Fatalf("Open after the failed Checkpoint: %v", err)
 			}
@@ -193,7 +194,7 @@ func TestCheckpointStopsAfterAFailedWrite(t *testing.T) {
 // the state of the whole history.
 func TestOpenStartsBothLayersAtTheLSNOfTheRootAfterEachCrash(t *testing.T) {
 	rec := vfs.NewRecording(vfs.NewMem())
-	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}, StreamSegmentSize: smallSegments})
+	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: smallSegments})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -234,7 +235,7 @@ func TestOpenStartsBothLayersAtTheLSNOfTheRootAfterEachCrash(t *testing.T) {
 // checkpointed, the Machine must start at LSN 2 or after.
 func checkStart(t *testing.T, disk vfs.FS, checkpointed bool, digests []statemachine.Digest, want statemachine.Digest) (err error) {
 	t.Helper()
-	m, err := statemachine.Open(disk, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}, StreamSegmentSize: smallSegments})
+	m, err := statemachine.Open(disk, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: smallSegments})
 	if err != nil {
 		return err
 	}
@@ -301,8 +302,9 @@ func TestViewCloseStreamReclaimFailureCallsOnBroken(t *testing.T) {
 				if tc.name == "retired segment unlink" {
 					segSize = smallSegments
 				}
+				ex := backgroundtest.New(t, clock.Real{})
 				m, err := statemachine.Open(fsys, "state", statemachine.Options{
-					Tables:            kv.Options{Clock: clock.Real{}, OnBroken: onBroken},
+					Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: onBroken},
 					StreamSegmentSize: segSize,
 				})
 				if err != nil {
@@ -315,12 +317,12 @@ func TestViewCloseStreamReclaimFailureCallsOnBroken(t *testing.T) {
 				} else {
 					applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "e0", "e1", "e2", "e3", "e4", "e5")}})
 				}
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 
 				// Pin a View before the delete so Checkpoint 2 cannot reclaim seg 0.
 				v := view(t, m)
 				applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{tc.delete}})
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 
 				// Arm the disk fault, then close the View to trigger Views.reclaim().
 				failing.Store(true)
@@ -348,7 +350,7 @@ func TestOnBrokenUnifiedAcrossAllThreeStores(t *testing.T) {
 		var mu sync.Mutex
 		var broken []error
 		m, err := statemachine.Open(mem, "state", statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}, OnBroken: func(err error) { mu.Lock(); broken = append(broken, err); mu.Unlock() }},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: func(err error) { mu.Lock(); broken = append(broken, err); mu.Unlock() }},
 			StreamSegmentSize: smallSegments,
 		})
 		if err != nil {
@@ -383,7 +385,7 @@ func TestOnBrokenUnifiedAcrossAllThreeStores(t *testing.T) {
 		var mu sync.Mutex
 		var broken []error
 		m, err := statemachine.Open(mem, "state", statemachine.Options{
-			Tables: kv.Options{Clock: clock.Real{}, OnBroken: func(err error) { mu.Lock(); broken = append(broken, err); mu.Unlock() }},
+			Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: func(err error) { mu.Lock(); broken = append(broken, err); mu.Unlock() }},
 		})
 		if err != nil {
 			t.Fatalf("Open: %v", err)
@@ -425,7 +427,7 @@ func TestOnBrokenUnifiedAcrossAllThreeStores(t *testing.T) {
 		var calls atomic.Int32
 		onBroken := func(error) { calls.Add(1) }
 		m, err := statemachine.Open(fsys, "state", statemachine.Options{
-			Tables:   kv.Options{Clock: clock.Real{}, OnBroken: onBroken},
+			Tables:   kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: onBroken},
 			Streams:  stream.Options{OnBroken: onBroken},
 			Columnar: columnar.Options{OnBroken: onBroken},
 		})

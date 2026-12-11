@@ -21,16 +21,19 @@ import (
 // The contract tests check the properties that the package documentation
 // states, on the Store that Open opens.
 
-// openStore opens the Store on the clock of the operating system, which is
-// the virtual time in a bubble of testing/synctest, and with the groups of
-// the keys of the Table / State layer.
-func openStore(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
-	o.Clock, o.Group = clock.Real{}, keyspace.Group
-	s, err := kv.Open(fsys, dir, o)
-	if err != nil {
-		return nil, err
+// openStore returns the function that opens the Store on the clock of the
+// operating system, with the groups of the keys of the Table / State layer,
+// and on one executor of backgroundtest on that clock for the test.
+func openStore(t *testing.T) kvtest.Factory {
+	ex := backgroundtest.New(t, clock.Real{})
+	return func(fsys vfs.FS, dir string, o kv.Options) (kv.Store, error) {
+		o.Clock, o.Group, o.Executor = clock.Real{}, keyspace.Group, ex
+		s, err := kv.Open(fsys, dir, o)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
-	return s, nil
 }
 
 // reclaim is the time after which the space of a deleted range comes back:
@@ -139,7 +142,7 @@ func checkGet(t *testing.T, s kv.Store, key string, want *string) {
 func ptr(s string) *string { return &s }
 
 func TestWriteKeepsTheLastWriteOfEachKey(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	var b1 kv.Batch
 	b1.Set([]byte("a"), []byte("1"))
 	b1.Set([]byte("b"), []byte("1"))
@@ -163,7 +166,7 @@ func TestWriteKeepsTheLastWriteOfEachKey(t *testing.T) {
 }
 
 func TestBatchKeepsItsOwnCopy(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	key, value := []byte("k"), []byte("v")
 	var b kv.Batch
 	b.Set(key, value)
@@ -173,7 +176,7 @@ func TestBatchKeepsItsOwnCopy(t *testing.T) {
 }
 
 func TestScanGivesTheKeysInOrderFromLowerUpToUpper(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	var b kv.Batch
 	for _, k := range []string{"b", "a\x00", "c", "", "a", "\xff", "ab"} {
 		b.Set([]byte(k), []byte("v"+k))
@@ -225,7 +228,7 @@ func TestDeleteRangeRemovesTheKeysFromLowerUpToUpper(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := open(t, openStore, vfs.NewMem())
+			s := open(t, openStore(t), vfs.NewMem())
 			var b kv.Batch
 			for _, k := range all {
 				b.Set([]byte(k), []byte("v"+k))
@@ -248,7 +251,7 @@ func TestDeleteRangeRemovesTheKeysFromLowerUpToUpper(t *testing.T) {
 		})
 	}
 	t.Run("a write after the delete in the same batch", func(t *testing.T) {
-		s := open(t, openStore, vfs.NewMem())
+		s := open(t, openStore(t), vfs.NewMem())
 		var b kv.Batch
 		b.Set([]byte("a"), []byte("1"))
 		b.Set([]byte("b"), []byte("1"))
@@ -264,7 +267,7 @@ func TestDeleteRangeRemovesTheKeysFromLowerUpToUpper(t *testing.T) {
 }
 
 func TestScanStopsAtTheErrorOfItsFunction(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	var b kv.Batch
 	b.Set([]byte("a"), nil)
 	b.Set([]byte("b"), nil)
@@ -281,7 +284,7 @@ func TestScanStopsAtTheErrorOfItsFunction(t *testing.T) {
 }
 
 func TestAppliedRecordIsApartFromTheKeys(t *testing.T) {
-	s := open(t, openStore, vfs.NewMem())
+	s := open(t, openStore(t), vfs.NewMem())
 	if got, err := s.Applied(); err != nil || got != nil {
 		t.Fatalf("Applied of a new Store = %q, %v, want nil, nil", got, err)
 	}
@@ -320,7 +323,7 @@ func TestCloseFlushesTheBatches(t *testing.T) {
 	}
 	for _, d := range disks {
 		t.Run(d.name, func(t *testing.T) {
-			s, err := openStore(d.fsys, d.dir, kv.Options{})
+			s, err := openStore(t)(d.fsys, d.dir, kv.Options{})
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
@@ -333,7 +336,7 @@ func TestCloseFlushesTheBatches(t *testing.T) {
 			if err := s.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
-			s, err = openStore(d.fsys, d.dir, kv.Options{})
+			s, err = openStore(t)(d.fsys, d.dir, kv.Options{})
 			if err != nil {
 				t.Fatalf("Open again: %v", err)
 			}
@@ -354,7 +357,7 @@ func TestCloseFlushesTheBatches(t *testing.T) {
 }
 
 func TestStoreFailsAfterClose(t *testing.T) {
-	s, err := openStore(vfs.NewMem(), "kv", kv.Options{})
+	s, err := openStore(t)(vfs.NewMem(), "kv", kv.Options{})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -380,8 +383,8 @@ func TestStoreFailsAfterClose(t *testing.T) {
 
 func TestOnlyOneStoreOpensADirectory(t *testing.T) {
 	fsys := vfs.NewMem()
-	open(t, openStore, fsys)
-	if s, err := openStore(fsys, "kv", kv.Options{}); err == nil {
+	open(t, openStore(t), fsys)
+	if s, err := openStore(t)(fsys, "kv", kv.Options{}); err == nil {
 		if cerr := s.Close(); cerr != nil {
 			t.Errorf("Close: %v", cerr)
 		}

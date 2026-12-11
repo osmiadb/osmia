@@ -7,6 +7,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -15,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // entry is one entry that a test applies: a leader time and the mutations.
@@ -27,7 +29,7 @@ type entry struct {
 // Machine at the end of the test.
 func newMachine(t *testing.T) *statemachine.Machine {
 	t.Helper()
-	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -93,11 +95,14 @@ func emit(stream logentry.StreamID, position uint64, events ...string) logentry.
 const smallSegments = 80
 
 // openMachine opens a Machine in the directory "state" on fsys, with the
-// segment size size of the Stream layer. It closes the Machine at the end of
-// the test, unless the test closed it.
-func openMachine(t *testing.T, fsys vfs.FS, size int64) *statemachine.Machine {
+// segment size size of the Stream layer, on the clock of the operating
+// system and on an executor of backgroundtest on that clock. It returns the
+// Machine and the executor, and closes the Machine at the end of the test,
+// unless the test closed it.
+func openMachine(t *testing.T, fsys vfs.FS, size int64) (*statemachine.Machine, *background.Executor) {
 	t.Helper()
-	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}, StreamSegmentSize: size})
+	ex := backgroundtest.New(t, clock.Real{})
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}, StreamSegmentSize: size})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -108,7 +113,7 @@ func openMachine(t *testing.T, fsys vfs.FS, size int64) *statemachine.Machine {
 			t.Errorf("Close: %v", err)
 		}
 	})
-	return m
+	return m, ex
 }
 
 func TestApplyKeepsTheLSNAndTheLeaderTime(t *testing.T) {
@@ -211,7 +216,7 @@ func TestDigestCoversAllState(t *testing.T) {
 func TestDigestDoesNotDependOnTheSegments(t *testing.T) {
 	var digests []statemachine.Digest
 	for _, size := range []int64{1, smallSegments, 1 << 10, stream.DefaultSegmentSize} {
-		m := openMachine(t, vfs.NewMem(), size)
+		m, _ := openMachine(t, vfs.NewMem(), size)
 		applyAll(t, m, history...)
 		digests = append(digests, digest(t, m))
 		if err := m.Checkpoint(); err != nil {

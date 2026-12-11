@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // TestAChangeOfTheColumnsSurvivesEachCrash records a Machine that applies
@@ -24,7 +25,7 @@ import (
 // digest of the whole history.
 func TestAChangeOfTheColumnsSurvivesEachCrash(t *testing.T) {
 	rec := vfs.NewRecording(vfs.NewMem())
-	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -59,7 +60,7 @@ func TestAChangeOfTheColumnsSurvivesEachCrash(t *testing.T) {
 // digest of the state at its LSN, and applies the rest of alterHistory.
 func checkAlterStart(t *testing.T, disk vfs.FS, digests []statemachine.Digest, want statemachine.Digest) (err error) {
 	t.Helper()
-	m, err := statemachine.Open(disk, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(disk, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		return err
 	}
@@ -88,7 +89,7 @@ func checkAlterStart(t *testing.T, disk vfs.FS, digests []statemachine.Digest, w
 // columns among them, and has the digest of the history.
 func TestAStartReplaysTheChangesOfTheColumnsOnTheMemParts(t *testing.T) {
 	rec := vfs.NewRecording(vfs.NewMem())
-	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestAStartReplaysTheChangesOfTheColumnsOnTheMemParts(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m = openMachine(t, disk, 0)
+	m, _ = openMachine(t, disk, 0)
 	if m.AppliedLSN() >= m.StateLSN() {
 		t.Fatalf("the Machine starts at LSN %d with its table / state layer at LSN %d, and replays nothing", m.AppliedLSN(), m.StateLSN())
 	}

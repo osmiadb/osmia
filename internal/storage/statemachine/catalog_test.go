@@ -72,7 +72,7 @@ func catalogIn(t *testing.T, v *statemachine.View) map[string]string {
 // starts with the catalog version of the last entry.
 func TestAViewGivesTheCatalogVersionOfItsState(t *testing.T) {
 	fsys := vfs.NewMem()
-	m := openMachine(t, fsys, smallSegments)
+	m, _ := openMachine(t, fsys, smallSegments)
 	if v := m.CatalogVersion(); v != 0 {
 		t.Fatalf("the catalog version of the empty state is %d, want 0", v)
 	}
@@ -114,7 +114,7 @@ func TestAViewGivesTheCatalogVersionOfItsState(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	again := openMachine(t, fsys, smallSegments)
+	again, _ := openMachine(t, fsys, smallSegments)
 	v := view(t, again)
 	defer closeView(t, v)
 	if again.CatalogVersion() != 8 || v.CatalogVersion() != 8 || v.LSN() != 9 {
@@ -199,7 +199,7 @@ func TestARecordOfAnOlderBuildStartsAtTheCatalogVersion0(t *testing.T) {
 	b.Set([]byte(descriptorKey), []byte("old"))
 	b.SetApplied(marshal(t, &internalv1.AppliedRecord{Lsn: 5, LeaderTime: timestamppb.New(t0)}))
 	writeRoot(t, fsys, &b)
-	m := openMachine(t, fsys, smallSegments)
+	m, _ := openMachine(t, fsys, smallSegments)
 	v := view(t, m)
 	defer closeView(t, v)
 	if m.AppliedLSN() != 5 || m.CatalogVersion() != 0 || v.CatalogVersion() != 0 {
@@ -226,7 +226,7 @@ func TestARecordOfAnOlderBuildStartsAtTheCatalogVersion0(t *testing.T) {
 // and restores it across checkpoint recovery and log replay.
 func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 	fsys := vfs.NewMem()
-	m := openMachine(t, fsys, smallSegments)
+	m, _ := openMachine(t, fsys, smallSegments)
 
 	entries := []struct {
 		e    logentry.Entry
@@ -286,7 +286,7 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	reopened := openMachine(t, fsys, smallSegments)
+	reopened, _ := openMachine(t, fsys, smallSegments)
 	v := view(t, reopened)
 	if reopened.AppliedLSN() != 3 || reopened.CatalogVersion() != 75 || v.LSN() != 3 || v.CatalogVersion() != 75 {
 		t.Errorf("after reopen: Machine=(%d, %d) View=(%d, %d), want (3, 75)", reopened.AppliedLSN(), reopened.CatalogVersion(), v.LSN(), v.CatalogVersion())
@@ -314,7 +314,7 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 
 	// Fresh replay of all 4 entries into a new Machine yields identical state
 	// and CatalogVersion.
-	replayed := openMachine(t, vfs.NewMem(), smallSegments)
+	replayed, _ := openMachine(t, vfs.NewMem(), smallSegments)
 	for i, data := range append(encoded, lsn4) {
 		if err := replayed.Apply(logentry.LSN(i+1), data); err != nil {
 			t.Fatalf("replay Apply(%d): %v", i+1, err)
@@ -330,7 +330,7 @@ func TestDataShardEntryCatalogVersionPropagationAndRecovery(t *testing.T) {
 
 func TestViewsCatalogVersionIsPublishedBeforeWaitCloses(t *testing.T) {
 	fsys := vfs.NewMem()
-	m := openMachine(t, fsys, smallSegments)
+	m, _ := openMachine(t, fsys, smallSegments)
 	if got := m.Views().CatalogVersion(); got != 0 {
 		t.Fatalf("initial Views().CatalogVersion() = %d, want 0", got)
 	}
@@ -376,7 +376,7 @@ func TestViewsCatalogVersionIsPublishedBeforeWaitCloses(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	reopened := openMachine(t, fsys, smallSegments)
+	reopened, _ := openMachine(t, fsys, smallSegments)
 	defer func() {
 		if err := reopened.Close(); err != nil {
 			t.Errorf("close reopened: %v", err)
@@ -391,8 +391,8 @@ func TestViewsCatalogVersionIsPublishedBeforeWaitCloses(t *testing.T) {
 // entry carrying CatalogVersion > 0 with empty KV mutations changes both
 // Machine.Digest() and View.Digest().
 func TestCatalogVersionOnlyEntryChangesDigest(t *testing.T) {
-	m1 := openMachine(t, vfs.NewMem(), smallSegments)
-	m2 := openMachine(t, vfs.NewMem(), smallSegments)
+	m1, _ := openMachine(t, vfs.NewMem(), smallSegments)
+	m2, _ := openMachine(t, vfs.NewMem(), smallSegments)
 
 	e1 := mustEncode(t, logentry.Entry{LeaderTime: t0})
 	e2 := mustEncode(t, logentry.Entry{LeaderTime: t0, CatalogVersion: 42})

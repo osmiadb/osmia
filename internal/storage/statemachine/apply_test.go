@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // history is a list of committed entries in LSN order. Later entries replace
@@ -207,7 +208,7 @@ func appliedLSN(t *testing.T, tables kv.Store) logentry.LSN {
 // State layer and its events to the Stream layer, on top of the entries
 // before it.
 func TestApplyWritesEachEntryToBothLayersInLSNOrder(t *testing.T) {
-	m := openMachine(t, vfs.NewMem(), smallSegments)
+	m, _ := openMachine(t, vfs.NewMem(), smallSegments)
 	md := newModel()
 	md.check(t, m, 0)
 	for i, e := range history {
@@ -224,14 +225,14 @@ func TestApplyWritesEachEntryToBothLayersInLSNOrder(t *testing.T) {
 // next entry.
 func TestOpenStartsAgainAtTheCheckpointOfAClosedMachine(t *testing.T) {
 	fsys := vfs.NewMem()
-	first := openMachine(t, fsys, smallSegments)
+	first, _ := openMachine(t, fsys, smallSegments)
 	applyAll(t, first, history[:3]...)
 	want := digest(t, first)
 	if err := first.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
-	second := openMachine(t, fsys, smallSegments)
+	second, _ := openMachine(t, fsys, smallSegments)
 	if second.AppliedLSN() != 3 || !second.LeaderTime().Equal(history[2].at) {
 		t.Errorf("after Open, the state is at LSN %d with the leader time %s, want LSN 3 and %s", second.AppliedLSN(), second.LeaderTime(), history[2].at)
 	}
@@ -252,7 +253,7 @@ func writeRoot(t *testing.T, fsys vfs.FS, b *kv.Batch) {
 	if err := fsys.Mkdir("state"); err != nil {
 		t.Fatalf("Mkdir: %v", err)
 	}
-	tables, err := kv.Open(fsys, "state/kv", kv.Options{Clock: clock.Real{}, Group: keyspace.Group})
+	tables, err := kv.Open(fsys, "state/kv", kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), Group: keyspace.Group})
 	if err != nil {
 		t.Fatalf("kv.Open: %v", err)
 	}
@@ -313,7 +314,7 @@ func TestOpenRefusesARootThatIsNotValid(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			fsys := vfs.NewMem()
 			writeRoot(t, fsys, c.batch(t))
-			m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+			m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 			if err == nil {
 				if cerr := m.Close(); cerr != nil {
 					t.Errorf("Close: %v", cerr)

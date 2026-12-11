@@ -11,11 +11,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
@@ -125,7 +127,7 @@ func checkView(t *testing.T, v *statemachine.View, md *model, lsn logentry.LSN) 
 func TestAViewReadsTheStateAtItsLSNWhileTheMachineAppliesLaterEntries(t *testing.T) {
 	for k := range len(history) + 1 {
 		t.Run(fmt.Sprintf("a view at LSN %d", k), func(t *testing.T) {
-			m := openMachine(t, vfs.NewMem(), smallSegments)
+			m, _ := openMachine(t, vfs.NewMem(), smallSegments)
 			applyAll(t, m, history[:k]...)
 			v := view(t, m)
 			defer closeView(t, v)
@@ -175,7 +177,7 @@ func TestWaitClosesWhenTheMachineAppliesTheEntry(t *testing.T) {
 // and a channel of Wait waits. The channel closes, the Views and the View
 // fail, and the Close of the Machine succeeds.
 func TestViewsFailAfterTheMachineCloses(t *testing.T) {
-	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -219,12 +221,12 @@ func TestViewsFailAfterTheMachineCloses(t *testing.T) {
 // the leader time of the entry at that LSN.
 func TestViewsStartAtTheLSNOfTheRoot(t *testing.T) {
 	fsys := vfs.NewMem()
-	first := openMachine(t, fsys, smallSegments)
+	first, _ := openMachine(t, fsys, smallSegments)
 	applyAll(t, first, history[:4]...)
 	if err := first.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	m := openMachine(t, fsys, smallSegments)
+	m, _ := openMachine(t, fsys, smallSegments)
 	views := m.Views()
 	if !isClosed(views.Wait(4)) {
 		t.Error("after Open at LSN 4, the channel of Wait(4) is open, want it closed")
@@ -440,25 +442,27 @@ const beforeDeletions = 8
 
 // startDeletions applies the first entries of the history, which delete no
 // event, to a Machine with small segments, makes a checkpoint, and returns
-// the disk, the Machine, and the files of the Stream layer then.
-func startDeletions(t *testing.T) (*vfs.Mem, *statemachine.Machine, map[string][]string) {
+// the disk, the Machine, its executor, and the files of the Stream layer
+// then.
+func startDeletions(t *testing.T) (*vfs.Mem, *statemachine.Machine, *background.Executor, map[string][]string) {
 	t.Helper()
 	fsys := vfs.NewMem()
-	m := openMachine(t, fsys, smallSegments)
+	m, ex := openMachine(t, fsys, smallSegments)
 	applyAll(t, m, history[:beforeDeletions]...)
-	checkpointAndWait(t, m)
-	return fsys, m, segmentFiles(t, fsys)
+	checkpointAndWait(t, ex, m)
+	return fsys, m, ex, segmentFiles(t, fsys)
 }
 
-// checkpointAndWait makes a checkpoint, and waits until the goroutine of the
-// Table / State layer, which lets the Stream layer remove its files after
-// the flush, waits.
-func checkpointAndWait(t *testing.T, m *statemachine.Machine) {
+// checkpointAndWait makes a checkpoint, and runs the background work of the
+// Machine on its executor ex until the executor is quiet: the stage of the
+// flushes of the Table / State layer lets the Stream layer remove its files
+// after the flush.
+func checkpointAndWait(t *testing.T, ex *background.Executor, m *statemachine.Machine) {
 	t.Helper()
 	if err := m.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
-	synctest.Wait()
+	ex.RunUntilQuiet()
 }
 
 // checkKept fails the test when a file of all is no longer on fsys.
@@ -496,11 +500,11 @@ func checkRemoved(t *testing.T, fsys vfs.FS) {
 // deletion, also when a View closes, and removes them after the checkpoint.
 func TestTheStreamLayerKeepsWhatTheDurableStateNeeds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys, m, all := startDeletions(t)
+		fsys, m, ex, all := startDeletions(t)
 		applyAll(t, m, history[beforeDeletions:]...)
 		closeView(t, view(t, m))
 		checkKept(t, fsys, all, "before the checkpoint")
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		checkRemoved(t, fsys)
 	})
 }
@@ -512,10 +516,10 @@ func TestTheStreamLayerKeepsWhatTheDurableStateNeeds(t *testing.T) {
 // closes.
 func TestTheStreamLayerKeepsWhatAViewReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		fsys, m, all := startDeletions(t)
+		fsys, m, ex, all := startDeletions(t)
 		v := view(t, m)
 		applyAll(t, m, history[beforeDeletions:]...)
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		checkKept(t, fsys, all, "while a View reads the state before the deletions")
 		checkView(t, v, modelAt(t, beforeDeletions), beforeDeletions)
 		closeView(t, v)
@@ -526,7 +530,7 @@ func TestTheStreamLayerKeepsWhatAViewReads(t *testing.T) {
 		if err := m.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		again := openMachine(t, fsys, smallSegments)
+		again, _ := openMachine(t, fsys, smallSegments)
 		if got, want := digest(t, again), digest(t, build(t, history...)); got != want {
 			t.Errorf("after the Machine opened again, the digest is %s, want %s", got, want)
 		}
@@ -539,7 +543,7 @@ func TestTheStreamLayerKeepsWhatAViewReads(t *testing.T) {
 // of truncated events does. The value of the end of the stream has one run
 // of deleted positions then.
 func TestTheEndOfAStreamStaysShortAfterTheGapsAreDeleted(t *testing.T) {
-	m := openMachine(t, vfs.NewMem(), smallSegments)
+	m, _ := openMachine(t, vfs.NewMem(), smallSegments)
 	const n = 400
 	var events []string
 	for i := range n {
@@ -587,16 +591,16 @@ func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
 		var digests []statemachine.Digest
 		for _, when := range []string{"held", "removed", "restarted"} {
 			fsys := vfs.NewMem()
-			m := openMachine(t, fsys, smallSegments)
+			m, ex := openMachine(t, fsys, smallSegments)
 			applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{emit(1, 0, "x")}}, entry{at: t0, mutations: []logentry.Mutation{dropStream(1)}})
 			switch when {
 			case "removed":
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 			case "restarted":
 				if err := m.Close(); err != nil {
 					t.Fatalf("Close: %v", err)
 				}
-				m = openMachine(t, fsys, smallSegments)
+				m, _ = openMachine(t, fsys, smallSegments)
 			}
 			err := m.Apply(m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "y")}}))
 			errs = append(errs, err)
@@ -625,7 +629,7 @@ func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
 func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		m := openMachine(t, fsys, 120)
+		m, ex := openMachine(t, fsys, 120)
 
 		// Build initial state with KV, multiple Stream segments, and Columnar rows.
 		t1 := t0.Add(time.Second)
@@ -679,7 +683,7 @@ func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.
 			logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "t1"},
 			appendRows(7, "t2", 3, 5),
 		}})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		for {
 			st, err := m.PlanColumnarStep()
 			if err != nil {
@@ -698,7 +702,7 @@ func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.
 			}
 			st.Release()
 		}
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 
 		// Verify v1 still matches want1 before closing v1.
 		if d1, err := v1.Digest(); err != nil || d1 != want1 {

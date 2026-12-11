@@ -35,6 +35,7 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -1090,8 +1091,11 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		mem := vfs.NewMem()
 		csfs := newCrossSectionFS(mem, umDir)
 
+		v := clock.NewVirtual(clock.Real{})
+		v.Freeze()
+		ex := backgroundtest.New(t, v)
 		m, err := statemachine.Open(csfs, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}},
+			Tables:            kv.Options{Clock: v, Executor: ex},
 			StreamSegmentSize: umSegSize,
 		})
 		if err != nil {
@@ -1216,7 +1220,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		}
 
 		checkSplitFlush := func() {
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			ckptLSN, err := m.CheckpointLSN()
 			if err != nil {
 				t.Fatalf("CheckpointLSN: %v", err)
@@ -1259,14 +1263,14 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: 5}}},
 			},
 		})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		// Delete 2 more (pos 5..7, leaves 1 < 50% of 3) -> gen 2.
 		applyEntry(logentry.Entry{
 			Mutations: []logentry.Mutation{
 				logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 5, End: 7}}},
 			},
 		})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		if segs, err := mem.List(filepath.Join(umDir, "streams", fmt.Sprintf("%020d", 1))); err == nil {
 			if slices.Contains(segs, "00000000000000000000-00000002.seg") {
 				cov.sawMultiGenSeg = true
@@ -1280,7 +1284,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				logentry.StreamDelete{Stream: 2, Drop: true},
 			},
 		})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		// Verify anchor view still reads stream 2 events despite Drop + Checkpoint.
 		if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams, allTables); err != nil {
 			t.Fatalf("anchor view after stream 2 drop: %v", err)
@@ -1295,7 +1299,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			largePuts = append(largePuts, logentry.TablePut{Key: kvRowKey(2, fmt.Sprintf("lv-%02d", i)), Value: val})
 		}
 		applyEntry(logentry.Entry{Mutations: largePuts})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		if kvFiles, err := mem.List(filepath.Join(umDir, "kv")); err == nil {
 			for _, fn := range kvFiles {
 				if strings.HasSuffix(fn, ".value") {
@@ -1309,9 +1313,8 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			largeDels = append(largeDels, logentry.TableDelete{Key: kvRowKey(2, fmt.Sprintf("lv-%02d", i))})
 		}
 		applyEntry(logentry.Entry{Mutations: largeDels})
-		checkpointAndWait(t, m)
-		<-clock.NewTimer(clock.Real{}, time.Second).C()
-		synctest.Wait()
+		checkpointAndWait(t, ex, m)
+		backgroundtest.RunFor(t, ex, v, time.Second)
 		if tables, _ := m.Layers(); tables != nil {
 			if st, err := tables.Stats(); err == nil && st.StepBytes[4] > 0 {
 				cov.sawValueRewrite = true
@@ -1325,7 +1328,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				schemas[10].buildAppend(r, "mixB", day1, 2, ""),
 			},
 		})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		// Solo tenant "solo" on day0 -> immediate part drop; mixed tenant "mixA" on day1 -> tombstone.
 		applyEntry(logentry.Entry{
 			Mutations: []logentry.Mutation{
@@ -1359,7 +1362,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				t.Fatalf("CommitColumnarStep(ok): %v", err)
 			}
 			st.Release()
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			if afterStats := m.Columnar().Stats(); afterStats.DeletedDataParts < beforeStats.DeletedDataParts {
 				cov.sawStepCommitOK = true
 			}
@@ -1394,7 +1397,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		cov.sawAlterEmptyDefault = true
 		applyEntry(logentry.Entry{Mutations: []logentry.Mutation{schemas[10].alter(1, r)}}) // NULL default
 		applyEntry(logentry.Entry{Mutations: []logentry.Mutation{schemas[10].alter(3, r)}}) // DROP COLUMN
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		applyEntry(logentry.Entry{
 			Mutations: []logentry.Mutation{
 				logentry.ExpireColumnarParts{
@@ -1572,7 +1575,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			case 9: // Rejected invalid entry
 				rejectCases()
 			case 10: // Explicit Checkpoint
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 				if kvFiles, err := mem.List(filepath.Join(umDir, "kv")); err == nil {
 					for _, fn := range kvFiles {
 						if strings.HasSuffix(fn, ".value") {
@@ -1616,8 +1619,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					pinCurrentView(true)
 				}
 			case 14: // Virtual clock advance (minor step during active workload)
-				<-clock.NewTimer(clock.Real{}, time.Minute).C()
-				synctest.Wait()
+				backgroundtest.RunFor(t, ex, v, time.Minute)
 			}
 
 			if step%10 == 0 || step == randomOps-1 {
@@ -1683,7 +1685,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			)
 			schemas[11].nextSeq++
 			applyEntry(logentry.Entry{Mutations: largeGroup})
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			// Prove every sentinel is genuinely persisted on disk before deletion.
 			for _, sc := range []struct {
@@ -1717,21 +1719,18 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				logentry.ColumnarAlterTable{TableID: 11, DroppedColumnIDs: []uint32{dropColID}, Columns: slices.Clone(schemas[11].cols)},
 			}
 			applyEntry(logentry.Entry{Mutations: delMuts})
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			// Drain all Columnar background steps (rewriting dropped column + deleted tenant).
 			runSteps(t, m)
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			// Advance virtual clock past RewriteStartAge (12h), RewriteUrgentAge (20h), and +24h quiescence.
-			<-clock.NewTimer(clock.Real{}, storagefixed.RewriteStartAge+time.Second).C()
-			synctest.Wait()
-			<-clock.NewTimer(clock.Real{}, storagefixed.RewriteUrgentAge-storagefixed.RewriteStartAge+time.Second).C()
-			synctest.Wait()
-			<-clock.NewTimer(clock.Real{}, 24*time.Hour-storagefixed.RewriteUrgentAge).C()
-			synctest.Wait()
+			backgroundtest.RunFor(t, ex, v, storagefixed.RewriteStartAge+time.Second)
+			backgroundtest.RunFor(t, ex, v, storagefixed.RewriteUrgentAge-storagefixed.RewriteStartAge+time.Second)
+			backgroundtest.RunFor(t, ex, v, 24*time.Hour-storagefixed.RewriteUrgentAge)
 			runSteps(t, m)
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			if st, err := tables.Stats(); err == nil && st.StepBytes[4] > 0 {
 				cov.sawValueRewrite = true
@@ -1750,7 +1749,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		}
 
 		closeAllViews()
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		if err := m.Close(); err != nil {
 			t.Fatalf("final Close: %v", err)
 		}
@@ -1868,7 +1867,7 @@ type refState struct {
 func buildReferenceTable(t *testing.T, commits [][]byte, decoded []logentry.Entry) []refState {
 	t.Helper()
 	m, err := statemachine.Open(vfs.NewMem(), umDir, statemachine.Options{
-		Tables:            kv.Options{Clock: clock.Real{}},
+		Tables:            kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})},
 		StreamSegmentSize: umSegSize,
 	})
 	if err != nil {
@@ -1921,8 +1920,9 @@ func TestVerifyAllCrossSections(t *testing.T) {
 	// exercising Split Flush, Stream compaction/drop, Columnar steps, and Checkpoint on the SAME WAL.
 	rec := vfs.NewRecording(vfs.NewMem())
 	synctest.Test(t, func(t *testing.T) {
+		ex := backgroundtest.New(t, clock.Real{})
 		m, err := statemachine.Open(rec, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
 			StreamSegmentSize: umSegSize,
 		})
 		if err != nil {
@@ -1942,9 +1942,9 @@ func TestVerifyAllCrossSections(t *testing.T) {
 					}
 					st.Release()
 				}
-				synctest.Wait()
+				ex.RunUntilQuiet()
 			case 9:
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 			}
 		}
 		if err := m.Close(); err != nil {
@@ -2000,7 +2000,7 @@ func TestVerifyAllCrossSections(t *testing.T) {
 		cs := unique[i]
 		disk := cs.disk.Clone()
 		m, err := statemachine.Open(disk, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})},
 			StreamSegmentSize: umSegSize,
 		})
 		if err != nil {

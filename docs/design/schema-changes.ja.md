@@ -22,7 +22,7 @@ ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
 ```
 
 * 作成する文では、常に `WITH (<項目> = <値>, ...)` のかっこの中に項目を並べる（裸の `(...)` はタプル構造の定義だけに使い、設定リストには使わない。空の `WITH ()` は `SQL_SYNTAX` とする）。書かなかった項目は、既定値になる。項目を 1 つも書かない場合は、`WITH (...)` ごと省く（必須項目を持たない Append-Only テーブル、Stream、Queue、Consumer に限る。必須項目を持つ Schedule、トークン、トークン発行元では `WITH (...)` を必須とする）。
-* 変更する文では、`SET (<項目> = <値>, ...)` のかっこの中に項目を並べる（`IN BACKGROUND` は書けない）。書かなかった項目は、変わらない。作成時に一度だけ決まる対象・初期位置・識別子・スコープ（`ON <stream|queue>`、`START AT ...`、`FOR <issuer文字列リテラル>`、`TENANT KEY (<列>)`）はすべて `WITH (...)` の外に置くため、`WITH (...)` に書ける項目と `ALTER ... SET (...)` でオンライン変更できる項目（および対応する `system.*` ビューの設定列）は全オブジェクトで 1 対 1 に一致する。
+* 変更する文では、`SET (<項目> = <値>, ...)` のかっこの中に項目を並べる（`START JOB` は付けられない）。書かなかった項目は、変わらない。作成時に一度だけ決まる対象・初期位置・識別子・スコープ（`ON <stream|queue>`、`START AT ...`、`FOR <issuer文字列リテラル>`、`TENANT KEY (<列>)`）はすべて `WITH (...)` の外に置くため、`WITH (...)` に書ける項目と `ALTER ... SET (...)` でオンライン変更できる項目（および対応する `system.*` ビューの設定列）は全オブジェクトで 1 対 1 に一致する。
 * 知らない項目、または同じ項目の重複を書いた場合は、エラー（`INVALID_REQUEST`）とする（通常テーブルは `WITH (...)` 設定項目を持たないため、通常テーブルに対する `ALTER TABLE <テーブル> SET (...)` も `INVALID_REQUEST` とする）。
 * 整数は、`5` のように、整数のリテラルで書く。
 * 文字列の配列を受け付ける項目（トークン発行元の `roles`。[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）は、`ARRAY['app_user', 'viewer']` のように文字列リテラルだけを要素とする `ARRAY[...]` で書く（空の配列、文字列リテラル以外の要素、または `NULL` 要素を書いた場合は `INVALID_VALUE` とする）。
@@ -34,7 +34,7 @@ ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
 
 ## DDL とトランザクション
 
-DDL、認証・権限の文、および全テナント横断の `IN BACKGROUND` DML ジョブ登録は、**Meta Shard 専用の単一 RPC `ExecuteCatalogTx`** として確定する（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)、[設計方針](api.ja.md#設計方針)）。1 回の `ExecuteCatalogTx` に複数の DDL や認証・権限の文をまとめて原子的に確定できる（全テナント横断の `IN BACKGROUND` DML ジョブ登録はその 1 文単独で送る）。データプレーンの `ExecuteTx` や対話型 `Transaction` には書けず、**DDL（および認証・権限の文）と、テーブル・Stream・Queue に対するデータ DML も、同じトランザクションに混ぜられない**（誤った RPC で送った場合や混ぜた場合はエラー `INVALID_REQUEST` とする）。
+即座に完了する DDL と認証・権限の文は、**Meta Shard 専用の単一 RPC `ExecuteCatalogTx`** として確定する（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)、[設計方針](api.ja.md#設計方針)）。1 回の `ExecuteCatalogTx` に複数の DDL や認証・権限の文をまとめて例外なく原子的に確定できる。既存の行を塊に分けて走査・検証・バックフィルする変更（`START JOB ALTER TABLE <テーブル> <操作>`）はトランザクションの中では行わず、ジョブ起動専用の単一 RPC `StartJob` に分離する（[登録](jobs.ja.md#登録)）。どちらもデータプレーンの `ExecuteTx` や対話型 `Transaction` には書けず、**DDL（および認証・権限の文）と、テーブル・Stream・Queue に対するデータ DML も、同じトランザクションに混ぜられない**（誤った RPC で送った場合や混ぜた場合はエラー `INVALID_REQUEST` とする）。
 
 * **理由：** カタログは全シャード共通の Meta Shard に置き、データ行とイベントは Global Shard および各 Tenant Shard の Raft に置く。両者を 1 つのトランザクションで原子的に確定するには 2 相コミット（2PC）が必要になる。Meta Shard 専用の `ExecuteCatalogTx` をデータプレーンの `ExecuteTx` / `Transaction` から分離することで、SQL 文のパースによる暗黙の宛先推測やデータ用 RPC への `MigrationRecord` の露出をなくし、`ExecuteTx` と `Transaction` の完全な同型性を保てる。
 * 同じ DDL トランザクションの中の後の文からは、前の DDL による定義の変更が見える（例：`CREATE TYPE` の直後にその名目型を使うテーブルや Stream、または `CREATE TABLE` の直後に同じ DDL トランザクション内でそのテーブルへ `LINK` を張る別テーブル・`ALTER TABLE` を書ける）。
@@ -47,7 +47,7 @@ DDL、認証・権限の文、および全テナント横断の `IN BACKGROUND` 
   * `DROP` がデータを消すために書く範囲の削除（[領域の回収](#領域の回収)）も、書き込みの上限に数えない。範囲の削除が WAL に書くのは、消すオブジェクトごとに決まった数の範囲の両端のキーだけで、その大きさは消すデータの量によらず小さいためである。
 * 既存の行を処理する仕事は、トランザクションの中では行わない。ジョブになる（[変更できるもの](#変更できるもの)）。
 * 他のトランザクションとの競合は、[競合の条件](transactions.ja.md#競合の条件)にある。
-* 定義の変更を、スキーマの宣言から作って適用する方法は、[マイグレーション](migrations.ja.md)にある。Meta Shard で実行するマイグレーションのファイルは、Meta Shard カタログ内のマイグレーション台帳（[`system.migrations`](system-views.ja.md#systemmigrations)）への記録も同じ 1 回の `ExecuteCatalogTx` で原子的に確定する（[記録](migrations.ja.md#記録)）。
+* 定義の変更を、スキーマの宣言から作って適用する方法は、[マイグレーション](migrations.ja.md)にある。即座に完了する Meta Shard のマイグレーションファイルは、Meta Shard カタログ内のマイグレーション台帳（[`system.migrations`](system-views.ja.md#systemmigrations)）への記録も同じ 1 回の `ExecuteCatalogTx` で原子的に確定する（`START JOB` のファイルは `'APPLYING'` 予約と決定論的 `idempotency_key` で記録する。[記録](migrations.ja.md#記録)）。
 * 作成する文には `IF NOT EXISTS` を、削除する文には `IF EXISTS` を書ける。オブジェクトの種類の直後に書く（`CREATE TYPE IF NOT EXISTS <型名> AS <基底型>`、`CREATE TABLE IF NOT EXISTS <テーブル>`、`CREATE APPEND ONLY TABLE IF NOT EXISTS <テーブル>`、`CREATE QUEUE IF NOT EXISTS <queue>`、`DROP STREAM IF EXISTS <stream>`）。
 * `IF NOT EXISTS` を付けた文は、同じ名前のオブジェクトがすでにあれば、何もせずに成功する。定義が同じかどうかは比べない。`IF EXISTS` を付けた文は、オブジェクトがなければ、何もせずに成功する。
   * 理由：`IF NOT EXISTS` の役目は、同じ文をもう一度実行しても失敗しないことである。定義を比べるには比べ方の規則が要り、その規則はマイグレーションの道具が持つ（[定義の比べ方](migrations.ja.md#定義の比べ方)）。比べると、同じ規則を 2 か所に持つことになる。
@@ -57,7 +57,8 @@ DDL、認証・権限の文、および全テナント横断の `IN BACKGROUND` 
 
 ```sql
 ALTER TABLE <テーブル> SET (<項目> = <値>, ...);
-ALTER TABLE <テーブル> <操作> [IN BACKGROUND];
+ALTER TABLE <テーブル> <操作>;
+START JOB ALTER TABLE <テーブル> <操作>;
 ALTER STREAM <stream> SET (<項目> = <値>, ...);
 ALTER STREAM <stream> <操作>;
 ALTER QUEUE <queue> SET (<項目> = <値>, ...);
@@ -92,8 +93,8 @@ ALTER QUEUE <queue> <操作>;
 | `ALTER COLUMN <列> DROP TTL` | 通常テーブルの列の TTL を解除する |
 
 * 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { TABLE | STREAM | QUEUE } ... SET (<項目> = <値>, ...)` では設定項目を複数まとめて書ける）。
-* Append-Only テーブルでは、`SET (max_age = <値>)`（保持期間の変更または `NULL` への解除）、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張）、`ADD / DROP CHECK`、`ADD LINK`（`ENFORCED` なし、即時） / `DROP LINK`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `IN BACKGROUND`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える（`SET TTL`・`DROP TTL`・列の `TTL` は `INVALID_REQUEST`）。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列は型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・強制リンク（`LINK ... ENFORCED`）・`AUTO_INCREMENT` は追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
-* **Stream と Queue の変更（すべて物理書き換えなしの即時操作）：** Stream・Queue と DLQ のイベントは不変ログでありバックグラウンド書き換えジョブ（`IN BACKGROUND`）を持たないため、`ALTER STREAM` および `ALTER QUEUE` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`IN BACKGROUND` や対象外の操作を指定した場合は `INVALID_REQUEST`）。
+* Append-Only テーブルでは、`SET (max_age = <値>)`（保持期間の変更または `NULL` への解除）、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張）、`ADD / DROP CHECK`、`ADD LINK`（`ENFORCED` なし、即時） / `DROP LINK`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `START JOB ALTER TABLE ... ADD INDEX (<列>)`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える（`SET TTL`・`DROP TTL`・列の `TTL` は `INVALID_REQUEST`）。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列は型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・強制リンク（`LINK ... ENFORCED`）・`AUTO_INCREMENT` は追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
+* **Stream と Queue の変更（すべて物理書き換えなしの即時操作）：** Stream・Queue と DLQ のイベントは不変ログでありバックグラウンド書き換えジョブ（`START JOB ALTER ...`）を持たないため、`ALTER STREAM` および `ALTER QUEUE` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`START JOB` を付けた場合や対象外の操作を指定した場合は `INVALID_REQUEST`）。
   * `ALTER STREAM ... SET (max_age = ..., max_size = ..., max_size_per_tenant = ..., on_full = ...)` および `ALTER QUEUE ... SET (...)`：それぞれの `WITH` 設定項目をオンライン変更する（[Stream](streams.ja.md#create-stream)、[Queue](queues.ja.md#create-queue)）。
   * `ADD COLUMN <列の定義>`：既存の Stream・Queue には、`Nullable` の通常列（定数または `NOW()` の `DEFAULT` 付きも可）または定数もしくは `NOW()` を `DEFAULT` に持つ非 `Nullable` の通常列だけを追加できる（`uuidv7()` / `uuidv4()` を `DEFAULT` に持つ列と生成列 `AS (...) STORED` は既存の Stream・Queue には追加できない。ただし、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限り制約なく追加できる）。追加前に `.seg`・未可視予約・DLQ にあったイベントは、読み取りと配信の双方で追加時点の既定値（なければ `NULL`、`NOW()` は DDL 実行時刻）を返す。
   * `DROP COLUMN <列>`（`TENANT KEY` の列を除く）、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`（`TENANT KEY` の列への `SET DEFAULT` を除く）、`ALTER COLUMN <列> SET DATA TYPE <型>`（`TENANT KEY` の列を除く。`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更（ただし `STRING` または `Nullable(STRING)` から `STRING` 基底のテナント型またはその `Nullable` への変更は文字種制約が加わるため既存の Stream・Queue には行えず、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限る）、`DECIMAL` の整数桁拡張）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`ADD LINK <リンク名> (<列>, ...) TO <テーブル>`、`DROP LINK <リンク名>`、`DROP CONSTRAINT <名前>`：すぐ終わる変更として即座に適用する（Stream・Queue に `LINK ... ENFORCED` は追加できない）。
@@ -101,7 +102,7 @@ ALTER QUEUE <queue> <操作>;
   * Schedule が 1 つ以上紐付いている Stream または Queue に対して、[発行先 Stream / Queue の列と制約の条件](schedules.ja.md#create-schedule)を破る変更を行う場合は、エラー（`DEPENDENTS_EXIST`）とする。
 * `<フィールド>` は、列の型の中の `Struct` のフィールドを、`address.city` のように、`.` で区切った名前の並びで指す。`Array` の要素と `Map` の値の `Struct` は、名前を書かずに通る。たとえば、`Array(Struct(...))` の列では、要素の `Struct` のフィールドを、そのフィールドの名前で指す。
 * `REBUILD INDEX (<列>)` は、その列の索引を、最新のキーの符号化の版で作り直す。作り直しの規則は、[キーの符号化の版](architecture.ja.md#キーの符号化の版)にある。
-* `IN BACKGROUND` は、バックグラウンドで処理する操作にだけ書ける。それ以外の操作に書いた場合はエラー（`INVALID_REQUEST`）とする。
+* `START JOB ALTER TABLE` は、バックグラウンドで処理する操作を既存のテーブルに対して行うときにだけ書ける。すぐ終わる操作や、`ExecuteCatalogTx` で送った場合にバックグラウンド処理を要する既存テーブルへの操作は、エラー（`INVALID_REQUEST`）とする。
 
 すべての変更はオンラインで行い、書き込みを止めない。
 
@@ -110,7 +111,7 @@ ALTER QUEUE <queue> <操作>;
 | すぐ終わる | `Nullable` の列の追加、定数または `NOW()` を既定値にした列の追加 | テーブル・Stream・Queue の大きさによらず、すぐ終わる。既存の行とイベントは、足した列の値として、既定値を持つ（既定値のない `Nullable` の列では `NULL`）。`NOW()` の場合は、既存のすべての行とイベントに、DDL を実行した時刻を入れる |
 | | 列の削除 | すぐに見えなくなる。行やイベントに残る値の扱いは、[領域の回収](#領域の回収)にある。参照されている列の規則は、[参照されている列](#参照されている列)にある。削除した列の ID の扱いは、[ID の規則](architecture.ja.md#id-の規則)にある |
 | | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、`ExecuteCatalogTx` の終わりで行う（[参照されている列](#参照されている列)） |
-| | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`） | 既存行・イベントの検査を行わず、通常テーブル・Append-Only テーブル・Stream・Queue のすべてで即座に終わる（`IN BACKGROUND` は書けない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空の通常テーブルへの `ADD LINK ... ENFORCED` も、必要な構成列の `INDEX (<列>)` がそろっていれば即座に終わる） |
+| | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`） | 既存行・イベントの検査を行わず、通常テーブル・Append-Only テーブル・Stream・Queue のすべてで即座に終わる（`START JOB` は付けられない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空の通常テーブルへの `ADD LINK ... ENFORCED` も、必要な構成列の `INDEX (<列>)` がそろっていれば即座に終わる） |
 | | リンクの削除（`DROP LINK`） | カタログからリンク定義を即座に消す（強制リンク `LINK ... ENFORCED` では参照検査も止まる。構成列の `INDEX (<列>)` は自動では消さない。[リンクと索引](tables.ja.md#リンクと索引)） |
 | | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、Append-Only テーブルの `max_age` の設定・変更・解除、通常テーブルの行と列の `TTL` の設定・変更・解除 | `max_age` および `TTL` の設定・変更は、既存の行や `.cpart` をその場で書き換えず、バックグラウンドの期限切れ処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする。列に使えない `Nullable(Array(T))` と `Nullable(Map(K, V))` を除く。[`NULL`](types.ja.md#null)） | |
@@ -133,12 +134,12 @@ ALTER QUEUE <queue> <操作>;
 
 バックグラウンドで処理する操作は、サーバー側では常にジョブを登録して即座に `job_id` を返す（1 回の RPC を数分〜数時間ブロックし続ける同期実行は持たない）。完了まで待ちたい場合は、`osmia migrate up`、`osmia jobs wait`、または公式 SDK のジョブ待機ヘルパーで `system.jobs` を監視する（[ジョブ](jobs.ja.md)）。
 
-| 書き方 | 書ける場所 | 振る舞い |
+| 書き方 | 送る RPC | 振る舞い |
 | --- | --- | --- |
-| `IN BACKGROUND` を付ける | `ExecuteCatalogTx` の中。他の DDL 文と一緒に書ける | Meta Shard に DDL ジョブを登録し、`job_id` を即座に返す（[登録](jobs.ja.md#登録)）。変更は、ジョブが全シャードで成功したときに効く |
-| 同じトランザクションで作ったテーブル・Stream・Queue に対して書く | `ExecuteCatalogTx` の中。他の DDL 文と一緒に書ける | ジョブにしない。まだ行やイベントが存在しないため、その場で適用する。`IN BACKGROUND` は書けない |
+| `START JOB ALTER TABLE <テーブル> <操作>` | `StartJob`（1 文単独、`tenant` 未指定） | Meta Shard に DDL ジョブを登録し、`StartJobResponse.job_id` を即座に返す（[登録](jobs.ja.md#登録)）。変更は、ジョブが全シャードで成功したときに効く |
+| 同じ `ExecuteCatalogTx` で作った空のテーブル・Stream・Queue に `ALTER ...` を書く | `ExecuteCatalogTx`（他の即時 DDL 文と一緒に書ける） | ジョブにしない。まだ行やイベントが存在しないため、その場で原子的に適用する（`START JOB` は付けられない） |
 
-* バックグラウンドで処理する操作を既存のテーブルに対して行う場合は、`IN BACKGROUND` を必須とする（付けない場合は `INVALID_REQUEST`）。
+* バックグラウンドで処理する操作を既存のテーブルに対して行う場合は、`StartJob` RPC で `START JOB ALTER TABLE <テーブル> <操作>` として送ることを必須とする（`ExecuteCatalogTx` で `ALTER TABLE` として送った場合は `INVALID_REQUEST`）。
 * 同時に登録できるジョブの数は、[枠](jobs.ja.md#枠)にある。
 
 ### 参照されている列
@@ -163,8 +164,8 @@ ALTER QUEUE <queue> <操作>;
 同じ行の他の列から決まる値は、生成列のジョブで作る。ジョブは、テーブルの大きさによらず、「全部か、なし」で終わる。ジョブの間の書き込みにも、式が当たる。
 
 ```sql
--- 1. 新しい列を、生成列として足す（ジョブ）
-ALTER TABLE accounts ADD COLUMN balance_sen INT64 AS (balance * 100) STORED IN BACKGROUND;
+-- 1. 新しい列を、生成列として足す（StartJob RPC）
+START JOB ALTER TABLE accounts ADD COLUMN balance_sen INT64 AS (balance * 100) STORED;
 
 -- 2. ジョブが成功した後で、1 つのトランザクションで入れ替える
 ALTER TABLE accounts ALTER COLUMN balance_sen DROP EXPRESSION;
@@ -260,7 +261,7 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
 * 他のテーブル・Stream・Queue のリンク（既定の `LINK` および `LINK ... ENFORCED`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、指しているリンクを `<名前空間>.<オブジェクト>.<リンク名>` で示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトのリンクを勝手に削除しない。他の名前空間のテーブル・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
   * 理由：オブジェクトを削除する文が、削除対象の外にある別のオブジェクトの定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER { TABLE | STREAM | QUEUE } ... DROP LINK`）またはそのオブジェクト・列を先に削除すれば、同じ `ExecuteCatalogTx` で削除できる。
-* Meta Shard 上に未完了の **DDL ジョブまたは全テナント横断の DML ジョブ**（[枠](jobs.ja.md#枠)）があるテーブル（`INSERT ... SELECT` の読む元と入れる先の両方を含む）や名前空間に対する `DROP` は既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は、その未完了のジョブを強制終了してから削除する。各データシャード（Tenant Shard および Global Shard）上で動いている単一テナント・非テナントの DML ジョブは `DROP` の検査対象とせず、テーブル削除後に次の塊で `OBJECT_NOT_FOUND` により自然に失敗する（[状態と操作](jobs.ja.md#状態と操作)）。
+* 未完了のジョブ（**DDL ジョブ、全テナント横断の DML ジョブ、非テナントの DML ジョブ、およびいずれかの Tenant Shard 上の単一テナント DML ジョブのすべて**。[枠](jobs.ja.md#枠)）が枠を使っているテーブル（`INSERT ... SELECT` の読む元と入れる先の両方を含む）や、そのようなテーブルを含む名前空間に対する `DROP` は、Meta Shard 上のジョブ記録およびデータシャード単位のテーブル枠リース（[整合性・性能・運用を支える内部設計と周辺部品](architecture.ja.md#整合性性能運用を支える内部設計と周辺部品)）によって検査し、既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は、Meta Shard 上の該当する未完了ジョブと各データシャード上の該当する未完了の単一パーティション DML ジョブ（`RUNNING`、`PAUSED`、`FAILED` のすべて）を `KILLED` に遷移させ、そのジョブが保持していたすべての枠（削除されない相手側テーブルの枠を含む）を解放してから削除する（[状態と操作](jobs.ja.md#状態と操作)）。
 * 削除したものを取り消す仕組みは持たない。
 
 ### 領域の回収

@@ -73,7 +73,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 * 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TENANT TYPE`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE QUEUE`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
 * 次のものを書いた場合は、エラーとする。
   * 上記以外の文。`ALTER`、`DROP`、DML、トークンの文、トークン発行元の文を含む
-  * `IF NOT EXISTS`、`IN BACKGROUND`、パラメータ（`$<名前>`）
+  * `IF NOT EXISTS`、`START JOB`、パラメータ（`$<名前>`）
 * 文の順に、意味はない。道具は、名前空間、ロール、名目型、テーブル、Stream、Queue、Consumer、Schedule、権限の順に読む（テーブルどうしが `LINK` で循環参照する場合も、宣言内の `CREATE TABLE` の順によらず解釈する）。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
 * コメントは書ける。コメントは、意味を持たない。
 * トークン（`CREATE TOKEN` / `ALTER TOKEN` / `DROP TOKEN`）とトークン発行元（`CREATE TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`）は、宣言にも共有のマイグレーションファイルにも書けない（[マイグレーションのファイル](#マイグレーションのファイル)）。トークンの検証子（`sha256`）と有効期限、およびトークン発行元の URL や `audience`・`subject` は環境（開発・ステージング・本番・複製環境）ごとに異なるためである。ロール・権限・オブジェクト設定の正本は全環境共通の `schema.sql` に一本化し、静的トークン（初期管理者の予約名 `admin` を除く）とトークン発行元は専用マニフェスト `auth.toml` で管理して CI の [`osmia auth check`](cli.ja.md#osmia-auth) で `schema.sql` との整合を検査し、各環境で [`osmia auth sync`](cli.ja.md#osmia-auth) によって同期する。
@@ -97,17 +97,17 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 * ファイルの名前は、`<版>_<名前>.sql` とする。`<版>` は、数字だけで書き、数として比べる。`<名前>` には、小文字の英字、数字、`_` を使える。
 * 道具が付ける版は、UTC の時刻を `YYYYMMDDhhmmss` の形で書いたものである。その値が、すでにある最も大きい版以下になる場合は、最も大きい版に 1 を足した値を使う。
 * 同じ版のファイルが 2 つある場合は、エラーとする。
-* 1 つのファイルは、1 つのトランザクションで適用する。すべての文が適用されるか、何も適用されないかの、どちらかになる。
-* ファイルには、DDL と認証・権限の文、非テナントデータに対する DML、または `TENANT KEY` を宣言したテーブルに対する全テナント横断の DML のジョブ（`IN BACKGROUND` を付けた `UPDATE`、`DELETE`、`INSERT ... SELECT`。[テナントと権限](jobs.ja.md#テナントと権限)）を書ける（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。DDL（および認証・権限の文）とデータ DML は 1 つのファイルに混ぜられない（別のファイルに分けて順に適用する）。文は、`;` で区切る。
-* `IN BACKGROUND` を付けた文は、その文だけのファイルにする。ジョブの成功と失敗を、ファイルの単位で扱うためである。
+* 即座に完了する DDL・認証・権限のファイルおよび非テナントデータ DML のファイルは、1 つのファイルを 1 つのトランザクションで適用する（すべての文が適用されるか、何も適用されないかのどちらかになる）。`START JOB` のファイルは、1 つのファイルを 1 回のジョブ起動（`StartJob`）と完了待機として適用する。
+* ファイルには、① 即座に完了する DDL と認証・権限の文（`ExecuteCatalogTx`）、② 非テナントデータに対する DML（Global Shard の `ExecuteTx`）、または ③ バックグラウンドのジョブ起動文（`START JOB ALTER TABLE <テーブル> <操作>`、非テナントテーブルに対する `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }`、または `TENANT KEY` を宣言したテーブルに対する `START JOB CROSS TENANT { UPDATE | DELETE | INSERT INTO ... SELECT ... }`。`StartJob`。[ジョブ](jobs.ja.md)）のどれか 1 種類を書ける（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。異なる種類の文は 1 つのファイルに混ぜられない（別のファイルに分けて順に適用する）。文は、`;` で区切る。
+* `START JOB` で始まる文は、その 1 文だけのファイルにする。ジョブの成功と失敗を、ファイルの単位で扱うためである。
 * 次のものは、書けない。
   * `BEGIN`、`COMMIT`、`ROLLBACK`
   * 運用制御の文
   * トークンの文（`CREATE TOKEN`、`ALTER TOKEN`、`DROP TOKEN`）およびトークン発行元の文（`CREATE TOKEN ISSUER`、`ALTER TOKEN ISSUER`、`DROP TOKEN ISSUER`）。環境固有の認証設定を全環境共通のマイグレーション履歴に混入させないためである（[静的トークン](security.ja.md#静的トークン)、[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）
   * パラメータ（`$<名前>`）
 * この規則は、CLI が確かめる。`validate` と `up` は、何かを適用する前に、すべての未適用のファイルについて確かめる。
-  * CLI が見るのは、文の区切り、文の先頭の語、文の末尾の `IN BACKGROUND`、パラメータの有無である。文法の全体は、適用する先が確かめる。
-* トランザクションには、テナントを指定しない。全テナント横断の DML のジョブを含むファイルを適用するには、対象テーブルの権限に加えて、そのテーブルのテナント型に対する `ANY TENANT` 権限が要る。
+  * CLI が見るのは、文の区切り、文の先頭の語（`START JOB` を含む）、パラメータの有無である。文法の全体は、適用する先が確かめる。
+* リクエストには、テナントを指定しない（単一テナント対象のジョブや単一テナント DML はマイグレーションファイルには書かない）。`START JOB CROSS TENANT` を含むファイルを適用するには、対象テーブルの権限に加えて、そのテーブルのテナント型に対する `ANY TENANT` 権限が要る。
 * トランザクションの上限は、他のトランザクションと同じである（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
 ### 版の一覧
@@ -157,10 +157,10 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | 差 | `diff` がすること |
 | --- | --- |
 | 宣言にだけある、名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、ロール、権限 | 作る文を書く |
-| 宣言にだけある列 | `ADD COLUMN` を書く。テーブルでジョブになる種類の列は `IN BACKGROUND` を付け、既存の Stream・Queue に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
-| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更はテーブルでは `IN BACKGROUND` を付け、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更。通常テーブルの行と列の `TTL` の違い | 変える文を書く |
-| `NULL` を許さないようにする変更 | テーブルでは `IN BACKGROUND` を付けて変える文を書く。Stream・Queue では変える文がないため止まる |
-| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM \| QUEUE } ... ADD LINK ...` を書く。それ以外（索引、強制リンク `LINK ... ENFORCED`、ユニーク制約、既存テーブルへの `CHECK` 制約）は `ALTER TABLE ... ADD ... IN BACKGROUND` を書く（既存の通常テーブルに構成列の索引と `LINK ... ENFORCED` の両方を足す場合は、[リンクと索引](tables.ja.md#リンクと索引)の前提条件を満たすため `ADD INDEX (<列>) IN BACKGROUND` のファイルを `ADD LINK ... ENFORCED IN BACKGROUND` のファイルより先に出す）。既存の Stream・Queue への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER { STREAM \| QUEUE } ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
+| 宣言にだけある列 | `ADD COLUMN` を書く。既存のテーブルでジョブになる種類の列は `START JOB ALTER TABLE ... ADD COLUMN ...` を書き、既存の Stream・Queue に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
+| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更は既存のテーブルでは `START JOB ALTER TABLE ...` を書き、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更。通常テーブルの行と列の `TTL` の違い | 変える文を書く |
+| `NULL` を許さないようにする変更 | 既存のテーブルでは `START JOB ALTER TABLE ...` を書く。Stream・Queue では変える文がないため止まる |
+| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM \| QUEUE } ... ADD LINK ...` を書く。それ以外（索引、強制リンク `LINK ... ENFORCED`、ユニーク制約、既存テーブルへの `CHECK` 制約）は `START JOB ALTER TABLE ... ADD ...` を書く（既存の通常テーブルに構成列の索引と `LINK ... ENFORCED` の両方を足す場合は、[リンクと索引](tables.ja.md#リンクと索引)の前提条件を満たすため `START JOB ALTER TABLE ... ADD INDEX (<列>)` のファイルを `START JOB ALTER TABLE ... ADD LINK ... ENFORCED` のファイルより先に出す）。既存の Stream・Queue への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER { STREAM \| QUEUE } ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
 | Append-Only テーブル、Stream、Queue、Consumer、Schedule の `WITH` 設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値（Append-Only テーブルの `max_age` は `NULL`）を書く |
 | ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM \| QUEUE } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM \| QUEUE } ... DROP CONSTRAINT <制約名>`。強制リンクとその構成列の索引を一緒に消すときに `DEPENDENTS_EXIST` にならないよう、`DROP LINK` を `DROP INDEX` より先に並べる） |
 | 名目型の基底型またはテナント型かどうか（`CREATE TYPE` と `CREATE TENANT TYPE`）の違い | 古い型を消す文と、新しい定義で作る文を書く（使っている列や権限が残っていれば、検証の段階で止まる） |
@@ -254,7 +254,7 @@ osmia migrate new fill_customer_name
 ```
 
 * `new` は、空のファイルを作り、版の一覧に足す。版は、道具が付ける。
-* 手で書くのは、定義の差から作れないデータの変更（Global Shard 上の初期マスタ投入 DML や、`TENANT KEY` を宣言したテーブルの全テナント横断を含む `UPDATE ... IN BACKGROUND`、`DELETE ... IN BACKGROUND`、`INSERT ... SELECT ... IN BACKGROUND` など。[ジョブ](jobs.ja.md)）である。
+* 手で書くのは、定義の差から作れないデータの変更（Global Shard 上の初期マスタ投入 DML や、非テナントテーブルの `START JOB ...` および `TENANT KEY` を宣言したテーブルの全テナント横断 `START JOB CROSS TENANT ...` による `UPDATE`・`DELETE`・`INSERT INTO ... SELECT ...` など。[ジョブ](jobs.ja.md)）である。
 * `diff` が書いたファイルを、適用の前に手で直してもよい。
 * 手で書いた文が定義を変える場合は、宣言も手で直す。`validate` が、2 つが同じであることを確かめる。
 
@@ -279,7 +279,7 @@ osmia migrate rebase 20261130093000
 4. その結果の定義が、宣言と同じである。
 
 * 確かめられなかった場合は、理由を表示して、終了コード `1` で終わる。4 では、宣言にだけあるものと、ディレクトリの側にだけあるものを、分けて表示する。
-* `validate` は、`IN BACKGROUND` のファイルより後のファイルも確かめる。空の DB では、ジョブがすぐに終わるためである。
+* `validate` は、`START JOB` のファイルより後のファイルも確かめる。空の DB では、ジョブがすぐに終わるためである。
 * 次のことは、確かめない。
 
 | 確かめないこと | 確かめる手段 |
@@ -298,20 +298,21 @@ osmia migrate rebase 20261130093000
 | `name` | `STRING` | ファイルの名前の、`<名前>` の部分 |
 | `checksum` | `STRING` | ファイルの中身の SHA-256。小文字の 16 進数で書く |
 | `state` | `STRING` | 版の状態（下表の `'APPLYING'`、`'APPLIED'`、`'RUNNING'`、`'PAUSED'`、`'FAILED'`、`'KILLED'`） |
+| `attempt` | `UINT64` | 現在の試行番号（初回の記録・予約時は `1`。失敗した DDL のジョブを登録し直すときに `1` 増やす） |
 | `applied_at` | `TIMESTAMP` | 記録または確定したトランザクションの時刻 |
-| `job_id` | `Nullable(UUID)` | `IN BACKGROUND` のファイルの場合は、登録したジョブの ID |
+| `job_id` | `Nullable(UUID)` | `START JOB` のファイルの場合は、登録したジョブの ID |
 
 * マイグレーション記録の書き込み（`ExecuteCatalogTxRequest.migration`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）には `admin` ロールを要し、`dry_run = true` とは併用できない（`INVALID_REQUEST`）。通常の DML や `DROP TABLE` では書き換えも削除もできない。
 * **2 相コミットを使わない記録の一貫性：**
-  * **Meta Shard で実行するファイル（DDL、認証・権限の文、および `TENANT KEY` テーブルに対する全テナント横断 `IN BACKGROUND` DML ジョブの登録）：** ファイルの文と `ExecuteCatalogTxRequest.migration` の記録を、**同じ Meta Shard の 1 回の `ExecuteCatalogTx` で原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-  * **Global Shard で実行する非テナントデータ DML のファイル（`GLOBAL` テーブル・`SHARED` テーブル・グローバル Stream・グローバル Queue への通常 DML および単一シャード `IN BACKGROUND` DML ジョブ登録）：** Meta Shard と Global Shard の間の 2 相コミットを避けるため、① `ExecuteCatalogTx` で対象 `(version, name, checksum)` を `'APPLYING'` 状態で予約し、② `(version, checksum)` から決定論的に導出した `idempotency_key`（TTL `7 days`）を付けて Global Shard の `ExecuteTx` を実行し（未コミットが確実なエラーで失敗した場合は ① の `'APPLYING'` 予約を消して未適用に戻す）、③ 成功（および該当時の `job_id`）を `ExecuteCatalogTx` で確定する。
+  * **即座に完了する Meta Shard のファイル（即時 DDL および認証・権限の文）：** ファイルの文と `ExecuteCatalogTxRequest.migration` の記録（`attempt = 1`、`job_id = NULL`、`state = 'APPLIED'`）を、**同じ Meta Shard の 1 回の `ExecuteCatalogTx` で原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
+  * **Global Shard の非テナントデータ DML ファイルおよびすべての `START JOB` ファイル（DDL ジョブ・非テナント DML ジョブ・全テナント横断 DML ジョブ）：** `ExecuteCatalogTx` 以外の RPC（Global Shard の `ExecuteTx`、または Meta Shard / Global Shard の `StartJob`）を使うファイルは、2 相コミットや `ExecuteCatalogTx` への異種操作の相乗りを避けるため、すべて同じ 3 段階プロトコルに統一する。① `ExecuteCatalogTx` で対象 `(version, name, checksum)` を `state = 'APPLYING'`・`attempt = 1`（失敗した DDL ジョブの再登録時は直前の `attempt + 1`）として予約し、② `("osmia.migrate", version, checksum, attempt)` の SHA-256 から決定論的に導出した `idempotency_key`（TTL `7 days`）を付けて `ExecuteTx` または `StartJob` を実行し（未コミットが確実なエラーで失敗した場合は、初回の `attempt = 1` なら ① の `'APPLYING'` 予約を消して未適用に戻し、`attempt >= 2` の DDL ジョブ再登録なら直前の `'FAILED'` 記録へ戻す）、③ 成功（`ExecuteTx` では `'APPLIED'`、`StartJob` では返却された `job_id`）を `ExecuteCatalogTx` で確定する。
 
 版の状態は、次のとおりである。
 
 | 状態 | 条件 |
 | --- | --- |
 | `PENDING`（未適用） | `system.migrations` に行がない |
-| `APPLYING`（適用中） | Global Shard データ DML ファイルの予約記録があり、完了確定前である |
+| `APPLYING`（適用中） | Global Shard データ DML ファイルまたは `START JOB` ファイルの予約記録があり、完了・登録の確定前である |
 | `APPLIED`（適用済み） | 確定済みの記録があり、`job_id` がないか、そのジョブが成功した |
 | `RUNNING`（実行中） | 確定済みの記録があり、そのジョブが動いている |
 | `PAUSED`（一時停止） | 確定済みの記録があり、そのジョブが一時停止している |
@@ -327,8 +328,8 @@ osmia migrate up
 
 `system.migrations` を読み、未適用のファイルを、版の順に、1 つずつ適用する。1 つのファイルの適用は、次の順である。
 
-1. Meta Shard のファイルは、ファイルの文と `ExecuteCatalogTxRequest.migration` を 1 回の `ExecuteCatalogTx` で実行して確定する。
-2. Global Shard のデータ DML ファイルは、上の 3 段階（`ExecuteCatalogTx` での `'APPLYING'` 予約 → 決定論的 `idempotency_key` による `ExecuteTx` → `ExecuteCatalogTx` での完了確定）で適用する。
+1. 即座に完了する Meta Shard のファイルは、ファイルの文と `ExecuteCatalogTxRequest.migration` を 1 回の `ExecuteCatalogTx` で実行して確定する。
+2. Global Shard のデータ DML ファイルおよびすべての `START JOB` ファイルは、上の 3 段階（`ExecuteCatalogTx` での `'APPLYING'` 予約 → `attempt` を含む決定論的 `idempotency_key` による `ExecuteTx` または `StartJob` → `ExecuteCatalogTx` での記録確定）で適用する。
 3. ジョブを登録した場合は、進み具合を表示しながら、完了を待つ。
 
 `system.migrations` に行がある版は、状態によって、次のように扱う。
@@ -336,10 +337,10 @@ osmia migrate up
 | 状態 | `up` がすること |
 | --- | --- |
 | `APPLIED` | 何もしない |
-| `APPLYING` | 同じ決定論的 `idempotency_key` でGlobal Shardの `ExecuteTx` を送り直し（すでに確定済みなら二重実行せず最初の応答を受け取り、未確定のエラーなら予約を消して止まる）、`ExecuteCatalogTx` で記録を確定してから先へ進む |
+| `APPLYING` | 記録されている `attempt` から導出した同じ決定論的 `idempotency_key` で `ExecuteTx` または `StartJob` を送り直し（すでに確定済みなら二重実行・二重登録せず最初の応答を受け取り、未確定のエラーなら初回は予約を消して、再試行は直前の `'FAILED'` に戻して止まる）、`ExecuteCatalogTx` で記録を確定してから先へ進む（ジョブの場合はそのまま完了を待つ） |
 | `RUNNING` | 進み具合を表示しながら、完了を待つ |
 | `PAUSED` | 再開しない。一時停止していることを表示して、終わる |
-| `FAILED`（DDL のジョブ） | ジョブを登録し直す。新しい `job_id` を、同じ `ExecuteCatalogTx` で記録する |
+| `FAILED`（DDL のジョブ） | `attempt` を `1` 増やして `'APPLYING'` 予約から `StartJob` でジョブを登録し直し、新しい `job_id` を `ExecuteCatalogTx` で記録して完了を待つ |
 | `FAILED`（DML のジョブ） | `RESUME JOB` で、同じジョブを、止まった位置から続ける。登録し直さない |
 | `KILLED` | 何もしない。その版で止まる。その版のファイルを消すまで、毎回止まる |
 
@@ -359,8 +360,8 @@ osmia migrate up
 
 | 起きたこと | 結果 | 運用者がすること |
 | --- | --- | --- |
-| 文が失敗した | そのファイルは、何も適用されない（データ DML の `'APPLYING'` 予約も消去される）。ファイルの名前、文の番号、`reason`、`message` を表示して止まる | ファイルを直して、もう一度 `up` |
-| コミットの前に、道具が止まった、または接続が切れた | Meta Shard のファイルは何も適用されない。データ DML で `'APPLYING'` が残った場合は次の実行が決定論的 `idempotency_key` で完結させる | もう一度 `up` |
+| 文が失敗した | そのファイルは、何も適用されない（データ DML または初回 `START JOB` の `'APPLYING'` 予約も消去される）。ファイルの名前、文の番号、`reason`、`message` を表示して止まる | ファイルを直して、もう一度 `up` |
+| コミットの前に、道具が止まった、または接続が切れた | 即時 DDL・権限のファイルは何も適用されない。データ DML または `START JOB` で `'APPLYING'` が残った場合は次の実行が決定論的 `idempotency_key` で完結させる | もう一度 `up` |
 | コミットの結果が分からない | 次の実行が、`system.migrations`（および `'APPLYING'` 時は決定論的 `idempotency_key`）で判断して重複なく完結させる | もう一度 `up` |
 | ジョブの途中で、道具が止まった | ジョブは続く。次の実行が、記録した `job_id` で待ちを続ける | もう一度 `up` |
 | DDL のジョブが失敗した | 定義は、変更前のままである。ジョブのエラーを表示して止まる | データを直して、もう一度 `up` |
@@ -371,7 +372,7 @@ osmia migrate up
 
 * 文が失敗した場合、ジョブが失敗した場合、一時停止または強制終了した版で止まった場合の終了コードは、`1` である。
 * `--dry-run` を付けると、未適用のファイル列を接続先サーバー上の読み取りスナップショットと 2 層のインメモリ・オーバーレイ（`(CatalogOverlay, GlobalShardOverlay)`）の上で連続実行して検証だけを行い、何も適用しない（[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)）。
-  * 即時完了する Meta Shard ファイル（`CREATE TABLE ... (...) SHARED` や `ADD COLUMN` などの DDL・権限変更）と、その直後に続く Global Shard の初期マスタ投入・データ更新 DML ファイルが混在する一連の未適用ファイルも、オーバーレイカタログと単一 Global Shard の Copy-on-Write ストレージオーバーレイを引き継いで途中で打ち切らずに通しで検証する。確かめるのは、最初の `IN BACKGROUND` ファイルの手前までである（バックグラウンドジョブによる全シャード走査の結果に依存する後続ファイルは確かめない）。どの版まで確かめたかを、表示する。
+  * 即時完了する Meta Shard ファイル（`CREATE TABLE ... (...) SHARED` や即時 `ADD COLUMN` などの DDL・権限変更）と、その直後に続く Global Shard の初期マスタ投入・データ更新 DML ファイルが混在する一連の未適用ファイルも、オーバーレイカタログと単一 Global Shard の Copy-on-Write ストレージオーバーレイを引き継いで途中で打ち切らずに通しで検証する。最初の `START JOB` ファイルに到達したときは、そこまでの 2 層オーバーレイ上でそのファイル自身の `StartJob(dry_run = true)`（構文・型・権限・文の形の規則・ジョブ枠の空きの検査）までを実行し、それより後のファイルは確かめない（バックグラウンドジョブによる全シャード走査やスキーマ切替完了に依存する後続ファイルは確かめない）。どの版まで確かめたかを、表示する。
   * `APPLIED` でない版がある場合は、何も確かめない。その旨を表示する。
   * ジョブは登録されないので、バックグラウンドジョブによる既存の行の検証（一意性など）は行われない。
   * 未適用のファイルの注意（[注意の表示](#注意の表示)）を、表示する。

@@ -392,7 +392,7 @@ CREATE APPEND ONLY TABLE order_facts (
 * **`SUBJECT KEY (<列>)`（任意、最大 1 つ）：** 契約テナントを維持したまま特定のエンドユーザー（個人・被験者）の事実データだけを [`PURGE SUBJECT`](#操作の規則) で消去するための対象列を宣言する。
   * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の 1 列に限る（違反は `INVALID_REQUEST`）。
 * **リンク（`LINK <リンク名> (<列>, ...) TO <テーブル>`）：** 同じテナント型の通常テーブル（非テナント表では Global Shard の `GLOBAL` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](#リンク) を宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）を通常テーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。`ENFORCED` は指定できない（指定した場合はエラー `INVALID_REQUEST`。Append-Only テーブルの行は `max_age`・`TRUNCATE`・`PURGE` でしか消えないため、強制リンクを持つと親の通常テーブル行の削除を止め続けるためである）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
-* **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` / `DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
+* **索引（`INDEX (<列>)`）：** 通常テーブルと同じ `INDEX (<列>)`（既存テーブルへは `START JOB ALTER TABLE ... ADD INDEX (<列>)` / `ALTER TABLE ... DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
   * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）、およびそれを要素とする `Array(T)`（multi-valued index）とする。`JSON`、`Struct`、`Map`、および `TIME KEY` の列には張れない（指定した場合は `INVALID_REQUEST`）。
   * この索引は、スカラー列への `=`・`IS NOT DISTINCT FROM`・`IN (<式>, ...)`・`IN (<query>)`・`IS NULL`・`has(<配列式>, <列>)`・範囲比較（`<`、`<=`、`>`、`>=`、`BETWEEN`）、`Array(T)` 列への `has`・`has_any`・`has_all`、および複数索引列の `AND`・`OR`・`NOT` 結合（[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) で有効になった項を含む）によるパート内行オフセットの絞り込み（遅延実体化）に使い、`ORDER BY` の並べ替えには使われない。読み取りの結果および競合の条件（`(tenant_id, time_key の範囲)`）は変えない。
   * 1 テーブルあたりの索引数の上限は通常テーブルと同じく 64 とする（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
@@ -408,8 +408,8 @@ CREATE APPEND ONLY TABLE order_facts (
 
 * **`INSERT`（`VALUES`、`INSERT ... SELECT`、`FROM unnest($rows)` による一括追記、`ON CONFLICT DO NOTHING`、`RETURNING`）：** 通常テーブルの更新や `EMIT` と同じトランザクションで原子的に確定できる（同一シャード内）。
   * `DEDUP KEY` を宣言したテーブルでは、重複時に `INSERT`（`ON CONFLICT` なし）は `UNIQUE_VIOLATION`（複数行挿入では `rowIndex` 付き）を返し、`INSERT ... ON CONFLICT [ (<dedup列>, ...) ] DO NOTHING` は既存行および同一文内の 2 回目以降の重複行をスキップして実際に追記された行数だけを返す（[upsert](sql.ja.md#upsert)、[エラー](api.ja.md#エラー)）。`DEDUP KEY` のない Append-Only テーブルへの `ON CONFLICT`、および Append-Only テーブルへの `ON CONFLICT ... DO UPDATE` はエラー（`INVALID_REQUEST`）とする。
-* **バックグラウンドの `INSERT ... SELECT IN BACKGROUND`：** 通常テーブルまたは別の Append-Only テーブルから Append-Only テーブルへ、または Append-Only テーブルから通常テーブルへ塊に分けて写せる（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)）。
-* **`UPDATE`、`DELETE`（`IN BACKGROUND` を含む）：** 禁止する（`INVALID_REQUEST`）。
+* **バックグラウンドの `START JOB [CROSS TENANT] INSERT INTO ... SELECT ...`：** 通常テーブルまたは別の Append-Only テーブルから Append-Only テーブルへ、または Append-Only テーブルから通常テーブルへ塊に分けて写せる（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)）。
+* **`UPDATE`、`DELETE`（`START JOB [CROSS TENANT]` を含む）：** 禁止する（`INVALID_REQUEST`）。
 * **`PURGE SUBJECT <式> FROM <テーブル>`：** `SUBJECT KEY` を宣言した Append-Only テーブルから、指定した被験者の行を消去する（未宣言または通常テーブルは `INVALID_REQUEST`）。
   * `<式>` は `SUBJECT KEY` の列と同じ型の式とし（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）、評価結果が `NULL` の場合はエラー（`INVALID_VALUE`）とする。
   * `TENANT KEY` を宣言したテーブルではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナントテーブルでは `tenant` を指定しないトランザクション（Global Shard）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。

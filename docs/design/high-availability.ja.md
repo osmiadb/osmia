@@ -6,9 +6,9 @@ OsmiaDB は、単一ノード起動でも複数ノードのクラスタ構成で
 
 | 概念名 | `system.shards.shard_kind` | `shard_id` | 役割と対応するトランザクション入口 |
 | --- | --- | --- | --- |
-| **Meta Shard** | `'META'` | `'meta'` | カタログ（スキーマ定義・ロール・権限・トークン・発行元・マイグレーション記録・バックグラウンド静止状態）、`ShardMap`、横断バックグラウンドジョブ管理。`ExecuteCatalogTx`（`BEGIN CATALOG` / `[[catalog_tx]]`） |
-| **Global Shard** | `'GLOBAL'` | `'global'` | すべての非テナントデータ（`GLOBAL` 表・`SHARED` 表・グローバル Stream・グローバル Queue・`Schedule` の発火状態）を単一 Raft グループ（3 または 5 レプリカ＋任意の手動 Learner）で合意・永続化する。`tenant` 省略の `ExecuteTx` / `Transaction`（`BEGIN`）および通常 `Query` |
-| **Tenant Shard** | `'TENANT'` | `'shard_1'`, `'shard_2'`, ... | 仮想バケット区間またはピン留めテナントのデータ（`TENANT` 表・`TENANT` Stream・`TENANT` Queue）。`tenant` 指定の `ExecuteTx` / `Transaction`（`BEGIN FOR TENANT`）および単一テナント `Query`（横断読取は `CROSS TENANT <query>`） |
+| **Meta Shard** | `'META'` | `'meta'` | カタログ（スキーマ定義・ロール・権限・トークン・発行元・マイグレーション記録・バックグラウンド静止状態・データシャード別テーブル枠リース）、`ShardMap`、DDL ジョブと全テナント横断 DML ジョブの管理。`ExecuteCatalogTx`（`BEGIN CATALOG` / `[[catalog_tx]]`）および `START JOB ALTER TABLE` / `START JOB CROSS TENANT` の `StartJob` |
+| **Global Shard** | `'GLOBAL'` | `'global'` | すべての非テナントデータ（`GLOBAL` 表・`SHARED` 表・グローバル Stream・グローバル Queue・`Schedule` の発火状態・非テナント DML ジョブ）を単一 Raft グループ（3 または 5 レプリカ＋任意の手動 Learner）で合意・永続化する。`tenant` 省略の `ExecuteTx` / `Transaction`（`BEGIN`）、非テナント DML の `StartJob`、および通常 `Query` |
+| **Tenant Shard** | `'TENANT'` | `'shard_1'`, `'shard_2'`, ... | 仮想バケット区間またはピン留めテナントのデータ（`TENANT` 表・`TENANT` Stream・`TENANT` Queue・単一テナント DML ジョブ）。`tenant` 指定の `ExecuteTx` / `Transaction`（`BEGIN FOR TENANT`）、単一テナント DML の `StartJob`、および単一テナント `Query`（横断読取は `CROSS TENANT <query>`） |
 
 * **`SHARED` テーブルの全ノード軽量投影（`RefKV`）：** Global Shard は全ノードへの Raft Learner 複製を行わず、確定したエントリのうち `SHARED` テーブルの差分連鎖（`prev_ref_lsn -> last_ref_lsn`）だけをクラスタ内の全ノード上の軽量参照ミラー（`RefKV` ＋ 専用 `RefCommitHistory`）へ投影する（[`SHARED` テーブルの参照投影（`RefKV`）](architecture.ja.md#shared-テーブルの参照投影refkv)）。これにより、50 ノード環境でも非公開 `GLOBAL` テーブルやグローバル Stream・Queue の書き込み・WAL を 3〜5 台の Global Shard レプリカに閉じ込めたまま、外側 API にシャード分離を一切漏らさず、Global Shard 内での `SHARED` 更新・`GLOBAL` 台帳更新・同期 `EMIT INTO` の単一トランザクション原子性と、全 Tenant Shard からの 2PC なしローカル `SHARED` 参照を両立する。
 * **各データシャードの構成：** Global Shard と各 Tenant Shard は、それぞれ独立した Adjudicator、Raft ログ、State Machine、KV Store、Stream Store、Columnar Store を持つ。1 つのテナントの Table、Append-Only Table、Stream、Queue は必ず同一の Tenant Shard に同居する。
@@ -58,11 +58,11 @@ osmia \
 
 ## クライアントからの接続
 
-* すべてのデータトランザクション、`Extend`、および `Query` のリクエストは、先頭に `tenant` フィールドを持つ（[API](api.ja.md#grpc-サービス定義)）。
+* すべてのデータトランザクション、`StartJob`、`Extend`、および `Query` のリクエストは、先頭に `tenant` フィールドを持つ（[API](api.ja.md#grpc-サービス定義)）。
 * **透過プロキシ（全クライアント共通）：** 公式 SDK、CLI、HTTP/JSON クライアント、ロードバランサ経由の接続のいずれも、クラスタの任意のノードへ接続できる。リクエストを受け取ったノード（入口ノード）の API / Router 層が、最新の `ShardMap` を引いて担当シャードへ内部転送して応答する（自分が担当シャードのリーダーであればローカルで処理する）。
-  * カタログ変更・認証と権限・全テナント横断の DML ジョブ登録・マイグレーション記録（すべて専用の `ExecuteCatalogTx` RPC）、およびクラスタ制御・バックグラウンド静止（`PAUSE / RESUME BACKGROUND`）・Outbox 一時停止（`PAUSE / RESUME OUTBOX`）・Consumer／Queue／Schedule の一時停止・DDL ジョブと全テナント横断の DML ジョブの制御の `Control` 文は、Meta Shard のリーダーへ転送する（単一テナントおよび Global Shard の DML ジョブの制御は対象データシャードへ転送し、`DROP OUTBOX` は `FROM` では送信元の Tenant Shard または Global Shard へ転送し `TO` では全データシャードへ並列に送って件数を合算する）。
-  * テナント ID を指定したデータトランザクション（`ExecuteTx` / `Transaction`）、`Extend`、および `Query` は、担当 Tenant Shard へ転送する（書き込みトランザクションと `Extend` はリーダー、読み取り専用 `Query` はサーバーが自動で最適なレプリカへ振り分ける）。
-  * テナント ID を指定しないデータトランザクション（`ExecuteTx` / `Transaction`）、`Extend`、および通常の `Query`（`CROSS TENANT` のない `Query`）は、SQL や `receipt` の中身を覗き見することなく常に **Global Shard** へ転送する（書き込みトランザクションと `Extend` は Global Shard のリーダー、通常 `Query` は Global Shard の最適なレプリカへ振り分ける）。
+  * カタログ変更・認証と権限・マイグレーション記録（専用の `ExecuteCatalogTx` RPC）、先頭トークンが `START JOB ALTER TABLE` または `START JOB CROSS TENANT` である `StartJob`（`tenant` 指定時は `INVALID_REQUEST`）、およびクラスタ制御・バックグラウンド静止（`PAUSE / RESUME BACKGROUND`）・Outbox 一時停止（`PAUSE / RESUME OUTBOX`）・Consumer／Queue／Schedule の一時停止・DDL ジョブと全テナント横断の DML ジョブの制御の `Control` 文は、Meta Shard のリーダーへ転送する（単一テナントおよび Global Shard の DML ジョブの制御は対象データシャードへ転送し、`DROP OUTBOX` は `FROM` では送信元の Tenant Shard または Global Shard へ転送し `TO` では全データシャードへ並列に送って件数を合算する）。
+  * テナント ID を指定したデータトランザクション（`ExecuteTx` / `Transaction`）、単一テナント DML の `StartJob`（`CROSS TENANT` のない `START JOB { UPDATE | DELETE | INSERT }`）、`Extend`、および `Query` は、担当 Tenant Shard へ転送する（書き込みトランザクション、`StartJob`、および `Extend` はリーダー、読み取り専用 `Query` はサーバーが自動で最適なレプリカへ振り分ける）。
+  * テナント ID を指定しないデータトランザクション（`ExecuteTx` / `Transaction`）、非テナント DML の `StartJob`（`CROSS TENANT` のない `START JOB { UPDATE | DELETE | INSERT }`）、`Extend`、および通常の `Query`（`CROSS TENANT` のない `Query`）は、カタログや `receipt` の中身を覗き見することなく常に **Global Shard** へ転送する（書き込みトランザクション、`StartJob`、および `Extend` は Global Shard のリーダー、通常 `Query` は Global Shard の最適なレプリカへ振り分ける）。
   * `CROSS TENANT <query>` の横断 `Query` と複数シャードにまたがる `Consume`（`TENANT` Consumer および `TENANT` Queue）は、入口ノードが対象となる Tenant Shard へ内部リクエストを発行して束ねる（グローバル Consumer・グローバル Queue の `Consume` は Global Shard のリーダーへ転送する。[読み取りの一貫性](#読み取りの一貫性)）。
 * 内部転送の途中でリーダー交代やシャードの移動・分割により転送先から拒否された場合、リクエストが未実行であることが確実であれば、入口ノードが最新の `ShardMap` とリーダー情報を取り直して内部でやり直す。リーダーが不在のとき、または転送先が定まらないときは、クライアントへ `LEADER_UNAVAILABLE` を返す。
 * 入口ノード自身が停止した場合や、ロードバランサの振り分け先が変わった場合は、クライアント（公式 SDK）が接続先へ再接続して自動でやり直す。

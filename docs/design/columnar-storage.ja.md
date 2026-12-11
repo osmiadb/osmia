@@ -76,7 +76,7 @@
 * **バックグラウンド併合（Merge Step と多日階層統合）：** 同一 `(table_id, partition_day)` に小さな `.cpart` が溜まった場合、および過去の完了済み UTC 日の小さな `.cpart` が連続して並んでいる場合、KV Store のストレージエンジンと同じ決定論的ステップ＋ペース制御（`background_speed`）で `(tenant_id, time_key, _seq)` 順を保ったまま目標サイズ（64 MiB）の `.cpart` へマージソートする。
   * 多日併合した 1 つの `.cpart` が抱える時間幅 `(max_ts - min_ts)` は、`max_age` を設定したテーブル（`max_age IS NOT NULL`）では `min(7 days, max(1 day, max_age / 8))`、`max_age` が `NULL`（無期限）のテーブルでは `30 days` を上限とする（長期保存時のオープンファイル数を抑えつつ、保持期限境界でのトリミング書き直し量を 1 パート以下に抑えるため）。
   * 1 テナントのデータが十分大きい場合（`16 MiB` 以上）はテナント境界で `.cpart` を分割し、大口テナントの `PURGE TENANT` を書き直しなしで完結させる。
-* **索引の追加と削除：** 既存の Append-Only テーブルにオンラインで `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` が追加された場合、以後にフラッシュ・併合する `.cpart` にはパート内転置 Roaring Bitmap 索引を書き込み、既存の `.cpart` にはバックグラウンドジョブで転置ビットマップ索引を付与して差し替える。`ALTER TABLE ... DROP INDEX (<列>)`（または `DROP COLUMN`）時は即座に索引の参照を止め、不要な索引領域は以後の併合・書き直しで回収する。
+* **索引の追加と削除：** 既存の Append-Only テーブルにオンラインで `START JOB ALTER TABLE ... ADD INDEX (<列>)` が追加された場合、以後にフラッシュ・併合する `.cpart` にはパート内転置 Roaring Bitmap 索引を書き込み、既存の `.cpart` にはバックグラウンドジョブで転置ビットマップ索引を付与して差し替える。`ALTER TABLE ... DROP INDEX (<列>)`（または `DROP COLUMN`）時は即座に索引の参照を止め、不要な索引領域は以後の併合・書き直しで回収する。
 * **起動時の整合：** 起動時は KV Store のマニフェストが指さない `.cpart` を孤児ファイルとして削除し、指している `.cpart` が存在しない場合はデータの破損としてプロセスを止める。
 
 ## 保持期限と範囲の削除

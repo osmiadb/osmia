@@ -31,17 +31,18 @@
 * 一覧にない語は、キーワードであっても名前に使える。`EMIT` や `VISIBLE` のような OsmiaDB 独自の文のキーワードは、書かれた位置で見分ける。
 * 引用符で囲んだ名前は、キーワードとして扱わない。
 * 予約語を増やすことは、互換性を壊す変更として扱う（[互換性](operations.ja.md#互換性)）。
-* `INNER`、`JOIN`、`LEFT`、`OFFSET` は、文法のどこにも現れない（[SQL のスコープ](#sql-のスコープ)。`CROSS` はテナント横断読み取りを明示する最上位の `CROSS TENANT <query>` にだけ現れ、`CROSS JOIN` は持たない）。それでも予約語に残す。外した後で構文を足すと、予約語を増やすことになるためである。
+* `INNER`、`JOIN`、`LEFT`、`OFFSET` は、文法のどこにも現れない（[SQL のスコープ](#sql-のスコープ)。`CROSS` はテナント横断読み取りを明示する最上位の `CROSS TENANT <query>` と全テナント横断 DML ジョブの `START JOB CROSS TENANT ...` にだけ現れ、`CROSS JOIN` は持たない）。それでも予約語に残す。外した後で構文を足すと、予約語を増やすことになるためである。
 
 ## 文の一覧
 
 OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consumer・テナント・認証・運用を操作する独自の SQL 文を持つ。文は、区分に分かれる。区分は、文を送れる RPC（[文の送り方](#文の送り方)）と、`EXPLAIN` を付けられるかどうかを決める。文と区分の一覧は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * クエリ：`SELECT`（`Query` RPC 専用の `CROSS TENANT <query>`、`FROM <consumer>`、`FROM <queue>`、`completed_events()` を含む）は、テーブル、`FROM <stream>`、`FROM <consumer>`、`FROM <queue>`、`scheduled_events()`、`dead_letters()`、`completed_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)、[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)、[システムビュー](system-views.ja.md)である。
-* テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む（全テナント横断の `IN BACKGROUND` DML ジョブ登録は `ExecuteCatalogTx`、単一パーティションは `ExecuteTx` / `Transaction` で送る）。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
+* テーブル DML：`INSERT` は、`ON CONFLICT` と `INSERT ... SELECT` を含む。`UPDATE`、`DELETE`、`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。すべて `ExecuteTx` または `Transaction` で送り、その場で件数と可視性が確定する。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[テナント](tenants.ja.md#truncate-と-purge)である。
 * イベント操作（Stream / Queue / Consumer DML）：`EMIT [ASYNC] INTO <stream|queue>`、対象を明示した `ACK / NAK / DEFER / TERM ON <consumer|queue>`、`CANCEL ON <stream|queue> { RECEIPT | NAMED }`、`INSERT INTO dead_letters(<consumer|queue>)`、`REDRIVE FROM dead_letters(<consumer|queue>)`、`DELETE FROM dead_letters(<consumer|queue>)`、`SEEK CONSUMER <consumer>`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`TRIGGER SCHEDULE`、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE / ALTER / DROP STREAM`、`CREATE / ALTER / DROP QUEUE`、`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` は、後置スコープ句 `TENANT KEY` / `SHARED`、`WITH (...)` 設定句、`LINK ... [ENFORCED]`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`START AT`、通常テーブルの `TTL (...)`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Shard 専用の `ExecuteCatalogTx` として実行し、データプレーンの `ExecuteTx` / `Transaction` とは分離する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
+* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE / ALTER / DROP STREAM`、`CREATE / ALTER / DROP QUEUE`、`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` は、後置スコープ句 `TENANT KEY` / `SHARED`、`WITH (...)` 設定句、`LINK ... [ENFORCED]`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`START AT`、通常テーブルの `TTL (...)` を含む。即座に完了する DDL と認証・権限の文は Meta Shard 専用の `ExecuteCatalogTx` として実行し、データプレーンの `ExecuteTx` / `Transaction` とは分離する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
+* ジョブ起動：`START JOB ALTER TABLE <テーブル> <操作>` および `START JOB [CROSS TENANT] { UPDATE ... | DELETE ... | INSERT INTO ... SELECT ... }` を含む。複数の塊に分けてバックグラウンドで進む DDL ジョブと DML ジョブを専用の単一 RPC `StartJob` で登録する（DML のジョブ起動文には `EXPLAIN` を付けられる）。仕様の正本は、[ジョブ](jobs.ja.md)および[変更できるもの](schema-changes.ja.md#変更できるもの)である。
 * 運用制御（`PAUSE / RESUME QUEUE` を含む）：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
 * トランザクション制御：`BEGIN` は、`CATALOG` と `FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
 
@@ -51,7 +52,7 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 
 * 送れない組み合わせは、エラー（`INVALID_REQUEST`）とする。
 * DDL と認証・権限の文をテナント ID を指定したトランザクションに書けない理由は、[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)にある。
-* **データプレーン（`ExecuteTx` ≅ `Transaction`）・メタプレーン（`ExecuteCatalogTx`）・運用制御（`Control`）の境界：** 単一データシャード（Tenant Shard または Global Shard）の 1 回の Raft コミットに閉じるデータ操作（通常 DML、Stream / Queue / Consumer 操作、`FENCE TENANT`・`PURGE TENANT`、単一パーティション `IN BACKGROUND` DML ジョブ登録）は完全に同型な `ExecuteTx` と `Transaction` で送る。Meta Shard のカタログコミットに閉じる定義変更・認証と権限・全テナント横断 `IN BACKGROUND` DML ジョブ登録は専用の `ExecuteCatalogTx` で送る。これに対し、コミット後に複数シャードへの同期完了待ちや全シャード横断のファンアウトを伴う操作（`PAUSE / RESUME BACKGROUND`、`PAUSE / RESUME OUTBOX`、`PAUSE / RESUME CONSUMER`、`PAUSE / RESUME QUEUE`、`PAUSE / RESUME SCHEDULE`、`PAUSE / RESUME / KILL JOB`、`DROP OUTBOX`、`ALTER CLUSTER`、`FINALIZE UPGRADE`）および Raft の外にある実行中プロセスのメモリ状態を止める操作（`KILL QUERY`）は、2 相コミットなしにトランザクションへ混ぜてロールバックできないため、トランザクション外の運用制御の文として `Control` RPC に分離する。
+* **データプレーン（`ExecuteTx` ≅ `Transaction`）・カタログプレーン（`ExecuteCatalogTx`）・ジョブプレーン（`StartJob`）・運用制御（`Control`）の境界：** 単一データシャード（Tenant Shard または Global Shard）の 1 回の Raft コミットに閉じる同期・原子的なデータ操作（通常 DML、Stream / Queue / Consumer 操作、`FENCE TENANT`・`PURGE TENANT`）は完全に同型な `ExecuteTx` と `Transaction` で送る。Meta Shard の 1 回のカタログコミットに閉じる即時の定義変更・認証と権限は専用の `ExecuteCatalogTx` で送る。複数の塊（別々のトランザクション）に分けて非同期に進むバックグラウンドジョブの登録（`START JOB ALTER TABLE ...` および `START JOB [CROSS TENANT] ...`）は、トランザクション内の後続可視性や件数（`count` / `assert`）と意味論が異なるため、専用の単一 RPC `StartJob` に分離する（先頭トークンと `tenant` 指定の有無だけで、カタログを引かずに Meta Shard・Global Shard・担当 Tenant Shard へ一意に転送する。[登録](jobs.ja.md#登録)）。これに対し、コミット後に複数シャードへの同期完了待ちや全シャード横断のファンアウトを伴う操作（`PAUSE / RESUME BACKGROUND`、`PAUSE / RESUME OUTBOX`、`PAUSE / RESUME CONSUMER`、`PAUSE / RESUME QUEUE`、`PAUSE / RESUME SCHEDULE`、`PAUSE / RESUME / KILL JOB`、`DROP OUTBOX`、`ALTER CLUSTER`、`FINALIZE UPGRADE`）および Raft の外にある実行中プロセスのメモリ状態を止める操作（`KILL QUERY`）は、2 相コミットなしにトランザクションへ混ぜてロールバックできないため、トランザクション外の運用制御の文として `Control` RPC に分離する。
 * 運用制御の文は、トランザクションではない。実行した時点で効き、取り消せない。
 * `Control` には、1 つの文だけを送る。テナント ID と冪等キーは、持たない。
 * `Control` の結果が分からない場合は、公式 SDK は、自動ではやり直さない。状態遷移の文（`PAUSE`、`RESUME`、`KILL JOB` など）はすでにその状態にあるとき `INVALID_STATE` を返すため、呼び出し側がシステムビューで状態を確かめる（`DROP OUTBOX` は未配送イベントの破棄であり、同じ文を再実行して冪等に完了できる）。
@@ -81,7 +82,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 | ビュー、トリガー、ストアドプロシージャ、ユーザー定義関数、一時テーブル、シーケンス | 持たない。トリガーの役目は `EMIT` と Consumer・Queue が担い、ロジックはアプリに置く |
 | リンク（全オブジェクト・`SHARED` 横断の既定 `LINK` と同一合意シャード通常テーブル間の `LINK ... ENFORCED`）と、リンクをたどる `.` および複数項目射影 `.(...)` | 採用（[リンク](tables.ja.md#リンク)、[リンクをたどる](expressions.ja.md#リンクをたどる)） |
 | 外部キー（`FOREIGN KEY`、`REFERENCES`） | 持たない。テーブルの間の関係は、リンクで宣言する |
-| 塊に分けて実行する、原子的でない更新、削除、挿入 | 採用。`UPDATE`、`DELETE`、`INSERT ... SELECT` に `IN BACKGROUND` を付ける（[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)、[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)） |
+| 塊に分けて実行する、原子的でない更新、削除、挿入 | 採用。`START JOB [CROSS TENANT] { UPDATE ... \| DELETE ... \| INSERT INTO ... SELECT ... }` を専用の `StartJob` RPC で送る（[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)、[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)） |
 
 * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 多くの DB は `JOIN` を持つ。OsmiaDB は持たない。
   * 宣言した関係は、リンクでたどる（[リンクをたどる](expressions.ja.md#リンクをたどる)）。1 つの行と、それを指す行の一覧は、`ARRAY(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。宣言していない関係は、`EXISTS`、`IN`、スカラーのサブクエリで読む。そのため、関係の形ごとに、書き方が 1 つになる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
@@ -127,8 +128,8 @@ RETURNING id, updated_at;
 
 * クライアント側で AST を刈り取って最大 $2^N$ 通りの SQL 文字列を組み立てると、[文の統計](system-views.ja.md#文の統計)の `fingerprint` が爆発し、誤って必須の `WHERE` 条件が消えて全件更新・全件削除になる事故も防げない。そのため、省略を許す条件項と代入項だけを SQL 上で `OPTIONAL`（文脈キーワード）として宣言する。
 * `OPTIONAL` を書ける場所は、次の 2 か所に限る。それ以外の場所（`OR`・`NOT`・括弧 `(...)` の内側、`OPTIONAL` の入れ子、`SELECT` の選択リスト、`FILTER (WHERE ...)`、`CHECK` 制約など）に `OPTIONAL (...)` を書いた場合は、エラー（`SQL_SYNTAX`）とする。
-  1. **条件項 `OPTIONAL (<条件>)`：** `WHERE`（`SELECT`、`UPDATE`、`DELETE`、`INSERT ... ON CONFLICT DO UPDATE`、`EMIT ... FROM`、`REDRIVE FROM dead_letters()`）および `HAVING`（`SELECT`）の条件全体、または最上位の `AND` の直接の項。すべての項が `OPTIONAL` であり実行時にすべて省略された場合は、その `WHERE` または `HAVING` がないものとして扱う（`OPTIONAL` を付けない項は決して省略できない）。
-  2. **代入項 `OPTIONAL <列> = <式>`：** `UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` の `SET` 句の各代入項。
+  1. **条件項 `OPTIONAL (<条件>)`：** `WHERE`（`SELECT`、`UPDATE`、`DELETE`、`START JOB [CROSS TENANT] UPDATE`、`START JOB [CROSS TENANT] DELETE`、`INSERT ... ON CONFLICT DO UPDATE`、`EMIT ... FROM`、`REDRIVE FROM dead_letters()`）および `HAVING`（`SELECT`）の条件全体、または最上位の `AND` の直接の項。すべての項が `OPTIONAL` であり実行時にすべて省略された場合は、その `WHERE` または `HAVING` がないものとして扱う（`OPTIONAL` を付けない項は決して省略できない）。
+  2. **代入項 `OPTIONAL <列> = <式>`：** `UPDATE`、`START JOB [CROSS TENANT] UPDATE`、および `INSERT ... ON CONFLICT DO UPDATE` の `SET` 句の各代入項。
 * **制御パラメータ集合と All-or-Nothing 規則：**
   * 文の中で `OPTIONAL` の外（および `DEFAULT` のない `ORDER BY SWITCH $<パラメータ>`）に現れるすべてのパラメータの集合を必須パラメータ集合 $P_{\text{req}}$ とし、$i$ 番目の `OPTIONAL` 項の中に現れるパラメータの集合を $P_i$ としたとき、その項の制御パラメータ集合を $P_i^{\text{opt}} = P_i \setminus P_{\text{req}}$ と定める。
   * $P_i^{\text{opt}}$ が空集合となる `OPTIONAL` 項（パラメータを 1 つも含まない項や、必須パラメータだけを参照する項）は、省略の契機を持たない記述誤りであるためバインド時にエラー（`INVALID_REQUEST`）とする。
@@ -136,7 +137,7 @@ RETURNING id, updated_at;
 * **省略時および `NULL` 指定時の実行意味論：**
   * 省略された `WHERE` / `HAVING` の `OPTIONAL` 項は、単一列ビットマップ索引や主キーの走査、中の式やサブクエリ（相関サブクエリや `IN (<query>)` を含む）の評価、およびトランザクションの読んだ範囲（[競合の条件](transactions.ja.md#競合の条件)）への記録を一切行わない。
   * キーが存在し値として `null_value`（`NULL`）が渡された場合は省略とはならず、有効な項として通常の SQL 規則で評価する。これにより、`<列> IS NOT DISTINCT FROM $param`（未指定なら絞り込まず、`NULL` を渡せば `<列> IS NULL` で絞る）や `SET OPTIONAL <列> = $param`（未指定なら既存値を保ち、`NULL` を渡せば列を `NULL` にクリアする）の 3 値状態が 1 本の SQL で表現できる。
-  * `UPDATE ... SET` で実行時に有効な代入項が `0` 個になった場合（すべての `SET` 項が `OPTIONAL` で省略された場合）も、エラーとはせず `WHERE` の走査と読んだ範囲の記録を行い、一致した行の件数（[`assert`](#assert) の判定対象）と `RETURNING` の行を返す（行・生成列・索引・WAL への書き込みは行わず、書き込みバイト数は `0` とする。`INSERT ... ON CONFLICT DO UPDATE` で衝突時に有効な代入項が `0` 個になった場合も同様に、既存行を書き換えずに件数 `1` と `RETURNING` を返す）。ただし、バックグラウンドの `UPDATE ... IN BACKGROUND`（[書ける文](jobs.ja.md#書ける文)）では、登録時点で有効な代入項が `0` 個のリクエストはエラー（`INVALID_REQUEST`）とする。
+  * `UPDATE ... SET` で実行時に有効な代入項が `0` 個になった場合（すべての `SET` 項が `OPTIONAL` で省略された場合）も、エラーとはせず `WHERE` の走査と読んだ範囲の記録を行い、一致した行の件数（[`assert`](#assert) の判定対象）と `RETURNING` の行を返す（行・生成列・索引・WAL への書き込みは行わず、書き込みバイト数は `0` とする。`INSERT ... ON CONFLICT DO UPDATE` で衝突時に有効な代入項が `0` 個になった場合も同様に、既存行を書き換えずに件数 `1` と `RETURNING` を返す）。ただし、バックグラウンドの `START JOB [CROSS TENANT] UPDATE ...`（[書ける文](jobs.ja.md#書ける文)）では、登録時点で有効な代入項が `0` 個のリクエストはエラー（`INVALID_REQUEST`）とする。
 
 ### 時系列バケットの補完（`GROUP BY ... FILL`）
 
@@ -232,13 +233,13 @@ EXPLAIN <文>;
 
 ```sql
 EXPLAIN SELECT * FROM invoices WHERE status = $status ORDER BY id DESC;
-EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $customer_id IN BACKGROUND;
+EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $customer_id;
 ```
 
 `EXPLAIN` は、文がテーブル・Stream・Queue・Consumer をどう読むかを返す。使うキー・走査範囲と、トランザクション内で実行できる文における競合判定の範囲が分かる（[競合の条件](transactions.ja.md#競合の条件)）。
 
-* [`defs/statements.txtpb`](../../defs/statements.txtpb) で `explain: true` の区分の文に付けられる。それ以外の区分の文には、付けられない。
-* 文は、実行しない。そのため、どの文に付けても、クエリとして扱う。`Query` でも送れる（[文の送り方](#文の送り方)。ただし `CROSS TENANT <query>`・`FROM <consumer>`・`FROM <queue>`・`completed_events()` のように `Query` RPC 専用の読み取りを含む文の `EXPLAIN` は、元の文と同じく `Query` RPC でのみ実行でき、`ExecuteTx` と `Transaction` では `INVALID_REQUEST` とする）。
+* [`defs/statements.txtpb`](../../defs/statements.txtpb) で `explain: true` の区分の文（クエリ、テーブル DML、イベント操作、および DML のジョブ起動文に対する `EXPLAIN START JOB [CROSS TENANT] ...`）に付けられる。それ以外の区分の文（DDL や `START JOB ALTER TABLE ...` など）には、付けられない。
+* 文は、実行しない。そのため、どの文に付けても、クエリとして扱う。`Query` でも送れる（[文の送り方](#文の送り方)。ただし `CROSS TENANT <query>`・`START JOB CROSS TENANT`・`FROM <consumer>`・`FROM <queue>`・`completed_events()` のように `Query` RPC 専用の読み取りや横断指定を含む文の `EXPLAIN` は `Query` RPC でのみ実行でき、`ExecuteTx` と `Transaction` では `INVALID_REQUEST` とする）。
 * パラメータは、元の文と同じように渡す。必要な権限は、元の文と同じである。
 * 文が読むテーブル・Stream・Queue・Consumer ごとに、使用するキー（`PRIMARY_KEY`、`UNIQUE`、またはイベント系の走査キー）および単一列索引（絞り込み用の各索引および `ORDER BY` 用の索引）ごとに 1 行を返す。行は、対象が文に現れる順に並ぶ。1 つの読み取りで `PRIMARY_KEY` と 1 つ以上の単一列索引（`'INDEX'`）を併せて使う場合は、`PRIMARY_KEY` の行を先に置き、その後に `'INDEX'` の行を `key_name`（列名）の UTF-8 バイト順に並べる。サブクエリと `WITH` が読む対象も、含める。
 * **行にする読み取り（走査パスと `TX_CONFLICT` 項目の対応）：** 行にするのは、ストレージのキー範囲を走査するすべての読み取りである。`object_type` は常に `UPPER_SNAKE_CASE` のカタログオブジェクト種別（`'TABLE'`、`'STREAM'`、`'QUEUE'`、または `'CONSUMER'`）だけを返し、走査する索引や副空間の違いは `key_type` で直交して表す。すなわち、通常テーブル（`object_type = 'TABLE'`、`key_type` は `'PRIMARY_KEY'`・`'UNIQUE'`・`'INDEX'`）、Append-Only テーブル（`object_type = 'TABLE'`、`key_type = 'TIME_KEY'`）、`FROM <stream>`（`object_type = 'STREAM'`、`key_type = 'EVENT_SEQ'`）、`scheduled_events(<stream|queue>)`（`object_type` は `'STREAM'` または `'QUEUE'`、`key_type = 'VISIBLE_AT'`）、`dead_letters(<consumer|queue>)`（`object_type` は `'CONSUMER'` または `'QUEUE'`、`key_type = 'DEAD_LETTERED_AT'`。`REDRIVE FROM dead_letters()` と `DELETE FROM dead_letters()` の読み取りを含む）、ならびに `Query` RPC 専用の `FROM <consumer>`（`object_type = 'CONSUMER'`、`key_type` は `'ORDERING_KEY'`・`'DELIVERY_STATE'`・`'EVENT_SEQ'` のいずれか。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）、`FROM <queue>`（`object_type = 'QUEUE'`、`key_type` は `'ORDERING_KEY'`・`'DELIVERY_STATE'`・`'EVENT_SEQ'` のいずれか）、および `completed_events(<consumer|queue>)`（`object_type` は `'CONSUMER'` または `'QUEUE'`、`key_type = 'COMPLETED_AT'`）である（トランザクション内で実行できる読み取りの行は、[競合の条件](transactions.ja.md#競合の条件)および[エラー](api.ja.md#エラー)の `TX_CONFLICT` メタデータと 1 対 1 で一致する。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。行にしないのは、`system.*` システムビューと `unnest` だけである。
@@ -277,12 +278,11 @@ EXPLAIN SELECT e.name,
 ## 文の結果
 
 * 各文は、件数を 1 つ返す。行を返す文は、行も返す。
-* トランザクションの各ステップ（`SqlStep`）では、件数を `StepResult` の `count` で返し、行を `rows` で返す。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#outbox-の一時停止と手動破棄) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* トランザクションの各ステップ（`SqlStep`）では、件数を `StepResult` の `count` で返し、行を `rows` で返す。`Query` RPC は、行だけを返す。`StartJob` RPC は件数も行も持たず、`StartJobResponse.job_id`（`UUID` の標準形式文字列）と `replayed`（`bool`）を返す（[登録](jobs.ja.md#登録)）。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#outbox-の一時停止と手動破棄) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * 文ごとの件数と行の定義は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * `INSERT` の `DO NOTHING` と `DO UPDATE` は、[upsert](#upsert)にある。
 * 結果の列のうち、`AS` がないものの列名は、列への参照、単純な `.` チェーン `a.b.c`（既定名 `c`）、および複数項目射影 `a.b.(...)`（既定名 `b`）ではその末尾の名前とし（[リンクをたどる](expressions.ja.md#リンクをたどる)）、それ以外の式では空の文字列とする。任意の演算式の字面から名前を作ると、同じ意味の文でも書き方によって名前が変わるためである。
-* `IN BACKGROUND` を付けた文は、件数を持たない。`job_id`（`UUID`）の列を持つ行を 1 つ返す（[登録](jobs.ja.md#登録)）。`IN BACKGROUND` を付けた `UPDATE`、`DELETE`、`INSERT ... SELECT` と DDL が、これに当たる。
 * `UPDATE` では、値が変わらなかった行（すべての `SET` 項目が [`OPTIONAL`](#オプショナルな条件と代入optional) で省略された場合を含む）も数える。`WHERE version = $version` のような条件で対象行が存在・一致したかどうかを、件数で確かめられるようにするためである。
 
 ### `assert`
@@ -290,7 +290,7 @@ EXPLAIN SELECT e.name,
 * `assert` は、トランザクションの各ステップ（`SqlStep`）が返す件数（`StepResult.count`）に付ける条件である。条件は `count_eq`（ちょうど n）、`count_min`（n 以上）、`count_max`（n 以下）のどれか 1 つとする。
 * `assert` は、そのステップの文を実行した時点の `count` で判定する。
 * 件数が条件を満たさなければ、トランザクション全体をアボートする（`ASSERTION_FAILED`）。
-* 件数を持たない SQL 文（`IN BACKGROUND` を付けたジョブ登録など）のステップに `assert` を付けた場合は、エラー（`INVALID_REQUEST`）とする。
+* 件数を持たない SQL 文（`TRUNCATE TABLE` や `PURGE TENANT` など、[`defs/statements.txtpb`](../../defs/statements.txtpb) で `count` を持たない文）のステップに `assert` を付けた場合は、エラー（`INVALID_REQUEST`）とする。
 * この判定は、ステップを実行した後に、その結果で行う。そのため、ステップそのものが失敗した場合は、そのエラーを返す。件数を持つかどうかを実行結果で決めれば、文の種類から決める規則を別に持たなくてよいためである。
 * 条件を持たない `assert` は、エラー（`INVALID_REQUEST`）とする。何も確かめない `assert` は、送り手の誤りであることが多いためである。
 * `assert` は、一括トランザクション（`ExecuteTxRequest.steps`）でも対話型トランザクション（`TransactionRequest.execute` および `CommitTx.steps`）でも同じ規則で使える。

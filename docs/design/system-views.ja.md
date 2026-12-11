@@ -51,7 +51,7 @@
 
 Meta Shard のカタログに記録されたマイグレーションの版ごとに 1 行を返す（[記録](migrations.ja.md#記録)）。
 
-* 列は、`version`（`UINT64`）、`name`（`STRING`）、`checksum`（`STRING`）、`state`（`STRING`：`'APPLYING'`、`'APPLIED'`、`'RUNNING'`、`'PAUSED'`、`'FAILED'`、`'KILLED'`）、`applied_at`（`TIMESTAMP`）、`job_id`（`Nullable(UUID)`）であり、閲覧範囲は `authenticated`（テナントに縛られた JWT からは閲覧不可。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`version`（`UINT64`）、`name`（`STRING`）、`checksum`（`STRING`）、`state`（`STRING`：`'APPLYING'`、`'APPLIED'`、`'RUNNING'`、`'PAUSED'`、`'FAILED'`、`'KILLED'`）、`attempt`（`UINT64`）、`applied_at`（`TIMESTAMP`）、`job_id`（`Nullable(UUID)`）であり、閲覧範囲は `authenticated`（テナントに縛られた JWT からは閲覧不可。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.types`
 
@@ -170,12 +170,12 @@ Schedule ごとに 1 行を返す（[Schedule](schedules.ja.md)）。
 
 * 高可用性構成では、入口ノードが Meta Shard（DDL のジョブと全テナント横断の DML のジョブ）、Global Shard（`GLOBAL` および `SHARED` テーブルの DML のジョブ）、および各 Tenant Shard（単一テナントの DML のジョブ）へ並列に問い合わせて集約して返す。
 * DML のジョブの `statement` の形は、[文の形](#文の形)にある。
-* `tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）と `tenant`（`Nullable(STRING)`）は、登録したトランザクションに指定されたテナントの型と ID である。DDL のジョブ、非テナントの DML のジョブ、および全テナント横断の DML のジョブではどちらも `NULL` となる。
+* `tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）と `tenant`（`Nullable(STRING)`）は、登録した `StartJob` リクエストに指定されたテナントの型と ID である。DDL のジョブ、非テナントの DML のジョブ、および全テナント横断の DML のジョブではどちらも `NULL` となる。
 * `failed_tenant_type`（`Nullable(STRING)`）と `failed_tenant`（`Nullable(STRING)`）は、DML のジョブがテナントごとの塊の実行中にエラーで `FAILED` になったときの、その塊のテナントの型と ID である。`state` が `'FAILED'` でないとき、DDL のジョブ、非テナントの DML のジョブ、およびテナントの塊に入る前のエラー（テーブルや列の削除、権限の取り消し、ディスクの空き不足）ではどちらも `NULL` となる（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.queries` と `KILL QUERY`
 
-現在実行中の `Query`・一括トランザクション・対話型トランザクションごとに 1 行を返す。
+現在実行中の `Query`・一括トランザクション（`ExecuteTx`・`ExecuteCatalogTx`）・対話型トランザクション（`Transaction`）・ジョブ登録リクエスト（`StartJob`）ごとに 1 行を返す。
 
 * テナントを指定した実行では `tenant_type`（`Nullable(STRING)`、`<schema>.<type>`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）と `tenant`（`Nullable(STRING)`）を返し、未指定の実行ではどちらも `NULL` とする。
 * `tag` は、[`tag`](api.ja.md#tag)にある。
@@ -230,7 +230,7 @@ GROUP BY fingerprint, statement, reason;
 
 ### 数え方
 
-* 対象は、`Query`、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、および `ExecuteCatalogTx` で実行したすべての SQL 文である。すべてのトランザクション操作が `SqlStep` に統一されているため、一括追記・イベント発行・未可視予約取り消し・DLQ 直接投入・決着も例外なく同じ規則で集計される。`Control` と `Extend`（トランザクション外 RPC）は、ここでは数えない。
+* 対象は、`Query`、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、`ExecuteCatalogTx`、および `StartJob` で実行したすべての SQL 文である。すべてのトランザクション操作とジョブ起動が SQL 文に統一されているため、一括追記・イベント発行・未可視予約取り消し・DLQ 直接投入・決着・ジョブ登録も例外なく同じ規則で集計される。`Control` と `Extend`（トランザクション外 RPC）は、ここでは数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
 * 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では、結果を返し終えるまでを含む。
 * 失敗として数えるのは、文の実行で起きた失敗だけである。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。

@@ -194,7 +194,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 ### 監査
 
 * 監査イベントは、`category` が `audit`、`event` が `audit`、`level` が `info` の行である。
-* トランザクションで送る対象の文（[監査](security.ja.md#監査)）は、そのトランザクションがコミットしたときに、文ごとに 1 行を出す。アボートしたトランザクションの文は、出さない。
+* トランザクションおよび `StartJob` で送る対象の文（[監査](security.ja.md#監査)）は、そのコミットまたはジョブ登録が確定したときに、文ごとに 1 行を出す（`dry_run = true` の実行や、アボート・失敗したリクエストの文は出さない）。
 * 運用制御の文は、成功したときに 1 行を出す。失敗した文は、出さない。
 * `--log-level` に関係なく、常に出す。
 * 行のフィールドの一覧は [`defs/events.txtpb`](../../defs/events.txtpb)（`audit`）にある。

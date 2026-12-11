@@ -268,7 +268,7 @@ FROM unnest($dlq_events) AS u(
 );
 ```
 
-* **目的と配信非経由（`EV-3`）：** 他の Consumer やワーカーへ一切配信することなく、指定した Consumer または Queue の DLQ へイベントを直接格納する。対象が存在しない（または Consumer でも Queue でもない）場合は `OBJECT_NOT_FOUND` とする。`ON CONFLICT` と `IN BACKGROUND` は指定できない（`INVALID_REQUEST`）。
+* **目的と配信非経由（`EV-3`）：** 他の Consumer やワーカーへ一切配信することなく、指定した Consumer または Queue の DLQ へイベントを直接格納する。対象が存在しない（または Consumer でも Queue でもない）場合は `OBJECT_NOT_FOUND` とする。`ON CONFLICT` と `START JOB` は指定できない（`INVALID_REQUEST`）。
 * **パーティション軸と必要な権限：** `TENANT KEY` 付き対象（`TENANT KEY` Stream 上の Consumer、または `TENANT KEY` Queue）では同じテナント型をリクエストの `tenant` に指定したトランザクションからのみ実行でき、グローバル対象ではテナント未指定（Global Shard）のトランザクションからのみ実行できる（合わない場合は `INVALID_REQUEST`）。必要な権限は対象 Consumer または Queue の `INSERT` 権限（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）である。
 * **書き込める列と既定値・検査：** `(<列>, ...)` は必須とし（省略は `SQL_SYNTAX`）、購読先 Stream または対象 Queue の非生成列（`TENANT KEY` 列の省略時自動補完と不一致時の `TENANT_MISMATCH`、省略した通常列への `DEFAULT` 適用、生成列の自動計算、`NOT NULL`・`CHECK` 制約の検証、および定義列と `_headers` の大きさの上限は同期 [`EMIT INTO`](streams.ja.md#emit) と同じ）に加えて、次の 8 個のシステム列を指定できる（それ以外の読み取り専用システム列 `_event_id`・`_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_schedule`・`_scheduled_at`・`_schedule_trigger`・`_caused_by`、生成列、または重複した列名を書いた場合は `INVALID_REQUEST`、存在しない列名は `OBJECT_NOT_FOUND`）。単独の `FROM unnest($<名前>) AS <別名>(<列>, ...)` ではテーブルへの `INSERT` と同じく `<別名>` の列型を省略できる（[配列を行に展開する](expressions.ja.md#配列を行に展開する)）。
   * `_ordering_key`（`Nullable(STRING)`、省略時 `NULL`）

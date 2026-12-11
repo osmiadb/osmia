@@ -90,9 +90,10 @@ CREATE TABLE tasks (
   created_at TIMESTAMP DEFAULT NOW(),
   ...
   PRIMARY KEY (id),
-  LINK project (project_id) TO projects, -- . でたどる宣言的リンク（ENFORCED で参照強制と自動索引）
+  LINK project (project_id) TO projects, -- . でたどる宣言的リンク（ENFORCED で参照整合性を強制）
   UNIQUE (number),
-  INDEX (status),                        -- 単一列の索引（名前も ASC/DESC も不要）
+  INDEX (project_id),                    -- 単一列の索引（名前も ASC/DESC も不要）
+  INDEX (status),
   INDEX (created_at)
 ) TENANT KEY (tenant_id);
 
@@ -165,7 +166,7 @@ COMMIT;
 
 ### 3. `JOIN` なしで関連データを読み、そのままページングする
 
-`tasks` に `LINK project (project_id) TO projects`、`subtasks` に `LINK task (task_id) TO tasks` と宣言してあるので、`.` で親をたどり（`t.project.(id, name)` のような複数項目射影を含む）、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。同一テナントの通常テーブル間のリンクに `ENFORCED` を付ければ、参照整合性の検査と逆引き用インデックスの自動維持も行われます。
+`tasks` に `LINK project (project_id) TO projects`、`subtasks` に `LINK task (task_id) TO tasks` と宣言してあるので、`.` で親をたどり（`t.project.(id, name)` のような複数項目射影を含む）、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。同一テナントの通常テーブル間のリンクに `ENFORCED` を付ければ、参照整合性の検査も行われます。
 
 ```sql
 SELECT t.number,
@@ -219,7 +220,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### シンプルで予測可能なクエリとインデックス
 
 * **複合インデックスも、列の並び順も、`ASC`/`DESC` も不要。** 検索やソートに使う列ごとに、`CREATE TABLE` 内で `INDEX (<列>)` を宣言するだけです。OsmiaDB が読み取り時に単一列インデックスを自動で組み合わせる（`AND`・`OR`・`NOT`・`ORDER BY`）ため、一覧画面でフィルタとソートを自由に組み合わせても大量の複合インデックスを保守せずに済みます。
-* **データ量に左右されない実行計画と実用的な索引機能。** 使うインデックスはデータ量や統計ではなく SQL とスキーマだけで決まるため、開発環境では速かったクエリが本番の大規模テナントや偏った条件で遅い `ORDER BY ... LIMIT` 走査へ勝手に切り替わることがなく、インデックスヒントも不要です。`LINK` リンクには自動で索引が付き、`Array(T)` 列の multi-valued index や、`STORED` 生成列による JSON フィールド索引・条件付きユニーク制約（未削除ユーザーだけのユニークな `email` など）も素直に書けます。
+* **データ量に左右されない実行計画と実用的な索引機能。** 使うインデックスはデータ量や統計ではなく SQL とスキーマだけで決まるため、開発環境では速かったクエリが本番の大規模テナントや偏った条件で遅い `ORDER BY ... LIMIT` 走査へ勝手に切り替わることがなく、インデックスヒントも不要です。`LINK` をまたぐ絞り込みも単一列インデックスと自動で結合され、`Array(T)` 列の multi-valued index や、`STORED` 生成列による JSON フィールド索引・条件付きユニーク制約（未削除ユーザーだけのユニークな `email` など）も素直に書けます。
 * **ネイティブのカーソルページネーション。** 順序付きの `SELECT` なら、そのまま `page_size` と不透明な `page_token` で前後にページングできます。OsmiaDB が一意の並び順キーを自動で補い、行の削除やインデックス変更が起きてもトークンが壊れません。
 
 ### 安心して任せられるバックグラウンド処理

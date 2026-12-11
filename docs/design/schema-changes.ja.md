@@ -69,7 +69,7 @@ ALTER QUEUE <queue> <操作>;
 | `ALTER COLUMN <列> RENAME FIELD <フィールド> TO <名前>` | フィールドの名前を変える |
 | `ALTER COLUMN <列> DROP FIELD <フィールド>` | フィールドを消す |
 | `ADD INDEX (<列>)` | 単一列の索引を足す（テーブルのみ） |
-| `DROP INDEX (<列>)` | 単一列の索引を消す（テーブルのみ） |
+| `DROP INDEX (<列>)` | 単一列の索引を消す（テーブルのみ。非主キー前方一致の `LINK ... ENFORCED` が必要としている列では `DEPENDENTS_EXIST`。[リンクと索引](tables.ja.md#リンクと索引)） |
 | `REBUILD INDEX (<列>)` | 単一列の索引を、最新のキーの符号化の版で作り直す（通常テーブルのみ） |
 | `ADD LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` | リンクを足す（既定の `LINK` は通常テーブル・Append-Only テーブル・Stream・Queue 共通、`ENFORCED` は同一書き込みシャードの通常テーブル間のみ。[リンク](tables.ja.md#リンク)） |
 | `DROP LINK <リンク名>` | リンクを消す（通常テーブル・Append-Only テーブル・Stream・Queue 共通） |
@@ -101,8 +101,8 @@ ALTER QUEUE <queue> <操作>;
 | すぐ終わる | `Nullable` の列の追加、定数または `NOW()` を既定値にした列の追加 | テーブル・Stream・Queue の大きさによらず、すぐ終わる。既存の行とイベントは、足した列の値として、既定値を持つ（既定値のない `Nullable` の列では `NULL`）。`NOW()` の場合は、既存のすべての行とイベントに、DDL を実行した時刻を入れる |
 | | 列の削除 | すぐに見えなくなる。行やイベントに残る値の扱いは、[領域の回収](#領域の回収)にある。参照されている列の規則は、[参照されている列](#参照されている列)にある。削除した列の ID の扱いは、[ID の規則](architecture.ja.md#id-の規則)にある |
 | | 名目型と、その基底スカラー型の間の、`NULL` の可否を変えない変更（`B` ⇔ `M`、`Nullable(B)` ⇔ `Nullable(M)`。ただし `TENANT KEY` 列と、`STRING` ⇔ `STRING` 基底のテナント型のうち文字種制約が加わる向きを除く） | 行・イベントと索引を書き直さない。物理表現と順序が基底型と同一であるためである（[名目型](types.ja.md#名目型)）。`LINK` の構成列と対象主キー列の型の一致検査は、`ExecuteCatalogTx` の終わりで行う（[参照されている列](#参照されている列)） |
-| | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`） | 既存行・イベントの検査や自動索引の作成を行わず、通常テーブル・Append-Only テーブル・Stream・Queue のすべてで即座に終わる（`IN BACKGROUND` は書けない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空の通常テーブルへの `ADD LINK ... ENFORCED` も即座に終わる） |
-| | リンクの削除（`DROP LINK`） | 強制リンク（`LINK ... ENFORCED`）では参照検査が止まり、構成列のうち他の非主キー先頭一致の強制リンクにも明示の `INDEX (<列>)` にも使われていない列の自動ビットマップ索引を消す（[リンクの自動索引](tables.ja.md#リンクの自動索引)） |
+| | 既定のリンクの追加（`ENFORCED` なしの `ADD LINK`） | 既存行・イベントの検査を行わず、通常テーブル・Append-Only テーブル・Stream・Queue のすべてで即座に終わる（`IN BACKGROUND` は書けない。なお、同じ `ExecuteCatalogTx` 内で新規作成した空の通常テーブルへの `ADD LINK ... ENFORCED` も、必要な構成列の `INDEX (<列>)` がそろっていれば即座に終わる） |
+| | リンクの削除（`DROP LINK`） | カタログからリンク定義を即座に消す（強制リンク `LINK ... ENFORCED` では参照検査も止まる。構成列の `INDEX (<列>)` は自動では消さない。[リンクと索引](tables.ja.md#リンクと索引)） |
 | | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルと列の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの TTL 処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする） | |
 | | `DECIMAL` の桁を広げる（`DECIMAL(12, 2)` を `DECIMAL(18, 2)` にする） | 小数点以下の桁数は変えられない。行・イベントと索引を書き直さないための符号化の規則は、[値の符号化](architecture.ja.md#値の符号化)にある |
@@ -112,7 +112,7 @@ ALTER QUEUE <queue> <操作>;
 | バックグラウンドで処理する（テーブルのみ） | 索引の作成、ユニーク制約の追加 | 作成中も、テーブルへの読み書きは止まらない。完了した時点で、すべての行が索引に入っている。違反する行があれば取り消して、エラー（`UNIQUE_VIOLATION`）を返す |
 | | `NULL` を許さないように変える、既存列を参照する `CHECK` 制約の追加、`STRING`（または `Nullable(STRING)`）から `STRING` 基底のテナント型（またはその `Nullable`）への変更 | 既存の行を検証する。違反があれば取り消して、エラー（`NOT_NULL_VIOLATION`、`CHECK_VIOLATION`、または `INVALID_VALUE`）を返す |
 | | `uuidv7()` か `uuidv4()` を既定値にした列の追加、生成列の追加 | 既存の行に値を埋める |
-| | 強制リンクの追加（`ADD LINK ... ENFORCED`、既存の通常テーブルのみ） | 既存のすべての行（全構成列が非 `NULL` の行）が対象の行を指しているか確かめ、リンク全体が主キーの先頭と一致しない場合は構成列ごとの単一列ビットマップ索引（未作成の列のみ）を作る（[リンク](tables.ja.md#リンク)）。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
+| | 強制リンクの追加（`ADD LINK ... ENFORCED`、既存の通常テーブルのみ） | リンク全体が主キーの先頭と一致しない場合は必要な構成列の `INDEX (<列>)` がすでにあることを確かめたうえで（なければ `INVALID_REQUEST`。[リンクと索引](tables.ja.md#リンクと索引)）、既存のすべての行（全構成列が非 `NULL` の行）が対象の行を指しているか確かめる（[リンク](tables.ja.md#リンク)）。ない行を指す行があれば取り消して、エラー（`REFERENCE_VIOLATION`）を返す |
 | | `AUTO_INCREMENT` の列の追加 | 既存の行に、主キーの順に番号を振る。`TENANT KEY` を宣言したテーブルでは、テナントごとに振る。ジョブの間に挿入した行の番号が、間に入ることがある |
 | | 索引とユニーク制約の作り直し | 作り直しの間も、テーブルへの読み書きは止まらない。成功したときに、古いものと入れ替える（[キーの符号化の版](architecture.ja.md#キーの符号化の版)） |
 | できない | 主キーの変更、`TENANT KEY` の変更、`SHARED` の変更、`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の変更、Stream と Queue の種別切り替え | 変える操作は、持たない（[主キーと `TENANT KEY`](#主キーと-tenant-key)、[Queue から Stream への移行](queues.ja.md#queue-から-stream-への移行)） |
@@ -262,8 +262,8 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 DDL によって削除されたオブジェクトや索引のデータは、Schema Lease の遷移が `ABSENT` に到達したカタログ版を各データシャードが適用するエントリで、ストレージの範囲の削除により回収する。消し方と、それより前のスナップショットからの読み取りは、[スナップショットと範囲の削除](architecture.ja.md#スナップショットと範囲の削除)にある。
 
 * 消す範囲と、消す時点は、次のとおりである。範囲は、[キーの種類](architecture.ja.md#キーの種類)にある。
-  * オブジェクトや要素の削除で消えるキーの範囲（テーブルの行と Row ID 対応表、`ALTER TABLE ... DROP INDEX`・`DROP LINK` で不要になった自動索引・`DROP COLUMN` で一緒に消える単一列索引を含む索引のエントリ、ユニーク制約の削除を含むユニーク制約のエントリ、`DROP COLUMN` を含む `AUTO_INCREMENT` の列のカウンタ、Stream と Queue のセグメントおよび索引、Consumer と Queue の消費状態、Schedule の状態、および Append-Only テーブルの `columnar_seq`・`columnar_tombstone`・`columnar_subject_tombstone` と `.cpart`）。Meta Shard で削除が確定し、Schema Lease の満了を経て `ABSENT` になったカタログ版を各データシャードが適用するエントリで消す。
-  * 作り直しが入れ替えた古い索引と古いユニーク制約のエントリ（[キーの符号化の版](architecture.ja.md#キーの符号化の版)）、および失敗または強制終了した DDL ジョブ（`ADD LINK ... ENFORCED IN BACKGROUND` が新規に作っていた未共有の自動索引を含む）が作っていた途中の索引・制約のエントリ（[ジョブの種類](jobs.ja.md#ジョブの種類)）。同様に、不要化が確定したカタログ版を各データシャードが適用するエントリで消す。
+  * オブジェクトや要素の削除で消えるキーの範囲（テーブルの行と Row ID 対応表、`ALTER TABLE ... DROP INDEX`・`DROP COLUMN` で一緒に消える単一列索引を含む索引のエントリ、ユニーク制約の削除を含むユニーク制約のエントリ、`DROP COLUMN` を含む `AUTO_INCREMENT` の列のカウンタ、Stream と Queue のセグメントおよび索引、Consumer と Queue の消費状態、Schedule の状態、および Append-Only テーブルの `columnar_seq`・`columnar_tombstone`・`columnar_subject_tombstone` と `.cpart`）。Meta Shard で削除が確定し、Schema Lease の満了を経て `ABSENT` になったカタログ版を各データシャードが適用するエントリで消す。
+  * 作り直しが入れ替えた古い索引と古いユニーク制約のエントリ（[キーの符号化の版](architecture.ja.md#キーの符号化の版)）、および失敗または強制終了した DDL ジョブが作っていた途中の索引・制約のエントリ（[ジョブの種類](jobs.ja.md#ジョブの種類)）。同様に、不要化が確定したカタログ版を各データシャードが適用するエントリで消す。
 * 各データシャードの範囲削除を「`ABSENT` 遷移の適用エントリ」で決定論的に実行することで、シャード内の全レプリカと復元後の状態が完全に一致し（OP-3）、2 相コミットなしで領域回収を完結できる。
 * `TRUNCATE TABLE` と `PURGE TENANT` は単一シャード内の DML であるため、そのコミットのエントリで即座に範囲を消す（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。消したデータが、ディスク、WAL、バックアップから消えるまでの上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)にある。
 * 削除した列の値は、行やイベントの中にあり、範囲を持たない。そのため、列の削除が消す範囲は、`AUTO_INCREMENT` の列のカウンタだけである。

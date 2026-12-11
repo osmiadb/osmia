@@ -94,10 +94,9 @@ Meta Shard のカタログに記録されたマイグレーションの版ごと
 
 ### `system.indexes`
 
-テーブルが保持する単一列のセカンダリ索引ごとに 1 行を返す。索引は名前を持たず、`(schema_name, table_name, column_name)` で一意に識別する。
+テーブルに宣言された単一列のセカンダリ索引（`INDEX (<列>)`）ごとに 1 行を返す。索引は名前を持たず、`(schema_name, table_name, column_name)` で一意に識別する。
 
-* `column_name` は索引が張られた列の名前、`multi_valued` は `Array(T)` の列に対する索引かどうか、`key_encoding_version`（`Nullable(UINT64)`、Append-Only テーブルでは `NULL`）は[キーの符号化の版](architecture.ja.md#キーの符号化の版)を返す。
-* 明示の `INDEX (<列>)` だけでなく、リンク全体が主キーの先頭と一致しない強制リンク（`LINK ... ENFORCED`）が自動維持する単一列ビットマップ索引（および両者で共有される 1 本の索引）も含める（[リンクの自動索引](tables.ja.md#リンクの自動索引)）。明示の宣言によるかどうかを `is_explicit`（`BOOL`）で、`LINK ... ENFORCED` により維持されているかどうかを `is_link_auto`（`BOOL`）で返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* `column_name` は索引が張られた列の名前、`multi_valued` は `Array(T)` の列に対する索引かどうか、`key_encoding_version`（`Nullable(UINT64)`、Append-Only テーブルでは `NULL`）は[キーの符号化の版](architecture.ja.md#キーの符号化の版)を返す（暗黙の自動索引を持たないため、旧 `is_explicit` と `is_link_auto` は実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) から除く）。
 
 ### `system.links`
 

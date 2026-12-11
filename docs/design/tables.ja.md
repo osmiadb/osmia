@@ -106,7 +106,8 @@ CREATE TABLE projects (
   name      STRING,
   status    STRING,
   PRIMARY KEY (id),
-  LINK owner (owner_id) TO users ENFORCED
+  LINK owner (owner_id) TO users ENFORCED,
+  INDEX (owner_id)
 ) TENANT KEY (tenant_id);
 
 CREATE TABLE milestones (
@@ -128,7 +129,9 @@ CREATE TABLE tasks (
   PRIMARY KEY (id),
   LINK project   (project_id)               TO projects   ENFORCED,
   LINK milestone (project_id, milestone_no) TO milestones ENFORCED,
-  LINK assignee  (assignee_id)              TO users
+  LINK assignee  (assignee_id)              TO users,
+  INDEX (project_id),
+  INDEX (milestone_no)
 ) TENANT KEY (tenant_id);
 
 CREATE TABLE employees (
@@ -137,13 +140,14 @@ CREATE TABLE employees (
   name       STRING,
   manager_id Nullable(user_id),
   PRIMARY KEY (id),
-  LINK manager (manager_id) TO employees ENFORCED
+  LINK manager (manager_id) TO employees ENFORCED,
+  INDEX (manager_id)
 ) TENANT KEY (tenant_id);
 ```
 
 * 要素 `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` は、平坦な 1 つ以上の通常列の上に、対象通常テーブルの主キーへの参照関係（リンク）を宣言する。指される行を親、指す行（またはイベント）を子と呼ぶ。独立した参照用の列型やタプル列は作らず、ID 型の区別は [`CREATE TYPE`](types.ja.md#名目型) で、読み取りパス導出（既定の `LINK`）と参照整合性の強制（`LINK ... ENFORCED`）は `LINK` の加算的な修飾で直交して表す。
-  * **既定のリンク（`ENFORCED` なし、通常テーブル・Append-Only テーブル・Stream・Queue 共通）：** 対象通常テーブル（同じスコープの通常テーブル、または `SHARED` 共有マスタテーブル。ただし `SHARED` テーブルから非 `SHARED` の `GLOBAL` テーブルへのリンクは不可）への単方向の読み取りパスを宣言する。書き込み時・削除時の存在検査も自動索引の作成も行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
-  * **強制リンク（`LINK ... ENFORCED`、通常テーブルのみ）：** 同一合意シャード内の通常テーブルどうし（同一テナント型の `TENANT` テーブルどうし、`SHARED` テーブルどうし、`GLOBAL` テーブルどうし、および単一 Global Shard で共に合意される `GLOBAL` 通常テーブルから `SHARED` 通常テーブルへの参照）について、読み取りパスに加えて参照整合性を強制する。DB は書き込み時に指す行があること、および親の削除・主キー変更時に指している子が残っていないことを確かめ（[リンクの検査](#リンクの検査)）、必要な単一列ビットマップ索引を自動で保つ（[リンクの自動索引](#リンクの自動索引)）。
+  * **既定のリンク（`ENFORCED` なし、通常テーブル・Append-Only テーブル・Stream・Queue 共通）：** 対象通常テーブル（同じスコープの通常テーブル、または `SHARED` 共有マスタテーブル。ただし `SHARED` テーブルから非 `SHARED` の `GLOBAL` テーブルへのリンクは不可）への単方向の読み取りパスを宣言する。書き込み時・削除時の存在検査を行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * **強制リンク（`LINK ... ENFORCED`、通常テーブルのみ）：** 同一合意シャード内の通常テーブルどうし（同一テナント型の `TENANT` テーブルどうし、`SHARED` テーブルどうし、`GLOBAL` テーブルどうし、および単一 Global Shard で共に合意される `GLOBAL` 通常テーブルから `SHARED` 通常テーブルへの参照）について、読み取りパスに加えて参照整合性を強制する。DB は書き込み時に指す行があること、および親の削除・主キー変更時に指している子が残っていないことを確かめる（[リンクの検査](#リンクの検査)）。リンク全体が主キーの前方一致でない強制リンクでは、構成列の明示的な `INDEX (<列>)` を必須とする（[リンクと索引](#リンクと索引)）。
 * 文は `<別名>.<リンク名>` を起点に `.` や複数項目射影 `.(...)` で親をたどり（[リンクをたどる](expressions.ja.md#リンクをたどる)）、子の一覧は `ARRAY(<query>)`、0..1 件の関連行はスカラーサブクエリ `(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。`SELECT *` および `<table>.*` の出力には列だけが含まれ、`<リンク名>` は含まれない。
 * `<リンク名>` は、同じテーブル・Stream・Queue の列名（Stream と Queue では `_` 始まりのシステム列を含む）および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
 * 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = $invoice_id` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
@@ -158,7 +162,7 @@ CREATE TABLE employees (
 
 ### リンクの検査
 
-以下の書き込み時・削除時の検査と自動索引は、**強制リンク（`LINK ... ENFORCED`）にのみ適用**する（`ENFORCED` を付けない既定の `LINK` は書き込み・削除の検査も自動索引の作成も行わない）。
+以下の書き込み時・削除時の検査は、**強制リンク（`LINK ... ENFORCED`）にのみ適用**する（`ENFORCED` を付けない既定の `LINK` は書き込み・削除の検査を行わない）。
 
 * **部分 `NULL` と存在強制：**
   * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。
@@ -173,16 +177,15 @@ CREATE TABLE employees (
 * 検査が読むキーは、トランザクションの読んだ範囲に入る（[競合の条件](transactions.ja.md#競合の条件)）。そのため、親の削除と、その親を指す子の挿入を並行に実行すると、競合する。コミットした状態では、すべての非 `NULL` リンクが、実在する行を指す。
 * 検査には、対象のテーブルの権限は要らない（[リンクと権限](security.ja.md#リンクと権限)）。
 
-### リンクの自動索引
+### リンクと索引
 
-* 親の削除・主キー更新時の `DEPENDENTS_EXIST` 検査、および関係をまたぐ絞り込み・逆引きは、リンクの構成列の索引を使う。
-* **リンク全体の主キー前方一致判定：** リンクの構成列リスト `(c_1, ..., c_k)` が、そのテーブル自身の `PRIMARY KEY` の先頭 `k` 列と順序まで一致する場合、そのリンクは主キーそのものを索引として使うため、自動のビットマップ索引を **1 本も作らない**。
-  * 例：上の `milestones` の `LINK project (project_id)` や、孫テーブル `PRIMARY KEY (invoice_id, line_no, tax_code)` の `LINK line (invoice_id, line_no)` は、リンク全体が主キーの前方一致であるため追加の索引書き込みはゼロになる。
-* **非一致リンクの構成列に対する列単位の共有ビットマップ索引：** リンクの構成列リストが自テーブルの `PRIMARY KEY` の前方一致でない場合、DB はそのリンクの**すべての構成列**（単一列の `PRIMARY KEY` 列を除く。その列は `PRIMARY_KEY` をそのまま使う）それぞれについて、単一列ビットマップ索引（[索引](#索引)）を自動で保つ。
-  * 複数のリンクが同じ列を共有している場合や、同じ列に明示的な `INDEX (<列>)` が宣言されている場合でも、物理的に維持される単一列ビットマップ索引は **列ごとに最大 1 本** とし、それらで共有する。
-  * 注意：たとえば `PRIMARY KEY (project_id, id)` のテーブルに `LINK milestone (project_id, milestone_no) TO milestones` を宣言した場合、リンク全体は主キーの前方一致ではないため、先頭列と重なる `project_id` にも `milestone_no` にも単一列ビットマップ索引が維持される。これにより、`milestones` の 1 行削除時の検査を 2 本のビットマップの交差だけで行える。
-* 自動で維持される単一列ビットマップ索引は、通常の `INDEX (<列>)` とまったく同じ構造を持ち、他の列の条件とのビットマップ集合演算や `ORDER BY` にもそのまま使われる（[索引の選び方](sql.ja.md#索引の選び方)）。`EXPLAIN` は明示・自動を区別せず、`key_type` が `'INDEX'`、`key_name` が列名の行で示す（[`EXPLAIN`](sql.ja.md#explain)）。
-* 自動索引は、その列を必要とする非主キー前方一致のリンクがすべて削除され、かつ明示的な `INDEX (<列>)` も宣言されていない状態になったときに自動で消える。物理的に存在する単一列ビットマップ索引は、列ごとに 1 つだけテーブルの索引と一意制約の上限に数える（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+* リンクの宣言（既定の `LINK` および `LINK ... ENFORCED`）は、暗黙の自動索引を一切作らない。物理的な単一列ビットマップ索引は、すべて明示的な `INDEX (<列>)` によってのみ作成・削除される（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
+* **既定の非強制 `LINK` と索引：** 構成列への `INDEX (<列>)` は任意とする。選択リストで `<別名>.<リンク名>.<列>` や `.(...)` を引く読み取りは対象テーブルの `PRIMARY KEY` を使うため、子側の索引を必要としない。構成列やリンク先の条件（`WHERE t.<リンク>.<列> = ...`）で子テーブルを絞り込むクエリを高速化したい列にだけ `INDEX (<列>)` を宣言する（[索引の選び方](sql.ja.md#索引の選び方)）。
+* **強制リンク（`LINK ... ENFORCED`）の索引条件：** 親の削除・主キー更新時の `DEPENDENTS_EXIST` 検査を全件走査なしで行うため、`CREATE TABLE` および `ALTER TABLE ... ADD LINK ... ENFORCED` は構成列が次のいずれかを満たすことを必須とし、満たさない場合はエラー（`INVALID_REQUEST`）とする。
+  1. **リンク全体の主キー前方一致：** リンクの構成列リスト `(c_1, ..., c_k)` が、そのテーブル自身の `PRIMARY KEY` の先頭 `k` 列と順序まで一致している場合。主キーそのものを索引として使うため、追加の `INDEX (<列>)` は要らない（例：上の `milestones` の `LINK project (project_id) TO projects ENFORCED` や、孫テーブル `PRIMARY KEY (invoice_id, line_no, tax_code)` の `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED`）。
+  2. **各構成列の単一列ビットマップ索引：** リンクの構成列リストが自テーブルの `PRIMARY KEY` の前方一致でない場合、そのリンクの**すべての構成列**（単一列の `PRIMARY KEY` 列を除く。その列は `PRIMARY_KEY` をそのまま使う）それぞれに、明示的な単一列ビットマップ索引 `INDEX (<列>)`（[索引](#索引)）が宣言されていること（`CREATE TABLE` 内での `LINK ... ENFORCED` と `INDEX (<列>)` の記述順は問わない）。
+     * 注意：たとえば `PRIMARY KEY (project_id, id)` のテーブルに `LINK milestone (project_id, milestone_no) TO milestones ENFORCED` を宣言する場合、リンク全体は主キーの前方一致ではないため、先頭列と重なる `project_id` にも `milestone_no` にも `INDEX` が要る。これにより、`milestones` の 1 行削除時の検査を 2 本のビットマップの交差だけで行える。
+* 非主キー前方一致の `LINK ... ENFORCED` が必要としている列（単一列の `PRIMARY KEY` 列を除く）に対する `ALTER TABLE ... DROP INDEX (<列>)` は、エラー（`DEPENDENTS_EXIST`、`objectType` は `link`、`objectName` は `<テーブル>.<リンク名>`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。先に該当する強制リンクを `DROP LINK` すれば（同じ `ExecuteCatalogTx` 内で `DROP LINK` の後に `DROP INDEX` を並べる場合を含む）削除でき、`DROP LINK` 自体は構成列の `INDEX (<列>)` を自動では消さない。
 
 ## 索引
 
@@ -207,8 +210,8 @@ CREATE TABLE invoices (
 * 索引は**単一列のみ**とし、名前や `ASC` / `DESC` の並び順指定は持たない。複数列の複合セカンダリ索引は持たない。
   * 理由：列の並び順や向きを覚える負担と、フィルタ列×ソート列の組み合わせ爆発をなくすためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。検索や並べ替えに使う列ごとに `INDEX (<列>)` を 1 つ宣言するだけでよい。
 * 通常テーブルの索引は、行ごとに DB が内部で付与する密な単調増加整数（Row ID。テーブルとテナントの組ごとに採番し、更新で変わらず、削除後に再利用しない。利用者からは見えない）に対する**ビットマップ索引**として保持する。値から `row_id` の集合を引く向きと、`row_id` から値を引く向きの 2 つを持ち、読み取り時に複数列の条件を集合演算（`AND`、`OR`、`NOT`）で結合し、`ORDER BY` の列の索引で並べ替える（[索引の選び方](sql.ja.md#索引の選び方)）。
-* 1 つの列に宣言できる明示的な `INDEX (<列>)` は最大 1 つとする。同じ列への重複した `INDEX (<列>)`、および単一列の主キー列への `INDEX (<列>)` はエラー（`INVALID_REQUEST`）とする。複合主キーの各列、および単一列の主キー列を除く [`LINK`](#リンクの自動索引) の構成列には宣言でき、`LINK` の自動索引がある列では物理的に 1 本の単一列ビットマップ索引を共有する。
-* 索引に使える型は、[型の一覧と能力](types.ja.md#型の一覧と能力)に従う。索引の 1 つの値の大きさの上限（4 KiB）と 1 テーブルあたりの上限（一意制約・`LINK` 自動索引と合わせて 64）は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
+* 1 つの列に宣言できる `INDEX (<列>)` は最大 1 つとする。同じ列への重複した `INDEX (<列>)`、および単一列の主キー列への `INDEX (<列>)` はエラー（`INVALID_REQUEST`）とする。複合主キーの各列、および単一列の主キー列を除く [`LINK`](#リンクと索引) の構成列には宣言できる。
+* 索引に使える型は、[型の一覧と能力](types.ja.md#型の一覧と能力)に従う。索引の 1 つの値の大きさの上限（4 KiB）と 1 テーブルあたりの上限（一意制約と合わせて 64）は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 * 索引は、読み取りの速度だけを変え、読み取りの結果および文の受理・拒否を変えない。索引を使った読み取りは、使わない読み取りと同じ結果を返す。
 * 使う索引は、文の字面とスキーマだけで決まる。統計情報にはよらない。索引を指定するヒント構文は持たない（[SQL のスコープ](sql.ja.md#sql-のスコープ)）。
 * `Array(T)` の列に張った索引は、要素の値ごとにその要素を含む `row_id` のビットマップを持つ（multi-valued index）。`has`、`has_any`、`has_all` の絞り込みに使われ、他の列の条件ともビットマップ集合演算でそのまま結合する。
@@ -320,8 +323,8 @@ tags    Array(STRING)    TTL created_at + INTERVAL '30 days' SET ARRAY[]
 * **期限の判定：** 期限を過ぎたかどうかは、リーダーの時刻で判定する（テストでは仮想時計が進んだ時刻を使う。[開発とテスト](operations.ja.md#開発とテスト)）。期限より前に削除または上書きすることはない（`JB-5`）。
 * **行の TTL と列の TTL が重なった場合：** 同じ行で行の TTL も期限切れになっている場合は、列の上書きではなく行ごと削除する。
 * **索引・生成列・制約の維持：**
-  * 行の TTL による削除は、通常の `DELETE` と同じく、その行の索引エントリ・ユニーク制約エントリ・リンクの自動索引を同じトランザクションで削除する。
-  * 列の TTL による上書きは、通常の `UPDATE` と同じく、その列を参照する生成列を再計算し、関連する索引・ユニーク制約・リンクの自動索引を同じトランザクションで更新する。
+  * 行の TTL による削除は、通常の `DELETE` と同じく、その行の索引エントリとユニーク制約エントリを同じトランザクションで削除する。
+  * 列の TTL による上書きは、通常の `UPDATE` と同じく、その列を参照する生成列を再計算し、関連する索引とユニーク制約を同じトランザクションで更新する。
   * すでに列の値が置換値と等しく、参照する生成列も一致している行は、再度上書きしない。
   * 他のトランザクションと競合した塊は、サーバーが自動でやり直す。
 * **リンクの順序と処理できない行：**
@@ -444,7 +447,7 @@ ORDER BY revenue DESC;
 ```
 
 * 例は、売上の事実を、リンク `product` が指す商品の分類ごとに合計する。`GROUP BY f.product_id` にリンクの構成列が含まれているため、`f.product.category` はグループ（商品）ごとに 1 回だけ読まれ、事実の行ごとには読まない（[リンクをたどる](expressions.ja.md#リンクをたどる)）。
-* `WHERE c.category IS NOT NULL` は、もう存在しない商品の事実を除く。除かなければ、それらの合計は、分類が `NULL` の 1 行になる。
+* `WHERE b.category IS NOT NULL` は、もう存在しない商品の事実を除く。除かなければ、それらの合計は、分類が `NULL` の 1 行になる。
 * 読む値は、文を実行した時点の分類である。事実が起きた時点の分類が要る場合は、上の `order_facts` の `category` のように、事実の行に入れる。
 * 監査ログや履歴の一覧で、個人情報を通常テーブル側に分離したまま複数の属性（氏名・メールアドレスなど）をまとめて引くには、2 列以上のスカラーサブクエリ `(SELECT u.name, u.email FROM users AS u WHERE u.id = f.actor_id)`（結果は `Nullable(Struct(...))`、対象ユーザーが削除済みなら `NULL`。[入れ子の結果](expressions.ja.md#入れ子の結果)）を選択リストに書く。`LIMIT` や 1 ページ分の出力行が確定した後に対象キーの昇順でまとめて前方マルチシークされる（[索引の選び方](sql.ja.md#索引の選び方)）。
 

@@ -130,7 +130,8 @@ CREATE TABLE shop.reservations (
   customer  account.customer_id,
   starts_at TIMESTAMP,
   PRIMARY KEY (id),
-  LINK card (customer) TO shop.customers ENFORCED
+  LINK card (customer) TO shop.customers ENFORCED,
+  INDEX (customer)
 ) TENANT KEY (shop);
 CREATE QUEUE shop.card_refresh (
   shop     shop.shop_id,
@@ -326,7 +327,7 @@ COMMIT;
 | `TENANT(T)` → `SHARED` | 可（通常表・Append-Only 表・Stream・Queue） | 不可 | 親の削除検査に全 Tenant Shard 横断が要るため（読み取りはローカル `RefKV` で完結） |
 | `SHARED` → `SHARED` | 可（通常表） | 可（通常表） | Global Shard で合意し、両方 `RefKV` に投影される |
 | `GLOBAL` → `GLOBAL` | 可（通常表・Append-Only 表・Stream・Queue） | 可（通常表のみ） | 単一 Global Shard 内に閉じる |
-| `GLOBAL` → `SHARED` | 可（通常表・Append-Only 表・Stream・Queue） | 可（通常表のみ） | どちらも単一 Global Shard で書き込み合意されるため 2PC なしで強制でき、`GLOBAL` 側の自動索引は `RefKV` に投影しなくてよい |
+| `GLOBAL` → `SHARED` | 可（通常表・Append-Only 表・Stream・Queue） | 可（通常表のみ） | どちらも単一 Global Shard で書き込み合意されるため 2PC なしで強制でき、`GLOBAL` 側の索引は `RefKV` に投影しなくてよい |
 | `SHARED` → `GLOBAL` | 不可 | 不可 | `SHARED` 表はテナントおよび `RefKV` から読まれるが、`GLOBAL` 表は非公開かつ `RefKV` に存在しないため（可視性の逆転） |
 | 異なるテナント型 `TENANT(T)` → `TENANT(T')`、`TENANT` ↔ `GLOBAL`、`SHARED` → `TENANT` | 不可 | 不可 | パーティションと可視性の境界をまたぐため（他軸参照は `EMIT ASYNC INTO` で連携した自分の軸の写しテーブルへ `LINK` を張る） |
 

@@ -8,7 +8,7 @@
 
 | 種類 | 所属する Raft グループ | 登録する文 | 変更が効く時点 | 失敗または強制終了したとき |
 | --- | --- | --- | --- | --- |
-| DDL のジョブ | Meta Shard（各データシャードのバックフィル・検証を Schema Lease 経由で調整する） | `ExecuteCatalogTx` で送った `IN BACKGROUND` 付きの DDL | 全データシャードのバックフィル・検証が完了し、Meta Shard で `PUBLIC` へ切り替わったとき。一度に効く | 作成途中の索引（`ADD LINK ... ENFORCED` が新規に作っていた未共有の自動索引を含む）や制約のデータを各シャードから破棄する。定義は、変更前のままである |
+| DDL のジョブ | Meta Shard（各データシャードのバックフィル・検証を Schema Lease 経由で調整する） | `ExecuteCatalogTx` で送った `IN BACKGROUND` 付きの DDL | 全データシャードのバックフィル・検証が完了し、Meta Shard で `PUBLIC` へ切り替わったとき。一度に効く | 作成途中の索引や制約のデータを各シャードから破棄する。定義は、変更前のままである |
 | DML のジョブ（単一テナント・非テナント） | 対象の 1 データシャード（テナント指定ありなら担当 Tenant Shard、`GLOBAL` または `SHARED` テーブルなら Global Shard） | `ExecuteTx` または `Transaction` で送った `IN BACKGROUND` 付きの `UPDATE`、`DELETE`、`INSERT ... SELECT` | 塊が確定するたびに、その分が効く | 確定した塊は、そのまま残る。戻せない |
 | DML のジョブ（全テナント横断） | Meta Shard（各 Tenant Shard が単一テナントごとの塊を実行し、進捗をその塊と同じトランザクションで確定する） | `TENANT KEY` を宣言したテーブルに対し、`ExecuteCatalogTx` で送った `IN BACKGROUND` 付きの `UPDATE`、`DELETE`、`INSERT ... SELECT` | 塊が確定するたびに、その分が効く | 確定した塊は、そのまま残る。戻せない |
 
@@ -224,7 +224,7 @@ KILL JOB $job_id;
 * DML のジョブは、塊がエラーになると、`FAILED` になる。失敗した塊は、何も適用されない。確定した塊は、そのまま残る。原因を直して `RESUME JOB` を実行すると、失敗した塊から続く。
   * エラーの例：制約の違反、権限の `REVOKE`、文が使う列の削除、対象テナントの `FENCE TENANT` による遮断（`TENANT_FENCED`）、ディスクの空きの不足。
   * テナントごとの塊を実行している途中で失敗した DML のジョブでは、`system.jobs` の `failed_tenant_type` と `failed_tenant` にその塊のテナントの型と ID を記録する（[`system.jobs`](system-views.ja.md#systemjobs)）。行の主キーや列の値は記録しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。`RESUME JOB` で再開したとき、および `KILL JOB` で強制終了したときは、`error`、`failed_tenant_type`、`failed_tenant` は `NULL` に戻る。
-* DDL のジョブが失敗または強制終了された場合は、作成途中の索引（`ADD LINK ... ENFORCED` が新規に作っていた未共有の自動索引を含む）や制約のデータを自動で破棄し、変更前のスキーマ状態を保つ。
+* DDL のジョブが失敗または強制終了された場合は、作成途中の索引や制約のデータを自動で破棄し、変更前のスキーマ状態を保つ。
 * ジョブの状態と、どこまで処理したかを永続化する。サーバーが再起動しても、続きから自動で再開する。高可用性構成では、リーダーが替わっても新しいリーダーで続く。
 * バックアップから復元した DB では、未完了の DML のジョブは、`PAUSED` になる（さらに `--quiesce` や `osmia clone` で起動したインスタンスでは、`RESUME BACKGROUND` まで全ジョブのチャンク実行が静止する。[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。復元・複製した DB で、行の変更が自動で進むのを防ぐためである。
 * ジョブは、通常のトランザクションを優先して動く。通常のトランザクションが混んでいるときは、ジョブが遅くなる。ジョブの速さを決める設定は、持たない。

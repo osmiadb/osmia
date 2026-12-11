@@ -90,9 +90,10 @@ CREATE TABLE tasks (
   created_at TIMESTAMP DEFAULT NOW(),
   ...
   PRIMARY KEY (id),
-  LINK project (project_id) TO projects, -- declared link for . traversal (add ENFORCED for FK check & auto-index)
+  LINK project (project_id) TO projects, -- declared link for . traversal (add ENFORCED for FK check)
   UNIQUE (number),
-  INDEX (status),                        -- single-column index (no name, no ASC/DESC)
+  INDEX (project_id),                    -- single-column index (no name, no ASC/DESC)
+  INDEX (status),
   INDEX (created_at)
 ) TENANT KEY (tenant_id);
 
@@ -165,7 +166,7 @@ COMMIT;
 
 ### 3. Read related rows without `JOIN`, and paginate natively
 
-Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. Adding `ENFORCED` on same-tenant standard-table links enforces referential integrity and maintains indexes automatically.
+Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. Adding `ENFORCED` on same-tenant standard-table links enforces referential integrity.
 
 ```sql
 SELECT t.number,
@@ -219,7 +220,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### Simple, predictable queries and indexes
 
 * **No composite indexes, no column-order rules, no `ASC`/`DESC`.** Declare `INDEX (<column>)` inside `CREATE TABLE` on each column you filter or sort by. OsmiaDB combines single-column indexes automatically (`AND`, `OR`, `NOT`, and `ORDER BY`) — so list screens with arbitrary filter and sort combinations stay fast without maintaining dozens of composite indexes.
-* **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. `LINK` relationships get automatic indexes, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
+* **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. Cross-`LINK` filters combine with single-column indexes automatically, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
 * **Native cursor pagination.** Every ordered `SELECT` supports `page_size` and opaque `page_token` cursors in both directions. OsmiaDB appends a tie-breaker key automatically and keeps tokens valid even if rows are deleted or indexes change.
 
 ### Reliable background jobs built in

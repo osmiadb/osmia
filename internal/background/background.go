@@ -43,8 +43,9 @@
 //
 // # Deadlines
 //
-// In the free mode, the executor keeps one timer, from clock.NewTimer on its
-// clock, for the earliest deadline of the tasks whose class is not paused.
+// In the free mode, the executor keeps one timer, from clock.NewTimerAt on
+// its clock, for the earliest deadline of the tasks whose class is not
+// paused.
 // So a clock.Virtual fires it on virtual time. When the timer fires, the
 // executor reads the clock again, and runs each task whose deadline is at
 // that time or before it. In the stepped mode, the executor has no timer: it
@@ -175,7 +176,8 @@ type Executor struct {
 	waiting [classCount]deadlines
 	// gen changes when a task wakes or a step starts.
 	gen uint64
-	// steps is the number of the steps that ended, by the name of the task.
+	// steps is the number of the steps that ended since the last return of
+	// RunUntilQuiet, by the name of the task.
 	steps map[string]int
 
 	// timerOn is true while the goroutine of the timer runs, in the free

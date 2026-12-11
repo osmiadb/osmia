@@ -128,11 +128,13 @@ func (t *Task) Wake() {
 // task must not call it, because Close would wait for that step. Close of a
 // closed task returns nil.
 func (t *Task) Close() error {
-	t.cancel()
 	e := t.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// closing comes before the cancel, so that a step that fails on the
+	// cancel ends as a step of a closing task, and not as a failure.
 	t.closing = true
+	t.cancel()
 	for t.state == running {
 		e.cond.Wait()
 	}

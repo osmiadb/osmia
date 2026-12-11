@@ -1,7 +1,7 @@
 // Package clock is the only way that the server reads the time. Code reads
 // the time through a Clock, so that a test can give it another time. A
 // goroutine that waits for a time waits on a Timer of the Clock, from
-// NewTimer.
+// NewTimer or NewTimerAt.
 package clock
 
 import (
@@ -189,15 +189,29 @@ func wall(t time.Time) time.Time { return t.Round(0) }
 // NewTimer returns a timer that fires once the time of v passed d. A timer
 // whose d is not positive has fired.
 func (v *Virtual) NewTimer(d time.Duration) Timer {
-	tm := &virtualTimer{v: v, c: make(chan time.Time, 1), index: -1}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	now := v.now()
-	if d <= 0 {
+	return v.timerLocked(now, now.Add(d))
+}
+
+// NewTimerAt returns a timer that fires once the time of v reached at. A
+// timer whose at came has fired.
+func (v *Virtual) NewTimerAt(at time.Time) Timer {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.timerLocked(v.now(), wall(at))
+}
+
+// timerLocked returns a timer of v with the deadline at, now being the time
+// of v. The caller holds mu.
+func (v *Virtual) timerLocked(now, at time.Time) Timer {
+	tm := &virtualTimer{v: v, c: make(chan time.Time, 1), index: -1}
+	if !at.After(now) {
 		tm.c <- now
 		return tm
 	}
-	tm.deadline = now.Add(d)
+	tm.deadline = at
 	heap.Push(&v.timers, tm)
 	v.armLocked(now)
 	return tm

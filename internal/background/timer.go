@@ -51,7 +51,10 @@ func (e *Executor) timer() {
 			break
 		}
 		e.armedAt = at
-		t := clock.NewTimer(e.clock, at.Sub(now))
+		// A timer for the time, and not for the duration from now: the
+		// clock can move before the timer starts, as when a test
+		// advances a Virtual, and a duration would fire late by the move.
+		t := clock.NewTimerAt(e.clock, at)
 		e.mu.Unlock()
 		//detcheck:allow the timer waits for the deadline or for a new earlier one
 		select {

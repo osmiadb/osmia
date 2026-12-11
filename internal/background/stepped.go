@@ -2,7 +2,6 @@ package background
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"time"
 )
@@ -72,16 +71,15 @@ func (e *Executor) takeLocked(now time.Time) *Task {
 }
 
 // RunUntilQuiet returns when the executor is quiet, and returns the number
-// of the steps that ended while it ran, by the name of the task. The steps
-// of tasks with the same name add up. In the stepped mode, it runs the steps
+// of the steps that ended since the last return of RunUntilQuiet, by the
+// name of the task. So it counts the same in both modes, also the steps
+// that the free mode ran before the call. The steps of tasks with the same
+// name add up. In the stepped mode, it runs the steps
 // on the goroutine of the caller. In both modes, it waits for the stages to
 // catch up, and for the steps that other goroutines run. A task that always
 // has work keeps it from returning. A step must not call it, because it
 // would wait for that step.
 func (e *Executor) RunUntilQuiet() map[string]int {
-	e.mu.Lock()
-	start := maps.Clone(e.steps)
-	e.mu.Unlock()
 	for {
 		if e.stepped {
 			if _, ok := e.Step(); ok {
@@ -101,12 +99,8 @@ func (e *Executor) RunUntilQuiet() map[string]int {
 		}
 		e.mu.Lock()
 		if e.gen == gen && e.tasksQuietLocked(e.clock.Now()) {
-			ran := make(map[string]int)
-			for _, name := range slices.Sorted(maps.Keys(e.steps)) {
-				if d := e.steps[name] - start[name]; d > 0 {
-					ran[name] = d
-				}
-			}
+			ran := e.steps
+			e.steps = make(map[string]int)
 			e.mu.Unlock()
 			return ran
 		}

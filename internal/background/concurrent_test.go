@@ -7,8 +7,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
 )
 
 // closed reports whether c is closed, without waiting.
@@ -376,6 +378,62 @@ func TestForkJoinWaitsForThePartsWhenTheFirstPanics(t *testing.T) {
 		synctest.Wait()
 		if !closed(done) || recovered != "first" || !second.Load() {
 			t.Fatalf("ForkJoin returned: %t, recovered %v, f(1) returned: %t", closed(done), recovered, second.Load())
+		}
+	})
+}
+
+// movingClock is a Virtual that a test advances once, at the start of the
+// next timer: as a test does that advances the clock while the goroutine of
+// the timer arms the timer, after it read the time.
+type movingClock struct {
+	*clock.Virtual
+	move atomic.Int64
+}
+
+func (c *movingClock) moveFirst() {
+	if d := c.move.Swap(0); d > 0 {
+		if _, err := c.Advance(time.Duration(d)); err != nil {
+			panic(err)
+		}
+	}
+}
+
+func (c *movingClock) NewTimer(d time.Duration) clock.Timer {
+	c.moveFirst()
+	return c.Virtual.NewTimer(d)
+}
+
+func (c *movingClock) NewTimerAt(at time.Time) clock.Timer {
+	c.moveFirst()
+	return c.Virtual.NewTimerAt(at)
+}
+
+// TestDeadlineHoldsWhenTheClockMovesWhileTheTimerArms moves the clock to the
+// deadline of a task after the goroutine of the timer read the time and
+// before its timer starts. The task runs: the timer is for the deadline,
+// and not for the duration from the read, which would end after the
+// deadline.
+func TestDeadlineHoldsWhenTheClockMovesWhileTheTimerArms(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &movingClock{Virtual: frozen()}
+		ex := background.New(background.Options{Clock: c})
+		at := c.Now().Add(time.Minute)
+		p := &probe{next: func(run int64) (background.Next, error) {
+			if run == 1 {
+				return background.Next{At: at}, nil
+			}
+			return background.Next{}, nil
+		}}
+		task := ex.Register("probe", background.Maintenance, p.step, noFailure(t))
+		c.move.Store(int64(time.Minute))
+		task.Wake()
+		synctest.Wait()
+		if p.runs.Load() != 2 {
+			t.Fatalf("the task ran %d steps, want 2: the deadline at the time of the clock did not run it", p.runs.Load())
+		}
+		closeTask(t, task)
+		if err := ex.Close(); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

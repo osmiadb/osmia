@@ -13,9 +13,10 @@
 
 ## `NULL`
 
-* 列は既定で `NULL` を許さない。`NULL` を許す列は、`Nullable(STRING)` のように型を包んで宣言する。
-* `NULL` を許さない列に `NULL` を入れようとした場合は、エラー（`NOT_NULL_VIOLATION`）とする。
-* `Nullable(Nullable(T))`、`Nullable(Array(T))`、`Array(Nullable(T))`、`Nullable(Map(K, V))`、`Map(K, Nullable(V))` は作れない。これらの型を書いた文は、エラー（`SQL_SYNTAX`）とする。DB が持たない型であり、文法にないためである（[エラー](api.ja.md#エラー)）。
+* `Nullable` でないすべての型 `T`（`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON`、および[名目型](#名目型)を含む）は、`Nullable(T)` で包んで値がないこと（`NULL`）を表せる（実装する Milestone で [`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) に反映する）。
+* `Nullable(Nullable(T))`、`Array(Nullable(T))`、`Map(K, Nullable(V))` は作れない。これらの型を書いた文は、エラー（`SQL_SYNTAX`）とする。DB が持たない型であり、文法にないためである（[エラー](api.ja.md#エラー)）。
+* **保存スキーマにおける非 `Nullable` コレクション不変条件：** テーブル（通常テーブル・Append-Only テーブル）、Stream、および Queue の列の型、ならびに列の型の内部に現れるすべての `Struct` のフィールドの型には、`Nullable(Array(T))` と `Nullable(Map(K, V))` を使えない（宣言または変更した文はエラー `INVALID_REQUEST` とする）。実在する行・イベント・`Struct` の上で要素が 0 個であることは、常に空の配列 `ARRAY[]` または空の `Map` `MAP[]` の 1 通りだけで表し、`NULL` と空コレクションの二重状態を保存データに持ち込まないためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。これに対し、式の評価結果・パラメータ・`CAST` では、親の `Struct` や[`LINK`](tables.ja.md#リンク)先の行・スカラーサブクエリの行・`Map` のキー自体が存在しないことと、存在したうえで要素が 0 個であることを混同しないよう、`Nullable(Array(T))` と `Nullable(Map(K, V))` をそのまま扱う（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
+* 列は既定で `NULL` を許さない。`NULL` を許す列は、`Nullable(STRING)` のように型を包んで宣言する。`NULL` を許さない列に `NULL` を入れようとした場合は、エラー（`NOT_NULL_VIOLATION`）とする。
 
 `NULL` が関わる操作は、次の規則に従う。
 
@@ -25,7 +26,7 @@
 | 算術演算（`+`、`-`、`*`、`/`、`%`、単項 `-`）、`\|\|`、`[NOT] LIKE`、`[NOT] BETWEEN` | 被演算子のどれかが `NULL` なら `NULL` を返す |
 | `[NOT] IN`（値の並び） | `=` の 3 値論理に従う。どれかの要素との `=` が `TRUE` なら `TRUE` を返す。そうでなく、`UNKNOWN` になる比較が 1 つでもあれば `UNKNOWN` を返す。それ以外は `FALSE` を返す。`NOT IN` は、その否定である |
 | `doc->'k'`、`doc->>'k'` | `doc` が `NULL` なら `NULL` を返す |
-| 配列の添字 `arr[i]`、`Map` の参照 `m[k]` | 添字やキーが `NULL` の場合は、それぞれの節にある（[配列の添字](expressions.ja.md#配列の添字)、[`Map` の参照](expressions.ja.md#map-の参照)） |
+| 配列の添字 `arr[i]`、`Map` の参照 `m[k]` | `arr`・`m` または添字・キーが `NULL` の場合は、それぞれの節にある（[配列の添字](expressions.ja.md#配列の添字)、[`Map` の参照](expressions.ja.md#map-の参照)） |
 | スカラー関数 | [スカラー関数](expressions.ja.md#スカラー関数)にある |
 | `IS [NOT] NULL`、`IS [NOT] DISTINCT FROM` | 常に `TRUE` または `FALSE` を返す。`NULL IS NOT DISTINCT FROM NULL` は `TRUE`。`IS [NOT] DISTINCT FROM` は、`Struct` のフィールドと、`Array` と `Map` の中の `NULL` どうしも、同じ値とみなす。`IS [NOT] NULL` は、値の全体が `NULL` かを見る。`Struct` のフィールドの中は見ない |
 | 論理演算（`AND`、`OR`、`NOT`） | SQL 標準の 3 値論理（`FALSE AND UNKNOWN` は `FALSE`、`TRUE OR UNKNOWN` は `TRUE`） |
@@ -68,7 +69,7 @@
 
 ### 明示的な型変換（`CAST`）
 
-`CAST(<式> AS <型>)` で明示的に型を変換する。`NULL` を `CAST` した結果は、変換先の型の `NULL` とする。変換先が `Array(T)` か `Map(K, V)` の場合は、`NULL` を持たない型なので、空の値とする。結果の型は、`NULL` になりうる場合に `Nullable` とする。同じ型への `CAST` は、値をそのまま返す。それ以外で下表および[名目型](#名目型)にない組み合わせはエラー（`TYPE_MISMATCH`）とする。名目型が関わる `CAST` の規則は、[名目型](#名目型)にある。
+`CAST(<式> AS <型>)` で明示的に型を変換する。`NULL` を `CAST` した結果は、変換先の型が `Array(T)` や `Map(K, V)` である場合を含め、常に `NULL` とする。結果の型は、`<型>` が `Nullable` である場合、`<式>` が `NULL` になりうる場合、または下表により `JSON` の `null` が `NULL` に変換されうる場合に、`Nullable`（すでに `Nullable` ならそのまま、そうでなければ `Nullable(<型>)`）とする。同じ型への `CAST` は、値をそのまま返す。それ以外で下表および[名目型](#名目型)にない組み合わせはエラー（`TYPE_MISMATCH`）とする。名目型が関わる `CAST` の規則は、[名目型](#名目型)にある。
 
 | 変換元 | 変換先 | 規則・エラー条件 |
 | --- | --- | --- |
@@ -85,8 +86,7 @@
 | `BYTES` | `STRING` | 正しい UTF-8 であれば変換する。不正なバイト列はエラー（`INVALID_VALUE`） |
 | `STRING` / `BYTES` | `JSON` | 正しい JSON 文書（`BYTES` は UTF-8）であれば変換する。不正ならエラー（`INVALID_VALUE`） |
 | `JSON` | `STRING` / `BYTES` | [`JSON`](#json) に定めた形の文字列（またはその UTF-8 バイト列）に変換する。JSON 文字列の値自体を取り出すには `json_value` / `->>` を使う |
-| `JSON` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL` | 下記の規則で変換する。JSON の `null` は `NULL` にする。そのため、結果の型は `Nullable` である |
-| `JSON` | `Array(T)`、`Struct(...)`、`Map(STRING, V)` | 下記の規則で変換する。`Array(T)` と `Map(STRING, V)` には、JSON の `null` を、`NULL` と同じく空の値にする |
+| `JSON` | `BOOL`・数値・`UUID`・`TIMESTAMP`・`DATE`・`INTERVAL`・`Array(T)`・`Struct(...)`・`Map(STRING, V)` | 下記の規則で変換する。JSON の `null` は `NULL` にする。そのため、結果の型は `Nullable` である |
 | `Struct(...)`、`Map(STRING, V)` | `JSON` | JSON オブジェクトにする。値を JSON にする対応は、`json_object` と同じである（[JSON](expressions.ja.md#json)） |
 | `Array(T)` | `JSON` | JSON 配列にする。要素を JSON にする対応は、`json_array` と同じである（[JSON](expressions.ja.md#json)） |
 
@@ -233,7 +233,7 @@
 ### 配列（`Array(T)`）
 
 * 要素の型 `T` には、`Array`、`JSON`、`Nullable` 以外の型を使える。`Struct` と `Map` も使える（`Array(Struct(...))` で明細の行を表せる）。配列の配列および `NULL` 要素（`Array(Nullable(T))`）は作れない。
-* 列そのものを `NULL` にはできない（`Nullable(Array(T))` は作れない）。値がないことは空の配列で表す。
+* テーブル・Stream・Queue の列（および列内の `Struct` のフィールド）には `Nullable(Array(T))` を使えず、要素が 0 個であることは空の配列で表す。式の評価やパラメータで配列そのものが不在になりうる場合は `Nullable(Array(T))` となる（[`NULL`](#null)）。
 * リテラルは `ARRAY['a', 'b']` のように書く。空の配列は、列への代入など型が定まる文脈では `ARRAY[]` と書け、それ以外では `CAST(ARRAY[] AS Array(STRING))` のように型を明示する。
 * 比較は `=` だけができる（長さと各位置の要素がすべて等しいとき `TRUE`）。要素に `NULL` のフィールドがある場合の規則は、[`Struct`](#struct) にある。大小の比較、主キー、ユニーク制約には使えない。
 * 索引は multi-valued index として機能する（[索引](tables.ja.md#索引)）。要素の型が `Struct` か `Map` の配列には、索引を張れない。
@@ -242,7 +242,7 @@
 ### `Struct`
 
 * `Struct(<名前> T, ...)` は、名前の付いたフィールドを、書いた順に持つ。フィールドは 1 つ以上である。例：`Struct(id INT64, name Nullable(STRING))`。
-* フィールドの型には、すべての型を使える。`Nullable(T)`、`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON` も使える。
+* フィールドの型には、すべての型を使える。`Nullable(T)`、`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON` も使える。ただし、テーブル・Stream・Queue の列の型の中に現れる `Struct` のフィールドには、`Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[`NULL`](#null)）。
 * フィールドの名前に使える文字と長さは、[名前の規則](limits.ja.md#名前の規則)にある。1 つの `Struct` の中で、同じ名前を 2 回使った場合は、エラー（`INVALID_REQUEST`）とする。
 * フィールドの数と入れ子の深さの上限は、[型の上限](limits.ja.md#型の上限)にある。
 * 2 つの `Struct` の型は、フィールドの名前、順、型がすべて同じときだけ、同じ型である。違う型の `Struct` への代入は、エラー（`TYPE_MISMATCH`）とする。
@@ -273,7 +273,7 @@
 * キーの型 `K` は、`<` で比べられるスカラー型である。`BOOL`、`INT64`、`UINT64`、`DECIMAL(p, s)`、`FLOAT64`、`STRING`、`BYTES`、`UUID`、`TIMESTAMP`、`DATE`、`INTERVAL`、およびそれらを基底とする[名目型](#名目型)を使える。キーは `NULL` にならない。
 * 値の型 `V` には、`Nullable` 以外のすべての型を使える。キーがないことと、値が `NULL` であることを、2 つの「ない」にしないためである。
 * キーまたは値の型がこの規則に合わない `Map` は作れない。その型を書いた文は、エラー（`SQL_SYNTAX`）とする（[`NULL`](#null) と同じ理由である）。
-* 値がないことは、空の `Map` で表す（`Nullable(Map(K, V))` は作れない）。`Array(T)` と同じ規則である。
+* テーブル・Stream・Queue の列（および列内の `Struct` のフィールド）には `Nullable(Map(K, V))` を使えず、要素が 0 個であることは空の `Map` で表す。式の評価やパラメータで `Map` そのものが不在になりうる場合は `Nullable(Map(K, V))` となる（[`NULL`](#null)）。
 * 同じキーを 2 回持つ `Map` と、キーか値に `NULL` を持つ `Map` を作ろうとした場合は、エラー（`INVALID_VALUE`）とする。重なったキーのどちらかを、黙って残すことはしない。
 * `Map` は、要素をキーの昇順に並べて持つ。並びは、キーの型の `<` で決める。書いた順と、送った順は、残らない。
 * 主キー、ユニーク制約、索引には使えない。

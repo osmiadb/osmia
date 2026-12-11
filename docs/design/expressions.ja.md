@@ -25,17 +25,16 @@
 
 ### 配列の添字
 
-* `arr[i]` で `Array(T)` の `i` 番目の要素を取り出す。添字 `i` は `INT64` で、1 から数える。
-* `i < 1` または `i > length(arr)` の場合は、エラー（`VALUE_OUT_OF_RANGE`）とする。
-* `i` が `NULL` の場合は、`NULL` を返す。
+* `arr[i]` で `Array(T)`（または `Nullable(Array(T))`）の `i` 番目の要素を取り出す。添字 `i` は `INT64`（または `Nullable(INT64)`）で、1 から数える。
+* `arr` または `i` が `NULL` の場合は、`NULL` を返す（`arr` と `i` のいずれかが `Nullable` または `NULL` であれば、結果の型は `Nullable(T)` とする）。
+* `arr` も `i` も `NULL` でなく、`i < 1` または `i > length(arr)` の場合は、エラー（`VALUE_OUT_OF_RANGE`）とする。
 
 ### フィールドの参照
 
 * `col.field` または `t.col.field` で、`Struct` の列のフィールドを取り出す。`col.a.b` のように続けて書けば、入れ子の `Struct` のフィールドを取り出せる。式の結果の `Struct` には、`(<式>).field` と書く。
 * 先頭の名前が、`FROM` のテーブル（名前または別名）と、列の両方に当たる場合は、エラー（`INVALID_REQUEST`）とする。どちらかを黙って選ぶことはしない。テーブルに、どの列とも違う別名を付けて、その別名で修飾して書く。たとえば、テーブル `t` に `Struct` の列 `t` があれば、`FROM t AS x` として、`x.t.a` と書く。テーブルの名前で修飾しても、その名前がまた列に当たるためである。
 * `Struct` の型にないフィールドの名前を書いた場合は、エラー（`TYPE_MISMATCH`）とする。フィールドは、カタログのオブジェクトではなく、型の一部だからである。
-* 結果の型は、フィールドの型とする。`Nullable(Struct(...))` のフィールドを取り出した結果の型は、フィールドの型を `Nullable` で包んだ型とし、`Struct` が `NULL` なら `NULL` を返す。
-  * フィールドの型が `Nullable` で包めない型（`Nullable(T)`、`Array(T)`、`Map(K, V)`）の場合は、型をそのままとする。`Struct` が `NULL` なら、`NULL`、空の配列、空の `Map` を、それぞれ返す。
+* 結果の型は、フィールドの型とする。`Nullable(Struct(...))` のフィールドを取り出した結果の型は、フィールドの型を `Nullable` で包んだ型（すでに `Nullable(T)` であればそのまま `Nullable(T)`）とし、`Struct` が `NULL` ならフィールドが `Array(T)` や `Map(K, V)` である場合を含め常に `NULL` を返す（空の配列や空の `Map` には変換しない。[`NULL`](types.ja.md#null)）。
 
 ### リンクをたどる
 
@@ -56,7 +55,7 @@ LIMIT 50;
 * **単純な `.` チェーンの既定の出力列名：** `SELECT` や `RETURNING` の選択リストで `AS` を省略したとき、`a.b.c` のような単純な `.` チェーン（リンクのたどり、`Struct` のフィールド参照、またはその組み合わせ）の出力列名は、末尾の名前 `c` とする。
 * **単一項目の結果の型、部分 `NULL` の短絡、および対象行の不在判定：**
   * **強制リンク（`LINK ... ENFORCED`）**であり、かつ構成列がすべて `Nullable` でない段からは、指す行が必ず存在するため、結果の型は対象列の型そのものとする。
-  * 既定の非強制リンク（`ENFORCED` なしの `LINK`）の段、または構成列に 1 つでも `Nullable` の列がある強制リンクの段からは、`Nullable(Struct(...))` のフィールドを取り出す場合と同じ規則で型を決める。実行時に構成列のうち **1 つでも `NULL` があれば**リンクは未設定であり、さらに既定の非強制リンクでは全構成列が非 `NULL` でも**対象テーブルにその主キーの行が存在しなければ**不在とみなし、いずれも型に応じて `NULL`、空の配列、空の `Map` に短絡する。非強制リンクまたは `Nullable` の段の後は、それより後の段もすべてこの規則に従う。
+  * 既定の非強制リンク（`ENFORCED` なしの `LINK`）の段、または構成列に 1 つでも `Nullable` の列がある強制リンクの段からは、`Nullable(Struct(...))` のフィールドを取り出す場合と同じ規則で結果の型を `Nullable` に持ち上げる（`Array(T)` は `Nullable(Array(T))`、`Map(K, V)` は `Nullable(Map(K, V))`、すでに `Nullable` ならそのまま）。実行時に構成列のうち **1 つでも `NULL` があれば**リンクは未設定であり、さらに既定の非強制リンクでは全構成列が非 `NULL` でも**対象テーブルにその主キーの行が存在しなければ**不在とみなし、いずれも対象列の型にかかわらず `NULL` に短絡する。非強制リンクまたは `Nullable` の段の後は、それより後の段もすべてこの規則に従う。
   * **参照先の主キー列へたどる段：** 強制リンク（`LINK ... ENFORCED`）で `t.project.id` や `t.milestone.project_id` のようにリンク先の主キー列そのものへたどる段は、自テーブルの構成列に値があり親の存在も保証されているため参照先のテーブルを読まない（複合リンクに `Nullable` の構成列がある場合は、全構成列が非 `NULL` かを判定し、1 列でも `NULL` なら `NULL` に短絡する）。一方、既定の非強制リンク（`ENFORCED` なし）では対象行が削除済みかどうかで `t.assignee.id IS NULL` や `t.assignee.(id)` の結果が変わるため、主キー列だけへたどる場合でも（全構成列が非 `NULL` であれば）**必ず対象テーブルの主キー存在を確認**し、不在なら `NULL` を返す。
 * **複数項目射影 `x.(<項目>, ...)`（`LINK` および `Struct` 共通）：**
   * リンクのパス（`<起点>.<リンク名>`）または `Struct` 型（`Nullable(Struct(...))` を含む）の式 `x` に対して、`x.(a, b AS alias, sub.(c, d))` の形で複数の項目をまとめて 1 つの `Struct` に射影できる。`FROM` のテーブル名や別名そのものには付けられない（`t.(id, name)` は `INVALID_REQUEST`）。
@@ -75,10 +74,8 @@ LIMIT 50;
 
 ### `Map` の参照
 
-* `m[k]` で、`Map(K, V)` のキー `k` の値を取り出す。`k` の型は `K` である。例：`attrs['color']`。
-* 結果の型は `Nullable(V)` とする。キーがない場合は、`NULL` を返す。`0` や `''` のような既定値は返さない。キーがないことを隠さないためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
-  * `V` が `Nullable` で包めない型（`Array(T)`、`Map(K, V)`）の場合は、結果の型を `V` とし、キーがなければ空の配列か空の `Map` を返す。
-* `k` が `NULL` の場合は、`NULL` を返す。
+* `m[k]` で、`Map(K, V)`（または `Nullable(Map(K, V))`）のキー `k` の値を取り出す。`k` の型は `K`（または `Nullable(K)`）である。例：`attrs['color']`。
+* 結果の型は、常に `Nullable(V)` とする。キーがない場合、または `m` もしくは `k` が `NULL` の場合は、`NULL` を返す。`0` や `''`、空の配列、空の `Map` のような既定値は返さない。キーや `Map` がないことを隠さないためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * `Map` の要素の数、キーの有無、キーの一覧は、関数で調べる。一覧は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`length` と `map`）にある。たとえば、`CHECK (length(attrs) <= 20)` で、要素の数を限れる。
 
 ### 優先順位
@@ -117,7 +114,7 @@ WHERE t.id = $id;
 
 * **スカラーサブクエリ `(<query>)`（0..1 件）：**
   * クエリは外側のクエリを参照できる。実行結果が 2 行以上になった場合は、エラー（`VALUE_OUT_OF_RANGE`）とする。
-  * 選択リストの列が 1 つで型が `T` の場合は、結果の型を `Nullable(T)`（`T` がすでに `Nullable` なら `T`、`Array` または `Map` ならそのままの型）とし、0 行のときは `NULL`（`Array` / `Map` は空の値）、1 行のときはその列の値を返す。
+  * 選択リストの列が 1 つで型が `T` の場合は、結果の型を `Nullable(T)`（`T` がすでに `Nullable` なら `T`）とし、0 行のときは常に `NULL`、1 行のときはその列の値を返す。
   * 選択リストの列が 2 つ以上の場合は、`ARRAY(<query>)`（0..N 件）の 0..1 双対として、結果の型を **`Nullable(Struct(<名前> T, ...))`** とする。0 行のときは `NULL`、1 行のときは各列をフィールドに持つ `Struct` を返す。1 対 1 の子テーブルや `SHARED` 共有マスタから複数列をまとめて引く用途にそのまま使える。
 * **配列サブクエリ `ARRAY(<query>)`（0..N 件）：**
   * クエリの行から配列を作る。クエリは外側のクエリを参照できる。
@@ -396,7 +393,7 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
   * 1 つの文の中に同じ `$<名前>` が複数回現れる場合、それらは実行時に同じ 1 つの入力値を共有し、すべての出現位置から推論された基底の型は一致しなければならない（異なる名目型どうし、異なる桁数の固定 `DECIMAL` どうし、または互換でない型の間にまたがる場合はバインド時に `TYPE_MISMATCH` とする。一方の位置が比較演算で任意の `DECIMAL` 桁数を受け付け、もう一方の位置が列への代入や `CAST` で具体的な `DECIMAL(p, s)` を要求する場合は、`DECIMAL(p, s)` に単一化する）。
   * 同じ `$<名前>` が必須位置（`OPTIONAL` の外）と `OPTIONAL` の内の両方に現れる場合、そのパラメータは必須パラメータ（$P_{\text{req}}$。[オプショナルな条件と代入（`OPTIONAL`）](sql.ja.md#オプショナルな条件と代入optional)）となり、省略はできない。
 * **`$<名前>` の `NULL` 許容と `CAST($<名前> AS <型>)`：**
-  * 式の文脈から基底の型 `T` が推論された `$<名前>` は、実行時に `null_value` を渡せるよう `Nullable(T)`（`T` が `Nullable` で包めない `Array` または `Map` の場合は `T` のままとし、`null_value` は `TYPE_MISMATCH`）として扱う。列への書き込み位置（`INSERT` や `EMIT` の `VALUES ($x)`、`SET [OPTIONAL] col = $x` 等）では、`null_value` は `NULL` の書き込みとなり、非 `Nullable` 列では実行時に `NOT_NULL_VIOLATION` となる（[`osmia query check`](cli.ja.md#osmia-query-check) が生成する型付きコードでは、3 値論理の比較での `= NULL` 事故を防ぐため比較文脈の入力型を非 `Nullable` に絞り、`IS [NOT] DISTINCT FROM` や `Nullable` 列への書き込みでのみ `Nullable` を開く）。
+  * 式の文脈から基底の型 `T` が推論された `$<名前>` は、`Array(T)` や `Map(K, V)` を含むすべての型で、実行時に `null_value` を渡せるよう `Nullable(T)`（`T` がすでに `Nullable` なら `T`）として扱う。列への書き込み位置（`INSERT` や `EMIT` の `VALUES ($x)`、`SET [OPTIONAL] col = $x` 等）では、`null_value` は `NULL` の書き込みとなり、非 `Nullable` 列（`Array` や `Map` の列を含む）では実行時に `NOT_NULL_VIOLATION` となる（[`osmia query check`](cli.ja.md#osmia-query-check) が生成する型付きコードでは、3 値論理の比較や配列・`Map` 述語での意図しない `NULL` 入力事故を防ぐため比較・`has*`・非 `Nullable` 列書き込み文脈の入力型を非 `Nullable` に絞り、`IS [NOT] DISTINCT FROM` や `Nullable` 列への書き込みなどで明示的に意味がある場合だけ `Nullable` を開く）。
   * `CAST($<名前> AS <型>)` は、`$<名前>` 自身の静的な型を `<型>` に直接固定する（1 か所でも `CAST($<名前> AS <型>)` があれば他の出現位置とも `<型>` で整合しなければならず、`<型>` が `Nullable(...)` でない限り `null_value` は `TYPE_MISMATCH` となり、リクエストのパラメータ値も `<型>` に対応する `Value` フィールドで送る。たとえば `STRING` として送ったパラメータを SQL 側で `BYTES` へ変換したい場合は、`CAST(CAST($raw AS STRING) AS BYTES)` と書く）。
 * **曖昧な `$<名前>` と要素型未確定の空配列クラッシュ防止：**
   * 静的文脈からも明示的な型指定からも型（`DECIMAL(p, s)` の桁数や、配列・マップ・`STRUCT(...)` の要素型を含む）が 1 つに定まらない `$<名前>` は、**実行時に非空の配列や値が渡された場合であっても、常にバインド時にエラー（`TYPE_MISMATCH`）とする**。
@@ -434,6 +431,7 @@ FROM unnest($rows) AS u(code STRING, qty INT64);
 ```
 
 * `unnest` は、次の 2 つの形で `FROM` 句に書ける。`FROM` に 2 つの項目を書けるのは 2 つ目の形だけであり、それ以外の複数項目の `FROM` や `JOIN` は持たない（[SQL のスコープ](sql.ja.md#sql-のスコープ)）。
+* いずれの形でも、`<式>` の型は `Nullable` でない `Array(T)` でなければならない。`Nullable(Array(T))`（非強制 `LINK` や `Nullable(Struct)` をたどった配列、1 列スカラーサブクエリの結果など）をそのまま渡した場合は、不在を黙って 0 行に潰さないようエラー（`TYPE_MISMATCH`）とする（不在を 0 行として展開する場合は `unnest(COALESCE(<式>, ARRAY[]))` と明示し、不在を許さない場合は `unnest(non_null(<式>))` と書く。また単独の `FROM unnest($<名前>) ...` では `$<名前>` の静的な型自体が非 `Nullable` の `Array(...)` に固定され、実行時の `null_value` は `TYPE_MISMATCH` となる）。
   1. **単独の `FROM unnest(<式>) [AS <別名>[(<列> [<型>], ...)]]`（1 項目の `FROM`）：**
      * パラメータ `$<名前>`、配列リテラル、または相関サブクエリ内での外側のクエリの配列式を行集合へ展開する。複数行の一括 `INSERT ... SELECT`・一括 `EMIT ... FROM` やパラメータ配列との照合に使う。列リスト `(<列> [<型>], ...)` を付けた形の後ろに 2 項目目の `, unnest(...)` は続けられない（`SQL_SYNTAX`）。
      * `AS <別名>(<列1> [<型1>], <列2> [<型2>], ...)` で **2 列以上**を宣言した場合、`<式>` の型は `Array(Struct(<列1> <型1>, <列2> <型2>, ...))` となり、各要素のフィールドが `<別名>.<列i>` として展開される。

@@ -96,6 +96,7 @@ SQL の型と `Value` のフィールドの対応は [`defs/sqltypes.txtpb`](../
 
 * `UUID` の標準形式は、[`UUID`](types.ja.md#uuid) にある。
 * 名目型（[名目型](types.ja.md#名目型)）は、`Value` では基底スカラー型と同じフィールドを使い、結果の `Column.type` では `<schema>.<type>`（および `Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` など）の形で送る。
+* `Array` と `Map` においても、`Value` の `null`（`NullValue`）はコレクション自体の不在（`NULL`）を、要素が 0 個の `array_value` / `map_value` は空のコレクション（`ARRAY[]` / `MAP[]`）をそれぞれ表し、両者を暗黙に同一視しない（[`NULL`](types.ja.md#null)）。式の評価結果が不在になりうるコレクション列では、結果の `Column.type` は `Nullable(Array(...))` または `Nullable(Map(...))` となる。
 * `StructValue` は、フィールドの名前を持たない。フィールドの名前と型は、結果の `Column.type` の型の名前で送る。例：`Struct(id INT64, name Nullable(STRING))`。型の名前は、SQL で型を書く形と同じである。値ごとに名前を送らないのは、型に一度書けば足りるためである。
 * `StructValue` の値の数が、フィールドの数と違う場合は、エラー（`TYPE_MISMATCH`）とする。
 * サーバーが返す `MapValue` の要素は、キーの昇順に並ぶ（[`Map`](types.ja.md#map)）。サーバーは、どの順に並んだ `MapValue` も受け付ける。

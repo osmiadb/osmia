@@ -64,7 +64,7 @@ CREATE STREAM directory.plan_catalog_changed (
   * Stream は `0` 個以上の型付き列、`CHECK` 制約、非強制 `LINK`、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた Stream には文法上 `TENANT KEY` を書けない）。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
   * 列・リンク・制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
   * 後置 `TENANT KEY (<列>)` を宣言した Stream はテナント分割された Stream となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Tenant Shard が決まる（[宣言](tenants.ja.md#宣言)と同じく、`<列>` は非 `Nullable` のテナント型の通常列であり、`DEFAULT` や生成列は指定できない）。`TENANT KEY` を宣言しない Stream は Global Shard に置かれる**グローバル Stream**（テナントなしイベントの Stream）となる。どちらの Stream も、暗黙の `_tenant` システム列は持たない。
-  * 同じテナント型の通常テーブル（グローバル Stream では Global Shard の `GLOBAL` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル>`）を宣言でき、`FROM <stream>`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * 同じテナント型の通常テーブル（グローバル Stream では Global Shard の `GLOBAL` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル>`）を宣言でき、`FROM <stream>`・`FROM <consumer>`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
   * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、強制リンク（`LINK ... ENFORCED`）、行と列の `TTL`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない（`SHARED` は文法上書けず、それ以外は `INVALID_REQUEST` とする。強制リンクを持たない理由は [Append-Only テーブル](tables.ja.md#宣言と制約の規則)と同じく、保持期間や DLQ に残るイベントが通常テーブルの親行の `DELETE` を止め続けないようにするためである）。
 * **保持設定と `ALTER STREAM`：**
   * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
@@ -288,14 +288,15 @@ WHERE e._emitted_at > NOW() - INTERVAL '1 hour'
 ORDER BY e._seq;
 ```
 
-| 読みたいもの | 書き方 |
-| --- | --- |
-| Stream の、見えているイベント（または [Queue の未決着の可視イベント](queues.ja.md#queue-を読む)） | `FROM <stream|queue>` |
-| Consumer または Queue の DLQ | `FROM dead_letters(<consumer|queue>)` |
-| まだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream|queue>)` |
-| Consumer または Queue が完了・DLQ 隔離したイベントの記録（ペイロードなし） | `FROM completed_events(<consumer|queue>)`（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） |
+| 読みたいもの | 書き方 | 送れる RPC |
+| --- | --- | --- |
+| Stream に保持されている見えているイベントログ | `FROM <stream>` | `Query`、`ExecuteTx`、`Transaction` |
+| Stream または Queue のまだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream\|queue>)` | `Query`、`ExecuteTx`、`Transaction` |
+| Consumer または Queue の未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM <consumer\|queue>`（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)） | `Query` 専用 |
+| Consumer または Queue の DLQ | `FROM dead_letters(<consumer\|queue>)`（[DLQ](consumers.ja.md#dlq)） | `Query`、`ExecuteTx`、`Transaction` |
+| Consumer または Queue が完了・DLQ 隔離したイベントの終結記録（ペイロードなし） | `FROM completed_events(<consumer\|queue>)`（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） | `Query` 専用 |
 
-`FROM <stream|queue>`、`dead_letters(<consumer|queue>)`、`scheduled_events(<stream|queue>)` は、`_` で始まるシステム列 11 列の後に、対象 Stream または Queue に定義された列（`TENANT KEY` の列を含む、定義順）を続けて返す（ペイロードを持たない `completed_events(<consumer|queue>)` の列は[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)にある）。暗黙の `_tenant` システム列は持たず、`TENANT KEY` を宣言した対象ではその定義列がそのままテナント型の列として返る。`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。
+すべてのイベント読み取り面は、**`_` で始まるシステム列を固定の順で先頭に並べ、保持している利用者定義の列（`TENANT KEY` の列を含む）を DDL の定義順でその後ろに並べる**という単一の列順規則に従う。ペイロードを持つ 4 つの読み取り面（`FROM <stream>`、`scheduled_events(<stream|queue>)`、`FROM <consumer|queue>`、`dead_letters(<consumer|queue>)`）は、次の共通の基本システム列 11 列（面ごとに固有の追加システム列がある場合はその直後）の後ろに対象 Stream または Queue のすべての定義列を返し、ペイロードを持たない `completed_events(<consumer|queue>)` は 8 個の終結システム列の後ろに `TENANT KEY` の列（宣言している場合のみ）を返す。暗黙の `_tenant` システム列は持たず、`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。
 
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
@@ -311,12 +312,13 @@ ORDER BY e._seq;
 | `_schedule_trigger` | `Nullable(STRING)` | Schedule の自動発火では `'cron'`、`TRIGGER SCHEDULE` では `'manual'`、それ以外では `NULL` |
 | `_caused_by` | `Array(UUID)` | 送信元トランザクションの中でそのイベント発行より前に決着した Consumer または Queue の配信の `_event_id` の並び（なければ空配列 `[]`。[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） |
 
-* `SELECT` は読むだけで、配信や ACK の状態には影響しない。
-* トランザクションの中の `FROM <stream|queue>`、`dead_letters()`、`scheduled_events()`、`completed_events()` は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベント（スナップショット後に Outbox から到着したイベントを含む）は、その読み取りには現れない。
+* `SELECT` は読むだけで、配信や決着の状態には影響しない。
+* **トランザクションで読める面と `Query` RPC 専用の観測面：** `FROM <stream>`、`scheduled_events(<stream|queue>)`、`dead_letters(<consumer|queue>)` は、並行ワーカーの通常の配信・`EXTEND`・`ACK` で変化せず、予約の取り消しや DLQ の再投入・順序キー検査など書き込みトランザクション内で原子的に参照する用途を持つため、`Query`・`ExecuteTx`・`Transaction` のいずれからも読める。一方、並行ワーカーの稼働やリングバッファ回収によって絶えず変化する消費進行の観測面（`FROM <consumer>`、`FROM <queue>`、`completed_events(<consumer|queue>)`）は、読み書きトランザクションとの `TX_CONFLICT` や有界リングバッファを用いた誤った冪等判定を構造的に防ぐため、**読み取り専用の `Query` RPC 専用**とする（`ExecuteTx` または `Transaction` の文の中で参照した場合はサブクエリや `WITH` 内を含め `INVALID_REQUEST` とする。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）。
+* トランザクションの中の `FROM <stream>`、`scheduled_events()`、`dead_letters()`（および `Query` のすべての読み取り面）は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベント（スナップショット後に Outbox から到着したイベントを含む）は、その読み取りには現れない。
 * イベントと消費窓口への操作（`EMIT`、`CANCEL`、決着、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at` が、コミット（または Outbox 配送確定）のときに決まるためである。
 * ただし、`NAMED` の衝突の判定と `CANCEL` の対象には、同じトランザクションで同期 `EMIT INTO` したイベントを含める。
-* `dead_letters(<consumer|queue>)` は、上のシステム列 11 列の直後（定義列の前）に DLQ 固有のシステム列 6 列を返す（[DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列)）。
-* `scheduled_events(<stream|queue>)` は、上のシステム列 11 列の直後（定義列の前）に、未可視イベントの `_receipt`（`STRING`）を返す（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。`FROM <stream|queue>` と `dead_letters()` は `_receipt` 列を持たない。`scheduled_events()` を読むのに要る権限は対象の `SELECT` だが、取得した `_receipt` で `CANCEL` や `EXTEND` を行うには対象の `EMIT` 権限とテナント一致が要る（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+* `FROM <consumer|queue>` は基本システム列 11 列の直後に配送状態のシステム列 7 列を（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）、`dead_letters(<consumer|queue>)` は DLQ 固有のシステム列 6 列を返す（[DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列)）。
+* `scheduled_events(<stream|queue>)` は、基本システム列 11 列の直後（定義列の前）に、未可視イベントの `_receipt`（`STRING`）を返す（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。他のイベント読み取り面は `_receipt` 列を持たない。どの読み取り面も、必要な読み取り権限は文が名指しした対象オブジェクト（`STREAM`、`QUEUE`、または `CONSUMER`）自身の `SELECT` 権限に統一される（`scheduled_events()` で取得した `_receipt` で `CANCEL` や `EXTEND` を行うには、対象の `EMIT` 権限とテナント一致が要る。[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 
 ```sql
 SELECT _event_id, _visible_at, workspace_id, order_id, _name, _receipt
@@ -324,9 +326,9 @@ FROM scheduled_events(orders.payment_timers)
 ORDER BY _visible_at;
 ```
 
-* `TENANT KEY` Stream・Queue に対して同じテナント型を `tenant` に指定したトランザクションまたは `Query` では、そのテナントのイベントだけが見える。`tenant` を指定せずに全テナントを横断して読む場合は、`Query` RPC で `CROSS TENANT SELECT ...` を送る（通常 SQL で `tenant` を省いた場合は `INVALID_REQUEST`）。要る権限とパーティション軸の規則は、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)と[テナント ID を指定していないトランザクションの文](tenants.ja.md#テナント-id-を指定していないトランザクションの文)にある。
-* 並び順は、[行の順序](sql.ja.md#行の順序)に従う。順番に読むときは `ORDER BY _seq` を書く。[ページング](api.ja.md#ページング)で補う一意なキーは、`FROM <stream|queue>` と `scheduled_events()` のどちらでも `_seq` である。キーの順に読める `ORDER BY` は、`FROM <stream|queue>` では `_seq` だけのもの、`scheduled_events()` では `_visible_at` だけのものである。
-* `_seq`、`_emitted_at`、および `TENANT KEY` 対象における `TENANT KEY` の列の範囲を条件に書くと、読む範囲が、その範囲に狭まる。それ以外の条件（他の定義列への条件を含む）だけでは、対象パーティションの全体が読む範囲になる。読む範囲は、競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
+* `TENANT KEY` Stream・Queue（および `TENANT KEY` Stream を購読する Consumer）に対して同じテナント型を `tenant` に指定したリクエストでは、そのテナントのイベントだけが見える。`tenant` を指定せずに全テナントを横断して読む場合は、`Query` RPC で `CROSS TENANT SELECT ...` を送る（通常 SQL で `tenant` を省いた場合は `INVALID_REQUEST`）。要る権限とパーティション軸の規則は、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)と[テナント ID を指定していないトランザクションの文](tenants.ja.md#テナント-id-を指定していないトランザクションの文)にある。
+* 並び順は、[行の順序](sql.ja.md#行の順序)に従う。順番に読むときは `FROM <stream>` では `ORDER BY _seq`、`scheduled_events()` では `ORDER BY _visible_at` を書く。[ページング](api.ja.md#ページング)で補う一意なキーは、`FROM <stream>` と `scheduled_events()` のどちらでも `_seq` である。キーの順に読める `ORDER BY` は、`FROM <stream>` では `_seq` だけのもの、`scheduled_events()` では `_visible_at` だけのものである。
+* `FROM <stream>` では `_seq` と `_emitted_at`、`scheduled_events()` では `_visible_at`・`_seq`・`_name`・`_event_id`（および `CROSS TENANT` クエリでの `TENANT KEY` 対象における `TENANT KEY` の列）への条件を書くと、読む範囲が、その範囲に狭まる。それ以外の条件（他の定義列への条件を含む）だけでは、対象パーティションの全体が読む範囲になる。トランザクション内の読み取りでは、読む範囲を競合の判定にも使う（[競合の条件](transactions.ja.md#競合の条件)）。
 
 ## Stream のデータを消す
 

@@ -186,22 +186,22 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Queue、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。ただし `ON TENANT TYPE` の権限は含まない） |
 | テナント型（`TENANT TYPE`） | `ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT`（下表） |
 | テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`PURGE`（`SUBJECT KEY` を宣言した Append-Only テーブルでの `PURGE SUBJECT`。`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も要り、テナントに縛られた JWT からは実行不可） |
-| Stream | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成。`EMIT ASYNC INTO` では宛先 Stream の `EMIT` 権限があれば宛先テナント型の `ANY TENANT` は要らないが、テナントに縛られた JWT からは実行不可）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>`、`scheduled_events(<stream>)`、およびその Stream を購読する Consumer の `completed_events(<consumer>)` で読む）、`TRUNCATE` |
+| Stream | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成。`EMIT ASYNC INTO` では宛先 Stream の `EMIT` 権限があれば宛先テナント型の `ANY TENANT` は要らないが、テナントに縛られた JWT からは実行不可）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>` および `scheduled_events(<stream>)` で読む）、`TRUNCATE` |
 | Queue | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Queue への Schedule の作成。`EMIT ASYNC INTO` の規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。`TENANT KEY` Queue ではそのテナント型の `ANY TENANT` も必要）、`SELECT`（`FROM <queue>`、`scheduled_events(<queue>)`、`dead_letters(<queue>)`、および `completed_events(<queue>)` で読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す。構造化 `DeadLetterMutation` には `REDRIVE` と `DELETE` の両方を要する）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
-| Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクションの中での決着もこの権限で判断し、`TENANT KEY` Stream 上の Consumer ではそのテナント型の `ANY TENANT` も必要）、`SEEK`（`SEEK CONSUMER`）、`SELECT`（`dead_letters(<consumer>)` で DLQ を読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す。構造化 `DeadLetterMutation` による DLQ への直接投入には `REDRIVE` と `DELETE` の両方を要する）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
+| Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクションの中での決着もこの権限で判断し、`TENANT KEY` Stream 上の Consumer ではそのテナント型の `ANY TENANT` も必要）、`SEEK`（`SEEK CONSUMER`）、`SELECT`（`FROM <consumer>`、`dead_letters(<consumer>)`、および `completed_events(<consumer>)` で未決着イベント・DLQ・終結記録を読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す。構造化 `DeadLetterMutation` による DLQ への直接投入には `REDRIVE` と `DELETE` の両方を要する）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
 | Schedule | `TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
 | `ANY TENANT` | そのテナント型の任意のテナント ID を指定してトランザクションや `Query` を実行できる。`ExecuteCatalogTx` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。そのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue の購読・決着を行える（テナントに縛られた JWT からは不可） |
-| `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue（`dead_letters()`・`scheduled_events()`・`completed_events()` を含む）を横断して読める |
+| `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）を横断して読める |
 | `PURGE TENANT` | そのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）、`FENCE TENANT`、`UNFENCE TENANT` を実行できる（同じテナント型の `ANY TENANT` も必要） |
 
 * テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
 
 ### リンクと権限
 
-* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、それが読むすべてのオブジェクト（起点のテーブル・Stream・Queue・DLQ と、たどる先のすべての通常テーブル）の読み取り権限（`SELECT`、`REDRIVE`・`DELETE` の中では起点 DLQ の該当権限とたどり先テーブルの `SELECT`）が要る。足りない場合は、エラー（`PERMISSION_DENIED`）とし、`message` にパスを書く。
+* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、それが読むすべてのオブジェクト（起点のテーブル・Stream・Queue・Consumer・DLQ と、たどる先のすべての通常テーブル）の読み取り権限（`SELECT`、`REDRIVE`・`DELETE` の中では起点 DLQ の該当権限とたどり先テーブルの `SELECT`）が要る。足りない場合は、エラー（`PERMISSION_DENIED`）とし、`message` にパスを書く。
 * 強制リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)）には、相手のテーブルの権限は要らない。検査はリンクの一部であり、ユニーク制約の検査が、その制約の一部であるのと同じである。
 * リンク（既定の `LINK` および `LINK ... ENFORCED`）を作るには、リンク元オブジェクト（テーブル・Stream・Queue）を作るか変える権限に加えて、対象の通常テーブルの名前空間の `ALTER` が要る。リンクは対象のテーブルの `DROP TABLE` と主キー列の非互換な型変更（`LINK ... ENFORCED` では行の `DELETE` と `TRUNCATE TABLE` も）を止めるので、他の利用者が対象にできることを狭めるためである。同じ名前空間の中では、オブジェクトを変える文が、すでにこの権限を要る。
 
@@ -233,7 +233,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | ロール | 持つ権限 |
 | --- | --- |
 | `admin` | すべての権限 |
-| `read_all` | 全テーブル・全 Stream・全 Queue・全 Consumer DLQ の `SELECT`、および全テナント型に対する `CROSS TENANT SELECT` |
+| `read_all` | 全テーブル・全 Stream・全 Queue・全 Consumer の `SELECT`、および全テナント型に対する `CROSS TENANT SELECT` |
 | `monitor` | 全システムビューの読み取りと `/metrics` の取得 |
 
 * 組み込みのロールは、削除も、権限の変更もできない。

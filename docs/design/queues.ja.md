@@ -83,20 +83,22 @@ CREATE QUEUE email.welcome_jobs (
 ## Queue を読む
 
 ```sql
-SELECT q._seq, q._visible_at, q.invoice_id, q.attempt_note
+SELECT q._seq, q._state, q._deliver_count, q._due_at, q._last_error,
+       q.invoice_id, q.attempt_note
 FROM billing.payment_retries AS q
-ORDER BY q._seq;
+WHERE q._state IN ('INFLIGHT', 'RETRY_WAITING', 'DEFERRED')
+ORDER BY q._due_at ASC;
 ```
 
-| 読みたいもの | 書き方 |
-| --- | --- |
-| Queue に残っている未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM <queue>` |
-| まだ見えていない、時刻指定のイベント | `FROM scheduled_events(<queue>)` |
-| Queue の DLQ | `FROM dead_letters(<queue>)` |
-| Queue が完了または DLQ 隔離したイベントの記録（ペイロードなし） | `FROM completed_events(<queue>)` |
+| 読みたいもの | 書き方 | 送れる RPC |
+| --- | --- | --- |
+| Queue に残っている未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM <queue>` | `Query` 専用 |
+| まだ見えていない、時刻指定のイベント | `FROM scheduled_events(<queue>)` | `Query`、`ExecuteTx`、`Transaction` |
+| Queue の DLQ | `FROM dead_letters(<queue>)` | `Query`、`ExecuteTx`、`Transaction` |
+| Queue が完了または DLQ 隔離したイベントの終結記録（ペイロードなし） | `FROM completed_events(<queue>)` | `Query` 専用 |
 
-* 返るシステム列（`FROM <queue>` は 11 列、`scheduled_events(<queue>)` は 11 列＋`_receipt`、`dead_letters(<queue>)` は 11 列＋DLQ 6 列、`completed_events(<queue>)` は完了メタデータ列）、定義列の並び、ページングの一意キー（`FROM <queue>` と `scheduled_events(<queue>)` は `_seq`）、および走査範囲の絞り込み規則は、[Stream を読む](streams.ja.md#stream-を読む)および [Consumer](consumers.ja.md#dlq-のイベントの列) と同じである。必要な権限は、対象 Queue の `SELECT` 権限（`CROSS TENANT` クエリではそのテナント型の `CROSS TENANT SELECT` も）に統一される（[権限](security.ja.md#権限)）。
-* **書き込みトランザクション内での `FROM <queue>` と競合：** `ACK` や DLQ 移行が確定したイベントは `FROM <queue>` から消えるため、書き込みを伴うトランザクション（`ExecuteTx` / `Transaction`）の中で `FROM <queue>` を読んで同じ範囲のイベントが並行ワーカーに `ACK` されると、読んだ範囲の変更として `TX_CONFLICT` になる（[競合の条件](transactions.ja.md#競合の条件)）。滞留ジョブの運用調査には、ロックや競合を起こさない読み取り専用の `Query` RPC（単一テナントの `SELECT ... FROM <queue>` または横断の `CROSS TENANT SELECT ... FROM <queue>`）を使う。
+* **未決着イベントの配送状態付き読み取り（`FROM <queue>`）：** Queue の可視イベントはそれ自身が単一消費窓口の未決着イベントであるため、`FROM <queue>` は [`FROM <consumer>`](consumers.ja.md#未決着イベントを読む) と完全に同一のスキーマ（基本システム列 11 列＋配送状態 7 列 `_state`・`_delivered_at`・`_due_at`・`_deliver_count`・`_defer_count`・`_redrive_count`・`_last_error` の計 18 システム列の後ろに Queue の定義列）および静的な走査パス（`ORDERING_KEY`・`DELIVERY_STATE`・`EVENT_SEQ`）で働く。`scheduled_events(<queue>)`（11 列＋`_receipt`＋定義列）、`dead_letters(<queue>)`（11 列＋DLQ 6 列＋定義列）、および `completed_events(<queue>)`（終結システム列 8 列＋末尾の `TENANT KEY` 列）の規則も、[Stream を読む](streams.ja.md#stream-を読む)および [Consumer](consumers.ja.md#未決着イベントを読む) と同じである。必要な読み取り権限は、4 面すべてで対象 Queue の `SELECT` 権限（`CROSS TENANT` クエリではそのテナント型の `CROSS TENANT SELECT`、`LINK` をたどる場合はたどり先テーブルの `SELECT` も）に統一される（[権限](security.ja.md#権限)）。
+* **`Query` RPC 専用化によるワーカー競合の排除：** `FROM <queue>` と `completed_events(<queue>)` は読み取り専用の `Query` RPC（単一パーティションの `SELECT` または横断の `CROSS TENANT SELECT`）でのみ実行でき、`ExecuteTx` または `Transaction` の文の中で参照した場合はエラー（`INVALID_REQUEST`）とする（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）。これにより、書き込みトランザクションが並行ワーカーの配信・`EXTEND`・`ACK` と OCC 競合（`TX_CONFLICT`）を起こす構造そのものをなくす（予約の `_receipt` 検索・取り消しに使う `scheduled_events(<queue>)` と、DLQ の調査・`REDRIVE`・`DELETE` に使う `dead_letters(<queue>)` はトランザクション内でもそのまま使える）。
 
 ## 一時停止
 

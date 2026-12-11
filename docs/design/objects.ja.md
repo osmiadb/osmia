@@ -40,7 +40,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 | **役割** | 業務の現在状態（正規化スキーマ） | 過去に起きた確定事実・履歴・Wide Events の長期保存と集計 | 起きた出来事の 1 対多不変配信ログ（発行と購読の分離） | 1 回実行すべきジョブ・コマンド・起床シグナルの競合キュー |
 | **定義** | `CREATE TABLE`（`PRIMARY KEY` 必須） | `CREATE APPEND ONLY TABLE`（`TIME KEY` 必須） | `CREATE STREAM` ＋ `CREATE CONSUMER`（`0` 個以上） | `CREATE QUEUE`（単一消費状態・DLQ・完了記録を一体内包） |
 | **書き込み** | `INSERT` / `UPDATE` / `DELETE` | `INSERT`（`ON CONFLICT DO NOTHING` を含む）と `PURGE SUBJECT` | `EMIT [ASYNC] INTO <stream>`、`CANCEL` | `EMIT [ASYNC] INTO <queue>`、`CANCEL` |
-| **読み出し** | `SELECT`（`WHERE` 句 / 索引） | `SELECT`（時間範囲・転置ビットマップ索引・列指向集計） | 配信は Consumer。調査は `SELECT ... FROM <stream>` | 配信は Queue 自身。未決着の調査は `SELECT ... FROM <queue>` |
+| **読み出し** | `SELECT`（`WHERE` 句 / 索引） | `SELECT`（時間範囲・転置ビットマップ索引・列指向集計） | 配信は Consumer。ログ参照は `SELECT ... FROM <stream>`、購読別の未決着調査は `Query` の `SELECT ... FROM <consumer>` | 配信は Queue 自身。未決着調査は `Query` の `SELECT ... FROM <queue>` |
 | **寿命・回収** | 業務が続く限り（行と列の `TTL` も可） | 中長期（`TTL` で UTC 暦日単位の自動削除） | 消費状態とは無関係に `max_age`・`max_size`・`on_full` で回収 | `ACK` または DLQ 隔離の時点で本体から即時破棄 |
 | **スコープ** | 後置 `TENANT KEY (<列>)`・`SHARED`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） |
 | **仕様** | [テーブル](tables.ja.md) | [Append-Only テーブル](tables.ja.md#append-only-テーブル)、[列指向ストレージ](columnar-storage.ja.md) | [Stream](streams.ja.md)、[Consumer](consumers.ja.md) | [Queue](queues.ja.md) |
@@ -70,5 +70,5 @@ Stream と Queue を流れる単位はどちらも型付き**イベント**（�
 | ロール、トークン、トークン発行元 | インスタンスの中で一意。名前空間には属さない |
 
 * `CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE QUEUE` に同じ名前の列やリンクを 2 つ書いた場合は、エラー（`OBJECT_ALREADY_EXISTS`、`objectType` は `column` または `link`）とする。同じ名前のオブジェクトがすでにあるという点で、テーブルや制約の名前の重複と同じだからである。列とリンクの名前を同じ範囲で一意にするのは、`t.<名前>` が列（`Struct` を含む）とリンクのどちらを指すか曖昧にならないようにするためである。
-* 名前空間内一意性により、`EMIT`・`CANCEL`・`scheduled_events()` の対象（Stream または Queue）および `Consume`・決着・`dead_letters()`・`completed_events()` の対象（Consumer または Queue）は、オブジェクト種別キーワードなしに名前だけで一意に定まる。
+* 名前空間内一意性により、`FROM <target>` の読み取り対象（テーブル、Stream、Queue、または Consumer）、`EMIT`・`CANCEL`・`scheduled_events()` の対象（Stream または Queue）、および `Consume`・決着・`dead_letters()`・`completed_events()` の対象（Consumer または Queue）は、オブジェクト種別キーワードなしに名前だけで一意に定まる。
 * Consumer と Schedule は、対象の Stream や Queue とは別の名前空間に置ける。その場合も、それぞれの名前は、自分が置かれた名前空間の中で一意であればよい。

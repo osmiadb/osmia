@@ -1,13 +1,104 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"sync"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/process/halt"
 )
+
+// journalRun is the run of the Journal of a shard, a stage of the executor
+// of the node: Run passes the committed entries of the shard to the
+// shardApplier. The stage has caught up when Apply returned for each
+// committed entry. So the checkpoint that the Apply of an entry can make is
+// part of the stage, and the publication of the entry by the State Machine
+// is not the end of it.
+type journalRun struct {
+	applier shardApplier
+	stage   *background.Stage
+
+	mu sync.Mutex
+	// passed is the LSN of the last entry whose Apply returned, or the LSN
+	// of the State Machine when the run started.
+	passed logentry.LSN
+	// waits holds the channels of caughtUp, in the order of their LSNs,
+	// each LSN once. Apply closes each whose LSN it passed.
+	waits []passWait
+}
+
+// passWait is a channel of journalRun.caughtUp, which Apply closes when it
+// passed lsn.
+type passWait struct {
+	lsn  logentry.LSN
+	done chan struct{}
+}
+
+// closedChan is a closed channel, which journalRun.caughtUp returns when the
+// shard caught up.
+var closedChan = func() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
+// startJournalRun starts the run of the Journal of sh as a stage of the
+// executor of n.
+func startJournalRun(n *Node, sh *shardUnit) *journalRun {
+	r := &journalRun{applier: shardApplier{n: n, sh: sh}, passed: sh.machine.AppliedLSN()}
+	r.stage = n.o.Executor.Stage("journal run of "+sh.id, r.run, r.caughtUp)
+	return r
+}
+
+// run is the loop of the stage. A Run that ends for another reason than
+// the end of its context is a failure of the node.
+func (r *journalRun) run(ctx context.Context) error {
+	err := r.applier.sh.log.Run(ctx, r)
+	if ctx.Err() == nil {
+		r.applier.n.recordFailure(err)
+	}
+	return err
+}
+
+func (r *journalRun) AppliedLSN() logentry.LSN { return r.applier.AppliedLSN() }
+
+func (r *journalRun) Apply(lsn logentry.LSN, data []byte) error {
+	if err := r.applier.Apply(lsn, data); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.passed = lsn
+	n := 0
+	for n < len(r.waits) && r.waits[n].lsn <= lsn {
+		close(r.waits[n].done)
+		n++
+	}
+	r.waits = slices.Delete(r.waits, 0, n)
+	return nil
+}
+
+// caughtUp returns a channel that is closed once Apply returned for the
+// entries that the Journal committed before the call, or at once when it
+// returned for them already.
+func (r *journalRun) caughtUp() <-chan struct{} {
+	committed := r.applier.sh.log.CommittedLSN()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.passed >= committed {
+		return closedChan
+	}
+	i, found := slices.BinarySearchFunc(r.waits, committed, func(w passWait, lsn logentry.LSN) int { return cmp.Compare(w.lsn, lsn) })
+	if !found {
+		r.waits = slices.Insert(r.waits, i, passWait{lsn: committed, done: make(chan struct{})})
+	}
+	return r.waits[i].done
+}
 
 // stoppingLog is a Journal that passes each call to another Journal, and
 // calls a stop function when that Journal could not make a write durable, or

@@ -87,8 +87,8 @@ func TestARestartAppliesTheEntriesOfADayWithTheUnmergedPartsOfAStall(t *testing.
 		// The Journal passes no entry, and no step runs, as after the
 		// start of Close.
 		n.stopRun()
-		for range n.shards {
-			if err := <-n.ran; !errors.Is(err, context.Canceled) {
+		for _, sh := range n.shards {
+			if err := sh.run.stage.Stop(); !errors.Is(err, context.Canceled) {
 				t.Fatalf("the journal stopped with %v", err)
 			}
 		}

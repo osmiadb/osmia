@@ -373,6 +373,12 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, k := range n.SubjectKeys {
 			items = append(items, "(subject-key "+dump(k)+")")
 		}
+		for _, ttl := range n.InTupleTTLs {
+			items = append(items, "(ttl "+dump(ttl)+")")
+		}
+		if n.Settings != nil {
+			items = append(items, "(with "+settings(n.Settings)+")")
+		}
 		if n.TTL != nil {
 			items = append(items, "(ttl "+dump(n.TTL)+")")
 		}
@@ -515,7 +521,9 @@ func dumpTo(b *strings.Builder, n any) {
 		case ConsumerStartTimestamp:
 			items = append(items, "(start-at (timestamp "+dump(n.StartValue)+"))")
 		}
-		if n.Settings != nil {
+		if n.WithSettings {
+			items = append(items, "(with "+settings(n.Settings)+")")
+		} else if n.Settings != nil {
 			items = append(items, settings(n.Settings))
 		}
 		list("create-consumer", items...)
@@ -741,6 +749,8 @@ func dumpAlter(n *AlterTable) string {
 		s = "(add " + dumpLink(n.Link) + ")"
 	case AlterDropLink:
 		s = "(drop-link " + dump(n.LinkName) + ")"
+	case AlterSetSettings:
+		s = settings(n.Settings)
 	default:
 		panic(fmt.Sprintf("dump: unknown action %d of ALTER TABLE", n.Action))
 	}

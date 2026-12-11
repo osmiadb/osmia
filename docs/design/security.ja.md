@@ -15,18 +15,18 @@
 ### 静的トークン
 
 ```sql
-CREATE TOKEN [IF NOT EXISTS] <トークン> (<項目> = <値>, ...);
+CREATE TOKEN [IF NOT EXISTS] <トークン> WITH (<項目> = <値>, ...);
 ALTER TOKEN <トークン> SET (<項目> = <値>, ...);
 DROP TOKEN [IF EXISTS] <トークン>;
 ```
 
 ```sql
-CREATE TOKEN app_key (
+CREATE TOKEN app_key WITH (
   role   = 'app_server',
   sha256 = '4f9a2b8c1d0e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a'
 );
 
-CREATE TOKEN ci_key (
+CREATE TOKEN ci_key WITH (
   role       = 'app_server',
   sha256     = '8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d',
   expires_at = '2027-03-31T00:00:00+09:00'
@@ -36,11 +36,11 @@ ALTER TOKEN ci_key SET (expires_at = '2027-06-30T00:00:00+09:00');
 DROP TOKEN app_key;
 ```
 
-| 項目 | 既定値 | `ALTER` | 内容 |
-| --- | --- | --- | --- |
-| `role` | 必須 | 可 | 結び付けるロールの名前（[名前の規則](limits.ja.md#名前の規則)に違反する場合は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
-| `sha256` | 必須 | 可 | トークンの平文値の ASCII バイト列の SHA-256 ダイジェスト（小文字の 16 進数 64 桁。形式違反は `INVALID_VALUE`、他のトークンがすでに使っている値は `INVALID_REQUEST`） |
-| `expires_at` | `NULL` | 可 | 有効期限の時刻（`TIMESTAMP` のリテラルと同じ書式。`NULL` は無期限） |
+| `WITH` 設定項目 | 既定値 | 内容 |
+| --- | --- | --- |
+| `role` | 必須 | 結び付けるロールの名前（[名前の規則](limits.ja.md#名前の規則)に違反する場合は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
+| `sha256` | 必須 | トークンの平文値の ASCII バイト列の SHA-256 ダイジェスト（小文字の 16 進数 64 桁。形式違反は `INVALID_VALUE`、他のトークンがすでに使っている値は `INVALID_REQUEST`） |
+| `expires_at` | `NULL` | 有効期限の時刻（`TIMESTAMP` のリテラルと同じ書式。`NULL` は無期限） |
 
 * **正規トークン形式とクライアント生成・検証子登録：**
   * 静的トークンの平文値は、接頭辞 `osmia_tok_` に 32 バイト（256 ビット）の暗号論的乱数のパディングなし RFC 4648 base64url 符号化（`[A-Za-z0-9_-]{43}`、末尾文字の未使用下位 2 ビットが `0` である正規形のみ）を続けた固定 53 バイトの ASCII 文字列とする。RFC 6750 の `b64token`（[API](api.ja.md#設計方針)）を満たし、かつ `.` を含まないため 3 パート JWT と字句だけで一意に見分けられる。
@@ -55,15 +55,14 @@ DROP TOKEN app_key;
 ### 外部の認証基盤が発行する JWT
 
 ```sql
-CREATE TOKEN ISSUER [IF NOT EXISTS] <発行元> (<項目> = <値>, ...);
+CREATE TOKEN ISSUER [IF NOT EXISTS] <発行元> FOR <issuer文字列リテラル> WITH (<項目> = <値>, ...);
 ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
 DROP TOKEN ISSUER [IF EXISTS] <発行元>;
 ```
 
 ```sql
 -- テナントに縛られたユーザー向け JWT 発行元（roles を上限として role_claim との積集合を付与）
-CREATE TOKEN ISSUER customer_portal_auth (
-  issuer       = 'https://auth.example.com',
+CREATE TOKEN ISSUER customer_portal_auth FOR 'https://auth.example.com' WITH (
   jwks_url     = 'https://auth.example.com/.well-known/jwks.json',
   audience     = 'osmia-portal',
   roles        = ARRAY['portal_member', 'portal_viewer'],
@@ -73,8 +72,7 @@ CREATE TOKEN ISSUER customer_portal_auth (
 );
 
 -- 単一のワークロード（CI や BFF サービスアカウント）に固定した M2M OIDC 発行元
-CREATE TOKEN ISSUER billing_bff_workload (
-  issuer   = 'https://accounts.google.com',
+CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH (
   jwks_url = 'https://www.googleapis.com/oauth2/v3/certs',
   audience = 'osmia-prod',
   subject  = '114422335566778899000',
@@ -82,16 +80,19 @@ CREATE TOKEN ISSUER billing_bff_workload (
 );
 ```
 
-| 項目 | 既定値 | `ALTER` | 内容 |
-| --- | --- | --- | --- |
-| `issuer` | 必須 | 不可 | JWT の `iss` クレームとバイト単位で完全一致する空でない文字列 |
-| `jwks_url` | 必須 | 可 | 公開鍵セット（JWKS）の URL。`https`（ホストがループバック `127.0.0.0/8`・`::1` または `localhost` のときのみ `http` も可。それ以外は `INVALID_VALUE`） |
-| `audience` | 必須 | 可 | JWT の `aud` クレーム（文字列または文字列配列）に含まれるべき空でない文字列 |
-| `roles` | 必須 | 可 | この発行元が許可するロールの上限集合（`ARRAY['...', ...]` 形式の 1 要素以上・重複なしのロール名配列。空配列・重複・空文字列は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
-| `subject` | `NULL` | 可 | 非 `NULL` のときは JWT の `sub` がこの空でない文字列と完全一致するトークンだけを受け付ける |
-| `role_claim` | `NULL` | 可 | `NULL` のときは検証済み JWT に `roles` の全ロールを付与する。非 `NULL` のときは JWT ペイロード最上位のそのリテラルキーの値（文字列または 1 要素以上の文字列配列）と `roles` の**積集合**を付与する |
-| `tenant_type` | `NULL` | 可 | JWT を縛る固定の[テナント型](types.ja.md#テナント型)名（`<名前空間>.<型名>`、`.` なしは `public.<型名>`。存在しない型は `OBJECT_NOT_FOUND`、非テナント型は `INVALID_REQUEST`）。`tenant_claim` と対称必須 |
-| `tenant_claim` | `NULL` | 可 | テナント ID を取り出す JWT ペイロード最上位のリテラルキー名（空文字不可）。`tenant_type` と対称必須（両方 `NULL` か両方非 `NULL` のどちらかのみとし、片方だけの指定は `INVALID_REQUEST`） |
+| 発行元クレーム句（作成時のみ） | 内容 |
+| --- | --- |
+| `FOR <issuer文字列リテラル>` | JWT の `iss` クレームとバイト単位で完全一致する空でない文字列リテラル（空文字列は `INVALID_VALUE`）。作成後に変更できない |
+
+| `WITH` 設定項目 | 既定値 | 内容 |
+| --- | --- | --- |
+| `jwks_url` | 必須 | 公開鍵セット（JWKS）の URL。`https`（ホストがループバック `127.0.0.0/8`・`::1` または `localhost` のときのみ `http` も可。それ以外は `INVALID_VALUE`） |
+| `audience` | 必須 | JWT の `aud` クレーム（文字列または文字列配列）に含まれるべき空でない文字列 |
+| `roles` | 必須 | この発行元が許可するロールの上限集合（`ARRAY['...', ...]` 形式の 1 要素以上・重複なしのロール名配列。空配列・重複・空文字列は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
+| `subject` | `NULL` | 非 `NULL` のときは JWT の `sub` がこの空でない文字列と完全一致するトークンだけを受け付ける |
+| `role_claim` | `NULL` | `NULL` のときは検証済み JWT に `roles` の全ロールを付与する。非 `NULL` のときは JWT ペイロード最上位のそのリテラルキーの値（文字列または 1 要素以上の文字列配列）と `roles` の**積集合**を付与する |
+| `tenant_type` | `NULL` | JWT を縛る固定の[テナント型](types.ja.md#テナント型)名（`<名前空間>.<型名>`、`.` なしは `public.<型名>`。存在しない型は `OBJECT_NOT_FOUND`、非テナント型は `INVALID_REQUEST`）。`tenant_claim` と対称必須 |
+| `tenant_claim` | `NULL` | テナント ID を取り出す JWT ペイロード最上位のリテラルキー名（空文字不可）。`tenant_type` と対称必須（両方 `NULL` か両方非 `NULL` のどちらかのみとし、片方だけの指定は `INVALID_REQUEST`） |
 
 * **複数の `TOKEN ISSUER` と一意解決の排他規則（`(issuer, audience)` 曖昧性の排除）：**
   * 同じ外部 IdP（同じ `issuer` URL）を複数のサービスアカウント（`subject` 固定の M2M OIDC）や用途別 `audience` で安全に共有できるよう、`issuer` 単体の一意制約は課さない。
@@ -110,7 +111,7 @@ CREATE TOKEN ISSUER billing_bff_workload (
   * `tenant_type` と `tenant_claim` がともに `NULL` の発行元だけが、テナントに縛られないサーバー間トークンを発行できる。
   * テナントに縛られた JWT は、そのテナント全体に対するテーブル・Stream・Queue 単位の権限を与える（1 ユーザー 1 テナントのアプリでのクライアント接続、またはアプリのサーバーが処理中のテナント以外に誤って触れないようにする権限の絞り込みに使う）。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * **変更と削除：**
-  * `ALTER TOKEN ISSUER` で変更できるのは `issuer` 以外の 7 項目とする（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`issuer` 自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
+  * `FOR <issuer文字列リテラル>` を `WITH (...)` の外へ分離しているため、`WITH (...)` の 7 項目はすべて `ALTER TOKEN ISSUER <発行元> SET (...)` でオンライン変更できる（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`FOR` の `issuer` 文字列自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
   * 発行元は `DROP TOKEN ISSUER` で削除でき、削除した発行元名で張られている接続はすぐに切る。一覧は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で見られる。
 
 ### 認証情報の見分け方

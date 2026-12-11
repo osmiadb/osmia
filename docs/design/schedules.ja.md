@@ -5,19 +5,19 @@
 ## `CREATE SCHEDULE`
 
 ```sql
-CREATE SCHEDULE [IF NOT EXISTS] <schedule> ON <stream|queue> (
+CREATE SCHEDULE [IF NOT EXISTS] <schedule> ON <stream|queue> WITH (
   <項目> = <値>, ...
 );
 ALTER SCHEDULE <schedule> SET (<項目> = <値>, ...);
 ```
 
 ```sql
-CREATE SCHEDULE billing.daily_report ON billing.daily_report_ticks (
+CREATE SCHEDULE billing.daily_report ON billing.daily_report_ticks WITH (
   cron      = '0 3 * * *',
   time_zone = 'Asia/Tokyo'
 );
 
-CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks (
+CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks WITH (
   cron      = '0 4 * * *',
   time_zone = 'Asia/Tokyo'
 );
@@ -39,7 +39,7 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks (
   2. すべての通常列が省略可能（`0` 列、またはすべての通常列が `Nullable` もしくは `DEFAULT` を持つ）である。
   3. 生成列（`AS (<式>) STORED`）または `CHECK` 制約の式から参照される通常列の `DEFAULT` が、`NOW()`、`uuidv7()`、`uuidv4()` を使わない定数式である（生成列からも `CHECK` 制約からも参照されない通常列の `DEFAULT` には、`NOW()`、`uuidv7()`、`uuidv4()` を使える）。
   4. 全列を省略した行（定数の `DEFAULT` と `NULL` を入れた行）に対して DDL 実行時に試行評価を行ったとき、すべての生成列がエラーなく計算でき、どの `CHECK` 制約も `FALSE` にならず、符号化した列の大きさがイベントの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に収まる。
-* `ALTER SCHEDULE` で変更できるのは、`cron` と `time_zone` とする。発行先のオブジェクトは作成後に変更できない。変えたい場合は Schedule を作り直す。
+* `WITH (...)` の 2 項目（`cron` と `time_zone`）はどちらも `ALTER SCHEDULE <schedule> SET (...)` でオンライン変更でき、[`system.schedules`](system-views.ja.md#systemschedules) の設定列と 1 対 1 に一致する。発行先のオブジェクトは作成後に変更できない。変えたい場合は Schedule を作り直す。
 * `CREATE SCHEDULE` には、Schedule を置く名前空間の `CREATE` 権限と、発行先 Stream または Queue の `EMIT` 権限が要る（[権限](security.ja.md#権限)）。
 
 ## 発行するイベントの中身
@@ -51,7 +51,7 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks (
 | `_scheduled_at` | 予定の時刻（`Nullable(TIMESTAMP)`。`TRIGGER SCHEDULE ... AT` では指定した時刻） |
 | `_schedule_trigger` | 自動発火では `'cron'`、`TRIGGER SCHEDULE` では `'manual'`（`Nullable(STRING)`） |
 | `_headers` | 空のマップ `MAP[]`（[ヘッダ](streams.ja.md#ヘッダ)） |
-| `_caused_by` | 自動発火では空配列 `[]`、`TRIGGER SCHEDULE` では同じトランザクションで先に決着した配信があればその `_event_id` の並び（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） |
+| `_caused_by` | 自動発火では空配列 `[]`、`TRIGGER SCHEDULE` では同じトランザクション内で決着した配信があればその重複のない `_event_id` の並び（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） |
 | 発行先の定義列 | 全列を省略した `EMIT` と同じ規則で各通常列の `DEFAULT`（なければ `NULL`）と生成列を評価した値 |
 | `_emitted_at`、`_visible_at` | イベントを出した時刻 |
 
@@ -95,7 +95,7 @@ TRIGGER SCHEDULE billing.daily_report AT TIMESTAMP '2026-03-31 18:00:00Z';
 * `TRIGGER SCHEDULE` は、Schedule の自動発火の状態（最後に数えた予定の時刻、次回の予定の時刻、出さなかった回数）を変えない。
 * 一時停止中（[一時停止](#一時停止)）の Schedule に対しても実行できる。
 * 発行先の Stream（`on_full = 'REJECT'`）または Queue が満杯の場合は `BUFFER_FULL`、ディスクの空きが足りない場合は `DISK_FULL` で失敗する。`'DROP_OLDEST'` の Stream では、`EMIT` と同じく古いイベントを削除して出す。
-* `RETURNING` には、[Stream を読む](streams.ja.md#stream-を読む)のシステム列 11 列と発行先の定義列を書ける。`EMIT` と同じく、`_seq`、`_emitted_at`、`_visible_at`（およびそれらを含む `RETURNING *`，また `AT` を省略したときの `_scheduled_at`）は対話型トランザクションの `RETURNING` には書けない（[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。件数は常に `1` を返す。
+* `RETURNING` には、[Stream を読む](streams.ja.md#stream-を読む)のシステム列 11 列と発行先の定義列を書ける。`EMIT` と同じく、コミットのときに決まる `_seq`、`_emitted_at`、`_visible_at`、`_caused_by`（およびそれらを含む `RETURNING *`、また `AT` を省略したときの `_scheduled_at`）は対話型トランザクションの途中ステップ（`TransactionRequest.execute`）の `RETURNING` には書けない（`INVALID_REQUEST`。一括トランザクション `ExecuteTx` と `CommitTx.steps` では書ける。[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。件数は常に `1` を返す。
 * 要る権限は、その Schedule の `TRIGGER` 権限である（[権限](security.ja.md#権限)）。
 
 ## 一時停止
@@ -152,7 +152,7 @@ Schedule の自動発火を、一時的に止める。メンテナンス中な�
 
 | やりたいこと | 使う仕組み | 理由 |
 | --- | --- | --- |
-| 期限切れの履歴や行の削除、特定列の消去 | テーブルの `TTL`（[テーブル](tables.ja.md)） | ワーカーを立てずに DB 側で完結できる |
+| 期限切れの履歴や行の削除、特定列の消去 | 通常テーブルの行・列の `TTL`、または Append-Only テーブルの `WITH (max_age = ...)`（[テーブル](tables.ja.md)） | ワーカーを立てずに DB 側で完結できる |
 | 顧客・エンティティごとの繰り返し（契約更新日、顧客別の通知時刻など） | `EMIT ... VISIBLE AT` ＋ `NAMED` による自己再スケジュール（[時刻指定のイベント](streams.ja.md#時刻指定のイベント)） | 処理の `ACK` と次回の予約を同一テナント・同一シャードの 1 トランザクションで原子的に確定できる。設定変更時は `scheduled_events()` の `_receipt` と `CANCEL` で取り消せる |
 | システム全体の一斉定期実行（日次バッチ、全テナント走査など） | `SCHEDULE` | 外部のスケジューラや分散ロックを持たずに、HA リーダーから確実に 1 回発火できる |
 

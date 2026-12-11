@@ -42,8 +42,8 @@ func TestAStartOnAStatePastTheEndOfTheWALStopsWithDataCorrupted(t *testing.T) {
 					t.Fatal(err)
 				}
 				n.stopRun()
-				for range n.shards {
-					if err := <-n.ran; !errors.Is(err, context.Canceled) {
+				for _, sh := range n.shards {
+					if err := sh.run.stage.Stop(); !errors.Is(err, context.Canceled) {
 						t.Fatalf("the journal stopped with %v", err)
 					}
 				}

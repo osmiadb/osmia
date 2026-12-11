@@ -7,12 +7,12 @@ Stream・Consumer・Queue の関係およびイベントの流れは[オブジ�
 ```sql
 CREATE CONSUMER [IF NOT EXISTS] <consumer> ON <stream>
   [START AT { LATEST | EARLIEST | TIMESTAMP <リテラル> }]
-  [(<項目> = <値>, ...)];
+  [WITH (<項目> = <値>, ...)];
 ALTER CONSUMER <consumer> SET (<項目> = <値>, ...);
 ```
 
 ```sql
-CREATE CONSUMER billing_worker ON billing.invoice_paid (
+CREATE CONSUMER billing_worker ON billing.invoice_paid WITH (
   max_inflight_per_tenant = 4,
   ack_wait                = '30 seconds',
   max_deliver             = 5,
@@ -20,13 +20,13 @@ CREATE CONSUMER billing_worker ON billing.invoice_paid (
 );
 
 CREATE CONSUMER billing_audit_projector ON billing.invoice_paid
-  START AT EARLIEST (
+  START AT EARLIEST WITH (
     max_inflight_per_tenant = 8,
     ack_wait                = '30 seconds'
   );
 
 CREATE CONSUMER catalog_listener ON directory.plan_catalog_changed
-  START AT TIMESTAMP '2026-04-01T00:00:00Z' (
+  START AT TIMESTAMP '2026-04-01T00:00:00Z' WITH (
     max_inflight = 16,
     ack_wait     = '30 seconds'
   );
@@ -53,7 +53,7 @@ CREATE CONSUMER catalog_listener ON directory.plan_catalog_changed
 | `completed_max_size` | `'64 MiB'` | 1 シャードあたり `completed_events(<consumer>)` に保持する完了記録の容量の上限。超えたらそのシャードの古い記録から削除する（`NULL` は指定できない） |
 
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
-* 作成時の一回限りの初期位置指定 `START AT` を設定リスト `(<項目> = <値>, ...)` の外へ分離しているため、`(<項目> = <値>, ...)` に書ける 10 項目（各 Consumer では `max_inflight_per_tenant` と `max_inflight` の一方を含む 9 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET (...)` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない。購読後の位置移動は [`SEEK CONSUMER`](#seek) で行う）。
+* 作成時の一回限りの初期位置指定 `START AT` を `WITH (<項目> = <値>, ...)` の外へ分離しているため、`WITH (<項目> = <値>, ...)` に書ける 10 項目（各 Consumer では `max_inflight_per_tenant` と `max_inflight` の一方を含む 9 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET (...)` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない。購読後の位置移動は [`SEEK CONSUMER`](#seek) で行う）。
 * Consumer は [Stream](streams.ja.md) にだけ作成でき、常に購読先 Stream の全体を購読する（`0` 個以上の Consumer を作成でき、各 Consumer が独立して全イベントを受け取る。Queue に `CREATE CONSUMER` を指定した場合は `OBJECT_NOT_FOUND` とする）。
 * 一時的な Consumer は持たない。Stream の保持イベントを見るときは [Stream を読む](streams.ja.md#stream-を読む)（`FROM <stream>`）を、既存の Consumer の待機・処理中イベントを見るときは [未決着イベントを読む](#未決着イベントを読む)（`FROM <consumer>`）を使う。
 * 既定値は、無設定で安全に運用できることを基準に決める（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
@@ -223,7 +223,7 @@ ORDER BY w._seq ASC;
 * DLQ の容量は、Stream や Queue の `max_size` と `max_size_per_tenant` に数えない。
 * DLQ は SQL の `dead_letters(<consumer|queue>)` で読める（`Query`・`ExecuteTx`・`Transaction` のいずれでも参照でき、必要な権限は対象 Consumer または対象 Queue の `SELECT` 権限である）。定義列（`TENANT KEY` 列を含む）と非強制 `LINK` を引き継ぐため、`CAST` や JSON パースなしで業務テーブルをサブクエリや `LINK` で読み合わせて、テナント別・エラー別に調査できる。[ページング](api.ja.md#ページング)で補う一意なキーは `_event_id` であり、キーの順に読める `ORDER BY` は `_dead_lettered_at` だけのものである。`_dead_lettered_at`、`_event_id`、および `_ordering_key`（`CROSS TENANT` クエリでは `TENANT KEY` の列も）への条件は走査範囲とトランザクションの読んだ範囲（[競合の条件](transactions.ja.md#競合の条件)）を狭めるため、決着トランザクション内で同じ `_ordering_key` の先行 DLQ の有無を検査しても他の順序キーの DLQ 移行とは競合しない。
 * [`osmia import`](cli.ja.md#osmia-export-と-osmia-import) による DLQ 状態の復元や結合テストの初期データ投入では、`ExecuteTx` の構造化 `DeadLetterMutation`（[設計方針](api.ja.md#設計方針)）によって、他の Consumer やワーカーへ配信することなく指定した `target`（Consumer または Queue）の DLQ へイベントを直接格納できる。
-  * 各要素は対象 `target`、通常列を指定する `columns` と `values`、`headers`、任意の `ordering_key` と `name`、`dead_letter_reason`（`'MAX_DELIVER'`、`'MAX_DEFER'`、または `'TERM'`。それ以外は `INVALID_VALUE`）、任意の `last_error`（1 KiB 超は `INVALID_VALUE`）、`deliver_count`（1 以上。`0` は `INVALID_VALUE`）、`redrive_count`、`defer_count`（`dead_letter_reason = 'MAX_DEFER'` で `0` の場合は `INVALID_VALUE`）を持ち、`TENANT KEY` 付き対象では同じテナント型を `tenant` に指定したトランザクションでそのテナントの DLQ に、グローバル対象ではテナント未指定（Global Shard）のトランザクションでその対象の DLQ に入る（パーティション軸が合わない場合は `INVALID_REQUEST`）。`columns`・`values`（`TENANT KEY` 列の省略時自動補完と不一致時の `TENANT_MISMATCH`、省略列への `DEFAULT` 適用、生成列の計算、`NOT NULL`・`CHECK` 制約検証）と `headers`・イベントサイズの上限は同期 `EMIT INTO` と同じ規則で検証し、コミット時にリーダーが新しい `_event_id` と単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_schedule`・`_scheduled_at`・`_schedule_trigger` は `NULL`、`_caused_by` は同じトランザクションで先に決着した配信があればその `_event_id` 列）、`dead_letter_max_size` の上限（古いイベントからの削除）を適用する。必要な権限は対象 Consumer または Queue の `REDRIVE` と `DELETE` の両方（`TENANT KEY` 付き対象ではそのテナント型の `ANY TENANT` も）とする。
+  * 各要素は対象 `target`、通常列を指定する `columns` と `values`、`headers`、任意の `ordering_key` と `name`、`dead_letter_reason`（`'MAX_DELIVER'`、`'MAX_DEFER'`、または `'TERM'`。それ以外は `INVALID_VALUE`）、任意の `last_error`（1 KiB 超は `INVALID_VALUE`）、`deliver_count`（1 以上。`0` は `INVALID_VALUE`）、`redrive_count`、`defer_count`（`dead_letter_reason = 'MAX_DEFER'` で `0` の場合は `INVALID_VALUE`）を持ち、`TENANT KEY` 付き対象では同じテナント型を `tenant` に指定したトランザクションでそのテナントの DLQ に、グローバル対象ではテナント未指定（Global Shard）のトランザクションでその対象の DLQ に入る（パーティション軸が合わない場合は `INVALID_REQUEST`）。`columns`・`values`（`TENANT KEY` 列の省略時自動補完と不一致時の `TENANT_MISMATCH`、省略列への `DEFAULT` 適用、生成列の計算、`NOT NULL`・`CHECK` 制約検証）と `headers`・イベントサイズの上限は同期 `EMIT INTO` と同じ規則で検証し、コミット時にリーダーが新しい `_event_id` と単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_schedule`・`_scheduled_at`・`_schedule_trigger` は `NULL`、`_caused_by` は同じトランザクション内で決着した配信があればその重複のない `_event_id` の並び）、`dead_letter_max_size` の上限（古いイベントからの削除）を適用する。必要な権限は対象 Consumer または Queue の `REDRIVE` と `DELETE` の両方（`TENANT KEY` 付き対象ではそのテナント型の `ANY TENANT` も）とする。
 
 ### DLQ のイベントの列
 
@@ -341,8 +341,9 @@ ORDER BY _completed_at DESC;
   * 必要な権限は、`FROM <consumer|queue>` および `dead_letters(<consumer|queue>)` と同じく、名指しした対象 Consumer の `SELECT` 権限または対象 Queue の `SELECT` 権限に統一される（`TENANT KEY` 対象を `CROSS TENANT` クエリで横断参照するときは、あわせてそのテナント型の `CROSS TENANT SELECT` 権限を要する。[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
   * [ページング](api.ja.md#ページング)で補う一意なキーは `(_completed_at, _seq)`（`_completed_at` がすでに `ORDER BY` にある場合は `_seq`）であり、キーの順に読める `ORDER BY` は `_completed_at` だけのものである。`_completed_at`、`_event_id`、および `CROSS TENANT` での `TENANT KEY` の列への条件は走査範囲を狭め、`Query` 上の [`EXPLAIN`](sql.ja.md#explain) にも `key_type = 'COMPLETED_AT'` として現れる。
 * **トランザクション内の自動因果リンク（`_caused_by`）：**
-  * 1 つのトランザクション（`ExecuteTx` または `Transaction`）の中で 1 件以上の Consumer または Queue 配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`、SQL 文・構造化 `TxStep.settle`・`CommitTx.steps` のいずれも含む）した**後**にイベントを発行（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、または構造化 `TxStep.emit`）すると、発行された各イベントのシステム列 `_caused_by`（`Array(UUID)`）に、その時点までに同じトランザクション内で決着した配信の `_event_id` が決着の実行順で自動的に記録される（決着より前に発行したイベントや、決着を含まないトランザクションが出したイベントでは空配列 `[]` となる）。
-  * `_caused_by` は `EMIT ASYNC INTO` の Outbox 転送でもそのまま宛先 Stream または Queue へ引き継がれるため（`EV-11`）、テナント軸やグローバル領域をまたぐ非同期イベント連鎖でも `WHERE has(_caused_by, $upstream_event_id)` で下流イベントを正確にたどれる。
+  * 1 つのトランザクション（`ExecuteTx` または `Transaction`、`CommitTx.steps` を含む）の中で 1 件以上の Consumer または Queue 配信を決着（`ACK`・`NAK`・`DEFER`・`TERM`、SQL 文・構造化 `TxStep.settle` の両方。未可視予約を取り消す `CANCEL`・`REDRIVE`・`SEEK CONSUMER` は含めない）し、同じトランザクションの中でイベントを発行（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、構造化 `TxStep.emit`、または構造化 `TxStep.dead_letter`）すると、ステップの実行順にかかわらずコミット時に、発行されたすべてのイベントのシステム列 `_caused_by`（`Array(UUID)`）へそのトランザクション内で決着した配信の重複のない `_event_id` が決着の実行順（初出順）で自動的に記録される（決着を含まないトランザクションが出したイベントでは空配列 `[]` となる。記録するのはそのトランザクションで決着した直接の起因イベントだけであり、起因イベント自身が持つ `_caused_by` は畳み込まない）。
+  * これにより、`DML → EMIT → ACK` の順で書くトランザクションや、コールバック終了時に `CommitTx.steps`（または一括末尾の `TxStep.settle`）へ `ACK` を自動添付する公式 SDK の `msg.Transaction`（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）でもそのまま因果リンクが記録され、1 つのトランザクションで複数件の配信をまとめて決着して集約イベントを出すファンイン処理では、集約元のすべての `_event_id` が記録される（独立した 1 対 1 の配信処理は、配信ごとに別トランザクションとして実行する）。
+  * `_caused_by` はコミットのときに決まる項目である（[`EMIT`](streams.ja.md#emit)、[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`EMIT ASYNC INTO` の Outbox 転送でもそのまま宛先 Stream または Queue へ引き継がれるため（`EV-11`）、テナント軸やグローバル領域をまたぐ非同期イベント連鎖でも `WHERE has(_caused_by, $upstream_event_id)` で下流イベントを正確にたどれる。
 
 ## `SEEK`
 

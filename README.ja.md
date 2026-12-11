@@ -41,7 +41,7 @@ OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデ
 | Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、テナント横断の `EMIT ASYNC INTO`、リトライ、順序キー、SQL で扱える DLQ |
 | 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL` |
 | 全クエリへの `WHERE tenant_id = $tenant_id`、ノイジーネイバー対策、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
-| アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 自動 `TTL` 付きの `APPEND ONLY` 列指向テーブル |
+| アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 自動 `max_age` 保持付きの `APPEND ONLY` 列指向テーブル |
 | 遅い `OFFSET` クエリと自前のカーソルページネーション | すべてのクエリで使える前後ネイティブのカーソルページネーション |
 | 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
 | 別立てのマイグレーション道具、バックアップ常駐、`sleep` テスト | `osmia migrate`・S3 バックアップ・仮想時計入りの単一バイナリ `osmia` |
@@ -53,7 +53,7 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 6 つの第一級オ
 | オブジェクト | 役割 | 使いどころ |
 | --- | --- | --- |
 | **Table**（`CREATE TABLE`） | 現在の状態 | 主キー、`LINK` リンク、制約、`SHARED` 共有テーブル、行・列の `TTL` を持つ通常のアプリデータ |
-| **Append-Only Table**（`CREATE APPEND ONLY TABLE`） | 過去の事実 | 監査ログ、活動履歴、ダッシュボード集計向けの `TTL` 付き列指向テーブル |
+| **Append-Only Table**（`CREATE APPEND ONLY TABLE`） | 過去の事実 | 監査ログ、活動履歴、ダッシュボード集計向けの `max_age` 保持付き列指向テーブル |
 | **Stream**（`CREATE STREAM`） | 出来事の配信ログ | ドメインイベントや複数購読・リプレイ向けの 1 対多の永続イベントログ（`EMIT`、`VISIBLE AFTER` / `AT`） |
 | **Queue**（`CREATE QUEUE`） | 仕事の競合キュー | 単一オブジェクトでリトライ、`ORDERING KEY`、テナント間公平配信、内蔵 DLQ、`ACK` 時の即時破棄を備える 1 対 1 ジョブキュー |
 | **Consumer**（`CREATE CONSUMER`） | Stream の購読窓口 | Stream を独立に購読（`START AT`、`SEEK CONSUMER`）し、リトライ、公平配信、専用 DLQ を管理 |
@@ -107,7 +107,7 @@ CREATE TABLE subtasks (
   LINK task (task_id) TO tasks           -- 親タスクへの宣言的なリンク
 ) TENANT KEY (tenant_id);
 
--- 過去の事実：自動 TTL 付きの Append-Only 列指向テーブル
+-- 過去の事実：自動 max_age 保持付きの Append-Only 列指向テーブル
 CREATE APPEND ONLY TABLE activity_logs (
   tenant_id   workspace_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
@@ -115,7 +115,9 @@ CREATE APPEND ONLY TABLE activity_logs (
   action      STRING,
   TIME KEY (occurred_at),
   INDEX (task_id)
-) TENANT KEY (tenant_id) TTL occurred_at + INTERVAL '180 days';
+) TENANT KEY (tenant_id) WITH (
+  max_age = '180 days'
+);
 
 -- 非同期ジョブとドメインイベント：1 対 1 ジョブは Queue、1 対多配信は Stream ＋ Consumer
 CREATE QUEUE task_jobs (
@@ -135,7 +137,7 @@ CREATE CONSUMER notification_worker ON notifications;
 CREATE QUEUE digest_ticks;
 
 -- 定期実行の引き金：cron に従って digest_ticks へ日次イベントを発行
-CREATE SCHEDULE daily_digest ON digest_ticks (
+CREATE SCHEDULE daily_digest ON digest_ticks WITH (
   cron      = '0 9 * * *',
   time_zone = 'Asia/Tokyo'
 );
@@ -190,7 +192,7 @@ OsmiaDB は時間駆動の処理を用途ごとに 3 つへ分けており、迷
 
 | やりたいこと | 使う仕組み | 向いている理由 |
 | --- | --- | --- |
-| N 日後に期限切れの行を消す、個人情報列だけ消去する | 行の `TTL` と列の `TTL` | ワーカーなしで DB 側だけで完結する（セッション期限切れ削除や、出荷 90 日後に注文行を残したまま `address` だけ消去する用途など） |
+| 期限切れの行を消す、個人情報列だけ消去する、古い履歴を自動削除する | 行・列の `TTL` と Append-Only の `WITH (max_age)` | ワーカーなしで DB 側だけで完結する（セッション期限切れ削除、出荷 90 日後に注文行を残したまま `address` だけ消去、履歴の 180 日保持など） |
 | ユーザーごと・レコードごとの期限やリマインダーを予約する | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | テナントのデータ更新と同じトランザクションで予約でき、不要なら `CANCEL` で取り消せる |
 | システム全体の定期バッチ（日次ダイジェスト・定期処理など）を動かす | `CREATE SCHEDULE` | 外部 cron や分散ロックなしで確実に発火し、メンテナンス中は `PAUSE` / `RESUME` できる |
 
@@ -296,7 +298,7 @@ OsmiaDB は、ユーザー・ワークスペース・ショップ・AI エージ
 
 * **個人向け・toC アプリ（テナント = ユーザー / プレイヤー）。** 家計簿、学習・習慣トラッカー、ゲームのプレイヤーデータと時限イベント、会員向けマイページなど。数百万の休眠アカウントがあってもコストはかからず、退会時は `PURGE TENANT` 1 文で完全削除できます。
 * **ワークスペース・ショップ型（テナント = ワークスペース / プロジェクト / ショップ）。** コラボツール、予約サイト、EC ショップ基盤など。ワークスペースやショップごとに 1 から採番でき、活動履歴を内蔵し、大規模チームは `PIN TENANT` 1 つで専用シャードに隔離できます。
-* **AI エージェント・自動化基盤（テナント = ユーザー / エージェント / プロジェクト）。** エージェントの状態・メモリ、リトライと DLQ 付きのツール実行キュー、自律タイマー（`VISIBLE AFTER` / `CANCEL`）、`TTL` 付き実行トレース、さらに暴走した 1 エージェントが他を止めないノイジーネイバー対策まで揃います。
+* **AI エージェント・自動化基盤（テナント = ユーザー / エージェント / プロジェクト）。** エージェントの状態・メモリ、リトライと DLQ 付きのツール実行キュー、自律タイマー（`VISIBLE AFTER` / `CANCEL`）、`max_age` 保持付きの実行トレース、さらに暴走した 1 エージェントが他を止めないノイジーネイバー対策まで揃います。
 * **業務・チーム向けアプリ（テナント = 企業 / 組織）。** 会計・請求、CRM、HR、業務ワークフローなど、初日から厳格なテナント隔離が求められる領域。
 
 ### OsmiaDB を使わないほうがよいケース

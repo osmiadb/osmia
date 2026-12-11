@@ -11,6 +11,8 @@ func TestConsumerStatements(t *testing.T) {
 	}{
 		{"CREATE CONSUMER w ON s", "(create-consumer w (on s))"},
 		{"CREATE CONSUMER w ON s START AT EARLIEST", "(create-consumer w (on s) (start-at earliest))"},
+		{"CREATE CONSUMER w ON s WITH (ack_wait = '30 seconds')", "(create-consumer w (on s) (with (settings ack_wait = '30 seconds')))"},
+		{"CREATE CONSUMER w ON s START AT EARLIEST WITH (ack_wait = '30 seconds')", "(create-consumer w (on s) (start-at earliest) (with (settings ack_wait = '30 seconds')))"},
 		{"CREATE CONSUMER w ON s START AT LATEST (ack_wait = '30 seconds')", "(create-consumer w (on s) (start-at latest) (settings ack_wait = '30 seconds'))"},
 		{"CREATE CONSUMER w ON s START AT TIMESTAMP '2026-04-01T00:00:00Z' (max_deliver = 5)", "(create-consumer w (on s) (start-at (timestamp (TIMESTAMP '2026-04-01T00:00:00Z'))) (settings max_deliver = 5))"},
 		{
@@ -48,6 +50,7 @@ func TestConsumerStatementErrors(t *testing.T) {
 		{"CREATE CONSUMER w s", "s", "expected ON, found a name"},
 		{"CREATE CONSUMER w ON", "", "expected the name of a stream, found the end of the statement"},
 		{"CREATE CONSUMER w ON s ()", ")", "expected the name of a setting, found ')'"},
+		{"CREATE CONSUMER w ON s WITH ()", ")", "expected the name of a setting, found ')'"},
 		{"CREATE CONSUMER w ON s SET (a = 1)", "SET", "expected the end of the statement, found a name"},
 		{"CREATE CONSUMER IF EXISTS w ON s", "EXISTS", "expected ON, found a name"},
 		{"ALTER CONSUMER w (a = 1)", "(", "expected SET, found '('"},

@@ -3,8 +3,10 @@
 // %020d.wal) or in memory (OpenMem).
 //
 // Each shard obtains a *ShardLog handle via CommitLog.Shard(id), which
-// implements journal.Log. A single writer goroutine batches pending entries
-// across all shards into one CRC32C-framed WriteAt and one fsync per group.
+// implements journal.Log. A single writer, a stage of the background
+// executor, batches pending entries across all shards into one
+// CRC32C-framed WriteAt and one fsync per group. The stage has caught up
+// when the writer committed every entry that Append took, or failed.
 //
 // Every .wal segment header stores the full shard table
 // {shard_num, shard_id, committed_lsn, checkpointed_lsn} as of segment creation,
@@ -21,6 +23,7 @@ package commitlog
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -119,13 +122,17 @@ type CommitLog struct {
 
 	segments []*segment
 	pending  []*group
+	// lastShard and lastLSN are the shard and the LSN of the last entry
+	// that Append took for the writer, or nil before the first.
+	lastShard *shardState
+	lastLSN   logentry.LSN
 
 	rotateReq  bool
 	rotateDone chan error
 
-	wake       chan struct{}
-	writerDone chan struct{}
-	file       vfs.File
+	wake   chan struct{}
+	writer *background.Stage
+	file   vfs.File
 }
 
 // shardState holds per-shard LSNs and synchronization state. Guarded by c.mu.
@@ -137,9 +144,20 @@ type shardState struct {
 	checkpointed logentry.LSN
 	running      bool
 	changed      chan struct{}
+	// commitWaits holds the channels of CommitLog.caughtUp that wait for
+	// the commit of an entry of the shard, in the order of their LSNs, each
+	// LSN once.
+	commitWaits []commitWait
 
 	// memEntries holds uncheckpointed entries in OpenMem mode.
 	memEntries [][]byte
+}
+
+// commitWait is a channel of CommitLog.caughtUp, which notify closes when
+// the shard committed lsn.
+type commitWait struct {
+	lsn  logentry.LSN
+	done chan struct{}
 }
 
 // shardSpan records the first and last LSN of a shard within one segment.
@@ -187,7 +205,7 @@ func corrupted(err error) error   { return diskerr.Corrupted(err) }
 
 // Open opens a disk-backed CommitLog in dir on fsys, creating dir if needed
 // (its parent must exist), acquiring LOCK, recovering segments, and starting
-// the group-commit writer goroutine.
+// the group-commit writer as a stage of the executor of opts.
 func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 	c := &CommitLog{
 		fsys:                  fsys,
@@ -204,7 +222,6 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		removeMu:              make(chan struct{}, 1),
 		rotateDone:            make(chan error, 1),
 		wake:                  make(chan struct{}, 1),
-		writerDone:            make(chan struct{}),
 	}
 	if c.segmentSize <= 0 {
 		c.segmentSize = testport.Threshold(defaultSegmentSize, smallSegmentSize)
@@ -241,7 +258,13 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 	if c.executor == nil {
 		c.executor, c.ownsExecutor = background.New(background.Options{Clock: c.clock}), true
 	}
-	go c.write()
+	// The writer does not read the context of the stage: it returns after
+	// Close, once it wrote the entries that wait, or after a failure, which
+	// it keeps in c.failed.
+	c.writer = c.executor.Stage("commitlog writer", func(context.Context) error {
+		c.write()
+		return nil
+	}, c.caughtUp)
 	return c, nil
 }
 
@@ -299,6 +322,40 @@ func (c *CommitLog) segmentPath(seq uint64) string {
 func (st *shardState) notify() {
 	close(st.changed)
 	st.changed = make(chan struct{})
+	n := 0
+	for n < len(st.commitWaits) && st.commitWaits[n].lsn <= st.committed {
+		close(st.commitWaits[n].done)
+		n++
+	}
+	st.commitWaits = slices.Delete(st.commitWaits, 0, n)
+}
+
+// closedChan is a closed channel, which caughtUp returns when the writer
+// committed every entry.
+var closedChan = func() chan struct{} {
+	c := make(chan struct{})
+	close(c)
+	return c
+}()
+
+// caughtUp returns a channel that is closed once the writer committed the
+// entries that Append took before the call, or at once when it committed
+// them already. The writer writes the groups in the order in which Append
+// fills them, so the channel waits for the commit of the last entry. After
+// a failure the channel stays open, and the end of the writer tells the
+// executor that the stage holds no work.
+func (c *CommitLog) caughtUp() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, lsn := c.lastShard, c.lastLSN
+	if st == nil || st.committed >= lsn {
+		return closedChan
+	}
+	i, found := slices.BinarySearchFunc(st.commitWaits, lsn, func(w commitWait, lsn logentry.LSN) int { return cmp.Compare(w.lsn, lsn) })
+	if !found {
+		st.commitWaits = slices.Insert(st.commitWaits, i, commitWait{lsn: lsn, done: make(chan struct{})})
+	}
+	return st.commitWaits[i].done
 }
 
 func (c *CommitLog) wakeWriter() {
@@ -368,8 +425,8 @@ func (c *CommitLog) PendingBytes() int64 {
 }
 
 // Close flushes all accepted pending entries (unless a write failure already
-// broke the CommitLog), stops the writer goroutine, and closes the segment
-// file and directory lock.
+// broke the CommitLog), stops the writer, and closes the segment file and
+// directory lock.
 func (c *CommitLog) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -385,13 +442,13 @@ func (c *CommitLog) Close() error {
 		return nil
 	}
 	c.wakeWriter()
-	<-c.writerDone
+	err := c.writer.Stop()
 
 	c.checkpointMu.Lock()
 	defer c.checkpointMu.Unlock()
 
 	c.mu.Lock()
-	err := c.failed
+	err = errors.Join(err, c.failed)
 	c.mu.Unlock()
 	if c.file != nil {
 		if cerr := c.file.Close(); cerr != nil {
@@ -466,6 +523,7 @@ func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.LSN, error
 	g.buf = appendEntry(g.buf, st.num, lsn, data)
 	g.count++
 	g.entries = append(g.entries, groupEntry{shardNum: st.num, lsn: lsn})
+	c.lastShard, c.lastLSN = st, lsn
 	c.wakeWriter()
 	return lsn, nil
 }
@@ -1101,9 +1159,8 @@ func (s *ShardLog) Close() error {
 	return err
 }
 
-// write is the single group-commit writer goroutine.
+// write is the loop of the single group-commit writer.
 func (c *CommitLog) write() {
-	defer close(c.writerDone)
 	for {
 		c.mu.Lock()
 		if c.failed != nil {

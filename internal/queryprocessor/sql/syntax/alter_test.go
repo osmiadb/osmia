@@ -41,6 +41,8 @@ func TestAlterTable(t *testing.T) {
 		{"ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0) IN BACKGROUND", "(alter-table t (add (check positive (> a 0))) in-background)"},
 		{"ALTER TABLE t DROP CONSTRAINT positive", "(alter-table t (drop-constraint positive))"},
 		{"ALTER TABLE t REBUILD CONSTRAINT u IN BACKGROUND", "(alter-table t (rebuild-constraint u) in-background)"},
+		{"ALTER TABLE t SET (max_age = '180 days')", "(alter-table t (settings max_age = '180 days'))"},
+		{"ALTER TABLE t SET TTL (at + INTERVAL '30 days')", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t SET TTL at + INTERVAL '30 days'", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t DROP TTL", "(alter-table t (drop-ttl))"},
 		{"ALTER TABLE t DROP COLUMN index", "(alter-table t (drop-column index))"},
@@ -88,6 +90,8 @@ func TestAlterTableErrors(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN c SET TTL at", "", "expected SET, found the end of the statement"},
 		{"ALTER TABLE t REBUILD c", "c", "expected INDEX or CONSTRAINT, found a name"},
 		{"ALTER TABLE t SET DEFAULT 1", "DEFAULT", "expected TTL, found a reserved word"},
+		{"ALTER TABLE t SET ()", ")", "expected the name of a setting, found ')'"},
+		{"ALTER TABLE t SET (max_age = '7 days') IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"ALTER TABLE t DROP COLUMN a, DROP COLUMN b", ",", "expected the end of the statement, found ','"},
 		{"ALTER TABLE t DROP COLUMN a IN", "IN", "expected the end of the statement, found a reserved word"},
 	}

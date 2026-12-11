@@ -202,6 +202,9 @@ func (p *parser) createStream() *CreateStream {
 		c.TimeKeys = elems.TimeKeys
 		c.DedupKeys = elems.DedupKeys
 		c.SubjectKeys = elems.SubjectKeys
+		if len(elems.InTupleTTLs) > 0 {
+			c.TTL = elems.InTupleTTLs[0]
+		}
 		if isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen {
 			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
 		}
@@ -226,7 +229,7 @@ func (p *parser) startsStreamElements() bool {
 	if isKeyword(t1, "CONSTRAINT") || isKeyword(t1, "PRIMARY") || isKeyword(t1, "UNIQUE") || isKeyword(t1, "CHECK") {
 		return true
 	}
-	if (isWord(t1, "INDEX") && t2.kind == tLParen) || (isWord(t1, "SHARED") && (t2.kind == tComma || t2.kind == tRParen)) {
+	if (isWord(t1, "INDEX") && t2.kind == tLParen) || (isWord(t1, "TTL") && t2.kind == tLParen) || (isWord(t1, "SHARED") && (t2.kind == tComma || t2.kind == tRParen)) {
 		return true
 	}
 	if (isWord(t1, "TENANT") && isWord(t2, "KEY")) ||

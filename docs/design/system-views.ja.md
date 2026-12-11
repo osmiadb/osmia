@@ -80,10 +80,9 @@ Meta Shard のカタログに記録されたマイグレーションの版ごと
 
 ### `system.columns`
 
-テーブルの列ごとに 1 行を返す。
+通常テーブル・Append-Only テーブル・Stream・Queue に宣言された列ごとに 1 行を返す（Stream と Queue の `_` で始まるイベントシステム列は含めない）。
 
-* 名目型を使う列の `data_type` は、`<schema>.<type>`（および `Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` など）の形で返す（[名目型](types.ja.md#名目型)）。
-* 列の `TTL` を宣言している列では、期限の式を `ttl_expr`（`Nullable(STRING)`）、置換値の式を `ttl_set_expr`（`Nullable(STRING)`）で返す（設定がなければどちらも `NULL`）。
+* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`column_name`（`STRING`）、`ordinal_position`（`UINT64`、定義順で `1` から始まる番号）、`data_type`（`STRING`。名目型を使う列では `<schema>.<type>`、`Nullable(<schema>.<type>)`、`Array(<schema>.<type>)` などの形で返す。[名目型](types.ja.md#名目型)）、`is_nullable`（`BOOL`）、`default_expr`（`Nullable(STRING)`）、`generated_expr`（`Nullable(STRING)`）、`auto_increment`（`BOOL`：通常テーブルの `AUTO_INCREMENT` 列のみ `TRUE`、それ以外は `FALSE`）、`ttl_expr`（`Nullable(STRING)`：列の `TTL` の期限の式。設定がなければ `NULL`）、`ttl_set_expr`（`Nullable(STRING)`：列の `TTL` の置換値の式。設定がなければ `NULL`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（旧 `table_name` の廃止と `object_type`・`object_name`・`is_nullable`・`ttl_expr`・`ttl_set_expr` の追加は、実装する各 Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.auto_increments`
 
@@ -102,14 +101,13 @@ Meta Shard のカタログに記録されたマイグレーションの版ごと
 
 通常テーブル・Append-Only テーブル・Stream・Queue に宣言されたリンク（既定の `LINK` および `LINK ... ENFORCED`）ごとに 1 行を返す（[リンク](tables.ja.md#リンク)）。
 
-* 列は、`schema_name`（`STRING`）、`source_kind`（`STRING`：`'TABLE'`、`'APPEND_ONLY_TABLE'`、`'STREAM'`、または `'QUEUE'`）、`table_name`（`STRING`：リンク元のテーブル・Stream・Queue の名前）、`link_name`（`STRING`）、`column_names`（`Array(STRING)`）、`target_schema`（`STRING`）、`target_name`（`STRING`）、`is_enforced`（`BOOL`：`LINK ... ENFORCED` なら `TRUE`、既定の非強制 `LINK` なら `FALSE`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（`source_kind` と `is_enforced` は実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`：リンク元のテーブル・Stream・Queue の名前）、`link_name`（`STRING`）、`column_names`（`Array(STRING)`）、`target_schema`（`STRING`）、`target_name`（`STRING`：対象の通常テーブルの名前）、`is_enforced`（`BOOL`：`LINK ... ENFORCED` なら `TRUE`、既定の非強制 `LINK` なら `FALSE`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（旧 `table_name` の廃止と `object_type`・`object_name`・`is_enforced` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.constraints`
 
-テーブルの制約（主キー・ユニーク制約・`CHECK` 制約）ごとに 1 行を返す。
+通常テーブル・Append-Only テーブル・Stream・Queue の制約（通常テーブルの主キー・ユニーク制約、および 4 種類すべての `CHECK` 制約。Append-Only テーブルの `TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` は制約名を持たないテーブル軸であり、[`system.tables`](#systemtables) にだけ現れる）ごとに 1 行を返す。
 
-
-* `key_encoding_version` の版は、[キーの符号化の版](architecture.ja.md#キーの符号化の版)にある。
+* 列は、`schema_name`（`STRING`）、`object_type`（`STRING`：`'TABLE'`、`'STREAM'`、または `'QUEUE'`）、`object_name`（`STRING`）、`constraint_name`（`STRING`）、`constraint_type`（`STRING`：`'PRIMARY_KEY'`、`'UNIQUE'`、または `'CHECK'`）、`column_names`（`Array(STRING)`：`'PRIMARY_KEY'` と `'UNIQUE'` では構成列の定義順の配列、`'CHECK'` では空配列 `[]`）、`check_expr`（`Nullable(STRING)`：`'CHECK'` では条件式、`'PRIMARY_KEY'` と `'UNIQUE'` では `NULL`）、`key_encoding_version`（`Nullable(UINT64)`：`'PRIMARY_KEY'` と `'UNIQUE'` の[キーの符号化の版](architecture.ja.md#キーの符号化の版)、`'CHECK'` では `NULL`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（旧 `table_name`・`definition` の廃止と `object_type`・`object_name`・`column_names`・`check_expr` の追加は、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ## Stream・Queue・Consumer・Schedule
 
@@ -126,60 +124,41 @@ Stream とテナントの組ごとに 1 行を返す。`tenant_type`（`Nullable
 
 * `scheduled_event_count` と `next_scheduled_at` は、その Stream とテナントの組に属する未可視イベントの件数と、次に可視になる時刻である。
 
-### `system.stream_columns`
-
-Stream に定義された列ごとに 1 行を返す（[`CREATE STREAM`](streams.ja.md#create-stream)）。
-
-* 列は、`schema_name`（`STRING`）、`stream_name`（`STRING`）、`column_name`（`STRING`）、`ordinal_position`（`UINT64`、定義順で `1` から始まる番号）、`data_type`（`STRING`）、`is_nullable`（`BOOL`）、`default_expr`（`Nullable(STRING)`）、`generated_expr`（`Nullable(STRING)`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-
-### `system.stream_constraints`
-
-Stream の `CHECK` 制約ごとに 1 行を返す（[`CREATE STREAM`](streams.ja.md#create-stream)）。
-
-* 列は、`schema_name`（`STRING`）、`stream_name`（`STRING`）、`constraint_name`（`STRING`）、`check_expr`（`STRING`）であり、閲覧範囲は `authenticated`（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-
 ### `system.queues`
 
-Queue ごとに 1 行を返す（[`CREATE QUEUE`](queues.ja.md#create-queue)）。
+Queue ごとに 1 行を返す（[`CREATE QUEUE`](queues.ja.md#create-queue)）。バッファ保持に関わる列は [`system.streams`](#systemstreams) と、配信・DLQ・完了記録に関わる列は [`system.consumers`](#systemconsumers) と 1 対 1 で一致する。
 
-* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`tenant_type`（`Nullable(STRING)`）、`tenant_key_column`（`Nullable(STRING)`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`）、`paused_at`（`Nullable(TIMESTAMP)`）、設定 12 列（`max_size_bytes` `Nullable(UINT64)`、`max_size_per_tenant_bytes` `Nullable(UINT64)`、`max_inflight_per_tenant` `Nullable(UINT64)`、`max_inflight` `Nullable(UINT64)`、`ack_wait` `INTERVAL`、`max_deliver` `UINT64`、`max_defer` `UINT64`、`retry_delay_min` `INTERVAL`、`retry_delay_max` `INTERVAL`、`dead_letter_max_age` `Nullable(INTERVAL)`、`dead_letter_max_size_bytes` `Nullable(UINT64)`、`completed_max_age` `INTERVAL`、`completed_max_size_bytes` `UINT64`）、および稼働状態列（`worker_count` `UINT64`、`pending_count` `UINT64`、`inflight_count` `UINT64`：処理中合計 `delivering_count + retry_waiting_count + deferred_count`、`delivering_count` `UINT64`：現在配信中の件数、`retry_waiting_count` `UINT64`：再配信待ちの件数、`deferred_count` `UINT64`：`DEFER` 先送り待ちの件数、`size_bytes` `UINT64`、`oldest_pending_age` `Nullable(INTERVAL)`、`blocked_ordering_key_count` `UINT64`、`scheduled_event_count` `UINT64`、`next_scheduled_at` `Nullable(TIMESTAMP)`、`dead_letter_count` `UINT64`、`dead_letter_size_bytes` `UINT64`、`completed_count` `UINT64`、`completed_size_bytes` `UINT64`）であり、閲覧範囲は `authenticated` とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`scope`（`STRING`：`'TENANT'` または `'GLOBAL'`）、`tenant_type`（`Nullable(STRING)`）、`tenant_key_column`（`Nullable(STRING)`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`）、`paused_at`（`Nullable(TIMESTAMP)`）、設定項目の列（`max_size_bytes` `Nullable(UINT64)`、`max_size_per_tenant_bytes` `Nullable(UINT64)`、`max_inflight_per_tenant` `Nullable(UINT64)`、`max_inflight` `Nullable(UINT64)`、`ack_wait` `INTERVAL`、`max_deliver` `UINT64`、`max_defer` `UINT64`、`retry_delay_min` `INTERVAL`、`retry_delay_max` `INTERVAL`、`dead_letter_max_age` `Nullable(INTERVAL)`、`dead_letter_max_size_bytes` `Nullable(UINT64)`、`completed_max_age` `INTERVAL`、`completed_max_size_bytes` `UINT64`）、および稼働状態列（`worker_count` `UINT64`、`pending_count` `UINT64`、`inflight_count` `UINT64`：処理中合計 `delivering_count + retry_waiting_count + deferred_count`、`delivering_count` `UINT64`：現在配信中の件数、`retry_waiting_count` `UINT64`：再配信待ちの件数、`deferred_count` `UINT64`：`DEFER` 先送り待ちの件数、`size_bytes` `UINT64`、`utilization_pct` `Nullable(FLOAT64)`：`max_size_bytes` に対する使用率 `0..100` で上限なしなら `NULL`、`oldest_pending_age` `Nullable(INTERVAL)`、`blocked_ordering_key_count` `UINT64`、`scheduled_event_count` `UINT64`、`next_scheduled_at` `Nullable(TIMESTAMP)`、`dead_letter_count` `UINT64`、`dead_letter_size_bytes` `UINT64`、`dead_letter_dropped_count` `UINT64`：`dead_letter_max_age` または `dead_letter_max_size` により DLQ から自動削除された累計件数、`completed_count` `UINT64`、`completed_size_bytes` `UINT64`）であり、閲覧範囲は `authenticated` とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.queue_tenants`
 
-Queue とテナントの組ごとに 1 行を返す。
+Queue とテナントの組ごとに 1 行を返す。バッファ保持に関わる列は [`system.stream_tenants`](#systemstream_tenants) と、配信・DLQ・完了記録に関わる列は [`system.consumer_tenants`](#systemconsumer_tenants) と 1 対 1 で一致する。
 
-* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`tenant_type`（`Nullable(STRING)`）、`tenant`（`Nullable(STRING)`、グローバル Queue ではどちらも `NULL`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`size_bytes`（`UINT64`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`blocked_ordering_key_count`（`UINT64`）、`scheduled_event_count`（`UINT64`）、`next_scheduled_at`（`Nullable(TIMESTAMP)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）であり、閲覧範囲は `tenant` とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-
-### `system.queue_columns`
-
-Queue に定義された列ごとに 1 行を返す（[`CREATE QUEUE`](queues.ja.md#create-queue)）。列構成と閲覧範囲は `stream_name` が `queue_name`（`STRING`）になる点を除き [`system.stream_columns`](#systemstream_columns) と同じである（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-
-### `system.queue_constraints`
-
-Queue の `CHECK` 制約ごとに 1 行を返す（[`CREATE QUEUE`](queues.ja.md#create-queue)）。列構成と閲覧範囲は `stream_name` が `queue_name`（`STRING`）になる点を除き [`system.stream_constraints`](#systemstream_constraints) と同じである（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`schema_name`（`STRING`）、`queue_name`（`STRING`）、`tenant_type`（`Nullable(STRING)`）、`tenant`（`Nullable(STRING)`、グローバル Queue ではどちらも `NULL`）、`pending_count`（`UINT64`）、`inflight_count`（`UINT64`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`size_bytes`（`UINT64`）、`utilization_pct`（`Nullable(FLOAT64)`：`max_size_per_tenant_bytes` に対する使用率 `0..100`。上限なし、およびグローバル Queue の行では `NULL`）、`oldest_pending_age` `Nullable(INTERVAL)`、`blocked_ordering_key_count`（`UINT64`）、`scheduled_event_count`（`UINT64`）、`next_scheduled_at`（`Nullable(TIMESTAMP)`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）であり、閲覧範囲は `tenant` とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.consumers`
 
 Consumer ごとに 1 行を返す。
 
 * `state` の `'PAUSED'` は、[一時停止](consumers.ja.md#一時停止)にある。
-* 設定項目の列は [`CREATE CONSUMER`](consumers.ja.md#create-consumer) の `WITH` 設定リストと 1 対 1 に対応する（`filter` は持たず、`max_inflight_per_tenant` はグローバル Stream の Consumer では `NULL`、`max_inflight` は `TENANT KEY` Stream の Consumer では `NULL`、`max_defer` は `UINT64`、`completed_max_age` は `INTERVAL`、完了記録の容量上限は `max_size_bytes`・`dead_letter_max_size_bytes` と同じ命名規則の **`completed_max_size_bytes`**（`UINT64`）で返す。作成時専用の `START AT` は列を持たない）。あわせて `inflight_count` の状態別内訳を [`system.queues`](#systemqueues) と共通の `delivering_count`（`UINT64`）・`retry_waiting_count`（`UINT64`）・`deferred_count`（`UINT64`）で、完了記録リングバッファの現在保持件数と使用バイト数を `completed_count`（`UINT64`）と `completed_size_bytes`（`UINT64`）で返す（個別の未決着・処理中イベントの明細は `system.*` には置かず、対象の `SELECT` 権限で守られた型付き読み取り面 [`FROM <consumer|queue>`](consumers.ja.md#未決着イベントを読む) で参照する。旧 `system.inflight` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) の `retired` に移す）。
+* 設定項目の列は [`CREATE CONSUMER`](consumers.ja.md#create-consumer) の `WITH` 設定リストと 1 対 1 に対応する（`filter` は持たず、`max_inflight_per_tenant` はグローバル Stream の Consumer では `NULL`、`max_inflight` は `TENANT KEY` Stream の Consumer では `NULL`、`max_defer` は `UINT64`、`completed_max_age` は `INTERVAL`、完了記録の容量上限は `max_size_bytes`・`dead_letter_max_size_bytes` と同じ命名規則の **`completed_max_size_bytes`**（`UINT64`）で返す。作成時専用の `START AT` は列を持たない）。
+* [待機](consumers.ja.md#イベントの状態)状態のイベント数と先行イベントの決着待ちで止まっている順序キー数は、[`system.queues`](#systemqueues) と共通の `pending_count`（`UINT64`：`oldest_pending_age` が `NULL` のときは `0`）および `blocked_ordering_key_count`（`UINT64`）で返し、あわせて `inflight_count` の状態別内訳を `delivering_count`（`UINT64`）・`retry_waiting_count`（`UINT64`）・`deferred_count`（`UINT64`）で、完了記録リングバッファの現在保持件数と使用バイト数を `completed_count`（`UINT64`）と `completed_size_bytes`（`UINT64`）で返す（個別の未決着・処理中イベントの明細は `system.*` には置かず、対象の `SELECT` 権限で守られた型付き読み取り面 [`FROM <consumer|queue>`](consumers.ja.md#未決着イベントを読む) で参照する。旧 `lag_count`・`blocked_ordering_keys` および `system.inflight` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) の `retired` に移す）。
 
 ### `system.consumer_tenants`
 
-Consumer とテナントの組ごとに 1 行を返す。`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）と `tenant`（`Nullable(STRING)`）を持ち、グローバル Stream の Consumer ではどちらも `NULL` となる（`inflight_count` の状態別内訳 `delivering_count`・`retry_waiting_count`・`deferred_count`、および完了記録のテナント別件数とバイト数 `completed_count`・`completed_size_bytes` を含む。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+Consumer とテナントの組ごとに 1 行を返す。`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）と `tenant`（`Nullable(STRING)`）を持ち、グローバル Stream の Consumer ではどちらも `NULL` となる。待機状態のイベント数と決着待ちの順序キー数は [`system.consumers`](#systemconsumers) と同じく `pending_count`（`UINT64`）と `blocked_ordering_key_count`（`UINT64`）で返し、`inflight_count` の状態別内訳 `delivering_count`・`retry_waiting_count`・`deferred_count`、および完了記録のテナント別件数とバイト数 `completed_count`・`completed_size_bytes` を含む（旧 `lag_count` と `blocked_ordering_keys` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 ### `system.outbox`
 
 [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) によって送信元シャードに保持されている未配送の Outbox イベントが 1 件以上ある送信元・宛先オブジェクト（Stream または Queue）・宛先テナントの組ごとに 1 行を返す。宛先テナントの ID が現れるため、`admin` と `monitor` ロールだけが閲覧できる（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 
-* 列は、`shard_id`（`STRING`：`'global'`、`'shard_1'` など）、`source_tenant_type`（`Nullable(STRING)`）、`source_tenant`（`Nullable(STRING)`）、`dest_kind`（`STRING`：`'STREAM'` または `'QUEUE'`）、`dest_schema`（`STRING`）、`dest_name`（`STRING`）、`dest_tenant_type`（`Nullable(STRING)`）、`dest_tenant`（`Nullable(STRING)`）、`pending_count`（`UINT64`）、`pending_bytes`（`UINT64`）、`oldest_emitted_at`（`TIMESTAMP`）、`last_error_reason`（`Nullable(STRING)`、直近の配送試行が一時待機となった理由。未失敗なら `NULL`）とする（Global Shard が送信元、もしくはグローバル Stream・グローバル Queue が宛先の場合は該当する `*_tenant_type` と `*_tenant` が `NULL`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* 列は、`shard_id`（`STRING`：`'global'`、`'shard_1'` など）、`source_tenant_type`（`Nullable(STRING)`）、`source_tenant`（`Nullable(STRING)`）、`target_type`（`STRING`：`'STREAM'` または `'QUEUE'`）、`target_schema`（`STRING`）、`target_name`（`STRING`）、`target_tenant_type`（`Nullable(STRING)`）、`target_tenant`（`Nullable(STRING)`）、`pending_count`（`UINT64`）、`pending_bytes`（`UINT64`）、`oldest_emitted_at`（`TIMESTAMP`）、`last_error_reason`（`Nullable(STRING)`、直近の配送試行が一時待機となった理由。未失敗なら `NULL`）とする（Global Shard が送信元、もしくはグローバル Stream・グローバル Queue が宛先の場合は該当する `*_tenant_type` と `*_tenant` が `NULL`。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
 
 ### `system.schedules`
 
 Schedule ごとに 1 行を返す（[Schedule](schedules.ja.md)）。
 
-* 列は、`schema_name`、`schedule_name`、`target_kind`（`'STREAM'` または `'QUEUE'`）、`target_schema`、`target_name`、`cron`、`time_zone`、`state`（`'ACTIVE'` または `'PAUSED'`）、`paused_at`、`next_at`、`blocked_reason`（`'BUFFER_FULL'`、`'DISK_FULL'`、または `NULL`）、`last_scheduled_at`、`skipped_count` である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
+* 列は、`schema_name`、`schedule_name`、`target_type`（`STRING`：`'STREAM'` または `'QUEUE'`）、`target_schema`、`target_name`、`cron`、`time_zone`、`state`（`'ACTIVE'` または `'PAUSED'`）、`paused_at`、`next_at`、`blocked_reason`（`'BUFFER_FULL'`、`'DISK_FULL'`、または `NULL`）、`last_scheduled_at`、`skipped_count` である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 * `state` の `'PAUSED'` は、[一時停止](schedules.ja.md#一時停止)にある。`skipped_count` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。
 
 
@@ -387,7 +366,8 @@ LIMIT 20;
   * `storage_write_stall_us`（`UINT64`）：区切りの中で KV Store と Columnar Store の書き込みがフラッシュや併合を待った時間の合計（マイクロ秒）。
   * `backup_pending_wal_bytes`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の未送信 WAL の合計の最大値（バイト）。
   * `backup_lag`（`Nullable(INTERVAL)`）：このノードがリーダーを務めるシャードの、区切りの中のバックアップ送信遅延の最大値。バックアップを設定していない場合は `NULL`。
-  * `consumer_lag_count`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の Consumer および Queue の未処理イベント数の合計の最大値。
+  * `delivery_pending_count`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の Consumer および Queue の待機イベント数（`pending_count`）の合計の最大値。
+  * `delivery_inflight_count`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の Consumer および Queue の処理中イベント数（`inflight_count`）の合計の最大値。
   * `dead_letter_count`（`UINT64`）：このノードがリーダーを務めるシャードの、区切りの中の Consumer および Queue の DLQ イベント数の合計の最大値。
 
 ```sql
@@ -406,8 +386,8 @@ ORDER BY period_start ASC;
 
 * 区切りは UTC の時刻に合わせる。`'1m'` は直近 24 時間（最大 1,440 区切り）、`'10m'` は直近 14 日（最大 2,016 区切り）を保持する。進行中の区切りも返す。最も新しい区切りの開始時刻より保持期間を超えて古い区切りは消す。区切りの数の上限が固定であるため、メモリとファイルの大きさは入力やデータの量とともに増えない。
 * 増え続ける量（`cpu_seconds`、`rpc_ok_count`、`rpc_error_count`、`tx_commit_count`、`tx_conflict_count`、`storage_write_stall_us`）は、区切りごとの増分を記録する。区切りの途中で再起動した場合は、保存済みの同じ区切りの値に足し合わせる。
-* 時点の量（`resident_memory_bytes`、`memory_limit_bytes`、`disk_free_bytes`、`disk_write_stop_bytes`、`backup_pending_wal_bytes`、`backup_lag`、`consumer_lag_count`、`dead_letter_count`）は、`'1m'` の区切りが終わる時点で測る。進行中の `'1m'` の区切りでは、読み取った時点の今の値を返す。`'10m'` の区切りは、そこに含まれる `'1m'` の区切りの値（進行中の `'1m'` を含む）を集約する（`disk_free_bytes` は最小値、それ以外は最大値）。
-* シャードに関わる量（`tx_commit_count`、`tx_conflict_count`、`backup_pending_wal_bytes`、`backup_lag`、`consumer_lag_count`、`dead_letter_count`）は、その時点でこのノードがリーダーを務めるシャードの分だけを数える。高可用性構成で全ノードの行を足し合わせたときに、レプリカ間で重複しないようにするためである（[監視指標](operations.ja.md#監視指標)）。
+* 時点の量（`resident_memory_bytes`、`memory_limit_bytes`、`disk_free_bytes`、`disk_write_stop_bytes`、`backup_pending_wal_bytes`、`backup_lag`、`delivery_pending_count`、`delivery_inflight_count`、`dead_letter_count`）は、`'1m'` の区切りが終わる時点で測る。進行中の `'1m'` の区切りでは、読み取った時点の今の値を返す。`'10m'` の区切りは、そこに含まれる `'1m'` の区切りの値（進行中の `'1m'` を含む）を集約する（`disk_free_bytes` は最小値、それ以外は最大値）。
+* シャードに関わる量（`tx_commit_count`、`tx_conflict_count`、`backup_pending_wal_bytes`、`backup_lag`、`delivery_pending_count`、`delivery_inflight_count`、`dead_letter_count`）は、その時点でこのノードがリーダーを務めるシャードの分だけを数える。高可用性構成で全ノードの行を足し合わせたときに、レプリカ間で重複しないようにするためである（[監視指標](operations.ja.md#監視指標)）。
 * `system.node_metrics` だけを読む内部の転送は、`rpc_ok_count` と `rpc_error_count` に数えない。
 
 ### 指標の履歴の保存

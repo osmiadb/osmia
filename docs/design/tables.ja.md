@@ -67,7 +67,7 @@ CREATE TABLE invoices (
   * その名前の制約がすでにある場合は、名前の後に、空いている最も小さい 1 以上の数を付ける。例：`_email_key1`。
   * 付ける名前が名前の長さの上限を超える場合は、エラー（`INVALID_VALUE`）とする。`CONSTRAINT` で名前を付ければ、作れる。
   * 理由：プログラムは、エラーの `constraint` で分岐する。名前を前もって知れるようにするためである。長すぎる名前を切り詰めないのは、切り詰めた名前が別の制約と重なると、名前から制約を予想できなくなるためである。
-* 主キーの違反は、エラー（`UNIQUE_VIOLATION`）とする。このエラーは、常に `constraint` を持つ（[エラー](api.ja.md#エラー)）。
+* 主キーの違反は、エラー（`UNIQUE_VIOLATION`）とする。通常テーブルの主キーおよび `UNIQUE` 制約の違反は `metadata` に `constraint` を持つ（Append-Only テーブルの `DEDUP KEY` 違反は名前付き制約ではないため `constraint` を付けない。[エラー](api.ja.md#エラー)）。
 
 ### ユニーク制約
 
@@ -167,8 +167,8 @@ CREATE TABLE employees (
 
 * **部分 `NULL` と存在強制：**
   * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。
-  * リンクの構成列が **すべて非 `NULL` であれば**、その値の組を主キーに持つ行が対象テーブルに存在しなければならない。存在しない場合はエラー（`REFERENCE_VIOLATION`）とする。値を書く文は、`INSERT`、構成列の値を変える `UPDATE`、`ON CONFLICT DO UPDATE` である。`metadata` の `table` はリンクを持つテーブルを、`link` は `<リンク名>` を示す（[エラー](api.ja.md#エラー)）。
-* 行の `DELETE` と、行の主キーを変える `UPDATE` は、その行を指しているリンク（構成列がすべて非 `NULL` でその主キーと一致する行）がどのテーブルにも残っていないことを確かめる。残っている場合はエラー（`DEPENDENTS_EXIST`）とする。`objectType` は `link` であり、`objectName` は残っているリンクを `<テーブル>.<リンク名>` で示す。
+  * リンクの構成列が **すべて非 `NULL` であれば**、その値の組を主キーに持つ行が対象テーブルに存在しなければならない。存在しない場合はエラー（`REFERENCE_VIOLATION`）とする。値を書く文は、`INSERT`、構成列の値を変える `UPDATE`、`ON CONFLICT DO UPDATE` である。`metadata` の `objectType`（`"TABLE"`）と `objectName`（`<名前空間>.<テーブル>`）はリンクを持つテーブルを、`link` は `<リンク名>` を示す（[エラー](api.ja.md#エラー)）。
+* 行の `DELETE` と、行の主キーを変える `UPDATE` は、その行を指しているリンク（構成列がすべて非 `NULL` でその主キーと一致する行）がどのテーブルにも残っていないことを確かめる。残っている場合はエラー（`DEPENDENTS_EXIST`）とする。`objectType` は `"LINK"` であり、`objectName` は残っているリンクを `<名前空間>.<テーブル>.<リンク名>` で示す。
   * プログラムは、オブジェクトの削除と同じに扱う。指している子の行を先に消す（平坦な複合主キーを持つ多階層集約は、`WHERE root_id = $root_id` の主キー前方一致 `DELETE` で子の階層から順に消せる）。
 * 検査は `RESTRICT` の 1 種類だけとする。`CASCADE`、`SET NULL`、およびコミットまで遅らせる検査は持たない。
   * 理由：`CASCADE` は文が名指ししない別テーブルの行を暗黙に書き換え、書き込み量と OCC の読取範囲がスキーマ変更だけで予測不能に膨らむ（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。どのテーブルをどの順で消すかはアプリケーションのトランザクションに明示する。テーブル間の依存関係はスキーマ宣言の `LINK` にすべて表れるため、アプリケーションや外部の静的検査ツールで削除順を検証できる。
@@ -186,7 +186,7 @@ CREATE TABLE employees (
   1. **リンク全体の主キー前方一致：** リンクの構成列リスト `(c_1, ..., c_k)` が、そのテーブル自身の `PRIMARY KEY` の先頭 `k` 列と順序まで一致している場合。主キーそのものを索引として使うため、追加の `INDEX (<列>)` は要らない（例：上の `milestones` の `LINK project (project_id) TO projects ENFORCED` や、孫テーブル `PRIMARY KEY (invoice_id, line_no, tax_code)` の `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED`）。
   2. **各構成列の単一列ビットマップ索引：** リンクの構成列リストが自テーブルの `PRIMARY KEY` の前方一致でない場合、そのリンクの**すべての構成列**（単一列の `PRIMARY KEY` 列を除く。その列は `PRIMARY_KEY` をそのまま使う）それぞれに、明示的な単一列ビットマップ索引 `INDEX (<列>)`（[索引](#索引)）が宣言されていること（`CREATE TABLE` 内での `LINK ... ENFORCED` と `INDEX (<列>)` の記述順は問わない）。
      * 注意：たとえば `PRIMARY KEY (project_id, id)` のテーブルに `LINK milestone (project_id, milestone_no) TO milestones ENFORCED` を宣言する場合、リンク全体は主キーの前方一致ではないため、先頭列と重なる `project_id` にも `milestone_no` にも `INDEX` が要る。これにより、`milestones` の 1 行削除時の検査を 2 本のビットマップの交差だけで行える。
-* 非主キー前方一致の `LINK ... ENFORCED` が必要としている列（単一列の `PRIMARY KEY` 列を除く）に対する `ALTER TABLE ... DROP INDEX (<列>)` は、エラー（`DEPENDENTS_EXIST`、`objectType` は `link`、`objectName` は `<テーブル>.<リンク名>`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。先に該当する強制リンクを `DROP LINK` すれば（同じ `ExecuteCatalogTx` 内で `DROP LINK` の後に `DROP INDEX` を並べる場合を含む）削除でき、`DROP LINK` 自体は構成列の `INDEX (<列>)` を自動では消さない。
+* 非主キー前方一致の `LINK ... ENFORCED` が必要としている列（単一列の `PRIMARY KEY` 列を除く）に対する `ALTER TABLE ... DROP INDEX (<列>)` は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は `<名前空間>.<テーブル>.<リンク名>`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。先に該当する強制リンクを `DROP LINK` すれば（同じ `ExecuteCatalogTx` 内で `DROP LINK` の後に `DROP INDEX` を並べる場合を含む）削除でき、`DROP LINK` 自体は構成列の `INDEX (<列>)` を自動では消さない。
 
 ## 索引
 

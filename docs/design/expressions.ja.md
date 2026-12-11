@@ -179,7 +179,7 @@ WHERE t.assignee_id IS NOT NULL;
 ```
 
 * `non_null(<式>)` は、`Nullable(T)` 型の式を受け取り、非 `Nullable` の `T` 型として値を返す。`Nullable` でない型の式を渡した場合はエラー（`TYPE_MISMATCH`）とする。
-* 評価した結果が `NULL` であった場合は、エラー（`NOT_NULL_VIOLATION`。列の制約違反ではないため `metadata` の `table` と `column` は付けない）とする。
+* 評価した結果が `NULL` であった場合は、エラー（`NOT_NULL_VIOLATION`。列の制約違反ではないため `metadata` の `objectType`、`objectName`、`column` は付けない）とする。
 * [評価の順](#評価の順)が保証する短絡評価（`WHERE` での絞り込み、`AND` / `OR` の左辺、`CASE` の分岐条件）と組み合わせることで、事前条件で `NULL` を除外した式の結果型を静的に非 `Nullable` の `T` へ確定させる用途に使う。
 
 ### 文字列とバイト列

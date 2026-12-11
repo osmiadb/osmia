@@ -144,7 +144,17 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 
 `metadata` の項目の一覧は [`defs/reasons.txtpb`](../../defs/reasons.txtpb)（`metadata_fields`）にある。値はすべて文字列で、番号は 10 進数で書く。当てはまらない項目は付けない。
 
-* 列、リンク、索引、制約の `objectName`（`OBJECT_NOT_FOUND`・`OBJECT_ALREADY_EXISTS` の対象要素名）に名前空間を付けないのは、どれもテーブル・Stream・Queue の中で一意であり（索引は対象の列の名前で表す）、文の中で列やリンクを `<親オブジェクト>.<名前>` の形で指すのと同じ形にするためである。また `objectType` の値には `"queue"` を加え、テーブル・Stream・Queue に共通する列・`CHECK` 制約の違反（`NOT_NULL_VIOLATION`・`CHECK_VIOLATION`）では親オブジェクト種別と `<名前空間>.<名前>` を `objectType`（`"table"`・`"stream"`・`"queue"`）と `objectName`（違反した列名は `column`、制約名は `constraint`）で統一して示す（実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に反映する）。
+* `objectType` の値は、`system.*` システムビューおよび [`EXPLAIN`](sql.ja.md#explain) の `object_type` と大文字・小文字の変換なしに 1 対 1 で一致する `UPPER_SNAKE_CASE`（`"SCHEMA"`、`"TYPE"`、`"TABLE"`、`"STREAM"`、`"QUEUE"`、`"CONSUMER"`、`"SCHEDULE"`、`"COLUMN"`、`"LINK"`、`"INDEX"`、`"CONSTRAINT"`、`"ROLE"`、`"TOKEN"`、`"TOKEN_ISSUER"`、`"JOB"`、`"QUERY"`、`"NODE"`）に統一する。
+* `objectName` は、インスタンス内で一意に定まる正規の修飾形で統一する（識別子は `.` を含まないため曖昧にならない。[名前の規則](limits.ja.md#名前の規則)）。
+  * インスタンス直下の対象（`SCHEMA`、`ROLE`、`TOKEN`、`TOKEN_ISSUER`、`JOB`、`QUERY`、`NODE`）：`<名前>`
+  * 名前空間に属する対象（`TYPE`、`TABLE`、`STREAM`、`QUEUE`、`CONSUMER`、`SCHEDULE`）：`<名前空間>.<名前>`
+  * カタログの子要素（`COLUMN`、`LINK`、`INDEX`、`CONSTRAINT`。`INDEX` は索引を張った列の名前を使う）：`<名前空間>.<親オブジェクト>.<名前>`（トランザクションや `DEPENDENTS_EXIST` の検査は複数の名前空間にまたがるため、親の名前空間も常に含める。なお、`WITH` 句などのカタログに属さないクエリ別名に対して存在しない列を参照した `OBJECT_NOT_FOUND` では、`objectName` は付けず `objectType = "COLUMN"` と `sqlOffset` で位置を示す）
+* 旧 `table` メタデータキーは廃止し（実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) の `retired` へ移す）、対象オブジェクトを持つすべての制約・参照・バッファ系のエラーも `objectType` と `objectName` で統一して名指しする（実装する Milestone で [`defs/reasons.txtpb`](../../defs/reasons.txtpb) に反映する）。
+  * `UNIQUE_VIOLATION`：`objectType = "TABLE"`、`objectName = "<名前空間>.<テーブル>"`、および通常テーブルの主キー・`UNIQUE` 制約違反では `constraint`（Append-Only テーブルの `DEDUP KEY` 違反は [`system.constraints`](system-views.ja.md#systemconstraints) の名前付き制約ではないため `constraint` を付けない）。
+  * `CHECK_VIOLATION`：`objectType`（`"TABLE"`、`"STREAM"`、または `"QUEUE"`）、`objectName = "<名前空間>.<名前>"`、`constraint`。
+  * `NOT_NULL_VIOLATION`：`objectType`（`"TABLE"`、`"STREAM"`、または `"QUEUE"`）、`objectName = "<名前空間>.<名前>"`、`column`（[`non_null(<式>)`](expressions.ja.md#null-の剥がしnon_null) の評価結果が `NULL` になった場合は列の違反ではないため 3 つとも付けない）。
+  * `REFERENCE_VIOLATION`：`objectType = "TABLE"`、`objectName = "<名前空間>.<テーブル>"`（`LINK ... ENFORCED` を持つ側のテーブル）、`link`。
+  * `NAMED_EVENT_EXISTS`、`BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`：対象が Stream または Queue の場合は `objectType`（`"STREAM"` または `"QUEUE"`）と `objectName`（`<名前空間>.<名前>`）を付ける。[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) が送信元 Outbox の保持上限に達した `TENANT_QUOTA_EXCEEDED` または `BUFFER_FULL` では、特定の 1 つの Stream・Queue の上限ではないため `objectType` と `objectName` を付けず `limit = "outbox"` を付ける。
 * 対話型トランザクションでは、`stepIndex` を付けない。文を 1 つずつ送るためである。
 * `stepIndex` を文の構文解析とパラメータのエラーにも付けるのは、どちらも位置が 1 つの文に決まるためである。
 * 削除されたテーブルや列に書き込んだトランザクションが、コミットで受け取る `OBJECT_NOT_FOUND`（[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)）には、`stepIndex` を付けない。このエラーは、文を実行したときではなく、すべての文を実行した後のコミットで起きるためである。そのテーブルや列に書いた文が、2 つ以上あることもある。
@@ -156,7 +166,7 @@ gRPC の標準のステータスコードに `google.rpc.ErrorInfo` を添えて
 * 一括トランザクション（`ExecuteTx` および `ExecuteCatalogTx`）では、SQL ステップと構造化ステップの別なく、常にリクエスト内の 0 始まりの位置を `stepIndex` で示す（対話型 `CommitTx.steps` に同乗させたステップでエラーが起きた場合も、その `CommitTx.steps` 内の 0 始まりの位置を `stepIndex` で示す。構造化 `AppendBatch` 内の特定の行の検証・書き込みエラーでは、あわせて `rows` 内の 0 始まりの位置を `rowIndex` に付ける。旧 `appendIndex`・`emitIndex`・`settlementIndex` は `TxStep` への統合と同時に [`defs/reasons.txtpb`](../../defs/reasons.txtpb) から退役させる）。リクエストのどのステップを直せばよいかが 1 つの項目で分かる。対話型トランザクションの `TransactionRequest.execute` と `TX_CONFLICT` には、`stepIndex` を付けない。アプリは途中の結果を見て次のステップを選ぶので、通し番号からはコードのどの箇所かが分からないためである。読み取りの項目で、ステップが分かる。
 * `EXPLAIN` が行を返す読み取り（走査、パス、リンクの検査）では、項目の値は、その行の値と同じである。`EXPLAIN` が `NULL` を返す項目は、付けない。
 * 文が書く行のキーの読み取りは、`EXPLAIN` が行を返さないが、名指しする。`INSERT`（および `DEDUP KEY` を持つ Append-Only テーブルへの構造化 `AppendBatch`）が、キーがまだないこと（または重複スキップ時にすでにキーがあること）を読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）などである。`keyType` は通常テーブルでは `PRIMARY_KEY` か `UNIQUE`、Append-Only テーブルでは `DEDUP_KEY` とし、`rangeColumns` はそのキーのすべての列である。`path` は付けない。同じキーの行を、2 つのトランザクションが同時に書いたことが分かる。
-* イベントの名前の読み取りも、`EXPLAIN` が行を返さないが、名指しする。`NAMED` を付けた `EMIT`（SQL と構造化 `Emit`）と、名前を指定した `CANCEL` が、その名前のまだ見えていないイベントを読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）である。`objectType` は `stream` または `queue`、`objectName` はその対象オブジェクト（`<名前空間>.<名前>`）、`keyType` は `EVENT_NAME` である。`keyName`、`rangeColumns`、`path` は付けない。同じ名前のイベントを、2 つのトランザクションが同時に出したか取り消したことが分かる。
+* イベントの名前の読み取りも、`EXPLAIN` が行を返さないが、名指しする。`NAMED` を付けた `EMIT`（SQL と構造化 `Emit`）と、名前を指定した `CANCEL` が、その名前のまだ見えていないイベントを読んだとみなす読み取り（[競合の条件](transactions.ja.md#競合の条件)）である。`objectType` は `"STREAM"` または `"QUEUE"`、`objectName` はその対象オブジェクト（`<名前空間>.<名前>`）、`keyType` は `EVENT_NAME` である。`keyName`、`rangeColumns`、`path` は付けない。同じ名前のイベントを、2 つのトランザクションが同時に出したか取り消したことが分かる。
 * 文が使った定義を、後からコミットした DDL が変えたために競合した場合は、`objectType` と `objectName` だけを付ける。キーを読んでいないためである。項目がそれだけであることで、行の取り合いではなく、スキーマの変更が原因だと分かる。
 * `ExecuteCatalogTx` が行う DDL・認証と権限・横断 DML ジョブ登録の読み取り（[競合の条件](transactions.ja.md#競合の条件)の、変える定義と条件）と、冪等キーの記録の読み取りは、名指ししない。`ExecuteCatalogTx` は一括 RPC であり、サーバーがやり直すため、`TX_CONFLICT` が届くことはまれだからである。`stepIndex` は付ける。
 * conflict history が上限のためにエントリを捨てたなど、読んだ範囲への書き込みを確かめられずに競合とした場合は、読み取りの項目を付けない。競合した読み取りがないためである。

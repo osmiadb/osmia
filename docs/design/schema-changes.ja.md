@@ -221,7 +221,7 @@ DDL は Meta Shard の Schema Lease により、クラスタ内で同時に使�
 | 列・テーブル・Stream・Queue の削除 | `WRITE_ONLY` → `DELETE_ONLY` 段階を経て `ABSENT` になる。削除済みの列・テーブル・Stream・Queue へ書き込むトランザクションは `OBJECT_NOT_FOUND` で失敗し、やり直さない。削除された列・テーブル・Stream・Queue を読み、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する。削除された列・テーブル・Stream・Queue を読みも書きもしなかったトランザクションは、成功する |
 | リンクの追加 | `WRITE_ONLY` 段階を経由して参照検査を有効化してから `PUBLIC` になる。存在しない行を指す書き込みは `REFERENCE_VIOLATION` で失敗する |
 | リンクの削除（`DROP LINK`） | `WRITE_ONLY` → `DELETE_ONLY` 段階を経て `ABSENT` になる。削除されたリンクをパスでたどるか削除されたリンクの検査を行い、他に書き込んだトランザクションは、競合とする。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
-| 名目型の削除（`DROP TYPE`） | 削除された名目型を `CAST` や `unnest` の列型指定で使い、書き込んだトランザクションは、競合とする（`metadata` は `objectType` を `type`、`objectName` を `<名前空間>.<型名>` とする）。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
+| 名目型の削除（`DROP TYPE`） | 削除された名目型を `CAST` や `unnest` の列型指定で使い、書き込んだトランザクションは、競合とする（`metadata` は `objectType` を `"TYPE"`、`objectName` を `<名前空間>.<型名>` とする）。読み取りだけのトランザクションは自分のスナップショットの版で成功する |
 | 既定値の変更と削除、型の変更、フィールドの追加・名前の変更・削除、生成列を普通の列に変える | 変更された部分を使い、書き込んだトランザクションは、競合とする。使う部分は、下記のとおりである。読み取りだけのトランザクションは自分のスナップショットの版で成功する。変更された部分を使わなかったトランザクションは、成功する |
 
 * Meta Shard の DDL コミットと各 Tenant Shard のデータコミットは独立した Raft グループであり、単一のグローバルなコミット順を共有しない。ただし Schema Lease（SH-3）により、どの時点でも隣接する 2 版の定義が互いに矛盾しない遷移段階だけが同時に有効になる。
@@ -258,7 +258,7 @@ DROP { SCHEMA | TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } [IF EXISTS
 
 * Consumer または Queue を削除すると（`DROP STREAM ... CASCADE` や `DROP SCHEMA ... CASCADE` で一緒に削除された場合も含む）、その対象を購読している `Consume` ストリームをエラー（`OBJECT_NOT_FOUND`）で終了する。
 * 既定の名前空間 `public` と予約名前空間 `system` は削除できない。
-* 他のテーブル・Stream・Queue のリンク（既定の `LINK` および `LINK ... ENFORCED`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、指しているリンクを `<オブジェクト>.<リンク名>` で示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトのリンクを勝手に削除しない。他の名前空間のテーブル・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
+* 他のテーブル・Stream・Queue のリンク（既定の `LINK` および `LINK ... ENFORCED`）が指すテーブルの `DROP TABLE` と `DROP SCHEMA` は、カタログ内に存在しない対象テーブルを指す壊れた定義を残さないため、エラー（`DEPENDENTS_EXIST`）とする。`metadata` は、指しているリンクを `<名前空間>.<オブジェクト>.<リンク名>` で示す（[リンクの検査](tables.ja.md#リンクの検査)）。そのリンクを持つオブジェクトを同じ文（`DROP SCHEMA ... CASCADE`）が一緒に削除する場合は、成功する。それ以外では `CASCADE` を付けても同じであり、`CASCADE` は削除対象外のオブジェクトのリンクを勝手に削除しない。他の名前空間のテーブル・Stream・Queue の列が使っている名目型を含む名前空間の `DROP SCHEMA ... CASCADE` も、同様にエラー（`DEPENDENTS_EXIST`、`metadata` はその列を示す）とする。
   * 理由：オブジェクトを削除する文が、削除対象の外にある別のオブジェクトの定義を黙って変えないようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。指しているリンク（`ALTER { TABLE | STREAM | QUEUE } ... DROP LINK`）またはそのオブジェクト・列を先に削除すれば、同じ `ExecuteCatalogTx` で削除できる。
 * Meta Shard 上に未完了の **DDL ジョブまたは全テナント横断の DML ジョブ**（[枠](jobs.ja.md#枠)）があるテーブル（`INSERT ... SELECT` の読む元と入れる先の両方を含む）や名前空間に対する `DROP` は既定でエラー（`JOB_IN_PROGRESS`）とする。`CASCADE` を付けた場合は、その未完了のジョブを強制終了してから削除する。各データシャード（Tenant Shard および Global Shard）上で動いている単一テナント・非テナントの DML ジョブは `DROP` の検査対象とせず、テーブル削除後に次の塊で `OBJECT_NOT_FOUND` により自然に失敗する（[状態と操作](jobs.ja.md#状態と操作)）。
 * 削除したものを取り消す仕組みは持たない。

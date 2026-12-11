@@ -193,10 +193,10 @@ EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
   * **因果時刻（HLC）：** イベントの `_emitted_at` には送信元トランザクションのコミット時刻 $T_1$ がそのまま保存され、宛先シャードは $T_1$ 以上の Hybrid Logical Clock 時刻 $T_3$（$T_1 \le T_3$）で格納を確定し、`_visible_at = T_3` と宛先の `_seq` を付与する（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。
   * **順序保証と非閉塞：** 同じ送信元パーティション（同一の送信元テナント、または Global Shard）から同じ宛先パーティション（同一の宛先テナント、またはグローバル対象の Global Shard）の同じ対象（Stream または Queue）へ発行されたイベントは、送信元のコミット順（同じトランザクション内では文の実行順、`FROM` では `ORDER BY` の順）どおりに宛先へ格納される。異なる宛先パーティションへの配送は独立して進み、特定の宛先テナントの [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) や一部シャードの一時障害が他の宛先への配送を塞ぐ（Head-of-Line ブロッキングを起こす）ことはない。
 * **送信元 Outbox の容量上限と待機：**
-  * 未配送の送信 Outbox バイト量が送信元の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える `EMIT ASYNC INTO` は、送信元テナントごとの上限（または Global Shard の宛先別上限）では `TENANT_QUOTA_EXCEEDED`、Global Shard 全体の上限では `BUFFER_FULL` で送信元トランザクションをアボートする。
+  * 未配送の送信 Outbox バイト量が送信元の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える `EMIT ASYNC INTO` は、送信元テナントごとの上限（または Global Shard の宛先別上限）では `TENANT_QUOTA_EXCEEDED`、Global Shard 全体の上限では `BUFFER_FULL`（いずれも `metadata` に `limit = "outbox"` を付け、`objectType` と `objectName` は付けない。[エラー](api.ja.md#エラー)）で送信元トランザクションをアボートする。
   * 宛先 Stream（`on_full = 'REJECT'`）または宛先 Queue が `max_size` / `max_size_per_tenant` に達している間、宛先テナントが Fence されている間、または宛先シャードが `DISK_FULL` や通信断の間は、イベントを破棄せず送信元 Outbox に保持して自動再試行する（`on_full = 'DROP_OLDEST'` の宛先 Stream では同期 `EMIT INTO` と同じく宛先の古い可視イベントを削除して格納する）。滞留状況は [`system.outbox`](system-views.ja.md#systemoutbox) と `osmia_outbox_*`（[監視指標](operations.ja.md#監視指標)）で確認できる。
 * **宛先のスキーマ変更・削除との競合：**
-  * 送信元コミット後に宛先が `DROP STREAM` または `DROP QUEUE` で削除された場合（`reason = 'target_dropped'`）、または宛先に後から追加された非 `Nullable` 列・`CHECK` 制約等によって未配送イベントが恒久的に格納不能となった場合（`reason = 'schema_incompatible'`）は、Outbox 全体が永久に詰まるのを防ぐため、該当イベントを破棄して `warn` ログ（`outbox_event_discarded`、`dest_kind`・`dest_schema`・`dest_name` を含む）と監視指標（`osmia_outbox_discarded_events_total`）に記録する（データ値はログに出さない）。
+  * 送信元コミット後に宛先が `DROP STREAM` または `DROP QUEUE` で削除された場合（`reason = 'target_dropped'`）、または宛先に後から追加された非 `Nullable` 列・`CHECK` 制約等によって未配送イベントが恒久的に格納不能となった場合（`reason = 'schema_incompatible'`）は、Outbox 全体が永久に詰まるのを防ぐため、該当イベントを破棄して `warn` ログ（`outbox_event_discarded`、`target_type`・`target_schema`・`target_name` を含む）と監視指標（`osmia_outbox_discarded_events_total`）に記録する（データ値はログに出さない）。
 
 #### Outbox の一時停止と手動破棄
 

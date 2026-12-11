@@ -106,16 +106,20 @@
 ## 対話型トランザクションの結果
 
 * 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `SqlStep`（任意の `assert` および `page_size` / `page_token` を含む）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
-* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、および `AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO dead_letters() ... RETURNING` では返せない（`INVALID_REQUEST`。[`EMIT`](streams.ja.md#emit)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
+* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、`AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`、およびそれらを含む `RETURNING *`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO dead_letters() ... RETURNING` では返せない（`INVALID_REQUEST`。[`EMIT`](streams.ja.md#emit)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
 * コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（決着・`EMIT`・DML など任意の `repeated SqlStep steps`）を同乗させて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。コミットの応答（`CommitTxResult`）は一括の `ExecuteTxResponse` と完全に同型な `{ repeated StepResult results; bool replayed; }` であり（`CommitTxResult.emits` は持たない）、`CommitTx.steps` に載せた各ステップの `RETURNING` はコミット確定後に構築されるため、`ExecuteTx` と同じくコミットのときに決まる項目もすべて `CommitTxResult.results` に含めて返せる。
 
 ## 冪等キー（`idempotency_key`）
 
 * キーは、対象となる 1 つのシャードとテナントの組ごとに一意とする（テナント付きデータトランザクションおよび単一テナントの `StartJob` はテナント型とテナント ID の組ごと、テナント未指定のデータトランザクションおよび非テナントの `StartJob` は Global Shard で 1 つの組、`ExecuteCatalogTx` および Meta Shard に登録する `StartJob` は Meta Shard で 1 つの組として扱う）。
 * キーは、コミットと同時に記録する。コミットしたトランザクションまたは `StartJob` のキーが記録されないことはない。コミットしていない操作のキーが記録されることもない。アボートしたトランザクションや失敗した `StartJob` のキーは記録しない。やり直せば、もう一度実行される。
-* 記録済みのキーで同じリクエストが届いた場合は、実行せずに最初の応答をそのまま返し、`replayed` を付ける。
-* 記録済みのキーで中身の違うリクエストが届いた場合は、`IDEMPOTENCY_KEY_REUSED` のエラーとする。同じリクエストとは、`ExecuteTxRequest`、`ExecuteCatalogTxRequest`、または `StartJobRequest` の、`tag` を除くすべての項目（ステップ配列の順序と内容を含み、`params` マップはキーの UTF-8 バイト順に正規化し、未指定と `null_value` を区別して比較する）が等しいリクエストである。
-* 同じキーのリクエストが同時に届いた場合は、どちらか一方だけを実行する。もう一方には、実行したほうの応答を返す。
+* 記録済みのキーの照合（記録済みの応答の返却および `IDEMPOTENCY_KEY_REUSED` の判定）よりも前に、呼び出し元の認証情報のスコープとロール権限（元のコミットされた操作が要したすべての権限（その後に対象オブジェクトが削除された場合は、その名前空間の `ALL` 権限または `admin` ロール）を現在の認証情報が満たすことを含む。[権限](security.ja.md#権限)、[権限の変更・失効が効くタイミング](security.ja.md#権限の変更失効が効くタイミング)）、ならびに対象テナントが遮断中である場合の有効な `fence_token` の一致（[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)）を確かめる。権限が足りない呼び出し元には `PERMISSION_DENIED` を、遮断中のテナントへ有効な `fence_token` なしで届いたリクエストには `TENANT_FENCED` を返し、記録済みの応答もキーの有無も返さない（トークンを入れ替えた後でも、新しい認証情報が必要な権限を持っていれば再送はそのまま再生される）。
+* 記録済みのキーで同じ種類の RPC かつ同じ開始リクエストが届いた場合は、実行せずに最初の応答をそのまま返し、`replayed` を付ける。
+* 記録は RPC の種類（`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`）を区別して保持する。記録済みのキーを異なる種類の RPC で使った場合、または同じ種類の RPC で中身の違う開始リクエストを送った場合は、実行せずに `IDEMPOTENCY_KEY_REUSED` のエラーとする（一括で記録したキーを対話型で再生する変換や、その逆は行わない）。同じ開始リクエストとは、次のとおりである。
+  * 単一 RPC（`ExecuteTxRequest`、`ExecuteCatalogTxRequest`、または `StartJobRequest`）：`tag` を除くすべての項目（ステップ配列の順序と内容、`params` マップのキーの UTF-8 バイト順正規化と未指定／`null_value` の区別、`idempotency_ttl`、`ExecuteTxRequest.fence_token`、`ExecuteCatalogTxRequest.migration` を含む）が等しいリクエスト。
+  * 対話型トランザクション（`BeginTx`）：`BeginTx` の `tag` を除くすべての開始項目（`tenant`、`idempotency_key`、`idempotency_ttl`、`fence_token`、および任意の操作識別子 `idempotency_fingerprint`）が等しいリクエスト。途中ステップ（`TransactionRequest.execute`）と `CommitTx.steps` の文は比べない（やり直すたびに送る文が変わりうるためである）。
+* 対話型トランザクションの `BeginTx` には、同じテナントまたは Global Shard の中で複数の Consumer や異なる対話型処理が同じ業務 ID（`_event_id` や注文 ID など）を `idempotency_key` に使ったときの衝突を `IDEMPOTENCY_KEY_REUSED` で検出するため、任意のバイト列 `idempotency_fingerprint`（0〜64 バイト。[名前の規則](limits.ja.md#名前の規則)）を指定できる。`idempotency_key` が空のリクエストに `idempotency_ttl` または空でない `idempotency_fingerprint` を指定した場合は `INVALID_REQUEST`、`idempotency_fingerprint` が 64 バイトを超える場合は `INVALID_VALUE` とする。観測用の [`tag`](api.ja.md#tag) とは独立した項目であるため、`tag` の名前を変えても記録済みのキーの再送は壊れない。
+* 同じキーのリクエストが同時に届いた場合は、どちらか一方だけを実行する。もう一方は確定後に上の記録済みのキーと同じ照合を行い、権限・遮断検査と開始リクエストの照合を通過すれば最初の応答（`replayed` 付き）を返し、満たさなければ対応するエラーを返す。
 * TTL の既定値は 1 時間とする。指定できる範囲は、1 秒以上、7 日以下である。範囲の外の値は、エラー（`INVALID_VALUE`）とする。1 時間は、SDK のやり直しやデプロイ・再起動の後にクライアントが再送するまでをまかなえる長さである。外部サービスからの数日後の再送のように長く重複を防ぎたい場合は、利用者が TTL を指定する。上限の 7 日は、数日間にわたる Webhook の再送にも余裕をもって対応できる長さとして決める。
 * 公式 SDK は、利用者がキーを付けていなければ、キーを自動で付ける。利用者が付けたキーと、仕組みも TTL の既定値も同じである。
 * キーは、コミット時刻から TTL が過ぎるまで有効である。その後に同じキーで届いたリクエストは、新しい操作として実行する。
@@ -126,10 +130,9 @@
 * 期限の後にリーダーが替わった場合と、期限の後にサーバーが起動した場合は、記録は、替わった時点または起動した時点から 1 時間以内に消える。
   * 理由：リーダーのない間と、止まっている間は、記録を消せない。
 * 記録の量の上限と、それを示す指標は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
-* 対話型トランザクションでは、開始のときにキーを指定する。次の点が、一括トランザクションと異なる。
-  * 開始のときにキーが記録済みなら、文を実行せずに、最初のコミットの応答（`CommitTxResult`）を返し、`replayed` を付ける。最初の実行の途中ステップ（`TransactionRequest.execute`）の結果は返さない（`CommitTx.steps` の結果は最初のコミットの応答に含まれる）。
+* 対話型トランザクションでは、開始のとき（`BeginTx`）にキーを指定する。次の点が、一括トランザクションと異なる。
+  * 開始のときにキーが記録済みであり、上の権限・遮断検査と `BeginTx` の開始項目（`tag` を除く）の照合を通過した場合は、文を実行せずに、最初のコミットの応答（`CommitTxResult`）を返し、`replayed` を付ける。最初の実行の途中ステップ（`TransactionRequest.execute`）の結果は返さない（`CommitTx.steps` の結果は最初のコミットの応答に含まれる）。
   * 同じキーのトランザクションが進行中なら、それが終わるまで開始を待つ。進行中のコミットが成功したかどうかを、確かめてから答えるためである。待つ時間は、長くても、スナップショットを保持できる時間までである（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
-  * 中身は比べない。キーと対象スコープ（テナント型とテナント ID の組、またはテナント未指定の Global Shard）が同じなら、同じ操作とみなす。やり直すたびに、送る文が変わりうるためである。
 
 ## 関連する仕様
 

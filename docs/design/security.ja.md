@@ -242,7 +242,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | 変更・失効 | 効くタイミング |
 | --- | --- |
-| `REVOKE` | 次の文から効く。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
+| `REVOKE` | 次の文から効く（[冪等キー](transactions.ja.md#冪等キーidempotency_key)による記録済み応答の再送でも、元の操作が要した権限が失われていれば `PERMISSION_DENIED` で断る）。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
 | Consumer または Queue の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
 | `DROP TOKEN` / `ALTER TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続を、すぐに切る |
 | トークンの有効期限切れ（`expires_at` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |

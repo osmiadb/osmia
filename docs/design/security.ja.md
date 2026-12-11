@@ -102,7 +102,7 @@ CREATE TOKEN ISSUER billing_bff_workload FOR 'https://accounts.google.com' WITH 
 * **署名・時刻・JWKS 取得：**
   * 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする（設定項目にはしない。共通鍵の `HS256` などと `none` は受け付けない）。JWT ヘッダの `alg` が鍵の種類や JWK の `alg` と合わない場合、または RSA 鍵が 2048 ビット未満の場合は受け付けない。
   * `iss`、`aud`、`sub`、`exp` はすべて必須とする（`nbf` は任意）。時刻はリーダーの時刻と比べ、`exp` には許容幅を設けず（`exp` の時刻以降は拒否）、`nbf` には固定で 60 秒の許容幅を設ける（`nbf` の 60 秒前から受け付ける）。
-  * JWKS のキャッシュ、10 分ごとの定期再取得、知らない `kid` 受信時の再取得（同じ `TOKEN ISSUER` につき前回取得から 10 秒のクールダウン付き）、および `system.token_issuers` の取得状態（`jwks_fetch_failing`・`jwks_fetched_at`）は、`issuer` 文字列ではなく **`TOKEN ISSUER` オブジェクトごと**に独立して持つ。
+  * JWKS のキャッシュ、10 分ごとの定期再取得、知らない `kid` 受信時の再取得（同じ `TOKEN ISSUER` につき前回取得から 10 秒のクールダウン付き）、および [`system.token_issuer_stats`](system-views.ja.md#systemtoken_issuer_stats) がノードごとに返す取得状態（`jwks_fetch_failing`・`jwks_fetched_at`）は、`issuer` 文字列ではなく **`TOKEN ISSUER` オブジェクトごと**に独立して持つ。
   * `https` の取得では OS が信頼する CA でサーバー証明書を検証し、1 回の取得は 10 秒・応答本文 1 MiB で打ち切り、リダイレクト（`3xx`）を含む `2xx` 以外および不正な JWKS は失敗とする（失敗時は手元の鍵キャッシュを変えない）。取得は発行元の作成時と各ノードの起動時に始め、高可用性構成では各ノードが自分で取得する。
 * **ロール上限（`roles`）とテナント束縛（厳格検査・フォールバック禁止）：**
   * `roles` はその発行元が与えうる DB ロールの明示的な上限（allowlist）である。外部 IdP 側で想定外のロール名（`'admin'` など）がクレームに混入しても、`roles` に含まれない権限へ昇格することは構造的に起きない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。`TOKEN ISSUER` の `roles` が参照しているロールは `DROP ROLE` できない（`DEPENDENTS_EXIST`）。
@@ -193,11 +193,12 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 * `REVOKE` は、`GRANT` と同じ形で、`TO` の代わりに `FROM` と書く。
 * `ON` のない `GRANT <権限>` には、インスタンスに対する権限（`CREATE SCHEMA`）を書く。テナントに対する権限（`ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT`）は、`ON TENANT TYPE <型名>` で[テナント型](types.ja.md#テナント型)ごとに付与する（存在しない型は `OBJECT_NOT_FOUND`、通常の `CREATE TYPE` や組み込み型は `INVALID_REQUEST`）。
 * オブジェクトの所有者という概念は持たない。作った人かどうかに関係なく、権限だけで判断する。
-* 新しく作ったロールは、何の権限も持たない。全員に自動で与えられる既定の権限は持たない。
-* 与えた権限は [`system.grants`](system-views.ja.md#systemgrants) で、ロールの入れ子は [`system.roles`](system-views.ja.md#systemroles) で見られる。
+* 新しく作ったロールは、`system.*` システムビューに対する読み取りを含めて、何の権限も持たない。全員に自動で与えられる既定の権限は持たない。
+* `system` 名前空間の各システムビューに対する読み取り権限は、通常テーブルと同じ形の `GRANT SELECT ON TABLE system.<ビュー名> TO <ロール>`（取り消しは `REVOKE SELECT ON TABLE system.<ビュー名> FROM <ロール>`）で個別に付与できる（存在しないビュー名は `OBJECT_NOT_FOUND`、`system` 名前空間またはシステムビューに対する `SELECT` 以外の権限の `GRANT` / `REVOKE` は `INVALID_REQUEST`）。
+* 与えた権限（`system.<ビュー名>` への `SELECT` を含む）は [`system.grants`](system-views.ja.md#systemgrants) で、ロールの入れ子は [`system.roles`](system-views.ja.md#systemroles) で見られる。
 * **認証情報のスコープとロール権限の直交性：**
   * 認証済みの各接続は、① **パーティションのスコープ**（テナント非束縛：[静的トークン](#静的トークン)、`tenant_type IS NULL` の `TOKEN ISSUER`、および認証なし起動時の接続。または単一テナント `(T_0, id_0)` 束縛：`tenant_type` と `tenant_claim` を持つ `TOKEN ISSUER` の JWT）と、② **ロールの権限**（付与されたロールの継承閉包および組み込みロール）の独立した 2 軸を持つ。
-  * 実行できる操作は常に**スコープとロール権限の積集合**で決まる。スコープは外側の到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx`・`Consume`・インスタンス全体の運用制御や全体集計ビューには一切触れられない）だけを定め、そのスコープの中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナントデータ文を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
+  * 実行できる操作は常に**スコープとロール権限の積集合**で決まる。スコープは外側の到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx`・`StartJob`・`Consume`・`Control`・非テナントおよび横断のシステムビューには一切触れられない）だけを定め、その単一テナントスコープのデータ操作（`Query`・`ExecuteTx`・`Transaction`・`Extend`）の中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナントデータ文を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
 
 | 対象 | 権限 |
 | --- | --- |
@@ -252,19 +253,27 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | ロール | 持つ権限 |
 | --- | --- |
 | `admin` | すべての権限 |
-| `read_all` | 全テーブル・全 Stream・全 Queue・全 Consumer の `SELECT`、および全テナント型に対する `CROSS TENANT SELECT` |
-| `monitor` | 認証情報のスコープ内にあるシステムビューの読み取りと（テナントに縛られていない認証情報では）`/metrics` の取得 |
+| `read_all` | 全ユーザーテーブル・全 Stream・全 Queue・全 Consumer の `SELECT`、全テナント型に対する `CROSS TENANT SELECT`、およびスキーマカタログ定義 12 ビュー（[システムビューの閲覧範囲](#システムビューの閲覧範囲)）の `SELECT` |
+| `monitor` | 全 `system.*` システムビューの `SELECT`、`system.*` に対する `CROSS TENANT` 横断読み取り、および `/metrics` の取得（ユーザーオブジェクトの読み書き権限や `ANY TENANT` は持たない） |
 
 * 組み込みのロールは、削除も、権限の変更もできない。
 * テナントに縛られずに `admin` のロール（ロールの入れ子による継承を含む）を持つ有効な認証手段（有効期限切れでない静的トークン、または `tenant_type IS NULL` で `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなくなる操作は、エラー（`INVALID_STATE`）とする。
 
 ## システムビューの閲覧範囲
 
-`system` 名前空間の各ビュー（[システムビュー](system-views.ja.md)）の閲覧権限と見える行の範囲は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb)（`access_rules` と各ビューの `access`）にある。
+`system` 名前空間の各ビュー（[システムビュー](system-views.ja.md)）の読み取りにも不変条件 `TN-3`（[不変条件](architecture.ja.md#不変条件)）を例外なく適用する。システムビューごとの固定の `access` 区分や「登録・実行した認証情報本人の行だけを返す」といった所有者フィルタ、および「権限を持つテナント型やテーブルの行だけに黙って絞る」振る舞いは一切持たない（認証と権限を作る Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) から `accesses` と `access` を除く）。文が返す対象の範囲はリクエストの実行モード（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）と DB の状態だけで静的に決まり、権限はリクエストを通すか `PERMISSION_DENIED` で断るかだけを決める。
 
-* テナント別のビュー（`access` が `tenant` のビュー）は、リクエストに `tenant` を指定した場合はそのテナント型とテナント ID に一致する行だけを返し、`tenant` を省略した `Query` では `CROSS TENANT SELECT` を持つテナント型の行とテナントなしの行（`tenant IS NULL`）を返す（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
-* 同じ認証情報かどうかは、[認証情報の見分け方](#認証情報の見分け方)で見分ける。
-* テナントに縛られた JWT が読めるのは、テナント別のビューと、`system.jobs` と `system.queries` の自分の行だけである。それ以外のビューを読もうとした場合は、エラー（`PERMISSION_DENIED`）とする。テナントに渡したトークンで、他のテナントの存在や規模が分からないようにするためである。全体集計のビューには、全テナントを合わせた量が現れる。
+| ビュー区分 | 含まれる `system.*` ビュー | 有効な実行モードと必要な権限 |
+| --- | --- | --- |
+| **1A. スキーマカタログ定義ビュー（12 ビュー）** | `schemas`、`migrations`、`types`、`tables`、`columns`、`indexes`、`links`、`constraints`、`streams`、`queues`、`consumers`、`schedules` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT SELECT ON TABLE system.<ビュー名>`、`read_all`、`monitor`、または `admin`）を持つこと |
+| **1B. 認証カタログ定義ビュー（4 ビュー）** | `roles`、`grants`、`tokens`、`token_issuers` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`。`read_all` には含めない）を持つこと |
+| **2. クラスタ・全体稼働ビュー（13 ビュー）** | `server`、`settings`、`cluster`、`shards`、`node_metrics`、`statement_stats`、`table_stats`、`stream_stats`、`queue_stats`、`consumer_stats`、`schedule_stats`、`token_issuer_stats`、`queries` | モード ②（`tenant` 省略・通常 `Query`）のみ有効。テナント非束縛の認証情報であり、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと |
+| **3A. テナント別パーティションビュー（4 ビュー）** | `table_tenants`、`stream_tenants`、`queue_tenants`、`consumer_tenants` | **モード ①（`tenant = (T, id)` 指定・通常 `Query`）：** 入口のテナント検査（非束縛の `T` に対する `ANY TENANT`、または `(T, id)` に縛られた JWT）を通過し、かつ対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと。<br>**モード ③（`tenant` 省略・`CROSS TENANT` `Query`）：** テナント非束縛であり、かつ `monitor` または `admin` ロールを持つこと（モード ② は `INVALID_REQUEST`） |
+| **3B. テナント横断専用運用ビュー（3 ビュー）** | `tenant_fences`、`tenant_stats`、`outbox` | モード ③（`tenant` 省略・`CROSS TENANT` `Query`）のみ有効（モード ①・② は `INVALID_REQUEST`）。テナント非束縛であり、かつ `monitor` または `admin` ロールを持つこと |
+| **4. デュアルパーティション状態ビュー（2 ビュー）** | `auto_increments`、`jobs` | **モード ①（`tenant = (T, id)` 指定）：** 入口のテナント検査を通過し（ただし `jobs` はテナントに縛られた JWT からは常に `PERMISSION_DENIED`）、対象ビューの `SELECT` 権限（明示 `GRANT`、`monitor`、または `admin`）を持つこと（そのテナントの単一シャード行のみを返す）。<br>**モード ②（`tenant` 省略・通常 SQL）：** テナント非束縛であり、対象ビューの `SELECT` 権限を持つこと（非テナント領域の `tenant IS NULL` の行のみを返し、テーブル別の暗黙絞り込みや Tenant Shard 走査は行わない）。<br>**モード ③（`tenant` 省略・`CROSS TENANT` `Query`）：** テナント非束縛であり、`monitor` または `admin` ロールを持つこと（非テナント領域と全 Tenant Shard を合わせた全行を返す） |
+
+* **多軸スキーマ拡張に対する横断権限の単調性：** `system.*` のテナント関連ビューはインスタンス内のすべてのテナント型の行を含むため、モード ③（`CROSS TENANT`）での参照は個別の `ON TENANT TYPE` 権限の積ではなくインスタンス全体の観測ロールである `monitor`（または `admin`）で判定する。これにより、別サービスの名前空間に新しい `CREATE TENANT TYPE` が追加されても既存のロールや [`osmia query check`](cli.ja.md#osmia-query-check) の権限証明が壊れることはなく、特定のテナント軸のデータやイベントだけを横断参照するサービスロールは型付きのユーザーテーブル・Stream・Queue・`dead_letters()` 等に対する `CROSS TENANT` クエリを使う。
+* **テナントに縛られた JWT の二重ロック：** テナントに縛られた JWT はリクエストの `tenant` を省略できず（入口で `PERMISSION_DENIED`）、`tenant = (T, id)` を指定した状態では区分 1A・1B・2・3B の全ビューおよび `CROSS TENANT` が誰であっても `INVALID_REQUEST` で拒否される。したがって、万一テナントに縛られた JWT のロールに `monitor` や非テナントビューの `SELECT` を誤って付与しても、他のテナントの存在・全体のデータ規模・クラスタ構成・認証情報が漏れる経路は構造上生じない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 
 ## 監査
 

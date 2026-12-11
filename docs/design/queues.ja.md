@@ -113,11 +113,11 @@ RESUME QUEUE email.welcome_jobs;
 
 * Queue の配信を一時的に止める運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は対象 Queue の `PAUSE` 権限である（[権限](security.ja.md#権限)）。
 * `PAUSE QUEUE` は Meta Shard で確定した後、全データシャードへ停止を通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。成功を返した後、`RESUME QUEUE` まで、その Queue はどのシャードからも配信しない（`EV-10`）。
-* 配信中イベントの決着・`EXTEND` 受付、停止中の `ack_wait` 期限経過、`EMIT` の受付、`INSERT INTO dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`、`Consume` ストリームを維持する振る舞い、およびすでに同状態にあるときの `INVALID_STATE` は、[`PAUSE / RESUME CONSUMER`](consumers.ja.md#一時停止) と同じである。状態は [`system.queues`](system-views.ja.md#systemqueues) で見られる。
+* 配信中イベントの決着・`EXTEND` 受付、停止中の `ack_wait` 期限経過、`EMIT` の受付、`INSERT INTO dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`、`Consume` ストリームを維持する振る舞い、およびすでに同状態にあるときの `INVALID_STATE` は、[`PAUSE / RESUME CONSUMER`](consumers.ja.md#一時停止) と同じである。状態は [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で見られる。
 
 ## Queue から Stream への移行
 
 最初は単一ワーカー向けの `Queue` として作った処理を、後から複数サービスの独立購読やリプレイが必要なドメインイベント `Stream` へ発展させる場合は、次の 2 段階で無停止に移行する。
 
 1. **並走期間（発行先の切り替え）：** 新しい `CREATE STREAM <新名> (...)` と `CREATE CONSUMER <ワーカー1> ON <新名>`（および追加の購読 Consumer）をマイグレーションで追加する。ワーカー側で旧 Queue と新 Consumer の両方を購読した状態で、発行側を `EMIT [ASYNC] INTO <新名>`（Schedule がある場合は新 Stream を指す Schedule）へ切り替える。
-2. **ドレイン確認と旧 Queue の削除：** [`system.queues`](system-views.ja.md#systemqueues) で旧 Queue の `pending_count`・`inflight_count`・`scheduled_event_count`・`dead_letter_count` がすべて `0` になり、かつ [`system.outbox`](system-views.ja.md#systemoutbox) に旧 Queue 宛ての未配送イベントが残っていないことを確かめたうえで、ワーカーから旧 Queue の購読を外し、`DROP QUEUE <旧名>`（`osmia migrate diff --drop <旧名>`）で削除する。
+2. **ドレイン確認と旧 Queue の削除：** [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で旧 Queue の `pending_count`・`inflight_count`・`scheduled_event_count`・`dead_letter_count` がすべて `0` になり、かつ `CROSS TENANT` で読む [`system.outbox`](system-views.ja.md#systemoutbox) に旧 Queue 宛ての未配送イベントが残っていないことを確かめたうえで、ワーカーから旧 Queue の購読を外し、`DROP QUEUE <旧名>`（`osmia migrate diff --drop <旧名>`）で削除する。

@@ -117,4 +117,4 @@
 位置づけ：規範
 
 * 上限は [大きさと時間の上限](limits.ja.md#大きさと時間の上限) に定める（1 行 1 MiB、ノードの MemPart 合計メモリ、1 パーティションの未併合パート数 32/64、1 回の `INSERT` で同時に開く時間パーティション数 64）。
-* 監視指標は [監視指標](operations.ja.md#監視指標) の Columnar Store 向け指標（`osmia_columnar_*`）で公開し、テーブルごとの行数・サイズ・`max_age` は [`system.tables`](system-views.ja.md#systemtables) で確認できる。内部の `.cpart` ファイル名はシステムビューに公開しない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
+* 監視指標は [監視指標](operations.ja.md#監視指標) の Columnar Store 向け指標（`osmia_columnar_*`）で公開し、テーブルごとの `max_age` 定義は [`system.tables`](system-views.ja.md#systemtables) で、行数とサイズは [`system.table_stats`](system-views.ja.md#systemtable_stats)（テナント別は [`system.table_tenants`](system-views.ja.md#systemtable_tenants)）で確認できる。内部の `.cpart` ファイル名はシステムビューに公開しない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。

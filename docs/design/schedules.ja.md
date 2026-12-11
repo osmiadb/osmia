@@ -74,7 +74,7 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks WITH (
 * リーダーが替わっても、同じ予定の時刻のイベントが 2 件出ることはない。
 * 予定の時刻を過ぎたかどうかは、リーダーの時刻で決める（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。OS の時計が誤って進んだ場合は、イベントが早く出る。時計が戻っても、リーダーの時刻は戻らない。そのため、同じ予定の時刻のイベントが 2 件出ることはなく、時計がリーダーの時刻に追いつくまで、次のイベントは出ない。
 * バックアップから復元した DB でも、同じ規則で出す。
-* 次回の予定の時刻、待っている理由、出さなかった回数、一時停止の状態は、[`system.schedules`](system-views.ja.md#systemschedules) で見られる。
+* 次回の予定の時刻、待っている理由、出さなかった回数、一時停止の状態は、[`system.schedule_stats`](system-views.ja.md#systemschedule_stats) で見られる。
 
 ## 手動発火（`TRIGGER SCHEDULE`）
 
@@ -118,7 +118,7 @@ Schedule の自動発火を、一時的に止める。メンテナンス中な�
 * 止めている間も、`TRIGGER SCHEDULE` で手動発火できる。また、`ALTER SCHEDULE` や `DROP SCHEDULE` も実行できる。
 * 止めた状態は、再起動、リーダーの交代、復元の後も変わらない。
 * 止まっている Schedule への `PAUSE SCHEDULE` と、止まっていない Schedule への `RESUME SCHEDULE` は、エラー（`INVALID_STATE`）とする。
-* 状態は、[`system.schedules`](system-views.ja.md#systemschedules) で見られる。
+* 状態は、[`system.schedule_stats`](system-views.ja.md#systemschedule_stats) で見られる。
 
 ## cron 式
 

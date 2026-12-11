@@ -438,7 +438,7 @@ osmia schema inspect > schema.sql
   * 行とイベント
   * Consumer の `START AT`。作成時の一回限りの初期位置であり、システムビューが持たないためである
 * 出力する順は、道具が宣言を読む順である。同じ種類の中では、名前の順とする。
-* 必要な権限は、システムビューを読む権限である（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
+* 必要な権限は、スキーマカタログ定義ビューならびに `system.roles` と `system.grants` を読む権限（`monitor`、`admin`、または `read_all` に `system.roles`・`system.grants` の `SELECT` を加えたロール。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）である。
 
 ## 戻す操作を持たない
 

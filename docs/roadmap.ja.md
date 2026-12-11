@@ -680,8 +680,8 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 * すべての型と、その能力（[型の一覧と能力](design/types.ja.md#型の一覧と能力)）。
 * `NULL` の規則（[`NULL`](design/types.ja.md#null)）。
-* リテラルと型変換（[リテラルと型変換](design/types.ja.md#リテラルと型変換)）。
-* 各型の値の規則（[各型の詳細仕様](design/types.ja.md#各型の詳細仕様)）。
+* リテラルと型変換（[リテラルと型変換](design/types.ja.md#リテラルと型変換)）（`TIMESTAMP` と `DATE` 間の直接 `CAST` の廃止は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で行う）。
+* 各型の値の規則（[各型の詳細仕様](design/types.ja.md#各型の詳細仕様)）（`TIMESTAMP('<tz>')` 型引数と式タイムゾーン伝播の廃止は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で行う）。
 * 型の Protobuf と HTTP/JSON での表現（[型の Protobuf 表現](design/api.ja.md#型の-protobuf-表現)）。
 * 型の上限（[型の上限](design/limits.ja.md#型の上限)）。
 * バイナリに含めるタイムゾーンの規則（[組み込みのデータ](design/operations.ja.md#組み込みのデータ)）。
@@ -876,7 +876,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 * `CREATE APPEND ONLY TABLE`、`TIME INDEX`、`TTL`、単一列等価検索用の `INDEX (<列>)`、および操作の規則（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[Table・Stream・Queue](design/objects.ja.md#tablestreamqueue)）（`TIME KEY` への改名、パート内転置 Roaring Bitmap 索引、`DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT` への拡張は [Milestone 26](#milestone-26append-only-テーブルの拡張と分析クエリ) で行う）。
 * Columnar Store（`.cpart`、内部連番 `_seq` を含む `(tenant_id, time_index, _seq)` 整列、UTC 日パーティション、Row Group、ZoneMap、**Binary Fuse Filter** による索引付き列の等価スキップフィルタ、**ALP** による `FLOAT64` の完全可逆圧縮を含む決定論的列圧縮、Active MemPart、フラッシュ・併合・書き直し・TTL 期限切れ削除ステップ、KV Store マニフェスト単一根への統合、OLTP キャッシュ隔離）（[列指向ストレージ](design/columnar-storage.ja.md)）（多日階層 `.cpart` 併合・先頭日 `TTL` トリミングとパート内転置 Roaring Bitmap 索引への刷新は [Milestone 26](#milestone-26append-only-テーブルの拡張と分析クエリ)）。
 * 構造化 `AppendBatch`（`ExecuteTxRequest.appends`、`AppendResult`、`appendIndex` / `rowIndex` メタデータ）（[設計方針](design/api.ja.md#設計方針)、[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[エラー](design/api.ja.md#エラー)）。
-* 列バッチによるフィルタ・`GROUP BY` 集計実行器、`TIME INDEX` 走査の早期打ち切り（`ORDER BY <time_index> DESC LIMIT N`）と `ORDER BY <time_index>` のページング、および時系列集計関数（`date_trunc`、`time_bucket`、`date_part`、`percentile`）（[ページング](design/api.ja.md#ページング)、[時刻](design/expressions.ja.md#時刻)、[集計関数](design/expressions.ja.md#集計関数)）。
+* 列バッチによるフィルタ・`GROUP BY` 集計実行器、`TIME INDEX` 走査の早期打ち切り（`ORDER BY <time_index> DESC LIMIT N`）と `ORDER BY <time_index>` のページング、および時系列集計関数（`date_trunc`、`time_bucket`、`date_part`、`percentile`）（[ページング](design/api.ja.md#ページング)、[時刻](design/expressions.ja.md#時刻)、[集計関数](design/expressions.ja.md#集計関数)）（`date_trunc`・`date_part` のタイムゾーン引数必須化・`STRING` 式対応・`DATE` 対応と、`to_date`・`to_timestamp`・`parse_timestamp`・`add_months` の追加は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で行う）。
 * Append-Only テーブルの `EXPLAIN`（`filter_indexes` 含む）、OCC 競合規則（`INSERT` / `AppendBatch` 非競合・トランザクション内 `SELECT` 時間範囲競合）、1 行 1 MiB ほかの上限（[`EXPLAIN`](design/sql.ja.md#explain)、[競合の条件](design/transactions.ja.md#競合の条件)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
 * `system.tables` の Append-Only テーブルの列（[`system.tables`](design/system-views.ja.md#systemtables)）。
 * Columnar Store の監視指標（`osmia_columnar_*`）と、KV Store のキーの種類 `columnar_part`・`columnar_tombstone`・`columnar_seq`（[監視指標](design/operations.ja.md#監視指標)、[キーの種類](design/architecture.ja.md#キーの種類)）。
@@ -911,7 +911,7 @@ SQL の全体と、テーブルの機能を作る。この段階は、規則の�
 
 **作るもの**
 
-* 変更できるものと、できないもの（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[主キーと `TENANT KEY`](design/schema-changes.ja.md#主キーと-tenant-key)）。通常テーブルと Append-Only テーブルの両方の、すぐ終わる操作を対象とする（Append-Only テーブルの `SET TTL` / `DROP TTL` を含む）。
+* 変更できるものと、できないもの（[変更できるもの](design/schema-changes.ja.md#変更できるもの)、[主キーと `TENANT KEY`](design/schema-changes.ja.md#主キーと-tenant-key)）。通常テーブルと Append-Only テーブルの両方の、すぐ終わる操作を対象とする（Append-Only テーブルの `SET TTL` / `DROP TTL` を含む。`TIMESTAMP` のタイムゾーン変更に関する `ALTER COLUMN` 規則の廃止は [Milestone 23](#milestone-23名前付きパラメータと動的-sql) で行う）。
 * 参照されている列の規則（[参照されている列](design/schema-changes.ja.md#参照されている列)）。
 * 実行中のトランザクションへの影響（[実行中のトランザクションへの影響](design/schema-changes.ja.md#実行中のトランザクションへの影響)）。
 
@@ -1164,6 +1164,7 @@ Raft の Journal を作る前に、Journal の約束を、複数のノードで�
 
 **作るもの**
 
+* `TIMESTAMP` 型の純粋化とタイムゾーン・暦関数の明示化：`TIMESTAMP('<tz>')` 型引数（`SQL_SYNTAX`）、式の暗黙タイムゾーン伝播、5 桁年 `10000` と秒未満オフセット切り捨て、`CAST(TIMESTAMP AS DATE)` / `CAST(DATE AS TIMESTAMP)`（`TYPE_MISMATCH`）、および `ALTER COLUMN ... SET DATA TYPE` によるタイムゾーン変更・`DEPENDENTS_EXIST` 検査・OCC 列タイムゾーン追跡を廃止し、`TIMESTAMP` を単一のタイムゾーン非依存の瞬間型（文字列・JSON 出力は常に UTC の `Z`、文字列・リテラル入力はオフセット必須）に統一する。あわせて IANA タイムゾーン名を任意の `STRING` 式（`$<名前>` を含む）で受け取る `to_date(ts, tz)`・`to_timestamp(d, tz)`・`parse_timestamp(s, tz)`（常時 `tz` 検証と曖昧さのない表記揺れ吸収）、`TIMESTAMP` に対する `tz` 必須 3 引数と `DATE` に対する `tz` なし 2 引数へ直交化した `date_trunc`・`date_part`、および月末丸め付きの `add_months(d, months)` を実装し、`defs/sqltypes.txtpb`・`defs/operators.txtpb`（`RESULT_RULE_TIMESTAMP_OF_FIRST` の退役を含む）・`defs/functions.txtpb` を更新する（[`TIMESTAMP`](design/types.ja.md#timestamp)、[明示的な型変換（`CAST`）](design/types.ja.md#明示的な型変換cast)、[文字列との変換](design/types.ja.md#文字列との変換)、[時刻](design/expressions.ja.md#時刻)、[変更できるもの](design/schema-changes.ja.md#変更できるもの)）。
 * 名前付きパラメータ `$<名前>`・3 値状態、単一順序 `TxStep`（`CommitTx.steps` を含む）、および `ExecuteCatalogTx` の分離：位置指定 `?` と `repeated Value params` を廃止して `QueryRequest`・`SqlStep`・`ControlRequest` の `params` を `map<string, Value>` に統一する。データプレーンは `ExecuteTxRequest.steps`・`TransactionRequest.execute`・`CommitTx.steps` を単一順序の `TxStep`（`sql`・`append`・`emit`・`settle` の `oneof` と任意の `Assertion assert`）および `TxStepResult` へ統一して一括エラー位置メタデータを `stepIndex`（＋`AppendBatch` 行エラーの `rowIndex`）へ一本化し、DDL（および後の認証・権限・全テナント横断 DML ジョブ登録）は Meta Shard 専用の `ExecuteCatalogTx`（`osmia sql` の `BEGIN CATALOG` を含む）へ分離して `ExecuteTx` 上の暗黙の SQL パース宛先推測をなくす。キー不在を未指定（Omitted）、`NullValue` を明示 `NULL`、型付き `Value` を値として扱い、種類未設定の空 `Value{}`・文に現れない余分なキー・必須パラメータのキー不在を `INVALID_REQUEST`、パラメータ名の規則違反（63 バイト超過・大文字等）を `INVALID_VALUE` で断る。同一文内の同名パラメータの静的型単一化、`idempotency_key` のリクエスト比較と `page_token` のクエリ指紋における UTF-8 バイト順正規化（未指定を表す専用タグを含む）、および `osmia dlq`・`osmia sql` の追従（[設計方針](design/api.ja.md#設計方針)、[gRPC サービス定義](design/api.ja.md#grpc-サービス定義)、[DDL とトランザクション](design/schema-changes.ja.md#ddl-とトランザクション)、[実行規則](design/sql.ja.md#実行規則)、[`assert`](design/sql.ja.md#assert)、[パラメータと型推論](design/expressions.ja.md#パラメータと型推論)、[ページング](design/api.ja.md#ページング)、[一括トランザクションの結果](design/transactions.ja.md#一括トランザクションの結果)、[対話型トランザクションの結果](design/transactions.ja.md#対話型トランザクションの結果)、[冪等キー](design/transactions.ja.md#冪等キーidempotency_key)、[名前の規則](design/limits.ja.md#名前の規則)）。
 * エンジンネイティブの `OPTIONAL` 条件・代入と索引絞り込みの拡張：`WHERE` と `HAVING` の最上位 `AND` 直下に限る `OPTIONAL (<条件>)`（`OR`・`NOT`・括弧内・他の式位置は `SQL_SYNTAX`）と、`UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` の `SET OPTIONAL <列> = <式>`。制御パラメータ集合 $P_i^{\text{opt}} = P_i \setminus P_{\text{req}}$ の空集合拒否（バインド時 `INVALID_REQUEST`）と実行時 All-or-Nothing 検査、省略時の索引走査・式／サブクエリ評価・OCC 読取範囲記録の完全スキップ、全 `SET` 項目省略時の `UPDATE` 実行規則（`WHERE` 走査と OCC 読取範囲記録を行い一致件数と `RETURNING` を書き込み 0 バイトで返す）、ならびに通常テーブルの単一列ビットマップ索引／`BitmapPK`（リンク横断を含む）における `<列> IS NOT DISTINCT FROM <式>`（非 `NULL` 時は等価、`NULL` 時は `IS NULL` ビットマップ）および `has(<配列式>, <列>)`（`IN` ビットマップ、空配列は 0 件）による範囲絞り込み（[オプショナルな条件と代入（`OPTIONAL`）](design/sql.ja.md#オプショナルな条件と代入optional)、[索引の選び方](design/sql.ja.md#索引の選び方)、[宣言と制約の規則](design/tables.ja.md#宣言と制約の規則)、[競合の条件](design/transactions.ja.md#競合の条件)）。
 * 閉じたラベル分岐 `ORDER BY SWITCH` と `EXPLAIN` 出力の 1 対 1 統一：`ORDER BY SWITCH $<パラメータ> [DEFAULT '<ラベル>'] WHEN '<ラベル>' THEN <並べ替え項目>, ... END`（`1..64` 分岐、名前の規則に従う一意ラベル、`ELSE` 禁止、未知ラベル・`NULL` は `INVALID_VALUE`、分岐ごとの末尾向き `ASC` / `DESC` に合わせた独立な一意キー自動補完と前後カーソルページング）、`EXPLAIN` 出力への `optional`（`BOOL`）・`sort_branch`（`Nullable(STRING)`）・`key_ordered`（`Nullable(BOOL)`、`page_size > 0` 指定時の最上位走査行および `ORDER BY SWITCH` の各分岐）列の追加、ならびに `scheduled_events()` と `dead_letters()`（`REDRIVE FROM dead_letters()` と `DELETE FROM dead_letters()` を含む）の読み取りに対する `TX_CONFLICT` と一致する `EXPLAIN` 行出力（[動的な並べ替え（`ORDER BY SWITCH`）](design/sql.ja.md#動的な並べ替えorder-by-switch)、[`EXPLAIN`](design/sql.ja.md#explain)、[ページング](design/api.ja.md#ページング)）。
@@ -1182,7 +1183,8 @@ Raft の Journal を作る前に、Journal の約束を、複数のノードで�
 * 旧位置指定 `?` が `SQL_SYNTAX` で拒否され、未指定（キー不在）・明示 `NULL`（`NullValue`）・値の 3 状態、未知キー・必須キー欠落・空 `Value{}` の `INVALID_REQUEST`、同名パラメータの静的型単一化（必須位置と `OPTIONAL` 位置の混在を含む）、`ExecuteTxRequest.steps` と `TransactionRequest.execute` での `sql`・`append`・`emit`・`settle` の任意順混在（`AppendBatch` 直後の `SELECT` 可視性、`settle` の `Cancel` 直後の同名 `emit`、構造化ステップ上の `assert`、および `stepIndex` メタデータを含む）、`idempotency_key` のマップキー順非依存比較、ならびに `page_token` 指紋（未指定と `NULL` の区別を含む）が gRPC と HTTP/JSON の双方で適合テストを通る。
 * `OPTIONAL` の省略時に索引走査・0 除算等の式評価・相関サブクエリ・OCC 読取範囲記録が一切行われず（省略した索引列を別トランザクションが並行更新しても `TX_CONFLICT` にならない）、部分指定と $P_i^{\text{opt}} = \emptyset$ が `INVALID_REQUEST` で拒否され、全 `SET` 省略時の `UPDATE` が対象行の OCC 読取範囲記録・一致件数・`RETURNING` を書き込み 0 バイトで返すことを確かめる。
 * 索引と変形の照合：通常テーブル（`LINK` 横断を含む）で、`<列> IS NOT DISTINCT FROM $p`（`NULL` と非 `NULL`）、`has($arr, <列>)`（空配列と複数要素）、複数の `OPTIONAL` 条件、および `ORDER BY SWITCH`（分岐ごとに `ASC` / `DESC`・キー順走査とヒープ走査が混在する前後カーソルページングを含む）を持つクエリの結果が、索引の有無によらず基準クエリと完全に一致し、`EXPLAIN`（`page_size > 0` を含む）が `optional`・`sort_branch`・`key_ordered` を正確に返す（TX-5）。
-* 既存の適合テストと検証ハーネスの全負荷を名前付きパラメータ `$<名前>` へ移行し、`OPTIONAL` 条件・部分 `UPDATE`・`ORDER BY SWITCH` を交えた並行トランザクション負荷の下で TX-1〜TX-6 およびチェックポイント再生照合がすべて通る。
+* `TIMESTAMP('<tz>')` 構文（`SQL_SYNTAX`）、オフセットなし `TIMESTAMP` リテラル／`CAST(STRING AS TIMESTAMP)`（`INVALID_VALUE`）、および `CAST(TIMESTAMP AS DATE)` / `CAST(DATE AS TIMESTAMP)`（`TYPE_MISMATCH`）が拒否され、`to_date`・`to_timestamp`・`parse_timestamp`（オフセット付き入力に対する不正 `tz` 拒否、夏時間のギャップ・重複拒否、日付のみ入力を含む）・`add_months`・3 引数 `TIMESTAMP` 版および 2 引数 `DATE` 版の `date_trunc` / `date_part`（`$tz` パラメータ指定を含む）が IANA Time Zone Database の夏時間境界と値域端で適合テストと `test/querygen` 同値変形照合を通る。
+* 既存の適合テストと検証ハーネスの全負荷を名前付きパラメータ `$<名前>` および純粋 `TIMESTAMP` へ移行し、`OPTIONAL` 条件・部分 `UPDATE`・`ORDER BY SWITCH` を交えた並行トランザクション負荷の下で TX-1〜TX-6 およびチェックポイント再生照合がすべて通る。
 
 ### Milestone 24：テナント型とパーティション軸の統一
 
@@ -1267,7 +1269,7 @@ Append-Only テーブルの時間軸宣言を `TIME KEY` に統一し、`.cpart`
 
 * `TIME KEY` への統一とパート内転置 Roaring Bitmap 索引・多日階層 `.cpart` 併合：`TIME INDEX` を廃止して `TIME KEY (<列>)` に統一し、`.cpart` の Binary Fuse 等価スキップフィルタをソート済み辞書＋パート内行オフセット（`0 .. total_rows - 1`）の圧縮 Roaring Bitmap 索引（スカラー列の `=`・`IN`・`IS NULL`・範囲比較・`<列> IS NOT DISTINCT FROM <式>`・`has(<配列式>, <列>)`、`Array(T)` 列の `has`・`has_any`・`has_all`、および `AND`・`OR`・`NOT` 結合による遅延実体化）へ置き換え、過去の完了済み日次 `.cpart` の多日階層併合（`[min_day, max_day]` 上限付き）と先頭日 `TTL` 期限切れ時の論理期限下限 `expired_before_ts` 更新＋24 時間以内のトリミング書き直しを実装する（[Append-Only テーブル](design/tables.ja.md#append-only-テーブル)、[索引の選び方](design/sql.ja.md#索引の選び方)、[パーティションとファイル構造](design/columnar-storage.ja.md#パーティションとファイル構造)、[書き込み・スナップショット・併合](design/columnar-storage.ja.md#書き込みスナップショット併合)、[TTL 削除と範囲の削除](design/columnar-storage.ja.md#ttl-削除と範囲の削除)）。
 * 事象日スコープの `DEDUP KEY` と `SUBJECT KEY` / `PURGE SUBJECT`：KV Store を汚さない `.cpart` 事象日 Dedup 索引＋Active MemPart 照合による `DEDUP KEY (<列>, ...)`（`INSERT ... ON CONFLICT DO NOTHING`・`AppendBatch.on_conflict`・24 バイト OCC 重複排除点と `keyType = 'DEDUP_KEY'`）、ならびに `.cpart` 内 `_lsn` 列・被験者 Binary Fuse Filter・`<epoch_hour>` プレフィックス付き `columnar_subject_tombstone`・6 時間窓 Coalesced Batch Rewrite・エポック単位の KV `DeleteRange` 一括消去・未回収上限 `SERVER_BUSY`（`limit = 'pending_subject_tombstones'`）による `SUBJECT KEY (<列>)` と `PURGE SUBJECT <式> FROM <テーブル>`（[宣言と制約の規則](design/tables.ja.md#宣言と制約の規則)、[操作の規則](design/tables.ja.md#操作の規則)、[設計方針](design/api.ja.md#設計方針)、[競合の条件](design/transactions.ja.md#競合の条件)、[大きさと時間の上限](design/limits.ja.md#大きさと時間の上限)）。
-* 条件付き集計・時系列バケット補完・決定論的スケッチ集計：全集計関数の `AGG(...) FILTER (WHERE <条件>)`（短絡評価を含む）、`GROUP BY <時刻バケット> FILL FROM <開始> TO <終了> STEP <間隔> [TIME ZONE <tz>]`（100,000 バケット上限と単調 `TIME KEY` バケットの `O(1)` メモリストリーミング実行）、`xxHash64(seed = 0)` Sparse-to-Dense HyperLogLog（$p = 14$）による `approx_count_distinct(x)`、および IEEE 754 静的指数・上位仮数バケット＋厳密 `min`/`max` による `approx_percentile(x, p)`（`CROSS TENANT` シャード横断部分スケッチ結合を含む）（[評価の順](design/expressions.ja.md#評価の順)、[集計関数](design/expressions.ja.md#集計関数)、[時系列バケットの補完（`GROUP BY ... FILL`）](design/sql.ja.md#時系列バケットの補完group-by--fill)）。
+* 条件付き集計・時系列バケット補完・決定論的スケッチ集計：全集計関数の `AGG(...) FILTER (WHERE <条件>)`（短絡評価を含む）、`GROUP BY <時刻バケット> FILL FROM <開始> TO <終了> STEP <間隔> [TIME ZONE <tz式>]`（`date_trunc` バケットでの `TIME ZONE` 必須化と `$<名前>` を含む `STRING` 式対応、`time_bucket` バケットでの `TIME ZONE` 禁止、100,000 バケット上限、および単調 `TIME KEY` バケットの `O(1)` メモリストリーミング実行）、`xxHash64(seed = 0)` Sparse-to-Dense HyperLogLog（$p = 14$）による `approx_count_distinct(x)`、および IEEE 754 静的指数・上位仮数バケット＋厳密 `min`/`max` による `approx_percentile(x, p)`（`CROSS TENANT` シャード横断部分スケッチ結合を含む）（[評価の順](design/expressions.ja.md#評価の順)、[集計関数](design/expressions.ja.md#集計関数)、[時系列バケットの補完（`GROUP BY ... FILL`）](design/sql.ja.md#時系列バケットの補完group-by--fill)）。
 * 定義ファイルと Protobuf の更新：`defs/statements.txtpb`（`PURGE SUBJECT` の追加）、`defs/functions.txtpb`（`approx_count_distinct`・`approx_percentile` の追加）、`defs/systemviews.txtpb`（`system.tables` の `time_key_column`・`dedup_key_columns`・`subject_key_column`・`ttl_expr` と `EXPLAIN.key_type = 'TIME_KEY'`）、`defs/keys.txtpb`（`columnar_subject_tombstone` の追加）、`defs/metrics.txtpb`、`proto/osmia/v1/database_service.proto`（`AppendBatch.on_conflict`）、`proto/internal/v1/`。
 
 **後に回すもの**
@@ -1787,7 +1789,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 
 **作るもの**
 
-* `osmia sql` の対話モードの編集・構文ハイライト・入力補完・履歴・`SIGINT` による中断・プロンプト・`NO_COLOR`・`--no-history`・見やすい `--format table` 表示（[`osmia sql`](design/cli.ja.md#osmia-sql)）。
+* `osmia sql` の対話モードの編集・構文ハイライト・入力補完・履歴・`SIGINT` による中断・プロンプト・`NO_COLOR`・`--no-history`・`--tz`（`OSMIA_TZ` および対話中の切り替え）による `--format table` 専用の表示タイムゾーン・見やすい `--format table` 表示（[`osmia sql`](design/cli.ja.md#osmia-sql)）。
 
 **完了の条件**
 
@@ -1795,7 +1797,7 @@ Meta Shard と各データシャード（Global Shard および各 Tenant Shard�
 * システムビューを読む権限がないトークンまたは一時的なサーバー障害の下でも、補完の取得がエラーにならず静的な候補で続行すること、および補完の読み取りが対話中のトランザクションに干渉しないことを確かめる。
 * 入力中の `SIGINT` で入力行が取り消されてセッションが続くこと、トランザクション外の実行中の `SIGINT` でクエリが中断されてセッションが続くこと、対話型トランザクション内の実行中の `SIGINT` で実行が中断されてトランザクションがロールバックされ、ロールバックした旨が標準エラー出力へ書かれることを確かめる。
 * 履歴ファイルが既定の場所へ権限 `0600` で保存・再読み込みされること、書き込みできない環境では起動を止めずにセッション内だけで履歴を保持すること、および `--no-history` で履歴ファイルの読み書きを一切行わないこと（非対話モードでの `--no-history` は終了コード `3` のエラー）を確かめる。
-* プロンプトにトランザクション状態と指定中のテナント（型と ID）が表示されること、`NO_COLOR` 設定時に ANSI カラーが出ないこと、および非対話モード（`-c`、`-f`、パイプ入力）ではプロンプト・ANSI カラー・構文ハイライト・補完用クエリ・履歴ファイルの読み書きが一切起きないことを確かめる。
+* プロンプトにトランザクション状態と指定中のテナント（型と ID）が表示されること、`NO_COLOR` 設定時に ANSI カラーが出ないこと、`--tz`（`OSMIA_TZ` および対話中の切り替え）が `--format table` の `TIMESTAMP` 表示だけに効き `--format json`（常に UTC の `Z`）やサーバー側の SQL 評価を変えないこと（未知のタイムゾーン名は終了コード `3`）、および非対話モード（`-c`、`-f`、パイプ入力）ではプロンプト・ANSI カラー・構文ハイライト・補完用クエリ・履歴ファイルの読み書きが一切起きないことを確かめる。
 
 ## 段階 10：全体の検証
 

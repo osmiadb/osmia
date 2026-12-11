@@ -189,7 +189,7 @@ Stream、Queue、Consumer、Schedule の設定項目と、時間を指定する�
 | `NAK` と `DEFER` の `DELAY` | 0 以上、24 時間以下 | 0 は、すぐに再配信することを表す。上限は、`retry_delay_max` と同じ理由による |
 | `VISIBLE AT`、`VISIBLE AFTER` | 制限なし | 過去の時刻と 0 以下の期間は、コミットと同時に見える。未来の時刻は、`TIMESTAMP` で表せればよい（範囲を超える `VISIBLE AFTER` は `VALUE_OUT_OF_RANGE`） |
 | `cron` | 5 つの欄の cron 式 | 書ける式は、[cron 式](schedules.ja.md#cron-式)にある。最も短い間隔は、1 分である |
-| `time_zone` | IANA Time Zone Database の名前 | `TIMESTAMP` のタイムゾーン引数と同じである |
+| `time_zone` | IANA Time Zone Database の名前 | バイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）に含まれる名前を受け付ける |
 | Append-Only テーブルの `TTL` 期間 | `1 day` 以上、または `NULL` | UTC 日単位の時間パーティションでファイル一括削除するため、パーティション粒度に合わせて最小 `1 day` とし、上限は設けない |
 
 * `retry_delay_min` と `retry_delay_max` の大小は、`CREATE` または `ALTER` を適用した後の値で確かめる。

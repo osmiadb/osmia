@@ -196,12 +196,40 @@ WHERE t.assignee_id IS NOT NULL;
 
 ### 時刻
 
+```sql
+-- 運用調査：現地タイムゾーンの日時・時間帯で絞り込む（列を裸のまま保つため索引と TIME KEY が効く）
+SELECT id, created_at
+FROM orders
+WHERE created_at >= parse_timestamp('2026-12-11 12:00', 'Asia/Tokyo')
+  AND created_at <  parse_timestamp('2026-12-11 13:00', 'Asia/Tokyo');
+
+-- アプリケーション：DATE パラメータとタイムゾーンパラメータから 1 日の半開区間を作る
+SELECT id, created_at
+FROM orders
+WHERE created_at >= to_timestamp($target_date, $tz)
+  AND created_at <  to_timestamp($target_date + INTERVAL '1 day', $tz);
+```
+
 * トランザクション開始時刻の決まり方、リーダー時計の単調性、テスト時の仮想時計の振る舞いは、[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)にある。
 * DML のジョブの中の `NOW()` は、[処理のしかた](jobs.ja.md#処理のしかた)にある。
 * 評価した瞬間の時刻を返す関数と、コミットした時刻を行に書き込む機能は持たない。変更をコミット順に追いかける場合は Stream を使う。
-* `date_trunc` と `date_part` の `unit` と `tz` には文字列リテラルだけを書ける。それ以外の式を書いた場合はエラー（`TYPE_MISMATCH`）とする。知らない `unit` または不正な `tz` はエラー（`INVALID_VALUE`）とする。
-* `time_bucket` の `width` が 0 以下の場合はエラー（`INVALID_VALUE`）とする。結果が `TIMESTAMP` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
-* `date_trunc` と `date_part` はバイナリに同梱したタイムゾーン規則を使う（[組み込みのデータ](operations.ja.md#組み込みのデータ)）。夏時間の切り替えで `00:00:00` が存在しない日は、その日の最初に存在する瞬間を返す（[`TIMESTAMP`](types.ja.md#timestamp) の `DATE` 変換と同じ規則）。
+* タイムゾーンを引数 `tz` に取る関数（`to_date`、`to_timestamp`、`parse_timestamp`、および `TIMESTAMP` に対する `date_trunc`・`date_part`。実装する Milestone で [`defs/functions.txtpb`](../../defs/functions.txtpb) と [`defs/operators.txtpb`](../../defs/operators.txtpb) に反映する）では、`tz` に任意の `STRING` の式（文字列リテラル、パラメータ `$<名前>`、列参照など）を書ける。`tz` にはバイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）にある IANA Time Zone Database の名前（例：`'Asia/Tokyo'`、`'UTC'`）を指定し、`'+09:00'` のような固定オフセット表記は受け付けない（[`CREATE SCHEDULE`](schedules.ja.md#cron-式) の `time_zone` と指定方法を 1 つに揃える。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。知らない名前はエラー（`INVALID_VALUE`）とする（文字列リテラルの場合は文の検査時に、それ以外の式の場合は評価時に判定する）。
+* **`to_date(ts, tz)`（`TIMESTAMP, STRING` → `DATE`）：** 瞬間 `ts` がタイムゾーン `tz` のグレゴリオ暦で属する日付を返す。現地暦の年が `9999` を超える場合（例：`TIMESTAMP '9999-12-31T23:59:59.999999Z'` を `'Asia/Tokyo'` で変換した場合）はエラー（`VALUE_OUT_OF_RANGE`）とする。
+* **`to_timestamp(d, tz)`（`DATE, STRING` → `TIMESTAMP`）：** タイムゾーン `tz` で暦日 `d` が始まる瞬間（`00:00:00`。夏時間の切り替えで `00:00:00` が存在しない日は、その日の最初に存在する瞬間）を返す。結果が `TIMESTAMP` の値域を超える場合（例：`DATE '0001-01-01'` を `'Asia/Tokyo'` で変換した場合）はエラー（`VALUE_OUT_OF_RANGE`）とする。第 1 引数の型が `DATE` に 1 つに定まるため、`to_timestamp('2026-12-11', 'Asia/Tokyo')` の文字列リテラルは `DATE` リテラルとして扱われ、`$<名前>` も `DATE` に推論される（[定数リテラルの型](types.ja.md#定数リテラルの型)）。
+* **`parse_timestamp(s, tz)`（`STRING, STRING` → `TIMESTAMP`）：** 曖昧さのない表記揺れを許容して日時文字列 `s` を解釈し、瞬間を返す。
+  * `s` と `tz` のいずれも `NULL` でない場合、`s` にオフセットが含まれているかどうかにかかわらず常にまず `tz` が既知の IANA タイムゾーン名であることを検証し、不正ならエラー（`INVALID_VALUE`）とする（オフセット付きの入力だけでテストしたときに `tz` の綴り誤りが隠れないようにするためである）。
+  * `s` は前後の ASCII 空白（`' '`、`\t`、`\r`、`\n`）を除いたうえで、次の構成を受け付ける。
+    * **日付部（必須）：** 4 桁の年を先頭に置く `YYYY-M-D` または `YYYY/M/D`（月と日は `1`〜`2` 桁、同じ文字列内の区切り文字は `-` か `/` の一方に揃える。存在しない暦日は `INVALID_VALUE`）。
+    * **時刻部（省略可）：** 日付部の直後に `T`、`t`、または 1 つ以上の ASCII スペースを挟んで `H:MM`（秒は `00` とする）または `H:MM:SS[.f...]`（時は `1`〜`2` 桁、分と秒は `2` 桁、小数部は `1`〜`9` 桁で 7 桁目以降はマイクロ秒に切り捨てる。秒が `60` のうるう秒は `INVALID_VALUE`）。
+    * **オフセット部（時刻部があるときのみ省略可）：** 時刻部の末尾（0 個以上の ASCII スペースを挟んでよい）に `Z`、`z`、`±hh:mm`、`±hhmm`、または `±hh`（`hh` は `00`〜`23`、`mm` は `00`〜`59`）。
+  * オフセット部がある場合は、そのオフセットが表す瞬間を返す。オフセット部がなく時刻部がある場合は、`tz` における現地時刻として瞬間を求め、夏時間の切り替え等で現地時刻が存在しない場合または 2 回ある場合はエラー（`INVALID_VALUE`）とする。時刻部がない（日付部のみの）場合は、`to_timestamp` と同じ規則で `tz` におけるその日が始まる瞬間を返す（日付部のみにオフセットを付けた文字列は `INVALID_VALUE`）。
+  * 上記以外の表記（2 桁の年、`MM/DD/YYYY` や `DD/MM/YYYY` のように年が先頭にない日付、`PST` や `CST` のような英字タイムゾーン略称など）はエラー（`INVALID_VALUE`）とし、求まった瞬間が `TIMESTAMP` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
+* **`date_trunc` と `date_part`：** 第 1 引数 `unit` には文字列リテラルだけを書ける（それ以外の式は `TYPE_MISMATCH`、知らない `unit` は `INVALID_VALUE`）。`'week'` は ISO 8601 の月曜始まり、`'dow'` は ISO 8601 の曜日（月曜 `1`〜日曜 `7`）とする。
+  * **`TIMESTAMP` に対する形（3 引数、`tz` 必須）：** `date_trunc(unit, ts, tz)`（結果型 `TIMESTAMP`、`unit` は `'year'`・`'quarter'`・`'month'`・`'week'`・`'day'`・`'hour'`・`'minute'`・`'second'`）は `ts` を `tz` の暦における `unit` の開始時刻（`00:00:00` が存在しない日はその日の最初に存在する瞬間）へ切り捨て、結果が `TIMESTAMP` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。`date_part(unit, ts, tz)`（結果型 `INT64`、`unit` は `'year'`・`'quarter'`・`'month'`・`'day'`・`'hour'`・`'minute'`・`'second'`・`'dow'`）は `tz` の暦における要素を返す。`TIMESTAMP` に対して `tz` を省略する 2 引数の形は持たない。
+  * **`DATE` に対する形（2 引数、`tz` なし）：** `date_trunc(unit, d)`（結果型 `DATE`、`unit` は `'year'`・`'quarter'`・`'month'`・`'week'`）は `d` をその `unit` の開始日に切り捨て（値域外は `VALUE_OUT_OF_RANGE`）、`date_part(unit, d)`（結果型 `INT64`、`unit` は `'year'`・`'quarter'`・`'month'`・`'day'`・`'dow'`）は `d` の要素を返す。
+* **`add_months(d, months)`（`DATE, INT64` → `DATE`）：** 暦日 `d` を `months` か月（負数も可）ずらした日付を返す。移動先の月に同じ日が存在しない場合は、その月の末日に丸める（例：`add_months(DATE '2026-01-31', 1)` は `DATE '2026-02-28'`）。結果が `DATE` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
+* **`time_bucket(width, ts [, origin])`：** `width` が 0 以下の場合はエラー（`INVALID_VALUE`）とする。結果が `TIMESTAMP` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
+* **索引と `TIME KEY` の範囲条件：** `WHERE to_date(col, 'Asia/Tokyo') = DATE '2026-12-11'` のように列を関数で包んだ条件を、エンジンが裏で範囲条件へ書き換えて索引や `TIME KEY` に当てることはしない（[索引の選び方](sql.ja.md#索引の選び方)）。上の例のように列を裸のまま左辺に置き、右辺の境界値を `parse_timestamp` または `to_timestamp` で表すことで、走査範囲・[`EXPLAIN`](sql.ja.md#explain)・競合範囲が文面と 1 対 1 に一致する。
 
 ### `JSON`
 
@@ -360,7 +388,7 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
 * 名前付きパラメータ `$<名前>`（[実行規則](sql.ja.md#実行規則)）の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
 * `$<名前>` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
   * 列への書き込み：`INSERT ... VALUES`、最上位の `INSERT ... SELECT`（選択リストの `$<名前>` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`（`SET OPTIONAL` を含む）、`ON CONFLICT DO UPDATE`、および列の `TTL ... SET` の対象列の型。
-  * 句が型を固定する位置：`LIMIT`（`INT64`）、`ORDER BY SWITCH $<名前>`（`STRING`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`OPTIONAL (<条件>)`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> ...`（`GROUP BY` キーと同じ `TIMESTAMP` またはその名目型）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象テーブルの `SUBJECT KEY` 列の型）、`PURGE TENANT <型名> <式>`・`FENCE TENANT <型名> <式>`・`UNFENCE TENANT <型名> <式>`・`ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`（いずれも文中の `<型名>` のテナント型）、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` のその他の引数。
+  * 句が型を固定する位置：`LIMIT`（`INT64`）、`ORDER BY SWITCH $<名前>`（`STRING`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`OPTIONAL (<条件>)`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> STEP ... [TIME ZONE <tz>]`（`<開始>` と `<終了>` は `GROUP BY` キーと同じ `TIMESTAMP` またはその名目型、`<tz>` は `STRING`）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象テーブルの `SUBJECT KEY` 列の型）、`PURGE TENANT <型名> <式>`・`FENCE TENANT <型名> <式>`・`UNFENCE TENANT <型名> <式>`・`ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`（いずれも文中の `<型名>` のテナント型）、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` のその他の引数。
   * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `$<名前>` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - $x` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[$i]`（`INT64`）、`map[$k]`・`map_contains_key(map, $k)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`（`has($arr, col)` の逆向き推論を含む）、および引数型が 1 つに決まる組み込み関数。
   * 複数の枝や要素の型を揃える構文：`CASE`、`COALESCE`、`NULLIF`、`ARRAY[...]`、`MAP[...]`、`UNION [ALL]` で対応する他の枝・要素・列の型。
   * 明示的な型指定：`CAST($<名前> AS <型>)`、および下記の `FROM unnest($<名前>) AS u(col1 T1, ...)`。

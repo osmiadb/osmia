@@ -65,7 +65,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 | 機能 | 扱い |
 | --- | --- |
 | 厳格な型定義、名目型とテナント型（`CREATE [TENANT] TYPE`）、主キー、単一列ビットマップ索引（読み取り時の集合演算結合）、ユニーク制約、`CHECK` 制約、生成列（`STORED`）、`Array(T)` の列への multi-valued index、自動採番、`SHARED` 共有テーブル | 採用（[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[テナント](tenants.ja.md#テナントなしのデータ)） |
-| Append-Only テーブル（`CREATE APPEND ONLY TABLE`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`TTL`）、時系列集計・ギャップ補完（`GROUP BY ... FILL`、`date_trunc`、`time_bucket`、`date_part`、`percentile`）、条件付き集計（`FILTER (WHERE ...)`）、および決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`） | 採用（[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[時系列バケットの補完（`GROUP BY ... FILL`）](#時系列バケットの補完group-by--fill)、[式と関数](expressions.ja.md)） |
+| Append-Only テーブル（`CREATE APPEND ONLY TABLE`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`TTL`）、時系列・暦関数とギャップ補完（`GROUP BY ... FILL`、`to_date`、`to_timestamp`、`parse_timestamp`、`add_months`、`date_trunc`、`time_bucket`、`date_part`、`percentile`）、条件付き集計（`FILTER (WHERE ...)`）、および決定論的スケッチ集計（`approx_count_distinct`、`approx_percentile`） | 採用（[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[時系列バケットの補完（`GROUP BY ... FILL`）](#時系列バケットの補完group-by--fill)、[式と関数](expressions.ja.md)） |
 | 演算子、条件式、組み込み関数（`non_null` を含む）、集計関数、ID 生成関数、`last_insert_value()`、名前付きパラメータ（`$<名前>`）と静的パラメータ型推論 | 採用（[式と関数](expressions.ja.md)） |
 | `SELECT` の基本（`WHERE`、`ORDER BY`、`LIMIT`、`DISTINCT`、`GROUP BY` / `HAVING`）、宣言的な動的句（`OPTIONAL`、`ORDER BY SWITCH`）、および `FROM unnest(...)` | 採用（[オプショナルな条件と代入（`OPTIONAL`）](#オプショナルな条件と代入optional)、[動的な並べ替え（`ORDER BY SWITCH`）](#動的な並べ替えorder-by-switch)、[配列を行に展開する](expressions.ja.md#配列を行に展開する)） |
 | `OFFSET` | 持たない。結果の分割読み取りは、リクエストのページングで行う（[行の順序](#行の順序)、[ページング](api.ja.md#ページング)） |
@@ -141,21 +141,23 @@ RETURNING id, updated_at;
 ### 時系列バケットの補完（`GROUP BY ... FILL`）
 
 ```sql
-SELECT date_trunc('day', occurred_at, 'Asia/Tokyo') AS day,
+SELECT date_trunc('day', occurred_at, $tz) AS day,
        count(*) AS events,
        count(*) FILTER (WHERE status = 'ERROR') AS errors,
        coalesce(sum(amount), 0) AS revenue
 FROM order_facts
 WHERE occurred_at >= $start_at AND occurred_at < $end_at
 GROUP BY day
-FILL FROM $start_at TO $end_at STEP '1 day' TIME ZONE 'Asia/Tokyo'
+FILL FROM $start_at TO $end_at STEP '1 day' TIME ZONE $tz
 ORDER BY day ASC;
 ```
 
-* `GROUP BY` のキーが `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）の式 1 つだけである `SELECT` では、`GROUP BY <キー>` の直後に `FILL FROM <開始式> TO <終了式> STEP <文字列リテラル> [TIME ZONE <文字列リテラル>]` を書ける（`GROUP BY` が 2 列以上の場合や `TIMESTAMP` 以外の型の場合は `INVALID_REQUEST`）。
+* `GROUP BY` のキーが `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）の式 1 つだけである `SELECT` では、`GROUP BY <キー>` の直後に `FILL FROM <開始式> TO <終了式> STEP <文字列リテラル> [TIME ZONE <tz式>]` を書ける（`GROUP BY` が 2 列以上の場合や `TIMESTAMP` 以外の型の場合は `INVALID_REQUEST`）。
 * `<開始式>` と `<終了式>` はテーブルの列を参照しない `TIMESTAMP`（または `<キー>` と同じ名目型）の式とする（評価結果が `NULL`、または `<終了式> < <開始式>` の場合は `INVALID_VALUE`）。
-* `STEP` には `'<正の整数> {year|quarter|month|week|day|hour|minute|second}[s]'` の形の文字列リテラルを書き、省略可能な `TIME ZONE` には IANA Time Zone Database のタイムゾーン名の文字列リテラル（省略時は `'UTC'`）を書く（リテラル以外は `TYPE_MISMATCH`、書式不正または未知のタイムゾーンは `INVALID_VALUE`）。`GROUP BY` の `<キー>` の式自体が、同じ間隔およびタイムゾーンの `date_trunc` または `time_bucket` でなければならない（不一致は `INVALID_REQUEST`）。
-* サーバーは `<開始式>` を指定された `STEP` と `TIME ZONE` のバケット開始時刻へ切り下げた位置から `<終了式>` 未満（半開区間 `[aligned_start, end)`）までの連続バケットを生成する（生成バケット数が上限を超える場合は `SIZE_LIMIT_EXCEEDED`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。入力行が 0 行のバケットでは、各集計関数を空入力値（`count`・`approx_count_distinct` は `0`、その他は `NULL`）として選択リストの式と `HAVING` を評価する。
+* `GROUP BY` の `<キー>` の式自体が、`date_trunc` または `time_bucket`（`<キー>` が名目型の場合はその `CAST`）でなければならない（それ以外は `INVALID_REQUEST`）。`STEP` には文字列リテラルを書く（リテラル以外は `TYPE_MISMATCH`）。
+  * `<キー>` が `date_trunc` の場合：`STEP` には `date_trunc` の `unit` と一致する `'1 {year|quarter|month|week|day|hour|minute|second}'`（複数形の `s` も可）の文字列リテラルを書き（書式不正は `INVALID_VALUE`、単位の不一致は `INVALID_REQUEST`）、`TIME ZONE <tz式>` を必須とする（省略は `INVALID_REQUEST`）。`<tz式>` はテーブルの列を参照しない `STRING` の式（文字列リテラルや `$<名前>` など）で、`date_trunc` の第 3 引数と同じ式でなければならず（不一致は `INVALID_REQUEST`）、評価結果が `NULL` または未知の IANA タイムゾーン名の場合は `INVALID_VALUE` とする（[時刻](expressions.ja.md#時刻)）。
+  * `<キー>` が `time_bucket` の場合：`STEP` には `time_bucket` の `width` と同じ正の期間を表す文字列リテラル（[`INTERVAL`](types.ja.md#interval) リテラルと同じ書式。書式不正または 0 以下は `INVALID_VALUE`、`width` との不一致は `INVALID_REQUEST`）を書き、`TIME ZONE` は指定できない（指定した場合は `INVALID_REQUEST`）。
+* サーバーは `<開始式>` を `<キー>` と同じ規則（`date_trunc` では `STEP` と `TIME ZONE`、`time_bucket` では `STEP` と `origin`）でバケット開始時刻へ切り下げた位置から `<終了式>` 未満（半開区間 `[aligned_start, end)`）までの連続バケットを生成する（生成バケット数が上限を超える場合は `SIZE_LIMIT_EXCEEDED`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。入力行が 0 行のバケットでは、各集計関数を空入力値（`count`・`approx_count_distinct` は `0`、その他は `NULL`）として選択リストの式と `HAVING` を評価する。
 * **単調時間バケットのストリーミング実行：** 単一テナント（または非テナント）の Append-Only テーブルを読むクエリで、`GROUP BY` が `TIME KEY` の列に対する `date_trunc` または `time_bucket` 1 列である場合、エンジンは `TIME KEY` の昇順に走査してバケット境界をまたぐたびに確定したバケットを順次送出する。この場合、同時に作業メモリに保持するグループ状態は進行中の 1 バケット分のみとなる（他の `GROUP BY` と同じくリクエストの `page_size` ページングの対象外とし、`Query` のストリームで返す）。
 
 ### 行の順序

@@ -566,10 +566,6 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			if err != nil {
 				t.Fatalf("open the node: %v", err)
 			}
-			ck := make(chan struct{}, 8)
-			s.checkpointMu.Lock()
-			s.onCheckpoint = func() { ck <- struct{}{} }
-			s.checkpointMu.Unlock()
 			if got := s.pending(); got != 0 {
 				t.Fatalf("initial pending() = %d, want 0", got)
 			}
@@ -578,10 +574,11 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			if after3 <= 0 {
 				t.Fatalf("pending() after 3 entries = %d, want > 0", after3)
 			}
-			// Entry 4 triggers the checkpoint asynchronously to Views().Wait(4);
-			// wait for checkpointBody to finish before reading saved and pending().
+			// The apply of entry 4 makes the checkpoint after Views().Wait(4)
+			// returns. The run of the Journal is caught up once that apply
+			// returned, so the executor is quiet after the checkpoint.
 			applyEach(t, s, entries[3:4])
-			<-ck
+			s.o.Executor.RunUntilQuiet()
 			s.global.applyMu.Lock()
 			saved := s.global.saved
 			s.global.applyMu.Unlock()

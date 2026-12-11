@@ -2,7 +2,7 @@
 
 ## DDL の設定項目の書き方
 
-DDL の設定項目は、名前と値の組で書く。値の型は項目ごとに決まっている。この書き方は、Stream、Queue、Consumer、Schedule、トークン発行元に共通である。
+DDL の設定項目は、名前と値の組で書く。値の型は項目ごとに決まっている。この書き方は、Stream、Queue、Consumer、Schedule、トークン、トークン発行元に共通である。
 
 ```sql
 CREATE STREAM <stream> [(<列・制約・リンク>, ...) [TENANT KEY (<列>)]] [WITH (<項目> = <値>, ...)];

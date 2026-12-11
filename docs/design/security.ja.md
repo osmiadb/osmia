@@ -12,29 +12,45 @@
 
 ## 認証の方式
 
-### DB が発行するトークン
+### 静的トークン
 
 ```sql
-CREATE TOKEN [IF NOT EXISTS] <トークン> FOR ROLE <ロール> [EXPIRES AT <式>];
+CREATE TOKEN [IF NOT EXISTS] <トークン> (<項目> = <値>, ...);
+ALTER TOKEN <トークン> SET (<項目> = <値>, ...);
 DROP TOKEN [IF EXISTS] <トークン>;
 ```
 
 ```sql
-CREATE TOKEN app_key FOR ROLE app_server;
-CREATE TOKEN ci_key  FOR ROLE app_server EXPIRES AT '2027-03-31T00:00:00+09:00';
+CREATE TOKEN app_key (
+  role   = 'app_server',
+  sha256 = '4f9a2b8c1d0e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a'
+);
+
+CREATE TOKEN ci_key (
+  role       = 'app_server',
+  sha256     = '8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d',
+  expires_at = '2027-03-31T00:00:00+09:00'
+);
+
+ALTER TOKEN ci_key SET (expires_at = '2027-06-30T00:00:00+09:00');
 DROP TOKEN app_key;
 ```
 
-* `EXPIRES AT` には、有効期限を `TIMESTAMP` の式で書く。
-* 認証トークンの送信形式は[API](api.ja.md#設計方針)にある。
-* `CREATE TOKEN` は、トークンの値を、`token` の列を持つ 1 行で返す（[文の結果](sql.ja.md#文の結果)）。値を返すのは、このときだけである。DB にはハッシュだけを保存する。
-* `IF NOT EXISTS` を付けて、同じ名前のトークンがすでにあった場合は、行を返さない。
-* トークンは、`CREATE TOKEN` を含むトランザクションがコミットした後に使える。アボートした場合は、返した値のトークンは作られない。
-* 冪等キーのために記録する応答には、トークンの値を含めない。記録済みのキーで送り直した場合は、`CREATE TOKEN` の結果は、行を持たない。値を受け取れなかった場合は、`DROP TOKEN` で消して、作り直す。
-* トークンはロールに直接結び付ける。ユーザーという別のオブジェクトは設けない。
-* `DROP TOKEN` で、すぐに無効にできる。そのトークンで張られている接続は、すぐに切る。
-* トークンの一覧は、`system.tokens` で見られる（[`system.tokens`](system-views.ja.md#systemtokens)）。トークンの値は二度と表示しない。
-* トークンを入れ替える専用の機能は持たない。新しいトークンを作り、アプリを切り替えてから、古いトークンを `DROP` する。最後に使われた日時を見れば、古いトークンを消してよいかを判断できる。
+| 項目 | 既定値 | `ALTER` | 内容 |
+| --- | --- | --- | --- |
+| `role` | 必須 | 可 | 結び付けるロールの名前（[名前の規則](limits.ja.md#名前の規則)に違反する場合は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
+| `sha256` | 必須 | 可 | トークンの平文値の ASCII バイト列の SHA-256 ダイジェスト（小文字の 16 進数 64 桁。形式違反は `INVALID_VALUE`、他のトークンがすでに使っている値は `INVALID_REQUEST`） |
+| `expires_at` | `NULL` | 可 | 有効期限の時刻（`TIMESTAMP` のリテラルと同じ書式。`NULL` は無期限） |
+
+* **正規トークン形式とクライアント生成・検証子登録：**
+  * 静的トークンの平文値は、接頭辞 `osmia_tok_` に 32 バイト（256 ビット）の暗号論的乱数のパディングなし RFC 4648 base64url 符号化（`[A-Za-z0-9_-]{43}`、末尾文字の未使用下位 2 ビットが `0` である正規形のみ）を続けた固定 53 バイトの ASCII 文字列とする。RFC 6750 の `b64token`（[API](api.ja.md#設計方針)）を満たし、かつ `.` を含まないため 3 パート JWT と字句だけで一意に見分けられる。
+  * DB はトランザクションの中でトークンの平文値を生成せず、受け取らず、応答の行としても返さない（`CREATE TOKEN`・`ALTER TOKEN`・`DROP TOKEN` はいずれも 0 行を返し、[冪等キー](transactions.ja.md#冪等キーidempotency_key)による再送でも同じ応答を返す。実装する Milestone で [`defs/statements.txtpb`](../../defs/statements.txtpb) に反映する）。呼び出し側が [`osmia auth keygen`](cli.ja.md#osmia-auth)、[公式 SDK](sdk.ja.md#接続認証機能レベル)、または外部のシークレット管理基盤で平文値を生成・保持し、DB にはその SHA-256 検証子（`sha256`）だけを登録する。
+* **一意性とライフサイクル：**
+  * トークンはロールに直接結び付ける。ユーザーという別のオブジェクトは設けない。
+  * 1 つのリクエストの `Authorization: Bearer <token>` からトークンを一意に特定するため、異なるトークンに同じ `sha256` を登録・変更する操作はエラー（`INVALID_REQUEST`）とする（同じ `ExecuteCatalogTx` 内で旧トークンを先に `DROP TOKEN` してから新トークンに同じ `sha256` を登録する改名は実行できる）。
+  * トークンは `CREATE TOKEN` を含む `ExecuteCatalogTx` がコミットした後に使える。`ALTER TOKEN`（3 項目のうち 1 項目以上を指定）および `DROP TOKEN` がコミットすると、そのトークン名で張られている既存の接続をすぐに切る。
+  * トークンの一覧（`sha256` と最終使用日時 `last_used_at` を含む）は [`system.tokens`](system-views.ja.md#systemtokens) で見られる。平文値は DB 内に存在せず表示されない。
+  * 無停止でトークンを入れ替えるときは、同じ名前を `ALTER TOKEN` で上書きせず（上書きすると古い値を使う既存の接続がただちに切れる）、新しい名前のトークンを追加してアプリを切り替え、`system.tokens.last_used_at` で古いトークンが使われなくなったことを確かめてから `DROP TOKEN` する。環境ごとの宣言的な管理は [`auth.toml` と `osmia auth`](cli.ja.md#osmia-auth) で行う。
 
 ### 外部の認証基盤が発行する JWT
 
@@ -80,8 +96,8 @@ CREATE TOKEN ISSUER billing_bff_workload (
 * **複数の `TOKEN ISSUER` と一意解決の排他規則（`(issuer, audience)` 曖昧性の排除）：**
   * 同じ外部 IdP（同じ `issuer` URL）を複数のサービスアカウント（`subject` 固定の M2M OIDC）や用途別 `audience` で安全に共有できるよう、`issuer` 単体の一意制約は課さない。
   * 代わりに、任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。
-* **環境別発行元マニフェスト（`issuers.toml`）と宣言的同期：**
-  * `TOKEN ISSUER` は環境ごとに URL や `audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境変数を型付きで参照できる専用マニフェスト `issuers.toml` で宣言して [`osmia auth check` と `osmia auth sync`](cli.ja.md#osmia-auth-check-と-osmia-auth-sync) によって静的なスキーマ整合検査と追加・変更・削除の単一 `ExecuteCatalogTx` 収束を行う。環境ごとに汎用 SQL スクリプトを流す仕組みは設けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+* **環境別認証マニフェスト（`auth.toml`）と宣言的同期：**
+  * 静的トークン（`TOKEN`、初期管理者用の予約名 `admin` を除く）と外部 JWT 発行元（`TOKEN ISSUER`）は環境ごとに検証子や URL・`audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境変数を型付きで参照できる専用マニフェスト `auth.toml` で宣言して [`osmia auth check` と `osmia auth sync`](cli.ja.md#osmia-auth) によって静的なスキーマ整合検査と追加・変更・削除の単一 `ExecuteCatalogTx` 収束を行う。環境ごとに汎用 SQL スクリプトを流す仕組みは設けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **署名・時刻・JWKS 取得：**
   * 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする（設定項目にはしない。共通鍵の `HS256` などと `none` は受け付けない）。JWT ヘッダの `alg` が鍵の種類や JWK の `alg` と合わない場合、または RSA 鍵が 2048 ビット未満の場合は受け付けない。
   * `iss`、`aud`、`sub`、`exp` はすべて必須とする（`nbf` は任意）。時刻はリーダーの時刻と比べ、`exp` には許容幅を設けず（`exp` の時刻以降は拒否）、`nbf` には固定で 60 秒の許容幅を設ける（`nbf` の 60 秒前から受け付ける）。
@@ -99,7 +115,7 @@ CREATE TOKEN ISSUER billing_bff_workload (
 
 ### 認証情報の見分け方
 
-* DB が発行したトークンでは、同じトークンを、同じ認証情報とする。
+* 静的トークンでは、同じトークンを、同じ認証情報とする。
 * JWT では、一致した **`TOKEN ISSUER` の名前（`token_issuer_name`）と `sub` の組**が同じ JWT を、同じ認証情報とする。JWT の文字列値が更新されても同じ認証情報であり、同じ IdP `iss` でも別の `TOKEN ISSUER` に一致した接続は別の認証情報として扱う。
 * 認証なしで動かしている場合は、すべての接続を、1 つの同じ認証情報とする。
 * システムビューと監査イベントでは、認証情報を、`token_name`、`token_issuer_name`、`subject` で表す（[`system.queries`](system-views.ja.md#systemqueries-と-kill-query)）。
@@ -109,9 +125,9 @@ CREATE TOKEN ISSUER billing_bff_workload (
 * 認証の失敗は、原因ごとに `osmia_auth_failures_total` で数える（[監視指標](operations.ja.md#監視指標)）。クライアントへのエラーにも、ログにも、原因を書かないため（[監査](errors-and-logs.ja.md#監査)）、運用者が原因を知る手段は、この指標だけである。
 * 原因は、次の 15 段階の順（実装する Milestone で [`defs/authfailures.txtpb`](../../defs/authfailures.txtpb) に反映する）で上から順に確かめ、最初に当てはまった原因で 1 回だけ数える。
   1. `token_missing`：`Authorization: Bearer <token>` ヘッダがない、または空である。
-  2. `token_malformed`：Bearer 形式でない、または DB トークン形式でも 3 パート JWT 形式でもない。
-  3. `token_unknown`：DB トークン形式だが一致するトークンが存在しない。
-  4. `token_expired`：DB トークンの `EXPIRES AT` を過ぎている。
+  2. `token_malformed`：Bearer 形式でない、または[静的トークン](#静的トークン)の正規形式（`osmia_tok_<43文字>`）でも 3 パート JWT 形式でもない。
+  3. `token_unknown`：静的トークンの正規形式だが、その SHA-256 ダイジェストに一致するトークンが存在しない。
+  4. `token_expired`：静的トークンの `expires_at` を過ぎている。
   5. `issuer_unknown`：JWT ペイロードの `iss` が文字列として存在しないか、その `issuer` を持つ `TOKEN ISSUER` が 1 つもない。
   6. `audience_mismatch`：`iss` が一致する `TOKEN ISSUER` の中に、JWT の `aud` と一致する `audience` を持つものが 1 つもない。
   7. `subject_mismatch`：`(iss, aud)` が一致する `TOKEN ISSUER` はあるが、JWT に文字列の `sub` がないか、どの `subject` 条件とも一致しない。
@@ -128,18 +144,16 @@ CREATE TOKEN ISSUER billing_bff_workload (
 
 ### 最初の管理者
 
-* 認証が有効な状態で起動したとき、`admin` のロール（ロールの入れ子による継承を含む）を持ちうる認証手段（有効期限切れでない DB 発行トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなければ、サーバーが、最初の `admin` のトークンを登録する。トークンの名前は、`admin` である。
-* トークンの名前 `admin` は、最初の管理者のトークンのために予約する。`CREATE TOKEN admin` は、エラー（`INVALID_REQUEST`）とする。`DROP TOKEN admin` は、実行できる。別のロールのトークンが同じ名前を使っていて、最初のトークンを登録できなくなるのを防ぐためである。
-* `--admin-token` を指定した場合は、その値を登録する。ファイルは、書かない。
-* 指定していない場合は、値を自動で生成し、`<データディレクトリ>/admin-token` に、所有者だけが読めるファイルとして保存する。起動時のログには、ファイルの場所だけを表示する。`--in-memory` で起動した場合も、このファイルは書く。
-* `admin` のロールを持つトークンがすでにある場合は、`--admin-token` の値を使わない。エラーにもしない。再起動のたびに、同じ設定が渡るためである。
-* `--admin-token` の値に使える文字は、RFC 6750 の `b64token` の文字である。英数字、`-`、`.`、`_`、`~`、`+`、`/` と、末尾に続く `=` である。トークンは `Authorization: Bearer` のヘッダで送るので、Bearer トークンの標準に従う。
-* `--admin-token` の値の長さは、1〜512 バイトとする。
-* `--admin-token` の値が、文字と長さの規則に合わない場合は、起動しない。
+* 認証が有効な状態で起動したとき、`admin` のロール（ロールの入れ子による継承を含む）を持ちうる認証手段（有効期限切れでない静的トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなければ、サーバーが、最初の `admin` のトークンを登録する。トークンの名前は、`admin` である。
+* トークンの名前 `admin` は、最初の管理者のトークンのために予約する。`CREATE TOKEN admin` および `ALTER TOKEN admin` はエラー（`INVALID_REQUEST`）とし、[`osmia auth sync`](cli.ja.md#osmia-auth) も名前が `admin` のトークンを変更・削除しない。`DROP TOKEN admin` は実行できる。別のロールのトークンが同じ名前を使っていて最初のトークンを登録できなくなるのを防ぎ、かつ起動設定で管理する初期管理者トークンと `auth.toml` の宣言対象が衝突しないようにするためである。
+* `--admin-token` を指定した場合は、その SHA-256 ダイジェストを登録する。ファイルは、書かない。
+* 指定していない場合は、[静的トークン](#静的トークン)の正規形式（`osmia_tok_<43文字>`）の値を自動で生成してその SHA-256 ダイジェストを登録し、平文値を `<データディレクトリ>/admin-token` に所有者だけが読み書きできるファイル（権限 `0600`）として保存する。起動時のログには、ファイルの場所だけを表示する。`--in-memory` で起動した場合も、このファイルは書く。
+* `admin` のロールを持ちうる有効な認証手段がすでにある場合は、`--admin-token` の値を使わない。エラーにもしない。再起動のたびに、同じ設定が渡るためである。
+* `--admin-token` の値も、[静的トークン](#静的トークン)の正規形式（`osmia_tok_<43文字>`）に従う（[`osmia auth keygen`](cli.ja.md#osmia-auth) で生成できる）。正規形式に合わない場合は、終了コード `3` で起動しない（低エントロピーな文字列の設定や JWT との形式衝突を起動時に構造で防ぐ）。
 * 高可用性構成では、すべてのノードに、同じ値を渡す。どのノードが最初のリーダーになっても、同じトークンが登録されるようにするためである。
-* **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** 最初のトークンの受け取り方を、2 つ持つ。ファイルは、コンテナの外や、他のノードから読めない。ファイルだけでは、Docker Compose や Kubernetes の構成を、宣言だけで組めないためである。
+* **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** 最初の管理者トークンの受け渡し方を、起動設定（`--admin-token`）と自動生成ファイルの 2 つ持つ。サーバーが RPC を受け付ける前の鶏と卵を解くための初期ブートストラップであり、ローカル開発ではフラグなしで即座に始められ、コンテナや高可用性構成ではファイルを取り出さずに宣言だけで組めるようにするためである。稼働後のその他のトークンと発行元の宣言的管理は [`auth.toml`](cli.ja.md#osmia-auth) に一本化する。
 * `admin` のトークンを紛失した場合は、サーバーを停止した状態で `osmia create-admin-token --data-dir <ディレクトリ>` を実行する。
-* `osmia create-admin-token` は、名前が `admin` のトークンを、`admin` のロールで作り直す。古い値は、使えなくなる。名前が `admin` のトークンがなければ、新しく作る。
+* `osmia create-admin-token` は、正規形式（`osmia_tok_<43文字>`）の新しい値を生成し、カタログ上の名前が `admin` のトークンを `admin` のロールとその SHA-256 ダイジェストで作り直したうえで（なければ新しく作り、古い値は使えなくなる）、平文値を `<データディレクトリ>/admin-token` に所有者のみ読み書き可能（権限 `0600`）なファイルとして保存する。
 
 ## 権限
 
@@ -223,8 +237,8 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | --- | --- |
 | `REVOKE` | 次の文から効く。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
 | Consumer または Queue の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
-| `DROP TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続を、すぐに切る |
-| トークンの有効期限切れ（`EXPIRES AT` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
+| `DROP TOKEN` / `ALTER TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続を、すぐに切る |
+| トークンの有効期限切れ（`expires_at` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
 
 * 文による変更（`REVOKE`、`DROP TOKEN` など）は、その文を含む `ExecuteCatalogTx` がコミットしたときに起きる。
 
@@ -237,7 +251,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | `monitor` | 全システムビューの読み取りと `/metrics` の取得 |
 
 * 組み込みのロールは、削除も、権限の変更もできない。
-* `admin` のロール（ロールの入れ子による継承を含む）を持つ有効な認証手段（有効期限切れでない DB 発行トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなくなる操作は、エラー（`INVALID_STATE`）とする。
+* `admin` のロール（ロールの入れ子による継承を含む）を持つ有効な認証手段（有効期限切れでない静的トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなくなる操作は、エラー（`INVALID_STATE`）とする。
 
 ## システムビューの閲覧範囲
 

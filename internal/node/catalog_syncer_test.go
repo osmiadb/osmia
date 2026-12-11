@@ -27,7 +27,7 @@ import (
 func openLead(t *testing.T) (*Node, *queryprocessor.Processor) {
 	t.Helper()
 	h, _, codes := testHalter()
-	n, err := Open(Options{FS: vfs.OS{}, Dir: filepath.Join(t.TempDir(), "data"), Clock: clock.Real{}, Stop: h.Stop})
+	n, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: filepath.Join(t.TempDir(), "data"), Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

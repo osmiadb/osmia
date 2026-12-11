@@ -25,6 +25,7 @@ import (
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // Close of the node writes out every entry that the Journal received, also
@@ -33,7 +34,7 @@ import (
 func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 	h, _, _ := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	s, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	s, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 
 	// The next storage on the same data directory passes the entries to its
 	// State Machine again, and closes without a failure.
-	s, err = Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	s, err = Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the storage again: %v", err)
 	}
@@ -88,7 +89,7 @@ func TestCloseWritesOutTheEntriesThatWait(t *testing.T) {
 func TestTheNodeInMemoryWritesNoDataDirectory(t *testing.T) {
 	h, _, _ := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	s, err := Open(Options{FS: vfs.OS{}, Dir: dir, InMemory: true, Clock: clock.Real{}, Stop: h.Stop})
+	s, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -105,7 +106,7 @@ func TestTheNodeInMemoryWritesNoDataDirectory(t *testing.T) {
 // stop, and Close returns it.
 func TestTheNodeStopsTheProcessWhenTheStateMachineFails(t *testing.T) {
 	h, buf, codes := testHalter()
-	s, err := Open(Options{FS: vfs.OS{}, Dir: filepath.Join(t.TempDir(), "data"), Clock: clock.Real{}, Stop: h.Stop})
+	s, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: filepath.Join(t.TempDir(), "data"), Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -133,7 +134,7 @@ func TestTheNodeStopsTheProcessWhenTheStateMachineFails(t *testing.T) {
 func TestOpenFailureIsNotFatal(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	first, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -157,7 +158,7 @@ func TestOpenFailureIsNotFatal(t *testing.T) {
 func TestOpenFailsOnACorruptedWAL(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	s, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	s, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -178,6 +179,15 @@ func TestOpenFailsOnACorruptedWAL(t *testing.T) {
 	if got := *codes; len(got) != 0 {
 		t.Errorf("the exit codes are %v, want none: the owner stops", got)
 	}
+}
+
+// withExecutor returns o with an executor of backgroundtest on the clock of
+// o. The background tasks of the node then run only when the test asks for
+// them, or on goroutines with the flag -background-free.
+func withExecutor(t testing.TB, o Options) Options {
+	t.Helper()
+	o.Executor = backgroundtest.New(t, o.Clock)
+	return o
 }
 
 // testHalter returns a Halter whose exit function records the codes instead
@@ -202,7 +212,7 @@ func TestCloseMakesACheckpoint(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "data")
 			// Each segment of the WAL holds one frame.
 			opts := Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, SegmentSize: 1}
-			s, err := Open(opts)
+			s, err := Open(withExecutor(t, opts))
 			if err != nil {
 				t.Fatalf("open the node: %v", err)
 			}
@@ -221,7 +231,7 @@ func TestCloseMakesACheckpoint(t *testing.T) {
 				t.Errorf("the WAL segments after close are %v (before: %v), want older segments dropped: %t", after, before, checkpoint)
 			}
 
-			s, err = Open(opts)
+			s, err = Open(withExecutor(t, opts))
 			if err != nil {
 				t.Fatalf("open the node again: %v", err)
 			}
@@ -349,7 +359,7 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 	entries, size := sizedEntries(t, 10)
 	// Each entry is a frame (+36 bytes header), and each frame starts a new segment.
 	// The fourth entry reaches the amount, and so does the eighth.
-	s, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1})
+	s, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1}))
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -375,7 +385,7 @@ func TestTheNodeMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 		t.Errorf("the WAL segments are %v after the checkpoint at LSN 8 (after4: %v), want segments up to LSN 8 dropped", after8, after4)
 	}
 
-	s, err = Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1})
+	s, err = Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * (size + 36), SegmentSize: 1}))
 	if err != nil {
 		t.Fatalf("open the storage again: %v", err)
 	}
@@ -423,7 +433,7 @@ func digestOf(t *testing.T, entries [][]byte) statemachine.Digest {
 func TestTheNodeInMemoryMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T) {
 	h, _, codes := testHalter()
 	entries, size := sizedEntries(t, 6)
-	s, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size})
+	s, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size}))
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -452,7 +462,7 @@ func TestTheNodeInMemoryMakesACheckpointAfterTheSetAmountOfEntries(t *testing.T)
 func TestApplySamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
 	h, _, codes := testHalter()
 	entries, size := sizedEntries(t, 6)
-	s, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size})
+	s, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size}))
 	if err != nil {
 		t.Fatalf("open the storage: %v", err)
 	}
@@ -504,7 +514,7 @@ func TestTheNodeStopsWhenTheRemovalOfTheRecordsFails(t *testing.T) {
 		stops <- err
 		return err
 	}
-	s, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: stop})
+	s, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: stop}))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -525,6 +535,10 @@ func TestTheNodeStopsWhenTheRemovalOfTheRecordsFails(t *testing.T) {
 	}
 	if _, err := s.Lead(t.Context()); err != nil {
 		t.Fatalf("lead: %v", err)
+	}
+	s.o.Executor.RunUntilQuiet()
+	if len(stops) == 0 {
+		t.Fatal("the node did not stop after the removal of the records ran")
 	}
 	if err := <-stops; err == nil || !strings.Contains(err.Error(), "idempotency key") {
 		t.Errorf("the node stopped with %v, want the failure to decode the record", err)
@@ -548,14 +562,10 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 				opts.FS = vfs.OS{}
 				opts.Dir = filepath.Join(t.TempDir(), "data")
 			}
-			s, err := Open(opts)
+			s, err := Open(withExecutor(t, opts))
 			if err != nil {
 				t.Fatalf("open the node: %v", err)
 			}
-			ck := make(chan struct{}, 8)
-			s.checkpointMu.Lock()
-			s.onCheckpoint = func() { ck <- struct{}{} }
-			s.checkpointMu.Unlock()
 			if got := s.pending(); got != 0 {
 				t.Fatalf("initial pending() = %d, want 0", got)
 			}
@@ -564,10 +574,11 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			if after3 <= 0 {
 				t.Fatalf("pending() after 3 entries = %d, want > 0", after3)
 			}
-			// Entry 4 triggers the checkpoint asynchronously to Views().Wait(4);
-			// wait for checkpointBody to finish before reading saved and pending().
+			// The apply of entry 4 makes the checkpoint after Views().Wait(4)
+			// returns. The run of the Journal is caught up once that apply
+			// returned, so the executor is quiet after the checkpoint.
 			applyEach(t, s, entries[3:4])
-			<-ck
+			s.o.Executor.RunUntilQuiet()
 			s.global.applyMu.Lock()
 			saved := s.global.saved
 			s.global.applyMu.Unlock()

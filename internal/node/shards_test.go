@@ -83,7 +83,7 @@ func scrapeMetricLines(t *testing.T, reg *metrics.Registry) map[string]string {
 func TestTenShardTopologyAndDiskLayout(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	n, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open node: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
 
-	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	n, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open node: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 		t.Fatalf("close node: %v", err)
 	}
 
-	n2, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("reopen node: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 		t.Fatalf("close before corruption check: %v", err)
 	}
 
-	n3, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	n3, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open corrupted node: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestDDLCommitsWithSingleCommitLogFsync(t *testing.T) {
 		t.Fatalf("new metrics registry: %v", err)
 	}
 	dir := filepath.Join(t.TempDir(), "data")
-	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Metrics: reg, Stop: h.Stop})
+	n, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Metrics: reg, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open node: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestDDLCommitsWithSingleCommitLogFsync(t *testing.T) {
 func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
-		n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop})
+		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open node: %v", err)
 		}
@@ -312,7 +312,7 @@ func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
-		n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop})
+		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open node: %v", err)
 		}
@@ -375,14 +375,14 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	n, err := Open(Options{
+	n, err := Open(withExecutor(t, Options{
 		FS:               vfs.OS{},
 		Dir:              dir,
 		Clock:            clock.Real{},
 		SegmentSize:      4 << 10,
 		CheckpointAmount: 2 << 10,
 		Stop:             h.Stop,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("open node: %v", err)
 	}
@@ -469,7 +469,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 			t.Fatalf("new metrics registry: %v", err)
 		}
 		vclock := clock.NewVirtual(clock.Real{})
-		n, err := Open(Options{InMemory: true, Clock: vclock, Metrics: reg, Stop: h.Stop})
+		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: vclock, Metrics: reg, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open node: %v", err)
 		}
@@ -486,8 +486,8 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 			t.Fatalf("lead: %v", err)
 		}
 		// The first removal ends here, before the records exist, so the
-		// removal after the clock moves is the one that the timer starts.
-		synctest.Wait()
+		// removal after the clock moves is the one at its time.
+		n.o.Executor.RunUntilQuiet()
 
 		// Record one keyed DDL (meta), one keyed tenantless write (shard_0),
 		// and two keyed tenant writes (shardA and shardB) with 1s TTL.
@@ -556,8 +556,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		if _, err := vclock.Advance(time.Hour); err != nil {
 			t.Fatalf("advance clock: %v", err)
 		}
-		<-clock.NewTimer(clock.Real{}, 30*time.Minute+time.Second).C()
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 
 		for _, sid := range []string{shardmap.MetaID, shardmap.GlobalID, shardA, shardB} {
 			if got := countIdem(n.byID[sid]); got != 0 {
@@ -575,7 +574,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new metrics registry: %v", err)
 	}
-	n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Metrics: reg, Stop: h.Stop})
+	n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Metrics: reg, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open node: %v", err)
 	}
@@ -755,7 +754,7 @@ func mustMarshalDefaultMap(t *testing.T) []byte {
 func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *testing.T) {
 	h, _, codes := testHalter()
 	dir := filepath.Join(t.TempDir(), "data")
-	n, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	n, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -1012,7 +1011,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				gateFS := &walSyncGateFS{FS: vfs.NewMem()}
 				h, _, codes := testHalter()
-				n, err := Open(Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop})
+				n, err := Open(withExecutor(t, Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop}))
 				if err != nil {
 					t.Fatalf("open node: %v", err)
 				}
@@ -1166,7 +1165,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 	synctest.Test(t, func(t *testing.T) {
 		gateFS := &walSyncGateFS{FS: vfs.NewMem()}
 		h, _, codes := testHalter()
-		n, err := Open(Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop})
+		n, err := Open(withExecutor(t, Options{FS: gateFS, Dir: "/data", Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open node: %v", err)
 		}

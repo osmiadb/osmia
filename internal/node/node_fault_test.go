@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // kvSyncFails returns a disk on the disk of the operating system on which
@@ -48,7 +49,7 @@ func TestCloseFailsWhenTheCheckpointFails(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	var failing atomic.Bool
 	opts := Options{FS: kvSyncFails(dir, &failing, errDisk), Dir: dir, Clock: clock.Real{}, Stop: h.Stop}
-	s, err := Open(opts)
+	s, err := Open(withExecutor(t, opts))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -63,14 +64,14 @@ func TestCloseFailsWhenTheCheckpointFails(t *testing.T) {
 	}
 
 	failing.Store(false)
-	s, err = Open(opts)
+	s, err = Open(withExecutor(t, opts))
 	if err != nil {
 		t.Fatalf("open the node again: %v", err)
 	}
 	if err := s.Close(t.Context(), true); err != nil {
 		t.Fatalf("close the node again: %v", err)
 	}
-	s, err = Open(opts)
+	s, err = Open(withExecutor(t, opts))
 	if err != nil {
 		t.Fatalf("open the node a third time: %v", err)
 	}
@@ -82,11 +83,11 @@ func TestCloseFailsWhenTheCheckpointFails(t *testing.T) {
 	}
 }
 
-// The KV Store writes its data to the disk in its own goroutine. When such a
-// write fails while the Journal passes no entry to the State Machine, no call
-// returns the error. The goroutine that meets the failure stops the process
-// through the stop function, with write_failed, and the store does not try
-// the write again.
+// The KV Store writes its data to the disk in its background work. When such
+// a write fails while the Journal passes no entry to the State Machine, no
+// call returns the error. The next step of the task of the store reports the
+// failure, which stops the process through the stop function, with
+// write_failed, and the store does not try the write again.
 func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	errDisk := errors.New("the disk failed")
 	// The first write of a new data file or value file of the tables, which
@@ -110,7 +111,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	var buf bytes.Buffer
 	stopped := make(chan int, 8)
 	h := halt.New(logging.New(&buf, slog.LevelInfo), func(code int) { stopped <- code })
-	s, err := Open(Options{FS: fsys, Dir: filepath.Join(t.TempDir(), "data"), Clock: clock.Real{}, Stop: h.Stop})
+	s, err := Open(withExecutor(t, Options{FS: fsys, Dir: filepath.Join(t.TempDir(), "data"), Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -120,7 +121,7 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	stopBackground(t, s)
 	// Each entry has one put of 1 MiB. The Table / State layer freezes its
 	// memtable at the first write after the memtable is full, and its
-	// goroutine flushes it. It makes a write wait only when the next
+	// stage flushes it. It makes a write wait only when the next
 	// memtable is full too, so each Apply returns.
 	value := make([]byte, 1<<20)
 	for i := range storagefixed.MemtableSize/int64(len(value)) + 1 {
@@ -142,6 +143,10 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	default:
 	}
 	close(release)
+	s.o.Executor.RunUntilQuiet()
+	if len(stopped) == 0 {
+		t.Fatal("the process did not stop after the write of the tables failed")
+	}
 	if code := <-stopped; code != 1 {
 		t.Errorf("the stop has the exit code %d, want 1", code)
 	}
@@ -187,7 +192,7 @@ func TestTheNodeStopsWhenACheckpointWhileItRunsFails(t *testing.T) {
 	var failing atomic.Bool
 	entries, size := sizedEntries(t, 4)
 	opts := Options{FS: kvSyncFails(dir, &failing, errDisk), Dir: dir, Clock: clock.Real{}, Stop: h.Stop, CheckpointAmount: 4 * size}
-	s, err := Open(opts)
+	s, err := Open(withExecutor(t, opts))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -208,7 +213,7 @@ func TestTheNodeStopsWhenACheckpointWhileItRunsFails(t *testing.T) {
 	}
 
 	failing.Store(false)
-	s, err = Open(opts)
+	s, err = Open(withExecutor(t, opts))
 	if err != nil {
 		t.Fatalf("open the node again: %v", err)
 	}
@@ -263,16 +268,16 @@ func TestTheNodeStopsWhenACheckpointAtItsTimeFails(t *testing.T) {
 			}
 			return nil
 		})
-		opts := Options{FS: fsys, Dir: boundDir, Clock: clock.Real{}, Stop: h.Stop}
-		s, err := Open(opts)
+		clk := clock.NewVirtual(clock.Real{})
+		opts := Options{FS: fsys, Dir: boundDir, Clock: clk, Stop: h.Stop}
+		s, err := Open(withExecutor(t, opts))
 		if err != nil {
 			t.Fatalf("open the node: %v", err)
 		}
 		entries, _ := sizedEntries(t, 3)
 		applyEach(t, s, entries)
 		failing.Store(true)
-		sleep(t, checkpointTime)
-		synctest.Wait()
+		backgroundtest.RunFor(t, s.o.Executor, clk, checkpointTime)
 		if got := *codes; len(got) != 1 || got[0] != 1 {
 			t.Errorf("the exit codes are %v after the checkpoint at its time failed, want [1]", got)
 		}
@@ -287,7 +292,7 @@ func TestTheNodeStopsWhenACheckpointAtItsTimeFails(t *testing.T) {
 		}
 
 		failing.Store(false)
-		s, err = Open(opts)
+		s, err = Open(withExecutor(t, opts))
 		if err != nil {
 			t.Fatalf("open the node again: %v", err)
 		}
@@ -328,7 +333,7 @@ func TestTheNodeStopsWhenAWriteOfTheWALFailsAfterItsCallerGaveUp(t *testing.T) {
 			}
 			return nil
 		})
-		s, err := Open(Options{FS: fsys, Dir: boundDir, Clock: clock.Real{}, Stop: h.Stop})
+		s, err := Open(withExecutor(t, Options{FS: fsys, Dir: boundDir, Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open the node: %v", err)
 		}

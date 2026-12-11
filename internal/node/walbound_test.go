@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // walBound is the time from the apply of the entry that deletes data to the
@@ -34,13 +35,14 @@ const (
 // boundDir is the data directory of the tests of the bound.
 const boundDir = "data"
 
-// openBound opens a node on fsys in boundDir, with the clock of the operating
-// system, which runs on the virtual time of the bubble, and makes it lead.
-// The test closes it with closeBound.
-func openBound(t *testing.T, fsys vfs.FS) (*Node, *queryprocessor.Processor, *[]int) {
+// openBound opens a node on fsys in boundDir, on a virtual clock that the
+// test moves with backgroundtest.RunFor, and makes it lead. It returns the
+// clock. The test closes the node with closeBound.
+func openBound(t *testing.T, fsys vfs.FS) (*Node, *queryprocessor.Processor, *clock.Virtual, *[]int) {
 	t.Helper()
 	h, _, codes := testHalter()
-	n, err := Open(Options{FS: fsys, Dir: boundDir, Clock: clock.Real{}, Stop: h.Stop})
+	clk := clock.NewVirtual(clock.Real{})
+	n, err := Open(withExecutor(t, Options{FS: fsys, Dir: boundDir, Clock: clk, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -48,7 +50,7 @@ func openBound(t *testing.T, fsys vfs.FS) (*Node, *queryprocessor.Processor, *[]
 	if err != nil {
 		t.Fatalf("lead: %v", err)
 	}
-	return n, lead, codes
+	return n, lead, clk, codes
 }
 
 // closeBound closes the node n with no checkpoint, so that the WAL keeps what
@@ -136,15 +138,14 @@ func walHolding(t *testing.T, fsys vfs.FS, bodies []string) []string {
 func TestNoFileOfTheWALHoldsTheRowsOfADroppedTableAfterTheBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		n, lead, codes := openBound(t, fsys)
+		n, lead, clk, codes := openBound(t, fsys)
 		bodies := fillGone(t, lead)
 		// ExecuteTx returns after the apply of the drop.
 		runBatch(t, lead, queryprocessor.Step{SQL: "DROP TABLE gone"})
 		if got := walHolding(t, fsys, bodies); len(got) == 0 {
 			t.Fatal("right after the drop, no file of the WAL holds the bytes of a row of the dropped table, so the check reads nothing")
 		}
-		sleep(t, walBound)
-		synctest.Wait()
+		backgroundtest.RunFor(t, n.o.Executor, clk, walBound)
 		if got := walHolding(t, fsys, bodies); len(got) > 0 {
 			t.Errorf("%s after the apply of the drop, the files %v of the WAL hold the bytes of rows of the dropped table", walBound, got)
 		}
@@ -179,7 +180,7 @@ func walNames(t *testing.T, fsys vfs.FS) []string {
 func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 	t.Helper()
 	data, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: clock.Real{}.Now(),
+		LeaderTime: n.o.Clock.Now(),
 		Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte(key), Value: []byte("v")}},
 	})
 	if err != nil {
@@ -215,7 +216,7 @@ func checkpointWith(t *testing.T, n *Node, key string) logentry.LSN {
 	n.dueMu.Lock()
 	due := n.due
 	n.dueMu.Unlock()
-	if want := (clock.Real{}).Now().Add(checkpointTime); !due.Equal(want) {
+	if want := n.o.Clock.Now().Add(checkpointTime); !due.Equal(want) {
 		t.Errorf("after a checkpoint that leaves the committed entry at LSN %d, the next checkpoint is at %v, want %v: %s after this one", lsn, due, want, checkpointTime)
 	}
 	return lsn
@@ -230,19 +231,18 @@ func checkpointWith(t *testing.T, n *Node, key string) logentry.LSN {
 func TestTheWALKeepsItsBoundWhenEachCheckpointFindsAnEntryThatWaitsForItsApply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
-		n, lead, codes := openBound(t, fsys)
+		n, lead, clk, codes := openBound(t, fsys)
 		bodies := fillGone(t, lead)
 		runBatch(t, lead, queryprocessor.Step{SQL: "DROP TABLE gone"})
-		start := clock.Real{}.Now()
+		start := clk.Now()
 		// The State Machine applied the first entry after the open at the
 		// start, so each checkpoint below comes before the time of the
 		// next checkpoint.
-		sleep(t, checkpointTime-time.Minute)
+		backgroundtest.RunFor(t, n.o.Executor, clk, checkpointTime-time.Minute)
 		checkpointWith(t, n, "first")
-		sleep(t, checkpointTime-time.Minute)
+		backgroundtest.RunFor(t, n.o.Executor, clk, checkpointTime-time.Minute)
 		checkpointWith(t, n, "second")
-		sleep(t, walBound-clock.Real{}.Now().Sub(start))
-		synctest.Wait()
+		backgroundtest.RunFor(t, n.o.Executor, clk, walBound-clk.Now().Sub(start))
 		if got := walHolding(t, fsys, bodies); len(got) > 0 {
 			t.Errorf("%s after the apply of the drop, the files %v of the WAL hold the bytes of rows of the dropped table", walBound, got)
 		}

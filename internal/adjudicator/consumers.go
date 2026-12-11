@@ -48,6 +48,16 @@ const (
 	maxConsumerChanges = 1000
 )
 
+// faultExpiryHold is the clock fault of the test-only build that holds the
+// end of the deliveries whose ack_wait passed: while it is on, no
+// ConsumerExpire ends them, and a ConsumerDeliver of their Consumer neither
+// ends them nor delivers. So a request that comes after a move of the clock
+// past the deadline of a delivery comes before the end of the delivery.
+const faultExpiryHold = "delivery_expiry_hold"
+
+// expiryHeld reports whether faultExpiryHold is on.
+func expiryHeld() bool { return testport.Enabled && testport.Fault(testport.Clock, faultExpiryHold) }
+
 // The defects of the test-only build in the decisions of the Consumers:
 //   - defectAckAfterExpiry: a settlement of a delivery whose ack_wait passed
 //     still takes effect.
@@ -3456,6 +3466,9 @@ func (r *streamRun) deliver(op commitrequest.ConsumerDeliver) {
 	}
 	r.c.cons.classify(s, r.now)
 	if len(s.expired) > 0 {
+		if expiryHeld() {
+			return
+		}
 		r.more = true
 		r.expireDeliveries(c, maxConsumerChanges)
 		return
@@ -4067,7 +4080,7 @@ func (r *streamRun) expireConsumer(op commitrequest.ConsumerExpire) {
 	if r.c.cons.classify(s, r.now) {
 		c.notify = true
 	}
-	if !r.expireDeliveries(c, maxConsumerChanges) {
+	if !expiryHeld() && !r.expireDeliveries(c, maxConsumerChanges) {
 		return
 	}
 	if !r.enforceDLQAge(c, maxConsumerChanges) {

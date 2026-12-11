@@ -272,7 +272,6 @@ type Node struct {
 	checkpointMu sync.Mutex
 	dueMu        sync.Mutex
 	due          time.Time
-	onCheckpoint func()
 	afterApply   atomic.Pointer[func(logentry.LSN)]
 }
 
@@ -400,19 +399,13 @@ func open(o Options) (*Node, error) {
 
 	machines := make([]*statemachine.Machine, len(ids))
 	openErrs := make([]error, len(ids))
-	var wg sync.WaitGroup
-	for i, id := range ids {
-		wg.Add(1)
-		go func(idx int, shardID string) {
-			defer wg.Done()
-			if o.InMemory {
-				machines[idx], openErrs[idx] = statemachine.Open(vfs.NewMem(), shardID, opts)
-			} else {
-				machines[idx], openErrs[idx] = statemachine.Open(o.FS, ShardDir(o.Dir, shardID), opts)
-			}
-		}(i, id)
-	}
-	wg.Wait()
+	background.ForkJoin(len(ids), func(i int) {
+		if o.InMemory {
+			machines[i], openErrs[i] = statemachine.Open(vfs.NewMem(), ids[i], opts)
+		} else {
+			machines[i], openErrs[i] = statemachine.Open(o.FS, ShardDir(o.Dir, ids[i]), opts)
+		}
+	})
 
 	var firstErr error
 	for i, id := range ids {
@@ -992,39 +985,27 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 
 	flushed := make([]logentry.LSN, len(n.shards))
 	errs := make([]error, len(n.shards))
-	var wg sync.WaitGroup
-	for i, sh := range n.shards {
+	background.ForkJoin(len(n.shards), func(i int) {
+		sh := n.shards[i]
 		if sh != alreadyLocked {
 			sh.applyMu.Lock()
+			defer sh.applyMu.Unlock()
 		}
-		lsn := sh.machine.AppliedLSN()
-		if lsn <= sh.saved {
-			if sh != alreadyLocked {
-				sh.applyMu.Unlock()
-			}
-			continue
+		target := sh.machine.AppliedLSN()
+		if target <= sh.saved {
+			return
 		}
-		wg.Add(1)
-		go func(idx int, shard *shardUnit, target logentry.LSN) {
-			defer wg.Done()
-			defer func() {
-				if shard != alreadyLocked {
-					shard.applyMu.Unlock()
-				}
-			}()
-			if err := shard.machine.Checkpoint(); err != nil {
-				errs[idx] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", shard.id, target, err)
-				return
-			}
-			cp, err := shard.machine.CheckpointLSN()
-			if err != nil {
-				errs[idx] = fmt.Errorf("read the checkpoint on shard %q at LSN %d: %w", shard.id, target, err)
-				return
-			}
-			flushed[idx] = cp
-		}(i, sh, lsn)
-	}
-	wg.Wait()
+		if err := sh.machine.Checkpoint(); err != nil {
+			errs[i] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
+			return
+		}
+		cp, err := sh.machine.CheckpointLSN()
+		if err != nil {
+			errs[i] = fmt.Errorf("read the checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
+			return
+		}
+		flushed[i] = cp
+	})
 	for _, err := range errs {
 		if err != nil {
 			return err
@@ -1054,9 +1035,6 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 	}
 	if pendingCommit {
 		n.setDue()
-	}
-	if n.onCheckpoint != nil {
-		n.onCheckpoint()
 	}
 	return nil
 }

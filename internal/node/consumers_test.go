@@ -83,6 +83,7 @@ func TestAWorkerGetsTheEventsOfItsConsumer(t *testing.T) {
 		if err := w.AddCredits(3); err != nil {
 			t.Fatal(err)
 		}
+		n.o.Executor.RunUntilQuiet()
 		for i := range 3 {
 			d, err := w.Next(t.Context())
 			if err != nil {
@@ -185,6 +186,7 @@ func TestSettleGivesEachActionItsResult(t *testing.T) {
 		if err := w.AddCredits(3); err != nil {
 			t.Fatal(err)
 		}
+		n.o.Executor.RunUntilQuiet()
 		var ds []Delivered
 		for range 3 {
 			d, err := w.Next(t.Context())
@@ -248,6 +250,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if err := w.AddCredits(3); err != nil {
 			t.Fatal(err)
 		}
+		n.o.Executor.RunUntilQuiet()
 		var first Delivered
 		for i := range 2 {
 			d, err := w.Next(t.Context())
@@ -311,7 +314,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 		if err := w.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 		n.consumers.mu.Lock()
 		queued := len(w.queue)
 		n.consumers.mu.Unlock()
@@ -351,6 +354,7 @@ func TestSettleOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		if err := w.AddCredits(2); err != nil {
 			t.Fatal(err)
 		}
+		n.o.Executor.RunUntilQuiet()
 		byTenant := map[string]Delivered{}
 		for range 2 {
 			d, err := w.Next(t.Context())
@@ -403,6 +407,7 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 		if err := w.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
+		n.o.Executor.RunUntilQuiet()
 		if _, err := w.Next(t.Context()); err != nil {
 			t.Fatal(err)
 		}

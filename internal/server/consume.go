@@ -31,6 +31,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 	stopped := s.conns.consume(ctx)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	//detcheck:allow the watch of the stop for a Consume stream, which ends with the stream
 	go func() {
 		select {
 		case <-stopped:
@@ -67,6 +68,7 @@ func (s *databaseService) Consume(ctx context.Context, stream osmiav1connect.Dat
 		return err
 	}
 	defer w.Close()
+	//detcheck:allow the receive of the credits of a Consume stream, which ends with the stream
 	go func() {
 		if err := receiveCredits(stream, w, stopped); err != nil {
 			cancel(err)

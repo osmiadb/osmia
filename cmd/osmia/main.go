@@ -82,7 +82,9 @@ func run() serverexitcodes.Item {
 		_ = halter.Stop(ctx, err)
 		return serverexitcodes.Code1
 	}
-	return serverexitcodes.Code0
+	// A stop that began on another goroutine while the server stopped
+	// decides the exit code, so the process ends through the halter.
+	return halter.End()
 }
 
 // stopSignals are the signals that ask the server to stop.
@@ -97,6 +99,7 @@ func untilStopSignal() (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, stopSignals...)
+	//detcheck:allow the watch of the stop signals of the process, which ends with its context
 	go func() {
 		select {
 		case <-signals:

@@ -36,6 +36,14 @@ func OpenWith(fsys vfs.FS, dir string, o Options, f *base.Fixed) (*EngineStore, 
 	return Open(fsys, dir, o)
 }
 
+// WithFlushPass returns o with the function f, which the stage of the
+// flushes calls at the start of each pass, while it reports that it holds
+// work.
+func WithFlushPass(o Options, f func()) Options {
+	o.flushPass = f
+	return o
+}
+
 // ChargePool adds the pace of n bytes of a step that holds no turn to the
 // Pool, at the reading now of the time that passes, as an urgent step that
 // is no flush does.

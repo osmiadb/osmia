@@ -32,6 +32,11 @@ names {
   description: "The leader waits between two removals of the expired records of the idempotency keys until the test lets it go on, in place of the time between them"
 }
 names {
+  name: "delivery_expiry_hold"
+  port: PORT_CLOCK_FAULT
+  description: "While the fault is on, the leader ends no delivery whose `ack_wait` passed, and a Consumer with such a delivery delivers no event, so a request after a move of the clock past the deadline of a delivery comes before the end of the delivery"
+}
+names {
   name: "stall"
   port: PORT_DISK_FAULT
   description: "Each sync on the disk blocks while the fault is on, as on a disk that stalls"

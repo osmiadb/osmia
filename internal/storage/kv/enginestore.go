@@ -112,11 +112,12 @@ type EngineStore struct {
 	flushNoRoom bool
 	roomRetry   time.Duration
 
-	// released counts the Closes of the Views, and roomWait is true while a
-	// step waits for room on the disk: the Close of a View, which can free
-	// space, then wakes the stage and the task.
+	// released counts the Closes of the Views, and viewWait is true while
+	// the stage or the task waits for what the Close of a View can bring:
+	// room on the disk, which a View held, or, for a task with no step, a
+	// look at the time again. The Close of a View then wakes them.
 	released atomic.Uint64
-	roomWait atomic.Bool
+	viewWait atomic.Bool
 	// paceEnd is the reading of Executor.Elapsed at which the pace of the
 	// last urgent step ends, in nanoseconds.
 	paceEnd atomic.Int64
@@ -323,6 +324,7 @@ func (s *EngineStore) step(context.Context) (background.Next, error) {
 		return s.retryFlush(), nil
 	case p.Kind == engine.StepNone:
 		s.turn.Leave()
+		s.viewWait.Store(true)
 		return background.Next{At: p.Rewrite}, nil
 	}
 	held := false
@@ -386,7 +388,7 @@ func (s *EngineStore) retryFlush() background.Next {
 // after a step found no room: then the disk may have room now. Otherwise
 // the step waits for room, and the next Close of a View wakes it.
 func (s *EngineStore) roomFreed(seen uint64) bool {
-	s.roomWait.Store(true)
+	s.viewWait.Store(true)
 	return s.released.Load() != seen
 }
 
@@ -483,12 +485,14 @@ func (s *EngineStore) flushSteps() (bool, error) {
 			return ran, err
 		}
 		if r.NoRoom {
-			if s.roomFreed(seen) {
-				continue
-			}
+			// flushNoRoom comes before roomFreed, so that a Close of a
+			// View that finds viewWait set wakes the stage.
 			s.flushMu.Lock()
 			s.flushNoRoom, s.roomRetry = true, s.executor.Elapsed()+s.fixed.RoomRetryInterval
 			s.flushMu.Unlock()
+			if s.roomFreed(seen) {
+				continue
+			}
 			s.task.Wake()
 			return ran, nil
 		}
@@ -805,15 +809,21 @@ func (v *engineView) Applied() ([]byte, error) {
 }
 
 // Close releases the snapshot, which removes the files that only it kept.
-// When a step waits for room on the disk, it wakes the stage and the task:
-// the free space can let the step start.
+// When the stage or the task waits for what it can bring, it wakes the
+// task, and the stage when the stage waits for room: the free space can let
+// a step start, and a task with no step looks at the time again.
 func (v *engineView) Close() error {
 	err := v.snap.Close()
 	s := v.s
 	s.released.Add(1)
-	if s.roomWait.Load() && s.roomWait.Swap(false) {
-		s.wakeFlush()
+	if s.viewWait.Load() && s.viewWait.Swap(false) {
 		s.task.Wake()
+		s.flushMu.Lock()
+		room := s.flushNoRoom
+		s.flushMu.Unlock()
+		if room {
+			s.wakeFlush()
+		}
 	}
 	return s.storeErr(err)
 }

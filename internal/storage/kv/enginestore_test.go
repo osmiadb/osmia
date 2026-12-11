@@ -169,6 +169,48 @@ func TestTheStoreRunsTheRewriteAtItsTime(t *testing.T) {
 	})
 }
 
+// TestTheCloseOfAViewMakesAnIdleStoreLookAtTheTimeAgain narrows a data file
+// with a delete of a range, on a clock that stands, and then moves the clock
+// past the time at which the rewrite of the file starts. A clock that
+// stands and moves fires no timer, so the task, which has no step, waits
+// for its timer. The Close of a View wakes it, and it rewrites the file.
+func TestTheCloseOfAViewMakesAnIdleStoreLookAtTheTimeAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := kv.NewTestClock(clock.Real{}.Now())
+		f := ownerFixed()
+		s, err := kv.OpenWith(vfs.NewMem(), "kv", kv.Options{Clock: c, Group: keyspace.Group}, &f)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		})
+		writeKeys(t, s, 0, 100)
+		flush(t, s)
+		var b kv.Batch
+		b.DeleteRange([]byte("key 00010"), []byte("key 00012"))
+		write(t, s, &b)
+		sleep(t, time.Second)
+		synctest.Wait()
+		c.Advance(f.RewriteStartAge)
+		sleep(t, time.Second)
+		synctest.Wait()
+		if st := stats(t, s); st.DeletedDataFiles != 1 {
+			t.Fatalf("before the Close of a View, Stats = %+v, want the file that waits for its rewrite", st)
+		}
+		if err := view(t, s).Close(); err != nil {
+			t.Fatal(err)
+		}
+		sleep(t, time.Second)
+		synctest.Wait()
+		if st := stats(t, s); st.DeletedDataFiles != 0 || st.StepBytes[3] == 0 {
+			t.Fatalf("after the Close of a View, Stats = %+v, want the file rewritten", st)
+		}
+	})
+}
+
 // TestTheStoreStartsAStepWhenTheSpaceComesBack freezes a memtable on a disk
 // with no free space. The stage does not start the flush, and the store
 // does not break. When the space comes back, the stage starts the flush

@@ -208,7 +208,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | そのテナント型の任意のテナント ID を指定してトランザクションや `Query` を実行できる。`ExecuteCatalogTx` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。そのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue の購読・決着を行える（テナントに縛られた JWT からは不可） |
+| `ANY TENANT` | そのテナント型の任意のテナント ID を指定してトランザクション、`Query`、および単一テナントの `StartJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。そのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue の購読・決着を行える（テナントに縛られた JWT からは不可） |
 | `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）を横断して読める |
 | `PURGE TENANT` | そのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）、`FENCE TENANT`、`UNFENCE TENANT` を実行できる（同じテナント型の `ANY TENANT` も必要） |
 
@@ -264,5 +264,5 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 ## 監査
 
-* ロール、トークン、トークン発行元、権限の変更と、DDL と、マイグレーションの記録の更新（[記録](migrations.ja.md#記録)）と、`FENCE TENANT`・`UNFENCE TENANT` と、運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
+* ロール、トークン、トークン発行元、権限の変更と、DDL（`StartJob` で登録する `START JOB ALTER TABLE` を含む）と、全テナント横断の DML ジョブ登録（`START JOB CROSS TENANT`）と、マイグレーションの記録の更新（[記録](migrations.ja.md#記録)）と、`FENCE TENANT`・`UNFENCE TENANT` と、運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
 * それ以上の監査の機能（監査ログの専用のテーブルなど）は持たない。

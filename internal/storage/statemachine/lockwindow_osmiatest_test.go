@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
@@ -59,8 +60,9 @@ func (g *stageGate) hook(stage statemachine.CommitStage) {
 // observes L-1 cleanly without seeing appended or deleted stream positions.
 func TestLockWindowStreamMutate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		ex := backgroundtest.New(t, clock.Real{})
 		m, err := statemachine.Open(vfs.NewMem(), umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
 			StreamSegmentSize: umSegSize,
 		})
 		if err != nil {
@@ -136,7 +138,7 @@ func TestLockWindowStreamMutate(t *testing.T) {
 		}
 
 		refAfter := digest(t, m)
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		if d, err := pinned.Digest(); err != nil || d != refBefore {
 			closeView(t, pinned)
 			t.Fatalf("pinned View.Digest after L=2 + Checkpoint = (%s, %v), want %s", d, err, refBefore)
@@ -225,8 +227,9 @@ func TestLockWindowW1PublishBefore(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				ex := backgroundtest.New(t, clock.Real{})
 				m, err := statemachine.Open(vfs.NewMem(), umDir, statemachine.Options{
-					Tables:            kv.Options{Clock: clock.Real{}},
+					Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
 					StreamSegmentSize: umSegSize,
 				})
 				if err != nil {
@@ -283,7 +286,7 @@ func TestLockWindowW1PublishBefore(t *testing.T) {
 				}
 
 				refNext := digest(t, m)
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 				if d, err := pinned.Digest(); err != nil || d != refPrev {
 					closeView(t, pinned)
 					t.Fatalf("W1 pinned View.Digest after commit+checkpoint = (%s, %v), want %s", d, err, refPrev)
@@ -327,8 +330,9 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		mem := vfs.NewMem()
+		ex := backgroundtest.New(t, clock.Real{})
 		m, err := statemachine.Open(mem, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
 			StreamSegmentSize: smallSegments,
 		})
 		if err != nil {
@@ -347,7 +351,7 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 			emit(1, 0, "e0", "e1", "e2", "e3"),
 			put("r/a", "1"), put("r/b", "2"), put("r/c", "3"), put("r/d", "4"),
 		}})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 
 		// Capture the retired .cpart and .seg names before LSN 2 deletes them.
 		cpartsBefore, err := mem.List(filepath.Join(umDir, "columnar"))
@@ -397,7 +401,7 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 			}
 			<-gate.entered
 			// Let the automatic KV flush & afterFlush finish BEFORE PublishAfter / publishLocked(2).
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			tables, _ := m.Layers()
 			dur, err := tables.DurableApplied()
 			if err != nil {
@@ -449,7 +453,7 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 		}
 		// Close vAtW2 and wait; zero retired .cpart or .seg files may remain on disk.
 		closeView(t, vAtW2)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 
 		if colFiles, err := mem.List(filepath.Join(umDir, "columnar")); err == nil && slices.Contains(colFiles, retiredCPart) {
 			t.Fatalf("retired columnar part %s still on disk after W2 View.Close: %v", retiredCPart, colFiles)
@@ -467,8 +471,9 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 func TestLockWindowW3StepWrite(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mem := vfs.NewMem()
+		ex := backgroundtest.New(t, clock.Real{})
 		m, err := statemachine.Open(mem, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
 			StreamSegmentSize: smallSegments,
 		})
 		if err != nil {
@@ -484,7 +489,7 @@ func TestLockWindowW3StepWrite(t *testing.T) {
 			entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1), appendRows(7, "b", 1, 2)}},
 			entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "a"}}},
 		)
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		oldParts, err := mem.List(filepath.Join(umDir, "columnar"))
 		if err != nil || len(oldParts) != 1 {
 			t.Fatalf("old parts = %v, %v, want 1", oldParts, err)
@@ -542,13 +547,13 @@ func TestLockWindowW3StepWrite(t *testing.T) {
 		}
 
 		// CommitColumnarStep froze KV; wait for background flush + AfterFlush while vAtW3 is still open.
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if d, err := vAtW3.Digest(); err != nil || d != refL {
 			closeView(t, vAtW3)
 			t.Fatalf("W3 View.Digest after Freeze+AfterFlush = (%s, %v), want %s", d, err, refL)
 		}
 		closeView(t, vAtW3)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 
 		newParts, err := mem.List(filepath.Join(umDir, "columnar"))
 		if err != nil {
@@ -567,8 +572,9 @@ func TestLockWindowW3StepWrite(t *testing.T) {
 func TestLockWindowW4StreamReclaim(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mem := vfs.NewMem()
+		ex := backgroundtest.New(t, clock.Real{})
 		m, err := statemachine.Open(mem, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
 			StreamSegmentSize: umSegSize,
 		})
 		if err != nil {
@@ -585,7 +591,7 @@ func TestLockWindowW4StreamReclaim(t *testing.T) {
 			emit(1, 0, "e000", "e001", "e002", "e003", "e004", "e005", "e006", "e007", "e008", "e009"),
 			emit(2, 0, "d0", "d1"),
 		}})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		vOld := view(t, m)
 
 		// Delete 5 of 8 in seg 0 (<50% compactable) and drop stream 2; checkpoint so durable == 2.
@@ -593,7 +599,7 @@ func TestLockWindowW4StreamReclaim(t *testing.T) {
 			deleteEvents(1, 0, 5),
 			dropStream(2),
 		}})
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 
 		// Advance to LSN 3 so a View pinned at LSN 3 has minOpen == 3 > deleteLSN 2,
 		// letting vOld.Close() execute real compaction + dropped-stream removal!
@@ -753,7 +759,7 @@ func (fe *faultEnv) assertBrokenOnceNoPostWrites(t *testing.T, wantErr error) {
 func assertCleanReopen(t *testing.T, disk *vfs.Mem, segSize int64, commits [][]byte, wantDigest statemachine.Digest) {
 	t.Helper()
 	m, err := statemachine.Open(disk, umDir, statemachine.Options{
-		Tables:            kv.Options{Clock: clock.Real{}},
+		Tables:            kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})},
 		StreamSegmentSize: segSize,
 	})
 	if err != nil {
@@ -793,8 +799,9 @@ func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 				fe := newFaultEnv(func(class vfs.Class, path string) bool {
 					return class == vfs.ClassSync && strings.HasPrefix(path, tc.prefix)
 				})
+				ex := backgroundtest.New(t, clock.Real{})
 				m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-					Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+					Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 					StreamSegmentSize: smallSegments,
 				})
 				if err != nil {
@@ -808,7 +815,7 @@ func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 				if err := m.Apply(1, e1); err != nil {
 					t.Fatalf("Apply(1): %v", err)
 				}
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 				if err := m.Apply(2, e2); err != nil {
 					t.Fatalf("Apply(2): %v", err)
 				}
@@ -818,7 +825,7 @@ func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 				if err := m.Checkpoint(); !errors.Is(err, errInjectedFault) {
 					t.Fatalf("Checkpoint = %v, want %v", err, errInjectedFault)
 				}
-				synctest.Wait()
+				ex.RunUntilQuiet()
 				_ = m.Close()
 				fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
 				assertCleanReopen(t, fe.mem.Clone(), smallSegments, [][]byte{e1, e2}, ref2)
@@ -835,8 +842,9 @@ func TestFaultMatrixF2AfterFlushCPartUnlink(t *testing.T) {
 		fe := newFaultEnv(func(class vfs.Class, path string) bool {
 			return class == vfs.ClassWrite && strings.HasPrefix(path, filepath.Join(umDir, "columnar")+"/") && strings.HasSuffix(path, ".cpart")
 		})
+		ex := backgroundtest.New(t, clock.Real{})
 		m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 			StreamSegmentSize: smallSegments,
 		})
 		if err != nil {
@@ -847,7 +855,7 @@ func TestFaultMatrixF2AfterFlushCPartUnlink(t *testing.T) {
 		if err := m.Apply(1, e1); err != nil {
 			t.Fatalf("Apply(1): %v", err)
 		}
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		if err := m.Apply(2, e2); err != nil {
 			t.Fatalf("Apply(2): %v", err)
 		}
@@ -857,7 +865,7 @@ func TestFaultMatrixF2AfterFlushCPartUnlink(t *testing.T) {
 		if err := m.Checkpoint(); err != nil {
 			t.Fatalf("Checkpoint (before async afterFlush unlink): %v", err)
 		}
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		_ = m.Close()
 		fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
 		assertCleanReopen(t, fe.mem.Clone(), smallSegments, [][]byte{e1, e2}, ref2)
@@ -917,8 +925,9 @@ func TestFaultMatrixF3AfterFlushStreamReclaim(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				fe := newFaultEnv(tc.match)
+				ex := backgroundtest.New(t, clock.Real{})
 				m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-					Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+					Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 					StreamSegmentSize: tc.segSize,
 				})
 				if err != nil {
@@ -929,7 +938,7 @@ func TestFaultMatrixF3AfterFlushStreamReclaim(t *testing.T) {
 				if err := m.Apply(1, e1); err != nil {
 					t.Fatalf("Apply(1): %v", err)
 				}
-				checkpointAndWait(t, m)
+				checkpointAndWait(t, ex, m)
 				if err := m.Apply(2, e2); err != nil {
 					t.Fatalf("Apply(2): %v", err)
 				}
@@ -939,7 +948,7 @@ func TestFaultMatrixF3AfterFlushStreamReclaim(t *testing.T) {
 				if err := m.Checkpoint(); err != nil {
 					t.Fatalf("Checkpoint: %v", err)
 				}
-				synctest.Wait()
+				ex.RunUntilQuiet()
 				_ = m.Close()
 				fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
 				assertCleanReopen(t, fe.mem.Clone(), tc.segSize, [][]byte{e1, e2}, ref2)
@@ -957,8 +966,9 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			fe := newFaultEnv(func(class vfs.Class, path string) bool {
 				return class == vfs.ClassWrite && strings.HasPrefix(path, filepath.Join(umDir, "columnar")+"/") && strings.HasSuffix(path, ".cpart")
 			})
+			ex := backgroundtest.New(t, clock.Real{})
 			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 				StreamSegmentSize: smallSegments,
 			})
 			if err != nil {
@@ -969,17 +979,17 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 			v := view(t, m) // pins the .cpart so Checkpoint 2 cannot unlink it yet
 			if err := m.Apply(2, e2); err != nil {
 				t.Fatalf("Apply(2): %v", err)
 			}
 			ref2 := digest(t, m)
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			fe.armed.Store(true)
 			_ = v.Close()
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			_ = m.Close()
 			fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
 			assertCleanReopen(t, fe.mem.Clone(), smallSegments, [][]byte{e1, e2}, ref2)
@@ -991,8 +1001,9 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			fe := newFaultEnv(func(class vfs.Class, path string) bool {
 				return class == vfs.ClassWrite && strings.HasPrefix(path, filepath.Join(umDir, "streams")+"/") && strings.HasSuffix(path, "-00000000.seg")
 			})
+			ex := backgroundtest.New(t, clock.Real{})
 			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 				StreamSegmentSize: smallSegments,
 			})
 			if err != nil {
@@ -1003,19 +1014,19 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 			v := view(t, m)
 			if err := m.Apply(2, e2); err != nil {
 				t.Fatalf("Apply(2): %v", err)
 			}
 			ref2 := digest(t, m)
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			fe.armed.Store(true)
 			if err := v.Close(); !errors.Is(err, errInjectedFault) {
 				t.Fatalf("View.Close = %v, want %v", err, errInjectedFault)
 			}
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			_ = m.Close()
 			fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
 			assertCleanReopen(t, fe.mem.Clone(), smallSegments, [][]byte{e1, e2}, ref2)
@@ -1027,8 +1038,9 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			fe := newFaultEnv(func(class vfs.Class, path string) bool {
 				return class == vfs.ClassWrite && strings.HasPrefix(path, filepath.Join(umDir, "streams")+"/") && strings.HasSuffix(path, ".tmp")
 			})
+			ex := backgroundtest.New(t, clock.Real{})
 			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 				StreamSegmentSize: 120,
 			})
 			if err != nil {
@@ -1039,19 +1051,19 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 			v := view(t, m)
 			if err := m.Apply(2, e2); err != nil {
 				t.Fatalf("Apply(2): %v", err)
 			}
 			ref2 := digest(t, m)
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			fe.armed.Store(true)
 			if err := v.Close(); !errors.Is(err, errInjectedFault) {
 				t.Fatalf("View.Close = %v, want %v", err, errInjectedFault)
 			}
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			_ = m.Close()
 			fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
 			assertCleanReopen(t, fe.mem.Clone(), 120, [][]byte{e1, e2}, ref2)
@@ -1067,8 +1079,9 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 	t.Run("F5a ScanColumnar bit-flip corruption", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fe := newFaultEnv(nil)
+			ex := backgroundtest.New(t, clock.Real{})
 			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 				StreamSegmentSize: smallSegments,
 			})
 			if err != nil {
@@ -1079,7 +1092,7 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 			cleanBackup := fe.mem.Clone()
 			refM := build(t, entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
 			ref1 := digest(t, refM)
@@ -1116,7 +1129,7 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 				t.Fatalf("ScanColumnar on bit-flipped .cpart = %v, want ErrDataCorrupted", err)
 			}
 			_ = v.Close()
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			_ = m.Close()
 			fe.assertBrokenOnceNoPostWrites(t, diskerr.ErrDataCorrupted)
 			assertCleanReopen(t, cleanBackup, smallSegments, [][]byte{e1}, ref1)
@@ -1126,8 +1139,9 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 	t.Run("F5b StreamEvent bit-flip corruption", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fe := newFaultEnv(nil)
+			ex := backgroundtest.New(t, clock.Real{})
 			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 				StreamSegmentSize: smallSegments,
 			})
 			if err != nil {
@@ -1137,7 +1151,7 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 			cleanBackup := fe.mem.Clone()
 			ref1 := digest(t, m)
 
@@ -1162,7 +1176,7 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 				t.Fatalf("StreamEvent on bit-flipped .seg = %v, want ErrDataCorrupted", err)
 			}
 			_ = v.Close()
-			synctest.Wait()
+			ex.RunUntilQuiet()
 			_ = m.Close()
 			fe.assertBrokenOnceNoPostWrites(t, diskerr.ErrDataCorrupted)
 			assertCleanReopen(t, cleanBackup, smallSegments, [][]byte{e1}, ref1)
@@ -1172,8 +1186,9 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 	t.Run("F5c context.Canceled fires OnBroken zero times", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fe := newFaultEnv(nil)
+			ex := backgroundtest.New(t, clock.Real{})
 			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, OnBroken: fe.onBroken},
+				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
 				StreamSegmentSize: smallSegments,
 			})
 			if err != nil {
@@ -1184,7 +1199,7 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 			if err := m.Apply(1, e1); err != nil {
 				t.Fatalf("Apply(1): %v", err)
 			}
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 
 			v := view(t, m)
 			// Cancel from Select callback.
@@ -1212,7 +1227,7 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 			if err := m.Apply(2, e2); err != nil {
 				t.Fatalf("Apply(2) after context.Canceled: %v", err)
 			}
-			checkpointAndWait(t, m)
+			checkpointAndWait(t, ex, m)
 			ref2 := digest(t, m)
 			if err := m.Close(); err != nil {
 				t.Fatalf("Close after context.Canceled: %v", err)

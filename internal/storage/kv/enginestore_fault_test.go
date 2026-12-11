@@ -5,7 +5,9 @@ package kv_test
 // The failure tests of the store on the storage engine. Each fails one
 // operation of the disk, the n-th of its class, for each n that the work of
 // the test reaches. The tests run in bubbles of testing/synctest: a goroutine
-// of the store that stays after the bubble ends fails the test.
+// of the store that stays after the bubble ends fails the test. The stores
+// run on an executor of backgroundtest, on a Virtual clock that the test
+// moves.
 
 import (
 	"bytes"
@@ -19,12 +21,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/storage/kv"
-	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
@@ -123,9 +125,10 @@ func (b *brokenCalls) thenErrs() []error {
 }
 
 // faultWork is the work of the failure tests: batches, flushes, merges, a
-// delete of a range, a View, and reads of the files. It returns the first
-// error of a call of the store.
-func faultWork(s *kv.EngineStore) error {
+// delete of a range, a View, and reads of the files. It runs the background
+// work of s on ex for a minute of v. It returns the first error of a call of
+// the store.
+func faultWork(t *testing.T, s *kv.EngineStore, ex *background.Executor, v *clock.Virtual) error {
 	for round := range 3 {
 		for i := range 60 {
 			var b kv.Batch
@@ -139,26 +142,25 @@ func faultWork(s *kv.EngineStore) error {
 			return err
 		}
 	}
-	v, err := s.View()
+	view, err := s.View()
 	if err != nil {
 		return err
 	}
 	var b kv.Batch
 	b.DeleteRange([]byte("key 00030"), []byte("key 00050"))
 	if err := s.Write(&b); err != nil {
-		return errors.Join(err, v.Close())
+		return errors.Join(err, view.Close())
 	}
-	if err := v.Scan(nil, nil, func([]byte, []byte) error { return nil }); err != nil {
-		return errors.Join(err, v.Close())
+	if err := view.Scan(nil, nil, func([]byte, []byte) error { return nil }); err != nil {
+		return errors.Join(err, view.Close())
 	}
-	if err := v.Close(); err != nil {
+	if err := view.Close(); err != nil {
 		return err
 	}
 	if err := s.Flush(); err != nil {
 		return err
 	}
-	waitVirtual(time.Minute)
-	synctest.Wait()
+	backgroundtest.RunFor(t, ex, v, time.Minute)
 	for i := range 60 {
 		if _, _, err := s.Get(fmt.Appendf(nil, "key %05d", i*5)); err != nil {
 			return err
@@ -189,13 +191,13 @@ type faultRun struct {
 func runFault(t *testing.T, class vfs.Class, n int) (run faultRun, failure error) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
-		failure = checkFault(class, n, &run)
+		failure = checkFault(t, class, n, &run)
 	})
 	return run, failure
 }
 
 // checkFault is the body of runFault in its bubble.
-func checkFault(class vfs.Class, n int, run *faultRun) error {
+func checkFault(t *testing.T, class vfs.Class, n int, run *faultRun) error {
 	inj := &nth{class: class, n: n}
 	var (
 		breaks   atomic.Int32
@@ -212,8 +214,11 @@ func checkFault(class vfs.Class, n int, run *faultRun) error {
 	var s *kv.EngineStore
 	calls.then = func() error { return s.Close() }
 	inj.set(true)
+	v := clock.NewVirtual(clock.Real{})
+	v.Freeze()
+	ex := backgroundtest.New(t, v)
 	var err error
-	s, err = kv.OpenWith(fsys, "kv", kv.Options{OnBroken: calls.on, Clock: clock.Real{}, Group: keyspace.Group}, &f)
+	s, err = kv.OpenWith(fsys, "kv", kv.Options{OnBroken: calls.on, Clock: v, Group: keyspace.Group, Executor: ex}, &f)
 	if err != nil {
 		run.seen, run.failed, _ = inj.state()
 		if !run.failed {
@@ -222,8 +227,8 @@ func checkFault(class vfs.Class, n int, run *faultRun) error {
 		return nil
 	}
 	inj.watch(func() bool { return breaks.Load() > 0 })
-	workErr := faultWork(s)
-	synctest.Wait()
+	workErr := faultWork(t, s, ex, v)
+	ex.RunUntilQuiet()
 	seen, failed, later := inj.state()
 	run.seen, run.failed = seen, failed
 	if !failed {
@@ -358,12 +363,12 @@ func TestASwitchThatRunsWhenAReadFailsComesBeforeTheBreak(t *testing.T) {
 				// With no cache of blocks, each Get reads its block from the
 				// disk.
 				f.BlockCacheSize = 0
-				first := openOwned(t, fsys, f, nil)
+				first, _, _ := openOwned(t, fsys, f, nil)
 				writeKeys(t, first, 0, 50)
 				if err := first.Close(); err != nil {
 					t.Fatal(err)
 				}
-				s := openOwnedBroken(t, fsys, f, calls.on)
+				s, ex, _ := openOwnedBroken(t, fsys, f, calls.on)
 				inj.watch(s.Broken)
 				// The first Get opens the data file, so that the Get with the
 				// failed read reads only a block, and waits with no lock held.
@@ -381,8 +386,9 @@ func TestASwitchThatRunsWhenAReadFailsComesBeforeTheBreak(t *testing.T) {
 				if !errors.Is(err, diskerr.ErrDataCorrupted) {
 					t.Fatalf("the Get with a failed read returned %v, want corrupted data", err)
 				}
-				waitVirtual(time.Minute)
-				synctest.Wait()
+				// The stage ends after the late switch, and the task reports the
+				// break.
+				ex.RunUntilQuiet()
 				if !fsys.switched.Load() {
 					t.Fatal("the switch of the manifest did not reach the disk")
 				}
@@ -407,20 +413,20 @@ func TestAFailedReadOnAnIdleStoreReachesTheTask(t *testing.T) {
 		fsys := vfs.NewFault(vfs.NewMem(), inj.inject)
 		calls := &brokenCalls{}
 		f := ownerFixed()
-		first := openOwned(t, fsys, f, nil)
+		first, _, _ := openOwned(t, fsys, f, nil)
 		writeKeys(t, first, 0, 50)
 		if err := first.Close(); err != nil {
 			t.Fatal(err)
 		}
-		s := openOwnedBroken(t, fsys, f, calls.on)
+		s, ex, _ := openOwnedBroken(t, fsys, f, calls.on)
 		v := view(t, s)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		inj.set(true)
 		_, _, err := v.Get([]byte("key 00003"))
 		if !errors.Is(err, diskerr.ErrDataCorrupted) {
 			t.Fatalf("the Get with a failed read returned %v, want corrupted data", err)
 		}
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if errs := calls.all(); len(errs) != 1 || !errors.Is(errs[0], err) {
 			t.Fatalf("after the failed read, OnBroken got %v, want the error of the read once", errs)
 		}
@@ -428,19 +434,6 @@ func TestAFailedReadOnAnIdleStoreReachesTheTask(t *testing.T) {
 			t.Fatalf("Close returned %v, want the first error", err)
 		}
 	})
-}
-
-// openOwnedBroken opens the store as openOwned does, with the function
-// OnBroken, and closes it at the end of the test, when the test did not
-// close it: a test that breaks the store expects any error of that Close.
-func openOwnedBroken(t *testing.T, fsys vfs.FS, f base.Fixed, onBroken func(error)) *kv.EngineStore {
-	t.Helper()
-	s, err := kv.OpenWith(fsys, "kv", kv.Options{OnBroken: onBroken, Clock: clock.Real{}, Group: keyspace.Group}, &f)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
 }
 
 // TestAWaitingWriteAndFlushReturnTheFirstError makes a Write and a Flush
@@ -454,12 +447,12 @@ func TestAWaitingWriteAndFlushReturnTheFirstError(t *testing.T) {
 		f.MemtableSize = 16 << 10
 		calls := &brokenCalls{}
 		fsys := vfs.NewFault(space, inj.inject)
-		first := openOwned(t, fsys, f, nil)
+		first, _, _ := openOwned(t, fsys, f, nil)
 		writeKeys(t, first, 0, 20)
 		if err := first.Close(); err != nil {
 			t.Fatal(err)
 		}
-		s := openOwnedBroken(t, fsys, f, calls.on)
+		s, ex, _ := openOwnedBroken(t, fsys, f, calls.on)
 		space.set(0)
 		i := 1000
 		for stats(t, s).WriteBufferBytes < 2*f.MemtableSize {
@@ -488,7 +481,7 @@ func TestAWaitingWriteAndFlushReturnTheFirstError(t *testing.T) {
 		if cerr := s.Close(); !errors.Is(cerr, err) {
 			t.Errorf("Close returned %v, want the first error", cerr)
 		}
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		if errs := calls.all(); len(errs) != 1 {
 			t.Errorf("OnBroken ran %d times, want once", len(errs))
 		}
@@ -521,7 +514,7 @@ func TestAFailedStepOfTheTaskReportsTheBreak(t *testing.T) {
 	})
 	t.Cleanup(func() { kv.SetStepHook(nil) })
 	var broken brokenLog
-	s, ex, v := openOnExecutor(t, fsys, broken.on)
+	s, ex, v := openOwnedBroken(t, fsys, ownerFixed(), broken.on)
 	writeKeys(t, s, 0, 100)
 	flush(t, s)
 	writeKeys(t, s, 50, 100)

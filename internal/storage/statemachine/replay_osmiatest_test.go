@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 // TestAStartReplaysTheMemPartsBeforeItGivesAView applies appends whose rows
@@ -31,7 +32,7 @@ func TestAStartReplaysTheMemPartsBeforeItGivesAView(t *testing.T) {
 		}
 	}
 	rec := vfs.NewRecording(vfs.NewMem())
-	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}}})
+	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +53,7 @@ func TestAStartReplaysTheMemPartsBeforeItGivesAView(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m = openMachine(t, disk, 0)
+	m, _ = openMachine(t, disk, 0)
 	if m.AppliedLSN() != 1 || m.StateLSN() != 5 {
 		t.Fatalf("the Machine starts at LSN %d with its table / state layer at LSN %d, want 1 and 5", m.AppliedLSN(), m.StateLSN())
 	}

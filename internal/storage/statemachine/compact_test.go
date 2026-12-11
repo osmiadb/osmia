@@ -48,19 +48,19 @@ func compactionHistory() (before, after []entry) {
 func TestTheDigestDoesNotDependOnCompactionOrRemoval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		before, after := compactionHistory()
-		plain := openMachine(t, vfs.NewMem(), tenEvents)
+		plain, _ := openMachine(t, vfs.NewMem(), tenEvents)
 		applyAll(t, plain, append(slices.Clone(before), after...)...)
 		want := digest(t, plain)
 
 		fsys := vfs.NewMem()
-		m := openMachine(t, fsys, tenEvents)
+		m, ex := openMachine(t, fsys, tenEvents)
 		applyAll(t, m, before...)
 		v := view(t, m)
 		applyAll(t, m, after...)
 		if got := digest(t, m); got != want {
 			t.Fatalf("before the compaction, the digest is %x, want %x", got, want)
 		}
-		checkpointAndWait(t, m)
+		checkpointAndWait(t, ex, m)
 		files := segmentFiles(t, fsys)[fmt.Sprintf("%020d", 1)]
 		compacted := []string{"00000000000000000000-00000000.seg", "00000000000000000000-00000001.seg", "00000000000000000020-00000000.seg"}
 		if !slices.Equal(files, compacted) {
@@ -73,7 +73,7 @@ func TestTheDigestDoesNotDependOnCompactionOrRemoval(t *testing.T) {
 			t.Errorf("the View before the deletion read %q, %v at position 6, want 06", ev, err)
 		}
 		closeView(t, v)
-		synctest.Wait()
+		ex.RunUntilQuiet()
 		files = segmentFiles(t, fsys)[fmt.Sprintf("%020d", 1)]
 		compacted = compacted[1:]
 		if !slices.Equal(files, compacted) {
@@ -93,7 +93,7 @@ func TestTheDigestDoesNotDependOnCompactionOrRemoval(t *testing.T) {
 		if err := m.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		again := openMachine(t, fsys, tenEvents)
+		again, _ := openMachine(t, fsys, tenEvents)
 		if got := digest(t, again); got != want {
 			t.Fatalf("after the Machine opened again, the digest is %x, want %x", got, want)
 		}

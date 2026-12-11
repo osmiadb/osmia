@@ -119,7 +119,7 @@ func owe(t *testing.T, pool *kv.Pool, ex *background.Executor, bytes uint64) {
 func TestAPaceOfThePoolWaitsNoLongerThanItselfWhenTheClockGoesBackAndStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := newPool(t, pacedFixed())
-		ex := sharedExecutorOn(t, backAndStopped())
+		ex := freeExecutorOn(t, backAndStopped())
 		owe(t, pool, ex, 1<<20)
 		next := newTurnTaker(t, ex, pool, "next", 0)
 		next.task.Wake()
@@ -140,7 +140,8 @@ func TestAPaceOfThePoolWaitsNoLongerThanItselfWhenTheClockGoesBackAndStops(t *te
 // store on a clock that went back by two hours and stopped, and flushes it
 // twice. Each flush is urgent, and the merge of the two runs of level 0 that
 // follows waits for the pace of the flush, and of the Pool. Both are a few
-// milliseconds, so the merge runs within a second.
+// milliseconds, so the merge runs within a second. The store runs on the
+// executor that Open makes, in the free mode, as in the server.
 func TestTheStepsOfAStoreRunAfterTheirPaceWhenTheClockGoesBackAndStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := pacedFixed()

@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
 func TestCommitStageHooksFireInOrder(t *testing.T) {
@@ -34,7 +35,7 @@ func TestCommitStageHooksFireInOrder(t *testing.T) {
 	defer statemachine.SetCommitHook(nil)
 
 	m, err := statemachine.Open(vfs.NewMem(), "state", statemachine.Options{
-		Tables:            kv.Options{Clock: clock.Real{}},
+		Tables:            kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})},
 		StreamSegmentSize: smallSegments,
 	})
 	if err != nil {

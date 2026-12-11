@@ -195,12 +195,17 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 
 * 監査イベントは、`category` が `audit`、`event` が `audit`、`level` が `info` の行である。
 * トランザクションおよび `StartJob` で送る対象の文（[監査](security.ja.md#監査)）は、そのコミットまたはジョブ登録が確定したときに、文ごとに 1 行を出す（`dry_run = true` の実行や、アボート・失敗したリクエストの文は出さない）。
-* 運用制御の文は、成功したときに 1 行を出す。失敗した文は、出さない。
+* 運用制御（`Control`）およびジョブ制御（`ControlJob`）の文は、その呼び出しによって実際に状態が変化したとき（`changed = true`：`DROP OUTBOX` では `count >= 1` のとき）に 1 行を出す。すでに目標の状態にあって変化しなかった呼び出し（`changed = false`）と、失敗した文は、出さない。
 * `--log-level` に関係なく、常に出す。
 * 行のフィールドの一覧は [`defs/events.txtpb`](../../defs/events.txtpb)（`audit`）にある。
 
 * `role_names`、`token_name`、`token_issuer_name`、`subject` の意味は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の列と同じである。
-* リクエストに `tenant` を指定したトランザクションで監査対象の文（`FENCE TENANT`・`UNFENCE TENANT`）がコミットしたときは、そのリクエストの `tenant_type`（`<名前空間>.<型名>`）と正規化後の `tenant`（テナント ID）もあわせて出力する（`tenant` を持たない `ExecuteCatalogTx` や `Control` の監査イベントでは省略する。実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) の `audit` に加える）。
+* `statement` はパラメータ値やリテラルを除いた文を記録するため、[エラーとログに書かないもの](#エラーとログに書かないもの)が許可する対象識別子をあわせて構造化フィールドとして出力する（該当しない文では省略する。実装する各 Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) の `audit` に加える）。
+  * `tenant_type`（`<名前空間>.<型名>`）と正規化後の `tenant`（テナント ID）：リクエストに `tenant` を指定した `FENCE TENANT`・`UNFENCE TENANT` と単一テナントの `ControlJob`、および SQL でテナントを指定する `ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`。
+  * `job_id`：監査対象の `StartJob` 登録および `ControlJob`（`{ PAUSE | RESUME | KILL } JOB`）。
+  * `query_id`：`KILL QUERY` で強制終了した実行 ID。
+  * `node_id`・`shard_id`：ノードやシャードを対象とする `ALTER CLUSTER`。
+  * `count`：`DROP OUTBOX` が破棄したイベント件数。
 * `subject` は、アプリが決める値ではなく、認証基盤が実行者を見分けるために付ける ID である。監査の目的は、誰が変えたかを残すことなので、監査イベントには書く。監査イベント以外のログの行には、書かない。
 * 拒否された操作と、認証の失敗は、監査イベントにしない。件数は、`/metrics` で分かる。認証の失敗は、原因ごとに数える（[認証の失敗](security.ja.md#認証の失敗)）。1 回ごとに行を出すと、ログの量が、外から送られるリクエストの数で決まってしまうためである（[量](#量)）。
 

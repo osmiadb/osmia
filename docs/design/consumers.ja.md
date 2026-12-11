@@ -441,5 +441,5 @@ Consumer の配信を、一時的に止める。依存先の障害の間に処�
 * `Consume` ストリームは、切らない。
 * `SEEK CONSUMER`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()` は、止めている間も実行できる。
 * 止めた状態は、再起動、リーダーの交代、復元の後も変わらない。
-* 止まっている Consumer への `PAUSE CONSUMER` と、止まっていない Consumer への `RESUME CONSUMER` は、エラー（`INVALID_STATE`）とする。
+* すでに止まっている Consumer への `PAUSE CONSUMER` と、すでに動いている Consumer への `RESUME CONSUMER` はエラーとせず、`paused_at` を書き換えずに現在のカタログ版が全データシャードへ適用済みであることを確認してから `changed = false` で成功を返す（新たに状態を切り替えたときは `changed = true`。通信断後の再送や複数ワーカーからの同時一時停止でも、成功を返した時点で `EV-10` が成り立つ）。
 * 状態は、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) で見られる。

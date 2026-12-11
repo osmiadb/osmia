@@ -212,14 +212,14 @@ DROP OUTBOX TO TENANT shop.shop_id '019512ef-0000-7000-8000-000000000002';
 DROP OUTBOX FROM GLOBAL ON shop.card_refresh;
 ```
 
-いずれもインスタンス・シャード横断の運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限はテナントに縛られていない認証情報の `admin` ロール（テナントに縛られた JWT からは `PERMISSION_DENIED`。[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）とし、実行時は監査イベントを出力する（[監査](security.ja.md#監査)）。
+いずれもインスタンス・シャード横断の運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限はテナントに縛られていない認証情報の `admin` ロール（テナントに縛られた JWT からは `PERMISSION_DENIED`。[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）とし、実際に状態が変化したとき（`changed = true`）は監査イベントを出力する（[監査](security.ja.md#監査)）。
 
 * **非破壊の一時停止（`PAUSE OUTBOX` / `RESUME OUTBOX`）：**
   * インシデント調査や下流軸の切り分け時に、イベントを破棄せず全シャードの Outbox バックグラウンド配送だけを一時停止する（インスタンス全体のバックグラウンド処理をまとめて止める場合は [`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) を使う）。
   * `PAUSE OUTBOX` は Meta Shard のカタログで停止状態を確定し、全データシャードへ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。停止中も送信元トランザクションの `EMIT ASYNC INTO` は Outbox 容量上限の範囲で通常どおりコミットでき、`RESUME OUTBOX` でコミット順を保ったまま配送を再開する。
-  * 止めた状態は再起動・リーダー交代・復元・複製の後も保たれ、[`system.server`](system-views.ja.md#systemserver) の `outbox_paused` と `osmia_outbox_paused` 指標で確認できる。すでに止まっているときの `PAUSE OUTBOX` と、止まっていないときの `RESUME OUTBOX` は `INVALID_STATE` とする。
+  * 止めた状態は再起動・リーダー交代・復元・複製の後も保たれ、[`system.server`](system-views.ja.md#systemserver) の `outbox_paused` と `osmia_outbox_paused` 指標で確認できる。すでに止まっているときの `PAUSE OUTBOX` と、すでに動いているときの `RESUME OUTBOX` はエラーとせず、現在のカタログ版が全データシャードへ適用済みであることを確認してから `changed = false` で成功を返す（新たに切り替えたときは `changed = true`）。
 * **滞留イベントの手動破棄（`DROP OUTBOX`）：**
-  * 宛先 Stream または Queue の恒久的な満杯や、単一テナントの上書き復元（[`osmia import`](cli.ja.md#osmia-export-と-osmia-import) の `--discard-incoming-outbox`）において、未配送の Outbox イベントを明示的に破棄する。破棄した合計件数を `ControlResponse.count`（[文の結果](sql.ja.md#文の結果)）で返すとともに `osmia_outbox_discarded_events_total`（`reason = 'manual_drop'`）に記録する。
+  * 宛先 Stream または Queue の恒久的な満杯や、単一テナントの上書き復元（[`osmia import`](cli.ja.md#osmia-export-と-osmia-import) の `--discard-incoming-outbox`）において、未配送の Outbox イベントを明示的に破棄する。破棄した合計件数を `ControlResponse.count` で返し、`1` 件以上破棄したときは `changed = true`、該当する未配送イベントが `0` 件だったときは `changed = false` を返す（[文の結果](sql.ja.md#文の結果)）とともに、破棄分を `osmia_outbox_discarded_events_total`（`reason = 'manual_drop'`）に記録する。対象テナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断中であっても（`fence_token` なしで）、[`PAUSE OUTBOX`](#outbox-の一時停止と手動破棄) や [`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) の間であっても、また対象シャードが [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) の間であっても実行できる。
   * `<型名>` は[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の定数式またはパラメータとし、`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。`ON <stream|queue>` を指定した場合は、宛先がその Stream または Queue である未配送 Outbox イベントだけを破棄する（対象が存在しないか Stream でも Queue でもない場合は `OBJECT_NOT_FOUND`、`TO GLOBAL` に `TENANT KEY` 対象を指定した場合、または `TO TENANT <型名> <式>` にグローバル対象もしくは `<型名>` と異なるテナント型の対象を指定した場合は `INVALID_REQUEST` とする）。
   * `FROM TENANT <型名> <式>` は指定した送信元テナントの担当 Tenant Shard に、`FROM GLOBAL` は Global Shard に残っている該当の未配送送信 Outbox イベントをすべて破棄する。
   * `TO TENANT <型名> <式>`（または `TO GLOBAL`）は、クラスタ内の全データシャード（全 Tenant Shard および Global Shard）に対して、指定した宛先テナント（または Global Shard）へ向かうその時点の該当未配送 Outbox イベントをすべて破棄してから成功を返す。応答しないシャードがある場合はエラーを返し、同じ文を再実行して冪等に完了できる。

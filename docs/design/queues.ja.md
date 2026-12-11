@@ -113,7 +113,7 @@ RESUME QUEUE email.welcome_jobs;
 
 * Queue の配信を一時的に止める運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は対象 Queue の `PAUSE` 権限である（[権限](security.ja.md#権限)）。
 * `PAUSE QUEUE` は Meta Shard で確定した後、全データシャードへ停止を通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。成功を返した後、`RESUME QUEUE` まで、その Queue はどのシャードからも配信しない（`EV-10`）。
-* 配信中イベントの決着・`EXTEND` 受付、停止中の `ack_wait` 期限経過、`EMIT` の受付、`INSERT INTO dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`、`Consume` ストリームを維持する振る舞い、およびすでに同状態にあるときの `INVALID_STATE` は、[`PAUSE / RESUME CONSUMER`](consumers.ja.md#一時停止) と同じである。状態は [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で見られる。
+* 配信中イベントの決着・`EXTEND` 受付、停止中の `ack_wait` 期限経過、`EMIT` の受付、`INSERT INTO dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`、`Consume` ストリームを維持する振る舞い、およびすでに同状態にあるときの全シャード適用確認バリア付き収束応答（`changed = false`）は、[`PAUSE / RESUME CONSUMER`](consumers.ja.md#一時停止) と同じである。状態は [`system.queue_stats`](system-views.ja.md#systemqueue_stats) で見られる。
 
 ## Queue から Stream への移行
 

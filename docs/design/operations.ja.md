@@ -126,7 +126,7 @@
 
 * `osmia_build_info` のラベルは、[`osmia version`](cli.ja.md#osmia-version) の同じ名前の項目と同じ値である。障害の報告で、どのビルドかを、動いているサーバーから答えられるようにするためである。
 * `kind` の値は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の `kind` と同じである。ジョブの塊のトランザクションは、`'JOB'` とする。
-* `method` の値は、RPC の名前である（`ExecuteTx`、`ExecuteCatalogTx`、`StartJob` など）。
+* `method` の値は、RPC の名前である（`ExecuteTx`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Control` など）。
 * **Stream・Queue・Consumer の共通監視指標：** Stream と Queue のバッファ保持・イベント発行は `object_type`（`"STREAM"` または `"QUEUE"`）・`schema_name`・`object_name` をラベルとする `osmia_buffer_events`・`osmia_buffer_size_bytes`・`osmia_buffer_max_size_bytes`・`osmia_emitted_events_total`（同期 `EMIT INTO`、`Schedule`、および Outbox から到着した `EMIT ASYNC INTO` の宛先格納確定分）に統一し、Consumer と Queue の配信・決着・DLQ・完了記録は `object_type`（`"CONSUMER"` または `"QUEUE"`）・`schema_name`・`object_name` をラベルとする `osmia_delivery_workers`・`osmia_delivery_pending_events`・`osmia_delivery_inflight_events`（`state` ラベル `"INFLIGHT"`・`"RETRY_WAITING"`・`"DEFERRED"` 付き）・`osmia_delivery_oldest_pending_age_seconds`・`osmia_delivery_blocked_ordering_keys`・`osmia_delivery_paused`・`osmia_delivered_events_total`（先送り後の再配信を含む）・`osmia_settled_events_total`（`action` に `'DEFER'` を含む）・`osmia_expired_deliveries_total`・`osmia_dead_lettered_events_total`（`dead_letter_reason` に `'MAX_DEFER'` を含む）・`osmia_dead_letter_events`・`osmia_dead_letter_size_bytes`・`osmia_dead_letter_dropped_events_total`・`osmia_redriven_events_total`・`osmia_completed_events`・`osmia_completed_size_bytes` に統一する（Stream の `max_age` や `DROP_OLDEST` により未消費のまま消えた件数だけを Consumer 固有の `osmia_consumer_dropped_unconsumed_events_total` で数え、旧 `osmia_stream_unmatched_*` および廃止した `Settle` RPC 専用の `osmia_settle_failures_total` は除く。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
 * `osmia_disk_space_low` の見込みの立て方は、[ディスクの空きと書き込みの失敗](#ディスクの空きと書き込みの失敗)にある。
 * `osmia_schedule_skipped_total` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。`osmia_schedule_overdue_seconds` は、書けずに待っている予定の時刻からの経過秒数を示す。どちらもラベルは `schema_name` と `schedule_name` である。
@@ -146,7 +146,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、`CANCEL`、通常テーブルの行の `TTL` と Append-Only テーブルの `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、`CANCEL`、通常テーブルの行の `TTL` と Append-Only テーブルの `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、進行中の処理や自律書き込みを止める制御操作（`KILL QUERY`、`ControlJob` の `PAUSE JOB` と `KILL JOB`、`PAUSE { BACKGROUND | OUTBOX | SCHEDULE | CONSUMER | QUEUE }`）と容量確保・退避のためのクラスタ操作（`ALTER CLUSTER { ADD NODE | REMOVE NODE | TRANSFER LEADER | REMOVE LEARNER }`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step、および `ControlJob` の `RESUME JOB` は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。
@@ -213,12 +213,12 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 障害調査、マイグレーションのリハーサル、ステージング環境への物理複製において、外部通知ワーカーへの配信や定期発火・TTL 削除が勝手に進んで証拠状態が変わってしまうのを防ぐため、**インスタンス全体の自律バックグラウンド処理を 1 つのカタログ状態 `background_paused` で静止・再開する機構**と、**最初から静止状態で独立インスタンスを作る `osmia clone`** を提供する（`OP-4`）。
 
 * **バックグラウンド静止（`PAUSE BACKGROUND` / `RESUME BACKGROUND`、`--quiesce`）：**
-  * `PAUSE BACKGROUND` と `RESUME BACKGROUND` は運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限はテナントに縛られていない認証情報の `admin` ロール（テナントに縛られた JWT からは `PERMISSION_DENIED`。[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）とし、監査イベントを出力する。
-  * `PAUSE BACKGROUND` は Meta Shard のカタログで `background_paused = TRUE` を確定した後、全データシャード（Global Shard および全 Tenant Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、静止していないときの `RESUME BACKGROUND` は `INVALID_STATE` とする。
+  * `PAUSE BACKGROUND` と `RESUME BACKGROUND` は運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限はテナントに縛られていない認証情報の `admin` ロール（テナントに縛られた JWT からは `PERMISSION_DENIED`。[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）とし、実際に状態が切り替わったとき（`changed = true`）は監査イベントを出力する。
+  * `PAUSE BACKGROUND` は Meta Shard のカタログで `background_paused = TRUE` を確定した後、全データシャード（Global Shard および全 Tenant Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、すでに静止が解けているときの `RESUME BACKGROUND` はエラーとせず（すでに動いているときに Schedule の再開起点を書き換えることもせず）、現在のカタログ版が全データシャードへ適用済みであることを確認してから `changed = false` で成功を返す（新たに切り替えたときは `changed = true`）。
   * サーバー起動フラグ `--quiesce`（実装する Milestone で [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) に加える）を指定して起動した場合、または `osmia restore --quiesce` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
   * **`background_paused = TRUE` の間に止まる処理と動く処理：**
     * **止まる自律遷移（`OP-4`）：** Consumer および Queue への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（通常テーブルの行・列の `TTL`、Append-Only テーブルの `max_age` 削除、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
-    * **通常どおり動く処理：** クライアントが明示的に送る `Query`、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`、`Extend`、`Control`、Raft レプリケーション、WAL のチェックポイント、および物理ストレージのコンパクション。そのため、静止させた複製 DB の上で状態を SQL で調査したり、マイグレーションや修復 DML をそのまま検証したりできる。
+    * **通常どおり動く処理：** クライアントが明示的に送る `Query`、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Extend`、`Control`、Raft レプリケーション、WAL のチェックポイント、および物理ストレージのコンパクション。そのため、静止させた複製 DB の上で状態を SQL で調査したり、マイグレーションや修復 DML をそのまま検証したりできる。
 * **物理インスタンス複製（`osmia clone`）：**
   * `osmia clone --from <接続先アドレスまたは停止中データディレクトリ> --data-dir <新しいディレクトリ>` は、バックアップストレージ（`--backup-url`）を経由せずに、稼働中のサーバー（`admin` ロールが必要）または停止中のローカルデータディレクトリから、新しい独立インスタンスのデータディレクトリを直接作成する（[CLI](cli.ja.md#osmia-clone)）。
   * 稼働中サーバーからのオンライン複製では、各シャードのチェックポイントと追従 WAL を転送し、すべてのシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む整合した Meta Shard 位置まで揃えて再生する（元のサーバーの読み書きは止めない）。
@@ -288,7 +288,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
     * 理由：扱えるより新しいフォーマットのデータディレクトリでは、起動しない（下の古いバイナリの規則）。この検査は、ストレージエンジンがマニフェストの他の部分を読む前に行う（[起動とクラッシュ](storage-engine.ja.md#起動とクラッシュ)）。KV Store のマニフェストは、永続した状態の根なので、その版が、状態のフォーマットを表す（[責務と、その境界](architecture.ja.md#責務とその境界)）。
   * WAL のエントリのフォーマットは、ログの中の位置で決まる。finalize のエントリより後のエントリは、すべて新しいフォーマットである。フォーマットは、エントリを追記するときに決まる。確定や適用のときには決まらない。
     * 理由：WAL は、State Machine が適用する前に、エントリを追記する。適用で境目を決めると、境目が、ノードごとの適用の速さで変わる。ログの中の位置で決めると、同じログを持つノードは、同じ境目を持つ（[不変条件](architecture.ja.md#不変条件)の OP-3）。
-  * Multi-Raft 構成では、`ALTER CLUSTER FINALIZE UPGRADE` が Meta Shard で目標フォーマットを確定すると、各データシャード のリーダーが自シャードの Raft ログへ finalize エントリと移行エントリを順に流す。全シャード（Meta Shard と全データシャード）の移行エントリが確定した時点でインスタンス全体の finalize が完了する。
+  * Multi-Raft 構成では、`ALTER CLUSTER FINALIZE UPGRADE` が Meta Shard で目標フォーマットを確定すると、各データシャードのリーダーが自シャードの Raft ログへ finalize エントリと移行エントリを順に流す。全シャード（Meta Shard と全データシャード）の移行エントリが確定した時点でインスタンス全体の finalize が完了する。すでに現在のバイナリが扱うフォーマットまで finalize が完了している場合、または前回の `FINALIZE UPGRADE` が Meta Shard で目標フォーマットを確定した後に通信断等で応答を失っていた場合は、全シャードの移行エントリ完了を確認したうえで `changed = false` で成功を返す。
   * ノード共有 CommitLog には複数シャードのエントリが混在するため、フォーマットの版は CommitLog セグメント全体ではなくレコード（シャードエントリ）単位で保持する。各シャードの Raft ログ内では、finalize のエントリより後のエントリがすべて新しいフォーマットになる。
   * リーダーは、自シャードの finalize エントリより後に提案するエントリを新しいフォーマットで作る。確定していない末尾が切り詰められて finalize エントリが取り消された場合は、その後に追記するエントリは古いフォーマットに戻る。
   * ノードは、新しく作るマニフェストを、`cluster_state` のフォーマットで書く。ファイルのヘッダの版と `cluster_state` が違う場合は、次のとおりである。

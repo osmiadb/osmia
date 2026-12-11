@@ -198,7 +198,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 * 与えた権限（`system.<ビュー名>` への `SELECT` を含む）は [`system.grants`](system-views.ja.md#systemgrants) で、ロールの入れ子は [`system.roles`](system-views.ja.md#systemroles) で見られる。
 * **認証情報のスコープとロール権限の直交性：**
   * 認証済みの各接続は、① **パーティションのスコープ**（テナント非束縛：[静的トークン](#静的トークン)、`tenant_type IS NULL` の `TOKEN ISSUER`、および認証なし起動時の接続。または単一テナント `(T_0, id_0)` 束縛：`tenant_type` と `tenant_claim` を持つ `TOKEN ISSUER` の JWT）と、② **ロールの権限**（付与されたロールの継承閉包および組み込みロール）の独立した 2 軸を持つ。
-  * 実行できる操作は常に**スコープとロール権限の積集合**で決まる。スコープは外側の到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx`・`StartJob`・`Consume`・`Control`・非テナントおよび横断のシステムビューには一切触れられない）だけを定め、その単一テナントスコープのデータ操作（`Query`・`ExecuteTx`・`Transaction`・`Extend`）の中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナントデータ文を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
+  * 実行できる操作は常に**スコープとロール権限の積集合**で決まる。スコープは外側の到達境界（テナント `(T_0, id_0)` に縛られた JWT は、たとえ `admin` や `monitor` ロールを持っていても `(T_0, id_0)` の外にある別テナント・Global Shard の直接操作・Meta Shard の `ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Consume`・`Control`・非テナントおよび横断のシステムビューには一切触れられない）だけを定め、その単一テナントスコープのデータ操作（`Query`・`ExecuteTx`・`Transaction`・`Extend`）の中でどの文・対象を実行できるかはロールの権限だけで決まる（JWT であること自体を理由に特定の単一テナントデータ文を一律拒否する例外規則は持たない。[設計原則](../principles.ja.md#設計原則)）。
 
 | 対象 | 権限 |
 | --- | --- |
@@ -213,7 +213,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してテーブル・Stream・Queue・システムビューに対するトランザクション、`Query`、`Extend`、および単一テナントの `StartJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。`Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に対するデータ操作リクエストと `Extend` では `ANY TENANT` を要さず、それ以外のテナントや `ExecuteCatalogTx`・`StartJob`・`Consume`・`Control` には `ANY TENANT` の有無にかかわらず到達できない） |
+| `ANY TENANT` | テナントに縛られていない認証情報が、そのテナント型の任意のテナント ID を `tenant` に指定してテーブル・Stream・Queue・システムビューに対するトランザクション、`Query`、`Extend`、ならびに単一テナントの `StartJob` および `ControlJob` を実行できる。`StartJob` の `START JOB CROSS TENANT ...` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録し、`ControlJob` でそれを操作できる。`Consume` でそのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue を購読できる（単一テナント `(T_0, id_0)` に縛られた JWT は、自身の `(T_0, id_0)` に対するデータ操作リクエストと `Extend` では `ANY TENANT` を要さず、それ以外のテナントや `ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Consume`・`Control` には `ANY TENANT` の有無にかかわらず到達できない） |
 | `CROSS TENANT SELECT` | テナントに縛られていない認証情報が、テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）を横断して読める |
 | `FENCE` | テナントに縛られていない認証情報が、対象テナントを指定したトランザクションでそのテナント型のテナントに対して `FENCE TENANT`（`REPLACE` を含む）および `UNFENCE TENANT`（`FORCE` を含む）を実行できる（同じテナント型の `ANY TENANT` は要らない） |
 | `PURGE` | テナントに縛られていない認証情報が、対象テナントを指定したトランザクションでそのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）を実行できる（同じテナント型の `ANY TENANT` は要らない） |
@@ -278,5 +278,5 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 ## 監査
 
-* ロール、トークン、トークン発行元、権限の変更と、DDL（`StartJob` で登録する `START JOB ALTER TABLE` を含む）と、全テナント横断の DML ジョブ登録（`START JOB CROSS TENANT`）と、マイグレーションの記録の更新（[記録](migrations.ja.md#記録)）と、`FENCE TENANT`・`UNFENCE TENANT` と、運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
+* ロール、トークン、トークン発行元、権限の変更と、DDL（`StartJob` で登録する `START JOB ALTER TABLE` を含む）と、全テナント横断の DML ジョブ登録（`START JOB CROSS TENANT`）と、マイグレーションの記録の更新（[記録](migrations.ja.md#記録)）と、`FENCE TENANT`・`UNFENCE TENANT` と、ジョブ制御および運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
 * それ以上の監査の機能（監査ログの専用のテーブルなど）は持たない。

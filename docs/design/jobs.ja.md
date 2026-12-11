@@ -4,7 +4,7 @@
 
 ## ジョブの種類
 
-ジョブは、既存の行を処理する仕事を、塊に分けて実行する。1 つの塊は、1 つのトランザクションである。すべてのジョブは、データトランザクション（`ExecuteTx` / `Transaction`）およびカタログトランザクション（`ExecuteCatalogTx`）とは分離されたジョブ起動専用の単一 RPC `StartJob` で登録する（[設計方針](api.ja.md#設計方針)）。
+ジョブは、既存の行を処理する仕事を、塊に分けて実行する。1 つの塊は、1 つのトランザクションである。すべてのジョブは、データトランザクション（`ExecuteTx` / `Transaction`）およびカタログトランザクション（`ExecuteCatalogTx`）とは分離されたジョブ起動専用の単一 RPC `StartJob` で登録し、登録後の状態操作はジョブ制御専用の単一 RPC `ControlJob` で行う（[設計方針](api.ja.md#設計方針)）。
 
 | 種類 | 所属する Raft グループ | 登録する文（`StartJob` RPC） | 変更が効く時点 | 失敗または強制終了したとき |
 | --- | --- | --- | --- | --- |
@@ -18,7 +18,7 @@
 ## 登録
 
 * `StartJob` は、`START JOB` で始まる文を 1 つだけ受け付け、登録が確定した時点で `StartJobResponse` の `job_id`（`UUID`）と `replayed`（`bool`）を返す（[gRPC サービス定義](api.ja.md#grpc-サービス定義)。Meta Shard に登録するジョブでは応答ヘッダに確定した `x-osmia-catalog-version` も返す）。
-* `START JOB` の文を `ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`Query`、または `Control` で送った場合、ならびに `StartJob` に `START JOB` 以外の文（または複数の文）を送った場合は、エラー（`INVALID_REQUEST`）とする（[文の送り方](sql.ja.md#文の送り方)）。
+* `START JOB` の文を `ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`Query`、`ControlJob`、または `Control` で送った場合、ならびに `StartJob` に `START JOB` 以外の文（または複数の文）を送った場合は、エラー（`INVALID_REQUEST`）とする（[文の送り方](sql.ja.md#文の送り方)）。
 * **先頭トークンと `tenant` による宛先シャードの一意決定：** 入口ノードと CLI は、カタログを引くことなく文の先頭トークンと `StartJobRequest.tenant` の有無だけから宛先シャードを決定する。
   * `START JOB ALTER TABLE ...` および `START JOB CROSS TENANT ...`：常に Meta Shard へ送る。リクエストに `tenant` を指定した場合はエラー（`INVALID_REQUEST`）とする。
   * `START JOB { UPDATE | DELETE | INSERT } ...`（`CROSS TENANT` なし）：リクエストに `tenant` を指定した場合はその担当 Tenant Shard へ送り、`tenant` を省略した場合は Global Shard へ送る（対象が `TENANT KEY` を宣言したテーブルであるにもかかわらず `CROSS TENANT` も `tenant` も指定しなかった場合は、全テナント横断にはならず Global Shard が `INVALID_REQUEST` で拒否する）。
@@ -201,8 +201,11 @@ RESUME JOB $job_id;
 KILL JOB $job_id;
 ```
 
-* `<式>` は、ジョブの ID を表す `UUID` の式である。
-* これらの文は、運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。入口ノードが Meta Shard（DDL のジョブと全テナント横断の DML のジョブ）または対象シャード（単一テナントおよび非テナントの DML のジョブ）へ転送して実行する。
+* `<式>` は、ジョブの ID を表す `UUID` の式である（`NULL` は `INVALID_VALUE`）。
+* これらの文は、ジョブ制御（`job_control`）の文であり、専用の `ControlJob` RPC で送る（`Control` を含む他の RPC で送った場合、または `ControlJob` にジョブ制御以外の文を送った場合は `INVALID_REQUEST`。[文の送り方](sql.ja.md#文の送り方)）。応答 `ControlJobResponse` は操作完了時点の `state` と、その呼び出しで状態が遷移したかどうかを表す `changed` を返す（[gRPC サービス定義](api.ja.md#grpc-サービス定義)）。
+* **`ControlJobRequest.tenant` による宛先スコープの一意決定：**
+  * `ControlJobRequest.tenant` に `(T, id)` を指定した場合は、その担当 Tenant Shard へ直接転送し、当該テナント `(T, id)` の単一テナント DML ジョブだけを対象とする（他のシャードへは問い合わせず、非テナントジョブや別テナントのジョブ ID はスコープ外として `OBJECT_NOT_FOUND` とする）。
+  * `ControlJobRequest.tenant` を省略した場合は、非テナント領域（Meta Shard の DDL ジョブおよび全テナント横断 DML ジョブ、ならびに Global Shard の非テナント DML ジョブ）だけを対象とし、Tenant Shard へのファンアウトは一切行わない（単一テナント DML ジョブの ID は `OBJECT_NOT_FOUND` とする）。
 
 | 状態 | 意味 |
 | --- | --- |
@@ -212,14 +215,15 @@ KILL JOB $job_id;
 | `FAILED` | エラーで止まった。DML のジョブは、続けられる。DDL のジョブは、終わっている |
 | `KILLED` | `KILL JOB` または `DROP ... CASCADE` で、終わった |
 
-| 操作 | 実行できる状態 | 結果 |
-| --- | --- | --- |
-| `PAUSE JOB` | `RUNNING` | 処理中の塊を終えて、`PAUSED` になる |
-| `RESUME JOB` | `PAUSED`。DML のジョブの `FAILED` | 止まった位置から続ける。`RUNNING` になる |
-| `KILL JOB` | `RUNNING`、`PAUSED`。DML のジョブの `FAILED` | 処理中の塊を終えて、`KILLED` になる。続けられない |
+| 操作 | 遷移する状態（`changed = true`） | すでに目標状態（`changed = false`） | 拒否する状態（`INVALID_STATE`） |
+| --- | --- | --- | --- |
+| `PAUSE JOB` | `RUNNING` → 処理中の塊を終えて停止バリアを確認し、`state = 'PAUSED'` | `PAUSED`（未完了の停止バリアがあれば完了を確認して `state = 'PAUSED'`） | `FAILED`（DML・DDL とも）、`SUCCEEDED`、`KILLED` |
+| `RESUME JOB` | `PAUSED`、または DML ジョブの `FAILED` → 止まった位置から続け、`state = 'RUNNING'` | `RUNNING`、または `SUCCEEDED`（直前の再開後に完了した場合を含む。現在の状態を `state` に返す） | DDL ジョブの `FAILED`、`KILLED` |
+| `KILL JOB` | `RUNNING`、`PAUSED`、または DML ジョブの `FAILED` → 処理中の塊を終えて停止バリアと枠解放を確認し、`state = 'KILLED'` | `KILLED`（未完了の停止バリアと枠解放があれば完了を確認して `state = 'KILLED'`） | `SUCCEEDED`、DDL ジョブの `FAILED` |
 
-* 上の表にない状態での操作は、エラー（`INVALID_STATE`）とする。操作できるのは、`admin` ロールを持つテナント非束縛の認証情報、またはそのジョブの登録・実行に必要な対象スキーマ／テーブル権限（対象が `TENANT KEY` テーブルの DML ジョブではそのテナント型の `ANY TENANT` も）を現在持つテナント非束縛の認証情報であり、登録したトークン本人かどうか（所有者）にはよらない（トークンの入れ替え後も同じロールで続けて操作できる）。テナントに縛られた JWT は常に `PERMISSION_DENIED` とし、それ以外の認証情報では、そのジョブが属するスコープの `system.jobs` を読む権限を持たない場合またはその ID のジョブが存在しない場合は `OBJECT_NOT_FOUND`、閲覧権限を持つが操作に必要な対象権限を持たない場合（`monitor` ロールなど）は `PERMISSION_DENIED` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
-* `PAUSE JOB` と `KILL JOB` が成功を返した後は、そのジョブの塊は、確定しない。
+* 操作できるのは、`admin` ロールを持つテナント非束縛の認証情報、またはそのジョブの登録・実行に必要な対象スキーマ／テーブル権限（対象が `TENANT KEY` テーブルの DML ジョブではそのテナント型の `ANY TENANT` も）を現在持つテナント非束縛の認証情報であり、登録したトークン本人かどうか（所有者）にはよらない（対象権限を持っていれば `system.jobs` の `SELECT` 権限がなくても操作でき、トークンの入れ替え後も同じロールで続けて操作できる）。テナントに縛られた JWT、および `ControlJobRequest.tenant = (T, id)` 指定時にテナント型 `T` の `ANY TENANT` を持たない認証情報は入口で `PERMISSION_DENIED` とする。それ以外の認証情報では、宛先スコープ内にその ID のジョブが存在しない場合は `OBJECT_NOT_FOUND` とし、ジョブが存在するが操作に必要な対象権限を持たない場合は、そのスコープの `system.jobs` を読む権限（明示 `GRANT SELECT ON TABLE system.jobs` または `monitor`）を持つとき `PERMISSION_DENIED`、持たないとき存在しない ID と同じく `OBJECT_NOT_FOUND` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
+* `ControlJobRequest.tenant` に指定されたテナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断中である場合、`RESUME JOB` はエラー（`TENANT_FENCED`）とする一方、進行を止める `PAUSE JOB` と `KILL JOB` は遮断中（および担当シャードの [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) 中）も受け付ける（`ControlJobRequest` は `fence_token` を持たない）。
+* `PAUSE JOB` と `KILL JOB` が成功を返した後（`changed = true` と `changed = false` の両方を含む）は、そのジョブの塊は確定しない（`JB-3`）。
 * DML のジョブは、塊がエラーになると、`FAILED` になる。失敗した塊は、何も適用されない。確定した塊は、そのまま残る。原因を直して `RESUME JOB` を実行すると、失敗した塊から続く。
   * エラーの例：制約の違反、権限の `REVOKE`、文が使う列やサブクエリ参照先テーブルの削除、対象テナントの `FENCE TENANT` による遮断（`TENANT_FENCED`）、ディスクの空きの不足。
   * テナントごとの塊を実行している途中で失敗した DML のジョブでは、`system.jobs` の `failed_tenant_type` と `failed_tenant` にその塊のテナントの型と ID を記録する（[`system.jobs`](system-views.ja.md#systemjobs)）。行の主キーや列の値は記録しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。`RESUME JOB` で再開したとき、および `KILL JOB` で強制終了したときは、`error`、`failed_tenant_type`、`failed_tenant` は `NULL` に戻る。

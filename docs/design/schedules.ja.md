@@ -117,7 +117,7 @@ Schedule の自動発火を、一時的に止める。メンテナンス中な�
 * `RESUME SCHEDULE` の後は、再開のコミット時刻より後の、最初の予定の時刻から出す。
 * 止めている間も、`TRIGGER SCHEDULE` で手動発火できる。また、`ALTER SCHEDULE` や `DROP SCHEDULE` も実行できる。
 * 止めた状態は、再起動、リーダーの交代、復元の後も変わらない。
-* 止まっている Schedule への `PAUSE SCHEDULE` と、止まっていない Schedule への `RESUME SCHEDULE` は、エラー（`INVALID_STATE`）とする。
+* すでに止まっている Schedule への `PAUSE SCHEDULE` と、すでに動いている Schedule への `RESUME SCHEDULE` はエラーとせず、`paused_at` や再開の起点時刻を書き換えずに現在のカタログ版が Global Shard へ適用済みであることを確認してから `changed = false` で成功を返す（新たに状態を切り替えたときは `changed = true`。すでに動いている Schedule への `RESUME SCHEDULE` が再開の起点時刻を上書きしないため `CR-3` が保たれ、`PAUSE SCHEDULE` の再送でも成功を返した時点で `CR-4` が成り立つ）。
 * 状態は、[`system.schedule_stats`](system-views.ja.md#systemschedule_stats) で見られる。
 
 ## cron 式

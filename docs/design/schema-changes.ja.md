@@ -83,11 +83,11 @@ ALTER QUEUE <queue> <操作>;
 | `ALTER COLUMN <列> DROP TTL` | 通常テーブルの列の TTL を解除する |
 
 * 1 つの `ALTER TABLE`、`ALTER STREAM`、または `ALTER QUEUE` に書ける操作は 1 つとする（`ALTER { STREAM | QUEUE } ... SET (<項目> = <値>, ...)` では設定項目を複数まとめて書ける）。
-* Append-Only テーブルでは、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張、`TIMESTAMP` タイムゾーン変更）、`ADD / DROP CHECK`、`ADD LINK`（`ENFORCED` なし、即時） / `DROP LINK`、`SET TTL`、`DROP TTL`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `IN BACKGROUND`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列はタイムゾーン変更を含む型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・強制リンク（`LINK ... ENFORCED`）・`AUTO_INCREMENT` は追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
+* Append-Only テーブルでは、`ADD COLUMN`（`Nullable`、または定数・`NOW()` の `DEFAULT` 付き）、`DROP COLUMN`、`RENAME TO`、`RENAME COLUMN`、`ALTER COLUMN ... SET DEFAULT / DROP DEFAULT / SET DATA TYPE`（`Nullable` 化、名目型と基底スカラー型の間の変更、`DECIMAL` 桁拡張）、`ADD / DROP CHECK`、`ADD LINK`（`ENFORCED` なし、即時） / `DROP LINK`、`SET TTL`、`DROP TTL`、およびパート内転置ビットマップ索引の `ADD INDEX (<列>)`（既存テーブルでは `IN BACKGROUND`、`Array(T)` を含む） / `DROP INDEX (<列>)` を行える。`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY` の列は削除・`Nullable` 化できず（`TIME KEY` の列は型変更もできず、`DEDUP KEY` と `SUBJECT KEY` の列は名目型とその基底スカラー型の間の変更を除き型変更もできない）、主キー・ユニーク制約・`DEDUP KEY`・`SUBJECT KEY`・強制リンク（`LINK ... ENFORCED`）・`AUTO_INCREMENT` は追加・変更できない（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。Append-Only テーブルの索引は KV キー符号化の版を持たないため、`REBUILD INDEX (<列>)` は行えない（`INVALID_REQUEST`）。
 * **Stream と Queue の変更（すべて物理書き換えなしの即時操作）：** Stream・Queue と DLQ のイベントは不変ログでありバックグラウンド書き換えジョブ（`IN BACKGROUND`）を持たないため、`ALTER STREAM` および `ALTER QUEUE` では `.seg` や DLQ の書き換えを伴わずに即座に完了する操作だけを許可する（`IN BACKGROUND` や対象外の操作を指定した場合は `INVALID_REQUEST`）。
   * `ALTER STREAM ... SET (max_age = ..., max_size = ..., max_size_per_tenant = ..., on_full = ...)` および `ALTER QUEUE ... SET (...)`：それぞれの `WITH` 設定項目をオンライン変更する（[Stream](streams.ja.md#create-stream)、[Queue](queues.ja.md#create-queue)）。
   * `ADD COLUMN <列の定義>`：既存の Stream・Queue には、`Nullable` の通常列（定数または `NOW()` の `DEFAULT` 付きも可）または定数もしくは `NOW()` を `DEFAULT` に持つ非 `Nullable` の通常列だけを追加できる（`uuidv7()` / `uuidv4()` を `DEFAULT` に持つ列と生成列 `AS (...) STORED` は既存の Stream・Queue には追加できない。ただし、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限り制約なく追加できる）。追加前に `.seg`・未可視予約・DLQ にあったイベントは、読み取りと配信の双方で追加時点の既定値（なければ `NULL`、`NOW()` は DDL 実行時刻）を返す。
-  * `DROP COLUMN <列>`（`TENANT KEY` の列を除く）、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`（`TENANT KEY` の列への `SET DEFAULT` を除く）、`ALTER COLUMN <列> SET DATA TYPE <型>`（`TENANT KEY` の列を除く。`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更（ただし `STRING` または `Nullable(STRING)` から `STRING` 基底のテナント型またはその `Nullable` への変更は文字種制約が加わるため既存の Stream・Queue には行えず、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限る）、`DECIMAL` の整数桁拡張、`TIMESTAMP` のタイムゾーン変更）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`ADD LINK <リンク名> (<列>, ...) TO <テーブル>`、`DROP LINK <リンク名>`、`DROP CONSTRAINT <名前>`：すぐ終わる変更として即座に適用する（Stream・Queue に `LINK ... ENFORCED` は追加できない）。
+  * `DROP COLUMN <列>`（`TENANT KEY` の列を除く）、`RENAME TO <名前>`、`RENAME COLUMN <列> TO <名前>`、`ALTER COLUMN <列> { SET DEFAULT <式> | DROP DEFAULT }`（`TENANT KEY` の列への `SET DEFAULT` を除く）、`ALTER COLUMN <列> SET DATA TYPE <型>`（`TENANT KEY` の列を除く。`Nullable` 化、名目型と基底スカラー型の間の `NULL` 可否を変えない変更（ただし `STRING` または `Nullable(STRING)` から `STRING` 基底のテナント型またはその `Nullable` への変更は文字種制約が加わるため既存の Stream・Queue には行えず、同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue に限る）、`DECIMAL` の整数桁拡張）、`ALTER COLUMN <列> DROP EXPRESSION`、`ALTER COLUMN <列> { ADD FIELD <フィールド> <Nullable の型> | RENAME FIELD <フィールド> TO <名前> | DROP FIELD <フィールド> }`、`ADD LINK <リンク名> (<列>, ...) TO <テーブル>`、`DROP LINK <リンク名>`、`DROP CONSTRAINT <名前>`：すぐ終わる変更として即座に適用する（Stream・Queue に `LINK ... ENFORCED` は追加できない）。
   * `ADD [CONSTRAINT <名前>] CHECK (<条件>)`：次のいずれかの場合に限り即座に追加できる。(a) 同じ `ExecuteCatalogTx` 内で新規作成した空の Stream・Queue である場合、または (b) `<条件>` が**同じ `ExecuteCatalogTx` 内で `ADD COLUMN` した列だけ**を参照しており、それらの列の追加時点の既定値（`origin_default`、なければ `NULL`）に対する 1 回の評価結果が `FALSE` にならない場合（`FALSE` になる場合は `CHECK_VIOLATION`、既存の列を 1 つでも参照する場合は過去イベントの検証を伴うため `INVALID_REQUEST`）。これにより、`ADD COLUMN status STRING DEFAULT 'V1'` と `ADD CHECK (status IN ('V1', 'V2'))` を同じマイグレーションで安全に追加できる。
   * Schedule が 1 つ以上紐付いている Stream または Queue に対して、[発行先 Stream / Queue の列と制約の条件](schedules.ja.md#create-schedule)を破る変更を行う場合は、エラー（`DEPENDENTS_EXIST`）とする。
 * `<フィールド>` は、列の型の中の `Struct` のフィールドを、`address.city` のように、`.` で区切った名前の並びで指す。`Array` の要素と `Map` の値の `Struct` は、名前を書かずに通る。たとえば、`Array(Struct(...))` の列では、要素の `Struct` のフィールドを、そのフィールドの名前で指す。
@@ -106,7 +106,6 @@ ALTER QUEUE <queue> <操作>;
 | | テーブル・Stream・Queue・列の名前の変更、既定値の変更、索引の削除、制約（`UNIQUE`・`CHECK`）の削除、テーブルと列の `TTL` の設定・変更・解除 | `TTL` の設定・変更は、既存の行をその場で書き換えず、バックグラウンドの TTL 処理に任せる |
 | | `NULL` を許すように変える（`STRING` を `Nullable(STRING)` にする） | |
 | | `DECIMAL` の桁を広げる（`DECIMAL(12, 2)` を `DECIMAL(18, 2)` にする） | 小数点以下の桁数は変えられない。行・イベントと索引を書き直さないための符号化の規則は、[値の符号化](architecture.ja.md#値の符号化)にある |
-| | `TIMESTAMP` のタイムゾーンの引数を変える | 値は瞬間として保存しているので、解釈だけが変わる。その解釈を使う生成列または `CHECK` 制約（テーブルでは `TTL` も）がある列では変更できない（下記） |
 | | 生成列を普通の列に変える | 保存済みの値は、そのまま残る。以後の書き込みでは、式を適用しない。列に、値を直接書き込めるようになる |
 | | `Nullable` のフィールドの追加、フィールドの名前の変更、フィールドの削除 | 行とイベントを書き直さない。既存の値は、足したフィールドを `NULL` として読む。削除したフィールドと同じ名前のフィールドを、後で足せる。そのフィールドに、削除したフィールドの古い値が現れることはない |
 | バックグラウンドで処理する（テーブルのみ） | 索引の作成、ユニーク制約の追加 | 作成中も、テーブルへの読み書きは止まらない。完了した時点で、すべての行が索引に入っている。違反する行があれば取り消して、エラー（`UNIQUE_VIOLATION`）を返す |
@@ -132,7 +131,6 @@ ALTER QUEUE <queue> <操作>;
 
 * バックグラウンドで処理する操作を既存のテーブルに対して行う場合は、`IN BACKGROUND` を必須とする（付けない場合は `INVALID_REQUEST`）。
 * 同時に登録できるジョブの数は、[枠](jobs.ja.md#枠)にある。
-* 生成列、`CHECK` 制約、または行・列の `TTL` の式が列のタイムゾーンを使っている場合、その列のタイムゾーンの引数は変更できない（`DEPENDENTS_EXIST`）。保存済みの生成列の値、検証済みの制約、および期限の計算が、変更前のタイムゾーンに基づいているためである。先に生成列、制約、または `TTL` を削除し、引数を変更した後で追加し直す。列のタイムゾーンを使う演算は、[`TIMESTAMP`](types.ja.md#timestamp)にある。
 
 ### 参照されている列
 
@@ -149,7 +147,6 @@ ALTER QUEUE <queue> <操作>;
 * `AUTO_INCREMENT` を宣言した列も、`NULL` を許すようには変えられない。
 * `SET NULL` を持つ列の `TTL` が設定された列を `NULL` を許さないように変える操作、および `UNIQUE` 制約の追加によって列の `TTL` の規則（[宣言の規則](tables.ja.md#宣言の規則)）に反することになる操作は、エラー（`DEPENDENTS_EXIST`）とする。
 * `DROP FIELD` と `RENAME FIELD` にも、`DROP COLUMN` と `RENAME COLUMN` の規則を適用する。フィールドを参照する `CHECK` 制約、生成列、または `TTL` の式がある場合、`DROP FIELD` はエラー（`DEPENDENTS_EXIST`）とする。`RENAME FIELD` の後も、それらは、名前を変えたフィールドを参照し続ける。
-* タイムゾーンの引数の変更には、上の規則も適用する。
 * 他のテーブル・Stream・Queue のリンク（`ENFORCED` の有無を問わない）が指す主キーの列の型の変更は、エラー（`DEPENDENTS_EXIST`）とする。ただし、名目型 `M` とその基底スカラー型 `B` の間の `NULL` の可否を変えない型変更については、1 つの `ExecuteCatalogTx` の中で主キー列とそれを指すすべての `LINK` 構成列を一緒に揃えられ、トランザクションが終わる時点で型が一致していなければエラー（`DEPENDENTS_EXIST`）とする。リンクの対象のテーブルと、その主キーの列の名前を変えても、リンクは、そのテーブルを指し続ける。
 
 ### 列の値を変換する
@@ -226,8 +223,8 @@ DDL は Meta Shard の Schema Lease により、クラスタ内で同時に使�
 * 書き込んだトランザクションは、文が使った列の定義の部分を、スナップショットの後のコミットが変えた場合も、競合とする。文が使う部分は、次のとおりである。
   * `INSERT` が省いた列の既定値。生成列は除く。`INSERT ... ON CONFLICT` の挿入、構造化 `AppendBatch`、`EMIT`、`TRIGGER SCHEDULE`、構造化 `EmitMutation`、および構造化 `DeadLetterMutation` が書かなかった列も、同じである。
   * 行またはイベントを書く文（`INSERT`、`UPDATE`、`EMIT`、`TRIGGER SCHEDULE`、および構造化フィールドの書き込み）が計算する、生成列の式。
-  * 文が読んだ列と書いた列の型。既定値を持つ省いた列と、生成列の型も含める。型には、`Struct` のフィールドと、`TIMESTAMP` のタイムゾーンを含める。既定値を持たない省いた列の型は、使わない。その列には、どの型でも `NULL` を入れるためである。
-* これも、コミット順に 1 つずつ実行した場合と結果を一致させるためである（[不変条件](architecture.ja.md#不変条件)の TX-3）。そのトランザクションは、変更の後にコミットする。その順で実行すると、文は変更の後の定義を使う。`INSERT` や `EMIT` は新しい既定値を入れる。式をなくした列には、値を計算しない。オフセットのない時刻の文字列は、新しいタイムゾーンで解釈する。名前を変えたフィールドや削除したフィールドを書く文は、エラーになる。やり直しは、変更の後のスナップショットから読むので、その順で実行した場合と同じ結果になる。
+  * 文が読んだ列と書いた列の型。既定値を持つ省いた列と、生成列の型も含める。型には、`Struct` のフィールドを含める。既定値を持たない省いた列の型は、使わない。その列には、どの型でも `NULL` を入れるためである。
+* これも、コミット順に 1 つずつ実行した場合と結果を一致させるためである（[不変条件](architecture.ja.md#不変条件)の TX-3）。そのトランザクションは、変更の後にコミットする。その順で実行すると、文は変更の後の定義を使う。`INSERT` や `EMIT` は新しい既定値を入れる。式をなくした列には、値を計算しない。名前を変えたフィールドや削除したフィールドを書く文は、エラーになる。やり直しは、変更の後のスナップショットから読むので、その順で実行した場合と同じ結果になる。
 * 文が読んだ列には、文が計算する生成列の式が読む列も含める。その列の型が変わると、式が計算する値も変わるためである。
 * 既定値か式だけを使った列が削除された場合は、競合としない。その順で実行すると、文はその列に値を書かず、結果が同じになるためである。
 * 競合の `metadata` は、削除された名目型、削除された列・リンク・テーブル・Stream・Queue、または変更された列の、オブジェクトを示す（[エラー](api.ja.md#エラー)）。

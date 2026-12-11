@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // storedV1 is a manifest of the format version 1, as a build wrote it: the

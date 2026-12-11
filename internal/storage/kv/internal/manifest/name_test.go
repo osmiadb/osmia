@@ -6,8 +6,8 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 func TestTheNameOfAManifestHoldsItsGenerationIn20Digits(t *testing.T) {

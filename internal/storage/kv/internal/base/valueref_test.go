@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // storedValueRef is a value reference as the format version 1 stores it.

@@ -146,7 +146,6 @@ func Start(ctx context.Context, l journal.Log, sm journal.StateMachine) *Run {
 	ctx, cancel := context.WithCancel(ctx)
 	r := &Run{cancel: cancel, applied: sm.AppliedLSN()}
 	r.changed = sync.NewCond(&r.mu)
-	//detcheck:allow the run of the Journal of a test, which Stop and Wait join
 	go func() {
 		err := l.Run(ctx, tracked{sm: sm, run: r})
 		r.mu.Lock()

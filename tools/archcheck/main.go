@@ -1,114 +1,238 @@
-// Command archcheck checks the direction of the dependencies between the
-// packages under internal/. The design document holds the rule: a table of
-// layers in the section ディレクトリ構成 of docs/design/architecture.ja.md.
-// archcheck reads the table from the document, so the rule is written in one
-// place.
+// Command archcheck checks the dependency boundaries across the packages of the
+// module.
 //
-// A row of the table has a layer, the packages of the layer, the
-// responsibility of the packages, and a limit of the packages. The
-// responsibility and the limit can be empty. A layer is a number, or テスト.
-// A package uses only the packages of a layer with a larger number. A package
-// of a responsibility does not use a package of another responsibility. A
-// package under a package of the table, such as journal/wal, belongs to the
-// layer of that package, and the packages under one package of the table may
-// use each other. The table can also name a package under another package of
-// the table, such as queryprocessor/txn, or a package under a directory that
-// only groups packages, such as environment/clock: a package then belongs to
-// the package of the table with the longest path that holds it. Only test
-// files use a package of the layer テスト. Every package under internal/
-// belongs to a layer.
+// Under internal/, every package belongs to one of four kinds:
 //
-// A limit is one of two kinds. 使う側： names the packages of the table that
-// may use the packages of the row: only those packages, the packages under
-// them, and the packages of the row use them. 使わない： names the packages of
-// the table that the packages of the row do not use, and the packages under
-// them; 責務のパッケージ among them stands for every package with a
-// responsibility.
+//   - test-only helpers: packages under internal/testkit/ (except
+//     internal/testkit/testport) and packages whose directory name ends in
+//     "test". Only test files and other test-only helpers may import them.
+//   - generated definitions: packages under internal/gen/. They import no other
+//     internal package.
+//   - foundation packages: low-level cross-cutting abstractions (errors, logs,
+//     metrics, background execution, environment, time zones, version, memory
+//     limit, and test ports). Any internal package except internal/gen/ may
+//     import them, and they import only foundation packages and internal/gen/.
+//   - components: named architectural subtrees with an explicit allowlist of
+//     other components they may import. Components that belong to one of the
+//     four responsibilities (Query Processor, Adjudicator, Journal, Storage)
+//     never import components of another responsibility.
 //
-// archcheck lists the dependencies with go list -deps, without the test files,
-// for the release build and for the test-only build. Run it from the root of
-// the repository:
+// Outside internal/, archcheck also checks that production code under cmd/
+// imports no test-only helper, that test/conformance stays black-box, and that
+// test/boundary depends only on the Journal boundary and its test helpers.
+//
+// archcheck inspects both the release build and the osmiatest build:
 //
 //	go run ./tools/archcheck
 //
-// The exit code is 0 when every dependency follows the table, 3 when
-// archcheck reports a dependency or a package, and 1 when it cannot check.
+// The exit code is 0 when every dependency obeys the rules, 3 when archcheck
+// reports a violation, and 1 when it cannot run the check.
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
-	"regexp"
+	"path"
 	"slices"
-	"strconv"
 	"strings"
 )
 
-// module is the path of the module whose internal/ archcheck checks.
-const module = "github.com/osmiadb/osmia"
-
-// prefix starts the import path of each package under internal/.
-const prefix = module + "/internal/"
-
-// testLayer is the name of the layer of the packages that only test files
-// use.
-const testLayer = "テスト"
-
-// heading is the heading of the section that holds the table, and header is
-// the header row of the table.
 const (
-	heading = "### ディレクトリ構成"
-	header  = "| 層 | パッケージ | 責務 | 制限 |"
+	module = "github.com/osmiadb/osmia"
+	prefix = module + "/internal/"
 )
 
-// The prefixes of the two kinds of limit, and the word that stands for every
-// package with a responsibility in a limit of the kind 使わない.
-const (
-	usersPrefix      = "使う側："
-	avoidPrefix      = "使わない："
-	responsibilities = "責務のパッケージ"
-)
-
-// tags are the build tags of the builds that archcheck checks: the release
-// build and the test-only build.
+// tags are the build tags that archcheck inspects: the release build and the
+// test-only build.
 var tags = []string{"", "osmiatest"}
 
+// Responsibility identifies one of the four transaction-processing
+// responsibilities, or None for packages outside them.
+type Responsibility string
+
+const (
+	None           Responsibility = ""
+	QueryProcessor Responsibility = "Query Processor"
+	Adjudicator    Responsibility = "Adjudicator"
+	Journal        Responsibility = "Journal"
+	Storage        Responsibility = "Storage"
+)
+
+// Component defines the dependency boundary of a package subtree under
+// internal/. Packages owned by the component may import each other, foundation
+// packages, internal/gen/..., and packages owned by components in MayUse.
+type Component struct {
+	Responsibility Responsibility
+	MayUse         []string
+}
+
+// Rules holds the architectural classification and allowed component edges.
+type Rules struct {
+	GroupingDirs []string
+	Foundation   []string
+	Components   map[string]Component
+}
+
+var defaultRules = Rules{
+	GroupingDirs: []string{
+		"environment",
+		"format",
+		"process",
+		"storage",
+		"testkit",
+	},
+	Foundation: []string{
+		"background",
+		"dberr",
+		"environment/clock",
+		"environment/diskerr",
+		"environment/vfs",
+		"logging",
+		"metrics",
+		"process/memlimit",
+		"testkit/testport",
+		"tzdata",
+		"version",
+	},
+	Components: map[string]Component{
+		"server": {
+			MayUse: []string{
+				"node",
+				"queryprocessor",
+				"queryprocessor/catalog",
+				"queryprocessor/types",
+				"queryprocessor/sql/syntax",
+				"format",
+				"process/config",
+				"process/halt",
+			},
+		},
+		"cli": {
+			MayUse: []string{
+				"queryprocessor",
+				"queryprocessor/sql/syntax",
+				"queryprocessor/types",
+			},
+		},
+		"node": {
+			MayUse: []string{
+				"queryprocessor",
+				"queryprocessor/catalog",
+				"queryprocessor/types",
+				"adjudicator",
+				"journal",
+				"journal/commitlog",
+				"journal/mem",
+				"storage/statemachine",
+				"storage/kv",
+				"storage/stream",
+				"storage/columnar",
+				"commitrequest",
+				"format",
+				"process/halt",
+			},
+		},
+		"process/config": {},
+		"process/halt": {
+			MayUse: []string{"format"},
+		},
+		"queryprocessor": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/sql/syntax",
+				"queryprocessor/catalog",
+				"queryprocessor/types",
+				"commitrequest",
+				"format",
+			},
+		},
+		"queryprocessor/catalog": {
+			Responsibility: QueryProcessor,
+			MayUse:         []string{"queryprocessor/types", "format"},
+		},
+		"queryprocessor/types": {
+			Responsibility: QueryProcessor,
+		},
+		"queryprocessor/sql/syntax": {
+			Responsibility: QueryProcessor,
+		},
+		"adjudicator": {
+			Responsibility: Adjudicator,
+			MayUse:         []string{"commitrequest", "format"},
+		},
+		"journal": {
+			Responsibility: Journal,
+			MayUse:         []string{"format"},
+		},
+		"journal/commitlog": {
+			Responsibility: Journal,
+			MayUse:         []string{"journal", "format"},
+		},
+		"journal/mem": {
+			Responsibility: Journal,
+			MayUse:         []string{"journal", "format"},
+		},
+		"storage/statemachine": {
+			Responsibility: Storage,
+			MayUse: []string{
+				"storage/kv",
+				"storage/stream",
+				"storage/columnar",
+				"format",
+			},
+		},
+		"storage/kv": {
+			Responsibility: Storage,
+			MayUse:         []string{"storage/internal"},
+		},
+		"storage/stream": {
+			Responsibility: Storage,
+			MayUse:         []string{"storage/internal", "format"},
+		},
+		"storage/columnar": {
+			Responsibility: Storage,
+			MayUse:         []string{"storage/internal", "format"},
+		},
+		"storage/internal": {
+			Responsibility: Storage,
+		},
+		"commitrequest": {
+			MayUse: []string{"format"},
+		},
+		"format": {},
+	},
+}
+
 func main() {
-	doc := flag.String("doc", "docs/design/architecture.ja.md", "the design document that holds the table of layers")
-	flag.Parse()
-	code, err := run(*doc, os.Stdout)
+	if len(os.Args) > 1 {
+		_, _ = fmt.Fprintln(os.Stderr, "archcheck: usage: archcheck")
+		os.Exit(1)
+	}
+	code, err := run(os.Stdout)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "archcheck: %v\n", err)
+		_, _ = fmt.Fprintf(os.Stderr, "archcheck: %v\n", err)
 		os.Exit(1)
 	}
 	os.Exit(code)
 }
 
-// run checks the packages of the module against the table in the document
-// doc. It writes each finding to w, and returns the exit code.
-func run(doc string, w io.Writer) (int, error) {
-	src, err := os.ReadFile(doc)
-	if err != nil {
-		return 0, err
-	}
-	layers, err := parseLayers(src)
-	if err != nil {
-		return 0, fmt.Errorf("read the table of layers in %s: %w", doc, err)
+func run(w io.Writer) (int, error) {
+	if err := validateRules(defaultRules); err != nil {
+		return 0, fmt.Errorf("invalid architecture rules: %w", err)
 	}
 	var findings []string
 	for _, tag := range tags {
-		pkgs, err := list(tag)
+		pkgs, err := list(".", tag)
 		if err != nil {
 			return 0, err
 		}
-		for _, f := range check(layers, pkgs) {
+		for _, f := range check(defaultRules, pkgs) {
 			if tag != "" {
 				f += " (build tag " + tag + ")"
 			}
@@ -128,142 +252,97 @@ func run(doc string, w io.Writer) (int, error) {
 	return 0, nil
 }
 
-// Layer is the layer of a package. A larger Rank is a lower layer. Test is
-// true for the layer of the packages that only test files use.
-// Responsibility is the responsibility of the package, or empty when the
-// package belongs to none.
-//
-// Users, when it is not nil, are the packages of the table that may use the
-// package, with the packages under them. Avoid are the packages of the table
-// that the package does not use, with the packages under them, and
-// AvoidResponsibilities is true when the package uses no package with a
-// responsibility.
-type Layer struct {
-	Rank                  int
-	Test                  bool
-	Responsibility        string
-	Users                 []string
-	Avoid                 []string
-	AvoidResponsibilities bool
-}
+// validateRules checks that r is internally consistent, free of cross-responsibility
+// allowlist edges, and forms a strict directed acyclic graph across components.
+func validateRules(r Rules) error {
+	seenFound := map[string]bool{}
+	for _, f := range r.Foundation {
+		if f == "" {
+			return errors.New("foundation contains an empty path")
+		}
+		if seenFound[f] {
+			return fmt.Errorf("duplicate foundation entry %q", f)
+		}
+		seenFound[f] = true
+		if isGen(f) || isTestOnly(f) {
+			return fmt.Errorf("foundation entry %q overlaps gen or test-only packages", f)
+		}
+	}
 
-// codeSpan matches a code span of a cell.
-var codeSpan = regexp.MustCompile("`([^`]+)`")
+	compNames := slices.Sorted(maps.Keys(r.Components))
+	for _, name := range compNames {
+		if name == "" {
+			return errors.New("components contains an empty key")
+		}
+		if isGen(name) || isTestOnly(name) {
+			return fmt.Errorf("component %q overlaps gen or test-only packages", name)
+		}
+		if under(name, r.Foundation) {
+			return fmt.Errorf("component %q is under a foundation package", name)
+		}
+		for _, f := range r.Foundation {
+			if under(f, []string{name}) {
+				return fmt.Errorf("foundation package %q is under component %q", f, name)
+			}
+		}
+		comp := r.Components[name]
+		seenUse := map[string]bool{}
+		for _, target := range comp.MayUse {
+			if target == name {
+				return fmt.Errorf("component %q lists itself in MayUse", name)
+			}
+			if seenUse[target] {
+				return fmt.Errorf("component %q lists %q twice in MayUse", name, target)
+			}
+			seenUse[target] = true
+			targetComp, ok := r.Components[target]
+			if !ok {
+				return fmt.Errorf("component %q MayUse references unknown component %q", name, target)
+			}
+			if comp.Responsibility != None && targetComp.Responsibility != None && comp.Responsibility != targetComp.Responsibility {
+				return fmt.Errorf("component %q (%s) MayUse references %q (%s) of another responsibility", name, comp.Responsibility, target, targetComp.Responsibility)
+			}
+		}
+	}
 
-// parseLayers reads the table of layers in the section of the heading. It
-// returns the layer of each package of the table, by the path of the package
-// under internal/.
-func parseLayers(src []byte) (map[string]Layer, error) {
-	layers := map[string]Layer{}
-	sc := bufio.NewScanner(bytes.NewReader(src))
-	section, table := false, false
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		switch {
-		case strings.HasPrefix(line, "#"):
-			if table {
-				return layers, nil
-			}
-			section = line == heading
-		case section && !table && line == header:
-			table = true
-		case table && strings.HasPrefix(line, "| ---"):
-		case table && strings.HasPrefix(line, "|"):
-			cells := strings.Split(strings.Trim(line, "|"), "|")
-			if len(cells) != 4 {
-				return nil, fmt.Errorf("the row %q has %d cells, want 4", line, len(cells))
-			}
-			layer, err := parseLayer(strings.TrimSpace(cells[0]))
-			if err != nil {
-				return nil, err
-			}
-			layer.Responsibility = strings.TrimSpace(cells[2])
-			if layer.Test && layer.Responsibility != "" {
-				return nil, fmt.Errorf("the row %q gives a responsibility to the layer %s", line, testLayer)
-			}
-			if err := parseLimit(strings.TrimSpace(cells[3]), &layer); err != nil {
-				return nil, fmt.Errorf("the row %q: %w", line, err)
-			}
-			names := codeSpans(cells[1])
-			if len(names) == 0 {
-				return nil, fmt.Errorf("the row %q names no package", line)
-			}
-			for _, name := range names {
-				if _, ok := layers[name]; ok {
-					return nil, fmt.Errorf("the package %s is in two rows", name)
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	state := make(map[string]int, len(compNames))
+	var stack []string
+	var visit func(string) error
+	visit = func(n string) error {
+		state[n] = visiting
+		stack = append(stack, n)
+		for _, next := range r.Components[n].MayUse {
+			switch state[next] {
+			case visiting:
+				i := slices.Index(stack, next)
+				cycle := append(slices.Clone(stack[i:]), next)
+				return fmt.Errorf("component MayUse cycle: %s", strings.Join(cycle, " -> "))
+			case unvisited:
+				if err := visit(next); err != nil {
+					return err
 				}
-				layers[name] = layer
 			}
-		case table:
-			return layers, nil
 		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if len(layers) == 0 {
-		return nil, fmt.Errorf("the section %q has no table with the header %q", heading, header)
-	}
-	return layers, nil
-}
-
-// parseLayer parses the cell of a layer.
-func parseLayer(cell string) (Layer, error) {
-	if cell == testLayer {
-		return Layer{Test: true}, nil
-	}
-	n, err := strconv.Atoi(cell)
-	if err != nil || n < 1 {
-		return Layer{}, fmt.Errorf("the layer %q is not %s or a number from 1", cell, testLayer)
-	}
-	return Layer{Rank: n}, nil
-}
-
-// parseLimit parses the cell of a limit into layer.
-func parseLimit(cell string, layer *Layer) error {
-	if cell == "" {
+		stack = stack[:len(stack)-1]
+		state[n] = visited
 		return nil
 	}
-	if rest, ok := strings.CutPrefix(cell, usersPrefix); ok {
-		layer.Users = codeSpans(rest)
-		if len(layer.Users) == 0 {
-			return fmt.Errorf("the limit %q names no package", cell)
-		}
-		return nil
-	}
-	if rest, ok := strings.CutPrefix(cell, avoidPrefix); ok {
-		layer.AvoidResponsibilities = strings.Contains(codeSpan.ReplaceAllString(rest, ""), responsibilities)
-		layer.Avoid = codeSpans(rest)
-		if len(layer.Avoid) == 0 && !layer.AvoidResponsibilities {
-			return fmt.Errorf("the limit %q names no package", cell)
-		}
-		return nil
-	}
-	return fmt.Errorf("the limit %q starts with neither %s nor %s", cell, usersPrefix, avoidPrefix)
-}
-
-// codeSpans returns the text of each code span of s.
-func codeSpans(s string) []string {
-	var spans []string
-	for _, m := range codeSpan.FindAllStringSubmatch(s, -1) {
-		spans = append(spans, m[1])
-	}
-	return spans
-}
-
-// under reports whether the package with the path path under internal/ is
-// one of the packages of paths, or under one of them.
-func under(path string, paths []string) bool {
-	for _, p := range paths {
-		if path == p || strings.HasPrefix(path, p+"/") {
-			return true
+	for _, name := range compNames {
+		if state[name] == unvisited {
+			if err := visit(name); err != nil {
+				return err
+			}
 		}
 	}
-	return false
+	return nil
 }
 
-// Package is a package of the module, with the packages that its files and
-// test files import.
+// Package is a Go package returned by go list.
 type Package struct {
 	ImportPath   string
 	Imports      []string
@@ -271,10 +350,9 @@ type Package struct {
 	XTestImports []string
 }
 
-// list returns the packages of the module, and the packages that they
-// depend on, with the build tag tag.
-func list(tag string) ([]Package, error) {
+func list(dir, tag string) ([]Package, error) {
 	cmd := exec.Command("go", "list", "-deps", "-json=ImportPath,Imports,TestImports,XTestImports", "-tags", tag, "./...")
+	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -294,11 +372,11 @@ func list(tag string) ([]Package, error) {
 	}
 }
 
-// check returns a finding for each package under internal/ that has no layer,
-// for each import that does not follow the layers, for each non-test import of
-// a test-only package from cmd/..., and for each forbidden internal/ import
-// from test/conformance.
-func check(layers map[string]Layer, pkgs []Package) []string {
+// check returns a finding for each unclassified package under internal/, each
+// forbidden import across internal/ boundaries, each non-test import of a
+// test-only package from cmd/..., and each forbidden internal/ import from
+// test/conformance or test/boundary.
+func check(r Rules, pkgs []Package) []string {
 	var findings []string
 	for _, p := range pkgs {
 		if isCmd(p.ImportPath) {
@@ -308,82 +386,149 @@ func check(layers map[string]Layer, pkgs []Package) []string {
 				if !ok {
 					continue
 				}
-				if toRow, ok := row(layers, to); ok && layers[toRow].Test {
+				if isTestOnly(to) {
 					findings = append(findings, fmt.Sprintf("%s imports internal/%s, which only test files use", pkgName, to))
 				}
 			}
 			continue
 		}
 		if isConformance(p.ImportPath) {
-			pkgName := strings.TrimPrefix(p.ImportPath, module+"/")
-			seen := map[string]bool{}
-			for _, list := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
-				for _, imp := range list {
-					to, ok := strings.CutPrefix(imp, prefix)
-					if !ok || seen[to] {
-						continue
-					}
-					seen[to] = true
-					if !conformanceAllowedInternal(to) {
-						findings = append(findings, fmt.Sprintf("%s imports internal/%s; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...", pkgName, to))
-					}
-				}
-			}
+			findings = append(findings, checkSuiteImports(
+				p,
+				conformanceAllowedInternal,
+				"test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+			)...)
 			continue
 		}
+		if isBoundary(p.ImportPath) {
+			findings = append(findings, checkSuiteImports(
+				p,
+				boundaryAllowedInternal,
+				"test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/...",
+			)...)
+			continue
+		}
+
 		from, ok := strings.CutPrefix(p.ImportPath, prefix)
 		if !ok {
 			continue
 		}
-		fromRow, ok := row(layers, from)
-		if !ok {
-			findings = append(findings, fmt.Sprintf("internal/%s has no layer: add it, or a package that holds it, to the table of layers", from))
+		if slices.Contains(r.GroupingDirs, from) {
+			findings = append(findings, fmt.Sprintf("internal/%s is a grouping directory and must hold no Go files", from))
 			continue
 		}
-		fromLayer := layers[fromRow]
+		if isTestOnly(from) {
+			continue
+		}
+
+		fromGen := isGen(from)
+		fromFound := !fromGen && under(from, r.Foundation)
+		var fromKey string
+		var fromComp Component
+		if !fromGen && !fromFound {
+			var compOk bool
+			fromKey, compOk = owner(r.Components, from)
+			if !compOk {
+				findings = append(findings, fmt.Sprintf("internal/%s has no architecture rule: classify it in tools/archcheck", from))
+				continue
+			}
+			fromComp = r.Components[fromKey]
+		}
+
 		for _, imp := range p.Imports {
 			to, ok := strings.CutPrefix(imp, prefix)
 			if !ok {
 				continue
 			}
-			toRow, ok := row(layers, to)
-			if !ok || toRow == fromRow {
-				// The package without a layer has its own finding.
+			if slices.Contains(r.GroupingDirs, to) {
 				continue
 			}
-			toLayer := layers[toRow]
-			switch {
-			case toLayer.Test:
+			if isTestOnly(to) {
 				findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s, which only test files use", from, to))
-			case fromLayer.Test:
-				// A package that only test files use may use any layer.
-			case toLayer.Rank <= fromLayer.Rank:
-				findings = append(findings, fmt.Sprintf("internal/%s in layer %d imports internal/%s in layer %d; a package uses only the layers with a larger number", from, fromLayer.Rank, to, toLayer.Rank))
+				continue
 			}
-			if fromLayer.Responsibility != "" && toLayer.Responsibility != "" && fromLayer.Responsibility != toLayer.Responsibility {
-				findings = append(findings, fmt.Sprintf("internal/%s of the %s imports internal/%s of the %s; a package does not use a package of another responsibility", from, fromLayer.Responsibility, to, toLayer.Responsibility))
+			if fromGen {
+				if !isGen(to) {
+					findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s; generated packages under internal/gen use no other internal package", from, to))
+				}
+				continue
 			}
-			if toLayer.Users != nil && !under(from, toLayer.Users) {
-				findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s; only %s use internal/%s", from, to, internalPaths(toLayer.Users), toRow))
+			if fromFound {
+				if !isGen(to) && !under(to, r.Foundation) {
+					findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s; foundation packages use only foundation packages and internal/gen", from, to))
+				}
+				continue
 			}
-			if fromLayer.AvoidResponsibilities && toLayer.Responsibility != "" {
-				findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s of the %s; internal/%s uses no package of a responsibility", from, to, toLayer.Responsibility, fromRow))
+			if isGen(to) || under(to, r.Foundation) {
+				continue
 			}
-			if under(to, fromLayer.Avoid) {
-				findings = append(findings, fmt.Sprintf("internal/%s imports internal/%s; internal/%s does not use it", from, to, fromRow))
+			toKey, ok := owner(r.Components, to)
+			if !ok || toKey == fromKey {
+				continue
+			}
+			if slices.Contains(fromComp.MayUse, toKey) {
+				continue
+			}
+			toComp := r.Components[toKey]
+			if fromComp.Responsibility != None && toComp.Responsibility != None && fromComp.Responsibility != toComp.Responsibility {
+				findings = append(findings, fmt.Sprintf("internal/%s of %s imports internal/%s of %s; responsibilities do not import each other", from, fromComp.Responsibility, to, toComp.Responsibility))
+				continue
+			}
+			findings = append(findings, fmt.Sprintf("internal/%s (component %s) imports internal/%s (component %s), which is not in its allowed dependencies", from, fromKey, to, toKey))
+		}
+	}
+	return findings
+}
+
+func checkSuiteImports(p Package, allowed func(string) bool, policy string) []string {
+	var findings []string
+	pkgName := strings.TrimPrefix(p.ImportPath, module+"/")
+	seen := map[string]bool{}
+	for _, imports := range [][]string{p.Imports, p.TestImports, p.XTestImports} {
+		for _, imp := range imports {
+			to, ok := strings.CutPrefix(imp, prefix)
+			if !ok || seen[to] {
+				continue
+			}
+			seen[to] = true
+			if !allowed(to) {
+				findings = append(findings, fmt.Sprintf("%s imports internal/%s; %s", pkgName, to, policy))
 			}
 		}
 	}
 	return findings
 }
 
-// row returns the package of the table that the package with the path path
-// under internal/ belongs to: the package of the table with the longest
-// path that is path or a parent of path. It is false when no package of the
-// table holds path.
-func row(layers map[string]Layer, path string) (string, bool) {
-	for p := path; ; {
-		if _, ok := layers[p]; ok {
+// isTestOnly reports whether internal/<rel> is a test-only helper package.
+// Packages under internal/testkit/ (except internal/testkit/testport) and
+// packages whose directory name ends in "test" are test-only.
+func isTestOnly(rel string) bool {
+	if strings.HasPrefix(rel, "testkit/") {
+		return rel != "testkit/testport" && !strings.HasPrefix(rel, "testkit/testport/")
+	}
+	return strings.HasSuffix(path.Base(rel), "test")
+}
+
+// isGen reports whether internal/<rel> is under internal/gen/.
+func isGen(rel string) bool {
+	return rel == "gen" || strings.HasPrefix(rel, "gen/")
+}
+
+// under reports whether rel equals one of paths or is inside a subtree of paths.
+func under(rel string, paths []string) bool {
+	for _, p := range paths {
+		if rel == p || strings.HasPrefix(rel, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// owner returns the longest registered component key that equals rel or is an
+// ancestor directory of rel.
+func owner(components map[string]Component, rel string) (string, bool) {
+	for p := rel; ; {
+		if _, ok := components[p]; ok {
 			return p, true
 		}
 		i := strings.LastIndexByte(p, '/')
@@ -394,19 +539,21 @@ func row(layers map[string]Layer, path string) (string, bool) {
 	}
 }
 
-// isCmd reports whether importPath is under cmd/.
 func isCmd(importPath string) bool {
 	return importPath == module+"/cmd" || strings.HasPrefix(importPath, module+"/cmd/")
 }
 
-// isConformance reports whether importPath is test/conformance or under it.
 func isConformance(importPath string) bool {
 	return importPath == module+"/test/conformance" || strings.HasPrefix(importPath, module+"/test/conformance/")
 }
 
+func isBoundary(importPath string) bool {
+	return importPath == module+"/test/boundary" || strings.HasPrefix(importPath, module+"/test/boundary/")
+}
+
 // conformanceAllowedInternal reports whether test/conformance may import
-// internal/<to>. Only test-runner plumbing and generated spec definitions are
-// permitted so conformance tests stay strictly black-box.
+// internal/<to>. Only test-runner plumbing and generated definitions are
+// permitted so conformance tests stay black-box.
 func conformanceAllowedInternal(to string) bool {
 	return to == "testkit/leakcheck" ||
 		to == "testkit/testworkers" ||
@@ -415,11 +562,16 @@ func conformanceAllowedInternal(to string) bool {
 		strings.HasPrefix(to, "gen/defs/")
 }
 
-// internalPaths joins the paths of packages under internal/ for a message.
-func internalPaths(paths []string) string {
-	full := make([]string, len(paths))
-	for i, p := range paths {
-		full[i] = "internal/" + p
-	}
-	return strings.Join(full, ", ")
+// boundaryAllowedInternal reports whether test/boundary may import
+// internal/<to>. Boundary tests check the Journal contract with a recorder in
+// place of Storage and never import Storage, Adjudicator, Query Processor, or
+// node packages.
+func boundaryAllowedInternal(to string) bool {
+	return to == "journal" ||
+		strings.HasPrefix(to, "journal/") ||
+		to == "format/logentry" ||
+		to == "environment" ||
+		strings.HasPrefix(to, "environment/") ||
+		to == "testkit" ||
+		strings.HasPrefix(to, "testkit/")
 }

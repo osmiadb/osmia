@@ -7,10 +7,11 @@
 //     link, and in a sentence,
 //   - the anchor of a link to the heading of a milestone, "#milestone-N",
 //   - a number in a cell of a table, in a column whose header has the word
-//     "Milestone", such as "5 から" or "[4：テナント](#milestone-4テナント)".
+//     "milestone" (other than "GitHub milestone"), such as "5 から" or
+//     "[4：テナント](#milestone-4テナント)".
 //
-// The Markdown files are the files *.md in the root of the repository and
-// under docs. A line in a fenced code block does not change. "Milestone 1 つ"
+// The Markdown files are the files *.md in the root of the repository, under
+// docs, and under .agents/skills. A line in a fenced code block does not change. "Milestone 1 つ"
 // counts milestones in Japanese and names no milestone, so a number followed
 // by "つ" does not change.
 //
@@ -157,7 +158,7 @@ func renumber(root string, from int, stdout io.Writer) error {
 }
 
 // markdownFiles returns the slash-separated paths of the Markdown files in the
-// root and under docs, in sorted order.
+// root, under docs, and under .agents/skills, in sorted order.
 func markdownFiles(root string) ([]string, error) {
 	top, err := filepath.Glob(filepath.Join(root, "*.md"))
 	if err != nil {
@@ -167,21 +168,34 @@ func markdownFiles(root string) ([]string, error) {
 	for _, p := range top {
 		out = append(out, filepath.Base(p))
 	}
-	err = filepath.WalkDir(filepath.Join(root, "docs"), func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	walk := func(sub string, optional bool) error {
+		dir := filepath.Join(root, filepath.FromSlash(sub))
+		if optional {
+			if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+				return nil
+			} else if err != nil {
+				return err
+			}
 		}
-		if !d.IsDir() && strings.HasSuffix(p, ".md") {
-			rel, err := filepath.Rel(root, p)
+		return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			out = append(out, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-	if err != nil {
+			if !d.IsDir() && strings.HasSuffix(p, ".md") {
+				rel, err := filepath.Rel(root, p)
+				if err != nil {
+					return err
+				}
+				out = append(out, filepath.ToSlash(rel))
+			}
+			return nil
+		})
+	}
+	if err := walk("docs", false); err != nil {
 		return nil, fmt.Errorf("list the documents under docs: %w", err)
+	}
+	if err := walk(".agents/skills", true); err != nil {
+		return nil, fmt.Errorf("list the documents under .agents/skills: %w", err)
 	}
 	slices.Sort(out)
 	return out, nil
@@ -274,11 +288,12 @@ func counter(rest string) bool {
 }
 
 // milestoneColumns returns the indexes of the cells of the header row whose
-// text has the word Milestone.
+// text has the word "milestone" (case-insensitively), excluding "GitHub milestone".
 func milestoneColumns(header string) []int {
 	var out []int
 	for i, cell := range cells(header) {
-		if strings.Contains(header[cell[0]:cell[1]], "Milestone") {
+		lower := strings.ToLower(header[cell[0]:cell[1]])
+		if strings.Contains(lower, "milestone") && !strings.Contains(lower, "github milestone") {
 			out = append(out, i)
 		}
 	}

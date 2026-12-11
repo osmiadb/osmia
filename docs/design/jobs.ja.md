@@ -23,7 +23,7 @@
   * `START JOB ALTER TABLE ...` および `START JOB CROSS TENANT ...`：常に Meta Shard へ送る。リクエストに `tenant` を指定した場合はエラー（`INVALID_REQUEST`）とする。
   * `START JOB { UPDATE | DELETE | INSERT } ...`（`CROSS TENANT` なし）：リクエストに `tenant` を指定した場合はその担当 Tenant Shard へ送り、`tenant` を省略した場合は Global Shard へ送る（対象が `TENANT KEY` を宣言したテーブルであるにもかかわらず `CROSS TENANT` も `tenant` も指定しなかった場合は、全テナント横断にはならず Global Shard が `INVALID_REQUEST` で拒否する）。
 * 文の検査は、登録の時点で行う。文法、名前、型、権限、文の形の規則、枠を確かめる。また、`tenant` に指定されたテナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断中である場合は、エラー（`TENANT_FENCED`）とする（`StartJobRequest` は `fence_token` を持たない）。
-* `StartJobRequest` には `idempotency_key` と `idempotency_ttl` を指定でき、登録を確定するシャード（Meta Shard、Global Shard、または対象テナントの担当 Tenant Shard）の冪等キー空間にコミットと同時に記録する（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。記録済みのキーで同じ `StartJobRequest`（`tag` を除く）が届いた場合は、ジョブがすでに終了していても二重に登録せず、最初の `job_id` に `replayed = true` を付けて返す（中身の違うリクエストで再利用した場合は `IDEMPOTENCY_KEY_REUSED`）。
+* `StartJobRequest` には `idempotency_key` と `idempotency_ttl` を指定でき、登録を確定するシャード（Meta Shard、Global Shard、または対象テナントの担当 Tenant Shard）の冪等キー空間にコミットと同時に記録する（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。記録済みのキーで同じ `StartJobRequest`（`tag` を除く）が届いた場合は、ジョブがすでに終了していても二重に登録せず、最初の `job_id` に `replayed = true` を付けて返す（別の種類の RPC または中身の違うリクエストで再利用した場合は `IDEMPOTENCY_KEY_REUSED`）。
 * `StartJobRequest.dry_run = true` を指定した場合は、対象シャードの最新スナップショット上で構文・型・権限・パラメータ・文の形の規則・枠の空きをすべて検査し、Journal への提案もリース取得も行わずに空の `job_id` を返す（`dry_run = true` に空でない `idempotency_key` を併用した場合は `INVALID_REQUEST`）。
 * DDL・DML のどちらも、サーバー側の RPC でジョブ完了まで数分〜数時間待ち続ける同期実行は持たない。完了を待つには、`osmia jobs wait <id>`、`osmia migrate up`、または公式 SDK のジョブ待機ヘルパーで `system.jobs` を監視する。
 

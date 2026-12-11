@@ -56,6 +56,9 @@ func (*AlterTable) bound() {}
 // the TTLs in alter_ttl.go, and the types, the fields, and the indexes and
 // constraints that a statement adds or rebuilds in alter_types.go.
 func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
+	if s.Trail {
+		return nil, notBuilt("this server does not build ALTER TRAIL")
+	}
 	if s.Action == syntax.AlterSetSettings {
 		return nil, notBuilt("this server does not build ALTER TABLE ... SET (...)")
 	}

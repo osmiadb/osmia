@@ -1,6 +1,6 @@
 # 列指向ストレージ（Columnar Store）
 
-この文書は、Append-Only テーブル（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）のデータを保持する Columnar Store を定める。各データシャード（Global Shard および各 Tenant Shard）の State Machine が、KV Store と Stream Store に並ぶ 3 つ目の投影先としてこれを使う（[責務と、その境界](architecture.ja.md#責務とその境界)）。
+この文書は、Trail（[`CREATE TRAIL`](trails.ja.md#create-trail)）のデータを保持する Columnar Store を定める。各データシャード（Global Shard および各 Tenant Shard）の State Machine が、KV Store と Stream Store に並ぶ 3 つ目の投影先としてこれを使う（[責務と、その境界](architecture.ja.md#責務とその境界)）。
 
 節ごとに、規範か参考かを示す。
 
@@ -30,16 +30,16 @@
 位置づけ：参考
 
 * **時間パーティションと多日統合：** 書き込みバッファ（Active MemPart）と初回フラッシュは `TIME KEY` の UTC 暦日（1 日単位）で自動分割し、過去の完了済み日次パートはバックグラウンド併合で連続する複数日の `[min_day, max_day]` を持つ不変パートへ階層的に統合する。利用者にパーティション管理をさせない。
-* **パートファイル（`.cpart`）：** 1 つの `.cpart` は「1 シャード × 1 テーブル × 連続日区間 `[min_day, max_day]`」に属する不変ファイルであり、中身全体の SHA-256 ハッシュをファイル名にする。
-* **物理ソート順：** `.cpart` の内部の行は、`(tenant_id, time_key, _seq)` の昇順で整列させる（`TENANT KEY` のないテーブルは `(time_key, _seq)` の昇順。`_seq` と行ごとの確定位置 `_lsn` は [書き込み・スナップショット・併合](#書き込みスナップショット併合) にある）。
+* **パートファイル（`.cpart`）：** 1 つの `.cpart` は「1 シャード × 1 Trail × 連続日区間 `[min_day, max_day]`」に属する不変ファイルであり、中身全体の SHA-256 ハッシュをファイル名にする。
+* **物理ソート順：** `.cpart` の内部の行は、`(tenant_id, time_key, _seq)` の昇順で整列させる（`TENANT KEY` のない非テナント Trail は `(time_key, _seq)` の昇順。`_seq` と行ごとの確定位置 `_lsn` は [書き込み・スナップショット・併合](#書き込みスナップショット併合) にある）。
 * **ファイル構成：**
-  1. **ヘッダ：** フォーマット版、テーブル ID、日区間 `[min_day, max_day]`、スキーマ列 ID 一覧、総行数、Row Group 目次オフセット、パート索引オフセット。
+  1. **ヘッダ：** フォーマット版、オブジェクト ID（`trail_id`）、日区間 `[min_day, max_day]`、スキーマ列 ID 一覧、総行数、Row Group 目次オフセット、パート索引オフセット。
   2. **Row Group（8,192 行単位）：** ユーザー列および内部列（`_seq`、`_lsn`）ごとに連続した圧縮チャンク（`ColumnChunk`）を格納する。各列チャンクは独立した CRC32C チェックサムを持つ。
   3. **Row Group メタデータ（ZoneMap）：** 各 Row Group について `tenant_id` の `[min, max]`、`time_key` の `[min, max]`、`_lsn` の `[lsn_min, lsn_max]`、全比較可能列の `[min, max, null_count]`、および各列チャンクのファイル内オフセット・圧縮後サイズを保持する。
   4. **パート索引（転置ビットマップ索引・事象日 Dedup 索引・被験者フィルタ）：**
-     * `INDEX (<列>)` が宣言された各列について、パート内のソート済みユニーク値辞書と、各値（および `Array(T)` の各要素値）が出現する**パート内行オフセット（`0 .. total_rows - 1`）**の圧縮 **Roaring Bitmap**（単発出現値はオフセット配列へ自動退避）および `NULL` ビットマップを保持する。このパート内行オフセットは単一 `.cpart` 内の位置番号であり、併合や書き直しのたびに `0` から振り直される（通常テーブルの KV ビットマップ索引が使う永続 `row_id` や、同一 `time_key` の順序を決める永続連番 `_seq` とは別である）。
-     * `DEDUP KEY` が宣言されたテーブルでは、`(tenant_id, utc_day(time_key), dedup_cols...)` の固定パラメータ **Binary Fuse Filter** とパート内辞書索引を保持する。
-     * `SUBJECT KEY` が宣言されたテーブルでは、パート内に含まれる `(tenant_id, subject_val)` の固定パラメータ **Binary Fuse Filter** を保持する（ハッシュ関数・シード試行順・ビット幅はすべてフォーマット版で固定し CL-3 を維持する）。
+     * `INDEX (<列>)` が宣言された各列について、パート内のソート済みユニーク値辞書と、各値（および `Array(T)` の各要素値）が出現する**パート内行オフセット（`0 .. total_rows - 1`）**の圧縮 **Roaring Bitmap**（単発出現値はオフセット配列へ自動退避）および `NULL` ビットマップを保持する。このパート内行オフセットは単一 `.cpart` 内の位置番号であり、併合や書き直しのたびに `0` から振り直される（テーブルの KV ビットマップ索引が使う永続 `row_id` や、同一 `time_key` の順序を決める永続連番 `_seq` とは別である）。
+     * `DEDUP KEY` が宣言された Trail では、`(tenant_id, utc_day(time_key), dedup_cols...)` の固定パラメータ **Binary Fuse Filter** とパート内辞書索引を保持する。
+     * `SUBJECT KEY` が宣言された Trail では、パート内に含まれる `(tenant_id, subject_val)` の固定パラメータ **Binary Fuse Filter** を保持する（ハッシュ関数・シード試行順・ビット幅はすべてフォーマット版で固定し CL-3 を維持する）。
   5. **フッタ：** メタデータオフセットと全体チェックサム。
 
 ## 列圧縮と ZoneMap
@@ -60,23 +60,23 @@
 
 * **プルーニングと遅延実体化（Late Materialization）：** `Query` が `tenant_id`、`time_key`、または列条件を持つ場合、まず `.cpart` の `[min_ts, max_ts]`（および論理期限下限 `expired_before_ts`）で不要なファイルを除外し、次にパート内転置 Roaring Bitmap 索引の集合演算（`AND`・`OR`・`NOT`）と Row Group の ZoneMap で生存行ビットマップを確定させ、生存行が 1 行以上存在する Row Group についてのみ SQL が参照する列の `ColumnChunk` だけを読み込んで該当オフセットを抽出する。
 * **`TIME KEY` の走査と早期打ち切り：** `ORDER BY <time_key> DESC LIMIT N` のように件数を絞る読み取りや、`ORDER BY <time_key>` の[ページング](api.ja.md#ページング)では、時間パーティションと `.cpart` の Row Group を正順または逆順に `(time_key, _seq)` で走査し、必要な件数（または 1 ページの走査上限）に達した時点で残りのパートを読まずに終了する。
-* **列バッチ実行：** Append-Only テーブルの単体スキャンおよび `WHERE`・`GROUP BY`・集計関数は、行ごとの `Value` 構造体に展開せず、Row Group から復号した型付き列バッチ（例：2,048 行単位）のままフィルタとハッシュ集計を行う。
+* **列バッチ実行：** Trail の単体スキャンおよび `WHERE`・`GROUP BY`・集計関数は、行ごとの `Value` 構造体に展開せず、Row Group から復号した型付き列バッチ（例：2,048 行単位）のままフィルタとハッシュ集計を行う。
 
 ## 書き込み・スナップショット・併合
 
 位置づけ：規範
 
 * **内部連番（`_seq`）・行単位確定位置（`_lsn`）・事象日重複排除と Active MemPart：**
-  * シャードのリーダー（Adjudicator、段階 2）は、追記を確定するときに `(table_id, tenant_id)` ごと（`TENANT KEY` のないテーブルは `table_id` ごと）に 1 から 1 ずつ増えるコミット順の内部連番 `_seq`（`UINT64`）を割り当て、各行の `_seq` と更新後のカウンタ値（KV Store の `columnar_seq` キー）を確定エントリに入れる（[責務と、その境界](architecture.ja.md#責務とその境界)）。カウンタはチェックポイント・再起動・シャード分割・`PIN TENANT` / `UNPIN TENANT` をまたいで保たれる。
-  * State Machine が `append_rows` エントリを受け取ると、メモリ上の `(table_id, partition_day)` 別バッファ（Active MemPart）へ `_seq` およびその確定エントリのコミット `LSN` である **`_lsn`（`UINT64`）** 付きで追記する。すべての `.cpart` は各行の `_lsn` を保持し、KV Store 上のパート一覧（`columnar_part`）の各エントリ（`PartInfo`）は `[min_ts, max_ts]`、`[lsn_min, lsn_max]`、および適用済み Tombstone の上限位置 `horizon_lsn` を保持する。`_seq` と `_lsn` は SQL の列としては公開せず、`_seq` は主キーを持たない Append-Only テーブルにおいて Stream の `_seq` と同様に同一 `time_key` のコミット順全順序と[ページング](api.ja.md#ページング)の一意タイブレークキーとして、`_lsn` は Tombstone（`TRUNCATE`・`PURGE TENANT`・`PURGE SUBJECT`）との前後判定に使う（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
-  * `DEDUP KEY` を宣言したテーブルへの追記では、対象 `utc_day(time_key)` の Active MemPart のハッシュ索引と、その UTC 日に重なる有効 `.cpart` の事象日 Dedup 索引（Tombstone で消去済みの行は除く）だけを照合して重複を判定し、KV Store には重複排除用のキーを書かない。
+  * シャードのリーダー（Adjudicator、段階 2）は、追記を確定するときに `(trail_id, tenant_id)` ごと（`TENANT KEY` のない非テナント Trail は `trail_id` ごと）に 1 から 1 ずつ増えるコミット順の内部連番 `_seq`（`UINT64`）を割り当て、各行の `_seq` と更新後のカウンタ値（KV Store の `columnar_seq` キー）を確定エントリに入れる（[責務と、その境界](architecture.ja.md#責務とその境界)）。カウンタはチェックポイント・再起動・シャード分割・`PIN TENANT` / `UNPIN TENANT` をまたいで保たれる。
+  * State Machine が `append_rows` エントリを受け取ると、メモリ上の `(trail_id, partition_day)` 別バッファ（Active MemPart）へ `_seq` およびその確定エントリのコミット `LSN` である **`_lsn`（`UINT64`）** 付きで追記する。すべての `.cpart` は各行の `_lsn` を保持し、KV Store 上のパート一覧（`columnar_part`）の各エントリ（`PartInfo`）は `[min_ts, max_ts]`、`[lsn_min, lsn_max]`、および適用済み Tombstone の上限位置 `horizon_lsn` を保持する。`_seq` と `_lsn` は SQL の列としては公開せず、`_seq` は主キーを持たない Trail において Stream の `_seq` と同様に同一 `time_key` のコミット順全順序と[ページング](api.ja.md#ページング)の一意タイブレークキーとして、`_lsn` は Tombstone（`TRUNCATE TRAIL`・`PURGE TENANT`・`PURGE SUBJECT`）との前後判定に使う（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
+  * `DEDUP KEY` を宣言した Trail への追記では、対象 `utc_day(time_key)` の Active MemPart のハッシュ索引と、その UTC 日に重なる有効 `.cpart` の事象日 Dedup 索引（Tombstone で消去済みの行は除く）だけを照合して重複を判定し、KV Store には重複排除用のキーを書かない。
 * **フラッシュ：** シャード内で MemPart に適用したデータ量がシャード単位の決定論的な閾値に達するか、シャードのチェックポイントが起きると、MemPart を凍結し `(tenant_id, time_key, _seq)` 順に並べて `.cpart` へ書き出して `fsync` する。
   * フラッシュ境界はシャードの適用履歴だけで決まる決定論的条件に限る（CL-3）。ノード全体で共有する Columnar MemPart 合計メモリ上限はフラッシュ境界には使わず、上限到達時の書き込み待機（バックプレッシャ）にのみ使う（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **スナップショット（CL-2）：** ある `LSN` のスナップショットは、その時点で有効な `.cpart` の集合、論理期限下限 `expired_before_ts`、有効な Tombstone の集合、および MemPart の適用済み位置を保持する。`.cpart` は不変なので、スナップショット保持中にバックグラウンド併合や書き直しが走っても読み取り結果は変わらない。
-* **バックグラウンド併合（Merge Step と多日階層統合）：** 同一 `(table_id, partition_day)` に小さな `.cpart` が溜まった場合、および過去の完了済み UTC 日の小さな `.cpart` が連続して並んでいる場合、KV Store のストレージエンジンと同じ決定論的ステップ＋ペース制御（`background_speed`）で `(tenant_id, time_key, _seq)` 順を保ったまま目標サイズ（64 MiB）の `.cpart` へマージソートする。
-  * 多日併合した 1 つの `.cpart` が抱える時間幅 `(max_ts - min_ts)` は、`max_age` を設定したテーブル（`max_age IS NOT NULL`）では `min(7 days, max(1 day, max_age / 8))`、`max_age` が `NULL`（無期限）のテーブルでは `30 days` を上限とする（長期保存時のオープンファイル数を抑えつつ、保持期限境界でのトリミング書き直し量を 1 パート以下に抑えるため）。
+* **バックグラウンド併合（Merge Step と多日階層統合）：** 同一 `(trail_id, partition_day)` に小さな `.cpart` が溜まった場合、および過去の完了済み UTC 日の小さな `.cpart` が連続して並んでいる場合、KV Store のストレージエンジンと同じ決定論的ステップ＋ペース制御（`background_speed`）で `(tenant_id, time_key, _seq)` 順を保ったまま目標サイズ（64 MiB）の `.cpart` へマージソートする。
+  * 多日併合した 1 つの `.cpart` が抱える時間幅 `(max_ts - min_ts)` は、`max_age` を設定した Trail（`max_age IS NOT NULL`）では `min(7 days, max(1 day, max_age / 8))`、`max_age` が `NULL`（無期限）の Trail では `30 days` を上限とする（長期保存時のオープンファイル数を抑えつつ、保持期限境界でのトリミング書き直し量を 1 パート以下に抑えるため）。
   * 1 テナントのデータが十分大きい場合（`16 MiB` 以上）はテナント境界で `.cpart` を分割し、大口テナントの `PURGE TENANT` を書き直しなしで完結させる。
-* **索引の追加と削除：** 既存の Append-Only テーブルにオンラインで `START JOB ALTER TABLE ... ADD INDEX (<列>)` が追加された場合、以後にフラッシュ・併合する `.cpart` にはパート内転置 Roaring Bitmap 索引を書き込み、既存の `.cpart` にはバックグラウンドジョブで転置ビットマップ索引を付与して差し替える。`ALTER TABLE ... DROP INDEX (<列>)`（または `DROP COLUMN`）時は即座に索引の参照を止め、不要な索引領域は以後の併合・書き直しで回収する。
+* **索引の追加と削除：** 既存の Trail にオンラインで `START JOB ALTER TRAIL ... ADD INDEX (<列>)` が追加された場合、以後にフラッシュ・併合する `.cpart` にはパート内転置 Roaring Bitmap 索引を書き込み、既存の `.cpart` にはバックグラウンドジョブで転置ビットマップ索引を付与して差し替える。`ALTER TRAIL ... DROP INDEX (<列>)`（または `DROP COLUMN`）時は即座に索引の参照を止め、不要な索引領域は以後の併合・書き直しで回収する。
 * **起動時の整合：** 起動時は KV Store のマニフェストが指さない `.cpart` を孤児ファイルとして削除し、指している `.cpart` が存在しない場合はデータの破損としてプロセスを止める。
 
 ## 保持期限と範囲の削除
@@ -84,16 +84,16 @@
 位置づけ：規範
 
 * **`max_age` による保持期限切れ削除と多日境界トリミング：**
-  * `max_age` を設定したテーブル（`max_age IS NOT NULL`）で、`.cpart` 全体の最大 `time_key` が保持期限を過ぎた（`max_ts + max_age < leader_time`）場合、シャードのリーダーが確定エントリ（`expire_columnar_parts`）を Journal へ渡す。State Machine がそれを適用して該当 `.cpart` を有効一覧から外し、参照するスナップショットがなくなった時点で $O(1)$ にファイルを削除する。
-  * 多日併合済みの `.cpart` で先頭の UTC 日だけが保持期限を過ぎた（`min_ts + max_age < leader_time <= max_ts + max_age`）場合、リーダーの確定エントリでそのテーブルの論理期限下限 `expired_before_ts`（保持期限を過ぎた UTC 暦日の終端）を更新して以後のスナップショットから即座に除外し、バックグラウンドの Rewrite Step が 24 時間以内に期限切れ先頭日を除いた新しい `.cpart` を生成して差し替える。
+  * `max_age` を設定した Trail（`max_age IS NOT NULL`）で、`.cpart` 全体の最大 `time_key` が保持期限を過ぎた（`max_ts + max_age < leader_time`）場合、シャードのリーダーが確定エントリ（`expire_columnar_parts`）を Journal へ渡す。State Machine がそれを適用して該当 `.cpart` を有効一覧から外し、参照するスナップショットがなくなった時点で $O(1)$ にファイルを削除する。
+  * 多日併合済みの `.cpart` で先頭の UTC 日だけが保持期限を過ぎた（`min_ts + max_age < leader_time <= max_ts + max_age`）場合、リーダーの確定エントリでその Trail の論理期限下限 `expired_before_ts`（保持期限を過ぎた UTC 暦日の終端）を更新して以後のスナップショットから即座に除外し、バックグラウンドの Rewrite Step が 24 時間以内に期限切れ先頭日を除いた新しい `.cpart` を生成して差し替える。
   * 理由：保持期限による削除と論理期限下限の更新をリーダーの確定エントリにすることで、シャード内の全レプリカと復元後の状態で削除時点が完全に一致する（OP-2、OP-3）。
-* **`TRUNCATE` / `PURGE TENANT` / `DROP TABLE` / `DROP COLUMN`：**
-  * コミット時点で対象テーブルまたは `(table_id, tenant_id)` の Tombstone（コミット `LSN` 付き）を KV Store（`columnar_tombstone`）に記録し、`_lsn < commit_lsn` の行を以後のスナップショットから即座に除外する（TN-2）。`max_age` 期限切れと `TRUNCATE TABLE` は `columnar_seq` カウンタを戻さない。`PURGE TENANT` は対象テナントの `columnar_seq` キーおよび未回収の `columnar_subject_tombstone` 範囲も削除し、`DROP TABLE` は `ABSENT` 到達時にそのテーブルの `columnar_seq`、`columnar_tombstone`、および `columnar_subject_tombstone` の範囲も削除する（[領域の回収](schema-changes.ja.md#領域の回収)）。
-  * 対象データしか含まない `.cpart`（`DROP TABLE`、`TRUNCATE TABLE`、単一テナント専用 `.cpart` に対する `PURGE TENANT`）は、参照スナップショットが閉じしだい書き直しなしで削除する。
+* **`TRUNCATE TRAIL` / `PURGE TENANT` / `DROP TRAIL` / `DROP COLUMN`：**
+  * コミット時点で対象 Trail または `(trail_id, tenant_id)` の Tombstone（コミット `LSN` 付き）を KV Store（`columnar_tombstone`）に記録し、`_lsn < commit_lsn` の行を以後のスナップショットから即座に除外する（TN-2）。`max_age` 期限切れと `TRUNCATE TRAIL` は `columnar_seq` カウンタを戻さない。`PURGE TENANT` は対象テナントの `columnar_seq` キーおよび未回収の `columnar_subject_tombstone` 範囲も削除し、`DROP TRAIL` は `ABSENT` 到達時にその Trail の `columnar_seq`、`columnar_tombstone`、および `columnar_subject_tombstone` の範囲も削除する（[領域の回収](schema-changes.ja.md#領域の回収)）。
+  * 対象データしか含まない `.cpart`（`DROP TRAIL`、`TRUNCATE TRAIL`、単一テナント専用 `.cpart` に対する `PURGE TENANT`）は、参照スナップショットが閉じしだい書き直しなしで削除する。
   * 残るデータと混在する `.cpart`（複数テナントを含む `.cpart` に対する `PURGE TENANT` や `DROP COLUMN`）は、バックグラウンドの Rewrite Step で消したデータを除いた新しい `.cpart` を生成して差し替える。対象の古い `.cpart` がすべて削除または差し替えられた時点で、不要になった `columnar_tombstone` を範囲削除する。
 * **`PURGE SUBJECT`（時間窓バッチ Rewrite とエポック範囲削除）：**
-  * `PURGE SUBJECT` がコミットされると、KV Store のエポックプレフィックス付きキー `columnar_subject_tombstone`（`(<epoch_hour>, <table_id>, <bucket_id>, <tenant_id>, <subject_val>, <commit_lsn>)`。`<epoch_hour>` はリーダー確定時刻の 1 時間切り捨て値、非テナントテーブルでは `<bucket_id>` と `<tenant_id>` なし）に記録する。
-  * スナップショット時点で対象 `(table_id, tenant_id)` に未回収の Subject Tombstone がある場合、`lsn_min < max_tomb_lsn` かつパートの被験者 Binary Fuse Filter に一致しうる `.cpart`（および MemPart）の走査では、クエリが `SUBJECT KEY` 列を明示参照していなくても内部で `SUBJECT KEY` 列と `_lsn` 列を復号し、`_lsn < commit_lsn` の該当行を除外する。
+  * `PURGE SUBJECT` がコミットされると、KV Store のエポックプレフィックス付きキー `columnar_subject_tombstone`（`(<epoch_hour>, <trail_id>, <bucket_id>, <tenant_id>, <subject_val>, <commit_lsn>)`。`<epoch_hour>` はリーダー確定時刻の 1 時間切り捨て値、非テナント Trail では `<bucket_id>` と `<tenant_id>` なし）に記録する。
+  * スナップショット時点で対象 `(trail_id, tenant_id)` に未回収の Subject Tombstone がある場合、`lsn_min < max_tomb_lsn` かつパートの被験者 Binary Fuse Filter に一致しうる `.cpart`（および MemPart）の走査では、クエリが `SUBJECT KEY` 列を明示参照していなくても内部で `SUBJECT KEY` 列と `_lsn` 列を復号し、`_lsn < commit_lsn` の該当行を除外する。
   * **Coalesced Batch Rewrite：** 連続する `PURGE SUBJECT` ごとに全 `.cpart` を毎回書き直す増幅を防ぐため、Rewrite Step は作成から `6 時間` が経過した `<epoch_hour>`（またはシャードの未回収 Subject Tombstone が上限の半分に達した時点）を単位として、被験者 Binary Fuse Filter に一致する未適用 `.cpart` だけを対象にその時点までの全 Tombstone を **1 パスでまとめて適用** し、`horizon_lsn` を進めた新しい `.cpart` に差し替える（`DISK_FULL` の間は新規 `.cpart` 書き出しを一時停止し、空きが戻りしだい再開する）。
   * ある `<epoch_hour>` 内の最大 `commit_lsn` より小さい `horizon_lsn` を持つ対象 `.cpart` がシャード内からなくなった時点で、単一キー削除ではなく **`columnar_subject_tombstone` の `<epoch_hour>` プレフィックス全体を KV Store の範囲削除（`DeleteRange`）で一括消去** する。これにより、`.cpart` だけでなく KV Store の下位レベルにも被験者識別子のバイト列が残らないことを保証する（SE-8、CL-4）。
 * いずれの削除・消去でも、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)（データディレクトリ 24 時間）以内に元のバイト列をディスクから完全に消去する（CL-4）。
@@ -117,4 +117,4 @@
 位置づけ：規範
 
 * 上限は [大きさと時間の上限](limits.ja.md#大きさと時間の上限) に定める（1 行 1 MiB、ノードの MemPart 合計メモリ、1 パーティションの未併合パート数 32/64、1 回の `INSERT` で同時に開く時間パーティション数 64）。
-* 監視指標は [監視指標](operations.ja.md#監視指標) の Columnar Store 向け指標（`osmia_columnar_*`）で公開し、テーブルごとの `max_age` 定義は [`system.tables`](system-views.ja.md#systemtables) で、行数とサイズは [`system.table_stats`](system-views.ja.md#systemtable_stats)（テナント別は [`system.table_tenants`](system-views.ja.md#systemtable_tenants)）で確認できる。内部の `.cpart` ファイル名はシステムビューに公開しない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
+* 監視指標は [監視指標](operations.ja.md#監視指標) の Trail 論理指標（`osmia_trail_rows`、`osmia_trail_size_bytes`）およびノード別の Columnar Store 物理指標（ラベルなしのノード全体 `.cpart` 合計サイズ `osmia_columnar_size_bytes` を含む `osmia_columnar_*`）で公開し、Trail ごとの `max_age` 定義は [`system.trails`](system-views.ja.md#systemtrails) で、行数とサイズは [`system.trail_stats`](system-views.ja.md#systemtrail_stats)（テナント別は [`system.trail_tenants`](system-views.ja.md#systemtrail_tenants)）で確認できる。内部の `.cpart` ファイル名はシステムビューに公開しない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。

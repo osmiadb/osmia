@@ -105,7 +105,7 @@
 * `DISK_FULL` の間も、`/readyz` は `200` を返す。読み取りと、空きを作る削除は続けられる。ロードバランサから外すと、書き込みのクライアントは、理由の分かる `DISK_FULL` の代わりに、接続の失敗を受けることになるためである。
 * シェルや `curl` を持たない最小コンテナイメージ（distroless など）の内部から準備完了を確かめるヘルスチェック（Docker Compose の `healthcheck` など）には、`/readyz` を呼び出す [`osmia ready`](cli.ja.md#osmia-ready) を使う。公式コンテナイメージには固定の `HEALTHCHECK` を埋め込まない。待ち受けアドレスや TLS の変更、および長い WAL の再生中に、固定の検査が失敗してコンテナが異常と判定されたり再起動されたりするのを防ぐためである。
 * `/metrics` はオブジェクト名や全テナント合算の稼働量を含むため、認証有効時は**テナントに縛られていない認証情報**の `monitor` または `admin` ロールを必須とする（テナントに縛られた JWT からは取得できない。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)、[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
-* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.stream_tenants`、`system.queue_tenants`、`system.consumer_tenants`、`system.outbox`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
+* `/metrics` は全体集計の指標だけを出力し、テナント ID をラベルに含めない（テナント数が増えたときのカーディナリティ爆発を防ぐため）。テナント別の監視指標と稼働量は `system.table_tenants`、`system.trail_tenants`、`system.stream_tenants`、`system.queue_tenants`、`system.consumer_tenants`、`system.outbox`、`system.tenant_stats` で参照する（[システムビュー](system-views.ja.md)）。
 
 ## 監視指標
 
@@ -127,10 +127,11 @@
 * `osmia_build_info` のラベルは、[`osmia version`](cli.ja.md#osmia-version) の同じ名前の項目と同じ値である。障害の報告で、どのビルドかを、動いているサーバーから答えられるようにするためである。
 * `kind` の値は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の `kind` と同じである。ジョブの塊のトランザクションは、`'JOB'` とする。
 * `method` の値は、RPC の名前である（`ExecuteTx`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Control` など）。
+* **テーブル・Trail の論理指標と Columnar Store の物理指標の分離：** テーブル（`osmia_table_rows`・`osmia_table_size_bytes`、ラベル：`schema_name`・`table_name`）と対称に、Trail の行数と論理データ量は各シャードのリーダーが返す `osmia_trail_rows`・`osmia_trail_size_bytes`（ラベル：`schema_name`・`trail_name`、`METRIC_NODES_LEADER`。[`system.trail_stats`](system-views.ja.md#systemtrail_stats) と対応）で示し、全ノードが出す Columnar Store の物理ディスク使用量 `osmia_columnar_size_bytes`（`METRIC_NODES_ALL`）は `osmia_storage_*` と同じくラベルなしのノード全体 `.cpart` 合計バイト数とする（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
 * **Stream・Queue・Consumer の共通監視指標：** Stream と Queue のバッファ保持・イベント発行は `object_type`（`"STREAM"` または `"QUEUE"`）・`schema_name`・`object_name` をラベルとする `osmia_buffer_events`・`osmia_buffer_size_bytes`・`osmia_buffer_max_size_bytes`・`osmia_emitted_events_total`（同期 `EMIT INTO`、`Schedule`、および Outbox から到着した `EMIT ASYNC INTO` の宛先格納確定分）に統一し、Consumer と Queue の配信・決着・DLQ・完了記録は `object_type`（`"CONSUMER"` または `"QUEUE"`）・`schema_name`・`object_name` をラベルとする `osmia_delivery_workers`・`osmia_delivery_pending_events`・`osmia_delivery_inflight_events`（`state` ラベル `"INFLIGHT"`・`"RETRY_WAITING"`・`"DEFERRED"` 付き）・`osmia_delivery_oldest_pending_age_seconds`・`osmia_delivery_blocked_ordering_keys`・`osmia_delivery_paused`・`osmia_delivered_events_total`（先送り後の再配信を含む）・`osmia_settled_events_total`（`action` に `'DEFER'` を含む）・`osmia_expired_deliveries_total`・`osmia_dead_lettered_events_total`（`dead_letter_reason` に `'MAX_DEFER'` を含む）・`osmia_dead_letter_events`・`osmia_dead_letter_size_bytes`・`osmia_dead_letter_dropped_events_total`・`osmia_redriven_events_total`・`osmia_completed_events`・`osmia_completed_size_bytes` に統一する（Stream の `max_age` や `DROP_OLDEST` により未消費のまま消えた件数だけを Consumer 固有の `osmia_consumer_dropped_unconsumed_events_total` で数え、旧 `osmia_stream_unmatched_*` および廃止した `Settle` RPC 専用の `osmia_settle_failures_total` は除く。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に反映する）。
 * `osmia_disk_space_low` の見込みの立て方は、[ディスクの空きと書き込みの失敗](#ディスクの空きと書き込みの失敗)にある。
 * `osmia_schedule_skipped_total` が数える、出さなかった回は、[出す規則](schedules.ja.md#出す規則)にある。`osmia_schedule_overdue_seconds` は、書けずに待っている予定の時刻からの経過秒数を示す。どちらもラベルは `schema_name` と `schedule_name` である。
-* 通常テーブルの行の `TTL` と列の `TTL` の進み具合とスキップ件数は、`osmia_table_ttl_deleted_rows_total`（ラベル：`schema_name`、`table_name`）、`osmia_table_ttl_cleared_columns_total`（ラベル：`schema_name`、`table_name`、`column_name`）、`osmia_table_ttl_skipped_rows_total`（ラベル：`schema_name`、`table_name`、`reason`）、および `osmia_table_ttl_oldest_overdue_seconds`（ラベル：`schema_name`、`table_name`）で示す（[通常テーブルの行の TTL と列の TTL](tables.ja.md#通常テーブルの行の-ttl-と列の-ttl)）。
+* テーブルの行の `TTL` と列の `TTL` の進み具合とスキップ件数は、`osmia_table_ttl_deleted_rows_total`（ラベル：`schema_name`、`table_name`）、`osmia_table_ttl_cleared_columns_total`（ラベル：`schema_name`、`table_name`、`column_name`）、`osmia_table_ttl_skipped_rows_total`（ラベル：`schema_name`、`table_name`、`reason`）、および `osmia_table_ttl_oldest_overdue_seconds`（ラベル：`schema_name`、`table_name`）で示す（[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)）。
 * 削除されたテーブルに書き込んだトランザクションのコミットの失敗（[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)）は、`osmia_tx_conflicts_total` に数えない。スキーマの変更による失敗は、競合ではないためである。
 * 一括トランザクションは、競合をクライアントに見せない。そのため、conflict history の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）が競合を起こしていることは、`osmia_tx_history_limit_conflicts_total` だけが示す。
 * [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断中のテナント数は、`osmia_fenced_tenants`（シャードのリーダーが返すゲージ。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）で示す。
@@ -147,7 +148,7 @@
 ## ディスクの空きと書き込みの失敗
 
 * 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、`CANCEL`、通常テーブルの行の `TTL` と Append-Only テーブルの `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、進行中の処理や自律書き込みを止める制御操作（`KILL QUERY`、`KILL WATCH`、`ControlJob` の `PAUSE JOB` と `KILL JOB`、`PAUSE { BACKGROUND | OUTBOX | SCHEDULE | CONSUMER | QUEUE }`）と容量確保・退避のためのクラスタ操作（`ALTER CLUSTER { ADD NODE | REMOVE NODE | TRANSFER LEADER | REMOVE LEARNER }`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step、および `ControlJob` の `RESUME JOB` は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
+* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、`CANCEL`、テーブルの行の `TTL` と Trail の `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、進行中の処理や自律書き込みを止める制御操作（`KILL QUERY`、`KILL WATCH`、`ControlJob` の `PAUSE JOB` と `KILL JOB`、`PAUSE { BACKGROUND | OUTBOX | SCHEDULE | CONSUMER | QUEUE }`）と容量確保・退避のためのクラスタ操作（`ALTER CLUSTER { ADD NODE | REMOVE NODE | TRANSFER LEADER | REMOVE LEARNER }`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step、および `ControlJob` の `RESUME JOB` は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。
@@ -218,7 +219,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
   * `PAUSE BACKGROUND` は Meta Shard のカタログで `background_paused = TRUE` を確定した後、全データシャード（Global Shard および全 Tenant Shard）へ通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。すでに静止中の `PAUSE BACKGROUND` と、すでに静止が解けているときの `RESUME BACKGROUND` はエラーとせず（すでに動いているときに Schedule の再開起点を書き換えることもせず）、現在のカタログ版が全データシャードへ適用済みであることを確認してから `changed = false` で成功を返す（新たに切り替えたときは `changed = true`）。
   * サーバー起動フラグ `--quiesce`（実装する Milestone で [`defs/serverflags.txtpb`](../../defs/serverflags.txtpb) に加える）を指定して起動した場合、または `osmia restore --quiesce` / `osmia clone` で作られたデータディレクトリを起動した場合は、RPC 待ち受けやワーカーを起動する前の時点で `background_paused = TRUE` となっており、1 件の自律遷移も走らない。状態は再起動やリーダー交代を挟んでも保たれ、[`system.server`](system-views.ja.md#systemserver) の `background_paused` と `osmia_background_paused` 指標で確認できる。
   * **`background_paused = TRUE` の間に止まる処理と動く処理：**
-    * **止まる自律遷移（`OP-4`）：** Consumer および Queue への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（通常テーブルの行・列の `TTL`、Append-Only テーブルの `max_age` 削除、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
+    * **止まる自律遷移（`OP-4`）：** Consumer および Queue への新規・再配信と `ack_wait` 期限切れ遷移、Schedule の自動発火（静止中に過ぎた予定時刻は [`PAUSE SCHEDULE`](schedules.ja.md#一時停止) と同じく `skipped_count` に数えず、`RESUME BACKGROUND` 後の最初の予定時刻から出す）、Outbox のバックグラウンド配送、DDL / DML ジョブのチャンク実行、および論理的な時間遷移（テーブルの行・列の `TTL`、Trail の `max_age` 削除、Stream の `max_age` 削除、未可視時刻指定イベントの可視化）。
     * **通常どおり動く処理：** クライアントが明示的に送る `Query`、`Watch`（静止中は自律遷移が確定しないためそれらの変化は起きず、明示的な書き込みコミットにのみ発火する）、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`、`ControlJob`、`Extend`、`Control`、Raft レプリケーション、WAL のチェックポイント、および物理ストレージのコンパクション。そのため、静止させた複製 DB の上で状態を SQL で調査したり、マイグレーションや修復 DML をそのまま検証したりできる。
 * **物理インスタンス複製（`osmia clone`）：**
   * `osmia clone --from <接続先アドレスまたは停止中データディレクトリ> --data-dir <新しいディレクトリ>` は、バックアップストレージ（`--backup-url`）を経由せずに、稼働中のサーバー（`admin` ロールが必要）または停止中のローカルデータディレクトリから、新しい独立インスタンスのデータディレクトリを直接作成する（[CLI](cli.ja.md#osmia-clone)）。
@@ -235,7 +236,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 | データディレクトリのすべてのファイル | 24 時間 |
 | バックアップの送り先のすべてのファイル | 保持の期間（`--backup-retention`）に、8 日を足した時間 |
 
-* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、`DROP OUTBOX`、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の配送完了済み送信 Outbox ペイロードおよび退役した受信重複排除記録、Append-Only テーブルの `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `max_age` 保持期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Append-Only テーブル](tables.ja.md#操作の規則)、[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)）。
+* 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、`DROP OUTBOX`、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の配送完了済み送信 Outbox ペイロードおよび退役した受信重複排除記録、Trail の `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `max_age` 保持期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Trail](trails.ja.md#操作の規則)、[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)）。
 * 上限を過ぎた後は、その場所のどのファイルも、消したデータのバイト列を持たない。
 * 時間は、その文のエントリを適用した時点から数える。高可用性構成では、ノードごとに、そのノードが適用した時点から数える。送り先では、リーダーが適用した時点から数える。
 * WAL の上限は、チェックポイントで守る。DB は、前のチェックポイントの後にエントリを適用したら、WAL の上限の時間の中で、次のチェックポイントを取る。
@@ -255,7 +256,7 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 * データディレクトリの上限が延びた場合は、送り先の上限も、同じ時間だけ延びる。
 * 次のものは、対象の外である。
   * `DELETE` で消した行、`UPDATE` が書き換える前の値、ならびに `DELETE FROM dead_letters()` で個別に消した DLQ イベントと `CANCEL` で取り消した時刻指定イベント。これらが消える時点は、決めない。
-    * 理由：これらは、範囲を持たない。上限を設けるには、1 行または 1 イベントを消すたびに、それを持つデータファイルや Stream・Queue の `.seg` セグメント（セグメント全体が不要になった時点、または `Queue` の生存率 50% 未満コンパクションで回収される）を書き直すことになる。多くのデータを、上限のある形で消すには、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`DROP CONSUMER`、`DROP QUEUE`、`PURGE SUBJECT`、または `PURGE TENANT` を使う。
+    * 理由：これらは、範囲を持たない。上限を設けるには、1 行または 1 イベントを消すたびに、それを持つデータファイルや Stream・Queue の `.seg` セグメント（セグメント全体が不要になった時点、または `Queue` の生存率 50% 未満コンパクションで回収される）を書き直すことになる。多くのデータを、上限のある形で消すには、`TRUNCATE TABLE`、`TRUNCATE TRAIL`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`DROP CONSUMER`、`DROP QUEUE`、`PURGE SUBJECT`、または `PURGE TENANT` を使う。
   * 期限を過ぎて消えた冪等キーの記録（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。`DELETE` で消した行と同じく、ファイルから消える時点は、決めない。
     * 理由：記録は、`DELETE` で消した行と同じく、範囲を持たない。
   * 削除した列の値。その行を次に書くまで、行に残る（[領域の回収](schema-changes.ja.md#領域の回収)）。

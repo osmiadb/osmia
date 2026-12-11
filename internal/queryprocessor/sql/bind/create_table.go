@@ -30,6 +30,9 @@ const reservedPrefix = "_"
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
 func (b *binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
+	if s.Trail {
+		return nil, notBuilt("this server does not build CREATE TRAIL")
+	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -63,6 +66,9 @@ func (b *binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 // object depends on a table, so CASCADE binds to the same. With IF EXISTS, a
 // table that does not exist binds to Nothing.
 func (b *binder) bindDropTable(s *syntax.DropTable) (Statement, error) {
+	if s.Trail {
+		return nil, notBuilt("this server does not build DROP TRAIL")
+	}
 	t, _, err := table(s.Name, b.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {

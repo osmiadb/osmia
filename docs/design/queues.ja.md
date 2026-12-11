@@ -2,7 +2,7 @@
 
 `Queue` は、「1 回だけ実行すべき仕事（ジョブ・コマンド・他テナント軸への更新指令・定期起床シグナル）」のための 1 オブジェクト完結の競合ワークキューである。型付きスキーマ・単一の競合消費状態（待機・配信中・再配信待ち・先送り待ち）・専用 DLQ・完了イベント記録を 1 つのオブジェクト名で一体として持ち、`ACK` または DLQ 移行が確定した時点でイベント本体を即座に回収する。
 
-Table・Stream・Queue の役割分担と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、イベントの構造・`EMIT`・`EMIT ASYNC INTO`・時刻指定イベント・`CANCEL` は[Stream](streams.ja.md)に、配信状態・`receipt`・公平配信・順序キー・決着・DLQ・完了記録は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンライン変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
+Table・Trail・Stream・Queue の役割分担と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、イベントの構造・`EMIT`・`EMIT ASYNC INTO`・時刻指定イベント・`CANCEL` は[Stream](streams.ja.md)に、配信状態・`receipt`・公平配信・順序キー・決着・DLQ・完了記録は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンライン変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
 
 ## `CREATE QUEUE`
 
@@ -74,7 +74,7 @@ CREATE QUEUE email.welcome_jobs (
   * Queue は未処理の仕事を時間経過や満杯で黙って捨てないため、`max_age` と `on_full`（`'DROP_OLDEST'`）を持たず、初期位置 `START AT` も持たない（`WITH` の 12 項目はすべて永続属性であり、すべて `ALTER QUEUE <queue> SET (...)` でオンライン変更でき、[`system.queues`](system-views.ja.md#systemqueues) の列と 1 対 1 に対応する）。
   * イベントが `ACK` で完了するか、`TERM`・`max_deliver` 到達・`max_defer` 到達によって DLQ へ移った時点で、そのイベントは Queue 本体（および `max_size` / `max_size_per_tenant` の計算対象）から即座に除かれる。DLQ の容量は `dead_letter_max_size` で、完了記録の容量は `completed_max_size` でそれぞれ独立に管理する。
 * **列・スコープ・リンク・オンライン変更：**
-  * 列の型、`DEFAULT`、生成列、`CHECK` 制約、非強制 [`LINK`](tables.ja.md#リンク)（同じテナント型の通常テーブル、グローバル Queue では `GLOBAL` 通常テーブル、および `SHARED` 通常テーブルへのパス参照）、ならびに後置 `TENANT KEY (<列>)` の規則は [`CREATE STREAM`](streams.ja.md#create-stream) と同じである（`0` 列で `(...)` を省いた Queue には文法上 `TENANT KEY` を書けない。`SHARED`、`PRIMARY KEY`、`UNIQUE`、`INDEX`、`AUTO_INCREMENT`、`LINK ... ENFORCED`、`TTL` は持たない）。
+  * 列の型、`DEFAULT`、生成列、`CHECK` 制約、非強制 [`LINK`](tables.ja.md#リンク)（同じテナント型のテーブル、グローバル Queue では `GLOBAL` テーブル、および `SHARED` テーブルへのパス参照）、ならびに後置 `TENANT KEY (<列>)` の規則は [`CREATE STREAM`](streams.ja.md#create-stream) と同じである（`0` 列で `(...)` を省いた Queue には文法上 `TENANT KEY` を書けない。`SHARED`、`PRIMARY KEY`、`UNIQUE`、`INDEX`、`AUTO_INCREMENT`、`LINK ... ENFORCED`、`TTL` は持たない）。
   * `ALTER QUEUE` による設定変更と列・`Struct` フィールド・リンク・`CHECK` 制約・名前の即時オンライン変更、`DROP QUEUE [IF EXISTS] <queue> [CASCADE]`、および `TRUNCATE QUEUE <queue>` の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)、および [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge) にある。
 * **発行・決着・DLQ・Schedule：**
   * イベントの発行（同期 `EMIT INTO <queue>`、非同期 `EMIT ASYNC INTO <queue>`、時刻指定 `VISIBLE AT` / `VISIBLE AFTER`、`NAMED`）、未可視予約の取り消し（`CANCEL ON <queue> { RECEIPT <式> | NAMED <式> }`）、およびグローバル Queue への [`CREATE SCHEDULE ... ON <queue>`](schedules.ja.md#create-schedule) は Stream と同じ構文・同じ規則で働く。

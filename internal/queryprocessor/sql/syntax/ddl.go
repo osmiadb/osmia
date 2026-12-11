@@ -1,20 +1,28 @@
 package syntax
 
-// createTable parses CREATE TABLE and CREATE APPEND ONLY TABLE.
+// createTable parses CREATE TABLE, CREATE APPEND ONLY TABLE, and CREATE TRAIL.
 func (p *parser) createTable() *CreateTable {
 	c := &CreateTable{At: p.advance().pos}
-	if p.acceptKeyword("APPEND") {
-		p.expectKeyword("ONLY")
+	want := "the name of a table"
+	switch {
+	case p.acceptKeyword("TRAIL"):
+		c.Trail = true
 		c.AppendOnly = true
+		want = "the name of a trail"
+	case p.acceptKeyword("APPEND"):
+		p.expectKeyword("ONLY")
+		p.expectKeyword("TABLE")
+		c.AppendOnly = true
+	default:
+		p.expectKeyword("TABLE")
 	}
-	p.advance()
 	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
 		p.advance()
 		p.advance()
 		p.expectKeyword("EXISTS")
 		c.IfNotExists = true
 	}
-	c.Name = p.objectName("the name of a table")
+	c.Name = p.objectName(want)
 	p.tableElements(c)
 	switch {
 	case !c.AppendOnly && isWord(p.peek(), "SHARED"):
@@ -251,16 +259,23 @@ func (p *parser) subjectKey() *Ident {
 	return col
 }
 
-// dropTable parses DROP TABLE [IF EXISTS] <table> [CASCADE].
+// dropTable parses DROP TABLE [IF EXISTS] <table> [CASCADE] and DROP TRAIL
+// [IF EXISTS] <trail> [CASCADE].
 func (p *parser) dropTable() *DropTable {
 	d := &DropTable{At: p.advance().pos}
-	p.advance()
+	want := "the name of a table"
+	if p.acceptKeyword("TRAIL") {
+		d.Trail = true
+		want = "the name of a trail"
+	} else {
+		p.expectKeyword("TABLE")
+	}
 	if isWord(p.peek(), "IF") && isWord(p.peekAt(1), "EXISTS") {
 		p.advance()
 		p.advance()
 		d.IfExists = true
 	}
-	d.Name = p.objectName("the name of a table")
+	d.Name = p.objectName(want)
 	d.Cascade = p.acceptKeyword("CASCADE")
 	return d
 }

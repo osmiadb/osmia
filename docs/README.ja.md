@@ -36,8 +36,9 @@
 
 | 文書 | 内容 |
 | --- | --- |
-| [オブジェクトと名前空間](design/objects.ja.md) | インスタンス、名前空間とテナント、名目型・Table・Stream・Queue・Consumer・Schedule、名前の一意性 |
-| [テーブル](design/tables.ja.md) | `CREATE TABLE`、後置 `TENANT KEY` と `SHARED` スコープ、主キー、制約、テーブルの間のリンク（`LINK ... [ENFORCED]`）、索引、生成列、自動採番、行と列の `TTL`、Append-Only テーブル（`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`max_age`） |
+| [オブジェクトと名前空間](design/objects.ja.md) | インスタンス、名前空間とテナント、名目型・Table・Trail・Stream・Queue・Consumer・Schedule、名前の一意性 |
+| [テーブル](design/tables.ja.md) | `CREATE TABLE`、後置 `TENANT KEY` と `SHARED` スコープ、主キー、制約、テーブルの間のリンク（`LINK ... [ENFORCED]`）、索引、生成列、自動採番、行と列の `TTL` |
+| [Trail](design/trails.ja.md) | `CREATE TRAIL`、`ALTER TRAIL`、`TIME KEY`、事象日 `DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT`、パート内転置ビットマップ索引、`WITH (max_age)` 保持期間 |
 | [Stream](design/streams.ja.md) | `CREATE STREAM`、`ALTER STREAM`、イベントの構造、`EMIT` と `EMIT ASYNC INTO`、時刻指定イベント、`CANCEL`、Stream を読む |
 | [Queue](design/queues.ja.md) | `CREATE QUEUE`、`ALTER QUEUE`、1 オブジェクト完結の競合ワークキュー、未決着タスクの読み取りと直接投入、一時停止、Queue から Stream への移行 |
 | [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`（`START AT`）、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `DEFER` / `TERM`、未決着イベントの読み取りと直接投入（`FROM <consumer>`、`INSERT INTO <consumer\|queue>`）、DLQ、再投入と削除、`completed_events()`、`SEEK CONSUMER`、一時停止 |
@@ -71,6 +72,6 @@
 
 ## 読み手ごとの読む順
 
-* **OsmiaDB を使う立場で知りたい人:** 保証 → オブジェクトと名前空間 → テーブル → Stream → Queue → Consumer → Schedule → 型 → トランザクション → テナント
+* **OsmiaDB を使う立場で知りたい人:** 保証 → オブジェクトと名前空間 → テーブル → Trail → Stream → Queue → Consumer → Schedule → 型 → トランザクション → テナント
 * **運用する立場で知りたい人:** 保証 → 運用 → システムビュー → 高可用性構成 → 認証と権限 → 上限と名前の規則
 * **実装する人:** 保証 → 設計原則 → 内部アーキテクチャ → 各設計文書

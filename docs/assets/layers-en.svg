@@ -89,7 +89,7 @@
 
   <rect x="526" y="452" width="168" height="42" rx="8" fill="#f6f9fe" stroke="#dce6f5" stroke-width="1"/>
   <text x="610" y="470" text-anchor="middle" fill="#0f172a" font-size="11.8" font-weight="700">Columnar Store</text>
-  <text x="610" y="485" text-anchor="middle" fill="#64748b" font-size="10">Append-Only</text>
+  <text x="610" y="485" text-anchor="middle" fill="#64748b" font-size="10">Trails</text>
 
   <rect x="706" y="452" width="164" height="42" rx="8" fill="#f6f9fe" stroke="#dce6f5" stroke-width="1"/>
   <text x="788" y="470" text-anchor="middle" fill="#0f172a" font-size="11.8" font-weight="700">Stream Store</text>

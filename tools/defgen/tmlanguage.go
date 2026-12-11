@@ -106,6 +106,7 @@ var contextualSQLKeywords = []string{
 	"TENANT",
 	"TIME",
 	"TOKEN",
+	"TRAIL",
 	"TRANSFER",
 	"TRIGGER",
 	"TTL",
@@ -120,7 +121,7 @@ var contextualSQLKeywords = []string{
 }
 
 // dialectSQLKeywords are the single words of the data model and the event
-// model of OsmiaDB SQL: tenants, shared tables, links, TTL, Streams,
+// model of OsmiaDB SQL: tenants, shared tables, links, TTL, Trails, Streams,
 // Consumers, Schedules, and the statements and clauses that act on events.
 // They receive the same sub-scope as dialectSQLPhrases. Each must be a
 // keyword of OsmiaDB SQL.
@@ -153,6 +154,7 @@ var dialectSQLKeywords = []string{
 	"SWITCH",
 	"TENANT",
 	"TERM",
+	"TRAIL",
 	"TTL",
 }
 
@@ -164,6 +166,7 @@ var dialectSQLPhrases = [][]string{
 	{"ADD", "LEARNER"},
 	{"ADD", "NODE"},
 	{"ALTER", "CLUSTER"},
+	{"ALTER", "TRAIL"},
 	{"ANY", "TENANT"},
 	{"APPEND", "ONLY"},
 	{"CREATE", "APPEND", "ONLY", "TABLE"},
@@ -174,6 +177,7 @@ var dialectSQLPhrases = [][]string{
 	{"CREATE", "TENANT", "TYPE"},
 	{"CREATE", "TOKEN", "ISSUER"},
 	{"CREATE", "TOKEN"},
+	{"CREATE", "TRAIL"},
 	{"CREATE", "TYPE"},
 	{"CROSS", "TENANT"},
 	{"DEDUP", "KEY"},
@@ -184,6 +188,7 @@ var dialectSQLPhrases = [][]string{
 	{"DROP", "STREAM"},
 	{"DROP", "TOKEN", "ISSUER"},
 	{"DROP", "TOKEN"},
+	{"DROP", "TRAIL"},
 	{"DROP", "TYPE"},
 	{"EMIT", "ASYNC"},
 	{"FENCE", "TENANT"},
@@ -225,6 +230,7 @@ var dialectSQLPhrases = [][]string{
 	{"TRIGGER", "SCHEDULE"},
 	{"TRUNCATE", "QUEUE"},
 	{"TRUNCATE", "STREAM"},
+	{"TRUNCATE", "TRAIL"},
 	{"UNFENCE", "TENANT"},
 	{"UNPIN", "TENANT"},
 	{"VISIBLE", "AFTER"},

@@ -1393,7 +1393,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * WAL とベースチェックポイント（KV Store・Columnar Store・Stream Store の 3 系統）の送信、保持、`osmia restore`（[バックアップと復元](design/operations.ja.md#バックアップと復元)）。
 * 消したデータが、送り先から消えるまでの上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。
 * 単一ノードの、データの破損からの復旧の手順（[止まり続けるときの復旧](design/errors-and-logs.ja.md#止まり続けるときの復旧)）。
-* バックグラウンドの静止（`--quiesce`、`osmia restore --quiesce`、`Control` の `PAUSE BACKGROUND` / `RESUME BACKGROUND`、`system.server.background_paused`、`osmia_background_paused`）と物理インスタンス複製 `osmia clone --from <アドレスまたはパス> --data-dir <新しいディレクトリ>`（新しい DB ID、単一ノード構成、`background_paused = TRUE` での初期完成）（[バックグラウンドの静止と複製](design/operations.ja.md#バックグラウンドの静止と複製)、[`osmia clone`](design/cli.ja.md#osmia-clone)）。定義ファイルの更新：`defs/serverflags.txtpb`（`--quiesce`）、`defs/statements.txtpb`（`PAUSE BACKGROUND`、`RESUME BACKGROUND`）、`defs/cli.txtpb`（`clone`）、`defs/systemviews.txtpb`（`system.server.background_paused`）、`defs/metrics.txtpb`（`osmia_background_paused`）。
+* バックグラウンドの静止（`--quiesce`、`osmia restore --quiesce`、`Control` の `PAUSE BACKGROUND` / `RESUME BACKGROUND`、`system.server.background_paused`、`osmia_background_paused`）と物理インスタンス複製 `osmia clone --from <アドレスまたはパス> --data-dir <新しいディレクトリ>`（新しい DB ID、単一ノード構成、`background_paused = TRUE`、およびカタログ内のトークン・トークン発行元キー範囲の空初期化での完成）（[バックグラウンドの静止と複製](design/operations.ja.md#バックグラウンドの静止と複製)、[`osmia clone`](design/cli.ja.md#osmia-clone)）。定義ファイルの更新：`defs/serverflags.txtpb`（`--quiesce`）、`defs/statements.txtpb`（`PAUSE BACKGROUND`、`RESUME BACKGROUND`）、`defs/cli.txtpb`（`clone`）、`defs/systemviews.txtpb`（`system.server.background_paused`）、`defs/metrics.txtpb`（`osmia_background_paused`）。
 
 **後に回すもの**
 
@@ -1460,8 +1460,13 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* トークン発行元 `CREATE [OR REPLACE] TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`（8 項目：`issuer`・`jwks_url`・`audience`・`roles`・`subject`・`role_claim`・`tenant_type`・`tenant_claim`、`(issuer, audience)` 排他規則、全項目一致時の No-Op、発行元別 JWKS キャッシュ、15 段階 `authfailures` 順序、`DROP ROLE` / 最後の `admin` 検査との統合、`system.token_issuers` 11 列）と、JWT の検証（[外部の認証基盤が発行する JWT](design/security.ja.md#外部の認証基盤が発行する-jwt)）。
+* トークン発行元 `CREATE TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`（8 項目：`issuer`・`jwks_url`・`audience`・`roles`・`subject`・`role_claim`・`tenant_type`・`tenant_claim`、`(issuer, audience)` 排他規則、発行元別 JWKS キャッシュ、15 段階 `authfailures` 順序、`DROP ROLE` / 最後の `admin` 検査との統合、`system.token_issuers` 11 列）と、JWT の検証（[外部の認証基盤が発行する JWT](design/security.ja.md#外部の認証基盤が発行する-jwt)）。
 * テナント（種類と ID の組）に縛られた JWT の規則（[テナント ID を指定できる認証情報](design/tenants.ja.md#テナント-id-を指定できる認証情報)、[システムビューの閲覧範囲](design/security.ja.md#システムビューの閲覧範囲)）。
+* 発行元マニフェスト `issuers.toml`（`{ env = "<変数名>" }` による型付き環境変数参照を含む）と `osmia auth sync`（`--dry-run`、および単一 `ExecuteCatalogTx` による追加・更新・削除の原子的収束）（[`osmia auth check` と `osmia auth sync`](design/cli.ja.md#osmia-auth-check-と-osmia-auth-sync)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に `auth sync` を加える。
+
+**後に回すもの**
+
+* インメモリのスキーマ宣言ローダを用いるオフライン検査 `osmia auth check`（[Milestone 37](#milestone-37マイグレーション)）。
 
 **完了の条件**
 
@@ -1469,6 +1474,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 時刻の境目を、仮想時計で確かめる。
 * 検証ハーネスに、公開鍵の取得先の障害を加える。
 * 権限の総当たりと、TN-3 の照合に、テナントに縛られた JWT を加える。
+* `osmia auth sync` が、`{ env = "<変数名>" }` の解決（未設定・空文字での終了コード `3` と秘密値非露出を含む）、追加・変更（`jwks_url` 不変時の JWKS キャッシュ維持と `issuer` 変更時の同一トランザクション再作成を含む）・削除・変更なし（No-Op）の収束、`--dry-run`、および最後の `admin` 保護をすべて満たすことを確かめる。
 
 ### Milestone 33：実行中のクエリと文の統計
 
@@ -1579,10 +1585,10 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* マイグレーションのすべて：Meta Shard カタログ内のマイグレーション台帳（[`system.migrations`](design/system-views.ja.md#systemmigrations)、`ExecuteCatalogTxRequest.migration` による Meta Shard DDL / 横断 DML ジョブとの単一コミット記録、終了ジョブ記録の保持期限回収時の最終状態確定保存、および Global Shard データ DML の `'APPLYING'` 予約＋決定論的 `idempotency_key` 回復）、`Queue` と後置スコープ DDL・`START AT` の `diff` / `schema inspect` 対応（`TOKEN` と `TOKEN ISSUER` の宣言・マイグレーション禁止と `osmia lint --declaration schema.sql env/` 検証を含む）、ならびにサーバー上の 2 層 `(CatalogOverlay, GlobalShardOverlay)` による即時 DDL〜初期データ DML 連続通しの `osmia migrate up --dry-run` を含む（[マイグレーション](design/migrations.ja.md)、[`defs/systemviews.txtpb`](../defs/systemviews.txtpb)、[`defs/keys.txtpb`](../defs/keys.txtpb)、[`proto/osmia/v1/database_service.proto`](../proto/osmia/v1/database_service.proto)）。
+* マイグレーションのすべて：Meta Shard カタログ内のマイグレーション台帳（[`system.migrations`](design/system-views.ja.md#systemmigrations)、`ExecuteCatalogTxRequest.migration` による Meta Shard DDL / 横断 DML ジョブとの単一コミット記録、終了ジョブ記録の保持期限回収時の最終状態確定保存、および Global Shard データ DML の `'APPLYING'` 予約＋決定論的 `idempotency_key` 回復）、`Queue` と後置スコープ DDL・`START AT` の `diff` / `schema inspect` 対応（`TOKEN` と `TOKEN ISSUER` の宣言・マイグレーション禁止を含む）、ならびにサーバー上の 2 層 `(CatalogOverlay, GlobalShardOverlay)` による即時 DDL〜初期データ DML 連続通しの `osmia migrate up --dry-run` を含む（[マイグレーション](design/migrations.ja.md)、[`defs/systemviews.txtpb`](../defs/systemviews.txtpb)、[`defs/keys.txtpb`](../defs/keys.txtpb)、[`proto/osmia/v1/database_service.proto`](../proto/osmia/v1/database_service.proto)）。
 * メモリだけで動かす、バイナリの中のエンジン（[全体の形](design/migrations.ja.md#全体の形)）。
 * `osmia export` と `osmia import`（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
-* `osmia fmt` と `osmia lint`（[`osmia fmt`](design/cli.ja.md#osmia-fmt)、[`osmia lint`](design/cli.ja.md#osmia-lint)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
+* `osmia fmt`、`osmia lint`、および `osmia auth check`（[`osmia fmt`](design/cli.ja.md#osmia-fmt)、[`osmia lint`](design/cli.ja.md#osmia-lint)、[`osmia auth check` と `osmia auth sync`](design/cli.ja.md#osmia-auth-check-と-osmia-auth-sync)）。この Milestone で [`defs/cli.txtpb`](../defs/cli.txtpb) に加える。
 * 書き出しの形式：`osmia export` の Parquet・JSONL・CSV 形式と、バックアップの送り先から、動いているサーバーに負荷をかけずに Parquet を書き出す、オフラインの書き出し。型の対応は、この Milestone を計画するときに仕様に書く（[`osmia export` と `osmia import`](design/cli.ja.md#osmia-export-と-osmia-import)、[バックアップと復元](design/operations.ja.md#バックアップと復元)）。
 
 **後に回すもの**
@@ -1594,7 +1600,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 * 定義の組を、機械的に作る。`diff` が書いたファイルを適用すると、定義が宣言と同じになる。
 * `osmia schema inspect` の出力を宣言にすると、`diff` は、差がないと報告する。
 * すべての種類のオブジェクト（名目型と `SHARED` テーブルを含む）、循環する `Nullable` の単一・複合 `LINK`、Append-Only テーブル、削除済み末尾行で進んだ `AUTO_INCREMENT` カウンタ、未可視の時刻指定イベントと DLQ イベント（`--include-events`）、一時停止した Consumer と Schedule、およびマイグレーションの記録（`system.migrations`）を持つ DB を `osmia export` で書き出して空の `--in-memory` サーバーへ `osmia import` し、定義・行・採番カウンタ・予約イベント・DLQ（`--tenant` 指定時の絞り込みを含む）が一致すること、その後に新しいマイグレーションだけを `osmia migrate up` で適用できること、空でない DB や途中で切れたストリームを拒否すること、ならびに稼働中の DB に対する `osmia import --tenant <型名>:<ID> --replace -f`（`--dry-run`、`--skip-overdue-scheduled`、`--discard-incoming-outbox`、スキーマ互換性検査、Global Shard 不変、`FENCE TENANT` による並行アクセス・配信・非同期 Outbox 遮断と途中失敗後の Fence 保持からの再実行回復を含む）を確かめる。
-* `osmia fmt` がコメントを保って SQL を整形し、再実行しても出力が変わらないこと、`osmia migrate diff` と `osmia schema inspect` の出力が `osmia fmt --check` を通ること、および `osmia lint`（`--declaration` なしと指定ありの両方、標準入力と `--format json` を含む）が構文・名前・型の誤りを検出し、エラーの文面にデータの値を含めないことを確かめる。
+* `osmia fmt` がコメントを保って SQL を整形し、再実行しても出力が変わらないこと、`osmia migrate diff` と `osmia schema inspect` の出力が `osmia fmt --check` を通ること、ならびに `osmia lint`（`--declaration` なしと指定ありの両方、標準入力と `--format json` を含む）と `osmia auth check`（単一ファイルと環境別ディレクトリの両方、`--format json` を含む）が構文・名前・型・参照ロールとテナント型・排他規則の誤りを検出し、エラーの文面にデータの値を含めないことを確かめる。
 * 途中で何か起きたときの表（[`osmia migrate up`](design/migrations.ja.md#osmia-migrate-up)）のすべての行を、障害を注入して確かめる。
 * `--format json` の出力と、終了コードを確かめる。
 * 書き出しの形式の仕様を、メンテナーが承認している。すべての型の値が、定めた対応のとおりに書き出されることを、機械的に作った行で確かめる。オフラインの書き出しが、バックアップのある時点の状態と一致する。

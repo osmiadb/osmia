@@ -34,9 +34,6 @@ var statementKinds = func() []statementKind {
 // further, by its first keywords: the kind with the longest name that they
 // spell.
 func (p *parser) otherKind() (statements.Kind, bool) {
-	if p.spells([]string{"CREATE", "OR", "REPLACE", "TOKEN", "ISSUER"}) {
-		return statements.CreateTokenIssuer, true
-	}
 	var kind statements.Kind
 	n := 0
 	for _, k := range statementKinds {

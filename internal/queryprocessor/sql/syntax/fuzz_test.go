@@ -27,7 +27,7 @@ func FuzzParse(f *testing.F) {
 		"CROSS TENANT SELECT * FROM billing.invoices",
 		"CREATE CONSUMER w ON s START AT EARLIEST (max_deliver = 5)",
 		"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._redrive_count = 0 LIMIT 10",
-		"CREATE OR REPLACE TOKEN ISSUER company_auth (issuer = 'https://auth.example.com', roles = ARRAY['app'])",
+		"CREATE TOKEN ISSUER company_auth (issuer = 'https://auth.example.com', roles = ARRAY['app'])",
 		"CANCEL ON orders.payment_timers $receipt",
 		"INSERT INTO t (a, b) VALUES (1, 'x'), (?, X'00') ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.a > 0 RETURNING *",
 		"INSERT INTO t (id, n) SELECT * FROM u ON CONFLICT DO NOTHING IN BACKGROUND",

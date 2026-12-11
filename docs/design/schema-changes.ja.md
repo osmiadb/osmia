@@ -40,7 +40,7 @@ DDL、認証・権限の文、および全テナント横断の `IN BACKGROUND` 
 * 既存の行を処理する仕事は、トランザクションの中では行わない。ジョブになる（[変更できるもの](#変更できるもの)）。
 * 他のトランザクションとの競合は、[競合の条件](transactions.ja.md#競合の条件)にある。
 * 定義の変更を、スキーマの宣言から作って適用する方法は、[マイグレーション](migrations.ja.md)にある。Meta Shard で実行するマイグレーションのファイルは、Meta Shard カタログ内のマイグレーション台帳（[`system.migrations`](system-views.ja.md#systemmigrations)）への記録も同じ 1 回の `ExecuteCatalogTx` で原子的に確定する（[記録](migrations.ja.md#記録)）。
-* 作成する文には `IF NOT EXISTS` を、削除する文には `IF EXISTS` を書ける。オブジェクトの種類の直後に書く（`CREATE TYPE IF NOT EXISTS <型名> AS <基底型>`、`CREATE TABLE IF NOT EXISTS <テーブル>`、`CREATE APPEND ONLY TABLE IF NOT EXISTS <テーブル>`、`CREATE QUEUE IF NOT EXISTS <queue>`、`DROP STREAM IF EXISTS <stream>`。なおトークン発行元にだけ設ける冪等置き換え構文 `CREATE OR REPLACE TOKEN ISSUER` は `IF NOT EXISTS` と同時には指定できず、併用は `SQL_SYNTAX` とする。[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）。
+* 作成する文には `IF NOT EXISTS` を、削除する文には `IF EXISTS` を書ける。オブジェクトの種類の直後に書く（`CREATE TYPE IF NOT EXISTS <型名> AS <基底型>`、`CREATE TABLE IF NOT EXISTS <テーブル>`、`CREATE APPEND ONLY TABLE IF NOT EXISTS <テーブル>`、`CREATE QUEUE IF NOT EXISTS <queue>`、`DROP STREAM IF EXISTS <stream>`）。
 * `IF NOT EXISTS` を付けた文は、同じ名前のオブジェクトがすでにあれば、何もせずに成功する。定義が同じかどうかは比べない。`IF EXISTS` を付けた文は、オブジェクトがなければ、何もせずに成功する。
   * 理由：`IF NOT EXISTS` の役目は、同じ文をもう一度実行しても失敗しないことである。定義を比べるには比べ方の規則が要り、その規則はマイグレーションの道具が持つ（[定義の比べ方](migrations.ja.md#定義の比べ方)）。比べると、同じ規則を 2 か所に持つことになる。
 * `IF EXISTS` を付けた文は、オブジェクトの名前空間がない場合も、何もせずに成功する。名前空間がなければ、その中のオブジェクトもないためである。

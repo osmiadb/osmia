@@ -40,14 +40,13 @@ DROP TOKEN app_key;
 
 ```sql
 CREATE TOKEN ISSUER [IF NOT EXISTS] <発行元> (<項目> = <値>, ...);
-CREATE OR REPLACE TOKEN ISSUER <発行元> (<項目> = <値>, ...);
 ALTER TOKEN ISSUER <発行元> SET (<項目> = <値>, ...);
 DROP TOKEN ISSUER [IF EXISTS] <発行元>;
 ```
 
 ```sql
 -- テナントに縛られたユーザー向け JWT 発行元（roles を上限として role_claim との積集合を付与）
-CREATE OR REPLACE TOKEN ISSUER customer_portal_auth (
+CREATE TOKEN ISSUER customer_portal_auth (
   issuer       = 'https://auth.example.com',
   jwks_url     = 'https://auth.example.com/.well-known/jwks.json',
   audience     = 'osmia-portal',
@@ -58,7 +57,7 @@ CREATE OR REPLACE TOKEN ISSUER customer_portal_auth (
 );
 
 -- 単一のワークロード（CI や BFF サービスアカウント）に固定した M2M OIDC 発行元
-CREATE OR REPLACE TOKEN ISSUER billing_bff_workload (
+CREATE TOKEN ISSUER billing_bff_workload (
   issuer   = 'https://accounts.google.com',
   jwks_url = 'https://www.googleapis.com/oauth2/v3/certs',
   audience = 'osmia-prod',
@@ -80,10 +79,9 @@ CREATE OR REPLACE TOKEN ISSUER billing_bff_workload (
 
 * **複数の `TOKEN ISSUER` と一意解決の排他規則（`(issuer, audience)` 曖昧性の排除）：**
   * 同じ外部 IdP（同じ `issuer` URL）を複数のサービスアカウント（`subject` 固定の M2M OIDC）や用途別 `audience` で安全に共有できるよう、`issuer` 単体の一意制約は課さない。
-  * 代わりに、任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`CREATE OR REPLACE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。
-* **環境別宣言のための `CREATE OR REPLACE TOKEN ISSUER`：**
-  * `TOKEN ISSUER` は環境ごとに URL や `audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境別 SQL ファイルから `osmia sql`（`ExecuteCatalogTx`）で適用する。`OR REPLACE` と `IF NOT EXISTS` の併用は `SQL_SYNTAX` とする。
-  * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** `osmia migrate diff` の対象外である `TOKEN ISSUER` に限り、環境別 SQL ファイルを何度流しても単一文で収束できるよう `CREATE OR REPLACE` を持つ。同名の `TOKEN ISSUER` が存在しなければ新規作成し、すでに存在して 8 項目の正規化後の実効値がすべて一致していれば**完全な No-Op**（カタログ版を進めず、既存の接続も切らず、各ノードの JWKS 鍵キャッシュも維持する）とする。1 項目でも異なれば単一の `ExecuteCatalogTx` で定義を原子的に置き換え、その発行元名で張られている既存の接続を即座に切る（`issuer` と `jwks_url` の両方が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。
+  * 代わりに、任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。
+* **環境別発行元マニフェスト（`issuers.toml`）と宣言的同期：**
+  * `TOKEN ISSUER` は環境ごとに URL や `audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境変数を型付きで参照できる専用マニフェスト `issuers.toml` で宣言して [`osmia auth check` と `osmia auth sync`](cli.ja.md#osmia-auth-check-と-osmia-auth-sync) によって静的なスキーマ整合検査と追加・変更・削除の単一 `ExecuteCatalogTx` 収束を行う。環境ごとに汎用 SQL スクリプトを流す仕組みは設けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **署名・時刻・JWKS 取得：**
   * 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする（設定項目にはしない。共通鍵の `HS256` などと `none` は受け付けない）。JWT ヘッダの `alg` が鍵の種類や JWK の `alg` と合わない場合、または RSA 鍵が 2048 ビット未満の場合は受け付けない。
   * `iss`、`aud`、`sub`、`exp` はすべて必須とする（`nbf` は任意）。時刻はリーダーの時刻と比べ、`exp` には許容幅を設けず（`exp` の時刻以降は拒否）、`nbf` には固定で 60 秒の許容幅を設ける（`nbf` の 60 秒前から受け付ける）。
@@ -96,7 +94,7 @@ CREATE OR REPLACE TOKEN ISSUER billing_bff_workload (
   * `tenant_type` と `tenant_claim` がともに `NULL` の発行元だけが、テナントに縛られないサーバー間トークンを発行できる。
   * テナントに縛られた JWT は、そのテナント全体に対するテーブル・Stream・Queue 単位の権限を与える（1 ユーザー 1 テナントのアプリでのクライアント接続、またはアプリのサーバーが処理中のテナント以外に誤って触れないようにする権限の絞り込みに使う）。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * **変更と削除：**
-  * `ALTER TOKEN ISSUER` で変更できるのは `issuer` 以外の 7 項目とする（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている接続をすぐに切る。
+  * `ALTER TOKEN ISSUER` で変更できるのは `issuer` 以外の 7 項目とする（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`issuer` 自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
   * 発行元は `DROP TOKEN ISSUER` で削除でき、削除した発行元名で張られている接続はすぐに切る。一覧は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で見られる。
 
 ### 認証情報の見分け方
@@ -225,7 +223,7 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | --- | --- |
 | `REVOKE` | 次の文から効く。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
 | Consumer または Queue の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
-| `DROP TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` / 変更を伴う `CREATE OR REPLACE TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続を、すぐに切る |
+| `DROP TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続を、すぐに切る |
 | トークンの有効期限切れ（`EXPIRES AT` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
 
 * 文による変更（`REVOKE`、`DROP TOKEN` など）は、その文を含む `ExecuteCatalogTx` がコミットしたときに起きる。

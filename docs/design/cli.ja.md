@@ -20,6 +20,7 @@
   * `osmia dlq redrive`：[再投入](consumers.ja.md#再投入)
   * `osmia dlq delete`：[削除](consumers.ja.md#削除)
   * `osmia cluster add`、`osmia cluster remove`、`osmia cluster transfer-leader`、`osmia cluster pin-tenant`、`osmia cluster unpin-tenant`、`osmia cluster add-learner`、`osmia cluster remove-learner`：[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)
+  * `osmia auth sync`：[`osmia auth check` と `osmia auth sync`](#osmia-auth-check-と-osmia-auth-sync)（外部の JWT を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia finalize`：[アップグレード](operations.ja.md#アップグレード)
   * `osmia ready`：[`osmia ready`](#osmia-ready)（認証と権限を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
 
@@ -46,6 +47,7 @@
   * `osmia migrate validate`：[`osmia migrate validate`](migrations.ja.md#osmia-migrate-validate)
   * `osmia fmt`：[`osmia fmt`](#osmia-fmt)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia lint`：[`osmia lint`](#osmia-lint)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia auth check`：[`osmia auth check` と `osmia auth sync`](#osmia-auth-check-と-osmia-auth-sync)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia query check`：[`osmia query check`](#osmia-query-check)（静的クエリ検証を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
 
 * これらのコマンドは、リモート操作コマンド共通のオプションも、ローカル操作コマンド共通のオプションも、使わない。
@@ -210,7 +212,7 @@ osmia clone --from 10.0.0.11:7600 --data-dir ./osmia-staging
 osmia clone --from ./osmia-data --data-dir ./osmia-investigate
 ```
 
-バックアップストレージ（`--backup-url`）を介さずに、稼働中のサーバーまたは停止中のデータディレクトリから物理チェックポイントと WAL を写し、**新しい DB ID・単一ノード構成・`background_paused = TRUE`** を持つ独立したデータディレクトリを作成する（[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。可視化済みの Stream・Queue イベント、Consumer・Queue の配信位置、DLQ、トークン、トークン発行元を含む全物理状態がそのまま複製され、起動後に [`RESUME BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) を実行するまで自律バックグラウンド処理は一切走らない（`OP-4`。ステージング用などに複製した場合は、静止中に `ExecuteCatalogTx` で本番の `TOKEN` / `TOKEN ISSUER` を削除・環境用 `CREATE OR REPLACE TOKEN ISSUER` へ差し替えてから `RESUME BACKGROUND` を実行する）。
+バックアップストレージ（`--backup-url`）を介さずに、稼働中のサーバーまたは停止中のデータディレクトリから物理チェックポイントと WAL を写し、**新しい DB ID・単一ノード構成・`background_paused = TRUE`・トークンとトークン発行元が空**の独立したデータディレクトリを作成する（[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。トークン（`system.tokens`）とトークン発行元（`system.token_issuers`）は複製先で空に初期化されるため、元の環境の認証情報が複製先で通ることはなく、認証有効で起動したときは[最初の管理者](security.ja.md#最初の管理者)の規則で新しい `admin` トークンを登録したうえで [`osmia auth sync`](#osmia-auth-check-と-osmia-auth-sync) によりその環境の発行元を同期できる。可視化済みの Stream・Queue イベント、Consumer・Queue の配信位置、DLQ を含む全データとスキーマはそのまま複製され、起動後に [`RESUME BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) を実行するまで自律バックグラウンド処理は一切走らない（`OP-4`）。
 
 * `--from <値>` と `--data-dir <新しいディレクトリ>` を必須とする。`<新しいディレクトリ>` がすでに存在し空でない場合は、既存のデータを壊さないため終了コード `1` で失敗する。失敗した複製は起動可能なデータを `--data-dir` に残さない。
 * `--from` が `<host>:<port>` 形式の接続先アドレスである場合は、[リモート操作コマンド共通](#リモート操作コマンド共通)の接続・TLS・`--token` オプションを使って接続し（`admin` ロールを要し、`--tenant` の指定は終了コード `3` のエラー）、稼働中のサーバーを止めずに全シャードの整合チェックポイントと追従 WAL を取得する。`--from` がローカルパス（`/`、`.`、`..` を含むか既存のディレクトリパス）である場合は、コピー元でサーバーが起動していないこと（データディレクトリロックが取得できること）を確かめてオフライン複製する。
@@ -289,7 +291,7 @@ SQL のファイルまたは標準入力を静的に検査する（実装する 
   * 受け付けるフラグは `--declaration <パス>` と `--format <table|json>`（環境変数 `OSMIA_FORMAT`。既定値は標準出力が端末なら `table`、それ以外は `json`）だけとする。それ以外のフラグ、`table` と `json` 以外の `--format` の値、`-` とパスの同時指定、またはパスを省略して標準入力が端末である場合は、終了コード `3` のエラーとする。設定ファイルや、`OSMIA_FORMAT` 以外の環境変数は読まない。
 * **検査の範囲：**
   * **`--declaration` を指定しない場合：** 字句・構文の誤り、[SQL の文と入れ子の上限](limits.ja.md#大きさと時間の上限)の超過、ならびにカタログなしで決まる誤り（組み込み型の型パラメータの誤り、存在しない組み込み関数名や引数の数の不一致、文ごとの句の組み合わせの違反、名前付きパラメータ `$<名前>` と [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) ラベルの名前の規則違反、制御パラメータ集合が空になる [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) 項）を検査する。
-  * **`--declaration <パス>` を指定した場合：** 上の検査に加え、指定した[スキーマの宣言](migrations.ja.md#スキーマの宣言)（1 つのファイル、または `.sql` ファイルを置いたディレクトリ）をメモリ上の空のカタログへ読み込み（[1 つの定義とカタログ全体の上限](limits.ja.md#大きさと時間の上限)を含む）、各文の名前解決（名前空間、[名目型](types.ja.md#名目型)、テーブル、列、[リンク](tables.ja.md#リンク)、Stream、Queue、Consumer、Schedule、ロール、トークン発行元の参照ロールとテナント型、システムビュー）と、式・演算子・関数・代入・`EMIT`・制約の型の整合性（[パラメータと型推論](expressions.ja.md#パラメータと型推論)を含む）を検査する（環境別の `TOKEN ISSUER` 定義ファイルも `osmia lint --declaration schema.sql env/` でそのまま検証できる）。宣言自体に SQL の誤りがある場合は、同じ出力形式で宣言の誤りを出力して終了コード `1` で終了する。
+  * **`--declaration <パス>` を指定した場合：** 上の検査に加え、指定した[スキーマの宣言](migrations.ja.md#スキーマの宣言)（1 つのファイル、または `.sql` ファイルを置いたディレクトリ）をメモリ上の空のカタログへ読み込み（[1 つの定義とカタログ全体の上限](limits.ja.md#大きさと時間の上限)を含む）、各文の名前解決（名前空間、[名目型](types.ja.md#名目型)、テーブル、列、[リンク](tables.ja.md#リンク)、Stream、Queue、Consumer、Schedule、ロール、トークン発行元の参照ロールとテナント型、システムビュー）と、式・演算子・関数・代入・`EMIT`・制約の型の整合性（[パラメータと型推論](expressions.ja.md#パラメータと型推論)を含む）を検査する。宣言自体に SQL の誤りがある場合は、同じ出力形式で宣言の誤りを出力して終了コード `1` で終了する。
   * 複数の文を含む 1 つの入力（1 ファイルまたは標準入力）では、先頭から順に検査し、`--declaration` を指定している場合は妥当な DDL をその入力用のカタログの写しへ反映したうえで後続の文を検査する。異なるファイルの間ではカタログの変更を引き継がない。
   * リクエストの `tenant` 指定、認証情報と権限、パラメータの実行時の値、および既存の行やイベントの有無に依存するエラーは検査せず、どの有効なリクエストとしても成立しない文（[`TENANT KEY` 列の `UPDATE`](tenants.ja.md#読み書きできる範囲)、通常 SQL での異なる `TENANT TYPE` の `TENANT KEY` オブジェクトや `GLOBAL` オブジェクトとの混在、`TENANT` オブジェクトを参照しない `CROSS TENANT` クエリや `CROSS TENANT` クエリでの `GLOBAL` オブジェクト・`system.*` 混在、`TENANT KEY` Stream・Queue に対する `TENANT KEY` 列を省いた `EMIT ASYNC INTO`、`EMIT ASYNC INTO` への `VISIBLE AT` / `VISIBLE AFTER` / `NAMED` 指定、`SHARED` テーブルへの書き込みと `TENANT KEY` オブジェクトの混在など）だけを誤りとする。
 * **上限、出力、終了コード：**
@@ -343,6 +345,65 @@ osmia query check --schema schema.sql --queries queries/ --format json > queries
   * 警告は持たない（[警告を返さない](errors-and-logs.ja.md#警告を返さない)）。違反が 1 つでもあればすべての対象を検査したうえでエラー（リテラルなどのデータの値は一切含めない。[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）を出力して終了コード `1` で終了する（`--format json` では `path`・`line`・`column`・`operation`・`step`・`reason`・`check_code`・`message` を持つ JSON Lines を標準出力へ書く）。
   * すべての証明を通過した場合は終了コード `0` で終了し、`--format json` では `name` の UTF-8 バイト順に正規化された決定論的な正規 JSON IR（`schema_version: 1`。各操作の `tag`、`tenant`（`"<名前空間>.<型名>"` または `"none"`）と `bound_jwt`、順序付き `steps`、各 SQL ステップの `fingerprint`・3 値状態の `params`・`optional_groups`・`sort_switch` 分岐一覧と分岐別 `key_ordered`・再帰的型記述子を持つ `columns`・`reads`、構造化 `emit` ステップの `async`、`subscribed_consumers`、`required_privileges`、`opt_ins`、ならびに対象テーブル・Stream・Queue のスコープ・`TENANT KEY` 列・`TENANT TYPE`・制約・リンク一覧と Stream・Queue 列スキーマを含む）を標準出力へ書き出す（[静的クエリ検証と型付きコード生成](sdk.ja.md#静的クエリ検証と型付きコード生成)、[互換性](operations.ja.md#互換性)）。
 
+## `osmia auth check` と `osmia auth sync`
+
+```sh
+# schema.sql と issuers.toml（または環境別ディレクトリ issuers/）の整合を静的に検査する
+osmia auth check
+osmia auth check --schema schema.sql --issuers issuers/
+
+# 実行環境の環境変数を解決し、接続先サーバーの TOKEN ISSUER を宣言と原子的に一致させる
+osmia auth sync --addr 10.0.0.11:7600 --issuers issuers.toml
+osmia auth sync --addr 10.0.0.11:7600 --issuers issuers/staging.toml --dry-run
+```
+
+```toml
+version = 1
+
+[[token_issuer]]
+name         = "customer_portal_auth"
+issuer       = { env = "PORTAL_JWT_ISSUER" }
+jwks_url     = { env = "PORTAL_JWT_JWKS_URL" }
+audience     = { env = "PORTAL_JWT_AUDIENCE" }
+roles        = ["portal_member", "portal_viewer"]
+role_claim   = "osmia_roles"
+tenant_type  = "billing.workspace_id"
+tenant_claim = "workspace_id"
+
+[[token_issuer]]
+name     = "billing_bff_workload"
+issuer   = "https://accounts.google.com"
+jwks_url = "https://www.googleapis.com/oauth2/v3/certs"
+audience = { env = "BFF_JWT_AUDIENCE" }
+subject  = { env = "BFF_SERVICE_ACCOUNT_SUB" }
+roles    = ["billing_service"]
+```
+
+環境ごとに異なる外部 JWT 発行元（[`TOKEN ISSUER`](security.ja.md#外部の認証基盤が発行する-jwt)）だけを専用 TOML マニフェスト `issuers.toml` で宣言し、スキーマ宣言とのオフライン整合検査（`osmia auth check`）と、稼働中サーバーへの追加・更新・削除の単一 `ExecuteCatalogTx` 収束（`osmia auth sync`）を行う（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。
+
+* **発行元マニフェスト（`issuers.toml`）：**
+  * 未知フィールドを拒否する厳格な TOML v1.0.0 で記述する。最上位には必須の `version = 1` と、0 個以上の `[[token_issuer]]` 配列（省略時は空配列＝登録済み `TOKEN ISSUER` なし）だけを置く。文字列リテラル内の暗黙の変数展開（`"${VAR}"` など）は行わない。
+  * **静的リテラル必須の項目（スキーマ契約）：** 環境変数に依存せず CI で `schema.sql` との整合を確定できるよう、次の項目は静的な TOML 文字列または文字列配列だけで書き、`{ env = ... }` は受け付けない。
+    * `name`（必須）：インスタンス内の発行元名（[名前の規則](limits.ja.md#名前の規則)）。同じマニフェストファイル内での重複はエラーとする。
+    * `roles`（必須）：1 要素以上・重複なし・空文字なしのロール名配列（`["...", ...]`）。各要素が組み込みロールまたは `--schema` で宣言されたロールとして存在しなければならない。
+    * `tenant_type`（省略可）：JWT を縛る[テナント型](types.ja.md#テナント型)名（`"<名前空間>.<型名>"`、`.` なしは `"public.<型名>"`）。`tenant_claim` と対称必須（両方指定するか両方省略するかのどちらかのみ）とする。
+  * **環境変数参照を許す項目（環境別座標）：** 必須の `issuer`・`jwks_url`・`audience`、および省略可能な `subject`・`role_claim`・`tenant_claim` は、空でない文字列リテラル `"..."` または単一キー `env` だけを持つインラインテーブル `{ env = "<変数名>" }`（`<変数名>` は `^[A-Z_][A-Z0-9_]*$`）のどちらかで書く（省略した任意項目は `NULL` となる）。
+* **`osmia auth check`（ファイル専用）：**
+  * サーバーにもデータディレクトリにも触れず、設定ファイルや `OSMIA_FORMAT` 以外の環境変数は読まない。受け付けるフラグは `--schema <パス>`（既定値：`./schema.sql`。1 つのファイル、または `.sql` を置いたディレクトリ）、`--issuers <パス>`（既定値：`./issuers.toml`。1 つの `.toml` ファイル、または `.toml` ファイルを置いたディレクトリ。ディレクトリは `.` で始まる名前とシンボリックリンクを除いて再帰的に名前の順でたどる）、および `--format <table|json>`（環境変数 `OSMIA_FORMAT`。既定値は標準出力が端末なら `table`、それ以外は `json`）だけとし、それ以外のフラグや位置引数は終了コード `3` のエラーとする。
+  * `--schema` をメモリ上の空のカタログへ読み込み、`--issuers` の**各 `.toml` ファイルをそれぞれ独立した 1 環境の完全な発行元集合として**検査する（`issuers/staging.toml` と `issuers/prod.toml` に同名の `[[token_issuer]]` があってよい）。TOML 構文と型、`name` の規則とファイル内一意性、`roles` と `tenant_type` のカタログ上の存在、`tenant_type` と `tenant_claim` の対称性、`{ env = "<変数名>" }` の変数名規則、リテラルで書かれた `jwks_url` のスキーム規則、および同一ファイル内で `(issuer, audience)` が静的に一致する要素間（同じ文字列リテラルどうし、または同じ `{ env = "<変数名>" }` どうし）の `subject` 排他規則（[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）をすべて確かめる。
+  * カタログ全体は `64 MiB`、1 つの `.toml` ファイルは `16 MiB` までとする（超過は `SIZE_LIMIT_EXCEEDED`）。問題がなければ何も出力せず終了コード `0` で終了し、問題があればすべての対象ファイルを検査したうえでリテラル値や環境変数の値を一切含めないエラー（`--format json` では `path`・`line`・`column`・`issuer`・`reason`・`message` を持つ JSON Lines。[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）を標準出力へ書いて終了コード `1` で終了する（ファイルの読み取り失敗は標準エラー出力へ書いて終了コード `1`）。
+* **`osmia auth sync`（リモート操作）：**
+  * [リモート操作コマンド共通](#リモート操作コマンド共通)のオプション（インスタンス全体のカタログ操作であるため、`--tenant` / `OSMIA_TENANT` の指定は終了コード `3` のエラー）、`--issuers <ファイル>`（既定値：`./issuers.toml`。異なる環境のマニフェストを誤って合算しないよう**単一ファイルのみ**を受け付け、ディレクトリ指定は終了コード `3` のエラー）、および `--dry-run` だけを受け付ける。それ以外のフラグや位置引数は終了コード `3` のエラーとする。
+  * 接続を始める前にファイル（上限 `16 MiB`）を検証し、すべての `{ env = "<変数名>" }` をプロセスの環境変数から解決する。参照された環境変数が未設定または空文字列である場合は、変数名だけを標準エラー出力へ書いて何も送らずに終了コード `3` で終了する。解決後の全項目について `jwks_url` スキーム規則とファイル内の `(issuer, audience)` 排他規則を検証し、違反があれば何も送らずに終了コード `1` で終了する。
+  * 公開している `Query` RPC で [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) を読み（`admin` ロールが必要）、マニフェストの発行元集合を正本として差分を計算する。
+    * マニフェストにだけある発行元 → 新規作成（`created`：`CREATE TOKEN ISSUER`）
+    * 両方にあり、正規化後の 8 項目の実効値がすべて一致する発行元 → 変更なし（`unchanged`：文を送らず、既存の接続も各ノードの JWKS 鍵キャッシュも維持する）
+    * 両方にあり、`issuer` が同じで他の 1 項目以上が異なる発行元 → 更新（`updated`：`ALTER TOKEN ISSUER`。`jwks_url` が同じなら JWKS 鍵キャッシュを維持し、その発行元名の既存接続を切断する）
+    * 両方にあり、`issuer` 自体が異なる発行元 → 更新（`updated`：同じトランザクション内の `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER`）
+    * DB にだけあり、マニフェストにない発行元 → 削除（`dropped`：`DROP TOKEN ISSUER`）
+  * 変更または削除が 1 件以上ある場合は、排他規則の中間衝突が起きないようすべての `DROP TOKEN ISSUER` を先頭に並べたうえで `ALTER TOKEN ISSUER` と `CREATE TOKEN ISSUER` を続くステップにまとめ、**1 回の `ExecuteCatalogTx` で原子的に適用**する（最後の `admin` 認証手段が失われる場合の `INVALID_STATE` や、接続先に未適用のロール・テナント型を参照した場合の `OBJECT_NOT_FOUND` はサーバーが拒否し、何も変更されない）。`--dry-run` を指定した場合は `ExecuteCatalogTx` を `dry_run = true` で実行して接続先カタログとの整合と最後の `admin` 保護を確かめ、何も確定しない。すべて `unchanged` で `dropped` も空の場合は、`ExecuteCatalogTx` を送らずに終了する。
+  * 完了時（`--dry-run` を含む）、`--format json` では `dry_run`（真偽値）と名前順に整列した文字列配列 `created`・`updated`・`dropped`・`unchanged` を持つ 1 つの JSON オブジェクトを 1 行で標準出力へ書いて終了コード `0` で終了する。
+
 ## `osmia version`
 
 ```sh
@@ -372,7 +433,7 @@ osmia version --format json
 ## 安全規則と終了コード
 
 * 影響が大きい対人操作（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia finalize`、`osmia cluster remove`）は、対象や影響内容を表示して確認プロンプトを求める。
-* `--dry-run` に対応するコマンド（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`）は、事前検査と対象件数・内訳の表示だけを行い、実行せずに終了する。`osmia migrate up` の `--dry-run` は、接続先サーバーのスナップショットとインメモリ・オーバーレイ上で未適用ファイルを連続検証し、何も確定しない（[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)）。
+* `--dry-run` に対応するコマンド（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia auth sync`）は、事前検査と対象件数・内訳の表示だけを行い、実行せずに終了する（`osmia auth sync --dry-run` は `ExecuteCatalogTx` の `dry_run = true` で接続先カタログ上での成否まで検証する）。`osmia migrate up` の `--dry-run` は、接続先サーバーのスナップショットとインメモリ・オーバーレイ上で未適用ファイルを連続検証し、何も確定しない（[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)）。
 * 非対話環境（スクリプトや CI）では確認プロンプトを自動で承認せずエラー終了する。確認を省略する場合は `--yes` を明示する。
 * 終了コードの一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`exit_codes`）にある。
 

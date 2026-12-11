@@ -93,6 +93,9 @@ func (b *binder) bindDeleteAccess(s *syntax.Delete) (Statement, error) {
 }
 
 func (b *binder) bindTruncateTableAccess(s *syntax.TruncateTable) (Statement, error) {
+	if s.Trail {
+		return nil, notBuilt("this server does not build TRUNCATE TRAIL")
+	}
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}

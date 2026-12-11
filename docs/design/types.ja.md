@@ -15,7 +15,7 @@
 
 * `Nullable` でないすべての型 `T`（`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON`、および[名目型](#名目型)を含む）は、`Nullable(T)` で包んで値がないこと（`NULL`）を表せる（実装する Milestone で [`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) に反映する）。
 * `Nullable(Nullable(T))`、`Array(Nullable(T))`、`Map(K, Nullable(V))` は作れない。これらの型を書いた文は、エラー（`SQL_SYNTAX`）とする。DB が持たない型であり、文法にないためである（[エラー](api.ja.md#エラー)）。
-* **保存スキーマにおける非 `Nullable` コレクション不変条件：** テーブル（通常テーブル・Append-Only テーブル）、Stream、および Queue の列の型、ならびに列の型の内部に現れるすべての `Struct` のフィールドの型には、`Nullable(Array(T))` と `Nullable(Map(K, V))` を使えない（宣言または変更した文はエラー `INVALID_REQUEST` とする）。実在する行・イベント・`Struct` の上で要素が 0 個であることは、常に空の配列 `ARRAY[]` または空の `Map` `MAP[]` の 1 通りだけで表し、`NULL` と空コレクションの二重状態を保存データに持ち込まないためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。これに対し、式の評価結果・パラメータ・`CAST` では、親の `Struct` や[`LINK`](tables.ja.md#リンク)先の行・スカラーサブクエリの行・`Map` のキー自体が存在しないことと、存在したうえで要素が 0 個であることを混同しないよう、`Nullable(Array(T))` と `Nullable(Map(K, V))` をそのまま扱う（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
+* **保存スキーマにおける非 `Nullable` コレクション不変条件：** テーブル、Trail、Stream、および Queue の列の型、ならびに列の型の内部に現れるすべての `Struct` のフィールドの型には、`Nullable(Array(T))` と `Nullable(Map(K, V))` を使えない（宣言または変更した文はエラー `INVALID_REQUEST` とする）。実在する行・イベント・`Struct` の上で要素が 0 個であることは、常に空の配列 `ARRAY[]` または空の `Map` `MAP[]` の 1 通りだけで表し、`NULL` と空コレクションの二重状態を保存データに持ち込まないためである（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。これに対し、式の評価結果・パラメータ・`CAST` では、親の `Struct` や[`LINK`](tables.ja.md#リンク)先の行・スカラーサブクエリの行・`Map` のキー自体が存在しないことと、存在したうえで要素が 0 個であることを混同しないよう、`Nullable(Array(T))` と `Nullable(Map(K, V))` をそのまま扱う（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * 列は既定で `NULL` を許さない。`NULL` を許す列は、`Nullable(STRING)` のように型を包んで宣言する。`NULL` を許さない列に `NULL` を入れようとした場合は、エラー（`NOT_NULL_VIOLATION`）とする。
 
 `NULL` が関わる操作は、次の規則に従う。
@@ -233,7 +233,7 @@
 ### 配列（`Array(T)`）
 
 * 要素の型 `T` には、`Array`、`JSON`、`Nullable` 以外の型を使える。`Struct` と `Map` も使える（`Array(Struct(...))` で明細の行を表せる）。配列の配列および `NULL` 要素（`Array(Nullable(T))`）は作れない。
-* テーブル・Stream・Queue の列（および列内の `Struct` のフィールド）には `Nullable(Array(T))` を使えず、要素が 0 個であることは空の配列で表す。式の評価やパラメータで配列そのものが不在になりうる場合は `Nullable(Array(T))` となる（[`NULL`](#null)）。
+* テーブル・Trail・Stream・Queue の列（および列内の `Struct` のフィールド）には `Nullable(Array(T))` を使えず、要素が 0 個であることは空の配列で表す。式の評価やパラメータで配列そのものが不在になりうる場合は `Nullable(Array(T))` となる（[`NULL`](#null)）。
 * リテラルは `ARRAY['a', 'b']` のように書く。空の配列は、列への代入など型が定まる文脈では `ARRAY[]` と書け、それ以外では `CAST(ARRAY[] AS Array(STRING))` のように型を明示する。
 * 比較は `=` だけができる（長さと各位置の要素がすべて等しいとき `TRUE`）。要素に `NULL` のフィールドがある場合の規則は、[`Struct`](#struct) にある。大小の比較、主キー、ユニーク制約には使えない。
 * 索引は multi-valued index として機能する（[索引](tables.ja.md#索引)）。要素の型が `Struct` か `Map` の配列には、索引を張れない。
@@ -242,7 +242,7 @@
 ### `Struct`
 
 * `Struct(<名前> T, ...)` は、名前の付いたフィールドを、書いた順に持つ。フィールドは 1 つ以上である。例：`Struct(id INT64, name Nullable(STRING))`。
-* フィールドの型には、すべての型を使える。`Nullable(T)`、`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON` も使える。ただし、テーブル・Stream・Queue の列の型の中に現れる `Struct` のフィールドには、`Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[`NULL`](#null)）。
+* フィールドの型には、すべての型を使える。`Nullable(T)`、`Array(T)`、`Map(K, V)`、`Struct(...)`、`JSON` も使える。ただし、テーブル・Trail・Stream・Queue の列の型の中に現れる `Struct` のフィールドには、`Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[`NULL`](#null)）。
 * フィールドの名前に使える文字と長さは、[名前の規則](limits.ja.md#名前の規則)にある。1 つの `Struct` の中で、同じ名前を 2 回使った場合は、エラー（`INVALID_REQUEST`）とする。
 * フィールドの数と入れ子の深さの上限は、[型の上限](limits.ja.md#型の上限)にある。
 * 2 つの `Struct` の型は、フィールドの名前、順、型がすべて同じときだけ、同じ型である。違う型の `Struct` への代入は、エラー（`TYPE_MISMATCH`）とする。
@@ -273,7 +273,7 @@
 * キーの型 `K` は、`<` で比べられるスカラー型である。`BOOL`、`INT64`、`UINT64`、`DECIMAL(p, s)`、`FLOAT64`、`STRING`、`BYTES`、`UUID`、`TIMESTAMP`、`DATE`、`INTERVAL`、およびそれらを基底とする[名目型](#名目型)を使える。キーは `NULL` にならない。
 * 値の型 `V` には、`Nullable` 以外のすべての型を使える。キーがないことと、値が `NULL` であることを、2 つの「ない」にしないためである。
 * キーまたは値の型がこの規則に合わない `Map` は作れない。その型を書いた文は、エラー（`SQL_SYNTAX`）とする（[`NULL`](#null) と同じ理由である）。
-* テーブル・Stream・Queue の列（および列内の `Struct` のフィールド）には `Nullable(Map(K, V))` を使えず、要素が 0 個であることは空の `Map` で表す。式の評価やパラメータで `Map` そのものが不在になりうる場合は `Nullable(Map(K, V))` となる（[`NULL`](#null)）。
+* テーブル・Trail・Stream・Queue の列（および列内の `Struct` のフィールド）には `Nullable(Map(K, V))` を使えず、要素が 0 個であることは空の `Map` で表す。式の評価やパラメータで `Map` そのものが不在になりうる場合は `Nullable(Map(K, V))` となる（[`NULL`](#null)）。
 * 同じキーを 2 回持つ `Map` と、キーか値に `NULL` を持つ `Map` を作ろうとした場合は、エラー（`INVALID_VALUE`）とする。重なったキーのどちらかを、黙って残すことはしない。
 * `Map` は、要素をキーの昇順に並べて持つ。並びは、キーの型の `<` で決める。書いた順と、送った順は、残らない。
 * 主キー、ユニーク制約、索引には使えない。
@@ -302,16 +302,16 @@ CREATE TYPE        plan_id      AS STRING;
 ```
 
 * `CREATE TYPE` は、基底スカラー型と同じ値域・順序・物理表現を持ちながら、型検査の上では他の型と区別される**名目型**（nominal type）を名前空間の中に定義する。
-* 通常テーブルの主キー、[`LINK`](tables.ja.md#リンク)の構成列、`TENANT KEY`、[Append-Only テーブル](tables.ja.md#append-only-テーブル)の列、[Stream](streams.ja.md#create-stream) の列、`Array(T)`・`Struct`・`Map(K, V)` の要素、`SHARED` 共有テーブルのキー、DB 外の外部 ID まで、同じ対象を表す ID やドメイン値をすべて同じ 1 つの名目型で統一できる。
+* テーブルの主キー、[`LINK`](tables.ja.md#リンク)の構成列、`TENANT KEY`、[Trail](trails.ja.md) の列、[Stream](streams.ja.md#create-stream)・[Queue](queues.ja.md#create-queue) の列、`Array(T)`・`Struct`・`Map(K, V)` の要素、`SHARED` 共有テーブルのキー、DB 外の外部 ID まで、同じ対象を表す ID やドメイン値をすべて同じ 1 つの名目型で統一できる。
 * **基底に指定できる型：** `<` で順序を比較できるスカラー 11 型（`BOOL`、`INT64`、`UINT64`、`DECIMAL(p, s)`、`FLOAT64`、`STRING`、`BYTES`、`UUID`、`TIMESTAMP`、`DATE`、`INTERVAL`）に限る。
   * 別の名目型を基底にする入れ子の定義（`CREATE TYPE b AS a`）、および `JSON`・`Nullable`・`Array`・`Struct`・`Map` を基底にする定義はできない（`INVALID_REQUEST`）。
   * 型自体に `CHECK` 制約を持たせる構文（ドメイン制約）は持たない。値の範囲や書式の制約はテーブルまたは Stream の `CHECK` 制約に書く（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 * **型の能力：** 名目型は、基底スカラー型の能力をそのまま引き継ぐ。
   * 等値比較（`=`、`!=`、`[NOT] IN`、`IS [NOT] DISTINCT FROM`）、順序比較（`<`、`<=`、`>`、`>=`、`[NOT] BETWEEN`、`ORDER BY`、`min`、`max`）、`GROUP BY`、`DISTINCT` に使える。
-  * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、テーブルと Stream の列、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
+  * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、テーブル・Trail・Stream・Queue の列、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
   * `CREATE TENANT TYPE` で定義した**テナント型**だけが `TENANT KEY` に使える（[テナント型](#テナント型)、[宣言](tenants.ja.md#宣言)）。通常の `CREATE TYPE` で定義した名目型と組み込み型は `TENANT KEY` に使えない。
   * 基底型が `INT64` または `UINT64` の名目型は `AUTO_INCREMENT` と `last_insert_value()` に使える（[自動採番](tables.ja.md#自動採番)）。
-  * Append-Only テーブルでは、基底型が `TIMESTAMP` の名目型を `TIME KEY` に、`BOOL` 以外の名目型を `DEDUP KEY`・`SUBJECT KEY`・`INDEX`（`Array(T)` を含む）に使える（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）。
+  * Trail では、基底型が `TIMESTAMP` の名目型を `TIME KEY` に、`BOOL` 以外の名目型を `DEDUP KEY`・`SUBJECT KEY`・`INDEX`（`Array(T)` を含む）に使える（[Trail](trails.ja.md)）。
   * `TIMESTAMP` を基底とする名目型と `INTERVAL` の加減算（`<名目型> + <INTERVAL>`、`<名目型> - <INTERVAL>`）は、同じ名目型を返す。それ以外の算術演算・文字列結合・パターン一致（`+`、`-`、`*`、`/`、`%`、`||`、`LIKE`）や基底型固有の組み込み関数には直接渡せない（`TYPE_MISMATCH`）。演算が必要な場合は `CAST(<式> AS <基底スカラー型>)` で明示的に剥がす。
 * **型の区別と代入・比較の規則：**
   * 異なる名目型どうし（例：`project_id` と `task_id`、または `plan_id` と `project_id`）は別の型であり、比較・代入はエラー（`TYPE_MISMATCH`）とする（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
@@ -323,15 +323,15 @@ CREATE TYPE        plan_id      AS STRING;
 * **明示的な `CAST` とオンライン型変更：**
   * 名目型 `M`（基底スカラー型 `B`）に対して直接許可する `CAST` は、`CAST(<式> AS B)`、`CAST(<B の式> AS M)`、同じ名目型への `CAST(<M の式> AS M)`、および `JSON` との相互 `CAST`（`Array`・`Struct`・`Map` の要素やフィールドに名目型を含む場合を含む。基底スカラー型 `B` の JSON 変換規則に従う）に限る。
   * 異なる名目型どうしの直接変換 `CAST(<M1 の式> AS M2)`（`M1 != M2`）、および `B` でも `JSON` でもない他の組み込み型 `T` との直接変換（`CAST(<M の式> AS T)`、`CAST(<T の式> AS M)`）は、**`B` や `T` が `STRING` であっても許可せず、エラー（`TYPE_MISMATCH`）とする**（[明示的な型変換（`CAST`）](#明示的な型変換cast)の `STRING` 変換表の例外）。別の型へ変換する場合は、`CAST(CAST(x AS B) AS STRING)` や `CAST(CAST(x AS B) AS M2)`（基底型が異なる名目型間では `CAST(CAST(CAST(x AS B1) AS B2) AS M2)`）のように基底型を経由して意図を明示する。
-  * 既存の列（`TENANT KEY` の列を除く）の型を名目型 `M` とその基底スカラー型 `B` の間で切り替える `ALTER { TABLE | STREAM } ... ALTER COLUMN ... SET DATA TYPE` は、物理表現が同一であるため行・索引・`.seg`・DLQ の書き換えなしで即座に完了する。ただし、`STRING`（または `Nullable(STRING)`）の列を `STRING` 基底のテナント型（またはその `Nullable`）へ変える変更は文字種と長さの制約が加わるため、既存のテーブルでは `START JOB ALTER TABLE ...` によるバックグラウンドの既存行検証を要し、Stream では新規作成した空の Stream に対する同じ DDL トランザクション内に限る（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
+  * 既存の列（`TENANT KEY` の列を除く）の型を名目型 `M` とその基底スカラー型 `B` の間で切り替える `ALTER { TABLE | TRAIL | STREAM | QUEUE } ... ALTER COLUMN ... SET DATA TYPE` は、物理表現が同一であるため行・索引・`.cpart`・`.seg`・DLQ の書き換えなしで即座に完了する。ただし、`STRING`（または `Nullable(STRING)`）の列を `STRING` 基底のテナント型（またはその `Nullable`）へ変える変更は文字種と長さの制約が加わるため、既存のテーブルでは `START JOB ALTER TABLE ...` によるバックグラウンドの既存行検証を要し、Trail・Stream・Queue では新規作成した空の対象に対する同じ DDL トランザクション内に限る（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
 * **表現と削除：**
-  * Protobuf と HTTP/JSON の `Value` は、基底スカラー型のフィールドをそのまま使う。結果セットおよび `Consume` の `Column.type`（[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)）と `system.columns.data_type`（テーブル・Stream・Queue 共通）は、`<名前空間>.<型名>`（例：`public.task_id`、`Nullable(public.user_id)`、`Array(public.tag_id)`）の形で名目型名を返す。これにより、クライアントや静的コード生成器は既定の名前空間に依存せず各言語の Newtype / Branded Type へ 1 対 1 に対応付けられる。
-  * テーブルまたは Stream の列（`Nullable`・`Array`・`Struct`・`Map` の内部を含む）、トークンの発行元（`tenant_type`。[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）、またはテナントのピン留め（`PIN TENANT`。[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）で使用されている名目型の `DROP TYPE` は、エラー（`DEPENDENTS_EXIST`）とする（[削除](schema-changes.ja.md#削除)）。テナント型に付与されていた権限（`GRANT ... ON TENANT TYPE`。[権限](security.ja.md#権限)）は、`DROP TYPE` と同時に自動で削除される。
+  * Protobuf と HTTP/JSON の `Value` は、基底スカラー型のフィールドをそのまま使う。結果セットおよび `Consume` の `Column.type`（[型の Protobuf 表現](api.ja.md#型の-protobuf-表現)）と `system.columns.data_type`（テーブル・Trail・Stream・Queue 共通）は、`<名前空間>.<型名>`（例：`public.task_id`、`Nullable(public.user_id)`、`Array(public.tag_id)`）の形で名目型名を返す。これにより、クライアントや静的コード生成器は既定の名前空間に依存せず各言語の Newtype / Branded Type へ 1 対 1 に対応付けられる。
+  * テーブル、Trail、Stream、または Queue の列（`Nullable`・`Array`・`Struct`・`Map` の内部を含む）、トークンの発行元（`tenant_type`。[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）、またはテナントのピン留め（`PIN TENANT`。[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）で使用されている名目型の `DROP TYPE` は、エラー（`DEPENDENTS_EXIST`）とする（[削除](schema-changes.ja.md#削除)）。テナント型に付与されていた権限（`GRANT ... ON TENANT TYPE`。[権限](security.ja.md#権限)）は、`DROP TYPE` と同時に自動で削除される。
 
 #### テナント型
 
-* `CREATE TENANT TYPE` は、テーブル（通常テーブル・Append-Only テーブル）および Stream のパーティション分割軸（[`TENANT KEY`](tenants.ja.md#宣言)）に指定できる名目型（**テナント型**）を定義する。店舗（`shop.shop_id`）と顧客（`account.customer_id`）のように、1 つのインスタンスの中で複数の独立したテナント軸を型安全に共存させられる。
+* `CREATE TENANT TYPE` は、テーブル、Trail、Stream、および Queue のパーティション分割軸（[`TENANT KEY`](tenants.ja.md#宣言)）に指定できる名目型（**テナント型**）を定義する。店舗（`shop.shop_id`）と顧客（`account.customer_id`）のように、1 つのインスタンスの中で複数の独立したテナント軸を型安全に共存させられる。
 * **基底に指定できる型：** `STRING`、`UUID`、`INT64`、`UINT64` の 4 型に限る。それ以外の型を指定した場合はエラー（`INVALID_REQUEST`）とする。
 * **不変性と上限：** 名目型がテナント型であるかどうか（[`system.types.is_tenant`](system-views.ja.md#systemtypes)）は作成時に決まり、後から通常の `TYPE` と `TENANT TYPE` の間で変更する操作は持たない。1 インスタンスあたりに定義できるテナント型の数には上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
-* **`STRING` を基底とするテナント型の値域：** 基底型が `STRING` のテナント型は、その型のすべての値（テーブル・Stream の列、`Nullable`・`Array`・`Struct`・`Map` の要素、定数リテラル、パラメータ、`CAST`、`JSON` からの変換、およびリクエストの `tenant.id`）について、[テナント ID に使える文字と長さ](limits.ja.md#名前の規則)（ASCII の英数字と `.`、`_`、`:`、`-` のみ、1〜128 バイト）を満たすことを強制し、違反する値はエラー（`INVALID_VALUE`）とする。これにより、別テーブルやイベントの列に保存したテナント型の値を `EMIT ASYNC INTO` やリクエストの `tenant` にそのまま渡したときに文字種エラーになる不整合を構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+* **`STRING` を基底とするテナント型の値域：** 基底型が `STRING` のテナント型は、その型のすべての値（テーブル・Trail・Stream・Queue の列、`Nullable`・`Array`・`Struct`・`Map` の要素、定数リテラル、パラメータ、`CAST`、`JSON` からの変換、およびリクエストの `tenant.id`）について、[テナント ID に使える文字と長さ](limits.ja.md#名前の規則)（ASCII の英数字と `.`、`_`、`:`、`-` のみ、1〜128 バイト）を満たすことを強制し、違反する値はエラー（`INVALID_VALUE`）とする。これにより、別テーブルやイベントの列に保存したテナント型の値を `EMIT ASYNC INTO` やリクエストの `tenant` にそのまま渡したときに文字種エラーになる不整合を構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 * テナント型も名目型の 1 種であり、`TENANT KEY` だけでなく通常列、主キー、[`LINK`](tables.ja.md#リンク)、索引、`Nullable`、`Array`、`Struct`、`Map`、`SHARED` テーブルの列など、通常の `CREATE TYPE` と同じすべての位置に使える。

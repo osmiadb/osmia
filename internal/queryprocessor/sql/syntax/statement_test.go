@@ -52,9 +52,11 @@ func TestStatements(t *testing.T) {
 		{"DELETE FROM dead_letters(w) WHERE type = 'x' LIMIT ? RETURNING id", "(delete (dead-letters w) (where (= type 'x')) (limit ?0) (returning [id]))"},
 		{"delete from dead_letters(w) limit 100", "(delete (dead-letters w) (limit 100))"},
 
-		// TRUNCATE TABLE.
+		// TRUNCATE TABLE and TRUNCATE TRAIL.
 		{"TRUNCATE TABLE t", "(truncate-table t)"},
 		{"truncate table s.t;", "(truncate-table s.t)"},
+		{"TRUNCATE TRAIL audit_events", "(truncate-trail audit_events)"},
+		{"truncate trail s.audit_events;", "(truncate-trail s.audit_events)"},
 
 		// PURGE TENANT.
 		{"PURGE TENANT", "(purge-tenant)"},
@@ -70,6 +72,8 @@ func TestStatements(t *testing.T) {
 		{"CREATE TABLE plans (id plan_id, PRIMARY KEY (id)) SHARED", "(create-table plans (column id (named plan_id)) (primary-key (id)) shared)"},
 		{"CREATE TABLE sessions (tenant_id workspace_id, id UUID, expires_at TIMESTAMP, memo Nullable(STRING) TTL (expires_at + INTERVAL '30 days') SET NULL, PRIMARY KEY (id), TTL (expires_at)) TENANT KEY (tenant_id)", "(create-table sessions (column tenant_id (named workspace_id)) (column id UUID) (column expires_at TIMESTAMP) (column memo (NULLABLE STRING) (ttl (+ expires_at (INTERVAL '30 days')) NULL)) (primary-key (id)) (tenant-key tenant_id) (ttl expires_at))"},
 		{"CREATE APPEND ONLY TABLE logs (tenant_id workspace_id, ts TIMESTAMP, TIME KEY (ts)) TENANT KEY (tenant_id) WITH (max_age = '180 days')", "(create-append-only-table logs (column tenant_id (named workspace_id)) (column ts TIMESTAMP) (tenant-key tenant_id) (time-key ts) (with (settings max_age = '180 days')))"},
+		{"CREATE TRAIL IF NOT EXISTS audit.events (tenant_id workspace_id, recorded_at TIMESTAMP, event_id UUID, user_id UUID, TIME KEY (recorded_at), DEDUP KEY (event_id), SUBJECT KEY (user_id), INDEX (user_id)) TENANT KEY (tenant_id) WITH (max_age = '180 days')", "(create-trail if-not-exists audit.events (column tenant_id (named workspace_id)) (column recorded_at TIMESTAMP) (column event_id UUID) (column user_id UUID) (index user_id) (tenant-key tenant_id) (time-key recorded_at) (dedup-key event_id) (subject-key user_id) (with (settings max_age = '180 days')))"},
+		{"CREATE TABLE trail (trail STRING, PRIMARY KEY (trail))", "(create-table trail (column trail STRING) (primary-key (trail)))"},
 		{"CREATE APPEND ONLY TABLE logs (tenant_id workspace_id, ts TIMESTAMP, TIME KEY (ts)) TENANT KEY (tenant_id) TTL INTERVAL '30 days'", "(create-append-only-table logs (column tenant_id (named workspace_id)) (column ts TIMESTAMP) (tenant-key tenant_id) (time-key ts) (ttl (INTERVAL '30 days')))"},
 		{"CROSS TENANT SELECT * FROM invoices", "(query cross-tenant (select [*] (from invoices)))"},
 		{"EXPLAIN CROSS TENANT SELECT * FROM invoices", "(explain (query cross-tenant (select [*] (from invoices))))"},
@@ -96,10 +100,12 @@ func TestStatements(t *testing.T) {
 		{"create append only table if not exists s.f (time TIMESTAMP, ttl INT64, time index (time)) ttl time + INTERVAL '1 day'", "(create-append-only-table if-not-exists s.f (column time TIMESTAMP) (column ttl INT64) (time-index time) (ttl (+ time (INTERVAL '1 day'))))"},
 		{"CREATE TABLE t (id INT64, at TIMESTAMP, memo STRING TTL at + INTERVAL '30 days' SET '', PRIMARY KEY (id)) TTL at", "(create-table t (column id INT64) (column at TIMESTAMP) (column memo STRING (ttl (+ at (INTERVAL '30 days')) '')) (primary-key (id)) (ttl at))"},
 
-		// DROP TABLE.
+		// DROP TABLE and DROP TRAIL.
 		{"DROP TABLE t", "(drop-table t)"},
 		{"drop table if exists s.t cascade;", "(drop-table if-exists s.t cascade)"},
 		{"DROP TABLE if", "(drop-table if)"},
+		{"DROP TRAIL audit_events", "(drop-trail audit_events)"},
+		{"drop trail if exists s.audit_events cascade;", "(drop-trail if-exists s.audit_events cascade)"},
 		{"CREATE TENANT TYPE IF NOT EXISTS account.customer_id AS UUID", "(create-tenant-type if-not-exists account.customer_id UUID)"},
 		{"create tenant type tenant_id as string;", "(create-tenant-type tenant_id STRING)"},
 		{"CREATE SCHEMA billing", "(create-schema billing)"},
@@ -264,6 +270,10 @@ func TestStatementErrors(t *testing.T) {
 		{"SELECT * FROM t, unnest(t.a) AS u(x)", 33, "expected the end of the statement, found '('"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a)) TENANT KEY (a) SHARED", 57, "expected the end of the statement, found a name"},
 		{"CREATE APPEND ONLY TABLE t (ts TIMESTAMP, TIME KEY (ts)) SHARED", 57, "expected the end of the statement, found a name"},
+		{"CREATE TRAIL t (ts TIMESTAMP, TIME KEY (ts)) SHARED", 45, "expected the end of the statement, found a name"},
+		{"CREATE TRAIL", 12, "expected the name of a trail, found the end of the statement"},
+		{"DROP TRAIL", 10, "expected the name of a trail, found the end of the statement"},
+		{"TRUNCATE TRAIL", 14, "expected the name of a trail, found the end of the statement"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a)) WITH (max_age = '7 days')", 42, "expected the end of the statement, found a reserved word"},
 		{"SELECT (CROSS TENANT SELECT 1)", 8, "expected an expression, found a reserved word"},
 		{"CREATE OR REPLACE TOKEN ISSUER company_auth (jwks_url = 'x')", 7, "expected the kind of the statement, found a reserved word"},
@@ -331,8 +341,12 @@ func TestStatementKinds(t *testing.T) {
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a))", statements.CreateTable},
 		{"CREATE APPEND ONLY TABLE t (a TIMESTAMP, TIME INDEX (a))", statements.CreateAppendOnlyTable},
 		{"CREATE APPEND ONLY TABLE t (at TIMESTAMP, TIME INDEX (at)) TTL INTERVAL '30 days'", statements.CreateAppendOnlyTable},
+		{"CREATE TRAIL t (at TIMESTAMP, TIME KEY (at))", statements.CreateAppendOnlyTable},
 		{"ALTER TABLE t DROP COLUMN a", statements.AlterTable},
+		{"ALTER TRAIL t SET (max_age = '30 days')", statements.AlterTable},
 		{"DROP TABLE t", statements.DropTable},
+		{"DROP TRAIL t", statements.DropTable},
+		{"TRUNCATE TRAIL t", statements.TruncateTable},
 		{"CREATE STREAM s", statements.CreateStream},
 		{"ALTER STREAM s SET (max_age = NULL)", statements.AlterStream},
 		{"DROP STREAM IF EXISTS s", statements.DropStream},

@@ -21,7 +21,7 @@
 
 **Your database, job queue, and scheduler — built for multi-tenant apps.**
 
-Save data, publish events, and schedule future work in one atomic transaction. Declare tables, indexes, streams, queues, consumers, schedules, and permissions in one SQL schema. Start with a single zero-config binary — with official migrations, backups, and SDKs built in — and scale out just by adding servers.
+Save data, publish events, and schedule future work in one atomic transaction. Declare tables, trails, indexes, streams, queues, consumers, schedules, and permissions in one SQL schema. Start with a single zero-config binary — with official migrations, backups, and SDKs built in — and scale out just by adding servers.
 
 > [!WARNING]
 > OsmiaDB is under active development and has no stable release yet. Until the first stable release, the design, SQL, and APIs can change. See [Status](#status) and the [roadmap](docs/roadmap.ja.md).
@@ -41,9 +41,9 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 | Outbox table, CDC / Debezium, separate broker, and DLQ admin tools | `EMIT` and `ACK` in one transaction, cross-tenant `EMIT ASYNC INTO`, retries, ordering keys, and SQL-queryable DLQ |
 | Separate cron service, delayed job queue, and cleanup scripts | `SCHEDULE` (with manual `TRIGGER`), `VISIBLE AFTER`, and row/column `TTL` |
 | `WHERE tenant_id = $tenant_id`, noisy-neighbor guards, and manual sharding | `TENANT KEY` isolation, built-in per-tenant fairness and quotas, and automatic sharding |
-| Separate analytics DB for in-app dashboards and audit logs | Built-in `APPEND ONLY` columnar tables with automatic `max_age` retention |
+| Separate analytics DB for in-app dashboards and audit logs | Built-in columnar Trails (`CREATE TRAIL`) with automatic `max_age` retention |
 | Slow `OFFSET` queries and hand-rolled cursor pagination | Native forward and backward cursor pagination on every query |
-| Composite-index explosion, query-plan surprises, and index hints | Single-column `INDEX (<column>)` declared in `CREATE TABLE`, combined automatically at read time |
+| Composite-index explosion, query-plan surprises, and index hints | Single-column `INDEX (<column>)` declared in `CREATE TABLE` or `CREATE TRAIL`, combined automatically at read time |
 | Third-party migration tools, backup sidecars, and `sleep` tests | One `osmia` binary with `osmia migrate`, S3 backups, and a virtual clock |
 
 ## Core building blocks
@@ -53,26 +53,26 @@ OsmiaDB organizes everything into six first-class objects inside SQL namespaces 
 | Object | Role | What you use it for |
 | --- | --- | --- |
 | **Table** (`CREATE TABLE`) | Current state | Mutable app data with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, and optional row/column `TTL` |
-| **Append-Only Table** (`CREATE APPEND ONLY TABLE`) | Historical facts | Immutable audit logs, activity history, and dashboard metrics stored in columnar format with `max_age` retention |
+| **Trail** (`CREATE TRAIL`) | Historical facts | Immutable audit trails, activity history, and dashboard metrics stored in columnar format with `TIME KEY`, `DEDUP KEY`, `SUBJECT KEY`, and `max_age` retention |
 | **Stream** (`CREATE STREAM`) | Domain event log | Durable 1-to-many event logs for domain facts and replayable projections (`EMIT`, `VISIBLE AFTER` / `AT`) |
 | **Queue** (`CREATE QUEUE`) | Competing work queue | Single-object 1-to-1 job queues with built-in retries, `ORDERING KEY`, per-tenant fairness, DLQ, and immediate cleanup on `ACK` |
 | **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`, `SEEK CONSUMER`) with retries, fairness, and its own DLQ |
 | **Schedule** (`CREATE SCHEDULE`) | Recurring trigger | Fires cron-based events into a global Queue or Stream on schedule, with `PAUSE` / `RESUME` and manual `TRIGGER SCHEDULE` |
 
-A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization (one app can also define multiple tenant axes with `CREATE TENANT TYPE`, such as shops and customers, and connect them with `EMIT ASYNC INTO`). `TENANT KEY` isolates every table, history table, stream, and queue in that tenant, and millions of idle tenants cost nothing.
+A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization (one app can also define multiple tenant axes with `CREATE TENANT TYPE`, such as shops and customers, and connect them with `EMIT ASYNC INTO`). `TENANT KEY` isolates every table, trail, stream, and queue in that tenant, and millions of idle tenants cost nothing.
 
 ## Everything declared in SQL
 
 ### 1. Define your whole backend in `schema.sql`
 
-Domain ID types, tables, relationships, indexes, history tables, event streams, consumers, schedules, and permissions are all declared as SQL DDL. You do not maintain separate queue YAML, cron configs, or external migration tools.
+Domain ID types, tables, relationships, indexes, trails, event streams, queues, consumers, schedules, and permissions are all declared as SQL DDL. You do not maintain separate queue YAML, cron configs, or external migration tools.
 
 ```sql
 CREATE TENANT TYPE workspace_id AS STRING;
 CREATE TYPE project_id          AS UUID;
 CREATE TYPE task_id             AS UUID;
 
--- Current state: regular tables isolated per tenant
+-- Current state: tables isolated per tenant
 CREATE TABLE projects (
   tenant_id workspace_id,
   id        project_id DEFAULT uuidv7(),
@@ -107,8 +107,8 @@ CREATE TABLE subtasks (
   LINK task (task_id) TO tasks           -- declared link to parent task
 ) TENANT KEY (tenant_id);
 
--- Historical facts: append-only columnar table with automatic max_age retention
-CREATE APPEND ONLY TABLE activity_logs (
+-- Historical facts: append-only columnar trail with automatic max_age retention
+CREATE TRAIL task_activities (
   tenant_id   workspace_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
   task_id     task_id,
@@ -116,7 +116,7 @@ CREATE APPEND ONLY TABLE activity_logs (
   TIME KEY (occurred_at),
   INDEX (task_id)
 ) TENANT KEY (tenant_id) WITH (
-  max_age = '180 days'
+  max_age = INTERVAL '180 days'
 );
 
 -- Async jobs & domain events: competing Queue for 1-to-1 tasks, Stream + Consumer for 1-to-many events
@@ -156,19 +156,19 @@ BEGIN FOR TENANT workspace_id 'tenant_42';
 COMMIT;
 ```
 
-Background workers get the same guarantee when consuming events. A worker updates the tenant's data, appends an activity log, and marks the received event done (`ACK`) in the same commit. If anything fails, nothing is written and the event retries automatically.
+Background workers get the same guarantee when consuming events. A worker updates the tenant's data, appends an activity record to the trail, and marks the received event done (`ACK`) in the same commit. If anything fails, nothing is written and the event retries automatically.
 
 ```sql
 BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
-  INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
+  INSERT INTO task_activities (task_id, action) VALUES ($task_id, 'completed');
   ACK ON task_jobs $receipt;  -- marks the received queue job as done using its receipt
 COMMIT;
 ```
 
 ### 3. Read related rows without `JOIN`, and paginate natively
 
-Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. Adding `ENFORCED` on same-tenant standard-table links enforces referential integrity.
+Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. Adding `ENFORCED` on same-tenant table links enforces referential integrity.
 
 ```sql
 SELECT t.number,
@@ -192,7 +192,7 @@ OsmiaDB separates time-based work into three dedicated features so you always ha
 
 | What you want to do | Feature | Why it fits |
 | --- | --- | --- |
-| Delete expired rows, wipe PII columns, or age out historical logs | Row/Column `TTL` and Append-Only `WITH (max_age)` | Runs automatically in the database with zero worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or retain 180 days of logs) |
+| Delete expired rows, wipe PII columns, or age out historical records | Row/Column `TTL` and Trail `WITH (max_age)` | Runs automatically in the database with zero worker code (for example, expire sessions, clear `address` 90 days after shipping while keeping the order row, or retain 180 days of trail history) |
 | Schedule a per-user or per-record deadline or reminder | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | Commits atomically with your tenant data and can be canceled with `CANCEL` |
 | Run a system-wide recurring job (daily digest, cleanup) | `CREATE SCHEDULE` | Fires reliably without external cron or distributed locks, and supports `PAUSE` / `RESUME` during maintenance |
 
@@ -210,7 +210,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 * **Everything in `osmia`.** The server, interactive SQL shell, migration engine, data export and import, backup restore, DLQ tools, and cluster admin commands live in one binary.
 * **Safe defaults out of the box.** Start with no config file. OsmiaDB sizes its memory limit to 75% of the container limit on Linux, reloads TLS certificates automatically, and serves gRPC, HTTP/JSON, `/metrics`, `/healthz`, and `/readyz` on one port.
 * **Built-in backups and safe upgrades.** Stream continuous backups to S3-compatible storage and restore with `osmia restore`. Upgrades start in compatibility mode so you can roll back safely until you run `osmia finalize`.
-* **Built-in observability.** Inspect tables, streams, consumer lag, schedules, running queries, and cluster state through `system.*` views and Prometheus metrics.
+* **Built-in observability.** Inspect tables, trails, streams, queues, consumer lag, schedules, running queries, and cluster state through `system.*` views and Prometheus metrics.
 
 ### Official migrations, official SDK, and fast tests
 
@@ -221,7 +221,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### Simple, predictable queries and indexes
 
-* **No composite indexes, no column-order rules, no `ASC`/`DESC`.** Declare `INDEX (<column>)` inside `CREATE TABLE` on each column you filter or sort by. OsmiaDB combines single-column indexes automatically (`AND`, `OR`, `NOT`, and `ORDER BY`) — so list screens with arbitrary filter and sort combinations stay fast without maintaining dozens of composite indexes.
+* **No composite indexes, no column-order rules, no `ASC`/`DESC`.** Declare `INDEX (<column>)` inside `CREATE TABLE` or `CREATE TRAIL` on each column you filter or sort by. OsmiaDB combines single-column indexes automatically (`AND`, `OR`, `NOT`, and `ORDER BY`) — so list screens with arbitrary filter and sort combinations stay fast without maintaining dozens of composite indexes.
 * **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. Cross-`LINK` filters combine with single-column indexes automatically, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
 * **Native cursor pagination.** Every ordered `SELECT` supports `page_size` and opaque `page_token` cursors in both directions. OsmiaDB appends a tie-breaker key automatically and keeps tokens valid even if rows are deleted or indexes change.
 
@@ -253,10 +253,10 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace
   | osmia import --addr 127.0.0.1:17600
 ```
 
-* **Clone your whole backend as easily as a frontend worktree.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, tables, rows, Streams, Consumers, Schedules, and applied migrations copy straight into a single-binary in-memory server without stopping your main dev DB, and vanish cleanly when you stop the process.
+* **Clone your whole backend as easily as a frontend worktree.** Spinning up a git worktree on another port is easy for frontends, whereas duplicating Docker containers for a database, Redis, job queues, and cron on separate ports is usually a chore. With OsmiaDB, tables, trails, rows, Streams, Queues, Consumers, Schedules, and applied migrations copy straight into a single-binary in-memory server without stopping your main dev DB, and vanish cleanly when you stop the process.
 * **Pull just one buggy tenant from staging and reproduce locally.** Pass `--tenant` to copy the schema, non-tenant tables, and only that tenant's rows into memory without downloading everyone else's data, so you or an agent can debug the exact state right away.
 * **Even if an agent forgets `WHERE tenant_id = $tenant_id`, tenants never leak.** The scariest AI-generated bugs pass unit tests and leak or corrupt data in production. `TENANT KEY` enforces isolation at the transaction boundary, while `Serializable` transactions and atomic `EMIT` / `ACK` eliminate missing locks and dual-write bugs.
-* **One `schema.sql` and an official Agent Skill fit your whole backend in context.** Tables, history tables, Streams, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs.
+* **One `schema.sql` and an official Agent Skill fit your whole backend in context.** Tables, Trails, Streams, Queues, Consumers, Schedules, and permissions live in one declarative file instead of scattered ORM, queue, and cron configs.
 * **Zero composite-index puzzles or production-only plan regressions.** Agents declare single-column `INDEX (<column>)` definitions without guessing column order, and a query that is fast on small local data never switches to a different plan and stalls on a large tenant or skewed filter in production.
 * **Millisecond feedback loops and a non-interactive CLI that never hangs.** `osmia migrate validate` checks migrations in memory without a server, and `AdvanceClock` tests 30-day reminders and TTLs in milliseconds without `sleep`. Every operation runs through the `osmia` CLI, which defaults to JSON output in non-TTY shells. `migrate diff` never hangs on prompts or guesses a `DROP`, and errors and logs never expose row values or secrets.
 
@@ -288,7 +288,7 @@ Read the full contract in [Guarantees](docs/guarantees.ja.md).
 | `OFFSET` pagination | Deep offsets scan and discard growing numbers of rows | Native forward/backward cursor pagination (`page_size`, `page_token`) |
 | Weak isolation levels and row locks | Multiple isolation levels hide subtle concurrency bugs | Serializable transactions everywhere, and Streams for job distribution |
 | Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams and Schedules |
-| Petabyte-scale company-wide BI | Massive OLAP queries compete with OLTP predictability | Built-in `APPEND ONLY` tables for tenant dashboards; project via Streams for company-wide BI |
+| Petabyte-scale company-wide BI | Massive OLAP queries compete with OLTP predictability | Built-in columnar `TRAIL` objects for tenant dashboards; project via Streams for company-wide BI |
 
 Read the full rationale in [Design principles](docs/principles.ja.md) and [Non-goals](docs/non-goals.ja.md).
 

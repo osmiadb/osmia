@@ -1,6 +1,6 @@
 # Stream
 
-Table・Stream・Queue の関係と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、1 オブジェクト完結の競合ワークキューは[Queue](queues.ja.md)に、Stream の購読・配信・DLQ は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンラインでの変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
+Table・Trail・Stream・Queue の関係と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、1 オブジェクト完結の競合ワークキューは[Queue](queues.ja.md)に、Stream の購読・配信・DLQ は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンラインでの変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
 
 ## `CREATE STREAM`
 
@@ -64,8 +64,8 @@ CREATE STREAM directory.plan_catalog_changed (
   * Stream は `0` 個以上の型付き列、`CHECK` 制約、非強制 `LINK`、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた Stream には文法上 `TENANT KEY` を書けない）。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
   * 列・リンク・制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
   * 後置 `TENANT KEY (<列>)` を宣言した Stream はテナント分割された Stream となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Tenant Shard が決まる（[宣言](tenants.ja.md#宣言)と同じく、`<列>` は非 `Nullable` のテナント型の通常列であり、`DEFAULT` や生成列は指定できない）。`TENANT KEY` を宣言しない Stream は Global Shard に置かれる**グローバル Stream**（テナントなしイベントの Stream）となる。どちらの Stream も、暗黙の `_tenant` システム列は持たない。
-  * 同じテナント型の通常テーブル（グローバル Stream では Global Shard の `GLOBAL` 通常テーブル）および `SHARED` 通常テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル>`）を宣言でき、`FROM <stream>`・`FROM <consumer>`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
-  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、強制リンク（`LINK ... ENFORCED`）、行と列の `TTL`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない（`SHARED` は文法上書けず、それ以外は `INVALID_REQUEST` とする。強制リンクを持たない理由は [Append-Only テーブル](tables.ja.md#宣言と制約の規則)と同じく、保持期間や DLQ に残るイベントが通常テーブルの親行の `DELETE` を止め続けないようにするためである）。
+  * 同じテナント型のテーブル（グローバル Stream では Global Shard の `GLOBAL` テーブル）および `SHARED` テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル>`）を宣言でき、`FROM <stream>`・`FROM <consumer>`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、強制リンク（`LINK ... ENFORCED`）、行と列の `TTL`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない（`SHARED` は文法上書けず、それ以外は `INVALID_REQUEST` とする。強制リンクを持たない理由は [Trail](trails.ja.md#宣言と制約の規則) と同じく、保持期間や DLQ に残るイベントがテーブルの親行の `DELETE` を止め続けないようにするためである）。
 * **保持設定と `ALTER STREAM`：**
   * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
   * `on_full` の既定値は `'REJECT'` とする。コミットしたイベントを既定で失わないためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。古いイベントが消えてもよい Stream では、利用者が明示的に `'DROP_OLDEST'` を選ぶ。

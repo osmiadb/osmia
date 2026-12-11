@@ -36,8 +36,9 @@ The specification is what a user or an operator can depend on. It exists because
 
 | Document | Contents |
 | --- | --- |
-| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Queue, Consumer, and Schedule, and name uniqueness |
-| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME KEY`, `DEDUP KEY`, `SUBJECT KEY`, `PURGE SUBJECT`, `max_age`) |
+| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Trail, Stream, Queue, Consumer, and Schedule, and name uniqueness |
+| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, and row and column `TTL` |
+| [Trails](design/trails.ja.md) | `CREATE TRAIL`, `ALTER TRAIL`, `TIME KEY`, event-day `DEDUP KEY`, `SUBJECT KEY` and `PURGE SUBJECT`, part-local inverted bitmap indexes, and `WITH (max_age)` retention |
 | [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT` and `EMIT ASYNC INTO`, scheduled events, `CANCEL`, and reading streams |
 | [Queues](design/queues.ja.md) | `CREATE QUEUE`, `ALTER QUEUE`, single-object competing work queues, reading and directly inserting unsettled queue tasks, pausing, and migrating a Queue to a Stream |
 | [Consumers](design/consumers.ja.md) | `CREATE CONSUMER` (`START AT`), event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, reading and directly inserting unsettled events (`FROM <consumer>`, `INSERT INTO <consumer\|queue>`), the DLQ, `REDRIVE` and deletion, `completed_events()`, `SEEK CONSUMER`, and pausing |
@@ -71,6 +72,6 @@ The specification is what a user or an operator can depend on. It exists because
 
 ## Reading order by reader
 
-* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Streams → Queues → Consumers → Schedules → Types → Transactions → Tenants
+* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Trails → Streams → Queues → Consumers → Schedules → Types → Transactions → Tenants
 * **If you want to operate OsmiaDB:** Guarantees → Operations → System views → High availability → Authentication and authorization → Limits and naming rules
 * **If you implement OsmiaDB:** Guarantees → Design principles → Internal architecture → each design document

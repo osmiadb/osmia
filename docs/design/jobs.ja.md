@@ -8,9 +8,9 @@
 
 | 種類 | 所属する Raft グループ | 登録する文（`StartJob` RPC） | 変更が効く時点 | 失敗または強制終了したとき |
 | --- | --- | --- | --- | --- |
-| DDL のジョブ | Meta Shard（各データシャードのバックフィル・検証を Schema Lease 経由で調整する） | `tenant` を指定せずに送った `START JOB ALTER TABLE <テーブル> <操作>` | 全データシャードのバックフィル・検証が完了し、Meta Shard で `PUBLIC` へ切り替わったとき。一度に効く | 作成途中の索引や制約のデータを各シャードから破棄する。定義は、変更前のままである |
+| DDL のジョブ | Meta Shard（各データシャードのバックフィル・検証を Schema Lease 経由で調整する） | `tenant` を指定せずに送った `START JOB ALTER { TABLE <テーブル> \| TRAIL <trail> } <操作>` | 全データシャードのバックフィル・検証が完了し、Meta Shard で `PUBLIC` へ切り替わったとき。一度に効く | 作成途中の索引や制約のデータを各シャードから破棄する。定義は、変更前のままである |
 | DML のジョブ（単一テナント・非テナント） | 対象の 1 データシャード（`tenant` 指定ありなら担当 Tenant Shard、`tenant` 省略なら Global Shard） | `START JOB { UPDATE ... \| DELETE ... \| INSERT INTO ... SELECT ... }` | 塊が確定するたびに、その分が効く | 確定した塊は、そのまま残る。戻せない |
-| DML のジョブ（全テナント横断） | Meta Shard（各 Tenant Shard が単一テナントごとの塊を実行し、進捗をその塊と同じトランザクションで確定する） | `TENANT KEY` を宣言したテーブルに対し、`tenant` を指定せずに送った `START JOB CROSS TENANT { UPDATE ... \| DELETE ... \| INSERT INTO ... SELECT ... }` | 塊が確定するたびに、その分が効く | 確定した塊は、そのまま残る。戻せない |
+| DML のジョブ（全テナント横断） | Meta Shard（各 Tenant Shard が単一テナントごとの塊を実行し、進捗をその塊と同じトランザクションで確定する） | `TENANT KEY` を宣言したテーブル・Trail に対し、`tenant` を指定せずに送った `START JOB CROSS TENANT { UPDATE ... \| DELETE ... \| INSERT INTO ... SELECT ... }` | 塊が確定するたびに、その分が効く | 確定した塊は、そのまま残る。戻せない |
 
 * DML のジョブは、全体としては原子的でない。途中の状態が、他のトランザクションから見える。
 * DDL のジョブは Meta Shard が全体の進捗とスキーマ段階（`DELETE_ONLY → WRITE_ONLY → 全シャードのバックフィル → PUBLIC`）を管理する。DDL のジョブ、全テナント横断の DML のジョブ、および単一テナントの DML のジョブはいずれも、ジョブ実行中にシャードの移動、分割、`PIN TENANT`、`UNPIN TENANT` が起きても、新しいシャード構成で残りの範囲を継続する（単一テナント DML ジョブでは保持期間内の終了記録も対象テナントと一緒に新しい担当シャードへ移る）。
@@ -20,10 +20,10 @@
 * `StartJob` は、`START JOB` で始まる文を 1 つだけ受け付け、登録が確定した時点で `StartJobResponse` の `job_id`（`UUID`）と `replayed`（`bool`）を返す（[gRPC サービス定義](api.ja.md#grpc-サービス定義)。Meta Shard に登録するジョブでは応答ヘッダに確定した `x-osmia-catalog-version` も返す）。
 * `START JOB` の文を `ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`Query`、`ControlJob`、または `Control` で送った場合、ならびに `StartJob` に `START JOB` 以外の文（または複数の文）を送った場合は、エラー（`INVALID_REQUEST`）とする（[文の送り方](sql.ja.md#文の送り方)）。
 * **先頭トークンと `tenant` による宛先シャードの一意決定：** 入口ノードと CLI は、カタログを引くことなく文の先頭トークンと `StartJobRequest.tenant` の有無だけから宛先シャードを決定する。
-  * `START JOB ALTER TABLE ...` および `START JOB CROSS TENANT ...`：常に Meta Shard へ送る。リクエストに `tenant` を指定した場合はエラー（`INVALID_REQUEST`）とする。
-  * `START JOB { UPDATE | DELETE | INSERT } ...`（`CROSS TENANT` なし）：リクエストに `tenant` を指定した場合はその担当 Tenant Shard へ送り、`tenant` を省略した場合は Global Shard へ送る（対象が `TENANT KEY` を宣言したテーブルであるにもかかわらず `CROSS TENANT` も `tenant` も指定しなかった場合は、全テナント横断にはならず Global Shard が `INVALID_REQUEST` で拒否する）。
+  * `START JOB ALTER { TABLE | TRAIL } ...` および `START JOB CROSS TENANT ...`：常に Meta Shard へ送る。リクエストに `tenant` を指定した場合はエラー（`INVALID_REQUEST`）とする。
+  * `START JOB { UPDATE | DELETE | INSERT } ...`（`CROSS TENANT` なし）：リクエストに `tenant` を指定した場合はその担当 Tenant Shard へ送り、`tenant` を省略した場合は Global Shard へ送る（対象が `TENANT KEY` を宣言したテーブル・Trail であるにもかかわらず `CROSS TENANT` も `tenant` も指定しなかった場合は、全テナント横断にはならず Global Shard が `INVALID_REQUEST` で拒否する）。
 * 文の検査は、登録の時点で行う。文法、名前、型、権限、文の形の規則、枠を確かめる。`tenant` に指定されたテナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断中である場合は、リクエストの `fence_token` が現在の有効な遮断トークンと一致するときだけ登録を受け付け（ジョブ記録にはその SHA-256 ダイジェストだけを保持し、平文は残さない）、省略または不一致の場合はエラー（`TENANT_FENCED`）とする（`tenant` 未設定のリクエストに空でない `fence_token` を指定した場合は `INVALID_REQUEST`、正規形式違反は `INVALID_VALUE`。非遮断時の登録では有効な形式の `fence_token` は無視され、ジョブ記録にダイジェストは残らない）。
-* Meta Shard に登録するジョブ（`START JOB ALTER TABLE` および `START JOB CROSS TENANT`）では、`StartJobRequest.migration` にマイグレーション記録（[記録](migrations.ja.md#記録)）を添えてジョブ登録と台帳記録を同じ 1 回の Meta Shard コミットで原子的に確定できる（`admin` ロールが必要。データシャード宛ての `StartJob` または `dry_run = true` に `migration` を指定した場合は `INVALID_REQUEST`）。
+* Meta Shard に登録するジョブ（`START JOB ALTER { TABLE | TRAIL }` および `START JOB CROSS TENANT`）では、`StartJobRequest.migration` にマイグレーション記録（[記録](migrations.ja.md#記録)）を添えてジョブ登録と台帳記録を同じ 1 回の Meta Shard コミットで原子的に確定できる（`admin` ロールが必要。データシャード宛ての `StartJob` または `dry_run = true` に `migration` を指定した場合は `INVALID_REQUEST`）。
 * `StartJobRequest` には `idempotency_key` と `idempotency_ttl` を指定でき、登録を確定するシャード（Meta Shard、Global Shard、または対象テナントの担当 Tenant Shard）の冪等キー空間にコミットと同時に記録する（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。記録済みのキーで同じ `StartJobRequest`（`tag` を除く）が届いた場合は、ジョブがすでに終了していても二重に登録せず、最初の `job_id` に `replayed = true` を付けて返す（別の種類の RPC または中身の違うリクエストで再利用した場合は `IDEMPOTENCY_KEY_REUSED`）。
 * `StartJobRequest.dry_run = true` を指定した場合は、対象シャードの最新スナップショット（[`osmia migrate up --dry-run`](migrations.ja.md#osmia-migrate-up) の連続検証ではそこまでのオーバーレイ）の上で遮断状態・構文・型・権限・パラメータ・文の形の規則・枠の空きをすべて検査し、Journal への提案もリース取得も行わずに空の `job_id` を返す（`dry_run = true` に空でない `idempotency_key` または `migration` を併用した場合は `INVALID_REQUEST`）。
 * DDL・DML のどちらも、サーバー側の RPC でジョブ完了まで数分〜数時間待ち続ける同期実行は持たない。完了を待つには、`osmia jobs wait <id>`、`osmia migrate up`、または公式 SDK のジョブ待機ヘルパーで `system.jobs` を監視する。
@@ -34,14 +34,14 @@
 
 | 種類 | 枠 | 未完了とする状態 |
 | --- | --- | --- |
-| DDL のジョブ | 同じテーブルに 1 件（Meta Shard で管理） | `RUNNING`、`PAUSED` |
-| DML のジョブ（単一テナント・非テナント） | 同じテーブルと、同じテナント ID（または非テナントテーブル）の組に 1 件（担当データシャードで管理し、シャード単位のテーブル枠リースを Meta Shard と連携する） | `RUNNING`、`PAUSED`、`FAILED` |
-| DML のジョブ（全テナント横断） | 同じテーブルの全テナント枠に 1 件（Meta Shard で管理。同じテーブルのどの単一テナント DML のジョブとも排他） | `RUNNING`、`PAUSED`、`FAILED` |
+| DDL のジョブ | 同じテーブルまたは同じ Trail に 1 件（Meta Shard で管理） | `RUNNING`、`PAUSED` |
+| DML のジョブ（単一テナント・非テナント） | 同じ対象（テーブルまたは Trail）と、同じテナント ID（または非テナント対象）の組に 1 件（担当データシャードで管理し、シャード単位のオブジェクト枠リースを Meta Shard と連携する） | `RUNNING`、`PAUSED`、`FAILED` |
+| DML のジョブ（全テナント横断） | 同じ対象（テーブルまたは Trail）の全テナント枠に 1 件（Meta Shard で管理。同じ対象のどの単一テナント DML のジョブとも排他） | `RUNNING`、`PAUSED`、`FAILED` |
 
 * 枠が埋まっているときの登録は、エラー（`JOB_IN_PROGRESS`）とする。
-* 全テナント横断の DML のジョブが未完了の間は、同じテーブルに対する単一テナントの DML のジョブも登録できない（`JOB_IN_PROGRESS`）。同じテーブルのいずれかのテナントに未完了の単一テナント DML のジョブがある間も、全テナント横断の DML のジョブは登録できない（`JOB_IN_PROGRESS`）。
-* 未完了のジョブ（DDL ジョブ、全テナント横断の DML ジョブ、非テナントの DML ジョブ、および単一テナントの DML ジョブのすべて）が枠を使っているテーブルや、そのようなテーブルを含む名前空間に対する `DROP TABLE` / `DROP SCHEMA` は、既定でエラー（`JOB_IN_PROGRESS`）とし、`CASCADE` を付けた場合は該当する未完了のジョブをすべて `KILLED` にして関連する枠を解放してから削除する（[削除](schema-changes.ja.md#削除)）。
-* DDL の枠と DML の枠は、別である。DML のジョブがあるテーブルにも、DDL のジョブを登録できる。逆も同じである。
+* 全テナント横断の DML のジョブが未完了の間は、同じ対象に対する単一テナントの DML のジョブも登録できない（`JOB_IN_PROGRESS`）。同じ対象のいずれかのテナントに未完了の単一テナント DML のジョブがある間も、全テナント横断の DML のジョブは登録できない（`JOB_IN_PROGRESS`）。
+* 未完了のジョブ（DDL ジョブ、全テナント横断の DML ジョブ、非テナントの DML ジョブ、および単一テナントの DML ジョブのすべて）が枠を使っているテーブル・Trail や、そのようなオブジェクトを含む名前空間に対する `DROP TABLE` / `DROP TRAIL` / `DROP SCHEMA` は、既定でエラー（`JOB_IN_PROGRESS`）とし、`CASCADE` を付けた場合は該当する未完了のジョブをすべて `KILLED` にして関連する枠を解放してから削除する（[削除](schema-changes.ja.md#削除)）。
+* DDL の枠と DML の枠は、別である。DML のジョブがあるテーブル・Trail にも、DDL のジョブを登録できる。逆も同じである。
 * `INSERT ... SELECT` のジョブが使う枠は、[枠、テナント、権限](#枠テナント権限)にある。
 * 失敗した DML のジョブは、枠を空けない。同じ文をもう一度登録して、同じ行を 2 回処理するのを防ぐためである。続けるか、強制終了する（[状態と操作](#状態と操作)）。
 * **シャードおよびインスタンスあたりの未完了ジョブ総数上限と実行公平性：** 多数のテナントやテーブルにまたがって未完了のジョブが際限なく登録されてメモリとカタログを圧迫するのを防ぐため、同時に保持できる未完了の単一パーティション DML ジョブ数は **1 シャードあたり最大 `1,000` 件**、Meta Shard が管理する未完了ジョブ（DDL ジョブと全テナント横断 DML ジョブの合計）は **インスタンス全体で最大 `64` 件** とする（上限に達しているときの新規登録は `SIZE_LIMIT_EXCEEDED`、`limit = "unfinished_jobs"` で断る。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。各シャードのジョブワーカーは **シャードあたり同時実行チャンク数 `1`（直列）** で動き、実行可能なジョブ（単一テナント・横断ジョブの各テナント分・DDL バックフィル）の間をラウンドロビンで 1 チャンクずつ進めることで、特定のテナントの大量ジョブが通常の OLTP トランザクションや他テナントのジョブを飢餓状態にしない。
@@ -69,8 +69,8 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
 
 ### 書ける文
 
-* 対象は、1 つの通常テーブルである。Append-Only テーブル、Consumer、Queue、および `dead_letters()` には使えない。
-* `WHERE` と `SET` の中に、他のテーブルを読むサブクエリ、パラメータ（`$<名前>`）、および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) を書ける（ただし `START JOB [CROSS TENANT] UPDATE ...` で登録時にすべての `SET` 代入項が省略された場合は、何も書き換えないジョブを作らないため `INVALID_REQUEST` とする）。`WHERE` は省略できる。
+* 対象は、1 つのテーブルである。Trail、Consumer、Queue、および `dead_letters()` には使えない。
+* `WHERE` と `SET` の中に、他のテーブルや Trail を読むサブクエリ、パラメータ（`$<名前>`）、および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) を書ける（ただし `START JOB [CROSS TENANT] UPDATE ...` で登録時にすべての `SET` 代入項が省略された場合は、何も書き換えないジョブを作らないため `INVALID_REQUEST` とする）。`WHERE` は省略できる。
 * 次のものは、書けない。
   * 主キーの列および `TENANT KEY` の列への代入。主キーが変わると、まだ処理していない範囲へ動いて 2 回処理されるためである。
   * 対象のテーブル自身を読むサブクエリと `WITH`。結果が、塊の境目によって変わるためである。
@@ -112,13 +112,13 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
 
 ### テナントと権限
 
-* `TENANT KEY` を宣言したテーブルに対する DML のジョブは、次の 2 つの方法で登録できる。
+* `TENANT KEY` を宣言したテーブル・Trail に対する DML のジョブは、次の 2 つの方法で登録できる。
   * **単一テナントの DML のジョブ：** `StartJobRequest.tenant` に対象テナントを指定し、`CROSS TENANT` を付けない `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る。そのテナントの行だけを対象とし、担当 Tenant Shard の中で動く。
   * **全テナント横断の DML のジョブ：** `StartJobRequest.tenant` を省略し、`START JOB CROSS TENANT { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る。すべてのテナントの行を対象とし、塊ごとにその塊のテナントを指定した単一テナントのトランザクションとして各担当 Tenant Shard の中で動く。
-* `TENANT KEY` を宣言していない非テナントテーブル（`GLOBAL` および `SHARED`）に対する DML のジョブは、`StartJobRequest.tenant` を省略し、`CROSS TENANT` を付けない `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る（Global Shard で動く。非テナントテーブルに `CROSS TENANT` を付けた場合、または `TENANT KEY` テーブルに `CROSS TENANT` も `tenant` も付けなかった場合はエラー `INVALID_REQUEST` とする）。
-* `TENANT KEY` を宣言したテーブルに対する DML のジョブ（単一テナント・全テナント横断のどちらも）のサブクエリ・`WITH`・リンクパスで読めるのは、同じテナント型の `TENANT KEY` テーブル（常にその塊のテナントの行だけを読む）と、`SHARED` を宣言した共有テーブルだけである。`GLOBAL` テーブルや異なるテナント型のテーブルを読む文は、エラー（`INVALID_REQUEST`）とする。`SHARED` テーブルを読む塊の読み取り一貫性と競合検査は、通常のトランザクションと同じ規則（[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)、[競合の条件](transactions.ja.md#競合の条件)）に従う。
-* 非テナントテーブル（`GLOBAL` または `SHARED`）を対象とする DML のジョブはどちらも単一の Global Shard 内で動くため、サブクエリ・`WITH`・リンクパスで `GLOBAL` テーブルと `SHARED` テーブルの双方を読める（`TENANT KEY` テーブルを読む文は `INVALID_REQUEST`）。
-* 必要な権限は、`START JOB` を付けない同じ DML 文と同じテーブル権限に加え、`TENANT KEY` テーブルを対象とする DML のジョブ（単一テナント・全テナント横断のどちらも）では対象テーブルのテナント型に対する `ANY TENANT` 権限を要し、すべてのジョブ登録（`StartJob`）はテナントに縛られた JWT からは実行できない（足りない場合やテナント束縛 JWT は `PERMISSION_DENIED`）。登録のときと、塊ごとに確かめる。
+* `TENANT KEY` を宣言していない非テナントテーブル（`GLOBAL` および `SHARED`）・非テナント Trail に対する DML のジョブは、`StartJobRequest.tenant` を省略し、`CROSS TENANT` を付けない `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }` を `StartJob` で送る（Global Shard で動く。非テナント対象に `CROSS TENANT` を付けた場合、または `TENANT KEY` 対象に `CROSS TENANT` も `tenant` も付けなかった場合はエラー `INVALID_REQUEST` とする）。
+* `TENANT KEY` を宣言したテーブル・Trail に対する DML のジョブ（単一テナント・全テナント横断のどちらも）のサブクエリ・`WITH`・リンクパスで読めるのは、同じテナント型の `TENANT KEY` テーブル・Trail（常にその塊のテナントの行だけを読む）と、`SHARED` を宣言した共有テーブルだけである。`GLOBAL` テーブル・非テナント Trail や異なるテナント型のオブジェクトを読む文は、エラー（`INVALID_REQUEST`）とする。`SHARED` テーブルを読む塊の読み取り一貫性と競合検査は、通常のトランザクションと同じ規則（[読み取りの一貫性](transactions.ja.md#読み取りの一貫性)、[競合の条件](transactions.ja.md#競合の条件)）に従う。
+* 非テナント対象（`GLOBAL` テーブル・`SHARED` テーブル・非テナント Trail）を対象とする DML のジョブはすべて単一の Global Shard 内で動くため、サブクエリ・`WITH`・リンクパスで `GLOBAL` テーブル・`SHARED` テーブル・非テナント Trail を読める（`TENANT KEY` オブジェクトを読む文は `INVALID_REQUEST`）。
+* 必要な権限は、`START JOB` を付けない同じ DML 文と同じ対象権限に加え、`TENANT KEY` オブジェクトを対象とする DML のジョブ（単一テナント・全テナント横断のどちらも）ではそのテナント型に対する `ANY TENANT` 権限を要し、すべてのジョブ登録（`StartJob`）はテナントに縛られた JWT からは実行できない（足りない場合やテナント束縛 JWT は `PERMISSION_DENIED`）。登録のときと、塊ごとに確かめる。
 
 ## バックグラウンドの `INSERT ... SELECT`
 
@@ -140,17 +140,17 @@ SELECT customers.id, (SELECT count(*) FROM orders WHERE orders.customer_id = cus
 FROM customers;
 ```
 
-トランザクションの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える量の行を、既存の行から作る場合は、`INSERT ... SELECT` に `START JOB`（全テナント横断では `START JOB CROSS TENANT`）を付けて `StartJob` RPC で送り、DML のジョブとして実行する。サーバーが、読む元のテーブルを主キーの範囲で塊に分け、塊ごとに別のトランザクションで文を実行する。
+トランザクションの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える量の行を、既存の行から作る場合は、`INSERT ... SELECT` に `START JOB`（全テナント横断では `START JOB CROSS TENANT`）を付けて `StartJob` RPC で送り、DML のジョブとして実行する。サーバーが、読む元のテーブルまたは Trail をキーの範囲で塊に分け、塊ごとに別のトランザクションで文を実行する。
 
-* 読む元のテーブルは、`FROM` の最初の項目のテーブルである。`FROM` の 2 つ目の項目は、読む元の行の配列を展開する `unnest` だけである（[配列を行に展開する](expressions.ja.md#配列を行に展開する)）。そのため、結果のどの行も、読む元の 1 つの行から作られる。
-* この文は、行を写す。動いているテーブルを移す文ではない。ジョブの間に読む元へ書き込まれた行の扱いは、[読む元と入れる先](#読む元と入れる先)にある。
+* 読む元の対象は、`FROM` の最初の項目のテーブルまたは Trail である。`FROM` の 2 つ目の項目は、読む元の行の配列を展開する `unnest` だけである（[配列を行に展開する](expressions.ja.md#配列を行に展開する)）。そのため、結果のどの行も、読む元の 1 つの行から作られる。
+* この文は、行を写す。動いているテーブルや Trail を移す文ではない。ジョブの間に読む元へ書き込まれた行の扱いは、[読む元と入れる先](#読む元と入れる先)にある。
 
 ### 文の形
 
-* `FROM` の最初の要素は、テーブルとする。単独の `unnest`、Stream、Queue、Consumer、`scheduled_events()`、`dead_letters()`、`completed_events()`、システムビューは、書けない。
-* 他のテーブルを読むサブクエリと `WITH`、パラメータ、`ON CONFLICT` を書ける。`WHERE` は省略できる。
+* `FROM` の最初の要素は、テーブルまたは Trail とする。単独の `unnest`、Stream、Queue、Consumer、`scheduled_events()`、`dead_letters()`、`completed_events()`、システムビューは、書けない。
+* 他のテーブルや Trail を読むサブクエリと `WITH`、パラメータ、`ON CONFLICT` を書ける。`WHERE` は省略できる。
 * 次のものは、書けない。
-  * 入れる先のテーブルを読むこと。読む元と入れる先が同じテーブルである文を含む。入れた行を、後の塊が読むためである。
+  * 入れる先のテーブルまたは Trail を読むこと。読む元と入れる先が同じオブジェクトである文を含む。入れた行を、後の塊が読むためである。
   * 最上位の `GROUP BY`、`HAVING`、集計関数、`DISTINCT`、`ORDER BY`、`LIMIT`、`UNION`。結果が、塊の境目によって変わるためである。サブクエリの中には、書ける。
   * `VALUES`。分ける行が、ないためである。
   * `RETURNING`、`last_insert_value()`。
@@ -158,10 +158,10 @@ FROM customers;
 
 ### 読む元と入れる先
 
-* 塊の進め方は、`UPDATE` と `DELETE` のジョブと同じである（[処理のしかた](#処理のしかた)）。読む元が通常テーブルのときはその主キーの順、読む元が Append-Only テーブルのときは `(time_key, _seq)` の順で塊を区切る。
-* 入れる先が Append-Only テーブルである場合、主キー順のランダムな時刻分布による MemPart の断片化と本番追記のストールを防ぐため、次の 2 つの規則を加える。
+* 塊の進め方は、`UPDATE` と `DELETE` のジョブと同じである（[処理のしかた](#処理のしかた)）。読む元がテーブルのときはその主キーの順、読む元が Trail のときは `(time_key, _seq)` の順で塊を区切る。
+* 入れる先が Trail である場合、主キー順のランダムな時刻分布による MemPart の断片化と本番追記のストールを防ぐため、次の 2 つの規則を加える。
   1. 1 つの塊のトランザクションは、書き込みサイズの上限に達する前であっても、**その塊が開いた異なる UTC 時間パーティションの数が `32`（1 トランザクション上限 `64` の半分）に達する直前の行で区切り**、その行のキーを進捗位置として同じトランザクションで確定する（JB-2）。
-  2. ジョブワーカーは次の塊を始める前に Columnar Store の状態を確かめ、ノードの `Columnar MemPart` 使用量が上限の半分（`128 MiB`）を超えている間、または入れる先テーブルのいずれかのパーティションの未併合 `.cpart` 数が `24` 個以上である間は、フラッシュまたは併合が進むまで次の塊の開始を待機する。
+  2. ジョブワーカーは次の塊を始める前に Columnar Store の状態を確かめ、ノードの `Columnar MemPart` 使用量が上限の半分（`128 MiB`）を超えている間、または入れる先 Trail のいずれかのパーティションの未併合 `.cpart` 数が `24` 個以上である間は、フラッシュまたは併合が進むまで次の塊の開始を待機する。
 * ジョブが成功した場合、読む元の行のうち、ジョブの間ずっと存在し、他のトランザクションが書き換えなかった行には、文を、ちょうど 1 回当てている。
 * ジョブの間に、他のトランザクションが読む元に書き込んだ行は、次のように扱う。
 
@@ -173,7 +173,7 @@ FROM customers;
 | 写す前に、行を消した | 入らない |
 | 写した後で、行を書き換えた、または消した | 写した時点のまま残る |
 
-* 入れる先に同じキーの行がある場合は、`ON CONFLICT` に従う（[upsert](sql.ja.md#upsert)）。`ON CONFLICT` がなければ、その塊は失敗する（`UNIQUE_VIOLATION`）。
+* 入れる先に同じキーの行がある場合は、`ON CONFLICT` に従う（[upsert](sql.ja.md#upsert)）。`ON CONFLICT` がなければ、その塊は失敗する（テーブルでは `UNIQUE_VIOLATION`、Trail では `DEDUP_VIOLATION`）。
 * 1 つの文の中で同じキーの行を複数回更新した場合のエラー（[upsert](sql.ja.md#upsert)）は、塊ごとに判定する。
 * 動いているテーブルを移す場合は、ジョブの間、アプリが、読む元と入れる先の両方に、同じトランザクションで書く。ジョブには、`ON CONFLICT ... DO NOTHING` を付ける。
 * 自動採番と `uuidv7()` の値は、塊を実行した時点で決まる。
@@ -181,12 +181,12 @@ FROM customers;
 
 ### 枠、テナント、権限
 
-* ジョブは、読む元のテーブルの枠と、入れる先のテーブルの枠の、両方を使う（[枠](#枠)）。どちらかが埋まっているときの登録は、エラー（`JOB_IN_PROGRESS`）とする。
-  * そのため、ジョブが未完了の間は、読む元にも、入れる先にも、別の DML のジョブを登録できず、どちらのテーブルも `CASCADE` なしでは `DROP TABLE` できない（`JOB_IN_PROGRESS`）。一方のテーブルに `DROP TABLE ... CASCADE` を実行すると、そのジョブは `KILLED` となり、残った相手側テーブルの枠も解放される。
-* 読む元と入れる先の組み合わせは、1 つの塊が単一シャードへの書き込みに閉じる次の 2 通りのどれかでなければならない（それ以外は `INVALID_REQUEST`。入れる先が `DEDUP KEY` を持つ Append-Only テーブルであれば `ON CONFLICT ... DO NOTHING` も書ける）。
-  1. 読む元と入れる先がどちらも**同じテナント型**を `TENANT KEY` に宣言したテーブル（通常テーブルまたは Append-Only テーブル）である（各 Tenant Shard 内で動く）。
-  2. 読む元と入れる先がどちらも非テナントテーブル（`GLOBAL` または `SHARED`）である（単一の Global Shard 内で動くため、`GLOBAL` と `SHARED` の間の双方向の写し替えもそのまま行える）。
-* 同じテナント型を `TENANT KEY` に宣言したテーブルどうしのジョブを `START JOB CROSS TENANT INSERT INTO ... SELECT ...` として登録する場合は、各行を同じテナントへ写すことを文の検査時点で確かめる。入れる先の `TENANT KEY` の列は、列の一覧で省略する（塊のテナント ID が自動で入る）か、列の一覧に書いて対応する `SELECT` の式で読む元の `TENANT KEY` の列を直接参照するかのどちらかでなければならず、それ以外の式を書いた文はエラー（`INVALID_REQUEST`）とする。空の DB で動かす `osmia migrate validate` でもテナントの取り違えを静的に検出するためである。
+* ジョブは、読む元の枠と、入れる先の枠の、両方を使う（[枠](#枠)）。どちらかが埋まっているときの登録は、エラー（`JOB_IN_PROGRESS`）とする。
+  * そのため、ジョブが未完了の間は、読む元にも、入れる先にも、別の DML のジョブを登録できず、どちらの対象も `CASCADE` なしでは `DROP TABLE` / `DROP TRAIL` できない（`JOB_IN_PROGRESS`）。一方の対象に `DROP { TABLE | TRAIL } ... CASCADE` を実行すると、そのジョブは `KILLED` となり、残った相手側の枠も解放される。
+* 読む元と入れる先の組み合わせは、1 つの塊が単一シャードへの書き込みに閉じる次の 2 通りのどれかでなければならない（それ以外は `INVALID_REQUEST`。入れる先が `DEDUP KEY` を持つ Trail であれば `ON CONFLICT ... DO NOTHING` も書ける）。
+  1. 読む元と入れる先がどちらも**同じテナント型**を `TENANT KEY` に宣言したオブジェクト（テーブルまたは Trail）である（各 Tenant Shard 内で動く）。
+  2. 読む元と入れる先がどちらも非テナントオブジェクト（`GLOBAL` テーブル、`SHARED` テーブル、または非テナント Trail）である（単一の Global Shard 内で動くため、`GLOBAL`・`SHARED`・非テナント Trail の間の写し替えもそのまま行える）。
+* 同じテナント型を `TENANT KEY` に宣言したオブジェクトどうしのジョブを `START JOB CROSS TENANT INSERT INTO ... SELECT ...` として登録する場合は、各行を同じテナントへ写すことを文の検査時点で確かめる。入れる先の `TENANT KEY` の列は、列の一覧で省略する（塊のテナント ID が自動で入る）か、列の一覧に書いて対応する `SELECT` の式で読む元の `TENANT KEY` の列を直接参照するかのどちらかでなければならず、それ以外の式を書いた文はエラー（`INVALID_REQUEST`）とする。空の DB で動かす `osmia migrate validate` でもテナントの取り違えを静的に検出するためである。
 * サブクエリと `WITH` で読めるテーブルの規則と、必要な権限（全テナント横断では `ANY TENANT` を含む）は、[テナントと権限](#テナントと権限)と同じである。
 
 ## 状態と操作
@@ -222,13 +222,13 @@ KILL JOB $job_id;
 | `RESUME JOB` | `PAUSED`、または DML ジョブの `FAILED` → 止まった位置から続け、`state = 'RUNNING'` | `RUNNING`、または `SUCCEEDED`（直前の再開後に完了した場合を含む。現在の状態を `state` に返す） | DDL ジョブの `FAILED`、`KILLED` |
 | `KILL JOB` | `RUNNING`、`PAUSED`、または DML ジョブの `FAILED` → 処理中の塊を終えて停止バリアと枠解放を確認し、`state = 'KILLED'` | `KILLED`（未完了の停止バリアと枠解放があれば完了を確認して `state = 'KILLED'`） | `SUCCEEDED`、DDL ジョブの `FAILED` |
 
-* 操作できるのは、`admin` ロールを持つテナント非束縛の認証情報、またはそのジョブの登録・実行に必要な対象スキーマ／テーブル権限（対象が `TENANT KEY` テーブルの DML ジョブではそのテナント型の `ANY TENANT` も）を現在持つテナント非束縛の認証情報であり、登録したトークン本人かどうか（所有者）にはよらない（対象権限を持っていれば `system.jobs` の `SELECT` 権限がなくても操作でき、トークンの入れ替え後も同じロールで続けて操作できる）。テナントに縛られた JWT、および `ControlJobRequest.tenant = (T, id)` 指定時にテナント型 `T` の `ANY TENANT` を持たない認証情報は入口で `PERMISSION_DENIED` とする。それ以外の認証情報では、宛先スコープ内にその ID のジョブが存在しない場合は `OBJECT_NOT_FOUND` とし、ジョブが存在するが操作に必要な対象権限を持たない場合は、そのスコープの `system.jobs` を読む権限（明示 `GRANT SELECT ON TABLE system.jobs` または `monitor`）を持つとき `PERMISSION_DENIED`、持たないとき存在しない ID と同じく `OBJECT_NOT_FOUND` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
+* 操作できるのは、`admin` ロールを持つテナント非束縛の認証情報、またはそのジョブの登録・実行に必要な対象スキーマ／テーブル・Trail 権限（対象が `TENANT KEY` テーブル・Trail の DML ジョブではそのテナント型の `ANY TENANT` も）を現在持つテナント非束縛の認証情報であり、登録したトークン本人かどうか（所有者）にはよらない（対象権限を持っていれば `system.jobs` の `SELECT` 権限がなくても操作でき、トークンの入れ替え後も同じロールで続けて操作できる）。テナントに縛られた JWT、および `ControlJobRequest.tenant = (T, id)` 指定時にテナント型 `T` の `ANY TENANT` を持たない認証情報は入口で `PERMISSION_DENIED` とする。それ以外の認証情報では、宛先スコープ内にその ID のジョブが存在しない場合は `OBJECT_NOT_FOUND` とし、ジョブが存在するが操作に必要な対象権限を持たない場合は、そのスコープの `system.jobs` を読む権限（明示 `GRANT SELECT ON TABLE system.jobs` または `monitor`）を持つとき `PERMISSION_DENIED`、持たないとき存在しない ID と同じく `OBJECT_NOT_FOUND` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
 * `ControlJobRequest.tenant` に指定されたテナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断中である場合、進行を止める `PAUSE JOB` と `KILL JOB` は `fence_token` を省略しても（および担当シャードの [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) 中も）受け付ける（ただし空でない `fence_token` を指定して正規形式に反する場合は `INVALID_VALUE`、現在の有効な遮断トークンと一致しない場合は `TENANT_FENCED` とする）。これに対し、遮断中のテナントに対する `RESUME JOB` はリクエストの `fence_token` が現在の有効な遮断トークンと一致するときだけ受け付け（すでに `RUNNING` または `SUCCEEDED` で `changed = false` を返す場合を含め、省略または不一致は `TENANT_FENCED`、担当シャードの `DISK_FULL` 中は拒否）、再開するジョブ記録にその SHA-256 ダイジェストを束縛する（`tenant` 未設定の `ControlJobRequest` に空でない `fence_token` を指定した場合は `INVALID_REQUEST`）。
 * `PAUSE JOB` と `KILL JOB` が成功を返した後（`changed = true` と `changed = false` の両方を含む）は、そのジョブの塊は確定しない（`JB-3`）。
 * DML のジョブは、塊がエラーになると、`FAILED` になる。失敗した塊は、何も適用されない。確定した塊は、そのまま残る。原因を直して `RESUME JOB` を実行すると、失敗した塊から続く。
   * エラーの例：制約の違反、権限の `REVOKE`、文が使う列やサブクエリ参照先テーブルの削除、対象テナントの `FENCE TENANT` による遮断（`TENANT_FENCED`）、ディスクの空きの不足。
   * テナントごとの塊を実行している途中で失敗した DML のジョブでは、`system.jobs` の `failed_tenant_type` と `failed_tenant` にその塊のテナントの型と ID を記録する（[`system.jobs`](system-views.ja.md#systemjobs)）。行の主キーや列の値は記録しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。`RESUME JOB` で再開したとき、および `KILL JOB` で強制終了したときは、`error`、`failed_tenant_type`、`failed_tenant` は `NULL` に戻る。
-* 枠を使っているテーブルまたはその名前空間に対して `DROP TABLE ... CASCADE` または `DROP SCHEMA ... CASCADE` が実行された場合は、Meta Shard 上の未完了ジョブおよび各データシャード上の未完了の単一パーティション DML ジョブ（`RUNNING`、`PAUSED`、`FAILED` のすべて）を `KILLED` に遷移させてすべての枠を解放し、対象ジョブの停止確認バリアを満たしてから成功を返すため、成功応答の後にそのジョブの塊が確定することはない（`JB-3`、[削除](schema-changes.ja.md#削除)）。
+* 枠を使っているテーブル・Trail またはその名前空間に対して `DROP TABLE ... CASCADE`、`DROP TRAIL ... CASCADE`、または `DROP SCHEMA ... CASCADE` が実行された場合は、Meta Shard 上の未完了ジョブおよび各データシャード上の未完了の単一パーティション DML ジョブ（`RUNNING`、`PAUSED`、`FAILED` のすべて）を `KILLED` に遷移させてすべての枠を解放し、対象ジョブの停止確認バリアを満たしてから成功を返すため、成功応答の後にそのジョブの塊が確定することはない（`JB-3`、[削除](schema-changes.ja.md#削除)）。
 * DDL のジョブが失敗または強制終了された場合は、作成途中の索引や制約のデータを自動で破棄し、変更前のスキーマ状態を保つ。
 * ジョブの状態と、どこまで処理したかを永続化する。サーバーが再起動しても、続きから自動で再開する。高可用性構成では、リーダーが替わっても新しいリーダーで続く。
 * バックアップから復元した DB では、未完了の DML のジョブは、`PAUSED` になる（さらに `--quiesce` や `osmia clone` で起動したインスタンスでは、`RESUME BACKGROUND` まで全ジョブのチャンク実行が静止する。[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。復元・複製した DB で、行の変更が自動で進むのを防ぐためである。

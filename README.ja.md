@@ -21,7 +21,7 @@
 
 **データベース、ジョブキュー、スケジューラをひとつに。マルチテナントなアプリのために。**
 
-データの保存、イベントの発行、将来の処理の予約を、ひとつの原子的なトランザクションで行えます。テーブル、索引、Stream、Queue、Consumer、Schedule、権限のすべてを、ひとつの SQL スキーマで宣言的に定義できます。公式のマイグレーション、バックアップ、SDK までそろえた設定不要の単一バイナリから始められ、サーバーを足すだけでスケールできます。
+データの保存、イベントの発行、将来の処理の予約を、ひとつの原子的なトランザクションで行えます。テーブル、Trail、索引、Stream、Queue、Consumer、Schedule、権限のすべてを、ひとつの SQL スキーマで宣言的に定義できます。公式のマイグレーション、バックアップ、SDK までそろえた設定不要の単一バイナリから始められ、サーバーを足すだけでスケールできます。
 
 > [!WARNING]
 > OsmiaDB は現在も活発に開発中であり、まだ安定版をリリースしていません。最初の安定版までは、設計、SQL、API が変わる可能性があります。[開発状況](#開発状況)と[ロードマップ](docs/roadmap.ja.md)を参照してください。
@@ -41,9 +41,9 @@ OsmiaDB は、外部ミドルウェアの乱立と、単一プライマリのデ
 | Outbox テーブル、CDC / Debezium、別立てブローカー、DLQ 管理基盤 | 同一トランザクション内の `EMIT`・`ACK`、テナント横断の `EMIT ASYNC INTO`、リトライ、順序キー、SQL で扱える DLQ |
 | 別立ての cron、遅延ジョブキュー、期限切れ削除バッチ | `SCHEDULE`（手動 `TRIGGER` 付き）、`VISIBLE AFTER`、行・列の `TTL` |
 | 全クエリへの `WHERE tenant_id = $tenant_id`、ノイジーネイバー対策、手動シャーディング | `TENANT KEY` 隔離、テナント単位の公平配信・上限、自動シャーディング |
-| アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 自動 `max_age` 保持付きの `APPEND ONLY` 列指向テーブル |
+| アプリ内ダッシュボード・監査ログ用の別立て分析 DB | 自動 `max_age` 保持付きの列指向 Trail（`CREATE TRAIL`） |
 | 遅い `OFFSET` クエリと自前のカーソルページネーション | すべてのクエリで使える前後ネイティブのカーソルページネーション |
-| 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
+| 複合索引の組み合わせ爆発、実行計画の劣化、索引ヒント調整 | `CREATE TABLE` や `CREATE TRAIL` 内に単一列 `INDEX (<列>)` を書くだけで、読み取り時に自動結合 |
 | 別立てのマイグレーション道具、バックアップ常駐、`sleep` テスト | `osmia migrate`・S3 バックアップ・仮想時計入りの単一バイナリ `osmia` |
 
 ## 基本となる 6 つのオブジェクト
@@ -53,26 +53,26 @@ OsmiaDB では、SQL の名前空間（`SCHEMA`）の中に 6 つの第一級オ
 | オブジェクト | 役割 | 使いどころ |
 | --- | --- | --- |
 | **Table**（`CREATE TABLE`） | 現在の状態 | 主キー、`LINK` リンク、制約、`SHARED` 共有テーブル、行・列の `TTL` を持つ通常のアプリデータ |
-| **Append-Only Table**（`CREATE APPEND ONLY TABLE`） | 過去の事実 | 監査ログ、活動履歴、ダッシュボード集計向けの `max_age` 保持付き列指向テーブル |
+| **Trail**（`CREATE TRAIL`） | 過去の事実 | 監査証跡、活動履歴、ダッシュボード集計向けの `TIME KEY`・`DEDUP KEY`・`SUBJECT KEY`・`max_age` 保持付き列指向レコード |
 | **Stream**（`CREATE STREAM`） | 出来事の配信ログ | ドメインイベントや複数購読・リプレイ向けの 1 対多の永続イベントログ（`EMIT`、`VISIBLE AFTER` / `AT`） |
 | **Queue**（`CREATE QUEUE`） | 仕事の競合キュー | 単一オブジェクトでリトライ、`ORDERING KEY`、テナント間公平配信、内蔵 DLQ、`ACK` 時の即時破棄を備える 1 対 1 ジョブキュー |
 | **Consumer**（`CREATE CONSUMER`） | Stream の購読窓口 | Stream を独立に購読（`START AT`、`SEEK CONSUMER`）し、リトライ、公平配信、専用 DLQ を管理 |
 | **Schedule**（`CREATE SCHEDULE`） | 定期実行の引き金 | cron 式に従ってグローバル Queue または Stream へイベントを発行し、`PAUSE` / `RESUME` と手動発火 `TRIGGER SCHEDULE` に対応 |
 
-`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます（1 つのアプリの中で店舗と顧客のように複数のテナント軸を `CREATE TENANT TYPE` で定義し、`EMIT ASYNC INTO` でつなぐこともできます）。`TENANT KEY` はそのテナントのテーブル・履歴テーブル・Stream・Queue 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
+`SCHEMA` は機能領域（`app` など）ごとにオブジェクトを整理する単位であり、**テナント**はユーザーアカウント・ゲームのプレイヤー・ワークスペース・ショップ・プロジェクト・AI エージェント・組織など、隔離したい任意の単位に割り当てられます（1 つのアプリの中で店舗と顧客のように複数のテナント軸を `CREATE TENANT TYPE` で定義し、`EMIT ASYNC INTO` でつなぐこともできます）。`TENANT KEY` はそのテナントのテーブル・Trail・Stream・Queue 全体を一貫して隔離し、動いていないテナントが何百万あってもコストはかかりません。
 
 ## すべてを SQL で宣言する
 
 ### 1. バックエンド全体の定義を `schema.sql` に書く
 
-ドメインの ID 型、テーブル、テーブル間の関係、索引、履歴テーブル、イベント用の Stream、Consumer、Schedule、そして権限まで、すべて SQL の DDL として宣言的に定義できます。キュー用の別 YAML や cron 設定ファイル、外部のマイグレーションツールを管理する必要はありません。
+ドメインの ID 型、テーブル、テーブル間の関係、索引、Trail、イベント用の Stream、Queue、Consumer、Schedule、そして権限まで、すべて SQL の DDL として宣言的に定義できます。キュー用の別 YAML や cron 設定ファイル、外部のマイグレーションツールを管理する必要はありません。
 
 ```sql
 CREATE TENANT TYPE workspace_id AS STRING;
 CREATE TYPE project_id          AS UUID;
 CREATE TYPE task_id             AS UUID;
 
--- 現在の状態：テナントごとに隔離される通常テーブル
+-- 現在の状態：テナントごとに隔離されるテーブル
 CREATE TABLE projects (
   tenant_id workspace_id,
   id        project_id DEFAULT uuidv7(),
@@ -107,8 +107,8 @@ CREATE TABLE subtasks (
   LINK task (task_id) TO tasks           -- 親タスクへの宣言的なリンク
 ) TENANT KEY (tenant_id);
 
--- 過去の事実：自動 max_age 保持付きの Append-Only 列指向テーブル
-CREATE APPEND ONLY TABLE activity_logs (
+-- 過去の事実：自動 max_age 保持付きの追記専用・列指向 Trail
+CREATE TRAIL task_activities (
   tenant_id   workspace_id,
   occurred_at TIMESTAMP DEFAULT NOW(),
   task_id     task_id,
@@ -116,7 +116,7 @@ CREATE APPEND ONLY TABLE activity_logs (
   TIME KEY (occurred_at),
   INDEX (task_id)
 ) TENANT KEY (tenant_id) WITH (
-  max_age = '180 days'
+  max_age = INTERVAL '180 days'
 );
 
 -- 非同期ジョブとドメインイベント：1 対 1 ジョブは Queue、1 対多配信は Stream ＋ Consumer
@@ -156,19 +156,19 @@ BEGIN FOR TENANT workspace_id 'tenant_42';
 COMMIT;
 ```
 
-イベントを受け取るバックグラウンドワーカーでも、同じ保証が働きます。ワーカーはテナントのデータを更新し、活動履歴を追記し、受け取ったイベントの完了（`ACK`）まで同じコミットで確定します。途中で失敗すれば何も書き込まれず、イベントは自動でリトライされます。
+イベントを受け取るバックグラウンドワーカーでも、同じ保証が働きます。ワーカーはテナントのデータを更新し、Trail に活動履歴を追記し、受け取ったイベントの完了（`ACK`）まで同じコミットで確定します。途中で失敗すれば何も書き込まれず、イベントは自動でリトライされます。
 
 ```sql
 BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
-  INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
+  INSERT INTO task_activities (task_id, action) VALUES ($task_id, 'completed');
   ACK ON task_jobs $receipt;  -- 受け取ったジョブの受領トークンで完了にする
 COMMIT;
 ```
 
 ### 3. `JOIN` なしで関連データを読み、そのままページングする
 
-`tasks` に `LINK project (project_id) TO projects`、`subtasks` に `LINK task (task_id) TO tasks` と宣言してあるので、`.` で親をたどり（`t.project.(id, name)` のような複数項目射影を含む）、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。同一テナントの通常テーブル間のリンクに `ENFORCED` を付ければ、参照整合性の検査も行われます。
+`tasks` に `LINK project (project_id) TO projects`、`subtasks` に `LINK task (task_id) TO tasks` と宣言してあるので、`.` で親をたどり（`t.project.(id, name)` のような複数項目射影を含む）、`ARRAY(SELECT ...)` で子の一覧をまとめて取得できます。同一テナントのテーブル間のリンクに `ENFORCED` を付ければ、参照整合性の検査も行われます。
 
 ```sql
 SELECT t.number,
@@ -192,7 +192,7 @@ OsmiaDB は時間駆動の処理を用途ごとに 3 つへ分けており、迷
 
 | やりたいこと | 使う仕組み | 向いている理由 |
 | --- | --- | --- |
-| 期限切れの行を消す、個人情報列だけ消去する、古い履歴を自動削除する | 行・列の `TTL` と Append-Only の `WITH (max_age)` | ワーカーなしで DB 側だけで完結する（セッション期限切れ削除、出荷 90 日後に注文行を残したまま `address` だけ消去、履歴の 180 日保持など） |
+| 期限切れの行を消す、個人情報列だけ消去する、古い履歴を自動削除する | 行・列の `TTL` と Trail の `WITH (max_age)` | ワーカーなしで DB 側だけで完結する（セッション期限切れ削除、出荷 90 日後に注文行を残したまま `address` だけ消去、Trail 履歴の 180 日保持など） |
 | ユーザーごと・レコードごとの期限やリマインダーを予約する | `EMIT ... VISIBLE AFTER` / `VISIBLE AT` | テナントのデータ更新と同じトランザクションで予約でき、不要なら `CANCEL` で取り消せる |
 | システム全体の定期バッチ（日次ダイジェスト・定期処理など）を動かす | `CREATE SCHEDULE` | 外部 cron や分散ロックなしで確実に発火し、メンテナンス中は `PAUSE` / `RESUME` できる |
 
@@ -210,7 +210,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 * **すべてが `osmia` ひとつに。** サーバー、対話 SQL シェル、マイグレーションエンジン、データのエクスポート・インポート、バックアップ復元、DLQ 操作、クラスタ管理コマンドがひとつのバイナリに入っています。
 * **無設定でも安全な既定値。** 設定ファイルなしで起動できます。Linux ではコンテナのメモリ上限の 75% を自動で上限に設定し、TLS 証明書を自動で再読み込みし、gRPC・HTTP/JSON・`/metrics`・`/healthz`・`/readyz` を 1 ポートで受けます。
 * **組み込みのバックアップと安全なアップグレード。** S3 互換ストレージへ継続バックアップでき、`osmia restore` で復元できます。アップグレードは互換モードで始まるため、`osmia finalize` を実行するまで安全に巻き戻せます。
-* **観測性を最初から内蔵。** テーブル、Stream、Consumer の遅れ、Schedule、実行中クエリ、クラスタの状態を `system.*` ビューと Prometheus 指標で確認できます。
+* **観測性を最初から内蔵。** テーブル、Trail、Stream、Queue、Consumer の遅れ、Schedule、実行中クエリ、クラスタの状態を `system.*` ビューと Prometheus 指標で確認できます。
 
 ### 公式マイグレーション、公式 SDK、速いテスト
 
@@ -221,7 +221,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### シンプルで予測可能なクエリとインデックス
 
-* **複合インデックスも、列の並び順も、`ASC`/`DESC` も不要。** 検索やソートに使う列ごとに、`CREATE TABLE` 内で `INDEX (<列>)` を宣言するだけです。OsmiaDB が読み取り時に単一列インデックスを自動で組み合わせる（`AND`・`OR`・`NOT`・`ORDER BY`）ため、一覧画面でフィルタとソートを自由に組み合わせても大量の複合インデックスを保守せずに済みます。
+* **複合インデックスも、列の並び順も、`ASC`/`DESC` も不要。** 検索やソートに使う列ごとに、`CREATE TABLE` や `CREATE TRAIL` 内で `INDEX (<列>)` を宣言するだけです。OsmiaDB が読み取り時に単一列インデックスを自動で組み合わせる（`AND`・`OR`・`NOT`・`ORDER BY`）ため、一覧画面でフィルタとソートを自由に組み合わせても大量の複合インデックスを保守せずに済みます。
 * **データ量に左右されない実行計画と実用的な索引機能。** 使うインデックスはデータ量や統計ではなく SQL とスキーマだけで決まるため、開発環境では速かったクエリが本番の大規模テナントや偏った条件で遅い `ORDER BY ... LIMIT` 走査へ勝手に切り替わることがなく、インデックスヒントも不要です。`LINK` をまたぐ絞り込みも単一列インデックスと自動で結合され、`Array(T)` 列の multi-valued index や、`STORED` 生成列による JSON フィールド索引・条件付きユニーク制約（未削除ユーザーだけのユニークな `email` など）も素直に書けます。
 * **ネイティブのカーソルページネーション。** 順序付きの `SELECT` なら、そのまま `page_size` と不透明な `page_token` で前後にページングできます。OsmiaDB が一意の並び順キーを自動で補い、行の削除やインデックス変更が起きてもトークンが壊れません。
 
@@ -253,10 +253,10 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace
   | osmia import --addr 127.0.0.1:17600
 ```
 
-* **フロントエンド感覚で、バックエンド丸ごと複製して使い捨て。** フロントエンドならワークツリーを切って別ポートで試すのは簡単ですが、バックエンドでは Docker 上の DB・Redis・キュー・cron を別ポートで複製するのが面倒になりがちです。OsmiaDB なら単一バイナリのインメモリ環境へ、テーブル・データ・Stream・Consumer・Schedule・適用済みマイグレーションまで `main` の開発 DB を止めずに丸ごと写せ、プロセスを止めれば跡形もなく消えます。
+* **フロントエンド感覚で、バックエンド丸ごと複製して使い捨て。** フロントエンドならワークツリーを切って別ポートで試すのは簡単ですが、バックエンドでは Docker 上の DB・Redis・キュー・cron を別ポートで複製するのが面倒になりがちです。OsmiaDB なら単一バイナリのインメモリ環境へ、テーブル・Trail・データ・Stream・Queue・Consumer・Schedule・適用済みマイグレーションまで `main` の開発 DB を止めずに丸ごと写せ、プロセスを止めれば跡形もなく消えます。
 * **ステージングで見つかったバグも、その 1 テナントだけ切り出して手元で即再現。** `--tenant` を付けるだけで、他テナントのデータを引かずにスキーマ・非テナントテーブルとそのテナントの行だけをインメモリ環境へ写せるため、そのままデバッグや修正確認に入れます。
 * **AI が `WHERE tenant_id = $tenant_id` を書き忘れても、他テナントには漏れない。** AI が書いたコードで一番怖いのは、テストを通ったまま本番で起きる漏洩やデータ破損です。`TENANT KEY` がトランザクション境界で隔離を強制し、全トランザクション `Serializable` と同一トランザクションの `EMIT` / `ACK` がロック漏れや二重書きバグも塞ぎます。
-* **`schema.sql` 1 枚と公式 Skill で、バックエンド全体がコンテキストに収まる。** テーブル、履歴テーブル、Stream、Consumer、Schedule、権限が 1 つの宣言ファイルにまとまり、ORM・キュー・cron の設定ファイルを行き来せずに済みます。
+* **`schema.sql` 1 枚と公式 Skill で、バックエンド全体がコンテキストに収まる。** テーブル、Trail、Stream、Queue、Consumer、Schedule、権限が 1 つの宣言ファイルにまとまり、ORM・キュー・cron の設定ファイルを行き来せずに済みます。
 * **複合インデックスの順序パズルも、本番だけの実行計画の劣化もゼロ。** 列の並び順を悩まずに単一列の `INDEX (<列>)` を宣言でき、手元の少ないデータでは速かったクエリが、本番の大規模テナントや偏った条件で別の実行計画に切り替わって急激に遅くなることもありません。
 * **ミリ秒の検証ループと、暴走しない単一 CLI。** `osmia migrate validate` はサーバーなしでマイグレーションを検証でき、`AdvanceClock` で 30 日後のリマインダーや TTL も `sleep` なしで数ミリ秒で試せます。すべての操作が `osmia` CLI で完結し、非 TTY 実行では既定で JSON を出力します。`migrate diff` はプロンプト待ちで固まったり推測で `DROP` を書いたりせず、エラーやログが実データの値や秘密を漏らすこともありません。
 
@@ -288,7 +288,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace
 | `OFFSET` ページング | 深いオフセットは大量の行を読んで捨てるため | 前後ネイティブのカーソルページネーション（`page_size`、`page_token`） |
 | 弱い分離レベルと行ロック | 分離レベルが増えるほど並行実行のバグを見落とすため | すべて Serializable に統一し、ジョブの配分は Stream で行う |
 | トリガーとストアドプロシージャ | ロジックがアプリと DB に分散するとテストや調査が難しくなるため | Stream と Schedule で駆動するアプリ側のワーカー |
-| ペタバイト級の全社 BI | 大規模 OLAP クエリが OLTP の予測可能性を損なうため | テナント向けダッシュボードは内蔵 `APPEND ONLY` テーブル、全社分析は Stream で外部へ投影 |
+| ペタバイト級の全社 BI | 大規模 OLAP クエリが OLTP の予測可能性を損なうため | テナント向けダッシュボードは内蔵の列指向 `TRAIL`、全社分析は Stream で外部へ投影 |
 
 設計の根拠は[設計原則](docs/principles.ja.md)と[目指さないもの](docs/non-goals.ja.md)にあります。
 

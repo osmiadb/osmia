@@ -336,7 +336,11 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning, n.InBackground)
 		list("delete", items...)
 	case *AlterTable:
-		list("alter-table", n.Name, dumpAlter(n))
+		head := "alter-table"
+		if n.Trail {
+			head = "alter-trail"
+		}
+		list(head, n.Name, dumpAlter(n))
 	case *CreateTable:
 		items := []any{}
 		if n.IfNotExists {
@@ -382,6 +386,10 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.TTL != nil {
 			items = append(items, "(ttl "+dump(n.TTL)+")")
 		}
+		if n.Trail {
+			list("create-trail", items...)
+			break
+		}
 		if n.AppendOnly {
 			list("create-append-only-table", items...)
 			break
@@ -396,7 +404,11 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Cascade {
 			items = append(items, "cascade")
 		}
-		list("drop-table", items...)
+		head := "drop-table"
+		if n.Trail {
+			head = "drop-trail"
+		}
+		list(head, items...)
 	case *CreateSchema:
 		items := []any{}
 		if n.IfNotExists {
@@ -434,7 +446,11 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list("drop-type", items...)
 	case *TruncateTable:
-		list("truncate-table", n.Table)
+		head := "truncate-table"
+		if n.Trail {
+			head = "truncate-trail"
+		}
+		list(head, n.Table)
 	case *PurgeTenant:
 		items := []any{}
 		if n.Tenant != nil {

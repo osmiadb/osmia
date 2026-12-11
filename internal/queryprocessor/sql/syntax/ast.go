@@ -730,11 +730,13 @@ type Delete struct {
 	InBackground bool
 }
 
-// CreateTable is CREATE TABLE.
+// CreateTable is CREATE TABLE, CREATE APPEND ONLY TABLE, or CREATE TRAIL.
 type CreateTable struct {
 	At          int
 	IfNotExists bool
-	// AppendOnly is true for CREATE APPEND ONLY TABLE.
+	// Trail is true for CREATE TRAIL.
+	Trail bool
+	// AppendOnly is true for CREATE APPEND ONLY TABLE and CREATE TRAIL.
 	AppendOnly    bool
 	TrailingScope bool
 	Name          *ObjectName
@@ -762,7 +764,7 @@ type CreateTable struct {
 	TTL   Expr
 	TTLAt int
 	// Settings holds the WITH (<setting>, ...) settings of CREATE APPEND
-	// ONLY TABLE, or nil when the statement writes none.
+	// ONLY TABLE or CREATE TRAIL, or nil when the statement writes none.
 	Settings []*Setting
 }
 
@@ -827,9 +829,11 @@ type Constraint struct {
 	CheckText string
 }
 
-// DropTable is DROP TABLE.
+// DropTable is DROP TABLE or DROP TRAIL.
 type DropTable struct {
-	At       int
+	At int
+	// Trail is true for DROP TRAIL.
+	Trail    bool
 	IfExists bool
 	Name     *ObjectName
 	Cascade  bool
@@ -852,9 +856,11 @@ type DropType struct {
 	Cascade  bool
 }
 
-// TruncateTable is TRUNCATE TABLE.
+// TruncateTable is TRUNCATE TABLE or TRUNCATE TRAIL.
 type TruncateTable struct {
-	At    int
+	At int
+	// Trail is true for TRUNCATE TRAIL.
+	Trail bool
 	Table *ObjectName
 }
 
@@ -935,7 +941,7 @@ func (n *Delete) Kind() statements.Kind {
 }
 
 // Kind returns statements.CreateTable, or statements.CreateAppendOnlyTable
-// for CREATE APPEND ONLY TABLE.
+// for CREATE APPEND ONLY TABLE and CREATE TRAIL.
 func (n *CreateTable) Kind() statements.Kind {
 	if n.AppendOnly {
 		return statements.CreateAppendOnlyTable

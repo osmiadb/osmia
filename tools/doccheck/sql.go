@@ -131,6 +131,18 @@ func leadingKind(code string) statements.Kind {
 	if len(words) >= 2 && words[0] == "REDRIVE" && words[1] == "FROM" {
 		return statements.RedriveConsumer
 	}
+	if len(words) >= 2 && words[1] == "TRAIL" {
+		switch words[0] {
+		case "CREATE":
+			return statements.CreateAppendOnlyTable
+		case "ALTER":
+			return statements.AlterTable
+		case "DROP":
+			return statements.DropTable
+		case "TRUNCATE":
+			return statements.TruncateTable
+		}
+	}
 	var best statements.Kind
 	bestLen := 0
 	for _, k := range statements.All() {

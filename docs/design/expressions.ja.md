@@ -49,7 +49,7 @@ ORDER BY t.project.name ASC
 LIMIT 50;
 ```
 
-* `<起点>.<リンク名>.<列>` は、[`LINK`](tables.ja.md#リンク)（`LINK ... ENFORCED` を含む）が指す親の通常テーブルの行を読み、その列を返す。`<起点>` は `FROM` のテーブル・Stream・Queue・Consumer（別名またはオブジェクト名、`scheduled_events(<stream|queue>)` と `dead_letters(<consumer|queue>)` を含む。`REDRIVE FROM dead_letters(...) [AS <別名>]` と `DELETE FROM dead_letters(...) [AS <別名>]` を含む）または前の段のリンクである。`<起点>.<リンク名>` 単体は値ではなく、後ろに `.<列>`、`.<次のリンク名>...`、または下記の複数項目射影 `.(...)` を続けて書く。例のテーブルは、[リンク](tables.ja.md#リンク)にある。
+* `<起点>.<リンク名>.<列>` は、[`LINK`](tables.ja.md#リンク)（`LINK ... ENFORCED` を含む）が指す親のテーブルの行を読み、その列を返す。`<起点>` は `FROM` のテーブル・Trail・Stream・Queue・Consumer（別名またはオブジェクト名、`scheduled_events(<stream|queue>)` と `dead_letters(<consumer|queue>)` を含む。`REDRIVE FROM dead_letters(...) [AS <別名>]` と `DELETE FROM dead_letters(...) [AS <別名>]` を含む）または前の段のリンクである。`<起点>.<リンク名>` 単体は値ではなく、後ろに `.<列>`、`.<次のリンク名>...`、または下記の複数項目射影 `.(...)` を続けて書く。例のテーブルは、[リンク](tables.ja.md#リンク)にある。
 * `e.manager.manager.name` のように、`.` でリンクをたどる段の並びを、パスと呼ぶ。対象の `Struct` の列には、`t.project.address.city` のようにフィールドの参照を続けられる。
 * 名前は、`Struct` のフィールドと同じ規則で解決する（[フィールドの参照](#フィールドの参照)）。テーブル内の列とリンクの名前は同じ範囲で一意であるため（[名前の一意性](objects.ja.md#名前の一意性)）、`t.<名前>` が `Struct` 列とリンクのどちらであるかは一意に決まる。先頭の名前が、`FROM` の名前と列の両方に当たる場合は、エラー（`INVALID_REQUEST`）とする。対象のテーブルの列でもリンクでもない名前は、エラー（`OBJECT_NOT_FOUND`）とする。
 * **単純な `.` チェーンの既定の出力列名：** `SELECT` や `RETURNING` の選択リストで `AS` を省略したとき、`a.b.c` のような単純な `.` チェーン（リンクのたどり、`Struct` のフィールド参照、またはその組み合わせ）の出力列名は、末尾の名前 `c` とする。
@@ -376,7 +376,7 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
   * `p` には `0.0` 以上 `1.0` 以下の定数リテラルだけを書ける。範囲外は `VALUE_OUT_OF_RANGE`、リテラル以外は `TYPE_MISMATCH` とする。
   * `percentile` が保持する値は、1 つの文の作業メモリの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に数える。近似アルゴリズムは使わず、同じ入力から常に同じ値を返す。
 * **決定論的スケッチ集計（`approx_count_distinct(x)`、`approx_percentile(x, p)`）：**
-  数千万〜1 億行規模の Append-Only テーブル上で作業メモリ上限（`64 MiB`）を超えずにユニーク数とパーセンタイルを算出するため、行の入力順・バッチ区切り・`CROSS TENANT` のシャード分割に一切依存しない**完全可換（結合順序不変）かつビット単位で決定論的**なスケッチ関数を提供する（実装する PR で [`defs/functions.txtpb`](../../defs/functions.txtpb) に加える）。
+  数千万〜1 億行規模の Trail 上で作業メモリ上限（`64 MiB`）を超えずにユニーク数とパーセンタイルを算出するため、行の入力順・バッチ区切り・`CROSS TENANT` のシャード分割に一切依存しない**完全可換（結合順序不変）かつビット単位で決定論的**なスケッチ関数を提供する（実装する PR で [`defs/functions.txtpb`](../../defs/functions.txtpb) に加える）。
   * **`approx_count_distinct(x)`（結果型 `INT64`、空入力 `0`）：** `=` 比較を持つ任意の型の式を受け取り、`NULL` を無視する。各値を型ごとの正規化バイト列（`-0.0` は `+0.0`、`DECIMAL` と `JSON` 数値は末尾ゼロを除いた正規 10 進表現、`Map` はキー昇順）に変換したうえで固定シード `xxHash64(seed = 0)` と精度 $p = 14$（$16,384$ レジスタ、標準誤差 約 0.81%）の HyperLogLog で推定値を返す（ユニークなレジスタトークンが `2,048` 個以下の間は Sparse 表現、超過時に Dense 表現へ決定論的に昇格する）。
   * **`approx_percentile(x, p)`（結果型 `Nullable(FLOAT64)`、空入力 `NULL`）：** `x` は `INT64`・`UINT64`・`DECIMAL`・`FLOAT64`（およびそれらを基底とする名目型）、`p` は `0.0` 以上 `1.0` 以下の定数リテラルとする。`NULL` を無視し、非 `NULL` の値に `NaN` または `±Inf` が含まれた場合はエラー（`INVALID_VALUE`）とする。動的ビン折りたたみによるマージ順序依存を排除するため、`x` を最近接偶数丸めで変換した IEEE 754 `FLOAT64`（`-0.0` は `+0.0`）の `0.0` をバケット `0`、非ゼロ値の `(符号 1bit, 指数 11bit, 仮数上位 6bit)` を順序保存の整数バケット ID（`[-131071, +131071]`、相対ビン幅 $2^{-6} = 1.5625\%$）へ静的に写像して件数を加算し、あわせて厳密な `min(x)` と `max(x)` を保持する。`p = 0.0` は厳密な `min(x)`、`p = 1.0` は厳密な `max(x)` を返し、中間の `p` は対象ランクが入るバケットの幾何中点を `[min(x), max(x)]` に収めた値を返す。
 

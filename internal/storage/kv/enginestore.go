@@ -241,9 +241,12 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 	s.task = s.executor.Register("kv store "+dir, background.Maintenance, s.step, s.stepFailed)
 	s.turn = pool.Turn(s.task.Wake)
 	s.stage = s.executor.Stage("kv flush "+dir, s.flushLoop, s.flushCaughtUp)
-	// The state that the Store opens on can hold steps, such as the
-	// rewrites of the files that a range deletion narrowed before a Close.
-	s.task.Wake()
+	// The state that the Store opens on can hold steps, or a time at which
+	// one starts, such as the rewrite of a file that a range deletion
+	// narrowed before a Close. Then the task plans them.
+	if p, err := e.Plan(); err != nil || p.Kind != engine.StepNone || !p.Rewrite.IsZero() {
+		s.task.Wake()
+	}
 	return s, nil
 }
 

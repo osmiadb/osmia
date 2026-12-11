@@ -17,10 +17,11 @@ import (
 )
 
 // Analyzer reports the code whose result changes from run to run, directly
-// or transitively across internal dependencies.
+// or transitively across internal dependencies, and the goroutines that the
+// product starts outside internal/background.
 var Analyzer = &analysis.Analyzer{
 	Name:      "detcheck",
-	Doc:       "report goroutines, select, map-order iteration, non-deterministic protobuf or encoding/json/v2 marshaling, GC callbacks, weak pointers, reflect pointer addresses, runtime.NumGoroutine, randomness, and non-deterministic interface bindings directly or transitively reachable",
+	Doc:       "report goroutines, select, map-order iteration, non-deterministic protobuf or encoding/json/v2 marshaling, GC callbacks, weak pointers, reflect pointer addresses, runtime.NumGoroutine, randomness, and non-deterministic interface bindings directly or transitively reachable from the State Machine and the Adjudicator, and the goroutines that the rest of the product starts outside internal/background",
 	Requires:  []*analysis.Analyzer{inspect.Analyzer},
 	FactTypes: []analysis.Fact{(*nonDetFact)(nil), (*pkgNonDetFact)(nil), (*detRequiredFact)(nil), (*paramDetReqFact)(nil)},
 	Run:       run,
@@ -71,6 +72,14 @@ func (f *paramDetReqFact) String() string {
 // moduleInternal is the prefix of internal packages checked for transitive
 // determinism.
 const moduleInternal = "github.com/osmiadb/osmia/internal/"
+
+// moduleCmd is the prefix of the commands of the module.
+const moduleCmd = "github.com/osmiadb/osmia/cmd/"
+
+// everyRuleRoots are the trees under internal/ in which detcheck reports
+// every rule: the State Machine with its storage, the formats, and the
+// Adjudicator.
+var everyRuleRoots = []string{"storage", "format", "adjudicator"}
 
 // directive begins the comment that allows an async coordination goroutine or
 // select outside the state machine and format packages.
@@ -149,6 +158,40 @@ func isTrackedPkg(pkgPath string) bool {
 	return true
 }
 
+// isProductPkg reports whether pkgPath is a package of the product, in
+// internal/ or cmd/, in which detcheck reports the goroutines. Test packages
+// and the test kits are not.
+func isProductPkg(pkgPath string) bool {
+	if strings.HasSuffix(pkgPath, ".test") || strings.HasSuffix(pkgPath, "_test") {
+		return false
+	}
+	if strings.HasPrefix(pkgPath, moduleCmd) {
+		return true
+	}
+	rel, ok := strings.CutPrefix(pkgPath, moduleInternal)
+	return ok && !strings.HasPrefix(rel, "testkit/")
+}
+
+// checksEveryRule reports whether pkgPath is in a tree of everyRuleRoots. In
+// a tracked package outside them, detcheck reports only the goroutines, and
+// the other findings of a function reach the reports only through the facts,
+// where a package of everyRuleRoots uses the function.
+func checksEveryRule(pkgPath string) bool {
+	rel, ok := strings.CutPrefix(pkgPath, moduleInternal)
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(everyRuleRoots, func(root string) bool {
+		return rel == root || strings.HasPrefix(rel, root+"/")
+	})
+}
+
+// outsideExecutor is the report of a goroutine that a package of the product
+// starts with start, outside the packages of every rule.
+func outsideExecutor(start string) string {
+	return start + " starts a goroutine outside internal/background, which owns the goroutines of the product; run background work as a task or a stage of background.Executor, and the parts of a request with background.ForkJoin"
+}
+
 // strictNoAllow reports whether pkgPath forbids //detcheck:allow even on
 // goroutines and select statements.
 func strictNoAllow(pkgPath string) bool {
@@ -173,9 +216,13 @@ func allowLeaderCryptoRand(pkgPath string) bool {
 }
 
 func run(pass *analysis.Pass) (any, error) {
-	if !isTrackedPkg(pass.Pkg.Path()) {
+	tracked := isTrackedPkg(pass.Pkg.Path())
+	if !tracked && !isProductPkg(pass.Pkg.Path()) {
 		return nil, nil
 	}
+	// every says whether the package reports every rule. Another package of
+	// the product reports only its goroutines.
+	every := tracked && checksEveryRule(pass.Pkg.Path())
 
 	allowed, err := allowances(pass)
 	if err != nil {
@@ -248,19 +295,24 @@ func run(pass *analysis.Pass) (any, error) {
 	var curFunc *types.Func
 	var inInit bool
 
-	checkAndRecord := func(pos token.Pos, msg string, allowEligible bool) {
+	// checkAndRecord records a finding that no allowance silences for the
+	// facts, and reports it where the package reports every rule. It returns
+	// false when an allowance silences the finding.
+	checkAndRecord := func(pos token.Pos, msg string, allowEligible bool) bool {
 		p := position(pass, pos)
 		if allowEligible && !forbidAllow {
 			if a := allowed[place{p.Filename, p.Line}]; a != nil && !a.alone {
 				a.used = true
-				return
+				return false
 			}
 			if a := allowed[place{p.Filename, p.Line - 1}]; a != nil && a.alone {
 				a.used = true
-				return
+				return false
 			}
 		}
-		pass.Reportf(pos, "%s", msg)
+		if every {
+			pass.Reportf(pos, "%s", msg)
+		}
 		if curFunc != nil {
 			if _, exists := directByFunc[curFunc]; !exists {
 				directByFunc[curFunc] = finding{pos: pos, msg: msg}
@@ -269,6 +321,14 @@ func run(pass *analysis.Pass) (any, error) {
 			if directInit.msg == "" {
 				directInit = finding{pos: pos, msg: msg}
 			}
+		}
+		return true
+	}
+	// startsGoroutine checks the start of a goroutine with start, which every
+	// package of the product reports.
+	startsGoroutine := func(pos token.Pos, msg, start string) {
+		if checkAndRecord(pos, msg, true) && !every {
+			pass.Reportf(pos, "%s", outsideExecutor(start))
 		}
 	}
 
@@ -296,7 +356,7 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 		switch n := n.(type) {
 		case *ast.GoStmt:
-			checkAndRecord(n.Pos(), "the state machine starts no goroutine, because the order in which goroutines run changes from run to run", true)
+			startsGoroutine(n.Pos(), "the state machine starts no goroutine, because the order in which goroutines run changes from run to run", "a go statement")
 		case *ast.SelectStmt:
 			checkAndRecord(n.Pos(), "the state machine has no select, because select picks among the ready cases at random", true)
 		case *ast.RangeStmt:
@@ -317,9 +377,9 @@ func run(pass *analysis.Pass) (any, error) {
 			}
 			switch {
 			case isMethod(pass, id, "sync", "WaitGroup", []string{"Go"}):
-				checkAndRecord(n.Pos(), "the state machine starts no goroutine with sync.WaitGroup.Go, because the order in which goroutines run changes from run to run", true)
+				startsGoroutine(n.Pos(), "the state machine starts no goroutine with sync.WaitGroup.Go, because the order in which goroutines run changes from run to run", "sync.WaitGroup.Go")
 			case isMethod(pass, id, "golang.org/x/sync/errgroup", "Group", []string{"Go", "TryGo"}):
-				checkAndRecord(n.Pos(), "the state machine starts no goroutine with errgroup.Group."+id.Name+", because the order in which goroutines run changes from run to run", true)
+				startsGoroutine(n.Pos(), "the state machine starts no goroutine with errgroup.Group."+id.Name+", because the order in which goroutines run changes from run to run", "errgroup.Group."+id.Name)
 			case isFunc(pass, id, "reflect", []string{"Select"}):
 				checkAndRecord(n.Pos(), "the state machine has no reflect.Select, because select picks among the ready cases at random", true)
 			case isFunc(pass, id, "maps", mapCallbacks):
@@ -394,6 +454,12 @@ func run(pass *analysis.Pass) (any, error) {
 		return true
 	})
 
+	// A package that is not tracked has no facts.
+	if !tracked {
+		reportUnused(pass, allowed, forbidAllow, leaderRand)
+		return nil, nil
+	}
+
 	// Check imported packages for non-deterministic package initialization.
 	var pkgInitCause string
 	if directInit.msg != "" {
@@ -408,7 +474,9 @@ func run(pass *analysis.Pass) (any, error) {
 			if pkgName, ok := pass.TypesInfo.Implicits[imp].(*types.PkgName); ok {
 				var pf pkgNonDetFact
 				if pass.ImportPackageFact(pkgName.Imported(), &pf) {
-					pass.Reportf(imp.Pos(), "imports %s whose package initialization %s", pkgName.Imported().Path(), pf.Cause)
+					if every {
+						pass.Reportf(imp.Pos(), "imports %s whose package initialization %s", pkgName.Imported().Path(), pf.Cause)
+					}
 					if pkgInitCause == "" {
 						pkgInitCause = fmt.Sprintf("imports %s -> %s", pkgName.Imported().Path(), pf.Cause)
 					}
@@ -417,7 +485,9 @@ func run(pass *analysis.Pass) (any, error) {
 				if pkgName, ok := pass.TypesInfo.Defs[imp.Name].(*types.PkgName); ok {
 					var pf pkgNonDetFact
 					if pass.ImportPackageFact(pkgName.Imported(), &pf) {
-						pass.Reportf(imp.Pos(), "imports %s whose package initialization %s", pkgName.Imported().Path(), pf.Cause)
+						if every {
+							pass.Reportf(imp.Pos(), "imports %s whose package initialization %s", pkgName.Imported().Path(), pf.Cause)
+						}
 						if pkgInitCause == "" {
 							pkgInitCause = fmt.Sprintf("imports %s -> %s", pkgName.Imported().Path(), pf.Cause)
 						}
@@ -478,7 +548,9 @@ func run(pass *analysis.Pass) (any, error) {
 			}
 			var fact nonDetFact
 			if pass.ImportObjectFact(r.target, &fact) {
-				pass.Reportf(r.pos, "uses %s which %s", r.target.FullName(), fact.Cause)
+				if every {
+					pass.Reportf(r.pos, "uses %s which %s", r.target.FullName(), fact.Cause)
+				}
 				if _, exists := causes[fn]; !exists {
 					causes[fn] = fmt.Sprintf("uses %s -> %s", r.target.Name(), fact.Cause)
 				}
@@ -491,7 +563,9 @@ func run(pass *analysis.Pass) (any, error) {
 		}
 		var fact nonDetFact
 		if pass.ImportObjectFact(r.target, &fact) {
-			pass.Reportf(r.pos, "uses %s which %s", r.target.FullName(), fact.Cause)
+			if every {
+				pass.Reportf(r.pos, "uses %s which %s", r.target.FullName(), fact.Cause)
+			}
 			if pkgInitCause == "" {
 				pkgInitCause = fmt.Sprintf("uses %s -> %s", r.target.Name(), fact.Cause)
 			}
@@ -576,7 +650,7 @@ func run(pass *analysis.Pass) (any, error) {
 
 	// Check concrete-to-interface wiring sites across assignments, specs,
 	// conversions, call arguments, returns, composite literals, and sends.
-	checkWiringSites(pass, insp, causes, &pkgInitCause, localDetRequired, localParamReq)
+	checkWiringSites(pass, insp, every, causes, &pkgInitCause, localDetRequired, localParamReq)
 	propagateCauses()
 
 	for im, caller := range localDetRequired {
@@ -594,6 +668,12 @@ func run(pass *analysis.Pass) (any, error) {
 		pass.ExportPackageFact(&pkgNonDetFact{Cause: pkgInitCause})
 	}
 
+	reportUnused(pass, allowed, forbidAllow, leaderRand)
+	return nil, nil
+}
+
+// reportUnused reports each allowance that no finding used.
+func reportUnused(pass *analysis.Pass, allowed map[place]*allowance, forbidAllow, leaderRand bool) {
 	for _, a := range allowed {
 		if !a.used {
 			if forbidAllow {
@@ -605,7 +685,6 @@ func run(pass *analysis.Pass) (any, error) {
 			}
 		}
 	}
-	return nil, nil
 }
 
 // isTrackedIfaceMethod reports whether fn is an interface method belonging to
@@ -622,11 +701,13 @@ func isTrackedIfaceMethod(fn *types.Func) bool {
 }
 
 // checkWiringSites inspects all non-test expressions that bind a concrete
-// value to an interface type, reporting when a required deterministic
-// interface method is satisfied by a concrete method carrying nonDetFact.
+// value to an interface type, finding where a required deterministic
+// interface method is satisfied by a concrete method carrying nonDetFact. It
+// reports what it finds when report is true.
 func checkWiringSites(
 	pass *analysis.Pass,
 	insp *inspector.Inspector,
+	report bool,
 	causes map[*types.Func]string,
 	pkgInitCause *string,
 	localDetRequired map[*types.Func]string,
@@ -667,7 +748,9 @@ func checkWiringSites(
 	var inInit bool
 
 	recordViolation := func(pos token.Pos, msg string) {
-		pass.Reportf(pos, "%s", msg)
+		if report {
+			pass.Reportf(pos, "%s", msg)
+		}
 		if len(funcStack) > 0 {
 			cur := funcStack[len(funcStack)-1]
 			if cur != nil {

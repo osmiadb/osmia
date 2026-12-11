@@ -93,6 +93,7 @@ func (w *Watch) begin(op, path string) uint64 {
 	}
 	w.mu.Unlock()
 	if start {
+		//detcheck:allow the watchdog of the disk, which must stop the process when all else is stuck
 		go w.watchdog()
 	}
 	return id

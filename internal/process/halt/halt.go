@@ -106,6 +106,7 @@ func (h *Halter) Stop(ctx context.Context, err error) error {
 // ends.
 func (h *Halter) writeLine(ctx context.Context, r events.Record) bool {
 	written := make(chan bool, 1)
+	//detcheck:allow the last line of the process, which must be written when all else is stuck
 	go func() { written <- h.logger.LogLast(ctx, r) }()
 	limit, cancel := context.WithTimeout(context.Background(), lineLimit())
 	defer cancel()

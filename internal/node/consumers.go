@@ -846,17 +846,12 @@ func (n *Node) Settle(ctx context.Context, actions []SettleAction) []error {
 		}
 		byShard[sh] = append(byShard[sh], i)
 	}
-	var wg sync.WaitGroup
-	for _, sh := range order {
-		wg.Add(1)
-		go func(sh *shardUnit, idx []int) {
-			defer wg.Done()
-			for _, i := range idx {
-				out[i] = n.settleOne(ctx, sh, actions[i])
-			}
-		}(sh, byShard[sh])
-	}
-	wg.Wait()
+	background.ForkJoin(len(order), func(j int) {
+		sh := order[j]
+		for _, i := range byShard[sh] {
+			out[i] = n.settleOne(ctx, sh, actions[i])
+		}
+	})
 	return out
 }
 

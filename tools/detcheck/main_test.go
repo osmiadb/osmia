@@ -19,3 +19,13 @@ func TestAnalyzerReportsWhatChangesFromRunToRun(t *testing.T) {
 		"github.com/osmiadb/osmia/internal/storage/wirepkg",
 	)
 }
+
+func TestAnalyzerReportsTheGoroutinesOfTheProductOutsideTheExecutor(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), Analyzer,
+		"github.com/osmiadb/osmia/internal/node",
+		"github.com/osmiadb/osmia/internal/storage/usesnode",
+		"github.com/osmiadb/osmia/internal/environment/vfs",
+		"github.com/osmiadb/osmia/cmd/osmia",
+		"github.com/osmiadb/osmia/internal/testkit/helper",
+	)
+}

@@ -97,6 +97,7 @@ func untilStopSignal() (context.Context, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, stopSignals...)
+	//detcheck:allow the watch of the stop signals of the process, which ends with its context
 	go func() {
 		select {
 		case <-signals:

@@ -178,10 +178,10 @@ jobs:
           go run ./tools/doccheck -sql
         env:
           CGO_ENABLED: "0"
-      - name: Check that the state machine and adjudicator are deterministic
-        run: go run ./tools/detcheck ./internal/storage/... ./internal/format/... ./internal/adjudicator/...
-      - name: Check that the state machine and adjudicator of the test-only build are deterministic
-        run: go run ./tools/detcheck ./internal/storage/... ./internal/format/... ./internal/adjudicator/...
+      - name: Check that the state machine and adjudicator are deterministic, and that the product starts goroutines only in internal/background
+        run: go run ./tools/detcheck ./internal/... ./cmd/...
+      - name: Check the same in the test-only build
+        run: go run ./tools/detcheck ./internal/... ./cmd/...
         env:
           GOFLAGS: -tags=osmiatest
       - name: Run static analyzer and tool tests

@@ -372,6 +372,22 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT tenant_id 'tenant_42'",
 		"PURGE TENANT tenant_id 'tenant_42' FORCE",
+		"CREATE TABLE e_lnk (id INT64, PRIMARY KEY (id), LINK p (id) TO t ENFORCED)",
+		"CREATE APPEND ONLY TABLE ao_lnk (ts TIMESTAMP, id INT64, TIME INDEX (ts), LINK p (id) TO t ENFORCED)",
+		"ALTER TABLE t ADD LINK p (id) TO t ENFORCED",
+		"ACK ON w 'r'",
+		"NAK ON w 'r'",
+		"TERM ON w 'r'",
+		"CANCEL ON s 'r'",
+		"SELECT * FROM completed_events(w)",
+		"CREATE TABLE tr_t (tn STRING, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+		"CREATE TABLE tr_sh (id INT64, PRIMARY KEY (id)) SHARED",
+		"CROSS TENANT SELECT * FROM t",
+		"EXPLAIN CROSS TENANT SELECT * FROM t",
+		"CREATE CONSUMER c2 ON s START AT EARLIEST",
+		"REDRIVE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
+		"DELETE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
+		"CREATE TOKEN ISSUER company_auth (issuer = 'https://auth.example.com', roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)

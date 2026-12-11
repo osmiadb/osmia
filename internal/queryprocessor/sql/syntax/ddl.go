@@ -16,6 +16,14 @@ func (p *parser) createTable() *CreateTable {
 	}
 	c.Name = p.objectName("the name of a table")
 	p.tableElements(c)
+	switch {
+	case !c.AppendOnly && isWord(p.peek(), "SHARED"):
+		c.Shares = append(c.Shares, p.expectKeyword("SHARED"))
+		c.TrailingScope = true
+	case isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
+		c.TenantKeys = append(c.TenantKeys, p.tenantKey())
+		c.TrailingScope = true
+	}
 	if t := p.peek(); isWord(t, "TTL") {
 		c.TTLAt = t.pos
 		p.acceptKeyword("TTL")
@@ -175,14 +183,15 @@ func (p *parser) startsLink() bool {
 	return isWord(next(), "TO")
 }
 
-// linkDef parses LINK <name> (<column>, ...) TO <table>.
+// linkDef parses LINK <name> (<column>, ...) TO <table> [ENFORCED].
 func (p *parser) linkDef() *LinkDef {
 	at := p.expectKeyword("LINK")
 	name := p.ident("the name of a link")
 	cols := p.identList("the name of a column")
 	p.expectKeyword("TO")
 	target := p.objectName("the name of a table")
-	return &LinkDef{At: at, Name: name, Columns: cols, Target: target}
+	enforced := p.acceptKeyword("ENFORCED")
+	return &LinkDef{At: at, Name: name, Columns: cols, Target: target, Enforced: enforced}
 }
 
 // tenantKey parses TENANT KEY (<column>) and returns the column.

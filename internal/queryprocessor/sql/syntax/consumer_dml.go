@@ -2,14 +2,16 @@ package syntax
 
 import "github.com/osmiadb/osmia/internal/gen/defs/statements"
 
-// Settle is ACK <receipt>, NAK <receipt> [DELAY <delay>] [REASON <reason>],
-// or TERM <receipt> [REASON <reason>]: the settlement of a delivery by its
-// receipt.
+// Settle is ACK [ON <target>] <receipt>, NAK [ON <target>] <receipt>
+// [DELAY <delay>] [REASON <reason>], or TERM [ON <target>] <receipt>
+// [REASON <reason>]: the settlement of a delivery by its receipt.
 type Settle struct {
 	At int
 	// Action is statements.Ack, statements.Nak, or statements.Term.
-	Action  statements.Kind
-	Receipt Expr
+	Action statements.Kind
+	// Consumer is nil when the statement omits ON <target>.
+	Consumer *ObjectName
+	Receipt  Expr
 	// Delay is nil when the statement has no DELAY, which only a NAK has.
 	// Reason is nil when the statement has no REASON, which an ACK does not
 	// have.
@@ -23,11 +25,15 @@ func (n *Settle) Pos() int { return n.At }
 // Kind returns the action of the statement.
 func (n *Settle) Kind() statements.Kind { return n.Action }
 
-// settle parses ACK <expression>, NAK <expression> [DELAY <expression>]
-// [REASON <expression>], or TERM <expression> [REASON <expression>], whose
-// kind is action.
+// settle parses ACK [ON <target>] <expression>, NAK [ON <target>]
+// <expression> [DELAY <expression>] [REASON <expression>], or TERM [ON
+// <target>] <expression> [REASON <expression>], whose kind is action.
 func (p *parser) settle(action statements.Kind) *Settle {
-	s := &Settle{At: p.advance().pos, Action: action, Receipt: p.expr()}
+	s := &Settle{At: p.advance().pos, Action: action}
+	if p.acceptKeyword("ON") {
+		s.Consumer = p.objectName("the name of a consumer")
+	}
+	s.Receipt = p.expr()
 	if action == statements.Nak && p.acceptKeyword("DELAY") {
 		s.Delay = p.expr()
 	}
@@ -37,15 +43,21 @@ func (p *parser) settle(action statements.Kind) *Settle {
 	return s
 }
 
-// RedriveConsumer is REDRIVE CONSUMER <consumer> [WHERE <condition>] [LIMIT
-// <n>]: the move of the events of the DLQ of the Consumer back to its queue.
+// RedriveConsumer is REDRIVE FROM dead_letters(<target>) [AS <alias>] [WHERE
+// <condition>] [LIMIT <n>] [RETURNING <item>, ...] (or the legacy REDRIVE
+// CONSUMER <consumer> [WHERE <condition>] [LIMIT <n>]): the move of the events
+// of a DLQ back to waiting delivery.
 type RedriveConsumer struct {
 	At       int
 	Consumer *ObjectName
+	// DeadLetters is non-nil for REDRIVE FROM dead_letters(<target>).
+	DeadLetters Expr
+	Alias       *Ident
 	// Where is nil when the statement has no WHERE, and Limit when it has no
 	// LIMIT.
-	Where Expr
-	Limit Expr
+	Where     Expr
+	Limit     Expr
+	Returning []*SelectItem
 }
 
 // Pos returns the offset of REDRIVE.
@@ -54,10 +66,32 @@ func (n *RedriveConsumer) Pos() int { return n.At }
 // Kind returns statements.RedriveConsumer.
 func (*RedriveConsumer) Kind() statements.Kind { return statements.RedriveConsumer }
 
-// redriveConsumer parses REDRIVE CONSUMER <consumer> [WHERE <expression>]
-// [LIMIT <expression>].
+// redriveConsumer parses REDRIVE FROM dead_letters(<target>) [AS <alias>]
+// [WHERE <expression>] [LIMIT <expression>] [RETURNING <item>, ...] or the
+// legacy REDRIVE CONSUMER <consumer> [WHERE <expression>] [LIMIT <expression>].
 func (p *parser) redriveConsumer() *RedriveConsumer {
 	r := &RedriveConsumer{At: p.advance().pos}
+	if p.acceptKeyword("FROM") {
+		if !isWord(p.peek(), "DEAD_LETTERS") || p.peekAt(1).kind != tLParen {
+			p.unexpected("dead_letters(...)")
+		}
+		p.markFold(p.peek().pos)
+		p.advance()
+		p.advance()
+		p.enter()
+		r.DeadLetters = p.expr()
+		p.leave()
+		p.expect(tRParen)
+		r.Alias = p.alias()
+		if p.acceptKeyword("WHERE") {
+			r.Where = p.topCondition()
+		}
+		if p.acceptKeyword("LIMIT") {
+			r.Limit = p.expr()
+		}
+		r.Returning = p.returning()
+		return r
+	}
 	p.advance()
 	r.Consumer = p.objectName("the name of a consumer")
 	if p.acceptKeyword("WHERE") {

@@ -9,6 +9,16 @@ import "strings"
 // everything that the query holds. The parser reads the items of a SELECT
 // before its FROM, so it counts the items of FROM at the end of the query:
 // it adds their number to the deepest level of what the query holds.
+// crossTenantQuery parses CROSS TENANT <query>.
+func (p *parser) crossTenantQuery() *Query {
+	at := p.expectKeyword("CROSS")
+	p.expectKeyword("TENANT")
+	q := p.query()
+	q.At = at
+	q.CrossTenant = true
+	return q
+}
+
 func (p *parser) query() *Query {
 	p.queries++
 	around := p.high

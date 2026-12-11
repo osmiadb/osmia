@@ -15,10 +15,12 @@
   * `osmia migrate status`：[`osmia migrate status`](migrations.ja.md#osmia-migrate-status)
   * `osmia schema inspect`：[`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect)
   * `osmia export`、`osmia import`：[`osmia export` と `osmia import`](#osmia-export-と-osmia-import)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia clone --from <アドレス>`：[`osmia clone`](#osmia-clone)（バックアップと復元を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia jobs`、`osmia jobs wait`：[ジョブ](jobs.ja.md)
   * `osmia dlq redrive`：[再投入](consumers.ja.md#再投入)
   * `osmia dlq delete`：[削除](consumers.ja.md#削除)
   * `osmia cluster add`、`osmia cluster remove`、`osmia cluster transfer-leader`、`osmia cluster pin-tenant`、`osmia cluster unpin-tenant`、`osmia cluster add-learner`、`osmia cluster remove-learner`：[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)
+  * `osmia auth sync`：[`osmia auth check` と `osmia auth sync`](#osmia-auth-check-と-osmia-auth-sync)（外部の JWT を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia finalize`：[アップグレード](operations.ja.md#アップグレード)
   * `osmia ready`：[`osmia ready`](#osmia-ready)（認証と権限を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
 
@@ -29,9 +31,10 @@
 * 各コマンドの仕様は、次の節にある。
   * `osmia status`、`osmia upgrade-check`：[アップグレード](operations.ja.md#アップグレード)
   * `osmia restore`：[バックアップと復元](operations.ja.md#バックアップと復元)
+  * `osmia clone`：[`osmia clone`](#osmia-clone)（`--from` にサーバーアドレスまたは停止中データディレクトリを取り、`--data-dir` に静止状態の新しいデータディレクトリを作る。バックアップと復元を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia create-admin-token`：[最初の管理者](security.ja.md#最初の管理者)
 
-* バックアップとインスタンス全体の任意時点への完全な復元（可視化済みの Stream のイベント、Consumer の配信状態、トークンを含む）は、物理的なチェックポイントと WAL を使う `osmia restore` に一本化する。稼働中のサーバーから定義・マイグレーションの記録・テーブルの行を空の DB へ写す用途、および `osmia restore` で別ディレクトリに一時復元したインスタンスから特定のテナントだけを書き出して稼働中の DB へ上書き復元する用途には [`osmia export` と `osmia import`](#osmia-export-と-osmia-import) を使い、アドホックなクエリ結果の抽出には [`osmia sql --format json`](#osmia-sql) を使う。`osmia schema inspect` が出力するのは定義だけであり、行とイベントは出力しない。
+* バックアップからの任意時点への完全な復元は `osmia restore` で行い、`--backup-url` を経由せずに稼働中サーバーまたは停止中データディレクトリから静止状態（`background_paused = TRUE`）の独立インスタンスを丸ごと複製する用途には [`osmia clone`](#osmia-clone) を使う。稼働中のサーバーから定義・マイグレーションの記録・テーブルの行を空の DB へ論理的に写す用途、および一時復元・複製したインスタンスから特定のテナントだけを書き出して稼働中の DB へ上書き復元する用途には [`osmia export` と `osmia import`](#osmia-export-と-osmia-import) を使い、アドホックなクエリ結果の抽出には [`osmia sql --format json`](#osmia-sql) を使う。`osmia schema inspect` が出力するのは定義だけであり、行とイベントは出力しない。
 
 ### ファイルだけを使うコマンド
 
@@ -44,6 +47,7 @@
   * `osmia migrate validate`：[`osmia migrate validate`](migrations.ja.md#osmia-migrate-validate)
   * `osmia fmt`：[`osmia fmt`](#osmia-fmt)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia lint`：[`osmia lint`](#osmia-lint)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
+  * `osmia auth check`：[`osmia auth check` と `osmia auth sync`](#osmia-auth-check-と-osmia-auth-sync)（マイグレーションを作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
   * `osmia query check`：[`osmia query check`](#osmia-query-check)（静的クエリ検証を作る Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）
 
 * これらのコマンドは、リモート操作コマンド共通のオプションも、ローカル操作コマンド共通のオプションも、使わない。
@@ -86,16 +90,18 @@ osmia sql -c "SELECT * FROM system.tables" --format json
 osmia sql -f schema.sql
 ```
 
-* **対話モード：** 引数なしで端末に接続しているときに起動する。`BEGIN [FOR TENANT <型名> '<ID>']`（`<型名>` は `<名前空間>.<型名>`、または `public` を補う `<型名>`。[対話型トランザクションでの指定](tenants.ja.md#対話型トランザクションでの指定)）、`COMMIT`、`ROLLBACK` で対話型トランザクションを操作できる。途中で終了または切断した場合は、未コミットのトランザクションをロールバックする。
-  * **編集と補完：** 複数行の編集、構文ハイライト、および入力補完（SQL の予約語、組み込み関数、`system` 名前空間のビュー、および接続先から取得できた名目型・テーブル・Stream・列（テーブルと Stream）・リンク・Consumer・Schedule の名前）を行う。接続先のオブジェクト名・列名・リンク名の取得には公開している読み取り専用の `Query` だけを使い、対話中のトランザクションとは独立に実行する。システムビューを読む権限がない場合や一時的な失敗が起きた場合はエラーにせず、静的な候補だけで補完を続ける。
+* **対話モード：** 引数なしで端末に接続しているときに起動する。`BEGIN [CATALOG | FOR TENANT <型名> '<ID>']`（`<型名>` は `<名前空間>.<型名>`、または `public` を補う `<型名>`。[対話型トランザクションでの指定](tenants.ja.md#対話型トランザクションでの指定)）、`COMMIT`、`ROLLBACK` でトランザクションを操作できる。途中で終了または切断した場合は、未コミットのトランザクションをロールバックする。
+  * **編集と補完：** 複数行の編集、構文ハイライト、および入力補完（SQL の予約語、組み込み関数、`system` 名前空間のビュー、および接続先から取得できた名目型・テーブル・Stream・Queue・列（テーブル・Stream・Queue）・リンク・Consumer・Schedule の名前）を行う。接続先のオブジェクト名・列名・リンク名の取得には公開している読み取り専用の `Query` だけを使い、対話中のトランザクションとは独立に実行する。システムビューを読む権限がない場合や一時的な失敗が起きた場合はエラーにせず、静的な候補だけで補完を続ける。
   * **中断（`SIGINT`）：** 入力中に `SIGINT` を受けた場合は現在の入力を取り消してプロンプトへ戻る。文の実行中に `SIGINT` を受けた場合は、その実行を中断してプロンプトへ戻る（セッションは終了しない）。対話型トランザクションの中で実行を中断した場合は、そのトランザクションをロールバックし、ロールバックした旨を標準エラー出力へ書く。
   * **履歴：** 対話モードの入力履歴はセッション内で検索・再利用でき、既定では `$XDG_STATE_HOME/osmia/sql_history`（`$XDG_STATE_HOME` が未設定または空の場合はホームディレクトリ配下の `.local/state/osmia/sql_history`）へ所有者のみ読み書き可能（権限 `0600`）なファイルとして保存する。履歴ファイルへ書き込めない環境（読み取り専用のファイルシステムやホームディレクトリ未設定など）では、起動を止めずにセッション内だけで履歴を保持する。`--no-history` を指定した場合は、履歴ファイルの読み込みも書き込みも行わない（非対話モードで `--no-history` を指定した場合は終了コード `3` のエラーとする）。
   * **プロンプトと色の抑止：** プロンプトには、対話型トランザクションの開閉状態と指定中のテナント（型と ID）を表示する。環境変数 `NO_COLOR` が空でない値で設定されている場合は、ANSI カラーを出力しない。
 * **非対話モード：** `-c "<SQL>"`、`-f <ファイル>`、または標準入力から SQL を読み込んで実行する。文の途中で失敗した場合は即座に非ゼロで終了する。非対話モードでは、プロンプト、ANSI カラー、構文ハイライト、補完用のクエリ、および履歴ファイルの読み書きを行わない。
 * **運用制御の文：** `Control` で送る（[文の送り方](sql.ja.md#文の送り方)）。トランザクションの中（`BEGIN` の後）には、書けない。
-* **DDL のトランザクション：** テナント ID を指定しないトランザクション（`FOR TENANT` も `--tenant` もない `BEGIN`）の最初の文が DDL または認証・権限の文の場合は、`COMMIT` までの文をサーバーへ送らずに持ち、`COMMIT` で 1 回の `ExecuteTx` にまとめて原子的に確定する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。各文の結果は、`COMMIT` のときに書く。`ROLLBACK` では、何も送らない。
-  * このトランザクションに DDL と認証・権限の文以外の文（クエリ、データ DML、運用制御の文）を書いた場合は、`COMMIT` を待たずにその文でエラーとし、トランザクションをロールバックする。
-  * 最初の文が DDL と認証・権限の文以外のトランザクションと、テナント ID を指定したトランザクションは、対話型トランザクション（`Transaction`）で送る。その中の DDL と認証・権限の文は、サーバーのエラー（`INVALID_REQUEST`）になる。
+* **データトランザクション・カタログトランザクション・`--tenant` の明示的な分離：**
+  * `--tenant` を指定していないセッションでは、`BEGIN` で単一 Global Shard の対話型 `Transaction`（`GLOBAL` テーブル・`SHARED` テーブル・グローバル Stream・グローバル Queue の読み書き）を、`BEGIN FOR TENANT <型名> '<ID>'` で指定テナントの担当 Tenant Shard の対話型 `Transaction` を、最初の文を覗き見せずに即座に開始する。その中に DDL や認証・権限の文、`CROSS TENANT` クエリを書いた場合は `INVALID_REQUEST` となる。
+  * `--tenant <型名>:<ID>` を指定したセッションはその単一テナント専用に固定され、`BEGIN` はそのテナントの `Transaction` を開始する。誤操作を防ぐため、`--tenant` 指定セッションでは `CROSS TENANT` クエリ、`BEGIN CATALOG`、および別テナントを指す `BEGIN FOR TENANT` を送信前にエラーとして拒否する。
+  * 複数の DDL や認証・権限の文を 1 回で原子的に確定したいときは、`BEGIN CATALOG;` を明示する（`--tenant` との併用はエラー）。`osmia sql` は `COMMIT` までの文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として送って各文の結果を出力する（`ROLLBACK` では何も送らずに破棄し、DDL・認証・権限・全テナント横断 `IN BACKGROUND` DML 以外の文を書いた場合はその場でエラーとしてロールバックする）。
+  * `BEGIN` の外で単発の文を実行するときは、文の区分に応じて `Query`（通常の `SELECT` / `EXPLAIN`、および `--tenant` なしでの `CROSS TENANT` クエリ）、`Control`（運用制御）、`ExecuteCatalogTx`（DDL・認証と権限・横断 `IN BACKGROUND` DML）、または `ExecuteTx`（`--tenant` なしでは Global Shard、`--tenant` 指定では担当 Tenant Shard）で送る。
 * **ページング：** 既定（`--page-size` 省略）では、`Query` ストリーム（1 つのスナップショット、gRPC フロー制御）を使う。`--page-size <n>`（1 以上の整数。1 未満は終了コード `3` のエラー）を指定した場合は、`SELECT`（および `SELECT` に対する `EXPLAIN`）に[ページング](api.ja.md#ページング)を使う（対話型トランザクションの `BEGIN` の中では `SqlStep` に `page_size` を付けて同じスナップショット上をたどる）。対話モードのトランザクション外ではスクロールに応じて 1 ページずつ `Query` RPC を完結させてスナップショットを解放し、非対話モードでは `next_page_token` が空になるまでページごとに最新のスナップショットを取り直しながら連続出力する（5 分を超える大量データの抽出に使う）。`--page-token` を指定しない場合、[ページングの条件](api.ja.md#ページング)のうち最上位の句と `FROM` が読む対象の条件を、`ORDER BY` があることを除いて満たさない `SELECT` と、それに付けた `EXPLAIN` は、エラーにせず、ページングなしで実行する。そのほかの `SELECT` は、`ORDER BY` がない場合も含めて、ページングを使う。`--page-token <token>` をあわせて指定すると、1 つの文の実行をそのトークンの位置から開始する（`--page-size` なしで `--page-token` を指定した場合や、複数の文を含む入力に `--page-token` を指定した場合は終了コード `3` のエラーとする）。
 * **出力形式：** `--format table` は人向けの表形式、`--format json` は 1 行 1 レコードの JSON Lines 形式で標準出力へ書き出す。エラーや進捗表示は標準エラー出力へ書く。
 * `--format json` の値は、`json_object` が値を JSON にする対応（[JSON](expressions.ja.md#json)）で書く。`STRING` 以外のキーを持つ `Map` は、キーの JSON の値を文字列にしたものをキーとするオブジェクトにする（`INT64` の `1` は `"1"`、`BYTES` は Base64）。
@@ -121,13 +127,13 @@ osmia ui --listen 127.0.0.1:0 --format json
   * `--listen` のホストは IP アドレスで書く。`localhost` のような名前は、終了コード `3` のエラーとする。ポートに `0` を指定した場合は、OS が空いているポートを選ぶ。
   * インスタンス全体を閲覧するコマンドであるため、`--tenant`（`OSMIA_TENANT`）を指定した場合は終了コード `3` のエラーとする。フラグでない引数も終了コード `3` のエラーとする。
 * **起動出力と終了：** 待ち受けを始めたら、`--format json` では `address`（`<host>:<port>`）と `url`（`http://<host>:<port>`）を持つ 1 つの JSON オブジェクトを 1 行で標準出力へ書く。`--format table` の表示文面は約束しない。起動後にサーバーが一時的に応答しなくなった場合（再起動やリーダー交代など）はプロセスを止めず、画面上にエラーを表示して回復後に再開する。`SIGTERM` または `SIGINT` を受けたら、待ち受けと接続を閉じて終了コード `0` で終了する。
-* **HTTP の安全性と秘密の保護：** ブラウザからは `GET` と `HEAD` だけを受け付け、それ以外のメソッドはステータスコード `405` で断る。`Host` ヘッダが待ち受けアドレスと一致しないリクエストおよびクロスサイトの取得（`Sec-Fetch-Site: cross-site`）はステータスコード `403` で断る。`--token` の値は `osmia ui` プロセス内だけで保持し、ブラウザへ送らない。テーブルの行、Stream のイベント、DLQ の中身などのデータの値は取得・表示しない。
+* **HTTP の安全性と秘密の保護：** ブラウザからは `GET` と `HEAD` だけを受け付け、それ以外のメソッドはステータスコード `405` で断る。`Host` ヘッダが待ち受けアドレスと一致しないリクエストおよびクロスサイトの取得（`Sec-Fetch-Site: cross-site`）はステータスコード `403` で断る。`--token` の値は `osmia ui` プロセス内だけで保持し、ブラウザへ送らない。テーブルの行、Stream・Queue のイベント、DLQ の中身などのデータの値は取得・表示しない。
 * **表示する内容：** 次の 5 つの領域を、操作ボタンを持たない読み取り専用の画面として表示する。画面の見た目、HTML / CSS / JavaScript、およびブラウザ向けの HTTP パスの形は約束しない（[互換性](operations.ja.md#互換性)）。
-  * **ホーム：** 要注意の状態（応答しないノード、リーダー不在シャード、ディスク空きの不足と見込み、バックアップ遅延、JWKS 取得失敗、接続ワーカーが `0` で未処理イベントがある Consumer、DLQ のイベント）の要約、および選択した期間（直近 1 時間・24 時間・14 日）の資源・稼働量の推移（[`system.node_metrics`](system-views.ja.md#systemnode_metrics)）と上位の文の統計。
+  * **ホーム：** 要注意の状態（応答しないノード、リーダー不在シャード、ディスク空きの不足と見込み、バックアップ遅延、JWKS 取得失敗、接続ワーカーが `0` で未処理イベントがある Consumer または Queue、DLQ のイベント）の要約、および選択した期間（直近 1 時間・24 時間・14 日）の資源・稼働量の推移（[`system.node_metrics`](system-views.ja.md#systemnode_metrics)）と上位の文の統計。
   * **クラスタ・サーバー：** バージョンとアップグレード（`finalized`）の状態、バックアップの遅延、外部 JWT 発行元の鍵取得状態（[`system.server`](system-views.ja.md#systemserver)、[`system.token_issuers`](system-views.ja.md#systemtoken_issuers)）、ノードごとの死活・資源・ディスク空き（[`system.cluster`](system-views.ja.md#systemcluster)）、シャードごとのリーダー・レプリカ・分割・ピン留めの状態（[`system.shards`](system-views.ja.md#systemshards)）。
   * **クエリ：** 実行中のクエリとトランザクション（[`system.queries`](system-views.ja.md#systemqueries-と-kill-query)）、および期間内の文の統計（[`system.statement_stats`](system-views.ja.md#systemstatement_stats)）。
-  * **イベント・定期実行：** Schedule の状態・前回と次回の予定時刻・スキップ数・送り先 Stream とそれを購読する Consumer（[`system.schedules`](system-views.ja.md#systemschedules)）、Consumer の接続ワーカー数・未処理数・最古の待ち時間・順序キー待ち・DLQ 件数と大きさ（[`system.consumers`](system-views.ja.md#systemconsumers)）、Stream の使用率・時刻指定の予約イベント・パーティション横断の非同期 Outbox の滞留（[`system.streams`](system-views.ja.md#systemstreams)、[`system.outbox`](system-views.ja.md#systemoutbox)）。
-  * **データ・テナント・ジョブ：** テーブルごとの行数・大きさ・`TTL` 設定（[`system.tables`](system-views.ja.md#systemtables)）、テナントごとのテーブル容量・Consumer の待ちと DLQ・稼働量と負荷の統計（[`system.table_tenants`](system-views.ja.md#systemtable_tenants)、[`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants)、[`system.tenant_stats`](system-views.ja.md#systemtenant_stats)）、バックグラウンドのジョブの進捗（[`system.jobs`](system-views.ja.md#systemjobs)）。
+  * **イベント・定期実行：** Schedule の状態・前回と次回の予定時刻・スキップ数・送り先 Stream / Queue（[`system.schedules`](system-views.ja.md#systemschedules)）、Queue および Consumer の接続ワーカー数・未処理数・最古の待ち時間・順序キー待ち・DLQ 件数と大きさ・完了記録（[`system.queues`](system-views.ja.md#systemqueues)、[`system.consumers`](system-views.ja.md#systemconsumers)）、Stream の使用率・時刻指定の予約イベント・パーティション横断の非同期 Outbox の滞留（[`system.streams`](system-views.ja.md#systemstreams)、[`system.outbox`](system-views.ja.md#systemoutbox)）。
+  * **データ・テナント・ジョブ：** テーブルごとの種別・スコープ・行数・大きさ・`TTL` 設定（[`system.tables`](system-views.ja.md#systemtables)）、テナントごとのテーブル容量・Queue と Consumer の待ちと DLQ・稼働量と負荷の統計（[`system.table_tenants`](system-views.ja.md#systemtable_tenants)、[`system.queue_tenants`](system-views.ja.md#systemqueue_tenants)、[`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants)、[`system.tenant_stats`](system-views.ja.md#systemtenant_stats)）、バックグラウンドのジョブの進捗（[`system.jobs`](system-views.ja.md#systemjobs)）。
 
 ## `osmia export` と `osmia import`
 
@@ -153,17 +159,17 @@ osmia import --addr 10.0.0.11:7600 --tenant workspace_id:tenant_42 --replace -f 
 ### 写すものと写さないもの
 
 * **写すもの：**
-  * [`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect) が出力するすべての定義（名前空間、ロール、名目型、通常テーブル、Append-Only テーブル、Stream、Consumer、Schedule、権限）と、Consumer および Schedule の一時停止の状態（[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)）
-  * Meta Raft のマイグレーションの記録（[`system.migrations`](system-views.ja.md#systemmigrations)、[記録](migrations.ja.md#記録)。投入先には `job_id` を `NULL`、`state` を `'APPLIED'` として記録する）
-  * `TENANT KEY` を宣言していない非テナントテーブル（`SHARED` を宣言した共有テーブルを含む）のすべての行（`osmia export --no-global-data` を指定した場合を除く。また `osmia import --tenant <型名>:<ID> --replace` では投入しない）
+  * [`osmia schema inspect`](migrations.ja.md#osmia-schema-inspect) が出力するすべての定義（名前空間、ロール、名目型、通常テーブル、Append-Only テーブル、Stream、Queue、Consumer、Schedule、権限）と、Consumer・Queue・Schedule の一時停止の状態（[一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)）
+  * Meta Shard のマイグレーションの記録（[`system.migrations`](system-views.ja.md#systemmigrations)、[記録](migrations.ja.md#記録)。投入先には `job_id` を `NULL`、`state` を `'APPLIED'` として記録する）
+  * `TENANT KEY` を宣言していない非テナントテーブル（`GLOBAL` および `SHARED`）のすべての行（`osmia export --no-global-data` を指定した場合を除く。また `osmia import --tenant <型名>:<ID> --replace` では投入しない）
   * `TENANT KEY` を宣言したテーブルの行。`--tenant <型名>:<ID>` を指定した場合はそのテナント型・テナント ID の行だけを、省略した場合はすべてのテナント型・すべてのテナントの行を写す
   * 対象テーブルの[自動採番](tables.ja.md#自動採番)のカウンタの現在値（削除された末尾の行によって最大の行の値より先へ進んでいた分を含む）
-  * `osmia export` に `--include-events` を指定した場合に限り、まだ見えていない[時刻指定のイベント](streams.ja.md#時刻指定のイベント)（`scheduled_events()`）と、Consumer の [DLQ](consumers.ja.md#dlq) のイベント（`dead_letters()`）。`--tenant` を指定した場合はそのテナントのイベントだけを、省略した場合はテナントなしのイベントを含むすべてのイベントを写す。投入先では `_event_id`、`_seq`、`_emitted_at`、`_dead_lettered_at`、および未可視イベントの `_receipt` は新しく採番され、DB が予約する `_` で始まるヘッダ（[発行するイベントの中身](schedules.ja.md#発行するイベントの中身)）と Stream の生成列の値は出力しない（`NAMED` の `_name`、`_visible_at`、`_ordering_key`、通常のヘッダ、Stream の非生成列の値、および DLQ の `_dead_letter_reason`・`_last_error`・`_deliver_count`・`_redrive_count`・`_defer_count` は保たれるが、業務テーブル等に保存していた旧 `receipt` 文字列は無効になり、`VISIBLE AFTER` 由来の `EXTEND` は引き継がれない）
+  * `osmia export` に `--include-events` を指定した場合に限り、Stream および Queue のまだ見えていない[時刻指定のイベント](streams.ja.md#時刻指定のイベント)（`scheduled_events()`）と、Consumer および Queue の [DLQ](consumers.ja.md#dlq) のイベント（`dead_letters()`）。`--tenant` を指定した場合はそのテナントのイベントだけを、省略した場合はテナントなしのイベントを含むすべてのイベントを写す。投入先では `_event_id`、`_seq`、`_emitted_at`、`_dead_lettered_at`、および未可視イベントの `_receipt` は新しく採番され、Schedule 発火元のシステム列（`_schedule`・`_scheduled_at`・`_schedule_trigger`）、`_caused_by`、および生成列の値は引き継がない（`NAMED` の `_name`、`_visible_at`、`_ordering_key`、`_headers`、非生成列の値、および DLQ の `_dead_letter_reason`・`_last_error`・`_deliver_count`・`_redrive_count`・`_defer_count` は保たれるが、業務テーブル等に保存していた旧 `receipt` 文字列は無効になり、`VISIBLE AFTER` 由来の `EXTEND` は引き継がれない）
 * **写さないもの：**
-  * トークン、トークンの発行元
+  * トークン、トークン発行元
   * 組み込みのロール、`system` の名前空間
-  * Consumer の `start_at`
-  * すでに見えている Stream のイベント（`--include-events` を指定しない場合は、まだ見えていない時刻指定イベントと DLQ のイベントも写さない）、パーティション横断の非同期 Outbox（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）の未排出・未確定イベントと重複排除記録、Consumer の配信状態（待機・処理中・完了の位置と配信の `receipt`）、Schedule の最後に数えた予定の時刻、冪等キー、ジョブの記録、文の統計、テナントの統計、ノードの指標の履歴
+  * Consumer の `START AT`
+  * すでに見えている Stream のイベントおよび Queue の未決着可視イベント（`--include-events` を指定しない場合は、まだ見えていない時刻指定イベントと DLQ のイベントも写さない）、パーティション横断の非同期 Outbox（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）の未排出・未確定イベントと重複排除記録、Consumer と Queue の配信状態（待機・処理中・完了の位置、`completed_events()` の完了記録、配信の `receipt`）、Schedule の最後に数えた予定の時刻、冪等キー、ジョブの記録、文の統計、テナントの統計、ノードの指標の履歴
 
 ### `osmia export`
 
@@ -171,9 +177,9 @@ osmia import --addr 10.0.0.11:7600 --tenant workspace_id:tenant_42 --replace -f 
 * 出力は、`--format` の値にかかわらず、1 行 1 JSON オブジェクト（JSON Lines）のストリームとして標準出力へ書き出す。エラーや進捗表示は標準エラー出力へ書く。
 * ストリームの先頭に開始の行（`--tenant`、`--include-events`、`--no-global-data` の指定内容を含む）を書き、すべての出力が終わったときにだけ末尾へ完了の行を書く。途中で失敗した場合は完了の行を書かずに即座に終了コード `1` で終了する。
 * 実行を始める前に、未完了（`RUNNING` または `PAUSED`）の DDL のジョブがないこと、および [`system.migrations`](system-views.ja.md#systemmigrations) のすべての行の状態が `APPLIED`（[記録](migrations.ja.md#記録)）であることを確かめる。満たさない場合は、何も適用されていない途中の定義や移行途中の行を写さないため、エラー（終了コード `1`）とする。
-* **スナップショットの一貫性：** 定義とマイグレーションの記録（[`system.migrations`](system-views.ja.md#systemmigrations)）はシステムビューから読む。非テナントテーブルの行、非テナントテーブルの自動採番カウンタ（[`system.auto_increments`](system-views.ja.md#systemauto_increments)）、および `--include-events` 指定時のテナントなしの予約イベント・DLQ イベントは、テナント ID を指定しない 1 つの対話型トランザクションのスナップショット上で[ページング](api.ja.md#ページング)を用いて読み取り、コミットせずに閉じる。`TENANT KEY` を宣言したテーブルの行、そのテナントの自動採番カウンタ、および `--include-events` 指定時のそのテナントの予約イベント・DLQ イベントは、テナントごとにそのテナント ID を指定した 1 つの対話型トランザクションのスナップショット上でページングを用いて読み取り、コミットせずに閉じる。Shard 0 内および各テナント内の読み取りがそれぞれ単一のスナップショットに固定され、[リンク](tables.ja.md#リンク)はテナントやシャードをまたがない（[リンクとテナント](tenants.ja.md#リンクとテナント)）ため、並行の書き込みがあってもリンクおよび予約イベント・DLQ との同時点整合性は保たれる。
-* **値の表現と順序：** 列の型と値を精度の欠損なく保持する（`BYTES` は Base64 で符号化する）。[生成列](tables.ja.md#生成列)（Stream の生成列を含む）の値は出力しない（投入先で再計算される）。通常テーブルの行は、構成列がすべて非 `Nullable` のリンクの依存順に従って親のテーブルから先に出力する。`Nullable` の構成列を含むリンクによる循環（自己参照を含む）がある場合は、その `Nullable` の構成列を `NULL` として行を先に出力し、参照先の行を出力した後に同じスナップショットから構成列の更新行を出力する。これにより、`osmia import` はストリームを先頭から 1 回読むだけでメモリに行を溜めずに投入できる。
-* **必要な権限：** システムビュー（[`system.migrations`](system-views.ja.md#systemmigrations)、ロールと権限のビュー、および [`system.auto_increments`](system-views.ja.md#systemauto_increments) を含む）を読む権限、読み出す非テナントテーブルと対象の `TENANT KEY` テーブルの `SELECT` 権限、`--include-events` を指定した場合は全 Stream と全 Consumer の `SELECT` 権限、ならびにテナントの行またはイベントを読む場合は対象の `TENANT TYPE`（`--tenant` 省略時は定義されているすべての `TENANT TYPE`）に対する `ANY TENANT` 権限（`--tenant` を省略した場合はテナント別のシステムビューから全テナントを読む権限も）を要する。
+* **スナップショットの一貫性：** 定義とマイグレーションの記録（[`system.migrations`](system-views.ja.md#systemmigrations)）はシステムビューから読む。`GLOBAL` テーブルと `SHARED` テーブルの行、それらの自動採番カウンタ（[`system.auto_increments`](system-views.ja.md#systemauto_increments)）、および `--include-events` 指定時のテナントなしの予約イベント・DLQ イベントは、テナントを指定しない Global Shard の 1 つの対話型トランザクションの上で[ページング](api.ja.md#ページング)を用いて読み取り、コミットせずに閉じる。`TENANT KEY` を宣言したテーブルの行、そのテナントの自動採番カウンタ、および `--include-events` 指定時のそのテナントの予約イベント・DLQ イベントは、テナントごとにそのテナントを指定した 1 つの対話型トランザクションのスナップショット上でページングを用いて読み取り、コミットせずに閉じる。強制[リンク](tables.ja.md#リンク)は同じ書き込みパーティション内に閉じるため、並行の書き込みがあっても参照整合性と予約イベント・DLQ の同時点整合性は保たれる。
+* **値の表現と順序：** 列の型と値を精度の欠損なく保持する（`BYTES` は Base64 で符号化する）。[生成列](tables.ja.md#生成列)（Stream・Queue の生成列を含む）の値は出力しない（投入先で再計算される）。通常テーブルの行は、構成列がすべて非 `Nullable` の強制リンクの依存順に従って親のテーブルから先に出力する。`Nullable` の構成列を含む強制リンクによる循環（自己参照を含む）がある場合は、その `Nullable` の構成列を `NULL` として行を先に出力し、参照先の行を出力した後に同じスナップショットから構成列の更新行を出力する。これにより、`osmia import` はストリームを先頭から 1 回読むだけでメモリに行を溜めずに投入できる。
+* **必要な権限：** システムビュー（[`system.migrations`](system-views.ja.md#systemmigrations)、ロールと権限のビュー、および [`system.auto_increments`](system-views.ja.md#systemauto_increments) を含む）を読む権限、読み出す非テナントテーブルと対象の `TENANT KEY` テーブルの `SELECT` 権限、`--include-events` を指定した場合は全 Stream・全 Queue・全 Consumer の `SELECT` 権限、ならびにテナントの行またはイベントを読む場合は対象の `TENANT TYPE`（`--tenant` 省略時は定義されているすべての `TENANT TYPE`）に対する `ANY TENANT` 権限（`--tenant` を省略した場合はテナント別のシステムビューから全テナントを読む権限も）を要する。
 
 ### `osmia import`
 
@@ -182,19 +188,34 @@ osmia import --addr 10.0.0.11:7600 --tenant workspace_id:tenant_42 --replace -f 
   * **単一テナントの上書き復元モード（`--tenant <型名>:<ID> --replace`）：** `--tenant <型名>:<ID>`、`--replace`、および `-f <ファイル>` の 3 つをすべて必須とする（`--tenant` と `--replace` の片方だけを指定した場合、または `-f` を省略した場合は終了コード `3` のエラーとする。パイプ入力の途中切断で本番テナントを消去する事故を防ぐため、標準入力からの読み込みは受け付けない）。あわせて `--dry-run`、`--yes`、`--skip-overdue-scheduled`、`--discard-incoming-outbox` を受け付ける。
 * **入力の検証と上限：** 先頭の開始の行がない場合、形式が不正な場合、1 行が `64 MiB` を超える場合、または末尾の完了の行を読む前に入力が終わった場合は、終了コード `1` のエラーとする。パイプ（`osmia export | osmia import`）で前段の `osmia export` が途中で失敗した場合も、完了の行がないため必ず非ゼロで終了する。
 * **既定のモードの検査と適用：**
-  * **空の DB の検査：** 適用を始める前に、接続先の DB が空であることを確かめる。空であるとは、組み込みの名前空間（`public` と `system`）以外の名前空間がなく、名目型、テーブル、Stream、Consumer、Schedule、および `GRANT` が 1 つもなく、組み込みのロール以外のロールがない状態を指す（[最初の管理者](security.ja.md#最初の管理者)のトークンなど、既存のトークンとトークンの発行元はあってよい）。空でない場合は、既存の DB を誤って書き換える事故を防ぐため、何も書き込まずに終了コード `1` で終了する。
-  * **適用の順序と途中失敗：** 定義とマイグレーションの記録を Meta Raft の一括トランザクションで作成・記録し（テーブル間の循環するリンクは同じ DDL トランザクション内の `ALTER TABLE ... ADD LINK` で作成する。[変更できるもの](schema-changes.ja.md#変更できるもの)）、一時停止していた Consumer と Schedule を `Control` で一時停止にしたうえで、非テナントテーブル・各テナントの行・自動採番カウンタ（`SET AUTO_INCREMENT`）・（含まれる場合は）時刻指定イベント（構造化 `EmitMutation`）と DLQ イベント（構造化 `DeadLetterMutation`）を、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)に収まる塊に分けて一括トランザクション（`TxStep` のパラメータ付き `INSERT` / `UPDATE`、構造化 `AppendBatch`、`EmitMutation`、`DeadLetterMutation`）で書き込む。複数のトランザクションに分けて実行するため、途中で失敗した場合は即座に終了コード `1` で終了し、それまでに確定した定義や行は残る。やり直す場合は、空の DB に対して最初から実行し直す。
-  * **必要な権限：** ロール、`GRANT`、またはマイグレーションの記録を含む場合は `admin` ロールを要する。それ以外の場合は、含まれる定義を作成する権限、一時停止の運用制御を行う権限、対象のテーブルへの `INSERT`（循環する `Nullable` リンクがある場合は `UPDATE` も）の権限、イベントを含む場合は対象 Stream の `EMIT` と対象 Consumer の `REDRIVE`・`DELETE` 権限、およびテナントの行またはイベントを含む場合は対象のすべての `TENANT TYPE` に対する `ANY TENANT` 権限を要する。
+  * **空の DB の検査：** 適用を始める前に、接続先の DB が空であることを確かめる。空であるとは、組み込みの名前空間（`public` と `system`）以外の名前空間がなく、名目型、テーブル、Stream、Queue、Consumer、Schedule、および `GRANT` が 1 つもなく、組み込みのロール以外のロールがない状態を指す（[最初の管理者](security.ja.md#最初の管理者)のトークンなど、既存のトークンとトークン発行元はあってよい）。空でない場合は、既存の DB を誤って書き換える事故を防ぐため、何も書き込まずに終了コード `1` で終了する。
+  * **適用の順序と途中失敗：** 定義とマイグレーションの記録を `ExecuteCatalogTx` で作成・記録し（テーブル間の循環するリンクは同じ `ExecuteCatalogTx` 内の `ALTER TABLE ... ADD LINK [... ENFORCED]` で作成する。[変更できるもの](schema-changes.ja.md#変更できるもの)）、一時停止していた Consumer・Queue・Schedule を `Control` で一時停止にしたうえで、非テナントテーブル（`GLOBAL` および `SHARED`：Global Shard の `ExecuteTx`）・各テナントの行（担当 Tenant Shard の `ExecuteTx`）・自動採番カウンタ（`SET AUTO_INCREMENT`）・（含まれる場合は）時刻指定イベント（構造化 `EmitMutation`）と DLQ イベント（構造化 `DeadLetterMutation`）を、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)に収まる塊に分けて一括トランザクション（`TxStep`）で書き込む。複数のトランザクションに分けて実行するため、途中で失敗した場合は即座に終了コード `1` で終了し、それまでに確定した定義や行は残る。やり直す場合は、空の DB に対して最初から実行し直す。
+  * **必要な権限：** ロール、`GRANT`、またはマイグレーションの記録を含む場合は `admin` ロールを要する。それ以外の場合は、含まれる定義を作成する権限、一時停止の運用制御を行う権限、対象のテーブルへの `INSERT`（循環する `Nullable` の強制リンクがある場合は `UPDATE` も）の権限、イベントを含む場合は対象 Stream・Queue の `EMIT` と対象 Consumer・Queue の `REDRIVE`・`DELETE` 権限、およびテナントの行またはイベントを含む場合は対象のすべての `TENANT TYPE` に対する `ANY TENANT` 権限を要する。
 * **単一テナントの上書き復元モード（`--tenant <型名>:<ID> --replace`）の検査と適用：**
-  * **Meta Raft および Shard 0 不変の保証：** 接続先の定義、Consumer と Schedule の一時停止状態、マイグレーションの記録（[`system.migrations`](system-views.ja.md#systemmigrations)）、非テナントテーブル、`SHARED` テーブル、およびテナントなしのイベントは一切変更しない（`--discard-incoming-outbox` を指定した場合の `DROP OUTBOX TO TENANT <型名> '<ID>'` を除き、DDL、`Control`、マイグレーション記録更新、およびテナント未指定の書き込みトランザクションを送らない）。ファイル内に他のテナントや他のテナント型、または Shard 0 の行が含まれていても書き込みには使わない。ただし、ファイルが特定のテナントを指定した `osmia export --tenant <別の型または ID>` で作られたものであり、正規化した `<型名>:<ID>` と一致しない場合は終了コード `1` のエラーとする（テナント型やテナント ID の付け替えは行わない）。
+  * **Meta Shard および Global Shard 不変の保証：** 接続先の定義、Consumer・Queue・Schedule の一時停止状態、マイグレーションの記録（[`system.migrations`](system-views.ja.md#systemmigrations)）、`GLOBAL` テーブル、`SHARED` テーブル、およびテナントなしのイベントは一切変更しない（`--discard-incoming-outbox` を指定した場合の `DROP OUTBOX TO TENANT <型名> '<ID>'` を除き、DDL、`Control`、マイグレーション記録更新、およびテナント未指定の書き込みトランザクションを送らない）。ファイル内に他のテナントや他のテナント型、または Global Shard の行が含まれていても書き込みには使わない。ただし、ファイルが特定のテナントを指定した `osmia export --tenant <別の型または ID>` で作られたものであり、正規化した `<型名>:<ID>` と一致しない場合は終了コード `1` のエラーとする（テナント型やテナント ID の付け替えは行わない）。
   * **事前の 2 パス検査：** 接続先へ書き込みを始める前に、`-f <ファイル>` を末尾の完了の行まで通読して入力の完結性を確かめるとともに、接続先の状態を検査する。次のいずれかに反する場合は、何も書き込まずに理由を出力して終了コード `1` で終了する。
     1. 接続先に未完了（`RUNNING` または `PAUSED`）の DDL のジョブがなく、`system.migrations` のすべての行が `APPLIED` であり、ファイル内のマイグレーションの記録のすべての版が同じ `checksum` で接続先の `system.migrations` に存在すること。
-    2. ファイル内のすべての `TENANT KEY` テーブルが接続先に同じ種類（通常テーブルまたは Append-Only テーブル）・同じ `TENANT KEY` 列・同じ主キー列（Append-Only テーブルでは同じ `TIME KEY` 列・同じ `DEDUP KEY` 列・同じ `SUBJECT KEY` 列）で存在し、ファイル内の非生成列がすべて接続先に互換な型（同一の型、同一基底スカラーの名目型との間の変更、`DECIMAL` の桁の拡張、`Nullable` 化、`TIMESTAMP` のタイムゾーン変更のいずれか）の非生成列として存在し、ファイル内で生成列だった列が接続先で非生成列に変わっておらず、接続先にだけある列が `Nullable`・`DEFAULT`・生成列・`AUTO_INCREMENT` のいずれかであり、接続先の非 `Nullable` リンクの依存順がファイルの出力順と矛盾しないこと。
-    3. ファイル内に時刻指定イベントまたは DLQ イベントが含まれる場合、対象のすべての Stream と Consumer が接続先に存在し（Consumer の購読先 Stream も一致し）、対象 Stream についてファイル内の非生成列がすべて接続先に互換な型の非生成列として存在し、ファイル内で生成列だった列が接続先で非生成列に変わっておらず、接続先にだけある列が `Nullable`・`DEFAULT`・生成列のいずれかであること。
+    2. ファイル内のすべての `TENANT KEY` テーブルが接続先に同じ種類（通常テーブルまたは Append-Only テーブル）・同じ `TENANT KEY` 列・同じ主キー列（Append-Only テーブルでは同じ `TIME KEY` 列・同じ `DEDUP KEY` 列・同じ `SUBJECT KEY` 列）で存在し、ファイル内の非生成列がすべて接続先に互換な型（同一の型、同一基底スカラーの名目型との間の変更、`DECIMAL` の桁の拡張、`Nullable` 化、`TIMESTAMP` のタイムゾーン変更のいずれか）の非生成列として存在し、ファイル内で生成列だった列が接続先で非生成列に変わっておらず、接続先にだけある列が `Nullable`・`DEFAULT`・生成列・`AUTO_INCREMENT` のいずれかであり、接続先の非 `Nullable` の強制リンク（`LINK ... ENFORCED`）の依存順がファイルの出力順と矛盾しないこと。
+    3. ファイル内に時刻指定イベントまたは DLQ イベントが含まれる場合、対象のすべての Stream・Queue・Consumer が接続先に存在し（Consumer の購読先 Stream も一致し）、対象 Stream・Queue についてファイル内の非生成列がすべて接続先に互換な型の非生成列として存在し、ファイル内で生成列だった列が接続先で非生成列に変わっておらず、接続先にだけある列が `Nullable`・`DEFAULT`・生成列のいずれかであること。
   * **`--dry-run` と確認プロンプト：** 事前検査を通過した後、接続先の対象テナントの現在の状態（テーブル行数・容量、未可視イベント件数、DLQ 件数、当該テナントが送り元または宛先となっている未排出 Outbox 件数、既存の Fence 状態）と、ファイルから投入する件数（すでに `_visible_at` が現在時刻以前となっており解除直後に可視化される時刻指定イベント件数、およびファイル内の `SHARED` テーブル主キーのうち接続先の `SHARED` テーブルに存在しない件数の注意を含む）を集計する。`--dry-run` を指定した場合はこの集計結果を出力（`--format json` では 1 つの JSON オブジェクトを 1 行で標準出力へ出力）して何も書き込まずに終了コード `0` で終了する。`--dry-run` を指定しない場合は、[安全規則と終了コード](#安全規則と終了コード)に従って確認プロンプトを求める（`--yes` で省略可）。
-  * **隔離（Tenant Fence）と複数トランザクションの適用：** 適用は、対象テナントの担当 Data Shard 上で他の通信と配信（および非同期 Outbox の送受信）を遮断する [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) を用いて行う。最初の 1 回の一括トランザクションで `FENCE TENANT <型名> '<ID>' REPLACE` と `PURGE TENANT <型名> '<ID>' FORCE` を原子的に確定して `fence_token` を取得し（[`PURGE TENANT ... FORCE`](tenants.ja.md#truncate-と-purge) により当該テナント上の未排出送信 Outbox も破棄し、`inbox_dedup` の重複排除記録は維持する）、`--discard-incoming-outbox` を指定した場合は続けて `Control` で [`DROP OUTBOX TO TENANT <型名> '<ID>'`](streams.ja.md#運用による滞留イベントの手動破棄drop-outbox) を実行して他シャード上に残っている当該テナント宛ての古い未確定 Outbox イベントを破棄する。その後、対象テナントの行・自動採番カウンタ（`SET AUTO_INCREMENT`）・時刻指定イベント（`--skip-overdue-scheduled` 指定時は適用開始時点のサーバー時刻以前の `_visible_at` を持つイベントを除く）・DLQ イベントを `64 MiB` 以内の塊に分けて `fence_token` と冪等キー付きの一括トランザクションで順に書き込み、最後に `UNFENCE TENANT <型名> '<ID>'` を確定して遮断を解く。
-  * **並行アクセスと途中失敗時の振る舞い：** `FENCE TENANT` から `UNFENCE TENANT` が確定するまでの間、`fence_token` を持たない当該テナントへの `Query`・トランザクション・横断 `Query` は `TENANT_FENCED` で拒否され、当該テナントの Consumer 配信・非同期 Outbox の送受信・通常テーブルのバックグラウンド `TTL` は一時停止する（他のテナントと Shard 0 は影響を受けない）。途中で失敗または中断した場合は `UNFENCE TENANT` を送らずに終了コード `1` で終了するため、中途半端なデータがアプリや Consumer に露出することはない。回復するには、同じコマンドを再実行して `FENCE TENANT <型名> '<ID>' REPLACE` と `PURGE TENANT <型名> '<ID>' FORCE` からやり直すか、`osmia sql` から手動で `PURGE TENANT ... FORCE` と `UNFENCE TENANT ... FORCE` を実行する。
-  * **必要な権限：** システムビューを読む権限、対象 `TENANT TYPE` に対する `ANY TENANT` 権限と `PURGE TENANT` 権限、対象の `TENANT KEY` テーブルへの `INSERT`（循環する `Nullable` リンクがある場合は `UPDATE` も）の権限、ファイル内に `SHARED` テーブルの行が含まれる場合はその `SHARED` テーブルの `SELECT` 権限、時刻指定イベントを含む場合は対象 Stream の `EMIT` 権限、および DLQ イベントを含む場合は対象 Consumer の `REDRIVE` と `DELETE` 権限を要する（`--discard-incoming-outbox` を指定した場合のみ `DROP OUTBOX` のため `admin` ロールを要し、それ以外では `admin` ロールや DDL の権限は要しない）。
+  * **隔離（Tenant Fence）と複数トランザクションの適用：** 適用は、対象テナントの担当 Tenant Shard 上で他の通信と配信（および非同期 Outbox の送受信）を遮断する [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) を用いて行う。最初の 1 回の一括トランザクションで `FENCE TENANT <型名> '<ID>' REPLACE` と `PURGE TENANT <型名> '<ID>' FORCE` を原子的に確定して `fence_token` を取得し（[`PURGE TENANT ... FORCE`](tenants.ja.md#truncate-と-purge) により当該テナント上の未排出送信 Outbox も破棄し、`inbox_dedup` の重複排除記録は維持する）、`--discard-incoming-outbox` を指定した場合は続けて `Control` で [`DROP OUTBOX TO TENANT <型名> '<ID>'`](streams.ja.md#outbox-の一時停止と手動破棄) を実行して他シャード上に残っている当該テナント宛ての古い未確定 Outbox イベントを破棄する。その後、対象テナントの行・自動採番カウンタ（`SET AUTO_INCREMENT`）・時刻指定イベント（`--skip-overdue-scheduled` 指定時は適用開始時点のサーバー時刻以前の `_visible_at` を持つイベントを除く）・DLQ イベントを `64 MiB` 以内の塊に分けて `fence_token` と冪等キー付きの一括トランザクションで順に書き込み、最後に `UNFENCE TENANT <型名> '<ID>'` を確定して遮断を解く。
+  * **並行アクセスと途中失敗時の振る舞い：** `FENCE TENANT` から `UNFENCE TENANT` が確定するまでの間、`fence_token` を持たない当該テナントへの `Query`・トランザクション・`CROSS TENANT` クエリは `TENANT_FENCED` で拒否され、当該テナントの Consumer・Queue 配信・非同期 Outbox の送受信・通常テーブルのバックグラウンド `TTL` は一時停止する（他のテナントと Global Shard は影響を受けない）。途中で失敗または中断した場合は `UNFENCE TENANT` を送らずに終了コード `1` で終了するため、中途半端なデータがアプリや Consumer に露出することはない。回復するには、同じコマンドを再実行して `FENCE TENANT <型名> '<ID>' REPLACE` と `PURGE TENANT <型名> '<ID>' FORCE` からやり直すか、`osmia sql` から手動で `PURGE TENANT ... FORCE` と `UNFENCE TENANT ... FORCE` を実行する。
+  * **必要な権限：** システムビューを読む権限、対象 `TENANT TYPE` に対する `ANY TENANT` 権限と `PURGE TENANT` 権限、対象の `TENANT KEY` テーブルへの `INSERT`（循環する `Nullable` の強制リンクがある場合は `UPDATE` も）の権限、ファイル内に `SHARED` テーブルの行が含まれる場合はその `SHARED` テーブルの `SELECT` 権限、時刻指定イベントを含む場合は対象 Stream・Queue の `EMIT` 権限、および DLQ イベントを含む場合は対象 Consumer・Queue の `REDRIVE` と `DELETE` 権限を要する（`--discard-incoming-outbox` を指定した場合のみ `DROP OUTBOX` のため `admin` ロールを要し、それ以外では `admin` ロールや DDL の権限は要しない）。
+
+## `osmia clone`
+
+```sh
+# 稼働中のサーバーから静止状態（background_paused = TRUE）の物理クローンを作る
+osmia clone --from 10.0.0.11:7600 --data-dir ./osmia-staging
+
+# 停止中のローカルデータディレクトリから静止状態の物理クローンを作る
+osmia clone --from ./osmia-data --data-dir ./osmia-investigate
+```
+
+バックアップストレージ（`--backup-url`）を介さずに、稼働中のサーバーまたは停止中のデータディレクトリから物理チェックポイントと WAL を写し、**新しい DB ID・単一ノード構成・`background_paused = TRUE`・トークンとトークン発行元が空**の独立したデータディレクトリを作成する（[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。トークン（`system.tokens`）とトークン発行元（`system.token_issuers`）は複製先で空に初期化されるため、元の環境の認証情報が複製先で通ることはなく、認証有効で起動したときは[最初の管理者](security.ja.md#最初の管理者)の規則で新しい `admin` トークンを登録したうえで [`osmia auth sync`](#osmia-auth-check-と-osmia-auth-sync) によりその環境の発行元を同期できる。可視化済みの Stream・Queue イベント、Consumer・Queue の配信位置、DLQ を含む全データとスキーマはそのまま複製され、起動後に [`RESUME BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) を実行するまで自律バックグラウンド処理は一切走らない（`OP-4`）。
+
+* `--from <値>` と `--data-dir <新しいディレクトリ>` を必須とする。`<新しいディレクトリ>` がすでに存在し空でない場合は、既存のデータを壊さないため終了コード `1` で失敗する。失敗した複製は起動可能なデータを `--data-dir` に残さない。
+* `--from` が `<host>:<port>` 形式の接続先アドレスである場合は、[リモート操作コマンド共通](#リモート操作コマンド共通)の接続・TLS・`--token` オプションを使って接続し（`admin` ロールを要し、`--tenant` の指定は終了コード `3` のエラー）、稼働中のサーバーを止めずに全シャードの整合チェックポイントと追従 WAL を取得する。`--from` がローカルパス（`/`、`.`、`..` を含むか既存のディレクトリパス）である場合は、コピー元でサーバーが起動していないこと（データディレクトリロックが取得できること）を確かめてオフライン複製する。
 
 ## `osmia ready`
 
@@ -270,9 +291,9 @@ SQL のファイルまたは標準入力を静的に検査する（実装する 
   * 受け付けるフラグは `--declaration <パス>` と `--format <table|json>`（環境変数 `OSMIA_FORMAT`。既定値は標準出力が端末なら `table`、それ以外は `json`）だけとする。それ以外のフラグ、`table` と `json` 以外の `--format` の値、`-` とパスの同時指定、またはパスを省略して標準入力が端末である場合は、終了コード `3` のエラーとする。設定ファイルや、`OSMIA_FORMAT` 以外の環境変数は読まない。
 * **検査の範囲：**
   * **`--declaration` を指定しない場合：** 字句・構文の誤り、[SQL の文と入れ子の上限](limits.ja.md#大きさと時間の上限)の超過、ならびにカタログなしで決まる誤り（組み込み型の型パラメータの誤り、存在しない組み込み関数名や引数の数の不一致、文ごとの句の組み合わせの違反、名前付きパラメータ `$<名前>` と [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) ラベルの名前の規則違反、制御パラメータ集合が空になる [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) 項）を検査する。
-  * **`--declaration <パス>` を指定した場合：** 上の検査に加え、指定した[スキーマの宣言](migrations.ja.md#スキーマの宣言)（1 つのファイル、または `.sql` ファイルを置いたディレクトリ）をメモリ上の空のカタログへ読み込み（[1 つの定義とカタログ全体の上限](limits.ja.md#大きさと時間の上限)を含む）、各文の名前解決（名前空間、[名目型](types.ja.md#名目型)、テーブル、列、[リンク](tables.ja.md#リンク)、Stream、Consumer、Schedule、ロール、システムビュー）と、式・演算子・関数・代入・`EMIT`・制約の型の整合性（[パラメータと型推論](expressions.ja.md#パラメータと型推論)を含む）を検査する。宣言自体に SQL の誤りがある場合は、同じ出力形式で宣言の誤りを出力して終了コード `1` で終了する。
+  * **`--declaration <パス>` を指定した場合：** 上の検査に加え、指定した[スキーマの宣言](migrations.ja.md#スキーマの宣言)（1 つのファイル、または `.sql` ファイルを置いたディレクトリ）をメモリ上の空のカタログへ読み込み（[1 つの定義とカタログ全体の上限](limits.ja.md#大きさと時間の上限)を含む）、各文の名前解決（名前空間、[名目型](types.ja.md#名目型)、テーブル、列、[リンク](tables.ja.md#リンク)、Stream、Queue、Consumer、Schedule、ロール、トークン発行元の参照ロールとテナント型、システムビュー）と、式・演算子・関数・代入・`EMIT`・制約の型の整合性（[パラメータと型推論](expressions.ja.md#パラメータと型推論)を含む）を検査する。宣言自体に SQL の誤りがある場合は、同じ出力形式で宣言の誤りを出力して終了コード `1` で終了する。
   * 複数の文を含む 1 つの入力（1 ファイルまたは標準入力）では、先頭から順に検査し、`--declaration` を指定している場合は妥当な DDL をその入力用のカタログの写しへ反映したうえで後続の文を検査する。異なるファイルの間ではカタログの変更を引き継がない。
-  * リクエストの `tenant` 指定、認証情報と権限、パラメータの実行時の値、および既存の行やイベントの有無に依存するエラーは検査せず、どの有効なリクエストとしても成立しない文（[`TENANT KEY` 列の `UPDATE`](tenants.ja.md#読み書きできる範囲)、異なる `TENANT TYPE` の `TENANT KEY` テーブルや同期 `EMIT` の混在、`TENANT KEY` Stream に対する `TENANT KEY` 列を省いた `EMIT ASYNC INTO`、`EMIT ASYNC INTO` への `VISIBLE AT` / `VISIBLE AFTER` / `NAMED` 指定、`SHARED` テーブルへの書き込みやグローバル Stream の読み取り・同期 `EMIT INTO` と `TENANT KEY` オブジェクトの混在、`TENANT KEY` も `SHARED` も宣言していないテーブルと `TENANT KEY` オブジェクトの同一文での混在など）だけを誤りとする。
+  * リクエストの `tenant` 指定、認証情報と権限、パラメータの実行時の値、および既存の行やイベントの有無に依存するエラーは検査せず、どの有効なリクエストとしても成立しない文（[`TENANT KEY` 列の `UPDATE`](tenants.ja.md#読み書きできる範囲)、通常 SQL での異なる `TENANT TYPE` の `TENANT KEY` オブジェクトや `GLOBAL` オブジェクトとの混在、`TENANT` オブジェクトを参照しない `CROSS TENANT` クエリや `CROSS TENANT` クエリでの `GLOBAL` オブジェクト・`system.*` 混在、`TENANT KEY` Stream・Queue に対する `TENANT KEY` 列を省いた `EMIT ASYNC INTO`、`EMIT ASYNC INTO` への `VISIBLE AT` / `VISIBLE AFTER` / `NAMED` 指定、`SHARED` テーブルへの書き込みと `TENANT KEY` オブジェクトの混在など）だけを誤りとする。
 * **上限、出力、終了コード：**
   * 1 つの入力（宣言と検査対象の各ファイルまたは標準入力）は `64 MiB` までとする。ファイルの読み取りの失敗または 1 入力 `64 MiB` の超過があった場合は、理由を標準エラー出力へ書き、残りのファイルがあれば続けたうえで終了コード `1` で終了する。
   * 問題がなく、ファイルの読み取りの失敗もない場合は、標準出力にも標準エラー出力にも何も書かずに終了コード `0` で終了する。
@@ -304,24 +325,84 @@ osmia query check --schema schema.sql --queries queries/ --format json > queries
   * 受け付けるフラグは `--schema <パス>`（既定値：`./schema.sql`。1 つのファイル、または `.sql` ファイルを置いたディレクトリ）、`--queries <パス>`（既定値：`./queries.toml`。1 つの `.toml` ファイル、または `.toml` ファイルを置いたディレクトリ。ディレクトリは `.` で始まる名前とシンボリックリンクを除いて再帰的に名前の順でたどる）、および `--format <table|json>`（環境変数 `OSMIA_FORMAT`。既定値は標準出力が端末なら `table`、それ以外は `json`）だけとする。それ以外のフラグや位置引数は終了コード `3` のエラーとし、設定ファイルや他の環境変数は読まない。
 * **クエリマニフェスト（`queries.toml`）：**
   * SQL のコメントに意味を持たせない原則（[`tag`](api.ja.md#tag)、[スキーマの宣言](migrations.ja.md#スキーマの宣言)）を守り、一括トランザクションの複数文・`assert`・構造化フィールドや `ROLE` / `TENANT` 契約まで表現できるよう、未知フィールドを拒否する厳格な TOML v1.0.0 で記述する（SQL 自体はインラインの `sql` またはマニフェストからの相対パス `sql_file` のどちらでも置けるため、`sql_file` に置いた純粋な `.sql` は [`osmia fmt`](#osmia-fmt) と [`osmia lint --declaration`](#osmia-lint) をそのまま通る。`sql` と `sql_file` の同時指定、`..` を含むパス・絶対パス・シンボリックリンク、または 2 文以上を含む `sql_file` は拒否する）。
-  * 最上位には `version = 1`、任意の `[defaults]`（`role`、`tenant`、`bound_jwt`）、任意の `[schedule_policy]`（`"<名前空間>.<schedule>" = { allow_unsubscribed_emit = true }`）、および公開 RPC に対応する 4 種類の操作配列 `[[query]]`（`Query`）、`[[batch_tx]]`（`ExecuteTx`）、`[[interactive_tx]]`（`Transaction`）、`[[control]]`（`Control`）を置く。
+  * 最上位には `version = 1`、任意の `[defaults]`（`role`、`tenant`、`bound_jwt`）、任意の `[schedule_policy]`（`"<名前空間>.<schedule>" = { allow_unsubscribed_emit = true }`）、および公開 RPC に対応する 5 種類の操作配列 `[[query]]`（`Query`）、`[[batch_tx]]`（`ExecuteTx`）、`[[interactive_tx]]`（`Transaction`）、`[[catalog_tx]]`（`ExecuteCatalogTx`）、`[[control]]`（`Control`）を置く。
   * 各操作の `name` は `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`（2〜16 階層、各階層 63 バイト以内、全体 255 バイト以内）とし、エスケープなしでそのままリクエストの [`tag`](api.ja.md#tag) になる。マニフェスト全体での `name` の重複、および `_` と `.` を畳んで `PascalCase` / `camelCase` にした生成識別子の衝突（トランザクション内の `step` 名および `optional_groups` 名の衝突を含む）はエラーとする。
-  * `[[query]]` は `name`、`role`、`tenant`（宣言済みの [`CREATE TENANT TYPE`](types.ja.md#テナント型) を指す `"<名前空間>.<型名>"`、またはテナントなしの `"none"`）、任意の `bound_jwt`（`bool`、既定値 `false`。`tenant` にテナント型を指定したときだけ `true` にできる）、`sql` / `sql_file`、共起する省略可能パラメータを 1 つの生成構造体へ束ねる任意の `optional_groups`（`{ "<グループ名>" = ["<param>", ...] }`）、`paginated`、および明示オプトイン（`allow_unindexed_page`、`allow_unindexed_page_branches`、`allow_residual_optional`、`allow_cross_tenant_scan`）を持つ（読み取り専用であるため書き込み競合のオプトイン項目は持たない）。
-  * `[[batch_tx]]` は `name`、`role`、`tenant`、任意の `bound_jwt`、任意の `idempotency_ttl`、および `ExecuteTxRequest.steps` と 1 対 1 に対応する単一の順序付き配列 `steps` を持つ。各要素は `step`（ステップ名）、`kind`（省略時は `"sql"`、または `"append"`・`"emit"`・`"dead_letter"`・`"settle"`）、任意の `assert`（`{ count_eq | count_min, count_max }`。件数を持つすべてのステップ種別に指定可）、および種別ごとの項目（`"sql"` では `sql` / `sql_file`、`optional_groups`、`paginated`、決着・取消文の権限検査対象を示す `target_consumer` / `target_stream`、明示オプトイン `allow_unsubscribed_emit`・`allow_full_scan`・`allow_wide_index_conflict`・`allow_residual_optional`・`allow_unindexed_page`・`allow_unindexed_page_branches`、`"append"` では `table`・`columns`・`on_conflict`、`"emit"` では `stream`・`async`・`columns`・`headers`・`dynamic_headers`・`ordering_key`・`visibility`・`named`・`on_conflict`・`allow_unsubscribed_emit`、`"dead_letter"` では `consumer`・`columns`・`headers`・`dynamic_headers`・`ordering_key`・`reason`、`"settle"` では `action`・`consumer` / `stream`・`has_delay`・`has_reason`）を持つ。
+  * `[[query]]` は `name`、`role`、`tenant`（宣言済みの [`CREATE TENANT TYPE`](types.ja.md#テナント型) を指す `"<名前空間>.<型名>"`、またはテナントなしの `"none"`）、任意の `bound_jwt`（`bool`、既定値 `false`。`tenant` にテナント型を指定したときだけ `true` にできる）、`sql` / `sql_file`、共起する省略可能パラメータを 1 つの生成構造体へ束ねる任意の `optional_groups`（`{ "<グループ名>" = ["<param>", ...] }`）、`paginated`、および明示オプトイン（`allow_unindexed_page`、`allow_unindexed_page_branches`、`allow_residual_optional`）を持つ（全テナント横断スキャンは SQL 文先頭の `CROSS TENANT` 自体が明示宣言となるため外付けの `allow_cross_tenant_scan` は持たず、`CROSS TENANT` クエリでは `tenant = "none"`・`bound_jwt = false`・`paginated = false` を検証する。また読み取り専用であるため書き込み競合のオプトイン項目は持たない）。
+  * `[[batch_tx]]` は `name`、`role`、`tenant`（`"<名前空間>.<型名>"`、または Global Shard を指す `"none"`）、任意の `bound_jwt`、任意の `idempotency_ttl`、および `ExecuteTxRequest.steps` と 1 対 1 に対応する単一の順序付き配列 `steps` を持つ。各要素は `step`（ステップ名）、`kind`（省略時は `"sql"`、または `"append"`・`"emit"`・`"dead_letter"`・`"settle"`）、任意の `assert`（`{ count_eq | count_min, count_max }`。件数を持つすべてのステップ種別に指定可）、および種別ごとの項目（`"sql"` では `sql` / `sql_file`、`optional_groups`、`paginated`、明示オプトイン `allow_unsubscribed_emit`・`allow_full_scan`・`allow_wide_index_conflict`・`allow_residual_optional`・`allow_unindexed_page`・`allow_unindexed_page_branches`、`"append"` では `table`・`columns`・`on_conflict`、`"emit"` では `target`（Stream または Queue）・`async`・`columns`・`headers`・`dynamic_headers`・`ordering_key`・`visibility`・`named`・`on_conflict`・`allow_unsubscribed_emit`、`"dead_letter"` では `target`（Consumer または Queue）・`columns`・`headers`・`dynamic_headers`・`ordering_key`・`reason`、`"settle"` では `action`・`target`・`has_delay`・`has_reason`）を持つ（SQL の決着・取消文は `ON <target>` で対象を文中に持つため、外付けのヒントは持たない）。
   * `[[interactive_tx]]` は `name`、`role`、`tenant`、任意の `bound_jwt`、任意の `idempotency_ttl`、およびそのトランザクション内で実行を許す閉じたステップ集合 `steps`（項目は `[[batch_tx]]` の `steps` と同じ。対話型トランザクションの途中で返せない `EMIT` / `TRIGGER SCHEDULE` の `RETURNING _seq, _emitted_at, _visible_at` および `RETURNING *` を静的に拒否する）を持つ。
+  * `[[catalog_tx]]` は `name`、`role`、任意の `idempotency_ttl`、および `ExecuteCatalogTxRequest.statements` に対応する `statements`（各要素は `step` と `sql` / `sql_file`）を持つ。
   * `[[control]]` は `name`、`role`、`sql` / `sql_file` を持つ。
 * **5 つの静的証明：**
   1. **入出力の型と 3 値状態の解決：** [パラメータと型推論](expressions.ja.md#パラメータと型推論)および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) の規則に従い、すべての `$<名前>` の完全な型と省略可否を静的に確定する（型が 1 つに定まらないパラメータは `AMBIGUOUS_PARAM_TYPE` で拒否する）。3 値論理の比較演算（`=`、`!=`、`<`、`<=`、`>`、`>=`、`[NOT] BETWEEN`、`[NOT] IN`）にのみ現れるパラメータは `= NULL` の誤用を防ぐため生成入力型を非 `Nullable` とし、`IS [NOT] DISTINCT FROM`・`Nullable` 列への書き込み・最終引数以外の `COALESCE` に現れるパラメータは `Nullable` を許す（必須 `T`、省略可 `Opt<T>`、省略も `NULL` 指定も可 `Opt<Nullable<T>>` の 3 状態）。`optional_groups` で束ねたパラメータが対応する `OPTIONAL` 項の制御パラメータ集合と一致し All-or-Nothing 規則を型で満たすこと、および結果列に空名や重複名がないことを確かめる。
   2. **Serializable OCC 競合爆発半径と残余 `OPTIONAL` の双極検査：**
-     * 書き込み・発行・決着を 1 つ以上含む `[[batch_tx]]` と `[[interactive_tx]]` について、すべての `OPTIONAL` を省略した**最小極**で主キー・`UNIQUE`・ビットマップ索引・`TIME KEY`・Stream 範囲のいずれも使わない全件走査（`FULL_SCAN_IN_RW_TX`）および参照先に索引のない `LINK` 横断 `WHERE`（`PATH_PREDICATE_UNNARROWED`）を拒否する（`allow_full_scan = true` で明示許可）。続けて、すべての `OPTIONAL` を有効化した**最大極**で複数ビットマップ索引の和集合となる広い競合範囲・`NOT` / `!=` / `NOT IN` ビットマップ・単一行引きでない `LINK` 被参照テーブルの削除や主キー更新（`WIDE_BITMAP_CONFLICT_IN_RW_TX`、`allow_wide_index_conflict = true` で明示許可）、`TENANT KEY` テーブルまたは `TENANT KEY` Stream への `tenant = "none"` 書き込み・同期発行（`MISSING_TENANT_ACCESS`）、操作の `tenant` と異なる `TENANT TYPE` のテーブルまたは同期 `EMIT` / テナント付き Stream 読み取りへのアクセス（`TENANT_MISMATCH`）、および同一一括トランザクション内の `LINK` 依存逆順の `DELETE` / `TRUNCATE` を拒否する。
-     * `[[query]]` を含むすべての通常テーブル・Append-Only テーブル読み取りについて、どの索引（主キー・`UNIQUE`・単一列ビットマップ索引・`TIME KEY`・パート内転置ビットマップ索引・双方向リンク索引）も使わず残余フィルタになる `WHERE` の `OPTIONAL` 項を `UNINDEXED_OPTIONAL_PREDICATE` で拒否する（`allow_residual_optional = true` で明示許可。単一列索引を持たない `FROM <stream>`・`dead_letters()`・`scheduled_events()`・`system.*`、および `HAVING` の `OPTIONAL` は対象外）。
+     * 書き込み・発行・決着を 1 つ以上含む `[[batch_tx]]` と `[[interactive_tx]]` について、すべての `OPTIONAL` を省略した**最小極**で主キー・`UNIQUE`・ビットマップ索引・`TIME KEY`・Stream 範囲のいずれも使わない全件走査（`FULL_SCAN_IN_RW_TX`）および参照先に索引のない `LINK` 横断 `WHERE`（`PATH_PREDICATE_UNNARROWED`）を拒否する（`allow_full_scan = true` で明示許可）。続けて、すべての `OPTIONAL` を有効化した**最大極**で複数ビットマップ索引の和集合となる広い競合範囲・`NOT` / `!=` / `NOT IN` ビットマップ・単一行引きでない `LINK` 被参照テーブルの削除や主キー更新（`WIDE_BITMAP_CONFLICT_IN_RW_TX`、`allow_wide_index_conflict = true` で明示許可）、`TENANT KEY` オブジェクト（テーブル・Stream・Queue）への `tenant = "none"` の通常 SQL 読み書き・同期発行（`MISSING_TENANT_ACCESS`）、操作の `tenant` と異なる `TENANT TYPE` のオブジェクトへの直接読み書き・同期 `EMIT`（`TENANT_MISMATCH`）、および同一一括トランザクション内の `LINK ... ENFORCED` 依存逆順の `DELETE` / `TRUNCATE` を拒否する。
+     * `[[query]]` を含むすべての通常テーブル・Append-Only テーブル読み取りについて、どの索引（主キー・`UNIQUE`・単一列ビットマップ索引・`TIME KEY`・パート内転置ビットマップ索引・双方向リンク索引）も使わず残余フィルタになる `WHERE` の `OPTIONAL` 項を `UNINDEXED_OPTIONAL_PREDICATE` で拒否する（`allow_residual_optional = true` で明示許可。単一列索引を持たない `FROM <stream|queue>`・`dead_letters()`・`scheduled_events()`・`completed_events()`・`system.*`、および `HAVING` の `OPTIONAL` は対象外）。
   3. **キー順カーソルページングの全分岐検査：** `paginated = true` の `SELECT` が[ページング](api.ja.md#ページング)の条件を満たし、静的な `ORDER BY` または [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) の**すべてのソート分岐**で [`EXPLAIN`](sql.ja.md#explain) の `key_ordered` が `TRUE` になることを確かめる。ヒープページング（`key_ordered = FALSE`）になる分岐がある場合は `UNINDEXED_PAGINATION` で拒否する（全分岐の許可は `allow_unindexed_page = true`、特定のソート分岐ラベルだけの局所許可は `allow_unindexed_page_branches = ["<ラベル>", ...]`）。
-  4. **未購読 `EMIT`（Dead Emit）と Stream 列整合性の検査：** SQL の `EMIT`（`EMIT ASYNC INTO` を含む）、構造化 `emit` ステップ、および `schema.sql` 内の `CREATE SCHEDULE`（グローバル Stream のみ対象）について、対象 Stream を購読する `CREATE CONSUMER` が 1 つ以上宣言されていることを確かめ、0 個の場合は `DEAD_EMIT_UNSUBSCRIBED` で拒否する（`allow_unsubscribed_emit = true` または `[schedule_policy]` で明示許可。多段階の DDL ロールアウトを妨げないよう [`osmia migrate validate`](migrations.ja.md#osmia-migrate-validate) ではエラーにしない）。あわせて、`EMIT ASYNC INTO` / `emit`（`async = true`）の対象が `TENANT KEY` Stream である場合は `TENANT KEY` 列が明示されていること（グローバル Stream も対象にでき、その場合は `TENANT KEY` 列を持たない）、`async = true` で時刻指定句を併用していないこと、ならびに構造化 `emit` / `dead_letter` ステップの列存在・省略不可通常列・予約 `_` 始まりヘッダ拒否を確かめる。
-  5. **`ROLE` / `GRANT` / `TENANT` 最小権限の検査：** ロールの継承閉包（32 段以内）と組み込みロール（`admin`、`read_all`、`monitor`）を展開し、操作の `tenant`・`bound_jwt` 指定（`tenant = "<名前空間>.<型名>"` のときの非 `SHARED` 非テナント表およびグローバル Stream への直接読み書き遮断と、`bound_jwt = false` での送信元 `TENANT TYPE` に対する `ANY TENANT`、`bound_jwt = true` での `EMIT ASYNC INTO` / `ACK` / `NAK` / `DEFER` / `TERM` / `PURGE SUBJECT` 禁止とシステムビュー閲覧範囲制限、`tenant = "none"` のときの Shard 0 制約および横断 `Query` での対象 `TENANT TYPE` に対する `CROSS TENANT SELECT`）と、`OPTIONAL` 最大極を含む全参照オブジェクト（`LINK` たどり先の `SELECT` 権限、および宛先 `TENANT TYPE` の `ANY TENANT` を要求しない `EMIT ASYNC INTO` 対象 Stream の `EMIT` 権限を含む）の必要権限を満たすことを確かめる。
+  4. **未購読 `EMIT`（Dead Emit）とイベント列整合性の検査：** SQL の `EMIT`（`EMIT ASYNC INTO` を含む）、構造化 `emit` ステップ、および `schema.sql` 内の `CREATE SCHEDULE` のうち、対象が **Stream** であるものについて、その Stream を購読する `CREATE CONSUMER` が 1 つ以上宣言されていることを確かめ、0 個の場合は `DEAD_EMIT_UNSUBSCRIBED` で拒否する（`allow_unsubscribed_emit = true` または `[schedule_policy]` で明示許可。対象が **Queue** である場合はそれ自身が消費窓口を持つため `DEAD_EMIT_UNSUBSCRIBED` にはならない。また多段階の DDL ロールアウトを妨げないよう [`osmia migrate validate`](migrations.ja.md#osmia-migrate-validate) ではエラーにしない）。あわせて、`EMIT ASYNC INTO` / `emit`（`async = true`）の対象が `TENANT KEY` Stream・Queue である場合は `TENANT KEY` 列が明示されていること（グローバル対象では `TENANT KEY` 列を持たない）、`async = true` で時刻指定句を併用していないこと、ならびに構造化 `emit` / `dead_letter` ステップの列存在・省略不可通常列・ヘッダキー規則を確かめる。
+  5. **`ROLE` / `GRANT` / `TENANT` 最小権限の検査：** ロールの継承閉包（32 段以内）と組み込みロール（`admin`、`read_all`、`monitor`）を展開し、操作の `tenant`・`bound_jwt` 指定（`tenant = "<名前空間>.<型名>"` のときの非公開 `GLOBAL` オブジェクトへの直接読み書き遮断と、`bound_jwt = false` での送信元 `TENANT TYPE` に対する `ANY TENANT`、`bound_jwt = true` での `EMIT ASYNC INTO` / `ACK` / `NAK` / `DEFER` / `TERM` / `PURGE SUBJECT` 禁止とシステムビュー閲覧範囲制限、`tenant = "none"` のときの通常 SQL の Global Shard 制約および `CROSS TENANT` クエリでの全参照 `TENANT TYPE` に対する `CROSS TENANT SELECT`）と、`OPTIONAL` 最大極を含む全参照オブジェクト（`LINK` たどり先の `SELECT` 権限、Stream 上の `SUBSCRIBE` 権限、Queue の各権限、および宛先 `TENANT TYPE` の `ANY TENANT` を要求しない `EMIT ASYNC INTO` 対象の `EMIT` 権限を含む）の必要権限を満たすことを確かめる。
 * **上限、出力、終了コード：**
   * カタログ全体は `64 MiB`、1 つの `.toml` ファイルは `16 MiB`、マニフェストと参照 SQL ファイルの合計は `64 MiB`、操作数は `10,000` 個、1 トランザクションのステップ数は `1,000` 個までとし、超過は `SIZE_LIMIT_EXCEEDED` とする。
   * 警告は持たない（[警告を返さない](errors-and-logs.ja.md#警告を返さない)）。違反が 1 つでもあればすべての対象を検査したうえでエラー（リテラルなどのデータの値は一切含めない。[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）を出力して終了コード `1` で終了する（`--format json` では `path`・`line`・`column`・`operation`・`step`・`reason`・`check_code`・`message` を持つ JSON Lines を標準出力へ書く）。
-  * すべての証明を通過した場合は終了コード `0` で終了し、`--format json` では `name` の UTF-8 バイト順に正規化された決定論的な正規 JSON IR（`schema_version: 1`。各操作の `tag`、`tenant`（`"<名前空間>.<型名>"` または `"none"`）と `bound_jwt`、順序付き `steps`、各 SQL ステップの `fingerprint`・3 値状態の `params`・`optional_groups`・`sort_switch` 分岐一覧と分岐別 `key_ordered`・再帰的型記述子を持つ `columns`・`reads`、構造化 `emit` ステップの `async`、`subscribed_consumers`、`required_privileges`、`opt_ins`、ならびに対象テーブル・Stream の `TENANT KEY` 列・`TENANT TYPE`・制約・リンク一覧と Stream 列スキーマを含む）を標準出力へ書き出す（[静的クエリ検証と型付きコード生成](sdk.ja.md#静的クエリ検証と型付きコード生成)、[互換性](operations.ja.md#互換性)）。
+  * すべての証明を通過した場合は終了コード `0` で終了し、`--format json` では `name` の UTF-8 バイト順に正規化された決定論的な正規 JSON IR（`schema_version: 1`。各操作の `tag`、`tenant`（`"<名前空間>.<型名>"` または `"none"`）と `bound_jwt`、順序付き `steps`、各 SQL ステップの `fingerprint`・3 値状態の `params`・`optional_groups`・`sort_switch` 分岐一覧と分岐別 `key_ordered`・再帰的型記述子を持つ `columns`・`reads`、構造化 `emit` ステップの `async`、`subscribed_consumers`、`required_privileges`、`opt_ins`、ならびに対象テーブル・Stream・Queue のスコープ・`TENANT KEY` 列・`TENANT TYPE`・制約・リンク一覧と Stream・Queue 列スキーマを含む）を標準出力へ書き出す（[静的クエリ検証と型付きコード生成](sdk.ja.md#静的クエリ検証と型付きコード生成)、[互換性](operations.ja.md#互換性)）。
+
+## `osmia auth check` と `osmia auth sync`
+
+```sh
+# schema.sql と issuers.toml（または環境別ディレクトリ issuers/）の整合を静的に検査する
+osmia auth check
+osmia auth check --schema schema.sql --issuers issuers/
+
+# 実行環境の環境変数を解決し、接続先サーバーの TOKEN ISSUER を宣言と原子的に一致させる
+osmia auth sync --addr 10.0.0.11:7600 --issuers issuers.toml
+osmia auth sync --addr 10.0.0.11:7600 --issuers issuers/staging.toml --dry-run
+```
+
+```toml
+version = 1
+
+[[token_issuer]]
+name         = "customer_portal_auth"
+issuer       = { env = "PORTAL_JWT_ISSUER" }
+jwks_url     = { env = "PORTAL_JWT_JWKS_URL" }
+audience     = { env = "PORTAL_JWT_AUDIENCE" }
+roles        = ["portal_member", "portal_viewer"]
+role_claim   = "osmia_roles"
+tenant_type  = "billing.workspace_id"
+tenant_claim = "workspace_id"
+
+[[token_issuer]]
+name     = "billing_bff_workload"
+issuer   = "https://accounts.google.com"
+jwks_url = "https://www.googleapis.com/oauth2/v3/certs"
+audience = { env = "BFF_JWT_AUDIENCE" }
+subject  = { env = "BFF_SERVICE_ACCOUNT_SUB" }
+roles    = ["billing_service"]
+```
+
+環境ごとに異なる外部 JWT 発行元（[`TOKEN ISSUER`](security.ja.md#外部の認証基盤が発行する-jwt)）だけを専用 TOML マニフェスト `issuers.toml` で宣言し、スキーマ宣言とのオフライン整合検査（`osmia auth check`）と、稼働中サーバーへの追加・更新・削除の単一 `ExecuteCatalogTx` 収束（`osmia auth sync`）を行う（実装する Milestone で [`defs/cli.txtpb`](../../defs/cli.txtpb) に加える）。
+
+* **発行元マニフェスト（`issuers.toml`）：**
+  * 未知フィールドを拒否する厳格な TOML v1.0.0 で記述する。最上位には必須の `version = 1` と、0 個以上の `[[token_issuer]]` 配列（省略時は空配列＝登録済み `TOKEN ISSUER` なし）だけを置く。文字列リテラル内の暗黙の変数展開（`"${VAR}"` など）は行わない。
+  * **静的リテラル必須の項目（スキーマ契約）：** 環境変数に依存せず CI で `schema.sql` との整合を確定できるよう、次の項目は静的な TOML 文字列または文字列配列だけで書き、`{ env = ... }` は受け付けない。
+    * `name`（必須）：インスタンス内の発行元名（[名前の規則](limits.ja.md#名前の規則)）。同じマニフェストファイル内での重複はエラーとする。
+    * `roles`（必須）：1 要素以上・重複なし・空文字なしのロール名配列（`["...", ...]`）。各要素が組み込みロールまたは `--schema` で宣言されたロールとして存在しなければならない。
+    * `tenant_type`（省略可）：JWT を縛る[テナント型](types.ja.md#テナント型)名（`"<名前空間>.<型名>"`、`.` なしは `"public.<型名>"`）。`tenant_claim` と対称必須（両方指定するか両方省略するかのどちらかのみ）とする。
+  * **環境変数参照を許す項目（環境別座標）：** 必須の `issuer`・`jwks_url`・`audience`、および省略可能な `subject`・`role_claim`・`tenant_claim` は、空でない文字列リテラル `"..."` または単一キー `env` だけを持つインラインテーブル `{ env = "<変数名>" }`（`<変数名>` は `^[A-Z_][A-Z0-9_]*$`）のどちらかで書く（省略した任意項目は `NULL` となる）。
+* **`osmia auth check`（ファイル専用）：**
+  * サーバーにもデータディレクトリにも触れず、設定ファイルや `OSMIA_FORMAT` 以外の環境変数は読まない。受け付けるフラグは `--schema <パス>`（既定値：`./schema.sql`。1 つのファイル、または `.sql` を置いたディレクトリ）、`--issuers <パス>`（既定値：`./issuers.toml`。1 つの `.toml` ファイル、または `.toml` ファイルを置いたディレクトリ。ディレクトリは `.` で始まる名前とシンボリックリンクを除いて再帰的に名前の順でたどる）、および `--format <table|json>`（環境変数 `OSMIA_FORMAT`。既定値は標準出力が端末なら `table`、それ以外は `json`）だけとし、それ以外のフラグや位置引数は終了コード `3` のエラーとする。
+  * `--schema` をメモリ上の空のカタログへ読み込み、`--issuers` の**各 `.toml` ファイルをそれぞれ独立した 1 環境の完全な発行元集合として**検査する（`issuers/staging.toml` と `issuers/prod.toml` に同名の `[[token_issuer]]` があってよい）。TOML 構文と型、`name` の規則とファイル内一意性、`roles` と `tenant_type` のカタログ上の存在、`tenant_type` と `tenant_claim` の対称性、`{ env = "<変数名>" }` の変数名規則、リテラルで書かれた `jwks_url` のスキーム規則、および同一ファイル内で `(issuer, audience)` が静的に一致する要素間（同じ文字列リテラルどうし、または同じ `{ env = "<変数名>" }` どうし）の `subject` 排他規則（[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）をすべて確かめる。
+  * カタログ全体は `64 MiB`、1 つの `.toml` ファイルは `16 MiB` までとする（超過は `SIZE_LIMIT_EXCEEDED`）。問題がなければ何も出力せず終了コード `0` で終了し、問題があればすべての対象ファイルを検査したうえでリテラル値や環境変数の値を一切含めないエラー（`--format json` では `path`・`line`・`column`・`issuer`・`reason`・`message` を持つ JSON Lines。[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）を標準出力へ書いて終了コード `1` で終了する（ファイルの読み取り失敗は標準エラー出力へ書いて終了コード `1`）。
+* **`osmia auth sync`（リモート操作）：**
+  * [リモート操作コマンド共通](#リモート操作コマンド共通)のオプション（インスタンス全体のカタログ操作であるため、`--tenant` / `OSMIA_TENANT` の指定は終了コード `3` のエラー）、`--issuers <ファイル>`（既定値：`./issuers.toml`。異なる環境のマニフェストを誤って合算しないよう**単一ファイルのみ**を受け付け、ディレクトリ指定は終了コード `3` のエラー）、および `--dry-run` だけを受け付ける。それ以外のフラグや位置引数は終了コード `3` のエラーとする。
+  * 接続を始める前にファイル（上限 `16 MiB`）を検証し、すべての `{ env = "<変数名>" }` をプロセスの環境変数から解決する。参照された環境変数が未設定または空文字列である場合は、変数名だけを標準エラー出力へ書いて何も送らずに終了コード `3` で終了する。解決後の全項目について `jwks_url` スキーム規則とファイル内の `(issuer, audience)` 排他規則を検証し、違反があれば何も送らずに終了コード `1` で終了する。
+  * 公開している `Query` RPC で [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) を読み（`admin` ロールが必要）、マニフェストの発行元集合を正本として差分を計算する。
+    * マニフェストにだけある発行元 → 新規作成（`created`：`CREATE TOKEN ISSUER`）
+    * 両方にあり、正規化後の 8 項目の実効値がすべて一致する発行元 → 変更なし（`unchanged`：文を送らず、既存の接続も各ノードの JWKS 鍵キャッシュも維持する）
+    * 両方にあり、`issuer` が同じで他の 1 項目以上が異なる発行元 → 更新（`updated`：`ALTER TOKEN ISSUER`。`jwks_url` が同じなら JWKS 鍵キャッシュを維持し、その発行元名の既存接続を切断する）
+    * 両方にあり、`issuer` 自体が異なる発行元 → 更新（`updated`：同じトランザクション内の `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER`）
+    * DB にだけあり、マニフェストにない発行元 → 削除（`dropped`：`DROP TOKEN ISSUER`）
+  * 変更または削除が 1 件以上ある場合は、排他規則の中間衝突が起きないようすべての `DROP TOKEN ISSUER` を先頭に並べたうえで `ALTER TOKEN ISSUER` と `CREATE TOKEN ISSUER` を続くステップにまとめ、**1 回の `ExecuteCatalogTx` で原子的に適用**する（最後の `admin` 認証手段が失われる場合の `INVALID_STATE` や、接続先に未適用のロール・テナント型を参照した場合の `OBJECT_NOT_FOUND` はサーバーが拒否し、何も変更されない）。`--dry-run` を指定した場合は `ExecuteCatalogTx` を `dry_run = true` で実行して接続先カタログとの整合と最後の `admin` 保護を確かめ、何も確定しない。すべて `unchanged` で `dropped` も空の場合は、`ExecuteCatalogTx` を送らずに終了する。
+  * 完了時（`--dry-run` を含む）、`--format json` では `dry_run`（真偽値）と名前順に整列した文字列配列 `created`・`updated`・`dropped`・`unchanged` を持つ 1 つの JSON オブジェクトを 1 行で標準出力へ書いて終了コード `0` で終了する。
 
 ## `osmia version`
 
@@ -352,7 +433,7 @@ osmia version --format json
 ## 安全規則と終了コード
 
 * 影響が大きい対人操作（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia finalize`、`osmia cluster remove`）は、対象や影響内容を表示して確認プロンプトを求める。
-* `--dry-run` に対応するコマンド（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`）は、事前検査と対象件数・内訳の表示だけを行い、実行せずに終了する。`osmia migrate up` の `--dry-run` は、`ExecuteTx` の `dry_run = true` で検証だけを行い何も確定しない（[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)）。
+* `--dry-run` に対応するコマンド（`osmia dlq redrive`、`osmia dlq delete`、`osmia import --tenant <型名>:<ID> --replace`、`osmia auth sync`）は、事前検査と対象件数・内訳の表示だけを行い、実行せずに終了する（`osmia auth sync --dry-run` は `ExecuteCatalogTx` の `dry_run = true` で接続先カタログ上での成否まで検証する）。`osmia migrate up` の `--dry-run` は、接続先サーバーのスナップショットとインメモリ・オーバーレイ上で未適用ファイルを連続検証し、何も確定しない（[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)）。
 * 非対話環境（スクリプトや CI）では確認プロンプトを自動で承認せずエラー終了する。確認を省略する場合は `--yes` を明示する。
 * 終了コードの一覧は [`defs/cli.txtpb`](../../defs/cli.txtpb)（`exit_codes`）にある。
 

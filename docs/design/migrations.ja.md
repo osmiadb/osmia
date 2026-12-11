@@ -70,15 +70,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 ```
 
 * 宣言は、1 つのファイルか、`.sql` のファイルを置いたディレクトリである。
-* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TENANT TYPE`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
+* 宣言に書ける文は、`CREATE SCHEMA`、`CREATE TYPE`、`CREATE TENANT TYPE`、`CREATE TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE STREAM`、`CREATE QUEUE`、`CREATE CONSUMER`、`CREATE SCHEDULE`、`CREATE ROLE`、`GRANT` である。
 * 次のものを書いた場合は、エラーとする。
-  * 上記以外の文。`ALTER`、`DROP`、DML、トークンの文、トークンの発行元の文を含む
+  * 上記以外の文。`ALTER`、`DROP`、DML、トークンの文、トークン発行元の文を含む
   * `IF NOT EXISTS`、`IN BACKGROUND`、パラメータ（`$<名前>`）
-* 文の順に、意味はない。道具は、名前空間、ロール、名目型、テーブル、Stream、Consumer、Schedule、権限の順に読む（テーブルどうしが `LINK` で循環参照する場合も、宣言内の `CREATE TABLE` の順によらず解釈する）。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
+* 文の順に、意味はない。道具は、名前空間、ロール、名目型、テーブル、Stream、Queue、Consumer、Schedule、権限の順に読む（テーブルどうしが `LINK` で循環参照する場合も、宣言内の `CREATE TABLE` の順によらず解釈する）。ディレクトリの中の、ファイルの分け方と名前にも、意味はない。
 * コメントは書ける。コメントは、意味を持たない。
-* トークンは、宣言に書かない。値が秘密であるためである。作る文は、マイグレーションのファイルにも書けない（[マイグレーションのファイル](#マイグレーションのファイル)）。
-* トークンの発行元は、宣言に書かない。環境ごとに値が違うためである。発行元の文は、手で書くファイルに書ける。
-* Consumer の `start_at` は、宣言に書ける。`diff` は、`CREATE CONSUMER` を書くときにだけ、その値を使う。作成の後は、比べない。`start_at` は、作成のときにだけ働くためである（[`CREATE CONSUMER`](consumers.ja.md#create-consumer)）。
+* トークン（`CREATE TOKEN` / `DROP TOKEN`）とトークン発行元（`CREATE TOKEN ISSUER` / `ALTER TOKEN ISSUER` / `DROP TOKEN ISSUER`）は、宣言にも共有のマイグレーションファイルにも書けない（[マイグレーションのファイル](#マイグレーションのファイル)）。トークンの値は秘密であり、トークン発行元の URL や `audience`・`subject` は環境（開発・ステージング・本番・複製環境）ごとに異なるためである。ロール・権限・オブジェクト設定の正本は全環境共通の `schema.sql` に一本化し、トークン発行元だけは専用マニフェスト `issuers.toml` で管理して CI の [`osmia auth check`](cli.ja.md#osmia-auth-check-と-osmia-auth-sync) で `schema.sql` との整合を検査し、各環境で [`osmia auth sync`](cli.ja.md#osmia-auth-check-と-osmia-auth-sync) によって同期する。
+* Consumer の初期位置 `START AT` 句は、宣言に書ける。`diff` は、`CREATE CONSUMER` を書くときにだけその句を使う。作成の後は比べない。`START AT` は作成のときにだけ働くためである（[`CREATE CONSUMER`](consumers.ja.md#create-consumer)）。
 
 ### 定義の比べ方
 
@@ -89,9 +88,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 * 宣言で名前を書かなかった制約は、種類と定義で対応させる。
 * 次のものは、比べない。
   * 列の並び。並びを変える文が、ないためである
-  * Consumer の `start_at`
+  * Consumer の `START AT`
   * 行とイベント
-  * トークン、トークンの発行元
+  * トークン、トークン発行元
 
 ## マイグレーションのファイル
 
@@ -104,7 +103,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 * 次のものは、書けない。
   * `BEGIN`、`COMMIT`、`ROLLBACK`
   * 運用制御の文
-  * `CREATE TOKEN`。トークンの値を受け取る手段が、ないためである
+  * トークンの文（`CREATE TOKEN`、`DROP TOKEN`）およびトークン発行元の文（`CREATE TOKEN ISSUER`、`ALTER TOKEN ISSUER`、`DROP TOKEN ISSUER`）。環境固有の認証設定を全環境共通のマイグレーション履歴に混入させないためである（[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）
   * パラメータ（`$<名前>`）
 * この規則は、CLI が確かめる。`validate` と `up` は、何かを適用する前に、すべての未適用のファイルについて確かめる。
   * CLI が見るのは、文の区切り、文の先頭の語、文の末尾の `IN BACKGROUND`、パラメータの有無である。文法の全体は、適用する先が確かめる。
@@ -157,21 +156,21 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 
 | 差 | `diff` がすること |
 | --- | --- |
-| 宣言にだけある、名前空間、名目型、テーブル、Stream、Consumer、Schedule、ロール、権限 | 作る文を書く |
-| 宣言にだけある列 | `ADD COLUMN` を書く。テーブルでジョブになる種類の列は `IN BACKGROUND` を付け、既存の Stream に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
-| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更はテーブルでは `IN BACKGROUND` を付け、Stream では止まる）。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
-| `NULL` を許さないようにする変更 | テーブルでは `IN BACKGROUND` を付けて変える文を書く。Stream では変える文がないため止まる |
-| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | テーブルでは `ALTER TABLE ... ADD ... IN BACKGROUND` を書く。既存の Stream への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER STREAM ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
-| Stream、Consumer、Schedule の、変更できる設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
-| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER TABLE ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM } ... DROP CONSTRAINT <制約名>`） |
+| 宣言にだけある、名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、ロール、権限 | 作る文を書く |
+| 宣言にだけある列 | `ADD COLUMN` を書く。テーブルでジョブになる種類の列は `IN BACKGROUND` を付け、既存の Stream・Queue に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
+| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更はテーブルでは `IN BACKGROUND` を付け、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。`TIMESTAMP` のタイムゾーンの引数の変更。生成列を普通の列にする変更。テーブルと列の `TTL` の違い | 変える文を書く |
+| `NULL` を許さないようにする変更 | テーブルでは `IN BACKGROUND` を付けて変える文を書く。Stream・Queue では変える文がないため止まる |
+| 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| STREAM \| QUEUE } ... ADD LINK ...` を書く。それ以外（索引、強制リンク `LINK ... ENFORCED`、ユニーク制約、既存テーブルへの `CHECK` 制約）は `ALTER TABLE ... ADD ... IN BACKGROUND` を書く（既存の通常テーブルに構成列の索引と `LINK ... ENFORCED` の両方を足す場合は、[リンクと索引](tables.ja.md#リンクと索引)の前提条件を満たすため `ADD INDEX (<列>) IN BACKGROUND` のファイルを `ADD LINK ... ENFORCED IN BACKGROUND` のファイルより先に出す）。既存の Stream・Queue への `CHECK` 制約は、同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる場合のみ `ALTER { STREAM \| QUEUE } ... ADD CHECK` を書き、既存の列を参照する場合は止まる |
+| Stream、Queue、Consumer、Schedule の、変更できる設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値を書く |
+| ディレクトリの側にだけある、索引、リンク（`LINK`）、制約、権限、ロール、名目型、空の名前空間 | 消す文を書く（索引は `ALTER TABLE ... DROP INDEX (<列>)`、リンクは `ALTER { TABLE \| STREAM \| QUEUE } ... DROP LINK <リンク名>`、制約は `ALTER { TABLE \| STREAM \| QUEUE } ... DROP CONSTRAINT <制約名>`。強制リンクとその構成列の索引を一緒に消すときに `DEPENDENTS_EXIST` にならないよう、`DROP LINK` を `DROP INDEX` より先に並べる） |
 | 名目型の基底型またはテナント型かどうか（`CREATE TYPE` と `CREATE TENANT TYPE`）の違い | 古い型を消す文と、新しい定義で作る文を書く（使っている列や権限が残っていれば、検証の段階で止まる） |
-| ディレクトリの側にだけある、テーブル、列、Stream、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
+| ディレクトリの側にだけある、テーブル、列、Stream、Queue、Consumer、Schedule | 利用者の指定を求める（[名前の変更と削除](#名前の変更と削除)） |
 | 変える文がない属性の違い | 利用者の指定を求める。`--drop` で指定された場合は、消す文と、作り直す文を書く |
-| 名前が同じで、定義が違うリンク（`LINK`）または制約 | 止まる。宣言で、新しい名前を付ける |
+| 名前が同じで、定義が違うリンク（`LINK`、`ENFORCED` の有無の違いを含む）または制約 | 止まる。宣言で、新しい名前を付ける |
 | `NULL` を許さず、既定値も、生成の式も、`AUTO_INCREMENT` も持たない列の追加 | 止まる。足す文が、ないためである |
 
 * どの操作がすぐ終わり、どの操作がジョブになるかは、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。
-* 変える文がない属性とは、主キー、`TENANT KEY`、`SHARED`、Append-Only テーブルの `APPEND ONLY`・`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY`、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Stream の `retention`、Consumer が購読する Stream、Schedule の発行先 Stream である。
+* 変える文がない属性とは、主キー、`TENANT KEY`、`SHARED`、Append-Only テーブルの `APPEND ONLY`・`TIME KEY`・`DEDUP KEY`・`SUBJECT KEY`、オブジェクトの種別（`STREAM` と `QUEUE` の違いなど）、上の表にない型の変更、生成列の式、`AUTO_INCREMENT`、Consumer が購読する Stream、Schedule の発行先オブジェクトである。
 * 名前が同じで定義が違うリンクや制約を、消して作り直す文は、書かない。作るジョブが終わるまで、リンクや制約がない状態になるためである。ジョブが失敗すると、ないまま残る。
   * 新しい名前を付けると、`diff` は、新しいものを作る文を先に、古いものを消す文を最後に書く。
 * 同じ `diff` で作るテーブルの索引とリンクは、`CREATE TABLE`（または `CREATE APPEND ONLY TABLE`）の中に直接書く（新しいテーブルどうしが互いに `LINK` で指し合う場合は、循環を切る側のリンクを同じファイルの `ALTER TABLE ... ADD LINK` で書く）。
@@ -179,17 +178,17 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 
 ### 名前の変更と削除
 
-テーブル、列、Stream、Consumer、Schedule は、消すとデータを戻せないか、定期処理が止まる（[削除](schema-changes.ja.md#削除)）。定義の差からは、名前を変えたのか、消して足したのかを、見分けられない。そのため、`diff` は推測しない。利用者が、指定する。
+テーブル、列、Stream、Queue、Consumer、Schedule は、消すとデータを戻せないか、定期処理が止まる（[削除](schema-changes.ja.md#削除)）。定義の差からは、名前を変えたのか、消して足したのかを、見分けられない。そのため、`diff` は推測しない。利用者が、指定する。
 
 | 指定 | 意味 |
 | --- | --- |
-| `--rename <古い名前>=<新しい名前>` | 名前を変えた。`diff` は、名前を変える文を書く。テーブル、Stream、およびテーブルと Stream の列に使える |
-| `--drop <名前>` | 消す。`diff` は、消す文を書く。テーブル、Stream、テーブルと Stream の列、Consumer、Schedule に使える |
+| `--rename <古い名前>=<新しい名前>` | 名前を変えた。`diff` は、名前を変える文を書く。テーブル、Stream、Queue、およびテーブル・Stream・Queue の列に使える |
+| `--drop <名前>` | 消す。`diff` は、消す文を書く。テーブル、Stream、Queue、テーブル・Stream・Queue の列、Consumer、Schedule に使える |
 
 * どちらの指定もない場合、`diff` は止まる。止まるときは、そのまま実行できる形で、足りない指定を表示する。
-* 名前は、テーブル、Stream、Consumer、Schedule では `[<名前空間>.]<名前>` と書く。列では `[<名前空間>.]<テーブルまたは Stream>.<列>` と書く。
+* 名前は、テーブル、Stream、Queue、Consumer、Schedule では `[<名前空間>.]<名前>` と書く。列では `[<名前空間>.]<オブジェクト>.<列>` と書く。
   * 2 通りに読める場合は、エラーとする。名前空間から書く。
-  * `<新しい名前>` には、名前空間もテーブル・Stream 名も付けない。
+  * `<新しい名前>` には、名前空間も親オブジェクト名も付けない。
 * 宣言にもある名前を `--drop` で指定すると、作り直しになる。`diff` は、古いものを消す文と、宣言のとおりに作る文を書く。変える文がない属性は、この方法で変える。
   * 作り直すと、そのオブジェクトのデータは消える。Consumer では、配信の位置と DLQ が消える。
 * 差に使われなかった指定は、エラーとする。
@@ -241,8 +240,8 @@ osmia migrate diff drop_balance --drop accounts.balance    # リリース 2
 
 | 注意 | 対象の文 |
 | --- | --- |
-| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP CONSUMER`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、Stream の保持を短くする変更 |
-| `data_dependent`（既存の行によって失敗する） | リンク（`LINK`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
+| `data_loss`（データが消える） | `DROP TABLE`、`DROP COLUMN`、`DROP STREAM`、`DROP QUEUE`、`DROP CONSUMER`、`TRUNCATE`、`DELETE`、`PURGE TENANT`、Stream・Queue・DLQ・完了記録の保持期間や容量上限を短くする変更 |
+| `data_dependent`（既存の行によって失敗する） | 強制リンク（`LINK ... ENFORCED`）・ユニーク制約・`CHECK` 制約の追加、`NULL` を許さないようにする変更、`STRING` から `STRING` 基底のテナント型への変更、DML のジョブ |
 | `incompatible`（古い版のアプリの文が失敗する） | `DROP`、`RENAME`、リンクと制約の追加、`REVOKE`、`DROP EXPRESSION` |
 
 * 注意は、表示するだけである。コマンドの成功と失敗を、変えない。
@@ -255,7 +254,7 @@ osmia migrate new fill_customer_name
 ```
 
 * `new` は、空のファイルを作り、版の一覧に足す。版は、道具が付ける。
-* 手で書くのは、定義の差から作れない変更である。データの変更（`TENANT KEY` を宣言したテーブルの全テナント横断を含む `UPDATE ... IN BACKGROUND`、`DELETE ... IN BACKGROUND`、`INSERT ... SELECT ... IN BACKGROUND` など。[ジョブ](jobs.ja.md)）と、トークンの発行元の文が、これに当たる。
+* 手で書くのは、定義の差から作れないデータの変更（Global Shard 上の初期マスタ投入 DML や、`TENANT KEY` を宣言したテーブルの全テナント横断を含む `UPDATE ... IN BACKGROUND`、`DELETE ... IN BACKGROUND`、`INSERT ... SELECT ... IN BACKGROUND` など。[ジョブ](jobs.ja.md)）である。
 * `diff` が書いたファイルを、適用の前に手で直してもよい。
 * 手で書いた文が定義を変える場合は、宣言も手で直す。`validate` が、2 つが同じであることを確かめる。
 
@@ -291,7 +290,7 @@ osmia migrate rebase 20261130093000
 
 ## 記録
 
-適用した版は、利用者の名前空間の通常テーブルではなく、**Meta Raft のカタログ内のマイグレーション台帳**に記録し、読み取り専用のシステムビュー [`system.migrations`](system-views.ja.md#systemmigrations) として公開する（記録の置き場所を切り替える `--schema` オプションは持たない。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+適用した版は、利用者の名前空間の通常テーブルではなく、**Meta Shard のカタログ内のマイグレーション台帳**に記録し、読み取り専用のシステムビュー [`system.migrations`](system-views.ja.md#systemmigrations) として公開する（記録の置き場所を切り替える `--schema` オプションは持たない。[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 
 | 列 | 型 | 内容 |
 | --- | --- | --- |
@@ -302,17 +301,17 @@ osmia migrate rebase 20261130093000
 | `applied_at` | `TIMESTAMP` | 記録または確定したトランザクションの時刻 |
 | `job_id` | `Nullable(UUID)` | `IN BACKGROUND` のファイルの場合は、登録したジョブの ID |
 
-* マイグレーション記録の書き込み（`ExecuteTxRequest.migration`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）には `admin` ロールを要し、`tenant` を指定したリクエストや `dry_run = true` とは併用できない（`INVALID_REQUEST`）。通常の DML や `DROP TABLE` では書き換えも削除もできない。
+* マイグレーション記録の書き込み（`ExecuteCatalogTxRequest.migration`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）には `admin` ロールを要し、`dry_run = true` とは併用できない（`INVALID_REQUEST`）。通常の DML や `DROP TABLE` では書き換えも削除もできない。
 * **2 相コミットを使わない記録の一貫性：**
-  * **Meta Raft で実行するファイル（DDL、認証・権限の文、および `TENANT KEY` テーブルに対する全テナント横断 `IN BACKGROUND` DML ジョブの登録）：** ファイルの文と `ExecuteTxRequest.migration` の記録を、**同じ Meta Raft の 1 回の `ExecuteTx` で原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-  * **Shard 0 で実行する非テナントデータ DML のファイル（`SHARED` を含む非テナントテーブルへの通常 DML、および非テナントテーブルの `IN BACKGROUND` DML ジョブ登録）：** Meta Raft と Shard 0 の間の 2 相コミットを避けるため、① Meta Raft の `ExecuteTx` で対象 `(version, name, checksum)` を `'APPLYING'` 状態で予約し、② `(version, checksum)` から決定論的に導出した `idempotency_key`（TTL `7 days`）を付けて Shard 0 の `ExecuteTx` を実行し（未コミットが確実なエラーで失敗した場合は ① の `'APPLYING'` 予約を消して未適用に戻す）、③ 成功（および該当時の `job_id`）を Meta Raft の `ExecuteTx` で確定する。
+  * **Meta Shard で実行するファイル（DDL、認証・権限の文、および `TENANT KEY` テーブルに対する全テナント横断 `IN BACKGROUND` DML ジョブの登録）：** ファイルの文と `ExecuteCatalogTxRequest.migration` の記録を、**同じ Meta Shard の 1 回の `ExecuteCatalogTx` で原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
+  * **Global Shard で実行する非テナントデータ DML のファイル（`GLOBAL` テーブル・`SHARED` テーブル・グローバル Stream・グローバル Queue への通常 DML および単一シャード `IN BACKGROUND` DML ジョブ登録）：** Meta Shard と Global Shard の間の 2 相コミットを避けるため、① `ExecuteCatalogTx` で対象 `(version, name, checksum)` を `'APPLYING'` 状態で予約し、② `(version, checksum)` から決定論的に導出した `idempotency_key`（TTL `7 days`）を付けて Global Shard の `ExecuteTx` を実行し（未コミットが確実なエラーで失敗した場合は ① の `'APPLYING'` 予約を消して未適用に戻す）、③ 成功（および該当時の `job_id`）を `ExecuteCatalogTx` で確定する。
 
 版の状態は、次のとおりである。
 
 | 状態 | 条件 |
 | --- | --- |
 | `PENDING`（未適用） | `system.migrations` に行がない |
-| `APPLYING`（適用中） | Shard 0 データ DML ファイルの予約記録があり、Shard 0 での完了確定前である |
+| `APPLYING`（適用中） | Global Shard データ DML ファイルの予約記録があり、完了確定前である |
 | `APPLIED`（適用済み） | 確定済みの記録があり、`job_id` がないか、そのジョブが成功した |
 | `RUNNING`（実行中） | 確定済みの記録があり、そのジョブが動いている |
 | `PAUSED`（一時停止） | 確定済みの記録があり、そのジョブが一時停止している |
@@ -328,8 +327,8 @@ osmia migrate up
 
 `system.migrations` を読み、未適用のファイルを、版の順に、1 つずつ適用する。1 つのファイルの適用は、次の順である。
 
-1. Meta Raft のファイルは、ファイルの文と `ExecuteTxRequest.migration` を 1 回の Meta Raft `ExecuteTx` で実行して確定する。
-2. Shard 0 のデータ DML ファイルは、上の 3 段階（Meta Raft での `'APPLYING'` 予約 → 決定論的 `idempotency_key` による Shard 0 `ExecuteTx` → Meta Raft での完了確定）で適用する。
+1. Meta Shard のファイルは、ファイルの文と `ExecuteCatalogTxRequest.migration` を 1 回の `ExecuteCatalogTx` で実行して確定する。
+2. Global Shard のデータ DML ファイルは、上の 3 段階（`ExecuteCatalogTx` での `'APPLYING'` 予約 → 決定論的 `idempotency_key` による `ExecuteTx` → `ExecuteCatalogTx` での完了確定）で適用する。
 3. ジョブを登録した場合は、進み具合を表示しながら、完了を待つ。
 
 `system.migrations` に行がある版は、状態によって、次のように扱う。
@@ -337,10 +336,10 @@ osmia migrate up
 | 状態 | `up` がすること |
 | --- | --- |
 | `APPLIED` | 何もしない |
-| `APPLYING` | 同じ決定論的 `idempotency_key` で Shard 0 の `ExecuteTx` を送り直し（すでに Shard 0 で確定済みなら二重実行せず最初の応答を受け取り、未確定のエラーなら予約を消して止まる）、Meta Raft の記録を確定してから先へ進む |
+| `APPLYING` | 同じ決定論的 `idempotency_key` でGlobal Shardの `ExecuteTx` を送り直し（すでに確定済みなら二重実行せず最初の応答を受け取り、未確定のエラーなら予約を消して止まる）、`ExecuteCatalogTx` で記録を確定してから先へ進む |
 | `RUNNING` | 進み具合を表示しながら、完了を待つ |
 | `PAUSED` | 再開しない。一時停止していることを表示して、終わる |
-| `FAILED`（DDL のジョブ） | ジョブを登録し直す。新しい `job_id` を、同じ Meta Raft `ExecuteTx` で記録する |
+| `FAILED`（DDL のジョブ） | ジョブを登録し直す。新しい `job_id` を、同じ `ExecuteCatalogTx` で記録する |
 | `FAILED`（DML のジョブ） | `RESUME JOB` で、同じジョブを、止まった位置から続ける。登録し直さない |
 | `KILLED` | 何もしない。その版で止まる。その版のファイルを消すまで、毎回止まる |
 
@@ -354,25 +353,25 @@ osmia migrate up
 * 未適用のファイルの版が、記録済みの最も大きい版より大きい。小さい場合は、エラーとする。その場合は、`rebase` で版を付け直す。
   * 順を入れ替えて適用する指定は、持たない。順を変えて適用した結果は、`validate` が確かめた定義と、同じとは限らないためである。
 * 行がある版のファイルが、ディレクトリになくても、エラーにしない。その版は、状態にかかわらず、飛ばす。古い版のアプリと一緒に動かす場合と、強制終了した版をやめる場合が、あるためである。
-* `system.migrations` が空であり、かつ組み込み以外の名前空間、名目型、テーブル、Stream、Consumer、Schedule、ロール、`GRANT` のどれかがある DB には、適用しない。エラーとする。その場合は、`--baseline` を使う（[既存の DB に導入する](#既存の-db-に導入する)）。
+* `system.migrations` が空であり、かつ組み込み以外の名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、ロール、`GRANT` のどれかがある DB には、適用しない。エラーとする。その場合は、`--baseline` を使う（[既存の DB に導入する](#既存の-db-に導入する)）。
 
 途中で何か起きたときは、次のとおりである。
 
 | 起きたこと | 結果 | 運用者がすること |
 | --- | --- | --- |
-| 文が失敗した | そのファイルは、何も適用されない（Shard 0 データ DML の `'APPLYING'` 予約も消去される）。ファイルの名前、文の番号、`reason`、`message` を表示して止まる | ファイルを直して、もう一度 `up` |
-| コミットの前に、道具が止まった、または接続が切れた | Meta Raft のファイルは何も適用されない。Shard 0 データ DML で `'APPLYING'` が残った場合は次の実行が決定論的 `idempotency_key` で完結させる | もう一度 `up` |
+| 文が失敗した | そのファイルは、何も適用されない（データ DML の `'APPLYING'` 予約も消去される）。ファイルの名前、文の番号、`reason`、`message` を表示して止まる | ファイルを直して、もう一度 `up` |
+| コミットの前に、道具が止まった、または接続が切れた | Meta Shard のファイルは何も適用されない。データ DML で `'APPLYING'` が残った場合は次の実行が決定論的 `idempotency_key` で完結させる | もう一度 `up` |
 | コミットの結果が分からない | 次の実行が、`system.migrations`（および `'APPLYING'` 時は決定論的 `idempotency_key`）で判断して重複なく完結させる | もう一度 `up` |
 | ジョブの途中で、道具が止まった | ジョブは続く。次の実行が、記録した `job_id` で待ちを続ける | もう一度 `up` |
 | DDL のジョブが失敗した | 定義は、変更前のままである。ジョブのエラーを表示して止まる | データを直して、もう一度 `up` |
 | DML のジョブが失敗した | 確定した塊は、そのまま残る。ジョブのエラー（`failed_tenant` がある場合は `failed_tenant_type` とそのテナント ID も含む）を表示して止まる | 原因（該当テナントのデータなど）を直して、もう一度 `up`。同じジョブが続く |
 | ジョブを一時停止した | `up` は、待たずに終わる | `RESUME JOB` の後で、もう一度 `up` |
 | ジョブを強制終了した | `up` は、その版で止まる | その版のファイルを消す。変更がまだ必要なら、新しい版として足す |
-| 2 つの `up` が、同時に動いた | Meta Raft のマイグレーション台帳への書き込みが競合し、片方だけが適用する。もう片方は、`system.migrations` を読み直して続ける | — |
+| 2 つの `up` が、同時に動いた | Meta Shard のマイグレーション台帳への書き込みが競合し、片方だけが適用する。もう片方は、`system.migrations` を読み直して続ける | — |
 
 * 文が失敗した場合、ジョブが失敗した場合、一時停止または強制終了した版で止まった場合の終了コードは、`1` である。
-* `--dry-run` を付けると、未適用のファイルを、接続先サーバーの `ExecuteTx`（`dry_run = true`。[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)）で実行して検証だけを行い、何も適用しない。
-  * Meta Raft の未適用ファイルが続く区間は 1 回の Meta Raft `ExecuteTx(dry_run = true)` に束ねてオーバーレイカタログ上で順に検証し、先行する未適用 DDL がない Shard 0 データ DML ファイルは Shard 0 の `ExecuteTx(dry_run = true)` で検証する。確かめるのは、最初の `IN BACKGROUND` のファイル、または未適用 DDL の後に続く Shard 0 データ DML ファイルの手前までである（ジョブの結果や未確定 DDL の Shard 0 伝播に依存する後続ファイルは確かめない）。どの版まで確かめたかを、表示する。
+* `--dry-run` を付けると、未適用のファイル列を接続先サーバー上の読み取りスナップショットと 2 層のインメモリ・オーバーレイ（`(CatalogOverlay, GlobalShardOverlay)`）の上で連続実行して検証だけを行い、何も適用しない（[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)）。
+  * 即時完了する Meta Shard ファイル（`CREATE TABLE ... (...) SHARED` や `ADD COLUMN` などの DDL・権限変更）と、その直後に続く Global Shard の初期マスタ投入・データ更新 DML ファイルが混在する一連の未適用ファイルも、オーバーレイカタログと単一 Global Shard の Copy-on-Write ストレージオーバーレイを引き継いで途中で打ち切らずに通しで検証する。確かめるのは、最初の `IN BACKGROUND` ファイルの手前までである（バックグラウンドジョブによる全シャード走査の結果に依存する後続ファイルは確かめない）。どの版まで確かめたかを、表示する。
   * `APPLIED` でない版がある場合は、何も確かめない。その旨を表示する。
   * ジョブは登録されないので、バックグラウンドジョブによる既存の行の検証（一意性など）は行われない。
   * 未適用のファイルの注意（[注意の表示](#注意の表示)）を、表示する。
@@ -392,7 +391,7 @@ osmia migrate up --baseline 20261130120000
 2. ディレクトリが空の状態で `diff` を実行する。すべてを作るファイルが、1 つできる。
 3. `up --baseline <版>` を実行する。
 
-* `--baseline <版>` は、`<版>` 以下のファイルを、実行せずに、適用済みとして Meta Raft のマイグレーション台帳（`system.migrations`）に記録する。`system.migrations` が空の DB にだけ使える。
+* `--baseline <版>` は、`<版>` 以下のファイルを、実行せずに、適用済みとして Meta Shard のマイグレーション台帳（`system.migrations`）に記録する。`system.migrations` が空の DB にだけ使える。
 * 記録する前に、DB の定義が、`<版>` 以下のファイルを空の DB に適用した結果と同じであることを確かめる（[定義の比べ方](#定義の比べ方)）。違う場合は、違いを表示して、何も記録しない。
 * `<版>` より大きい版のファイルは、続けて、通常どおり適用する。
 * 新しく作る環境では、`--baseline` を付けない。同じファイルが、すべてを作る。
@@ -433,10 +432,10 @@ osmia schema inspect > schema.sql
 * DB の定義を、宣言の形の SQL で、標準出力に書く（[スキーマの宣言](#スキーマの宣言)）。
 * 出力は、宣言としてそのまま使える。
 * 次のものは、出力しない。
-  * トークン、トークンの発行元
+  * トークン、トークン発行元
   * 組み込みのロール、`system` の名前空間（[`system.migrations`](system-views.ja.md#systemmigrations) を含む）
   * 行とイベント
-  * Consumer の `start_at`。システムビューが、持たないためである
+  * Consumer の `START AT`。作成時の一回限りの初期位置であり、システムビューが持たないためである
 * 出力する順は、道具が宣言を読む順である。同じ種類の中では、名前の順とする。
 * 必要な権限は、システムビューを読む権限である（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 

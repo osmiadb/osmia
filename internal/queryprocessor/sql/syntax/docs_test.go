@@ -76,7 +76,7 @@ func parsesInFull(stmt string) bool {
 		return false
 	}
 	switch f[0] {
-	case "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "EXPLAIN", "EMIT", "CANCEL", "ACK", "NAK", "TERM":
+	case "SELECT", "WITH", "CROSS", "INSERT", "UPDATE", "DELETE", "EXPLAIN", "EMIT", "CANCEL", "ACK", "NAK", "TERM", "REDRIVE":
 		return true
 	case "CREATE", "DROP":
 		return len(f) > 1 && (f[1] == "TABLE" || f[1] == "SCHEMA" || f[1] == "TYPE" || f[1] == "STREAM" || f[1] == "APPEND" || f[1] == "CONSUMER" || f[1] == "TENANT" && len(f) > 2 && f[2] == "TYPE")

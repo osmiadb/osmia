@@ -1,6 +1,6 @@
 # 列指向ストレージ（Columnar Store）
 
-この文書は、Append-Only テーブル（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）のデータを保持する Columnar Store を定める。各 Data Shard の State Machine が、KV Store と Stream Store に並ぶ 3 つ目の投影先としてこれを使う（[責務と、その境界](architecture.ja.md#責務とその境界)）。
+この文書は、Append-Only テーブル（[Append-Only テーブル](tables.ja.md#append-only-テーブル)）のデータを保持する Columnar Store を定める。各データシャード（Global Shard および各 Tenant Shard）の State Machine が、KV Store と Stream Store に並ぶ 3 つ目の投影先としてこれを使う（[責務と、その境界](architecture.ja.md#責務とその境界)）。
 
 節ごとに、規範か参考かを示す。
 

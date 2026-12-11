@@ -65,6 +65,13 @@ func TestStatements(t *testing.T) {
 
 		// CREATE TABLE.
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id))", "(create-table t (column id INT64) (primary-key (id)))"},
+		{"CREATE TABLE t (id INT64, plan_id INT64, PRIMARY KEY (id), LINK plan (plan_id) TO plans ENFORCED)", "(create-table t (column id INT64) (column plan_id INT64) (primary-key (id)) (link plan (plan_id) plans enforced))"},
+		{"CREATE TABLE t (tenant_id workspace_id, id UUID, PRIMARY KEY (id)) TENANT KEY (tenant_id)", "(create-table t (column tenant_id (named workspace_id)) (column id UUID) (primary-key (id)) (tenant-key tenant_id))"},
+		{"CREATE TABLE plans (id plan_id, PRIMARY KEY (id)) SHARED", "(create-table plans (column id (named plan_id)) (primary-key (id)) shared)"},
+		{"CREATE APPEND ONLY TABLE logs (tenant_id workspace_id, ts TIMESTAMP, TIME KEY (ts)) TENANT KEY (tenant_id) TTL INTERVAL '30 days'", "(create-append-only-table logs (column tenant_id (named workspace_id)) (column ts TIMESTAMP) (tenant-key tenant_id) (time-key ts) (ttl (INTERVAL '30 days')))"},
+		{"CROSS TENANT SELECT * FROM invoices", "(query cross-tenant (select [*] (from invoices)))"},
+		{"EXPLAIN CROSS TENANT SELECT * FROM invoices", "(explain (query cross-tenant (select [*] (from invoices))))"},
+		{"DELETE FROM dead_letters(billing_worker) AS d WHERE d._event_id = $id LIMIT 10", "(delete (dead-letters billing_worker as d) (where (= d._event_id $id)) (limit 10))"},
 		{"CREATE TABLE IF NOT EXISTS s.t (a STRING, b BOOL, PRIMARY KEY (a, b))", "(create-table if-not-exists s.t (column a STRING) (column b BOOL) (primary-key (a b)))"},
 		{
 			"CREATE TABLE t (a UUID DEFAULT uuidv7(), n INT64 AUTO_INCREMENT, c STRING AS (body->>'c') STORED, d Nullable(TIMESTAMP), TENANT KEY (c), CONSTRAINT pk PRIMARY KEY (a), UNIQUE (n), CONSTRAINT positive CHECK (n > 0))",
@@ -253,7 +260,10 @@ func TestStatementErrors(t *testing.T) {
 		{"SELECT * FROM unnest(a) AS u(x INT64, y)", 39, "the columns of unnest have types, all of them or none"},
 		{"SELECT * FROM unnest(?) AS u(a INT64), unnest(a)", 37, "expected the end of the statement, found ','"},
 		{"SELECT * FROM t, unnest(t.a) AS u(x)", 33, "expected the end of the statement, found '('"},
-		{"CREATE TABLE t (a INT64) TENANT KEY (a)", 25, "expected the end of the statement, found a name"},
+		{"CREATE TABLE t (a INT64, PRIMARY KEY (a)) TENANT KEY (a) SHARED", 57, "expected the end of the statement, found a name"},
+		{"CREATE APPEND ONLY TABLE t (ts TIMESTAMP, TIME KEY (ts)) SHARED", 57, "expected the end of the statement, found a name"},
+		{"SELECT (CROSS TENANT SELECT 1)", 8, "expected an expression, found a reserved word"},
+		{"CREATE OR REPLACE TOKEN ISSUER company_auth (jwks_url = 'x')", 7, "expected the kind of the statement, found a reserved word"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a), CONSTRAINT c INDEX (a))", 55, "expected PRIMARY KEY, UNIQUE, or CHECK, found a name"},
 		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (a, b))", 59, "expected ')', found ','"},
 		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (b DESC))", 60, "expected ')', found a reserved word"},

@@ -45,75 +45,90 @@ DROP TOKEN ISSUER [IF EXISTS] <発行元>;
 ```
 
 ```sql
-CREATE TOKEN ISSUER company_auth (
+-- テナントに縛られたユーザー向け JWT 発行元（roles を上限として role_claim との積集合を付与）
+CREATE TOKEN ISSUER customer_portal_auth (
   issuer       = 'https://auth.example.com',
   jwks_url     = 'https://auth.example.com/.well-known/jwks.json',
-  audience     = 'osmia',
-  role_claim   = 'role',
+  audience     = 'osmia-portal',
+  roles        = ARRAY['portal_member', 'portal_viewer'],
+  role_claim   = 'osmia_roles',
   tenant_type  = 'billing.workspace_id',
-  tenant_claim = 'tenant_id'
+  tenant_claim = 'workspace_id'
+);
+
+-- 単一のワークロード（CI や BFF サービスアカウント）に固定した M2M OIDC 発行元
+CREATE TOKEN ISSUER billing_bff_workload (
+  issuer   = 'https://accounts.google.com',
+  jwks_url = 'https://www.googleapis.com/oauth2/v3/certs',
+  audience = 'osmia-prod',
+  subject  = '114422335566778899000',
+  roles    = ARRAY['billing_service']
 );
 ```
 
-* `issuer` は必須であり、JWT の `iss` クレームと完全一致する文字列とする。`issuer` の値はインスタンスの中で一意でなければならない。
-* DB は JWT の `iss` から対応する発行元を特定し、その `jwks_url` の公開鍵で署名を検証する。あわせて `exp`、`nbf`、`aud` を検証する。検証に通らない JWT は受け付けず、認証のエラー（`UNAUTHENTICATED`）とする。
-* 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする。設定項目にはしない。
-* 共通鍵のアルゴリズム（`HS256` など）と `none` は、受け付けない。
-* JWT のヘッダの `alg` が、検証に使う鍵の種類と合わない場合は、受け付けない。鍵（JWK）に `alg` がある場合は、JWT の `alg` と同じでなければならない。
-* RSA の鍵は、2048 ビット以上でなければならない。
-* `exp` は必須とする。`exp` のない JWT は、受け付けない。`nbf` は任意である。
-* `sub` は必須とする。`sub` のない JWT は、受け付けない。`sub` は、認証情報を見分けるために使う（[認証情報の見分け方](#認証情報の見分け方)）。
-* `exp` と `nbf` は、リーダーの時刻と比べる。
-* `exp` には、許容幅を設けない。`exp` の時刻になった JWT は、受け付けない。
-* `nbf` には、60 秒の許容幅を設ける。`nbf` の 60 秒前から、受け付ける。発行元の時計が進んでいると、発行した直後の JWT が使えなくなるためである。許容幅は、設定項目にしない。
-* `audience` は必須とする。JWT の `aud` に、`audience` と完全に一致する値がなければ、受け付けない。`aud` は、文字列でも、文字列の配列でもよい。`aud` のない JWT は、受け付けない。
-* 公開鍵（JWKS）は、10 分ごとに取り直す。この間隔は、発行元が外した鍵を、DB が受け付け続ける最長の時間になる。
-* 知らない鍵 ID（`kid`）が来たときにも取り直す。ただし、同じ発行元については、前の取得から 10 秒たつまで、取り直さない。知らない `kid` を送り続けられても、発行元への問い合わせが増えないようにするためである。
-* 取り直しに失敗している間は、手元にある鍵で検証を続ける。
-* 取り直す間隔は、設定項目にしない。
-* `jwks_url` のスキームは、`https` でなければならない。ホストがループバックアドレス（`127.0.0.0/8`、`::1`）か `localhost` の場合に限り、`http` も受け付ける。それ以外の URL は、`CREATE TOKEN ISSUER` と `ALTER TOKEN ISSUER` でエラー（`INVALID_VALUE`）とする。TLS のない経路では、途中の誰かが鍵を差し替え、発行元が署名していないトークンを DB に受け付けさせられるためである。ループバックの経路は、ホストの外を通らない。
-* `https` の取得では、発行元のサーバー証明書を、OS が信頼する CA で検証する。検証に通らない取得は、失敗とする。
-* 1 回の取得は、接続から応答の本文を読み終えるまでで、10 秒で打ち切る。打ち切った取得は、失敗とする。止まった取得が、鍵を待つ処理を止め続けないようにするためである。
-* 応答の本文は、1 MiB まで読む。それより大きい応答は、残りを読まずに、失敗とする。どんな大きさの応答も、メモリに入れないためである。
-* リダイレクトには、従わない。`2xx` 以外の応答は、リダイレクト（`3xx`）を含めて、失敗とする。運用者が指定していないホストから、鍵を取らないためである。
-* 本文が JWKS として読めない場合も、失敗とする。失敗した取得は、手元の鍵を変えない。
-* 取得は、発行元を作ったときと、サーバーが起動したときに始め、その後は上の間隔で続ける。
-* 高可用性構成では、各ノードが、自分で取得する。リーダーだけが取得すると、新しいリーダーが鍵を持たずに始まり、最初の取得までのすべての JWT が失敗するためである。`jwks_fetch_failing` と `jwks_fetch_recovered` の行は、各ノードが、自分の取得について出す。
-* ロールは、トークンの中の指定した項目から決める。項目の値が配列の場合は、複数のロールの権限を合わせたものになる。
-* `role_claim` の項目の値は、文字列か、文字列の配列とする。項目がない場合、空の配列の場合、それ以外の型の場合は、認証のエラー（`UNAUTHENTICATED`）とする。
-* 値にあるロールの名前のうち、DB にないものは無視する。DB にあるロールが 1 つもない場合は、認証のエラー（`UNAUTHENTICATED`）とする。
-* ロールを作成または削除すると、次の文から反映する。
-* テナントをトークンの中の項目から決めた場合、そのトークンは解決された**テナント型とテナント ID の組 `(type, id)`** に縛られ、その組のトランザクションと `Query` しか実行できない。ロールが `ANY TENANT` などの権限を持っていても、トークンの値に縛られる。
-* テナント型の決め方は、発行元の `tenant_type`（固定のテナント型名 `'<名前空間>.<型名>'`、`.` を含まない場合は `public.<型名>`）または `tenant_type_claim`（JWT 内のクレーム名）のどちらか一方で指定する。
-  * `tenant_claim` が非 `NULL`（既定値 `'tenant_id'`）のときは、`tenant_type` と `tenant_type_claim` のちょうど一方を指定しなければならない。両方指定した場合、どちらも指定しない場合、または `tenant_claim = NULL`（テナントに縛らない発行元）なのにどちらかを指定した場合は、エラー（`INVALID_REQUEST`）とする。
-  * `tenant_type` に存在しない型を指定した場合は `OBJECT_NOT_FOUND`、[テナント型](types.ja.md#テナント型)でない通常の `CREATE TYPE` や組み込み型を指定した場合は `INVALID_REQUEST` とする。発行元が `tenant_type` で参照しているテナント型は、`DROP TYPE` できない（`DEPENDENTS_EXIST`）。
-* テナントに縛られた JWT は、そのテナント全体に対するテーブル・Stream 単位の権限を与える（1 ユーザー 1 テナントのアプリでのクライアント接続、またはアプリのサーバーが処理中のテナント以外に誤って触れないようにする権限の絞り込みに使う）。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
-* JWT に `tenant_claim` の項目がある場合、`tenant_type_claim` を使う発行元ではその項目の値が実在するテナント型名の文字列でなければ認証のエラー（`UNAUTHENTICATED`）とする。そのうえで、`tenant_claim` の項目の値が文字列でなかったり、そのテナント型の正規文字列形式（[テナント ID](tenants.ja.md#テナント-id)）を満たさなかったりする場合は、認証のエラー（`UNAUTHENTICATED`）とする。
-* `tenant_claim = NULL` の発行元、または JWT の中に `tenant_claim` の項目がないトークンは、テナントに縛られず、ロールの権限だけで判断する。
-* 項目の名前の既定値は、`role_claim = 'role'`、`tenant_claim = 'tenant_id'`、`tenant_type = NULL`、`tenant_type_claim = NULL` とする。
-* `ALTER TOKEN ISSUER` で変更できるのは、`jwks_url`、`audience`、`role_claim`、`tenant_claim`、`tenant_type`、`tenant_type_claim` とする（`tenant_type` と `tenant_type_claim` を切り替える場合は、外す側に `NULL` を指定する）。`issuer` は変更できない。発行元を替える場合は、作り直す。
-* 設定を変更すると、その発行元の JWT で張られている接続を、すぐに切る。クライアントは、新しい設定の下で認証し直す。
-* 発行元は `DROP TOKEN ISSUER` で削除できる。削除した発行元の JWT で張られている接続は、すぐに切る。一覧は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で見られる。
+| 項目 | 既定値 | `ALTER` | 内容 |
+| --- | --- | --- | --- |
+| `issuer` | 必須 | 不可 | JWT の `iss` クレームとバイト単位で完全一致する空でない文字列 |
+| `jwks_url` | 必須 | 可 | 公開鍵セット（JWKS）の URL。`https`（ホストがループバック `127.0.0.0/8`・`::1` または `localhost` のときのみ `http` も可。それ以外は `INVALID_VALUE`） |
+| `audience` | 必須 | 可 | JWT の `aud` クレーム（文字列または文字列配列）に含まれるべき空でない文字列 |
+| `roles` | 必須 | 可 | この発行元が許可するロールの上限集合（`ARRAY['...', ...]` 形式の 1 要素以上・重複なしのロール名配列。空配列・重複・空文字列は `INVALID_VALUE`、存在しないロールは `OBJECT_NOT_FOUND`） |
+| `subject` | `NULL` | 可 | 非 `NULL` のときは JWT の `sub` がこの空でない文字列と完全一致するトークンだけを受け付ける |
+| `role_claim` | `NULL` | 可 | `NULL` のときは検証済み JWT に `roles` の全ロールを付与する。非 `NULL` のときは JWT ペイロード最上位のそのリテラルキーの値（文字列または 1 要素以上の文字列配列）と `roles` の**積集合**を付与する |
+| `tenant_type` | `NULL` | 可 | JWT を縛る固定の[テナント型](types.ja.md#テナント型)名（`<名前空間>.<型名>`、`.` なしは `public.<型名>`。存在しない型は `OBJECT_NOT_FOUND`、非テナント型は `INVALID_REQUEST`）。`tenant_claim` と対称必須 |
+| `tenant_claim` | `NULL` | 可 | テナント ID を取り出す JWT ペイロード最上位のリテラルキー名（空文字不可）。`tenant_type` と対称必須（両方 `NULL` か両方非 `NULL` のどちらかのみとし、片方だけの指定は `INVALID_REQUEST`） |
+
+* **複数の `TOKEN ISSUER` と一意解決の排他規則（`(issuer, audience)` 曖昧性の排除）：**
+  * 同じ外部 IdP（同じ `issuer` URL）を複数のサービスアカウント（`subject` 固定の M2M OIDC）や用途別 `audience` で安全に共有できるよう、`issuer` 単体の一意制約は課さない。
+  * 代わりに、任意の JWT `(iss, aud, sub)` に対して照合すべき `TOKEN ISSUER` が常に高々 1 個に定まるよう、同じ `(issuer, audience)` の組を持つ複数の `TOKEN ISSUER` は、① `subject IS NULL` の発行元が **1 個だけ**あるか、② **すべて `subject IS NOT NULL`** で互いに異なる `subject` を持つかのどちらかだけを許す。同じ `(issuer, audience)` に `subject IS NULL` と `subject IS NOT NULL` を混在させる操作、または同じ `(issuer, audience, subject)` を重複させる操作は、`CREATE`・`ALTER` の時点でエラー（`INVALID_REQUEST`）とする。
+* **環境別発行元マニフェスト（`issuers.toml`）と宣言的同期：**
+  * `TOKEN ISSUER` は環境ごとに URL や `audience`・`subject` が異なるため、`schema.sql` と共有の `migrations/*.sql` には書かず（[スキーマの宣言](migrations.ja.md#スキーマの宣言)）、環境変数を型付きで参照できる専用マニフェスト `issuers.toml` で宣言して [`osmia auth check` と `osmia auth sync`](cli.ja.md#osmia-auth-check-と-osmia-auth-sync) によって静的なスキーマ整合検査と追加・変更・削除の単一 `ExecuteCatalogTx` 収束を行う。環境ごとに汎用 SQL スクリプトを流す仕組みは設けない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+* **署名・時刻・JWKS 取得：**
+  * 受け付ける署名アルゴリズムは、`RS256`、`RS384`、`RS512`、`PS256`、`PS384`、`PS512`、`ES256`、`ES384`、`ES512` とする（設定項目にはしない。共通鍵の `HS256` などと `none` は受け付けない）。JWT ヘッダの `alg` が鍵の種類や JWK の `alg` と合わない場合、または RSA 鍵が 2048 ビット未満の場合は受け付けない。
+  * `iss`、`aud`、`sub`、`exp` はすべて必須とする（`nbf` は任意）。時刻はリーダーの時刻と比べ、`exp` には許容幅を設けず（`exp` の時刻以降は拒否）、`nbf` には固定で 60 秒の許容幅を設ける（`nbf` の 60 秒前から受け付ける）。
+  * JWKS のキャッシュ、10 分ごとの定期再取得、知らない `kid` 受信時の再取得（同じ `TOKEN ISSUER` につき前回取得から 10 秒のクールダウン付き）、および `system.token_issuers` の取得状態（`jwks_fetch_failing`・`jwks_fetched_at`）は、`issuer` 文字列ではなく **`TOKEN ISSUER` オブジェクトごと**に独立して持つ。
+  * `https` の取得では OS が信頼する CA でサーバー証明書を検証し、1 回の取得は 10 秒・応答本文 1 MiB で打ち切り、リダイレクト（`3xx`）を含む `2xx` 以外および不正な JWKS は失敗とする（失敗時は手元の鍵キャッシュを変えない）。取得は発行元の作成時と各ノードの起動時に始め、高可用性構成では各ノードが自分で取得する。
+* **ロール上限（`roles`）とテナント束縛（厳格検査・フォールバック禁止）：**
+  * `roles` はその発行元が与えうる DB ロールの明示的な上限（allowlist）である。外部 IdP 側で想定外のロール名（`'admin'` など）がクレームに混入しても、`roles` に含まれない権限へ昇格することは構造的に起きない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。`TOKEN ISSUER` の `roles` が参照しているロールは `DROP ROLE` できない（`DEPENDENTS_EXIST`）。
+  * `role_claim IS NULL` のときは `roles` の全ロールの権限を合わせたものを付与する。`role_claim IS NOT NULL` のときは、JWT ペイロード最上位オブジェクトのそのリテラルキー（ドットやスラッシュを含んでいても入れ子パスとしては解釈しない）の値を取り出し、文字列または 1 要素以上の文字列配列でなければ `UNAUTHENTICATED`（`claim_invalid`）とし、その値と `roles` の**積集合**（かつ現時点でカタログに存在するロール）が 1 つ以上あればその和集合を付与し、空であれば `UNAUTHENTICATED`（`role_unknown`）とする。
+  * `tenant_type` と `tenant_claim` が非 `NULL` の発行元では、JWT ペイロード最上位のリテラルキー `tenant_claim` の値が文字列であり、かつ `tenant_type` の正規文字列形式（[テナント ID](tenants.ja.md#テナント-id)）を満たすことを必須とし、解決された**テナント型とテナント ID の組 `(tenant_type, id)`** にそのトークンを縛る。**クレームが欠落している場合や型・形式が合わない場合は必ず `UNAUTHENTICATED`（`claim_invalid`）で拒否し、テナント非束縛へフォールバックすることはしない。** 発行元が `tenant_type` で参照しているテナント型は `DROP TYPE` できない（`DEPENDENTS_EXIST`）。
+  * `tenant_type` と `tenant_claim` がともに `NULL` の発行元だけが、テナントに縛られないサーバー間トークンを発行できる。
+  * テナントに縛られた JWT は、そのテナント全体に対するテーブル・Stream・Queue 単位の権限を与える（1 ユーザー 1 テナントのアプリでのクライアント接続、またはアプリのサーバーが処理中のテナント以外に誤って触れないようにする権限の絞り込みに使う）。1 つのテナントの中に権限の異なる複数の利用者がいるアプリでは、行単位の認可や業務ルール（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）をアプリのサーバーが仲介して担う（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+* **変更と削除：**
+  * `ALTER TOKEN ISSUER` で変更できるのは `issuer` 以外の 7 項目とする（省略可能な項目を未設定に戻すときは `NULL` を指定する）。設定を変更すると、その発行元名で張られている既存の接続をすぐに切る（`jwks_url` が変わっていなければ各ノードの JWKS 鍵キャッシュはそのまま引き継ぐ）。`issuer` 自体を変える場合は、同じ `ExecuteCatalogTx` 内で `DROP TOKEN ISSUER` と `CREATE TOKEN ISSUER` を並べて置き換える。
+  * 発行元は `DROP TOKEN ISSUER` で削除でき、削除した発行元名で張られている接続はすぐに切る。一覧は [`system.token_issuers`](system-views.ja.md#systemtoken_issuers) で見られる。
 
 ### 認証情報の見分け方
 
 * DB が発行したトークンでは、同じトークンを、同じ認証情報とする。
-* JWT では、発行元と `sub` が同じ JWT を、同じ認証情報とする。JWT の値が違っても、同じ認証情報である。
+* JWT では、一致した **`TOKEN ISSUER` の名前（`token_issuer_name`）と `sub` の組**が同じ JWT を、同じ認証情報とする。JWT の文字列値が更新されても同じ認証情報であり、同じ IdP `iss` でも別の `TOKEN ISSUER` に一致した接続は別の認証情報として扱う。
 * 認証なしで動かしている場合は、すべての接続を、1 つの同じ認証情報とする。
 * システムビューと監査イベントでは、認証情報を、`token_name`、`token_issuer_name`、`subject` で表す（[`system.queries`](system-views.ja.md#systemqueries-と-kill-query)）。
 
 ### 認証の失敗
 
 * 認証の失敗は、原因ごとに `osmia_auth_failures_total` で数える（[監視指標](operations.ja.md#監視指標)）。クライアントへのエラーにも、ログにも、原因を書かないため（[監査](errors-and-logs.ja.md#監査)）、運用者が原因を知る手段は、この指標だけである。
-* 原因は、[`defs/authfailures.txtpb`](../../defs/authfailures.txtpb) のどれかである。サーバーは、一覧の上から順に確かめ、最初に当てはまった原因で 1 回だけ数える。一覧にない原因では、数えない。
-
-* `cause` のほかに、ラベルを持たない。発行元の名前、`kid`、`sub` のような、クライアントが決める値をラベルにすると、クライアントが系列の数を際限なく増やせるためである。
-* 発行元の公開鍵を一度も取得できていない間に、その発行元の JWT が来た場合は、`UNAUTHENTICATED` ではなく、`ISSUER_KEYS_UNAVAILABLE`（`UNAVAILABLE`）を返す（[エラー](api.ja.md#エラー)）。新しいトークンを取り直しても解決せず、鍵を取得できれば同じトークンが通るためである。公式 SDK は、やり直す。
-* 一度でも取得できた発行元では、取り直しに失敗していても、手元の鍵で検証する。その場合の失敗は、他の原因で数える。
+* 原因は、次の 15 段階の順（実装する Milestone で [`defs/authfailures.txtpb`](../../defs/authfailures.txtpb) に反映する）で上から順に確かめ、最初に当てはまった原因で 1 回だけ数える。
+  1. `token_missing`：`Authorization: Bearer <token>` ヘッダがない、または空である。
+  2. `token_malformed`：Bearer 形式でない、または DB トークン形式でも 3 パート JWT 形式でもない。
+  3. `token_unknown`：DB トークン形式だが一致するトークンが存在しない。
+  4. `token_expired`：DB トークンの `EXPIRES AT` を過ぎている。
+  5. `issuer_unknown`：JWT ペイロードの `iss` が文字列として存在しないか、その `issuer` を持つ `TOKEN ISSUER` が 1 つもない。
+  6. `audience_mismatch`：`iss` が一致する `TOKEN ISSUER` の中に、JWT の `aud` と一致する `audience` を持つものが 1 つもない。
+  7. `subject_mismatch`：`(iss, aud)` が一致する `TOKEN ISSUER` はあるが、JWT に文字列の `sub` がないか、どの `subject` 条件とも一致しない。
+  8. `audience_ambiguous`：複数候補が同時に一致した（DDL 排他規則をすり抜けない限り通常は発生しない安全網）。
+  9. `issuer_keys_unavailable`：一致した `TOKEN ISSUER` の公開鍵をまだ一度も取得できていない（クライアントには `UNAUTHENTICATED` ではなく `UNAVAILABLE` の `ISSUER_KEYS_UNAVAILABLE` を返し、公式 SDK に再試行させる）。
+  10. `key_unknown`：ヘッダの `alg` が許可外、または JWKS に一致する `kid` / 鍵種別（RSA 2048 ビット以上等）がない。
+  11. `signature_invalid`：JWS 署名の検証に失敗した。
+  12. `claim_invalid`：必須クレーム `exp`・`sub`（および任意の `nbf`）の型不正、`role_claim` 指定時のクレーム欠落・型不正・空配列、または `tenant_claim` 指定時のクレーム欠落・非文字列・`tenant_type` 正規形式違反。
+  13. `jwt_expired`：`exp` の時刻に達している。
+  14. `jwt_not_yet_valid`：`nbf - 60 秒` より前の時刻である。
+  15. `role_unknown`：解決されたロール集合（`role_claim` があるときは `roles` との積集合）が空である。
+* `cause` のほかに、ラベルを持たない。発行元の名前、`kid`、`sub` のような値をラベルにすると、クライアントが系列の数を増やせるためである。
+* 一度でも公開鍵を取得できた `TOKEN ISSUER` では、定期再取得に失敗していても手元の鍵で検証を続け、その場合の失敗は上の他の原因で数える。
 
 ### 最初の管理者
 
-* 認証が有効な状態で起動したとき、`admin` のロールを持つトークンが 1 つもなければ、サーバーが、最初の `admin` のトークンを登録する。トークンの名前は、`admin` である。
+* 認証が有効な状態で起動したとき、`admin` のロール（ロールの入れ子による継承を含む）を持ちうる認証手段（有効期限切れでない DB 発行トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなければ、サーバーが、最初の `admin` のトークンを登録する。トークンの名前は、`admin` である。
 * トークンの名前 `admin` は、最初の管理者のトークンのために予約する。`CREATE TOKEN admin` は、エラー（`INVALID_REQUEST`）とする。`DROP TOKEN admin` は、実行できる。別のロールのトークンが同じ名前を使っていて、最初のトークンを登録できなくなるのを防ぐためである。
 * `--admin-token` を指定した場合は、その値を登録する。ファイルは、書かない。
 * 指定していない場合は、値を自動で生成し、`<データディレクトリ>/admin-token` に、所有者だけが読めるファイルとして保存する。起動時のログには、ファイルの場所だけを表示する。`--in-memory` で起動した場合も、このファイルは書く。
@@ -132,7 +147,7 @@ CREATE TOKEN ISSUER company_auth (
 CREATE ROLE [IF NOT EXISTS] <ロール>;
 DROP ROLE [IF EXISTS] <ロール>;
 
-GRANT <権限>, ... ON { SCHEMA | TENANT TYPE | TABLE | STREAM | CONSUMER | SCHEDULE } <名前> TO <ロール>;
+GRANT <権限>, ... ON { SCHEMA | TENANT TYPE | TABLE | STREAM | QUEUE | CONSUMER | SCHEDULE } <名前> TO <ロール>;
 GRANT <権限>, ... TO <ロール>;
 GRANT <ロール> TO <ロール>;
 ```
@@ -146,9 +161,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 GRANT CREATE, ALTER, DROP ON SCHEMA billing TO billing_module;
 
 GRANT EMIT ON STREAM billing.invoice_paid TO billing_module;
-GRANT CONSUME ON STREAM billing.invoice_paid TO shipping_module;
+GRANT SUBSCRIBE ON STREAM billing.invoice_paid TO shipping_module;
 GRANT CONSUME, SEEK ON CONSUMER shipping.billing_listener TO shipping_worker;
 GRANT SELECT, REDRIVE ON CONSUMER shipping.billing_listener TO shipping_oncall;
+GRANT EMIT, CONSUME ON QUEUE billing.payment_retries TO billing_module;
 
 GRANT CREATE SCHEMA TO billing_admin;
 GRANT ANY TENANT ON TENANT TYPE billing.workspace_id TO app_server;
@@ -167,26 +183,27 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 | 対象 | 権限 |
 | --- | --- |
 | インスタンス | `CREATE SCHEMA`（名前空間を作る） |
-| 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。ただし `ON TENANT TYPE` の権限は含まない） |
+| 名前空間 | `CREATE`（その中に名目型、テナント型、テーブル、Stream、Queue、Consumer、Schedule を作る）、`ALTER`（その中のオブジェクトを変更する。リンクの追加と削除、索引の作成、作り直し、削除と、ユニーク制約の作り直しを含む）、`DROP`（その中のオブジェクトを削除する）、`ALL`（その中の全オブジェクトへの全権限。ただし `ON TENANT TYPE` の権限は含まない） |
 | テナント型（`TENANT TYPE`） | `ANY TENANT`、`CROSS TENANT SELECT`、`PURGE TENANT`（下表） |
 | テーブル | `SELECT`、`INSERT`（`SET AUTO_INCREMENT` を含む）、`UPDATE`、`DELETE`、`TRUNCATE`、`PURGE`（`SUBJECT KEY` を宣言した Append-Only テーブルでの `PURGE SUBJECT`。`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も要り、テナントに縛られた JWT からは実行不可） |
-| Stream | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成。`EMIT ASYNC INTO` では宛先 Stream の `EMIT` 権限があれば宛先テナント型の `ANY TENANT` は要らないが、テナントに縛られた JWT からは実行不可）、`CONSUME`（その Stream に Consumer を作れる。名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>`、`scheduled_events()` で読む）、`TRUNCATE` |
-| Consumer | `CONSUME`（購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクションの中での決着もこの権限で判断し、`TENANT KEY` Stream 上の Consumer ではそのテナント型の `ANY TENANT` も必要）、`SEEK`、`SELECT`（`dead_letters()` で DLQ を読む）、`REDRIVE`（`REDRIVE` で DLQ のイベントを再投入する。`WHERE` で戻す対象を選ぶために DLQ を読むことも、この権限で判断する）、`DELETE`（`DELETE FROM dead_letters()` で DLQ のイベントを消す。`WHERE` で消す対象を選ぶために DLQ を読むことも、この権限で判断する。構造化 `DeadLetterMutation` による DLQ への直接投入には `REDRIVE` と `DELETE` の両方を要する）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
+| Stream | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Stream への Schedule の作成。`EMIT ASYNC INTO` では宛先 Stream の `EMIT` 権限があれば宛先テナント型の `ANY TENANT` は要らないが、テナントに縛られた JWT からは実行不可）、`SUBSCRIBE`（その Stream に `CREATE CONSUMER` で Consumer を作れる。Consumer を置く名前空間の `CREATE` も必要）、`SELECT`（`FROM <stream>`、`scheduled_events(<stream>)`、およびその Stream を購読する Consumer の `completed_events(<consumer>)` で読む）、`TRUNCATE` |
+| Queue | `EMIT`（同期 `EMIT INTO`、非同期 `EMIT ASYNC INTO`、まだ見えていないイベントの `CANCEL` および `EXTEND`、ならびにグローバル Queue への Schedule の作成。`EMIT ASYNC INTO` の規則は Stream と同じ）、`CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。`TENANT KEY` Queue ではそのテナント型の `ANY TENANT` も必要）、`SELECT`（`FROM <queue>`、`scheduled_events(<queue>)`、`dead_letters(<queue>)`、および `completed_events(<queue>)` で読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<queue>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<queue>)` で DLQ イベントを消す。構造化 `DeadLetterMutation` には `REDRIVE` と `DELETE` の両方を要する）、`TRUNCATE`（`TRUNCATE QUEUE`）、`PAUSE`（`PAUSE QUEUE` と `RESUME QUEUE`） |
+| Consumer | `CONSUME`（`Consume` で購読し、配信されたイベントの `ACK` / `NAK` / `DEFER` / `TERM` / `EXTEND` を行う。トランザクションの中での決着もこの権限で判断し、`TENANT KEY` Stream 上の Consumer ではそのテナント型の `ANY TENANT` も必要）、`SEEK`（`SEEK CONSUMER`）、`SELECT`（`dead_letters(<consumer>)` で DLQ を読む）、`REDRIVE`（`REDRIVE FROM dead_letters(<consumer>)` で再投入する。`WHERE` と `RETURNING` の DLQ 読み取りもこの権限で判断する）、`DELETE`（`DELETE FROM dead_letters(<consumer>)` で DLQ のイベントを消す。構造化 `DeadLetterMutation` による DLQ への直接投入には `REDRIVE` と `DELETE` の両方を要する）、`PAUSE`（`PAUSE CONSUMER` と `RESUME CONSUMER` で、配信を止め、再開する） |
 | Schedule | `TRIGGER`（`TRIGGER SCHEDULE` で手動発火する）、`PAUSE`（`PAUSE SCHEDULE` と `RESUME SCHEDULE` で自動発火を止め、再開する） |
 
 | テナント型（`ON TENANT TYPE <型名>`）に対する権限 | 意味 |
 | --- | --- |
-| `ANY TENANT` | そのテナント型の任意のテナント ID を指定してトランザクションや `Query` を実行できる。テナントを指定せずに、そのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。そのテナント型を `TENANT KEY` に持つ Stream 上の Consumer の購読・決着を行える（テナントに縛られた JWT からは不可） |
-| `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` でそのテナント型を `TENANT KEY` に持つテーブルと Stream（DLQ・未可視イベントを含む）を横断して読める |
+| `ANY TENANT` | そのテナント型の任意のテナント ID を指定してトランザクションや `Query` を実行できる。`ExecuteCatalogTx` でそのテナント型を `TENANT KEY` に持つテーブルへの全テナント横断 DML ジョブを登録できる。そのテナント型を `TENANT KEY` に持つ Stream 上の Consumer および `TENANT KEY` Queue の購読・決着を行える（テナントに縛られた JWT からは不可） |
+| `CROSS TENANT SELECT` | テナントを指定せずに、読み取り専用の `Query` RPC の `CROSS TENANT <query>` でそのテナント型を `TENANT KEY` に持つテーブル・Stream・Queue（`dead_letters()`・`scheduled_events()`・`completed_events()` を含む）を横断して読める |
 | `PURGE TENANT` | そのテナント型のテナントに対して `PURGE TENANT`（`FORCE` を含む）、`FENCE TENANT`、`UNFENCE TENANT` を実行できる（同じテナント型の `ANY TENANT` も必要） |
 
 * テナント型に対する権限がどの場面で要るかは、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。テナントを指定したリクエスト（テナントに縛られた JWT を含む）から `SHARED` を宣言した共有テーブルを読むときは、そのテーブルの `SELECT` 権限が要り、`CROSS TENANT SELECT` は要らない（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)）。
 
 ### リンクと権限
 
-* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、それが読むすべてのテーブルの `SELECT` が要る。足りない場合は、エラー（`PERMISSION_DENIED`）とし、`message` にパスを書く。
-* リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)）には、相手のテーブルの権限は要らない。検査はリンクの一部であり、ユニーク制約の検査が、その制約の一部であるのと同じである。
-* リンクを作るには、テーブルを作るか変える権限に加えて、対象のテーブルの名前空間の `ALTER` が要る。リンクは、対象のテーブルの `DELETE` と `DROP TABLE` を止めるので、他の利用者が対象にできることを狭めるためである。同じ名前空間の中では、テーブルを変える文が、すでにこの権限を要る。
+* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、それが読むすべてのオブジェクト（起点のテーブル・Stream・Queue・DLQ と、たどる先のすべての通常テーブル）の読み取り権限（`SELECT`、`REDRIVE`・`DELETE` の中では起点 DLQ の該当権限とたどり先テーブルの `SELECT`）が要る。足りない場合は、エラー（`PERMISSION_DENIED`）とし、`message` にパスを書く。
+* 強制リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)）には、相手のテーブルの権限は要らない。検査はリンクの一部であり、ユニーク制約の検査が、その制約の一部であるのと同じである。
+* リンク（既定の `LINK` および `LINK ... ENFORCED`）を作るには、リンク元オブジェクト（テーブル・Stream・Queue）を作るか変える権限に加えて、対象の通常テーブルの名前空間の `ALTER` が要る。リンクは対象のテーブルの `DROP TABLE` と主キー列の非互換な型変更（`LINK ... ENFORCED` では行の `DELETE` と `TRUNCATE TABLE` も）を止めるので、他の利用者が対象にできることを狭めるためである。同じ名前空間の中では、オブジェクトを変える文が、すでにこの権限を要る。
 
 ### ロールの入れ子
 
@@ -197,30 +214,30 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 ### 認証情報の管理
 
-* ロール、トークン、トークンの発行元の作成・変更・削除、`GRANT`、`REVOKE` を実行できるのは、`admin` のロールを持つ認証情報だけとする。権限を管理できる人は自分に任意の権限を与えられるので、別の権限に分けても安全にならないためである。
-* `DROP ROLE` で削除しようとしたロールに、紐づくトークンや他のロールへの `GRANT` が残っている場合はエラー（`DEPENDENTS_EXIST`）とする。先にトークンの削除や `REVOKE` を行う。
+* ロール、トークン、トークン発行元の作成・変更・削除、`GRANT`、`REVOKE` を実行できるのは、`admin` のロールを持つ認証情報だけとする。権限を管理できる人は自分に任意の権限を与えられるので、別の権限に分けても安全にならないためである。
+* `DROP ROLE` で削除しようとしたロールに、紐づくトークン、いずれかのトークン発行元の `roles` からの参照、または他のロールへの `GRANT` が残っている場合はエラー（`DEPENDENTS_EXIST`）とする。先にトークンや発行元の削除・変更、または `REVOKE` を行う。
 
 ### 権限の変更・失効が効くタイミング
 
 | 変更・失効 | 効くタイミング |
 | --- | --- |
 | `REVOKE` | 次の文から効く。実行中のトランザクションは、コミットのときにもう一度確かめ、権限がなくなっていればアボートする（`PERMISSION_DENIED`） |
-| Consumer の `CONSUME` の `REVOKE` | その Consumer を購読している `Consume` ストリームを切る |
-| `DROP TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンで張られている接続を、すぐに切る |
+| Consumer または Queue の `CONSUME`（および `TENANT KEY` 付き対象の `ANY TENANT`）の `REVOKE` | 該当する認証情報で購読している `Consume` ストリームを `PERMISSION_DENIED` で切る |
+| `DROP TOKEN` / `DROP TOKEN ISSUER` / `ALTER TOKEN ISSUER` | 該当するトークンまたは発行元名で張られている接続を、すぐに切る |
 | トークンの有効期限切れ（`EXPIRES AT` / JWT の `exp`） | 期限を迎えた時点で既存のストリーム（`Transaction`・`Consume`）を `UNAUTHENTICATED` で切断し、次の操作も拒否する |
 
-* 文による変更（`REVOKE`、`DROP TOKEN` など）は、その文を含むトランザクションがコミットしたときに起きる。
+* 文による変更（`REVOKE`、`DROP TOKEN` など）は、その文を含む `ExecuteCatalogTx` がコミットしたときに起きる。
 
 ## 組み込みのロール
 
 | ロール | 持つ権限 |
 | --- | --- |
 | `admin` | すべての権限 |
-| `read_all` | 全テーブル・全 Stream・全 Consumer DLQ の `SELECT`、および全テナント型に対する `CROSS TENANT SELECT` |
+| `read_all` | 全テーブル・全 Stream・全 Queue・全 Consumer DLQ の `SELECT`、および全テナント型に対する `CROSS TENANT SELECT` |
 | `monitor` | 全システムビューの読み取りと `/metrics` の取得 |
 
 * 組み込みのロールは、削除も、権限の変更もできない。
-* `admin` のロールを持つ認証情報が一つもなくなる操作は、エラー（`INVALID_STATE`）とする。
+* `admin` のロール（ロールの入れ子による継承を含む）を持つ有効な認証手段（有効期限切れでない DB 発行トークン、または `roles` に `admin` を継承するロールを含む `TOKEN ISSUER`）が 1 つもなくなる操作は、エラー（`INVALID_STATE`）とする。
 
 ## システムビューの閲覧範囲
 
@@ -232,5 +249,5 @@ REVOKE SEEK ON CONSUMER shipping.billing_listener FROM shipping_worker;
 
 ## 監査
 
-* ロール、トークン、権限の変更と、DDL と、マイグレーションの記録の更新（[記録](migrations.ja.md#記録)）と、`FENCE TENANT`・`UNFENCE TENANT` と、運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
+* ロール、トークン、トークン発行元、権限の変更と、DDL と、マイグレーションの記録の更新（[記録](migrations.ja.md#記録)）と、`FENCE TENANT`・`UNFENCE TENANT` と、運用制御の文（[文の送り方](sql.ja.md#文の送り方)）は、実行した認証情報と一緒に、サーバーのログへ監査イベントとして出力する（[監査](errors-and-logs.ja.md#監査)）。
 * それ以上の監査の機能（監査ログの専用のテーブルなど）は持たない。

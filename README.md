@@ -21,7 +21,7 @@
 
 **Your database, job queue, and scheduler — built for multi-tenant apps.**
 
-Save data, publish events, and schedule future work in one atomic transaction. Declare tables, indexes, streams, consumers, schedules, and permissions in one SQL schema. Start with a single zero-config binary — with official migrations, backups, and SDKs built in — and scale out just by adding servers.
+Save data, publish events, and schedule future work in one atomic transaction. Declare tables, indexes, streams, queues, consumers, schedules, and permissions in one SQL schema. Start with a single zero-config binary — with official migrations, backups, and SDKs built in — and scale out just by adding servers.
 
 > [!WARNING]
 > OsmiaDB is under active development and has no stable release yet. Until the first stable release, the design, SQL, and APIs can change. See [Status](#status) and the [roadmap](docs/roadmap.ja.md).
@@ -48,17 +48,18 @@ OsmiaDB replaces both sprawling external middleware and queues or history bolted
 
 ## Core building blocks
 
-OsmiaDB organizes everything into five first-class objects inside SQL namespaces (`SCHEMA`), while isolation runs across all of them by tenant.
+OsmiaDB organizes everything into six first-class objects inside SQL namespaces (`SCHEMA`), while isolation runs across all of them by tenant.
 
 | Object | Role | What you use it for |
 | --- | --- | --- |
 | **Table** (`CREATE TABLE`) | Current state | Mutable app data with primary keys, `LINK` relationships, constraints, `SHARED` lookup tables, and optional row/column `TTL` |
 | **Append-Only Table** (`CREATE APPEND ONLY TABLE`) | Historical facts | Immutable audit logs, activity history, and dashboard metrics stored in columnar format with `TTL` |
-| **Stream** (`CREATE STREAM`) | Async actions | Durable event logs for domain events, background jobs, and delayed reminders (`EMIT`, `VISIBLE AFTER` / `AT`) |
-| **Consumer** (`CREATE CONSUMER`) | Delivery worker group | Subscribes to a Stream with retries, `ORDERING KEY` serialization, per-tenant fairness, and a built-in DLQ |
-| **Schedule** (`CREATE SCHEDULE`) | Recurring trigger | Fires cron-based events into a Stream on schedule, with `PAUSE` / `RESUME` and manual `TRIGGER SCHEDULE` |
+| **Stream** (`CREATE STREAM`) | Domain event log | Durable 1-to-many event logs for domain facts and replayable projections (`EMIT`, `VISIBLE AFTER` / `AT`) |
+| **Queue** (`CREATE QUEUE`) | Competing work queue | Single-object 1-to-1 job queues with built-in retries, `ORDERING KEY`, per-tenant fairness, DLQ, and immediate cleanup on `ACK` |
+| **Consumer** (`CREATE CONSUMER`) | Stream subscriber group | Subscribes independently to a Stream (`START AT`, `SEEK CONSUMER`) with retries, fairness, and its own DLQ |
+| **Schedule** (`CREATE SCHEDULE`) | Recurring trigger | Fires cron-based events into a global Queue or Stream on schedule, with `PAUSE` / `RESUME` and manual `TRIGGER SCHEDULE` |
 
-A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization (one app can also define multiple tenant axes with `CREATE TENANT TYPE`, such as shops and customers, and connect them with `EMIT ASYNC INTO`). `TENANT KEY` isolates every table, history table, and stream in that tenant, and millions of idle tenants cost nothing.
+A `SCHEMA` groups objects by domain (such as `app`), while a **tenant** is any boundary you want to isolate — a user account, a game player, a workspace, a shop, a project, an AI agent, or an organization (one app can also define multiple tenant axes with `CREATE TENANT TYPE`, such as shops and customers, and connect them with `EMIT ASYNC INTO`). `TENANT KEY` isolates every table, history table, stream, and queue in that tenant, and millions of idle tenants cost nothing.
 
 ## Everything declared in SQL
 
@@ -76,9 +77,8 @@ CREATE TABLE projects (
   tenant_id workspace_id,
   id        project_id DEFAULT uuidv7(),
   name      STRING,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id)
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE tasks (
   tenant_id  workspace_id,
@@ -89,13 +89,13 @@ CREATE TABLE tasks (
   status     STRING DEFAULT 'OPEN',
   created_at TIMESTAMP DEFAULT NOW(),
   ...
-  TENANT KEY (tenant_id),
   PRIMARY KEY (id),
-  LINK project (project_id) TO projects, -- declared link (indexed automatically)
+  LINK project (project_id) TO projects, -- declared link for . traversal (add ENFORCED for FK check)
   UNIQUE (number),
-  INDEX (status),                        -- single-column index (no name, no ASC/DESC)
+  INDEX (project_id),                    -- single-column index (no name, no ASC/DESC)
+  INDEX (status),
   INDEX (created_at)
-);
+) TENANT KEY (tenant_id);
 
 CREATE TABLE subtasks (
   tenant_id workspace_id,
@@ -103,10 +103,9 @@ CREATE TABLE subtasks (
   seq       INT64,
   title     STRING,
   done      BOOL DEFAULT FALSE,
-  TENANT KEY (tenant_id),
   PRIMARY KEY (task_id, seq),
   LINK task (task_id) TO tasks           -- declared link to parent task
-);
+) TENANT KEY (tenant_id);
 
 -- Historical facts: append-only columnar table with automatic TTL cleanup
 CREATE APPEND ONLY TABLE activity_logs (
@@ -114,30 +113,26 @@ CREATE APPEND ONLY TABLE activity_logs (
   occurred_at TIMESTAMP DEFAULT NOW(),
   task_id     task_id,
   action      STRING,
-  TENANT KEY (tenant_id),
   TIME KEY (occurred_at),
   INDEX (task_id)
-)
-TTL occurred_at + INTERVAL '180 days';
+) TENANT KEY (tenant_id) TTL occurred_at + INTERVAL '180 days';
 
--- Async actions: durable typed event streams and a consumer for background workers
-CREATE STREAM task_events (
+-- Async jobs & domain events: competing Queue for 1-to-1 tasks, Stream + Consumer for 1-to-many events
+CREATE QUEUE task_jobs (
   tenant_id workspace_id,
   task_id   task_id,
-  action    STRING,
-  TENANT KEY (tenant_id)
-) WITH (retention = 'WORKQUEUE');
+  action    STRING
+) TENANT KEY (tenant_id);
 
 CREATE STREAM notifications (
   tenant_id workspace_id,
   task_id   task_id,
-  kind      STRING,
-  TENANT KEY (tenant_id)
-);
+  kind      STRING
+) TENANT KEY (tenant_id);
 
-CREATE STREAM digest_ticks WITH (retention = 'WORKQUEUE');
+CREATE CONSUMER notification_worker ON notifications;
 
-CREATE CONSUMER task_worker ON task_events;
+CREATE QUEUE digest_ticks;
 
 -- Recurring trigger: emits a daily event into digest_ticks on a cron schedule
 CREATE SCHEDULE daily_digest ON digest_ticks (
@@ -165,13 +160,13 @@ Background workers get the same guarantee when consuming events. A worker update
 BEGIN FOR TENANT workspace_id 'tenant_42';
   UPDATE tasks SET status = 'DONE' WHERE id = $task_id;
   INSERT INTO activity_logs (task_id, action) VALUES ($task_id, 'completed');
-  ACK $receipt;  -- marks the received event as done using its receipt
+  ACK ON task_jobs $receipt;  -- marks the received queue job as done using its receipt
 COMMIT;
 ```
 
 ### 3. Read related rows without `JOIN`, and paginate natively
 
-Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. OsmiaDB checks referential integrity and maintains indexes for `LINK` columns automatically.
+Because `tasks` declares `LINK project (project_id) TO projects` and `subtasks` declares `LINK task (task_id) TO tasks`, you follow links with `.` (including multi-field projections like `t.project.(id, name)`) and fetch child rows with `ARRAY(SELECT ...)`. Adding `ENFORCED` on same-tenant standard-table links enforces referential integrity.
 
 ```sql
 SELECT t.number,
@@ -225,7 +220,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 ### Simple, predictable queries and indexes
 
 * **No composite indexes, no column-order rules, no `ASC`/`DESC`.** Declare `INDEX (<column>)` inside `CREATE TABLE` on each column you filter or sort by. OsmiaDB combines single-column indexes automatically (`AND`, `OR`, `NOT`, and `ORDER BY`) — so list screens with arbitrary filter and sort combinations stay fast without maintaining dozens of composite indexes.
-* **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. `LINK` relationships get automatic indexes, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
+* **Predictable plans across data sizes, with practical index features.** Index selection follows strictly from your SQL and schema rather than row counts or table statistics, so a query that is fast in development never flips to a slow `ORDER BY ... LIMIT` scan on a large tenant or skewed filter in production, and you never need index hints. Cross-`LINK` filters combine with single-column indexes automatically, `Array(T)` columns support multi-valued indexes, and `STORED` generated columns let you index JSON fields or enforce conditional uniqueness (such as unique `email` only for active users).
 * **Native cursor pagination.** Every ordered `SELECT` supports `page_size` and opaque `page_token` cursors in both directions. OsmiaDB appends a tie-breaker key automatically and keeps tokens valid even if rows are deleted or indexes change.
 
 ### Reliable background jobs built in
@@ -236,7 +231,7 @@ TRIGGER SCHEDULE daily_digest AT TIMESTAMP '2026-03-31 09:00:00Z';
 
 ### Multi-tenancy built in from day one
 
-* **Isolation you cannot forget.** Declare `CREATE TENANT TYPE` and `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans) (while events to other tenants, other tenant axes, or global Streams travel safely via `EMIT ASYNC INTO`). Cross-tenant reads require a dedicated privilege, and cross-tenant write transactions are disallowed.
+* **Isolation you cannot forget.** Declare `CREATE TENANT TYPE` and `TENANT KEY` once. A tenant transaction can read and write only that tenant's rows, history, and events, plus read tables explicitly marked `SHARED` (such as pricing plans) (while events to other tenants, other tenant axes, or global Streams travel safely via `EMIT ASYNC INTO`). Cross-tenant reads require explicit `CROSS TENANT SELECT` syntax and a dedicated privilege, and cross-tenant write transactions are disallowed.
 * **Per-tenant numbering and constraints.** `AUTO_INCREMENT` starts from 1 for each tenant, and `UNIQUE` constraints apply within each tenant.
 * **Built-in noisy-neighbor protection.** Because event delivery, concurrency limits, and storage caps are managed per tenant inside the database, a traffic spike from one heavy tenant does not starve or block everyone else. You do not have to build per-tenant queues, custom fair schedulers, or throttling glue in your app.
 * **Zero cost for idle tenants.** Adding a tenant creates no tables, queues, or workers, so millions of idle tenants cost nothing.

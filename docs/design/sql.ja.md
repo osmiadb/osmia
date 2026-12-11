@@ -31,19 +31,19 @@
 * 一覧にない語は、キーワードであっても名前に使える。`EMIT` や `VISIBLE` のような OsmiaDB 独自の文のキーワードは、書かれた位置で見分ける。
 * 引用符で囲んだ名前は、キーワードとして扱わない。
 * 予約語を増やすことは、互換性を壊す変更として扱う（[互換性](operations.ja.md#互換性)）。
-* `CROSS`、`INNER`、`JOIN`、`LEFT`、`OFFSET` は、文法のどこにも現れない（[SQL のスコープ](#sql-のスコープ)）。それでも予約語に残す。外した後で構文を足すと、予約語を増やすことになるためである。
+* `INNER`、`JOIN`、`LEFT`、`OFFSET` は、文法のどこにも現れない（[SQL のスコープ](#sql-のスコープ)。`CROSS` はテナント横断読み取りを明示する最上位の `CROSS TENANT <query>` にだけ現れ、`CROSS JOIN` は持たない）。それでも予約語に残す。外した後で構文を足すと、予約語を増やすことになるためである。
 
 ## 文の一覧
 
 OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consumer・テナント・認証・運用を操作する独自の SQL 文を持つ。文は、区分に分かれる。区分は、文を送れる RPC（[文の送り方](#文の送り方)）と、`EXPLAIN` を付けられるかどうかを決める。文と区分の一覧は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
-* クエリ：`SELECT` は、テーブル、`FROM <stream>`、`dead_letters()`、`scheduled_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[システムビュー](system-views.ja.md)である。
-* テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* Stream / Consumer 操作（DML）：`TRUNCATE STREAM`、`TRIGGER SCHEDULE`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
-* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、および `CREATE / ALTER / DROP STREAM`（`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` を含む）は、`TENANT KEY`、`SHARED`、`LINK`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Raft 専用の `ExecuteTx` トランザクションとして実行し、対話型 `Transaction` やデータ DML とは混ぜられない（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
+* クエリ：`SELECT`（`Query` RPC 専用の `CROSS TENANT <query>` を含む）は、テーブル、`FROM <stream>`、`FROM <queue>`、`dead_letters()`、`scheduled_events()`、`completed_events()`、`system.*` ビューを読む。仕様の正本は、[SQL のスコープ](#sql-のスコープ)、[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[`EXPLAIN`](#explain)、[Stream を読む](streams.ja.md#stream-を読む)、[Queue を読む](queues.ja.md#queue-を読む)、[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)、[システムビュー](system-views.ja.md)である。
+* テーブル DML：`INSERT` は、`ON CONFLICT` を含む。`INSERT ... SELECT`、`UPDATE`、`DELETE` は、`IN BACKGROUND` を含む（全テナント横断の `IN BACKGROUND` DML ジョブ登録は `ExecuteCatalogTx`、単一パーティションは `ExecuteTx` / `Transaction` で送る）。`TRUNCATE TABLE`、`PURGE SUBJECT`、`SET AUTO_INCREMENT` を含む。仕様の正本は、[`upsert`](#upsert)、[テーブル](tables.ja.md#自動採番)、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[ジョブ](jobs.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
+* イベント操作（Stream / Queue / Consumer DML）：`EMIT [ASYNC] INTO <stream|queue>`、対象を明示した `ACK / NAK / DEFER / TERM ON <consumer|queue>`、`CANCEL ON <stream|queue>`、`CANCEL FROM <stream|queue> NAMED`、`REDRIVE FROM dead_letters(<consumer|queue>)`、`DELETE FROM dead_letters(<consumer|queue>)`、`SEEK CONSUMER <consumer>`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`TRIGGER SCHEDULE`、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` を含む。仕様の正本は、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[テナント](tenants.ja.md#truncate-と-purge)である。
+* DDL：`CREATE / DROP TYPE`（`CREATE TENANT TYPE` を含む）、`CREATE / ALTER / DROP TABLE`、`CREATE APPEND ONLY TABLE`、`CREATE / ALTER / DROP STREAM`、`CREATE / ALTER / DROP QUEUE`、`CREATE / ALTER / DROP CONSUMER`、`CREATE / ALTER / DROP SCHEDULE` は、後置スコープ句 `TENANT KEY` / `SHARED`、`LINK ... [ENFORCED]`、`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`INDEX`、`START AT`、`TTL`、`IN BACKGROUND` を含む。DDL と認証・権限の文は Meta Shard 専用の `ExecuteCatalogTx` として実行し、データプレーンの `ExecuteTx` / `Transaction` とは分離する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。仕様の正本は、[オブジェクトと名前空間](objects.ja.md)、[型](types.ja.md#名目型)、[テーブル](tables.ja.md)、[Stream](streams.ja.md)、[Queue](queues.ja.md)、[Consumer](consumers.ja.md)、[Schedule](schedules.ja.md)、[スキーマの変更](schema-changes.ja.md)である。
 * 認証・権限：仕様の正本は、[認証と権限](security.ja.md)である。
-* 運用制御：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[運用による滞留イベントの手動破棄（`DROP OUTBOX`）](streams.ja.md#運用による滞留イベントの手動破棄drop-outbox)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
-* トランザクション制御：`BEGIN` は、`FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
+* 運用制御（`PAUSE / RESUME QUEUE` を含む）：仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)、[一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
+* トランザクション制御：`BEGIN` は、`CATALOG` と `FOR TENANT` を含む。`osmia sql` が解釈する。サーバーに送る文には書けない。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[API](api.ja.md)である。
 
 ### 文の送り方
 
@@ -51,7 +51,7 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 
 * 送れない組み合わせは、エラー（`INVALID_REQUEST`）とする。
 * DDL と認証・権限の文をテナント ID を指定したトランザクションに書けない理由は、[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)にある。
-* **トランザクションの文と運用制御（`Control` RPC）の境界：** 効果が 1 つのシャードの 1 回の Raft コミットの中に閉じ、他のデータ更新や定義変更と原子的に組み合わせられる操作（単一 Data Shard 上の `FENCE TENANT`・`PURGE TENANT` や、Meta Raft 上の複数 DDL など）はトランザクションの文（`ExecuteTx` / `Transaction`）とする。これに対し、コミット後に複数シャードへの同期完了待ちや全シャード横断のファンアウトを伴う操作（`PAUSE / RESUME CONSUMER`、`PAUSE / RESUME SCHEDULE`、`PAUSE / RESUME / KILL JOB`、`DROP OUTBOX`、`ALTER CLUSTER`、`FINALIZE UPGRADE`）および Raft の外にある実行中プロセスのメモリ状態を止める操作（`KILL QUERY`）は、2 相コミットなしに単一シャードのトランザクションへ混ぜてロールバックできないため、トランザクション外の運用制御の文として `Control` RPC に分離する。
+* **データプレーン（`ExecuteTx` ≅ `Transaction`）・メタプレーン（`ExecuteCatalogTx`）・運用制御（`Control`）の境界：** 単一データシャード（Tenant Shard または Global Shard）の 1 回の Raft コミットに閉じるデータ操作（通常 DML、Stream / Queue / Consumer 操作、`FENCE TENANT`・`PURGE TENANT`、単一パーティション `IN BACKGROUND` DML ジョブ登録）は完全に同型な `ExecuteTx` と `Transaction` で送る。Meta Shard のカタログコミットに閉じる定義変更・認証と権限・全テナント横断 `IN BACKGROUND` DML ジョブ登録は専用の `ExecuteCatalogTx` で送る。これに対し、コミット後に複数シャードへの同期完了待ちや全シャード横断のファンアウトを伴う操作（`PAUSE / RESUME BACKGROUND`、`PAUSE / RESUME OUTBOX`、`PAUSE / RESUME CONSUMER`、`PAUSE / RESUME QUEUE`、`PAUSE / RESUME SCHEDULE`、`PAUSE / RESUME / KILL JOB`、`DROP OUTBOX`、`ALTER CLUSTER`、`FINALIZE UPGRADE`）および Raft の外にある実行中プロセスのメモリ状態を止める操作（`KILL QUERY`）は、2 相コミットなしにトランザクションへ混ぜてロールバックできないため、トランザクション外の運用制御の文として `Control` RPC に分離する。
 * 運用制御の文は、トランザクションではない。実行した時点で効き、取り消せない。
 * `Control` には、1 つの文だけを送る。テナント ID と冪等キーは、持たない。
 * `Control` の結果が分からない場合は、公式 SDK は、自動ではやり直さない。状態遷移の文（`PAUSE`、`RESUME`、`KILL JOB` など）はすでにその状態にあるとき `INVALID_STATE` を返すため、呼び出し側がシステムビューで状態を確かめる（`DROP OUTBOX` は未配送イベントの破棄であり、同じ文を再実行して冪等に完了できる）。
@@ -77,9 +77,9 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 | `EXPLAIN` | 採用（[`EXPLAIN`](#explain)） |
 | ウィンドウ関数、再帰する `WITH`、`MERGE` | 持たない |
 | `UPDATE ... FROM`、`DELETE ... USING` | 持たない。サブクエリで書く |
-| `SELECT ... FOR UPDATE` / `SKIP LOCKED` | 持たない。Serializable なのでロックは要らず、キューは Stream で作る |
-| ビュー、トリガー、ストアドプロシージャ、ユーザー定義関数、一時テーブル、シーケンス | 持たない。トリガーの役目は `EMIT` と Consumer が担い、ロジックはアプリに置く |
-| リンク（`LINK`）と、リンクをたどる `.` および複数項目射影 `.(...)` | 採用（[リンク](tables.ja.md#リンク)、[リンクをたどる](expressions.ja.md#リンクをたどる)） |
+| `SELECT ... FOR UPDATE` / `SKIP LOCKED` | 持たない。Serializable なのでロックは要らず、ワークキューは `CREATE QUEUE` で作る |
+| ビュー、トリガー、ストアドプロシージャ、ユーザー定義関数、一時テーブル、シーケンス | 持たない。トリガーの役目は `EMIT` と Consumer・Queue が担い、ロジックはアプリに置く |
+| リンク（全オブジェクト・`SHARED` 横断の既定 `LINK` と同一合意シャード通常テーブル間の `LINK ... ENFORCED`）と、リンクをたどる `.` および複数項目射影 `.(...)` | 採用（[リンク](tables.ja.md#リンク)、[リンクをたどる](expressions.ja.md#リンクをたどる)） |
 | 外部キー（`FOREIGN KEY`、`REFERENCES`） | 持たない。テーブルの間の関係は、リンクで宣言する |
 | 塊に分けて実行する、原子的でない更新、削除、挿入 | 採用。`UPDATE`、`DELETE`、`INSERT ... SELECT` に `IN BACKGROUND` を付ける（[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)、[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)） |
 
@@ -95,7 +95,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 * パラメータは `$<名前>` で名前指定する（位置指定の `?` は持たず、`SQL_SYNTAX` とする）。`<名前>` は[名前の規則](limits.ja.md#名前の規則)に従う（違反は `INVALID_VALUE`）。
   * リクエストの `params`（`map<string, Value>`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）におけるキー不在は**未指定（Omitted）**、`null_value` を持つ `Value` は**明示的な `NULL`**、型付きの値を持つ `Value` は**値**を表す。種類（`Value.kind`）が未設定の空の `Value`、文の中に一度も現れないパラメータ名のキー、または必須パラメータ（下記の [`OPTIONAL`](#オプショナルな条件と代入optional) および `DEFAULT` 付きの [`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) の制御対象でないパラメータ）のキー不在は、エラー（`INVALID_REQUEST`）とする。
   * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 標準 SQL や多くの DB は `?` や `$1` の位置指定パラメータを持つ。OsmiaDB は `$<名前>` の名前付きパラメータだけを持つ（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。位置指定は引数の順番の取り違えと型付きコード生成時の引数名欠落を招き、同じ値を文の複数箇所で参照するときも重複渡しが必要になるためである（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
-* `INSERT`、`INSERT ... SELECT`、および `VALUES` を伴う `EMIT` は、テーブルまたは Stream の名前の後に、書き込む列の一覧を書く。一覧のない文は、エラー（`SQL_SYNTAX`）とする（全通常列が省略可能な Stream で `VALUES` ごと省略する `EMIT` を除く。[`EMIT`](streams.ja.md#emit)）。
+* `INSERT`、`INSERT ... SELECT`、および `VALUES` を伴う `EMIT` は、テーブル・Stream・Queue の名前の後に、書き込む列の一覧を書く。一覧のない文は、エラー（`SQL_SYNTAX`）とする（全通常列が省略可能な Stream・Queue で `VALUES` ごと省略する `EMIT` を除く。[`EMIT`](streams.ja.md#emit)）。
 * **広く定着した標準との違い（[広く定着した標準に従う](../principles.ja.md#広く定着した標準に従う)）：** 多くの DB は、列の一覧のない `INSERT` を受け付け、値をテーブルの列の順に割り当てる。OsmiaDB は受け付けない。
   * 列の順と数に頼る文は、列を足す（[変更できるもの](schema-changes.ja.md#変更できるもの)の `ADD COLUMN`）と、失敗するか、型が合えば値を別の列へ黙って入れる。列の一覧を書いた文では、列を足した後も、値が別の列へずれない（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
   * 値を列の順に割り当てる形がないので、生成列を飛ばすような、その形のためだけの規則も要らない。
@@ -127,7 +127,7 @@ RETURNING id, updated_at;
 
 * クライアント側で AST を刈り取って最大 $2^N$ 通りの SQL 文字列を組み立てると、[文の統計](system-views.ja.md#文の統計)の `fingerprint` が爆発し、誤って必須の `WHERE` 条件が消えて全件更新・全件削除になる事故も防げない。そのため、省略を許す条件項と代入項だけを SQL 上で `OPTIONAL`（文脈キーワード）として宣言する。
 * `OPTIONAL` を書ける場所は、次の 2 か所に限る。それ以外の場所（`OR`・`NOT`・括弧 `(...)` の内側、`OPTIONAL` の入れ子、`SELECT` の選択リスト、`FILTER (WHERE ...)`、`CHECK` 制約など）に `OPTIONAL (...)` を書いた場合は、エラー（`SQL_SYNTAX`）とする。
-  1. **条件項 `OPTIONAL (<条件>)`：** `WHERE`（`SELECT`、`UPDATE`、`DELETE`、`INSERT ... ON CONFLICT DO UPDATE`、`EMIT ... FROM`、`REDRIVE CONSUMER`）および `HAVING`（`SELECT`）の条件全体、または最上位の `AND` の直接の項。すべての項が `OPTIONAL` であり実行時にすべて省略された場合は、その `WHERE` または `HAVING` がないものとして扱う（`OPTIONAL` を付けない項は決して省略できない）。
+  1. **条件項 `OPTIONAL (<条件>)`：** `WHERE`（`SELECT`、`UPDATE`、`DELETE`、`INSERT ... ON CONFLICT DO UPDATE`、`EMIT ... FROM`、`REDRIVE FROM dead_letters()`）および `HAVING`（`SELECT`）の条件全体、または最上位の `AND` の直接の項。すべての項が `OPTIONAL` であり実行時にすべて省略された場合は、その `WHERE` または `HAVING` がないものとして扱う（`OPTIONAL` を付けない項は決して省略できない）。
   2. **代入項 `OPTIONAL <列> = <式>`：** `UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` の `SET` 句の各代入項。
 * **制御パラメータ集合と All-or-Nothing 規則：**
   * 文の中で `OPTIONAL` の外（および `DEFAULT` のない `ORDER BY SWITCH $<パラメータ>`）に現れるすべてのパラメータの集合を必須パラメータ集合 $P_{\text{req}}$ とし、$i$ 番目の `OPTIONAL` 項の中に現れるパラメータの集合を $P_i$ としたとき、その項の制御パラメータ集合を $P_i^{\text{opt}} = P_i \setminus P_{\text{req}}$ と定める。
@@ -211,15 +211,15 @@ END;
 * 使うキーと索引は、次の優先順で決める。
   1. **主キーまたは `UNIQUE` 制約による直接引き（全列の等価条件）：** 一番外側の `AND` に主キーの全列に対する単一の `=` 条件がある場合、またはそのテーブルの読み取り（`WHERE` の他の条件および `ORDER BY`）に単一列ビットマップ索引が一切関与せず主キー全列もしくはいずれかの `UNIQUE` 制約全列に対する等しい条件（`=`、`IN`）がある場合は、そのキーだけで直接読む（ビットマップ索引は使わない）。複数の候補がある場合は主キーを優先し、`UNIQUE` 制約どうしでは名前がバイト順で最も前のものを選ぶ。
   2. **単一列ビットマップ索引と主キー範囲（`BitmapPK`）の結合：** 1 に当たらない場合、`WHERE` の条件式（`AND`、`OR`、`NOT` でつながった絞り込み条件）に現れる次の条件をすべて `row_id` のビットマップに対する集合演算（`AND` は積集合、`OR` は和集合、`NOT` は 3 値論理の補集合）で結合して候補の `row_id` を絞る。`OR` の一方の枝に索引のない条件がある場合は、その `OR` 全体は索引で絞らず残余条件として評価する。
-     * 単一列ビットマップ索引（明示的な `INDEX (<列>)` と [`LINK` の自動索引](tables.ja.md#リンクの自動索引)を共有した列単位の索引）を持つ列への条件。
+     * 単一列ビットマップ索引（`INDEX (<列>)`）を持つ列への条件。
      * **主キーへの条件（`BitmapPK`）：** テーブルがビットマップ索引を持つとき、主キーへの `=`、`IN (<式>, ...)`、`IN (<query>)`、範囲条件、および**複合主キーの前方一致条件**も、重複した単一列索引なしにそのまま `row_id` ビットマップとして他のビットマップ条件と結合する。
-     * **リンクをまたぐ条件（厳密ビットマップ濃度による双方向適応実行）：** `t.<リンク>.<列>`（多段リンクを含む）に対する索引条件または主キー条件は、参照先テーブル側の候補ビットマップ $B_{\text{target}}$ と自テーブル側の候補ビットマップ $B_{\text{local}}$ の厳密なビット数を実行時に比べ、常に小さい側から評価する（$O(\min(|B_{\text{local}}|, |B_{\text{target}}|))$）。$|B_{\text{target}}|$ が小さいとき（および参照先にビットマップ索引がなく、主キーまたは `UNIQUE` 制約の等価・範囲条件から候補の主キーが直接得られるとき）は自テーブルのリンク構成列の前方ビットマップ（または主キー前方一致）へ引き戻し、$|B_{\text{local}}|$ が小さいときは $B_{\text{local}}$ 側（自テーブル側に他の絞り込み索引がない場合はリンク構成列の索引自身、または `ORDER BY` のキー）からリンク構成列を引いて文内メモ化付きの参照先 `row_id` 所属判定で遅延評価し、`LIMIT` や `page_size` に達した時点で即座に打ち切る。`Nullable` なリンクをまたぐ `NOT (<条件>)` はリンク未設定行と参照先で `UNKNOWN` になる行の両方を除外し、`<リンクパス>.<列> IS NULL` はリンク未設定行と参照先でその列が `NULL` の行の和集合を返す。
-     * **`ORDER BY` の索引利用：** `ORDER BY` が単一列ビットマップ索引を持つ列 1 つ、主キーの前方一致（1 列以上がすべて同じ向き `ASC` または `DESC`）、または 1 段のリンク先の単一列索引／主キー先頭列 1 つ（`ORDER BY s.<リンク>.<列> [ASC | DESC] [NULLS FIRST | NULLS LAST]`）である場合、その索引の順で候補を並べ替える。`ORDER BY s.<リンク>.<列>` では、同じ親または同じ値を持つ行どうし、および `NULL` 群（リンク未設定の行と参照先列が `NULL` の行は 1 つの `NULL` 群にまとまる）を自テーブル `S` の主キー順（`ORDER BY` の指定と同じ `ASC` または `DESC` の向き）でタイブレークする。
+     * **リンクをまたぐ条件（厳密ビットマップ濃度による双方向適応実行）：** `t.<リンク>.<列>`（多段リンクを含む）に対する索引条件または主キー条件は、自テーブルの構成列側に使える索引または主キー前方一致があるとき、参照先テーブル側の候補ビットマップ $B_{\text{target}}$ と自テーブル側の候補ビットマップ $B_{\text{local}}$ の厳密なビット数を実行時に比べ、常に小さい側から評価する（$O(\min(|B_{\text{local}}|, |B_{\text{target}}|))$）。$|B_{\text{target}}|$ が小さいとき（および参照先にビットマップ索引がなく、主キーまたは `UNIQUE` 制約の等価・範囲条件から候補の主キーが直接得られるとき）は自テーブルのリンク構成列の前方ビットマップ（または主キー前方一致）へ引き戻し、$|B_{\text{local}}|$ が小さいときは $B_{\text{local}}$ 側（自テーブル側に他の絞り込み索引がない場合はリンク構成列の索引自身、または `ORDER BY` のキー）からリンク構成列を引いて文内メモ化付きの参照先 `row_id` 所属判定で遅延評価し、`LIMIT` や `page_size` に達した時点で即座に打ち切る。**ただし、参照先からの引き戻しによる `<リンクパス>.<列> IS NULL`（および `<式> = NULL` 時の `IS NOT DISTINCT FROM`）と `NOT (<条件>)` は、リンク切れが存在せず子側の索引も保証される強制リンク（`LINK ... ENFORCED`）の段だけからなるパスに限定する**（既定の非強制 `LINK` では、構成列が非 `NULL` でも参照先行が削除済みなら `NULL` に評価されるため、正の比較条件 `=`・`IN`・範囲・`has*` で子側に明示索引または主キー前方一致があるときだけ双方向引き戻しを使い、`IS NULL` と `NOT` は子側走査＋前方メモ化参照で評価することで `TX-5` を厳守する）。
+     * **`ORDER BY` の索引利用：** `ORDER BY` が単一列ビットマップ索引を持つ列 1 つ、主キーの前方一致（1 列以上がすべて同じ向き `ASC` または `DESC`）、または **1 段の強制リンク（`LINK ... ENFORCED`）先**の単一列索引／主キー先頭列 1 つ（`ORDER BY s.<強制リンク>.<列> [ASC | DESC] [NULLS FIRST | NULLS LAST]`）である場合、その索引の順で候補を並べ替える（`key_ordered = TRUE`。既定の非強制 `LINK` ではリンク切れ行が参照先索引に存在しないため参照先索引順走査は使わず、子側走査＋前方メモ化参照の `key_ordered = FALSE` とする）。`ORDER BY s.<強制リンク>.<列>` では、同じ親または同じ値を持つ行どうし、および `NULL` 群（リンク未設定の行と参照先列が `NULL` の行は 1 つの `NULL` 群にまとまる）を自テーブル `S` の主キー順（`ORDER BY` の指定と同じ `ASC` または `DESC` の向き）でタイブレークする。
   3. **主キー・`UNIQUE` 制約の前方一致または全件走査：** 2 で使えるビットマップ索引が 1 つもない場合、一番外側の `AND` の等しい条件と範囲の条件で先頭列から最も長く一致する主キーまたは `UNIQUE` 制約（同じ長さなら主キー、次いで名前がバイト順で前の `UNIQUE` 制約）を走査する。いずれも一致しなければ主キーで全件を走査する（ただし `ORDER BY` が 2 の索引順で読める場合はその順で読む）。
 * 選んだキーまたは `ORDER BY` 用の索引の順に沿って走査し、条件に合う行が、主キーを補った `ORDER BY` の順か、その逆順に 1 回ずつ現れる読み取りを、キーの順に読める読み取りと呼ぶ。[ページング](api.ja.md#ページング)は、この読み取りを途中で打ち切り、続きから読める。
 * `ORDER BY` と `DISTINCT` が使わない選択リストのリンクパス（`x.(...)` を含む）および相関サブクエリ（スカラーサブクエリ・`ARRAY(<query>)`）は、`LIMIT` またはページングの 1 ページ分の出力行が確定した後に、対象キーの昇順でまとめて前方マルチシークして評価する（[評価の順](expressions.ja.md#評価の順)）。
 * 選ぶキーと索引の候補（および `EXPLAIN` の出力）は、文の字面とスキーマと、リクエストがテナント ID を指定しているかどうかだけで静的に決まる。パラメータの値、行の数、実行時のビットマップ濃度の大小には、よらない。[`OPTIONAL`](#オプショナルな条件と代入optional) を持つ文では各 `OPTIONAL` 項が使う索引が `optional = TRUE` として静的に列挙され（実行時に省略された項の走査と読んだ範囲への記録だけをスキップし、残った有効な項の走査計画は変えない）、[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) を持つ文では共通の `WHERE` 読み取りに加えて分岐ごとの並べ替え索引が `sort_branch` ごとに静的に定まる（[競合の条件](transactions.ja.md#競合の条件)）。
-  * テナント ID を指定していないリクエストの文は、`FROM` で `TENANT KEY` を宣言したテーブルを読むとき、範囲を狭めずに主キーで読む。どのキーも、テナントごとにまとまっているためである。パスの読み取りは、これに当たらない。パスは、パスが始まる行のテナントの中で、1 つのキーを読む（[リンクとテナント](tenants.ja.md#リンクとテナント)）。利用者は、テナント ID を送るかどうかを知っており、`EXPLAIN` がこの読み方を示す。
+  * `CROSS TENANT <query>` で `FROM` が `TENANT KEY` を宣言したテーブルを読むときは、各 Tenant Shard 内でテナントごとにキーがまとまっているため、単一テナントの索引範囲には狭めず主キー（`WHERE` に `TENANT KEY` 列の絞り込みがあればそのテナント範囲）で読む。パスの読み取りはこれに当たらず、パスが始まる行のテナント（またはローカル `RefKV` の `SHARED` テーブル）の中で 1 つのキーを読む（[リンクとテナント](tenants.ja.md#リンクとテナント)）。`EXPLAIN CROSS TENANT <query>` がこの読み方を示す。
 * 索引やユニーク制約を作ったり消したりすると、すでにある文が使うキーや索引が変わることがある。文が返す行の集合は、変わらない（[索引](tables.ja.md#索引)）。行の順序は、変わることがある（[行の順序](#行の順序)）。
 
 ## `EXPLAIN`
@@ -233,22 +233,22 @@ EXPLAIN SELECT * FROM invoices WHERE status = $status ORDER BY id DESC;
 EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $customer_id IN BACKGROUND;
 ```
 
-`EXPLAIN` は、文がテーブルと Stream をどう読むかを返す。使うキーと、競合の判定に入る、読む範囲が分かる（[競合の条件](transactions.ja.md#競合の条件)）。
+`EXPLAIN` は、文がテーブル・Stream・Queue をどう読むかを返す。使うキーと、競合の判定に入る、読む範囲が分かる（[競合の条件](transactions.ja.md#競合の条件)）。
 
 * [`defs/statements.txtpb`](../../defs/statements.txtpb) で `explain: true` の区分の文に付けられる。それ以外の区分の文には、付けられない。
 * 文は、実行しない。そのため、どの文に付けても、クエリとして扱う。`Query` でも送れる（[文の送り方](#文の送り方)）。
 * パラメータは、元の文と同じように渡す。必要な権限は、元の文と同じである。
-* 文が読むテーブルと Stream ごとに、使用するキー（`PRIMARY_KEY` または `UNIQUE`）および単一列索引（絞り込み用の各索引および `ORDER BY` 用の索引）ごとに 1 行を返す。行は、対象が文に現れる順に並ぶ。1 つの読み取りで `PRIMARY_KEY` と 1 つ以上の単一列索引（`'INDEX'`）を併せて使う場合は、`PRIMARY_KEY` の行を先に置き、その後に `'INDEX'` の行を `key_name`（列名）の UTF-8 バイト順に並べる。サブクエリと `WITH` が読む対象も、含める。
-* 行にするのは、テーブルと、`FROM <stream>` の読み取りである。それ以外の読み取りは、行にしない。`dead_letters()`、`scheduled_events()`、システムビュー、`unnest` が、これに当たる。
-* 走査しない読み取りも、行にしない。`INSERT` が、キーがまだないことを読んだとみなす場合などである。
-* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、行を読むリンク段（例：`t.<リンク>`）ごとに、その段の対象テーブルで使うキーおよび単一列索引の行（同じ段で非主キー列の取得と `WHERE` / `ORDER BY` の単一列索引を併せて使う場合は、上の規則どおり `PRIMARY_KEY` の後に `key_name` 順の `'INDEX'`）を返す。参照先の主キー列だけをたどる段（`t.project.id` や `t.project.(id)`）は対象テーブルを読まないため行を返さない。パスの行は、パスが始まる読み取りの行のすぐ後に置き、1 つの読み取りから始まる異なるリンク段は文に初めて現れる順に並べる。なお、リンクをまたぐ `WHERE` や `ORDER BY` がある場合、起点側の読み取り（`path = 't'`）にもそのリンクが使うキー（主キー前方一致なら `PRIMARY_KEY`、そうでなければ各構成列の `'INDEX'`。ただし単一列の主キー列を含む場合はその列に `PRIMARY_KEY`）が含まれる。
-* リンクの検査の読み取り（[リンクの検査](tables.ja.md#リンクの検査)）も、走査しなくても、行にする。検査の行は、他のすべての行の後に置く。親の `DELETE` や主キー更新で子のテーブルのリンクを検査するときは、そのリンクが主キー前方一致なら `PRIMARY_KEY`（`range_columns` はリンクの構成列）の 1 行を、そうでなければ各構成列の `'INDEX'`（`range_columns` はその列。単一列の主キー列を含む場合はその列のみ `PRIMARY_KEY`）を `key_name` 順に返す。検査の読み取りも、競合の判定に入るためである。
+* 文が読むテーブル・Stream・Queue ごとに、使用するキー（`PRIMARY_KEY` または `UNIQUE`）および単一列索引（絞り込み用の各索引および `ORDER BY` 用の索引）ごとに 1 行を返す。行は、対象が文に現れる順に並ぶ。1 つの読み取りで `PRIMARY_KEY` と 1 つ以上の単一列索引（`'INDEX'`）を併せて使う場合は、`PRIMARY_KEY` の行を先に置き、その後に `'INDEX'` の行を `key_name`（列名）の UTF-8 バイト順に並べる。サブクエリと `WITH` が読む対象も、含める。
+* **行にする読み取り（`TX_CONFLICT` の走査項目との 1 対 1 一致）：** 行にするのは、ストレージを走査して[競合の条件](transactions.ja.md#競合の条件)および[エラー](api.ja.md#エラー)の `TX_CONFLICT` メタデータと対応するすべての読み取り、すなわち通常テーブル、Append-Only テーブル、`FROM <stream>`（`object_type = 'stream'`、`key_type = 'EVENT_SEQ'`）、`FROM <queue>`（`object_type = 'queue'`、`key_type = 'EVENT_SEQ'`）、`scheduled_events(<stream|queue>)`（`object_type = 'scheduled_events'`、`key_type = 'VISIBLE_AT'`）、`dead_letters(<consumer|queue>)`（`object_type = 'dead_letters'`、`key_type = 'DEAD_LETTERED_AT'`。`REDRIVE FROM dead_letters()` と `DELETE FROM dead_letters()` の読み取りを含む）、および `completed_events(<consumer|queue>)`（`object_type = 'completed_events'`、`key_type = 'COMPLETED_AT'`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。行にしないのは、競合範囲を持たない `system.*` システムビューと `unnest` だけである。
+* 走査しない点検査のうち、`INSERT` がキー不在を読んだとみなす読み取りや `NAMED` イベントの名前の点読み取りは行にしない（[エラー](api.ja.md#エラー)）。
+* パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、行を読むリンク段（例：`t.<リンク>`）ごとに、その段の対象テーブルで使うキーおよび単一列索引の行（同じ段で非主キー列の取得と `WHERE` / `ORDER BY` の単一列索引を併せて使う場合は、上の規則どおり `PRIMARY_KEY` の後に `key_name` 順の `'INDEX'`）を返す。強制リンク（`LINK ... ENFORCED`）で参照先の主キー列だけをたどる段（`t.project.id` や `t.project.(id)`）は対象テーブルを読まないため行を返さないが、既定の非強制 `LINK`（`ENFORCED` なし）では主キー列だけへたどる段も対象テーブルの主キー存在を確認するため `PRIMARY_KEY` の行を返す。パスの行は、パスが始まる読み取りの行のすぐ後に置き、1 つの読み取りから始まる異なるリンク段は文に初めて現れる順に並べる。なお、リンクをまたぐ `WHERE` や `ORDER BY` がある場合、起点側の読み取り（`path = 't'`）にもそのリンクが使うキー（主キー前方一致なら `PRIMARY_KEY`、そうでなければ各構成列の `'INDEX'`。ただし単一列の主キー列を含む場合はその列に `PRIMARY_KEY`）が含まれる。
+* 強制リンクの検査の読み取り（[リンクの検査](tables.ja.md#リンクの検査)）も、走査しなくても、行にする。検査の行は、他のすべての行の後に置く。親の `DELETE` や主キー更新で子のテーブルの強制リンクを検査するときは、そのリンクが主キー前方一致なら `PRIMARY_KEY`（`range_columns` はリンクの構成列）の 1 行を、そうでなければ各構成列の `'INDEX'`（`range_columns` はその列。単一列の主キー列を含む場合はその列のみ `PRIMARY_KEY`）を `key_name` 順に返す。検査の読み取りも、競合の判定に入るためである（既定の非強制 `LINK` は検査を行わないため検査の行を返さない）。
 * 行にする読み取りがない文では、0 行を返す。
 * 結果の列の一覧は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb)（`EXPLAIN`）にある。
 
 * テーブルでは、`range_columns` は、使うキーの列を、先頭から並べたものである。条件によって範囲を狭めている列までを含む。使うキーとは、`key_type` と `key_name` が示すキーである（単一列索引の `key_type` は `'INDEX'`、`key_name` は列名とし、`ORDER BY` の並べ替えだけに使う索引では `range_columns` を空とする）。
 * Append-Only テーブルでは、`key_type` は `'TIME_KEY'`（実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) を `'TIME_INDEX'` から更新する）とし、`range_columns` には時間範囲のプルーニングおよび競合判定に使う `TIME KEY` 列を含める。`filter_indexes` は、パート内転置ビットマップ索引の絞り込みに使う索引（[Append-Only テーブル](tables.ja.md#宣言と制約の規則)）である。
-* Stream では、`range_columns` は、`_seq`、`_emitted_at`、および `TENANT KEY` Stream における `TENANT KEY` の列のうち、条件によって範囲を狭めている列である（[Stream を読む](streams.ja.md#stream-を読む)）。
+* Stream・Queue・Consumer の読み取りでは、`range_columns` は条件によって範囲を狭めている列（`FROM <stream>` と `FROM <queue>` では `_seq`・`_emitted_at`、`scheduled_events()` では `_visible_at`、`dead_letters()` では `_dead_lettered_at`・`_event_id`、`completed_events()` では `_completed_at`・`_event_id`、および `CROSS TENANT` での `TENANT KEY` オブジェクトでは `TENANT KEY` の列）である（[Stream を読む](streams.ja.md#stream-を読む)、[Queue を読む](queues.ja.md#queue-を読む)、[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)）。
 * トランザクションのテナント ID による絞り込みは、`range_columns` に含めない。その絞り込みは、常に働く（[競合の条件](transactions.ja.md#競合の条件)）。
 * `path` は、同じテーブルを 2 回読む文で、どの行がどの読み取りかを示す。
 * `optional`（`BOOL`）、`sort_branch`（`Nullable(STRING)`）、および `key_ordered`（`Nullable(BOOL)`）は、動的 SQL とページングの静的検査のために次の値を返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
@@ -275,7 +275,7 @@ EXPLAIN SELECT e.name,
 ## 文の結果
 
 * 各文は、件数を 1 つ返す。行を返す文は、行も返す。
-* トランザクションの SQL ステップでは、件数を `StepResult` の `count` で返し、行を `rows` で返す（構造化ステップの結果は[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)にある）。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#運用による滞留イベントの手動破棄drop-outbox) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
+* トランザクションの SQL ステップでは、件数を `StepResult` の `count` で返し、行を `rows` で返す（構造化ステップの結果は[一括トランザクションの結果](transactions.ja.md#一括トランザクションの結果)にある）。`Query` RPC は、行だけを返す。`Control` RPC は行を返さず、`ControlResponse.count` で件数だけを返す（[`DROP OUTBOX`](streams.ja.md#outbox-の一時停止と手動破棄) は破棄したイベント件数を返し、それ以外の運用制御の文は `0` を返す。実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * 文ごとの件数と行の定義は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
 * `INSERT` の `DO NOTHING` と `DO UPDATE` は、[upsert](#upsert)にある。

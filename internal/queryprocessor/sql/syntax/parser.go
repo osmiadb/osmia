@@ -404,6 +404,8 @@ func (p *parser) statement() Statement {
 	switch {
 	case isKeyword(t, "SELECT") || isKeyword(t, "WITH"):
 		return p.query()
+	case isKeyword(t, "CROSS") && isWord(p.peekAt(1), "TENANT"):
+		return p.crossTenantQuery()
 	case isWord(t, "EXPLAIN"):
 		p.advance()
 		p.enter()
@@ -443,7 +445,7 @@ func (p *parser) statement() Statement {
 		return p.settle(statements.Nak)
 	case isWord(t, "TERM"):
 		return p.settle(statements.Term)
-	case isWord(t, "REDRIVE") && isWord(p.peekAt(1), "CONSUMER"):
+	case isWord(t, "REDRIVE") && (isWord(p.peekAt(1), "CONSUMER") || isKeyword(p.peekAt(1), "FROM")):
 		return p.redriveConsumer()
 	case isWord(t, "SEEK") && isWord(p.peekAt(1), "CONSUMER"):
 		return p.seekConsumer()

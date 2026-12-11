@@ -34,6 +34,9 @@ func (*Settle) bound() {}
 // and DELAY takes INTERVAL. Each also takes NULL, which the statement
 // checks when it runs.
 func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
+	if s.Consumer != nil {
+		return nil, notBuilt("this server does not build ON <consumer> settlements")
+	}
 	out := &Settle{Action: s.Action}
 	parts := []struct {
 		name string
@@ -96,6 +99,9 @@ func (*DeleteDeadLetters) bound() {}
 // bindRedrive binds REDRIVE CONSUMER <consumer> [WHERE <condition>] [LIMIT
 // <n>].
 func (b *binder) bindRedrive(s *syntax.RedriveConsumer) (Statement, error) {
+	if s.DeadLetters != nil {
+		return nil, notBuilt("this server does not build REDRIVE FROM dead_letters()")
+	}
 	m, _, err := b.deadLetterMatch(s.Consumer, s.Consumer.Pos(), s.Where, s.Limit)
 	if err != nil {
 		return nil, err
@@ -108,6 +114,9 @@ func (b *binder) bindRedrive(s *syntax.RedriveConsumer) (Statement, error) {
 // of a Consumer, as in the dead_letters() of FROM: an expression fails with
 // TYPE_MISMATCH.
 func (b *binder) bindDeleteDeadLetters(s *syntax.Delete) (Statement, error) {
+	if s.Alias != nil {
+		return nil, notBuilt("this server does not build AS aliases on DELETE FROM dead_letters()")
+	}
 	ref, ok := s.DeadLetters.(*syntax.ColumnRef)
 	if !ok || len(ref.Parts) > 2 {
 		return nil, mismatch(s.DeadLetters.Pos(), "DELETE FROM dead_letters() takes the name of a consumer, not an expression")

@@ -36,11 +36,12 @@ The specification is what a user or an operator can depend on. It exists because
 
 | Document | Contents |
 | --- | --- |
-| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Consumer, and Schedule, and name uniqueness |
-| [Tables](design/tables.ja.md) | `CREATE TABLE`, `SHARED` tables, primary keys, constraints, links between tables (`LINK`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME KEY`, `DEDUP KEY`, `SUBJECT KEY`, `PURGE SUBJECT`, `TTL`) |
-| [Streams](design/streams.ja.md) | `CREATE STREAM` (`TENANT KEY`), `ALTER STREAM`, event structure, `EMIT` and `EMIT ASYNC INTO`, scheduled events, `CANCEL`, and reading streams |
-| [Consumers](design/consumers.ja.md) | `CREATE CONSUMER`, event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, the DLQ, `REDRIVE` and deletion, `SEEK`, and pausing |
-| [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE`, periodic event emission, `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
+| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Queue, Consumer, and Schedule, and name uniqueness |
+| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, row and column `TTL`, and Append-Only tables (`TIME KEY`, `DEDUP KEY`, `SUBJECT KEY`, `PURGE SUBJECT`, `TTL`) |
+| [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT` and `EMIT ASYNC INTO`, scheduled events, `CANCEL`, and reading streams |
+| [Queues](design/queues.ja.md) | `CREATE QUEUE`, `ALTER QUEUE`, single-object competing work queues, reading unsettled queue tasks, pausing, and migrating a Queue to a Stream |
+| [Consumers](design/consumers.ja.md) | `CREATE CONSUMER` (`START AT`), event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, the DLQ, `REDRIVE` and deletion, `completed_events()`, `SEEK CONSUMER`, and pausing |
+| [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE` on global Streams and Queues, periodic event emission, `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
 | [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) and tenant types (`CREATE TENANT TYPE`) |
 | [Expressions and functions](design/expressions.ja.md) | Operators, following links and multi-field projections, conditional expressions, nested results, parameter type inference, evaluation order, and built-in scalar, aggregate, and table-valued functions |
 | [SQL](design/sql.ja.md) | Syntax notation, lexical rules, list of SQL statements (including extensions) and how to send them, SQL scope, execution rules including named parameters, `OPTIONAL`, and `ORDER BY SWITCH`, `EXPLAIN`, statement results and `assert`, and upsert |
@@ -53,7 +54,7 @@ The specification is what a user or an operator can depend on. It exists because
 | [Official SDK contract](design/sdk.ja.md) | Connection and authentication, automatic retries, transaction APIs, the consumer runtime, typed code generation, and test helpers |
 | [Authentication and authorization](design/security.ja.md) | Tokens and JWTs, privileges, built-in roles, system view visibility, and auditing |
 | [Operations](design/operations.ja.md) | Startup and configuration, endpoints, metrics, logging, disks, backups, how long deleted data stays, upgrades, and testing |
-| [CLI](design/cli.ja.md) | Subcommands, shared options and environment variables, `osmia sql`, `osmia ui`, `osmia export` and `osmia import`, `osmia ready`, `osmia fmt`, `osmia lint`, and `osmia query check`, and safety rules |
+| [CLI](design/cli.ja.md) | Subcommands, shared options and environment variables, `osmia sql`, `osmia ui`, `osmia export` and `osmia import`, `osmia clone`, `osmia ready`, `osmia fmt`, `osmia lint`, `osmia query check`, and `osmia auth`, and safety rules |
 | [System views](design/system-views.ja.md) | Read-only views in the `system` namespace, `KILL QUERY`, statement statistics, tenant statistics, and node metric history |
 | [High availability](design/high-availability.ja.md) | Tenant-Sharded Multi-Raft, shards and tenant placement, fault tolerance, client routing, follower reads, shard move and split, and recovery |
 | [Limits and naming rules](design/limits.ja.md) | Size and time limits, error codes, ranges of setting values, type limits, and the characters allowed in names |
@@ -70,6 +71,6 @@ The specification is what a user or an operator can depend on. It exists because
 
 ## Reading order by reader
 
-* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Streams → Consumers → Schedules → Types → Transactions → Tenants
+* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Streams → Queues → Consumers → Schedules → Types → Transactions → Tenants
 * **If you want to operate OsmiaDB:** Guarantees → Operations → System views → High availability → Authentication and authorization → Limits and naming rules
 * **If you implement OsmiaDB:** Guarantees → Design principles → Internal architecture → each design document

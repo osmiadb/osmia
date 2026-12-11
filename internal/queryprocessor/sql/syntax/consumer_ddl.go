@@ -8,9 +8,25 @@ type CreateConsumer struct {
 	IfNotExists bool
 	Name        *ObjectName
 	Stream      *ObjectName
+	// StartAt is ConsumerStartNone when the statement has no START AT clause;
+	// otherwise it is ConsumerStartLatest, ConsumerStartEarliest, or
+	// ConsumerStartTimestamp (with StartValue).
+	StartAt    ConsumerStart
+	StartValue Expr
 	// Settings is nil when the statement writes no settings.
 	Settings []*Setting
 }
+
+// ConsumerStart is the initial position of a CREATE CONSUMER.
+type ConsumerStart uint8
+
+// The initial positions of a CREATE CONSUMER.
+const (
+	ConsumerStartNone ConsumerStart = iota
+	ConsumerStartEarliest
+	ConsumerStartLatest
+	ConsumerStartTimestamp
+)
 
 // AlterConsumer is ALTER CONSUMER ... SET (...). Settings is not empty.
 type AlterConsumer struct {
@@ -47,7 +63,8 @@ func (*AlterConsumer) Kind() statements.Kind { return statements.AlterConsumer }
 func (*DropConsumer) Kind() statements.Kind { return statements.DropConsumer }
 
 // createConsumer parses CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
-// <stream> [(<setting>, ...)].
+// <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <expression> }]
+// [(<setting>, ...)].
 func (p *parser) createConsumer() *CreateConsumer {
 	c := &CreateConsumer{At: p.advance().pos}
 	p.expectKeyword("CONSUMER")
@@ -60,6 +77,21 @@ func (p *parser) createConsumer() *CreateConsumer {
 	c.Name = p.objectName("the name of a consumer")
 	p.expectKeyword("ON")
 	c.Stream = p.objectName("the name of a stream")
+	if p.acceptKeyword("START") {
+		p.expectKeyword("AT")
+		switch t := p.peek(); {
+		case p.acceptKeyword("EARLIEST"):
+			c.StartAt = ConsumerStartEarliest
+		case p.acceptKeyword("LATEST"):
+			c.StartAt = ConsumerStartLatest
+		case isWord(t, "TIMESTAMP") && p.peekAt(1).kind == tString:
+			c.StartAt, c.StartValue = ConsumerStartTimestamp, p.expr()
+		case p.acceptKeyword("TIMESTAMP"):
+			c.StartAt, c.StartValue = ConsumerStartTimestamp, p.expr()
+		default:
+			p.unexpected("LATEST, EARLIEST, or TIMESTAMP")
+		}
+	}
 	if p.peek().kind == tLParen {
 		c.Settings = p.settings()
 	}

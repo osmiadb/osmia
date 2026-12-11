@@ -1,0 +1,121 @@
+# Queue
+
+`Queue` は、「1 回だけ実行すべき仕事（ジョブ・コマンド・他テナント軸への更新指令・定期起床シグナル）」のための 1 オブジェクト完結の競合ワークキューである。型付きスキーマ・単一の競合消費状態（待機・配信中・再配信待ち・先送り待ち）・専用 DLQ・完了イベント記録を 1 つのオブジェクト名で一体として持ち、`ACK` または DLQ 移行が確定した時点でイベント本体を即座に回収する。
+
+Table・Stream・Queue の役割分担と使い分けは[オブジェクトと名前空間](objects.ja.md#streamconsumerqueueschedule)に、イベントの構造・`EMIT`・`EMIT ASYNC INTO`・時刻指定イベント・`CANCEL` は[Stream](streams.ja.md)に、配信状態・`receipt`・公平配信・順序キー・決着・DLQ・完了記録は[Consumer](consumers.ja.md)に、DDL の設定項目の書き方とオンライン変更は[スキーマの変更](schema-changes.ja.md#ddl-の設定項目の書き方)にある。
+
+## `CREATE QUEUE`
+
+```sql
+CREATE QUEUE [IF NOT EXISTS] <queue> [ (
+  { <列の定義> | <制約の定義> | <リンクの定義> }, ...
+) [ TENANT KEY (<列>) ] ] [ WITH (<項目> = <値>, ...) ];
+ALTER QUEUE <queue> SET (<項目> = <値>, ...);
+ALTER QUEUE <queue> <操作>;
+```
+
+| 要素 | 構文 |
+| --- | --- |
+| `<列の定義>` | `<列> <型> [ DEFAULT <式> \| AS (<式>) STORED ]` |
+| `<制約の定義>` | `[CONSTRAINT <名前>] CHECK (<条件>)` |
+| `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル>` |
+| `TENANT KEY (<列>)` | 閉じ括弧 `)` の直後に置く後置スコープ句（[宣言](tenants.ja.md#宣言)）。省略すると Global Shard のグローバル Queue になる |
+| `WITH (<項目> = <値>, ...)` | 容量上限・配信・再試行・DLQ・完了記録の設定（下表） |
+
+```sql
+-- 0 列かつすべての設定項目が既定値のグローバル Queue（Schedule の定期発火や起床シグナル用）
+CREATE QUEUE billing.daily_report_ticks;
+
+-- テナント分割された型付きジョブ実行用 Queue
+CREATE TENANT TYPE billing.workspace_id AS UUID;
+CREATE TYPE        billing.invoice_id   AS UUID;
+
+CREATE QUEUE billing.payment_retries (
+  workspace_id billing.workspace_id,
+  invoice_id   billing.invoice_id,
+  attempt_note Nullable(STRING)
+) TENANT KEY (workspace_id) WITH (
+  max_size                = '4 GiB',
+  max_size_per_tenant     = '64 MiB',
+  max_inflight_per_tenant = 4,
+  ack_wait                = '30 seconds',
+  max_deliver             = 10
+);
+
+-- グローバルな 1 対 1 の型付きジョブ実行用 Queue（Global Shard）
+CREATE QUEUE email.welcome_jobs (
+  recipient STRING,
+  template  STRING DEFAULT 'welcome'
+) WITH (
+  max_size     = '2 GiB',
+  max_inflight = 16,
+  ack_wait     = '30 seconds'
+);
+```
+
+| 項目 | 既定値 | 内容 |
+| --- | --- | --- |
+| `max_size` | `NULL`（上限なし） | 1 シャードあたりの未決着イベント（未可視・待機・処理中）の容量の上限。達している間の同期 `EMIT INTO` および `REDRIVE FROM dead_letters(<queue>)` は `BUFFER_FULL` で拒否する |
+| `max_size_per_tenant` | `NULL`（上限なし） | テナントごとの未決着イベントの容量の上限。`TENANT KEY` を宣言した Queue にだけ設定でき、グローバル Queue に非 `NULL` を指定した場合はエラー（`INVALID_REQUEST`）とする。達している間のそのテナントへの同期 `EMIT INTO` および `REDRIVE` は `TENANT_QUOTA_EXCEEDED` で拒否する |
+| `max_inflight_per_tenant` | `16`（`TENANT KEY` Queue のみ） | 1 つのテナントについて同時に処理中にできるイベントの数（`1`〜`10,000`）。`TENANT KEY` Queue にだけ指定でき、グローバル Queue に指定した場合は `INVALID_REQUEST` とする |
+| `max_inflight` | `16`（グローバル Queue のみ） | グローバル Queue 全体で同時に処理中にできるイベントの数（`1`〜`10,000`）。グローバル Queue にだけ指定でき、`TENANT KEY` Queue に指定した場合は `INVALID_REQUEST` とする |
+| `ack_wait` | `'30 seconds'` | 配信してから決着を待つ時間。過ぎたら `receipt` を失効させ、指数バックオフ付きで再配信する（`deliver_count` が `max_deliver` 以上なら DLQ へ移す） |
+| `max_deliver` | `20` | 先送り後の再配信を除いた配信の最大回数。この回数以上に達し、最後の配信が `NAK` か期限切れで終わったら DLQ へ移す |
+| `max_defer` | `100` | `DEFER` で先送りできる最大回数。この回数以上に達した状態でさらに `DEFER` されたら DLQ へ移す |
+| `retry_delay_min` | `'1 second'` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後、最初に再配信するまでの待ち時間 |
+| `retry_delay_max` | `'5 minutes'` | 遅延未指定の `NAK` または `ack_wait` 期限切れの後の待ち時間の上限 |
+| `dead_letter_max_age` | `NULL`（上限なし） | DLQ に移したイベントを保持する期間 |
+| `dead_letter_max_size` | `NULL`（上限なし） | 1 シャードあたり DLQ に保持する容量の上限。超えたらそのシャードの古い DLQ イベントから削除する |
+| `completed_max_age` | `'24 hours'` | [`completed_events(<queue>)`](consumers.ja.md#完了したイベントの記録と因果リンク) に完了・隔離の記録を保持する期間。`'0 seconds'` で無効化でき、`NULL` は指定できない |
+| `completed_max_size` | `'64 MiB'` | 1 シャードあたり `completed_events(<queue>)` に保持する完了記録の容量の上限。超えたら古い記録から削除する（`NULL` は指定できない） |
+
+* **単一オブジェクトによる競合消費モデル：**
+  * Queue はそれ自身が単一の消費窓口であり、`CREATE CONSUMER ... ON <queue>` および `SEEK CONSUMER <queue>` は実行できない（対象種別が違うため `OBJECT_NOT_FOUND` とする）。1 つの Queue に複数の `Consume` ストリーム（ワーカー）をつなぐと、ワーカー間でイベントを競合消費して負荷分散する。
+  * Queue は未処理の仕事を時間経過や満杯で黙って捨てないため、`max_age` と `on_full`（`'DROP_OLDEST'`）を持たず、初期位置 `START AT` も持たない（`WITH` の 12 項目はすべて永続属性であり、すべて `ALTER QUEUE <queue> SET (...)` でオンライン変更でき、[`system.queues`](system-views.ja.md#systemqueues) の列と 1 対 1 に対応する）。
+  * イベントが `ACK` で完了するか、`TERM`・`max_deliver` 到達・`max_defer` 到達によって DLQ へ移った時点で、そのイベントは Queue 本体（および `max_size` / `max_size_per_tenant` の計算対象）から即座に除かれる。DLQ の容量は `dead_letter_max_size` で、完了記録の容量は `completed_max_size` でそれぞれ独立に管理する。
+* **列・スコープ・リンク・オンライン変更：**
+  * 列の型、`DEFAULT`、生成列、`CHECK` 制約、非強制 [`LINK`](tables.ja.md#リンク)（同じテナント型の通常テーブル、グローバル Queue では `GLOBAL` 通常テーブル、および `SHARED` 通常テーブルへのパス参照）、ならびに後置 `TENANT KEY (<列>)` の規則は [`CREATE STREAM`](streams.ja.md#create-stream) と同じである（`0` 列で `(...)` を省いた Queue には文法上 `TENANT KEY` を書けない。`SHARED`、`PRIMARY KEY`、`UNIQUE`、`INDEX`、`AUTO_INCREMENT`、`LINK ... ENFORCED`、`TTL` は持たない）。
+  * `ALTER QUEUE` による設定変更と列・`Struct` フィールド・リンク・`CHECK` 制約・名前の即時オンライン変更、`DROP QUEUE [IF EXISTS] <queue> [CASCADE]`、および `TRUNCATE QUEUE <queue>` の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)、および [`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge) にある。
+* **発行・決着・DLQ・Schedule：**
+  * イベントの発行（同期 `EMIT INTO <queue>`、非同期 `EMIT ASYNC INTO <queue>`、時刻指定 `VISIBLE AT` / `VISIBLE AFTER`、`NAMED`）、未可視予約の取り消し（`CANCEL ON <queue> <receipt>` / `CANCEL FROM <queue> NAMED <式>`）、およびグローバル Queue への [`CREATE SCHEDULE ... ON <queue>`](schedules.ja.md#create-schedule) は Stream と同じ構文・同じ規則で働く。
+  * 配信状態、`receipt`、テナント間ラウンドロビン公平配信、順序キー（`ORDERING KEY`）、決着（`ACK / NAK / DEFER / TERM ON <queue> <receipt>`）、DLQ からの再投入（`REDRIVE FROM dead_letters(<queue>)`）と削除（`DELETE FROM dead_letters(<queue>)`）、および `completed_events(<queue>)` と `_caused_by` は [Consumer](consumers.ja.md) と同じ規則で働く。ただし Queue での `REDRIVE FROM dead_letters(<queue>)` は DLQ から Queue 本体の待機列へイベントを戻すため、`max_size`（超過時は `BUFFER_FULL`）と `max_size_per_tenant`（超過時は `TENANT_QUOTA_EXCEEDED`）の上限検査を行う（`EV-9`）。
+
+## Queue を読む
+
+```sql
+SELECT q._seq, q._visible_at, q.invoice_id, q.attempt_note
+FROM billing.payment_retries AS q
+ORDER BY q._seq;
+```
+
+| 読みたいもの | 書き方 |
+| --- | --- |
+| Queue に残っている未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM <queue>` |
+| まだ見えていない、時刻指定のイベント | `FROM scheduled_events(<queue>)` |
+| Queue の DLQ | `FROM dead_letters(<queue>)` |
+| Queue が完了または DLQ 隔離したイベントの記録（ペイロードなし） | `FROM completed_events(<queue>)` |
+
+* 返るシステム列（`FROM <queue>` は 11 列、`scheduled_events(<queue>)` は 11 列＋`_receipt`、`dead_letters(<queue>)` は 11 列＋DLQ 6 列、`completed_events(<queue>)` は完了メタデータ列）、定義列の並び、ページングの一意キー（`FROM <queue>` と `scheduled_events(<queue>)` は `_seq`）、および走査範囲の絞り込み規則は、[Stream を読む](streams.ja.md#stream-を読む)および [Consumer](consumers.ja.md#dlq-のイベントの列) と同じである。必要な権限は、対象 Queue の `SELECT` 権限（`CROSS TENANT` クエリではそのテナント型の `CROSS TENANT SELECT` も）に統一される（[権限](security.ja.md#権限)）。
+* **書き込みトランザクション内での `FROM <queue>` と競合：** `ACK` や DLQ 移行が確定したイベントは `FROM <queue>` から消えるため、書き込みを伴うトランザクション（`ExecuteTx` / `Transaction`）の中で `FROM <queue>` を読んで同じ範囲のイベントが並行ワーカーに `ACK` されると、読んだ範囲の変更として `TX_CONFLICT` になる（[競合の条件](transactions.ja.md#競合の条件)）。滞留ジョブの運用調査には、ロックや競合を起こさない読み取り専用の `Query` RPC（単一テナントの `SELECT ... FROM <queue>` または横断の `CROSS TENANT SELECT ... FROM <queue>`）を使う。
+
+## 一時停止
+
+```sql
+{ PAUSE | RESUME } QUEUE <queue>;
+```
+
+```sql
+PAUSE QUEUE email.welcome_jobs;
+RESUME QUEUE email.welcome_jobs;
+```
+
+* Queue の配信を一時的に止める運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。必要な権限は対象 Queue の `PAUSE` 権限である（[権限](security.ja.md#権限)）。
+* `PAUSE QUEUE` は Meta Shard で確定した後、全データシャードへ停止を通知して適用を確認（応答しないシャードがある場合は Schema Lease の満了を待つ）してから成功を返す。成功を返した後、`RESUME QUEUE` まで、その Queue はどのシャードからも配信しない（`EV-10`）。
+* 配信中イベントの決着・`EXTEND` 受付、停止中の `ack_wait` 期限経過、`EMIT` の受付、`REDRIVE`・`DELETE FROM dead_letters()`、`Consume` ストリームを維持する振る舞い、およびすでに同状態にあるときの `INVALID_STATE` は、[`PAUSE / RESUME CONSUMER`](consumers.ja.md#一時停止) と同じである。状態は [`system.queues`](system-views.ja.md#systemqueues) で見られる。
+
+## Queue から Stream への移行
+
+最初は単一ワーカー向けの `Queue` として作った処理を、後から複数サービスの独立購読やリプレイが必要なドメインイベント `Stream` へ発展させる場合は、次の 2 段階で無停止に移行する。
+
+1. **並走期間（発行先の切り替え）：** 新しい `CREATE STREAM <新名> (...)` と `CREATE CONSUMER <ワーカー1> ON <新名>`（および追加の購読 Consumer）をマイグレーションで追加する。ワーカー側で旧 Queue と新 Consumer の両方を購読した状態で、発行側を `EMIT [ASYNC] INTO <新名>`（Schedule がある場合は新 Stream を指す Schedule）へ切り替える。
+2. **ドレイン確認と旧 Queue の削除：** [`system.queues`](system-views.ja.md#systemqueues) で旧 Queue の `pending_count`・`inflight_count`・`scheduled_count`・`dead_letter_count` がすべて `0` になり、かつ [`system.outbox`](system-views.ja.md#systemoutbox) に旧 Queue 宛ての未配送イベントが残っていないことを確かめたうえで、ワーカーから旧 Queue の購読を外し、`DROP QUEUE <旧名>`（`osmia migrate diff --drop <旧名>`）で削除する。

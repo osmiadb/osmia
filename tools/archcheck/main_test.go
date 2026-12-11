@@ -1,9 +1,10 @@
 package main
 
 import (
+	"maps"
 	"os"
-	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
@@ -11,222 +12,222 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 
-const doc = "# 内部アーキテクチャ\n\n### ディレクトリ構成\n\n" +
-	"* `internal/` の依存方向は、次の表のとおりとする。\n\n" +
-	"| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n" +
-	"| 1 | `server` | | |\n| 2 | `journal`、`process/config` | | 使わない：`server` |\n| 3 | `storage/statemachine` | | 使う側：`journal` |\n| 4 | `environment/vfs` | | |\n| テスト | `testkit/testworkers` | | |\n\n" +
-	"## 次の節\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `other` | | |\n"
+func TestDefaultRulesSatisfyArchitecturalInvariants(t *testing.T) {
+	if err := validateRules(defaultRules); err != nil {
+		t.Fatalf("validateRules(defaultRules): %v", err)
+	}
 
-func TestParseLayersReadsTheTableOfTheSection(t *testing.T) {
-	layers, err := parseLayers([]byte(doc))
-	if err != nil {
-		t.Fatal(err)
+	// Persistent byte formats depend on no responsibility and no commitrequest.
+	if got := defaultRules.Components["format"]; got.Responsibility != None || len(got.MayUse) != 0 {
+		t.Errorf("format component = %+v, want Responsibility None and empty MayUse", got)
 	}
-	want := map[string]Layer{
-		"server":               {Rank: 1},
-		"journal":              {Rank: 2, Avoid: []string{"server"}},
-		"process/config":       {Rank: 2, Avoid: []string{"server"}},
-		"storage/statemachine": {Rank: 3, Users: []string{"journal"}},
-		"environment/vfs":      {Rank: 4},
-		"testkit/testworkers":  {Test: true},
-	}
-	if !reflect.DeepEqual(layers, want) {
-		t.Errorf("parseLayers =\n%+v\nwant\n%+v", layers, want)
-	}
-}
 
-func TestParseLayersRefusesABrokenTable(t *testing.T) {
-	cases := map[string]string{
-		"no table":                "### ディレクトリ構成\n\ntext\n",
-		"a bad layer":             "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| top | `server` | | |\n",
-		"a layer 0":               "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 0 | `server` | | |\n",
-		"no package":              "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | server | | |\n",
-		"two rows":                "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `server` | | |\n| 2 | `server` | | |\n",
-		"three cells":             "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `server` | |\n",
-		"five cells":              "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `server` | | | x |\n",
-		"a responsibility of テスト": "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| テスト | `testworkers` | Journal | |\n",
-		"the header without 制限":   "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 |\n| --- | --- | --- |\n| 1 | `server` | |\n",
-		"a limit of no kind":      "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `server` | | `node` |\n",
-		"users of no package":     "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `server` | | 使う側：node |\n",
-		"an avoid of no package":  "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `server` | | 使わない： |\n",
-		"other sections":          "### 別の節\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n| 1 | `server` | | |\n",
+	// Only Query Processor, Adjudicator, and node may depend on commitrequest.
+	for name, comp := range defaultRules.Components {
+		if !slices.Contains(comp.MayUse, "commitrequest") {
+			continue
+		}
+		if name != "node" && comp.Responsibility != QueryProcessor && comp.Responsibility != Adjudicator {
+			t.Errorf("component %q (%s) may use commitrequest; only node, Query Processor, and Adjudicator may use it", name, comp.Responsibility)
+		}
 	}
-	for name, src := range cases {
-		if layers, err := parseLayers([]byte(src)); err == nil {
-			t.Errorf("%s: parseLayers = %v, want an error", name, layers)
+
+	// Concrete Journal implementations stay mutually isolated.
+	for _, impl := range []string{"journal/commitlog", "journal/mem"} {
+		for _, target := range defaultRules.Components[impl].MayUse {
+			if target != "journal" && strings.HasPrefix(target, "journal/") {
+				t.Errorf("%s MayUse includes sibling implementation %s", impl, target)
+			}
+		}
+	}
+
+	// The KV Store treats keys and values as opaque bytes and cannot reach
+	// format, directly or transitively.
+	if reaches(defaultRules.Components, "storage/kv", "format") {
+		t.Error("storage/kv reaches format; the KV Store must treat keys and values as opaque bytes")
+	}
+
+	// Responsibilities do not reach each other even transitively through
+	// shared components.
+	for fromName, fromComp := range defaultRules.Components {
+		if fromComp.Responsibility == None {
+			continue
+		}
+		for toName, toComp := range defaultRules.Components {
+			if toComp.Responsibility == None || toComp.Responsibility == fromComp.Responsibility {
+				continue
+			}
+			if reaches(defaultRules.Components, fromName, toName) {
+				t.Errorf("component %s (%s) transitively reaches %s (%s)", fromName, fromComp.Responsibility, toName, toComp.Responsibility)
+			}
 		}
 	}
 }
 
-func TestTheDesignDocumentHasTheTable(t *testing.T) {
-	src, err := os.ReadFile("../../docs/design/architecture.ja.md")
-	if err != nil {
-		t.Fatal(err)
+func reaches(components map[string]Component, start, goal string) bool {
+	seen := map[string]bool{}
+	var dfs func(string) bool
+	dfs = func(cur string) bool {
+		for _, next := range components[cur].MayUse {
+			if next == goal {
+				return true
+			}
+			if !seen[next] {
+				seen[next] = true
+				if dfs(next) {
+					return true
+				}
+			}
+		}
+		return false
 	}
-	layers, err := parseLayers(src)
-	if err != nil {
-		t.Fatal(err)
+	return dfs(start)
+}
+
+func TestValidateRulesRejectsBrokenDefinitions(t *testing.T) {
+	cases := map[string]Rules{
+		"duplicate foundation": {
+			Foundation: []string{"dberr", "dberr"},
+		},
+		"test-only in foundation": {
+			Foundation: []string{"testkit/leakcheck"},
+		},
+		"gen in components": {
+			Components: map[string]Component{"gen/defs": {}},
+		},
+		"test-only in components": {
+			Components: map[string]Component{"journal/journaltest": {}},
+		},
+		"overlap between foundation and component": {
+			Foundation: []string{"environment/clock"},
+			Components: map[string]Component{"environment": {}},
+		},
+		"self edge": {
+			Components: map[string]Component{
+				"node": {MayUse: []string{"node"}},
+			},
+		},
+		"duplicate MayUse": {
+			Components: map[string]Component{
+				"format": {},
+				"node":   {MayUse: []string{"format", "format"}},
+			},
+		},
+		"unknown MayUse target": {
+			Components: map[string]Component{
+				"node": {MayUse: []string{"missing"}},
+			},
+		},
+		"cross-responsibility MayUse": {
+			Components: map[string]Component{
+				"journal": {Responsibility: Journal, MayUse: []string{"storage"}},
+				"storage": {Responsibility: Storage},
+			},
+		},
+		"cycle across components": {
+			Components: map[string]Component{
+				"a": {MayUse: []string{"b"}},
+				"b": {MayUse: []string{"c"}},
+				"c": {MayUse: []string{"a"}},
+			},
+		},
 	}
-	if r := layers["format/logentry"].Responsibility; r != "" {
-		t.Errorf("the table gives format/logentry the responsibility %s; it belongs to none", r)
-	}
-	// The packages of the Query Processor are in this order, each above the
-	// next.
-	order := []string{"queryprocessor", "queryprocessor/sql", "queryprocessor/access", "queryprocessor/txn", "queryprocessor/catalog", "queryprocessor/account", "queryprocessor/types"}
-	for i := 1; i < len(order); i++ {
-		if above, below := layers[order[i-1]], layers[order[i]]; above.Rank == 0 || above.Rank >= below.Rank {
-			t.Errorf("the table puts %s in the layer %d and %s in the layer %d; want %s above %s", order[i-1], above.Rank, order[i], below.Rank, order[i-1], order[i])
+	for name, r := range cases {
+		if err := validateRules(r); err == nil {
+			t.Errorf("%s: validateRules succeeded, want error", name)
 		}
 	}
-	// The Journal and Storage do not import each other, in either direction,
-	// and both use format/logentry. Only the Query Processor, the Adjudicator,
-	// and the node use commitrequest, and format uses no responsibility and
-	// not commitrequest.
+}
+
+func TestIsTestOnlyMatchesStructuralConvention(t *testing.T) {
+	wantTest := []string{
+		"testkit/leakcheck",
+		"testkit/testworkers",
+		"testkit/fuzzcheck",
+		"testkit/backgroundtest",
+		"adjudicator/adjtest",
+		"dberr/dberrtest",
+		"journal/journaltest",
+		"queryprocessor/types/typestest",
+		"storage/kv/kvtest",
+		"tzdata/tzdatatest",
+	}
+	for _, rel := range wantTest {
+		if !isTestOnly(rel) {
+			t.Errorf("isTestOnly(%q) = false, want true", rel)
+		}
+	}
+
+	wantProd := []string{
+		"testkit",
+		"testkit/testport",
+		"gen/defs/testports",
+		"server",
+		"storage/kv",
+		"queryprocessor/sql/syntax",
+	}
+	for _, rel := range wantProd {
+		if isTestOnly(rel) {
+			t.Errorf("isTestOnly(%q) = true, want false", rel)
+		}
+	}
+}
+
+func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 	pkgs := []Package{
+		// Forbidden cross-responsibility imports in both directions.
 		{ImportPath: prefix + "journal", Imports: []string{prefix + "storage/statemachine", prefix + "format/logentry"}},
-		{ImportPath: prefix + "journal/wal", Imports: []string{prefix + "storage/kv"}},
+		{ImportPath: prefix + "journal/commitlog", Imports: []string{prefix + "storage/kv", prefix + "journal/mem"}},
 		{ImportPath: prefix + "storage/statemachine", Imports: []string{prefix + "journal", prefix + "format/logentry"}},
-		{ImportPath: prefix + "storage/kv", Imports: []string{prefix + "journal/wal"}},
+		{ImportPath: prefix + "storage/kv", Imports: []string{prefix + "journal/commitlog", prefix + "format/keyspace"}},
+		// Allowed and forbidden commitrequest imports.
 		{ImportPath: prefix + "queryprocessor/txn", Imports: []string{prefix + "commitrequest"}},
 		{ImportPath: prefix + "adjudicator", Imports: []string{prefix + "commitrequest"}},
 		{ImportPath: prefix + "node", Imports: []string{prefix + "commitrequest"}},
 		{ImportPath: prefix + "server", Imports: []string{prefix + "commitrequest"}},
+		// Pure leaf components inside Query Processor and format.
+		{ImportPath: prefix + "queryprocessor/sql/syntax", Imports: []string{prefix + "queryprocessor/types"}},
+		{ImportPath: prefix + "queryprocessor/types", Imports: []string{prefix + "format/keyspace"}},
+		{ImportPath: prefix + "queryprocessor/catalog", Imports: []string{prefix + "commitrequest", prefix + "queryprocessor/types"}},
 		{ImportPath: prefix + "format/logentry", Imports: []string{prefix + "commitrequest", prefix + "storage/kv", prefix + "dberr"}},
-	}
-	want := []string{
-		"internal/journal of the Journal imports internal/storage/statemachine of the Storage; a package does not use a package of another responsibility",
-		"internal/journal/wal of the Journal imports internal/storage/kv of the Storage; a package does not use a package of another responsibility",
-		"internal/storage/statemachine in layer 10 imports internal/journal in layer 9; a package uses only the layers with a larger number",
-		"internal/storage/statemachine of the Storage imports internal/journal of the Journal; a package does not use a package of another responsibility",
-		"internal/storage/kv in layer 11 imports internal/journal/wal in layer 9; a package uses only the layers with a larger number",
-		"internal/storage/kv of the Storage imports internal/journal/wal of the Journal; a package does not use a package of another responsibility",
-		"internal/server imports internal/commitrequest; only internal/queryprocessor, internal/adjudicator, internal/node use internal/commitrequest",
-		"internal/format/logentry in layer 12 imports internal/commitrequest in layer 11; a package uses only the layers with a larger number",
-		"internal/format/logentry imports internal/commitrequest; only internal/queryprocessor, internal/adjudicator, internal/node use internal/commitrequest",
-		"internal/format/logentry imports internal/commitrequest; internal/format/logentry does not use it",
-		"internal/format/logentry in layer 12 imports internal/storage/kv in layer 11; a package uses only the layers with a larger number",
-		"internal/format/logentry imports internal/storage/kv of the Storage; internal/format/logentry uses no package of a responsibility",
-	}
-	if got := check(layers, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
-	}
-}
-
-// The limits of a row hold whatever the layers say: a package of a smaller
-// number uses only the users that the row names, and a package does not use
-// what its row avoids, even in a layer with a larger number.
-func TestCheckReportsAnImportAgainstALimit(t *testing.T) {
-	src := "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n" +
-		"| 1 | `node`、`server` | | |\n| 2 | `qp` | QP | |\n| 3 | `format/entry` | | 使わない：責務のパッケージ、`request` |\n" +
-		"| 4 | `request` | | 使う側：`qp`、`node` |\n| 5 | `kv` | Storage | |\n| 6 | `base` | | |\n"
-	layers, err := parseLayers([]byte(src))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkgs := []Package{
-		{ImportPath: prefix + "node", Imports: []string{prefix + "request"}},
-		{ImportPath: prefix + "qp/sub", Imports: []string{prefix + "request"}},
-		{ImportPath: prefix + "server", Imports: []string{prefix + "request"}},
-		{ImportPath: prefix + "format/entry", Imports: []string{prefix + "request", prefix + "kv", prefix + "base"}},
-	}
-	want := []string{
-		"internal/server imports internal/request; only internal/qp, internal/node use internal/request",
-		"internal/format/entry imports internal/request; only internal/qp, internal/node use internal/request",
-		"internal/format/entry imports internal/request; internal/format/entry does not use it",
-		"internal/format/entry imports internal/kv of the Storage; internal/format/entry uses no package of a responsibility",
-	}
-	if got := check(layers, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
-	}
-}
-
-func TestCheckReportsAnImportBetweenTwoResponsibilities(t *testing.T) {
-	src := "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n" +
-		"| 1 | `node` | | |\n| 2 | `journal` | Journal | |\n| 3 | `apply`、`apply2` | Storage | |\n| 4 | `kv` | Storage | |\n| 5 | `entry` | | |\n"
-	layers, err := parseLayers([]byte(src))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkgs := []Package{
-		{ImportPath: prefix + "node", Imports: []string{prefix + "journal", prefix + "apply", prefix + "kv"}},
-		{ImportPath: prefix + "journal", Imports: []string{prefix + "apply", prefix + "entry"}},
-		{ImportPath: prefix + "apply", Imports: []string{prefix + "kv", prefix + "entry"}},
-		{ImportPath: prefix + "kv", Imports: []string{prefix + "entry"}},
-	}
-	want := []string{
-		"internal/journal of the Journal imports internal/apply of the Storage; a package does not use a package of another responsibility",
-	}
-	if got := check(layers, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
-	}
-}
-
-func TestCheckReportsTheDependenciesAgainstTheLayers(t *testing.T) {
-	layers, err := parseLayers([]byte(doc))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkgs := []Package{
-		{ImportPath: prefix + "server", Imports: []string{prefix + "journal/wal", prefix + "environment/vfs", "fmt"}},
-		{ImportPath: prefix + "journal", Imports: []string{prefix + "journal/wal", prefix + "storage/statemachine"}},
-		{ImportPath: prefix + "journal/wal", Imports: []string{prefix + "process/config", prefix + "server"}},
-		{ImportPath: prefix + "storage/statemachine", Imports: []string{prefix + "testkit/testworkers", prefix + "unknown"}},
-		{ImportPath: prefix + "process/config", Imports: []string{prefix + "storage/statemachine"}},
-		{ImportPath: prefix + "testkit/testworkers", Imports: []string{prefix + "server"}},
-		{ImportPath: prefix + "unknown/sub", Imports: []string{prefix + "environment/vfs"}},
+		// Foundation, gen, grouping dirs, unclassified packages, and test-only helpers.
+		{ImportPath: prefix + "gen/defs/keys", Imports: []string{prefix + "dberr"}},
+		{ImportPath: prefix + "dberr", Imports: []string{prefix + "node"}},
+		{ImportPath: prefix + "storage/stream", Imports: []string{prefix + "storage/kv/kvtest", prefix + "testkit/testworkers"}},
+		{ImportPath: prefix + "journal/journaltest", Imports: []string{prefix + "server"}},
 		{ImportPath: prefix + "environment", Imports: []string{prefix + "environment/vfs"}},
-		{ImportPath: module + "/cmd/osmia", Imports: []string{prefix + "testkit/testworkers"}},
+		{ImportPath: prefix + "unknown/sub", Imports: []string{prefix + "dberr"}},
 	}
 	want := []string{
-		"internal/journal/wal in layer 2 imports internal/process/config in layer 2; a package uses only the layers with a larger number",
-		"internal/journal/wal in layer 2 imports internal/server in layer 1; a package uses only the layers with a larger number",
-		"internal/journal/wal imports internal/server; internal/journal does not use it",
-		"internal/storage/statemachine imports internal/testkit/testworkers, which only test files use",
-		"internal/process/config imports internal/storage/statemachine; only internal/journal use internal/storage/statemachine",
-		"internal/unknown/sub has no layer: add it, or a package that holds it, to the table of layers",
-		"internal/environment has no layer: add it, or a package that holds it, to the table of layers",
-		"cmd/osmia imports internal/testkit/testworkers, which only test files use",
+		"internal/journal of Journal imports internal/storage/statemachine of Storage; responsibilities do not import each other",
+		"internal/journal/commitlog of Journal imports internal/storage/kv of Storage; responsibilities do not import each other",
+		"internal/journal/commitlog (component journal/commitlog) imports internal/journal/mem (component journal/mem), which is not in its allowed dependencies",
+		"internal/storage/statemachine of Storage imports internal/journal of Journal; responsibilities do not import each other",
+		"internal/storage/kv of Storage imports internal/journal/commitlog of Journal; responsibilities do not import each other",
+		"internal/storage/kv (component storage/kv) imports internal/format/keyspace (component format), which is not in its allowed dependencies",
+		"internal/server (component server) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
+		"internal/queryprocessor/sql/syntax (component queryprocessor/sql/syntax) imports internal/queryprocessor/types (component queryprocessor/types), which is not in its allowed dependencies",
+		"internal/queryprocessor/types (component queryprocessor/types) imports internal/format/keyspace (component format), which is not in its allowed dependencies",
+		"internal/queryprocessor/catalog (component queryprocessor/catalog) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
+		"internal/format/logentry (component format) imports internal/commitrequest (component commitrequest), which is not in its allowed dependencies",
+		"internal/format/logentry (component format) imports internal/storage/kv (component storage/kv), which is not in its allowed dependencies",
+		"internal/gen/defs/keys imports internal/dberr; generated packages under internal/gen use no other internal package",
+		"internal/dberr imports internal/node; foundation packages use only foundation packages and internal/gen",
+		"internal/storage/stream imports internal/storage/kv/kvtest, which only test files use",
+		"internal/storage/stream imports internal/testkit/testworkers, which only test files use",
+		"internal/environment is a grouping directory and must hold no Go files",
+		"internal/unknown/sub has no architecture rule: classify it in tools/archcheck",
 	}
-	if got := check(layers, pkgs); !slices.Equal(got, want) {
+	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)
 	}
 }
 
-// A row of a package under another package of the table ranks that package
-// and the packages under it. The other packages under the outer package stay
-// in its layer.
-func TestCheckRanksTheRowsOfThePackagesUnderAPackage(t *testing.T) {
-	src := "### ディレクトリ構成\n\n| 層 | パッケージ | 責務 | 制限 |\n| --- | --- | --- | --- |\n" +
-		"| 1 | `qp` | QP | |\n| 2 | `qp/sql` | QP | |\n| 3 | `qp/txn` | QP | |\n| 4 | `entry` | | |\n"
-	layers, err := parseLayers([]byte(src))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkgs := []Package{
-		{ImportPath: prefix + "qp", Imports: []string{prefix + "qp/sql/exec", prefix + "qp/txn", prefix + "qp/other"}},
-		{ImportPath: prefix + "qp/other", Imports: []string{prefix + "qp", prefix + "qp/txn"}},
-		{ImportPath: prefix + "qp/sql/exec", Imports: []string{prefix + "qp/sql/syntax", prefix + "qp/txn", prefix + "entry"}},
-		{ImportPath: prefix + "qp/sql/syntax", Imports: []string{prefix + "qp/sql/exec"}},
-		{ImportPath: prefix + "qp/txn", Imports: []string{prefix + "qp/sql/syntax", prefix + "qp/other", prefix + "entry"}},
-	}
-	want := []string{
-		"internal/qp/txn in layer 3 imports internal/qp/sql/syntax in layer 2; a package uses only the layers with a larger number",
-		"internal/qp/txn in layer 3 imports internal/qp/other in layer 1; a package uses only the layers with a larger number",
-	}
-	if got := check(layers, pkgs); !slices.Equal(got, want) {
-		t.Errorf("check =\n%q\nwant\n%q", got, want)
-	}
-}
-
-func TestCheckIsolatesConformanceAndCmd(t *testing.T) {
-	layers, err := parseLayers([]byte(doc))
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestCheckIsolatesCmdConformanceAndBoundarySuites(t *testing.T) {
 	pkgs := []Package{
 		{
 			ImportPath:  module + "/cmd/osmia",
-			Imports:     []string{prefix + "server", prefix + "testkit/testworkers"},
+			Imports:     []string{prefix + "server", prefix + "testkit/testworkers", prefix + "journal/journaltest"},
 			TestImports: []string{prefix + "testkit/testworkers"},
 		},
 		{
@@ -241,28 +242,76 @@ func TestCheckIsolatesConformanceAndCmd(t *testing.T) {
 			TestImports: []string{
 				prefix + "storage/statemachine",
 				prefix + "node",
-				prefix + "format/shardmap",
-				prefix + "journal/commitlog",
-				prefix + "tzdata/tzdatatest",
-				prefix + "version",
 			},
 			XTestImports: []string{
 				prefix + "queryprocessor/access",
 			},
 		},
+		{
+			ImportPath: module + "/test/boundary",
+			XTestImports: []string{
+				prefix + "journal",
+				prefix + "journal/commitlog",
+				prefix + "journal/journaltest",
+				prefix + "format/logentry",
+				prefix + "environment/vfs",
+				prefix + "testkit/leakcheck",
+				prefix + "storage/statemachine",
+				prefix + "format/keyspace",
+			},
+		},
 	}
 	want := []string{
 		"cmd/osmia imports internal/testkit/testworkers, which only test files use",
+		"cmd/osmia imports internal/journal/journaltest, which only test files use",
 		"test/conformance imports internal/queryprocessor/catalog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
 		"test/conformance imports internal/storage/statemachine; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
 		"test/conformance imports internal/node; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
-		"test/conformance imports internal/format/shardmap; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
-		"test/conformance imports internal/journal/commitlog; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
-		"test/conformance imports internal/tzdata/tzdatatest; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
-		"test/conformance imports internal/version; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
 		"test/conformance imports internal/queryprocessor/access; test/conformance may import only internal/testkit/leakcheck, internal/testkit/testworkers, internal/environment/clock, and internal/gen/defs/...",
+		"test/boundary imports internal/storage/statemachine; test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/...",
+		"test/boundary imports internal/format/keyspace; test/boundary may import only internal/journal/..., internal/format/logentry, internal/environment/..., and internal/testkit/...",
 	}
-	if got := check(layers, pkgs); !slices.Equal(got, want) {
+	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestLiveRepositoryMatchesEveryRuleWithoutStaleEntries(t *testing.T) {
+	matchedFoundation := map[string]bool{}
+	matchedComponents := map[string]bool{}
+
+	for _, tag := range tags {
+		pkgs, err := list("../..", tag)
+		if err != nil {
+			t.Fatalf("list(%q): %v", tag, err)
+		}
+		if findings := check(defaultRules, pkgs); len(findings) > 0 {
+			t.Errorf("tag %q findings:\n%s", tag, strings.Join(findings, "\n"))
+		}
+		for _, p := range pkgs {
+			rel, ok := strings.CutPrefix(p.ImportPath, prefix)
+			if !ok || isTestOnly(rel) || isGen(rel) {
+				continue
+			}
+			for _, f := range defaultRules.Foundation {
+				if rel == f || strings.HasPrefix(rel, f+"/") {
+					matchedFoundation[f] = true
+				}
+			}
+			if compKey, ok := owner(defaultRules.Components, rel); ok {
+				matchedComponents[compKey] = true
+			}
+		}
+	}
+
+	for _, f := range defaultRules.Foundation {
+		if !matchedFoundation[f] {
+			t.Errorf("foundation entry %q matches no package in the repository", f)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(defaultRules.Components)) {
+		if !matchedComponents[k] {
+			t.Errorf("component %q owns no package in the repository", k)
+		}
 	}
 }

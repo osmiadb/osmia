@@ -11,10 +11,10 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/datafile"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // goldenMemtable returns the memtable of the golden file: writes of keys

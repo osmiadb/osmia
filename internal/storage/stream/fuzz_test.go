@@ -10,8 +10,8 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)

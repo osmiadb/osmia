@@ -1,10 +1,13 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 func TestSQLExamplesThatParse(t *testing.T) {
@@ -174,6 +177,71 @@ func TestLeadingKind(t *testing.T) {
 	} {
 		if got := leadingKind(c.code); got != c.want {
 			t.Errorf("leadingKind(%q) = %v, want %v", c.code, got, c.want)
+		}
+	}
+}
+
+func TestRepositoryDocumentsHaveValidSQLExamples(t *testing.T) {
+	const root = "../.."
+	problems, err := checkSQL(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range problems {
+		t.Errorf("%s:%d: %s", p.file, p.line, p.msg)
+	}
+
+	files, err := markdownFiles(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed := map[statements.Kind]int{}
+	for _, file := range files {
+		if !strings.HasPrefix(file, "docs/") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range sqlBlocks(data) {
+			for _, s := range splitStatements(b.text) {
+				if strings.Contains(s.text, "...") || placeholder.MatchString(s.prose) || strings.Contains(s.code, "{") || hasOptionalClause(s.code) {
+					continue
+				}
+				p, perr := syntax.Parse(s.text)
+				if perr != nil {
+					continue
+				}
+				if _, unparsed := p.Statement.(*syntax.Unparsed); !unparsed {
+					parsed[p.Statement.Kind()]++
+				}
+			}
+		}
+	}
+	for _, k := range []statements.Kind{
+		statements.Select,
+		statements.Insert,
+		statements.Update,
+		statements.Delete,
+		statements.TruncateTable,
+		statements.PurgeTenant,
+		statements.CreateSchema,
+		statements.CreateType,
+		statements.CreateTable,
+		statements.CreateAppendOnlyTable,
+		statements.AlterTable,
+		statements.DropTable,
+		statements.Emit,
+		statements.TruncateStream,
+		statements.CreateStream,
+		statements.CreateConsumer,
+		statements.Ack,
+		statements.Nak,
+		statements.Term,
+	} {
+		if parsed[k] == 0 {
+			t.Errorf("no repository SQL example of %s parsed; check the doccheck SQL filters", k)
 		}
 	}
 }

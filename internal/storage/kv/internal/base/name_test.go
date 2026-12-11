@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // emptySum is the SHA-256 of no bytes.

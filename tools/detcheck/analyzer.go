@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"go/types"
 	"maps"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -136,9 +137,16 @@ type allowance struct {
 	used  bool
 }
 
+// isTestHelperRel reports whether internal/<rel> is a test-kit package or a
+// test-only helper package whose directory name ends in "test".
+func isTestHelperRel(rel string) bool {
+	return rel == "testkit" || strings.HasPrefix(rel, "testkit/") ||
+		strings.HasSuffix(path.Base(rel), "test")
+}
+
 // isTrackedPkg reports whether pkgPath is an internal production package
 // whose functions propagate determinism facts. Environment abstractions,
-// test kits, generated code, and test-only helper packages are excluded.
+// generated code, and test-helper packages are excluded.
 func isTrackedPkg(pkgPath string) bool {
 	if strings.HasSuffix(pkgPath, ".test") || strings.HasSuffix(pkgPath, "_test") {
 		return false
@@ -147,20 +155,14 @@ func isTrackedPkg(pkgPath string) bool {
 	if !ok {
 		return false
 	}
-	switch {
-	case strings.HasPrefix(rel, "environment/"),
-		strings.HasPrefix(rel, "testkit/"),
-		strings.HasPrefix(rel, "gen/"),
-		rel == "storage/kv/kvtest",
-		rel == "storage/internal/fuzzcheck":
-		return false
-	}
-	return true
+	return !strings.HasPrefix(rel, "environment/") &&
+		!strings.HasPrefix(rel, "gen/") &&
+		!isTestHelperRel(rel)
 }
 
 // isProductPkg reports whether pkgPath is a package of the product, in
 // internal/ or cmd/, in which detcheck reports the goroutines. Test packages
-// and the test kits are not.
+// and test-helper packages are not.
 func isProductPkg(pkgPath string) bool {
 	if strings.HasSuffix(pkgPath, ".test") || strings.HasSuffix(pkgPath, "_test") {
 		return false
@@ -169,7 +171,7 @@ func isProductPkg(pkgPath string) bool {
 		return true
 	}
 	rel, ok := strings.CutPrefix(pkgPath, moduleInternal)
-	return ok && !strings.HasPrefix(rel, "testkit/")
+	return ok && !isTestHelperRel(rel)
 }
 
 // checksEveryRule reports whether pkgPath is in a tree of everyRuleRoots. In

@@ -20,7 +20,8 @@
 //   - calls to math/rand, math/rand/v2, crypto/rand, hash/maphash, or
 //     uuid.New*.
 //
-// In the other packages of internal/ and cmd/, other than internal/testkit,
+// In the other packages of internal/ and cmd/, other than test helpers
+// (internal/testkit and *test packages),
 // it reports only the first item: a goroutine that the code starts. The
 // executor of internal/background owns the goroutines of the product, so it
 // knows when the background work is quiet, and stops it. The goroutines that

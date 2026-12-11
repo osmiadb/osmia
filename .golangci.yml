@@ -26,8 +26,7 @@ linters:
             - "**/internal/storage/**"
             - "**/internal/format/**"
             - "!**/*_test.go"
-            - "!**/internal/storage/kv/kvtest/**"
-            - "!**/internal/storage/internal/fuzzcheck/**"
+            - "!**/internal/**/*test/**"
           deny:
             - pkg: os
               desc: the state machine must be deterministic
@@ -83,8 +82,8 @@ linters:
             - "!**/*_test.go"
             - "!**/internal/environment/vfs/**"
             - "!**/internal/logging/**"
-            - "!**/internal/testkit/leakcheck/**"
-            - "!**/internal/testkit/testport/**"
+            - "!**/internal/testkit/**"
+            - "!**/internal/**/*test/**"
           deny:
             - pkg: os
               desc: internal packages access the filesystem and process environment through internal/environment/vfs
@@ -94,8 +93,8 @@ linters:
             - "!**/*_test.go"
             - "!**/test/**"
             - "!**/tools/**"
-            - "!**/internal/queryprocessor/types/typestest/**"
-            - "!**/internal/storage/kv/kvtest/**"
+            - "!**/internal/testkit/**"
+            - "!**/internal/**/*test/**"
           deny:
             - pkg: math/rand
               desc: production code does not use math/rand; use crypto/rand or deterministic sources
@@ -141,7 +140,7 @@ linters:
         linters:
           - forbidigo
         text: uuid\.New
-      - path: (_test\.go|internal/storage/(kv/kvtest|internal/fuzzcheck)/)
+      - path: (_test\.go|internal/(.+/)?[^/]*test/)
         linters:
           - forbidigo
         text: uuid\.New

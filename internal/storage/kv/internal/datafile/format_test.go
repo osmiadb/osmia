@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/storage/internal/fuzzcheck"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/block"
+	"github.com/osmiadb/osmia/internal/testkit/fuzzcheck"
 )
 
 // unhex returns the bytes of the hexadecimal parts, which may have spaces.

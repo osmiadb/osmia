@@ -7,12 +7,12 @@ Stream・Consumer・Queue の関係およびイベントの流れは[オブジ�
 ```sql
 CREATE CONSUMER [IF NOT EXISTS] <consumer> ON <stream>
   [START AT { LATEST | EARLIEST | TIMESTAMP <リテラル> }]
-  [(<項目> = <値>, ...)];
+  [WITH (<項目> = <値>, ...)];
 ALTER CONSUMER <consumer> SET (<項目> = <値>, ...);
 ```
 
 ```sql
-CREATE CONSUMER billing_worker ON billing.invoice_paid (
+CREATE CONSUMER billing_worker ON billing.invoice_paid WITH (
   max_inflight_per_tenant = 4,
   ack_wait                = '30 seconds',
   max_deliver             = 5,
@@ -20,13 +20,13 @@ CREATE CONSUMER billing_worker ON billing.invoice_paid (
 );
 
 CREATE CONSUMER billing_audit_projector ON billing.invoice_paid
-  START AT EARLIEST (
+  START AT EARLIEST WITH (
     max_inflight_per_tenant = 8,
     ack_wait                = '30 seconds'
   );
 
 CREATE CONSUMER catalog_listener ON directory.plan_catalog_changed
-  START AT TIMESTAMP '2026-04-01T00:00:00Z' (
+  START AT TIMESTAMP '2026-04-01T00:00:00Z' WITH (
     max_inflight = 16,
     ack_wait     = '30 seconds'
   );
@@ -53,7 +53,7 @@ CREATE CONSUMER catalog_listener ON directory.plan_catalog_changed
 | `completed_max_size` | `'64 MiB'` | 1 シャードあたり `completed_events(<consumer>)` に保持する完了記録の容量の上限。超えたらそのシャードの古い記録から削除する（`NULL` は指定できない） |
 
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
-* 作成時の一回限りの初期位置指定 `START AT` を設定リスト `(<項目> = <値>, ...)` の外へ分離しているため、`(<項目> = <値>, ...)` に書ける 10 項目（各 Consumer では `max_inflight_per_tenant` と `max_inflight` の一方を含む 9 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET (...)` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない。購読後の位置移動は [`SEEK CONSUMER`](#seek) で行う）。
+* 作成時の一回限りの初期位置指定 `START AT` を `WITH (<項目> = <値>, ...)` の外へ分離しているため、`WITH (<項目> = <値>, ...)` に書ける 10 項目（各 Consumer では `max_inflight_per_tenant` と `max_inflight` の一方を含む 9 項目）はすべて永続属性であり、すべて `ALTER CONSUMER <consumer> SET (...)` で変更でき、[`system.consumers`](system-views.ja.md#systemconsumers) の設定列と 1 対 1 に一致する（購読先 Stream は作成後に変えられない。購読後の位置移動は [`SEEK CONSUMER`](#seek) で行う）。
 * Consumer は [Stream](streams.ja.md) にだけ作成でき、常に購読先 Stream の全体を購読する（`0` 個以上の Consumer を作成でき、各 Consumer が独立して全イベントを受け取る。Queue に `CREATE CONSUMER` を指定した場合は `OBJECT_NOT_FOUND` とする）。
 * 一時的な Consumer は持たない。Stream の保持イベントを見るときは [Stream を読む](streams.ja.md#stream-を読む)（`FROM <stream>`）を、既存の Consumer の待機・処理中イベントを見るときは [未決着イベントを読む](#未決着イベントを読む)（`FROM <consumer>`）を使う。
 * 既定値は、無設定で安全に運用できることを基準に決める（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。

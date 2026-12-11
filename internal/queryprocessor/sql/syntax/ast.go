@@ -754,10 +754,16 @@ type CreateTable struct {
 	TimeKeys    []*Ident
 	DedupKeys   [][]*Ident
 	SubjectKeys []*Ident
+	// InTupleTTLs holds the expressions of TTL (<expression>) elements
+	// inside the parentheses of CREATE TABLE, in their order.
+	InTupleTTLs []Expr
 	// TTL is the expression of TTL after the columns, and nil when the
 	// statement has none. TTLAt is the offset of the word TTL.
 	TTL   Expr
 	TTLAt int
+	// Settings holds the WITH (<setting>, ...) settings of CREATE APPEND
+	// ONLY TABLE, or nil when the statement writes none.
+	Settings []*Setting
 }
 
 // LinkDef defines a link: LINK <name> (<column>, ...) TO <table> [ENFORCED].

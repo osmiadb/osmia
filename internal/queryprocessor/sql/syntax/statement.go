@@ -47,7 +47,7 @@ func (p *parser) otherKind() (statements.Kind, bool) {
 	// TOKEN ISSUER is a kind of object of its own. CREATE TOKEN and DROP
 	// TOKEN name a token, which can itself be named "issuer": the word
 	// after the name tells the two apart.
-	if after := p.peekAt(3); isKeyword(after, "FOR") || after.kind == tEOF || after.kind == tSemicolon {
+	if after := p.peekAt(3); isKeyword(after, "FOR") || isKeyword(after, "WITH") || after.kind == tEOF || after.kind == tSemicolon {
 		switch kind {
 		case statements.CreateTokenIssuer:
 			return statements.CreateToken, true

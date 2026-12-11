@@ -10,7 +10,7 @@
 | [パーティションとファイル構造](#パーティションとファイル構造) | 参考 |
 | [列圧縮と ZoneMap](#列圧縮と-zonemap) | 参考 |
 | [書き込み・スナップショット・併合](#書き込みスナップショット併合) | 規範 |
-| [TTL 削除と範囲の削除](#ttl-削除と範囲の削除) | 規範 |
+| [保持期限と範囲の削除](#保持期限と範囲の削除) | 規範 |
 | [チェックサムと失敗の扱い](#チェックサムと失敗の扱い) | 規範 |
 | [OLTP キャッシュとの隔離](#oltp-キャッシュとの隔離) | 規範 |
 | [上限と監視指標](#上限と監視指標) | 規範 |
@@ -74,21 +74,21 @@
   * フラッシュ境界はシャードの適用履歴だけで決まる決定論的条件に限る（CL-3）。ノード全体で共有する Columnar MemPart 合計メモリ上限はフラッシュ境界には使わず、上限到達時の書き込み待機（バックプレッシャ）にのみ使う（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **スナップショット（CL-2）：** ある `LSN` のスナップショットは、その時点で有効な `.cpart` の集合、論理期限下限 `expired_before_ts`、有効な Tombstone の集合、および MemPart の適用済み位置を保持する。`.cpart` は不変なので、スナップショット保持中にバックグラウンド併合や書き直しが走っても読み取り結果は変わらない。
 * **バックグラウンド併合（Merge Step と多日階層統合）：** 同一 `(table_id, partition_day)` に小さな `.cpart` が溜まった場合、および過去の完了済み UTC 日の小さな `.cpart` が連続して並んでいる場合、KV Store のストレージエンジンと同じ決定論的ステップ＋ペース制御（`background_speed`）で `(tenant_id, time_key, _seq)` 順を保ったまま目標サイズ（64 MiB）の `.cpart` へマージソートする。
-  * 多日併合した 1 つの `.cpart` が抱える時間幅 `(max_ts - min_ts)` は、`TTL` を宣言したテーブルでは `min(7 days, max(1 day, ttl_interval / 8))`、`TTL` のないテーブルでは `30 days` を上限とする（長期保存時のオープンファイル数を抑えつつ、`TTL` 境界でのトリミング書き直し量を 1 パート以下に抑えるため）。
+  * 多日併合した 1 つの `.cpart` が抱える時間幅 `(max_ts - min_ts)` は、`max_age` を設定したテーブル（`max_age IS NOT NULL`）では `min(7 days, max(1 day, max_age / 8))`、`max_age` が `NULL`（無期限）のテーブルでは `30 days` を上限とする（長期保存時のオープンファイル数を抑えつつ、保持期限境界でのトリミング書き直し量を 1 パート以下に抑えるため）。
   * 1 テナントのデータが十分大きい場合（`16 MiB` 以上）はテナント境界で `.cpart` を分割し、大口テナントの `PURGE TENANT` を書き直しなしで完結させる。
 * **索引の追加と削除：** 既存の Append-Only テーブルにオンラインで `ALTER TABLE ... ADD INDEX (<列>) IN BACKGROUND` が追加された場合、以後にフラッシュ・併合する `.cpart` にはパート内転置 Roaring Bitmap 索引を書き込み、既存の `.cpart` にはバックグラウンドジョブで転置ビットマップ索引を付与して差し替える。`ALTER TABLE ... DROP INDEX (<列>)`（または `DROP COLUMN`）時は即座に索引の参照を止め、不要な索引領域は以後の併合・書き直しで回収する。
 * **起動時の整合：** 起動時は KV Store のマニフェストが指さない `.cpart` を孤児ファイルとして削除し、指している `.cpart` が存在しない場合はデータの破損としてプロセスを止める。
 
-## TTL 削除と範囲の削除
+## 保持期限と範囲の削除
 
 位置づけ：規範
 
-* **TTL による期限切れ削除と多日境界トリミング：**
-  * `TTL` を宣言したテーブルで、`.cpart` 全体の最大 `time_key` が期限を過ぎた（`max_ts + ttl_duration < leader_time`）場合、シャードのリーダーが確定エントリ（`expire_columnar_parts`）を Journal へ渡す。State Machine がそれを適用して該当 `.cpart` を有効一覧から外し、参照するスナップショットがなくなった時点で $O(1)$ にファイルを削除する。
-  * 多日併合済みの `.cpart` で先頭の UTC 日だけが期限を過ぎた（`min_ts + ttl_duration < leader_time <= max_ts + ttl_duration`）場合、リーダーの確定エントリでそのテーブルの論理期限下限 `expired_before_ts`（期限を過ぎた UTC 暦日の終端）を更新して以後のスナップショットから即座に除外し、バックグラウンドの Rewrite Step が 24 時間以内に期限切れ先頭日を除いた新しい `.cpart` を生成して差し替える。
-  * 理由：TTL 削除と論理期限下限の更新をリーダーの確定エントリにすることで、シャード内の全レプリカと復元後の状態で削除時点が完全に一致する（OP-2、OP-3）。
+* **`max_age` による保持期限切れ削除と多日境界トリミング：**
+  * `max_age` を設定したテーブル（`max_age IS NOT NULL`）で、`.cpart` 全体の最大 `time_key` が保持期限を過ぎた（`max_ts + max_age < leader_time`）場合、シャードのリーダーが確定エントリ（`expire_columnar_parts`）を Journal へ渡す。State Machine がそれを適用して該当 `.cpart` を有効一覧から外し、参照するスナップショットがなくなった時点で $O(1)$ にファイルを削除する。
+  * 多日併合済みの `.cpart` で先頭の UTC 日だけが保持期限を過ぎた（`min_ts + max_age < leader_time <= max_ts + max_age`）場合、リーダーの確定エントリでそのテーブルの論理期限下限 `expired_before_ts`（保持期限を過ぎた UTC 暦日の終端）を更新して以後のスナップショットから即座に除外し、バックグラウンドの Rewrite Step が 24 時間以内に期限切れ先頭日を除いた新しい `.cpart` を生成して差し替える。
+  * 理由：保持期限による削除と論理期限下限の更新をリーダーの確定エントリにすることで、シャード内の全レプリカと復元後の状態で削除時点が完全に一致する（OP-2、OP-3）。
 * **`TRUNCATE` / `PURGE TENANT` / `DROP TABLE` / `DROP COLUMN`：**
-  * コミット時点で対象テーブルまたは `(table_id, tenant_id)` の Tombstone（コミット `LSN` 付き）を KV Store（`columnar_tombstone`）に記録し、`_lsn < commit_lsn` の行を以後のスナップショットから即座に除外する（TN-2）。`TTL` 期限切れと `TRUNCATE TABLE` は `columnar_seq` カウンタを戻さない。`PURGE TENANT` は対象テナントの `columnar_seq` キーおよび未回収の `columnar_subject_tombstone` 範囲も削除し、`DROP TABLE` は `ABSENT` 到達時にそのテーブルの `columnar_seq`、`columnar_tombstone`、および `columnar_subject_tombstone` の範囲も削除する（[領域の回収](schema-changes.ja.md#領域の回収)）。
+  * コミット時点で対象テーブルまたは `(table_id, tenant_id)` の Tombstone（コミット `LSN` 付き）を KV Store（`columnar_tombstone`）に記録し、`_lsn < commit_lsn` の行を以後のスナップショットから即座に除外する（TN-2）。`max_age` 期限切れと `TRUNCATE TABLE` は `columnar_seq` カウンタを戻さない。`PURGE TENANT` は対象テナントの `columnar_seq` キーおよび未回収の `columnar_subject_tombstone` 範囲も削除し、`DROP TABLE` は `ABSENT` 到達時にそのテーブルの `columnar_seq`、`columnar_tombstone`、および `columnar_subject_tombstone` の範囲も削除する（[領域の回収](schema-changes.ja.md#領域の回収)）。
   * 対象データしか含まない `.cpart`（`DROP TABLE`、`TRUNCATE TABLE`、単一テナント専用 `.cpart` に対する `PURGE TENANT`）は、参照スナップショットが閉じしだい書き直しなしで削除する。
   * 残るデータと混在する `.cpart`（複数テナントを含む `.cpart` に対する `PURGE TENANT` や `DROP COLUMN`）は、バックグラウンドの Rewrite Step で消したデータを除いた新しい `.cpart` を生成して差し替える。対象の古い `.cpart` がすべて削除または差し替えられた時点で、不要になった `columnar_tombstone` を範囲削除する。
 * **`PURGE SUBJECT`（時間窓バッチ Rewrite とエポック範囲削除）：**
@@ -117,4 +117,4 @@
 位置づけ：規範
 
 * 上限は [大きさと時間の上限](limits.ja.md#大きさと時間の上限) に定める（1 行 1 MiB、ノードの MemPart 合計メモリ、1 パーティションの未併合パート数 32/64、1 回の `INSERT` で同時に開く時間パーティション数 64）。
-* 監視指標は [監視指標](operations.ja.md#監視指標) の Columnar Store 向け指標（`osmia_columnar_*`）で公開し、テーブルごとの行数・サイズ・`TTL` は [`system.tables`](system-views.ja.md#systemtables) で確認できる。内部の `.cpart` ファイル名はシステムビューに公開しない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。
+* 監視指標は [監視指標](operations.ja.md#監視指標) の Columnar Store 向け指標（`osmia_columnar_*`）で公開し、テーブルごとの行数・サイズ・`max_age` は [`system.tables`](system-views.ja.md#systemtables) で確認できる。内部の `.cpart` ファイル名はシステムビューに公開しない（[外から説明でき、内部を漏らさない](../principles.ja.md#外から説明でき内部を漏らさない)）。

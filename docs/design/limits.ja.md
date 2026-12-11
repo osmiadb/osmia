@@ -171,11 +171,11 @@
 
 ## 設定値の範囲
 
-Stream、Queue、Consumer、Schedule の設定項目と、時間を指定する句が取れる値の範囲は、次のとおりとする。範囲の外の値は、エラー（`INVALID_VALUE`）とする。
+Append-Only テーブル、Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間を指定する句が取れる値の範囲は、次のとおりとする。範囲の外の値は、エラー（`INVALID_VALUE`）とする。
 
 | 対象 | 範囲 | 導き方 |
 | --- | --- | --- |
-| `max_age`、`dead_letter_max_age` | 1 秒以上、または `NULL` | 上限が守るものがないので、上限は設けない |
+| Stream の `max_age`、`dead_letter_max_age` | 1 秒以上、または `NULL` | 上限が守るものがないので、上限は設けない |
 | `max_size`、`max_size_per_tenant`、`dead_letter_max_size` | 1 MiB 以上、または `NULL` | 上限いっぱいの大きさのイベント 1 件が入ること |
 | `completed_max_age` | 0 秒以上（`'0 seconds'` で完了記録を無効化。`NULL` 不可） | 完了記録が無制限に溜まるのを防ぐため `NULL`（無期限）は許さず、不要な Consumer・Queue で記録を止められるよう `0` を許す |
 | `completed_max_size` | 1 MiB 以上（`NULL` 不可） | シャードごとの完了記録のディスク使用量を必ず有限に抑える |
@@ -190,10 +190,10 @@ Stream、Queue、Consumer、Schedule の設定項目と、時間を指定する�
 | `VISIBLE AT`、`VISIBLE AFTER` | 制限なし | 過去の時刻と 0 以下の期間は、コミットと同時に見える。未来の時刻は、`TIMESTAMP` で表せればよい（範囲を超える `VISIBLE AFTER` は `VALUE_OUT_OF_RANGE`） |
 | `cron` | 5 つの欄の cron 式 | 書ける式は、[cron 式](schedules.ja.md#cron-式)にある。最も短い間隔は、1 分である |
 | `time_zone` | IANA Time Zone Database の名前 | バイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）に含まれる名前を受け付ける |
-| Append-Only テーブルの `TTL` 期間 | `1 day` 以上、または `NULL` | UTC 日単位の時間パーティションでファイル一括削除するため、パーティション粒度に合わせて最小 `1 day` とし、上限は設けない |
+| Append-Only テーブルの `max_age` | `'1 day'`（`86,400` 秒）の正の整数倍、または `NULL` | UTC 暦日単位の時間パーティションでファイル一括削除するため、パーティション粒度と一致する `'1 day'` 単位の正の整数倍（`'1 day'`、`'180 days'` など）のみとし、上限は設けない |
 
 * `retry_delay_min` と `retry_delay_max` の大小は、`CREATE` または `ALTER` を適用した後の値で確かめる。
-* 設定項目の意味は、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)にある。
+* 設定項目の意味は、[Append-Only テーブル](tables.ja.md#append-only-テーブル)、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)にある。
 
 ## 型の上限
 

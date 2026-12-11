@@ -65,7 +65,7 @@ Meta Shard のカタログに記録されたマイグレーションの版ごと
 
 * テーブルの更新モデルは `table_kind`（`STRING`：`'STANDARD'` または `'APPEND_ONLY'`）で、配置・可視性スコープは `scope`（`STRING`：`'TENANT'`、`'GLOBAL'`、または `'SHARED'`）で返す。`scope = 'TENANT'` のテーブルではテナント型名を `tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）で、テナントキー列名を `tenant_key_column`（`Nullable(STRING)`）で返し、`scope` が `'GLOBAL'` または `'SHARED'` のテーブルではどちらも `NULL` とする（旧 `is_shared` と `tenant_column` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 * Append-Only テーブルの `TIME KEY` 列名は `time_key_column`（`Nullable(STRING)`、通常テーブルでは `NULL`。実装する PR で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) の `time_index_column` から更新する）で、`DEDUP KEY` を宣言している場合は構成列名の一覧を `dedup_key_columns`（`Array(STRING)`、未宣言または通常テーブルでは空配列）で、`SUBJECT KEY` を宣言している場合は列名を `subject_key_column`（`Nullable(STRING)`、未宣言または通常テーブルでは `NULL`）で返す。
-* 通常テーブルの行の `TTL` および Append-Only テーブルの `TTL` の式は、`ttl_expr`（`Nullable(STRING)`、設定がなければ `NULL`）で返す。Append-Only テーブルの `TTL` 期間は `ttl_interval` でも返す。
+* 通常テーブルの行の `TTL` の式は `ttl_expr`（`Nullable(STRING)`、未設定または Append-Only テーブルでは `NULL`）で、Append-Only テーブルの保持期間は `max_age`（`Nullable(INTERVAL)`、未設定または通常テーブルでは `NULL`。旧 `ttl_interval` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）で返す。
 
 ### `system.table_tenants`
 
@@ -163,7 +163,7 @@ Queue の `CHECK` 制約ごとに 1 行を返す（[`CREATE QUEUE`](queues.ja.md
 Consumer ごとに 1 行を返す。
 
 * `state` の `'PAUSED'` は、[一時停止](consumers.ja.md#一時停止)にある。
-* 設定項目の列は [`CREATE CONSUMER`](consumers.ja.md#create-consumer) の設定リストと 1 対 1 に対応する（`filter` は持たず、`max_inflight_per_tenant` はグローバル Stream の Consumer では `NULL`、`max_inflight` は `TENANT KEY` Stream の Consumer では `NULL`、`max_defer` は `UINT64`、`completed_max_age` は `INTERVAL`、完了記録の容量上限は `max_size_bytes`・`dead_letter_max_size_bytes` と同じ命名規則の **`completed_max_size_bytes`**（`UINT64`）で返す。作成時専用の `START AT` は列を持たない）。あわせて `inflight_count` の状態別内訳を [`system.queues`](#systemqueues) と共通の `delivering_count`（`UINT64`）・`retry_waiting_count`（`UINT64`）・`deferred_count`（`UINT64`）で、完了記録リングバッファの現在保持件数と使用バイト数を `completed_count`（`UINT64`）と `completed_size_bytes`（`UINT64`）で返す（個別の未決着・処理中イベントの明細は `system.*` には置かず、対象の `SELECT` 権限で守られた型付き読み取り面 [`FROM <consumer|queue>`](consumers.ja.md#未決着イベントを読む) で参照する。旧 `system.inflight` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) の `retired` に移す）。
+* 設定項目の列は [`CREATE CONSUMER`](consumers.ja.md#create-consumer) の `WITH` 設定リストと 1 対 1 に対応する（`filter` は持たず、`max_inflight_per_tenant` はグローバル Stream の Consumer では `NULL`、`max_inflight` は `TENANT KEY` Stream の Consumer では `NULL`、`max_defer` は `UINT64`、`completed_max_age` は `INTERVAL`、完了記録の容量上限は `max_size_bytes`・`dead_letter_max_size_bytes` と同じ命名規則の **`completed_max_size_bytes`**（`UINT64`）で返す。作成時専用の `START AT` は列を持たない）。あわせて `inflight_count` の状態別内訳を [`system.queues`](#systemqueues) と共通の `delivering_count`（`UINT64`）・`retry_waiting_count`（`UINT64`）・`deferred_count`（`UINT64`）で、完了記録リングバッファの現在保持件数と使用バイト数を `completed_count`（`UINT64`）と `completed_size_bytes`（`UINT64`）で返す（個別の未決着・処理中イベントの明細は `system.*` には置かず、対象の `SELECT` 権限で守られた型付き読み取り面 [`FROM <consumer|queue>`](consumers.ja.md#未決着イベントを読む) で参照する。旧 `system.inflight` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) の `retired` に移す）。
 
 ### `system.consumer_tenants`
 
@@ -434,7 +434,7 @@ ORDER BY period_start ASC;
 
 登録済みの外部 JWT 発行元（`TOKEN ISSUER`）ごとに 1 行を返す（[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）。
 
-* 列は、`name`（`STRING`）、`issuer`（`STRING`）、`jwks_url`（`STRING`）、`audience`（`STRING`）、`subject`（`Nullable(STRING)`）、`roles`（`Array(STRING)`）、`role_claim`（`Nullable(STRING)`）、`tenant_type`（`Nullable(STRING)`）、`tenant_claim`（`Nullable(STRING)`）、`jwks_fetch_failing`（`BOOL`：答えたノードにおける当該発行元の直近 JWKS 取得が失敗中か）、`jwks_fetched_at`（`Nullable(TIMESTAMP)`：答えたノードで最後に JWKS 取得が成功した時刻）の 11 列とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
+* 列は、`name`（`STRING`）、`issuer`（`STRING`、`FOR <issuer文字列リテラル>` の値）、`jwks_url`（`STRING`）、`audience`（`STRING`）、`subject`（`Nullable(STRING)`）、`roles`（`Array(STRING)`）、`role_claim`（`Nullable(STRING)`）、`tenant_type`（`Nullable(STRING)`）、`tenant_claim`（`Nullable(STRING)`）、`jwks_fetch_failing`（`BOOL`：答えたノードにおける当該発行元の直近 JWKS 取得が失敗中か）、`jwks_fetched_at`（`Nullable(TIMESTAMP)`：答えたノードで最後に JWKS 取得が成功した時刻）の 11 列とする（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 
 ### `system.roles`

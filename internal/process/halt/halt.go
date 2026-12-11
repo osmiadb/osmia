@@ -19,6 +19,12 @@
 // No setting turns a stop off. A check that finds one of these cases always
 // stops the process: a process that keeps running after it would turn the
 // defect into wrong data.
+//
+// A process that stops with no failure ends through End of its Halter, and
+// not by a return of its own. A stop can begin on another goroutine while
+// the process ends, and a stop that began first decides the exit code: End
+// waits for it. So the exit code follows the line of the stop in every
+// order, and a process never writes the line of a stop and exits with 0.
 package halt
 
 import (
@@ -63,9 +69,16 @@ type Halter struct {
 	exit   func(code int)
 
 	mu sync.Mutex
-	// stopped is the error of the first stop, or nil before it.
+	// stopped is the error of the first stop, or nil before it, and code is
+	// the exit code that it passed to exit. ended is true after End.
 	stopped *Error
+	code    serverexitcodes.Item
+	ended   bool
 }
+
+// ErrEnded is the error of a Stop after End: the process ended with no
+// failure, and the stop writes no line.
+var ErrEnded = errors.New("the process ended with no failure before the stop")
 
 // New returns a Halter that writes the line to logger, and ends the process
 // with exit. A process passes os.Exit. A test passes a function that records
@@ -88,6 +101,9 @@ func (h *Halter) Stop(ctx context.Context, err error) error {
 	if h.stopped != nil {
 		return h.stopped
 	}
+	if h.ended {
+		return ErrEnded
+	}
 	r := Record(err)
 	if testport.Enabled && testport.Defect(defectStoppingLine) {
 		h.logger.Log(context.WithoutCancel(ctx), events.ServerStopping())
@@ -96,9 +112,26 @@ func (h *Halter) Stop(ctx context.Context, err error) error {
 	if !h.writeLine(context.WithoutCancel(ctx), r) {
 		code = serverexitcodes.Code4
 	}
-	h.stopped = &Error{Event: r.Event(), err: err}
+	h.stopped, h.code = &Error{Event: r.Event(), err: err}, code
 	h.exit(code.Code())
 	return h.stopped
+}
+
+// End ends the process with the exit code 0 of a stop with no failure,
+// through exit. When a stop began before End, End waits for it, and that
+// stop ends the process with its own exit code. A Stop after End writes no
+// line, calls no exit, and returns ErrEnded. With os.Exit, End does not
+// return. When exit returns, End returns the exit code with which the
+// process ended.
+func (h *Halter) End() serverexitcodes.Item {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped != nil {
+		return h.code
+	}
+	h.ended = true
+	h.exit(serverexitcodes.Code0.Code())
+	return serverexitcodes.Code0
 }
 
 // writeLine writes the line r, and reports whether it was written within the

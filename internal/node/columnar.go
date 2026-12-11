@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
@@ -334,16 +335,15 @@ func (n *Node) expireNext(ctx context.Context, sh *shardUnit) (bool, error) {
 	return true, waitShardApplied(ctx, sh)
 }
 
-// appendOnlyTTLs returns the length of the TTL in microseconds of each
-// Append-Only table with a TTL in the catalog of meta, by the ID of the
-// table.
-func appendOnlyTTLs(meta *shardUnit) (map[uint64]int64, error) {
+// appendOnlyTTLs returns the definition of each Append-Only table with a
+// TTL in the catalog of meta, by the ID of the table.
+func appendOnlyTTLs(meta *shardUnit) (map[uint64]*catalog.Table, error) {
 	v, err := meta.machine.Views().View()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = v.Close() }()
-	ttls := map[uint64]int64{}
+	ttls := map[uint64]*catalog.Table{}
 	err = v.Scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, value []byte) error {
 		id, err := catalog.DecodeDescriptorKey(key)
 		if err != nil {
@@ -354,7 +354,7 @@ func appendOnlyTTLs(meta *shardUnit) (map[uint64]int64, error) {
 			return err
 		}
 		if t, ok := d.(*catalog.Table); ok && t.AppendOnly && t.TTLInterval.Micros() != 0 {
-			ttls[uint64(t.ID)] = t.TTLInterval.Micros()
+			ttls[uint64(t.ID)] = t
 		}
 		return nil
 	})
@@ -362,10 +362,12 @@ func appendOnlyTTLs(meta *shardUnit) (map[uint64]int64, error) {
 }
 
 // expireShard commits one ExpireColumnarParts for each Append-Only table of
-// ttls, the TTLs of the catalog of Meta, that has days to expire on sh at
-// the leader time. An entry that the Adjudicator does not commit waits for
-// the next pass.
-func (n *Node) expireShard(ctx context.Context, sh *shardUnit, ttls map[uint64]int64) error {
+// ttls, the tables with a TTL of the catalog of Meta, that has days to
+// expire on sh at the leader time. The request writes the ranges of the
+// conflicts of the rows that it removes, so that a transaction that read
+// them before the expiry and commits after it conflicts. An entry that the
+// Adjudicator does not commit waits for the next pass.
+func (n *Node) expireShard(ctx context.Context, sh *shardUnit, ttls map[uint64]*catalog.Table) error {
 	if sh.adj == nil {
 		return nil
 	}
@@ -376,26 +378,35 @@ func (n *Node) expireShard(ctx context.Context, sh *shardUnit, ttls map[uint64]i
 	}
 	defer func() { _ = v.Close() }()
 	var expires []logentry.ExpireColumnarParts
+	var writes []commitrequest.Range
 	for _, table := range slices.Sorted(maps.Keys(ttls)) {
+		def := ttls[table]
 		days, err := v.Columnar().Partitions(table)
 		if err != nil {
 			return err
 		}
 		x := logentry.ExpireColumnarParts{TableID: table}
 		for _, p := range days {
-			if p.MaxTime < now-ttls[table] {
+			if p.MaxTime < now-def.TTLInterval.Micros() {
 				x.Partitions = append(x.Partitions, logentry.ExpiredPartition{PartitionDay: p.Day, MaxTimestamp: p.MaxTime})
 			}
 		}
-		if len(x.Partitions) > 0 {
-			expires = append(expires, x)
+		if len(x.Partitions) == 0 {
+			continue
 		}
+		expires = append(expires, x)
+		w, err := expiryWrites(def, x)
+		if err != nil {
+			return err
+		}
+		writes = append(writes, w...)
 	}
 	if len(expires) == 0 {
 		return nil
 	}
 	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
 		Snapshot:            v.LSN(),
+		Writes:              writes,
 		ExpireColumnarParts: expires,
 		Catalog:             v.CatalogVersion(),
 	})
@@ -406,6 +417,26 @@ func (n *Node) expireShard(ctx context.Context, sh *shardUnit, ttls map[uint64]i
 		sh.adj.Release(ans.LSN)
 	}
 	return nil
+}
+
+// expiryWrites returns the ranges of the conflicts of the rows that x
+// removes from the Append-Only table def: for each day of x, the rows from
+// the start of the day up to its highest time index value. In a table with
+// a tenant column, the day spans every tenant, so the range is the whole
+// table.
+func expiryWrites(def *catalog.Table, x logentry.ExpireColumnarParts) ([]commitrequest.Range, error) {
+	out := make([]commitrequest.Range, 0, len(x.Partitions))
+	for _, p := range x.Partitions {
+		lower, upper, err := txn.ColumnarRange(def, tenant.ID{}, int64(p.PartitionDay)*logentry.MicrosPerDay, p.MaxTimestamp)
+		if err != nil {
+			return nil, fmt.Errorf("the range of the conflicts of the day %d of the Append-Only table %d: %w", p.PartitionDay, def.ID, err)
+		}
+		out = append(out, commitrequest.Range{Lower: lower, Upper: upper})
+		if def.HasTenant() {
+			break
+		}
+	}
+	return out, nil
 }
 
 // columnarDrops returns the Columnar deletions of the Append-Only tables

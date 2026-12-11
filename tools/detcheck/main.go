@@ -1,5 +1,7 @@
 // Command detcheck checks that the State Machine and its internal storage and
-// format dependencies do nothing whose result changes from run to run. It
+// format dependencies do nothing whose result changes from run to run, and
+// that the product starts its goroutines only in internal/background. In the
+// packages of internal/storage, internal/format, and internal/adjudicator, it
 // reports, directly and transitively across internal packages:
 //
 //   - a go statement, sync.WaitGroup.Go, or errgroup.Group.Go/TryGo,
@@ -18,6 +20,15 @@
 //   - calls to math/rand, math/rand/v2, crypto/rand, hash/maphash, or
 //     uuid.New*.
 //
+// In the other packages of internal/ and cmd/, other than internal/testkit,
+// it reports only the first item: a goroutine that the code starts. The
+// executor of internal/background owns the goroutines of the product, so it
+// knows when the background work is quiet, and stops it. The goroutines that
+// it starts, those of background.ForkJoin, and the few that stay outside it
+// carry //detcheck:allow with the reason. The other findings of these
+// packages reach the reports only through the functions that the packages
+// above use.
+//
 // It skips test files. Outside internal/storage/statemachine and
 // internal/format, an async coordination goroutine or select may carry
 // //detcheck:allow with a reason on the line above or at the end of its line.
@@ -29,9 +40,9 @@
 // It also exports determinism requirements on interface methods invoked from
 // deterministic code and checks concrete-to-interface bindings across packages.
 //
-// Run it on the packages of the State Machine, format, and Adjudicator:
+// Run it on the packages of the product:
 //
-//	go run ./tools/detcheck ./internal/storage/... ./internal/format/... ./internal/adjudicator/...
+//	go run ./tools/detcheck ./internal/... ./cmd/...
 //
 // To check the files of the test-only build, set GOFLAGS=-tags=osmiatest.
 // The exit code is 0 when it finds nothing, 3 when it reports a finding, and

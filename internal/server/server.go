@@ -81,6 +81,7 @@ func Run(ctx context.Context, d Deps) error {
 	ts := newTestService(d)
 	hs := newHTTPServer(d, reg, st, db, ts)
 	served := make(chan error, 1)
+	//detcheck:allow the server of net/http, whose end Run waits for
 	go func() { served <- hs.Serve(ln) }()
 	stallStartup()
 	fsys := disk(d.Disk, d.Halt)

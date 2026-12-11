@@ -10,6 +10,7 @@ import (
 	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
@@ -273,16 +274,10 @@ func (s *CatalogSyncer) syncShards(ctx context.Context, target logentry.LSN, sha
 	if len(needed) == 1 {
 		return s.syncShard(ctx, needed[0], target)
 	}
-	var wg sync.WaitGroup
 	errs := make([]error, len(needed))
-	for i, sh := range needed {
-		wg.Add(1)
-		go func(idx int, shard *shardUnit) {
-			defer wg.Done()
-			errs[idx] = s.syncShard(ctx, shard, target)
-		}(i, sh)
-	}
-	wg.Wait()
+	background.ForkJoin(len(needed), func(i int) {
+		errs[i] = s.syncShard(ctx, needed[i], target)
+	})
 	return errors.Join(errs...)
 }
 

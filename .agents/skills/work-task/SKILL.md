@@ -53,7 +53,7 @@ Check each axis that applies to this slice:
 * **Run every gate on both builds before opening the PR:**
   * `go run ./tools/doccheck && go run ./tools/doccheck -sql`
   * `go run ./tools/archcheck`
-  * `go run ./tools/detcheck ./internal/storage/statemachine/... ./internal/format/logentry/...` (default and `GOFLAGS=-tags=osmiatest`)
+  * `go run ./tools/detcheck ./internal/... ./cmd/...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go run ./tools/testcheck ./... ./api/go/... ./sdk/go/...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go run ./tools/msgcheck ./...` (default and `GOFLAGS=-tags=osmiatest`)
   * `go test -count=2 -shuffle=on` on affected packages, plus the relevant `test/conformance` and `test/harness` suites.

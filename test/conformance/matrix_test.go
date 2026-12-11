@@ -161,9 +161,9 @@ type scenario struct {
 	send   SendAxis
 	// large says that the scenario sends, receives, or makes the server
 	// hold values near a limit of a size. Each of its combinations holds a
-	// place among the tests of large values while it runs, and with the
-	// race detector only one of its combinations runs: see
-	// holdLargeValues and raceCombination.
+	// place among the tests of large values while it runs, and only one of
+	// its combinations runs unless the flag -large-all asks for all: see
+	// holdLargeValues, largeOnce, and largeCombination.
 	large bool
 	// skipAudit disables combinationAudit for synthetic runner self-tests that
 	// exercise the matrix machinery without starting servers or sending RPCs.
@@ -270,10 +270,10 @@ func runScenario(t *testing.T, s scenario) {
 	cc := compareCombinations(t)
 	run := s.run
 	if s.large {
-		only := raceCombination(cs)
+		only := largeCombination(cs)
 		run = func(t *testing.T, c combination) {
-			if raceDetector && c != only {
-				t.Skip("with the race detector, a scenario of large values runs only in " + only.name())
+			if largeOnce() && c != only {
+				t.Skip(largeSkip(only))
 			}
 			holdLargeValues(t)
 			s.run(t, c)

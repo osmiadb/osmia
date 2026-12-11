@@ -243,10 +243,10 @@ func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *c
 	run := s.run
 	var only combination
 	if s.large {
-		only = raceCombination(cs)
+		only = largeCombination(cs)
 		run = func(t *testing.T, c combination) {
-			if raceDetector && c != only {
-				t.Skip("with the race detector, a scenario of large values runs only in " + only.name())
+			if largeOnce() && c != only {
+				t.Skip(largeSkip(only))
 			}
 			holdLargeValues(t)
 			s.run(t, c)
@@ -254,11 +254,11 @@ func startReadOnlyIn(t *testing.T, s scenario, setup func(t *testing.T, admin *c
 	}
 
 	for _, cf := range cfs {
-		if raceDetector && s.large && cf != only.configuration {
+		if largeOnce() && s.large && cf != only.configuration {
 			for _, c := range cs {
 				if c.configuration == cf {
 					t.Run(c.name(), func(t *testing.T) {
-						t.Skip("with the race detector, a scenario of large values runs only in " + only.name())
+						t.Skip(largeSkip(only))
 					})
 				}
 			}

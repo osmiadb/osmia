@@ -3,6 +3,8 @@ package conformance
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"maps"
 	"os/exec"
 	"regexp"
@@ -23,12 +25,14 @@ import (
 // CPUs and 16 GiB.
 //
 // So at most largeValuesAtOnce combinations hold large values at once, and
-// with the race detector only one combination of each such scenario runs.
-// The race detector looks for data races in the code that runs. The other
-// combinations differ only in the entry point, the configuration, and the
-// send mode, and the tests of small values run each of them with the race
-// detector. Without the race detector, every combination runs, and the
-// runner checks that they give the same outcomes.
+// only one combination of each such scenario runs, unless the flag
+// -large-all asks for every combination. The other combinations differ only
+// in the entry point, the configuration, and the send mode, and the tests
+// of small values run each of them. With the race detector, one
+// combination runs even with the flag: the race detector looks for data
+// races in the code that runs. With the flag and without the race detector,
+// every combination runs, and the runner checks that they give the same
+// outcomes.
 func largeValuesAtOnce() int {
 	if raceDetector {
 		return 1
@@ -36,11 +40,26 @@ func largeValuesAtOnce() int {
 	return 4
 }
 
-// raceCombination returns the combination of cs that a scenario of large
-// values runs with the race detector: the first entry point and send mode
-// of cs, with the last of its configurations, which is the closest to a
-// server in production.
-func raceCombination(cs []combination) combination {
+// largeAll is the flag -large-all.
+var largeAll = flag.Bool("large-all", false, "run each scenario of large values in every combination, when the test binary has no race detector")
+
+// largeOnce reports whether a scenario of large values runs in one
+// combination only: the one that largeCombination returns.
+func largeOnce() bool {
+	return raceDetector || !*largeAll
+}
+
+// largeSkip is the reason of the skip of a combination of a scenario of
+// large values that is not only.
+func largeSkip(only combination) string {
+	return "a scenario of large values runs only in " + only.name() + ", unless -large-all is given and the test binary has no race detector"
+}
+
+// largeCombination returns the combination of cs that a scenario of large
+// values runs when it runs in one combination: the first entry point and
+// send mode of cs, with the last of its configurations, which is the
+// closest to a server in production.
+func largeCombination(cs []combination) combination {
 	only := cs[0]
 	for _, c := range cs {
 		if c.entryPoint == only.entryPoint && c.sendMode == only.sendMode {
@@ -196,8 +215,9 @@ func TestRunnerLargeMessagesNeedAPlace(t *testing.T) {
 }
 
 // Each combination of a scenario that sets large holds a place among the
-// tests of large values. With the race detector, only the combination that
-// raceCombination returns runs, and the runner skips the others.
+// tests of large values. Only the combination that largeCombination returns
+// runs, and the runner skips the others, unless -large-all is given and the
+// test binary has no race detector.
 func TestRunnerLargeScenarios(t *testing.T) {
 	parallel(t)
 	if runsAsChild(t) {
@@ -224,32 +244,34 @@ func TestRunnerLargeScenarios(t *testing.T) {
 		{possible([]entryPoint{entryHTTPJSON}, []configuration{configInMemory, configSingleNode}, nil), "http-json,single-node"},
 		{possible([]entryPoint{entryGRPC}, []configuration{configInMemory}, []sendMode{sendInteractive}), "grpc,in-memory,interactive"},
 	} {
-		if got := raceCombination(tc.cs).name(); got != tc.want {
-			t.Errorf("raceCombination of %v = %s, want %s", tc.cs, got, tc.want)
+		if got := largeCombination(tc.cs).name(); got != tc.want {
+			t.Errorf("largeCombination of %v = %s, want %s", tc.cs, got, tc.want)
 		}
 	}
 
-	path, argv, env := childCommand(t, "-test.v")
-	cmd := exec.Command(path, argv...)
-	cmd.Env = env
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("child returned %v, want no error\n%s", err, out)
-	}
-	got := map[string]string{}
-	for _, m := range regexp.MustCompile(`(?m)^\s*--- (\w+): (\S+) `).FindAllSubmatch(out, -1) {
-		got[string(m[2])] = string(m[1])
-	}
-	name := t.Name()
-	want := map[string]string{name: "PASS"}
-	for _, c := range possible(entryPoints, []configuration{configInMemory, configSingleNode}, sendModes) {
-		want[name+"/"+c.name()] = "PASS"
-		if raceDetector && c.name() != "grpc,single-node,batch" {
-			want[name+"/"+c.name()] = "SKIP"
+	for _, all := range []bool{false, true} {
+		path, argv, env := childCommand(t, "-test.v", fmt.Sprintf("-large-all=%t", all))
+		cmd := exec.Command(path, argv...)
+		cmd.Env = env
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("child with -large-all=%t returned %v, want no error\n%s", all, err, out)
 		}
-	}
-	if !maps.Equal(got, want) {
-		t.Errorf("child reported %v, want %v\n%s", got, want, out)
+		got := map[string]string{}
+		for _, m := range regexp.MustCompile(`(?m)^\s*--- (\w+): (\S+) `).FindAllSubmatch(out, -1) {
+			got[string(m[2])] = string(m[1])
+		}
+		name := t.Name()
+		want := map[string]string{name: "PASS"}
+		for _, c := range possible(entryPoints, []configuration{configInMemory, configSingleNode}, sendModes) {
+			want[name+"/"+c.name()] = "PASS"
+			if (raceDetector || !all) && c.name() != "grpc,single-node,batch" {
+				want[name+"/"+c.name()] = "SKIP"
+			}
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("child with -large-all=%t reported %v, want %v\n%s", all, got, want, out)
+		}
 	}
 }
 

@@ -337,10 +337,12 @@ jobs:
   # build both binaries of osmia themselves, the release binary and the
   # test-only binary, so one build of the tests checks both. They have a job
   # of their own, apart from the other tests of the build, because they are
-  # the longest package. They run once, in a fixed order, and explore.yml
-  # runs them again and again in a random order. -timeout 20m leaves room
-  # inside timeout-minutes: 25 for setup, and makes go test print goroutine
-  # stacks on timeout.
+  # the longest package. They run once, in a fixed order, and each scenario
+  # of large values runs in one combination of the matrix. explore.yml runs
+  # them again and again in a random order, and with the flag -large-all,
+  # which runs every combination. -timeout 20m leaves room inside
+  # timeout-minutes: 25 for setup, and makes go test print goroutine stacks
+  # on timeout.
   conformance:
     name: conformance (osmiatest)
     needs: [changes]

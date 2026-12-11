@@ -109,8 +109,8 @@ Consumer（および [Queue](queues.ja.md)）は、受け取る対象のイベ�
   * `SEEK CONSUMER` が、そのイベントのテナントを対象に実行された。
   * イベントが削除された。
   * 対象の Consumer または Queue が削除された。
-* 無効な `receipt` を使った決着と `EXTEND` は、`RECEIPT_INVALID` で失敗する。配信の `receipt` を [`CANCEL`](streams.ja.md#cancel) に渡した場合と、未可視イベントの `receipt`（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）を `ACK`、`NAK`、`DEFER`、`TERM` に渡した場合も、`RECEIPT_INVALID` とする。
-* `EXTEND` は、期限を、受け付けた時点から `ack_wait` 後に延ばす。延長の回数に上限はない。`receipt` と、[未決着イベントを読む](#未決着イベントを読む)（`FROM <consumer|queue>`）の `_delivered_at` は変わらず、`_due_at` だけが新しい期限に更新される。
+* 無効な `receipt` を使った決着とリース延長（`Extend` RPC）は、`RECEIPT_INVALID` で失敗する。配信の `receipt` を [`CANCEL`](streams.ja.md#cancel) や `ExtendRequest.scheduled` に渡した場合と、未可視イベントの `receipt`（[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）を `ACK`、`NAK`、`DEFER`、`TERM`、または `ExtendRequest.delivery` に渡した場合も、`RECEIPT_INVALID` とする。
+* 配信の `EXTEND` は単一リースの `Extend` RPC（`ExtendRequest.delivery` に対象の `<consumer|queue>`、`TENANT KEY` 付き対象では `tenant` を指定）で送り、期限を受け付けた時点から `ack_wait` 後に延ばす。`receipt` の照合より先にカタログ上で対象の存在（Consumer でも Queue でもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `CONSUME` 権限と、`TENANT KEY` 付きではそのテナント型の `ANY TENANT`。テナントに縛られた JWT を含め不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH`、別対象または無効な `receipt` では `RECEIPT_INVALID` を返す（空の `receipt` や `target` 未設定はそれぞれ `INVALID_VALUE`・`INVALID_REQUEST`）。延長の回数に上限はなく、`receipt` と、[未決着イベントを読む](#未決着イベントを読む)（`FROM <consumer|queue>`）の `_delivered_at` は変わらず、`_due_at` だけが新しい期限に更新される。
 * 1 回の配信の `ack_wait` は、配信した時点の設定値で決まる。配信のメッセージは、この値を運ぶ（[API](api.ja.md#grpc-サービス定義)）。`EXTEND` で延ばす長さも、この値である。
 * `ALTER CONSUMER` または `ALTER QUEUE` で `ack_wait` を変えても、すでに配信したイベントの期限は変わらない。変えた値は、変更の後の配信から使う。
 
@@ -156,7 +156,7 @@ DEFER ON billing_worker $receipt DELAY INTERVAL '30 seconds' REASON 'rate limite
 TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
 ```
 
-* 受け取ったイベントの決着を、テーブルの更新や `EMIT` と同じトランザクション（対話型コミット同乗の `CommitTx.steps` を含む）で確定できる（トランザクションの外の `Settle` RPC では不透明な `receipt` から担当シャードへ直接ルーティングする。[API](api.ja.md#設計方針)）。文に対象 Consumer または Queue 名を明示することで、[`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)が外部の設定ヒントなしに SQL とスキーマだけで対象の存在・パーティション軸・`CONSUME` 権限を静的に検証・集計できる。
+* 受け取ったイベントの決着は、テーブル更新や `EMIT` を伴う場合も単独で決着する場合も、常に単一パーティションのトランザクション（`ExecuteTx` または `Transaction`、`CommitTx.steps` を含む）の `SqlStep` として確定する（[API](api.ja.md#設計方針)、[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。すべての入り口で対象 Consumer または Queue 名とパーティションを明示することで、[`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)およびサーバーの認可層が `receipt` の中身に依存せず対象の存在・パーティション軸・`CONSUME` 権限を静的に検証・集計できる。
 * 対象が存在しない（または Consumer でも Queue でもない）場合は `OBJECT_NOT_FOUND`、対象のパーティション軸（`TENANT KEY` 付きでは同じテナント型の `tenant`、グローバルでは Global Shard）とトランザクションの指定が合わない場合は `INVALID_REQUEST` とする。
 * **失敗・先送り・異常の使い分け：**
   * **一時的な障害・待機：** 外部 API の一時失敗は `NAK`、レート制限やメンテナンス待機は `DEFER`、下流全体の長期停止は [`PAUSE CONSUMER`](#一時停止) または [`PAUSE QUEUE`](queues.ja.md#一時停止) で扱う。
@@ -164,8 +164,8 @@ TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
   * **想定内の業務失敗と状態補償：** 決済拒否、退会済み宛先、重複排除ロックの解放、業務テーブルの `status = 'FAILED'` 記録、ファンインの完了判定といったアプリケーションの正常な状態遷移は、DLQ を業務フローの分岐として使わず、同じトランザクション内でテーブル更新（および必要に応じた通知 Stream / Queue への `EMIT`）と **`ACK`** で原子的に完了させる。ワーカープロセスのクラッシュが繰り返された最終試行での自動補償は、公式 SDK の最終試行失敗コールバックで行う（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。
   * **想定外の毒イベント（Poison Event）の隔離：** バグや想定外データでアプリが処理しきれなかったイベントだけを、`TERM` または `max_deliver`・`max_defer` 到達によって [DLQ](#dlq) へ隔離し、順序キーと `max_inflight_per_tenant` の詰まりを解除して人間や運用ツールによる調査・再投入へ回す。
 * `<receipt>` と `REASON` は `STRING` の式で、`DELAY` は `INTERVAL` の式で書く。`DELAY` の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
-* `NAK` の `DELAY` と、各決着の `REASON` に `NULL` が渡った場合は、指定なしとして扱う（Protobuf の `Nak`、`Defer`、`Term` では、`reason` の空文字列を指定なしとして扱う）。`<receipt>` または `DEFER` の `DELAY` に `NULL` が渡った場合（および Protobuf の `Defer` で `delay` を省略した場合）はエラー（`INVALID_VALUE`）とする。
-* `Settle` RPC で `Nak` または `Defer` の `delay`、あるいは `Nak`、`Defer`、`Term` の `reason` が `INVALID_VALUE` となる場合は、RPC 全体を断らず、その要素の `SettleResult.error_reason` に `INVALID_VALUE` を返し、他の要素は独立に適用する（値の検査は `receipt` の照合より先に行う）。トランザクション内の決着文（`CommitTx.steps` を含む）では、トランザクション全体を `INVALID_VALUE` でアボートする。
+* `NAK` の `DELAY` と、各決着の `REASON` に `NULL` が渡った場合は、指定なしとして扱う。`<receipt>` または `DEFER` の `DELAY` に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
+* `NAK` または `DEFER` の `DELAY`、あるいは `NAK`、`DEFER`、`TERM` の `REASON` が範囲・長さの規則に違反する場合は（`CommitTx.steps` を含め）`receipt` の照合より先に `INVALID_VALUE` でトランザクション全体をアボートする。
 * `DEFER` は、失敗ではない待機のために、次の再配信で `deliver_count` を増やさずに指定時間後に同じイベントを再配信させる。すでに `defer_count` が `max_defer` 以上であれば、エラーにはせずコミット時に DLQ へ移す（`_dead_letter_reason = 'MAX_DEFER'`）。
 * `NAK` と `DEFER` の遅延は、コミット時刻（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）から数える。
 * `NAK`、`DEFER`、`TERM` には `REASON` で任意の理由を付けられる。長さの上限は[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。`REASON` を指定した場合は、その回で DLQ に移らないときもそのイベントの最後の理由を上書きし、指定しなかった場合はそれまでの理由を保つ。記録された理由は DLQ 移行時に `_last_error` として残る。
@@ -173,7 +173,7 @@ TERM ON billing_worker $receipt REASON 'unexpected downstream payload';
 * 決着はコミットしたときにだけ効く。トランザクションがアボートした場合、イベントは処理中のまま残り、`ack_wait` を過ぎるとバックオフを経て再配信される。
 * コミットのときに `receipt` が指定した Consumer または Queue（およびトランザクションのテナント）の現在有効な配信 `receipt` であることを確かめる（[`receipt`](#receipt)）。別のテナントの `receipt` は `TENANT_MISMATCH`、別の対象や未可視イベントの `receipt`・期限切れや決着済みの `receipt` は `RECEIPT_INVALID` でトランザクション全体をアボートする。
 * 1 つのトランザクションに同じ `receipt` を 2 回書いた場合（[`CANCEL`](streams.ja.md#cancel) との重複を含む）はエラー（`INVALID_REQUEST`）とする。
-* `EXTEND` はトランザクションに含めない（`Settle` RPC で送る）。公式 SDK の自動延長とハンドラ実行時間の上限は、[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)にある。
+* リース延長（`EXTEND`）はトランザクションに含めず、単一リースの `Extend` RPC（`ExtendRequest.delivery`）で送る。公式 SDK の自動延長とハンドラ実行時間の上限は、[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)にある。
 
 ## 未決着イベントを読む
 

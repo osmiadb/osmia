@@ -58,12 +58,11 @@ osmia \
 
 ## クライアントからの接続
 
-* すべてのトランザクションおよび `Query` のリクエストは、先頭に `tenant` フィールドを持つ（[API](api.ja.md#grpc-サービス定義)）。
+* すべてのデータトランザクション、`Extend`、および `Query` のリクエストは、先頭に `tenant` フィールドを持つ（[API](api.ja.md#grpc-サービス定義)）。
 * **透過プロキシ（全クライアント共通）：** 公式 SDK、CLI、HTTP/JSON クライアント、ロードバランサ経由の接続のいずれも、クラスタの任意のノードへ接続できる。リクエストを受け取ったノード（入口ノード）の API / Router 層が、最新の `ShardMap` を引いて担当シャードへ内部転送して応答する（自分が担当シャードのリーダーであればローカルで処理する）。
   * カタログ変更・認証と権限・全テナント横断の DML ジョブ登録・マイグレーション記録（すべて専用の `ExecuteCatalogTx` RPC）、およびクラスタ制御・バックグラウンド静止（`PAUSE / RESUME BACKGROUND`）・Outbox 一時停止（`PAUSE / RESUME OUTBOX`）・Consumer／Queue／Schedule の一時停止・DDL ジョブと全テナント横断の DML ジョブの制御の `Control` 文は、Meta Shard のリーダーへ転送する（単一テナントおよび Global Shard の DML ジョブの制御は対象データシャードへ転送し、`DROP OUTBOX` は `FROM` では送信元の Tenant Shard または Global Shard へ転送し `TO` では全データシャードへ並列に送って件数を合算する）。
-  * テナント ID を指定したデータトランザクション（`ExecuteTx` / `Transaction`）と `Query` は、担当 Tenant Shard へ転送する（書き込みトランザクションはリーダー、読み取り専用 `Query` はサーバーが自動で最適なレプリカへ振り分ける）。
-  * テナント ID を指定しないデータトランザクション（`ExecuteTx` / `Transaction`）と通常の `Query`（`CROSS TENANT` のない `Query`）は、SQL を覗き見することなく常に **Global Shard** へ転送する（書き込みトランザクションは Global Shard のリーダー、通常 `Query` は Global Shard の最適なレプリカへ振り分ける）。
-  * `Settle` は、不透明な `receipt` に含まれる不変のテナント情報（テナント型の内部 ID とテナント ID。グローバル Stream・グローバル Queue では Global Shard）から現行の `ShardMap` で担当シャードのリーダーへ転送する。複数シャードにまたがる複数の操作を 1 回の `Settle` で受けた場合は、シャードごとに並列転送し、一部シャードが応答できない場合も RPC 全体を `UNAVAILABLE` にせず該当する `SettleResult` にエラー理由を返す（[API](api.ja.md#設計方針)）。
+  * テナント ID を指定したデータトランザクション（`ExecuteTx` / `Transaction`）、`Extend`、および `Query` は、担当 Tenant Shard へ転送する（書き込みトランザクションと `Extend` はリーダー、読み取り専用 `Query` はサーバーが自動で最適なレプリカへ振り分ける）。
+  * テナント ID を指定しないデータトランザクション（`ExecuteTx` / `Transaction`）、`Extend`、および通常の `Query`（`CROSS TENANT` のない `Query`）は、SQL や `receipt` の中身を覗き見することなく常に **Global Shard** へ転送する（書き込みトランザクションと `Extend` は Global Shard のリーダー、通常 `Query` は Global Shard の最適なレプリカへ振り分ける）。
   * `CROSS TENANT <query>` の横断 `Query` と複数シャードにまたがる `Consume`（`TENANT` Consumer および `TENANT` Queue）は、入口ノードが対象となる Tenant Shard へ内部リクエストを発行して束ねる（グローバル Consumer・グローバル Queue の `Consume` は Global Shard のリーダーへ転送する。[読み取りの一貫性](#読み取りの一貫性)）。
 * 内部転送の途中でリーダー交代やシャードの移動・分割により転送先から拒否された場合、リクエストが未実行であることが確実であれば、入口ノードが最新の `ShardMap` とリーダー情報を取り直して内部でやり直す。リーダーが不在のとき、または転送先が定まらないときは、クライアントへ `LEADER_UNAVAILABLE` を返す。
 * 入口ノード自身が停止した場合や、ロードバランサの振り分け先が変わった場合は、クライアント（公式 SDK）が接続先へ再接続して自動でやり直す。

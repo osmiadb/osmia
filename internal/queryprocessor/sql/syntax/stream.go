@@ -99,10 +99,12 @@ type Emit struct {
 	Returning []*SelectItem
 }
 
-// Cancel is CANCEL [ON <stream>] <receipt>, or CANCEL FROM <stream> NAMED
-// <name>.
+// Cancel is CANCEL ON <stream> { RECEIPT <receipt> | NAMED <name> }, CANCEL
+// <receipt>, or CANCEL FROM <stream> NAMED <name>.
 type Cancel struct {
 	At int
+	// On is true when the statement writes CANCEL ON <stream>.
+	On bool
 	// Receipt is nil when the statement names the event by NAMED.
 	Receipt Expr
 	// Stream is nil only when the statement writes CANCEL <receipt> without
@@ -303,14 +305,23 @@ func (p *parser) truncateStream() *TruncateStream {
 	return tr
 }
 
-// cancel parses CANCEL [ON <stream>] <expression> or CANCEL FROM <stream>
-// NAMED <expression>.
+// cancel parses CANCEL ON <stream> { RECEIPT <expression> | NAMED
+// <expression> }, CANCEL <expression>, or CANCEL FROM <stream> NAMED
+// <expression>.
 func (p *parser) cancel() *Cancel {
 	c := &Cancel{At: p.advance().pos}
 	switch {
 	case p.acceptKeyword("ON"):
+		c.On = true
 		c.Stream = p.objectName("the name of a stream")
-		c.Receipt = p.expr()
+		switch {
+		case p.acceptKeyword("RECEIPT"):
+			c.Receipt = p.expr()
+		case p.acceptKeyword("NAMED"):
+			c.Name = p.expr()
+		default:
+			p.unexpected("RECEIPT or NAMED")
+		}
 	case p.acceptKeyword("FROM"):
 		c.Stream = p.objectName("the name of a stream")
 		p.expectKeyword("NAMED")

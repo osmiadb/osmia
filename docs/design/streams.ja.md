@@ -250,31 +250,31 @@ EMIT INTO orders.payment_timers (order_id)
   * `CANCEL` された。
   * イベントが削除された。
   * 対象の Stream または Queue が削除された。
-* `VISIBLE AFTER` で出したまだ見えていないイベントの `receipt` は、`Settle` RPC の `EXTEND` で期限を延ばせる（[API](api.ja.md#grpc-サービス定義)）。`EXTEND` は、`_visible_at` を、受け付けた時点からその `VISIBLE AFTER` の期間だけ後に延ばす。計算した結果が `TIMESTAMP` の値域を超える場合は、`VALUE_OUT_OF_RANGE` で失敗する。延長の回数に上限はない。`receipt` は変わらない。
-* `VISIBLE AT` で出したイベントは期間を持たないため、その `receipt` に対する `EXTEND` は `RECEIPT_INVALID` で失敗する。無効になった `receipt` に対する `CANCEL` と `EXTEND` も、`RECEIPT_INVALID` で失敗する。
+* `VISIBLE AFTER` で出したまだ見えていないイベントの `receipt` は、単一リースの `Extend` RPC（`ExtendRequest.scheduled` に対象の `<stream|queue>`、`TENANT KEY` 対象では `tenant` を指定。[API](api.ja.md#grpc-サービス定義)）で期限を延ばせる。`receipt` の照合より先にカタログ上で対象の存在（Stream でも Queue でもない場合を含め `OBJECT_NOT_FOUND`）、パーティション軸の一致（`INVALID_REQUEST`）、および必要な権限（対象の `EMIT` 権限と、`TENANT KEY` 対象ではそのテナント型の `ANY TENANT` または同じテナントに縛られた JWT。不足時は `PERMISSION_DENIED`）を静的に確かめ、Fence 中のテナントでは `TENANT_FENCED`、別パーティションの `receipt` では `TENANT_MISMATCH` を返す。有効な `VISIBLE AFTER` の `receipt` であれば、`_visible_at` を受け付けた時点からその `VISIBLE AFTER` の期間だけ後に延ばす（計算結果が `TIMESTAMP` の値域を超える場合は `VALUE_OUT_OF_RANGE`）。延長の回数に上限はなく、`receipt` は変わらない。
+* `VISIBLE AT` で出したイベントは期間を持たないため、その `receipt` に対する `Extend` は `RECEIPT_INVALID` で失敗する。配信の `receipt`・別対象の `receipt`・無効になった `receipt` に対する `CANCEL` と `Extend` も、`RECEIPT_INVALID` で失敗する（空の `receipt` は `INVALID_VALUE`）。
 * 要る権限とテナントの規則は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 
 ## `CANCEL`
 
 ```sql
-CANCEL ON <stream|queue> <receipt>;
-CANCEL FROM <stream|queue> NAMED <式>;
+CANCEL ON <stream|queue> { RECEIPT <式> | NAMED <式> };
 ```
 
 ```sql
-CANCEL ON orders.payment_timers $receipt;
-CANCEL FROM orders.payment_timers NAMED 'order:123:expire';
+CANCEL ON orders.payment_timers RECEIPT $receipt;
+CANCEL ON orders.payment_timers NAMED 'order:123:expire';
 ```
 
-* `CANCEL` は、指定した Stream または Queue のまだ見えていないイベントを取り消す。対象イベントは、`ON <stream|queue> <receipt>` で指定するか、`FROM <stream|queue> NAMED <式>` で指定する（トランザクションの外の `Settle` RPC では `receipt` から担当シャードへ直接ルーティングする。[API](api.ja.md#設計方針)）。文の中で対象名を明示することで、[`osmia lint`](cli.ja.md#osmia-lint) や [`osmia query check`](cli.ja.md#osmia-query-check) が外部の設定ヒントなしに SQL とスキーマだけで対象の存在・パーティション軸・`EMIT` 権限を静的に検証できる。
-* 対象が存在しない（または Stream でも Queue でもない）場合は `OBJECT_NOT_FOUND`、トランザクションのパーティション軸（`TENANT KEY` 対象では同じテナント型の `tenant`、グローバル対象では Global Shard）と合わない場合は `INVALID_REQUEST` とする。`<receipt>` と `NAMED` の値は `STRING` の式で書く。`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。
-* トランザクションの中の `CANCEL` は、コミットしたときにだけ効く。トランザクションがアボートした場合、イベントは取り消されない。
-* 取り消すイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。`receipt` を指定した場合は 1 である。名前を指定した場合は 0 または 1 である。
+* `CANCEL` は、指定した Stream または Queue のまだ見えていないイベントを単一パーティションのトランザクション（`ExecuteTx` または `Transaction`）の中で取り消す。対象オブジェクト名と選択子の種類（`RECEIPT` または `NAMED`）を必ず明示する。
+  * `receipt` とイベント名はどちらも `STRING` 型でありながら、対象不在時の挙動（`RECEIPT` は `RECEIPT_INVALID` でアボート、`NAMED` は件数 `0` で成功）と OCC 読取範囲の有無が異なるため、`NAMED` の書き忘れが型検査をすり抜けて実行時の `RECEIPT_INVALID` になる誤用を構文で防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。あわせて、対象名の明示により [`osmia lint`](cli.ja.md#osmia-lint)・[`osmia query check`](cli.ja.md#osmia-query-check)・[文の統計](system-views.ja.md#文の統計)が SQL とスキーマだけで対象の存在・パーティション軸・`EMIT` 権限を静的に検証・集計できる。
+* 対象が存在しない（または Stream でも Queue でもない）場合は `OBJECT_NOT_FOUND`、トランザクションのパーティション軸（`TENANT KEY` 対象では同じテナント型の `tenant`、グローバル対象では Global Shard）と合わない場合は `INVALID_REQUEST` とする。`RECEIPT` と `NAMED` の値は `STRING` の式で書く。`NULL` が渡った場合（または空文字列の `receipt` / `name` で無効な場合はそれぞれ `RECEIPT_INVALID` / `INVALID_VALUE`）はエラー（`NULL` は `INVALID_VALUE`）とする。
+* `CANCEL` はコミットしたときにだけ効く。トランザクションがアボートした場合、イベントは取り消されない。
+* 取り消したイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。`RECEIPT` を指定した場合は `1` である。`NAMED` を指定した場合は `0` または `1` であり、どちらも [`assert`](sql.ja.md#assert) で検証できる。
 * 名前を指定した場合の対象は、`TENANT KEY` 対象ではトランザクションの `tenant.id` に属する該当名の未可視イベント、グローバル対象では該当名の未可視イベントである。同じトランザクションで先に同期 `EMIT INTO` したイベントを含め、同じトランザクションで先に `CANCEL` したイベントを含めない。
 * 名前を指定した場合に、その名前のまだ見えていないイベントがなければ、エラーとせず、何も取り消さない。件数は 0 になる。予約したイベントが見えるようになることと、その取り消しが前後することは、普通に起こるためである。1 件を取り消したことを求める場合は、[`assert`](sql.ja.md#assert) を使う。
 * 名前を指定した場合は、文を実行した時点で対象を決める。その後コミットまでに、その名前のイベントが変わった場合（見えるようになった場合を含む）は、トランザクションが競合する（[競合の条件](transactions.ja.md#競合の条件)）。
 * `receipt` を指定した場合は、コミットのときに、その `receipt` が指定した対象（およびトランザクションのテナント）に属するまだ見えていないイベントの有効な `receipt` であることを確かめる（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。別のテナントの `receipt` は `TENANT_MISMATCH`、別の対象や配信の `receipt`・すでに見えるようになった `receipt` は `RECEIPT_INVALID` でトランザクション全体をアボートする。
-* 1 つのトランザクションに同じ `receipt` を 2 回書いた場合は、エラー（`INVALID_REQUEST`）とする（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)）。
+* 1 つのトランザクションに同じ `receipt` を 2 回書いた場合（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term) との重複を含む）は、エラー（`INVALID_REQUEST`）とする。
 * 要る権限とテナントの規則は、[権限](security.ja.md#権限)および[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)にある。
 * 発行時に返った `_receipt` を業務テーブルに保存していない場合でも、[`scheduled_events()`](#stream-を読む) の `_receipt` 列から対象の `receipt` を取得して `CANCEL` できる。`NAMED` で名前を付けたイベントは、名前を指定して取り消せる。
 

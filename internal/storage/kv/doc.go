@@ -124,7 +124,8 @@
 // flush, and the steps that the order of the steps puts before it. A Write
 // and a Flush can wait for them, so they run at once, with no pace, in both
 // modes of the executor: a Write never waits for a task. Each freeze, by a
-// Write, a Freeze, or a Flush, wakes the stage. The task, of the class
+// Write, a Freeze, or a Flush, wakes the stage, and the stage runs its steps
+// only after a wake. The task, of the class
 // Maintenance, runs the steps while no frozen memtable waits: the merges and
 // the rewrites. No request waits for them, so in the stepped mode of the
 // executor they run when the test asks. The storage engine runs one step at

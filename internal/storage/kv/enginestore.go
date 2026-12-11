@@ -67,6 +67,10 @@ type Options struct {
 	// fixed, when it is not nil, takes the place of the fixed values of
 	// the memory budget, for a test.
 	fixed *base.Fixed
+	// flushPass, when it is not nil, is called by the stage of the flushes
+	// at the start of each pass, while the stage reports that it holds
+	// work, for a test that holds a pass there.
+	flushPass func()
 }
 
 // EngineStore is the Store on the storage engine of this module, as the
@@ -106,6 +110,8 @@ type EngineStore struct {
 	// when none waits.
 	flushWanted, flushBusy bool
 	caught                 chan struct{}
+	// flushPass is Options.flushPass.
+	flushPass func()
 	// roomRetry is the reading of Executor.Elapsed at which the stage reads
 	// the free space again, while flushNoRoom is true: the stage found no
 	// room for its step, and the task wakes it at that time.
@@ -217,6 +223,7 @@ func Open(fsys vfs.FS, dir string, o Options) (*EngineStore, error) {
 		pool: pool, ownsPool: ownsPool,
 		dir: dir, clock: o.Clock, fixed: fixed, onBroken: o.OnBroken,
 		flushWake: make(chan struct{}, 1), broken: make(chan struct{}),
+		flushPass: o.flushPass,
 	}
 	e, err := engine.Open(engine.Options{
 		FS: fsys, Dir: dir, Fixed: fixed, Group: o.Group, Clock: o.Clock,
@@ -438,14 +445,27 @@ func (s *EngineStore) flushCaughtUp() <-chan struct{} {
 	return s.caught
 }
 
-// flushLoop is the loop of the stage. It runs the steps while a frozen
-// memtable waits for its flush, with no pace, after each wake, until ctx
-// ends or the Store breaks. The task reports the break.
+// flushLoop is the loop of the stage. After each wake, it runs the steps
+// while a frozen memtable waits for its flush, with no pace, until ctx ends
+// or the Store breaks. The task reports the break. It waits for a wake
+// before each pass, also before the first: a memtable freezes only in a
+// call that wakes the stage, and a pass that no wake asked for would report
+// work that the stage does not hold.
 func (s *EngineStore) flushLoop(ctx context.Context) error {
 	for {
+		//detcheck:allow the stage of the flushes waits for its next wake, the break, or its stop
+		select {
+		case <-s.flushWake:
+		case <-s.broken:
+		case <-ctx.Done():
+			return nil
+		}
 		s.flushMu.Lock()
 		s.flushWanted, s.flushBusy = false, true
 		s.flushMu.Unlock()
+		if s.flushPass != nil {
+			s.flushPass()
+		}
 		ran, err := s.flushSteps()
 		s.flushMu.Lock()
 		s.flushBusy = false
@@ -458,13 +478,6 @@ func (s *EngineStore) flushLoop(ctx context.Context) error {
 			s.task.Wake()
 		}
 		if err != nil {
-			return nil
-		}
-		//detcheck:allow the stage of the flushes waits for its next wake, the break, or its stop
-		select {
-		case <-s.flushWake:
-		case <-s.broken:
-		case <-ctx.Done():
 			return nil
 		}
 	}

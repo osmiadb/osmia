@@ -104,8 +104,9 @@ type serverSpec struct {
 	// The process then stops by itself through its Halter, with
 	// data_corrupted for a read of the file, as a step of the storage engine
 	// that reads a changed bit of the file does: right after its line of
-	// server_stopping with SelfStopInTerm, and at SIGUSR1 on a Unix system
-	// otherwise. Tests set it to fix the order of such a stop and SIGTERM.
+	// server_stopping with SelfStopInTerm, and at the latest when the stop
+	// of SIGTERM ended, and at SIGUSR1 on a Unix system otherwise. Tests set
+	// it to fix the order of such a stop and SIGTERM.
 	SelfStop       string `json:"self_stop,omitempty"`
 	SelfStopInTerm bool   `json:"self_stop_in_term,omitempty"`
 	// Race makes the process race on purpose before the server starts: see
@@ -201,7 +202,15 @@ func runServer(path string) serverexitcodes.Item {
 			failChild(err)
 		}
 	}
-	return serverexitcodes.Code0
+	if spec.SelfStop != "" && spec.SelfStopInTerm {
+		// The life ends by the stop by itself, also when the stop of SIGTERM
+		// ended before the goroutine of that stop began it. A stop that the
+		// goroutine began first ends the process, and this call waits for it.
+		stopByItself(halter, spec.SelfStop)
+	}
+	// A stop that began on another goroutine while the server stopped
+	// decides the exit code.
+	return halter.End()
 }
 
 // served says that the server of this process wrote its line of

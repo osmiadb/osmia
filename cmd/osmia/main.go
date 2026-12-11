@@ -82,7 +82,9 @@ func run() serverexitcodes.Item {
 		_ = halter.Stop(ctx, err)
 		return serverexitcodes.Code1
 	}
-	return serverexitcodes.Code0
+	// A stop that began on another goroutine while the server stopped
+	// decides the exit code, so the process ends through the halter.
+	return halter.End()
 }
 
 // stopSignals are the signals that ask the server to stop.

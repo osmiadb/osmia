@@ -38,12 +38,12 @@ func openMemNode(t *testing.T, mem vfs.FS) (*Node, *queryprocessor.Processor, *[
 	var buf bytes.Buffer
 	var codes []int
 	h := halt.New(logging.New(&buf, slog.LevelInfo), func(code int) { codes = append(codes, code) })
-	n, err := Open(Options{
+	n, err := Open(withExecutor(t, Options{
 		FS:    mem,
 		Dir:   "data",
 		Clock: clock.Real{},
 		Stop:  h.Stop,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -157,6 +157,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		if err := w2.AddCredits(4); err != nil {
 			t.Fatal(err)
 		}
+		n.o.Executor.RunUntilQuiet()
 
 		gotByWorker := [2]int{}
 		seenEvents := map[[16]byte]bool{}
@@ -191,6 +192,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		if err := w2.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
+		n.o.Executor.RunUntilQuiet()
 		err1Ch, err2Ch := make(chan error, 1), make(chan error, 1)
 		go func() {
 			_, err := w1.Next(t.Context())
@@ -215,7 +217,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		if elapsed := clk.Now().Sub(beforeDrop); elapsed != 0 {
 			t.Fatalf("DROP CONSUMER took %v virtual time to wake workers, want 0", elapsed)
 		}
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 		n.consumers.mu.Lock()
 		remainingSubs := len(n.consumers.subs)
 		n.consumers.mu.Unlock()
@@ -237,6 +239,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 			"EMIT INTO s TYPE 'v1.skip' PAYLOAD X'11'",
 			"EMIT INTO s TYPE 'v2.hit' PAYLOAD X'22'",
 		)
+		n.o.Executor.RunUntilQuiet()
 		d, err := w3.Next(t.Context())
 		if err != nil {
 			t.Fatalf("recreated consumer Next: %v", err)
@@ -257,7 +260,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		}
 		execSQLTenant(t, lead, "", "DROP STREAM s CASCADE")
 		wantObjectNotFound(t, "w3 after DROP STREAM CASCADE", <-err3Ch, "consumer", "public.c")
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 		n.consumers.mu.Lock()
 		remainingSubs = len(n.consumers.subs)
 		n.consumers.mu.Unlock()
@@ -317,7 +320,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		if err := w1.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 		n.consumers.asked = nil
 		if !last {
 			t.Fatal("w1 was not the last worker of the Consumer")
@@ -355,8 +358,8 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		if err := w2.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
-		// Wait until sub.give places Event 2 into w2.queue, then detach w2 without calling Next.
-		synctest.Wait()
+		// Run the dispatcher, whose sub.give places Event 2 into w2.queue, then detach w2 without calling Next.
+		n.o.Executor.RunUntilQuiet()
 		n.consumers.mu.Lock()
 		if len(w2.queue) != 1 {
 			n.consumers.mu.Unlock()
@@ -488,6 +491,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			if err := w1.AddCredits(2); err != nil {
 				t.Fatal(err)
 			}
+			n1.o.Executor.RunUntilQuiet()
 			byType := map[string]Delivered{}
 			for range 2 {
 				d, err := w1.Next(t.Context())
@@ -508,6 +512,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			if err := w2.AddCredits(2); err != nil {
 				t.Fatal(err)
 			}
+			n1.o.Executor.RunUntilQuiet()
 			var bReceipts []SettleAction
 			for range 2 {
 				d, err := w2.Next(t.Context())
@@ -704,7 +709,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		if err := w1.AddCredits(1); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 
 		// Also trigger transitions pass to verify Halter.Stop still fires exit code 1 exactly once.
 		_ = n.AdvanceTransitions(t.Context(), clock.Real{}.Now())

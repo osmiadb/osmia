@@ -24,7 +24,7 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 	}
 
 	h, _, _ := testHalter()
-	n1, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	n1, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("Open 1: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 	}
 
 	// Reopen node so the Adjudicator's bitmapCache starts completely empty.
-	n2, err := Open(Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop})
+	n2, err := Open(withExecutor(t, Options{FS: vfs.OS{}, Dir: dir, Clock: clock.Real{}, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("Open 2: %v", err)
 	}

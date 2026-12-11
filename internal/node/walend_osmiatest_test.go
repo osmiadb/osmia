@@ -37,7 +37,7 @@ func TestAStartOnAStatePastTheEndOfTheWALStopsWithDataCorrupted(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h, _, _ := testHalter()
 				rec := vfs.NewRecording(vfs.NewMem())
-				n, err := Open(Options{FS: rec, Dir: "data", Clock: clock.Real{}, Stop: h.Stop})
+				n, err := Open(withExecutor(t, Options{FS: rec, Dir: "data", Clock: clock.Real{}, Stop: h.Stop}))
 				if err != nil {
 					t.Fatal(err)
 				}

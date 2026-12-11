@@ -14,9 +14,9 @@ import (
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
-// The tests in this file run the node on a standingClock, whose timers
-// never fire, so the pass of the transitions runs only when a write wakes
-// it.
+// The tests in this file run the node on a standingClock, which never
+// reaches a deadline of a task and whose timers never fire, so the pass of
+// the transitions runs only when a write wakes it.
 
 // standingClock is a clock that stands at one time, and makes timers that
 // never fire.
@@ -101,7 +101,7 @@ func TestASeekWakesItsBackfill(t *testing.T) {
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
 			commitrequest.ConsumerSeek{Stream: logentry.StreamID(def.ID), Consumer: uint64(id), HasTenant: true, Tenant: "tenant-a", To: commitrequest.SeekEarliest},
 		}})
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
 			_, _, found, err := firstKey(v, keyspace.ConsumerSeekSpan(uint64(id)))
 			return found, err
@@ -134,7 +134,7 @@ func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
 				emitEvents(t, n, id, def, "tenant-a", 3)
 				sh := shardOf(n, "tenant-a")
 				commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{c.op(id, "tenant-a")}})
-				synctest.Wait()
+				n.o.Executor.RunUntilQuiet()
 				if got := readStream(t, sh, id); got.runs != 1 || len(got.live) != 0 {
 					t.Errorf("after the %s, the stream has %d runs of deleted positions and the events at %v, want 1 run and none", c.name, got.runs, got.live)
 				}
@@ -147,6 +147,8 @@ func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
 // shard applies it after the pass woke: the hook holds the apply of the
 // entry before the TRUNCATE, an event of another tenant of the shard, so the
 // TRUNCATE commits and wakes the pass while the shard has not applied it.
+// The pass runs on a goroutine of the test while the hook holds the apply,
+// and the test lets the apply go once the pass waits for it.
 func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := standingNode(t)
@@ -180,9 +182,14 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: a},
 		}})
+		quiet := make(chan struct{})
+		go func() {
+			n.o.Executor.RunUntilQuiet()
+			close(quiet)
+		}()
 		synctest.Wait()
 		close(resume)
-		synctest.Wait()
+		<-quiet
 		if got := readStream(t, sh, id); len(got.live) != 1 || got.runs != 1 {
 			t.Errorf("after the truncate, the stream has %d runs of deleted positions and the events at %v, want 1 run below the held event", got.runs, got.live)
 		}

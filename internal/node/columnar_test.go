@@ -33,7 +33,7 @@ func columnarNode(t *testing.T, c clock.Clock, reg *metrics.Registry) (*Node, vf
 	t.Helper()
 	h, _, codes := testHalter()
 	fsys := vfs.NewMem()
-	n, err := Open(Options{FS: fsys, Dir: "data", Clock: c, Metrics: reg, Stop: h.Stop})
+	n, err := Open(withExecutor(t, Options{FS: fsys, Dir: "data", Clock: c, Metrics: reg, Stop: h.Stop}))
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
@@ -249,8 +249,8 @@ func TestAdvanceTransitionsExpiresTheDaysPastTheirTTL(t *testing.T) {
 		// The stage of the KV Store tells the Columnar Store that
 		// the state without the part is durable after the flush that the
 		// checkpoint waits for, so the part is free to leave only after it
-		// did: the test waits until each goroutine of the node is blocked.
-		synctest.Wait()
+		// did: the test waits until the executor of the node is quiet.
+		n.o.Executor.RunUntilQuiet()
 		if got := parts(); !slices.Equal(got, before) {
 			t.Errorf("while a View holds the expired part, the parts are %v, want %v", got, before)
 		}
@@ -260,7 +260,6 @@ func TestAdvanceTransitionsExpiresTheDaysPastTheirTTL(t *testing.T) {
 		if err := held.Close(); err != nil {
 			t.Fatal(err)
 		}
-		synctest.Wait()
 		if got := parts(); len(got) != len(before)-1 {
 			t.Errorf("after the View closed, the parts are %v, want one fewer than %v", got, before)
 		}
@@ -362,18 +361,19 @@ func TestMetricsReportTheColumnarStore(t *testing.T) {
 // loop of the TTL expiry still runs. A hook holds the apply of the global
 // shard, so the shard has a committed entry that it has not applied, and the
 // next round of the loop fails with LEADER_UNAVAILABLE. The loop does not
-// stop the process for it.
+// stop the process for it. The steps run on a goroutine of the test, because
+// the executor is not quiet while the hook holds the apply.
 func TestTheExpiryLoopDoesNotStopTheProcessWhenTheAdjudicatorsStopped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, _, codes := testHalter()
-		n, err := Open(Options{FS: vfs.NewMem(), Dir: "data", Clock: clock.Real{}, Stop: h.Stop})
+		n, err := Open(withExecutor(t, Options{FS: vfs.NewMem(), Dir: "data", Clock: clock.Real{}, Stop: h.Stop}))
 		if err != nil {
 			t.Fatalf("open the node: %v", err)
 		}
 		if _, err := n.Lead(t.Context()); err != nil {
 			t.Fatalf("lead: %v", err)
 		}
-		synctest.Wait()
+		n.o.Executor.RunUntilQuiet()
 
 		entries, _ := sizedEntries(t, 2)
 		first := n.global.log.CommittedLSN() + 1
@@ -399,12 +399,18 @@ func TestTheExpiryLoopDoesNotStopTheProcessWhenTheAdjudicatorsStopped(t *testing
 		n.leader.StopWaiting()
 
 		sleep(t, expiryInterval)
+		quiet := make(chan struct{})
+		go func() {
+			n.o.Executor.RunUntilQuiet()
+			close(quiet)
+		}()
 		synctest.Wait()
 		if len(*codes) != 0 {
 			t.Errorf("after the Adjudicators stopped, the loop of the TTL expiry stopped the process with the codes %v", *codes)
 		}
 
 		close(resume)
+		<-quiet
 		if err := n.Close(t.Context(), false); err != nil {
 			t.Errorf("close the node: %v", err)
 		}

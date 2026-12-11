@@ -406,17 +406,17 @@ CREATE APPEND ONLY TABLE order_facts (
 
 ### 操作の規則
 
-* **`INSERT`（`VALUES`、`INSERT ... SELECT`、`ON CONFLICT DO NOTHING`、`RETURNING`）および構造化 `AppendBatch`：** 通常テーブルの更新や `EMIT` と同じトランザクションで原子的に確定できる（同一シャード内）。
-  * `DEDUP KEY` を宣言したテーブルでは、重複時に `INSERT`（`ON CONFLICT` なし）と `AppendBatch`（`on_conflict = ON_CONFLICT_ERROR`、既定）は `UNIQUE_VIOLATION` を返し、`INSERT ... ON CONFLICT [ (<dedup列>, ...) ] DO NOTHING` と `AppendBatch`（`on_conflict = ON_CONFLICT_DO_NOTHING`）は既存行および同一文・同一バッチ内の 2 回目以降の重複行をスキップして実際に追記された行数だけを返す（[upsert](sql.ja.md#upsert)、[設計方針](api.ja.md#設計方針)）。`DEDUP KEY` のない Append-Only テーブルへの `ON CONFLICT`、および Append-Only テーブルへの `ON CONFLICT ... DO UPDATE` はエラー（`INVALID_REQUEST`）とする。
+* **`INSERT`（`VALUES`、`INSERT ... SELECT`、`FROM unnest($rows)` による一括追記、`ON CONFLICT DO NOTHING`、`RETURNING`）：** 通常テーブルの更新や `EMIT` と同じトランザクションで原子的に確定できる（同一シャード内）。
+  * `DEDUP KEY` を宣言したテーブルでは、重複時に `INSERT`（`ON CONFLICT` なし）は `UNIQUE_VIOLATION`（複数行挿入では `rowIndex` 付き）を返し、`INSERT ... ON CONFLICT [ (<dedup列>, ...) ] DO NOTHING` は既存行および同一文内の 2 回目以降の重複行をスキップして実際に追記された行数だけを返す（[upsert](sql.ja.md#upsert)、[エラー](api.ja.md#エラー)）。`DEDUP KEY` のない Append-Only テーブルへの `ON CONFLICT`、および Append-Only テーブルへの `ON CONFLICT ... DO UPDATE` はエラー（`INVALID_REQUEST`）とする。
 * **バックグラウンドの `INSERT ... SELECT IN BACKGROUND`：** 通常テーブルまたは別の Append-Only テーブルから Append-Only テーブルへ、または Append-Only テーブルから通常テーブルへ塊に分けて写せる（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)）。
 * **`UPDATE`、`DELETE`（`IN BACKGROUND` を含む）：** 禁止する（`INVALID_REQUEST`）。
 * **`PURGE SUBJECT <式> FROM <テーブル>`：** `SUBJECT KEY` を宣言した Append-Only テーブルから、指定した被験者の行を消去する（未宣言または通常テーブルは `INVALID_REQUEST`）。
   * `<式>` は `SUBJECT KEY` の列と同じ型の式とし（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）、評価結果が `NULL` の場合はエラー（`INVALID_VALUE`）とする。
   * `TENANT KEY` を宣言したテーブルではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナントテーブルでは `tenant` を指定しないトランザクション（Global Shard）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。
-  * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文（および構造化 `AppendBatch`）や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
+  * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
   * 必要な権限は対象テーブルの `PURGE` 権限（`TENANT KEY` テーブルではそのテナント型の `ANY TENANT` も必要）とし、テナントに縛られた JWT からの実行は常に `PERMISSION_DENIED` で拒否する（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。ノードが `DISK_FULL` の間は `DISK_FULL` で拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **`TRUNCATE TABLE` および `PURGE TENANT`：** 通常テーブルと同じく使える。コミット時点で読み取りから即座に見えなくなり、物理ファイルは上限時間内にディスクから消去する（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
-* **競合判定（OCC）：** `DEDUP KEY` を持たないテーブルへの `INSERT` と構造化 `AppendBatch` は読んだ範囲を持たず、他の並行追記と競合しない。`DEDUP KEY` を持つテーブルへの追記、`PURGE SUBJECT`、およびトランザクション内の `SELECT` の競合範囲は [競合の条件](transactions.ja.md#競合の条件) にある。
+* **競合判定（OCC）：** `DEDUP KEY` を持たないテーブルへの `INSERT` は読んだ範囲を持たず、他の並行追記と競合しない。`DEDUP KEY` を持つテーブルへの追記、`PURGE SUBJECT`、およびトランザクション内の `SELECT` の競合範囲は [競合の条件](transactions.ja.md#競合の条件) にある。
 
 ### 指す行の列で集計する
 

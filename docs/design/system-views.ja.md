@@ -201,7 +201,7 @@ KILL QUERY $query_id;
 
 ### `system.statement_stats`
 
-実行した SQL 文および構造化トランザクションステップ（`TxStep`）を集計して返す。`tag`、文の形、10 分の区切り、結果（`grpc_code` と `reason`）の組ごとに 1 行を返す。個々の実行の記録をログに出さない理由は、[伝える手段](errors-and-logs.ja.md#伝える手段)にある。
+実行した SQL 文を集計して返す。`tag`、文の形、10 分の区切り、結果（`grpc_code` と `reason`）の組ごとに 1 行を返す。個々の実行の記録をログに出さない理由は、[伝える手段](errors-and-logs.ja.md#伝える手段)にある。
 
 このビューは、`admin` と `monitor` ロールだけが閲覧できる（[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 
@@ -230,7 +230,7 @@ GROUP BY fingerprint, statement, reason;
 
 ### 数え方
 
-* 対象は、`Query`、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、および `ExecuteCatalogTx` で実行したすべてのステップ（SQL 文に加え、構造化 `AppendBatch`・`EmitMutation`・`DeadLetterMutation`・`Settlement` を含む）である。構造化ステップも同じ基準で数えることで、高スループットの追記やイベント発行・決着が `statement_stats` の観測から抜け落ちる死角をなくす。`Control` と `Settle`（トランザクション外 RPC）は、ここでは数えない。
+* 対象は、`Query`、`ExecuteTx`、`Transaction`（`CommitTx.steps` を含む）、および `ExecuteCatalogTx` で実行したすべての SQL 文である。すべてのトランザクション操作が `SqlStep` に統一されているため、一括追記・イベント発行・DLQ 直接投入・トランザクション内決着も例外なく同じ規則で集計される。`Control` と `Settle`（トランザクション外 RPC）は、ここでは数えない。
 * 一括トランザクションをサーバーが自動でやり直した場合は、やり直した実行も数える（[一括トランザクションのやり直し](transactions.ja.md#一括トランザクションのやり直し)）。競合の多い文が、回数と時間に表れるようにするためである。
 * 実行時間は、サーバーが文の実行を始めてから終えるまでの時間である。コミットの時間は含まない。`Query` では、結果を返し終えるまでを含む。
 * 失敗として数えるのは、文の実行で起きた失敗だけである。コミットのときの失敗（`TX_CONFLICT` など）は、1 つの文に結び付かないので数えない。
@@ -241,14 +241,9 @@ GROUP BY fingerprint, statement, reason;
 文の形は、文を次のように正規化したものである。
 
 * リテラルを `?` に置き換える。型付きリテラル（`DATE '...'` など）は、全体を `?` に置き換える。名前付きパラメータ（`$<名前>`）、`TRUE`、`FALSE`、`NULL` は置き換えない（そのため、[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) や [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) を持つ文も、実行時のパラメータ省略やソート分岐ラベルの値にかかわらず 1 つの文の形にまとまる）。
-* 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`INSERT ... VALUES` または `EMIT ... VALUES` に同じ形の組が続く場合は、2 組目からを `...` と書く。
+* 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`INSERT ... VALUES`（`INSERT INTO dead_letters(...) VALUES` を含む）または `EMIT ... VALUES` に同じ形の組が続く場合は、2 組目からを `...` と書く。
 * キーワード（`OPTIONAL` や `SWITCH` などの文脈キーワードを含む）、組み込み関数の名前、組み込みの型の名前を、大文字にそろえる。
 * コメントと、文の終わりの `;` を除く。字句の間の空白を 1 つにする。
-* **構造化 `TxStep` の正規化形：** SQL を経由しない構造化ステップは、対応する正規操作形に変換して `fingerprint` と `statement` に入れる。
-  * `AppendBatch`：`APPEND INTO <名前空間>.<テーブル> (<列>, ...)`（`ON_CONFLICT_DO_NOTHING` のときは末尾に ` ON CONFLICT DO NOTHING`）
-  * `EmitMutation`：`EMIT INTO <名前空間>.<target> (<列>, ...)`（`async = true` のときは `EMIT ASYNC INTO ...`）
-  * `DeadLetterMutation`：`DEAD_LETTER INTO <名前空間>.<target> (<列>, ...)`
-  * `Settlement`：`{ ACK | NAK | DEFER | TERM } ON <名前空間>.<target> ?`（`delay` / `reason` 付きでは ` DELAY ?` / ` REASON ?` を続ける）または `CANCEL ON <名前空間>.<target> ?`
 
 正規化した文は、次のように列に入れる。
 
@@ -292,7 +287,7 @@ GROUP BY fingerprint, statement, reason;
   * `execution_time_us`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）の実行時間の合計（マイクロ秒）。
   * `scan_bytes`（`UINT64`）：`Query` とトランザクション（やり直した試行と DML のジョブの塊を含む）が走査したバイト数の合計（バイト）。
   * `write_bytes`（`UINT64`）：コミットしたトランザクション（コミットした DML のジョブの塊を含む）が書き込んだバイト数の合計（バイト）。
-  * `emitted_event_count`（`UINT64`）：送信元のコミットで確定した `EMIT` イベント（`EMIT ASYNC INTO`、構造化 `EmitMutation`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含む）の件数。
+  * `emitted_event_count`（`UINT64`）：送信元のコミットで確定した `EMIT` イベント（`EMIT ASYNC INTO`、`TRIGGER SCHEDULE`、および Schedule の自動発火を含む）の件数。
   * `delivered_event_count`（`UINT64`）：Consumer および Queue が配信したイベント（再配信を含む）の件数。
   * `settled_event_count`（`UINT64`）：コミットしたトランザクションと `Settle` で適用した決着（`ACK`、`NAK`、`DEFER`、`TERM`）の件数。
 
@@ -313,7 +308,7 @@ LIMIT 20;
 
 ### テナントの統計の数え方
 
-* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、一括トランザクション（構造化 `AppendBatch`・`EmitMutation`・`DeadLetterMutation`・`Settlement` を含む）、対話型トランザクション（`CommitTx.steps` を含む）、DML のジョブの塊、Schedule の自動発火、Consumer・Queue の配信、および `Settle` である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
+* 対象は、Global Shard・各 Tenant Shard で実行した読み取り専用 `Query`、一括トランザクション、対話型トランザクション（`CommitTx.steps` を含む）、DML のジョブの塊、Schedule の自動発火、Consumer・Queue の配信、および `Settle` である。DML のジョブの塊（全テナント横断の DML のジョブが各シャードで実行するテナントごとの塊を含む）は、その塊が対象とするテナント（非テナントテーブルの DML のジョブの塊は `tenant` が `NULL`、`is_other` が `FALSE`）に数える。
 * Meta Shard で実行する DDL・認証・権限のトランザクションと全テナント横断の DML のジョブの登録・進行管理、`Control` で送った文、および通常テーブル・Append-Only テーブル・Stream・DLQ・完了記録のバックグラウンドの期限切れ削除は、数えない。休止しているテナントがバックグラウンドの期限切れ削除だけで行を持たないようにするためである。
 * 認証の失敗、リクエスト開始時の権限不足（`PERMISSION_DENIED`）、スナップショットを取る前の `SERVER_BUSY`、`LEADER_UNAVAILABLE`、`TENANT_FENCED`、リクエストの形式やテナント ID の規則違反、および冪等キーの記録済みの応答を返した再生（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）は、数えない。権限のない呼び出しが偽のテナント ID を送って区切りの記録枠を埋めるのを防ぐためである。
 * `PURGE TENANT` をコミットしたトランザクション自身と、そのコミットより前のスナップショットで開始していたそのテナントの操作は、コミットの後に終わっても数えない。消したテナントの行が、進行中だった操作の完了で再び現れないようにするためである。

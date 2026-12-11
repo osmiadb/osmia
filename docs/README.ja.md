@@ -39,13 +39,13 @@
 | [オブジェクトと名前空間](design/objects.ja.md) | インスタンス、名前空間とテナント、名目型・Table・Stream・Queue・Consumer・Schedule、名前の一意性 |
 | [テーブル](design/tables.ja.md) | `CREATE TABLE`、後置 `TENANT KEY` と `SHARED` スコープ、主キー、制約、テーブルの間のリンク（`LINK ... [ENFORCED]`）、索引、生成列、自動採番、行と列の `TTL`、Append-Only テーブル（`TIME KEY`、`DEDUP KEY`、`SUBJECT KEY`、`PURGE SUBJECT`、`max_age`） |
 | [Stream](design/streams.ja.md) | `CREATE STREAM`、`ALTER STREAM`、イベントの構造、`EMIT` と `EMIT ASYNC INTO`、時刻指定イベント、`CANCEL`、Stream を読む |
-| [Queue](design/queues.ja.md) | `CREATE QUEUE`、`ALTER QUEUE`、1 オブジェクト完結の競合ワークキュー、未決着タスクの読み取り、一時停止、Queue から Stream への移行 |
-| [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`（`START AT`）、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `DEFER` / `TERM`、未決着イベントの読み取り（`FROM <consumer>`）、DLQ、再投入と削除、`completed_events()`、`SEEK CONSUMER`、一時停止 |
+| [Queue](design/queues.ja.md) | `CREATE QUEUE`、`ALTER QUEUE`、1 オブジェクト完結の競合ワークキュー、未決着タスクの読み取りと直接投入、一時停止、Queue から Stream への移行 |
+| [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`（`START AT`）、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `DEFER` / `TERM`、未決着イベントの読み取りと直接投入（`FROM <consumer>`、`INSERT INTO <consumer\|queue>`）、DLQ、再投入と削除、`completed_events()`、`SEEK CONSUMER`、一時停止 |
 | [Schedule](design/schedules.ja.md) | グローバル Stream・Queue への `CREATE SCHEDULE`、定期的なイベント発行、`TRIGGER SCHEDULE`、一時停止、cron 式、使い分けの指針 |
 | [型](design/types.ja.md) | 型の体系、`NULL`、リテラル、`CAST`、各型の規則、名目型（`CREATE TYPE`）とテナント型（`CREATE TENANT TYPE`） |
 | [式と関数](design/expressions.ja.md) | 演算子、リンクをたどる式と複数項目射影、条件式、入れ子の結果、パラメータと型推論、評価の順、組み込みのスカラー関数・集計関数・テーブル値関数 |
 | [SQL](design/sql.ja.md) | 構文の記法、字句規則、SQL 文の一覧（独自拡張を含む）と送り方、SQL のスコープ、名前付きパラメータ・`OPTIONAL`・`ORDER BY SWITCH` を含む実行規則、`EXPLAIN`、文の結果と `assert`、upsert |
-| [トランザクション](design/transactions.ja.md) | Serializable、一括と対話型、競合、結果、トランザクションの時刻、冪等キー |
+| [トランザクション](design/transactions.ja.md) | Serializable、一括と対話型（読み取り専用スナップショットを含む）、競合、結果、トランザクションの時刻、冪等キー |
 | [テナント](design/tenants.ja.md) | テナント型・`TENANT KEY` とテナント ID、複数のテナント軸の設計パターン、テナントなしのデータ、トランザクションおよび認証情報との関係、`TRUNCATE`・`PURGE`・`FENCE` |
 | [スキーマの変更](design/schema-changes.ja.md) | DDL とトランザクション、オンラインの変更、列の値の変換、削除 |
 | [ジョブ](design/jobs.ja.md) | ジョブの種類、登録、バックグラウンドの `UPDATE`、`DELETE`、`INSERT ... SELECT`、状態と操作 |

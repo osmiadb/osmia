@@ -59,6 +59,7 @@ func TestStatements(t *testing.T) {
 		// PURGE TENANT.
 		{"PURGE TENANT", "(purge-tenant)"},
 		{"purge tenant force;", "(purge-tenant force)"},
+		{"PURGE TENANT FORCE KEEP OUTBOX DEDUP;", "(purge-tenant force keep-outbox-dedup)"},
 		{"PURGE TENANT 'tenant_42'", "(purge-tenant 'tenant_42')"},
 		{"purge tenant ?;", "(purge-tenant ?0)"},
 
@@ -285,6 +286,7 @@ func TestStatementErrors(t *testing.T) {
 		{"TRUNCATE TABLE t FOR TENANT 'a'", 17, "expected the end of the statement, found a reserved word"},
 		{"TRUNCATE TABLE t CASCADE", 17, "expected the end of the statement, found a name"},
 		{"PURGE TENANT FORCE 'a'", 19, "expected the end of the statement, found a string literal"},
+		{"PURGE TENANT FORCE KEEP DEDUP", 24, "expected OUTBOX, found a name"},
 		{"PURGE TENANT 'a' 'b'", 17, "expected the end of the statement, found a string literal"},
 	}
 	for _, tt := range tests {

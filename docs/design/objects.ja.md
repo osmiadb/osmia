@@ -40,7 +40,7 @@ CREATE QUEUE billing.payment_retries ( ... );
 | **役割** | 業務の現在状態（正規化スキーマ） | 過去に起きた確定事実・履歴・Wide Events の長期保存と集計 | 起きた出来事の 1 対多不変配信ログ（発行と購読の分離） | 1 回実行すべきジョブ・コマンド・起床シグナルの競合キュー |
 | **定義** | `CREATE TABLE`（`PRIMARY KEY` 必須） | `CREATE APPEND ONLY TABLE`（`TIME KEY` 必須） | `CREATE STREAM` ＋ `CREATE CONSUMER`（`0` 個以上） | `CREATE QUEUE`（単一消費状態・DLQ・完了記録を一体内包） |
 | **書き込み** | `INSERT` / `UPDATE` / `DELETE` | `INSERT`（`ON CONFLICT DO NOTHING` を含む）と `PURGE SUBJECT` | `EMIT [ASYNC] INTO <stream>`、`CANCEL` | `EMIT [ASYNC] INTO <queue>`、`CANCEL` |
-| **読み出し** | `SELECT`（`WHERE` 句 / 索引） | `SELECT`（時間範囲・転置ビットマップ索引・列指向集計） | 配信は Consumer。ログ参照は `SELECT ... FROM <stream>`、購読別の未決着調査は `Query` の `SELECT ... FROM <consumer>` | 配信は Queue 自身。未決着調査は `Query` の `SELECT ... FROM <queue>` |
+| **読み出し** | `SELECT`（`WHERE` 句 / 索引） | `SELECT`（時間範囲・転置ビットマップ索引・列指向集計） | 配信は Consumer。ログ参照は `SELECT ... FROM <stream>`、購読別の未決着調査は `Query` / 読み取り専用 `Transaction` の `SELECT ... FROM <consumer>` | 配信は Queue 自身。未決着調査は `Query` / 読み取り専用 `Transaction` の `SELECT ... FROM <queue>` |
 | **寿命・回収** | 業務が続く限り（行と列の `TTL` も可） | 中長期（`WITH (max_age = ...)` で UTC 暦日単位の自動削除） | 消費状態とは無関係に `max_age`・`max_size`・`on_full` で回収 | `ACK` または DLQ 隔離の時点で本体から即時破棄 |
 | **スコープ** | 後置 `TENANT KEY (<列>)`・`SHARED`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） | 後置 `TENANT KEY (<列>)`・省略（`GLOBAL`） |
 | **仕様** | [テーブル](tables.ja.md) | [Append-Only テーブル](tables.ja.md#append-only-テーブル)、[列指向ストレージ](columnar-storage.ja.md) | [Stream](streams.ja.md)、[Consumer](consumers.ja.md) | [Queue](queues.ja.md) |

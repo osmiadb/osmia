@@ -38,9 +38,9 @@
 | 強制リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)） | 強制リンク（`LINK ... ENFORCED`）に非 `NULL` の値の組を書く文では、値が指す行の主キーのキー。文の中で指す行ごとに 1 回読む。行の削除と、行の主キーを変える `UPDATE` では、そのテーブルを指す強制リンクごとに、その行を指す行の範囲。後から、その範囲に行が足されると、競合する（既定の非強制 `LINK` は書き込み時・削除時の検査を行わない） |
 | `SHARED` テーブルの読み取り（[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)） | Global Shard のトランザクションでは同一シャード内の通常テーブル読み取りと同じ規則に従う。Tenant Shard の書き込みトランザクションが `SHARED` テーブルを読んだ場合（`SELECT`、サブクエリ、および非強制 `LINK` によるパス参照を含む）は、ローカル参照ミラー `RefKV` 上で走査・参照したその `SHARED` テーブルのキーの範囲。固定した `RefKV` スナップショットより後に、Global Shard でその範囲への書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`、バックグラウンド `TTL`）がコミットされていればローカル `RefCommitHistory` により競合とする（`SHARED` テーブルや列の定義変更・削除は[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)に従う） |
 | 自動採番、`SET AUTO_INCREMENT`、ID 生成関数 | 含めない。採番はトランザクションの外で行い、`SET AUTO_INCREMENT` は現在のカウンタより大きい値へ単調に進めるだけとする（欠番を許すため、これで問題ない） |
-| `NAMED` のない `EMIT`、`INSERT INTO dead_letters()` | 含めない |
+| `NAMED` のない `EMIT`、`INSERT INTO <consumer\|queue>`、`INSERT INTO dead_letters()` | 含めない |
 | `NAMED` を付けた `EMIT` | その名前。その名前の、まだ見えていないイベントがあるかどうかを読んだとみなす。その名前のイベントが、足される、取り消される、見えるようになることを、書き込みとして数える |
-| `FROM <stream>`、`scheduled_events()`、`dead_letters()` | 読んだイベントの範囲（キーの順に読める[ページング](api.ja.md#ページング)では、そのページの走査開始境界から先読み・打ち切り・終端まで実際に走査した範囲）。その範囲にイベントが足される、消える、見えるようになることを、書き込みとして数える（並行ワーカーの配信・`EXTEND`・決着や完了リング回収で絶えず変化する `FROM <consumer>`・`FROM <queue>`・`completed_events()` は `Query` RPC 専用であり、トランザクション内では実行できないため競合範囲を持たない） |
+| `FROM <stream>`、`scheduled_events()`、`dead_letters()` | 読んだイベントの範囲（キーの順に読める[ページング](api.ja.md#ページング)では、そのページの走査開始境界から先読み・打ち切り・終端まで実際に走査した範囲）。その範囲にイベントが足される、消える、見えるようになることを、書き込みとして数える（並行ワーカーの配信・`EXTEND`・決着や完了リング回収で絶えず変化する `FROM <consumer>`・`FROM <queue>`・`completed_events()` は `Query` RPC および `BeginTx.read_only = true` の読み取り専用 `Transaction` 専用であり、書き込みトランザクション内では実行できないため競合範囲を持たない） |
 | `REDRIVE`、`DELETE FROM dead_letters()` | `WHERE` で読んだ DLQ の範囲 |
 | 決着、`RECEIPT` を指定した `CANCEL` | 含めない。`receipt` が有効であることを、コミットのときに確かめる |
 | `NAMED` を指定した `CANCEL` | その名前。その名前の、まだ見えていないイベントを読んだとみなす。その名前のイベントが、足される、取り消される、見えるようになる、`Extend` で延ばされることを、書き込みとして数える |
@@ -69,6 +69,12 @@
 * 途中の結果をアプリのコードで見て、次に何をするかを決める場合は、対話型を使う。決めない場合は、一括で送れる。迷ったら対話型を使えば、正しく動く。
 * 同じ行を多くのトランザクションが取り合う処理（在庫や残高の増減など）は、SQL の式と `assert` で書いて一括で送る。一括なら、取り合いが激しくてもサーバーが直列の実行に切り替えて通す。対話型で「読む、計算する、書く」と書くと、競合によるやり直しが続く。
 * 多少古くてもよい値は、トランザクションの外で `Query` を使って読む。トランザクションの外で読んだ値は、競合の判定に含まれない。
+
+### 読み取り専用の対話型トランザクション
+
+* `BeginTx.read_only = true`（[`osmia sql`](cli.ja.md#osmia-sql) の `BEGIN READ ONLY [FOR TENANT <型名> '<テナント ID>']`）で開始した対話型 `Transaction` は、担当データシャード（`tenant` 指定時は担当 Tenant Shard、省略時は Global Shard）の単一スナップショット（`SHARED` テーブルを読む場合は同じ `catalog_version` に揃えたローカル `RefKV` スナップショットを含む）を固定したまま、複数の `SELECT`（`SqlStep` の[ページング](api.ja.md#ページング)を含む）および `EXPLAIN <SELECT>` を実行する。
+* 書き込みを行わないことが開始時点で確定しているため、単一パーティションの [`FROM <consumer>`](consumers.ja.md#未決着イベントを読む)・[`FROM <queue>`](queues.ja.md#queue-を読む)・[`completed_events()`](consumers.ja.md#完了したイベントの記録と因果リンク)（およびモード ①・② の [`system.auto_increments`](system-views.ja.md#systemauto_increments)）も同じスナップショット上で読み取れる（`CROSS TENANT <query>` および他の `system.*` ビューは `Query` RPC 専用であり `INVALID_REQUEST` とする）。`SELECT` と `EXPLAIN <SELECT>` 以外の文（`CommitTx.steps` 内を含む）、および `read_only = true` と空でない `idempotency_key`・`idempotency_ttl`・`idempotency_fingerprint` の併用は、エラー（`INVALID_REQUEST`）とする。
+* 読んだ範囲の記録（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の `4 MiB` 上限）を一切持たず、並行する書き込みやワーカーの配信・`EXTEND`・決着と競合しない（唯一の例外は、ステップ 2 以降で初めて `SHARED` テーブルに触れた時点で `BeginTx` 後に `SHARED` テーブルが更新されていた場合の直列化順序保護による `TX_CONFLICT` のみである。[読み取りの一貫性](#読み取りの一貫性)）。`CommitTx`、`RollbackTx`、またはストリーム切断では Journal へ何も書き込まずにスナップショットを解放する。高可用性構成でのレプリカ振り分けは、[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)にある。
 
 ## 読み取りの一貫性
 
@@ -106,7 +112,7 @@
 ## 対話型トランザクションの結果
 
 * 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `SqlStep`（任意の `assert` および `page_size` / `page_token` を含む）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
-* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、`AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`、およびそれらを含む `RETURNING *`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO dead_letters() ... RETURNING` では返せない（`INVALID_REQUEST`。[`EMIT`](streams.ja.md#emit)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
+* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、`AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`、およびそれらを含む `RETURNING *`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO { <consumer|queue> | dead_letters(<consumer|queue>) } ... RETURNING` では返せない（`INVALID_REQUEST`。[`EMIT`](streams.ja.md#emit)、[未決着イベントの直接投入](consumers.ja.md#未決着イベントの直接投入)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
 * コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（決着・`EMIT`・DML など任意の `repeated SqlStep steps`）を同乗させて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。コミットの応答（`CommitTxResult`）は一括の `ExecuteTxResponse` と完全に同型な `{ repeated StepResult results; bool replayed; }` であり（`CommitTxResult.emits` は持たない）、`CommitTx.steps` に載せた各ステップの `RETURNING` はコミット確定後に構築されるため、`ExecuteTx` と同じくコミットのときに決まる項目もすべて `CommitTxResult.results` に含めて返せる。
 
 ## 冪等キー（`idempotency_key`）

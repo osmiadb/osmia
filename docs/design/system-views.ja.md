@@ -301,7 +301,7 @@ GROUP BY fingerprint, statement, reason;
 文の形は、文を次のように正規化したものである。
 
 * リテラルを `?` に置き換える。型付きリテラル（`DATE '...'` など）は、全体を `?` に置き換える。名前付きパラメータ（`$<名前>`）、`TRUE`、`FALSE`、`NULL` は置き換えない（そのため、[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) や [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) を持つ文も、実行時のパラメータ省略やソート分岐ラベルの値にかかわらず 1 つの文の形にまとまる）。
-* 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`INSERT ... VALUES`（`INSERT INTO dead_letters(...) VALUES` を含む）または `EMIT ... VALUES` に同じ形の組が続く場合は、2 組目からを `...` と書く。
+* 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`INSERT ... VALUES`（`INSERT INTO <consumer|queue> (...) VALUES` および `INSERT INTO dead_letters(...) VALUES` を含む）または `EMIT ... VALUES` に同じ形の組が続く場合は、2 組目からを `...` と書く。
 * キーワード（`OPTIONAL` や `SWITCH` などの文脈キーワードを含む）、組み込み関数の名前、組み込みの型の名前を、大文字にそろえる。
 * コメントと、文の終わりの `;` を除く。字句の間の空白を 1 つにする。
 

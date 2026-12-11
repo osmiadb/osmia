@@ -443,6 +443,9 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Force {
 			items = append(items, "force")
 		}
+		if n.KeepOutboxDedup {
+			items = append(items, "keep-outbox-dedup")
+		}
 		list("purge-tenant", items...)
 	case *CreateStream:
 		items := []any{}

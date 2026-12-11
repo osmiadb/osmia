@@ -68,7 +68,7 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
 
 ### 書ける文
 
-* 対象は、1 つの通常テーブルである。Append-Only テーブルおよび `dead_letters()` には使えない。
+* 対象は、1 つの通常テーブルである。Append-Only テーブル、Consumer、Queue、および `dead_letters()` には使えない。
 * `WHERE` と `SET` の中に、他のテーブルを読むサブクエリ、パラメータ（`$<名前>`）、および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) を書ける（ただし `START JOB [CROSS TENANT] UPDATE ...` で登録時にすべての `SET` 代入項が省略された場合は、何も書き換えないジョブを作らないため `INVALID_REQUEST` とする）。`WHERE` は省略できる。
 * 次のものは、書けない。
   * 主キーの列および `TENANT KEY` の列への代入。主キーが変わると、まだ処理していない範囲へ動いて 2 回処理されるためである。

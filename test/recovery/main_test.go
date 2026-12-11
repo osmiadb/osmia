@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -161,27 +160,6 @@ func openMachine(t testing.TB, disk vfs.FS, dir string) *statemachine.Machine {
 // layer on the clock c and on the executor ex, which runs on c too.
 func openMachineOn(disk vfs.FS, dir string, c clock.Clock, ex *background.Executor) (*statemachine.Machine, error) {
 	return statemachine.Open(disk, dir, statemachine.Options{Tables: kv.Options{Clock: c, Executor: ex}})
-}
-
-// recordingBackgroundTime is how long a recording runs the background work
-// of its Machines after each part of its entries and after each checkpoint,
-// on their virtual clock: long enough for each step that the writes left, at
-// the pace of the background work, and far shorter than the age at which the
-// stores rewrite their files.
-const recordingBackgroundTime = time.Second
-
-// runStores runs the background work of the stores on ex for
-// recordingBackgroundTime of v, and returns the number of the steps of the
-// KV Stores that ran.
-func runStores(t testing.TB, ex *background.Executor, v *clock.Virtual) int {
-	t.Helper()
-	n := 0
-	for name, steps := range backgroundtest.RunFor(t, ex, v, recordingBackgroundTime) {
-		if strings.HasPrefix(name, "kv store ") {
-			n += steps
-		}
-	}
-	return n
 }
 
 // closeMachine closes m, and fails the test on an error.

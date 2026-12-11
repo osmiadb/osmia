@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -163,6 +164,27 @@ func recordScenario(t *testing.T) *scenario {
 	closeWAL(t, l)
 	sc.ops = rec.Ops()
 	return sc
+}
+
+// recordingBackgroundTime is how long a recording runs the background work
+// of its Machines after each part of its entries and after each checkpoint,
+// on their virtual clock: long enough for each step that the writes left, at
+// the pace of the background work, and far shorter than the age at which the
+// stores rewrite their files.
+const recordingBackgroundTime = time.Second
+
+// runStores runs the background work of the stores on ex for
+// recordingBackgroundTime of v, and returns the number of the steps of the
+// KV Stores that ran.
+func runStores(t testing.TB, ex *background.Executor, v *clock.Virtual) int {
+	t.Helper()
+	n := 0
+	for name, steps := range backgroundtest.RunFor(t, ex, v, recordingBackgroundTime) {
+		if strings.HasPrefix(name, "kv store ") {
+			n += steps
+		}
+	}
+	return n
 }
 
 // crashes are the crashes of each boundary: a name, and the fates of the

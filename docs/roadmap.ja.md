@@ -1425,7 +1425,7 @@ KV Store・Columnar Store・Stream Store の 3 つの Store がそろった状�
 
 **作るもの**
 
-* WAL とベースチェックポイント（単一 `checkpoint_lsn` で揃った KV Store・Columnar Store・Stream Store の 3 系統）の送信、保持、共通安全復元上限 $T_{\text{safe}} = \min_s H_s$ と `ref_lsn` / `catalog_version` / `shard_map_epoch` 整合による `osmia restore`（64 シャード超の複数ノードバックアップからの単一ノード復元許容と `max(256 MiB, 同居シャード数 × 4 MiB)` MemPart 予算、および復元後冪等キー再生時の現在 DB ID での元のコミット位置 `watermark` 返却を含む。[バックアップと復元](design/operations.ja.md#バックアップと復元)）。
+* WAL とベースチェックポイント（単一 `checkpoint_lsn` で揃った KV Store・Columnar Store・Stream Store の 3 系統）の送信、保持、共通安全復元上限 $T_{\text{safe}} = \min_s H_s$ と `ref_lsn` / `catalog_version` / `shard_map_epoch` 整合による `osmia restore`（64 シャード超の複数ノードバックアップからの単一ノード復元許容、および復元後冪等キー再生時の現在 DB ID での元のコミット位置 `watermark` 返却を含む。[バックアップと復元](design/operations.ja.md#バックアップと復元)）。
 * 消したデータが、送り先から消えるまでの上限（[消したデータが残る時間](design/operations.ja.md#消したデータが残る時間)）。範囲の削除と、単一行の更新と削除の両方の上限を含む。
 * 単一ノードの、データの破損からの復旧の手順（[止まり続けるときの復旧](design/errors-and-logs.ja.md#止まり続けるときの復旧)）。
 * バックグラウンドの静止（`--quiesce`、`osmia restore --quiesce`、`Control` の `PAUSE BACKGROUND` / `RESUME BACKGROUND`、`system.server.background_paused`、`osmia_background_paused`、Schedule 再開起点時刻のカタログ永続化、および静止中の確定状態ベース `receipt` 有効性）と物理インスタンス複製 `osmia clone --from <アドレスまたはパス> --data-dir <新しいディレクトリ>`（新しい DB ID、単一ノード構成、`background_paused = TRUE`、およびカタログ内のトークン・トークン発行元キー範囲の空初期化での完成）（[バックグラウンドの静止と複製](design/operations.ja.md#バックグラウンドの静止と複製)、[`osmia clone`](design/cli.ja.md#osmia-clone)）。定義ファイルの更新：`defs/serverflags.txtpb`（`--quiesce`）、`defs/statements.txtpb`（`PAUSE BACKGROUND`、`RESUME BACKGROUND`）、`defs/cli.txtpb`（`clone`）、`defs/systemviews.txtpb`（`system.server.background_paused`）、`defs/metrics.txtpb`（`osmia_background_paused`）。

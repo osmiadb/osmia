@@ -230,8 +230,8 @@ metadata_fields {
 }
 metadata_fields {
   name: "appendIndex"
-  description: "The number of the structured `AppendBatch` that failed. It is the position in `appends` of `ExecuteTx`, counted from 0"
-  errors_with_field: "Errors in a structured `AppendBatch`. `TX_CONFLICT` of `ExecuteTx`, for the `AppendBatch` of the read that conflicted"
+  description: "The position in `appends` of `ExecuteTx` of the structured `AppendBatch` that failed, counted from 0. It is \"0\": no table takes the rows of an `AppendBatch`, so the request fails at the first one"
+  errors_with_field: "`INVALID_REQUEST` of `ExecuteTx` when `appends` is not empty"
 }
 metadata_fields {
   name: "rowIndex"

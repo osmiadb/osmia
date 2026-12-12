@@ -2,7 +2,7 @@ package syntax
 
 import "fmt"
 
-// insert parses INSERT, into a table or trail or into dead_letters(<target>).
+// insert parses INSERT, into a table or into dead_letters(<target>).
 // The statement names the columns that it writes: a statement without the list
 // would give its values to the columns by their order, and a column added to
 // the target would move them to other columns.

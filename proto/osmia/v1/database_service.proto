@@ -161,7 +161,8 @@ message ExecuteTxRequest {
   // Optional. A name that identifies the operation.
   string tag = 7;
 
-  // Structured appends to Append-Only tables. They commit atomically with the SQL updates.
+  // No table takes structured appends: a request with any element of appends
+  // fails with INVALID_REQUEST and appendIndex "0", and commits nothing.
   repeated AppendBatch appends = 8;
 }
 
@@ -211,9 +212,10 @@ message Row {
   repeated Value values = 1;
 }
 
-// Rows to append to an Append-Only table.
+// Rows of a structured append, which no table takes: a request that holds one
+// fails with INVALID_REQUEST.
 message AppendBatch {
-  string table = 1;            // Append-Only table name, with or without namespace.
+  string table = 1;            // Table name, with or without namespace.
   repeated string columns = 2; // Column names in the order of values in each row.
   repeated Row rows = 3;       // Rows to append. Each row has the same number of values as columns.
 }

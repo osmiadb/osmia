@@ -669,7 +669,7 @@ const (
 	NullsLast
 )
 
-// Insert is INSERT, into a table or trail or into dead_letters(<target>).
+// Insert is INSERT, into a table or into dead_letters(<target>).
 type Insert struct {
 	At int
 	// The statement has either Table or DeadLetters.

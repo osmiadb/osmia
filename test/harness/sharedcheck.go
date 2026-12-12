@@ -318,6 +318,12 @@ func stmtReadTypes(st syntax.Statement, add func(string)) bool {
 // structured request fields of operation i. It fails closed (all = true) on
 // any statement, expression, or qualified object form it cannot analyze.
 func (c *txChecker) extractOpScope(i int) *objectScope {
+	return c.extractStmtsScope(i, c.statements[i])
+}
+
+// extractStmtsScope is extractOpScope with the statements stmts in place of
+// the statements of operation i.
+func (c *txChecker) extractStmtsScope(i int, stmts []syntax.Statement) *objectScope {
 	s := &objectScope{
 		tables:  map[string]bool{},
 		streams: map[string]bool{},
@@ -346,7 +352,7 @@ func (c *txChecker) extractOpScope(i int) *objectScope {
 			s.types[name] = true
 		}
 	}
-	for _, st := range c.statements[i] {
+	for _, st := range stmts {
 		if !stmtReadTables(st, addTable) || !stmtReadTypes(st, addType) {
 			s.all = true
 			return s
@@ -397,9 +403,10 @@ func (c *txChecker) extractOpScope(i int) *objectScope {
 }
 
 // extractCommitScope collects the catalog objects read or written by non-Meta
-// commit operation i with changes ch before ch is applied to c.model.
-func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
-	s := c.extractOpScope(i)
+// commit operation i, with the statements stmts and the changes ch, before ch
+// is applied to c.model.
+func (c *txChecker) extractCommitScope(i int, stmts []syntax.Statement, ch *entryChanges) *objectScope {
+	s := c.extractStmtsScope(i, stmts)
 	if s.all {
 		return s
 	}

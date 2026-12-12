@@ -396,11 +396,11 @@ func (c *txChecker) apply(cm Commit) error {
 				}
 			case shardmap.GlobalID:
 				c.shard0LSNs = append(c.shard0LSNs, cm.LSN)
-				c.commitScope[cm.LSN] = c.extractCommitScope(i, ch)
+				c.commitScope[cm.LSN] = c.extractCommitScope(i, c.statements[i], ch)
 			default:
 				if sid != "" {
 					c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], c.lowerShard0Before(i))
-					c.commitScope[cm.LSN] = c.extractCommitScope(i, ch)
+					c.commitScope[cm.LSN] = c.extractCommitScope(i, c.statements[i], ch)
 				}
 			}
 		}
@@ -892,6 +892,9 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		}
 		if c.clean(before) && c.entryReadsMatch(before, i) {
 			c.boundSteps[lsn] = steps
+			if _, ok := c.commitScope[lsn]; ok {
+				c.commitScope[lsn] = c.extractCommitScope(i, stmts, ch)
+			}
 			return c.recordSharedSeen(lsn, i, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
 		}
 	}

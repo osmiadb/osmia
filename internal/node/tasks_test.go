@@ -8,15 +8,12 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // stopCalls records the calls of the stop function of a node.
@@ -224,31 +221,7 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 				c.AckWaitMicros, c.MaxDeliver = 1_000_000, 1
 				id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 				emitEvents(t, n, def.ID, *def, "", 1)
-				// A request of deliveries can end with more to do and no
-				// delivery, as the dispatcher finds, and the next one
-				// delivers.
-				deliver := func() {
-					for {
-						ans, err := n.consumerCommit(t.Context(), n.global, commitrequest.ConsumerDeliver{Stream: logentry.StreamID(def.ID), Consumer: id, Max: 1})
-						if err != nil || len(ans.Deliveries) > 1 || len(ans.Deliveries) == 0 && !ans.More {
-							t.Fatalf("the request of deliveries = %+v, %v, want one event", ans, err)
-						}
-						if len(ans.Deliveries) == 1 {
-							if err := waitShardAppliedLSN(t.Context(), n.global, ans.LSN); err != nil {
-								t.Fatal(err)
-							}
-							return
-						}
-					}
-				}
-				dead := func() bool {
-					meta := readState(t, n.global, func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
-						m, _, err := consumerMeta(v, id)
-						return m, err
-					})
-					return meta.ShardDLQCount == 1
-				}
-				return deliver, dead
+				return func() { deliverOne(t, n, def.ID, id) }, func() bool { return deadLetters(t, n, id) == 1 }
 			},
 		},
 		{
@@ -266,29 +239,12 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := clock.NewVirtual(fixedClock{start})
-				ex := background.New(background.Options{Clock: clk, Stepped: true})
-				t.Cleanup(func() {
-					if err := ex.Close(); err != nil {
-						t.Error(err)
-					}
-				})
-				n := leadNode(t, Options{FS: vfs.NewMem(), Dir: "data", Clock: clk, Executor: ex})
-				if n.dataShards[0] != n.global {
-					t.Fatalf("the first shard of a pass is %q, want %q", n.dataShards[0].id, n.global.id)
-				}
+				n, ex := steppedNode(t, clk)
 				after, done := c.work(t, n)
 				ex.RunUntilQuiet()
 				p := c.pass(n)
 				p.wake()
-				for {
-					ran, ok := ex.Step()
-					if !ok {
-						t.Fatalf("the executor ran no step of the %s", p.name)
-					}
-					if ran == p.name {
-						break
-					}
-				}
+				stepTo(t, ex, p)
 				after()
 				if done() {
 					t.Fatalf("the work is done before the clock passed it")

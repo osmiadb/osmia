@@ -265,17 +265,17 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 	}
 	now := sh.adj.LeaderTime().UnixMicro()
 	defs, err := n.streamDefs.of(v)
-	ran := false
+	ran, next := false, int64(noTransition)
 	if err == nil {
 		ran, err = n.streamTransition(ctx, sh, v, defs, now)
 	}
 	if err == nil && !ran {
-		ran, err = n.consumerTransition(ctx, sh, v, now)
+		ran, next, err = n.consumerTransition(ctx, sh, v, now)
 	}
-	if err = errors.Join(err, v.Close()); err != nil || ran {
-		return ran, err
+	if err == nil && !ran {
+		err = setNextTransition(sh, v, defs, now, next)
 	}
-	return false, n.setNextTransition(ctx, sh, defs, now)
+	return ran, errors.Join(err, v.Close())
 }
 
 // streamTransition runs the first transition of the streams of defs on sh
@@ -482,25 +482,18 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 }
 
 // setNextTransition sets the time of the next transition of the streams of
-// defs on sh, from the state after the pass: the time at which the next
-// scheduled event becomes visible, or the next event expires, and the time
-// of the next change of the Consumers. A transition that is due at the
-// leader time now is one that the pass ran, and that did not change the
-// state, such as a request that lost to another: it runs again
+// defs on sh, after the pass ran every transition of sh that was due, from
+// the state v that the step read: the time at which the next scheduled
+// event becomes visible, or the next event expires, and next, the time of
+// the next change of the Consumers from the same step. A transition that is
+// due at the leader time now is one that the pass ran, and that did not
+// change the state, such as a request that lost to another: it runs again
 // transitionInterval after now.
-func (n *Node) setNextTransition(ctx context.Context, sh *shardUnit, defs []streamDef, now int64) error {
-	v, err := sh.machine.Views().View()
-	if err != nil {
-		return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
-	}
-	next, err := n.consumerNext(ctx, sh, v, now)
+func setNextTransition(sh *shardUnit, v *statemachine.View, defs []streamDef, now, next int64) error {
 	for _, d := range defs {
+		st, err := readStreamTimes(v, uint64(d.def.ID))
 		if err != nil {
-			break
-		}
-		var st streamTimes
-		if st, err = readStreamTimes(v, uint64(d.def.ID)); err != nil {
-			break
+			return err
 		}
 		if st.hasNext {
 			next = min(next, st.next)
@@ -508,9 +501,6 @@ func (n *Node) setNextTransition(ctx context.Context, sh *shardUnit, defs []stre
 		if at, ok := st.nextExpiry(d.def); ok {
 			next = min(next, at)
 		}
-	}
-	if err = errors.Join(err, v.Close()); err != nil {
-		return err
 	}
 	if next <= now {
 		next = now + transitionInterval.Microseconds()

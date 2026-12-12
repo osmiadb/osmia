@@ -971,44 +971,62 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 // from before it was on the shard, the backfills of the SEEKs that give
 // their events in later entries, or the expiry of the deliveries whose
 // ack_wait passed and the limits of the DLQs. A Consumer whose redelivery
-// became due can deliver again. It reports false when there is none.
-func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (bool, error) {
+// became due can deliver again. It reports false when there is none, and
+// then next is the earliest time of a change of the Consumers that is not
+// due, or noTransition: the next deadline of a delivery or a redelivery,
+// and the time at which the oldest event of a DLQ passes its
+// dead_letter_max_age.
+//
+// The step reads ConsumerState once for each Consumer, and takes both its
+// decision and the next deadline from that read. The Adjudicator moves a
+// deadline out of the next ones at the first read after it passed, so a
+// second read after a deadline passed would find it due, but not next, and
+// the shard would wait for no time. From the one read, a deadline that
+// passes later in the pass stays the next one, and the pass is due at it.
+func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (ran bool, next int64, err error) {
 	p := &n.transitions
 	set, err := sh.consumers.at(v)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
+	next = noTransition
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		c := set.consumers[id]
 		workQueue, _, _ := set.Stream(c.Stream)
 		meta, found, err := consumerMeta(v, id)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		_, _, seeking, err := firstKey(v, keyspace.ConsumerSeekSpan(id))
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if w := (passWork{backfillWork, id}); !p.finished(w) && (seeking || ((workQueue || c.Start != adjudicator.ConsumerStartLatest) && (!found || !meta.BackfillDone))) {
-			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w)
+			return true, 0, n.consumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w)
 		}
 		if !found {
 			continue
 		}
 		st, err := sh.adj.ConsumerState(ctx, id)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
-		_, dlqDue, err := dlqDue(v, c, meta, now)
+		dlqAt, dlqDue, err := dlqDue(v, c, meta, now)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		coldInflight := !st.Loaded && meta.ShardInflightCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
 		if w := (passWork{consumerExpireWork, id}); !p.finished(w) && (st.Due || dlqDue || coldInflight) {
-			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w)
+			return true, 0, n.consumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w)
+		}
+		if st.HasNextDue {
+			next = min(next, st.NextDue)
+		}
+		if dlqAt > now {
+			next = min(next, dlqAt)
 		}
 	}
-	return false, nil
+	return false, next, nil
 }
 
 // consumerOp commits one request of the operation op of a Consumer on sh, a
@@ -1025,41 +1043,6 @@ func (n *Node) consumerOp(ctx context.Context, sh *shardUnit, op commitrequest.S
 		n.consumers.ready(sh, []uint64{w.id})
 	}
 	return nil
-}
-
-// consumerNext returns the earliest time of a change of the Consumers of sh
-// that is not due at the leader time now, as the state v shows it, or
-// noTransition.
-func (n *Node) consumerNext(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (int64, error) {
-	set, err := sh.consumers.at(v)
-	if err != nil {
-		return 0, err
-	}
-	next := int64(noTransition)
-	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
-		meta, found, err := consumerMeta(v, id)
-		if err != nil {
-			return 0, err
-		}
-		if !found {
-			continue
-		}
-		st, err := sh.adj.ConsumerState(ctx, id)
-		if err != nil {
-			return 0, err
-		}
-		dlqAt, _, err := dlqDue(v, set.consumers[id], meta, now)
-		if err != nil {
-			return 0, err
-		}
-		if st.HasNextDue {
-			next = min(next, st.NextDue)
-		}
-		if dlqAt > now {
-			next = min(next, dlqAt)
-		}
-	}
-	return next, nil
 }
 
 // consumerMeta reads the state of the Consumer id on the shard of v.

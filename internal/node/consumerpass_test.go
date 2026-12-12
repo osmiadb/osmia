@@ -340,30 +340,50 @@ func deliveryConsumer(t *testing.T, n *Node, ackWaitMicros int64, maxDeliver uin
 }
 
 // deliverOne commits a delivery of one event of the Consumer id of the
-// stream on shard_0, and waits for its apply. A request of deliveries can
-// end with more to do and no delivery, as the dispatcher finds, and the
-// next one delivers.
+// stream on shard_0, and waits for its apply.
 func deliverOne(t *testing.T, n *Node, stream catalog.ObjectID, id uint64) {
 	t.Helper()
-	for {
-		ans, err := n.consumerCommit(t.Context(), n.global, commitrequest.ConsumerDeliver{Stream: logentry.StreamID(stream), Consumer: id, Max: 1})
+	deliverOn(t, n, n.global, stream, id, 1)
+}
+
+// deliverOn commits deliveries of count events of the Consumer id of the
+// stream on sh, one in each request, waits for their apply, and returns
+// them. A request of deliveries can end with more to do and no delivery,
+// as the dispatcher finds, and the next one delivers.
+func deliverOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id uint64, count int) []commitrequest.Delivery {
+	t.Helper()
+	var out []commitrequest.Delivery
+	for len(out) < count {
+		ans, err := n.consumerCommit(t.Context(), sh, commitrequest.ConsumerDeliver{Stream: logentry.StreamID(stream), Consumer: id, Max: 1})
 		if err != nil || len(ans.Deliveries) > 1 || len(ans.Deliveries) == 0 && !ans.More {
 			t.Fatalf("the request of deliveries = %+v, %v, want one event", ans, err)
 		}
 		if len(ans.Deliveries) == 1 {
-			if err := waitShardAppliedLSN(t.Context(), n.global, ans.LSN); err != nil {
+			if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
 				t.Fatal(err)
 			}
-			return
+			out = append(out, ans.Deliveries[0])
 		}
 	}
+	return out
 }
 
 // deadLetters returns the number of the events in the DLQ of the Consumer
 // id on shard_0.
 func deadLetters(t *testing.T, n *Node, id uint64) uint64 {
 	t.Helper()
-	meta := readState(t, n.global, func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
+	return deadLettersOn(t, n.global, id)
+}
+
+// deadLettersOn returns the number of the events in the DLQ of the
+// Consumer id on sh, after sh applied every committed entry: a step of the
+// pass returns once its request committed, before the apply.
+func deadLettersOn(t *testing.T, sh *shardUnit, id uint64) uint64 {
+	t.Helper()
+	if err := waitShardApplied(t.Context(), sh); err != nil {
+		t.Fatal(err)
+	}
+	meta := readState(t, sh, func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
 		m, _, err := consumerMeta(v, id)
 		return m, err
 	})

@@ -782,10 +782,21 @@ type streamRun struct {
 	// deliveries are the deliveries of a ConsumerDeliver, more is true when
 	// the operation of the run left work for a next run, and scanned counts
 	// the keys of the events that the run read for a decision of the
-	// Consumers.
+	// Consumers. next is the earliest deadline that the operation of the run
+	// left, when hasNext is true.
 	deliveries []commitrequest.Delivery
 	more       bool
 	scanned    int
+	next       int64
+	hasNext    bool
+}
+
+// leave records that the operation of the run left a deadline at, in
+// microseconds since the Unix epoch.
+func (r *streamRun) leave(at int64) {
+	if !r.hasNext || at < r.next {
+		r.next, r.hasNext = at, true
+	}
 }
 
 // diffValue is the write of a key: its value, or its deletion. A fresh key

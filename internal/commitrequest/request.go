@@ -722,4 +722,11 @@ type Answer struct {
 	// ConsumerExpire, or ConsumerBackfill of the request left work that a
 	// next request of the same operation does now.
 	More bool
+	// HasNextDue and NextDue are, for Committed, the earliest deadline that
+	// the ConsumerExpire of the request left for its Consumer, after the
+	// leader time of the request, in microseconds since the Unix epoch: the
+	// time at which the oldest event left in its DLQ passes its
+	// dead_letter_max_age.
+	HasNextDue bool
+	NextDue    int64
 }

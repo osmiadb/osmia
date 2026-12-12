@@ -926,18 +926,46 @@ func (c *txChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 	}
 }
 
+// maxSharedProbes is the most runs of the statements of one commit that
+// earliestSharedFit makes. The states that it runs on are those of the
+// changes of the SHARED tables that the commit reads while the commit runs.
+const maxSharedProbes = 8
+
 // earliestSharedFit returns the earliest Shard 0 state, from seen back to
-// the lower bound that sharedCommitCandidates gives the commit at lsn on the
-// Data Shard sid, on which fits reports that the commit gives the same
-// results as on seen, with each Shard 0 state between them as well. The
-// reads of the commit fix only the rows that they read, so a change of
-// another row of a SHARED table after that state does not order the commit
-// after the change.
-func (c *txChecker) earliestSharedFit(sid string, lsn, seen logentry.LSN, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
+// the lower bound of the commit at lsn of operation i on the Data Shard sid,
+// on which fits reports that the commit gives the same results as on seen,
+// with each Shard 0 state between them as well. The reads of the commit fix
+// only the rows that they read, so a change of another row of a SHARED table
+// does not order the commit after the change. The states differ only where a
+// version of one of the SHARED tables names starts, so earliestSharedFit
+// runs fits once on each such state, at most maxSharedProbes times, and on
+// no state for names nil. The lower bound is the one of sharedFloor, and the
+// last Shard 0 commit that ended before the send that made the commit
+// started (committerStart).
+func (c *txChecker) earliestSharedFit(sid string, lsn logentry.LSN, i int, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
+	floor := max(c.sharedFloor(sid, lsn), c.lowerShard0By(c.committerStart(i)))
+	var starts []logentry.LSN
+	for _, name := range names {
+		for _, v := range c.model.versions[name] {
+			if v.lsn > floor && v.lsn <= seen {
+				starts = append(starts, v.lsn)
+			}
+		}
+	}
+	slices.Sort(starts)
+	starts = slices.Compact(starts)
+	slices.Reverse(starts)
 	low := seen
-	for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
-		if s0 >= seen {
-			continue
+	for k := range min(len(starts), maxSharedProbes) {
+		s0 := floor
+		if k+1 < len(starts) {
+			s0 = starts[k+1]
+		}
+		if s0 == 0 || slices.ContainsFunc(names, func(name string) bool {
+			v := c.model.version(name, s0)
+			return v.table == nil || !v.table.Shared
+		}) {
+			break
 		}
 		ok, err := fits(s0)
 		if err != nil || !ok {
@@ -946,6 +974,19 @@ func (c *txChecker) earliestSharedFit(sid string, lsn, seen logentry.LSN, fits f
 		low = s0
 	}
 	return low, nil
+}
+
+// committerStart returns the index in the history of the start of the send
+// that made the commit of operation i: the send of its key that ran and
+// committed, when the history shows which one (executor), and otherwise the
+// earliest send of its marker (started), any of which can have made it.
+func (c *txChecker) committerStart(i int) int {
+	if g := c.group[i]; g >= 0 {
+		if e := c.executor(g); e >= 0 {
+			return c.ops[e].Invoked
+		}
+	}
+	return c.started(i)
 }
 
 // checkMark is how far the checks went: the numbers of the violations and

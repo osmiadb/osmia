@@ -69,10 +69,6 @@ func (b shapes) Rows(_ Rows, def *catalog.Table, changes []RowChange, _ func([]b
 	return nil
 }
 
-func (shapes) Append(_, _ *catalog.Table, _ string, value []byte) ([]byte, error) {
-	return value, nil
-}
-
 func (b shapes) Counter(def *catalog.Table, _ []byte) (bool, error) { return def.ID != b.drop, nil }
 
 // Truncation fails with ErrNewRule when def has more links that point to

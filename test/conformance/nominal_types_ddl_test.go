@@ -13,7 +13,7 @@ import (
 // all 11 ordered scalar base types, system.types and system.columns output,
 // built-in name and namespace collision rules, DEPENDENTS_EXIST on direct and
 // composite column references, DROP SCHEMA CASCADE cross-schema protection,
-// TENANT KEY / AUTO_INCREMENT / Append-Only nominal column capabilities, and
+// TENANT KEY / AUTO_INCREMENT / INDEX nominal column capabilities, and
 // persistence across restart.
 func TestNominalTypesCreateDropAndViews(t *testing.T) {
 	parallel(t)
@@ -107,10 +107,10 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 			}, sqlStep("CREATE CONSUMER t_i64 ON existing_stream"))
 
 			// Tables using nominal types directly and inside Nullable, Array, Struct, Map,
-			// plus TENANT KEY, AUTO_INCREMENT, and Append-Only TIME INDEX / INDEX / TTL.
+			// plus TENANT KEY, AUTO_INCREMENT, and INDEX.
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE nom_users (tid t_str, id t_i64 AUTO_INCREMENT, opt Nullable(t_u64), arr Array(t_uuid), st Struct(d t_dec), mp Map(t_date, t_bytes), TENANT KEY (tid), PRIMARY KEY (id))",
-				"CREATE APPEND ONLY TABLE nom_events (at t_ts, k t_i64, TIME INDEX (at), INDEX (k)) TTL at + INTERVAL '1 day'",
+				"CREATE TABLE nom_events (at t_ts, k t_i64, PRIMARY KEY (k), INDEX (at))",
 			)...)
 
 			cl.checkBoth(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'nom_users' ORDER BY ordinal_position", nil,
@@ -186,7 +186,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 
 // TestNominalAlterColumnSameDDLTransaction verifies zero-rewrite
 // ALTER COLUMN ... SET DATA TYPE between nominal type M and base type B on
-// standard and Append-Only tables, same-DDL-tx parent+child LINK agreement
+// standard tables, same-DDL-tx parent+child LINK agreement
 // (and DEPENDENTS_EXIST if left mismatched), and rejection of Nullable changes.
 func TestNominalAlterColumnSameDDLTransaction(t *testing.T) {
 	parallel(t)
@@ -203,7 +203,7 @@ func TestNominalAlterColumnSameDDLTransaction(t *testing.T) {
 				"CREATE TYPE event_at AS TIMESTAMP",
 				"CREATE TABLE parents (id INT64, label STRING, PRIMARY KEY (id))",
 				"CREATE TABLE children (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents)",
-				"CREATE APPEND ONLY TABLE facts (at TIMESTAMP, v INT64, TIME INDEX (at))",
+				"CREATE TABLE facts (at TIMESTAMP, v INT64, PRIMARY KEY (v))",
 			)...)
 			cl.batch(t, linkSteps(
 				"INSERT INTO parents (id, label) VALUES (1, 'one'), (2, 'two')",
@@ -224,7 +224,7 @@ func TestNominalAlterColumnSameDDLTransaction(t *testing.T) {
 				sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE Nullable(org_id)"))
 
 			// Updating both parent PK and child LINK column in the same DDL ExecuteTx succeeds,
-			// as does switching an Append-Only TIME INDEX column between TIMESTAMP and nominal TIMESTAMP.
+			// as does switching a TIMESTAMP column between TIMESTAMP and nominal TIMESTAMP.
 			cl.execDDL(t,
 				sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE org_id"),
 				sqlStep("ALTER TABLE children ALTER COLUMN parent_id SET DATA TYPE org_id"),

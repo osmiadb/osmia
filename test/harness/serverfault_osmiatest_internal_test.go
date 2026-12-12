@@ -324,19 +324,6 @@ func TestCommitWithoutFsyncServerCrashPointsLoseUnsyncedReportTheLostCommits(t *
 	}
 }
 
-// TestColumnarFlipOfAServerAfterALoadThatTruncatesTheAppendOnlyTables
-// changes a bit of a part of the Columnar Store with a seed whose load
-// truncates both Append-Only tables, so that they hold no row after the
-// workers. The life with the load still leaves a part, the run changes one
-// of its bits, and the checks pass.
-func TestColumnarFlipOfAServerAfterALoadThatTruncatesTheAppendOnlyTables(t *testing.T) {
-	const seed = 12707613691737912609
-	res := runServerFaultLives(t, serverRun{seed: seed, lives: planServerColumnarFlip(seed)})
-	if res.Scenes[SceneColumnarByteChanged] != 1 {
-		t.Errorf("the run changed %d bits of parts of the columnar store, want 1", res.Scenes[SceneColumnarByteChanged])
-	}
-}
-
 // TestTheStopOfALifeWithAChangedFileIsTerminatedOnlyWhenSIGTERMBeganIt runs
 // a life with a changed file whose server reads every table, and then stops
 // by itself with data_corrupted at a point that a hook of the server process

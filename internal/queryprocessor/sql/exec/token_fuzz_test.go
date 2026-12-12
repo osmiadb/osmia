@@ -108,20 +108,6 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		}
 	}
 
-	// Append-Only table with TIME INDEX.
-	aoTbl := catalog.NewTable(8)
-	aoTbl.AppendOnly = true
-	for _, c := range []catalog.Column{
-		{Name: "at", Type: types.Of(types.Timestamp)},
-		{Name: "n", Type: types.Of(types.Int64)},
-	} {
-		if _, err := aoTbl.AddColumn(c.Name, c.Type); err != nil {
-			tb.Fatal(err)
-		}
-	}
-	aoTbl.TimeIndexColumn = 1
-	aoTx := newPageTestTxn(oneTable{t: aoTbl})
-
 	compile := func(tbl *catalog.Table, tx *pageTestTxn, sql string) fuzzPagePlan {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
@@ -146,7 +132,6 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		compile(stdTbl, stdTx, "SELECT id, tag, note FROM t ORDER BY id"),
 		compile(stdTbl, stdTx, "SELECT id, tag, note FROM t ORDER BY tag, id"),
 		compile(stdTbl, stdTx, "SELECT id, tag, note FROM t ORDER BY note DESC, id"),
-		compile(aoTbl, aoTx, "SELECT at, n FROM t ORDER BY at"),
 	}
 }
 
@@ -244,7 +229,7 @@ func FuzzDecodePageToken(f *testing.F) {
 		baseFP[i] = byte(i + 1)
 	}
 
-	// Seed valid tokens across all ordered types, composite keys, flags, skip tokens, and time-index tokens.
+	// Seed valid tokens across all ordered types, composite keys, flags, and skip tokens.
 	addSeed := func(tok string, idx uint8, mismatch bool) {
 		var fl byte
 		var pl []byte
@@ -278,12 +263,11 @@ func FuzzDecodePageToken(f *testing.F) {
 	addSeed(encodePageToken(true, true, baseFP, []types.Value{types.TimestampValue(ts), types.Uint64Value(0)}), 13, false)
 	addSeed(encodePageToken(false, false, baseFP, nil), 14, false)
 
-	// Seed valid tokens for each compiled paged plan (table PK, bitmap index, heap, time-index).
+	// Seed valid tokens for each compiled paged plan (table PK, bitmap index, heap).
 	addSeed(encodePageToken(false, false, plans[0].fp, []types.Value{types.Int64Value(2)}), uint8(len(orders)+0), false)
 	addSeed(encodePageToken(false, false, plans[1].fp, []types.Value{types.StringValue("t0"), types.Int64Value(1)}), uint8(len(orders)+1), false)
 	addSeed(encodeSkipPageToken(false, plans[1].fp, types.StringValue("t0")), uint8(len(orders)+1), false)
 	addSeed(encodePageToken(false, false, plans[2].fp, []types.Value{types.Null(), types.Int64Value(2)}), uint8(len(orders)+2), false)
-	addSeed(encodePageToken(false, false, plans[3].fp, []types.Value{types.TimestampValue(ts), types.Uint64Value(1)}), uint8(len(orders)+3), false)
 
 	// Seed malformed / adversarial tokens.
 	validRaw, err := base64.RawURLEncoding.DecodeString(encodePageToken(false, false, baseFP, allVals))

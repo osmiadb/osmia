@@ -25,12 +25,7 @@ type CreateStream struct {
 	Links       []*LinkDef
 	Shares      []int
 	TenantKeys  []*Ident
-	TimeIndexes []*Ident
-	TimeKeys    []*Ident
-	DedupKeys   [][]*Ident
-	SubjectKeys []*Ident
-	TTL         Expr
-	TTLAt       int
+	InTupleTTLs []Expr
 	// WithSettings is true when settings were written after WITH (...).
 	WithSettings bool
 	// Settings is nil when the statement writes no settings.
@@ -38,12 +33,11 @@ type CreateStream struct {
 }
 
 // HasSchemaOrWith reports whether the statement uses the typed Stream syntax:
-// column/constraint/table elements, a trailing TTL clause, or WITH (...).
+// column/constraint/table elements or WITH (...).
 func (n *CreateStream) HasSchemaOrWith() bool {
 	return n.WithSettings || len(n.Columns) > 0 || len(n.Constraints) > 0 ||
 		len(n.Indexes) > 0 || len(n.Links) > 0 || len(n.Shares) > 0 ||
-		len(n.TenantKeys) > 0 || len(n.TimeIndexes) > 0 || len(n.TimeKeys) > 0 ||
-		len(n.DedupKeys) > 0 || len(n.SubjectKeys) > 0 || n.TTL != nil
+		len(n.TenantKeys) > 0 || len(n.InTupleTTLs) > 0
 }
 
 // AlterStream is ALTER STREAM ... SET (...) or ALTER STREAM ... <action>.
@@ -185,13 +179,11 @@ func (p *parser) createStream() *CreateStream {
 		c.IfNotExists = true
 	}
 	c.Name = p.objectName("the name of a stream")
-	hasElems := false
 	if p.peek().kind == tLParen {
 		if !p.startsStreamElements() {
 			c.Settings = p.settings()
 			return c
 		}
-		hasElems = true
 		elems := &CreateTable{}
 		p.tableElements(elems)
 		c.Columns = elems.Columns
@@ -200,13 +192,7 @@ func (p *parser) createStream() *CreateStream {
 		c.Links = elems.Links
 		c.Shares = elems.Shares
 		c.TenantKeys = elems.TenantKeys
-		c.TimeIndexes = elems.TimeIndexes
-		c.TimeKeys = elems.TimeKeys
-		c.DedupKeys = elems.DedupKeys
-		c.SubjectKeys = elems.SubjectKeys
-		if len(elems.InTupleTTLs) > 0 {
-			c.TTL = elems.InTupleTTLs[0]
-		}
+		c.InTupleTTLs = elems.InTupleTTLs
 		if isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen {
 			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
 		}
@@ -214,11 +200,6 @@ func (p *parser) createStream() *CreateStream {
 	if p.acceptKeyword("WITH") {
 		c.WithSettings = true
 		c.Settings = p.settings()
-	}
-	if (hasElems || c.WithSettings) && isWord(p.peek(), "TTL") {
-		c.TTLAt = p.peek().pos
-		p.acceptKeyword("TTL")
-		c.TTL = p.expr()
 	}
 	return c
 }
@@ -234,10 +215,7 @@ func (p *parser) startsStreamElements() bool {
 	if (isWord(t1, "INDEX") && t2.kind == tLParen) || (isWord(t1, "TTL") && t2.kind == tLParen) || (isWord(t1, "SHARED") && (t2.kind == tComma || t2.kind == tRParen)) {
 		return true
 	}
-	if (isWord(t1, "TENANT") && isWord(t2, "KEY")) ||
-		(isWord(t1, "TIME") && (isWord(t2, "KEY") || isWord(t2, "INDEX"))) ||
-		(isWord(t1, "DEDUP") && isWord(t2, "KEY")) ||
-		(isWord(t1, "SUBJECT") && isWord(t2, "KEY")) {
+	if isWord(t1, "TENANT") && isWord(t2, "KEY") {
 		return true
 	}
 	if isWord(t1, "LINK") && (isName(t2) || t2.kind == tKeyword) {

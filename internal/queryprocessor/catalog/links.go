@@ -96,9 +96,6 @@ func (t *Table) LinkMatchesPKPrefix(l Link) bool {
 // bitmap index on t because it participates in at least one non-PK-prefix
 // table-level LINK and is not the sole column of a 1-column primary key.
 func (t *Table) IsLinkAutoIndex(col ColumnID) bool {
-	if t.AppendOnly {
-		return false
-	}
 	if len(t.PrimaryKey.Columns) == 1 && t.PrimaryKey.Columns[0] == col {
 		return false
 	}

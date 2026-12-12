@@ -13,15 +13,12 @@ import (
 	"time"
 	"uuid"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
-	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -88,11 +85,11 @@ var errProbeStopScan = errors.New("probe stop scan")
 
 // probeStats tracks which post-crash continuation probes ran across a run.
 type probeStats struct {
-	runs               int
-	metaAheadRuns      int
-	scheduledPromoted  int
-	consumerRedeliver  int
-	threeStoreRechkpts int
+	runs                int
+	metaAheadRuns       int
+	scheduledPromoted   int
+	consumerRedeliver   int
+	atomicWriteRechkpts int
 }
 
 // runNodeResumptionProbes clones baseDisk via CoW, opens a full in-process Node
@@ -183,12 +180,12 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 		stats.consumerRedeliver = 1
 	}
 
-	// Probe 5: Fresh 3-store atomic transaction + clean re-checkpoint on Close
+	// Probe 5: Fresh atomic transaction of a row and an event + clean re-checkpoint on Close
 	// + reopen verification that StateLSN <= CommittedLSN on every shard.
-	p5Vs, didThreeStore := probeThreeStoreAndRecheckpoint(ctx, n, lead, probeDisk, sc, metaVer, metaNames, &closed, &stopMu, &stopErr)
+	p5Vs, didAtomicWrite := probeAtomicWriteAndRecheckpoint(ctx, n, lead, probeDisk, sc, metaVer, metaNames, &closed, &stopMu, &stopErr)
 	vs = append(vs, p5Vs...)
-	if didThreeStore {
-		stats.threeStoreRechkpts = 1
+	if didAtomicWrite {
+		stats.atomicWriteRechkpts = 1
 	}
 
 	return vs, stats
@@ -282,15 +279,7 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid string, d catalog.Descri
 	var vs []Violation
 	switch obj := d.(type) {
 	case *catalog.Table:
-		spans := access.TableSpans(obj.ID)
-		if obj.AppendOnly {
-			spans = append(spans,
-				keyspace.ColumnarPartGroupSpan(uint64(obj.ID)),
-				keyspace.ColumnarTombstoneGroupSpan(uint64(obj.ID)),
-				keyspace.ColumnarSeqGroupSpan(uint64(obj.ID)),
-			)
-		}
-		for _, sp := range spans {
+		for _, sp := range access.TableSpans(obj.ID) {
 			has, err := viewHasKeyInSpan(v, sp)
 			if err != nil {
 				vs = append(vs, shardViolation("SH-3", "scan dropped table %d span on shard %q: %v", obj.ID, sid, err))
@@ -429,7 +418,7 @@ func probeMultiShardRecovery(
 
 // probeMonotonicityAndCounters verifies Probe 3: under a -5s rewound OS clock,
 // NOW() >= maxLeaderTime, uuidv7() > maxUUIDv7 & monotonic, and fresh
-// AUTO_INCREMENT, row_id, Columnar _seq, and Stream seq allocations exceed all
+// AUTO_INCREMENT, row_id, and Stream seq allocations exceed all
 // pre-crash values without collision.
 func probeMonotonicityAndCounters(
 	ctx context.Context,
@@ -547,28 +536,7 @@ func probeMonotonicityAndCounters(
 		}
 	}
 
-	// 4. Columnar _seq counter non-reuse on aoTable (shared, shard_0).
-	if aoID, ok := metaNames[aoTable]; ok {
-		preMaxSeq := preCrashColumnarSeq(liveLayers[shardmap.GlobalID], uint64(aoID), keyspace.NoTenant())
-		if _, aerr := lead.ExecuteTx(ctx, tenant.ID{}, []queryprocessor.Step{
-			{SQL: "INSERT INTO " + aoTable + " (at, k, x, w, note) VALUES (TIMESTAMP '2100-01-05 12:00:00Z', 1, 1.5, 'probe3', NULL)"},
-		}, nil, nil); aerr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("post-restart columnar insert into %s failed: %v", aoTable, aerr)})
-		} else {
-			postMaxSeq, serr := readViewColumnarSeq(n.ShardMachine(shardmap.GlobalID), uint64(aoID), keyspace.NoTenant())
-			if serr != nil {
-				vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("read post-restart columnar _seq counter of %s: %v", aoTable, serr)})
-			} else if postMaxSeq <= preMaxSeq {
-				vs = append(vs, Violation{
-					Check:     CheckNameHistory,
-					Invariant: "TX-7",
-					Message:   fmt.Sprintf("post-restart columnar _seq on %s did not advance: got %d <= pre-crash %d", aoTable, postMaxSeq, preMaxSeq),
-				})
-			}
-		}
-	}
-
-	// 5. Stream seq counter non-reuse on ev_keep (shared, shard_0).
+	// 4. Stream seq counter non-reuse on ev_keep (shared, shard_0).
 	if evID, ok := metaNames["ev_keep"]; ok {
 		preMaxSeq := preCrashStreamSeq(liveLayers[shardmap.GlobalID], uint64(evID))
 		evRes, eerr := lead.ExecuteTx(ctx, tenant.ID{}, []queryprocessor.Step{
@@ -675,45 +643,6 @@ func readViewRowIDCounter(m *statemachine.Machine, tableID uint64, kt keyspace.T
 		return 0, err
 	}
 	return access.DecodeRowIDCounter(raw)
-}
-
-func preCrashColumnarSeq(m Model, tableID uint64, kt keyspace.Tenant) uint64 {
-	var best uint64
-	if k, err := keyspace.ColumnarSeqKey(tableID, kt); err == nil {
-		if raw, ok := m.Tables[string(k)]; ok {
-			var msg internalv1.ColumnarSeqCounter
-			if proto.Unmarshal([]byte(raw), &msg) == nil && msg.GetHighestSeq() > best {
-				best = msg.GetHighestSeq()
-			}
-		}
-	}
-	for _, row := range m.Columnar[tableID] {
-		if !kt.HasTenant() && row.Tenant == "" && row.Seq > best {
-			best = row.Seq
-		}
-	}
-	return best
-}
-
-func readViewColumnarSeq(m *statemachine.Machine, tableID uint64, kt keyspace.Tenant) (uint64, error) {
-	v, err := m.Views().View()
-	if err != nil {
-		return 0, err
-	}
-	k, err := keyspace.ColumnarSeqKey(tableID, kt)
-	if err != nil {
-		return 0, errors.Join(err, v.Close())
-	}
-	raw, found, err := v.Get(k)
-	err = errors.Join(err, v.Close())
-	if err != nil || !found {
-		return 0, err
-	}
-	var msg internalv1.ColumnarSeqCounter
-	if err := proto.Unmarshal(raw, &msg); err != nil {
-		return 0, err
-	}
-	return msg.GetHighestSeq(), nil
 }
 
 func preCrashStreamSeq(m Model, streamID uint64) uint64 {
@@ -911,10 +840,10 @@ func countActiveConsumerInflight(v *statemachine.View, consumerID uint64) (int, 
 	return count, err
 }
 
-// probeThreeStoreAndRecheckpoint verifies Probe 5: a fresh atomic 3-store Tx
-// (KV + Columnar + Stream), clean re-checkpoint via Node.Close(ctx, true), and
+// probeAtomicWriteAndRecheckpoint verifies Probe 5: a fresh atomic Tx of a
+// row and an event (KV + Stream), clean re-checkpoint via Node.Close(ctx, true), and
 // post-checkpoint reopen invariant StateLSN <= CommittedLSN on all 10 shards.
-func probeThreeStoreAndRecheckpoint(
+func probeAtomicWriteAndRecheckpoint(
 	ctx context.Context,
 	n *node.Node,
 	lead *queryprocessor.Processor,
@@ -927,39 +856,37 @@ func probeThreeStoreAndRecheckpoint(
 	stopErr *error,
 ) ([]Violation, bool) {
 	var vs []Violation
-	didThreeStore := false
+	didAtomicWrite := false
 	_, hasT0 := metaNames["t0"]
-	_, hasAO := metaNames[aoTable]
 	_, hasKeep := metaNames["ev_keep"]
-	if hasT0 && hasAO && hasKeep {
+	if hasT0 && hasKeep {
 		if _, err := lead.ExecuteTx(ctx, tenant.ID{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900005, 'probe5', false, 5)"},
-			{SQL: "INSERT INTO " + aoTable + " (at, k, x, w, note) VALUES (TIMESTAMP '2100-01-05 13:00:00Z', 5, 2.5, 'probe5', NULL)"},
 			{SQL: "EMIT INTO ev_keep TYPE 'probe.tx5' PAYLOAD ?", Params: []types.Value{types.BytesValue("probe5")}},
 		}, nil, nil); err != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-1", Message: fmt.Sprintf("post-restart 3-store atomic ExecuteTx failed: %v", err)})
+			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-1", Message: fmt.Sprintf("post-restart atomic ExecuteTx of a row and an event failed: %v", err)})
 		} else {
-			didThreeStore = true
+			didAtomicWrite = true
 		}
 	}
 
 	*closed = true
 	if err := n.Close(ctx, true); err != nil {
 		vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("node.Close(checkpoint=true) failed after probes: %v", err)})...)
-		return vs, didThreeStore
+		return vs, didAtomicWrite
 	}
 	stopMu.Lock()
 	se := *stopErr
 	stopMu.Unlock()
 	if se != nil {
 		vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("node triggered stop callback during probes: %v", se)})...)
-		return vs, didThreeStore
+		return vs, didAtomicWrite
 	}
 
 	// Reopen CommitLog and every shard's State Machine to verify StateLSN <= CommittedLSN.
 	cl, err := commitlog.Open(probeDisk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{})
 	if err != nil {
-		return append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)})...), didThreeStore
+		return append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)})...), didAtomicWrite
 	}
 	defer func() { _ = cl.Close() }()
 
@@ -989,5 +916,5 @@ func probeThreeStoreAndRecheckpoint(
 		}
 	}
 
-	return vs, didThreeStore
+	return vs, didAtomicWrite
 }

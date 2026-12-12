@@ -57,9 +57,10 @@ const crashServerLogLayer = "server-recording"
 const crashDataDir = "/data"
 
 // crashTxLoad returns the load of a crash scenario on a server: the setup,
-// compact regular workers covering 3-store atomic transactions, PURGE TENANT,
-// and CREATE/EMIT/DROP STREAM, plus a compact online ALTER TABLE worker, so
-// that the recording stays short while sweeping all three stores and DDL.
+// compact regular workers covering atomic transactions of rows and events,
+// PURGE TENANT, and CREATE/EMIT/DROP STREAM, plus a compact online ALTER
+// TABLE worker, so that the recording stays short while sweeping the stores
+// and DDL.
 func crashTxLoad(s Seed) txLoad {
 	return newCrashTxLoad(s)
 }

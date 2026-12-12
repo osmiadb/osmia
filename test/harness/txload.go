@@ -197,11 +197,6 @@ type txLoad struct {
 	// aged are the requests that wait for the max_age of a Stream, which a
 	// run without a fault sends (withAged), or none.
 	aged []txOp
-	// partRows is a batch that appends a row in each day of aoDays to
-	// aoTable. A life sends it after the workers when the run needs a part
-	// of the Columnar Store, since the workers can truncate the Append-Only
-	// tables and purge their tenants.
-	partRows txOp
 }
 
 // txWorker is one worker of the load. It sends its requests one after the
@@ -254,13 +249,6 @@ type txOp struct {
 	pageChain int
 	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
 	pageWalk *pageWalk
-	// appends are the structured AppendBatch elements of a batch, badRow is
-	// the row of one of them that breaks a rule, and percentileProbe says
-	// that a Query keeps values of percentile over the working memory of a
-	// statement (appendload.go).
-	appends         []AppendBatch
-	badRow          *BadRow
-	percentileProbe bool
 	// redriveProbe says that a batch REDRIVEs the events of a DLQ after
 	// writes just under the limit of the writes of a transaction, which the
 	// REDRIVE passes (consumerworker.go).
@@ -338,11 +326,6 @@ type planner struct {
 	rules *ruleLoad
 	// pageChains assigns unique IDs to multi-request Query pagination walks.
 	pageChains int
-	// ao is the shape of the load of the Append-Only tables.
-	ao *appendLoad
-	// altRows is the number of the rows of altAppend that the requests so far
-	// insert, which makes their times unique.
-	altRows int
 }
 
 // newTxLoad returns the load that seed decides.
@@ -387,7 +370,6 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		seenShards[sid] = true
 		p.tenants = append(p.tenants, cand)
 	}
-	p.ao = newAppendLoad(p.tenants)
 	typeShape := seed.Rand(streamTypeShape)
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
@@ -399,7 +381,6 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	ddlSteps = append(ddlSteps, p.types.createSteps()...)
 	ddlSteps = append(ddlSteps, exprCreateSteps()...)
 	ddlSteps = append(ddlSteps, ruleCreateSteps()...)
-	ddlSteps = append(ddlSteps, createAppendOnlySteps()...)
 	ddlSteps = append(ddlSteps, createStreamSteps()...)
 	ddlSteps = append(ddlSteps, consumerCreateSteps()...)
 	ddlSteps = append(ddlSteps, alterCreateSteps()...)
@@ -412,9 +393,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	sharedSteps = append(sharedSteps, flipSetupStep())
 	sharedSteps = append(sharedSteps, exprInsertSteps(seed.Rand(streamExprShape))...)
 	sharedSteps = append(sharedSteps, p.ruleSharedSetup()...)
-	appendShape := seed.Rand(streamAppendShape)
 	alterShape := seed.Rand(streamAlterShape)
-	sharedSteps = append(sharedSteps, p.appendSetup(appendShape, aoTable))
 	sharedSteps = append(sharedSteps, p.alterSetupSteps(alterShape)...)
 	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
@@ -428,7 +407,6 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 			tenantSteps = append(tenantSteps, p.hotRows(name, tn))
 		}
 		tenantSteps = append(tenantSteps, p.ruleTenantSetup(tn)...)
-		tenantSteps = append(tenantSteps, p.appendSetup(appendShape, tnaoTable))
 		tenantSteps = append(tenantSteps, p.alterTenantSetupSteps(alterShape)...)
 		tenantSteps, tenantEmits := p.setupEvents(tn, tenantSteps)
 		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
@@ -441,7 +419,6 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		queries := seed.Rand(streamQueries + uint64(w))
 		rules := seed.Rand(streamRules + uint64(w))
 		pages := seed.Rand(streamPages + uint64(w))
-		appends := seed.Rand(streamAppends + uint64(w))
 		events := seed.Rand(streamEvents + uint64(w))
 		sched := seed.Rand(streamScheduled + uint64(w))
 		alters := seed.Rand(streamAlters + uint64(w))
@@ -481,9 +458,6 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 			}
 			if pages.IntN(pageOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.pageOp(pages))
-			}
-			if appends.IntN(appendOpOneIn) == 0 {
-				tw.ops = append(tw.ops, p.appendOp(appends, appends))
 			}
 			if events.IntN(streamOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.streamOp(events))
@@ -564,13 +538,6 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		l.workers[0].ops = slices.Insert(l.workers[0].ops, at0, makeDelCP(1), makeDelCP(0), makeCCWalk(), makeDelCP(1))
 		l.workers[1].ops = slices.Insert(l.workers[1].ops, at1, makeInsCC(1), makeUpdCP(15), makeInsCC(0), makeUpdCP(25), makeInsCC(1))
 	}
-	if len(l.workers) >= 2 && seed.Rand(streamPercentileProbe).IntN(percentileProbeOneIn) == 0 {
-		// The probe of the working memory of percentile goes in the middle
-		// of the requests of worker 1, so that it overlaps the requests of
-		// the other workers.
-		mid := len(l.workers[1].ops) / 2
-		l.workers[1].ops = slices.Insert(l.workers[1].ops, mid, percentileProbeOp())
-	}
 	l.workers = append(l.workers, txWorker{entry: EntryGRPC, ops: p.alterPlan(seed.Rand(streamAlterPlan))})
 	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	p.addSchedOps(seed.Rand(streamScheduledShape), &l)
@@ -582,18 +549,16 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		l.workers[0].ops = slices.Insert(l.workers[0].ops, mid, bitmapMemProbeOp())
 	}
 	p.addKeys(seed, &l)
-	l.partRows = txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.appendSetup(appendShape, aoTable)})}
 	return l, p
 }
 
 // newCrashTxLoad builds a compact multi-worker load for server VFS crash-point
-// sweeps and store-fault runs. It covers regular worker DML, atomic 3-store
-// writes (KV + Columnar + Stream), arithmetic-minimal WORKQUEUE stream segment
-// rotation (3 events filling seg 0 + 4th starting seg 1 under smallSegmentSize)
-// and a surviving scheduled event, two mixed-tenant Columnar .cpart flushes
-// triggering both background merge and PURGE TENANT tombstone rewrite,
-// CREATE/EMIT/DROP STREAM, and online ALTER TABLE (shared, tenanted,
-// Append-Only, and DROP COLUMN straddle).
+// sweeps and store-fault runs. It covers regular worker DML, atomic writes of
+// the rows of a table and of an event of a Stream, arithmetic-minimal
+// WORKQUEUE stream segment rotation (3 events filling seg 0 + 4th starting
+// seg 1 under smallSegmentSize) and a surviving scheduled event, PURGE
+// TENANT, CREATE/EMIT/DROP STREAM, and online ALTER TABLE (tenanted and DROP
+// COLUMN straddle).
 func newCrashTxLoad(seed Seed) txLoad {
 	l, _ := newCrashTxLoadWithTail(seed)
 	return l
@@ -635,7 +600,7 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 		return out
 	}
 
-	// Regular worker 0: first 2 ops + Shard 0 atomic 3-store op + 4 WORKQUEUE
+	// Regular worker 0: first 2 ops + Shard 0 atomic table and Stream op + 4 WORKQUEUE
 	// events rotating ev_cw seg 0 -> seg 1 (3 in seg 0, 1 in seg 1) + 1
 	// scheduled event on ev_sched.
 	var w0 txWorker
@@ -663,7 +628,7 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	})
 	wqSteps, _ := p.emitSteps("", wqEvents)
 	w0.ops = append(w0.ops,
-		p.threeStoreOp(rng, modes, "", aoTable),
+		p.rowsAndEventOp(rng, modes, ""),
 		txOp{method: MethodExecuteTx, steps: p.marked([]Step{
 			{SQL: "UPDATE " + shCfgTable + " SET v = v + 1, tag = ?, w = ? WHERE k = ?", Params: []Value{StringValue("crash"), p.writer(), Int64Value(0)}},
 			{SQL: "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES (?, ?, ?, ?)", Params: []Value{p.newKey(0), StringValue("crash"), UUIDValue("01900000-0000-7000-8000-00000000c0de"), p.writer()}},
@@ -681,44 +646,28 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 		p.ddlOp([]Step{{SQL: "DROP STREAM " + crashStream}}),
 	)
 
-	// Regular worker 1: first 2 ops + Data Shard atomic 3-store op + two
-	// mixed-tenant Columnar .cpart flushes across 3 tenants on the same shard
-	// (each tenant ~1.5 KiB/flush -> ~3 KiB after merge < 4 KiB tenantBytes,
-	// so every part stays mixed) triggering background merge + PURGE TENANT
-	// mixed-part tombstone rewrite.
+	// Regular worker 1: first 2 ops + Data Shard atomic table and Stream op +
+	// PURGE TENANT of a tenant with a row on the same Data Shard.
 	var w1 txWorker
 	if len(l.workers) > 1 {
 		w1 = l.workers[1]
 		w1.ops = keepNonWorkQueue(w1.ops, 2)
 	}
 	tn := p.tenants[0]
-	purgeTn := p.ao.tenants[0]
-	mixTenants := []string{purgeTn, p.ao.tenants[1], tn}
 	w1.ops = append(w1.ops,
-		p.threeStoreOp(rng, modes, tn, tnaoTable),
+		p.rowsAndEventOp(rng, modes, tn),
 		txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{
 			{SQL: "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT ?, k, v, ? FROM " + shCfgTable + " WHERE k = ?", Params: []Value{p.newKey(0), p.writer(), Int64Value(0)}},
 			{SQL: "INSERT INTO " + ccTable + " (id, a, b, c, w) VALUES (?, 0, NULL, 0, ?)", Params: []Value{p.newKey(1), p.writer()}},
 		})},
 	)
-	for round := range 2 {
-		for ti, mtn := range mixTenants {
-			p.ao.rows++
-			at := uniqueTime(tnaoTimes[0], p.ao.rows)
-			wVal := fmt.Sprintf("mix%d-%d-%s", round, ti, strings.Repeat("m", 1500))
-			step := Step{
-				SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.5, ?, NULL)",
-				Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(round*10 + ti)), StringValue(wVal)},
-			}
-			w1.ops = append(w1.ops, txOp{method: MethodExecuteTx, tenant: mtn, steps: p.markedIn(mtn, []Step{step})})
-		}
-	}
+	purgeTn := tenantOnShardOf(tn, "crash-purge-tenant")
 	w1.ops = append(w1.ops,
+		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{p.hotRows(p.tenantTables[0], purgeTn)})},
 		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(purgeTn)}}})},
 	)
-
-	// Worker 2: compact online ALTER TABLE plan (shared Append-Only, tenanted
-	// standard, tenanted Append-Only, and DROP COLUMN interactive straddle).
+	// Worker 2: compact online ALTER TABLE plan (tenanted standard and DROP
+	// COLUMN interactive straddle).
 	w2 := txWorker{entry: EntryGRPC, ops: p.crashAlterPlan()}
 
 	// Sequential tail: CREATE/EMIT/DROP STREAM ev_crash on shard_0 followed by
@@ -727,10 +676,7 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	// holds ev_crash's state at an older catalog version, and a follow-up
 	// barrier write on the same tenant shard so tn's Run loop finishes the
 	// synchronous checkpoint before SIGTERM runs Close's SyncAllTo.
-	p.ao.rows++
-	tailAt := uniqueTime(tnaoTimes[0], p.ao.rows)
-	p.ao.rows++
-	tailAt2 := uniqueTime(tnaoTimes[0], p.ao.rows)
+	tailTable := p.tenantTables[0]
 	tailOps := []txOp{
 		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
 		{
@@ -746,16 +692,16 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 			method: MethodExecuteTx,
 			tenant: tn,
 			steps: p.markedIn(tn, []Step{{
-				SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.5, ?, NULL)",
-				Params: []Value{TimestampValue(tailAt.Unix(), int32(tailAt.Nanosecond())), Int64Value(99), StringValue("meta-ahead-" + strings.Repeat("x", 4500))},
+				SQL:    "INSERT INTO " + tailTable + " " + insertColumns + " VALUES (?, ?, NULL, ?)",
+				Params: []Value{p.newKey(0), StringValue(fmt.Sprintf("m%d.%s", p.markers+1, strings.Repeat("x", 4500))), Int64Value(startAmount)},
 			}}),
 		},
 		{
 			method: MethodExecuteTx,
 			tenant: tn,
 			steps: p.markedIn(tn, []Step{{
-				SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.5, ?, NULL)",
-				Params: []Value{TimestampValue(tailAt2.Unix(), int32(tailAt2.Nanosecond())), Int64Value(100), StringValue("meta-ahead-barrier")},
+				SQL:    "INSERT INTO " + tailTable + " " + insertColumns + " VALUES (?, ?, NULL, ?)",
+				Params: []Value{p.newKey(0), p.writer(), Int64Value(startAmount)},
 			}}),
 		},
 	}
@@ -1203,7 +1149,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{markerTable, tenantMarkerTable}, l.tables, l.dropped, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
 	}
-	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), finalAppendReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)))
+	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)))
 }
 
 // serverClient sends the requests of the load to a server through one entry
@@ -1297,15 +1243,11 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		}
 		return &Response{Results: run.results, Replayed: run.replayed, Emits: run.emits}, nil
 	case MethodExecuteTx:
-		appends, err := protoAppends(req.Appends)
-		if err != nil {
-			return nil, err
-		}
 		settlements, err := protoSettlements(req.Settlements)
 		if err != nil {
 			return nil, err
 		}
-		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), Appends: appends, Emits: protoEmits(req.Emits), Settlements: settlements}
+		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), Emits: protoEmits(req.Emits), Settlements: settlements}
 		for _, s := range req.Steps {
 			params, err := protoValues(s.Params)
 			if err != nil {
@@ -1327,9 +1269,6 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 			return nil, err
 		}
 		res := &Response{Replayed: out.GetReplayed(), Emits: emitResults(out.GetEmits())}
-		for _, a := range out.GetAppends() {
-			res.AppendCounts = append(res.AppendCounts, a.GetCount())
-		}
 		if vals := info.ResponseHeader().Values("x-osmia-catalog-version"); len(vals) > 0 {
 			res.CatalogVersion = vals[0]
 		}
@@ -1602,9 +1541,6 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		PageChain:         p.pageChain,
 		PageProbe:         p.pageProbe,
 		BitmapMemProbe:    p.bitmapMemProbe,
-		Appends:           p.appends,
-		BadRow:            p.badRow,
-		PercentileProbe:   p.percentileProbe,
 		RedriveProbe:      p.redriveProbe,
 		Emits:             p.emits,
 		Settlements:       p.settlements,
@@ -1930,4 +1866,55 @@ func requestEnd(res *Response, sendErr error, cut, probe, pageProbe, bitmapMemPr
 		end.Error = sendErr.Error()
 	}
 	return end, nil
+}
+
+// rowsAndEventOp returns a single transaction that atomically writes the
+// rows of a table and an event of a Stream on one shard, with the tenant ID
+// tn, or with none when tn is "". When it has no EmitMutation, it also runs
+// as an interactive Transaction (including rollbacks) via sendMode.
+func (p *planner) rowsAndEventOp(rng *rand.Rand, modes *rand.Rand, tn string) txOp {
+	steps := p.writes(rng, tn)
+	events := p.events(rng, tn, 1, false)
+	events[0].stream = keepStream
+	if rng.IntN(2) == 0 {
+		events[0].structured = false
+	}
+	emitSQL, emits := p.emitSteps(tn, events)
+	steps = append(steps, emitSQL...)
+	op := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+	if len(emits) == 0 {
+		return p.sendMode(modes, op)
+	}
+	return op
+}
+
+// expectedFailureEnd returns the end of the operation of a request that
+// expects a failure, when it ended with that failure: a batch of a REDRIVE
+// near the limit of the writes that failed with TX_TOO_LARGE and
+// limit=writes. ok is false for another end, which the checks then compare
+// with what the request expects.
+func expectedFailureEnd(sendErr error, cut bool, req *Request) (end Event, ok bool, err error) {
+	if !req.RedriveProbe {
+		return Event{}, false, nil
+	}
+	ce, isConnect := errors.AsType[*connect.Error](sendErr)
+	if !isConnect || !ce.IsRemote() {
+		return Event{}, false, nil
+	}
+	reason, limit, err := reasonAndLimitOf(ce)
+	if err != nil || reason != reasons.TxTooLarge.Reason() || limit != "writes" {
+		return Event{}, false, err
+	}
+	return Event{Type: string(Fail), Code: ce.Code().String(), Reason: reason, ErrorLimit: limit, Cut: cut, Error: sendErr.Error()}, true, nil
+}
+
+// tenantOnShardOf returns the first tenant ID prefix-0, prefix-1, and so on
+// that the default shard map places on the Data Shard of the tenant tn.
+func tenantOnShardOf(tn, prefix string) string {
+	shard := shardmap.Default().ShardForTenant(tn)
+	for i := 0; ; i++ {
+		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(cand) == shard {
+			return cand
+		}
+	}
 }

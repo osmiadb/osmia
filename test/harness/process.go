@@ -573,8 +573,6 @@ func stopScenes(life Life) []string {
 				add(SceneStopOnFlushFailure)
 			case StepMerge:
 				add(SceneStopOnMergeFailure)
-			case StepColumnarFlush:
-				add(SceneStopOnMemPartFlushFailure)
 			}
 		}
 	case events.DataCorrupted("").Event():

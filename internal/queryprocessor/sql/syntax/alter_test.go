@@ -41,10 +41,6 @@ func TestAlterTable(t *testing.T) {
 		{"ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0) IN BACKGROUND", "(alter-table t (add (check positive (> a 0))) in-background)"},
 		{"ALTER TABLE t DROP CONSTRAINT positive", "(alter-table t (drop-constraint positive))"},
 		{"ALTER TABLE t REBUILD CONSTRAINT u IN BACKGROUND", "(alter-table t (rebuild-constraint u) in-background)"},
-		{"ALTER TABLE t SET (max_age = '180 days')", "(alter-table t (settings max_age = '180 days'))"},
-		{"ALTER TRAIL audit_events SET (max_age = '180 days')", "(alter-trail audit_events (settings max_age = '180 days'))"},
-		{"ALTER TRAIL s.audit_events ADD COLUMN note Nullable(STRING)", "(alter-trail s.audit_events (add-column (column note (NULLABLE STRING))))"},
-		{"ALTER TRAIL audit_events RENAME TO audit_events_v2", "(alter-trail audit_events (rename-to audit_events_v2))"},
 		{"ALTER TABLE t SET TTL (at + INTERVAL '30 days')", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t SET TTL at + INTERVAL '30 days'", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t DROP TTL", "(alter-table t (drop-ttl))"},
@@ -71,8 +67,8 @@ func TestAlterTableErrors(t *testing.T) {
 		sql, at, message string
 	}{
 		{"ALTER TABLE", "", "expected the name of a table, found the end of the statement"},
-		{"ALTER TRAIL", "", "expected the name of a trail, found the end of the statement"},
 		{"ALTER TABLE t", "", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found the end of the statement"},
+		{"ALTER TABLE t SET (max_age = '1 day')", "(", "expected TTL, found '('"},
 		{"ALTER TABLE t MODIFY a INT64", "MODIFY", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found a name"},
 		{"ALTER TABLE t ADD c INT64", "c", "expected COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, or CHECK, found a name"},
 		{"ALTER TABLE t ADD PRIMARY KEY (a)", "PRIMARY", "expected COLUMN, INDEX, LINK, CONSTRAINT, UNIQUE, or CHECK, found a reserved word"},
@@ -94,8 +90,6 @@ func TestAlterTableErrors(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN c SET TTL at", "", "expected SET, found the end of the statement"},
 		{"ALTER TABLE t REBUILD c", "c", "expected INDEX or CONSTRAINT, found a name"},
 		{"ALTER TABLE t SET DEFAULT 1", "DEFAULT", "expected TTL, found a reserved word"},
-		{"ALTER TABLE t SET ()", ")", "expected the name of a setting, found ')'"},
-		{"ALTER TABLE t SET (max_age = '7 days') IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"ALTER TABLE t DROP COLUMN a, DROP COLUMN b", ",", "expected the end of the statement, found ','"},
 		{"ALTER TABLE t DROP COLUMN a IN", "IN", "expected the end of the statement, found a reserved word"},
 	}

@@ -198,30 +198,14 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 	failsWith(t, "SET DATA TYPE of a column that the table does not have", err, reasons.ObjectNotFound, map[string]string{"objectType": "column", "objectName": "t.nope"})
 }
 
-// A column of the primary key, of TENANT KEY, of TIME INDEX, or with
-// AUTO_INCREMENT does not come to allow NULL. The test gives the statement
-// on an Append-Only table to setDataType itself, past the rules of the
-// actions of an Append-Only table.
+// A column of the primary key, of TENANT KEY, or with AUTO_INCREMENT does not
+// come to allow NULL.
 func TestSetDataTypeKeepsTheColumnsThatHoldNoNull(t *testing.T) {
 	c := newDDL(t, "CREATE TABLE t (tenant STRING, id INT64, n INT64 AUTO_INCREMENT, TENANT KEY (tenant), PRIMARY KEY (id))")
 	for _, column := range []string{"tenant", "id", "n"} {
 		sql := fmt.Sprintf("ALTER TABLE t ALTER COLUMN %s SET DATA TYPE Nullable(%s)", column, c.column(t, "t", column).Type)
 		_, err := c.alter(t, sql)
 		failsWith(t, sql, err, reasons.InvalidRequest, nil)
-	}
-	ao := newDDL(t, "CREATE APPEND ONLY TABLE f (at TIMESTAMP, n INT64, TIME INDEX (at))")
-	b := &binder{catalog: Catalog{Uses: ao.tables, Reads: ao.tables, Snapshot: ao.old}}
-	for column, want := range map[string]reasons.Error{"at": reasons.InvalidRequest, "n": {}} {
-		sql := fmt.Sprintf("ALTER TABLE f ALTER COLUMN %s SET DATA TYPE Nullable(%s)", column, ao.column(t, "f", column).Type)
-		p, perr := syntax.Parse(sql)
-		if perr != nil {
-			t.Fatal(perr)
-		}
-		def := ao.tables["f"]
-		err := b.setDataType(p.Statement.(*syntax.AlterTable), &AlterTable{Full: "public.f", Old: def, Def: def.Clone()})
-		if got := reasonOf(err); got != want {
-			t.Errorf("%s: %v, want %v", sql, err, want)
-		}
 	}
 }
 

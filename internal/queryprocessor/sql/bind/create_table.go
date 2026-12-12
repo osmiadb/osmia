@@ -30,9 +30,6 @@ const reservedPrefix = "_"
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
 func (b *binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
-	if s.Trail {
-		return nil, notBuilt("this server does not build CREATE TRAIL")
-	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
 		return nil, err
@@ -66,9 +63,6 @@ func (b *binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 // object depends on a table, so CASCADE binds to the same. With IF EXISTS, a
 // table that does not exist binds to Nothing.
 func (b *binder) bindDropTable(s *syntax.DropTable) (Statement, error) {
-	if s.Trail {
-		return nil, notBuilt("this server does not build DROP TRAIL")
-	}
 	t, _, err := table(s.Name, b.catalog.Reads)
 	if err != nil {
 		if e, ok := errors.AsType[*dberr.Error](err); ok && s.IfExists && e.Reason() == reasons.ObjectNotFound {
@@ -99,8 +93,7 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		return nil, err
 	}
 	t := catalog.NewTable(0)
-	t.AppendOnly = s.AppendOnly
-	if err := checkTableKind(s, full); err != nil {
+	if err := checkUnbuilt(s); err != nil {
 		return nil, err
 	}
 	if err := bindSharedTable(t, s, full); err != nil {
@@ -125,9 +118,6 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		if _, err := t.AddColumn(c.Name.Name, typ); err != nil {
 			return nil, err
 		}
-	}
-	if s.AppendOnly {
-		return b.appendOnlyDefinition(t, s, full)
 	}
 	var pk *syntax.Constraint
 	for _, c := range s.Constraints {
@@ -196,159 +186,23 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has two tenant keys; a table has one", full))
 }
 
-// checkTableKind fails when the statement s declares what its kind of table
-// does not have, or what this server does not build. The TTL of a standard
-// table and of its columns fails with UNIMPLEMENTED. A standard table has no
-// TIME INDEX, which fails with INVALID_REQUEST. An Append-Only table has no
-// LINK, no TTL of a column, which replaces a value that the table never
-// updates, and no AUTO_INCREMENT column, which fail with INVALID_REQUEST.
-func checkTableKind(s *syntax.CreateTable, full string) error {
+// checkUnbuilt fails with UNIMPLEMENTED when the statement s declares what
+// this server does not build: a trailing TENANT KEY or SHARED, the TTL of
+// the table or of its columns, and an ENFORCED link.
+func checkUnbuilt(s *syntax.CreateTable) error {
 	if s.TrailingScope {
 		return notBuilt("this server does not build trailing TENANT KEY or SHARED clauses")
 	}
 	if len(s.InTupleTTLs) > 0 {
 		return notBuilt("this server does not build in-tuple TTL clauses")
 	}
-	if len(s.Settings) > 0 {
-		return notBuilt("this server does not build WITH settings on CREATE APPEND ONLY TABLE")
-	}
-	if len(s.TimeKeys) > 0 || len(s.DedupKeys) > 0 || len(s.SubjectKeys) > 0 {
-		return notBuilt("this server does not build TIME KEY, DEDUP KEY, or SUBJECT KEY")
-	}
 	if slices.ContainsFunc(s.Links, func(l *syntax.LinkDef) bool { return l.Enforced }) {
 		return notBuilt("this server does not build ENFORCED links")
 	}
-	if !s.AppendOnly {
-		if len(s.TimeIndexes) > 0 {
-			//msgcheck:allow the name of a table is allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s declares TIME INDEX, which only an Append-Only table has; create it with CREATE APPEND ONLY TABLE", full))
-		}
-		if s.TTL != nil || slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }) {
-			return notBuilt("this server does not build the TTL of a standard table and of its columns")
-		}
-		return nil
-	}
-	if len(s.Links) > 0 {
-		//msgcheck:allow the name of a table is allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the Append-Only table %s declares LINK, which an Append-Only table does not have", full))
-	}
-	for _, c := range s.Columns {
-		switch {
-		case c.TTL != nil:
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the Append-Only table %s declares TTL ... SET; an Append-Only table updates no value, and has the TTL of the table alone", c.Name.Name, full))
-		case c.AutoIncrement:
-			//msgcheck:allow the names of a column and a table are allowed in an error
-			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the Append-Only table %s is AUTO_INCREMENT, which an Append-Only table does not have", c.Name.Name, full))
-		}
+	if slices.ContainsFunc(s.Columns, func(c *syntax.ColumnDef) bool { return c.TTL != nil }) {
+		return notBuilt("this server does not build the TTL of a standard table and of its columns")
 	}
 	return nil
-}
-
-// appendOnlyDefinition binds the rest of the definition of the Append-Only
-// table t that the statement s creates, whose columns are bound: it has no
-// primary key and no unique constraint, which fail with INVALID_REQUEST. It
-// binds TENANT KEY, TIME INDEX, the DEFAULT and the AS (...) STORED of the
-// columns, the indexes, the CHECK constraints, and the TTL. full is the
-// name of the table with its namespace.
-func (b *binder) appendOnlyDefinition(t *catalog.Table, s *syntax.CreateTable, full string) (*catalog.Table, error) {
-	for _, c := range s.Constraints {
-		if c.Kind != syntax.ConstraintCheck {
-			//msgcheck:allow the name of a table is allowed in an error
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the Append-Only table %s declares a primary key or a unique constraint, which an Append-Only table does not have", full))
-		}
-	}
-	if err := tenantKey(t, s, full); err != nil {
-		return nil, err
-	}
-	if err := timeIndex(t, s, full); err != nil {
-		return nil, err
-	}
-	for _, step := range []tableStep{b.columnExpressions, b.indexes, b.checkConstraints, b.appendOnlyTTL} {
-		if err := step(t, s, full); err != nil {
-			return nil, err
-		}
-	}
-	return t, nil
-}
-
-// timeIndex makes the column of the TIME INDEX of the statement s the TIME
-// INDEX of the Append-Only table t. The statement declares exactly one, of a
-// TIMESTAMP column that does not allow NULL and is not generated, or fails
-// with INVALID_REQUEST. full is the name of the table with its namespace.
-func timeIndex(t *catalog.Table, s *syntax.CreateTable, full string) error {
-	if n := len(s.TimeIndexes); n != 1 {
-		//msgcheck:allow the message holds the name of a table and a count, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the Append-Only table %s declares TIME INDEX %d times; it declares TIME INDEX (<column>) once", full, n))
-	}
-	name := s.TimeIndexes[0].Name
-	pos, ok := t.ColumnIndexByName(name)
-	if !ok {
-		return notFound("column", s.Name.Name.Name+"."+name)
-	}
-	col := t.Columns[pos]
-	switch {
-	case col.Type.ValueType().Kind() != types.Timestamp || col.Type.Nullable():
-		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TIME INDEX column %s of the Append-Only table %s has the type %s; the column of TIME INDEX is a TIMESTAMP that does not allow NULL", col.Name, full, col.Type))
-	case s.Columns[pos].Generated != nil:
-		//msgcheck:allow the names of a column and a table are allowed in an error
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TIME INDEX column %s of the Append-Only table %s is a generated column; the column of TIME INDEX is not generated", col.Name, full))
-	}
-	t.TimeIndexColumn = col.ID
-	return nil
-}
-
-// appendOnlyTTL binds the TTL of the statement s, a step of CREATE APPEND
-// ONLY TABLE, into the Append-Only table t, whose TIME INDEX is bound. The
-// TTL is a TIMESTAMP, or fails with TYPE_MISMATCH. It has the form <the
-// column of TIME INDEX> + <INTERVAL literal>, or fails with INVALID_REQUEST.
-// The interval is at least catalog.AppendOnlyTTLMinMicros, or fails with
-// INVALID_VALUE. full is the name of the table with its namespace.
-func (b *binder) appendOnlyTTL(t *catalog.Table, s *syntax.CreateTable, full string) error {
-	if s.TTL == nil {
-		return nil
-	}
-	short := s.Name.Name.Name
-	rule := &exprRule{what: "the TTL of the table " + short, table: t, deterministic: true}
-	pos, _ := t.ColumnIndex(t.TimeIndexColumn)
-	f, ok := s.TTL.(*syntax.Fold)
-	var lit *syntax.TypedLiteral
-	if ok && len(f.Steps) == 1 && f.Steps[0].Op == syntax.OpAdd {
-		lit, _ = f.Steps[0].Y.(*syntax.TypedLiteral)
-	}
-	if lit == nil || lit.Type != syntax.TypeInterval || !namesColumn(f.First, t.Columns[pos].Name) {
-		x, err := b.kept(rule, short, func(sc *scope) (*Expr, error) { return b.compile(s.TTL, sc) })
-		if err != nil {
-			return err
-		}
-		if k := x.Type().ValueType().Kind(); k != types.Timestamp {
-			//msgcheck:allow the message holds the name of a table and a type, which the rule allows
-			return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the TTL of the Append-Only table %s has the type %s; a TTL is a TIMESTAMP", full, x.Type()))
-		}
-		//msgcheck:allow the message holds the names of a table and a column, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the TTL of the Append-Only table %s is not %s + INTERVAL '<period>'; a TTL adds an INTERVAL literal to the column of TIME INDEX", full, t.Columns[pos].Name))
-	}
-	iv, err := b.kept(rule, short, func(sc *scope) (*Expr, error) { return b.compile(lit, sc) })
-	if err != nil {
-		return err
-	}
-	v, err := iv.Eval(nil, &Env{})
-	if err != nil {
-		return err
-	}
-	if micros := v.AsInterval().Micros(); micros < catalog.AppendOnlyTTLMinMicros {
-		//msgcheck:allow the message holds the name of a table and a period, which the rule allows
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the TTL of the Append-Only table %s adds %s, shorter than the shortest TTL of 1 day", full, v.AsInterval().Format()))
-	}
-	t.TTLInterval = v.AsInterval()
-	return nil
-}
-
-// namesColumn reports whether e is the column name alone.
-func namesColumn(e syntax.Expr, name string) bool {
-	c, ok := e.(*syntax.ColumnRef)
-	return ok && len(c.Parts) == 1 && c.Parts[0].Name == name
 }
 
 // tableStep binds a part of the definition of the table that the statement

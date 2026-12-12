@@ -223,7 +223,6 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	res.Scenes.Add(CountScenes(res.History, res.Commits))
 	res.Scenes.Add(countTxScenes(ops, len(res.History)))
 	res.Scenes.Add(countRuleScenes(ops, len(res.History)))
-	res.Scenes.Add(countAppendScenes(ops))
 	res.Scenes.Add(tc.scenes)
 	res.Scenes[SceneKillAfterPurge] += countKillsAfterPurge(tc, ends.killed)
 	res.Scenes.Add(countAlterScenes(ops, tc, ends.killed))

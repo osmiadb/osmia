@@ -10,8 +10,8 @@ import (
 )
 
 // bindSharedTable validates SHARED clauses in CREATE TABLE and sets t.Shared.
-// Duplicate SHARED declarations, SHARED with TENANT KEY, and SHARED on an
-// Append-Only table fail with INVALID_REQUEST.
+// Duplicate SHARED declarations and SHARED with TENANT KEY fail with
+// INVALID_REQUEST.
 func bindSharedTable(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	if len(s.Shares) == 0 {
 		return nil
@@ -19,10 +19,6 @@ func bindSharedTable(t *catalog.Table, s *syntax.CreateTable, full string) error
 	if len(s.Shares) > 1 {
 		//msgcheck:allow full is the qualified name of the table
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s declares SHARED more than once; declare SHARED once", full))
-	}
-	if s.AppendOnly {
-		//msgcheck:allow full is the qualified name of the table
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the Append-Only table %s declares SHARED; only a standard table can be SHARED", full))
 	}
 	if len(s.TenantKeys) > 0 {
 		//msgcheck:allow full is the qualified name of the table
@@ -96,9 +92,6 @@ func (b *binder) bindDeleteAccess(s *syntax.Delete) (Statement, error) {
 }
 
 func (b *binder) bindTruncateTableAccess(s *syntax.TruncateTable) (Statement, error) {
-	if s.Trail {
-		return nil, notBuilt("this server does not build TRUNCATE TRAIL")
-	}
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}

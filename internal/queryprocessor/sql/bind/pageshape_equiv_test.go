@@ -13,8 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// pageShapeCatalog holds a standard table t, a table with Array(STRING) u, an
-// append-only table ao, a Stream ev, and a Consumer worker on ev.
+// pageShapeCatalog holds a standard table t, a table with Array(STRING) u, a
+// Stream ev, and a Consumer worker on ev.
 type pageShapeCatalog struct {
 	byName map[string]catalog.ObjectID
 	byID   map[catalog.ObjectID]catalog.Descriptor
@@ -53,15 +53,6 @@ func newPageShapeCatalog(t testing.TB) pageShapeCatalog {
 		t.Fatal(err)
 	}
 
-	ao := &catalog.Table{ID: 9, KeyVersion: catalog.KeyVersion1, AppendOnly: true}
-	if _, err := ao.AddColumn("at", types.Of(types.Timestamp)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ao.AddColumn("id", types.Of(types.Int64)); err != nil {
-		t.Fatal(err)
-	}
-	ao.TimeIndexColumn = 1
-
 	ev := catalog.NewStream(10)
 	worker := &catalog.Consumer{
 		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "ev",
@@ -74,14 +65,12 @@ func newPageShapeCatalog(t testing.TB) pageShapeCatalog {
 		byName: map[string]catalog.ObjectID{
 			"t":      tbl.ID,
 			"u":      u.ID,
-			"ao":     ao.ID,
 			"ev":     ev.ID,
 			"worker": worker.ID,
 		},
 		byID: map[catalog.ObjectID]catalog.Descriptor{
 			tbl.ID:    tbl,
 			u.ID:      u,
-			ao.ID:     ao,
 			ev.ID:     ev,
 			worker.ID: worker,
 		},
@@ -181,8 +170,8 @@ func genPageShapeQuery(data []byte) *syntax.Query {
 		from = &syntax.From{First: &syntax.TableName{Name: &syntax.ObjectName{Name: ident("u")}}}
 		hasTags = true
 	case 4:
-		from = &syntax.From{First: &syntax.TableName{Name: &syntax.ObjectName{Name: ident("ao")}}}
-		keyCol = "at"
+		from = &syntax.From{First: &syntax.TableName{Name: &syntax.ObjectName{Schema: ident("public"), Name: ident("u")}}}
+		hasTags = true
 	case 5:
 		from = &syntax.From{First: &syntax.TableName{Name: &syntax.ObjectName{Name: ident("ev")}}}
 		keyCol = "seq"
@@ -382,7 +371,6 @@ func TestCheckPageShapeEquivalence(t *testing.T) {
 	}{
 		{"SELECT id FROM t ORDER BY id", true},
 		{"SELECT id FROM public.t ORDER BY id", true},
-		{"SELECT at FROM ao ORDER BY at", true},
 		{"SELECT seq FROM ev ORDER BY seq", true},
 		{"SELECT seq FROM scheduled_events(ev) ORDER BY seq", true},
 		{"SELECT event_id FROM dead_letters(worker) ORDER BY event_id", true},

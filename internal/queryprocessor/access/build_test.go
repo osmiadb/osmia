@@ -21,7 +21,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -781,43 +780,4 @@ func TestBuilderKeepsTheCountersThatTheDefinitionUses(t *testing.T) {
 			t.Errorf("%s: Counter = %v, %v; want %v", c.name, got, err, c.want)
 		}
 	}
-}
-
-// A row that the transaction appended to an Append-Only table builds again
-// with the definition of the commit: a dropped column is gone, and an added
-// column has its DEFAULT, as an INSERT after the change writes it. A row
-// that breaks the definition of the commit fails as a write of it does.
-func TestBuilderBuildsAnAppendedRowWithTheDefinitionOfTheCommit(t *testing.T) {
-	tbl := factsTable(t, tenantID(t, "t1"), types.Of(types.String), types.Of(types.Int64))
-	old := tbl.Def
-	at, ok := timeval.TimestampFromMicros(1)
-	if !ok {
-		t.Fatal("no TIMESTAMP of 1 microsecond")
-	}
-	values := []types.Value{types.StringValue("t1"), types.TimestampValue(at), types.StringValue("x"), types.Int64Value(5)}
-	row, err := EncodeAppend(tbl, values)
-	if err != nil {
-		t.Fatal(err)
-	}
-	def := old.Clone()
-	def.Columns = def.Columns[:3]
-	def.Columns = append(def.Columns, catalog.Column{ID: 5, Name: "extra", Type: nullInt64, Default: &catalog.Expression{SQL: "8"}, HasOriginDefault: true})
-	def.MaxColumnID = 5
-	b := Builder{Default: func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Int64Value(8), nil }}
-	got, err := b.Append(old, def, tbl.Name, row.row.Value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := EncodeAppend(Table{Def: def, Name: tbl.Name, Tenant: tbl.Tenant}, []types.Value{values[0], values[1], values[2], types.Int64Value(8)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, want.row.Value) {
-		t.Errorf("the appended row builds %x, want %x", got, want.row.Value)
-	}
-	strict := def.Clone()
-	strict.Columns[3].Type = int64Type
-	b.Default = func(*catalog.Table, catalog.Column) (types.Value, error) { return types.Null(), nil }
-	_, err = b.Append(old, strict, tbl.Name, row.row.Value)
-	wantReason(t, "an appended row with NULL in an added column that does not allow NULL", err, reasons.NotNullViolation)
 }

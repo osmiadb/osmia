@@ -339,7 +339,6 @@ metadata_fields {
   values: "PRIMARY_KEY"
   values: "UNIQUE"
   values: "INDEX"
-  values: "TIME_INDEX"
   values: "EVENT_NAME"
 }
 metadata_fields {

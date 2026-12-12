@@ -905,7 +905,7 @@ func streamRead(path, name string, cols ...string) *osmiav1.Row {
 	for i, c := range cols {
 		names[i] = stringValue(c)
 	}
-	return values(stringValue("STREAM"), stringValue("public"), stringValue(name), nullValue(), nullValue(), arrayValue(names...), arrayValue(), stringValue(path))
+	return values(stringValue("STREAM"), stringValue("public"), stringValue(name), nullValue(), nullValue(), arrayValue(names...), stringValue(path))
 }
 
 // EXPLAIN shows a row for each read of a Stream, with no key: the columns

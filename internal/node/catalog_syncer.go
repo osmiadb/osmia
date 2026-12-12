@@ -36,9 +36,7 @@ type catalogDelta struct {
 // The deletion of the definition of a Stream also deletes, on each Data
 // Shard, the keys of its events and of its counts, and drops it from the
 // Stream layer. The deletion of the definition of a Consumer also deletes,
-// on each Data Shard, the keys of its state. A change of the definition of an Append-Only table that
-// changes its columns or its indexes also changes them in the Columnar
-// Store, with a ColumnarAlterTable (columnarAlters).
+// on each Data Shard, the keys of its state.
 type CatalogSyncer struct {
 	node *Node
 
@@ -357,30 +355,17 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 	if curCatalog >= version {
 		return nil
 	}
-	drops, more, err := columnarDrops(sh, mutations)
-	if err != nil {
-		return err
-	}
-	alters, err := columnarAlters(sh, mutations)
-	if err != nil {
-		return err
-	}
 	rewritten, err := rewrittenRows(sh, mutations)
 	if err != nil {
 		return err
 	}
-	for _, m := range more {
-		r := m.(logentry.TableDeleteRange)
-		writes = append(writes, commitrequest.Range{Lower: r.Lower, Upper: r.Upper})
-	}
 	req := commitrequest.Request{
-		Snapshot:        sh.log.CommittedLSN(),
-		Writes:          writes,
-		Mutations:       slices.Concat(mutations, more, alters, rewritten),
-		ColumnarDeletes: drops,
-		Catalog:         curCatalog,
-		ChangesCatalog:  true,
-		CatalogVersion:  version,
+		Snapshot:       sh.log.CommittedLSN(),
+		Writes:         writes,
+		Mutations:      slices.Concat(mutations, rewritten),
+		Catalog:        curCatalog,
+		ChangesCatalog: true,
+		CatalogVersion: version,
 	}
 	for {
 		ans, err := sh.adj.Commit(ctx, req)
@@ -458,7 +443,7 @@ func rowPuts(v *statemachine.View, mutations []logentry.Mutation) ([]logentry.Mu
 		if err != nil {
 			return nil, err
 		}
-		if def, ok := d.(*catalog.Table); !ok || def.AppendOnly {
+		if _, ok := d.(*catalog.Table); !ok {
 			continue
 		}
 		if _, found, err := v.Get(put.Key); err != nil || !found {

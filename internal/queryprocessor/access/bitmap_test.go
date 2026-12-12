@@ -43,13 +43,6 @@ type bitmapMemTxn struct {
 	bitmapOps    map[string]int
 }
 
-func (m *bitmapMemTxn) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (m *bitmapMemTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
-	return nil
-}
-func (m *bitmapMemTxn) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }
-func (m *bitmapMemTxn) PurgeColumnar(tenant.ID) error                    { return nil }
-
 func newBitmapMemTxn() *bitmapMemTxn {
 	return &bitmapMemTxn{
 		keys:         map[string][]byte{},
@@ -1395,8 +1388,6 @@ type accessTestSnap struct {
 	values map[string][]byte
 	lsn    logentry.LSN
 	taken  time.Time
-	// rows holds the rows of the Append-Only tables, by table ID.
-	rows map[uint64][]txn.ColumnarRow
 }
 
 func (s *accessTestSnap) Get(key []byte) ([]byte, bool, error) {
@@ -1436,51 +1427,6 @@ func (s *accessTestSnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error) 
 	return nil, errors.New("the snapshot of the test holds no event")
 }
 
-// ScanColumnar calls fn with the rows of the table in the range of r, as
-// the Columnar Store gives them: sorted by the time and the sequence
-// number, which is the index of the row from 1, in the order of r, in
-// batches of ColBatchRows rows.
-func (s *accessTestSnap) ScanColumnar(r txn.ColumnarRead, fn func(txn.ColumnarBatch) error) error {
-	type row struct {
-		txn.ColumnarRow
-		seq uint64
-	}
-	var rows []row
-	for i, x := range s.rows[r.Table] {
-		if (r.OneTenant && x.Tenant != r.Tenant) || x.Time < r.TimeMin || x.Time > r.TimeMax {
-			continue
-		}
-		rows = append(rows, row{x, uint64(i + 1)})
-	}
-	slices.SortStableFunc(rows, func(a, b row) int { return cmp.Compare(a.Time, b.Time) })
-	if r.Reverse {
-		slices.Reverse(rows)
-	}
-	for at := 0; at < len(rows); at += ColBatchRows {
-		var b txn.ColumnarBatch
-		for _, x := range rows[at:min(at+ColBatchRows, len(rows))] {
-			b.Tenants, b.Times, b.Seqs, b.Values = append(b.Tenants, x.Tenant), append(b.Times, x.Time), append(b.Seqs, x.seq), append(b.Values, x.Value)
-		}
-		if r.Select != nil {
-			idx, err := r.Select(b)
-			if err != nil {
-				return err
-			}
-			var kept txn.ColumnarBatch
-			for _, i := range idx {
-				kept.Tenants, kept.Times, kept.Seqs, kept.Values = append(kept.Tenants, b.Tenants[i]), append(kept.Times, b.Times[i]), append(kept.Seqs, b.Seqs[i]), append(kept.Values, b.Values[i])
-			}
-			b = kept
-		}
-		if len(b.Times) == 0 {
-			continue
-		}
-		if err := fn(b); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 func (s *accessTestSnap) Close() error               { return nil }
 
 type accessTestCursor struct{ s *accessTestSnap }

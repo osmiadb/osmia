@@ -30,10 +30,7 @@
 // (32 MiB) of 4,096-bit forward bitmap index chunks so concurrent transactions
 // setting or clearing bits in the same chunk merge cleanly without write-write
 // conflicts, while recording Point(Key) in the history so concurrent forward
-// range readers conflict with TX_CONFLICT. In the same way, it holds a bounded
-// deterministic LRU cache (65,536 counters) of the counters of the internal
-// sequence numbers of the rows of the Append-Only tables, and gives the rows
-// of each append their numbers when it decides the commit.
+// range readers conflict with TX_CONFLICT.
 //
 // # SHARED tables
 //
@@ -387,11 +384,10 @@ type Config struct {
 	ObjectIDs uint64
 	// Metrics records the metrics. It is nil when no metric is recorded.
 	Metrics Metrics
-	// ReadChunk reads uncached 4,096-bit forward bitmap chunks, counters
-	// of the sequence numbers of the Append-Only tables, and keys of the
-	// state of the Streams from a state at or after a requested LSN.
-	// Required when commit requests carry BitmapEdits, ColumnarAppends, or
-	// StreamOps; may be nil otherwise.
+	// ReadChunk reads uncached 4,096-bit forward bitmap chunks and keys of
+	// the state of the Streams from a state at or after a requested LSN.
+	// Required when commit requests carry BitmapEdits or StreamOps; may be
+	// nil otherwise.
 	ReadChunk commitrequest.ReadChunk
 	// ReadRange reads the oldest events of the Streams that the Adjudicator
 	// does not hold. Required when commit requests carry StreamOps; may be
@@ -417,7 +413,6 @@ type Config struct {
 	MaxHeldCounters       int
 	FlushCounters         int
 	MaxBitmapCacheBytes   int64
-	MaxSeqCounters        int
 	MaxStreamCacheBytes   int64
 	MaxConsumerSchedBytes int64
 }
@@ -468,9 +463,6 @@ type Adjudicator struct {
 	// bitmaps holds the bounded LRU cache of canonical 4,096-bit forward
 	// bitmap chunks.
 	bitmaps bitmapCache
-	// seqs holds the bounded LRU cache of the counters of the sequence
-	// numbers of the rows of the Append-Only tables.
-	seqs seqCache
 	// streams holds the bounded LRU cache of the state of the Streams.
 	streams   streamCache
 	readChunk commitrequest.ReadChunk
@@ -513,10 +505,6 @@ func Start(c Config) *Adjudicator {
 	if c.MaxBitmapCacheBytes > 0 {
 		bmMax = c.MaxBitmapCacheBytes
 	}
-	seqMax := int(testport.Threshold(maxSeqCounters, smallSeqCounters))
-	if c.MaxSeqCounters > 0 {
-		seqMax = c.MaxSeqCounters
-	}
 	streamMax := testport.Threshold(maxStreamCacheBytes, smallStreamCacheBytes)
 	if c.MaxStreamCacheBytes > 0 {
 		streamMax = c.MaxStreamCacheBytes
@@ -535,7 +523,6 @@ func Start(c Config) *Adjudicator {
 		ids:           objectIDs{highest: c.ObjectIDs},
 		counters:      counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
 		bitmaps:       newBitmapCache(c.Floor, bmMax),
-		seqs:          newSeqCache(c.Floor, seqMax),
 		streams:       newStreamCache(c.Floor, streamMax),
 		readChunk:     c.ReadChunk,
 		readRange:     c.ReadRange,
@@ -647,9 +634,6 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 	if err := checkBitmapEdits(req.BitmapEdits, a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	if err := checkColumnarAppends(req.ColumnarAppends, a.readChunk); err != nil {
-		return commitrequest.Answer{}, err
-	}
 	streams := referencedStreams(req)
 	if err := checkStreamOps(req, streams, a.readChunk, a.readRange); err != nil {
 		return commitrequest.Answer{}, err
@@ -732,9 +716,6 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if err := checkBitmapEdits(req.BitmapEdits, r.a.readChunk); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	if err := checkColumnarAppends(req.ColumnarAppends, r.a.readChunk); err != nil {
-		return commitrequest.Answer{}, err
-	}
 	streams := referencedStreams(req)
 	if err := checkStreamOps(req, streams, r.a.readChunk, r.a.readRange); err != nil {
 		return commitrequest.Answer{}, err
@@ -785,20 +766,14 @@ func checkMarks(marks []commitrequest.Mark) error {
 // tries of the request, and gathers what each try asked for.
 type preloaded struct {
 	chunks   map[string]loadedChunk
-	seqs     map[string]loadedSeq
 	counters map[string]loadedChunk
 	streams  *streamLoads
 }
 
-// preload reads the bitmap chunks, the counters of the sequence numbers, any
-// evicted counters deleted in the same batch, and the state of the Streams of
-// req that the caches do not hold.
+// preload reads the bitmap chunks, any evicted counters deleted in the same
+// batch, and the state of the Streams of req that the caches do not hold.
 func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pre *preloaded) error {
 	chunks, err := a.bitmaps.preload(ctx, req.BitmapEdits, req.Mutations, a.readChunk)
-	if err != nil {
-		return err
-	}
-	seqs, err := a.seqs.preload(ctx, req.ColumnarAppends, req.Mutations, a.readChunk)
 	if err != nil {
 		return err
 	}
@@ -806,7 +781,7 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 	if err != nil {
 		return err
 	}
-	pre.chunks, pre.seqs, pre.counters = chunks, seqs, counters
+	pre.chunks, pre.counters = chunks, counters
 	return a.streams.preload(ctx, pre.streams, a.readChunk, a.readRange)
 }
 
@@ -867,10 +842,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if err != nil || len(missing) > 0 {
 		return commitrequest.Answer{}, len(missing) > 0, err
 	}
-	seqs, missing, err := a.seqs.prepare(req.ColumnarAppends, req.Mutations, pre.seqs)
-	if err != nil || len(missing) > 0 {
-		return commitrequest.Answer{}, len(missing) > 0, err
-	}
 	run, err := a.streams.prepare(req.StreamOps, pre.streams, now)
 	if err != nil || run == nil {
 		return commitrequest.Answer{}, run == nil && err == nil, err
@@ -880,13 +851,13 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, true, nil
 	}
 	mutations, filled := a.fill(req.Mutations, req.Marks, now, restored)
-	columnar, streams := columnarMutations(req, seqs), run.mutations()
+	streams := run.mutations()
 	if len(streams) == 0 && transitionOnly(req) {
 		a.streams.applyConsumers(run)
 		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
 	}
-	if len(updates) > 0 || len(columnar) > 0 || len(streams) > 0 {
-		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(columnar)+len(streams))
+	if len(updates) > 0 || len(streams) > 0 {
+		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
 		out = append(out, mutations...)
 		for _, u := range updates {
 			if len(u.data) == 0 {
@@ -895,7 +866,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 				out = append(out, logentry.TablePut{Key: u.key, Value: u.data})
 			}
 		}
-		out = append(out, columnar...)
 		mutations = append(out, streams...)
 	}
 	if req.Finalize != nil {
@@ -914,7 +884,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	a.counters.appended(lsn, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)
-	a.seqs.commit(lsn, req.Mutations, seqs.updates)
 	a.streams.commit(lsn, req.Mutations, run)
 	writes := req.Writes
 	if len(updates) > 0 || len(run.writes) > 0 {

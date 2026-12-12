@@ -173,16 +173,15 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 					{Name: "key_type", Type: "Nullable(STRING)"},
 					{Name: "key_name", Type: "Nullable(STRING)"},
 					{Name: "range_columns", Type: "Array(STRING)"},
-					{Name: "filter_indexes", Type: "Array(STRING)"},
 					{Name: "path", Type: "Nullable(STRING)"},
 				},
 				[]*osmiav1.Row{
-					values(stringValue("TABLE"), stringValue("public"), stringValue("parents"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), arrayValue(), stringValue("parents")),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("pk_child"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), arrayValue(), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), arrayValue(), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b1"), arrayValue(stringValue("b1")), arrayValue(), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), arrayValue(), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b2"), arrayValue(stringValue("b2")), arrayValue(), nullValue()),
+					values(stringValue("TABLE"), stringValue("public"), stringValue("parents"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), stringValue("parents")),
+					values(stringValue("TABLE"), stringValue("public"), stringValue("pk_child"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), nullValue()),
+					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), nullValue()),
+					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b1"), arrayValue(stringValue("b1")), nullValue()),
+					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), nullValue()),
+					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b2"), arrayValue(stringValue("b2")), nullValue()),
 				}, false)
 
 			// DROP INDEX on shared explicit+link-auto index flips is_explicit=false; second DROP INDEX -> OBJECT_NOT_FOUND.

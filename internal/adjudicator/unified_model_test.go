@@ -19,8 +19,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
-// unifiedAdjModel tracks ground-truth state across all 5 Adjudicator caches
-// (history, bitmaps, columnar_seq, counters, streams & multi-Consumer) and
+// unifiedAdjModel tracks ground-truth state across all 4 Adjudicator caches
+// (history, bitmaps, counters, streams & multi-Consumer) and
 // verifies invariants J-1 (WAL replay == live store == model), C-1 (cache
 // byte/entry bounds & B-tree invariants), and D-1 (More == false completeness).
 type unifiedAdjModel struct {
@@ -41,9 +41,6 @@ type unifiedAdjModel struct {
 
 	// Bitmap chunk ground truth: chunkKey -> live bit offsets.
 	bitmaps map[string]map[uint16]bool
-
-	// Columnar sequence ground truth: seqKey -> highest assigned seq.
-	seqs map[string]uint64
 
 	// Counter ground truth: counterKey -> 3-state (taken, reserved, written).
 	counters map[string]*uCounter
@@ -142,7 +139,6 @@ func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 		histSizes: map[logentry.LSN]int64{},
 		histMax:   cfg.MaxHistoryBytes,
 		bitmaps:   map[string]map[uint16]bool{},
-		seqs:      map[string]uint64{},
 		counters:  map[string]*uCounter{},
 		streams:   map[logentry.StreamID]*uStream{},
 		consumers: map[uint64]*uConsumer{},
@@ -284,22 +280,6 @@ func (m *unifiedAdjModel) applyModelBitmapEdits(edits []commitrequest.BitmapEdit
 	}
 }
 
-// applyModelSeqDeletes clears seq counters deleted by mutations.
-func (m *unifiedAdjModel) applyModelSeqDeletes(mutations []logentry.Mutation) {
-	for _, mut := range mutations {
-		switch mut := mut.(type) {
-		case logentry.TableDelete:
-			delete(m.seqs, string(mut.Key))
-		case logentry.TableDeleteRange:
-			for k := range m.seqs {
-				if bytes.Compare([]byte(k), mut.Lower) >= 0 && (mut.Upper == nil || bytes.Compare([]byte(k), mut.Upper) < 0) {
-					delete(m.seqs, k)
-				}
-			}
-		}
-	}
-}
-
 // promoteModelDue promotes scheduled events whose visibleAt <= now across
 // all streams in the model.
 func (m *unifiedAdjModel) promoteModelDue(streamID logentry.StreamID, now int64) {
@@ -353,7 +333,7 @@ func (m *unifiedAdjModel) routeVisibleToConsumers(st *uStream, ve *uVisibleEvent
 	}
 }
 
-// verifyC1 checks cache byte/count bounds and B-tree invariants across all 5 caches.
+// verifyC1 checks cache byte/count bounds and B-tree invariants across all 4 caches.
 func (m *unifiedAdjModel) verifyC1() {
 	m.t.Helper()
 	a := m.a
@@ -368,9 +348,6 @@ func (m *unifiedAdjModel) verifyC1() {
 	}
 	verifyTreeInvariants(m.t, &a.bitmaps.cuts)
 
-	if len(a.seqs.entries) > a.seqs.max {
-		m.t.Fatalf("C-1 violation: len(seqs.entries)=%d > max=%d", len(a.seqs.entries), a.seqs.max)
-	}
 	if len(a.counters.held) > a.counters.max {
 		m.t.Fatalf("C-1 violation: len(counters.held)=%d > max=%d", len(a.counters.held), a.counters.max)
 	}
@@ -384,7 +361,7 @@ func (m *unifiedAdjModel) verifyC1() {
 }
 
 // verifyJ1 checks that replaying every WAL entry from LSN 1..last onto a fresh
-// store equals the live chunkStore byte-for-byte, and that bitmaps, seqs, and
+// store equals the live chunkStore byte-for-byte, and that bitmaps and
 // counter values in the live store agree with the model.
 func (m *unifiedAdjModel) verifyJ1() {
 	m.t.Helper()
@@ -423,24 +400,6 @@ func (m *unifiedAdjModel) verifyJ1() {
 			if !ch.Contains(b) {
 				m.t.Fatalf("J-1 violation: bitmap key %x missing bit %d", []byte(k), b)
 			}
-		}
-	}
-
-	// Verify columnar_seq counters in liveKV match model.seqs.
-	for k, wantSeq := range m.seqs {
-		raw, ok := liveKV[k]
-		if wantSeq == 0 {
-			if ok {
-				m.t.Fatalf("J-1 violation: seq key %x exists in store after reset", []byte(k))
-			}
-			continue
-		}
-		if !ok {
-			m.t.Fatalf("J-1 violation: seq key %x missing from store, want %d", []byte(k), wantSeq)
-		}
-		got, err := decodeSeqCounter(raw)
-		if err != nil || got != wantSeq {
-			m.t.Fatalf("J-1 violation: seq key %x = %d (%v), want %d", []byte(k), got, err, wantSeq)
 		}
 	}
 }
@@ -538,17 +497,17 @@ func (m *unifiedAdjModel) recordDeliveries(cid uint64, ds []commitrequest.Delive
 	}
 }
 
-// TestUnifiedAdjudicator5CacheModel exercises all 5 Adjudicator caches and
+// TestUnifiedAdjudicator4CacheModel exercises all 4 Adjudicator caches and
 // multi-Consumer state together under tight per-cache Config budgets, verifying
 // J-1, C-1, and D-1 across multiple PRNG seeds, including StreamExtend,
 // SettleExtend, same-batch counter delete+restore, and WORKQUEUE detachDropped.
-func TestUnifiedAdjudicator5CacheModel(t *testing.T) {
+func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 	const (
 		limitsStream    logentry.StreamID = 10
 		workQueueStream logentry.StreamID = 20
 		latestMicros    int64             = 253402300799999999
 	)
-	var seenHistoryLimit, seenConflict, seenBitmapEvict, seenSeqEvict, seenCounterFlush, seenCounterDeleted, seenStreamExtend, seenSettleExtend, seenDetachDropped int
+	var seenHistoryLimit, seenConflict, seenBitmapEvict, seenCounterFlush, seenCounterDeleted, seenStreamExtend, seenSettleExtend, seenDetachDropped int
 
 	for seed := range uint64(3) {
 		rng := rand.New(rand.NewPCG(seed+100, 0x517cc1b727220a95))
@@ -558,7 +517,6 @@ func TestUnifiedAdjudicator5CacheModel(t *testing.T) {
 			MaxHeldCounters:       4,
 			FlushCounters:         2,
 			MaxBitmapCacheBytes:   1024,
-			MaxSeqCounters:        2,
 			MaxStreamCacheBytes:   2048,
 			MaxConsumerSchedBytes: 2048,
 		})
@@ -595,18 +553,10 @@ func TestUnifiedAdjudicator5CacheModel(t *testing.T) {
 			}
 		}
 
-		// Pre-build keys for bitmaps, seqs, and counters.
+		// Pre-build keys for bitmaps and counters.
 		bmKeys := make([][]byte, 12)
 		for i := range bmKeys {
 			bmKeys[i] = fmt.Appendf(nil, "\x02bm-%03d", i)
-		}
-		seqKeys := make([][]byte, 5)
-		for i := range seqKeys {
-			sk, err := keyspace.ColumnarSeqKey(uint64(500+i), keyspace.NoTenant())
-			if err != nil {
-				t.Fatal(err)
-			}
-			seqKeys[i] = sk
 		}
 		ctrKeys := make([][]byte, 7)
 		for i := range ctrKeys {
@@ -619,10 +569,10 @@ func TestUnifiedAdjudicator5CacheModel(t *testing.T) {
 		}
 		tenants := []string{"", "t-a", "t-b", "t-c", "t-d"}
 
-		// Run mixed operations across all 5 caches.
+		// Run mixed operations across all 4 caches.
 		for step := range 120 {
 			switch rng.IntN(10) {
-			case 0, 1:
+			case 0, 1, 2:
 				// Bitmap edits + occasional OCC read check on bitmap key.
 				idx := rng.IntN(len(bmKeys))
 				k := bmKeys[idx]
@@ -676,59 +626,6 @@ func TestUnifiedAdjudicator5CacheModel(t *testing.T) {
 					case BeforeFloor:
 					}
 				case BuildAgain, Unknown:
-				}
-
-			case 2:
-				// ColumnarAppend monotonic seq allocation + occasional reset via TableDelete.
-				idx := rng.IntN(len(seqKeys))
-				sk := seqKeys[idx]
-				if rng.IntN(6) == 0 {
-					// Reset counter with TableDelete.
-					req := Request{
-						Snapshot:  m.j.last,
-						Writes:    []Range{Point(sk)},
-						Mutations: []logentry.Mutation{logentry.TableDelete{Key: sk}},
-						Catalog:   m.a.catalog,
-					}
-					ans, err := m.a.Commit(t.Context(), req)
-					if err != nil || ans.Kind != Committed {
-						t.Fatalf("seed %d step %d seq reset: %+v %v", seed, step, ans, err)
-					}
-					m.a.Release(ans.LSN)
-					m.applyModelSeqDeletes(req.Mutations)
-					m.recordHistory(ans.LSN, req.Writes)
-				} else {
-					nRows := 1 + rng.IntN(3)
-					ts := make([]int64, nRows)
-					rows := make([][]byte, nRows)
-					for r := range nRows {
-						ts[r] = int64(step + r + 1)
-						rows[r] = []byte{byte(r + 1)}
-					}
-					req := Request{
-						Snapshot: m.j.last,
-						ColumnarAppends: []commitrequest.ColumnarAppend{{
-							ColumnarAppend: logentry.ColumnarAppend{
-								TableID:           uint64(500 + idx),
-								TimeIndexColumnID: 1,
-								Columns:           []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: 1}},
-								Timestamps:        ts,
-								Rows:              rows,
-							},
-							SeqKey: sk,
-						}},
-						Catalog: m.a.catalog,
-					}
-					ans, err := m.a.Commit(t.Context(), req)
-					if err != nil || ans.Kind != Committed {
-						t.Fatalf("seed %d step %d seq append: %+v %v", seed, step, ans, err)
-					}
-					m.a.Release(ans.LSN)
-					m.seqs[string(sk)] += uint64(nRows)
-					m.recordHistory(ans.LSN, nil)
-					if m.a.seqs.floor > 0 {
-						seenSeqEvict++
-					}
 				}
 
 			case 3, 4:
@@ -1156,10 +1053,10 @@ func TestUnifiedAdjudicator5CacheModel(t *testing.T) {
 		m.verifyJ1()
 	}
 
-	if seenHistoryLimit == 0 || seenConflict == 0 || seenBitmapEvict == 0 || seenSeqEvict == 0 || seenCounterFlush == 0 ||
+	if seenHistoryLimit == 0 || seenConflict == 0 || seenBitmapEvict == 0 || seenCounterFlush == 0 ||
 		seenCounterDeleted == 0 || seenStreamExtend == 0 || seenSettleExtend == 0 || seenDetachDropped == 0 {
-		t.Fatalf("insufficient 5-cache coverage: historyLimit=%d conflict=%d bmEvict=%d seqEvict=%d ctrFlush=%d ctrDel=%d streamExt=%d settleExt=%d detachDrop=%d",
-			seenHistoryLimit, seenConflict, seenBitmapEvict, seenSeqEvict, seenCounterFlush, seenCounterDeleted, seenStreamExtend, seenSettleExtend, seenDetachDropped)
+		t.Fatalf("insufficient 4-cache coverage: historyLimit=%d conflict=%d bmEvict=%d ctrFlush=%d ctrDel=%d streamExt=%d settleExt=%d detachDrop=%d",
+			seenHistoryLimit, seenConflict, seenBitmapEvict, seenCounterFlush, seenCounterDeleted, seenStreamExtend, seenSettleExtend, seenDetachDropped)
 	}
 }
 
@@ -1574,7 +1471,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 // to deterministically pause Commit workers in Window W1 (after preload, before
 // serial) and Window W2 (after decide appends promoteDue or detachDropped and
 // returns retry=true), interleaving concurrent commits and Alone runs that
-// advance all 5 cache floors before resuming.
+// advance all 4 cache floors before resuming.
 func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 	const (
 		limitsStream    logentry.StreamID = 50
@@ -1587,7 +1484,6 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		MaxHeldCounters:       3,
 		FlushCounters:         2,
 		MaxBitmapCacheBytes:   400,
-		MaxSeqCounters:        1,
 		MaxStreamCacheBytes:   4096,
 		MaxConsumerSchedBytes: 2048,
 	})
@@ -1607,64 +1503,38 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 	bm0 := []byte("\x02bm-w-0")
 	bm1 := []byte("\x02bm-w-1")
 	bm2 := []byte("\x02bm-w-2")
-	seq0, err := keyspace.ColumnarSeqKey(700, keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
-	seq1, err := keyspace.ColumnarSeqKey(701, keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctr0, err := keyspace.AutoIncrementKey(800, 1, keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// --- Scenario 1: Window W1 (paused after preload before taking serial) ---
-	// Seed bm0, seq0, ctr0, then evict bm0/seq0 so worker must preload them.
+	// Seed bm0 and ctr0, then evict bm0 so worker must preload it.
 	{
 		ans, err := m.a.Commit(t.Context(), Request{
 			Snapshot:    m.j.last,
 			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{1}}},
-			ColumnarAppends: []commitrequest.ColumnarAppend{{
-				ColumnarAppend: logentry.ColumnarAppend{
-					TableID: 700, TimeIndexColumnID: 1,
-					Columns:    []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: 1}},
-					Timestamps: []int64{1}, Rows: [][]byte{{1}},
-				},
-				SeqKey: seq0,
-			}},
-			Catalog: m.a.catalog,
+			Catalog:     m.a.catalog,
 		})
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("seed W1: %+v %v", ans, err)
 		}
 		m.a.Release(ans.LSN)
 		m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{1}}}, nil)
-		m.seqs[string(seq0)] = 1
 
-		// Evict bm0 & seq0 from their caches before worker preloads.
+		// Evict bm0 from its cache before worker preloads.
 		for i := range 6 {
 			k := fmt.Appendf(nil, "\x02bm-evict-%02d", i)
 			a2, err := m.a.Commit(t.Context(), Request{
 				Snapshot:    m.j.last,
 				BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{uint16(i + 1)}}},
-				ColumnarAppends: []commitrequest.ColumnarAppend{{
-					ColumnarAppend: logentry.ColumnarAppend{
-						TableID: 701, TimeIndexColumnID: 1,
-						Columns:    []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: 1}},
-						Timestamps: []int64{int64(i + 1)}, Rows: [][]byte{{1}},
-					},
-					SeqKey: seq1,
-				}},
-				Catalog: m.a.catalog,
+				Catalog:     m.a.catalog,
 			})
 			if err != nil || a2.Kind != Committed {
 				t.Fatalf("evict W1 %d: %+v %v", i, a2, err)
 			}
 			m.a.Release(a2.LSN)
 			m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: k, Set: []uint16{uint16(i + 1)}}}, nil)
-			m.seqs[string(seq1)]++
 		}
 
 		// Pause worker W1 after preload before taking serial.
@@ -1672,22 +1542,14 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		workerReq := Request{
 			Snapshot:    m.j.last,
 			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{2}}},
-			ColumnarAppends: []commitrequest.ColumnarAppend{{
-				ColumnarAppend: logentry.ColumnarAppend{
-					TableID: 700, TimeIndexColumnID: 1,
-					Columns:    []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: 1}},
-					Timestamps: []int64{2}, Rows: [][]byte{{2}},
-				},
-				SeqKey: seq0,
-			}},
-			Catalog: m.a.catalog,
+			Catalog:     m.a.catalog,
 		}
 		pending := ctrl.StartCommit(t.Context(), "w1", func(ctx context.Context) (commitrequest.Answer, error) {
 			return m.a.Commit(ctx, workerReq)
 		})
 		<-pW1.Entered()
 
-		// Interleave an Alone run + concurrent commits advancing all 5 cache floors!
+		// Interleave an Alone run + concurrent commits advancing all 4 cache floors!
 		alone, err := m.a.Alone(t.Context())
 		if err != nil {
 			t.Fatalf("Alone during W1: %v", err)
@@ -1695,22 +1557,13 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		aloneAns, err := alone.Commit(t.Context(), Request{
 			Snapshot:    alone.LSN(),
 			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{3}}},
-			ColumnarAppends: []commitrequest.ColumnarAppend{{
-				ColumnarAppend: logentry.ColumnarAppend{
-					TableID: 700, TimeIndexColumnID: 1,
-					Columns:    []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: 1}},
-					Timestamps: []int64{3}, Rows: [][]byte{{3}},
-				},
-				SeqKey: seq0,
-			}},
-			Catalog: m.a.catalog,
+			Catalog:     m.a.catalog,
 		})
 		if err != nil || aloneAns.Kind != Committed {
 			t.Fatalf("Alone.Commit during W1: %+v %v", aloneAns, err)
 		}
 		m.a.Release(aloneAns.LSN)
 		m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{3}}}, nil)
-		m.seqs[string(seq0)]++
 
 		// Advance bitmap, seq, counter, stream, and history floors further while w1 is paused.
 		for i := range 5 {
@@ -1719,14 +1572,6 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 				Snapshot:    m.j.last,
 				Writes:      []Range{Point(k)},
 				BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{10}}},
-				ColumnarAppends: []commitrequest.ColumnarAppend{{
-					ColumnarAppend: logentry.ColumnarAppend{
-						TableID: 701, TimeIndexColumnID: 1,
-						Columns:    []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: 1}},
-						Timestamps: []int64{int64(100 + i)}, Rows: [][]byte{{1}},
-					},
-					SeqKey: seq1,
-				}},
 				StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 					Stream: limitsStream,
 					Event:  logentry.StreamEvent{EventID: m.nextEventID(), Type: "ev", Payload: []byte("push")},
@@ -1738,7 +1583,6 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			}
 			m.a.Release(pushAns.LSN)
 			m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: k, Set: []uint16{10}}}, nil)
-			m.seqs[string(seq1)]++
 		}
 		// Advance counter floor via TakeNumber flush across 4 counters.
 		for i := range 4 {
@@ -1748,7 +1592,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			}
 		}
 
-		// Resume w1: its stale preloaded bm0 & seq0 must trigger retry (W2) and merge cleanly.
+		// Resume w1: its stale preloaded bm0 must trigger retry (W2) and merge cleanly.
 		pW1.Release()
 		w1Ans, err := pending.Wait()
 		if err != nil || w1Ans.Kind != Committed {
@@ -1756,7 +1600,6 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		}
 		m.a.Release(w1Ans.LSN)
 		m.applyModelBitmapEdits(workerReq.BitmapEdits, nil)
-		m.seqs[string(seq0)]++
 		if ctrl.Count("w1", adjtest.WindowW2) == 0 {
 			t.Fatal("w1 did not retry through Window W2 after W1 cache floor advancement")
 		}

@@ -21,6 +21,10 @@ import (
 // unbuilt is the failure of an action that this server does not run.
 var unbuilt = failure{code: connect.CodeUnimplemented}
 
+// invalidRequest is the failure of a request that breaks a rule of its
+// statements.
+var invalidRequest = failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+
 // notFoundOf returns OBJECT_NOT_FOUND of the object name of the type
 // objectType.
 func notFoundOf(objectType, name string) failure {

@@ -56,8 +56,6 @@ const (
 	AlterAddLink
 	// AlterDropLink is DROP LINK <name>.
 	AlterDropLink
-	// AlterSetSettings is SET (<setting>, ...).
-	AlterSetSettings
 )
 
 // alterActionNames holds the words of each action of ALTER TABLE.
@@ -85,21 +83,17 @@ var alterActionNames = [...]string{
 	AlterDropTTL:           "DROP TTL",
 	AlterAddLink:           "ADD LINK",
 	AlterDropLink:          "DROP LINK",
-	AlterSetSettings:       "SET",
 }
 
 // String returns the words of the action a, such as "ADD COLUMN" or "ALTER
 // COLUMN ... SET DEFAULT".
 func (a AlterAction) String() string { return alterActionNames[a] }
 
-// AlterTable is ALTER TABLE <table> <action> [IN BACKGROUND] or ALTER TRAIL
-// <trail> <action> [IN BACKGROUND]. The action fills the fields that its
-// comment names, and leaves the others nil.
+// AlterTable is ALTER TABLE <table> <action> [IN BACKGROUND]. The action
+// fills the fields that its comment names, and leaves the others nil.
 type AlterTable struct {
-	At int
-	// Trail is true for ALTER TRAIL.
-	Trail bool
-	Name  *ObjectName
+	At   int
+	Name *ObjectName
 	// Action is the action, and ActionAt the offset of its first keyword.
 	Action   AlterAction
 	ActionAt int
@@ -131,8 +125,6 @@ type AlterTable struct {
 	// TTL is the expression of SET TTL of the table or of a column, and
 	// TTLSet the expression after SET of the TTL of a column.
 	TTL, TTLSet Expr
-	// Settings holds the (<setting>, ...) list of ALTER TABLE ... SET (...).
-	Settings []*Setting
 	// InBackground is true when the statement ends with IN BACKGROUND.
 	InBackground bool
 }
@@ -143,25 +135,12 @@ func (n *AlterTable) Pos() int { return n.At }
 // Kind returns statements.AlterTable.
 func (*AlterTable) Kind() statements.Kind { return statements.AlterTable }
 
-// alterTable parses ALTER { TABLE | TRAIL } <name> SET (<setting>, ...) or
-// ALTER { TABLE | TRAIL } <name> <action> [IN BACKGROUND].
+// alterTable parses ALTER TABLE <name> <action> [IN BACKGROUND].
 func (p *parser) alterTable() *AlterTable {
 	a := &AlterTable{At: p.advance().pos}
-	want := "the name of a table"
-	if p.acceptKeyword("TRAIL") {
-		a.Trail = true
-		want = "the name of a trail"
-	} else {
-		p.expectKeyword("TABLE")
-	}
-	a.Name = p.objectName(want)
-	if isWord(p.peek(), "SET") && p.peekAt(1).kind == tLParen {
-		a.ActionAt = p.expectKeyword("SET")
-		a.Action = AlterSetSettings
-		a.Settings = p.settings()
-		return a
-	}
-	p.alterAction(a, want)
+	p.expectKeyword("TABLE")
+	a.Name = p.objectName("the name of a table")
+	p.alterAction(a, "the name of a table")
 	return a
 }
 

@@ -2,7 +2,6 @@ package txn
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,8 +33,6 @@ type memSnapshot struct {
 	expired error
 	catalog *catalog.Version
 	gets    int
-	// rows holds the rows of the Append-Only tables, by table ID.
-	rows map[uint64][]ColumnarRow
 }
 
 // newSnapshot returns a snapshot at lsn with the keys of kv, each with its
@@ -87,53 +84,6 @@ func (s *memSnapshot) ScanReverse(lower, upper []byte, fn func(key, value []byte
 		}
 	}
 	return nil
-}
-
-// ScanColumnar calls fn with the rows of the table in the range of r, as
-// the Columnar Store gives them: sorted by the time and the sequence
-// number, which is the index of the row from 1, in the order of r, after
-// the place of After, in one batch.
-func (s *memSnapshot) ScanColumnar(r ColumnarRead, fn func(ColumnarBatch) error) error {
-	type row struct {
-		ColumnarRow
-		seq uint64
-	}
-	var rows []row
-	for i, x := range s.rows[r.Table] {
-		if (r.OneTenant && x.Tenant != r.Tenant) || x.Time < r.TimeMin || x.Time > r.TimeMax {
-			continue
-		}
-		rows = append(rows, row{x, uint64(i + 1)})
-	}
-	slices.SortStableFunc(rows, func(a, b row) int { return cmp.Compare(a.Time, b.Time) })
-	if r.Reverse {
-		slices.Reverse(rows)
-	}
-	if r.After {
-		rows = slices.DeleteFunc(rows, func(x row) bool {
-			c := cmp.Or(cmp.Compare(x.Time, r.AfterTime), cmp.Compare(x.seq, r.AfterSeq))
-			return (c <= 0 && !r.Reverse) || (c >= 0 && r.Reverse)
-		})
-	}
-	var b ColumnarBatch
-	for _, x := range rows {
-		b.Tenants, b.Times, b.Seqs, b.Values = append(b.Tenants, x.Tenant), append(b.Times, x.Time), append(b.Seqs, x.seq), append(b.Values, x.Value)
-	}
-	if r.Select != nil {
-		idx, err := r.Select(b)
-		if err != nil {
-			return err
-		}
-		var kept ColumnarBatch
-		for _, i := range idx {
-			kept.Tenants, kept.Times, kept.Seqs, kept.Values = append(kept.Tenants, b.Tenants[i]), append(kept.Times, b.Times[i]), append(kept.Seqs, b.Seqs[i]), append(kept.Values, b.Values[i])
-		}
-		b = kept
-	}
-	if len(b.Times) == 0 {
-		return nil
-	}
-	return fn(b)
 }
 
 func (s *memSnapshot) LSN() logentry.LSN { return s.lsn }

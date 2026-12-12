@@ -417,8 +417,7 @@ func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.V
 // the clock moved to now: it wakes the passes of the transitions of the
 // Streams, which make the scheduled events whose visible_at came visible,
 // delete the events whose max_age passed, and retire the positions that no
-// live event holds, and the pass of the TTL expiry of the Append-Only
-// tables. Then it waits until the executor of the node is quiet, so it
+// live event holds. Then it waits until the executor of the node is quiet, so it
 // returns after the entries of each task that had work were applied.
 func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	if n.leader == nil {
@@ -426,7 +425,6 @@ func (n *Node) AdvanceTransitions(_ context.Context, _ time.Time) error {
 	}
 	n.transitions.wake()
 	n.retirement.wake()
-	n.expiry.wake()
 	n.o.Executor.RunUntilQuiet()
 	return nil
 }

@@ -95,11 +95,6 @@ type Builder interface {
 	// when def has a rule on the changes that the definition of rows does
 	// not have, and that a commit cannot check without reads.
 	Rows(rows Rows, def *catalog.Table, changes []RowChange, before func(key []byte) ([]byte, bool, error), w RowWriter) error
-	// Append returns the canonical value of a row that the transaction
-	// appended to the Append-Only table old, built again for def, the
-	// definition of the same table at the commit. name is the name of the
-	// table with its namespace, for the errors.
-	Append(old, def *catalog.Table, name string, value []byte) ([]byte, error)
 	// Counter reports whether the table def keeps the counter at key: the
 	// counter of an AUTO_INCREMENT column, or the counter of the row IDs
 	// of the table.
@@ -428,15 +423,6 @@ func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
 		}
 	}
 	return Conflicted{}, false, nil
-}
-
-// tableName returns the name of the table id with its namespace, as
-// UseTable recorded it, or "" when no statement used the table.
-func (t *Tx) tableName(id catalog.ObjectID) string {
-	if c := t.definitionRead(id, -1); c.Named {
-		return c.Name.Schema + "." + c.Name.Object
-	}
-	return ""
 }
 
 // firstUse returns the first statement that used the definition of the

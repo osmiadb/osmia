@@ -223,7 +223,7 @@ func TestExplainShowsEachPath(t *testing.T) {
 			rows := func(rs ...*osmiav1.Row) []*osmiav1.Row { return rs }
 			check := func(table, col string) *osmiav1.Row {
 				row := readOf(table, col)
-				row.Values[7] = nullValue()
+				row.Values[6] = nullValue()
 				return row
 			}
 			for _, q := range []struct {

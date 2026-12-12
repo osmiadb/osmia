@@ -176,11 +176,6 @@ statements {
   result {}
 }
 statements {
-  name: "CREATE APPEND ONLY TABLE"
-  class: "ddl"
-  result {}
-}
-statements {
   name: "ALTER TABLE"
   class: "ddl"
   result {}
@@ -320,3 +315,4 @@ statements {
 retired: "CREATE INDEX"
 retired: "ALTER INDEX"
 retired: "DROP INDEX"
+retired: "CREATE APPEND ONLY TABLE"

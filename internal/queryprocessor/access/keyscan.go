@@ -32,9 +32,6 @@ const (
 	UniqueKey
 	// IndexKey is an index of the table.
 	IndexKey
-	// TimeIndexKey is the TIME INDEX of an Append-Only table: the range of
-	// the time index values of its rows.
-	TimeIndexKey
 )
 
 // Key is a key of a table that a scan reads the rows with. ID is the ID of

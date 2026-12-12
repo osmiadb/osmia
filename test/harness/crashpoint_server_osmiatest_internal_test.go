@@ -492,7 +492,7 @@ func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
 		totalStats.metaAheadRuns += u.stats.metaAheadRuns
 		totalStats.scheduledPromoted += u.stats.scheduledPromoted
 		totalStats.consumerRedeliver += u.stats.consumerRedeliver
-		totalStats.threeStoreRechkpts += u.stats.threeStoreRechkpts
+		totalStats.atomicWriteRechkpts += u.stats.atomicWriteRechkpts
 	}
 	sc.uniqueMu.Unlock()
 	t.Logf("ops=%d checked=%d unique=%d stats=%+v", len(ops), checked, uniqueCount, totalStats)
@@ -505,7 +505,7 @@ func TestNodeResumptionProbesExerciseAllFiveProbes(t *testing.T) {
 	if totalStats.consumerRedeliver == 0 {
 		t.Errorf("expected at least one consumer cold-start redelivery (DeliverCount >= 2) in Probe 4, got 0")
 	}
-	if totalStats.threeStoreRechkpts == 0 {
-		t.Errorf("expected at least one 3-store atomic Tx + re-checkpoint in Probe 5, got 0")
+	if totalStats.atomicWriteRechkpts == 0 {
+		t.Errorf("expected at least one atomic Tx of a row and an event + re-checkpoint in Probe 5, got 0")
 	}
 }

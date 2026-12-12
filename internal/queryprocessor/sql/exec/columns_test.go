@@ -5,6 +5,9 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -74,4 +77,19 @@ func TestAStatementUsesTheColumnsThatItNames(t *testing.T) {
 			t.Errorf("%s: uses %+v, want %+v", c.sql, u.use, c.use)
 		}
 	}
+}
+
+// bindPlan returns the plan of the statement sql over the table tbl.
+func bindPlan(t *testing.T, tbl *catalog.Table, sql string) plan.Plan {
+	t.Helper()
+	parsed, perr := syntax.Parse(sql)
+	if perr != nil {
+		t.Fatalf("parse %q: %v", sql, perr)
+	}
+	c := oneTable{t: tbl}
+	s, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{})
+	if err != nil {
+		t.Fatalf("bind %q: %v", sql, err)
+	}
+	return plan.Build(s.Statement)
 }

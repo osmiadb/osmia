@@ -47,17 +47,12 @@ const defectNoConflictCheck = "commit_without_conflict_check"
 // so that the counter holds each number of t at the commit. The key of a
 // counter is no write of the request: no transaction reads it.
 //
-// The request has the Columnar mutations of t, and the writes of their
-// conflicts, as columnarWrites.request says. Those of PURGE TENANT depend on
-// the tables of the catalog, as a delete of ranges does, and BuildAgain
-// builds them again.
-//
 // When t writes the record of an idempotency key, the request has its mark,
 // and the key of the record is a write of the request. When t wrote nothing
 // else, the key of the record is the only read of the request, and t checks
 // no precondition, as a transaction that only reads commits nothing to check.
 func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
-	if t.writes.empty() && t.columnar.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.record != nil {
+	if t.writes.empty() && len(t.counterOrder) == 0 && len(t.streamOps) == 0 && t.record != nil {
 		req = commitrequest.Request{Snapshot: t.snapshot.LSN(), Reads: []commitrequest.Range{commitrequest.Point(t.record.Key)}, Catalog: t.snapshot.Catalog().Version()}
 		t.addRecord(&req)
 		t.checked, t.onlyRecord = nil, true
@@ -82,9 +77,6 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		return req, failure, nil
 	}
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
-	if err := t.columnarRequest(&req, writesOver{t: t, state: t.snapshot}, t.Catalog()); err != nil {
-		return commitrequest.Request{}, nil, err
-	}
 	req.BitmapEdits = t.writes.bitmapEdits()
 	if t.gaveIDs {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
@@ -103,7 +95,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // t built again with the catalog of the state s, whose decoded catalog is v.
 // The commit calls it when the catalog of req is older than the last catalog
 // that the Adjudicator committed. t can be closed. b builds the writes of the
-// rows and of the appends again.
+// rows again.
 //
 // The catalog is the one that a statement of t would read on s: the catalog
 // of v, or the catalog of the writes of t over s when t wrote a key of the
@@ -124,8 +116,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 //
 // Then it builds again, with that catalog, the writes of the rows of each
 // table whose definition changed, as buildRows says, the counters that
-// the catalog keeps, the rows that t appended to each Append-Only table
-// whose definition changed, and each delete of ranges that depends on the
+// the catalog keeps, and each delete of ranges that depends on the
 // catalog. The other writes stay. The catalog version of the new request is
 // the version of v. The reads, and whether the request changes the
 // catalog, stay: the key of a row is no key of the catalog, and the ranges
@@ -197,9 +188,6 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	if err := t.buildRows(c, before, b); err != nil {
 		return commitrequest.Request{}, err
 	}
-	if err := t.columnar.buildAgain(t, c, b); err != nil {
-		return commitrequest.Request{}, err
-	}
 	if err := t.acct.Err(); err != nil {
 		return commitrequest.Request{}, err
 	}
@@ -210,10 +198,6 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	req.Marks = marks
 	req.Mutations, req.Writes = t.writes.mutations(t.writes.keys(nil, nil))
 	req.BitmapEdits = t.writes.bitmapEdits()
-	req.ColumnarDeletes, req.ColumnarAppends = nil, nil
-	if err := t.columnarRequest(&req, view, c); err != nil {
-		return commitrequest.Request{}, err
-	}
 	if t.record != nil {
 		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
 	}
@@ -224,23 +208,6 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	req.StreamOps = ops
 	req.Catalog = v.Version()
 	return req, nil
-}
-
-// columnarRequest adds to req the Columnar mutations of t and the ranges of
-// their conflicts, with the tables of the catalog c of the state view when t
-// purged a tenant, as columnarWrites.request says.
-func (t *Tx) columnarRequest(req *commitrequest.Request, view State, c catalog.Reader) error {
-	if t.columnar.empty() {
-		return nil
-	}
-	var tabs []*catalog.Table
-	if len(t.columnar.purges) > 0 {
-		var err error
-		if tabs, _, err = objects(view, c); err != nil {
-			return err
-		}
-	}
-	return t.columnar.request(req, tabs)
 }
 
 // addRecord adds to req the mark of the record of the idempotency key of t,

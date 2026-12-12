@@ -176,7 +176,7 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 
 			check := func(table, keyType, name, col string) *osmiav1.Row {
 				row := keyRead(table, keyType, name, col)
-				row.Values[7] = nullValue()
+				row.Values[6] = nullValue()
 				return row
 			}
 			target := check("shelves", "PRIMARY_KEY", "", "id")

@@ -25,8 +25,6 @@ import (
 //   - The removal of the expired records of the idempotency keys
 //     (Maintenance) reads and removes one chunk of the records each, as the
 //     Removal of the Query Processor says.
-//   - The TTL expiry of the Append-Only tables (Autonomous) expires the days
-//     of one Data Shard each, as columnar.go says.
 //   - The transitions of the Streams and of their Consumers (Autonomous),
 //     and the retirement of the positions of the Streams (Maintenance), run
 //     one request each, as streams.go says.

@@ -108,22 +108,6 @@ func TestAFailedStepOfTheTasksOfTheStreamsStopsTheProcess(t *testing.T) {
 	})
 }
 
-// A step of the TTL expiry that meets a definition in the catalog of Meta
-// that does not decode stops the process through the stop function of the
-// node.
-func TestAFailedStepOfTheTTLExpiryStopsTheProcess(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		n, calls := failingNode(t, nil)
-		commitMetaCatalog(t, n, []logentry.Mutation{logentry.TablePut{Key: catalog.DescriptorKey(columnarTableID), Value: []byte{0xff}}})
-		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if got := calls.with("read the TTLs of the Append-Only tables"); len(got) != 1 {
-			t.Errorf("the stops are %v, want one of the TTL expiry", calls.errs)
-		}
-	})
-}
-
 // Close of the node waits for the dispatcher that the Close of its last
 // worker closes, while a step of the dispatcher runs: the hook holds the
 // step, which runs on a goroutine of the test, and the Close of the worker,
@@ -222,17 +206,6 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 				id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 				emitEvents(t, n, def.ID, *def, "", 1)
 				return func() { deliverOne(t, n, def.ID, id) }, func() bool { return deadLetters(t, n, id) == 1 }
-			},
-		},
-		{
-			// The day expires at the move.
-			name: "the TTL expiry",
-			pass: func(n *Node) *shardPass { return &n.expiry },
-			move: 30 * time.Hour,
-			work: func(t *testing.T, n *Node) (func(), func() bool) {
-				createAppendOnlyTable(t, n, 24*time.Hour)
-				appendEvents(t, n, start.Add(time.Hour))
-				return func() {}, func() bool { return len(partitionsOf(t, n)) == 0 }
 			},
 		},
 	} {

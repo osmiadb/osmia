@@ -113,9 +113,6 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 	if pp.DeadLetters != nil {
 		return r.deadLetterSelectPage(pp, hasTok, tok, page, env, out)
 	}
-	if pp.KeyOrder != plan.NoKeyOrder && pp.Scan.Time != nil {
-		return r.runTimeKeyOrderPage(pp, hasTok, tok, page, env, out)
-	}
 	if pp.KeyOrder != plan.NoKeyOrder {
 		if bp := pp.Scan.Bitmap; bp != nil {
 			if bp.CrossLinkOrder != nil {
@@ -373,7 +370,7 @@ func scanKeyColumnPositions(def *catalog.Table, k access.Key) []int {
 				break
 			}
 		}
-	case access.IndexKey, access.TimeIndexKey:
+	case access.IndexKey:
 	}
 	out := make([]int, len(ids))
 	for i, id := range ids {

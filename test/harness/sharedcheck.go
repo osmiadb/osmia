@@ -389,9 +389,6 @@ func (c *txChecker) extractStmtsScope(i int, stmts []syntax.Statement) *objectSc
 		}
 	}
 	if req := c.ops[i].Request; req != nil {
-		for _, a := range req.Appends {
-			addTable(a.Table)
-		}
 		for _, em := range req.Emits {
 			s.streams[em.Stream] = true
 		}

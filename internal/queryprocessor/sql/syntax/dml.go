@@ -166,17 +166,11 @@ func (p *parser) delete() *Delete {
 	return d
 }
 
-// truncateTable parses TRUNCATE TABLE <table> and TRUNCATE TRAIL <trail>.
+// truncateTable parses TRUNCATE TABLE <table>.
 func (p *parser) truncateTable() *TruncateTable {
 	tr := &TruncateTable{At: p.advance().pos}
-	want := "the name of a table"
-	if p.acceptKeyword("TRAIL") {
-		tr.Trail = true
-		want = "the name of a trail"
-	} else {
-		p.expectKeyword("TABLE")
-	}
-	tr.Table = p.objectName(want)
+	p.expectKeyword("TABLE")
+	tr.Table = p.objectName("the name of a table")
 	return tr
 }
 

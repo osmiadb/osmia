@@ -56,7 +56,6 @@ func TestWorldPlanASTAndOverlayScriptsParse(t *testing.T) {
 				checkParseSQL(t, quad.Name+" True Indexed", quad.TrueBranch.Indexed)
 				checkParseSQL(t, quad.Name+" False Indexed", quad.FalseBranch.Indexed)
 				checkParseSQL(t, quad.Name+" Null Indexed", quad.NullBranch.Indexed)
-				checkParseSQL(t, quad.Name+" RowFallback", quad.RowFallback)
 			}
 			for _, tn := range []string{"", "t1"} {
 				for _, sc := range w.TxOverlayScripts(tn) {

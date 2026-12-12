@@ -33,17 +33,6 @@
 // Request. Internal monotonic row IDs (TakeRowID) use Counter marks without
 // enqueueing SaveNumbers on interactive transactions.
 //
-// The rows of the Append-Only tables are in the Columnar Store. A
-// transaction reads the rows of its snapshot with its own appends and
-// deletions over them, and its commit request carries those as Columnar
-// mutations (columnar.go). A scan gives the rows in the order of their time
-// index values and sequence numbers. The rows that the transaction appended
-// have no sequence number before the commit: a scan places them after every
-// row of the snapshot with the same time index value, in the order of
-// their appends, and numbers them after the highest sequence number of
-// their table and tenant at the snapshot. Those numbers are the place of a
-// row in the scans of the transaction alone, and never reach the commit.
-//
 // A transaction keeps its operations on the Streams, such as the events of
 // EMIT, until its commit, and the request of the commit builds them with its
 // catalog: streams.go has the rules.
@@ -100,9 +89,6 @@ type Snapshot interface {
 	// Cursor returns a Cursor of the state. The caller closes it before the
 	// snapshot.
 	Cursor() (Cursor, error)
-	// ColumnarSnapshot reads the rows of the Append-Only tables at the
-	// state.
-	ColumnarSnapshot
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream id in the state.
 	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
@@ -160,8 +146,6 @@ type Tx struct {
 	// statement checked, and the first such statement.
 	truncated     map[catalog.ObjectID]truncation
 	truncatedDefs []truncatedDef
-	// columnar holds the writes of tx to the Append-Only tables.
-	columnar columnarWrites
 	// lead gives the object IDs of the new objects of tx, and the numbers
 	// of the counters.
 	lead Leader
@@ -316,7 +300,7 @@ func (t *Tx) Writes() []logentry.Mutation {
 // WroteNothing reports whether t wrote nothing, writes no record of an
 // idempotency key, writes no counter, and has no operation on a Stream.
 func (t *Tx) WroteNothing() bool {
-	return t.writes.empty() && t.columnar.empty() && t.record == nil && len(t.counterOrder) == 0 && len(t.streamOps) == 0
+	return t.writes.empty() && t.record == nil && len(t.counterOrder) == 0 && len(t.streamOps) == 0
 }
 
 // Record makes the commit of t write the record of an idempotency key: the
@@ -1154,11 +1138,6 @@ func (t *Tx) Recount() error {
 	writes += t.streamBytes
 	for _, u := range t.counterOrder {
 		writes += int64(len(u.mark.Key) + counterSize(u.mark))
-	}
-	for _, g := range t.columnar.order {
-		for i, p := range g.points {
-			writes += int64(len(p) + len(g.values[i]))
-		}
 	}
 	for _, r := range t.reads.reads {
 		reads += r.size()

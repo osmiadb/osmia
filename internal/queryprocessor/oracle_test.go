@@ -214,7 +214,7 @@ func checkTLPQuad(t *testing.T, e *multiEnv, quad querygen.TLPQuad) {
 		return
 	}
 
-	// Aggregate TLP: sum per group key (k, count(*), sum(n)) across T/F/N == orig.
+	// Aggregate TLP: sum per group key (key, count(*), sum) across T/F/N == orig.
 	type aggSum struct{ cnt, sum int64 }
 	collect := func(rows [][]types.Value) map[int64]aggSum {
 		m := map[int64]aggSum{}
@@ -241,15 +241,6 @@ func checkTLPQuad(t *testing.T, e *multiEnv, quad querygen.TLPQuad) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("TLP aggregate %s: T+F+N %v != orig %v", quad.Name, got, want)
-	}
-	if quad.RowFallback != "" {
-		fbRes, err := execMultiAndRefQuery(t, e, quad.Tenant, quad.RowFallback)
-		if err != nil {
-			t.Fatalf("TLP %s RowFallback failed: %v", quad.Name, err)
-		}
-		if !rowsMultisetEqual(orig.Rows, fbRes.Rows) {
-			t.Fatalf("TLP %s vectorized groupColumns (%v) != row-by-row group (%v)", quad.Name, orig.Rows, fbRes.Rows)
-		}
 	}
 }
 
@@ -478,8 +469,8 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 }
 
 // Oracle 3: Multi-Epoch Online Schema Evolution + Deterministic Race-Free
-// Batch.Fit 4-Branch BuildAgain Oracle (alter_rows_built_again,
-// alter_appends_built_again, OBJECT_NOT_FOUND, DefinitionChanged / ErrNewRule).
+// Batch.Fit 3-Branch BuildAgain Oracle (alter_rows_built_again,
+// OBJECT_NOT_FOUND, DefinitionChanged / ErrNewRule).
 func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 	// Part A: Multi-epoch evolution across all 8 ALTER TABLE steps on MultiCluster vs Ref.
 	t.Run("MultiEpochEvolution", func(t *testing.T) {
@@ -510,10 +501,8 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				e.execTenant(tn, twinStepsQP(w.EpochInsert(tn)...)...)
 			}
 
-			// Verify OriginDefault preservation right after ADD COLUMN ... DEFAULT,
-			// and confirm a nullable default-bearing Append-Only column preserves
-			// OriginDefault on pre-ADD COLUMN rows while keeping post-ADD COLUMN
-			// explicit NULL rows as NULL across both MultiCluster and Ref.
+			// Verify OriginDefault preservation right after ADD COLUMN ... DEFAULT
+			// across both MultiCluster and Ref.
 			if ev.Name == "ADD_COLUMN_DEFAULT_OriginDefault" {
 				// Pre-existing row id=1 must carry OriginDefault 42; explicitly inserted rows have >= 100.
 				res, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT id, extra_gen FROM %s WHERE id = 1", w.TableName("items", querygen.RepIndexed)))
@@ -522,50 +511,6 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				}
 				if len(res.Rows) != 1 || res.Rows[0][1].AsInt64() != 42 {
 					t.Fatalf("OriginDefault on pre-existing KV row id=1 = %v, want 42", res.Rows)
-				}
-				aoRes, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT min(extra_gen) FROM %s", w.TableName("ao_shared", querygen.RepIndexed)))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(aoRes.Rows) != 1 || aoRes.Rows[0][0].AsInt64() != 99 {
-					t.Fatalf("OriginDefault on pre-existing Append-Only rows = %v, want 99", aoRes.Rows)
-				}
-
-				aoI := w.TableName("ao_shared", querygen.RepIndexed)
-				aoP := w.TableName("ao_shared", querygen.RepPlain)
-				e.ddl(
-					step(fmt.Sprintf("ALTER TABLE %s ADD COLUMN opt_gen Nullable(INT64) DEFAULT 55", aoI)),
-					step(fmt.Sprintf("ALTER TABLE %s ADD COLUMN opt_gen Nullable(INT64) DEFAULT 55", aoP)),
-				)
-				// Append both a row taking the default (55) and a row passing explicit NULL.
-				e.execShared(
-					step(fmt.Sprintf("INSERT INTO %s (at, k, s) VALUES (TIMESTAMP '2026-03-08T00:00:00Z', 1, 'ao_def_row')", aoI)),
-					step(fmt.Sprintf("INSERT INTO %s (at, k, s) VALUES (TIMESTAMP '2026-03-08T00:00:00Z', 1, 'ao_def_row')", aoP)),
-					step(fmt.Sprintf("INSERT INTO %s (at, k, s, opt_gen) VALUES (TIMESTAMP '2026-03-08T00:01:00Z', 2, 'ao_null_row', NULL)", aoI)),
-					step(fmt.Sprintf("INSERT INTO %s (at, k, s, opt_gen) VALUES (TIMESTAMP '2026-03-08T00:01:00Z', 2, 'ao_null_row', NULL)", aoP)),
-				)
-				for _, tbl := range []string{aoI, aoP} {
-					preRes, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT count(*), min(opt_gen), max(opt_gen) FROM %s WHERE at < TIMESTAMP '2026-03-08T00:00:00Z'", tbl))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if len(preRes.Rows) != 1 || preRes.Rows[0][0].AsInt64() == 0 || preRes.Rows[0][1].AsInt64() != 55 || preRes.Rows[0][2].AsInt64() != 55 {
-						t.Fatalf("%s pre-ADD COLUMN opt_gen = %v, want OriginDefault 55", tbl, preRes.Rows)
-					}
-					defRes, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT opt_gen FROM %s WHERE s = 'ao_def_row'", tbl))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if len(defRes.Rows) != 1 || defRes.Rows[0][0].IsNull() || defRes.Rows[0][0].AsInt64() != 55 {
-						t.Fatalf("%s post-ADD COLUMN default row opt_gen = %v, want 55", tbl, defRes.Rows)
-					}
-					nullRes, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT opt_gen FROM %s WHERE s = 'ao_null_row'", tbl))
-					if err != nil {
-						t.Fatal(err)
-					}
-					if len(nullRes.Rows) != 1 || !nullRes.Rows[0][0].IsNull() {
-						t.Fatalf("%s post-ADD COLUMN explicit NULL row opt_gen = %v, want NULL", tbl, nullRes.Rows)
-					}
 				}
 			}
 
@@ -606,14 +551,12 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 		}
 	})
 
-	// Part B: Deterministic race-free Batch.Fit / Begin.Fit 4-branch BuildAgain coverage.
-	t.Run("DeterministicFitBuildAgain4Branches", func(t *testing.T) {
+	// Part B: Deterministic race-free Batch.Fit / Begin.Fit 3-branch BuildAgain coverage.
+	t.Run("DeterministicFitBuildAgain3Branches", func(t *testing.T) {
 		e := newEnv(t, true)
 		p := e.start(t, &fixedClock{t0})
-		p.adj = &columnarAlterAdjudicator{Adjudicator: p.adj, views: e.machine.Views()}
 		batch(t, p,
 			step("CREATE TABLE kv_ba (id INT64, v INT64, drop_me Nullable(INT64), def_col INT64 DEFAULT 10, PRIMARY KEY (id), INDEX (v))"),
-			step("CREATE APPEND ONLY TABLE ao_ba (at TIMESTAMP, k INT64, TIME INDEX (at), INDEX (k))"),
 		)
 		batch(t, p, step("INSERT INTO kv_ba (id, v, drop_me) VALUES (1, 100, 1)"))
 
@@ -646,33 +589,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			t.Fatalf("Branch 1 rows after BuildAgain = %v, want added_kv=77 on both rows", got.Rows)
 		}
 
-		// Branch 2: alter_appends_built_again (concurrent ADD COLUMN ... DEFAULT on Append-Only via Batch.Fit).
-		appendsBefore := testport.SceneCount("alter_appends_built_again")
-		injected = false
-		_, _, err = p.ExecuteBatch(t.Context(), Batch{
-			Steps: []Step{
-				step("INSERT INTO ao_ba (at, k) VALUES (TIMESTAMP '2026-03-01T00:00:00Z', 5)"),
-			},
-			Fit: func(BatchResult) error {
-				if !injected {
-					injected = true
-					batch(t, p, step("ALTER TABLE ao_ba ADD COLUMN added_ao INT64 DEFAULT 88"))
-				}
-				return nil
-			},
-		})
-		if err != nil {
-			t.Fatalf("Branch 2 (alter_appends_built_again) failed: %v", err)
-		}
-		if osmiatestActive && testport.SceneCount("alter_appends_built_again") <= appendsBefore {
-			t.Fatalf("Branch 2: alter_appends_built_again scene count did not increment (%d -> %d)", appendsBefore, testport.SceneCount("alter_appends_built_again"))
-		}
-		gotAO := query(t, p, "SELECT k, added_ao FROM ao_ba ORDER BY at")
-		if len(gotAO.Rows) != 1 || gotAO.Rows[0][1].AsInt64() != 88 {
-			t.Fatalf("Branch 2 rows after BuildAgain = %v, want added_ao=88", gotAO.Rows)
-		}
-
-		// Branch 3: OBJECT_NOT_FOUND (Batch.Fit drops a column written by the batch).
+		// Branch 2: OBJECT_NOT_FOUND (Batch.Fit drops a column written by the batch).
 		injected = false
 		_, _, err = p.ExecuteBatch(t.Context(), Batch{
 			Steps: []Step{
@@ -687,10 +604,10 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			},
 		})
 		if errorReason(err) != reasons.ObjectNotFound {
-			t.Fatalf("Branch 3 (OBJECT_NOT_FOUND): err = %v, want OBJECT_NOT_FOUND", err)
+			t.Fatalf("Branch 2 (OBJECT_NOT_FOUND): err = %v, want OBJECT_NOT_FOUND", err)
 		}
 
-		// Branch 4a: DefinitionChanged (interactive tx omits def_col whose DEFAULT
+		// Branch 3a: DefinitionChanged (interactive tx omits def_col whose DEFAULT
 		// changes concurrently before commit -> TX_CONFLICT; batch retries via Batch.Fit
 		// and observes the updated DEFAULT 555).
 		err = p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
@@ -701,7 +618,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			return Commit, nil
 		})
 		if errorReason(err) != reasons.TxConflict {
-			t.Fatalf("Branch 4a (DefinitionChanged interactive): err = %v, want TX_CONFLICT", err)
+			t.Fatalf("Branch 3a (DefinitionChanged interactive): err = %v, want TX_CONFLICT", err)
 		}
 
 		// Same conflict in a batch transaction retries automatically via Batch.Fit
@@ -720,14 +637,14 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			},
 		})
 		if err != nil {
-			t.Fatalf("Branch 4a (DefinitionChanged batch retry) failed: %v", err)
+			t.Fatalf("Branch 3a (DefinitionChanged batch retry) failed: %v", err)
 		}
-		got4a := query(t, p, "SELECT def_col FROM kv_ba WHERE id = 4")
-		if len(got4a.Rows) != 1 || got4a.Rows[0][0].AsInt64() != 555 {
-			t.Fatalf("Branch 4a batch retry def_col = %v, want 555", got4a.Rows)
+		got3a := query(t, p, "SELECT def_col FROM kv_ba WHERE id = 4")
+		if len(got3a.Rows) != 1 || got3a.Rows[0][0].AsInt64() != 555 {
+			t.Fatalf("Branch 3a batch retry def_col = %v, want 555", got3a.Rows)
 		}
 
-		// Branch 4b: ErrNewRule (concurrent CREATE TABLE with LINK to kv_ba adds a new
+		// Branch 3b: ErrNewRule (concurrent CREATE TABLE with LINK to kv_ba adds a new
 		// link rule onto kv_ba while interactive tx deletes a row from kv_ba ->
 		// BuildAgain returns ErrNewRule -> DefinitionChanged -> TX_CONFLICT).
 		err = p.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
@@ -738,7 +655,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			return Commit, nil
 		})
 		if errorReason(err) != reasons.TxConflict {
-			t.Fatalf("Branch 4b (ErrNewRule interactive): err = %v, want TX_CONFLICT", err)
+			t.Fatalf("Branch 3b (ErrNewRule interactive): err = %v, want TX_CONFLICT", err)
 		}
 	})
 }
@@ -746,7 +663,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 // Oracle 4: 3-Store Uncommitted Tx Overlay Oracle + Layer 1 tx.Recount() &
 // ScopeAudit across PK-moving UPDATE chains, ON CONFLICT (<uniqueCols>),
 // uncommitted REF add/remove checkNoLink, TRUNCATE/PURGE + re-insert,
-// same-timestamp Columnar ownMerge pagination, and Stream NAMED/CANCEL dedup.
+// uncommitted pagination, and Stream NAMED/CANCEL dedup.
 func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 	t.Run("3StoreTxOverlaysMultiAndRef", func(t *testing.T) {
 		e := newMultiEnv(t)
@@ -805,7 +722,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			}
 
 			// Interactive transaction when PaginatedCheck is requested, so forward
-			// and backward QueryPage walk directly over uncommitted Columnar ownMerge.
+			// and backward QueryPage walk directly over uncommitted writes.
 			if sc.PaginatedCheck != nil {
 				pc := sc.PaginatedCheck
 				err := p.Transaction(t.Context(), Begin{Tenant: tn}, func(it *Interactive) (End, error) {
@@ -914,8 +831,6 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			step(fmt.Sprintf("PURGE TENANT '%s'", t1)),
 			step(fmt.Sprintf("INSERT INTO %s (tn, id, name, tier) VALUES ('%s', 901, 'reborn', 1)", w.TableName("t_orgs", querygen.RepIndexed), t1)),
 			step(fmt.Sprintf("INSERT INTO %s (tn, id, name, tier) VALUES ('%s', 901, 'reborn', 1)", w.TableName("t_orgs", querygen.RepPlain), t1)),
-			step(fmt.Sprintf("INSERT INTO %s (tn, at, k, b, s) VALUES ('%s', TIMESTAMP '2026-03-02T00:00:00Z', 2, 5, 'reborn_ao')", w.TableName("ao_tenanted", querygen.RepIndexed), t1)),
-			step(fmt.Sprintf("INSERT INTO %s (tn, at, k, b, s) VALUES ('%s', TIMESTAMP '2026-03-02T00:00:00Z', 2, 5, 'reborn_ao')", w.TableName("ao_tenanted", querygen.RepPlain), t1)),
 		}
 		e.execTenant(t1, purgeSteps...)
 
@@ -931,7 +846,6 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		p := e.start(t, &fixedClock{t0})
 		batch(t, p,
 			step("CREATE TABLE rc_t (id INT64, code STRING, v INT64, PRIMARY KEY (id), UNIQUE (code), INDEX (v))"),
-			step("CREATE APPEND ONLY TABLE rc_ao (at TIMESTAMP, k INT64, s STRING, TIME INDEX (at), INDEX (k))"),
 			step("CREATE STREAM rc_s"),
 		)
 		batch(t, p, step("INSERT INTO rc_t (id, code, v) VALUES (1, 'a', 10), (2, 'b', 20)"))
@@ -948,7 +862,6 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			"UPDATE rc_t SET id = 30, v = 300 WHERE id = 3",
 			"INSERT INTO rc_t (id, code, v) VALUES (4, 'c', 40) ON CONFLICT (code) DO UPDATE SET v = excluded.v",
 			"DELETE FROM rc_t WHERE id = 2",
-			"INSERT INTO rc_ao (at, k, s) VALUES (TIMESTAMP '2026-03-01T00:00:00Z', 1, 'x'), (TIMESTAMP '2026-03-01T00:00:00Z', 2, 'y')",
 			"EMIT INTO rc_s TYPE 'e1' PAYLOAD X'01' VISIBLE AFTER INTERVAL '1 hour' NAMED 'rc_n1'",
 			"CANCEL FROM rc_s NAMED 'rc_n1'",
 		}
@@ -978,10 +891,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("tx.Request: %v", err)
 		}
-		batch(t, p,
-			step("ALTER TABLE rc_t ADD COLUMN extra INT64 DEFAULT 5"),
-			step("ALTER TABLE rc_ao ADD COLUMN extra_ao INT64 DEFAULT 6"),
-		)
+		batch(t, p, step("ALTER TABLE rc_t ADD COLUMN extra INT64 DEFAULT 5"))
 		lsn := p.journal.CommittedLSN()
 		if _, err := p.buildAgain(t.Context(), tx, req, lsn); err != nil {
 			t.Fatalf("p.buildAgain: %v", err)

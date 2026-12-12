@@ -19,7 +19,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/version"
@@ -49,11 +48,12 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 	return &osmiav1.GetServerInfoResponse{Version: version.String(), FeatureLevel: version.FeatureLevel()}, nil
 }
 
-// ExecuteTx runs the statements, then the structured appends, then the
-// structured emits, and then the structured settlements of the request as
-// one batch transaction, with the tenant ID of the request. A request with
-// an idempotency key gets the first response of the key, with replayed,
-// when the key has a valid record of the same request.
+// ExecuteTx runs the statements, then the structured emits, and then the
+// structured settlements of the request as one batch transaction, with the
+// tenant ID of the request. A request with an idempotency key gets the first
+// response of the key, with replayed, when the key has a valid record of the
+// same request. A request with a structured append fails, as refuseAppends
+// says, and runs nothing.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	if err := refuseUnbuiltTxFields(req); err != nil {
 		return nil, err
@@ -78,8 +78,7 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		}
 		steps[i] = step
 	}
-	appends, err := toAppends(req.GetAppends())
-	if err != nil {
+	if err := refuseAppends(req); err != nil {
 		return nil, err
 	}
 	emits := make([]queryprocessor.Emit, len(req.GetEmits()))
@@ -111,12 +110,9 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		for i, step := range r.Steps {
 			res.Results[i] = stepResult(step)
 		}
-		for _, n := range r.Appends {
-			res.Appends = append(res.Appends, &osmiav1.AppendResult{Count: n})
-		}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Appends: appends, Emits: emits, Settlements: settlements, Fit: fit, Key: key})
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Emits: emits, Settlements: settlements, Fit: fit, Key: key})
 	if err != nil {
 		return nil, s.failed(ctx, err)
 	}
@@ -126,23 +122,16 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	return res, nil
 }
 
-// toAppends returns the structured AppendBatches batches as the leader runs
-// them. A value that is not valid fails with the index of its batch and of
-// its row in the metadata.
-func toAppends(batches []*osmiav1.AppendBatch) ([]queryprocessor.Append, error) {
-	out := make([]queryprocessor.Append, len(batches))
-	for i, b := range batches {
-		a := queryprocessor.Append{Table: b.GetTable(), Columns: b.GetColumns(), Rows: make([][]types.Value, len(b.GetRows()))}
-		for j, row := range b.GetRows() {
-			values, err := rowValues(row.GetValues(), fmt.Sprintf("the row %d of the append %d", j+1, i+1))
-			if err != nil {
-				return nil, queryprocessor.AtAppend(i, j, err)
-			}
-			a.Rows[j] = values
-		}
-		out[i] = a
+// refuseAppends fails with INVALID_REQUEST when req has a structured
+// AppendBatch, with the index 0 of the first one in the metadata
+// appendIndex. No table takes the rows of an AppendBatch: an INSERT writes
+// the rows of a table.
+func refuseAppends(req *osmiav1.ExecuteTxRequest) error {
+	if len(req.GetAppends()) == 0 {
+		return nil
 	}
-	return out, nil
+	return dberr.New(reasons.InvalidRequest, "the request has a structured AppendBatch, which no table takes; write the rows with INSERT",
+		dberr.Field(reasons.MetadataAppendIndex, "0"))
 }
 
 // toStep returns st as the leader runs it. where names the statement in the

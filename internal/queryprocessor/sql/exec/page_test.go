@@ -43,13 +43,6 @@ type pageTestTxn struct {
 	points map[keys.Kind]int
 }
 
-func (tx *pageTestTxn) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (tx *pageTestTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
-	return nil
-}
-func (tx *pageTestTxn) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }
-func (tx *pageTestTxn) PurgeColumnar(tenant.ID) error                    { return nil }
-
 func newPageTestTxn(cat catalog.Reader) *pageTestTxn {
 	return &pageTestTxn{
 		keys: map[string][]byte{},

@@ -88,17 +88,13 @@ func OriginDefault(t Table, c catalog.Column, v types.Value) ([]byte, error) {
 // entries of each index, of each key of a REF column, and of each unique
 // constraint that def does not have, the counters of each AUTO_INCREMENT
 // column that def does not have, and the row ID map and the row ID counters
-// when def has no single-column bitmap index left. An Append-Only table
-// keeps no such keys. The spans are in that order, each in the order of the
-// IDs.
+// when def has no single-column bitmap index left. The spans are in that
+// order, each in the order of the IDs.
 //
 // The DDL that changes the definition deletes these spans, and so does a
 // Data Shard that catches up with the catalog by the difference of two
 // catalogs, so both remove the same keys.
 func DroppedSpans(old, def *catalog.Table) ([]keyspace.Span, error) {
-	if old.AppendOnly {
-		return nil, nil
-	}
 	id := uint64(old.ID)
 	all := keyspace.AllTenants()
 	var spans []keyspace.Span

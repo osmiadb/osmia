@@ -62,13 +62,6 @@
 //     an event that became visible, that a CANCEL canceled, or that an
 //     entry deleted, makes its CANCEL fail; at most one scheduled event of a
 //     Stream and a tenant holds a name (EV-5).
-//     It follows the rows of the Append-Only tables through the committed
-//     entries, and reads them with date_trunc, date_part, time_bucket, and
-//     percentile, as it reads the rows of the other tables: the entry of a
-//     batch appends the rows of its INSERT statements and of its AppendBatch
-//     elements with its other writes (TX-2, CL-1), an expiry of a TTL deletes
-//     only the rows whose TTL passed (CL-1), and a batch with an AppendBatch
-//     row that breaks a rule fails with the error of that row (TX-4).
 //     It runs ALTER TABLE: the entry of each change writes the definition
 //     that its statement gives the table, with the IDs of the columns and of
 //     the fields of each Struct, and the value of the rows from before an
@@ -278,18 +271,6 @@ const streamColumnar uint64 = 1 << 42
 // colAltered, and of the appends to it, that worker 0 of a run at the
 // boundary between the Journal and the State Machine makes.
 const streamColumnarAlter uint64 = 1 << 48
-
-// streamAppends is the stream of the requests of worker 0 of a run on a
-// server on the Append-Only tables: worker w reads streamAppends + w, so
-// that these requests leave the other streams of the worker as they are.
-// streamPercentileProbe decides whether a run on a server sends a Query that
-// keeps values of percentile over the working memory of a statement.
-// streamAppendShape is the stream of the rows that the setup appends.
-const (
-	streamAppends         uint64 = 1 << 43
-	streamPercentileProbe uint64 = 1 << 44
-	streamAppendShape     uint64 = 1 << 45
-)
 
 // streamScheduled is the stream of the requests of worker 0 of a run on a
 // server on the scheduled events: worker w reads streamScheduled + w, so that

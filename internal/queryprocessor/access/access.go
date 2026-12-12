@@ -46,10 +46,6 @@
 // A scan through the entries of a unique constraint or through single-column
 // bitmap indexes reads no row when the keys that it reads hold every column
 // that the caller reads (cover.go).
-//
-// The rows of an Append-Only table have no key: the transaction keeps them
-// for the Columnar Store, and a scan reads them by the range of their time
-// index values (appendonly.go).
 package access
 
 import (
@@ -118,9 +114,6 @@ type Txn interface {
 	// it: the sum of the sizes of the encoded definitions of its objects. It
 	// adds nothing to the reads of the transaction.
 	CatalogBytes() (int64, error)
-	// ColumnarTxn appends, reads, and deletes the rows of the Append-Only
-	// tables.
-	ColumnarTxn
 }
 
 // ReverseTxn extends Txn with reverse range scanning and explicit OCC read
@@ -200,16 +193,11 @@ type Row struct {
 	cursor     []types.Value
 	key, value []byte
 	rowID      uint64
-	seq        uint64
 }
 
 // RowID returns the internal row ID of r, or 0 when r belongs to a table
 // without single-column bitmap indexes.
 func (r Row) RowID() uint64 { return r.rowID }
-
-// Seq returns the sequence number of r, a row of an Append-Only table, or 0
-// for a row of another table.
-func (r Row) Seq() uint64 { return r.seq }
 
 // CursorValues returns a copy of r.Values with scanned index key columns
 // substituted when an index entry disagrees with the table row, or nil when

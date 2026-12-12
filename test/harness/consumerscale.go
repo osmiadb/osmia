@@ -481,7 +481,8 @@ func scaleWork(ctx context.Context, dir string, setup []string, idle, active int
 
 // MeasureConsumerDisk measures the bytes of the data directory of a node in
 // the directory dir while its Consumers take and settle the events of rounds
-// of events.
+// of events. The node checkpoints each entry, so growth that only the
+// checkpoint by the amount of the log makes is outside this measure.
 func MeasureConsumerDisk(ctx context.Context, dir string) (ConsumerDisk, error) {
 	return MeasureConsumerDiskWithFlushes(ctx, dir, nil)
 }

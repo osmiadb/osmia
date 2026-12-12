@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/storage/kv"
@@ -59,7 +60,7 @@ func TestAScaleNodeRunsNoBackgroundWorkWhileTimePasses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Hour)
+		<-clock.NewElapsedTimer(time.Hour).C()
 		synctest.Wait()
 		after, err := dirBytes(dir)
 		if err != nil {
@@ -149,7 +150,7 @@ func TestAScaleNodeAppliesTheRequestsOfAMeasureOneAtATime(t *testing.T) {
 			//testcheck:allow the two cases are never ready at once: the clock of the bubble moves only when every goroutine of the bubble is durably blocked, and the goroutine that closes ch is not
 			select {
 			case <-ch:
-			case <-time.After(time.Second):
+			case <-clock.NewElapsedTimer(time.Second).C():
 				mu.Lock()
 				if waiting == ch {
 					waiting = nil

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/metrics"
@@ -25,10 +26,26 @@ import (
 // The scale checks of the Consumers run on nodes in the process, whose data
 // directories are on the disk of the operating system, with the small
 // thresholds of the test-only build and a clock that moves only when a
-// measure moves it, and whose timers never fire (scaleClock). The passes of
-// a node over the times of its Streams and Consumers run only when a measure
-// asks for them, so what a measure runs is the same in each call, and only
-// the time that it takes changes.
+// measure moves it, and whose timers never fire (scaleClock).
+//
+// The background work of a node runs on an executor in the stepped mode on
+// that clock. A step runs only when a measure runs the work until it is
+// quiet, on the goroutine of the measure. A step that waits for its pace,
+// such as a merge of the storage engine, waits on the clock, so it runs only
+// when a measure moves the clock. A measure reads the live heap or the data
+// directory only when the node is quiet: no step runs, every stage caught
+// up, and no step starts until the measure sends a request or moves the
+// clock. So a reading never catches work in flight. In the free mode, the
+// steps that wait for a pace would run on the monotonic clock of the
+// operating system, whatever the clock of the node, and a reading would
+// catch them at any point of their work.
+//
+// A measure sends one request at a time, and each request returns when the
+// node is quiet again, after it applied the request. With requests on
+// several shards at once, the order of their applies would decide where a
+// checkpoint by the amount of the log cuts each shard, and so whether a
+// shard holds one run of level 0 more when the measure reads the data
+// directory.
 //
 // MeasureConsumerMemory runs the same work on two nodes: the same number of
 // batches, each of which emits one event, the deliveries of the events to
@@ -51,10 +68,14 @@ import (
 // median of its rounds, which no single node decides.
 //
 // MeasureConsumerDisk emits events to a 'WORKQUEUE' Stream and to a 'LIMITS'
-// Stream with max_age round after round, ACKs them in a random order, TERMs
-// some of them into DLQs with dead_letter_max_age, moves the clock past both
-// ages after each round, and measures the bytes of the data directory after
-// each round, and the segments of the Stream layer that the node compacted.
+// Stream with max_age round after round, ACKs them in a random order, and
+// TERMs some of them into DLQs with dead_letter_max_age. After the
+// settlements of each round, it flushes the memtables, and moves the clock
+// past both ages through each deadline of the background work, so that each
+// step that comes due in that time runs at its time: the expiries, and the
+// merges of the storage engine. Then it measures the bytes of the data
+// directory. At the end it counts the segments of the Stream layer that the
+// node compacted.
 
 // ConsumerScaleFactor is how many times as many tenants the second node of
 // the measure of the memory has as the first.
@@ -171,18 +192,20 @@ func (c *scaleClock) advance(d time.Duration) time.Time {
 }
 
 // scaleNode is a node in the process for a measure, with the Processor of
-// its leader and its clock.
+// its leader, its clock, and the executor of its background work.
 type scaleNode struct {
 	ctx   context.Context
 	n     *node.Node
 	p     *queryprocessor.Processor
 	clock *scaleClock
+	ex    *background.Executor
 	rng   *rand.Rand
 }
 
 // openScaleNode opens a node with the small thresholds in the directory dir
-// on the disk of the operating system, and runs the statements setup on it.
-// closeNode closes it, and turns the small thresholds off.
+// on the disk of the operating system, with its background work on an
+// executor in the stepped mode, and runs the statements setup on it.
+// closeNode closes it and its executor, and turns the small thresholds off.
 func openScaleNode(ctx context.Context, dir string, setup ...string) (_ *scaleNode, closeNode func() error, err error) {
 	testport.SetSmallThresholds(true)
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
@@ -191,18 +214,22 @@ func openScaleNode(ctx context.Context, dir string, setup ...string) (_ *scaleNo
 		return nil, nil, err
 	}
 	c := &scaleClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+	ex := background.New(background.Options{Clock: c, Stepped: true})
 	n, err := node.Open(node.Options{
-		FS: vfs.OS{}, Dir: dir, Clock: c, Metrics: reg,
+		FS: vfs.OS{}, Dir: dir, Clock: c, Metrics: reg, Executor: ex,
 		Stop: func(_ context.Context, err error) error { return err },
 	})
 	if err != nil {
 		testport.SetSmallThresholds(false)
-		return nil, nil, err
+		return nil, nil, errors.Join(err, ex.Close())
 	}
 	closeNode = func() error {
 		defer testport.SetSmallThresholds(false)
 		if err := n.Close(ctx, true); err != nil {
 			return fmt.Errorf("close the node: %w", err)
+		}
+		if err := ex.Close(); err != nil {
+			return fmt.Errorf("close the executor of the node: %w", err)
 		}
 		return nil
 	}
@@ -210,7 +237,7 @@ func openScaleNode(ctx context.Context, dir string, setup ...string) (_ *scaleNo
 	if err != nil {
 		return nil, nil, errors.Join(err, closeNode())
 	}
-	s := &scaleNode{ctx: ctx, n: n, p: p, clock: c, rng: rand.New(rand.NewPCG(5, 6))}
+	s := &scaleNode{ctx: ctx, n: n, p: p, clock: c, ex: ex, rng: rand.New(rand.NewPCG(5, 6))}
 	for _, sql := range setup {
 		if err := s.run("", queryprocessor.Step{SQL: sql}); err != nil {
 			return nil, nil, errors.Join(err, closeNode())
@@ -222,7 +249,8 @@ func openScaleNode(ctx context.Context, dir string, setup ...string) (_ *scaleNo
 	return s, closeNode, nil
 }
 
-// run runs the statements in a batch with the tenant ID tn, or with none.
+// run runs the statements in a batch with the tenant ID tn, or with none,
+// and then runs the background work until the node is quiet.
 func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 	var id tenant.ID
 	if tn != "" {
@@ -234,6 +262,7 @@ func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 	if _, err := s.p.ExecuteTx(s.ctx, id, steps, nil, nil); err != nil {
 		return fmt.Errorf("%s: %w", steps[0].SQL, err)
 	}
+	s.quiet()
 	return nil
 }
 
@@ -255,9 +284,32 @@ func (s *scaleNode) emit(tn, stream string, n, payload int, key string) error {
 }
 
 // pass runs a pass of the node over the times of its Streams and Consumers:
-// the backfill of a new Consumer, among others.
+// the backfill of a new Consumer, among others. Then the node is quiet.
 func (s *scaleNode) pass() error {
 	return s.n.AdvanceTransitions(s.ctx, s.clock.Now())
+}
+
+// quiet runs the background work of the node until it is quiet: no step
+// runs, no step can run at the time of the clock, and every stage caught up.
+func (s *scaleNode) quiet() { s.ex.RunUntilQuiet() }
+
+// runFor moves the clock by d. On the way, it moves the clock to each
+// deadline of the background work, and runs the work there until it is
+// quiet, so that each step runs at its time, as on a node whose clock runs.
+func (s *scaleNode) runFor(d time.Duration) {
+	end := s.clock.Now().Add(d)
+	for {
+		s.quiet()
+		now := s.clock.Now()
+		if !now.Before(end) {
+			return
+		}
+		_, next := s.ex.Quiet()
+		if next.IsZero() || next.After(end) {
+			next = end
+		}
+		s.clock.advance(next.Sub(now))
+	}
 }
 
 // take attaches a worker to the Consumer name, takes n deliveries, and
@@ -276,6 +328,9 @@ func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
 	if err := w.AddCredits(uint64(n)); err != nil {
 		return nil, err
 	}
+	// The dispatcher of the Consumer is a task of the executor, so it
+	// delivers only while the work runs until quiet.
+	s.quiet()
 	out := make([]node.Delivered, 0, n)
 	for range n {
 		d, err := w.Next(s.ctx)
@@ -287,22 +342,22 @@ func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
 	return out, nil
 }
 
-// settle settles each delivery of ds with the action kind.
+// settle settles each delivery of ds with the action kind, one at a time,
+// so that the node applied each settlement before the next. One call of
+// Settle with the deliveries of several shards settles them at once.
 func (s *scaleNode) settle(ds []node.Delivered, kind func(node.Delivered) node.SettleKind) error {
-	actions := make([]node.SettleAction, len(ds))
 	for i, d := range ds {
-		actions[i] = node.SettleAction{Receipt: d.Receipt, Kind: kind(d)}
-	}
-	for i, err := range s.n.Settle(s.ctx, actions) {
-		if err != nil {
-			return fmt.Errorf("settle the delivery %d of %d: %w", i, len(actions), err)
+		if err := s.n.Settle(s.ctx, []node.SettleAction{{Receipt: d.Receipt, Kind: kind(d)}})[0]; err != nil {
+			return fmt.Errorf("settle the delivery %d of %d: %w", i, len(ds), err)
 		}
+		s.quiet()
 	}
 	return nil
 }
 
-// flush flushes the Table / State layer of each shard, so that the
-// memtables hold nothing that a measure counts.
+// flush flushes the Table / State layer of each shard, so that the storage
+// engine holds the writes of a round in its files, and its merges of the
+// files come due.
 func (s *scaleNode) flush() error {
 	for _, m := range s.n.Machines() {
 		tables, _ := m.Layers()
@@ -356,7 +411,9 @@ func MeasureConsumerMemory(ctx context.Context, dir string) (ConsumerMemory, err
 // directory dir with the events of idle idle tenants and of active active
 // tenants. It closes the node with a checkpoint, and opens it again, which
 // starts a new term with no history of the writes and cold caches. Then a
-// worker of each Consumer takes a delivery, and it returns the live heap.
+// worker of each Consumer takes a delivery, and it returns the live heap of
+// the node when it is quiet. The measure does not move the clock, so no step
+// that waits for its pace runs.
 func measureNodeMemory(ctx context.Context, dir string, idle, active int) (heap int64, err error) {
 	setup := []string{
 		"CREATE STREAM idle_s (retention = 'WORKQUEUE')",
@@ -383,6 +440,7 @@ func measureNodeMemory(ctx context.Context, dir string, idle, active int) (heap 
 			return 0, err
 		}
 	}
+	s.quiet()
 	return liveHeap(), nil
 }
 
@@ -461,13 +519,10 @@ func MeasureConsumerDisk(ctx context.Context, dir string) (_ ConsumerDisk, err e
 				return ConsumerDisk{}, err
 			}
 		}
-		s.clock.advance(2 * time.Second)
-		if err := s.pass(); err != nil {
-			return ConsumerDisk{}, err
-		}
 		if err := s.flush(); err != nil {
 			return ConsumerDisk{}, err
 		}
+		s.runFor(2 * time.Second)
 		n, err := dirBytes(dir)
 		if err != nil {
 			return ConsumerDisk{}, err

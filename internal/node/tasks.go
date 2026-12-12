@@ -47,6 +47,13 @@ import (
 // wake that comes during a pass makes another pass after it, so that the
 // shards before the one that the pass works on see the work of the wake.
 // Only the steps of the task use the fields after wakes, one at a time.
+//
+// A pass that runs again after an interval of the clock counts the
+// interval from the start of the pass, not from its end: a shard that the
+// pass left can get work later in the pass, such as a delivery, which the
+// pass did not see. When the clock passes the end of the interval during
+// the pass, because the pass was slow or the clock jumped, the next pass
+// is due at once, and sees that work.
 type shardPass struct {
 	name string
 	task atomic.Pointer[background.Task]
@@ -58,9 +65,12 @@ type shardPass struct {
 	// start of a pass. done holds the work on that shard that the pass
 	// finished, which the pass does not run again. retry is true when a
 	// work of the pass did not commit, and the task tries it again later.
-	shard int
-	done  map[passWork]bool
-	retry bool
+	// started is the time of the clock of the node at the start of the
+	// pass.
+	shard   int
+	done    map[passWork]bool
+	retry   bool
+	started time.Time
 }
 
 // passWork names the work of a pass on one stream or one Consumer of a
@@ -106,9 +116,14 @@ func (p *shardPass) at(n *Node) *shardUnit {
 	if p.shard == 0 && p.done == nil {
 		p.seen = p.wakes.Load()
 		p.done = map[passWork]bool{}
+		p.started = n.o.Clock.Now()
 	}
 	return n.dataShards[p.shard]
 }
+
+// after returns the time on the clock of the node at which the pass that
+// ended is due again, interval after its start.
+func (p *shardPass) after(interval time.Duration) time.Time { return p.started.Add(interval) }
 
 // finished reports whether the pass finished the work w on its shard.
 func (p *shardPass) finished(w passWork) bool { return p.done[w] }

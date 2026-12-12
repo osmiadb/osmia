@@ -6,13 +6,17 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
 )
 
 // stopCalls records the calls of the stop function of a node.
@@ -187,4 +191,116 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 			t.Errorf("the node stopped the process with the codes %v", *codes)
 		}
 	})
+}
+
+// A pass that the clock passes while it runs runs again at once, so the
+// work that came on a shard after the pass left it is not left until the
+// clock moves again. The clock stands, as the clock of the operating
+// system that a test of the test-only build stops. The executor runs in the
+// stepped mode, and the test moves the clock past the work between the
+// step of the pass on shard_0 and its steps on the other shards.
+func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name string
+		// pass is the pass, and move the move of the clock past the work.
+		pass func(n *Node) *shardPass
+		move time.Duration
+		// work makes the work on shard_0. It returns what the test runs
+		// after the step of the pass on shard_0, and whether the pass did
+		// the work.
+		work func(t *testing.T, n *Node) (after func(), done func() bool)
+	}{
+		{
+			// The delivery comes after the step, so the time of the next
+			// transition of shard_0 does not have its deadline.
+			name: "the expiry of a delivery",
+			pass: func(n *Node) *shardPass { return &n.transitions },
+			move: 2 * time.Second,
+			work: func(t *testing.T, n *Node) (func(), func() bool) {
+				def := catalog.NewStream(0)
+				def.ID = createStream(t, n, "jobs", *def)
+				c := consumerDef("#")
+				c.AckWaitMicros, c.MaxDeliver = 1_000_000, 1
+				id := uint64(createConsumer(t, n, "w", def, "jobs", c))
+				emitEvents(t, n, def.ID, *def, "", 1)
+				// A request of deliveries can end with more to do and no
+				// delivery, as the dispatcher finds, and the next one
+				// delivers.
+				deliver := func() {
+					for {
+						ans, err := n.consumerCommit(t.Context(), n.global, commitrequest.ConsumerDeliver{Stream: logentry.StreamID(def.ID), Consumer: id, Max: 1})
+						if err != nil || len(ans.Deliveries) > 1 || len(ans.Deliveries) == 0 && !ans.More {
+							t.Fatalf("the request of deliveries = %+v, %v, want one event", ans, err)
+						}
+						if len(ans.Deliveries) == 1 {
+							if err := waitShardAppliedLSN(t.Context(), n.global, ans.LSN); err != nil {
+								t.Fatal(err)
+							}
+							return
+						}
+					}
+				}
+				dead := func() bool {
+					meta := readState(t, n.global, func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
+						m, _, err := consumerMeta(v, id)
+						return m, err
+					})
+					return meta.ShardDLQCount == 1
+				}
+				return deliver, dead
+			},
+		},
+		{
+			// The day expires at the move.
+			name: "the TTL expiry",
+			pass: func(n *Node) *shardPass { return &n.expiry },
+			move: 30 * time.Hour,
+			work: func(t *testing.T, n *Node) (func(), func() bool) {
+				createAppendOnlyTable(t, n, 24*time.Hour)
+				appendEvents(t, n, start.Add(time.Hour))
+				return func() {}, func() bool { return len(partitionsOf(t, n)) == 0 }
+			},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := clock.NewVirtual(fixedClock{start})
+				ex := background.New(background.Options{Clock: clk, Stepped: true})
+				t.Cleanup(func() {
+					if err := ex.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				n := leadNode(t, Options{FS: vfs.NewMem(), Dir: "data", Clock: clk, Executor: ex})
+				if n.dataShards[0] != n.global {
+					t.Fatalf("the first shard of a pass is %q, want %q", n.dataShards[0].id, n.global.id)
+				}
+				after, done := c.work(t, n)
+				ex.RunUntilQuiet()
+				p := c.pass(n)
+				p.wake()
+				for {
+					ran, ok := ex.Step()
+					if !ok {
+						t.Fatalf("the executor ran no step of the %s", p.name)
+					}
+					if ran == p.name {
+						break
+					}
+				}
+				after()
+				if done() {
+					t.Fatalf("the work is done before the clock passed it")
+				}
+				if _, err := clk.Advance(c.move); err != nil {
+					t.Fatal(err)
+				}
+				ex.RunUntilQuiet()
+				if !done() {
+					t.Errorf("the clock passed the work while the %s ran, and the work is not done", p.name)
+				}
+			})
+		})
+	}
 }

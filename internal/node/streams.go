@@ -231,7 +231,8 @@ func deadRanges(root stream.StreamRoot, below uint64, limit int) []logentry.Stre
 // none, it sets the time of the next transition of the shard, and the pass
 // goes on with the next shard. After the last shard, the task has work at
 // the earliest next transition of the shards, and at most
-// transitionInterval later: a time on the clock of the node.
+// transitionInterval after the start of the pass: a time on the clock of
+// the node.
 func (n *Node) transitionStep(ctx context.Context) (background.Next, error) {
 	p := &n.transitions
 	sh := p.at(n)
@@ -242,8 +243,7 @@ func (n *Node) transitionStep(ctx context.Context) (background.Next, error) {
 	if ran || p.advance(n) {
 		return background.Next{More: true}, nil
 	}
-	now := n.o.Clock.Now()
-	next := now.Add(transitionInterval)
+	next := p.after(transitionInterval)
 	for _, sh := range n.dataShards {
 		if at := sh.nextTransition.Load(); at < next.UnixMicro() {
 			next = time.UnixMicro(at)

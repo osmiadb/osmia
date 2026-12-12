@@ -64,7 +64,7 @@ import (
 // TTL is before the leader time, and waits until the shard applied it. So
 // the next step reads the state after the entries of the step before it. A
 // pass runs at the start of the leader, each expiryInterval of the clock of
-// the node after the end of the last one, and at once when
+// the node after the start of the last one, and at once when
 // AdvanceTransitions asks for it. A step that fails with an error of the
 // DB, as when the Adjudicators stopped waiting while the server stops,
 // leaves the days to a new pass, expiryInterval later. Any other failure of
@@ -313,7 +313,7 @@ func (n *Node) expiryStep(ctx context.Context) (background.Next, error) {
 	if more && p.advance(n) || !more && p.stop() {
 		return background.Next{More: true}, nil
 	}
-	return background.Next{At: n.o.Clock.Now().Add(expiryInterval)}, nil
+	return background.Next{At: p.after(expiryInterval)}, nil
 }
 
 // expireNext expires the days past their TTL on sh. It reports false when

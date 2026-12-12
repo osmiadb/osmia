@@ -40,12 +40,16 @@ import (
 // operating system, whatever the clock of the node, and a reading would
 // catch them at any point of their work.
 //
-// A measure sends one request at a time, and each request returns when the
-// node is quiet again, after it applied the request. With requests on
-// several shards at once, the order of their applies would decide where a
-// checkpoint by the amount of the log cuts each shard, and so whether a
-// shard holds one run of level 0 more when the measure reads the data
-// directory.
+// The node of MeasureConsumerDisk makes a checkpoint after each entry that
+// it applies. So the storage engine of a shard flushes each entry of the
+// shard alone, and the files that it holds when the measure reads the data
+// directory depend only on the entries of the shard. With a checkpoint by
+// the amount of the log, where a checkpoint cuts each shard would depend on
+// the order in which the stages of the shards apply their entries, and a
+// round could end with one run of level 0 more or less: at the small
+// thresholds, up to half of the bytes of the data directory. The nodes of
+// MeasureConsumerMemory make their checkpoints by the amount of the log, as
+// a server does: the files of the storage engine are not in the live heap.
 //
 // MeasureConsumerMemory runs the same work on two nodes: the same number of
 // batches, each of which emits one event, the deliveries of the events to
@@ -70,12 +74,11 @@ import (
 // MeasureConsumerDisk emits events to a 'WORKQUEUE' Stream and to a 'LIMITS'
 // Stream with max_age round after round, ACKs them in a random order, and
 // TERMs some of them into DLQs with dead_letter_max_age. After the
-// settlements of each round, it flushes the memtables, and moves the clock
-// past both ages through each deadline of the background work, so that each
-// step that comes due in that time runs at its time: the expiries, and the
-// merges of the storage engine. Then it measures the bytes of the data
-// directory. At the end it counts the segments of the Stream layer that the
-// node compacted.
+// settlements of each round, it moves the clock past both ages through each
+// deadline of the background work, so that each step that comes due in that
+// time runs at its time: the expiries, and the merges of the storage engine.
+// Then it measures the bytes of the data directory. At the end it counts the
+// segments of the Stream layer that the node compacted.
 
 // ConsumerScaleFactor is how many times as many tenants the second node of
 // the measure of the memory has as the first.
@@ -204,9 +207,11 @@ type scaleNode struct {
 
 // openScaleNode opens a node with the small thresholds in the directory dir
 // on the disk of the operating system, with its background work on an
-// executor in the stepped mode, and runs the statements setup on it.
-// closeNode closes it and its executor, and turns the small thresholds off.
-func openScaleNode(ctx context.Context, dir string, setup ...string) (_ *scaleNode, closeNode func() error, err error) {
+// executor in the stepped mode, and runs the statements setup on it. The
+// node makes a checkpoint when the log holds checkpointAmount bytes that no
+// checkpoint covers, or at the small threshold for 0. closeNode closes it and
+// its executor, and turns the small thresholds off.
+func openScaleNode(ctx context.Context, dir string, checkpointAmount int64, setup ...string) (_ *scaleNode, closeNode func() error, err error) {
 	testport.SetSmallThresholds(true)
 	reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
@@ -216,7 +221,7 @@ func openScaleNode(ctx context.Context, dir string, setup ...string) (_ *scaleNo
 	c := &scaleClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
 	ex := background.New(background.Options{Clock: c, Stepped: true})
 	n, err := node.Open(node.Options{
-		FS: vfs.OS{}, Dir: dir, Clock: c, Metrics: reg, Executor: ex,
+		FS: vfs.OS{}, Dir: dir, Clock: c, Metrics: reg, Executor: ex, CheckpointAmount: checkpointAmount,
 		Stop: func(_ context.Context, err error) error { return err },
 	})
 	if err != nil {
@@ -249,8 +254,7 @@ func openScaleNode(ctx context.Context, dir string, setup ...string) (_ *scaleNo
 	return s, closeNode, nil
 }
 
-// run runs the statements in a batch with the tenant ID tn, or with none,
-// and then runs the background work until the node is quiet.
+// run runs the statements in a batch with the tenant ID tn, or with none.
 func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 	var id tenant.ID
 	if tn != "" {
@@ -262,7 +266,6 @@ func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 	if _, err := s.p.ExecuteTx(s.ctx, id, steps, nil, nil); err != nil {
 		return fmt.Errorf("%s: %w", steps[0].SQL, err)
 	}
-	s.quiet()
 	return nil
 }
 
@@ -342,22 +345,21 @@ func (s *scaleNode) take(name string, n int) ([]node.Delivered, error) {
 	return out, nil
 }
 
-// settle settles each delivery of ds with the action kind, one at a time,
-// so that the node applied each settlement before the next. One call of
-// Settle with the deliveries of several shards settles them at once.
+// settle settles each delivery of ds with the action kind.
 func (s *scaleNode) settle(ds []node.Delivered, kind func(node.Delivered) node.SettleKind) error {
+	actions := make([]node.SettleAction, len(ds))
 	for i, d := range ds {
-		if err := s.n.Settle(s.ctx, []node.SettleAction{{Receipt: d.Receipt, Kind: kind(d)}})[0]; err != nil {
-			return fmt.Errorf("settle the delivery %d of %d: %w", i, len(ds), err)
+		actions[i] = node.SettleAction{Receipt: d.Receipt, Kind: kind(d)}
+	}
+	for i, err := range s.n.Settle(s.ctx, actions) {
+		if err != nil {
+			return fmt.Errorf("settle the delivery %d of %d: %w", i, len(actions), err)
 		}
-		s.quiet()
 	}
 	return nil
 }
 
-// flush flushes the Table / State layer of each shard, so that the storage
-// engine holds the writes of a round in its files, and its merges of the
-// files come due.
+// flush flushes the Table / State layer of each shard.
 func (s *scaleNode) flush() error {
 	for _, m := range s.n.Machines() {
 		tables, _ := m.Layers()
@@ -424,7 +426,7 @@ func measureNodeMemory(ctx context.Context, dir string, idle, active int) (heap 
 	if err := scaleWork(ctx, dir, setup, idle, active); err != nil {
 		return 0, err
 	}
-	s, closeNode, err := openScaleNode(ctx, dir)
+	s, closeNode, err := openScaleNode(ctx, dir, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -450,7 +452,7 @@ func measureNodeMemory(ctx context.Context, dir string, idle, active int) (heap 
 // their own for each of active tenants to active_s, and closes the node with
 // a checkpoint.
 func scaleWork(ctx context.Context, dir string, setup []string, idle, active int) (err error) {
-	s, closeNode, err := openScaleNode(ctx, dir, setup...)
+	s, closeNode, err := openScaleNode(ctx, dir, 0, setup...)
 	if err != nil {
 		return err
 	}
@@ -480,8 +482,16 @@ func scaleWork(ctx context.Context, dir string, setup []string, idle, active int
 // MeasureConsumerDisk measures the bytes of the data directory of a node in
 // the directory dir while its Consumers take and settle the events of rounds
 // of events.
-func MeasureConsumerDisk(ctx context.Context, dir string) (_ ConsumerDisk, err error) {
-	s, closeNode, err := openScaleNode(ctx, dir,
+func MeasureConsumerDisk(ctx context.Context, dir string) (ConsumerDisk, error) {
+	return MeasureConsumerDiskWithFlushes(ctx, dir, nil)
+}
+
+// MeasureConsumerDiskWithFlushes is MeasureConsumerDisk, which also flushes
+// the Table / State layer of every shard after the events of each round r
+// for which flushAt(r) is true, from 0, as a checkpoint that falls there
+// does. A nil flushAt flushes in no round.
+func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt func(round int) bool) (_ ConsumerDisk, err error) {
+	s, closeNode, err := openScaleNode(ctx, dir, 1,
 		"CREATE STREAM disk_w (retention = 'WORKQUEUE')",
 		"CREATE CONSUMER disk_wc ON disk_w (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
 		"CREATE STREAM disk_l (max_age = '1 second')",
@@ -494,7 +504,7 @@ func MeasureConsumerDisk(ctx context.Context, dir string) (_ ConsumerDisk, err e
 	compacted := testport.SceneCount(SceneStreamSegmentCompacted)
 	tenants := []string{"", scaleTenant("disk", 0)}
 	var d ConsumerDisk
-	for range diskRounds {
+	for round := range diskRounds {
 		for _, stream := range []string{"disk_w", "disk_l"} {
 			for _, tn := range tenants {
 				for range diskEvents / len(tenants) {
@@ -502,6 +512,11 @@ func MeasureConsumerDisk(ctx context.Context, dir string) (_ ConsumerDisk, err e
 						return ConsumerDisk{}, err
 					}
 				}
+			}
+		}
+		if flushAt != nil && flushAt(round) {
+			if err := s.flush(); err != nil {
+				return ConsumerDisk{}, err
 			}
 		}
 		for _, c := range []string{"disk_wc", "disk_lc"} {
@@ -518,9 +533,6 @@ func MeasureConsumerDisk(ctx context.Context, dir string) (_ ConsumerDisk, err e
 			}); err != nil {
 				return ConsumerDisk{}, err
 			}
-		}
-		if err := s.flush(); err != nil {
-			return ConsumerDisk{}, err
 		}
 		s.runFor(2 * time.Second)
 		n, err := dirBytes(dir)

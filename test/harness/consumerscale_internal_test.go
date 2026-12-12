@@ -3,15 +3,12 @@
 package harness
 
 import (
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
-	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
 
@@ -26,7 +23,7 @@ import (
 func TestAScaleNodeRunsNoBackgroundWorkWhileTimePasses(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		s, closeNode, err := openScaleNode(t.Context(), dir, "CREATE STREAM st (retention = 'WORKQUEUE')", "CREATE CONSUMER c ON st")
+		s, closeNode, err := openScaleNode(t.Context(), dir, 0, "CREATE STREAM st (retention = 'WORKQUEUE')", "CREATE CONSUMER c ON st")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,89 +86,4 @@ func level0Runs(t *testing.T, s *scaleNode) int {
 		most = max(most, st.Level0Runs)
 	}
 	return most
-}
-
-// TestAScaleNodeAppliesTheRequestsOfAMeasureOneAtATime checks that the
-// requests of a measure reach the State Machines of the node one at a time:
-// each request returns after the node applied its entries. So the order of
-// the requests, and not the order of the applies of the shards, decides
-// where a checkpoint by the amount of the log cuts each shard, and what runs
-// of level 0 the shards hold when a measure reads the data directory. An
-// apply that ends alone waits until
-// a second passes in the bubble, which happens only when the request that
-// waits for the apply blocks. An apply that ends while another waits is the
-// apply of a request that the measure sent before the node applied the
-// request before it, and the apply that waits goes on.
-func TestAScaleNodeAppliesTheRequestsOfAMeasureOneAtATime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s, closeNode, err := openScaleNode(t.Context(), t.TempDir(), "CREATE STREAM st (retention = 'WORKQUEUE')", "CREATE CONSUMER c ON st (max_inflight_per_tenant = 1000)")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			if err := closeNode(); err != nil {
-				t.Error(err)
-			}
-		}()
-		tenants := []string{"", scaleTenant("disk", 0)}
-		emit := func() {
-			t.Helper()
-			for _, tn := range tenants {
-				if err := s.emit(tn, "st", 3, diskPayload, ""); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-		emit()
-		ds, err := s.take("c", 3*len(tenants))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.pass(); err != nil {
-			t.Fatal(err)
-		}
-		var (
-			mu       sync.Mutex
-			waiting  chan struct{}
-			overlaps int
-		)
-		s.n.SetAfterApply(func(logentry.LSN) {
-			mu.Lock()
-			if waiting != nil {
-				overlaps++
-				close(waiting)
-				waiting = nil
-				mu.Unlock()
-				return
-			}
-			ch := make(chan struct{})
-			waiting = ch
-			mu.Unlock()
-			//testcheck:allow the two cases are never ready at once: the clock of the bubble moves only when every goroutine of the bubble is durably blocked, and the goroutine that closes ch is not
-			select {
-			case <-ch:
-			case <-clock.NewElapsedTimer(time.Second).C():
-				mu.Lock()
-				if waiting == ch {
-					waiting = nil
-				}
-				mu.Unlock()
-			}
-		})
-		defer s.n.SetAfterApply(nil)
-		emit()
-		if err := s.settle(ds, func(node.Delivered) node.SettleKind { return node.SettleAck }); err != nil {
-			t.Fatal(err)
-		}
-		// The pass waits until the node applied every entry, so that no
-		// apply waits when the node closes.
-		if err := s.pass(); err != nil {
-			t.Fatal(err)
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if overlaps != 0 {
-			t.Errorf("the node applied the entries of a request of the measure %d times before it applied the request before", overlaps)
-		}
-	})
 }

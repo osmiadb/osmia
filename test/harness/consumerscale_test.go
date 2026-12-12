@@ -59,3 +59,26 @@ func TestScaleTheDiskOfTheConsumersStaysBoundedWithOutOfOrderAcks(t *testing.T) 
 		t.Error("the Stream layer compacted no segment, so the measure does not check the compaction of the segments that ACKs out of order leave partly deleted")
 	}
 }
+
+// TestScaleTheDiskOfTheConsumersReadsTheSameBytesWhereverACheckpointFalls
+// forces the order of the checkpoints that breaks a measure of the disk
+// whose rounds end in different shapes: a flush of every shard after the
+// events of each round of the second half, as a checkpoint that falls there
+// makes, and none in the first half. Each round reads the same bytes of the
+// data directory as a measure without the flushes, so where a checkpoint
+// falls adds or takes away no run of level 0 in any round.
+func TestScaleTheDiskOfTheConsumersReadsTheSameBytesWhereverACheckpointFalls(t *testing.T) {
+	skipScaleWithRace(t)
+	plain, err := harness.MeasureConsumerDisk(harness.Context(t), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	half := len(plain.Bytes) / 2
+	flushed, err := harness.MeasureConsumerDiskWithFlushes(harness.Context(t), t.TempDir(), func(round int) bool { return round >= half })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(flushed.Bytes, plain.Bytes) {
+		t.Errorf("with a flush of every shard after the events of each of the last %d rounds, the bytes of the data directory after each round are %v, not %v as without them", len(plain.Bytes)-half, flushed.Bytes, plain.Bytes)
+	}
+}

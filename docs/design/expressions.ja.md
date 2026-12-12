@@ -49,7 +49,7 @@ ORDER BY t.project.name ASC
 LIMIT 50;
 ```
 
-* `<起点>.<リンク名>.<列>` は、[`LINK`](tables.ja.md#リンク)（`LINK ... ENFORCED` を含む）が指す親のテーブルの行を読み、その列を返す。`<起点>` は `FROM` のテーブル・Trail・Stream（別名またはオブジェクト名、`unsettled_events(<consumer|queue>)`・`scheduled_events(<stream|queue>)`・`dead_letters(<consumer|queue>)` を含み、これらのテーブル値関数で別名を省略したときの既定名は引数対象のオブジェクト名。`REDRIVE FROM dead_letters(...) [AS <別名>]` と `DELETE FROM dead_letters(...) [AS <別名>]` を含む）または前の段のリンクである。`<起点>.<リンク名>` 単体は値ではなく、後ろに `.<列>`、`.<次のリンク名>...`、または下記の複数項目射影 `.(...)` を続けて書く。例のテーブルは、[リンク](tables.ja.md#リンク)にある。
+* `<起点>.<リンク名>.<列>` は、[`LINK`](tables.ja.md#リンク)（`LINK ... ENFORCED` を含む）が指す親のテーブルの行を読み、その列を返す。`<起点>` は `FROM` のテーブル・Stream（別名またはオブジェクト名、`unsettled_events(<consumer|queue>)`・`scheduled_events(<stream|queue>)`・`dead_letters(<consumer|queue>)` を含み、これらのテーブル値関数で別名を省略したときの既定名は引数対象のオブジェクト名。`REDRIVE FROM dead_letters(...) [AS <別名>]` と `DELETE FROM dead_letters(...) [AS <別名>]` を含む）または前の段のリンクである。`<起点>.<リンク名>` 単体は値ではなく、後ろに `.<列>`、`.<次のリンク名>...`、または下記の複数項目射影 `.(...)` を続けて書く。例のテーブルは、[リンク](tables.ja.md#リンク)にある。
 * `e.manager.manager.name` のように、`.` でリンクをたどる段の並びを、パスと呼ぶ。対象の `Struct` の列には、`t.project.address.city` のようにフィールドの参照を続けられる。
 * 名前は、`Struct` のフィールドと同じ規則で解決する（[フィールドの参照](#フィールドの参照)）。テーブル内の列とリンクの名前は同じ範囲で一意であるため（[名前の一意性](objects.ja.md#名前の一意性)）、`t.<名前>` が `Struct` 列とリンクのどちらであるかは一意に決まる。先頭の名前が、`FROM` の名前と列の両方に当たる場合は、エラー（`INVALID_REQUEST`）とする。対象のテーブルの列でもリンクでもない名前は、エラー（`OBJECT_NOT_FOUND`）とする。
 * **単純な `.` チェーンの既定の出力列名：** `SELECT` や `RETURNING` の選択リストで `AS` を省略したとき、`a.b.c` のような単純な `.` チェーン（リンクのたどり、`Struct` のフィールド参照、またはその組み合わせ）の出力列名は、末尾の名前 `c` とする。
@@ -194,7 +194,7 @@ WHERE t.assignee_id IS NOT NULL;
 ### 時刻
 
 ```sql
--- 運用調査：現地タイムゾーンの日時・時間帯で絞り込む（列を裸のまま保つため索引と TIME KEY が効く）
+-- 運用調査：現地タイムゾーンの日時・時間帯で絞り込む（列を裸のまま保つため索引が効く）
 SELECT id, created_at
 FROM orders
 WHERE created_at >= parse_timestamp('2026-12-11 12:00', 'Asia/Tokyo')
@@ -226,7 +226,7 @@ WHERE created_at >= to_timestamp($target_date, $tz)
   * **`DATE` に対する形（2 引数、`tz` なし）：** `date_trunc(unit, d)`（結果型 `DATE`、`unit` は `'year'`・`'quarter'`・`'month'`・`'week'`）は `d` をその `unit` の開始日に切り捨て（値域外は `VALUE_OUT_OF_RANGE`）、`date_part(unit, d)`（結果型 `INT64`、`unit` は `'year'`・`'quarter'`・`'month'`・`'day'`・`'dow'`）は `d` の要素を返す。
 * **`add_months(d, months)`（`DATE, INT64` → `DATE`）：** 暦日 `d` を `months` か月（負数も可）ずらした日付を返す。移動先の月に同じ日が存在しない場合は、その月の末日に丸める（例：`add_months(DATE '2026-01-31', 1)` は `DATE '2026-02-28'`）。結果が `DATE` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
 * **`time_bucket(width, ts [, origin])`：** `width` が 0 以下の場合はエラー（`INVALID_VALUE`）とする。結果が `TIMESTAMP` の値域を超える場合はエラー（`VALUE_OUT_OF_RANGE`）とする。
-* **索引と `TIME KEY` の範囲条件：** `WHERE to_date(col, 'Asia/Tokyo') = DATE '2026-12-11'` のように列を関数で包んだ条件を、エンジンが裏で範囲条件へ書き換えて索引や `TIME KEY` に当てることはしない（[索引の選び方](sql.ja.md#索引の選び方)）。上の例のように列を裸のまま左辺に置き、右辺の境界値を `parse_timestamp` または `to_timestamp` で表すことで、走査範囲・[`EXPLAIN`](sql.ja.md#explain)・競合範囲が文面と 1 対 1 に一致する。
+* **索引の範囲条件：** `WHERE to_date(col, 'Asia/Tokyo') = DATE '2026-12-11'` のように列を関数で包んだ条件を、エンジンが裏で範囲条件へ書き換えて索引に当てることはしない（[索引の選び方](sql.ja.md#索引の選び方)）。上の例のように列を裸のまま左辺に置き、右辺の境界値を `parse_timestamp` または `to_timestamp` で表すことで、走査範囲・[`EXPLAIN`](sql.ja.md#explain)・競合範囲が文面と 1 対 1 に一致する。
 
 ### `JSON`
 
@@ -376,7 +376,7 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
   * `p` には `0.0` 以上 `1.0` 以下の定数リテラルだけを書ける。範囲外は `VALUE_OUT_OF_RANGE`、リテラル以外は `TYPE_MISMATCH` とする。
   * `percentile` が保持する値は、1 つの文の作業メモリの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に数える。近似アルゴリズムは使わず、同じ入力から常に同じ値を返す。
 * **決定論的スケッチ集計（`approx_count_distinct(x)`、`approx_percentile(x, p)`）：**
-  数千万〜1 億行規模の Trail 上で作業メモリ上限（`64 MiB`）を超えずにユニーク数とパーセンタイルを算出するため、行の入力順・バッチ区切り・`CROSS TENANT` のシャード分割に一切依存しない**完全可換（結合順序不変）かつビット単位で決定論的**なスケッチ関数を提供する（実装する PR で [`defs/functions.txtpb`](../../defs/functions.txtpb) に加える）。
+  数千万〜1 億行規模のテーブル上で作業メモリ上限（`64 MiB`）を超えずにユニーク数とパーセンタイルを算出するため、行の入力順・バッチ区切り・`CROSS TENANT` のシャード分割に一切依存しない**完全可換（結合順序不変）かつビット単位で決定論的**なスケッチ関数を提供する（実装する PR で [`defs/functions.txtpb`](../../defs/functions.txtpb) に加える）。
   * **`approx_count_distinct(x)`（結果型 `INT64`、空入力 `0`）：** `=` 比較を持つ任意の型の式を受け取り、`NULL` を無視する。各値を型ごとの正規化バイト列（`-0.0` は `+0.0`、`DECIMAL` と `JSON` 数値は末尾ゼロを除いた正規 10 進表現、`Map` はキー昇順）に変換したうえで固定シード `xxHash64(seed = 0)` と精度 $p = 14$（$16,384$ レジスタ、標準誤差 約 0.81%）の HyperLogLog で推定値を返す（ユニークなレジスタトークンが `2,048` 個以下の間は Sparse 表現、超過時に Dense 表現へ決定論的に昇格する）。
   * **`approx_percentile(x, p)`（結果型 `Nullable(FLOAT64)`、空入力 `NULL`）：** `x` は `INT64`・`UINT64`・`DECIMAL`・`FLOAT64`（およびそれらを基底とする名目型）、`p` は `0.0` 以上 `1.0` 以下の定数リテラルとする。`NULL` を無視し、非 `NULL` の値に `NaN` または `±Inf` が含まれた場合はエラー（`INVALID_VALUE`）とする。動的ビン折りたたみによるマージ順序依存を排除するため、`x` を最近接偶数丸めで変換した IEEE 754 `FLOAT64`（`-0.0` は `+0.0`）の `0.0` をバケット `0`、非ゼロ値の `(符号 1bit, 指数 11bit, 仮数上位 6bit)` を順序保存の整数バケット ID（`[-131071, +131071]`、相対ビン幅 $2^{-6} = 1.5625\%$）へ静的に写像して件数を加算し、あわせて厳密な `min(x)` と `max(x)` を保持する。`p = 0.0` は厳密な `min(x)`、`p = 1.0` は厳密な `max(x)` を返し、中間の `p` は対象ランクが入るバケットの幾何中点を `[min(x), max(x)]` に収めた値を返す。
 
@@ -384,8 +384,8 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
 
 * 名前付きパラメータ `$<名前>`（[実行規則](sql.ja.md#実行規則)）の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
 * `$<名前>` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
-  * 列への書き込み：`INSERT ... VALUES` および最上位の `INSERT ... SELECT`（Table・Trail、および [`INSERT INTO dead_letters(<target>)`](consumers.ja.md#直接投入) の定義列と書き込み可能なシステム列を含む。`SELECT` では選択リストの `$<名前>` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`（`SET OPTIONAL` を含む）、`ON CONFLICT DO UPDATE`、および列の `TTL (...) SET` の対象列の型。
-  * 句が型を固定する位置：`LIMIT`（`INT64`）、`ORDER BY SWITCH $<名前>`（`STRING`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`OPTIONAL (<条件>)`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> STEP ... [TIME ZONE <tz>]`（`<開始>` と `<終了>` は `GROUP BY` キーと同じ `TIMESTAMP` またはその名目型、`<tz>` は `STRING`）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象 Trail の `SUBJECT KEY` 列の型）、`FENCE TENANT REPLACE <式>`（`UUID`）、`ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`（いずれも文中の `<型名>` のテナント型）、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`KILL WATCH`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` のその他の引数（クライアント側で直接ディスパッチする `EXTEND ON` は文字列リテラルのみを受け付ける）。
+  * 列への書き込み：`INSERT ... VALUES` および最上位の `INSERT ... SELECT`（Table、および [`INSERT INTO dead_letters(<target>)`](consumers.ja.md#直接投入) の定義列と書き込み可能なシステム列を含む。`SELECT` では選択リストの `$<名前>` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`（`SET OPTIONAL` を含む）、`ON CONFLICT DO UPDATE`、および列の `TTL (...) SET` の対象列の型。
+  * 句が型を固定する位置：`LIMIT`（`INT64`）、`ORDER BY SWITCH $<名前>`（`STRING`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`OPTIONAL (<条件>)`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> STEP ... [TIME ZONE <tz>]`（`<開始>` と `<終了>` は `GROUP BY` キーと同じ `TIMESTAMP` またはその名目型、`<tz>` は `STRING`）、`SET AUTO_INCREMENT`（対象列の型）、`FENCE TENANT REPLACE <式>`（`UUID`）、`ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`（いずれも文中の `<型名>` のテナント型）、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`KILL WATCH`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` のその他の引数（クライアント側で直接ディスパッチする `EXTEND ON` は文字列リテラルのみを受け付ける）。
   * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `$<名前>` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - $x` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[$i]`（`INT64`）、`map[$k]`・`map_contains_key(map, $k)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`（`has($arr, col)` の逆向き推論を含む）、および引数型が 1 つに決まる組み込み関数。
   * 複数の枝や要素の型を揃える構文：`CASE`、`COALESCE`、`NULLIF`、`ARRAY[...]`、`MAP[...]`、`UNION [ALL]` で対応する他の枝・要素・列の型。
   * 明示的な型指定：`CAST($<名前> AS <型>)`、および下記の `FROM unnest($<名前>) AS u(col1 T1, ...)`。
@@ -436,7 +436,7 @@ FROM unnest($rows) AS u(code STRING, qty INT64);
      * パラメータ `$<名前>`、配列リテラル、または相関サブクエリ内での外側のクエリの配列式を行集合へ展開する。複数行の一括 `INSERT ... SELECT`・一括 `EMIT ... FROM` やパラメータ配列との照合に使う。列リスト `(<列> [<型>], ...)` を付けた形の後ろに 2 項目目の `, unnest(...)` は続けられない（`SQL_SYNTAX`）。
      * `AS <別名>(<列1> [<型1>], <列2> [<型2>], ...)` で **2 列以上**を宣言した場合、`<式>` の型は `Array(Struct(<列1> <型1>, <列2> <型2>, ...))` となり、各要素のフィールドが `<別名>.<列i>` として展開される。
      * **1 列**だけを宣言した場合（`AS <名前>`、または `AS <別名>(<列1> [<型1>])`）は、`<式>` がすでに 1 フィールドの `Array(Struct(<列1> <型1>))` でない限り、平坦なスカラー配列 `Array(<型1>)` として 1 列に展開する。`AS` を省略したときの列名は `unnest` とする。
-     * カッコ内の `<型i>` は、すべての列に書くか、すべての列で省略するかのどちらかとする（一部だけ省略した場合は `SQL_SYNTAX`）。`<型i>` を省略できるのは、そのクエリが `INSERT INTO { <テーブル> | <trail> | dead_letters(<consumer|queue>) } (<対象列>, ...) SELECT ... FROM unnest($<名前>) AS <別名>(<列>, ...)` の最上位 `SELECT`、または `EMIT [ASYNC] INTO <stream|queue> (<対象列>, ...) VALUES (...) ... FROM unnest($<名前>) AS <別名>(<列>, ...)` の `FROM` であり、各 `<別名>.<列i>` が挿入先・発行先の列（または `EMIT` の型が固定された句）へそのまま渡されて型が一意に逆推論できる場合（または `<式>` 自体の静的な型がすでに定まっている場合）に限る。それ以外で `$<名前>` の要素型が定まらない場合はエラー（`TYPE_MISMATCH`）とする（[パラメータと型推論](#パラメータと型推論)）。
+     * カッコ内の `<型i>` は、すべての列に書くか、すべての列で省略するかのどちらかとする（一部だけ省略した場合は `SQL_SYNTAX`）。`<型i>` を省略できるのは、そのクエリが `INSERT INTO { <テーブル> | dead_letters(<consumer|queue>) } (<対象列>, ...) SELECT ... FROM unnest($<名前>) AS <別名>(<列>, ...)` の最上位 `SELECT`、または `EMIT [ASYNC] INTO <stream|queue> (<対象列>, ...) VALUES (...) ... FROM unnest($<名前>) AS <別名>(<列>, ...)` の `FROM` であり、各 `<別名>.<列i>` が挿入先・発行先の列（または `EMIT` の型が固定された句）へそのまま渡されて型が一意に逆推論できる場合（または `<式>` 自体の静的な型がすでに定まっている場合）に限る。それ以外で `$<名前>` の要素型が定まらない場合はエラー（`TYPE_MISMATCH`）とする（[パラメータと型推論](#パラメータと型推論)）。
   2. **テーブルの横展開 `FROM <項目>, unnest(<式>) [AS <名前>]`（2 項目の `FROM`）：**
      * `<式>` は前の `<項目>` の列（および外側のクエリの列）を読める。サブクエリと `ARRAY(<query>)` は書けない（書いた場合は `SQL_SYNTAX`）。引数がサブクエリなら任意のテーブルを結ぶ `JOIN` と同じになるためである。
      * 結果は、前の項目の行ごとに配列の要素を 1 つずつ並べた行である。`AS` を省略したときの列名は `unnest` とする。配列が空の行は結果に現れない（その行も残すには配列のまま選択リストで読む）。

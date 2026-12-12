@@ -233,7 +233,6 @@ func TestRepositoryDocumentsHaveValidSQLExamples(t *testing.T) {
 		statements.CreateSchema,
 		statements.CreateType,
 		statements.CreateTable,
-		statements.CreateAppendOnlyTable,
 		statements.AlterTable,
 		statements.DropTable,
 		statements.Emit,

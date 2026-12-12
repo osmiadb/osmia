@@ -200,7 +200,7 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * 行のフィールドの一覧は [`defs/events.txtpb`](../../defs/events.txtpb)（`audit`）にある。
 
 * `role_names`、`token_name`、`token_issuer_name`、`subject` の意味は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の列と同じである。
-* `statement` は、即座に完了する DDL・認証と権限の文および `START JOB ALTER { TABLE | TRAIL }` では定義・設定リテラルを保った正規化 SQL を、データ値やパラメータを含みうる `START JOB CROSS TENANT`・`PURGE TENANT`・`FENCE TENANT`・`UNFENCE TENANT`・`ControlJob`・`Control` では[文の形](system-views.ja.md#文の形)（リテラルを `?` に置換して上限で切り詰め）で正規化した SQL を記録し、[エラーとログに書かないもの](#エラーとログに書かないもの)が許可する対象識別子をあわせて構造化フィールドとして出力する（該当しない文では省略する。実装する各 Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) の `audit` に加える）。
+* `statement` は、即座に完了する DDL・認証と権限の文および `START JOB ALTER TABLE` では定義・設定リテラルを保った正規化 SQL を、データ値やパラメータを含みうる `START JOB CROSS TENANT`・`PURGE TENANT`・`FENCE TENANT`・`UNFENCE TENANT`・`ControlJob`・`Control` では[文の形](system-views.ja.md#文の形)（リテラルを `?` に置換して上限で切り詰め）で正規化した SQL を記録し、[エラーとログに書かないもの](#エラーとログに書かないもの)が許可する対象識別子をあわせて構造化フィールドとして出力する（該当しない文では省略する。実装する各 Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) の `audit` に加える）。
   * `tenant_type`（`<名前空間>.<型名>`）と正規化後の `tenant`（テナント ID）：リクエストに `tenant` を指定した `PURGE TENANT`・`FENCE TENANT`・`UNFENCE TENANT` と単一テナントの `ControlJob`、および SQL でテナントを指定する `ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`。
   * `job_id`：監査対象の `StartJob` 登録および `ControlJob`（`{ PAUSE | RESUME | KILL } JOB`）。
   * `query_id`：`KILL QUERY` で強制終了した実行 ID。

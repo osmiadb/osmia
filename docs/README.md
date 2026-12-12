@@ -36,13 +36,12 @@ The specification is what a user or an operator can depend on. It exists because
 
 | Document | Contents |
 | --- | --- |
-| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Trail, Stream, Queue, Consumer, and Schedule, and name uniqueness |
-| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, and row and column `TTL` |
-| [Trails](design/trails.ja.md) | `CREATE TRAIL`, `ALTER TRAIL`, `TIME KEY`, event-day `DEDUP KEY`, `SUBJECT KEY` and `PURGE SUBJECT`, part-local inverted bitmap indexes, and `WITH (max_age)` retention |
+| [Objects and namespaces](design/objects.ja.md) | Instances, namespaces and tenants, nominal types, Table, Stream, Queue, Consumer, and Schedule, the events that the DB emits by itself, and name uniqueness |
+| [Tables](design/tables.ja.md) | `CREATE TABLE`, trailing `TENANT KEY` and `SHARED` scopes, primary keys, constraints, links (`LINK ... [ENFORCED]`), indexes, generated columns, auto-increment, row and column `TTL` (including deadlines that follow links), `ON DELETE EMIT INTO`, and deleting the data of a table |
 | [Streams](design/streams.ja.md) | `CREATE STREAM`, `ALTER STREAM`, event structure, `EMIT` and `EMIT ASYNC INTO`, scheduled events, `CANCEL`, and reading streams |
 | [Queues](design/queues.ja.md) | `CREATE QUEUE`, `ALTER QUEUE`, single-object competing work queues, reading unsettled queue tasks (`unsettled_events(<queue>)`), pausing, and migrating a Queue to a Stream |
 | [Consumers](design/consumers.ja.md) | `CREATE CONSUMER` (`START AT`), event states and `receipt`, delivery and ordering, `ACK` / `NAK` / `DEFER` / `TERM`, reading unsettled events (`unsettled_events(<consumer>)`), the DLQ, `REDRIVE` and deletion, `completed_events()`, `SEEK CONSUMER`, and pausing |
-| [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE` on global Streams and Queues, periodic event emission, `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
+| [Schedules](design/schedules.ja.md) | `CREATE SCHEDULE`, the contents of a tick, receiving and settling ticks, the rules of automatic firing (including skipping while the previous tick runs), `TRIGGER SCHEDULE`, pausing, cron expressions, and choosing the right mechanism |
 | [Types](design/types.ja.md) | The type system, `NULL`, literals, `CAST`, rules for each type, and nominal types (`CREATE TYPE`) and tenant types (`CREATE TENANT TYPE`) |
 | [Expressions and functions](design/expressions.ja.md) | Operators, following links and multi-field projections, conditional expressions, nested results, parameter type inference, evaluation order, and built-in scalar, aggregate, and table-valued functions |
 | [SQL](design/sql.ja.md) | Syntax notation, lexical rules, list of SQL statements (including extensions) and how to send them, SQL scope, execution rules including named parameters, `OPTIONAL`, and `ORDER BY SWITCH`, `EXPLAIN`, statement results and `assert`, and upsert |
@@ -62,7 +61,7 @@ The specification is what a user or an operator can depend on. It exists because
 | [Errors and logs](design/errors-and-logs.ja.md) | Channels for each kind of information, kinds of failure, when the process stops and how to recover, rules for errors, log lines and the list of events, audit lines, and what errors and logs must not contain |
 | [Internal architecture](design/architecture.ja.md) | Responsibilities and their boundaries, storage, the delivery scheduler, snapshots, and invariants |
 | [Storage engine](design/storage-engine.ja.md) | The files of the KV Store, the state after a crash, steps, range deletion, large values, failures, limits, and metrics |
-| [Columnar storage](design/columnar-storage.ja.md) | The `.cpart` files of the Columnar Store, multi-day tiered merges, part-local inverted bitmap indexes, event-day deduplication, subject purge, compression and ZoneMaps, snapshots, `max_age` retention, failures, limits, and metrics |
+| [Columnar storage](design/columnar-storage.ja.md) | The internal columnar projection of large tables (the `.cpart` files of the Columnar Store), the tables it covers, read consistency, structure, compression and ZoneMaps, physical removal of deleted data, failures, isolation from the OLTP cache, limits, and metrics |
 
 ## Plans
 
@@ -72,6 +71,6 @@ The specification is what a user or an operator can depend on. It exists because
 
 ## Reading order by reader
 
-* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Trails → Streams → Queues → Consumers → Schedules → Types → Transactions → Tenants
+* **If you want to use OsmiaDB:** Guarantees → Objects and namespaces → Tables → Streams → Queues → Consumers → Schedules → Types → Transactions → Tenants
 * **If you want to operate OsmiaDB:** Guarantees → Operations → System views → High availability → Authentication and authorization → Limits and naming rules
 * **If you implement OsmiaDB:** Guarantees → Design principles → Internal architecture → each design document

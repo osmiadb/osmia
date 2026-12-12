@@ -110,6 +110,6 @@
   <text x="596" y="353" text-anchor="middle" fill="#64748b" font-size="10" class="mono">VISIBLE AFTER · cron</text>
 
   <rect x="698" y="310" width="180" height="58" rx="9" fill="#ffffff" stroke="#d4e0ff" stroke-width="1"/>
-  <text x="788" y="335" text-anchor="middle" fill="#0f172a" font-size="12.5" font-weight="700">列指向の Trail</text>
-  <text x="788" y="353" text-anchor="middle" fill="#64748b" font-size="10">Trail · 集計</text>
+  <text x="788" y="335" text-anchor="middle" fill="#0f172a" font-size="12.5" font-weight="700">列指向の投影</text>
+  <text x="788" y="353" text-anchor="middle" fill="#64748b" font-size="10">範囲集計・ダッシュボード</text>
 </svg>

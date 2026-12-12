@@ -34,11 +34,11 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks WITH (
 * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
 * Schedule は、発行先の Stream または Queue とは別の名前空間にも置ける（[名前の一意性](objects.ja.md#名前の一意性)）。
 * `CREATE SCHEDULE` の時点で発行先の Stream または Queue が存在しない（またはテーブル・Consumer 等を指定した）場合は、エラー（`OBJECT_NOT_FOUND`）とする。
-* **発行先 Stream / Queue の列と制約の条件：** Schedule は Global Shard 上で列の値を指定せずにテナントなしのイベントを発行するため、発行先の Stream または Queue は次の 4 つの条件をすべて満たさなければならない。`CREATE SCHEDULE` の時点で満たさない場合はエラー（`INVALID_REQUEST`）とし、1 つ以上の Schedule が紐付いている対象に対してこれらを破る `ALTER STREAM` または `ALTER QUEUE` を行う場合はエラー（`DEPENDENTS_EXIST`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。これにより、自動発火の実行時に欠損・評価エラー・`CHECK` 違反が起きる状態を DDL の時点で構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+* **発行先 Stream / Queue の列と制約の条件：** Schedule は Global Shard 上で列の値を指定せずにテナントなしのイベントを発行するため、発行先の Stream または Queue は次の 4 つの条件をすべて満たさなければならない。`CREATE SCHEDULE` の時点で満たさない場合はエラー（`INVALID_REQUEST`）とし、1 つ以上の Schedule が紐付いている対象に対してこれらを破る `ALTER STREAM` または `ALTER QUEUE`（`ADD COLUMN`、`ALTER COLUMN { SET | DROP } DEFAULT`、`ALTER COLUMN DROP EXPRESSION`、`ALTER COLUMN SET DATA TYPE`、`ADD CHECK` を含む）を行う場合はエラー（`DEPENDENTS_EXIST`、`objectType = "SCHEDULE"`、`objectName = "<名前空間>.<schedule>"`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。これにより、自動発火の実行時に欠損・評価エラー・`CHECK` 違反が起きる状態を DDL の時点で構造的に防ぐ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
   1. `TENANT KEY` を宣言していないグローバル Stream またはグローバル Queue である（`TENANT KEY` を宣言した対象には Schedule を作成できない）。
   2. すべての通常列が省略可能（`0` 列、またはすべての通常列が `Nullable` もしくは `DEFAULT` を持つ）である。
-  3. 生成列（`AS (<式>) STORED`）または `CHECK` 制約の式から参照される通常列の `DEFAULT` が、`NOW()`、`uuidv7()`、`uuidv4()` を使わない定数式である（生成列からも `CHECK` 制約からも参照されない通常列の `DEFAULT` には、`NOW()`、`uuidv7()`、`uuidv4()` を使える）。
-  4. 全列を省略した行（定数の `DEFAULT` と `NULL` を入れた行）に対して DDL 実行時に試行評価を行ったとき、すべての生成列がエラーなく計算でき、どの `CHECK` 制約も `FALSE` にならず、符号化した列の大きさがイベントの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に収まる。
+  3. 通常列の `DEFAULT` は、`NOW()`・`uuidv7()`・`uuidv4()` を使わない定数式であるか、または生成列（`AS (<式>) STORED`）からも `CHECK` 制約からも参照されない通常列における単独の `NOW()`・`uuidv7()`・`uuidv4()` 呼び出しに限る（`NOW() + ...` のような非定数複合式はオーバーフロー防止のため使えない）。
+  4. 全列を省略した行（定数の `DEFAULT` と `NULL`、および単独の `NOW()` / `uuidv7()` / `uuidv4()` の代表値を入れた行）に対して DDL 実行時に試行評価を行ったとき、すべての生成列がエラーなく計算でき、どの `CHECK` 制約も `FALSE` にならず、符号化した列の大きさがイベントの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）に収まる。
 * `WITH (...)` の 2 項目（`cron` と `time_zone`）はどちらも `ALTER SCHEDULE <schedule> SET (...)` でオンライン変更でき、[`system.schedules`](system-views.ja.md#systemschedules) の設定列と 1 対 1 に一致する。発行先のオブジェクトは作成後に変更できない。変えたい場合は Schedule を作り直す。
 * `CREATE SCHEDULE` には、Schedule を置く名前空間の `CREATE` 権限と、発行先 Stream または Queue の `EMIT` 権限が要る（[権限](security.ja.md#権限)）。
 
@@ -66,11 +66,11 @@ CREATE SCHEDULE billing.nightly_cleanup ON billing.nightly_cleanup_ticks WITH (
 * それより後の予定の時刻を過ぎたら、イベントを 1 件出し、最後に数えた予定の時刻を進める。この 2 つは、同時に確定する。
 * 保証するのは、「予定の時刻より前には出さない」ことと、「1 つの予定の時刻につき、自動発火は多くても 1 件である」ことである。予定の時刻ちょうどに出すことは、保証しない。
 * 過ぎた予定の時刻が複数ある場合は、最新の 1 回だけを出す。残りは、出さなかった回として数える。サーバーが止まっていた場合も、仮想時計（[開発とテスト](operations.ja.md#開発とテスト)）を進めた場合も、同じである。
-* イベントを書けない間は、出さずに待つ。書けないのは、発行先の Stream（`on_full = 'REJECT'`）または発行先の Queue が `max_size` に達している場合（`blocked_reason = 'BUFFER_FULL'`）と、ディスクの空きが足りない場合（`blocked_reason = 'DISK_FULL'`。[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）である。書けるようになったら、上の規則で出す。
-* `'DROP_OLDEST'` の Stream では、`EMIT` と同じく、古いイベントを削除して出す。
+* イベントを書けない間は、出さずに待つ。書けないのは、発行先の Stream（`on_full = 'REJECT'`、または `'DROP_OLDEST'` で保護対象の未可視イベントだけで `max_size` に達しているとき）または発行先の Queue が `max_size` に達している場合（`blocked_reason = 'BUFFER_FULL'`）と、ディスクの空きが足りない場合（`blocked_reason = 'DISK_FULL'`。[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）である。書けるようになったら、上の規則で出す。
+* `'DROP_OLDEST'` の Stream では、`EMIT` と同じく、削除できる古い可視イベントがあればそれを削除して出す。
 * 前のイベントが未処理であっても、出す。
-* `CREATE SCHEDULE` の時点、または `ALTER SCHEDULE` で `cron` もしくは `time_zone` を変更した時点では、そのコミット時刻より後の、最初の予定の時刻から出す。
-* 一時停止中（[一時停止](#一時停止)）は自動発火せず、その間に過ぎた予定の時刻は出さなかった回にも数えない。
+* `CREATE SCHEDULE` の時点、または `ALTER SCHEDULE` で `cron` もしくは `time_zone` を変更した時点では、その変更までに有効期間中で出せずに待っていた予定の時刻があれば出さなかった回（`skipped_count`）に数えて確定したうえで、そのコミット時刻より後の、最初の予定の時刻から出す。
+* 一時停止中（[一時停止](#一時停止)、および [`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) 中）は自動発火せず、停止へ切り替わる前の有効期間中に過ぎてまだ出せていなかった予定の時刻をすべて出さなかった回（`skipped_count`）に清算したうえで、停止している間に過ぎた予定の時刻は出さなかった回に数えない（`CR-3`）。
 * リーダーが替わっても、同じ予定の時刻のイベントが 2 件出ることはない。
 * 予定の時刻を過ぎたかどうかは、リーダーの時刻で決める（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。OS の時計が誤って進んだ場合は、イベントが早く出る。時計が戻っても、リーダーの時刻は戻らない。そのため、同じ予定の時刻のイベントが 2 件出ることはなく、時計がリーダーの時刻に追いつくまで、次のイベントは出ない。
 * バックアップから復元した DB でも、同じ規則で出す。
@@ -112,9 +112,9 @@ RESUME SCHEDULE billing.daily_report;
 Schedule の自動発火を、一時的に止める。メンテナンス中などに定期発火だけを止め、再開時に `cron` 式を書き直さずに済ませるために使う。
 
 * これらの文は、運用制御の文であり、`Control` RPC で送る（[文の送り方](sql.ja.md#文の送り方)）。要る権限は、その Schedule の `PAUSE` 権限である（[権限](security.ja.md#権限)）。
-* `PAUSE SCHEDULE` は Meta Shard で確定した後、Global Shard へ停止を通知して適用を確認（応答しない場合は Schema Lease の満了を待つ）してから成功を返す。そのため、`PAUSE SCHEDULE` が成功を返した後、`RESUME SCHEDULE` まで、その Schedule は自動発火しない（`CR-4`）。
+* `PAUSE SCHEDULE` は Meta Shard で確定した後、Global Shard へ停止を通知してその時点までに有効期間中で過ぎていた未発火予定時刻の `skipped_count` 清算とカタログ適用を確認（応答しない場合は Schema Lease の満了を待つ）してから成功を返す。そのため、`PAUSE SCHEDULE` が成功を返した後、`RESUME SCHEDULE` まで、その Schedule は自動発火しない（`CR-4`）。
 * 止めている間に過ぎた予定の時刻のイベントは出さず、`skipped_count` にも数えない。
-* `RESUME SCHEDULE` の後は、再開のコミット時刻より後の、最初の予定の時刻から出す。
+* `RESUME SCHEDULE`（および [`RESUME BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製)）は、その再開のコミット時刻を再開起点時刻として Meta Shard のカタログに永続化し、Global Shard が `DISK_FULL` 中や再起動を挟んだ後でも、その再開起点時刻より後の最初の予定の時刻から出す（停止中に過ぎた予定時刻が再開後に誤発火することはない）。
 * 止めている間も、`TRIGGER SCHEDULE` で手動発火できる。また、`ALTER SCHEDULE` や `DROP SCHEDULE` も実行できる。
 * 止めた状態は、再起動、リーダーの交代、復元の後も変わらない。
 * すでに止まっている Schedule への `PAUSE SCHEDULE` と、すでに動いている Schedule への `RESUME SCHEDULE` はエラーとせず、`paused_at` や再開の起点時刻を書き換えずに現在のカタログ版が Global Shard へ適用済みであることを確認してから `changed = false` で成功を返す（新たに状態を切り替えたときは `changed = true`。すでに動いている Schedule への `RESUME SCHEDULE` が再開の起点時刻を上書きしないため `CR-3` が保たれ、`PAUSE SCHEDULE` の再送でも成功を返した時点で `CR-4` が成り立つ）。

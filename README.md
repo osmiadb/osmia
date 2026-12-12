@@ -116,7 +116,7 @@ CREATE TRAIL task_activities (
   TIME KEY (occurred_at),
   INDEX (task_id)
 ) TENANT KEY (tenant_id) WITH (
-  max_age = INTERVAL '180 days'
+  max_age = '180 days'
 );
 
 -- Async jobs & domain events: competing Queue for 1-to-1 tasks, Stream + Consumer for 1-to-many events
@@ -286,7 +286,7 @@ Read the full contract in [Guarantees](docs/guarantees.ja.md).
 | PostgreSQL / MySQL compatibility | Legacy protocols and dialects distort the tenant and event model | Native gRPC and HTTP/JSON APIs built for OsmiaDB |
 | `JOIN` and statistics-based optimizer | Data growth and value skew make query plans flip and slow down sharply on specific tenants or filters in production | Declared `LINK` relationships (`t.project.(id, name)`) and nested `(SELECT ...)` / `ARRAY(SELECT ...)` |
 | `OFFSET` pagination | Deep offsets scan and discard growing numbers of rows | Native forward/backward cursor pagination (`page_size`, `page_token`) |
-| Weak isolation levels and row locks | Multiple isolation levels hide subtle concurrency bugs | Serializable transactions everywhere, and Streams for job distribution |
+| Weak isolation levels and row locks | Multiple isolation levels hide subtle concurrency bugs | Serializable transactions everywhere, and Queues and Streams for job distribution |
 | Triggers and stored procedures | Splitting logic between app and DB makes testing and debugging harder | Application workers driven by Streams and Schedules |
 | Petabyte-scale company-wide BI | Massive OLAP queries compete with OLTP predictability | Built-in columnar `TRAIL` objects for tenant dashboards; project via Streams for company-wide BI |
 

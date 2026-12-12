@@ -46,7 +46,7 @@ OsmiaDB は、標準 SQL のクエリ・DML・DDL に加えて、Stream・Consum
 * ジョブ起動：`START JOB ALTER { TABLE <テーブル> | TRAIL <trail> } <操作>` および `START JOB [CROSS TENANT] { UPDATE ... | DELETE ... | INSERT INTO ... SELECT ... }` を含む。複数の塊に分けてバックグラウンドで進む DDL ジョブと DML ジョブを専用の単一 RPC `StartJob` で登録する（DML のジョブ起動文には `EXPLAIN` を付けられる）。仕様の正本は、[ジョブ](jobs.ja.md)および[変更できるもの](schema-changes.ja.md#変更できるもの)である。
 * ジョブ制御（`job_control`）：`{ PAUSE | RESUME | KILL } JOB <式>` を含む。登録済みジョブの状態を専用の単一 RPC `ControlJob`（単一テナント DML ジョブでは `tenant` 指定、非テナントジョブでは `tenant` 省略）で操作し、`EXPLAIN` は付けられない（`INVALID_REQUEST`）。仕様の正本は、[状態と操作](jobs.ja.md#状態と操作)である。
 * 運用制御（`PAUSE / RESUME QUEUE` および `KILL WATCH` を含む）：仕様の正本は、[一時停止](consumers.ja.md#一時停止)、[一時停止](queues.ja.md#一時停止)、[一時停止](schedules.ja.md#一時停止)、[Outbox の一時停止と手動破棄](streams.ja.md#outbox-の一時停止と手動破棄)、[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)、[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[`system.watches` と `KILL WATCH`](system-views.ja.md#systemwatches-と-kill-watch)、[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)である。
-* クライアントディスパッチ（トランザクション制御と単発リース延長）：`BEGIN`（`CATALOG`、`READ ONLY`、および `FOR TENANT` を含む）、`COMMIT`、`ROLLBACK`、ならびに `Extend` RPC へ直接ディスパッチする単発の `EXTEND ON <target> { DELIVERY | SCHEDULED } <文字列リテラルまたはパラメータ>` は、`osmia sql`（および `osmia fmt`・`osmia lint`）が解釈する。サーバーの SQL 受付 RPC に送った場合は `INVALID_REQUEST` とする。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[CLI](cli.ja.md#osmia-sql)、[API](api.ja.md)である。
+* クライアントディスパッチ（トランザクション制御と単発リース延長）：`BEGIN`（`CATALOG`、`READ ONLY`、および `FOR TENANT` を含む）、`COMMIT`、`ROLLBACK`、ならびに `Extend` RPC へ直接ディスパッチする単発の `EXTEND ON <target> { DELIVERY | SCHEDULED } <文字列リテラル>` は、`osmia sql`（および `osmia fmt`・`osmia lint`）が解釈する。サーバーの SQL 受付 RPC に送った場合は `INVALID_REQUEST` とする。仕様の正本は、[テナント](tenants.ja.md#対話型トランザクションでの指定)、[CLI](cli.ja.md#osmia-sql)、[API](api.ja.md)である。
 
 ### 文の送り方
 
@@ -258,8 +258,8 @@ EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $cu
 * `path` は、同じテーブルを 2 回読む文で、どの行がどの読み取りかを示す。
 * `optional`（`BOOL`）、`sort_branch`（`Nullable(STRING)`）、および `key_ordered`（`Nullable(BOOL)`）は、動的 SQL とページングの静的検査のために次の値を返す（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
   * `optional` は、その読み取りが `WHERE` の [`OPTIONAL (<条件>)`](#オプショナルな条件と代入optional) 項だけに由来し、実行時のパラメータ省略によって走査と競合範囲記録がスキップされうるとき `TRUE`、常時実行される読み取り（同じ索引が必須条件でも使われる場合を含む）では `FALSE` とする（`EXPLAIN` 自体はパラメータ省略の有無にかかわらずすべての `OPTIONAL` 項の行を常に出力する）。
-  * `sort_branch` は、[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) の各分岐に固有の並べ替え用索引の行、および `page_size > 0` 指定時の分岐ごとの最上位走査行にその分岐のラベル文字列を入れ、全分岐に共通の絞り込み読み取り・`ORDER BY SWITCH` を持たない文・パス・サブクエリ・リンク検査の行では `NULL` とする（分岐ごとの行は文に書かれた `WHEN` の順に並ぶ）。
-  * `key_ordered` は、`EXPLAIN <SELECT>` を `page_size > 0`（[ページング](api.ja.md#ページング)）で実行したとき、最上位の読み取り（`ORDER BY SWITCH` では各 `sort_branch` の最上位行）がキーの順に読める読み取り（1 ページ `64 MiB` で打ち切り可能）であれば `TRUE`、一致行をすべて読むヒープページングであれば `FALSE` とする。`page_size = 0` のとき、`SELECT` 以外の文の `EXPLAIN`、およびパス・サブクエリ・リンク検査の行では `NULL` とする。
+  * `sort_branch` は、[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) を持つ最上位 `SELECT` において、`WHEN` の記述順に各分岐につき必ず出力する最上位の並べ替え・走査行（その分岐固有の並べ替え索引を使う場合はその索引の行、並べ替え索引を使わない場合はその分岐の最上位ベース走査行）にその分岐のラベル文字列を入れ、全分岐に共通の `WHERE` 絞り込み索引の行・`ORDER BY SWITCH` を持たない文・パス・サブクエリ・リンク検査の行では `NULL` とする。
+  * `key_ordered` は、`EXPLAIN <SELECT>` を `page_size > 0`（[ページング](api.ja.md#ページング)）で実行したとき、最上位の読み取り（`ORDER BY SWITCH` では各 `sort_branch` の行）がキーの順に読める読み取り（1 ページ `64 MiB` で打ち切り可能）であれば `TRUE`、一致行をすべて読むヒープページングであれば `FALSE` とする。`page_size = 0` のとき、`SELECT` 以外の文の `EXPLAIN`、共通 `WHERE` 絞り込み行、およびパス・サブクエリ・リンク検査の行では `NULL` とする。
 
 ```sql
 EXPLAIN SELECT e.name,
@@ -305,7 +305,7 @@ ON CONFLICT (name) DO UPDATE SET value = counters.value + excluded.value
 RETURNING value;
 ```
 
-* 構文は `ON CONFLICT (<列>) DO NOTHING` および `ON CONFLICT (<列>) DO UPDATE SET ... [WHERE ...]` とする。挿入しようとした値は `excluded.<列>` で参照する。
+* 構文は `ON CONFLICT [ (<列>, ...) ] DO NOTHING` および `ON CONFLICT (<列>, ...) DO UPDATE SET ... [WHERE ...]` とする。挿入しようとした値は `excluded.<列>` で参照する。
 * `ON CONFLICT (<列>, ...)` には、テーブルでは主キーまたはユニーク制約で宣言した列を、Trail では `DEDUP KEY` で宣言した列を書く（`DEDUP KEY` を持たない Trail への `ON CONFLICT`、および Trail への `DO UPDATE` は `INVALID_REQUEST`）。宣言にないテナントキーや `TIME KEY` の列は加えない。たとえば `TENANT KEY (id)` と `PRIMARY KEY (id)` を宣言したテーブルでは、`ON CONFLICT (id)` と書く。
 * 衝突を判定する列は、`DO NOTHING` のときだけ省略できる。省略すると、テーブルではどのユニーク制約で衝突しても、Trail では `DEDUP KEY` で衝突しても無視する。また、Trail の `ON CONFLICT ... DO NOTHING` では、同じ `INSERT` 文の中で同じ事象日・同じ `DEDUP KEY` の行が複数回現れた場合も最初の 1 行だけを挿入し、2 回目以降を無視する。
 * `DO UPDATE SET` の式で、既存の行の列とも `excluded` の列とも読める列名には、テーブル名か `excluded` を付ける。付けない場合は、エラー（`INVALID_REQUEST`）とする。どちらの行を読むかを取り違えないようにするためである。

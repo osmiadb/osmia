@@ -116,7 +116,7 @@ CREATE TRAIL task_activities (
   TIME KEY (occurred_at),
   INDEX (task_id)
 ) TENANT KEY (tenant_id) WITH (
-  max_age = INTERVAL '180 days'
+  max_age = '180 days'
 );
 
 -- 非同期ジョブとドメインイベント：1 対 1 ジョブは Queue、1 対多配信は Stream ＋ Consumer
@@ -286,7 +286,7 @@ osmia export --addr staging.example.com:7600 --token "$TOKEN" --tenant workspace
 | PostgreSQL / MySQL 互換 | 過去のプロトコルや方言が、テナントとイベントのモデルを歪めるため | OsmiaDB のモデルに合わせて設計した gRPC と HTTP/JSON API |
 | `JOIN` と統計ベースの最適化 | データ量や値の偏りによって、本番の特定テナントや特定条件で実行計画が切り替わり急激に遅くなるのを防ぐため | 宣言済みの `LINK` リンク（`t.project.(id, name)`）とネストした `(SELECT ...)` / `ARRAY(SELECT ...)` |
 | `OFFSET` ページング | 深いオフセットは大量の行を読んで捨てるため | 前後ネイティブのカーソルページネーション（`page_size`、`page_token`） |
-| 弱い分離レベルと行ロック | 分離レベルが増えるほど並行実行のバグを見落とすため | すべて Serializable に統一し、ジョブの配分は Stream で行う |
+| 弱い分離レベルと行ロック | 分離レベルが増えるほど並行実行のバグを見落とすため | すべて Serializable に統一し、ジョブの配分は Queue と Stream で行う |
 | トリガーとストアドプロシージャ | ロジックがアプリと DB に分散するとテストや調査が難しくなるため | Stream と Schedule で駆動するアプリ側のワーカー |
 | ペタバイト級の全社 BI | 大規模 OLAP クエリが OLTP の予測可能性を損なうため | テナント向けダッシュボードは内蔵の列指向 `TRAIL`、全社分析は Stream で外部へ投影 |
 

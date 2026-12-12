@@ -4,7 +4,7 @@
 
 * `system` 名前空間はシステムが予約しており、オブジェクトの作成・変更・削除や `DROP SCHEMA system` はできない（[オブジェクトと名前空間](objects.ja.md#インスタンスと名前空間)）。
 * Meta Shard の静的なカタログ定義ビュー（`system.tables`、`system.trails`、`system.streams`、`system.queues`、`system.consumers`、`system.schedules`、`system.token_issuers` など）と、データシャードや各ノードの稼働状態を集約する `system.*_stats` ビュー、およびテナント別の `system.*_tenants` ビューを構造的に分離する。これにより、定義の取得がデータシャードや他ノードへのファンアウトを起こさず、かつ全体集計とテナント別の `SUM()` 二重計上を防ぐ。
-* 各ビューの実行モード（モード ① `tenant` 指定、モード ② `tenant` 省略通常 SQL、モード ③ `CROSS TENANT [EXCLUDING FENCED] <query>`）と送れる RPC（単一シャードの読み取り専用スナップショットでも読める `system.auto_increments` のモード ①・② を除き、すべて読み取り専用の `Query` RPC 専用であり、書き込みトランザクションからはすべての `system.*` が `INVALID_REQUEST`）は[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)に、必要な権限（`TN-3` による全か無かの静的判定）は[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)にある。
+* 各ビューの実行モード（モード ① `tenant` 指定、モード ② `tenant` 省略通常 SQL、モード ③ `CROSS TENANT <query>`。なお `system.*` ビューを参照するクエリへの `EXCLUDING FENCED` 指定はすべて `INVALID_REQUEST`）と送れる RPC（単一シャードの読み取り専用スナップショットでも読める `system.auto_increments` のモード ①・② を除き、すべて読み取り専用の `Query` RPC 専用であり、書き込みトランザクションからはすべての `system.*` が `INVALID_REQUEST`）は[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)に、必要な権限（`TN-3` による全か無かの静的判定）は[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)にある。
 * 各ビューの列の定義は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) にある。
 
 ## サーバー・クラスタ
@@ -98,7 +98,7 @@ Trail ごとの全体稼働集計（行数と容量）を 1 行ずつ返す（�
 [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断されているテナントごとに 1 行を返す。秘密の `fence_token` の値やハッシュは表示せず、現在の遮断世代を一意に識別する公開 `fence_id` を返す。
 
 * 列は、`tenant_type`（`STRING`、`<schema>.<type>`）、`tenant`（`STRING`）、`fence_id`（`UUID`：現在の遮断世代の公開 ID。`FENCE TENANT REPLACE <式>` の照合値および `TENANT_FENCED` の `metadata.fenceId` と一致する）、`fenced_at`（`TIMESTAMP`）、`token_name`（`Nullable(STRING)`）、`token_issuer_name`（`Nullable(STRING)`）、`subject`（`Nullable(STRING)`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-* テナント横断専用運用ビューであり、`tenant` を省略した `Query` RPC の `CROSS TENANT [EXCLUDING FENCED] <query>` でのみ参照できる（Fence 中のテナントがあっても `TENANT_FENCED` にはならず、`EXCLUDING FENCED` を付けてもこのビュー自身の行は除外されない。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
+* テナント横断専用運用ビューであり、`tenant` を省略した `Query` RPC の `CROSS TENANT <query>` でのみ参照できる（Fence 中のテナントがあっても `TENANT_FENCED` にはならず全行を返す。`EXCLUDING FENCED` を付けた場合は他の `system.*` ビューと同じく `INVALID_REQUEST` とする。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 
 
 ### `system.columns`
@@ -112,7 +112,7 @@ Trail ごとの全体稼働集計（行数と容量）を 1 行ずつ返す（�
 [自動採番](tables.ja.md#自動採番)（`AUTO_INCREMENT`）を宣言した列について、カウンタが `1` 以上に進んでいる組ごとに 1 行を返す（非テナントテーブルでは `tenant` は `NULL` となり、まだ一度も採番していない組の行は返さない）。
 
 * 列は、`schema_name`（`STRING`）、`table_name`（`STRING`）、`column_name`（`STRING`）、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`、非テナントテーブルでは `NULL`）、`tenant`（`Nullable(STRING)`）、`last_value`（`UINT64`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-* デュアルパーティション状態ビューであり、モード ①（`tenant = (T, id)` 指定）では担当 Tenant Shard 上のそのテナントの採番カウンタだけを、モード ②（`tenant` 省略・通常 SQL）では Global Shard 上の非テナントテーブル（`GLOBAL` および `SHARED`）の採番カウンタ（`tenant_type IS NULL` かつ `tenant IS NULL`）だけを、モード ③（`Query` RPC の `CROSS TENANT [EXCLUDING FENCED] <query>`）では Global Shard と全 Tenant Shard（`EXCLUDING FENCED` 指定時は遮断中テナントを除く）を合わせた全行を返す。モード ① とモード ② に限り、[`osmia export`](cli.ja.md#osmia-export-と-osmia-import) などがテーブル行と同一の単一シャードスナップショット上で読めるよう `Query` RPC に加えて `read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)（`ExecuteTx` および `Transaction`）の中からも参照できる（書き込みトランザクションでは OCC 追跡外の読み取りによる `TX-3` 違反を防ぐため `INVALID_REQUEST` とし、テーブルごとの暗黙の行絞り込みは行わない。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
+* デュアルパーティション状態ビューであり、モード ①（`tenant = (T, id)` 指定）では担当 Tenant Shard 上のそのテナントの採番カウンタだけを、モード ②（`tenant` 省略・通常 SQL）では Global Shard 上の非テナントテーブル（`GLOBAL` および `SHARED`）の採番カウンタ（`tenant_type IS NULL` かつ `tenant IS NULL`）だけを、モード ③（`Query` RPC の `CROSS TENANT <query>`。`EXCLUDING FENCED` 指定は `INVALID_REQUEST`）では Global Shard と全 Tenant Shard（遮断中テナントを含む）を合わせた全行を返す。モード ① とモード ② に限り、[`osmia export`](cli.ja.md#osmia-export-と-osmia-import) などがテーブル行と同一の単一シャードスナップショット上で読めるよう `Query` RPC に加えて `read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)（`ExecuteTx` および `Transaction`）の中からも参照できる（書き込みトランザクションでは OCC 追跡外の読み取りによる `TX-3` 違反を防ぐため `INVALID_REQUEST` とし、テーブルごとの暗黙の行絞り込みは行わない。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 
 
 ### `system.indexes`
@@ -214,7 +214,7 @@ Schedule ごとの一時停止状態と発火進行状態を 1 行ずつ返す�
 
 * 実行モードに応じて対象範囲が次のように一意に決まる（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
   * **モード ①（`tenant = (T, id)` 指定の通常 `Query`）：** 担当 Tenant Shard にだけ問い合わせ、そのテナント `(T, id)` の単一テナント DML ジョブをすべて返す（当該テナントに縛られた JWT からも、付与ロールが `SELECT ON TABLE system.jobs`・`monitor`・`admin` のいずれかを持っていればそのまま参照できる）。
-  * **モード ②（`tenant` 省略の通常 `Query`）：** Meta Shard（DDL のジョブと全テナント横断の DML のジョブ）および Global Shard（非テナントのテーブルおよび Trail の DML のジョブ）にだけ問い合わせ、`tenant IS NULL` の非テナントジョブをすべて返す（Tenant Shard へのファンアウトは行わない）。
+  * **モード ②（`tenant` 省略の通常 `Query`）：** Meta Shard（DDL のジョブ、全テナント横断の DML のジョブ、およびマイグレーションとして登録された非テナント DML のジョブ）および Global Shard（通常の `StartJob` で登録された非テナントのテーブルおよび Trail の DML のジョブ）にだけ問い合わせ、`tenant IS NULL` の非テナントジョブを重複なくすべて返す（Tenant Shard へのファンアウトは行わない）。
   * **モード ③（`tenant` 省略・`Query` RPC の `CROSS TENANT <query>`）：** Meta Shard・Global Shard・全 Tenant Shard へ並列に問い合わせて集約し、クラスタ内のすべてのジョブを返す。
 * DML のジョブの `statement` の形は、[文の形](#文の形)にある。
 * `object_type` には `'TABLE'` と `'TRAIL'` を含み、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`）と `tenant`（`Nullable(STRING)`）は、登録した `StartJob` リクエストに指定されたテナントの型と ID である。DDL のジョブ、非テナントの DML のジョブ、および全テナント横断の DML のジョブではどちらも `NULL` となる。
@@ -286,7 +286,7 @@ KILL WATCH $watch_id;
 * `reason` は、[エラー](api.ja.md#エラー)にある。
 * `max_time_trace_id` で、ログと突き合わせる（[エラーとログの突き合わせ](errors-and-logs.ja.md#エラーとログの突き合わせ)）。
 * `total_count` が足し合わせる件数は、[文の結果](sql.ja.md#文の結果)にある。
-* `max_value_bytes`、`max_memory_bytes`、`max_scan_bytes`（ページングの 1 ページの最大走査バイト数）を比べる上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
+* `max_value_bytes`、`max_memory_bytes`、`max_scan_bytes`（ページングの 1 ページの最大走査バイト数）、`max_write_bytes`、`max_read_record_bytes` を比べる上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 
 ```sql
 -- 直近 1 時間で、実行時間の合計が大きい文
@@ -501,7 +501,7 @@ Meta Shard のカタログに登録された外部 JWT 発行元（`TOKEN ISSUER
 
 ### `system.grants`
 
-`GRANT` で与えた権限ごとに 1 行を返す（[権限](security.ja.md#権限)。`object_type` には `'TRAIL'`、`'QUEUE'`、および `ON TENANT TYPE <型名>` で付与した `'TENANT_TYPE'` を含む）。
+`GRANT` で与えた権限ごとに 1 行を返す（[権限](security.ja.md#権限)。`object_type` には `'TRAIL'`、`'QUEUE'`、および `ON TENANT TYPE <型名>` で付与した `'TYPE'` を含む）。
 
 
 * 1 つの `GRANT` に複数の権限を書いた場合は、権限ごとに 1 行になる。

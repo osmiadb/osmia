@@ -92,6 +92,9 @@ func TestRedriveConsumerStatements(t *testing.T) {
 		sql, want string
 	}{
 		{"REDRIVE CONSUMER w", "(redrive-consumer w)"},
+		{"INSERT INTO dead_letters(w) (invoice_id, _dead_letter_reason) VALUES ($id, 'TERM') RETURNING _event_id", "(insert (dead-letters w) (columns invoice_id _dead_letter_reason) (values $id 'TERM') (returning [_event_id]))"},
+		{"INSERT INTO dead_letters(billing.worker) (invoice_id) SELECT id FROM invoices", "(insert (dead-letters billing.worker) (columns invoice_id) (query (select [id] (from invoices))))"},
+		{"INSERT INTO dead_letters (a, b) VALUES (1, 2)", "(insert dead_letters (columns a b) (values 1 2))"},
 		{"REDRIVE FROM dead_letters(w)", "(redrive (dead-letters w))"},
 		{"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._dead_letter_reason = 'MAX_DELIVER' LIMIT 10 RETURNING d._event_id", "(redrive (dead-letters billing.worker as d) (where (= d._dead_letter_reason 'MAX_DELIVER')) (limit 10) (returning [d._event_id]))"},
 		{"redrive consumer billing.w;", "(redrive-consumer billing.w)"},
@@ -128,6 +131,8 @@ func TestRedriveConsumerStatementErrors(t *testing.T) {
 		{"REDRIVE CONSUMER w LIMIT", "", "expected an expression, found the end of the statement"},
 		{"DELETE FROM dead_letters(w) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"DELETE FROM dead_letters(w) WHERE a RETURNING b IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"INSERT INTO dead_letters(billing.worker) VALUES (1)", "VALUES", "expected the list of the columns that the INSERT writes, found a name; an INSERT names its columns after dead_letters()"},
+		{"INSERT INTO dead_letters(w) (a) VALUES (1) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 	} {
 		off := len(tt.sql)
 		if tt.at != "" {

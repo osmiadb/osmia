@@ -40,8 +40,8 @@
 | [テーブル](design/tables.ja.md) | `CREATE TABLE`、後置 `TENANT KEY` と `SHARED` スコープ、主キー、制約、テーブルの間のリンク（`LINK ... [ENFORCED]`）、索引、生成列、自動採番、行と列の `TTL` |
 | [Trail](design/trails.ja.md) | `CREATE TRAIL`、`ALTER TRAIL`、`TIME KEY`、事象日 `DEDUP KEY`、`SUBJECT KEY` と `PURGE SUBJECT`、パート内転置ビットマップ索引、`WITH (max_age)` 保持期間 |
 | [Stream](design/streams.ja.md) | `CREATE STREAM`、`ALTER STREAM`、イベントの構造、`EMIT` と `EMIT ASYNC INTO`、時刻指定イベント、`CANCEL`、Stream を読む |
-| [Queue](design/queues.ja.md) | `CREATE QUEUE`、`ALTER QUEUE`、1 オブジェクト完結の競合ワークキュー、未決着タスクの読み取りと直接投入、一時停止、Queue から Stream への移行 |
-| [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`（`START AT`）、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `DEFER` / `TERM`、未決着イベントの読み取りと直接投入（`FROM <consumer>`、`INSERT INTO <consumer\|queue>`）、DLQ、再投入と削除、`completed_events()`、`SEEK CONSUMER`、一時停止 |
+| [Queue](design/queues.ja.md) | `CREATE QUEUE`、`ALTER QUEUE`、1 オブジェクト完結の競合ワークキュー、未決着タスクの読み取り（`unsettled_events(<queue>)`）、一時停止、Queue から Stream への移行 |
+| [Consumer](design/consumers.ja.md) | `CREATE CONSUMER`（`START AT`）、イベントの状態と `receipt`、配信と順序、`ACK` / `NAK` / `DEFER` / `TERM`、未決着イベントの読み取り（`unsettled_events(<consumer>)`）、DLQ、再投入と削除、`completed_events()`、`SEEK CONSUMER`、一時停止 |
 | [Schedule](design/schedules.ja.md) | グローバル Stream・Queue への `CREATE SCHEDULE`、定期的なイベント発行、`TRIGGER SCHEDULE`、一時停止、cron 式、使い分けの指針 |
 | [型](design/types.ja.md) | 型の体系、`NULL`、リテラル、`CAST`、各型の規則、名目型（`CREATE TYPE`）とテナント型（`CREATE TENANT TYPE`） |
 | [式と関数](design/expressions.ja.md) | 演算子、リンクをたどる式と複数項目射影、条件式、入れ子の結果、パラメータと型推論、評価の順、組み込みのスカラー関数・集計関数・テーブル値関数 |

@@ -16,8 +16,8 @@
 ## 一括トランザクションのやり直し
 
 * 一括トランザクションが競合した場合、サーバーは一括の中身をすべて持っているので、利用者に返さずにやり直す。
-* やり直しを何度か繰り返しても通らない場合は、最後に直列に実行して、必ず通す。
-* ただし、直列に実行すると他のトランザクションのコミットを待たせるため、直列に切り替えるのは、実行時間の短い一括だけとする。どこまでを短いとするかは、実装が決める。実行時間の長い一括が競合し続けた場合は、`TX_CONFLICT` を返す。そのため、アプリは、一括トランザクションも `TX_CONFLICT` を返すことがある、という前提で書く。公式 SDK は、自動でやり直す。
+* やり直しを何度か繰り返しても通らない場合は、同一シャード内の競合については最後に直列に実行して、必ず通す。
+* ただし、直列に実行すると他のトランザクションのコミットを待たせるため、直列に切り替えるのは、実行時間の短い一括だけとする。どこまでを短いとするかは、実装が決める。実行時間の長い一括が競合し続けた場合、または並行する `SHARED` テーブルの更新・スキーマ変更と競合し続けた場合は、`TX_CONFLICT` を返す。そのため、アプリは、一括トランザクションも `TX_CONFLICT` を返すことがある、という前提で書く。公式 SDK は、自動でやり直す。
 
 ## 競合の条件
 
@@ -38,9 +38,9 @@
 | 強制リンクの検査（[リンクの検査](tables.ja.md#リンクの検査)） | 強制リンク（`LINK ... ENFORCED`）に非 `NULL` の値の組を書く文では、値が指す行の主キーのキー。文の中で指す行ごとに 1 回読む。行の削除と、行の主キーを変える `UPDATE` では、そのテーブルを指す強制リンクごとに、その行を指す行の範囲。後から、その範囲に行が足されると、競合する（既定の非強制 `LINK` は書き込み時・削除時の検査を行わない） |
 | `SHARED` テーブルの読み取り（[テナントなしのデータ](tenants.ja.md#テナントなしのデータ)） | Global Shard のトランザクションでは同一シャード内のテーブル読み取りと同じ規則に従う。Tenant Shard の書き込みトランザクションが `SHARED` テーブルを読んだ場合（`SELECT`、サブクエリ、および非強制 `LINK` によるパス参照を含む）は、ローカル参照ミラー `RefKV` 上で走査・参照したその `SHARED` テーブルのキーの範囲。固定した `RefKV` スナップショットより後に、Global Shard でその範囲への書き込み（`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE TABLE`、バックグラウンド `TTL`）がコミットされていればローカル `RefCommitHistory` により競合とする（`SHARED` テーブルや列の定義変更・削除は[実行中のトランザクションへの影響](schema-changes.ja.md#実行中のトランザクションへの影響)に従う） |
 | 自動採番、`SET AUTO_INCREMENT`、ID 生成関数 | 含めない。採番はトランザクションの外で行い、`SET AUTO_INCREMENT` は現在のカウンタより大きい値へ単調に進めるだけとする（欠番を許すため、これで問題ない） |
-| `NAMED` のない `EMIT`、`INSERT INTO <consumer\|queue>`、`INSERT INTO dead_letters()` | 含めない |
+| `NAMED` のない `EMIT`、`INSERT INTO dead_letters()` | 含めない |
 | `NAMED` を付けた `EMIT` | その名前。その名前の、まだ見えていないイベントがあるかどうかを読んだとみなす。その名前のイベントが、足される、取り消される、見えるようになることを、書き込みとして数える |
-| `FROM <stream>`、`scheduled_events()`、`dead_letters()` | 読んだイベントの範囲（キーの順に読める[ページング](api.ja.md#ページング)では、そのページの走査開始境界から先読み・打ち切り・終端まで実際に走査した範囲）。その範囲にイベントが足される、消える、見えるようになることを、書き込みとして数える（並行ワーカーの配信・`EXTEND`・決着や完了リング回収で絶えず変化する `FROM <consumer>`・`FROM <queue>`・`completed_events()` は `Query` RPC および `BeginTx.read_only = true` の読み取り専用 `Transaction` 専用であり、書き込みトランザクション内では実行できないため競合範囲を持たない） |
+| `FROM <stream>`、`scheduled_events()`、`dead_letters()` | 読んだイベントの範囲（キーの順に読める[ページング](api.ja.md#ページング)では、そのページの走査開始境界から先読み・打ち切り・終端まで実際に走査した範囲）。その範囲にイベントが足される、消える、見えるようになることを、書き込みとして数える（並行ワーカーの配信・`EXTEND`・決着や完了リング回収で絶えず変化する `unsettled_events()`・`completed_events()`、および `system.*` システムビューは競合履歴を持たないため書き込みトランザクション内では実行できない） |
 | `REDRIVE`、`DELETE FROM dead_letters()` | `WHERE` で読んだ DLQ の範囲 |
 | 決着、`RECEIPT` を指定した `CANCEL` | 含めない。`receipt` が有効であることを、コミットのときに確かめる |
 | `NAMED` を指定した `CANCEL` | その名前。その名前の、まだ見えていないイベントを読んだとみなす。その名前のイベントが、足される、取り消される、見えるようになる、`Extend` で延ばされることを、書き込みとして数える |
@@ -70,21 +70,22 @@
 * 同じ行を多くのトランザクションが取り合う処理（在庫や残高の増減など）は、SQL の式と `assert` で書いて一括で送る。一括なら、取り合いが激しくてもサーバーが直列の実行に切り替えて通す。対話型で「読む、計算する、書く」と書くと、競合によるやり直しが続く。
 * 多少古くてもよい値は、トランザクションの外で `Query` を使って読む。トランザクションの外で読んだ値は、競合の判定に含まれない。
 
-### 読み取り専用の対話型トランザクション
+### 読み取り専用のトランザクション
 
-* `BeginTx.read_only = true`（[`osmia sql`](cli.ja.md#osmia-sql) の `BEGIN READ ONLY [FOR TENANT <型名> '<テナント ID>']`）で開始した対話型 `Transaction` は、担当データシャード（`tenant` 指定時は担当 Tenant Shard、省略時は Global Shard）の単一スナップショット（`SHARED` テーブルを読む場合は同じ `catalog_version` に揃えたローカル `RefKV` スナップショットを含む）を固定したまま、複数の `SELECT`（`SqlStep` の[ページング](api.ja.md#ページング)を含む）および `EXPLAIN <SELECT>` を実行する。
-* 書き込みを行わないことが開始時点で確定しているため、単一パーティションの [`FROM <consumer>`](consumers.ja.md#未決着イベントを読む)・[`FROM <queue>`](queues.ja.md#queue-を読む)・[`completed_events()`](consumers.ja.md#完了したイベントの記録と因果リンク)（およびモード ①・② の [`system.auto_increments`](system-views.ja.md#systemauto_increments)）も同じスナップショット上で読み取れる（`CROSS TENANT <query>` および他の `system.*` ビューは `Query` RPC 専用であり `INVALID_REQUEST` とする）。`SELECT` と `EXPLAIN <SELECT>` 以外の文（`CommitTx.steps` 内を含む）、および `read_only = true` と空でない `idempotency_key`・`idempotency_ttl`・`idempotency_fingerprint` の併用は、エラー（`INVALID_REQUEST`）とする。
-* 読んだ範囲の記録（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の `4 MiB` 上限）を一切持たず、並行する書き込みやワーカーの配信・`EXTEND`・決着と競合しない（唯一の例外は、ステップ 2 以降で初めて `SHARED` テーブルに触れた時点で `BeginTx` 後に `SHARED` テーブルが更新されていた場合の直列化順序保護による `TX_CONFLICT` のみである。[読み取りの一貫性](#読み取りの一貫性)）。`CommitTx`、`RollbackTx`、またはストリーム切断では Journal へ何も書き込まずにスナップショットを解放する。高可用性構成でのレプリカ振り分けは、[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)にある。
+* **書き込みトランザクションからの非 OCC 読み取り面の完全排除（`TX-3`）：** 書き込み可能なトランザクション（`read_only = false` の `ExecuteTx` および `Transaction`、`dry_run = true` を含む）の中で参照できる読み取り対象は、OCC の競合履歴を持つ対象（テーブル、Trail、`FROM <stream>`、`scheduled_events()`、`dead_letters()`）だけとする。競合履歴を持たない [`unsettled_events()`](consumers.ja.md#未決着イベントを読む)・[`completed_events()`](consumers.ja.md#完了したイベントの記録と因果リンク)、および [`system.auto_increments`](system-views.ja.md#systemauto_increments) を含むすべての `system.*` システムビューを書き込み可能なトランザクション内で参照した場合は、例外なくエラー（`INVALID_REQUEST`）とする。
+* **一括と対話型の完全同型な読み取り専用スナップショット（`ExecuteTxRequest.read_only = true` ≅ `BeginTx.read_only = true`）：** `ExecuteTxRequest.read_only = true` の一括トランザクション、および `BeginTx.read_only = true`（[`osmia sql`](cli.ja.md#osmia-sql) の `BEGIN READ ONLY [FOR TENANT <型名> '<テナント ID>']`）の対話型 `Transaction` は、担当データシャード（`tenant` 指定時は担当 Tenant Shard、省略時は Global Shard）の単一スナップショット（`SHARED` テーブルを読む場合は同じ `catalog_version` に揃えたローカル `RefKV` スナップショットを含む）を固定したまま、複数の `SELECT`（`SqlStep` の[ページング](api.ja.md#ページング)および [`assert`](sql.ja.md#assert) を含む）および `EXPLAIN <SELECT>` を実行し、応答ヘッダにそのスナップショットの `x-osmia-catalog-version` を、応答メッセージにスナップショットの [`watermark`](api.ja.md#watch-とウォーターマーク) を返す。
+* 書き込みを行わないことが開始時点で確定しているため、単一パーティションの `unsettled_events(<consumer|queue>)`・`completed_events(<consumer|queue>)`、およびモード ①・② の [`system.auto_increments`](system-views.ja.md#systemauto_increments)（モード ① とモード ② の双方で単一データシャードの KV MVCC スナップショット上に同一 `LSN` の永続論理状態として完結し、論理書き出しで行と同一スナップショット保全を要する唯一の状態ビュー）も同じスナップショット上で読み取れる（`CROSS TENANT` クエリおよび他の `system.*` ビューは `Query` RPC 専用であり `INVALID_REQUEST` とする）。`SELECT` と `EXPLAIN <SELECT>` 以外の文（`EXPLAIN <DML>` や `CommitTx.steps` 内を含む）、ならびに `read_only = true` と `dry_run = true` または空でない `idempotency_key`・`idempotency_ttl`・`idempotency_fingerprint` の併用は、エラー（`INVALID_REQUEST`）とする。
+* 読んだ範囲の記録（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)の `4 MiB` 上限）を一切持たず、並行する書き込みやワーカーの配信・`EXTEND`・決着と競合しない（唯一の例外は、対話型の `BeginTx.read_only = true` において `BeginTx` 後に参照対象の `SHARED` テーブルが更新されていた状態で初めてその `SHARED` テーブルを読んだ場合の直列化順序保護による `TX_CONFLICT` のみである。開始時点で全ステップが揃う `ExecuteTxRequest.read_only = true` では `TX_CONFLICT` は起きない）。対話型の `CommitTx`、`RollbackTx`、またはストリーム切断（ならびに一括の `ExecuteTxRequest.read_only = true` 完了）では Journal へ何も書き込まずにスナップショットを解放する。高可用性構成でのレプリカ振り分けは、[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)にある。
 
 ## 読み取りの一貫性
 
-* トランザクションは、担当シャードで開始した時点までにコミットされた最新の状態を、スナップショットとして読む。すべての書き込みトランザクションは書き込み先が 1 つのシャードに閉じ、Tenant Shard が `SHARED` テーブルを読んだ場合もローカル参照ミラー `RefKV` と `RefCommitHistory` に対して読取範囲の競合検査を行うため、2 相コミットなしで例外なく Serializable（Strict Serializable）である（Global Shard のトランザクションは `SHARED` テーブル自身の正本を保持するため、単一シャード内のスナップショットだけで完結する）。
-* **Tenant Shard からの `SHARED` テーブルの読み取り（[`SHARED` テーブルの参照投影（`RefKV`）](architecture.ja.md#shared-テーブルの参照投影refkv)）：**
-  * `Query` および一括トランザクション（`ExecuteTx`）では、リクエスト内の文が `SHARED` テーブルを参照するとき（`LINK` のパス参照を含む）だけ、開始時点で Global Shard の参照確定位置 `last_ref_lsn` へのバッチ `RefReadIndex` でローカル `RefKV` を追いつかせてスナップショットを固定し、続けてそれ以前に `SHARED` 競合検査を通過して進行中または提案済みとなった担当 Tenant Shard の書き込みを含む `barrier_lsn` で同じ `catalog_version` の担当シャードスナップショットを固定してから実行を始める。`SHARED` テーブルを参照しない `Query` と `ExecuteTx` は、Global Shard への `RefReadIndex` を一切行わない。
-  * Tenant Shard の対話型トランザクション（`Transaction`）では、Global Shard の一時的な障害が `SHARED` テーブルを使わない純テナントの対話型トランザクションに波及しないよう、`BeginTx` はローカルの担当シャードスナップショットと開始時点のローカル `RefKV` 適用下限 `local_ref_floor` の記録だけで即座に開始し、**実際に `SHARED` テーブルに触れた最初のステップでだけ** `RefReadIndex` を行って同じ `catalog_version` の `RefKV` スナップショットを固定する（ステップ 2 以降で初めて `SHARED` テーブルに触れ、かつ `BeginTx` 後に `SHARED` テーブルが更新されていた稀なケースは、直列化順序の逆転を防ぐため `TX_CONFLICT` で安全にやり直させる）。これにより、`SHARED` テーブルの更新確定直後に始めたリクエストからその更新が必ず見え（TX-4）、リアルタイム順を含む Serializable（TX-3）と単一カタログ版の一貫性（TX-5）およびシャード間の障害隔離が同時に保たれる。
-* リクエストに `min_catalog_version` が付いている場合は、担当シャード（および `SHARED` テーブルを読む場合は `RefReadIndex(min_catalog_version)` を経たローカル `RefKV`）のローカルカタログがその版に追いついてから開始する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-* 単一シャードの `Query`（および `Watch` の初回評価）は、そのシャードで開始した時点までにコミットされた最新の状態を読む。高可用性構成のフォロワー／Read-only Learner での実行でも、`ReadIndex`（および `SHARED` テーブル参照時の `RefReadIndex`）により同じ線形化可能性を保つ（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）。`Watch` の `WATCH_STATE_CHANGED` は対象シャードの状態適用および `RefKV` 投影が公開された後にのみ送出されるため、通知を受けた直後に任意のレプリカへ送った `Query`（`min_watermark` の指定有無を問わない）およびトランザクションは必ずその変化以降の状態を読む（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
-* `CROSS TENANT <query>` の横断 `Query` は、対象の各 Tenant Shard（および `SHARED` テーブルを参照する場合は各ワーカーのローカル `RefKV`）の線形化可能な最新スナップショットを並列に読んで結合する。異なるシャード間の厳密な同一瞬間スナップショットは約束しない。
+* トランザクションは、担当シャードで開始した時点までにコミットされた最新の状態を、スナップショットとして読む。すべての書き込みトランザクションは書き込み先が 1 つのシャードに閉じ、Tenant Shard が `SHARED` テーブルを参照した場合もローカル参照ミラー `RefKV` の同時存在確認および提案前後の整列規則（[`SHARED` テーブルの参照投影（`RefKV`）](architecture.ja.md#shared-テーブルの参照投影refkv)）を満たすため、2 相コミットなしで実時間順を保つ Serializable（Strict Serializable、`TX-3`・`TX-4`）である（Global Shard のトランザクションは `SHARED` テーブル自身の正本を保持するため、単一シャード内のスナップショットだけで完結する）。
+* **Tenant Shard からの `SHARED` テーブルの読み取りと障害隔離：**
+  * `SHARED` テーブルを参照しない `Query`・`Watch`・`ExecuteTx`、および対話型 `Transaction` の `BeginTx` は、Global Shard との通信を一切行わず、Global Shard の一時的なクォーラム喪失の影響を受けない。
+  * Tenant Shard の対話型 `Transaction`（`read_only = true` を含む）はローカルの担当シャードスナップショットで即座に開始し、実際に `SHARED` テーブルに触れた最初のステップで同じ `catalog_version` の `RefKV` スナップショットを固定する。`BeginTx` より後にその参照対象 `SHARED` テーブルが更新されていた場合、すでにテナント側を読み取っていたとき（ステップ 2 以降、またはステップ 1 内の先行読み取り後）もしくは `catalog_version` が変化していたときは直列化順序の逆転を防ぐため `TX_CONFLICT` とし、公式 SDK が自動でやり直す（テナント側をまだ読んでいないステップ 1 先頭では内部で最新スナップショットへ進めて続行する）。
+* リクエストに `min_catalog_version` が付いている場合は、担当シャード（および `SHARED` テーブルを読む場合はローカル `RefKV`）のローカルカタログがその版に追いついてから開始する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
+* 単一シャードの `Query`（および `Watch` の初回評価）は、そのシャードで開始した時点までにコミットされた最新の状態を読む。高可用性構成のフォロワー／Read-only Learner での実行でも、`ReadIndex` により同じ線形化可能性を保つ（[読み取りの一貫性](high-availability.ja.md#読み取りの一貫性)）。`Watch` の `WATCH_STATE_CHANGED` は対象シャードの状態適用および `RefKV` 投影が公開された後にのみ送出されるため、通知を受けた直後に任意のレプリカへ送った `Query`（`min_watermark` の指定有無を問わない）およびトランザクションは必ずその変化以降の状態を読む（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
+* `CROSS TENANT [EXCLUDING FENCED] <query>` の横断 `Query` は、対象の各 Tenant Shard（および `SHARED` テーブルを参照する場合は各ワーカーのローカル `RefKV`）の線形化可能な最新スナップショットを並列に読んで結合する。異なるシャード間の厳密な同一瞬間スナップショットは約束しない。
 
 ## トランザクションの時刻
 
@@ -100,9 +101,9 @@
 
 ## 一括トランザクションの結果
 
-* `steps` が空の一括（`ExecuteTx` で `steps` が 0 件、または `ExecuteCatalogTx` で `statements` が 0 件かつ `migration` も未設定）は、エラー（`INVALID_REQUEST`）とする。空の一括は、クライアントの誤りであることが多いためである。
-* 結果（`ExecuteTxResponse.results`）は、`ExecuteTxRequest.steps` の各ステップ（`SqlStep`）と 1 対 1 に対応し、送った順に `StepResult`（[文の結果](sql.ja.md#文の結果)）として返す。
-* `ExecuteTxRequest.dry_run = true` または `ExecuteCatalogTxRequest.dry_run = true` を指定した場合は、担当シャードの最新スナップショット（`ExecuteCatalogTx` ではオーバーレイカタログ）の上で権限検査・型検査・制約検査・`assert` を含む全ステップを実行し、Journal への提案を行わずに書き込みを破棄して結果だけを返す（状態は一切変更されず、イベントも出ず、トークンも永続化されない。`dry_run = true` に空でない `idempotency_key` または `migration` を併用した場合は `INVALID_REQUEST` とする。ジョブ登録の事前検証は `StartJobRequest.dry_run = true` で行う。[登録](jobs.ja.md#登録)）。
+* `steps` が空の一括（`ExecuteTx` で `steps` が 0 件、または `ExecuteCatalogTx` で `statements` が 0 件）は、エラー（`INVALID_REQUEST`）とする。空の一括は、クライアントの誤りであることが多いためである。
+* 結果（`ExecuteTxResponse.results`）は、`ExecuteTxRequest.steps` の各ステップ（`SqlStep`）と 1 対 1 に対応し、送った順に `StepResult`（[文の結果](sql.ja.md#文の結果)）として返す（`ExecuteTxResponse.watermark` には確定したコミット位置、読み取り専用または `dry_run = true` では読んだスナップショット位置の [`watermark`](api.ja.md#watch-とウォーターマーク) を返す）。
+* `ExecuteTxRequest.dry_run = true` または `ExecuteCatalogTxRequest.dry_run = true` を指定した場合は、担当シャードの最新スナップショット（`ExecuteCatalogTx` ではオーバーレイカタログ）の上で権限検査・型検査・制約検査・`assert` を含む全ステップを実行し、Journal への提案を行わずに書き込みを破棄して結果だけを返す（状態は一切変更されず、イベントも出ず、トークンも永続化されない。`dry_run = true` に `read_only = true` または空でない `idempotency_key` を併用した場合は `INVALID_REQUEST` とする。ジョブ登録の事前検証は `StartJobRequest.dry_run = true` で、複数マイグレーションファイルの連続事前検証は `DryRunMigrations` で行う。[登録](jobs.ja.md#登録)、[`osmia migrate up`](migrations.ja.md#osmia-migrate-up)）。
 * 途中で失敗した場合は全体を取り消し、部分的な結果は返さない。エラーだけを返す。
 * 一括の中に `SELECT` を書ける。同じ一括の中で先に実行したステップがテーブルに書いた内容もそのまま読める。
 * 応答の大きさには上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。大量の行を読む場合は `Query` を使う。
@@ -112,23 +113,23 @@
 ## 対話型トランザクションの結果
 
 * 対話型トランザクションの `TransactionRequest.execute` にも、一括と同じ `SqlStep`（任意の `assert` および `page_size` / `page_token` を含む）を 1 つずつ送れる。ステップが 1 つでも失敗したら、トランザクション全体をアボートする。SAVEPOINT は持たない。
-* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、`AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`、およびそれらを含む `RETURNING *`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO { <consumer|queue> | dead_letters(<consumer|queue>) } ... RETURNING` では返せない（`INVALID_REQUEST`。[`EMIT`](streams.ja.md#emit)、[未決着イベントの直接投入](consumers.ja.md#未決着イベントの直接投入)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
-* コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（決着・`EMIT`・DML など任意の `repeated SqlStep steps`）を同乗させて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。コミットの応答（`CommitTxResult`）は一括の `ExecuteTxResponse` と完全に同型な `{ repeated StepResult results; bool replayed; }` であり（`CommitTxResult.emits` は持たない）、`CommitTx.steps` に載せた各ステップの `RETURNING` はコミット確定後に構築されるため、`ExecuteTx` と同じくコミットのときに決まる項目もすべて `CommitTxResult.results` に含めて返せる。
+* コミットのときに決まる項目（`_seq`、`_emitted_at`、`_visible_at`、`_caused_by`、`INSERT INTO dead_letters()` の `_dead_lettered_at`、`AT` を省略した `TRIGGER SCHEDULE` の `_scheduled_at`、およびそれらを含む `RETURNING *`）は、途中ステップ（`TransactionRequest.execute`）の `EMIT ... RETURNING`、`TRIGGER SCHEDULE ... RETURNING`、および `INSERT INTO dead_letters(<consumer|queue>) ... RETURNING` では返せない（`INVALID_REQUEST`。[`EMIT`](streams.ja.md#emit)、[直接投入](consumers.ja.md#直接投入)）。`_event_id`、`_receipt`、その他のシステム列、および Stream・Queue の定義列は途中ステップでもそのまま返せる。
+* コミット要求（`CommitTx`）には、最終往復を増やさずに残りのステップ（決着・`EMIT`・DML など任意の `repeated SqlStep steps`）を同乗させて同じコミットで原子的に確定できる（[Consumer ランタイム](sdk.ja.md#consumer-ランタイム)）。コミットの応答（`CommitTxResult`）は一括の `ExecuteTxResponse` と完全に同型な `{ repeated StepResult results; bool replayed; string watermark; }` であり（`CommitTxResult.emits` は持たない）、`CommitTx.steps` に載せた各ステップの `RETURNING` はコミット確定後に構築されるため、`ExecuteTx` と同じくコミットのときに決まる項目もすべて `CommitTxResult.results` に含めて返せる。
 
 ## 冪等キー（`idempotency_key`）
 
 * キーは、対象となる 1 つのシャードとテナントの組ごとに一意とする（テナント付きデータトランザクションおよび単一テナントの `StartJob` はテナント型とテナント ID の組ごと、テナント未指定のデータトランザクションおよび非テナントの `StartJob` は Global Shard で 1 つの組、`ExecuteCatalogTx` および Meta Shard に登録する `StartJob` は Meta Shard で 1 つの組として扱う）。
 * キーは、コミットと同時に記録する。コミットしたトランザクションまたは `StartJob` のキーが記録されないことはない。コミットしていない操作のキーが記録されることもない。アボートしたトランザクションや失敗した `StartJob` のキーは記録しない。やり直せば、もう一度実行される。
-* 記録済みのキーの照合（記録済みの応答の返却および `IDEMPOTENCY_KEY_REUSED` の判定）よりも前に、呼び出し元の認証情報のスコープとロール権限（元のコミットされた操作が要したすべての権限（その後に対象オブジェクトが削除された場合は、その名前空間の `ALL` 権限または `admin` ロール）を現在の認証情報が満たすことを含む。[権限](security.ja.md#権限)、[権限の変更・失効が効くタイミング](security.ja.md#権限の変更失効が効くタイミング)）、ならびに対象テナントが遮断中である場合の有効な `fence_token` の一致（[`FENCE TENANT` と `UNFENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant)）を確かめる。権限が足りない呼び出し元には `PERMISSION_DENIED` を、遮断中のテナントへ有効な `fence_token` なしで届いたリクエストには `TENANT_FENCED` を返し、記録済みの応答もキーの有無も返さない（トークンを入れ替えた後でも、新しい認証情報が必要な権限を持っていれば再送はそのまま再生される）。
+* 記録済みのキーの照合（記録済みの応答の返却および `IDEMPOTENCY_KEY_REUSED` の判定）よりも前に、呼び出し元の認証情報のスコープとロール権限（元のコミットされた操作が要したすべての権限（その後に対象オブジェクトが削除された場合は、その名前空間の `ALL` 権限または `admin` ロール）を現在の認証情報が満たすことを含む。[権限](security.ja.md#権限)、[権限の変更・失効が効くタイミング](security.ja.md#権限の変更失効が効くタイミング)）、ならびに遮断状態の照合（現在対象テナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によってリクエストの `fence_token` と異なるトークンで遮断中でないこと）を確かめる。権限が足りない呼び出し元には `PERMISSION_DENIED` を、別の遮断トークンで遮断中のテナントへ届いたリクエスト（遮断前に `fence_token` なしで記録されたキーの再送を含む）には `TENANT_FENCED` を返し、記録済みの応答もキーの有無も返さない（トークンを入れ替えた後でも必要な権限を持っていれば再生され、また `UNFENCE TENANT` をコミットしたトランザクションの応答喪失後の再送も、現在別のトークンで遮断されておらず開始リクエストの `fence_token` ダイジェストが一致するためそのまま再生される）。
 * 記録済みのキーで同じ種類の RPC かつ同じ開始リクエストが届いた場合は、実行せずに最初の応答をそのまま返し、`replayed` を付ける。
 * 記録は RPC の種類（`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、`StartJob`）を区別して保持する。記録済みのキーを異なる種類の RPC で使った場合、または同じ種類の RPC で中身の違う開始リクエストを送った場合は、実行せずに `IDEMPOTENCY_KEY_REUSED` のエラーとする（一括で記録したキーを対話型で再生する変換や、その逆は行わない）。同じ開始リクエストとは、次のとおりである。
-  * 単一 RPC（`ExecuteTxRequest`、`ExecuteCatalogTxRequest`、または `StartJobRequest`）：`tag` を除くすべての項目（ステップ配列の順序と内容、`params` マップのキーの UTF-8 バイト順正規化と未指定／`null_value` の区別、`idempotency_ttl`、`ExecuteTxRequest.fence_token` と `StartJobRequest.fence_token`、`ExecuteCatalogTxRequest.migration` と `StartJobRequest.migration` を含む）が等しいリクエスト。
-  * 対話型トランザクション（`BeginTx`）：`BeginTx` の `tag` を除くすべての開始項目（`tenant`、`idempotency_key`、`idempotency_ttl`、`fence_token`、および任意の操作識別子 `idempotency_fingerprint`）が等しいリクエスト。途中ステップ（`TransactionRequest.execute`）と `CommitTx.steps` の文は比べない（やり直すたびに送る文が変わりうるためである）。
+  * 単一 RPC（`ExecuteTxRequest`、`ExecuteCatalogTxRequest`、または `StartJobRequest`）：`tag` を除くすべての項目（ステップ配列の順序と内容、`params` マップのキーの UTF-8 バイト順正規化と未指定／`null_value` の区別、`idempotency_ttl`、ならびに `ExecuteTxRequest.fence_token` と `StartJobRequest.fence_token` の SHA-256 ダイジェスト（未指定は空））が等しいリクエスト。
+  * 対話型トランザクション（`BeginTx`）：`BeginTx` の `tag` を除くすべての開始項目（`tenant`、`idempotency_key`、`idempotency_ttl`、`fence_token` の SHA-256 ダイジェスト、および任意の操作識別子 `idempotency_fingerprint`）が等しいリクエスト。途中ステップ（`TransactionRequest.execute`）と `CommitTx.steps` の文は比べない（やり直すたびに送る文が変わりうるためである）。
 * 対話型トランザクションの `BeginTx` には、同じテナントまたは Global Shard の中で複数の Consumer や異なる対話型処理が同じ業務 ID（`_event_id` や注文 ID など）を `idempotency_key` に使ったときの衝突を `IDEMPOTENCY_KEY_REUSED` で検出するため、任意のバイト列 `idempotency_fingerprint`（0〜64 バイト。[名前の規則](limits.ja.md#名前の規則)）を指定できる。`idempotency_key` が空のリクエストに `idempotency_ttl` または空でない `idempotency_fingerprint` を指定した場合は `INVALID_REQUEST`、`idempotency_fingerprint` が 64 バイトを超える場合は `INVALID_VALUE` とする。観測用の [`tag`](api.ja.md#tag) とは独立した項目であるため、`tag` の名前を変えても記録済みのキーの再送は壊れない。
 * 同じキーのリクエストが同時に届いた場合は、どちらか一方だけを実行する。もう一方は確定後に上の記録済みのキーと同じ照合を行い、権限・遮断検査と開始リクエストの照合を通過すれば最初の応答（`replayed` 付き）を返し、満たさなければ対応するエラーを返す。
 * TTL の既定値は 1 時間とする。指定できる範囲は、1 秒以上、7 日以下である。範囲の外の値は、エラー（`INVALID_VALUE`）とする。1 時間は、SDK のやり直しやデプロイ・再起動の後にクライアントが再送するまでをまかなえる長さである。外部サービスからの数日後の再送のように長く重複を防ぎたい場合は、利用者が TTL を指定する。上限の 7 日は、数日間にわたる Webhook の再送にも余裕をもって対応できる長さとして決める。
 * 公式 SDK は、利用者がキーを付けていなければ、キーを自動で付ける。利用者が付けたキーと、仕組みも TTL の既定値も同じである。
-* キーは、コミット時刻から TTL が過ぎるまで有効である。その後に同じキーで届いたリクエストは、新しい操作として実行する。ただし、Global Shard がローカルに同期したカタログの [`system.migrations`](system-views.ja.md#systemmigrations) で `'APPLYING'` 状態にある版 `(version, checksum, attempt)` の決定論的冪等キー記録は、7 日を超えて中断したマイグレーションの再実行で二重適用が起きないよう、その版が `'APPLYING'` を抜けるまで TTL 満了後も有効なまま保持する（[記録](migrations.ja.md#記録)）。
+* キーは、コミット時刻から TTL が過ぎるまで有効である。その後に同じキーで届いたリクエストは、新しい操作として実行する。
 * そのテナントの `PURGE TENANT` は、TTL の前でも、キーを無効にする。`PURGE TENANT` は、そのテナントの冪等キーの記録も消すためである（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。その後に同じキーで届いたリクエストは、新しい操作として実行する。
   * 理由：`PURGE TENANT` は、そのテナントのものを何も残さないと約束している。キーには、業務の ID が入ることが多い。パージの後は、そのテナントの行も消えているので、再送がもう一度効いても、残っているものが二重になることはない。
 * 記録は、コミット時刻に TTL を足した時刻を、期限として持つ。期限を過ぎた記録は、期限から 1 時間以内に消える。

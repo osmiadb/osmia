@@ -283,7 +283,7 @@ SET AUTO_INCREMENT ON invoices (id) = 1050;
 
 ## 行の TTL と列の TTL
 
-テーブルでは、期限を過ぎた行を自動で削除する**行の TTL**と、行を残したまま特定の列の値だけを明示的な置換値で上書きする**列の TTL**を宣言できる。セッションや一時トークンの期限切れ削除、および注文や監査の行を残したまま住所・IP アドレスなどの個人情報だけを一定期間後に消去する用途に使う。
+テーブルでは、期限を過ぎた行を自動で削除する**行の TTL**と、行を残したまま特定の列の値だけを明示的な置換値で上書きする**列の TTL**を宣言できる。セッションや一時トークンの期限切れ削除、および注文や監査の行を残したまま住所・IP アドレスなどの列値を一定期間後に読み取りから消去・マスクする用途に使う（ディスクおよびバックアップからの上限時間以内の物理バイト消去が必要なデータには、[`PURGE TENANT` / `TRUNCATE TABLE`](tenants.ja.md#truncate-と-purge)、または `SUBJECT KEY`（`PURGE SUBJECT`）と日単位 `max_age` を持つ [Trail](trails.ja.md) を使う）。
 
 ```sql
 CREATE TABLE sessions (
@@ -333,7 +333,7 @@ tags    Array(STRING)    TTL (created_at + INTERVAL '30 days') SET ARRAY[]
   * 行の TTL ワーカーは、テーブル間の [`LINK`](#リンク) の依存グラフ（DAG）に従い、参照元（子）から参照先（親）の順でテーブルを処理する。また、自己参照リンクを持つテーブルでは、同じ塊の中で同時に期限切れになっている行どうしの参照を一括で検査してまとめて削除する。これにより、同時に期限切れになった親子や自己参照木の行で不要なスキップ警告が出ない。
   * それでも期限切れでない行や別テーブルのリンクがまだ指している行（`DEPENDENTS_EXIST`）、および列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する場合（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）は、制約を破らないためその行をスキップする。
   * スキップした事実は、監視指標（`osmia_table_ttl_skipped_rows_total`）と `warn` ログ（テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
-* **Fence 中のテナントとディスク空き不足時・領域回収：** [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断されているテナントの行は、スキップ警告や `osmia_table_ttl_skipped_rows_total` に数えずに `UNFENCE TENANT` まで処理を保留する。`DISK_FULL` の間も、行の TTL による削除は容量を空ける操作として継続する。列の TTL による上書きは `DISK_FULL` の間は待機する。削除または上書きされた古い値がディスク・WAL・バックアップから消える上限は、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)に従う。
+* **Fence 中のテナントとディスク空き不足時・領域回収：** [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断されているテナントの行は、スキップ警告や `osmia_table_ttl_skipped_rows_total` に数えずに `UNFENCE TENANT` まで処理を保留する。`DISK_FULL` の間も、行の TTL による削除は容量を空ける操作として継続する（ハードフロア到達時を除く。[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。列の TTL による上書きは `DISK_FULL` の間は待機する。行の TTL と列の TTL は単一行の `DELETE` および `UPDATE` として実行されるため、確定後の読み取りからは即座に消えるが、下位データファイル・値ファイルおよびバックアップから古い版のバイト列が物理的に消えるまでの時間上限は設けない（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)の対象外）。
 * **スキーマ変更と観測：** 行の TTL と列の TTL は `ALTER TABLE` でオンラインに追加・変更・解除できる（[変更できるもの](schema-changes.ja.md#変更できるもの)）。宣言は [`system.tables`](system-views.ja.md#systemtables) と [`system.columns`](system-views.ja.md#systemcolumns) で、進み具合は [監視指標](operations.ja.md#監視指標) で確認できる。
 
 ## テーブルのデータを消す

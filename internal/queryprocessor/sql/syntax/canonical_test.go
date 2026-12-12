@@ -36,6 +36,7 @@ func TestWriteCanonicalQueryNormalization(t *testing.T) {
 		{"SELECT t.project.(id, name AS label) FROM unnest(?) AS u(a INT64, b task_id) ORDER BY a",
 			"select t.project.(id, name as label) from UNNEST(?) as u(a int64, b task_id) order by a"},
 		{"SELECT a FROM t WHERE a != 1 ORDER BY id", "SELECT a FROM t WHERE a <> 1 ORDER BY id"},
+		{"CROSS TENANT EXCLUDING FENCED SELECT a FROM t ORDER BY id", "cross tenant excluding fenced select a from t order by id"},
 	}
 	for _, pair := range same {
 		a, b := canonicalOf(t, pair[0]), canonicalOf(t, pair[1])
@@ -54,6 +55,7 @@ func TestWriteCanonicalQueryNormalization(t *testing.T) {
 		{"SELECT a FROM t ORDER BY id ASC", "SELECT a FROM t ORDER BY id DESC"},
 		{"SELECT CAST(a AS task_id) FROM t ORDER BY id", "SELECT CAST(a AS TASK_ID) FROM t ORDER BY id"},
 		{"SELECT a FROM unnest(?) AS u(a task_id) ORDER BY a", "SELECT a FROM unnest(?) AS u(a TASK_ID) ORDER BY a"},
+		{"CROSS TENANT SELECT a FROM t ORDER BY id", "CROSS TENANT EXCLUDING FENCED SELECT a FROM t ORDER BY id"},
 	}
 	for _, pair := range diff {
 		a, b := canonicalOf(t, pair[0]), canonicalOf(t, pair[1])

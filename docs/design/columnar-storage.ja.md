@@ -87,16 +87,16 @@
   * `max_age` を設定した Trail（`max_age IS NOT NULL`）で、`.cpart` 全体の最大 `time_key` が保持期限を過ぎた（`max_ts + max_age < leader_time`）場合、シャードのリーダーが確定エントリ（`expire_columnar_parts`）を Journal へ渡す。State Machine がそれを適用して該当 `.cpart` を有効一覧から外し、参照するスナップショットがなくなった時点で $O(1)$ にファイルを削除する。
   * 多日併合済みの `.cpart` で先頭の UTC 日だけが保持期限を過ぎた（`min_ts + max_age < leader_time <= max_ts + max_age`）場合、リーダーの確定エントリでその Trail の論理期限下限 `expired_before_ts`（保持期限を過ぎた UTC 暦日の終端）を更新して以後のスナップショットから即座に除外し、バックグラウンドの Rewrite Step が 24 時間以内に期限切れ先頭日を除いた新しい `.cpart` を生成して差し替える。
   * 理由：保持期限による削除と論理期限下限の更新をリーダーの確定エントリにすることで、シャード内の全レプリカと復元後の状態で削除時点が完全に一致する（OP-2、OP-3）。
-* **`TRUNCATE TRAIL` / `PURGE TENANT` / `DROP TRAIL` / `DROP COLUMN`：**
-  * コミット時点で対象 Trail または `(trail_id, tenant_id)` の Tombstone（コミット `LSN` 付き）を KV Store（`columnar_tombstone`）に記録し、`_lsn < commit_lsn` の行を以後のスナップショットから即座に除外する（TN-2）。`max_age` 期限切れと `TRUNCATE TRAIL` は `columnar_seq` カウンタを戻さない。`PURGE TENANT` は対象テナントの `columnar_seq` キーおよび未回収の `columnar_subject_tombstone` 範囲も削除し、`DROP TRAIL` は `ABSENT` 到達時にその Trail の `columnar_seq`、`columnar_tombstone`、および `columnar_subject_tombstone` の範囲も削除する（[領域の回収](schema-changes.ja.md#領域の回収)）。
+* **`TRUNCATE TRAIL` / `PURGE TENANT` / `DROP TRAIL`：**
+  * コミット時点で対象 Trail または `(trail_id, tenant_id)` の Tombstone（コミット `LSN` 付き）を KV Store（`columnar_tombstone`）に記録し、`_lsn < commit_lsn` の行を以後のスナップショットから即座に除外する（TN-2）。`max_age` 期限切れと `TRUNCATE TRAIL` は `columnar_seq` カウンタを戻さない。`PURGE TENANT` は対象テナントの `columnar_seq` キーおよび未回収の `columnar_subject_tombstone` 範囲も削除し、`DROP TRAIL` は `ABSENT` 到達時にその Trail の `columnar_seq`、`columnar_tombstone`、および `columnar_subject_tombstone` の範囲も削除する（`DROP COLUMN` は削除した列チャンクを読み取りから即座に無視し、以後の併合・書き直しで回収する。[領域の回収](schema-changes.ja.md#領域の回収)）。
   * 対象データしか含まない `.cpart`（`DROP TRAIL`、`TRUNCATE TRAIL`、単一テナント専用 `.cpart` に対する `PURGE TENANT`）は、参照スナップショットが閉じしだい書き直しなしで削除する。
-  * 残るデータと混在する `.cpart`（複数テナントを含む `.cpart` に対する `PURGE TENANT` や `DROP COLUMN`）は、バックグラウンドの Rewrite Step で消したデータを除いた新しい `.cpart` を生成して差し替える。対象の古い `.cpart` がすべて削除または差し替えられた時点で、不要になった `columnar_tombstone` を範囲削除する。
+  * 残るデータと混在する `.cpart`（複数テナントを含む `.cpart` に対する `PURGE TENANT`）は、バックグラウンドの Rewrite Step で消したデータを除いた新しい `.cpart` を生成して差し替える。対象の古い `.cpart` がすべて削除または差し替えられた時点で、不要になった `columnar_tombstone` を範囲削除する。
 * **`PURGE SUBJECT`（時間窓バッチ Rewrite とエポック範囲削除）：**
   * `PURGE SUBJECT` がコミットされると、KV Store のエポックプレフィックス付きキー `columnar_subject_tombstone`（`(<epoch_hour>, <trail_id>, <bucket_id>, <tenant_id>, <subject_val>, <commit_lsn>)`。`<epoch_hour>` はリーダー確定時刻の 1 時間切り捨て値、非テナント Trail では `<bucket_id>` と `<tenant_id>` なし）に記録する。
   * スナップショット時点で対象 `(trail_id, tenant_id)` に未回収の Subject Tombstone がある場合、`lsn_min < max_tomb_lsn` かつパートの被験者 Binary Fuse Filter に一致しうる `.cpart`（および MemPart）の走査では、クエリが `SUBJECT KEY` 列を明示参照していなくても内部で `SUBJECT KEY` 列と `_lsn` 列を復号し、`_lsn < commit_lsn` の該当行を除外する。
-  * **Coalesced Batch Rewrite：** 連続する `PURGE SUBJECT` ごとに全 `.cpart` を毎回書き直す増幅を防ぐため、Rewrite Step は作成から `6 時間` が経過した `<epoch_hour>`（またはシャードの未回収 Subject Tombstone が上限の半分に達した時点）を単位として、被験者 Binary Fuse Filter に一致する未適用 `.cpart` だけを対象にその時点までの全 Tombstone を **1 パスでまとめて適用** し、`horizon_lsn` を進めた新しい `.cpart` に差し替える（`DISK_FULL` の間は新規 `.cpart` 書き出しを一時停止し、空きが戻りしだい再開する）。
-  * ある `<epoch_hour>` 内の最大 `commit_lsn` より小さい `horizon_lsn` を持つ対象 `.cpart` がシャード内からなくなった時点で、単一キー削除ではなく **`columnar_subject_tombstone` の `<epoch_hour>` プレフィックス全体を KV Store の範囲削除（`DeleteRange`）で一括消去** する。これにより、`.cpart` だけでなく KV Store の下位レベルにも被験者識別子のバイト列が残らないことを保証する（SE-8、CL-4）。
-* いずれの削除・消去でも、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)（データディレクトリ 24 時間）以内に元のバイト列をディスクから完全に消去する（CL-4）。
+  * **Coalesced Batch Rewrite：** 連続する `PURGE SUBJECT` ごとに全 `.cpart` を毎回書き直す増幅を防ぐため、Rewrite Step は作成から `6 時間` が経過した `<epoch_hour>`（またはシャードの未回収 Subject Tombstone が上限の半分に達した時点）を単位として、被験者 Binary Fuse Filter に一致する未適用 `.cpart` だけを対象にその時点までの全 Tombstone を **1 パスでまとめて適用** し、`horizon_lsn` を進めた新しい `.cpart` に差し替える（`DISK_FULL` の間は拡大併合である Merge Step や索引追加 Rewrite は一時停止するが、`PURGE TENANT`・`PURGE SUBJECT`・多日先頭日 `max_age` トリミングの物理消去期限を守る Rewrite Step は予約作業領域を使って継続し、経過 20 時間で緊急優先度に昇格させる）。
+  * ある `<epoch_hour>` 内の最大 `commit_lsn` より小さい `horizon_lsn` を持つ対象 `.cpart` がシャード内からなくなった時点で、単一キー削除ではなく **`columnar_subject_tombstone` の `<epoch_hour>` プレフィックス全体を `<epoch_hour>` の起点時刻を引き継いだ KV Store の範囲削除（`DeleteRange`）で一括消去** する。これにより、`.cpart` だけでなく KV Store の下位レベルにも被験者識別子のバイト列が 24 時間を超えて残らないことを保証する（SE-8、CL-4）。
+* いずれの削除・消去（`DROP COLUMN` を除く）でも、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)（データディレクトリ 24 時間）以内に元のバイト列をディスクから完全に消去する（CL-4）。
 
 ## チェックサムと失敗の扱い
 

@@ -62,8 +62,8 @@
 // work is paused.
 //
 // The pass of the transitions runs at the earliest time of the next
-// transition of the shards, at most transitionInterval after the end of the
-// last pass, on the clock of the node, at once when AdvanceTransitions asks
+// transition of the shards, at most transitionInterval after the start of
+// the last pass, on the clock of the node, at once when AdvanceTransitions asks
 // for it, and when a snapshot of a Data Shard is taken after the time of
 // the next transition of the shard. The last wakes the pass and does not
 // wait for it: a snapshot can be taken while a run alone holds the

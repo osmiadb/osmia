@@ -966,6 +966,19 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		if err != nil {
 			return nil, err
 		}
+		// A column of SET that the table does not have fails the UPDATE
+		// also when no row passes WHERE, as on the server.
+		set := make([]int, len(s.Set))
+		for k, a := range s.Set {
+			i, found := t.ColumnIndexByName(a.Column.Name)
+			if !found {
+				return nil, fmt.Errorf("the table %s has no column %s", name, a.Column.Name)
+			}
+			if _, generated := rules.generated[i]; generated {
+				return nil, fmt.Errorf("%w: an UPDATE of the generated column %s", errNotRun, a.Column.Name)
+			}
+			set[k] = i
+		}
 		qr := b.queries(params)
 		ev := qr.ev
 		rows, fails, failed, err := ev.pick(t, name, s.Where, b.rows(t))
@@ -977,14 +990,8 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			row := slices.Clone(r.row)
 			ev.frame = (*frame)(nil).one(t, name, r.row)
 			rowFailed := false
-			for _, a := range s.Set {
-				i, found := t.ColumnIndexByName(a.Column.Name)
-				if !found {
-					return nil, fmt.Errorf("the table %s has no column %s", name, a.Column.Name)
-				}
-				if _, generated := rules.generated[i]; generated {
-					return nil, fmt.Errorf("%w: an UPDATE of the generated column %s", errNotRun, a.Column.Name)
-				}
+			for k, a := range s.Set {
+				i := set[k]
 				o, err := ev.eval(a.Value, t.Columns[i].Type)
 				if err != nil {
 					return nil, err

@@ -8,16 +8,15 @@
 
 * SaaS のデータベース。1 シャードあたり数百 GB・書き込み毎秒数百〜数千件を基本単位とし、Tenant-Sharded Multi-Raft によってノードとシャードを増やして水平スケールする。
 * ユーザーがアップロードしたファイル（画像や PDF などの添付ファイル）はテーブルに入れる。動画のような数百 MB のファイルは対象外とし、オブジェクトストレージに置く。
-* ディスクは、クラウドの汎用 SSD の最も遅い構成（書き込み 125 MiB/s 程度）でも動くこと（125 MiB/s のディスクで 24 時間以内の物理消去を守る 1 ノードあたりの物理データ規模は約 2 TiB 以内とし、それを超える規模はノードを追加してシャードを水平分散する）。
+* ディスクは、クラウドの汎用 SSD の最も遅い構成（書き込み 125 MiB/s 程度）でも動くこと（125 MiB/s のディスクで、範囲の削除の 24 時間以内の物理消去と、古い版の 168 時間以内の物理回収を守る 1 ノードあたりの物理データ規模は約 2 TiB 以内とし、それを超える規模はノードを追加してシャードを水平分散する）。
 
 ## 大きさと時間の上限
 
 | 対象 | 上限 | 守るもの | 導き方 |
 | --- | --- | --- | --- |
 | 行（テーブルの全部の列の合計） | 32 MiB | メモリ（行はまるごと読み書きする） | 一般的な添付ファイル（25 MB 程度）とメタデータの列が1行に収まること |
-| 行（Trail の全部の列の合計） | 1 MiB | Columnar Store の Row Group 圧縮と列バッチスキャンの効率 | Stream のイベントと同じ 1 MiB。添付ファイルはテーブルに入れ、Trail には事実データと参照 ID を入れる |
 | 式が計算する値 | 32 MiB | サーバーのメモリ（すべてのテナントが共有する） | 行の上限と同じにする。計算した値は行に書くことが多く、行より大きな値は書けないためである。上限がないと、`b \|\| b \|\| ...` のような短い文が、項の数と入力の大きさの積の大きさの値を作れる |
-| 主キー・索引キー・Trail の `INDEX`／`DEDUP KEY`／`SUBJECT KEY` 値 | 4 KiB | 索引エントリ・辞書・KV Tombstone の大きさと比較コスト | テナント ID（最大128バイト）に、メールアドレスや URL のような列を2〜3個組み合わせても収まること。テーブルの主キー・索引キーと Trail の `INDEX` 値（配列要素値を含む）・`DEDUP KEY` 組・`SUBJECT KEY` 値のすべてを同じ 4 KiB に揃え、利用者が覚える数を 1 つにする（超過は `INVALID_VALUE`） |
+| 主キー・索引キー | 4 KiB | 索引エントリと KV Tombstone の大きさと比較コスト | テナント ID（最大128バイト）に、メールアドレスや URL のような列を2〜3個組み合わせても収まること。主キーと索引キー（配列要素値を含む）を同じ 4 KiB に揃え、利用者が覚える数を 1 つにする（超過は `INVALID_VALUE`） |
 | トランザクションの書き込み（索引への書き込みを含む） | 64 MiB | WAL への書き込みは直列なので、その間に他のコミットが待たされる時間 | 最大の行1つとその索引や関連する行が入ること。125 MiB/s のディスクで、最悪の待ち時間が約0.5秒に収まること |
 | トランザクションが読んだ範囲の記録（`read_only = true` の読み取り専用トランザクションを除く） | 4 MiB | シャードリーダーのメモリ（競合を確かめるため、コミットまで記録を持つ） | 1 つのキーの読み取りは、およそキー 1 つの大きさになる。走査は、行の数によらず 1 つの範囲になる。典型的なキーはキーの上限よりずっと小さいので、1 件ずつの読み取りを数万回できる。後から上げることはできても下げられないので、低く始める |
 | `Watch` が読んだ範囲の記録（1 つの `Watch` あたり） | 256 KiB | `Watch` を受け付けたレプリカのメモリ（変化を検知するまで記録を持つ） | 走査は行の数によらず 1 つの範囲になり、リンク先などの点読み取りも数千件収まる。クライアント間で分け合う共有バイト予算を作らずに、同時待機数の上限（`10,000`）と掛け合わせた最大メモリを有界に保つ |
@@ -32,10 +31,6 @@
 | 待機中の `Watch`（1 ノードあたり） | 10,000 | `Watch` を保持するノードのメモリと、エントリ適用時の範囲交差判定の負荷 | `Watch` の待機中はスナップショットを持たないため OLTP の `1,000` 枠と分離し、Consumer・Queue の 1 シャード処理中上限と同じ `10,000` に揃える。Read-only Learner を足すとクラスタ全体の待機枠も水平に増える |
 | 開いている `Consume` ストリーム（1 ノードあたり） | 10,000 | 入口ノードおよびリーダーの双方向ストリーム接続・クレジット配分状態のメモリ | 単一テナント限定購読（`SubscribeInit.tenant` 指定）と全テナント共通購読を合わせたノードあたりの同時購読ストリーム上限であり、待機中の `Watch` と同じ `10,000` に揃える |
 | 1 ノードあたりのシャード数（稼働中の配置・分割・ピン留め） | 64 | ノードのメモリ、ファイル記述子、Raft ハートビート負荷 | 単一ノードの既定（8 シャード）から成長しても、1 ノードに過剰なシャードが集まらないようにする。上限を超える移動・分割・`PIN TENANT` は `INVALID_STATE` で拒否する（複数ノード構成のバックアップから単一ノードへ復元・複製する `osmia restore` と `osmia clone` は災害復旧を妨げないよう全シャードの起動を許可する） |
-| Columnar MemPart 合計メモリ（1 ノードあたり） | `max(256 MiB, 同居データシャード数 × 4 MiB)` | ノードのメモリ（ノード内の全シャードで共有する列指向書き込みバッファ） | 上限に達した場合はフラッシュ完了まで書き込みを待たせる（バックプレッシャ）。通常のシャード上限（64 以下）では固定の `256 MiB`（`64 × 4 MiB`）となり、複数ノードからの単一ノード復元・複製で 64 超のシャードが同居した場合も各シャードが `4 MiB` の決定論的フラッシュ閾値に到達できるため書き込みがデッドロックしない |
-| 1 パーティションの未併合 `.cpart` 数（シャード×Trail×パーティションあたり） | 優先併合 32 個、書き込みストール 64 個 | 読み取り時のオープンファイル数と時間範囲スキャン遅延 | 64 個に達した場合は併合完了まで該当パーティションへの書き込みを待たせる |
-| 1 トランザクションで同時に触れる Trail 時間パーティション数 | 64 | 1 トランザクションで乱立する MemPart とファイル数 | 過去・未来の日付を無制限に散らしたトランザクション内の `INSERT`（複数ステップ合計）で MemPart が断片化するのを防ぐ（超過は `TX_TOO_LARGE`、`limit` は `trail_time_partitions`） |
-| 未回収の `SUBJECT KEY` Tombstone（1 シャードあたり） | 100,000 件、または 16 MiB | シャードリーダーのメモリと読み取り時の Tombstone 照合コスト | 時間窓バッチ Rewrite が消化するまでの間に無制限の `PURGE SUBJECT` でメモリが溢れるのを防ぐ（超過時は新規 `PURGE SUBJECT` を `SERVER_BUSY` で一時拒否） |
 | `GROUP BY ... FILL` が生成するバケット数（1 文あたり） | 100,000 | 1 クエリが合成する空バケットの CPU とストリーム生成コスト | 1 分刻みで約 69 日、1 時間刻みで約 11 年、1 日刻みで約 273 年を 1 クエリで描画でき、誤って数千万バケットを生成する指定を `SIZE_LIMIT_EXCEEDED`（`limit` は `fill_buckets`）で止める |
 | `ORDER BY SWITCH` の分岐数（1 文あたり） | 64 | `EXPLAIN` と静的ページング検査が分岐ごとに展開する計画の数 | テーブルの索引数の上限と同じ数にして、利用者が覚える数を 1 つにする。一覧画面のソート選択肢には十分であり、超過は `INVALID_VALUE` とする |
 | `Query` の結果 | 上限なし | — | 結果はストリームで分割して返す。5分を超える読み取りは[ページング](api.ja.md#ページング)で区切る |
@@ -57,13 +52,13 @@
 | エラー 1 つ（`message` と `metadata` の合計） | 2 KiB | エラーが、クライアントに届くこと | gRPC は、エラーをトレーラで運ぶ。トレーラが受け手の上限を超えると、元のエラーは失われ、別のエラーに置き換わる。この上限は、多くの実装で既定が 8 KiB である。符号化で増える分と、他のトレーラの分を見込んで、その 4 分の 1 とする（[大きさ](errors-and-logs.ja.md#大きさ)） |
 | チェックポイントの間に適用したエントリ | 64 MiB | WAL のディスク、`--in-memory` での Journal のメモリ、クラッシュの後の起動でエントリを適用し直す時間 | WAL のセグメント 1 つの大きさなので、WAL は、およそ 2 つのセグメントを持つ。トランザクションの書き込みの上限と同じなので、上限ちょうどのエントリ 1 つで、チェックポイントを取る。125 MiB/s のディスクでも、起動のときに約0.5秒で読み直せる |
 | テーブルの Row ID カウンタ（1 テーブル × 1 テナントあたり） | $2^{64} - 1$（`UINT64` 上限） | 単一列ビットマップ索引が使う内部 Row ID の一意性（再利用しない） | 毎秒 100 万行を挿入し続けても 50 万年以上枯渇しない。上限到達時は `VALUE_OUT_OF_RANGE` とする。現在値はシャードのチェックポイントに含め、[`system.table_tenants`](system-views.ja.md#systemtable_tenants) の `row_count` と合わせて管理する |
-| テーブル・Trail・Stream・Queue の列 | 1,000 | `SELECT *` の結果の幅と、1 行または 1 イベントを処理する量 | 列の多い SaaS のテーブル・Trail やイベントでも、列は数百までに収まる |
-| テーブルの索引と一意制約（合わせた数）、および Trail の索引 | 64 | 書き込みとフラッシュ時の索引構築量 | テーブルでは索引キー上限（4 KiB）と合わせて 1 行が書く索引キーが最大 256 KiB になり、Trail でも同じ数にして利用者が覚える数を 1 つにする |
-| テーブル・Trail・Stream・Queue の `CHECK` 制約 | 64 | 書き込みのたびに制約を評価する時間 | 索引と同じ数にして、利用者が覚える数を 1 つにする |
-| Trail の `DEDUP KEY` の構成列 | 16 | 事象日重複排除ハッシュと辞書照合のコスト | 複合イベント識別子（ソース＋種別＋外部 ID など）に十分な列数とし、超過は `INVALID_VALUE` とする |
-| テーブル・Trail・Stream・Queue のリンク（`LINK`、`ENFORCED` を含む） | 64 | 書き込み時の参照検査（`LINK ... ENFORCED`）およびクエリのパス解決・カタログ定義の大きさ | 索引や `CHECK` 制約と同じ数にして、利用者が覚える数を 1 つにする |
+| テーブル・Stream・Queue の列 | 1,000 | `SELECT *` の結果の幅と、1 行または 1 イベントを処理する量 | 列の多い SaaS のテーブルやイベントでも、列は数百までに収まる |
+| テーブルの索引と一意制約（合わせた数） | 64 | 書き込みのたびの索引の更新量 | 索引キー上限（4 KiB）と合わせて、1 行が書く索引キーが最大 256 KiB になる |
+| テーブル・Stream・Queue の `CHECK` 制約 | 64 | 書き込みのたびに制約を評価する時間 | 索引と同じ数にして、利用者が覚える数を 1 つにする |
+| テーブル・Stream・Queue のリンク（`LINK`、`ENFORCED` を含む） | 64 | 書き込み時の参照検査（`LINK ... ENFORCED`）およびクエリのパス解決・カタログ定義の大きさ | 索引や `CHECK` 制約と同じ数にして、利用者が覚える数を 1 つにする |
+| テーブルの削除フック（`ON DELETE EMIT INTO`） | 64 | 行を削除するたびに評価する式と、発行するイベントの量 | 索引や `CHECK` 制約と同じ数にして、利用者が覚える数を 1 つにする。1 つの行の後始末の宛先は、数個で足りる |
 | 1 つのテーブルを指すリンク（`LINK`、`ENFORCED` を含む） | 64 | 対象のテーブルの行を消すトランザクションの読んだ範囲の記録（`LINK ... ENFORCED`）と、`DROP TABLE` / 主キー列型変更時の依存検査（[リンクの検査](tables.ja.md#リンクの検査)、[参照されている列](schema-changes.ja.md#参照されている列)） | キーが約 100 バイトなら、64 の範囲は約 13 KB である。読んだ範囲の記録の上限（4 MiB）の中で、1 つのトランザクションが約 300 行を消せる。それより多い削除は、DML のジョブで行う。テーブルの索引の上限と同じ数にして、利用者が覚える数を 1 つにする |
-| 1 つの定義 | 1 MiB | カタログのメモリ | SQL の文の上限と同じにする。`ALTER TABLE`、`ALTER TRAIL`、`ALTER STREAM` を繰り返すと、定義は 1 つの文より大きくなれるので、文の上限とは別に設ける |
+| 1 つの定義 | 1 MiB | カタログのメモリ | SQL の文の上限と同じにする。`ALTER TABLE`、`ALTER STREAM` を繰り返すと、定義は 1 つの文より大きくなれるので、文の上限とは別に設ける |
 | カタログ全体 | 64 MiB | カタログのメモリ。カタログは版ごとに持ち、すべての文が読む | テーブル 1 つの定義は 2〜5 KB なので、1 万を超えるテーブルが入る |
 | テーブルとその他のオブジェクトの数 | 上限なし | — | カタログのメモリは、カタログ全体の大きさで抑える |
 | 1 インスタンスあたりのテナント型（`CREATE TENANT TYPE`）の数 | 64 | `ShardMap`・権限検査・システムビューが扱うテナント軸の数 | 独立したテナント軸（組織・店舗・顧客など）は通常数個であり、索引数やノードあたりシャード数の上限と同じ 64 にして覚える数を 1 つにする |
@@ -76,7 +71,7 @@
 * [優先順位](expressions.ja.md#優先順位)の表で結合の向きが左の演算子は、同じ行の演算子の連なりを、多くの項を持つ 1 つのまとまりとして扱い、入れ子に数えない。`a AND b AND c`、`a + b - c`、`doc->'a'->>'b'` は、それぞれ 1 つのまとまりである。連なりの長さは、SQL の文の上限で抑える。生成した SQL では、`AND` や `OR` の長い連なりや、長い和やパスが普通にあり、それは意味の上で入れ子ではないためである。
 * 実装は、このまとまりを木の 1 つの節として持つ。1 MiB の文で `a + a + ...` のような連なりを書いても深い木ができず、木をたどる処理のスタックが入れ子の上限で決まるようにするためである。
 * 1 つの Consumer または Queue の現在配信中（`'INFLIGHT'`）のイベントが、1 シャードで上限（`10,000`）に達した場合は、そのシャードの新たな配信（待機のイベント、および待ち時間が明けた再配信待ち・先送り待ちの再配信）を、配信中のイベントが決着するか `ack_wait` を過ぎるまで待つ（通常の配信ではエラーは返さない）。上限への近さは、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats) / [`system.queue_stats`](system-views.ja.md#systemqueue_stats)（テナント別は [`system.consumer_tenants`](system-views.ja.md#systemconsumer_tenants) / [`system.queue_tenants`](system-views.ja.md#systemqueue_tenants)）の `delivering_count` と、`osmia_delivery_inflight_events{state="INFLIGHT"}` で分かる（[イベントの状態](consumers.ja.md#イベントの状態)）。
-* イベント 1 件（1 MiB）とヘッダ（合計 16 KiB、64 個まで）の上限は、`EMIT`・`TRIGGER SCHEDULE`・Schedule 自動発火・`INSERT INTO dead_letters()` が生成するイベントの定義列の符号化値（`DEFAULT` 適用と生成列計算後）と `_headers`（キーと値の UTF-8 バイト長）の合計に対する上限である（Schedule の発火属性や `_caused_by` は型付きシステム列として管理し、`_headers` に DB 予約キーを注入しないため、1 MiB を超える例外は生じない）。Stream と Queue の `max_size` と `max_size_per_tenant`、DLQ の `dead_letter_max_size`、システムビュー・監視指標の `size_bytes`、およびキーの順に読めるページングの走査量が数える保持イベント 1 件の大きさは、発行時点における定義列の符号化値と `_headers` の合計バイト数とし、後の `ALTER STREAM` や `ALTER QUEUE`（既定値付きの列追加や列削除など）で過去に保持されたイベントの `size_bytes` を遡及して変えない（`completed_events()` の容量上限 `completed_max_size` とページング走査量は、符号化した完了記録 1 件のバイト数で数える）。
+* イベント 1 件（1 MiB）とヘッダ（合計 16 KiB、64 個まで）の上限は、`EMIT`・削除フック・`TRIGGER SCHEDULE`・Schedule 自動発火・`INSERT INTO dead_letters()` が生成するイベントの定義列の符号化値（`DEFAULT` 適用と生成列計算後）と `_headers`（キーと値の UTF-8 バイト長）の合計に対する上限である（ティックの `_scheduled_at`・`_trigger` や `_caused_by` は型付きシステム列として管理し、`_headers` に DB 予約キーを注入しないため、1 MiB を超える例外は生じない）。Stream・Queue・Schedule の `max_size`、Stream と Queue の `max_size_per_tenant`、DLQ の `dead_letter_max_size`、システムビュー・監視指標の `size_bytes`、およびキーの順に読めるページングの走査量が数える保持イベント 1 件の大きさは、発行時点における定義列の符号化値と `_headers` の合計バイト数とし、後の `ALTER STREAM` や `ALTER QUEUE`（既定値付きの列追加や列削除など）で過去に保持されたイベントの `size_bytes` を遡及して変えない（`completed_events()` の容量上限 `completed_max_size` とページング走査量は、符号化した完了記録 1 件のバイト数で数える）。
 * 理由が上限を超えた場合は、エラー（`INVALID_VALUE`）とする。公式 SDK は、送る前に理由を上限まで切り詰める。理由は、失敗を処理する途中で付けることが多く、そこでトランザクションがアボートすると、決着がつかないまま再配信が続くためである。
 * 文の作業メモリは、並べ替え、`GROUP BY`、`DISTINCT`、単一列ビットマップ索引の結合で保持するビットマップ、外側のクエリの列を参照しない `IN` のサブクエリが返す値の集合、`ARRAY(<query>)` が配列を作る間に持つ行のように、行やビットマップを集めて持つ場所で、持つバイト数を数えて測る。Go のヒープの使用量では測らない。ヒープはガベージコレクタで変わり、同じ文でも実行ごとに結果が変わるためである。数えたバイト数は、文とそれが読むデータだけで決まり、他の文の影響を受けない。
 * 複数の Tenant Shard で実行する文（[`CROSS TENANT` クエリ](high-availability.ja.md#読み取りの一貫性)）の作業メモリは、文がすべての行を 1 か所で実行したものとして数える。上限を超えるかどうかは、シャードの数と、シャードの移動や分割で変わらない。シャードの配置は運用者が稼働中に変えるので、それで結果が変わると、利用者は文とデータから、文が上限を超えるかどうかを知ることができないためである。
@@ -89,14 +84,14 @@
 * `ExecuteTx` が集める結果の行は、行ごとの固定 32 バイトに、選んだ列の値の作業メモリ上の大きさの合計を足して数える。結果の行は、選んだ列の値だけを持ち、読んだ行の他の列は持たないためである。`Query` は結果をストリームで返し、行を集めて持たないので、結果の行を数えない。ただし、`prev_page_token` による逆方向走査では、取得した 1 ページ分の行を `ORDER BY` の順に並べ直してから返すため、`Query` でもそのページの行を `ExecuteTx` の結果の行と同じ数え方で作業メモリに数える（[ページング](api.ja.md#ページング)）。
 * 並べ替えとキーの順に読めないページングのヒープが持つ行は、行ごとの固定 128 バイトに、行の本体の大きさと `ORDER BY` の各キーの大きさを足して数える。列をそのまま指すキーは 64 バイト、式で計算するキーはその値の作業メモリ上の大きさとする。結果を作る間は、並べ替えの行と結果の行の両方を数える。
 * `DISTINCT`、`UNION`、`DISTINCT` 付き集約、外側のクエリの列を参照しない `IN` のサブクエリが返す値の集合は、一意な要素ごとに固定 80 バイトに、その行または値の作業メモリ上の大きさを足して数える。
-* `GROUP BY` のグループは、グループごとの固定 256 バイトに、キーの値の作業メモリ上の大きさ、集約ごとの固定 160 バイト、`DISTINCT` 付き集約ごとの固定 128 バイトを足して数える。`min`・`max` が保持する値はその作業メモリ上の大きさで、`percentile` が保持する値は 1 件あたり 8 バイトで数える。`approx_count_distinct` はユニークなレジスタトークンが `2,048` 個以下の間は `64 + 4 × トークン数` バイト、超過後は `16,448` バイト固定で数え、`approx_percentile` は `96 + 12 × 非空バケット数` バイトで数える（`CROSS TENANT` 横断 `Query` ではシャードごとの部分スケッチではなくマージ後の論理スケッチの大きさで数える）。単一テナント（または非テナント）の Trail に対する単調時間バケットのストリーミング `GROUP BY`（[時系列バケットの補完（`GROUP BY ... FILL`）](sql.ja.md#時系列バケットの補完group-by--fill)）では、同時に保持する進行中の 1 バケット分だけを作業メモリに数える。
+* `GROUP BY` のグループは、グループごとの固定 256 バイトに、キーの値の作業メモリ上の大きさ、集約ごとの固定 160 バイト、`DISTINCT` 付き集約ごとの固定 128 バイトを足して数える。`min`・`max` が保持する値はその作業メモリ上の大きさで、`percentile` が保持する値は 1 件あたり 8 バイトで数える。`approx_count_distinct` はユニークなレジスタトークンが `2,048` 個以下の間は `64 + 4 × トークン数` バイト、超過後は `16,448` バイト固定で数え、`approx_percentile` は `96 + 12 × 非空バケット数` バイトで数える（`CROSS TENANT` 横断 `Query` ではシャードごとの部分スケッチではなくマージ後の論理スケッチの大きさで数える）。
 * 単一列ビットマップ索引の `ORDER BY` や同値タイブレークで保持する候補は、1 件あたり固定 64 バイトに、保持する索引キーと符号化値のバイト数（`ORDER BY` では 1 列あたり 24 バイトを加える）を足して数える。
 * 読み取りの範囲を狭める `IN` の値（[索引の選び方](sql.ja.md#索引の選び方)）も、作業メモリで数える。読み取りは、`IN` の値をすべて持って範囲を作り、その読み取りが終わるまで持つためである。値の数は文とともに増え、値 1 つは式が計算する値の上限まで大きくなれる。
   * 値は、作業メモリ上の値の大きさで数える。
   * 値が 1 つの `IN` は、`=` と同じく、数えない。
 * `ARRAY(<query>)` のクエリの `ORDER BY` は、外側の行ごとの並べ替えである。外側の並べ替えは、`ORDER BY` か `DISTINCT` が使わない限り、配列を持たない。選択リストは、`LIMIT` の後に評価するためである（[評価の順](expressions.ja.md#評価の順)）。
 * 作業メモリが上限を超えても、ディスクに書き出して続けることはしない。エラーとする。書き出すには、一時ファイルと、その上限と、その失敗の規則が要るためである。
-* ページングの 1 ページの走査量の上限は、1 つの文の上限であり、キーの順に読めるページングに働く。走査量は、そのページの開始位置から順に読んだエントリと行のバイト数の合計で数え、次ページの有無を確かめるために 1 件先読みしたエントリは含めない。テーブルでは読んだ索引エントリのキーと読んだ行のキー・値のバイト数、Trail では評価した行のうちその文が参照する列の符号化値のバイト数、Stream・Queue・Consumer・DLQ・時刻指定イベントでは評価したイベントの保持イベント 1 件の大きさ（上記）、`completed_events()` では評価した完了記録の符号化バイト数とする。文とデータだけで決まる数え方にすることで、同じデータと索引の状態では gRPC と HTTP/JSON のどちらの入り口から読んでも同じ行の位置でページが区切られ、全ページをたどって連結した行の並びは索引の有無や併合の状態によらず一致する（途中のページの区切れ目は、選ばれた索引やスキップした Row Group によって変わりうる）。上限に達した場合は続きのトークンを返して正常に終えるため、エラーの `reason` は持たない。
+* ページングの 1 ページの走査量の上限は、1 つの文の上限であり、キーの順に読めるページングに働く。走査量は、そのページの開始位置から順に読んだエントリと行のバイト数の合計で数え、次ページの有無を確かめるために 1 件先読みしたエントリは含めない。テーブルでは読んだ索引エントリのキーと読んだ行のキー・値のバイト数、Stream・Queue・Consumer・DLQ・時刻指定イベントでは評価したイベントの保持イベント 1 件の大きさ（上記）、`completed_events()` では評価した完了記録の符号化バイト数とする。文とデータだけで決まる数え方にすることで、同じデータと索引の状態では gRPC と HTTP/JSON のどちらの入り口から読んでも同じ行の位置でページが区切られ、全ページをたどって連結した行の並びは索引と列投影の有無によらず一致する（途中のページの区切れ目は、選ばれた索引やスキップした Row Group によって変わりうる）。上限に達した場合は続きのトークンを返して正常に終えるため、エラーの `reason` は持たない。
 * 行の大きさは、符号化した行の値のバイト数で数える。
 * 式が計算する値の上限は、1 つの文の上限である。演算子、関数、`CAST`、`ARRAY[...]`、`MAP[...]`、`STRUCT(...)`、複数項目射影 `x.(...)`、2 列以上のスカラーサブクエリ `(<query>)`、`ARRAY(<query>)` が作る値のそれぞれに働く。式の途中で作る値にも、式の結果の値にも働く。たとえば、`||`、`json_set`、`json_object`、`json_array` が作る値である。
 * 式が計算する値の大きさは、作業メモリ上の値の大きさと同じ数え方で数える。`NULL` フィールドを多く持つ `Struct` や要素の多い `Array` が、符号化すると小さくてもメモリを大量に占めることを防ぐためである。
@@ -109,8 +104,8 @@
 * 主キーの大きさは、符号化した行のキー（[キーの種類](architecture.ja.md#キーの種類)の `table_row`）全体のバイト数で数える。主キーの列の値の前にある部分も数える。上限が守るエントリの大きさと比較のコストは、符号化したキー全体で決まるためである。
 * トランザクションの書き込みの大きさは、キーごとに最後の書き込みだけを取り、そのキーのバイト数と値のバイト数の合計で数える。同じキーに何度書いても、エントリと conflict history が持つのは最後の書き込みだけだからである。削除は、キーのバイト数を数える。削除に値はないが、キーを WAL と conflict history に書くためである。
 * 冪等キーの記録も、トランザクションの書き込みに数える。数え方は、他の書き込みと同じく、記録のキーのバイト数と値のバイト数の合計である。記録は、トランザクションと同じエントリに書くので、上限が守る WAL の書き込みの時間に入るためである。そのため、応答の大きい一括は、キーを付けると、キーのない同じ一括が通る場合でも、`TX_TOO_LARGE` になることがある。大きな結果は、`Query` で読む。
-* トランザクションが読んだ範囲の記録の大きさは、1 つのキーの読み取りごとのキーのバイト数（`DEDUP KEY` を持つ Trail への追記では 1 行あたり固定 24 バイト）と、範囲ごとの開始キーと終了キーのバイト数の合計で数える。範囲の記録が持つのは両端のキーだけで、その間のキーは持たないためである。
-* `CommitHistory` の大きさは、エントリごとに、書いたキーのバイト数の合計で数える。読んだ範囲の記録と同じ数え方である。履歴が持つ他のもの（Trail・Stream の範囲、`NAMED` の名前、カタログの `name`・`descriptor`）も、そのバイト数で数える。
+* トランザクションが読んだ範囲の記録の大きさは、1 つのキーの読み取りごとのキーのバイト数と、範囲ごとの開始キーと終了キーのバイト数の合計で数える。範囲の記録が持つのは両端のキーだけで、その間のキーは持たないためである。
+* `CommitHistory` の大きさは、エントリごとに、書いたキーのバイト数の合計で数える。読んだ範囲の記録と同じ数え方である。履歴が持つ他のもの（Stream の範囲、`NAMED` の名前、カタログの `name`・`descriptor`）も、そのバイト数で数える。
 * 履歴の数えた大きさは、キーを持つためのメモリの管理の分（文字列のヘッダと、割り当ての丸め）を含まない。短いキーでは、履歴が使うメモリは、数えた大きさの約 1.5 倍になる。
 * `CommitHistory` の上限は、1 シャードあたりの上限（複数シャード同居時は KV `memtable` とともにノードメモリ上限内の共有予算の内側）である。各シャードのレプリカは自シャードの確定書き込みを単一の `CommitHistory` に持ち（リーダーの競合検証と `Watch` の隙間照合で共用）、各ノードの `RefKV` は `SHARED` テーブル差分の書き込みキーを独立した `128 MiB` の `RefCommitHistory` に持つ（[`SHARED` テーブルの参照投影（`RefKV`）](architecture.ja.md#shared-テーブルの参照投影refkv)）。
 * `SHARED` テーブル全体の合計論理データ量（`1 GiB`）は、インスタンス内のすべての `SHARED` テーブルが Global Shard の KV Store（および各ノードの `RefKV`）に保持している `table_row`・`row_id` 対応表・`index`・`unique` エントリの符号化したキーと値のバイト数の合計で数える。コミット後の合計が `1 GiB` を超える `SHARED` テーブルへの書き込み（`INSERT`、サイズが増える `UPDATE`、索引・ユニーク制約追加ジョブを含む）は `SIZE_LIMIT_EXCEEDED`（`limit` は `shared_data_size`）で断る。上限に達した後も、容量を減らす `DELETE`、`TRUNCATE TABLE`、`DROP INDEX`、`DROP TABLE` は実行できる。現在の合計量は [`system.table_stats`](system-views.ja.md#systemtable_stats) の `scope = 'SHARED'` の `size_bytes` 合計で分かる。
@@ -128,7 +123,7 @@
 * HTTP/JSON のリクエストの本文は、256 MiB まで読む。それより長い本文は、Protobuf のメッセージに変換する前に、`SIZE_LIMIT_EXCEEDED`（`limit` は `request`）とする。変換には JSON の本文全体をメモリに持つ必要があり、JSON は同じメッセージの Protobuf の約 4 倍の大きさになりうるためである。
 * 行、書き込み、読んだ範囲の記録の大きさを、型ごとに決めた論理的な大きさでは数えない。上限が守るメモリと WAL が持つのは、符号化したバイトだからである。どの数え方も、サーバーが 1 か所で計算する大きさの合計なので、テストは上限ちょうどの値と、それより 1 バイト大きい値を作れる。
 * トランザクションが読んだ範囲は、より広い範囲にまとめて記録を小さくすることをしない。まとめると、[競合の条件](transactions.ja.md#競合の条件)にない競合が起き、[`EXPLAIN`](sql.ja.md#explain) が示す読む範囲と合わなくなるためである。
-* 一括トランザクションの文の数、および 1 文の `INSERT` 行数や `EMIT` 件数には上限を設けない。処理の重さは、リクエスト・1 行・トランザクションの書き込み・同時時間パーティション数の上限で抑える。
+* 一括トランザクションの文の数、および 1 文の `INSERT` 行数や `EMIT` 件数には上限を設けない。処理の重さは、リクエスト・1 行・トランザクションの書き込みの上限で抑える。
 * トランザクションの上限を超える量の更新と削除は、DML のジョブで行う（[バックグラウンドの `UPDATE` と `DELETE`](jobs.ja.md#バックグラウンドの-update-と-delete)）。既存の行から、上限を超える量の行を作る場合も、DML のジョブで行う（[バックグラウンドの `INSERT ... SELECT`](jobs.ja.md#バックグラウンドの-insert--select)）。
 * 対話型トランザクションは、クライアントとの接続が切れたら、すぐにアボートする。無操作の時間の上限は設けない。
 * チェックポイントの間に適用したエントリの量は、ノードが、前のチェックポイントの後、または起動の後に適用したエントリの大きさの合計で数える。エントリの大きさは、Journal で符号化したバイト数である。
@@ -148,10 +143,10 @@
 * 記録の数に、決まった上限は設けない。上限に達したリクエストを新しいエラーで断っても、アプリにできることは、キーを外すことだけである。キーを外すと、結果が分からない場合に安全にやり直せなくなる。ディスクの空きが減った場合は、他のデータと同じく、書き込みを断る閾値が働く（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
 * 記録の数と大きさは、`osmia_idempotency_records` と `osmia_idempotency_record_bytes` で分かる（[監視指標](operations.ja.md#監視指標)）。大きさは、記録のキーのバイト数と値のバイト数の合計である。期限を過ぎて、まだ消えていない記録も数える。
 * この 2 つの値は、おおよそである。`PURGE TENANT` は、テナントの記録を範囲で消す。正確に数え続けるには、消すたびに、その範囲の記録を読むことになるためである。
-* テーブル・Trail・Stream・Queue の列と `CHECK` 制約・リンクの上限、テーブルの索引と一意制約の上限、および Trail の索引の上限は、オブジェクト 1 つごとの上限である。`CREATE TABLE`、`ALTER TABLE`、`CREATE TRAIL`、`ALTER TRAIL`、`CREATE STREAM`、`ALTER STREAM`、`CREATE QUEUE`、`ALTER QUEUE` は、適用した後の定義で確かめる。
+* テーブル・Stream・Queue の列と `CHECK` 制約・リンクの上限、テーブルの索引と一意制約の上限、およびテーブルの削除フックの上限は、オブジェクト 1 つごとの上限である。`CREATE TABLE`、`ALTER TABLE`、`CREATE STREAM`、`ALTER STREAM`、`CREATE QUEUE`、`ALTER QUEUE` は、適用した後の定義で確かめる。
 * テーブルでは索引と一意制約を合わせて 1 つの数で数える。どちらも、行を書くたびにエントリを書くためである。主キーとリンク（既定の `LINK` および `LINK ... ENFORCED`）は別の索引エントリを書かないため、数えない（構成列に宣言した `INDEX (<列>)` は通常の索引として数える）。
-* テーブル・Trail・Stream・Queue の列、索引、制約、リンクの数は、[`system.columns`](system-views.ja.md#systemcolumns)、[`system.indexes`](system-views.ja.md#systemindexes)、[`system.constraints`](system-views.ja.md#systemconstraints)、[`system.links`](system-views.ja.md#systemlinks) で分かる。
-* 1 つのテーブルを指すリンクの上限は、対象のテーブル 1 つごとの上限である。`CREATE TABLE`、`CREATE TRAIL`、`CREATE STREAM`、`CREATE QUEUE`、`ALTER TABLE`、`ALTER TRAIL`、`ALTER STREAM`、`ALTER QUEUE` は、適用した後のカタログで確かめる。その数は、[`system.links`](system-views.ja.md#systemlinks) の、`(target_schema, target_name)` がそのテーブルを指す行の数で分かる。
+* テーブル・Stream・Queue の列、索引、制約、リンク、削除フックの数は、[`system.columns`](system-views.ja.md#systemcolumns)、[`system.indexes`](system-views.ja.md#systemindexes)、[`system.constraints`](system-views.ja.md#systemconstraints)、[`system.links`](system-views.ja.md#systemlinks)、[`system.on_delete_emits`](system-views.ja.md#systemon_delete_emits) で分かる。
+* 1 つのテーブルを指すリンクの上限は、対象のテーブル 1 つごとの上限である。`CREATE TABLE`、`CREATE STREAM`、`CREATE QUEUE`、`ALTER TABLE`、`ALTER STREAM`、`ALTER QUEUE` は、適用した後のカタログで確かめる。その数は、[`system.links`](system-views.ja.md#systemlinks) の、`(target_schema, target_name)` がそのテーブルを指す行の数で分かる。
 * 定義の大きさの上限は、オブジェクト 1 つごとの上限である。定義の大きさは、カタログが持つ、符号化した定義のバイト数で数える。定義を作る文と変える文は、適用した後の定義で確かめる。
 * カタログ全体の大きさの上限は、インスタンス全体の上限である。最も新しいカタログの版が持つ、すべての定義の大きさの合計で数える。すべてのテナントのオブジェクトを、1 つの量として数える。定義を作る文と変える文は、適用した後のカタログで確かめる。カタログを小さくする文は、この上限で断らない。上限に達した後も、利用者がオブジェクトを消して空きを作れるようにするためである。
 * カタログ全体の大きさは、`osmia_catalog_bytes` で分かる（[監視指標](operations.ja.md#監視指標)）。上限と同じ数え方で数える。
@@ -160,22 +155,22 @@
 * テナント型の数の上限は、インスタンス全体の上限である。`CREATE TENANT TYPE` は適用した後のカタログで確かめ、上限を超える場合は `INVALID_VALUE` を返す。現在の数は [`system.types`](system-views.ja.md#systemtypes) の `is_tenant = TRUE` の行数で分かる。
 * 未配送の送信 Outbox の保持量の上限は、テナント指定トランザクションではその送信元テナント 1 つごとの上限（`64 MiB`）、テナント未指定トランザクション（Global Shard）では宛先パーティションごとの上限（`64 MiB`）および Global Shard 全体の上限（`1 GiB`）である。大きさは、未配送イベントごとの[保持イベント 1 件の大きさ](#大きさと時間の上限)の合計で数える。上限を超える `EMIT ASYNC INTO` は、送信元テナント上限または Global Shard の宛先別上限では `TENANT_QUOTA_EXCEEDED`、Global Shard 全体の上限では `BUFFER_FULL`（いずれも `metadata` に `limit = "outbox"` 付き。[エラー](api.ja.md#エラー)）を返して送信元トランザクションをアボートする。上限への近さは [`system.outbox`](system-views.ja.md#systemoutbox) の `pending_bytes` と `osmia_outbox_pending_bytes` で分かる（[監視指標](operations.ja.md#監視指標)）。
 * ロールの入れ子は、[`system.roles`](system-views.ja.md#systemroles) で分かる。
-* ディスク全体の空き容量の所有者はノード全体であり、テーブルおよび Trail にはテナントごとのディスク容量の上限を設けない。ディスクが逼迫したときは、ノード全体で書き込みを断る（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
-  * 理由：課金プランに応じたテナント別の上限はアプリの業務ルールであり、圧縮やコンパクションで変わる物理ディスク容量から決定論的な境界を定められないためである。テナントごとの使用量は [`system.table_tenants`](system-views.ja.md#systemtable_tenants)・[`system.trail_tenants`](system-views.ja.md#systemtrail_tenants) と `osmia_disk_free_bytes` で監視し、大型テナントは専用シャードへ分離できる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。Stream と Queue には、必要に応じて `max_size_per_tenant` を設定できる（[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)）。
+* ディスク全体の空き容量の所有者はノード全体であり、テーブルにはテナントごとのディスク容量の上限を設けない。ディスクが逼迫したときは、ノード全体で書き込みを断る（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
+  * 理由：課金プランに応じたテナント別の上限はアプリの業務ルールであり、圧縮やコンパクションで変わる物理ディスク容量から決定論的な境界を定められないためである。テナントごとの使用量は [`system.table_tenants`](system-views.ja.md#systemtable_tenants) と `osmia_disk_free_bytes` で監視し、大型テナントは専用シャードへ分離できる（[シャードとテナント配置](high-availability.ja.md#シャードとテナント配置)）。Stream と Queue には、必要に応じて `max_size_per_tenant` を設定できる（[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)）。
 
 ## 上限を超えたときのエラー
 
-* 行、リクエスト、応答、イベント、1 つの文の作業メモリ、`GROUP BY ... FILL` のバケット数、未完了のジョブ数（`ALTER CLUSTER UNPIN TENANT` での移動先シャードの上限超過を含む）、`ALTER CLUSTER UNPIN TENANT` での移動先シャードの未回収 `SUBJECT KEY` Tombstone 上限、`SHARED` テーブル全体の合計論理データ量、式が計算する値、1 つの定義、カタログ全体が上限を超えた場合は、`SIZE_LIMIT_EXCEEDED` を返す。式が計算する値の場合、`limit` は `computed_value` とする。未完了のジョブ数の場合は `unfinished_jobs`、`UNPIN TENANT` での未回収 `SUBJECT KEY` Tombstone 上限超過の場合は `pending_subject_tombstones`、`SHARED` テーブル全体の合計論理データ量の場合は `shared_data_size`、1 つの定義の場合は `definition`、カタログ全体の場合は `catalog` とする。トランザクションの書き込み、読んだ範囲の記録、または 1 トランザクションで同時に触れる Trail 時間パーティション数が上限を超えた場合は `TX_TOO_LARGE` を、スナップショットを保持できる時間を超えた場合は `SNAPSHOT_EXPIRED` を返す。
-* `TX_TOO_LARGE` の `limit` は、書き込みの上限なら `writes`、トランザクションが読んだ範囲の記録の上限なら `read_record`、`Watch` が読んだ範囲の記録の上限なら `watch_read_record`、1 トランザクションで同時に触れる Trail 時間パーティション数の上限なら `trail_time_partitions` とする。どの上限を超えたかでプログラムが分岐するときに、`message` を解析しなくてよいようにするためである。
-* 実行中のトランザクションと `Query` が上限に達している場合は、新しい `ExecuteTx`、`Transaction`、`Query`、`Watch`、`StartJob` を、スナップショットを取る前に断り、`SERVER_BUSY` を返す。`limit` は、`transactions_in_progress` とする（ノードの待機中 `Watch` が上限に達しているときに新しい `Watch` を断る場合の `SERVER_BUSY` では `limit` を `watches_in_progress` とし、ノードの開いている `Consume` ストリーム数が上限に達しているときに新しい `Consume` を断る場合の `SERVER_BUSY` では `limit` を `consume_streams_in_progress` とし、シャードの未回収 `SUBJECT KEY` Tombstone が上限に達したときに `PURGE SUBJECT` を断る場合の `SERVER_BUSY` では `limit` を `pending_subject_tombstones` とし、現況はそれぞれ `osmia_watches_active`、`osmia_consume_streams_active`、および `osmia_columnar_pending_tombstones` と `osmia_columnar_tombstone_oldest_age_seconds` で観測する）。断ったリクエストは、何も読まず、何も書かず、`idempotency_key` も記録していないので、もう一度送ってよい。
+* 行、リクエスト、応答、イベント、1 つの文の作業メモリ、`GROUP BY ... FILL` のバケット数、未完了のジョブ数（`ALTER CLUSTER UNPIN TENANT` での移動先シャードの上限超過を含む）、`SHARED` テーブル全体の合計論理データ量、式が計算する値、1 つの定義、カタログ全体が上限を超えた場合は、`SIZE_LIMIT_EXCEEDED` を返す。式が計算する値の場合、`limit` は `computed_value` とする。未完了のジョブ数の場合は `unfinished_jobs`、`SHARED` テーブル全体の合計論理データ量の場合は `shared_data_size`、1 つの定義の場合は `definition`、カタログ全体の場合は `catalog` とする。トランザクションの書き込みまたは読んだ範囲の記録が上限を超えた場合は `TX_TOO_LARGE` を、スナップショットを保持できる時間を超えた場合は `SNAPSHOT_EXPIRED` を返す。
+* `TX_TOO_LARGE` の `limit` は、書き込みの上限なら `writes`、トランザクションが読んだ範囲の記録の上限なら `read_record`、`Watch` が読んだ範囲の記録の上限なら `watch_read_record` とする。どの上限を超えたかでプログラムが分岐するときに、`message` を解析しなくてよいようにするためである。
+* 実行中のトランザクションと `Query` が上限に達している場合は、新しい `ExecuteTx`、`Transaction`、`Query`、`Watch`、`StartJob` を、スナップショットを取る前に断り、`SERVER_BUSY` を返す。`limit` は、`transactions_in_progress` とする（ノードの待機中 `Watch` が上限に達しているときに新しい `Watch` を断る場合の `SERVER_BUSY` では `limit` を `watches_in_progress` とし、ノードの開いている `Consume` ストリーム数が上限に達しているときに新しい `Consume` を断る場合の `SERVER_BUSY` では `limit` を `consume_streams_in_progress` とし、現況はそれぞれ `osmia_watches_active` と `osmia_consume_streams_active` で観測する）。断ったリクエストは、何も読まず、何も書かず、`idempotency_key` も記録していないので、もう一度送ってよい。
 * 空きを待たせずに、すぐに断るのは、待つリクエストが、そのメッセージ（最大でリクエストの上限の大きさ）をメモリに持つためである。待たせると、待つリクエストの数に上限がなくなる。断れば、クライアントが待ち、公式 SDK は、間を空けてやり直す。
 * `LEADER_UNAVAILABLE` を使わないのは、それがリーダーのないことを表すためである。クライアントと運用者が、負荷のために断られたことを見分けられるように、別の `reason` にする。
 * `CommitHistory` が上限を超えても、エラーは返さない。捨てたエントリのために起きる競合は、[競合の条件](transactions.ja.md#競合の条件)にある。
-* 入力の構造や形式の上限を超えた場合（SQL の文とその入れ子、主キー・索引キー・Trail の `INDEX`／`DEDUP KEY`／`SUBJECT KEY` 値、ヘッダ、理由、JSON の入れ子、型の入れ子と `Struct` のフィールドの数、名前の長さと文字、`idempotency_fingerprint` の長さ、`ORDER BY SWITCH` の分岐数とラベル、テーブル・Trail・Stream・Queue の列および `CHECK` 制約とリンクの数、テーブルの索引・一意制約の数、Trail の索引と `DEDUP KEY` 構成列の数、1 つのテーブルを指すリンクの数、テナント型の数、ロールの入れ子）は、`INVALID_VALUE` を返す。
+* 入力の構造や形式の上限を超えた場合（SQL の文とその入れ子、主キー・索引キー、ヘッダ、理由、JSON の入れ子、型の入れ子と `Struct` のフィールドの数、名前の長さと文字、`idempotency_fingerprint` の長さ、`ORDER BY SWITCH` の分岐数とラベル、テーブル・Stream・Queue の列および `CHECK` 制約とリンクの数、テーブルの索引・一意制約の数、テーブルの削除フックの数、1 つのテーブルを指すリンクの数、テナント型の数、ロールの入れ子）は、`INVALID_VALUE` を返す。
 
 ## 設定値の範囲
 
-Trail、Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間を指定する句が取れる値の範囲は、次のとおりとする。範囲の外の値は、エラー（`INVALID_VALUE`）とする。
+Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間を指定する句が取れる値の範囲は、次のとおりとする。範囲の外の値は、エラー（`INVALID_VALUE`）とする。
 
 | 対象 | 範囲 | 導き方 |
 | --- | --- | --- |
@@ -184,7 +179,7 @@ Trail、Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間
 | `completed_max_age` | 0 秒以上（`'0 seconds'` で完了記録を無効化。`NULL` 不可） | 完了記録が無制限に溜まるのを防ぐため `NULL`（無期限）は許さず、不要な Consumer・Queue で記録を止められるよう `0` を許す |
 | `completed_max_size` | 1 MiB 以上（`NULL` 不可） | シャードごとの完了記録のディスク使用量を必ず有限に抑える |
 | `max_inflight_per_tenant` | 1 以上、1,000 以下 | 1 シャードあたりの配信中（`'INFLIGHT'`）イベント上限（`10,000`）に対して単一テナントが占有しうる上限を 10 分の 1 に抑え、共有シャードでの同居テナントや専用シャードでの高並列ワーカーの双方を収められる範囲とする |
-| `max_inflight` | 1 以上、10,000 以下 | グローバル Stream の Consumer およびグローバル Queue は Global Shard の 1 シャードで動くため、1 シャードあたりの処理中イベント上限（`10,000`）と同じ上限にする |
+| `max_inflight` | 1 以上、10,000 以下 | グローバル Stream の Consumer、グローバル Queue、および Schedule は Global Shard の 1 シャードで動くため、1 シャードあたりの処理中イベント上限（`10,000`）と同じ上限にする |
 | `ack_wait` | 1 秒以上、1 時間以下 | 下限は、期限の延長（`EXTEND`）が、通信の往復に対して間に合うこと。上限は、ワーカーが止まったときに、再配信まで待つ最長の時間である。長い処理は、`EXTEND` で期限を延ばす |
 | `max_deliver` | 1 以上、1000 以下 | 既定の待ち時間の上限（5 分）で 1000 回配信すると、約 3.5 日になる。週末をまたぐ障害の間も、DLQ に移さずに回復を待てる |
 | `max_defer` | 1 以上、1000 以下 | 0 を許すと初回の `DEFER` が暗黙の `TERM` になるため下限は 1 とする。上限は `max_deliver` と同じ数にし、不具合による無限先送りで処理中枠と順序キーが永久に塞がるのを防ぐ。上限への近さは [`unsettled_events(<consumer|queue>)`](consumers.ja.md#未決着イベントを読む) の `_defer_count`、[`system.consumer_stats`](system-views.ja.md#systemconsumer_stats)・[`system.queue_stats`](system-views.ja.md#systemqueue_stats) の `deferred_count`、および `DeliveredMessage` の `defer_count` で分かる |
@@ -194,10 +189,10 @@ Trail、Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間
 | `VISIBLE AT`、`VISIBLE AFTER` | 制限なし | 過去の時刻と 0 以下の期間は、コミットと同時に見える。未来の時刻は、`TIMESTAMP` で表せればよい（範囲を超える `VISIBLE AFTER` は `VALUE_OUT_OF_RANGE`） |
 | `cron` | 5 つの欄の cron 式 | 書ける式は、[cron 式](schedules.ja.md#cron-式)にある。最も短い間隔は、1 分である |
 | `time_zone` | IANA Time Zone Database の名前 | バイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）に含まれる名前を受け付ける |
-| Trail の `max_age` | `'1 day'`（`86,400` 秒）の正の整数倍、または `NULL` | UTC 暦日単位の時間パーティションでファイル一括削除するため、パーティション粒度と一致する `'1 day'` 単位の正の整数倍（`'1 day'`、`'180 days'` など）のみとし、上限は設けない |
 
 * `retry_delay_min` と `retry_delay_max` の大小は、`CREATE` または `ALTER` を適用した後の値で確かめる。
-* 設定項目の意味は、[`CREATE TRAIL`](trails.ja.md#create-trail)、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)にある。
+* Schedule の `max_size`、`max_inflight`、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`completed_max_age`、`completed_max_size`、`dead_letter_max_age`、`dead_letter_max_size` は、Queue の同じ名前の項目と同じ範囲を取る。ただし、Schedule の `max_size` には `NULL` を書けない（[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)）。
+* 設定項目の意味は、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)にある。
 
 ## 型の上限
 
@@ -214,7 +209,7 @@ Trail、Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間
 
 | 対象 | 使える文字 | 長さ |
 | --- | --- | --- |
-| オブジェクトの名前（名前空間、名目型、テーブル、Trail、Stream、Queue、Consumer、Schedule、列、リンク、索引、制約、ロール、トークン、トークン発行元） | 小文字の英字、数字、`_`。先頭は英字か `_` | 63バイト以内 |
+| オブジェクトの名前（名前空間、名目型、テーブル、Stream、Queue、Consumer、Schedule、列、リンク、索引、制約、削除フック、ロール、トークン、トークン発行元） | 小文字の英字、数字、`_`。先頭は英字か `_` | 63バイト以内 |
 | `tag` | 小文字の英字、数字、`_`、`-` を `.` で区切る。空の階層は不可 | 255バイト以内、16階層まで |
 | ヘッダのキー | 小文字の英字、数字、`-`、`_` | 64バイト以内 |
 | テナント ID | 英数字と `.`、`_`、`:`、`-`。空文字は不可 | 1〜128バイト |
@@ -226,8 +221,8 @@ Trail、Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間
 * `Struct` のフィールドの名前、名前付きパラメータ `$<名前>` の `<名前>`（[実行規則](sql.ja.md#実行規則)）、および [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) の分岐ラベルも、オブジェクトの名前と同じ規則に従う（違反は `INVALID_VALUE`）。
 * オブジェクトの名前に大文字は使えない。大文字を含む名前はエラー（`INVALID_VALUE`）とする。SQL の識別子と、gRPC のフィールドやシステムビューで文字列として扱う名前を一致させるためである。
 * 名前の規則を確かめるのは、文がオブジェクトに付ける名前だけである。規則を満たさない名前でオブジェクトを指した場合は、エラー（`OBJECT_NOT_FOUND`）とする。規則を満たさない名前を持つオブジェクトはないためである。
-* `_` で始まる制約の名前は、DB が付ける名前のために予約する。ユーザーが `CONSTRAINT` で `_` で始まる名前を付けた場合は、エラー（`INVALID_VALUE`）とする。
-* `_` で始まる列の名前は、DB が内部やイベントのシステム列で使う名前のために予約する。ユーザーが `CREATE TABLE`、`ALTER TABLE ... ADD COLUMN`、`ALTER TABLE ... RENAME COLUMN`、`CREATE TRAIL`、`ALTER TRAIL ... ADD COLUMN`、`ALTER TRAIL ... RENAME COLUMN`、`CREATE STREAM`、`ALTER STREAM ... ADD COLUMN`、`ALTER STREAM ... RENAME COLUMN`、`CREATE QUEUE`、`ALTER QUEUE ... ADD COLUMN`、`ALTER QUEUE ... RENAME COLUMN` で `_` で始まる列の名前を付けた場合は、エラー（`INVALID_VALUE`）とする。
+* `_` で始まる制約と削除フックの名前は、DB が付ける名前のために予約する。ユーザーが `CONSTRAINT` または `ON DELETE` で `_` で始まる名前を付けた場合は、エラー（`INVALID_VALUE`）とする。
+* `_` で始まる列の名前は、DB が内部やイベントのシステム列で使う名前のために予約する。ユーザーが `CREATE TABLE`、`ALTER TABLE ... ADD COLUMN`、`ALTER TABLE ... RENAME COLUMN`、`CREATE STREAM`、`ALTER STREAM ... ADD COLUMN`、`ALTER STREAM ... RENAME COLUMN`、`CREATE QUEUE`、`ALTER QUEUE ... ADD COLUMN`、`ALTER QUEUE ... RENAME COLUMN` で `_` で始まる列の名前を付けた場合は、エラー（`INVALID_VALUE`）とする。
 * 名前空間の名前として、`public`（既定の名前空間）と `system`（システムビュー用の読み取り専用名前空間）は予約されている（[オブジェクトと名前空間](objects.ja.md#インスタンスと名前空間)）。
 * 予約語（[予約語](sql.ja.md#予約語)）を名前に使う場合は、`"order"` のように引用符で囲む。引用符で囲んだ場合も、使える文字は上の規則に従い、大文字は使えない。
 * `STRING` を基底とする[テナント型](types.ja.md#テナント型)（`CREATE TENANT TYPE ... AS STRING`）の値、およびそのテナント型を指定したリクエストの `tenant.id` に、テナント ID の規則を満たさない値を指定した場合はエラー（`INVALID_VALUE`）とする（[テナント ID](tenants.ja.md#テナント-id)）。

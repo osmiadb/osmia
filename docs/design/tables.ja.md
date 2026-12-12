@@ -1,12 +1,12 @@
 # テーブル
 
-Table・Trail・Stream・Queue の関係および名前空間の規則は、[オブジェクトと名前空間](objects.ja.md)にある。列に使える型は[型](types.ja.md)に、オンラインでの変更と削除は[スキーマの変更](schema-changes.ja.md)にある。
+Table・Stream・Queue・Schedule の関係および名前空間の規則は、[オブジェクトと名前空間](objects.ja.md)にある。列に使える型は[型](types.ja.md)に、オンラインでの変更と削除は[スキーマの変更](schema-changes.ja.md)にある。
 
 ## `CREATE TABLE`
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] <テーブル> (
-  { <列の定義> | <制約の定義> | <リンクの定義> | <索引の定義> | TTL (<timestamp式>) }, ...
+  { <列の定義> | <制約の定義> | <リンクの定義> | <索引の定義> | TTL (<timestamp式>) | <削除フック> }, ...
 ) [ TENANT KEY (<列>) | SHARED ];
 ```
 
@@ -17,6 +17,7 @@ CREATE TABLE [IF NOT EXISTS] <テーブル> (
 | `<リンクの定義>` | `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` |
 | `<索引の定義>` | `INDEX (<列>)` |
 | `TTL (<timestamp式>)` | 行の有効期限（1 つのテーブルにつき最大 1 つ。[行の TTL と列の TTL](#行の-ttl-と列の-ttl)） |
+| `<削除フック>` | `ON DELETE [<名前>] EMIT INTO <queue_or_stream> [ (<宛先列>, ...) VALUES (<式>, ...) ] [ ORDERING KEY (<式>) ] [ HEADERS (<式>) ] [ WHERE (<条件>) ]`（[行の削除で発行するイベント](#行の削除で発行するイベントon-delete-emit-into)） |
 | `[ TENANT KEY (<列>) \| SHARED ]` | クラスタ上の配置と可視性スコープ（`TENANT KEY` は Tenant Shard 分割、`SHARED` は全テナント参照可能な共有マスタ、省略時は非公開の Global Shard） |
 
 ```sql
@@ -35,7 +36,7 @@ CREATE TABLE invoices (
 ) TENANT KEY (tenant_id);
 ```
 
-* DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造と行単位の規則：列・主キー・制約・リンク・索引・行の `TTL`）、`)` 直後のスコープ句（配置・可視性スコープ `TENANT KEY` / `SHARED`）、および末尾の運用設定 `WITH (<項目> = <値>, ...)`（コンテナ全体の保持・容量ポリシー。テーブルは持たず、Trail・Stream・Queue が持つ）の 4 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、およびテーブルでの閉じ括弧後の `TTL` や `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、行の `TTL (<timestamp式>)`、列の `TTL (<timestamp式>) SET <式>`）は、すべて `(...)` の中で外側のかっこを必須とする形に統一する。
+* DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造と行単位の規則：列・主キー・制約・リンク・索引・行の `TTL`・削除フック）、`)` 直後のスコープ句（配置・可視性スコープ `TENANT KEY` / `SHARED`）、および末尾の運用設定 `WITH (<項目> = <値>, ...)`（コンテナ全体の保持・容量ポリシー。テーブルは持たず、Stream・Queue・Schedule が持つ）の 4 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、およびテーブルでの閉じ括弧後の `TTL` や `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、行の `TTL (<timestamp式>)`、列の `TTL (<timestamp式>) SET <式>`）は、すべて `(...)` の中で外側のかっこを必須とする形に統一する。
 * 列は名前と型を持つ。列は既定で `NULL` を許さず、列の型（および列内の `Struct` のフィールドの型）に `Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
 * 後置句 `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
@@ -147,17 +148,17 @@ CREATE TABLE employees (
 ```
 
 * 要素 `LINK <リンク名> (<列>, ...) TO <テーブル> [ENFORCED]` は、平坦な 1 つ以上の通常列の上に、対象テーブルの主キーへの参照関係（リンク）を宣言する。指される行を親、指す行（またはイベント）を子と呼ぶ。独立した参照用の列型やタプル列は作らず、ID 型の区別は [`CREATE TYPE`](types.ja.md#名目型) で、読み取りパス導出（既定の `LINK`）と参照整合性の強制（`LINK ... ENFORCED`）は `LINK` の加算的な修飾で直交して表す。
-  * **既定のリンク（`ENFORCED` なし、テーブル・Trail・Stream・Queue 共通）：** 対象テーブル（同じスコープのテーブル、または `SHARED` 共有マスタテーブル。ただし `SHARED` テーブルから非 `SHARED` の `GLOBAL` テーブルへのリンクは不可）への単方向の読み取りパスを宣言する。書き込み時・削除時の存在検査を行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * **既定のリンク（`ENFORCED` なし、テーブル・Stream・Queue 共通）：** 対象テーブル（同じスコープのテーブル、または `SHARED` 共有マスタテーブル。ただし `SHARED` テーブルから非 `SHARED` の `GLOBAL` テーブルへのリンクは不可）への単方向の読み取りパスを宣言する。書き込み時・削除時の存在検査を行わず、読み取り時に `<別名>.<リンク名>` をたどったときだけ対象テーブルの主キーを引く（対象行が存在しない場合は未設定と同じく `NULL` に評価する。[リンクをたどる](expressions.ja.md#リンクをたどる)）。
   * **強制リンク（`LINK ... ENFORCED`、テーブルのみ）：** 同一合意シャード内のテーブルどうし（同一テナント型の `TENANT` テーブルどうし、`SHARED` テーブルどうし、`GLOBAL` テーブルどうし、および単一 Global Shard で共に合意される `GLOBAL` テーブルから `SHARED` テーブルへの参照）について、読み取りパスに加えて参照整合性を強制する。DB は書き込み時に指す行があること、および親の削除・主キー変更時に指している子が残っていないことを確かめる（[リンクの検査](#リンクの検査)）。リンク全体が主キーの前方一致でない強制リンクでは、構成列の明示的な `INDEX (<列>)` を必須とする（[リンクと索引](#リンクと索引)）。
 * 文は `<別名>.<リンク名>` を起点に `.` や複数項目射影 `.(...)` で親をたどり（[リンクをたどる](expressions.ja.md#リンクをたどる)）、子の一覧は `ARRAY(<query>)`、0..1 件の関連行はスカラーサブクエリ `(<query>)` で読む（[入れ子の結果](expressions.ja.md#入れ子の結果)）。`SELECT *` および `<table>.*` の出力には列だけが含まれ、`<リンク名>` は含まれない。
-* `<リンク名>` は、同じテーブル・Trail・Stream・Queue の列名（Stream と Queue では `_` 始まりのシステム列を含む）および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
+* `<リンク名>` は、同じテーブル・Stream・Queue の列名（Stream と Queue では `_` 始まりのシステム列を含む）および他のリンク名と重なってはならない（[名前の一意性](objects.ja.md#名前の一意性)）。
 * 複数のリンクが同じ列を共有できる。上の `tasks` では `project` と `milestone` が `project_id` を共有しており、タスクの `project_id` とマイルストーンの `project_id` が食い違う状態を構造で防げる（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。また、子・孫の多階層集約では `PRIMARY KEY (invoice_id, line_no, tax_code)` のように平坦な複合主キーの上に `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED` を宣言することで、同じ親の下の兄弟行が物理的に連続して並び、`WHERE invoice_id = $invoice_id` のような祖先プレフィックス検索・削除も主キー前方一致だけで実行できる。
 * テナントとシャードの規則は、[リンクとテナント](tenants.ja.md#リンクとテナント)にある。
-* `CREATE TABLE`、`CREATE TRAIL`、`CREATE STREAM`、`CREATE QUEUE`、`ALTER TABLE`、`ALTER TRAIL`、`ALTER STREAM`、`ALTER QUEUE` は、構成列と対象を確かめる。
-  * 対象 `<テーブル>` は、すでにある**テーブル**か、その文が作るテーブル自身でなければならない。対象がない場合はエラー（`OBJECT_NOT_FOUND`）、テーブル以外のオブジェクト（Trail・Stream・Queue など）を指した場合はエラー（`INVALID_REQUEST`）とする。
+* `CREATE TABLE`、`CREATE STREAM`、`CREATE QUEUE`、`ALTER TABLE`、`ALTER STREAM`、`ALTER QUEUE` は、構成列と対象を確かめる。
+  * 対象 `<テーブル>` は、すでにある**テーブル**か、その文が作るテーブル自身でなければならない。対象がない場合はエラー（`OBJECT_NOT_FOUND`）、テーブル以外のオブジェクト（Stream・Queue など）を指した場合はエラー（`INVALID_REQUEST`）とする。
   * 構成列 `(<列>, ...)` は、同じオブジェクトの互いに異なる通常列（1 列以上）であり、生成列（`AS (...) STORED`）や Stream・Queue のシステム列は指定できない（`INVALID_REQUEST`）。
   * 構成列の数と並びは、対象テーブルの `PRIMARY KEY` の列の数と並びに 1 対 1 で対応し、各構成列の `Nullable` を除いた型が対応する主キー列の型と一致しなければならない（型が違う場合は `TYPE_MISMATCH`、列数が違う場合は `INVALID_REQUEST`）。
-* `CHECK` 制約、生成列、`DEFAULT`、および行・列の `TTL` の式は、他の行を読まないためリンクをたどれない。
+* `CHECK` 制約、生成列、`DEFAULT`、および列の `TTL` の置換値は、他の行を読まないためリンクをたどれない。行と列の `TTL` の期限の式だけは、リンクをたどれる（[宣言の規則](#宣言の規則)）。
 * **すべての構成列が `Nullable` でない強制リンク（`LINK ... ENFORCED`）**だけでテーブルの間（自己参照を含む）に循環ができる定義は、エラー（`INVALID_REQUEST`）とする。最初の行をどの順でも挿入できないためである。構成列のうち 1 つ以上が `Nullable` であるリンク、または既定の非強制 `LINK`（`ENFORCED` なし）は循環を切る。上の `employees` の `LINK manager` がその例である。
 * 1 つのオブジェクトに宣言できるリンクの数と、1 つのテーブルを指すリンクの数には上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 
@@ -171,7 +172,8 @@ CREATE TABLE employees (
 * 行の `DELETE` と、行の主キーを変える `UPDATE` は、その行を指しているリンク（構成列がすべて非 `NULL` でその主キーと一致する行）がどのテーブルにも残っていないことを確かめる。残っている場合はエラー（`DEPENDENTS_EXIST`）とする。`objectType` は `"LINK"` であり、`objectName` は残っているリンクを `<名前空間>.<テーブル>.<リンク名>` で示す。
   * プログラムは、オブジェクトの削除と同じに扱う。指している子の行を先に消す（平坦な複合主キーを持つ多階層集約は、`WHERE root_id = $root_id` の主キー前方一致 `DELETE` で子の階層から順に消せる）。
 * 検査は `RESTRICT` の 1 種類だけとする。`CASCADE`、`SET NULL`、およびコミットまで遅らせる検査は持たない。
-  * 理由：`CASCADE` は文が名指ししない別テーブルの行を暗黙に書き換え、書き込み量と OCC の読取範囲がスキーマ変更だけで予測不能に膨らむ（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。どのテーブルをどの順で消すかはアプリケーションのトランザクションに明示する。テーブル間の依存関係はスキーマ宣言の `LINK` にすべて表れるため、アプリケーションや外部の静的検査ツールで削除順を検証できる。
+  * 理由：`CASCADE` は文が名指ししない別テーブルの行を暗黙に書き換え、書き込み量と OCC の読取範囲がスキーマ変更だけで予測不能に膨らむ（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。子や孫が大きく育つと、親の 1 行の削除が 1 つの文の書き込みの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超え、親を永久に消せなくなる。また、子のテーブルの `DELETE` 権限を持たないユーザーが、親の削除で子を消せてしまう。どのテーブルをどの順で消すかはアプリケーションのトランザクションに明示する。テーブル間の依存関係はスキーマ宣言の `LINK` にすべて表れるため、アプリケーションや外部の静的検査ツールで削除順を検証できる。
+  * 親と一緒に消したい子のテーブルは、既定の非強制 `LINK` で親を指し、親に[削除フック](#行の削除で発行するイベントon-delete-emit-into)を宣言して、そのワーカーで子を消す。子の行が少ないと分かっている場合は、1 つのトランザクションに子と親の `DELETE` を並べる。
 * 検査は、[制約](#制約)と同じく、文ごとに、文が終わった時点の状態で行う。DML のジョブの塊ごとの検査と、1 つの文が複数の規則に違反する場合の規則も、制約と同じである。
   * 例：1 つの `DELETE` で、上司と、その上司を指す部下を、まとめて消せる。
   * 例：トランザクションは、親を、子より前の文で挿入し、子を、親より前の文で削除する。
@@ -182,15 +184,15 @@ CREATE TABLE employees (
 
 * リンクの宣言（既定の `LINK` および `LINK ... ENFORCED`）は、暗黙の自動索引を一切作らない。物理的な単一列ビットマップ索引は、すべて明示的な `INDEX (<列>)` によってのみ作成・削除される（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * **既定の非強制 `LINK` と索引：** 構成列への `INDEX (<列>)` は任意とする。選択リストで `<別名>.<リンク名>.<列>` や `.(...)` を引く読み取りは対象テーブルの `PRIMARY KEY` を使うため、子側の索引を必要としない。構成列やリンク先の条件（`WHERE t.<リンク>.<列> = ...`）で子オブジェクトを絞り込むクエリを高速化したい列にだけ `INDEX (<列>)` を宣言する（[索引の選び方](sql.ja.md#索引の選び方)）。
-* **強制リンク（`LINK ... ENFORCED`）の索引条件：** 親の削除・主キー更新時の `DEPENDENTS_EXIST` 検査を全件走査なしで行うため、`CREATE TABLE` および `ALTER TABLE ... ADD LINK ... ENFORCED` は構成列が次のいずれかを満たすことを必須とし、満たさない場合はエラー（`INVALID_REQUEST`）とする。
+* **強制リンク（`LINK ... ENFORCED`）の索引条件：** 親の削除・主キー更新時の `DEPENDENTS_EXIST` 検査を全件走査なしで行うため、`CREATE TABLE` および `ALTER TABLE ... ADD LINK ... ENFORCED` は構成列が次のいずれかを満たすことを必須とし、満たさない場合はエラー（`INVALID_REQUEST`）とする。この判定では、子のテーブルの `TENANT KEY` の列を構成列からも自分の主キーからも除いて比べる。`TENANT KEY` の列は 1 つのテナントの中で常に同じ値であり、索引で行を絞れないためである。たとえば構成列が `TENANT KEY` の列だけの `LINK workspace (workspace_id) TO workspaces ENFORCED` は、`INDEX (workspace_id)` なしで宣言できる。
   1. **リンク全体の主キー前方一致：** リンクの構成列リスト `(c_1, ..., c_k)` が、そのテーブル自身の `PRIMARY KEY` の先頭 `k` 列と順序まで一致している場合。主キーそのものを索引として使うため、追加の `INDEX (<列>)` は要らない（例：上の `milestones` の `LINK project (project_id) TO projects ENFORCED` や、孫テーブル `PRIMARY KEY (invoice_id, line_no, tax_code)` の `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED`）。
   2. **各構成列の単一列ビットマップ索引：** リンクの構成列リストが自テーブルの `PRIMARY KEY` の前方一致でない場合、そのリンクの**すべての構成列**（単一列の `PRIMARY KEY` 列を除く。その列は `PRIMARY_KEY` をそのまま使う）それぞれに、明示的な単一列ビットマップ索引 `INDEX (<列>)`（[索引](#索引)）が宣言されていること（`CREATE TABLE` 内での `LINK ... ENFORCED` と `INDEX (<列>)` の記述順は問わない）。
      * 注意：たとえば `PRIMARY KEY (project_id, id)` のテーブルに `LINK milestone (project_id, milestone_no) TO milestones ENFORCED` を宣言する場合、リンク全体は主キーの前方一致ではないため、先頭列と重なる `project_id` にも `milestone_no` にも `INDEX` が要る。これにより、`milestones` の 1 行削除時の検査を 2 本のビットマップの交差だけで行える。
-* 非主キー前方一致の `LINK ... ENFORCED` が必要としている列（単一列の `PRIMARY KEY` 列を除く）に対する `ALTER TABLE ... DROP INDEX (<列>)` は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は `<名前空間>.<テーブル>.<リンク名>`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。先に該当する強制リンクを `DROP LINK` すれば（同じ `ExecuteCatalogTx` 内で `DROP LINK` の後に `DROP INDEX` を並べる場合を含む）削除でき、`DROP LINK` 自体は構成列の `INDEX (<列>)` を自動では消さない。
+* 非主キー前方一致の `LINK ... ENFORCED` が必要としている列（単一列の `PRIMARY KEY` 列と `TENANT KEY` の列を除く）に対する `ALTER TABLE ... DROP INDEX (<列>)` は、エラー（`DEPENDENTS_EXIST`、`objectType` は `"LINK"`、`objectName` は `<名前空間>.<テーブル>.<リンク名>`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。先に該当する強制リンクを `DROP LINK` すれば（同じ `ExecuteCatalogTx` 内で `DROP LINK` の後に `DROP INDEX` を並べる場合を含む）削除でき、`DROP LINK` 自体は構成列の `INDEX (<列>)` を自動では消さない。
 
 ## 索引
 
-索引は、`CREATE TABLE`（および [`CREATE TRAIL`](trails.ja.md#宣言と制約の規則)）の要素 `INDEX (<列>)` で宣言する。既存のテーブルへの追加・削除・作り直しは、`ALTER TABLE` の `ADD INDEX (<列>)`、`DROP INDEX (<列>)`、`REBUILD INDEX (<列>)` で行う（[変更できるもの](schema-changes.ja.md#変更できるもの)）。独立した `CREATE INDEX`、`ALTER INDEX`、`DROP INDEX` 文は持たない（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
+索引は、`CREATE TABLE` の要素 `INDEX (<列>)` で宣言する。既存のテーブルへの追加・削除・作り直しは、`ALTER TABLE` の `ADD INDEX (<列>)`、`DROP INDEX (<列>)`、`REBUILD INDEX (<列>)` で行う（[変更できるもの](schema-changes.ja.md#変更できるもの)）。独立した `CREATE INDEX`、`ALTER INDEX`、`DROP INDEX` 文は持たない（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
 
 ```sql
 CREATE TABLE invoices (
@@ -217,8 +219,7 @@ CREATE TABLE invoices (
 * 使う索引は、文の字面とスキーマだけで決まる。統計情報にはよらない。索引を指定するヒント構文は持たない（[SQL のスコープ](sql.ja.md#sql-のスコープ)）。
 * `Array(T)` の列に張った索引は、要素の値ごとにその要素を含む `row_id` のビットマップを持つ（multi-valued index）。`has`、`has_any`、`has_all` の絞り込みに使われ、他の列の条件ともビットマップ集合演算でそのまま結合する。
 * 式に対する索引（式索引）と、`WHERE` 句で対象行を絞る部分索引は持たない。計算結果や特定の条件を満たす行だけに索引や一意性を適用したい場合は、[生成列](#生成列)を使う（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）。
-* テーブルのビットマップ索引は、1 テナント・1 テーブルあたりおおむね **100 万行程度**までの業務テーブルを主な想定規模とする。1 テナントで数千万〜1 億行を超える履歴・時系列データには、[Trail](trails.ja.md) を使う。速度自体は約束せず、1 ページの走査量上限（`64 MiB`）と `system.statement_stats.max_scan_bytes` で観測・制御する。
-* Trail に張る索引の規則（パート内転置ビットマップ索引）は、[Trail](trails.ja.md#宣言と制約の規則)にある。
+* 数千万行に育つ履歴・監査ログ・利用明細も、同じテーブルに入れる。大きく育ったテーブルでは、DB が内部で列指向の投影を保ち、広い時間範囲の集計を速くする（[列指向ストレージ](columnar-storage.ja.md)）。投影は読み取りの結果を変えず、ビットマップ索引と組み合わせて使われる。速度自体は約束せず、1 ページの走査量上限（`64 MiB`）と `system.statement_stats.max_scan_bytes` で観測・制御する。
 
 ## 生成列
 
@@ -283,7 +284,7 @@ SET AUTO_INCREMENT ON invoices (id) = 1050;
 
 ## 行の TTL と列の TTL
 
-テーブルでは、期限を過ぎた行を自動で削除する**行の TTL**と、行を残したまま特定の列の値だけを明示的な置換値で上書きする**列の TTL**を宣言できる。セッションや一時トークンの期限切れ削除、および注文や監査の行を残したまま住所・IP アドレスなどの列値を一定期間後に読み取りから消去・マスクする用途に使う（ディスクおよびバックアップからの上限時間以内の物理バイト消去が必要なデータには、[`PURGE TENANT` / `TRUNCATE TABLE`](tenants.ja.md#truncate-と-purge)、または `SUBJECT KEY`（`PURGE SUBJECT`）と日単位 `max_age` を持つ [Trail](trails.ja.md) を使う）。
+テーブルでは、期限を過ぎた行を自動で削除する**行の TTL**と、行を残したまま特定の列の値だけを明示的な置換値で上書きする**列の TTL**を宣言できる。セッションや一時トークンの期限切れ削除、ゴミ箱に入れてから一定期間後の完全削除、料金プランごとの履歴の保持期間、および注文や利用明細の行を残したまま生の本文・IP アドレスなどの列値を一定期間後に消去・マスクする用途に使う。行の TTL で消える行の後始末（S3 の実体や従属テーブルの削除）は、[削除フック](#行の削除で発行するイベントon-delete-emit-into)で行う。
 
 ```sql
 CREATE TABLE sessions (
@@ -303,15 +304,65 @@ memo    Nullable(STRING) TTL (created_at + INTERVAL '30 days') SET NULL
 tags    Array(STRING)    TTL (created_at + INTERVAL '30 days') SET ARRAY[]
 ```
 
+```sql
+-- 全テナント共通の料金プラン（この 1 行を更新すれば全テナントの保持期間が変わる）
+CREATE TABLE plans (
+  plan_code   STRING,
+  history_for Nullable(INTERVAL),
+  PRIMARY KEY (plan_code)
+) SHARED;
+
+CREATE TABLE workspaces (
+  workspace_id       workspace_id,
+  plan_code          STRING,
+  history_overridden BOOL DEFAULT FALSE,
+  custom_history_for Nullable(INTERVAL),
+  PRIMARY KEY (workspace_id),
+  LINK plan (plan_code) TO plans
+) TENANT KEY (workspace_id);
+
+-- プランまたはテナントの個別設定で保持期間が決まる利用明細
+CREATE TABLE usage_details (
+  workspace_id workspace_id,
+  charge_id    UUID,
+  occurred_at  TIMESTAMP,
+  received_at  TIMESTAMP DEFAULT NOW(),
+  endpoint     STRING,
+  latency_ms   INT64,
+  raw_body     Nullable(BYTES)  TTL (received_at + INTERVAL '1 day')  SET NULL,
+  client_ip    Nullable(STRING) TTL (received_at + INTERVAL '7 days') SET NULL,
+  PRIMARY KEY (charge_id),
+  LINK workspace (workspace_id) TO workspaces,
+  INDEX (occurred_at),
+  INDEX (received_at),
+  TTL (
+    received_at + CASE
+      WHEN workspace.history_overridden THEN workspace.custom_history_for
+      ELSE workspace.plan.history_for
+    END
+  )
+) TENANT KEY (workspace_id);
+```
+
 ### 宣言の規則
 
 * **期限の式（`TTL (<timestamp式>)`）：**
-  * 行の TTL と列の TTL のどちらにも、外側のかっこ `(...)` を必須とし、同じ行の通常列と決定論的な式だけを書ける。生成列、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリ、リンクをたどるパスは書けない（`INVALID_REQUEST`）。
+  * 行の TTL と列の TTL のどちらにも、外側のかっこ `(...)` を必須とし、同じ行の通常列、**定義済みの [`LINK`](#リンク) を 1 段以上たどった先の通常列**、および決定論的な式を書ける。たどれるリンクは、既定の非強制 `LINK`、`LINK ... ENFORCED`、および `SHARED` テーブルへのリンクのすべてである（上の `usage_details` の `workspace.plan.history_for`）。生成列、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリは書けない（`INVALID_REQUEST`）。
+    * 理由：保持期間は、料金プランや契約のように行の外で決まることが多い。期限の式がリンク先を読めれば、プランや契約の 1 行を `UPDATE` するだけで、過去の全行の寿命を伸ばしたり縮めたりできる。行ごとに期限の列を持たせて一斉に書き換える必要がない。
+    * リンクを読めるのは期限の式だけである。`CHECK` 制約、生成列、`DEFAULT`、および列の TTL の置換値（`SET <式>`）は、他の行を読まないためリンクをたどれない。
   * 式の型は `TIMESTAMP`、`TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)、またはそれらの `Nullable` でなければならない（それ以外の型は `TYPE_MISMATCH`）。
-  * 評価結果が `NULL` の行または列は、期限切れにならない。たとえば `shipped_at` が `NULL` の間は `shipped_at + INTERVAL '90 days'` が `NULL` になり、上書きされない。
+  * 評価結果が `NULL` の行または列は、期限切れにならない。たとえば `shipped_at` が `NULL` の間は `shipped_at + INTERVAL '90 days'` が `NULL` になり、上書きされない。リンク先の行がない場合も、通常の[リンクの評価](expressions.ja.md#リンクをたどる)と同じくパスの値が `NULL` になるため、期限切れにならない（削除もマスクもしない側に倒れる）。
+    * 無期限は `NULL` で表す。`COALESCE(workspace.plan.history_for, INTERVAL '7 days')` のように、`NULL` を短い期間に置き換える式は書かない。リンク先の行を誤って消したときに、全行が短い期限で消えるためである。
+  * 評価がエラーになる行（演算のオーバーフローによる `VALUE_OUT_OF_RANGE` など）は、無期限とはみなさない。その行だけを処理せずに残し、[処理できない行](#実行と可視性の規則)として運用者に伝える。
   * 1 つのテーブルに宣言できる行の `TTL (<timestamp式>)` は最大 1 つとし（2 つ以上書いた場合は `INVALID_REQUEST`）、行の TTL と複数の列の TTL を同時に宣言できる。
+  * 期限の式がたどるすべてのテーブルについて、TTL を宣言・変更するユーザーはそのテーブルの `SELECT` 権限を要する（[権限](security.ja.md#権限)）。宣言の後に行を書き込むユーザーには、たどり先の権限を求めない。
+  * 期限の式が参照するリンク、リンク先のテーブル、およびリンク先の列の削除と非互換な変更は、`ENFORCED` の有無にかかわらずエラー（`DEPENDENTS_EXIST`）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
+* **行の TTL と強制リンクの対象は両立しない：**
+  * 他のテーブルまたは自分自身の `LINK ... ENFORCED` の対象（親）になっているテーブルには、行の TTL を宣言できない（`DEPENDENTS_EXIST`。`objectType` は `"LINK"`、`objectName` は親を指している強制リンク）。逆に、行の TTL を持つテーブルを対象とする `LINK ... ENFORCED` は宣言できない（`INVALID_REQUEST`）。
+  * 行を消さない列の TTL は、強制リンクの対象のテーブルにも宣言できる。
+  * 理由：「子が残っている間は親を消させない」強制リンクと、「時刻が来たら親を自動で消す」行の TTL は矛盾する。両方を許すと、子が残る親の行は期限を過ぎても永久に消えず、処理できない行の警告と期限の遅れの指標（`osmia_table_ttl_oldest_overdue_seconds`）が止まらなくなる。この矛盾を宣言の時点で断つ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。親と一緒に消したい子のテーブルには、既定の非強制 `LINK` と、親の[削除フック](#行の削除で発行するイベントon-delete-emit-into)を使う。
 * **列の TTL の置換値（`SET <式>`）：**
-  * 置換値には、その列の型に一致する定数式を書く。列参照、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリは書けない（`INVALID_REQUEST`）。型が合わない場合は `TYPE_MISMATCH` とする。
+  * 置換値には、その列の型に一致する定数式を書く。列参照、リンクをたどるパス、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリは書けない（`INVALID_REQUEST`）。型が合わない場合は `TYPE_MISMATCH` とする。
   * `Nullable` でない列に `SET NULL` は書けない（`TYPE_MISMATCH`）。
   * 暗黙のゼロ値や `DEFAULT` を流用せず、必ず `SET <式>` で明示する。`DATE` や `UUID` などの型で意図しない値に置き換わるのを防ぎ、`INSERT` 時に省略を許さない列にも列の TTL を宣言できるようにするためである（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)、[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 * **列の TTL を宣言できない列：**
@@ -321,21 +372,149 @@ tags    Array(STRING)    TTL (created_at + INTERVAL '30 days') SET ARRAY[]
 
 ### 実行と可視性の規則
 
-* **バックグラウンドでの反映：** 期限を過ぎた行の削除と列の上書きは、担当するデータシャード（`TENANT` テーブルは各 Tenant Shard、`GLOBAL` および `SHARED` テーブルは Global Shard）のリーダーがバックグラウンドで塊に分けてトランザクションとして確定する。期限切れの直後に読み取り側で動的に隠すことはしない。索引・制約・スナップショットとの整合を単純に保つためであり、厳密に期限内の値だけを読むクエリは `WHERE` で絞り込む。
-* **期限の判定：** 期限を過ぎたかどうかは、リーダーの時刻で判定する（テストでは仮想時計が進んだ時刻を使う。[開発とテスト](operations.ja.md#開発とテスト)）。期限より前に削除または上書きすることはない（`JB-5`）。
-* **行の TTL と列の TTL が重なった場合：** 同じ行で行の TTL も期限切れになっている場合は、列の上書きではなく行ごと削除する。
+* **バックグラウンドでの反映：** 期限を過ぎた行の削除と列の上書きは、担当するデータシャード（`TENANT` テーブルは各 Tenant Shard、`GLOBAL` および `SHARED` テーブルは Global Shard）のリーダーがバックグラウンドで塊に分けてトランザクションとして確定する。期限切れの直後に読み取り側で動的に隠すことはしない。索引・制約・スナップショットとの整合を単純に保つためであり、厳密に期限内の値だけを読むクエリは `WHERE` で絞り込む（例：`WHERE expires_at > NOW()`）。
+* **期限の判定：** 期限を過ぎたかどうかは、`期限 <= リーダーの時刻` で判定する（テストでは仮想時計が進んだ時刻を使う。[開発とテスト](operations.ja.md#開発とテスト)）。期限より前に削除または上書きすることはない（`JB-5`）。
+* **リンク先を読む期限の直列化可能性：** 期限の式がリンク先（`SHARED` テーブルを含む）を読む場合も、行の削除と列の上書きは、そのリンク先の値を読んだ通常のトランザクションと同じく直列化可能に確定する（`TX-3`）。プランの `UPDATE` と並行して走った塊は、更新前と更新後のどちらか一方の値だけで判定される。
+* **同じ行の評価と適用の順序：**
+  * 同じ行の行の TTL とすべての列の TTL は、変更前の同じ行の状態で判定する。
+  * 行の TTL が期限切れであれば、列の上書きをせずに行ごと削除する。テーブルに[削除フック](#行の削除で発行するイベントon-delete-emit-into)があれば、同じトランザクションでイベントを発行する。
+  * 行が残る場合は、期限を過ぎたすべての列の TTL を 1 回の更新としてまとめて置き換えてから、生成列を計算し直し、`CHECK` 制約とユニーク制約を検査する。複数の列を同時に検査する `CHECK` 制約が、列を 1 つずつ置き換える途中の状態で違反にならないようにするためである。
 * **索引・生成列・制約の維持：**
   * 行の TTL による削除は、通常の `DELETE` と同じく、その行の索引エントリとユニーク制約エントリを同じトランザクションで削除する。
   * 列の TTL による上書きは、通常の `UPDATE` と同じく、その列を参照する生成列を再計算し、関連する索引とユニーク制約を同じトランザクションで更新する。
   * すでに列の値が置換値と等しく、参照する生成列も一致している行は、再度上書きしない。
   * 他のトランザクションと競合した塊は、サーバーが自動でやり直す。
-* **リンクの順序と処理できない行：**
-  * 行の TTL ワーカーは、テーブル間の [`LINK`](#リンク) の依存グラフ（DAG）に従い、参照元（子）から参照先（親）の順でテーブルを処理する。また、自己参照リンクを持つテーブルでは、同じ塊の中で同時に期限切れになっている行どうしの参照を一括で検査してまとめて削除する。これにより、同時に期限切れになった親子や自己参照木の行で不要なスキップ警告が出ない。
-  * それでも期限切れでない行や別テーブルのリンクがまだ指している行（`DEPENDENTS_EXIST`）、列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する場合（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）、および `SHARED` テーブルの列の TTL で値サイズが増加してインスタンスの `1 GiB` 上限（`shared_data_size`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える行（同じ塊の中の縮小・同サイズ置換行はそのまま適用する）は、制約や上限を破らないためその行だけをスキップする。
-  * スキップした事実は、監視指標（`osmia_table_ttl_skipped_rows_total`、`reason` に `"shared_data_size"` を含む）と `warn` ログ（テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
-* **Fence 中のテナントとディスク空き不足時・領域回収：** [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断されているテナントの行は、スキップ警告や `osmia_table_ttl_skipped_rows_total` に数えずに `UNFENCE TENANT` まで処理を保留する。`DISK_FULL` の間は、単一行 tombstone の追記で予約作業領域を圧迫しないよう行の TTL と列の TTL のどちらも待機する（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。行の TTL と列の TTL は単一行の `DELETE` および `UPDATE` として実行されるため、確定後の読み取りからは即座に消えるが、下位データファイル・値ファイルおよびバックアップから古い版のバイト列が物理的に消えるまでの時間上限は設けない（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)の対象外）。
+* **処理できない行：**
+  * 次の行は、制約や上限を破らないため、その行だけを処理せずに残す。期限の式の評価がエラーになる行（`VALUE_OUT_OF_RANGE` など）。列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する行（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）。`SHARED` テーブルの列の TTL で値が大きくなり、インスタンスの `1 GiB` 上限（`shared_data_size`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える行（同じ塊の中の縮小・同サイズ置換行はそのまま適用する）。削除フックの発行先が満杯の行（`BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`。[容量の上限](#行の削除で発行するイベントon-delete-emit-into)）。
+  * 処理しなかった事実は、監視指標（`osmia_table_ttl_skipped_rows_total`。`reason` は `"value_out_of_range"`、`"check_violation"`、`"unique_violation"`、`"shared_data_size"`、`"buffer_full"`）と `warn` ログ（テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
+* **Fence 中のテナントとディスク空き不足時：** [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断されているテナントの行は、処理できない行に数えずに `UNFENCE TENANT` まで処理を保留する。`DISK_FULL` の間は、単一行 tombstone の追記で予約作業領域を圧迫しないよう行の TTL と列の TTL のどちらも待機する（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
+* **古い版のバイト列の物理消去：** 行の TTL と列の TTL は単一行の `DELETE` および `UPDATE` として確定し、確定後の読み取りからは即座に消える。消した行と上書き前の列の値のバイト列は、通常の `UPDATE` と `DELETE` と同じ上限時間のうちにデータディレクトリから消える（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。列の TTL でマスクした個人情報を、専用の消去の文なしにディスクから消すためである。
 * **スキーマ変更と観測：** 行の TTL と列の TTL は `ALTER TABLE` でオンラインに追加・変更・解除できる（[変更できるもの](schema-changes.ja.md#変更できるもの)）。宣言は [`system.tables`](system-views.ja.md#systemtables) と [`system.columns`](system-views.ja.md#systemcolumns) で、進み具合は [監視指標](operations.ja.md#監視指標) で確認できる。
+
+```sql
+ALTER TABLE <テーブル> SET TTL (<timestamp式>);
+ALTER TABLE <テーブル> DROP TTL;
+ALTER TABLE <テーブル> ALTER COLUMN <列> SET TTL (<timestamp式>) SET <定数式>;
+ALTER TABLE <テーブル> ALTER COLUMN <列> DROP TTL;
+```
+
+## 行の削除で発行するイベント（`ON DELETE EMIT INTO`）
+
+テーブルの要素 `ON DELETE EMIT INTO` は、行単位の削除で消える行ごとに、その行の列の値から Queue または Stream のイベントを同じトランザクションで発行する。手動の `DELETE` と行の TTL による削除のどちらで消えても、S3 などの外部ストレージの実体、外部の検索索引、および従属テーブルの行の後始末を取りこぼさないために使う。
+
+```sql
+<テーブルの要素> ::=
+  ON DELETE [<名前>] EMIT INTO <queue_or_stream>
+    [ ( <宛先列>, ... ) VALUES ( <式>, ... ) ]
+    [ ORDERING KEY (<式>) ]
+    [ HEADERS (<式>) ]
+    [ WHERE (<条件>) ]
+```
+
+```sql
+ALTER TABLE <テーブル> ADD ON DELETE [<名前>] EMIT INTO <queue_or_stream>
+  [ ( <宛先列>, ... ) VALUES ( <式>, ... ) ]
+  [ ORDERING KEY (<式>) ]
+  [ HEADERS (<式>) ]
+  [ WHERE (<条件>) ];
+ALTER TABLE <テーブル> DROP ON DELETE <名前>;
+```
+
+```sql
+CREATE QUEUE delete_blob (
+  workspace_id workspace_id,
+  bucket       STRING,
+  object_key   STRING,
+  version_id   STRING
+) TENANT KEY (workspace_id);
+
+CREATE QUEUE cleanup_thread (
+  workspace_id workspace_id,
+  thread_id    thread_id
+) TENANT KEY (workspace_id);
+
+-- ゴミ箱から 30 日、または最終更新からプランの保持期間で消えるスレッド
+CREATE TABLE threads (
+  workspace_id   workspace_id,
+  thread_id      thread_id,
+  last_active_at TIMESTAMP DEFAULT NOW(),
+  trashed_at     Nullable(TIMESTAMP),
+  ...
+  PRIMARY KEY (thread_id),
+  LINK workspace (workspace_id) TO workspaces,
+  INDEX (last_active_at),
+  TTL (
+    CASE
+      WHEN trashed_at IS NOT NULL THEN trashed_at + INTERVAL '30 days'
+      ELSE last_active_at + workspace.plan.history_for
+    END
+  ),
+  ON DELETE EMIT INTO cleanup_thread (thread_id) VALUES (thread_id)
+) TENANT KEY (workspace_id);
+
+-- 従属テーブルは非強制 LINK で親を指す
+CREATE TABLE messages (
+  workspace_id workspace_id,
+  thread_id    thread_id,
+  message_id   message_id,
+  body         STRING,
+  PRIMARY KEY (thread_id, message_id),
+  LINK thread (thread_id) TO threads
+) TENANT KEY (workspace_id);
+
+-- 添付の行が消えるたびに S3 の版を消す仕事を出す
+CREATE TABLE attachments (
+  workspace_id workspace_id,
+  thread_id    thread_id,
+  message_id   message_id,
+  file_id      file_id,
+  bucket       STRING,
+  object_key   STRING,
+  version_id   STRING,
+  ...
+  PRIMARY KEY (thread_id, message_id, file_id),
+  LINK message (thread_id, message_id) TO messages,
+  ON DELETE EMIT INTO delete_blob (bucket, object_key, version_id)
+    VALUES (bucket, object_key, version_id)
+) TENANT KEY (workspace_id);
+```
+
+* 例では、`threads` の行が `DELETE` または行の TTL で消えると `cleanup_thread` に仕事が積まれる。そのワーカーは、同じテナントのトランザクションで `attachments` と `messages` の該当行を `DELETE` して `ACK` する。`attachments` の各行の削除は、同じトランザクションで `delete_blob` に S3 の版の削除を積む。
+
+### 宣言の規則
+
+* **名前：** `<名前>` は、同じテーブルの削除フックの中で一意とする。省略した場合は、制約と同じく `_` で始まる名前を DB が付ける。名前は `_<宛先名>_emit` とし、宛先がテーブルと別の名前空間にある場合は `_<宛先の名前空間>_<宛先名>_emit` とする。その名前がすでにある場合は、名前の後に、空いている最も小さい 1 以上の数を付ける（[制約](#制約)）。1 つのテーブルに宣言できる削除フックの数には上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+* **宛先：** 宛先は、テーブルと同じパーティションスコープの Queue または Stream に限る。
+  * `TENANT KEY (<列>)` のテーブルからは、同じテナント型の `TENANT KEY` を宣言した Queue または Stream へ発行する。宛先の `TENANT KEY` の列には削除される行のテナント ID が入るため、列の並びに書かなくてよい。
+  * `GLOBAL` と `SHARED` のテーブルからは、グローバル Queue またはグローバル Stream へ発行する。
+  * スコープが合わない宛先、および Queue と Stream 以外のオブジェクトはエラー（`INVALID_REQUEST`）とし、宛先がない場合はエラー（`OBJECT_NOT_FOUND`）とする。
+* **式：** `VALUES`、`ORDERING KEY`、`HEADERS`、`WHERE` の式には、削除される行の通常列と保存済みの生成列（`AS (...) STORED`）、定数、および決定論的な演算子と関数だけを書ける。`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリ、リンクをたどるパスは書けない（`INVALID_REQUEST`）。発行されるイベントが、削除された行の値だけで決まるようにするためである。
+* **条件：** `WHERE (<条件>)` を書いた場合は、削除される行で条件が `TRUE` のときだけ発行する。`FALSE` と `UNKNOWN`（`NULL`）のときは発行しない。
+* **列の並び：** `(<宛先列>, ...) VALUES (<式>, ...)` を省いた場合は、すべての列を省いた [`EMIT INTO`](streams.ja.md#emit) と同じく評価する（宛先が `0` 列か、すべての列が省略可能な場合に限る）。省いた列の `DEFAULT`、生成列の計算、非 `NULL` と `CHECK` 制約の検査も、`EMIT INTO` と同じ規則に従う。
+* **権限：** `CREATE TABLE` と `ALTER TABLE ... ADD ON DELETE` には、テーブルを作成・変更する権限に加えて、宛先の `EMIT` 権限が要る。宣言の後に行を削除するユーザーには、テーブルの `DELETE` 権限だけを求める（[権限](security.ja.md#権限)）。
+* **依存の保護：** 削除フックが参照する列は `RENAME COLUMN` に追従する。参照する列の `DROP COLUMN` と非互換な型の変更はエラー（`DEPENDENTS_EXIST`）とする。宛先の `DROP`、宛先の参照される列の非互換な変更、および宛先への必須列の追加も、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は削除フックを持つテーブル）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)）。
+* 宣言の一覧は [`system.on_delete_emits`](system-views.ja.md#systemon_delete_emits) で見られる。
+
+### 発行する操作と発行しない操作
+
+| 操作 | 削除フック |
+| --- | --- |
+| `DELETE`（`ExecuteTx`、対話型の `Transaction`） | 発行する |
+| DML のジョブ（`START JOB [CROSS TENANT] DELETE`） | 発行する（塊ごとのトランザクションで） |
+| 行の TTL による削除 | 発行する |
+| `INSERT`、`UPDATE`、`INSERT ... ON CONFLICT DO UPDATE`、列の TTL による上書き | 発行しない |
+| `PURGE TENANT [FORCE]`、`TRUNCATE TABLE`、`DROP TABLE` | 発行しない |
+
+* 発行は、行の削除と同じシャードの同じトランザクションで確定する。1 つの文で複数の行が消える場合は、消える行ごとに、宣言した順に発行する。
+* **範囲とコンテナの削除は発行しない：** `PURGE TENANT`、`TRUNCATE TABLE`、`DROP TABLE` は、行を 1 つずつ読まずに範囲を一括で消す操作である。削除フックのあるテーブルに行が残っていても止めず、発行もしない（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)）。
+  * 理由：解約したテナントの消去を、テーブルを列挙せずに 1 文で、行数によらない時間で終わらせるためである。行ごとに発行すれば、大口のテナントほど消去が終わらなくなる。
+  * 外部ストレージと併用する場合は、オブジェクトのキーを `<テナント ID>/<ファイル ID>` のようにテナントの接頭辞付きで設計する。日々の削除と行の TTL は削除フックで版ごとに消し、テナントの解約では、外部ストレージの `<テナント ID>/` 接頭辞の一括削除（またはテナント別の暗号鍵の破棄）と `PURGE TENANT` の 1 文で済ませる。
+* **挿入と更新のフックは持たない：** 単一テナントの復元（[`osmia import --replace`](cli.ja.md#osmia-export-と-osmia-import)）や一括更新のジョブで意図しない発行が大量に起き、業務の分岐が DDL に漏れ出すためである。挿入と更新に伴うイベントは、アプリがトランザクションの中で明示的に `EMIT` する（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）。
+* **容量の上限：** 宛先の Queue（または `on_full = 'REJECT'` の Stream）が `max_size` または `max_size_per_tenant` に達している場合、発行できないまま行だけが消えることはない。
+  * `DELETE` は、トランザクション全体を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で失敗させる。
+  * DML のジョブは、その塊を一時的な失敗としてやり直す（[処理のしかた](jobs.ja.md#処理のしかた)）。
+  * 行の TTL は、その行を消さずに処理できない行として残し（`reason = "buffer_full"`）、空きができたら消す。
 
 ## テーブルのデータを消す
 
-`TRUNCATE TABLE` と `PURGE TENANT` は、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)にある。テーブル自体の削除は、[削除](schema-changes.ja.md#削除)にある。
+`TRUNCATE TABLE` と `PURGE TENANT` は、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)にある。どちらも[削除フック](#行の削除で発行するイベントon-delete-emit-into)を発行しない。テーブル自体の削除は、[削除](schema-changes.ja.md#削除)にある。

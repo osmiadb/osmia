@@ -938,10 +938,12 @@ const maxSharedProbes = 8
 // only the rows that they read, so a change of another row of a SHARED table
 // does not order the commit after the change. The states differ only where a
 // version of one of the SHARED tables names starts, so earliestSharedFit
-// runs fits once on each such state, at most maxSharedProbes times, and on
-// no state for names nil. The lower bound is the one of sharedFloor, and the
-// last Shard 0 commit that ended before the send that made the commit
-// started (committerStart).
+// runs fits once on each such state, from the newest back, and on no state
+// for names nil. It stops at the first state that does not fit, or after
+// maxSharedProbes runs, and returns the last state that fit: an older state
+// that it did not run on can fail to fit. The lower bound is the one of
+// sharedFloor, and the last Shard 0 commit that ended before the send that
+// made the commit started (committerStart).
 func (c *txChecker) earliestSharedFit(sid string, lsn logentry.LSN, i int, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
 	floor := max(c.sharedFloor(sid, lsn), c.lowerShard0By(c.committerStart(i)))
 	var starts []logentry.LSN

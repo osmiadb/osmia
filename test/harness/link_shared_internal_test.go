@@ -1952,3 +1952,77 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 		})
 	}
 }
+
+// TestSharedFloorStopsAtTheLastStateThatItChecked checks that the lower
+// bound of the Shard 0 state of a commit goes down only through states that
+// earliestSharedFit checked, one after another. G1 inserts the rows 0 and 1
+// of sh_cfg, G2 updates the row 1, and nine more commits update the row 0.
+// D reads the row 1 from after G2, and D2 reads the row that D wrote and the
+// row 1 from before G2. D fits each state from G2 on, more than the probes
+// that earliestSharedFit runs, and does not fit the state before G2. So D
+// comes after G2, and D2 after D, and no order gives the results.
+func TestSharedFloorStopsAtTheLastStateThatItChecked(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	const updates = maxSharedProbes + 1
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?), (?, ?)", i(0), i(0), i(1), i(20)),
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(21), i(1)),
+			markerStep(3),
+		}},
+	}
+	for u := range updates {
+		reqs = append(reqs, txOp{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(int64(u+1)), i(0)),
+			markerStep(int64(4 + u)),
+		}})
+	}
+	reqs = append(reqs,
+		txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(21)),
+			markerStepIn("ta", 100),
+		}},
+		txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(20)),
+			markerStepIn("ta", 101),
+		}},
+	)
+	want := make([]Outcome, len(reqs))
+	for k := range want {
+		want[k] = OK
+	}
+	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, want)
+	g1, g2, d, d2 := 1, 2, len(ops)-2, len(ops)-1
+
+	// D and D2 start after G1 ended and before G2 ended, and D2 read the row
+	// 1 of G1.
+	hist := slices.Clone(ops)
+	hist[d].Invoked, hist[d2].Invoked = hist[g1].Ended, hist[g1].Ended
+	r := hist[d2].Response.Results
+	hist[d2].Response = &Response{Results: []StepResult{r[0], {Columns: r[1].Columns, Rows: [][]Value{{i(1), i(20)}}}, r[2], r[3]}}
+
+	c, err := checkTransactionsMulti(hist, commits, shardOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsnG2, lsnD := c.committed[g2][0], c.committed[d][0]
+	if seen := c.sharedSeen[lsnD]; seen < lsnG2 {
+		t.Errorf("the lower bound of D at LSN %d is LSN %d, before G2 at LSN %d, which D does not fit", lsnD, seen, lsnG2)
+	}
+	if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" }) {
+		t.Fatalf("no TX-3 for D2, which read the row of D and the row 1 from before G2; violations: %v", c.violations)
+	}
+}

@@ -612,23 +612,27 @@ func (c *txChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logen
 }
 
 // recordSharedSeen updates cross-shard Shard 0 lower bounds and linearization
-// metadata after commit lsn of operation i succeeded on Data Shard sid.
-func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry.LSN) {
+// metadata after commit lsn of operation i succeeded on Data Shard sid. A
+// commit that ran on the latest Shard 0 state (sharedLSN zero) has as its
+// lower bound the earliest Shard 0 state on which fits reports the same
+// results (earliestSharedFit), so that a change of a row of a SHARED table
+// that its reads do not see does not raise the bound.
+func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
 	if !c.multiShard {
-		return
+		return nil
 	}
 	sid := c.shardOf[lsn]
 	if sid == "" || sid == shardmap.MetaID || sid == shardmap.GlobalID {
-		return
+		return nil
 	}
 	if sharedLSN != 0 {
 		c.sharedLinearize[lsn] = sharedLSN
 		c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], sharedLSN)
 		c.sharedSeen[lsn] = sharedLSN
-		return
+		return nil
 	}
 	if !c.opReadsShared(i) {
-		return
+		return nil
 	}
 	var seen logentry.LSN
 	for _, s := range c.statements[i] {
@@ -641,10 +645,16 @@ func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry
 			}
 		})
 	}
-	if seen > 0 {
-		c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], seen)
-		c.sharedSeen[lsn] = seen
+	if seen == 0 {
+		return nil
 	}
+	seen, err := c.earliestSharedFit(sid, lsn, seen, fits)
+	if err != nil {
+		return err
+	}
+	c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], seen)
+	c.sharedSeen[lsn] = seen
+	return nil
 }
 
 // obsReadsShared reports whether any observation in obs touches a SHARED table.

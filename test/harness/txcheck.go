@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -860,8 +861,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		return err
 	}
 	if c.clean(before) && c.entryReadsMatch(before, i) {
-		c.recordSharedSeen(lsn, i, 0)
-		return nil
+		return c.recordSharedSeen(lsn, i, 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, before))
 	}
 	if c.multiShard {
 		if sid := c.shardOf[lsn]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID && c.opReadsShared(i) {
@@ -871,8 +871,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 					return err
 				}
 				if c.clean(before) && c.entryReadsMatch(before, i) {
-					c.recordSharedSeen(lsn, i, s0)
-					return nil
+					return c.recordSharedSeen(lsn, i, s0, nil)
 				}
 			}
 		}
@@ -893,12 +892,60 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		}
 		if c.clean(before) && c.entryReadsMatch(before, i) {
 			c.boundSteps[lsn] = steps
-			c.recordSharedSeen(lsn, i, 0)
-			return nil
+			return c.recordSharedSeen(lsn, i, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
 		}
 	}
 	c.resetChecks(before, lsn)
 	return c.checkEntryAs(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, 0)
+}
+
+// sameResultsAt returns a function that reports whether the statements stmts
+// of operation i, whose steps are steps, run on the state before the entry at
+// lsn with the reads of SHARED tables on the Shard 0 state at a given LSN,
+// give the changes ch of the entry, and the results that the checks after
+// before found for them on the state before the entry. The function takes
+// back what its run of the checks finds.
+func (c *txChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stmts []syntax.Statement, steps []Step, before checkMark) func(logentry.LSN) (bool, error) {
+	return func(sharedLSN logentry.LSN) (bool, error) {
+		found := c.markChecks()
+		origins, hadOrigins := c.nowOrigins[lsn]
+		defer func() {
+			c.resetChecks(found, lsn)
+			if hadOrigins {
+				c.nowOrigins[lsn] = origins
+			}
+		}()
+		if err := c.checkEntryAs(lsn, i, ch, stmts, steps, sharedLSN); err != nil {
+			return false, err
+		}
+		sameRead := func(a, b entryReadCheck) bool { return a.step == b.step && reflect.DeepEqual(a.res, b.res) }
+		samePage := func(a, b entryPageCheck) bool { return a.step == b.step && reflect.DeepEqual(a.ps, b.ps) }
+		return c.clean(found) &&
+			slices.EqualFunc(c.entryReads[before.reads:found.reads], c.entryReads[found.reads:], sameRead) &&
+			slices.EqualFunc(c.entryPages[before.pages:found.pages], c.entryPages[found.pages:], samePage), nil
+	}
+}
+
+// earliestSharedFit returns the earliest Shard 0 state, from seen back to
+// the lower bound that sharedCommitCandidates gives the commit at lsn on the
+// Data Shard sid, on which fits reports that the commit gives the same
+// results as on seen, with each Shard 0 state between them as well. The
+// reads of the commit fix only the rows that they read, so a change of
+// another row of a SHARED table after that state does not order the commit
+// after the change.
+func (c *txChecker) earliestSharedFit(sid string, lsn, seen logentry.LSN, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
+	low := seen
+	for _, s0 := range c.sharedCommitCandidates(sid, lsn) {
+		if s0 >= seen {
+			continue
+		}
+		ok, err := fits(s0)
+		if err != nil || !ok {
+			return low, err
+		}
+		low = s0
+	}
+	return low, nil
 }
 
 // checkMark is how far the checks went: the numbers of the violations and

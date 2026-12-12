@@ -77,7 +77,13 @@ func (e *storeError) Error() string { return e.msg }
 // The server can read fewer rows through a UNIQUE key, a bitmap index, a
 // TIME INDEX, a subquery of IN, or a link column. keyTerms leaves those out,
 // so on such a table an error on a row can be certain in the model and not
-// happen on the server.
+// happen on the server. The server can also read more rows: through a
+// UNIQUE key that it takes in place of the primary key, and past a column
+// of the key whose value of '=' or IN fails, which ends the range there.
+// keyTerms leaves those out too, so there an error on a row that the server
+// reads can be only possible in the model. pick leaves out the range for a
+// read of every tenant of a table with a tenant column, which reads every
+// row, as the server does.
 func keyTerms(t *catalog.Table, name string, where syntax.Expr) []syntax.Expr {
 	keyColumn := func(e syntax.Expr) (catalog.ColumnID, bool) {
 		ref, ok := e.(*syntax.ColumnRef)
@@ -198,7 +204,10 @@ func (ev evaluator) pick(t *catalog.Table, name string, where syntax.Expr, rows 
 	if where == nil {
 		return rows, 0, false, nil
 	}
-	terms := keyTerms(t, name, where)
+	var terms []syntax.Expr
+	if !ev.everyTenant || !t.HasTenant() {
+		terms = keyTerms(t, name, where)
+	}
 	base := ev.frame
 	for _, r := range rows {
 		ev.frame = base.one(t, name, r.row)

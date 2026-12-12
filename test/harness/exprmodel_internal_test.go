@@ -288,51 +288,62 @@ func TestTheModelNarrowsTheKeyByATermInANestedAnd(t *testing.T) {
 // BETWEEN, IN a list, and IS NULL on a column of the key against an
 // expression that reads no column of the row, and the columns of the key
 // in their order. It takes no '!=', NOT BETWEEN, NOT IN, or comparison with
-// a column of the row.
+// a column of the row. A read of every tenant of a table with a tenant
+// column reads every row.
 func TestTheModelNarrowsTheKeyAsTheServerBuildsTheRange(t *testing.T) {
 	const bad = `(s LIKE 'a\b' ESCAPE '\')`
-	tables := map[string]*catalog.Table{"ex": exTestTable(t), "cx": testTable(t, "CREATE TABLE cx (a INT64, b INT64, s Nullable(STRING), PRIMARY KEY (a, b))")}
+	tables := map[string]*catalog.Table{
+		"ex": exTestTable(t),
+		"cx": testTable(t, "CREATE TABLE cx (a INT64, b INT64, s Nullable(STRING), PRIMARY KEY (a, b))"),
+		"tx": testTable(t, "CREATE TABLE tx (g STRING, k INT64, s Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k))"),
+	}
 	rows := map[string][]keyedRow{
 		"ex": {{key: "1", row: exTestRow()}},
 		"cx": {{key: "1,1", row: []Value{Int64Value(1), Int64Value(1), StringValue("a")}}},
+		"tx": {{key: "1", row: []Value{StringValue("ta"), Int64Value(1), StringValue("a")}}},
 	}
 	for _, tc := range []struct {
 		table, where string
+		everyTenant  bool
 		failed       bool
 	}{
-		{"ex", bad + " AND k != 5", true},
-		{"ex", bad + " AND k != 1", true},
-		{"ex", bad + " AND k IN (5, 6)", false},
-		{"ex", bad + " AND k NOT IN (5, 6)", true},
-		{"ex", bad + " AND k IS NULL", false},
-		{"ex", bad + " AND k IS NOT NULL", true},
-		{"ex", bad + " AND k > CAST(? AS INT64)", false},
-		{"ex", bad + " AND (CAST(? AS INT64) + 3) < k", false},
-		{"ex", bad + " AND k > i", true},
-		{"ex", bad + " AND k BETWEEN 5 AND 6", false},
-		{"ex", bad + " AND k NOT BETWEEN 0 AND 2", true},
-		{"cx", bad + " AND b = 5", true},
-		{"cx", bad + " AND a > 0 AND b = 5", true},
-		{"cx", bad + " AND a = 1 AND b = 5", false},
-		{"cx", bad + " AND a IN (1, 2) AND b > 5", false},
+		{"ex", bad + " AND k != 5", false, true},
+		{"ex", bad + " AND k != 1", false, true},
+		{"ex", bad + " AND k IN (5, 6)", false, false},
+		{"ex", bad + " AND k NOT IN (5, 6)", false, true},
+		{"ex", bad + " AND k IS NULL", false, false},
+		{"ex", bad + " AND k IS NOT NULL", false, true},
+		{"ex", bad + " AND k > CAST(? AS INT64)", false, false},
+		{"ex", bad + " AND (CAST(? AS INT64) + 3) < k", false, false},
+		{"ex", bad + " AND k > i", false, true},
+		{"ex", bad + " AND k BETWEEN 5 AND 6", false, false},
+		{"ex", bad + " AND k NOT BETWEEN 0 AND 2", false, true},
+		{"cx", bad + " AND b = 5", false, true},
+		{"cx", bad + " AND a > 0 AND b = 5", false, true},
+		{"cx", bad + " AND a = 1 AND b = 5", false, false},
+		{"cx", bad + " AND a IN (1, 2) AND b > 5", false, false},
+		{"tx", bad + " AND k IN (5, 6)", false, false},
+		{"tx", bad + " AND k IN (5, 6)", true, true},
+		{"ex", bad + " AND k IN (5, 6)", true, false},
 	} {
 		p, perr := syntax.Parse("DELETE FROM " + tc.table + " WHERE " + tc.where)
 		if perr != nil {
 			t.Fatal(perr)
 		}
-		ev := evaluator{ids: anyVolatile{}, params: []Value{Int64Value(2)}}
+		ev := evaluator{ids: anyVolatile{}, params: []Value{Int64Value(2)}, everyTenant: tc.everyTenant}
 		_, _, failed, err := ev.pick(tables[tc.table], tc.table, p.Statement.(*syntax.Delete).Where, rows[tc.table])
 		if err != nil {
 			t.Fatal(err)
 		}
 		if failed != tc.failed {
-			t.Errorf("%s WHERE %s: the error is certain: %t, want %t", tc.table, tc.where, failed, tc.failed)
+			t.Errorf("%s WHERE %s, every tenant %t: the error is certain: %t, want %t", tc.table, tc.where, tc.everyTenant, failed, tc.failed)
 		}
 	}
 }
 
 // testTable returns the definition of the table that the statement create
-// creates, without its rules.
+// creates, with its primary key and its tenant column, and without its
+// rules.
 func testTable(t *testing.T, create string) *catalog.Table {
 	t.Helper()
 	p, perr := syntax.Parse(create)
@@ -347,6 +358,13 @@ func testTable(t *testing.T, create string) *catalog.Table {
 			t.Fatal(err)
 		}
 		tbl.Columns = append(tbl.Columns, catalog.Column{ID: catalog.ColumnID(i + 1), Name: c.Name.Name, Type: typ})
+	}
+	for _, g := range ct.TenantKeys {
+		i, ok := tbl.ColumnIndexByName(g.Name)
+		if !ok {
+			t.Fatalf("no column %s", g.Name)
+		}
+		tbl.TenantColumn = tbl.Columns[i].ID
 	}
 	for _, c := range ct.Constraints {
 		if c.Kind != syntax.ConstraintPrimaryKey {

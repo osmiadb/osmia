@@ -4,7 +4,7 @@
 
 * `system` 名前空間はシステムが予約しており、オブジェクトの作成・変更・削除や `DROP SCHEMA system` はできない（[オブジェクトと名前空間](objects.ja.md#インスタンスと名前空間)）。
 * Meta Shard の静的なカタログ定義ビュー（`system.tables`、`system.trails`、`system.streams`、`system.queues`、`system.consumers`、`system.schedules`、`system.token_issuers` など）と、データシャードや各ノードの稼働状態を集約する `system.*_stats` ビュー、およびテナント別の `system.*_tenants` ビューを構造的に分離する。これにより、定義の取得がデータシャードや他ノードへのファンアウトを起こさず、かつ全体集計とテナント別の `SUM()` 二重計上を防ぐ。
-* 各ビューの実行モード（モード ① `tenant` 指定、モード ② `tenant` 省略通常 SQL、モード ③ `CROSS TENANT <query>`）と送れる RPC（単一シャードスナップショット上で読む `system.auto_increments` のモード ①・② を除き、すべて読み取り専用の `Query` RPC 専用）は[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)に、必要な権限（`TN-3` による全か無かの静的判定）は[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)にある。
+* 各ビューの実行モード（モード ① `tenant` 指定、モード ② `tenant` 省略通常 SQL、モード ③ `CROSS TENANT [EXCLUDING FENCED] <query>`）と送れる RPC（単一シャードの読み取り専用スナップショットでも読める `system.auto_increments` のモード ①・② を除き、すべて読み取り専用の `Query` RPC 専用であり、書き込みトランザクションからはすべての `system.*` が `INVALID_REQUEST`）は[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)に、必要な権限（`TN-3` による全か無かの静的判定）は[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)にある。
 * 各ビューの列の定義は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) にある。
 
 ## サーバー・クラスタ
@@ -95,10 +95,10 @@ Trail ごとの全体稼働集計（行数と容量）を 1 行ずつ返す（�
 
 ### `system.tenant_fences`
 
-[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断されているテナントごとに 1 行を返す。`fence_token` の値自体は表示しない。
+[`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断されているテナントごとに 1 行を返す。秘密の `fence_token` の値やハッシュは表示せず、現在の遮断世代を一意に識別する公開 `fence_id` を返す。
 
-* 列は、`tenant_type`（`STRING`、`<schema>.<type>`）、`tenant`（`STRING`）、`fenced_at`（`TIMESTAMP`）、`token_name`（`Nullable(STRING)`）、`token_issuer_name`（`Nullable(STRING)`）、`subject`（`Nullable(STRING)`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-* テナント横断専用運用ビューであり、`tenant` を省略した `Query` RPC の `CROSS TENANT <query>` でのみ参照できる（Fence 中のテナントがあっても `TENANT_FENCED` にはならない。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
+* 列は、`tenant_type`（`STRING`、`<schema>.<type>`）、`tenant`（`STRING`）、`fence_id`（`UUID`：現在の遮断世代の公開 ID。`FENCE TENANT REPLACE <式>` の照合値および `TENANT_FENCED` の `metadata.fenceId` と一致する）、`fenced_at`（`TIMESTAMP`）、`token_name`（`Nullable(STRING)`）、`token_issuer_name`（`Nullable(STRING)`）、`subject`（`Nullable(STRING)`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
+* テナント横断専用運用ビューであり、`tenant` を省略した `Query` RPC の `CROSS TENANT [EXCLUDING FENCED] <query>` でのみ参照できる（Fence 中のテナントがあっても `TENANT_FENCED` にはならず、`EXCLUDING FENCED` を付けてもこのビュー自身の行は除外されない。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 
 
 ### `system.columns`
@@ -112,7 +112,7 @@ Trail ごとの全体稼働集計（行数と容量）を 1 行ずつ返す（�
 [自動採番](tables.ja.md#自動採番)（`AUTO_INCREMENT`）を宣言した列について、カウンタが `1` 以上に進んでいる組ごとに 1 行を返す（非テナントテーブルでは `tenant` は `NULL` となり、まだ一度も採番していない組の行は返さない）。
 
 * 列は、`schema_name`（`STRING`）、`table_name`（`STRING`）、`column_name`（`STRING`）、`tenant_type`（`Nullable(STRING)`、`<schema>.<type>`、非テナントテーブルでは `NULL`）、`tenant`（`Nullable(STRING)`）、`last_value`（`UINT64`）である（実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に加える）。
-* デュアルパーティション状態ビューであり、モード ①（`tenant = (T, id)` 指定）では担当 Tenant Shard 上のそのテナントの採番カウンタだけを、モード ②（`tenant` 省略・通常 SQL）では Global Shard 上の非テナントテーブル（`GLOBAL` および `SHARED`）の採番カウンタ（`tenant_type IS NULL` かつ `tenant IS NULL`）だけを、モード ③（`Query` RPC の `CROSS TENANT <query>`）では Global Shard と全 Tenant Shard を合わせた全行を返す。モード ① とモード ② に限り、[`osmia export`](cli.ja.md#osmia-export-と-osmia-import) などがテーブル行と同一の単一シャードスナップショット上で読めるよう `ExecuteTx` および `Transaction` の中からも参照できる（テーブルごとの暗黙の行絞り込みは行わない。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
+* デュアルパーティション状態ビューであり、モード ①（`tenant = (T, id)` 指定）では担当 Tenant Shard 上のそのテナントの採番カウンタだけを、モード ②（`tenant` 省略・通常 SQL）では Global Shard 上の非テナントテーブル（`GLOBAL` および `SHARED`）の採番カウンタ（`tenant_type IS NULL` かつ `tenant IS NULL`）だけを、モード ③（`Query` RPC の `CROSS TENANT [EXCLUDING FENCED] <query>`）では Global Shard と全 Tenant Shard（`EXCLUDING FENCED` 指定時は遮断中テナントを除く）を合わせた全行を返す。モード ① とモード ② に限り、[`osmia export`](cli.ja.md#osmia-export-と-osmia-import) などがテーブル行と同一の単一シャードスナップショット上で読めるよう `Query` RPC に加えて `read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)（`ExecuteTx` および `Transaction`）の中からも参照できる（書き込みトランザクションでは OCC 追跡外の読み取りによる `TX-3` 違反を防ぐため `INVALID_REQUEST` とし、テーブルごとの暗黙の行絞り込みは行わない。[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
 
 
 ### `system.indexes`
@@ -179,7 +179,7 @@ Meta Shard のカタログに定義された Consumer ごとに 1 行を返す�
 
 ### `system.consumer_stats`
 
-Consumer ごとの一時停止状態と全体稼働集計を 1 行ずつ返す（クラスタ・全体稼働ビュー。個別の未決着・処理中イベントの明細は `system.*` には置かず、対象の `SELECT` 権限で守られた型付き読み取り面 [`FROM <consumer|queue>`](consumers.ja.md#未決着イベントを読む) で参照する。旧 `lag_count`・`blocked_ordering_keys` および `system.inflight` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
+Consumer ごとの一時停止状態と全体稼働集計を 1 行ずつ返す（クラスタ・全体稼働ビュー。個別の未決着・処理中イベントの明細は `system.*` には置かず、対象の `SELECT` 権限で守られた型付き読み取り面 [`unsettled_events(<consumer|queue>)`](consumers.ja.md#未決着イベントを読む) で参照する。旧 `lag_count`・`blocked_ordering_keys` および `system.inflight` は廃止し、実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映する）。
 
 * 列は、`schema_name`（`STRING`）、`consumer_name`（`STRING`）、`stream_schema`（`STRING`）、`stream_name`（`STRING`）、`state`（`STRING`：`'ACTIVE'` または `'PAUSED'`。[一時停止](consumers.ja.md#一時停止)）、`paused_at`（`Nullable(TIMESTAMP)`）、`worker_count`（`UINT64`）、`pending_count`（`UINT64`：`oldest_pending_age` が `NULL` のときは `0`）、`inflight_count`（`UINT64`）、`delivering_count`（`UINT64`）、`retry_waiting_count`（`UINT64`）、`deferred_count`（`UINT64`）、`oldest_pending_age`（`Nullable(INTERVAL)`）、`blocked_ordering_key_count`（`UINT64`）、`dropped_unconsumed_count`（`UINT64`）、`dead_letter_count`（`UINT64`）、`dead_letter_size_bytes`（`UINT64`）、`dead_letter_dropped_count`（`UINT64`）、`completed_count`（`UINT64`）、`completed_size_bytes`（`UINT64`）である。
 
@@ -213,7 +213,7 @@ Schedule ごとの一時停止状態と発火進行状態を 1 行ずつ返す�
 ジョブごとに 1 行を返す（[ジョブ](jobs.ja.md)。デュアルパーティション状態ビューであり、登録した認証情報本人だけに行を絞ることはしない）。
 
 * 実行モードに応じて対象範囲が次のように一意に決まる（[読み書きできる範囲](tenants.ja.md#読み書きできる範囲)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。
-  * **モード ①（`tenant = (T, id)` 指定の通常 `Query`）：** 担当 Tenant Shard にだけ問い合わせ、そのテナント `(T, id)` の単一テナント DML ジョブをすべて返す（テナントに縛られた JWT からは `PERMISSION_DENIED`）。
+  * **モード ①（`tenant = (T, id)` 指定の通常 `Query`）：** 担当 Tenant Shard にだけ問い合わせ、そのテナント `(T, id)` の単一テナント DML ジョブをすべて返す（当該テナントに縛られた JWT からも、付与ロールが `SELECT ON TABLE system.jobs`・`monitor`・`admin` のいずれかを持っていればそのまま参照できる）。
   * **モード ②（`tenant` 省略の通常 `Query`）：** Meta Shard（DDL のジョブと全テナント横断の DML のジョブ）および Global Shard（非テナントのテーブルおよび Trail の DML のジョブ）にだけ問い合わせ、`tenant IS NULL` の非テナントジョブをすべて返す（Tenant Shard へのファンアウトは行わない）。
   * **モード ③（`tenant` 省略・`Query` RPC の `CROSS TENANT <query>`）：** Meta Shard・Global Shard・全 Tenant Shard へ並列に問い合わせて集約し、クラスタ内のすべてのジョブを返す。
 * DML のジョブの `statement` の形は、[文の形](#文の形)にある。
@@ -317,7 +317,7 @@ GROUP BY fingerprint, statement, reason;
 文の形は、文を次のように正規化したものである。
 
 * リテラルを `?` に置き換える。型付きリテラル（`DATE '...'` など）は、全体を `?` に置き換える。名前付きパラメータ（`$<名前>`）、`TRUE`、`FALSE`、`NULL` は置き換えない（そのため、[`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) や [`ORDER BY SWITCH`](sql.ja.md#動的な並べ替えorder-by-switch) を持つ文も、実行時のパラメータ省略やソート分岐ラベルの値にかかわらず 1 つの文の形にまとまる）。
-* 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`INSERT ... VALUES`（`INSERT INTO <consumer|queue> (...) VALUES` および `INSERT INTO dead_letters(...) VALUES` を含む）または `EMIT ... VALUES` に同じ形の組が続く場合は、2 組目からを `...` と書く。
+* 要素がリテラルとパラメータだけのリスト（`IN (...)`、`ARRAY[...]`）は、要素の数にかかわらず `?, ...` と書く。`INSERT ... VALUES`（`INSERT INTO dead_letters(...) VALUES` を含む）または `EMIT ... VALUES` に同じ形の組が続く場合は、2 組目からを `...` と書く。
 * キーワード（`OPTIONAL` や `SWITCH` などの文脈キーワードを含む）、組み込み関数の名前、組み込みの型の名前を、大文字にそろえる。
 * コメントと、文の終わりの `;` を除く。字句の間の空白を 1 つにする。
 
@@ -335,7 +335,7 @@ GROUP BY fingerprint, statement, reason;
 
 ### 保存
 
-* 集計は、各シャードのリーダー（フォロワー／Learner での `Query` を含む場合は担当シャードのリーダーへ集計）が 1 分ごとに確定エントリとして保存する（[責務と、その境界](architecture.ja.md#責務とその境界)）。読み取り時は入口ノードが各シャードの統計を集約して返す。再起動のあとも、リーダーが替わったあとも残る。
+* 集計は、各シャードのリーダー（フォロワー／Read-only Learner での `Query`、`Watch` 初回評価、および `read_only = true` の読み取り専用トランザクションを含む場合は担当シャードのリーダーへ送って合算）が 1 分ごとに確定エントリとして保存する（[責務と、その境界](architecture.ja.md#責務とその境界)）。読み取り時は入口ノードが各シャードの統計を集約して返す。再起動のあとも、リーダーが替わったあとも残る。
 * リーダーのプロセスが突然止まった場合は、保存していない最大 1 分ぶんが失われる。
 * `DISK_FULL` で書き込みを断っている間は、保存しない（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。その間に終わった区切りは残らない。進行中の区切りは、ビューで見える。
 
@@ -405,7 +405,7 @@ LIMIT 20;
 
 ### テナントの統計の保存と消去
 
-* 集計は、Global Shard・各 Tenant Shard のリーダーが 1 分ごとに確定エントリとして保存する。フォロワーまたは Read-only Learner で実行した単一シャード `Query` の集計は、実行したノードだけが数えて担当シャードのリーダーへ送って合算する（プロキシとして転送しただけの入口ノードは数えない）。
+* 集計は、Global Shard・各 Tenant Shard のリーダーが 1 分ごとに確定エントリとして保存する。フォロワーまたは Read-only Learner で実行した単一シャード `Query`・`Watch` 初回評価・および `read_only = true` の読み取り専用トランザクションの集計は、実行したノードだけが数えて担当シャードのリーダーへ送って合算する（プロキシとして転送しただけの入口ノードは数えない）。
 * シャードの分割や `PIN TENANT`・`UNPIN TENANT` でテナントが別のシャードへ移るときは、移動元のリーダーが未保存の集計を保存してから切り替え、保存済みのそのテナントの統計行も一緒に移動先シャードへ移し、切替後に移動元シャードから範囲の削除で消す（分割前のシャードの「その他」の行は、分割後の下位バケット区間のシャードだけが引き継ぐ）。読み取り時は、入口ノードが 1 つの `ShardMap` の `epoch` に基づき、Global Shard のテナントなしの行、各 Tenant Shard がその `epoch` で担当するテナントの行（保存済みとリーダーの未保存分）、および全 Tenant Shard の「その他」の行を区切りごとに足し合わせた行を返す。そのため、移動元の範囲の削除が完了する前でも二重に数えられず、専用シャードを `UNPIN TENANT` で廃止しても Global Shard に記録した `CROSS TENANT` クエリの統計は失われない。
 * リーダーのプロセス、または `Query` を実行したフォロワー／Read-only Learner がリーダーへ送る前に突然止まった場合（リーダーへ届かない間にリーダーが替わった場合を含む）は、まだ保存していない最大 1 分ぶんが失われる。
 * `DISK_FULL` で書き込みを断っている間の振る舞いは、[保存](#保存)と同じである。

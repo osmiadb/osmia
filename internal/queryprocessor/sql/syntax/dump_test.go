@@ -201,6 +201,9 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.CrossTenant {
 			items = append(items, "cross-tenant")
 		}
+		if n.ExcludingFenced {
+			items = append(items, "excluding-fenced")
+		}
 		for _, c := range n.With {
 			items = append(items, fmt.Sprintf("(with %s %s)", c.Name.Name, dump(c.Query)))
 		}
@@ -458,9 +461,6 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		if n.Force {
 			items = append(items, "force")
-		}
-		if n.KeepOutboxDedup {
-			items = append(items, "keep-outbox-dedup")
 		}
 		list("purge-tenant", items...)
 	case *CreateStream:

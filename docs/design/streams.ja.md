@@ -64,14 +64,14 @@ CREATE STREAM directory.plan_catalog_changed (
   * Stream は `0` 個以上の型付き列、`CHECK` 制約、非強制 `LINK`、および閉じ括弧 `)` の直後の後置句として最大 `1` つの `TENANT KEY (<列>)` を持つ（`0` 列で `(...)` を省いた Stream には文法上 `TENANT KEY` を書けない）。列に使える型（[`defs/sqltypes.txtpb`](../../defs/sqltypes.txtpb) の全スカラー型、`Nullable`、`Array`、`Struct`、`Map`、`JSON`、`BYTES`、および[名目型](types.ja.md#名目型)）、`DEFAULT <式>`、[生成列](tables.ja.md#生成列)（`AS (<式>) STORED`）、[`CHECK` 制約](tables.ja.md#check-制約)、名前を省略した制約への自動命名（`_..._check` / `_check`。[制約](tables.ja.md#制約)）は、テーブルと同じ規則に従う。空の `()` と空の `WITH ()` は文法外（`SQL_SYNTAX`）とする。
   * 列・リンク・制約の名前の予約（`_` で始まる名前の禁止、`INVALID_VALUE`）と一意性の範囲、ならびに列数と `CHECK` 制約数の上限は、[名前の一意性](objects.ja.md#名前の一意性)と[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
   * 後置 `TENANT KEY (<列>)` を宣言した Stream はテナント分割された Stream となり、`<列>` の[テナント型](types.ja.md#テナント型)と値によって各イベントの所属テナントと担当 Tenant Shard が決まる（[宣言](tenants.ja.md#宣言)と同じく、`<列>` は非 `Nullable` のテナント型の通常列であり、`DEFAULT` や生成列は指定できない）。`TENANT KEY` を宣言しない Stream は Global Shard に置かれる**グローバル Stream**（テナントなしイベントの Stream）となる。どちらの Stream も、暗黙の `_tenant` システム列は持たない。
-  * 同じテナント型のテーブル（グローバル Stream では Global Shard の `GLOBAL` テーブル）および `SHARED` テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル>`）を宣言でき、`FROM <stream>`・`FROM <consumer>`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
+  * 同じテナント型のテーブル（グローバル Stream では Global Shard の `GLOBAL` テーブル）および `SHARED` テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク)（`LINK <リンク名> (<列>, ...) TO <テーブル>`）を宣言でき、`FROM <stream>`・`unsettled_events(<consumer>)`・`scheduled_events(<stream>)`・`dead_letters(<consumer>)` から `<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法でそのまま参照できる（[リンクとテナント](tenants.ja.md#リンクとテナント)、[リンクをたどる](expressions.ja.md#リンクをたどる)）。
   * `PRIMARY KEY`、`UNIQUE` 制約、`INDEX`、`AUTO_INCREMENT`、強制リンク（`LINK ... ENFORCED`）、行と列の `TTL`、`SHARED`、`TIME KEY`、`DEDUP KEY`、および `SUBJECT KEY` は持たない（`SHARED` は文法上書けず、それ以外は `INVALID_REQUEST` とする。強制リンクを持たない理由は [Trail](trails.ja.md#宣言と制約の規則) と同じく、保持期間や DLQ に残るイベントがテーブルの親行の `DELETE` を止め続けないようにするためである）。
 * **保持設定と `ALTER STREAM`：**
   * 値の範囲は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。
   * `on_full` の既定値は `'REJECT'` とする。コミットしたイベントを既定で失わないためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。古いイベントが消えてもよい Stream では、利用者が明示的に `'DROP_OLDEST'` を選ぶ。
   * 1 つのテナントが `max_size_per_tenant` に達した場合は、そのテナントへのイベント格納だけが `on_full` の対象になる。
-  * まだ見えていない時刻指定のイベントも容量の上限に数える。`'DROP_OLDEST'` は見えるようになった順に古いものから削除し、まだ見えていないイベントは最後まで削除しない（未可視イベントだけで上限に達しているときの新たな発行は `'DROP_OLDEST'` でも `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` となる）。
-  * `ALTER STREAM` で変更できる保持設定（`WITH` の 4 項目すべて）と、列・リンク・制約の即時オンライン変更の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。`TENANT KEY` は作成後に変更できない。
+  * まだ見えていない時刻指定のイベント（および元イベントが Stream 本体から期限・容量削除された後に Consumer で `REDRIVE` されて未決着のまま残っているイベント）も容量の上限に数える。`'DROP_OLDEST'` は見えるようになった順に古い可視イベントから削除し、まだ見えていないイベントと上記の未決着再投入イベントは削除しない（それらだけで上限に達しているときの新たな発行は `'DROP_OLDEST'` でも `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` となる）。
+  * `ALTER STREAM` で `max_size` または `max_size_per_tenant` を現在の保持量を下回る値へ引き下げた場合、`on_full = 'REJECT'` では既存イベントを破棄せず下回るまで該当スコープへの新規の同期 `EMIT INTO`・本体外 `REDRIVE`・`TRIGGER SCHEDULE` を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で拒否し（Schedule 自動発火と Outbox 配送は待機）、`on_full = 'DROP_OLDEST'` では対象スコープの古い可視イベントから新しい上限以下になるまで削除する。変更できる保持設定（`WITH` の 4 項目すべて）と、列・リンク・制約の即時オンライン変更の規則は、[変更できるもの](schema-changes.ja.md#変更できるもの)にある。`TENANT KEY` は作成後に変更できない。
 * cron 式で定期的にグローバル Stream またはグローバル Queue へイベントを発行したい場合は、独立したオブジェクトである [Schedule](schedules.ja.md) を使う（`TENANT KEY` を宣言した Stream・Queue には Schedule を作成できない）。
 
 ## イベントの構造
@@ -189,8 +189,8 @@ EMIT ASYNC INTO shop.card_refresh (shop, customer, name, phone, version)
   * `_seq` と `_visible_at` は宛先シャードへの格納確定時に決まり、`_receipt` は発行されないため、`EMIT ASYNC INTO` の `RETURNING` に `_seq`、`_visible_at`、`_receipt`、およびそれらを含む `RETURNING *` は書けない（`INVALID_REQUEST`）。書けるのは `_event_id`、`_emitted_at` と `_caused_by`（一括トランザクションの `ExecuteTx` と対話型トランザクションの `CommitTx.steps` に限る。対話型トランザクションの途中ステップ `TransactionRequest.execute` ではコミット前のため `INVALID_REQUEST`）、`_ordering_key`、`_name`（常に `NULL`）、`_headers`、`_schedule`（常に `NULL`）、`_scheduled_at`（常に `NULL`）、`_schedule_trigger`（常に `NULL`）、および定義列である。
 * **配送の保証：**
   * **送信元との原子性：** 送信元トランザクションがコミットしたときにだけ Outbox に入り、アボートしたときは一切配送されない。
-  * **ちょうど 1 回の格納：** コミットした各イベントは、リーダー交代、通信断、シャードの分割・移動、`PIN TENANT` / `UNPIN TENANT` を挟んでも、送信元が採番した `_event_id` および `_caused_by` のまま宛先 Stream または Queue へ重複なくちょうど 1 回格納される（`EV-11`。[不変条件](architecture.ja.md#不変条件)）。
-  * **因果時刻（HLC）：** イベントの `_emitted_at` には送信元トランザクションのコミット時刻 $T_1$ がそのまま保存され、宛先シャードは $T_1$ 以上の Hybrid Logical Clock 時刻 $T_3$（$T_1 \le T_3$）で格納を確定し、`_visible_at = T_3` と宛先の `_seq` を付与する（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。
+  * **ちょうど 1 回の格納：** コミットした各イベントは、宛先テナントが [`PURGE TENANT`](tenants.ja.md#truncate-と-purge) で消去されない限り（[冪等キー](transactions.ja.md#冪等キーidempotency_key)の `TX-6` と同じく、`PURGE TENANT` は 24 時間以内の物理消去 `SE-8` のため宛先テナントの受信重複排除記録も消去する）、リーダー交代、通信断、シャードの分割・移動、`PIN TENANT` / `UNPIN TENANT` を挟んでも、送信元が採番した `_event_id` および `_caused_by` のまま宛先 Stream または Queue へ重複なくちょうど 1 回格納される（`EV-11`。[不変条件](architecture.ja.md#不変条件)）。
+  * **因果時刻（往復 HLC）：** イベントの `_emitted_at` には送信元トランザクションのコミット時刻 $T_1$ がそのまま保存され、宛先シャードは $T_1$ 以上の Hybrid Logical Clock 時刻 $T_3$（$T_1 \le T_3$）で格納を確定して `_visible_at = T_3` と宛先の `_seq` を付与し、格納確認応答で $T_3$ を送信元へ返す。送信元シャードは自シャードの HLC を $T_3$ 以上に進めた時刻 $T_4$（$T_1 \le T_3 \le T_4$）で送信 Outbox からの削除を確定し、それ以降の宛先重複排除記録の退役も $T_4$ 以上で確定する（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)、[バックアップと復元](operations.ja.md#バックアップと復元)）。
   * **順序保証と非閉塞：** 同じ送信元パーティション（同一の送信元テナント、または Global Shard）から同じ宛先パーティション（同一の宛先テナント、またはグローバル対象の Global Shard）の同じ対象（Stream または Queue）へ発行されたイベントは、送信元のコミット順（同じトランザクション内では文の実行順、`FROM` では `ORDER BY` の順）どおりに宛先へ格納される。異なる宛先パーティションへの配送は独立して進み、特定の宛先テナントの [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) や一部シャードの一時障害が他の宛先への配送を塞ぐ（Head-of-Line ブロッキングを起こす）ことはない。
 * **送信元 Outbox の容量上限と待機：**
   * 未配送の送信 Outbox バイト量が送信元の上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える `EMIT ASYNC INTO` は、送信元テナントごとの上限（または Global Shard の宛先別上限）では `TENANT_QUOTA_EXCEEDED`、Global Shard 全体の上限では `BUFFER_FULL`（いずれも `metadata` に `limit = "outbox"` を付け、`objectType` と `objectName` は付けない。[エラー](api.ja.md#エラー)）で送信元トランザクションをアボートする。
@@ -222,7 +222,7 @@ DROP OUTBOX FROM GLOBAL ON shop.card_refresh;
   * 宛先 Stream または Queue の恒久的な満杯や、単一テナントの上書き復元（[`osmia import`](cli.ja.md#osmia-export-と-osmia-import) の `--discard-incoming-outbox`）において、未配送の Outbox イベントを明示的に破棄する。破棄した合計件数を `ControlResponse.count` で返し、`1` 件以上破棄したときは `changed = true`、該当する未配送イベントが `0` 件だったときは `changed = false` を返す（[文の結果](sql.ja.md#文の結果)）とともに、破棄分を `osmia_outbox_discarded_events_total`（`reason = 'manual_drop'`）に記録する。対象テナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) で遮断中であっても（`fence_token` なしで）、[`PAUSE OUTBOX`](#outbox-の一時停止と手動破棄) や [`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) の間であっても、また対象シャードが [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) の間であっても実行できる。
   * `<型名>` は[テナント型](types.ja.md#テナント型)、`<式>` はそのテナント型の定数式またはパラメータとし、`NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。`ON <stream|queue>` を指定した場合は、宛先がその Stream または Queue である未配送 Outbox イベントだけを破棄する（対象が存在しないか Stream でも Queue でもない場合は `OBJECT_NOT_FOUND`、`TO GLOBAL` に `TENANT KEY` 対象を指定した場合、または `TO TENANT <型名> <式>` にグローバル対象もしくは `<型名>` と異なるテナント型の対象を指定した場合は `INVALID_REQUEST` とする）。
   * `FROM TENANT <型名> <式>` は指定した送信元テナントの担当 Tenant Shard に、`FROM GLOBAL` は Global Shard に残っている該当の未配送送信 Outbox イベントをすべて破棄する。
-  * `TO TENANT <型名> <式>`（または `TO GLOBAL`）は、クラスタ内の全データシャード（全 Tenant Shard および Global Shard）に対して、指定した宛先テナント（または Global Shard）へ向かうその時点の該当未配送 Outbox イベントをすべて破棄してから成功を返す。応答しないシャードがある場合はエラーを返し、同じ文を再実行して冪等に完了できる。
+  * `TO TENANT <型名> <式>`（または `TO GLOBAL`）は、まずクラスタ内の全データシャード（全 Tenant Shard および Global Shard）への到達可能性を確認し（破棄を始める前に応答しないシャードがある場合は、どのシャードでも破棄を行わずに未実行の `LEADER_UNAVAILABLE` を返す）、全データシャードで指定した宛先テナント（または Global Shard）へ向かうその時点の該当未配送 Outbox イベントをすべて破棄してから成功を返す。1 つ以上のシャードで破棄が始まった後に通信断等で応答を失った場合は、自動やり直しで新着イベントまで消さないよう未実行を意味する `LEADER_UNAVAILABLE` には分類せず結果不明のトランスポートエラーとして返す（呼び出し側は必要に応じて `system.outbox` を確認して再実行できる）。
 
 ### 時刻指定のイベント
 
@@ -290,13 +290,13 @@ ORDER BY e._seq;
 
 | 読みたいもの | 書き方 | 送れる RPC |
 | --- | --- | --- |
-| Stream に保持されている見えているイベントログ | `FROM <stream>` | `Query`、`ExecuteTx`、`Transaction` |
-| Stream または Queue のまだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream\|queue>)` | `Query`、`ExecuteTx`、`Transaction` |
-| Consumer または Queue の未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM <consumer\|queue>`（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)） | `Query`、読み取り専用 `Transaction` |
-| Consumer または Queue の DLQ | `FROM dead_letters(<consumer\|queue>)`（[DLQ](consumers.ja.md#dlq)） | `Query`、`ExecuteTx`、`Transaction` |
-| Consumer または Queue が完了・DLQ 隔離したイベントの終結記録（ペイロードなし） | `FROM completed_events(<consumer\|queue>)`（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） | `Query`、読み取り専用 `Transaction` |
+| Stream に保持されている見えているイベントログ | `FROM <stream>` | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
+| Stream または Queue のまだ見えていない、時刻指定のイベント | `FROM scheduled_events(<stream\|queue>)` | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
+| Consumer または Queue の未決着の可視イベント（待機・配信中・再配信待ち・先送り待ち） | `FROM unsettled_events(<consumer\|queue>)`（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)、[Queue を読む](queues.ja.md#queue-を読む)） | `Query`、読み取り専用の `ExecuteTx` / `Transaction` |
+| Consumer または Queue の DLQ | `FROM dead_letters(<consumer\|queue>)`（[DLQ](consumers.ja.md#dlq)） | `Query`、`ExecuteTx`、`Transaction`、`Watch` |
+| Consumer または Queue が完了・DLQ 隔離したイベントの終結記録（ペイロードなし） | `FROM completed_events(<consumer\|queue>)`（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） | `Query`、読み取り専用の `ExecuteTx` / `Transaction` |
 
-すべてのイベント読み取り面は、**`_` で始まるシステム列を固定の順で先頭に並べ、保持している利用者定義の列（`TENANT KEY` の列を含む）を DDL の定義順でその後ろに並べる**という単一の列順規則に従う。ペイロードを持つ 4 つの読み取り面（`FROM <stream>`、`scheduled_events(<stream|queue>)`、`FROM <consumer|queue>`、`dead_letters(<consumer|queue>)`）は、次の共通の基本システム列 11 列（面ごとに固有の追加システム列がある場合はその直後）の後ろに対象 Stream または Queue のすべての定義列を返し、ペイロードを持たない `completed_events(<consumer|queue>)` は 8 個の終結システム列の後ろに `TENANT KEY` の列（宣言している場合のみ）を返す。暗黙の `_tenant` システム列は持たず、`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。
+すべてのイベント読み取り面は、**`_` で始まるシステム列を固定の順で先頭に並べ、保持している利用者定義の列（`TENANT KEY` の列を含む）を DDL の定義順でその後ろに並べる**という単一の列順規則に従う。ペイロードを持つ 4 つの読み取り面（`FROM <stream>`、`scheduled_events(<stream|queue>)`、`unsettled_events(<consumer|queue>)`、`dead_letters(<consumer|queue>)`）は、次の共通の基本システム列 11 列（面ごとに固有の追加システム列がある場合はその直後）の後ろに対象 Stream または Queue のすべての定義列を返し、ペイロードを持たない `completed_events(<consumer|queue>)` は 8 個の終結システム列の後ろに `TENANT KEY` の列（宣言している場合のみ）を返す。暗黙の `_tenant` システム列は持たず、`_` で始まる列名は DB が予約しているため（[名前の規則](limits.ja.md#名前の規則)）、利用者が定義する列名とは決して衝突しない。
 
 | システム列 | 型 | 内容 |
 | --- | --- | --- |
@@ -313,11 +313,11 @@ ORDER BY e._seq;
 | `_caused_by` | `Array(UUID)` | 送信元トランザクションの中で決着した Consumer または Queue の配信の重複のない `_event_id` の並び（決着順、なければ空配列 `[]`。[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)） |
 
 * `SELECT` は読むだけで、配信や決着の状態には影響しない。
-* **書き込みトランザクションで読める面と読み取り専用の観測面：** `FROM <stream>`、`scheduled_events(<stream|queue>)`、`dead_letters(<consumer|queue>)` は、並行ワーカーの通常の配信・`EXTEND`・`ACK` で変化せず、予約の取り消しや DLQ の再投入・順序キー検査など書き込みトランザクション内で原子的に参照する用途を持つため、`Query`・`ExecuteTx`・`Transaction` のいずれからも読める。一方、並行ワーカーの稼働やリングバッファ回収によって絶えず変化する消費進行の観測面（`FROM <consumer>`、`FROM <queue>`、`completed_events(<consumer|queue>)`）は、読み書きトランザクションとの `TX_CONFLICT` や有界リングバッファを用いた誤った冪等判定を構造的に防ぐため、**読み取り専用の `Query` RPC および `BeginTx.read_only = true` の[読み取り専用の対話型トランザクション](transactions.ja.md#読み取り専用の対話型トランザクション)専用**とする（`ExecuteTx` または `BeginTx.read_only = false` の `Transaction` の文の中で参照した場合はサブクエリや `WITH` 内を含め `INVALID_REQUEST` とする。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）。
-* トランザクションの中の `FROM <stream>`、`scheduled_events()`、`dead_letters()`（ならびに `Query` および読み取り専用 `Transaction` のすべての読み取り面）は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベント（スナップショット後に Outbox から到着したイベントを含む）は、その読み取りには現れない。
-* イベントと消費窓口への操作（`EMIT`、`CANCEL`、決着、`INSERT INTO <consumer|queue>`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at`、`_dead_lettered_at` が、コミット（または Outbox 配送確定）のときに決まるためである。
+* **書き込みトランザクションで読める面と読み取り専用の観測面：** `FROM <stream>`、`scheduled_events(<stream|queue>)`、`dead_letters(<consumer|queue>)` は、並行ワーカーの通常の配信・`EXTEND`・`ACK` で変化せず、予約の取り消しや DLQ の再投入・順序キー検査など書き込みトランザクション内で原子的に参照する用途を持つため、`Query`・`ExecuteTx`・`Transaction`・`Watch` のいずれからも読める。一方、並行ワーカーの稼働やリングバッファ回収によって絶えず変化する消費進行の観測面（`unsettled_events(<consumer|queue>)`、`completed_events(<consumer|queue>)`）は、読み書きトランザクションとの `TX_CONFLICT` や有界リングバッファを用いた誤った冪等判定を構造的に防ぐため、**読み取り専用の `Query` RPC および `read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)（`ExecuteTx` および `Transaction`）専用**とする（`read_only = false` の `ExecuteTx` / `Transaction` または `Watch` の文の中で参照した場合はサブクエリや `WITH` 内を含め `INVALID_REQUEST` とする。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）。
+* トランザクションの中の `FROM <stream>`、`scheduled_events()`、`dead_letters()`（ならびに `Query` および読み取り専用トランザクションのすべての読み取り面）は、スナップショットの時点の状態（およびそのスナップショットのカタログ版の列定義）を読む。スナップショットの後に見えるようになったイベント（スナップショット後に Outbox から到着したイベントを含む）は、その読み取りには現れない。
+* イベントと消費窓口への操作（`EMIT`、`CANCEL`、決着、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`PURGE TENANT`）の結果は、コミットのときに効く。同じトランザクションの中の読み取りには現れない。イベントの `_seq`、`_emitted_at`、`_visible_at`、`_dead_lettered_at` が、コミット（または Outbox 配送確定）のときに決まるためである。
 * ただし、`NAMED` の衝突の判定と `CANCEL` の対象には、同じトランザクションで同期 `EMIT INTO` したイベントを含める。
-* `FROM <consumer|queue>` は基本システム列 11 列の直後に配送状態のシステム列 7 列を（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）、`dead_letters(<consumer|queue>)` は DLQ 固有のシステム列 6 列を返す（[DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列)）。
+* `unsettled_events(<consumer|queue>)` は基本システム列 11 列の直後に配送状態のシステム列 7 列を（[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）、`dead_letters(<consumer|queue>)` は DLQ 固有のシステム列 6 列を返す（[DLQ のイベントの列](consumers.ja.md#dlq-のイベントの列)）。
 * `scheduled_events(<stream|queue>)` は、基本システム列 11 列の直後（定義列の前）に、未可視イベントの `_receipt`（`STRING`）を返す（[未可視イベントの `receipt` と `EXTEND`](#未可視イベントの-receipt-と-extend)）。他のイベント読み取り面は `_receipt` 列を持たない。どの読み取り面も、必要な読み取り権限は文が名指しした対象オブジェクト（`STREAM`、`QUEUE`、または `CONSUMER`）自身の `SELECT` 権限に統一される（`scheduled_events()` で取得した `_receipt` で `CANCEL` や `EXTEND` を行うには、対象の `EMIT` 権限とテナント一致が要る。[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 
 ```sql

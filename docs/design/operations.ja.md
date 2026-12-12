@@ -137,7 +137,7 @@
 * [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって現在遮断中のテナント数は、`osmia_fenced_tenants`（シャードのリーダーが返すゲージ。実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）で示す。
 * [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の送信 Outbox の状態は、Meta Shard リーダーが返す一時停止状態 `osmia_outbox_paused`（`0` または `1`）、各シャードのリーダーが返す `osmia_outbox_pending_events`、`osmia_outbox_pending_bytes`、`osmia_outbox_oldest_age_seconds`、`osmia_outbox_delivered_events_total`（いずれもラベルは `shard_id`）、および破棄件数 `osmia_outbox_discarded_events_total`（ラベルは `shard_id`：`'global'`・`'shard_1'` 等と `cause`：`target_dropped`、`schema_incompatible`、`tenant_purged`、`manual_drop`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 * インスタンス全体のバックグラウンド静止状態（[バックグラウンドの静止と複製](#バックグラウンドの静止と複製)）は Meta Shard リーダーが返す `osmia_background_paused`（`0` または `1`）で、ジョブの状態別件数と保持記録容量（[状態と操作](jobs.ja.md#状態と操作)）は各 Raft グループリーダーが返す `osmia_jobs`（ラベルは `shard_id` と `state`）および `osmia_job_records_bytes`（ラベルは `shard_id`）で、遅れたレプリカ向けの Raft ログ保持量と遅れ（[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）は `osmia_wal_retained_bytes`（ラベルは `shard_id`）および `osmia_raft_peer_lag_bytes`（ラベルは `shard_id` と `peer_node_id`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
-* 各ノードで待機中の [`Watch`](api.ja.md#watch-とウォーターマーク) の数と読取範囲の記録の合計バイト数は各ノードが返す `osmia_watches_active` および `osmia_watch_read_record_bytes`（いずれもラベルは `shard_id`）で、無効化通知の送出件数は `osmia_watch_events_total`（ラベルは `shard_id` と発火要因 `outcome`：`"changed"`、`"catalog_changed"`、`"history_overflow"`、`"snapshot_restored"`）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
+* 各ノードで待機中の [`Watch`](api.ja.md#watch-とウォーターマーク) の数と読取範囲の記録の合計バイト数は各ノードが返す `osmia_watches_active` および `osmia_watch_read_record_bytes`（いずれもラベルは `shard_id`）で、無効化通知の送出件数は `osmia_watch_events_total`（ラベルは `shard_id` と発火要因 `outcome`：`"changed"`、`"catalog_changed"`、`"history_overflow"`、`"snapshot_restored"`）で、各ノードが開いている `Consume` 双方向ストリーム数は各ノードが返す `osmia_consume_streams_active`（ラベルなし）で示す（実装する Milestone で [`defs/metrics.txtpb`](../../defs/metrics.txtpb) に加える）。
 
 ## ログ
 
@@ -147,8 +147,8 @@
 
 ## ディスクの空きと書き込みの失敗
 
-* 空き容量が「ストレージエンジンが最悪の場合に一時的に使う量（コンパクションの作業領域など）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値はストレージエンジンで決まる。本当に満杯になってからでは、コンパクションや WAL の書き込みが途中で失敗し復旧が難しくなるためである。
-* その状態でも、容量を空ける操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`DROP OUTBOX`、`CANCEL`、テーブルの行の `TTL` と Trail の `max_age` による全パート削除）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、進行中の処理や自律書き込みを止める制御操作（`KILL QUERY`、`KILL WATCH`、`ControlJob` の `PAUSE JOB` と `KILL JOB`、`PAUSE { BACKGROUND | OUTBOX | SCHEDULE | CONSUMER | QUEUE }`）と容量確保・退避のためのクラスタ操作（`ALTER CLUSTER { ADD NODE | REMOVE NODE | TRANSFER LEADER | REMOVE LEARNER }`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける（新規 `.cpart` の書き出しを要する `PURGE SUBJECT` と Columnar Store のバックグラウンド Rewrite Step、および `ControlJob` の `RESUME JOB` は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
+* 空き容量が「ノード上の全 Store が最悪の場合に一時的に使う作業領域（KV Store とローカル `RefKV` のコンパクション作業領域、Columnar Store の 1 パート書き直し作業領域、および Stream Store の 1 セグメント書き直し作業領域の合計）に、トランザクションの上限（64 MiB）を足した量」を下回ったら、書き込みを `DISK_FULL` で断る。具体的な値は各 Store のステップ上限で決まる。本当に満杯になってからでは、コンパクションや物理消去の書き直し・WAL の書き込みが途中で失敗し復旧が難しくなるためである。
+* その状態でも、容量を空けるまたは物理消去を進める操作（`DELETE`、`TRUNCATE`、`DROP`、`PURGE TENANT`、`PURGE SUBJECT`、`DROP OUTBOX`、`CANCEL`、テーブルの行の `TTL` と Trail の `max_age` パート削除・先頭日トリミング）、テナント遮断の解除とパージを伴う遮断（`UNFENCE TENANT`、および同じ一括内の `PURGE TENANT` を伴う `FENCE TENANT`）、進行中の処理や自律書き込みを止める制御操作（`KILL QUERY`、`KILL WATCH`、`ControlJob` の `PAUSE JOB` と `KILL JOB`、`PAUSE { BACKGROUND | OUTBOX | SCHEDULE | CONSUMER | QUEUE }`）と容量確保・退避のためのクラスタ操作（`ALTER CLUSTER { ADD NODE | REMOVE NODE | TRANSFER LEADER | REMOVE LEARNER }`）、ならびに `ACK` / `NAK` / `DEFER` / `TERM`・`Extend`（および `ack_wait` の期限切れ）は受け付ける。また、確定済みの消去を 24 時間以内にディスクから取り除く物理消去ステップ（KV Store と `RefKV` の範囲削除フラッシュ・書き直し、Columnar Store の消去対象パート書き直し、Stream Store の消去対象 `.seg` ローテーション・書き直し、および汚れた古い `outbox_payload` 時間バケットの `8 MiB` 単位退避と範囲削除）は、予約した作業領域を使って `DISK_FULL` の間も継続する（消去を含まない Columnar Store の多日階層併合、テーブルの列の `TTL` 更新、および `ControlJob` の `RESUME JOB` は `DISK_FULL` の間は待機・拒否する）。読み取りも止めない。
   * 消したデータの空きが戻るまでの上限は、[消したデータが残る時間](#消したデータが残る時間)にある。
 * 空き容量が戻ったら、自動で書き込みを再開する。
 * 高可用性構成での判定は、[ディスクの空き](high-availability.ja.md#ディスクの空き)にある。
@@ -173,7 +173,7 @@
 * 保持の期間の中のどの時点への復元にも使わないファイルは、消す。
 * 復元は `osmia restore --from <URL> [--to-time <時刻>] [--quiesce] --data-dir <新しいディレクトリ>` で行う。時刻を省略すると、送り先にある最後のエントリまでを戻す。新しいディレクトリに復元するため、既存のデータは壊さない。
 * Multi-Raft 構成では、Meta Shard（`shards/meta/...`）、Global Shard（`shards/global/...`）、および各 Tenant Shard（`shards/shard_1/...` など）のリーダーが、それぞれ `--backup-url` 配下のシャード別領域へベースチェックポイントと WAL を退避する（前回の送信以降に新規エントリがあるシャードだけ WAL を送る）。シャード分割やピン留め解除で廃止されたシャードの期限切れバックアップの削除は Meta リーダーが担う。
-* 各データシャードのエントリには実行時の `catalog_version` と `shard_map_epoch` を記録する。時刻 `T` への復元（`osmia restore --to-time T`）は、各データシャードを時刻 `T` 以前のエントリまで再生したうえで、Meta Shard を「時刻 `T` 以前」かつ「復元された全データシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む位置」まで整合復元する。これにより、Meta Shard とデータシャードのわずかな時計ずれで存在しないテーブル ID の行が残る事故を防ぐ。各シャード内はコミット順と一致するが、異なるシャード間の厳密な同時点は約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。なお、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) は宛先格納時刻 $T_3$ が常に送信元コミット時刻 $T_1$ 以上（$T_1 \le T_3$）であるため、時刻 $T$ で巻き戻された送信元トランザクションのイベントが宛先シャードに孤児として残ることはなく、時刻 $T$ 以前に送信元でコミットされ時刻 $T$ の時点では未配送だったイベントは復元後の送信元 Outbox から通常どおり（`T` 以前に配送済みだった分は `inbox_dedup` で重複排除されて）配送される。
+* 各データシャードのエントリには実行時の `catalog_version` と `shard_map_epoch` を記録する。時刻 `T` への復元（`osmia restore --to-time T`）は、各データシャードを時刻 `T` 以前のエントリまで再生したうえで、Meta Shard を「時刻 `T` 以前」かつ「復元された全データシャードが参照する最大の `catalog_version` と `shard_map_epoch` を含む位置」まで整合復元し、その時点の `ShardMap` でまだ切り替わっていない `'PREPARING'` のハンドオフ記録・移動元のハンドオフ遮断・移動先の隔離ステージング領域を掃除する。シャード分割や `PIN` / `UNPIN` は移動元遮断→移動先準備完了→Meta Shard `ShardMap` 切替→移動先有効化の各段階で論理時計（HLC）を引き継ぐため、Meta Shard とデータシャードのわずかな時計ずれで存在しないテーブル ID の行が残ったり、同一テナントが新旧シャードに分裂・消失したり、時刻 `T` より後の書き込みが巻き込まれたりする事故を防ぐ。各シャード内はコミット順と一致するが、異なるシャード間の厳密な同時点は約束しない（[保証](../guarantees.ja.md#同一テナント内での順序)）。なお、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) は宛先格納時刻 $T_3$ と送信元での ACK 削除時刻 $T_4$ が常に $T_1 \le T_3 \le T_4$ を満たすため、時刻 $T$ で巻き戻された送信元トランザクションのイベントが宛先シャードに孤児として残ることはなく、時刻 $T$ 以前に送信元でコミットされ時刻 $T$ の時点では未削除だったイベントは復元後の送信元 Outbox から通常どおり（`T` 以前に宛先へ格納済みだった分は `inbox_dedup` で重複排除されて）配送される。
 * 時刻 `T` への復元は、時刻が `T` 以前のエントリを、すべて適用した状態を作る。エントリの時刻は、そのエントリのシャードリーダーの時刻である（[トランザクションの時刻](transactions.ja.md#トランザクションの時刻)）。ベースのチェックポイントの時刻は、その位置のエントリの時刻である。
 * 復元は、時刻が `T` 以前のベースのチェックポイントのうち、最も新しいものから始める。その後のエントリを、`T` まで再生する。
 * 戻せる時刻の範囲は、送り先にある最も古いベースのチェックポイントの時刻から、最後のエントリの時刻の前までである。最後のエントリの時刻は、範囲に含めない。同じ時刻を持つ次のエントリが、まだ送れていないことがあるためである。最後のエントリまで戻すには、時刻を省略する。
@@ -239,9 +239,9 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
 * 対象は、`DROP`、`TRUNCATE`、`PURGE TENANT`、`DROP OUTBOX`、[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の配送完了済み送信 Outbox ペイロードおよび退役した受信重複排除記録、Trail の `PURGE SUBJECT`（KV Store 上の Subject Tombstone を含む）および `max_age` 保持期限切れ削除（多日併合 `.cpart` の先頭日期限切れトリミングを含む）、ならびに [領域の回収](schema-changes.ja.md#領域の回収)が挙げる DDL が消したデータである。消すものと、読み取りと配信から消える時点は、それぞれの文の節にある（[削除](schema-changes.ja.md#削除)、[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[Trail](trails.ja.md#操作の規則)、[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)）。
 * 上限を過ぎた後は、その場所のどのファイルも、消したデータのバイト列を持たない。
 * 時間は、その文のエントリを適用した時点から数える。高可用性構成では、ノードごとに、そのノードが適用した時点から数える。送り先では、リーダーが適用した時点から数える。
-* WAL の上限は、チェックポイントで守る。DB は、前のチェックポイントの後にエントリを適用したら、WAL の上限の時間の中で、次のチェックポイントを取る。
+* WAL の上限は、チェックポイントと、遅れたフォロワー／Learner 向けの保持時間上限（`min(4 GiB, 1 時間)`。[メンバー変更とリーダー移譲](high-availability.ja.md#メンバー変更とリーダー移譲)）で守る。DB は、前のチェックポイントの後にエントリを適用したら、WAL の上限の時間の中で、次のチェックポイントを取り、1 時間を超えたチェックポイント済みセグメントは遅れたピアがいても切り捨てる。
   * 理由：チェックポイントの費用は、KV Store の memtable のフラッシュで、小さい。上限を短くすると、小さなファイルが増える。高可用性構成では、止まっていたフォロワーに、ログの代わりにチェックポイントを送ることが増える。
-* データディレクトリの上限は、範囲の削除のフラッシュと、ファイルの書き直しで守る（[範囲の削除](storage-engine.ja.md#範囲の削除)、[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)）。消したデータを、残るデータと一緒に持つファイルは、消したデータを除いて書き直す。Stream のセグメント、KV Store のデータファイルと値ファイル、Columnar Store の `.cpart` ファイルが、これに当たる。
+* データディレクトリの上限は、範囲の削除のフラッシュと、ファイルの書き直しで守る（[範囲の削除](storage-engine.ja.md#範囲の削除)、[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)、[順不同の `ACK` とセグメント回収](architecture.ja.md#順不同の-ack-とセグメント回収)、[パーティション横断の非同期 Outbox（`EMIT ASYNC INTO`）](architecture.ja.md#パーティション横断の非同期-outboxemit-async-into)）。消したデータを、残るデータと一緒に持つファイルは、消したデータを除いて書き直す。Stream と Queue の `.seg` セグメント（生存率 50% 以上の混在セグメントおよびローテーション後の旧末尾セグメントを含む）、KV Store（およびローカル `RefKV`）のデータファイルと値ファイル（長期滞留分を新バケットへ退避した後の汚れた `outbox_payload` 時間バケットを含む）、ならびに Columnar Store の `.cpart` ファイルが、これに当たる。確定済みの消去に対するこれらの物理書き直しは、[`PAUSE BACKGROUND`](#バックグラウンドの静止と複製)（`background_paused = TRUE`）の間も [`DISK_FULL`](#ディスクの空きと書き込みの失敗) の間も止まらずに進む。
   * 理由：24 時間は、それより前のスナップショットを待つ時間（[スナップショットを保持できる時間](limits.ja.md#大きさと時間の上限)）と、書き直しの時間を含む。書き直しの費用は、書き直すファイルの大きさに比例し、消したデータの量によらない。`PURGE TENANT` は、そのテナントのデータを持つ、多くのファイルを書き直させる。24 時間にすれば、書き直しをまとめて行える。テナントを何度も消す使い方でも、1 つのファイルを書き直す回数は、消した回数ではなく、時間で決まる。
 * 送り先の上限は、データディレクトリの上限の後に作るベースのチェックポイントで守る。そのチェックポイントは、消したデータを持たない。それより前のファイルは、そのチェックポイントの時刻から保持の期間がたつと、どの復元にも使わなくなり、消える（[バックアップと復元](#バックアップと復元)）。
   * 理由：保持の期間の中の時点へ戻せるように、消す前の時点への復元に使うファイルは、消せない。8 日は、データディレクトリの上限と、ベースのチェックポイントを送る間隔の上限（[バックアップと復元](#バックアップと復元)）の和である。消したデータを持たない最初のベースのチェックポイントは、適用から、この和の時間がたつまでに作る。
@@ -250,12 +250,12 @@ osmia clone --from 127.0.0.1:7600 --data-dir ./osmia-clone
   * 理由：チェックポイントは、それを作ったノードのファイルの写しなので、まだ消していないデータを持つことがある。
 * 状態の照合の視点（[状態の照合](high-availability.ja.md#状態の照合)）を持つノードでは、視点を作った後に消したデータを、要約の計算を終えた時点から数える。
   * 理由：視点は、計算を終えるまで、視点の位置の状態を保つ。消したデータも、その状態の一部である。
-* WAL とデータディレクトリの上限を過ぎる前に、プロセスが止まった場合は、次に起動した時点から数え直す。
+* WAL とデータディレクトリの上限は、プロセスが正常なディスク（[想定するユースケース](limits.ja.md#上限の決め方)以上の書き込み速度を持ち、書き込み・`fsync` のエラーや 60 秒超の停止を起こさないディスク）の上で稼働している時間の約束である。上限を過ぎる前にプロセスが止まった場合（ディスク障害や I/O タイムアウトによるプロセス停止を含む）は、次に正常に起動した時点から数え直す（なお、`PAUSE BACKGROUND` で自律バックグラウンド処理を止めている間は Trail の `max_age` 削除や Outbox 配送などの新たな消去エントリ自体は確定しないが、すでに確定済みの消去の物理回収はそのまま進む）。
   * 理由：止まっている間は、ファイルを消せない。
 * 送り先に届かない間は、送れていない WAL のセグメントがローカルに残り（[バックアップと復元](#バックアップと復元)）、送り先のファイルも消せない。WAL と送り先の上限は、届かなかった時間の分だけ延びる。
 * データディレクトリの上限が延びた場合は、送り先の上限も、同じ時間だけ延びる。
 * 次のものは、対象の外である。
-  * `DELETE` で消した行、`UPDATE` が書き換える前の値、ならびに `DELETE FROM dead_letters()` で個別に消した DLQ イベントと `CANCEL` で取り消した時刻指定イベント。これらが消える時点は、決めない。
+  * `DELETE` で消した行、`UPDATE` が書き換える前の値、テーブルの行の `TTL` と列の `TTL`（内部的に単一行ごとの論理 `DELETE` / `UPDATE` として確定するもの。[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)）、ならびに `DELETE FROM dead_letters()` で個別に消した DLQ イベントと `CANCEL` で取り消した時刻指定イベント。これらが消える時点は、決めない。
     * 理由：これらは、範囲を持たない。上限を設けるには、1 行または 1 イベントを消すたびに、それを持つデータファイルや Stream・Queue の `.seg` セグメント（セグメント全体が不要になった時点、または `Queue` の生存率 50% 未満コンパクションで回収される）を書き直すことになる。多くのデータを、上限のある形で消すには、`TRUNCATE TABLE`、`TRUNCATE TRAIL`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`DROP CONSUMER`、`DROP QUEUE`、`PURGE SUBJECT`、または `PURGE TENANT` を使う。
   * 期限を過ぎて消えた冪等キーの記録（[冪等キー](transactions.ja.md#冪等キーidempotency_key)）。`DELETE` で消した行と同じく、ファイルから消える時点は、決めない。
     * 理由：記録は、`DELETE` で消した行と同じく、範囲を持たない。

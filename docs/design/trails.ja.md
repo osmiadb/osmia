@@ -49,14 +49,14 @@ CREATE TRAIL order_events (
 
 * `CREATE TRAIL` は、**`TIME KEY (<列>)` をちょうど 1 つ必須**とする。
   * `TIME KEY` に指定できる列は `TIMESTAMP`（または `TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)）で `Nullable` でない 1 列に限る。生成列は指定できない。
-  * `TIME KEY` は時間パーティションの分割軸、シャード内のテナントごとの物理ソート順 `(time_key, _seq)`、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。ページングで補う一意なキーは、コミット順の内部連番 `_seq` である。キーの順に読める `ORDER BY` は、`TIME KEY` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
+  * `TIME KEY` は時間パーティションの分割軸、シャード内のテナントごとの物理ソート順 `(time_key, _seq)`、時間範囲プルーニング、および[ページング](api.ja.md#ページング)の基準となる。Trail に対する `ORDER BY` 付きの読み取りにおける同順位の行どうしは、ページングの有無にかかわらずコミット順の内部連番 `_seq`（`ORDER BY` の最後の項と同じ `ASC` または `DESC` の向き）で決定論的にタイブレークする。ページングで補う一意なキーも内部連番 `_seq` であり、キーの順に読める `ORDER BY` は `TIME KEY` の列だけのものである（[書き込み・スナップショット・併合](columnar-storage.ja.md#書き込みスナップショット併合)）。
 * `PRIMARY KEY`、`UNIQUE` 制約、`AUTO_INCREMENT` は持たない（指定した場合は `INVALID_REQUEST`）。後置句の `SHARED` は文法上書けない（`SQL_SYNTAX`）。
 * **`DEDUP KEY (<列>, ...)`（任意、最大 1 つ）：** 外部 Webhook やテレメトリの再送バッチに対する、事象日単位の重複排除キーを宣言する。
   * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の列とする（違反および重複列の指定は `INVALID_REQUEST`、列数の上限 16 の超過は `INVALID_VALUE`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。生成列も非 `Nullable` の比較可能スカラー型であれば指定できる。
   * **事象日スコープの一意性：** 同じテナント（非テナント Trail では Global Shard）かつ **`TIME KEY` の列の値が属する同一 UTC 暦日（`00:00:00Z`〜`23:59:59.999999Z`）** の中で、`DEDUP KEY` のすべての列の値の組が一意であることを保証する。コミット時刻（壁時計）には依存しないため、[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import) で異なる事象日の同一キー行を一括再投入しても衝突しない。
   * 深夜 `00:00:00Z` をまたぐ再送でも重複排除を働かせるには、`TIME KEY` の列に `DEFAULT NOW()` ではなく事象発生時の固定タイムスタンプを渡す。
 * **`SUBJECT KEY (<列>)`（任意、最大 1 つ）：** 契約テナントを維持したまま特定のエンドユーザー（個人・被験者）の記録だけを [`PURGE SUBJECT`](#操作の規則) で消去するための対象列を宣言する。
-  * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の 1 列に限る（違反は `INVALID_REQUEST`）。
+  * 指定できる列は、`BOOL`（および `BOOL` を基底とする名目型）・`TIME KEY` の列・`TENANT KEY` の列を除く、`Nullable` でない比較可能なスカラー型（名目型を含む）の 1 列に限る（違反は `INVALID_REQUEST`）。生成列も非 `Nullable` の比較可能スカラー型であれば指定できる（4 KiB のキー上限は計算後の値に適用する）。
 * **リンク（`LINK <リンク名> (<列>, ...) TO <テーブル>`）：** 同じテナント型のテーブル（非テナント Trail では Global Shard の `GLOBAL` テーブル）および `SHARED` テーブルに対して既定の非強制 [`LINK`](tables.ja.md#リンク) を宣言でき、`<別名>.<リンク名>.<列>` や `<別名>.<リンク名>.(...)` のパス記法（対象行が削除済みなら `NULL`）をテーブルとまったく同じ形で使える（[リンクをたどる](expressions.ja.md#リンクをたどる)）。`ENFORCED` は指定できない（指定した場合はエラー `INVALID_REQUEST`。Trail の行は `max_age`・`TRUNCATE TRAIL`・`PURGE` でしか消えないため、強制リンクを持つと親のテーブル行の削除を止め続けるためである）。主キーを持たないため、リンクの対象（`TO` の側）にはならない。
 * **索引（`INDEX (<列>)`）：** テーブルと同じ `INDEX (<列>)`（既存 Trail へは `START JOB ALTER TRAIL ... ADD INDEX (<列>)` / `ALTER TRAIL ... DROP INDEX (<列>)`）で、`.cpart` ごとの**パート内転置ビットマップ索引**（辞書＋パート内行オフセット `0 .. total_rows - 1` の Roaring Bitmap）を張れる（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[パーティションとファイル構造](columnar-storage.ja.md#パーティションとファイル構造)）。
   * 索引に指定できる型は、`BOOL`（および `BOOL` を基底とする名目型）を除く比較可能なスカラー型（名目型を含む）、およびそれを要素とする `Array(T)`（multi-valued index）とする。`JSON`、`Struct`、`Map`、および `TIME KEY` の列には張れない（指定した場合は `INVALID_REQUEST`）。
@@ -80,7 +80,7 @@ CREATE TRAIL order_events (
   * `<式>` は `SUBJECT KEY` の列と同じ型の式とし（[パラメータと型推論](expressions.ja.md#パラメータと型推論)）、評価結果が `NULL` の場合はエラー（`INVALID_VALUE`）とする。
   * `TENANT KEY` を宣言した Trail ではリクエストの `tenant` を指定したトランザクションからのみ実行でき、非テナント Trail では `tenant` を指定しないトランザクション（Global Shard）からのみ実行できる（違反は `INVALID_REQUEST`）。返す件数（`count`）は `0` とする。
   * コミット時点で、それまでに確定していた該当被験者の行および同じトランザクションで先に追記していた未コミットの該当行は読み取りから即座に除外され、同じトランザクションの後続の文や後のトランザクションが追記する行は残る。物理ファイルと Tombstone のバイト列は上限時間（24 時間）以内にディスクから消去する（[保持期限と範囲の削除](columnar-storage.ja.md#保持期限と範囲の削除)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
-  * 必要な権限は対象 Trail の `PURGE` 権限とする（`TENANT KEY` Trail でのトランザクション開始可否は [テナント ID を指定できる認証情報](tenants.ja.md#テナント-id-を指定できる認証情報)、権限は [権限](security.ja.md#権限)）。ノードが `DISK_FULL` の間は `DISK_FULL` で拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+  * 必要な権限は対象 Trail の `PURGE` 権限とする（`TENANT KEY` Trail でのトランザクション開始可否は [テナント ID を指定できる認証情報](tenants.ja.md#テナント-id-を指定できる認証情報)、権限は [権限](security.ja.md#権限)）。通常の `DISK_FULL` の間も被験者消去と空き回復のため受け付ける（予約作業領域を守るハードフロア到達時は拒否し、シャードの未回収 Subject Tombstone が上限に達している間は `SERVER_BUSY` を返す。[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * **`TRUNCATE TRAIL` および `PURGE TENANT`：** コミット時点で読み取りから即座に見えなくなり、物理ファイルは上限時間内にディスクから消去する（[`TRUNCATE` と `PURGE`](tenants.ja.md#truncate-と-purge)、[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。
 * **競合判定（OCC）：** `DEDUP KEY` を持たない Trail への `INSERT` は読んだ範囲を持たず、他の並行追記と競合しない。`DEDUP KEY` を持つ Trail への追記、`PURGE SUBJECT`、およびトランザクション内の `SELECT` の競合範囲は [競合の条件](transactions.ja.md#競合の条件) にある。
 

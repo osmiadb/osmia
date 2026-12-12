@@ -61,7 +61,6 @@ func TestStatements(t *testing.T) {
 		// PURGE TENANT.
 		{"PURGE TENANT", "(purge-tenant)"},
 		{"purge tenant force;", "(purge-tenant force)"},
-		{"PURGE TENANT FORCE KEEP OUTBOX DEDUP;", "(purge-tenant force keep-outbox-dedup)"},
 		{"PURGE TENANT 'tenant_42'", "(purge-tenant 'tenant_42')"},
 		{"purge tenant ?;", "(purge-tenant ?0)"},
 
@@ -76,7 +75,9 @@ func TestStatements(t *testing.T) {
 		{"CREATE TABLE trail (trail STRING, PRIMARY KEY (trail))", "(create-table trail (column trail STRING) (primary-key (trail)))"},
 		{"CREATE APPEND ONLY TABLE logs (tenant_id workspace_id, ts TIMESTAMP, TIME KEY (ts)) TENANT KEY (tenant_id) TTL INTERVAL '30 days'", "(create-append-only-table logs (column tenant_id (named workspace_id)) (column ts TIMESTAMP) (tenant-key tenant_id) (time-key ts) (ttl (INTERVAL '30 days')))"},
 		{"CROSS TENANT SELECT * FROM invoices", "(query cross-tenant (select [*] (from invoices)))"},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM invoices", "(query cross-tenant excluding-fenced (select [*] (from invoices)))"},
 		{"EXPLAIN CROSS TENANT SELECT * FROM invoices", "(explain (query cross-tenant (select [*] (from invoices))))"},
+		{"EXPLAIN CROSS TENANT EXCLUDING FENCED SELECT * FROM invoices", "(explain (query cross-tenant excluding-fenced (select [*] (from invoices))))"},
 		{"DELETE FROM dead_letters(billing_worker) AS d WHERE d._event_id = $id LIMIT 10", "(delete (dead-letters billing_worker as d) (where (= d._event_id $id)) (limit 10))"},
 		{"CREATE TABLE IF NOT EXISTS s.t (a STRING, b BOOL, PRIMARY KEY (a, b))", "(create-table if-not-exists s.t (column a STRING) (column b BOOL) (primary-key (a b)))"},
 		{
@@ -276,6 +277,7 @@ func TestStatementErrors(t *testing.T) {
 		{"TRUNCATE TRAIL", 14, "expected the name of a trail, found the end of the statement"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a)) WITH (max_age = '7 days')", 42, "expected the end of the statement, found a reserved word"},
 		{"SELECT (CROSS TENANT SELECT 1)", 8, "expected an expression, found a reserved word"},
+		{"CROSS TENANT EXCLUDING SELECT * FROM invoices", 23, "expected FENCED, found a reserved word"},
 		{"CREATE OR REPLACE TOKEN ISSUER company_auth (jwks_url = 'x')", 7, "expected the kind of the statement, found a reserved word"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a), CONSTRAINT c INDEX (a))", 55, "expected PRIMARY KEY, UNIQUE, or CHECK, found a name"},
 		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (a, b))", 59, "expected ')', found ','"},
@@ -296,7 +298,7 @@ func TestStatementErrors(t *testing.T) {
 		{"TRUNCATE TABLE t FOR TENANT 'a'", 17, "expected the end of the statement, found a reserved word"},
 		{"TRUNCATE TABLE t CASCADE", 17, "expected the end of the statement, found a name"},
 		{"PURGE TENANT FORCE 'a'", 19, "expected the end of the statement, found a string literal"},
-		{"PURGE TENANT FORCE KEEP DEDUP", 24, "expected OUTBOX, found a name"},
+		{"PURGE TENANT FORCE KEEP OUTBOX DEDUP", 19, "expected the end of the statement, found a name"},
 		{"PURGE TENANT 'a' 'b'", 17, "expected the end of the statement, found a string literal"},
 	}
 	for _, tt := range tests {

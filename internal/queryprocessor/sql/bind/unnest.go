@@ -75,6 +75,9 @@ var tableKernels = functions.TableKernels[tableKernel](tableFunctions{})
 // function in an expression.
 func (b *binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 	name := lowerASCII(f.Name.Name)
+	if name == "unsettled_events" {
+		return nil, notBuilt("this server does not build unsettled_events")
+	}
 	if name == "completed_events" {
 		return nil, notBuilt("this server does not build completed_events")
 	}

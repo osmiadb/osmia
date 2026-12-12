@@ -514,9 +514,10 @@ type Statement interface {
 // LIMIT. It is the statement SELECT, and also the query in a subquery, in
 // WITH, and in INSERT ... SELECT.
 type Query struct {
-	At          int
-	CrossTenant bool
-	With        []*CTE
+	At              int
+	CrossTenant     bool
+	ExcludingFenced bool
+	With            []*CTE
 	// Selects has the SELECT parts in order. Unions has one item for each
 	// SELECT after the first: Unions[i] joins Selects[i+1] to the result
 	// before it.
@@ -864,12 +865,11 @@ type TruncateTable struct {
 	Table *ObjectName
 }
 
-// PurgeTenant is PURGE TENANT [<expression> | FORCE [KEEP OUTBOX DEDUP]].
+// PurgeTenant is PURGE TENANT [<expression> | FORCE].
 type PurgeTenant struct {
-	At              int
-	Tenant          Expr
-	Force           bool
-	KeepOutboxDedup bool
+	At     int
+	Tenant Expr
+	Force  bool
 }
 
 // Explain is EXPLAIN <statement>.

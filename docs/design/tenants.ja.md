@@ -219,15 +219,15 @@ ACK ON shop.card_refresh $receipt;
 
 | 認証情報 | `tenant` に `(T, id)` を指定した `Query` / `Watch` / `Extend` | `tenant` に `(T, id)` を指定した `ExecuteTx` / `Transaction` | `tenant` を省いた |
 | --- | --- | --- | --- |
-| JWT がテナント `(T_jwt, id_jwt)` に縛られている | `T = T_jwt` かつ `id = id_jwt` なら通る。型または ID が異なれば断る | `T = T_jwt` かつ `id = id_jwt` なら通る（ただし `FENCE TENANT`・`UNFENCE TENANT`・`PURGE TENANT` は不可）。型または ID が異なれば断る | 断る |
+| JWT がテナント `(T_jwt, id_jwt)` に縛られている | `T = T_jwt` かつ `id = id_jwt` なら通る。型または ID が異なれば断る | `T = T_jwt` かつ `id = id_jwt` なら通る（実行できる文はロールの権限だけで決まる）。型または ID が異なれば断る | 断る |
 | 縛られていない。テナント型 `T` に対する `ANY TENANT` を持つ | 通る | 通る（`FENCE TENANT`・`UNFENCE TENANT` には `T` の `FENCE`、`PURGE TENANT` には `T` の `PURGE` が別途要る） | テナントを指定していないトランザクション、`Query`、`Watch`、または `Extend` になる |
 | 縛られていない。`T` の `ANY TENANT` は持たないが、`T` の `FENCE` または `PURGE` を持つ | 断る | 通る（トランザクション内で実行できるのは保持する `FENCE` / `PURGE` に対応するテナント操作の文に限られ、テーブル・Trail・Stream・Queue・システムビューの操作は `PERMISSION_DENIED` で断る） | テナントを指定していないトランザクション、`Query`、`Watch`、または `Extend` になる |
 | 縛られていない。`T` に対する `ANY TENANT`・`FENCE`・`PURGE` のいずれも持たない | 断る | 断る | テナントを指定していないトランザクション、`Query`、`Watch`、または `Extend` になる |
 
-* `ANY TENANT`、`CROSS TENANT SELECT`、`FENCE`、`PURGE` の 4 つの権限は、インスタンス一括ではなく**テナント型ごと**に付与する（`GRANT ... ON TENANT TYPE <型名>`。[権限](security.ja.md#権限)）。いずれもパーティション軸そのものに対する権限であるためテナントに縛られていない認証情報でのみ有効であり、`FENCE` と `PURGE` はそれぞれ単独で（`ANY TENANT` によるデータ読み書き権限を与えずに）対象テナントの遮断・解除と一括消去を実行できる。また顧客側のサービスに `account.customer_id` の `ANY TENANT` だけを与え、`shop.shop_id` のテナント指定を遮断することもできる。
+* `ANY TENANT`、`CROSS TENANT SELECT`、`FENCE`、`PURGE` の 4 つの権限は、インスタンス一括ではなく**テナント型ごと**に付与する（`GRANT ... ON TENANT TYPE <型名>`。[権限](security.ja.md#権限)）。このうち `ANY TENANT` と `CROSS TENANT SELECT` は複数パーティションへの到達・横断を開く権限（テナント非束縛の認証情報でのみ有効）であり、`FENCE` と `PURGE` は複数スキーマにまたがる単一テナントのライフサイクル操作権限として認証情報の到達スコープとの積集合（`Scope ∩ Role`）で働く（テナント非束縛なら任意の `(T, id)` に `ANY TENANT` なしで単独実行でき、`(T, id)` に縛られた JWT なら自身の `(T, id)` に対してのみ実行できる）。また顧客側のサービスに `account.customer_id` の `ANY TENANT` だけを与え、`shop.shop_id` のテナント指定を遮断することもできる。
 * 断る場合は、`PERMISSION_DENIED` を返す。開始時に判定し、文は 1 つも実行しない。
 * 断るかどうかは、そのテナントのデータがあるかどうかに、よらない。他のテナントがあるかどうかを、エラーから分からないようにするためである。
-* リクエスト開始時にこの判定を通過した単一テナントの `Query`・`Watch`・`ExecuteTx`・`Transaction`・`Extend` のうち、テーブル・Trail・Stream・Queue・システムビューに対するデータ操作では、実行できる文や対象は認証情報に付与された**ロールの権限だけ**で決まる（パーティション軸そのものを操作する `FENCE TENANT`・`UNFENCE TENANT`・`PURGE TENANT` を除き、JWT がテナントに縛られているかテナント非束縛トークンであるかによってトランザクション内のデータ文の可否が変わることはない。[権限](security.ja.md#権限)）。
+* リクエスト開始時にこの判定を通過した単一テナントの操作（`Query`・`Watch`・`ExecuteTx`・`Transaction`・`Extend`・単一テナントの `StartJob` / `ControlJob` / `Consume`）において実行できる文や対象は、認証情報に付与された**ロールの権限だけ**で決まる（JWT がテナントに縛られているかテナント非束縛トークンであるかによって単一テナント内の操作可否が変わることはない。[権限](security.ja.md#権限)）。
 * JWT がテナントに縛られる条件と想定する使いどころは、[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)にある。
 * JWT がテナントに縛られていても、`tenant` を省いたリクエストに、その値を補わない。補うと、同じリクエストの対象が、認証情報によって変わるためである。認証なしで動かす開発環境と、JWT を使う本番で、同じコードが別の行を対象にしてしまう（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
 
@@ -236,35 +236,40 @@ ACK ON shop.card_refresh $receipt;
 クエリとトランザクションは、`tenant` の指定有無と SQL 先頭の `CROSS TENANT` 明示によって、次の **3 つの実行モード**に厳密に分かれる（`Query` で `tenant` を渡し忘れたときに黙って全テナント横断スキャンになることはなく、通常 SQL は `INVALID_REQUEST` で止まる。[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 
 ```sql
-[EXPLAIN] CROSS TENANT <query>;
+[EXPLAIN] CROSS TENANT [EXCLUDING FENCED] <query>;
 ```
 
 ```sql
 CROSS TENANT SELECT workspace_id, count(*) AS total_invoices
 FROM billing.invoices
 GROUP BY workspace_id;
+
+-- 保守遮断中のテナントを除外して稼働中テナントだけを横断取得する
+CROSS TENANT EXCLUDING FENCED SELECT id
+FROM billing.workspaces
+WHERE active = TRUE;
 ```
 
-| データ | ① テナント操作：`tenant = (T, id)` 指定（通常 SQL） | ② グローバル操作：`tenant` 省略（通常 SQL） | ③ テナント横断読取：`tenant` 省略・`Query` RPC 専用・`[EXPLAIN] CROSS TENANT <query>` |
+| データ | ① テナント操作：`tenant = (T, id)` 指定（通常 SQL） | ② グローバル操作：`tenant` 省略（通常 SQL） | ③ テナント横断読取：`tenant` 省略・`Query` RPC 専用・`[EXPLAIN] CROSS TENANT [EXCLUDING FENCED] <query>` |
 | --- | --- | --- | --- |
 | `SHARED` を宣言したテーブルの行 | 読み取れる（ローカル `RefKV`。対象の `SELECT` 権限が要る）。書き込めない（`INVALID_REQUEST`） | 読み書きできる（Global Shard） | 読み取れる（各シャードのローカル `RefKV`） |
 | `TENANT KEY` も `SHARED` も宣言していない `GLOBAL` テーブル・非テナント Trail の行 | 読み書きできない（`INVALID_REQUEST`） | 読み書きできる（Global Shard。`SHARED` テーブルや `GLOBAL` Stream・Queue への書き込みと同一トランザクションで混在可） | 読み取れない（`INVALID_REQUEST`。全ワーカーを自ノードの Tenant Shard ＋ ローカル `RefKV` に閉じさせるため） |
-| 同じテナント型 `T` を `TENANT KEY` に宣言したテーブル・Trail の行 | 指定した `id` の行だけを読み書きでき、`StartJob` でそのテナントの DML ジョブを登録できる（担当 Tenant Shard。ただし `StartJob` はテナント縛り JWT 不可） | 読み書きできない（`Query` でも `StartJob` の `CROSS TENANT` 省略でも `INVALID_REQUEST`）。全テナント横断の DML ジョブの登録（`START JOB CROSS TENANT ...`）は専用の `StartJob` で受け付ける（`T` の `ANY TENANT` が要る。[テナントと権限](jobs.ja.md#テナントと権限)） | すべての行を読み取れる（`T` の `CROSS TENANT SELECT` が要る） |
+| 同じテナント型 `T` を `TENANT KEY` に宣言したテーブル・Trail の行 | 指定した `id` の行だけを読み書きでき、`StartJob` でそのテナントの DML ジョブを登録できる（担当 Tenant Shard。DML ジョブには対象の `JOB` 権限も要る） | 読み書きできない（`Query` でも `StartJob` の `CROSS TENANT` 省略でも `INVALID_REQUEST`）。全テナント横断の DML ジョブの登録（`START JOB CROSS TENANT ...`）は専用の `StartJob` で受け付ける（`T` の `ANY TENANT` と対象の `JOB` 権限が要る。[テナントと権限](jobs.ja.md#テナントと権限)） | すべての行を読み取れる（`T` の `CROSS TENANT SELECT` が要る。`EXCLUDING FENCED` 指定時は遮断中テナントを除く） |
 | 異なるテナント型 `T' != T` を `TENANT KEY` に宣言したテーブル・Trail の行 | 読み書きできない（`INVALID_REQUEST`） | 上と同じ（`Query` でも `INVALID_REQUEST`。横断 DML ジョブ登録のみ `StartJob` の `START JOB CROSS TENANT ...` で可） | すべての行を読み取れる（`T'` の `CROSS TENANT SELECT` が要る） |
-| 同じテナント型 `T` を `TENANT KEY` に宣言した Stream・Queue（およびその Stream を購読する Consumer）のイベント | 指定した `id` のイベントだけを読み書き（同期 `EMIT INTO`・未決着列および DLQ への直接投入・決着を含む。`FROM <consumer>`・`FROM <queue>`・`completed_events()` は `Query` RPC および読み取り専用 `Transaction` 専用）できる（担当 Tenant Shard）。`EMIT ASYNC INTO` は任意の宛先 `id` へ送れる（対象の `EMIT ASYNC` 権限が要り、宛先テナント型の `ANY TENANT` は不要） | 読み取り・同期 `EMIT INTO`・イベント操作はできない（`Query` でも `INVALID_REQUEST`）。`EMIT ASYNC INTO` による非同期発行だけはできる（対象の `EMIT ASYNC` 権限のみでよく、`T` の `ANY TENANT` は不要） | すべてのイベント（`FROM <consumer>`・`FROM <queue>`・`scheduled_events`・`dead_letters`・`completed_events` を含む）を読み取れる（`T` の `CROSS TENANT SELECT` が要る） |
+| 同じテナント型 `T` を `TENANT KEY` に宣言した Stream・Queue（およびその Stream を購読する Consumer）のイベント | 指定した `id` のイベントだけを読み書き（同期 `EMIT INTO`・DLQ への直接投入・決着を含む。`unsettled_events()`・`completed_events()` は `Query` RPC および読み取り専用トランザクション専用）できる（担当 Tenant Shard）。`EMIT ASYNC INTO` は任意の宛先 `id` へ送れる（対象の `EMIT ASYNC` 権限が要り、宛先テナント型の `ANY TENANT` は不要） | 読み取り・同期 `EMIT INTO`・イベント操作はできない（`Query` でも `INVALID_REQUEST`）。`EMIT ASYNC INTO` による非同期発行だけはできる（対象の `EMIT ASYNC` 権限のみでよく、`T` の `ANY TENANT` は不要） | すべてのイベント（`unsettled_events`・`scheduled_events`・`dead_letters`・`completed_events` を含む）を読み取れる（`T` の `CROSS TENANT SELECT` が要る） |
 | 異なるテナント型 `T' != T` を `TENANT KEY` に宣言した Stream・Queue のイベント | 読み取り・同期 `EMIT INTO`・イベント操作はできない（`INVALID_REQUEST`）。`EMIT ASYNC INTO` による非同期発行だけはできる（対象の `EMIT ASYNC` 権限のみでよく、`T'` の `ANY TENANT` は不要） | 上と同じ（`EMIT ASYNC INTO` のみ対象の `EMIT ASYNC` 権限で可） | すべてのイベントを読み取れる（`T'` の `CROSS TENANT SELECT` が要る） |
 | グローバル Stream・グローバル Queue（`TENANT KEY` なし）のイベント | 読み取り・同期 `EMIT INTO`・イベント操作はできない（`INVALID_REQUEST`）。`EMIT ASYNC INTO` による非同期発行だけはできる（対象の `EMIT ASYNC` 権限が要る） | 読み書きできる（Global Shard） | 読み取れない（`INVALID_REQUEST`） |
 | `system.*`（カタログ定義ビュー・クラスタ全体稼働ビュー） | 参照できない（`INVALID_REQUEST`） | `Query` RPC でのみ全行を参照できる（対象の `SELECT` 権限が要る。[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)） | 参照できない（`INVALID_REQUEST`） |
 | `system.*`（テナント別ビュー：`table_tenants`・`trail_tenants`・`stream_tenants`・`queue_tenants`・`consumer_tenants`） | `Query` RPC でのみ指定した `(T, id)` の行を参照できる（担当 Tenant Shard。対象の `SELECT` 権限が要る） | 参照できない（`INVALID_REQUEST`） | すべてのテナントの行を参照できる（`monitor` または `admin` ロールが要る） |
 | `system.*`（テナント横断専用運用ビュー：`tenant_fences`・`tenant_stats`・`outbox`） | 参照できない（`INVALID_REQUEST`） | 参照できない（`INVALID_REQUEST`。暗黙の全シャード走査は行わず `CROSS TENANT` を要求する） | 全シャードを横断してすべての行を参照できる（`monitor` または `admin` ロールが要る） |
-| `system.*`（デュアルパーティション状態ビュー：`auto_increments`・`jobs`） | 指定した `(T, id)` の行だけを参照できる（担当 Tenant Shard。対象の `SELECT` 権限が要り、`jobs` はテナント縛り JWT 不可。`auto_increments` のみトランザクション内も可） | 非テナント領域（`auto_increments` は Global Shard、`jobs` は Meta Shard と Global Shard）の `tenant IS NULL` の行だけを参照できる（Tenant Shard へのファンアウトは行わない。対象の `SELECT` 権限が要り、`auto_increments` のみトランザクション内も可） | 非テナント領域と全 Tenant Shard を横断してすべての行を参照できる（`monitor` または `admin` ロールが要る） |
+| `system.*`（デュアルパーティション状態ビュー：`auto_increments`・`jobs`） | 指定した `(T, id)` の行だけを参照できる（担当 Tenant Shard。対象の `SELECT` 権限が要り、`auto_increments` のみ読み取り専用トランザクション内も可） | 非テナント領域（`auto_increments` は Global Shard、`jobs` は Meta Shard と Global Shard）の `tenant IS NULL` の行だけを参照できる（Tenant Shard へのファンアウトは行わない。対象の `SELECT` 権限が要り、`auto_increments` のみ読み取り専用トランザクション内も可） | 非テナント領域と全 Tenant Shard を横断してすべての行を、`Query` RPC で参照できる（`monitor` または `admin` ロールが要る） |
 
 * **`CROSS TENANT` クエリの成立条件とシステムビューの RPC 境界：**
-  * `CROSS TENANT <query>`（および `EXPLAIN CROSS TENANT <query>`）は、`tenant` を省略した `Query` RPC でのみ実行でき、文の中に `TENANT KEY` を持つテーブル・Trail・Stream・Queue・Consumer（`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）または横断対応の `system.*` ビュー（テナント別ビュー・テナント横断専用運用ビュー・デュアルパーティション状態ビュー）を **1 つ以上**参照していなければならない。`ExecuteTx`・`Transaction`・`ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Control` で送った場合、`tenant` を指定した `Query` で送った場合、上記の横断対象を 1 つも参照しない場合、非公開 `GLOBAL` オブジェクトまたはモード ② 専用の `system.*` ビュー（カタログ定義ビュー・クラスタ全体稼働ビュー）を混在させた場合、または `page_size > 0`（[ページング](api.ja.md#ページング)）を指定した場合は、すべてエラー（`INVALID_REQUEST`）とする。
-  * `system.*` システムビューは競合範囲を持たないため、単一データシャードのスナップショット上に実体を持つ `system.auto_increments`（モード ① およびモード ②）を除き、すべて読み取り専用の `Query` RPC 専用とする（`ExecuteTx`・`Transaction`・`ExecuteCatalogTx` で参照した場合は `INVALID_REQUEST`）。また `Watch` RPC はモード ① およびモード ② のうち OCC の競合履歴を持つ対象だけを受け付け、`CROSS TENANT <query>`（モード ③）・`FROM <consumer>`・`FROM <queue>`・`completed_events()`・`system.*` ビューのすべてを `INVALID_REQUEST` で拒否する（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
+  * `CROSS TENANT [EXCLUDING FENCED] <query>`（およびその `EXPLAIN`）は、`tenant` を省略した `Query` RPC でのみ実行でき、文の中に `TENANT KEY` を持つテーブル・Trail・Stream・Queue・Consumer（`unsettled_events()`・`scheduled_events()`・`dead_letters()`・`completed_events()` を含む）または横断対応の `system.*` ビュー（テナント別ビュー・テナント横断専用運用ビュー・デュアルパーティション状態ビュー）を **1 つ以上**参照していなければならない（`EXCLUDING FENCED` はユーザーの `TENANT KEY` オブジェクトを参照し `system.*` ビューを参照しない横断クエリでのみ指定でき、`system.*` ビューを含むクエリに指定した場合は `INVALID_REQUEST` とする）。`ExecuteTx`・`Transaction`・`ExecuteCatalogTx`・`StartJob`・`ControlJob`・`Control` で送った場合、`tenant` を指定した `Query` で送った場合、上記の横断対象を 1 つも参照しない場合、非公開 `GLOBAL` オブジェクトまたはモード ② 専用の `system.*` ビュー（カタログ定義ビュー・クラスタ全体稼働ビュー）を混在させた場合、または `page_size > 0`（[ページング](api.ja.md#ページング)）を指定した場合は、すべてエラー（`INVALID_REQUEST`）とする。
+  * `system.*` システムビューは競合範囲を持たないため、単一データシャードの KV MVCC スナップショット上に永続論理状態を持つ `system.auto_increments`（モード ① およびモード ②、`Query` と `read_only = true` の読み取り専用トランザクションで参照可）を除き、すべて読み取り専用の `Query` RPC 専用とする（書き込み可能な `ExecuteTx`・`Transaction` および `ExecuteCatalogTx` では `system.auto_increments` を含むすべての `system.*` ビューが `INVALID_REQUEST`）。また `Watch` RPC はモード ① およびモード ② のうち OCC の競合履歴を持つ対象だけを受け付け、`CROSS TENANT` クエリ（モード ③）・`unsettled_events()`・`completed_events()`・`system.*` ビューのすべてを `INVALID_REQUEST` で拒否する（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
 * 横断の読み取り権限は、文が参照する `TENANT` オブジェクトが宣言するすべてのテナント型に対する `CROSS TENANT SELECT`（および各オブジェクトの `SELECT`）、ならびに横断対応の `system.*` ビューを参照する場合は `monitor` または `admin` ロールである（[権限](security.ja.md#権限)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。1 つでも足りなければエラー（`PERMISSION_DENIED`）とし、対象を黙って絞ることはしない。
 * **横断 `Query` における相関サブクエリの規則：** `CROSS TENANT` クエリの中で `TENANT KEY` テーブルまたは `TENANT KEY` Trail を読む相関サブクエリ（選択リストや `WHERE` のスカラーサブクエリ、`EXISTS`、`IN (SELECT ...)`、`ARRAY(SELECT ...)`）を書く場合、内側の対象の `TENANT KEY` 列が、そのサブクエリの `WHERE` 句の最上位の `AND` 項で外側の式（同じテナント型）と `=` で結ばれていなければならない（例：`WHERE inner_tbl.shop = outer_row.shop AND ...`）。満たさない相関サブクエリは、外側 1 行ごとに全シャード走査が走るのを構造的に防ぐためエラー（`INVALID_REQUEST`）とする。`tenant` を指定した `Query` では内側も同じ単一テナントに固定されるため不要であり、`SHARED` テーブルを読む相関サブクエリは各ノードのローカル `RefKV` 読み取りなのでこの制約を受けない。
-* 単一テナントのデータやイベントを対象とするすべての直接読み書き・決着・リース延長操作（単一テナントの `SELECT` とページング、`PURGE TENANT`、`PURGE SUBJECT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE TRAIL`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、同期 `EMIT INTO`、`CANCEL`、決着、`Extend`、`INSERT INTO <consumer|queue>`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、単一テナントの `StartJob` による DML ジョブ登録と `ControlJob` によるその状態操作）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Tenant Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
+* 単一テナントのデータやイベントを対象とするすべての直接読み書き・決着・リース延長・単一テナント購読・ジョブ操作（単一テナントの `SELECT` とページング、`PURGE TENANT`、`PURGE SUBJECT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE TRAIL`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、同期 `EMIT INTO`、`CANCEL`、決着、`Extend`、`SubscribeInit.tenant` を指定した単一テナントの `Consume`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、単一テナントの `StartJob` による DML ジョブ登録と `ControlJob` によるその状態操作）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Tenant Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
 * `TENANT KEY` の列の値は、`UPDATE` で変更できない。変更しようとした場合はエラー（`INVALID_REQUEST`）とする。
 * `PURGE TENANT` の対象となるデータはすべて 1 つの Tenant Shard に存在するため、シャードをまたぐ 2 相コミットなしで 1 シャード内のトランザクションとして確定する。
 
@@ -273,9 +278,9 @@ GROUP BY workspace_id;
 トランザクションに `tenant = (T, id)` を指定したときの各文の規則は次のとおりとする。
 
 * **`INSERT`（テナント型 `T` の `TENANT KEY` テーブル・Trail）：** `TENANT KEY` の列を省略すると、トランザクションの `id` が自動で設定される。明示した値が `id` と異なる場合は `TENANT_MISMATCH`（`NULL` は `NOT_NULL_VIOLATION`）とする。
-* **同期 `EMIT INTO`、`INSERT INTO <consumer|queue>`、および `INSERT INTO dead_letters()`（テナント型 `T` の `TENANT KEY` Stream・Queue およびその Consumer）：** `TENANT KEY` の列を省略すると、トランザクションの `id` が自動で設定される。明示した値が `id` と異なる場合は `TENANT_MISMATCH`（`NULL` は `NOT_NULL_VIOLATION`）とする。
+* **同期 `EMIT INTO`、および `INSERT INTO dead_letters()`（テナント型 `T` の `TENANT KEY` Stream・Queue およびその Consumer）：** `TENANT KEY` の列を省略すると、トランザクションの `id` が自動で設定される。明示した値が `id` と異なる場合は `TENANT_MISMATCH`（`NULL` は `NOT_NULL_VIOLATION`）とする。
 * **非同期 `EMIT ASYNC INTO`：** 対象が `TENANT KEY` Stream・Queue の場合は、同じテナント型 `T` であっても宛先の `TENANT KEY` 列を省略できず（省略は `INVALID_REQUEST`、`NULL` は `NOT_NULL_VIOLATION`）、任意の宛先テナント ID を指定できる（`TENANT_MISMATCH` にはならない。[パーティションをまたぐ非同期発行（`EMIT ASYNC INTO`）](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）。
-* **`PURGE TENANT [FORCE [KEEP OUTBOX DEDUP]]` / `FENCE TENANT [REPLACE]` / `UNFENCE TENANT [FORCE]`：** トランザクションの `tenant = (T, id)` が指すその単一テナント全体を対象とする（SQL 文中にテナント型やテナント ID は重ねて書かない）。`PURGE TENANT` にはテナント型 `T` の `PURGE` 権限、`FENCE TENANT` と `UNFENCE TENANT` にはテナント型 `T` の `FENCE` 権限を要し（`ANY TENANT` は不要）、テナントに縛られた JWT からはいずれも実行できない（`PERMISSION_DENIED`。[権限](security.ja.md#権限)）。
+* **`PURGE TENANT [FORCE]` / `FENCE TENANT [REPLACE <式> | FORCE]` / `UNFENCE TENANT [FORCE]`：** トランザクションの `tenant = (T, id)` が指すその単一テナント全体を対象とする（SQL 文中にテナント型やテナント ID は重ねて書かない）。`PURGE TENANT` にはテナント型 `T` の `PURGE` 権限、`FENCE TENANT` と `UNFENCE TENANT` にはテナント型 `T` の `FENCE` 権限を要する（非束縛認証情報では `ANY TENANT` は不要、`(T, id)` に縛られた JWT でもロールに該当権限があれば自身の `(T, id)` に対して実行できる。[権限](security.ja.md#権限)）。
 * **`CANCEL`：** 同じテナント `(T, id)` の、まだ見えていないイベントだけを取り消せる（対象 Stream または Queue の `EMIT` 権限を要する）。
 * **`ACK` / `NAK` / `DEFER` / `TERM`：** 同じテナント `(T, id)` のイベントだけを決着できる（対象 Consumer または Queue の `CONSUME` 権限を要する。[権限](security.ja.md#権限)）。
 * 別のテナント（別のテナント型または別のテナント ID）のイベントやグローバル Stream・グローバル Queue のイベントの `receipt` を含めた場合は、エラー（`TENANT_MISMATCH`）とし、トランザクション全体をアボートする。
@@ -287,10 +292,10 @@ GROUP BY workspace_id;
 
 | 対象の Stream / Queue と文 | 送り方 | 対象 | `CROSS TENANT SELECT` 権限 |
 | --- | --- | --- | --- |
-| グローバル Stream / Queue / Consumer（`TENANT KEY` なし）の `FROM <stream>`、`scheduled_events()`、`dead_letters()`（`Query` またはトランザクション）、ならびに `Query` および読み取り専用 `Transaction` 専用の `FROM <consumer>`、`FROM <queue>`、`completed_events()` | 通常の `Query` または Global Shard の読み取り専用 `Transaction`（前 3 つは書き込みトランザクションも可） | グローバル Stream / Queue / Consumer のイベント（Global Shard） | 要らない |
-| グローバル Stream / Queue / Consumer の同期 `EMIT INTO`、`INSERT INTO <consumer\|queue>`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`TRIGGER SCHEDULE`、`CANCEL`、決着 | 書き込みトランザクション（Global Shard） | グローバル Stream / Queue / Consumer のイベント（`TENANT KEY` オブジェクトの `receipt` は `TENANT_MISMATCH`） | 要らない |
-| `TENANT KEY` Stream / Queue / Consumer（テナント型 `T`）の `FROM <target>`、`scheduled_events()`、`dead_letters()`、`completed_events()` | `Query` RPC の `CROSS TENANT <query>` | その対象の全テナントのイベント（`WHERE` の `TENANT KEY` 列条件で対象範囲を絞れる） | `T` に対する `CROSS TENANT SELECT` が常に要る（イベントの有無や `WHERE` 条件によらず静的に判定する） |
-| `TENANT KEY` Stream / Queue / Consumer（テナント型 `T`）への通常 SQL 読み取り・同期 `EMIT INTO`・`INSERT INTO <consumer\|queue>`・`INSERT INTO dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`・`SEEK CONSUMER`・`TRUNCATE` | テナント未指定の通常 `Query` またはトランザクション | 実行できない（`INVALID_REQUEST`）。単一テナントの `tenant` を指定して送る（非同期発行は `EMIT ASYNC INTO`、横断読取は `CROSS TENANT <query>` を使う） | — |
+| グローバル Stream / Queue / Consumer（`TENANT KEY` なし）の `FROM <stream>`、`scheduled_events()`、`dead_letters()`（`Query`・トランザクション・`Watch`）、ならびに `Query` および読み取り専用トランザクション専用の `unsettled_events()`、`completed_events()` | 通常の `Query` または Global Shard の読み取り専用トランザクション（前 3 つは書き込みトランザクション・`Watch` も可） | グローバル Stream / Queue / Consumer のイベント（Global Shard） | 要らない |
+| グローバル Stream / Queue / Consumer の同期 `EMIT INTO`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、`TRIGGER SCHEDULE`、`CANCEL`、決着 | 書き込みトランザクション（Global Shard） | グローバル Stream / Queue / Consumer のイベント（`TENANT KEY` オブジェクトの `receipt` は `TENANT_MISMATCH`） | 要らない |
+| `TENANT KEY` Stream / Queue / Consumer（テナント型 `T`）の `FROM <stream>`、`unsettled_events()`、`scheduled_events()`、`dead_letters()`、`completed_events()` | `Query` RPC の `CROSS TENANT [EXCLUDING FENCED] <query>` | その対象の全テナントのイベント（`WHERE` の `TENANT KEY` 列条件で対象範囲を絞れる） | `T` に対する `CROSS TENANT SELECT` が常に要る（イベントの有無や `WHERE` 条件によらず静的に判定する） |
+| `TENANT KEY` Stream / Queue / Consumer（テナント型 `T`）への通常 SQL 読み取り・同期 `EMIT INTO`・`INSERT INTO dead_letters()`・`REDRIVE`・`DELETE FROM dead_letters()`・`SEEK CONSUMER`・`TRUNCATE` | テナント未指定の通常 `Query` またはトランザクション | 実行できない（`INVALID_REQUEST`）。単一テナントの `tenant` を指定して送る（非同期発行は `EMIT ASYNC INTO`、横断読取は `CROSS TENANT [EXCLUDING FENCED] <query>` を使う） | — |
 | `PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT` | テナント未指定トランザクション | 実行できない（`INVALID_REQUEST`）。リクエストの `tenant` を指定して送る | — |
 
 * `TENANT KEY` の有無はスキーマ定義だけで静的に決まるため、イベントが 0 件かどうかに応じて権限エラーの有無が変わることはない。テナントを使わないアプリは、`GLOBAL` テーブル・非テナント Trail とグローバル Stream・グローバル Queue を使うことで、横断の権限なしに Global Shard に対するすべての文を書ける。
@@ -298,22 +303,22 @@ GROUP BY workspace_id;
 
 ### トランザクションの外の RPC
 
-`ExecuteCatalogTx`、`Consume`、`Control` はリクエストに `tenant` フィールドを持たない（`StartJob` と `ControlJob` は任意の `tenant` を持ち、単一リースの期限を延ばす `Extend` はリクエストに `tenant` と `oneof target { delivery, scheduled }` を持って `receipt` の有効性に依存せずカタログと `tenant` だけで静的に認可を判定する）。
+`ExecuteCatalogTx`、`ApplyMigration`、`DryRunMigrations`、`Control` はリクエストに `tenant` フィールドを持たない（`StartJob`、`ControlJob`、および `Consume` の開始メッセージ `SubscribeInit` は任意の `tenant` を持ち、単一リースの期限を延ばす `Extend` はリクエストに `tenant` と `oneof target { delivery, scheduled }` を持って `receipt` の有効性に依存せずカタログと `tenant` だけで静的に認可を判定する）。
 
 | RPC | 対象の種別 | 縛られていない（必要なテナント型の `ANY TENANT` を持つ） | 縛られていない（必要なテナント型の `ANY TENANT` を持たない） | JWT がテナント `(T_jwt, id_jwt)` に縛られている |
 | --- | --- | --- | --- | --- |
-| `ExecuteCatalogTx` | DDL・認証と権限 | 各文の権限で実行できる | 各文の権限で実行できる | 断る（Meta Shard は単一テナントの外にあるため） |
-| `StartJob` | DDL ジョブ・単一パーティションまたは全テナント横断の DML ジョブ | 各文の権限で登録できる | 非テナント対象のジョブだけを登録できる。`TENANT KEY (T)` 対象のジョブは断る | 断る（バックグラウンドジョブ管理はテナント非束縛専用のため） |
-| `ControlJob` | 登録済みジョブの状態操作（`PAUSE` / `RESUME` / `KILL JOB`） | `tenant` 指定で単一テナント DML ジョブ、`tenant` 省略で非テナントジョブを（対象権限または `admin` があれば）操作できる | `tenant` 省略の非テナントジョブのうち非テナント対象のものだけを操作できる。`tenant = (T, id)` 指定と `TENANT KEY (T)` 横断 DML ジョブは断る | 断る（バックグラウンドジョブ管理はテナント非束縛専用のため） |
-| `Consume` | `TENANT KEY` Stream 上の Consumer、または `TENANT KEY` Queue（テナント型 `T`） | その対象のすべてのテナントのイベントを受け取る | 断る（未処理イベントの有無によらず静的に判定する） | 断る（配信ストリームを認証情報で絞らないため） |
-| `Consume` | グローバル Stream 上の Consumer、またはグローバル Queue | 受け取る | 受け取る（`ANY TENANT` は不要） | 断る（Global Shard は単一テナントの外にあるため） |
+| `ExecuteCatalogTx`、`ApplyMigration`、`DryRunMigrations` | DDL・認証と権限・マイグレーション | 各文の権限（マイグレーションは `admin`）で実行できる | 各文の権限（マイグレーションは `admin`）で実行できる | 断る（Meta Shard は単一テナントの外にあるため） |
+| `StartJob` | DDL ジョブ・単一パーティションまたは全テナント横断の DML ジョブ | 各文の権限（DML ジョブでは枠占有対象の `JOB` 権限を含む）で登録できる | 非テナント対象のジョブだけを登録できる。`TENANT KEY (T)` 対象のジョブは断る | `tenant = (T_jwt, id_jwt)` の単一テナント DML ジョブだけを（対象の DML 権限と `JOB` 権限があれば）登録できる。別テナントまたは `tenant` 省略は断る |
+| `ControlJob` | 登録済みジョブの状態操作（`PAUSE` / `RESUME` / `KILL JOB`） | `tenant` 指定で単一テナント DML ジョブ、`tenant` 省略で非テナントジョブを（対象権限＋`JOB` 権限、または `admin` があれば）操作できる | `tenant` 省略の非テナントジョブのうち非テナント対象のものだけを操作できる。`tenant = (T, id)` 指定と `TENANT KEY (T)` 横断 DML ジョブは断る | `tenant = (T_jwt, id_jwt)` の単一テナント DML ジョブだけを（対象の DML 権限＋`JOB` 権限、または `admin` があれば）操作できる。別テナントまたは `tenant` 省略は断る |
+| `Consume` | `TENANT KEY` Stream 上の Consumer、または `TENANT KEY` Queue（テナント型 `T`） | `SubscribeInit.tenant` 省略ですべてのテナントのイベントを、指定でその単一テナントのイベントを受け取る | 断る（未処理イベントの有無によらず静的に判定する） | `SubscribeInit.tenant = (T_jwt, id_jwt)` を指定したときだけ（`CONSUME` 権限があれば）その単一テナントのイベントを受け取る。`tenant` 省略または別テナントは断る |
+| `Consume` | グローバル Stream 上の Consumer、またはグローバル Queue | `SubscribeInit.tenant` 省略で受け取る（`tenant` 指定は `INVALID_REQUEST`） | `SubscribeInit.tenant` 省略で受け取る（`ANY TENANT` は不要） | 断る（Global Shard は単一テナントの外にあるため） |
 | `Extend` | `delivery`（Consumer / Queue）または `scheduled`（Stream / Queue） | `TENANT KEY` 対象（テナント型 `T`）およびグローバル対象のリースを（対象権限があれば）延長できる | グローバル対象のリースだけを（対象権限があれば）延長できる。`TENANT KEY` 対象は断る | `tenant = (T_jwt, id_jwt)` の `TENANT KEY` 対象だけを（`delivery` は `CONSUME`、`scheduled` は `EMIT` 権限があれば）延長できる。別テナントまたはグローバル対象は断る |
 | `Control` | クエリ・`Watch`・クラスタ・Consumer・Queue・Schedule・Outbox・Background | 各文の権限（対象の `PAUSE` または `admin`）で実行できる | 各文の権限（対象の `PAUSE` または `admin`）で実行できる | 断る |
 
 * 断る場合は、`PERMISSION_DENIED` を返す。
-* `Consume` は、配信するイベントを認証情報によって絞らない（`TN-3`）。`TENANT KEY` 付きの Consumer または Queue では購読開始時に対象の `CONSUME` 権限とテナント型 `T` に対する `ANY TENANT` を確かめ、購読の途中でいずれかが取り消された場合はストリームを `PERMISSION_DENIED` で切る。
+* `Consume` は、配信するイベントを認証情報によって黙って絞らない（`TN-3`）。どの範囲のイベントを購読するかは `SubscribeInit.tenant` の有無だけで決まる。`TENANT KEY` 付きの Consumer または Queue では、`SubscribeInit.tenant` を省略した場合は全テナントの共通購読となり（テナント非束縛かつテナント型 `T` に対する `ANY TENANT` と対象の `CONSUME` 権限が必須）、`SubscribeInit.tenant = (T, id)` を指定した場合は担当 Tenant Shard 1 つに直結してその単一テナントのイベントだけを配信する（非束縛の `T` に対する `ANY TENANT` または `(T, id)` に縛られた JWT と、対象の `CONSUME` 権限が必須。`FENCE TENANT` 中もストリームは切断せず一時的に配信対象から外し、`UNFENCE TENANT` 後に自動再開する）。購読の途中で必要な権限が取り消された場合はストリームを `PERMISSION_DENIED` で切る。
 * `Extend` は、`receipt` の照合より前にカタログ上で対象の存在・パーティション軸の一致・対象権限（`delivery` は Consumer / Queue の `CONSUME`、`scheduled` は Stream / Queue の `EMIT`）・認証情報のスコープ（テナント非束縛では `TENANT KEY` 対象のテナント型に対する `ANY TENANT`、テナント束縛 JWT `(T_jwt, id_jwt)` ではリクエストの `tenant` が `(T_jwt, id_jwt)` に一致すること）を静的に確かめる（[配信と順序](consumers.ja.md#receipt)、[未可視イベントの `receipt` と `EXTEND`](streams.ja.md#未可視イベントの-receipt-と-extend)）。
-* `ControlJob` と `Control` の文はいずれもテナント非束縛の認証情報のみが実行でき（テナントに縛られた JWT はロールにかかわらず入口で `PERMISSION_DENIED`）、権限は登録・実行した認証情報本人かどうか（所有者）ではなく現在のロールの権限だけで判断する。`ControlJob` は `tenant = (T, id)` 指定時に `T` の `ANY TENANT` を入口で確かめ、宛先スコープ内のジョブに対する操作権限を持たない場合はそのスコープの `system.jobs` の閲覧権限があれば `PERMISSION_DENIED`、なければ存在しない ID と同じ `OBJECT_NOT_FOUND` を返す（[状態と操作](jobs.ja.md#状態と操作)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。`Control` の各文は文ごとに対象オブジェクトの `PAUSE` 権限または `admin` ロールだけを直接確かめ、`KILL QUERY` および `KILL WATCH` を含む `admin` 専用の文では非 `admin` からの呼び出しを対象の有無によらず入口で `PERMISSION_DENIED` とする（[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[`system.watches` と `KILL WATCH`](system-views.ja.md#systemwatches-と-kill-watch)）。
+* `ControlJob` は、権限を登録・実行した認証情報本人かどうか（所有者）ではなく現在のロールの権限だけで判断する。`tenant = (T, id)` 指定時は入口のスコープ検査（非束縛の `T` に対する `ANY TENANT`、または `(T, id)` に縛られた JWT）を確かめ、宛先スコープ内のジョブに対する操作権限を持たない場合はそのスコープの `system.jobs` の閲覧権限があれば `PERMISSION_DENIED`、なければ存在しない ID と同じ `OBJECT_NOT_FOUND` を返す（[状態と操作](jobs.ja.md#状態と操作)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。`Control` の文はいずれもインスタンス・シャード横断のためテナント非束縛の認証情報のみが実行でき（テナントに縛られた JWT はロールにかかわらず入口で `PERMISSION_DENIED`）、文ごとに対象オブジェクトの `PAUSE` 権限または `admin` ロールだけを直接確かめ、`KILL QUERY` および `KILL WATCH` を含む `admin` 専用の文では非 `admin` からの呼び出しを対象の有無によらず入口で `PERMISSION_DENIED` とする（[`system.queries` と `KILL QUERY`](system-views.ja.md#systemqueries-と-kill-query)、[`system.watches` と `KILL WATCH`](system-views.ja.md#systemwatches-と-kill-watch)）。
 
 ### 対話型トランザクションでの指定
 
@@ -330,7 +335,7 @@ BEGIN FOR TENANT workspace_id '019512ef-0000-7000-8000-000000000001';
 COMMIT;
 ```
 
-* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN` で Global Shard の `Transaction` RPC を、`BEGIN FOR TENANT <型名> '<テナント ID>'` で指定テナントの `Transaction` RPC を開始し（`READ ONLY` を付けた場合は `BeginTx.read_only = true` の[読み取り専用の対話型トランザクション](transactions.ja.md#読み取り専用の対話型トランザクション)として開始し）、`COMMIT` または `ROLLBACK` でそれを終える。また、`BEGIN CATALOG` は後続の即座に完了する DDL・認証と権限の文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として原子的に確定する（`ROLLBACK` は溜めた文を破棄し、`START JOB` は `BEGIN` / `BEGIN CATALOG` の外で単発の `StartJob` として送る。[API](api.ja.md)、[CLI](cli.ja.md#osmia-sql)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。
+* この 3 つは `osmia sql` への指示であり、SQL としてサーバーに送られることはない。`osmia sql` は、`BEGIN` で Global Shard の `Transaction` RPC を、`BEGIN FOR TENANT <型名> '<テナント ID>'` で指定テナントの `Transaction` RPC を開始し（`READ ONLY` を付けた場合は `BeginTx.read_only = true` の[読み取り専用のトランザクション](transactions.ja.md#読み取り専用のトランザクション)として開始し）、`COMMIT` または `ROLLBACK` でそれを終える。また、`BEGIN CATALOG` は後続の即座に完了する DDL・認証と権限の文をクライアント側で溜め、`COMMIT` で 1 回の `ExecuteCatalogTx` として原子的に確定する（`ROLLBACK` は溜めた文を破棄し、`START JOB` と `EXTEND ON` は `BEGIN` / `BEGIN CATALOG` の外でそれぞれ単発の `StartJob` と `Extend` として送る。[API](api.ja.md)、[CLI](cli.ja.md#osmia-sql)）。`<型名>` はテナント型の名前（`<名前空間>.<型名>`、または `public` の `<型名>`）で書き、テナント ID は正規形式の文字列リテラルで書く。
 * サーバーに `BEGIN`、`COMMIT`、`ROLLBACK` を送った場合はエラー（`INVALID_REQUEST`）とし、`ExecuteTx`、`Transaction`、`ExecuteCatalogTx`、または `StartJob` の API を使うよう伝える。
 * テナントは、トランザクションの開始時に一度だけ指定する。接続ごとの変数としてテナントを途中で切り替える仕組みは設けない。
 
@@ -360,7 +365,7 @@ TRUNCATE TABLE <テーブル>;
 TRUNCATE TRAIL <trail>;
 TRUNCATE STREAM <stream>;
 TRUNCATE QUEUE <queue>;
-PURGE TENANT [FORCE [KEEP OUTBOX DEDUP]];
+PURGE TENANT [FORCE];
 ```
 
 ```sql
@@ -375,9 +380,6 @@ PURGE TENANT;
 
 -- 未完了のイベントや送信 Outbox ごと強制的にテナントを消す（24 時間以内の物理消去対象）
 PURGE TENANT FORCE;
-
--- 単一テナントの上書き復元のため受信重複排除記録だけを残してデータを消す
-PURGE TENANT FORCE KEEP OUTBOX DEDUP;
 ```
 
 * `TRUNCATE TABLE`、`TRUNCATE TRAIL`、`TRUNCATE STREAM`、`TRUNCATE QUEUE` は、そのトランザクションが対象とする 1 パーティション内のデータだけを消す（全テナントを一括で消す操作は持たない）。
@@ -387,24 +389,24 @@ PURGE TENANT FORCE KEEP OUTBOX DEDUP;
 * 他のテーブルの**強制リンク**（`LINK ... ENFORCED`）が指すテーブルの `TRUNCATE TABLE` は、エラー（`DEPENDENTS_EXIST`）とする（`ENFORCED` を付けない既定の `LINK` は `TRUNCATE TABLE` を止めない）。`metadata` は、行の削除と同じく、指している強制リンクを示す（[リンクの検査](tables.ja.md#リンクの検査)）。ただし、同じトランザクションが、強制リンクで指しているテーブルのそれぞれを先に `TRUNCATE TABLE` していれば、成功する。その `TRUNCATE TABLE` の範囲は、このテーブルの範囲を含み、その後に、そのテーブルへ行を書いていてはならない。
   * 例：テストのためにデータを空にする場合は、子のテーブルを先に、親のテーブルを後に `TRUNCATE TABLE` する。
 * `TRUNCATE STREAM` はまだ見えていないイベント、その Stream の Consumer の DLQ にあるイベント、および完了イベントの記録（`completed_events()`）も消し、`TRUNCATE QUEUE` は待機・処理中の可視イベント、まだ見えていないイベント、DLQ イベント、および完了イベントの記録を一括で消して有効だった `receipt` を失効させる（他シャードや自シャードの送信 Outbox に残っている未配送の `EMIT ASYNC INTO` イベントまでは消さない）。
-* **`PURGE TENANT [FORCE [KEEP OUTBOX DEDUP]]` の対象・権限・ドレイン確認・消去範囲：**
-  * 対象テナントはリクエストの `tenant = (T, id)` だけで決まる（`tenant` を省いたリクエストや `EXPLAIN` 付きは `INVALID_REQUEST`、`FORCE` なしの `KEEP OUTBOX DEDUP` は `SQL_SYNTAX`）。実行にはテナントに縛られていない認証情報と対象テナント型 `T` の `PURGE` 権限を要し（`ANY TENANT` は不要、テナントに縛られた JWT からは `PERMISSION_DENIED`。[権限](security.ja.md#権限)）、コミットの時点で権限が `REVOKE` されていればアボートする。
-  * **`FORCE` を付けない場合（既定）：** `PURGE TENANT` を実行する時点の**トランザクション内状態**（同じトランザクションの前の文で行った `ACK`、`TERM`、`CANCEL`、`DELETE FROM dead_letters()` を反映し、かつ同じトランザクションの前の文で行った `EMIT`、`EMIT ASYNC INTO`、`INSERT INTO <consumer|queue>`、`INSERT INTO dead_letters()` も含めた状態）において、当該テナントに次の未完了イベントが 1 件も残っていないことを確かめる。
+* **`PURGE TENANT [FORCE]` の対象・権限・ドレイン確認・消去範囲：**
+  * 対象テナントはリクエストの `tenant = (T, id)` だけで決まる（`tenant` を省いたリクエスト・読み取り専用トランザクション・`EXPLAIN` 付きは `INVALID_REQUEST`）。実行には対象テナントへの到達スコープ（テナント非束縛、または `(T, id)` に縛られた JWT）と対象テナント型 `T` の `PURGE` 権限を要し（非束縛認証情報では `ANY TENANT` は不要。[権限](security.ja.md#権限)）、コミットの時点で権限が `REVOKE` されていればアボートする。
+  * **`FORCE` を付けない場合（既定）：** `PURGE TENANT` を実行する時点の**トランザクション内状態**（同じトランザクションの前の文で行った `ACK`、`TERM`、`CANCEL`、`DELETE FROM dead_letters()` を反映し、かつ同じトランザクションの前の文で行った `EMIT`、`EMIT ASYNC INTO`、`INSERT INTO dead_letters()` も含めた状態）において、当該テナントに次の未完了イベントが 1 件も残っていないことを確かめる。
     1. いずれかの Consumer または Queue の未処理イベント（待機・配信中・再配信待ち・先送り待ち）：`pendingCategory = 'pending'`
     2. いずれかの Consumer または Queue の DLQ にあるイベント：`pendingCategory = 'dlq'`
     3. いずれかの Stream または Queue のまだ見えていない時刻指定イベント：`pendingCategory = 'scheduled'`
     4. 当該テナントが発行し、まだ宛先へ配送完了していない送信 Outbox（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）のイベント：`pendingCategory = 'outbox'`
   * 上のいずれかが 1 件でも残っている場合は、退会通知や最終精算イベントを送り切る前に消してしまう事故を防ぐため、エラー（`TENANT_NOT_DRAINED`、`metadata` に最初に見つかった分類の `pendingCategory` とその件数 `pendingCount` を設定する。[エラー](api.ja.md#エラー)）でトランザクション全体をアボートする。
-  * **`FORCE` を付けた場合：** 上の検査を行わず、残っている未処理イベント・DLQ・未可視イベント・送信 Outbox を含めて即座に消去する。既定の `PURGE TENANT` および `PURGE TENANT FORCE` は当該テナント宛ての受信側 Outbox 重複排除記録（`inbox_dedup`）も範囲削除し、24 時間以内の完全な物理消去（`SE-8`。[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）を守る。一方、同一テナントを直後に上書き再構築する [`osmia import --tenant <型名>:<ID> --replace`](cli.ja.md#osmia-export-と-osmia-import) 向けに `PURGE TENANT FORCE KEEP OUTBOX DEDUP` を指定した場合に限り、`inbox_dedup` だけを残して遮断前後の未確認再送による二重格納（`EV-11`）を防ぐ（この場合、テナント自体は引き続き存続するため `inbox_dedup` は物理消去上限の対象外となる）。
+  * **`FORCE` を付けた場合：** 上の検査を行わず、残っている未処理イベント・DLQ・未可視イベント・送信 Outbox を含めて即座に消去する。`PURGE TENANT` および `PURGE TENANT FORCE` は当該テナントの冪等キー記録と受信側 Outbox 重複排除記録（`inbox_dedup`）も範囲削除し、24 時間以内の完全な物理消去（`SE-8`。[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）を守る（`TX-6` と `EV-11` の重複排除はいずれもそのテナントの `PURGE TENANT` までを有効範囲とする）。
   * `PURGE TENANT` が消去する対象は次のとおりである。
     * そのテナント型を `TENANT KEY` に宣言した全テーブルおよび全 Trail の該当テナントの行（Trail の未回収の `PURGE SUBJECT` Tombstone を含む）
     * そのテナント型を `TENANT KEY` に宣言した全 Stream・全 Queue の該当テナントのイベント（まだ見えていないイベント、Consumer・Queue の未決着イベント、DLQ イベント、完了イベント記録を含む）と、Consumer・Queue の配信状態
-    * 当該テナントが発行元の未配送の送信 Outbox エントリ、および（`KEEP OUTBOX DEDUP` を指定しない限り）当該テナント宛ての受信側 Outbox 重複排除記録
+    * 当該テナントが発行元の未配送の送信 Outbox エントリ、および当該テナント宛ての受信側 Outbox 重複排除記録
     * テナントごとの採番のカウンタ（`AUTO_INCREMENT` と Trail の内部連番）
     * テナントごとの監視指標（[`system.tenant_stats`](system-views.ja.md#systemtenant_stats) のそのテナントの過去の区切りと進行中の集計を含む。`PURGE TENANT` をコミットしたトランザクション自身と、それより前のスナップショットで開始した操作も記録しない）
     * そのテナントの冪等キー
     * そのテナントを指定して登録したジョブ（強制終了して、記録を消す）と、全テナント横断の DML のジョブがそのシャードに持つそのテナントの途中の進捗位置（横断ジョブ自体は止めない。[処理のしかた](jobs.ja.md#処理のしかた)）
-* 削除したイベントは、Seek や Replay でも、再投入でも現れない。処理中のイベントおよびまだ見えていないイベントの `receipt` は無効になり、決着と `CANCEL` は拒否される（`RECEIPT_INVALID`）。なお、他シャード（または Global Shard）がすでにコミットしていた `EMIT ASYNC INTO` のイベントが `PURGE TENANT` の後に到着した場合、DB はテナントの事前登録テーブルを必須としないため新しいイベントとして格納される。削除済みテナントへの遅延到着イベントを業務上無視したい場合は、受信ワーカー側でプロフィール行などの存在を確かめて `ACK` で捨てる。
+* 削除したイベントは、Seek や Replay でも、再投入でも現れない。処理中のイベントおよびまだ見えていないイベントの `receipt` は無効になり、決着と `CANCEL` は拒否される（`RECEIPT_INVALID`）。なお、他シャード（または Global Shard）がコミットしていた `EMIT ASYNC INTO` のイベントが `PURGE TENANT` の後に到着した場合、DB はテナントの事前登録テーブルを必須とせず受信重複排除記録も消去済みであるため新しいイベントとして格納される。削除済みテナントへの遅延到着イベントを業務上無視したい場合は、受信ワーカー側でプロフィール行などの存在を確かめて `ACK` で捨てる。
 * `PURGE TENANT` は、そのテナントの Fence 状態（[`FENCE TENANT` と `UNFENCE TENANT`](#fence-tenant-と-unfence-tenant)）を消さない。
 * `TRUNCATE` と `PURGE TENANT` は、読んだ範囲を持たず、コミットの時点のデータを消す（[競合の条件](transactions.ja.md#競合の条件)）。消す量は、トランザクションの書き込みの上限に数えない（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * どちらも、他の操作と同じトランザクションで確定できる。
@@ -414,35 +416,41 @@ PURGE TENANT FORCE KEEP OUTBOX DEDUP;
 ## `FENCE TENANT` と `UNFENCE TENANT`
 
 ```sql
-FENCE TENANT [REPLACE];
+FENCE TENANT [REPLACE <式> | FORCE];
 UNFENCE TENANT [FORCE];
 ```
 
 ```sql
 FENCE TENANT;
-FENCE TENANT REPLACE;
+FENCE TENANT REPLACE $fence_id;
+FENCE TENANT FORCE;
 UNFENCE TENANT;
 UNFENCE TENANT FORCE;
 ```
 
-単一テナントの上書き復元（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import)）や保守の間、リクエストの `tenant` で指定した 1 つのテナントに対する通常の読み書きと配信をその担当 Tenant Shard 上で一時的に遮断し、`fence_token` を持つ操作だけを通す（他のテナントと Global Shard には一切影響しない）。
+単一テナントの上書き復元（[`osmia export` と `osmia import`](cli.ja.md#osmia-export-と-osmia-import)）や保守の間、リクエストの `tenant` で指定した 1 つのテナントに対する通常の読み書きと配信をその担当 Tenant Shard 上で一時的に遮断し、`fence_token` を持つ操作だけを通す（他のテナントと Global Shard には影響しない）。
 
-* 対象テナントはリクエストの `tenant = (T, id)` だけで決まる（`tenant` を省いたリクエストや `EXPLAIN` 付きは `INVALID_REQUEST`）。
-* 実行にはテナントに縛られていない認証情報と対象テナント型 `T` の `FENCE` 権限を要し（`ANY TENANT` は不要、テナントに縛られた JWT からは常に `PERMISSION_DENIED` で拒否する。[権限](security.ja.md#権限)）、コミットしたときは対象テナント（`tenant_type`・`tenant`）を含む監査イベントを出力する（[監査](security.ja.md#監査)、[監査](errors-and-logs.ja.md#監査)）。
-* **`fence_token` の正規形式と `FENCE TENANT` の振る舞い：**
+* 対象テナントはリクエストの `tenant = (T, id)` だけで決まる（`tenant` を省いたリクエスト・読み取り専用トランザクション・`EXPLAIN` 付きは `INVALID_REQUEST`）。
+* 実行には対象テナントへの到達スコープ（テナント非束縛、または `(T, id)` に縛られた JWT）と対象テナント型 `T` の `FENCE` 権限を要し（非束縛認証情報では `ANY TENANT` は不要。[権限](security.ja.md#権限)）、コミットしたときは対象テナント（`tenant_type`・`tenant`）を含む監査イベントを出力する（[監査](security.ja.md#監査)、[監査](errors-and-logs.ja.md#監査)）。
+* **`fence_token` の正規形式・公開識別子 `fence_id`・`FENCE TENANT` の振る舞い：**
   * `fence_token` の値は、接頭辞 `osmia_fence_` に 32 バイト（256 ビット）の暗号論的乱数のパディングなし RFC 4648 base64url 符号化（`[A-Za-z0-9_-]{43}`、末尾文字の未使用下位 2 ビットが `0` である正規形のみ）を続けた固定 55 バイトの ASCII 文字列とする（[`osmia auth keygen --fence`](cli.ja.md#osmia-auth)、[`osmia import --replace`](cli.ja.md#osmia-export-と-osmia-import)、または[公式 SDK](sdk.ja.md#接続認証機能レベル)がトランザクション開始前に手元で生成する。認証トークンや JWT とは接頭辞で区別される）。リクエスト（[gRPC サービス定義](api.ja.md#grpc-サービス定義)）に空でない `fence_token` を指定し、かつこの正規形式を満たさない場合は、エラー（`INVALID_VALUE`）とする。
-  * `FENCE TENANT` を実行するトランザクション（`ExecuteTxRequest` または対話型 `BeginTx`）は、リクエストの `fence_token` に正規形式の値を必ず指定して送る（空の場合は `INVALID_REQUEST`）。DB はトランザクションの中で `fence_token` を生成せず、文の結果の行も返さない（`FENCE TENANT` と `UNFENCE TENANT` はいずれも 0 行を返し、[冪等キー](transactions.ja.md#冪等キーidempotency_key)による再送でも同じ応答を返す）。
-  * 対象テナントがまだ Fence されていない場合、`REPLACE` を付けた場合、またはリクエストの `fence_token` が現在の有効な記録と一致する場合は、リクエストの `fence_token` の SHA-256 ダイジェストだけを担当 Tenant Shard に記録して成功する（すでに同じ `fence_token` で Fence されている場合は再採番せずそのまま遮断状態を維持する）。すでに別の `fence_token` で Fence されているテナントに対して `REPLACE` を付けずに実行した場合は、エラー（`TENANT_FENCED`）とする。
-  * `REPLACE` で新しい `fence_token` に置き換えると、前の `fence_token` はコミットと同時に無効になる。呼び出し側が新しく生成した `fence_token` をリクエストに添えて `FENCE TENANT REPLACE` と `PURGE TENANT FORCE`（単一テナントの上書き復元では `PURGE TENANT FORCE KEEP OUTBOX DEDUP`）を同じ一括トランザクションに並べることで、古い復元プロセスの `fence_token` の失効と途中データの消去を原子的に確定でき、通信断による自動やり直しでも手元の `fence_token` が失われない。
+  * `FENCE TENANT` を実行するトランザクション（`ExecuteTxRequest` または対話型 `BeginTx`）は、リクエストの `fence_token` に正規形式の値を必ず指定して送る（空の場合、または先頭以外のステップに `FENCE TENANT` を置いた場合は `INVALID_REQUEST`）。DB はトランザクションの中で `fence_token` を生成せず、文の結果の行も返さない（`FENCE TENANT` と `UNFENCE TENANT` はいずれも 0 行を返し、[冪等キー](transactions.ja.md#冪等キーidempotency_key)による再送でも同じ応答を返す）。
+  * サーバーは新たに遮断を設定するとき、または異なる `fence_token` へ置き換えるときに、公開識別子 **`fence_id`（`UUID`、秘密ではない）** を新規採番して遮断状態に永続化する。現在の `fence_id` は [`system.tenant_fences`](system-views.ja.md#systemtenant_fences) の `fence_id` 列、および遮断中テナントへの不一致アクセスを拒否する `TENANT_FENCED` エラーの `metadata`（`fenceId`、`tenantType`、`tenant`。[エラー](api.ja.md#エラー)）で返されるため、`system.tenant_fences` の閲覧権限を持たない `FENCE` 単独ロールでも現在の `fence_id` を確認できる。
+  * **3 つの取得・交代条件：**
+    1. **`FENCE TENANT`（句なし）：** 対象テナントが現在未遮断である場合、またはすでにリクエストと同じ `fence_token` で遮断中である場合にのみ成功する（すでに同じ `fence_token` で遮断中の場合は `fence_id` を変えずにそのまま遮断状態を維持する）。別の `fence_token` で遮断中の場合はエラー（`TENANT_FENCED`、`metadata` に現在の `fenceId` 付き）とする。
+    2. **`FENCE TENANT REPLACE <式>`（観測した遮断の条件付き引継ぎ）：** `<式>` は `UUID` の式（`NULL` は `INVALID_VALUE`）とし、対象テナントが現在遮断中であり、かつ現在の `fence_id` が `<式>` の値と一致するときだけ新しい `fence_token`（および新しい `fence_id`）へ置き換える。現在未遮断である場合（`fenceId` なしの `TENANT_FENCED`）またはすでに別の保守者が交代して `fence_id` が変わっている場合（新しい `fenceId` 付きの `TENANT_FENCED`）は拒否されるため、並行する別の復元・保守を誤って奪取しない。
+    3. **`FENCE TENANT FORCE`（緊急強制奪取）：** 現在の遮断有無や `fence_id` にかかわらず無条件に新しい `fence_token` へ置き換える（`UNFENCE TENANT FORCE` と対称の緊急操作）。
+  * 新しい `fence_token` に置き換えると、前の `fence_token` はコミットと同時に無効になる。呼び出し側が新しく生成した `fence_token` を添えて先頭の `FENCE TENANT`（既存遮断引継ぎ時は `FENCE TENANT REPLACE $fence_id`）と後続の `PURGE TENANT FORCE` を同じ一括トランザクションに並べることで、遮断取得（または旧遮断の条件付き失効）と途中データの消去を原子的に確定でき、通信断による自動やり直しでも手元の `fence_token` が失われない。
   * DB は `fence_token` の SHA-256 ダイジェストだけを永続化し、平文の値そのものはディスク・WAL・バックアップ・システムビュー・冪等キーの応答記録・エラー・ログに一切残さない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。
 * **`UNFENCE TENANT` の振る舞い：**
-  * 対象テナントの Fence 状態を解除する。Fence されていないテナントに対する実行は、エラー（`INVALID_STATE`）とする。
+  * 対象テナントの Fence 状態を解除する。トランザクションの最終ステップ（1 ステップ単独、または `CommitTx.steps` の末尾を含む）にだけ置くことができ、後ろに別のステップが続く場合はエラー（`INVALID_REQUEST`）とする。Fence されていないテナントに対する実行は、エラー（`INVALID_STATE`）とする。
   * `FORCE` を付けない場合は、リクエストの `fence_token` が現在の有効な値と一致するときだけ受け付け（省略または不一致はエラー `TENANT_FENCED`）、かつ現在の遮断トークンに束縛された未完了（`RUNNING`、`PAUSED`、または `FAILED`）の単一テナント DML ジョブが残っていないことを確かめる。該当する未完了の保守ジョブが残っている場合は、完了または `KILL JOB` の前に誤って遮断を解いて本番通信や配信と衝突させる事故を防ぐため、エラー（`JOB_IN_PROGRESS`、`objectType = "JOB"`、`objectName` はそのジョブ ID）でアボートする（遮断前に登録され `TENANT_FENCED` で止まっていた遮断トークン非束縛のジョブは解除を妨げず、解除後に `RESUME JOB` で再開できる）。
   * `FORCE` を付けた場合は、`fence_token` なしで解除できる（途中失敗した復元や保守の手動解除に使う）。このとき、遮断トークンに束縛されていた未完了の単一テナント DML ジョブがあれば、同じコミットで束縛ダイジェストを消去し、`RUNNING` のものは `PAUSED` に静止させてから遮断を解く。
-* **Fence 中の遮断と影響範囲：**
-  * **単一テナントの `Query`、`Watch`、およびトランザクション：** 対象テナントが Fence されている間、リクエストの `fence_token`（[gRPC サービス定義](api.ja.md#grpc-サービス定義)）が現在の有効な値と一致しないリクエストは、文を 1 つも実行せずに `TENANT_FENCED` で拒否する（[冪等キー](transactions.ja.md#冪等キーidempotency_key)が遮断前に記録済みであっても、現在の有効な `fence_token` と一致しなければ応答を再生せず `TENANT_FENCED` で拒否する）。ただし、先頭のステップが正規形式の `fence_token` を添えた `FENCE TENANT REPLACE` であるトランザクション、または先頭のステップが `UNFENCE TENANT FORCE`（`fence_token` 省略可）であるトランザクションに限り、現在の値と一致しなくても受け付ける（一括 `ExecuteTx` では先頭ステップで、対話型 `Transaction` では `BeginTx` 後の最初のステップまたは空コミット時点で文を実行する前に判定し、先頭の `FENCE TENANT REPLACE` または `UNFENCE TENANT FORCE` の実行によって新しい `fence_token` への置き換えまたは解除が行われるため、同じトランザクションの後続のステップもそのまま実行できる）。`FENCE TENANT` がコミット・適用された時点で進行中だった当該テナントの対話型トランザクション（新しい `fence_token` と一致しないもの）は次のステップまたはコミットで `TENANT_FENCED` によりアボートし、待機中だった当該テナントの `Watch` ストリーム（新しい `fence_token` と一致しないもの）はただちに `TENANT_FENCED` で切断する（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
-  * **横断 `Query`：** ユーザーの `TENANT KEY` オブジェクト（テーブル・Trail・Stream・Queue・Consumer およびそれらの `scheduled_events()`・`dead_letters()`・`completed_events()`）を読む `CROSS TENANT` クエリは、読む範囲に Fence 中のテナントが含まれる場合、中途半端な行を返さず対象を黙って絞ることもしないため、`TENANT_FENCED` で失敗する（`WHERE` の `TENANT KEY` 列の条件でそのテナントが読む範囲から除かれていれば成功する）。一方、`system.*` システムビューだけを読む `CROSS TENANT` クエリは、Fence 中のテナントの遮断状態や滞留状況を運用者・[`osmia ui`](cli.ja.md#osmia-ui)・[`osmia import --dry-run`](cli.ja.md#osmia-import) から観測できるよう、Fence 中のテナントが存在しても `TENANT_FENCED` にはならずそのまま全行を返す。
-  * **配信・決着・Outbox・バックグラウンド処理：** Fence 中のテナントは、担当 Tenant Shard の Consumer・Queue 配信対象およびラウンドロビン公平配分から一時除外され（[配信と順序](consumers.ja.md#配信と順序)）、`Extend` RPC でそのテナントを指定したリクエストは `TENANT_FENCED` で拒否する。Fence 中のテナントが発行元の未配送 Outbox イベント（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）は `UNFENCE TENANT` まで送信を保留し、他シャード（または自シャード）から Fence 中のテナント宛てに届いた Outbox 配送は宛先シャードが `TENANT_FENCED` で一時拒否して送信側 Outbox に留め、`UNFENCE TENANT` の後に自動再試行して配送する（宛先 Consumer・Queue の `max_deliver` は消費しない）。テーブルのバックグラウンド `TTL` は Fence 中のテナントをスキップして `UNFENCE TENANT` の後に再開する（[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)）。Fence 中のテナントを `tenant` に指定した単一テナントの `StartJob` および `ControlJob` の `RESUME JOB` は、リクエストの `fence_token` が現在の有効な値と一致するときだけ受け付けてその SHA-256 ダイジェストをジョブ記録に束縛し（省略または不一致は `TENANT_FENCED`。[登録](jobs.ja.md#登録)、[状態と操作](jobs.ja.md#状態と操作)）、進行を止める `ControlJob` の `PAUSE JOB`・`KILL JOB` および `Control` の `DROP OUTBOX` は `fence_token` なしで遮断中も受け付ける。各 DML ジョブの塊はコミット時点で対象テナントの Fence 状態を確かめ、遮断前に登録された単一テナントジョブ・全テナント横断 DML ジョブ・および `FENCE TENANT REPLACE` で無効化された古い遮断トークンのジョブが Fence 中のテナントの塊を実行しようとした場合は、行を書き換えずに `TENANT_FENCED` で `FAILED` になって止まり、`UNFENCE TENANT` の後（単一テナントジョブでは現在の有効な `fence_token` を添えた遮断中の `RESUME JOB` でも可）にその塊から再開できる。
+* **非空 `fence_token` の常時厳格照合と Fence 中の影響範囲：**
+  * **非遮断時を含む厳格照合：** 単一テナントの `Query`・`Watch`・`ExecuteTx`・`Transaction`・`StartJob`・`ControlJob`（`PAUSE JOB` / `KILL JOB` に空でない `fence_token` を指定した場合を含む）に空でない `fence_token` が指定されている場合、**先頭ステップが `FENCE TENANT` である書き込みトランザクション**（対話型 `Transaction` では `BeginTx.read_only = false` の最初のステップまたは空コミット時点）および**[冪等キー](transactions.ja.md#冪等キーidempotency_key)の同一 `fence_token` ダイジェスト再生（現在別トークンで遮断中でない場合）**を除き、対象テナントが**現在もその `fence_token` で遮断中でなければ（すでに `UNFENCE` されて未遮断になっている場合を含め）常に文や登録を一切実行せず `TENANT_FENCED` で拒否する**。これにより、ネットワークで遅延した古い保守リクエストや保守ジョブが遮断解除後の通常稼働へ混入する事故を構造的に防ぐ。
+  * **遮断中の不一致リクエスト拒否：** 対象テナントが Fence されている間、リクエストの `fence_token` が現在の有効な値と一致しないリクエスト（空の場合、および遮断前に `fence_token` なしで記録された冪等キーの再送を含む）は、先頭ステップが正規形式の `fence_token` を添えた `FENCE TENANT { REPLACE <式> | FORCE }` である書き込みトランザクション、先頭（かつ最終）ステップが `UNFENCE TENANT FORCE`（`fence_token` 省略可）である書き込みトランザクション、ならびに空の `fence_token` で進行を止める `ControlJob` の `PAUSE JOB`・`KILL JOB` および `Control` の `DROP OUTBOX` を除き、すべて `TENANT_FENCED`（`metadata` に `tenantType`・`tenant`・`fenceId` 付き）で拒否する。`FENCE TENANT` がコミット・適用された時点で進行中だった当該テナントの対話型トランザクション（新しい `fence_token` と一致しないもの）は次のステップまたはコミットで `TENANT_FENCED` によりアボートし、待機中だった当該テナントの `Watch` ストリーム（新しい `fence_token` と一致しないもの）はただちに `TENANT_FENCED` で切断する（[`Watch` とウォーターマーク](api.ja.md#watch-とウォーターマーク)）。
+  * **横断 `Query`：** ユーザーの `TENANT KEY` オブジェクト（テーブル・Trail・Stream・Queue・Consumer およびそれらの `unsettled_events()`・`scheduled_events()`・`dead_letters()`・`completed_events()`）を読む既定の `CROSS TENANT <query>` は、読む範囲に Fence 中のテナントが含まれる場合、中途半端な行を返さず対象を黙って絞ることもしないため、`TENANT_FENCED`（`metadata` に該当する `tenantType`・`tenant`・`fenceId` 付き）で失敗する（`WHERE` の `TENANT KEY` 列の等価・範囲条件でそのテナントが読む範囲から除かれていれば成功する）。保守中のテナントを明示的にスキップして稼働中の全テナントを走査したい場合（[定期実行ディスパッチャ](schedules.ja.md#使うときの指針)など）は、`CROSS TENANT EXCLUDING FENCED <query>` を使う（各シャードのスナップショット時点で Fence 中のテナントを、相関サブクエリ内を含め走査から除外する）。また、`system.*` システムビューだけを読む `CROSS TENANT <query>` は、Fence 中のテナントの遮断状態や滞留状況を運用者・[`osmia ui`](cli.ja.md#osmia-ui)・[`osmia import --dry-run`](cli.ja.md#osmia-import) から観測できるよう、Fence 中のテナントが存在しても `TENANT_FENCED` にはならずそのまま全行を返す。
+  * **配信・決着・Outbox・バックグラウンド処理：** Fence 中のテナントは、担当 Tenant Shard の Consumer・Queue 配信対象およびラウンドロビン公平配分から一時除外され（単一テナント指定の `Consume` ストリームも切断せずに配信を一時保留し、`UNFENCE TENANT` で再開する。[配信と順序](consumers.ja.md#配信と順序)）、`Extend` RPC でそのテナントを指定したリクエストは `TENANT_FENCED` で拒否する。Fence 中のテナントが発行元の未配送 Outbox イベント（[`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into)）は `UNFENCE TENANT` まで送信を保留し、他シャード（または自シャード）から Fence 中のテナント宛てに届いた Outbox 配送は宛先シャードが `TENANT_FENCED` で一時拒否して送信側 Outbox に留め、`UNFENCE TENANT` の後に自動再試行して配送する（宛先 Consumer・Queue の `max_deliver` は消費しない）。テーブルのバックグラウンド `TTL` は Fence 中のテナントをスキップして `UNFENCE TENANT` の後に再開する（[行の TTL と列の TTL](tables.ja.md#行の-ttl-と列の-ttl)）。Fence 中のテナントを `tenant` に指定した単一テナントの `StartJob` および `ControlJob` の `RESUME JOB` は、リクエストの `fence_token` が現在の有効な値と一致するときだけ受け付けてその SHA-256 ダイジェストをジョブ記録に束縛する（[登録](jobs.ja.md#登録)、[状態と操作](jobs.ja.md#状態と操作)）。各 DML ジョブの塊はコミット時点で対象テナントの Fence 状態を確かめ、遮断前に登録された単一テナントジョブ・全テナント横断 DML ジョブ・および交代で無効化された古い遮断トークンのジョブが Fence 中のテナントの塊を実行しようとした場合は、行を書き換えずに `TENANT_FENCED` で `FAILED` になって止まり、`UNFENCE TENANT` の後（単一テナントジョブでは現在の有効な `fence_token` を添えた遮断中の `RESUME JOB` でも可）にその塊から再開できる。
   * **永続性と状態移動：** Fence 状態は担当 Tenant Shard の永続状態の一部であり、再起動、リーダーの交代、シャードの移動・分割、`PIN TENANT` / `UNPIN TENANT` の後も保たれる。現在 Fence 中のテナントは [`system.tenant_fences`](system-views.ja.md#systemtenant_fences) と `osmia_fenced_tenants`（[監視指標](operations.ja.md#監視指標)）で確認できる。
 
 ## テナントが関わる仕様

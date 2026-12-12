@@ -926,11 +926,6 @@ func (c *txChecker) sameResultsAt(lsn logentry.LSN, i int, ch *entryChanges, stm
 	}
 }
 
-// maxSharedProbes is the most runs of the statements of one commit that
-// earliestSharedFit makes. The states that it runs on are those of the
-// changes of the SHARED tables that the commit reads while the commit runs.
-const maxSharedProbes = 8
-
 // earliestSharedFit returns the earliest Shard 0 state, from seen back to
 // the lower bound of the commit at lsn of operation i on the Data Shard sid,
 // on which fits reports that the commit gives the same results as on seen,
@@ -939,11 +934,11 @@ const maxSharedProbes = 8
 // does not order the commit after the change. The states differ only where a
 // version of one of the SHARED tables names starts, so earliestSharedFit
 // runs fits once on each such state, from the newest back, and on no state
-// for names nil. It stops at the first state that does not fit, or after
-// maxSharedProbes runs, and returns the last state that fit: an older state
-// that it did not run on can fail to fit. The lower bound is the one of
-// sharedFloor, and the last Shard 0 commit that ended before the send that
-// made the commit started (committerStart).
+// for names nil. It stops at the first state that does not fit, and returns
+// the last state that fit. The states that it runs on are those of the
+// changes of the SHARED tables that the commit reads while the commit runs.
+// The lower bound is the one of sharedFloor, and the last Shard 0 commit
+// that ended before the send that made the commit started (committerStart).
 func (c *txChecker) earliestSharedFit(sid string, lsn logentry.LSN, i int, seen logentry.LSN, names []string, fits func(logentry.LSN) (bool, error)) (logentry.LSN, error) {
 	floor := max(c.sharedFloor(sid, lsn), c.lowerShard0By(c.committerStart(i)))
 	var starts []logentry.LSN
@@ -958,7 +953,7 @@ func (c *txChecker) earliestSharedFit(sid string, lsn logentry.LSN, i int, seen 
 	starts = slices.Compact(starts)
 	slices.Reverse(starts)
 	low := seen
-	for k := range min(len(starts), maxSharedProbes) {
+	for k := range starts {
 		s0 := floor
 		if k+1 < len(starts) {
 			s0 = starts[k+1]

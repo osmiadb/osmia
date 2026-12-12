@@ -1953,18 +1953,20 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 	}
 }
 
-// TestSharedFloorStopsAtTheLastStateThatItChecked checks that the lower
-// bound of the Shard 0 state of a commit goes down only through states that
-// earliestSharedFit checked, one after another. G1 inserts the rows 0 and 1
-// of sh_cfg, G2 updates the row 1, and nine more commits update the row 0.
-// D reads the row 1 from after G2, and D2 reads the row that D wrote and the
-// row 1 from before G2. D fits each state from G2 on, more than the probes
-// that earliestSharedFit runs, and does not fit the state before G2. So D
-// comes after G2, and D2 after D, and no order gives the results.
-func TestSharedFloorStopsAtTheLastStateThatItChecked(t *testing.T) {
+// TestSharedFloorGoesDownThroughEachVersion checks that the lower bound of
+// the Shard 0 state of a commit goes down through each state on which the
+// commit fits, one after another, and stops before the first one on which
+// it does not. G1 inserts the rows 0 and 1 of sh_cfg, G2 updates the row 1,
+// and nine more commits update the row 0. D reads the row 1 from after G2,
+// so its bound is G2, past the nine updates. D2 reads the row that D wrote
+// and the row 0 from before the nine updates. With the row 1 from after G2,
+// the order G1, G2, D, D2, and the updates gives every result. With the row
+// 1 from before G2, D comes after G2 and D2 after D, and no order gives the
+// results: the check reports TX-3.
+func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 	i := Int64Value
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
-	const updates = maxSharedProbes + 1
+	const updates = 9
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
@@ -1995,8 +1997,9 @@ func TestSharedFloorStopsAtTheLastStateThatItChecked(t *testing.T) {
 		}},
 		txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
 			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(20)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(0)),
 			markerStepIn("ta", 101),
 		}},
 	)
@@ -2006,23 +2009,39 @@ func TestSharedFloorStopsAtTheLastStateThatItChecked(t *testing.T) {
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, want)
 	g1, g2, d, d2 := 1, 2, len(ops)-2, len(ops)-1
+	for _, tc := range []struct {
+		name      string
+		row1      int64
+		violation bool
+	}{
+		{"D2 reads the row 1 from after G2", 21, false},
+		{"D2 reads the row 1 from before G2", 20, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// D and D2 start after G1 ended and before G2 ended. D2 read the
+			// row 0 from before the updates.
+			hist := slices.Clone(ops)
+			hist[d].Invoked, hist[d2].Invoked = hist[g1].Ended, hist[g1].Ended
+			r := hist[d2].Response.Results
+			hist[d2].Response = &Response{Results: []StepResult{
+				r[0],
+				{Columns: r[1].Columns, Rows: [][]Value{{i(0), i(0)}}},
+				{Columns: r[2].Columns, Rows: [][]Value{{i(1), i(tc.row1)}}},
+				r[3], r[4],
+			}}
 
-	// D and D2 start after G1 ended and before G2 ended, and D2 read the row
-	// 1 of G1.
-	hist := slices.Clone(ops)
-	hist[d].Invoked, hist[d2].Invoked = hist[g1].Ended, hist[g1].Ended
-	r := hist[d2].Response.Results
-	hist[d2].Response = &Response{Results: []StepResult{r[0], {Columns: r[1].Columns, Rows: [][]Value{{i(1), i(20)}}}, r[2], r[3]}}
-
-	c, err := checkTransactionsMulti(hist, commits, shardOf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lsnG2, lsnD := c.committed[g2][0], c.committed[d][0]
-	if seen := c.sharedSeen[lsnD]; seen < lsnG2 {
-		t.Errorf("the lower bound of D at LSN %d is LSN %d, before G2 at LSN %d, which D does not fit", lsnD, seen, lsnG2)
-	}
-	if !slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" }) {
-		t.Fatalf("no TX-3 for D2, which read the row of D and the row 1 from before G2; violations: %v", c.violations)
+			c, err := checkTransactionsMulti(hist, commits, shardOf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lsnG2, lsnD := c.committed[g2][0], c.committed[d][0]
+			if seen := c.sharedSeen[lsnD]; seen != lsnG2 {
+				t.Errorf("the lower bound of D at LSN %d is LSN %d, want G2 at LSN %d", lsnD, seen, lsnG2)
+			}
+			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })
+			if got != tc.violation || !tc.violation && len(c.violations) > 0 {
+				t.Fatalf("TX-3 reported: %t, want %t; violations: %v", got, tc.violation, c.violations)
+			}
+		})
 	}
 }

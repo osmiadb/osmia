@@ -863,15 +863,23 @@ func (qr *queryRun) join(items []fromItem, where syntax.Expr, base *frame, out *
 }
 
 // andTerms returns the terms of the top AND of the condition c, or c alone,
-// or none for a nil condition.
+// or none for a nil condition. An AND among the terms gives its terms in its
+// place, as the server reads a AND (b AND c) as a AND b AND c, and narrows
+// the rows that it reads by each of them: parentheses do not change the
+// rows that a statement reads.
 func andTerms(c syntax.Expr) []syntax.Expr {
-	if c == nil {
+	ch, ok := c.(*syntax.Chain)
+	switch {
+	case c == nil:
 		return nil
+	case !ok || ch.Op != syntax.OpAnd:
+		return []syntax.Expr{c}
 	}
-	if ch, ok := c.(*syntax.Chain); ok && ch.Op == syntax.OpAnd {
-		return ch.Terms
+	var terms []syntax.Expr
+	for _, term := range ch.Terms {
+		terms = append(terms, andTerms(term)...)
 	}
-	return []syntax.Expr{c}
+	return terms
 }
 
 // candidates returns the rows of the FROM item it that the conditions with

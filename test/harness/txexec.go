@@ -66,13 +66,10 @@ func (e *storeError) Error() string { return e.msg }
 
 // keyTerms returns the terms of the condition where on the table t, which
 // the statement names name, that give a range of the primary key: the terms
-// of its top AND that compare a column of the key with a parameter or a
-// literal, or that put it BETWEEN two of them.
+// of its top AND (andTerms) that compare a column of the key with a
+// parameter or a literal, or that put it BETWEEN two of them.
 func keyTerms(t *catalog.Table, name string, where syntax.Expr) []syntax.Expr {
-	terms := []syntax.Expr{where}
-	if c, ok := where.(*syntax.Chain); ok && c.Op == syntax.OpAnd {
-		terms = c.Terms
-	}
+	terms := andTerms(where)
 	constant := func(e syntax.Expr) bool {
 		switch e.(type) {
 		case *syntax.Param, *syntax.Literal, *syntax.TypedLiteral:

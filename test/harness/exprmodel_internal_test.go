@@ -236,3 +236,47 @@ func TestAStringWithoutAnOffsetIsATimeInTheZoneOfItsPlace(t *testing.T) {
 		}
 	}
 }
+
+// The server reads a AND (b AND c) as a AND b AND c, and narrows the rows
+// that it reads by every term of that one chain. So a term of the key in an
+// AND in parentheses leaves the rows outside its range out, and the error of
+// a term before it on such a row can happen or not. An OR does not narrow
+// the rows.
+func TestTheModelNarrowsTheKeyByATermInANestedAnd(t *testing.T) {
+	p, perr := syntax.Parse("DELETE FROM ex WHERE a AND ((b AND c) OR d) AND (e AND (f AND g))")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	terms := andTerms(p.Statement.(*syntax.Delete).Where)
+	for k, term := range terms {
+		if ch, ok := term.(*syntax.Chain); ok && ch.Op == syntax.OpAnd || k == 1 && (!ok || ch.Op != syntax.OpOr) {
+			t.Errorf("term %d of the top AND is %T", k, term)
+		}
+	}
+	if len(terms) != 5 {
+		t.Errorf("the top AND has %d terms, want 5: a, the OR, e, f, and g", len(terms))
+	}
+	tbl := exTestTable(t)
+	rows := []keyedRow{{key: "1", row: exTestRow()}}
+	for _, tc := range []struct {
+		where  string
+		failed bool
+	}{
+		{`k = 1 AND (((s LIKE 'a\b' ESCAPE '\') AND (k >= 100)) AND FALSE)`, false},
+		{`k = 1 AND (s LIKE 'a\b' ESCAPE '\') AND (k >= 100)`, false},
+		{`k = 1 AND ((s LIKE 'a\b' ESCAPE '\') AND FALSE)`, true},
+		{`k = 1 AND (((s LIKE 'a\b' ESCAPE '\') OR (k >= 100)) AND FALSE)`, true},
+	} {
+		p, perr := syntax.Parse("DELETE FROM ex WHERE " + tc.where)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		pass, fails, failed, err := evaluator{ids: anyVolatile{}}.pick(tbl, exTable, p.Statement.(*syntax.Delete).Where, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failed != tc.failed || len(pass) != 0 || fails != failInvalid {
+			t.Errorf("WHERE %s: failed %t, %d rows, errors %s; want failed %t, no row, errors %s", tc.where, failed, len(pass), fails, tc.failed, failInvalid)
+		}
+	}
+}

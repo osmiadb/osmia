@@ -311,7 +311,7 @@ CREATE TYPE        plan_id      AS STRING;
   * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、テーブル・Trail・Stream・Queue の列、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
   * `CREATE TENANT TYPE` で定義した**テナント型**だけが `TENANT KEY` に使える（[テナント型](#テナント型)、[宣言](tenants.ja.md#宣言)）。通常の `CREATE TYPE` で定義した名目型と組み込み型は `TENANT KEY` に使えない。
   * 基底型が `INT64` または `UINT64` の名目型は `AUTO_INCREMENT` と `last_insert_value()` に使える（[自動採番](tables.ja.md#自動採番)）。
-  * Trail では、基底型が `TIMESTAMP` の名目型を `TIME KEY` に、`BOOL` 以外の名目型を `DEDUP KEY`・`SUBJECT KEY`・`INDEX`（`Array(T)` を含む）に使える（[Trail](trails.ja.md)）。
+  * Trail では、基底型が `TIMESTAMP` の名目型を `TIME KEY` に、すべての名目型（`BOOL` 基底を含む）を `INDEX`（`Array(T)` を含む）に、`BOOL` 以外の名目型を `DEDUP KEY`・`SUBJECT KEY` に使える（[Trail](trails.ja.md)）。
   * `TIMESTAMP` を基底とする名目型と `INTERVAL` の加減算（`<名目型> + <INTERVAL>`、`<名目型> - <INTERVAL>`）は、同じ名目型を返す。それ以外の算術演算・文字列結合・パターン一致（`+`、`-`、`*`、`/`、`%`、`||`、`LIKE`）や基底型固有の組み込み関数には直接渡せない（`TYPE_MISMATCH`）。演算が必要な場合は `CAST(<式> AS <基底スカラー型>)` で明示的に剥がす。
 * **型の区別と代入・比較の規則：**
   * 異なる名目型どうし（例：`project_id` と `task_id`、または `plan_id` と `project_id`）は別の型であり、比較・代入はエラー（`TYPE_MISMATCH`）とする（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。

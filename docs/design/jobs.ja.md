@@ -43,7 +43,7 @@
 * DDL の枠と DML の枠は、別である。DML のジョブがあるテーブル・Trail にも、DDL のジョブを登録できる。逆も同じである。
 * `INSERT ... SELECT` のジョブが使う枠は、[枠、テナント、権限](#枠テナント権限)にある。
 * 失敗した DML のジョブは、枠を空けない。同じ文をもう一度登録して、同じ行を 2 回処理するのを防ぐためである。続けるか、強制終了する（[状態と操作](#状態と操作)）。
-* **シャードおよびインスタンスあたりの未完了ジョブ総数上限と実行公平性：** 多数のテナントやテーブルにまたがって未完了のジョブが際限なく登録されてメモリとカタログを圧迫するのを防ぐため、同時に保持できる未完了の単一パーティション DML ジョブ数は **1 シャードあたり最大 `1,000` 件**、Meta Shard が管理する未完了ジョブ（DDL ジョブと全テナント横断 DML ジョブの合計）は **インスタンス全体で最大 `64` 件** とする（上限に達しているときの新規登録は `SIZE_LIMIT_EXCEEDED`、`limit = "unfinished_jobs"` で断る。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。各シャードのジョブワーカーは **シャードあたり同時実行チャンク数 `1`（直列）** で動き、実行可能なジョブ（単一テナント・横断ジョブの各テナント分・DDL バックフィル）の間をラウンドロビンで 1 チャンクずつ進めることで、特定のテナントの大量ジョブが通常の OLTP トランザクションや他テナントのジョブを飢餓状態にしない。
+* **シャードおよびインスタンスあたりの未完了ジョブ総数上限と実行公平性：** 多数のテナントやテーブルにまたがって未完了のジョブが際限なく登録されてメモリとカタログを圧迫するのを防ぐため、同時に保持できる未完了の単一パーティション DML ジョブ数は **1 シャードあたり最大 `1,000` 件**、Meta Shard が管理する未完了ジョブ（DDL ジョブ・全テナント横断 DML ジョブ・マイグレーション起動の非テナント DML ジョブの合計）は **インスタンス全体で最大 `64` 件** とする（上限に達しているときの新規登録は `SIZE_LIMIT_EXCEEDED`、`limit = "unfinished_jobs"` で断る。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。各シャードのジョブワーカーは **シャードあたり同時実行チャンク数 `1`（直列）** で動き、実行可能なジョブ（単一テナント・横断ジョブの各テナント分・DDL バックフィル）の間をラウンドロビンで 1 チャンクずつ進めることで、特定のテナントの大量ジョブが通常の OLTP トランザクションや他テナントのジョブを飢餓状態にしない。
 
 ## バックグラウンドの `UPDATE` と `DELETE`
 
@@ -146,7 +146,7 @@ FROM customers;
 
 ### 文の形
 
-* `FROM` の最初の要素は、テーブルまたは Trail とする。単独の `unnest`、Stream、Queue、Consumer、`scheduled_events()`、`dead_letters()`、`completed_events()`、システムビューは、書けない。
+* `FROM` の最初の要素は、テーブルまたは Trail とする。単独の `unnest`、Stream、Queue、Consumer、`unsettled_events()`、`scheduled_events()`、`dead_letters()`、`completed_events()`、システムビューは、書けない。
 * 他のテーブルや Trail を読むサブクエリと `WITH`、パラメータ、`ON CONFLICT` を書ける。`WHERE` は省略できる。
 * 次のものは、書けない。
   * 入れる先のテーブルまたは Trail を読むこと。読む元と入れる先が同じオブジェクトである文を含む。入れた行を、後の塊が読むためである。
@@ -221,16 +221,16 @@ KILL JOB $job_id;
 | `RESUME JOB` | `PAUSED`、または DML ジョブの `FAILED` → 止まった位置から続け、`state = 'RUNNING'` | `RUNNING`、または `SUCCEEDED`（直前の再開後に完了した場合を含む。現在の状態を `state` に返す） | DDL ジョブの `FAILED`、`KILLED` |
 | `KILL JOB` | `RUNNING`、`PAUSED`、または DML ジョブの `FAILED` → 処理中の塊を終えて停止バリアと枠解放を確認し、`state = 'KILLED'` | `KILLED`（未完了の停止バリアと枠解放があれば完了を確認して `state = 'KILLED'`） | `SUCCEEDED`、DDL ジョブの `FAILED` |
 
-* 操作できるのは、宛先スコープに到達可能な認証情報（`ControlJobRequest.tenant = (T, id)` 指定時はテナント型 `T` の `ANY TENANT` を持つテナント非束縛認証情報または `(T, id)` に縛られた JWT、`tenant` 省略時はテナント非束縛認証情報。スコープ外は入口で `PERMISSION_DENIED`）のうち、`admin` ロールを持つもの、またはそのジョブの登録・実行に必要な対象スキーマ／テーブル・Trail 権限（DML ジョブでは枠占有対象の `JOB` 権限、横断 DML ジョブではそのテナント型の `ANY TENANT` を含む）を現在持つものであり、登録したトークン本人かどうか（所有者）にはよらない（対象権限を持っていれば `system.jobs` の `SELECT` 権限がなくても操作でき、トークンの入れ替え後も同じロールで続けて操作できる）。入口のスコープ検査を通過した認証情報では、宛先スコープ内にその ID のジョブが存在しない場合は `OBJECT_NOT_FOUND` とし、ジョブが存在するが操作に必要な対象権限を持たない場合は、そのスコープの `system.jobs` を読む権限（明示 `GRANT SELECT ON TABLE system.jobs`、`monitor`、または `admin`）を持つとき `PERMISSION_DENIED`、持たないとき存在しない ID と同じく `OBJECT_NOT_FOUND` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
+* 操作できるのは、宛先スコープに到達可能な認証情報（`ControlJobRequest.tenant = (T, id)` 指定時はテナント型 `T` の `ANY TENANT` を持つテナント非束縛認証情報または `(T, id)` に縛られた JWT、`tenant` 省略時はテナント非束縛認証情報。スコープ外は入口で `PERMISSION_DENIED`）のうち、`admin` ロールを持つもの、またはそのジョブが記録した対象オブジェクト ID／名前空間 ID に対する登録・実行権限（DDL ジョブでは対象名前空間の `ALTER` 権限で `ANY TENANT` や `JOB` は不要。DML ジョブでは枠占有対象の DML 権限＋`JOB` 権限、横断 DML ジョブではそのテナント型の `ANY TENANT` を含み、対象オブジェクトが `DROP` された後の終了済みジョブ照合では名前空間の `ALL`／`DROP` 権限、名前空間削除後は `admin` にフォールバックする。ただし[`system.migrations`](migrations.ja.md#記録)に紐付くマイグレーションジョブの操作は `admin` ロールのみ）を現在持つものであり、登録したトークン本人かどうか（所有者）にはよらない（対象権限を持っていれば `system.jobs` の `SELECT` 権限がなくても操作でき、オブジェクトの `RENAME` やトークンの入れ替え後も同じロールで続けて操作できる）。入口のスコープ検査を通過した認証情報では、宛先スコープ内にその ID のジョブが存在しない場合は `OBJECT_NOT_FOUND` とし、ジョブが存在するが操作に必要な権限を持たない場合は、そのスコープの `system.jobs` を読む権限（明示 `GRANT SELECT ON TABLE system.jobs`、`monitor`、または `admin`）を持つとき `PERMISSION_DENIED`、持たないとき存在しない ID と同じく `OBJECT_NOT_FOUND` とする（[トランザクションの外の RPC](tenants.ja.md#トランザクションの外の-rpc)）。
 * `ControlJobRequest.tenant` に空でない `fence_token` を指定した場合（正規形式違反は `INVALID_VALUE`、`tenant` 未設定時は `INVALID_REQUEST`）は、対象テナントが現在もその `fence_token` で遮断中でなければ（未遮断時を含め）`TENANT_FENCED` で拒否する。対象テナントが [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断中である場合、進行を止める `PAUSE JOB` と `KILL JOB` は `fence_token` を省略しても（および担当シャードの [`DISK_FULL`](operations.ja.md#ディスクの空きと書き込みの失敗) 中も）受け付ける。これに対し、遮断中のテナントに対する `RESUME JOB` はリクエストの `fence_token` が現在の有効な遮断トークンと一致するときだけ受け付け（すでに `RUNNING` または `SUCCEEDED` で `changed = false` を返す場合を含め、省略または不一致は `TENANT_FENCED`、担当シャードの `DISK_FULL` 中は拒否）、再開するジョブ記録にその SHA-256 ダイジェストを束縛する。
-* `PAUSE JOB` と `KILL JOB` が成功を返した後（`changed = true` と `changed = false` の両方を含む）は、そのジョブの塊は確定しない（`JB-3`）。
-* DML のジョブは、塊がエラーになると、`FAILED` になる。失敗した塊は、何も適用されない。確定した塊は、そのまま残る。原因を直して `RESUME JOB` を実行すると、失敗した塊から続く。
-  * エラーの例：制約の違反、権限の `REVOKE`、文が使う列やサブクエリ参照先テーブルの削除、対象テナントの `FENCE TENANT` による遮断（`TENANT_FENCED`）、ディスクの空きの不足。
+* `PAUSE JOB` と `KILL JOB` は、単一シャードのジョブではそのシャードの Raft 確定を、全テナント横断ジョブおよび DDL ジョブでは健全な対象データシャードの Raft 確定停止バリアと不応答シャードの Schema Lease（10 秒）満了を確認してから成功を返すため、成功応答の後（`changed = true` と `changed = false` の両方を含む）に応答シャードでチャンクが確定したり不応答シャードで新規チャンクが提案されたりすることはない（`JB-3`）。
+* DML のジョブは、塊がエラーになると、`FAILED` になる。失敗した塊は、何も適用されない。確定した塊は、そのまま残る。原因を直して `RESUME JOB` を実行すると、失敗した塊から続く。一方、DDL のジョブは対象シャードが `DISK_FULL` になった場合は `FAILED` で破棄せず空き容量の回復を自動待機する（待機中の `PAUSE JOB` および `KILL JOB` は受け付ける）。
+  * DML ジョブのエラーの例：制約の違反、権限の `REVOKE`、文が使う列やサブクエリ参照先テーブルの削除、対象テナントの `FENCE TENANT` による遮断（`TENANT_FENCED`）、ディスクの空きの不足。
   * テナントごとの塊を実行している途中で失敗した DML のジョブでは、`system.jobs` の `failed_tenant_type` と `failed_tenant` にその塊のテナントの型と ID を記録する（[`system.jobs`](system-views.ja.md#systemjobs)）。行の主キーや列の値は記録しない（[エラーとログに書かないもの](errors-and-logs.ja.md#エラーとログに書かないもの)）。`RESUME JOB` で再開したとき、および `KILL JOB` で強制終了したときは、`error`、`failed_tenant_type`、`failed_tenant` は `NULL` に戻る。
-* 枠を使っているテーブル・Trail またはその名前空間に対して `DROP TABLE ... CASCADE`、`DROP TRAIL ... CASCADE`、または `DROP SCHEMA ... CASCADE` が実行された場合は、Meta Shard 上の未完了ジョブおよび各データシャード上の未完了の単一パーティション DML ジョブ（`RUNNING`、`PAUSED`、`FAILED` のすべて）を `KILLED` に遷移させてすべての枠を解放し、対象ジョブの停止確認バリアを満たしてから成功を返すため、成功応答の後にそのジョブの塊が確定することはない（`JB-3`、[削除](schema-changes.ja.md#削除)）。
+* 枠を使っているテーブル・Trail またはその名前空間に対して `DROP TABLE ... CASCADE`、`DROP TRAIL ... CASCADE`、または `DROP SCHEMA ... CASCADE` が実行された場合は（マイグレーション紐付きジョブが枠を使用中のときは `admin` ロールを必須とし）、Meta Shard 上の未完了ジョブおよび各データシャード上の未完了の単一パーティション DML ジョブ（`RUNNING`、`PAUSED`、`FAILED` のすべて）を `KILLED` に遷移させてすべての枠を解放し、健全な対象データシャードの Raft 適用バリア（不応答シャードは Schema Lease の満了）を満たしてから成功を返す（`JB-3`、[削除](schema-changes.ja.md#削除)）。
 * DDL のジョブが失敗または強制終了された場合は、作成途中の索引や制約のデータを自動で破棄し、変更前のスキーマ状態を保つ。
 * ジョブの状態と、どこまで処理したかを永続化する。サーバーが再起動しても、続きから自動で再開する。高可用性構成では、リーダーが替わっても新しいリーダーで続く。
-* バックアップから復元した DB では、未完了の DML のジョブは、`PAUSED` になる（さらに `--quiesce` や `osmia clone` で起動したインスタンスでは、`RESUME BACKGROUND` まで全ジョブのチャンク実行が静止する。[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。復元・複製した DB で、行の変更が自動で進むのを防ぐためである。
+* バックアップから復元した DB（`osmia restore`）および物理複製した DB（`osmia clone`）では、未完了の **DDL ジョブと DML ジョブの双方**（および対応する `system.migrations` の状態）が `'PAUSED'` になる（さらに `--quiesce` や `osmia clone` で起動したインスタンスでは、`RESUME BACKGROUND` まで全ジョブのチャンク実行が静止する。[バックグラウンドの静止と複製](operations.ja.md#バックグラウンドの静止と複製)）。復元・複製した DB で、スキーマ変更や行の変更が裏で勝手に進行して復元時点の状態（`OP-2`）を変えてしまうのを防ぐためである。
 * ジョブは、通常のトランザクションを優先して動く。通常のトランザクションが混んでいるときは、ジョブが遅くなる。ジョブの速さを決める設定は、持たない。
 * ジョブは、登録した認証情報のロールの権限で動く。権限は塊ごとに確かめ、途中で `REVOKE` されたら、ジョブを失敗として止める。
 * ジョブを見られる範囲と、操作できる範囲は、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)にある。

@@ -28,6 +28,7 @@ func FuzzParse(f *testing.F) {
 		"CROSS TENANT EXCLUDING FENCED SELECT * FROM billing.invoices",
 		"CREATE CONSUMER w ON s START AT EARLIEST WITH (max_deliver = 5)",
 		"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._redrive_count = 0 LIMIT 10",
+		"INSERT INTO dead_letters(billing.worker) (invoice_id, _dead_letter_reason) VALUES ($invoice_id, 'MAX_DELIVER') RETURNING _event_id",
 		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",
 		"CREATE TABLE sessions (id UUID, expires_at TIMESTAMP, PRIMARY KEY (id), TTL (expires_at))",
 		"CREATE APPEND ONLY TABLE facts (ts TIMESTAMP, TIME KEY (ts)) WITH (max_age = '180 days')",

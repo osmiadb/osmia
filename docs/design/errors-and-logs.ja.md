@@ -188,25 +188,25 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 * `kind` と `state` の値は、[`system.jobs`](system-views.ja.md#systemjobs) の列と同じである。
 * `disk_space_low` と `writes_rejected` の条件は、[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)にある。
 * 最初の `admin` のトークンを登録する手順は、[最初の管理者](security.ja.md#最初の管理者)にある。
-* `outbox_event_discarded`（レベル `warn`）は、宛先 Stream または Queue の削除（`cause = 'target_dropped'`）または非互換なスキーマ変更（`cause = 'schema_incompatible'`）によって [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の未配送イベントを破棄したときに `shard_id`、`target_type`（`'STREAM'` または `'QUEUE'`）、`target_schema`、`target_name`、`cause` を記録する（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）。
+* `outbox_event_discarded`（レベル `warn`）は、宛先 Stream または Queue の削除（`cause = 'target_dropped'`）によって [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) の未配送イベントを破棄したときに `shard_id`、`target_type`（`'STREAM'` または `'QUEUE'`）、`target_schema`、`target_name`、`cause` を記録する（実装する Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) に加える）。
 * `audit` のフィールドの内容は、[監査](#監査)にある。
 
 ### 監査
 
 * 監査イベントは、`category` が `audit`、`event` が `audit`、`level` が `info` の行である。
 * トランザクションおよび `StartJob` で送る対象の文（[監査](security.ja.md#監査)）は、そのコミットまたはジョブ登録が確定したときに、文ごとに 1 行を出す（`dry_run = true` の実行や、アボート・失敗したリクエストの文は出さない）。
-* 運用制御（`Control`）およびジョブ制御（`ControlJob`）の文は、その呼び出しによって実際に状態が変化したとき（`changed = true`：`DROP OUTBOX` では `count >= 1` のとき）に 1 行を出す。すでに目標の状態にあって変化しなかった呼び出し（`changed = false`）と、失敗した文は、出さない。
+* 運用制御（`Control`）およびジョブ制御（`ControlJob`）の文は、その呼び出しによって実際に状態が変化したとき（`changed = true`：`DROP OUTBOX` では実際に `1` 件以上を破棄確定した各シャードごとに `shard_id` と破棄件数 `count` を伴う 1 行）に出す。すでに目標の状態にあって変化しなかった呼び出し（`changed = false`）と、未実行のまま失敗した文は、出さない。
 * `--log-level` に関係なく、常に出す。
 * 行のフィールドの一覧は [`defs/events.txtpb`](../../defs/events.txtpb)（`audit`）にある。
 
 * `role_names`、`token_name`、`token_issuer_name`、`subject` の意味は、[`system.queries`](system-views.ja.md#systemqueries-と-kill-query) の列と同じである。
-* `statement` はパラメータ値やリテラルを除いた文を記録するため、[エラーとログに書かないもの](#エラーとログに書かないもの)が許可する対象識別子をあわせて構造化フィールドとして出力する（該当しない文では省略する。実装する各 Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) の `audit` に加える）。
-  * `tenant_type`（`<名前空間>.<型名>`）と正規化後の `tenant`（テナント ID）：リクエストに `tenant` を指定した `FENCE TENANT`・`UNFENCE TENANT` と単一テナントの `ControlJob`、および SQL でテナントを指定する `ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`。
+* `statement` は、即座に完了する DDL・認証と権限の文および `START JOB ALTER { TABLE | TRAIL }` では定義・設定リテラルを保った正規化 SQL を、データ値やパラメータを含みうる `START JOB CROSS TENANT`・`PURGE TENANT`・`FENCE TENANT`・`UNFENCE TENANT`・`ControlJob`・`Control` では[文の形](system-views.ja.md#文の形)（リテラルを `?` に置換して上限で切り詰め）で正規化した SQL を記録し、[エラーとログに書かないもの](#エラーとログに書かないもの)が許可する対象識別子をあわせて構造化フィールドとして出力する（該当しない文では省略する。実装する各 Milestone で [`defs/events.txtpb`](../../defs/events.txtpb) の `audit` に加える）。
+  * `tenant_type`（`<名前空間>.<型名>`）と正規化後の `tenant`（テナント ID）：リクエストに `tenant` を指定した `PURGE TENANT`・`FENCE TENANT`・`UNFENCE TENANT` と単一テナントの `ControlJob`、および SQL でテナントを指定する `ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`。
   * `job_id`：監査対象の `StartJob` 登録および `ControlJob`（`{ PAUSE | RESUME | KILL } JOB`）。
   * `query_id`：`KILL QUERY` で強制終了した実行 ID。
   * `watch_id`：`KILL WATCH` で強制終了した実行 ID。
-  * `node_id`・`shard_id`：ノードやシャードを対象とする `ALTER CLUSTER`。
-  * `count`：`DROP OUTBOX` が破棄したイベント件数。
+  * `node_id`・`shard_id`：ノードやシャードを対象とする `ALTER CLUSTER`、およびシャードごとに記録する `DROP OUTBOX`。
+  * `count`：`DROP OUTBOX` がそのシャードで破棄したイベント件数。
 * `subject` は、アプリが決める値ではなく、認証基盤が実行者を見分けるために付ける ID である。監査の目的は、誰が変えたかを残すことなので、監査イベントには書く。監査イベント以外のログの行には、書かない。
 * 拒否された操作と、認証の失敗は、監査イベントにしない。件数は、`/metrics` で分かる。認証の失敗は、原因ごとに数える（[認証の失敗](security.ja.md#認証の失敗)）。1 回ごとに行を出すと、ログの量が、外から送られるリクエストの数で決まってしまうためである（[量](#量)）。
 

@@ -401,6 +401,7 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"CREATE CONSUMER c3 ON s WITH (ack_wait = '30 seconds')",
 		"REDRIVE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
 		"DELETE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
+		"INSERT INTO dead_letters(w) (id) VALUES (1)",
 		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {

@@ -98,14 +98,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE billing.invoices TO billing_module
 * 道具が付ける版は、UTC の時刻を `YYYYMMDDhhmmss` の形で書いたものである。その値が、すでにある最も大きい版以下になる場合は、最も大きい版に 1 を足した値を使う。
 * 同じ版のファイルが 2 つある場合は、エラーとする。
 * 即座に完了する DDL・認証・権限のファイルおよび非テナントデータ DML のファイルは、1 つのファイルを 1 つのトランザクションで適用する（すべての文が適用されるか、何も適用されないかのどちらかになる）。`START JOB` のファイルは、1 つのファイルを 1 回のジョブ起動（`StartJob`）と完了待機として適用する。
-* ファイルには、① 即座に完了する DDL と認証・権限の文（`ExecuteCatalogTx`）、② 非テナントデータに対する DML（Global Shard の `ExecuteTx`）、または ③ バックグラウンドのジョブ起動文（`START JOB ALTER { TABLE <テーブル> | TRAIL <trail> } <操作>`、非テナント対象に対する `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }`、または `TENANT KEY` を宣言した対象に対する `START JOB CROSS TENANT { UPDATE | DELETE | INSERT INTO ... SELECT ... }`。`StartJob`。[ジョブ](jobs.ja.md)）のどれか 1 種類を書ける（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。異なる種類の文は 1 つのファイルに混ぜられない（別のファイルに分けて順に適用する）。文は、`;` で区切る。
+* ファイルには、① 即座に完了する DDL と認証・権限の文、② 非テナントデータに対する DML（Global Shard で 1 トランザクションとして実行）、または ③ バックグラウンドのジョブ起動文（`START JOB ALTER { TABLE <テーブル> | TRAIL <trail> } <操作>`、非テナント対象に対する `START JOB { UPDATE | DELETE | INSERT INTO ... SELECT ... }`、または `TENANT KEY` を宣言した対象に対する `START JOB CROSS TENANT { UPDATE | DELETE | INSERT INTO ... SELECT ... }`。[ジョブ](jobs.ja.md)）のどれか 1 種類を書ける（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)。いずれも Meta Shard リーダー宛ての `ApplyMigration` RPC で送る）。異なる種類の文は 1 つのファイルに混ぜられない（別のファイルに分けて順に適用する）。文は、`;` で区切る。
 * `START JOB` で始まる文は、その 1 文だけのファイルにする。ジョブの成功と失敗を、ファイルの単位で扱うためである。
 * 次のものは、書けない。
   * `BEGIN`、`COMMIT`、`ROLLBACK`
   * 運用制御の文
   * トークンの文（`CREATE TOKEN`、`ALTER TOKEN`、`DROP TOKEN`）およびトークン発行元の文（`CREATE TOKEN ISSUER`、`ALTER TOKEN ISSUER`、`DROP TOKEN ISSUER`）。環境固有の認証設定を全環境共通のマイグレーション履歴に混入させないためである（[静的トークン](security.ja.md#静的トークン)、[外部の認証基盤が発行する JWT](security.ja.md#外部の認証基盤が発行する-jwt)）
   * パラメータ（`$<名前>`）
-* この規則は、CLI が確かめる。`validate` と `up` は、何かを適用する前に、すべての未適用のファイルについて確かめる。
+* この規則（版番号の単調性、既記録版の `checksum` 一致、空でない未導入 DB への `--baseline` なし適用の拒否を含む）は、CLI が事前に確かめるだけでなく、公開 RPC である `ApplyMigration` を受け取るサーバー側でもすべて検証する。`validate` と `up` は、何かを適用する前に、すべての未適用のファイルについて確かめる。
   * CLI が見るのは、文の区切り、文の先頭の語（`START JOB` を含む）、パラメータの有無である。文法の全体は、適用する先が確かめる。
 * リクエストには、テナントを指定しない（単一テナント対象のジョブや単一テナント DML はマイグレーションファイルには書かない）。`START JOB CROSS TENANT` を含むファイルを適用するには、対象のテーブル・Trail の権限に加えて、そのテナント型に対する `ANY TENANT` 権限が要る。
 * トランザクションの上限は、他のトランザクションと同じである（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
@@ -158,7 +158,7 @@ osmia migrate diff drop_legacy_code --drop invoices.legacy_code
 | --- | --- |
 | 宣言にだけある、名前空間、名目型、テーブル、Trail、Stream、Queue、Consumer、Schedule、ロール、権限 | 作る文を書く |
 | 宣言にだけある列 | `ADD COLUMN` を書く。既存のテーブルでジョブになる種類の列は `START JOB ALTER TABLE ... ADD COLUMN ...` を書き、既存の Trail・Stream・Queue に即時追加できない列（`uuidv7()` / `uuidv4()` の既定値や生成列、または非 `Nullable` で定数・`NOW()` の既定値を持たない列）は止まる |
-| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更は既存のテーブル・Trail では `START JOB ALTER { TABLE \| TRAIL } ...` を書き、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更（テーブル・Trail・Stream・Queue）。テーブルの行と列の `TTL` の違い | 変える文を書く |
+| 既定値の違い。`NULL` を許すようにする変更。名目型と基底スカラー型の間の変更（`STRING` から `STRING` 基底のテナント型への変更は既存のテーブル・Trail では `START JOB ALTER { TABLE \| TRAIL } ...` を書き、Stream・Queue では止まる）。`DECIMAL` の桁を広げる変更。生成列を普通の列にする変更（既存のテーブル・Stream・Queue。既存の Trail では止まる）。テーブルの行と列の `TTL` の違い | 変える文を書く |
 | `NULL` を許さないようにする変更 | 既存のテーブル・Trail では `START JOB ALTER { TABLE \| TRAIL } ...` を書く。Stream・Queue では変える文がないため止まる |
 | 宣言にだけある、索引、リンク（`LINK`）、ユニーク制約、`CHECK` 制約 | 既定の非強制リンク（`ENFORCED` なしの `LINK`）は即座に終わる `ALTER { TABLE \| TRAIL \| STREAM \| QUEUE } ... ADD LINK ...` を書く。既存のテーブル・Trail への索引と既存列を参照する `CHECK` 制約、および既存テーブルへの強制リンク `LINK ... ENFORCED`・ユニーク制約は `START JOB ALTER { TABLE \| TRAIL } ... ADD ...` を書く（既存のテーブル・Trail で同じ `diff` で追加する列だけを参照してその追加時の既定値で満たされる `CHECK` 制約、および既存の Stream・Queue でその条件を満たす `CHECK` 制約は即座に終わる `ALTER ... ADD CHECK` を書き、既存の Stream・Queue で既存列を参照する `CHECK` 制約は止まる。既存のテーブルに構成列の索引と `LINK ... ENFORCED` の両方を足す場合は、[リンクと索引](tables.ja.md#リンクと索引)の前提条件を満たすため `START JOB ALTER TABLE ... ADD INDEX (<列>)` のファイルを `START JOB ALTER TABLE ... ADD LINK ... ENFORCED` のファイルより先に出す） |
 | Trail、Stream、Queue、Consumer、Schedule の `WITH` 設定項目の違い | `ALTER ... SET` を書く。宣言から外した項目には、既定値（Trail の `max_age` は `NULL`）を書く |
@@ -302,14 +302,14 @@ osmia migrate rebase 20261130093000
 | `applied_at` | `TIMESTAMP` | 記録または確定したトランザクションの時刻 |
 | `job_id` | `Nullable(UUID)` | `START JOB` のファイルの場合は、登録したジョブの ID |
 
-* マイグレーションの適用と記録は、データプレーン（`ExecuteTx`）、カタログトランザクション（`ExecuteCatalogTx`）、および通常のジョブ登録（`StartJob`）から完全に分離した Meta Shard リーダー宛ての専用 RPC **`ApplyMigration`**（および複数未適用ファイルの連続事前検証用の **`DryRunMigrations`** ストリーム。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）で行う。テナント非束縛の `admin` ロールを要し、通常の DML や `DROP TABLE` では書き換えも削除もできない。
+* マイグレーションの適用・ベースライン記録・連続事前検証は、データプレーン（`ExecuteTx`）、カタログトランザクション（`ExecuteCatalogTx`）、および通常のジョブ登録（`StartJob`）から完全に分離した Meta Shard リーダー宛ての単一 RPC **`ApplyMigration`**（gRPC / HTTP/JSON 両対応。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）で行う（マイグレーション専用の双方向ストリーム RPC は持たない）。テナント非束縛の `admin` ロールを要し、通常の DML や `DROP TABLE` では書き換えも削除もできない。
 * **Meta Shard 単方向オーケストレーションと単調試行フェンス（2 相コミット・逆依存なし）：**
-  * **① 即座に完了する Meta Shard のファイル（即時 DDL および認証・権限の文）：** ファイルの文とマイグレーション台帳への記録（`attempt = 1`、`job_id = NULL`、`state = 'APPLIED'`）を、**同じ Meta Shard の 1 回の Raft コミットで原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。
-  * **② `START JOB` ファイル（`START JOB ALTER { TABLE | TRAIL }`、`START JOB CROSS TENANT`、およびマイグレーションとして適用する非テナント対象の `START JOB { UPDATE | DELETE | INSERT }`）：** すべてのマイグレーションジョブは Meta Shard が親ジョブ記録と台帳記録（初回は `attempt = 1`、失敗した DDL ジョブの再登録時は直前の `attempt + 1`、`job_id` は登録したジョブ ID、`state = 'RUNNING'`）を **1 回の Meta Shard コミットで原子的に確定**し（`'APPLYING'` の予約段階や `job_id = NULL` の中間状態は作らず、登録前の失敗では未適用または直前の `'FAILED'` のまま変わらない）、Meta Shard リーダーが単方向コーディネータとして対象データシャード（非テナント DML ジョブでは Global Shard、横断 DML ジョブでは各 Tenant Shard）のチャンクを駆動する。ジョブ状態が遷移（一時停止・再開・失敗・強制終了・完了）したときは、Meta Shard が最終チャンク確定時刻以上の HLC で親ジョブ記録と台帳状態（`'SUCCEEDED'` は `'APPLIED'`）を同じ Raft エントリ内で更新する。
+  * **① 即座に完了する Meta Shard のファイル（即時 DDL および認証・権限の文）：** ファイルの文とマイグレーション台帳への記録（`attempt = 1`、`job_id = NULL`、`state = 'APPLIED'`）を、**同じ Meta Shard の 1 回の Raft コミットで原子的に確定**する（[DDL とトランザクション](schema-changes.ja.md#ddl-とトランザクション)）。`baseline = true` 指定時も同様に、SQL を実行せず渡された版列の `'APPLIED'` 記録を 1 回の Meta Shard コミットで確定する。
+  * **② `START JOB` ファイル（`START JOB ALTER { TABLE | TRAIL }`、`START JOB CROSS TENANT`、およびマイグレーションとして適用する非テナント対象の `START JOB { UPDATE | DELETE | INSERT }`）：** すべてのマイグレーションジョブは Meta Shard が唯一の親ジョブ記録（Meta Shard の未完了ジョブ上限 `64` 件に計上）と台帳記録（初回は `attempt = 1`、失敗した DDL ジョブの再登録時は直前の `attempt + 1`、`job_id` は登録したジョブ ID、`state = 'RUNNING'`）を **1 回の Meta Shard コミットで原子的に確定**し（非テナント DML ジョブでも横断 DML ジョブと同じく対象テーブル・Trail 定義に枠予約 ID を設定し、既存の `table_job_lease(table_id, 'global')` があれば遅延確認のうえ排他するため、通常の `StartJob` との二重実行や `system.jobs` の行重複は起きない）、Meta Shard リーダーが単方向コーディネータとして対象データシャード（非テナント DML ジョブでは Global Shard の `job_progress(job_id)` をチャンク行更新と同一コミットで更新、横断 DML ジョブでは各 Tenant Shard の `job_progress` を更新）のチャンクを駆動する。ジョブ状態が遷移（一時停止・再開・失敗・強制終了・完了）したときは、Meta Shard が最終チャンク確定時刻以上の HLC で親ジョブ記録と台帳状態（`'SUCCEEDED'` は `'APPLIED'`、変更前スキーマへ完全にロールバックされる **DDL ジョブの `'KILLED'`** は台帳予約を削除して未適用の `PENDING` へ復帰）を同じ Raft エントリ内で更新する。マイグレーションが登録した未完了ジョブに対する `ControlJob` および対象オブジェクトの `DROP ... CASCADE` は `admin` ロールを必須とし、[`osmia restore`](operations.ja.md#バックアップと復元) や [`osmia clone`](cli.ja.md#osmia-clone) で未完了の DDL・DML ジョブが `'PAUSED'` になるときは `system.migrations.state` も同じく `'PAUSED'` に揃える。さらに、**DML ジョブが `KILL JOB` で `'KILLED'` になった後**、運用者が手順どおりその版の `.sql` ファイルを `migrations/`（`versions`）から削除してそれより大きい新しい版 `V_new > V_killed` を含む `osmia migrate up` を適用するときは、`ApplyMigration` がその放棄された `'KILLED'` 行を台帳から自動退役（削除）させ、追加の修復コマンドなしに台帳を `'APPLIED'` の健康な状態へ復帰させる（古い版のコンテナが `V_killed` より前のファイル群だけで `up` を実行しても誤って消去されることはない）。
   * **③ Global Shard のデータ DML ファイル：** Meta Shard（台帳）と Global Shard（データ）の 2 つの Raft グループにまたがるため、SQL 本体を Meta カタログに保存せず次の単方向プロトコルで適用する。
-    1. Meta リーダーは台帳予約 `{version, name, checksum, state = 'APPLYING', attempt = 1, migration_seq = S}`（`migration_seq` は Meta が単調採番する `UINT64`）のみを時刻 $T_{M1}$・カタログ版 $V_{\text{res}}$ でコミットする。
-    2. Meta リーダーは内部 RPC で `(S, V_res, steps)` を Global リーダーへ送る。Global Shard の KV Store は単一キー `migration_fence`（固定 24 バイト：`max_closed_migration_seq`、`last_applied_migration_seq`、`last_applied_at`）だけを保持し、`S == last_applied_migration_seq` なら再実行せず適用済み時刻を返し、`S <= max_closed_migration_seq` なら古い試行として永久に拒否する。`S > max_closed_migration_seq` なら `steps` を実行し、成功時はデータ変更と `(max_closed = S, last_applied = S, last_applied_at = T_G)` を同じ Global Raft エントリ（$T_G \ge T_{M1}$）で確定し、決定論的失敗時（制約違反等）はデータを書き込まずに `(max_closed = S)` の封鎖エントリのみを Global Raft（`DISK_FULL` 免除、$T_G \ge T_{M1}$）で確定してエラー（`stepIndex`・`reason`・`message`）を返す。
-    3. Meta リーダーは自シャードの HLC を $T_G$ 以上に進めた時刻 $T_{M2}$（$T_{M1} \le T_G \le T_{M2}$）で、成功なら `'APPLIED'` への更新、失敗なら `'APPLYING'` 予約の削除（`PENDING` 復帰）をコミットしてクライアントへ返す。途中で Meta リーダーが交代し `'APPLYING'(S)` が残っていた場合は、新 Meta リーダー（または次の `up`）が Global へ `AbortIfUncommitted(S)` を送り、`last_applied == S` なら `'APPLIED'` へ進め、未適用なら Global で `max_closed = S` を封鎖確定させてから `'APPLYING'(S)` を削除する。これにより、Global Shard 側での `system.migrations` カタログ逆監視・7 日超の冪等キー保持特例・14 日超のジョブ記録保護特例を一切持たずに、休止プロセスの遅延再開による二重適用と PITR の台帳ずれ（`OP-2`）を完全に排除する。
+    1. Meta リーダーは（まず未決着の `'APPLYING'` が残っていないことを確かめたうえで）台帳予約 `{version, name, checksum, state = 'APPLYING', attempt = 1, migration_seq = S}`（`migration_seq` は Meta が単調採番する `UINT64`）のみを時刻 $T_{M1}$・カタログ版 $V_{\text{res}}$ でコミットし、自リーダーメモリ上に `S` の実行中リースを保持する。
+    2. Meta リーダーは内部 RPC で `(version, S, V_res, steps)` を Global リーダーへ送る。Global Shard の KV Store は単調フェンス `migration_fence`（`max_closed_migration_seq`）と版別の適用記録 `applied_migration(version) -> (migration_seq, applied_at)` を保持し、すでに `applied_migration(version)` に `S` が記録済みなら再実行せず適用済み時刻を返し、`S <= max_closed_migration_seq` なら古い試行として永久に拒否する。`S > max_closed_migration_seq` なら `steps` を実行し、成功時はデータ変更・`max_closed = S`・`applied_migration(version) = (S, T_G)` を同じ Global Raft エントリ（$T_G \ge T_{M1}$）で確定し、決定論的失敗時（制約違反等）はデータを書き込まずに `max_closed = S` の封鎖エントリのみを Global Raft（`DISK_FULL` 免除、$T_G \ge T_{M1}$）で確定してエラー（`stepIndex`・`reason`・`message`）を返す。
+    3. Meta リーダーは自シャードの HLC を $T_G$ 以上に進めた時刻 $T_{M2}$（$T_{M1} \le T_G \le T_{M2}$、`DISK_FULL` 免除）で、成功なら `'APPLIED'` への更新、失敗なら `'APPLYING'` 予約の削除（`PENDING` 復帰）をコミットしてクライアントへ返す。途中で Meta リーダーが交代して実行中リースのない `'APPLYING'(version, S)` が残っていた場合は、新 Meta リーダー（`background_paused = FALSE` のとき）または次の `up` が、ファイル不在スキップや後続版の処理を始めるよりも前に必ず Global へ `AbortIfUncommitted(version, S)` を送り、`applied_migration(version)` に `S` が確定済みなら `'APPLIED'` へ進め、未適用なら Global で `max_closed = S` を封鎖確定させてから `'APPLYING'` を削除する。これにより、後続版の先行適用による履歴上書き・並行 `up` による実行中試行の誤封鎖・`DISK_FULL` での台帳固着・PITR の台帳ずれ（`OP-2`）・静止中（`OP-4`）の勝手な書き込みをすべて排除する。
 
 版の状態は、次のとおりである。
 
@@ -341,12 +341,12 @@ osmia migrate up
 | 状態 | `up` がすること |
 | --- | --- |
 | `APPLIED` | 何もしない |
-| `APPLYING` | Meta リーダーが Global Shard の `migration_fence`（`AbortIfUncommitted(S)`）を照合して確定済みなら `'APPLIED'` へ進め、未適用なら `S` を封鎖して予約を消したうえで今回のファイルを最初から適用する |
+| `APPLYING` | Meta リーダーで実行中リースがない場合は Global Shard の `applied_migration` と `migration_fence`（`AbortIfUncommitted(version, S)`）を照合して確定済みなら `'APPLIED'` へ進め、未適用なら `S` を封鎖して予約を消したうえで今回のファイルを最初から適用する（実行中なら完了を待つ） |
 | `RUNNING` | 進み具合を表示しながら、完了を待つ |
 | `PAUSED` | 再開しない。一時停止していることを表示して、終わる |
 | `FAILED`（DDL のジョブ） | `ApplyMigration` で `attempt` を `1` 増やした新しい DDL ジョブの登録と台帳更新を原子的に確定し、完了を待つ |
 | `FAILED`（DML のジョブ） | `RESUME JOB` で、同じジョブを、止まった位置から続ける。登録し直さない |
-| `KILLED` | 何もしない。その版で止まる。その版のファイルを消すまで、毎回止まる |
+| `KILLED` | ファイルがまだある間は何もしないでその版で止まる。その版のファイルを `versions` から消してそれより大きい新しい版を含む `up` を実行すると、放棄された `'KILLED'` 行は台帳から自動で退役（削除）されて後続の適用へ進む |
 
 * `up` は、`APPLIED` でない版より後の版には、進まない。
 * `up` は、宣言を読まない。
@@ -357,7 +357,7 @@ osmia migrate up
 * 行がある版のファイルの中身が、記録した `checksum` と同じである。違う場合は、エラーとする。行がある版のファイルは、書き換えない。
 * 未適用のファイルの版が、記録済みの最も大きい版より大きい。小さい場合は、エラーとする。その場合は、`rebase` で版を付け直す。
   * 順を入れ替えて適用する指定は、持たない。順を変えて適用した結果は、`validate` が確かめた定義と、同じとは限らないためである。
-* 行がある版のファイルが、ディレクトリになくても、エラーにしない。その版は、状態にかかわらず、飛ばす。古い版のアプリと一緒に動かす場合と、強制終了した版をやめる場合が、あるためである。
+* 行がある版のファイルが、ディレクトリになくても、エラーにしない。未決着の `'APPLYING'` を先に回復・封鎖したうえで、ファイルがない既記録版は飛ばす（強制終了した DML ジョブのファイルを消してより新しい版へ進む場合は、上のとおりその `'KILLED'` 行を自動退役させる）。古い版のアプリと一緒に動かす場合と、強制終了した版をやめる場合が、あるためである。
 * `system.migrations` が空であり、かつ組み込み以外の名前空間、名目型、テーブル、Trail、Stream、Queue、Consumer、Schedule、ロール、`GRANT` のどれかがある DB には、適用しない。エラーとする。その場合は、`--baseline` を使う（[既存の DB に導入する](#既存の-db-に導入する)）。
 
 途中で何か起きたときは、次のとおりである。
@@ -371,13 +371,13 @@ osmia migrate up
 | DDL のジョブが失敗した | 定義は、変更前のままである。ジョブのエラーを表示して止まる | データを直して、もう一度 `up` |
 | DML のジョブが失敗した | 確定した塊は、そのまま残る。ジョブのエラー（`failed_tenant` がある場合は `failed_tenant_type` とそのテナント ID も含む）を表示して止まる | 原因（該当テナントのデータなど）を直して、もう一度 `up`。同じジョブが続く |
 | ジョブを一時停止した | `up` は、待たずに終わる | `RESUME JOB` の後で、もう一度 `up` |
-| ジョブを強制終了した | `up` は、その版で止まる | その版のファイルを消す。変更がまだ必要なら、新しい版として足す |
+| ジョブを強制終了した | DDL ジョブは定義が変更前のまま未適用へ戻る。DML ジョブは確定した塊が残り、その版で止まる | DDL ジョブは原因を直してもう一度 `up`。DML ジョブはその版のファイルを消し、変更や補完がまだ必要なら新しい版として足してもう一度 `up`（新しい版へ進むときに `'KILLED'` 行は自動退役する） |
 | 2 つの `up` が、同時に動いた | Meta Shard のマイグレーション台帳への書き込みが競合し、片方だけが適用する。もう片方は、`system.migrations` を読み直して続ける | — |
 
 * 文が失敗した場合、ジョブが失敗した場合、一時停止または強制終了した版で止まった場合の終了コードは、`1` である。
-* `--dry-run` を付けると、未適用のファイル列を単一の `DryRunMigrations` ストリームで送り、接続先サーバー上の読み取りスナップショットと 2 層のインメモリ・オーバーレイ（`(CatalogOverlay, GlobalShardOverlay)`）をストリーム内で引き継いで連続実行・検証だけを行い、何も適用しない。
-  * 即時完了する Meta Shard ファイル（`CREATE TABLE ... (...) SHARED` や即時 `ADD COLUMN` などの DDL・権限変更）、その直後に続く Global Shard の初期マスタ投入・データ更新 DML ファイル、および `START JOB` ファイルが混在する一連の未適用ファイルも、同じストリームの `CatalogOverlay` と単一 Global Shard の Copy-on-Write ストレージオーバーレイ `GlobalShardOverlay` を保ったまま連続検証する。`START JOB ALTER { TABLE | TRAIL }` のファイルは `CatalogOverlay` 上で構文・型・権限・文の形の規則・ジョブ枠の空きを検査した後に完了後のスキーマ定義へ `CatalogOverlay` を進めて後続ファイルの検証を続け、`START JOB CROSS TENANT` のファイルも `CatalogOverlay` 上で検証したうえで（カタログも Global Shard データも変えないため）そのまま後続ファイルの検証を続ける。非テナントテーブル・非テナント Trail に対する `START JOB` DML ファイルは 2 層オーバーレイ上で検証したうえで、その後にさらに未適用の Global Shard データ DML ファイルが現れた時点でのみ（バックグラウンド DML ジョブによる大量行更新を `GlobalShardOverlay` に反映できないため）その手前で検証を打ち切る（後続が Meta Shard のファイルだけであれば最後まで確かめる）。どの版まで確かめたかを、表示する。
-  * `APPLIED` でない版がある場合は、何も確かめない。その旨を表示する。
+* `--dry-run` を付けると、未適用のファイル列を単一の `ApplyMigration` RPC（`dry_run = true`、gRPC / HTTP/JSON 両対応）で送り、接続先サーバーの Meta Shard 上の現在のカタログスナップショットと 1 層のインメモリ `CatalogOverlay` の上で全未適用ファイルを連続検証し、何も適用しない。
+  * 即時完了する Meta Shard ファイル（`CREATE TABLE ... (...) SHARED` や即時 `ADD COLUMN` などの DDL・権限変更）、Global Shard の初期マスタ投入・データ更新 DML ファイル、および `START JOB` ファイル（`START JOB ALTER { TABLE | TRAIL }`、`START JOB CROSS TENANT`、および非テナント対象の `START JOB` DML）が混在する一連の未適用ファイルすべてについて、同じ `CatalogOverlay` を引き継ぎながら構文・名前解決・型・権限・文の形の規則・ジョブ枠の空きを最後まで途中打ち切りなしに連続検証する（`START JOB ALTER { TABLE | TRAIL }` は検証後に完了後のスキーマ定義へ `CatalogOverlay` を進めて後続ファイルを検証する。Global Shard を含むデータシャード上の実データの一意性・制約違反は実行時またはバックグラウンドジョブで検証し、`--dry-run` ではストレージの仮想書き込み層を持たない）。どの版まで確かめたかを、表示する。
+  * `APPLIED` でない版（削除済みファイルで今回の適用により自動退役する `'KILLED'` 版を除く）がある場合は、何も確かめない。その旨を表示する。
   * ジョブは登録されないので、バックグラウンドジョブによる既存の行の検証（一意性など）は行われない。
   * 未適用のファイルの注意（[注意の表示](#注意の表示)）を、表示する。
 * 確認の問いかけは、しない。

@@ -569,7 +569,7 @@ A を選ぶ。理由は、次のとおりである。
 | 値ファイルの、参照されていない値のバイト数 | 値のバイト数の半分 | 書き直す | `osmia_storage_value_garbage_bytes` |
 | データファイルと値ファイルの数 | 下の説明 | — | `osmia_storage_files`（`kind` は `data` と `value`） |
 
-* 複数シャードを同居させる構成では、ノード資源を守る上限（`block_cache_size`、`open_files_max`、`background_speed`、`pinned_memtable_memory_max`）は**ノード全体で共有するプールの上限**とし、シャード数が増えても乗算しない。シャードごとの状態構造に関わる上限（`memtable_size`、`level0_runs_max`、`extra_slices_max` 等）は各シャードの KV Store ごとに適用する。
+* 複数シャードを同居させる構成では、ノード資源を守る上限（`block_cache_size`、`open_files_max`、`background_speed`、`pinned_memtable_memory_max`、一時ファイルを広げるバックグラウンド書き直し同時実行ゲート、ならびに KV `memtable` とシャード別 `CommitHistory` の合計メモリ予算）は**[メモリの上限](operations.ja.md#メモリの上限)の範囲内でノード全体が共有するプールの上限**とし、シャード数が増えても乗算して OOM を起こさない構造にする。シャードごとの状態構造に関わる上限（1 シャードあたりの `memtable_size`、`CommitHistory` 上限 `128 MiB`、`level0_runs_max`、`extra_slices_max` 等）は、そのノード共有プールの内側で各シャードごとに適用する。
 * どの上限に達しても、エラーは返さず、`reason` もない。ストレージエンジンが、自分で量を減らすためである。その間、`Write` は待つことがある。待った時間は、`osmia_storage_write_stall_seconds_total` で分かる。
 * データファイルの数は、データの量を、データファイルの大きさの目標で割った数ほどである。値ファイルの数は、参照されている大きな値のバイト数を、分ける最小の量の半分で割った数を超えない。それより小さな値ファイルは、[書き直し](#書き直し)が、なくす。
 * メモリは、すべて、Go のランタイムのメモリの上限の中の予算から取る（[メモリの上限](operations.ja.md#メモリの上限)）。

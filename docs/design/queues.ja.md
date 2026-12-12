@@ -57,7 +57,7 @@ CREATE QUEUE email.welcome_jobs (
 | --- | --- | --- |
 | `max_size` | `NULL`（上限なし） | 1 シャードあたりの未決着イベント（未可視・待機・処理中）の容量の上限。達している間の同期 `EMIT INTO` および `REDRIVE FROM dead_letters(<queue>)` は `BUFFER_FULL` で拒否する（`ALTER QUEUE` で現在の保持量を下回る値へ引き下げた場合は、既存イベントを破棄せず下回るまで新規の同期 `EMIT INTO`・`REDRIVE`・`TRIGGER SCHEDULE` を `BUFFER_FULL` で拒否し、Schedule 自動発火と Outbox 配送は待機させる） |
 | `max_size_per_tenant` | `NULL`（上限なし） | テナントごとの未決着イベントの容量の上限。`TENANT KEY` を宣言した Queue にだけ設定でき、グローバル Queue に非 `NULL` を指定した場合はエラー（`INVALID_REQUEST`）とする。達している間のそのテナントへの同期 `EMIT INTO` および `REDRIVE` は `TENANT_QUOTA_EXCEEDED` で拒否する（`ALTER QUEUE` で現在の保持量未満へ引き下げた場合も既存イベントは破棄せず、下回るまで新規の同期 `EMIT INTO`・`REDRIVE` を拒否し Outbox 配送は待機させる） |
-| `max_inflight_per_tenant` | `16`（`TENANT KEY` Queue のみ） | 1 つのテナントについて同時に処理中にできるイベントの数（`1`〜`10,000`）。`TENANT KEY` Queue にだけ指定でき、グローバル Queue に指定した場合は `INVALID_REQUEST` とする |
+| `max_inflight_per_tenant` | `16`（`TENANT KEY` Queue のみ） | 1 つのテナントについて同時に処理中にできるイベントの数（`1`〜`1,000`）。`TENANT KEY` Queue にだけ指定でき、グローバル Queue に指定した場合は `INVALID_REQUEST` とする |
 | `max_inflight` | `16`（グローバル Queue のみ） | グローバル Queue 全体で同時に処理中にできるイベントの数（`1`〜`10,000`）。グローバル Queue にだけ指定でき、`TENANT KEY` Queue に指定した場合は `INVALID_REQUEST` とする |
 | `ack_wait` | `'30 seconds'` | 配信してから決着を待つ時間。過ぎたら `receipt` を失効させ、指数バックオフ付きで再配信する（`deliver_count` が `max_deliver` 以上なら DLQ へ移す） |
 | `max_deliver` | `20` | 先送り後の再配信を除いた配信の最大回数。この回数以上に達し、最後の配信が `NAK` か期限切れで終わったら DLQ へ移す |

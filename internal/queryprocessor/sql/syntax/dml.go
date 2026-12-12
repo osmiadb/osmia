@@ -2,15 +2,28 @@ package syntax
 
 import "fmt"
 
-// insert parses INSERT. The statement names the columns that it writes: a
-// statement without the list would give its values to the columns by their
-// order, and a column added to the table would move them to other columns.
+// insert parses INSERT, into a table or trail or into dead_letters(<target>).
+// The statement names the columns that it writes: a statement without the list
+// would give its values to the columns by their order, and a column added to
+// the target would move them to other columns.
 func (p *parser) insert() *Insert {
 	ins := &Insert{At: p.advance().pos}
 	p.expectKeyword("INTO")
-	ins.Table = p.objectName("the name of a table")
+	target := "the name of the table"
+	if p.startsDeadLettersInsert() {
+		p.markFold(p.peek().pos)
+		p.advance()
+		p.advance()
+		p.enter()
+		ins.DeadLetters = p.expr()
+		p.leave()
+		p.expect(tRParen)
+		target = "dead_letters()"
+	} else {
+		ins.Table = p.objectName("the name of a table")
+	}
 	if p.peek().kind != tLParen || p.startsQuery(1) {
-		fail(p.peek().pos, fmt.Sprintf("expected the list of the columns that the INSERT writes, found %s; an INSERT names its columns after the name of the table", p.peek().kind))
+		fail(p.peek().pos, fmt.Sprintf("expected the list of the columns that the INSERT writes, found %s; an INSERT names its columns after %s", p.peek().kind, target))
 	}
 	ins.Columns = p.identList("the name of a column")
 	switch {
@@ -35,8 +48,33 @@ func (p *parser) insert() *Insert {
 		ins.OnConflict = p.onConflict()
 	}
 	ins.Returning = p.returning()
-	ins.InBackground = p.inBackground()
+	if ins.Table != nil {
+		ins.InBackground = p.inBackground()
+	}
 	return ins
+}
+
+// startsDeadLettersInsert reports whether the next tokens after INSERT INTO
+// begin dead_letters(<target>) rather than a table named dead_letters followed
+// by its column list.
+func (p *parser) startsDeadLettersInsert() bool {
+	if !isWord(p.peek(), "DEAD_LETTERS") || p.peekAt(1).kind != tLParen {
+		return false
+	}
+	if !isName(p.peekAt(2)) {
+		return true
+	}
+	i := 3
+	for p.peekAt(i).kind == tComma {
+		if !isName(p.peekAt(i + 1)) {
+			return true
+		}
+		i += 2
+	}
+	if p.peekAt(i).kind != tRParen {
+		return true
+	}
+	return p.peekAt(i+1).kind == tLParen && !p.startsQuery(i+2)
 }
 
 // onConflict parses ON CONFLICT [(<column>, ...)] DO NOTHING, or ON

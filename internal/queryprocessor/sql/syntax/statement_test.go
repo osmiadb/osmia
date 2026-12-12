@@ -321,6 +321,8 @@ func TestStatementKinds(t *testing.T) {
 		{"WITH a AS (SELECT 1) SELECT * FROM a", statements.Select},
 		{"EXPLAIN SELECT 1", statements.Explain},
 		{"INSERT INTO t (a) VALUES (1)", statements.Insert},
+		{"INSERT INTO dead_letters(w) (a) VALUES (1)", statements.Insert},
+		{"INSERT INTO dead_letters (a) VALUES (1)", statements.Insert},
 		{"UPDATE t SET a = 1", statements.Update},
 		{"DELETE FROM t", statements.Delete},
 		{"TRUNCATE TABLE t", statements.TruncateTable},

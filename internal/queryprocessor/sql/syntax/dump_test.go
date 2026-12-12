@@ -285,7 +285,12 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list("func "+n.Name.Name, items...)
 	case *Insert:
-		items := []any{n.Table}
+		items := []any{}
+		if n.Table != nil {
+			items = append(items, n.Table)
+		} else {
+			items = append(items, "(dead-letters "+dump(n.DeadLetters)+")")
+		}
 		if n.Columns != nil {
 			items = append(items, "(columns "+dumpList(idents(n.Columns))+")")
 		}

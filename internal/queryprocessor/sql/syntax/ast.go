@@ -669,10 +669,13 @@ const (
 	NullsLast
 )
 
-// Insert is INSERT.
+// Insert is INSERT, into a table or trail or into dead_letters(<target>).
 type Insert struct {
-	At    int
+	At int
+	// The statement has either Table or DeadLetters.
 	Table *ObjectName
+	// DeadLetters is the argument of dead_letters(<target>).
+	DeadLetters Expr
 	// Columns are the columns that the statement writes. The list is not
 	// empty.
 	Columns []*Ident

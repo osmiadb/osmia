@@ -314,7 +314,7 @@ WHERE created_at >= to_timestamp($target_date, $tz)
 
 ### 配列
 
-一覧は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`array`）にある。
+一覧は [`defs/functions.txtpb`](../../defs/functions.txtpb)（`array`）にある。`has`、`has_any`、`has_all` で非 `NULL` の配列と非 `NULL` の要素（`NULL` フィールドを含む `Struct` 要素を含む）を比べるときの要素一致は、`=` 比較の評価結果が `TRUE` になるときに限り一致とし、`FALSE` または `UNKNOWN` のときは不一致（`FALSE`）とする。
 
 ### ID の生成
 
@@ -385,7 +385,7 @@ INSERT INTO invoice_lines (invoice_id, item) VALUES (last_insert_value(invoices.
 * 名前付きパラメータ `$<名前>`（[実行規則](sql.ja.md#実行規則)）の型（`Array`・`Struct`・`Map` の内部要素の型、および[名目型](types.ja.md#名目型)を含む）は、実行時に送られたパラメータ値からではなく、**SQL の文の字面とスキーマの静的文脈だけから**決定する。
 * `$<名前>` の型は、置かれた位置の文脈または同じ演算・関数・構文の他の引数から、完全な型が 1 つに定まるすべての場所で双方向（左辺・右辺の順を問わない）に推論する。
   * 列への書き込み：`INSERT ... VALUES` および最上位の `INSERT ... SELECT`（Table・Trail、および [`INSERT INTO dead_letters(<target>)`](consumers.ja.md#直接投入) の定義列と書き込み可能なシステム列を含む。`SELECT` では選択リストの `$<名前>` が挿入先の列へそのまま対応する場合）、`EMIT ... VALUES`、`UPDATE ... SET`（`SET OPTIONAL` を含む）、`ON CONFLICT DO UPDATE`、および列の `TTL (...) SET` の対象列の型。
-  * 句が型を固定する位置：`LIMIT`（`INT64`）、`ORDER BY SWITCH $<名前>`（`STRING`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`OPTIONAL (<条件>)`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> STEP ... [TIME ZONE <tz>]`（`<開始>` と `<終了>` は `GROUP BY` キーと同じ `TIMESTAMP` またはその名目型、`<tz>` は `STRING`）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象 Trail の `SUBJECT KEY` 列の型）、`FENCE TENANT REPLACE <式>`（`UUID`）、`ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`（いずれも文中の `<型名>` のテナント型）、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL` / `EXTEND ON`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`KILL WATCH`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` のその他の引数。
+  * 句が型を固定する位置：`LIMIT`（`INT64`）、`ORDER BY SWITCH $<名前>`（`STRING`）、条件の位置（`WHERE`、`FILTER (WHERE ...)`、`HAVING`、`OPTIONAL (<条件>)`、`CASE WHEN`、`AND`、`OR`、`NOT`：`BOOL`）、`GROUP BY ... FILL FROM <開始> TO <終了> STEP ... [TIME ZONE <tz>]`（`<開始>` と `<終了>` は `GROUP BY` キーと同じ `TIMESTAMP` またはその名目型、`<tz>` は `STRING`）、`SET AUTO_INCREMENT`（対象列の型）、`PURGE SUBJECT`（対象 Trail の `SUBJECT KEY` 列の型）、`FENCE TENANT REPLACE <式>`（`UUID`）、`ALTER CLUSTER { PIN | UNPIN } TENANT <型名> <式>`・`DROP OUTBOX { FROM | TO } TENANT <型名> <式>`（いずれも文中の `<型名>` のテナント型）、`EMIT` の各句、`ACK` / `NAK` / `DEFER` / `TERM` / `CANCEL`、`PAUSE / RESUME / KILL JOB`、`KILL QUERY`、`KILL WATCH`、`TRIGGER SCHEDULE ... AT`、`ALTER CLUSTER` のその他の引数（クライアント側で直接ディスパッチする `EXTEND ON` は文字列リテラルのみを受け付ける）。
   * 演算子・述語・添字・関数：比較演算子（`=`、`!=`、`<`、`<=`、`>`、`>=`）、`[NOT] BETWEEN`、`[NOT] IN (<式>, ...)`、`[NOT] IN (<query>)`、`IS [NOT] DISTINCT FROM`、`[NOT] LIKE` / `ESCAPE`（`STRING`）、`||`、相手側の型から `$<名前>` の型が 1 つに決まる算術演算（`+`、`-`、`*`、`/`、`%`。`TIMESTAMP - $x` のように複数の型候補がある位置や桁数が定まらない `DECIMAL` は `CAST` が要る）、`arr[$i]`（`INT64`）、`map[$k]`・`map_contains_key(map, $k)`（キー型 `K`）、配列関数 `has(arr, elem)`・`has_any(a, b)`・`has_all(a, b)`（`has($arr, col)` の逆向き推論を含む）、および引数型が 1 つに決まる組み込み関数。
   * 複数の枝や要素の型を揃える構文：`CASE`、`COALESCE`、`NULLIF`、`ARRAY[...]`、`MAP[...]`、`UNION [ALL]` で対応する他の枝・要素・列の型。
   * 明示的な型指定：`CAST($<名前> AS <型>)`、および下記の `FROM unnest($<名前>) AS u(col1 T1, ...)`。

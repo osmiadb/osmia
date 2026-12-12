@@ -72,6 +72,9 @@ func (b *binder) checkTableWriteTarget(name *syntax.ObjectName) error {
 }
 
 func (b *binder) bindInsertAccess(s *syntax.Insert) (Statement, error) {
+	if s.DeadLetters != nil {
+		return nil, notBuilt("this server does not build INSERT INTO dead_letters()")
+	}
 	if err := b.checkTableWriteTarget(s.Table); err != nil {
 		return nil, err
 	}

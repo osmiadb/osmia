@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -65,40 +66,125 @@ type storeError struct {
 func (e *storeError) Error() string { return e.msg }
 
 // keyTerms returns the terms of the condition where on the table t, which
-// the statement names name, that give a range of the primary key: the terms
-// of its top AND (andTerms) that compare a column of the key with a
-// parameter or a literal, or that put it BETWEEN two of them.
+// the statement names name, that give the range of the primary key that the
+// server reads, as its planner builds the range: the terms of the top AND
+// (andTerms) that compare a column of the key with '=', '<', '<=', '>', or
+// '>=', or that put it BETWEEN, IN a list, or IS NULL, against expressions
+// that are fixed for the scan (fixedFor). The range takes the columns of the
+// key in their order, up to the first column without such a term, and stops
+// after the first column without a term of equality: '=', IN, or IS NULL.
+//
+// The server can read fewer rows through a UNIQUE key, a bitmap index, a
+// TIME INDEX, a subquery of IN, or a link column. keyTerms leaves those out,
+// so on such a table an error on a row can be certain in the model and not
+// happen on the server.
 func keyTerms(t *catalog.Table, name string, where syntax.Expr) []syntax.Expr {
-	terms := andTerms(where)
-	constant := func(e syntax.Expr) bool {
-		switch e.(type) {
-		case *syntax.Param, *syntax.Literal, *syntax.TypedLiteral:
-			return true
-		}
-		return false
-	}
-	isKey := func(e syntax.Expr) bool {
+	keyColumn := func(e syntax.Expr) (catalog.ColumnID, bool) {
 		ref, ok := e.(*syntax.ColumnRef)
 		if !ok {
-			return false
+			return 0, false
 		}
 		i, fields, err := resolveColumn(t, name, ref)
-		return err == nil && len(fields) == 0 && slices.Contains(t.PrimaryKey.Columns, t.Columns[i].ID)
+		if err != nil || len(fields) > 0 || !slices.Contains(t.PrimaryKey.Columns, t.Columns[i].ID) {
+			return 0, false
+		}
+		return t.Columns[i].ID, true
 	}
-	var out []syntax.Expr
-	for _, term := range terms {
+	fixed := func(es ...syntax.Expr) bool {
+		return !slices.ContainsFunc(es, func(e syntax.Expr) bool { return !fixedFor(t, name, e) })
+	}
+	terms := map[catalog.ColumnID][]syntax.Expr{}
+	equal := map[catalog.ColumnID]bool{}
+	add := func(id catalog.ColumnID, term syntax.Expr, eq bool) {
+		terms[id] = append(terms[id], term)
+		equal[id] = equal[id] || eq
+	}
+	for _, term := range andTerms(where) {
 		switch e := term.(type) {
 		case *syntax.Binary:
-			if e.Op != syntax.OpDistinct && e.Op != syntax.OpNotDistinct && (isKey(e.L) && constant(e.R) || constant(e.L) && isKey(e.R)) {
-				out = append(out, term)
+			if !slices.Contains(rangeOps, e.Op) {
+				continue
+			}
+			if id, ok := keyColumn(e.L); ok && fixed(e.R) {
+				add(id, term, e.Op == syntax.OpEq)
+			} else if id, ok := keyColumn(e.R); ok && fixed(e.L) {
+				add(id, term, e.Op == syntax.OpEq)
 			}
 		case *syntax.Between:
-			if !e.Not && isKey(e.X) && constant(e.Low) && constant(e.High) {
-				out = append(out, term)
+			if id, ok := keyColumn(e.X); ok && !e.Not && fixed(e.Low, e.High) {
+				add(id, term, false)
 			}
+		case *syntax.In:
+			if id, ok := keyColumn(e.X); ok && !e.Not && e.Query == nil && fixed(e.List...) {
+				add(id, term, true)
+			}
+		case *syntax.IsNull:
+			if id, ok := keyColumn(e.X); ok && !e.Not {
+				add(id, term, true)
+			}
+		}
+	}
+	var out []syntax.Expr
+	for _, id := range t.PrimaryKey.Columns {
+		if len(terms[id]) == 0 {
+			break
+		}
+		out = append(out, terms[id]...)
+		if !equal[id] {
+			break
 		}
 	}
 	return out
+}
+
+// rangeOps are the comparisons of a column of a key that give a range of
+// the key.
+var rangeOps = []syntax.BinaryOp{syntax.OpEq, syntax.OpLt, syntax.OpLe, syntax.OpGt, syntax.OpGe}
+
+// fixedFor reports whether the expression e has one value for every row of
+// the table t, which the statement names name, as the planner of the server
+// takes it for a range: it reads no column of t, calls no function whose
+// value changes at each call, and has no subquery, which the planner can
+// take as fixed and keyTerms does not.
+func fixedFor(t *catalog.Table, name string, e syntax.Expr) bool {
+	errNotFixed := errors.New("not fixed")
+	err := walkExpr(e, func(x syntax.Expr) error {
+		switch x := x.(type) {
+		case *syntax.ColumnRef:
+			if _, _, err := resolveColumn(t, name, x); err == nil {
+				return errNotFixed
+			}
+		case *syntax.Call:
+			if f, ok := functions.Lookup(strings.ToLower(x.Name.Name)); ok && f.Dependence() == functions.DependenceCall {
+				return errNotFixed
+			}
+		case *syntax.Exists, *syntax.Subquery, *syntax.ArrayQuery:
+			return errNotFixed
+		case *syntax.In:
+			if x.Query != nil {
+				return errNotFixed
+			}
+		}
+		return nil
+	})
+	return err == nil
+}
+
+// keyInside reports whether the row of the frame of ev is in the range of
+// the key that the terms, which keyTerms gives, read, and returns the
+// reasons of the errors that the terms can end with. A term that fails
+// leaves the row in the range.
+func (ev evaluator) keyInside(terms []syntax.Expr) (inside bool, fails failures, err error) {
+	inside = true
+	for _, term := range terms {
+		o, err := ev.eval(term, boolType)
+		if err != nil {
+			return false, 0, err
+		}
+		fails |= o.fails
+		inside = inside && (!o.ok || o.isTrue())
+	}
+	return inside, fails, nil
 }
 
 // pick returns the rows of t, which the statement names name, that the
@@ -116,14 +202,11 @@ func (ev evaluator) pick(t *catalog.Table, name string, where syntax.Expr, rows 
 	base := ev.frame
 	for _, r := range rows {
 		ev.frame = base.one(t, name, r.row)
-		inside := true
-		for _, term := range terms {
-			o, err := ev.eval(term, boolType)
-			if err != nil {
-				return nil, 0, false, err
-			}
-			inside = inside && o.isTrue()
+		inside, keyFails, err := ev.keyInside(terms)
+		if err != nil {
+			return nil, 0, false, err
 		}
+		fails |= keyFails
 		o, err := ev.eval(where, boolType)
 		if err != nil {
 			return nil, 0, false, err

@@ -1863,7 +1863,7 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 				t.Fatal(err)
 			}
 			lsnG2, lsnTa, lsnTb := c.committed[g2][0], c.committed[ta][0], c.committed[tb][0]
-			if shardOf[lsnTa] != shardOf[lsnTb] || !(lsnG2 < lsnTa && lsnTa < lsnTb) {
+			if shardOf[lsnTa] != shardOf[lsnTb] || lsnG2 >= lsnTa || lsnTa >= lsnTb {
 				t.Fatalf("the commits are G2 %d, T_a %d on %s, T_b %d on %s; want G2, T_a, T_b in this order, T_a and T_b on one shard", lsnG2, lsnTa, shardOf[lsnTa], lsnTb, shardOf[lsnTb])
 			}
 			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })

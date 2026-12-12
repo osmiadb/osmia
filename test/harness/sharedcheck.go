@@ -318,6 +318,12 @@ func stmtReadTypes(st syntax.Statement, add func(string)) bool {
 // structured request fields of operation i. It fails closed (all = true) on
 // any statement, expression, or qualified object form it cannot analyze.
 func (c *txChecker) extractOpScope(i int) *objectScope {
+	return c.extractStmtsScope(i, c.statements[i])
+}
+
+// extractStmtsScope is extractOpScope with the statements stmts in place of
+// the statements of operation i.
+func (c *txChecker) extractStmtsScope(i int, stmts []syntax.Statement) *objectScope {
 	s := &objectScope{
 		tables:  map[string]bool{},
 		streams: map[string]bool{},
@@ -346,7 +352,7 @@ func (c *txChecker) extractOpScope(i int) *objectScope {
 			s.types[name] = true
 		}
 	}
-	for _, st := range c.statements[i] {
+	for _, st := range stmts {
 		if !stmtReadTables(st, addTable) || !stmtReadTypes(st, addType) {
 			s.all = true
 			return s
@@ -397,9 +403,10 @@ func (c *txChecker) extractOpScope(i int) *objectScope {
 }
 
 // extractCommitScope collects the catalog objects read or written by non-Meta
-// commit operation i with changes ch before ch is applied to c.model.
-func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
-	s := c.extractOpScope(i)
+// commit operation i, with the statements stmts and the changes ch, before ch
+// is applied to c.model.
+func (c *txChecker) extractCommitScope(i int, stmts []syntax.Statement, ch *entryChanges) *objectScope {
+	s := c.extractStmtsScope(i, stmts)
 	if s.all {
 		return s
 	}
@@ -634,14 +641,16 @@ func (c *txChecker) sharedFloor(sid string, lsn logentry.LSN) logentry.LSN {
 }
 
 // recordSharedSeen updates cross-shard Shard 0 lower bounds and linearization
-// metadata after commit lsn of operation i succeeded on Data Shard sid. A
-// commit that ran on the latest Shard 0 state (sharedLSN zero) has as its
-// lower bound the earliest Shard 0 state on which fits reports the same
-// results (earliestSharedFit), so that a change of a row of a SHARED table
-// that its reads do not see does not raise the bound. A statement whose
-// tables stmtReadTables cannot list keeps the bound at the latest version
-// of the SHARED tables that the commit reads.
-func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
+// metadata after commit lsn of operation i succeeded on Data Shard sid with
+// the statements stmts: those of operation i, or those with the names after
+// the renames that the transaction ran across (boundSteps). A commit that
+// ran on the latest Shard 0 state (sharedLSN zero) has as its lower bound
+// the earliest Shard 0 state on which fits reports the same results
+// (earliestSharedFit), so that a change of a row of a SHARED table that its
+// reads do not see does not raise the bound. A statement whose tables
+// stmtReadTables cannot list keeps the bound at the latest version of the
+// SHARED tables that the commit reads.
+func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, stmts []syntax.Statement, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
 	if !c.multiShard {
 		return nil
 	}
@@ -655,13 +664,10 @@ func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry
 		c.sharedSeen[lsn] = sharedLSN
 		return nil
 	}
-	if !c.opReadsShared(i) {
-		return nil
-	}
 	var seen logentry.LSN
 	var names []string
 	complete := true
-	for _, s := range c.statements[i] {
+	for _, s := range stmts {
 		complete = stmtReadTables(s, func(name string) {
 			for _, linked := range c.model.linked([]string{name}) {
 				v := c.model.version(linked, lsn)

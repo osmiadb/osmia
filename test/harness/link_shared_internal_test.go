@@ -2045,3 +2045,89 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 		})
 	}
 }
+
+// TestSharedFloorOfACommitAcrossARename checks the lower bound of the Shard
+// 0 state of a commit that read a SHARED table across a RENAME of it. G1
+// inserts the rows of sh_cfg and of sh_b, R renames sh_cfg to sh_cfg2, and G
+// updates the row of each. D starts before R, and copies the row of sh_cfg,
+// under the name before R, from after G. Its statements pass only with the
+// name after R, and its write is the one of G, so its bound is G. D2 reads
+// the row that D wrote, and the row of sh_b. With the row of sh_b from after
+// G, the order G1, R, G, D, D2 gives every result. With the row of sh_b from
+// before G, D comes after G and D2 after D, and no order gives the results:
+// the check reports TX-3. Only the bound of D orders D after G.
+func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_b (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(1), i(20)),
+			step("INSERT INTO sh_b (k, v) VALUES (?, ?)", i(1), i(100)),
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, key: ddlMarkerKey(3), minLatestCatalog: true, steps: []Step{
+			{SQL: "ALTER TABLE sh_cfg RENAME TO sh_cfg2"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg2 SET v = ? WHERE k = ?", i(21), i(1)),
+			step("UPDATE sh_b SET v = ? WHERE k = ?", i(101), i(1)),
+			markerStep(4),
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO tn_sh_out (k, seen_v) SELECT ?, v FROM sh_cfg2 WHERE k = ?", i(1), i(1)),
+			markerStepIn("ta", 5),
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			step("SELECT k, v FROM sh_b WHERE k = ?", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(100)),
+			markerStepIn("ta", 6),
+		}},
+	}
+	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK, OK})
+	const g1, g, d, d2 = 1, 3, 4, 5
+	for _, tc := range []struct {
+		name      string
+		b         int64
+		violation bool
+	}{
+		{"D2 reads the row of sh_b from after G", 101, false},
+		{"D2 reads the row of sh_b from before G", 100, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// D sent its statement under the name before R. D and D2 start
+			// after G1 ended and before R ended.
+			hist := slices.Clone(ops)
+			req := *hist[d].Request
+			req.Steps = slices.Clone(req.Steps)
+			req.Steps[0].SQL = "INSERT INTO tn_sh_out (k, seen_v) SELECT ?, v FROM sh_cfg WHERE k = ?"
+			hist[d].Request = &req
+			hist[d].Invoked, hist[d2].Invoked = hist[g1].Ended, hist[g1].Ended
+			res := hist[d2].Response.Results
+			hist[d2].Response = &Response{Results: []StepResult{res[0], {Columns: res[1].Columns, Rows: [][]Value{{i(1), i(tc.b)}}}, res[2], res[3]}}
+
+			c, err := checkTransactionsMulti(hist, commits, shardOf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lsnG, lsnD := c.committed[g][0], c.committed[d][0]
+			if c.boundSteps[lsnD] == nil {
+				t.Fatalf("D at LSN %d passed without the name after R", lsnD)
+			}
+			if seen := c.sharedSeen[lsnD]; seen != lsnG {
+				t.Errorf("the lower bound of D at LSN %d is LSN %d, want G at LSN %d", lsnD, seen, lsnG)
+			}
+			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })
+			if got != tc.violation || !tc.violation && len(c.violations) > 0 {
+				t.Fatalf("TX-3 reported: %t, want %t; violations: %v", got, tc.violation, c.violations)
+			}
+		})
+	}
+}

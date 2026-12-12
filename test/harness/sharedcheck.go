@@ -634,14 +634,16 @@ func (c *txChecker) sharedFloor(sid string, lsn logentry.LSN) logentry.LSN {
 }
 
 // recordSharedSeen updates cross-shard Shard 0 lower bounds and linearization
-// metadata after commit lsn of operation i succeeded on Data Shard sid. A
-// commit that ran on the latest Shard 0 state (sharedLSN zero) has as its
-// lower bound the earliest Shard 0 state on which fits reports the same
-// results (earliestSharedFit), so that a change of a row of a SHARED table
-// that its reads do not see does not raise the bound. A statement whose
-// tables stmtReadTables cannot list keeps the bound at the latest version
-// of the SHARED tables that the commit reads.
-func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
+// metadata after commit lsn of operation i succeeded on Data Shard sid with
+// the statements stmts: those of operation i, or those with the names after
+// the renames that the transaction ran across (boundSteps). A commit that
+// ran on the latest Shard 0 state (sharedLSN zero) has as its lower bound
+// the earliest Shard 0 state on which fits reports the same results
+// (earliestSharedFit), so that a change of a row of a SHARED table that its
+// reads do not see does not raise the bound. A statement whose tables
+// stmtReadTables cannot list keeps the bound at the latest version of the
+// SHARED tables that the commit reads.
+func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, stmts []syntax.Statement, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
 	if !c.multiShard {
 		return nil
 	}
@@ -655,13 +657,10 @@ func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry
 		c.sharedSeen[lsn] = sharedLSN
 		return nil
 	}
-	if !c.opReadsShared(i) {
-		return nil
-	}
 	var seen logentry.LSN
 	var names []string
 	complete := true
-	for _, s := range c.statements[i] {
+	for _, s := range stmts {
 		complete = stmtReadTables(s, func(name string) {
 			for _, linked := range c.model.linked([]string{name}) {
 				v := c.model.version(linked, lsn)

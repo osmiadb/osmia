@@ -861,7 +861,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		return err
 	}
 	if c.clean(before) && c.entryReadsMatch(before, i) {
-		return c.recordSharedSeen(lsn, i, 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, before))
+		return c.recordSharedSeen(lsn, i, c.statements[i], 0, c.sameResultsAt(lsn, i, ch, c.statements[i], c.ops[i].Request.Steps, before))
 	}
 	if c.multiShard {
 		if sid := c.shardOf[lsn]; sid != "" && sid != shardmap.MetaID && sid != shardmap.GlobalID && c.opReadsShared(i) {
@@ -871,7 +871,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 					return err
 				}
 				if c.clean(before) && c.entryReadsMatch(before, i) {
-					return c.recordSharedSeen(lsn, i, s0, nil)
+					return c.recordSharedSeen(lsn, i, c.statements[i], s0, nil)
 				}
 			}
 		}
@@ -892,7 +892,7 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		}
 		if c.clean(before) && c.entryReadsMatch(before, i) {
 			c.boundSteps[lsn] = steps
-			return c.recordSharedSeen(lsn, i, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
+			return c.recordSharedSeen(lsn, i, stmts, 0, c.sameResultsAt(lsn, i, ch, stmts, steps, before))
 		}
 	}
 	c.resetChecks(before, lsn)

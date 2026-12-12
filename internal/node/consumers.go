@@ -1028,13 +1028,20 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 }
 
 // consumerOp commits one request of the operation op of a Consumer on sh, a
-// ConsumerBackfill or a ConsumerExpire. The pass finishes the work w when
-// the answer has no more work. Then, after an expiry, the Consumer can
-// deliver again.
+// ConsumerBackfill or a ConsumerExpire. The deadline that the answer left,
+// such as the next age of a DLQ, is pending for the pass: no read of the
+// pass saw it. The pass finishes the work w when the answer has no more
+// work. Then, after an expiry, the Consumer can deliver again.
 func (n *Node) consumerOp(ctx context.Context, sh *shardUnit, op commitrequest.StreamOp, w passWork) error {
 	ans, err := n.consumerCommit(ctx, sh, op)
-	if err != nil || ans.More {
+	if err != nil {
 		return err
+	}
+	if ans.HasNextDue {
+		n.transitions.pend(ans.NextDue)
+	}
+	if ans.More {
+		return nil
 	}
 	n.transitions.finish(w)
 	if w.kind == consumerExpireWork {

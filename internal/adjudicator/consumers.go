@@ -2250,7 +2250,10 @@ func (r *streamRun) enforceDLQSize(c *runConsumer, limit int) bool {
 }
 
 // enforceDLQAge deletes the events of the DLQ of c that are older than its
-// dead_letter_max_age, at most limit of them.
+// dead_letter_max_age, at most limit of them. It leaves the time at which
+// the oldest event that stays becomes that old: no state that a reader sees
+// before the run holds it, because the DLQ keeps the age of the oldest event
+// of each tenant only.
 func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 	if !c.def.HasDeadLetterMaxAge || r.now < math.MinInt64+c.def.DeadLetterMaxAge {
 		return true
@@ -2267,6 +2270,9 @@ func (r *streamRun) enforceDLQAge(c *runConsumer, limit int) bool {
 			return false
 		}
 		if at > cutoff {
+			if at <= math.MaxInt64-c.def.DeadLetterMaxAge {
+				r.leave(at + c.def.DeadLetterMaxAge)
+			}
 			return true
 		}
 		if n == limit {

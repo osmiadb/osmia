@@ -931,7 +931,8 @@ func TestMaxAgeDeletesTheStateOfTheConsumersOutsideTheDLQ(t *testing.T) {
 // The DLQ keeps its events up to dead_letter_max_age and
 // dead_letter_max_size on the shard: an older or an excess event leaves it,
 // from the oldest across the tenants, and the position of an event that the
-// Stream no longer holds is deleted.
+// Stream no longer holds is deleted. The answer of a ConsumerExpire gives
+// the time at which the oldest event that stays becomes too old.
 func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.MaxDeliver, c.HasDeadLetterMaxAge, c.DeadLetterMaxAge, c.HasDeadLetterMaxSize, c.DeadLetterMaxSize = 1, true, time.Hour.Microseconds(), true, 1<<20
@@ -945,7 +946,9 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 	e.mustCommit(t, ops...)
 	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
 	var ds []commitrequest.Delivery
+	var termed []time.Time
 	for range 2 {
+		termed = append(termed, e.clk.Now())
 		got := e.deliver(t, c, 2)
 		if len(got) != 2 {
 			t.Fatalf("got %d deliveries, want 2", len(got))
@@ -963,7 +966,13 @@ func TestTheLimitsOfTheDLQDeleteItsOldestEvents(t *testing.T) {
 		t.Fatalf("the DLQ has %d events, want 4", st.meta.ShardDLQCount)
 	}
 	e.clk.add(time.Minute)
-	e.run(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	ans, err := e.commitOps(t, commitrequest.ConsumerExpire{Stream: 1, Consumer: c.ID})
+	if err != nil || ans.Kind != Committed || ans.More {
+		t.Fatalf("the ConsumerExpire = %+v, %v, want committed with no more work", ans, err)
+	}
+	if next := termed[1].Add(time.Hour).UnixMicro(); !ans.HasNextDue || ans.NextDue != next {
+		t.Errorf("the ConsumerExpire left the deadline %d (%t), want %d: the age of the events that stay", ans.NextDue, ans.HasNextDue, next)
+	}
 	st = e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 2 || st.meta.DLQDroppedCount != 2 {
 		t.Fatalf("after dead_letter_max_age the counts are %+v, want 2 left and 2 dropped", st.meta)

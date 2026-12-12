@@ -883,7 +883,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	columnar, streams := columnarMutations(req, seqs), run.mutations()
 	if len(streams) == 0 && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted, More: run.more}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
 	}
 	if len(updates) > 0 || len(columnar) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(columnar)+len(streams))
@@ -935,7 +935,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Emits: run.emits, Deliveries: run.deliveries, More: run.more}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Emits: run.emits, Deliveries: run.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off

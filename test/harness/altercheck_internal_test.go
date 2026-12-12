@@ -87,6 +87,59 @@ func TestCheckTransactionsFindsNoViolationInTheAlterScript(t *testing.T) {
 	}
 }
 
+// TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow runs a Transaction
+// whose UPDATE sets a column and matches no row, across RENAME COLUMN of
+// that column. The Transaction commits after the rename with the names of
+// its snapshot. Its UPDATE names a column that the state before its entry
+// does not have, so the checks run it with the names of that state, and the
+// serial run sends those names. In the table with a tenant column, another
+// tenant has a row at the key of the UPDATE, and the UPDATE of the tenant of
+// the Transaction matches no row.
+func TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow(t *testing.T) {
+	for _, c := range []struct {
+		name, tenant string
+		setup        []Step
+	}{
+		{name: "without a tenant", setup: []Step{{SQL: createMarkerTable}, {SQL: "CREATE TABLE t (k INT64, n INT64, PRIMARY KEY (k))"}}},
+		{name: "with a tenant", tenant: "a", setup: []Step{{SQL: createTenantMarkerTable}, {SQL: "CREATE TABLE t (g STRING, k INT64, n INT64, TENANT KEY (g), PRIMARY KEY (k))"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rename := txOp{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{{SQL: "ALTER TABLE t RENAME COLUMN n TO m"}}}
+			reqs := []txOp{
+				{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: c.setup},
+				{method: MethodTransaction, tenant: c.tenant, steps: []Step{{SQL: "UPDATE t SET n = 1 WHERE k = 1"}}, between: &rename, decide: func([]StepResult) ([]Step, bool) {
+					return []Step{markerStepIn(c.tenant, 3)}, false
+				}},
+			}
+			outcomes := []Outcome{OK, OK, OK}
+			if c.tenant != "" {
+				other := txOp{method: MethodExecuteTx, tenant: "b", steps: []Step{{SQL: "INSERT INTO t (k, n) VALUES (1, 10)"}, markerStepIn("b", 2)}}
+				reqs = slices.Insert(reqs, 1, other)
+				outcomes = append(outcomes, OK)
+			}
+			ops, commits, state := runScript(t, reqs, outcomes)
+			if res := ops[len(ops)-2].Response.Results; len(res) == 0 || res[0].Count != 0 {
+				t.Fatalf("the UPDATE of the Transaction gave %v, want the count 0", res)
+			}
+			ch, err := checkTransactions(ops, commits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ch.violations) > 0 {
+				t.Fatalf("CheckTransactions reported %v, want none", ch.violations)
+			}
+			if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
+				t.Fatalf("the checks of the serial run reported %v, want none", vs)
+			}
+			tx := commitOf(t, commits, 3)
+			steps, ok := ch.boundSteps[commits[tx].LSN]
+			if !ok || len(steps) == 0 || steps[0].SQL != "UPDATE t SET m = 1 WHERE k = 1" {
+				t.Fatalf("the Transaction across the rename runs as %v in the serial run, want the names of the state before its entry", steps)
+			}
+		})
+	}
+}
+
 // editTable returns the commit c with the definition of the table that its
 // entry writes changed by edit.
 func editTable(t *testing.T, c Commit, edit func(*catalog.Table)) Commit {

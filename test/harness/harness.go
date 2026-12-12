@@ -370,6 +370,12 @@ var fixedSeeds = []Seed{
 	// number already existed in another tenant, and takeTransientRowID masked
 	// it because existing row IDs were not keyed by tenant.
 	3190760469506628503,
+	// The serial run of TX-3: a Transaction whose UPDATE matched no row set a
+	// column that a RENAME COLUMN renamed before its commit. The history check
+	// resolved the columns of SET only for the rows that it updated, so it
+	// kept the old name, which the serial run sent and which failed with
+	// OBJECT_NOT_FOUND.
+	5944225260548622135,
 }
 
 // FixedSeeds returns the fixed seeds, in the order of the list.

@@ -1446,30 +1446,34 @@ func (r *streamRun) removeVisible(s *runStream, t *runTenant, ev keyspace.Consum
 
 // expire deletes the visible events of s that have been visible for maxAge
 // or longer, from the oldest, at most limit of them, or all of them when
-// limit is negative. It returns false when the run does not have what it
-// needs.
-func (r *streamRun) expire(s *runStream, maxAge int64, limit int) bool {
+// limit is negative. When it stops at a visible event that stays, stays is
+// true, and stay is the visible_at of that event. ok is false when the run
+// does not have what it needs.
+func (r *streamRun) expire(s *runStream, maxAge int64, limit int) (stay int64, stays, ok bool) {
 	if !r.shardStats(s) {
-		return false
+		return 0, false, false
 	}
 	if r.now < math.MinInt64+maxAge {
-		return true
+		return 0, false, true
 	}
 	cutoff := r.now - maxAge
 	for removed := 0; removed != limit; removed++ {
 		t, visibleAt, found, ok := r.oldestTenant(s)
 		if !ok {
-			return false
+			return 0, false, false
 		}
-		if !found || visibleAt > cutoff {
-			return true
+		if !found {
+			return 0, false, true
+		}
+		if visibleAt > cutoff {
+			return visibleAt, true, true
 		}
 		if !r.removeOldest(s, t) {
-			return false
+			return 0, false, false
 		}
 		r.expired = true
 	}
-	return true
+	return 0, false, true
 }
 
 // scheduledEvent returns the scheduled event of t, a tenant of s, with the
@@ -1597,6 +1601,7 @@ func (r *streamRun) promote(s *runStream, limit int) {
 // visible_at is at or before the leader time: the first in the order of
 // visible_at and then of seq, across the tenants. done is true when s has
 // no such event, and ok is false when the run does not have what it needs.
+// When the next scheduled event is not due, the run leaves its visible_at.
 func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 	kv, found, ok := r.first(s.scheds)
 	if !ok || !found {
@@ -1608,6 +1613,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 		return false, false
 	}
 	if !r.due(at) {
+		r.leave(at)
 		return true, true
 	}
 	if !r.shardStats(s) {
@@ -2202,8 +2208,10 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 			continue
 		}
 		s.expiryDone = true
-		if e.Limits.HasMaxAge && !r.expire(s, e.Limits.MaxAgeMicros, -1) {
-			return r.result()
+		if e.Limits.HasMaxAge {
+			if _, _, ok := r.expire(s, e.Limits.MaxAgeMicros, -1); !ok {
+				return r.result()
+			}
 		}
 	}
 	for _, op := range ops {
@@ -2218,7 +2226,9 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 				r.truncate(op.Stream, keyspace.ForTenant(op.Tenant), testport.Enabled && testport.Defect(defectPurgeKeepsConsumerState))
 			}
 		case commitrequest.StreamExpire:
-			r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents)
+			if at, stays, _ := r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= math.MaxInt64-op.MaxAgeMicros {
+				r.leave(at + op.MaxAgeMicros)
+			}
 		case commitrequest.StreamPromote:
 			r.promote(r.stream(op.Stream), commitrequest.MaxPromotedEvents)
 		case commitrequest.StreamCancel:

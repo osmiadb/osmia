@@ -723,10 +723,12 @@ type Answer struct {
 	// next request of the same operation does now.
 	More bool
 	// HasNextDue and NextDue are, for Committed, the earliest deadline that
-	// the ConsumerExpire of the request left for its Consumer, after the
-	// leader time of the request, in microseconds since the Unix epoch: the
-	// time at which the oldest event left in its DLQ passes its
-	// dead_letter_max_age.
+	// the ConsumerExpire, the StreamPromote, or the StreamExpire of the
+	// request left, after the leader time of the request, in microseconds
+	// since the Unix epoch: the time at which the oldest event left in the
+	// DLQ of the Consumer passes its dead_letter_max_age, the visible_at of
+	// the next scheduled event of the Stream, or the time at which its
+	// oldest visible event passes max_age.
 	HasNextDue bool
 	NextDue    int64
 }

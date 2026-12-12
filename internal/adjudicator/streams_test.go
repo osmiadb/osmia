@@ -1632,3 +1632,32 @@ func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 		}
 	}
 }
+
+// The answer of a StreamPromote or a StreamExpire gives the time at which
+// the next event that it left is due: the visible_at of the next scheduled
+// event, and the time at which the oldest visible event passes the
+// max_age. A StreamPromote and a StreamExpire that leave no such event,
+// and an EMIT, give no time.
+func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
+	e := newStreamEnv(0)
+	none := commitrequest.StreamLimits{}
+	e.mustCommit(t, at(e.emit(1, "a", 10, none), micros(2*time.Second), 0), at(e.emit(1, "b", 10, none), micros(3*time.Second), 1))
+	next := func(what string, ans Answer, has bool, want int64) {
+		t.Helper()
+		if ans.HasNextDue != has || has && ans.NextDue != want {
+			t.Errorf("the answer of %s gives the next time %d (%t), want %d (%t)", what, ans.NextDue, ans.HasNextDue, want, has)
+		}
+	}
+	next("a StreamPromote before the first visible_at", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(2*time.Second))
+	e.clk.add(2 * time.Second)
+	next("a StreamPromote of the first event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), true, micros(3*time.Second))
+	e.clk.add(time.Second)
+	next("a StreamPromote of the last event", e.mustCommit(t, commitrequest.StreamPromote{Stream: 1}), false, 0)
+	expire := commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: (2 * time.Second).Microseconds()}
+	next("a StreamExpire before the max_age of the first event", e.mustCommit(t, expire), true, micros(4*time.Second))
+	e.clk.add(time.Second)
+	next("a StreamExpire of the first event", e.mustCommit(t, expire), true, micros(5*time.Second))
+	e.clk.add(time.Second)
+	next("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
+	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: time.Second.Microseconds()})), false, 0)
+}

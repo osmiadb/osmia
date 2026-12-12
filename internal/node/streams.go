@@ -304,8 +304,12 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 }
 
 // transition commits one request of the operation op on sh, a StreamPromote
-// or a StreamExpire. The pass finishes the work w when the request changes
-// no event and writes no entry, or does not commit.
+// or a StreamExpire. The deadline that the answer left, the visible_at of
+// the next scheduled event or the next expiry, is pending for the pass: a
+// read of the pass sees only the first of each, and another request can
+// run the work that the read saw first, so that the request changes
+// nothing. The pass finishes the work w when the request changes no event
+// and writes no entry, or does not commit.
 func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, op commitrequest.StreamOp, w passWork) error {
 	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
 		Snapshot:  sh.log.CommittedLSN(),
@@ -314,6 +318,9 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 	})
 	if err != nil {
 		return err
+	}
+	if ans.Kind == commitrequest.Committed && ans.HasNextDue {
+		n.transitions.pend(ans.NextDue)
 	}
 	switch ans.Kind {
 	case commitrequest.Committed:

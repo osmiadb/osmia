@@ -236,3 +236,147 @@ func TestAStringWithoutAnOffsetIsATimeInTheZoneOfItsPlace(t *testing.T) {
 		}
 	}
 }
+
+// The server reads a AND (b AND c) as a AND b AND c, and narrows the rows
+// that it reads by every term of that one chain. So a term of the key in an
+// AND in parentheses leaves the rows outside its range out, and the error of
+// a term before it on such a row can happen or not. An OR does not narrow
+// the rows.
+func TestTheModelNarrowsTheKeyByATermInANestedAnd(t *testing.T) {
+	p, perr := syntax.Parse("DELETE FROM ex WHERE a AND ((b AND c) OR d) AND (e AND (f AND g))")
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	terms := andTerms(p.Statement.(*syntax.Delete).Where)
+	for k, term := range terms {
+		if ch, ok := term.(*syntax.Chain); ok && ch.Op == syntax.OpAnd || k == 1 && (!ok || ch.Op != syntax.OpOr) {
+			t.Errorf("term %d of the top AND is %T", k, term)
+		}
+	}
+	if len(terms) != 5 {
+		t.Errorf("the top AND has %d terms, want 5: a, the OR, e, f, and g", len(terms))
+	}
+	tbl := exTestTable(t)
+	rows := []keyedRow{{key: "1", row: exTestRow()}}
+	for _, tc := range []struct {
+		where  string
+		failed bool
+	}{
+		{`k = 1 AND (((s LIKE 'a\b' ESCAPE '\') AND (k >= 100)) AND FALSE)`, false},
+		{`k = 1 AND (s LIKE 'a\b' ESCAPE '\') AND (k >= 100)`, false},
+		{`k = 1 AND ((s LIKE 'a\b' ESCAPE '\') AND FALSE)`, true},
+		{`k = 1 AND (((s LIKE 'a\b' ESCAPE '\') OR (k >= 100)) AND FALSE)`, true},
+	} {
+		p, perr := syntax.Parse("DELETE FROM ex WHERE " + tc.where)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		pass, fails, failed, err := evaluator{ids: anyVolatile{}}.pick(tbl, exTable, p.Statement.(*syntax.Delete).Where, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failed != tc.failed || len(pass) != 0 || fails != failInvalid {
+			t.Errorf("WHERE %s: failed %t, %d rows, errors %s; want failed %t, no row, errors %s", tc.where, failed, len(pass), fails, tc.failed, failInvalid)
+		}
+	}
+}
+
+// The server narrows the rows that it reads by a range of the primary key
+// that it builds as its planner does, and evaluates the condition on each
+// row of the range. On a row of the range, the error of a term before the
+// term of the key is certain. The range takes '=', '<', '<=', '>', '>=',
+// BETWEEN, IN a list, and IS NULL on a column of the key against an
+// expression that reads no column of the row, and the columns of the key
+// in their order. It takes no '!=', NOT BETWEEN, NOT IN, or comparison with
+// a column of the row. A read of every tenant of a table with a tenant
+// column reads every row.
+func TestTheModelNarrowsTheKeyAsTheServerBuildsTheRange(t *testing.T) {
+	const bad = `(s LIKE 'a\b' ESCAPE '\')`
+	tables := map[string]*catalog.Table{
+		"ex": exTestTable(t),
+		"cx": testTable(t, "CREATE TABLE cx (a INT64, b INT64, s Nullable(STRING), PRIMARY KEY (a, b))"),
+		"tx": testTable(t, "CREATE TABLE tx (g STRING, k INT64, s Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k))"),
+	}
+	rows := map[string][]keyedRow{
+		"ex": {{key: "1", row: exTestRow()}},
+		"cx": {{key: "1,1", row: []Value{Int64Value(1), Int64Value(1), StringValue("a")}}},
+		"tx": {{key: "1", row: []Value{StringValue("ta"), Int64Value(1), StringValue("a")}}},
+	}
+	for _, tc := range []struct {
+		table, where string
+		everyTenant  bool
+		failed       bool
+	}{
+		{"ex", bad + " AND k != 5", false, true},
+		{"ex", bad + " AND k != 1", false, true},
+		{"ex", bad + " AND k IN (5, 6)", false, false},
+		{"ex", bad + " AND k NOT IN (5, 6)", false, true},
+		{"ex", bad + " AND k IS NULL", false, false},
+		{"ex", bad + " AND k IS NOT NULL", false, true},
+		{"ex", bad + " AND k > CAST(? AS INT64)", false, false},
+		{"ex", bad + " AND (CAST(? AS INT64) + 3) < k", false, false},
+		{"ex", bad + " AND k > i", false, true},
+		{"ex", bad + " AND k BETWEEN 5 AND 6", false, false},
+		{"ex", bad + " AND k NOT BETWEEN 0 AND 2", false, true},
+		{"cx", bad + " AND b = 5", false, true},
+		{"cx", bad + " AND a > 0 AND b = 5", false, true},
+		{"cx", bad + " AND a = 1 AND b = 5", false, false},
+		{"cx", bad + " AND a IN (1, 2) AND b > 5", false, false},
+		{"tx", bad + " AND k IN (5, 6)", false, false},
+		{"tx", bad + " AND k IN (5, 6)", true, true},
+		{"ex", bad + " AND k IN (5, 6)", true, false},
+	} {
+		p, perr := syntax.Parse("DELETE FROM " + tc.table + " WHERE " + tc.where)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		ev := evaluator{ids: anyVolatile{}, params: []Value{Int64Value(2)}, everyTenant: tc.everyTenant}
+		_, _, failed, err := ev.pick(tables[tc.table], tc.table, p.Statement.(*syntax.Delete).Where, rows[tc.table])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failed != tc.failed {
+			t.Errorf("%s WHERE %s, every tenant %t: the error is certain: %t, want %t", tc.table, tc.where, tc.everyTenant, failed, tc.failed)
+		}
+	}
+}
+
+// testTable returns the definition of the table that the statement create
+// creates, with its primary key and its tenant column, and without its
+// rules.
+func testTable(t *testing.T, create string) *catalog.Table {
+	t.Helper()
+	p, perr := syntax.Parse(create)
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	ct := p.Statement.(*syntax.CreateTable)
+	tbl := &catalog.Table{ID: 2}
+	for i, c := range ct.Columns {
+		typ, err := typeOf(c.Type)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tbl.Columns = append(tbl.Columns, catalog.Column{ID: catalog.ColumnID(i + 1), Name: c.Name.Name, Type: typ})
+	}
+	for _, g := range ct.TenantKeys {
+		i, ok := tbl.ColumnIndexByName(g.Name)
+		if !ok {
+			t.Fatalf("no column %s", g.Name)
+		}
+		tbl.TenantColumn = tbl.Columns[i].ID
+	}
+	for _, c := range ct.Constraints {
+		if c.Kind != syntax.ConstraintPrimaryKey {
+			continue
+		}
+		for _, col := range c.Columns {
+			i, ok := tbl.ColumnIndexByName(col.Name)
+			if !ok {
+				t.Fatalf("no column %s", col.Name)
+			}
+			tbl.PrimaryKey.Columns = append(tbl.PrimaryKey.Columns, tbl.Columns[i].ID)
+		}
+	}
+	return tbl
+}

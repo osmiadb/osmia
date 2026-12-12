@@ -444,11 +444,17 @@ func (c *txChecker) extractCommitScope(i int, ch *entryChanges) *objectScope {
 // of its key group that maps uniquely to commitLSN) succeeded before operation
 // opIdx started.
 func (c *txChecker) commitEndedBefore(commitLSN logentry.LSN, opIdx int) bool {
+	return c.commitEndedBy(commitLSN, c.started(opIdx))
+}
+
+// commitEndedBy reports whether commitLSN's operation (or any retried send of
+// its key group that maps uniquely to commitLSN) succeeded at or before the
+// index start of the history.
+func (c *txChecker) commitEndedBy(commitLSN logentry.LSN, start int) bool {
 	gOp, ok := c.commitOp[commitLSN]
 	if !ok {
 		return false
 	}
-	start := c.started(opIdx)
 	for _, d := range c.sends(gOp) {
 		if c.ops[d].Outcome == OK && len(c.committed[d]) == 1 && c.ops[d].Ended >= 0 && c.ops[d].Ended <= start {
 			return true
@@ -461,9 +467,16 @@ func (c *txChecker) commitEndedBefore(commitLSN logentry.LSN, opIdx int) bool {
 // operation (or any retried send of its key group) succeeded before operation
 // opIdx started.
 func (c *txChecker) lowerShard0Before(opIdx int) logentry.LSN {
+	return c.lowerShard0By(c.started(opIdx))
+}
+
+// lowerShard0By returns the highest Shard 0 commit LSN seen so far whose
+// operation (or any retried send of its key group) succeeded at or before the
+// index start of the history.
+func (c *txChecker) lowerShard0By(start int) logentry.LSN {
 	var lower logentry.LSN
 	for _, gLSN := range c.shard0LSNs {
-		if c.commitEndedBefore(gLSN, opIdx) {
+		if c.commitEndedBy(gLSN, start) {
 			lower = max(lower, gLSN)
 		}
 	}
@@ -583,16 +596,7 @@ func (c *txChecker) opReadsShared(i int) bool {
 // linearize cleanly before a concurrent Shard 0 commit. Candidates are ordered
 // newest first.
 func (c *txChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logentry.LSN {
-	minS0 := c.maxSharedLSN[sid]
-	cs := c.commitScope[lsn]
-	for _, mLSN := range c.metaLSNs {
-		if mLSN >= lsn {
-			break
-		}
-		if scopesOverlap(cs, c.metaChanged[mLSN]) {
-			minS0 = max(minS0, mLSN)
-		}
-	}
+	minS0 := c.sharedFloor(sid, lsn)
 	if minS0 >= lsn {
 		return nil
 	}
@@ -611,40 +615,76 @@ func (c *txChecker) sharedCommitCandidates(sid string, lsn logentry.LSN) []logen
 	return out
 }
 
+// sharedFloor returns the lowest Shard 0 state that sharedCommitCandidates
+// gives the commit at lsn on the Data Shard sid: c.maxSharedLSN[sid], or a
+// later catalog-changing Meta commit that modified a catalog object that the
+// commit touches.
+func (c *txChecker) sharedFloor(sid string, lsn logentry.LSN) logentry.LSN {
+	floor := c.maxSharedLSN[sid]
+	cs := c.commitScope[lsn]
+	for _, mLSN := range c.metaLSNs {
+		if mLSN >= lsn {
+			break
+		}
+		if scopesOverlap(cs, c.metaChanged[mLSN]) {
+			floor = max(floor, mLSN)
+		}
+	}
+	return floor
+}
+
 // recordSharedSeen updates cross-shard Shard 0 lower bounds and linearization
-// metadata after commit lsn of operation i succeeded on Data Shard sid.
-func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry.LSN) {
+// metadata after commit lsn of operation i succeeded on Data Shard sid. A
+// commit that ran on the latest Shard 0 state (sharedLSN zero) has as its
+// lower bound the earliest Shard 0 state on which fits reports the same
+// results (earliestSharedFit), so that a change of a row of a SHARED table
+// that its reads do not see does not raise the bound. A statement whose
+// tables stmtReadTables cannot list keeps the bound at the latest version
+// of the SHARED tables that the commit reads.
+func (c *txChecker) recordSharedSeen(lsn logentry.LSN, i int, sharedLSN logentry.LSN, fits func(logentry.LSN) (bool, error)) error {
 	if !c.multiShard {
-		return
+		return nil
 	}
 	sid := c.shardOf[lsn]
 	if sid == "" || sid == shardmap.MetaID || sid == shardmap.GlobalID {
-		return
+		return nil
 	}
 	if sharedLSN != 0 {
 		c.sharedLinearize[lsn] = sharedLSN
 		c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], sharedLSN)
 		c.sharedSeen[lsn] = sharedLSN
-		return
+		return nil
 	}
 	if !c.opReadsShared(i) {
-		return
+		return nil
 	}
 	var seen logentry.LSN
+	var names []string
+	complete := true
 	for _, s := range c.statements[i] {
-		stmtReadTables(s, func(name string) {
+		complete = stmtReadTables(s, func(name string) {
 			for _, linked := range c.model.linked([]string{name}) {
 				v := c.model.version(linked, lsn)
-				if v.table != nil && v.table.Shared && v.lsn > seen {
-					seen = v.lsn
+				if v.table != nil && v.table.Shared && !slices.Contains(names, linked) {
+					seen = max(seen, v.lsn)
+					names = append(names, linked)
 				}
 			}
-		})
+		}) && complete
 	}
-	if seen > 0 {
-		c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], seen)
-		c.sharedSeen[lsn] = seen
+	if seen == 0 {
+		return nil
 	}
+	if !complete {
+		names = nil
+	}
+	seen, err := c.earliestSharedFit(sid, lsn, i, seen, names, fits)
+	if err != nil {
+		return err
+	}
+	c.maxSharedLSN[sid] = max(c.maxSharedLSN[sid], seen)
+	c.sharedSeen[lsn] = seen
+	return nil
 }
 
 // obsReadsShared reports whether any observation in obs touches a SHARED table.

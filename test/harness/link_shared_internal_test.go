@@ -1795,3 +1795,253 @@ func TestScopeExtractionFailClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead checks the
+// lower bound of the Shard 0 state that a commit of a Data Shard gives the
+// later commits of its shard. G2 updates the row 1 of sh_cfg while T_a and
+// T_b of one tenant run. T_a commits after G2 in the commit order, and T_b
+// after T_a, but T_b read the row 1 from before G2. When T_a reads only the
+// row 0, which G2 does not change, the order G1, T_a, T_b, G2 gives every
+// result, and the check finds no violation. When T_a reads the row 1 from
+// after G2, and ends before T_b starts, no order gives the results, and the
+// check reports TX-3.
+func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	for _, tc := range []struct {
+		name      string
+		readByA   int64
+		violation bool
+	}{
+		{"T_a reads a row that G2 does not change", 0, false},
+		{"T_a reads the row that G2 changes", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqs := []txOp{
+				{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+					{SQL: createMarkerTable},
+					{SQL: createTenantMarkerTable},
+					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+					{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+				}},
+				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+					step("INSERT INTO sh_cfg (k, v) VALUES (?, ?), (?, ?)", i(0), i(10), i(1), i(20)),
+					markerStep(2),
+				}},
+				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+					step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(21), i(1)),
+					markerStep(3),
+				}},
+				{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+					step("SELECT k, v FROM sh_cfg WHERE k = ?", i(tc.readByA)),
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(0)),
+					markerStepIn("ta", 4),
+				}},
+				{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+					step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(20)),
+					markerStepIn("ta", 5),
+				}},
+			}
+			ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+			g1, g2, ta, tb := 1, 2, 3, 4
+
+			// T_a and T_b start after G1 ended and before G2 ended, T_a ends
+			// before T_b starts, and T_b read the row 1 of G1.
+			hist := slices.Clone(ops)
+			hist[g2].Ended = hist[tb].Ended
+			hist[ta].Invoked = hist[g1].Ended + 1
+			b := hist[tb]
+			b.Response = &Response{Results: []StepResult{
+				{Columns: b.Response.Results[0].Columns, Rows: [][]Value{{i(1), i(20)}}},
+				b.Response.Results[1], b.Response.Results[2],
+			}}
+			hist[tb] = b
+
+			c, err := checkTransactionsMulti(hist, commits, shardOf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lsnG2, lsnTa, lsnTb := c.committed[g2][0], c.committed[ta][0], c.committed[tb][0]
+			if shardOf[lsnTa] != shardOf[lsnTb] || lsnG2 >= lsnTa || lsnTa >= lsnTb {
+				t.Fatalf("the commits are G2 %d, T_a %d on %s, T_b %d on %s; want G2, T_a, T_b in this order, T_a and T_b on one shard", lsnG2, lsnTa, shardOf[lsnTa], lsnTb, shardOf[lsnTb])
+			}
+			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })
+			if got != tc.violation || !tc.violation && len(c.violations) > 0 {
+				t.Fatalf("TX-3 reported: %t, want %t; violations: %v", got, tc.violation, c.violations)
+			}
+		})
+	}
+}
+
+// TestSharedFloorFollowsTheSendThatMadeTheCommit checks the lower bound of
+// the Shard 0 state of a commit of an idempotency key with two sends. Send
+// A starts before G2 ends, and its outcome is unknown. Send B starts after
+// G2 ended, and runs the batch D, which reads the row 0 of sh_cfg, which G2
+// does not change. D2 reads the row that D wrote, and the row 1 of sh_cfg
+// from before G2. When B succeeded without a replay, B made the commit, so
+// D comes after G2 and D2 after D, and no order gives the results: the
+// check reports TX-3. When the outcome of B is unknown too, A can have made
+// the commit before G2, and the order G1, D, D2, G2 gives every result.
+func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?), (?, ?)", i(0), i(10), i(1), i(20)),
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(21), i(1)),
+			markerStep(3),
+		}},
+		{method: MethodExecuteTx, tenant: "ta", key: "key-d", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+			markerStepIn("ta", 4),
+		}},
+		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(20)),
+			markerStepIn("ta", 5),
+		}},
+	}
+	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
+	for _, tc := range []struct {
+		name      string
+		bKnown    bool
+		violation bool
+	}{
+		{"B succeeded without a replay", true, true},
+		{"the outcomes of both sends are unknown", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const g1, g2, a, b, d2 = 1, 2, 3, 4, 5
+			// The history: ..., G1, A, G2, B, D2, with A and D2 starting
+			// after G1 ended and before G2 ended, and B after G2 ended.
+			sendA := ops[b-1]
+			sendA.ID = len(ops)
+			sendA.Outcome, sendA.Response, sendA.Cut, sendA.Error = Unknown, nil, true, "the client cut its connection"
+			sendA.Invoked, sendA.Ended = ops[g1].Ended, -1
+			hist := slices.Insert(slices.Clone(ops), a, sendA)
+			if !tc.bKnown {
+				hist[b].Outcome, hist[b].Response, hist[b].Cut, hist[b].Error = Unknown, nil, true, "the client cut its connection"
+			}
+			if hist[b].Invoked <= hist[g2].Ended {
+				t.Fatalf("B starts at %d, before G2 ends at %d", hist[b].Invoked, hist[g2].Ended)
+			}
+			hist[d2].Invoked = hist[g1].Ended
+			r := hist[d2].Response.Results
+			hist[d2].Response = &Response{Results: []StepResult{r[0], {Columns: r[1].Columns, Rows: [][]Value{{i(1), i(20)}}}, r[2], r[3]}}
+
+			c, err := checkTransactionsMulti(hist, commits, shardOf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })
+			if got != tc.violation || !tc.violation && len(c.violations) > 0 {
+				t.Fatalf("TX-3 reported: %t, want %t; violations: %v", got, tc.violation, c.violations)
+			}
+		})
+	}
+}
+
+// TestSharedFloorGoesDownThroughEachVersion checks that the lower bound of
+// the Shard 0 state of a commit goes down through each state on which the
+// commit fits, one after another, and stops before the first one on which
+// it does not. G1 inserts the rows 0 and 1 of sh_cfg, G2 updates the row 1,
+// and nine more commits update the row 0. D reads the row 1 from after G2,
+// so its bound is G2, past the nine updates. D2 reads the row that D wrote
+// and the row 0 from before the nine updates. With the row 1 from after G2,
+// the order G1, G2, D, D2, and the updates gives every result. With the row
+// 1 from before G2, D comes after G2 and D2 after D, and no order gives the
+// results: the check reports TX-3.
+func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
+	i := Int64Value
+	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
+	const updates = 9
+	reqs := []txOp{
+		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createMarkerTable},
+			{SQL: createTenantMarkerTable},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?), (?, ?)", i(0), i(0), i(1), i(20)),
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(21), i(1)),
+			markerStep(3),
+		}},
+	}
+	for u := range updates {
+		reqs = append(reqs, txOp{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
+			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(int64(u+1)), i(0)),
+			markerStep(int64(4 + u)),
+		}})
+	}
+	reqs = append(reqs,
+		txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(21)),
+			markerStepIn("ta", 100),
+		}},
+		txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
+			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(0)),
+			markerStepIn("ta", 101),
+		}},
+	)
+	want := make([]Outcome, len(reqs))
+	for k := range want {
+		want[k] = OK
+	}
+	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, want)
+	g1, g2, d, d2 := 1, 2, len(ops)-2, len(ops)-1
+	for _, tc := range []struct {
+		name      string
+		row1      int64
+		violation bool
+	}{
+		{"D2 reads the row 1 from after G2", 21, false},
+		{"D2 reads the row 1 from before G2", 20, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// D and D2 start after G1 ended and before G2 ended. D2 read the
+			// row 0 from before the updates.
+			hist := slices.Clone(ops)
+			hist[d].Invoked, hist[d2].Invoked = hist[g1].Ended, hist[g1].Ended
+			r := hist[d2].Response.Results
+			hist[d2].Response = &Response{Results: []StepResult{
+				r[0],
+				{Columns: r[1].Columns, Rows: [][]Value{{i(0), i(0)}}},
+				{Columns: r[2].Columns, Rows: [][]Value{{i(1), i(tc.row1)}}},
+				r[3], r[4],
+			}}
+
+			c, err := checkTransactionsMulti(hist, commits, shardOf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lsnG2, lsnD := c.committed[g2][0], c.committed[d][0]
+			if seen := c.sharedSeen[lsnD]; seen != lsnG2 {
+				t.Errorf("the lower bound of D at LSN %d is LSN %d, want G2 at LSN %d", lsnD, seen, lsnG2)
+			}
+			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-3" })
+			if got != tc.violation || !tc.violation && len(c.violations) > 0 {
+				t.Fatalf("TX-3 reported: %t, want %t; violations: %v", got, tc.violation, c.violations)
+			}
+		})
+	}
+}

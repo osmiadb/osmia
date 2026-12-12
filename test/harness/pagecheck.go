@@ -223,17 +223,10 @@ func evalPaged(qr *queryRun, q *syntax.Query, spec readSpec) (pagedRelation, err
 		terms := keyTerms(t, alias, s.Where)
 		ev := qr.evaluator(base)
 		for _, r := range td.rows {
-			inside := true
 			ev.frame = base.one(t, alias, r.row)
-			for _, term := range terms {
-				o, terr := ev.eval(term, boolType)
-				if terr != nil {
-					return pagedRelation{}, terr
-				}
-				if !o.isTrue() {
-					inside = false
-					break
-				}
+			inside, _, terr := ev.keyInside(terms)
+			if terr != nil {
+				return pagedRelation{}, terr
 			}
 			if inside {
 				k, kok, _, err := extractKey(r.row)

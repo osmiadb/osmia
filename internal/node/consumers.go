@@ -971,62 +971,60 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 // from before it was on the shard, the backfills of the SEEKs that give
 // their events in later entries, or the expiry of the deliveries whose
 // ack_wait passed and the limits of the DLQs. A Consumer whose redelivery
-// became due can deliver again. It reports false when there is none, and
-// then next is the earliest time of a change of the Consumers that is not
-// due, or noTransition: the next deadline of a delivery or a redelivery,
-// and the time at which the oldest event of a DLQ passes its
-// dead_letter_max_age.
+// became due can deliver again. It reports false when there is none.
 //
-// The step reads ConsumerState once for each Consumer, and takes both its
-// decision and the next deadline from that read. The Adjudicator moves a
-// deadline out of the next ones at the first read after it passed, so a
-// second read after a deadline passed would find it due, but not next, and
-// the shard would wait for no time. From the one read, a deadline that
-// passes later in the pass stays the next one, and the pass is due at it.
-func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (ran bool, next int64, err error) {
+// The step reads ConsumerState once for each Consumer that it checks. It
+// takes its decision from that read, and records with pend the next
+// deadline of a delivery or a redelivery that the read found, and the time
+// at which the oldest event of a DLQ passes its dead_letter_max_age, also
+// in a step that runs a request. The Adjudicator moves a deadline out of
+// the next ones at the first read after it passed, so a later read finds it
+// due, but not next. From the read that found it pending, a deadline that
+// passes later in the pass stays the next transition of the shard, and the
+// pass is due at it.
+func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (bool, error) {
 	p := &n.transitions
 	set, err := sh.consumers.at(v)
 	if err != nil {
-		return false, 0, err
+		return false, err
 	}
-	next = noTransition
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		c := set.consumers[id]
 		workQueue, _, _ := set.Stream(c.Stream)
 		meta, found, err := consumerMeta(v, id)
 		if err != nil {
-			return false, 0, err
+			return false, err
 		}
 		_, _, seeking, err := firstKey(v, keyspace.ConsumerSeekSpan(id))
 		if err != nil {
-			return false, 0, err
+			return false, err
 		}
 		if w := (passWork{backfillWork, id}); !p.finished(w) && (seeking || ((workQueue || c.Start != adjudicator.ConsumerStartLatest) && (!found || !meta.BackfillDone))) {
-			return true, 0, n.consumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w)
+			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w)
 		}
 		if !found {
 			continue
 		}
 		st, err := sh.adj.ConsumerState(ctx, id)
 		if err != nil {
-			return false, 0, err
+			return false, err
 		}
 		dlqAt, dlqDue, err := dlqDue(v, c, meta, now)
 		if err != nil {
-			return false, 0, err
+			return false, err
+		}
+		if st.HasNextDue {
+			p.pend(st.NextDue)
+		}
+		if dlqAt > now {
+			p.pend(dlqAt)
 		}
 		coldInflight := !st.Loaded && meta.ShardInflightCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
 		if w := (passWork{consumerExpireWork, id}); !p.finished(w) && (st.Due || dlqDue || coldInflight) {
-			return true, 0, n.consumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w)
-		}
-		if st.HasNextDue {
-			next = min(next, st.NextDue)
-		}
-		if dlqAt > now {
-			next = min(next, dlqAt)
+			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w)
 		}
 	}
-	return false, next, nil
+	return false, nil
 }
 
 // consumerOp commits one request of the operation op of a Consumer on sh, a

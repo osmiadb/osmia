@@ -265,15 +265,15 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 	}
 	now := sh.adj.LeaderTime().UnixMicro()
 	defs, err := n.streamDefs.of(v)
-	ran, next := false, int64(noTransition)
+	ran := false
 	if err == nil {
 		ran, err = n.streamTransition(ctx, sh, v, defs, now)
 	}
 	if err == nil && !ran {
-		ran, next, err = n.consumerTransition(ctx, sh, v, now)
+		ran, err = n.consumerTransition(ctx, sh, v, now)
 	}
 	if err == nil && !ran {
-		err = setNextTransition(sh, v, defs, now, next)
+		err = setNextTransition(sh, v, defs, now, n.transitions.pending)
 	}
 	return ran, errors.Join(err, v.Close())
 }
@@ -481,15 +481,18 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 	return nil
 }
 
-// setNextTransition sets the time of the next transition of the streams of
-// defs on sh, after the pass ran every transition of sh that was due, from
-// the state v that the step read: the time at which the next scheduled
-// event becomes visible, or the next event expires, and next, the time of
-// the next change of the Consumers from the same step. A transition that is
-// due at the leader time now is one that the pass ran, and that did not
-// change the state, such as a request that lost to another: it runs again
-// transitionInterval after now.
-func setNextTransition(sh *shardUnit, v *statemachine.View, defs []streamDef, now, next int64) error {
+// setNextTransition sets the time of the next transition of sh, after the
+// pass ran every transition of sh that was due. It is the earliest of
+// pending, the earliest deadline of the Consumers that a read of the pass on
+// sh found not due yet, and the times of the streams of defs in the state v
+// that the step read: the time at which the next scheduled event becomes
+// visible, or the next event expires. A time of a stream that is due at the
+// leader time now is one that the pass ran, and that did not change the
+// state, such as a request that lost to another: it runs again
+// transitionInterval after now. A pending deadline that passed since its
+// read stays: the pass is due again at once, and runs it.
+func setNextTransition(sh *shardUnit, v *statemachine.View, defs []streamDef, now, pending int64) error {
+	next := int64(noTransition)
 	for _, d := range defs {
 		st, err := readStreamTimes(v, uint64(d.def.ID))
 		if err != nil {
@@ -505,7 +508,7 @@ func setNextTransition(sh *shardUnit, v *statemachine.View, defs []streamDef, no
 	if next <= now {
 		next = now + transitionInterval.Microseconds()
 	}
-	sh.nextTransition.Store(next)
+	sh.nextTransition.Store(min(next, pending))
 	return nil
 }
 

@@ -57,19 +57,25 @@ func TestADeadlineThatPassesAfterTheReadOfAStepExpiresInThePass(t *testing.T) {
 
 // Two deliveries of one Consumer, with deadlines at T0+1.1s and T0+1.5s,
 // both expire when their deadlines pass during a pass that starts at
-// T0+1s. The clock moves after the read of the step on shard_0, one more
-// step of the pass runs, and then the clock moves again. The expiry of the
-// first delivery does not hide the deadline of the second, and a deadline
-// that passed after the read is not lost.
+// T0+1s. The clock moves after the read of the step on shard_0, more steps
+// run, and then the clock moves again. The expiry of the first delivery
+// does not hide the deadline of the second, and a deadline that passed
+// after a read is not lost: also when the read was in the step that
+// expired the first delivery.
 func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		// afterRead is the move of the clock after the read, and later the
-		// move after one more step.
+		// move after the steps that follow it.
 		afterRead, later time.Duration
+		// first is true when the steps that follow the read run until the
+		// first delivery expired, or until no step can run, and false when
+		// one more step of the pass runs.
+		first bool
 	}{
-		{"the first passes after the read and the second later", 200 * time.Millisecond, 400 * time.Millisecond},
-		{"both pass after the read", 600 * time.Millisecond, 0},
+		{"the first passes after the read and the second later", 200 * time.Millisecond, 400 * time.Millisecond, false},
+		{"both pass after the read", 600 * time.Millisecond, 0, false},
+		{"the second passes after the step that expired the first", 200 * time.Millisecond, 400 * time.Millisecond, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -87,7 +93,11 @@ func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 				if hooked.armed() {
 					t.Fatal("the step on shard_0 did not read the state of the Consumer")
 				}
-				stepTo(t, ex, &n.transitions)
+				if c.first {
+					stepUntil(t, ex, func() bool { return deadLetters(t, n, id) > 0 })
+				} else {
+					stepTo(t, ex, &n.transitions)
+				}
 				if c.later > 0 {
 					advance(t, clk, c.later)
 				}
@@ -272,6 +282,21 @@ func stepTo(t *testing.T, ex *background.Executor, p *shardPass) {
 		}
 		if ran == p.name {
 			return
+		}
+	}
+}
+
+// stepUntil runs the steps of ex until done reports true, or until no task
+// can run. It fails the test when the steps do not end.
+func stepUntil(t *testing.T, ex *background.Executor, done func() bool) {
+	t.Helper()
+	const most = 1000
+	for steps := 0; !done(); steps++ {
+		if _, ok := ex.Step(); !ok {
+			return
+		}
+		if steps == most {
+			t.Fatalf("the executor still runs steps after %d steps", most)
 		}
 	}
 }

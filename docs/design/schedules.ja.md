@@ -69,7 +69,7 @@ CREATE SCHEDULE sync_exchange_rates WITH (
 * ワーカーは `Consume` RPC で Schedule に直接つなぐ（`SubscribeInit.target` に Schedule の名前を指定し、`tenant` は指定しない。[API](api.ja.md#grpc-サービス定義)）。1 つの Schedule に複数のワーカーをつなぐと、ティックを競合消費する。
 * 決着は `ACK / NAK / DEFER / TERM ON <schedule> <receipt>` で行い、リースの延長は `Extend` RPC（`delivery`）で行う（[`ACK` / `NAK` / `DEFER` / `TERM`](consumers.ja.md#ack--nak--defer--term)）。決着はテナントを指定しない Global Shard のトランザクションで送る。同じトランザクションで、グローバルテーブルの更新や、テナントの Queue への [`EMIT ASYNC INTO`](streams.ja.md#パーティションをまたぐ非同期発行emit-async-into) とあわせて確定できる。
 * `EMIT INTO <schedule>` と `CANCEL ON <schedule>` は書けない（`INVALID_REQUEST`）。ティックを積めるのは、自動発火と `TRIGGER SCHEDULE` だけである。
-* 未決着のティックの読み取り（`FROM unsettled_events(<schedule>)`）、DLQ の読み取り・再投入・削除（`FROM dead_letters(<schedule>)`、`REDRIVE FROM dead_letters(<schedule>)`、`DELETE FROM dead_letters(<schedule>)`）、および完了記録の読み取り（`FROM completed_events(<schedule>)`）は、[Queue を読む](queues.ja.md#queue-を読む)と同じ規則で働く。列は、基本システム列、`_scheduled_at`、`_trigger` の後ろに、それぞれの関数の状態列が並ぶ。`scheduled_events(<schedule>)` は持たない（ティックは積んだ時点で見える）。
+* 未決着のティックの読み取り（`FROM unsettled_events(<schedule>)`）、DLQ の読み取り・再投入・削除（`FROM dead_letters(<schedule>)`、`REDRIVE FROM dead_letters(<schedule>)`、`DELETE FROM dead_letters(<schedule>)`）、および完了記録の読み取り（`FROM completed_events(<schedule>)`）は、[Queue を読む](queues.ja.md#queue-を読む)と同じ規則で働く。`unsettled_events(<schedule>)` と `dead_letters(<schedule>)` の列は、基本システム列、`_scheduled_at`、`_trigger` の後ろに、それぞれの関数の状態列が並ぶ。`completed_events(<schedule>)` の列は、グローバル Queue の場合と同じである。`scheduled_events(<schedule>)` は持たない（ティックは積んだ時点で見える）。
 * 再投入（`REDRIVE`）は `max_size` の上限を検査し、超える場合は `BUFFER_FULL` とする。
 * 必要な権限は、受け取りと決着が `CONSUME` 権限、読み取りが `SELECT` 権限、DLQ の再投入と削除が Queue と同じ権限である（[権限](security.ja.md#権限)）。
 
@@ -79,11 +79,12 @@ CREATE SCHEDULE sync_exchange_rates WITH (
 * DB は、Schedule ごとに、最後に数えた予定の時刻を持つ。
 * それより後の予定の時刻を過ぎたら、ティックを 1 件積み、最後に数えた予定の時刻を進める。この 2 つは、同時に確定する。
 * 保証するのは、「予定の時刻より前には積まない」ことと、「1 つの予定の時刻につき、自動発火は多くても 1 件である」ことである。予定の時刻ちょうどに積むことは、保証しない。
-* **前回がまだ終わっていない場合：** 予定の時刻を過ぎた時点で、前回の自動発火のティックがまだ未決着（待機・配信中・再配信待ち・先送り待ちのどれか）であれば、新しいティックを積まない。最後に数えた予定の時刻を進め、その回を出さなかった回（`skipped_count`、理由 `'STILL_RUNNING'`）に数える。
+* **前回がまだ終わっていない場合：** 予定の時刻を過ぎた時点で、前回の自動発火で積んだティックがまだ未決着（待機・配信中・再配信待ち・先送り待ちのどれか）であれば、新しいティックを積まない。最後に数えた予定の時刻を進め、その回を出さなかった回（`skipped_count`、理由 `'STILL_RUNNING'`）に数える。
   * 理由：外部 API の取得や定時バッチが予定の間隔より長くかかったときに、同じ処理が重なって走ったり、ワーカーが止まっている間にティックが溜まり続けたりしないようにするためである（[既定値を有用かつ安全にする](../principles.ja.md#既定値を有用かつ安全にする)）。
   * DLQ へ移ったティックは、決着したものとして扱う。毒ティックが 1 件あっても、次の回は積まれる。
-  * 手動発火（`TRIGGER SCHEDULE`）のティックは、この判定に数えない。
-* **過ぎた予定の時刻が複数ある場合：** 最新の 1 回だけを積む。残りは、出さなかった回（理由 `'MISSED'`）として数える。サーバーが止まっていた場合も、仮想時計（[開発とテスト](operations.ja.md#開発とテスト)）を進めた場合も、同じである。
+  * 手動発火（`TRIGGER SCHEDULE`）のティックと、DLQ から `REDRIVE` で戻したティックは、この判定に数えない。どちらも、過ぎた回を運用者が明示的に補うものだからである。昨日の失敗分を戻して処理している間に、今日の予定の時刻が来ても、今日の回は見送られずに積まれる。
+  * 同時に処理されるのは、`max_inflight`（既定値 `1`）件までである。既定値では、戻したティックと、その後に積まれた回は、1 件ずつ順に処理される。
+* **過ぎた予定の時刻が複数ある場合：** 最新の 1 回だけを積む。残りは、出さなかった回（理由 `'MISSED'`）として数える。`'STILL_RUNNING'` 以外の理由で出さなかった回は、すべて `'MISSED'` とする。サーバーが止まっていた場合も、仮想時計（[開発とテスト](operations.ja.md#開発とテスト)）を進めた場合も、同じである。
 * **積めない間：** 未決着のティックが `max_size` に達している場合（`blocked_reason = 'BUFFER_FULL'`）と、ディスクの空きが足りない場合（`blocked_reason = 'DISK_FULL'`。[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）は、積まずに待つ。積めるようになったら、上の規則で積む。
 * `CREATE SCHEDULE` の時点、または `ALTER SCHEDULE` で `cron` もしくは `time_zone` を変更した時点では、その変更までに有効期間中で積めずに待っていた予定の時刻があれば出さなかった回に数えて確定したうえで、そのコミット時刻より後の、最初の予定の時刻から積む。
 * 一時停止中（[一時停止](#一時停止)、および [`PAUSE BACKGROUND`](operations.ja.md#バックグラウンドの静止と複製) 中）は自動発火せず、停止へ切り替わる前の有効期間中に過ぎてまだ積めていなかった予定の時刻をすべて出さなかった回に清算したうえで、停止している間に過ぎた予定の時刻は出さなかった回に数えない（`CR-3`）。

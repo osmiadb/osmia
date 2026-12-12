@@ -191,7 +191,7 @@ Stream、Queue、Consumer、Schedule の `WITH` 設定項目と、時間を指�
 | `time_zone` | IANA Time Zone Database の名前 | バイナリに含めたタイムゾーンの規則（[組み込みのデータ](operations.ja.md#組み込みのデータ)）に含まれる名前を受け付ける |
 
 * `retry_delay_min` と `retry_delay_max` の大小は、`CREATE` または `ALTER` を適用した後の値で確かめる。
-* Schedule の `max_size`、`max_inflight`、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`completed_max_age`、`completed_max_size`、`dead_letter_max_age`、`dead_letter_max_size` は、Queue の同じ名前の項目と同じ範囲を取る。ただし、Schedule の `max_size` には `NULL` を書けない（[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)）。
+* Schedule の `max_size`、`max_inflight`、`ack_wait`、`max_deliver`、`max_defer`、`retry_delay_min`、`retry_delay_max`、`completed_max_age`、`completed_max_size`、`dead_letter_max_age`、`dead_letter_max_size` は、Queue の同じ名前の項目と同じ範囲を取る。`NULL` を書ける項目は、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule) にある。
 * 設定項目の意味は、[`CREATE STREAM`](streams.ja.md#create-stream)、[`CREATE QUEUE`](queues.ja.md#create-queue)、[`CREATE CONSUMER`](consumers.ja.md#create-consumer)、[`CREATE SCHEDULE`](schedules.ja.md#create-schedule)にある。
 
 ## 型の上限

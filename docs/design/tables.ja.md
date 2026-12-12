@@ -36,7 +36,7 @@ CREATE TABLE invoices (
 ) TENANT KEY (tenant_id);
 ```
 
-* DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造と行単位の規則：列・主キー・制約・リンク・索引・行の `TTL`・削除フック）、`)` 直後のスコープ句（配置・可視性スコープ `TENANT KEY` / `SHARED`）、および末尾の運用設定 `WITH (<項目> = <値>, ...)`（コンテナ全体の保持・容量ポリシー。テーブルは持たず、Stream・Queue・Schedule が持つ）の 4 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、およびテーブルでの閉じ括弧後の `TTL` や `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、行の `TTL (<timestamp式>)`、列の `TTL (<timestamp式>) SET <式>`）は、すべて `(...)` の中で外側のかっこを必須とする形に統一する。
+* DDL は、`CREATE ...`（ストアと更新モデルの種類）、`(...)`（1 パーティション内のタプル構造と行単位の規則：列・主キー・制約・リンク・索引・行の `TTL`・削除フック）、`)` 直後のスコープ句（配置・可視性スコープ `TENANT KEY` / `SHARED`）、および末尾の運用設定 `WITH (<項目> = <値>, ...)`（コンテナ全体の保持・容量ポリシー。テーブルは持たず、Stream・Queue・Schedule が持つ）の 4 層に分離する。`(...)` の中に `TENANT KEY` や `SHARED` は書かず、`TENANT KEY` と `SHARED` の同時指定や重複指定、およびテーブルでの閉じ括弧後の `TTL` や `WITH (...)` は文法上成立しない（`SQL_SYNTAX`）。列を参照して保存・評価される式（`AS (<式>) STORED`、`CHECK (<条件>)`、行の `TTL (<timestamp式>)`、列の `TTL (<timestamp式>) SET <式>`、削除フックの `ORDERING KEY (<式>)`・`HEADERS (<式>)`・`WHERE (<条件>)`）は、すべて `(...)` の中で外側のかっこを必須とする形に統一する。
 * 列は名前と型を持つ。列は既定で `NULL` を許さず、列の型（および列内の `Struct` のフィールドの型）に `Nullable(Array(T))` と `Nullable(Map(K, V))` は使えない（[NULL](types.ja.md#null)）。
 * `DEFAULT <式>` で、挿入時に省略された場合の既定値を宣言できる。既定値には、定数式と `uuidv7()`、`uuidv4()`、`NOW()` を使える。同じ行の他の列は参照できない。
 * 後置句 `TENANT KEY (<列>)` で、行をテナントに分けるテナントキーを宣言できる。規則は[宣言](tenants.ja.md#宣言)にある。
@@ -349,7 +349,6 @@ CREATE TABLE usage_details (
 * **期限の式（`TTL (<timestamp式>)`）：**
   * 行の TTL と列の TTL のどちらにも、外側のかっこ `(...)` を必須とし、同じ行の通常列、**定義済みの [`LINK`](#リンク) を 1 段以上たどった先の通常列**、および決定論的な式を書ける。たどれるリンクは、既定の非強制 `LINK`、`LINK ... ENFORCED`、および `SHARED` テーブルへのリンクのすべてである（上の `usage_details` の `workspace.plan.history_for`）。生成列、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリは書けない（`INVALID_REQUEST`）。
     * 理由：保持期間は、料金プランや契約のように行の外で決まることが多い。期限の式がリンク先を読めれば、プランや契約の 1 行を `UPDATE` するだけで、過去の全行の寿命を伸ばしたり縮めたりできる。行ごとに期限の列を持たせて一斉に書き換える必要がない。
-    * リンクを読めるのは期限の式だけである。`CHECK` 制約、生成列、`DEFAULT`、および列の TTL の置換値（`SET <式>`）は、他の行を読まないためリンクをたどれない。
   * 式の型は `TIMESTAMP`、`TIMESTAMP` を基底とする[名目型](types.ja.md#名目型)、またはそれらの `Nullable` でなければならない（それ以外の型は `TYPE_MISMATCH`）。
   * 評価結果が `NULL` の行または列は、期限切れにならない。たとえば `shipped_at` が `NULL` の間は `shipped_at + INTERVAL '90 days'` が `NULL` になり、上書きされない。リンク先の行がない場合も、通常の[リンクの評価](expressions.ja.md#リンクをたどる)と同じくパスの値が `NULL` になるため、期限切れにならない（削除もマスクもしない側に倒れる）。
     * 無期限は `NULL` で表す。`COALESCE(workspace.plan.history_for, INTERVAL '7 days')` のように、`NULL` を短い期間に置き換える式は書かない。リンク先の行を誤って消したときに、全行が短い期限で消えるためである。
@@ -360,7 +359,7 @@ CREATE TABLE usage_details (
 * **行の TTL と強制リンクの対象は両立しない：**
   * 他のテーブルまたは自分自身の `LINK ... ENFORCED` の対象（親）になっているテーブルには、行の TTL を宣言できない（`DEPENDENTS_EXIST`。`objectType` は `"LINK"`、`objectName` は親を指している強制リンク）。逆に、行の TTL を持つテーブルを対象とする `LINK ... ENFORCED` は宣言できない（`INVALID_REQUEST`）。
   * 行を消さない列の TTL は、強制リンクの対象のテーブルにも宣言できる。
-  * 理由：「子が残っている間は親を消させない」強制リンクと、「時刻が来たら親を自動で消す」行の TTL は矛盾する。両方を許すと、子が残る親の行は期限を過ぎても永久に消えず、処理できない行の警告と期限の遅れの指標（`osmia_table_ttl_oldest_overdue_seconds`）が止まらなくなる。この矛盾を宣言の時点で断つ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。親と一緒に消したい子のテーブルには、既定の非強制 `LINK` と、親の[削除フック](#行の削除で発行するイベントon-delete-emit-into)を使う。
+  * 理由：「子が残っている間は親を消させない」強制リンクと、「時刻が来たら親を自動で消す」行の TTL は矛盾する。両方を許すと、子が残る親の行は期限を過ぎても永久に消えず、処理できない行の警告と期限の遅れの指標（`osmia_table_ttl_oldest_overdue_seconds`）が止まらなくなる。この矛盾を宣言の時点で断つ（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。親と一緒に消したい子のテーブルの扱いは、[リンクの検査](#リンクの検査)にある。
 * **列の TTL の置換値（`SET <式>`）：**
   * 置換値には、その列の型に一致する定数式を書く。列参照、リンクをたどるパス、`NOW()`、`uuidv7()`、`uuidv4()`、サブクエリは書けない（`INVALID_REQUEST`）。型が合わない場合は `TYPE_MISMATCH` とする。
   * `Nullable` でない列に `SET NULL` は書けない（`TYPE_MISMATCH`）。
@@ -385,8 +384,8 @@ CREATE TABLE usage_details (
   * すでに列の値が置換値と等しく、参照する生成列も一致している行は、再度上書きしない。
   * 他のトランザクションと競合した塊は、サーバーが自動でやり直す。
 * **処理できない行：**
-  * 次の行は、制約や上限を破らないため、その行だけを処理せずに残す。期限の式の評価がエラーになる行（`VALUE_OUT_OF_RANGE` など）。列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する行（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）。`SHARED` テーブルの列の TTL で値が大きくなり、インスタンスの `1 GiB` 上限（`shared_data_size`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える行（同じ塊の中の縮小・同サイズ置換行はそのまま適用する）。削除フックの発行先が満杯の行（`BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`。[容量の上限](#行の削除で発行するイベントon-delete-emit-into)）。
-  * 処理しなかった事実は、監視指標（`osmia_table_ttl_skipped_rows_total`。`reason` は `"value_out_of_range"`、`"check_violation"`、`"unique_violation"`、`"shared_data_size"`、`"buffer_full"`）と `warn` ログ（テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
+  * 次の行は、制約や上限を破らないため、その行だけを処理せずに残す。期限の式の評価がエラーになる行（`VALUE_OUT_OF_RANGE` など）。列の TTL で上書きした後の行が複数列にまたがる `CHECK` 制約や生成列の `UNIQUE` 制約に違反する行（`CHECK_VIOLATION`、`UNIQUE_VIOLATION`）。`SHARED` テーブルの列の TTL で値が大きくなり、インスタンスの `1 GiB` 上限（`shared_data_size`。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超える行（同じ塊の中の縮小・同サイズ置換行はそのまま適用する）。削除フックのイベントを作れないか、発行先が満杯の行（[イベントを作れない場合](#イベントを作れない場合)）。
+  * 処理しなかった事実は、監視指標（`osmia_table_ttl_skipped_rows_total`。`reason` は `"value_out_of_range"`、`"check_violation"`、`"unique_violation"`、`"not_null_violation"`、`"size_limit_exceeded"`、`"shared_data_size"`、`"buffer_full"`）と `warn` ログ（テーブル名と理由だけを記録し、主キーや列の値は書かない）で運用者に伝える。原因が解消されれば、その後の走査で処理される。
 * **Fence 中のテナントとディスク空き不足時：** [`FENCE TENANT`](tenants.ja.md#fence-tenant-と-unfence-tenant) によって遮断されているテナントの行は、処理できない行に数えずに `UNFENCE TENANT` まで処理を保留する。`DISK_FULL` の間は、単一行 tombstone の追記で予約作業領域を圧迫しないよう行の TTL と列の TTL のどちらも待機する（[ディスクの空きと書き込みの失敗](operations.ja.md#ディスクの空きと書き込みの失敗)）。
 * **古い版のバイト列の物理消去：** 行の TTL と列の TTL は単一行の `DELETE` および `UPDATE` として確定し、確定後の読み取りからは即座に消える。消した行と上書き前の列の値のバイト列は、通常の `UPDATE` と `DELETE` と同じ上限時間のうちにデータディレクトリから消える（[消したデータが残る時間](operations.ja.md#消したデータが残る時間)）。列の TTL でマスクした個人情報を、専用の消去の文なしにディスクから消すためである。
 * **スキーマ変更と観測：** 行の TTL と列の TTL は `ALTER TABLE` でオンラインに追加・変更・解除できる（[変更できるもの](schema-changes.ja.md#変更できるもの)）。宣言は [`system.tables`](system-views.ja.md#systemtables) と [`system.columns`](system-views.ja.md#systemcolumns) で、進み具合は [監視指標](operations.ja.md#監視指標) で確認できる。
@@ -493,6 +492,9 @@ CREATE TABLE attachments (
 * **列の並び：** `(<宛先列>, ...) VALUES (<式>, ...)` を省いた場合は、すべての列を省いた [`EMIT INTO`](streams.ja.md#emit) と同じく評価する（宛先が `0` 列か、すべての列が省略可能な場合に限る）。省いた列の `DEFAULT`、生成列の計算、非 `NULL` と `CHECK` 制約の検査も、`EMIT INTO` と同じ規則に従う。
 * **権限：** `CREATE TABLE` と `ALTER TABLE ... ADD ON DELETE` には、テーブルを作成・変更する権限に加えて、宛先の `EMIT` 権限が要る。宣言の後に行を削除するユーザーには、テーブルの `DELETE` 権限だけを求める（[権限](security.ja.md#権限)）。
 * **依存の保護：** 削除フックが参照する列は `RENAME COLUMN` に追従する。参照する列の `DROP COLUMN` と非互換な型の変更はエラー（`DEPENDENTS_EXIST`）とする。宛先の `DROP`、宛先の参照される列の非互換な変更、および宛先への必須列の追加も、エラー（`DEPENDENTS_EXIST`、`objectType` は `"TABLE"`、`objectName` は削除フックを持つテーブル）とする（[変更できるもの](schema-changes.ja.md#変更できるもの)、[削除](schema-changes.ja.md#削除)）。
+* **書き込み時の検証：** 削除フックの式は、削除される行の値と定数だけで決まる。そのため、行を削除したときにイベントを作れるかどうかは、行を書いた時点で決まる。削除フックを持つテーブルに行を `INSERT` または `UPDATE` する文（`INSERT ... ON CONFLICT DO UPDATE` と列の TTL による上書きを含む）は、テーブルの生成列と `CHECK` 制約を検査した後に、書いた行で削除フックのイベントを作ってみる。`WHERE` の評価、`WHERE` が `TRUE` の場合の `VALUES`・`ORDERING KEY`・`HEADERS` の評価、宛先の既定値と生成列の計算、宛先の `NULL` を許さない列と `CHECK` 制約の検査、およびイベントの大きさの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）である。作れない場合は、その書き込みをそのエラー（`VALUE_OUT_OF_RANGE`、`NOT_NULL_VIOLATION`、`CHECK_VIOLATION`、`SIZE_LIMIT_EXCEEDED` など）で失敗させる。`metadata` には、テーブル（`objectType` は `"TABLE"`、`objectName`）、削除フックの名前（`onDelete`）、および宛先（`target`）を付ける（[エラー](api.ja.md#エラー)）。
+  * 理由：テーブルの行は 1 つ 32 MiB まで書けるが、イベントは 1 件 1 MiB までである。書き込みを受け付けてしまうと、削除するとイベントを作れず、決して消せない行が残る。誤りは、最初の書き込みで分かるほうがよい（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+  * 既存のテーブルへの `ADD ON DELETE` は、既存の行でもイベントを作れることを確かめるバックグラウンドの処理である（[変更できるもの](schema-changes.ja.md#変更できるもの)）。
 * 宣言の一覧は [`system.on_delete_emits`](system-views.ja.md#systemon_delete_emits) で見られる。
 
 ### 発行する操作と発行しない操作
@@ -510,10 +512,14 @@ CREATE TABLE attachments (
   * 理由：解約したテナントの消去を、テーブルを列挙せずに 1 文で、行数によらない時間で終わらせるためである。行ごとに発行すれば、大口のテナントほど消去が終わらなくなる。
   * 外部ストレージと併用する場合は、オブジェクトのキーを `<テナント ID>/<ファイル ID>` のようにテナントの接頭辞付きで設計する。日々の削除と行の TTL は削除フックで版ごとに消し、テナントの解約では、外部ストレージの `<テナント ID>/` 接頭辞の一括削除（またはテナント別の暗号鍵の破棄）と `PURGE TENANT` の 1 文で済ませる。
 * **挿入と更新のフックは持たない：** 単一テナントの復元（[`osmia import --replace`](cli.ja.md#osmia-export-と-osmia-import)）や一括更新のジョブで意図しない発行が大量に起き、業務の分岐が DDL に漏れ出すためである。挿入と更新に伴うイベントは、アプリがトランザクションの中で明示的に `EMIT` する（[データベース内での業務ロジックの実行](../non-goals.ja.md#データベース内での業務ロジックの実行)）。
-* **容量の上限：** 宛先の Queue（または `on_full = 'REJECT'` の Stream）が `max_size` または `max_size_per_tenant` に達している場合、発行できないまま行だけが消えることはない。
-  * `DELETE` は、トランザクション全体を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で失敗させる。
-  * DML のジョブは、その塊を一時的な失敗としてやり直す（[処理のしかた](jobs.ja.md#処理のしかた)）。
-  * 行の TTL は、その行を消さずに処理できない行として残し（`reason = "buffer_full"`）、空きができたら消す。
+### イベントを作れない場合
+
+イベントを発行できないまま、行だけが消えることはない。発行できない原因は、宛先の満杯と、イベントを作れないことの 2 つである。後者は、書き込み時の検証で防ぐが、宛先の列の追加などで後から起きることがある。DLQ は宛先と同じ列と制約と上限を持つため、作れないイベントの退避先には使わない。
+
+| 原因 | `DELETE`（`ExecuteTx`、`Transaction`） | DML のジョブの `DELETE` | 行の TTL |
+| --- | --- | --- | --- |
+| 宛先の Queue（または `on_full = 'REJECT'` の Stream）が `max_size` か `max_size_per_tenant` に達している | トランザクション全体を `BUFFER_FULL` または `TENANT_QUOTA_EXCEEDED` で失敗させる | 塊を一時的な失敗として、サーバーがやり直す（[処理のしかた](jobs.ja.md#処理のしかた)） | 行を消さずに残し（`reason = "buffer_full"`）、空きができたら消す |
+| イベントを作れない（式の評価のエラー、宛先の `NULL` を許さない列か `CHECK` 制約の違反、イベントの大きさの上限） | トランザクション全体をそのエラーで失敗させる | 塊をそのエラーで失敗させ、ジョブは `FAILED` になる | 行を消さずに残す（`reason` はエラーの種類）。削除フックを消すか、行を直せば、その後の走査で消す |
 
 ## テーブルのデータを消す
 

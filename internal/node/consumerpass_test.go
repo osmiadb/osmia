@@ -376,9 +376,13 @@ func deadLetters(t *testing.T, n *Node, id uint64) uint64 {
 }
 
 // deadLettersOn returns the number of the events in the DLQ of the
-// Consumer id on sh.
+// Consumer id on sh, after sh applied every committed entry: a step of the
+// pass returns once its request committed, before the apply.
 func deadLettersOn(t *testing.T, sh *shardUnit, id uint64) uint64 {
 	t.Helper()
+	if err := waitShardApplied(t.Context(), sh); err != nil {
+		t.Fatal(err)
+	}
 	meta := readState(t, sh, func(v *statemachine.View) (keyspace.ConsumerShardMeta, error) {
 		m, _, err := consumerMeta(v, id)
 		return m, err

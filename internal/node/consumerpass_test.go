@@ -95,6 +95,9 @@ func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 				}
 				if c.first {
 					stepUntil(t, ex, func() bool { return deadLetters(t, n, id) > 0 })
+					if got := deadLetters(t, n, id); got != 1 {
+						t.Fatalf("before the second move of the clock, the DLQ has %d events, want 1: the pass did not expire the first delivery at T0+1.2s", got)
+					}
 				} else {
 					stepTo(t, ex, &n.transitions)
 				}

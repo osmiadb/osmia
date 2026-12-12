@@ -972,6 +972,16 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 // their events in later entries, or the expiry of the deliveries whose
 // ack_wait passed and the limits of the DLQs. A Consumer whose redelivery
 // became due can deliver again. It reports false when there is none.
+//
+// The step reads ConsumerState once for each Consumer that it checks. It
+// takes its decision from that read, and records with pend the next
+// deadline of a delivery or a redelivery that the read found, and the time
+// at which the oldest event of a DLQ passes its dead_letter_max_age, also
+// in a step that runs a request. The Adjudicator moves a deadline out of
+// the next ones at the first read after it passed, so a later read finds it
+// due, but not next. From the read that found it pending, a deadline that
+// passes later in the pass stays the next transition of the shard, and the
+// pass is due at it.
 func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (bool, error) {
 	p := &n.transitions
 	set, err := sh.consumers.at(v)
@@ -999,9 +1009,15 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		if err != nil {
 			return false, err
 		}
-		_, dlqDue, err := dlqDue(v, c, meta, now)
+		dlqAt, dlqDue, err := dlqDue(v, c, meta, now)
 		if err != nil {
 			return false, err
+		}
+		if st.HasNextDue {
+			p.pend(st.NextDue)
+		}
+		if dlqAt > now {
+			p.pend(dlqAt)
 		}
 		coldInflight := !st.Loaded && meta.ShardInflightCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
 		if w := (passWork{consumerExpireWork, id}); !p.finished(w) && (st.Due || dlqDue || coldInflight) {
@@ -1025,41 +1041,6 @@ func (n *Node) consumerOp(ctx context.Context, sh *shardUnit, op commitrequest.S
 		n.consumers.ready(sh, []uint64{w.id})
 	}
 	return nil
-}
-
-// consumerNext returns the earliest time of a change of the Consumers of sh
-// that is not due at the leader time now, as the state v shows it, or
-// noTransition.
-func (n *Node) consumerNext(ctx context.Context, sh *shardUnit, v *statemachine.View, now int64) (int64, error) {
-	set, err := sh.consumers.at(v)
-	if err != nil {
-		return 0, err
-	}
-	next := int64(noTransition)
-	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
-		meta, found, err := consumerMeta(v, id)
-		if err != nil {
-			return 0, err
-		}
-		if !found {
-			continue
-		}
-		st, err := sh.adj.ConsumerState(ctx, id)
-		if err != nil {
-			return 0, err
-		}
-		dlqAt, _, err := dlqDue(v, set.consumers[id], meta, now)
-		if err != nil {
-			return 0, err
-		}
-		if st.HasNextDue {
-			next = min(next, st.NextDue)
-		}
-		if dlqAt > now {
-			next = min(next, dlqAt)
-		}
-	}
-	return next, nil
 }
 
 // consumerMeta reads the state of the Consumer id on the shard of v.

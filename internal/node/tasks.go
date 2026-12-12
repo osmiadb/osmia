@@ -66,11 +66,14 @@ type shardPass struct {
 	// finished, which the pass does not run again. retry is true when a
 	// work of the pass did not commit, and the task tries it again later.
 	// started is the time of the clock of the node at the start of the
-	// pass.
+	// pass. pending is the earliest deadline that a read of the pass on its
+	// shard found not due yet, in microseconds since the Unix epoch, or
+	// noTransition.
 	shard   int
 	done    map[passWork]bool
 	retry   bool
 	started time.Time
+	pending int64
 }
 
 // passWork names the work of a pass on one stream or one Consumer of a
@@ -117,6 +120,7 @@ func (p *shardPass) at(n *Node) *shardUnit {
 		p.seen = p.wakes.Load()
 		p.done = map[passWork]bool{}
 		p.started = n.o.Clock.Now()
+		p.pending = noTransition
 	}
 	return n.dataShards[p.shard]
 }
@@ -131,12 +135,17 @@ func (p *shardPass) finished(w passWork) bool { return p.done[w] }
 // finish records that the pass finished the work w on its shard.
 func (p *shardPass) finish(w passWork) { p.done[w] = true }
 
+// pend records that a read of the pass on its shard found the deadline at,
+// in microseconds since the Unix epoch, not due yet.
+func (p *shardPass) pend(at int64) { p.pending = min(p.pending, at) }
+
 // advance moves the pass to the next Data Shard of n, and reports whether
 // the task has work now: the pass has a next shard, or, after the last
 // shard, a wake came during the pass, and another pass starts at the next
 // step.
 func (p *shardPass) advance(n *Node) bool {
 	p.done = map[passWork]bool{}
+	p.pending = noTransition
 	p.shard++
 	if p.shard < len(n.dataShards) {
 		return true

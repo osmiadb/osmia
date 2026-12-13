@@ -174,8 +174,8 @@ func TestCheckCatalogSyncHandlesReplayedKeyedCreateTable(t *testing.T) {
 func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createRuleTables[0]}, // np
 			{SQL: createRuleTables[2]}, // ap
 			{SQL: createRuleTables[5]}, // bm

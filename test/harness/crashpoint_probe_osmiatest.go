@@ -394,7 +394,7 @@ func probeMultiShardRecovery(
 		return nil
 	}
 	var cross probeRows
-	if err := lead.Query(ctx, tenant.Key{}, "SELECT count(*) FROM tn0", nil, &cross); err != nil {
+	if err := lead.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT count(*) FROM tn0", nil, &cross); err != nil {
 		vs = append(vs, shardViolation("SH-3", "cross-shard Query on tn0 failed after restart: %v", err))
 	}
 	if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
@@ -403,7 +403,7 @@ func probeMultiShardRecovery(
 	}, nil, nil); err != nil {
 		vs = append(vs, shardViolation("SH-3", "shard_0 read/write ExecuteTx failed after restart: %v", err))
 	}
-	tn, err := tenant.ForBootstrap(sc.tenants[0])
+	tn, err := tenant.Parse(tenantType, sc.tenants[0], "the tenant ID")
 	if err != nil {
 		return append(vs, shardViolation("SH-3", "parse probe tenant %q: %v", sc.tenants[0], err))
 	}
@@ -493,7 +493,7 @@ func probeMonotonicityAndCounters(
 				tnStr := sc.tenants[0]
 				tnShard := shardmap.Default().ShardForTenant(tenantType, tnStr)
 				preMax := preCrashAutoInc(liveLayers[tnShard], uint64(apID), uint64(autoColID), keyspace.ForTenant(tenantType, tnStr))
-				tn, terr := tenant.ForBootstrap(tnStr)
+				tn, terr := tenant.Parse(tenantType, tnStr, "the tenant ID")
 				if terr == nil {
 					apRes, aerr := executeTx(lead, ctx, tn, []queryprocessor.Step{
 						{SQL: "INSERT INTO " + apTable + " (n, w) VALUES (1, 'probe3') RETURNING id"},

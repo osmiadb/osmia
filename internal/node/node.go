@@ -690,6 +690,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	metaViews := n.meta.machine.Views()
 
 	metaProc, err := queryprocessor.Start(ctx, queryprocessor.Config{
+		Ref:         refSource{n: n},
 		Storage:     stateViews{metaViews},
 		Journal:     n.meta.log,
 		Adjudicator: n.metaAdj,

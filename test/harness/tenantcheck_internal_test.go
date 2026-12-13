@@ -75,7 +75,7 @@ func tenantRequests() []txOp {
 	}
 	key := Step{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(0), Int64Value(10)}}
 	return []txOp{
-		opTenantDDL:        {method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
+		opTenantDDL:        {method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
 		opTenantSetupPlain: in("", insert("t0", row(1, markerTenantSetupPlain)), marker(markerTenantSetupPlain)),
 		opTenantSetupA:     in(tenantA, insert("tn0", row(1, markerTenantSetupA), row(2, markerTenantSetupA)), markerIn(tenantA, markerTenantSetupA)),
 		opTenantSetupB:     in(tenantB, insert("tn0", row(1, markerTenantSetupB), row(2, markerTenantSetupB)), markerIn(tenantB, markerTenantSetupB)),
@@ -86,11 +86,11 @@ func tenantRequests() []txOp {
 		opTruncateInA:      in(tenantA, Step{SQL: "TRUNCATE TABLE tn0"}, insert("tn0", row(5, markerTruncateInA)), markerIn(tenantA, markerTruncateInA)),
 		opReadInB:          in(tenantB, key),
 		opTruncatePlain:    in("", Step{SQL: "TRUNCATE TABLE t0"}, marker(markerTruncatePlain)),
-		opQueryEveryTenant: {method: MethodQuery, steps: []Step{selectAll("tn0")}},
+		opQueryEveryTenant: {method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
 		opInsertInB:        in(tenantB, insert("tn0", row(6, markerInsertInB)), markerIn(tenantB, markerInsertInB)),
 		opTruncateForB:     in(tenantB, Step{SQL: "TRUNCATE TABLE tn0"}, markerIn(tenantB, markerTruncateForB)),
-		opPurgeA:           in(tenantA, Step{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tenantA)}}, markerIn(tenantA, markerPurgeA)),
-		opQueryAfterPurge:  {method: MethodQuery, steps: []Step{selectAll("tn0")}},
+		opPurgeA:           in(tenantA, Step{SQL: "PURGE TENANT"}, markerIn(tenantA, markerPurgeA)),
+		opQueryAfterPurge:  {method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll("tn0").SQL}}},
 	}
 }
 
@@ -395,13 +395,13 @@ func TestCheckRemovedKeysReportsARowThatAPurgeLeaves(t *testing.T) {
 
 func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
 			{SQL: "INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []Value{Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(Int64Value(1), Int64Value(2)), NullValue(), StringValue("a")}},
 			markerStepIn(tenantA, 2),
 		}},
 		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
-			{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tenantA)}},
+			{SQL: "PURGE TENANT"},
 			markerStepIn(tenantA, 3),
 		}},
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 )
 
@@ -265,7 +266,7 @@ func TestCheckReportsTheCancellationOfTheRequest(t *testing.T) {
 
 // A request carries its tenant and the class of its work to its accounts.
 func TestARequestCarriesItsTenantAndItsClass(t *testing.T) {
-	acme, err := tenant.ForBootstrap("acme")
+	acme, err := tenant.Parse(typestest.TenantTypeID, "acme", "the tenant ID")
 	if err != nil {
 		t.Fatalf("parse the tenant ID acme: %v", err)
 	}

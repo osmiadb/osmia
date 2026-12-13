@@ -53,25 +53,18 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 	}
 	req := newRequest(ctx, tn)
 	if p.multiShard {
-		if id, ok := tn.Get(); ok {
-			target, err := p.router.ShardForTenant(tn.TypeID(), id)
-			if err != nil {
-				return exec.PageTokens{}, err
-			}
-			if sp, ok := target.(ShardProcessor); ok && sp.Processor() != nil {
-				return sp.Processor().queryLocalPage(ctx, req, parsed, params, page, target.ID(), out)
-			}
-			if err := p.begin(kindQuery); err != nil {
-				return exec.PageTokens{}, err
-			}
-			defer p.end(kindQuery)
-			return p.querySingleTenantPage(ctx, req, parsed, params, tn, page, out)
+		scope, target, err := p.queryTarget(tn, parsed.Statement)
+		if err != nil {
+			return exec.PageTokens{}, err
+		}
+		if sp, ok := target.(ShardProcessor); ok && sp.Processor() != nil {
+			return sp.Processor().queryLocalPage(ctx, req, parsed, params, page, target.ID(), out)
 		}
 		if err := p.begin(kindQuery); err != nil {
 			return exec.PageTokens{}, err
 		}
 		defer p.end(kindQuery)
-		return p.queryMultiPage(ctx, req, parsed, params, page, out)
+		return p.queryScatterPage(ctx, req, parsed, params, scope, page, out)
 	}
 	if err := p.begin(kindQuery); err != nil {
 		return exec.PageTokens{}, err
@@ -81,6 +74,22 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 		return exec.PageTokens{}, err
 	}
 	return p.queryPage(ctx, req, parsed, params, page, out)
+}
+
+// queryTarget returns the scope of a Query with the tenant tn of the
+// statement s, and the shard whose Processor runs it alone: the Data Shard
+// of the tenant. The Processor of Meta runs a Query without a tenant over
+// the Global Shard, whose system views read the other shards too, and a
+// CROSS TENANT query over every Data Shard.
+func (p *Processor) queryTarget(tn tenant.Key, s syntax.Statement) (queryScope, Shard, error) {
+	if id, ok := tn.Get(); ok {
+		sh, err := p.router.ShardForTenant(tn.TypeID(), id)
+		return scopeTenant, sh, err
+	}
+	if crossTenant(s) {
+		return scopeCross, nil, nil
+	}
+	return scopeGlobal, nil, nil
 }
 
 func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard string, out exec.Rows) (exec.PageTokens, error) {

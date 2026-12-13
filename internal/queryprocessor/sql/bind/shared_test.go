@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 func sharedCatalog(t *testing.T) multiTable {
@@ -110,7 +111,7 @@ func TestBindCreateTableScope(t *testing.T) {
 
 func TestBindSharedTableTenantedAccessRules(t *testing.T) {
 	cat := sharedCatalog(t)
-	tn, err := tenant.ForBootstrap("acme")
+	tn, err := tenant.Parse(typestest.TenantTypeID, "acme", "the tenant ID")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}

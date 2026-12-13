@@ -75,7 +75,7 @@ func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ta, _, shardA, _ := distinctShardTenants(t)
+		ta, _, shardA, _ := distinctShardTenants(t, p)
 		execSQLTenant(t, p, "", "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE kv (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 		if err := execOn(t.Context(), p, ta, "INSERT INTO kv (id) VALUES (1)"); err != nil {
 			t.Fatal(err)

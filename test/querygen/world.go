@@ -206,8 +206,8 @@ func (w *World) CreateDDL() []Twin {
 	createOrg := func(tb *worldTable) Twin {
 		var idxDefs, plnDefs []string
 		if tb.tenanted {
-			idxDefs = append(idxDefs, "tn "+worldTenantType)
-			plnDefs = append(plnDefs, "tn "+worldTenantType)
+			idxDefs = append(idxDefs, "tn "+TenantType)
+			plnDefs = append(plnDefs, "tn "+TenantType)
 		}
 		common := []string{"id INT64", "name STRING", "tier INT64"}
 		idxDefs = append(idxDefs, common...)
@@ -222,8 +222,8 @@ func (w *World) CreateDDL() []Twin {
 	createItems := func(tb *worldTable) Twin {
 		var idxDefs, plnDefs []string
 		if tb.tenanted {
-			idxDefs = append(idxDefs, "tn "+worldTenantType)
-			plnDefs = append(plnDefs, "tn "+worldTenantType)
+			idxDefs = append(idxDefs, "tn "+TenantType)
+			plnDefs = append(plnDefs, "tn "+TenantType)
 		}
 		common := []string{
 			"id INT64",
@@ -256,7 +256,7 @@ func (w *World) CreateDDL() []Twin {
 		}
 	}
 	out = append(out,
-		Twin{Indexed: "CREATE TENANT TYPE IF NOT EXISTS " + worldTenantType + " AS STRING"},
+		Twin{Indexed: "CREATE TENANT TYPE IF NOT EXISTS " + TenantType + " AS STRING"},
 		createOrg(w.kvSharedOrgs),
 		createItems(w.kvSharedItems),
 		createOrg(w.kvTenantOrgs),
@@ -267,16 +267,17 @@ func (w *World) CreateDDL() []Twin {
 	return out
 }
 
-// worldTenantType is the tenant type of the tenant column tn of the tenanted
+// TenantType is the tenant type of the tenant column tn of the tenanted
 // tables of the world.
-const worldTenantType = "qg_tenant"
+const TenantType = "qg_tenant"
 
-// scope returns the scope clause of the CREATE TABLE of tb.
+// scope returns the scope clause of the CREATE TABLE of tb: TENANT KEY for a
+// tenanted table, and SHARED for a shared one, which every Query reads.
 func (tb *worldTable) scope() string {
 	if tb.tenanted {
 		return " TENANT KEY (tn)"
 	}
-	return ""
+	return " SHARED"
 }
 
 // SeedShared returns initial shared-table (Shard 0) KV and NoTenant Stream

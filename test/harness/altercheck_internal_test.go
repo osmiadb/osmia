@@ -499,7 +499,7 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 			switch {
 			case strings.HasPrefix(sql, "ALTER TABLE "+altTenantA+" "):
 				hasAlterTenant = true
-			case strings.HasPrefix(sql, "PURGE TENANT "):
+			case sql == "PURGE TENANT":
 				hasPurge = true
 			case strings.HasPrefix(sql, "DROP STREAM "):
 				hasDropStream = true

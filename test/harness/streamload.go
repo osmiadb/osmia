@@ -366,7 +366,7 @@ func (p *planner) addStreamOps(rng *rand.Rand, l *txLoad) {
 	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), burst)
 
 	tn = p.tenants[rng.IntN(len(p.tenants))]
-	purge := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tn)}}})}
+	purge := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT"}})}
 	w = &l.workers[rng.IntN(len(l.workers))]
 	w.ops = slices.Insert(w.ops, len(w.ops)/2+rng.IntN(len(w.ops)/2+1), purge)
 
@@ -420,18 +420,21 @@ func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
 }
 
 // streamFinalReads returns the Queries that read every event of each Stream
-// of the load after the load, without a tenant ID, and the events of the
-// Stream that keeps them with each tenant ID of tenants, and then the
-// scheduled events of the Stream of the scheduled events, without a tenant
-// ID and with each tenant ID.
+// of the load after the load, without a tenant ID and with CROSS TENANT,
+// and the events of the Stream that keeps them with each tenant ID of
+// tenants, and then the scheduled events of the Stream of the scheduled
+// events, with CROSS TENANT, without a tenant ID, and with each tenant ID.
 func streamFinalReads(tenants []string) []txOp {
 	var ops []txOp
 	for _, s := range loadStreams {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + s.name}}})
+		ops = append(ops,
+			txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + s.name}}},
+			txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
 	}
 	for _, tn := range tenants {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + keepStream}}})
 	}
+	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + scheduledRead}}})
 	for _, tn := range append([]string{""}, tenants...) {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: scheduledRead}}})
 	}

@@ -188,7 +188,7 @@ func TestANamedEventIsUniqueAmongTheScheduledEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM other"), sqlStep("CREATE TABLE keys (id INT64, name STRING, PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM other"), sqlStep("CREATE TABLE keys (id INT64, name STRING, PRIMARY KEY (id))"))
 			advance := stopClock(t, c.configuration, cl, control)
 			named := func(stream, name, conflict string) *osmiav1.SqlStep {
 				return sqlStep("EMIT INTO "+stream+" TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED $p1 "+conflict+" RETURNING type", stringValue(name))
@@ -263,7 +263,7 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM dropped"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM dropped"))
 			advance := stopClock(t, c.configuration, cl, control)
 			emit := func(typ, visibility string) *osmiav1.SqlStep {
 				return sqlStep("EMIT INTO ev TYPE '" + typ + "' PAYLOAD X'' " + visibility + " RETURNING receipt")
@@ -308,7 +308,7 @@ func TestCancelDeletesAScheduledEvent(t *testing.T) {
 
 			cl.emitIn(t, "", sqlStep("TRUNCATE STREAM ev"))
 			checkFailure(t, "a CANCEL after TRUNCATE STREAM", cl.executeTx(t, inTenant("", cancel("truncated"))), invalid)
-			cl.emitIn(t, "acme", sqlStep("PURGE TENANT 'acme'"))
+			cl.emitIn(t, "acme", sqlStep("PURGE TENANT"))
 			checkFailure(t, "a CANCEL after PURGE TENANT", cl.executeTx(t, inTenant("acme", cancel("purged"))), invalid)
 			cl.execDDL(t, sqlStep("DROP STREAM dropped"))
 			cl.failsIn(t, "", invalid, cancel("dropped"))
@@ -347,7 +347,7 @@ func TestCancelByNameDeletesTheScheduledEventWithTheName(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM other"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM other"))
 			advance := stopClock(t, c.configuration, cl, control)
 			emit := func(stream, typ, name, after string) *osmiav1.SqlStep {
 				return sqlStep("EMIT INTO "+stream+" TYPE '"+typ+"' VISIBLE AFTER INTERVAL '"+after+"' NAMED $p1", stringValue(name))

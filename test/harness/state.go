@@ -445,7 +445,7 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 	var vs []Violation
 	ten := tenant.Key{}
 	if pos, ok := t.ColumnIndex(t.TenantColumn); ok && t.HasTenant() {
-		if ten, err = tenant.Of(tenantType, tenant.BootstrapTypeName, typed[pos], "the tenant column"); err != nil {
+		if ten, err = tenant.Of(t.TenantTypeID(), typed[pos], "the tenant column"); err != nil {
 			return nil
 		}
 	}
@@ -498,7 +498,7 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 				s.rowIDMaps[mapKey] = be.PKBytes
 				kt := keyspace.NoTenant()
 				if t.HasTenant() {
-					kt = keyspace.ForTenant(tenantType, tn)
+					kt = keyspace.ForTenant(t.TenantTypeID(), tn)
 				}
 				if ctrKey, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt); cerr == nil {
 					ck := string(ctrKey)
@@ -711,6 +711,9 @@ func decodeState(m Model) (decodedState, []Violation) {
 		if !ok {
 			vs = append(vs, stateViolation("the name %s names the nominal type %d, which has no descriptor", typeNames[id], id))
 			continue
+		}
+		if typeNames[id] == tenantTypeName && uint64(id) != tenantType {
+			vs = append(vs, stateViolation("the tenant type %s has the object ID %d, and the checks of the harness take %d: the load created another object before it", tenantTypeName, id, tenantType))
 		}
 		s.types[typeNames[id]] = d
 	}

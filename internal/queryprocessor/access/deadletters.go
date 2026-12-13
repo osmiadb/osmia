@@ -23,10 +23,10 @@ import (
 // Stream, leave its bytes in place. So dead_letters(<consumer>) reads the
 // keys of the DLQ of a tenant, and then the bytes of each event.
 //
-// A read of the DLQ of every tenant, which only a Query without a tenant ID
-// makes, finds the tenants with events in the DLQ by the key of the oldest
-// event in the DLQ of each tenant on each shard, and reads the DLQ of each
-// of them. A read records the range of the keys of the DLQ that it read, so
+// A read of the DLQ of every tenant, which only a CROSS TENANT query makes,
+// finds the tenants with events in the DLQ by the key of the oldest event
+// in the DLQ of each tenant on each shard, and reads the DLQ of each of
+// them. It reads no event with no tenant. A read records the range of the keys of the DLQ that it read, so
 // an event that moves to the DLQ in that range, or leaves it, conflicts with
 // the read, and a change outside the range does not.
 
@@ -37,8 +37,8 @@ const (
 )
 
 // ScanDeadLetters calls fn with the values of each event in the DLQ of the
-// Consumer d, through the source src: of the tenant kt, or of every tenant
-// when every is true. The events of one tenant are in the order of
+// Consumer d, through the source src: of the tenant kt, or of every tenant,
+// without the events with no tenant, when every is true. The events of one tenant are in the order of
 // dead_lettered_at and then of event_id. The values are in the order of
 // DeadLetterColumns. It records the read of the range of each tenant, and
 // passes each key and each event through acct.
@@ -53,7 +53,7 @@ func ScanDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Stat
 			return err
 		}
 		_, _, t, err := keyspace.DecodeConsumerDLQAgeKey(key)
-		if err != nil {
+		if err != nil || !t.HasTenant() {
 			return err
 		}
 		return scanTenantDeadLetters(tx, src, acct, d, t, fn)

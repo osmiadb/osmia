@@ -114,11 +114,11 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 				return got
 			}
 			startJob := func(tenant, sql string) outcome {
-				res, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenant, Sql: sql})
+				res, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Tenant: tenantKey(tenant), Sql: sql})
 				return record(t, "StartJob", res, err)
 			}
 			controlJob := func(tenant, sql string) outcome {
-				res, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenant, Sql: sql})
+				res, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Tenant: tenantKey(tenant), Sql: sql})
 				return record(t, "ControlJob", res, err)
 			}
 			control := func(sql string) outcome {

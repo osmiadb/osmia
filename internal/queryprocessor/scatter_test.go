@@ -241,6 +241,9 @@ type multiEnv struct {
 	ref      *Processor
 	refEnv   *env
 	shards   []*instrumentedShard
+	// tenantType is the name of the tenant type of the tenants of
+	// execTenant: tk_string, unless the test sets another.
+	tenantType string
 }
 
 func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, catalogs *catalog.Versions) *instrumentedShard {
@@ -348,6 +351,7 @@ func newMultiEnv(t testing.TB) *multiEnv {
 		Metrics:     m,
 		Router:      router,
 		Catalogs:    catalogs,
+		Ref:         testRef{global: func() *Processor { return global.proc }, history: adjudicator.NewCommitHistory(0)},
 	})
 	if err != nil {
 		t.Fatalf("start multi query processor: %v", err)
@@ -363,6 +367,8 @@ func newMultiEnv(t testing.TB) *multiEnv {
 		ref:      ref,
 		refEnv:   refEnv,
 		shards:   allShards,
+
+		tenantType: "tk_string",
 	}
 }
 
@@ -427,11 +433,11 @@ func (e *multiEnv) execShared(steps ...Step) {
 
 func (e *multiEnv) execTenant(tnStr string, steps ...Step) {
 	e.t.Helper()
-	tn, err := tenant.ForBootstrap(tnStr)
+	tn, err := e.query.ResolveTenant(context.Background(), e.tenantType, tnStr, "the tenant of the test")
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tnStr)
+	sh, err := e.router.ShardForTenant(tn.TypeID(), tnStr)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -445,14 +451,14 @@ func (e *multiEnv) execTenant(tnStr string, steps ...Step) {
 }
 
 // tenantsAcrossAllDataShards picks countPerShard distinct tenant IDs mapped to
-// each of the 8 Data Shards in placement.
-func tenantsAcrossAllDataShards(placement shardmap.Map, countPerShard int) map[string][]string {
+// each of the 8 Data Shards in placement, as tenants of the tenant type typeID.
+func tenantsAcrossAllDataShards(placement shardmap.Map, typeID uint64, countPerShard int) map[string][]string {
 	got := map[string][]string{}
 	need := shardmap.DefaultDataShards * countPerShard
 	have := 0
 	for i := 0; have < need; i++ {
 		id := fmt.Sprintf("tn_%04d", i)
-		sid := placement.ShardForTenant(tenant.BootstrapTypeID, id)
+		sid := placement.ShardForTenant(typeID, id)
 		if len(got[sid]) < countPerShard {
 			got[sid] = append(got[sid], id)
 			have++
@@ -489,8 +495,8 @@ func assertSameQuery(t *testing.T, e *multiEnv, sql string, params ...types.Valu
 func TestMultiViewEquivalence(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
-		step("CREATE TABLE plans (id INT64, name STRING, tier INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE plan_notes (id INT64, plan_id INT64, note STRING, PRIMARY KEY (id), LINK plan (plan_id) TO plans)"),
+		step("CREATE TABLE plans (id INT64, name STRING, tier INT64, PRIMARY KEY (id)) SHARED"),
+		step("CREATE TABLE plan_notes (id INT64, plan_id INT64, note STRING, PRIMARY KEY (id), LINK plan (plan_id) TO plans) SHARED"),
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE users (tn tk_string, id INT64, name STRING, plan_id INT64, mgr_id Nullable(INT64), score INT64, PRIMARY KEY (id), INDEX (score), LINK mgr (mgr_id) TO users) TENANT KEY (tn)"),
 	)
@@ -500,14 +506,14 @@ func TestMultiViewEquivalence(t *testing.T) {
 		step("INSERT INTO plan_notes (id, plan_id, note) VALUES (1, 2, 'popular')"),
 	)
 
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 2)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 2)
 	allTenants := make([]string, 0, 17)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		allTenants = append(allTenants, byShard[sid]...)
 	}
 	// Pin one tenant explicitly to shard_3 to verify pinned ShardMap routing.
 	pinnedTenant := "pinned_vip"
-	e.router.placement.Pins = map[shardmap.Tenant]string{{TypeID: tenant.BootstrapTypeID, ID: pinnedTenant}: "shard_3"}
+	e.router.placement.Pins = map[shardmap.Tenant]string{{TypeID: tkStringID(t, e.query), ID: pinnedTenant}: "shard_3"}
 	allTenants = append(allTenants, pinnedTenant)
 
 	for i, tn := range allTenants {
@@ -539,7 +545,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 	// 2. TENANT KEY-only query opens Data Shards only (zero shard_0 views opened).
 	e.resetCounters()
-	assertSameQuery(t, e, "SELECT tn, id, name, score FROM users")
+	assertSameQuery(t, e, "CROSS TENANT SELECT tn, id, name, score FROM users")
 	if got := e.router.global.viewsOpened.Load(); got != 0 {
 		t.Errorf("TENANT KEY-only query opened %d views on shard_0, want 0", got)
 	}
@@ -552,25 +558,25 @@ func TestMultiViewEquivalence(t *testing.T) {
 	// 3. Joins (shared + TENANT KEY in both orders + self-join), GROUP BY, HAVING,
 	// DISTINCT, ORDER BY + LIMIT, WITH, UNION ALL, IN (<query>), ARRAY(<query>).
 	queries := []string{
-		"SELECT u.tn, u.id, (SELECT p.name FROM plans AS p WHERE p.id = u.plan_id) AS plan_name, (SELECT p.tier FROM plans AS p WHERE p.id = u.plan_id) AS tier FROM users AS u ORDER BY u.tn, u.id",
-		"SELECT p.id, p.name, (SELECT COUNT(*) FROM users AS u WHERE u.plan_id = p.id) AS user_count FROM plans AS p ORDER BY p.id",
-		"SELECT u.tn, u.id FROM users AS u WHERE EXISTS (SELECT 1 FROM plans AS p WHERE p.id = u.plan_id AND p.tier >= 10) ORDER BY u.tn, u.id",
+		"CROSS TENANT SELECT u.tn, u.id, (SELECT p.name FROM plans AS p WHERE p.id = u.plan_id) AS plan_name, (SELECT p.tier FROM plans AS p WHERE p.id = u.plan_id) AS tier FROM users AS u ORDER BY u.tn, u.id",
+		"CROSS TENANT SELECT u.plan_id, COUNT(*) FROM users AS u GROUP BY u.plan_id ORDER BY u.plan_id",
+		"CROSS TENANT SELECT u.tn, u.id FROM users AS u WHERE EXISTS (SELECT 1 FROM plans AS p WHERE p.id = u.plan_id AND p.tier >= 10) ORDER BY u.tn, u.id",
 		"SELECT pn.id, pn.plan.name, pn.note FROM plan_notes AS pn ORDER BY pn.id",
-		"SELECT score, COUNT(*), SUM(id) FROM users GROUP BY score HAVING COUNT(*) > 1 ORDER BY score",
-		"SELECT DISTINCT score FROM users ORDER BY score DESC",
-		"SELECT tn, id, score FROM users ORDER BY score DESC, id ASC LIMIT 5",
-		"SELECT u.id, u.mgr.name, u.mgr.mgr.name FROM users AS u ORDER BY u.tn, u.id",
-		"SELECT id FROM users WHERE plan_id IN (SELECT id FROM plans WHERE tier >= 10) ORDER BY tn, id",
-		"SELECT id FROM users WHERE score IN (SELECT score FROM users WHERE id = 33) ORDER BY tn, id",
-		"SELECT p.id, ARRAY(SELECT u.id FROM users AS u WHERE u.plan_id = p.id ORDER BY u.id) FROM plans AS p ORDER BY p.id",
-		"WITH high AS (SELECT id, score FROM users WHERE score >= 4) SELECT id, score FROM high ORDER BY id",
-		"SELECT id, name FROM plans UNION ALL SELECT id, name FROM users ORDER BY id, name",
+		"CROSS TENANT SELECT score, COUNT(*), SUM(id) FROM users GROUP BY score HAVING COUNT(*) > 1 ORDER BY score",
+		"CROSS TENANT SELECT DISTINCT score FROM users ORDER BY score DESC",
+		"CROSS TENANT SELECT tn, id, score FROM users ORDER BY score DESC, id ASC LIMIT 5",
+		"CROSS TENANT SELECT u.id, u.mgr.name, u.mgr.mgr.name FROM users AS u ORDER BY u.tn, u.id",
+		"CROSS TENANT SELECT id FROM users WHERE plan_id IN (SELECT id FROM plans WHERE tier >= 10) ORDER BY tn, id",
+		"CROSS TENANT SELECT id FROM users WHERE score IN (SELECT score FROM users WHERE id = 33) ORDER BY tn, id",
+		"CROSS TENANT SELECT u.id, ARRAY(SELECT m.id FROM users AS m WHERE m.tn = u.tn AND m.mgr_id = u.id ORDER BY m.id) FROM users AS u ORDER BY u.tn, u.id",
+		"CROSS TENANT WITH high AS (SELECT id, score FROM users WHERE score >= 4) SELECT id, score FROM high ORDER BY id",
+		"CROSS TENANT SELECT id, name FROM plans UNION ALL SELECT id, name FROM users ORDER BY id, name",
 		"SELECT schema_name, built_in FROM system.schemas ORDER BY schema_name",
 		"SELECT schema_name, table_name, column_name FROM system.columns ORDER BY schema_name, table_name, ordinal_position",
 		"SELECT schema_name, table_name, column_name FROM system.indexes ORDER BY schema_name, table_name, column_name",
 		"SELECT schema_name, table_name, constraint_name FROM system.constraints ORDER BY schema_name, table_name, constraint_name",
 		"SELECT schema_name, table_name, tenant_column, row_count, size_bytes FROM system.tables ORDER BY schema_name, table_name",
-		"SELECT schema_name, table_name, tenant, row_count, size_bytes FROM system.table_tenants ORDER BY schema_name, table_name, tenant",
+		"CROSS TENANT SELECT schema_name, table_name, tenant, row_count, size_bytes FROM system.table_tenants ORDER BY schema_name, table_name, tenant",
 	}
 	for _, sql := range queries {
 		assertSameQuery(t, e, sql)
@@ -580,7 +586,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 	// targetTn (shard_2) performs the REF hops on ONLY shard_2, with zero extra
 	// REF hop scans on sibling Data Shards.
 	e.resetCounters()
-	gotPath := assertSameQuery(t, e, "SELECT u.id, u.mgr.name, u.mgr.mgr.name FROM users AS u WHERE u.id = $p1 AND u.tn = $p2", i64(targetID), types.StringValue(targetTn))
+	gotPath := assertSameQuery(t, e, "CROSS TENANT SELECT u.id, u.mgr.name, u.mgr.mgr.name FROM users AS u WHERE u.id = $p1 AND u.tn = $p2", i64(targetID), types.StringValue(targetTn))
 	if len(gotPath.Rows) != 1 || gotPath.Rows[0][1].AsString() != "u_2_2" || gotPath.Rows[0][2].AsString() != "u_2_1" {
 		t.Fatalf("REF path result = %v, want [[33, 'u_2_2', 'u_2_1']]", gotPath.Rows)
 	}
@@ -595,7 +601,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 	// 5. Single-tenant Query routes in O(1) to ONLY ShardForTenant(pinnedTenant).
 	e.resetCounters()
-	ptn, _ := tenant.ForBootstrap(pinnedTenant)
+	ptn, _ := tkString(e.query, pinnedTenant)
 	gotPinned, err := runQueryResult(t.Context(), e.query, ptn, "SELECT id, name FROM users ORDER BY id")
 	if err != nil {
 		t.Fatalf("single-tenant Query(%q): %v", pinnedTenant, err)
@@ -629,7 +635,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 func populateMultiItems(e *multiEnv, rowsPerShard int) map[string][]string {
 	e.t.Helper()
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE items (tn tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(e.t, e.query), 1)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
 		for batchStart := 0; batchStart < rowsPerShard; batchStart += 500 {
@@ -657,7 +663,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 
 	// LIMIT 5 stops after the first chunk and cancels sibling shard scans early.
 	e.resetCounters()
-	got := assertSameQuery(t, e, "SELECT tn, id FROM items LIMIT 5")
+	got := assertSameQuery(t, e, "CROSS TENANT SELECT tn, id FROM items LIMIT 5")
 	if len(got.Rows) != 5 {
 		t.Fatalf("LIMIT 5 returned %d rows, want 5", len(got.Rows))
 	}
@@ -679,7 +685,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 	qctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stoppedOut := &cancelAfterRows{limit: 3, cancel: cancel}
-	err := e.query.Query(qctx, tenant.Key{}, "SELECT tn, id FROM items", nil, stoppedOut)
+	err := e.query.Query(qctx, tenant.Key{}, "CROSS TENANT SELECT tn, id FROM items", nil, stoppedOut)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled mid-stream Query = %v, want context.Canceled", err)
 	}
@@ -704,7 +710,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 		}
 		e.execTenant(tn, step(b.String(), params...))
 	}
-	assertSameQuery(t, e, "SELECT tn, id FROM wide")
+	assertSameQuery(t, e, "CROSS TENANT SELECT tn, id FROM wide")
 }
 
 func TestMultiViewLimitStopsSiblingScansAtChunkBound(t *testing.T) {
@@ -724,7 +730,7 @@ func TestMultiViewLimitStopsSiblingScansAtChunkBound(t *testing.T) {
 				}
 			},
 		}
-		if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT tn, id FROM items LIMIT 5", nil, out); err != nil {
+		if err := e.query.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT tn, id FROM items LIMIT 5", nil, out); err != nil {
 			t.Fatalf("LIMIT 5 query failed: %v", err)
 		}
 		if len(out.Rows) != 5 {
@@ -771,7 +777,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	e.ref.held = account.MemoryMax - budget
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE big (tn tk_string, id INT64, payload STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
 
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	sids := shardmap.DefaultDataShardIDs()
 
 	// Insert 7 rows of ~8 KiB across shards 1..7, then size row 8 on shard_8 so
@@ -807,7 +813,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	e.execTenant(probeTn, step("UPDATE big SET payload = $p1 WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen))))
 
 	// ORDER BY at exactly the limit succeeds on both MultiView and ref.
-	assertSameQuery(t, e, "SELECT id FROM big ORDER BY id")
+	assertSameQuery(t, e, "CROSS TENANT SELECT id FROM big ORDER BY id")
 
 	// Add 1 byte -> ORDER BY fails with SIZE_LIMIT_EXCEEDED (statement_memory) on both.
 	e.execTenant(probeTn, step("UPDATE big SET payload = $p1 WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen+1))))
@@ -815,7 +821,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 		name string
 		p    *Processor
 	}{{"multi", e.query}, {"ref", e.ref}} {
-		_, err := runQueryResult(t.Context(), pair.p, tenant.Key{}, "SELECT id FROM big ORDER BY id")
+		_, err := runQueryResult(t.Context(), pair.p, tenant.Key{}, "CROSS TENANT SELECT id FROM big ORDER BY id")
 		wantLimit(t, pair.name+" ORDER BY limit+1", err, reasons.SizeLimitExceeded, "statement_memory")
 	}
 
@@ -829,10 +835,10 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 		e.execTenant(byShard[sids[i]][0], step("INSERT INTO vals (id, v) VALUES ($p1, $p2)", i64(int64(i+1)), types.StringValue(fmt.Sprintf("%d_%s", i, valChunk))))
 	}
 	for _, sql := range []string{
-		"SELECT v FROM vals GROUP BY v",
-		"SELECT DISTINCT v FROM vals",
-		"SELECT id FROM vals WHERE v IN (SELECT v FROM vals)",
-		"SELECT ARRAY(SELECT v FROM vals ORDER BY v)",
+		"CROSS TENANT SELECT v FROM vals GROUP BY v",
+		"CROSS TENANT SELECT DISTINCT v FROM vals",
+		"CROSS TENANT SELECT id FROM vals WHERE v IN (SELECT v FROM vals)",
+		"CROSS TENANT SELECT ARRAY(SELECT v FROM vals ORDER BY v)",
 	} {
 		for _, pair := range []struct {
 			name string
@@ -852,7 +858,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 		step("CREATE TABLE tenant_m (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
 	e.execShared(step("INSERT INTO shared_m (id) VALUES (1)"))
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		e.execTenant(byShard[sid][0], step("INSERT INTO tenant_m (id) VALUES (1)"))
 	}
@@ -860,7 +866,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	// Check active count == 1 in osmia_queries_active{kind="QUERY"} and per-shard
 	// inFlight == 1 on accessed shards (0 on unaccessed shard_0) mid-query.
 	obs := &inspectInFlight{e: e}
-	if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT tn, id FROM tenant_m", nil, obs); err != nil {
+	if err := e.query.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT tn, id FROM tenant_m", nil, obs); err != nil {
 		t.Fatalf("Query tenant_m: %v", err)
 	}
 	if obs.seenActive != 1 {
@@ -891,7 +897,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT tn, id FROM tenant_m")
+	_, err = runQueryResult(t.Context(), e.query, tenant.Key{}, "CROSS TENANT SELECT tn, id FROM tenant_m")
 	wantLimit(t, "Query when shard_4 busy", err, reasons.ServerBusy, "transactions_in_progress")
 	for _, sh := range e.shards {
 		want := int64(0)
@@ -1059,6 +1065,8 @@ type routing struct {
 	sharedID, tenantID uint64
 	tA, tB             string
 	shA, shB           *instrumentedShard
+	// typeID is the object ID of the tenant type tk_string of the tenants.
+	typeID uint64
 }
 
 // newRouting creates the tables shared_tbl and tenant_tbl, and picks the
@@ -1092,22 +1100,26 @@ func newRouting(t *testing.T) *routing {
 	if err != nil || !found {
 		t.Fatalf("Name(tenant_tbl) = %v, %v", found, err)
 	}
+	typeTarget, found, err := cat.Name(nsTarget.ID, "tk_string")
+	if err != nil || !found {
+		t.Fatalf("Name(tk_string) = %v, %v", found, err)
+	}
 	e.catalogs.Release(metaCatVer)
 	if err := metaView.Close(); err != nil {
 		t.Fatal(err)
 	}
-	r := &routing{e: e, catalog: metaCatLSN, sharedID: uint64(sharedTarget.ID), tenantID: uint64(tenantTarget.ID)}
+	r := &routing{e: e, catalog: metaCatLSN, sharedID: uint64(sharedTarget.ID), tenantID: uint64(tenantTarget.ID), typeID: uint64(typeTarget.ID)}
 
 	// Pick two tenants that land on distinct Data Shards.
 	r.tA = "tenant-a"
-	shA, err := e.router.ShardForTenant(tenant.BootstrapTypeID, r.tA)
+	shA, err := e.router.ShardForTenant(r.typeID, r.tA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.shA = shA.(*instrumentedShard)
 	for i := range 100 {
 		cand := fmt.Sprintf("tenant-b-%d", i)
-		sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, cand)
+		sh, err := e.router.ShardForTenant(r.typeID, cand)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1155,16 +1167,17 @@ func (r *routing) multiView(t *testing.T) *MultiView {
 	}
 	qctx, qcancel := context.WithCancel(t.Context())
 	mv := &MultiView{
-		router:      e.router,
-		ctx:         qctx,
-		cancel:      qcancel,
-		meta:        metaSnap,
-		global:      globalSnap,
-		byID:        map[string]*shardSnap{metaSnap.shard.ID(): metaSnap, globalSnap.shard.ID(): globalSnap},
-		all:         []*shardSnap{metaSnap, globalSnap},
-		catalog:     e.catalogs.Take(metaSnap.view.CatalogVersion()),
-		catalogs:    e.catalogs,
-		tableTenant: map[catalog.ObjectID]bool{},
+		router:    e.router,
+		ctx:       qctx,
+		cancel:    qcancel,
+		meta:      metaSnap,
+		global:    globalSnap,
+		shared:    globalSnap,
+		byID:      map[string]*shardSnap{metaSnap.id: metaSnap, globalSnap.id: globalSnap},
+		all:       []*shardSnap{metaSnap, globalSnap},
+		catalog:   e.catalogs.Take(metaSnap.view.CatalogVersion()),
+		catalogs:  e.catalogs,
+		tableType: map[catalog.ObjectID]uint64{},
 	}
 	for _, ds := range e.router.DataShards() {
 		sn, err := openShardSnapshot(t.Context(), ds)
@@ -1203,15 +1216,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, e.router.global, sharedMapKey, []byte("pk-shared-1"))
 
 	// Seed tenant_tbl RowIdCounter and RowIdMap on each tenant's owning Data Shard.
-	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA))
+	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(r.typeID, tA))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA), 1)
+	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tA), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA), 2)
+	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tA), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1219,11 +1232,11 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, shA, tAMap1, []byte("pk-a-1"))
 	r.put(t, shA, tAMap2, []byte("pk-a-2"))
 
-	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tB))
+	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(r.typeID, tB))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tB), 1)
+	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tB), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1276,15 +1289,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 
 	// 3. Tenant-scoped RowIdCounterSpan, RowIdMapSpan, and RowIdMap sub-range route in O(1) to shA only.
-	tACtrSpan, err := keyspace.RowIdCounterSpan(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA).Scope())
+	tACtrSpan, err := keyspace.RowIdCounterSpan(tenantID, keyspace.ForTenant(r.typeID, tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMapSpan, err := keyspace.RowIdMapSpan(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA).Scope())
+	tAMapSpan, err := keyspace.RowIdMapSpan(tenantID, keyspace.ForTenant(r.typeID, tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap3, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA), 3)
+	tAMap3, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(r.typeID, tA), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1358,7 +1371,7 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 		return s
 	}
 	const stream = 40
-	a, b, none := keyspace.ForTenant(tenant.BootstrapTypeID, r.tA), keyspace.ForTenant(tenant.BootstrapTypeID, r.tB), keyspace.NoTenant()
+	a, b, none := keyspace.ForTenant(r.typeID, r.tA), keyspace.ForTenant(r.typeID, r.tB), keyspace.NoTenant()
 	global := r.e.router.global
 	seqA, timeA, statsA := key(keyspace.StreamBySeqKey(stream, a, 1)), key(keyspace.StreamByEmittedAtKey(stream, a, 5, 1)), key(keyspace.StreamTenantStatsKey(stream, a))
 	seqB := key(keyspace.StreamBySeqKey(stream, b, 2))
@@ -1458,16 +1471,16 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	}
 }
 
-// A Query without a tenant ID reads the scheduled events of Shard 0 and of
-// every Data Shard, as one server that holds them all reads them, and a
-// WHERE that pins the tenant reads the shard of that tenant alone. A
-// paginated Query reads one tenant: without a pin it fails with
-// INVALID_REQUEST.
+// A CROSS TENANT query reads the scheduled events of every Data Shard, as
+// one server that holds them all reads them, and none with no tenant. A
+// Query without a tenant reads the scheduled events with no tenant on the
+// Global Shard alone, whatever its WHERE says of the tenant, also when it
+// is paginated. A Query with a tenant reads the shard of that tenant alone.
 func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 	e := newMultiEnv(t)
-	e.ddl(step("CREATE STREAM ev"))
+	e.ddl(step("CREATE STREAM ev"), step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"))
 	later := " VISIBLE AFTER INTERVAL '1 hour'"
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	var tenants []string
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
@@ -1476,34 +1489,49 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 	}
 	e.execShared(step("EMIT INTO ev TYPE 'none' PAYLOAD X''"+later), step("EMIT INTO ev TYPE 'n2' PAYLOAD X''"+later))
 
-	all := assertSameQuery(t, e, "SELECT tenant, type FROM scheduled_events(ev) ORDER BY tenant, type")
-	if len(all.Rows) != len(tenants)+2 {
-		t.Errorf("the scheduled events of every shard are %d rows, want %d", len(all.Rows), len(tenants)+2)
+	all := assertSameQuery(t, e, "CROSS TENANT SELECT tenant, type FROM scheduled_events(ev) ORDER BY tenant, type")
+	if len(all.Rows) != len(tenants) {
+		t.Errorf("the scheduled events of every tenant are %d rows, want %d", len(all.Rows), len(tenants))
 	}
-	assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY type")
-	for _, tn := range tenants {
-		e.resetCounters()
-		got := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant = $p1", types.StringValue(tn))
-		if len(got.Rows) != 1 || got.Rows[0][0].AsString() != "later" {
-			t.Errorf("the scheduled events of the tenant %s are %v, want the event later", tn, got.Rows)
+	e.resetCounters()
+	none := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant = $p1 ORDER BY type", types.StringValue(tenants[0]))
+	if len(none.Rows) != 0 {
+		t.Errorf("the scheduled events with no tenant whose tenant is %s are %v, want none", tenants[0], none.Rows)
+	}
+	if got := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) ORDER BY type"); len(got.Rows) != 2 {
+		t.Errorf("the scheduled events with no tenant are %v, want 2", got.Rows)
+	}
+	for _, sh := range e.router.dataShards {
+		if n := sh.scansCalled.Load(); n > 0 {
+			t.Errorf("a Query without a tenant scanned the Data Shard %s %d times", sh.id, n)
 		}
-		own, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tn)
+	}
+	for _, tnStr := range tenants {
+		e.resetCounters()
+		tn, err := tkString(e.query, tnStr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := runQueryResult(t.Context(), e.query, tn, "SELECT type FROM scheduled_events(ev)")
+		if err != nil || len(got.Rows) != 1 || got.Rows[0][0].AsString() != "later" {
+			t.Errorf("the scheduled events of the tenant %s are %v, %v, want the event later", tnStr, got.Rows, err)
+		}
+		own, err := e.router.ShardForTenant(tn.TypeID(), tnStr)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, sh := range e.router.dataShards {
 			if n := sh.scansCalled.Load(); (sh == own) != (n > 0) {
-				t.Errorf("the read of the tenant %s scanned the shard %s %d times", tn, sh.id, n)
+				t.Errorf("the read of the tenant %s scanned the shard %s %d times", tnStr, sh.id, n)
 			}
 		}
 	}
 
-	pinned := "SELECT type FROM scheduled_events(ev) WHERE tenant = $p1 ORDER BY visible_at"
 	out := &queryRows{}
-	if _, err := e.query.QueryPage(t.Context(), tenant.Key{}, pinned, paramsOf(types.StringValue(tenants[3])), 1, "", out); err != nil || len(out.Rows) != 1 {
-		t.Errorf("the page of the tenant %s = %v, %v, want its event", tenants[3], out.Rows, err)
+	if _, err := e.query.QueryPage(t.Context(), tenant.Key{}, "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", out); err != nil || len(out.Rows) != 1 {
+		t.Errorf("the page of the events with no tenant = %v, %v, want one event", out.Rows, err)
 	}
-	_, err := e.query.QueryPage(t.Context(), tenant.Key{}, "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", &queryRows{})
+	_, err := e.query.QueryPage(t.Context(), tenant.Key{}, "CROSS TENANT SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", &queryRows{})
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("the page of every tenant = %v, want INVALID_REQUEST", err)
 	}
@@ -1549,9 +1577,15 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 
 	kt := keyspace.NoTenant()
 	targetShard := e.router.global
+	var typeID uint64
 	if tnStr != "" {
-		kt = keyspace.ForTenant(tenant.BootstrapTypeID, tnStr)
-		sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tnStr)
+		tn, err := e.query.ResolveTenant(context.Background(), e.tenantType, tnStr, "the tenant of the test")
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		typeID = tn.TypeID()
+		kt = keyspace.ForTenant(typeID, tnStr)
+		sh, err := e.router.ShardForTenant(typeID, tnStr)
 		if err != nil {
 			e.t.Fatal(err)
 		}
@@ -1562,7 +1596,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 		var tn tenant.Key
 		if tnStr != "" {
 			var err error
-			tn, err = tenant.ForBootstrap(tnStr)
+			tn, err = tenant.Parse(typeID, tnStr, "the tenant ID")
 			if err != nil {
 				e.t.Fatal(err)
 			}
@@ -1681,7 +1715,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	sids := shardmap.DefaultDataShardIDs()
 	t1 := byShard[sids[0]][0]
 	e.execTenant(t1, step("INSERT INTO items (id) VALUES (1)"))
@@ -1836,7 +1870,7 @@ const midScanBound = 13 * blobBytes / 2
 func newBlobsEnv(t *testing.T) *multiEnv {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE blobs (tn tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	for i, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
 		for r := range 2 {
@@ -1935,7 +1969,7 @@ func probeMergedScan(t *testing.T, e *multiEnv, onRow func(row []types.Value)) (
 			return nil
 		},
 	}
-	if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT tn, id, body FROM blobs", nil, probe); err != nil {
+	if err := e.query.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT tn, id, body FROM blobs", nil, probe); err != nil {
 		t.Fatalf("streaming Query over the blobs of 8 shards failed: %v", err)
 	}
 	if want := 2 * len(shardmap.DefaultDataShardIDs()); rows != want {
@@ -2002,3 +2036,69 @@ type callbackRows struct {
 
 func (c *callbackRows) Columns([]exec.Column) error { return nil }
 func (c *callbackRows) Row(v []types.Value) error   { return c.onRow(v) }
+
+// countingRef is a Ref that counts its ReadIndex calls, and whose Check
+// finds a write of a SHARED table after the snapshot moved times.
+type countingRef struct {
+	testRef
+	reads atomic.Int32
+	moved atomic.Int32
+}
+
+func (r *countingRef) ReadIndex(ctx context.Context) (logentry.LSN, error) {
+	r.reads.Add(1)
+	return r.testRef.ReadIndex(ctx)
+}
+
+func (r *countingRef) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	if r.moved.Add(-1) >= 0 {
+		return commitrequest.Conflict, 0, true
+	}
+	return r.testRef.Check(snapshot, reads)
+}
+
+// A CROSS TENANT query that reads a SHARED table takes a snapshot g_1 of
+// the projection of the SHARED tables, then the snapshot of each Data
+// Shard, and then the position g_2 of the projection. When the Global
+// Shard wrote a table that the query reads between g_1 and g_2, it takes
+// every snapshot again from g_2 on. It reads the SHARED table from the
+// projection, and opens no snapshot of the Global Shard.
+func TestACrossTenantQueryOfASharedTableTakesItsSnapshotsAgainAfterAWrite(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(
+		step("CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE items (tn tk_string, id INT64, plan INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+	)
+	e.execShared(step("INSERT INTO plans (id, lim) VALUES (1, 10)"))
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
+	for i, sid := range shardmap.DefaultDataShardIDs() {
+		e.execTenant(byShard[sid][0], step(fmt.Sprintf("INSERT INTO items (id, plan) VALUES (%d, 1)", i+1)))
+	}
+	ref := &countingRef{testRef: e.query.ref.(testRef)}
+	e.query.ref = ref
+	const sql = "CROSS TENANT SELECT i.id, (SELECT p.lim FROM plans AS p WHERE p.id = i.plan) FROM items AS i ORDER BY i.id"
+	for _, moved := range []int32{0, 1} {
+		ref.reads.Store(0)
+		ref.moved.Store(moved)
+		e.resetCounters()
+		got, err := runQueryResult(t.Context(), e.query, tenant.Key{}, sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Rows) != shardmap.DefaultDataShards || got.Rows[0][1].AsInt64() != 10 {
+			t.Fatalf("with %d writes between the snapshots, the query gives %v, want a row of each shard with the lim 10", moved, got.Rows)
+		}
+		if n := ref.reads.Load(); n != 2+moved {
+			t.Errorf("with %d writes between the snapshots, the query took the position of the projection %d times, want %d", moved, n, 2+moved)
+		}
+		for _, sh := range e.router.dataShards {
+			if n := sh.viewsOpened.Load(); n != 1+int64(moved) {
+				t.Errorf("with %d writes between the snapshots, the query opened %d snapshots of %s, want %d", moved, n, sh.id, 1+moved)
+			}
+		}
+		if n := e.router.global.viewsOpened.Load(); n != 0 {
+			t.Errorf("the CROSS TENANT query opened %d snapshots of the Global Shard, want none", n)
+		}
+	}
+}

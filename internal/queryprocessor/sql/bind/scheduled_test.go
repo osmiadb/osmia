@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // streamAndTable is a catalog with the namespace public, its Stream ev, and
@@ -56,10 +57,11 @@ func bindScheduled(t *testing.T, sql string, tn tenant.Key, query bool) (Stateme
 // scheduled_events takes the name of a Stream, with or without its
 // namespace, and gives the columns of the events and receipt, which is not
 // Nullable. The item has the name that AS gives, or the name of the
-// function. It reads the events of the tenant of the request, or of every
-// tenant in a Query without a tenant ID, as FROM <stream> does.
+// function. It reads the events of the tenant of the request, the events
+// with no tenant without one, or the events of every tenant in a CROSS
+// TENANT query, as FROM <stream> does.
 func TestScheduledEventsReadsTheStreamThatItsArgumentNames(t *testing.T) {
-	acme, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	acme, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +71,8 @@ func TestScheduledEventsReadsTheStreamThatItsArgumentNames(t *testing.T) {
 		query bool
 		every bool
 	}{
-		{"SELECT * FROM scheduled_events(ev)", tenant.Key{}, true, true},
+		{"CROSS TENANT SELECT * FROM scheduled_events(ev)", tenant.Key{}, true, true},
+		{"SELECT * FROM scheduled_events(ev)", tenant.Key{}, true, false},
 		{"SELECT x.receipt, x.seq FROM scheduled_events(public.ev) AS x", tenant.Key{}, false, false},
 		{"SELECT scheduled_events.receipt FROM scheduled_events(ev)", acme, true, false},
 	} {

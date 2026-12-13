@@ -18,7 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // TestBitmapOverlayReadYourOwnWritesModel drives random sequences of Put,
@@ -349,11 +349,11 @@ func TestTakeRowIDMonotonicExhaustionAndNoSaveNumbers(t *testing.T) {
 	lead := &counter{}
 	tx := New(newSnapshot(1), lead, request(t))
 
-	id1, err := tx.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(tenant.BootstrapTypeID, "t1"))
+	id1, err := tx.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(typestest.TenantTypeID, "t1"))
 	if err != nil || id1 != 1 {
 		t.Fatalf("first TakeRowID = %d, %v, want 1, nil", id1, err)
 	}
-	id2, err := tx.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(tenant.BootstrapTypeID, "t1"))
+	id2, err := tx.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(typestest.TenantTypeID, "t1"))
 	if err != nil || id2 != 2 {
 		t.Fatalf("second TakeRowID = %d, %v, want 2, nil", id2, err)
 	}
@@ -369,7 +369,7 @@ func TestTakeRowIDMonotonicExhaustionAndNoSaveNumbers(t *testing.T) {
 	if err != nil || failure != nil {
 		t.Fatalf("Request() = %v, %v", failure, err)
 	}
-	ctrKey, err := keyspace.RowIdCounterKey(11, keyspace.ForTenant(tenant.BootstrapTypeID, "t1"))
+	ctrKey, err := keyspace.RowIdCounterKey(11, keyspace.ForTenant(typestest.TenantTypeID, "t1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,14 +380,14 @@ func TestTakeRowIDMonotonicExhaustionAndNoSaveNumbers(t *testing.T) {
 	// Exhaustion past math.MaxUint64 returns VALUE_OUT_OF_RANGE.
 	exhaustLead := &counter{numbers: map[string]uint64{string(ctrKey): math.MaxUint64}}
 	txMax := New(newSnapshot(1), exhaustLead, request(t))
-	_, err = txMax.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(tenant.BootstrapTypeID, "t1"))
+	_, err = txMax.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(typestest.TenantTypeID, "t1"))
 	wantReason(t, "TakeRowID past math.MaxUint64", err, reasons.ValueOutOfRange)
 	recount(t, "after TakeRowID exhaustion", txMax)
 
 	// CounterDeleted translates to TX_CONFLICT joined with CounterDeleted.
 	delLead := &deletedCounterLeader{deletedAt: 5}
 	txDel := New(newSnapshot(1), delLead, request(t))
-	_, err = txDel.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(tenant.BootstrapTypeID, "t1"))
+	_, err = txDel.TakeRowID(catalog.ObjectID(11), keyspace.ForTenant(typestest.TenantTypeID, "t1"))
 	wantReason(t, "TakeRowID after counter deletion", err, reasons.TxConflict)
 	var cd commitrequest.CounterDeleted
 	if !errors.As(err, &cd) || cd.Deleted != 5 {

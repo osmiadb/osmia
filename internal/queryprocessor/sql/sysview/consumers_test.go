@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // consumerViews writes the catalog of the Stream jobs and of its Consumer
@@ -29,7 +29,7 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 	}
 	s.object(t, catalog.PublicID, "w", w)
-	none, acme := keyspace.NoTenant(), keyspace.ForTenant(tenant.BootstrapTypeID, "acme")
+	none, acme := keyspace.NoTenant(), keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	for _, o := range []struct {
 		kt    keyspace.Tenant
 		pos   uint64

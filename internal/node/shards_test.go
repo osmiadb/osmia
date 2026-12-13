@@ -35,16 +35,36 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
-func distinctShardTenants(t *testing.T) (tenantA, tenantB tenant.Key, shardA, shardB string) {
+// tkTenant returns the tenant of the tenant ID id of the tenant type
+// tk_string in the catalog of p, which it creates when it does not exist.
+func tkTenant(t testing.TB, p *queryprocessor.Processor, id string) tenant.Key {
+	t.Helper()
+	if tn, err := p.ResolveTenant(t.Context(), "tk_string", id, "the tenant of the test"); err == nil {
+		return tn
+	}
+	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"}}, nil, nil); err != nil {
+		t.Fatalf("create the tenant type tk_string: %v", err)
+	}
+	tn, err := p.ResolveTenant(t.Context(), "tk_string", id, "the tenant of the test")
+	if err != nil {
+		t.Fatalf("resolve the tenant %q: %v", id, err)
+	}
+	return tn
+}
+
+// distinctShardTenants returns two tenants of the tenant type tk_string of
+// the catalog of p on two Data Shards, and the shards.
+func distinctShardTenants(t testing.TB, p *queryprocessor.Processor) (tenantA, tenantB tenant.Key, shardA, shardB string) {
 	t.Helper()
 	sm := shardmap.Default()
+	typeID := tkTenant(t, p, "x").TypeID()
 	for i := range 200 {
 		raw := fmt.Sprintf("tenant-%03d", i)
-		cand, err := tenant.ForBootstrap(raw)
+		cand, err := tenant.Parse(typeID, raw, "the tenant ID")
 		if err != nil {
-			t.Fatalf("parse tenant: %v", err)
+			t.Fatal(err)
 		}
-		sid := sm.ShardForTenant(testTenantType, raw)
+		sid := sm.ShardForTenant(typeID, raw)
 		if shardA == "" {
 			tenantA, shardA = cand, sid
 			continue
@@ -338,7 +358,7 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 			t.Fatalf("CREATE TABLE items: %v", err)
 		}
 
-		tenantA, tenantB, shardA, shardB := distinctShardTenants(t)
+		tenantA, tenantB, shardA, shardB := distinctShardTenants(t, lead)
 
 		// Catch up both shards first, then lock Alone on shard A to stall commits on shard A.
 		if err := n.router.CatchUpCatalog(t.Context(), 0, shardA, shardB); err != nil {
@@ -401,7 +421,7 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	}, nil, nil); err != nil {
 		t.Fatalf("DDL: %v", err)
 	}
-	tenantA, tenantB, shardA, shardB := distinctShardTenants(t)
+	tenantA, tenantB, shardA, shardB := distinctShardTenants(t, lead)
 	payload := strings.Repeat("x", 600)
 	for i := range 6 {
 		idVal := int64(i + 1)
@@ -518,7 +538,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("keyed global write: %v", err)
 		}
-		tenantA, tenantB, shardA, shardB := distinctShardTenants(t)
+		tenantA, tenantB, shardA, shardB := distinctShardTenants(t, lead)
 		for _, tc := range []struct {
 			tn  tenant.Key
 			key string
@@ -651,7 +671,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	}
 
 	// Write on tenantA to catch up shardA cleanly to lag 0 while other shards remain at lag 1.
-	tenantA, _, shardA, _ := distinctShardTenants(t)
+	tenantA, _, shardA, _ := distinctShardTenants(t, lead)
 	if _, err := executeTx(lead, t.Context(), tenantA, []queryprocessor.Step{
 		{SQL: "INSERT INTO m (id) VALUES (42)"},
 	}, nil, nil); err != nil {

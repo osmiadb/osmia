@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -842,5 +841,6 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 	})
 }
 
-// testTenantType is the tenant type of the tenants of the tests.
-const testTenantType = tenant.BootstrapTypeID
+// testTenantType is the tenant type of the tenants of the tests of the
+// events, which emit their events with no statement.
+const testTenantType = 7

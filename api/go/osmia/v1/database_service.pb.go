@@ -2520,7 +2520,7 @@ func (x *ExecuteCatalogTxResponse) GetReplayed() bool {
 
 type StartJobRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	Tenant         string                 `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"` // If omitted, the job does not specify a tenant ID.
+	Tenant         *TenantKey             `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"` // If omitted, the job does not specify a tenant.
 	Sql            string                 `protobuf:"bytes,2,opt,name=sql,proto3" json:"sql,omitempty"`       // One statement that begins with START JOB.
 	Params         map[string]*Value      `protobuf:"bytes,3,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	IdempotencyKey string                 `protobuf:"bytes,4,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
@@ -2561,11 +2561,11 @@ func (*StartJobRequest) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{38}
 }
 
-func (x *StartJobRequest) GetTenant() string {
+func (x *StartJobRequest) GetTenant() *TenantKey {
 	if x != nil {
 		return x.Tenant
 	}
-	return ""
+	return nil
 }
 
 func (x *StartJobRequest) GetSql() string {
@@ -2664,7 +2664,7 @@ func (x *StartJobResponse) GetReplayed() bool {
 
 type ControlJobRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Tenant        string                 `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"` // The tenant of a job of one tenant. Omit it for any other job.
+	Tenant        *TenantKey             `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"` // The tenant of a job of one tenant. Omit it for any other job.
 	Sql           string                 `protobuf:"bytes,2,opt,name=sql,proto3" json:"sql,omitempty"`       // One statement of the class job_control.
 	Params        map[string]*Value      `protobuf:"bytes,3,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
@@ -2701,11 +2701,11 @@ func (*ControlJobRequest) Descriptor() ([]byte, []int) {
 	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{40}
 }
 
-func (x *ControlJobRequest) GetTenant() string {
+func (x *ControlJobRequest) GetTenant() *TenantKey {
 	if x != nil {
 		return x.Tenant
 	}
-	return ""
+	return nil
 }
 
 func (x *ControlJobRequest) GetSql() string {
@@ -3291,9 +3291,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\adry_run\x18\x05 \x01(\bR\x06dryRun\"f\n" +
 	"\x18ExecuteCatalogTxResponse\x12.\n" +
 	"\aresults\x18\x01 \x03(\v2\x14.osmia.v1.StepResultR\aresults\x12\x1a\n" +
-	"\breplayed\x18\x02 \x01(\bR\breplayed\"\xde\x02\n" +
-	"\x0fStartJobRequest\x12\x16\n" +
-	"\x06tenant\x18\x01 \x01(\tR\x06tenant\x12\x10\n" +
+	"\breplayed\x18\x02 \x01(\bR\breplayed\"\xf3\x02\n" +
+	"\x0fStartJobRequest\x12+\n" +
+	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x10\n" +
 	"\x03sql\x18\x02 \x01(\tR\x03sql\x12=\n" +
 	"\x06params\x18\x03 \x03(\v2%.osmia.v1.StartJobRequest.ParamsEntryR\x06params\x12'\n" +
 	"\x0fidempotency_key\x18\x04 \x01(\tR\x0eidempotencyKey\x12B\n" +
@@ -3305,9 +3305,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value:\x028\x01\"E\n" +
 	"\x10StartJobResponse\x12\x15\n" +
 	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x1a\n" +
-	"\breplayed\x18\x02 \x01(\bR\breplayed\"\xca\x01\n" +
-	"\x11ControlJobRequest\x12\x16\n" +
-	"\x06tenant\x18\x01 \x01(\tR\x06tenant\x12\x10\n" +
+	"\breplayed\x18\x02 \x01(\bR\breplayed\"\xdf\x01\n" +
+	"\x11ControlJobRequest\x12+\n" +
+	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x10\n" +
 	"\x03sql\x18\x02 \x01(\tR\x03sql\x12?\n" +
 	"\x06params\x18\x03 \x03(\v2'.osmia.v1.ControlJobRequest.ParamsEntryR\x06params\x1aJ\n" +
 	"\vParamsEntry\x12\x10\n" +
@@ -3481,46 +3481,48 @@ var file_osmia_v1_database_service_proto_depIdxs = []int32{
 	18, // 46: osmia.v1.ExecuteCatalogTxRequest.statements:type_name -> osmia.v1.SqlStep
 	56, // 47: osmia.v1.ExecuteCatalogTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
 	21, // 48: osmia.v1.ExecuteCatalogTxResponse.results:type_name -> osmia.v1.StepResult
-	50, // 49: osmia.v1.StartJobRequest.params:type_name -> osmia.v1.StartJobRequest.ParamsEntry
-	56, // 50: osmia.v1.StartJobRequest.idempotency_ttl:type_name -> google.protobuf.Duration
-	51, // 51: osmia.v1.ControlJobRequest.params:type_name -> osmia.v1.ControlJobRequest.ParamsEntry
-	43, // 52: osmia.v1.ConsumeRequest.init:type_name -> osmia.v1.SubscribeInit
-	44, // 53: osmia.v1.ConsumeRequest.credit:type_name -> osmia.v1.PullCredit
-	46, // 54: osmia.v1.ConsumeResponse.message:type_name -> osmia.v1.DeliveredMessage
-	54, // 55: osmia.v1.DeliveredMessage.emitted_at:type_name -> google.protobuf.Timestamp
-	7,  // 56: osmia.v1.DeliveredMessage.tenant:type_name -> osmia.v1.TenantKey
-	52, // 57: osmia.v1.DeliveredMessage.headers:type_name -> osmia.v1.DeliveredMessage.HeadersEntry
-	56, // 58: osmia.v1.DeliveredMessage.ack_wait:type_name -> google.protobuf.Duration
-	2,  // 59: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 60: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 61: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 62: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 63: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	8,  // 64: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
-	17, // 65: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
-	10, // 66: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
-	42, // 67: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
-	31, // 68: osmia.v1.DatabaseService.Settle:input_type -> osmia.v1.SettleRequest
-	34, // 69: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
-	36, // 70: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
-	38, // 71: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
-	40, // 72: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
-	0,  // 73: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
-	9,  // 74: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
-	20, // 75: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
-	14, // 76: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
-	45, // 77: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
-	32, // 78: osmia.v1.DatabaseService.Settle:output_type -> osmia.v1.SettleResponse
-	35, // 79: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
-	37, // 80: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
-	39, // 81: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
-	41, // 82: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
-	1,  // 83: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
-	74, // [74:84] is the sub-list for method output_type
-	64, // [64:74] is the sub-list for method input_type
-	64, // [64:64] is the sub-list for extension type_name
-	64, // [64:64] is the sub-list for extension extendee
-	0,  // [0:64] is the sub-list for field type_name
+	7,  // 49: osmia.v1.StartJobRequest.tenant:type_name -> osmia.v1.TenantKey
+	50, // 50: osmia.v1.StartJobRequest.params:type_name -> osmia.v1.StartJobRequest.ParamsEntry
+	56, // 51: osmia.v1.StartJobRequest.idempotency_ttl:type_name -> google.protobuf.Duration
+	7,  // 52: osmia.v1.ControlJobRequest.tenant:type_name -> osmia.v1.TenantKey
+	51, // 53: osmia.v1.ControlJobRequest.params:type_name -> osmia.v1.ControlJobRequest.ParamsEntry
+	43, // 54: osmia.v1.ConsumeRequest.init:type_name -> osmia.v1.SubscribeInit
+	44, // 55: osmia.v1.ConsumeRequest.credit:type_name -> osmia.v1.PullCredit
+	46, // 56: osmia.v1.ConsumeResponse.message:type_name -> osmia.v1.DeliveredMessage
+	54, // 57: osmia.v1.DeliveredMessage.emitted_at:type_name -> google.protobuf.Timestamp
+	7,  // 58: osmia.v1.DeliveredMessage.tenant:type_name -> osmia.v1.TenantKey
+	52, // 59: osmia.v1.DeliveredMessage.headers:type_name -> osmia.v1.DeliveredMessage.HeadersEntry
+	56, // 60: osmia.v1.DeliveredMessage.ack_wait:type_name -> google.protobuf.Duration
+	2,  // 61: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 62: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 63: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 64: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 65: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	8,  // 66: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
+	17, // 67: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
+	10, // 68: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
+	42, // 69: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
+	31, // 70: osmia.v1.DatabaseService.Settle:input_type -> osmia.v1.SettleRequest
+	34, // 71: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
+	36, // 72: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
+	38, // 73: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
+	40, // 74: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
+	0,  // 75: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
+	9,  // 76: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
+	20, // 77: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
+	14, // 78: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
+	45, // 79: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
+	32, // 80: osmia.v1.DatabaseService.Settle:output_type -> osmia.v1.SettleResponse
+	35, // 81: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
+	37, // 82: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
+	39, // 83: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
+	41, // 84: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
+	1,  // 85: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
+	76, // [76:86] is the sub-list for method output_type
+	66, // [66:76] is the sub-list for method input_type
+	66, // [66:66] is the sub-list for extension type_name
+	66, // [66:66] is the sub-list for extension extendee
+	0,  // [0:66] is the sub-list for field type_name
 }
 
 func init() { file_osmia_v1_database_service_proto_init() }

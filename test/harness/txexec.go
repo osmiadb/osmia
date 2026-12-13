@@ -14,7 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // The checks run the statements of the load on the state that the
@@ -702,7 +701,7 @@ func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // t, which has a tenant column, and of their entries: of the indexes, of the
 // unique constraints, of the keys of the links, and of the row ID map.
 func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	scope := keyspace.ForTenant(tenant.BootstrapTypeID, tn).Scope()
+	scope := keyspace.ForTenant(t.TenantTypeID(), tn).Scope()
 	rows, err := keyspace.TableRowSpan(uint64(t.ID), scope)
 	if err != nil {
 		return nil, err
@@ -736,7 +735,7 @@ func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // the tables, the rows of the tenant with their entries, and the counters of
 // the tenant of its AUTO_INCREMENT columns.
 func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
-	scope := keyspace.ForTenant(tenant.BootstrapTypeID, tn).Scope()
+	scope := keyspace.ForTenant(tenantType, tn).Scope()
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err
@@ -744,7 +743,7 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	spans := []keyspace.Span{idempotency}
 	for _, id := range slices.Sorted(maps.Keys(b.m.tables)) {
 		t := b.m.tables[id]
-		if !t.HasTenant() {
+		if t.TenantTypeID() != tenantType {
 			continue
 		}
 		ts, err := tenantSpans(t, tn)
@@ -771,30 +770,14 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	return spans, nil
 }
 
-// statementTenant returns the tenant ID of the expression e of PURGE TENANT,
-// with the parameters params, in a batch with the tenant ID
-// batch, or with none when batch is "". It fails when the value is no tenant
-// ID, or another tenant ID than that of the batch.
-func statementTenant(e syntax.Expr, params []Value, batch string) (string, error) {
-	ev := evaluator{params: params}
-	o, err := ev.eval(e, types.Type{})
-	if err != nil {
-		return "", err
+// batchPurgedTenant returns the tenant ID that PURGE TENANT purges in a batch
+// with the tenant ID batch: the tenant of the batch. It fails for a batch
+// with no tenant, which cannot send PURGE TENANT.
+func batchPurgedTenant(batch string) (string, error) {
+	if batch == "" {
+		return "", errors.New("PURGE TENANT is in a batch without a tenant ID")
 	}
-	if !o.ok {
-		return "", &failError{fails: o.fails, what: "the tenant ID of the statement"}
-	}
-	if o.v.isNull() {
-		return "", errors.New("the tenant ID of the statement is NULL")
-	}
-	tn, ok := tenantOf(o.v)
-	if !ok {
-		return "", errors.New("the value of the statement is no tenant ID")
-	}
-	if batch != "" && tn != batch {
-		return "", fmt.Errorf("the statement names the tenant %s, and the batch has the tenant %s", tn, batch)
-	}
-	return tn, nil
+	return batch, nil
 }
 
 // run runs the statement s with the parameters params. It returns the rows
@@ -959,7 +942,7 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		})
 		return nil, nil
 	case *syntax.PurgeTenant:
-		tn, err := statementTenant(s.Tenant, params, b.tenant)
+		tn, err := batchPurgedTenant(b.tenant)
 		if err != nil {
 			return nil, err
 		}
@@ -1238,15 +1221,22 @@ func resultValue(v Value) Value {
 	return v
 }
 
-// tenantType is the tenant type of every tenant of the loads: the bootstrap
-// tenant type, which every table with a tenant column has.
-const tenantType = tenant.BootstrapTypeID
+// tenantTypeName is h_tenant, the tenant type of every tenant of the loads,
+// and tenantType its object ID. A load creates h_tenant before any other
+// object of its instance, so h_tenant has the first object ID that an
+// instance gives, after the namespace public. The check of the state finds
+// a load that breaks that order.
+const (
+	tenantTypeName        = "h_tenant"
+	tenantType     uint64 = uint64(catalog.PublicID) + 1
+)
 
-// requestTenant returns the tenant of a request with the tenant ID id, or nil
-// for an empty id: the request then has no tenant.
+// requestTenant returns the tenant of a request with the tenant ID id of the
+// tenant type h_tenant, or nil for an empty id: the request then has no
+// tenant.
 func requestTenant(id string) *osmiav1.TenantKey {
 	if id == "" {
 		return nil
 	}
-	return &osmiav1.TenantKey{Type: tenant.BootstrapTypeName, Id: id}
+	return &osmiav1.TenantKey{Type: tenantTypeName, Id: id}
 }

@@ -152,7 +152,7 @@ func TestDeleteFromDeadLettersDeletesTheEvents(t *testing.T) {
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
 		cl.execDDL(t,
-			sqlStep("CREATE STREAM jobs"),
+			sqlStep(createTKString), sqlStep("CREATE STREAM jobs"),
 			sqlStep("CREATE CONSUMER a ON jobs"),
 			sqlStep("CREATE CONSUMER b ON jobs"),
 		)
@@ -182,7 +182,7 @@ func TestDeleteFromDeadLettersDeletesTheEvents(t *testing.T) {
 		cl.checkTx(t, "", "SELECT type FROM dead_letters(b) ORDER BY dead_lettered_at", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
 		cl.checkTx(t, "", "SELECT type FROM jobs", typeColumn, typeRows("d1", "d2", "d3", "d4"), true)
 
-		counted(t, "a DELETE after a PURGE TENANT", cl.emitIn(t, "acme", sqlStep("PURGE TENANT 'acme'"), sqlStep("DELETE FROM dead_letters(public.a)"))[1:], 0)
+		counted(t, "a DELETE after a PURGE TENANT", cl.emitIn(t, "acme", sqlStep("PURGE TENANT"), sqlStep("DELETE FROM dead_letters(public.a)"))[1:], 0)
 		cl.checkTx(t, "acme", "SELECT type FROM dead_letters(a)", typeColumn, nil, true)
 		counted(t, "the DELETE with no WHERE", cl.emitIn(t, "", sqlStep("DELETE FROM dead_letters(a)")), 1)
 		counted(t, "the DELETE of an empty DLQ", cl.emitIn(t, "", sqlStep("DELETE FROM dead_letters(a)")), 0)

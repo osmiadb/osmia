@@ -217,16 +217,23 @@ type Column = bind.Column
 // Check checks that the RPC rpc can send the statement p, in a transaction
 // or a request with the tenant ID tn. It returns INVALID_REQUEST when it
 // cannot. The class of the kind of the statement decides the RPCs that can
-// send it, and whether a request with a tenant ID can.
+// send it, and whether a request with a tenant ID can. A statement of the
+// class of the tenant operations, such as PURGE TENANT, works on the tenant
+// of the request, so a request without a tenant cannot send it.
 func Check(p *syntax.Parsed, rpc statements.Rpc, tn tenant.Key) error {
 	kind := p.Statement.Kind()
 	class := kind.Class()
 	if !class.Sends(rpc) {
 		return notSendable(kind, rpc)
 	}
-	if _, ok := tn.Get(); ok && !class.TenantID() {
+	_, tenanted := tn.Get()
+	if tenanted && !class.TenantID() {
 		//msgcheck:allow the names of the kind and of its class are constants of the list of the statements, such as CREATE TABLE and DDL
 		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+"; send it in a request without a tenant ID")
+	}
+	if !tenanted && class == statements.PurgeTenant.Class() {
+		//msgcheck:allow the names of the kind and of its class are constants of the list of the statements, such as PURGE TENANT and Tenant operations
+		return dberr.New(reasons.InvalidRequest, "a request without a tenant cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+" and works on the tenant of the request; specify the tenant on the request")
 	}
 	return nil
 }
@@ -555,7 +562,7 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.TruncateTable:
 		return r.truncateTable(p)
 	case *plan.PurgeTenant:
-		return r.purgeTenant(p, env)
+		return r.purgeTenant()
 	case *plan.CreateSchema:
 		return r.createSchema(p)
 	case *plan.DropSchema:

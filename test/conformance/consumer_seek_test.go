@@ -148,7 +148,7 @@ func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, _ := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 1, ack_wait = '1 hour')"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 1, ack_wait = '1 hour')"))
 		cl.emitIn(t, "acme", emitStep("a1"), emitStep("a2"))
 		cl.emitIn(t, "beta", emitStep("b1"))
 		cl.emitIn(t, "", emitStep("n1"))

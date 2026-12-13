@@ -61,7 +61,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 // shards, whose views the end closed.
 func TestAQueryAcrossTheTenantsThatEndsAsItStartsFails(t *testing.T) {
 	n, lead := openLead(t)
-	ta, tb, _, _ := distinctShardTenants(t)
+	ta, tb, _, _ := distinctShardTenants(t, lead)
 	if err := runSQL(t, lead, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE kv (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"); err != nil {
 		t.Fatal(err)
 	}
@@ -72,12 +72,12 @@ func TestAQueryAcrossTheTenantsThatEndsAsItStartsFails(t *testing.T) {
 	}
 	n.meta.proc.EndInProgress(dberr.New(reasons.LeaderUnavailable, "the test ended the requests of Meta"))
 	var rows collectRows
-	err := lead.Query(t.Context(), tenant.Key{}, "SELECT id FROM kv", nil, &rows)
+	err := lead.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT id FROM kv", nil, &rows)
 	n.meta.proc.ResumeNew()
 	if reasonOf(err) != reasons.LeaderUnavailable {
 		t.Fatalf("a query across the tenants after Meta ended its requests = %v, want LEADER_UNAVAILABLE", err)
 	}
-	if err := lead.Query(t.Context(), tenant.Key{}, "SELECT id FROM kv", nil, &rows); err != nil {
+	if err := lead.Query(t.Context(), tenant.Key{}, "CROSS TENANT SELECT id FROM kv", nil, &rows); err != nil {
 		t.Fatalf("a query across the tenants after Meta resumed = %v", err)
 	}
 }

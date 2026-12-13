@@ -401,7 +401,7 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 			}
 			cuts = append(cuts, t)
 		case *syntax.PurgeTenant:
-			tn, err := statementTenant(s.Tenant, params, op.Request.Tenant)
+			tn, err := batchPurgedTenant(op.Request.Tenant)
 			if err != nil {
 				continue
 			}
@@ -1388,12 +1388,21 @@ func (c *txChecker) quietWindows() func(i int) (lo, hi logentry.LSN, ok bool) {
 // seen: TX-2 holds when the read returns each event of its tenant that the
 // index holds from lo to hi, and only events that it holds at some LSN from
 // lo to hi. Between them, the entries only delete events, and move the
-// scheduled events whose time came to the visible ones.
+// scheduled events whose time came to the visible ones. A read without a
+// tenant reads the events with no tenant, and a CROSS TENANT read the events
+// of every tenant.
 func (c *txChecker) checkQuietRead(i, j int, name string, scheduled bool, seen map[*committedEvent]bool, lo, hi logentry.LSN) {
 	sc := c.streams
 	op := c.ops[i]
+	cross := crossTenantRead(c.statements[i][j])
 	inScope := func(ce *committedEvent) bool {
-		return sc.names[ce.stream] == name && (op.Request.Tenant == "" || ce.event.HasTenant && ce.event.Tenant == op.Request.Tenant)
+		if sc.names[ce.stream] != name {
+			return false
+		}
+		if op.Request.Tenant == "" {
+			return ce.event.HasTenant == cross
+		}
+		return ce.event.HasTenant && ce.event.Tenant == op.Request.Tenant
 	}
 	through, in, what := (*committedEvent).heldThrough, (*committedEvent).heldIn, "the Stream holds"
 	if scheduled {
@@ -1414,6 +1423,14 @@ func (c *txChecker) checkQuietRead(i, j int, name string, scheduled bool, seen m
 			c.add("TX-2", "statement %d of operation %d reads the Stream %s after the load, and returns the event %s of the committed entry at LSN %d, which no index of the read holds from LSN %d to LSN %d", j, op.ID, name, ce.tag(), ce.lsn, lo, hi)
 		}
 	}
+}
+
+// crossTenantRead reports whether the statement s is a CROSS TENANT query,
+// which reads the rows and the events of every tenant, and none with no
+// tenant.
+func crossTenantRead(s syntax.Statement) bool {
+	q, ok := s.(*syntax.Query)
+	return ok && q.CrossTenant
 }
 
 // describeTxTenant returns the tenant ID tn of a transaction, or "" for

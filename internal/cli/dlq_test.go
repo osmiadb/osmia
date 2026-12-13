@@ -188,6 +188,9 @@ func TestDLQRefusesWrongArgumentsBeforeItSends(t *testing.T) {
 		{"dlq", "delete", "w", "--yes", "--token", "x"},
 		{"dlq", "delete", "w"},
 		{"dlq", "delete", "w", "--yes=false"},
+		{"dlq", "delete", "w", "--yes", "--tenant", "acme"},
+		{"dlq", "delete", "w", "--yes", "--tenant", ":acme"},
+		{"dlq", "delete", "w", "--yes", "--tenant", "tk:"},
 	} {
 		r := runDLQCommand(t.Context(), append(args, "--addr", addr), "y\n", false, nil)
 		if r.code != clidefs.ExitCode3 || r.stdout != "" || !strings.HasPrefix(r.stderr, "osmia ") {
@@ -225,7 +228,7 @@ func TestDLQDryRunWritesTheSummary(t *testing.T) {
 		summaryRow("beta", "TERM", 4, 40),
 	}}
 	addr := startFakeDLQ(t, f)
-	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "app.w", "--dry-run", "--limit", "5", "--where", "type = 'x' -- a comment", "--format", "json", "--tag", "ops", "--tenant", "acme", "--addr", addr}, "", false, nil)
+	r := runDLQCommand(t.Context(), []string{"dlq", "redrive", "app.w", "--dry-run", "--limit", "5", "--where", "type = 'x' -- a comment", "--format", "json", "--tag", "ops", "--tenant", "tk:acme", "--addr", addr}, "", false, nil)
 	r.want(t, clidefs.ExitCode0)
 	want := `{"consumer":"app.w","action":"redrive","dry_run":true,"matched":10,"total":5,"breakdown":[` +
 		`{"tenant":null,"dead_letter_reason":"TERM","count":2},{"tenant":"acme","dead_letter_reason":"MAX_DELIVER","count":3},` +

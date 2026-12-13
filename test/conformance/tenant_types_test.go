@@ -128,7 +128,7 @@ func TestAlterTableKeepsTheTenantOfEachRow(t *testing.T) {
 				sqlStep("ALTER TABLE fresh ALTER COLUMN s SET DATA TYPE tk_string"),
 			)
 			cl.batchIn(t, "a", sqlStep("INSERT INTO notes (id, s, k) VALUES (1, 'x', 'y')"))
-			cl.checkQueryIn(t, "", "SELECT org, id FROM notes", []*osmiav1.Column{{Name: "org", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}},
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT org, id FROM notes", []*osmiav1.Column{{Name: "org", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}},
 				[]*osmiav1.Row{values(stringValue("a"), int64Value(1))}, false)
 		},
 	})

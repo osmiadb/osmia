@@ -53,7 +53,7 @@ func (r *run) resolvePathTarget(p *bind.Path, tenantID string) (access.Table, er
 		if tenantID == "" {
 			return access.Table{}, fmt.Errorf("the path %s reads the table %s of every tenant with no tenant ID", p.Name, t.Name)
 		}
-		id, err := tenant.ForBootstrap(tenantID)
+		id, err := tenant.Parse(p.Target.Def.TenantTypeID(), tenantID, "the tenant ID")
 		if err != nil {
 			return access.Table{}, err
 		}

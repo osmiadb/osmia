@@ -101,8 +101,8 @@ func TestSQLPaginationNonInteractiveQueryAndBeginCommit(t *testing.T) {
 	setup := createAccounts + "; " + createTKString + "; " + createInvoices + "; " +
 		"INSERT INTO accounts (id, owner) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');"
 	sqlCLI(t, s, "", "-c", setup).wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "t1", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 10), (2, 20), (3, 30);").wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "t2", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 100), (2, 200), (3, 300);").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:t1", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 10), (2, 20), (3, 30);").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:t2", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 100), (2, 200), (3, 300);").wantExit(t, 0)
 
 	// Multi-page SELECT via -c, -f, and stdin in JSON format.
 	querySQL := "SELECT id, owner FROM accounts ORDER BY id;"
@@ -159,7 +159,7 @@ func TestSQLPaginationNonInteractiveQueryAndBeginCommit(t *testing.T) {
 
 	// --tenant preserved across every page of Query.
 	t.Run("tenant query", func(t *testing.T) {
-		r := sqlCLI(t, s, "", "--tenant", "t1", "--page-size", "1", "--format", "json", "-c", "SELECT id, amount FROM invoices ORDER BY id")
+		r := sqlCLI(t, s, "", "--tenant", "tk_string:t1", "--page-size", "1", "--format", "json", "-c", "SELECT id, amount FROM invoices ORDER BY id")
 		r.wantExit(t, 0)
 		var amounts []any
 		for _, rec := range r.jsonRecords(t) {
@@ -176,7 +176,7 @@ func TestSQLPaginationNonInteractiveQueryAndBeginCommit(t *testing.T) {
 			"INSERT INTO invoices (id, amount) VALUES (4, 400); " +
 			"SELECT id, amount FROM invoices ORDER BY id; " +
 			"COMMIT;"
-		r := sqlCLI(t, s, "", "--page-size", "2", "--format", "json", "-c", script)
+		r := sqlCLI(t, s, "", "--tenant", "tk_string:t2", "--page-size", "2", "--format", "json", "-c", script)
 		r.wantExit(t, 0)
 		var amounts []any
 		for _, rec := range r.jsonRecords(t) {
@@ -219,7 +219,7 @@ func TestSQLPaginationPageTokenResume(t *testing.T) {
 
 	cl.execDDL(t, sqlStep(createAccounts), sqlStep(createTKString), sqlStep(createInvoices))
 	cl.batch(t, sqlStep("INSERT INTO accounts (id, owner) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')"))
-	sqlCLI(t, s, "", "--tenant", "t1", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 10), (2, 20), (3, 30)").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:t1", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 10), (2, 20), (3, 30)").wantExit(t, 0)
 
 	querySQL := "SELECT id, owner FROM accounts ORDER BY id"
 	out, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Sql: querySQL, PageSize: 2})
@@ -259,7 +259,7 @@ func TestSQLPaginationPageTokenResume(t *testing.T) {
 	if outInv.code != 0 || p1Inv.GetNextPageToken() == "" {
 		t.Fatalf("initial tenant QueryPage failed: out=%+v", outInv)
 	}
-	rTenOK := sqlCLI(t, s, "", "--tenant", "t1", "--page-size", "1", "--page-token", p1Inv.GetNextPageToken(), "-c", invSQL)
+	rTenOK := sqlCLI(t, s, "", "--tenant", "tk_string:t1", "--page-size", "1", "--page-token", p1Inv.GetNextPageToken(), "-c", invSQL)
 	rTenOK.wantExit(t, 0)
 	var amounts []any
 	for _, rec := range rTenOK.jsonRecords(t) {
@@ -268,7 +268,7 @@ func TestSQLPaginationPageTokenResume(t *testing.T) {
 	if want := []any{20.0, 30.0}; !slices.Equal(amounts, want) {
 		t.Errorf("tenant resume amounts = %v, want %v", amounts, want)
 	}
-	rTenBad := sqlCLI(t, s, "", "--tenant", "t2", "--page-size", "1", "--page-token", p1Inv.GetNextPageToken(), "-c", invSQL)
+	rTenBad := sqlCLI(t, s, "", "--tenant", "tk_string:t2", "--page-size", "1", "--page-token", p1Inv.GetNextPageToken(), "-c", invSQL)
 	rTenBad.wantExit(t, 1)
 	if strings.Contains(rTenBad.stderr, p1Inv.GetNextPageToken()) {
 		t.Errorf("raw page_token leaked in stderr on tenant mismatch: %q", rTenBad.stderr)

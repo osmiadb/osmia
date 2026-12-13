@@ -428,18 +428,22 @@ func dlqSelection(rng *rand.Rand) string {
 
 // consumerFinalReads returns the Queries that read the tables of the
 // effects, without a tenant ID and with each tenant ID of tenants, the
-// Streams of the Consumers, the DLQ of each Consumer, and the events in
-// process.
+// Streams of the Consumers and the DLQ of each Consumer, without a tenant ID
+// and with CROSS TENANT, and the events in process.
 func consumerFinalReads(tenants []string) []txOp {
 	ops := []txOp{{method: MethodQuery, steps: []Step{selectAll(cwTable)}}}
 	for _, tn := range tenants {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{selectAll(cwTenantTable)}})
 	}
 	for _, s := range consumerStreams {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + s.name}}})
+		ops = append(ops,
+			txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + s.name}}},
+			txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
 	}
 	for _, c := range consumerSpecs {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM dead_letters(" + c.name + ")"}}})
+		ops = append(ops,
+			txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM dead_letters(" + c.name + ")"}}},
+			txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.name + ")"}}})
 	}
 	return append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: inflightRead}}})
 }

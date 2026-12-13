@@ -182,16 +182,21 @@ func (a ticketAdjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenan
 	return a.raw.WaitRefTickets(ctx, tn)
 }
 
-// testRef is the projection of the SHARED tables of startTwoShards: the
-// state of the Global Shard itself, with a history of its writes that stays
-// empty, so a SHARED read of the tests conflicts with no write of the Global
-// Shard.
-type testRef struct {
-	router  *twoShardRouter
-	history *adjudicator.CommitHistory
+func (a ticketAdjudicator) WaitAllRefTickets(ctx context.Context) error {
+	if a.before != nil {
+		a.before()
+	}
+	return a.raw.WaitAllRefTickets(ctx)
 }
 
-func (r testRef) global() *Processor { return r.router.global.proc }
+// testRef is the projection of the SHARED tables of startTwoShards and of
+// newMultiEnv: the state of the Global Shard itself, with a history of its
+// writes that stays empty, so a SHARED read of the tests conflicts with no
+// write of the Global Shard.
+type testRef struct {
+	global  func() *Processor
+	history *adjudicator.CommitHistory
+}
 
 func (r testRef) ReadIndex(ctx context.Context) (logentry.LSN, error) {
 	lsn, err := r.global().readLSN(ctx)
@@ -279,7 +284,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	}
 
 	gProc := makeShard(shardmap.GlobalID, twoShards{}, nil)
-	tProc := makeShard("shard_1", c, testRef{router: router, history: adjudicator.NewCommitHistory(0)})
+	tProc := makeShard("shard_1", c, testRef{global: func() *Processor { return router.global.proc }, history: adjudicator.NewCommitHistory(0)})
 	router.global = twoShardEntry{id: shardmap.GlobalID, proc: gProc}
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 
@@ -299,11 +304,6 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 }
 
 func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *testing.T) {
-	tn, err := tenant.ForBootstrap("acme")
-	if err != nil {
-		t.Fatalf("tenant.Parse: %v", err)
-	}
-
 	// Case 1: Fail all 3 concurrent runs + 1 runAloneBatch run -> 2nd runAloneBatch succeeds!
 	var wrapper *sharedConflictAdjudicator
 	_, tProc, _ := startTwoShardHarness(t, func(a *adjudicator.Adjudicator) Adjudicator {
@@ -311,6 +311,10 @@ func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *te
 		wrapper.remaining.Store(concurrentRuns + 1)
 		return wrapper
 	})
+	tn, err := tkString(tProc, "acme")
+	if err != nil {
+		t.Fatalf("tenant.Parse: %v", err)
+	}
 	res, err := executeTx(tProc, t.Context(), tn, []Step{
 		{SQL: "SELECT lim FROM plans WHERE id = 1"},
 		{SQL: "INSERT INTO items (id, v) VALUES (1, 10)"},
@@ -359,11 +363,11 @@ func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *te
 }
 
 func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
-	tn, err := tenant.ForBootstrap("acme")
+	gProc, tProc, router := startTwoShardHarness(t, nil)
+	tn, err := tkString(tProc, "acme")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}
-	gProc, tProc, router := startTwoShardHarness(t, nil)
 
 	// Give shard_1 a data entry at LSN 3 so both shards produce identical
 	// catalog version LSN 4 when ALTER TABLE runs locally in this 2-shard harness.

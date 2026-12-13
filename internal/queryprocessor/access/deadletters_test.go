@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 const dlqConsumerID = 88
@@ -38,7 +39,7 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 	tid, has := kt.ID()
 	for seq := uint64(1); seq <= 5; seq++ {
 		id := dlqEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, Type: "d", HasTenant: has, TenantTypeID: tenant.BootstrapTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: 99, EmittedAt: 1, VisibleAt: 1, Type: "d", HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -85,7 +86,7 @@ func newDLQTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (schedMem
 // events of a tenant are in the order of the time of their move, and of
 // their event IDs at one time.
 func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
-	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "acme")
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	tx, d := newDLQTxn(t, 1, kt)
 	var rows [][]types.Value
 	err := ScanDeadLetters(tx, nil, pageStatement(t), d, false, kt, func(values []types.Value) error {
@@ -126,9 +127,10 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 
 // A read of the DLQ of every tenant finds the tenants by the keys of their
 // oldest events in the DLQ, and reads the DLQ of each, recording the range
-// of the keys of the oldest events and the DLQ of each tenant.
+// of the keys of the oldest events and the DLQ of each tenant. It reads no
+// event with no tenant.
 func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
-	a, none := keyspace.ForTenant(tenant.BootstrapTypeID, "a"), keyspace.NoTenant()
+	a, none := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.NoTenant()
 	tx, d := newDLQTxn(t, 1, a, none)
 	var got []string
 	err := ScanDeadLetters(tx, nil, pageStatement(t), d, true, keyspace.Tenant{}, func(values []types.Value) error {
@@ -142,11 +144,11 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 10 {
-		t.Errorf("the read of every tenant gave %v, want the 5 events of each of the 2 tenants", got)
+	if len(got) != 5 || slices.ContainsFunc(got, func(s string) bool { return strings.HasPrefix(s, "NULL/") }) {
+		t.Errorf("the read of every tenant gave %v, want the 5 events of the tenant a", got)
 	}
-	if len(tx.recordedRanges) != 3 {
-		t.Errorf("the read recorded %d ranges, want the keys of the oldest events and the DLQ of each tenant", len(tx.recordedRanges))
+	if len(tx.recordedRanges) != 2 {
+		t.Errorf("the read recorded %d ranges, want the keys of the oldest events and the DLQ of the tenant", len(tx.recordedRanges))
 	}
 }
 
@@ -207,7 +209,7 @@ func TestScanDeadLetterPageCountsTheSizeOfEachEvent(t *testing.T) {
 // or the end of the range. A boundary of dead_lettered_at and event_id
 // orders the events of one time by event ID.
 func TestScanDeadLetterPageRecordsTheTouchedSpan(t *testing.T) {
-	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "a")
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
 		k, err := keyspace.ConsumerDLQKey(dlqConsumerID, kt, dlqAt[seq], dlqEventID(seq))
 		if err != nil {

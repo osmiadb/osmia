@@ -126,8 +126,8 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 
 		return []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-				{SQL: createMarkerTable},
 				{SQL: createTenantType},
+				{SQL: createMarkerTable},
 				{SQL: createTenantMarkerTable},
 				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k)) SHARED"},
 				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -216,8 +216,8 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 
 		return []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-				{SQL: createMarkerTable},
 				{SQL: createTenantType},
+				{SQL: createMarkerTable},
 				{SQL: createTenantMarkerTable},
 				{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, w STRING, PRIMARY KEY (a, b)) TENANT KEY (g)"},
 				{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), LINK l1 (a, b) TO cp) TENANT KEY (g)"},

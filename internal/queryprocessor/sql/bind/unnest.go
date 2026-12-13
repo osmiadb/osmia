@@ -52,7 +52,7 @@ type DeadLetters struct {
 	Schema, Object string
 	// Tenant is the tenant ID of the transaction, or the zero ID when it has
 	// none. Every is true when the statement reads the DLQ of every tenant:
-	// a Query without a tenant ID.
+	// a CROSS TENANT query.
 	Tenant tenant.Key
 	Every  bool
 	// As is the name of the item of FROM: the name that AS gives, or else
@@ -567,21 +567,24 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 }
 
 // deadLetters returns the DLQ of the Consumer name, written at the offset
-// pos, as the statement reads it: of the tenant of the transaction, or of
-// every tenant for a Query without a tenant ID. The statement uses the
+// pos, as the statement reads it: of the tenant of the transaction, of the
+// events with no tenant for a request without a tenant, or of every tenant
+// for a CROSS TENANT query, whose target the DLQ is. The statement uses the
 // definition of the Consumer.
 func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, error) {
 	def, _, schema, err := consumer(name, b.catalog.Uses)
 	if err != nil {
 		return nil, at(err, pos)
 	}
-	_, tenanted := b.tenant.Get()
+	if b.cross {
+		b.crossTargets++
+	}
 	return &DeadLetters{
 		DeadLetters: catalog.DeadLetters{Consumer: def},
 		Schema:      schema,
 		Object:      name.Name.Name,
 		Tenant:      b.tenant,
-		Every:       b.query && !tenanted,
+		Every:       b.cross,
 	}, nil
 }
 

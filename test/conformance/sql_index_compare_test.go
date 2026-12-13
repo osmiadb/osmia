@@ -210,8 +210,8 @@ func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
 			}
 
 			runTxOverlay(gShared, "")
-			runTxOverlay(gTen1, "t1")
-			runTxOverlay(gTen2, "t2")
+			runTxOverlay(gTen1, ofType(querygen.IndexTenantType, "t1"))
+			runTxOverlay(gTen2, ofType(querygen.IndexTenantType, "t2"))
 
 			// Cross-tenant Query reads (no tenant ID) must match between Indexed
 			// and Plain twins across all populated tenants.
@@ -322,7 +322,7 @@ func TestIndexesMatchPlainInInteractiveTransactions(t *testing.T) {
 		}
 
 		runInteractive(gShared, "")
-		runInteractive(gTen, "t1")
+		runInteractive(gTen, ofType(querygen.IndexTenantType, "t1"))
 	}))
 }
 

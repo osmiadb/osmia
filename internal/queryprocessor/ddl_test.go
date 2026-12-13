@@ -481,7 +481,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE tenanted (tn tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
-	ta, err := tenant.ForBootstrap("a")
+	ta, err := tkString(l, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -572,7 +572,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		"UPDATE tenanted SET name = 'y' WHERE id = 1",
 		"DELETE FROM tenanted WHERE id = 1",
 		"TRUNCATE TABLE tenanted",
-		"PURGE TENANT 'a'",
+		"PURGE TENANT",
 		"SELECT * FROM system.table_tenants",
 		"EXPLAIN SELECT * FROM tenanted",
 	} {
@@ -580,13 +580,16 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		wantInvalid("no-tenant ExecuteTx "+sql, err, "0")
 	}
 
-	// 7. No-tenant Query allows CROSS TENANT SELECT / EXPLAIN SELECT, rejects EXPLAIN DML on TENANT KEY.
-	if got := query(t, l, "SELECT * FROM tenanted"); len(got.Rows) != 1 {
+	// 7. No-tenant Query allows CROSS TENANT SELECT / EXPLAIN SELECT, rejects a SELECT
+	// of a TENANT KEY table without CROSS TENANT and EXPLAIN DML on TENANT KEY.
+	if got := query(t, l, "CROSS TENANT SELECT * FROM tenanted"); len(got.Rows) != 1 {
 		t.Errorf("CROSS TENANT Query returned %d rows, want 1", len(got.Rows))
 	}
-	if got := query(t, l, "EXPLAIN SELECT * FROM tenanted"); len(got.Rows) != 1 {
+	if got := query(t, l, "EXPLAIN CROSS TENANT SELECT * FROM tenanted"); len(got.Rows) != 1 {
 		t.Errorf("CROSS TENANT EXPLAIN SELECT returned %d rows, want 1", len(got.Rows))
 	}
+	err = l.Query(t.Context(), tenant.Key{}, "SELECT * FROM tenanted", nil, &queryRows{})
+	wantInvalid("no-tenant Query tenanted", err, "")
 	err = l.Query(t.Context(), tenant.Key{}, "EXPLAIN INSERT INTO tenanted (tn, id, name) VALUES ('a', 2, 'x')", nil, &queryRows{})
 	wantInvalid("no-tenant Query EXPLAIN INSERT tenanted", err, "")
 }

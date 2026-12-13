@@ -731,6 +731,11 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 	case !queryOnly:
 		choice = rng.IntN(9)
 	}
+	// A Query without a tenant reads the tables with a tenant column of the
+	// choices from 9 on, but the SHARED table of 20, across the tenants.
+	if tn == "" && choice >= 9 && choice != 20 {
+		g.w("CROSS TENANT ")
+	}
 	switch choice {
 	case 0:
 		g.w("SELECT c.id, c.p, c.pl.u, c.pl.c FROM ", ncTable, " AS c")
@@ -858,11 +863,15 @@ func (p *planner) ruleRead(rng *rand.Rand, tn string, queryOnly bool) Step {
 }
 
 // ruleFinalReads returns the Queries that read every table of the rules
-// after the load.
+// after the load, with CROSS TENANT for the tables with a tenant column.
 func ruleFinalReads() []txOp {
 	ops := make([]txOp, 0, len(ruleTables))
 	for _, name := range ruleTables {
-		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
+		step := selectAll(name)
+		if slices.Contains(ruleTenantTables, name) {
+			step.SQL = "CROSS TENANT " + step.SQL
+		}
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{step}})
 	}
 	return ops
 }

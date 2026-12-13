@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"strconv"
@@ -45,6 +46,44 @@ func (c *client) failsIn(t *testing.T, tenant string, want failure, steps ...*os
 		want.metadata["stepIndex"] = strconv.Itoa(len(steps) - 1)
 	}
 	checkFailure(t, "ExecuteTx of "+steps[len(steps)-1].GetSql()+" with the tenant "+strconv.Quote(tenant), got, want)
+}
+
+// checkEveryEvent runs the query sql of the events of a Stream, of a DLQ,
+// or of the scheduled events, with the parameters params, with Query
+// without a tenant, which reads the events with no tenant, and with CROSS
+// TENANT, which reads the events of every tenant. It fails the test when
+// the rows of the first and then the rows of the second are not want, in
+// their order when ordered is true. An ordered sql sorts the events with no
+// tenant first.
+func (c *client) checkEveryEvent(t *testing.T, sql string, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool, params ...*osmiav1.Value) {
+	t.Helper()
+	var rows []*osmiav1.Row
+	var cols []*osmiav1.Column
+	for _, q := range []string{sql, "CROSS TENANT " + sql} {
+		got, res := c.query(t, &osmiav1.QueryRequest{Sql: q, Params: paramsOf(params...)})
+		if got.code != 0 {
+			t.Fatalf("Query of %s = %v, want the rows", q, got)
+		}
+		cols = res.GetColumns()
+		rows = append(rows, res.GetRows()...)
+	}
+	checkRowSet(t, "Query of "+sql+" without a tenant and with CROSS TENANT", cols, rows, columns, want, ordered)
+}
+
+// batchFailsIn runs the statements steps in one batch with the tenant
+// tenant, and fails the test when the request does not fail with want
+// before its statements, with no index of a statement.
+func (c *client) batchFailsIn(t *testing.T, tenant string, want failure, steps ...*osmiav1.SqlStep) {
+	t.Helper()
+	checkFailure(t, "ExecuteTx of "+steps[0].GetSql()+" with the tenant "+strconv.Quote(tenant), c.executeTx(t, inTenant(tenant, steps...)), want)
+}
+
+// queryFailsIn runs the query sql with Query and the tenant tenant, and
+// fails the test when the request does not fail with want.
+func (c *client) queryFailsIn(t *testing.T, tenant, sql string, want failure) {
+	t.Helper()
+	got, _ := c.query(t, &osmiav1.QueryRequest{Sql: sql, Tenant: tenantKey(tenant)})
+	checkFailure(t, "Query of "+sql+" with the tenant "+strconv.Quote(tenant), got, want)
 }
 
 // checkIn runs the query sql in a batch and with Query, both with the tenant
@@ -107,11 +146,10 @@ func invoice(tenant string, id, amount int64) *osmiav1.Row {
 // A transaction with a tenant ID reads and writes only the rows of its
 // tenant in a table with TENANT KEY: SELECT, UPDATE, DELETE, and TRUNCATE
 // TABLE see no row of another tenant, and the primary key is unique in each
-// tenant. INSERT fills
-// the tenant column that it does not name with the tenant ID. A transaction
-// and a query without a tenant ID read and write the rows of every tenant,
-// and ORDER BY orders them over the tenants. Every transaction reads and
-// writes each row of a table without TENANT KEY. An INT64 or a UINT64
+// tenant. INSERT fills the tenant column that it does not name with the
+// tenant ID. A CROSS TENANT query reads the rows of every tenant, and ORDER
+// BY orders them over the tenants. A transaction without a tenant ID reads
+// and writes each row of a table without TENANT KEY. An INT64 or a UINT64
 // tenant column has the tenant ID of its decimal, so a tenant ID with a
 // leading 0 is no tenant of its rows.
 func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T) {
@@ -128,11 +166,10 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"), sqlStep("INSERT INTO invoices (tenant_id, id, amount) VALUES ('b', 4, 40)"))
 
 			// The keys put the rows of a before the rows of b, and ORDER BY
-			// orders the rows of both by id. Query without a tenant ID reads
-			// CROSS TENANT.
+			// orders the rows of both by id.
 			ids := []*osmiav1.Column{{Name: "id", Type: "INT64"}}
-			cl.checkQueryIn(t, "", "SELECT id FROM invoices ORDER BY id", ids, int64Rows(1, 2, 3, 4), true)
-			cl.checkQueryIn(t, "", "SELECT id FROM invoices ORDER BY id LIMIT 2", ids, int64Rows(1, 2), true)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT id FROM invoices ORDER BY id", ids, int64Rows(1, 2, 3, 4), true)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT id FROM invoices ORDER BY id LIMIT 2", ids, int64Rows(1, 2), true)
 
 			// The primary key is unique in each tenant.
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 300)"))
@@ -142,7 +179,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 20), invoice("a", 3, 30)}, false)
 			cl.checkIn(t, "b", "SELECT * FROM invoices WHERE id = 3", invoicesColumns, []*osmiav1.Row{invoice("b", 3, 300)}, false)
 			cl.checkIn(t, "c", "SELECT * FROM invoices", invoicesColumns, nil, false)
-			cl.checkQueryIn(t, "", "SELECT * FROM invoices WHERE id = 3", invoicesColumns, []*osmiav1.Row{invoice("a", 3, 30), invoice("b", 3, 300)}, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices WHERE id = 3", invoicesColumns, []*osmiav1.Row{invoice("a", 3, 30), invoice("b", 3, 300)}, false)
 
 			res := cl.batchIn(t, "a", sqlStep("UPDATE invoices SET amount = amount + 1"), sqlStep("UPDATE invoices SET amount = amount + 1 WHERE id = 1"))
 			if res[0].GetCount() != 2 || res[1].GetCount() != 0 {
@@ -154,9 +191,10 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			if res := cl.batchIn(t, "a", sqlStep("UPDATE invoices SET amount = 0 WHERE id <= 2")); res[0].GetCount() != 1 {
 				t.Errorf("the UPDATE of tenant a has the count %d, want 1", res[0].GetCount())
 			}
-			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 0), invoice("a", 3, 31), invoice("b", 1, 10), invoice("b", 4, 40)}, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 0), invoice("a", 3, 31), invoice("b", 1, 10), invoice("b", 4, 40)}, false)
 
-			// A table without TENANT KEY is shared and written/read without a tenant ID.
+			// A transaction without a tenant ID reads and writes a table
+			// without TENANT KEY.
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
 			if res := cl.batch(t, sqlStep("UPDATE plans SET name = 'pro'")); res[0].GetCount() != 1 {
 				t.Errorf("the UPDATE of the shared table has the count %d, want 1", res[0].GetCount())
@@ -166,28 +204,28 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 
 			// An INT64 tenant column, which is also in the primary key.
 			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_int64 AS INT64"), sqlStep("CREATE TABLE members (org tk_int64, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"))
-			cl.batchIn(t, "7", sqlStep("INSERT INTO members (id) VALUES (1)"))
-			cl.batchIn(t, "-7", sqlStep("INSERT INTO members (id) VALUES (1)"))
+			cl.batchIn(t, ofType("tk_int64", "7"), sqlStep("INSERT INTO members (id) VALUES (1)"))
+			cl.batchIn(t, ofType("tk_int64", "-7"), sqlStep("INSERT INTO members (id) VALUES (1)"))
 			members := []*osmiav1.Column{{Name: "org", Type: "public.tk_int64"}, {Name: "id", Type: "INT64"}}
-			cl.checkIn(t, "7", "SELECT * FROM members", members, []*osmiav1.Row{values(int64Value(7), int64Value(1))}, false)
-			cl.checkIn(t, "007", "SELECT * FROM members", members, nil, false)
-			cl.checkQueryIn(t, "", "SELECT * FROM members", members, []*osmiav1.Row{values(int64Value(7), int64Value(1)), values(int64Value(-7), int64Value(1))}, false)
+			cl.checkIn(t, ofType("tk_int64", "7"), "SELECT * FROM members", members, []*osmiav1.Row{values(int64Value(7), int64Value(1))}, false)
+			nonCanonical := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
+			cl.queryFailsIn(t, ofType("tk_int64", "007"), "SELECT * FROM members", nonCanonical)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM members", members, []*osmiav1.Row{values(int64Value(7), int64Value(1)), values(int64Value(-7), int64Value(1))}, false)
 
 			// A UINT64 tenant column: the tenant ID is its decimal without
 			// leading zeros, up to the largest UINT64.
 			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_uint64 AS UINT64"), sqlStep("CREATE TABLE devices (org tk_uint64, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"))
-			cl.batchIn(t, "18446744073709551615", sqlStep("INSERT INTO devices (id) VALUES (1)"))
-			cl.batchIn(t, "7", sqlStep("INSERT INTO devices (org, id) VALUES ($p1, 2)", uint64Value(7)))
+			cl.batchIn(t, ofType("tk_uint64", "18446744073709551615"), sqlStep("INSERT INTO devices (id) VALUES (1)"))
+			cl.batchIn(t, ofType("tk_uint64", "7"), sqlStep("INSERT INTO devices (org, id) VALUES ($p1, 2)", uint64Value(7)))
 			devices := []*osmiav1.Column{{Name: "org", Type: "public.tk_uint64"}, {Name: "id", Type: "INT64"}}
-			cl.checkIn(t, "18446744073709551615", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(math.MaxUint64), int64Value(1))}, false)
-			cl.checkIn(t, "7", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(7), int64Value(2))}, false)
-			cl.checkIn(t, "007", "SELECT * FROM devices", devices, nil, false)
-			cl.failsIn(t, "007", failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO devices (id) VALUES (3)"))
-			cl.failsIn(t, "-7", failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO devices (id) VALUES (3)"))
+			cl.checkIn(t, ofType("tk_uint64", "18446744073709551615"), "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(math.MaxUint64), int64Value(1))}, false)
+			cl.checkIn(t, ofType("tk_uint64", "7"), "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(7), int64Value(2))}, false)
+			cl.queryFailsIn(t, ofType("tk_uint64", "007"), "SELECT * FROM devices", nonCanonical)
+			cl.batchFailsIn(t, ofType("tk_uint64", "-7"), nonCanonical, sqlStep("INSERT INTO devices (id) VALUES (3)"))
 
 			// TRUNCATE TABLE removes the rows of the tenant alone.
 			cl.batchIn(t, "b", sqlStep("TRUNCATE TABLE invoices"))
-			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 0), invoice("a", 3, 31)}, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 0), invoice("a", 3, 31)}, false)
 
 			// The rows stay apart after the server starts again.
 			if c.configuration == configSingleNode {
@@ -232,8 +270,9 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 
 			cl.failsIn(t, "a", mismatch, sqlStep("INSERT INTO invoices (tenant_id, id, amount) VALUES ('b', 3, 30)"))
 			cl.failsIn(t, "a", mismatch, sqlStep("INSERT INTO invoices (tenant_id, id, amount) VALUES ($p1, 3, 30)", stringValue("ab")))
-			cl.failsIn(t, "007", mismatch, sqlStep("INSERT INTO members (id) VALUES (1)"))
-			cl.failsIn(t, "7", mismatch, sqlStep("INSERT INTO members (org, id) VALUES (8, 1)"))
+			cl.batchFailsIn(t, ofType("tk_int64", "007"), failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep("INSERT INTO members (id) VALUES (1)"))
+			cl.failsIn(t, ofType("tk_int64", "7"), mismatch, sqlStep("INSERT INTO members (org, id) VALUES (8, 1)"))
+			cl.failsIn(t, "a", invalidRequest, sqlStep("INSERT INTO members (org, id) VALUES (8, 1)"))
 
 			cl.failsIn(t, "a", invalidRequest, sqlStep("UPDATE invoices SET tenant_id = 'b' WHERE id = 1"))
 			cl.failsIn(t, "a", invalidRequest, sqlStep("UPDATE invoices SET amount = 0, tenant_id = tenant_id"))
@@ -244,8 +283,8 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 				checkFailure(t, "ExecuteTx of "+ddl+" with tenant a", got, stepFailure(invalidRequest, 1))
 			}
 
-			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 1, 10), invoice(longest, 2, 20)}, false)
-			cl.checkQueryIn(t, "", "SELECT * FROM members", []*osmiav1.Column{{Name: "org", Type: "public.tk_int64"}, {Name: "id", Type: "INT64"}}, nil, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 1, 10), invoice(longest, 2, 20)}, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM members", []*osmiav1.Column{{Name: "org", Type: "public.tk_int64"}, {Name: "id", Type: "INT64"}}, nil, false)
 			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM plans"}); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" {
 				t.Errorf("Query of the table plans = %v, want OBJECT_NOT_FOUND", got)
 			}
@@ -271,13 +310,65 @@ func TestTheTenantOfARequestFollowsTheRuleOfTenantIDs(t *testing.T) {
 				cl.batchIn(t, tenant, sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 0)"))
 				cl.checkIn(t, tenant, "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice(tenant, 1, 0)}, false)
 			}
-			for _, tenant := range []string{strings.Repeat("x", 129), "a b", "a/b", "a@b", "é", "a\x00"} {
+			for _, tenant := range []string{strings.Repeat("x", 129), "a b", "a,b", "a@b", "é", "a\x00"} {
 				got := cl.executeTx(t, inTenant(tenant, sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 0)")))
 				checkFailure(t, "ExecuteTx with the tenant "+strconv.Quote(tenant), got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{}})
 				got, _ = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM invoices", Tenant: tenantKey(tenant)})
 				checkFailure(t, "Query with the tenant "+strconv.Quote(tenant), got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{}})
 			}
-			cl.checkQueryIn(t, "", "SELECT id FROM invoices", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(1, 1), false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT id FROM invoices", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(1, 1), false)
+		},
+	})
+}
+
+// The tenant of a request is a tenant type, <namespace>.<type> or a type of
+// the namespace public, and a tenant ID in the canonical form of its base
+// type. A request that gives one of them alone fails with INVALID_REQUEST,
+// a type that is not a name of that form or an ID that is not canonical
+// with INVALID_VALUE, a namespace or a type that does not exist with
+// OBJECT_NOT_FOUND, and a type that is not a tenant type with
+// INVALID_REQUEST. Each runs no statement.
+func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices), sqlStep("CREATE SCHEMA billing"), sqlStep("CREATE TENANT TYPE billing.org AS INT64"), sqlStep("CREATE TYPE plain_code AS STRING"),
+				sqlStep("CREATE TABLE billing.members (org billing.org, id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
+			cl.batchIn(t, ofType("public.tk_string", "a"), sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"))
+			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 1, 10)}, false)
+			cl.batchIn(t, ofType("billing.org", "42"), sqlStep("INSERT INTO billing.members (id) VALUES (1)"))
+			invalidRequest := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}}
+			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{}}
+			notFound := func(objectType, name string) failure {
+				return failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": objectType, "objectName": name}}
+			}
+			for _, cc := range []struct {
+				key  *osmiav1.TenantKey
+				want failure
+			}{
+				{&osmiav1.TenantKey{Id: "a"}, invalidRequest},
+				{&osmiav1.TenantKey{Type: "tk_string"}, invalidRequest},
+				{&osmiav1.TenantKey{Type: "a.b.c", Id: "a"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "Tk_string", Id: "a"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "nowhere.tk_string", Id: "a"}, notFound("SCHEMA", "nowhere")},
+				{&osmiav1.TenantKey{Type: "billing.tk_string", Id: "a"}, notFound("TYPE", "billing.tk_string")},
+				{&osmiav1.TenantKey{Type: "plain_code", Id: "a"}, invalidRequest},
+				{&osmiav1.TenantKey{Type: "STRING", Id: "a"}, invalidRequest},
+				{&osmiav1.TenantKey{Type: "billing.org", Id: "042"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "billing.org", Id: "a"}, invalidValue},
+			} {
+				what := fmt.Sprintf("the tenant %v", cc.key)
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: cc.key, Steps: []*osmiav1.SqlStep{sqlStep("SELECT 1")}})
+				checkFailure(t, "ExecuteTx with "+what, got, cc.want)
+				got, _ = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT 1", Tenant: cc.key})
+				checkFailure(t, "Query with "+what, got, cc.want)
+			}
+			cl.checkIn(t, ofType("billing.org", "42"), "SELECT id FROM billing.members", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(1), false)
 		},
 	})
 }
@@ -351,7 +442,7 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 				{
 					name:  "a scan of the tenant b, and a purge of the tenant a",
 					a:     inTenant("b", sqlStep("SELECT id FROM t"), sqlStep("INSERT INTO t (id, n) VALUES (50, 0)")),
-					b:     inTenant("a", sqlStep("PURGE TENANT 'a'")),
+					b:     inTenant("a", sqlStep("PURGE TENANT")),
 					check: wantSelect(1, 2, 5, 40),
 				},
 				{
@@ -364,7 +455,7 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 				{
 					name:     "a scan of the tenant c with no row, and a purge of the tenant c",
 					a:        inTenant("c", sqlStep("SELECT id FROM t"), sqlStep("INSERT INTO t (id, n) VALUES (70, 0)")),
-					b:        inTenant("c", sqlStep("PURGE TENANT 'c'")),
+					b:        inTenant("c", sqlStep("PURGE TENANT")),
 					conflict: true,
 					check:    wantSelect(),
 				},
@@ -385,7 +476,7 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 				}
 			}
 			// The truncate for the tenant b ran before the retried insert of b=60 and c=70.
-			cl.checkQueryIn(t, "", "SELECT * FROM t", []*osmiav1.Column{{Name: "tenant_id", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}}, []*osmiav1.Row{
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM t", []*osmiav1.Column{{Name: "tenant_id", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}}, []*osmiav1.Row{
 				values(stringValue("b"), int64Value(60), int64Value(0)),
 				values(stringValue("c"), int64Value(70), int64Value(0)),
 			}, false)
@@ -395,11 +486,10 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 
 // A UUID tenant column has the tenant ID of the lowercase standard form of
 // its UUID. A transaction with that tenant ID reads and writes only the rows
-// of its tenant, and INSERT fills the column with the UUID. A tenant ID in
-// another form, such as the uppercase form of the same UUID, is no tenant of
-// any row: it reads no row, and an INSERT cannot fill the column with it.
-// PURGE TENANT of a UUID, or of its tenant ID, removes the rows of that
-// tenant alone.
+// of its tenant, and INSERT fills the column with the UUID. A request whose
+// tenant ID has another form, such as the uppercase form of the same UUID,
+// fails with INVALID_VALUE and runs no statement. PURGE TENANT removes the
+// rows of the tenant of its request alone.
 func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -415,38 +505,38 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_uuid AS UUID"), sqlStep("CREATE TABLE accounts (org tk_uuid, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"))
-			cl.batchIn(t, a, sqlStep("INSERT INTO accounts (id) VALUES (1), (2)"))
-			cl.batchIn(t, b, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 1)", uuidValue(b)))
+			ta, tb, tUpper := ofType("tk_uuid", a), ofType("tk_uuid", b), ofType("tk_uuid", upperA)
+			cl.batchIn(t, ta, sqlStep("INSERT INTO accounts (id) VALUES (1), (2)"))
+			cl.batchIn(t, tb, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 1)", uuidValue(b)))
 			accounts := []*osmiav1.Column{{Name: "org", Type: "public.tk_uuid"}, {Name: "id", Type: "INT64"}}
 			account := func(org string, id int64) *osmiav1.Row { return values(uuidValue(org), int64Value(id)) }
 
-			cl.checkIn(t, a, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 1), account(a, 2)}, false)
-			cl.checkIn(t, b, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(b, 1)}, false)
-			cl.checkIn(t, upperA, "SELECT * FROM accounts", accounts, nil, false)
-			cl.failsIn(t, upperA, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (id) VALUES (3)"))
-			cl.failsIn(t, a, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 3)", uuidValue(b)))
-			if res := cl.batchIn(t, a, sqlStep("DELETE FROM accounts"), sqlStep("INSERT INTO accounts (id) VALUES (11), (12)")); res[0].GetCount() != 2 {
+			cl.checkIn(t, ta, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 1), account(a, 2)}, false)
+			cl.checkIn(t, tb, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(b, 1)}, false)
+			nonCanonical := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
+			cl.queryFailsIn(t, tUpper, "SELECT * FROM accounts", nonCanonical)
+			cl.batchFailsIn(t, tUpper, nonCanonical, sqlStep("INSERT INTO accounts (id) VALUES (3)"))
+			cl.failsIn(t, ta, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 3)", uuidValue(b)))
+			if res := cl.batchIn(t, ta, sqlStep("DELETE FROM accounts"), sqlStep("INSERT INTO accounts (id) VALUES (11), (12)")); res[0].GetCount() != 2 {
 				t.Errorf("the DELETE of the tenant %s has the count %d, want 2", a, res[0].GetCount())
 			}
 
-			cl.batchIn(t, b, sqlStep("PURGE TENANT CAST($p1 AS UUID)", uuidValue(b)))
-			cl.checkQueryIn(t, "", "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
-			cl.batchIn(t, upperA, sqlStep("PURGE TENANT '"+upperA+"'"))
-			cl.checkQueryIn(t, "", "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
-			cl.batchIn(t, a, sqlStep("PURGE TENANT '"+a+"'"))
-			cl.checkQueryIn(t, "", "SELECT * FROM accounts", accounts, nil, false)
+			cl.batchIn(t, tb, sqlStep("PURGE TENANT"))
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
+			cl.batchFailsIn(t, tUpper, nonCanonical, sqlStep("PURGE TENANT"))
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
+			cl.batchIn(t, ta, sqlStep("PURGE TENANT"))
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM accounts", accounts, nil, false)
 		},
 	})
 }
 
 // ExecuteTx rejects mixing DDL or authentication statements with queries or
 // DML in either order, and rejects DDL or authentication with a tenant ID.
-// A transaction or Query with a tenant ID rejects shared tables, and a
-// non-DDL transaction without a tenant ID rejects TENANT KEY tables, PURGE
-// TENANT, and system.table_tenants. Query without a tenant ID reads shared
-// tables, TENANT KEY tables (CROSS TENANT), and system.table_tenants, while
-// EXPLAIN of DML on a TENANT KEY table without a tenant ID fails with
-// INVALID_REQUEST.
+// A request with a tenant ID rejects a table without TENANT KEY that is not
+// SHARED, and a request without one rejects TENANT KEY tables, PURGE
+// TENANT, and system.table_tenants, also with EXPLAIN. A CROSS TENANT query
+// reads TENANT KEY tables, also with EXPLAIN.
 func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -489,7 +579,8 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				checkFailure(t, "ExecuteTx with tenant of "+sql, record(t, "ExecuteTx", res, err), stepFailure(invalid, 1))
 			}
 
-			// 3. Tenant ExecuteTx, Transaction, and Query reject shared tables.
+			// 3. Tenant ExecuteTx, Transaction, and Query reject a table that is
+			// neither TENANT KEY nor SHARED.
 			for _, sql := range []string{
 				"SELECT * FROM plans",
 				"INSERT INTO plans (id, name) VALUES (2, 'pro')",
@@ -515,13 +606,11 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				checkFailure(t, "Query with tenant of "+sql, qgot, invalid)
 			}
 
-			// 4. Tenant TRUNCATE TABLE / PURGE TENANT match tenant, mismatch -> TENANT_MISMATCH.
-			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
-			cl.failsIn(t, "a", mismatch, sqlStep("PURGE TENANT 'b'"))
+			// 4. Tenant TRUNCATE TABLE / PURGE TENANT work on the tenant of the request.
 			cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices"), sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 20)}, false)
 			cl.batchIn(t, "a", sqlStep("TRUNCATE TABLE invoices"), sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 30)"))
-			cl.batchIn(t, "a", sqlStep("PURGE TENANT 'a'"))
+			cl.batchIn(t, "a", sqlStep("PURGE TENANT"))
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, nil, false)
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (4, 40)"))
 
@@ -532,7 +621,7 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				"UPDATE invoices SET amount = 0",
 				"DELETE FROM invoices",
 				"TRUNCATE TABLE invoices",
-				"PURGE TENANT 'a'",
+				"PURGE TENANT",
 				"SELECT * FROM system.table_tenants",
 				"EXPLAIN SELECT * FROM invoices",
 				"EXPLAIN INSERT INTO invoices (tenant_id, id, amount) VALUES ('a', 1, 10)",
@@ -540,20 +629,23 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				cl.failsIn(t, "", invalid, sqlStep(sql))
 			}
 
-			// 6. No-tenant Query reads shared, TENANT KEY (CROSS TENANT), system.table_tenants,
-			//    and EXPLAIN SELECT on TENANT KEY, but rejects EXPLAIN of DML on TENANT KEY.
+			// 6. No-tenant Query reads shared tables, and TENANT KEY tables only
+			//    with CROSS TENANT, which takes EXPLAIN; it rejects a TENANT KEY
+			//    table without CROSS TENANT, and EXPLAIN of DML on TENANT KEY.
 			cl.checkIn(t, "", "SELECT * FROM plans", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}},
 				[]*osmiav1.Row{values(int64Value(1), stringValue("basic"))}, false)
-			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("b", 4, 40)}, false)
-			if qgot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN SELECT * FROM invoices"}); qgot.code != 0 {
-				t.Errorf("Query of EXPLAIN SELECT on TENANT KEY without tenant = %v, want success", qgot)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("b", 4, 40)}, false)
+			if qgot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN CROSS TENANT SELECT * FROM invoices"}); qgot.code != 0 {
+				t.Errorf("Query of EXPLAIN CROSS TENANT SELECT on TENANT KEY without tenant = %v, want success", qgot)
 			}
 			for _, sql := range []string{
+				"SELECT * FROM invoices",
+				"EXPLAIN SELECT * FROM invoices",
 				"EXPLAIN INSERT INTO invoices (tenant_id, id, amount) VALUES ('a', 1, 10)",
 				"EXPLAIN UPDATE invoices SET amount = 0",
 				"EXPLAIN DELETE FROM invoices",
 				"EXPLAIN TRUNCATE TABLE invoices",
-				"EXPLAIN PURGE TENANT 'a'",
+				"EXPLAIN PURGE TENANT",
 			} {
 				qgot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 				checkFailure(t, "Query of "+sql, qgot, invalid)

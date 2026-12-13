@@ -10,7 +10,6 @@ import (
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // usageError is an error in the command line or the settings. The command
@@ -151,6 +150,11 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 		tag:    values[clidefs.OptionTag.Name()],
 		format: values[clidefs.OptionFormat.Name()],
 	}
+	if opts.tenant != "" {
+		if typ, id, ok := strings.Cut(opts.tenant, ":"); !ok || typ == "" || id == "" {
+			return remoteOptions{}, nil, usagef("%s takes <type>:<id>, the name of a tenant type and a tenant ID, but got %q", clidefs.OptionTenant.Name(), opts.tenant)
+		}
+	}
 	if _, ok := values[clidefs.OptionFormat.Name()]; !ok {
 		opts.format = formatJSON
 		if stdoutTerminal {
@@ -262,12 +266,13 @@ func writeCommonOptions(b *strings.Builder, cmd clidefs.Command) {
 	}
 }
 
-// tenantKey returns the tenant of a request with the tenant ID id of the
-// bootstrap tenant type, or nil for an empty id: the request then has no
-// tenant.
-func tenantKey(id string) *osmiav1.TenantKey {
-	if id == "" {
+// tenantKey returns the tenant of a request from the value <type>:<id> of
+// --tenant, which the options checked, or nil for an empty value: the
+// request then has no tenant.
+func tenantKey(s string) *osmiav1.TenantKey {
+	if s == "" {
 		return nil
 	}
-	return &osmiav1.TenantKey{Type: tenant.BootstrapTypeName, Id: id}
+	typ, id, _ := strings.Cut(s, ":")
+	return &osmiav1.TenantKey{Type: typ, Id: id}
 }

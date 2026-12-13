@@ -369,7 +369,9 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 
 		for _, mode := range []rangegen.Mode{rangegen.ModeShared, rangegen.ModeTenanted} {
 			r := rand.New(rand.NewPCG(seed+uint64(mode)+1, seed*19+uint64(mode)*7+31))
-			cluster := rangegen.NewCluster(seed, mode)
+			// The test cannot read the object ID of the tenant type, so the
+			// tenants of the cluster are in buckets of another tenant type.
+			cluster := rangegen.NewCluster(seed, mode, 1)
 
 			// Reset any prior tables before creating this mode's cluster.
 			var dropSteps []*osmiav1.SqlStep
@@ -466,7 +468,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 					}
 
 					logSeq++
-					a := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(sc.Tenant)})
+					a := cl.begin(t, &osmiav1.BeginTx{Tenant: rgTenantKey(sc.Tenant)})
 					for _, ov := range sc.OverlaySteps {
 						a.run(t, sqlStep(ov.Spec.SQL, rangeParams(ov.Spec.Params)...))
 					}
@@ -487,7 +489,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 					// Start concurrent read-only transaction when Tx A is a conflicting SELECT.
 					var roTx *txStream
 					if sc.IsReadOnly && pred.Verdict == rangegen.MustConflict && sc.PageMode == rangegen.PageNone {
-						roTx = cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(sc.Tenant)})
+						roTx = cl.begin(t, &osmiav1.BeginTx{Tenant: rgTenantKey(sc.Tenant)})
 						roTx.run(t, sqlStep(stmt.SQL, params...))
 					}
 
@@ -550,7 +552,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 						if roGot := roTx.commit(t); roGot.code != 0 {
 							t.Errorf("%s/%s: read-only transaction after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, roGot)
 						}
-						if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(sc.Tenant), Sql: stmt.SQL, Params: paramsOf(params...)}); qGot.code != 0 {
+						if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: rgTenantKey(sc.Tenant), Sql: stmt.SQL, Params: paramsOf(params...)}); qGot.code != 0 {
 							t.Errorf("%s/%s: read-only Query after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, qGot)
 						}
 						checkedReadOnly++
@@ -583,8 +585,15 @@ func batchInOrShared(t *testing.T, cl *client, ten string, steps ...*osmiav1.Sql
 		cl.batch(t, steps...)
 		return
 	}
-	cl.batchIn(t, ten, steps...)
+	got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: rgTenantKey(ten), Steps: steps})
+	if got.code != 0 || len(res.GetResults()) != len(steps) {
+		t.Fatalf("ExecuteTx of %q with the tenant %q = %v, want %d results", steps[0].GetSql(), ten, got, len(steps))
+	}
 }
+
+// rgTenantKey returns the tenant of a request with the tenant ID id of the
+// tenant type of the tables of rangegen, or nil for an empty id.
+func rgTenantKey(id string) *osmiav1.TenantKey { return typedTenantKey(rangegen.TenantType, id) }
 
 func rangeParams(vs []rangegen.Value) []*osmiav1.Value {
 	if len(vs) == 0 {
@@ -619,7 +628,7 @@ func rangeParam(v rangegen.Value) *osmiav1.Value {
 func explainRowsFor(t *testing.T, cl *client, ten, sql string, params []*osmiav1.Value, pageSize uint32) []rangegen.ExplainRow {
 	t.Helper()
 	got, res := cl.query(t, &osmiav1.QueryRequest{
-		Tenant:   tenantKey(ten),
+		Tenant:   rgTenantKey(ten),
 		Sql:      "EXPLAIN " + sql,
 		Params:   paramsOf(params...),
 		PageSize: pageSize,
@@ -669,7 +678,7 @@ func prepareConformancePage(t *testing.T, cl *client, s0 *rangegen.ShadowDB, sc 
 	var bound, prevBound *rangegen.ShadowPageBoundary
 	for pIdx := 0; pIdx < sc.PrimePages; pIdx++ {
 		got, res := queryPage(t, cl, &osmiav1.QueryRequest{
-			Tenant:    tenantKey(sc.Tenant),
+			Tenant:    rgTenantKey(sc.Tenant),
 			Sql:       stmt.SQL,
 			Params:    paramsOf(params...),
 			PageSize:  sc.PageSize,
@@ -703,7 +712,7 @@ func loadConformanceShadowDB(t *testing.T, cl *client, cluster *rangegen.Cluster
 				continue
 			}
 			tbl := cluster.Tables[name]
-			got, res := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(ten), Sql: tbl.SelectAllSQL()})
+			got, res := cl.query(t, &osmiav1.QueryRequest{Tenant: rgTenantKey(ten), Sql: tbl.SelectAllSQL()})
 			if got.code != 0 {
 				t.Fatalf("Query %s (tenant=%q) = %v, want OK", tbl.SelectAllSQL(), ten, got)
 			}

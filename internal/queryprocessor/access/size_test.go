@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // wantSizes returns the size of the table tbl in m, and the size of each
@@ -96,7 +97,7 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 		for _, tn := range []string{"t1", "t3"} {
 			kt := keyspace.NoTenant()
 			if tenanted {
-				kt = keyspace.ForTenant(tenant.BootstrapTypeID, tn)
+				kt = keyspace.ForTenant(typestest.TenantTypeID, tn)
 			}
 			key, err := keyspace.AutoIncrementKey(uint64(tbl.Def.ID), uint64(tbl.Def.Columns[2].ID), kt)
 			if err != nil {
@@ -130,7 +131,7 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 			return nil
 		})
 		inKeyOrder := slices.IsSortedFunc(order, func(a, b string) int {
-			return cmp.Or(cmp.Compare(keyspace.BucketOf(tenant.BootstrapTypeID, a), keyspace.BucketOf(tenant.BootstrapTypeID, b)), strings.Compare(a, b))
+			return cmp.Or(cmp.Compare(keyspace.BucketOf(typestest.TenantTypeID, a), keyspace.BucketOf(typestest.TenantTypeID, b)), strings.Compare(a, b))
 		})
 		if err != nil || !maps.Equal(got, tenants) || !inKeyOrder {
 			t.Errorf("TenantSizes = %v in the order %q, %v, want %v", got, order, err, tenants)

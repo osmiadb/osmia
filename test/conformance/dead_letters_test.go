@@ -94,16 +94,16 @@ func terminate(t *testing.T, g *client, cs *consumeStream, advance func(time.Dur
 // last reason of a NAK or a TERM, the number of its deliveries, and the
 // number of its redrives. A TERM moves an event with the reason TERM, and a
 // NAK of the last delivery that max_deliver allows with the reason
-// MAX_DELIVER. A transaction reads the DLQ of its tenant, and a Query
-// without a tenant ID the DLQ of every tenant, or of one tenant with tenant
-// = <value> or tenant IS NULL in WHERE, also with ORDER BY SWITCH. A
-// subquery reads it with a table.
+// MAX_DELIVER. A request reads the DLQ of its tenant, or the events with no
+// tenant when it has no tenant ID, and a CROSS TENANT query the DLQ of every
+// tenant, or of one tenant with tenant = <value> in WHERE, also with ORDER
+// BY SWITCH. A subquery reads it with a table.
 func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
 		cl.execDDL(t,
-			sqlStep("CREATE STREAM jobs"),
+			sqlStep(createTKString), sqlStep("CREATE STREAM jobs"),
 			sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 2)"),
 			sqlStep("CREATE TABLE notes (k STRING, PRIMARY KEY (k))"),
 		)
@@ -132,14 +132,14 @@ func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 		a1 := dlqFact("a1", "acme", 3, "TERM", "", 1, 4*time.Second)
 		byTime := " ORDER BY dead_lettered_at"
 		cl.checkQueryIn(t, "", "SELECT * FROM dead_letters(w) WHERE seq = 0", deadLetterColumns, nil, true)
-		cl.checkQueryIn(t, "", "SELECT "+dlqFacts+" FROM dead_letters(w)"+byTime, dlqFactsOf, []*osmiav1.Row{t1, n1, a1}, true)
+		cl.checkEveryEvent(t, "SELECT "+dlqFacts+" FROM dead_letters(w)"+byTime, dlqFactsOf, []*osmiav1.Row{t1, n1, a1}, true)
 		cl.checkQueryIn(t, "", "SELECT "+dlqFacts+" FROM dead_letters(w) WHERE tenant IS NULL"+byTime, dlqFactsOf, []*osmiav1.Row{t1, n1}, true)
-		cl.checkQueryIn(t, "", "SELECT "+dlqFacts+" FROM dead_letters(public.w) WHERE tenant = 'acme'", dlqFactsOf, []*osmiav1.Row{a1}, true)
+		cl.checkQueryIn(t, "", "CROSS TENANT SELECT "+dlqFacts+" FROM dead_letters(public.w) WHERE tenant = 'acme'", dlqFactsOf, []*osmiav1.Row{a1}, true)
 		cl.checkQueryIn(t, "acme", "SELECT "+dlqFacts+" FROM dead_letters(w)", dlqFactsOf, []*osmiav1.Row{a1}, true)
 		bySwitch := " ORDER BY SWITCH $s DEFAULT 'at' WHEN 'at' THEN dead_lettered_at WHEN 'type' THEN type DESC END"
-		cl.checkQueryIn(t, "", "SELECT "+dlqFacts+" FROM dead_letters(w)"+bySwitch, dlqFactsOf, []*osmiav1.Row{t1, n1, a1}, true)
+		cl.checkEveryEvent(t, "SELECT "+dlqFacts+" FROM dead_letters(w)"+bySwitch, dlqFactsOf, []*osmiav1.Row{t1, n1, a1}, true)
 		cl.checkQueryIn(t, "", "SELECT "+dlqFacts+" FROM dead_letters(w) WHERE tenant IS NULL"+bySwitch, dlqFactsOf, []*osmiav1.Row{t1, n1}, true)
-		cl.checkQueryIn(t, "", "SELECT "+dlqFacts+" FROM dead_letters(w) WHERE tenant = 'acme'"+bySwitch, dlqFactsOf, []*osmiav1.Row{a1}, true)
+		cl.checkQueryIn(t, "", "CROSS TENANT SELECT "+dlqFacts+" FROM dead_letters(w) WHERE tenant = 'acme'"+bySwitch, dlqFactsOf, []*osmiav1.Row{a1}, true)
 		cl.checkTx(t, "", "SELECT "+dlqFacts+" FROM dead_letters(w)"+byTime, dlqFactsOf, []*osmiav1.Row{t1, n1}, true)
 		cl.checkTx(t, "acme", "SELECT "+dlqFacts+" FROM dead_letters(w) AS d WHERE d.tenant = 'acme'", dlqFactsOf, []*osmiav1.Row{a1}, true)
 		cl.checkTx(t, "", "SELECT type FROM dead_letters(w) WHERE ordering_key IN (SELECT k FROM notes)", typeColumn, typeRows("t1"), true)
@@ -258,13 +258,13 @@ func dlqWalkTx(t *testing.T, cl *client, tenant, sql string, size uint32) pageWa
 // last item, forward and backward. ORDER BY dead_lettered_at reads the
 // events in the order of the keys of the DLQ, and another ORDER BY reads
 // them all for each page: the pages are the same. ORDER BY SWITCH pages in
-// the order of the branch that it takes. A paginated Query that reads every
-// tenant fails with INVALID_REQUEST.
+// the order of the branch that it takes. A paginated CROSS TENANT query
+// fails with INVALID_REQUEST.
 func TestDeadLettersPagination(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the pages of a batch and of a Query read the same events; the send mode does not change them"), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
 		// The events e1 to e5 move to the DLQ in the order e3, e1, e5, e2,
 		// e4, one second apart.
 		var steps []*osmiav1.SqlStep
@@ -293,12 +293,13 @@ func TestDeadLettersPagination(t *testing.T) {
 		}{
 			{"", "SELECT type FROM dead_letters(w) WHERE tenant IS NULL ORDER BY dead_lettered_at", byTime},
 			{"", "SELECT type FROM dead_letters(w) WHERE tenant IS NULL ORDER BY dead_lettered_at DESC", reversed},
-			{"", "SELECT type FROM dead_letters(w) WHERE tenant = 'acme' ORDER BY dead_lettered_at", []string{"a2", "a1"}},
+			{"acme", "SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at", []string{"a2", "a1"}},
+			{"", "SELECT type FROM dead_letters(w) WHERE tenant = 'acme' ORDER BY dead_lettered_at", nil},
 			{"acme", "SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at DESC, event_id DESC", []string{"a1", "a2"}},
 			{"", "SELECT type FROM dead_letters(w) WHERE tenant IS NULL ORDER BY seq", []string{"e1", "e2", "e3", "e4", "e5"}},
 			{"", "SELECT type FROM dead_letters(w) WHERE tenant IS NULL AND type <> 'e3' ORDER BY type DESC", []string{"e5", "e4", "e2", "e1"}},
 			{"", "SELECT type FROM dead_letters(w) WHERE tenant IS NULL ORDER BY SWITCH $s DEFAULT 'at' WHEN 'at' THEN dead_lettered_at DESC WHEN 'type' THEN type END", reversed},
-			{"", "SELECT type FROM dead_letters(w) WHERE tenant = 'acme' ORDER BY SWITCH $s DEFAULT 'type' WHEN 'at' THEN dead_lettered_at WHEN 'type' THEN type DESC END", []string{"a2", "a1"}},
+			{"acme", "SELECT type FROM dead_letters(w) ORDER BY SWITCH $s DEFAULT 'type' WHEN 'at' THEN dead_lettered_at WHEN 'type' THEN type DESC END", []string{"a2", "a1"}},
 		} {
 			dlqWalk(t, cl, q.tenant, q.sql, 2).check(t, "Query of "+q.sql, q.want)
 		}
@@ -313,8 +314,8 @@ func TestDeadLettersPagination(t *testing.T) {
 			dlqWalkTx(t, cl, q.tenant, q.sql, 3).check(t, "a transaction of "+q.sql, q.want)
 		}
 		for _, sql := range []string{
-			"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at",
-			"EXPLAIN SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at",
+			"CROSS TENANT SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at",
+			"EXPLAIN CROSS TENANT SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at",
 		} {
 			if out, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 2}); out.reason != "INVALID_REQUEST" {
 				t.Errorf("Query of %s with page_size = %v, want INVALID_REQUEST", sql, out)
@@ -466,7 +467,7 @@ func TestExplainShowsTheReadOfDeadLetters(t *testing.T) {
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER w ON ev"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER w ON ev"))
 		for _, q := range []struct {
 			sql  string
 			want []*osmiav1.Row
@@ -493,7 +494,7 @@ func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		cl, g, advance := dlqServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
 		for i, tc := range []struct {
 			name string
 			// pages is the number of the pages that the transaction reads,

@@ -41,7 +41,7 @@ func TestTheStreamViewsCountTheScheduledEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev (retention = 'WORKQUEUE')"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (retention = 'WORKQUEUE')"))
 			advance := stopClock(t, c.configuration, cl, control)
 			start, err := time.Parse(time.RFC3339, clockStart)
 			if err != nil {
@@ -75,33 +75,31 @@ func TestTheStreamViewsCountTheScheduledEvents(t *testing.T) {
 			row := func(tenant *osmiav1.Value, r tenantRow) *osmiav1.Row {
 				return values(tenant, uint64Value(r.events), uint64Value(r.size), uint64Value(r.unmatched), uint64Value(r.sched), r.next)
 			}
-			noTenant := tenantRow{2, 2, 1, 1, at(1)}
 			acme := tenantRow{2, 2, 0, 2, at(2)}
 			beta := tenantRow{2, 1, 1, 1, at(4)}
 			gamma := tenantRow{1, 0, 0, 1, at(3.5)}
 			check := func(s []*osmiav1.Row, tenants ...*osmiav1.Row) {
 				t.Helper()
 				cl.checkQueryIn(t, "", streamSQL, streamCols, s, true)
-				cl.checkQueryIn(t, "", tenantSQL+" ORDER BY tenant NULLS FIRST", tenantCols, tenants, true)
+				cl.checkQueryIn(t, "", "CROSS TENANT "+tenantSQL+" ORDER BY tenant", tenantCols, tenants, true)
 			}
 
-			check(stream(7, 5, 2, 5, at(1)), row(nullValue(), noTenant), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
+			check(stream(7, 5, 2, 5, at(1)), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 			cl.checkQueryIn(t, "gamma", tenantSQL, tenantCols, []*osmiav1.Row{row(stringValue("gamma"), gamma)}, true)
 
 			cl.emitIn(t, "acme", sqlStep("CANCEL $p1", receipt))
 			acme = tenantRow{1, 0, 0, 1, at(3)}
-			check(stream(6, 3, 2, 4, at(1)), row(nullValue(), noTenant), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
+			check(stream(6, 3, 2, 4, at(1)), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 
 			advance(time.Hour)
 			checkVisible(t, c, cl, "SELECT type FROM ev WHERE tenant IS NULL ORDER BY seq", typeColumn, typeRows("v", "s"))
-			noTenant = tenantRow{2, 2, 2, 0, nullValue()}
-			check(stream(6, 3, 3, 3, at(3)), row(nullValue(), noTenant), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
+			check(stream(6, 3, 3, 3, at(3)), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 
 			cl.batchIn(t, "acme", sqlStep("TRUNCATE STREAM ev"))
-			check(stream(5, 3, 3, 2, at(3.5)), row(nullValue(), noTenant), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
+			check(stream(5, 3, 3, 2, at(3.5)), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 
-			cl.batchIn(t, "gamma", sqlStep("PURGE TENANT 'gamma'"))
-			check(stream(4, 3, 3, 1, at(4)), row(nullValue(), noTenant), row(stringValue("beta"), beta))
+			cl.batchIn(t, "gamma", sqlStep("PURGE TENANT"))
+			check(stream(4, 3, 3, 1, at(4)), row(stringValue("beta"), beta))
 		},
 	})
 }

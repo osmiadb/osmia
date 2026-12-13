@@ -80,7 +80,7 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 		return fn(s, size)
 	}
 	err = look(rows.Start, rows.End, func(key, value []byte) error {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, tenant.BootstrapTypeID)
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, t.TenantTypeID())
 		if err != nil {
 			return err
 		}

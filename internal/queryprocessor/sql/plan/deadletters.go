@@ -6,10 +6,8 @@ import (
 )
 
 // dead_letters(<consumer>) reads the DLQ of a Consumer. A read of every
-// tenant, which a Query without a tenant ID makes, reads the DLQ of each
-// tenant, unless WHERE has the term tenant IS NULL or tenant = <value>, as
-// a read of a Stream does: the read is then a read of one tenant. Its row of
-// EXPLAIN names the Consumer, with the key DEAD_LETTERED_AT.
+// tenant, which a CROSS TENANT query makes, reads the DLQ of each tenant.
+// Its row of EXPLAIN names the Consumer, with the key DEAD_LETTERED_AT.
 
 // The names of the columns of the events of a DLQ that narrow its read.
 const deadLetteredAtName = "dead_lettered_at"
@@ -20,12 +18,6 @@ type DeadLetterScan struct {
 	Source bind.DeadLetters
 	// At is the offset of the item in the text of the statement.
 	At int
-	// Pinned is true when WHERE makes a read of every tenant a read of one
-	// tenant: of the events with no tenant when TenantNull is true, and
-	// else of the tenant of the value of Tenant.
-	Pinned     bool
-	TenantNull bool
-	Tenant     *bind.Expr
 }
 
 // Inputs returns no node.
@@ -35,12 +27,8 @@ func (*DeadLetterScan) Inputs() []Node { return nil }
 func (*DeadLetterScan) Width() int { return len(catalog.DeadLetterColumns()) }
 
 func init() {
-	registerSource(func(s *bind.DeadLetters, item bind.FromItem, at Place, ctx fromContext) Node {
-		scan := &DeadLetterScan{Source: *s, At: item.At}
-		if s.Every {
-			scan.Pinned, scan.TenantNull, scan.Tenant = pinnedTenant(terms(ctx.where), at)
-		}
-		return scan
+	registerSource(func(s *bind.DeadLetters, item bind.FromItem, _ Place, _ fromContext) Node {
+		return &DeadLetterScan{Source: *s, At: item.At}
 	})
 }
 
@@ -49,9 +37,6 @@ func init() {
 func (s *DeadLetterScan) ReadName() catalog.ReadName {
 	n := deadLetterReadName(s.Source)
 	n.Path = s.Source.As
-	if s.Pinned {
-		n.RangeColumns = append(n.RangeColumns, tenantName)
-	}
 	return n
 }
 

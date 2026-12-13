@@ -39,7 +39,7 @@ func lagAndCatchUp(c *simCluster) lagged {
 	t := c.t
 	t.Helper()
 	p1 := c.lead(1)
-	ta, tb, shardA, _ := distinctShardTenants(t)
+	ta, tb, shardA, _ := distinctShardTenants(t, p1)
 	c.createTables(p1, ta)
 	c.mustDDL(p1,
 		"CREATE STREAM s",
@@ -225,7 +225,7 @@ func TestANewNodeCatchesUpByASnapshotAndLeads(t *testing.T) {
 		c := newSimCluster(t, 5, 4, 3)
 		defer c.close()
 		p1 := c.lead(1)
-		ta, tb, _, _ := distinctShardTenants(t)
+		ta, tb, _, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 		c.mustExec(p1, tb, "INSERT INTO kv (id, v) VALUES (2, 20)")
 		if err := c.nodes[1].n.checkpoint(); err != nil {

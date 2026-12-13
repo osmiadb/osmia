@@ -30,10 +30,6 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if req.GetTag() != "" {
 		return unbuilt("tag", "QueryRequest")
 	}
-	tn, err := requestTenant(req.GetTenant(), "QueryRequest")
-	if err != nil {
-		return err
-	}
 	ps, err := params(req.GetParams(), "the query")
 	if err != nil {
 		return err
@@ -43,6 +39,10 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 		return err
 	}
 	ctx, err = withMinCatalogVersion(ctx)
+	if err != nil {
+		return err
+	}
+	tn, err := requestTenant(ctx, l, req.GetTenant(), "QueryRequest")
 	if err != nil {
 		return err
 	}

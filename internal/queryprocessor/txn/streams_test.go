@@ -14,7 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // The events of a transaction count in its writes: an event that takes the
@@ -51,7 +51,7 @@ func TestTheEventsOfATransactionCountInItsWrites(t *testing.T) {
 // reads of a request say which Streams they read.
 func TestAReadOfTheEventsOfAStreamNamesTheStream(t *testing.T) {
 	const stream = 0x1234
-	bySeq, err := keyspace.StreamBySeqSpan(stream, keyspace.ForTenant(tenant.BootstrapTypeID, "tenant-a"))
+	bySeq, err := keyspace.StreamBySeqSpan(stream, keyspace.ForTenant(typestest.TenantTypeID, "tenant-a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 // definition of their Stream.
 func TestTheCancelsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
-	r := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(tenant.BootstrapTypeID, "acme")}
+	r := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
 	if err := tx.Cancel(r); err != nil {
 		t.Fatal(err)
 	}
@@ -191,8 +191,8 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commitrequest.StreamOp{
-		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: tenant.BootstrapTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 5},
-		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: tenant.BootstrapTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 6},
+		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 5},
+		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 6},
 	}
 	if len(ops) != len(want) || ops[0] != want[0] || ops[1] != want[1] {
 		t.Errorf("the operations are %+v, want %+v", ops, want)
@@ -274,7 +274,7 @@ func (s eventSnapshot) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, er
 func TestStreamEventAtReadsTheEventOfTheSnapshot(t *testing.T) {
 	snap := eventSnapshot{memSnapshot: newSnapshot(7), events: map[logentry.StreamID]map[uint64][]byte{3: {5: []byte("e")}}}
 	tx := New(snap, &counter{}, request(t))
-	key, err := keyspace.ConsumerDLQByIDKey(9, keyspace.ForTenant(tenant.BootstrapTypeID, "a"), [16]byte{})
+	key, err := keyspace.ConsumerDLQByIDKey(9, keyspace.ForTenant(typestest.TenantTypeID, "a"), [16]byte{})
 	if err != nil {
 		t.Fatal(err)
 	}

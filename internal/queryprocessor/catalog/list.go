@@ -107,6 +107,42 @@ func (s Scan) TenantTypes() (int, error) {
 	return n, err
 }
 
+// TenantTypeNames returns the name of each tenant type of the state with its
+// namespace, such as "public.org_id", by the object ID of the tenant type.
+// It reads every definition, and the names of every namespace.
+func (s Scan) TenantTypeNames() (map[ObjectID]string, error) {
+	span := keyspace.DescriptorSpan()
+	types := map[ObjectID]bool{}
+	err := s(span.Start, span.End, func(key, value []byte) error {
+		tenant, err := IsTenantTypeDescriptor(value)
+		if err != nil || !tenant {
+			return err
+		}
+		id, err := DecodeDescriptorKey(key)
+		types[id] = true
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[ObjectID]string, len(types))
+	if len(types) == 0 {
+		return names, nil
+	}
+	err = s.Names(NoNamespace, func(ns string, target NameTarget) error {
+		if target.Kind != KindNamespace {
+			return nil
+		}
+		return s.Names(target.ID, func(name string, t NameTarget) error {
+			if t.Kind == KindType && types[t.ID] {
+				names[t.ID] = ns + "." + name
+			}
+			return nil
+		})
+	})
+	return names, err
+}
+
 // IsTenantTypeDescriptor reports whether value, the value of a descriptor
 // key, is the definition of a tenant type.
 func IsTenantTypeDescriptor(value []byte) (bool, error) {

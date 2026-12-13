@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 type linkTestCatalog struct {
@@ -380,7 +381,7 @@ func TestGroupByCompositeLinkAndSharedLinkAccess(t *testing.T) {
 	}
 
 	// SHARED -> SHARED allowed in tenanted Query; SHARED -> non-SHARED rejected in tenanted Query and allowed without tenant.
-	tn, err := tenant.ForBootstrap("tenant-1")
+	tn, err := tenant.Parse(typestest.TenantTypeID, "tenant-1", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

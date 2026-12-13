@@ -139,13 +139,13 @@ func TestARecordedKeyReplaysTheFirstResponseOfTheSameRequest(t *testing.T) {
 	_, err := other.send(t, l, step(insert2))
 	wantReason(t, "a batch with the recorded key and another hash", err, reasons.IdempotencyKeyReused)
 
-	tenantA, err := tenant.ForBootstrap("a")
+	tenantA, err := tkString(l, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ofTenant := &keyedRun{tn: tenantA, key: "order-1", hash: 1, response: "tenant"}
 	ofTenant.ran(t, l, step("INSERT INTO u (id) VALUES (2)"))
-	if n := len(query(t, l, "SELECT id FROM u").Rows); n != 1 {
+	if n := len(query(t, l, "CROSS TENANT SELECT id FROM u").Rows); n != 1 {
 		t.Fatalf("after the batch of another tenant ID, u has %d rows, want 1", n)
 	}
 	if again.responses != 0 || other.responses != 0 {

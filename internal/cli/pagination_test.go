@@ -451,7 +451,7 @@ func TestSQLNonInteractiveMultiPageQueryAndTxLoops(t *testing.T) {
 	}, "; ")
 
 	var stderr bytes.Buffer
-	code := Run(t.Context(), []string{"sql", "--addr", addr, "--tenant", "tenant_a", "--format", "table", "--page-size", "2", "-c", script}, IO{
+	code := Run(t.Context(), []string{"sql", "--addr", addr, "--tenant", "tk:tenant_a", "--format", "table", "--page-size", "2", "-c", script}, IO{
 		Stdin:     strings.NewReader(""),
 		Stdout:    &stdout,
 		Stderr:    &stderr,

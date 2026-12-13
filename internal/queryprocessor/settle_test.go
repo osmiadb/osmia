@@ -32,19 +32,19 @@ func settleEnv(t *testing.T) (*Processor, uint64) {
 }
 
 // deliveryReceipt returns a receipt of a delivery to the Consumer consumer
-// of an event of the tenant tn, or of no tenant for "".
-func deliveryReceipt(t *testing.T, consumer uint64, tn string) string {
+// of an event of the tenant tn, or of no tenant for the zero Key.
+func deliveryReceipt(t *testing.T, consumer uint64, tn tenant.Key) string {
 	t.Helper()
 	return receiptOfKind(t, keyspace.ReceiptDelivery, consumer, tn)
 }
 
 // receiptOfKind returns a receipt of the kind kind that names the object
-// object and an event of the tenant tn, or of no tenant for "".
-func receiptOfKind(t *testing.T, kind keyspace.ReceiptKind, object uint64, tn string) string {
+// object and an event of the tenant tn, or of no tenant for the zero Key.
+func receiptOfKind(t *testing.T, kind keyspace.ReceiptKind, object uint64, tn tenant.Key) string {
 	t.Helper()
 	r := keyspace.Receipt{Kind: kind, ObjectID: object, EventID: [16]byte{1}, SeekEpoch: 1, Token: 7}
-	if tn != "" {
-		r.Tenant = keyspace.ForTenant(tenant.BootstrapTypeID, tn)
+	if id, ok := tn.Get(); ok {
+		r.Tenant = keyspace.ForTenant(tn.TypeID(), id)
 	}
 	s, err := keyspace.EncodeReceipt(r)
 	if err != nil {
@@ -70,7 +70,7 @@ func wantFailure(t *testing.T, what string, err error, want reasons.Error, meta 
 // rowCount returns the number of the rows of the tables rows and notes.
 func rowCount(t *testing.T, l *Processor) uint64 {
 	t.Helper()
-	return query(t, l, "SELECT * FROM rows").Count + query(t, l, "SELECT * FROM notes").Count
+	return query(t, l, "SELECT * FROM rows").Count + query(t, l, "CROSS TENANT SELECT * FROM notes").Count
 }
 
 // The statement checks its receipt, its DELAY, and its REASON, and the
@@ -81,12 +81,21 @@ func rowCount(t *testing.T, l *Processor) uint64 {
 // index, and writes no row.
 func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 	l, w := settleEnv(t)
-	acme, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	acme, err := tkString(l, "acme")
 	if err != nil {
 		t.Fatal(err)
 	}
 	scheduled := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt").AsString()
-	none, ofAcme, ofOther, ofNoConsumer := deliveryReceipt(t, w, ""), deliveryReceipt(t, w, "acme"), deliveryReceipt(t, w, "other"), deliveryReceipt(t, w+1000, "")
+	other, err := tkString(l, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acmeOfOtherType, err := tenant.Parse(acme.TypeID()+1, "acme", "the tenant ID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	none, ofAcme, ofOther, ofNoConsumer := deliveryReceipt(t, w, tenant.Key{}), deliveryReceipt(t, w, acme), deliveryReceipt(t, w, other), deliveryReceipt(t, w+1000, tenant.Key{})
+	ofAcmeOfOtherType := deliveryReceipt(t, w, acmeOfOtherType)
 	str, iv := types.StringValue, func(micros int64) types.Value {
 		v, ok := timeval.IntervalFromMicros(micros)
 		if !ok {
@@ -109,12 +118,14 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 		{"an ACK of a string that is no receipt", tenant.Key{}, step("ACK 'r'"), reasons.ReceiptInvalid, true},
 		{"an ACK of an empty string", tenant.Key{}, step("ACK ''"), reasons.ReceiptInvalid, true},
 		{"an ACK of the receipt of a scheduled event", tenant.Key{}, step("ACK $p1", str(scheduled)), reasons.ReceiptInvalid, true},
-		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.Key{}, step("ACK $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, w, ""))), reasons.ReceiptInvalid, true},
+		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.Key{}, step("ACK $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, w, tenant.Key{}))), reasons.ReceiptInvalid, true},
 		{"a CANCEL of the receipt of a delivery", tenant.Key{}, step("CANCEL $p1", str(none)), reasons.ReceiptInvalid, true},
 		{"an ACK of a delivery of a Consumer that does not exist", tenant.Key{}, step("ACK $p1", str(ofNoConsumer)), reasons.ReceiptInvalid, true},
 		{"an ACK of an event of a tenant with no tenant ID", tenant.Key{}, step("ACK $p1", str(ofAcme)), reasons.TenantMismatch, true},
 		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK $p1", str(none)), reasons.TenantMismatch, true},
 		{"an ACK of an event of another tenant", acme, step("ACK $p1", str(ofOther)), reasons.TenantMismatch, true},
+		{"an ACK of an event of the same tenant ID of another tenant type", acme, step("ACK $p1", str(ofAcmeOfOtherType)), reasons.TenantMismatch, true},
+		{"a CANCEL of a scheduled event of the same tenant ID of another tenant type", acme, step("CANCEL $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, 1, acmeOfOtherType))), reasons.TenantMismatch, true},
 		{"a NAK with a DELAY of -1 microsecond", tenant.Key{}, step("NAK $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, true},
 		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.Key{}, step("NAK $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, true},
 		{"a TERM with a REASON of 1025 bytes", tenant.Key{}, step("TERM $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
@@ -163,7 +174,7 @@ func TestExplainOfASettlement(t *testing.T) {
 // its statement.
 func TestATransactionNamesAReceiptOnce(t *testing.T) {
 	l, w := settleEnv(t)
-	r := deliveryReceipt(t, w, "")
+	r := deliveryReceipt(t, w, tenant.Key{})
 	scheduled := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt").AsString()
 	for _, c := range []struct {
 		name string

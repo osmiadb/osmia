@@ -6,7 +6,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Descriptor is the definition of one object: a *Namespace, a *NominalType, a
@@ -235,14 +234,9 @@ func (t *Table) Scope() TableScope {
 func (t *Table) HasTenant() bool { return t.TenantColumn != 0 }
 
 // TenantTypeID returns the tenant type ID that the keys of the rows of t
-// have, or 0 when t has no tenant column: the bootstrap tenant type,
-// whatever TenantType, the tenant type of the column, is.
-func (t *Table) TenantTypeID() uint64 {
-	if t.TenantColumn == 0 {
-		return 0
-	}
-	return tenant.BootstrapTypeID
-}
+// have: TenantType, the tenant type of the tenant column, or 0 when t has
+// no tenant column.
+func (t *Table) TenantTypeID() uint64 { return uint64(t.TenantType) }
 
 // validateTenant checks the tenant column and the tenant type of t.
 func (t *Table) validateTenant() error {

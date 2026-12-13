@@ -61,7 +61,7 @@ func TestARequestOfANodeThatCannotConfirmItsLeadershipReadsNothing(t *testing.T)
 func TestAScatterReadFailsWhenOneShardCannotConfirmItsLeadership(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE users (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	id := int64(0)
 	for _, tns := range byShard {
 		for _, tn := range tns {
@@ -71,11 +71,11 @@ func TestAScatterReadFailsWhenOneShardCannotConfirmItsLeadership(t *testing.T) {
 	}
 	cut := e.router.dataShards[len(e.router.dataShards)-1]
 	cut.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
-	_, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT id FROM users")
+	_, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "CROSS TENANT SELECT id FROM users")
 	wantReason(t, "a query across the tenants", err, reasons.LeaderUnavailable)
 
 	cut.log.readErr = nil
-	got, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT id FROM users")
+	got, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "CROSS TENANT SELECT id FROM users")
 	if err != nil || int64(len(got.Rows)) != id {
 		t.Fatalf("a query across the tenants after the leadership is confirmed got %d rows, %v, want %d rows", len(got.Rows), err, id)
 	}

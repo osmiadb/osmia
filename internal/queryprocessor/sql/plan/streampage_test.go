@@ -1,16 +1,14 @@
 package plan
 
 import (
-	"errors"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // oneStream is a catalog with the namespace public and the Stream ev.
@@ -55,7 +53,7 @@ func streamPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error) {
 // BY reads every event. A read by seq keeps the bounds of emitted_at, which
 // narrow it too.
 func TestAPaginatedSelectOfAStreamReadsByKeyOnlyInTheOrderOfSeq(t *testing.T) {
-	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,32 +82,19 @@ func TestAPaginatedSelectOfAStreamReadsByKeyOnlyInTheOrderOfSeq(t *testing.T) {
 	}
 }
 
-// A paginated Query without a tenant ID reads the events of one tenant only
-// when a term of the outermost AND of its WHERE pins the tenant to a value
-// that is fixed for the statement.
-func TestAPaginatedQueryOfAStreamWithoutATenantPinsOne(t *testing.T) {
-	for _, c := range []struct {
-		sql    string
-		pinned bool
-	}{
-		{"SELECT type FROM ev WHERE tenant IS NULL ORDER BY seq", true},
-		{"SELECT type FROM ev WHERE seq > 1 AND tenant = 'acme' ORDER BY seq", true},
-		{"SELECT type FROM ev WHERE 'acme' = tenant ORDER BY seq", true},
-		{"SELECT type FROM ev ORDER BY seq", false},
-		{"SELECT type FROM ev WHERE tenant = 'a' OR tenant = 'b' ORDER BY seq", false},
-		{"SELECT type FROM ev WHERE tenant = type ORDER BY seq", false},
-		{"SELECT type FROM ev WHERE tenant = CAST(uuidv7() AS STRING) ORDER BY seq", false},
-		{"SELECT type FROM ev WHERE tenant IS NOT NULL ORDER BY seq", false},
+// A paginated Query without a tenant reads the events with no tenant,
+// whatever its WHERE says of the tenant: no term narrows the read to the
+// events of one tenant.
+func TestAPaginatedQueryOfAStreamWithoutATenantReadsTheEventsWithNoTenant(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT type FROM ev WHERE tenant IS NULL ORDER BY seq",
+		"SELECT type FROM ev WHERE seq > 1 AND tenant = 'acme' ORDER BY seq",
+		"SELECT type FROM ev ORDER BY seq",
+		"SELECT type FROM ev WHERE tenant = type ORDER BY seq",
 	} {
-		p, err := streamPageOf(t, tenant.Key{}, c.sql)
-		if !c.pinned {
-			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
-				t.Errorf("%s: %v, want INVALID_REQUEST", c.sql, err)
-			}
-			continue
-		}
-		if err != nil || !p.Stream.Scan.Pinned {
-			t.Errorf("%s: %+v, %v, want a read of one tenant", c.sql, p, err)
+		p, err := streamPageOf(t, tenant.Key{}, sql)
+		if err != nil || p.Stream.Scan.Stream.Every || p.Stream.Scan.Stream.Tenant != (tenant.Key{}) {
+			t.Errorf("%s: %+v, %v, want a read of the events with no tenant", sql, p, err)
 		}
 	}
 }
@@ -121,7 +106,7 @@ func TestAPaginatedQueryOfAStreamWithoutATenantPinsOne(t *testing.T) {
 // BY seq. Bounds of emitted_at do not narrow the read in the order of
 // visible_at.
 func TestAPaginatedSelectOfScheduledEventsReadsByKeyOnlyInTheOrderOfVisibleAt(t *testing.T) {
-	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,51 +138,41 @@ func TestAPaginatedSelectOfScheduledEventsReadsByKeyOnlyInTheOrderOfVisibleAt(t 
 	}
 }
 
-// A paginated Query of scheduled_events() without a tenant ID reads the
-// events of one tenant only when WHERE pins the tenant, as a read of the
-// visible events does.
-func TestAPaginatedQueryOfScheduledEventsWithoutATenantPinsOne(t *testing.T) {
-	for _, c := range []struct {
-		sql    string
-		pinned bool
-	}{
-		{"SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at", true},
-		{"SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY name", true},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at", false},
-		{"SELECT type FROM scheduled_events(ev) WHERE tenant = type ORDER BY visible_at", false},
+// A paginated Query of scheduled_events() without a tenant reads the
+// scheduled events with no tenant, as a read of the visible events does.
+func TestAPaginatedQueryOfScheduledEventsWithoutATenantReadsTheEventsWithNoTenant(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at",
+		"SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY name",
+		"SELECT type FROM scheduled_events(ev) ORDER BY visible_at",
 	} {
-		p, err := streamPageOf(t, tenant.Key{}, c.sql)
-		if !c.pinned {
-			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
-				t.Errorf("%s: %v, want INVALID_REQUEST", c.sql, err)
-			}
-			continue
-		}
-		if err != nil || !p.Stream.Scan.Pinned {
-			t.Errorf("%s: %+v, %v, want a read of one tenant", c.sql, p, err)
+		p, err := streamPageOf(t, tenant.Key{}, sql)
+		if err != nil || p.Stream.Scan.Stream.Every || p.Stream.Scan.Stream.Tenant != (tenant.Key{}) {
+			t.Errorf("%s: %+v, %v, want a read of the scheduled events with no tenant", sql, p, err)
 		}
 	}
 }
 
-// A read of scheduled_events() narrows by seq, by emitted_at, and by
-// tenant as a read of the Stream does: a Query without a tenant ID reads
-// every tenant, which seq and emitted_at narrow only when WHERE pins the
-// tenant. EXPLAIN shows it as a read of the Stream with the key VISIBLE_AT,
-// apart from a read of the visible events, whose key is EVENT_SEQ. Its rows
-// have the column receipt after the columns of the events.
+// A read of scheduled_events() narrows by seq and by emitted_at as a read
+// of the Stream does: a Query without a tenant reads the events with no
+// tenant, which seq and emitted_at narrow, and a CROSS TENANT query reads
+// every tenant, which nothing narrows. EXPLAIN shows it as a read of the
+// Stream with the key VISIBLE_AT, apart from a read of the visible events,
+// whose key is EVENT_SEQ. Its rows have the column receipt after the
+// columns of the events.
 func TestAReadOfScheduledEventsIsARowOfExplainWithItsOwnKey(t *testing.T) {
 	for _, c := range []struct {
 		sql       string
 		byTime    bool
 		bounds    int
-		pinned    bool
 		wantReads string
 	}{
-		{"SELECT * FROM scheduled_events(ev)", false, 0, false, "STREAM public.ev VISIBLE_AT ()"},
-		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW()", false, 0, false, "STREAM public.ev VISIBLE_AT ()"},
-		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW() AND s.tenant = 'a'", false, 1, true, "STREAM public.ev VISIBLE_AT (seq, tenant)"},
-		{"SELECT * FROM scheduled_events(ev) WHERE emitted_at < NOW() AND tenant IS NULL", true, 1, true, "STREAM public.ev VISIBLE_AT (emitted_at, tenant)"},
-		{"SELECT * FROM ev WHERE seq IN (SELECT seq FROM scheduled_events(ev))", false, 0, false, "STREAM public.ev EVENT_SEQ (); STREAM public.ev VISIBLE_AT ()"},
+		{"SELECT * FROM scheduled_events(ev)", false, 0, "STREAM public.ev VISIBLE_AT ()"},
+		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW()", false, 1, "STREAM public.ev VISIBLE_AT (seq)"},
+		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW() AND s.tenant = 'a'", false, 1, "STREAM public.ev VISIBLE_AT (seq)"},
+		{"SELECT * FROM scheduled_events(ev) WHERE emitted_at < NOW() AND tenant IS NULL", true, 1, "STREAM public.ev VISIBLE_AT (emitted_at)"},
+		{"CROSS TENANT SELECT * FROM scheduled_events(ev) WHERE seq > 1 AND tenant = 'a'", false, 0, "STREAM public.ev VISIBLE_AT ()"},
+		{"SELECT * FROM ev WHERE seq IN (SELECT seq FROM scheduled_events(ev))", false, 0, "STREAM public.ev EVENT_SEQ (); STREAM public.ev VISIBLE_AT ()"},
 	} {
 		p, perr := syntax.Parse(c.sql)
 		if perr != nil {
@@ -215,8 +190,8 @@ func TestAReadOfScheduledEventsIsARowOfExplainWithItsOwnKey(t *testing.T) {
 				scheduled = scan
 			}
 		}
-		if scheduled == nil || scheduled.ByTime != c.byTime || len(scheduled.Lower)+len(scheduled.Upper) != c.bounds || scheduled.Pinned != c.pinned || scheduled.Width() != 11 {
-			t.Errorf("%s: the scan of the scheduled events is %+v, want by time %v, %d bounds, pinned %v, and 11 columns", c.sql, scheduled, c.byTime, c.bounds, c.pinned)
+		if scheduled == nil || scheduled.ByTime != c.byTime || len(scheduled.Lower)+len(scheduled.Upper) != c.bounds || scheduled.Width() != 11 {
+			t.Errorf("%s: the scan of the scheduled events is %+v, want by time %v, %d bounds, and 11 columns", c.sql, scheduled, c.byTime, c.bounds)
 		}
 		if got := formatReads(Reads(pl)); got != c.wantReads {
 			t.Errorf("Reads(%q) = %q, want %q", c.sql, got, c.wantReads)

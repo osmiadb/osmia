@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // streamMemTxn holds the keys of the indexes of the events of a Stream, and
@@ -148,7 +149,7 @@ func TestScanStreamPageLookaheadIsNotCounted(t *testing.T) {
 // up to the key that it touched last: the lookahead, the last event before a
 // cut off, or the end of the range.
 func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
-	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "a")
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
 		k, err := keyspace.StreamBySeqKey(pageStreamID, kt, seq)
 		if err != nil {
@@ -250,7 +251,7 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 	for seq := uint64(1); seq <= 6; seq++ {
 		at, visible := int64(seq)*100, scheduledVisibleAt[seq]
 		id := scheduledEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at, Type: "s", HasTenant: has, TenantTypeID: tenant.BootstrapTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at, Type: "s", HasTenant: has, TenantTypeID: typestest.TenantTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -362,7 +363,7 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 // A scheduled event has the times of its key by event ID, and the receipt
 // that the token of that key and its tenant give.
 func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
-	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "acme")
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
 	tx, s := newScheduledTxn(t, 1, kt)
 	var rows [][]types.Value
 	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Tenant: kt}, func(values []types.Value) error {
@@ -396,7 +397,7 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 // last event before a cut off, or the end of the range. A boundary of
 // visible_at and seq orders the events of one visible_at by seq.
 func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
-	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "a")
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "a")
 	key := func(seq uint64) []byte {
 		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, scheduledVisibleAt[seq], seq)
 		if err != nil {
@@ -451,7 +452,7 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 // the read of the range that it read. A read of every tenant reads the
 // events of each tenant with scheduled events.
 func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
-	a, none := keyspace.ForTenant(tenant.BootstrapTypeID, "a"), keyspace.NoTenant()
+	a, none := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.NoTenant()
 	span := func(s keyspace.Span, err error) keyspace.Span {
 		t.Helper()
 		if err != nil {
@@ -501,7 +502,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		})
 	}
 
-	tx, s := newScheduledTxn(t, 1, a, none, keyspace.ForTenant(tenant.BootstrapTypeID, "b"))
+	tx, s := newScheduledTxn(t, 1, a, none, keyspace.ForTenant(typestest.TenantTypeID, "b"))
 	got := map[string][]uint64{}
 	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
 		tenant := "none"
@@ -514,8 +515,8 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 3 || !slices.Equal(got["a"], scheduledOrder) || !slices.Equal(got["b"], scheduledOrder) || !slices.Equal(got["none"], scheduledOrder) {
-		t.Errorf("the read of every tenant gave %v, want the events of a, b, and none", got)
+	if len(got) != 2 || !slices.Equal(got["a"], scheduledOrder) || !slices.Equal(got["b"], scheduledOrder) {
+		t.Errorf("the read of every tenant gave %v, want the events of a and b, and none with no tenant", got)
 	}
 }
 

@@ -71,7 +71,7 @@ func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 	l := startLeader(t, e)
 	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE notes (tenant_id tk_string, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id)) TENANT KEY (tenant_id)"))
 	for _, name := range []string{"ta", "tb", "ta"} {
-		tn, err := tenant.ForBootstrap(name)
+		tn, err := tkString(l, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,20 +79,20 @@ func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 			t.Fatalf("INSERT of the tenant %s: %v", name, err)
 		}
 	}
-	got := query(t, l, "SELECT tenant_id, id FROM notes ORDER BY tenant_id, id")
+	got := query(t, l, "CROSS TENANT SELECT tenant_id, id FROM notes ORDER BY tenant_id, id")
 	wantRows(t, "the rows of the tenants", got, [][]types.Value{
 		{str("ta"), i64(1)}, {str("ta"), i64(2)}, {str("tb"), i64(1)},
 	})
 
 	// A row of another tenant fails before it takes a number of the
 	// counter of that tenant.
-	ta, err := tenant.ForBootstrap("ta")
+	ta, err := tkString(l, "ta")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (tenant_id, body) VALUES ('tb', 'n')")}, nil, nil)
 	wantReason(t, "an INSERT of a row of another tenant", err, reasons.TenantMismatch)
-	tb, err := tenant.ForBootstrap("tb")
+	tb, err := tkString(l, "tb")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestPurgeTenantDeletesTheCountersOfTheTenantAndTruncateKeepsThem(t *testing
 	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE notes (tenant_id tk_string, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id)) TENANT KEY (tenant_id)"))
 	in := func(name string, steps ...Step) []exec.Result {
 		t.Helper()
-		tn, err := tenant.ForBootstrap(name)
+		tn, err := tkString(l, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -258,7 +258,7 @@ func TestPurgeTenantDeletesTheCountersOfTheTenantAndTruncateKeepsThem(t *testing
 	in("b", insert)
 	in("a", step("TRUNCATE TABLE notes"))
 	wantRows(t, "the INSERT after TRUNCATE TABLE", in("a", insert)[0], [][]types.Value{{i64(3)}})
-	in("a", step("PURGE TENANT 'a'"))
+	in("a", step("PURGE TENANT"))
 	wantRows(t, "the INSERT after PURGE TENANT", in("a", insert)[0], [][]types.Value{{i64(1)}})
 	wantRows(t, "the INSERT of the other tenant", in("b", insert)[0], [][]types.Value{{i64(2)}})
 }
@@ -279,17 +279,17 @@ func TestATransactionThatTakesANumberAfterAPurgeOfTheCounterConflicts(t *testing
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t, true)
 		l := startLeader(t, e)
-		ta, err := tenant.ForBootstrap("a")
+		batch(t, l, step(createTenantType), step(createNotes))
+		ta, err := tkString(l, "a")
 		if err != nil {
 			t.Fatal(err)
 		}
-		batch(t, l, step(createTenantType), step(createNotes))
 		if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		old := openInteractiveIn(t, l, ta)
 		wantRows(t, "the rows of the snapshot", old.execute(t, "SELECT count(*) FROM notes"), [][]types.Value{{i64(2)}})
-		if _, err := executeTx(l, t.Context(), ta, []Step{step("PURGE TENANT 'a'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), ta, []Step{step("PURGE TENANT")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		old.in <- openStep{sql: "INSERT INTO notes (body) VALUES ('z')"}
@@ -311,16 +311,16 @@ func TestATransactionThatTakesANumberAfterAPurgeOfTheCounterConflicts(t *testing
 func TestABatchThatTakesANumberAfterAPurgeOfTheCounterRunsAgain(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
-	ta, err := tenant.ForBootstrap("a")
+	batch(t, l, step(createTenantType), step(createNotes))
+	ta, err := tkString(l, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch(t, l, step(createTenantType), step(createNotes))
 	if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	l.adj.(*testAdjudicator).beforeTake = func() {
-		if _, err := executeTx(l, t.Context(), ta, []Step{step("PURGE TENANT 'a'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), ta, []Step{step("PURGE TENANT")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -328,7 +328,7 @@ func TestABatchThatTakesANumberAfterAPurgeOfTheCounterRunsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the batch that takes a number after the purge of the counter: %v", err)
 	}
-	got := query(t, l, "SELECT tenant_id, id FROM notes")
+	got := query(t, l, "CROSS TENANT SELECT tenant_id, id FROM notes")
 	wantRows(t, "the rows after the batch", got, [][]types.Value{{str("a"), res[0].Rows[0][0]}})
 }
 

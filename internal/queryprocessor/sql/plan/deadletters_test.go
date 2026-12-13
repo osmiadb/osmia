@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // oneConsumer is a catalog with the namespace public, the Stream ev, and
@@ -57,7 +58,7 @@ func deadLetterPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error
 // has one value in the read, anywhere. Each other ORDER BY reads every
 // event.
 func TestAPaginatedSelectOfDeadLettersReadsByKeyOnlyInTheOrderOfDeadLetteredAt(t *testing.T) {
-	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,43 +87,56 @@ func TestAPaginatedSelectOfDeadLettersReadsByKeyOnlyInTheOrderOfDeadLetteredAt(t
 	}
 }
 
-// A paginated Query of dead_letters() without a tenant ID reads the DLQ of
-// one tenant only when WHERE pins the tenant, as a read of a Stream does.
-// A read that is not paginated reads every tenant, unless WHERE pins one.
-func TestAQueryOfDeadLettersWithoutATenantPinsOne(t *testing.T) {
-	for _, c := range []struct {
-		sql    string
-		pinned bool
-	}{
-		{"SELECT type FROM dead_letters(w) WHERE tenant IS NULL ORDER BY dead_lettered_at", true},
-		{"SELECT type FROM dead_letters(public.w) AS d WHERE d.tenant = 'acme' ORDER BY type", true},
-		{"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at", false},
-		{"SELECT type FROM dead_letters(w) WHERE tenant = type ORDER BY dead_lettered_at", false},
+// A Query of dead_letters() without a tenant reads the DLQ of the events
+// with no tenant, also when it is paginated, whatever its WHERE says of the
+// tenant: WHERE narrows no read to one tenant. A CROSS TENANT query reads
+// the DLQ of every tenant, and its read has no range either.
+func TestAQueryOfDeadLettersWithoutATenantReadsTheEventsWithNoTenant(t *testing.T) {
+	for _, sql := range []string{
+		"SELECT type FROM dead_letters(w) WHERE tenant IS NULL ORDER BY dead_lettered_at",
+		"SELECT type FROM dead_letters(public.w) AS d WHERE d.tenant = 'acme' ORDER BY type",
+		"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at",
 	} {
-		p, err := deadLetterPageOf(t, tenant.Key{}, c.sql)
-		if !c.pinned {
-			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
-				t.Errorf("%s: %v, want INVALID_REQUEST", c.sql, err)
-			}
-			continue
+		p, err := deadLetterPageOf(t, tenant.Key{}, sql)
+		if err != nil || p.DeadLetters.Scan.Source.Every || p.DeadLetters.Scan.Source.Tenant != (tenant.Key{}) {
+			t.Errorf("%s: %+v, %v, want a read of the events with no tenant", sql, p, err)
 		}
-		if err != nil || !p.DeadLetters.Scan.Pinned {
-			t.Errorf("%s: %+v, %v, want a read of one tenant", c.sql, p, err)
-		}
-	}
-	sql := "SELECT * FROM dead_letters(w) WHERE tenant IS NULL"
-	parsed, perr := syntax.Parse(sql)
-	if perr != nil {
-		t.Fatal(perr)
 	}
 	c := oneConsumer{oneStream{catalog.NewStream(40)}, &catalog.Consumer{ID: 41, Stream: 40, Filter: "#"}}
-	s, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Query: true})
-	if err != nil {
-		t.Fatal(err)
+	for sql, every := range map[string]bool{
+		"SELECT * FROM dead_letters(w) WHERE tenant IS NULL":                 false,
+		"CROSS TENANT SELECT * FROM dead_letters(w) WHERE tenant = 'acme'": true,
+	} {
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		s, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Query: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pl := Build(s.Statement)
+		if got, want := formatReads(Reads(pl)), "CONSUMER public.w DEAD_LETTERED_AT ()"; got != want {
+			t.Errorf("%s has the reads %q, want %q", sql, got, want)
+		}
+		if scan := pl.(*Select).Runs()[0].Root; !hasEveryDLQ(scan, every) {
+			t.Errorf("%s: the DLQ read of every tenant is not %t", sql, every)
+		}
 	}
-	if got, want := formatReads(Reads(Build(s.Statement))), "CONSUMER public.w DEAD_LETTERED_AT (tenant)"; got != want {
-		t.Errorf("%s has the reads %q, want %q", sql, got, want)
+}
+
+// hasEveryDLQ reports whether the plan under n reads a DLQ whose read of
+// every tenant is every.
+func hasEveryDLQ(n Node, every bool) bool {
+	if d, ok := n.(*DeadLetterScan); ok {
+		return d.Source.Every == every
 	}
+	for _, in := range n.Inputs() {
+		if hasEveryDLQ(in, every) {
+			return true
+		}
+	}
+	return false
 }
 
 // dlqWriteOf binds the statement sql of a transaction with the tenant ID tn
@@ -147,7 +161,7 @@ func dlqWriteOf(t *testing.T, tn tenant.Key, sql string) (Plan, error) {
 // shows the read of the DLQ first, as a read of the Consumer with the key
 // DEAD_LETTERED_AT and no path, and then the reads of their subqueries.
 func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
-	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}

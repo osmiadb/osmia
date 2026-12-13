@@ -557,8 +557,8 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			cl.checkIn(t, t2, tenSQL, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(10))}, true)
 
 			// Without request tenant (CROSS TENANT Query): EXPLAIN shows an unnarrowed PRIMARY KEY scan.
-			cl.checkQueryIn(t, "", "EXPLAIN "+tenSQL, explainColumns, []*osmiav1.Row{readOf("tc")}, true)
-			cl.checkQueryIn(t, "", tenSQL, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(10)), values(int64Value(2)), values(int64Value(1))}, true)
+			cl.checkQueryIn(t, "", "EXPLAIN CROSS TENANT "+tenSQL, explainColumns, []*osmiav1.Row{readOf("tc")}, true)
+			cl.checkQueryIn(t, "", "CROSS TENANT "+tenSQL, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(10)), values(int64Value(2)), values(int64Value(1))}, true)
 
 			// Shared table without tenant uses bitmap indexes normally.
 			const shSQL = "SELECT id FROM sc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"

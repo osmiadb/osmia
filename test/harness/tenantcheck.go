@@ -187,14 +187,13 @@ func (c *txChecker) purges() []purge {
 			continue
 		}
 		op := c.ops[i]
-		for j, s := range c.statements[i] {
-			p, ok := s.(*syntax.PurgeTenant)
-			if !ok {
+		for _, s := range c.statements[i] {
+			if _, ok := s.(*syntax.PurgeTenant); !ok {
 				continue
 			}
 			// The check of the entry reports a tenant ID that the batch
 			// cannot purge.
-			if tn, err := statementTenant(p.Tenant, op.Request.Steps[j].Params, op.Request.Tenant); err == nil {
+			if tn, err := batchPurgedTenant(op.Request.Tenant); err == nil {
 				out = append(out, purge{tenant: tn, lsn: lsn, op: i})
 			}
 		}

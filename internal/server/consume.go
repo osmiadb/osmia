@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/node"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Consume attaches the stream to a Consumer as a worker. The client sends
@@ -154,8 +153,7 @@ func deliveredMessage(d node.Delivered) *osmiav1.DeliveredMessage {
 		AckWait:      durationpb.New(d.AckWait),
 	}
 	if d.HasTenant {
-		// The bootstrap tenant type is the only tenant type.
-		m.Tenant = &osmiav1.TenantKey{Type: tenant.BootstrapTypeName, Id: d.Tenant}
+		m.Tenant = &osmiav1.TenantKey{Type: d.TenantType, Id: d.Tenant}
 	}
 	if len(d.Headers) > 0 {
 		m.Headers = make(map[string]string, len(d.Headers))

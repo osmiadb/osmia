@@ -1900,11 +1900,11 @@ func (c *txChecker) checkPurge(lsn logentry.LSN, i int, shard string, writes map
 	}
 	cc := c.consumers
 	op := c.ops[i]
-	for j, st := range c.statements[i] {
+	for _, st := range c.statements[i] {
 		if _, ok := st.(*syntax.PurgeTenant); !ok {
 			continue
 		}
-		tn, err := statementTenant(st.(*syntax.PurgeTenant).Tenant, op.Request.Steps[j].Params, op.Request.Tenant)
+		tn, err := batchPurgedTenant(op.Request.Tenant)
 		if err != nil {
 			continue
 		}
@@ -2080,6 +2080,16 @@ func (c *txChecker) checkConsumerReads() {
 			if name == "" {
 				spans, what = cc.inflightHeld, "are in process"
 			}
+			// A read of a DLQ without a tenant reads the events with no
+			// tenant, and a CROSS TENANT read the events of every tenant.
+			cross := crossTenantRead(s)
+			inScope := func(ev cevent) bool {
+				if name == "" {
+					return true
+				}
+				ce := c.streams.byID[ev.id]
+				return ev.consumer == ids[name] && (ce == nil || ce.event.HasTenant == cross)
+			}
 			seen, err := readConsumerEvents(res[j], name, ids)
 			if err != nil {
 				c.add("", "statement %d of operation %d reads the events of the Consumers, and its result is not events: %v", j, op.ID, err)
@@ -2091,7 +2101,7 @@ func (c *txChecker) checkConsumerReads() {
 				}
 			}
 			for _, ev := range slices.SortedFunc(maps.Keys(spans), compareCEvents) {
-				if name != "" && ev.consumer != ids[name] {
+				if !inScope(ev) {
 					continue
 				}
 				in, through := false, false

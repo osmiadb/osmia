@@ -37,7 +37,7 @@ import (
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	var replayed *osmiav1.CommitTxResult
 	committed := &osmiav1.CommitTxResult{}
-	b, err := begin(ctx, stream, &replayed, &committed)
+	b, rawTenant, err := begin(ctx, stream, &replayed, &committed)
 	if err != nil {
 		return err
 	}
@@ -47,6 +47,9 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 	}
 	ctx, err = withMinCatalogVersion(ctx)
 	if err != nil {
+		return err
+	}
+	if b.Tenant, err = requestTenant(ctx, l, rawTenant, "BeginTx"); err != nil {
 		return err
 	}
 	var end queryprocessor.End
@@ -72,37 +75,34 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 }
 
 // begin reads the first message of the stream, which must be BeginTx, and
-// returns the begin of the transaction. The replay of the first response of
+// returns the begin of the transaction, without its tenant, and the field
+// tenant of BeginTx, which the caller resolves. The replay of the first response of
 // its idempotency key goes to replayed, and the record of the key holds the
 // response in committed.
-func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed, committed **osmiav1.CommitTxResult) (queryprocessor.Begin, error) {
+func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed, committed **osmiav1.CommitTxResult) (queryprocessor.Begin, *osmiav1.TenantKey, error) {
 	msg, err := stream.Receive()
 	if errors.Is(err, io.EOF) {
-		return queryprocessor.Begin{}, dberr.New(reasons.InvalidRequest, "the client ended the stream before BeginTx; a stream of Transaction begins with BeginTx")
+		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the client ended the stream before BeginTx; a stream of Transaction begins with BeginTx")
 	}
 	if err != nil {
-		return queryprocessor.Begin{}, err
+		return queryprocessor.Begin{}, nil, err
 	}
 	b := msg.GetBegin()
 	if b == nil {
 		//msgcheck:allow the message holds the name of a message of the schema of osmia.v1
-		return queryprocessor.Begin{}, dberr.New(reasons.InvalidRequest, "the first message of the stream is "+action(msg)+"; a stream of Transaction begins with BeginTx")
+		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the first message of the stream is "+action(msg)+"; a stream of Transaction begins with BeginTx")
 	}
 	if b.GetTag() != "" {
-		return queryprocessor.Begin{}, unbuilt("tag", "BeginTx")
+		return queryprocessor.Begin{}, nil, unbuilt("tag", "BeginTx")
 	}
 	if b.GetReadOnly() && (b.GetIdempotencyKey() != "" || b.GetIdempotencyTtl() != nil || len(b.GetIdempotencyFingerprint()) > 0) {
-		return queryprocessor.Begin{}, dberr.New(reasons.InvalidRequest, "the field read_only of BeginTx is set with an idempotency key, TTL, or fingerprint; a read-only transaction commits nothing, so it has no record to replay")
-	}
-	tn, err := requestTenant(b.GetTenant(), "BeginTx")
-	if err != nil {
-		return queryprocessor.Begin{}, err
+		return queryprocessor.Begin{}, nil, dberr.New(reasons.InvalidRequest, "the field read_only of BeginTx is set with an idempotency key, TTL, or fingerprint; a read-only transaction commits nothing, so it has no record to replay")
 	}
 	key, err := interactiveIdempotency(ctx, b, replayed, committed)
 	if err != nil {
-		return queryprocessor.Begin{}, err
+		return queryprocessor.Begin{}, nil, err
 	}
-	return queryprocessor.Begin{Tenant: tn, Key: key, ReadOnly: b.GetReadOnly()}, nil
+	return queryprocessor.Begin{Key: key, ReadOnly: b.GetReadOnly()}, b.GetTenant(), nil
 }
 
 // runSteps runs in tx each statement that the client sends on the stream,

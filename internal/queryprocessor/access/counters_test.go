@@ -35,7 +35,7 @@ func TestTheMarkOfACounterWritesTheValueOfTheCounter(t *testing.T) {
 	}
 	def.TenantColumn, def.TenantType = 1, typestest.TenantTypeID
 	def.Columns[1].AutoIncrement = true
-	ta, err := tenant.ForBootstrap("a")
+	ta, err := tenant.Parse(typestest.TenantTypeID, "a", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

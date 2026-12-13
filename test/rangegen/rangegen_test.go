@@ -54,30 +54,31 @@ func TestMain(m *testing.M) {
 // PrevBucket < SameBucketPrev < Target < SameBucketPrefixExt < SameBucketNext < NextBucket.
 func TestTenantClusterInvariants(t *testing.T) {
 	for seed := range uint64(16) {
-		tc := rangegen.SynthesizeTenantCluster(seed)
-		b := keyspace.BucketOf(tenant.BootstrapTypeID, tc.Target)
+		const typeID = 7
+		tc := rangegen.SynthesizeTenantCluster(seed, typeID)
+		b := keyspace.BucketOf(typeID, tc.Target)
 		if b != tc.Bucket || b < 1 || b > keyspace.BucketCount-2 {
 			t.Fatalf("seed %d: Target %q bucket=%d (want %d in [1..1022])", seed, tc.Target, b, tc.Bucket)
 		}
-		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.PrevBucket); got != b-1 {
+		if got := keyspace.BucketOf(typeID, tc.PrevBucket); got != b-1 {
 			t.Fatalf("seed %d: PrevBucket %q bucket=%d, want %d", seed, tc.PrevBucket, got, b-1)
 		}
-		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.SameBucketPrev); got != b || tc.SameBucketPrev >= tc.Target {
+		if got := keyspace.BucketOf(typeID, tc.SameBucketPrev); got != b || tc.SameBucketPrev >= tc.Target {
 			t.Fatalf("seed %d: SameBucketPrev %q bucket=%d vs Target %q", seed, tc.SameBucketPrev, got, tc.Target)
 		}
-		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.SameBucketPrefixExt); got != b || !strings.HasPrefix(tc.SameBucketPrefixExt, tc.Target) || len(tc.SameBucketPrefixExt) <= len(tc.Target) {
+		if got := keyspace.BucketOf(typeID, tc.SameBucketPrefixExt); got != b || !strings.HasPrefix(tc.SameBucketPrefixExt, tc.Target) || len(tc.SameBucketPrefixExt) <= len(tc.Target) {
 			t.Fatalf("seed %d: SameBucketPrefixExt %q invalid for Target %q", seed, tc.SameBucketPrefixExt, tc.Target)
 		}
-		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.SameBucketNext); got != b || tc.SameBucketNext <= tc.SameBucketPrefixExt {
+		if got := keyspace.BucketOf(typeID, tc.SameBucketNext); got != b || tc.SameBucketNext <= tc.SameBucketPrefixExt {
 			t.Fatalf("seed %d: SameBucketNext %q not > PrefixExt %q", seed, tc.SameBucketNext, tc.SameBucketPrefixExt)
 		}
-		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.NextBucket); got != b+1 {
+		if got := keyspace.BucketOf(typeID, tc.NextBucket); got != b+1 {
 			t.Fatalf("seed %d: NextBucket %q bucket=%d, want %d", seed, tc.NextBucket, got, b+1)
 		}
 		ordered := []string{tc.PrevBucket, tc.SameBucketPrev, tc.Target, tc.SameBucketPrefixExt, tc.SameBucketNext, tc.NextBucket}
 		var prev []byte
 		for i, id := range ordered {
-			pref, err := keyspace.TableRowPrefix(10, keyspace.ForTenant(tenant.BootstrapTypeID, id))
+			pref, err := keyspace.TableRowPrefix(10, keyspace.ForTenant(typeID, id))
 			if err != nil {
 				t.Fatalf("TableRowPrefix(%q): %v", id, err)
 			}
@@ -123,7 +124,8 @@ func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
 	for _, rc := range runs {
 		t.Run(rc.mode.String()+"_seed"+strconv.FormatUint(rc.seed, 10), func(t *testing.T) {
 			env := openTestNode(t)
-			cluster := rangegen.NewCluster(rc.seed, rc.mode)
+			env.execDDL(t, "CREATE TENANT TYPE IF NOT EXISTS "+rangegen.TenantType+" AS STRING")
+			cluster := rangegen.NewCluster(rc.seed, rc.mode, env.tenant(t, "x").TypeID())
 			r := rand.New(rand.NewPCG(rc.seed+101, rc.seed*17+503))
 
 			// Create relational schema and seed gapped rows across all tenants.
@@ -256,7 +258,7 @@ func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
 
 					// 4b. Full end-to-end interactive Tx A + concurrent batch Tx B!
 					logSeq++
-					tenID := parseTenant(t, sc.Tenant)
+					tenID := env.tenant(t, sc.Tenant)
 					var gotTargetRows [][]rangegen.Value
 					commitErr := env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
 						for _, ov := range sc.OverlaySteps {
@@ -437,7 +439,7 @@ func (e *testNodeEnv) execBatch(t *testing.T, ten string, sqls ...string) {
 	for i, s := range sqls {
 		steps[i] = queryprocessor.Step{SQL: s}
 	}
-	if _, err := executeTx(e.p, t.Context(), parseTenant(t, ten), steps, nil, nil); err != nil {
+	if _, err := executeTx(e.p, t.Context(), e.tenant(t, ten), steps, nil, nil); err != nil {
 		t.Fatalf("ExecuteTx(%q, %v): %v", ten, sqls, err)
 	}
 }
@@ -445,7 +447,7 @@ func (e *testNodeEnv) execBatch(t *testing.T, ten string, sqls ...string) {
 func (e *testNodeEnv) explain(t *testing.T, ten, sql string, params []rangegen.Value, pageSize uint32) []rangegen.ExplainRow {
 	t.Helper()
 	var sk sink
-	tenID := parseTenant(t, ten)
+	tenID := e.tenant(t, ten)
 	tvs := toParamMap(t, params)
 	if pageSize > 0 {
 		if _, err := e.p.QueryPage(t.Context(), tenID, "EXPLAIN "+sql, tvs, pageSize, "", &sk); err != nil {
@@ -497,7 +499,7 @@ func (e *testNodeEnv) preparePage(t *testing.T, s0 *rangegen.ShadowDB, sc *range
 	}
 	// Advance PrimePages forward on both ShadowDB and real Processor to obtain
 	// synchronized logical boundary and real opaque page_token.
-	tenID := parseTenant(t, sc.Tenant)
+	tenID := e.tenant(t, sc.Tenant)
 	tvs := toParamMap(t, stmt.Params)
 	var tok string
 	var bound *rangegen.ShadowPageBoundary
@@ -525,17 +527,17 @@ func (e *testNodeEnv) preparePage(t *testing.T, s0 *rangegen.ShadowDB, sc *range
 	return &rangegen.ShadowPageReq{PageSize: sc.PageSize, Boundary: bound}, tok
 }
 
-func (e *testNodeEnv) shardMachine(ten string) *statemachine.Machine {
+func (e *testNodeEnv) shardMachine(t *testing.T, ten string) *statemachine.Machine {
 	if ten == "" {
 		return e.n.Machine()
 	}
-	shardID := shardmap.Default().ShardForTenant(tenant.BootstrapTypeID, ten)
+	shardID := shardmap.Default().ShardForTenant(e.tenant(t, ten).TypeID(), ten)
 	return e.n.ShardMachine(shardID)
 }
 
 func (e *testNodeEnv) openDirectTx(t *testing.T, ten string) *txn.Tx {
 	t.Helper()
-	m := e.shardMachine(ten)
+	m := e.shardMachine(t, ten)
 	view, err := m.Views().View()
 	if err != nil {
 		t.Fatalf("open shard view for %q: %v", ten, err)
@@ -543,7 +545,7 @@ func (e *testNodeEnv) openDirectTx(t *testing.T, ten string) *txn.Tx {
 	catVers := catalog.NewVersions()
 	cv := catVers.Take(view.CatalogVersion())
 	snap := &directSnapshot{View: view, cv: cv, cats: catVers, taken: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
-	req := account.NewRequest(t.Context(), parseTenant(t, ten), account.User)
+	req := account.NewRequest(t.Context(), e.tenant(t, ten), account.User)
 	return txn.New(snap, &directLeader{nextRowID: 10000}, req)
 }
 
@@ -729,7 +731,7 @@ func (e *testNodeEnv) loadShadowDB(t *testing.T, cluster *rangegen.Cluster) *ran
 	t.Helper()
 	db := rangegen.NewShadowDB(cluster)
 	for _, ten := range cluster.AllTenants() {
-		tenID := parseTenant(t, ten)
+		tenID := e.tenant(t, ten)
 		for _, name := range cluster.TableOrder {
 			if name == "log" {
 				continue
@@ -806,14 +808,16 @@ func (s *sink) Row(v []types.Value) error {
 	return nil
 }
 
-func parseTenant(t *testing.T, id string) tenant.Key {
+// tenant returns the tenant of the tenant ID id of the tenant type of the
+// Cluster in the catalog of e, or the zero Key for an empty id.
+func (e *testNodeEnv) tenant(t *testing.T, id string) tenant.Key {
 	t.Helper()
 	if id == "" {
 		return tenant.Key{}
 	}
-	tid, err := tenant.ForBootstrap(id)
+	tid, err := e.p.ResolveTenant(t.Context(), rangegen.TenantType, id, "the tenant of the test")
 	if err != nil {
-		t.Fatalf("tenant.Parse(%q): %v", id, err)
+		t.Fatalf("resolve the tenant %q: %v", id, err)
 	}
 	return tid
 }

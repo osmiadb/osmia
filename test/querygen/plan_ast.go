@@ -78,7 +78,7 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		Ordered:  true,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT x.tn, x.id, x.score, %s AS org_name FROM %s AS x WHERE (x.city = 'Tokyo' OR has(x.tags, 'x')) AND x.score IS NOT NULL ORDER BY x.tn, x.id",
+				"CROSS TENANT SELECT x.tn, x.id, x.score, %s AS org_name FROM %s AS x WHERE (x.city = 'Tokyo' OR has(x.tags, 'x')) AND x.score IS NOT NULL ORDER BY x.tn, x.id",
 				pathExpr(rep, itemTen, orgTen, "x"), itemTen.name(rep),
 			)
 		},
@@ -91,7 +91,7 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		Ordered: true,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT x.id, x.score, %s AS org_name FROM %s AS x WHERE x.score IN (SELECT tier FROM %s) AND EXISTS (SELECT 1 FROM %s AS y WHERE y.tn = '%s') ORDER BY x.id",
+				"CROSS TENANT SELECT x.id, x.score, %s AS org_name FROM %s AS x WHERE x.score IN (SELECT tier FROM %s) AND EXISTS (SELECT 1 FROM %s AS y WHERE y.tn = '%s') ORDER BY x.id",
 				pathExpr(rep, itemShared, orgShared, "x"), itemShared.name(rep), orgShared.name(rep), itemTen.name(rep), t0,
 			)
 		},
@@ -104,7 +104,7 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		Ordered: true,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"WITH src AS ("+
+				"CROSS TENANT WITH src AS ("+
 					"SELECT 'kv' AS kind, count(*) AS n FROM %s "+
 					"UNION ALL SELECT 'org' AS kind, count(*) AS n FROM %s "+
 					"UNION ALL SELECT 'st' AS kind, count(*) AS n FROM %s"+
@@ -127,14 +127,14 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		},
 	})
 
-	// 6. Stream + scheduled_events + dead_letters cross-shard query (all tenants + NoTenant).
+	// 6. Stream + scheduled_events + dead_letters CROSS TENANT query (every tenant).
 	out = append(out, QueryAST{
 		Name:    "stream_scheduled_dlq_all_tenants",
 		Store:   StoreStream,
 		Ordered: true,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT 'ev' AS src, tenant, type FROM %s "+
+				"CROSS TENANT SELECT 'ev' AS src, tenant, type FROM %s "+
 					"UNION ALL SELECT 'sched' AS src, tenant, type FROM scheduled_events(%s) "+
 					"UNION ALL SELECT 'dlq' AS src, tenant, type FROM dead_letters(%s) "+
 					"ORDER BY src, tenant NULLS FIRST, type",
@@ -158,10 +158,11 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		},
 	})
 
-	// 8. Paginated dead_letters(c) WHERE tenant = t0 ORDER BY dead_lettered_at ASC.
+	// 8. Paginated dead_letters(c) of the tenant t0 ORDER BY dead_lettered_at ASC.
 	out = append(out, QueryAST{
 		Name:      "dlq_tenant_paginated_asc",
 		Store:     StoreStream,
+		Tenant:    t0,
 		Ordered:   true,
 		Paginated: true,
 		PageSize:  2,

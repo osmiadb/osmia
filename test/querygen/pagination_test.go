@@ -711,18 +711,18 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		creates = append(creates, tw.Indexed, tw.Plain)
 	}
 	execIn(tenant.Key{}, creates...)
-	t1, err := tenant.ForBootstrap("t1")
+	t1, err := p.ResolveTenant(t.Context(), querygen.IndexTenantType, "t1", "the tenant of the test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := tenant.ForBootstrap("t2")
+	t2, err := p.ResolveTenant(t.Context(), querygen.IndexTenantType, "t2", "the tenant of the test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	runSuite(t, gTen1, t1)
 	runSuite(t, gTen2, t2)
 
-	// Cross-tenant Query (no tenant ID) must match between Indexed and Plain twins.
+	// A CROSS TENANT Query (no tenant) must match between Indexed and Plain twins.
 	for range 20 {
 		q := gTen1.CrossTenantQuery()
 		gotIdx := runTwinIn(t, p, tenant.Key{}, q.Indexed, q.Params)

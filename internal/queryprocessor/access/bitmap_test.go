@@ -225,9 +225,10 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 	t.Helper()
 	var cols []catalog.Column
 	var tenantCol catalog.ColumnID
+	var tenantType catalog.ObjectID
 	var nextID catalog.ColumnID = 1
 	if tenanted {
-		tenantCol = nextID
+		tenantCol, tenantType = nextID, typestest.TenantTypeID
 		cols = append(cols, catalog.Column{ID: nextID, Name: "tenant_id", Type: stringType})
 		nextID++
 	}
@@ -256,6 +257,7 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 	def := &catalog.Table{
 		ID:           id,
 		TenantColumn: tenantCol,
+		TenantType:   tenantType,
 		Columns:      cols,
 		PrimaryKey:   catalog.PrimaryKey{Name: "items_pkey", Columns: []catalog.ColumnID{idCol}},
 		Indexes: []catalog.Index{
@@ -387,7 +389,7 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	tbl := bitmapItemsTable(t, 22, true)
 	m := newBitmapMemTxn()
-	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "t1")
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "t1")
 
 	// 1. INSERT with duplicate array elements and ARRAY[] row.
 	r1 := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "a", "b"), types.Int64Value(500), types.StringValue("n1")))
@@ -468,7 +470,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if m.puts[string(map1Key)] != 1 {
 		t.Fatalf("PK-moving UPDATE puts on row_id_map = %d, want 1", m.puts[string(map1Key)])
 	}
-	_, _, wantPK, _ := keyspace.DecodeTableRowPrefix(r1Moved.key, tenant.BootstrapTypeID)
+	_, _, wantPK, _ := keyspace.DecodeTableRowPrefix(r1Moved.key, typestest.TenantTypeID)
 	if !bytes.Equal(m.keys[string(map1Key)], wantPK) {
 		t.Fatalf("row_id_map = %x, want %x", m.keys[string(map1Key)], wantPK)
 	}
@@ -478,6 +480,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		Def: &catalog.Table{
 			ID:           100,
 			TenantColumn: 1,
+			TenantType:   typestest.TenantTypeID,
 			Columns: []catalog.Column{
 				{ID: 1, Name: "tenant_id", Type: stringType},
 				{ID: 2, Name: "id", Type: int64Type},

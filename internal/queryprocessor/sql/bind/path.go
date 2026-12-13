@@ -334,7 +334,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 			}
 			keyVals[i] = v
 		}
-		tenantID, err := evalTenantID(tenantExpr, relName, row, env)
+		tenantID, err := evalTenantID(p, tenantExpr, relName, row, env)
 		if err != nil {
 			return types.Value{}, err
 		}
@@ -363,7 +363,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 				}
 				keyVals[i] = v
 			}
-			tid, err := evalTenantID(tenantExpr, relName, row, env)
+			tid, err := evalTenantID(p, tenantExpr, relName, row, env)
 			if err != nil {
 				return nil, "", false, err
 			}
@@ -458,9 +458,10 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 	}, nil
 }
 
-// evalTenantID evaluates tenantExpr (when non-nil) and validates it as a
-// tenant ID string.
-func evalTenantID(tenantExpr *Expr, relName string, row []types.Value, env *Env) (string, error) {
+// evalTenantID evaluates tenantExpr (when non-nil), the tenant column of the
+// row that follows the path p, and validates it as a tenant ID of the tenant
+// type of the target of p, which is the tenant type of the row.
+func evalTenantID(p *Path, tenantExpr *Expr, relName string, row []types.Value, env *Env) (string, error) {
 	if tenantExpr == nil {
 		return "", nil
 	}
@@ -468,7 +469,7 @@ func evalTenantID(tenantExpr *Expr, relName string, row []types.Value, env *Env)
 	if err != nil {
 		return "", err
 	}
-	id, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, tv, "the tenant column of a row of "+relName)
+	id, err := tenant.Of(p.Target.Def.TenantTypeID(), tv, "the tenant column of a row of "+relName)
 	if err != nil {
 		return "", err
 	}
@@ -649,7 +650,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 		relPfs = appendRelPrefetch(relPfs, relPrefetch{
 			path: p,
 			keyFn: func(keyVals, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
-				tid, err := evalTenantID(tenantExpr, relName, row, env)
+				tid, err := evalTenantID(p, tenantExpr, relName, row, env)
 				if err != nil {
 					return nil, "", false, err
 				}
@@ -664,7 +665,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 			keyFn: func(keyVals, row []types.Value, env *Env) ([]types.Value, string, bool, error) {
 				var targetRow []types.Value
 				if p != nil {
-					tid, err := evalTenantID(tenantExpr, relName, row, env)
+					tid, err := evalTenantID(p, tenantExpr, relName, row, env)
 					if err != nil {
 						return nil, "", false, err
 					}
@@ -690,7 +691,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 		eval: func(keyVals, row []types.Value, env *Env) (types.Value, error) {
 			var targetRow []types.Value
 			if p != nil {
-				tenantID, err := evalTenantID(tenantExpr, relName, row, env)
+				tenantID, err := evalTenantID(p, tenantExpr, relName, row, env)
 				if err != nil {
 					return types.Value{}, err
 				}
@@ -910,7 +911,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 				if err != nil || !ok {
 					return nil, "", ok, err
 				}
-				tid, err := evalTenantID(childTenant, relName, row, env)
+				tid, err := evalTenantID(childPath, childTenant, relName, row, env)
 				if err != nil {
 					return nil, "", false, err
 				}
@@ -929,7 +930,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 				}
 				var childRow []types.Value
 				if childPath != nil {
-					tid, err := evalTenantID(childTenant, relName, row, env)
+					tid, err := evalTenantID(childPath, childTenant, relName, row, env)
 					if err != nil {
 						return nil, "", false, err
 					}
@@ -956,7 +957,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 		}
 		var childRow []types.Value
 		if childPath != nil {
-			tenantID, err := evalTenantID(childTenant, relName, row, env)
+			tenantID, err := evalTenantID(childPath, childTenant, relName, row, env)
 			if err != nil {
 				return types.Value{}, err
 			}

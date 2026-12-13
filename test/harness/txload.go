@@ -398,7 +398,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
 	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
-	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}}
+	ddlSteps := []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}}
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
 		ddlSteps = append(ddlSteps, Step{SQL: createDataForLoad(name, false)})
 	}
@@ -695,7 +695,7 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	purgeTn := tenantOnShardOf(tn, "crash-purge-tenant")
 	w1.ops = append(w1.ops,
 		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{p.hotRows(p.tenantTables[0], purgeTn)})},
-		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(purgeTn)}}})},
+		txOp{method: MethodExecuteTx, tenant: purgeTn, steps: p.markedIn(purgeTn, []Step{{SQL: "PURGE TENANT"}})},
 	)
 	// Worker 2: compact online ALTER TABLE plan (tenanted standard and DROP
 	// COLUMN interactive straddle).
@@ -847,7 +847,15 @@ func (p *planner) next(rng *rand.Rand, created int) txOp {
 		if tn == "" && rng.IntN(2) == 0 {
 			readScope = p.all()
 		}
-		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.read(rng, readScope)}}
+		step := p.read(rng, readScope)
+		// A Query without a tenant reads a table with a tenant column
+		// across the tenants.
+		if tn == "" && slices.ContainsFunc(p.tenantTables, func(name string) bool {
+			return strings.HasPrefix(step.SQL, "SELECT * FROM "+name+" ") || step.SQL == "SELECT * FROM "+name
+		}) {
+			step.SQL = "CROSS TENANT " + step.SQL
+		}
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{step}}
 	case k < 91:
 		return batch(p.markedIn(tn, p.removal(rng, tn)))
 	case k < 93:
@@ -919,7 +927,7 @@ func (p *planner) removal(rng *rand.Rand, tn string) []Step {
 	name := p.tenantTables[rng.IntN(len(p.tenantTables))]
 	var steps []Step
 	if rng.IntN(2) == 0 {
-		steps = []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tn)}}}
+		steps = []Step{{SQL: "PURGE TENANT"}}
 	} else {
 		steps = []Step{{SQL: "TRUNCATE TABLE " + name}}
 	}
@@ -1175,10 +1183,14 @@ func (p *planner) ddlOp(steps []Step) txOp {
 // the load: a Query of each table of the data, of markerTable,
 // tenantMarkerTable, and flipTable, of each table of the types, in the order of its key,
 // and of the tables of the expressions, with the Query of uuidv7() and NOW().
+// The Query of a table with a tenant column is a CROSS TENANT query.
 func (l txLoad) finalReads() []txOp {
 	var ops []txOp
-	for _, name := range slices.Concat([]string{markerTable, tenantMarkerTable}, l.tables, l.dropped, l.tenantTables) {
+	for _, name := range slices.Concat([]string{markerTable}, l.tables, l.dropped) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
+	}
+	for _, name := range slices.Concat([]string{tenantMarkerTable}, l.tenantTables) {
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
 	}
 	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)))
 }

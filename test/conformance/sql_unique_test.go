@@ -114,7 +114,7 @@ func TestAUniqueConstraintHoldsInEachTenant(t *testing.T) {
 			cl.failsIn(t, "t1", wantUniqueViolation("public.accounts", "_email_key"), sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 3, 'a')"))
 			cl.batchIn(t, "t1", sqlStep("UPDATE accounts SET email = 'b'"), sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 3, 'a')"))
 			columns := []*osmiav1.Column{{Name: "tenant_id", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "email", Type: "STRING"}}
-			cl.checkQueryIn(t, "", "SELECT * FROM accounts", columns, []*osmiav1.Row{
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM accounts", columns, []*osmiav1.Row{
 				values(stringValue("t1"), int64Value(1), stringValue("b")),
 				values(stringValue("t2"), int64Value(2), stringValue("a")),
 				values(stringValue("t1"), int64Value(3), stringValue("a")),

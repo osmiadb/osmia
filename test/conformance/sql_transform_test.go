@@ -52,6 +52,9 @@ func (tl *transformTally) skipped() int { return tl.wider + tl.narrower + tl.ord
 //
 //   - where: the rows of WHERE p, of WHERE NOT p, and of WHERE p IS NULL,
 //     with UNION ALL or put together, are the rows of the query without p.
+//   - optional: a term OPTIONAL (p OR $off) of WHERE that the request
+//     leaves out, or sends with TRUE, passes the rows of the query without
+//     it, and one that the request sends with FALSE passes the rows of p.
 //   - in: x IN (S) in the outermost AND of WHERE passes the rows that
 //     EXISTS (S') passes, where S' is S with the condition that its column
 //     equals x. S reads the rows of the query at times.
@@ -123,13 +126,20 @@ type statementsResult struct {
 	rows    [][]*osmiav1.Row
 }
 
-// runStatements runs each of the statements sqls with Query, up to the
-// first that fails.
-func runStatements(t *testing.T, cl *client, sqls []string) statementsResult {
+// runStatements runs each of the statements sqls with Query and the BOOL
+// parameters params, up to the first that fails.
+func runStatements(t *testing.T, cl *client, sqls []string, params map[string]bool) statementsResult {
 	t.Helper()
+	var values map[string]*osmiav1.Value
+	for name, v := range params {
+		if values == nil {
+			values = map[string]*osmiav1.Value{}
+		}
+		values[name] = boolValue(v)
+	}
 	var r statementsResult
 	for _, sql := range sqls {
-		got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
+		got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Params: values})
 		if got.code != 0 {
 			r.failure = got
 			return r
@@ -148,14 +158,14 @@ func evaluationError(o outcome) bool { return slices.Contains(evaluationReasons,
 func checkTransformCase(t *testing.T, cl *client, cs querygen.Case, tl *transformTally) {
 	t.Helper()
 	tl.cases++
-	want := runStatements(t, cl, []string{cs.Query})
+	want := runStatements(t, cl, []string{cs.Query}, cs.Params)
 	if want.failure.code != 0 && !evaluationError(want.failure) {
 		t.Errorf("%s: the query %s = %v, want its rows or an error of an evaluation", cs.Transformation, cs.Query, want.failure)
 		return
 	}
 	for _, f := range cs.Forms {
 		tl.forms++
-		got := runStatements(t, cl, f.Statements)
+		got := runStatements(t, cl, f.Statements, nil)
 		what := func() string {
 			return fmt.Sprintf("%s, %s: the query %s and the form %q", cs.Transformation, f.Name, cs.Query, f.Statements)
 		}

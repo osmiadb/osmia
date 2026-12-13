@@ -33,7 +33,7 @@ func (c *simCluster) groupOf(id string) *journaltest.Group {
 // writes a row of each.
 func (c *simCluster) createTables(p *queryprocessor.Processor, ta tenant.ID) {
 	c.t.Helper()
-	c.mustExec(p, tenant.ID{},
+	c.mustDDL(p,
 		"CREATE TABLE kv (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))",
 		"CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
 	c.mustExec(p, ta, "INSERT INTO kv (id, v) VALUES (1, 10)")
@@ -76,7 +76,7 @@ func TestANewLeaderReplacesTheEntryThatTheOldLeaderDidNotCommit(t *testing.T) {
 		}
 		c.mustExec(p2, ta, "INSERT INTO kv (id, v) VALUES (3, 30)")
 		c.mustExec(p2, tenant.ID{}, "UPDATE plans SET lim = 200 WHERE id = 1")
-		c.mustExec(p2, tenant.ID{}, "CREATE TABLE second (id INT64, PRIMARY KEY (id))")
+		c.mustDDL(p2, "CREATE TABLE second (id INT64, PRIMARY KEY (id))")
 		c.mustExec(p2, tenant.ID{}, "INSERT INTO second (id) VALUES (2)")
 		if got := g.Info(2).CommittedLSN; got < lost {
 			t.Fatalf("the new leader committed up to LSN %d, want at least the LSN %d of the lost entry", got, lost)
@@ -91,7 +91,7 @@ func TestANewLeaderReplacesTheEntryThatTheOldLeaderDidNotCommit(t *testing.T) {
 		if got := c.mustInts(p1, tenant.ID{}, "SELECT lim FROM plans"); !slices.Equal(got, []int64{200}) {
 			t.Fatalf("the old leader in its new term reads the SHARED rows %v, want [200]", got)
 		}
-		c.mustExec(p1, tenant.ID{}, "CREATE TABLE third (id INT64, PRIMARY KEY (id))")
+		c.mustDDL(p1, "CREATE TABLE third (id INT64, PRIMARY KEY (id))")
 		c.mustExec(p1, tenant.ID{}, "INSERT INTO third (id) VALUES (3)")
 		if got := c.mustInts(p1, tenant.ID{}, "SELECT id FROM second"); !slices.Equal(got, []int64{2}) {
 			t.Fatalf("after a DDL of the new term, the table of the other leader has the rows %v, want [2]", got)
@@ -154,7 +154,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 		p1 := c.lead(1)
 		ta, _, shardA, _ := distinctShardTenants(t)
 		c.createTables(p1, ta)
-		c.mustExec(p1, tenant.ID{}, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
+		c.mustDDL(p1, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
 		n1 := c.nodes[1].n
 		ctx, cancel := c.within(time.Minute)
 		defer cancel()

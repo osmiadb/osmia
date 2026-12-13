@@ -246,10 +246,18 @@ func hasFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
-	if arr.t.Kind() != types.Array {
+	var want types.Type
+	switch {
+	case arr.t.Kind() == types.Array:
+		want = arr.t.Elem()
+	case arr.t.Kind() == 0 && (!arr.ok || arr.v.isNull() || arr.v.Array != nil):
+		// A parameter, which has no type of its own: NULL, or an Array of
+		// the elements of the type of x. has of NULL is UNKNOWN for every
+		// x.
+	default:
 		return outcome{}, notRunForm("has of %s", arr.t)
 	}
-	x, err := ev.eval(args[1], arr.t.Elem())
+	x, err := ev.eval(args[1], want)
 	if err != nil {
 		return outcome{}, err
 	}

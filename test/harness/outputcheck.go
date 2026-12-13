@@ -11,8 +11,10 @@ import (
 // lines lines: no value that a secret or the data of the load holds appears
 // in an error or a log line. The values are each page_token that the
 // history sent or got, each receipt that it sent or got, and the markers
-// pageTokenMarker, markerReceipt, and markerEventName, with which each name
-// of an event of the load begins.
+// pageTokenMarker, markerReceipt, markerEventName, with which each name of
+// an event of the load begins, switchLabelMarker, the label of ORDER BY
+// SWITCH that no branch has, and fingerprintMarker, with which each
+// idempotency_fingerprint begins.
 func CheckOutputLeaks(ops []Op, lines []LogLine) []Violation {
 	return checkOutputLeaks(ops, nil, lines)
 }
@@ -21,7 +23,7 @@ func CheckOutputLeaks(ops []Op, lines []LogLine) []Violation {
 // of the Settles of the record of the Consumers consumes, with the receipts
 // of its deliveries.
 func checkOutputLeaks(ops []Op, consumes []ConsumeRecord, lines []LogLine) []Violation {
-	values := map[string]string{pageTokenMarker: "a page_token", markerReceipt: "a receipt", markerEventName: "a name of an event"}
+	values := map[string]string{pageTokenMarker: "a page_token", markerReceipt: "a receipt", markerEventName: "a name of an event", switchLabelMarker: "a label of ORDER BY SWITCH", fingerprintMarker: "an idempotency_fingerprint"}
 	keep := func(v, what string) {
 		if v != "" {
 			values[v] = what

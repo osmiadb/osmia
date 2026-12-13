@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"cmp"
 	"fmt"
 	"math/big"
 	"slices"
@@ -245,6 +246,8 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		return f(ev, e.Args, want)
 	case *syntax.ArrayLit:
 		return ev.arrayLit(e, want)
+	case *syntax.MapLit:
+		return ev.mapLit(e, want)
 	case *syntax.Exists:
 		return ev.exists(e.Query)
 	case *syntax.Subquery:
@@ -1242,6 +1245,60 @@ func (ev *evaluator) arrayLit(e *syntax.ArrayLit, want types.Type) (outcome, err
 	if out.ok {
 		out.v = ArrayValue(elems...)
 	}
+	return out, nil
+}
+
+// mapLit returns the outcome of MAP[k => v, ...]: a Map with the entries
+// in the order of their keys. want, when it is a Map, gives the types of the
+// keys and of the values to their literals.
+func (ev *evaluator) mapLit(e *syntax.MapLit, want types.Type) (outcome, error) {
+	if len(e.Keys) == 0 {
+		return outcome{}, notRunForm("an empty MAP[]")
+	}
+	var kw, vw types.Type
+	if want.Kind() == types.Map {
+		kw, vw = want.Key(), want.Value()
+	}
+	keys, kt, err := ev.alike(e.Keys, kw)
+	if err != nil {
+		return outcome{}, err
+	}
+	values, vt, err := ev.alike(e.Values, vw)
+	if err != nil {
+		return outcome{}, err
+	}
+	mt, err := types.MapOf(kt, vt)
+	if err != nil {
+		return outcome{}, notRunForm("a Map of %s and %s: %v", kt, vt, err)
+	}
+	out := outcome{t: mt, ok: true}
+	entries := make([]MapEntry, len(keys))
+	for i := range keys {
+		out.fails |= keys[i].fails | values[i].fails
+		out.ok = out.ok && keys[i].ok && values[i].ok
+		if keys[i].ok && keys[i].v.isNull() {
+			return outcome{}, notRunForm("a NULL key in a Map")
+		}
+		entries[i] = MapEntry{Key: keys[i].v, Value: values[i].v}
+	}
+	if !out.ok {
+		return out, nil
+	}
+	var cerr error
+	slices.SortStableFunc(entries, func(a, b MapEntry) int {
+		c, err := compareValues(a.Key, b.Key)
+		cerr = cmp.Or(cerr, err)
+		return c
+	})
+	if cerr != nil {
+		return outcome{}, notRunForm("the keys of a Map: %v", cerr)
+	}
+	for i := 1; i < len(entries); i++ {
+		if c, _ := compareValues(entries[i-1].Key, entries[i].Key); c == 0 {
+			return outcome{}, notRunForm("a Map with a key two times")
+		}
+	}
+	out.v = MapValue(entries...)
 	return out, nil
 }
 

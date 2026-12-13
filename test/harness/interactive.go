@@ -42,10 +42,13 @@ import (
 // transaction, in percent: as a Transaction with the same statements, and as
 // a Transaction that decides its writes from its reads. A Transaction of the
 // first kind ends with RollbackTx in about one in rollbackOneIn.
+// A Transaction of the first kind that commits sends its last statements
+// in CommitTx.steps in about one in commitStepsOneIn.
 const (
 	sameStatementsPercent = 25
 	decidesPercent        = 10
 	rollbackOneIn         = 6
+	commitStepsOneIn      = 2
 )
 
 // isDDLOp reports whether op contains any DDL step.
@@ -72,8 +75,15 @@ func (p *planner) sendMode(rng *rand.Rand, op txOp) txOp {
 	switch k := rng.IntN(100); {
 	case k < sameStatementsPercent:
 		op.method, op.limit, op.rollback = MethodTransaction, 0, rng.IntN(rollbackOneIn) == 0
+		if !op.rollback && rng.IntN(commitStepsOneIn) == 0 {
+			op.commitSteps = 1 + rng.IntN(len(op.steps))
+		}
 	case k < sameStatementsPercent+decidesPercent:
-		return p.readThenWrite(rng, op.tenant)
+		tx := p.readThenWrite(rng, op.tenant)
+		if rng.IntN(commitStepsOneIn) == 0 {
+			tx.commitSteps = 1
+		}
+		return tx
 	}
 	return op
 }
@@ -312,7 +322,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		}
 	}()
 	t := txStream{stream: stream}
-	begin := &osmiav1.BeginTx{Tenant: p.tenant, IdempotencyKey: p.key, IdempotencyTtl: protoTTL(p.ttlSeconds)}
+	begin := &osmiav1.BeginTx{Tenant: p.tenant, IdempotencyKey: p.key, IdempotencyTtl: protoTTL(p.ttlSeconds), ReadOnly: p.readOnly, IdempotencyFingerprint: []byte(p.fingerprint)}
 	res, end, err := t.call(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: begin}})
 	switch {
 	case err != nil:
@@ -350,6 +360,9 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 			pwMaxPages = 8
 		}
 	}
+	// commitAt is the index of the first statement that goes in
+	// CommitTx.steps, or -1 when none does.
+	commitAt, placed := -1, false
 	for i := 0; ; i++ {
 		if i == len(steps) && !decided {
 			if between != nil {
@@ -360,7 +373,13 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 			more, rb := p.decide(run.results)
 			steps, rollback, decided = append(steps, more...), rollback || rb, true
 		}
-		if i == len(steps) {
+		if !placed && decided {
+			placed = true
+			if p.commitSteps > 0 && !rollback && pw == nil && p.cut == nil {
+				commitAt = max(i, len(steps)-p.commitSteps)
+			}
+		}
+		if i == len(steps) || i == commitAt {
 			break
 		}
 		if pw != nil && i > 0 && pwPhase < 2 && pw.yield {
@@ -372,16 +391,11 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 			}
 		}
 		at := p.cut != nil && !p.cut.afterCommit && p.cut.step == i+1
-		params, err := protoParams(steps[i].Params)
+		step, err := protoStep(steps[i])
 		if err != nil {
 			return run, err
 		}
-		if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: &osmiav1.SqlStep{
-			Sql:       steps[i].SQL,
-			Params:    params,
-			PageSize:  steps[i].PageSize,
-			PageToken: steps[i].PageToken,
-		}}}); err != nil {
+		if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Execute{Execute: step}}); err != nil {
 			run.err = err
 			return run, nil
 		}
@@ -454,7 +468,24 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		return run, nil
 	}
 	run.finish = FinishCommit
-	if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}); err != nil {
+	commit := &osmiav1.CommitTx{}
+	var last []Step
+	if commitAt >= 0 {
+		last = steps[commitAt:]
+	}
+	for _, st := range last {
+		if sent != nil {
+			if err := sent(st); err != nil {
+				return run, err
+			}
+		}
+		step, err := protoStep(st)
+		if err != nil {
+			return run, err
+		}
+		commit.Steps = append(commit.Steps, step)
+	}
+	if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: commit}}); err != nil {
 		run.err = err
 		return run, nil
 	}
@@ -469,6 +500,13 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		return run, nil
 	case end || res.GetCommitted() == nil:
 		return run, outOfOrder("CommitTx", "committed", res)
+	}
+	for _, st := range res.GetCommitted().GetResults() {
+		sr, err := resultOf(st.GetCount(), st.GetRows().GetColumns(), st.GetRows().GetRows())
+		if err != nil {
+			return run, err
+		}
+		run.results = append(run.results, sr)
 	}
 	// The answer committed says that the transaction committed. An error of
 	// the stream after it, as when a kill ends the server, does not change

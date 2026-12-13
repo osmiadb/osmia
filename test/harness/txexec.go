@@ -1038,6 +1038,20 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(s.Set) == 0 {
+			// Every item of SET was OPTIONAL, and the request left each
+			// out (resolveDynamic): the UPDATE reads its rows, and writes
+			// nothing.
+			if failed {
+				return nil, &failError{fails: fails, what: "the UPDATE of the table " + name}
+			}
+			b.fails |= fails
+			matched := make([][]Value, len(rows))
+			for k, r := range rows {
+				matched[k] = r.row
+			}
+			return b.returning(qr, s.Returning, t, name, matched)
+		}
 		var next [][]Value
 		for _, r := range rows {
 			row := slices.Clone(r.row)

@@ -48,7 +48,7 @@ func (c *txChecker) checkErrors() error {
 				continue
 			}
 		}
-		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) {
+		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) || c.refused[i] {
 			continue
 		}
 		var stmts []int

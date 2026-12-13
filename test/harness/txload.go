@@ -233,6 +233,9 @@ type txOp struct {
 	// while its outcome is unknown (keys.go).
 	key        string
 	ttlSeconds int64
+	// fingerprint is the idempotency_fingerprint of the BeginTx of a
+	// Transaction with a key, or "" for none.
+	fingerprint string
 	// wait is the time for which the client waits before it sends the
 	// request.
 	wait time.Duration
@@ -249,6 +252,15 @@ type txOp struct {
 	pageChain int
 	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
 	pageWalk *pageWalk
+	// readOnly says that a batch or a Transaction is read_only: it reads
+	// one snapshot, and records no read.
+	readOnly bool
+	// commitSteps is the number of the last statements of a Transaction
+	// that go in CommitTx.steps, or 0 for none.
+	commitSteps int
+	// forced is the kind of a Transaction whose between batch commits while
+	// it runs (Request.Forced), or "".
+	forced string
 	// redriveProbe says that a batch REDRIVEs the events of a DLQ after
 	// writes just under the limit of the writes of a transaction, which the
 	// REDRIVE passes (consumerworker.go).
@@ -290,6 +302,11 @@ type pageWalk struct {
 	trailing        []Step
 	invalidProbeSQL string
 	useMarkerToken  bool
+	// labelProbe, when it is not nil, holds the parameters of the first
+	// statement with a label of ORDER BY SWITCH that no branch has, which a
+	// Query sends after the walk, and which the server refuses with
+	// INVALID_VALUE.
+	labelProbe []Value
 	// between, when non-nil, is executed once after page 0 succeeds and before
 	// page 1 resumes with NextPageToken (or right after the forward loop if
 	// page 0 returned no NextPageToken).
@@ -374,7 +391,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
 	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
-	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}}
+	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}}
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
 		ddlSteps = append(ddlSteps, Step{SQL: createDataForLoad(name, false)})
 	}
@@ -423,6 +440,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		sched := seed.Rand(streamScheduled + uint64(w))
 		alters := seed.Rand(streamAlters + uint64(w))
 		cons := seed.Rand(streamConsumers + uint64(w))
+		dyn := seed.Rand(streamDynamic + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -470,6 +488,12 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 			}
 			if cons.IntN(consumerOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.consumerOp(cons))
+			}
+			if dyn.IntN(dynamicOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.dynamicOp(dyn))
+			}
+			if dyn.IntN(forcedOptionalOneIn) == 0 {
+				tw.ops = append(tw.ops, p.forcedOptional(dyn)...)
 			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
@@ -1274,7 +1298,13 @@ func catalogRequest(in *osmiav1.ExecuteTxRequest) bool {
 func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error) {
 	switch req.Method {
 	case MethodTransaction:
-		run, err := c.transact(ctx, txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds}, nil, nil)
+		tx := txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds, readOnly: req.ReadOnly}
+		if req.Key != "" {
+			// A fingerprint without a key is no request of the API: a
+			// send without the key, as the serial run makes, has none.
+			tx.fingerprint = req.Fingerprint
+		}
+		run, err := c.transact(ctx, tx, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -1287,18 +1317,13 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
-		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds)}
+		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly}
 		for _, s := range req.Steps {
-			params, err := protoParams(s.Params)
+			step, err := protoStep(s)
 			if err != nil {
 				return nil, err
 			}
-			in.Steps = append(in.Steps, &osmiav1.SqlStep{
-				Sql:       s.SQL,
-				Params:    params,
-				PageSize:  s.PageSize,
-				PageToken: s.PageToken,
-			})
+			in.Steps = append(in.Steps, step)
 		}
 		in.Steps = append(append(in.Steps, emitSteps(req.Emits)...), settlements...)
 		callCtx, info := connect.NewClientContext(ctx)
@@ -1407,6 +1432,9 @@ var notRun = map[string]bool{
 	reasons.ObjectAlreadyExists.Reason(): true,
 	reasons.TxConflict.Reason():          true,
 	reasons.LeaderUnavailable.Reason():   true,
+	// An assert of a statement whose count does not pass, which
+	// checkAsserts checks.
+	reasons.AssertionFailed.Reason(): true,
 	// The load never sends another request with a key that it used in a
 	// tenant, and the check of TX-6 reports this error.
 	reasons.IdempotencyKeyReused.Reason(): true,
@@ -1588,6 +1616,7 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		Tenant:            p.tenant,
 		Key:               p.key,
 		TTLSeconds:        p.ttlSeconds,
+		Fingerprint:       p.fingerprint,
 		MinCatalogVersion: p.minCatalogVersion,
 		PageChain:         p.pageChain,
 		PageProbe:         p.pageProbe,
@@ -1596,6 +1625,9 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		Emits:             p.emits,
 		Settlements:       p.settlements,
 		Straddle:          p.straddle,
+		ReadOnly:          p.readOnly,
+		Forced:            p.forced,
+		CommitSteps:       p.commitSteps,
 		Planned:           p.planned && p.straddle == "",
 		FailsWith:         p.failsWith,
 	}
@@ -1767,6 +1799,16 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 			}, rec); err != nil {
 				return latestVer, err
 			}
+		} else if pw.labelProbe != nil {
+			probeStep := Step{SQL: base.SQL, Params: pw.labelProbe, PageSize: base.PageSize, PageDir: PageForward}
+			if _, _, _, err := c.sendOp(ctx, life, w, txOp{
+				method:    MethodQuery,
+				tenant:    p.tenant,
+				steps:     []Step{probeStep},
+				pageProbe: true,
+			}, rec); err != nil {
+				return latestVer, err
+			}
 		} else if pw.invalidProbeSQL != "" && sampleTok != "" {
 			probeStep := Step{
 				SQL:       pw.invalidProbeSQL,
@@ -1817,10 +1859,11 @@ func (c *serverClient) sendPageWalk(ctx context.Context, life, w int, p txOp, re
 	}
 	steps = append(steps, pw.trailing...)
 	_, ver, _, err := c.sendOp(ctx, life, w, txOp{
-		method: MethodExecuteTx,
-		tenant: p.tenant,
-		steps:  steps,
-		cut:    p.cut,
+		method:   MethodExecuteTx,
+		tenant:   p.tenant,
+		steps:    steps,
+		cut:      p.cut,
+		readOnly: p.readOnly,
 	}, rec)
 	if ver != "" {
 		latestVer = ver
@@ -1968,4 +2011,256 @@ func tenantOnShardOf(tn, prefix string) string {
 			return cand
 		}
 	}
+}
+
+// The requests of the dynamic SQL of the load: OPTIONAL terms of WHERE and
+// items of SET, whose parameters the request gives, gives as NULL, or leaves
+// out, on the tables of the data, which have bitmap indexes on b and n but
+// for the first tables (isIndexedDataTable). The statements have a fixed
+// text: only the parameters change. About one step of a worker in
+// dynamicOpOneIn sends one, and a parameter of an OPTIONAL part is left out
+// in about one request in optionalOmitted.
+const (
+	dynamicOpOneIn  = 3
+	optionalOmitted = 2
+)
+
+// optionalSearches are the reads of the dynamic SQL, of the columns of the
+// data, with %s for the name of the table. The first has only OPTIONAL
+// terms, with a parameter twice in one term; the second has a required range
+// of the key, and an OPTIONAL term with a required parameter, whose control
+// parameter is the other one; the third puts has() under NOT.
+var optionalSearches = [3]string{
+	"SELECT k, w, b, n FROM %s WHERE OPTIONAL (k >= $p1 AND k < $p2) AND OPTIONAL (b IS NOT DISTINCT FROM $p3) AND OPTIONAL (has($p4, n)) AND OPTIONAL (n >= $p5 AND n <= $p5 + 15)",
+	"SELECT k, w, b, n FROM %s WHERE k >= $p1 AND k < $p2 AND OPTIONAL (b IS NOT DISTINCT FROM $p3 AND k >= $p1) AND OPTIONAL (n >= $p4 AND n < $p4 + 20)",
+	"SELECT k, w, b, n FROM %s WHERE OPTIONAL (NOT has($p1, n)) AND OPTIONAL (b IS NOT DISTINCT FROM $p2)",
+}
+
+// optionalUpdate is the partial UPDATE of the dynamic SQL, with %s for the
+// name of the table. Each item of SET is OPTIONAL, so that a request that
+// leaves out each of their parameters writes nothing, and returns the row
+// that its WHERE matches.
+const optionalUpdate = "UPDATE %s SET OPTIONAL n = n + $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4 AND OPTIONAL (b IS NOT DISTINCT FROM $p5) RETURNING k, w, b, n"
+
+// omitOr returns the parameter that the request leaves out, in about one
+// call in optionalOmitted, and v otherwise.
+func omitOr(rng *rand.Rand, v Value) Value {
+	if rng.IntN(optionalOmitted) == 0 {
+		return OmittedValue()
+	}
+	return v
+}
+
+// flagParam returns a value of b in each of the three states of a parameter:
+// left out, NULL, or a BOOL.
+func flagParam(rng *rand.Rand) Value {
+	switch rng.IntN(4) {
+	case 0, 1:
+		return OmittedValue()
+	case 2:
+		return NullValue()
+	}
+	return BoolValue(rng.IntN(2) == 0)
+}
+
+// amountsParam returns an Array(INT64) of amounts for has(), which is NULL,
+// empty, or holds amounts near startAmount.
+func amountsParam(rng *rand.Rand) Value {
+	switch rng.IntN(6) {
+	case 0:
+		return NullValue()
+	case 1:
+		return ArrayValue([]Value{}...)
+	}
+	var vs []Value
+	for range 1 + rng.IntN(3) {
+		vs = append(vs, Int64Value(int64(startAmount-10+rng.IntN(21))))
+	}
+	return ArrayValue(vs...)
+}
+
+// keyRange returns the bounds of a range of keys, as read does.
+func (p *planner) keyRange(rng *rand.Rand) (Value, Value) {
+	lo := int64(rng.IntN(p.hot))
+	hi := lo + 1 + int64(rng.IntN(p.hot))
+	if rng.IntN(3) == 0 {
+		lo = uniqueKeys + int64(rng.IntN(int(p.markers+1)*rowsPerBatch))
+		hi = lo + 4*rowsPerBatch
+	}
+	return Int64Value(lo), Int64Value(hi)
+}
+
+// optionalSearch returns a read of the table name of the dynamic SQL. A
+// part of OPTIONAL has all of its control parameters or none of them,
+// unless partial, which leaves out one of the two parameters of the first
+// range, so that the server refuses the request with INVALID_REQUEST.
+func (p *planner) optionalSearch(rng *rand.Rand, name string, partial bool) Step {
+	form := rng.IntN(len(optionalSearches))
+	if partial {
+		form = 0
+	}
+	sql := fmt.Sprintf(optionalSearches[form], name)
+	lo, hi := p.keyRange(rng)
+	n := Int64Value(int64(startAmount - 15 + rng.IntN(31)))
+	switch form {
+	case 0:
+		params := []Value{lo, hi, flagParam(rng), omitOr(rng, amountsParam(rng)), omitOr(rng, n)}
+		if rng.IntN(optionalOmitted) == 0 {
+			params[0], params[1] = OmittedValue(), OmittedValue()
+		}
+		if partial {
+			params[0], params[1] = lo, OmittedValue()
+		}
+		return Step{SQL: sql, Params: params}
+	case 1:
+		return Step{SQL: sql, Params: []Value{lo, hi, flagParam(rng), omitOr(rng, n)}}
+	}
+	return Step{SQL: sql, Params: []Value{omitOr(rng, amountsParam(rng)), flagParam(rng)}}
+}
+
+// optionalUpdateStep returns the partial UPDATE of a hot row of the table
+// name. In about one call in three, it leaves out every item of SET. About
+// half of them have an assert on the count of the rows that they match,
+// which fails the batch with ASSERTION_FAILED when the count does not pass.
+func (p *planner) optionalUpdateStep(rng *rand.Rand, name string) Step {
+	params := []Value{
+		omitOr(rng, Int64Value(int64(rng.IntN(11)-5))),
+		flagParam(rng),
+		omitOr(rng, p.writer()),
+		p.hotKey(rng),
+		flagParam(rng),
+	}
+	if rng.IntN(3) == 0 {
+		params[0], params[1], params[2] = OmittedValue(), OmittedValue(), OmittedValue()
+	}
+	st := Step{SQL: fmt.Sprintf(optionalUpdate, name), Params: params}
+	switch rng.IntN(6) {
+	case 0, 1:
+		st.Assert = &Assert{Kind: AssertEq, N: 1}
+	case 2:
+		st.Assert = &Assert{Kind: AssertMax, N: 0}
+	case 3:
+		st.Assert = &Assert{Kind: AssertMin, N: 1}
+	}
+	return st
+}
+
+// dynamicOp returns a request of the dynamic SQL: a read of OPTIONAL terms
+// in a batch, with or without a marker, or in a Query; a batch of partial
+// UPDATEs, which also goes as a Transaction (sendMode); or a request whose
+// OPTIONAL term has only one of its two control parameters, which the
+// server refuses with INVALID_REQUEST.
+func (p *planner) dynamicOp(rng *rand.Rand) txOp {
+	tn := ""
+	if rng.IntN(2) == 0 {
+		tn = p.tenants[rng.IntN(len(p.tenants))]
+	}
+	scope := p.tablesFor(tn)
+	pick := func() string { return scope[rng.IntN(len(scope))] }
+	switch k := rng.IntN(100); {
+	case k < 20:
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.optionalSearch(rng, pick(), false)}}
+	case k < 35:
+		steps := []Step{p.optionalSearch(rng, pick(), false)}
+		if rng.IntN(2) == 0 {
+			return txOp{method: MethodExecuteTx, tenant: tn, steps: steps}
+		}
+		return p.sendMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+	case k < 93:
+		name := p.tableFor(rng, tn)
+		var steps []Step
+		if rng.IntN(3) == 0 {
+			steps = append(steps, p.optionalSearch(rng, name, false))
+		}
+		for range 1 + rng.IntN(2) {
+			steps = append(steps, p.optionalUpdateStep(rng, name))
+		}
+		return p.sendMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)})
+	case k < 97:
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{p.optionalSearch(rng, pick(), true)}, probe: true}
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{p.optionalSearch(rng, pick(), true)}, probe: true}
+}
+
+// The kinds of the Transactions whose client sends a batch of the same
+// worker after their first statement, on optTable. The rows of each such
+// Transaction are its own: no other request writes them.
+//
+//   - ForcedOptionalOmitted reads a range of its keys with an OPTIONAL term
+//     on the indexed column n that the request leaves out. The batch then
+//     changes n and b of another of its rows, outside the range. The
+//     Transaction commits: the term that the request left out reads no
+//     index, and records no read.
+//   - ForcedOptionalActive reads the rows whose n has a value, with an
+//     OPTIONAL term that the request gives. The batch then gives that value
+//     to n of another of its rows. The Transaction fails with TX_CONFLICT:
+//     the row would be in its read, in the commit order.
+//
+// Both then update the row that they read, and insert their marker.
+const (
+	ForcedOptionalOmitted = "optional_omitted"
+	ForcedOptionalActive  = "optional_active"
+)
+
+// optTable is the table of the Transactions of ForcedOptionalOmitted and
+// ForcedOptionalActive, with bitmap indexes on b and n.
+const (
+	optTable       = "opt"
+	createOptTable = "CREATE TABLE " + optTable + " (k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n))"
+)
+
+// About one step of a worker in forcedOptionalOneIn sends the requests of a
+// Transaction of ForcedOptionalOmitted or ForcedOptionalActive. Each has
+// optRows rows, and the values of n of its rows begin at optAmounts plus
+// optRows times its marker.
+const (
+	forcedOptionalOneIn = 12
+	optRows             = 6
+	optAmounts          = 1 << 30
+)
+
+// forcedOptional returns the requests of a Transaction of a kind of
+// Request.Forced: the batch that inserts its rows, and the Transaction with
+// its batch.
+func (p *planner) forcedOptional(rng *rand.Rand) []txOp {
+	base := int64(p.markers+1) * optRows
+	amount := func(i int64) Value { return Int64Value(optAmounts + base + i) }
+	var tuples []string
+	var params []Value
+	for i := range int64(optRows) {
+		tuples = append(tuples, "("+paramMarks(len(params), 4)+")")
+		params = append(params, Int64Value(base+i), p.writer(), bmFlag(rng), amount(i))
+	}
+	insert := txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
+		SQL: "INSERT INTO " + optTable + " " + insertColumns + " VALUES " + strings.Join(tuples, ", "), Params: params,
+	}})}
+	other := Int64Value(base + optRows - 1)
+	tx := txOp{method: MethodTransaction}
+	var change Value
+	if rng.IntN(2) == 0 {
+		tx.forced = ForcedOptionalOmitted
+		tx.steps = []Step{{
+			SQL:    "SELECT k, w, b, n FROM " + optTable + " WHERE k >= $p1 AND k < $p2 AND OPTIONAL (n = $p3 AND b IS NOT DISTINCT FROM $p4)",
+			Params: []Value{Int64Value(base), Int64Value(base + 2), OmittedValue(), OmittedValue()},
+		}}
+		change = Int64Value(optAmounts + base + optRows + int64(rng.IntN(optRows)))
+	} else {
+		tx.forced = ForcedOptionalActive
+		tx.steps = []Step{{
+			SQL:    "SELECT k, w, b, n FROM " + optTable + " WHERE OPTIONAL (n = $p1)",
+			Params: []Value{amount(0)},
+		}}
+		change = amount(0)
+	}
+	between := txOp{method: MethodExecuteTx, steps: p.marked([]Step{{
+		SQL:    "UPDATE " + optTable + " SET n = $p1, b = $p2, w = $p3 WHERE k = $p4",
+		Params: []Value{change, bmFlag(rng), p.writer(), other},
+	}})}
+	tx.between = &between
+	rest := p.marked([]Step{{
+		SQL:    "UPDATE " + optTable + " SET w = $p1 WHERE k = $p2",
+		Params: []Value{p.writer(), Int64Value(base)},
+	}})
+	tx.decide = func([]StepResult) ([]Step, bool) { return rest, false }
+	return []txOp{insert, tx}
 }

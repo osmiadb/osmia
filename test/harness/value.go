@@ -41,7 +41,10 @@ import (
 //   - Array and Struct hold the elements and the fields in their order, and
 //     Map the entries. A value of a row has the entries in the order of the
 //     keys.
+//   - Omitted says that the request leaves the parameter out: the params
+//     of the request have no key of its name. Only a parameter has it.
 type Value struct {
+	Omitted   bool        `json:"omitted,omitzero"`
 	Null      bool        `json:"null,omitzero"`
 	Bool      *bool       `json:"bool,omitzero"`
 	Int64     *int64      `json:"int64,omitzero"`
@@ -75,6 +78,7 @@ type MapEntry struct {
 
 // The functions below return values of the kinds of their names.
 func NullValue() Value               { return Value{Null: true} }
+func OmittedValue() Value            { return Value{Omitted: true} }
 func BoolValue(v bool) Value         { return Value{Bool: &v} }
 func Int64Value(v int64) Value       { return Value{Int64: &v} }
 func Uint64Value(v uint64) Value     { return Value{Uint64: &v} }
@@ -167,6 +171,9 @@ func (v Value) kind() types.Kind {
 	return 0
 }
 
+// isOmitted reports whether v is a parameter that the request leaves out.
+func (v Value) isOmitted() bool { return v.Omitted && v.members() == 1 }
+
 // isNull reports whether v is NULL.
 func (v Value) isNull() bool { return v.Null && v.members() == 1 }
 
@@ -174,7 +181,7 @@ func (v Value) isNull() bool { return v.Null && v.members() == 1 }
 func (v Value) members() int {
 	n := 0
 	for _, set := range []bool{
-		v.Null, v.Bool != nil, v.Int64 != nil, v.Uint64 != nil, v.Float64 != nil, v.Decimal != nil,
+		v.Omitted, v.Null, v.Bool != nil, v.Int64 != nil, v.Uint64 != nil, v.Float64 != nil, v.Decimal != nil,
 		v.String != nil, v.Bytes != nil, v.UUID != nil, v.Timestamp != nil, v.Date != nil,
 		v.Interval != nil, v.JSON != nil, v.Array != nil, v.Struct != nil, v.Map != nil,
 	} {
@@ -191,7 +198,7 @@ var errValueForm = errors.New("a value has exactly one member, and this value ha
 // proto returns v as a value of osmia.v1. It fails when v does not have
 // exactly one member, or when a member does not hold a text of its form.
 func (v Value) proto() (*osmiav1.Value, error) {
-	if v.members() != 1 {
+	if v.members() != 1 || v.Omitted {
 		return nil, errValueForm
 	}
 	// A Value holds the value of a key for a REF.
@@ -283,13 +290,16 @@ func protoValues(vs []Value) ([]*osmiav1.Value, error) {
 
 // protoParams returns the values vs of the parameters of a statement as the
 // named parameters of a request: the value of $p1, $p2, and so on, in the
-// order of vs.
+// order of vs. An omitted value has no key.
 func protoParams(vs []Value) (map[string]*osmiav1.Value, error) {
 	if len(vs) == 0 {
 		return nil, nil
 	}
 	out := make(map[string]*osmiav1.Value, len(vs))
 	for i, v := range vs {
+		if v.isOmitted() {
+			continue
+		}
 		p, err := v.proto()
 		if err != nil {
 			return nil, err

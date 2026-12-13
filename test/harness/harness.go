@@ -290,6 +290,12 @@ const (
 // (consumerworker.go).
 const streamRedriveProbe uint64 = 1 << 53
 
+// streamDynamic is the stream of the requests of the dynamic SQL of worker
+// 0 of a run on a server: worker w reads streamDynamic + w, so that these
+// requests leave the random numbers of the other requests as they are
+// (txload.go).
+const streamDynamic uint64 = 1 << 54
+
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {
 	return rand.New(rand.NewPCG(uint64(s), stream))

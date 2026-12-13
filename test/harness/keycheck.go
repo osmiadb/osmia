@@ -39,6 +39,9 @@ type keyGroup struct {
 	tenant, key string
 	ttl         time.Duration
 	method      string
+	// fingerprint is the idempotency_fingerprint of the BeginTx of the
+	// sends of a Transaction, or "".
+	fingerprint string
 	ops         []int
 	marker      int64
 }
@@ -62,8 +65,8 @@ type keyEpoch struct {
 // keyRequest is the tenant, the key, the method, and the TTL of a send with
 // an idempotency key.
 type keyRequest struct {
-	tenant, key, method string
-	ttl                 time.Duration
+	tenant, key, method, fingerprint string
+	ttl                              time.Duration
 }
 
 // groupKeys puts each non-probe operation with an idempotency key in the group
@@ -85,7 +88,7 @@ func (c *txChecker) groupKeys() error {
 	}
 	keyed := func(req *Request) bool { return req.Key != "" && !req.isKeyReuseProbe() }
 	requestOf := func(req *Request) keyRequest {
-		return keyRequest{tenant: req.Tenant, key: req.Key, method: req.Method, ttl: req.ttl()}
+		return keyRequest{tenant: req.Tenant, key: req.Key, method: req.Method, fingerprint: req.Fingerprint, ttl: req.ttl()}
 	}
 	// markers holds the markers that the sends of each keyRequest sent.
 	markers := map[keyRequest][]int64{}
@@ -124,11 +127,11 @@ func (c *txChecker) groupKeys() error {
 		if !ok {
 			g = len(c.groups)
 			index[id] = g
-			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method, marker: id.marker})
+			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method, fingerprint: req.Fingerprint, marker: id.marker})
 		}
 		kg := &c.groups[g]
-		if req.ttl() != kg.ttl || req.Method != kg.method {
-			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL or method than operation %d", op.ID, req.Key, req.Tenant, c.ops[kg.ops[0]].ID)
+		if req.ttl() != kg.ttl || req.Method != kg.method || req.Fingerprint != kg.fingerprint {
+			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL, method, or idempotency_fingerprint than operation %d", op.ID, req.Key, req.Tenant, c.ops[kg.ops[0]].ID)
 		}
 		kg.ops = append(kg.ops, i)
 		c.group[i] = g

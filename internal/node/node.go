@@ -1288,10 +1288,7 @@ func (n *Node) commitShared(ctx context.Context, sh *shardUnit, req commitreques
 		return commitrequest.Answer{}, err
 	}
 	if reason, read, conflict := n.ref.history.Check(req.SharedSnapshot, req.SharedReads); conflict {
-		if reason != commitrequest.Conflict {
-			read = 0
-		}
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: adj.AppendedLSN(), Read: read, SharedConflict: true}, nil
+		return n.sharedConflict(ctx, adj, req, reason, read, commit)
 	}
 	ans, err := commit(ctx, req)
 	if err == nil && ans.Kind == commitrequest.Committed && !ans.Ticket.IsZero() {
@@ -1303,6 +1300,36 @@ func (n *Node) commitShared(ctx context.Context, sh *shardUnit, req commitreques
 		}
 	}
 	return ans, err
+}
+
+// sharedConflict returns the abort of req, whose read of a SHARED table at
+// the index read conflicted for reason. The reads of req and its reads of
+// SHARED tables share their indexes, so the abort names the first read
+// that conflicted of all of them: sharedConflict checks the reads of req on
+// the shard too, with commit and a request that writes nothing. An abort
+// that is not a conflict comes first, the one of the shard before the one
+// of the SHARED tables.
+func (n *Node) sharedConflict(ctx context.Context, adj *adjudicator.Adjudicator, req commitrequest.Request, reason commitrequest.Reason, read int, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
+	shared := commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: adj.AppendedLSN(), SharedConflict: true}
+	if reason == commitrequest.Conflict {
+		shared.Read = read
+	}
+	local, err := commit(ctx, commitrequest.Request{Snapshot: req.Snapshot, Reads: req.Reads})
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	if local.Kind != commitrequest.Aborted {
+		return shared, nil
+	}
+	shared.LSN = local.LSN
+	switch {
+	case local.Reason != commitrequest.Conflict:
+		local.Read = 0
+		return local, nil
+	case reason != commitrequest.Conflict, read < local.Read:
+		return shared, nil
+	}
+	return local, nil
 }
 
 func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {

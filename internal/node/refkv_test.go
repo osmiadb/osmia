@@ -10,10 +10,12 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -146,11 +148,11 @@ func TestRefKVProjectsTheSharedTablesOfTheGlobalShard(t *testing.T) {
 	// changes the projection.
 	mustRun(t, p, tenant.Key{}, "INSERT INTO internal (id, v) VALUES (0, '')")
 	check("the catch-up of the catalog")
-	lastRef := n.ref.root.lastRef
+	lastRef := refRootOf(n).lastRef
 	history := n.ref.history.Size()
 	mustRun(t, p, tenant.Key{}, "INSERT INTO internal (id, v) VALUES (1, 'a'), (2, 'b')")
 	check("a write of a GLOBAL table")
-	if got := n.ref.root.lastRef; got != lastRef {
+	if got := refRootOf(n).lastRef; got != lastRef {
 		t.Fatalf("a write of a GLOBAL table changed the projection at LSN %d, want the last change at LSN %d", got, lastRef)
 	}
 	if got := n.ref.history.Size(); got != history {
@@ -159,8 +161,8 @@ func TestRefKVProjectsTheSharedTablesOfTheGlobalShard(t *testing.T) {
 
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, lim) VALUES (1, 'free', 10), (2, 'pro', 100), (3, 'team', 1000)")
 	check("an INSERT of SHARED rows")
-	if got := n.ref.root.lastRef; got != n.ref.root.published {
-		t.Fatalf("an INSERT of SHARED rows changed the projection last at LSN %d, want its LSN %d", got, n.ref.root.published)
+	if got := refRootOf(n).lastRef; got != refRootOf(n).published {
+		t.Fatalf("an INSERT of SHARED rows changed the projection last at LSN %d, want its LSN %d", got, refRootOf(n).published)
 	}
 	if n.ref.history.Size() <= history {
 		t.Fatal("an INSERT of SHARED rows added nothing to the history of the projection")
@@ -174,8 +176,8 @@ func TestRefKVProjectsTheSharedTablesOfTheGlobalShard(t *testing.T) {
 	check("a DELETE of a SHARED row")
 	mustRun(t, p, tenant.Key{}, "TRUNCATE TABLE plans")
 	check("a TRUNCATE of a SHARED table")
-	if n.ref.root.bytes != 0 {
-		t.Fatalf("the SHARED tables hold %d bytes after the TRUNCATE, want 0", n.ref.root.bytes)
+	if refRootOf(n).bytes != 0 {
+		t.Fatalf("the SHARED tables hold %d bytes after the TRUNCATE, want 0", refRootOf(n).bytes)
 	}
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, lim) VALUES (4, 'x', 1)")
 	mustRun(t, p, tenant.Key{}, "DROP TABLE plans")
@@ -193,7 +195,7 @@ func TestRefKVRebuildsWhenItsRootDoesNotNameTheStateOfTheGlobalShard(t *testing.
 	// The last entries change no key of the projection, so only the
 	// checkpoint writes their LSN to its root.
 	mustRun(t, p, tenant.Key{}, "INSERT INTO internal (id) VALUES (1)", "INSERT INTO internal (id) VALUES (2)")
-	if n.ref.root.lastRef == n.ref.root.published {
+	if refRootOf(n).lastRef == refRootOf(n).published {
 		t.Fatal("the last entry changed the projection")
 	}
 	if err := n.Close(context.Background(), true); err != nil {
@@ -240,9 +242,9 @@ func TestSharedDataSizeLimit(t *testing.T) {
 	n, p := openRefNode(t, dir, 0)
 	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, SHARED, PRIMARY KEY (id), INDEX (name))")
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name) VALUES (1, 'aaaa')")
-	row := n.ref.root.bytes
+	row := refRootOf(n).bytes
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name) VALUES (2, 'aaab')")
-	if got := n.ref.root.bytes; got != 2*row {
+	if got := refRootOf(n).bytes; got != 2*row {
 		t.Fatalf("two rows of one size hold %d bytes, want %d", got, 2*row)
 	}
 	if err := n.Close(context.Background(), true); err != nil {
@@ -467,4 +469,42 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 	if got, err := queryInts(t.Context(), p, ta, "SELECT id FROM items"); err != nil || !slices.Equal(got, []int64{1}) {
 		t.Fatalf("the rows of the tenant = %v, %v, want [1]", got, err)
 	}
+}
+
+// refRootOf returns the root that the projection of n published.
+func refRootOf(n *Node) refRoot {
+	n.ref.mu.Lock()
+	defer n.ref.mu.Unlock()
+	return n.ref.root
+}
+
+// A commit of a run alone on a Tenant Shard whose reads of SHARED tables
+// conflict aborts, and ends the run, so the next commit of the shard runs.
+func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	ta, _, shardA, _ := distinctShardTenants(t)
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (1)")
+	sh := n.byID[shardA]
+	a := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
+	alone, err := a.Alone(t.Context())
+	if err != nil {
+		t.Fatalf("Alone: %v", err)
+	}
+	n.ref.history.ResetFloor(n.ref.publishedLSN() + 1)
+	key := []byte("node test key")
+	ans, err := alone.Commit(t.Context(), commitrequest.Request{
+		Tenant:         refTenantOf(ta),
+		Snapshot:       alone.LSN(),
+		Writes:         []commitrequest.Range{commitrequest.Point(key)},
+		Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
+		Catalog:        sh.catalogVersion(),
+		SharedSnapshot: n.ref.publishedLSN(),
+		SharedReads:    []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff}}},
+	})
+	n.ref.history.ResetFloor(n.ref.publishedLSN())
+	if err != nil || ans.Kind != commitrequest.Aborted || ans.Reason != commitrequest.BeforeFloor || !ans.SharedConflict {
+		t.Fatalf("the commit of the run alone = %+v, %v, want an abort before the floor of the SHARED tables", ans, err)
+	}
+	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (2)")
 }

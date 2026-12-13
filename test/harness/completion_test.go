@@ -195,9 +195,6 @@ func checkCompletionOutcome(t *testing.T, size harness.Size, injected map[string
 	if missing := scenes.Missing(harness.ScheduledSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the scheduled events did not happen", missing)
 	}
-	if missing := scenes.Missing(harness.AppendSceneNames); len(missing) > 0 {
-		t.Errorf("the scenes %v of the Append-Only tables and of the Columnar Store did not happen", missing)
-	}
 	if missing := scenes.Missing(harness.AlterSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the online changes of the definitions of tables did not happen", missing)
 	}

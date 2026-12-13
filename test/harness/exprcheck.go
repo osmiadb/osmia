@@ -48,8 +48,7 @@ func (c *txChecker) checkErrors() error {
 				continue
 			}
 		}
-		// checkBadRows checks the error of a row of an AppendBatch.
-		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) || op.Request.BadRow != nil {
+		if op.Outcome != Fail || want == 0 || replayed(op) || isInvalidPageProbe(op) {
 			continue
 		}
 		var stmts []int

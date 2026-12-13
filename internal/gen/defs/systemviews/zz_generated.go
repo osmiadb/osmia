@@ -390,20 +390,17 @@ func (r TypesRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type TablesRow[V any] struct {
-	SchemaName      V // schema_name STRING
-	TableName       V // table_name STRING
-	TenantColumn    V // tenant_column Nullable(STRING)
-	RowCount        V // row_count UINT64
-	SizeBytes       V // size_bytes UINT64
-	TableKind       V // table_kind STRING
-	TimeIndexColumn V // time_index_column Nullable(STRING)
-	TtlInterval     V // ttl_interval Nullable(INTERVAL)
-	IsShared        V // is_shared BOOL
+	SchemaName   V // schema_name STRING
+	TableName    V // table_name STRING
+	TenantColumn V // tenant_column Nullable(STRING)
+	RowCount     V // row_count UINT64
+	SizeBytes    V // size_bytes UINT64
+	IsShared     V // is_shared BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r TablesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.TenantColumn, r.RowCount, r.SizeBytes, r.TableKind, r.TimeIndexColumn, r.TtlInterval, r.IsShared}
+	return []V{r.SchemaName, r.TableName, r.TenantColumn, r.RowCount, r.SizeBytes, r.IsShared}
 }
 
 // TableTenantsRow is a row of system.table_tenants, with one field for each column. The linter
@@ -452,7 +449,7 @@ type IndexesRow[V any] struct {
 	TableName          V // table_name STRING
 	ColumnName         V // column_name STRING
 	MultiValued        V // multi_valued BOOL
-	KeyEncodingVersion V // key_encoding_version Nullable(UINT64)
+	KeyEncodingVersion V // key_encoding_version UINT64
 	IsExplicit         V // is_explicit BOOL
 	IsLinkAuto         V // is_link_auto BOOL
 }
@@ -780,19 +777,18 @@ func (r GrantsRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type ExplainRow[V any] struct {
-	ObjectType    V // object_type STRING
-	SchemaName    V // schema_name STRING
-	ObjectName    V // object_name STRING
-	KeyType       V // key_type Nullable(STRING)
-	KeyName       V // key_name Nullable(STRING)
-	RangeColumns  V // range_columns Array(STRING)
-	FilterIndexes V // filter_indexes Array(STRING)
-	Path          V // path Nullable(STRING)
+	ObjectType   V // object_type STRING
+	SchemaName   V // schema_name STRING
+	ObjectName   V // object_name STRING
+	KeyType      V // key_type Nullable(STRING)
+	KeyName      V // key_name Nullable(STRING)
+	RangeColumns V // range_columns Array(STRING)
+	Path         V // path Nullable(STRING)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ExplainRow[V]) Values() []V {
-	return []V{r.ObjectType, r.SchemaName, r.ObjectName, r.KeyType, r.KeyName, r.RangeColumns, r.FilterIndexes, r.Path}
+	return []V{r.ObjectType, r.SchemaName, r.ObjectName, r.KeyType, r.KeyName, r.RangeColumns, r.Path}
 }
 
 type viewEntry struct {
@@ -859,9 +855,6 @@ var viewTable = [...]viewEntry{
 		{name: "tenant_column", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the column that `TENANT KEY` declares. `NULL` for a table that does not declare `TENANT KEY`"},
 		{name: "row_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the rows (an estimate)"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total size of the table and its indexes, in bytes"},
-		{name: "table_kind", typeName: "STRING", typ: sqltypes.String, description: "`'STANDARD'` (a standard table) or `'APPEND_ONLY'` (an Append-Only table)"},
-		{name: "time_index_column", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `TIME INDEX` column of an Append-Only table. `NULL` for a standard table"},
-		{name: "ttl_interval", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The period of the `TTL` of an Append-Only table. `NULL` when it has no `TTL`, and for a standard table"},
 		{name: "is_shared", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the table declares `SHARED`"},
 	}},
 	{name: "table_tenants", access: AccessTenant, columns: []Column{
@@ -886,7 +879,7 @@ var viewTable = [...]viewEntry{
 		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
 		{name: "column_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the indexed column"},
 		{name: "multi_valued", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether it is a multi-valued index of an `Array(T)`"},
-		{name: "key_encoding_version", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The version of the encoding of the keys of the entries of the index. `NULL` for an Append-Only table"},
+		{name: "key_encoding_version", typeName: "UINT64", typ: sqltypes.Uint64, description: "The version of the encoding of the keys of the entries of the index"},
 		{name: "is_explicit", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether an explicit `INDEX (<column>)` is declared"},
 		{name: "is_link_auto", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether a non-primary-key-prefix `LINK` maintains the index"},
 	}},
@@ -1070,9 +1063,8 @@ var explainColumns = []Column{
 	{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "`'TABLE'` or `'STREAM'`"},
 	{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the object"},
 	{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
-	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), `'INDEX'` (an index), or `'TIME_INDEX'` (the `TIME INDEX` of an Append-Only table). `NULL` for a Stream"},
-	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` when it reads with the primary key or the `TIME INDEX`, and for a Stream"},
+	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index). `NULL` for a Stream"},
+	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` when it reads with the primary key, and for a Stream"},
 	{name: "range_columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range"},
-	{name: "filter_indexes", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The indexes of an Append-Only table that it uses to skip row groups by equality, in byte order of their names. They do not narrow the range of a conflict. An empty array for a standard table and a Stream"},
 	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For a table or a Stream that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`"},
 }

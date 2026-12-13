@@ -1259,7 +1259,8 @@ type ExecuteTxRequest struct {
 	Tenant string `protobuf:"bytes,6,opt,name=tenant,proto3" json:"tenant,omitempty"`
 	// Optional. A name that identifies the operation.
 	Tag string `protobuf:"bytes,7,opt,name=tag,proto3" json:"tag,omitempty"`
-	// Structured appends to Append-Only tables. They commit atomically with the SQL updates.
+	// No table takes structured appends: a request with any element of appends
+	// fails with INVALID_REQUEST and appendIndex "0", and commits nothing.
 	Appends       []*AppendBatch `protobuf:"bytes,8,rep,name=appends,proto3" json:"appends,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1811,10 +1812,11 @@ func (x *Row) GetValues() []*Value {
 	return nil
 }
 
-// Rows to append to an Append-Only table.
+// Rows of a structured append, which no table takes: a request that holds one
+// fails with INVALID_REQUEST.
 type AppendBatch struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Table         string                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`     // Append-Only table name, with or without namespace.
+	Table         string                 `protobuf:"bytes,1,opt,name=table,proto3" json:"table,omitempty"`     // Table name, with or without namespace.
 	Columns       []string               `protobuf:"bytes,2,rep,name=columns,proto3" json:"columns,omitempty"` // Column names in the order of values in each row.
 	Rows          []*Row                 `protobuf:"bytes,3,rep,name=rows,proto3" json:"rows,omitempty"`       // Rows to append. Each row has the same number of values as columns.
 	unknownFields protoimpl.UnknownFields

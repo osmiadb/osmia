@@ -12,10 +12,6 @@
 // the append of its entry, so it commits. A long batch that keeps
 // conflicting fails with TX_CONFLICT.
 //
-// A batch can also hold structured AppendBatches, which append rows to the
-// Append-Only tables after its statements, in the same transaction, with
-// the rules of INSERT.
-//
 // An interactive transaction lives across the messages of its client. The
 // server calls Transaction with the begin, and a function that reads the
 // messages. Transaction counts the transaction in progress, takes its
@@ -60,11 +56,6 @@
 // that version, which the package catalog keeps, so a statement on an object
 // whose definition did not change decodes no definition.
 //
-// A query reads the rows of an Append-Only table in chunks, as it reads the
-// keys of a range: the scan of the Columnar Store runs as a pull iterator,
-// which reads a chunk under the lock of the view, and waits while the query
-// passes the rows on.
-//
 // A request of a tenant on a Data Shard reads the SHARED tables on a snapshot
 // of Shard 0. It pins that snapshot first, and then the snapshot of the Data
 // Shard: at or after the last committed entry, and the last entry whose
@@ -108,7 +99,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
@@ -149,9 +139,6 @@ type View interface {
 	// Cursor returns a Cursor of the state. The caller closes it before the
 	// view.
 	Cursor() (txn.Cursor, error)
-	// ColumnarSnapshot reads the rows of the Append-Only tables at the
-	// state.
-	txn.ColumnarSnapshot
 	// StreamEvent returns the bytes of the event at the position pos of the
 	// Stream id in the state.
 	StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error)
@@ -340,10 +327,9 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		p.holding = &p.ownHolding
 	}
 	p.reader = newReader(c.Journal, c.Storage, c.Adjudicator.LeaderTime, services{
-		v7:          c.Adjudicator.NewV7,
-		server:      c.Server,
-		sysLookup:   p.systemLookup,
-		sysColumnar: p.systemColumnar,
+		v7:        c.Adjudicator.NewV7,
+		server:    c.Server,
+		sysLookup: p.systemLookup,
 	})
 	p.catalogs = catalogs
 	if p.router == nil {
@@ -987,10 +973,9 @@ func newReader(journal Journal, storage Storage, now func() time.Time, lead exec
 // from v7, those of version 4 from the random bytes of the operating
 // system, and the state of the server.
 type services struct {
-	v7          func() uuid.UUID
-	server      sysview.Server
-	sysLookup   func(ctx context.Context, tn tenant.ID, localLook catalog.Scan) sysview.LookupFunc
-	sysColumnar func(ctx context.Context, tn tenant.ID, local access.ColumnarTxn) sysview.ColumnarLookupFunc
+	v7        func() uuid.UUID
+	server    sysview.Server
+	sysLookup func(ctx context.Context, tn tenant.ID, localLook catalog.Scan) sysview.LookupFunc
 }
 
 func (s services) NewV7() uuid.UUID { return s.v7() }
@@ -1004,13 +989,6 @@ func (s services) SystemLookup(ctx context.Context, tn tenant.ID, localLook cata
 		return nil
 	}
 	return s.sysLookup(ctx, tn, localLook)
-}
-
-func (s services) SystemColumnar(ctx context.Context, tn tenant.ID, local access.ColumnarTxn) sysview.ColumnarLookupFunc {
-	if s.sysColumnar == nil {
-		return nil
-	}
-	return s.sysColumnar(ctx, tn, local)
 }
 
 // snapshot is a view of the state at one LSN, its entry in the registry of

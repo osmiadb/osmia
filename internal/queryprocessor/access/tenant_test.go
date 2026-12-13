@@ -159,13 +159,6 @@ func TestEncodeChecksTheTenantIDOfTheRow(t *testing.T) {
 // memTxn is a Txn over a map of keys. Its writes go to the map at once.
 type memTxn struct{ keys map[string][]byte }
 
-func (m *memTxn) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (m *memTxn) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
-	return nil
-}
-func (m *memTxn) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }
-func (m *memTxn) PurgeColumnar(tenant.ID) error                    { return nil }
-
 func (m *memTxn) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return m.get(key) }
 
 func (m *memTxn) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {

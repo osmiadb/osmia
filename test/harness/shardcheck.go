@@ -544,39 +544,6 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d auto-increment key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
-		case bytes.HasPrefix(key, keys.ColumnarSeq.Tag()):
-			id, derr := decodeColumnarSeqTableID(key)
-			if derr != nil {
-				return
-			}
-			tbl, ok := tables[id]
-			if !ok {
-				return
-			}
-			if !tbl.HasTenant() {
-				if _, _, derr := keyspace.DecodeColumnarSeqKey(key, false); derr != nil {
-					vs = append(vs, shardViolation("SH-1", "shared table %d columnar_seq key on shard %q (%s) failed decode: %v", id, shardID, where, derr))
-					return
-				}
-				if shardID != shardmap.GlobalID {
-					vs = append(vs, shardViolation("SH-1", "shared table %d columnar_seq key placed on shard %q (%s), want %q", id, shardID, where, shardmap.GlobalID))
-				}
-				return
-			}
-			_, tn, derr := keyspace.DecodeColumnarSeqKey(key, true)
-			if derr != nil {
-				vs = append(vs, shardViolation("SH-1", "tenanted table %d columnar_seq key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
-				return
-			}
-			tenantID, hasTenant := tn.ID()
-			if !hasTenant {
-				vs = append(vs, shardViolation("SH-1", "tenanted table %d columnar_seq key on shard %q (%s) has no tenant", id, shardID, where))
-				return
-			}
-			want := sm.ShardForTenant(tenantID)
-			if shardID != want {
-				vs = append(vs, shardViolation("SH-1", "table %d columnar_seq key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
-			}
 		case bytes.HasPrefix(key, keys.ConsumerState.Tag()):
 			if _, err := keyspace.DecodeConsumerShardMetaKey(key); err == nil {
 				if shardID == shardmap.MetaID {

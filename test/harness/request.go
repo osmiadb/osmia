@@ -58,16 +58,6 @@ type Request struct {
 	// combination over the 64 MiB statement_memory limit expecting
 	// SIZE_LIMIT_EXCEEDED with limit=statement_memory.
 	BitmapMemProbe bool `json:"bitmap_mem_probe,omitempty"`
-	// Appends are the structured AppendBatch elements of a batch, which
-	// append their rows after the statements of the batch. BadRow, when it
-	// is not nil, is the row of one of them that breaks a rule, so that the
-	// batch fails.
-	Appends []AppendBatch `json:"appends,omitempty"`
-	BadRow  *BadRow       `json:"bad_row,omitempty"`
-	// PercentileProbe says that the request intentionally keeps values of
-	// percentile over the 64 MiB statement_memory limit, expecting
-	// SIZE_LIMIT_EXCEEDED with limit=statement_memory.
-	PercentileProbe bool `json:"percentile_probe,omitempty"`
 	// RedriveProbe says that the batch REDRIVEs the events of a DLQ after
 	// writes just under the limit of the writes of a transaction, expecting
 	// TX_TOO_LARGE with limit=writes.
@@ -251,9 +241,6 @@ type Response struct {
 	// idempotency key of the request, and ran nothing. A replayed
 	// Transaction has no results.
 	Replayed bool `json:"replayed,omitempty"`
-	// AppendCounts holds the count of the rows of each AppendBatch of a
-	// batch, in the order of the appends.
-	AppendCounts []uint64 `json:"append_counts,omitempty"`
 	// CatalogVersion holds the x-osmia-catalog-version response header
 	// returned by a committed DDL request, or "".
 	CatalogVersion string `json:"catalog_version,omitempty"`

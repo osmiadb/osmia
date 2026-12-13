@@ -145,8 +145,6 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	c.checkSharedIsolation()
 	c.checkPurgedReads()
 	c.checkIDs()
-	c.checkBadRows()
-	c.checkPercentileProbes()
 	if err := c.checkStreamReads(); err != nil {
 		return nil, err
 	}
@@ -428,11 +426,6 @@ func (c *txChecker) apply(cm Commit) error {
 		if names := ch.tableEffects(); len(names) > 0 {
 			c.add("TX-2", "the committed entry at LSN %d has no marker, and changes the tables %v, which only a batch changes", cm.LSN, names)
 		}
-		for _, mu := range ch.columnar {
-			if x, ok := mu.(logentry.ExpireColumnarParts); ok {
-				c.checkExpiry(cm.LSN, e.LeaderTime, x)
-			}
-		}
 		if err := c.checkRecords(cm.LSN, -1, ch); err != nil {
 			return err
 		}
@@ -569,7 +562,6 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
 		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
 		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0 &&
-		len(ch.columnar) == 0 && len(ch.seqs) == 0 &&
 		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.events) == 0
 }
 
@@ -1057,11 +1049,6 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			})
 		}
 	}
-	if err := b.runAppends(op.Request.Appends); err != nil {
-		add("TX-3", "has its AppendBatch elements, which fail on the state before the entry: %v", err)
-		return nil
-	}
-	c.checkColumnarWrites(b, ch, add)
 	c.scenes[SceneManagerAndReports] += uint64(b.selfDeletes)
 	for _, w := range b.wrong {
 		add("TX-2", "%s", w)
@@ -1391,7 +1378,7 @@ func (b *batchRun) rowsOfTuples(t *catalog.Table, columns []*syntax.Ident, tuple
 		if err == nil && b.tenant != "" && !rowTenantIs(t, r.row, b.tenant) {
 			err = fmt.Errorf("a row of the table %d has another tenant than the batch", t.ID)
 		}
-		if err == nil && !t.AppendOnly {
+		if err == nil {
 			r.key, err = rowKey(t, r.row)
 		}
 		r.err = err
@@ -1560,9 +1547,6 @@ func sameDefinitionWith(s *syntax.CreateTable, alters []*syntax.AlterTable, t *c
 		eff = &cp
 	}
 	if err := sameRules(eff, t); err != nil {
-		return err
-	}
-	if err := sameAppendOnly(s, t); err != nil {
 		return err
 	}
 	var pk []string
@@ -1928,9 +1912,6 @@ type txModel struct {
 	rules map[*catalog.Table]*tableRules
 	// fwdChunks holds the committed 0x00 forward bitmap chunk bytes by raw key.
 	fwdChunks map[string][]byte
-	// seqs holds the value of each counter of the sequence numbers of the
-	// rows of the Append-Only tables, by its key.
-	seqs map[string]uint64
 	// streams holds the object ID of the Stream of each name of the
 	// namespace public.
 	streams map[string]catalog.ObjectID
@@ -1979,7 +1960,7 @@ func newTxModel() *txModel {
 		types: map[catalog.ObjectID]*catalog.NominalType{}, typeNames: map[string]catalog.ObjectID{},
 		rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
-		fwdChunks: map[string][]byte{}, seqs: map[string]uint64{}, streams: map[string]catalog.ObjectID{},
+		fwdChunks: map[string][]byte{}, streams: map[string]catalog.ObjectID{},
 		linkedTo: map[catalog.ObjectID]map[catalog.ObjectID]bool{},
 	}
 }
@@ -2054,11 +2035,6 @@ type entryChanges struct {
 	counters map[string][]byte
 	// rowIDCounters holds the values of the row_id_counter keys written by the entry.
 	rowIDCounters map[string][]byte
-	// columnar holds the Columnar mutations of the entry, in their order,
-	// and seqs the values of the counters of the sequence numbers that it
-	// writes, by their keys (appendcheck.go).
-	columnar []logentry.Mutation
-	seqs     map[string][]byte
 	// streams holds the definitions of the Streams that the entry writes,
 	// and streamNames the Stream of each name of the namespace public that
 	// it writes.
@@ -2088,7 +2064,6 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 		puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
 		stored: map[string]storedRow{}, broken: map[string]error{}, deletedRows: map[string]rowRef{}, records: map[string][]byte{},
 		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
-		seqs:    map[string][]byte{},
 		streams: map[catalog.ObjectID]*catalog.Stream{}, streamNames: map[string]catalog.ObjectID{},
 		consumers: map[catalog.ObjectID]*catalog.Consumer{}, consumerNames: map[string]catalog.ObjectID{},
 	}
@@ -2157,8 +2132,6 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				ch.counters[string(eff.Key)] = eff.Value
 			case bytes.HasPrefix(eff.Key, keys.RowIdCounter.Tag()):
 				ch.rowIDCounters[string(eff.Key)] = eff.Value
-			case bytes.HasPrefix(eff.Key, keys.ColumnarSeq.Tag()):
-				ch.seqs[string(eff.Key)] = eff.Value
 			case isStreamKey(eff.Key):
 				ch.events = append(ch.events, eff)
 			case isConsumerKey(eff.Key):
@@ -2196,8 +2169,6 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 				continue
 			}
 			ch.ranges = append(ch.ranges, eff)
-		case logentry.ColumnarAppend, logentry.ColumnarDelete, logentry.ExpireColumnarParts:
-			ch.columnar = append(ch.columnar, eff)
 		case logentry.StreamAppend, logentry.StreamDelete:
 			ch.events = append(ch.events, eff)
 		default:
@@ -2321,12 +2292,6 @@ func (ch *entryChanges) tableEffects() []string {
 	if len(ch.puts) > 0 || len(ch.orphans) > 0 || len(ch.deletes) > 0 || len(ch.ranges) > 0 || len(ch.entries) > 0 {
 		out = append(out, "rows")
 	}
-	if len(ch.seqs) > 0 || slices.ContainsFunc(ch.columnar, func(m logentry.Mutation) bool {
-		_, expiry := m.(logentry.ExpireColumnarParts)
-		return !expiry
-	}) {
-		out = append(out, "rows of Append-Only tables")
-	}
 	slices.Sort(out)
 	return out
 }
@@ -2448,7 +2413,6 @@ func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
 			delete(m.fwdChunks, key)
 		}
 	}
-	m.applyColumnar(ch, tableChanged)
 	for name := range changed {
 		id, ok := m.names[name]
 		if !ok {

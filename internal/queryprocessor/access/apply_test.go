@@ -26,16 +26,10 @@ func (w *writeCounter) DeleteRange(_, _ []byte)        {}
 func (w *writeCounter) Wrote([]byte) bool              { return false }
 func (w *writeCounter) CatalogBytes() (int64, error)   { return 0, nil }
 
-func (w *writeCounter) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (w *writeCounter) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
-	return nil
-}
-func (w *writeCounter) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }
-func (w *writeCounter) PurgeColumnar(tenant.ID) error                    { return nil }
-func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)          { return w.Get(nil, key) }
-func (w *writeCounter) Require(_ txn.Precondition)                       {}
-func (w *writeCounter) Truncated(*catalog.Table, tenant.ID)              {}
-func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.ID) bool    { return false }
+func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)       { return w.Get(nil, key) }
+func (w *writeCounter) Require(_ txn.Precondition)                    {}
+func (w *writeCounter) Truncated(*catalog.Table, tenant.ID)           {}
+func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
 
 // The loops of Apply pass each write through the account of the statement.
 // When the transaction ended, Apply stops at the first check, after 1024

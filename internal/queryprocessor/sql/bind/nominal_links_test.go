@@ -123,7 +123,7 @@ func TestNominalTypesInTableCapabilities(t *testing.T) {
 
 	for _, sql := range []string{
 		"CREATE TABLE t (tid tenant_code, id seq_id AUTO_INCREMENT, TENANT KEY (tid), PRIMARY KEY (id))",
-		"CREATE APPEND ONLY TABLE events (at event_at, id seq_id, TIME INDEX (at), INDEX (id)) TTL at + INTERVAL '1 day'",
+		"CREATE TABLE events (at event_at, id seq_id, INDEX (at), PRIMARY KEY (id))",
 	} {
 		if _, err := bindIn(t, sql, cat, cat); err != nil {
 			t.Errorf("%s: unexpected error %v", sql, err)
@@ -195,7 +195,6 @@ func TestCompositeLinkDDLAutoIndexesAndValidation(t *testing.T) {
 		{"CREATE TABLE bad (id INT64, org org_id, g INT64 AS (id + 1) STORED, PRIMARY KEY (id), LINK p (org, g) TO parents)", reasons.InvalidRequest},
 		{"CREATE TABLE bad (id INT64, p INT64, PRIMARY KEY (id), LINK t (p) TO tenanted)", reasons.InvalidRequest},
 		{"CREATE TABLE bad (id INT64, p INT64, PRIMARY KEY (id), LINK self (p) TO bad)", reasons.InvalidRequest},
-		{"CREATE APPEND ONLY TABLE bad (at TIMESTAMP, p INT64, TIME INDEX (at), LINK t (p) TO parents)", reasons.InvalidRequest},
 	} {
 		if _, err := bindIn(t, tc.sql, cat, cat); reasonOf(err) != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.sql, err, tc.want)

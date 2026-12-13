@@ -551,7 +551,7 @@ func countKeys(t *testing.T, cl *client, sql string, keys map[string]int) {
 		vs := row.GetValues()
 		kind := vs[3].GetStringValue()
 		cols := vs[5].GetArrayValue().GetValues()
-		path := vs[7].GetStringValue()
+		path := vs[6].GetStringValue()
 		if kind == "INDEX" {
 			byPath[path]++
 		}

@@ -24,12 +24,6 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if t.Def.AppendOnly && s.OnConflict != nil {
-		return nil, appendOnlyRefuses(t, "INSERT ... ON CONFLICT")
-	}
-	if t.Def.AppendOnly && s.InBackground {
-		return nil, appendOnlyRefuses(t, "INSERT ... IN BACKGROUND")
-	}
 	if s.InBackground {
 		if hasStandaloneUnnest(s.Query) {
 			return nil, dberr.New(reasons.InvalidRequest, "INSERT ... SELECT IN BACKGROUND cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
@@ -139,14 +133,6 @@ func insertColumns(names []*syntax.Ident, t Table) ([]int, error) {
 	return targets, nil
 }
 
-// appendOnlyRefuses returns the INVALID_REQUEST error of the statements
-// what on the Append-Only table t, which keeps each row that it appends
-// until TTL, TRUNCATE TABLE, or PURGE TENANT removes it.
-func appendOnlyRefuses(t Table, what string) error {
-	//msgcheck:allow the message holds the name of a table and the names of statements, which the rule allows
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s cannot change the Append-Only table %s; its rows leave only by TTL, TRUNCATE TABLE, and PURGE TENANT", what, t.Name))
-}
-
 // bindUpdate binds UPDATE <table> SET <column> = <expression>, ... [WHERE
 // <condition>]. The expressions of SET read the values of the row before the
 // statement.
@@ -154,9 +140,6 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
-	}
-	if t.Def.AppendOnly {
-		return nil, appendOnlyRefuses(t, "UPDATE")
 	}
 	if s.InBackground {
 		return nil, notBuilt("this server does not run IN BACKGROUND")
@@ -225,9 +208,6 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
-	}
-	if t.Def.AppendOnly {
-		return nil, appendOnlyRefuses(t, "DELETE")
 	}
 	if s.InBackground {
 		return nil, notBuilt("this server does not run IN BACKGROUND")

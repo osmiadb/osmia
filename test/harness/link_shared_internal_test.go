@@ -347,7 +347,7 @@ func TestCheckSharedIsolationDetectsAcceptedTenantWriteAndNonSharedRead(t *testi
 // TestCheckStateDetectsNominalTypeAndSharedSchemaViolations verifies that
 // CheckState reports TX-5 for missing nominal type descriptors, mismatched
 // nominal base types, missing/stale/dangling nominal Users, SHARED+TENANT KEY,
-// SHARED+APPEND ONLY, and dangling composite LINKs.
+// and dangling composite LINKs.
 func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
@@ -357,7 +357,6 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			{SQL: "CREATE TABLE nom_tbl (id nom_x, PRIMARY KEY (id))"},
 			{SQL: "CREATE TABLE cp (g STRING, a INT64, b INT64, TENANT KEY (g), PRIMARY KEY (a, b))"},
 			{SQL: "CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), TENANT KEY (g), PRIMARY KEY (id), LINK l1 (a, b) TO cp)"},
-			{SQL: "CREATE APPEND ONLY TABLE ao_tbl (at TIMESTAMP, k INT64, TIME INDEX (at))"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 			{SQL: "INSERT INTO cp (a, b) VALUES (1, 2)"},
@@ -375,8 +374,8 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		return out
 	}
 
-	// Find descriptor keys for nom_x, nom_tbl, cp, and ao_tbl.
-	var nomTypeKey, cpTableKey, aoTableKey string
+	// Find descriptor keys for nom_x, nom_tbl, and cp.
+	var nomTypeKey, cpTableKey string
 	var nomTypeID, cpTableID catalog.ObjectID
 	var origNT *catalog.NominalType
 	var cpColID catalog.ColumnID
@@ -399,13 +398,10 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			if len(d.PrimaryKey.Columns) == 2 && d.HasTenant() {
 				cpTableKey, cpTableID, cpColID = k, id, d.Columns[0].ID
 			}
-			if d.AppendOnly {
-				aoTableKey = k
-			}
 		}
 	}
-	if nomTypeKey == "" || cpTableKey == "" || aoTableKey == "" || origNT == nil {
-		t.Fatalf("failed to find descriptors (nomTypeKey=%q cpTableKey=%q aoTableKey=%q)", nomTypeKey, cpTableKey, aoTableKey)
+	if nomTypeKey == "" || cpTableKey == "" || origNT == nil {
+		t.Fatalf("failed to find descriptors (nomTypeKey=%q cpTableKey=%q)", nomTypeKey, cpTableKey)
 	}
 
 	t.Run("missing_nominal_descriptor", func(t *testing.T) {
@@ -506,26 +502,6 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			return v.Invariant == "TX-5" && strings.Contains(v.Message, "declares both TENANT KEY and SHARED")
 		}) {
 			t.Fatalf("expected TX-5 SHARED+TENANT KEY violation, got %v", vs)
-		}
-	})
-
-	t.Run("shared_with_append_only", func(t *testing.T) {
-		m := cloneModel(layers)
-		var msg internalv1.Descriptor
-		if err := proto.Unmarshal([]byte(m.Tables[aoTableKey]), &msg); err != nil {
-			t.Fatal(err)
-		}
-		msg.GetTable().IsShared = true
-		enc, err := proto.Marshal(&msg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.Tables[aoTableKey] = string(enc)
-		vs := CheckState(m)
-		if !slices.ContainsFunc(vs, func(v Violation) bool {
-			return v.Invariant == "TX-5" && strings.Contains(v.Message, "declares SHARED")
-		}) {
-			t.Fatalf("expected TX-5 SHARED+APPEND ONLY violation, got %v", vs)
 		}
 	})
 
@@ -919,8 +895,8 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 }
 
 // TestTableShapeNeedsAutoIndexExclusions verifies that tableShape.needsAutoIndex
-// and AlterAddLink match catalog.Table.IsLinkAutoIndex by excluding Append-Only
-// tables and the sole column of a 1-column primary key.
+// and AlterAddLink match catalog.Table.IsLinkAutoIndex by excluding the sole
+// column of a 1-column primary key.
 func TestTableShapeNeedsAutoIndexExclusions(t *testing.T) {
 	shNormal := &tableShape{
 		columns: []shapeColumn{{id: 1, name: "id"}, {id: 2, name: "a"}, {id: 3, name: "b"}},
@@ -949,16 +925,6 @@ func TestTableShapeNeedsAutoIndexExclusions(t *testing.T) {
 	}
 	if len(shNormal.indexes) != 1 || shNormal.indexes[0].col != 2 || shNormal.indexes[0].explicit {
 		t.Errorf("unexpected indexes after AlterAddLink: %+v, want only auto-index on col 2", shNormal.indexes)
-	}
-
-	// Append-Only table never needs an auto-index.
-	shAO := &tableShape{
-		columns:    []shapeColumn{{id: 1, name: "at"}, {id: 2, name: "a"}},
-		appendOnly: true,
-		links:      []shapeLink{{id: 1, name: "l1", cols: []catalog.ColumnID{2}, target: 42}},
-	}
-	if shAO.needsAutoIndex(2) {
-		t.Errorf("Append-Only table must not need auto-index")
 	}
 }
 

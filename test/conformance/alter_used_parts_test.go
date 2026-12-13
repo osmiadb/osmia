@@ -84,9 +84,8 @@ func checkFailureAt(t *testing.T, what string, got outcome, want failure, step i
 // change, so it gives what it gives in the order of the commits: an INSERT
 // takes the new DEFAULT, fails with NOT_NULL_VIOLATION without the DEFAULT
 // or the expression, reads a time without an offset in the new time zone,
-// and fails with TYPE_MISMATCH on a Struct whose fields changed. A
-// structured AppendBatch that leaves out a column takes its new DEFAULT the
-// same way. The server counts each conflict.
+// and fails with TYPE_MISMATCH on a Struct whose fields changed. The server
+// counts each conflict.
 func TestAChangeOfAPartOfAColumnThatABatchUsedRunsItAgain(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -111,19 +110,6 @@ func TestAChangeOfAPartOfAColumnThatABatchUsedRunsItAgain(t *testing.T) {
 					t.Errorf("%s: the server counted %v conflicts, want 1", what, after.conflicts-before.conflicts)
 				}
 				cl.execDDL(t, sqlStep("DROP TABLE parts"))
-			}
-
-			cl.execDDL(t, sqlStep("CREATE APPEND ONLY TABLE facts (at TIMESTAMP, n INT64, code STRING DEFAULT 'c', TIME INDEX (at))"))
-			before := batchTxCounts(t, s)
-			appends := &osmiav1.ExecuteTxRequest{Appends: []*osmiav1.AppendBatch{appendBatch("facts", []string{"at", "n"}, values(epochAt(daySeconds), int64Value(1)))}}
-			got, _ := heldBatch(t, cl, control, appends, func() { cl.execDDL(t, sqlStep("ALTER TABLE facts ALTER COLUMN code SET DEFAULT 'd'")) })
-			if got.code != 0 {
-				t.Fatalf("an AppendBatch across SET DEFAULT = %v, want it to commit", got)
-			}
-			cl.checkBoth(t, "SELECT n, code FROM facts", nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}, {Name: "code", Type: "STRING"}},
-				[]*osmiav1.Row{values(int64Value(1), stringValue("d"))}, true)
-			if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
-				t.Errorf("an AppendBatch across SET DEFAULT: the server counted %v conflicts, want 1", after.conflicts-before.conflicts)
 			}
 		},
 	})

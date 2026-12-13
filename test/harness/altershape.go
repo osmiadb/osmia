@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // The checks of ALTER TABLE compute the definition that each statement gives
@@ -24,14 +23,12 @@ import (
 
 // tableShape is the shape of the definition of a table.
 type tableShape struct {
-	columns    []shapeColumn
-	maxColumn  catalog.ColumnID
-	maxLink    catalog.LinkID
-	pk         []catalog.ColumnID
-	tenant     catalog.ColumnID
-	timeIndex  catalog.ColumnID
-	appendOnly bool
-	shared     bool
+	columns   []shapeColumn
+	maxColumn catalog.ColumnID
+	maxLink   catalog.LinkID
+	pk        []catalog.ColumnID
+	tenant    catalog.ColumnID
+	shared    bool
 	// indexes are the indexes, uniques the names and the columns of
 	// the unique constraints, checks the names and the conditions of the
 	// CHECK constraints, and links the outgoing links, in the order of their IDs.
@@ -39,8 +36,6 @@ type tableShape struct {
 	uniques []string
 	checks  []string
 	links   []shapeLink
-	// ttl is the TTL of an Append-Only table in microseconds, or 0.
-	ttl int64
 	// incoming are the links that point to the table, as "table.link" of
 	// their IDs, in their order.
 	incoming []string
@@ -181,7 +176,7 @@ func (s *sigType) structAt(path []string) (*sigType, error) {
 
 // shapeOf returns the shape of the definition t.
 func shapeOf(t *catalog.Table) (*tableShape, error) {
-	s := &tableShape{maxColumn: t.MaxColumnID, maxLink: t.MaxLinkID, pk: slices.Clone(t.PrimaryKey.Columns), tenant: t.TenantColumn, timeIndex: t.TimeIndexColumn, appendOnly: t.AppendOnly, shared: t.Shared, ttl: t.TTLInterval.Micros()}
+	s := &tableShape{maxColumn: t.MaxColumnID, maxLink: t.MaxLinkID, pk: slices.Clone(t.PrimaryKey.Columns), tenant: t.TenantColumn, shared: t.Shared}
 	for _, c := range t.Columns {
 		sc := shapeColumn{id: c.ID, name: c.Name, typ: sigOf(c.Type), maxField: c.MaxFieldID, autoinc: c.AutoIncrement}
 		if c.Default != nil {
@@ -259,7 +254,7 @@ func (s *tableShape) clone() *tableShape {
 
 // lines returns the text of s, a line for each part.
 func (s *tableShape) lines() []string {
-	out := []string{fmt.Sprintf("append-only %t, shared %t, primary key %v, tenant column %d, time index %d, TTL %d, highest column ID %d, highest link ID %d", s.appendOnly, s.shared, s.pk, s.tenant, s.timeIndex, s.ttl, s.maxColumn, s.maxLink)}
+	out := []string{fmt.Sprintf("shared %t, primary key %v, tenant column %d, highest column ID %d, highest link ID %d", s.shared, s.pk, s.tenant, s.maxColumn, s.maxLink)}
 	for _, c := range s.columns {
 		out = append(out, fmt.Sprintf("column %d %s %s, highest field ID %d, DEFAULT %q, AS %q, AUTO_INCREMENT %t, value from before it %q", c.id, c.name, c.typ, c.maxField, c.def, c.gen, c.autoinc, c.origin))
 	}
@@ -319,11 +314,8 @@ func isPKPrefix(pk, cols []catalog.ColumnID) bool {
 
 // needsAutoIndex reports whether colID requires an auto-maintained bitmap index
 // on sh because it participates in at least one non-PK-prefix link and is not
-// on an Append-Only table or the sole column of a 1-column primary key.
+// the sole column of a 1-column primary key.
 func (sh *tableShape) needsAutoIndex(colID catalog.ColumnID) bool {
-	if sh.appendOnly {
-		return false
-	}
 	if len(sh.pk) == 1 && sh.pk[0] == colID {
 		return false
 	}
@@ -478,16 +470,6 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 			return fmt.Errorf("the table has no constraint %s", name)
 		}
 		return nil
-	case syntax.AlterSetTTL:
-		ttl, err := ttlMicros(s.TTL)
-		if err != nil {
-			return err
-		}
-		sh.ttl = ttl
-		return nil
-	case syntax.AlterDropTTL:
-		sh.ttl = 0
-		return nil
 	}
 	return notRunForm("ALTER TABLE ... %s", s.Action)
 }
@@ -541,28 +523,6 @@ func (sh *tableShape) alterField(s *syntax.AlterTable, resolveType typeResolver)
 		st.fields = slices.Delete(st.fields, at, at+1)
 	}
 	return nil
-}
-
-// ttlMicros returns the length of the TTL expr of an Append-Only table in
-// microseconds: of its INTERVAL literal.
-func ttlMicros(expr syntax.Expr) (int64, error) {
-	var lit *syntax.TypedLiteral
-	if err := walkExpr(expr, func(x syntax.Expr) error {
-		if l, ok := x.(*syntax.TypedLiteral); ok {
-			lit = l
-		}
-		return nil
-	}); err != nil {
-		return 0, err
-	}
-	if lit == nil {
-		return 0, notRunForm("a TTL without an INTERVAL literal")
-	}
-	iv, err := timeval.ParseInterval(lit.Text)
-	if err != nil {
-		return 0, fmt.Errorf("the TTL of the statement: %w", err)
-	}
-	return iv.Micros(), nil
 }
 
 // originValue returns the value that the rows from before the column c,

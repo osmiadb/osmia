@@ -2,7 +2,6 @@ package exec
 
 import (
 	"hash/maphash"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -45,15 +44,6 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 	scope := r.acct.Scope()
 	defer scope.Release()
 	all := groups{acct: scope, seed: maphash.MakeSeed(), index: map[uint64][]*group{}}
-	if s, ok := n.Input.(*plan.Scan); ok && s.Time != nil {
-		done, err := r.groupColumns(n, s, &all, env, left)
-		if err != nil {
-			return err
-		}
-		if done {
-			return r.passGroups(n, &all, out)
-		}
-	}
 	err := r.rows(n.Input, env, left, func(row []types.Value, _ int) (bool, error) {
 		keys := make([]types.Value, len(n.Keys))
 		for i, k := range n.Keys {
@@ -106,95 +96,6 @@ func (g *group) take(r *run, acct *account.Statement, i int, a *bind.Aggregate, 
 		return g.keep(acct, i)
 	}
 	return nil
-}
-
-// groupColumns groups the rows of s, the scan of an Append-Only table that
-// is the input of n, by column, as vector.go says, into all. It reports
-// false, before it reads a row, when the scan evaluates a term of its WHERE
-// on each row, or when it evaluates a key or an argument of an aggregate of
-// n by row: the general way then groups the rows.
-func (r *run) groupColumns(n *plan.Group, s *plan.Scan, all *groups, env *bind.Env, left []types.Value) (bool, error) {
-	width := len(s.Table.Def.Columns)
-	c := &vecCompiler{width: width, env: env, cols: map[int]bool{}}
-	keys := make([]vecValue, len(n.Keys))
-	for i, k := range n.Keys {
-		var ok bool
-		if keys[i], ok = c.value(k); !ok {
-			return false, nil
-		}
-	}
-	args := make([]vecValue, len(n.Aggregates))
-	for i, a := range n.Aggregates {
-		if a.Arg == nil {
-			continue
-		}
-		var ok bool
-		if args[i], ok = c.value(a.Arg); !ok {
-			return false, nil
-		}
-	}
-	scope := r.acct.Scope()
-	defer scope.Release()
-	ts, ok, err := r.timeScan(s, env, left, func() *account.Statement { return scope })
-	if err != nil || !ok {
-		return true, err
-	}
-	pred, cols, rest := pushdown(s.Time.Where, width, env)
-	if len(rest) > 0 {
-		return false, nil
-	}
-	if pred != nil {
-		ts.Filter = cols
-		ts.Select = func(b *access.ColBatch) error { return selectRows(pred, b, env) }
-	}
-	if err := access.RecordTimeRead(r.tx, s.Table.Table, ts.Lo, ts.Hi, s); err != nil {
-		return true, err
-	}
-	scratch := make([]types.Value, len(keys))
-	err = access.ScanTimeBatchesAccounted(r.tx, r.acct, s.Table.Table, ts, func(b *access.ColBatch) (bool, error) {
-		vecScope := r.acct.Scope()
-		defer vecScope.Release()
-		keyVals := make([][]types.Value, len(keys))
-		for i, k := range keys {
-			if keyVals[i], err = k.values(b, b.Sel, env, vecScope); err != nil {
-				return false, err
-			}
-		}
-		argVals := make([][]types.Value, len(args))
-		for i, a := range args {
-			if a == nil {
-				continue
-			}
-			if argVals[i], err = a.values(b, b.Sel, env, vecScope); err != nil {
-				return false, err
-			}
-		}
-		for k, i := range b.Sel {
-			if err := r.acct.Pass(b.Bytes[i]); err != nil {
-				return false, err
-			}
-			for j := range keys {
-				scratch[j] = keyVals[j][k]
-			}
-			g, err := all.findCopy(r, scratch, n.Aggregates)
-			if err != nil {
-				return false, err
-			}
-			for j, a := range n.Aggregates {
-				var v types.Value
-				if argVals[j] != nil {
-					if v = argVals[j][k]; v.IsNull() {
-						continue
-					}
-				}
-				if err := g.take(r, all.acct, j, a, v, env); err != nil {
-					return false, err
-				}
-			}
-		}
-		return true, nil
-	})
-	return true, err
 }
 
 // passGroups passes the row of each group of all to out, in the order of
@@ -260,18 +161,6 @@ func (g *group) keep(acct *account.Statement, i int) error {
 // statement. Each comparison with the keys of a group of the same hash
 // passes its turn through the account.
 func (s *groups) find(r *run, keys []types.Value, aggs []*bind.Aggregate) (*group, error) {
-	return s.findOrBegin(r, keys, aggs, false)
-}
-
-// findCopy returns the group of the values keys, as find does, and begins
-// a group with a copy of keys, so that the caller can reuse keys.
-func (s *groups) findCopy(r *run, keys []types.Value, aggs []*bind.Aggregate) (*group, error) {
-	return s.findOrBegin(r, keys, aggs, true)
-}
-
-// findOrBegin returns the group of the values keys, as find says, and
-// begins the group with a copy of keys when copyKeys is true.
-func (s *groups) findOrBegin(r *run, keys []types.Value, aggs []*bind.Aggregate, copyKeys bool) (*group, error) {
 	var h maphash.Hash
 	h.SetSeed(s.seed)
 	for _, v := range keys {
@@ -294,9 +183,6 @@ func (s *groups) findOrBegin(r *run, keys []types.Value, aggs []*bind.Aggregate,
 	}
 	if err := s.acct.Hold(access.GroupMemorySize(keys, len(aggs), distinctAggs)); err != nil {
 		return nil, err
-	}
-	if copyKeys {
-		keys = slices.Clone(keys)
 	}
 	g := newGroup(keys, aggs)
 	s.index[hash] = append(s.index[hash], g)

@@ -151,9 +151,6 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a kill of a server in the middle of a checkpoint", []string{SceneKillInCheckpoint}, serverFaultRun(serverKill(serverKillInCheckpoint))},
 				faultVariant{"a kill of a server in the middle of a flush of the storage engine", []string{SceneKillInFlush}, serverFaultRun(stepKill(StepFlush))},
 				faultVariant{"a kill of a server in the middle of a merge of the storage engine", []string{SceneKillInMerge}, serverFaultRun(stepKill(StepMerge))},
-				faultVariant{"a kill of a server in the middle of a flush of the MemParts of the Columnar Store", []string{SceneKillInMemPartFlush}, serverFaultRun(planServerColumnarFlushKill)},
-				faultVariant{"a kill of a server in the middle of a merge of the Columnar Store", []string{SceneKillInColumnarMerge}, serverFaultRun(planServerColumnarMergeKill)},
-				faultVariant{"a kill of a server in the middle of a rewrite of the Columnar Store", []string{SceneKillInColumnarRewrite}, serverFaultRun(planServerColumnarRewriteKill)},
 				faultVariant{"a kill of a server in the middle of a compaction of the Stream Store", []string{SceneKillInStreamCompact}, serverFaultRun(planServerStreamCompactKill)},
 			)
 		}
@@ -175,9 +172,6 @@ func faultVariants(fault string) []faultVariant {
 			{"a write with an I/O error of a server", []string{SceneStopOnWriteError}, serverFaultRun(serverWrite(false))},
 			{"a failed write or sync of a server in the middle of a flush of the storage engine", []string{SceneStopOnFlushFailure}, serverFaultRun(stepWrite(StepFlush))},
 			{"a failed write or sync of a server in the middle of a merge of the storage engine", []string{SceneStopOnMergeFailure}, serverFaultRun(stepWrite(StepMerge))},
-			{"a failed write or sync of a server in the middle of a flush of the MemParts of the Columnar Store", []string{SceneStopOnMemPartFlushFailure}, serverFaultRun(planServerColumnarFlushWrite)},
-			{"a failed write or sync of a server in the middle of a merge of the Columnar Store", []string{SceneStopOnColumnarMergeFailure}, serverFaultRun(planServerColumnarMergeWrite)},
-			{"a failed write or sync of a server in the middle of a rewrite of the Columnar Store", []string{SceneStopOnColumnarRewriteFailure}, serverFaultRun(planServerColumnarRewriteWrite)},
 			{"a failed write or sync of a server to a segment of the Stream Store", []string{SceneStopOnStreamWriteFailure}, serverFaultRun(planServerStreamWrite)},
 			{"a failed write or sync of a server in the middle of a compaction of the Stream Store", []string{SceneStopOnStreamCompactFailure}, serverFaultRun(planServerStreamCompactWrite)},
 		}
@@ -199,7 +193,6 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a changed bit of a committed file of the storage engine of a server", []string{SceneEngineByteChanged}, serverFaultRun(planServerEngineFlip)},
 				faultVariant{"a changed bit of a value of a row that each life reads, in a committed file of the storage engine of a server", []string{SceneEngineByteChanged}, serverFaultRun(planServerEngineValueFlip)},
 				faultVariant{"a read with an I/O error of a data file of the storage engine of a server", []string{SceneStopOnReadError}, serverFaultRun(planServerEngineRead)},
-				faultVariant{"a changed bit of a part of the Columnar Store of a server", []string{SceneColumnarByteChanged}, serverFaultRun(planServerColumnarFlip)},
 				faultVariant{"a changed bit of a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamFlip)},
 				faultVariant{"a changed bit of an event payload in a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamReadFlip)},
 			)
@@ -207,10 +200,7 @@ func faultVariants(fault string) []faultVariant {
 	case FaultClock:
 		vs = []faultVariant{{"jumps of the clock under the leader clock of a run in the process", []string{SceneClockBack}, clockRun}}
 		if testport.Enabled {
-			vs = append(vs,
-				faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{SceneClockBack}, serverFaultRun(planServerClock)},
-				faultVariant{"a clock of the operating system that stands past the TTL of an Append-Only table at the start of a server", []string{SceneTTLExpired}, serverFaultRun(planServerTTL)},
-			)
+			vs = append(vs, faultVariant{"jumps of the clock of the operating system, as a server reads it", []string{SceneClockBack}, serverFaultRun(planServerClock)})
 		}
 	case FaultDisconnect:
 		cut := func(kind int) func(Seed) []serverLife {

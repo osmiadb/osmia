@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Rep identifies the physical storage representation rendered from a single
@@ -14,8 +13,8 @@ import (
 type Rep uint8
 
 const (
-	// RepIndexed renders tables with bitmap INDEXes, UNIQUE constraints,
-	// REF links, and columnar .cpart INDEXes.
+	// RepIndexed renders tables with bitmap INDEXes, UNIQUE constraints, and
+	// REF links.
 	RepIndexed Rep = iota
 	// RepPlain renders twin tables with identical columns and rows but no
 	// secondary indexes, unique constraints, or REF columns (INT64 in place
@@ -23,24 +22,23 @@ const (
 	RepPlain
 )
 
-// StoreKind identifies which of OsmiaDB's three storage engines owns an object.
+// StoreKind identifies which of OsmiaDB's storage engines owns an object.
 type StoreKind uint8
 
 const (
 	StoreKV StoreKind = iota
-	StoreAppendOnly
 	StoreStream
 )
 
-// WorldConfig configures an evolving 3-Store World.
+// WorldConfig configures an evolving World.
 type WorldConfig struct {
 	// Tenants are the active tenant IDs distributed across data shards.
-	// Defaults to AppendTenants when empty.
+	// Defaults to defaultTenants when empty.
 	Tenants []string
-	// BaseTime is the deterministic starting timestamp for Append-Only rows.
-	// Defaults to AppendDay when zero.
-	BaseTime time.Time
 }
+
+// defaultTenants are the tenants of a World whose WorldConfig names none.
+var defaultTenants = []string{"t1", "t2", "t3"}
 
 // EvolveStep is one online ALTER TABLE schema evolution step applied to both
 // representations, together with its human-readable label and target store.
@@ -81,8 +79,7 @@ type PaginatedOverlayCheck struct {
 	PageSize   uint32
 }
 
-// worldTable tracks the evolving schema state of one KV or Append-Only table
-// inside World.
+// worldTable tracks the evolving schema state of one KV table inside World.
 type worldTable struct {
 	baseName     string
 	store        StoreKind
@@ -127,40 +124,32 @@ func (t *worldTable) allocID(tn string) int64 {
 	return t.nextByTenant[tn]
 }
 
-// World models an evolving 3-Store database (KV shared + tenanted, Append-Only
-// shared + tenanted, and Stream + Consumer + DLQ) across schema epochs.
+// World models an evolving database (KV shared + tenanted, and Stream +
+// Consumer + DLQ) across schema epochs.
 type World struct {
-	r        *rand.Rand
-	tenants  []string
-	baseTime time.Time
-	epoch    int
+	r       *rand.Rand
+	tenants []string
+	epoch   int
 
 	kvSharedOrgs   *worldTable
 	kvSharedItems  *worldTable
 	kvTenantOrgs   *worldTable
 	kvTenantItems  *worldTable
-	aoShared       *worldTable
-	aoTenanted     *worldTable
 	streamName     string
 	consumerName   string
 	evolveCursor   int
 	overlayCounter int
 }
 
-// NewWorld constructs an evolving 3-Store World driven by r.
+// NewWorld constructs an evolving World driven by r.
 func NewWorld(r *rand.Rand, cfg WorldConfig) *World {
 	tenants := slices.Clone(cfg.Tenants)
 	if len(tenants) == 0 {
-		tenants = slices.Clone(AppendTenants)
-	}
-	base := cfg.BaseTime
-	if base.IsZero() {
-		base = AppendDay
+		tenants = slices.Clone(defaultTenants)
 	}
 	return &World{
-		r:        r,
-		tenants:  tenants,
-		baseTime: base,
+		r:       r,
+		tenants: tenants,
 		kvSharedOrgs: &worldTable{
 			baseName: "orgs",
 			store:    StoreKV,
@@ -184,17 +173,6 @@ func NewWorld(r *rand.Rand, cfg WorldConfig) *World {
 			tenanted: true,
 			refBase:  "t_orgs",
 			indexes:  []string{"score", "city", "tags", "g"},
-		},
-		aoShared: &worldTable{
-			baseName: "ao_shared",
-			store:    StoreAppendOnly,
-			indexes:  []string{"k", "s", "g"},
-		},
-		aoTenanted: &worldTable{
-			baseName: "ao_tenanted",
-			store:    StoreAppendOnly,
-			tenanted: true,
-			indexes:  []string{"k", "s", "g"},
 		},
 		streamName:   "w_events",
 		consumerName: "w_worker",
@@ -221,13 +199,7 @@ func (w *World) TableName(baseName string, rep Rep) string {
 	return "wp_" + baseName
 }
 
-// ZoneMapStrings returns the 63/64/65/96-byte boundary strings shared by
-// Append-Only ZoneMap and Binary Fuse Filter tests.
-func ZoneMapStrings() []string {
-	return slices.Clone(appendStrings)
-}
-
-// CreateDDL returns the DDL Twin statements creating all 3-Store objects of w.
+// CreateDDL returns the DDL Twin statements creating all objects of w.
 // Stream and Consumer DDL have empty Plain (shared across both representations).
 func (w *World) CreateDDL() []Twin {
 	var out []Twin
@@ -291,55 +263,23 @@ func (w *World) CreateDDL() []Twin {
 			Plain:   fmt.Sprintf("CREATE TABLE %s (%s)", tb.name(RepPlain), strings.Join(plnDefs, ", ")),
 		}
 	}
-	createAO := func(tb *worldTable) Twin {
-		var idxDefs, plnDefs []string
-		if tb.tenanted {
-			idxDefs = append(idxDefs, "tn STRING")
-			plnDefs = append(plnDefs, "tn STRING")
-		}
-		common := []string{
-			"at TIMESTAMP",
-			"k INT64",
-			"b Nullable(INT64)",
-			"s Nullable(STRING)",
-			"d Nullable(DECIMAL(10, 2))",
-			"n INT64 DEFAULT 7",
-			"g INT64 AS (k * 3 + 1) STORED",
-		}
-		idxDefs = append(idxDefs, common...)
-		plnDefs = append(plnDefs, common...)
-		if tb.tenanted {
-			idxDefs = append(idxDefs, "TENANT KEY (tn)")
-			plnDefs = append(plnDefs, "TENANT KEY (tn)")
-		}
-		idxDefs = append(idxDefs, "TIME INDEX (at)", "INDEX (k)", "INDEX (s)", "INDEX (g)")
-		plnDefs = append(plnDefs, "TIME INDEX (at)")
-		return Twin{
-			Indexed: fmt.Sprintf("CREATE APPEND ONLY TABLE %s (%s)", tb.name(RepIndexed), strings.Join(idxDefs, ", ")),
-			Plain:   fmt.Sprintf("CREATE APPEND ONLY TABLE %s (%s)", tb.name(RepPlain), strings.Join(plnDefs, ", ")),
-		}
-	}
-
 	out = append(out,
 		createOrg(w.kvSharedOrgs),
 		createItems(w.kvSharedItems),
 		createOrg(w.kvTenantOrgs),
 		createItems(w.kvTenantItems),
-		createAO(w.aoShared),
-		createAO(w.aoTenanted),
 		Twin{Indexed: fmt.Sprintf("CREATE STREAM %s", w.streamName)},
 		Twin{Indexed: fmt.Sprintf("CREATE CONSUMER %s ON %s", w.consumerName, w.streamName)},
 	)
 	return out
 }
 
-// SeedShared returns initial shared-table (Shard 0) KV, Append-Only, and
-// NoTenant Stream statements.
+// SeedShared returns initial shared-table (Shard 0) KV and NoTenant Stream
+// statements.
 func (w *World) SeedShared() []Twin {
 	var out []Twin
 	out = append(out, w.insertOrgs(w.kvSharedOrgs, "", 3)...)
 	out = append(out, w.insertItems(w.kvSharedItems, "", 6, 3)...)
-	out = append(out, w.insertAO(w.aoShared, "", 12)...)
 	out = append(out,
 		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'shared_now_1' PAYLOAD X'01'", w.streamName)},
 		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'shared_now_2' PAYLOAD X'02'", w.streamName)},
@@ -349,13 +289,11 @@ func (w *World) SeedShared() []Twin {
 	return out
 }
 
-// SeedTenant returns initial tenant-scoped KV, Append-Only, and Stream
-// statements for tn.
+// SeedTenant returns initial tenant-scoped KV and Stream statements for tn.
 func (w *World) SeedTenant(tn string) []Twin {
 	var out []Twin
 	out = append(out, w.insertOrgs(w.kvTenantOrgs, tn, 3)...)
 	out = append(out, w.insertItems(w.kvTenantItems, tn, 5, 3)...)
-	out = append(out, w.insertAO(w.aoTenanted, tn, 10)...)
 	out = append(out,
 		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'tn_now_%s_1' PAYLOAD X'11'", w.streamName, tn)},
 		Twin{Indexed: fmt.Sprintf("EMIT INTO %s TYPE 'tn_sched_%s_1' PAYLOAD X'12' VISIBLE AFTER INTERVAL '1 hour' NAMED 'tn_n_%s'", w.streamName, tn, tn)},
@@ -363,24 +301,18 @@ func (w *World) SeedTenant(tn string) []Twin {
 	return out
 }
 
-// EpochInsert returns new-generation rows for KV and Append-Only tables after
-// schema evolution (omitting DEFAULT-added columns on half of rows so both
+// EpochInsert returns new-generation rows for KV tables after schema
+// evolution (omitting DEFAULT-added columns on half of rows so both
 // OriginDefault and explicit values coexist across generations).
 func (w *World) EpochInsert(tn string) []Twin {
 	if tn == "" {
-		return append(
-			w.insertItems(w.kvSharedItems, "", 3, int(w.kvSharedOrgs.nextID)),
-			w.insertAO(w.aoShared, "", 6)...,
-		)
+		return w.insertItems(w.kvSharedItems, "", 3, int(w.kvSharedOrgs.nextID))
 	}
 	orgMax := int(w.kvTenantOrgs.nextByTenant[tn])
 	if orgMax < 1 {
 		orgMax = 1
 	}
-	return append(
-		w.insertItems(w.kvTenantItems, tn, 3, orgMax),
-		w.insertAO(w.aoTenanted, tn, 6)...,
-	)
+	return w.insertItems(w.kvTenantItems, tn, 3, orgMax)
 }
 
 func (w *World) insertOrgs(tb *worldTable, tn string, count int) []Twin {
@@ -476,59 +408,8 @@ func (w *World) insertItems(tb *worldTable, tn string, count, orgMax int) []Twin
 	}}
 }
 
-func (w *World) insertAO(tb *worldTable, tn string, count int) []Twin {
-	cols := []string{}
-	if tb.tenanted {
-		cols = append(cols, "tn")
-	}
-	cols = append(cols, "at", "k", "b", "s", "d")
-	includeN := w.r.IntN(2) == 0
-	if includeN {
-		cols = append(cols, "n")
-	}
-	writeExtra := tb.hasExtraCol && !tb.extraDropped && w.r.IntN(2) == 0
-	if writeExtra {
-		cols = append(cols, "extra_gen")
-	}
-	var rows []string
-	for i := range count {
-		dayOff := time.Duration(i%AppendDays) * 24 * time.Hour
-		atOff := atOffsets[w.r.IntN(len(atOffsets))]
-		at := timeConst(w.baseTime.Add(dayOff + atOff))
-		k := strconv.Itoa(w.r.IntN(7) - 2)
-		b := "NULL"
-		if w.r.IntN(4) > 0 {
-			b = strconv.Itoa(w.r.IntN(10))
-		}
-		// Ensure ZoneMap 63/64/65/96-byte boundary strings appear frequently.
-		s := "NULL"
-		if w.r.IntN(5) > 0 {
-			s = appendStrings[(i+w.r.IntN(len(appendStrings)))%len(appendStrings)]
-		}
-		d := worldDecs[w.r.IntN(len(worldDecs))]
-		vals := []string{}
-		if tb.tenanted {
-			vals = append(vals, "'"+tn+"'")
-		}
-		vals = append(vals, at, k, b, s, d)
-		if includeN {
-			vals = append(vals, strconv.Itoa(1+w.r.IntN(9)))
-		}
-		if writeExtra {
-			vals = append(vals, strconv.Itoa(200+w.r.IntN(20)))
-		}
-		rows = append(rows, "("+strings.Join(vals, ", ")+")")
-	}
-	colList := strings.Join(cols, ", ")
-	valList := strings.Join(rows, ", ")
-	return []Twin{{
-		Indexed: fmt.Sprintf("INSERT INTO %s (%s) VALUES %s", tb.name(RepIndexed), colList, valList),
-		Plain:   fmt.Sprintf("INSERT INTO %s (%s) VALUES %s", tb.name(RepPlain), colList, valList),
-	}}
-}
-
 // NextEvolution returns the next online ALTER TABLE evolution step across KV
-// and Append-Only tables, updating w's tracked schema state. It returns
+// tables, updating w's tracked schema state. It returns
 // ok=false after all 8 evolution steps have been emitted.
 func (w *World) NextEvolution() (EvolveStep, bool) {
 	alterBoth := func(tb *worldTable, clause string) Twin {
@@ -545,32 +426,24 @@ func (w *World) NextEvolution() (EvolveStep, bool) {
 		// ADD COLUMN ... DEFAULT (tests OriginDefault on pre-existing rows).
 		w.kvSharedItems.hasExtraCol = true
 		w.kvTenantItems.hasExtraCol = true
-		w.aoShared.hasExtraCol = true
-		w.aoTenanted.hasExtraCol = true
 		return EvolveStep{
 			Name:  "ADD_COLUMN_DEFAULT_OriginDefault",
 			Store: StoreKV,
 			Statements: []Twin{
 				alterBoth(w.kvSharedItems, "ADD COLUMN extra_gen INT64 DEFAULT 42"),
 				alterBoth(w.kvTenantItems, "ADD COLUMN extra_gen INT64 DEFAULT 42"),
-				alterBoth(w.aoShared, "ADD COLUMN extra_gen INT64 DEFAULT 99"),
-				alterBoth(w.aoTenanted, "ADD COLUMN extra_gen INT64 DEFAULT 99"),
 			},
 		}, true
 	case 1:
 		// Type widening on DECIMAL(10, 2) -> Nullable(DECIMAL(18, 2)).
 		w.kvSharedItems.widenedDec = true
 		w.kvTenantItems.widenedDec = true
-		w.aoShared.widenedDec = true
-		w.aoTenanted.widenedDec = true
 		return EvolveStep{
 			Name:  "WIDEN_DECIMAL_TYPE",
 			Store: StoreKV,
 			Statements: []Twin{
 				alterBoth(w.kvSharedItems, "ALTER COLUMN amt SET DATA TYPE Nullable(DECIMAL(18, 2))"),
 				alterBoth(w.kvTenantItems, "ALTER COLUMN amt SET DATA TYPE Nullable(DECIMAL(18, 2))"),
-				alterBoth(w.aoShared, "ALTER COLUMN d SET DATA TYPE Nullable(DECIMAL(18, 2))"),
-				alterBoth(w.aoTenanted, "ALTER COLUMN d SET DATA TYPE Nullable(DECIMAL(18, 2))"),
 			},
 		}, true
 	case 2:
@@ -625,25 +498,20 @@ func (w *World) NextEvolution() (EvolveStep, bool) {
 		// DROP COLUMN on extra_gen.
 		w.kvSharedItems.extraDropped = true
 		w.kvTenantItems.extraDropped = true
-		w.aoShared.extraDropped = true
-		w.aoTenanted.extraDropped = true
 		return EvolveStep{
 			Name:  "DROP_COLUMN",
-			Store: StoreAppendOnly,
+			Store: StoreKV,
 			Statements: []Twin{
 				alterBoth(w.kvSharedItems, "DROP COLUMN extra_gen"),
 				alterBoth(w.kvTenantItems, "DROP COLUMN extra_gen"),
-				alterBoth(w.aoShared, "DROP COLUMN extra_gen"),
-				alterBoth(w.aoTenanted, "DROP COLUMN extra_gen"),
 			},
 		}, true
 	case 7:
 		// DROP INDEX on every remaining index of orgs (dropping the last INDEX
-		// clears RowIdMap) and one index on items/append-only.
+		// clears RowIdMap) and one index on items.
 		w.kvSharedOrgs.indexes = nil
 		w.kvTenantOrgs.indexes = nil
 		w.kvSharedItems.indexes = slices.DeleteFunc(w.kvSharedItems.indexes, func(s string) bool { return s == "g" })
-		w.aoShared.indexes = slices.DeleteFunc(w.aoShared.indexes, func(s string) bool { return s == "g" })
 		return EvolveStep{
 			Name:  "DROP_LAST_INDEX_CLEAR_ROWIDMAP",
 			Store: StoreKV,
@@ -651,7 +519,6 @@ func (w *World) NextEvolution() (EvolveStep, bool) {
 				{Indexed: fmt.Sprintf("ALTER TABLE %s DROP INDEX (tier)", w.kvSharedOrgs.name(RepIndexed))},
 				{Indexed: fmt.Sprintf("ALTER TABLE %s DROP INDEX (tier)", w.kvTenantOrgs.name(RepIndexed))},
 				{Indexed: fmt.Sprintf("ALTER TABLE %s DROP INDEX (g)", w.kvSharedItems.name(RepIndexed))},
-				{Indexed: fmt.Sprintf("ALTER TABLE %s DROP INDEX (g)", w.aoShared.name(RepIndexed))},
 			},
 		}, true
 	default:
@@ -660,24 +527,21 @@ func (w *World) NextEvolution() (EvolveStep, bool) {
 	}
 }
 
-// TxOverlayScripts returns the 6 targeted intra-Tx uncommitted overlay scripts
-// covering all 3 stores (for shared tables when tn == "", or tenant tables when
-// tn != "").
+// TxOverlayScripts returns the targeted intra-Tx uncommitted overlay scripts
+// covering the KV tables and the Stream (for shared tables when tn == "", or
+// tenant tables when tn != "").
 func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 	w.overlayCounter++
 	seq := w.overlayCounter
 	orgs := w.kvSharedOrgs
 	items := w.kvSharedItems
-	ao := w.aoShared
 	if tn != "" {
 		orgs = w.kvTenantOrgs
 		items = w.kvTenantItems
-		ao = w.aoTenanted
 	}
 
 	orgI, orgP := orgs.name(RepIndexed), orgs.name(RepPlain)
 	itemI, itemP := items.name(RepIndexed), items.name(RepPlain)
-	aoI, aoP := ao.name(RepIndexed), ao.name(RepPlain)
 
 	tnCol, tnVal := "", ""
 	if tn != "" {
@@ -692,9 +556,6 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 	pkBase := int64(50000 + seq*100)
 	pkMid := pkBase + 1
 	pkEnd := pkBase + 2
-
-	sameTS := timeConst(w.baseTime.Add(12 * time.Hour))
-	sameTS2 := timeConst(w.baseTime.Add(12*time.Hour + time.Minute))
 
 	var scripts []TxOverlayScript
 
@@ -849,69 +710,45 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 		},
 	})
 
-	// 4. Same-timestamp Columnar ownMerge forward & backward pagination overlay.
+	// 4. Forward & backward pagination overlay over uncommitted inserts.
+	pgBase := pkBase + 80
+	pgRows := func(table string) string {
+		return fmt.Sprintf("INSERT INTO %s (%sid, code, score, city, tags, meta, org) VALUES (%s%d, 'pg_%d_a', 7, 'Tokyo', ARRAY['pg'], %s, 1), (%s%d, 'pg_%d_b', 7, 'Osaka', ARRAY['pg'], %s, 1), (%s%d, 'pg_%d_c', 8, 'Kyoto', ARRAY['pg'], %s, 1)",
+			table, tnCol, tnVal, pgBase, seq, metaVal, tnVal, pgBase+1, seq, metaVal, tnVal, pgBase+2, seq, metaVal)
+	}
+	pgSelect := func(table, dir string) string {
+		return fmt.Sprintf("SELECT id, code, score FROM %s WHERE id >= %d AND id <= %d ORDER BY id %s", table, pgBase, pgBase+2, dir)
+	}
 	scripts = append(scripts, TxOverlayScript{
-		Name:   "columnar_same_ts_ownmerge_pagination",
+		Name:   "uncommitted_pagination_overlay",
 		Tenant: tn,
 		Steps: []OverlayStep{
 			{
-				Twin: Twin{
-					Indexed: fmt.Sprintf("INSERT INTO %s (%sat, k, b, s) VALUES (%s%s, 1, 10, 'own_1'), (%s%s, 2, 20, 'own_2'), (%s%s, 3, 30, 'own_3')", aoI, tnCol, tnVal, sameTS, tnVal, sameTS, tnVal, sameTS2),
-					Plain:   fmt.Sprintf("INSERT INTO %s (%sat, k, b, s) VALUES (%s%s, 1, 10, 'own_1'), (%s%s, 2, 20, 'own_2'), (%s%s, 3, 30, 'own_3')", aoP, tnCol, tnVal, sameTS, tnVal, sameTS, tnVal, sameTS2),
-				},
+				Twin:         Twin{Indexed: pgRows(itemI), Plain: pgRows(itemP)},
 				VerifyResult: true,
 			},
 			{
-				Twin: Twin{
-					Indexed: fmt.Sprintf("SELECT at, k, s FROM %s WHERE at >= %s AND at <= %s ORDER BY at ASC", aoI, sameTS, sameTS2),
-					Plain:   fmt.Sprintf("SELECT at, k, s FROM %s WHERE at >= %s AND at <= %s ORDER BY at ASC", aoP, sameTS, sameTS2),
-					Ordered: true,
-				},
+				Twin:         Twin{Indexed: pgSelect(itemI, "ASC"), Plain: pgSelect(itemP, "ASC"), Ordered: true},
 				VerifyResult: true,
 			},
 			{
-				Twin: Twin{
-					Indexed: fmt.Sprintf("SELECT at, k, s FROM %s WHERE at >= %s AND at <= %s ORDER BY at DESC", aoI, sameTS, sameTS2),
-					Plain:   fmt.Sprintf("SELECT at, k, s FROM %s WHERE at >= %s AND at <= %s ORDER BY at DESC", aoP, sameTS, sameTS2),
-					Ordered: true,
-				},
+				Twin:         Twin{Indexed: pgSelect(itemI, "DESC"), Plain: pgSelect(itemP, "DESC"), Ordered: true},
 				VerifyResult: true,
 			},
 		},
 		PaginatedCheck: &PaginatedOverlayCheck{
-			IndexedSQL: fmt.Sprintf("SELECT at, k, s FROM %s WHERE at >= %s AND at <= %s ORDER BY at ASC", aoI, sameTS, sameTS2),
-			PlainSQL:   fmt.Sprintf("SELECT at, k, s FROM %s WHERE at >= %s AND at <= %s ORDER BY at ASC", aoP, sameTS, sameTS2),
+			IndexedSQL: pgSelect(itemI, "ASC"),
+			PlainSQL:   pgSelect(itemP, "ASC"),
 			PageSize:   2,
 		},
 	})
 
-	// 5. TRUNCATE + re-insert within one transaction (Columnar + KV items).
+	// 5. TRUNCATE + re-insert within one transaction.
 	truncID := pkBase + 60
 	scripts = append(scripts, TxOverlayScript{
 		Name:   "truncate_and_reinsert_overlay",
 		Tenant: tn,
 		Steps: []OverlayStep{
-			{
-				Twin: Twin{
-					Indexed: fmt.Sprintf("TRUNCATE TABLE %s", aoI),
-					Plain:   fmt.Sprintf("TRUNCATE TABLE %s", aoP),
-				},
-			},
-			{
-				Twin: Twin{
-					Indexed: fmt.Sprintf("INSERT INTO %s (%sat, k, b, s) VALUES (%s%s, 4, 44, 'post_trunc')", aoI, tnCol, tnVal, sameTS),
-					Plain:   fmt.Sprintf("INSERT INTO %s (%sat, k, b, s) VALUES (%s%s, 4, 44, 'post_trunc')", aoP, tnCol, tnVal, sameTS),
-				},
-				VerifyResult: true,
-			},
-			{
-				Twin: Twin{
-					Indexed: fmt.Sprintf("SELECT count(*), min(s) FROM %s", aoI),
-					Plain:   fmt.Sprintf("SELECT count(*), min(s) FROM %s", aoP),
-					Ordered: true,
-				},
-				VerifyResult: true,
-			},
 			{
 				Twin: Twin{
 					Indexed: fmt.Sprintf("TRUNCATE TABLE %s", itemI),

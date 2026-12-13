@@ -443,19 +443,18 @@ func (s *StmtSpec) TablePath() string {
 	return s.Table
 }
 
-// ExplainRow mirrors all 8 columns of OsmiaDB's EXPLAIN output.
+// ExplainRow mirrors all 7 columns of OsmiaDB's EXPLAIN output.
 type ExplainRow struct {
-	ObjectType    string
-	SchemaName    string
-	ObjectName    string
-	KeyType       string
-	KeyName       string // empty represents SQL NULL
-	RangeColumns  []string
-	FilterIndexes []string
-	Path          string // empty represents SQL NULL
+	ObjectType   string
+	SchemaName   string
+	ObjectName   string
+	KeyType      string
+	KeyName      string // empty represents SQL NULL
+	RangeColumns []string
+	Path         string // empty represents SQL NULL
 }
 
-// Equal reports exact 8-column equality between a and b.
+// Equal reports exact 7-column equality between a and b.
 func (a ExplainRow) Equal(b ExplainRow) bool {
 	return a.ObjectType == b.ObjectType &&
 		a.SchemaName == b.SchemaName &&
@@ -463,7 +462,6 @@ func (a ExplainRow) Equal(b ExplainRow) bool {
 		a.KeyType == b.KeyType &&
 		a.KeyName == b.KeyName &&
 		slices.Equal(a.RangeColumns, b.RangeColumns) &&
-		slices.Equal(a.FilterIndexes, b.FilterIndexes) &&
 		a.Path == b.Path
 }
 
@@ -678,14 +676,13 @@ func buildShadowExplain(ps *PlannedStmt) []ExplainRow {
 				rcols[i] = sc.Table.Columns[col].Name
 			}
 			rows = append(rows, ExplainRow{
-				ObjectType:    "TABLE",
-				SchemaName:    "public",
-				ObjectName:    sc.Table.Name,
-				KeyType:       kt,
-				KeyName:       sc.KeyName,
-				RangeColumns:  rcols,
-				FilterIndexes: []string{},
-				Path:          sc.Path,
+				ObjectType:   "TABLE",
+				SchemaName:   "public",
+				ObjectName:   sc.Table.Name,
+				KeyType:      kt,
+				KeyName:      sc.KeyName,
+				RangeColumns: rcols,
+				Path:         sc.Path,
 			})
 			return
 		}
@@ -696,14 +693,13 @@ func buildShadowExplain(ps *PlannedStmt) []ExplainRow {
 				rcols[i] = sc.Table.Columns[col].Name
 			}
 			rows = append(rows, ExplainRow{
-				ObjectType:    "TABLE",
-				SchemaName:    "public",
-				ObjectName:    sc.Table.Name,
-				KeyType:       "PRIMARY_KEY",
-				KeyName:       "",
-				RangeColumns:  rcols,
-				FilterIndexes: []string{},
-				Path:          sc.Path,
+				ObjectType:   "TABLE",
+				SchemaName:   "public",
+				ObjectName:   sc.Table.Name,
+				KeyType:      "PRIMARY_KEY",
+				KeyName:      "",
+				RangeColumns: rcols,
+				Path:         sc.Path,
 			})
 		}
 		for _, r := range sc.BMReads {
@@ -712,14 +708,13 @@ func buildShadowExplain(ps *PlannedStmt) []ExplainRow {
 				rcols = []string{sc.Table.Columns[r.Index.Col].Name}
 			}
 			rows = append(rows, ExplainRow{
-				ObjectType:    "TABLE",
-				SchemaName:    "public",
-				ObjectName:    sc.Table.Name,
-				KeyType:       r.Index.KeyType,
-				KeyName:       r.Index.Name,
-				RangeColumns:  rcols,
-				FilterIndexes: []string{},
-				Path:          sc.Path,
+				ObjectType:   "TABLE",
+				SchemaName:   "public",
+				ObjectName:   sc.Table.Name,
+				KeyType:      r.Index.KeyType,
+				KeyName:      r.Index.Name,
+				RangeColumns: rcols,
+				Path:         sc.Path,
 			})
 		}
 	}
@@ -727,27 +722,25 @@ func buildShadowExplain(ps *PlannedStmt) []ExplainRow {
 	addScan(ps.MainScan)
 	for _, hop := range ps.PathHops {
 		rows = append(rows, ExplainRow{
-			ObjectType:    "TABLE",
-			SchemaName:    "public",
-			ObjectName:    hop.TargetTable,
-			KeyType:       "PRIMARY_KEY",
-			KeyName:       "",
-			RangeColumns:  []string{hop.TargetPKCol},
-			FilterIndexes: []string{},
-			Path:          hop.PathName,
+			ObjectType:   "TABLE",
+			SchemaName:   "public",
+			ObjectName:   hop.TargetTable,
+			KeyType:      "PRIMARY_KEY",
+			KeyName:      "",
+			RangeColumns: []string{hop.TargetPKCol},
+			Path:         hop.PathName,
 		})
 	}
 	addScan(ps.SubScan)
 	for _, ch := range ps.Checks {
 		rows = append(rows, ExplainRow{
-			ObjectType:    "TABLE",
-			SchemaName:    "public",
-			ObjectName:    ch.Table,
-			KeyType:       ch.KeyType,
-			KeyName:       ch.KeyName,
-			RangeColumns:  slices.Clone(ch.RangeColumns),
-			FilterIndexes: []string{},
-			Path:          "",
+			ObjectType:   "TABLE",
+			SchemaName:   "public",
+			ObjectName:   ch.Table,
+			KeyType:      ch.KeyType,
+			KeyName:      ch.KeyName,
+			RangeColumns: slices.Clone(ch.RangeColumns),
+			Path:         "",
 		})
 	}
 	return rows

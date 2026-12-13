@@ -4,8 +4,6 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // alterActions holds one statement of each action of ALTER TABLE on the
@@ -38,22 +36,14 @@ var alterActions = []string{
 }
 
 // Every action of ALTER TABLE binds through the definition that the
-// transaction reads, on a standard table and on an Append-Only table.
+// transaction reads.
 func TestEachActionOfAlterTableReadsTheDefinition(t *testing.T) {
-	appendOnly := &catalog.Table{ID: 7, KeyVersion: catalog.KeyVersion1, AppendOnly: true}
-	for _, c := range []catalog.Column{{Name: "at", Type: types.Of(types.Timestamp)}, {Name: "name", Type: types.Of(types.String)}} {
-		if _, err := appendOnly.AddColumn(c.Name, c.Type); err != nil {
-			t.Fatal(err)
-		}
-	}
-	appendOnly.TimeIndexColumn = 1
-	for _, tbl := range []*catalog.Table{items(t), appendOnly} {
-		for _, sql := range alterActions {
-			var uses, reads, snap int
-			_, _ = bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
-			if reads == 0 || uses != 0 {
-				t.Errorf("%s read the catalog of the reads %d times and the catalog of the uses %d times, want the reads alone", sql, reads, uses)
-			}
+	tbl := items(t)
+	for _, sql := range alterActions {
+		var uses, reads, snap int
+		_, _ = bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
+		if reads == 0 || uses != 0 {
+			t.Errorf("%s read the catalog of the reads %d times and the catalog of the uses %d times, want the reads alone", sql, reads, uses)
 		}
 	}
 }
@@ -66,6 +56,24 @@ func TestAlterTableOfATableThatDoesNotExistFails(t *testing.T) {
 	for _, sql := range []string{"ALTER TABLE nowhere ADD COLUMN n Nullable(INT64)", "ALTER TABLE other.t DROP COLUMN name"} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.ObjectNotFound {
 			t.Errorf("%s: %v, want OBJECT_NOT_FOUND", sql, err)
+		}
+	}
+}
+
+// ALTER TABLE of the TTL of a standard table and of its columns is not
+// built.
+func TestAlterTableOfTheTTLOfAStandardTableIsNotBuilt(t *testing.T) {
+	tbl := items(t)
+	var uses, reads, snap int
+	for _, sql := range []string{
+		"ALTER TABLE t SET TTL NOW()",
+		"ALTER TABLE t DROP TTL",
+		"ALTER TABLE t ALTER COLUMN name SET TTL NOW() SET ''",
+		"ALTER TABLE t ALTER COLUMN name DROP TTL",
+	} {
+		_, err := bindAlter(t, sql, oneTable{t: tbl, reads: &uses}, oneTable{t: tbl, reads: &reads}, oneTable{t: tbl, reads: &snap})
+		if reasonOf(err) != reasons.Unimplemented {
+			t.Errorf("%s: %v, want UNIMPLEMENTED", sql, err)
 		}
 	}
 }

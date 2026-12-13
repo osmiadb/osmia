@@ -32,14 +32,13 @@ func readOf(table string, cols ...string) *osmiav1.Row {
 }
 
 // readAs returns the row of readOf for a table that the statement names
-// with the alias path. A table that is not Append-Only uses no index to skip
-// row groups.
+// with the alias path.
 func readAs(path, table string, cols ...string) *osmiav1.Row {
 	names := make([]*osmiav1.Value, len(cols))
 	for i, c := range cols {
 		names[i] = stringValue(c)
 	}
-	return values(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(names...), arrayValue(), stringValue(path))
+	return values(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(names...), stringValue(path))
 }
 
 // EXPLAIN returns a row for each read of a table by its statement, in the
@@ -620,26 +619,21 @@ func explainRowsFor(t *testing.T, cl *client, ten, sql string, params []*osmiav1
 			kn = v[4].GetStringValue()
 		}
 		path := ""
-		if !isNull(v[7]) {
-			path = v[7].GetStringValue()
+		if !isNull(v[6]) {
+			path = v[6].GetStringValue()
 		}
 		rcols := make([]string, 0, len(v[5].GetArrayValue().GetValues()))
 		for _, c := range v[5].GetArrayValue().GetValues() {
 			rcols = append(rcols, c.GetStringValue())
 		}
-		fidxs := make([]string, 0, len(v[6].GetArrayValue().GetValues()))
-		for _, c := range v[6].GetArrayValue().GetValues() {
-			fidxs = append(fidxs, c.GetStringValue())
-		}
 		out[i] = rangegen.ExplainRow{
-			ObjectType:    v[0].GetStringValue(),
-			SchemaName:    v[1].GetStringValue(),
-			ObjectName:    v[2].GetStringValue(),
-			KeyType:       v[3].GetStringValue(),
-			KeyName:       kn,
-			RangeColumns:  rcols,
-			FilterIndexes: fidxs,
-			Path:          path,
+			ObjectType:   v[0].GetStringValue(),
+			SchemaName:   v[1].GetStringValue(),
+			ObjectName:   v[2].GetStringValue(),
+			KeyType:      v[3].GetStringValue(),
+			KeyName:      kn,
+			RangeColumns: rcols,
+			Path:         path,
 		}
 	}
 	return out

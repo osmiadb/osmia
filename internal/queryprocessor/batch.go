@@ -38,14 +38,6 @@ type Step struct {
 	PageToken string
 }
 
-// Append is one structured AppendBatch of a batch: the rows to append to an
-// Append-Only table, with the values of the columns Columns, in that order.
-type Append struct {
-	Table   string
-	Columns []string
-	Rows    [][]types.Value
-}
-
 // ExecuteTx runs steps as one batch transaction with the tenant ID tn, or
 // with none for the zero ID, and returns the result of each step, in the
 // order of steps. It returns after the State Machine
@@ -99,14 +91,13 @@ func (p *Processor) ExecuteTxMeta(ctx context.Context, tn tenant.ID, steps []Ste
 	return res.Steps, meta, err
 }
 
-// Batch is a batch transaction: its statements, its structured
-// AppendBatches, its structured Emits, and its structured Settlements, which
-// run in that order, each in the order of the batch.
+// Batch is a batch transaction: its statements, its structured Emits, and
+// its structured Settlements, which run in that order, each in the order of
+// the batch.
 type Batch struct {
 	// Tenant is the tenant ID of the batch, or the zero ID for none.
 	Tenant      tenant.ID
 	Steps       []Step
-	Appends     []Append
 	Emits       []Emit
 	Settlements []exec.Settlement
 	// Fit, when it is not nil, checks the results after the last Settlement
@@ -150,13 +141,11 @@ type EmitResult struct {
 	Receipt   string
 }
 
-// BatchResult is the result of a batch: the result of each statement, the
-// number of the rows of each structured AppendBatch, and the event of each
-// structured Emit, in their orders.
+// BatchResult is the result of a batch: the result of each statement and
+// the event of each structured Emit, in their orders.
 type BatchResult struct {
-	Steps   []exec.Result
-	Appends []uint64
-	Emits   []EmitResult
+	Steps []exec.Result
+	Emits []EmitResult
 }
 
 // AtEmit returns err, the error of the structured Emit at index i of its
@@ -184,12 +173,12 @@ func AtSettlement(i int, err error) error {
 }
 
 // ExecuteBatch runs the batch b as one transaction, as ExecuteTx runs its
-// statements, and returns its result. The structured AppendBatches, then the
-// structured Emits, and then the structured Settlements of b run after its
-// statements, each in their order, in the same transaction. A batch can have
-// any of them and no statement. A batch that sends DDL or a statement of
-// authentication cannot also have a structured AppendBatch, Emit, or
-// Settlement: the first of them fails with INVALID_REQUEST.
+// statements, and returns its result. The structured Emits, and then the
+// structured Settlements of b run after its statements, each in their order,
+// in the same transaction. A batch can have any of them and no statement. A
+// batch that sends DDL or a statement of authentication cannot also have a
+// structured Emit or Settlement: the first of them fails with
+// INVALID_REQUEST.
 func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) (BatchResult, TxMeta, error) {
 	tn, steps, fit, key := b.Tenant, b.Steps, b.Fit, b.Key
 	parsed := make([]*syntax.Parsed, len(steps))
@@ -207,9 +196,6 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) (BatchResult, TxM
 			return BatchResult{}, TxMeta{}, AtStep(i, err)
 		}
 		parsed[i] = ps
-	}
-	if hasDDL && len(b.Appends) > 0 {
-		return BatchResult{}, TxMeta{}, AtAppend(0, -1, dberr.New(reasons.InvalidRequest, "cannot mix a structured AppendBatch with DDL or authentication statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx"))
 	}
 	if hasDDL && len(b.Emits) > 0 {
 		return BatchResult{}, TxMeta{}, AtEmit(0, dberr.New(reasons.InvalidRequest, "cannot mix a structured emit with DDL or authentication statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx"))
@@ -234,7 +220,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) (BatchResult, TxM
 	} else if p.multiShard {
 		target = p.router.Global()
 	}
-	br := &batchRun{parsed: parsed, pages: pages, steps: steps, appends: b.Appends, emits: b.Emits, settlements: b.Settlements, fit: fit}
+	br := &batchRun{parsed: parsed, pages: pages, steps: steps, emits: b.Emits, settlements: b.Settlements, fit: fit}
 	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
 		return sp.Processor().executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 	}
@@ -280,7 +266,7 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, b *batchRu
 			p.records.change(-1, -b.key.replaced)
 		}
 	}
-	return BatchResult{Steps: results, Appends: b.appended, Emits: b.emitted}, meta, nil
+	return BatchResult{Steps: results, Emits: b.emitted}, meta, nil
 }
 
 // batchRun is a batch that ExecuteTx runs: the account of its request, its
@@ -288,9 +274,8 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, b *batchRu
 // or nil.
 //
 // The transaction of a run knows each part of the batch by its position in
-// the order of the run: the statements from 0, then the structured
-// AppendBatches, then the structured Emits, then the structured
-// Settlements. So the reads of the parts are in that order, and the first
+// the order of the run: the statements from 0, then the structured Emits,
+// then the structured Settlements. So the reads of the parts are in that order, and the first
 // read that conflicted belongs to the first part that met a conflict. part
 // turns a position back into the index of the part in its own field of the
 // request.
@@ -299,15 +284,11 @@ type batchRun struct {
 	parsed      []*syntax.Parsed
 	pages       []exec.PageRequest
 	steps       []Step
-	appends     []Append
 	emits       []Emit
 	settlements []exec.Settlement
 	fit         func(BatchResult) error
-	// appended holds the numbers of the rows of the structured
-	// AppendBatches of the last run, and emitted the events of its
-	// structured Emits.
-	appended []uint64
-	emitted  []EmitResult
+	// emitted holds the events of the structured Emits of the last run.
+	emitted []EmitResult
 	// conflicted holds the preconditions of the run that conflicted, which
 	// the next run checks before it runs the batch again.
 	conflicted []txn.Required
@@ -336,13 +317,9 @@ type batchRun struct {
 	usesShared bool
 }
 
-// appendStep returns the position of the structured AppendBatch i of b in
-// the order of the run.
-func (b *batchRun) appendStep(i int) int { return len(b.steps) + i }
-
 // emitStep returns the position of the structured Emit i of b in the order
 // of the run.
-func (b *batchRun) emitStep(i int) int { return len(b.steps) + len(b.appends) + i }
+func (b *batchRun) emitStep(i int) int { return len(b.steps) + i }
 
 // settleStep returns the position of the structured Settlement i of b in
 // the order of the run.
@@ -356,8 +333,6 @@ func (b *batchRun) part(step int) (field reasons.MetadataField, index int, kind 
 	switch {
 	case step < len(b.steps):
 		return reasons.MetadataStepIndex, step, "the statement"
-	case step < b.emitStep(0):
-		return reasons.MetadataAppendIndex, step - len(b.steps), "the structured AppendBatch"
 	case step < b.settleStep(0):
 		return reasons.MetadataEmitIndex, step - b.emitStep(0), "the structured Emit"
 	}
@@ -541,12 +516,11 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 }
 
 // run runs the steps of the batch b in tx, with the leader lead, and
-// returns the result of each step. Then it runs the structured
-// AppendBatches of b, its structured Emits, and its structured Settlements,
-// and checks the results with the fit of b. When a step fails, run returns
-// its error with the index of the step, when an AppendBatch fails, with the
-// index of the AppendBatch, when an Emit fails, with the index of the Emit,
-// and when a Settlement fails, with the index of the Settlement. When the
+// returns the result of each step. Then it runs the structured Emits of b
+// and its structured Settlements, and checks the results with the fit of b.
+// When a step fails, run returns its error with the index of the step, when
+// an Emit fails, with the index of the Emit, and when a Settlement fails,
+// with the index of the Settlement. When the
 // batch emits events, the commit of tx completes the results, as complete
 // does.
 func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
@@ -564,14 +538,6 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 	}
 	if step, err := tx.RunDDLChecks(); err != nil {
 		return nil, AtStep(step, err)
-	}
-	b.appended = make([]uint64, len(b.appends))
-	for i, a := range b.appends {
-		n, err := appendRows(tx, b.appendStep(i), a, lead)
-		if err != nil {
-			return nil, AtAppend(i, -1, err)
-		}
-		b.appended[i] = n
 	}
 	first := tx.Emits()
 	b.emitted = make([]EmitResult, len(b.emits))
@@ -592,7 +558,7 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 	if err := tx.Failed(); err != nil {
 		return nil, err
 	}
-	out := BatchResult{Steps: results, Appends: b.appended, Emits: b.emitted}
+	out := BatchResult{Steps: results, Emits: b.emitted}
 	if b.fit != nil {
 		if err := b.fit(out); err != nil {
 			return nil, err
@@ -717,29 +683,6 @@ func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageReq
 		return exec.Result{}, err
 	}
 	return res, nil
-}
-
-// appendRows appends the rows of the structured AppendBatch a in tx, as the
-// part at the position step of its batch, with the leader lead, and returns
-// their number. When it fails, tx can hold a part of the rows, and must not
-// commit.
-func appendRows(tx *txn.Tx, step int, a Append, lead exec.Leader) (uint64, error) {
-	acct := tx.Statement(step)
-	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
-	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-	ins, err := bind.BindAppend(c, tx.Tenant(), a.Table, a.Columns)
-	if err != nil {
-		return 0, err
-	}
-	p, ok := plan.Build(ins).(*plan.Insert)
-	if !ok {
-		return 0, fmt.Errorf("the plan of a structured AppendBatch is not the plan of an INSERT")
-	}
-	n, err := exec.AppendRows(tx, acct, p, a.Rows, lead)
-	if err == nil {
-		err = tx.Failed()
-	}
-	return n, err
 }
 
 // parse parses the statement sql, and checks that the RPC rpc can send it

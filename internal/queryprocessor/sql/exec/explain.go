@@ -41,19 +41,14 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 		for i, c := range r.RangeColumns {
 			cols[i] = types.StringValue(c)
 		}
-		filters := make([]types.Value, len(r.FilterIndexes))
-		for i, c := range r.FilterIndexes {
-			filters[i] = types.StringValue(c)
-		}
 		err := res.Row(systemviews.ExplainRow[types.Value]{
-			ObjectType:    types.StringValue(r.ObjectType),
-			SchemaName:    types.StringValue(r.Schema),
-			ObjectName:    types.StringValue(r.Object),
-			KeyType:       orNull(r.KeyType),
-			KeyName:       orNull(r.KeyName),
-			RangeColumns:  types.ArrayValue(cols),
-			FilterIndexes: types.ArrayValue(filters),
-			Path:          orNull(r.Path),
+			ObjectType:   types.StringValue(r.ObjectType),
+			SchemaName:   types.StringValue(r.Schema),
+			ObjectName:   types.StringValue(r.Object),
+			KeyType:      orNull(r.KeyType),
+			KeyName:      orNull(r.KeyName),
+			RangeColumns: types.ArrayValue(cols),
+			Path:         orNull(r.Path),
 		}.Values())
 		if err != nil {
 			return Result{}, err

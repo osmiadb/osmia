@@ -23,9 +23,6 @@ func TestTheSmallThresholdsShrinkTheBoundedCachesOfTheAdjudicator(t *testing.T) 
 	if a.bitmaps.maxBytes != smallBitmapCacheBytes {
 		t.Fatalf("bitmaps.maxBytes = %d, want %d", a.bitmaps.maxBytes, smallBitmapCacheBytes)
 	}
-	if a.seqs.max != smallSeqCounters {
-		t.Fatalf("seqs.max = %d, want %d", a.seqs.max, smallSeqCounters)
-	}
 	if a.counters.max != smallHeldCounters {
 		t.Fatalf("counters.max = %d, want %d", a.counters.max, smallHeldCounters)
 	}
@@ -44,9 +41,6 @@ func TestTheSmallThresholdsShrinkTheBoundedCachesOfTheAdjudicator(t *testing.T) 
 	if b.bitmaps.maxBytes != maxBitmapCacheBytes {
 		t.Fatalf("bitmaps.maxBytes = %d, want %d", b.bitmaps.maxBytes, maxBitmapCacheBytes)
 	}
-	if b.seqs.max != maxSeqCounters {
-		t.Fatalf("seqs.max = %d, want %d", b.seqs.max, maxSeqCounters)
-	}
 	if b.counters.max != maxHeldCounters {
 		t.Fatalf("counters.max = %d, want %d", b.counters.max, maxHeldCounters)
 	}
@@ -55,7 +49,7 @@ func TestTheSmallThresholdsShrinkTheBoundedCachesOfTheAdjudicator(t *testing.T) 
 	}
 }
 
-func TestSmallThresholdsEvictAndReloadBitmapsSeqsAndCounters(t *testing.T) {
+func TestSmallThresholdsEvictAndReloadBitmapsAndCounters(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 
@@ -138,55 +132,7 @@ func TestSmallThresholdsEvictAndReloadBitmapsSeqsAndCounters(t *testing.T) {
 		t.Fatal("bitmap cache did not evict and reload evicted keys via ReadChunk")
 	}
 
-	// 2. Columnar seq cache eviction & reload across 2 Append-Only tables.
-	seqKey1, err := keyspace.ColumnarSeqKey(101, keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
-	seqKey2, err := keyspace.ColumnarSeqKey(102, keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
-	appendSeq := func(tableID uint64, sk []byte) uint64 {
-		ans := commit(t, a, commitrequest.Request{
-			Snapshot: applied,
-			ColumnarAppends: []commitrequest.ColumnarAppend{{
-				ColumnarAppend: logentry.ColumnarAppend{
-					TableID:           tableID,
-					PartitionDay:      0,
-					TimeIndexColumnID: 1,
-					Columns:           []logentry.ColumnarColumnSpec{{ColumnID: 1, Kind: 1}},
-					Timestamps:        []int64{1},
-					Rows:              [][]byte{{1}},
-				},
-				SeqKey: sk,
-			}},
-		})
-		if ans.Kind != commitrequest.Committed {
-			t.Fatalf("columnar append commit = %+v", ans)
-		}
-		applyJournal()
-		v, derr := decodeSeqCounter(store[string(sk)])
-		if derr != nil {
-			t.Fatalf("decodeSeqCounter: %v", derr)
-		}
-		return v
-	}
-	if v := appendSeq(101, seqKey1); v != 1 {
-		t.Fatalf("table 101 seq 1 = %d, want 1", v)
-	}
-	if v := appendSeq(102, seqKey2); v != 1 {
-		t.Fatalf("table 102 seq 1 = %d, want 1", v)
-	}
-	seqReadsBefore := chunkReads
-	if v := appendSeq(101, seqKey1); v != 2 {
-		t.Fatalf("table 101 seq 2 after eviction = %d, want 2", v)
-	}
-	if chunkReads == seqReadsBefore {
-		t.Fatal("columnar seq cache did not evict and reload table 101 via ReadChunk")
-	}
-
-	// 3. Counter cache flush, eviction, and ReadCounter reload across > smallHeldCounters counters.
+	// 2. Counter cache flush, eviction, and ReadCounter reload across > smallHeldCounters counters.
 	var counterReads int
 	readCounter := func(k []byte) commitrequest.ReadCounter {
 		return func(from logentry.LSN) (uint64, logentry.LSN, error) {

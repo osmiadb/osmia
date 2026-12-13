@@ -95,10 +95,6 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 			targetDef = t
 		}
 	}
-	if targetDef.AppendOnly {
-		//msgcheck:allow the message holds the names of a link and tables, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the link %s of the table %s points to the Append-Only table %s; a LINK points only to a standard table", name, full, targetFull))
-	}
 	if !self && targetDef.HasTenant() != t.HasTenant() {
 		has, hasNot := full, targetFull
 		if targetDef.HasTenant() {

@@ -104,12 +104,12 @@ func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
 // tenant ID on a server with a defect of the statements: the tables of a
 // statement of a transaction with a tenant ID do not get the tenant ID. A
 // batch of another tenant of the Data Shard of the first tenant of the load
-// (appendLoad.tenants) first inserts a row into a table with a tenant
+// (tenantOnShardOf) first inserts a row into a table with a tenant
 // column. The Query of the first tenant then reads that row too, and the
 // history check reports TN-1.
 func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 	checkDefect(t, "statement_ignores_tenant", ofInvariant("TN-1"), serverScript(func(l txLoad, p *planner) []txOp {
-		name, other := l.tenantTables[0], newAppendLoad(l.tenants).tenants[0]
+		name, other := l.tenantTables[0], tenantOnShardOf(l.tenants[0], "other-tenant")
 		insert := Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES (?, ?, NULL, ?)", Params: []Value{Int64Value(uniqueKeys), p.writer(), Int64Value(startAmount)}}
 		return []txOp{
 			{method: MethodExecuteTx, tenant: other, steps: p.markedIn(other, []Step{insert})},

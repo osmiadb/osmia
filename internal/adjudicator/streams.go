@@ -2366,7 +2366,6 @@ func (r *streamRun) mutations() []logentry.Mutation {
 // when no event changes, and then it makes no entry.
 func transitionOnly(req commitrequest.Request) bool {
 	if len(req.StreamOps) == 0 || len(req.Mutations) > 0 || len(req.Marks) > 0 || len(req.BitmapEdits) > 0 ||
-		len(req.ColumnarDeletes) > 0 || len(req.ExpireColumnarParts) > 0 || len(req.ColumnarAppends) > 0 ||
 		req.Finalize != nil || req.ChangesCatalog {
 		return false
 	}

@@ -82,7 +82,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 
 	// Seed schema: standard tenanted table with UNIQUE, CHECK, bitmap INDEX,
 	// generated column, JSON, Array/Struct/Map, and REF; target table for REF;
-	// Append-Only table with TIME INDEX; shared table; and a stream for EMIT.
+	// shared table; and a stream for EMIT.
 	ddl := []Step{
 		step("CREATE TABLE orgs (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
 		step("CREATE TABLE items (" +
@@ -115,14 +115,6 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 			"INDEX (amt), " +
 			"INDEX (ratio), " +
 			"LINK org (org_id) TO orgs)"),
-		step("CREATE APPEND ONLY TABLE events_log (" +
-			"tn STRING, " +
-			"at TIMESTAMP, " +
-			"level STRING, " +
-			"amount INT64, " +
-			"TENANT KEY (tn), " +
-			"TIME INDEX (at), " +
-			"INDEX (level))"),
 		step("CREATE TABLE shared_kv (k STRING, v Nullable(INT64), PRIMARY KEY (k))"),
 		step("CREATE STREAM alerts"),
 		step("CREATE CONSUMER alerts_worker ON alerts"),
@@ -153,10 +145,6 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 			"('t1', 1, -12.50, -0.0e0, INTERVAL '-1 hour', 1), " +
 			"('t1', 2, 0.00, 0.0e0, INTERVAL '0 seconds', NULL), " +
 			"('t1', 3, 12.50, 1.5e0, INTERVAL '30 minutes', 1)"),
-		step("INSERT INTO events_log (tn, at, level, amount) VALUES " +
-			"('t1', TIMESTAMP '2026-12-01T09:00:00Z', 'info', 5), " +
-			"('t1', TIMESTAMP '2026-12-01T09:01:00Z', 'warn', 15), " +
-			"('t1', TIMESTAMP '2026-12-01T09:01:00Z', 'error', 25)"),
 		step("EMIT INTO alerts TYPE 'a1' PAYLOAD X'01'"),
 		step("EMIT INTO alerts TYPE 'a2' PAYLOAD X'02'"),
 		step("EMIT INTO alerts TYPE 'sched1' PAYLOAD X'03' VISIBLE AFTER INTERVAL '1 hour'"),
@@ -172,8 +160,6 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 			"('t2', 10, 'c10', 30, '{\"a\":3}', ARRAY['z'], STRUCT('Kyoto', 3), MAP['role' => 'admin'], 2)"),
 		step("INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES " +
 			"('t2', 10, 42.00, 2.5e0, INTERVAL '10 minutes', 2)"),
-		step("INSERT INTO events_log (tn, at, level, amount) VALUES " +
-			"('t2', TIMESTAMP '2026-12-01T09:02:00Z', 'error', 25)"),
 		step("EMIT INTO alerts TYPE 'b1' PAYLOAD X'10'"),
 	}, nil, nil); err != nil {
 		h.close(tb)
@@ -779,7 +765,6 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"SELECT tn, id, city FROM items ORDER BY id", "", nil, 2, ""},
 		{"SELECT id, amt, ratio, span, org.name AS org_name FROM ledger ORDER BY ratio, id", "t1", nil, 1, ""},
 		{"SELECT id, amt FROM ledger WHERE ratio = -0.0e0 ORDER BY amt DESC", "t1", nil, 1, ""},
-		{"SELECT at, level, amount FROM events_log WHERE at >= TIMESTAMP '2026-12-01T00:00:00Z' ORDER BY at DESC", "t1", nil, 1, ""},
 		{"SELECT seq, type FROM alerts ORDER BY seq", "t1", nil, 1, ""},
 		{"SELECT seq, type FROM alerts ORDER BY seq DESC", "t1", nil, 1, ""},
 		{"SELECT seq, type, visible_at FROM scheduled_events(alerts) ORDER BY visible_at", "t1", nil, 1, ""},
@@ -801,7 +786,6 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"INSERT INTO ledger (tn, id, amt, ratio, span, org_id) VALUES ('t1', 1, 99.95, -0.0e0, INTERVAL '5 minutes', 1) ON CONFLICT (id) DO UPDATE SET amt = excluded.amt, ratio = excluded.ratio RETURNING id, amt, org.name", "t1", nil, 0, ""},
 		{"UPDATE items SET score = score + 1, meta = STRUCT('Kobe', 5) WHERE id = 1 RETURNING id, city", "t1", nil, 0, ""},
 		{"DELETE FROM items WHERE id = 2 RETURNING id", "t1", nil, 0, ""},
-		{"INSERT INTO events_log (tn, at, level, amount) VALUES ('t1', TIMESTAMP '2026-12-01T10:00:00Z', 'info', 99)", "t1", nil, 0, ""},
 		{"ALTER TABLE shared_kv ADD COLUMN extra Nullable(STRING)", "", nil, 0, ""},
 		{"TRUNCATE TABLE shared_kv", "", nil, 0, ""},
 		{"PURGE TENANT 't1'", "t1", nil, 0, ""},
@@ -817,8 +801,6 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"SELECT * FROM no_such_table", "t1", nil, 0, ""},
 		{"SELECT ? + ?", "t1", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1, 6, 1, 'x'}, 0, ""},
 		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES ('t1', 4, 'c4', -1, '{}', ARRAY[], STRUCT('Tokyo', NULL), MAP[], NULL)", "t1", nil, 0, ""},
-		{"UPDATE events_log SET amount = 1", "t1", nil, 0, ""},
-		{"DELETE FROM events_log", "t1", nil, 0, ""},
 		{"SELECT id FROM items WHERE id = ?", "bad tenant!", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1}, 0, ""},
 	}
 	for _, s := range seeds {
@@ -1067,7 +1049,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 	proc, err := Start(ctx, Config{
 		Storage:     state,
 		Journal:     log,
-		Adjudicator: &columnarAlterAdjudicator{Adjudicator: &testAdjudicator{Adjudicator: adj}, views: views},
+		Adjudicator: &testAdjudicator{Adjudicator: adj},
 		Clock:       clk,
 		Catalogs:    catalogs,
 	})
@@ -1174,8 +1156,6 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		step("CREATE TABLE f_items (id INT64, code Nullable(STRING), score Nullable(INT64), amt Nullable(DECIMAL(10, 2)), city Nullable(STRING), tags Array(STRING), g Nullable(INT64) AS (CASE WHEN score IS NULL THEN NULL ELSE score * 2 END) STORED, org_id Nullable(INT64), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), INDEX (tags), LINK org (org_id) TO f_orgs)"),
 		step("CREATE TABLE f_t_orgs (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
 		step("CREATE TABLE f_t_items (tn STRING, id INT64, code Nullable(STRING), score Nullable(INT64), city Nullable(STRING), org_id Nullable(INT64), TENANT KEY (tn), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), LINK org (org_id) TO f_t_orgs)"),
-		step("CREATE APPEND ONLY TABLE f_ao (at TIMESTAMP, k INT64, s Nullable(STRING), TIME INDEX (at), INDEX (k), INDEX (s))"),
-		step("CREATE APPEND ONLY TABLE f_t_ao (tn STRING, at TIMESTAMP, k INT64, s Nullable(STRING), TENANT KEY (tn), TIME INDEX (at), INDEX (k), INDEX (s))"),
 		step("CREATE STREAM f_stream"),
 		step("CREATE CONSUMER f_worker ON f_stream"),
 	); err != nil {
@@ -1184,7 +1164,6 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	if err := cluster.execShared(tb,
 		step("INSERT INTO f_orgs (id, name, tier) VALUES (1, 'alpha', 1), (2, 'beta', 2)"),
 		step("INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (1, 'c1', 10, 1.50, 'Tokyo', ARRAY['x','y'], 1), (2, 'c2', 20, -0.50, 'Osaka', ARRAY['y'], 2), (3, NULL, NULL, NULL, NULL, ARRAY[], NULL)"),
-		step("INSERT INTO f_ao (at, k, s) VALUES (TIMESTAMP '2026-03-01T00:00:00Z', 1, 'a'), (TIMESTAMP '2026-03-01T00:00:00Z', 2, 'b'), (TIMESTAMP '2026-03-02T00:00:00Z', 3, NULL)"),
 		step("EMIT INTO f_stream TYPE 's_now' PAYLOAD X'01'"),
 		step("EMIT INTO f_stream TYPE 's_sched' PAYLOAD X'02' VISIBLE AFTER INTERVAL '1 hour' NAMED 'f_sh_1'"),
 	); err != nil {
@@ -1194,7 +1173,6 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		if err := cluster.execTenant(tb, tn,
 			step(fmt.Sprintf("INSERT INTO f_t_orgs (tn, id, name) VALUES ('%s', 1, 'o_%d')", tn, i+1)),
 			step(fmt.Sprintf("INSERT INTO f_t_items (tn, id, code, score, city, org_id) VALUES ('%s', 1, 'tc1', %d, 'Tokyo', 1), ('%s', 2, 'tc2', %d, 'Osaka', NULL)", tn, (i+1)*10, tn, (i+1)*10+5)),
-			step(fmt.Sprintf("INSERT INTO f_t_ao (tn, at, k, s) VALUES ('%s', TIMESTAMP '2026-03-01T00:00:00Z', %d, 'v%d')", tn, i+1, i+1)),
 			step(fmt.Sprintf("EMIT INTO f_stream TYPE 'tn_ev_%d' PAYLOAD X'03'", i+1)),
 		); err != nil {
 			tb.Fatalf("seed cow multi tenant %s: %v", tn, err)
@@ -1319,14 +1297,10 @@ func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 	for _, n := range c.nodes[1:] {
 		s := n.inst
 		<-s.machine.Views().Wait(s.log.CommittedLSN())
-		alters, err := testColumnarAlters(s.machine.Views(), ent.Mutations)
-		if err != nil {
-			tb.Fatalf("cow shard %s columnar alters for DDL %d: %v", s.id, metaLSN, err)
-		}
 		ans, err := s.adj.Commit(context.Background(), commitrequest.Request{
 			Snapshot:       s.log.CommittedLSN(),
 			Writes:         writes,
-			Mutations:      slices.Concat(ent.Mutations, alters),
+			Mutations:      ent.Mutations,
 			Catalog:        s.machine.CatalogVersion(),
 			ChangesCatalog: true,
 			CatalogVersion: metaLSN,
@@ -1513,12 +1487,11 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 		}
 		var (
 			addedSharedCols []string
-			addedAOCols     []string
 			stepCount       int
 		)
 		const maxSteps = 8
 		for pos := 0; pos < len(tape) && stepCount < maxSteps; stepCount++ {
-			op := tape[pos] % 16
+			op := tape[pos] % 12
 			pos++
 			arg := byte(0)
 			if pos < len(tape) {
@@ -1533,16 +1506,10 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 			cityVal := cities[int(arg/4)%len(cities)]
 
 			switch op {
-			case 0: // Online DDL: ADD COLUMN ... DEFAULT on shared KV or AO.
+			case 0: // Online DDL: ADD COLUMN ... DEFAULT on shared KV.
 				col := fmt.Sprintf("fc_%d", stepCount)
-				if arg&1 == 0 {
-					if err := cluster.ddl(t, step(fmt.Sprintf("ALTER TABLE f_items ADD COLUMN %s INT64 DEFAULT %d", col, int(arg%50)))); err == nil {
-						addedSharedCols = append(addedSharedCols, col)
-					}
-				} else {
-					if err := cluster.ddl(t, step(fmt.Sprintf("ALTER TABLE f_ao ADD COLUMN %s INT64 DEFAULT %d", col, int(arg%50)))); err == nil {
-						addedAOCols = append(addedAOCols, col)
-					}
+				if err := cluster.ddl(t, step(fmt.Sprintf("ALTER TABLE f_items ADD COLUMN %s INT64 DEFAULT %d", col, int(arg%50)))); err == nil {
+					addedSharedCols = append(addedSharedCols, col)
 				}
 			case 1: // Online DDL: DROP previously added column or widen DECIMAL / DROP EXPRESSION.
 				switch {
@@ -1550,10 +1517,6 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 					col := addedSharedCols[len(addedSharedCols)-1]
 					addedSharedCols = addedSharedCols[:len(addedSharedCols)-1]
 					_ = cluster.ddl(t, step("ALTER TABLE f_items DROP COLUMN "+col))
-				case len(addedAOCols) > 0:
-					col := addedAOCols[len(addedAOCols)-1]
-					addedAOCols = addedAOCols[:len(addedAOCols)-1]
-					_ = cluster.ddl(t, step("ALTER TABLE f_ao DROP COLUMN "+col))
 				case arg&2 == 0:
 					_ = cluster.ddl(t, step("ALTER TABLE f_items ALTER COLUMN amt SET DATA TYPE Nullable(DECIMAL(18, 2))"))
 				default:
@@ -1585,18 +1548,7 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 				} else {
 					_ = cluster.execTenant(t, tn, step("DELETE FROM f_t_orgs WHERE id = 1"))
 				}
-			case 5: // Shared Append-Only INSERT (same-timestamp cluster + ZoneMap 64B boundary).
-				sLit := fmt.Sprintf("'%s%c'", strings.Repeat("p", 64), 'a'+byte(arg%4))
-				_ = cluster.execShared(t, step(fmt.Sprintf(
-					"INSERT INTO f_ao (at, k, s) VALUES (TIMESTAMP '2026-03-01T00:00:00Z', %d, %s), (TIMESTAMP '2026-03-01T00:00:00Z', %d, 'short')",
-					scoreVal, sLit, scoreVal+1,
-				)))
-			case 6: // Tenant Append-Only INSERT.
-				_ = cluster.execTenant(t, tn, step(fmt.Sprintf(
-					"INSERT INTO f_t_ao (tn, at, k, s) VALUES ('%s', TIMESTAMP '2026-03-01T06:00:00Z', %d, %s)",
-					tn, scoreVal, cityVal,
-				)))
-			case 7: // Stream EMIT + NAMED + ON CONFLICT IGNORE + CANCEL overlay.
+			case 5: // Stream EMIT + NAMED + ON CONFLICT IGNORE + CANCEL overlay.
 				nm := fmt.Sprintf("fn_%d", arg%4)
 				if arg&1 == 0 {
 					_ = cluster.execShared(t,
@@ -1608,28 +1560,17 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 						step(fmt.Sprintf("EMIT INTO f_stream TYPE 'te_%d' PAYLOAD X'bb' VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
 					)
 				}
-			case 8: // TRUNCATE + re-insert on shared AO or KV.
-				if arg&1 == 0 {
-					_ = cluster.execShared(t,
-						step("TRUNCATE TABLE f_ao"),
-						step("INSERT INTO f_ao (at, k, s) VALUES (TIMESTAMP '2026-03-03T00:00:00Z', 9, 'post_tr')"),
-					)
-				} else {
-					_ = cluster.execTenant(t, tn, step(fmt.Sprintf("PURGE TENANT '%s'", tn)))
-				}
-			case 9: // Cross-tenant KV + REF path differential query.
+			case 6: // PURGE TENANT.
+				_ = cluster.execTenant(t, tn, step(fmt.Sprintf("PURGE TENANT '%s'", tn)))
+			case 7: // Cross-tenant KV + REF path differential query.
 				cluster.checkQuery(t, "", "SELECT tn, id, score, city, org.name FROM f_t_items WHERE score IS NOT NULL OR city = 'Tokyo' ORDER BY tn, id", 0)
-			case 10: // Cross-store WITH + UNION ALL + GROUP BY differential query.
-				cluster.checkQuery(t, "", "WITH u AS (SELECT 'kv' AS s, count(*) AS c FROM f_t_items UNION ALL SELECT 'ao' AS s, count(*) AS c FROM f_t_ao UNION ALL SELECT 'st' AS s, count(*) AS c FROM f_stream) SELECT s, sum(c) FROM u GROUP BY s ORDER BY s", 0)
-			case 11: // Shared Append-Only vectorized GROUP BY + TLP check.
-				cluster.checkQuery(t, "", "SELECT k, count(*), min(s) FROM f_ao WHERE k >= -1 GROUP BY k ORDER BY k", 0)
-			case 12: // Paginated single-tenant KV forward & backward walk.
+			case 8: // Cross-store WITH + UNION ALL + GROUP BY differential query.
+				cluster.checkQuery(t, "", "WITH u AS (SELECT 'kv' AS s, count(*) AS c FROM f_t_items UNION ALL SELECT 'st' AS s, count(*) AS c FROM f_stream) SELECT s, sum(c) FROM u GROUP BY s ORDER BY s", 0)
+			case 9: // Paginated single-tenant KV forward & backward walk.
 				cluster.checkQuery(t, tn, "SELECT id, score, city FROM f_t_items ORDER BY score DESC NULLS LAST, id ASC", uint32(1+(arg%3)))
-			case 13: // Paginated shared KV with path forward & backward walk.
+			case 10: // Paginated shared KV with path forward & backward walk.
 				cluster.checkQuery(t, "", "SELECT id, city, org.name FROM f_items ORDER BY city NULLS FIRST, id ASC", uint32(1+(arg%3)))
-			case 14: // Paginated single-tenant Append-Only DESC forward & backward walk.
-				cluster.checkQuery(t, tn, "SELECT at, k, s FROM f_t_ao ORDER BY at DESC", uint32(1+(arg%2)))
-			case 15: // Paginated scheduled_events NoTenant DESC forward & backward walk.
+			case 11: // Paginated scheduled_events NoTenant DESC forward & backward walk.
 				cluster.checkQuery(t, "", "SELECT type, visible_at FROM scheduled_events(f_stream) WHERE tenant IS NULL ORDER BY visible_at DESC", 1)
 			}
 		}

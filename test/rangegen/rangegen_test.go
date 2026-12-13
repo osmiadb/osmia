@@ -462,26 +462,21 @@ func (e *testNodeEnv) explain(t *testing.T, ten, sql string, params []rangegen.V
 			kn = row[4].AsString()
 		}
 		path := ""
-		if !row[7].IsNull() {
-			path = row[7].AsString()
+		if !row[6].IsNull() {
+			path = row[6].AsString()
 		}
 		rcols := make([]string, len(row[5].Elems()))
 		for j, el := range row[5].Elems() {
 			rcols[j] = el.AsString()
 		}
-		fidxs := make([]string, len(row[6].Elems()))
-		for j, el := range row[6].Elems() {
-			fidxs[j] = el.AsString()
-		}
 		out[i] = rangegen.ExplainRow{
-			ObjectType:    row[0].AsString(),
-			SchemaName:    row[1].AsString(),
-			ObjectName:    row[2].AsString(),
-			KeyType:       row[3].AsString(),
-			KeyName:       kn,
-			RangeColumns:  rcols,
-			FilterIndexes: fidxs,
-			Path:          path,
+			ObjectType:   row[0].AsString(),
+			SchemaName:   row[1].AsString(),
+			ObjectName:   row[2].AsString(),
+			KeyType:      row[3].AsString(),
+			KeyName:      kn,
+			RangeColumns: rcols,
+			Path:         path,
 		}
 	}
 	return out

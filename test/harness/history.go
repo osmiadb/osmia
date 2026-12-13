@@ -91,10 +91,6 @@ type Event struct {
 	Code       string `json:"code,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	ErrorLimit string `json:"error_limit,omitempty"`
-	// AppendIndex and RowIndex are the metadata "appendIndex" and
-	// "rowIndex" of the error that ended a batch with appends, or "".
-	AppendIndex string `json:"append_index,omitempty"`
-	RowIndex    string `json:"row_index,omitempty"`
 	// Error is the error that ended the operation, or why its outcome is
 	// unknown.
 	Error string `json:"error,omitempty"`
@@ -244,8 +240,6 @@ type Op struct {
 	// Reason are the code and the reason of the error that ended a request.
 	Response                 *Response
 	Code, Reason, ErrorLimit string
-	// AppendIndex and RowIndex are those of the end.
-	AppendIndex, RowIndex string
 	// Finish and Cut are the Finish and the Cut of the end.
 	Finish string
 	Cut    bool
@@ -327,7 +321,6 @@ func Ops(h []Event) ([]Op, error) {
 			op := &ops[ev.Op]
 			op.Outcome, op.LSN, op.Error = o, ev.LSN, ev.Error
 			op.Response, op.Code, op.Reason, op.ErrorLimit, op.Ended = ev.Response, ev.Code, ev.Reason, ev.ErrorLimit, i
-			op.AppendIndex, op.RowIndex = ev.AppendIndex, ev.RowIndex
 			op.Finish, op.Cut = ev.Finish, ev.Cut
 		default:
 			return nil, fmt.Errorf("event %d has the type %q; the types are invoke, step, ok, fail, and unknown", i, ev.Type)

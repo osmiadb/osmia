@@ -419,7 +419,7 @@ func TestExplainShowsTheKeysAndTheChecksOfLinks(t *testing.T) {
 			rows := func(rs ...*osmiav1.Row) []*osmiav1.Row { return rs }
 			check := func(table, keyType, name, col string) *osmiav1.Row {
 				row := keyRead(table, keyType, name, col)
-				row.Values[7] = nullValue()
+				row.Values[6] = nullValue()
 				return row
 			}
 			for _, q := range []struct {

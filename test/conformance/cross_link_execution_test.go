@@ -529,7 +529,7 @@ func TestCrossLinkExplainOrderingAndConflictParity(t *testing.T) {
 					for _, v := range er.Values[5].GetArrayValue().GetValues() {
 						rcols = append(rcols, v.GetStringValue())
 					}
-					path := er.Values[7].GetStringValue()
+					path := er.Values[6].GetStringValue()
 					if meta["objectName"] == obj &&
 						meta["keyType"] == kt &&
 						meta["keyName"] == kn &&

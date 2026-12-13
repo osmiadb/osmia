@@ -254,13 +254,13 @@ type Node struct {
 
 	// The tasks of the node, as tasks.go says: checkpointTask makes the
 	// checkpoint by time, columnar runs the steps of the Columnar Stores,
-	// removal removes the expired records of the idempotency keys, expiry
-	// runs the TTL expiry, and transitions and retirement run the passes of
-	// the Streams. Lead registers removal and the passes.
-	checkpointTask                  *background.Task
-	columnar                        columnarSteps
-	removal                         *background.Task
-	expiry, transitions, retirement shardPass
+	// removal removes the expired records of the idempotency keys, and
+	// transitions and retirement run the passes of the Streams. Lead
+	// registers removal and the passes.
+	checkpointTask          *background.Task
+	columnar                columnarSteps
+	removal                 *background.Task
+	transitions, retirement shardPass
 
 	// streamDefs keeps the Streams of the catalog for the passes of the
 	// transitions and of the retirement.
@@ -484,7 +484,6 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		stopCh:        make(chan struct{}),
 		o:             o,
 		colPool:       colPool,
-		expiry:        shardPass{name: "ttl expiry"},
 		transitions:   shardPass{name: "stream transitions"},
 		retirement:    shardPass{name: "position retirement"},
 	}
@@ -714,7 +713,6 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	r := metaProc.Removal(func() { n.removal.Wake() })
 	n.removal = n.o.Executor.Register("idempotency removal", background.Maintenance, r.Step, n.stopOnFailure)
 	n.removal.Wake()
-	n.expiry.register(n, background.Autonomous, n.expiryStep)
 	n.transitions.register(n, background.Autonomous, n.transitionStep)
 	n.retirement.register(n, background.Maintenance, n.retireStep)
 	return metaProc, nil
@@ -815,7 +813,7 @@ func (s stateViews) View() (queryprocessor.View, error) {
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
 	if n.leader != nil {
-		err = errors.Join(closeTask("idempotency removal", n.removal), n.expiry.close(), n.transitions.close(), n.retirement.close(), n.consumers.stop())
+		err = errors.Join(closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.consumers.stop())
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
@@ -1188,4 +1186,63 @@ func (n *Node) server() sysview.Server {
 		}
 	}
 	return s
+}
+
+// shardAdjudicator is the Adjudicator of a shard as its Query Processor uses
+// it: a commit of a Data Shard that read SHARED tables waits until Shard 0
+// applied its entries first, and a commit that leaves work for the pass of
+// the transitions wakes it.
+type shardAdjudicator struct {
+	*adjudicator.Adjudicator
+	n  *Node
+	sh *shardUnit
+}
+
+// waitShard0Applied waits until Shard 0 has applied every entry committed or
+// appended to Shard 0 up to now, ensuring shard0History holds all prior Shard 0
+// writes before a Data Shard write commit validates SharedReads.
+func (n *Node) waitShard0Applied(ctx context.Context) error {
+	target := n.global.log.CommittedLSN()
+	if n.global.adj != nil {
+		target = max(target, n.global.adj.AppendedLSN())
+	}
+	return waitShardAppliedLSN(ctx, n.global, target)
+}
+
+func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if len(req.SharedReads) > 0 && a.sh != a.n.global {
+		if err := a.n.waitShard0Applied(ctx); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	ans, err := a.Adjudicator.Commit(ctx, req)
+	a.n.wakeForWork(req, ans, err)
+	return ans, err
+}
+
+func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
+	r, err := a.Adjudicator.Alone(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return shardAlone{Alone: r, a: a}, nil
+}
+
+// shardAlone is a run alone of a shard: its commit waits for Shard 0 as a
+// commit of shardAdjudicator does, and its commit that leaves work for the
+// pass of the transitions wakes it.
+type shardAlone struct {
+	*adjudicator.Alone
+	a shardAdjudicator
+}
+
+func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
+		if err := r.a.n.waitShard0Applied(ctx); err != nil {
+			return commitrequest.Answer{}, err
+		}
+	}
+	ans, err := r.Alone.Commit(ctx, req)
+	r.a.n.wakeForWork(req, ans, err)
+	return ans, err
 }

@@ -32,9 +32,6 @@ import (
 func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := p.Table.Table
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
-	if t.Def.AppendOnly {
-		return r.appendRows(p, env)
-	}
 	if p.OnConflict != nil {
 		return r.upsert(p, env)
 	}
@@ -343,8 +340,7 @@ func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
 
 // purgeTenant runs the plan p of a PURGE TENANT. It removes the rows of the
 // tenant in each table with a tenant column that exists at the commit, as
-// ranges of keys and as deletions of the rows of the Append-Only tables in
-// the Columnar Store, and the events of the tenant in each Stream that
+// ranges of keys, and the events of the tenant in each Stream that
 // exists at the commit, so it reads no row and no event, and uses no table.
 // The rows that the transaction writes after it stay. The statement has no
 // count.
@@ -354,9 +350,6 @@ func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if err := r.tx.DeleteRanges(access.PurgeTenant(id)); err != nil {
-		return Result{}, err
-	}
-	if err := r.tx.PurgeColumnar(id); err != nil {
 		return Result{}, err
 	}
 	s, _ := id.Get()

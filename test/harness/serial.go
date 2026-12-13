@@ -272,7 +272,7 @@ func checkSerialEmitForm(e EmitResult, k int, where string) string {
 // regenerated EventID and non-empty Receipt tokens of Emits after verifying
 // their well-formedness and parity.
 func diffSerial(want, got *Response, steps []Step) string {
-	w := &Response{AppendCounts: want.AppendCounts}
+	w := &Response{}
 	var kept []Step
 	for j, st := range steps {
 		if serialLeftOut(st.SQL) || j >= len(want.Results) {
@@ -285,7 +285,7 @@ func diffSerial(want, got *Response, steps []Step) string {
 		w.Results = append(w.Results, r)
 		kept = append(kept, st)
 	}
-	g := &Response{Results: slices.Clone(got.Results), AppendCounts: got.AppendCounts}
+	g := &Response{Results: slices.Clone(got.Results)}
 	for k, st := range kept {
 		if serialUncompared(st.SQL) && k < len(g.Results) {
 			g.Results[k] = StepResult{}
@@ -369,9 +369,6 @@ func diffResponses(want, got *Response, steps []Step) string {
 		if a, b := rowSet(w.Rows), rowSet(g.Rows); !slices.Equal(a, b) {
 			return fmt.Sprintf("gives other rows for statement %d than the serial run: %s", j, describeRowDiff("the run", a, "the serial run", b))
 		}
-	}
-	if !slices.Equal(want.AppendCounts, got.AppendCounts) {
-		return fmt.Sprintf("gives the append counts %v, and %v in the serial run", want.AppendCounts, got.AppendCounts)
 	}
 	if len(want.Emits) != len(got.Emits) {
 		return fmt.Sprintf("gives %d emits, and %d in the serial run", len(want.Emits), len(got.Emits))
@@ -457,8 +454,6 @@ func CheckSerialState(state, serial Model) []Violation {
 			vs = append(vs, serialViolation("the table %s has another definition in the state of the run than in the state after the serial run", name))
 		case !slices.Equal(ta.rows, tb.rows):
 			vs = append(vs, serialViolation("the table %s has other rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.rows, "the serial run", tb.rows)))
-		case !slices.Equal(ta.columnarRows, tb.columnarRows):
-			vs = append(vs, serialViolation("the Append-Only table %s has other columnar rows in the state of the run than in the state after the serial run: %s", name, describeRowDiff("the run", ta.columnarRows, "the serial run", tb.columnarRows)))
 		}
 	}
 	for _, name := range unionKeys(a.types, b.types) {

@@ -324,12 +324,11 @@ func TestCheckCatalogSyncAllowsTheDropOfAStream(t *testing.T) {
 }
 
 func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T) {
-	aoSteps := createAppendOnlySteps()
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
-			aoSteps[0], // ao (shared Append-Only)
-			aoSteps[1], // tnao (tenanted Append-Only)
+			{SQL: "CREATE TABLE sh_rows (k INT64, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_rows (g STRING, k INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
 		}, key: ddlMarkerKey(1)},
 	}
@@ -339,8 +338,8 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	aoTbl := tableOf(t, merged, aoTable)
-	tnaoTbl := tableOf(t, merged, tnaoTable)
+	aoTbl := tableOf(t, merged, "sh_rows")
+	tnaoTbl := tableOf(t, merged, "tn_rows")
 	keepTarget, err := catalog.DecodeNameTarget([]byte(merged.Tables[string(catalog.NameKey(catalog.PublicID, keepStream))]))
 	if err != nil {
 		t.Fatal(err)
@@ -355,14 +354,6 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 	}
 	wrongSharedShard := "shard_1"
 
-	sharedSeqKey, err := keyspace.ColumnarSeqKey(uint64(aoTbl.ID), keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
-	tenantSeqKey, err := keyspace.ColumnarSeqKey(uint64(tnaoTbl.ID), keyspace.ForTenant(tn))
-	if err != nil {
-		t.Fatal(err)
-	}
 	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(tn))
 	if err != nil {
 		t.Fatal(err)
@@ -409,10 +400,8 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 		return m
 	}
 
-	// Honest 3-store placement passes with 0 violations.
+	// Honest placement passes with 0 violations.
 	honest := baseLayers()
-	honest[shardmap.GlobalID].Tables[string(sharedSeqKey)] = "\x08\x01"
-	honest[rightTenantShard].Tables[string(tenantSeqKey)] = "\x08\x01"
 	honest[rightTenantShard].Tables[string(tenantConsKey)] = "x"
 	honest[shardmap.GlobalID].Tables[string(consShardMetaKey)] = "x"
 	honest["shard_1"].Tables[string(consShardMetaKey)] = "x"
@@ -425,7 +414,7 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 	honest[shardmap.GlobalID].Streams[keepID] = []StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
 	honest[rightTenantShard].Streams[keepID] = []StreamEvent{{Pos: 0, Data: string(tenantEvBytes)}}
 	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
-		t.Fatalf("CheckShardPlacement reported %v on honest 3-store placement, want none", vs)
+		t.Fatalf("CheckShardPlacement reported %v on honest placement, want none", vs)
 	}
 
 	assertSH1 := func(t *testing.T, vs []Violation, wantWord string) {
@@ -437,20 +426,6 @@ func TestCheckShardPlacementReportsMisplacedColumnarAndStreamState(t *testing.T)
 		}
 		t.Errorf("CheckShardPlacement reported %v, want SH-1 mentioning %q", vs, wantWord)
 	}
-
-	t.Run("misplaced columnar_seq", func(t *testing.T) {
-		l := baseLayers()
-		l[wrongSharedShard].Tables[string(sharedSeqKey)] = "\x08\x01"
-		assertSH1(t, CheckShardPlacement(l, nil), "columnar_seq")
-
-		l2 := baseLayers()
-		l2[wrongTenantShard].Tables[string(tenantSeqKey)] = "\x08\x01"
-		assertSH1(t, CheckShardPlacement(l2, nil), "columnar_seq")
-
-		l3 := baseLayers()
-		l3[shardmap.MetaID].Tables[string(tenantSeqKey)] = "\x08\x01"
-		assertSH1(t, CheckShardPlacement(l3, nil), "columnar_seq")
-	})
 
 	t.Run("misplaced consumer_state", func(t *testing.T) {
 		l := baseLayers()

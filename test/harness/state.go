@@ -62,19 +62,6 @@ func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
 	return catalog.ObjectID(id), nil
 }
 
-// decodeColumnarSeqTableID extracts the table ID from a columnar_seq key,
-// accepting either a shared or tenanted key layout.
-func decodeColumnarSeqTableID(key []byte) (catalog.ObjectID, error) {
-	if id, _, err := keyspace.DecodeColumnarSeqKey(key, false); err == nil {
-		return catalog.ObjectID(id), nil
-	}
-	id, _, err := keyspace.DecodeColumnarSeqKey(key, true)
-	if err != nil {
-		return 0, err
-	}
-	return catalog.ObjectID(id), nil
-}
-
 // ruleViolations returns the violations of TX-5 of the rules of the tables
 // of the state m: the unique constraints, the CHECK constraints, the links,
 // and the entries (including single-column bitmap indexes, row_id_map, and
@@ -145,14 +132,7 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the state has unique_entry key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.ColumnarSeq.Tag()):
-			id, err := decodeColumnarSeqTableID(kb)
-			if err != nil {
-				vs = append(vs, stateViolation("the columnar_seq key %x does not decode: %v", kb, err))
-			} else if tables[id] == nil {
-				vs = append(vs, stateViolation("the state has columnar_seq key %x of the table %d, which has no descriptor", kb, id))
-			} else if !tables[id].AppendOnly {
-				vs = append(vs, stateViolation("the state has columnar_seq key %x of the standard table %d", kb, id))
-			}
+			vs = append(vs, stateViolation("the state has the columnar_seq key %x, and no table keeps its rows in the Columnar Store", kb))
 		case bytes.HasPrefix(kb, keys.StreamEvent.Tag()):
 			id, _, _, err := keyspace.DecodeStreamEventPrefix(kb)
 			if err != nil {
@@ -180,12 +160,7 @@ func ruleViolations(m Model) []Violation {
 		if len(m.Columnar[tid]) == 0 {
 			continue
 		}
-		t := tables[catalog.ObjectID(tid)]
-		if t == nil {
-			vs = append(vs, stateViolation("the columnar store has %d rows of the table %d, which has no descriptor", len(m.Columnar[tid]), tid))
-		} else if !t.AppendOnly {
-			vs = append(vs, stateViolation("the columnar store has %d rows of the standard table %d", len(m.Columnar[tid]), tid))
-		}
+		vs = append(vs, stateViolation("the columnar store has %d rows of the table %d, and no table keeps its rows in the Columnar Store", len(m.Columnar[tid]), tid))
 	}
 	type streamSeqKey struct {
 		hasTenant bool
@@ -236,9 +211,6 @@ func ruleViolations(m Model) []Violation {
 		if t.Shared && t.HasTenant() {
 			vs = append(vs, stateViolation("the table %d declares both SHARED and TENANT KEY", id))
 		}
-		if t.Shared && t.AppendOnly {
-			vs = append(vs, stateViolation("the Append-Only table %d declares SHARED", id))
-		}
 		var checkNominal func(colID catalog.ColumnID, col string, tp types.Type)
 		checkNominal = func(colID catalog.ColumnID, col string, tp types.Type) {
 			//exhaustive:ignore
@@ -272,10 +244,6 @@ func ruleViolations(m Model) []Violation {
 		rules, err := newTxModel().rulesOf(t)
 		if err != nil {
 			vs = append(vs, stateViolation("the rules of the table %d do not parse: %v", id, err))
-			continue
-		}
-		if t.AppendOnly {
-			vs = append(vs, columnarRuleViolations(t, rules, m, within)...)
 			continue
 		}
 		state := tableState{
@@ -638,13 +606,12 @@ type decodedState struct {
 // descriptor, which does not hold the object ID of the table, the rowSet of
 // its KV rows, and the rowSet of its Columnar rows.
 type decodedTable struct {
-	descriptor   string
-	rows         []string
-	columnarRows []string
+	descriptor string
+	rows       []string
 }
 
-// decodeState decodes the content of the Table / State, Columnar, and Stream
-// layers of m. It returns the violations of TX-5 that it finds on the way.
+// decodeState decodes the content of the Table / State and Stream layers of
+// m. It returns the violations of TX-5 that it finds on the way.
 func decodeState(m Model) (decodedState, []Violation) {
 	s := decodedState{
 		tables:       map[string]decodedTable{},
@@ -767,19 +734,7 @@ func decodeState(m Model) (decodedState, []Violation) {
 			vs = append(vs, stateViolation("the name %s names the table %d, which has no descriptor", names[id], id))
 			continue
 		}
-		dt := decodedTable{descriptor: m.Tables[string(catalog.DescriptorKey(id))]}
-		if t := tables[id]; t.AppendOnly {
-			if crows := m.Columnar[uint64(id)]; len(crows) > 0 {
-				var rows [][]Value
-				for _, r := range crows {
-					if vals, err := decodeAppendValue(t, r.Value); err == nil {
-						rows = append(rows, vals)
-					}
-				}
-				dt.columnarRows = rowSet(rows)
-			}
-		}
-		s.tables[names[id]] = dt
+		s.tables[names[id]] = decodedTable{descriptor: m.Tables[string(catalog.DescriptorKey(id))]}
 	}
 	for _, id := range slices.Sorted(maps.Keys(rowKeys)) {
 		t, ks := tables[id], rowKeys[id]
@@ -892,111 +847,6 @@ func entryRowViolations(lsn logentry.LSN, ch *entryChanges) []Violation {
 		t := ch.rowTables[key]
 		if _, problem := checkRow(t, []byte(key), ch.puts[key]); problem != "" {
 			vs = append(vs, stateViolation("the committed entry at LSN %d writes the row %x of the table %d, which %s", lsn, key, t.ID, problem))
-		}
-	}
-	return vs
-}
-
-// columnarRuleViolations checks TX-5 on the Columnar Store rows and
-// columnar_seq counters of the Append-Only table t.
-func columnarRuleViolations(t *catalog.Table, rules *tableRules, m Model, within func(keyspace.Span) []string) []Violation {
-	var vs []Violation
-	id := t.ID
-	for _, key := range within(keyspace.TableRowGroupSpan(uint64(id))) {
-		vs = append(vs, stateViolation("the Append-Only table %d has KV table_row key %x", id, key))
-	}
-	seqCounters := map[string]uint64{}
-	for _, key := range within(keyspace.ColumnarSeqGroupSpan(uint64(id))) {
-		if _, _, err := keyspace.DecodeColumnarSeqKey([]byte(key), t.HasTenant()); err != nil {
-			vs = append(vs, stateViolation("the Append-Only table %d columnar_seq key %x does not decode: %v", id, key, err))
-			continue
-		}
-		highest, err := seqValue([]byte(m.Tables[key]))
-		if err != nil {
-			vs = append(vs, stateViolation("the Append-Only table %d columnar_seq value %x does not decode: %v", id, key, err))
-			continue
-		}
-		seqCounters[key] = highest
-	}
-	timePos, hasTime := t.ColumnIndex(t.TimeIndexColumn)
-	tenantPos, hasTenantCol := t.ColumnIndex(t.TenantColumn)
-	type seqKey struct {
-		tenant string
-		seq    uint64
-	}
-	seenSeq := map[seqKey]bool{}
-	maxSeqs := map[string]uint64{}
-	for idx, r := range m.Columnar[uint64(id)] {
-		if r.Seq == 0 {
-			vs = append(vs, stateViolation("the columnar row %d of the Append-Only table %d has sequence number 0", idx, id))
-		} else {
-			sk := seqKey{tenant: r.Tenant, seq: r.Seq}
-			if seenSeq[sk] {
-				vs = append(vs, stateViolation("the Append-Only table %d has duplicate columnar sequence number %d for tenant %q", id, r.Seq, r.Tenant))
-			}
-			seenSeq[sk] = true
-		}
-		if t.HasTenant() {
-			if r.Tenant == "" {
-				vs = append(vs, stateViolation("the columnar row %d of the tenanted Append-Only table %d has an empty tenant", idx, id))
-			}
-		} else if r.Tenant != "" {
-			vs = append(vs, stateViolation("the columnar row %d of the shared Append-Only table %d has tenant %q", idx, id, r.Tenant))
-		}
-		kt := keyspace.NoTenant()
-		if t.HasTenant() {
-			kt = keyspace.ForTenant(r.Tenant)
-		}
-		if ctrKey, err := keyspace.ColumnarSeqKey(uint64(id), kt); err == nil {
-			ck := string(ctrKey)
-			if r.Seq > maxSeqs[ck] {
-				maxSeqs[ck] = r.Seq
-			}
-		}
-		vals, err := decodeAppendValue(t, r.Value)
-		if err != nil {
-			vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d does not decode: %v", idx, r.Seq, id, err))
-			continue
-		}
-		var nullCols []string
-		for i, c := range t.Columns {
-			if vals[i].isNull() && !c.Type.Nullable() {
-				nullCols = append(nullCols, c.Name)
-			}
-		}
-		if len(nullCols) > 0 {
-			vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has NULL in the columns %s, which do not allow NULL", idx, r.Seq, id, strings.Join(nullCols, ", ")))
-		}
-		if hasTime {
-			if vals[timePos].Timestamp == nil {
-				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has NULL TIME INDEX", idx, r.Seq, id))
-			} else if at, perr := parseTimestamp(*vals[timePos].Timestamp); perr != nil || at.UnixMicro() != r.Time {
-				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has TIME INDEX %v, which does not match row time %d", idx, r.Seq, id, *vals[timePos].Timestamp, r.Time))
-			}
-		}
-		if t.HasTenant() && hasTenantCol {
-			if vals[tenantPos].String == nil || *vals[tenantPos].String != r.Tenant {
-				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d has tenant column value that does not match row tenant %q", idx, r.Seq, id, r.Tenant))
-			}
-		}
-		for _, ck := range rules.checks {
-			ev := rowEvaluator(t, vals)
-			o, err := ev.eval(ck.cond, boolType)
-			switch {
-			case err != nil:
-				vs = append(vs, stateViolation("the condition of the CHECK constraint %s of the Append-Only table %d does not evaluate on columnar row %d (seq %d): %v", ck.name, id, idx, r.Seq, err))
-			case o.ok && o.v.Bool != nil && !*o.v.Bool:
-				vs = append(vs, stateViolation("the columnar row %d (seq %d) of the Append-Only table %d breaks the CHECK constraint %s", idx, r.Seq, id, ck.name))
-			}
-		}
-	}
-	for _, ctrKey := range slices.Sorted(maps.Keys(maxSeqs)) {
-		maxSeq := maxSeqs[ctrKey]
-		highest, ok := seqCounters[ctrKey]
-		if !ok {
-			vs = append(vs, stateViolation("the Append-Only table %d has live columnar rows up to seq %d and no columnar_seq entry %x", id, maxSeq, ctrKey))
-		} else if highest < maxSeq {
-			vs = append(vs, stateViolation("the Append-Only table %d columnar_seq entry %x has highest_seq %d, below max live seq %d", id, ctrKey, highest, maxSeq))
 		}
 	}
 	return vs

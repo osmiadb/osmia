@@ -103,22 +103,8 @@ type Table struct {
 	Indexes []Index
 	Uniques []Unique
 	Checks  []Check
-	// AppendOnly is true for an Append-Only table. Its rows are in the
-	// Columnar Store, so it has no primary key, no unique constraint, no
-	// LINK, and no AUTO_INCREMENT column, and no table points to it. Its
-	// indexes have no entries in the KV Store, so they have the key version
-	// 0.
-	AppendOnly bool
-	// TimeIndexColumn is the ID of the column of TIME INDEX of an
-	// Append-Only table, or 0 for another table. The column is a TIMESTAMP
-	// that does not allow NULL and is not generated.
-	TimeIndexColumn ColumnID
-	// TTLInterval is the length of the TTL of an Append-Only table, at least
-	// AppendOnlyTTLMinMicros, or the zero Interval when the table has no TTL.
-	TTLInterval timeval.Interval
 	// Shared is true for a SHARED standard table readable from tenanted
-	// requests on Shard 0. A table cannot declare both Shared and TenantColumn,
-	// nor Shared and AppendOnly.
+	// requests on Shard 0. A table cannot declare both Shared and TenantColumn.
 	Shared bool
 	// MaxLinkID is the highest ID that the table gave to a table-level LINK.
 	// It only grows. 0 is the value before the table gives the first ID.
@@ -240,12 +226,10 @@ func (t *Table) ColumnIndexByName(name string) (i int, found bool) {
 
 // validate checks that t is a definition that a build can read and write:
 // each ID is given and unique, each name is set and unique, each type and
-// the key version are known, the primary key of a table that is not
-// Append-Only has at least one column, each a column of t of a type with an
-// order that does not allow NULL, and the tenant column, when t has one, is
-// a column of t of a kind that a tenant column can have, which does not
-// allow NULL. An Append-Only table meets the rules of validateAppendOnly,
-// and another table has no TIME INDEX and no TTL. The columns, the indexes,
+// the key version are known, the primary key has at least one column, each a
+// column of t of a type with an order that does not allow NULL, and the
+// tenant column, when t has one, is a column of t of a kind that a tenant
+// column can have, which does not allow NULL. The columns, the indexes,
 // and the constraints also meet the rules of validateColumn,
 // validateIndexes, and validateConstraints.
 func (t *Table) validate() error {
@@ -279,17 +263,8 @@ func (t *Table) validate() error {
 			}
 		}
 	}
-	if t.AppendOnly {
-		if err := t.validateAppendOnly(); err != nil {
-			return err
-		}
-	} else {
-		if t.TimeIndexColumn != 0 || t.TTLInterval != (timeval.Interval{}) {
-			return fmt.Errorf("the table %d is not an Append-Only table, and has a TIME INDEX or a TTL", t.ID)
-		}
-		if err := t.validatePrimaryKey(); err != nil {
-			return err
-		}
+	if err := t.validatePrimaryKey(); err != nil {
+		return err
 	}
 	if t.HasTenant() {
 		if t.Shared {
@@ -314,10 +289,9 @@ func (t *Table) validate() error {
 	return t.validateConstraints()
 }
 
-// validatePrimaryKey checks the primary key of t, which is not an
-// Append-Only table: it has a constraint ID and a name, and at least one
-// column, each a column of t once, of a type with an order that does not
-// allow NULL.
+// validatePrimaryKey checks the primary key of t: it has a constraint ID and
+// a name, and at least one column, each a column of t once, of a type with
+// an order that does not allow NULL.
 func (t *Table) validatePrimaryKey() error {
 	pk := t.PrimaryKey
 	switch {
@@ -343,42 +317,6 @@ func (t *Table) validatePrimaryKey() error {
 				return fmt.Errorf("the primary key %q of the table %d has the column %q twice", pk.Name, t.ID, t.Columns[c].Name)
 			}
 		}
-	}
-	return nil
-}
-
-// validateAppendOnly checks the rules of t, an Append-Only table: it has no
-// primary key, no unique constraint, no LINK, no AUTO_INCREMENT column, and no
-// table points to it. Its TIME INDEX is a TIMESTAMP column of t that does not
-// allow NULL and is not generated, and its TTL, when it has one, is at least
-// AppendOnlyTTLMinMicros.
-func (t *Table) validateAppendOnly() error {
-	switch {
-	case t.PrimaryKey.ID != 0 || t.PrimaryKey.Name != "" || len(t.PrimaryKey.Columns) > 0:
-		return fmt.Errorf("the Append-Only table %d has a primary key", t.ID)
-	case len(t.Uniques) > 0:
-		return fmt.Errorf("the Append-Only table %d has %d unique constraints", t.ID, len(t.Uniques))
-	case t.Shared:
-		return fmt.Errorf("the Append-Only table %d declares SHARED", t.ID)
-	case len(t.Links) > 0 || len(t.IncomingTableLinks) > 0:
-		return fmt.Errorf("the Append-Only table %d has %d links and %d incoming links", t.ID, len(t.Links), len(t.IncomingTableLinks))
-	}
-	for _, c := range t.Columns {
-		if c.AutoIncrement {
-			return fmt.Errorf("the Append-Only table %d has the AUTO_INCREMENT column %q", t.ID, c.Name)
-		}
-	}
-	i, found := t.ColumnIndex(t.TimeIndexColumn)
-	switch {
-	case !found:
-		return fmt.Errorf("the Append-Only table %d has the TIME INDEX column ID %d, which is no column of the table", t.ID, t.TimeIndexColumn)
-	case t.Columns[i].Type.ValueType().Kind() != types.Timestamp || t.Columns[i].Type.Nullable():
-		return fmt.Errorf("the TIME INDEX column %q of the Append-Only table %d has the type %s, and a TIME INDEX column is TIMESTAMP without NULL", t.Columns[i].Name, t.ID, t.Columns[i].Type)
-	case t.Columns[i].Generated != nil:
-		return fmt.Errorf("the TIME INDEX column %q of the Append-Only table %d is generated", t.Columns[i].Name, t.ID)
-	}
-	if ttl := t.TTLInterval.Micros(); ttl != 0 && ttl < AppendOnlyTTLMinMicros {
-		return fmt.Errorf("the Append-Only table %d has a TTL of %d microseconds, shorter than the shortest TTL of %d microseconds", t.ID, ttl, AppendOnlyTTLMinMicros)
 	}
 	return nil
 }
@@ -456,16 +394,13 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			ConstraintId: uint32(t.PrimaryKey.ID),
 			Name:         t.PrimaryKey.Name,
 		},
-		KeyVersion:        uint32(t.KeyVersion),
-		MaxColumnId:       uint32(t.MaxColumnID),
-		MaxIndexId:        uint32(t.MaxIndexID),
-		MaxConstraintId:   uint32(t.MaxConstraintID),
-		TenantColumnId:    uint32(t.TenantColumn),
-		AppendOnly:        t.AppendOnly,
-		TimeIndexColumnId: uint32(t.TimeIndexColumn),
-		TtlIntervalMicros: t.TTLInterval.Micros(),
-		IsShared:          t.Shared,
-		MaxLinkId:         uint32(t.MaxLinkID),
+		KeyVersion:      uint32(t.KeyVersion),
+		MaxColumnId:     uint32(t.MaxColumnID),
+		MaxIndexId:      uint32(t.MaxIndexID),
+		MaxConstraintId: uint32(t.MaxConstraintID),
+		TenantColumnId:  uint32(t.TenantColumn),
+		IsShared:        t.Shared,
+		MaxLinkId:       uint32(t.MaxLinkID),
 	}
 	for i, c := range t.Columns {
 		msg.Columns[i] = &internalv1.ColumnDescriptor{
@@ -576,10 +511,6 @@ var typeKinds = map[types.Kind]internalv1.TypeKind{
 	types.Map:       internalv1.TypeKind_TYPE_KIND_MAP,
 	types.Nominal:   internalv1.TypeKind_TYPE_KIND_NOMINAL,
 }
-
-// ColumnKind returns the kind of the type t as the internal encoding of the
-// catalog numbers it: the kind of a column that the Columnar Store stores.
-func ColumnKind(t types.Type) uint8 { return uint8(typeKinds[t.ValueType().Kind()]) }
 
 // kindsOfMessages holds the kind of each kind of a message.
 var kindsOfMessages = func() map[internalv1.TypeKind]types.Kind {
@@ -749,13 +680,8 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 }
 
 // table returns the definition of the table id in msg. It fails when a
-// column has a type that this build does not know, and when the TTL is
-// outside the range of INTERVAL.
+// column has a type that this build does not know.
 func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
-	ttl, ok := timeval.IntervalFromMicros(msg.GetTtlIntervalMicros())
-	if !ok {
-		return nil, fmt.Errorf("the table %d has a TTL of %d microseconds, outside the range of INTERVAL", id, msg.GetTtlIntervalMicros())
-	}
 	t := &Table{
 		ID:              id,
 		KeyVersion:      KeyVersion(msg.GetKeyVersion()),
@@ -763,9 +689,6 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 		MaxIndexID:      IndexID(msg.GetMaxIndexId()),
 		MaxConstraintID: ConstraintID(msg.GetMaxConstraintId()),
 		TenantColumn:    ColumnID(msg.GetTenantColumnId()),
-		AppendOnly:      msg.GetAppendOnly(),
-		TimeIndexColumn: ColumnID(msg.GetTimeIndexColumnId()),
-		TTLInterval:     ttl,
 		Shared:          msg.GetIsShared(),
 		MaxLinkID:       LinkID(msg.GetMaxLinkId()),
 	}

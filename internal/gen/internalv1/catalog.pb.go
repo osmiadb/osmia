@@ -673,22 +673,6 @@ type TableDescriptor struct {
 	//
 	// Skip: as tenant_column_id.
 	Checks []*CheckDescriptor `protobuf:"bytes,10,rep,name=checks,proto3" json:"checks,omitempty"`
-	// Whether the table is an Append-Only table. Its rows are in the Columnar
-	// Store. It has no primary key, no unique constraint, no LINK, and
-	// no AUTO_INCREMENT column, and nothing points to it.
-	//
-	// Skip: as tenant_column_id.
-	AppendOnly bool `protobuf:"varint,13,opt,name=append_only,json=appendOnly,proto3" json:"append_only,omitempty"`
-	// The ID of the column of TIME INDEX of an Append-Only table, or 0 for
-	// another table.
-	//
-	// Skip: as tenant_column_id.
-	TimeIndexColumnId uint32 `protobuf:"varint,14,opt,name=time_index_column_id,json=timeIndexColumnId,proto3" json:"time_index_column_id,omitempty"`
-	// The length of the TTL of an Append-Only table in microseconds, or 0
-	// when the table has no TTL.
-	//
-	// Skip: as tenant_column_id.
-	TtlIntervalMicros int64 `protobuf:"varint,15,opt,name=ttl_interval_micros,json=ttlIntervalMicros,proto3" json:"ttl_interval_micros,omitempty"`
 	// Whether the table is a SHARED standard table readable from tenanted
 	// requests on Shard 0.
 	//
@@ -810,27 +794,6 @@ func (x *TableDescriptor) GetChecks() []*CheckDescriptor {
 		return x.Checks
 	}
 	return nil
-}
-
-func (x *TableDescriptor) GetAppendOnly() bool {
-	if x != nil {
-		return x.AppendOnly
-	}
-	return false
-}
-
-func (x *TableDescriptor) GetTimeIndexColumnId() uint32 {
-	if x != nil {
-		return x.TimeIndexColumnId
-	}
-	return 0
-}
-
-func (x *TableDescriptor) GetTtlIntervalMicros() int64 {
-	if x != nil {
-		return x.TtlIntervalMicros
-	}
-	return 0
 }
 
 func (x *TableDescriptor) GetIsShared() bool {
@@ -2196,7 +2159,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\tcolumn_id\x18\x02 \x01(\rR\bcolumnId\x12\x1d\n" +
 	"\n" +
 	"table_name\x18\x03 \x01(\tR\ttableName\"\x15\n" +
-	"\x13NamespaceDescriptor\"\xdc\x06\n" +
+	"\x13NamespaceDescriptor\"\xa4\x06\n" +
 	"\x0fTableDescriptor\x127\n" +
 	"\acolumns\x18\x01 \x03(\v2\x1d.internal.v1.ColumnDescriptorR\acolumns\x12B\n" +
 	"\vprimary_key\x18\x02 \x01(\v2!.internal.v1.PrimaryKeyDescriptorR\n" +
@@ -2211,15 +2174,11 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\aindexes\x18\b \x03(\v2\x1c.internal.v1.IndexDescriptorR\aindexes\x127\n" +
 	"\auniques\x18\t \x03(\v2\x1d.internal.v1.UniqueDescriptorR\auniques\x124\n" +
 	"\x06checks\x18\n" +
-	" \x03(\v2\x1c.internal.v1.CheckDescriptorR\x06checks\x12\x1f\n" +
-	"\vappend_only\x18\r \x01(\bR\n" +
-	"appendOnly\x12/\n" +
-	"\x14time_index_column_id\x18\x0e \x01(\rR\x11timeIndexColumnId\x12.\n" +
-	"\x13ttl_interval_micros\x18\x0f \x01(\x03R\x11ttlIntervalMicros\x12\x1b\n" +
+	" \x03(\v2\x1c.internal.v1.CheckDescriptorR\x06checks\x12\x1b\n" +
 	"\tis_shared\x18\x10 \x01(\bR\bisShared\x12\x1e\n" +
 	"\vmax_link_id\x18\x11 \x01(\rR\tmaxLinkId\x121\n" +
 	"\x05links\x18\x12 \x03(\v2\x1b.internal.v1.LinkDescriptorR\x05links\x12P\n" +
-	"\x14incoming_table_links\x18\x13 \x03(\v2\x1e.internal.v1.IncomingTableLinkR\x12incomingTableLinksJ\x04\b\v\x10\fJ\x04\b\f\x10\rR\bref_keysR\x0eincoming_links\"\xc1\x01\n" +
+	"\x14incoming_table_links\x18\x13 \x03(\v2\x1e.internal.v1.IncomingTableLinkR\x12incomingTableLinksJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\xc1\x01\n" +
 	"\x0eLinkDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +

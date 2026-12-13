@@ -317,7 +317,7 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 			}
 			cl.checkTypes(t, "a", "id", "INT64", "b_id", "Nullable(INT64)", "n", "INT64", "k", "INT64")
 			cl.checkBoth(t, "SELECT table_name, column_name, key_encoding_version FROM system.indexes", nil,
-				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "column_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "Nullable(UINT64)"}},
+				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "column_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "UINT64"}},
 				[]*osmiav1.Row{
 					values(stringValue("a"), stringValue("b_id"), uint64Value(1)),
 					values(stringValue("a"), stringValue("n"), uint64Value(1)),

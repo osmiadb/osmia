@@ -723,9 +723,6 @@ func multiBitmapIndexedColumns(table string) []string {
 	case altTenantTypes:
 		return nil
 	}
-	if isAppendOnlyTable(table) {
-		return nil
-	}
 	if table == "" || table == "t0" || table == tenantTablePrefix+"0" || table == markerTable || table == tenantMarkerTable {
 		return nil
 	}

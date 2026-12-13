@@ -344,11 +344,7 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning, n.InBackground)
 		list("delete", items...)
 	case *AlterTable:
-		head := "alter-table"
-		if n.Trail {
-			head = "alter-trail"
-		}
-		list(head, n.Name, dumpAlter(n))
+		list("alter-table", n.Name, dumpAlter(n))
 	case *CreateTable:
 		items := []any{}
 		if n.IfNotExists {
@@ -373,34 +369,8 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, k := range n.TenantKeys {
 			items = append(items, "(tenant-key "+dump(k)+")")
 		}
-		for _, k := range n.TimeIndexes {
-			items = append(items, "(time-index "+dump(k)+")")
-		}
-		for _, k := range n.TimeKeys {
-			items = append(items, "(time-key "+dump(k)+")")
-		}
-		for _, cols := range n.DedupKeys {
-			items = append(items, "(dedup-key "+dumpList(idents(cols))+")")
-		}
-		for _, k := range n.SubjectKeys {
-			items = append(items, "(subject-key "+dump(k)+")")
-		}
 		for _, ttl := range n.InTupleTTLs {
 			items = append(items, "(ttl "+dump(ttl)+")")
-		}
-		if n.Settings != nil {
-			items = append(items, "(with "+settings(n.Settings)+")")
-		}
-		if n.TTL != nil {
-			items = append(items, "(ttl "+dump(n.TTL)+")")
-		}
-		if n.Trail {
-			list("create-trail", items...)
-			break
-		}
-		if n.AppendOnly {
-			list("create-append-only-table", items...)
-			break
 		}
 		list("create-table", items...)
 	case *DropTable:
@@ -412,11 +382,7 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Cascade {
 			items = append(items, "cascade")
 		}
-		head := "drop-table"
-		if n.Trail {
-			head = "drop-trail"
-		}
-		list(head, items...)
+		list("drop-table", items...)
 	case *CreateSchema:
 		items := []any{}
 		if n.IfNotExists {
@@ -454,11 +420,7 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list("drop-type", items...)
 	case *TruncateTable:
-		head := "truncate-table"
-		if n.Trail {
-			head = "truncate-trail"
-		}
-		list(head, n.Table)
+		list("truncate-table", n.Table)
 	case *PurgeTenant:
 		items := []any{}
 		if n.Tenant != nil {
@@ -492,25 +454,13 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, k := range n.TenantKeys {
 			items = append(items, "(tenant-key "+dump(k)+")")
 		}
-		for _, k := range n.TimeIndexes {
-			items = append(items, "(time-index "+dump(k)+")")
-		}
-		for _, k := range n.TimeKeys {
-			items = append(items, "(time-key "+dump(k)+")")
-		}
-		for _, cols := range n.DedupKeys {
-			items = append(items, "(dedup-key "+dumpList(idents(cols))+")")
-		}
-		for _, k := range n.SubjectKeys {
-			items = append(items, "(subject-key "+dump(k)+")")
+		for _, ttl := range n.InTupleTTLs {
+			items = append(items, "(ttl "+dump(ttl)+")")
 		}
 		if n.WithSettings {
 			items = append(items, "(with "+settings(n.Settings)+")")
 		} else if n.Settings != nil {
 			items = append(items, settings(n.Settings))
-		}
-		if n.TTL != nil {
-			items = append(items, "(ttl "+dump(n.TTL)+")")
 		}
 		list("create-stream", items...)
 	case *AlterStream:
@@ -774,8 +724,6 @@ func dumpAlter(n *AlterTable) string {
 		s = "(add " + dumpLink(n.Link) + ")"
 	case AlterDropLink:
 		s = "(drop-link " + dump(n.LinkName) + ")"
-	case AlterSetSettings:
-		s = settings(n.Settings)
 	default:
 		panic(fmt.Sprintf("dump: unknown action %d of ALTER TABLE", n.Action))
 	}

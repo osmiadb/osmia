@@ -157,15 +157,12 @@ func TestARestartAppliesTheEntriesOfADayWithTheUnmergedPartsOfAStall(t *testing.
 	})
 }
 
-// TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing applies appends
-// while the MemParts of the node hold the memory limit of the columnar
-// Pool. The committed entries apply, and no flush comes from the limit: the
-// limit is no point of a flush. A new append that the Query Processor
-// commits waits before its commit until the memory is below the limit.
-func TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing(t *testing.T) {
+// TestTheMemoryLimitFlushesNothing applies appends while the MemParts of the
+// node hold the memory limit of the columnar Pool. The committed entries
+// apply, and no flush comes from the limit: the limit is no point of a flush.
+func TestTheMemoryLimitFlushesNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, _ := columnarNode(t, clock.Real{}, nil)
-		createAppendOnlyTable(t, n, 0)
 		day := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
 		n.colPool.SetMemoryLimit(1)
 		appendEvents(t, n, day)
@@ -173,29 +170,6 @@ func TestTheMemoryLimitMakesNewAppendsWaitAndFlushesNothing(t *testing.T) {
 		n.o.Executor.RunUntilQuiet()
 		if st := n.global.machine.Columnar().Stats(); st.Parts != 0 {
 			t.Fatalf("the appends at the memory limit flushed %d parts", st.Parts)
-		}
-
-		sa := shardAdjudicator{Adjudicator: n.global.adj, n: n, sh: n.global}
-		before := n.global.log.CommittedLSN()
-		done := make(chan error, 1)
-		req := appendRequest(t, n.global, day.Add(2*time.Second))
-		go func() {
-			ans, err := sa.Commit(t.Context(), req)
-			if err == nil {
-				sa.Release(ans.LSN)
-			}
-			done <- err
-		}()
-		synctest.Wait()
-		if got := n.global.log.CommittedLSN(); got != before {
-			t.Fatalf("a new append committed at LSN %d while the memory is at the limit", got)
-		}
-		n.colPool.SetMemoryLimit(1 << 40)
-		if err := <-done; err != nil {
-			t.Fatalf("the commit after the memory went below the limit: %v", err)
-		}
-		if got := n.global.log.CommittedLSN(); got == before {
-			t.Errorf("the new append did not commit after the memory went below the limit")
 		}
 	})
 }
@@ -225,7 +199,6 @@ func TestAPriorityMergeRunsWhileAStepWaitsForItsPace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n, _ := columnarNode(t, clk, nil)
-		createAppendOnlyTable(t, n, 0)
 		owePace(t, n)
 		day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 		const parts, rows = 5, 200
@@ -261,7 +234,6 @@ func TestAPriorityMergeRunsBeforeTheStepsOfTheOtherShards(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				clk := clock.NewVirtual(clock.Real{})
 				n, _ := columnarNode(t, clk, nil)
-				createAppendOnlyTable(t, n, 0)
 				owePace(t, n)
 				const rows = 200
 				part := func(sh *shardUnit, day time.Time, i int) {
@@ -327,7 +299,6 @@ func TestAFailedStepOfTheColumnarStoresStopsTheProcess(t *testing.T) {
 		if _, err := n.Lead(t.Context()); err != nil {
 			t.Fatalf("lead: %v", err)
 		}
-		createAppendOnlyTable(t, n, 0)
 		day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 		const parts, rows = 3, 200
 		for i := range parts {

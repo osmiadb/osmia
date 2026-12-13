@@ -48,18 +48,17 @@ func (kindBinders) SeekConsumer(statements.Kind) bindFunc { return typed((*binde
 func (kindBinders) TruncateStream(statements.Kind) bindFunc {
 	return typed((*binder).bindTruncateStream)
 }
-func (kindBinders) PurgeTenant(statements.Kind) bindFunc           { return typed((*binder).bindPurgeTenant) }
-func (kindBinders) CreateSchema(statements.Kind) bindFunc          { return typed((*binder).bindCreateSchema) }
-func (kindBinders) DropSchema(statements.Kind) bindFunc            { return typed((*binder).bindDropSchema) }
-func (kindBinders) CreateType(statements.Kind) bindFunc            { return typed((*binder).bindCreateType) }
-func (kindBinders) DropType(statements.Kind) bindFunc              { return typed((*binder).bindDropType) }
-func (kindBinders) CreateTable(statements.Kind) bindFunc           { return typed((*binder).bindCreateTable) }
-func (kindBinders) CreateAppendOnlyTable(statements.Kind) bindFunc { return createTable }
-func (kindBinders) AlterTable(statements.Kind) bindFunc            { return typed((*binder).bindAlterTable) }
-func (kindBinders) DropTable(statements.Kind) bindFunc             { return typed((*binder).bindDropTable) }
-func (kindBinders) CreateStream(statements.Kind) bindFunc          { return typed((*binder).bindCreateStream) }
-func (kindBinders) AlterStream(statements.Kind) bindFunc           { return typed((*binder).bindAlterStream) }
-func (kindBinders) DropStream(statements.Kind) bindFunc            { return typed((*binder).bindDropStream) }
+func (kindBinders) PurgeTenant(statements.Kind) bindFunc  { return typed((*binder).bindPurgeTenant) }
+func (kindBinders) CreateSchema(statements.Kind) bindFunc { return typed((*binder).bindCreateSchema) }
+func (kindBinders) DropSchema(statements.Kind) bindFunc   { return typed((*binder).bindDropSchema) }
+func (kindBinders) CreateType(statements.Kind) bindFunc   { return typed((*binder).bindCreateType) }
+func (kindBinders) DropType(statements.Kind) bindFunc     { return typed((*binder).bindDropType) }
+func (kindBinders) CreateTable(statements.Kind) bindFunc  { return typed((*binder).bindCreateTable) }
+func (kindBinders) AlterTable(statements.Kind) bindFunc   { return typed((*binder).bindAlterTable) }
+func (kindBinders) DropTable(statements.Kind) bindFunc    { return typed((*binder).bindDropTable) }
+func (kindBinders) CreateStream(statements.Kind) bindFunc { return typed((*binder).bindCreateStream) }
+func (kindBinders) AlterStream(statements.Kind) bindFunc  { return typed((*binder).bindAlterStream) }
+func (kindBinders) DropStream(statements.Kind) bindFunc   { return typed((*binder).bindDropStream) }
 func (kindBinders) CreateConsumer(statements.Kind) bindFunc {
 	return typed((*binder).bindCreateConsumer)
 }
@@ -84,9 +83,3 @@ func (kindBinders) AlterCluster(statements.Kind) bindFunc      { return unbuilt 
 func (kindBinders) Begin(statements.Kind) bindFunc             { return unbuilt }
 func (kindBinders) Commit(statements.Kind) bindFunc            { return unbuilt }
 func (kindBinders) Rollback(statements.Kind) bindFunc          { return unbuilt }
-
-// createTable binds CREATE APPEND ONLY TABLE, which has the syntax tree of
-// CREATE TABLE.
-func createTable(b *binder, s syntax.Statement) (Statement, error) {
-	return b.bindCreateTable(s.(*syntax.CreateTable))
-}

@@ -2,11 +2,11 @@
 //
 // The parser is a hand-written lexer, recursive descent for the statements,
 // and a Pratt parser for the expressions. It covers the whole grammar of
-// SELECT, INSERT, UPDATE, DELETE, TRUNCATE TABLE, TRUNCATE TRAIL, PURGE TENANT,
-// CREATE TABLE, CREATE APPEND ONLY TABLE, CREATE TRAIL, ALTER TABLE, ALTER
-// TRAIL, DROP TABLE, DROP TRAIL, CREATE SCHEMA, DROP
-// SCHEMA, CREATE [TENANT] TYPE, DROP TYPE, EMIT [ASYNC], CANCEL, ACK, NAK, TERM, TRUNCATE STREAM, CREATE STREAM, ALTER
-// STREAM, DROP STREAM, CREATE CONSUMER, ALTER CONSUMER, DROP CONSUMER, and
+// SELECT, INSERT, UPDATE, DELETE, TRUNCATE TABLE, PURGE TENANT, CREATE
+// TABLE, ALTER TABLE, DROP TABLE, CREATE SCHEMA, DROP SCHEMA, CREATE [TENANT]
+// TYPE, DROP TYPE, EMIT [ASYNC], CANCEL, ACK, NAK, TERM, TRUNCATE STREAM,
+// CREATE STREAM, ALTER STREAM, DROP STREAM, CREATE CONSUMER, ALTER CONSUMER,
+// DROP CONSUMER, and
 // EXPLAIN. It recognizes every other statement by its first keywords, and
 // returns it as an Unparsed statement of its kind, so that the caller can
 // refuse it by its kind and its class.
@@ -418,15 +418,15 @@ func (p *parser) statement() Statement {
 		return p.update()
 	case isWord(t, "DELETE"):
 		return p.delete()
-	case isWord(t, "TRUNCATE") && (isWord(p.peekAt(1), "TABLE") || isWord(p.peekAt(1), "TRAIL")):
+	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "TABLE"):
 		return p.truncateTable()
 	case isWord(t, "PURGE") && isWord(p.peekAt(1), "TENANT"):
 		return p.purgeTenant()
-	case isWord(t, "CREATE") && (isWord(p.peekAt(1), "TABLE") || isWord(p.peekAt(1), "TRAIL") || isWord(p.peekAt(1), "APPEND") && isWord(p.peekAt(2), "ONLY") && isWord(p.peekAt(3), "TABLE")):
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "TABLE"):
 		return p.createTable()
-	case isWord(t, "DROP") && (isWord(p.peekAt(1), "TABLE") || isWord(p.peekAt(1), "TRAIL")):
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "TABLE"):
 		return p.dropTable()
-	case isWord(t, "ALTER") && (isWord(p.peekAt(1), "TABLE") || isWord(p.peekAt(1), "TRAIL")):
+	case isWord(t, "ALTER") && isWord(p.peekAt(1), "TABLE"):
 		return p.alterTable()
 	case isWord(t, "CREATE") && isWord(p.peekAt(1), "SCHEMA"):
 		return p.createSchema()

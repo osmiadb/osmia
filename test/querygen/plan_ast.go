@@ -33,9 +33,7 @@ func (q QueryAST) Twin() Twin {
 
 // TLPQuad holds a Ternary Logic Partitioning (3-valued logic) test case:
 // Original rows == TrueBranch U FalseBranch U NullBranch (or aggregate sum/count
-// equivalence), plus an optional RowFallback query that disables vectorized
-// groupColumns so vectorized aggregation is checked directly against row-by-row
-// group execution.
+// equivalence).
 type TLPQuad struct {
 	Name        string
 	Store       StoreKind
@@ -46,25 +44,17 @@ type TLPQuad struct {
 	TrueBranch  Twin
 	FalseBranch Twin
 	NullBranch  Twin
-	// RowFallback, when non-empty, computes the exact same aggregate as
-	// Original but forces row-by-row group execution instead of vectorized
-	// groupColumns.
-	RowFallback string
 }
 
 // GenerateCrossStoreQueries generates cross-store queries combining KV (shared
-// + TENANT KEY), Append-Only (shared + TENANT KEY), and Streams/Consumers/DLQ
-// with WITH, UNION, UNION ALL, EXISTS, IN, GROUP BY, and forward/backward
+// + TENANT KEY) and Streams/Consumers/DLQ with WITH, UNION, UNION ALL, EXISTS, IN, GROUP BY, and forward/backward
 // QueryPage pagination.
 func (w *World) GenerateCrossStoreQueries() []QueryAST {
 	t0 := w.tenants[0]
-	t1 := w.tenants[len(w.tenants)-1]
 	itemShared := w.kvSharedItems
 	orgShared := w.kvSharedOrgs
 	itemTen := w.kvTenantItems
 	orgTen := w.kvTenantOrgs
-	aoShared := w.aoShared
-	aoTen := w.aoTenanted
 	st := w.streamName
 	c := w.consumerName
 
@@ -94,20 +84,20 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		},
 	})
 
-	// 2. Shared KV + EXISTS over tenanted KV + IN over shared Append-Only.
+	// 2. Shared KV + EXISTS over tenanted KV + IN over shared KV.
 	out = append(out, QueryAST{
-		Name:    "cross_store_kv_exists_ao_in",
+		Name:    "cross_store_kv_exists_in",
 		Store:   StoreKV,
 		Ordered: true,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT x.id, x.score, %s AS org_name FROM %s AS x WHERE x.score IN (SELECT k FROM %s WHERE s IS NOT NULL) AND EXISTS (SELECT 1 FROM %s AS y WHERE y.tn = '%s') ORDER BY x.id",
-				pathExpr(rep, itemShared, orgShared, "x"), itemShared.name(rep), aoShared.name(rep), itemTen.name(rep), t0,
+				"SELECT x.id, x.score, %s AS org_name FROM %s AS x WHERE x.score IN (SELECT tier FROM %s) AND EXISTS (SELECT 1 FROM %s AS y WHERE y.tn = '%s') ORDER BY x.id",
+				pathExpr(rep, itemShared, orgShared, "x"), itemShared.name(rep), orgShared.name(rep), itemTen.name(rep), t0,
 			)
 		},
 	})
 
-	// 3. Cross-store WITH CTE combining KV, Append-Only, and Stream via UNION ALL + GROUP BY.
+	// 3. Cross-store WITH CTE combining KV and Stream via UNION ALL + GROUP BY.
 	out = append(out, QueryAST{
 		Name:    "cross_store_with_union_group_by",
 		Store:   StoreKV,
@@ -116,37 +106,23 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 			return fmt.Sprintf(
 				"WITH src AS ("+
 					"SELECT 'kv' AS kind, count(*) AS n FROM %s "+
-					"UNION ALL SELECT 'ao' AS kind, count(*) AS n FROM %s "+
+					"UNION ALL SELECT 'org' AS kind, count(*) AS n FROM %s "+
 					"UNION ALL SELECT 'st' AS kind, count(*) AS n FROM %s"+
 					") SELECT kind, sum(n) AS total FROM src GROUP BY kind ORDER BY kind",
-				itemTen.name(rep), aoTen.name(rep), st,
+				itemTen.name(rep), orgTen.name(rep), st,
 			)
 		},
 	})
 
-	// 4. Cross-store UNION (dedup) across shared & tenanted Append-Only + Stream counts.
+	// 4. Cross-store UNION (dedup) across shared & tenanted KV.
 	out = append(out, QueryAST{
-		Name:    "cross_store_union_dedup_ao_kv",
-		Store:   StoreAppendOnly,
+		Name:    "cross_store_union_dedup_kv",
+		Store:   StoreKV,
 		Ordered: true,
 		RenderFn: func(rep Rep) string {
 			return fmt.Sprintf(
-				"SELECT k AS v FROM %s WHERE s = '%s' UNION SELECT score AS v FROM %s WHERE score IS NOT NULL ORDER BY v",
-				aoShared.name(rep), appendPrefix64+"a", itemShared.name(rep),
-			)
-		},
-	})
-
-	// 5. Append-Only ZoneMap 64B boundary equality & IN across all tenants.
-	out = append(out, QueryAST{
-		Name:     "ao_tenanted_zonemap_64b_boundary",
-		Store:    StoreAppendOnly,
-		Tenanted: true,
-		Ordered:  true,
-		RenderFn: func(rep Rep) string {
-			return fmt.Sprintf(
-				"SELECT tn, k, s FROM %s WHERE s IN ('%s', '%s', '%s') ORDER BY tn, k, s",
-				aoTen.name(rep), appendPrefix63, appendPrefix64+"a", appendPrefix95+"1",
+				"SELECT tier AS v FROM %s UNION SELECT score AS v FROM %s WHERE score IS NOT NULL ORDER BY v",
+				orgShared.name(rep), itemShared.name(rep),
 			)
 		},
 	})
@@ -229,23 +205,6 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		},
 	})
 
-	// 11. Paginated single-tenant Append-Only ORDER BY at DESC (timepage reverse scan).
-	out = append(out, QueryAST{
-		Name:      "ao_tenant_paginated_time_desc",
-		Store:     StoreAppendOnly,
-		Tenanted:  true,
-		Tenant:    t1,
-		Ordered:   true,
-		Paginated: true,
-		PageSize:  3,
-		RenderFn: func(rep Rep) string {
-			return fmt.Sprintf(
-				"SELECT at, k, s FROM %s ORDER BY at DESC",
-				aoTen.name(rep),
-			)
-		},
-	})
-
 	// 12. Paginated scheduled_events pinned to NoTenant ORDER BY visible_at DESC.
 	out = append(out, QueryAST{
 		Name:      "sched_notenant_paginated_desc",
@@ -276,30 +235,16 @@ func (w *World) GenerateCrossStoreQueries() []QueryAST {
 		},
 	})
 
-	// 14. Shared Append-Only vectorized GROUP BY + scalar function.
-	out = append(out, QueryAST{
-		Name:    "ao_shared_vector_group_by",
-		Store:   StoreAppendOnly,
-		Ordered: true,
-		RenderFn: func(rep Rep) string {
-			return fmt.Sprintf(
-				"SELECT k, count(*) AS cnt, sum(n) AS sum_n, min(b) AS min_b, max(s) AS max_s FROM %s WHERE k >= -1 AND k <= 3 GROUP BY k ORDER BY k",
-				aoShared.name(rep),
-			)
-		},
-	})
-
 	return out
 }
 
 // GenerateTLPQuads generates 3-valued logic partitioning (p / NOT p / p IS NULL)
-// quads across KV and Append-Only tables, including vectorized groupColumns vs
-// row-by-row group comparisons.
+// quads across KV tables, over rows and over aggregates.
 func (w *World) GenerateTLPQuads() []TLPQuad {
 	kvShared := w.kvSharedItems
 	kvTen := w.kvTenantItems
-	aoShared := w.aoShared
-	aoTen := w.aoTenanted
+	kvOrgs := w.kvSharedOrgs
+	kvTenOrgs := w.kvTenantOrgs
 	t0 := w.tenants[0]
 
 	makeRowQuad := func(name string, store StoreKind, tb *worldTable, tn, proj, pred string) TLPQuad {
@@ -325,22 +270,22 @@ func (w *World) GenerateTLPQuads() []TLPQuad {
 		}
 	}
 
-	makeAOAggQuad := func(name string, tb *worldTable, tn, pred string) TLPQuad {
+	// makeAggQuad groups the orgs table tb by tier: the key, the count, and
+	// the sum of the ids of each group.
+	makeAggQuad := func(name string, tb *worldTable, tn, pred string) TLPQuad {
 		mk := func(where string) Twin {
 			suffix := ""
 			if where != "" {
 				suffix = " WHERE " + where
 			}
 			return Twin{
-				Indexed: fmt.Sprintf("SELECT k, count(*) AS c, sum(n) AS s FROM %s%s GROUP BY k", tb.name(RepIndexed), suffix),
-				Plain:   fmt.Sprintf("SELECT k, count(*) AS c, sum(n) AS s FROM %s%s GROUP BY k", tb.name(RepPlain), suffix),
+				Indexed: fmt.Sprintf("SELECT tier, count(*) AS c, sum(id) AS s FROM %s%s GROUP BY tier", tb.name(RepIndexed), suffix),
+				Plain:   fmt.Sprintf("SELECT tier, count(*) AS c, sum(id) AS s FROM %s%s GROUP BY tier", tb.name(RepPlain), suffix),
 			}
 		}
-		// CASE WHEN disables vecCompiler pushdown on WHERE, forcing row-by-row group.
-		fallback := fmt.Sprintf("SELECT k, count(*) AS c, sum(n) AS s FROM %s WHERE CASE WHEN k IS NOT NULL THEN TRUE ELSE TRUE END GROUP BY k", tb.name(RepIndexed))
 		return TLPQuad{
 			Name:        name,
-			Store:       StoreAppendOnly,
+			Store:       StoreKV,
 			Tenant:      tn,
 			IsAggregate: true,
 			Predicate:   pred,
@@ -348,7 +293,6 @@ func (w *World) GenerateTLPQuads() []TLPQuad {
 			TrueBranch:  mk("(" + pred + ")"),
 			FalseBranch: mk("NOT (" + pred + ")"),
 			NullBranch:  mk("(" + pred + ") IS NULL"),
-			RowFallback: fallback,
 		}
 	}
 
@@ -357,10 +301,8 @@ func (w *World) GenerateTLPQuads() []TLPQuad {
 		makeRowQuad("kv_shared_decimal_float_or", StoreKV, kvShared, "", "id, amt, ratio", "amt >= 1.00 OR ratio = -0.0e0"),
 		makeRowQuad("kv_shared_tags_and_g", StoreKV, kvShared, "", "id, g", "has_any(tags, ARRAY['x', 'z']) AND g > 2"),
 		makeRowQuad("kv_tenant_nullable_between", StoreKV, kvTen, t0, "id, score, city", "score BETWEEN 0 AND 3 OR city IN ('Osaka', 'Kyoto')"),
-		makeRowQuad("ao_shared_zonemap_boundary", StoreAppendOnly, aoShared, "", "at, k, b, s", fmt.Sprintf("s = '%s' OR b > 3", appendPrefix64+"a")),
-		makeRowQuad("ao_tenant_null_predicate", StoreAppendOnly, aoTen, t0, "at, k, b, s", "b BETWEEN 1 AND 6 AND s IS NOT NULL"),
-		makeAOAggQuad("ao_shared_vector_group_tlp", aoShared, "", "b > 4"),
-		makeAOAggQuad("ao_shared_vector_group_zonemap_tlp", aoShared, "", fmt.Sprintf("s = '%s' OR k >= 1", appendPrefix64+"a")),
-		makeAOAggQuad("ao_tenant_vector_group_tlp", aoTen, t0, "b >= 2 AND k <= 2"),
+		makeAggQuad("kv_shared_group_tlp", kvOrgs, "", "id > 1"),
+		makeAggQuad("kv_shared_group_or_tlp", kvOrgs, "", "id = 1 OR tier >= 2"),
+		makeAggQuad("kv_tenant_group_tlp", kvTenOrgs, t0, "id >= 2 AND tier <= 2"),
 	}
 }

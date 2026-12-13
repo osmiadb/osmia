@@ -155,11 +155,6 @@ func (x *Expr) Negates() (form Form, args []*Expr, ok bool) {
 	return x.negates.form, x.negates.args, true
 }
 
-// Comparison returns the comparison of the operator op, a comparison, in
-// the three-valued logic: a FormCompare expression with op gives its value
-// from the values of its operands with it.
-func Comparison(op syntax.BinaryOp) func(a, b types.Value) types.Truth { return comparisons[op] }
-
 // Type returns the static type of x, or the zero Type for NULL written alone.
 func (x *Expr) Type() types.Type { return x.typ }
 

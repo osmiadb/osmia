@@ -86,24 +86,8 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   repeated CheckDescriptor checks = 10;
-  reserved 11, 12;
-  reserved "ref_keys", "incoming_links";
-  // Whether the table is an Append-Only table. Its rows are in the Columnar
-  // Store. It has no primary key, no unique constraint, no LINK, and
-  // no AUTO_INCREMENT column, and nothing points to it.
-  //
-  // Skip: as tenant_column_id.
-  bool append_only = 13;
-  // The ID of the column of TIME INDEX of an Append-Only table, or 0 for
-  // another table.
-  //
-  // Skip: as tenant_column_id.
-  uint32 time_index_column_id = 14;
-  // The length of the TTL of an Append-Only table in microseconds, or 0
-  // when the table has no TTL.
-  //
-  // Skip: as tenant_column_id.
-  int64 ttl_interval_micros = 15;
+  reserved 11, 12, 13, 14, 15;
+  reserved "ref_keys", "incoming_links", "append_only", "time_index_column_id", "ttl_interval_micros";
   // Whether the table is a SHARED standard table readable from tenanted
   // requests on Shard 0.
   //

@@ -46,22 +46,14 @@ func (*AlterTable) bound() {}
 // bindAlterTable binds ALTER TABLE <table> <action> [IN BACKGROUND]. It
 // reads the names of the namespace and of the table, and the definition of
 // the table, through Reads, so the transaction reads the definition that it
-// changes, and conflicts with another change of it. An Append-Only table
-// first passes the rules of the actions that an Append-Only table takes, in
-// alter_ttl.go. An action whose class the action alone decides passes the
+// changes, and conflicts with another change of it. An action whose class the action alone decides passes the
 // rules of IN BACKGROUND in alter_class.go, and the binder of each other
 // action checks them with the class that it finds. Then the action binds by
 // its family into a copy of the definition: the columns, their names, their
 // defaults, and the drops of indexes and constraints in alter_columns.go,
-// the TTLs in alter_ttl.go, and the types, the fields, and the indexes and
+// and the types, the fields, and the indexes and
 // constraints that a statement adds or rebuilds in alter_types.go.
 func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
-	if s.Trail {
-		return nil, notBuilt("this server does not build ALTER TRAIL")
-	}
-	if s.Action == syntax.AlterSetSettings {
-		return nil, notBuilt("this server does not build ALTER TABLE ... SET (...)")
-	}
 	if s.Action == syntax.AlterAddLink && s.Link != nil && s.Link.Enforced {
 		return nil, notBuilt("this server does not build ENFORCED links")
 	}
@@ -70,11 +62,6 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		return nil, err
 	}
 	a := &AlterTable{Full: nsName + "." + s.Name.Name.Name, Old: t, Def: t.Clone()}
-	if t.AppendOnly {
-		if err := b.appendOnlyAction(s, a); err != nil {
-			return nil, err
-		}
-	}
 	if class, fixed := actionClass(s.Action); fixed {
 		if err := b.checkAlterClass(s, a, class); err != nil {
 			return nil, err
@@ -86,7 +73,7 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 		syntax.AlterSetDefault, syntax.AlterDropDefault, syntax.AlterDropIndex, syntax.AlterDropConstraint, syntax.AlterDropLink:
 		err = b.alterColumns(s, a)
 	case syntax.AlterSetTTL, syntax.AlterDropTTL, syntax.AlterSetColumnTTL, syntax.AlterDropColumnTTL:
-		err = b.alterTTL(s, a)
+		err = unbuiltAction(s)
 	default:
 		err = b.alterTypes(s, a)
 	}
@@ -97,7 +84,7 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 }
 
 // unbuiltAction returns the UNIMPLEMENTED error of the action of s, which
-// this server does not run.
+// this server does not run: the TTL of the table and of its columns.
 func unbuiltAction(s *syntax.AlterTable) error {
 	return notBuilt("this server does not run ALTER TABLE ... " + s.Action.String())
 }

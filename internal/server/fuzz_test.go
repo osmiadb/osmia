@@ -238,12 +238,6 @@ func FuzzDecodeParams(f *testing.F) {
 				_, err := params(st.GetParams(), "the statement 1")
 				checkDecodedValueErr(t, "params(ExecuteTxRequest)", err)
 			}
-			for _, ab := range tx.GetAppends() {
-				for _, r := range ab.GetRows() {
-					_, err := rowValues(r.GetValues(), "the row 1 of the append 1")
-					checkDecodedValueErr(t, "rowValues(ExecuteTxRequest)", err)
-				}
-			}
 		}
 
 		var arr osmiav1.ArrayValue

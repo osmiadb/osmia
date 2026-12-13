@@ -2,7 +2,6 @@ package exec
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -547,9 +546,6 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 		}
 		return scope
 	}
-	if s.Time != nil {
-		return r.scanTime(s, env, left, getAcct, fn)
-	}
 	if s.Bitmap != nil {
 		return r.scanBitmap(s, c, env, left, getAcct, fn)
 	}
@@ -572,179 +568,6 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 		}
 		return true, r.acct.Pass(size)
 	})
-}
-
-// scanTime reads the rows of the Append-Only table of s, the scan of its
-// TIME INDEX, through the transaction, which opens no cursor of the keys,
-// in the range of the time index values of its conditions, as
-// values evaluates the ranges of a key: a condition whose evaluation fails
-// narrows nothing, and a NULL bound or a condition of equality with no value
-// but NULL gives no row. A value of a condition that is not a TIMESTAMP
-// narrows nothing. The values of the conditions of equality on the indexed
-// columns let the scan skip row groups; a list of more than one value counts
-// in the account that getAcct gives.
-//
-// The scan reads the columns that the statement reads, and evaluates the
-// terms of its WHERE, by column first, as vector.go says, and then on each
-// row. A row of a scan with Time.Seq holds its sequence number after its
-// columns.
-func (r *run) scanTime(s *plan.Scan, env *bind.Env, left []types.Value, getAcct func() *account.Statement, fn func(row access.Row, size int) (bool, error)) error {
-	ts, ok, err := r.timeScan(s, env, left, getAcct)
-	if err != nil || !ok {
-		return err
-	}
-	rest := r.pushTimeWhere(s, env, &ts)
-	return access.ScanTime(r.tx, s.Table.Table, ts, s, func(row access.Row, size int) (bool, error) {
-		values := row.Values
-		if s.Time.Seq {
-			values = append(values, types.Uint64Value(row.Seq()))
-		}
-		ok, err := allHold(rest, values, env)
-		if err != nil || !ok {
-			return err == nil, err
-		}
-		more, err := fn(access.Row{Values: values}, size)
-		if err != nil || !more {
-			return false, err
-		}
-		return true, r.acct.Pass(size)
-	})
-}
-
-// timeScan returns the range of the scan s of an Append-Only table, with
-// the hints of the conditions of equality on its indexed columns, its order,
-// and the columns that the statement reads. ok is false when no row can be
-// in the range.
-func (r *run) timeScan(s *plan.Scan, env *bind.Env, left []types.Value, getAcct func() *account.Statement) (access.TimeScan, bool, error) {
-	ts, ok := timeBounds(s.Time.Time, left, env)
-	if !ok {
-		return ts, false, nil
-	}
-	def := s.Table.Def
-	for _, f := range s.Time.Filters {
-		vs, ok, err := equalValues(f.Values, left, env, getAcct, &rangeBuffer{})
-		if err != nil {
-			return ts, false, err
-		}
-		if !ok {
-			continue
-		}
-		if ts.Equal == nil {
-			ts.Equal = map[uint32][][]byte{}
-		}
-		col := def.Columns[f.Pos]
-		ts.Equal[uint32(col.ID)] = access.EqualPayloads(col, vs)
-	}
-	ts.Reverse = s.Time.Reverse
-	ts.Columns = s.Table.Reads.Positions()
-	return ts, true, nil
-}
-
-// pushTimeWhere sets the selection of ts to the terms of the WHERE of the
-// scan s that it evaluates by column, and returns the terms after them,
-// which the scan evaluates on each row.
-func (r *run) pushTimeWhere(s *plan.Scan, env *bind.Env, ts *access.TimeScan) []*bind.Expr {
-	pred, cols, rest := pushdown(s.Time.Where, len(s.Table.Def.Columns), env)
-	if pred == nil {
-		return rest
-	}
-	ts.Filter = cols
-	ts.Select = func(b *access.ColBatch) error {
-		for _, i := range b.Sel {
-			if err := r.acct.Pass(b.Bytes[i]); err != nil {
-				return err
-			}
-		}
-		return selectRows(pred, b, env)
-	}
-	return rest
-}
-
-// allHold reports whether each term of terms, the terms of an AND, is TRUE
-// for the row row. It evaluates them in their order, as AND does: it stops
-// at the first FALSE, and evaluates the terms after an UNKNOWN.
-func allHold(terms []*bind.Expr, row []types.Value, env *bind.Env) (bool, error) {
-	unknown := false
-	for _, x := range terms {
-		v, err := x.Eval(row, env)
-		switch {
-		case err != nil:
-			return false, err
-		case v.IsNull():
-			unknown = true
-		case !v.AsBool():
-			return false, nil
-		}
-	}
-	return !unknown, nil
-}
-
-// timeBounds returns the range of the time index values that the conditions
-// tc, or nil for none, give for the row left, in the environment env, as
-// scanTime says. ok is false when no row can be in the range.
-func timeBounds(tc *plan.Column, left []types.Value, env *bind.Env) (ts access.TimeScan, ok bool) {
-	ts = access.FullTimeScan
-	if tc == nil {
-		return ts, true
-	}
-	// micros returns the microseconds of the value of x. valid is false when
-	// the evaluation fails or gives no TIMESTAMP: the condition then
-	// narrows nothing.
-	micros := func(x *bind.Expr) (m int64, valid, null bool) {
-		v, err := x.Eval(left, env)
-		switch {
-		case err != nil || (!v.IsNull() && v.Kind() != types.Timestamp):
-			return 0, false, false
-		case v.IsNull():
-			return 0, true, true
-		}
-		return v.AsTimestamp().Micros(), true, false
-	}
-	for _, xs := range tc.Equal {
-		lo, hi, some, valid := int64(math.MaxInt64), int64(math.MinInt64), false, true
-		for _, x := range xs {
-			m, ok, null := micros(x)
-			if !ok {
-				valid = false
-				break
-			}
-			if !null {
-				lo, hi, some = min(lo, m), max(hi, m), true
-			}
-		}
-		switch {
-		case !valid:
-			continue
-		case !some:
-			return ts, false
-		}
-		ts.Lo, ts.Hi = max(ts.Lo, lo), min(ts.Hi, hi)
-	}
-	for _, b := range tc.Lower {
-		m, valid, null := micros(b.Value)
-		switch {
-		case !valid:
-			continue
-		case null, !b.Inclusive && m == math.MaxInt64:
-			return ts, false
-		case !b.Inclusive:
-			m++
-		}
-		ts.Lo = max(ts.Lo, m)
-	}
-	for _, b := range tc.Upper {
-		m, valid, null := micros(b.Value)
-		switch {
-		case !valid:
-			continue
-		case null, !b.Inclusive && m == math.MinInt64:
-			return ts, false
-		case !b.Inclusive:
-			m--
-		}
-		ts.Hi = min(ts.Hi, m)
-	}
-	return ts, true
 }
 
 func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, fn func(row access.Row, size int) (bool, error)) error {

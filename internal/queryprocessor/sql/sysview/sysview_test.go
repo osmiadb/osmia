@@ -36,13 +36,6 @@ type state struct {
 
 func newState() *state { return &state{keys: map[string][]byte{}, rowIDs: map[string]uint64{}} }
 
-func (s *state) Append(*catalog.Table, []txn.Appended) error { return nil }
-func (s *state) ScanColumnar(*catalog.Table, txn.ColumnarScan, func(txn.ColumnarBatch) error) error {
-	return nil
-}
-func (s *state) TruncateColumnar(*catalog.Table, tenant.ID) error { return nil }
-func (s *state) PurgeColumnar(tenant.ID) error                    { return nil }
-
 func (s *state) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return s.get(key) }
 
 func (s *state) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
@@ -427,9 +420,9 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 		sizes[name] = size
 	}
 	want := []string{
-		fmt.Sprintf("'billing' | 'invoices' | NULL | 1 | %d | 'STANDARD' | NULL | NULL | FALSE", sizes["invoices"].Bytes),
-		fmt.Sprintf("'public' | 'accounts' | 'tn' | 3 | %d | 'STANDARD' | NULL | NULL | FALSE", sizes["accounts"].Bytes),
-		"'public' | 'empty' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | FALSE",
+		fmt.Sprintf("'billing' | 'invoices' | NULL | 1 | %d | FALSE", sizes["invoices"].Bytes),
+		fmt.Sprintf("'public' | 'accounts' | 'tn' | 3 | %d | FALSE", sizes["accounts"].Bytes),
+		"'public' | 'empty' | NULL | 0 | 0 | FALSE",
 	}
 	if got := read(t, systemviews.Tables, c); !slices.Equal(got, want) || sizes["invoices"].Bytes == 0 {
 		t.Errorf("system.tables has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -634,9 +627,9 @@ func TestSystemLookupAggregatesTableSizesAcrossShards(t *testing.T) {
 
 	got := read(t, systemviews.Tables, c)
 	want := []string{
-		fmt.Sprintf("'billing' | 'invoices' | NULL | %d | %d | 'STANDARD' | NULL | NULL | FALSE", s0.Rows, s0.Bytes),
-		fmt.Sprintf("'public' | 'accounts' | 'tn' | %d | %d | 'STANDARD' | NULL | NULL | FALSE", s1.Rows+s2.Rows, s1.Bytes+s2.Bytes),
-		"'public' | 'empty' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | FALSE",
+		fmt.Sprintf("'billing' | 'invoices' | NULL | %d | %d | FALSE", s0.Rows, s0.Bytes),
+		fmt.Sprintf("'public' | 'accounts' | 'tn' | %d | %d | FALSE", s1.Rows+s2.Rows, s1.Bytes+s2.Bytes),
+		"'public' | 'empty' | NULL | 0 | 0 | FALSE",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("system.tables with SystemLookup =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -705,8 +698,8 @@ func TestNominalTypesLinksSharedAndAutoIndexesInSystemViews(t *testing.T) {
 			"'public' | 'task_id' | 'UUID'",
 		}},
 		{systemviews.Tables, []string{
-			"'billing' | 'orders' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | FALSE",
-			"'public' | 'plans' | NULL | 0 | 0 | 'STANDARD' | NULL | NULL | TRUE",
+			"'billing' | 'orders' | NULL | 0 | 0 | FALSE",
+			"'public' | 'plans' | NULL | 0 | 0 | TRUE",
 		}},
 		{systemviews.Columns, []string{
 			"'billing' | 'orders' | 'id' | 1 | 'public.task_id' | NULL | NULL | FALSE",

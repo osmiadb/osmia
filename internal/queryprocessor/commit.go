@@ -47,8 +47,8 @@ type conflictError struct {
 // the read r: the table or the Stream of the read, the key of the read of a
 // table, the columns that narrow its range, and its path, and, when b is not
 // nil, the index of the part of the batch b that made the read: stepIndex
-// for a statement, appendIndex for a structured AppendBatch, and emitIndex
-// for a structured Emit. A batch sends its parts in one request, so the
+// for a statement, emitIndex for a structured Emit, and settlementIndex for
+// a structured Settlement. A batch sends its parts in one request, so the
 // index tells the client which part it is. An interactive transaction sends
 // one statement at a time, and its errors have no index: b is nil. The read
 // of a definition has the object alone. The read of the events of a Stream
@@ -147,8 +147,6 @@ func conflictRead(r txn.Conflicted) string {
 		return "the read of " + table + " by the unique constraint " + n.KeyName
 	case access.KeyTypeIndex:
 		return "the read of " + table + " by the index " + n.KeyName
-	case access.KeyTypeTimeIndex:
-		return "the read of " + table + " by its TIME INDEX"
 	}
 	return "the read of " + table
 }

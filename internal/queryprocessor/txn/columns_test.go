@@ -40,10 +40,6 @@ func (r *changeRecorder) Rows(_ Rows, def *catalog.Table, changes []RowChange, _
 	return nil
 }
 
-func (*changeRecorder) Append(_, _ *catalog.Table, _ string, value []byte) ([]byte, error) {
-	return value, nil
-}
-
 func (*changeRecorder) Counter(*catalog.Table, []byte) (bool, error) { return true, nil }
 
 func (*changeRecorder) Truncation(_, _ *catalog.Table) error { return nil }

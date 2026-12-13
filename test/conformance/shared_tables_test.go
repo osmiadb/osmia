@@ -30,7 +30,6 @@ func TestSharedTablesReadAfterWriteAndAccessControl(t *testing.T) {
 			for _, badDDL := range []string{
 				"CREATE TABLE sh_dup (id INT64, SHARED, SHARED, PRIMARY KEY (id))",
 				"CREATE TABLE sh_both (tn STRING, id INT64, TENANT KEY (tn), SHARED, PRIMARY KEY (id))",
-				"CREATE APPEND ONLY TABLE sh_ao (ts TIMESTAMP, v INT64, TIME INDEX (ts), SHARED)",
 			} {
 				got := cl.executeTx(t, sqlBatch(badDDL))
 				wantError(t, badDDL, got, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "0"})

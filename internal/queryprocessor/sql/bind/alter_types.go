@@ -171,7 +171,7 @@ func zonesDiffer(a, b types.Type) bool {
 
 // setDataType binds ALTER COLUMN <column> SET DATA TYPE <type>. The change
 // of the type is one of typeChange, of its class. A column of the primary
-// key, of TENANT KEY, of TIME INDEX, or with AUTO_INCREMENT does not come
+// key, of TENANT KEY, or with AUTO_INCREMENT does not come
 // to allow NULL, which fails with INVALID_REQUEST. The type of the column
 // of the primary key that a REF points to does not change, which fails with
 // DEPENDENTS_EXIST. A REF that turns into the type of its key loses its key
@@ -190,10 +190,6 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 	c, err := changeOf(col, to, a.Full)
 	if err != nil {
 		return err
-	}
-	if a.Def.AppendOnly && col.ID == a.Def.TimeIndexColumn && !c.nominalSwitch {
-		//msgcheck:allow the message holds the names of a table and a column, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ALTER TABLE ... %s of the Append-Only table %s: the column %s is the column of TIME INDEX, which orders the rows and does not change", s.Action, a.Full, col.Name))
 	}
 	if err := b.checkAlterClass(s, a, c.class()); err != nil {
 		return err
@@ -227,8 +223,7 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 
 // keepsNotNull fails with INVALID_REQUEST when col, a column of t, which
 // is the table full, is a column that never holds NULL: a column of the
-// primary key, of TENANT KEY, or of TIME INDEX, or an AUTO_INCREMENT
-// column.
+// primary key or of TENANT KEY, or an AUTO_INCREMENT column.
 func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 	var what string
 	switch {
@@ -236,8 +231,6 @@ func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 		what = "a column of the primary key"
 	case col.ID == t.TenantColumn:
 		what = "the column of TENANT KEY"
-	case col.ID == t.TimeIndexColumn:
-		what = "the column of TIME INDEX"
 	case col.AutoIncrement:
 		what = "an AUTO_INCREMENT column"
 	default:

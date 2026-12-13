@@ -242,16 +242,6 @@ func TestTableValidationRejectsInvalidSharedLinksAndIndexes(t *testing.T) {
 		t.Error("Shared + TenantColumn encoded without error")
 	}
 
-	// Shared + AppendOnly rejected.
-	ao := NewTable(401)
-	ao.AppendOnly = true
-	_, _ = ao.AddColumn("ts", types.Of(types.Timestamp))
-	ao.TimeIndexColumn = 1
-	ao.Shared = true
-	if _, err := EncodeDescriptor(ao); err == nil {
-		t.Error("Shared + AppendOnly encoded without error")
-	}
-
 	// Link colliding with column name rejected on encode.
 	c := accounts(t, 402)
 	if _, err := c.AddLink("owner", []ColumnID{2}, 400, "public", "p"); err != nil {

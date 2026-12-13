@@ -24,8 +24,7 @@
 // are in node.go (the function of a node, and the nodes that no area owns),
 // scan.go, stream.go, join.go, and sort.go. stream.go also runs the
 // statements on the Streams, consumer_dml.go the settlements of the
-// deliveries, and append.go appends the rows of an INSERT and of a
-// structured AppendBatch to an Append-Only table.
+// deliveries.
 //
 // A statement counts the rows that it holds in the account of the
 // statement: the rows that it sorts, the changes of an UPDATE, the rows that

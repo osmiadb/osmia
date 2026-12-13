@@ -138,10 +138,6 @@ type serverLife struct {
 	// flipValue makes engineFlip change a bit of the value of the row of
 	// flipTable, instead of a bit of any data file.
 	flipValue bool
-	// columnarFlip changes one bit of a part of the Columnar Store before
-	// the life starts, as engineFlip changes a file of the storage engine.
-	// It needs restore.
-	columnarFlip *Flip
 	// streamFlip changes one bit of a segment file of the Stream Store before
 	// the life starts. streamReadFlip changes one ASCII payload bit of a live
 	// event in keepStream after the server starts, exercising ReadPosition
@@ -156,10 +152,6 @@ type serverLife struct {
 	compactLoad   bool
 	compactStream bool
 	streamSeed    bool
-	// partRows makes a life with load send the batch txLoad.partRows after
-	// the workers, so that its stop leaves rows of an Append-Only table in a
-	// part of the Columnar Store.
-	partRows bool
 	// clockAt, when it is not zero, stops the clock of the operating
 	// system, as the server reads it, at this time before the server opens
 	// its storage. It needs the test-only build.
@@ -281,7 +273,7 @@ func runServerFault(ctx context.Context, root string, run serverRun) (*Result, i
 		return nil, 0, fmt.Errorf("run the seed %s on a server, kept in %s: %w", run.seed, dir, err)
 	}
 	injected := res.Killed + jumps
-	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneColumnarByteChanged, SceneStreamByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
+	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneStreamByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
 		injected += int(res.Scenes[name])
 	}
 	if len(res.Violations) == 0 {
@@ -409,14 +401,6 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			changed, flipped = &c, &c.change
 			res.Scenes[SceneEngineByteChanged]++
 		}
-		if life.columnarFlip != nil {
-			c, err := flipColumnar(filepath.Join(l.dataDir, serverShardsDir), *life.columnarFlip)
-			if err != nil {
-				return 0, fmt.Errorf("change a bit of a part of the columnar store before life %d: %w", i, err)
-			}
-			changed, flipped = &c, &c.change
-			res.Scenes[SceneColumnarByteChanged]++
-		}
 		if life.streamFlip != nil {
 			c, err := flipStream(filepath.Join(l.dataDir, serverShardsDir), *life.streamFlip)
 			if err != nil {
@@ -494,8 +478,6 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 					res.Scenes[SceneKillInFlush]++
 				case f.Kill && f.Step == StepMerge:
 					res.Scenes[SceneKillInMerge]++
-				case f.Kill && f.Step == StepColumnarFlush:
-					res.Scenes[SceneKillInMemPartFlush]++
 				}
 			}
 			for _, name := range storeKillScenes(life.disk) {
@@ -609,7 +591,7 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 		if loadErr == nil {
 			loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
 		}
-		if loadErr == nil && (life.engineFlip != nil || life.columnarFlip != nil || life.streamFlip != nil || life.streamReadFlip != nil) {
+		if loadErr == nil && (life.engineFlip != nil || life.streamFlip != nil || life.streamReadFlip != nil) {
 			// A changed bit that no request of the life read can land in the
 			// stop that SIGTERM begins: the checkpoint of that stop writes
 			// each shard that an entry of the life changed, and a step after
@@ -878,30 +860,10 @@ func (l *serverLives) load(ctx context.Context, p *serverProcess, life serverLif
 			}
 		}
 	}
-	if life.partRows {
-		if err := l.sendPartRows(ctx, p); err != nil {
-			return 0, err
-		}
-	}
 	if !fault {
 		return 0, nil
 	}
 	return 0, l.fill(ctx, p, life, injected)
-}
-
-// sendPartRows sends the batch txLoad.partRows to the server process p,
-// and returns an error when the batch does not succeed.
-func (l *serverLives) sendPartRows(ctx context.Context, p *serverProcess) error {
-	before := len(l.rec.history())
-	if err := sendAll(ctx, p.addr, EntryGRPC, 0, l.driver(), []txOp{l.plan.partRows}, l.rec); err != nil {
-		return err
-	}
-	for _, ev := range l.rec.history()[before:] {
-		if ev.Type != typeInvoke && ev.Type != typeStep && ev.Type != string(OK) {
-			return fmt.Errorf("the batch of the rows of a part of the columnar store did not succeed: %s", ev.Error)
-		}
-	}
-	return nil
 }
 
 // fill sends the batches after the workers of the load to the server
@@ -946,75 +908,11 @@ func (l *serverLives) fill(ctx context.Context, p *serverProcess, life serverLif
 }
 
 // fillerOpFor returns a targeted filler batch for store-specific disk faults
-// so background merges, rewrites, and stream writes/compactions always land
-// quickly without hitting fillerLimit.
+// so stream writes and compactions always land quickly without hitting
+// fillerLimit.
 func (l *serverLives) fillerOpFor(life serverLife, i int) txOp {
 	for _, f := range life.disk {
-		switch f.Step {
-		case StepColumnarMerge:
-			at := aoDays[0].Add(time.Duration(i+1) * time.Millisecond)
-			return txOp{
-				method: MethodExecuteTx,
-				steps: []Step{
-					{
-						SQL:    "INSERT INTO " + aoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
-						Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("m", 2400))},
-					},
-					markerStep(fillerMarkers + int64(i)),
-				},
-			}
-		case StepColumnarRewrite:
-			tn0 := l.plan.tenants[0]
-			ao := newAppendLoad(l.plan.tenants)
-			at := tnaoTimes[0].Add(time.Duration(i+1) * time.Millisecond)
-			switch i % 4 {
-			case 0:
-				return txOp{
-					method: MethodExecuteTx,
-					tenant: ao.tenants[0],
-					steps: []Step{
-						{
-							SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
-							Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("r", 1500))},
-						},
-						markerStepIn(ao.tenants[0], fillerMarkers+int64(i)),
-					},
-				}
-			case 1:
-				return txOp{
-					method: MethodExecuteTx,
-					tenant: ao.tenants[1],
-					steps: []Step{
-						{
-							SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
-							Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("r", 1500))},
-						},
-						markerStepIn(ao.tenants[1], fillerMarkers+int64(i)),
-					},
-				}
-			case 2:
-				return txOp{
-					method: MethodExecuteTx,
-					tenant: tn0,
-					steps: []Step{
-						{
-							SQL:    "INSERT INTO " + tnaoTable + " (at, k, x, w, note) VALUES (?, ?, 1.0, ?, NULL)",
-							Params: []Value{TimestampValue(at.Unix(), int32(at.Nanosecond())), Int64Value(int64(i)), StringValue(strings.Repeat("r", 1500))},
-						},
-						markerStepIn(tn0, fillerMarkers+int64(i)),
-					},
-				}
-			default:
-				return txOp{
-					method: MethodExecuteTx,
-					tenant: ao.tenants[0],
-					steps: []Step{
-						{SQL: "PURGE TENANT ?", Params: []Value{StringValue(ao.tenants[0])}},
-						markerStepIn(ao.tenants[0], fillerMarkers+int64(i)),
-					},
-				}
-			}
-		case StepStreamCompact:
+		if f.Step == StepStreamCompact {
 			return streamCompactCheckpointOp(i + 1)
 		}
 		if f.Step == "" && f.File == ".seg" {

@@ -17,15 +17,11 @@ const (
 	// transaction that wrote the table ran: the leader builds the writes of
 	// the rows of the transaction again with the new definition.
 	SceneAlterRowsBuiltAgain = "alter_rows_built_again"
-	// SceneAlterAppendsBuiltAgain is an ALTER TABLE of an Append-Only table
-	// that committed while a transaction that appended rows to it ran: the
-	// leader builds the appends again with the new definition.
-	SceneAlterAppendsBuiltAgain = "alter_appends_built_again"
 )
 
 // AlterPortScenes are the scenes of the online changes of the definitions
 // that a server process of the test-only build counts.
-var AlterPortScenes = []string{SceneAlterRowsBuiltAgain, SceneAlterAppendsBuiltAgain}
+var AlterPortScenes = []string{SceneAlterRowsBuiltAgain}
 
 // The scenes of the online changes of the definitions that the harness
 // counts from the history and from the committed entries.
@@ -65,13 +61,6 @@ const (
 	// committed transaction before the kill is an ALTER TABLE, after which
 	// the next life starts on the state and the checks run.
 	SceneKillAfterAlter = "kill_after_alter"
-	// The scenes of the appends to an Append-Only table that a worker sent
-	// while ALTER TABLE ADD COLUMN, DROP COLUMN, SET TTL, or DROP TTL of the
-	// table ran, and that committed, as the change did.
-	SceneAppendsAcrossAddColumn  = "appends_across_add_column"
-	SceneAppendsAcrossDropColumn = "appends_across_drop_column"
-	SceneAppendsAcrossSetTTL     = "appends_across_set_ttl"
-	SceneAppendsAcrossDropTTL    = "appends_across_drop_ttl"
 )
 
 // AlterSceneNames are the scenes of the online changes of the definitions.
@@ -81,7 +70,6 @@ var AlterSceneNames = slices.Concat(AlterPortScenes, []string{
 	SceneDropColumnReadOnly, SceneDropColumnDisjointWrite, SceneDropColumnWriteRejected, SceneDropColumnReadWriteConflict,
 	SceneUsedPartWriteConflict, SceneUnusedPartWriteCommit, SceneWritesAcrossPartChange,
 	SceneAlterAborted, SceneKillAfterAlter,
-	SceneAppendsAcrossAddColumn, SceneAppendsAcrossDropColumn, SceneAppendsAcrossSetTTL, SceneAppendsAcrossDropTTL,
 })
 
 // straddleScenes holds the scene of a Transaction of each kind that ended as
@@ -125,33 +113,6 @@ func countAlterScenes(ops []Op, c *txChecker, killed []int) Scenes {
 			}) {
 				s[SceneWritesAcrossPartChange]++
 			}
-		}
-		if op.Outcome != OK || len(alters) != 1 {
-			continue
-		}
-		target := alters[0].Name.Name.Name
-		if target != altAppend && target != altTenantAppend {
-			continue
-		}
-		var scene string
-		//exhaustive:ignore
-		switch alters[0].Action {
-		case syntax.AlterAddColumn:
-			scene = SceneAppendsAcrossAddColumn
-		case syntax.AlterDropColumn:
-			scene = SceneAppendsAcrossDropColumn
-		case syntax.AlterSetTTL:
-			scene = SceneAppendsAcrossSetTTL
-		case syntax.AlterDropTTL:
-			scene = SceneAppendsAcrossDropTTL
-		default:
-			continue
-		}
-		if slices.ContainsFunc(ops, func(other Op) bool {
-			return other.Request != nil && other.Request.Life == op.Request.Life && other.Outcome == OK && appendsTo(other, target) &&
-				other.Invoked < op.Ended && op.Invoked < other.Ended
-		}) {
-			s[scene]++
 		}
 	}
 	s[SceneKillAfterAlter] += countKillsAfterAlter(c, killed)
@@ -203,22 +164,6 @@ func writesRows(op Op, name string) bool {
 			return s.Table.Name.Name == name
 		}
 		return false
-	})
-}
-
-// appendsTo reports whether op appends rows to the Append-Only table name:
-// with an AppendBatch, or with an INSERT.
-func appendsTo(op Op, name string) bool {
-	if slices.ContainsFunc(op.Request.Appends, func(a AppendBatch) bool { return a.Table == name }) {
-		return true
-	}
-	return slices.ContainsFunc(op.Request.Steps, func(st Step) bool {
-		p, err := syntax.Parse(st.SQL)
-		if err != nil {
-			return false
-		}
-		ins, ok := p.Statement.(*syntax.Insert)
-		return ok && ins.Table.Name.Name == name
 	})
 }
 

@@ -610,7 +610,7 @@ func (c *txChecker) mustReadRecord(i int, e keyEpoch, shard string, lower, upper
 }
 
 // diffReplay compares a replayed response got against the first response want
-// for method: full diffResponses (Results, AppendCounts, Emits) for ExecuteTx,
+// for method: full diffResponses (Results, Emits) for ExecuteTx,
 // and exact Emits comparison for Transaction (which returns no step Results on
 // replay).
 func diffReplay(method string, want, got *Response) string {

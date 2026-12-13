@@ -261,7 +261,7 @@ func recordExplainFeatures(t *testing.T, p *queryprocessor.Processor, sql string
 	hopBases := map[string]bool{}
 	for _, r := range rows {
 		keyType := r[3].AsString()
-		path := r[7].AsString()
+		path := r[6].AsString()
 		rangeCols := r[5].Elems()
 		hopBase, _, isHop := strings.Cut(path, ".")
 		switch keyType {

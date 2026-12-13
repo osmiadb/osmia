@@ -290,11 +290,6 @@ type batchRun struct {
 	// droppedStreams holds the names of the Streams that the statements
 	// drop.
 	droppedStreams map[string]bool
-	// appended holds the rows that the statements append to the
-	// Append-Only tables, and colDeletes the deletions of their rows, in
-	// their order (appendcheck.go).
-	appended   []appendedBy
-	colDeletes []logentry.ColumnarDelete
 	// wrong holds what the entry lacks for the statements to run.
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
@@ -751,18 +746,6 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 		if !t.HasTenant() {
 			continue
 		}
-		if t.AppendOnly {
-			// The rows of an Append-Only table are in the Columnar Store:
-			// the purge deletes them with a Columnar deletion, and the
-			// counter of their sequence numbers with a range.
-			seq, err := keyspace.ColumnarSeqSpan(uint64(id), scope)
-			if err != nil {
-				return nil, err
-			}
-			spans = append(spans, seq)
-			b.colDeletes = append(b.colDeletes, logentry.ColumnarDelete{TableID: uint64(id), HasTenant: true, Tenant: tn})
-			continue
-		}
 		ts, err := tenantSpans(t, tn)
 		if err != nil {
 			return nil, err
@@ -966,14 +949,6 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			return nil, err
 		}
 		tn := b.tenant
-		if t.AppendOnly {
-			d := logentry.ColumnarDelete{TableID: uint64(t.ID)}
-			if tn != "" && t.HasTenant() {
-				d.HasTenant, d.Tenant = true, tn
-			}
-			b.colDeletes = append(b.colDeletes, d)
-			return nil, nil
-		}
 		spans, err := truncateSpans(t, tn)
 		if err != nil {
 			return nil, err
@@ -1002,16 +977,6 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 			return nil, err
 		}
 		qr := b.queries(params)
-		if t.AppendOnly {
-			if len(s.Returning) > 0 {
-				return nil, notRunForm("INSERT into an Append-Only table with RETURNING")
-			}
-			tuples, err := insertTuples(t, s, qr.ev)
-			if err != nil {
-				return nil, err
-			}
-			return nil, b.appendTuples(t, s.Columns, tuples)
-		}
 		inserted, err := b.insertRows(t, s, qr.ev)
 		if err != nil {
 			return nil, err

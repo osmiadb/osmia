@@ -94,11 +94,10 @@ func TestBindCreateTableSharedValidation(t *testing.T) {
 		t.Fatalf("CREATE TABLE ... SHARED got %T (Shared=%v), want *CreateTable with Shared=true", st, ct != nil && ct.Def.Shared)
 	}
 
-	// Reject duplicate SHARED, SHARED + TENANT KEY, and SHARED + APPEND ONLY.
+	// Reject duplicate SHARED and SHARED + TENANT KEY.
 	for _, sql := range []string{
 		"CREATE TABLE dup_sh (id INT64, SHARED, SHARED, PRIMARY KEY (id))",
 		"CREATE TABLE both_sh (tn STRING, id INT64, TENANT KEY (tn), SHARED, PRIMARY KEY (id))",
-		"CREATE APPEND ONLY TABLE ao_sh (ts TIMESTAMP, v INT64, TIME INDEX (ts), SHARED)",
 	} {
 		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.InvalidRequest {
 			t.Errorf("bind %q = %v, want INVALID_REQUEST", sql, err)

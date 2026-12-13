@@ -48,12 +48,7 @@ func storeStopScenes(want string, disk []DiskFault) []string {
 	}
 	var out []string
 	for _, f := range disk {
-		switch f.Step {
-		case StepColumnarMerge:
-			out = append(out, SceneStopOnColumnarMergeFailure)
-		case StepColumnarRewrite:
-			out = append(out, SceneStopOnColumnarRewriteFailure)
-		case StepStreamCompact:
+		if f.Step == StepStreamCompact {
 			out = append(out, SceneStopOnStreamCompactFailure)
 		}
 		if f.Step == "" && f.File == ".seg" && (f.Op == DiskSync || (f.Op == DiskWrite && f.Errno == syscall.EIO)) {
@@ -68,15 +63,7 @@ func storeStopScenes(want string, disk []DiskFault) []string {
 func storeKillScenes(disk []DiskFault) []string {
 	var out []string
 	for _, f := range disk {
-		if !f.Kill {
-			continue
-		}
-		switch f.Step {
-		case StepColumnarMerge:
-			out = append(out, SceneKillInColumnarMerge)
-		case StepColumnarRewrite:
-			out = append(out, SceneKillInColumnarRewrite)
-		case StepStreamCompact:
+		if f.Kill && f.Step == StepStreamCompact {
 			out = append(out, SceneKillInStreamCompact)
 		}
 	}

@@ -397,11 +397,6 @@ names {
   description: "The leader builds the writes of the rows of a transaction again with a catalog in which an `ALTER TABLE` that committed after the snapshot of the transaction changed the definition of a table that the transaction wrote"
 }
 names {
-  name: "alter_appends_built_again"
-  port: PORT_SCENE
-  description: "The leader builds the appends of a transaction to an Append-Only table again with a catalog in which an `ALTER TABLE` that committed after the snapshot of the transaction changed the definition of the table"
-}
-names {
   name: "ack_after_expiry"
   port: PORT_DEFECT
   description: "A settlement of a delivery whose `ack_wait` passed still takes effect, so a stale receipt settles an event that waits for a redelivery"
@@ -482,3 +477,4 @@ names {
   description: "`REDRIVE CONSUMER` moves an event back from the DLQ with the `redrive_count` that it had in the DLQ, so the count misses the `REDRIVE`"
 }
 retired: "reclaim_hold"
+retired: "alter_appends_built_again"

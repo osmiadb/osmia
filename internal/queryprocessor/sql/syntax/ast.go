@@ -669,7 +669,7 @@ const (
 	NullsLast
 )
 
-// Insert is INSERT, into a table or trail or into dead_letters(<target>).
+// Insert is INSERT, into a table or into dead_letters(<target>).
 type Insert struct {
 	At int
 	// The statement has either Table or DeadLetters.
@@ -734,14 +734,10 @@ type Delete struct {
 	InBackground bool
 }
 
-// CreateTable is CREATE TABLE, CREATE APPEND ONLY TABLE, or CREATE TRAIL.
+// CreateTable is CREATE TABLE.
 type CreateTable struct {
-	At          int
-	IfNotExists bool
-	// Trail is true for CREATE TRAIL.
-	Trail bool
-	// AppendOnly is true for CREATE APPEND ONLY TABLE and CREATE TRAIL.
-	AppendOnly    bool
+	At            int
+	IfNotExists   bool
 	TrailingScope bool
 	Name          *ObjectName
 	Columns       []*ColumnDef
@@ -750,26 +746,12 @@ type CreateTable struct {
 	Links         []*LinkDef
 	// Shares holds the byte offsets of SHARED declarations in CREATE TABLE.
 	Shares []int
-	// TenantKeys are the columns of the TENANT KEY declarations, TimeIndexes
-	// the columns of the TIME INDEX declarations, TimeKeys the columns of
-	// TIME KEY declarations, DedupKeys the column lists of DEDUP KEY
-	// declarations, and SubjectKeys the columns of SUBJECT KEY declarations,
-	// in their order.
-	TenantKeys  []*Ident
-	TimeIndexes []*Ident
-	TimeKeys    []*Ident
-	DedupKeys   [][]*Ident
-	SubjectKeys []*Ident
+	// TenantKeys are the columns of the TENANT KEY declarations, in their
+	// order.
+	TenantKeys []*Ident
 	// InTupleTTLs holds the expressions of TTL (<expression>) elements
 	// inside the parentheses of CREATE TABLE, in their order.
 	InTupleTTLs []Expr
-	// TTL is the expression of TTL after the columns, and nil when the
-	// statement has none. TTLAt is the offset of the word TTL.
-	TTL   Expr
-	TTLAt int
-	// Settings holds the WITH (<setting>, ...) settings of CREATE APPEND
-	// ONLY TABLE or CREATE TRAIL, or nil when the statement writes none.
-	Settings []*Setting
 }
 
 // LinkDef defines a link: LINK <name> (<column>, ...) TO <table> [ENFORCED].
@@ -833,11 +815,9 @@ type Constraint struct {
 	CheckText string
 }
 
-// DropTable is DROP TABLE or DROP TRAIL.
+// DropTable is DROP TABLE.
 type DropTable struct {
-	At int
-	// Trail is true for DROP TRAIL.
-	Trail    bool
+	At       int
 	IfExists bool
 	Name     *ObjectName
 	Cascade  bool
@@ -860,11 +840,9 @@ type DropType struct {
 	Cascade  bool
 }
 
-// TruncateTable is TRUNCATE TABLE or TRUNCATE TRAIL.
+// TruncateTable is TRUNCATE TABLE.
 type TruncateTable struct {
-	At int
-	// Trail is true for TRUNCATE TRAIL.
-	Trail bool
+	At    int
 	Table *ObjectName
 }
 
@@ -943,14 +921,8 @@ func (n *Delete) Kind() statements.Kind {
 	return statements.Delete
 }
 
-// Kind returns statements.CreateTable, or statements.CreateAppendOnlyTable
-// for CREATE APPEND ONLY TABLE and CREATE TRAIL.
-func (n *CreateTable) Kind() statements.Kind {
-	if n.AppendOnly {
-		return statements.CreateAppendOnlyTable
-	}
-	return statements.CreateTable
-}
+// Kind returns statements.CreateTable.
+func (*CreateTable) Kind() statements.Kind { return statements.CreateTable }
 
 // Kind returns statements.DropTable.
 func (*DropTable) Kind() statements.Kind { return statements.DropTable }

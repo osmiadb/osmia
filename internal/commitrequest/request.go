@@ -6,9 +6,8 @@
 // A commit request holds what a transaction read, what it wrote, and its
 // outcome. The ranges are opaque bytes: the Adjudicator compares them, and
 // reads no key. The values that the commit order fixes are marks, which the
-// Adjudicator fills, the sequence numbers of the rows of the appends to
-// Append-Only tables, and the sequence numbers and the times of the events
-// of the Streams, which the Adjudicator gives.
+// Adjudicator fills, and the sequence numbers and the times of the events of
+// the Streams, which the Adjudicator gives.
 //
 // The test-only build gives fewer events in the entry of a SEEK and in a
 // step of a backfill (MaxSeekEvents, MaxBackfilledEvents), so that the
@@ -52,15 +51,6 @@ type Request struct {
 	// when deciding the commit, emits canonical TablePut or TableDelete
 	// mutations, and records Point(Key) in the conflict history.
 	BitmapEdits []BitmapEdit
-	// ColumnarDeletes and ExpireColumnarParts are the deletions of rows of
-	// Append-Only tables, and ColumnarAppends are the appends of rows to
-	// them. The entry has them after Mutations, the marks, and the bitmap
-	// chunks, in this order: the deletions, the expiries, and then each
-	// append with the counters of its sequence numbers. So the rows of an
-	// append are after a deletion of the same entry.
-	ColumnarDeletes     []logentry.ColumnarDelete
-	ExpireColumnarParts []logentry.ExpireColumnarParts
-	ColumnarAppends     []ColumnarAppend
 	// StreamOps are the operations on the Streams of the shard, in the
 	// order in which the transaction ran them: each a StreamEmit, a
 	// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote,
@@ -71,7 +61,7 @@ type Request struct {
 	// when it decides the commit, so it gives the events their sequence
 	// numbers and times in the order of the LSNs, and checks the limits of
 	// the Streams on the state of the commit. The entry has their writes
-	// after the Columnar mutations.
+	// after Mutations, the marks, and the bitmap chunks.
 	StreamOps []StreamOp
 	// Finalize, when it is not nil, runs when the Adjudicator has decided
 	// that the request commits, and has given the events of StreamOps their
@@ -98,13 +88,12 @@ type Request struct {
 }
 
 // NoWrite reports whether the outcome of r is no write: r has no mutation,
-// no mark, no bitmap edit, and no Columnar deletion, expiry, or append. Such
+// no mark, no bitmap edit, and no operation on a Stream. Such
 // a request gets the conflict check only, and makes no entry. The outcome of
 // a transaction that failed is no write, so that the failure is returned
 // only when what the transaction read is still current.
 func (r Request) NoWrite() bool {
 	return len(r.Mutations) == 0 && len(r.Marks) == 0 && len(r.BitmapEdits) == 0 &&
-		len(r.ColumnarDeletes) == 0 && len(r.ExpireColumnarParts) == 0 && len(r.ColumnarAppends) == 0 &&
 		len(r.StreamOps) == 0
 }
 
@@ -524,19 +513,6 @@ type AssignedEmit struct {
 	Receipt string
 }
 
-// ColumnarAppend is an append of rows to an Append-Only table whose sequence
-// numbers the commit order fixes. The Adjudicator gives the rows the
-// numbers after the highest number of the counter at SeqKey, a key of the
-// kind columnar_seq of the table and the tenant of the append, when it
-// decides the commit. It sets FirstSeq of the append, and the entry writes
-// the counter at SeqKey with the number of the last row. So the appends of
-// one counter get numbers that do not overlap and grow in the order of the
-// LSNs, and an append reads nothing and conflicts with no other append.
-type ColumnarAppend struct {
-	SeqKey []byte
-	logentry.ColumnarAppend
-}
-
 // BitmapEdit applies bit sets and clears (offsets 0..4095) to one 4,096-bit
 // forward bitmap index chunk at Key.
 type BitmapEdit struct {
@@ -560,8 +536,7 @@ type KeyValue struct {
 // ReadChunk reads the value at key in a state at the LSN from or after it:
 // the value (nil when the key does not exist), and the LSN of the state that
 // it read. The Adjudicator reads with it the canonical encoded 4,096-bit
-// bitmap chunks and the counters of the sequence numbers of the Append-Only
-// tables that it does not hold.
+// bitmap chunks that it does not hold.
 type ReadChunk func(ctx context.Context, key []byte, from logentry.LSN) (value []byte, at logentry.LSN, err error)
 
 // Range is the keys from Lower up to Upper, as opaque bytes. Lower is in the

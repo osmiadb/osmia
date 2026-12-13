@@ -26,9 +26,7 @@ import (
 //     it exactly, and fails with VALUE_OUT_OF_RANGE when it does not. It
 //     takes the FLOAT64 nearest to it.
 //   - A string takes UUID, TIMESTAMP, DATE, INTERVAL, and JSON, and fails
-//     with INVALID_VALUE when it is not in the form of the type. In a
-//     TIMESTAMP with a time zone, a string without an offset is a time on
-//     the clock of that zone.
+//     with INVALID_VALUE when it is not in the form of the type.
 //   - ARRAY[...], STRUCT(...), and MAP[...] take the type, and their parts
 //     expect its parts. ARRAY[] and MAP[] have no other type, and STRUCT(...)
 //     without names takes the names of the fields from it.

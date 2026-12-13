@@ -251,6 +251,13 @@ func init() {
 		}),
 		plain(func(g *exprGen, d int) string { return "to_timestamp(" + g.expr(gDate, d-1) + ", " + zoneLit(g) + ")" }),
 		call("time_bucket", gIv, gTs),
+		plain(func(g *exprGen, d int) string {
+			text := quote(exLocalTimes[g.r.IntN(len(exLocalTimes))])
+			if g.r.IntN(4) == 0 {
+				text = g.expr(gStr, d-1)
+			}
+			return "parse_timestamp(" + text + ", " + zoneLit(g) + ")"
+		}),
 	}
 	// A DATE moves by whole days, and fails with a part of a day.
 	dayLit := func(g *exprGen) string {

@@ -14,8 +14,7 @@ import (
 // Format returns the text form of v, a value of the type t that is not
 // NULL: BOOL, a numeric type, UUID, TIMESTAMP, DATE, INTERVAL, STRING, or
 // JSON. A DECIMAL has the digits of the scale of t after the point, and a
-// TIMESTAMP the offset of the time zone of t. Format panics for a value of
-// another kind.
+// TIMESTAMP is in UTC. Format panics for a value of another kind.
 func Format(v types.Value, t types.Type) string {
 	t = t.ValueType()
 	// The other kinds have no text form.

@@ -239,7 +239,8 @@ var exprTypes = func() []*typ {
 // The values of the generated rows and constants. They are few, so that
 // the comparisons and the joins of the queries meet equal values. Some are
 // equal values with another form: 1 and 1.0 in JSON, an instant with two
-// offsets, and a day of 24 hours.
+// offsets, and a day of 24 hours. The times have the ends of the ranges of
+// TIMESTAMP and DATE, where the calendar functions and the arithmetic fail.
 var (
 	int64Values   = []string{"-1", "0", "1", "2", "3"}
 	uint64Values  = []string{"0", "1", "2", "3"}
@@ -248,8 +249,8 @@ var (
 	stringValues  = []string{"''", "'a'", "'b'", "'ab'", "'B'"}
 	bytesValues   = []string{"X''", "X'00'", "X'61'", "X'6162'"}
 	uuidValues    = []string{"UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8092'", "UUID '00000000-0000-4000-8000-000000000000'"}
-	timeValues    = []string{"TIMESTAMP '2026-01-15T00:00:00Z'", "TIMESTAMP '2026-01-15T09:00:00+09:00'", "TIMESTAMP '2026-01-16T00:00:00Z'", "TIMESTAMP '1999-12-31T23:59:59.5Z'"}
-	dateValues    = []string{"DATE '2026-01-15'", "DATE '2026-01-16'", "DATE '1999-12-31'"}
+	timeValues    = []string{"TIMESTAMP '2026-01-15T00:00:00Z'", "TIMESTAMP '2026-01-15T09:00:00+09:00'", "TIMESTAMP '2026-01-16T00:00:00Z'", "TIMESTAMP '1999-12-31T23:59:59.5Z'", "TIMESTAMP '0001-01-01T00:00:00Z'", "TIMESTAMP '9999-12-31T23:59:59.999999Z'"}
+	dateValues    = []string{"DATE '2026-01-15'", "DATE '2026-01-16'", "DATE '1999-12-31'", "DATE '0001-01-01'", "DATE '9999-12-31'"}
 	// The time zones, the units, and the texts of the calendar functions.
 	// The zones have offsets with seconds in their past and a change of the
 	// clock at midnight.

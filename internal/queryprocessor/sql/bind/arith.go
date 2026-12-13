@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -230,8 +231,7 @@ func (opForms) NegateFloat64(operators.Form) opKernel {
 	}
 }
 
-// The times. A TIMESTAMP that moves by an INTERVAL keeps the time zone of
-// its type.
+// The times.
 
 // moveTimestamp returns the kernel of TIMESTAMP + INTERVAL, or of
 // TIMESTAMP - INTERVAL when sign is negative.
@@ -456,49 +456,65 @@ func arithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
 	return expect{}
 }
 
-// arithParamExpect returns what a '?' parameter operand of op expects when the
-// other operand has the type known (before '?' when knownFirst is true). It
-// returns a type only when the operator uniquely determines the complete type
-// of '?': DECIMAL arithmetic (whose result scale depends on the unknown scale
-// of '?') and ambiguous multi-form operators (such as TIMESTAMP - ? or
-// INT64 * ?) return an empty expect so bind rejects '?' with TYPE_MISMATCH.
-func arithParamExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
+// arithParamExpect returns what the parameter p, an operand of op, expects
+// when the other operand has the type known (before p when knownFirst is
+// true). It returns a type when the operator determines the complete type
+// of p: the one type of p that a form takes, or else the type that the
+// earlier places of p fix, when a form takes it. Before a nominal TIMESTAMP
+// or DATE M, a difference takes M alone. DECIMAL arithmetic (whose result
+// scale depends on the unknown scale of p) and other operators with several
+// forms (such as TIMESTAMP - p or INT64 * p) return an empty expect, so bind
+// rejects p with TYPE_MISMATCH.
+func (b *binder) arithParamExpect(p syntax.Expr, op syntax.BinaryOp, known types.Type, knownFirst bool) (expect, error) {
 	t := known.NonNull()
 	if t.Kind() == 0 || t.Kind() == types.Decimal {
-		return expect{}
+		return expect{}, nil
 	}
 	if t.Kind() == types.Nominal {
 		// Only a TIMESTAMP or a DATE of a nominal type takes the other
 		// operand, as nominalOperands says.
 		base, ok := t.BaseType()
-		if !knownFirst || !ok || base.Kind() != types.Timestamp && base.Kind() != types.Date {
-			return expect{}
+		if !ok || base.Kind() != types.Timestamp && base.Kind() != types.Date {
+			return expect{}, nil
+		}
+		if !knownFirst {
+			if op != syntax.OpSub {
+				return expect{}, nil
+			}
+			return expect{t: t}, nil
 		}
 		t = base
 	}
 	k := sqlType(t.Kind())
-	var match sqltypes.Type
-	count := 0
+	var cands []sqltypes.Type
 	for _, f := range arithOperators[op].Forms() {
 		ts := f.Operands()
-		var cand sqltypes.Type
 		switch {
 		case knownFirst && ts[0] == k:
-			cand = ts[1]
+			cands = append(cands, ts[1])
 		case !knownFirst && ts[1] == k:
-			cand = ts[0]
-		default:
-			continue
-		}
-		if count == 0 || cand != match {
-			match = cand
-			count++
+			cands = append(cands, ts[0])
 		}
 	}
-	if count == 1 {
-		return expect{t: typeOf(match)}
+	cands = slices.Compact(cands)
+	if len(cands) == 1 {
+		return expect{t: typeOf(cands[0])}, nil
 	}
-	return expect{}
+	param, ok := p.(*syntax.Param)
+	if !ok {
+		return expect{}, nil
+	}
+	spec, ok, err := b.knownParam(param)
+	if err != nil || !ok {
+		return expect{}, err
+	}
+	m := spec.Type.NonNull()
+	for _, c := range cands {
+		if c := typeOf(c); m.Equal(c) || overBase(m, c) {
+			return expect{t: m, baseArg: spec.baseArg}, nil
+		}
+	}
+	return expect{}, nil
 }
 
 // compileArith checks a chain of the arithmetic operators of one level,
@@ -515,7 +531,9 @@ func (b *binder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
 		if i > 0 || y == nil {
 			var want expect
 			if rank(s.Y) == paramOnly {
-				want = arithParamExpect(s.Op, typ, true)
+				if want, err = b.arithParamExpect(s.Y, s.Op, typ, true); err != nil {
+					return nil, err
+				}
 			} else {
 				want = arithExpect(s.Op, typ, true)
 				if i == 0 && rank(e.First) == takesAll {
@@ -547,7 +565,11 @@ func (b *binder) arithFirst(e *syntax.Fold, sc *scope) (first, y *Expr, err erro
 		if y, err = b.compile(s.Y, sc); err != nil {
 			return nil, nil, err
 		}
-		first, err = b.compileAs(e.First, sc, arithParamExpect(s.Op, y.typ, false))
+		var want expect
+		if want, err = b.arithParamExpect(e.First, s.Op, y.typ, false); err != nil {
+			return nil, nil, err
+		}
+		first, err = b.compileAs(e.First, sc, want)
 		return first, y, err
 	case r0 == takesAll && r1 < takesAll:
 		if y, err = b.compile(s.Y, sc); err != nil {

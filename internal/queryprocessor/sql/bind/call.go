@@ -245,6 +245,11 @@ func (b *binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call
 	for i, arg := range e.Args {
 		t := c.param(sigs, i)
 		var err error
+		if p, ok := arg.(*syntax.Param); ok && len(sigs) > 1 {
+			if t, err = b.knownArgType(c, sigs, i, p); err != nil {
+				return nil, err
+			}
+		}
 		switch {
 		case i == 1 && t.lead != nil:
 			// compilePair read it with the first argument.
@@ -262,6 +267,11 @@ func (b *binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call
 			sigs = kept
 		}
 		if err != nil {
+			return nil, err
+		}
+	}
+	if form.Function() == functions.TimeBucket {
+		if err := b.originParam(c, sc); err != nil {
 			return nil, err
 		}
 	}
@@ -475,7 +485,50 @@ func (t argType) read(b *binder, e syntax.Expr, sc *scope, want expect) (*Expr, 
 	if t.readWritten != nil {
 		return t.readWritten(e)
 	}
+	want, err := b.argWant(e, want)
+	if err != nil {
+		return nil, err
+	}
 	return b.compileAs(e, sc, want)
+}
+
+// argWant returns what the argument e expects where its parameter expects
+// want. A parameter where a function takes a base type B has the nominal
+// type M over B that its earlier places fix, so that the result of a
+// function that keeps the type of its argument has the type M.
+func (b *binder) argWant(e syntax.Expr, want expect) (expect, error) {
+	p, ok := e.(*syntax.Param)
+	if !ok || !want.baseArg {
+		return want, nil
+	}
+	known, ok, err := b.knownParam(p)
+	if err != nil || !ok {
+		return want, err
+	}
+	if m := known.Type.NonNull(); overBase(m, want.t) {
+		return expect{t: m}, nil
+	}
+	return want, nil
+}
+
+// knownArgType returns the type of the parameter of the argument i of c, the
+// parameter p, where the signatures sigs take different types there: the
+// type of the first signature that takes the type that the earlier places
+// of p fix, or the type of any expression when they fix none.
+func (b *binder) knownArgType(c *call, sigs []functions.Signature, i int, p *syntax.Param) (argType, error) {
+	known, ok, err := b.knownParam(p)
+	if err != nil || !ok {
+		return argType{}, err
+	}
+	m := known.Type.NonNull()
+	for _, s := range sigs {
+		t := c.argType(s.Args()[c.arity.param(i)])
+		w := t.expects(c.first())
+		if w.t.Complete() && (m.Equal(w.t) || w.baseArg && overBase(m, w.t)) {
+			return t, nil
+		}
+	}
+	return argType{}, nil
 }
 
 // expects returns what a literal argument expects, as want says.

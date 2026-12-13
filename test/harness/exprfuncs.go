@@ -52,6 +52,7 @@ func init() {
 		"time_bucket":     timeBucketFunc,
 		"to_date":         toDateFunc,
 		"to_timestamp":    toTimestampFunc,
+		"parse_timestamp": parseTimestampFunc,
 		"add_months":      addMonthsFunc,
 	}
 }

@@ -239,6 +239,25 @@ func (scalars) TimeBucket(functions.Signature) scalarKernel {
 	}
 }
 
+// originParam reads again the argument 2 of the call c of time_bucket, a
+// parameter of the base type TIMESTAMP, with the nominal type of the origin
+// of c, so that the parameter and the result have the type of the origin.
+func (b *binder) originParam(c *call, sc *scope) error {
+	if len(c.args) < 3 || c.args[1] == nil || c.args[2] == nil {
+		return nil
+	}
+	o := c.args[2].typ.NonNull()
+	if _, ok := c.written[1].(*syntax.Param); !ok || o.Kind() != types.Nominal || c.args[1].typ.NonNull().Kind() != types.Timestamp {
+		return nil
+	}
+	x, err := b.compileAs(c.written[1], sc, expect{t: o})
+	if err != nil {
+		return err
+	}
+	c.args[1] = x
+	return nil
+}
+
 // literalText returns the text of the string literal that is the argument
 // i of c.
 func literalText(c *call, i int) string {

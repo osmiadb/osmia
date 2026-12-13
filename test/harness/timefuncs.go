@@ -17,10 +17,11 @@ import (
 )
 
 // The models of the time functions of the load, to_date, to_timestamp,
-// date_trunc, date_part, add_months, and time_bucket, and of the aggregate
-// function percentile. They follow the
-// rules of the functions with the time package of Go and big.Rat, and not
-// the code of the server.
+// parse_timestamp, date_trunc, date_part, add_months, and time_bucket, and
+// of the aggregate function percentile. They follow the rules of the
+// functions with the time package of Go and big.Rat, and not the code of
+// the server. date_trunc, add_months, and time_bucket give the type of the
+// value that they round or move, which keeps a nominal type.
 
 // float64Type is the type FLOAT64.
 var float64Type = types.Of(types.Float64)
@@ -32,6 +33,19 @@ var float64Type = types.Of(types.Float64)
 // the clock by whole hours, so the start of an hour or a minute keeps the
 // offset of the instant, as dateTruncFunc computes it.
 var exZones = []string{"UTC", "Asia/Tokyo", "America/New_York", "Asia/Kathmandu"}
+
+// exLocalTimes are the texts that the expression load sends to
+// parse_timestamp: each form of a date, a time, and an offset, the ends of
+// the range of TIMESTAMP, local times that America/New_York skips or reads
+// twice, and texts of no form or of no day of the calendar.
+var exLocalTimes = []string{
+	"2026-01-15", "2026/1/5", " 2026-01-15 09:00 ", "2026-01-15t09:00:05", "2026-01-15T9:00:05.1234567",
+	"2026-01-15 09:00 Z", "2026-01-15T09:00:00+09:00", "2026-01-15 09:00 -0530", "2026-01-15 09:00+05",
+	"0001-01-01", "0001-01-01T00:00:00Z", "9999-12-31 23:59:59.999999", "9999-12-31T23:59:59.999999-01",
+	"2026-03-08 02:30", "2026-11-01 01:30", "2026-03-08", "2026-11-01",
+	"2026-02-30", "2026-01-15 24:00", "2026-01-15 23:59:60", "01/15/2026", "26-01-15", "2026-01-15 09:00 PST",
+	"2026-01/15", "2026-01-15Z", "2026-01-15 09:00 +09:00:00",
+}
 
 // stringLiteral returns the text of the string literal e, which the
 // calendar functions take for their unit and the load for their time zone.
@@ -80,7 +94,7 @@ func calendarArgs(ev *evaluator, args []syntax.Expr) (string, outcome, *time.Loc
 	if err != nil {
 		return "", outcome{}, nil, err
 	}
-	if k := x.t.Kind(); k != want.Kind() && k != 0 {
+	if k := x.t.ValueType().Kind(); k != want.Kind() && k != 0 {
 		return "", outcome{}, nil, notRunForm("a calendar function of %s with %d arguments", x.t, len(args))
 	}
 	return strings.ToLower(unit), x, loc, nil
@@ -145,14 +159,14 @@ func dateTruncFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 		default:
 			return outcome{}, notRunForm("date_trunc of a DATE to the unit %q", unit)
 		}
-		t := types.Of(types.Date)
+		t := typeOfArg(x, types.Date)
 		return strict(t, NullValue(), []outcome{x}, func(vs []Value) outcome {
 			y, m, d := civilOf(vs[0])
 			y, m, d = firstDay(y, m, d, time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Weekday())
 			return dateOutcome(y, m, d, t)
 		}), nil
 	}
-	t := types.Of(types.Timestamp)
+	t := typeOfArg(x, types.Timestamp)
 	var trunc func(at time.Time) (time.Time, bool)
 	switch unit {
 	case "second", "minute", "hour":
@@ -282,6 +296,204 @@ func toTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, 
 	return out, problem
 }
 
+// typeOfArg returns the type of the argument x, which the result of a
+// function that rounds or moves it has, or the type of the kind k when x
+// is NULL alone.
+func typeOfArg(x outcome, k types.Kind) types.Type {
+	if x.t.Kind() == 0 {
+		return types.Of(k)
+	}
+	return x.t.NonNull()
+}
+
+// parseTimestampFunc is parse_timestamp(s, tz): the instant that the text s
+// names, after the ASCII white space around it is cut. The text is a date,
+// YYYY-M-D or YYYY/M/D, then optionally a time, H:MM or H:MM:SS with a
+// fraction of 1 to 9 digits that is cut to microseconds, after a T, a t,
+// or spaces, and then optionally an offset after spaces: Z, z, +hh:mm,
+// +hhmm, or +hh, and the same with -. With an offset, it is the instant of
+// the offset. Without one, it is the local time in tz, which fails when
+// the clock skips it or reads it twice. A date alone is the first instant
+// of the day in tz, and takes no offset. Any other text, a day that the
+// calendar does not have, and a second 60 fail with INVALID_VALUE. An
+// instant outside the range of TIMESTAMP fails with VALUE_OUT_OF_RANGE.
+func parseTimestampFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
+	if len(args) != 2 {
+		return outcome{}, notRunForm("parse_timestamp with %d arguments", len(args))
+	}
+	loc, err := zoneLiteral(args[1])
+	if err != nil {
+		return outcome{}, err
+	}
+	s, err := ev.eval(args[0], stringType)
+	if err != nil {
+		return outcome{}, err
+	}
+	t := types.Of(types.Timestamp)
+	var problem error
+	out := strict(t, NullValue(), []outcome{s}, func(vs []Value) outcome {
+		l, ok := scanLocalTime(strings.Trim(*vs[0].String, " \t\r\n"))
+		switch {
+		case !ok:
+			return fail(t, failInvalid)
+		case l.year == 0:
+			problem = notRunForm("parse_timestamp of the year 0000")
+			return give(NullValue(), t)
+		}
+		days := time.Date(l.year, time.Month(l.month), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, -1).Day()
+		if l.month < 1 || l.month > 12 || l.day < 1 || l.day > days {
+			return fail(t, failInvalid)
+		}
+		if !l.hasTime {
+			start, ok := dayStart(l.year, time.Month(l.month), l.day, loc)
+			if !ok {
+				problem = notRunForm("parse_timestamp of a day whose midnight the time zone skips or repeats")
+				return give(NullValue(), t)
+			}
+			return timestampOutcome(start.UnixMicro(), t)
+		}
+		wall := time.Date(l.year, time.Month(l.month), l.day, l.hour, l.minute, l.second, 0, time.UTC)
+		micros := wall.Unix()*1_000_000 + l.micros
+		if l.hasOffset {
+			return timestampOutcome(micros-l.offset*1_000_000, t)
+		}
+		at, ok := localInstant(wall, loc)
+		if !ok {
+			return fail(t, failInvalid)
+		}
+		return timestampOutcome(at*1_000_000+l.micros, t)
+	})
+	return out, problem
+}
+
+// localTime is the parts of a text of parse_timestamp. offset is in
+// seconds east of UTC.
+type localTime struct {
+	year, month, day     int
+	hasTime, hasOffset   bool
+	hour, minute, second int
+	micros, offset       int64
+}
+
+// scanLocalTime returns the parts of the text s of parse_timestamp, and
+// false when s has no form that parse_timestamp takes. It does not check
+// the calendar.
+func scanLocalTime(s string) (localTime, bool) {
+	var l localTime
+	digits := func(min, max int) (int, bool) {
+		n := 0
+		for n < len(s) && n < max && '0' <= s[n] && s[n] <= '9' {
+			n++
+		}
+		if n < min {
+			return 0, false
+		}
+		v, _ := strconv.Atoi(s[:n])
+		s = s[n:]
+		return v, true
+	}
+	take := func(c byte) bool {
+		if len(s) > 0 && s[0] == c {
+			s = s[1:]
+			return true
+		}
+		return false
+	}
+	var ok bool
+	if l.year, ok = digits(4, 4); !ok || len(s) == 0 || s[0] != '-' && s[0] != '/' {
+		return l, false
+	}
+	sep := s[0]
+	s = s[1:]
+	if l.month, ok = digits(1, 2); !ok || !take(sep) {
+		return l, false
+	}
+	if l.day, ok = digits(1, 2); !ok {
+		return l, false
+	}
+	if s == "" {
+		return l, true
+	}
+	switch {
+	case take('T'), take('t'):
+	case len(s) > 0 && s[0] == ' ':
+		s = strings.TrimLeft(s, " ")
+	default:
+		return l, false
+	}
+	l.hasTime = true
+	if l.hour, ok = digits(1, 2); !ok || l.hour > 23 || !take(':') {
+		return l, false
+	}
+	if l.minute, ok = digits(2, 2); !ok || l.minute > 59 {
+		return l, false
+	}
+	if take(':') {
+		if l.second, ok = digits(2, 2); !ok || l.second > 59 {
+			return l, false
+		}
+		if take('.') {
+			n := len(s)
+			frac, ok := digits(1, 9)
+			if !ok {
+				return l, false
+			}
+			for n -= len(s); n < 9; n++ {
+				frac *= 10
+			}
+			l.micros = int64(frac / 1000)
+		}
+	}
+	s = strings.TrimLeft(s, " ")
+	if s == "" {
+		return l, true
+	}
+	l.hasOffset = true
+	if s == "Z" || s == "z" {
+		return l, true
+	}
+	sign := int64(1)
+	switch {
+	case take('+'):
+	case take('-'):
+		sign = -1
+	default:
+		return l, false
+	}
+	hh, ok := digits(2, 2)
+	if !ok || hh > 23 {
+		return l, false
+	}
+	mm := 0
+	if s != "" {
+		take(':')
+		if mm, ok = digits(2, 2); !ok || mm > 59 {
+			return l, false
+		}
+	}
+	l.offset = sign * int64(hh*3600+mm*60)
+	return l, s == ""
+}
+
+// localInstant returns the Unix seconds of the one instant at which the
+// clock of loc reads the wall time wall, which is in UTC, and false when
+// the clock reads it never or twice. The offsets of the zones of the load
+// change at most once in a day.
+func localInstant(wall time.Time, loc *time.Location) (int64, bool) {
+	var found []int64
+	for _, near := range []time.Duration{-36 * time.Hour, 0, 36 * time.Hour} {
+		_, off := wall.Add(near).In(loc).Zone()
+		at := wall.Unix() - int64(off)
+		if _, o := time.Unix(at, 0).In(loc).Zone(); o == off && !slices.Contains(found, at) {
+			found = append(found, at)
+		}
+	}
+	if len(found) != 1 {
+		return 0, false
+	}
+	return found[0], true
+}
+
 // maxMonths is more months than the range of DATE has.
 const maxMonths = 12 * 10_000
 
@@ -300,7 +512,7 @@ func addMonthsFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, er
 	if err != nil {
 		return outcome{}, err
 	}
-	t := types.Of(types.Date)
+	t := typeOfArg(d, types.Date)
 	return strict(t, NullValue(), []outcome{d, n}, func(vs []Value) outcome {
 		months := *vs[1].Int64
 		if months < -maxMonths || months > maxMonths {
@@ -320,15 +532,15 @@ func timeBucketFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, e
 	if len(args) != 2 && len(args) != 3 {
 		return outcome{}, notRunForm("time_bucket with %d arguments", len(args))
 	}
-	t := types.Of(types.Timestamp)
 	width, err := ev.eval(args[0], types.Of(types.Interval))
 	if err != nil {
 		return outcome{}, err
 	}
-	ts, err := ev.eval(args[1], t)
+	ts, err := ev.eval(args[1], types.Of(types.Timestamp))
 	if err != nil {
 		return outcome{}, err
 	}
+	t := typeOfArg(ts, types.Timestamp)
 	xs := []outcome{width, ts}
 	if len(args) == 3 {
 		origin, err := ev.eval(args[2], t)

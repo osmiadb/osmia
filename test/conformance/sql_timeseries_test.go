@@ -363,6 +363,43 @@ func TestTheCalendarFunctionsKeepANominalType(t *testing.T) {
 			}
 			cl.checkBoth(t, "SELECT id FROM evs WHERE z = $p1 AND raw >= to_timestamp($p2, $p1)", []*osmiav1.Value{stringValue("Asia/Tokyo"), dateValue(2026, 1, 31)},
 				cols("id", "INT64"), []*osmiav1.Row{values(int64Value(1))}, false)
+			at, day := ts("2026-01-31T15:00:00Z"), dateValue(2026, 1, 31)
+			for _, q := range []struct {
+				sql    string
+				params []*osmiav1.Value
+				typ    string
+				want   *osmiav1.Value
+			}{
+				{"SELECT add_months($p1, 1) AS v FROM evs WHERE d = $p1", []*osmiav1.Value{day}, "Nullable(public.due_on)", dateValue(2026, 2, 28)},
+				{"SELECT date_trunc('month', $p1) AS v FROM evs WHERE d = $p1", []*osmiav1.Value{day}, "Nullable(public.due_on)", dateValue(2026, 1, 1)},
+				{"SELECT date_trunc('day', $p1, $p2) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at, stringValue("Asia/Tokyo")}, "Nullable(public.ev_at)", at},
+				{"SELECT time_bucket('1 hour', $p1) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
+				{"SELECT time_bucket('1 day', $p1, at) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
+				{"SELECT time_bucket('1 day', at, $p1) AS v FROM evs WHERE at = $p1", []*osmiav1.Value{at}, "Nullable(public.ev_at)", at},
+				{"SELECT $p1 - at AS v FROM evs", []*osmiav1.Value{ts("2026-01-31T16:00:00Z")}, "Nullable(INTERVAL)", intervalValue(3600, 0)},
+				{"SELECT $p1 - d AS v FROM evs", []*osmiav1.Value{dateValue(2026, 2, 2)}, "Nullable(INT64)", int64Value(2)},
+				{"SELECT byte_length($p1) AS v FROM evs WHERE z = $p1", []*osmiav1.Value{stringValue("Asia/Tokyo")}, "Nullable(INT64)", int64Value(10)},
+			} {
+				cl.checkBoth(t, q.sql, q.params, cols("v", q.typ), []*osmiav1.Row{values(q.want)}, false)
+			}
+			for _, q := range []struct {
+				sql    string
+				params []*osmiav1.Value
+			}{
+				{"SELECT id FROM evs WHERE at = $p1 AND date_trunc('day', $p1, 'UTC') <= at AND time_bucket('1 hour', $p1) = at", []*osmiav1.Value{at}},
+				{"SELECT id FROM evs WHERE d = $p1 AND add_months($p1, 0) = d AND date_trunc('month', $p1) <= d", []*osmiav1.Value{day}},
+				{"SELECT id FROM evs WHERE raw >= to_timestamp($p1, $p2) AND raw < to_timestamp($p1 + INTERVAL '1 day', $p2)", []*osmiav1.Value{dateValue(2026, 2, 1), stringValue("Asia/Tokyo")}},
+			} {
+				cl.checkBoth(t, q.sql, q.params, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(1))}, false)
+			}
+			for _, sql := range []string{
+				"SELECT time_bucket('1 hour', at, $p1) AS v FROM evs WHERE at2 = $p1",
+				"SELECT time_bucket('1 hour', $p1, at) AS v FROM evs WHERE at2 = $p1",
+				"SELECT $p1 - at AS v FROM evs WHERE at2 = $p1",
+				"SELECT byte_length($p1) AS v FROM evs",
+			} {
+				failsWithReason(t, cl, "TYPE_MISMATCH", sql)
+			}
 			for _, sql := range []string{
 				"SELECT at - at2 AS v FROM evs",
 				"SELECT at - raw AS v FROM evs",

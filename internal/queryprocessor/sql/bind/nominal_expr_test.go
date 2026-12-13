@@ -191,6 +191,27 @@ func TestNominalExpressionRulesAccepted(t *testing.T) {
 		{"SELECT ts FROM t WHERE wtz = $p1 AND raw_ts >= to_timestamp($p2, $p1)", "public.created_at", "Nullable(public.zone_name)"},
 		{"SELECT ts FROM t WHERE raw_ts >= to_timestamp(bd, $p1) AND $p1 = wtz", "public.created_at", "Nullable(public.zone_name)"},
 		{"SELECT to_timestamp($p1, 'UTC') AS v", "Nullable(TIMESTAMP)", "Nullable(DATE)"},
+		{"SELECT add_months($p1, 1) AS v FROM t WHERE bd = $p1", "Nullable(public.birth_date)", "Nullable(public.birth_date)"},
+		{"SELECT date_trunc('month', $p1) AS v FROM t WHERE bd = $p1", "Nullable(public.birth_date)", "Nullable(public.birth_date)"},
+		{"SELECT date_trunc('day', $p1, $p2) AS v FROM t WHERE ts = $p1", "Nullable(public.created_at)", "Nullable(public.created_at)"},
+		{"SELECT time_bucket('1 hour', $p1) AS v FROM t WHERE ts = $p1", "Nullable(public.created_at)", "Nullable(public.created_at)"},
+		{"SELECT id FROM t WHERE ts = $p1 AND date_trunc('day', $p1, 'UTC') = ts AND time_bucket('1 hour', $p1) = ts", "public.order_id", "Nullable(public.created_at)"},
+		{"SELECT id FROM t WHERE bd = $p1 AND add_months($p1, 1) = bd AND date_trunc('month', $p1) = bd", "public.order_id", "Nullable(public.birth_date)"},
+		{"SELECT time_bucket('1 hour', $p1, ts) AS v FROM t WHERE ts = $p1", "Nullable(public.created_at)", "Nullable(public.created_at)"},
+		{"SELECT time_bucket('1 hour', $p1, ts) AS v FROM t", "Nullable(public.created_at)", "Nullable(public.created_at)"},
+		{"SELECT time_bucket('1 hour', ts, $p1) AS v FROM t WHERE raw_ts = $p1", "Nullable(public.created_at)", "Nullable(TIMESTAMP)"},
+		{"SELECT time_bucket('1 hour', ts, $p1) AS v FROM t WHERE ts = $p1", "Nullable(public.created_at)", "Nullable(public.created_at)"},
+		{"SELECT byte_length($p1) AS v FROM t WHERE em = $p1", "Nullable(INT64)", "Nullable(public.email)"},
+		{"SELECT byte_length($p1) AS v FROM t WHERE tk = $p1", "Nullable(INT64)", "Nullable(public.token)"},
+		{"SELECT byte_length($p1) AS v FROM t WHERE raw_s = $p1", "Nullable(INT64)", "Nullable(STRING)"},
+
+		// A parameter before a nominal TIMESTAMP or DATE in a difference has
+		// its nominal type, and before an INTERVAL the type that it has at
+		// an earlier place.
+		{"SELECT $p1 - ts AS v FROM t", "Nullable(INTERVAL)", "Nullable(public.created_at)"},
+		{"SELECT $p1 - bd AS v FROM t", "Nullable(INT64)", "Nullable(public.birth_date)"},
+		{"SELECT id FROM t WHERE raw_ts >= to_timestamp($p1, $p2) AND raw_ts < to_timestamp($p1 + INTERVAL '1 day', $p2)", "public.order_id", "Nullable(DATE)"},
+		{"SELECT id FROM t WHERE bd = $p1 AND $p1 + INTERVAL '1 day' > bd", "public.order_id", "Nullable(public.birth_date)"},
 
 		// CASE, COALESCE, NULLIF, ARRAY[], IN with nominal values and base literals.
 		{"SELECT COALESCE(nid, 99) AS v FROM t", "public.order_id", ""},
@@ -297,6 +318,11 @@ func TestNominalExpressionRulesRejected(t *testing.T) {
 		"SELECT id FROM t WHERE em = $p1 AND json_value(JSON '{}', $p1) IS NULL",
 		"SELECT id FROM t WHERE json_value(JSON '{}', $p1) IS NULL AND em = $p1",
 		"SELECT id FROM t WHERE wtz = $p1 AND raw_s = $p1",
+		"SELECT time_bucket('1 hour', ts, $p1) FROM t WHERE ts2 = $p1",
+		"SELECT time_bucket('1 hour', $p1, ts) FROM t WHERE ts2 = $p1",
+		"SELECT byte_length($p1) FROM t",
+		"SELECT $p1 - ts FROM t WHERE ts2 = $p1",
+		"SELECT $p1 + INTERVAL '1 day' FROM t",
 		"SELECT NOT fl FROM t",
 		"SELECT id FROM t WHERE fl",
 	} {

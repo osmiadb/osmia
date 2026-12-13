@@ -6,8 +6,6 @@ import (
 	"errors"
 	"slices"
 	"sync"
-	"time"
-	"uuid"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/background"
@@ -171,6 +169,21 @@ func (s *CatalogSyncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, boo
 		return nil, false
 	}
 	return out, true
+}
+
+// reset drops the catalog changes up to version, and makes version the base:
+// Meta installed a snapshot whose catalog has version, so the changes from
+// the base to it are missing, and a Data Shard behind version catches up by
+// the difference of the catalogs.
+func (s *CatalogSyncer) reset(version logentry.LSN) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for n < len(s.deltas) && s.deltas[n].version <= version {
+		n++
+	}
+	s.deltas = slices.Clone(s.deltas[n:])
+	s.baseVersion = version
 }
 
 // LagVersions returns the number of committed Meta catalog versions after
@@ -366,8 +379,12 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 		ChangesCatalog: true,
 		CatalogVersion: version,
 	}
+	adj, err := sh.leading()
+	if err != nil {
+		return err
+	}
 	for {
-		ans, err := sh.adj.Commit(ctx, req)
+		ans, err := adj.Commit(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -389,7 +406,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			return ans.Err
 		case commitrequest.Committed:
 		}
-		defer sh.adj.Release(ans.Ticket)
+		defer adj.Release(ans.Ticket)
 		if err := waitShardAppliedLSN(ctx, sh, ans.LSN); err != nil {
 			return err
 		}
@@ -625,16 +642,16 @@ func waitShardApplied(ctx context.Context, sh *shardUnit) error {
 
 func waitShardCatalogApplied(ctx context.Context, sh *shardUnit) error {
 	target := sh.log.CommittedLSN()
-	if sh.adj != nil {
-		target = max(target, sh.adj.CatalogLSN())
+	if adj := sh.adj.Load(); adj != nil {
+		target = max(target, adj.CatalogLSN())
 	}
 	return waitShardAppliedLSN(ctx, sh, target)
 }
 
 func waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN) error {
 	var stopped <-chan struct{}
-	if sh.adj != nil {
-		stopped = sh.adj.Stopped()
+	if adj := sh.adj.Load(); adj != nil {
+		stopped = adj.Stopped()
 	}
 	select {
 	case <-sh.machine.Views().Wait(target):
@@ -659,29 +676,15 @@ func waitShardAppliedLSN(ctx context.Context, sh *shardUnit, target logentry.LSN
 // still commits, applies to Meta, and syncs to every Data Shard before the
 // next catalog change runs.
 type metaAdjudicator struct {
-	adj     *adjudicator.Adjudicator
+	termAdjudicator
 	syncer  *CatalogSyncer
 	meta    *shardUnit
 	ddlGate chan struct{}
 }
 
-func (m *metaAdjudicator) NewObjectID() (uint64, error) { return m.adj.NewObjectID() }
-
-func (m *metaAdjudicator) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
-	return m.adj.TakeNumber(ctx, mark, limit, snapshot, read)
-}
-
-func (m *metaAdjudicator) RaiseCounter(ctx context.Context, mark commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
-	return m.adj.RaiseCounter(ctx, mark, limit, n, read)
-}
-
-func (m *metaAdjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Save) error {
-	return m.adj.SaveNumbers(ctx, saves)
-}
-
 func (m *metaAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	if !req.ChangesCatalog {
-		return m.adj.Commit(ctx, req)
+		return m.termAdjudicator.Commit(ctx, req)
 	}
 	select {
 	case m.ddlGate <- struct{}{}:
@@ -693,7 +696,7 @@ func (m *metaAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 	if err := m.syncPrevVersion(ctx); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	return m.adj.Commit(ctx, req)
+	return m.termAdjudicator.Commit(ctx, req)
 }
 
 func (m *metaAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
@@ -706,7 +709,12 @@ func (m *metaAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 		<-m.ddlGate
 		return nil, err
 	}
-	alone, err := m.adj.Alone(ctx)
+	adj, err := m.meta.leading()
+	if err != nil {
+		<-m.ddlGate
+		return nil, err
+	}
+	alone, err := adj.Alone(ctx)
 	if err != nil {
 		<-m.ddlGate
 		return nil, err
@@ -723,15 +731,6 @@ func (m *metaAdjudicator) syncPrevVersion(ctx context.Context) error {
 		return nil
 	}
 	return m.syncer.SyncAllTo(ctx, v)
-}
-
-func (m *metaAdjudicator) Release(t logentry.Ticket)      { m.adj.Release(t) }
-func (m *metaAdjudicator) StopWaiting() []context.Context { return m.adj.StopWaiting() }
-func (m *metaAdjudicator) Stopped() <-chan struct{}       { return m.adj.Stopped() }
-func (m *metaAdjudicator) LeaderTime() time.Time          { return m.adj.LeaderTime() }
-func (m *metaAdjudicator) NewV7() uuid.UUID               { return m.adj.NewV7() }
-func (m *metaAdjudicator) SharedProposedLSN(ctx context.Context) (logentry.LSN, error) {
-	return m.adj.SharedProposedLSN(ctx)
 }
 
 type metaAlone struct {

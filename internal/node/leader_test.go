@@ -1,0 +1,147 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/mem"
+)
+
+// setLog is a Journal whose state of the leadership the test sets.
+type setLog struct {
+	*mem.Log
+	mu      sync.Mutex
+	st      journal.LeaderState
+	changed chan struct{}
+}
+
+func newSetLog() *setLog {
+	return &setLog{Log: mem.New(), st: journal.LeaderState{Term: 1, Leading: true, Ready: true}, changed: make(chan struct{})}
+}
+
+func (l *setLog) LeaderState() (journal.LeaderState, <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.st, l.changed
+}
+
+// set makes st the state of the leadership, and wakes the waits for it.
+func (l *setLog) set(st journal.LeaderState) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.st = st
+	close(l.changed)
+	l.changed = make(chan struct{})
+}
+
+// A term whose state the node waits to apply, and that ends before the
+// apply, never starts: the node starts the next term on the state at its own
+// ReadyLSN. When a term starts, the Query Processor of the shard takes live
+// snapshots before the Adjudicator serves the term.
+func TestATermThatEndsBeforeItsApplyDoesNotStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := map[string]*setLog{}
+		journals := map[string]journal.Log{}
+		for _, id := range AllShardIDs() {
+			logs[id] = newSetLog()
+			journals[id] = logs[id]
+		}
+		h, _, codes := testHalter()
+		ex := background.New(background.Options{Clock: clock.Real{}})
+		n, err := Open(Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop, Executor: ex, Journals: journals})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := n.Close(context.Background(), false); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt exit codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ta, _, shardA, _ := distinctShardTenants(t)
+		execSQLTenant(t, p, "", "CREATE TABLE kv (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+		if err := execOn(t.Context(), p, ta, "INSERT INTO kv (id) VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+		sh, l := n.byID[shardA], logs[shardA]
+		applied, err := sh.machine.Views().Applied()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		l.set(journal.LeaderState{Term: 2, Leading: true, Ready: true, ReadyLSN: applied + 1})
+		synctest.Wait()
+		l.set(journal.LeaderState{Term: 3})
+		synctest.Wait()
+		entries, _ := sizedEntries(t, 1)
+		ticket, err := l.Append(t.Context(), entries[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if sh.adj.Load() != nil || sh.term != 1 {
+			t.Fatalf("after the term 2 ended before its apply, the shard leads term %d (Adjudicator %t), want no term after term 1", sh.term, sh.adj.Load() != nil)
+		}
+
+		var queried error
+		hook := func(s *shardUnit) {
+			if s == sh {
+				var rows collectRows
+				queried = p.Query(t.Context(), ta, "SELECT id FROM kv", nil, &rows)
+			}
+		}
+		n.beforeTerm.Store(&hook)
+		l.set(journal.LeaderState{Term: 4, Leading: true, Ready: true, ReadyLSN: ticket.LSN()})
+		synctest.Wait()
+		n.beforeTerm.Store(nil)
+		if sh.adj.Load() == nil || sh.term != 4 {
+			t.Fatalf("the shard leads term %d (Adjudicator %t), want term 4", sh.term, sh.adj.Load() != nil)
+		}
+		if queried != nil {
+			t.Errorf("a query when the term starts, before the Adjudicator serves it = %v, want nil", queried)
+		}
+		if err := execOn(t.Context(), p, ta, "INSERT INTO kv (id) VALUES (2)"); err != nil {
+			t.Fatalf("a write in term 4: %v", err)
+		}
+	})
+}
+
+// The terms of the shards of a node share one LeaderClock. A term whose
+// state has a later leader time raises that clock, and does not replace it:
+// the Adjudicators of the other shards keep the clock, and with it a leader
+// time and UUIDs that do not go back across the shards.
+func TestATermRaisesTheSharedLeaderClock(t *testing.T) {
+	n, _ := openLead(t)
+	shared := n.termClock(time.Time{})
+	floor := n.o.Clock.Now().Add(time.Hour)
+	before := shared.NewV7()
+	if got := n.termClock(floor); got != shared {
+		t.Fatal("a term with a later floor replaced the LeaderClock of the node")
+	}
+	if got := shared.Now(); got.Before(floor) {
+		t.Errorf("after a term with the floor %s, the shared leader time is %s", floor, got)
+	}
+	if u := shared.NewV7(); bytes.Compare(u[:], before[:]) <= 0 || int64(binary.BigEndian.Uint64(u[:8])>>16) <= floor.UnixMilli() {
+		t.Errorf("after a term with the floor %s, the UUID %s is not after the floor", floor, u)
+	}
+}

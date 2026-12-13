@@ -42,11 +42,11 @@ func standingNode(t *testing.T) *Node {
 // Processor of sh uses, and fails the test when it does not commit.
 func commitAsProcessor(t *testing.T, n *Node, sh *shardUnit, req commitrequest.Request) {
 	t.Helper()
-	ans, err := shardAdjudicator{Adjudicator: sh.adj, n: n, sh: sh}.Commit(t.Context(), req)
+	ans, err := shardAdjudicator{termAdjudicator{n: n, sh: sh}}.Commit(t.Context(), req)
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
-	sh.adj.Release(ans.Ticket)
+	sh.adj.Load().Release(ans.Ticket)
 }
 
 // readState reads the last state of sh with read.
@@ -171,13 +171,13 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		n.afterApply.Store(&hook)
 		var eid [16]byte
 		eid[0] = 0x03
-		ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
+		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Type: "test.held", HasTenant: true, Tenant: b, Payload: []byte("held")}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
 			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)
 		}
-		sh.adj.Release(ans.Ticket)
+		sh.adj.Load().Release(ans.Ticket)
 		<-paused
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: a},

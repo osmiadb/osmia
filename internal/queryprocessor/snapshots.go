@@ -1,7 +1,9 @@
 package queryprocessor
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,6 +32,9 @@ type Snapshots struct {
 	// passed its limit, or to nil for a snapshot that its holder checks
 	// itself.
 	live map[*Snapshot]*watcher
+	// ended is the error of endAll until resume, or nil. A snapshot that
+	// the registry adds meanwhile is ended with it.
+	ended error
 }
 
 // watcher is the holder of a watched snapshot: its name in the message of
@@ -45,6 +50,9 @@ type Snapshot struct {
 	LSN logentry.LSN
 	// Taken is the leader time at which the leader took the snapshot.
 	Taken time.Time
+	// ended is the error of endAll that ended the snapshot, or nil. The
+	// mutex of the registry guards it.
+	ended error
 }
 
 // newSnapshots returns an empty registry whose limit is measured in the
@@ -59,6 +67,7 @@ func (s *Snapshots) add(lsn logentry.LSN, taken time.Time) *Snapshot {
 	snap := &Snapshot{LSN: lsn, Taken: taken}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	snap.ended = s.ended
 	s.live[snap] = nil
 	return snap
 }
@@ -68,11 +77,18 @@ func (s *Snapshots) add(lsn logentry.LSN, taken time.Time) *Snapshot {
 // can wait for a long time between its reads gives such a function: a query
 // that waits for its client, or an interactive transaction that waits for
 // the next message of its client.
+//
+// A snapshot that endAll ended is ended at once through expire.
 func (s *Snapshots) watch(snap *Snapshot, holder string, expire func(error)) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.live[snap]; ok {
+	_, ok := s.live[snap]
+	if ok {
 		s.live[snap] = &watcher{holder: holder, expire: expire}
+	}
+	ended := snap.ended
+	s.mu.Unlock()
+	if ok && ended != nil {
+		expire(ended)
 	}
 }
 
@@ -86,7 +102,15 @@ func (s *Snapshots) release(snap *Snapshot) {
 // check returns SNAPSHOT_EXPIRED when the leader time is more than
 // snapshotHoldMax after the leader took snap. holder names what holds snap
 // in the message of the error.
+//
+// It returns the error of endAll when endAll ended snap.
 func (s *Snapshots) check(snap *Snapshot, holder string) error {
+	s.mu.Lock()
+	ended := snap.ended
+	s.mu.Unlock()
+	if ended != nil {
+		return ended
+	}
 	if held := s.now().Sub(snap.Taken); held > snapshotHoldMax {
 		return snapshotExpired(holder, held)
 	}
@@ -114,6 +138,43 @@ func (s *Snapshots) expire() {
 	for _, e := range ends {
 		e.expire(e.err)
 	}
+}
+
+// endAll ends each live snapshot with err: each watched one through the
+// function that watch gave for it, in the order of the LSNs and then of the
+// leader times of the snapshots, and each other one at the next check of
+// its holder. Each snapshot that the registry adds until resume is ended
+// with err too.
+func (s *Snapshots) endAll(err error) {
+	type ending struct {
+		snap   *Snapshot
+		expire func(error)
+	}
+	var ends []ending
+	s.mu.Lock()
+	s.ended = err
+	for snap, w := range s.live {
+		snap.ended = err
+		if w != nil {
+			ends = append(ends, ending{snap, w.expire})
+		}
+	}
+	s.mu.Unlock()
+	slices.SortStableFunc(ends, func(a, b ending) int {
+		return cmp.Or(cmp.Compare(a.snap.LSN, b.snap.LSN), a.snap.Taken.Compare(b.snap.Taken))
+	})
+	// The functions release their snapshots, which takes mu.
+	for _, e := range ends {
+		e.expire(err)
+	}
+}
+
+// resume makes the snapshots that the registry adds after it live, after
+// endAll.
+func (s *Snapshots) resume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended = nil
 }
 
 // The holders of snapshots, as the message of SNAPSHOT_EXPIRED names them.

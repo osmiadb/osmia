@@ -268,23 +268,26 @@ func (n *Node) streamMetrics() ([]metrics.Stream, error) {
 // of the stream now less its end then.
 func (n *Node) emittedSinceLead(sh *shardUnit, streams *stream.Store, id uint64) uint64 {
 	end := streams.Len(id)
-	base := sh.leadEnds[id]
+	var base uint64
+	if ends := sh.leadEnds.Load(); ends != nil {
+		base = (*ends)[id]
+	}
 	if end < base {
 		return 0
 	}
 	return end - base
 }
 
-// recordLeadEnds records the end of each stream of each Data Shard when the
-// node begins to lead, from which the counters of the emitted events count.
-func (n *Node) recordLeadEnds() {
-	for _, sh := range n.dataShards {
-		_, streams := sh.machine.Layers()
-		sh.leadEnds = map[uint64]uint64{}
-		for _, id := range streams.Streams() {
-			sh.leadEnds[id] = streams.Len(id)
-		}
+// recordLeadEnds records the end of each stream of the Data Shard sh when
+// the node begins to lead it, or when sh installed a snapshot, from which
+// the counters of the emitted events count.
+func (n *Node) recordLeadEnds(sh *shardUnit) {
+	_, streams := sh.machine.Layers()
+	ends := map[uint64]uint64{}
+	for _, id := range streams.Streams() {
+		ends[id] = streams.Len(id)
 	}
+	sh.leadEnds.Store(&ends)
 }
 
 // ConsumerCounted adds what an entry of the shard did to the events of the

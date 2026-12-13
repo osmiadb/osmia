@@ -147,6 +147,11 @@ names {
   description: "The State Machine keeps the leader time and the catalog version from before an installed snapshot"
 }
 names {
+  name: "node_keeps_stale_state_on_snapshot"
+  port: PORT_DEFECT
+  description: "The node keeps the history of the writes of the SHARED tables and the catalog changes of its catalog sync from before a snapshot that a shard installed"
+}
+names {
   name: "commit_without_conflict_check"
   port: PORT_DEFECT
   description: "The leader checks no conflict on the rows that a transaction read, and commits it also when a transaction that committed after its snapshot wrote a row that it read"

@@ -115,3 +115,40 @@ func TestUUIDv7OfANewTermIsGreaterThanTheUUIDsBeforeItsFloor(t *testing.T) {
 		t.Fatalf("the first UUID %s of the third term is not greater than %s of the second term", u, first)
 	}
 }
+
+// A LeaderClock that a node keeps across its terms, and that Advance raises
+// to the floor of a new term, gives UUIDs greater than each UUID that
+// another leader gave up to the floor, also when the floor is in the
+// millisecond of the last UUID of the clock: the other leader can have
+// taken a greater counter in that millisecond. Advance also raises the
+// leader time to the floor.
+func TestAdvanceRaisesTheUUIDsAndTheTimeOfAClockToTheFloorOfATerm(t *testing.T) {
+	base := &setClock{now: t0.Add(1500 * time.Microsecond)}
+	mine := adjudicator.NewLeaderClock(base, time.Time{})
+	mine.NewV7()
+	other := adjudicator.NewLeaderClock(base, time.Time{})
+	var last uuid.UUID
+	for range 100 {
+		last = other.NewV7()
+	}
+	floor := other.Now()
+	if millisOf(last) != t0.Add(1500*time.Microsecond).UnixMilli() {
+		t.Fatalf("the other leader took the millisecond %d, want the one of the clock", millisOf(last))
+	}
+
+	mine.Advance(floor)
+	for range 100 {
+		u := mine.NewV7()
+		if millisOf(u) <= millisOf(last) {
+			t.Fatalf("a UUID after Advance to the floor %s holds the millisecond %d, want one after the millisecond %d of the floor", floor, millisOf(u), millisOf(last))
+		}
+		if bytes.Compare(u[:], last[:]) <= 0 {
+			t.Fatalf("a UUID %s after Advance to the floor %s is not greater than the UUID %s of the other leader", u, floor, last)
+		}
+	}
+	later := t0.Add(time.Hour)
+	mine.Advance(later)
+	if got := mine.Now(); got.Before(later) {
+		t.Errorf("after Advance to %s, the leader time is %s", later, got)
+	}
+}

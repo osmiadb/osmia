@@ -1,0 +1,158 @@
+package node
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+)
+
+// The Journal of a shard asks the node for a snapshot of the state of the
+// shard, to send it to a replica that needs the entries that the Journal
+// dropped, and gives the node such a snapshot when the node is behind the
+// entries that the Journal keeps. The State Machine takes and installs the
+// snapshot, under the lock of the apply of the shard.
+//
+// An install skips the entries up to the LSN of the snapshot, so the node
+// sets again each thing that it keeps from the entries that it applies. It
+// does so after the State Machine opened the installed state and before it
+// publishes it, reading the state through the View that the install gives,
+// so that no reader of the installed state, and no wait for its LSN, sees
+// what the node kept from before:
+//
+//   - the saved LSN of the shard, which is the LSN of the installed state,
+//     and, once the state is published, the entries that the run of its
+//     Journal passed;
+//   - on Shard 0, the history of the writes of the SHARED tables, whose
+//     floor becomes the LSN of the snapshot, so that a commit that read
+//     SHARED tables at a snapshot before it aborts and runs again;
+//   - on Meta, the catalog changes that the CatalogSyncer keeps, whose base
+//     becomes the catalog version of the snapshot, so that a Data Shard
+//     behind it catches up by the difference of the catalogs, and the
+//     workers of each Consumer that the catalog of the snapshot does not
+//     have, whose dispatchers close after the install, because a step of a
+//     dispatcher can wait for it;
+//   - the time of the next transition of the shard, the Consumers and the
+//     Streams of its catalog, the ends of its streams for the counters of
+//     the emitted events, and the count of the records of its idempotency
+//     keys.
+
+// defectNodeKeepsStaleState is the defect switch that makes an install of a
+// snapshot keep the history of the writes of the SHARED tables and the
+// catalog changes of the CatalogSyncer from before the snapshot.
+const defectNodeKeepsStaleState = "node_keeps_stale_state_on_snapshot"
+
+// machineSnapshot is a snapshot of a State Machine as a Journal reads it.
+type machineSnapshot struct {
+	*statemachine.Snapshot
+}
+
+func (s machineSnapshot) Files() []journal.SnapshotFile {
+	files := s.Snapshot.Files()
+	out := make([]journal.SnapshotFile, len(files))
+	for i, f := range files {
+		out[i] = journal.SnapshotFile{Path: f.Path, Size: f.Size, CRC32C: f.CRC32C}
+	}
+	return out
+}
+
+// journalSnapshot is a snapshot of a Journal as a State Machine installs it.
+type journalSnapshot struct {
+	journal.Snapshot
+}
+
+func (s journalSnapshot) Files() []statemachine.SnapshotFile {
+	files := s.Snapshot.Files()
+	out := make([]statemachine.SnapshotFile, len(files))
+	for i, f := range files {
+		out[i] = statemachine.SnapshotFile{Path: f.Path, Size: f.Size, CRC32C: f.CRC32C}
+	}
+	return out
+}
+
+// TakeSnapshot returns a snapshot of the state of the shard at the LSN of
+// the last entry that it applied.
+func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
+	a.sh.applyMu.Lock()
+	defer a.sh.applyMu.Unlock()
+	snap, err := a.sh.machine.TakeSnapshot()
+	if err != nil {
+		return nil, fmt.Errorf("take a snapshot of shard %q: %w", a.sh.id, err)
+	}
+	return machineSnapshot{snap}, nil
+}
+
+// InstallSnapshot replaces the state of the shard with snap, and sets again
+// what the node keeps from the entries of the shard, as the documentation of
+// the package says, before any reader sees the installed state.
+func (a shardApplier) InstallSnapshot(snap journal.Snapshot) error {
+	return a.install(snap, nil)
+}
+
+// install is InstallSnapshot, and calls passed with the LSN of snap, when it
+// is not nil, after the State Machine published the installed state, as the
+// run of the Journal counts an entry as passed after its Apply.
+func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) error {
+	sh := a.sh
+	lsn := snap.LSN()
+	var gone []*subscription
+	sh.applyMu.Lock()
+	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
+		sh.saved = lsn
+		var err error
+		gone, err = a.n.installed(sh, v)
+		return err
+	})
+	if err == nil && passed != nil {
+		passed(lsn)
+	}
+	sh.applyMu.Unlock()
+	// A step of a dispatcher can wait for the install, so the dispatchers
+	// of the Consumers that the snapshot does not have close after it.
+	err = errors.Join(err, closeDispatchers(gone))
+	if err != nil {
+		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
+	}
+	return nil
+}
+
+// installed sets again what the node keeps from the entries of sh after sh
+// installed a snapshot whose state v reads. The installed state is not
+// published yet, so it reads that state from v. On Meta, it returns the
+// subscriptions of the Consumers that the snapshot does not have, whose
+// workers it detached, and whose dispatchers the caller closes.
+func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, error) {
+	lsn := v.LSN()
+	var gone []*subscription
+	stale := testport.Enabled && testport.Defect(defectNodeKeepsStaleState)
+	switch sh.id {
+	case shardmap.GlobalID:
+		if !stale {
+			n.shard0History.ResetFloor(lsn)
+		}
+	case shardmap.MetaID:
+		if !stale {
+			n.syncer.reset(v.CatalogVersion())
+			var err error
+			gone, err = n.consumers.detachMissing(func(id uint64) (bool, error) { return consumerIn(v, catalog.ObjectID(id)) })
+			if err != nil {
+				return gone, fmt.Errorf("detach the workers of the consumers that the snapshot of shard %q at LSN %d does not have: %w", sh.id, lsn, err)
+			}
+		}
+	}
+	sh.nextTransition.Store(noTransition)
+	sh.consumers.reset()
+	n.streamDefs.reset()
+	if sh != n.meta {
+		n.recordLeadEnds(sh)
+	}
+	if sh.proc != nil {
+		sh.proc.RecountIdempotencyRecords()
+	}
+	return gone, nil
+}

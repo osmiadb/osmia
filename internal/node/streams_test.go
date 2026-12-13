@@ -174,11 +174,11 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 // commitOn commits req on sh, and waits until sh applied it.
 func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) commitrequest.Answer {
 	t.Helper()
-	ans, err := sh.adj.Commit(t.Context(), req)
+	ans, err := sh.adj.Load().Commit(t.Context(), req)
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
-	sh.adj.Release(ans.Ticket)
+	sh.adj.Load().Release(ans.Ticket)
 	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
 		t.Fatal(err)
 	}

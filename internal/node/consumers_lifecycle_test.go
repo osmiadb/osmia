@@ -553,7 +553,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 
 		// Confirm cold-start Adjudicator starts with Loaded == false before transitions run,
 		// and ShardInflightCount == 1 in KV.
-		stBefore, err := n2.global.adj.ConsumerState(t.Context(), cid1)
+		stBefore, err := n2.global.adj.Load().ConsumerState(t.Context(), cid1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -566,7 +566,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
-		stAfter, err := n2.global.adj.ConsumerState(t.Context(), cid1)
+		stAfter, err := n2.global.adj.Load().ConsumerState(t.Context(), cid1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -690,7 +690,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 
 		// Corrupt ConsumerShardMetaKey in shard_0 KV so delivery and transitions fail to decode metadata.
 		corruptKey := keyspace.ConsumerShardMetaKey(cid)
-		ans, err := n.global.adj.Commit(t.Context(), commitrequest.Request{
+		ans, err := n.global.adj.Load().Commit(t.Context(), commitrequest.Request{
 			Snapshot:  n.global.log.CommittedLSN(),
 			Writes:    []commitrequest.Range{commitrequest.Point(corruptKey)},
 			Mutations: []logentry.Mutation{logentry.TablePut{Key: corruptKey, Value: []byte{0xff}}},
@@ -699,7 +699,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("inject corrupt consumer meta: ans=%+v err=%v", ans, err)
 		}
-		n.global.adj.Release(ans.Ticket)
+		n.global.adj.Load().Release(ans.Ticket)
 		if err := waitShardAppliedLSN(t.Context(), n.global, ans.LSN); err != nil {
 			t.Fatal(err)
 		}

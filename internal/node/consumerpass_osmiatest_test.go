@@ -24,7 +24,7 @@ func TestThePassEndsWhileTheFaultHoldsAnExpiry(t *testing.T) {
 		deliverOne(t, n, stream, id)
 		advance(t, clk, 2*time.Second)
 		boundedQuiet(t, ex)
-		st, err := n.global.adj.ConsumerState(t.Context(), id)
+		st, err := n.global.adj.Load().ConsumerState(t.Context(), id)
 		if err != nil || !st.Due || deadLetters(t, n, id) != 0 {
 			t.Fatalf("while the fault holds the expiry, the state of the deliveries is %+v, %v, and the DLQ has %d events, want a due delivery and none", st, err, deadLetters(t, n, id))
 		}

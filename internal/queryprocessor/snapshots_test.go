@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -264,4 +266,59 @@ func TestTheAgeOfTheOldestSnapshot(t *testing.T) {
 	if got := s.OldestAge(); got != 0 {
 		t.Errorf("the age after the release of every snapshot = %s, want 0", got)
 	}
+}
+
+// endAll ends each live snapshot: a watched one at once through its
+// function, in the order of the LSNs, and one that its holder checks at its
+// next check. A snapshot that the registry adds before resume is ended too,
+// and a watch of it ends it at once. After resume, a new snapshot lives.
+func TestEndAllEndsEverySnapshotUntilResume(t *testing.T) {
+	c := &setClock{now: t0}
+	s := newSnapshots(c.Now)
+	var ended []string
+	watched := func(name string) func(error) {
+		return func(err error) {
+			if !isLeaderUnavailable(err) {
+				t.Errorf("the end of %s has the error %v, want LEADER_UNAVAILABLE", name, err)
+			}
+			ended = append(ended, name)
+		}
+	}
+	second := s.add(2, t0)
+	s.watch(second, holderQuery, watched("second"))
+	first := s.add(1, t0)
+	s.watch(first, holderTransaction, watched("first"))
+	checked := s.add(3, t0)
+
+	end := dberr.New(reasons.LeaderUnavailable, "the shard stopped leading")
+	s.endAll(end)
+	if !reflect.DeepEqual(ended, []string{"first", "second"}) {
+		t.Errorf("endAll ended %v, want first and second, in the order of their LSNs", ended)
+	}
+	if err := s.check(checked, holderTransaction); !isLeaderUnavailable(err) {
+		t.Errorf("the check of a snapshot that endAll ended = %v, want LEADER_UNAVAILABLE", err)
+	}
+	later := s.add(4, t0)
+	if err := s.check(later, holderQuery); !isLeaderUnavailable(err) {
+		t.Errorf("the check of a snapshot added after endAll = %v, want LEADER_UNAVAILABLE", err)
+	}
+	s.watch(later, holderQuery, watched("later"))
+	if !reflect.DeepEqual(ended, []string{"first", "second", "later"}) {
+		t.Errorf("the watch of a snapshot added after endAll ended %v, want it ended at once", ended)
+	}
+
+	s.resume()
+	fresh := s.add(5, t0)
+	if err := s.check(fresh, holderQuery); err != nil {
+		t.Errorf("the check of a snapshot added after resume = %v, want nil", err)
+	}
+	for _, snap := range []*Snapshot{first, second, checked, later, fresh} {
+		s.release(snap)
+	}
+}
+
+// isLeaderUnavailable reports whether err is LEADER_UNAVAILABLE.
+func isLeaderUnavailable(err error) bool {
+	e, ok := errors.AsType[*dberr.Error](err)
+	return ok && e.Reason() == reasons.LeaderUnavailable
 }

@@ -1,0 +1,385 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+	"uuid"
+
+	"github.com/osmiadb/osmia/internal/adjudicator"
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+)
+
+// The leadership of each shard follows its Journal. Lead waits until the
+// Journal of each shard says that the node leads it and is ready, and the
+// State Machine of the shard applied the entries up to the ReadyLSN of the
+// term. Then it starts the Adjudicator of the term of each shard, on the
+// state at that LSN: its highest object ID, its leader time, and its
+// catalog version. A term whose state of the leadership changes before the
+// node applied its ReadyLSN does not start: a later term has its own
+// ReadyLSN, and its own state to start on. After Lead, a stage of the
+// executor watches the LeaderState of each shard.
+//
+// When the Journal says that the node no longer leads the shard, or leads a
+// later term, the watch ends the term of the shard at once: the shard has no
+// Adjudicator from then on, so each request to it fails with
+// LEADER_UNAVAILABLE; the Query Processor of the shard ends its transactions
+// and queries in progress, and the snapshots that it takes before the next
+// term; the Adjudicator of the term stops its waits for the Journal; and the
+// workers of the Consumers of the node are detached with LEADER_UNAVAILABLE:
+// a Consumer reads the catalog of Meta and the events of every Data Shard,
+// so its workers attach again to the leader. Subscribe fails unless the node
+// leads every shard. The passes of the Streams skip a shard without a term.
+// When the node leads the shard and is ready again, the watch starts the
+// next term as Lead does, recounts the records of the idempotency keys, and
+// wakes the passes.
+//
+// The Query Processors that Lead starts live across the terms: they reach
+// the Adjudicator of the term of their shard through termAdjudicator.
+
+// notLeading returns the LEADER_UNAVAILABLE error of a request to the shard
+// id while the node does not lead it.
+func notLeading(id string) error {
+	return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("this node does not lead shard %q now; send the request to the leader", id))
+}
+
+// readLSNError returns the error of a request whose ReadLSN on the Journal
+// of sh failed with err: the end of ctx as it is, and LEADER_UNAVAILABLE
+// otherwise, because the node could not confirm that it leads sh.
+func readLSNError(ctx context.Context, sh *shardUnit, err error) error {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return err
+	}
+	//msgcheck:allow the ID of a shard is the name of an object of the node
+	return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the node could not confirm with a quorum that it leads shard %q, so it reads nothing that can miss a commit", sh.id))
+}
+
+// leading returns the Adjudicator of the term that the node leads on sh, or
+// LEADER_UNAVAILABLE when the node does not lead sh.
+func (sh *shardUnit) leading() (*adjudicator.Adjudicator, error) {
+	if adj := sh.adj.Load(); adj != nil {
+		return adj, nil
+	}
+	//msgcheck:allow the ID of a shard is the name of an object of the node
+	return nil, notLeading(sh.id)
+}
+
+// waitLeading waits until the Journal of sh says that the node leads sh and
+// is ready, and the State Machine of sh applied the entries up to the
+// ReadyLSN of the term.
+func (n *Node) waitLeading(ctx context.Context, sh *shardUnit) (journal.LeaderState, error) {
+	for {
+		st, changed := sh.log.LeaderState()
+		if st.Leading && st.Ready {
+			current, err := n.appliedReady(ctx, sh, st, changed)
+			if err != nil || current {
+				return st, err
+			}
+			continue
+		}
+		select {
+		case <-changed:
+		case <-n.stopCh:
+			return st, n.failureErr()
+		case <-ctx.Done():
+			return st, ctx.Err()
+		}
+	}
+}
+
+// waitLeadingAll waits until the node leads every shard and is ready, as
+// waitLeading does, and returns the states of the leadership of the shards,
+// which are all current at its return: a shard whose state changed while
+// waitLeadingAll waited for another shard is waited for again.
+func (n *Node) waitLeadingAll(ctx context.Context) ([]journal.LeaderState, error) {
+	states := make([]journal.LeaderState, len(n.shards))
+	for {
+		for i, sh := range n.shards {
+			st, err := n.waitLeading(ctx, sh)
+			if err != nil {
+				return nil, err
+			}
+			states[i] = st
+		}
+		current := true
+		for i, sh := range n.shards {
+			if now, _ := sh.log.LeaderState(); now != states[i] {
+				current = false
+			}
+		}
+		if current {
+			return states, nil
+		}
+	}
+}
+
+// appliedReady waits until the State Machine of sh applied the entries up to
+// the ReadyLSN of the term st, which the Journal gave with the channel
+// changed, and reports whether st is still the state of the leadership of
+// sh after it. It reports false at once when the state changes first: the
+// state of a later term has another ReadyLSN, and the node starts a term
+// only on the state at its own ReadyLSN.
+func (n *Node) appliedReady(ctx context.Context, sh *shardUnit, st journal.LeaderState, changed <-chan struct{}) (bool, error) {
+	select {
+	case <-sh.machine.Views().Wait(st.ReadyLSN):
+	case <-changed:
+		return false, nil
+	case <-n.stopCh:
+		return false, n.failureErr()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	if applied, err := sh.machine.Views().Applied(); err != nil || applied < st.ReadyLSN {
+		return false, dberr.New(reasons.LeaderUnavailable, "the shard state machine stopped before applying the entries of the term")
+	}
+	now, _ := sh.log.LeaderState()
+	return now == st, nil
+}
+
+// termClock returns the LeaderClock of the terms of the shards, raised to
+// floor, the leader time of the state that a term starts on. The terms of
+// the shards share one clock, so that the leader times and the UUIDs of the
+// node do not go back across the shards, and the raise keeps them after
+// each entry and UUID that another leader committed before the term.
+func (n *Node) termClock(floor time.Time) *adjudicator.LeaderClock {
+	n.clockMu.Lock()
+	defer n.clockMu.Unlock()
+	if n.clock == nil {
+		n.clock = adjudicator.NewLeaderClock(n.o.Clock, floor)
+	} else {
+		n.clock.Advance(floor)
+	}
+	return n.clock
+}
+
+// startTerm starts the Adjudicator of the term st of sh, on the state of sh,
+// which applied the entries up to st.ReadyLSN. The Query Processor of sh,
+// when it has one, takes live snapshots and counts its records again before
+// the Adjudicator serves the term, so that no request sees the term while
+// its snapshots still fail with the end of the term before.
+func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
+	views := sh.machine.Views()
+	state := stateViews{views}
+	highest, err := queryprocessor.HighestObjectID(state)
+	if err != nil {
+		return err
+	}
+	var adjM adjudicator.Metrics
+	if sm := n.metricsAgg.forShard(sh.id); sm != nil {
+		adjM = sm
+	}
+	c := adjudicator.Config{
+		Journal:        sh.log,
+		Closed:         journal.ErrClosed,
+		NotLeader:      journal.ErrNotLeader,
+		EntryLost:      journal.ErrEntryLost,
+		Clock:          n.o.Clock,
+		LeaderClock:    n.termClock(views.LeaderTime()),
+		LeaderTime:     views.LeaderTime(),
+		Floor:          st.ReadyLSN,
+		CatalogVersion: sh.catalogVersion(),
+		ObjectIDs:      highest,
+		Metrics:        adjM,
+		ReadChunk:      queryprocessor.ReadChunk(state),
+		ReadRange:      readRange(views),
+	}
+	if sh != n.meta {
+		c.Consumers = n.consumerSource(sh)
+		c.ConsumersReady = n.consumersReady(sh)
+		n.recordLeadEnds(sh)
+	}
+	if sh != n.meta && sh != n.global {
+		c.SharedHistory = n.shard0History
+	}
+	adj := adjudicator.Start(c)
+	sh.term = st.Term
+	if sh.proc != nil {
+		sh.proc.RecountIdempotencyRecords()
+		sh.proc.ResumeNew()
+	}
+	if fn := n.beforeTerm.Load(); fn != nil {
+		(*fn)(sh)
+	}
+	sh.adj.Store(adj)
+	return nil
+}
+
+// endTerm ends the term of sh, as the package documentation says. The
+// shard has no Adjudicator before its Query Processor ends the requests in
+// progress, so that a request that takes its snapshot later fails too.
+func (n *Node) endTerm(sh *shardUnit) {
+	adj := sh.adj.Swap(nil)
+	if adj == nil {
+		return
+	}
+	//msgcheck:allow the ID of a shard is the name of an object of the node
+	err := dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("this node stopped leading shard %q; send the request to the new leader", sh.id))
+	if sh.proc != nil {
+		sh.proc.EndInProgress(err)
+	}
+	adj.StopWaiting()
+	if derr := n.consumers.detachAll(err); derr != nil {
+		n.stopOnFailure(derr)
+	}
+}
+
+// watchLeadership is the loop of the stage that watches the leadership of
+// sh after Lead. It ends the term of sh when the Journal no longer says
+// that the node leads it and is ready in that term, and starts the next
+// term when the Journal says that it does.
+func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
+	for {
+		st, changed := sh.log.LeaderState()
+		if sh.adj.Load() != nil && (!st.Leading || !st.Ready || st.Term != sh.term) {
+			n.endTerm(sh)
+		}
+		if sh.adj.Load() == nil && st.Leading && st.Ready {
+			current, err := n.appliedReady(ctx, sh, st, changed)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				n.recordFailure(err)
+				return err
+			}
+			if !current {
+				continue
+			}
+			if err := n.startTerm(sh, st); err != nil {
+				n.recordFailure(err)
+				return err
+			}
+			n.transitions.wake()
+			n.retirement.wake()
+			n.removal.Wake()
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// watchLeaderships starts the stages that watch the leadership of each
+// shard.
+func (n *Node) watchLeaderships() {
+	for _, sh := range n.shards {
+		sh.watch = n.o.Executor.Stage("leadership of "+sh.id, func(ctx context.Context) error { return n.watchLeadership(ctx, sh) }, nil)
+	}
+}
+
+// termAdjudicator is the Adjudicator of a shard as its Query Processor uses
+// it: the Adjudicator of the term that the node leads on the shard. Each
+// call fails with LEADER_UNAVAILABLE while the node does not lead it.
+type termAdjudicator struct {
+	n  *Node
+	sh *shardUnit
+}
+
+func (a termAdjudicator) NewObjectID() (uint64, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return 0, err
+	}
+	return adj.NewObjectID()
+}
+
+func (a termAdjudicator) TakeNumber(ctx context.Context, mark commitrequest.Mark, limit uint64, snapshot logentry.LSN, read commitrequest.ReadCounter) (uint64, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return 0, err
+	}
+	return adj.TakeNumber(ctx, mark, limit, snapshot, read)
+}
+
+func (a termAdjudicator) RaiseCounter(ctx context.Context, mark commitrequest.Mark, limit, n uint64, read commitrequest.ReadCounter) error {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return err
+	}
+	return adj.RaiseCounter(ctx, mark, limit, n, read)
+}
+
+func (a termAdjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Save) error {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return err
+	}
+	return adj.SaveNumbers(ctx, saves)
+}
+
+func (a termAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
+	return adj.Commit(ctx, req)
+}
+
+func (a termAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return nil, err
+	}
+	return adj.Alone(ctx)
+}
+
+// Release releases the commit of ticket in the Adjudicator of the term. The
+// Adjudicator of an ended term stopped its waits, and keeps no commit.
+func (a termAdjudicator) Release(ticket logentry.Ticket) {
+	if adj := a.sh.adj.Load(); adj != nil {
+		adj.Release(ticket)
+	}
+}
+
+// StopWaiting stops the waits of the term. The node stopped the waits of
+// each ended term.
+func (a termAdjudicator) StopWaiting() []context.Context {
+	if adj := a.sh.adj.Load(); adj != nil {
+		return adj.StopWaiting()
+	}
+	return nil
+}
+
+// Stopped returns the channel of the term, or a closed channel while the
+// node does not lead the shard: the term that answered a commit stopped its
+// waits.
+func (a termAdjudicator) Stopped() <-chan struct{} {
+	if adj := a.sh.adj.Load(); adj != nil {
+		return adj.Stopped()
+	}
+	return closedChan
+}
+
+// LeaderTime returns the leader time of the term, or of the clock of the
+// terms of the node while it does not lead the shard.
+func (a termAdjudicator) LeaderTime() time.Time {
+	if adj := a.sh.adj.Load(); adj != nil {
+		return adj.LeaderTime()
+	}
+	return a.n.termClock(time.Time{}).Now()
+}
+
+// NewV7 returns a UUID of the term, or of the clock of the terms of the node
+// while it does not lead the shard.
+func (a termAdjudicator) NewV7() uuid.UUID {
+	if adj := a.sh.adj.Load(); adj != nil {
+		return adj.NewV7()
+	}
+	return a.n.termClock(time.Time{}).NewV7()
+}
+
+func (a termAdjudicator) SharedProposedLSN(ctx context.Context) (logentry.LSN, error) {
+	adj, err := a.sh.leading()
+	if err != nil {
+		return 0, err
+	}
+	return adj.SharedProposedLSN(ctx)
+}

@@ -117,3 +117,39 @@ func decodedKey(tbl Table, key []byte) ([]types.Value, error) {
 
 // sign returns -1, 0, or 1, the sign of n.
 func sign(n int) int { return cmp.Compare(n, 0) }
+
+// encodedDefinition returns the encoded definition of d.
+func encodedDefinition(t *testing.T, d catalog.Descriptor) []byte {
+	t.Helper()
+	v, err := catalog.EncodeDescriptor(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// indexed returns a table with the ID id, an index of the column name, a
+// unique constraint on the column code, and the AUTO_INCREMENT column n:
+//
+//	id INT64 (1), name STRING (2), code STRING (3), n INT64 AUTO_INCREMENT (4),
+//	PRIMARY KEY (id), INDEX (name), UNIQUE (code)
+func indexed(t *testing.T, id catalog.ObjectID) *catalog.Table {
+	t.Helper()
+	tbl := catalog.NewTable(id)
+	for _, c := range []catalog.Column{{Name: "id", Type: int64Type}, {Name: "name", Type: stringType}, {Name: "code", Type: stringType}, {Name: "n", Type: int64Type}} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tbl.Columns[3].AutoIncrement = true
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddIndex(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.AddUnique("code_key", []catalog.ColumnID{3}); err != nil {
+		t.Fatal(err)
+	}
+	return tbl
+}

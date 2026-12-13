@@ -1,0 +1,164 @@
+// Package ddl writes the changes of the catalog that the DDL statements
+// make: the definitions and the names of the namespaces, the nominal types,
+// the tables, the Streams, and the Consumers, in the keys of the catalog.
+//
+// Each function reads and writes through a Txn: the transaction of the
+// statement, which records the reads that decide its conflicts. A statement
+// reads the definitions that it changes with no source, so the reads have no
+// name in EXPLAIN. Every definition that a statement writes goes through
+// putDefinition, which checks the limits of the catalog.
+//
+// The definitions of the tables keep the links between them, and the
+// definitions of the nominal types keep the columns that use them, so a
+// statement that changes one object also writes the definitions of the
+// objects on the other side (links.go). A Stream lists its Consumers in the
+// same way (consumer.go).
+//
+// The functions write no row of a table. When a statement takes a table, an
+// index, a unique constraint, or a column with AUTO_INCREMENT away, they
+// remove the ranges of its keys, as catalog.TableSpans and
+// catalog.DroppedSpans give them.
+package ddl
+
+import (
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+)
+
+// Txn is the transaction through which a statement reads and writes the
+// keys of the catalog.
+type Txn interface {
+	// Get returns the value at key, and adds key to the reads of the
+	// transaction, as a read through the source src, or with no source for
+	// nil.
+	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
+	// Scan calls fn with each key from lower up to upper and its value, in
+	// the order of the keys, and adds the range to the reads of the
+	// transaction, as a read through the source src, or with no source for
+	// nil. lower is in the range, and upper is not. A nil upper is after
+	// every key. fn must not keep key or value after it returns. Scan stops
+	// at the first error of fn, and returns it.
+	Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
+	// Lookup returns the value at key, as Get does, and adds nothing to the
+	// reads of the transaction.
+	Lookup(key []byte) (value []byte, found bool, err error)
+	// Put writes value at key. The transaction keeps key and value, so the
+	// caller does not change them after the call.
+	Put(key, value []byte)
+	// Delete removes key.
+	Delete(key []byte)
+	// DeleteRange removes every key from lower up to upper: the keys at the
+	// snapshot, and the keys that the transaction wrote before the call.
+	// lower is in the range, and upper is not. lower is before upper. The
+	// transaction keeps lower and upper, so the caller does not change them
+	// after the call.
+	DeleteRange(lower, upper []byte)
+	// CatalogBytes returns the size of the catalog as the transaction reads
+	// it: the sum of the sizes of the encoded definitions of its objects. It
+	// adds nothing to the reads of the transaction.
+	CatalogBytes() (int64, error)
+}
+
+// unnamed returns the reads of tx with no source, as the statements that
+// change the definitions read the catalog.
+func unnamed(tx Txn) catalog.Get {
+	return func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }
+}
+
+// deleteSpans removes the keys of each span of spans.
+func deleteSpans(tx Txn, spans []keyspace.Span) {
+	for _, span := range spans {
+		tx.DeleteRange(span.Start, span.End)
+	}
+}
+
+// CreateType writes the definition of the new nominal type nt and its name
+// name in the namespace ns. full is the name of nt with its namespace.
+func CreateType(tx Txn, ns catalog.ObjectID, name, full string, nt *catalog.NominalType) error {
+	target, err := catalog.EncodeNameTarget(nt.Object())
+	if err != nil {
+		return err
+	}
+	if err := putDefinition(tx, nt, full); err != nil {
+		return err
+	}
+	tx.Put(catalog.NameKey(ns, name), target)
+	return nil
+}
+
+// DropType removes the name name of the nominal type id in the namespace ns
+// and its definition. It fails with DEPENDENTS_EXIST when any table column
+// still uses the type.
+func DropType(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
+	return dropType(tx, droppedType{ns: ns, name: name, full: full, id: id}, "DROP TYPE")
+}
+
+// CreateTable writes the definition of the new table t, its name name in
+// the namespace ns, the definition of each table that a link of t points
+// to, with the links of t, and each nominal type that a column of t uses.
+// full is the name of t with its namespace.
+func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Table) error {
+	target, err := catalog.EncodeNameTarget(t.Object())
+	if err != nil {
+		return err
+	}
+	if err := putDefinition(tx, t, full); err != nil {
+		return err
+	}
+	tx.Put(catalog.NameKey(ns, name), target)
+	if err := linkTargets(tx, t, full); err != nil {
+		return err
+	}
+	return addTableTypeUsers(tx, t, full)
+}
+
+// putDefinition writes d, the definition of the object name, which a
+// statement creates or changes. Every statement writes a definition through
+// it, so each one checks the limits of the catalog on the definition and on
+// the catalog after it applies: the columns of a table and the size of the
+// definition, which catalog.CheckDefinition checks, and the size of the
+// catalog, which grows by the change of the size of the definition, as
+// catalog.CheckGrowth checks. putDefinition writes nothing when a limit
+// fails.
+func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
+	descriptor, err := catalog.EncodeDescriptor(d)
+	if err != nil {
+		return err
+	}
+	if err := catalog.CheckDefinition(d, name, descriptor); err != nil {
+		return err
+	}
+	before, err := tx.CatalogBytes()
+	if err != nil {
+		return err
+	}
+	key := catalog.DescriptorKey(d.Object().ID)
+	old, found, err := tx.Lookup(key)
+	if err != nil {
+		return err
+	}
+	after := before + int64(len(descriptor))
+	if found {
+		after -= int64(len(old))
+	}
+	if err := catalog.CheckGrowth(before, after); err != nil {
+		return err
+	}
+	tx.Put(key, descriptor)
+	return nil
+}
+
+// DropTable removes the name name of the table id in the namespace ns, its
+// definition, and every key of the table: its rows, and the entries and the
+// counters that begin with the ID of the table. full is the name of the
+// table with its namespace. It reads the definition of the table, and fails
+// with DEPENDENTS_EXIST when a link of another table points to it. It
+// writes the definition of each table that a link of the table points to,
+// without those links.
+func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
+	def, err := tableDef(tx, id)
+	if err != nil {
+		return err
+	}
+	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, "DROP TABLE")
+}

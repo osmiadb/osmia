@@ -1,7 +1,7 @@
 package exec
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
 
@@ -15,5 +15,5 @@ func (r *run) createConsumer(p *plan.CreateConsumer) (Result, error) {
 	}
 	def := p.Def.Clone()
 	def.ID = id
-	return Result{}, access.CreateConsumer(r.tx, p.Namespace, p.Schema, p.Name, def)
+	return Result{}, ddl.CreateConsumer(r.tx, p.Namespace, p.Schema, p.Name, def)
 }

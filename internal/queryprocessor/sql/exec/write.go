@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -394,7 +395,7 @@ func (r *run) createTable(p *plan.CreateTable) (Result, error) {
 	}
 	def := p.Def.Clone()
 	def.SetID(id)
-	if err := access.CreateTable(r.tx, p.Namespace, p.Name, p.Full, def); err != nil {
+	if err := ddl.CreateTable(r.tx, p.Namespace, p.Name, p.Full, def); err != nil {
 		return Result{}, err
 	}
 	return Result{}, nil

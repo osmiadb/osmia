@@ -2,104 +2,16 @@ package access
 
 import (
 	"errors"
+	"fmt"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
-
-// CreateType writes the definition of the new nominal type nt and its name
-// name in the namespace ns. full is the name of nt with its namespace.
-func CreateType(tx Txn, ns catalog.ObjectID, name, full string, nt *catalog.NominalType) error {
-	target, err := catalog.EncodeNameTarget(nt.Object())
-	if err != nil {
-		return err
-	}
-	if err := putDefinition(tx, nt, full); err != nil {
-		return err
-	}
-	tx.Put(catalog.NameKey(ns, name), target)
-	return nil
-}
-
-// DropType removes the name name of the nominal type id in the namespace ns
-// and its definition. It fails with DEPENDENTS_EXIST when any table column
-// still uses the type.
-func DropType(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
-	return dropType(tx, droppedType{ns: ns, name: name, full: full, id: id}, "DROP TYPE")
-}
-
-// CreateTable writes the definition of the new table t, its name name in
-// the namespace ns, the definition of each table that a link of t points
-// to, with the links of t, and each nominal type that a column of t uses.
-// full is the name of t with its namespace.
-func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Table) error {
-	target, err := catalog.EncodeNameTarget(t.Object())
-	if err != nil {
-		return err
-	}
-	if err := putDefinition(tx, t, full); err != nil {
-		return err
-	}
-	tx.Put(catalog.NameKey(ns, name), target)
-	if err := linkTargets(tx, t, full); err != nil {
-		return err
-	}
-	return addTableTypeUsers(tx, t, full)
-}
-
-// putDefinition writes d, the definition of the object name, which a
-// statement creates or changes. Every statement writes a definition through
-// it, so each one checks the limits of the catalog on the definition and on
-// the catalog after it applies: the columns of a table and the size of the
-// definition, which catalog.CheckDefinition checks, and the size of the
-// catalog, which grows by the change of the size of the definition, as
-// catalog.CheckGrowth checks. putDefinition writes nothing when a limit
-// fails.
-func putDefinition(tx Txn, d catalog.Descriptor, name string) error {
-	descriptor, err := catalog.EncodeDescriptor(d)
-	if err != nil {
-		return err
-	}
-	if err := catalog.CheckDefinition(d, name, descriptor); err != nil {
-		return err
-	}
-	before, err := tx.CatalogBytes()
-	if err != nil {
-		return err
-	}
-	key := catalog.DescriptorKey(d.Object().ID)
-	old, found, err := tx.Lookup(key)
-	if err != nil {
-		return err
-	}
-	after := before + int64(len(descriptor))
-	if found {
-		after -= int64(len(old))
-	}
-	if err := catalog.CheckGrowth(before, after); err != nil {
-		return err
-	}
-	tx.Put(key, descriptor)
-	return nil
-}
-
-// DropTable removes the name name of the table id in the namespace ns, its
-// definition, and every key of the table: its rows, and the entries and the
-// counters that begin with the ID of the table. full is the name of the
-// table with its namespace. It reads the definition of the table, and fails
-// with DEPENDENTS_EXIST when a link of another table points to it. It
-// writes the definition of each table that a link of the table points to,
-// without those links.
-func DropTable(tx Txn, ns catalog.ObjectID, name, full string, id catalog.ObjectID) error {
-	def, err := tableDef(tx, id)
-	if err != nil {
-		return err
-	}
-	return dropTables(tx, []droppedTable{{ns: ns, name: name, full: full, def: def}}, "DROP TABLE")
-}
 
 // TruncateTable removes the rows of t that the statement writes, with the
 // index entries and the unique entries of the rows: in a table with a tenant
@@ -220,4 +132,25 @@ func deleteSpans(tx Txn, spans []keyspace.Span) {
 	for _, span := range spans {
 		tx.DeleteRange(span.Start, span.End)
 	}
+}
+
+// checkTruncate fails with DEPENDENTS_EXIST when a link of another table
+// points to the table t, whose name with its namespace is name, and whose
+// rows of the tenant ten, or of every tenant for the zero ID, a TRUNCATE
+// TABLE removes: unless the transaction truncated the rows of that table
+// that the link can hold, and wrote no row of it since. Then it records the
+// truncation in the transaction. The answer depends only on the schema, and
+// on what the transaction truncated before, not on the rows.
+func checkTruncate(tx Txn, t *catalog.Table, name string, ten tenant.ID) error {
+	for _, l := range t.IncomingTableLinks {
+		if l.Table != t.ID && !tx.HasTruncated(l.Table, ten) {
+			//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
+			return dberr.New(reasons.DependentsExist, fmt.Sprintf("TRUNCATE TABLE of the table %s, which the link %s of the table %s points to; truncate that table first in the same transaction", name, l.LinkName, l.TableName),
+				dberr.Field(reasons.MetadataObjectType, "link"),
+				//msgcheck:allow the name of an object is allowed in an error
+				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
+		}
+	}
+	tx.Truncated(t, ten)
+	return nil
 }

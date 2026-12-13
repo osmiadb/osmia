@@ -12,12 +12,6 @@ import (
 // of a key shares from catalog, so that EXPLAIN and a conflict name a read
 // alike.
 
-// unnamed returns the reads of tx with no source, as the statements that
-// change the definitions read the catalog.
-func unnamed(tx Txn) catalog.Get {
-	return func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) }
-}
-
 // keyRead is the source of a read of the key k of a table: the read that a
 // write makes of the key of its row, or of the entries of a unique
 // constraint with the values of its row, to find that no other row has

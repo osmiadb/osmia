@@ -1,0 +1,124 @@
+package ddl
+
+import (
+	"errors"
+	"testing"
+
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
+)
+
+func errMetadata(t *testing.T, de *dberr.Error) map[string]string {
+	t.Helper()
+	ce := de.Wire("")
+	for _, d := range ce.Details() {
+		v, err := connectproto.UnmarshalErrorDetail(d)
+		if err != nil {
+			continue
+		}
+		if info, ok := v.(*errdetails.ErrorInfo); ok {
+			return info.GetMetadata()
+		}
+	}
+	return nil
+}
+
+func TestNominalTypeUsersDropNamespaceAndCheckTableLinkTypes(t *testing.T) {
+	tx := &memTxn{keys: map[string][]byte{}}
+	acct := statementAccount(t)
+
+	// Create schema s1 with type t_id, and schema s2 with table u using s1.t_id.
+	if err := CreateNamespace(tx, "public", &catalog.Namespace{ID: catalog.PublicID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateNamespace(tx, "s1", &catalog.Namespace{ID: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateNamespace(tx, "s2", &catalog.Namespace{ID: 11}); err != nil {
+		t.Fatal(err)
+	}
+	nt := &catalog.NominalType{ID: 20, Base: int64Type}
+	if err := CreateType(tx, 10, "t_id", "s1.t_id", nt); err != nil {
+		t.Fatal(err)
+	}
+	nomType := types.NominalOf(types.NominalTarget{ID: 20, Schema: "s1", Name: "t_id"}, int64Type)
+	arrNom, _ := types.ArrayOf(nomType)
+
+	tbl := catalog.NewTable(30)
+	_, _ = tbl.AddColumn("id", nomType)
+	_, _ = tbl.AddColumn("tags", arrNom)
+	_ = tbl.SetPrimaryKey("_pk", []catalog.ColumnID{1})
+	if err := CreateTable(tx, 11, "u", "s2.u", tbl); err != nil {
+		t.Fatal(err)
+	}
+
+	// DROP TYPE fails with DEPENDENTS_EXIST naming column u.id.
+	err := DropType(tx, 10, "t_id", "s1.t_id", 20)
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.DependentsExist {
+		t.Fatalf("DropType in use = %v, want DEPENDENTS_EXIST", err)
+	}
+	meta := errMetadata(t, de)
+	if meta[reasons.MetadataObjectType.Name()] != "column" || meta[reasons.MetadataObjectName.Name()] != "u.id" {
+		t.Errorf("DropType metadata = %v, want column u.id", meta)
+	}
+
+	// DROP SCHEMA s1 CASCADE fails because s2.u still uses s1.t_id.
+	err = DropNamespace(tx, acct, 10, "s1", true)
+	de, ok = errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.DependentsExist {
+		t.Fatalf("DropNamespace s1 CASCADE with cross-schema user = %v, want DEPENDENTS_EXIST", err)
+	}
+
+	// Drop s2.u, then DROP SCHEMA s1 CASCADE succeeds.
+	if err := DropTable(tx, 11, "u", "s2.u", 30); err != nil {
+		t.Fatalf("DropTable s2.u = %v", err)
+	}
+	if err := DropNamespace(tx, acct, 10, "s1", true); err != nil {
+		t.Fatalf("DropNamespace s1 CASCADE after dropping cross-schema user = %v", err)
+	}
+}
+
+// CheckTableLinkTypes fails when a column of a link and the column of the
+// primary key of its target do not have the same type, as a nominal type
+// and its base type do not.
+func TestCheckTableLinkTypesRejectsANominalTypeAgainstItsBase(t *testing.T) {
+	parentDef := catalog.NewTable(10)
+	_, _ = parentDef.AddColumn("a", int64Type)
+	_, _ = parentDef.AddColumn("b", int64Type)
+	_ = parentDef.SetPrimaryKey("_pk", []catalog.ColumnID{1, 2})
+
+	childDef := catalog.NewTable(20)
+	_, _ = childDef.AddColumn("id", int64Type)
+	_, _ = childDef.AddColumn("pa", nullInt64)
+	_, _ = childDef.AddColumn("pb", nullInt64)
+	_ = childDef.SetPrimaryKey("_pk", []catalog.ColumnID{1})
+	linkID, _ := childDef.AddLink("p", []catalog.ColumnID{2, 3}, 10, "public", "parents")
+	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{Table: 20, Link: linkID, TableName: "public.children", LinkName: "p"})
+
+	nom := types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "aid"}, int64Type)
+	mismatchedParent := parentDef.Clone()
+	mismatchedParent.Columns[0].Type = nom
+	mismatchedChild := childDef.Clone()
+	mismatchedChild.Columns[1].Type = typestest.Nullable(int64Type)
+	if err := CheckTableLinkTypes(fakeReader{10: mismatchedParent, 20: mismatchedChild}, 10, "public.parents"); err == nil {
+		t.Errorf("CheckTableLinkTypes with mismatched nominal/base = nil, want DEPENDENTS_EXIST")
+	}
+}
+
+type fakeReader map[catalog.ObjectID]catalog.Descriptor
+
+func (f fakeReader) Name(catalog.ObjectID, string) (catalog.NameTarget, bool, error) {
+	return catalog.NameTarget{}, false, nil
+}
+
+func (f fakeReader) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	d, ok := f[id]
+	return d, ok, nil
+}

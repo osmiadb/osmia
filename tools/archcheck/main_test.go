@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"slices"
@@ -218,6 +219,37 @@ func TestCheckEnforcesBoundariesOnDefaultRules(t *testing.T) {
 		"internal/environment is a grouping directory and must hold no Go files",
 		"internal/unknown/sub has no architecture rule: classify it in tools/archcheck",
 	}
+	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
+		t.Errorf("check =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// The sub-components of the Query Processor import each other in one
+// direction only: the binder and the planner reach no storage access, DDL and
+// row access do not import each other, and nothing below the executor
+// imports it.
+func TestCheckRejectsReverseEdgesInsideQueryProcessor(t *testing.T) {
+	edges := [][2]string{
+		{"queryprocessor/sql/bind", "queryprocessor/access"},
+		{"queryprocessor/sql/plan", "queryprocessor/txn"},
+		{"queryprocessor/ddl", "queryprocessor/access"},
+		{"queryprocessor/ddl", "queryprocessor/txn"},
+		{"queryprocessor/access", "queryprocessor/ddl"},
+		{"queryprocessor/access", "queryprocessor/sql/exec"},
+		{"queryprocessor/txn", "queryprocessor/access"},
+		{"queryprocessor/catalog", "queryprocessor/account"},
+		{"queryprocessor/sql/exec", "queryprocessor"},
+		{"cli", "queryprocessor"},
+	}
+	var pkgs []Package
+	var want []string
+	for _, e := range edges {
+		pkgs = append(pkgs, Package{ImportPath: prefix + e[0], Imports: []string{prefix + e[1]}})
+		want = append(want, fmt.Sprintf("internal/%s (component %s) imports internal/%s (component %s), which is not in its allowed dependencies", e[0], e[0], e[1], e[1]))
+	}
+	// Longest-prefix ownership: a subpackage belongs to its sub-component.
+	pkgs = append(pkgs, Package{ImportPath: prefix + "queryprocessor/types/tenant", Imports: []string{prefix + "queryprocessor/catalog"}})
+	want = append(want, "internal/queryprocessor/types/tenant (component queryprocessor/types) imports internal/queryprocessor/catalog (component queryprocessor/catalog), which is not in its allowed dependencies")
 	if got := check(defaultRules, pkgs); !slices.Equal(got, want) {
 		t.Errorf("check =\n%q\nwant\n%q", got, want)
 	}

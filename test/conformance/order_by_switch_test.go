@@ -161,7 +161,7 @@ func queryErrorText(t *testing.T, cl *client, sql string, params map[string]*osm
 		for err == nil {
 			_, err = stream.Receive()
 		}
-		if cerr := stream.Close(); cerr != nil && err == io.EOF {
+		if cerr := stream.Close(); cerr != nil && errors.Is(err, io.EOF) {
 			err = cerr
 		}
 	}

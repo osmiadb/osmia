@@ -125,6 +125,9 @@ const (
 	// giving new Views, and before the install waits for the open Views to
 	// close.
 	StageInstallDrain
+	// StageSnapshotHeld runs in TakeSnapshot after the snapshot holds its
+	// files, and before it reads them.
+	StageSnapshotHeld
 )
 
 // Options are the options of Open.

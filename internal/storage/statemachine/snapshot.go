@@ -281,6 +281,7 @@ func (m *Machine) takeSnapshot() (_ *Snapshot, err error) {
 		add(path.Join(streamsDir, held[i].Path), snapshotSource{held: &held[i], size: held[i].Size})
 	}
 	slices.SortFunc(s.files, func(a, b SnapshotFile) int { return strings.Compare(a.Path, b.Path) })
+	commitStage(StageSnapshotHeld)
 	buf := make([]byte, snapshotChunk)
 	for i := range s.files {
 		f := &s.files[i]

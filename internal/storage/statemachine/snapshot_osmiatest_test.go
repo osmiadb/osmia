@@ -479,27 +479,26 @@ func TestAMachineWritesNothingAfterAViewBrokeTheTables(t *testing.T) {
 }
 
 // TestAFailedSnapshotRemovesNoFileAfterOnBroken makes TakeSnapshot fail on
-// its first read of a file of the Table / State layer, after the background
-// work merged the runs that the snapshot holds, so that the release of the
-// hold removes their files. The release runs before OnBroken: after
-// OnBroken, the Machine changes nothing on the disk.
+// its first read of a data file of the Table / State layer. Before the
+// reads, after the snapshot holds its files, the background work merges the
+// runs that the snapshot holds, so that the release of the hold removes
+// their files. The release runs before OnBroken: after OnBroken, the
+// Machine changes nothing on the disk.
 func TestAFailedSnapshotRemovesNoFileAfterOnBroken(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
-	var armed, after atomic.Bool
+	var failing, after atomic.Bool
 	var writes atomic.Int64
-	var ex *background.Executor
 	disk := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
 		if after.Load() && class == vfs.ClassWrite {
 			writes.Add(1)
 		}
-		if class == vfs.ClassRead && strings.HasPrefix(path, "state/kv/") && strings.HasSuffix(path, ".data") && armed.CompareAndSwap(true, false) {
-			ex.RunUntilQuiet()
+		if failing.Load() && class == vfs.ClassRead && strings.HasPrefix(path, "state/kv/") && strings.HasSuffix(path, ".data") {
 			return errDisk
 		}
 		return nil
 	})
-	ex = backgroundtest.New(t, clock.Real{})
+	ex := backgroundtest.New(t, clock.Real{})
 	m, err := statemachine.Open(disk, "state", statemachine.Options{
 		Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: func(error) { after.Store(true) }},
 		StreamSegmentSize: smallSegments,
@@ -514,8 +513,16 @@ func TestAFailedSnapshotRemovesNoFileAfterOnBroken(t *testing.T) {
 			t.Fatalf("Checkpoint: %v", err)
 		}
 	}
-	armed.Store(true)
-	if _, err := m.TakeSnapshot(); !errors.Is(err, errDisk) {
+	statemachine.SetCommitHook(func(stage statemachine.CommitStage) {
+		if stage == statemachine.StageSnapshotHeld {
+			ex.RunUntilQuiet()
+			failing.Store(true)
+		}
+	})
+	defer statemachine.SetCommitHook(nil)
+	_, err = m.TakeSnapshot()
+	failing.Store(false)
+	if !errors.Is(err, errDisk) {
 		t.Fatalf("TakeSnapshot = %v, want %v", err, errDisk)
 	}
 	if !after.Load() {

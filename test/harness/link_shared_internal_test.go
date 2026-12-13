@@ -378,7 +378,8 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		return out
 	}
 
-	// Find descriptor keys for nom_x, nom_tbl, and cp.
+	// Find descriptor keys for nom_x, the only nominal type that is not a
+	// tenant type, and cp.
 	var nomTypeKey, cpTableKey string
 	var nomTypeID, cpTableID catalog.ObjectID
 	var origNT *catalog.NominalType
@@ -397,7 +398,9 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		}
 		switch d := d.(type) {
 		case *catalog.NominalType:
-			nomTypeKey, nomTypeID, origNT = k, id, d
+			if !d.IsTenant {
+				nomTypeKey, nomTypeID, origNT = k, id, d
+			}
 		case *catalog.Table:
 			if len(d.PrimaryKey.Columns) == 2 && d.HasTenant() {
 				cpTableKey, cpTableID, cpColID = k, id, d.Columns[0].ID

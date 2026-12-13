@@ -137,7 +137,7 @@ func mustRun(t *testing.T, p *queryprocessor.Processor, tn tenant.Key, sql ...st
 func TestRefKVProjectsTheSharedTablesOfTheGlobalShard(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
 	mustRun(t, p, tenant.Key{},
-		"CREATE TABLE plans (id INT64, name STRING, lim INT64, SHARED, PRIMARY KEY (id), INDEX (lim))",
+		"CREATE TABLE plans (id INT64, name STRING, lim INT64, PRIMARY KEY (id), INDEX (lim)) SHARED",
 		"CREATE TABLE internal (id INT64, v STRING, PRIMARY KEY (id))")
 	check := func(step string) {
 		t.Helper()
@@ -193,7 +193,7 @@ func TestRefKVProjectsTheSharedTablesOfTheGlobalShard(t *testing.T) {
 func TestRefKVRebuildsWhenItsRootDoesNotNameTheStateOfTheGlobalShard(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	n, p := openRefNode(t, dir, 0)
-	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))", "CREATE TABLE internal (id INT64, PRIMARY KEY (id))")
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED", "CREATE TABLE internal (id INT64, PRIMARY KEY (id))")
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10), (2, 20)")
 	// The last entries change no key of the projection, so only the
 	// checkpoint writes their LSN to its root.
@@ -243,7 +243,7 @@ func TestRefKVRebuildsWhenItsRootDoesNotNameTheStateOfTheGlobalShard(t *testing.
 func TestSharedDataSizeLimit(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	n, p := openRefNode(t, dir, 0)
-	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, SHARED, PRIMARY KEY (id), INDEX (name))")
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id), INDEX (name)) SHARED")
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name) VALUES (1, 'aaaa')")
 	row := refRootOf(n).bytes
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name) VALUES (2, 'aaab')")
@@ -327,7 +327,7 @@ func TestSharedDataSizeCountsTheChunksOfBitmapIndexes(t *testing.T) {
 		}
 	}
 	n, p := openRefNode(t, dir, 0)
-	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, note STRING, SHARED, PRIMARY KEY (id), INDEX (name))")
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, note STRING, PRIMARY KEY (id), INDEX (name)) SHARED")
 	empty := refRootOf(n).bytes
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, note) VALUES (1, 'aaaa', '')")
 	row := refRootOf(n).bytes - empty
@@ -405,7 +405,7 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 			t.Fatalf("Lead: %v", err)
 		}
 		ta, tb, shard := oneShardTenants(t)
-		mustRun(t, p, tenant.Key{}, "CREATE TABLE items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+		mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 		reads := []func(tn tenant.Key) error{
 			func(tn tenant.Key) error {
 				_, err := queryInts(t.Context(), p, tn, "SELECT id FROM items")
@@ -457,9 +457,9 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
 	ta, _, shardA, _ := distinctShardTenants(t)
 	mustRun(t, p, tenant.Key{},
-		"CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))",
-		"CREATE TABLE tiers (id INT64, name STRING, SHARED, PRIMARY KEY (id))",
-		"CREATE TABLE items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+		"CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
+		"CREATE TABLE tiers (id INT64, name STRING, PRIMARY KEY (id)) SHARED",
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)", "INSERT INTO tiers (id, name) VALUES (1, 'gold')")
 	proc := n.byID[shardA].proc
 	read := func(it *queryprocessor.Interactive, sql string) (int64, error) {
@@ -548,7 +548,7 @@ func refRootOf(n *Node) refRoot {
 func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
 	ta, _, shardA, _ := distinctShardTenants(t)
-	mustRun(t, p, tenant.Key{}, "CREATE TABLE items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+	mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (1)")
 	sh := n.byID[shardA]
 	a := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
@@ -598,7 +598,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 			t.Fatalf("Lead: %v", err)
 		}
 		ta, _, shardA, _ := distinctShardTenants(t)
-		mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
+		mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
 		synctest.Wait()
 		sh := n.byID[shardA]
 		views := sh.machine.Views()
@@ -690,7 +690,7 @@ func recordRefPublishes(t *testing.T, n *Node) func() []refPublish {
 func TestTheProjectionPublishesAnEntryBeforeTheStateMachine(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
 	ta, _, _, _ := distinctShardTenants(t)
-	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
 	publishes := recordRefPublishes(t, n)
 	_, before := n.ref.sharedData()
 	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
@@ -717,7 +717,7 @@ func TestTheProjectionPublishesAnEntryBeforeTheStateMachine(t *testing.T) {
 // state, so a wait for that state ends on the floor.
 func TestAnInstallOnTheGlobalShardSetsTheFloorBeforeItPublishes(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
-	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))", "INSERT INTO plans (id, lim) VALUES (1, 10)")
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED", "INSERT INTO plans (id, lim) VALUES (1, 10)")
 	publishes := recordRefPublishes(t, n)
 	n.global.applyMu.Lock()
 	v, err := n.global.machine.Views().View()

@@ -57,7 +57,7 @@ func parseSteps(t testing.TB, steps []Step) []*syntax.Parsed {
 	}
 	parsed := make([]*syntax.Parsed, len(steps))
 	for i, s := range steps {
-		p, err := parse(s.SQL, rpc, tenant.ID{})
+		p, err := parse(s.SQL, rpc, tenant.ID{}, s.Params)
 		if err != nil {
 			t.Fatalf("parse %q: %v", s.SQL, err)
 		}
@@ -409,7 +409,7 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 	batch(t, l, step(createT))
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
 	r := newReader(e.log, stateViews{e.machine.Views()}, (&fixedClock{t0}).Now, nil)
-	parsed, err := parse("SELECT * FROM t", statements.RpcQuery, tenant.ID{})
+	parsed, err := parse("SELECT * FROM t", statements.RpcQuery, tenant.ID{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

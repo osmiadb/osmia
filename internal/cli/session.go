@@ -193,6 +193,9 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.out.done(parsed.Statement.Kind().Name())
 	case c.Sends(statements.RpcControl):
+		if s.opts.tenant != "" {
+			return &statementError{err: errors.New("an operational control statement acts on the whole instance; run it without --tenant")}
+		}
 		if _, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql}); err != nil {
 			return &statementError{err: rpcError("", err)}
 		}

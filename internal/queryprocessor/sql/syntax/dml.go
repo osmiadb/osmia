@@ -10,7 +10,7 @@ func (p *parser) insert() *Insert {
 	ins := &Insert{At: p.advance().pos}
 	p.expectKeyword("INTO")
 	target := "the name of the table"
-	if p.startsDeadLettersInsert() {
+	if p.startsDeadLettersInsert(0) {
 		p.markFold(p.peek().pos)
 		p.advance()
 		p.advance()
@@ -51,17 +51,17 @@ func (p *parser) insert() *Insert {
 	return ins
 }
 
-// startsDeadLettersInsert reports whether the next tokens after INSERT INTO
-// begin dead_letters(<target>) rather than a table named dead_letters followed
-// by its column list.
-func (p *parser) startsDeadLettersInsert() bool {
-	if !isWord(p.peek(), "DEAD_LETTERS") || p.peekAt(1).kind != tLParen {
+// startsDeadLettersInsert reports whether the tokens from the token at the
+// index at after INSERT INTO begin dead_letters(<target>) rather than a table
+// named dead_letters followed by its column list.
+func (p *parser) startsDeadLettersInsert(at int) bool {
+	if !p.startsDeadLetters(at) {
 		return false
 	}
-	if !isName(p.peekAt(2)) {
+	if !isName(p.peekAt(at + 2)) {
 		return true
 	}
-	i := 3
+	i := at + 3
 	for p.peekAt(i).kind == tComma {
 		if !isName(p.peekAt(i + 1)) {
 			return true
@@ -72,6 +72,12 @@ func (p *parser) startsDeadLettersInsert() bool {
 		return true
 	}
 	return p.peekAt(i+1).kind == tLParen && !p.startsQuery(i+2)
+}
+
+// startsDeadLetters reports whether the tokens from the token at the index at
+// begin dead_letters(, rather than the name of a table named dead_letters.
+func (p *parser) startsDeadLetters(at int) bool {
+	return isWord(p.peekAt(at), "DEAD_LETTERS") && p.peekAt(at+1).kind == tLParen
 }
 
 // onConflict parses ON CONFLICT [(<column>, ...)] DO NOTHING, or ON
@@ -136,8 +142,8 @@ func (p *parser) update() *Update {
 func (p *parser) delete() *Delete {
 	d := &Delete{At: p.advance().pos}
 	p.expectKeyword("FROM")
-	if t := p.peek(); isWord(t, "DEAD_LETTERS") && p.peekAt(1).kind == tLParen {
-		p.markFold(t.pos)
+	if p.startsDeadLetters(0) {
+		p.markFold(p.peek().pos)
 		p.advance()
 		p.advance()
 		p.enter()
@@ -209,9 +215,9 @@ func (p *parser) startJob() *StartJob {
 	switch {
 	case isWord(t, "UPDATE"):
 		j.Statement = p.update()
-	case isWord(t, "DELETE") && !isWord(p.peekAt(2), "DEAD_LETTERS"):
+	case isWord(t, "DELETE") && !p.startsDeadLetters(2):
 		j.Statement = p.delete()
-	case isWord(t, "INSERT") && !isWord(p.peekAt(2), "DEAD_LETTERS"):
+	case isWord(t, "INSERT") && !p.startsDeadLettersInsert(2):
 		j.Statement = p.insert()
 	case j.CrossTenant:
 		p.unexpected("UPDATE, DELETE FROM <table>, or INSERT INTO <table>")

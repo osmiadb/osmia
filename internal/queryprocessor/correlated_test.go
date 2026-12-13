@@ -24,7 +24,7 @@ import (
 // to the record of the transaction.
 func runCounted(t *testing.T, tx *txn.Tx, i int, sql string) (rows, reads int) {
 	t.Helper()
-	parsed, err := parse(sql, statements.RpcTransaction, tenant.ID{})
+	parsed, err := parse(sql, statements.RpcTransaction, tenant.ID{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25", ids},
 		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25 ORDER BY a.s", sorted + ids},
 	} {
-		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{})
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -259,7 +259,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		{pairs + " ORDER BY a.s", true},
 		{pairs + " WHERE x = 1 ORDER BY a.s", false},
 	} {
-		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{})
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

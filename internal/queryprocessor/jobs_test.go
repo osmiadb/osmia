@@ -80,6 +80,44 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 	}
 }
 
+// EXPLAIN START JOB checks its request as START JOB does, through each RPC
+// that sends EXPLAIN: a request with a tenant ID cannot send EXPLAIN START
+// JOB CROSS TENANT, and the named parameters of the request must match the
+// statement, before the server reports that it does not build the job.
+func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
+	l := newEnv(t, true).start(t, clock.Real{})
+	batch(t, l, step("CREATE TABLE t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
+	tn, err := tenant.Parse("a", "the test tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := paramsOf(types.Int64Value(1))
+	cases := []struct {
+		name   string
+		tn     tenant.ID
+		sql    string
+		params ParamMap
+		want   reasons.Error
+	}{
+		{"a DELETE of one tenant", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
+		{"a DELETE across the tenants", tenant.ID{}, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.Unimplemented},
+		{"CROSS TENANT with a tenant ID", tn, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.InvalidRequest},
+		{"a parameter that the request omits", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", nil, reasons.InvalidRequest},
+		{"a parameter that the statement does not have", tn, "EXPLAIN START JOB DELETE FROM t", id, reasons.InvalidRequest},
+		{"a parameter with a name that breaks the rule", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $P1", nil, reasons.InvalidValue},
+	}
+	for _, c := range cases {
+		wantReason(t, "Query of "+c.name, l.Query(t.Context(), c.tn, c.sql, c.params, discardRows{}), c.want)
+		_, err := l.ExecuteTx(t.Context(), c.tn, []Step{{SQL: c.sql, Params: c.params}}, nil, nil)
+		wantReason(t, "ExecuteTx of "+c.name, err, c.want)
+		err = l.Transaction(t.Context(), Begin{Tenant: c.tn}, func(it *Interactive) (End, error) {
+			_, err := it.Execute(Step{SQL: c.sql, Params: c.params})
+			return Rollback, err
+		})
+		wantReason(t, "Transaction of "+c.name, err, c.want)
+	}
+}
+
 // The first keywords of a START JOB statement and the tenant ID of the
 // request alone decide the shard that checks it: START JOB ALTER TABLE and
 // START JOB CROSS TENANT go to the Meta Shard, whose catalog the request

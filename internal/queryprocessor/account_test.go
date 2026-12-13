@@ -51,7 +51,7 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 		{"UPDATE t SET s = s WHERE id <= 25", 2 * held},
 		{"DELETE FROM t WHERE id <= 25", held},
 	} {
-		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{})
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

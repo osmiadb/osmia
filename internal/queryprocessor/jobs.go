@@ -27,7 +27,7 @@ import (
 // of a transaction binds. This server runs no job, so a statement that
 // passes the checks fails with UNIMPLEMENTED.
 func (p *Processor) StartJob(ctx context.Context, tn tenant.ID, sql string, params ParamMap) error {
-	parsed, err := parse(sql, statements.RpcStartJob, tn)
+	parsed, err := parse(sql, statements.RpcStartJob, tn, params)
 	if err != nil {
 		return err
 	}
@@ -35,14 +35,7 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.ID, sql string, para
 	if !ok {
 		return fmt.Errorf("the statement of the class of START JOB is a %s", parsed.Statement.Kind().Name())
 	}
-	_, hasTenant := tn.Get()
-	meta := j.CrossTenant || j.Statement.Kind() == statements.AlterTable
-	if meta && hasTenant {
-		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send START JOB ALTER TABLE or START JOB CROSS TENANT, whose job the Meta Shard registers; send it without a tenant ID")
-	}
-	if err := checkParamNames(params, parsed.ParamNames); err != nil {
-		return err
-	}
+	meta := metaJob(j)
 	var target Shard
 	targetShard := shardmap.GlobalID
 	switch id, ok := tn.Get(); {
@@ -65,6 +58,32 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.ID, sql string, para
 		return sp.Processor().checkJob(ctx, req, parsed, params, targetShard)
 	}
 	return p.checkJob(ctx, req, parsed, params, targetShard)
+}
+
+// metaJob reports whether the Meta Shard registers the job of j.
+func metaJob(j *syntax.StartJob) bool {
+	return j.CrossTenant || j.Statement.Kind() == statements.AlterTable
+}
+
+// startJobOf returns the START JOB of s, which is START JOB or EXPLAIN START
+// JOB, or nil for another statement.
+func startJobOf(s syntax.Statement) *syntax.StartJob {
+	if e, ok := s.(*syntax.Explain); ok {
+		s = e.Statement
+	}
+	j, _ := s.(*syntax.StartJob)
+	return j
+}
+
+// checkJobRequest checks the request of START JOB j, whose parameters have
+// the names names, with the tenant ID tn and the named parameters params.
+// A request with a tenant ID cannot send a job that the Meta Shard
+// registers.
+func checkJobRequest(j *syntax.StartJob, names []string, tn tenant.ID, params ParamMap) error {
+	if _, ok := tn.Get(); ok && metaJob(j) {
+		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send START JOB ALTER TABLE or START JOB CROSS TENANT, whose job the Meta Shard registers; send it without a tenant ID")
+	}
+	return checkParamNames(params, names)
 }
 
 // checkJob binds the parsed statement of START JOB with the named
@@ -103,7 +122,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, parsed *
 // job. This server runs no job, so a statement whose parameters pass the
 // checks fails with UNIMPLEMENTED.
 func (p *Processor) ControlJob(tn tenant.ID, sql string, params ParamMap) error {
-	parsed, err := parse(sql, statements.RpcControlJob, tn)
+	parsed, err := parse(sql, statements.RpcControlJob, tn, params)
 	if err != nil {
 		return err
 	}
@@ -124,7 +143,7 @@ func (p *Processor) ControlJob(tn tenant.ID, sql string, params ParamMap) error 
 // tenant ID. This server runs no statement of operational control, so a
 // statement whose parameters pass the checks fails with UNIMPLEMENTED.
 func (p *Processor) Control(sql string, params ParamMap) error {
-	parsed, err := parse(sql, statements.RpcControl, tenant.ID{})
+	parsed, err := parse(sql, statements.RpcControl, tenant.ID{}, params)
 	if err != nil {
 		return err
 	}

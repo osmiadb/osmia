@@ -270,3 +270,25 @@ func TestSessionSendsADDLTransactionInOneExecuteCatalogTx(t *testing.T) {
 		}
 	}
 }
+
+// With --tenant, osmia sql rejects an operational control statement before
+// it sends anything, because Control acts on the whole instance and has no
+// tenant ID. A single-tenant ControlJob still goes out with the tenant.
+func TestSessionRejectsControlWithTenant(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	s.opts.tenant = "acme:tenant_1"
+	ctx := t.Context()
+
+	for _, sql := range []string{"PAUSE CONSUMER c", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"} {
+		err := s.run(ctx, sql)
+		if _, ok := errors.AsType[*statementError](err); !ok {
+			t.Fatalf("run %q with --tenant = %v, want a statementError", sql, err)
+		}
+	}
+	if err := s.run(ctx, "PAUSE JOB 'j'"); err != nil {
+		t.Fatalf("run PAUSE JOB with --tenant: %v", err)
+	}
+	if want := []string{"ControlJob:PAUSE JOB 'j'"}; !slices.Equal(rec.calls, want) {
+		t.Fatalf("calls = %v, want %v", rec.calls, want)
+	}
+}

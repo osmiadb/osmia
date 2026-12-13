@@ -43,7 +43,7 @@ func (p *Processor) Query(ctx context.Context, tn tenant.ID, sql string, params 
 // pageToken), streaming columns and rows to out and returning any
 // next_page_token and prev_page_token.
 func (p *Processor) QueryPage(ctx context.Context, tn tenant.ID, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
-	parsed, err := parse(sql, statements.RpcQuery, tn)
+	parsed, err := parse(sql, statements.RpcQuery, tn, params)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}

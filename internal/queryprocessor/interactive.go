@@ -202,7 +202,7 @@ func (it *Interactive) Execute(s Step) (exec.Result, error) {
 	it.steps++
 	var res exec.Result
 	var page exec.PageRequest
-	parsed, err := parse(s.SQL, statements.RpcTransaction, it.tx.Tenant())
+	parsed, err := parse(s.SQL, statements.RpcTransaction, it.tx.Tenant(), s.Params)
 	if err == nil {
 		page, err = buildPageRequest(s.SQL, parsed, s.Params, it.tx.Tenant(), s.PageSize, s.PageToken)
 	}

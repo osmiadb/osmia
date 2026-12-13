@@ -118,7 +118,7 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 		{"INSERT INTO kv (k, v) VALUES ('a', 2), ('bb', 3) ON CONFLICT (k) DO UPDATE SET v = excluded.v", keys},
 		{"INSERT INTO kv (k, v) SELECT k, v FROM kv ON CONFLICT (k) DO NOTHING", 0},
 	} {
-		parsed, err := parse(c.sql, statements.RpcExecuteTx, tenant.ID{})
+		parsed, err := parse(c.sql, statements.RpcExecuteTx, tenant.ID{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

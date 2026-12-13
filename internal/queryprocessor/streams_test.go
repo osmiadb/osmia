@@ -90,7 +90,7 @@ func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.ID, steps ...
 	t.Helper()
 	parsed := make([]*syntax.Parsed, len(steps))
 	for i, s := range steps {
-		p, err := parse(s.SQL, statements.RpcExecuteTx, tn)
+		p, err := parse(s.SQL, statements.RpcExecuteTx, tn, nil)
 		if err != nil {
 			t.Fatalf("parse %q: %v", s.SQL, err)
 		}

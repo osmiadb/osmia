@@ -871,7 +871,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		}
 		for i, sql := range dmlSteps {
 			acct := tx.Statement(i)
-			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.ID{})
+			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.ID{}, nil)
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
 			}

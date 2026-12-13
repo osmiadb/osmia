@@ -110,7 +110,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	parsed := make([]*syntax.Parsed, len(steps))
 	pages := make([]exec.PageRequest, len(steps))
 	for i, s := range steps {
-		ps, err := parse(s.SQL, rpc, tn)
+		ps, err := parse(s.SQL, rpc, tn, s.Params)
 		if err == nil {
 			pages[i], err = buildPageRequest(s.SQL, ps, s.Params, tn, s.PageSize, s.PageToken)
 		}
@@ -505,14 +505,21 @@ func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageReq
 }
 
 // parse parses the statement sql, and checks that the RPC rpc can send it,
-// with the tenant ID tn.
-func parse(sql string, rpc statements.Rpc, tn tenant.ID) (*syntax.Parsed, error) {
+// with the tenant ID tn. For START JOB and EXPLAIN START JOB, whose bind
+// fails with UNIMPLEMENTED, it also checks the tenant ID and the named
+// parameters params of the request, so that those errors come first.
+func parse(sql string, rpc statements.Rpc, tn tenant.ID, params ParamMap) (*syntax.Parsed, error) {
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		return nil, perr.DBError()
 	}
 	if err := exec.Check(p, rpc, tn); err != nil {
 		return nil, err
+	}
+	if j := startJobOf(p.Statement); j != nil {
+		if err := checkJobRequest(j, p.ParamNames, tn, params); err != nil {
+			return nil, err
+		}
 	}
 	return p, nil
 }

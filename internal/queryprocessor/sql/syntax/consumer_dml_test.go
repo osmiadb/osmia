@@ -95,6 +95,11 @@ func TestRedriveConsumerStatements(t *testing.T) {
 		{"INSERT INTO dead_letters(w) (invoice_id, _dead_letter_reason) VALUES ($id, 'TERM') RETURNING _event_id", "(insert (dead-letters w) (columns invoice_id _dead_letter_reason) (values $id 'TERM') (returning [_event_id]))"},
 		{"INSERT INTO dead_letters(billing.worker) (invoice_id) SELECT id FROM invoices", "(insert (dead-letters billing.worker) (columns invoice_id) (query (select [id] (from invoices))))"},
 		{"INSERT INTO dead_letters (a, b) VALUES (1, 2)", "(insert dead_letters (columns a b) (values 1 2))"},
+		// START JOB takes a statement on a table named dead_letters.
+		{"START JOB DELETE FROM dead_letters WHERE id = 1", "(start-job (delete dead_letters (where (= id 1))))"},
+		{"START JOB INSERT INTO dead_letters (id) SELECT id FROM src", "(start-job (insert dead_letters (columns id) (query (select [id] (from src)))))"},
+		{"START JOB CROSS TENANT DELETE FROM dead_letters", "(start-job-cross-tenant (delete dead_letters))"},
+		{"START JOB CROSS TENANT INSERT INTO dead_letters (id) SELECT id FROM src", "(start-job-cross-tenant (insert dead_letters (columns id) (query (select [id] (from src)))))"},
 		{"REDRIVE FROM dead_letters(w)", "(redrive (dead-letters w))"},
 		{"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._dead_letter_reason = 'MAX_DELIVER' LIMIT 10 RETURNING d._event_id", "(redrive (dead-letters billing.worker as d) (where (= d._dead_letter_reason 'MAX_DELIVER')) (limit 10) (returning [d._event_id]))"},
 		{"redrive consumer billing.w;", "(redrive-consumer billing.w)"},
@@ -121,7 +126,8 @@ func TestRedriveConsumerStatements(t *testing.T) {
 // REDRIVE takes WHERE before LIMIT, and neither RETURNING nor IN
 // BACKGROUND. A DELETE FROM dead_letters() takes no IN BACKGROUND either,
 // and no statement takes IN BACKGROUND: START JOB in front registers a job.
-// START JOB takes no statement on dead_letters().
+// START JOB takes no statement on dead_letters(), and takes one on a table
+// named dead_letters.
 func TestRedriveConsumerStatementErrors(t *testing.T) {
 	for _, tt := range []struct {
 		sql, at, message string
@@ -140,6 +146,8 @@ func TestRedriveConsumerStatementErrors(t *testing.T) {
 		{"INSERT INTO t (a) SELECT a FROM u IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"ALTER TABLE t ADD INDEX (a) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"START JOB DELETE FROM dead_letters(w)", "DELETE", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
+		{"START JOB INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
+		{"START JOB CROSS TENANT DELETE FROM dead_letters(w)", "DELETE", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB CROSS TENANT ALTER TABLE t ADD INDEX (a)", "ALTER", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"START JOB EMIT INTO s TYPE 'a'", "EMIT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},

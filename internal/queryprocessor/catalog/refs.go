@@ -87,14 +87,15 @@ func (t *TableTarget) ReadName() ReadName {
 }
 
 // ReadNames returns the EXPLAIN / OCC read names for checking an incoming
-// table-level LINK on parent DELETE or PK-updating UPDATE:
-//   - a single PRIMARY_KEY read (range_columns = link constituent columns) when
-//     the link matches a prefix of the child table's primary key;
+// ENFORCED table-level LINK on parent DELETE. The tenant column of the child
+// table is in no read name, because the check reads one tenant:
+//   - a single PRIMARY_KEY read (range_columns = the other constituent
+//     columns) when the link is covered by the child table's primary key;
 //   - otherwise, PRIMARY_KEY first for any constituent that is the sole column
 //     of a 1-column PK, followed by INDEX reads for the remaining constituent
 //     columns ordered by key_name (column name) in UTF-8 byte order.
 func (in *TableIncoming) ReadNames() []ReadName {
-	if in.Def.LinkMatchesPKPrefix(in.Link) {
+	if in.Def.LinkCoveredByKey(in.Link) {
 		return []ReadName{in.PKPrefixReadName()}
 	}
 	var pk []ReadName
@@ -104,6 +105,9 @@ func (in *TableIncoming) ReadNames() []ReadName {
 		solePK = in.Def.PrimaryKey.Columns[0]
 	}
 	for _, pos := range in.Columns {
+		if in.Def.HasTenant() && in.Def.Columns[pos].ID == in.Def.TenantColumn {
+			continue
+		}
 		if in.Def.Columns[pos].ID == solePK {
 			pk = append(pk, in.ColumnReadName(pos, true))
 		} else {
@@ -115,12 +119,15 @@ func (in *TableIncoming) ReadNames() []ReadName {
 }
 
 // PKPrefixReadName returns the name of the read of the check of in when the
-// link matches a prefix of the primary key of the child table: one read of
-// the primary key, narrowed by the columns of the link.
+// link is covered by the primary key of the child table: one read of the
+// primary key, narrowed by the columns of the link other than the tenant
+// column.
 func (in *TableIncoming) PKPrefixReadName() ReadName {
-	cols := make([]string, len(in.Columns))
-	for i, pos := range in.Columns {
-		cols[i] = in.Def.Columns[pos].Name
+	var cols []string
+	for _, pos := range in.Columns {
+		if c := in.Def.Columns[pos]; !in.Def.HasTenant() || c.ID != in.Def.TenantColumn {
+			cols = append(cols, c.Name)
+		}
 	}
 	n := ReadName{ObjectType: ObjectTable, KeyType: KeyTypePrimaryKey, RangeColumns: cols}
 	n.Schema, n.Object = SplitName(in.Name)

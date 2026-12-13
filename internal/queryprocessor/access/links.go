@@ -15,11 +15,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// A table-level LINK declares a referential relationship from one or more
-// constituent columns of a table to the primary key of a target table, in the
-// tenant of the row. The links hold at the end of each statement: whenever all
-// constituent columns of a link are non-NULL, their tuple names a row that
-// exists in the target table.
+// An ENFORCED table-level LINK keeps a referential relationship from one or
+// more constituent columns of a table to the primary key of a target table, in
+// the tenant of the row. The links hold at the end of each statement: whenever
+// all constituent columns of a link are non-NULL, their tuple names a row that
+// exists in the target table. A default LINK has no check, and bind gives a
+// written table only its ENFORCED links in Table.Links.
 //
 // A statement owes two kinds of checks, which Checks keeps until the end of
 // the statement and then runs on the state at that end:
@@ -71,11 +72,13 @@ func (e *RowError) Error() string { return e.Err.Error() }
 func (e *RowError) Unwrap() error { return e.Err }
 
 // removedKey is the key of a row of t that the statement took away: key,
-// with the tenant id of the row and the values of its primary key columns.
+// with the tenant id of the row, the value of its tenant column, and the
+// values of its primary key columns.
 type removedKey struct {
 	t      Table
 	key    []byte
 	id     tenant.Key
+	tenant types.Value
 	values []types.Value
 }
 
@@ -167,11 +170,16 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 		}
 		pkVals[i] = ch.Old.Values[pos]
 	}
+	var tenantVal types.Value
+	if t.Def.HasTenant() {
+		pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
+		tenantVal = ch.Old.Values[pos]
+	}
 	if err := acct.Hold(len(ch.Old.key)); err != nil {
 		return err
 	}
 	c.gone[string(ch.Old.key)] = true
-	c.removed = append(c.removed, removedKey{t: t, key: ch.Old.key, id: id, values: pkVals})
+	c.removed = append(c.removed, removedKey{t: t, key: ch.Old.key, id: id, tenant: tenantVal, values: pkVals})
 	return nil
 }
 
@@ -232,11 +240,16 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 // checkNoTableLink fails with DEPENDENTS_EXIST when any row of child table in
 // points to the parent primary key removed by r.
 //
-// When the link matches a prefix of the child's primary key, it scans the
-// child table_row prefix span directly. Otherwise, if one constituent column
-// is the child's sole primary-key column, it point-probes that single row;
-// else it intersects forward 0x00 bitmap chunks across constituent columns in
-// key_name order.
+// A child row of another tenant names a row of its own tenant, so the check
+// reads the tenant of r alone, where the tenant column of the child has the
+// tenant of r. A constituent column that is that tenant column holds a value
+// that only the target rows whose primary key value there is the tenant of r
+// match. When the other constituent columns are a prefix of the primary key
+// of the child without its tenant column, the check scans the rows of that
+// prefix: with no such column, every row of the tenant. Otherwise, if one
+// constituent column is the child's sole primary-key column, it point-probes
+// that single row; else it intersects forward 0x00 bitmap chunks across the
+// other constituent columns in key_name order.
 func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog.TableIncoming) error {
 	def := in.Def
 	kt := keyspace.NoTenant()
@@ -245,17 +258,14 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 		if kt, err = keyTenant(def, r.id); err != nil {
 			return err
 		}
-	}
-	if def.LinkMatchesPKPrefix(in.Link) {
-		kvs := make([]keyspace.Value, len(in.Columns))
-		for i, pos := range in.Columns {
-			kv, err := keyValue(def.Columns[pos].Type, r.values[i])
-			if err != nil {
-				return fmt.Errorf("the value of the link %q of the table %d: %w", in.Link.Name, def.ID, err)
+		for i, col := range in.Link.Columns {
+			if col == def.TenantColumn && !types.Equal(r.values[i], r.tenant) {
+				return nil
 			}
-			kvs[i] = kv
 		}
-		span, err := keyspace.TableRowValuesSpan(uint64(def.ID), kt, kvs)
+	}
+	if def.LinkCoveredByKey(in.Link) {
+		span, err := linkPrefixSpan(def, kt, r, in)
 		if err != nil {
 			return err
 		}
@@ -273,7 +283,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 	}
 	// If a constituent column is the sole column of a 1-column PK on the child
 	// table, at most one child row can match: point-probe that row directly.
-	if len(def.PrimaryKey.Columns) == 1 {
+	if len(def.PrimaryKey.Columns) == 1 && def.PrimaryKey.Columns[0] != def.TenantColumn {
 		pkColID := def.PrimaryKey.Columns[0]
 		if idx := slices.Index(in.Link.Columns, pkColID); idx >= 0 {
 			pkKey, err := rowKey(def, kt, []types.Value{r.values[idx]})
@@ -309,14 +319,17 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 		colPos  int
 		ix      catalog.Index
 	}
-	cols := make([]indexedCol, len(in.Columns))
+	cols := make([]indexedCol, 0, len(in.Columns))
 	for i, pos := range in.Columns {
 		col := def.Columns[pos]
+		if def.HasTenant() && col.ID == def.TenantColumn {
+			continue
+		}
 		ix, found := def.IndexOf(col.ID)
 		if !found {
 			return fmt.Errorf("the link %q of the table %d has no index on column %q", in.Link.Name, def.ID, col.Name)
 		}
-		cols[i] = indexedCol{colName: col.Name, linkIdx: i, colPos: pos, ix: ix}
+		cols = append(cols, indexedCol{colName: col.Name, linkIdx: i, colPos: pos, ix: ix})
 	}
 	slices.SortFunc(cols, func(a, b indexedCol) int { return cmp.Compare(a.colName, b.colName) })
 	if len(cols) == 1 {
@@ -395,6 +408,34 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 		return tableLinkedRow(r.t.Name, *in)
 	}
 	return nil
+}
+
+// linkPrefixSpan returns the span of the rows of the child table def of in, in
+// the tenant kt, that point to the row r removed when in.Link is covered by
+// the primary key of def: the shortest prefix of the primary key that holds
+// each constituent column other than the tenant column, with the value of
+// the tenant column of r where that prefix has the tenant column.
+func linkPrefixSpan(def *catalog.Table, kt keyspace.Tenant, r removedKey, in *catalog.TableIncoming) (keyspace.Span, error) {
+	n := 0
+	for i, col := range def.PrimaryKey.Columns {
+		if col != def.TenantColumn && slices.Contains(in.Link.Columns, col) {
+			n = i + 1
+		}
+	}
+	kvs := make([]keyspace.Value, n)
+	for i, col := range def.PrimaryKey.Columns[:n] {
+		v := r.tenant
+		if col != def.TenantColumn {
+			v = r.values[slices.Index(in.Link.Columns, col)]
+		}
+		pos, _ := def.ColumnIndex(col)
+		kv, err := keyValue(def.Columns[pos].Type, v)
+		if err != nil {
+			return keyspace.Span{}, fmt.Errorf("the value of the link %q of the table %d: %w", in.Link.Name, def.ID, err)
+		}
+		kvs[i] = kv
+	}
+	return keyspace.TableRowValuesSpan(uint64(def.ID), kt, kvs)
 }
 
 // tableIncomingSource is a comparable catalog.ReadSource for an incoming table LINK

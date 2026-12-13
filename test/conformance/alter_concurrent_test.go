@@ -19,7 +19,7 @@ const (
 	createMarks = "CREATE TABLE marks (id INT64, b STRING, c Nullable(INT64), PRIMARY KEY (id))"
 	createSeen  = "CREATE TABLE seen (id INT64, PRIMARY KEY (id))"
 	// createPins is a table with a link to marks, and a path that reads c.
-	createPins = "CREATE TABLE pins (id INT64, mark INT64, PRIMARY KEY (id), LINK mark_link (mark) TO marks)"
+	createPins = "CREATE TABLE pins (id INT64, mark INT64, PRIMARY KEY (id), LINK mark_link (mark) TO marks ENFORCED, INDEX (mark))"
 )
 
 // marksSetUp creates the tables of the tests, with the row 1 of marks, the

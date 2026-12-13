@@ -24,7 +24,7 @@ const (
 // indexKeyKinds are the kinds of the keys that the reads of the queries of
 // TestIndexesGiveTheRowsOfTablesWithoutThem must choose, by the key_type of
 // EXPLAIN: PRIMARY KEY, UNIQUE, scalar INDEX, multi-valued INDEX on an Array
-// column, automatic REF index, PRIMARY KEY of a link, multi-index bitmap
+// column, INDEX of a link column, PRIMARY KEY of a link, multi-index bitmap
 // combination (2+ single-column indexes on one table read), and ORDER BY-only
 // INDEX (empty range_columns).
 var indexKeyKinds = []string{
@@ -42,7 +42,7 @@ var indexKeyKinds = []string{
 // with the same columns across all comparable scalar types, a STORED generated
 // column, and Array columns. The tables of one set have multiple inline single-
 // column INDEX (<column>) declarations, unique constraints (including typed
-// composites), and links with automatic REF indexes (plus one composite
+// composites), and links with the indexes of their columns (plus one composite
 // primary key beginning with its link). The tables of the other set have only
 // their primary keys, and an INT64 column in the place of each link. The same
 // rows go into both sets, and the same writes change them: single-row UPDATE,

@@ -155,7 +155,7 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE shelves (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE stock (id INT64, shelf INT64, price INT64, qty INT64, total INT64 AS (price * qty) STORED, PRIMARY KEY (id), CONSTRAINT qty_min CHECK (qty >= 0), LINK shelf_link (shelf) TO shelves)"))
+			cl.execDDL(t, sqlStep("CREATE TABLE shelves (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE stock (id INT64, shelf INT64, price INT64, qty INT64, total INT64 AS (price * qty) STORED, PRIMARY KEY (id), CONSTRAINT qty_min CHECK (qty >= 0), LINK shelf_link (shelf) TO shelves ENFORCED, INDEX (shelf))"))
 			cl.batch(t, sqlStep("INSERT INTO shelves (id) VALUES (1), (2)"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 1, 10, 5)"))
 			columns := []*osmiav1.Column{{Name: "qty", Type: "INT64"}, {Name: "total", Type: "INT64"}, {Name: "price", Type: "INT64"}}
 			res := cl.batch(t, sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 2, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = stock.qty - excluded.qty, shelf = excluded.shelf WHERE excluded.total = 60 RETURNING qty, total, price"))

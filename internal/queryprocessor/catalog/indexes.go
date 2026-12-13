@@ -20,9 +20,6 @@ type Index struct {
 	Column ColumnID
 	// KeyVersion is the version of the encoding of the keys of the entries.
 	KeyVersion KeyVersion
-	// Explicit is true when an explicit INDEX (<column>) was declared. A shared
-	// index can have both Explicit == true and Table.IsLinkAutoIndex(Column) == true.
-	Explicit bool
 }
 
 // MultiValued reports whether ix is a multi-valued index on an Array(T) column
@@ -74,18 +71,7 @@ func (t *Table) AddIndex(col ColumnID) (IndexID, error) {
 		return 0, fmt.Errorf("add the index on column %d to the table %d: the table has given every index ID up to %d", col, t.ID, t.MaxIndexID)
 	}
 	t.MaxIndexID++
-	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: NewEntryKeyVersion, Explicit: true})
-	return t.MaxIndexID, nil
-}
-
-// AddLinkAutoIndex adds an automatic single-column secondary bitmap index for
-// a non-PK-prefix LINK on column col to t.
-func (t *Table) AddLinkAutoIndex(col ColumnID) (IndexID, error) {
-	if t.MaxIndexID == math.MaxUint32 {
-		return 0, fmt.Errorf("add the link auto-index on column %d to the table %d: the table has given every index ID up to %d", col, t.ID, t.MaxIndexID)
-	}
-	t.MaxIndexID++
-	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: NewEntryKeyVersion, Explicit: false})
+	t.Indexes = append(t.Indexes, Index{ID: t.MaxIndexID, Column: col, KeyVersion: NewEntryKeyVersion})
 	return t.MaxIndexID, nil
 }
 
@@ -250,8 +236,6 @@ func (t *Table) validateIndexes() error {
 			return fmt.Errorf("%s has the ID %d, which is not from 1 to the highest index ID %d", what, ix.ID, t.MaxIndexID)
 		case ix.KeyVersion != KeyVersion1:
 			return fmt.Errorf("%s has the key version %d, which this build does not know", what, ix.KeyVersion)
-		case !ix.Explicit && !t.IsLinkAutoIndex(ix.Column):
-			return fmt.Errorf("%s on column %d is neither explicit nor maintained by a link", what, ix.Column)
 		}
 		for _, other := range t.Indexes[:i] {
 			if other.ID == ix.ID {

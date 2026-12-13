@@ -17,6 +17,7 @@ package querygen
 
 import (
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -93,13 +94,20 @@ type Schema struct {
 	tables []*table
 }
 
-// tableLink is a LINK declared on a generated table.
+// tableLink is a LINK declared on a generated table. null is true when a
+// constituent column is Nullable.
 type tableLink struct {
-	name   string
-	cols   []string
-	target *table
-	null   bool
+	name     string
+	cols     []string
+	target   *table
+	null     bool
+	enforced bool
 }
+
+// nullable reports whether a path across l can give NULL: a constituent
+// column is Nullable, or l is a default link whose target row can be
+// missing.
+func (l tableLink) nullable() bool { return l.null || !l.enforced }
 
 // table is a generated table: its primary key columns (all INT64), data
 // columns of every built-in and nominal type, optional non-PK link columns,
@@ -122,17 +130,20 @@ type column struct {
 
 // Schema returns the tables t0 to t3 and their rows:
 //   - t0: PRIMARY KEY (id), SHARED
-//   - t1: PRIMARY KEY (p_id, id), LINK p (p_id) TO t0 (PK-prefix 0-auto-index)
+//   - t1: PRIMARY KEY (p_id, id), LINK p (p_id) TO t0 ENFORCED (PK prefix, no
+//     index)
 //   - t2: PRIMARY KEY (id), LINK l (l_id) TO t0, LINK ml (l_id, m_id) TO t1
-//     (column-sharing composite Nullable LINK with partial-NULL rows)
-//   - t3: PRIMARY KEY (id), LINK l (l_id) TO t0
+//     ENFORCED (column-sharing composite Nullable LINK with partial-NULL rows,
+//     and the indexes that the ENFORCED link needs)
+//   - t3: PRIMARY KEY (id), LINK l (l_id) TO t0, whose rows can name a row
+//     that t0 does not have
 //
 // All built-in types and nominal scalar/Nullable/Array/Struct/Map types appear
 // across the tables.
 func (g *Gen) Schema() *Schema {
 	t0 := &table{name: "t0", shared: true, pk: []string{"id"}}
 	t1 := &table{name: "t1", pk: []string{"p_id", "id"}}
-	t1.links = []tableLink{{name: "p", cols: []string{"p_id"}, target: t0}}
+	t1.links = []tableLink{{name: "p", cols: []string{"p_id"}, target: t0, enforced: true}}
 	t2 := &table{
 		name:  "t2",
 		pk:    []string{"id"},
@@ -140,7 +151,7 @@ func (g *Gen) Schema() *Schema {
 	}
 	t2.links = []tableLink{
 		{name: "l", cols: []string{"l_id"}, target: t0, null: true},
-		{name: "ml", cols: []string{"l_id", "m_id"}, target: t1, null: true},
+		{name: "ml", cols: []string{"l_id", "m_id"}, target: t1, null: true, enforced: true},
 	}
 	t3 := &table{
 		name:  "t3",
@@ -228,7 +239,11 @@ func (g *Gen) Schema() *Schema {
 			row = append(row, g.rowValue(c.t))
 		}
 		l := "NULL"
-		if g.r.IntN(4) > 0 {
+		switch g.r.IntN(5) {
+		case 0:
+		case 1:
+			l = "9001"
+		default:
 			l = pick(g, t0.rows)[0]
 		}
 		row = append(row, l)
@@ -258,8 +273,22 @@ func (s *Schema) Create() []string {
 			defs = append(defs, c.name+" "+c.t.String())
 		}
 		defs = append(defs, "PRIMARY KEY ("+strings.Join(tb.pk, ", ")+")")
+		var indexed []string
 		for _, l := range tb.links {
-			defs = append(defs, "LINK "+l.name+" ("+strings.Join(l.cols, ", ")+") TO "+l.target.name)
+			if !l.enforced {
+				defs = append(defs, "LINK "+l.name+" ("+strings.Join(l.cols, ", ")+") TO "+l.target.name)
+				continue
+			}
+			defs = append(defs, "LINK "+l.name+" ("+strings.Join(l.cols, ", ")+") TO "+l.target.name+" ENFORCED")
+			if len(l.cols) <= len(tb.pk) && slices.Equal(tb.pk[:len(l.cols)], l.cols) {
+				continue
+			}
+			for _, c := range l.cols {
+				if !slices.Contains(indexed, c) && (len(tb.pk) != 1 || tb.pk[0] != c) {
+					indexed = append(indexed, c)
+					defs = append(defs, "INDEX ("+c+")")
+				}
+			}
 		}
 		scope := ""
 		if tb.shared {

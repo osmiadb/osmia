@@ -381,8 +381,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day'",
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT FORCE",
-		"CREATE TABLE e_lnk (id INT64, PRIMARY KEY (id), LINK p (id) TO t ENFORCED)",
-		"ALTER TABLE t ADD LINK p (id) TO t ENFORCED",
 		"ACK ON w 'r'",
 		"NAK ON w 'r'",
 		"TERM ON w 'r'",

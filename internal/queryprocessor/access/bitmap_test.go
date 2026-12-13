@@ -261,10 +261,10 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 		Columns:      cols,
 		PrimaryKey:   catalog.PrimaryKey{Name: "items_pkey", Columns: []catalog.ColumnID{idCol}},
 		Indexes: []catalog.Index{
-			{ID: 1, Column: statusCol, KeyVersion: catalog.KeyVersion1, Explicit: true},
-			{ID: 2, Column: scoreCol, KeyVersion: catalog.KeyVersion1, Explicit: true},
-			{ID: 3, Column: tagsCol, KeyVersion: catalog.KeyVersion1, Explicit: true},
-			{ID: 4, Column: parentCol, KeyVersion: catalog.KeyVersion1, Explicit: false},
+			{ID: 1, Column: statusCol, KeyVersion: catalog.KeyVersion1},
+			{ID: 2, Column: scoreCol, KeyVersion: catalog.KeyVersion1},
+			{ID: 3, Column: tagsCol, KeyVersion: catalog.KeyVersion1},
+			{ID: 4, Column: parentCol, KeyVersion: catalog.KeyVersion1},
 		},
 		Links: []catalog.Link{
 			{ID: 1, Name: "parent_link", Columns: []catalog.ColumnID{parentCol}, TargetTable: 100, TargetSchema: "public", TargetName: "parents"},
@@ -500,7 +500,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = ApplyBitmap(m, statement(t), &parentTbl, "DELETE", Change{Old: pRow})
-	wantReason(t, "parent DELETE with active LINK auto-index bitmap", err, reasons.DependentsExist)
+	wantReason(t, "parent DELETE with the LINK index bitmap", err, reasons.DependentsExist)
 
 	// 5. DELETE removes table_row, row_id_map, 0x01, clears 0x00, and allows parent delete.
 	if err := ApplyBitmap(m, statement(t), &tbl, "DELETE", Change{Old: r1Moved}); err != nil {

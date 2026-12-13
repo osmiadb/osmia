@@ -247,7 +247,8 @@ func (w *World) CreateDDL() []Twin {
 			"INDEX (city)",
 			"INDEX (tags)",
 			"INDEX (g)",
-			fmt.Sprintf("LINK org_link (org) TO %s", tb.refName(RepIndexed)),
+			"INDEX (org)",
+			fmt.Sprintf("LINK org_link (org) TO %s ENFORCED", tb.refName(RepIndexed)),
 		)
 		plnDefs = append(plnDefs, "PRIMARY KEY (id)")
 		return Twin{

@@ -55,7 +55,7 @@ func TestAnErrorOfAnInputRowNamesItsRow(t *testing.T) {
 	batch(t, l,
 		step("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE t (id INT64, v INT64, PRIMARY KEY (id), CONSTRAINT v_min CHECK (v >= 0))"),
-		step("CREATE TABLE c (id INT64, p INT64, PRIMARY KEY (id), LINK p_link (p) TO p)"),
+		step("CREATE TABLE c (id INT64, p INT64, PRIMARY KEY (id), LINK p_link (p) TO p ENFORCED, INDEX (p))"),
 	)
 	batch(t, l, step("INSERT INTO p (id) VALUES (1)"), step("INSERT INTO t (id, v) VALUES (50, 0)"))
 	pair := func(id int64, v types.Value) types.Value {

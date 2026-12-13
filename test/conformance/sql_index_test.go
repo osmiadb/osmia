@@ -262,10 +262,10 @@ func TestTheWritesOfIndexesCountInTheLimitOfATransaction(t *testing.T) {
 	})
 }
 
-// A table has at most 64 indexes, unique constraints, and non-leading LINK
-// automatic indexes together: 64 succeed and 65 fail with INVALID_VALUE across
-// pure INDEX clauses and mixed INDEX + UNIQUE + LINK declarations. A leading
-// LINK column in the PRIMARY KEY does not count toward the 64 limit.
+// A table has at most 64 indexes and unique constraints together: 64 succeed
+// and 65 fail with INVALID_VALUE across pure INDEX clauses and mixed INDEX +
+// UNIQUE declarations with the INDEX that each ENFORCED link needs. An
+// ENFORCED link that leads the PRIMARY KEY needs no INDEX.
 func TestATableHasAtMost64Indexes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -294,7 +294,7 @@ func TestATableHasAtMost64Indexes(t *testing.T) {
 					fmt.Fprintf(&b, ", r%d Nullable(INT64)", i)
 				}
 				if leadingLink {
-					b.WriteString(", PRIMARY KEY (lead_p, id), LINK lead_lnk (lead_p) TO parent")
+					b.WriteString(", PRIMARY KEY (lead_p, id), LINK lead_lnk (lead_p) TO parent ENFORCED")
 				} else {
 					b.WriteString(", PRIMARY KEY (id)")
 				}
@@ -305,7 +305,7 @@ func TestATableHasAtMost64Indexes(t *testing.T) {
 					fmt.Fprintf(&b, ", UNIQUE (u%d)", i)
 				}
 				for i := range nLink {
-					fmt.Fprintf(&b, ", LINK r%d_lnk (r%d) TO parent", i, i)
+					fmt.Fprintf(&b, ", LINK r%d_lnk (r%d) TO parent ENFORCED, INDEX (r%d)", i, i, i)
 				}
 				b.WriteString(")")
 				return b.String()
@@ -317,9 +317,11 @@ func TestATableHasAtMost64Indexes(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO many_idx (id, i0) VALUES (1, 2)"))
 			cl.checkBoth(t, "SELECT id, i0 FROM many_idx", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "i0", Type: "Nullable(INT64)"}}, []*osmiav1.Row{values(int64Value(1), int64Value(2))}, false)
 
-			// Combined INDEX + UNIQUE + non-leading REF limit: 65 fails regardless
-			// of which kind pushes over 64; 64 succeeds (even with an extra
-			// leading REF in the primary key).
+			// Combined INDEX + UNIQUE limit, with the INDEX that each ENFORCED
+			// link that does not lead the primary key needs: 65 fails
+			// regardless of which kind pushes over 64; 64 succeeds (even with
+			// an extra ENFORCED link that leads the primary key and needs no
+			// index).
 			cl.execDDLFails(t, invalidVal, sqlStep(createMixed("mixed_over_idx", 23, 21, 21, false)))
 			cl.execDDLFails(t, invalidVal, sqlStep(createMixed("mixed_over_uniq", 22, 22, 21, false)))
 			cl.execDDLFails(t, invalidVal, sqlStep(createMixed("mixed_over_ref", 22, 21, 22, false)))

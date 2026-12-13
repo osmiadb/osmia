@@ -117,7 +117,7 @@ func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	}
 }
 
-// A read by the automatic index of a LINK gives the values of the LINK
+// A read by the index of a LINK column gives the values of the LINK
 // column, and of the primary key, from the keys of the index, without the
 // rows: it reads no key of a row, and returns the values of a read that
 // returns whole rows.
@@ -125,7 +125,7 @@ func TestAReadByTheIndexOfALinkGivesItsValuesWithoutTheRows(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l,
 		step("CREATE TABLE customers (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE orders (id INT64, customer_id INT64, total INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers)"),
+		step("CREATE TABLE orders (id INT64, customer_id INT64, total INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers, INDEX (customer_id))"),
 	)
 	batch(t, l,
 		step("INSERT INTO customers (id) VALUES (1), (2), (3)"),

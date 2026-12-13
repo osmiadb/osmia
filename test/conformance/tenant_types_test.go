@@ -186,7 +186,7 @@ func TestThePrimaryKeyOfARowDoesNotChange(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE parents (id INT64, name STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE kids (id INT64, parent Nullable(INT64), PRIMARY KEY (id), LINK p (parent) TO parents)"),
+				sqlStep("CREATE TABLE kids (id INT64, parent Nullable(INT64), PRIMARY KEY (id), LINK p (parent) TO parents ENFORCED, INDEX (parent))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b')"), sqlStep("INSERT INTO kids (id, parent) VALUES (1, 1)"))
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}

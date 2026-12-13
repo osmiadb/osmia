@@ -884,10 +884,10 @@ func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE owners (id INT64, name STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE pets (id INT64, owner INT64, name STRING, PRIMARY KEY (id), LINK owner_link (owner) TO owners)"),
+				sqlStep("CREATE TABLE pets (id INT64, owner INT64, name STRING, PRIMARY KEY (id), LINK owner_link (owner) TO owners ENFORCED, INDEX (owner))"),
 				sqlStep("CREATE TABLE tags (id INT64, v INT64, w INT64, PRIMARY KEY (id), INDEX (v), INDEX (w))"),
 				sqlStep("CREATE TABLE people (id INT64, name STRING, PRIMARY KEY (id), INDEX (name))"),
-				sqlStep("CREATE TABLE projects (id INT64, owner INT64, name STRING, PRIMARY KEY (id), INDEX (name), INDEX (owner), LINK owner_link (owner) TO people)"),
+				sqlStep("CREATE TABLE projects (id INT64, owner INT64, name STRING, PRIMARY KEY (id), INDEX (name), INDEX (owner), LINK owner_link (owner) TO people ENFORCED)"),
 			)
 			for _, tc := range []struct {
 				sql  string
@@ -1048,7 +1048,7 @@ func TestExplainOfOrderBySwitchKeepsTheRowsOfEachRead(t *testing.T) {
 				sqlStep("CREATE TABLE sw (id INT64, x INT64, y INT64, PRIMARY KEY (id), INDEX (x))"),
 				sqlStep("CREATE TABLE sw_other (id INT64, x INT64, PRIMARY KEY (id), INDEX (x))"),
 				sqlStep("CREATE TABLE sw_parent (id INT64, x INT64, tag STRING, PRIMARY KEY (id), INDEX (x), INDEX (tag))"),
-				sqlStep("CREATE TABLE sw_child (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO sw_parent)"))
+				sqlStep("CREATE TABLE sw_child (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO sw_parent ENFORCED, INDEX (pid))"))
 			filterX := keyRead("sw", "INDEX", "x", "x")
 			parentRead := func(keyType, name string, cols ...string) *osmiav1.Row {
 				return keyReadAs("sw_child.p", "sw_parent", keyType, name, cols...)

@@ -2,6 +2,7 @@ package bind
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -147,7 +148,7 @@ func TestNominalTypesInTableCapabilities(t *testing.T) {
 	}
 }
 
-func TestCompositeLinkDDLAutoIndexesAndValidation(t *testing.T) {
+func TestCompositeLinkDDLIndexesAndValidation(t *testing.T) {
 	cat := newMemCatalog()
 	orgID := types.NominalOf(types.NominalTarget{ID: 100, Schema: "public", Name: "org_id"}, types.Of(types.Int64))
 	cat.addType(catalog.PublicID, 100, "org_id", types.Of(types.Int64))
@@ -166,34 +167,32 @@ func TestCompositeLinkDDLAutoIndexesAndValidation(t *testing.T) {
 	_ = tenanted.SetPrimaryKey("_pk", []catalog.ColumnID{2})
 	cat.addTable(catalog.PublicID, "tenanted", tenanted)
 
-	// PK-prefix link creates 0 auto-indexes.
-	st, err := bindIn(t, "CREATE TABLE child_pk (org org_id, pid INT64, seq INT64, PRIMARY KEY (org, pid, seq), LINK p (org, pid) TO parents)", cat, cat)
-	if err != nil {
-		t.Fatalf("PK-prefix LINK: %v", err)
-	}
-	def := st.(*CreateTable).Def
-	if len(def.Indexes) != 0 {
-		t.Errorf("PK-prefix LINK created %d indexes, want 0", len(def.Indexes))
-	}
-
-	// Non-PK-prefix composite link + explicit INDEX shares 1 physical index per column.
-	st, err = bindIn(t, "CREATE TABLE child_shared (id INT64, org org_id, pid INT64, pid2 INT64, PRIMARY KEY (id), INDEX (org), LINK p1 (org, pid) TO parents, LINK p2 (org, pid2) TO parents)", cat, cat)
-	if err != nil {
-		t.Fatalf("shared composite LINK: %v", err)
-	}
-	def = st.(*CreateTable).Def
-	if len(def.Indexes) != 3 {
-		t.Fatalf("shared composite LINK indexes = %d, want 3 (org, pid, pid2)", len(def.Indexes))
-	}
-	orgPos, _ := def.ColumnIndexByName("org")
-	orgIdx, ok := def.IndexOf(def.Columns[orgPos].ID)
-	if !ok || !orgIdx.Explicit || !def.IsLinkAutoIndex(def.Columns[orgPos].ID) {
-		t.Errorf("shared org index = %+v (isLinkAuto=%v), want Explicit=true IsLinkAutoIndex=true", orgIdx, def.IsLinkAutoIndex(def.Columns[orgPos].ID))
-	}
-	pidPos, _ := def.ColumnIndexByName("pid")
-	pidIdx, ok := def.IndexOf(def.Columns[pidPos].ID)
-	if !ok || pidIdx.Explicit || !def.IsLinkAutoIndex(def.Columns[pidPos].ID) {
-		t.Errorf("auto pid index = %+v (isLinkAuto=%v), want Explicit=false IsLinkAutoIndex=true", pidIdx, def.IsLinkAutoIndex(def.Columns[pidPos].ID))
+	// A LINK, ENFORCED or not, creates no index.
+	for _, sql := range []string{
+		"CREATE TABLE child_pk (org org_id, pid INT64, seq INT64, PRIMARY KEY (org, pid, seq), LINK p (org, pid) TO parents ENFORCED)",
+		"CREATE TABLE child_plain (id INT64, org org_id, pid INT64, PRIMARY KEY (id), LINK p (org, pid) TO parents)",
+		"CREATE TABLE child_idx (id INT64, org org_id, pid INT64, pid2 INT64, PRIMARY KEY (id), INDEX (org), LINK p1 (org, pid) TO parents ENFORCED, LINK p2 (org, pid2) TO parents, INDEX (pid))",
+	} {
+		st, err := bindIn(t, sql, cat, cat)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		def := st.(*CreateTable).Def
+		var cols []string
+		for _, ix := range def.Indexes {
+			pos, _ := def.ColumnIndex(ix.Column)
+			cols = append(cols, def.Columns[pos].Name)
+		}
+		if strings.Contains(sql, "INDEX (pid)") {
+			if !slices.Equal(cols, []string{"org", "pid"}) {
+				t.Errorf("%s: indexes on %v, want the declared [org pid]", sql, cols)
+			}
+		} else if len(cols) != 0 {
+			t.Errorf("%s: indexes on %v, want none", sql, cols)
+		}
+		if l := def.Links[0]; l.Enforced != strings.Contains(sql, ") TO parents ENFORCED") {
+			t.Errorf("%s: Enforced = %t", sql, l.Enforced)
+		}
 	}
 
 	// Validation errors.
@@ -208,16 +207,23 @@ func TestCompositeLinkDDLAutoIndexesAndValidation(t *testing.T) {
 		{"CREATE TABLE bad (id INT64, org org_id, PRIMARY KEY (id), LINK p (org, org) TO parents)", reasons.InvalidRequest},
 		{"CREATE TABLE bad (id INT64, org org_id, g INT64 AS (id + 1) STORED, PRIMARY KEY (id), LINK p (org, g) TO parents)", reasons.InvalidRequest},
 		{"CREATE TABLE bad (id INT64, p INT64, PRIMARY KEY (id), LINK t (p) TO tenanted)", reasons.InvalidRequest},
-		{"CREATE TABLE bad (id INT64, p INT64, PRIMARY KEY (id), LINK self (p) TO bad)", reasons.InvalidRequest},
+		{"CREATE TABLE bad (id INT64, p INT64, PRIMARY KEY (id), LINK self (p) TO bad ENFORCED)", reasons.InvalidRequest},
+		{"CREATE TABLE bad (id INT64, org org_id, pid INT64, PRIMARY KEY (id), INDEX (org), LINK p (org, pid) TO parents ENFORCED)", reasons.InvalidRequest},
+		{"CREATE TABLE bad (id INT64, org org_id, pid INT64, PRIMARY KEY (id), LINK p (org, pid) TO parents ENFORCED, INDEX (pid))", reasons.InvalidRequest},
 	} {
 		if _, err := bindIn(t, tc.sql, cat, cat); reasonOf(err) != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.sql, err, tc.want)
 		}
 	}
 
-	// Nullable self-link is allowed.
-	if _, err := bindIn(t, "CREATE TABLE tree (id INT64, parent Nullable(INT64), PRIMARY KEY (id), LINK p (parent) TO tree)", cat, cat); err != nil {
-		t.Errorf("nullable self-link: unexpected error %v", err)
+	// A Nullable ENFORCED self-link, and any default self-link, is allowed.
+	for _, sql := range []string{
+		"CREATE TABLE tree (id INT64, parent Nullable(INT64), PRIMARY KEY (id), INDEX (parent), LINK p (parent) TO tree ENFORCED)",
+		"CREATE TABLE tree (id INT64, parent INT64, PRIMARY KEY (id), LINK p (parent) TO tree)",
+	} {
+		if _, err := bindIn(t, sql, cat, cat); err != nil {
+			t.Errorf("%s: unexpected error %v", sql, err)
+		}
 	}
 
 	// 65 links per table rejected with INVALID_VALUE.
@@ -245,39 +251,36 @@ func TestAlterTableLinkAndNominalSwitchBind(t *testing.T) {
 	_, _ = child.AddColumn("id", types.Of(types.Int64))
 	_, _ = child.AddColumn("parent_id", orgID)
 	_ = child.SetPrimaryKey("_pk", []catalog.ColumnID{1})
-	linkID, _ := child.AddLink("parent", []catalog.ColumnID{2}, 10, "public", "parent")
-	idxID, _ := child.AddLinkAutoIndex(2)
-	child.Indexes[0].Explicit = true
-	_ = idxID
+	linkID, _ := child.AddLink("parent", []catalog.ColumnID{2}, 10, "public", "parent", true)
+	_, _ = child.AddIndex(2)
 	parent.AddIncomingTableLink(catalog.IncomingTableLink{Table: 20, Link: linkID, TableName: "public.child", LinkName: "parent"})
 
 	cat.addTable(catalog.PublicID, "parent", parent)
 	cat.addTable(catalog.PublicID, "child", child)
 
-	// DROP INDEX on shared explicit+link-auto index flips Explicit=false and keeps physical index.
-	st, err := bindAlter(t, "ALTER TABLE child DROP INDEX (parent_id)", cat, cat, cat)
-	if err != nil {
-		t.Fatalf("DROP INDEX on shared index: %v", err)
-	}
-	afterDropIdx := st.(*AlterTable).Def
-	if len(afterDropIdx.Indexes) != 1 || afterDropIdx.Indexes[0].Explicit {
-		t.Fatalf("after DROP INDEX: indexes = %+v, want 1 index with Explicit=false", afterDropIdx.Indexes)
-	}
+	// DROP INDEX of a column that the ENFORCED link needs fails with
+	// DEPENDENTS_EXIST, naming the link.
+	_, err := bindAlter(t, "ALTER TABLE child DROP INDEX (parent_id)", cat, cat, cat)
+	wantError(t, "DROP INDEX of an ENFORCED link column", err, reasons.DependentsExist, map[string]string{"objectType": "LINK", "objectName": "public.child.parent"})
 
-	// DROP INDEX on pure auto-index fails with OBJECT_NOT_FOUND.
-	cat.addTable(catalog.PublicID, "child", afterDropIdx)
-	if _, err := bindAlter(t, "ALTER TABLE child DROP INDEX (parent_id)", cat, cat, cat); reasonOf(err) != reasons.ObjectNotFound {
-		t.Errorf("DROP INDEX on pure auto-index: got %v, want OBJECT_NOT_FOUND", err)
-	}
-
-	// DROP LINK removes the unshared auto-index too.
-	st, err = bindAlter(t, "ALTER TABLE child DROP LINK parent", cat, cat, cat)
+	// DROP LINK keeps the index, and DROP INDEX then drops it.
+	st, err := bindAlter(t, "ALTER TABLE child DROP LINK parent", cat, cat, cat)
 	if err != nil {
 		t.Fatalf("DROP LINK: %v", err)
 	}
-	if len(st.(*AlterTable).Def.Indexes) != 0 {
-		t.Errorf("after DROP LINK: indexes = %+v, want 0", st.(*AlterTable).Def.Indexes)
+	afterDropLink := st.(*AlterTable).Def
+	if len(afterDropLink.Indexes) != 1 {
+		t.Errorf("after DROP LINK: indexes = %+v, want the index of parent_id", afterDropLink.Indexes)
 	}
+	cat.addTable(catalog.PublicID, "child", afterDropLink)
+	st, err = bindAlter(t, "ALTER TABLE child DROP INDEX (parent_id)", cat, cat, cat)
+	if err != nil {
+		t.Fatalf("DROP INDEX after DROP LINK: %v", err)
+	}
+	if len(st.(*AlterTable).Def.Indexes) != 0 {
+		t.Errorf("after DROP INDEX: indexes = %+v, want none", st.(*AlterTable).Def.Indexes)
+	}
+	cat.addTable(catalog.PublicID, "child", child)
 
 	// Nominal <-> base SET DATA TYPE is immediate and sets CheckLinks=true on linked columns.
 	st, err = bindAlter(t, "ALTER TABLE parent ALTER COLUMN id SET DATA TYPE INT64", cat, cat, cat)
@@ -297,26 +300,46 @@ func TestAlterTableLinkAndNominalSwitchBind(t *testing.T) {
 		t.Errorf("nominal -> Nullable(base): got %v, want INVALID_REQUEST", err)
 	}
 
-	// ADD LINK on existing table requires START JOB (INVALID_REQUEST without, UNIMPLEMENTED with),
-	// while same-DDL-tx table allows immediate ADD LINK without START JOB.
-	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); reasonOf(err) != reasons.InvalidRequest {
-		t.Errorf("ADD LINK on existing table without START JOB: got %v, want INVALID_REQUEST", err)
+	// ADD LINK ... ENFORCED on an existing table requires START JOB
+	// (INVALID_REQUEST without, UNIMPLEMENTED with), while a table of the
+	// same DDL transaction takes it at once. A default ADD LINK checks no row
+	// and is immediate on any table: START JOB fails with INVALID_REQUEST.
+	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", cat, cat, cat); reasonOf(err) != reasons.InvalidRequest {
+		t.Errorf("ADD LINK ENFORCED on existing table without START JOB: got %v, want INVALID_REQUEST", err)
 	}
-	if _, err := bindAlter(t, "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); reasonOf(err) != reasons.Unimplemented {
-		t.Errorf("ADD LINK on existing table with START JOB: got %v, want UNIMPLEMENTED", err)
+	if _, err := bindAlter(t, "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", cat, cat, cat); reasonOf(err) != reasons.Unimplemented {
+		t.Errorf("ADD LINK ENFORCED on existing table with START JOB: got %v, want UNIMPLEMENTED", err)
+	}
+	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); err != nil {
+		t.Errorf("default ADD LINK on existing table: unexpected error %v", err)
+	}
+	if _, err := bindAlter(t, "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); reasonOf(err) != reasons.InvalidRequest {
+		t.Errorf("default ADD LINK with START JOB: got %v, want INVALID_REQUEST", err)
 	}
 	emptySnap := newMemCatalog()
 	emptySnap.addTable(catalog.PublicID, "parent", parent)
-	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, emptySnap); err != nil {
-		t.Errorf("ADD LINK on same-tx table: unexpected error %v", err)
+	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", cat, cat, emptySnap); err != nil {
+		t.Errorf("ADD LINK ENFORCED on same-tx table: unexpected error %v", err)
 	}
-	// Mandatory cycle via ADD LINK on same-tx table is rejected with INVALID_REQUEST.
+	// ADD LINK ... ENFORCED needs the index of a non-PK-prefix column,
+	// whatever the order of the statements of the transaction.
+	noIndex := child.Clone()
+	noIndex.Indexes = nil
+	cat.addTable(catalog.PublicID, "child", noIndex)
+	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent ENFORCED", cat, cat, emptySnap); reasonOf(err) != reasons.InvalidRequest {
+		t.Errorf("ADD LINK ENFORCED without the index: got %v, want INVALID_REQUEST", err)
+	}
+	// A mandatory cycle of ENFORCED links via ADD LINK is rejected with
+	// INVALID_REQUEST; a default link closes no cycle.
 	childSameType := child.Clone()
 	childSameType.Columns[0].Type = orgID
 	cat.addTable(catalog.PublicID, "child", childSameType)
 	emptySnap2 := newMemCatalog()
-	if _, err := bindAlter(t, "ALTER TABLE parent ADD LINK back (id) TO child", cat, cat, emptySnap2); reasonOf(err) != reasons.InvalidRequest {
+	if _, err := bindAlter(t, "ALTER TABLE parent ADD LINK back (id) TO child ENFORCED", cat, cat, emptySnap2); reasonOf(err) != reasons.InvalidRequest {
 		t.Errorf("mandatory cycle via ADD LINK: got %v, want INVALID_REQUEST", err)
+	}
+	if _, err := bindAlter(t, "ALTER TABLE parent ADD LINK back (id) TO child", cat, cat, emptySnap2); err != nil {
+		t.Errorf("default link back: unexpected error %v", err)
 	}
 	_ = tenant.Key{}
 }

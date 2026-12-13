@@ -245,23 +245,26 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnlyOnANewTable(t *testing.T) {
 	}
 }
 
-// A LINK that does not allow NULL closes no cycle of such links: to its own
-// table, or back through other tables. A LINK with a Nullable column can.
+// An ENFORCED LINK that does not allow NULL closes no cycle of such links: to
+// its own table, or back through other tables. A LINK with a Nullable column
+// can, and so can a default LINK.
 func TestAddLinkClosesNoCycleOfLinksThatDoNotAllowNull(t *testing.T) {
 	s := newSchema(t,
-		"CREATE TABLE a (id INT64, c_id INT64, c_opt Nullable(INT64), self_id INT64, self_opt Nullable(INT64), PRIMARY KEY (id))",
-		"CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a (a_id) TO a)",
-		"CREATE TABLE c (id INT64, b_id INT64, a_id INT64, PRIMARY KEY (id), LINK b (b_id) TO b)")
+		"CREATE TABLE a (id INT64, c_id INT64, c_opt Nullable(INT64), self_id INT64, self_opt Nullable(INT64), PRIMARY KEY (id), INDEX (c_id), INDEX (c_opt), INDEX (self_id), INDEX (self_opt))",
+		"CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a (a_id) TO a ENFORCED, INDEX (a_id))",
+		"CREATE TABLE c (id INT64, b_id INT64, a_id INT64, PRIMARY KEY (id), LINK b (b_id) TO b ENFORCED, INDEX (b_id), INDEX (a_id))")
 	none := tables{}
 	for _, c := range []struct {
 		sql  string
 		want reasons.Error
 	}{
-		{"ALTER TABLE a ADD LINK c (c_id) TO c", reasons.InvalidRequest},
-		{"ALTER TABLE a ADD LINK self (self_id) TO a", reasons.InvalidRequest},
-		{"ALTER TABLE a ADD LINK c (c_opt) TO c", reasons.Error{}},
-		{"ALTER TABLE a ADD LINK self (self_opt) TO a", reasons.Error{}},
-		{"ALTER TABLE c ADD LINK a (a_id) TO a", reasons.Error{}},
+		{"ALTER TABLE a ADD LINK c (c_id) TO c ENFORCED", reasons.InvalidRequest},
+		{"ALTER TABLE a ADD LINK self (self_id) TO a ENFORCED", reasons.InvalidRequest},
+		{"ALTER TABLE a ADD LINK c (c_id) TO c", reasons.Error{}},
+		{"ALTER TABLE a ADD LINK self (self_id) TO a", reasons.Error{}},
+		{"ALTER TABLE a ADD LINK c (c_opt) TO c ENFORCED", reasons.Error{}},
+		{"ALTER TABLE a ADD LINK self (self_opt) TO a ENFORCED", reasons.Error{}},
+		{"ALTER TABLE c ADD LINK a (a_id) TO a ENFORCED", reasons.Error{}},
 	} {
 		_, err := s.alterIn(c.sql, none)
 		if got := reasonOf(err); got != c.want {
@@ -280,13 +283,14 @@ func TestAddLinkClosesNoCycleOfLinksThatDoNotAllowNull(t *testing.T) {
 
 // DROP COLUMN takes the column away with its index, while a column referenced
 // by a constraint, generated column, or LINK fails with DEPENDENTS_EXIST.
-// DROP LINK removes the link, its auto-index, and the target's incoming entry.
+// DROP LINK removes the link and the target's incoming entry, and keeps the
+// index of its column.
 func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 	s := newSchema(t,
 		"CREATE TABLE tags (id INT64, org tk_string, PRIMARY KEY (id)) TENANT KEY (org)",
 		`CREATE TABLE items (
 			id INT64, org tk_string, name STRING, qty INT64, code STRING, total INT64 AS (qty * 2) STORED,
-			tag_id Nullable(INT64), note STRING, label STRING, parent_id Nullable(INT64), PRIMARY KEY (id), INDEX (note),
+			tag_id Nullable(INT64), note STRING, label STRING, parent_id Nullable(INT64), PRIMARY KEY (id), INDEX (note), INDEX (tag_id),
 			LINK tag (tag_id) TO tags, LINK parent (parent_id) TO items,
 			CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (items.name <> '')) TENANT KEY (org)`)
 	items := s.tabs["items"]
@@ -317,8 +321,8 @@ func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 	}
 	tagID := columnNamed(t, items, "tag_id")
 	a = s.must("ALTER TABLE items DROP LINK tag")
-	if _, has := a.Def.IndexOf(tagID.ID); has {
-		t.Errorf("DROP LINK keeps its auto-index %v", a.Def.Indexes)
+	if _, has := a.Def.IndexOf(tagID.ID); !has {
+		t.Errorf("DROP LINK drops the index of its column: %v", a.Def.Indexes)
 	}
 	if tags := peer(a, s.tabs["tags"].ID); tags == nil || len(tags.IncomingTableLinks) != 0 || len(s.tabs["tags"].IncomingTableLinks) != 1 {
 		t.Errorf("DROP LINK gives the target %+v, want it without the link", tags)
@@ -487,8 +491,8 @@ func TestDropIndexAndConstraintTakeAwayWhatTheyName(t *testing.T) {
 		_, err := s.alter(c.sql)
 		wantError(t, c.sql, err, c.want, c.meta)
 	}
-	if a := s.must("ALTER TABLE items DROP INDEX (name)"); len(a.Def.Indexes) != 1 || !a.Def.IsLinkAutoIndex(a.Def.Indexes[0].Column) {
-		t.Errorf("DROP INDEX gives the indexes %v, want only the auto-index of the link", a.Def.Indexes)
+	if a := s.must("ALTER TABLE items DROP INDEX (name)"); len(a.Def.Indexes) != 0 {
+		t.Errorf("DROP INDEX gives the indexes %v, want none: a link adds no index", a.Def.Indexes)
 	}
 	if a := s.must("ALTER TABLE items DROP CONSTRAINT code_key"); len(a.Def.Uniques) != 0 || len(a.Def.Checks) != 1 {
 		t.Errorf("DROP CONSTRAINT of a unique constraint gives %v and %v", a.Def.Uniques, a.Def.Checks)
@@ -496,7 +500,7 @@ func TestDropIndexAndConstraintTakeAwayWhatTheyName(t *testing.T) {
 	if a := s.must("ALTER TABLE items DROP CONSTRAINT name_ok"); len(a.Def.Checks) != 0 || len(a.Def.Uniques) != 1 {
 		t.Errorf("DROP CONSTRAINT of a CHECK constraint gives %v and %v", a.Def.Uniques, a.Def.Checks)
 	}
-	if len(s.tabs["items"].Indexes) != 2 || len(s.tabs["items"].Uniques) != 1 || len(s.tabs["items"].Checks) != 1 {
+	if len(s.tabs["items"].Indexes) != 1 || len(s.tabs["items"].Uniques) != 1 || len(s.tabs["items"].Checks) != 1 {
 		t.Errorf("the drops changed the definition that the catalog keeps")
 	}
 }

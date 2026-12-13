@@ -13,14 +13,14 @@ import (
 func employees(t testing.TB, id ObjectID) *Table {
 	t.Helper()
 	tbl := typed(t, id, int64Type, typestest.Nullable(int64Type))
-	if _, err := tbl.AddLink("dept", []ColumnID{2}, 4, "public", "depts"); err != nil {
+	if _, err := tbl.AddLink("dept", []ColumnID{2}, 4, "public", "depts", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tbl.AddLink("manager", []ColumnID{3}, id, "public", "employees"); err != nil {
+	if _, err := tbl.AddLink("manager", []ColumnID{3}, id, "public", "employees", true); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []ColumnID{2, 3} {
-		mustAdd(t, func() error { _, err := tbl.AddLinkAutoIndex(c); return err })
+		mustAdd(t, func() error { _, err := tbl.AddIndex(c); return err })
 	}
 	tbl.AddIncomingTableLink(IncomingTableLink{Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp"})
 	tbl.AddIncomingTableLink(IncomingTableLink{Table: id, Link: 2, TableName: "public.employees", LinkName: "manager"})
@@ -59,7 +59,7 @@ func TestTheCatalogRefusesLinksThatBreakTheRules(t *testing.T) {
 		name   string
 		change func(*Table)
 	}{
-		{"a non-PK-prefix link without its auto index", func(t *Table) { t.Indexes = t.Indexes[1:] }},
+		{"an ENFORCED non-PK-prefix link without its index", func(t *Table) { t.Indexes = t.Indexes[1:] }},
 		{"a link above MaxLinkID", func(t *Table) { t.MaxLinkID = 1 }},
 		{"a link with no name", func(t *Table) { t.Links[0].Name = "" }},
 		{"a link with no columns", func(t *Table) { t.Links[0].Columns = nil }},
@@ -90,15 +90,15 @@ func TestTheCatalogRefusesLinksThatBreakTheRules(t *testing.T) {
 
 func TestSetIDGivesTheLinksOfATableToItselfItsID(t *testing.T) {
 	tbl := typed(t, 0, typestest.Nullable(int64Type), int64Type)
-	l1, err := tbl.AddLink("self", []ColumnID{2}, 0, "public", "t")
+	l1, err := tbl.AddLink("self", []ColumnID{2}, 0, "public", "t", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tbl.AddLink("dept", []ColumnID{3}, 4, "public", "depts"); err != nil {
+	if _, err := tbl.AddLink("dept", []ColumnID{3}, 4, "public", "depts", true); err != nil {
 		t.Fatal(err)
 	}
-	mustAdd(t, func() error { _, err := tbl.AddLinkAutoIndex(2); return err })
-	mustAdd(t, func() error { _, err := tbl.AddLinkAutoIndex(3); return err })
+	mustAdd(t, func() error { _, err := tbl.AddIndex(2); return err })
+	mustAdd(t, func() error { _, err := tbl.AddIndex(3); return err })
 	tbl.AddIncomingTableLink(IncomingTableLink{Table: 0, Link: l1, TableName: "public.t", LinkName: "self"})
 	tbl.SetID(8)
 	if got := tbl.Links[0].TargetTable; got != 8 {
@@ -133,5 +133,43 @@ func TestRemoveIncomingTableLinkKeepsOtherLinks(t *testing.T) {
 	tbl.RemoveIncomingTableLinks(5)
 	if want := want[1:]; !reflect.DeepEqual(tbl.IncomingTableLinks, want) {
 		t.Errorf("after RemoveIncomingTableLinks(5) = %+v, want %+v", tbl.IncomingTableLinks, want)
+	}
+}
+
+// The index rule of an ENFORCED link compares its columns and the primary key
+// of its table without the tenant column of the table.
+func TestTheIndexesThatAnEnforcedLinkNeedsLeaveOutTheTenantColumn(t *testing.T) {
+	// Columns: 1 id, 2 ws (tenant column), 3 a, 4 b.
+	newTable := func(pk ...ColumnID) *Table {
+		tbl := typed(t, 9, int64Type, int64Type, int64Type)
+		tbl.PrimaryKey.Columns = pk
+		return withTenant(tbl, 2, 40)
+	}
+	for _, c := range []struct {
+		name    string
+		pk      []ColumnID
+		link    []ColumnID
+		covered bool
+		index   []ColumnID
+	}{
+		{"the tenant column alone", []ColumnID{1}, []ColumnID{2}, true, nil},
+		{"a prefix after the tenant column", []ColumnID{2, 3, 4}, []ColumnID{3}, true, nil},
+		{"the tenant column and a prefix", []ColumnID{2, 3, 4}, []ColumnID{2, 3}, true, nil},
+		{"a prefix with the tenant column inside the key", []ColumnID{3, 2, 4}, []ColumnID{3, 4}, true, nil},
+		{"the whole key", []ColumnID{1}, []ColumnID{1}, true, nil},
+		{"a column out of the key", []ColumnID{1}, []ColumnID{3}, false, []ColumnID{3}},
+		{"the tenant column and a column out of the key", []ColumnID{1}, []ColumnID{2, 3}, false, []ColumnID{3}},
+		{"the sole key column and a column out of the key", []ColumnID{1}, []ColumnID{1, 3}, false, []ColumnID{3}},
+		{"a key column that is no prefix", []ColumnID{3, 4}, []ColumnID{4}, false, []ColumnID{4}},
+		{"two columns, one of a composite key", []ColumnID{3, 4}, []ColumnID{3, 1}, false, []ColumnID{3, 1}},
+	} {
+		tbl := newTable(c.pk...)
+		l := Link{Columns: c.link, Enforced: true}
+		if got := tbl.LinkCoveredByKey(l); got != c.covered {
+			t.Errorf("%s: LinkCoveredByKey = %t, want %t", c.name, got, c.covered)
+		}
+		if got := tbl.LinkIndexColumns(l); !reflect.DeepEqual(got, c.index) {
+			t.Errorf("%s: LinkIndexColumns = %v, want %v", c.name, got, c.index)
+		}
 	}
 }

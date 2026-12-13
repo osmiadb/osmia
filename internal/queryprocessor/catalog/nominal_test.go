@@ -4,9 +4,6 @@ import (
 	"slices"
 	"testing"
 
-	"google.golang.org/protobuf/proto"
-
-	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
@@ -118,7 +115,7 @@ func TestTenantTypeDescriptorKeepsIsTenant(t *testing.T) {
 	}
 }
 
-func TestTableNominalColumnsSharedLinksAndAutoIndexes(t *testing.T) {
+func TestTableNominalColumnsSharedLinksAndIndexes(t *testing.T) {
 	taskID := types.NominalOf(types.NominalTarget{ID: 100, Schema: "public", Name: "task_id"}, types.Of(types.UUID))
 	planID := types.NominalOf(types.NominalTarget{ID: 101, Schema: "public", Name: "plan_id"}, stringType)
 
@@ -154,7 +151,7 @@ func TestTableNominalColumnsSharedLinksAndAutoIndexes(t *testing.T) {
 		t.Errorf("decoded nominal column = %s (%+v)", gotShared.Columns[0].Type, gotShared.Columns[0].Type.NominalTarget())
 	}
 
-	// Table with composite PK, PK-prefix link, non-PK-prefix composite link, and shared explicit+auto index.
+	// Table with composite PK, PK-prefix link, non-PK-prefix composite ENFORCED link, and a default link.
 	child := NewTable(201)
 	for _, c := range []struct {
 		name string
@@ -173,28 +170,24 @@ func TestTableNominalColumnsSharedLinksAndAutoIndexes(t *testing.T) {
 	if err := child.SetPrimaryKey("child_pk", []ColumnID{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	// PK-prefix link (a, b): needs no auto-index.
-	if _, err := child.AddLink("pk_link", []ColumnID{1, 2}, 200, "public", "parent1"); err != nil {
+	// PK-prefix link (a, b) needs no index; the ENFORCED non-PK-prefix link
+	// (b, x) needs an index on b and x. The default link (c) needs none.
+	if _, err := child.AddLink("pk_link", []ColumnID{1, 2}, 200, "public", "parent1", true); err != nil {
 		t.Fatal(err)
 	}
-	// Non-PK-prefix link (b, x): b is part of a 2-col PK (not 1-col PK), so BOTH b and x need auto-indexes.
-	if _, err := child.AddLink("non_pk_link", []ColumnID{2, 4}, 200, "public", "parent2"); err != nil {
+	if _, err := child.AddLink("non_pk_link", []ColumnID{2, 4}, 200, "public", "parent2", true); err != nil {
 		t.Fatal(err)
 	}
-	if child.IsLinkAutoIndex(1) {
-		t.Error("IsLinkAutoIndex(a) = true for PK-prefix link, want false")
+	if _, err := child.AddLink("plain", []ColumnID{3}, 200, "public", "parent3", false); err != nil {
+		t.Fatal(err)
 	}
-	if !child.IsLinkAutoIndex(2) || !child.IsLinkAutoIndex(4) {
-		t.Errorf("IsLinkAutoIndex(b)=%v, IsLinkAutoIndex(x)=%v, want true, true", child.IsLinkAutoIndex(2), child.IsLinkAutoIndex(4))
-	}
-	if child.IsLinkAutoIndex(3) {
-		t.Error("IsLinkAutoIndex(c) = true for unlinked column, want false")
-	}
-	// Add explicit index on x (shared with link auto-index) and auto-only index on b.
 	if _, err := child.AddIndex(4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := child.AddLinkAutoIndex(2); err != nil {
+	if _, err := EncodeDescriptor(child); err == nil {
+		t.Error("EncodeDescriptor(child) without INDEX (b) for the ENFORCED link succeeded, want an error")
+	}
+	if _, err := child.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
 	child.AddIncomingTableLink(IncomingTableLink{Table: 201, Link: 1, TableName: "public.child", LinkName: "pk_link"})
@@ -204,66 +197,14 @@ func TestTableNominalColumnsSharedLinksAndAutoIndexes(t *testing.T) {
 		t.Fatalf("EncodeDescriptor(child): %v", err)
 	}
 	decChild := mustDecodeTable(t, 201, rawChild)
-	if len(decChild.Links) != 2 || decChild.MaxLinkID != 2 || len(decChild.IncomingTableLinks) != 1 {
+	if len(decChild.Links) != 3 || decChild.MaxLinkID != 3 || len(decChild.IncomingTableLinks) != 1 {
 		t.Fatalf("decoded links=%+v maxLinkID=%d incoming=%+v", decChild.Links, decChild.MaxLinkID, decChild.IncomingTableLinks)
 	}
-	for _, ix := range decChild.Indexes {
-		switch ix.Column {
-		case 4:
-			if !ix.Explicit || !decChild.IsLinkAutoIndex(ix.Column) {
-				t.Errorf("shared index col 4: explicit=%v auto=%v, want true, true", ix.Explicit, decChild.IsLinkAutoIndex(ix.Column))
-			}
-		case 2:
-			if ix.Explicit || !decChild.IsLinkAutoIndex(ix.Column) {
-				t.Errorf("auto-only index col 2: explicit=%v auto=%v, want false, true", ix.Explicit, decChild.IsLinkAutoIndex(ix.Column))
-			}
-		}
+	if got := []bool{decChild.Links[0].Enforced, decChild.Links[1].Enforced, decChild.Links[2].Enforced}; !slices.Equal(got, []bool{true, true, false}) {
+		t.Errorf("decoded Enforced = %v, want [true true false]", got)
 	}
-
-	// Non-PK-prefix composite link containing a 1-column PK column: PK column uses PRIMARY_KEY (NOT auto-index).
-	onePK := NewTable(202)
-	_, _ = onePK.AddColumn("id", int64Type)
-	_, _ = onePK.AddColumn("other", int64Type)
-	_ = onePK.SetPrimaryKey("one_pk", []ColumnID{1})
-	if _, err := onePK.AddLink("comp", []ColumnID{1, 2}, 200, "public", "parent"); err != nil {
-		t.Fatal(err)
-	}
-	if onePK.IsLinkAutoIndex(1) {
-		t.Error("1-column PK column in non-PK-prefix composite link reported IsLinkAutoIndex == true, want false")
-	}
-	if !onePK.IsLinkAutoIndex(2) {
-		t.Error("non-PK column in composite link reported IsLinkAutoIndex == false, want true")
-	}
-	if _, err := onePK.AddLinkAutoIndex(2); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := EncodeDescriptor(onePK); err != nil {
-		t.Errorf("EncodeDescriptor(onePK) with auto-index only on non-PK col: %v", err)
-	}
-}
-
-func TestLegacyIndexDecodeDefaultsExplicitTrue(t *testing.T) {
-	tbl := accounts(t, 300)
-	if _, err := tbl.AddIndex(2); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := EncodeDescriptor(tbl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var pb internalv1.Descriptor
-	if err := proto.Unmarshal(raw, &pb); err != nil {
-		t.Fatal(err)
-	}
-	// Simulate legacy protobuf bytes where is_explicit was unset (false).
-	pb.GetTable().Indexes[0].IsExplicit = false
-	legacy, err := proto.Marshal(&pb)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := mustDecodeTable(t, 300, legacy)
-	if !got.Indexes[0].Explicit {
-		t.Error("legacy decoded index without link auto-index had Explicit == false, want true")
+	if len(decChild.Indexes) != 2 {
+		t.Errorf("decoded indexes = %+v, want the 2 indexes that AddIndex added", decChild.Indexes)
 	}
 }
 
@@ -277,31 +218,31 @@ func TestTableValidationRejectsInvalidSharedLinksAndIndexes(t *testing.T) {
 
 	// Link colliding with column name rejected on encode.
 	c := accounts(t, 402)
-	if _, err := c.AddLink("owner", []ColumnID{2}, 400, "public", "p"); err != nil {
+	if _, err := c.AddLink("owner", []ColumnID{2}, 400, "public", "p", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.AddLinkAutoIndex(2); err != nil {
+	if _, err := c.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := EncodeDescriptor(c); err == nil {
 		t.Error("link colliding with column name encoded without error")
 	}
 
-	// Missing auto-index on non-PK-prefix link rejected on encode.
-	missingAuto := accounts(t, 403)
-	if _, err := missingAuto.AddLink("parent", []ColumnID{2}, 400, "public", "p"); err != nil {
+	// An ENFORCED non-PK-prefix link without its index is rejected on encode,
+	// and a default one is not.
+	missing := accounts(t, 403)
+	if _, err := missing.AddLink("parent", []ColumnID{2}, 400, "public", "p", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EncodeDescriptor(missingAuto); err == nil {
-		t.Error("non-PK-prefix link without auto-index encoded without error")
+	if _, err := EncodeDescriptor(missing); err == nil {
+		t.Error("ENFORCED non-PK-prefix link without an index encoded without error")
 	}
-
-	// Index with Explicit=false on a column with no link auto-index rejected.
-	orphanAuto := accounts(t, 404)
-	orphanAuto.MaxIndexID = 1
-	orphanAuto.Indexes = []Index{{ID: 1, Column: 2, KeyVersion: KeyVersion1, Explicit: false}}
-	if _, err := EncodeDescriptor(orphanAuto); err == nil {
-		t.Error("non-explicit index without link auto-index encoded without error")
+	plain := accounts(t, 404)
+	if _, err := plain.AddLink("parent", []ColumnID{2}, 400, "public", "p", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EncodeDescriptor(plain); err != nil {
+		t.Errorf("default non-PK-prefix link without an index: %v", err)
 	}
 }
 

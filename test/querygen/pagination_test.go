@@ -548,7 +548,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	// Deterministic regression check for self-referencing REF path reads across
 	// WHERE and RETURNING inside INSERT ... ON CONFLICT DO UPDATE.
 	execIn(tenant.Key{},
-		"CREATE TABLE i_upref (id INT64, a INT64, up_id Nullable(INT64), PRIMARY KEY (id), INDEX (a), LINK up (up_id) TO i_upref)",
+		"CREATE TABLE i_upref (id INT64, a INT64, up_id Nullable(INT64), PRIMARY KEY (id), INDEX (a), LINK up (up_id) TO i_upref ENFORCED, INDEX (up_id))",
 		"CREATE TABLE p_upref (id INT64, a INT64, up Nullable(INT64), PRIMARY KEY (id))",
 	)
 	execIn(tenant.Key{},
@@ -942,7 +942,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		"CREATE TABLE p_mc_parent (id mc_pid, tier Nullable(mc_tier), flag INT64, PRIMARY KEY (id))",
 		"CREATE TABLE i_mc_ms (p_id mc_pid, m_id INT64, status Nullable(STRING), PRIMARY KEY (p_id, m_id), INDEX (status))",
 		"CREATE TABLE p_mc_ms (p_id mc_pid, m_id INT64, status Nullable(STRING), PRIMARY KEY (p_id, m_id))",
-		"CREATE TABLE i_mc (id INT64, a INT64, b Nullable(INT64), s Nullable(STRING), d Nullable(DECIMAL(10, 2)), tags Array(INT64), parent_id Nullable(mc_pid), ms_m Nullable(INT64), g Nullable(INT64) AS (CASE WHEN b IS NULL THEN NULL ELSE a * 10 + b END) STORED, PRIMARY KEY (id), LINK parent (parent_id) TO i_mc_parent, LINK ms (parent_id, ms_m) TO i_mc_ms, INDEX (a), INDEX (b), INDEX (s), INDEX (d), INDEX (tags), INDEX (g))",
+		"CREATE TABLE i_mc (id INT64, a INT64, b Nullable(INT64), s Nullable(STRING), d Nullable(DECIMAL(10, 2)), tags Array(INT64), parent_id Nullable(mc_pid), ms_m Nullable(INT64), g Nullable(INT64) AS (CASE WHEN b IS NULL THEN NULL ELSE a * 10 + b END) STORED, PRIMARY KEY (id), LINK parent (parent_id) TO i_mc_parent ENFORCED, LINK ms (parent_id, ms_m) TO i_mc_ms ENFORCED, INDEX (parent_id), INDEX (ms_m), INDEX (a), INDEX (b), INDEX (s), INDEX (d), INDEX (tags), INDEX (g))",
 		"CREATE TABLE p_mc (id INT64, a INT64, b Nullable(INT64), s Nullable(STRING), d Nullable(DECIMAL(10, 2)), tags Array(INT64), parent_id Nullable(mc_pid), ms_m Nullable(INT64), g Nullable(INT64) AS (CASE WHEN b IS NULL THEN NULL ELSE a * 10 + b END) STORED, PRIMARY KEY (id))",
 	)
 
@@ -1386,13 +1386,13 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 		"CREATE TABLE i_ac_orgs (id ac_org_id, code STRING, region STRING, PRIMARY KEY (id), UNIQUE (code))",
 		"CREATE TABLE p_ac_orgs (id ac_org_id, code STRING, region STRING, PRIMARY KEY (id))",
 		// Bitmap-indexed target table with nominal PK, nominal indexed status, and link to orgs.
-		"CREATE TABLE i_ac_projs (id ac_proj_id, org_id Nullable(ac_org_id), status Nullable(ac_status), rank INT64, PRIMARY KEY (id), LINK org (org_id) TO i_ac_orgs, INDEX (status), INDEX (rank))",
+		"CREATE TABLE i_ac_projs (id ac_proj_id, org_id Nullable(ac_org_id), status Nullable(ac_status), rank INT64, PRIMARY KEY (id), LINK org (org_id) TO i_ac_orgs ENFORCED, INDEX (org_id), INDEX (status), INDEX (rank))",
 		"CREATE TABLE p_ac_projs (id ac_proj_id, org_id Nullable(ac_org_id), status Nullable(ac_status), rank INT64, PRIMARY KEY (id))",
 		// Composite-PK target table for column-sharing partial-NULL composite link.
 		"CREATE TABLE i_ac_ms (proj_id ac_proj_id, seq INT64, label Nullable(STRING), PRIMARY KEY (proj_id, seq), INDEX (label))",
 		"CREATE TABLE p_ac_ms (proj_id ac_proj_id, seq INT64, label Nullable(STRING), PRIMARY KEY (proj_id, seq))",
 		// Child table with column-sharing links (project shares proj_id with ms), local bitmap indexes, and PK.
-		"CREATE TABLE i_ac_tasks (id INT64, proj_id Nullable(ac_proj_id), ms_seq Nullable(INT64), bucket STRING, prio INT64, PRIMARY KEY (id), LINK project (proj_id) TO i_ac_projs, LINK ms (proj_id, ms_seq) TO i_ac_ms, INDEX (bucket), INDEX (prio))",
+		"CREATE TABLE i_ac_tasks (id INT64, proj_id Nullable(ac_proj_id), ms_seq Nullable(INT64), bucket STRING, prio INT64, PRIMARY KEY (id), LINK project (proj_id) TO i_ac_projs ENFORCED, LINK ms (proj_id, ms_seq) TO i_ac_ms ENFORCED, INDEX (proj_id), INDEX (ms_seq), INDEX (bucket), INDEX (prio))",
 		"CREATE TABLE p_ac_tasks (id INT64, proj_id Nullable(ac_proj_id), ms_seq Nullable(INT64), bucket STRING, prio INT64, PRIMARY KEY (id))",
 	)
 
@@ -1762,7 +1762,7 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 			"c_struct Nullable(Struct(a nt_i64, b Nullable(nt_str))), "+
 			"c_map Map(nt_str, nt_i64), "+
 			"PRIMARY KEY (id), "+
-			"LINK parent (pid) TO i_nom_parent, "+
+			"LINK parent (pid) TO i_nom_parent ENFORCED, INDEX (pid), "+
 			"INDEX (c_bool), INDEX (c_i64), INDEX (c_u64), INDEX (c_dec), INDEX (c_f64), "+
 			"INDEX (c_str), INDEX (c_bytes), INDEX (c_uuid), INDEX (c_ts), INDEX (c_date), INDEX (c_iv), "+
 			"INDEX (c_arr_i64), INDEX (c_arr_str))",

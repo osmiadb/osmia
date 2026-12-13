@@ -41,8 +41,8 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE milestones (org INT64, seq INT64, title STRING, PRIMARY KEY (org, seq))",
-				"CREATE TABLE tasks (id INT64, org Nullable(INT64), primary_seq Nullable(INT64), backup_seq Nullable(INT64), PRIMARY KEY (id), LINK primary_ms (org, primary_seq) TO milestones, LINK backup_ms (org, backup_seq) TO milestones)",
-				"CREATE TABLE ms_items (org INT64, seq INT64, item_no INT64, PRIMARY KEY (org, seq, item_no), LINK ms (org, seq) TO milestones)",
+				"CREATE TABLE tasks (id INT64, org Nullable(INT64), primary_seq Nullable(INT64), backup_seq Nullable(INT64), PRIMARY KEY (id), LINK primary_ms (org, primary_seq) TO milestones ENFORCED, LINK backup_ms (org, backup_seq) TO milestones ENFORCED, INDEX (org), INDEX (primary_seq), INDEX (backup_seq))",
+				"CREATE TABLE ms_items (org INT64, seq INT64, item_no INT64, PRIMARY KEY (org, seq, item_no), LINK ms (org, seq) TO milestones ENFORCED)",
 			)...)
 
 			cl.batch(t, linkSteps(
@@ -95,7 +95,7 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
 				"CREATE TABLE t_parents (tid tk_string, a INT64, b INT64, PRIMARY KEY (a, b)) TENANT KEY (tid)",
-				"CREATE TABLE t_children (tid tk_string, id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK p (pa, pb) TO t_parents) TENANT KEY (tid)",
+				"CREATE TABLE t_children (tid tk_string, id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK p (pa, pb) TO t_parents ENFORCED, INDEX (pa), INDEX (pb)) TENANT KEY (tid)",
 			)...)
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO t_parents (tid, a, b) VALUES ('t1', 1, 2)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO t_parents (tid, a, b) VALUES ('t2', 3, 4)"))
@@ -117,11 +117,13 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 	})
 }
 
-// TestCompositeLinksAutoIndexesSystemViewsAndExplain verifies PK-prefix 0-auto-index
-// vs shared per-column bitmap auto-indexes, system.indexes.{is_explicit,is_link_auto},
-// system.links, EXPLAIN check rows, ADD/DROP LINK and DROP INDEX sharing semantics,
-// mandatory cycle rejection vs nullable cycle, cross-shard rejection, and 64-item limits.
-func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
+// TestCompositeLinksIndexesSystemViewsAndExplain verifies that a link adds
+// no index, that an ENFORCED link whose columns are no prefix of the primary
+// key needs an INDEX on each, system.indexes, system.links, EXPLAIN check
+// rows, DROP INDEX of an index that an ENFORCED link reads, ADD/DROP LINK,
+// mandatory cycle rejection vs nullable cycle, cross-shard rejection, and
+// 64-item limits.
+func TestCompositeLinksIndexesSystemViewsAndExplain(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
@@ -133,23 +135,23 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE parents (a INT64, b INT64, PRIMARY KEY (a, b))",
-				"CREATE TABLE pk_child (a INT64, b INT64, seq INT64, PRIMARY KEY (a, b, seq), LINK p (a, b) TO parents)",
-				"CREATE TABLE idx_child (id INT64, a INT64, b1 INT64, b2 INT64, PRIMARY KEY (id), INDEX (a), LINK l1 (a, b1) TO parents, LINK l2 (a, b2) TO parents)",
+				"CREATE TABLE pk_child (a INT64, b INT64, seq INT64, PRIMARY KEY (a, b, seq), LINK p (a, b) TO parents ENFORCED)",
+				"CREATE TABLE idx_child (id INT64, a INT64, b1 INT64, b2 INT64, PRIMARY KEY (id), INDEX (a), LINK l1 (a, b1) TO parents ENFORCED, LINK l2 (a, b2) TO parents ENFORCED, INDEX (b1), INDEX (b2))",
 			)...)
 
-			// PK-prefix child has 0 indexes; idx_child has 3 physical indexes with accurate is_explicit / is_link_auto.
-			cl.checkView(t, "SELECT table_name, column_name, is_explicit, is_link_auto FROM system.indexes WHERE table_name IN ('pk_child', 'idx_child') ORDER BY table_name, column_name", nil,
+			// The PK-prefix child has no index; idx_child has the 3 indexes that it declares.
+			cl.checkView(t, "SELECT table_name, column_name FROM system.indexes WHERE table_name IN ('pk_child', 'idx_child') ORDER BY table_name, column_name", nil,
 				[]*osmiav1.Column{
 					{Name: "table_name", Type: "STRING"},
 					{Name: "column_name", Type: "STRING"},
-					{Name: "is_explicit", Type: "BOOL"},
-					{Name: "is_link_auto", Type: "BOOL"},
 				},
 				[]*osmiav1.Row{
-					values(stringValue("idx_child"), stringValue("a"), boolValue(true), boolValue(true)),
-					values(stringValue("idx_child"), stringValue("b1"), boolValue(false), boolValue(true)),
-					values(stringValue("idx_child"), stringValue("b2"), boolValue(false), boolValue(true)),
+					values(stringValue("idx_child"), stringValue("a")),
+					values(stringValue("idx_child"), stringValue("b1")),
+					values(stringValue("idx_child"), stringValue("b2")),
 				}, false)
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE no_idx (id INT64, a INT64, b INT64, PRIMARY KEY (id), INDEX (a), LINK p (a, b) TO parents ENFORCED)"))
 
 			// system.links reports every declared link.
 			cl.checkView(t, "SELECT table_name, link_name, column_names, target_schema, target_name FROM system.links ORDER BY table_name, link_name", nil,
@@ -177,48 +179,60 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 					explainRow(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b2"), arrayValue(stringValue("b2")), nullValue()),
 				}, false)
 
-			// DROP INDEX on shared explicit+link-auto index flips is_explicit=false; second DROP INDEX -> OBJECT_NOT_FOUND.
-			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP INDEX (a)"))
+			// DROP INDEX of a column that an ENFORCED link reads fails with
+			// DEPENDENTS_EXIST naming the link. DROP LINK keeps the indexes, and
+			// a DROP INDEX after it, in the same transaction, drops one.
 			cl.execDDLFails(t, failure{
-				code:     connect.CodeNotFound,
-				reason:   "OBJECT_NOT_FOUND",
-				metadata: map[string]string{"objectType": "INDEX", "objectName": "public.idx_child.a"},
-			}, sqlStep("ALTER TABLE idx_child DROP INDEX (a)"))
-
-			// DROP LINK l2 drops b2 auto-index while keeping shared a and b1; DROP LINK l1 drops a and b1 too.
-			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP LINK l2"))
+				code:     connect.CodeFailedPrecondition,
+				reason:   "DEPENDENTS_EXIST",
+				metadata: map[string]string{"objectType": "LINK", "objectName": "public.idx_child.l2"},
+			}, sqlStep("ALTER TABLE idx_child DROP INDEX (b2)"))
+			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP LINK l2"), sqlStep("ALTER TABLE idx_child DROP INDEX (b2)"))
 			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child' ORDER BY column_name", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 				[]*osmiav1.Row{values(stringValue("a")), values(stringValue("b1"))}, false)
 			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP LINK l1"))
-			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child'", nil,
+			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child' ORDER BY column_name", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
-				[]*osmiav1.Row{}, false)
+				[]*osmiav1.Row{values(stringValue("a")), values(stringValue("b1"))}, false)
 
-			// ADD LINK on existing table requires START JOB (INVALID_REQUEST without, UNIMPLEMENTED with);
-			// same-DDL-tx table allows immediate ADD LINK without START JOB.
-			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
-			cl.execDDLFails(t, invalid, sqlStep("ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents"))
-			cl.startJobFails(t, failure{code: connect.CodeUnimplemented}, "START JOB ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents")
+			// ADD LINK ... ENFORCED on an existing table requires START JOB
+			// (INVALID_REQUEST without, UNIMPLEMENTED with); a table of the same
+			// DDL transaction takes it at once, with its indexes. A default
+			// ADD LINK checks no row and applies at once on any table.
+			cl.execDDLFails(t, invalid, sqlStep("ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents ENFORCED"))
+			cl.startJobFails(t, failure{code: connect.CodeUnimplemented}, "START JOB ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents ENFORCED")
+			cl.execDDL(t, sqlStep("ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents"))
+			cl.execDDLFails(t, invalid,
+				sqlStep("CREATE TABLE fresh (id INT64, a INT64, b INT64, PRIMARY KEY (id))"),
+				sqlStep("ALTER TABLE fresh ADD LINK p (a, b) TO parents ENFORCED"),
+			)
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE fresh (id INT64, a INT64, b INT64, PRIMARY KEY (id))"),
-				sqlStep("ALTER TABLE fresh ADD LINK p (a, b) TO parents"),
+				sqlStep("ALTER TABLE fresh ADD INDEX (a)"),
+				sqlStep("ALTER TABLE fresh ADD INDEX (b)"),
+				sqlStep("ALTER TABLE fresh ADD LINK p (a, b) TO parents ENFORCED"),
 			)
 
 			// Validation: mandatory self-cycle, 2-table mandatory cycle, nullable-broken cycle, cross-shard, limits.
-			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE self_bad (id INT64, p INT64, PRIMARY KEY (id), LINK self (p) TO self_bad)"))
-			cl.execDDL(t, sqlStep("CREATE TABLE self_ok (id INT64, p Nullable(INT64), PRIMARY KEY (id), LINK self (p) TO self_ok)"))
+			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE self_bad (id INT64, p INT64, PRIMARY KEY (id), LINK self (p) TO self_bad ENFORCED, INDEX (p))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE self_ok (id INT64, p Nullable(INT64), PRIMARY KEY (id), LINK self (p) TO self_ok ENFORCED, INDEX (p))"))
 			cl.execDDLFails(t, invalid,
-				sqlStep("CREATE TABLE cyc_a (id INT64, b_id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE cyc_b (id INT64, a_id INT64, PRIMARY KEY (id), LINK to_a (a_id) TO cyc_a)"),
-				sqlStep("ALTER TABLE cyc_a ADD LINK to_b (b_id) TO cyc_b"),
+				sqlStep("CREATE TABLE cyc_a (id INT64, b_id INT64, PRIMARY KEY (id), INDEX (b_id))"),
+				sqlStep("CREATE TABLE cyc_b (id INT64, a_id INT64, PRIMARY KEY (id), LINK to_a (a_id) TO cyc_a ENFORCED, INDEX (a_id))"),
+				sqlStep("ALTER TABLE cyc_a ADD LINK to_b (b_id) TO cyc_b ENFORCED"),
 			)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE cyc_ok_a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE cyc_ok_b (id INT64, a_id INT64, PRIMARY KEY (id), LINK to_a (a_id) TO cyc_ok_a)"),
-				sqlStep("ALTER TABLE cyc_ok_a ADD LINK to_b (b_id) TO cyc_ok_b"),
+				sqlStep("CREATE TABLE cyc_ok_a (id INT64, b_id Nullable(INT64), PRIMARY KEY (id), INDEX (b_id))"),
+				sqlStep("CREATE TABLE cyc_ok_b (id INT64, a_id INT64, PRIMARY KEY (id), LINK to_a (a_id) TO cyc_ok_a ENFORCED, INDEX (a_id))"),
+				sqlStep("ALTER TABLE cyc_ok_a ADD LINK to_b (b_id) TO cyc_ok_b ENFORCED"),
 			)
-			cl.execDDLFails(t, invalid, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), sqlStep("CREATE TABLE bad_shard (tid tk_string, id INT64, a INT64, b INT64, PRIMARY KEY (id), LINK p (a, b) TO parents) TENANT KEY (tid)"))
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE cyc_soft_a (id INT64, b_id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE cyc_soft_b (id INT64, a_id INT64, PRIMARY KEY (id), LINK to_a (a_id) TO cyc_soft_a ENFORCED, INDEX (a_id))"),
+				sqlStep("ALTER TABLE cyc_soft_a ADD LINK to_b (b_id) TO cyc_soft_b"),
+			)
+			cl.execDDLFails(t, invalid, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), sqlStep("CREATE TABLE bad_shard (tid tk_string, id INT64, a INT64, b INT64, PRIMARY KEY (id), LINK p (a, b) TO parents ENFORCED, INDEX (a), INDEX (b)) TENANT KEY (tid)"))
 
 			// 65 links per table -> INVALID_VALUE; 65 incoming links to target -> INVALID_VALUE.
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
@@ -240,7 +254,7 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 			}
 			holder.WriteString(")")
 			cl.execDDL(t, sqlStep(holder.String()))
-			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE overflow65 (id INT64, p INT64, PRIMARY KEY (id), LINK l0 (p) TO target64)"))
+			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE overflow65 (id INT64, p INT64, PRIMARY KEY (id), LINK l0 (p) TO target64 ENFORCED, INDEX (p))"))
 		},
 	})
 }
@@ -260,7 +274,7 @@ func TestCompositeLinksConcurrentBatchOCC(t *testing.T) {
 
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE parents (a INT64, b INT64, PRIMARY KEY (a, b))",
-				"CREATE TABLE children (id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK p (pa, pb) TO parents)",
+				"CREATE TABLE children (id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK p (pa, pb) TO parents ENFORCED, INDEX (pa), INDEX (pb))",
 			)...)
 			cl.batch(t, sqlStep("INSERT INTO parents (a, b) VALUES (1, 10), (2, 20), (4, 40)"))
 
@@ -291,7 +305,7 @@ func TestCompositeLinksConcurrentBatchOCC(t *testing.T) {
 			// 3. Held batch parent DELETE conflicts with concurrent CREATE TABLE adding a new LINK to parents.
 			before = batchTxCounts(t, s)
 			got, _ = heldBatch(t, cl, control, sqlBatch("DELETE FROM parents WHERE a = 4 AND b = 40"), func() {
-				cl.execDDL(t, sqlStep("CREATE TABLE extra_children (id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK ep (pa, pb) TO parents)"))
+				cl.execDDL(t, sqlStep("CREATE TABLE extra_children (id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK ep (pa, pb) TO parents ENFORCED, INDEX (pa), INDEX (pb))"))
 				cl.batch(t, sqlStep("INSERT INTO extra_children (id, pa, pb) VALUES (1, 4, 40)"))
 			})
 			wantExtra := wantTableLinkDependents("public.extra_children.ep")
@@ -315,7 +329,7 @@ func TestCompositeLinksInteractiveOCCAndDropLinkConflict(t *testing.T) {
 
 		cl.execDDL(t, linkSteps(
 			"CREATE TABLE parents (a INT64, b INT64, PRIMARY KEY (a, b))",
-			"CREATE TABLE children (id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK p (pa, pb) TO parents)",
+			"CREATE TABLE children (id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK p (pa, pb) TO parents ENFORCED, INDEX (pa), INDEX (pb))",
 		)...)
 		cl.batch(t, sqlStep("INSERT INTO parents (a, b) VALUES (1, 10), (3, 30)"))
 
@@ -335,16 +349,17 @@ func TestCompositeLinksInteractiveOCCAndDropLinkConflict(t *testing.T) {
 	}))
 }
 
-// TestCompositeLinksDropLinkReclaimsAutoIndexSpace verifies that dropping an
-// unshared LINK reclaims its auto-index KV spans via DroppedSpans.
-func TestCompositeLinksDropLinkReclaimsAutoIndexSpace(t *testing.T) {
+// TestDropIndexAfterDropLinkReclaimsTheIndexSpace verifies that DROP LINK
+// keeps the index of the column of the link, and that DROP INDEX after it
+// reclaims the KV spans of the index.
+func TestDropIndexAfterDropLinkReclaimsTheIndexSpace(t *testing.T) {
 	parallel(t)
 	r := startReclaimServer(t)
 	r.cl.execDDL(t, linkSteps(
 		"CREATE TABLE parents (k STRING, PRIMARY KEY (k))",
-		"CREATE TABLE children (id INT64, pk STRING, PRIMARY KEY (id), LINK p (pk) TO parents)",
+		"CREATE TABLE children (id INT64, pk STRING, PRIMARY KEY (id), LINK p (pk) TO parents ENFORCED, INDEX (pk))",
 	)...)
-	// Insert large distinct parent keys so the auto-index on children.pk holds substantial space.
+	// Insert large distinct parent keys so the index on children.pk holds substantial space.
 	const n = 256
 	for batchStart := 0; batchStart < n; batchStart += 32 {
 		var pb, cb strings.Builder
@@ -361,12 +376,12 @@ func TestCompositeLinksDropLinkReclaimsAutoIndexSpace(t *testing.T) {
 		}
 		r.cl.batch(t, sqlStep(pb.String()), sqlStep(cb.String()))
 	}
-	// Verify auto-index exists, drop link, confirm auto-index is gone and server stops cleanly.
-	r.cl.checkView(t, "SELECT column_name, is_explicit, is_link_auto FROM system.indexes WHERE table_name = 'children'", nil,
-		[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}, {Name: "is_explicit", Type: "BOOL"}, {Name: "is_link_auto", Type: "BOOL"}},
-		[]*osmiav1.Row{values(stringValue("pk"), boolValue(false), boolValue(true))}, false)
-
+	// DROP LINK keeps the index; DROP INDEX removes it, and the server stops cleanly.
 	r.cl.execDDL(t, sqlStep("ALTER TABLE children DROP LINK p"))
+	r.cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'children'", nil,
+		[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
+		[]*osmiav1.Row{values(stringValue("pk"))}, false)
+	r.cl.execDDL(t, sqlStep("ALTER TABLE children DROP INDEX (pk)"))
 	r.cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'children'", nil,
 		[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 		[]*osmiav1.Row{}, false)

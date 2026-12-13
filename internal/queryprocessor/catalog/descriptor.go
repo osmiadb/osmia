@@ -482,7 +482,7 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			IndexId:    uint32(ix.ID),
 			ColumnId:   uint32(ix.Column),
 			KeyVersion: uint32(ix.KeyVersion),
-			IsExplicit: ix.Explicit,
+			IsExplicit: true,
 		})
 	}
 	for _, u := range t.Uniques {
@@ -499,6 +499,7 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			TargetTableId: uint64(l.TargetTable),
 			TargetSchema:  l.TargetSchema,
 			TargetName:    l.TargetName,
+			Enforced:      l.Enforced,
 		})
 	}
 	for _, l := range t.IncomingTableLinks {
@@ -783,6 +784,7 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 			TargetTable:  ObjectID(m.GetTargetTableId()),
 			TargetSchema: m.GetTargetSchema(),
 			TargetName:   m.GetTargetName(),
+			Enforced:     m.GetEnforced(),
 		})
 	}
 	for _, m := range msg.GetIncomingTableLinks() {
@@ -794,15 +796,10 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 		})
 	}
 	for _, m := range msg.GetIndexes() {
-		col := ColumnID(m.GetColumnId())
-		// Legacy descriptors encoded before is_explicit existed leave
-		// is_explicit false on explicit indexes that are not link auto-indexes.
-		explicit := m.GetIsExplicit() || !t.IsLinkAutoIndex(col)
 		t.Indexes = append(t.Indexes, Index{
 			ID:         IndexID(m.GetIndexId()),
-			Column:     col,
+			Column:     ColumnID(m.GetColumnId()),
 			KeyVersion: KeyVersion(m.GetKeyVersion()),
-			Explicit:   explicit,
 		})
 	}
 	for _, m := range msg.GetUniques() {

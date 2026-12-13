@@ -672,7 +672,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			if _, err := it.Execute(step("DELETE FROM kv_ba WHERE id = 1")); err != nil {
 				return Rollback, err
 			}
-			batch(t, p, step("CREATE TABLE kv_ba_child (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO kv_ba)"))
+			batch(t, p, step("CREATE TABLE kv_ba_child (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO kv_ba ENFORCED, INDEX (parent_id))"))
 			return Commit, nil
 		})
 		if errorReason(err) != reasons.TxConflict {

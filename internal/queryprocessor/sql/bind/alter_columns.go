@@ -120,8 +120,8 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
 	return b.checkAlterClass(s, a, class)
 }
 
-// reaches reports whether the table from is the table to, or links that do
-// not allow NULL lead from it to the table to. It reads the definitions
+// reaches reports whether the table from is the table to, or ENFORCED links
+// that do not allow NULL lead from it to the table to. It reads the definitions
 // through Reads, so the transaction conflicts with a change of them.
 func (b *binder) reaches(from, to catalog.ObjectID) (bool, error) {
 	seen := map[catalog.ObjectID]bool{}
@@ -148,9 +148,13 @@ func (b *binder) reaches(from, to catalog.ObjectID) (bool, error) {
 	return false, nil
 }
 
-// isMandatoryLink reports whether every constituent column of l on def is
-// non-Nullable.
+// isMandatoryLink reports whether l is ENFORCED and every constituent column
+// of l on def is non-Nullable: only such links make a cycle in which no row
+// could be inserted first.
 func isMandatoryLink(def *catalog.Table, l catalog.Link) bool {
+	if !l.Enforced {
+		return false
+	}
 	for _, cid := range l.Columns {
 		pos, found := def.ColumnIndex(cid)
 		if !found || def.Columns[pos].Type.Nullable() {
@@ -421,29 +425,34 @@ func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable) error {
 
 // dropIndex binds DROP INDEX (<column>) into a: the single-column index of
 // the column goes, and the commit removes its entries. A column without an
-// index, such as a link, whose key is no index, fails with
-// OBJECT_NOT_FOUND.
+// index fails with OBJECT_NOT_FOUND. An index that the check of an ENFORCED
+// link of the table reads stays, and the statement fails with
+// DEPENDENTS_EXIST: drop the link first.
 func dropIndex(s *syntax.AlterTable, a *AlterTable) error {
 	def := a.Def
 	i := -1
 	if pos, found := def.ColumnIndexByName(s.Column.Name); found {
-		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID && ix.Explicit })
+		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID })
 	}
 	if i < 0 {
 		return notFound(catalog.ObjectIndex, a.Full+"."+s.Column.Name)
 	}
-	if def.IsLinkAutoIndex(def.Indexes[i].Column) {
-		def.Indexes[i].Explicit = false
-		return nil
+	for _, l := range def.Links {
+		if l.Enforced && slices.Contains(def.LinkIndexColumns(l), def.Indexes[i].Column) {
+			//msgcheck:allow the message and the metadata hold the names of a column, a table, and a link, which the rule allows
+			return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP INDEX (%s) of the table %s: the ENFORCED link %s reads the index; drop the link first, in the same transaction or before", s.Column.Name, a.Full, l.Name),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
+				//msgcheck:allow the name of an object is allowed in an error
+				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(a.Full, l.Name)))
+		}
 	}
 	def.Indexes = slices.Delete(def.Indexes, i, i+1)
 	return nil
 }
 
-// dropLink binds DROP LINK <name> into a: removes the link from a.Def, removes
-// the incoming link record from the target table, and drops any automatic
-// single-column bitmap index on constituent columns that is neither explicitly
-// declared nor required by another non-PK-prefix link.
+// dropLink binds DROP LINK <name> into a: removes the link from a.Def and the
+// incoming link record from the target table. The indexes of its columns
+// stay.
 func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable) error {
 	def := a.Def
 	name := s.LinkName.Name
@@ -458,9 +467,6 @@ func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable) error {
 		return err
 	}
 	target.RemoveIncomingTableLink(def.ID, l.ID)
-	def.Indexes = slices.DeleteFunc(def.Indexes, func(ix catalog.Index) bool {
-		return !ix.Explicit && !def.IsLinkAutoIndex(ix.Column)
-	})
 	return nil
 }
 

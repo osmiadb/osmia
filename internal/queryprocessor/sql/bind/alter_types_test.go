@@ -451,10 +451,9 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		{"REBUILD INDEX (n)", func(def *catalog.Table) bool { return def.Indexes[0].KeyVersion == catalog.NewEntryKeyVersion }},
 		{"REBUILD CONSTRAINT u", func(def *catalog.Table) bool { return def.Uniques[0].KeyVersion == catalog.NewEntryKeyVersion }},
 		{"ALTER COLUMN n SET DATA TYPE INT64", func(def *catalog.Table) bool { return !def.Columns[1].Type.Nullable() }},
-		{"ADD LINK parent (k) TO parents", func(def *catalog.Table) bool {
-			_, hasLnk := def.LinkByName("parent")
-			ix, hasIdx := def.IndexOf(3)
-			return hasLnk && hasIdx && ix.ID == def.MaxIndexID
+		{"ADD LINK parent (n) TO parents ENFORCED", func(def *catalog.Table) bool {
+			lnk, hasLnk := def.LinkByName("parent")
+			return hasLnk && lnk.Enforced && len(def.Indexes) == 1
 		}},
 	} {
 		a, err := c.alter(t, "ALTER TABLE t "+tc.action)
@@ -485,7 +484,9 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		{"REBUILD CONSTRAINT _pkey", reasons.InvalidRequest, nil},
 		{"ADD LINK pk_parent (id) TO parents", reasons.Error{}, nil},
 		{"ADD LINK bad (k) TO nowhere", reasons.ObjectNotFound, nil},
-		{"ADD LINK self (k) TO t", reasons.InvalidRequest, nil},
+		{"ADD LINK self (k) TO t", reasons.Error{}, nil},
+		{"ADD LINK self (k) TO t ENFORCED", reasons.InvalidRequest, nil},
+		{"ADD LINK pk_k (k) TO parents ENFORCED", reasons.InvalidRequest, nil},
 	} {
 		_, err := c.alter(t, "ALTER TABLE t "+tc.action)
 		if tc.want == (reasons.Error{}) {
@@ -538,8 +539,8 @@ func TestTheAddActionsKeepTheLimitsOfATable(t *testing.T) {
 // TENANT KEY and a non-SHARED table without it.
 func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	c := newDDL(t)
-	c.create(t, "CREATE TABLE a (id INT64, b_id Nullable(INT64), b_must INT64, PRIMARY KEY (id))")
-	c.create(t, "CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a (a_id) TO a)")
+	c.create(t, "CREATE TABLE a (id INT64, b_id Nullable(INT64), b_must INT64, PRIMARY KEY (id), INDEX (b_id), INDEX (b_must))")
+	c.create(t, "CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a (a_id) TO a ENFORCED, INDEX (a_id))")
 	c.create(t, "CREATE TABLE tenanted (tenant tk_string, id INT64, x INT64, PRIMARY KEY (id)) TENANT KEY (tenant)")
 	c.create(t, "CREATE TABLE gen (id INT64, n INT64, g INT64 AS (n) STORED, PRIMARY KEY (id))")
 	c.create(t, "CREATE TABLE owners (tenant tk_string, id STRING, PRIMARY KEY (id)) TENANT KEY (tenant)")
@@ -553,7 +554,7 @@ func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	}
 	c.create(t, "CREATE TABLE hub (id INT64, PRIMARY KEY (id))")
 	c.create(t, "CREATE TABLE many (id INT64, "+strings.Join(cols, ", ")+", x INT64, PRIMARY KEY (id), "+strings.Join(lnks, ", ")+")")
-	a := c.apply(t, "ALTER TABLE a ADD LINK b (b_id) TO b")
+	a := c.apply(t, "ALTER TABLE a ADD LINK b (b_id) TO b ENFORCED")
 	lnkB, _ := a.Def.LinkByName("b")
 	b := c.tables["b"]
 	if !slices.Contains(b.IncomingTableLinks, catalog.IncomingTableLink{Table: a.Def.ID, Link: lnkB.ID, TableName: "public.a", LinkName: "b"}) {
@@ -563,12 +564,12 @@ func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	if len(c.tables["b"].IncomingTableLinks) != 0 {
 		t.Errorf("the links to b are %+v after DROP LINK, want none", c.tables["b"].IncomingTableLinks)
 	}
-	c.create(t, "CREATE TABLE self (id INT64, up_id Nullable(INT64), PRIMARY KEY (id), LINK up (up_id) TO self)")
+	c.create(t, "CREATE TABLE self (id INT64, up_id Nullable(INT64), PRIMARY KEY (id), LINK up (up_id) TO self ENFORCED, INDEX (up_id))")
 	c.create(t, "CREATE TABLE leaf (id INT64, up_id Nullable(INT64), PRIMARY KEY (id), LINK up (up_id) TO gen)")
 	if a := c.apply(t, "ALTER TABLE leaf ALTER COLUMN up_id SET DATA TYPE INT64"); a.Def.Columns[1].Type.Nullable() {
 		t.Errorf("the column up_id of leaf has the type %s, want INT64", a.Def.Columns[1].Type)
 	}
-	c.apply(t, "ALTER TABLE a ADD LINK b (b_id) TO b")
+	c.apply(t, "ALTER TABLE a ADD LINK b (b_id) TO b ENFORCED")
 	for _, sql := range []string{
 		"ALTER TABLE a ALTER COLUMN b_id SET DATA TYPE INT64",
 		"ALTER TABLE self ALTER COLUMN up_id SET DATA TYPE INT64",
@@ -578,7 +579,7 @@ func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	}
 	c.apply(t, "ALTER TABLE a DROP LINK b")
 	for _, sql := range []string{
-		"ALTER TABLE a ADD LINK b (b_must) TO b",
+		"ALTER TABLE a ADD LINK b (b_must) TO b ENFORCED",
 		"ALTER TABLE tenanted ADD LINK a (x) TO a",
 		"ALTER TABLE gen ADD LINK a (g) TO a",
 	} {

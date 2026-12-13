@@ -90,9 +90,6 @@ func sameRules(s *syntax.CreateTable, t *catalog.Table) error {
 		want = append(want, ix.Column.Name)
 	}
 	for _, ix := range t.Indexes {
-		if !ix.Explicit {
-			continue
-		}
 		name := fmt.Sprintf("column %d", ix.Column)
 		if i, ok := t.ColumnIndex(ix.Column); ok {
 			name = t.Columns[i].Name

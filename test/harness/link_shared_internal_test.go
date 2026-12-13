@@ -128,11 +128,11 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		"CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))",
 		"CREATE TYPE nom_id AS INT64",
 		"CREATE TABLE nom_p (id INT64, label STRING, PRIMARY KEY (id))",
-		"CREATE TABLE nom_c (id INT64, pid Nullable(INT64), PRIMARY KEY (id), LINK p (pid) TO nom_p)",
+		"CREATE TABLE nom_c (id INT64, pid Nullable(INT64), PRIMARY KEY (id), LINK p (pid) TO nom_p ENFORCED, INDEX (pid))",
 		"CREATE TABLE cp (g h_tenant, a INT64, b INT64, rank Nullable(INT64), w STRING, PRIMARY KEY (a, b), INDEX (rank)) TENANT KEY (g)",
 		"CREATE TABLE cp2 (g h_tenant, a INT64, c INT64, label STRING, PRIMARY KEY (a, c)) TENANT KEY (g)",
-		"CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO cp, LINK l2 (a, c) TO cp2) TENANT KEY (g)",
-		"CREATE TABLE cc_pk (g h_tenant, a INT64, b INT64, seq INT64, w STRING, PRIMARY KEY (a, b, seq), LINK lp (a, b) TO cp) TENANT KEY (g)",
+		"CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO cp ENFORCED, LINK l2 (a, c) TO cp2 ENFORCED, INDEX (b), INDEX (c)) TENANT KEY (g)",
+		"CREATE TABLE cc_pk (g h_tenant, a INT64, b INT64, seq INT64, w STRING, PRIMARY KEY (a, b, seq), LINK lp (a, b) TO cp ENFORCED) TENANT KEY (g)",
 		"CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k), INDEX (v)) SHARED",
 		"CREATE TABLE tn_sh_out (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 	), OK)
@@ -164,15 +164,15 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	// 3. Same-DDL-tx CREATE TABLE + ADD LINK, separate-tx ADD LINK rejection, and DROP LINK.
 	add(ddl(7,
 		"CREATE TABLE cl_p (a INT64, b INT64, PRIMARY KEY (a, b))",
-		"CREATE TABLE cl_c (id INT64, a Nullable(INT64), b Nullable(INT64), PRIMARY KEY (id))",
-		"ALTER TABLE cl_c ADD LINK cl (a, b) TO cl_p",
+		"CREATE TABLE cl_c (id INT64, a Nullable(INT64), b Nullable(INT64), PRIMARY KEY (id), INDEX (a), INDEX (b))",
+		"ALTER TABLE cl_c ADD LINK cl (a, b) TO cl_p ENFORCED",
 	), OK)
 	add(batch("",
 		step("INSERT INTO cl_p (a, b) VALUES (1, 2)"),
 		step("INSERT INTO cl_c (id, a, b) VALUES (1, 1, NULL), (2, 1, 2)"),
 		markerStep(8),
 	), OK)
-	badAdd := ddl(9, "ALTER TABLE cl_c ADD LINK cl2 (a, b) TO cl_p")
+	badAdd := ddl(9, "ALTER TABLE cl_c ADD LINK cl2 (a, b) TO cl_p ENFORCED")
 	badAdd.probe = true
 	add(badAdd, Fail, reasons.InvalidRequest.Reason())
 	add(ddl(10, "ALTER TABLE cl_c DROP LINK cl"), OK)
@@ -361,7 +361,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			{SQL: "CREATE TYPE nom_x AS INT64"},
 			{SQL: "CREATE TABLE nom_tbl (id nom_x, PRIMARY KEY (id))"},
 			{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, PRIMARY KEY (a, b)) TENANT KEY (g)"},
-			{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), PRIMARY KEY (id), LINK l1 (a, b) TO cp) TENANT KEY (g)"},
+			{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), PRIMARY KEY (id), LINK l1 (a, b) TO cp ENFORCED, INDEX (a), INDEX (b)) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 			{SQL: "INSERT INTO cp (a, b) VALUES (1, 2)"},
@@ -902,40 +902,6 @@ func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	}
 	if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "TX-3" }) {
 		t.Fatalf("expected TX-3 violation from checkSerial on cycle, got %v", vs)
-	}
-}
-
-// TestTableShapeNeedsAutoIndexExclusions verifies that tableShape.needsAutoIndex
-// and AlterAddLink match catalog.Table.IsLinkAutoIndex by excluding the sole
-// column of a 1-column primary key.
-func TestTableShapeNeedsAutoIndexExclusions(t *testing.T) {
-	shNormal := &tableShape{
-		columns: []shapeColumn{{id: 1, name: "id"}, {id: 2, name: "a"}, {id: 3, name: "b"}},
-		pk:      []catalog.ColumnID{1},
-	}
-	target := &catalog.Table{ID: 42}
-	parseAlter := func(sql string) *syntax.AlterTable {
-		p, err := syntax.Parse(sql)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return p.Statement.(*syntax.AlterTable)
-	}
-	resolveTarget := func(string) (*catalog.Table, error) { return target, nil }
-
-	// Link (id, a) is not a PK prefix, but id is the sole column of a 1-col PK
-	// so only column a (id=2) receives an auto-index.
-	if err := shNormal.alter(parseAlter("ALTER TABLE child ADD LINK l1 (id, a) TO parent"), nil, nil, resolveTarget); err != nil {
-		t.Fatal(err)
-	}
-	if shNormal.needsAutoIndex(1) {
-		t.Errorf("sole 1-column PK col 1 must not need auto-index")
-	}
-	if !shNormal.needsAutoIndex(2) {
-		t.Errorf("non-PK col 2 in non-PK-prefix link must need auto-index")
-	}
-	if len(shNormal.indexes) != 1 || shNormal.indexes[0].col != 2 || shNormal.indexes[0].explicit {
-		t.Errorf("unexpected indexes after AlterAddLink: %+v, want only auto-index on col 2", shNormal.indexes)
 	}
 }
 

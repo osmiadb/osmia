@@ -626,8 +626,9 @@ func (p *Processor) afterShared(ctx context.Context, tn tenant.Key, s *snapshot,
 }
 
 // stmtReferencesShared reports whether stmt references any SHARED table in s's
-// catalog. It short-circuits via catalog.Version.HasSharedTables so requests in
-// schemas without SHARED tables avoid walking the AST.
+// catalog, by its name or by a LINK of a table that it names. It
+// short-circuits via catalog.Version.HasSharedTables so requests in schemas
+// without SHARED tables avoid walking the AST.
 func stmtReferencesShared(stmt syntax.Statement, s *snapshot) (bool, error) {
 	has, err := s.Catalog().HasSharedTables(s.Scan)
 	if err != nil || !has {
@@ -663,6 +664,9 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 	case *syntax.Query:
 		return walkQueryForShared(s, cat)
 	case *syntax.Insert:
+		if ok, err := isSharedTableName(s.Table, cat); err != nil || ok {
+			return ok, err
+		}
 		for _, row := range s.Values {
 			for _, e := range row {
 				if ok, err := walkExprForShared(e, cat); err != nil || ok {
@@ -687,6 +691,9 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		}
 		return walkSelectItemsForShared(s.Returning, cat)
 	case *syntax.Update:
+		if ok, err := isSharedTableName(s.Table, cat); err != nil || ok {
+			return ok, err
+		}
 		for _, a := range s.Set {
 			if ok, err := walkExprForShared(a.Value, cat); err != nil || ok {
 				return ok, err
@@ -697,6 +704,9 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		}
 		return walkSelectItemsForShared(s.Returning, cat)
 	case *syntax.Delete:
+		if ok, err := isSharedTableName(s.Table, cat); err != nil || ok {
+			return ok, err
+		}
 		if ok, err := walkExprForShared(s.DeadLetters, cat); err != nil || ok {
 			return ok, err
 		}
@@ -946,6 +956,8 @@ func walkExprForShared(expr syntax.Expr, cat catalog.Reader) (bool, error) {
 	return false, nil
 }
 
+// isSharedTableName reports whether name names a table that reachesShared
+// says reads a SHARED table.
 func isSharedTableName(name *syntax.ObjectName, cat catalog.Reader) (bool, error) {
 	if name == nil || name.Name == nil {
 		return false, nil
@@ -965,12 +977,37 @@ func isSharedTableName(name *syntax.ObjectName, cat catalog.Reader) (bool, error
 	if err != nil || !found || target.Kind != catalog.KindTable {
 		return false, err
 	}
-	desc, found, err := cat.Descriptor(target.ID)
-	if err != nil || !found {
-		return false, err
+	return reachesShared(target.ID, cat)
+}
+
+// reachesShared reports whether the table id is SHARED, or its LINKs lead to
+// a SHARED table: a statement that names the table can follow them and read
+// the SHARED table without naming it. It reads each table once.
+func reachesShared(id catalog.ObjectID, cat catalog.Reader) (bool, error) {
+	seen := map[catalog.ObjectID]bool{}
+	for next := []catalog.ObjectID{id}; len(next) > 0; {
+		id := next[len(next)-1]
+		next = next[:len(next)-1]
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		desc, found, err := cat.Descriptor(id)
+		if err != nil || !found {
+			return false, err
+		}
+		t, ok := desc.(*catalog.Table)
+		if !ok {
+			continue
+		}
+		if t.Shared {
+			return true, nil
+		}
+		for _, l := range t.Links {
+			next = append(next, l.TargetTable)
+		}
 	}
-	t, ok := desc.(*catalog.Table)
-	return ok && t.Shared, nil
+	return false, nil
 }
 
 // newRequest returns the account of a request of a client with the tenant

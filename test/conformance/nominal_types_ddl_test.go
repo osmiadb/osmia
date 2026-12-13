@@ -202,7 +202,7 @@ func TestNominalAlterColumnSameDDLTransaction(t *testing.T) {
 				"CREATE TYPE org_id AS INT64",
 				"CREATE TYPE event_at AS TIMESTAMP",
 				"CREATE TABLE parents (id INT64, label STRING, PRIMARY KEY (id))",
-				"CREATE TABLE children (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents)",
+				"CREATE TABLE children (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents ENFORCED, INDEX (parent_id))",
 				"CREATE TABLE facts (at TIMESTAMP, v INT64, PRIMARY KEY (v))",
 			)...)
 			cl.batch(t, linkSteps(
@@ -261,7 +261,7 @@ func TestNominalInteractiveConflicts(t *testing.T) {
 		cl.execDDL(t, linkSteps(
 			"CREATE TYPE org_id AS INT64",
 			"CREATE TABLE parents (id INT64, label STRING, PRIMARY KEY (id))",
-			"CREATE TABLE children (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents)",
+			"CREATE TABLE children (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents ENFORCED, INDEX (parent_id))",
 			"CREATE TABLE log (id INT64, PRIMARY KEY (id))",
 		)...)
 		cl.batch(t, linkSteps(

@@ -16,8 +16,8 @@ import (
 // TestAssignsLSNsInTheOrderOfReceipt checks that the Journal gives the
 // entries LSNs in the order in which it receives them.
 func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
-	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		t.Run("one caller", func(t *testing.T) {
+	t.Run("one caller", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			for i := 1; i <= 5; i++ {
 				if got := mustAppend(t, l, payload(i)).LSN(); got != logentry.LSN(i) {
@@ -30,8 +30,10 @@ func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 			ru.stopCanceled(t)
 			r.checkEvents(t, appliedFrom(1, payloads(1, 5)))
 		})
+	})
 
-		t.Run("many callers at once", func(t *testing.T) {
+	t.Run("many callers at once", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			const callers, each = 8, 50
 			l := ll.openLog(t)
 			// got[c] holds the LSNs that Append returned to caller c, in the
@@ -77,8 +79,8 @@ func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 // TestKeepsCommittedEntries checks that the Journal does not lose an entry
 // that it reported as committed.
 func TestKeepsCommittedEntries(t *testing.T) {
-	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		t.Run("while the log layer stays open", func(t *testing.T) {
+	t.Run("while the log layer stays open", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			// The caller uses its buffer again after Append. The entry keeps
 			// the bytes that Append got.
@@ -104,8 +106,10 @@ func TestKeepsCommittedEntries(t *testing.T) {
 			ru.stopCanceled(t)
 			second.checkEvents(t, appliedFrom(1, payloads(1, 6)))
 		})
+	})
 
-		t.Run("across a restart", func(t *testing.T) {
+	t.Run("across a restart", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			if ll.restart == nil {
 				t.Skipf("the log layer %s keeps nothing across a restart", ll.name)
 			}
@@ -132,8 +136,8 @@ func TestKeepsCommittedEntries(t *testing.T) {
 // one once. The recorder reports an entry that is not committed when the Log
 // Layer passes it, and an entry that is not the one after the last.
 func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
-	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		t.Run("entries before and while it runs", func(t *testing.T) {
+	t.Run("entries before and while it runs", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			const callers, each = 4, 25
 			l := ll.openLog(t)
 			appendCommitted(t, l, payloads(1, 3)...)
@@ -166,8 +170,10 @@ func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
 			}
 			r.checkEvents(t, appliedFrom(1, entries))
 		})
+	})
 
-		t.Run("an entry that Append refused", func(t *testing.T) {
+	t.Run("an entry that Append refused", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
@@ -231,9 +237,9 @@ func TestStartsAStateMachineAfterTheCheckpoint(t *testing.T) {
 		{"a state machine that restarts after the checkpoint", 6},
 		{"a state machine that restarts at the last entry", 8},
 	}
-	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		for _, c := range cases {
-			t.Run(c.name, func(t *testing.T) {
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 				l := setup(t, ll)
 				r := newRecorder(t, l, c.applied)
 				ru := start(t, l, r)
@@ -245,9 +251,11 @@ func TestStartsAStateMachineAfterTheCheckpoint(t *testing.T) {
 				ru.stopCanceled(t)
 				r.checkEvents(t, appliedFrom(c.applied+1, payloads(int(c.applied)+1, 9)))
 			})
-		}
+		})
+	}
 
-		t.Run("a state machine before the checkpoint", func(t *testing.T) {
+	t.Run("a state machine before the checkpoint", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			for applied := range logentry.LSN(checkpoint) {
 				l := setup(t, ll)
 				r := newRecorder(t, l, applied)
@@ -262,8 +270,10 @@ func TestStartsAStateMachineAfterTheCheckpoint(t *testing.T) {
 				}
 			}
 		})
+	})
 
-		t.Run("a state machine at the checkpoint across a restart", func(t *testing.T) {
+	t.Run("a state machine at the checkpoint across a restart", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			if ll.restart == nil {
 				t.Skipf("the log layer %s keeps nothing across a restart", ll.name)
 			}
@@ -279,8 +289,8 @@ func TestStartsAStateMachineAfterTheCheckpoint(t *testing.T) {
 
 // TestFailsAsTheInterfaceSays checks the errors that journal.Log gives.
 func TestFailsAsTheInterfaceSays(t *testing.T) {
-	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		t.Run("WaitCommitted of a ticket that no entry has", func(t *testing.T) {
+	t.Run("WaitCommitted of a ticket that no entry has", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			first := mustAppend(t, l, payload(1))
 			if err := l.WaitCommitted(t.Context(), first); err != nil {
@@ -295,8 +305,10 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 				}
 			}
 		})
+	})
 
-		t.Run("Checkpointed at an LSN after the last committed entry", func(t *testing.T) {
+	t.Run("Checkpointed at an LSN after the last committed entry", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			appendCommitted(t, l, payloads(1, 3)...)
 			if err := l.Checkpointed(4); err == nil {
@@ -318,8 +330,10 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 			ru.stopCanceled(t)
 			r.checkEvents(t, []event{applied(3, payload(3))})
 		})
+	})
 
-		t.Run("a second Run while one runs", func(t *testing.T) {
+	t.Run("a second Run while one runs", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			appendCommitted(t, l, payload(1))
 			r := newRecorder(t, l, 0)
@@ -331,8 +345,10 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 			}
 			ru.stopCanceled(t)
 		})
+	})
 
-		t.Run("Run with a state machine that fails", func(t *testing.T) {
+	t.Run("Run with a state machine that fails", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			appendCommitted(t, l, payloads(1, 3)...)
 			r := newRecorder(t, l, 0)
@@ -348,8 +364,10 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 			ru.stopCanceled(t)
 			r.checkEvents(t, appliedFrom(1, payloads(1, 3)))
 		})
+	})
 
-		t.Run("Run with a state machine ahead of the log", func(t *testing.T) {
+	t.Run("Run with a state machine ahead of the log", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			appendCommitted(t, l, payload(1))
 			err := l.Run(t.Context(), newRecorder(t, l, 2))
@@ -357,8 +375,10 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 				t.Errorf("Run returned %v, want an error that is not ErrClosed", err)
 			}
 		})
+	})
 
-		t.Run("after Close", func(t *testing.T) {
+	t.Run("after Close", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			first := mustAppend(t, l, payload(1))
 			r := newRecorder(t, l, 0)

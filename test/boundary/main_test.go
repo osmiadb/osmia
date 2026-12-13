@@ -2,7 +2,14 @@
 // promises that a Journal keeps toward the State Machine. They call the Log
 // Layer through the interface journal.Log, and they stand in for the State
 // Machine with a recorder. Each test runs on every Journal of logLayers, so
-// that one Journal can replace another.
+// that one Journal can replace another. One of them is a group of nodes that
+// journaltest simulates, and its leader is the Journal of the tests.
+//
+// The cases that only a group of nodes has run on the simulated group, in a
+// fixed order, on several seeds: a cut, an election, a heal, and a new node
+// make each case happen. A test with seeded defects checks that the cases
+// catch each defect, and random sweeps run operations and faults that a seed
+// chooses.
 package boundary_test
 
 import (
@@ -13,6 +20,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -31,6 +39,8 @@ type logLayer struct {
 	// returns it. It is nil for a Journal that keeps nothing across a
 	// restart.
 	restart func(t *testing.T, l journal.Log) journal.Log
+	// bubble says that the Journal runs in a bubble of testing/synctest.
+	bubble bool
 }
 
 // logLayers are the Journals that the boundary tests run on.
@@ -71,7 +81,48 @@ var logLayers = []logLayer{{
 		}
 		return openCommitLog(t, st.dir)
 	},
+}, {
+	name:   "sim-multinode",
+	bubble: true,
+	open: func(t *testing.T) journal.Log {
+		c := journaltest.NewCluster(journaltest.ClusterConfig{Seed: 1, Nodes: 3})
+		t.Cleanup(func() {
+			if err := c.Err(); err != nil {
+				t.Error(err)
+			}
+		})
+		t.Cleanup(c.Close)
+		g := c.NewGroup("shard_0")
+		l := leaderLog(t, g)
+		groups.Store(l, g)
+		return l
+	},
+	restart: func(t *testing.T, l journal.Log) journal.Log {
+		v, ok := groups.Load(l)
+		if !ok {
+			t.Fatalf("restart of a log layer that the cluster did not open")
+		}
+		g := v.(*journaltest.Group)
+		g.Cluster().RestartAll()
+		l = leaderLog(t, g)
+		groups.Store(l, g)
+		return l
+	},
 }}
+
+// groups holds the group of each Journal of sim-multinode.
+var groups sync.Map
+
+// leaderLog waits until a replica of g leads and is ready, and returns its
+// Journal.
+func leaderLog(t *testing.T, g *journaltest.Group) journal.Log {
+	t.Helper()
+	id, err := g.WaitLeader(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g.Log(id)
+}
 
 // walSegmentSize is the segment size of the CommitLog in the boundary tests.
 // It is small, so that the tests cross segments, and Checkpointed removes some.
@@ -112,7 +163,13 @@ func openCommitLog(t *testing.T, dir string) journal.Log {
 func forEachLogLayer(t *testing.T, f func(t *testing.T, ll logLayer)) {
 	t.Helper()
 	for _, ll := range logLayers {
-		t.Run(ll.name, func(t *testing.T) { f(t, ll) })
+		t.Run(ll.name, func(t *testing.T) {
+			if ll.bubble {
+				synctest.Test(t, func(t *testing.T) { f(t, ll) })
+				return
+			}
+			f(t, ll)
+		})
 	}
 }
 

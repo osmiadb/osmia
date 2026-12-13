@@ -848,7 +848,7 @@ func entryRowViolations(lsn logentry.LSN, ch *entryChanges) []Violation {
 func isLiveStreamEvent(m Model, sid logentry.StreamID, ev logentry.StreamEvent) bool {
 	kt := keyspace.NoTenant()
 	if ev.HasTenant {
-		kt = keyspace.ForTenant(tenantType, ev.Tenant)
+		kt = keyspace.ForTenant(ev.TenantTypeID, ev.Tenant)
 	}
 	if k, err := keyspace.StreamBySeqKey(uint64(sid), kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {

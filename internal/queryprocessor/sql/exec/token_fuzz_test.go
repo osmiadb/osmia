@@ -496,3 +496,27 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 		}
 	})
 }
+
+// A page token of a tenant does not serve the tenant of the same ID in
+// another tenant type: the fingerprint holds the tenant type ID.
+func TestQueryFingerprintSeparatesTheTenantTypes(t *testing.T) {
+	const sql = "SELECT 1 AS v"
+	parsed, err := syntax.Parse(sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := func(typeID uint64) tenant.Key {
+		k, err := tenant.Parse(typeID, "t", "acme", "the tenant ID")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	one, two := QueryFingerprint(sql, parsed, nil, key(1)), QueryFingerprint(sql, parsed, nil, key(2))
+	if one == two {
+		t.Fatal("the tenant acme of the tenant types 1 and 2 give one fingerprint")
+	}
+	if again := QueryFingerprint(sql, parsed, nil, key(1)); again != one {
+		t.Fatal("the tenant acme of the tenant type 1 gives two fingerprints")
+	}
+}

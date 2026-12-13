@@ -69,7 +69,7 @@ func TestMetadata(t *testing.T) {
 	if got := LeaderUnavailable.Metadata(); got != nil {
 		t.Errorf("LeaderUnavailable.Metadata() = %v, want nil", got)
 	}
-	if got := MetadataLimit.Values(); !slices.Equal(got, []string{"row", "request", "response", "event", "statement_memory", "computed_value", "definition", "catalog", "writes", "read_record", "transactions_in_progress"}) {
+	if got := MetadataLimit.Values(); !slices.Equal(got, []string{"row", "request", "response", "event", "statement_memory", "computed_value", "definition", "catalog", "shared_data_size", "writes", "read_record", "transactions_in_progress"}) {
 		t.Errorf("MetadataLimit.Values() = %q", got)
 	}
 	values := MetadataLimit.Values()

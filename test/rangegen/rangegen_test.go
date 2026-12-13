@@ -960,3 +960,20 @@ func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.Key, 
 	}
 	return l.ExecuteTx(ctx, tn, steps, fit, key)
 }
+
+// TenantBucket gives the bucket of keyspace.BucketOf on both sides of the
+// length that its stack buffer holds, and allocates nothing up to that length.
+func TestTenantBucketAgreesWithTheKeyspaceAndDoesNotAllocate(t *testing.T) {
+	for _, n := range []int{1, 64, 1015, 1016, 1017, 4096} {
+		id := strings.Repeat("a", n)
+		for _, typeID := range []uint64{1, 2, keyspace.MaxTenantTypeID - 1} {
+			if got, want := rangegen.TenantBucket(typeID, id), keyspace.BucketOf(typeID, id); got != want {
+				t.Errorf("TenantBucket(%d, %d bytes) = %d, want %d", typeID, n, got, want)
+			}
+		}
+	}
+	id := strings.Repeat("a", 1016)
+	if allocs := testing.AllocsPerRun(100, func() { rangegen.TenantBucket(1, id) }); allocs != 0 {
+		t.Errorf("TenantBucket of a 1016-byte tenant ID allocates %v times, want 0", allocs)
+	}
+}

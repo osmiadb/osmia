@@ -169,7 +169,7 @@ func (k *keyList) kindCodec(b *bytes.Buffer, kk keyKind) {
 		for _, p := range before {
 			appendPart(b, kk.name, p, "Span{}")
 		}
-		bucket := "bucketSpan(key, scope.start, scope.end)"
+		bucket := "bucketSpan(key, scope.typeID, scope.start, scope.end)"
 		if typed[tenant].encoding == encTenant {
 			bucket = "typeBucketSpan(key, scope.typeID, scope.start, scope.end)"
 		}

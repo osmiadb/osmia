@@ -302,7 +302,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			want := sm.ShardForTenant(tenantType, tenantID)
+			want := sm.ShardForTenant(tn.TypeID(), tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "idempotency key for tenant %q placed on shard %q (%s), want %q", tenantID, shardID, where, want))
 			}
@@ -402,7 +402,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			want := shardmap.GlobalID
 			tenantID, hasTenant := tn.ID()
 			if hasTenant {
-				want = sm.ShardForTenant(tenantType, tenantID)
+				want = sm.ShardForTenant(tn.TypeID(), tenantID)
 			}
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "the stream_event key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
@@ -516,7 +516,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				want := shardmap.GlobalID
 				tenantID, hasTenant := tn.ID()
 				if hasTenant {
-					want = sm.ShardForTenant(tenantType, tenantID)
+					want = sm.ShardForTenant(tn.TypeID(), tenantID)
 				}
 				if shardID != want {
 					vs = append(vs, shardViolation("SH-1", "consumer_state %s key %x %s is on shard %q (%s), want %q", what, key, describeTenant(hasTenant, tenantID), shardID, where, want))
@@ -531,7 +531,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			want := shardmap.GlobalID
 			tenantID, hasTenant := tn.ID()
 			if hasTenant {
-				want = sm.ShardForTenant(tenantType, tenantID)
+				want = sm.ShardForTenant(tn.TypeID(), tenantID)
 			}
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "consumer_state key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
@@ -555,7 +555,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 		}
 		want := shardmap.GlobalID
 		if ev.HasTenant {
-			want = sm.ShardForTenant(tenantType, ev.Tenant)
+			want = sm.ShardForTenant(ev.TenantTypeID, ev.Tenant)
 		}
 		if shardID != want {
 			vs = append(vs, shardViolation("SH-1", "stream %d event %s placed on shard %q (%s), want %q", streamID, describeTenant(ev.HasTenant, ev.Tenant), shardID, where, want))

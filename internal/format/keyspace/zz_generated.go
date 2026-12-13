@@ -61,7 +61,7 @@ func TableRowSpan(tableID uint64, scope Scope) (Span, error) {
 	case scopeAll:
 		return prefixSpan(key), nil
 	case scopeBuckets:
-		span, err := bucketSpan(key, scope.start, scope.end)
+		span, err := bucketSpan(key, scope.typeID, scope.start, scope.end)
 		if err != nil {
 			return Span{}, fmt.Errorf("encode a key of the kind table_row: %w", err)
 		}
@@ -138,7 +138,7 @@ func IndexEntrySpan(tableID uint64, indexID uint64, scope Scope) (Span, error) {
 	case scopeAll:
 		return prefixSpan(key), nil
 	case scopeBuckets:
-		span, err := bucketSpan(key, scope.start, scope.end)
+		span, err := bucketSpan(key, scope.typeID, scope.start, scope.end)
 		if err != nil {
 			return Span{}, fmt.Errorf("encode a key of the kind index_entry: %w", err)
 		}
@@ -215,7 +215,7 @@ func UniqueEntrySpan(tableID uint64, constraintID uint64, scope Scope) (Span, er
 	case scopeAll:
 		return prefixSpan(key), nil
 	case scopeBuckets:
-		span, err := bucketSpan(key, scope.start, scope.end)
+		span, err := bucketSpan(key, scope.typeID, scope.start, scope.end)
 		if err != nil {
 			return Span{}, fmt.Errorf("encode a key of the kind unique_entry: %w", err)
 		}
@@ -296,7 +296,7 @@ func AutoIncrementSpan(tableID uint64, columnID uint64, scope Scope) (Span, erro
 	case scopeAll:
 		return prefixSpan(key), nil
 	case scopeBuckets:
-		span, err := bucketSpan(key, scope.start, scope.end)
+		span, err := bucketSpan(key, scope.typeID, scope.start, scope.end)
 		if err != nil {
 			return Span{}, fmt.Errorf("encode a key of the kind auto_increment: %w", err)
 		}
@@ -714,7 +714,7 @@ func RowIdCounterSpan(tableID uint64, scope Scope) (Span, error) {
 	case scopeAll:
 		return prefixSpan(key), nil
 	case scopeBuckets:
-		span, err := bucketSpan(key, scope.start, scope.end)
+		span, err := bucketSpan(key, scope.typeID, scope.start, scope.end)
 		if err != nil {
 			return Span{}, fmt.Errorf("encode a key of the kind row_id_counter: %w", err)
 		}
@@ -794,7 +794,7 @@ func RowIdMapSpan(tableID uint64, scope Scope) (Span, error) {
 	case scopeAll:
 		return prefixSpan(key), nil
 	case scopeBuckets:
-		span, err := bucketSpan(key, scope.start, scope.end)
+		span, err := bucketSpan(key, scope.typeID, scope.start, scope.end)
 		if err != nil {
 			return Span{}, fmt.Errorf("encode a key of the kind row_id_map: %w", err)
 		}

@@ -449,20 +449,29 @@ func TestUnmarshalRejectsInvalidWireData(t *testing.T) {
 // type is another tenant, which routes by its own bucket, and the pins of
 // both survive a round trip in the order of their types.
 func TestPinsTellTheTenantTypesApart(t *testing.T) {
-	const other = testTenantType + 1
+	const other, third = testTenantType + 1, testTenantType + 2
 	m := shardmap.Map{
 		Epoch:  1,
 		Ranges: shardmap.Default().Ranges,
 		Pins: map[shardmap.Tenant]string{
 			{TypeID: other, ID: "acme"}:          "shard_9",
-			{TypeID: testTenantType, ID: "zeta"}: "shard_10",
+			{TypeID: testTenantType, ID: "acme"}: "shard_10",
+			{TypeID: testTenantType, ID: "zeta"}: "shard_11",
 		},
 	}
-	if got := m.ShardForTenant(other, "acme"); got != "shard_9" {
-		t.Errorf("ShardForTenant(other, acme) = %q, want the pinned shard_9", got)
+	for _, tc := range []struct {
+		typeID uint64
+		want   string
+	}{{testTenantType, "shard_10"}, {other, "shard_9"}} {
+		if bucket := m.ShardForBucket(keyspace.BucketOf(tc.typeID, "acme")); bucket == tc.want {
+			t.Fatalf("the bucket of acme of the type %d is on the pinned %s, so the pin is not seen", tc.typeID, bucket)
+		}
+		if got := m.ShardForTenant(tc.typeID, "acme"); got != tc.want {
+			t.Errorf("ShardForTenant(%d, acme) = %q, want the pinned %s", tc.typeID, got, tc.want)
+		}
 	}
-	if got, want := m.ShardForTenant(testTenantType, "acme"), m.ShardForBucket(keyspace.BucketOf(testTenantType, "acme")); got != want {
-		t.Errorf("ShardForTenant(testTenantType, acme) = %q, want the shard of its bucket %q", got, want)
+	if got, want := m.ShardForTenant(third, "acme"), m.ShardForBucket(keyspace.BucketOf(third, "acme")); got != want {
+		t.Errorf("ShardForTenant(third, acme) = %q, want the shard of its bucket %q", got, want)
 	}
 	data, err := shardmap.Marshal(m)
 	if err != nil {
@@ -472,8 +481,15 @@ func TestPinsTellTheTenantTypesApart(t *testing.T) {
 	if err := proto.Unmarshal(data, &msg); err != nil {
 		t.Fatalf("decode the bytes of Marshal: %v", err)
 	}
-	if pins := msg.GetPins(); len(pins) != 2 || pins[0].GetTenantTypeId() != testTenantType || pins[0].GetTenantId() != "zeta" || pins[1].GetTenantTypeId() != other {
-		t.Fatalf("pins = %v, want zeta of the first type, then acme of the other type", pins)
+	want := []shardmap.Tenant{{TypeID: testTenantType, ID: "acme"}, {TypeID: testTenantType, ID: "zeta"}, {TypeID: other, ID: "acme"}}
+	pins := msg.GetPins()
+	if len(pins) != len(want) {
+		t.Fatalf("pins = %v, want %v", pins, want)
+	}
+	for i, p := range pins {
+		if p.GetTenantTypeId() != want[i].TypeID || p.GetTenantId() != want[i].ID {
+			t.Fatalf("pins = %v, want %v in this order", pins, want)
+		}
 	}
 	back, err := shardmap.Unmarshal(data)
 	if err != nil || !maps.Equal(back.Pins, m.Pins) {

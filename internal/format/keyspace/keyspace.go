@@ -278,14 +278,14 @@ func decodeTableTenant(src []byte, typeID uint64) (tenant Tenant, rest []byte, e
 }
 
 // bucketSpan returns the span of keys that begin with prefix followed by a
-// 2-byte big-endian bucket ID in the half-open range [start, end).
-func bucketSpan(prefix []byte, start, end uint16) (Span, error) {
-	if start >= end || end > BucketCount {
-		return Span{}, fmt.Errorf("encode a bucket span [%d, %d): must satisfy 0 <= start < end <= %d", start, end, BucketCount)
+// 2-byte big-endian bucket ID in the half-open range [start, end). typeID is
+// the tenant type of the keys, which the keys do not hold; it must be a tenant
+// type ID.
+func bucketSpan(prefix []byte, typeID uint64, start, end uint16) (Span, error) {
+	if err := checkTypeID(typeID); err != nil {
+		return Span{}, fmt.Errorf("encode a bucket span: %w", err)
 	}
-	lo := binary.BigEndian.AppendUint16(prefix[:len(prefix):len(prefix)], start)
-	hi := binary.BigEndian.AppendUint16(prefix[:len(prefix):len(prefix)], end)
-	return Span{Start: lo, End: hi}, nil
+	return rangeSpan(prefix, start, end)
 }
 
 // typeBucketSpan returns the span of keys that begin with prefix, the
@@ -295,7 +295,18 @@ func typeBucketSpan(prefix []byte, typeID uint64, start, end uint16) (Span, erro
 	if err := checkTypeID(typeID); err != nil {
 		return Span{}, fmt.Errorf("encode a bucket span: %w", err)
 	}
-	return bucketSpan(binary.BigEndian.AppendUint64(prefix[:len(prefix):len(prefix)], typeID), start, end)
+	return rangeSpan(binary.BigEndian.AppendUint64(prefix[:len(prefix):len(prefix)], typeID), start, end)
+}
+
+// rangeSpan returns the span of keys that begin with prefix followed by a
+// 2-byte big-endian bucket ID in the half-open range [start, end).
+func rangeSpan(prefix []byte, start, end uint16) (Span, error) {
+	if start >= end || end > BucketCount {
+		return Span{}, fmt.Errorf("encode a bucket span [%d, %d): must satisfy 0 <= start < end <= %d", start, end, BucketCount)
+	}
+	lo := binary.BigEndian.AppendUint16(prefix[:len(prefix):len(prefix)], start)
+	hi := binary.BigEndian.AppendUint16(prefix[:len(prefix):len(prefix)], end)
+	return Span{Start: lo, End: hi}, nil
 }
 
 // cutTag returns key without the tag of the kind k. It fails when key does

@@ -118,6 +118,7 @@ func fingerprint(sql string, parsed *syntax.Parsed, params []byte, tn tenant.Key
 	buf := params
 	if id, ok := tn.Get(); ok {
 		buf = append(buf, 1)
+		buf = binary.BigEndian.AppendUint64(buf, tn.TypeID())
 		buf = binary.AppendUvarint(buf, uint64(len(id)))
 		buf = append(buf, id...)
 	} else {

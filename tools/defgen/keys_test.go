@@ -201,7 +201,7 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 		// tenant type, and one of a kind of a table is in the type of the
 		// table, which the key does not hold.
 		"\t\tspan, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind idempotency_key: %w\", err)",
-		"\t\tspan, err := bucketSpan(key, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind table_row: %w\", err)",
+		"\t\tspan, err := bucketSpan(key, scope.typeID, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind table_row: %w\", err)",
 		"\ttenant, rest, err = decodeTableTenant(rest, tenantTypeID)\n",
 	} {
 		if !strings.Contains(src, line) {

@@ -407,9 +407,17 @@ const TenantBucketCount = 1024
 // TenantBucket computes the deterministic 10-bit virtual bucket of the
 // tenant ID tenantID of the tenant type typeID: the low 10 bits of the first
 // two big-endian bytes of SHA-256 of the 8-byte big-endian typeID followed by
-// tenantID.
+// tenantID. It allocates nothing for a tenant ID of up to 1016 bytes.
 func TenantBucket(typeID uint64, tenantID string) uint16 {
-	sum := sha256.Sum256(append(binary.BigEndian.AppendUint64(nil, typeID), tenantID...))
+	var sum [sha256.Size]byte
+	if 8+len(tenantID) <= 1024 {
+		var buf [1024]byte
+		binary.BigEndian.PutUint64(buf[:8], typeID)
+		n := copy(buf[8:], tenantID)
+		sum = sha256.Sum256(buf[:8+n])
+	} else {
+		sum = sha256.Sum256(append(binary.BigEndian.AppendUint64(nil, typeID), tenantID...))
+	}
 	return binary.BigEndian.Uint16(sum[:2]) & (TenantBucketCount - 1)
 }
 

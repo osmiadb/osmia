@@ -378,6 +378,8 @@ func TestBucketSpansCoverHalfOpenBucketRanges(t *testing.T) {
 		{"auto_increment", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.AutoIncrementKey(7, 2, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.AutoIncrementSpan(7, 2, s) }},
 		{"idempotency_key", true, keyspace.IdempotencyKeyPrefix, keyspace.IdempotencyKeySpan},
 		{"consumer_state", true, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.ConsumerStatePrefix(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.ConsumerStateSpan(7, s) }},
+		{"row_id_counter", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.RowIdCounterKey(7, tn) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.RowIdCounterSpan(7, s) }},
+		{"row_id_map", false, func(tn keyspace.Tenant) ([]byte, error) { return keyspace.RowIdMapKey(7, tn, 1) }, func(s keyspace.Scope) (keyspace.Span, error) { return keyspace.RowIdMapSpan(7, s) }},
 	}
 
 	windows := [][2]uint16{{0, 1}, {0, 128}, {128, 256}, {511, 513}, {1023, 1024}, {0, 1024}}
@@ -422,6 +424,11 @@ func TestBucketSpansCoverHalfOpenBucketRanges(t *testing.T) {
 		for _, bad := range [][2]uint16{{0, 0}, {128, 128}, {200, 100}, {0, 1025}, {1024, 1025}} {
 			if _, err := k.span(keyspace.BucketsForType(testTenantType, bad[0], bad[1])); err == nil {
 				t.Errorf("%s Buckets(%d, %d) succeeded, want error", k.name, bad[0], bad[1])
+			}
+		}
+		for _, bad := range []uint64{0, keyspace.MaxTenantTypeID, math.MaxUint64} {
+			if _, err := k.span(keyspace.BucketsForType(bad, 0, keyspace.BucketCount)); err == nil {
+				t.Errorf("%s BucketsForType(%d, ...) succeeded, want an error", k.name, bad)
 			}
 		}
 	}

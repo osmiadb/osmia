@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/testkit/sim"
@@ -173,6 +174,158 @@ func TestAddMemberRefusesWithoutAReadyLeader(t *testing.T) {
 		}
 		if err := c.WaitUntil(t.Context(), func() bool { return len(g.Info(4).Members) == 4 }); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+// readResult is the result of a ReadLSN.
+type readResult struct {
+	lsn logentry.LSN
+	err error
+}
+
+// TestCampaignOfALeaderEndsItsLeadership checks that a leader that starts
+// an election ends the reads that wait, and its transfer.
+func TestCampaignOfALeaderEndsItsLeadership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := journaltest.NewCluster(journaltest.ClusterConfig{Seed: 4, Nodes: 3})
+		defer c.Close()
+		g := c.NewGroup("shard_0")
+		lead, err := g.WaitLeader(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Isolate(lead)
+		// The read waits for its round of heartbeats, which the isolated
+		// leader never gets.
+		read := make(chan readResult, 1)
+		go func() {
+			lsn, err := g.Log(lead).ReadLSN(t.Context())
+			read <- readResult{lsn, err}
+		}()
+		c.Advance(time.Millisecond)
+		if err := g.Transfer(lead%3 + 1); err != nil {
+			t.Fatal(err)
+		}
+		g.Campaign(lead)
+		if r := <-read; !errors.Is(r.err, journal.ErrNotLeader) {
+			t.Fatalf("ReadLSN when the leader started an election = %d, %v, want ErrNotLeader", r.lsn, r.err)
+		}
+		c.Heal(lead)
+		g.Campaign(lead)
+		if err := c.WaitUntil(t.Context(), func() bool { st, _ := g.Log(lead).LeaderState(); return st.Ready }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Log(lead).Append(t.Context(), []byte("after")); err != nil {
+			t.Errorf("Append on the leader of a new term = %v, want the transfer of the old term to have ended", err)
+		}
+		if err := c.Err(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestWaitAfterTheLeadershipEnded checks that a wait that starts after its
+// leader lost the leadership reports an unknown fate at once.
+func TestWaitAfterTheLeadershipEnded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := journaltest.NewCluster(journaltest.ClusterConfig{Seed: 6, Nodes: 3})
+		defer c.Close()
+		g := c.NewGroup("shard_0")
+		lead, err := g.WaitLeader(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := g.Log(lead)
+		c.Isolate(lead)
+		ticket, err := l.Append(t.Context(), []byte("open"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WaitUntil(t.Context(), func() bool { st, _ := l.LeaderState(); return !st.Leading }); err != nil {
+			t.Fatal(err)
+		}
+		start := c.Now()
+		ctx, cancel := c.Within(t.Context(), time.Second)
+		defer cancel()
+		if err := l.WaitCommitted(ctx, ticket); !errors.Is(err, journal.ErrCommitUnknown) {
+			t.Errorf("WaitCommitted after the leader stepped down = %v, want ErrCommitUnknown", err)
+		}
+		if c.Now() != start {
+			t.Errorf("WaitCommitted waited %s, want no wait", c.Now()-start)
+		}
+	})
+}
+
+// TestTheLeaderOfTheHighestTermActs checks that Transfer and AddMember act
+// on the leader of the highest term, and not on an old leader that a
+// partition cut off.
+func TestTheLeaderOfTheHighestTermActs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := journaltest.NewCluster(journaltest.ClusterConfig{Seed: 8, Nodes: 4})
+		defer c.Close()
+		g := c.NewGroup("shard_0", 1, 2, 3)
+		if _, err := g.WaitLeader(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ready := func(node sim.NodeID) error {
+			return c.WaitUntil(t.Context(), func() bool { st, _ := g.Log(node).LeaderState(); return st.Ready })
+		}
+		g.Campaign(1)
+		if err := ready(1); err != nil {
+			t.Fatal(err)
+		}
+		c.Isolate(1)
+		g.Campaign(2)
+		if err := ready(2); err != nil {
+			t.Fatal(err)
+		}
+		if st, _ := g.Log(1).LeaderState(); !st.Leading {
+			t.Fatalf("node 1 stepped down already: %+v; the test needs an old leader", st)
+		}
+		if err := g.AddMember(4); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WaitUntil(t.Context(), func() bool { return len(g.Info(2).Members) == 4 }); err != nil {
+			t.Fatal(err)
+		}
+		if m := g.Info(1).Members; len(m) != 3 {
+			t.Errorf("the old leader appended the membership %v", m)
+		}
+		if err := g.Transfer(3); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Log(2).Append(t.Context(), []byte("refused")); !errors.Is(err, journal.ErrNotLeader) {
+			t.Errorf("Append on the leader of the highest term during the transfer = %v, want ErrNotLeader", err)
+		}
+	})
+}
+
+// TestCloseEndsAWaitingRead checks that Close ends a read that waits for
+// its round of heartbeats with ErrClosed.
+func TestCloseEndsAWaitingRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := journaltest.NewCluster(journaltest.ClusterConfig{Seed: 9, Nodes: 3})
+		defer c.Close()
+		g := c.NewGroup("shard_0")
+		lead, err := g.WaitLeader(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Isolate(lead)
+		// The read waits for its round of heartbeats, which the isolated
+		// leader never gets.
+		read := make(chan readResult, 1)
+		go func() {
+			lsn, err := g.Log(lead).ReadLSN(t.Context())
+			read <- readResult{lsn, err}
+		}()
+		c.Advance(time.Millisecond)
+		if err := g.Log(lead).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if r := <-read; !errors.Is(r.err, journal.ErrClosed) {
+			t.Errorf("ReadLSN at Close = %d, %v, want ErrClosed", r.lsn, r.err)
 		}
 	})
 }

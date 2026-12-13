@@ -152,6 +152,25 @@ func (sc *scene) waitFate(node sim.NodeID, ticket logentry.Ticket) error {
 	return sc.log(node).WaitCommitted(ctx, ticket)
 }
 
+// learnsLost waits until WaitCommitted of ticket on node reports the entry
+// lost. A node that does not lead the term of ticket reports at once what it
+// knows, so the wait asks again after each step, until the node learns the
+// commit that replaced the entry.
+func (sc *scene) learnsLost(node sim.NodeID, ticket logentry.Ticket) error {
+	var last error
+	err := sc.until(fmt.Sprintf("node %d knows that the entry at LSN %d of term %d is lost", node, ticket.LSN(), ticket.Term()), func() bool {
+		last = sc.log(node).WaitCommitted(sc.ctx, ticket)
+		return !errors.Is(last, journal.ErrCommitUnknown)
+	})
+	if err != nil {
+		return err
+	}
+	if !errors.Is(last, journal.ErrEntryLost) {
+		return fmt.Errorf("WaitCommitted on node %d of the entry at LSN %d of term %d that a later term replaced = %s, want ErrEntryLost", node, ticket.LSN(), ticket.Term(), show(last))
+	}
+	return nil
+}
+
 // leading waits until node leads, and returns its first state as a leader:
 // the state after the step that made it the leader.
 func (sc *scene) leading(node sim.NodeID) (journal.LeaderState, error) {
@@ -326,8 +345,8 @@ func oneLSNForTwoEntries(sc *scene) error {
 		return fmt.Errorf("WaitCommitted of the proposal of an isolated leader = %s, want ErrCommitUnknown", show(err))
 	}
 	sc.c.Heal(node)
-	if err := sc.waitFate(node, lost); !errors.Is(err, journal.ErrEntryLost) {
-		return fmt.Errorf("WaitCommitted of the dropped proposal after the heal = %s, want ErrEntryLost", show(err))
+	if err := sc.learnsLost(node, lost); err != nil {
+		return err
 	}
 	sc.c.Isolate(a)
 	sc.g.Campaign(node)
@@ -345,8 +364,8 @@ func oneLSNForTwoEntries(sc *scene) error {
 		return err
 	}
 	for _, id := range []sim.NodeID{node, b} {
-		if err := sc.waitFate(id, lost); !errors.Is(err, journal.ErrEntryLost) {
-			return fmt.Errorf("WaitCommitted on node %d of the lost entry at LSN %d of term %d, after the entry of term %d committed there = %s, want ErrEntryLost", id, lost.LSN(), lost.Term(), second.Term(), show(err))
+		if err := sc.learnsLost(id, lost); err != nil {
+			return err
 		}
 	}
 	sc.c.Heal(a)

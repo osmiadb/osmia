@@ -384,6 +384,9 @@ func (r *replica) campaign() {
 	if !r.isMember(r.id) {
 		return
 	}
+	if r.role == leader {
+		r.stepDown(fmt.Errorf("confirm the leadership of %s for a read: it started an election: %w", nodeName(r.id), journal.ErrNotLeader))
+	}
 	r.d.term++
 	r.d.vote = r.id
 	r.role, r.leader = candidate, 0
@@ -407,15 +410,21 @@ func (r *replica) becomeFollower(term logentry.Term, lead sim.NodeID) {
 	}
 	r.role, r.leader = follower, lead
 	if wasLeader {
-		r.progress, r.ready, r.transferTo, r.snapWanted = nil, false, 0, false
-		for _, rq := range r.reads {
-			rq.err = fmt.Errorf("confirm the leadership of %s for a read: it lost the leadership: %w", nodeName(r.id), journal.ErrNotLeader)
-			close(rq.done)
-		}
-		r.reads = nil
+		r.stepDown(fmt.Errorf("confirm the leadership of %s for a read: it lost the leadership: %w", nodeName(r.id), journal.ErrNotLeader))
 	}
 	r.resetDeadline()
 	r.update()
+}
+
+// stepDown drops the state of a leader, and ends each read that waits with
+// err.
+func (r *replica) stepDown(err error) {
+	r.progress, r.ready, r.transferTo, r.snapWanted = nil, false, 0, false
+	for _, rq := range r.reads {
+		rq.err = err
+		close(rq.done)
+	}
+	r.reads = nil
 }
 
 func (r *replica) becomeLeader() {
@@ -827,14 +836,10 @@ func (r *replica) handleAppendResp(from sim.NodeID, m message) {
 // closeLocked closes the replica.
 func (r *replica) closeLocked() {
 	if r.role == leader {
-		r.becomeFollower(r.d.term, 0)
+		r.stepDown(journal.ErrClosed)
 	}
+	r.role, r.leader = follower, 0
 	r.closed = true
-	for _, rq := range r.reads {
-		rq.err = journal.ErrClosed
-		close(rq.done)
-	}
-	r.reads = nil
 	r.update()
 }
 
@@ -894,14 +899,11 @@ func (r *replica) Append(ctx context.Context, data []byte) (logentry.Ticket, err
 }
 
 // WaitCommitted waits until the replica knows the fate of the entry of
-// ticket.
+// ticket. Only the leader of the term of ticket waits: another replica that
+// does not know the fate returns ErrCommitUnknown at once.
 func (r *replica) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
 	r.c.mu.Lock()
 	defer r.c.mu.Unlock()
-	var term logentry.Term
-	if r.role == leader {
-		term = r.d.term
-	}
 	for {
 		if r.closed {
 			return journal.ErrClosed
@@ -915,8 +917,8 @@ func (r *replica) WaitCommitted(ctx context.Context, ticket logentry.Ticket) err
 			return fmt.Errorf("wait for the commit of the entry at LSN %d of term %d on %s: no entry has this ticket, and the last entry has LSN %d in term %d", ticket.LSN(), ticket.Term(), nodeName(r.id), r.d.lastLSN(), r.d.term)
 		case fateOpen:
 		}
-		if term != 0 && (r.role != leader || r.d.term != term) {
-			return fmt.Errorf("wait for the commit of the entry at LSN %d of term %d on %s: it lost the leadership of term %d: %w", ticket.LSN(), ticket.Term(), nodeName(r.id), term, journal.ErrCommitUnknown)
+		if r.role != leader || r.d.term != ticket.Term() {
+			return fmt.Errorf("wait for the commit of the entry at LSN %d of term %d on %s: it does not lead term %d: %w", ticket.LSN(), ticket.Term(), nodeName(r.id), ticket.Term(), journal.ErrCommitUnknown)
 		}
 		if err := r.waitLocked(ctx); err != nil {
 			return fmt.Errorf("wait for the commit of the entry at LSN %d of term %d: %w", ticket.LSN(), ticket.Term(), err)
@@ -1133,6 +1135,7 @@ func (r *replica) takeSnapshot(sm journal.StateMachine) error {
 	if err != nil {
 		return fmt.Errorf("take a snapshot of the state machine to send: %w", err)
 	}
+	lsn := snap.LSN()
 	files, err := ReadSnapshot(snap)
 	if cerr := snap.Close(); err == nil {
 		err = cerr
@@ -1140,7 +1143,6 @@ func (r *replica) takeSnapshot(sm journal.StateMachine) error {
 	if err != nil {
 		return fmt.Errorf("take a snapshot of the state machine to send: %w", err)
 	}
-	lsn := snap.LSN()
 	r.c.mu.Lock()
 	defer r.c.mu.Unlock()
 	if r.closed || lsn < r.d.snapLSN || lsn > r.d.lsnAt(r.commit) {

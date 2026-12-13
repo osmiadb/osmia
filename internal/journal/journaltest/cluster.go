@@ -484,17 +484,11 @@ func (g *Group) Replicas() []sim.NodeID {
 func (g *Group) ReadyLeader() (sim.NodeID, bool) {
 	g.c.mu.Lock()
 	defer g.c.mu.Unlock()
-	var best *replica
-	for _, id := range g.memberIDs() {
-		r := g.replicas[id]
-		if !r.closed && r.role == leader && r.ready && (best == nil || r.d.term > best.d.term) {
-			best = r
-		}
-	}
-	if best == nil {
+	r := g.leaderLocked(true)
+	if r == nil {
 		return 0, false
 	}
-	return best.id, true
+	return r.id, true
 }
 
 // WaitLeader waits until a replica leads the group and is ready, and
@@ -522,23 +516,36 @@ func (g *Group) Campaign(node sim.NodeID) {
 	}
 }
 
-// Transfer makes the leader of the group hand the leadership to the replica
+// Transfer makes the leader of the group in the highest term hand the leadership to the replica
 // on node. The leader refuses entries from the call until it steps down, or
 // until an election timeout passed. It fails when no replica leads.
 func (g *Group) Transfer(node sim.NodeID) error {
 	g.c.mu.Lock()
 	defer g.c.mu.Unlock()
+	r := g.leaderLocked(false)
+	if r == nil {
+		return fmt.Errorf("transfer the leadership of the group %q to node %d: no replica leads the group", g.name, node)
+	}
+	g.c.tracef("%s transfer %d->%d", g.name, r.id, node)
+	return r.transfer(node)
+}
+
+// leaderLocked returns the replica that leads the group in the highest
+// term, and is ready when ready is set, or nil. A replica that a partition
+// cut off can still lead an older term. mu must be held.
+func (g *Group) leaderLocked(ready bool) *replica {
+	var best *replica
 	for _, id := range g.memberIDs() {
-		if r := g.replicas[id]; !r.closed && r.role == leader {
-			g.c.tracef("%s transfer %d->%d", g.name, id, node)
-			return r.transfer(node)
+		r := g.replicas[id]
+		if !r.closed && r.role == leader && (r.ready || !ready) && (best == nil || r.d.term > best.d.term) {
+			best = r
 		}
 	}
-	return fmt.Errorf("transfer the leadership of the group %q to node %d: no replica leads the group", g.name, node)
+	return best
 }
 
 // AddMember adds a replica of the group on node, with no state. The leader
-// of the group appends the new membership, and sends the new replica a
+// of the group in the highest term appends the new membership, and sends the new replica a
 // snapshot when it dropped the entries that the replica needs. It fails
 // when no replica leads and is ready, when the leader has a change of the
 // membership that is not committed, or when node has a replica already.
@@ -551,17 +558,16 @@ func (g *Group) AddMember(node sim.NodeID) error {
 	if g.replicas[node] != nil {
 		return fmt.Errorf("add node %d to the group %q: the node has a replica already", node, g.name)
 	}
-	for _, id := range g.memberIDs() {
-		if r := g.replicas[id]; !r.closed && r.role == leader && r.ready {
-			if err := r.addMember(node); err != nil {
-				return err
-			}
-			g.replicas[node] = newReplica(g, node, &disk{}, 0)
-			g.c.tracef("%s add %d", g.name, node)
-			return nil
-		}
+	r := g.leaderLocked(true)
+	if r == nil {
+		return fmt.Errorf("add node %d to the group %q: no replica leads the group and is ready", node, g.name)
 	}
-	return fmt.Errorf("add node %d to the group %q: no replica leads the group and is ready", node, g.name)
+	if err := r.addMember(node); err != nil {
+		return err
+	}
+	g.replicas[node] = newReplica(g, node, &disk{}, 0)
+	g.c.tracef("%s add %d", g.name, node)
+	return nil
 }
 
 // Info is the state of a replica, for the checks of a test.

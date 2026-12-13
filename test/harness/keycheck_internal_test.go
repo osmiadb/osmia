@@ -552,6 +552,32 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			t.Fatalf("sends(2) = %v, want [1 2]", got)
 		}
 
+		// A Transaction probe with another idempotency_fingerprint whose base
+		// failed: its first send commits its marker, and its client cuts
+		// after CommitTx. The resend gets the first response of the probe
+		// replayed at BeginTx, and sends no marker. It takes the marker of
+		// the first send, so the commit is its own, and no violation.
+		fp0, fp1 := fingerprintFor("krfp", 0), fingerprintFor("krfp", 1)
+		opsFp := []Op{
+			{Worker: 0, Invoked: 0, Ended: 1, Outcome: Fail, Reason: reasons.TxConflict.Reason(), Request: &Request{Method: MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: longTTLSeconds, Fingerprint: fp0, Steps: []Step{markerStepIn("t1", 1)}}},
+			{Worker: 0, Invoked: 2, Ended: 3, Outcome: Unknown, Cut: true, Request: &Request{Method: MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: longTTLSeconds, Fingerprint: fp1, FailsWith: reasons.IdempotencyKeyReused.Reason(), Steps: []Step{markerStepIn("t1", 2)}}},
+			{Worker: 0, Invoked: 4, Ended: 5, Outcome: OK, Request: &Request{Method: MethodTransaction, Tenant: "t1", Key: "krfp", TTLSeconds: longTTLSeconds, Fingerprint: fp1, FailsWith: reasons.IdempotencyKeyReused.Reason()}, Response: &Response{Replayed: true}},
+		}
+		cFp := makeSyntheticChecker(opsFp, map[int][]logentry.LSN{1: {10}}, map[logentry.LSN]int{10: 1}, []logentry.LSN{10}, map[logentry.LSN]time.Time{10: base}, nil)
+		if err := cFp.readRequests(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cFp.sends(1); !slices.Equal(got, []int{1, 2}) {
+			t.Fatalf("sends(1) = %v, want [1 2]", got)
+		}
+		if got := cFp.byMarker[2]; got != 1 {
+			t.Fatalf("byMarker[2] = %d, want 1, the send that sent the marker", got)
+		}
+		cFp.checkKeys(cFp.done())
+		if len(cFp.violations) > 0 {
+			t.Fatalf("replay of the own commit of a probe reported violations %v, want none", cFp.violations)
+		}
+
 		// Fresh-marker Epoch-2 op arriving before Epoch-1 expires (e.g. backward
 		// clock jump) legitimately receives IDEMPOTENCY_KEY_REUSED with zero violations.
 		opsBack := []Op{

@@ -341,6 +341,11 @@ var fixedSeeds = []Seed{
 	// kept the old name, which the serial run sent and which failed with
 	// OBJECT_NOT_FOUND.
 	5944225260548622135,
+	// The cuts of connections after CommitTx, in the history check of TX-6:
+	// a probe with another idempotency_fingerprint committed after its base
+	// failed, and its resend got its own first response replayed. The resend
+	// sent no marker, so the check did not tie the commit to it.
+	14564343830398365475,
 }
 
 // FixedSeeds returns the fixed seeds, in the order of the list.

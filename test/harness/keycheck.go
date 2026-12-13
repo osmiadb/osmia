@@ -150,14 +150,30 @@ func (c *txChecker) groupKeys() error {
 	}
 	// Register the fresh markers belonging exclusively to KeyReuseProbe
 	// operations so any commit of a reuse probe is attributed to all of its
-	// resends (preferring an OK send as the representative in byMarker).
+	// resends (preferring an OK send that sent the marker as the
+	// representative in byMarker). A send of a probe without a marker, such
+	// as a Transaction that got the first response of its own earlier send
+	// replayed, takes the one marker that the sends of its request sent.
+	probe := func(req *Request) bool { return req.Key != "" && req.isKeyReuseProbe() }
+	probeMarkers := map[keyRequest][]int64{}
 	for i, op := range c.ops {
-		req := op.Request
-		if req.Key == "" || !req.isKeyReuseProbe() {
+		if m := c.marker[i]; m != 0 && probe(op.Request) {
+			if r := requestOf(op.Request); !slices.Contains(probeMarkers[r], m) {
+				probeMarkers[r] = append(probeMarkers[r], m)
+			}
+		}
+	}
+	for i, op := range c.ops {
+		if !probe(op.Request) || c.marker[i] != 0 {
 			continue
 		}
+		if ms := probeMarkers[requestOf(op.Request)]; len(ms) == 1 {
+			c.marker[i] = ms[0]
+		}
+	}
+	for i, op := range c.ops {
 		m := c.marker[i]
-		if m == 0 {
+		if m == 0 || !probe(op.Request) || !c.sentMarker(i) {
 			continue
 		}
 		if prev, ok := c.byMarker[m]; !ok {

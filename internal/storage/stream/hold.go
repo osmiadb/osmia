@@ -1,0 +1,131 @@
+package stream
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"path/filepath"
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+)
+
+// Hold keeps on the disk the segment files that hold the events of a Store
+// that are not deleted at one moment, until Release. A Hold is for a copy of
+// the Store: the files of a Hold, cut to the sizes that it names, make a
+// directory that opens at the roots of that moment.
+//
+// A Hold works as a snapshot of the owner that is open: while it holds, Reclaim
+// does not remove, and does not compact, anything whose LSN is not before
+// the LSN of the Hold. The LSN of a Hold is the LSN that Hold gets, or the
+// LSN from which a segment of the Hold is compactable, when that is lower.
+// So a file of the Hold is not removed: its segment retires, and its stream
+// drops, only at a later LSN, and its segment does not compact.
+type Hold struct {
+	s *Store
+}
+
+// HeldFile is a segment file of a Hold.
+type HeldFile struct {
+	// Path is the path of the file, relative to the directory of the Store,
+	// with slashes.
+	Path string
+	// Size is the size of the file at the moment of the Hold. Appends make
+	// the last segment of a stream longer later, and the bytes after Size
+	// are not part of the Hold.
+	Size int64
+	// file is the file of the segment. A move of the directory of a
+	// dropped stream changes its path.
+	file *segFile
+}
+
+// Hold returns a hold of the files that hold the events of the Store that
+// are not deleted now, and those files, in the order of their paths. lsn is
+// the LSN of the owner now. The caller releases the hold.
+func (s *Store) Hold(lsn logentry.LSN) (*Hold, []HeldFile, error) {
+	// The lock of the reclaims makes the Hold wait for a compaction that
+	// runs, so that a file of the Hold is not one that the compaction
+	// replaces.
+	s.reclaiming.Lock()
+	defer s.reclaiming.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return nil, nil, err
+	}
+	keep := lsn
+	var files []HeldFile
+	for _, id := range slices.Sorted(maps.Keys(s.streams)) {
+		for _, seg := range s.streams[id].segments {
+			if seg.compactable() {
+				keep = min(keep, seg.compactLSN)
+			}
+			if seg.live == 0 {
+				continue
+			}
+			rel, err := filepath.Rel(s.dir, seg.file.path)
+			if err != nil {
+				return nil, nil, fmt.Errorf("hold the files of the stream store in %s: %w", s.dir, err)
+			}
+			files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size, file: seg.file})
+		}
+	}
+	h := &Hold{s: s}
+	if s.holds == nil {
+		s.holds = map[*Hold]logentry.LSN{}
+	}
+	s.holds[h] = keep
+	return h, files, nil
+}
+
+// Release ends the hold. The next Reclaim can then remove and compact what
+// only the hold kept. A second Release, and a Release after Close, does
+// nothing.
+func (h *Hold) Release() {
+	h.s.mu.Lock()
+	defer h.s.mu.Unlock()
+	delete(h.s.holds, h)
+}
+
+// ReadAt reads the bytes of the held file f at off, as io.ReaderAt does. It
+// reads the file where it is now: the directory of a stream that a Delete
+// dropped moves when the owner appends to the ID of the stream again. It
+// fails after Close of the Store.
+func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (int, error) {
+	file, err := h.open(f)
+	if err != nil {
+		return 0, err
+	}
+	n, err := file.ReadAt(p, off)
+	if cerr := file.Close(); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
+		err = cerr
+	}
+	return n, err
+}
+
+// open opens the held file f under the lock, so that a move of its
+// directory does not run between the choice of its path and the open.
+func (h *Hold) open(f HeldFile) (vfs.File, error) {
+	s := h.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return nil, err
+	}
+	file, err := s.fs.Open(f.file.path)
+	if err != nil {
+		return nil, fmt.Errorf("open the held segment file %s: %w", f.file.path, err)
+	}
+	return file, nil
+}
+
+// minHold returns the lowest LSN of the holds, or noReclaim when there is
+// none. The caller holds mu.
+func (s *Store) minHold() logentry.LSN {
+	if len(s.holds) == 0 {
+		return noReclaim
+	}
+	return slices.Sorted(maps.Values(s.holds))[0]
+}

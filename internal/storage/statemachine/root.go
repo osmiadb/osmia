@@ -43,7 +43,9 @@ var ErrDataCorrupted = diskerr.ErrDataCorrupted
 // last entry in it, and the catalog version of the state; and the keys of the
 // kind stream_end hold the end and the deleted positions of each stream at
 // that entry. The Stream layer holds the events up to those ends, and can
-// hold more after a crash. No other file names a point of the state.
+// hold more after a crash. No other file names a point of the state. An
+// install of a snapshot makes other names in the directory for a while, and
+// Open removes them, as snapshot.go says.
 //
 // The value of a key of the kind stream_end is the end as 8 bytes, big
 // endian, and then, when the stream has deleted positions, the canonical

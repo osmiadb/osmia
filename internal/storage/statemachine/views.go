@@ -148,8 +148,7 @@ func (v *View) StreamRoot(id logentry.StreamID) (r stream.StreamRoot, found bool
 // v read.
 func (v *View) Close() error {
 	err := v.tables.Close()
-	v.views.unpin(v.pin)
-	return errors.Join(err, v.views.reclaim())
+	return errors.Join(err, v.views.release(func() { v.views.unpin(v.pin) }))
 }
 
 // Views gives the state of a Machine to the goroutines that read it while
@@ -158,8 +157,16 @@ func (v *View) Close() error {
 //
 // The Machine publishes the LSN of each entry after it applied the entry,
 // and View then reads the state at that LSN or at a later one.
+//
+// While the Machine installs a snapshot, View waits until the install ends,
+// and the install waits until every View of the state before it is closed.
+// So a goroutine that holds a View must not wait for a later View, or for a
+// channel of Wait, before it closes the View.
 type Views struct {
 	mu sync.Mutex
+	// cond wakes the goroutines that wait for an install, and the install
+	// that waits for the Views to close. Its lock is mu.
+	cond sync.Cond
 	// tables and streams are the layers, nil until the Machine opened.
 	tables  *kv.EngineStore
 	streams *stream.Store
@@ -182,6 +189,20 @@ type Views struct {
 	// waiters holds the channels of Wait, in the order of their LSNs, each
 	// LSN once.
 	waiters []waiter
+	// installing is true while the Machine installs a snapshot, and
+	// releasing is the number of the releases that reclaim the Stream layer
+	// now. An install waits until no View is open and no release runs.
+	installing bool
+	releasing  int
+	// snapshots holds the snapshots of the Machine that are not closed.
+	snapshots []*Snapshot
+}
+
+// newViews returns the Views of a Machine that has not opened its layers.
+func newViews(onBroken func(error)) *Views {
+	v := &Views{onBroken: onBroken}
+	v.cond.L = &v.mu
+	return v
 }
 
 // waiter is a channel of Wait, which closes when the Machine publishes lsn.
@@ -197,15 +218,20 @@ var closedChan = func() chan struct{} {
 	return c
 }()
 
-// start gives v the layers of a Machine that starts at the LSN lsn of the
-// durable state of tables, with the leader time at and the catalog version
-// catalog of that state.
+// start gives v the layers of a Machine that starts, or that installed a
+// snapshot, at the LSN lsn of the durable state of tables, with the leader
+// time at and the catalog version catalog of that state. It closes the
+// channels of Wait up to lsn, and wakes the calls of View that wait for an
+// install.
 func (v *Views) start(tables *kv.EngineStore, streams *stream.Store, lsn logentry.LSN, at time.Time, catalog logentry.LSN) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.tables, v.streams = tables, streams
 	v.published, v.leaderTime, v.catalog = lsn, at, catalog
 	v.durable, v.pins = lsn, map[logentry.LSN]int{}
+	v.installing = false
+	v.wake(lsn)
+	v.cond.Broadcast()
 }
 
 // flushed lets the Stream layer remove what the durable state of the Table /
@@ -261,10 +287,48 @@ func (v *Views) reclaim() error {
 	return nil
 }
 
-// unpin ends the hold of a View at lsn.
-func (v *Views) unpin(lsn logentry.LSN) {
+// release runs unhold, which ends a hold of the state, and then lets the
+// Stream layer remove what only that hold kept. An install waits for it.
+func (v *Views) release(unhold func()) error {
+	v.mu.Lock()
+	unhold()
+	v.releasing++
+	v.mu.Unlock()
+	err := v.reclaim()
+	v.mu.Lock()
+	v.releasing--
+	v.cond.Broadcast()
+	v.mu.Unlock()
+	return err
+}
+
+// remember adds s to the snapshots that an install ends.
+func (v *Views) remember(s *Snapshot) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.snapshots = append(v.snapshots, s)
+}
+
+// forget removes s from the snapshots that an install ends. The caller
+// holds mu.
+func (v *Views) forget(s *Snapshot) {
+	v.snapshots = slices.DeleteFunc(v.snapshots, func(o *Snapshot) bool { return o == s })
+}
+
+// endSnapshots ends each snapshot that is not closed, after the reads of
+// its files that run, so that no read sees the files of an install.
+func (v *Views) endSnapshots() {
+	v.mu.Lock()
+	snapshots := v.snapshots
+	v.snapshots = nil
+	v.mu.Unlock()
+	for _, s := range snapshots {
+		s.end()
+	}
+}
+
+// unpin ends the hold of a View at lsn. The caller holds mu.
+func (v *Views) unpin(lsn logentry.LSN) {
 	if v.pins[lsn]--; v.pins[lsn] <= 0 {
 		delete(v.pins, lsn)
 	}
@@ -291,6 +355,9 @@ func (v *Views) View() (*View, error) {
 func (v *Views) view() (*View, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	for v.installing && v.stopped == nil {
+		v.cond.Wait()
+	}
 	if v.stopped != nil {
 		return nil, v.stopped
 	}
@@ -364,6 +431,11 @@ func (v *Views) publish(lsn logentry.LSN, at time.Time, catalog logentry.LSN) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.published, v.leaderTime, v.catalog = lsn, at, catalog
+	v.wake(lsn)
+}
+
+// wake closes the channels of Wait up to lsn. The caller holds mu.
+func (v *Views) wake(lsn logentry.LSN) {
 	n := 0
 	for n < len(v.waiters) && v.waiters[n].lsn <= lsn {
 		close(v.waiters[n].done)
@@ -384,4 +456,20 @@ func (v *Views) stop(err error) {
 		close(w.done)
 	}
 	v.waiters = nil
+	v.cond.Broadcast()
+}
+
+// drain makes View wait, and waits until every View is closed and no
+// release runs, so that the Machine can close its layers. It returns at
+// once after the Machine stopped.
+func (v *Views) drain() {
+	v.mu.Lock()
+	v.installing = true
+	v.mu.Unlock()
+	commitStage(StageInstallDrain)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for v.stopped == nil && (len(v.pins) > 0 || v.releasing > 0) {
+		v.cond.Wait()
+	}
 }

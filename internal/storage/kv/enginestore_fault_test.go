@@ -369,7 +369,7 @@ func TestASwitchThatRunsWhenAReadFailsComesBeforeTheBreak(t *testing.T) {
 					t.Fatal(err)
 				}
 				s, ex, _ := openOwnedBroken(t, fsys, f, calls.on)
-				inj.watch(s.Broken)
+				inj.watch(func() bool { return s.Broken() != nil })
 				// The first Get opens the data file, so that the Get with the
 				// failed read reads only a block, and waits with no lock held.
 				if _, _, err := s.Get([]byte("key 00003")); err != nil {

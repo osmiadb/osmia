@@ -142,6 +142,11 @@ names {
   description: "The State Machine writes only the events of an entry that has an event, and drops its table changes"
 }
 names {
+  name: "snapshot_keeps_stale_state"
+  port: PORT_DEFECT
+  description: "The State Machine keeps the leader time and the catalog version from before an installed snapshot"
+}
+names {
   name: "commit_without_conflict_check"
   port: PORT_DEFECT
   description: "The leader checks no conflict on the rows that a transaction read, and commits it also when a transaction that committed after its snapshot wrote a row that it read"

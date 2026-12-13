@@ -69,6 +69,10 @@ func (s *Store) remove(ready func(logentry.LSN) bool) ([]compaction, error) {
 	if err := s.check(); err != nil {
 		return nil, err
 	}
+	if held := s.minHold(); held != noReclaim {
+		readyNow := ready
+		ready = func(lsn logentry.LSN) bool { return lsn < held && readyNow(lsn) }
+	}
 	if !ready(s.nextReclaim) {
 		return nil, nil
 	}

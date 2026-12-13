@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/base"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/engine"
+	"github.com/osmiadb/osmia/internal/storage/kv/internal/manifest"
 	"github.com/osmiadb/osmia/internal/storage/kv/internal/memtable"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -281,6 +282,16 @@ func (s *EngineStore) brokenBy(err error) {
 			s.task.Wake()
 		}
 	})
+}
+
+// Broken returns the error that broke the Store, or nil. The Store breaks
+// at once when a write, a step, or a read fails, also before it calls
+// OnBroken.
+func (s *EngineStore) Broken() error {
+	if err := s.err.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 // isBroken reports whether the storage engine broke.
@@ -668,6 +679,61 @@ func (s *EngineStore) View() (View, error) {
 	}
 	return &engineView{s: s, snap: snap}, nil
 }
+
+// DurableCopy is a hold of the durable state of an EngineStore: the bytes of
+// its manifest, and the names and the sizes of the files in the directory of
+// the Store that the manifest names. Until Release, the files stay on the
+// disk, also when later flushes and steps replace them. The manifest file
+// itself does not stay: the next switch of the durable state removes it, so
+// a copy of the directory writes Manifest under ManifestName.
+//
+// A directory that holds the manifest under its name and each file of Files
+// opens at the durable state of the copy.
+type DurableCopy struct {
+	// ManifestName is the name of the manifest in the directory.
+	ManifestName string
+	// Manifest is the manifest. The caller must not change it.
+	Manifest []byte
+	// Applied is the applied record of the durable state, or nil when it has
+	// none. The caller must not change it.
+	Applied []byte
+	// Files are the data files and the value files that the manifest names,
+	// in the order of their names.
+	Files []CopyFile
+	c     *manifest.Copy
+}
+
+// CopyFile is a file of a DurableCopy.
+type CopyFile struct {
+	// Name is the name of the file in the directory of the Store.
+	Name string
+	// Size is the size of the file in bytes.
+	Size int64
+}
+
+// HoldDurable returns a hold of the durable state of the Store. The caller
+// releases it.
+func (s *EngineStore) HoldDurable() (*DurableCopy, error) {
+	if s.closed.Load() {
+		return nil, ErrClosed
+	}
+	c, err := s.e.HoldCopy()
+	if err != nil {
+		return nil, s.storeErr(err)
+	}
+	dc := &DurableCopy{ManifestName: manifest.Name(c.Generation()), Manifest: c.Manifest, c: c}
+	if rec, ok := c.Applied(); ok {
+		dc.Applied = rec
+	}
+	for _, f := range c.Files {
+		dc.Files = append(dc.Files, CopyFile{Name: f.Name.String(), Size: int64(f.Size)})
+	}
+	return dc, nil
+}
+
+// Release ends the hold of the copy. The files that only the copy kept
+// leave the disk. A second Release does nothing.
+func (c *DurableCopy) Release() error { return c.c.Release() }
 
 // Close makes each batch durable, as Flush does, and closes the Store and
 // each View of it. It closes the task and the stage first, and runs the

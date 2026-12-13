@@ -543,11 +543,11 @@ func TestPoolCrossStoreOldestPinnedMemtableSpillAndFaultIsolation(t *testing.T) 
 			ex.RunUntilQuiet()
 
 			badErrs := badBroken.all()
-			if len(badErrs) != 1 || !errors.Is(badErrs[0], diskerr.ErrWriteFailed) || !errors.Is(badErrs[0], syscall.EIO) || !sBad.Broken() {
-				t.Fatalf("sBad break = %v (broken=%t), want ErrWriteFailed+EIO once", badErrs, sBad.Broken())
+			if len(badErrs) != 1 || !errors.Is(badErrs[0], diskerr.ErrWriteFailed) || !errors.Is(badErrs[0], syscall.EIO) || sBad.Broken() == nil {
+				t.Fatalf("sBad break = %v (broken=%v), want ErrWriteFailed+EIO once", badErrs, sBad.Broken())
 			}
-			if sGood1.Broken() || sGood2.Broken() {
-				t.Fatalf("sibling store broke on sBad spill failure: g1=%t g2=%t", sGood1.Broken(), sGood2.Broken())
+			if sGood1.Broken() != nil || sGood2.Broken() != nil {
+				t.Fatalf("sibling store broke on sBad spill failure: g1=%v g2=%v", sGood1.Broken(), sGood2.Broken())
 			}
 			checkViewValues(t, vGood1, want1)
 			checkViewValues(t, vGood2, want2)
@@ -697,12 +697,12 @@ func TestPoolBlockCacheIsolatesIdenticalFilesAcrossStores(t *testing.T) {
 		t.Fatalf("s2.Scan on corrupted file = %v, want ErrDataCorrupted (cache must isolate stores)", err)
 	}
 	ex.RunUntilQuiet()
-	if errs := b2Broken.all(); len(errs) != 1 || !errors.Is(errs[0], diskerr.ErrDataCorrupted) || !s2.Broken() {
-		t.Fatalf("s2 OnBroken = %v (broken=%t), want ErrDataCorrupted once", errs, s2.Broken())
+	if errs := b2Broken.all(); len(errs) != 1 || !errors.Is(errs[0], diskerr.ErrDataCorrupted) || s2.Broken() == nil {
+		t.Fatalf("s2 OnBroken = %v (broken=%v), want ErrDataCorrupted once", errs, s2.Broken())
 	}
 
 	// s1 stays healthy and continues to return clean values.
-	if s1.Broken() {
+	if s1.Broken() != nil {
 		t.Fatal("s1 broke after s2 corruption")
 	}
 	val, ok, err := s1.Get([]byte("k005"))

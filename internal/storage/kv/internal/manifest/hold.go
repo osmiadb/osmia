@@ -80,6 +80,14 @@ func (d *Dir) HoldCopy() (*Copy, error) {
 	return &Copy{Manifest: d.manifest, Files: d.current.Files(), hold: d.newHold(d.current)}, nil
 }
 
+// Generation returns the generation of the state of the copy, which names
+// its manifest.
+func (c *Copy) Generation() uint64 { return c.hold.s.gen }
+
+// Applied returns the applied record of the state of the copy. ok is false
+// when the state has no applied record. The caller must not change it.
+func (c *Copy) Applied() (record []byte, ok bool) { return c.hold.s.Applied() }
+
 // Release ends the hold of the copy, as Hold.Release does.
 func (c *Copy) Release() error { return c.hold.Release() }
 

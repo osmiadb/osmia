@@ -213,9 +213,11 @@ type Store struct {
 	// something, or noReclaim when there is nothing. So Reclaim returns at
 	// once while it is not ready.
 	nextReclaim logentry.LSN
-	closed      bool
-	broken      error
-	reported    bool
+	// holds holds the LSN of each Hold that is not released.
+	holds    map[*Hold]logentry.LSN
+	closed   bool
+	broken   error
+	reported bool
 }
 
 // noReclaim is the nextReclaim of a Store with nothing to remove.

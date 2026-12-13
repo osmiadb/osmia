@@ -71,7 +71,13 @@ import (
 // Journal calls it from one goroutine. Other goroutines read the state
 // through Views.
 type Machine struct {
-	tables *kv.EngineStore
+	fsys vfs.FS
+	dir  string
+	// tablesOpts and streamsOpts are the options with which the Machine
+	// opens its layers, at the open and after an install.
+	tablesOpts  kv.Options
+	streamsOpts stream.Options
+	tables      *kv.EngineStore
 	// streams is the Stream layer. The owner goroutine of the Table / State
 	// layer reads it to sync it before each flush.
 	streams    atomic.Pointer[stream.Store]
@@ -85,7 +91,14 @@ type Machine struct {
 	// can then hold a part of an entry, so the Machine applies no more
 	// entries.
 	failed error
-	closed bool
+	// broken holds the first error with which a layer broke, which another
+	// goroutine can see first, as a read of a View. The Machine then writes
+	// nothing more.
+	broken atomic.Pointer[error]
+	// onBroken records an error on the Machine, and calls OnBroken of the
+	// Options once.
+	onBroken func(error)
+	closed   bool
 }
 
 // The directories of the two layers, in the directory that Open gets.
@@ -108,6 +121,13 @@ const (
 	// StageBeforeStreamReclaim runs in Views.reclaim after snapshotting the
 	// open-view pin LSN and before calling stream.Store.Reclaim.
 	StageBeforeStreamReclaim
+	// StageInstallDrain runs in InstallSnapshot after the Views stopped
+	// giving new Views, and before the install waits for the open Views to
+	// close.
+	StageInstallDrain
+	// StageSnapshotHeld runs in TakeSnapshot after the snapshot holds its
+	// files, and before it reads them.
+	StageSnapshotHeld
 )
 
 // Options are the options of Open.
@@ -159,50 +179,70 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, err
 	}
+	if err := finishInstall(fsys, dir); err != nil {
+		return nil, err
+	}
+	m := &Machine{fsys: fsys, dir: dir}
 	tablesOnBroken := o.Tables.OnBroken
 	var brokenOnce sync.Once
+	// wrapBroken records the error on m, so that m writes nothing more, and
+	// calls the callback of the layer, or the one of the Table / State
+	// layer, once for both layers.
 	wrapBroken := func(primary func(error)) func(error) {
 		cb := primary
 		if cb == nil {
 			cb = tablesOnBroken
 		}
-		if cb == nil {
-			return nil
-		}
 		return func(err error) {
-			brokenOnce.Do(func() { cb(err) })
+			if m.broken.CompareAndSwap(nil, &err) {
+				m.views.stop(fmt.Errorf("the state machine stopped after a broken layer: %w", err))
+			}
+			if cb != nil {
+				brokenOnce.Do(func() { cb(err) })
+			}
 		}
 	}
 	reportTables := wrapBroken(tablesOnBroken)
 	reportStreams := wrapBroken(o.Streams.OnBroken)
-
-	m := &Machine{views: &Views{onBroken: reportStreams}}
-	o.Tables.Group, o.Tables.BeforeFlush, o.Tables.AfterFlush = keyspace.Group, m.beforeFlush, m.afterFlush
-	o.Tables.OnBroken = reportTables
-	tables, err := kv.Open(fsys, filepath.Join(dir, tablesDir), o.Tables)
+	m.onBroken = reportTables
+	m.views = newViews(reportStreams)
+	m.tablesOpts = o.Tables
+	m.tablesOpts.Group, m.tablesOpts.BeforeFlush, m.tablesOpts.AfterFlush = keyspace.Group, m.beforeFlush, m.afterFlush
+	m.tablesOpts.OnBroken = reportTables
+	m.streamsOpts = o.Streams
+	if m.streamsOpts.SegmentSize == 0 {
+		m.streamsOpts.SegmentSize = o.StreamSegmentSize
+	}
+	m.streamsOpts.OnBroken = reportStreams
+	tables, streams, r, err := m.openLayers()
 	if err != nil {
 		return nil, err
-	}
-	r, err := readRoot(tables)
-	if err != nil {
-		return nil, errors.Join(err, tables.Close())
-	}
-	if err := stream.Cut(fsys, filepath.Join(dir, streamsDir), r.streams, r.lsn); err != nil {
-		return nil, errors.Join(err, tables.Close())
-	}
-	streamOpts := o.Streams
-	if streamOpts.SegmentSize == 0 {
-		streamOpts.SegmentSize = o.StreamSegmentSize
-	}
-	streamOpts.OnBroken = reportStreams
-	streams, err := stream.Open(fsys, filepath.Join(dir, streamsDir), r.streams, streamOpts)
-	if err != nil {
-		return nil, errors.Join(err, tables.Close())
 	}
 	m.tables, m.applied, m.leaderTime, m.catalog = tables, r.lsn, r.leaderTime, r.catalog
 	m.streams.Store(streams)
 	m.views.start(tables, streams, r.lsn, r.leaderTime, r.catalog)
 	return m, nil
+}
+
+// openLayers opens the Table / State layer at its durable state, reads its
+// root, cuts the Stream layer back to the root, and opens it.
+func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
+	tables, err := kv.Open(m.fsys, filepath.Join(m.dir, tablesDir), m.tablesOpts)
+	if err != nil {
+		return nil, nil, root{}, err
+	}
+	r, err := readRoot(tables)
+	if err != nil {
+		return nil, nil, root{}, errors.Join(err, tables.Close())
+	}
+	if err := stream.Cut(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, r.lsn); err != nil {
+		return nil, nil, root{}, errors.Join(err, tables.Close())
+	}
+	streams, err := stream.Open(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, m.streamsOpts)
+	if err != nil {
+		return nil, nil, root{}, errors.Join(err, tables.Close())
+	}
+	return tables, streams, r, nil
 }
 
 // beforeFlush makes the events that the Machine appended durable. The Table
@@ -275,7 +315,7 @@ func (m *Machine) CatalogVersion() logentry.LSN { return m.catalog }
 // flush. When the layer breaks during that wait, Apply returns the error
 // that broke it, and the layer calls OnBroken of the Options.
 func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
-	if m.failed != nil {
+	if m.failure() != nil {
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, m.stopped())
 	}
 	if lsn != m.applied+1 {
@@ -309,9 +349,28 @@ func (m *Machine) fail(err error) {
 	m.views.stop(m.stopped())
 }
 
-// stopped returns the error of a Machine that stopped after a failed write.
+// failure returns the error of a failed write of m, or the error with which
+// a layer broke, or nil. A layer that broke stops the Views.
+func (m *Machine) failure() error {
+	if m.failed != nil {
+		return m.failed
+	}
+	if err := m.broken.Load(); err != nil {
+		return *err
+	}
+	// The Table / State layer breaks before it calls OnBroken, from a task
+	// that can run later.
+	if err := m.tables.Broken(); err != nil {
+		m.onBroken(err)
+		return err
+	}
+	return nil
+}
+
+// stopped returns the error of a Machine that stopped after a failed write,
+// or after a layer broke.
 func (m *Machine) stopped() error {
-	return fmt.Errorf("the state machine stopped after a failed write: %w", m.failed)
+	return fmt.Errorf("the state machine stopped after a failed write or a broken layer: %w", m.failure())
 }
 
 // The defect switches of the State Machine. Each one makes every Machine of
@@ -491,7 +550,7 @@ func (m *Machine) check(e logentry.Entry) error {
 // that failed cannot be tried again, because the disk can have dropped the
 // data that the sync did not make durable.
 func (m *Machine) Checkpoint() error {
-	if m.failed != nil {
+	if m.failure() != nil {
 		return fmt.Errorf("make a checkpoint at LSN %d: %w", m.applied, m.stopped())
 	}
 	if err := m.tables.Flush(); err != nil {
@@ -529,7 +588,7 @@ func (m *Machine) Close() error {
 	var err error
 	switch {
 	case m.closed:
-	case m.failed != nil:
+	case m.failure() != nil:
 		err = m.stopped()
 	default:
 		err = m.Checkpoint()
@@ -537,6 +596,11 @@ func (m *Machine) Close() error {
 	m.closed = true
 	m.views.stop(ErrClosed)
 	// The Table / State layer syncs the Stream layer before a flush, so it
-	// closes first.
-	return errors.Join(err, m.tables.Close(), m.streams.Load().Close())
+	// closes first. After an install that failed, the layers can be closed
+	// already, and the Stream layer can be nil.
+	err = errors.Join(err, m.tables.Close())
+	if streams := m.streams.Load(); streams != nil {
+		err = errors.Join(err, streams.Close())
+	}
+	return err
 }

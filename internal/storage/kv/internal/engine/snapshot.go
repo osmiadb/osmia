@@ -53,6 +53,18 @@ func (e *Engine) View() (*Snapshot, error) {
 	return s, nil
 }
 
+// HoldCopy returns a hold of the durable state, as manifest.Dir.HoldCopy
+// does: its manifest, and the data files and the value files that it names,
+// which stay on the disk until the caller releases the copy.
+func (e *Engine) HoldCopy() (*manifest.Copy, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.usable(); err != nil {
+		return nil, err
+	}
+	return e.dir.HoldCopy()
+}
+
 // readSeq returns the number of the last batch that the snapshot reads from
 // its memtables: its own number, or the largest number with the defect of
 // the snapshots that read later batches.

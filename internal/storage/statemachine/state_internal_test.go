@@ -98,6 +98,8 @@ var notState = map[string]string{
 	"dir":         "the directory holds the layers, which are items of the state",
 	"tablesOpts":  "the options of the Table / State layer do not change what it holds",
 	"streamsOpts": "the options of the Stream layer do not change what it holds",
+	"broken":      "a Machine whose layer broke writes nothing more, as after a failed write",
+	"onBroken":    "the callback of a broken layer does not change the state",
 }
 
 // TestEachFieldOfAMachineIsAnItemOfTheStateOrNot fails when a field of

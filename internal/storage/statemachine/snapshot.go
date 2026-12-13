@@ -105,24 +105,31 @@ type Snapshot struct {
 	tables *kv.DurableCopy
 	hold   *stream.Hold
 	views  *Views
-	// sources holds where each file of files is: the bytes of the
-	// manifest, or the path of a file on fsys.
+	// sources holds where each file of files is.
 	sources map[string]snapshotSource
 
-	mu     sync.Mutex
-	closed bool
+	// mu guards closed and ended. A read of a file holds it for reading,
+	// so that an install, which ends the snapshot, waits for the reads that
+	// run, and the reads after it fail.
+	mu sync.RWMutex
+	// closed is true after Close, and ended after an install into the
+	// Machine.
+	closed, ended bool
 }
 
-// snapshotSource is where the bytes of a file of a Snapshot are: data, or
-// the file at path on the disk, of which the snapshot holds size bytes.
+// snapshotSource is where the bytes of a file of a Snapshot are: data, the
+// held segment file held, or else the file at path on the disk, of which
+// the snapshot holds size bytes.
 type snapshotSource struct {
 	data []byte
+	held *stream.HeldFile
 	path string
 	size int64
 }
 
-// ErrSnapshotClosed is in the chain of the error of Snapshot.Open after
-// Close.
+// ErrSnapshotClosed is in the chain of the error of Snapshot.Open, and of
+// a read of a file of a Snapshot, after Close, and after an install of a
+// snapshot into the Machine that took it.
 var ErrSnapshotClosed = errors.New("the snapshot is closed")
 
 // LSN returns the LSN of the last entry in the state of s.
@@ -135,35 +142,50 @@ func (s *Snapshot) Files() []SnapshotFile { return s.files }
 // Open returns a reader of the bytes of the file at path. Each read opens
 // the file on the disk, so the reader needs no close.
 func (s *Snapshot) Open(path string) (*io.SectionReader, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, fmt.Errorf("open the file %s of the snapshot at LSN %d: %w", path, s.lsn, ErrSnapshotClosed)
+	if err := s.usable(); err != nil {
+		return nil, fmt.Errorf("open the file %s of the snapshot at LSN %d: %w", path, s.lsn, err)
 	}
 	src, ok := s.sources[path]
 	if !ok {
 		return nil, fmt.Errorf("open the file %s of the snapshot at LSN %d: %w", path, s.lsn, fs.ErrNotExist)
 	}
-	return src.reader(s.fsys), nil
+	return io.NewSectionReader(snapshotReader{s: s, path: path, src: src}, 0, src.size), nil
 }
 
-// reader returns a reader of the bytes of src.
-func (src snapshotSource) reader(fsys vfs.FS) *io.SectionReader {
-	if src.path == "" {
-		return io.NewSectionReader(bytes.NewReader(src.data), 0, int64(len(src.data)))
+// usable returns ErrSnapshotClosed after Close and after the end of s, and
+// nil otherwise.
+func (s *Snapshot) usable() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.ended {
+		return ErrSnapshotClosed
 	}
-	return io.NewSectionReader(fileAt{fsys: fsys, path: src.path}, 0, src.size)
+	return nil
 }
 
-// fileAt reads the file at path on fsys. Each ReadAt opens and closes the
-// file.
-type fileAt struct {
-	fsys vfs.FS
+// snapshotReader reads the file path of s, whose bytes are at src. Each
+// ReadAt of a file on the disk opens and closes the file, so the reader
+// needs no close.
+type snapshotReader struct {
+	s    *Snapshot
 	path string
+	src  snapshotSource
 }
 
-func (f fileAt) ReadAt(p []byte, off int64) (int, error) {
-	file, err := f.fsys.Open(f.path)
+func (r snapshotReader) ReadAt(p []byte, off int64) (int, error) {
+	s := r.s
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.ended {
+		return 0, fmt.Errorf("read the file %s of the snapshot at LSN %d: %w", r.path, s.lsn, ErrSnapshotClosed)
+	}
+	switch {
+	case r.src.held != nil:
+		return s.hold.ReadAt(*r.src.held, p, off)
+	case r.src.path == "":
+		return bytes.NewReader(r.src.data).ReadAt(p, off)
+	}
+	file, err := s.fsys.Open(r.src.path)
 	if err != nil {
 		return 0, err
 	}
@@ -172,6 +194,15 @@ func (f fileAt) ReadAt(p []byte, off int64) (int, error) {
 		err = cerr
 	}
 	return n, err
+}
+
+// end makes the reads of s fail, after the reads that run end. An install
+// into the Machine ends each snapshot of it before it changes the
+// directories of the layers.
+func (s *Snapshot) end() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended = true
 }
 
 // Close lets go of the files of s. Then the layers can remove them. A
@@ -185,7 +216,10 @@ func (s *Snapshot) Close() error {
 	s.closed = true
 	s.mu.Unlock()
 	err := s.tables.Release()
-	return errors.Join(err, s.views.release(s.hold.Release))
+	return errors.Join(err, s.views.release(func() {
+		s.views.forget(s)
+		s.hold.Release()
+	}))
 }
 
 // TakeSnapshot makes a checkpoint, as Checkpoint does, and returns a
@@ -243,23 +277,33 @@ func (m *Machine) takeSnapshot() (_ *Snapshot, err error) {
 	for _, f := range tables.Files {
 		add(path.Join(tablesDir, f.Name), snapshotSource{path: filepath.Join(m.dir, tablesDir, f.Name), size: f.Size})
 	}
-	for _, f := range held {
-		add(path.Join(streamsDir, f.Path), snapshotSource{path: filepath.Join(m.dir, streamsDir, filepath.FromSlash(f.Path)), size: f.Size})
+	for i := range held {
+		add(path.Join(streamsDir, held[i].Path), snapshotSource{held: &held[i], size: held[i].Size})
 	}
 	slices.SortFunc(s.files, func(a, b SnapshotFile) int { return strings.Compare(a.Path, b.Path) })
 	buf := make([]byte, snapshotChunk)
 	for i := range s.files {
 		f := &s.files[i]
 		h := crc32.New(crcTable)
-		n, err := io.CopyBuffer(h, s.sources[f.Path].reader(m.fsys), buf)
+		r, err := s.Open(f.Path)
 		if err != nil {
-			return nil, fmt.Errorf("read the file %s of the snapshot: %w", f.Path, diskerr.Corrupted(err))
+			return nil, err
 		}
-		if n != f.Size {
-			return nil, fmt.Errorf("read the file %s of the snapshot: %w", f.Path, diskerr.Corrupted(fmt.Errorf("the file has %d bytes, and the state names %d", n, f.Size)))
+		n, err := io.CopyBuffer(h, r, buf)
+		if err == nil && n != f.Size {
+			err = fmt.Errorf("the file has %d bytes, and the state names %d", n, f.Size)
+		}
+		if err != nil {
+			// The file is a part of the durable state, which the layers
+			// hold, so the layers do not hold what they made durable.
+			err = fmt.Errorf("read the file %s of the snapshot: %w", f.Path, diskerr.Corrupted(err))
+			m.fail(err)
+			m.onBroken(err)
+			return nil, err
 		}
 		f.CRC32C = h.Sum32()
 	}
+	m.views.remember(s)
 	return s, nil
 }
 
@@ -287,7 +331,7 @@ func (m *Machine) installSnapshot(src SnapshotSource) error {
 	switch {
 	case m.closed:
 		return ErrClosed
-	case m.failed != nil:
+	case m.failure() != nil:
 		return m.stopped()
 	case src.LSN() <= m.applied:
 		return fmt.Errorf("the state machine applied up to LSN %d, and a snapshot must be after it", m.applied)
@@ -295,6 +339,7 @@ func (m *Machine) installSnapshot(src SnapshotSource) error {
 	if err := m.stage(src); err != nil {
 		return errors.Join(err, removeStaged(m.fsys, m.dir))
 	}
+	m.views.endSnapshots()
 	m.views.drain()
 	err := m.tables.Close()
 	err = errors.Join(err, m.streams.Load().Close())
@@ -307,6 +352,10 @@ func (m *Machine) installSnapshot(src SnapshotSource) error {
 		return err
 	}
 	tables, streams, r, err := m.openLayers()
+	if err == nil && r.lsn != src.LSN() {
+		err = fmt.Errorf("the installed table / state layer is at LSN %d, and the snapshot names LSN %d", r.lsn, src.LSN())
+		err = errors.Join(err, tables.Close(), streams.Close())
+	}
 	if err != nil {
 		m.fail(err)
 		return err
@@ -477,10 +526,21 @@ func (m *Machine) checkStaged(lsn logentry.LSN) error {
 
 // swap makes the file .installing durable, and then finishes the install.
 func (m *Machine) swap() error {
+	for _, layer := range layerDirs {
+		staged, err := exists(m.fsys, filepath.Join(m.dir, incomingPrefix+layer))
+		if err == nil && !staged {
+			err = fmt.Errorf("the copy %s of the layer is missing before the install", filepath.Join(m.dir, incomingPrefix+layer))
+		}
+		if err != nil {
+			return errors.Join(err, removeStaged(m.fsys, m.dir))
+		}
+	}
 	marker := filepath.Join(m.dir, installingName)
 	f, err := m.fsys.Create(marker)
 	if err != nil {
-		return diskerr.WriteFailed(fmt.Errorf("create the file %s: %w", marker, err))
+		// The file does not exist, so a start begins at the state before
+		// the install.
+		return errors.Join(diskerr.WriteFailed(fmt.Errorf("create the file %s: %w", marker, err)), removeStaged(m.fsys, m.dir))
 	}
 	err = f.Sync()
 	if cerr := f.Close(); err == nil {
@@ -492,7 +552,7 @@ func (m *Machine) swap() error {
 	if err := syncDir(m.fsys, m.dir); err != nil {
 		return err
 	}
-	return finishInstall(m.fsys, m.dir)
+	return replaceLayers(m.fsys, m.dir, true)
 }
 
 // finishInstall finishes the install of a snapshot in dir when the file
@@ -504,27 +564,37 @@ func finishInstall(fsys vfs.FS, dir string) error {
 		return err
 	}
 	if installing {
-		for _, layer := range layerDirs {
-			if err := replaceLayer(fsys, dir, layer); err != nil {
-				return err
-			}
-		}
-		if err := syncDir(fsys, dir); err != nil {
+		return replaceLayers(fsys, dir, false)
+	}
+	return removeStaged(fsys, dir)
+}
+
+// replaceLayers replaces each layer with its copy, removes the file
+// .installing, and then the old layers. live is true for an install that
+// runs, which made both copies; a start after a crash finds a layer that
+// an earlier run replaced already.
+func replaceLayers(fsys vfs.FS, dir string, live bool) error {
+	for _, layer := range layerDirs {
+		if err := replaceLayer(fsys, dir, layer, live); err != nil {
 			return err
 		}
-		if err := fsys.Remove(filepath.Join(dir, installingName)); err != nil {
-			return diskerr.WriteFailed(fmt.Errorf("remove the file %s: %w", filepath.Join(dir, installingName), err))
-		}
-		if err := syncDir(fsys, dir); err != nil {
-			return err
-		}
+	}
+	if err := syncDir(fsys, dir); err != nil {
+		return err
+	}
+	if err := fsys.Remove(filepath.Join(dir, installingName)); err != nil {
+		return diskerr.WriteFailed(fmt.Errorf("remove the file %s: %w", filepath.Join(dir, installingName), err))
+	}
+	if err := syncDir(fsys, dir); err != nil {
+		return err
 	}
 	return removeStaged(fsys, dir)
 }
 
 // replaceLayer renames the layer to its retiring name, and its copy to the
-// name of the layer, unless an earlier run did so.
-func replaceLayer(fsys vfs.FS, dir, layer string) error {
+// name of the layer. Unless running, a layer with no copy is one that an
+// earlier run replaced.
+func replaceLayer(fsys vfs.FS, dir, layer string, running bool) error {
 	live, incoming, retiring := filepath.Join(dir, layer), filepath.Join(dir, incomingPrefix+layer), filepath.Join(dir, retiringPrefix+layer)
 	staged, err := exists(fsys, incoming)
 	if err != nil {
@@ -535,8 +605,8 @@ func replaceLayer(fsys vfs.FS, dir, layer string) error {
 		return err
 	}
 	switch {
-	case !staged && !old:
-		return diskerr.Corrupted(fmt.Errorf("the install of a snapshot in %s has neither the directory %s nor its copy %s", dir, live, incoming))
+	case !staged && (running || !old):
+		return diskerr.Corrupted(fmt.Errorf("the install of a snapshot in %s has no copy %s of the directory %s", dir, incoming, live))
 	case !staged:
 		return nil
 	}

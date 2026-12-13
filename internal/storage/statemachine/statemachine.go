@@ -91,7 +91,14 @@ type Machine struct {
 	// can then hold a part of an entry, so the Machine applies no more
 	// entries.
 	failed error
-	closed bool
+	// broken holds the first error with which a layer broke, which another
+	// goroutine can see first, as a read of a View. The Machine then writes
+	// nothing more.
+	broken atomic.Pointer[error]
+	// onBroken records an error on the Machine, and calls OnBroken of the
+	// Options once.
+	onBroken func(error)
+	closed   bool
 }
 
 // The directories of the two layers, in the directory that Open gets.
@@ -172,24 +179,28 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err := finishInstall(fsys, dir); err != nil {
 		return nil, err
 	}
+	m := &Machine{fsys: fsys, dir: dir}
 	tablesOnBroken := o.Tables.OnBroken
 	var brokenOnce sync.Once
+	// wrapBroken records the error on m, so that m writes nothing more, and
+	// calls the callback of the layer, or the one of the Table / State
+	// layer, once for both layers.
 	wrapBroken := func(primary func(error)) func(error) {
 		cb := primary
 		if cb == nil {
 			cb = tablesOnBroken
 		}
-		if cb == nil {
-			return nil
-		}
 		return func(err error) {
-			brokenOnce.Do(func() { cb(err) })
+			m.broken.CompareAndSwap(nil, &err)
+			if cb != nil {
+				brokenOnce.Do(func() { cb(err) })
+			}
 		}
 	}
 	reportTables := wrapBroken(tablesOnBroken)
 	reportStreams := wrapBroken(o.Streams.OnBroken)
-
-	m := &Machine{fsys: fsys, dir: dir, views: newViews(reportStreams)}
+	m.onBroken = reportTables
+	m.views = newViews(reportStreams)
 	m.tablesOpts = o.Tables
 	m.tablesOpts.Group, m.tablesOpts.BeforeFlush, m.tablesOpts.AfterFlush = keyspace.Group, m.beforeFlush, m.afterFlush
 	m.tablesOpts.OnBroken = reportTables
@@ -299,7 +310,7 @@ func (m *Machine) CatalogVersion() logentry.LSN { return m.catalog }
 // flush. When the layer breaks during that wait, Apply returns the error
 // that broke it, and the layer calls OnBroken of the Options.
 func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
-	if m.failed != nil {
+	if m.failure() != nil {
 		return fmt.Errorf("apply the entry at LSN %d: %w", lsn, m.stopped())
 	}
 	if lsn != m.applied+1 {
@@ -333,9 +344,22 @@ func (m *Machine) fail(err error) {
 	m.views.stop(m.stopped())
 }
 
-// stopped returns the error of a Machine that stopped after a failed write.
+// failure returns the error of a failed write of m, or the error with which
+// a layer broke, or nil.
+func (m *Machine) failure() error {
+	if m.failed != nil {
+		return m.failed
+	}
+	if err := m.broken.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+// stopped returns the error of a Machine that stopped after a failed write,
+// or after a layer broke.
 func (m *Machine) stopped() error {
-	return fmt.Errorf("the state machine stopped after a failed write: %w", m.failed)
+	return fmt.Errorf("the state machine stopped after a failed write or a broken layer: %w", m.failure())
 }
 
 // The defect switches of the State Machine. Each one makes every Machine of
@@ -515,7 +539,7 @@ func (m *Machine) check(e logentry.Entry) error {
 // that failed cannot be tried again, because the disk can have dropped the
 // data that the sync did not make durable.
 func (m *Machine) Checkpoint() error {
-	if m.failed != nil {
+	if m.failure() != nil {
 		return fmt.Errorf("make a checkpoint at LSN %d: %w", m.applied, m.stopped())
 	}
 	if err := m.tables.Flush(); err != nil {
@@ -553,7 +577,7 @@ func (m *Machine) Close() error {
 	var err error
 	switch {
 	case m.closed:
-	case m.failed != nil:
+	case m.failure() != nil:
 		err = m.stopped()
 	default:
 		err = m.Checkpoint()

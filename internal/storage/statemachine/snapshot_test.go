@@ -362,3 +362,60 @@ func TestASnapshotKeepsASegmentThatWaitsForItsCompaction(t *testing.T) {
 		t.Errorf("the file %s of stream 9 stays after the snapshot closed: %v", file, segmentFiles(t, fsys))
 	}
 }
+
+// TestAnInstallEndsTheSnapshotsOfTheMachine takes a snapshot of a Machine,
+// opens a reader of one of its files, and installs another snapshot into the
+// Machine. The reader and a new Open then fail with ErrSnapshotClosed: they
+// do not read the files of the installed state.
+func TestAnInstallEndsTheSnapshotsOfTheMachine(t *testing.T) {
+	src, _ := buildSource(t, vfs.NewMem())
+	snap := takeSnapshot(t, src)
+	dst, _ := buildLagging(t, vfs.NewMem())
+	own := takeSnapshot(t, dst)
+	var segment string
+	for _, f := range own.Files() {
+		if strings.HasPrefix(f.Path, "streams/") {
+			segment = f.Path
+		}
+	}
+	r, err := own.Open(segment)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := r.ReadAt(make([]byte, 1), 0); err != nil {
+		t.Fatalf("ReadAt before the install: %v", err)
+	}
+	if err := dst.InstallSnapshot(snap); err != nil {
+		t.Fatalf("InstallSnapshot: %v", err)
+	}
+	if _, err := r.ReadAt(make([]byte, 1), 0); !errors.Is(err, statemachine.ErrSnapshotClosed) {
+		t.Errorf("ReadAt of a reader of the snapshot before the install returned %v, want %v", err, statemachine.ErrSnapshotClosed)
+	}
+	if _, err := own.Open(segment); !errors.Is(err, statemachine.ErrSnapshotClosed) {
+		t.Errorf("Open of the snapshot before the install returned %v, want %v", err, statemachine.ErrSnapshotClosed)
+	}
+}
+
+// TestASnapshotReadsAHeldSegmentAfterItsStreamIDIsUsedAgain takes a snapshot,
+// and then drops a stream and appends to its ID again, so that the Stream
+// layer moves the directory of the dropped stream, and the new stream has
+// a segment file with the name of a file of the snapshot. The snapshot still
+// reads the file of the dropped stream, and installs the state of the source.
+func TestASnapshotReadsAHeldSegmentAfterItsStreamIDIsUsedAgain(t *testing.T) {
+	src, ex := openMachine(t, vfs.NewMem(), smallSegments)
+	applyAll(t, src, entry{at: t0, mutations: []logentry.Mutation{emit(5, 0, "a0", "a1"), put("k", "1")}})
+	want := digest(t, src)
+	snap := takeSnapshot(t, src)
+	applyAll(t, src,
+		entry{at: t0, mutations: []logentry.Mutation{dropStream(5)}},
+		entry{at: t0, mutations: []logentry.Mutation{emit(5, 0, "b0", "b1")}},
+	)
+	checkpointAndWait(t, ex, src)
+	dst, _ := openMachine(t, vfs.NewMem(), smallSegments)
+	if err := dst.InstallSnapshot(snap); err != nil {
+		t.Fatalf("InstallSnapshot: %v", err)
+	}
+	if got := digest(t, dst); got != want {
+		t.Errorf("after the install, the digest is %s, want %s", got, want)
+	}
+}

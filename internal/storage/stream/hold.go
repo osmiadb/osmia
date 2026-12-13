@@ -1,11 +1,14 @@
 package stream
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"path/filepath"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -33,6 +36,9 @@ type HeldFile struct {
 	// the last segment of a stream longer later, and the bytes after Size
 	// are not part of the Hold.
 	Size int64
+	// file is the file of the segment. A move of the directory of a
+	// dropped stream changes its path.
+	file *segFile
 }
 
 // Hold returns a hold of the files that hold the events of the Store that
@@ -63,7 +69,7 @@ func (s *Store) Hold(lsn logentry.LSN) (*Hold, []HeldFile, error) {
 			if err != nil {
 				return nil, nil, fmt.Errorf("hold the files of the stream store in %s: %w", s.dir, err)
 			}
-			files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size})
+			files = append(files, HeldFile{Path: filepath.ToSlash(rel), Size: seg.file.size, file: seg.file})
 		}
 	}
 	h := &Hold{s: s}
@@ -81,6 +87,38 @@ func (h *Hold) Release() {
 	h.s.mu.Lock()
 	defer h.s.mu.Unlock()
 	delete(h.s.holds, h)
+}
+
+// ReadAt reads the bytes of the held file f at off, as io.ReaderAt does. It
+// reads the file where it is now: the directory of a stream that a Delete
+// dropped moves when the owner appends to the ID of the stream again. It
+// fails after Close of the Store.
+func (h *Hold) ReadAt(f HeldFile, p []byte, off int64) (int, error) {
+	file, err := h.open(f)
+	if err != nil {
+		return 0, err
+	}
+	n, err := file.ReadAt(p, off)
+	if cerr := file.Close(); cerr != nil && (err == nil || errors.Is(err, io.EOF)) {
+		err = cerr
+	}
+	return n, err
+}
+
+// open opens the held file f under the lock, so that a move of its
+// directory does not run between the choice of its path and the open.
+func (h *Hold) open(f HeldFile) (vfs.File, error) {
+	s := h.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(); err != nil {
+		return nil, err
+	}
+	file, err := s.fs.Open(f.file.path)
+	if err != nil {
+		return nil, fmt.Errorf("open the held segment file %s: %w", f.file.path, err)
+	}
+	return file, nil
 }
 
 // minHold returns the lowest LSN of the holds, or noReclaim when there is

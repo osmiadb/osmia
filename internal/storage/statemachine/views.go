@@ -194,6 +194,8 @@ type Views struct {
 	// now. An install waits until no View is open and no release runs.
 	installing bool
 	releasing  int
+	// snapshots holds the snapshots of the Machine that are not closed.
+	snapshots []*Snapshot
 }
 
 // newViews returns the Views of a Machine that has not opened its layers.
@@ -298,6 +300,31 @@ func (v *Views) release(unhold func()) error {
 	v.cond.Broadcast()
 	v.mu.Unlock()
 	return err
+}
+
+// remember adds s to the snapshots that an install ends.
+func (v *Views) remember(s *Snapshot) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.snapshots = append(v.snapshots, s)
+}
+
+// forget removes s from the snapshots that an install ends. The caller
+// holds mu.
+func (v *Views) forget(s *Snapshot) {
+	v.snapshots = slices.DeleteFunc(v.snapshots, func(o *Snapshot) bool { return o == s })
+}
+
+// endSnapshots ends each snapshot that is not closed, after the reads of
+// its files that run, so that no read sees the files of an install.
+func (v *Views) endSnapshots() {
+	v.mu.Lock()
+	snapshots := v.snapshots
+	v.snapshots = nil
+	v.mu.Unlock()
+	for _, s := range snapshots {
+		s.end()
+	}
 }
 
 // unpin ends the hold of a View at lsn. The caller holds mu.

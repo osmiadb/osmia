@@ -121,6 +121,7 @@ EMIT [ASYNC] INTO <stream|queue> [ (<列>, ...) VALUES (<式>, ...), ... ]
   [HEADERS <式>]
   [{ VISIBLE AT <式> | VISIBLE AFTER <式> } [NAMED <式> [ON CONFLICT {IGNORE | REJECT}]]]
   [FROM ... [WHERE ...] [ORDER BY ...]]
+  [ON ROW ERROR SKIP]
   [RETURNING <列>, ...];
 ```
 
@@ -135,6 +136,7 @@ EMIT [ASYNC] INTO <stream|queue> [ (<列>, ...) VALUES (<式>, ...), ... ]
 | `NAMED` | 任意 | イベントの名前（`STRING` の式）。同期 `EMIT INTO` で `VISIBLE AT` または `VISIBLE AFTER` と一緒にだけ書ける |
 | `ON CONFLICT` | 任意 | 同じ名前の未可視イベントがすでにある場合の挙動。`NAMED` があるときだけ書ける。`REJECT` はエラー（`NAMED_EVENT_EXISTS`）とし、`IGNORE` はそのイベントを出さない。既定値は `REJECT` |
 | `FROM` | 任意 | 指定すると、結果の行ごとに 1 件のイベントを出す。`FROM` があるときは、`VALUES` に書けるタプルは `1` 組までとする（`2` 組以上書いた場合は `INVALID_REQUEST`） |
+| `ON ROW ERROR SKIP` | 任意 | 入力要素と 1 対 1 に対応する形で、イベントごとの検証・発行エラーを `StepResult.row_errors` に記録して残りのイベントの発行を続ける（[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)） |
 | `RETURNING` | 任意 | 出したイベントの列を返す（下記） |
 
 * **同一パーティションへの同期発行（`EMIT INTO`）：**
@@ -147,7 +149,7 @@ EMIT [ASYNC] INTO <stream|queue> [ (<列>, ...) VALUES (<式>, ...), ... ]
   * 句の値はすべて式であり、パラメータも関数も使える。`FROM` があるときは、`VALUES`、`ORDERING KEY`、`HEADERS`、`VISIBLE AT` / `VISIBLE AFTER`、`NAMED` のすべての式から `FROM` の列を参照できる。
 * 書いた `HEADERS`、`VISIBLE AT`、`VISIBLE AFTER` の値に `NULL` が渡った場合はエラー（`INVALID_VALUE`）とする。任意句の `ORDERING KEY` または `NAMED` に `NULL` が渡った場合は、そのイベントでは指定なし（名前なし、`ON CONFLICT` も働かない）として扱う。
 * `EMIT` は、出したイベントの件数を返す（[文の結果](sql.ja.md#文の結果)）。
-* 同期 `EMIT INTO` の `RETURNING` には、[Stream を読む](#stream-を読む)のシステム列 8 列、`_receipt`（`Nullable(STRING)`）、およびその対象の定義列を書ける（`RETURNING *` はこの順に並べる）。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` で出さなかったイベントの行は返さない。`_receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。`_caused_by` には同じトランザクションの中で決着（`ACK`・`NAK`・`DEFER`・`TERM`）した Consumer または Queue の配信の重複のない `_event_id` が決着順に自動で入る（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)）。
+* 同期 `EMIT INTO` の `RETURNING` には、[Stream を読む](#stream-を読む)のシステム列 8 列、`_receipt`（`Nullable(STRING)`）、およびその対象の定義列を書ける（`RETURNING *` はこの順に並べる）。出したイベントごとに 1 行を返す。`ON CONFLICT IGNORE` または [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) で出さなかったイベントの行は返さない（返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。`_receipt` は、`VISIBLE AT` または `VISIBLE AFTER` を指定したときに発行した文字列を返し、どちらも指定しないときは `NULL` を返す。`_caused_by` には同じトランザクションの中で決着（`ACK`・`NAK`・`DEFER`・`TERM`）した Consumer または Queue の配信の重複のない `_event_id` が決着順に自動で入る（[完了したイベントの記録と因果リンク](consumers.ja.md#完了したイベントの記録と因果リンク)）。
 * 同期 `EMIT INTO` の `_seq`、`_emitted_at`、`_visible_at`、および `_caused_by` は、コミットのときに決まる。一括トランザクション（`ExecuteTx`）および対話型トランザクションのコミット同乗ステップ（`CommitTx.steps`）では、`RETURNING` はコミットのときの確定値を返す。対話型トランザクションの途中ステップ（`TransactionRequest.execute`）では、この 4 つの列（およびそれらを含む `RETURNING *`）を `RETURNING` に書けない（`INVALID_REQUEST`。[対話型トランザクションの結果](transactions.ja.md#対話型トランザクションの結果)）。`_event_id`、`_ordering_key`、`_name`、`_headers`、`_receipt`、および定義列は、対話型トランザクションの途中ステップでも `RETURNING` に書ける。
 * `FROM` で複数のイベントを出す場合の順序は `ORDER BY` で決める。`ORDER BY` がなければ順序は不定とする。
 * テーブルの[削除フック](tables.ja.md#行の削除で発行するイベントon-delete-emit-into)が発行するイベントは、行を削除したトランザクションの同期 `EMIT INTO` と同じ規則で格納する。`_caused_by` も同じ規則で決まり、行の TTL による削除で発行したイベントでは空配列 `[]` とする。
@@ -239,7 +241,7 @@ EMIT INTO orders.payment_timers (order_id)
 
 * 時刻指定の句（`VISIBLE AT`、`VISIBLE AFTER`、`NAMED`、`ON CONFLICT`）は、同一パーティションの Stream または Queue への同期 `EMIT INTO` にだけ使える。
 * 保証するのは「マイクロ秒に切り捨てた指定時刻より前には見えない」ことである。指定時刻ちょうどに見えることは保証しない。
-* `VISIBLE AFTER` を指定した場合、指定時刻はコミット時刻にその期間を足した時刻となる。計算した結果が `TIMESTAMP` の値域を超える場合は、エラー（`VALUE_OUT_OF_RANGE`）とする。
+* `VISIBLE AT` と `VISIBLE AFTER` に指定できる値の範囲（トランザクション時刻 `NOW()` から `365 日` 以内、超過は `INVALID_VALUE`）は、[設定値の範囲](limits.ja.md#設定値の範囲)にある。`VISIBLE AFTER` を指定した場合、指定時刻はコミット時刻にその期間を足した時刻となる。計算した結果が `TIMESTAMP` の値域を超える場合は、エラー（`VALUE_OUT_OF_RANGE`）とする。
 * `VISIBLE AT` に過去の時刻や `NOW()` を指定した場合、および `VISIBLE AFTER` に 0 以下の期間を指定した場合は、コミットと同時に見える。
 * `NAMED` の名前は、`TENANT KEY` Stream・Queue では対象オブジェクトとテナントの組ごとに、グローバル Stream・Queue では対象オブジェクトごとに一意とする。衝突を判定する対象は、まだ見えていないイベントだけである。
 * 「見えるようになった順」は、`_visible_at` の早い順であり、`_visible_at` が同じ場合は `_seq` の小さい順である。同じパーティションのイベントは、この順で待ち行列に並ぶ。時刻指定のイベントは、`EMIT` した順ではなく、この順で並ぶ。

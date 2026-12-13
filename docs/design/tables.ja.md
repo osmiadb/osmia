@@ -49,7 +49,7 @@ CREATE TABLE invoices (
 * 主キーに使える型は、[型の一覧と能力](types.ja.md#型の一覧と能力)に従う。`Nullable` の列は使えない。
 * `TENANT KEY` を宣言したテーブルでは、主キーはテナントごとに一意となる（[宣言](tenants.ja.md#宣言)）。
 * 主キーの構成は、テーブルを作成した後に変更できない（[主キーと `TENANT KEY`](schema-changes.ja.md#主キーと-tenant-key)）。
-* 主キーの列の値自体は `UPDATE` で変更できる。ただし `TENANT KEY` の列は変更できない（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
+* 主キーの列の値は、`UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` で変更できない。`SET` の左辺に指定した場合は、実行時の値にかかわらずエラー（`INVALID_REQUEST`）とする。`TENANT KEY` の列も同じである（[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）。
 * 主キーの大きさの上限は、[大きさと時間の上限](limits.ja.md#大きさと時間の上限)にある。
 
 ## 制約
@@ -169,7 +169,7 @@ CREATE TABLE employees (
 * **部分 `NULL` と存在強制：**
   * リンクの構成列のうち **1 つでも `NULL` があれば**、そのリンクは未設定とみなし、対象テーブルの存在検査を行わない。
   * リンクの構成列が **すべて非 `NULL` であれば**、その値の組を主キーに持つ行が対象テーブルに存在しなければならない。存在しない場合はエラー（`REFERENCE_VIOLATION`）とする。値を書く文は、`INSERT`、構成列の値を変える `UPDATE`、`ON CONFLICT DO UPDATE` である。`metadata` の `objectType`（`"TABLE"`）と `objectName`（`<名前空間>.<テーブル>`）はリンクを持つテーブルを、`link` は `<リンク名>` を示す（[エラー](api.ja.md#エラー)）。
-* 行の `DELETE` と、行の主キーを変える `UPDATE` は、その行を指しているリンク（構成列がすべて非 `NULL` でその主キーと一致する行）がどのテーブルにも残っていないことを確かめる。残っている場合はエラー（`DEPENDENTS_EXIST`）とする。`objectType` は `"LINK"` であり、`objectName` は残っているリンクを `<名前空間>.<テーブル>.<リンク名>` で示す。
+* 行の `DELETE` は、その行を指しているリンク（構成列がすべて非 `NULL` でその主キーと一致する行）がどのテーブルにも残っていないことを確かめる。残っている場合はエラー（`DEPENDENTS_EXIST`）とする。`objectType` は `"LINK"` であり、`objectName` は残っているリンクを `<名前空間>.<テーブル>.<リンク名>` で示す。
   * プログラムは、オブジェクトの削除と同じに扱う。指している子の行を先に消す（平坦な複合主キーを持つ多階層集約は、`WHERE root_id = $root_id` の主キー前方一致 `DELETE` で子の階層から順に消せる）。
 * 検査は `RESTRICT` の 1 種類だけとする。`CASCADE`、`SET NULL`、およびコミットまで遅らせる検査は持たない。
   * 理由：`CASCADE` は文が名指ししない別テーブルの行を暗黙に書き換え、書き込み量と OCC の読取範囲がスキーマ変更だけで予測不能に膨らむ（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。子や孫が大きく育つと、親の 1 行の削除が 1 つの文の書き込みの上限（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を超え、親を永久に消せなくなる。また、子のテーブルの `DELETE` 権限を持たないユーザーが、親の削除で子を消せてしまう。どのテーブルをどの順で消すかはアプリケーションのトランザクションに明示する。テーブル間の依存関係はスキーマ宣言の `LINK` にすべて表れるため、アプリケーションや外部の静的検査ツールで削除順を検証できる。
@@ -184,7 +184,7 @@ CREATE TABLE employees (
 
 * リンクの宣言（既定の `LINK` および `LINK ... ENFORCED`）は、暗黙の自動索引を一切作らない。物理的な単一列ビットマップ索引は、すべて明示的な `INDEX (<列>)` によってのみ作成・削除される（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)、[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。
 * **既定の非強制 `LINK` と索引：** 構成列への `INDEX (<列>)` は任意とする。選択リストで `<別名>.<リンク名>.<列>` や `.(...)` を引く読み取りは対象テーブルの `PRIMARY KEY` を使うため、子側の索引を必要としない。構成列やリンク先の条件（`WHERE t.<リンク>.<列> = ...`）で子オブジェクトを絞り込むクエリを高速化したい列にだけ `INDEX (<列>)` を宣言する（[索引の選び方](sql.ja.md#索引の選び方)）。
-* **強制リンク（`LINK ... ENFORCED`）の索引条件：** 親の削除・主キー更新時の `DEPENDENTS_EXIST` 検査を全件走査なしで行うため、`CREATE TABLE` および `ALTER TABLE ... ADD LINK ... ENFORCED` は構成列が次のいずれかを満たすことを必須とし、満たさない場合はエラー（`INVALID_REQUEST`）とする。この判定では、子のテーブルの `TENANT KEY` の列を構成列からも自分の主キーからも除いて比べる。`TENANT KEY` の列は 1 つのテナントの中で常に同じ値であり、索引で行を絞れないためである。たとえば構成列が `TENANT KEY` の列だけの `LINK workspace (workspace_id) TO workspaces ENFORCED` は、`INDEX (workspace_id)` なしで宣言できる。
+* **強制リンク（`LINK ... ENFORCED`）の索引条件：** 親の削除時の `DEPENDENTS_EXIST` 検査を全件走査なしで行うため、`CREATE TABLE` および `ALTER TABLE ... ADD LINK ... ENFORCED` は構成列が次のいずれかを満たすことを必須とし、満たさない場合はエラー（`INVALID_REQUEST`）とする。この判定では、子のテーブルの `TENANT KEY` の列を構成列からも自分の主キーからも除いて比べる。`TENANT KEY` の列は 1 つのテナントの中で常に同じ値であり、索引で行を絞れないためである。たとえば構成列が `TENANT KEY` の列だけの `LINK workspace (workspace_id) TO workspaces ENFORCED` は、`INDEX (workspace_id)` なしで宣言できる。
   1. **リンク全体の主キー前方一致：** リンクの構成列リスト `(c_1, ..., c_k)` が、そのテーブル自身の `PRIMARY KEY` の先頭 `k` 列と順序まで一致している場合。主キーそのものを索引として使うため、追加の `INDEX (<列>)` は要らない（例：上の `milestones` の `LINK project (project_id) TO projects ENFORCED` や、孫テーブル `PRIMARY KEY (invoice_id, line_no, tax_code)` の `LINK line (invoice_id, line_no) TO invoice_lines ENFORCED`）。
   2. **各構成列の単一列ビットマップ索引：** リンクの構成列リストが自テーブルの `PRIMARY KEY` の前方一致でない場合、そのリンクの**すべての構成列**（単一列の `PRIMARY KEY` 列を除く。その列は `PRIMARY_KEY` をそのまま使う）それぞれに、明示的な単一列ビットマップ索引 `INDEX (<列>)`（[索引](#索引)）が宣言されていること（`CREATE TABLE` 内での `LINK ... ENFORCED` と `INDEX (<列>)` の記述順は問わない）。
      * 注意：たとえば `PRIMARY KEY (project_id, id)` のテーブルに `LINK milestone (project_id, milestone_no) TO milestones ENFORCED` を宣言する場合、リンク全体は主キーの前方一致ではないため、先頭列と重なる `project_id` にも `milestone_no` にも `INDEX` が要る。これにより、`milestones` の 1 行削除時の検査を 2 本のビットマップの交差だけで行える。

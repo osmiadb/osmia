@@ -33,6 +33,7 @@ func FuzzParse(f *testing.F) {
 		"CANCEL ON orders.payment_timers RECEIPT $receipt",
 		"CANCEL ON orders.payment_timers NAMED 'order:123:expire'",
 		"INSERT INTO t (a, b) VALUES (1, 'x'), ($p1, X'00') ON CONFLICT (a) DO UPDATE SET b = excluded.b WHERE t.a > 0 RETURNING *",
+		"INSERT INTO t (a) SELECT u.a FROM unnest($rows) AS u(a INT64) ON CONFLICT (a) DO NOTHING ON ROW ERROR SKIP RETURNING a",
 		"START JOB INSERT INTO t (id, n) SELECT * FROM u ON CONFLICT DO NOTHING",
 		"START JOB UPDATE t SET a = a + 1 WHERE b IS NULL",
 		"DELETE FROM dead_letters(w) WHERE t < NOW() - INTERVAL '1 day' RETURNING id;",

@@ -71,7 +71,7 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
 * 対象は、1 つのテーブルである。Stream、Consumer、Queue、Schedule、および `dead_letters()` には使えない。
 * `WHERE` と `SET` の中に、他のテーブルを読むサブクエリ、パラメータ（`$<名前>`）、および [`OPTIONAL`](sql.ja.md#オプショナルな条件と代入optional) を書ける（ただし `START JOB [CROSS TENANT] UPDATE ...` で登録時にすべての `SET` 代入項が省略された場合は、何も書き換えないジョブを作らないため `INVALID_REQUEST` とする）。`WHERE` は省略できる。
 * 次のものは、書けない。
-  * 主キーの列および `TENANT KEY` の列への代入。主キーが変わると、まだ処理していない範囲へ動いて 2 回処理されるためである。
+  * 主キーの列および `TENANT KEY` の列への代入（通常の `UPDATE` と同じく `INVALID_REQUEST`。[主キー](tables.ja.md#主キー)）。
   * 対象のテーブル自身を読むサブクエリと `WITH`。結果が、塊の境目によって変わるためである。
   * `RETURNING`。
 * `INSERT ... SELECT` の規則は、[バックグラウンドの `INSERT ... SELECT`](#バックグラウンドの-insert--select)にある。それ以外の `INSERT` と、`EMIT` には、`START JOB` を付けられない。
@@ -99,7 +99,6 @@ START JOB DELETE FROM audit_logs WHERE created_at < NOW() - INTERVAL '90 days';
 | 行を足した（新しいテナントの行を含む） | そのテナントと主キーの位置が、まだ処理していない範囲にあれば、処理する。処理が済んだ範囲にあれば、処理しない |
 | 行を消した | 処理しない |
 | 行を書き換えた | その行の塊が読んだ時点の状態に、文を当てる |
-| 主キーを書き換えた | 古い主キーの行が消え、新しい主キーの行が足された、とみなす |
 | 特定のテナントに `PURGE TENANT` を実行した | 全テナント横断の DML のジョブは止まらない。そのテナントの未処理の行は消えているため処理されず、実行中だったそのテナントの塊があれば競合してやり直したうえで飛ばす。そのテナントで一時停止または失敗していたジョブを再開した場合も、そのテナントを飛ばして次へ進む |
 
 * `NOW()` は、すべての塊で、ジョブを登録したコミットの時刻を返す。条件の境目が、ジョブの途中で動かないようにするためである。`uuidv7()` と `uuidv4()` は、行ごとに新しい値を返す。
@@ -153,7 +152,7 @@ FROM customers;
   * 入れる先のテーブルを読むこと。読む元と入れる先が同じオブジェクトである文を含む。入れた行を、後の塊が読むためである。
   * 最上位の `GROUP BY`、`HAVING`、集計関数、`DISTINCT`、`ORDER BY`、`LIMIT`、`UNION`。結果が、塊の境目によって変わるためである。サブクエリの中には、書ける。
   * `VALUES`。分ける行が、ないためである。
-  * `RETURNING`、`last_insert_value()`。
+  * `RETURNING`、`last_insert_value()`、[`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip)。
 * 実行の前に確かめる方法は、`UPDATE` と `DELETE` のジョブと同じである（[書ける文](#書ける文)）。
 
 ### 読む元と入れる先

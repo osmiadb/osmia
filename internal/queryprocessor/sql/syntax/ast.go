@@ -677,9 +677,10 @@ type Insert struct {
 	// empty.
 	Columns []*Ident
 	// The statement has either Values or Query.
-	Values     [][]Expr
-	Query      *Query
-	OnConflict *OnConflict
+	Values         [][]Expr
+	Query          *Query
+	OnConflict     *OnConflict
+	OnRowErrorSkip bool
 	// Returning is nil when the statement has no RETURNING.
 	Returning []*SelectItem
 }

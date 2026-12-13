@@ -1,6 +1,6 @@
 # SQL
 
-この文書は、OsmiaDB の SQL の構文の記法、字句規則、書ける文の全体像と送り方、標準 SQL のスコープ、実行規則、`EXPLAIN`、文の結果と `assert`、および `upsert` を定める。各機能の構文の詳細は、それぞれの仕様書にある。
+この文書は、OsmiaDB の SQL の構文の記法、字句規則、書ける文の全体像と送り方、標準 SQL のスコープ、実行規則、`EXPLAIN`、文の結果と `assert`、`upsert`、および行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）を定める。各機能の構文の詳細は、それぞれの仕様書にある。
 
 ## 構文の記法
 
@@ -28,7 +28,7 @@
 
 予約語の一覧は [`defs/reservedwords.txtpb`](../../defs/reservedwords.txtpb) にある。予約語は、引用符で囲まなければ名前に使えない。
 
-* 一覧にない語は、キーワードであっても名前に使える。`EMIT` や `VISIBLE` のような OsmiaDB 独自の文のキーワードは、書かれた位置で見分ける。
+* 一覧にない語は、キーワードであっても名前に使える。`EMIT`、`VISIBLE`、`OPTIONAL`、`SWITCH`、および `ON ROW ERROR SKIP` の `ROW`・`ERROR`・`SKIP` のような OsmiaDB 独自の文や句のキーワードは、書かれた位置で見分ける。
 * 引用符で囲んだ名前は、キーワードとして扱わない。
 * 予約語を増やすことは、互換性を壊す変更として扱う（[互換性](operations.ja.md#互換性)）。
 * `INNER`、`JOIN`、`LEFT`、`OFFSET` は、文法のどこにも現れない（[SQL のスコープ](#sql-のスコープ)。`CROSS` はテナント横断読み取りを明示する最上位の `CROSS TENANT <query>` と全テナント横断 DML ジョブの `START JOB CROSS TENANT ...` にだけ現れ、`CROSS JOIN` は持たない）。それでも予約語に残す。外した後で構文を足すと、予約語を増やすことになるためである。
@@ -76,7 +76,7 @@ SQL の構文は、OLTP とアプリ内蔵の時系列集計（管理画面・�
 | サブクエリ（`IN`、`EXISTS`、1 列および 2 列以上のスカラーサブクエリ、`ARRAY(<query>)`。相関するものを含む） | 採用。相関を外して結合に書き換えるような最適化はしない（[入れ子の結果](expressions.ja.md#入れ子の結果)） |
 | `WITH`（共通テーブル式） | 再帰しないものだけを採用。木構造は、経路を列に持つ（materialized path）などの設計で表す |
 | `UNION` / `UNION ALL`、`INSERT ... SELECT`、`RETURNING`（`INSERT`、`UPDATE`、`DELETE`） | 採用 |
-| upsert（`INSERT ... ON CONFLICT`） | 採用（下記） |
+| upsert（`INSERT ... ON CONFLICT`）と一括書き込みの行単位エラー捕捉（`ON ROW ERROR SKIP`） | 採用（下記） |
 | `EXPLAIN` | 採用（[`EXPLAIN`](#explain)） |
 | ウィンドウ関数、再帰する `WITH`、`MERGE` | 持たない |
 | `UPDATE ... FROM`、`DELETE ... USING` | 持たない。サブクエリで書く |
@@ -250,7 +250,7 @@ EXPLAIN UPDATE orders SET customer_name = $customer_name WHERE customer_id = $cu
 * **行にする読み取り（走査パスと `TX_CONFLICT` 項目の対応）：** 行にするのは、ストレージのキー範囲を走査するすべての読み取りである。`object_type` は常に `UPPER_SNAKE_CASE` のカタログオブジェクト種別（`'TABLE'`、`'STREAM'`、`'QUEUE'`、`'CONSUMER'`、または `'SCHEDULE'`）だけを返し、走査する索引や副空間の違いは `key_type` で直交して表す。すなわち、テーブル（`object_type = 'TABLE'`、`key_type` は `'PRIMARY_KEY'`・`'UNIQUE'`・`'INDEX'`）、`FROM <stream>`（`object_type = 'STREAM'`、`key_type = 'EVENT_SEQ'`）、`scheduled_events(<stream|queue>)`（`object_type` は `'STREAM'` または `'QUEUE'`、`key_type = 'VISIBLE_AT'`）、`dead_letters(<consumer|queue|schedule>)`（`object_type` は `'CONSUMER'`、`'QUEUE'`、または `'SCHEDULE'`、`key_type = 'DEAD_LETTERED_AT'`。`REDRIVE FROM dead_letters()` と `DELETE FROM dead_letters()` の読み取りを含む）、ならびに `Query` RPC および読み取り専用トランザクション専用の `unsettled_events(<consumer|queue|schedule>)`（`object_type` は `'CONSUMER'`、`'QUEUE'`、または `'SCHEDULE'`、`key_type` は `'ORDERING_KEY'`・`'DELIVERY_STATE'`・`'EVENT_SEQ'` のいずれか。[未決着イベントを読む](consumers.ja.md#未決着イベントを読む)）および `completed_events(<consumer|queue|schedule>)`（`object_type` は `'CONSUMER'`、`'QUEUE'`、または `'SCHEDULE'`、`key_type = 'COMPLETED_AT'`）である（トランザクション内で実行できる読み取りの行は、[競合の条件](transactions.ja.md#競合の条件)および[エラー](api.ja.md#エラー)の `TX_CONFLICT` メタデータと 1 対 1 で一致する。実装する Milestone で [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb) に反映し、`key_type` から `'TIME_INDEX'` を除く）。行にしないのは、`system.*` システムビューと `unnest` だけである。
 * 走査しない点検査のうち、`INSERT` がキー不在を読んだとみなす読み取りや `NAMED` イベントの名前の点読み取りは行にしない（[エラー](api.ja.md#エラー)）。
 * パス（[リンクをたどる](expressions.ja.md#リンクをたどる)）は、行を読むリンク段（例：`t.<リンク>`）ごとに、その段の対象テーブルで使うキーおよび単一列索引の行（同じ段で非主キー列の取得と `WHERE` / `ORDER BY` の単一列索引を併せて使う場合は、上の規則どおり `PRIMARY_KEY` の後に `key_name` 順の `'INDEX'`）を返す。強制リンク（`LINK ... ENFORCED`）で参照先の主キー列だけをたどる段（`t.project.id` や `t.project.(id)`）は対象テーブルを読まないため行を返さないが、既定の非強制 `LINK`（`ENFORCED` なし）では主キー列だけへたどる段も対象テーブルの主キー存在を確認するため `PRIMARY_KEY` の行を返す。パスの行は、パスが始まる読み取りの行のすぐ後に置き、1 つの読み取りから始まる異なるリンク段は文に初めて現れる順に並べる。なお、リンクをまたぐ `WHERE` や `ORDER BY` がある場合、起点側の読み取り（`path = 't'`）にもそのリンクが使うキー（主キー前方一致なら `PRIMARY_KEY`、そうでなければ各構成列の `'INDEX'`。ただし単一列の主キー列を含む場合はその列に `PRIMARY_KEY`）が含まれる。
-* 強制リンクの検査の読み取り（[リンクの検査](tables.ja.md#リンクの検査)）も、走査しなくても、行にする。検査の行は、他のすべての行の後に置く。親の `DELETE` や主キー更新で子のテーブルの強制リンクを検査するときは、そのリンクが主キー前方一致なら `PRIMARY_KEY`（`range_columns` はリンクの構成列）の 1 行を、そうでなければ各構成列の `'INDEX'`（`range_columns` はその列。単一列の主キー列を含む場合はその列のみ `PRIMARY_KEY`）を `key_name` 順に返す。検査の読み取りも、競合の判定に入るためである（既定の非強制 `LINK` は検査を行わないため検査の行を返さない）。
+* 強制リンクの検査の読み取り（[リンクの検査](tables.ja.md#リンクの検査)）も、走査しなくても、行にする。検査の行は、他のすべての行の後に置く。親の `DELETE` で子のテーブルの強制リンクを検査するときは、そのリンクが主キー前方一致なら `PRIMARY_KEY`（`range_columns` はリンクの構成列）の 1 行を、そうでなければ各構成列の `'INDEX'`（`range_columns` はその列。単一列の主キー列を含む場合はその列のみ `PRIMARY_KEY`）を `key_name` 順に返す。検査の読み取りも、競合の判定に入るためである（既定の非強制 `LINK` は検査を行わないため検査の行を返さない）。
 * 行にする読み取りがない文では、0 行を返す。
 * 結果の列の一覧は [`defs/systemviews.txtpb`](../../defs/systemviews.txtpb)（`EXPLAIN`）にある。
 
@@ -285,14 +285,15 @@ EXPLAIN SELECT e.name,
 * トランザクションの各ステップ（`SqlStep`）では、件数を `StepResult` の `count` で返し、行を `rows` で返す。`Query` RPC は、行だけを返す。`StartJob` RPC は件数も行も持たず、`StartJobResponse.job_id`（`UUID` の標準形式文字列）と `replayed`（`bool`）を返す（[登録](jobs.ja.md#登録)）。`ControlJob` RPC は件数も行も持たず、操作完了時点のジョブ状態 `ControlJobResponse.state`（[`system.jobs`](system-views.ja.md#systemjobs) の `state` と同じ文字列）と、その呼び出しで実際に状態が遷移したかどうかを表す `changed`（`bool`）を返す（[状態と操作](jobs.ja.md#状態と操作)）。`Control` RPC は行を返さず、`ControlResponse.count`（[`DROP OUTBOX`](streams.ja.md#outbox-の一時停止と手動破棄) は破棄したイベント件数、それ以外の運用制御の文は `0`）と `changed`（`DROP OUTBOX` では `count >= 1` のとき `true`・`0` 件のとき `false`、それ以外の運用制御の文ではその呼び出しで実際に状態が変化したとき `true`・すでに目標の状態にあったとき `false`）を返す（実装する Milestone で [`proto/osmia/v1/database_service.proto`](../../proto/osmia/v1/database_service.proto) に反映する）。
 * 文ごとの件数と行の定義は [`defs/statements.txtpb`](../../defs/statements.txtpb) にある。
 
-* `INSERT` の `DO NOTHING` と `DO UPDATE` は、[upsert](#upsert)にある。
+* `INSERT` の `DO NOTHING` と `DO UPDATE` は[upsert](#upsert)に、`INSERT`（テーブルおよび [`dead_letters()`](consumers.ja.md#直接投入)）と [`EMIT`](streams.ja.md#emit) の `ON ROW ERROR SKIP` は[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](#行単位エラーの捕捉とスキップon-row-error-skip)にある。`DO NOTHING`・`DO UPDATE ... WHERE` 不一致・`EMIT` の `ON CONFLICT IGNORE`・および `ON ROW ERROR SKIP` によってスキップされた入力行やイベントは、`StepResult.count` にも `RETURNING` の `rows` にも含めない（実装する Milestone で [`defs/statements.txtpb`](../../defs/statements.txtpb) に反映する）。
+* **入力位置に対応する `RETURNING` の行番号（`StepResult.returned_row_indices`）：** 入力要素の `0..N-1` と 1 対 1 に対応する形（**Row-Indexed**。[行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）](#行単位エラーの捕捉とスキップon-row-error-skip)）の `INSERT`（テーブルおよび `dead_letters()`）または `EMIT` に `RETURNING` を付けた場合は、`ON ROW ERROR SKIP` の有無にかかわらず `StepResult.returned_row_indices`（`repeated uint32`）に `StepResult.rows` の各行が対応する元の入力位置（0 始まり、厳密単調増加、`len(rows) == len(returned_row_indices)`）を返す。これにより、`ON CONFLICT DO NOTHING`・`ON CONFLICT ... DO UPDATE WHERE ...`・`EMIT ... ON CONFLICT IGNORE`・`ON ROW ERROR SKIP` のいずれで途中の行がスキップされても、結果の各行に自動採番や `_event_id`・`_receipt` が元のどの入力要素に対応するかを入力データのダミー列なしに一意に復元できる。Row-Indexed でない `INSERT ... SELECT` / `EMIT ... FROM`（`VALUES` も `FROM` も持たない単発の `EMIT` を含む）、および `INSERT` / `EMIT` 以外のすべての文（`SELECT`、`UPDATE ... RETURNING`、`DELETE ... RETURNING`、`REDRIVE ... RETURNING` を含む）では、`returned_row_indices` は常に空とする。
 * 結果の列のうち、`AS` がないものの列名は、列への参照、単純な `.` チェーン `a.b.c`（既定名 `c`）、および複数項目射影 `a.b.(...)`（既定名 `b`）ではその末尾の名前とし（[リンクをたどる](expressions.ja.md#リンクをたどる)）、それ以外の式では空の文字列とする。任意の演算式の字面から名前を作ると、同じ意味の文でも書き方によって名前が変わるためである。
 * `UPDATE` では、値が変わらなかった行（すべての `SET` 項目が [`OPTIONAL`](#オプショナルな条件と代入optional) で省略された場合を含む）も数える。`WHERE version = $version` のような条件で対象行が存在・一致したかどうかを、件数で確かめられるようにするためである。
 
 ### `assert`
 
 * `assert` は、トランザクションの各ステップ（`SqlStep`）が返す件数（`StepResult.count`）に付ける条件である。条件は `count_eq`（ちょうど n）、`count_min`（n 以上）、`count_max`（n 以下）のどれか 1 つとする。
-* `assert` は、そのステップの文を実行した時点の `count` で判定する。
+* `assert` は、そのステップの文を実行した時点の `count`（[`ON ROW ERROR SKIP`](#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文では、エラーでスキップされた行を除いて実際に受理された件数）で判定する。
 * 件数が条件を満たさなければ、トランザクション全体をアボートする（`ASSERTION_FAILED`）。
 * 件数を持たない SQL 文（`TRUNCATE TABLE`、`PURGE TENANT` など、[`defs/statements.txtpb`](../../defs/statements.txtpb) で `count` を持たない文）のステップに `assert` を付けた場合は、エラー（`INVALID_REQUEST`）とする。
 * この判定は、ステップを実行した後に、その結果で行う。そのため、ステップそのものが失敗した場合は、そのエラーを返す。件数を持つかどうかを実行結果で決めれば、文の種類から決める規則を別に持たなくてよいためである。
@@ -312,5 +313,61 @@ RETURNING value;
 * 衝突を判定する列は、`DO NOTHING` のときだけ省略できる。省略すると、どのユニーク制約で衝突しても無視する。
 * `DO UPDATE SET` の式で、既存の行の列とも `excluded` の列とも読める列名には、テーブル名か `excluded` を付ける。付けない場合は、エラー（`INVALID_REQUEST`）とする。どちらの行を読むかを取り違えないようにするためである。
 * 挿入しようとした行は、衝突して `DO UPDATE` を実行する場合も、テーブルの行として正しくなければならない。`NULL` を許さない列をすべて与え、`CHECK` 制約を満たす。そうでなければ、文はエラーとなる。行が存在するかどうかで、文が失敗するかどうかが変わらないようにするためである。この行に[自動採番](tables.ja.md#自動採番)で与えた番号は、欠番になる。
-* 1 つの `INSERT` 文の中で同じキーの行を複数回更新しようとした場合は、エラー（`INVALID_REQUEST`）とする。
+* 1 つの `INSERT` 文の中で同じキーの行を複数回更新しようとした場合は、エラー（`INVALID_REQUEST`）とする（[`ON ROW ERROR SKIP`](#行単位エラーの捕捉とスキップon-row-error-skip) を指定した場合の扱いは次節にある）。
 * 返す件数は、[文の結果](#文の結果)にある。
+
+## 行単位エラーの捕捉とスキップ（`ON ROW ERROR SKIP`）
+
+```sql
+INSERT INTO <テーブル> (<列>, ...)
+  { VALUES (<式>, ...), ... | <SELECT クエリ> }
+  [ON CONFLICT ...]
+  [ON ROW ERROR SKIP]
+  [RETURNING <列>, ...];
+```
+
+```sql
+-- 妥当な行だけを挿入・更新して確定し、違反した行の位置と理由を StepResult.row_errors で受け取る
+INSERT INTO customers (id, email, age)
+SELECT CAST(u.id AS UUID), u.email, u.age
+FROM unnest($rows) AS u(id STRING, email STRING, age INT64)
+ON CONFLICT (email) DO UPDATE SET age = excluded.age
+ON ROW ERROR SKIP
+RETURNING id;
+
+-- 複数イベントの一括発行で、不正なイベントだけをスキップして残りを発行する
+EMIT INTO billing.invoice_notices (invoice_id, send_delay)
+VALUES (CAST(u.invoice_id AS UUID), u.send_delay)
+VISIBLE AFTER u.send_delay
+FROM unnest($notices) AS u(invoice_id STRING, send_delay INTERVAL)
+ON ROW ERROR SKIP
+RETURNING _event_id, _receipt;
+```
+
+通常、1 つの文の中で 1 行でも式の評価や制約に違反すると、その文とトランザクション全体が最初の 1 件のエラーで即座にアボートする。CSV・JSONL の一括取り込みやエッジからのバッチ同期で、1 回の実行で全入力行のエラーを集めたい場合や、妥当な行だけを確定して違反行を呼び出し側へ返したい場合は、文に `ON ROW ERROR SKIP` を明示する（[`INSERT INTO dead_letters()`](consumers.ja.md#直接投入) と [`EMIT`](streams.ja.md#emit) の構文はそれぞれの節にある）。
+
+* **書ける文の形（Row-Indexed の条件）：**
+  * `ON ROW ERROR SKIP` を書けるのは、データトランザクション（`ExecuteTx` および `Transaction`、`CommitTx.steps` を含む）で送る次の **Row-Indexed** な文だけである。入力の `0` 番目から `N - 1` 番目までの要素が静的に一意に定まる形に限定することで、`RowError.row_index` と `StepResult.returned_row_indices` が常にリクエストの入力位置を曖昧さなく指すようにする（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
+    1. **`INSERT`（テーブルおよび `dead_letters()`）：** 入力が `1` 組以上の `VALUES (<式>, ...), ...` である形、または `WITH`・`DISTINCT`・`WHERE`・`GROUP BY`・`HAVING`・集計関数・集合演算（`UNION` / `UNION ALL`）・`ORDER BY`（[`ORDER BY SWITCH`](#動的な並べ替えorder-by-switch) を含む）・`LIMIT` のいずれも持たない単独 1 項目の `SELECT ... FROM unnest($<名前>) [AS ...]` である形。
+    2. **`EMIT`（同期 `EMIT INTO` および非同期 `EMIT ASYNC INTO`）：** `FROM` を持たず `1` 組以上の `(<列>, ...) VALUES (<式>, ...), ...` を持つ形、または `VALUES` を省略もしくは `1` 組だけ持ち `WHERE` と `ORDER BY`（`ORDER BY SWITCH` を含む）を持たない単独 1 項目の `FROM unnest($<名前>) [AS ...]` を持つ形。
+  * Row-Indexed の条件を満たさない `INSERT ... SELECT` や `EMIT ... FROM`（テーブルを読むクエリ、`WHERE` や `ORDER BY` 付きの `FROM unnest(...)`、`VALUES` も `FROM` も持たない単発の `EMIT` を含む）、およびバックグラウンドジョブの `START JOB [CROSS TENANT] INSERT ...` に `ON ROW ERROR SKIP` を書いた場合は、エラー（`INVALID_REQUEST`）とする（`INSERT` と `EMIT` 以外の文には文法上書けず、`SQL_SYNTAX` となる）。
+* **リクエスト・パラメータの事前検査と捕捉対象の境界：**
+  * リクエストメッセージの復号、および `params` マップ全体の静的型検査（`$<名前>` の型単一化、`unnest($<名前>)` に渡す `Array(Struct(...))` の要素や非 `Nullable` フィールドの型整合、`AS STRING` の[テナント型](types.ja.md#テナント型)パラメータの文字種・長さ検査など）は、文の実行を始める前に一括で行う（[実行規則](#実行規則)）。これらに違反した場合は、[どの入り口でも同じに見せる](errors-and-logs.ja.md#どの入り口でも同じに見せる)規則を保つため、`ON ROW ERROR SKIP` の有無にかかわらず文全体をそのエラーで失敗させる。未検証の外部入力を行単位で検証・スキップしたい場合は、`unnest($<名前>)` のフィールドを `STRING`・`JSON`・`Nullable(...)` で受け取り、SQL の `CAST` や列制約で検証する。
+  * **捕捉してスキップするエラー（当該入力要素に固有の SQL 実行時エラー）：**
+    * 式・`CAST`・関数の評価エラー（`INVALID_VALUE`、`VALUE_OUT_OF_RANGE`、および `limit = "computed_value"` の `SIZE_LIMIT_EXCEEDED`）
+    * 行・イベントの値の構築、大きさ上限、および時刻指定範囲の違反（`INVALID_VALUE`［`AS STRING` テナント型への `CAST`、ヘッダ、`NAMED` の名前、`dead_letters()` システム列、`VISIBLE AT` / `VISIBLE AFTER` の範囲超過を含む］、`VALUE_OUT_OF_RANGE`、`TENANT_MISMATCH`、ならびに `limit` が `"row"` または `"event"` の `SIZE_LIMIT_EXCEEDED`）
+    * 列・制約・強制リンク・予約名・削除フックの違反（`NOT_NULL_VIOLATION`［[`non_null(<式>)`](expressions.ja.md#null-の剥がしnon_null) を含む］、`CHECK_VIOLATION`、`UNIQUE_VIOLATION`、`REFERENCE_VIOLATION`、`NAMED_EVENT_EXISTS`、および削除フックの[書き込み時の検証](tables.ja.md#宣言の規則-1)で起きる行エラー）
+  * **捕捉せず文・トランザクション全体を失敗させるエラー：**
+    * 構文・バインド・権限・遮断・対象不在・パラメータのエラー（`SQL_SYNTAX`、`INVALID_REQUEST`、`TYPE_MISMATCH`、`OBJECT_NOT_FOUND`、`PERMISSION_DENIED`、`UNAUTHENTICATED`、`TENANT_FENCED`）
+    * 文・トランザクション・容量・環境の制限や競合・内部異常（`TX_TOO_LARGE`、`SNAPSHOT_EXPIRED`、`limit` が `"statement_memory"`・`"request"`・`"response"`・`"shared_data_size"` の `SIZE_LIMIT_EXCEEDED`、`BUFFER_FULL`、`TENANT_QUOTA_EXCEEDED`、`DISK_FULL`、`TX_CONFLICT`、`QUERY_KILLED`、`CANCELLED`、`DEADLINE_EXCEEDED`、`LEADER_UNAVAILABLE`、`SERVER_BUSY`、`ASSERTION_FAILED`、`INTERNAL`）
+* **行ごとの評価順序と無副作用性：**
+  * **入力順の決定論的処理と無副作用性：** 入力位置 `0, 1, ..., N - 1` の昇順に処理する。行 `i` で捕捉対象のエラーが起きた場合、その行はテーブル・一意制約・単一列ビットマップ索引・内部の Row ID・Stream / Queue / Outbox のイベントバッファに一切副作用を残さず（ただし、失敗より前に評価された `DEFAULT`・選択リスト・`DO UPDATE` 内で消費した `AUTO_INCREMENT` の番号は[自動採番](tables.ja.md#自動採番)の規則どおり欠番となり、`last_insert_value()` は最後に受理された行が採番した値だけを保持する）、`StepResult.row_errors` に `RowError`（`row_index = i`、`reason`、`message`、および `stepIndex` と `rowIndex` を除くその `reason` の `metadata`。[gRPC サービス定義](api.ja.md#grpc-サービス定義)）を 1 件追加して次の行 `i + 1` へ進む。1 つの行が複数の規則に違反する場合は最初に見つかった 1 件だけを記録し、`StepResult.row_errors` は `row_index` の厳密単調増加順（各入力位置につき高々 1 件）となる。スキップ判定のために読んだ主キー・ユニーク制約・強制リンク・予約イベント名のキーや範囲はトランザクションの読んだ範囲（[競合の条件](transactions.ja.md#競合の条件)）に残し、直列化可能性を守る。全行がスキップされた場合（`count = 0`、`rows` 空、`len(row_errors) == N`）も、文としては成功となる。
+  * **`ON CONFLICT` および `NAMED ... ON CONFLICT` との組み合わせ：**
+    * `ON CONFLICT [ (<列>, ...) ] DO NOTHING` および `EMIT ... NAMED ... ON CONFLICT IGNORE` で衝突により無視された行は正常なスキップであり、`count`・`rows`・`returned_row_indices`・`row_errors` のいずれにも含めない（ただしテーブルへの `INSERT` では、[upsert](#upsert)と同じく衝突判定より前に挿入候補行の式・`NOT NULL`・`CHECK` 制約を検証するため、それらに違反した行は `row_errors` に記録する）。
+    * `ON CONFLICT (<列>, ...) DO UPDATE` では、同じ文の中で先行する受理行が挿入または更新した既存の主キー行に対して後続行が 2 回目の衝突を起こした場合（`DO UPDATE` の `WHERE` 条件を評価する前に判定する）、厳格モードの `INVALID_REQUEST` で文全体を止めず、その後続行を `ON CONFLICT` 対象制約の `UNIQUE_VIOLATION` として `row_errors` に記録してスキップする。`DO UPDATE` の `WHERE` 条件が `FALSE` または `UNKNOWN` となって更新しなかった衝突行は、既存行を更新していないため `count`・`rows`・`returned_row_indices`・`row_errors` のいずれにも含めず、さらに後の行がその既存行を 1 回更新することも妨げない。`DO UPDATE` 適用後の行が他の制約・強制リンク・削除フック検証に違反した場合は、更新前の行の状態を保ったまま当該入力行を `row_errors` に記録してスキップする。
+  * **式評価のスナップショットと `LINK ... ENFORCED` の逐次検証：**
+    * `VALUES` または `SELECT ... FROM unnest($<名前>)` の式がサブクエリもリンクパスも含まない場合は、入力行 `0..N-1` を 1 行ずつ評価・検証・適用する。サブクエリまたはリンクパスを含む場合は、同じ文の先行受理行によってサブクエリ等の読み取り結果が変わらないよう、① 文開始時点（同じトランザクションの先行ステップの書き込みを含む）の状態の上で全入力行 `0..N-1` の式を順に評価して式段階の `RowError` を記録し、② 通過した候補行（文の作業メモリに数える。[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）を入力位置の昇順で対象へ検証・適用して制約段階の `RowError` を記録し、両者を `row_index` の昇順で統合する。
+    * `ON ROW ERROR SKIP` を付けたテーブルへの `INSERT` では、`LINK ... ENFORCED` の参照先存在検査を文末一括ではなく各候補行の適用時に即座に行う。参照先の主キーが、スナップショット・同じトランザクションの先行ステップ・同じ文の先行受理行 `0..i-1`・または行 `i` 自身の主キー（自己参照）のいずれかに存在すれば通過し、存在しなければ行 `i` を `REFERENCE_VIOLATION` としてスキップする（そのため、厳格モードと異なり同じ文の後方行 `row 0 -> row 1` への前方参照は `row 0` が `REFERENCE_VIOLATION` となる。同一テーブル内の循環を一括投入する場合は、親行を先に並べるか `ON ROW ERROR SKIP` を付けない通常の `INSERT` を使う）。
+* **部分確定と全件成功（All-or-Nothing）検証の使い分け：**
+  * **部分確定（妥当な行だけをコミットし、失敗行を返す）：** `ExecuteTx`（`dry_run = false`）または対話型 `Transaction` で `ON ROW ERROR SKIP` 付きの文を実行してコミットする。
+  * **全件成功時のみコミットし、1 行でも失敗があればロールバックして全行のエラーを返す：** 事前の検査だけを行う場合は `ExecuteTx(dry_run = true)` で `ON ROW ERROR SKIP` 付きの文を送る。検証から確定までを 1 つのトランザクションで完結させる場合は、対話型 `Transaction` の中で `ON ROW ERROR SKIP` 付きの文を実行し、`StepResult.row_errors` が空ならコミット・非空ならロールバックする（`ON CONFLICT DO NOTHING` 等を含まず受理件数が入力件数 $N$ と一致すべき文では、同じ `ON ROW ERROR SKIP` 付き SQL を `dry_run = true` で検証した後、`SqlStep.assert` に `count_eq = N` を付けて `dry_run = false` で送ることもできる）。

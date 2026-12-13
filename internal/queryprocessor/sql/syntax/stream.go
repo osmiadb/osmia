@@ -87,10 +87,11 @@ type Emit struct {
 	// From is nil when the statement has no FROM. Where, OrderBy, and
 	// OrderSwitch are nil when the statement does not have them; they come
 	// only with From.
-	From        *From
-	Where       Expr
-	OrderBy     []*OrderItem
-	OrderSwitch *OrderSwitch
+	From           *From
+	Where          Expr
+	OrderBy        []*OrderItem
+	OrderSwitch    *OrderSwitch
+	OnRowErrorSkip bool
 	// Returning is nil when the statement has no RETURNING.
 	Returning []*SelectItem
 }
@@ -369,6 +370,9 @@ func (p *parser) emit() *Emit {
 		}
 		e.OrderBy, e.OrderSwitch = p.orderBy()
 	}
+	if p.isKeyword("ON") && isWord(p.peekAt(1), "ROW") {
+		e.OnRowErrorSkip = p.onRowErrorSkip()
+	}
 	e.Returning = p.returning()
 	items := 0
 	if e.From != nil {
@@ -395,7 +399,8 @@ func (p *parser) visibility() *Visibility {
 		return v
 	}
 	v.Named = p.expr()
-	if p.acceptKeyword("ON") {
+	if p.isKeyword("ON") && !isWord(p.peekAt(1), "ROW") {
+		p.advance()
 		p.expectKeyword("CONFLICT")
 		switch {
 		case p.acceptKeyword("IGNORE"):

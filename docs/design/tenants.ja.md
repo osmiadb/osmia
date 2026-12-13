@@ -262,7 +262,7 @@ WHERE active = TRUE;
 * 横断の読み取り権限は、文が参照する `TENANT` オブジェクトが宣言するすべてのテナント型に対する `CROSS TENANT SELECT`（および各オブジェクトの `SELECT`）、ならびに横断対応の `system.*` ビューを参照する場合は `monitor` または `admin` ロールである（[権限](security.ja.md#権限)、[システムビューの閲覧範囲](security.ja.md#システムビューの閲覧範囲)）。1 つでも足りなければエラー（`PERMISSION_DENIED`）とし、対象を黙って絞ることはしない。
 * **横断 `Query` における相関サブクエリの規則：** `CROSS TENANT` クエリの中で `TENANT KEY` テーブルを読む相関サブクエリ（選択リストや `WHERE` のスカラーサブクエリ、`EXISTS`、`IN (SELECT ...)`、`ARRAY(SELECT ...)`）を書く場合、内側の対象の `TENANT KEY` 列が、そのサブクエリの `WHERE` 句の最上位の `AND` 項で外側の式（同じテナント型）と `=` で結ばれていなければならない（例：`WHERE inner_tbl.shop = outer_row.shop AND ...`）。満たさない相関サブクエリは、外側 1 行ごとに全シャード走査が走るのを構造的に防ぐためエラー（`INVALID_REQUEST`）とする。`tenant` を指定した `Query` では内側も同じ単一テナントに固定されるため不要であり、`SHARED` テーブルを読む相関サブクエリは各ノードのローカル `RefKV` 読み取りなのでこの制約を受けない。
 * 単一テナントのデータやイベントを対象とするすべての直接読み書き・決着・リース延長・単一テナント購読・ジョブ操作（単一テナントの `SELECT` とページング、`PURGE TENANT`、`FENCE TENANT`、`UNFENCE TENANT`、`TRUNCATE TABLE`、`TRUNCATE STREAM`、`TRUNCATE QUEUE`、同期 `EMIT INTO`、`CANCEL`、決着、`Extend`、`SubscribeInit.tenant` を指定した単一テナントの `Consume`、`INSERT INTO dead_letters()`、`REDRIVE`、`DELETE FROM dead_letters()`、`SEEK CONSUMER`、単一テナントの `StartJob` による DML ジョブ登録と `ControlJob` によるその状態操作）は、リクエストの `tenant` で対象テナントを指定して送る。これにより、入口ノードはリクエスト開始時に `tenant` だけで担当 Tenant Shard を一意に決められる（[クライアントからの接続](high-availability.ja.md#クライアントからの接続)）。
-* `TENANT KEY` の列の値は、`UPDATE` で変更できない。変更しようとした場合はエラー（`INVALID_REQUEST`）とする。
+* `TENANT KEY` の列の値は、`UPDATE` および `INSERT ... ON CONFLICT DO UPDATE` で変更できない。`SET` の左辺に指定した場合は、実行時の値にかかわらずエラー（`INVALID_REQUEST`）とする（主キーの列も同じである。[主キー](tables.ja.md#主キー)）。
 * `PURGE TENANT` の対象となるデータはすべて 1 つの Tenant Shard に存在するため、シャードをまたぐ 2 相コミットなしで 1 シャード内のトランザクションとして確定する。
 
 ### テナント ID を指定したトランザクションの文

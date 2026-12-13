@@ -23,6 +23,7 @@ func TestStartJobBindsItsStatement(t *testing.T) {
 		{"START JOB DELETE FROM t WHERE id < $id", reasons.Unimplemented},
 		{"START JOB INSERT INTO t (id) SELECT id + 100 FROM t", reasons.Unimplemented},
 		{"START JOB INSERT INTO t (id) VALUES (1)", reasons.InvalidRequest},
+		{"START JOB INSERT INTO t (id) SELECT id + 100 FROM t ON ROW ERROR SKIP", reasons.InvalidRequest},
 		{"START JOB INSERT INTO t (id) SELECT u.id FROM unnest($ids) AS u(id)", reasons.InvalidRequest},
 		{"START JOB UPDATE missing SET s = 'x'", reasons.ObjectNotFound},
 		{"EXPLAIN START JOB DELETE FROM t WHERE id < $id", reasons.Unimplemented},

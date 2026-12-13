@@ -30,6 +30,9 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 		if s.Query == nil {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB takes INSERT ... SELECT, and no INSERT ... VALUES; send the INSERT with ExecuteTx")
 		}
+		if s.OnRowErrorSkip {
+			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot use ON ROW ERROR SKIP")
+		}
 		if hasStandaloneUnnest(s.Query) {
 			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
 		}

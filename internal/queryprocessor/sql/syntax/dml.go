@@ -44,8 +44,11 @@ func (p *parser) insert() *Insert {
 	default:
 		p.unexpected("VALUES or a query")
 	}
-	if p.isKeyword("ON") {
+	if p.isKeyword("ON") && !isWord(p.peekAt(1), "ROW") {
 		ins.OnConflict = p.onConflict()
+	}
+	if p.isKeyword("ON") && isWord(p.peekAt(1), "ROW") {
+		ins.OnRowErrorSkip = p.onRowErrorSkip()
 	}
 	ins.Returning = p.returning()
 	return ins
@@ -102,6 +105,15 @@ func (p *parser) onConflict() *OnConflict {
 		c.Where = p.topCondition()
 	}
 	return c
+}
+
+// onRowErrorSkip parses ON ROW ERROR SKIP.
+func (p *parser) onRowErrorSkip() bool {
+	p.expectKeyword("ON")
+	p.expectKeyword("ROW")
+	p.expectKeyword("ERROR")
+	p.expectKeyword("SKIP")
+	return true
 }
 
 // assignments parses [OPTIONAL] <column> = <expression>, ...

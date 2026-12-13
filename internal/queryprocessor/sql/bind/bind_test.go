@@ -389,6 +389,8 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"REDRIVE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
 		"DELETE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
 		"INSERT INTO dead_letters(w) (id) VALUES (1)",
+		"INSERT INTO t (id) VALUES (1) ON ROW ERROR SKIP",
+		"EMIT INTO s TYPE 'a' PAYLOAD X'00' FROM unnest($events) ON ROW ERROR SKIP",
 		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {

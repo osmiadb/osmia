@@ -194,9 +194,9 @@ func (h *history) check(snapshot logentry.LSN, reads []commitrequest.Range) (com
 }
 
 // CommitHistory is a thread-safe bounded conflict history over the
-// maxLSN-augmented Interval B-Tree. Shard 0 maintains one from its State
-// Machine apply stream so Data Shard Adjudicators validate SHARED-table reads
-// locally without 2PC.
+// maxLSN-augmented Interval B-Tree. The node keeps one of the writes of the
+// SHARED tables that the Global Shard applies, so that it checks the reads
+// of the SHARED tables of a Tenant Shard locally, without 2PC.
 type CommitHistory struct {
 	mu sync.RWMutex
 	h  history
@@ -243,7 +243,10 @@ func (c *CommitHistory) ResetFloor(floor logentry.LSN) {
 
 // Check checks reads taken at snapshot against committed writes after
 // snapshot. It returns the abort reason, the index in reads of the earliest
-// conflicting read for Conflict, and true when the request must abort.
+// conflicting read for Conflict, and true when the request must abort. The
+// history keeps the last LSN of each range only, so a write after any later
+// LSN counts too: a check of the writes in (snapshot, to] gets a conflict
+// also for a write after to.
 func (c *CommitHistory) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

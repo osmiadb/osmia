@@ -19,6 +19,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 )
 
@@ -30,13 +31,26 @@ type Request struct {
 	// Reads are the ranges that the transaction read. The request aborts
 	// when an entry after Snapshot wrote into one of them.
 	Reads []Range
-	// SharedSnapshot is the Shard 0 LSN of the SHARED-table state that a
-	// tenanted transaction read, when SharedReads is non-empty.
+	// SharedSnapshot is the Global Shard LSN of the state of the SHARED
+	// tables that a transaction of a tenant read, when SharedReads is
+	// non-empty.
 	SharedSnapshot logentry.LSN
-	// SharedReads are the Shard 0 ranges of SHARED tables that a tenanted
-	// transaction read. The request aborts with SharedConflict when a Shard 0
-	// entry after SharedSnapshot wrote into one of them.
+	// SharedReads are the ranges of SHARED tables that a transaction of a
+	// tenant read. The request aborts with SharedConflict when a Global
+	// Shard entry after SharedSnapshot wrote into one of them.
 	SharedReads []Range
+	// Tenant is the tenant of the transaction, or NoTenant. A commit on a
+	// Tenant Shard with SharedReads holds a ticket of the tenant until the
+	// entry is applied, and the snapshots of the tenant wait for it.
+	Tenant keyspace.Tenant
+	// SharedDataDelta is the change of the bytes of the data of the SHARED
+	// tables that the mutations make on the Global Shard: the keys and the
+	// values of the rows, the row ID maps, the index entries, and the unique
+	// entries that they write, less those that they replace or delete. A
+	// deletion of a range counts as no change. A request whose
+	// SharedDataDelta is positive is rejected when the data of the SHARED
+	// tables would grow over its limit.
+	SharedDataDelta int64
 	// Writes are the ranges that the transaction declares as written. When
 	// the request commits, its entry joins the history with them, and a
 	// later request that read one of them conflicts with the entry.
@@ -693,7 +707,7 @@ type Answer struct {
 	// request, and Read is the first read that any of them wrote into. When
 	// SharedConflict is true, Read indexes into SharedReads instead.
 	Read int
-	// SharedConflict is true when Aborted was caused by a Shard 0 write
+	// SharedConflict is true when Aborted was caused by a Global Shard write
 	// conflicting with SharedReads, rather than a conflict on Reads.
 	SharedConflict bool
 	// Catalog is the catalog version that BuildAgain asks for: the LSN of

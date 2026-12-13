@@ -17,6 +17,43 @@
 // give the Journal of each shard in place of the CommitLog, such as the
 // Journals of a simulated cluster of several nodes.
 //
+// # SHARED tables
+//
+// The node keeps a projection of the SHARED tables of the Global Shard
+// (refkv.go): a KV Store of its own, in RefKVDir of the data directory or in
+// memory, that holds the keys of the catalog and of the data of the SHARED
+// tables, and a root with the LSN of the last entry of the Global Shard that
+// it holds, the LSN of the last entry that changed its keys, the catalog
+// version, and the bytes of the data of the SHARED tables. When the Global
+// Shard applies an entry that changes the catalog or the data of a SHARED
+// table, including a TRUNCATE and the deletion of the ranges of a dropped
+// table or index, the node first adds the ranges of the SHARED tables that
+// the entry writes to the history of the projection, then applies the entry
+// to the State Machine, and then writes those changes and the root to the
+// projection in one batch and publishes it. An entry that changes neither
+// only moves the LSN of the projection, in memory. Each entry must follow
+// the last one that the projection holds, so the projection never misses
+// one. The history keeps the writes of the SHARED tables, up to 128 MiB,
+// with the LSN of the projection when the node opened or installed a
+// snapshot as its floor.
+//
+// The checkpoint of the Global Shard writes the root at the LSN of the
+// checkpoint, and makes the projection durable. A node that opens on a
+// projection whose root is at another state than the State Machine of the
+// Global Shard builds the projection again from that state, and so does the
+// install of a snapshot of the Global Shard.
+//
+// A Tenant Shard reads the SHARED tables from the projection. A commit of a
+// Tenant Shard that read SHARED tables holds a ticket of its tenant in the
+// Adjudicator of the shard, catches the projection up with the Global
+// Shard, checks its reads against the history, and only then takes the
+// token of serial; it gives the ticket back once the shard applied its
+// entry. Each snapshot of a tenant waits for the tickets of the tenant
+// first. The Adjudicator of the Global Shard keeps the limit of the bytes of
+// the data of the SHARED tables (Options.MaxSharedDataBytes, 1 GiB by
+// default) on the bytes of the projection and the changes of the entries
+// that it appended after them.
+//
 // # Leadership
 //
 // The node leads each shard while the Journal of the shard says so, one term
@@ -110,7 +147,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -202,6 +238,9 @@ type Options struct {
 	// ID of the shard, in place of the shards of a CommitLog that Open
 	// opens. It must hold a Journal for each shard. The node closes them.
 	Journals map[string]journal.Log
+	// MaxSharedDataBytes is the limit of the bytes of the data of the
+	// SHARED tables. When it is 0 or less, the limit is 1 GiB.
+	MaxSharedDataBytes int64
 }
 
 type shardUnit struct {
@@ -242,20 +281,21 @@ func (sh *shardUnit) catalogVersion() logentry.LSN {
 
 // Node is a multi-shard node. Open returns it.
 type Node struct {
-	commitLog     *commitlog.CommitLog
-	pool          *kv.Pool
-	catalogs      *catalog.Versions
-	holding       atomic.Bool
-	shards        []*shardUnit
-	byID          map[string]*shardUnit
-	meta          *shardUnit
-	global        *shardUnit
-	dataShards    []*shardUnit // global and shard_1..shard_8
-	router        *nodeRouter
-	syncer        *CatalogSyncer
-	metaAdj       *metaAdjudicator
-	shard0History *adjudicator.CommitHistory
-	metricsAgg    *nodeMetricsAgg
+	commitLog  *commitlog.CommitLog
+	pool       *kv.Pool
+	catalogs   *catalog.Versions
+	holding    atomic.Bool
+	shards     []*shardUnit
+	byID       map[string]*shardUnit
+	meta       *shardUnit
+	global     *shardUnit
+	dataShards []*shardUnit // global and shard_1..shard_8
+	router     *nodeRouter
+	syncer     *CatalogSyncer
+	metaAdj    *metaAdjudicator
+	// ref is the projection of the SHARED tables of the Global Shard.
+	ref        *refKV
+	metricsAgg *nodeMetricsAgg
 	// clock is the LeaderClock of the terms of the shards, as termClock
 	// gives it.
 	clockMu sync.Mutex
@@ -462,8 +502,22 @@ func open(o Options) (*Node, error) {
 	if firstErr != nil {
 		return nil, cleanup(firstErr)
 	}
+	globalView, err := machines[slices.Index(ids, shardmap.GlobalID)].Views().View()
+	if err != nil {
+		return nil, cleanup(err)
+	}
+	ref, err := openRefKV(o, opts.Tables, globalView)
+	if cerr := globalView.Close(); err == nil && cerr != nil {
+		err = errors.Join(cerr, ref.close())
+	}
+	if err != nil {
+		if !o.InMemory {
+			err = fmt.Errorf("open the data directory %s (%s): %w", o.Dir, serverflags.DataDir.Name(), err)
+		}
+		return nil, cleanup(err)
+	}
 
-	n := startNode(cl, pool, shards, !o.InMemory, o)
+	n := startNode(cl, pool, shards, ref, !o.InMemory, o)
 	return n, nil
 }
 
@@ -482,7 +536,10 @@ func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) erro
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options) *Node {
+func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, ref *refKV, durable bool, o Options) *Node {
+	if o.MaxSharedDataBytes <= 0 {
+		o.MaxSharedDataBytes = defaultMaxSharedDataBytes
+	}
 	byID := make(map[string]*shardUnit, len(shards))
 	for _, sh := range shards {
 		byID[sh.id] = sh
@@ -495,22 +552,22 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		}
 	}
 	n := &Node{
-		commitLog:     cl,
-		pool:          pool,
-		catalogs:      catalog.NewVersions(),
-		shards:        shards,
-		byID:          byID,
-		meta:          byID[shardmap.MetaID],
-		global:        byID[shardmap.GlobalID],
-		shard0History: adjudicator.NewCommitHistory(byID[shardmap.GlobalID].machine.AppliedLSN()),
-		dataShards:    dataShards,
-		durable:       durable,
-		amount:        o.CheckpointAmount,
-		failed:        failed,
-		stopCh:        make(chan struct{}),
-		o:             o,
-		transitions:   shardPass{name: "stream transitions"},
-		retirement:    shardPass{name: "position retirement"},
+		commitLog:   cl,
+		pool:        pool,
+		catalogs:    catalog.NewVersions(),
+		shards:      shards,
+		byID:        byID,
+		meta:        byID[shardmap.MetaID],
+		global:      byID[shardmap.GlobalID],
+		ref:         ref,
+		dataShards:  dataShards,
+		durable:     durable,
+		amount:      o.CheckpointAmount,
+		failed:      failed,
+		stopCh:      make(chan struct{}),
+		o:           o,
+		transitions: shardPass{name: "stream transitions"},
+		retirement:  shardPass{name: "position retirement"},
 	}
 	for _, sh := range shards {
 		sh.node = n
@@ -665,7 +722,12 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		if sm := n.metricsAgg.forShard(sh.id); sm != nil {
 			qpM = sm
 		}
+		var ref queryprocessor.Ref
+		if sh != n.global {
+			ref = refSource{n: n}
+		}
 		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
+			Ref:           ref,
 			Storage:       expiringViews{stateViews: stateViews{sh.machine.Views()}, n: n, sh: sh},
 			Journal:       sh.log,
 			Adjudicator:   shardAdjudicator{termAdjudicator{n: n, sh: sh}},
@@ -862,6 +924,9 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("close shard %q state machine: %w", sh.id, cerr))
 		}
 	}
+	if cerr := n.ref.close(); cerr != nil {
+		err = errors.Join(err, cerr)
+	}
 	if n.pool != nil {
 		if cerr := n.pool.Close(); cerr != nil {
 			err = errors.Join(err, fmt.Errorf("close the KV pool: %w", cerr))
@@ -890,8 +955,7 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
 	var droppedConsumers []uint64
-	switch sh.id {
-	case shardmap.MetaID:
+	if sh.id == shardmap.MetaID {
 		e, err := logentry.DecodeEntry(lsn, data)
 		if err == nil && slices.ContainsFunc(e.Mutations, logentry.ChangesCatalog) {
 			var rerr error
@@ -900,16 +964,15 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 				return fmt.Errorf("record the catalog changes of the entry at LSN %d on shard %q: %w", lsn, sh.id, rerr)
 			}
 		}
-	case shardmap.GlobalID:
-		if e, err := logentry.DecodeEntry(lsn, data); err == nil {
-			if writes := shard0Writes(e.Mutations); len(writes) > 0 {
-				n.shard0History.Add(lsn, writes)
-			}
-		}
 	}
 	pendingBefore := n.pending()
 	sh.applyMu.Lock()
-	err := sh.machine.Apply(lsn, data)
+	var err error
+	if sh == n.global {
+		err = n.applyGlobal(lsn, data)
+	} else {
+		err = sh.machine.Apply(lsn, data)
+	}
 	sh.applyMu.Unlock()
 	if err != nil {
 		return err
@@ -929,30 +992,25 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	return n.checkpoint()
 }
 
-// shard0Writes extracts non-catalog KV write ranges from a Shard 0 entry for
-// recording into Node.shard0History before Views() publishes the LSN.
-func shard0Writes(mutations []logentry.Mutation) []commitrequest.Range {
-	var writes []commitrequest.Range
-	for _, m := range mutations {
-		switch m := m.(type) {
-		case logentry.TablePut:
-			if logentry.ChangesCatalog(m) {
-				continue
-			}
-			writes = append(writes, commitrequest.Point(m.Key))
-		case logentry.TableDelete:
-			if logentry.ChangesCatalog(m) {
-				continue
-			}
-			writes = append(writes, commitrequest.Point(m.Key))
-		case logentry.TableDeleteRange:
-			if logentry.ChangesCatalog(m) {
-				continue
-			}
-			writes = append(writes, commitrequest.Range{Lower: bytes.Clone(m.Lower), Upper: bytes.Clone(m.Upper)})
-		}
+// applyGlobal applies the entry at lsn to the State Machine of the Global
+// Shard, and to the projection of the SHARED tables. The history of the
+// projection gets the writes of the SHARED tables of the entry before the
+// projection publishes it. The caller holds the lock of the apply of the
+// Global Shard.
+func (n *Node) applyGlobal(lsn logentry.LSN, data []byte) error {
+	e, err := logentry.DecodeEntry(lsn, data)
+	if err != nil {
+		return n.global.machine.Apply(lsn, data)
 	}
-	return writes
+	c, err := n.ref.change(e)
+	if err != nil {
+		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
+	}
+	n.ref.history.Add(lsn, c.writes)
+	if err := n.global.machine.Apply(lsn, data); err != nil {
+		return err
+	}
+	return n.ref.apply(lsn, e, c)
 }
 
 func (n *Node) setDue() {
@@ -991,6 +1049,12 @@ func (n *Node) checkpointBody(alreadyLocked *shardUnit) error {
 		if err := sh.machine.Checkpoint(); err != nil {
 			errs[i] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
 			return
+		}
+		if sh == n.global {
+			if err := n.ref.flush(); err != nil {
+				errs[i] = fmt.Errorf("make a checkpoint on shard %q at LSN %d: %w", sh.id, target, err)
+				return
+			}
 		}
 		cp, err := sh.machine.CheckpointLSN()
 		if err != nil {
@@ -1197,37 +1261,58 @@ func (n *Node) server() sysview.Server {
 }
 
 // shardAdjudicator is the Adjudicator of a shard as its Query Processor uses
-// it: a commit of a Data Shard that read SHARED tables waits until Shard 0
-// applied its entries first, and a commit that leaves work for the pass of
-// the transitions wakes it.
+// it: a commit of a Tenant Shard that read SHARED tables checks its reads
+// of them against the projection first, as commitShared says, and a commit
+// that leaves work for the pass of the transitions wakes it.
 type shardAdjudicator struct {
 	termAdjudicator
 }
 
-// waitShard0Applied confirms that the node leads Shard 0 with ReadLSN, and
-// waits until Shard 0 has applied every entry committed up to then or
-// appended to Shard 0 since, ensuring shard0History holds all prior Shard 0
-// writes before a Data Shard write commit validates SharedReads. A node
-// that does not lead Shard 0 can miss writes of Shard 0 that its history
-// does not have, so the commit fails with LEADER_UNAVAILABLE.
-func (n *Node) waitShard0Applied(ctx context.Context) error {
-	target, err := n.global.log.ReadLSN(ctx)
+// commitShared commits req of the Tenant Shard sh, which read SHARED
+// tables, with commit. It holds a ticket of the tenant of req from before
+// the check of its reads of SHARED tables until the State Machine of sh
+// applied its entry, or until the commit ends without one. With the
+// ticket, it catches the projection up with the Global Shard, outside the
+// token of serial of the Adjudicator, and checks the reads of req against
+// the history of the projection after the snapshot of req: a write after it
+// aborts req with SharedConflict. Then it commits req with commit. A
+// failure to catch up fails the commit before its entry, as ReadLSN does.
+func (n *Node) commitShared(ctx context.Context, sh *shardUnit, req commitrequest.Request, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
+	adj, err := sh.leading()
 	if err != nil {
-		return readLSNError(ctx, n.global, err)
+		return commitrequest.Answer{}, err
 	}
-	if adj := n.global.adj.Load(); adj != nil {
-		target = max(target, adj.AppendedLSN())
+	gen := adj.AcquireRefTicket(req.Tenant)
+	defer adj.ReleaseRefTicket(req.Tenant, gen)
+	if _, err := (refSource{n: n}).ReadIndex(ctx); err != nil {
+		return commitrequest.Answer{}, err
 	}
-	return waitShardAppliedLSN(ctx, n.global, target)
+	if reason, read, conflict := n.ref.history.Check(req.SharedSnapshot, req.SharedReads); conflict {
+		if reason != commitrequest.Conflict {
+			read = 0
+		}
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: reason, LSN: adj.AppendedLSN(), Read: read, SharedConflict: true}, nil
+	}
+	ans, err := commit(ctx, req)
+	if err == nil && ans.Kind == commitrequest.Committed && !ans.Ticket.IsZero() {
+		//detcheck:allow the ticket of a commit lasts until the shard applied its entry, the end of the term, or the end of its request
+		select {
+		case <-sh.machine.Views().Wait(ans.LSN):
+		case <-adj.Stopped():
+		case <-ctx.Done():
+		}
+	}
+	return ans, err
 }
 
 func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	var ans commitrequest.Answer
+	var err error
 	if len(req.SharedReads) > 0 && a.sh != a.n.global {
-		if err := a.n.waitShard0Applied(ctx); err != nil {
-			return commitrequest.Answer{}, err
-		}
+		ans, err = a.n.commitShared(ctx, a.sh, req, a.termAdjudicator.Commit)
+	} else {
+		ans, err = a.termAdjudicator.Commit(ctx, req)
 	}
-	ans, err := a.termAdjudicator.Commit(ctx, req)
 	a.n.wakeForWork(req, ans, err)
 	return ans, err
 }
@@ -1244,21 +1329,23 @@ func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 	return shardAlone{Alone: r, a: a}, nil
 }
 
-// shardAlone is a run alone of a shard: its commit waits for Shard 0 as a
-// commit of shardAdjudicator does, and its commit that leaves work for the
-// pass of the transitions wakes it.
+// shardAlone is a run alone of a shard: its commit checks the reads of
+// SHARED tables as a commit of shardAdjudicator does, and its commit that
+// leaves work for the pass of the transitions wakes it.
 type shardAlone struct {
 	*adjudicator.Alone
 	a shardAdjudicator
 }
 
 func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	var ans commitrequest.Answer
+	var err error
 	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
-		if err := r.a.n.waitShard0Applied(ctx); err != nil {
-			return commitrequest.Answer{}, err
-		}
+		ans, err = r.a.n.commitShared(ctx, r.a.sh, req, r.Alone.Commit)
+		r.Alone.End()
+	} else {
+		ans, err = r.Alone.Commit(ctx, req)
 	}
-	ans, err := r.Alone.Commit(ctx, req)
 	r.a.n.wakeForWork(req, ans, err)
 	return ans, err
 }

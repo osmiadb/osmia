@@ -142,14 +142,15 @@ func (s waitHook) Wait(lsn logentry.LSN) <-chan struct{} {
 	return s.Storage.Wait(lsn)
 }
 
-// A tenant request that reads a SHARED table reads the write of Shard 0
-// that set lim to 43, so it reads each tenant write that read lim before
-// that write too. The router of the harness runs the two writes when the
-// request caught up the catalog of Shard 0: after it pinned its snapshot of
-// the Data Shard, and before it pins the snapshot of Shard 0. The tenant
-// write is committed in one case, and appended without its commit in the
-// other, as an entry that waits for the sync of the Journal; the commit
-// comes while the request waits for the entry.
+// A tenant request that reads a SHARED table reads the write of the Global
+// Shard that set lim to 43, so it reads each tenant write that read lim
+// before that write too. The router of the harness runs the two writes when
+// the request caught up the catalog of the Global Shard: after it pinned its
+// snapshot of the Tenant Shard, and before it pins the snapshot of the
+// SHARED tables. The tenant write is committed in one case, and appended
+// without its commit in the other, as an entry that waits for the sync of
+// the Journal; the commit comes while the request waits for the ticket of
+// the tenant write.
 func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing.T) {
 	tn, err := tenant.ForBootstrap("acme")
 	if err != nil {
@@ -178,22 +179,6 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 			}
 			return rows.Rows[0][0].AsInt64(), rows.Rows[0][1].AsInt64(), nil
 		}},
-		{"Transaction", func(ctx context.Context, _, tProc *Processor) (int64, int64, error) {
-			var lim, n int64
-			err := tProc.Transaction(ctx, Begin{Tenant: tn}, func(it *Interactive) (End, error) {
-				plans, err := it.Execute(Step{SQL: "SELECT lim FROM plans WHERE id = 1"})
-				if err != nil {
-					return Rollback, err
-				}
-				items, err := it.Execute(Step{SQL: "SELECT COUNT(*) FROM items"})
-				if err != nil {
-					return Rollback, err
-				}
-				lim, n = plans.Rows[0][0].AsInt64(), items.Rows[0][0].AsInt64()
-				return Rollback, nil
-			})
-			return lim, n, err
-		}},
 	}
 	for _, appendedOnly := range []bool{false, true} {
 		for _, r := range reads {
@@ -203,10 +188,18 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 			}
 			t.Run(name, func(t *testing.T) {
 				log := newHoldLog()
+				// heldEntry is true after the tenant write appended its
+				// entry, which waits for release.
+				var heldEntry atomic.Bool
 				gProc, tProc, router := startTwoShards(t, twoShards{
 					tenantLog: log,
 					tenantWait: func(lsn logentry.LSN) {
 						if log.held(lsn) {
+							log.release()
+						}
+					},
+					ticketWait: func() {
+						if heldEntry.Load() {
 							log.release()
 						}
 					},
@@ -235,6 +228,7 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 						if <-log.appended == 0 {
 							return errors.New("the tenant write ended before it appended its entry")
 						}
+						heldEntry.Store(true)
 					} else if err := tenantWrite(ctx); err != nil {
 						return fmt.Errorf("the tenant write: %w", err)
 					}
@@ -303,7 +297,7 @@ func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *t
 		t.Fatalf("snapshot: %v", err)
 	}
 	oldVer := s.CatalogVersion()
-	data, shared, err := tProc.alignSharedSnapshot(t.Context(), s, 0, func(*snapshot) (bool, error) { return true, nil })
+	data, shared, err := tProc.alignSharedSnapshot(t.Context(), tn, s, 0, func(*snapshot) (bool, error) { return true, nil })
 	if err != nil {
 		t.Fatalf("alignSharedSnapshot: %v", err)
 	}

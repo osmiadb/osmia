@@ -10,6 +10,8 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -308,5 +310,137 @@ func TestSaveNumbersWaitsForTheEntryOfTheTermByItsTicket(t *testing.T) {
 		if ctxs := a.StopWaiting(); len(ctxs) != 0 {
 			t.Fatalf("StopWaiting returned %d contexts after the saves ended, want none", len(ctxs))
 		}
+	})
+}
+
+// A wait for the tickets of a tenant waits for each ticket of the tenant that
+// was given before it, and for no other ticket: not for a ticket of another
+// tenant, and not for a ticket given after the wait began. A release of a
+// ticket that is not held changes nothing.
+func TestWaitRefTicketsWaitsForTheEarlierTicketsOfItsTenantOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		tn1 := keyspace.ForTenant(1, "t1")
+		tn2 := keyspace.ForTenant(1, "t2")
+		if err := a.WaitRefTickets(t.Context(), tn1); err != nil {
+			t.Fatalf("WaitRefTickets with no ticket: %v", err)
+		}
+
+		other := a.AcquireRefTicket(tn2)
+		if err := a.WaitRefTickets(t.Context(), tn1); err != nil {
+			t.Fatalf("WaitRefTickets of a tenant while another tenant holds a ticket: %v", err)
+		}
+
+		first := a.AcquireRefTicket(tn1)
+		second := a.AcquireRefTicket(tn1)
+		done := make(chan error, 1)
+		go func() { done <- a.WaitRefTickets(t.Context(), tn1) }()
+		late := a.AcquireRefTicket(tn1)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("WaitRefTickets returned while two earlier tickets of its tenant were held")
+		}
+
+		a.ReleaseRefTicket(tn1, late)
+		a.ReleaseRefTicket(tn1, other)
+		a.ReleaseRefTicket(tn2, first)
+		a.ReleaseRefTicket(tn1, second)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("WaitRefTickets returned while the first earlier ticket of its tenant was held")
+		}
+
+		a.ReleaseRefTicket(tn1, second)
+		a.ReleaseRefTicket(tn1, first)
+		synctest.Wait()
+		if len(done) != 1 {
+			t.Fatal("WaitRefTickets did not return after the earlier tickets of its tenant were released")
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("WaitRefTickets: %v", err)
+		}
+
+		late2 := a.AcquireRefTicket(tn1)
+		a.ReleaseRefTicket(tn1, late2)
+		a.ReleaseRefTicket(tn2, other)
+		if n := len(a.refTickets.queues); n != 0 {
+			t.Fatalf("the Adjudicator keeps %d queues of tickets after every ticket was released, want 0", n)
+		}
+	})
+}
+
+// A wait for the tickets of a tenant ends with its context, and leaves no
+// queue behind.
+func TestWaitRefTicketsEndsWithItsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		tn := keyspace.ForTenant(1, "t1")
+		gen := a.AcquireRefTicket(tn)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- a.WaitRefTickets(ctx, tn) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("WaitRefTickets after the end of its context = %v, want context.Canceled", err)
+		}
+		a.ReleaseRefTicket(tn, gen)
+		if n := len(a.refTickets.queues); n != 0 {
+			t.Fatalf("the Adjudicator keeps %d queues of tickets, want 0", n)
+		}
+	})
+}
+
+// The Adjudicator of the Global Shard rejects a request that makes the data
+// of the SHARED tables larger than the limit, after the bytes that the
+// applied entries hold and the changes of the entries that it appended after
+// them. A request that makes the data no larger commits over the limit.
+func TestSharedDataLimitCountsTheAppliedAndTheAppendedEntries(t *testing.T) {
+	j := newJournal(0)
+	var appliedLSN logentry.LSN
+	appliedBytes := int64(90)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, MaxSharedDataBytes: 100, SharedData: func() (logentry.LSN, int64) { return appliedLSN, appliedBytes }})
+	grow := func(snapshot logentry.LSN, key string, delta int64) Request {
+		req := write(snapshot, key)
+		req.SharedDataDelta = delta
+		return req
+	}
+	if ans := commit(t, a, grow(0, "\x01a", 10)); ans.Kind != Committed || ans.LSN != 1 {
+		t.Fatalf("a request up to the limit got %+v, want Committed at LSN 1", ans)
+	}
+	rejected := func(name string, run func() (Answer, error)) {
+		t.Helper()
+		ans, err := run()
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.SizeLimitExceeded {
+			t.Fatalf("%s got %+v, %v, want SIZE_LIMIT_EXCEEDED", name, ans, err)
+		}
+	}
+	rejected("a request one byte over the limit after an appended entry", func() (Answer, error) {
+		return a.Commit(t.Context(), grow(1, "\x01b", 1))
+	})
+	rejected("the request of a run alone over the limit", func() (Answer, error) {
+		alone, err := a.Alone(t.Context())
+		if err != nil {
+			return Answer{}, err
+		}
+		return alone.Commit(t.Context(), grow(alone.LSN(), "\x01b", 1))
+	})
+	if n := j.count(); n != 1 {
+		t.Fatalf("the journal has %d entries after the rejected requests, want 1", n)
+	}
+	if ans := commit(t, a, grow(1, "\x01c", 0)); ans.Kind != Committed {
+		t.Fatalf("a request that changes no byte over the limit got %+v, want Committed", ans)
+	}
+	if ans := commit(t, a, grow(2, "\x01d", -5)); ans.Kind != Committed || ans.LSN != 3 {
+		t.Fatalf("a request that makes the data smaller got %+v, want Committed at LSN 3", ans)
+	}
+	// The applied entries up to LSN 2 hold 100 bytes; the entry at LSN 3
+	// is appended only.
+	appliedLSN, appliedBytes = 2, 100
+	if ans := commit(t, a, grow(3, "\x01e", 5)); ans.Kind != Committed {
+		t.Fatalf("a request back up to the limit got %+v, want Committed", ans)
+	}
+	rejected("a request one byte over the limit after the applied entries", func() (Answer, error) {
+		return a.Commit(t.Context(), grow(4, "\x01f", 1))
 	})
 }

@@ -10,10 +10,13 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -128,22 +131,46 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 		}
 		defer key.release()
 	}
+	// On a Tenant Shard, the transaction waits for the commits of its
+	// tenant whose reads of SHARED tables the node was checking, and
+	// records the LSN that the projection of the SHARED tables holds,
+	// before it takes its snapshot. It reads the projection only at its
+	// first read of a SHARED table, as lazyShared says.
+	var floor logentry.LSN
+	if p.isTenantShard() {
+		if err := p.adj.WaitRefTickets(ctx, refTenant(b.Tenant)); err != nil {
+			p.end(kindInteractive)
+			return err
+		}
+		floor = p.ref.PublishedLSN()
+	}
 	s, err := p.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		p.end(kindInteractive)
 		return err
 	}
-	var shared *snapshot
+	var shared *lazyShared
 	if p.isTenantShard() {
-		s, shared, err = p.alignSharedSnapshot(ctx, s, 0, func(sn *snapshot) (bool, error) {
-			return sn.Catalog().HasSharedTables(sn.Scan)
-		})
+		has, err := s.Catalog().HasSharedTables(s.Scan)
 		if err != nil {
 			p.end(kindInteractive)
-			return err
+			return errors.Join(err, s.Close())
+		}
+		if has {
+			shared = &lazyShared{p: p, ctx: ctx, local: s, floor: floor}
 		}
 	}
-	it := &Interactive{p: p, ctx: ctx, tx: p.newTxWithShared(s, shared, newRequest(ctx, b.Tenant)), key: key, readOnly: b.ReadOnly, catalog: s.Catalog().Version()}
+	req := newRequest(ctx, b.Tenant)
+	var tx *txn.Tx
+	if shared != nil {
+		tx = txn.NewWithShared(s, shared, leader{p: p}, req)
+	} else {
+		tx = p.newTx(s, req)
+	}
+	it := &Interactive{p: p, ctx: ctx, tx: tx, key: key, readOnly: b.ReadOnly, catalog: s.Catalog().Version()}
+	if shared != nil {
+		shared.expire = it.expire
+	}
 	if b.ReadOnly {
 		it.tx.ReadOnly()
 	}
@@ -153,9 +180,6 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 		}
 	}
 	p.snapshots.watch(s.entry, holderTransaction, it.expire)
-	if shared != nil {
-		shared.snapshots.watch(shared.entry, holderTransaction, it.expire)
-	}
 	stop := context.AfterFunc(ctx, func() { it.abort(ctx.Err()) })
 	defer stop()
 	end, err := run(it)
@@ -428,4 +452,211 @@ func interactiveConflict(c conflictError) error {
 			conflictFields(c.read, nil)...)
 	}
 	return dberr.New(reasons.TxConflict, "the transaction committed nothing, because a transaction that committed after its snapshot wrote into a range that it read; run the transaction again from its begin")
+}
+
+// lazyShared is the snapshot of the SHARED tables of an interactive
+// transaction on a Tenant Shard. The begin of the transaction records
+// floor, the LSN that the projection of the SHARED tables held, before it
+// takes the snapshot of the Tenant Shard, and talks to no other shard. At
+// the first read of a SHARED table, lazyShared pins a snapshot of the
+// projection at or after floor, whose catalog version must be that of the
+// snapshot of the Tenant Shard: when the catalog of the projection is older,
+// it catches the catalog of the Global Shard up first, and when it is newer,
+// the read fails with TX_CONFLICT. For each SHARED table that the transaction
+// reads, first then and later at its first read, it checks that no entry
+// of the Global Shard after floor wrote into the table: the table then
+// reads at the pinned snapshot as it was at floor, which was the last state
+// before the snapshot of the Tenant Shard. A failed check fails the read
+// with TX_CONFLICT. The statements of the transaction run one at a time,
+// so lazyShared needs no lock.
+type lazyShared struct {
+	p   *Processor
+	ctx context.Context
+	// local is the snapshot of the Tenant Shard.
+	local *snapshot
+	floor logentry.LSN
+	// pinned is the snapshot of the projection, or nil before the first
+	// read of a SHARED table.
+	pinned *snapshot
+	// verified holds the SHARED tables whose check passed.
+	verified map[uint64]struct{}
+	// expire is the expiry of the transaction, for the pinned snapshot.
+	expire func(error)
+}
+
+var _ txn.Snapshot = (*lazyShared)(nil)
+
+// errSharedMoved is the failure of a read of a SHARED table that an entry of
+// the Global Shard after the begin of the transaction changed.
+func errSharedMoved() error {
+	return dberr.New(reasons.TxConflict, "the transaction read a SHARED table that a transaction that committed after its begin changed, or whose definition changed; run the transaction again from its begin")
+}
+
+// verify pins the snapshot of the projection, when it is not pinned yet, and
+// checks the SHARED table of key, when it did not check it before.
+func (l *lazyShared) verify(key []byte) error {
+	kind, id, ok := keyspace.GroupID(key)
+	if l.pinned == nil {
+		if err := l.p.ref.Wait(l.ctx, l.floor); err != nil {
+			return err
+		}
+		pinned, err := l.p.refSnapshot()
+		if err != nil {
+			return err
+		}
+		if ver := l.local.CatalogVersion(); pinned.CatalogVersion() < ver {
+			if err := pinned.Close(); err != nil {
+				return err
+			}
+			if pinned, err = l.catchUp(ver); err != nil {
+				return err
+			}
+		}
+		if pinned.CatalogVersion() != l.local.CatalogVersion() {
+			return errors.Join(errSharedMoved(), pinned.Close())
+		}
+		l.pinned = pinned
+		if l.expire != nil {
+			l.p.snapshots.watch(pinned.entry, holderTransaction, l.expire)
+		}
+	}
+	if !ok || (kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap) {
+		return nil
+	}
+	if _, done := l.verified[id]; done {
+		return nil
+	}
+	spans := []keyspace.Span{keyspace.TableRowGroupSpan(id), keyspace.IndexEntryGroupSpan(id), keyspace.UniqueEntryGroupSpan(id), keyspace.RowIdMapGroupSpan(id)}
+	reads := make([]commitrequest.Range, len(spans))
+	for i, sp := range spans {
+		reads[i] = commitrequest.Range{Lower: sp.Start, Upper: sp.End}
+	}
+	if _, _, conflict := l.p.ref.Check(l.floor, reads); conflict {
+		return errSharedMoved()
+	}
+	if l.verified == nil {
+		l.verified = map[uint64]struct{}{}
+	}
+	l.verified[id] = struct{}{}
+	return nil
+}
+
+// catchUp catches the catalog of the Global Shard up with the catalog
+// version ver of the snapshot of the Tenant Shard, and returns a snapshot of
+// the projection after it. The catalog of the Global Shard can then be past
+// ver, when a later change of the catalog came first.
+func (l *lazyShared) catchUp(ver logentry.LSN) (*snapshot, error) {
+	if err := l.p.router.CatchUpCatalog(l.ctx, ver, shardmap.GlobalID); err != nil {
+		return nil, err
+	}
+	if _, err := l.p.ref.ReadIndex(l.ctx); err != nil {
+		return nil, err
+	}
+	return l.p.refSnapshot()
+}
+
+func (l *lazyShared) Get(key []byte) ([]byte, bool, error) {
+	if err := l.verify(key); err != nil {
+		return nil, false, err
+	}
+	return l.pinned.Get(key)
+}
+
+func (l *lazyShared) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := l.verify(lower); err != nil {
+		return err
+	}
+	return l.pinned.Scan(lower, upper, fn)
+}
+
+func (l *lazyShared) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := l.verify(lower); err != nil {
+		return err
+	}
+	return l.pinned.ScanReverse(lower, upper, fn)
+}
+
+// Cursor returns a Cursor that checks the SHARED table of each range that
+// it reads.
+func (l *lazyShared) Cursor() (txn.Cursor, error) { return &lazyCursor{l: l}, nil }
+
+// StreamEvent fails: the projection holds no event.
+func (l *lazyShared) StreamEvent(id logentry.StreamID, pos uint64) ([]byte, error) {
+	return nil, fmt.Errorf("read the event at position %d of the stream %d: the snapshot of the SHARED tables holds no event", pos, id)
+}
+
+// LSN returns the LSN of the pinned snapshot, or floor before it.
+func (l *lazyShared) LSN() logentry.LSN {
+	if l.pinned == nil {
+		return l.floor
+	}
+	return l.pinned.LSN()
+}
+
+func (l *lazyShared) Taken() time.Time {
+	if l.pinned == nil {
+		return l.local.Taken()
+	}
+	return l.pinned.Taken()
+}
+
+// Catalog returns the catalog of the snapshot of the Tenant Shard, which the
+// pinned snapshot has too.
+func (l *lazyShared) Catalog() *catalog.Version { return l.local.Catalog() }
+
+func (l *lazyShared) Check() error {
+	if l.pinned == nil {
+		return nil
+	}
+	return l.pinned.Check()
+}
+
+func (l *lazyShared) Close() error {
+	if l.pinned == nil {
+		return nil
+	}
+	return l.pinned.Close()
+}
+
+// lazyCursor is a Cursor of a lazyShared. It opens the Cursor of the pinned
+// snapshot at its first read.
+type lazyCursor struct {
+	l *lazyShared
+	c txn.Cursor
+}
+
+func (c *lazyCursor) open(lower []byte) error {
+	if err := c.l.verify(lower); err != nil {
+		return err
+	}
+	if c.c != nil {
+		return nil
+	}
+	cur, err := c.l.pinned.Cursor()
+	if err != nil {
+		return err
+	}
+	c.c = cur
+	return nil
+}
+
+func (c *lazyCursor) Scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := c.open(lower); err != nil {
+		return err
+	}
+	return c.c.Scan(lower, upper, fn)
+}
+
+func (c *lazyCursor) ScanReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	if err := c.open(lower); err != nil {
+		return err
+	}
+	return c.c.ScanReverse(lower, upper, fn)
+}
+
+func (c *lazyCursor) Close() error {
+	if c.c == nil {
+		return nil
+	}
+	return c.c.Close()
 }

@@ -42,23 +42,24 @@
 //
 // # SHARED tables
 //
-// The Adjudicator of a Data Shard also checks the reads of SHARED tables,
-// which a request read on a snapshot of Shard 0: the node gives it the
-// history of the writes of the entries that Shard 0 applied, and a request
-// with SharedReads aborts when an entry of Shard 0 after its snapshot of
-// Shard 0 wrote into a range that it read. So a request whose SharedReads
-// pass the check read no SHARED row before a write of Shard 0 that was in
-// the history then.
+// The node checks the reads of the SHARED tables of a commit on a Tenant
+// Shard outside the token of serial, against the projection of the Global
+// Shard that it keeps. While it checks them and until the entry is applied,
+// the commit holds a ticket of its tenant: AcquireRefTicket gives it, and
+// ReleaseRefTicket gives it back. A snapshot of the tenant waits with
+// WaitRefTickets for each ticket of the tenant that was given before the
+// wait began, so it holds each entry whose reads of the SHARED tables passed
+// the check before a write of the Global Shard that it reads. The tickets
+// of one tenant never wait for those of another, and a ticket is a number
+// of its tenant, so a late release of an ended ticket does nothing.
 //
-// A request that reads both SHARED tables and the Data Shard pins its
-// snapshot of Shard 0 first. Its snapshot of the Data Shard must then hold
-// each entry whose SharedReads passed the check before the write of Shard 0
-// that it reads, or it reads that write and misses an entry that came before
-// it. SharedProposedLSN gives the LSN of the last such entry: the request
-// reads the Data Shard at it or after it. A request holds the token of
-// shared from the check of its SharedReads until it appended its entry, and
-// SharedProposedLSN takes the token too, so it waits for each request whose
-// check passed before it.
+// The Adjudicator of the Global Shard keeps the limit of the bytes of the
+// data of the SHARED tables. The node gives it the bytes that the applied
+// entries hold, and the Adjudicator adds the SharedDataDelta of each entry
+// that it appended after them. A request whose SharedDataDelta is positive
+// fails with SIZE_LIMIT_EXCEEDED when the sum would pass the limit. A
+// request that makes the data smaller passes over the limit too, so that a
+// user can delete rows to make room.
 //
 // # Streams
 //
@@ -317,6 +318,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -325,6 +327,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -417,10 +420,12 @@ type Config struct {
 	// redelivery became due, or a settlement made room. The Adjudicator calls
 	// it while it decides no other request, so it does not block.
 	ConsumersReady func(ids []uint64)
-	// SharedHistory, when non-nil, is the local Shard 0 CommitHistory used by
-	// Data Shard Adjudicators to check req.SharedReads against
-	// req.SharedSnapshot on write commits.
-	SharedHistory *CommitHistory
+	// MaxSharedDataBytes, when it is positive, is the limit of the bytes of
+	// the data of the SHARED tables, and SharedData gives the LSN of the
+	// last applied entry and the bytes that the applied entries hold. Only
+	// the Adjudicator of the Global Shard has them.
+	MaxSharedDataBytes int64
+	SharedData         func() (logentry.LSN, int64)
 
 	// Optional cache budget overrides; zero uses the default (or small-threshold)
 	// budget for each cache.
@@ -454,17 +459,11 @@ type Adjudicator struct {
 	// floor is the LSN of the last entry before the term. Every entry after
 	// it is an entry that the Adjudicator appended.
 	floor logentry.LSN
-	// sharedHistory is the local Shard 0 CommitHistory for validating
-	// req.SharedReads on Data Shard write commits, or nil on Meta/Shard 0.
-	sharedHistory *CommitHistory
-	// shared holds one token. A commit whose request has SharedReads holds
-	// it from the check of its SharedReads until it appended its entry or
-	// ended without one. SharedProposedLSN takes it to read sharedProposed.
-	shared chan struct{}
-	// sharedProposed is the LSN of the last entry that the Adjudicator
-	// appended for a request whose SharedReads passed the check, or 0 when
-	// it appended none. Only the holder of the token of shared uses it.
-	sharedProposed logentry.LSN
+	// refTickets holds the tickets of the tenants.
+	refTickets refTickets
+	// shared keeps the limit of the data of the SHARED tables. Only the
+	// holder of the token of serial uses it.
+	shared sharedData
 	// catalog is the catalog version of the last entry of the term that
 	// changed the catalog, or 0 when none did. Only the holder of the token of
 	// serial uses it. catalogLSN is the LSN of that entry on this Adjudicator's
@@ -530,26 +529,26 @@ func Start(c Config) *Adjudicator {
 		streamMax = c.MaxStreamCacheBytes
 	}
 	a := &Adjudicator{
-		journal:       c.Journal,
-		closed:        c.Closed,
-		notLeader:     c.NotLeader,
-		entryLost:     c.EntryLost,
-		clock:         lc,
-		metrics:       c.Metrics,
-		serial:        make(chan struct{}, 1),
-		appended:      c.Floor,
-		floor:         c.Floor,
-		sharedHistory: c.SharedHistory,
-		shared:        make(chan struct{}, 1),
-		catalog:       c.CatalogVersion,
-		history:       history{floor: c.Floor, max: histMax},
-		ids:           objectIDs{highest: c.ObjectIDs},
-		counters:      counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
-		bitmaps:       newBitmapCache(c.Floor, bmMax),
-		streams:       newStreamCache(c.Floor, streamMax),
-		readChunk:     c.ReadChunk,
-		readRange:     c.ReadRange,
-		waits:         newWaits(),
+		journal:    c.Journal,
+		closed:     c.Closed,
+		notLeader:  c.NotLeader,
+		entryLost:  c.EntryLost,
+		clock:      lc,
+		metrics:    c.Metrics,
+		serial:     make(chan struct{}, 1),
+		appended:   c.Floor,
+		floor:      c.Floor,
+		refTickets: refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}},
+		shared:     sharedData{max: c.MaxSharedDataBytes, applied: c.SharedData},
+		catalog:    c.CatalogVersion,
+		history:    history{floor: c.Floor, max: histMax},
+		ids:        objectIDs{highest: c.ObjectIDs},
+		counters:   counters{held: map[string]*counter{}, max: heldMax, flush: flushMax, floor: c.Floor, deleteBudget: delBudget, deletesFrom: c.Floor},
+		bitmaps:    newBitmapCache(c.Floor, bmMax),
+		streams:    newStreamCache(c.Floor, streamMax),
+		readChunk:  c.ReadChunk,
+		readRange:  c.ReadRange,
+		waits:      newWaits(),
 	}
 	a.appendedAtomic.Store(uint64(c.Floor))
 	a.streams.cons = newConsumers(c.Consumers, c.ConsumersReady, c.CatalogVersion)
@@ -617,26 +616,6 @@ func takeToken(ctx context.Context, token chan struct{}) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// readsShared reports whether the Adjudicator checks SharedReads of req.
-func (a *Adjudicator) readsShared(req commitrequest.Request) bool {
-	return a.sharedHistory != nil && len(req.SharedReads) > 0
-}
-
-// SharedProposedLSN returns the LSN of the last entry that the Adjudicator
-// appended for a request whose SharedReads passed the check, or 0 when it
-// appended none. A request whose SharedReads pass the check holds the token
-// of shared until it appended its entry, so SharedProposedLSN waits for it,
-// and the LSN covers each such request whose check ended before the call.
-// It fails when ctx ends first.
-func (a *Adjudicator) SharedProposedLSN(ctx context.Context) (logentry.LSN, error) {
-	if err := takeToken(ctx, a.shared); err != nil {
-		return 0, err
-	}
-	lsn := a.sharedProposed
-	<-a.shared
-	return lsn, nil
 }
 
 // Commit decides the request req, and answers it. When the answer is
@@ -745,12 +724,6 @@ func (r *Alone) decide(ctx context.Context, req commitrequest.Request) (commitre
 	if err := checkStreamOps(req, streams, r.a.readChunk, r.a.readRange); err != nil {
 		return commitrequest.Answer{}, err
 	}
-	if r.a.readsShared(req) {
-		if err := takeToken(ctx, r.a.shared); err != nil {
-			return commitrequest.Answer{}, err
-		}
-		defer func() { <-r.a.shared }()
-	}
 	// The reads of the run are checked once, against the entries before
 	// the run: each entry after them is a promotion of this commit.
 	if ans, ok := r.a.conflict(req); ok {
@@ -820,10 +793,7 @@ func (a *Adjudicator) preload(ctx context.Context, req commitrequest.Request, pr
 // references whose visible_at is at or before the leader time of req, in
 // entries of their own, as promoteDue does. Then it checks the reads of req
 // against the history, unless checked is true: a run alone checks them
-// before, as conflict does. When req has SharedReads, decide holds the token
-// of shared from that check until it returns, and the caller holds it when
-// checked is true. So the entry of req is in sharedProposed before
-// SharedProposedLSN can read it.
+// before, as conflict does.
 //
 // A request aborts when the history cannot tell what an entry after its
 // snapshot wrote, or when such an entry wrote into a range that it read. The
@@ -844,12 +814,6 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, retry, err
 	}
 	if !checked {
-		if a.readsShared(req) {
-			if err := takeToken(ctx, a.shared); err != nil {
-				return commitrequest.Answer{}, false, err
-			}
-			defer func() { <-a.shared }()
-		}
 		if ans, ok := a.conflict(req); ok {
 			return ans, false, nil
 		}
@@ -859,6 +823,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	}
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
+	}
+	if err := a.shared.check(req.SharedDataDelta); err != nil {
+		return commitrequest.Answer{}, false, err
 	}
 	if retry, err := a.detachDropped(ctx, req, pre.streams, now); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
@@ -905,9 +872,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	lsn := ticket.LSN()
-	if a.readsShared(req) {
-		a.sharedProposed = lsn
-	}
+	a.shared.appended(lsn, req.SharedDataDelta)
 	a.counters.appended(ticket, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)
 	a.streams.commit(lsn, req.Mutations, run)
@@ -979,37 +944,16 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 
 // conflict returns the answer Aborted when the history cannot tell what an
 // entry after the snapshot of req wrote, or when such an entry wrote into a
-// range that req read. When SharedHistory is configured and req carries
-// SharedReads, it also validates req.SharedReads against req.SharedSnapshot
-// while keeping Answer.LSN at this shard's a.appended and selecting the
-// earliest conflicting read index when both conflict. The caller holds the
-// token of serial.
+// range that req read. The caller holds the token of serial.
 func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer, bool) {
-	r1, idx1, ok1 := a.history.check(req.Snapshot, req.Reads)
-	var (
-		r2   commitrequest.Reason
-		idx2 int
-		ok2  bool
-	)
-	if a.sharedHistory != nil && len(req.SharedReads) > 0 {
-		r2, idx2, ok2 = a.sharedHistory.Check(req.SharedSnapshot, req.SharedReads)
-	}
-	switch {
-	case !ok1 && !ok2:
+	r, idx, ok := a.history.check(req.Snapshot, req.Reads)
+	if !ok {
 		return commitrequest.Answer{}, false
-	case ok1 && !ok2:
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r1, LSN: a.appended, Read: idx1}, true
-	case !ok1 && ok2:
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r2, LSN: a.appended, Read: idx2, SharedConflict: true}, true
-	case r1 != commitrequest.Conflict:
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r1, LSN: a.appended}, true
-	case r2 != commitrequest.Conflict:
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r2, LSN: a.appended, SharedConflict: true}, true
-	case idx2 < idx1:
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r2, LSN: a.appended, Read: idx2, SharedConflict: true}, true
-	default:
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r1, LSN: a.appended, Read: idx1}, true
 	}
+	if r != commitrequest.Conflict {
+		idx = 0
+	}
+	return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: r, LSN: a.appended, Read: idx}, true
 }
 
 // promoteDue makes the scheduled events of each Stream of loads whose
@@ -1221,4 +1165,163 @@ func (o *objectIDs) last() uint64 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.highest
+}
+
+// refTickets holds the tickets of the commits on a Tenant Shard that read
+// SHARED tables, for each tenant. The numbers of the tickets grow over all
+// the tenants, so a number names one ticket for the whole term.
+type refTickets struct {
+	mu sync.Mutex
+	// last is the number of the last ticket given.
+	last   uint64
+	queues map[keyspace.Tenant]*tenantRefQueue
+}
+
+// tenantRefQueue holds the tickets of one tenant that are not released.
+// The map of refTickets holds it while it has a ticket or a wait.
+type tenantRefQueue struct {
+	// active holds the numbers of the tickets, in increasing order.
+	active []uint64
+	// released closes when a ticket is released, and is replaced then.
+	released chan struct{}
+	// waits counts the calls of WaitRefTickets that wait on the queue.
+	waits int
+}
+
+// AcquireRefTicket gives a ticket of the tenant tn, and returns its number.
+// The caller releases it with ReleaseRefTicket.
+func (a *Adjudicator) AcquireRefTicket(tn keyspace.Tenant) uint64 {
+	t := &a.refTickets
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.last++
+	q := t.queues[tn]
+	if q == nil {
+		q = &tenantRefQueue{released: make(chan struct{})}
+		t.queues[tn] = q
+	}
+	q.active = append(q.active, t.last)
+	return t.last
+}
+
+// ReleaseRefTicket gives back the ticket gen of the tenant tn. A ticket
+// that is not held, such as one released before, is ignored.
+func (a *Adjudicator) ReleaseRefTicket(tn keyspace.Tenant, gen uint64) {
+	t := &a.refTickets
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	q := t.queues[tn]
+	if q == nil {
+		return
+	}
+	i, found := slices.BinarySearch(q.active, gen)
+	if !found {
+		return
+	}
+	q.active = slices.Delete(q.active, i, i+1)
+	close(q.released)
+	q.released = make(chan struct{})
+	t.drop(tn, q)
+}
+
+// WaitRefTickets waits until each ticket of the tenant tn that was given
+// before the call is released. It does not wait for the tickets of other
+// tenants, nor for those given after the call. It fails when ctx ends
+// first.
+func (a *Adjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error {
+	t := &a.refTickets
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	q := t.queues[tn]
+	if q == nil {
+		return nil
+	}
+	upto := t.last
+	q.waits++
+	defer func() {
+		q.waits--
+		t.drop(tn, q)
+	}()
+	for len(q.active) > 0 && q.active[0] <= upto {
+		released := q.released
+		t.mu.Unlock()
+		//detcheck:allow a snapshot of a tenant waits for the release of the tickets of the tenant, and honors the context of its request
+		select {
+		case <-released:
+		case <-ctx.Done():
+			t.mu.Lock()
+			return ctx.Err()
+		}
+		t.mu.Lock()
+	}
+	return nil
+}
+
+// drop removes the queue q of tn when it holds no ticket and no wait. The
+// caller holds mu.
+func (t *refTickets) drop(tn keyspace.Tenant, q *tenantRefQueue) {
+	if len(q.active) == 0 && q.waits == 0 && t.queues[tn] == q {
+		delete(t.queues, tn)
+	}
+}
+
+// sharedData keeps the limit of the bytes of the data of the SHARED tables
+// on the Global Shard.
+type sharedData struct {
+	// max is the limit, or 0 when the Adjudicator keeps none.
+	max int64
+	// applied gives the LSN of the last applied entry, and the bytes that
+	// the applied entries hold.
+	applied func() (logentry.LSN, int64)
+	// pending holds the appended entries with a change of the bytes, in the
+	// order of their LSNs, from after the last applied entry that the last
+	// call of applied gave.
+	pending []sharedDelta
+}
+
+// sharedDelta is the change of the bytes of the data of the SHARED tables
+// that the entry at lsn makes.
+type sharedDelta struct {
+	lsn   logentry.LSN
+	delta int64
+}
+
+// check fails with SIZE_LIMIT_EXCEEDED when the entry of a request with the
+// change delta would make the data of the SHARED tables larger than the
+// limit. A change that makes the data no larger passes.
+func (s *sharedData) check(delta int64) error {
+	if s.max <= 0 || delta <= 0 {
+		return nil
+	}
+	total := s.total()
+	if total+delta <= s.max {
+		return nil
+	}
+	return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the data of the SHARED tables would have %d bytes, more than the limit of %d bytes of the data of the SHARED tables", total+delta, s.max),
+		dberr.Field(reasons.MetadataLimit, "shared_data_size"))
+}
+
+// total returns the bytes of the data of the SHARED tables after the
+// appended entries.
+func (s *sharedData) total() int64 {
+	lsn, total := s.applied()
+	i := 0
+	for i < len(s.pending) && s.pending[i].lsn <= lsn {
+		i++
+	}
+	s.pending = slices.Delete(s.pending, 0, i)
+	for _, p := range s.pending {
+		total += p.delta
+	}
+	return total
+}
+
+// appended records the change delta of the entry at lsn, which the
+// Adjudicator appended.
+func (s *sharedData) appended(lsn logentry.LSN, delta int64) {
+	if s.max <= 0 || delta == 0 {
+		return
+	}
+	s.total()
+	s.pending = append(s.pending, sharedDelta{lsn: lsn, delta: delta})
 }

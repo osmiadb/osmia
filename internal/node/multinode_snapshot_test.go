@@ -156,21 +156,18 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 	return nil
 }
 
-// staleSharedCommit commits, on the Data Shard of the tenant ta of n, a
-// write whose reads of SHARED tables are at the Shard 0 LSN that the node
-// applied before it installed a snapshot of Shard 0, when SHARED rows changed
-// after that LSN. The node does not know which keys the entries that the
-// snapshot covers wrote, so the commit must abort; one that commits can miss
-// a conflict with one of them.
+// staleSharedCommit commits, on the Tenant Shard of the tenant ta of n, a
+// write whose reads of SHARED tables are at the Global Shard LSN that the
+// node applied before it installed a snapshot of the Global Shard, when
+// SHARED rows changed after that LSN. The node does not know which keys the
+// entries that the snapshot covers wrote, so the commit must abort; one that
+// commits can miss a conflict with one of them.
 func staleSharedCommit(c *simCluster, n *Node, l lagged) error {
 	c.t.Helper()
 	ctx, cancel := c.within(time.Minute)
 	defer cancel()
 	sh := n.byID[l.shardA]
-	adj, err := sh.leading()
-	if err != nil {
-		return err
-	}
+	adj := shardAdjudicator{termAdjudicator{n: n, sh: sh}}
 	key := []byte("node test key")
 	ans, err := adj.Commit(ctx, commitrequest.Request{
 		Snapshot:       sh.log.CommittedLSN(),
@@ -204,6 +201,9 @@ func TestALaggingFollowerCatchesUpBySnapshotsAndLeads(t *testing.T) {
 		c := newSimCluster(t, 4, 3, 3)
 		defer c.close()
 		l := lagAndCatchUp(c)
+		if err := refMatchesGlobal(c.nodes[3].n); err != nil {
+			t.Fatalf("after the snapshot of the Global Shard: %v", err)
+		}
 		p3 := c.lead(3)
 		if err := checkLeads(c, c.nodes[3].n, p3, l); err != nil {
 			t.Fatal(err)

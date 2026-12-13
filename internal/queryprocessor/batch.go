@@ -261,13 +261,13 @@ type batchRun struct {
 // of the statements, and the checks of the end of a transaction of the
 // catalog, as a commit would.
 func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Result, logentry.LSN, error) {
-	s, err := p.confirmedSnapshot(ctx, 0)
+	s, err := p.tenantSnapshot(ctx, b.req.Tenant(), 0)
 	if err != nil {
 		return nil, 0, err
 	}
 	var shared *snapshot
 	if p.isTenantShard() {
-		s, shared, err = p.alignSharedSnapshot(ctx, s, 0, func(sn *snapshot) (bool, error) {
+		s, shared, err = p.alignSharedSnapshot(ctx, b.req.Tenant(), s, 0, func(sn *snapshot) (bool, error) {
 			return batchReferencesShared(b, sn)
 		})
 		if err != nil {
@@ -375,13 +375,13 @@ func readOnlyStatement(parsed *syntax.Parsed) error {
 // errConflict when the batch conflicts, and then keeps in b the
 // preconditions of the run and the LSN to read from.
 func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Result, error) {
-	s, err := p.confirmedSnapshot(ctx, b.seen)
+	s, err := p.tenantSnapshot(ctx, b.req.Tenant(), b.seen)
 	if err != nil {
 		return nil, err
 	}
 	var shared *snapshot
 	if p.isTenantShard() {
-		s, shared, err = p.alignSharedSnapshot(ctx, s, b.seen, func(sn *snapshot) (bool, error) {
+		s, shared, err = p.alignSharedSnapshot(ctx, b.req.Tenant(), s, b.seen, func(sn *snapshot) (bool, error) {
 			return batchReferencesShared(b, sn)
 		})
 		if err != nil {
@@ -470,29 +470,52 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 		if err != nil {
 			return nil, err
 		}
+		// On a Tenant Shard, the run pins the projection of the SHARED
+		// tables, and then waits for the commits of its tenant whose reads
+		// of SHARED tables the node was checking, before it takes the
+		// token of serial: such a commit takes the token after its check.
+		var shared *snapshot
+		if p.isTenantShard() {
+			if b.usesShared {
+				if shared, err = p.openRefSnapshot(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if err := p.adj.WaitRefTickets(ctx, refTenant(b.req.Tenant())); err != nil {
+				return nil, errors.Join(err, closeSnapshot(shared))
+			}
+		}
 		alone, err := p.adj.Alone(ctx)
 		if err != nil {
-			return nil, err
+			return nil, errors.Join(err, closeSnapshot(shared))
 		}
 		s, err := p.snapshot(ctx, max(confirmed, alone.LSN()), true)
 		if err != nil {
 			alone.End()
-			return nil, err
+			return nil, errors.Join(err, closeSnapshot(shared))
 		}
-		var shared *snapshot
 		if p.isTenantShard() {
 			need, nerr := batchReferencesShared(b, s)
 			if nerr != nil {
 				alone.End()
-				return nil, errors.Join(nerr, s.Close())
+				return nil, errors.Join(nerr, s.Close(), closeSnapshot(shared))
 			}
-			if need {
+			if need && shared == nil {
 				b.usesShared = true
-				shared, err = p.openShard0Snapshot(ctx)
-				if err != nil {
+				alone.End()
+				if err := s.Close(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if !need && shared != nil {
+				if err := shared.Close(); err != nil {
 					alone.End()
 					return nil, errors.Join(err, s.Close())
 				}
+				shared = nil
+			}
+			if need {
 				if shared.CatalogVersion() != s.CatalogVersion() {
 					target := max(s.CatalogVersion(), shared.CatalogVersion())
 					cerr := errors.Join(s.Close(), shared.Close())
@@ -677,4 +700,12 @@ func parse(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap) (*syn
 		}
 	}
 	return p, nil
+}
+
+// closeSnapshot closes s, when it is not nil.
+func closeSnapshot(s *snapshot) error {
+	if s == nil {
+		return nil
+	}
+	return s.Close()
 }

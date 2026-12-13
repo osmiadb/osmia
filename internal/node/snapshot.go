@@ -28,9 +28,11 @@ import (
 //   - the saved LSN of the shard, which is the LSN of the installed state,
 //     and, once the state is published, the entries that the run of its
 //     Journal passed;
-//   - on Shard 0, the history of the writes of the SHARED tables, whose
-//     floor becomes the LSN of the snapshot, so that a commit that read
-//     SHARED tables at a snapshot before it aborts and runs again;
+//   - on the Global Shard, the projection of the SHARED tables, which it
+//     builds again from the installed state, and its history of the writes
+//     of the SHARED tables, whose floor becomes the LSN of the snapshot, so
+//     that a commit that read SHARED tables at a snapshot before it aborts
+//     and runs again;
 //   - on Meta, the catalog changes that the CatalogSyncer keeps, whose base
 //     becomes the catalog version of the snapshot, so that a Data Shard
 //     behind it catches up by the difference of the catalogs, and the
@@ -132,8 +134,11 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, 
 	stale := testport.Enabled && testport.Defect(defectNodeKeepsStaleState)
 	switch sh.id {
 	case shardmap.GlobalID:
+		if err := n.ref.rebuild(v); err != nil {
+			return nil, err
+		}
 		if !stale {
-			n.shard0History.ResetFloor(lsn)
+			n.ref.history.ResetFloor(lsn)
 		}
 	case shardmap.MetaID:
 		if !stale {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -198,6 +199,56 @@ func TestAFailedBeforeFlushBreaksTheStoreAndSwitchesNoManifest(t *testing.T) {
 		}
 		if got := scan(t, again, nil, nil); len(got) != 0 {
 			t.Fatalf("the store holds %s after the open, want nothing", fmt.Sprint(got))
+		}
+	})
+}
+
+// TestFlushReturnsAfterTheCallOfAfterFlush holds the call of AfterFlush of
+// the flush that a Flush waits for. Flush does not return while the call
+// runs, and returns once it ends. So when Flush returns, the owner removed
+// what only the durable state before the flush named.
+func TestFlushReturnsAfterTheCallOfAfterFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var holding atomic.Bool
+		ex := backgroundtest.New(t, clock.Real{})
+		s, err := kv.Open(vfs.NewMem(), "kv", kv.Options{
+			Clock: clock.Real{}, Group: keyspace.Group, Executor: ex,
+			AfterFlush: func(uint64) {
+				if holding.CompareAndSwap(true, false) {
+					close(entered)
+					<-release
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		writeKeys(t, s, 0, 3)
+		holding.Store(true)
+		flushed := make(chan error, 1)
+		go func() { flushed <- s.Flush() }()
+		<-entered
+		synctest.Wait()
+		var early error
+		returned := false
+		select {
+		case early = <-flushed:
+			returned = true
+		default:
+		}
+		close(release)
+		if !returned {
+			early = <-flushed
+		}
+		if err := s.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		if returned {
+			t.Fatalf("Flush returned %v while the call of AfterFlush of its flush ran", early)
+		}
+		if early != nil {
+			t.Fatalf("Flush: %v", early)
 		}
 	})
 }

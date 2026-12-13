@@ -42,7 +42,9 @@
 // number of the last batch of the durable state, as Batches numbers the
 // batches. The owner removes there the data of other stores that only the
 // durable state before the switch named, so that no crash leaves a durable
-// state that names data that the owner removed.
+// state that names data that the owner removed. A Flush returns after the
+// call of AfterFlush of the flush that made its batches durable, so the
+// owner removed that data when Flush returns.
 //
 // A flush writes whole memtables, in the order of the batches. So after a
 // crash, the Store holds exactly the batches of the last flush that ended:

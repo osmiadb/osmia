@@ -45,7 +45,8 @@ type Options struct {
 	// holds, as Batches numbers them. The goroutine of the flush calls it
 	// with no lock of the Store held, so it may call Batches and
 	// DurableApplied. It must not call another method of the Store. A Flush
-	// can return before the call. It can be nil.
+	// that waits for the batches of the flush returns after the call. It can
+	// be nil.
 	AfterFlush func(durable uint64)
 	// MemoryBudget is the memory that the owner of the Store gives it, in
 	// bytes. The cache of blocks takes a part of it. 0 means no budget, and
@@ -660,7 +661,7 @@ func (s *EngineStore) Freeze() error {
 	return s.storeErr(s.e.Freeze())
 }
 
-// Flush freezes the active memtable and waits until the stage flushed it, so that each batch that a Write made before is durable. A
+// Flush freezes the active memtable and waits until the stage flushed it, so that each batch that a Write made before is durable, and AfterFlush of the flush returned. A
 // Flush that waits when the Store breaks returns the error that broke it.
 func (s *EngineStore) Flush() error {
 	if s.closed.Load() {

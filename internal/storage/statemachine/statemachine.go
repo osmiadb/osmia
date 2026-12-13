@@ -543,8 +543,9 @@ func (m *Machine) check(e logentry.Entry) error {
 
 // Checkpoint makes the state durable at the LSN of the last entry that the
 // Machine applied: it flushes the Table / State layer, which syncs the
-// Stream layer before it writes. Open starts again at that LSN, or at a
-// later one, and CheckpointLSN returns it or a later LSN.
+// Stream layer before it writes. When it returns, the Stream layer removed
+// what only the durable state before the flush named. Open starts again at
+// that LSN, or at a later one, and CheckpointLSN returns it or a later LSN.
 //
 // When Checkpoint fails, the Machine stops, as after a failed Apply. A sync
 // that failed cannot be tried again, because the disk can have dropped the

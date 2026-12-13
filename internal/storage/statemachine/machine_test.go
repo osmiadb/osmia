@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -12,7 +13,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -109,7 +109,7 @@ func openMachine(t *testing.T, fsys vfs.FS, size int64) (*statemachine.Machine, 
 	t.Cleanup(func() {
 		// A test that closes the Machine itself makes this Close fail
 		// with ErrClosed of the layers.
-		if err := m.Close(); err != nil && (!errors.Is(err, kv.ErrClosed) || !errors.Is(err, stream.ErrClosed) || !errors.Is(err, columnar.ErrClosed)) {
+		if err := m.Close(); err != nil && (!errors.Is(err, kv.ErrClosed) || !errors.Is(err, stream.ErrClosed)) {
 			t.Errorf("Close: %v", err)
 		}
 	})
@@ -286,12 +286,7 @@ func TestApplyRefusesAnEntryThatCannotFollowTheState(t *testing.T) {
 		{"a deletion of a position of a stream with no event", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{deleteEvents(5, 0, 1)}})},
 		{"an append at the old end of a stream that the entry dropped", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{dropStream(1), emit(1, 1, "y")}})},
 		{"a deletion of a position of a stream that the entry dropped", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{dropStream(1), deleteEvents(1, 0, 1)}})},
-		{"a put of a key of a part", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{put("\x15x", "x")}})},
-		{"a delete of a key of a tombstone", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{del("\x16x")}})},
-		{"a range deletion of the keys of the parts", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{delRange("\x15", "\x16")}})},
-		{"a deletion of a table after an append to it", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 0), logentry.ColumnarDelete{TableID: 7}}})},
-		{"an append of a row with another time index value", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{badTimeAppend()}})},
-		{"an append with another kind of a column", 2, encoded(entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 0), otherKindAppend()}})},
+		{"a mutation of a kind that an earlier build removed", 2, reservedKindEntry},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -319,6 +314,15 @@ func rangeEntry(lower, upper string) func(t *testing.T) []byte {
 			{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: r}},
 		}})
 	}
+}
+
+// reservedKindEntry returns the encoding of an entry at t0 with one mutation
+// of the kind with the field number 5 of Effect, which the build reserves
+// after it removed the kind.
+func reservedKindEntry(t *testing.T) []byte {
+	eff := &internalv1.Effect{}
+	eff.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), nil))
+	return marshal(t, &internalv1.Entry{LeaderTime: timestamppb.New(t0), Effects: []*internalv1.Effect{eff}})
 }
 
 func encoded(e entry) func(t *testing.T) []byte {

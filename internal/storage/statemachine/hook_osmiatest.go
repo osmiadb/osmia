@@ -9,7 +9,7 @@ import "sync/atomic"
 var commitHook atomic.Pointer[func(CommitStage)]
 
 // SetCommitHook sets the function invoked at deterministic CommitStage points
-// during Apply, CommitColumnarStep, and stream reclamation. A nil fn clears
+// during Apply and stream reclamation. A nil fn clears
 // it. Only the test-only build provides this hook.
 func SetCommitHook(fn func(CommitStage)) {
 	if fn == nil {

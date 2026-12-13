@@ -13,37 +13,35 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
 
-// TestAStartReplaysTheMemPartsBeforeItGivesAView applies appends whose rows
-// stay in the MemParts, flushes the Table / State layer alone, and crashes.
-// The Machine on the disk of the crash starts at the columnar flushed LSN,
-// before the LSN of its Table / State layer. It gives no View, and does not
-// publish the LSN of the layer, until it applied the entries up to it to the
-// Columnar Store. Then it has the digest of the
-// replay of the entries.
-func TestAStartReplaysTheMemPartsBeforeItGivesAView(t *testing.T) {
-	var entries [][]byte
-	for i := range 5 {
-		entries = append(entries, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{appendRows(7, "a", uint64(i+1), int64(i))}}))
-	}
-	want := build(t)
-	for i, data := range entries {
-		if err := want.Apply(logentry.LSN(i+1), data); err != nil {
-			t.Fatal(err)
-		}
+// TestAStartReplaysTheEntriesAfterTheDurableLSN applies five entries, makes
+// a checkpoint after the third, and crashes with what is not durable lost.
+// CheckpointLSN names the LSN of the durable applied record. The Machine on
+// the disk of the crash starts at that LSN, gives a View of it at once,
+// refuses the entry at that LSN again, and the entries strictly after it
+// build the digest of the whole history.
+func TestAStartReplaysTheEntriesAfterTheDurableLSN(t *testing.T) {
+	entries := []entry{
+		{at: t0, mutations: []logentry.Mutation{put("a", "1"), emit(1, 0, "e0")}},
+		{at: t0, mutations: []logentry.Mutation{put("b", "2")}},
+		{at: t0, mutations: []logentry.Mutation{emit(1, 1, "e1"), deleteEvents(1, 0, 1)}},
+		{at: t0, mutations: []logentry.Mutation{put("a", "3"), emit(2, 0, "f0")}},
+		{at: t0, mutations: []logentry.Mutation{del("b")}},
 	}
 	rec := vfs.NewRecording(vfs.NewMem())
 	m, err := statemachine.Open(rec, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, data := range entries {
-		if err := m.Apply(logentry.LSN(i+1), data); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tables, _ := m.Layers()
-	if err := tables.Flush(); err != nil {
+	applyAll(t, m, entries[:3]...)
+	if err := m.Checkpoint(); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := m.CheckpointLSN(); err != nil || got != 3 {
+		t.Fatalf("CheckpointLSN after the checkpoint at LSN 3 = %d, %v, want 3", got, err)
+	}
+	applyAll(t, m, entries[3:]...)
+	if got, err := m.CheckpointLSN(); err != nil || got != 3 {
+		t.Fatalf("CheckpointLSN after two entries with no flush = %d, %v, want 3", got, err)
 	}
 	disk, err := rec.Crash(len(rec.Ops()), vfs.LoseUnsynced)
 	if err != nil {
@@ -54,33 +52,24 @@ func TestAStartReplaysTheMemPartsBeforeItGivesAView(t *testing.T) {
 	}
 
 	m, _ = openMachine(t, disk, 0)
-	if m.AppliedLSN() != 1 || m.StateLSN() != 5 {
-		t.Fatalf("the Machine starts at LSN %d with its table / state layer at LSN %d, want 1 and 5", m.AppliedLSN(), m.StateLSN())
+	if got := m.AppliedLSN(); got != 3 {
+		t.Fatalf("the Machine starts at LSN %d, want the durable LSN 3", got)
 	}
-	wait := m.Views().Wait(5)
-	for i := 1; i < 5; i++ {
-		if _, err := m.Views().View(); err == nil {
-			t.Fatalf("at LSN %d, before the replay ended, Views gives a View", m.AppliedLSN())
-		}
-		// Wait closes its channel when Views publishes LSN 5, so it is open
-		// while Applied is before it.
-		if got, err := m.Views().Applied(); err != nil || got >= 5 {
-			t.Fatalf("at LSN %d, Views published LSN %d, %v, before the replay ended", m.AppliedLSN(), got, err)
-		}
-		if err := m.Apply(logentry.LSN(i+1), entries[i]); err != nil {
-			t.Fatalf("replay the entry at LSN %d: %v", i+1, err)
-		}
+	if got, err := m.CheckpointLSN(); err != nil || got != 3 {
+		t.Fatalf("CheckpointLSN at the start = %d, %v, want 3", got, err)
 	}
-	if got, err := m.Views().Applied(); err != nil || got != 5 {
-		t.Fatalf("after the replay, Views published LSN %d, %v, want 5", got, err)
+	if got, err := m.Views().Applied(); err != nil || got != 3 {
+		t.Fatalf("Views published LSN %d, %v at the start, want 3", got, err)
 	}
-	<-wait
-	v := view(t, m)
-	if got := rowsAt(t, v, 7); len(got) != 5 {
-		t.Errorf("after the replay, a View reads %q, want 5 rows", got)
+	closeView(t, view(t, m))
+	if got, want := digest(t, m), digest(t, build(t, entries[:3]...)); got != want {
+		t.Fatalf("the Machine starts with the digest %s, want the digest %s of the state at LSN 3", got, want)
 	}
-	closeView(t, v)
-	if got, w := digest(t, m), digest(t, want); got != w {
-		t.Errorf("after the replay, the digest is %s, want %s", got, w)
+	if err := m.Apply(3, mustEncode(t, logentry.Entry{LeaderTime: entries[2].at, Mutations: entries[2].mutations})); err == nil {
+		t.Fatal("the Machine applied the entry at the durable LSN 3 again")
+	}
+	applyAll(t, m, entries[3:]...)
+	if got, want := digest(t, m), digest(t, build(t, entries...)); got != want {
+		t.Errorf("after the replay of LSN 4 and 5, the digest is %s, want %s", got, want)
 	}
 }

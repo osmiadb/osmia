@@ -36,16 +36,15 @@ func FuzzDecodeRootRecord(f *testing.F) {
 		}
 		f.Add(b)
 	}
-	addRec(record{lsn: 1, leaderTime: t0, catalog: 1, colFlushed: 1})
-	addRec(record{lsn: 10, leaderTime: t0, catalog: 3, colFlushed: 7})
-	addRec(record{lsn: 5, leaderTime: t0, catalog: 0, colFlushed: 0})
+	addRec(record{lsn: 1, leaderTime: t0, catalog: 1})
+	addRec(record{lsn: 10, leaderTime: t0, catalog: 3})
+	addRec(record{lsn: 5, leaderTime: t0, catalog: 0})
 
 	// Forward-compatible record carrying unknown fields.
 	withUnknown := &internalv1.AppliedRecord{
-		Lsn:                4,
-		LeaderTime:         timestamppb.New(t0),
-		CatalogVersion:     2,
-		ColumnarFlushedLsn: 4,
+		Lsn:            4,
+		LeaderTime:     timestamppb.New(t0),
+		CatalogVersion: 2,
 	}
 	var extra []byte
 	extra = protowire.AppendTag(extra, 2047, protowire.VarintType)
@@ -74,9 +73,6 @@ func FuzzDecodeRootRecord(f *testing.F) {
 		if data == nil {
 			return
 		}
-		if r.colFlushed > r.lsn {
-			t.Fatalf("decoded colFlushed %d > lsn %d", r.colFlushed, r.lsn)
-		}
 		enc, err := r.encode()
 		if err != nil {
 			t.Fatalf("encode decoded record: %v", err)
@@ -90,7 +86,7 @@ func FuzzDecodeRootRecord(f *testing.F) {
 		if err != nil {
 			t.Fatalf("round-trip decodeRecord: %v", err)
 		}
-		if rt.lsn != r.lsn || !rt.leaderTime.Equal(r.leaderTime) || rt.catalog != r.catalog || rt.colFlushed != r.colFlushed {
+		if rt.lsn != r.lsn || !rt.leaderTime.Equal(r.leaderTime) || rt.catalog != r.catalog {
 			t.Fatalf("round-trip record mismatch: got %+v, want %+v", rt, r)
 		}
 	})
@@ -135,14 +131,15 @@ func FuzzDecodeStreamEnd(f *testing.F) {
 	})
 }
 
-// FuzzApplyAndDigest drives a State Machine through random table, stream, and
-// columnar mutations, checkpoints, split KV flushes, pinned Views, and invalid
-// entries, checking reference-model agreement, pinned View Digest invariance,
-// split-recovery replay, and empty-replay Digest determinism.
+// FuzzApplyAndDigest drives a State Machine through random table and stream
+// mutations, checkpoints, restarts, pinned Views, and invalid entries,
+// checking reference-model agreement, pinned View Digest invariance, the
+// replay of a restart after the durable LSN, and empty-replay Digest
+// determinism.
 func FuzzApplyAndDigest(f *testing.F) {
-	f.Add([]byte{0, 1, 2, 1, 1, 3, 2, 0, 3, 3, 1, 4, 4, 1, 0, 5, 0, 1, 10, 0, 0, 9, 1, 0, 6, 0, 1, 8, 0, 0, 11, 0, 0})
-	f.Add([]byte{5, 0, 1, 5, 1, 2, 10, 0, 0, 9, 1, 0, 7, 0, 1, 8, 1, 0, 8, 2, 0, 9, 0, 0})
-	f.Add([]byte{3, 0, 2, 10, 0, 0, 4, 0, 1, 5, 0, 3, 9, 1, 0, 6, 1, 0, 11, 2, 0})
+	f.Add([]byte{0, 1, 2, 1, 1, 3, 2, 0, 3, 3, 1, 4, 4, 1, 0, 6, 0, 0, 5, 1, 0, 3, 0, 1, 5, 0, 0, 7, 0, 0})
+	f.Add([]byte{3, 0, 1, 3, 1, 2, 6, 0, 0, 5, 1, 0, 0, 0, 1, 7, 3, 0, 5, 1, 0})
+	f.Add([]byte{3, 0, 2, 6, 0, 0, 4, 0, 1, 3, 0, 3, 5, 1, 0, 4, 1, 0, 7, 2, 0})
 
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		if len(ops) == 0 || len(ops) > 120 {
@@ -177,71 +174,9 @@ func FuzzApplyAndDigest(f *testing.F) {
 		streamLen := map[uint64]uint64{}
 		var log [][]byte
 		curTime := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
-		day0 := logentry.PartitionDayOf(curTime.UnixMicro())
 		var lsn logentry.LSN
 
-		// Track active schema and sequence per columnar table (7 = tenanted, 8 = untenanted).
-		type colSchema struct {
-			hasTenant bool
-			cols      []logentry.ColumnarAlterColumn
-			nextCol   uint32
-			nextSeq   uint64
-		}
-		kindTS := uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)
-		kindStr := uint8(internalv1.TypeKind_TYPE_KIND_STRING)
-		kindI64 := uint8(internalv1.TypeKind_TYPE_KIND_INT64)
-		schemas := map[uint64]*colSchema{
-			7: {hasTenant: true, cols: []logentry.ColumnarAlterColumn{{ColumnID: 1, Kind: kindTS}, {ColumnID: 2, Kind: kindStr}}, nextCol: 3, nextSeq: 1},
-			8: {hasTenant: false, cols: []logentry.ColumnarAlterColumn{{ColumnID: 1, Kind: kindTS}, {ColumnID: 2, Kind: kindStr}}, nextCol: 3, nextSeq: 1},
-		}
-		appendField := func(b []byte, id uint64, payload []byte) []byte {
-			b = binary.AppendUvarint(b, id)
-			b = binary.AppendUvarint(b, uint64(len(payload))+1)
-			return append(b, payload...)
-		}
-		buildColAppend := func(tid uint64, b1, b2 byte) logentry.ColumnarAppend {
-			sc := schemas[tid]
-			day := day0 + int32(b1&1)
-			ts := int64(day)*logentry.MicrosPerDay + int64(b2)*1_000_000 + int64(sc.nextSeq)
-			tenant := ""
-			if sc.hasTenant {
-				tenant = []string{"a", "b"}[(b1>>1)&1]
-			}
-			a := logentry.ColumnarAppend{
-				TableID:           tid,
-				PartitionDay:      day,
-				HasTenant:         sc.hasTenant,
-				Tenant:            tenant,
-				TimeIndexColumnID: 1,
-				FirstSeq:          sc.nextSeq,
-				Timestamps:        []int64{ts},
-			}
-			sc.nextSeq++
-			var row []byte
-			for _, c := range sc.cols {
-				a.Columns = append(a.Columns, logentry.ColumnarColumnSpec{
-					ColumnID: c.ColumnID, Kind: c.Kind, Nullable: c.ColumnID != 1,
-				})
-				switch c.ColumnID {
-				case 1:
-					row = appendField(row, 1, binary.AppendVarint(nil, ts))
-				case 2:
-					if b2&1 == 0 {
-						row = appendField(row, 2, []byte{'s', '0' + (b2 & 7)})
-					}
-				default:
-					if c.Kind == kindStr {
-						row = appendField(row, uint64(c.ColumnID), []byte{'x', '0' + (b2 & 3)})
-					} else {
-						row = appendField(row, uint64(c.ColumnID), binary.AppendVarint(nil, int64(b2)))
-					}
-				}
-			}
-			a.Rows = [][]byte{row}
-			return a
-		}
-
-		// Use printable keys starting with 'k' to avoid State Machine ownKinds tags.
+		// Use printable keys starting with 'k' to avoid the tag of stream_end.
 		keyOf := func(b byte) []byte { return []byte{'k', 'a' + (b & 7)} }
 
 		applyValid := func(muts ...logentry.Mutation) {
@@ -261,7 +196,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 		}
 
 		for i := 0; i < len(ops); {
-			op := ops[i] % 12
+			op := ops[i] % 8
 			i++
 			var b1, b2 byte
 			if i < len(ops) {
@@ -322,127 +257,50 @@ func FuzzApplyAndDigest(f *testing.F) {
 					delete(streamLen, sid)
 				}
 
-			case 5: // ColumnarAppend
-				tid := uint64(7 + (b1 & 1))
-				applyValid(buildColAppend(tid, b1, b2))
-
-			case 6: // ColumnarDelete (tenant or whole-table)
-				tid := uint64(7 + (b1 & 1))
-				if tid == 7 && b2&1 == 0 {
-					tenant := []string{"a", "b"}[(b2>>1)&1]
-					applyValid(logentry.ColumnarDelete{TableID: tid, HasTenant: true, Tenant: tenant})
-				} else {
-					applyValid(logentry.ColumnarDelete{TableID: tid})
-					schemas[tid] = &colSchema{
-						hasTenant: tid == 7,
-						cols:      []logentry.ColumnarAlterColumn{{ColumnID: 1, Kind: kindTS}, {ColumnID: 2, Kind: kindStr}},
-						nextCol:   3,
-						nextSeq:   schemas[tid].nextSeq,
-					}
-				}
-
-			case 7: // ExpireColumnarParts
-				tid := uint64(7 + (b1 & 1))
-				day := day0 + int32(b2&1)
-				maxTS := int64(day)*logentry.MicrosPerDay + int64(b2)*1_000_000
-				applyValid(logentry.ExpireColumnarParts{
-					TableID:    tid,
-					Partitions: []logentry.ExpiredPartition{{PartitionDay: day, MaxTimestamp: maxTS}},
-				})
-
-			case 8: // ColumnarAlterTable + optional background step
-				tid := uint64(7 + (b1 & 1))
-				sc := schemas[tid]
-				alt := logentry.ColumnarAlterTable{TableID: tid}
-				switch b2 % 3 {
-				case 0: // Add column with empty []byte{} or non-empty default
-					c := logentry.ColumnarAlterColumn{ColumnID: sc.nextCol, Kind: kindStr, HasOriginDefault: true}
-					if b1&2 == 0 {
-						c.OriginDefault = []byte{}
-					} else {
-						c.OriginDefault = []byte("d")
-					}
-					sc.nextCol++
-					sc.cols = append(sc.cols, c)
-				case 1: // Add nullable column with no origin default (NULL)
-					c := logentry.ColumnarAlterColumn{ColumnID: sc.nextCol, Kind: kindI64}
-					sc.nextCol++
-					sc.cols = append(sc.cols, c)
-				default: // Drop a column if more than 2 exist
-					if len(sc.cols) > 2 {
-						idx := len(sc.cols) - 1
-						alt.DroppedColumnIDs = []uint32{sc.cols[idx].ColumnID}
-						sc.cols = slices.Delete(sc.cols, idx, idx+1)
-					} else {
-						c := logentry.ColumnarAlterColumn{ColumnID: sc.nextCol, Kind: kindI64, HasOriginDefault: true, OriginDefault: binary.AppendVarint(nil, 7)}
-						sc.nextCol++
-						sc.cols = append(sc.cols, c)
-					}
-				}
-				alt.Columns = slices.Clone(sc.cols)
-				applyValid(alt)
-				if st, err := mA.PlanColumnarStep(); err == nil && st != nil {
-					if rerr := st.Run(); rerr == nil {
-						if cerr := mA.CommitColumnarStep(st); cerr != nil {
-							st.Release()
-							t.Fatalf("CommitColumnarStep: %v", cerr)
-						}
-					}
-					st.Release()
-				}
-
-			case 9: // Checkpoint or Split Flush recovery check
+			case 5: // Checkpoint, and a restart that replays the entries after it
 				if b1&1 == 0 {
 					if err := mA.Checkpoint(); err != nil {
 						t.Fatalf("Checkpoint at LSN %d: %v", lsn, err)
 					}
-				} else {
-					// Split Flush: flush KV alone without flushing Columnar MemParts,
-					// then verify reopening on a CoW Clone replays C+1..K to the exact Digest.
-					if err := mA.tables.Flush(); err != nil {
-						t.Fatalf("Split Flush at LSN %d: %v", lsn, err)
-					}
-					wantDig, err := mA.Digest()
-					if err != nil {
-						t.Fatalf("Digest after Split Flush: %v", err)
-					}
-					snap := fsA.Clone()
-					recM, err := Open(snap, "sm", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: 128})
-					if err != nil {
-						t.Fatalf("Open split-flush clone at LSN %d: %v", lsn, err)
-					}
-					if recM.AppliedLSN() < recM.StateLSN() {
-						if v, verr := recM.Views().View(); verr == nil {
-							_ = v.Close()
-							_ = recM.Close()
-							t.Fatalf("View succeeded during split replay at %d/%d", recM.AppliedLSN(), recM.StateLSN())
-						}
-						if _, derr := recM.Digest(); derr == nil {
-							_ = recM.Close()
-							t.Fatalf("Digest succeeded during split replay at %d/%d", recM.AppliedLSN(), recM.StateLSN())
-						}
-					}
-					for recM.AppliedLSN() < lsn {
-						next := recM.AppliedLSN() + 1
-						if err := recM.Apply(next, log[next-1]); err != nil {
-							_ = recM.Close()
-							t.Fatalf("split-flush replay LSN %d: %v", next, err)
-						}
-					}
-					gotDig, err := recM.Digest()
-					if err != nil {
+				}
+				// A restart on a copy of the disk starts at the durable LSN,
+				// and the entries after it rebuild the exact state.
+				wantDig, err := mA.Digest()
+				if err != nil {
+					t.Fatalf("Digest before the restart: %v", err)
+				}
+				durable, err := mA.CheckpointLSN()
+				if err != nil {
+					t.Fatalf("CheckpointLSN at LSN %d: %v", lsn, err)
+				}
+				recM, err := Open(fsA.Clone(), "sm", Options{Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{})}, StreamSegmentSize: 128})
+				if err != nil {
+					t.Fatalf("Open a copy at LSN %d: %v", lsn, err)
+				}
+				if recM.AppliedLSN() < durable {
+					_ = recM.Close()
+					t.Fatalf("the restart starts at LSN %d, before the durable LSN %d", recM.AppliedLSN(), durable)
+				}
+				for recM.AppliedLSN() < lsn {
+					next := recM.AppliedLSN() + 1
+					if err := recM.Apply(next, log[next-1]); err != nil {
 						_ = recM.Close()
-						t.Fatalf("Digest of split-flush recovery: %v", err)
-					}
-					if err := recM.Close(); err != nil {
-						t.Fatalf("Close split-flush recovery: %v", err)
-					}
-					if gotDig != wantDig {
-						t.Fatalf("split-flush recovery Digest %s != %s at LSN %d", gotDig, wantDig, lsn)
+						t.Fatalf("replay LSN %d after the restart: %v", next, err)
 					}
 				}
+				gotDig, err := recM.Digest()
+				if err != nil {
+					_ = recM.Close()
+					t.Fatalf("Digest after the restart: %v", err)
+				}
+				if err := recM.Close(); err != nil {
+					t.Fatalf("Close after the restart: %v", err)
+				}
+				if gotDig != wantDig {
+					t.Fatalf("the restart replays to Digest %s, want %s at LSN %d", gotDig, wantDig, lsn)
+				}
 
-			case 10: // Pin View and verify Digest invariance across later mutations
+			case 6: // Pin View and verify Digest invariance across later mutations
 				wantDig, err := mA.Digest()
 				if err != nil {
 					t.Fatalf("Digest before View pin: %v", err)
@@ -467,7 +325,7 @@ func FuzzApplyAndDigest(f *testing.F) {
 				}
 				pinnedViews = append(pinnedViews, pinned{v: v, want: wantDig})
 
-			case 11: // Rejected invalid entry leaves Digest and pinned Views unchanged
+			case 7: // Rejected invalid entry leaves Digest and pinned Views unchanged
 				before, err := mA.Digest()
 				if err != nil {
 					t.Fatalf("Digest before invalid: %v", err)
@@ -492,10 +350,12 @@ func FuzzApplyAndDigest(f *testing.F) {
 						Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)}},
 					})
 				case 3:
-					bad, _ = logentry.EncodeEntry(logentry.Entry{
-						LeaderTime: curTime,
-						Mutations:  []logentry.Mutation{logentry.TablePut{Key: keyspace.ColumnarTableKey(7), Value: []byte{1, 0}}},
-					})
+					// A mutation of the kind of the field number 5 of
+					// Effect, which the build reserves after it removed
+					// the kind.
+					eff := &internalv1.Effect{}
+					eff.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 5, protowire.BytesType), nil))
+					bad, _ = proto.Marshal(&internalv1.Entry{LeaderTime: timestamppb.New(curTime), Effects: []*internalv1.Effect{eff}})
 				}
 				if err := mA.Apply(badLSN, bad); err == nil {
 					t.Fatalf("Apply accepted invalid entry case %d at LSN %d", b1%4, badLSN)

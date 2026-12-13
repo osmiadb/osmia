@@ -53,9 +53,8 @@ func newPool(t *testing.T, f base.Fixed) *kv.Pool {
 }
 
 // turnTaker is a task on an executor that takes a turn of a Pool after each
-// wake, as a store and the columnar steps of a node do: its step claims the
-// turn, waits for the rest of a pace as a duration, and ends its turn with
-// a step of bytes.
+// wake, as a store does: its step claims the turn, waits for the rest of a
+// pace as a duration, and ends its turn with a step of bytes.
 type turnTaker struct {
 	ex    *background.Executor
 	turn  *kv.Turn
@@ -287,8 +286,8 @@ func TestTheStepsOfThePoolGetTheirTurnsInTheOrderInWhichTheyAsk(t *testing.T) {
 }
 
 // TestAMergeOfAStoreGetsATurnWhileALoopOfStepsRuns runs a task of steps that
-// are not urgent on a Pool, as the columnar steps of a node run, and flushes
-// a store on the Pool twice. The merge of the two runs of level 0 is not
+// are not urgent on a Pool, as another owner of a turn runs them, and
+// flushes a store on the Pool twice. The merge of the two runs of level 0 is not
 // urgent, and gets a turn after the step of the task that runs, before the
 // next step of the task.
 func TestAMergeOfAStoreGetsATurnWhileALoopOfStepsRuns(t *testing.T) {

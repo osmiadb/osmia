@@ -16,7 +16,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // opDropC is the operation of dropRequests that drops the table t1, which
@@ -333,7 +332,7 @@ func TestTheKeptCommitsHoldTheRangeDeletesOfADrop(t *testing.T) {
 	}
 }
 
-func TestCheckRemovedKeysColumnarAndStreamFalsification(t *testing.T) {
+func TestCheckRemovedKeysStreamFalsification(t *testing.T) {
 	encode := func(t *testing.T, lsn logentry.LSN, muts ...logentry.Mutation) Commit {
 		t.Helper()
 		b, err := logentry.EncodeEntry(logentry.Entry{LSN: lsn, LeaderTime: time.Unix(int64(lsn), 0), Mutations: muts})
@@ -352,58 +351,11 @@ func TestCheckRemovedKeysColumnarAndStreamFalsification(t *testing.T) {
 		t.Errorf("CheckRemovedKeys reported %v, want TX-2 mentioning %q", vs, word)
 	}
 
-	const (
-		tblID    = catalog.ObjectID(20)
-		streamID = logentry.StreamID(30)
-	)
-	seqKey, err := keyspace.ColumnarSeqKey(uint64(tblID), keyspace.NoTenant())
-	if err != nil {
-		t.Fatal(err)
-	}
+	const streamID = logentry.StreamID(30)
 	evKey, err := keyspace.StreamBySeqKey(uint64(streamID), keyspace.NoTenant(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	t.Run("dropped Append-Only table with surviving columnar row and columnar_seq", func(t *testing.T) {
-		commits := []Commit{encode(t, 1, logentry.TableDelete{Key: catalog.DescriptorKey(tblID)})}
-		m := Model{
-			Tables:   map[string]string{string(seqKey): "\x08\x01"},
-			Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: 100}}},
-		}
-		vs := CheckRemovedKeys(commits, State{LSN: 1}, m)
-		assertTX2(t, vs, "columnar rows of the table 20")
-		assertTX2(t, vs, "of the table 20")
-	})
-
-	t.Run("ColumnarDelete whole table and single tenant", func(t *testing.T) {
-		commits := []Commit{encode(t, 1, logentry.ColumnarDelete{TableID: uint64(tblID)})}
-		m := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: 100}}}}
-		assertTX2(t, CheckRemovedKeys(commits, State{LSN: 1}, m), "ColumnarDelete")
-
-		commitsT := []Commit{encode(t, 1, logentry.ColumnarDelete{TableID: uint64(tblID), HasTenant: true, Tenant: "t1"})}
-		mOther := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Tenant: "t2", Seq: 1, Time: 100}}}}
-		if vs := CheckRemovedKeys(commitsT, State{LSN: 1}, mOther); len(vs) != 0 {
-			t.Fatalf("ColumnarDelete for t1 reported %v on t2 row, want none", vs)
-		}
-		mSame := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Tenant: "t1", Seq: 1, Time: 100}}}}
-		assertTX2(t, CheckRemovedKeys(commitsT, State{LSN: 1}, mSame), `tenant="t1"`)
-	})
-
-	t.Run("ExpireColumnarParts with surviving row in expired day", func(t *testing.T) {
-		const day = int32(10)
-		dayMicros := int64(day) * 86_400_000_000
-		commits := []Commit{encode(t, 1, logentry.ExpireColumnarParts{
-			TableID:    uint64(tblID),
-			Partitions: []logentry.ExpiredPartition{{PartitionDay: day, MaxTimestamp: dayMicros + 10}},
-		})}
-		mLive := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: (int64(day) + 1) * 86_400_000_000}}}}
-		if vs := CheckRemovedKeys(commits, State{LSN: 1}, mLive); len(vs) != 0 {
-			t.Fatalf("ExpireColumnarParts reported %v on newer day, want none", vs)
-		}
-		mExpired := Model{Columnar: map[uint64][]columnar.Row{uint64(tblID): {{Seq: 1, Time: dayMicros + 5}}}}
-		assertTX2(t, CheckRemovedKeys(commits, State{LSN: 1}, mExpired), "ExpireColumnarParts at LSN 1 expired")
-	})
 
 	t.Run("dropped Stream and StreamDelete drop/range", func(t *testing.T) {
 		commitsDrop := []Commit{encode(t, 1, logentry.TableDelete{Key: catalog.DescriptorKey(catalog.ObjectID(streamID))})}

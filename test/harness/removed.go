@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // CheckRemovedKeys checks TX-2 on the keys that the committed entries
@@ -48,25 +47,12 @@ func CheckRemovedKeys(commits []Commit, state State, layers Model) []Violation {
 		lsn  logentry.LSN
 		span keyspace.Span
 	}
-	type colRemoval struct {
-		lsn       logentry.LSN
-		tableID   uint64
-		hasTenant bool
-		tenant    string
-	}
-	type colExpiry struct {
-		lsn     logentry.LSN
-		tableID uint64
-		parts   []logentry.ExpiredPartition
-	}
 	type streamRangeRemoval struct {
 		lsn    logentry.LSN
 		stream logentry.StreamID
 		ranges []logentry.StreamPosRange
 	}
 	var ranges []removal
-	var colRemovals []colRemoval
-	var colExpiries []colExpiry
 	streamDrops := map[logentry.StreamID]logentry.LSN{}
 	var streamRemovals []streamRangeRemoval
 	put := map[string]logentry.LSN{}
@@ -97,10 +83,6 @@ func CheckRemovedKeys(commits []Commit, state State, layers Model) []Violation {
 				if _, ok := dropped[id]; !ok {
 					dropped[id] = c.LSN
 				}
-			case logentry.ColumnarDelete:
-				colRemovals = append(colRemovals, colRemoval{lsn: c.LSN, tableID: eff.TableID, hasTenant: eff.HasTenant, tenant: eff.Tenant})
-			case logentry.ExpireColumnarParts:
-				colExpiries = append(colExpiries, colExpiry{lsn: c.LSN, tableID: eff.TableID, parts: eff.Partitions})
 			case logentry.StreamDelete:
 				if eff.Drop {
 					if _, ok := streamDrops[eff.Stream]; !ok {
@@ -119,8 +101,7 @@ func CheckRemovedKeys(commits []Commit, state State, layers Model) []Violation {
 	reported := map[string]bool{}
 	for _, id := range slices.Sorted(maps.Keys(dropped)) {
 		lsn := dropped[id]
-		tableSpans := append(catalog.TableSpans(id), keyspace.ColumnarSeqGroupSpan(uint64(id)))
-		for _, span := range tableSpans {
+		for _, span := range catalog.TableSpans(id) {
 			i, _ := slices.BinarySearch(sorted, string(span.Start))
 			for ; i < len(sorted) && span.Contains([]byte(sorted[i])); i++ {
 				reported[sorted[i]] = true
@@ -145,9 +126,6 @@ func CheckRemovedKeys(commits []Commit, state State, layers Model) []Violation {
 		if _, ok := layers.Tables[string(catalog.DescriptorKey(id))]; ok {
 			add("the state at LSN %d has the descriptor of the table %d, which the committed entry at LSN %d dropped", state.LSN, id, lsn)
 		}
-		if rows := layers.Columnar[uint64(id)]; len(rows) > 0 {
-			add("the state at LSN %d has %d columnar rows of the table %d, which the committed entry at LSN %d dropped", state.LSN, len(rows), id, lsn)
-		}
 		if _, ok := layers.Streams[logentry.StreamID(id)]; ok {
 			add("the state at LSN %d has stream %d in the stream layer, which the committed entry at LSN %d dropped", state.LSN, id, lsn)
 		}
@@ -161,33 +139,6 @@ func CheckRemovedKeys(commits []Commit, state State, layers Model) []Violation {
 			}
 			reported[key] = true
 			add("the state at LSN %d has the key %x, which the range [%x, %x) of the committed entry at LSN %d deleted, and no later entry puts", state.LSN, key, r.span.Start, r.span.End, r.lsn)
-		}
-	}
-	for _, cr := range colRemovals {
-		if _, isDropped := dropped[catalog.ObjectID(cr.tableID)]; isDropped {
-			continue
-		}
-		for _, row := range layers.Columnar[cr.tableID] {
-			if row.LSN < uint64(cr.lsn) && (!cr.hasTenant || row.Tenant == cr.tenant) {
-				add("the state at LSN %d has columnar row (tenant=%q, time=%d, seq=%d, LSN=%d) of table %d, which ColumnarDelete at LSN %d removed", state.LSN, row.Tenant, row.Time, row.Seq, row.LSN, cr.tableID, cr.lsn)
-			}
-		}
-	}
-	for _, ce := range colExpiries {
-		if _, isDropped := dropped[catalog.ObjectID(ce.tableID)]; isDropped {
-			continue
-		}
-		for _, row := range layers.Columnar[ce.tableID] {
-			if row.LSN >= uint64(ce.lsn) {
-				continue
-			}
-			day := columnar.DayOf(row.Time)
-			for _, p := range ce.parts {
-				if day == p.PartitionDay && row.Time <= p.MaxTimestamp {
-					add("the state at LSN %d has columnar row (tenant=%q, time=%d, seq=%d, LSN=%d) of table %d, which ExpireColumnarParts at LSN %d expired", state.LSN, row.Tenant, row.Time, row.Seq, row.LSN, ce.tableID, ce.lsn)
-					break
-				}
-			}
 		}
 	}
 	for _, sid := range slices.Sorted(maps.Keys(streamDrops)) {

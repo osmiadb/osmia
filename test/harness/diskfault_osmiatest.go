@@ -12,7 +12,6 @@ import (
 	"syscall"
 
 	"github.com/osmiadb/osmia/internal/environment/vfs"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 )
@@ -37,9 +36,7 @@ func faultDisk(disk vfs.FS, faults []DiskFault, injected func(), after func(what
 		return nil, err
 	}
 	kv.SetBreakHook(in.broke)
-	columnar.SetBreakHook(in.broke)
 	stream.SetBreakHook(in.broke)
-	columnar.SetWriterHook(watchWriter)
 	stream.SetStepHook(watchStreamStep)
 	return vfs.NewFault(disk, in.inject), nil
 }
@@ -54,9 +51,9 @@ func newInjector(faults []DiskFault, injected func(), after func(what string)) (
 			return nil, fmt.Errorf("a fault of the disk has the class %q; the classes are %s, %s, and %s", f.Op, DiskWrite, DiskSync, DiskRead)
 		}
 		switch f.Step {
-		case "", StepFlush, StepMerge, StepColumnarFlush, StepColumnarMerge, StepColumnarRewrite, StepStreamCompact:
+		case "", StepFlush, StepMerge, StepStreamCompact:
 		default:
-			return nil, fmt.Errorf("a fault of the disk waits for the step %q; the steps are %s, %s, %s, %s, %s, and %s", f.Step, StepFlush, StepMerge, StepColumnarFlush, StepColumnarMerge, StepColumnarRewrite, StepStreamCompact)
+			return nil, fmt.Errorf("a fault of the disk waits for the step %q; the steps are %s, %s, and %s", f.Step, StepFlush, StepMerge, StepStreamCompact)
 		}
 		in.classes = append(in.classes, c)
 	}
@@ -141,18 +138,6 @@ func (in *injector) inject(class vfs.Class, path string) error {
 			continue
 		}
 		switch f.Step {
-		case StepColumnarFlush:
-			if writerKind(path) != "flush" {
-				continue
-			}
-		case StepColumnarMerge:
-			if writerKind(path) != "merge" {
-				continue
-			}
-		case StepColumnarRewrite:
-			if writerKind(path) != "rewrite" {
-				continue
-			}
 		case StepStreamCompact:
 			if streamStepKind(path) != "compact" {
 				continue
@@ -242,24 +227,6 @@ func watchSteps(hold <-chan struct{}) {
 		}
 		runningStep.Store(&kind)
 	})
-}
-
-// writers holds the kind of the step of each file of a part that the
-// Columnar Store of this process started to write, by its path, as
-// columnar.StepKindNames names it.
-var writers sync.Map
-
-// watchWriter keeps the kind of the step of the file of a part at path. It
-// is the hook of the writers of the Columnar Store of the process.
-func watchWriter(path, kind string) { writers.Store(path, kind) }
-
-// writerKind returns the kind of the step that writes the file of a part at
-// path, or "" for another file.
-func writerKind(path string) string {
-	if k, ok := writers.Load(path); ok {
-		return k.(string)
-	}
-	return ""
 }
 
 // streamSteps holds the kind of the step of each temporary file that the

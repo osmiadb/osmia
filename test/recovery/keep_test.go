@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/background"
@@ -143,8 +142,7 @@ func checkKeptCrash(ctx context.Context, ex *background.Executor, path string, d
 		return err
 	}
 	ops := c.Recording.Ops()
-	var splits atomic.Int64
-	if err := checkRecovery(ctx, ex, disk, c.MustHave, c.Checkpoint, digests, &splits); err != nil {
+	if err := checkRecovery(ctx, ex, disk, c.MustHave, c.Checkpoint, digests); err != nil {
 		return fmt.Errorf("crash at boundary %d of %d, after %v, with the fate %q: %w", c.Boundary, len(ops), opBefore(ops, c.Boundary), c.Crash, err)
 	}
 	return nil

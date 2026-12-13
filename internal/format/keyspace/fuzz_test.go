@@ -2,7 +2,6 @@ package keyspace_test
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"math"
 	"testing"
 
@@ -41,7 +40,6 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	tenant := keyspace.ForTenant("tenant-a")
 	noTenant := keyspace.NoTenant()
 	id := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	hash := sha256.Sum256([]byte("part"))
 
 	addErr := func(flags byte, fn func() ([]byte, error)) {
 		b, err := fn()
@@ -73,12 +71,8 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	f.Add(byte(0), keyspace.StreamStateKey(5))
 	f.Add(byte(0), keyspace.TokenKey(6))
 	f.Add(byte(0), keyspace.StreamEndKey(8))
-	f.Add(byte(0), keyspace.ColumnarPartKey(9, -12, hash))
-	addErr(0, func() ([]byte, error) { return keyspace.ColumnarTombstoneKey(9, tenant, 100) })
 	addErr(1, func() ([]byte, error) { return keyspace.RowIdCounterKey(1, tenant) })
 	addErr(1, func() ([]byte, error) { return keyspace.RowIdMapKey(1, tenant, 55) })
-	addErr(1, func() ([]byte, error) { return keyspace.ColumnarSeqKey(9, tenant) })
-	f.Add(byte(0), keyspace.ColumnarTableKey(9))
 	addErr(0, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(3, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamBySeqKey(3, tenant, 1) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamByEmittedAtKey(3, tenant, -1, 1) })
@@ -250,24 +244,6 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, hasTenant bool, kind 
 		}
 	}
 	{
-		var id uint64
-		var rest []byte
-		var err error
-		fuzzcheck.Alloc(t, n, func() { id, rest, err = keyspace.DecodeColumnarPartPrefix(data) })
-		if err == nil {
-			fuzzcheck.SameBytes(t, "columnar_part prefix", data[:n-len(rest)], keyspace.ColumnarPartPrefix(id))
-		}
-	}
-	{
-		var tid, lsn uint64
-		var tn keyspace.Tenant
-		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, lsn, err = keyspace.DecodeColumnarTombstoneKey(data) })
-		if err == nil {
-			checkCanonicalKey(t, "columnar_tombstone key", data, func() ([]byte, error) { return keyspace.ColumnarTombstoneKey(tid, tn, lsn) })
-		}
-	}
-	{
 		var tid uint64
 		var tn keyspace.Tenant
 		var err error
@@ -283,15 +259,6 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, hasTenant bool, kind 
 		fuzzcheck.Alloc(t, n, func() { tid, tn, rid, err = keyspace.DecodeRowIdMapKey(data, hasTenant) })
 		if err == nil {
 			checkCanonicalKey(t, "row_id_map key", data, func() ([]byte, error) { return keyspace.RowIdMapKey(tid, tn, rid) })
-		}
-	}
-	{
-		var tid uint64
-		var tn keyspace.Tenant
-		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, err = keyspace.DecodeColumnarSeqKey(data, hasTenant) })
-		if err == nil {
-			checkCanonicalKey(t, "columnar_seq key", data, func() ([]byte, error) { return keyspace.ColumnarSeqKey(tid, tn) })
 		}
 	}
 	{
@@ -313,16 +280,8 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, hasTenant bool, kind 
 			fuzzcheck.SameBytes(t, "stream_meta prefix", data[:n-len(rest)], keyspace.StreamMetaPrefix(sid))
 		}
 	}
-	{
-		var tid uint64
-		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, err = keyspace.DecodeColumnarTableKey(data) })
-		if err == nil {
-			fuzzcheck.SameBytes(t, "columnar_table key", data, keyspace.ColumnarTableKey(tid))
-		}
-	}
 
-	// Row, index, unique, bitmap, and columnar key decoders.
+	// Row, index, unique, and bitmap key decoders.
 	{
 		var tid uint64
 		var tn keyspace.Tenant
@@ -383,32 +342,6 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, hasTenant bool, kind 
 		if err == nil {
 			checkCanonicalPrefix(t, "row_id_map prefix", data, rest, func() ([]byte, error) {
 				full, err := keyspace.RowIdMapKey(tid, tn, 0)
-				if err != nil {
-					return nil, err
-				}
-				return full[:len(full)-1], nil
-			})
-		}
-	}
-	{
-		var tid uint64
-		var day int32
-		var hash [sha256.Size]byte
-		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, day, hash, err = keyspace.DecodeColumnarPartKey(data) })
-		if err == nil {
-			fuzzcheck.SameBytes(t, "columnar_part key", data, keyspace.ColumnarPartKey(tid, day, hash))
-		}
-	}
-	{
-		var tid uint64
-		var tn keyspace.Tenant
-		var rest []byte
-		var err error
-		fuzzcheck.Alloc(t, n, func() { tid, tn, rest, err = keyspace.DecodeColumnarTombstoneTenant(data) })
-		if err == nil {
-			checkCanonicalPrefix(t, "columnar_tombstone tenant", data, rest, func() ([]byte, error) {
-				full, err := keyspace.ColumnarTombstoneKey(tid, tn, 0)
 				if err != nil {
 					return nil, err
 				}

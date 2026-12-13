@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -341,10 +340,10 @@ func TestViewCloseStreamReclaimFailureCallsOnBroken(t *testing.T) {
 	}
 }
 
-// TestOnBrokenUnifiedAcrossAllThreeStores verifies that fatal errors across
-// KV, Stream, and Columnar fire OnBroken at most once, even when only
-// Tables.OnBroken is set or when explicit per-store callbacks are set.
-func TestOnBrokenUnifiedAcrossAllThreeStores(t *testing.T) {
+// TestOnBrokenUnifiedAcrossBothStores verifies that fatal errors across KV
+// and Stream fire OnBroken at most once, even when only Tables.OnBroken is set
+// or when explicit per-store callbacks are set.
+func TestOnBrokenUnifiedAcrossBothStores(t *testing.T) {
 	t.Run("stream read corruption with only Tables.OnBroken", func(t *testing.T) {
 		mem := vfs.NewMem()
 		var mu sync.Mutex
@@ -380,42 +379,6 @@ func TestOnBrokenUnifiedAcrossAllThreeStores(t *testing.T) {
 		}
 	})
 
-	t.Run("columnar corruption with only Tables.OnBroken", func(t *testing.T) {
-		mem := vfs.NewMem()
-		var mu sync.Mutex
-		var broken []error
-		m, err := statemachine.Open(mem, "state", statemachine.Options{
-			Tables: kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: func(err error) { mu.Lock(); broken = append(broken, err); mu.Unlock() }},
-		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer func() { _ = m.Close() }()
-		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
-		if err := m.Checkpoint(); err != nil {
-			t.Fatalf("Checkpoint: %v", err)
-		}
-		names, err := mem.List("state/columnar")
-		if err != nil || len(names) == 0 {
-			t.Fatalf("List state/columnar = %v, %v", names, err)
-		}
-		if err := mem.Remove("state/columnar/" + names[0]); err != nil {
-			t.Fatalf("Remove: %v", err)
-		}
-		v := view(t, m)
-		defer func() { _ = v.Close() }()
-		err = v.Columnar().Scan(7, columnar.ScanOptions{}, func(columnar.Row) error { return nil })
-		if !errors.Is(err, diskerr.ErrDataCorrupted) {
-			t.Fatalf("Columnar.Scan = %v, want ErrDataCorrupted", err)
-		}
-		mu.Lock()
-		got := append([]error(nil), broken...)
-		mu.Unlock()
-		if len(got) != 1 || !errors.Is(got[0], diskerr.ErrDataCorrupted) {
-			t.Fatalf("OnBroken = %v, want 1 call with ErrDataCorrupted", got)
-		}
-	})
-
 	t.Run("cascading beforeFlush failure fires OnBroken once", func(t *testing.T) {
 		var failing atomic.Bool
 		fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
@@ -427,9 +390,8 @@ func TestOnBrokenUnifiedAcrossAllThreeStores(t *testing.T) {
 		var calls atomic.Int32
 		onBroken := func(error) { calls.Add(1) }
 		m, err := statemachine.Open(fsys, "state", statemachine.Options{
-			Tables:   kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: onBroken},
-			Streams:  stream.Options{OnBroken: onBroken},
-			Columnar: columnar.Options{OnBroken: onBroken},
+			Tables:  kv.Options{Clock: clock.Real{}, Executor: backgroundtest.New(t, clock.Real{}), OnBroken: onBroken},
+			Streams: stream.Options{OnBroken: onBroken},
 		})
 		if err != nil {
 			t.Fatalf("Open: %v", err)

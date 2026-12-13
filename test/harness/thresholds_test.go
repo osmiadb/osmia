@@ -51,14 +51,13 @@ var walLayer = harness.LogLayer{
 }
 
 // thresholdScenes are the scenes of the paths that the internal sizes start.
-var thresholdScenes = []string{"wal_segment_started", "stream_segment_started", "memtable_flushed", "checkpoint_written", "columnar_mempart_flushed"}
+var thresholdScenes = []string{"wal_segment_started", "stream_segment_started", "memtable_flushed", "checkpoint_written"}
 
 // TestSmallThresholdsReachEachPath runs the load of the fixed seeds on the
 // WAL with the small thresholds of the test-only build. The run passes when
 // the checkers find no violation, and when the scene of each path that a size
 // starts happened: the change of a WAL segment, the change of a segment of a
-// stream, the flush of a full memtable, a checkpoint, and the flush of the
-// MemParts of the Columnar Store that their bytes start.
+// stream, the flush of a full memtable, and a checkpoint.
 func TestSmallThresholdsReachEachPath(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })

@@ -184,7 +184,7 @@ type serverScenario struct {
 
 // probeMemoKey identifies a distinct node recovery topology for the full
 // in-process Node resumption probes: committed LSNs, on-disk checkpointed
-// StateLSNs, on-disk checkpointed catalog versions, and torn-tail presence.
+// applied LSNs, on-disk checkpointed catalog versions, and torn-tail presence.
 type probeMemoKey struct {
 	lsns          crashLSNs
 	diskStateLSNs crashLSNs
@@ -594,7 +594,7 @@ func runServerCrashPointsWith(ctx context.Context, root string, run serverCrashR
 }
 
 // isCriticalCrashOp reports whether op touches a critical persistence boundary
-// (.manifest*, .seg.tmp, .cpart*, OpRename, OpRemove, or WAL segment removal)
+// (.manifest*, .seg.tmp, OpRename, OpRemove, or WAL segment removal)
 // where all four crash fates should be evaluated.
 func isCriticalCrashOp(op vfs.Op) bool {
 	if op.Kind == vfs.OpRename || op.Kind == vfs.OpRemove {
@@ -605,9 +605,7 @@ func isCriticalCrashOp(op vfs.Op) bool {
 			continue
 		}
 		base := filepath.Base(p)
-		if strings.Contains(base, ".manifest") ||
-			strings.HasSuffix(base, ".seg.tmp") ||
-			strings.Contains(base, ".cpart") {
+		if strings.Contains(base, ".manifest") || strings.HasSuffix(base, ".seg.tmp") {
 			return true
 		}
 	}
@@ -1142,13 +1140,13 @@ func (sc *serverScenario) recoverShardCrash(ctx context.Context, disk vfs.FS, sl
 	// The State Machine applies only committed entries, so a state past the
 	// end of the WAL holds entries that the WAL lost, and a start of the
 	// server refuses it with data_corrupted, as the harness does here.
-	if state := m.StateLSN(); state > committed {
+	if state := m.AppliedLSN(); state > committed {
 		if cerr := m.Close(); cerr != nil {
 			return stopped("shard %q state machine did not close after the crash: %v", sid, cerr)
 		}
 		return stopped("shard %q holds the entries up to LSN %d after the crash, past the end of its WAL at LSN %d, and the start stops with data_corrupted", sid, state, committed)
 	}
-	diskStateLSN := m.StateLSN()
+	diskStateLSN := m.AppliedLSN()
 	diskCatVer := m.Views().CatalogVersion()
 	opened, oerr := readOpened(m.tables, m.streams)
 	if oerr != nil {

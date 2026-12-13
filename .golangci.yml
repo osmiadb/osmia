@@ -72,7 +72,6 @@ linters:
             - "!**/internal/format/keyspace/bitmap/roaring.go"
             - "!**/internal/adjudicator/bitmaps.go"
             - "!**/internal/adjudicator/streams.go"
-            - "!**/internal/storage/columnar/format_test.go"
           deny:
             - pkg: unsafe
               desc: unsafe is restricted to generated protobuf packages and explicit layout-accounting files

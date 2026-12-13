@@ -14,22 +14,17 @@ import (
 // State Machine.
 const streamDir = "streams"
 
-// Additional store step names that a DiskFault can wait for across the
-// Columnar Store and the Stream Store.
-const (
-	StepColumnarMerge   = "columnar_merge"
-	StepColumnarRewrite = "columnar_rewrite"
-	StepStreamCompact   = "stream_compact"
-)
+// StepStreamCompact is the step of the Stream Store that a DiskFault can
+// wait for: a compaction of a segment.
+const StepStreamCompact = "stream_compact"
 
-// storeRoot returns the store directory root and kind ("kv", "columnar", or
-// "streams") containing path, or ok=false when path is outside all three
-// store directories.
+// storeRoot returns the store directory root and kind ("kv" or "streams")
+// containing path, or ok=false when path is outside both store directories.
 func storeRoot(path string) (root, kind string, ok bool) {
 	cur := filepath.Clean(path)
 	for {
 		base := filepath.Base(cur)
-		if base == engineDir || base == columnarDir || base == streamDir {
+		if base == engineDir || base == streamDir {
 			return cur, base, true
 		}
 		parent := filepath.Dir(cur)

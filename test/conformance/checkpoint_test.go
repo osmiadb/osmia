@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -315,8 +316,9 @@ func TestABatchAtTheLimitOfTheWritesMakesACheckpoint(t *testing.T) {
 }
 
 // On SIGTERM, a disk server makes a checkpoint of its state across tables
-// and streams, leaving no extra snapshot files in
-// shards/<id> and only LOCK and WAL segments in wal. Across two SIGTERM
+// and streams, leaving only the directories kv and streams in shards/<id>,
+// no .cpart file anywhere in the data directory, and only LOCK and WAL
+// segments in wal. Across two SIGTERM
 // restart cycles, osmia_checkpoint_pending_wal_bytes is 0 right after restart
 // and every committed row and event reads back identically.
 func TestShutdownMakesACheckpoint(t *testing.T) {
@@ -345,11 +347,20 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 			}
 			for _, e := range entries {
 				switch e.Name() {
-				case "kv", "streams", "columnar":
+				case "kv", "streams":
 				default:
 					t.Errorf("shards/%s contains unexpected entry %s", sh.Name(), e.Name())
 				}
 			}
+		}
+		err = filepath.WalkDir(dir, func(path string, _ fs.DirEntry, err error) error {
+			if err == nil && strings.HasSuffix(path, ".cpart") {
+				t.Errorf("the data directory holds the file %s", path)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatalf("walk the data directory: %v", err)
 		}
 	}
 
@@ -405,4 +416,5 @@ func TestShutdownMakesACheckpoint(t *testing.T) {
 	cl.checkQueryIn(t, "", "SELECT type, payload FROM jobs ORDER BY seq", streamCols,
 		[]*osmiav1.Row{values(stringValue("e1"), bytesValue(0x01, 0x02)), values(stringValue("e2"), bytesValue(0x03, 0x04))}, true)
 	stopDiskServer(t, s)
+	checkDataDir()
 }

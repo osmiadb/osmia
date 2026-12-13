@@ -2,7 +2,6 @@ package queryprocessor
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"reflect"
@@ -32,7 +31,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -1169,20 +1167,6 @@ func (r *routing) put(t *testing.T, sh *instrumentedShard, key, val []byte) {
 	<-sh.machine.Views().Wait(ans.LSN)
 }
 
-// putOwn writes value at key into the KV Store of the shard sh directly. The
-// State Machine writes the keys of the parts and of the tombstones of the
-// Columnar Store itself, and refuses an entry that writes one, so a test of
-// the routing of reads puts them there.
-func putOwn(t *testing.T, sh *instrumentedShard, key, value []byte) {
-	t.Helper()
-	tables, _ := sh.machine.Layers()
-	var b kv.Batch
-	b.Set(key, value)
-	if err := tables.Write(&b); err != nil {
-		t.Fatalf("write %x on %s: %v", key, sh.id, err)
-	}
-}
-
 // multiView opens a MultiView covering Meta, Shard 0, and all Data Shards,
 // which the test closes at its end.
 func (r *routing) multiView(t *testing.T) *MultiView {
@@ -1376,132 +1360,6 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	slices.Sort(vals)
 	if !slices.Equal(vals, []string{"pk-a-1", "pk-a-2", "pk-b-1"}) {
 		t.Fatalf("RowIdMapGroupSpan values = %v, want [pk-a-1 pk-a-2 pk-b-1]", vals)
-	}
-}
-
-// The keys of the Columnar Store route as the keys of the rows of their
-// tables: the keys of a shared table to Shard 0, and the keys of a tenant
-// of a table with a tenant column to the Data Shard of the tenant, also in
-// a scan of the range of the tenant. A scan of the range of the table
-// gathers the keys of every Data Shard. A columnar_part key and the key of
-// a tombstone of the whole table of a table with a tenant column have no
-// tenant, so each Data Shard has its own, and a Get of one has no shard.
-func TestMultiViewRoutesColumnarKeys(t *testing.T) {
-	r := newRouting(t)
-	key := func(k []byte, err error) []byte {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return k
-	}
-	span := func(s keyspace.Span, err error) keyspace.Span {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	a, b := keyspace.ForTenant(r.tA), keyspace.ForTenant(r.tB)
-	const day = 20_000
-	sharedSeq := key(keyspace.ColumnarSeqKey(r.sharedID, keyspace.NoTenant()))
-	sharedTomb := key(keyspace.ColumnarTombstoneKey(r.sharedID, keyspace.NoTenant(), 5))
-	sharedPart := keyspace.ColumnarPartKey(r.sharedID, day, sha256.Sum256([]byte("shared")))
-	seqA, seqB := key(keyspace.ColumnarSeqKey(r.tenantID, a)), key(keyspace.ColumnarSeqKey(r.tenantID, b))
-	tombA := key(keyspace.ColumnarTombstoneKey(r.tenantID, a, 7))
-	tombAll := key(keyspace.ColumnarTombstoneKey(r.tenantID, keyspace.NoTenant(), 9))
-	partA := keyspace.ColumnarPartKey(r.tenantID, day, sha256.Sum256([]byte("a")))
-	partB := keyspace.ColumnarPartKey(r.tenantID, day, sha256.Sum256([]byte("b")))
-	global := r.e.router.global
-	r.put(t, global, sharedSeq, []byte("shared"))
-	r.put(t, r.shA, seqA, []byte("a"))
-	r.put(t, r.shB, seqB, []byte("b"))
-	for _, k := range [][]byte{sharedTomb, sharedPart} {
-		putOwn(t, global, k, []byte("shared"))
-	}
-	for _, k := range [][]byte{tombA, tombAll, partA} {
-		putOwn(t, r.shA, k, []byte("a"))
-	}
-	for _, k := range [][]byte{tombAll, partB} {
-		putOwn(t, r.shB, k, []byte("b"))
-	}
-	mv := r.multiView(t)
-
-	// wantCalls fails the test unless only the shard on got the calls that
-	// calls counts, want of them.
-	wantCalls := func(what string, on *instrumentedShard, want int64, calls func(*instrumentedShard) int64) {
-		t.Helper()
-		for _, sh := range append([]*instrumentedShard{global}, r.e.router.dataShards...) {
-			n := int64(0)
-			if sh == on {
-				n = want
-			}
-			if got := calls(sh); got != n {
-				t.Fatalf("%s: the shard %s got %d calls, want %d", what, sh.id, got, n)
-			}
-		}
-	}
-	gets := func(sh *instrumentedShard) int64 { return sh.getsCalled.Load() }
-	scans := func(sh *instrumentedShard) int64 { return sh.scansCalled.Load() }
-
-	for _, tc := range []struct {
-		name string
-		key  []byte
-		on   *instrumentedShard
-		want string
-	}{
-		{"the counter of a shared table", sharedSeq, global, "shared"},
-		{"a tombstone of a shared table", sharedTomb, global, "shared"},
-		{"a part of a shared table", sharedPart, global, "shared"},
-		{"the counter of a tenant", seqA, r.shA, "a"},
-		{"a tombstone of a tenant", tombA, r.shA, "a"},
-		{"the counter of another tenant", seqB, r.shB, "b"},
-	} {
-		r.e.resetCounters()
-		val, found, err := mv.Get(nil, tc.key)
-		if err != nil || !found || string(val) != tc.want {
-			t.Fatalf("Get of %s = %q, %v, %v, want %q", tc.name, val, found, err, tc.want)
-		}
-		wantCalls("Get of "+tc.name, tc.on, 1, gets)
-	}
-	for name, k := range map[string][]byte{"a part": partA, "a tombstone of the whole table": tombAll} {
-		if _, _, err := mv.Get(nil, k); err == nil || !strings.Contains(err.Error(), "has no tenant ID") {
-			t.Fatalf("Get of %s of a table with a tenant column: the error is %v, want one that it has no tenant", name, err)
-		}
-	}
-
-	for _, tc := range []struct {
-		name string
-		span keyspace.Span
-		on   *instrumentedShard
-		want int
-	}{
-		{"the counters of a shared table", keyspace.ColumnarSeqGroupSpan(r.sharedID), global, 1},
-		{"the parts of a shared table", keyspace.ColumnarPartGroupSpan(r.sharedID), global, 1},
-		{"the counter of a tenant", span(keyspace.ColumnarSeqSpan(r.tenantID, a.Scope())), r.shA, 1},
-		{"the tombstones of a tenant", span(keyspace.ColumnarTombstoneSpan(r.tenantID, a.Scope())), r.shA, 1},
-		{"the tombstones of the whole table", span(keyspace.ColumnarTombstoneSpan(r.tenantID, keyspace.NoTenant().Scope())), nil, 2},
-		{"the counters of the table", keyspace.ColumnarSeqGroupSpan(r.tenantID), nil, 2},
-		{"the tombstones of the table", keyspace.ColumnarTombstoneGroupSpan(r.tenantID), nil, 3},
-		{"the parts of the table", keyspace.ColumnarPartGroupSpan(r.tenantID), nil, 2},
-		{"the parts of a day of the table", keyspace.ColumnarPartDaySpan(r.tenantID, day), nil, 2},
-	} {
-		r.e.resetCounters()
-		var vals []string
-		if err := mv.Scan(nil, tc.span.Start, tc.span.End, func(_, v []byte) error {
-			vals = append(vals, string(v))
-			return nil
-		}); err != nil {
-			t.Fatalf("Scan of %s: %v", tc.name, err)
-		}
-		if len(vals) != tc.want {
-			t.Fatalf("Scan of %s gave %v, want %d keys", tc.name, vals, tc.want)
-		}
-		if tc.on != nil {
-			wantCalls("Scan of "+tc.name, tc.on, 1, scans)
-		} else if r.shA.scansCalled.Load() == 0 || r.shB.scansCalled.Load() == 0 || global.scansCalled.Load() != 0 {
-			t.Fatalf("Scan of %s: the shards of the tenants got %d and %d scans, and Shard 0 %d, want both tenants and not Shard 0", tc.name, r.shA.scansCalled.Load(), r.shB.scansCalled.Load(), global.scansCalled.Load())
-		}
 	}
 }
 

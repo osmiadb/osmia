@@ -132,7 +132,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -253,21 +252,16 @@ type Node struct {
 	ownExecutor *background.Executor
 
 	// The tasks of the node, as tasks.go says: checkpointTask makes the
-	// checkpoint by time, columnar runs the steps of the Columnar Stores,
-	// removal removes the expired records of the idempotency keys, and
-	// transitions and retirement run the passes of the Streams. Lead
-	// registers removal and the passes.
+	// checkpoint by time, removal removes the expired records of the
+	// idempotency keys, and transitions and retirement run the passes of the
+	// Streams. Lead registers removal and the passes.
 	checkpointTask          *background.Task
-	columnar                columnarSteps
 	removal                 *background.Task
 	transitions, retirement shardPass
 
 	// streamDefs keeps the Streams of the catalog for the passes of the
 	// transitions and of the retirement.
 	streamDefs streamCatalog
-
-	// colPool is the Pool of the Columnar Stores of the shards.
-	colPool *columnar.Pool
 
 	checkpointMu sync.Mutex
 	dueMu        sync.Mutex
@@ -302,16 +296,6 @@ func open(o Options) (*Node, error) {
 		o.CheckpointAmount = testport.Threshold(checkpointAmount, smallCheckpointAmount)
 	}
 	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget})
-	colPool := columnar.NewPool(columnar.PoolOptions{MemoryBudget: o.MemoryBudget, Clock: o.Clock})
-	// The Columnar Stores can change their parts while they open, before
-	// the task of their steps registers: startNode wakes the task when a
-	// shard has a step then.
-	var colTask atomic.Pointer[background.Task]
-	colChanged := func() {
-		if t := colTask.Load(); t != nil {
-			t.Wake()
-		}
-	}
 	stop := func(err error) { _ = o.Stop(context.Background(), err) }
 	opts := statemachine.Options{
 		Tables: kv.Options{
@@ -321,8 +305,7 @@ func open(o Options) (*Node, error) {
 			Pool:         pool,
 			Executor:     o.Executor,
 		},
-		Streams:  stream.Options{OnBroken: stop},
-		Columnar: columnar.Options{Pool: colPool, OnBroken: stop, OnChange: colChanged},
+		Streams: stream.Options{OnBroken: stop},
 	}
 
 	ids := AllShardIDs()
@@ -434,18 +417,17 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(firstErr)
 	}
 
-	n := startNode(cl, pool, shards, !o.InMemory, o, colPool, &colTask)
+	n := startNode(cl, pool, shards, !o.InMemory, o)
 	return n, nil
 }
 
 // checkWALEnd reports a state of the shard id that holds an entry after the
 // last committed entry of its WAL, as data that the disk did not keep: the
 // State Machine applies only committed entries, so the WAL lost the entries
-// that the state holds, and can never give them again. The replay of the
-// Columnar Store up to the LSN of the state would never end, and the Run of
-// the WAL refuses a Machine past its end.
+// that the state holds, and can never give them again. The Run of the WAL
+// refuses a Machine past its end.
 func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) error {
-	state, committed := m.StateLSN(), l.CommittedLSN()
+	state, committed := m.AppliedLSN(), l.CommittedLSN()
 	if state <= committed {
 		return nil
 	}
@@ -453,10 +435,8 @@ func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) erro
 }
 
 // startNode starts the node on the opened parts. It registers the tasks of
-// the node that need no leader, and starts the runs of the Journals. The
-// Columnar Stores wake the task that colTask names, which startNode stores
-// there.
-func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options, colPool *columnar.Pool, colTask *atomic.Pointer[background.Task]) *Node {
+// the node that need no leader, and starts the runs of the Journals.
+func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, durable bool, o Options) *Node {
 	byID := make(map[string]*shardUnit, len(shards))
 	for _, sh := range shards {
 		byID[sh.id] = sh
@@ -483,7 +463,6 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		failed:        failed,
 		stopCh:        make(chan struct{}),
 		o:             o,
-		colPool:       colPool,
 		transitions:   shardPass{name: "stream transitions"},
 		retirement:    shardPass{name: "position retirement"},
 	}
@@ -499,10 +478,8 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, dura
 		o.Metrics.ObserveStorage(n.aggregateStorageStats)
 		o.Metrics.ObserveCheckpoint(n.pending)
 		o.Metrics.ObserveShards(n.shardMetrics)
-		o.Metrics.ObserveColumnar(n.columnarMetrics)
 	}
 	n.checkpointTask = o.Executor.Register("checkpoint by time", background.Maintenance, n.checkpointStep, n.stopOnFailure)
-	n.startColumnarSteps(colTask)
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)
 	}
@@ -807,8 +784,8 @@ func (s stateViews) View() (queryprocessor.View, error) {
 
 // Close closes the tasks of the leader and the dispatchers of the
 // Consumers, drains all shard processors, optionally syncs pending catalog
-// changes, stops shard Run loops, closes the checkpoint by time and the
-// steps of the Columnar Stores, optionally checkpoints all dirty shards, and
+// changes, stops shard Run loops, closes the checkpoint by time, optionally
+// checkpoints all dirty shards, and
 // closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
@@ -841,7 +818,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, closeTask("checkpoint by time", n.checkpointTask), n.columnar.close())
+	err = errors.Join(err, closeTask("checkpoint by time", n.checkpointTask))
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr

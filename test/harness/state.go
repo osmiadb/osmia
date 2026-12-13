@@ -99,7 +99,7 @@ func ruleViolations(m Model) []Violation {
 	}
 	var vs []Violation
 	// Report orphan index_entry, unique_entry, row_id_map, row_id_counter,
-	// columnar_seq, and stream keys whose object has no descriptor.
+	// and stream keys whose object has no descriptor.
 	for _, key := range sorted {
 		kb := []byte(key)
 		switch {
@@ -131,8 +131,6 @@ func ruleViolations(m Model) []Violation {
 			} else if tables[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has unique_entry key %x of the table %d, which has no descriptor", kb, id))
 			}
-		case bytes.HasPrefix(kb, keys.ColumnarSeq.Tag()):
-			vs = append(vs, stateViolation("the state has the columnar_seq key %x, and no table keeps its rows in the Columnar Store", kb))
 		case bytes.HasPrefix(kb, keys.StreamEvent.Tag()):
 			id, _, _, err := keyspace.DecodeStreamEventPrefix(kb)
 			if err != nil {
@@ -155,12 +153,6 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the state has stream_end key %x of the stream %d, which has no descriptor", kb, id))
 			}
 		}
-	}
-	for _, tid := range slices.Sorted(maps.Keys(m.Columnar)) {
-		if len(m.Columnar[tid]) == 0 {
-			continue
-		}
-		vs = append(vs, stateViolation("the columnar store has %d rows of the table %d, and no table keeps its rows in the Columnar Store", len(m.Columnar[tid]), tid))
 	}
 	type streamSeqKey struct {
 		hasTenant bool
@@ -584,8 +576,7 @@ func stateViolation(format string, args ...any) Violation {
 	return Violation{Check: CheckNameState, Invariant: "TX-5", Message: fmt.Sprintf(format, args...)}
 }
 
-// decodedState is the content of the Table / State, Columnar, and Stream
-// layers, with the tables and Streams of the namespace public decoded.
+// decodedState is the content of the Table / State and Stream layers, with the tables and Streams of the namespace public decoded.
 type decodedState struct {
 	// tables holds each table of the namespace public by its name, types the
 	// descriptor of each nominal type of the namespace public by its name, and
@@ -598,13 +589,13 @@ type decodedState struct {
 	// other holds each key that is not a descriptor, a name, or a row of
 	// such a table, a descriptor or a name of such a Stream, a key of the
 	// events of the Streams, and not the id_counter, an entry, or a counter
-	// of an AUTO_INCREMENT or columnar_seq column, with its value.
+	// of an AUTO_INCREMENT column, with its value.
 	other map[string]string
 }
 
 // decodedTable is a table of the namespace public: the value of its
-// descriptor, which does not hold the object ID of the table, the rowSet of
-// its KV rows, and the rowSet of its Columnar rows.
+// descriptor, which does not hold the object ID of the table, and the rowSet
+// of its rows.
 type decodedTable struct {
 	descriptor string
 	rows       []string
@@ -686,11 +677,10 @@ func decodeState(m Model) (decodedState, []Violation) {
 			continue
 		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
-			bytes.HasPrefix(k, keys.AutoIncrement.Tag()), bytes.HasPrefix(k, keys.ColumnarSeq.Tag()):
-			// The entries and columnar sequence counters follow from the rows,
-			// which CheckState compares with them. A counter of an
-			// AUTO_INCREMENT column is at least the highest number that it
-			// gave, and can be higher.
+			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
+			// The entries follow from the rows, which CheckState compares
+			// with them. A counter of an AUTO_INCREMENT column is at least
+			// the highest number that it gave, and can be higher.
 			continue
 		case bytes.HasPrefix(k, keys.TableRow.Tag()):
 			id, err := rowTable(k)

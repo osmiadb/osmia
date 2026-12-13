@@ -623,15 +623,14 @@ func TestApplyOfAnEntryDoesNotDependOnTheRemovalOfADroppedStream(t *testing.T) {
 
 // TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions pins Views
 // at earlier LSNs and verifies (*View).Digest() matches Machine.Digest()
-// bit-for-bit even after subsequent KV range deletes, Columnar background
-// steps and unlinks, and Stream <50% compactions and stream drops, including
-// under concurrent Apply.
+// bit-for-bit even after subsequent KV range deletes, and Stream <50%
+// compactions and stream drops, including under concurrent Apply.
 func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fsys := vfs.NewMem()
 		m, ex := openMachine(t, fsys, 120)
 
-		// Build initial state with KV, multiple Stream segments, and Columnar rows.
+		// Build initial state with KV and multiple Stream segments.
 		t1 := t0.Add(time.Second)
 		t2 := t0.Add(2 * time.Second)
 		t3 := t0.Add(3 * time.Second)
@@ -643,13 +642,10 @@ func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.
 				emit(1, 0, "a0", "a1", "a2", "a3", "a4", "a5"),
 				emit(2, 0, "b0", "b1"),
 				emit(3, 0, "c0", "c1"),
-				appendRows(7, "t1", 1, 1),
-				appendRows(7, "t2", 1, 2),
 			}},
 			entry{at: t1, mutations: []logentry.Mutation{
 				deleteEvents(1, 0, 3), // leaves 1 of 4 live in seg 0 -> <50% compactable at LSN 2
 				deleteEvents(2, 0, 2), // all positions deleted, stream not dropped
-				appendRows(7, "t1", 2, 3),
 			}},
 		)
 		want1 := digest(t, m)
@@ -666,12 +662,10 @@ func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.
 			t.Fatalf("v1.Digest = %s, want %s", got1, want1)
 		}
 
-		// Apply entry 3 (so v2 is at LSN 3 > compactLSN 2), pin v2, then mutate all
-		// 3 stores heavily: KV range delete, Columnar tenant delete + rewrite step +
-		// unlink, and Stream drop.
+		// Apply entry 3 (so v2 is at LSN 3 > compactLSN 2), pin v2, then mutate
+		// both stores heavily: KV range delete, and Stream drop.
 		applyAll(t, m, entry{at: t2, mutations: []logentry.Mutation{
 			put("k/4", "v4"),
-			appendRows(7, "t2", 2, 4),
 		}})
 		want2 := digest(t, m)
 		v2 := view(t, m)
@@ -680,28 +674,7 @@ func TestViewDigestMatchesMachineDigestAcrossMutationsAndCompactions(t *testing.
 		applyAll(t, m, entry{at: t3, mutations: []logentry.Mutation{
 			delRange("k/", "k/\xff"),
 			dropStream(3),
-			logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "t1"},
-			appendRows(7, "t2", 3, 5),
 		}})
-		checkpointAndWait(t, ex, m)
-		for {
-			st, err := m.PlanColumnarStep()
-			if err != nil {
-				t.Fatalf("PlanColumnarStep: %v", err)
-			}
-			if st == nil {
-				break
-			}
-			if err := st.Run(); err != nil {
-				st.Release()
-				t.Fatalf("Step.Run: %v", err)
-			}
-			if err := m.CommitColumnarStep(st); err != nil {
-				st.Release()
-				t.Fatalf("CommitColumnarStep: %v", err)
-			}
-			st.Release()
-		}
 		checkpointAndWait(t, ex, m)
 
 		// Verify v1 still matches want1 before closing v1.

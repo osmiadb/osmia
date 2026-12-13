@@ -339,6 +339,9 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		if err != nil {
 			return err
 		}
+		if err := types.CheckStoredColumnType(typ); err != nil {
+			return err
+		}
 		typ, maxField, err := typ.GiveFieldIDs(0)
 		if err != nil {
 			return err
@@ -394,6 +397,9 @@ func (sh *tableShape) alter(s *syntax.AlterTable, origin func(*syntax.ColumnDef,
 		}
 		typ, err := typeOfWith(s.Type, resolveType)
 		if err != nil {
+			return err
+		}
+		if err := types.CheckStoredColumnType(typ); err != nil {
 			return err
 		}
 		if typ.NonNull().Kind() == types.Struct {

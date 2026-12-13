@@ -115,7 +115,7 @@ func TestRenameAndDropStructFieldKeepTheIDs(t *testing.T) {
 }
 
 // The helpers refuse a path that names no field or no Struct, a field
-// that does not allow NULL, a second field with one name, a name that breaks
+// that does not allow NULL, a field of a type that no column can have, a second field with one name, a name that breaks
 // the rule of names, a Struct without fields, and a type over the limits.
 func TestTheStructFieldHelpersRefuseWhatBreaksARule(t *testing.T) {
 	address := structOf(field("city", stringType))
@@ -138,6 +138,9 @@ func TestTheStructFieldHelpersRefuseWhatBreaksARule(t *testing.T) {
 		want reasons.Error
 	}{
 		{"an added field that does not allow NULL", add(typ, []string{"n"}, int64Type, last), reasons.InvalidRequest},
+		{"an added field of the type Nullable(Array)", add(typ, []string{"n"}, typestest.Nullable(arrayOf(int64Type)), last), reasons.InvalidRequest},
+		{"an added field of the type Nullable(Map)", add(typ, []string{"n"}, typestest.Nullable(mapOf(stringType, int64Type)), last), reasons.InvalidRequest},
+		{"an added field whose Struct holds a Nullable(Array) field", add(typ, []string{"n"}, typestest.Nullable(structOf(field("a", typestest.Nullable(arrayOf(int64Type))))), last), reasons.InvalidRequest},
 		{"an added field with the name of a field", add(typ, []string{"address", "city"}, nullInt64, last), reasons.InvalidRequest},
 		{"an added field in a field that is no Struct", add(typ, []string{"id", "x"}, nullInt64, last), reasons.InvalidRequest},
 		{"an added field in a field that does not exist", add(typ, []string{"nowhere", "x"}, nullInt64, last), reasons.InvalidRequest},

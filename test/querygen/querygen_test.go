@@ -72,6 +72,7 @@ var requiredGenFeatures = []string{
 	"query_nominal_type",
 	"link_proj_pk_only",
 	"not_has_nullable_link_array",
+	"has_struct_elem",
 	"link_proj_alias",
 	"link_proj_nested",
 	"struct_proj",

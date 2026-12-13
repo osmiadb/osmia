@@ -13,6 +13,8 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // rangesTxn is a memTxn that keeps the ranges that DeleteRange removes.
@@ -151,6 +153,37 @@ func TestAlterTableChecksTheLimitsOfEachDefinitionThatItWrites(t *testing.T) {
 	wide.Columns[len(wide.Columns)-1].Default = &catalog.Expression{SQL: "'" + string(bytes.Repeat([]byte("x"), catalog.DefinitionMaxBytes)) + "'"}
 	err = AlterTable(&rangesTxn{memTxn: &memTxn{keys: map[string][]byte{}}}, old, wide, "public.indexed", nil)
 	wantLimit(t, "a definition over its limit", err, "definition")
+}
+
+// CreateTable and AlterTable refuse a column of the type Nullable(Array) or
+// Nullable(Map), or of a Struct with a field of such a type, with
+// INVALID_REQUEST, and write nothing.
+func TestCreateAndAlterTableRefuseATypeThatNoColumnCanHave(t *testing.T) {
+	nullArray := typestest.Nullable(typestest.Must(types.ArrayOf(int64Type)))
+	nullMap := typestest.Nullable(typestest.Must(types.MapOf(stringType, int64Type)))
+	inStruct := typestest.Must(types.StructOf([]types.Field{{Name: "a", Type: nullArray}}))
+	for _, typ := range []types.Type{nullArray, nullMap, inStruct} {
+		tbl := oneColumnTable(t, 9)
+		if _, err := tbl.AddColumn("bad", typ); err != nil {
+			t.Fatal(err)
+		}
+		m := &memTxn{keys: map[string][]byte{}}
+		m.Put(catalog.DescriptorKey(catalog.PublicID), nil)
+		err := CreateTable(m, catalog.PublicID, "t", "public.t", tbl)
+		wantReason(t, "CreateTable with a column of the type "+typ.String(), err, reasons.InvalidRequest)
+		if len(m.keys) != 1 {
+			t.Errorf("CreateTable with a column of the type %s wrote %d keys", typ, len(m.keys)-1)
+		}
+
+		old := oneColumnTable(t, 9)
+		r := &rangesTxn{memTxn: &memTxn{keys: map[string][]byte{}}}
+		r.Put(catalog.DescriptorKey(old.ID), encodedDefinition(t, old))
+		err = AlterTable(r, old, tbl, "public.t", nil)
+		wantReason(t, "AlterTable to a column of the type "+typ.String(), err, reasons.InvalidRequest)
+		if v, _, _ := r.get(catalog.DescriptorKey(old.ID)); !bytes.Equal(v, encodedDefinition(t, old)) {
+			t.Errorf("AlterTable to a column of the type %s wrote the definition", typ)
+		}
+	}
 }
 
 // wantLimit checks that err is SIZE_LIMIT_EXCEEDED with the limit limit.

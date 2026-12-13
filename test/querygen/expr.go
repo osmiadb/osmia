@@ -508,18 +508,46 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 // one2 returns one of the types ts.
 func (g *Gen) one2(ts ...*typ) *typ { return ts[g.r.IntN(len(ts))] }
 
+// hasArrayType returns the type of an Array of has, has_any, or has_all:
+// of scalars, or of Structs whose field b is NULL at times, so that = of
+// two elements is UNKNOWN and the element does not match.
+func (g *Gen) hasArrayType() *typ {
+	a := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType, recordsType)
+	if a == recordsType {
+		g.mark("has_struct_elem")
+	}
+	return a
+}
+
 // linkPred returns a cross-link predicate over a LINK path in sc, exercising
 // equality, range, IS NULL, NOT, and NOT has of an Array over single-hop,
 // multi-hop, and composite partial-NULL links.
 func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
-	var linkRefs []ref
+	byKind := map[linkPathKind][]ref{}
+	var kinds []linkPathKind
 	for _, c := range sc.cols {
 		if c.isLink {
-			linkRefs = append(linkRefs, c)
+			if _, ok := byKind[c.linkKind]; !ok {
+				kinds = append(kinds, c.linkKind)
+			}
+			byKind[c.linkKind] = append(byKind[c.linkKind], c)
 		}
 	}
-	if len(linkRefs) == 0 {
+	if len(kinds) == 0 {
 		return "", false
+	}
+	// The multi-hop paths and the Arrays are few among the paths, so the
+	// choice takes the kind of the path first, and a Nullable Array more
+	// often than its share.
+	linkRefs := byKind[pick(g, kinds)]
+	var nullArrays []ref
+	for _, c := range linkRefs {
+		if c.t.kind == kindArray && c.t.null {
+			nullArrays = append(nullArrays, c)
+		}
+	}
+	if len(nullArrays) > 0 && g.r.IntN(4) == 0 {
+		linkRefs = nullArrays
 	}
 	r := pick(g, linkRefs)
 	g.hasLink = true
@@ -662,10 +690,10 @@ func (g *Gen) pred(sc *scope, depth int) string {
 		case n < 22:
 			switch g.r.IntN(5) {
 			case 0:
-				a := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType)
+				a := g.hasArrayType()
 				return "has(" + g.expr(sc, a, depth) + ", " + g.expr(sc, a.elem, depth) + ")"
 			case 1:
-				a := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType)
+				a := g.hasArrayType()
 				return g.one("has_any(", "has_all(") + g.expr(sc, a, depth) + ", " + g.expr(sc, a, depth) + ")"
 			case 2:
 				return "json_exists(" + g.expr(sc, jsonType, depth) + ", " + g.of(jsonPaths) + ")"

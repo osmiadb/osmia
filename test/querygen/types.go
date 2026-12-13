@@ -147,6 +147,7 @@ var (
 	int64sType   = &typ{kind: kindArray, elem: int64Type}
 	stringsType  = &typ{kind: kindArray, elem: stringType}
 	recordType   = &typ{kind: kindStruct, fields: []field{{"a", int64Type}, {"b", nullable(stringType)}}}
+	recordsType  = &typ{kind: kindArray, elem: recordType}
 	mapType      = &typ{kind: kindMap, key: stringType, value: int64Type}
 
 	// Nominal scalar types across all 11 ordered scalar base types.

@@ -420,3 +420,38 @@ func testTable(t *testing.T, create string) *catalog.Table {
 	}
 	return tbl
 }
+
+// CASE without ELSE and NULLIF give NULL, so their type is Nullable, also
+// for an Array, which the column of the operand does not allow to be NULL.
+// CASE with ELSE keeps the type of its branches.
+func TestCaseWithoutElseAndNullifHaveANullableType(t *testing.T) {
+	tbl := exTestTable(t)
+	for _, tc := range []struct {
+		expr     string
+		nullable bool
+	}{
+		{"CASE WHEN i = 0 THEN a END", true},
+		{"CASE WHEN i = 7 THEN a END", true},
+		{"CASE i WHEN 0 THEN a END", true},
+		{"NULLIF(a, ARRAY[1, 2, 3])", true},
+		{"NULLIF(a, ARRAY[1])", true},
+		{"NULLIF(k, 7)", true},
+		{"CASE WHEN i = 0 THEN k END", true},
+		{"CASE WHEN i = 0 THEN a ELSE ARRAY[5] END", false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			p, perr := syntax.Parse("SELECT " + tc.expr + " FROM ex")
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			ev := evaluator{frame: (*frame)(nil).one(tbl, exTable, exTestRow()), ids: anyVolatile{}}
+			o, err := ev.eval(p.Statement.(*syntax.Query).Selects[0].Items[0].Expr, types.Type{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.t.Nullable() != tc.nullable {
+				t.Errorf("the model gives the type %s, want one that allows NULL: %v", o.t, tc.nullable)
+			}
+		})
+	}
+}

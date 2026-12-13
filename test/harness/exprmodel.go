@@ -1108,7 +1108,8 @@ func (ev *evaluator) like(e *syntax.Like) (outcome, error) {
 }
 
 // caseOf returns the outcome of CASE: of the first branch whose condition is
-// TRUE, or whose value is equal to the operand, or of ELSE, or NULL. It
+// TRUE, or whose value is equal to the operand, or of ELSE, or NULL. CASE
+// without ELSE has the Nullable type of its branches. It
 // evaluates the conditions in order up to the one that it chooses, and then
 // only the value of that branch.
 func (ev *evaluator) caseOf(e *syntax.Case) (outcome, error) {
@@ -1123,7 +1124,11 @@ func (ev *evaluator) caseOf(e *syntax.Case) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
-	out := outcome{t: t}
+	rt := t
+	if e.Else == nil {
+		rt = orNull(t)
+	}
+	out := outcome{t: rt}
 	var operand outcome
 	if e.Operand != nil {
 		whens := make([]syntax.Expr, len(e.Whens))
@@ -1178,7 +1183,7 @@ func (ev *evaluator) caseOf(e *syntax.Case) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
-	return conform(outcome{v: v.v, ok: v.ok, fails: out.fails | v.fails}, t)
+	return conform(outcome{v: v.v, ok: v.ok, fails: out.fails | v.fails}, rt)
 }
 
 // conform returns the outcome o of a member of CASE, COALESCE, or NULLIF as

@@ -173,8 +173,9 @@ func coalesceFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, err
 	return out, nil
 }
 
-// nullifFunc is NULLIF(a, b): NULL when a = b is TRUE, and a otherwise. A
-// NULL a decides the result, so b is not needed then.
+// nullifFunc is NULLIF(a, b): NULL when a = b is TRUE, and a otherwise, of
+// the Nullable type of a and b. A NULL a decides the result, so b is not
+// needed then.
 func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) != 2 {
 		return outcome{}, notRunForm("NULLIF with %d arguments", len(args))
@@ -187,33 +188,34 @@ func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 	if !t.Kind().Ordered() && t.Kind() != 0 && !array {
 		return outcome{}, notRunForm("NULLIF of %s", t)
 	}
+	rt := orNull(t)
 	a, b := xs[0], xs[1]
 	switch {
 	case !a.ok:
-		return outcome{t: t, fails: a.fails}, nil
+		return outcome{t: rt, fails: a.fails}, nil
 	case a.v.isNull():
-		return a.then(b.then(give(NullValue(), t))), nil
+		return a.then(b.then(give(NullValue(), rt))), nil
 	case !b.ok:
-		return outcome{t: t, fails: a.fails | b.fails}, nil
+		return outcome{t: rt, fails: a.fails | b.fails}, nil
 	case b.v.isNull():
-		return conform(a.then(b.then(give(a.v, t))), t)
+		return conform(a.then(b.then(give(a.v, rt))), rt)
 	}
 	if array {
 		// The elements of an Array are not NULL, so = is TRUE when the
 		// Arrays are the same.
 		if sameValue(a.v, b.v) {
-			return a.then(b.then(give(NullValue(), t))), nil
+			return a.then(b.then(give(NullValue(), rt))), nil
 		}
-		return a.then(b.then(give(a.v, t))), nil
+		return a.then(b.then(give(a.v, rt))), nil
 	}
 	c, err := compareValues(a.v, b.v)
 	if err != nil {
 		return outcome{}, err
 	}
 	if c == 0 {
-		return a.then(b.then(give(NullValue(), t))), nil
+		return a.then(b.then(give(NullValue(), rt))), nil
 	}
-	return conform(a.then(b.then(give(a.v, t))), t)
+	return conform(a.then(b.then(give(a.v, rt))), rt)
 }
 
 // nonNullFunc is non_null(x): removes Nullable from x, failing with

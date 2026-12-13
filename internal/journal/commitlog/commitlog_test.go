@@ -79,7 +79,7 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		waited := make(chan error, 1)
-		go func() { waited <- s1.WaitCommitted(ctx, 2) }()
+		go func() { waited <- s1.WaitCommitted(ctx, at(2)) }()
 		synctest.Wait()
 		select {
 		case err := <-waited:
@@ -99,13 +99,13 @@ func TestMultiShardGroupCommitAndMetrics(t *testing.T) {
 		}
 		gates.free(0)
 
-		if err := s0.WaitCommitted(t.Context(), 3); err != nil {
+		if err := s0.WaitCommitted(t.Context(), at(3)); err != nil {
 			t.Fatalf("s0.WaitCommitted(3): %v", err)
 		}
-		if err := s1.WaitCommitted(t.Context(), 3); err != nil {
+		if err := s1.WaitCommitted(t.Context(), at(3)); err != nil {
 			t.Fatalf("s1.WaitCommitted(3): %v", err)
 		}
-		if err := s2.WaitCommitted(t.Context(), 2); err != nil {
+		if err := s2.WaitCommitted(t.Context(), at(2)); err != nil {
 			t.Fatalf("s2.WaitCommitted(2): %v", err)
 		}
 
@@ -236,7 +236,7 @@ func TestSegmentReclamationIdleShardAndPendingBytes(t *testing.T) {
 	if nextLSN := mustAppend(t, idle, payload("shard_idle", 3)); nextLSN != 3 {
 		t.Fatalf("idle Append after restart = LSN %d, want 3", nextLSN)
 	}
-	if err := idle.WaitCommitted(t.Context(), 3); err != nil {
+	if err := idle.WaitCommitted(t.Context(), at(3)); err != nil {
 		t.Fatal(err)
 	}
 	checkCollected(t, collect(t, idle, 2), 2, payloads("shard_idle", 3, 3))
@@ -577,7 +577,7 @@ func TestWriteFailuresBreakAllShards(t *testing.T) {
 
 			f.arm(tc.op, tc.match)
 			lsn := mustAppend(t, s0, payload("s0", 2))
-			err := s0.WaitCommitted(t.Context(), lsn)
+			err := s0.WaitCommitted(t.Context(), at(lsn))
 			if !errors.Is(err, journal.ErrWriteFailed) || !errors.Is(err, errInjected) {
 				t.Fatalf("WaitCommitted after failure = %v, want ErrWriteFailed with errInjected", err)
 			}
@@ -665,15 +665,15 @@ func TestOpenCleansTmpFilesAndConcurrentAppends(t *testing.T) {
 	w := testworkers.Start(len(shards), func(idx int) error {
 		id := shards[idx].state.id
 		for i := 1; i <= perShard; i++ {
-			lsn, err := shards[idx].Append(t.Context(), payload(id, i))
+			ticket, err := shards[idx].Append(t.Context(), payload(id, i))
 			if err != nil {
 				return err
 			}
-			if int(lsn) != i {
+			if int(ticket.LSN()) != i {
 				return errors.New("unexpected LSN order")
 			}
 		}
-		return shards[idx].WaitCommitted(t.Context(), perShard)
+		return shards[idx].WaitCommitted(t.Context(), at(perShard))
 	})
 	if err := w.Wait(); err != nil {
 		t.Fatal(err)
@@ -735,7 +735,7 @@ func TestShardCloseDrainsAndRejectsFurtherCalls(t *testing.T) {
 	if _, err := s.Append(t.Context(), payload("s0", 2)); !errors.Is(err, journal.ErrClosed) {
 		t.Errorf("Append after Close = %v, want ErrClosed", err)
 	}
-	if err := s.WaitCommitted(t.Context(), lsn); !errors.Is(err, journal.ErrClosed) {
+	if err := s.WaitCommitted(t.Context(), at(lsn)); !errors.Is(err, journal.ErrClosed) {
 		t.Errorf("WaitCommitted after Close = %v, want ErrClosed", err)
 	}
 	if err := s.Checkpointed(lsn); !errors.Is(err, journal.ErrClosed) {
@@ -912,7 +912,7 @@ func TestConcurrentSegmentUnlinksStayInOrder(t *testing.T) {
 		if err := <-cpErr; err != nil {
 			t.Fatalf("s1.Checkpointed(1): %v", err)
 		}
-		if err := s2.WaitCommitted(t.Context(), 1); err != nil {
+		if err := s2.WaitCommitted(t.Context(), at(1)); err != nil {
 			t.Fatalf("s2.WaitCommitted(1): %v", err)
 		}
 		mustClose(t, c)
@@ -1075,10 +1075,10 @@ func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
 		mustAppend(t, s1, payload("shard_1", 2))
 		gates.free(0)
 
-		if err := s0.WaitCommitted(t.Context(), 2); err != nil {
+		if err := s0.WaitCommitted(t.Context(), at(2)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s1.WaitCommitted(t.Context(), 2); err != nil {
+		if err := s1.WaitCommitted(t.Context(), at(2)); err != nil {
 			t.Fatal(err)
 		}
 

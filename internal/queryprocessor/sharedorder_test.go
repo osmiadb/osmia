@@ -74,22 +74,22 @@ func (h *holdLog) held(lsn logentry.LSN) bool {
 	}
 }
 
-func (h *holdLog) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
-	lsn, err := h.Log.Append(ctx, data)
+func (h *holdLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+	ticket, err := h.Log.Append(ctx, data)
 	h.mu.Lock()
-	first := err == nil && lsn == h.from
+	first := err == nil && ticket.LSN() == h.from
 	h.mu.Unlock()
 	if first {
-		h.appended <- lsn
+		h.appended <- ticket.LSN()
 	}
-	return lsn, err
+	return ticket, err
 }
 
-func (h *holdLog) WaitCommitted(ctx context.Context, lsn logentry.LSN) error {
-	if h.held(lsn) {
+func (h *holdLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	if h.held(ticket.LSN()) {
 		<-h.released
 	}
-	return h.Log.WaitCommitted(ctx, lsn)
+	return h.Log.WaitCommitted(ctx, ticket)
 }
 
 func (h *holdLog) CommittedLSN() logentry.LSN {

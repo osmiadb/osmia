@@ -43,6 +43,7 @@ type clCheckpoint struct {
 }
 
 type clCollector struct {
+	journaltest.NoSnapshots
 	mu      sync.Mutex
 	applied logentry.LSN
 	entries [][]byte
@@ -172,15 +173,15 @@ func checkCommitLogRecovery(ctx context.Context, disk *vfs.Mem, opts commitlog.O
 		}
 
 		// Verify next = committed + 1 and durability across a second crash.
-		nextLSN, err := s.Append(ctx, []byte("after"))
+		next, err := s.Append(ctx, []byte("after"))
 		if err != nil {
 			return fmt.Errorf("shard %q Append after crash: %w", id, err)
 		}
-		if nextLSN != committed+1 {
-			return fmt.Errorf("shard %q Append after crash returned LSN %d, want %d", id, nextLSN, committed+1)
+		if next.LSN() != committed+1 {
+			return fmt.Errorf("shard %q Append after crash returned LSN %d, want %d", id, next.LSN(), committed+1)
 		}
-		if err := s.WaitCommitted(ctx, nextLSN); err != nil {
-			return fmt.Errorf("shard %q WaitCommitted(%d) after crash: %w", id, nextLSN, err)
+		if err := s.WaitCommitted(ctx, next); err != nil {
+			return fmt.Errorf("shard %q WaitCommitted(%d) after crash: %w", id, next.LSN(), err)
 		}
 	}
 
@@ -249,23 +250,24 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 		appended: make(map[string]logentry.LSN, len(shardIDs)),
 	}
 	var ackMu sync.Mutex
-	appendOne := func(id string) error {
+	appendOne := func(id string) (logentry.Ticket, error) {
 		ackMu.Lock()
 		next := sc.appended[id] + 1
 		sc.appended[id] = next
 		ackMu.Unlock()
-		lsn, err := handles[id].Append(t.Context(), clPayload(id, next))
+		ticket, err := handles[id].Append(t.Context(), clPayload(id, next))
 		if err != nil {
-			return err
+			return logentry.Ticket{}, err
 		}
-		if lsn != next {
-			return fmt.Errorf("shard %q got LSN %d, want %d", id, lsn, next)
+		if ticket.LSN() != next {
+			return logentry.Ticket{}, fmt.Errorf("shard %q got LSN %d, want %d", id, ticket.LSN(), next)
 		}
-		return nil
+		return ticket, nil
 	}
-	waitOne := func(id string, lsn logentry.LSN) {
+	waitOne := func(id string, ticket logentry.Ticket) {
 		t.Helper()
-		if err := handles[id].WaitCommitted(t.Context(), lsn); err != nil {
+		lsn := ticket.LSN()
+		if err := handles[id].WaitCommitted(t.Context(), ticket); err != nil {
 			t.Fatalf("WaitCommitted(%s, %d): %v", id, lsn, err)
 		}
 		ackMu.Lock()
@@ -284,10 +286,11 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 	// Idle shard commits 2 entries and checkpoints them early so its segment is
 	// reclaimed later when active shards advance and checkpoint.
 	for range 2 {
-		if err := appendOne("shard_idle"); err != nil {
+		ticket, err := appendOne("shard_idle")
+		if err != nil {
 			t.Fatal(err)
 		}
-		waitOne("shard_idle", sc.appended["shard_idle"])
+		waitOne("shard_idle", ticket)
 	}
 	checkpointOne("shard_idle", 2)
 
@@ -296,7 +299,7 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 	w := testworkers.Start(len(active), func(idx int) error {
 		id := active[idx]
 		for range 3 {
-			lsn, err := func() (logentry.LSN, error) {
+			ticket, err := func() (logentry.Ticket, error) {
 				ackMu.Lock()
 				next := sc.appended[id] + 1
 				sc.appended[id] = next
@@ -306,11 +309,11 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if err := handles[id].WaitCommitted(t.Context(), lsn); err != nil {
+			if err := handles[id].WaitCommitted(t.Context(), ticket); err != nil {
 				return err
 			}
 			ackMu.Lock()
-			sc.acks = append(sc.acks, clAck{shard: id, lsn: lsn, boundary: len(rec.Ops())})
+			sc.acks = append(sc.acks, clAck{shard: id, lsn: ticket.LSN(), boundary: len(rec.Ops())})
 			ackMu.Unlock()
 		}
 		return nil
@@ -322,15 +325,16 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 	// Burst across all three active shards without waiting in between to
 	// exercise multi-shard group commit frames, then checkpoint staggered.
 	for range 2 {
-		startLSN := map[string]logentry.LSN{}
+		started := map[string]logentry.Ticket{}
 		for _, id := range active {
-			startLSN[id] = sc.appended[id] + 1
-			if err := appendOne(id); err != nil {
+			ticket, err := appendOne(id)
+			if err != nil {
 				t.Fatal(err)
 			}
+			started[id] = ticket
 		}
 		for _, id := range active {
-			waitOne(id, startLSN[id])
+			waitOne(id, started[id])
 		}
 	}
 	checkpointOne("meta", sc.appended["meta"]-1)
@@ -339,10 +343,11 @@ func TestCommitLogRecoversSH4AtEveryCrashBoundary(t *testing.T) {
 
 	// One more round after reclamation so active shards span new segments.
 	for _, id := range active {
-		if err := appendOne(id); err != nil {
+		ticket, err := appendOne(id)
+		if err != nil {
 			t.Fatal(err)
 		}
-		waitOne(id, sc.appended[id])
+		waitOne(id, ticket)
 	}
 	if err := cl.Close(); err != nil {
 		t.Fatalf("commitlog.Close: %v", err)
@@ -511,18 +516,20 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 		}
 
 		// Both entries enter the same group frame while the prior sync is blocked.
-		if _, err := s0.Append(t.Context(), clPayload("meta", 3)); err != nil {
+		meta3, err := s0.Append(t.Context(), clPayload("meta", 3))
+		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s1.Append(t.Context(), clPayload("shard_0", 2)); err != nil {
+		shard2, err := s1.Append(t.Context(), clPayload("shard_0", 2))
+		if err != nil {
 			t.Fatal(err)
 		}
 		endSync()
 
-		if err := s0.WaitCommitted(t.Context(), 3); err != nil {
+		if err := s0.WaitCommitted(t.Context(), meta3); err != nil {
 			t.Fatal(err)
 		}
-		if err := s1.WaitCommitted(t.Context(), 2); err != nil {
+		if err := s1.WaitCommitted(t.Context(), shard2); err != nil {
 			t.Fatal(err)
 		}
 		if err := cl.Close(); err != nil {
@@ -614,8 +621,8 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	groupBurst := func(targets map[string]int) {
 		for {
 			type pending struct {
-				id  string
-				lsn logentry.LSN
+				id     string
+				ticket logentry.Ticket
 			}
 			var batch []pending
 			for _, id := range shardIDs {
@@ -623,21 +630,21 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 				if idx >= targets[id] {
 					continue
 				}
-				lsn, err := handles[id].Append(t.Context(), allEntries[id][idx])
+				ticket, err := handles[id].Append(t.Context(), allEntries[id][idx])
 				if err != nil {
 					t.Fatal(err)
 				}
 				nextIdx[id] = idx + 1
-				batch = append(batch, pending{id: id, lsn: lsn})
+				batch = append(batch, pending{id: id, ticket: ticket})
 			}
 			if len(batch) == 0 {
 				break
 			}
 			for _, p := range batch {
-				if err := handles[p.id].WaitCommitted(t.Context(), p.lsn); err != nil {
+				if err := handles[p.id].WaitCommitted(t.Context(), p.ticket); err != nil {
 					t.Fatal(err)
 				}
-				acks = append(acks, clAck{shard: p.id, lsn: p.lsn, boundary: len(rec.Ops())})
+				acks = append(acks, clAck{shard: p.id, lsn: p.ticket.LSN(), boundary: len(rec.Ops())})
 			}
 		}
 		for _, id := range shardIDs {

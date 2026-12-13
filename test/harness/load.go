@@ -134,6 +134,17 @@ type leader struct {
 	// lengths holds the number of events of each stream in the entries
 	// that Append took.
 	lengths map[logentry.StreamID]uint64
+	// last is the Ticket of the last entry that Append took, or the zero
+	// Ticket before the first.
+	last logentry.Ticket
+}
+
+// lastTicket returns the Ticket of the last entry that Append took, or the
+// zero Ticket when it took none.
+func (ld *leader) lastTicket() logentry.Ticket {
+	ld.mu.Lock()
+	defer ld.mu.Unlock()
+	return ld.last
 }
 
 // newLeader returns the leader of a run with the empty state, on the clock c
@@ -146,7 +157,7 @@ func newLeader(l journal.Log, c clock.Clock, h *recorder) *leader {
 // operation of worker, and appends the entry. It returns the number of the
 // operation, and what Append returned. It returns an error in err only when
 // it cannot make or record the entry, which is a defect in the harness.
-func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logentry.Mutation) (op int, lsn logentry.LSN, appendErr, err error) {
+func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logentry.Mutation) (op int, ticket logentry.Ticket, appendErr, err error) {
 	ld.mu.Lock()
 	defer ld.mu.Unlock()
 	e := logentry.Entry{LeaderTime: ld.clock.Now(), Mutations: make([]logentry.Mutation, len(mutations))}
@@ -168,20 +179,21 @@ func (ld *leader) appendEntry(ctx context.Context, worker int, mutations []logen
 	}
 	data, err := logentry.EncodeEntry(e)
 	if err != nil {
-		return 0, 0, nil, fmt.Errorf("worker %d: %w", worker, err)
+		return 0, logentry.Ticket{}, nil, fmt.Errorf("worker %d: %w", worker, err)
 	}
 	op, err = ld.history.start(worker, e)
 	if err != nil {
-		return 0, 0, nil, fmt.Errorf("worker %d: record the start of an operation: %w", worker, err)
+		return 0, logentry.Ticket{}, nil, fmt.Errorf("worker %d: record the start of an operation: %w", worker, err)
 	}
-	lsn, appendErr = ld.log.Append(ctx, data)
+	ticket, appendErr = ld.log.Append(ctx, data)
 	if appendErr != nil {
-		return op, 0, appendErr, nil
+		return op, logentry.Ticket{}, appendErr, nil
 	}
 	for s, n := range lengths {
 		ld.lengths[s] = n
 	}
-	return op, lsn, nil, nil
+	ld.last = ticket
+	return op, ticket, nil, nil
 }
 
 // runWorkers runs the workers of the load plan, and waits for them. The
@@ -208,7 +220,8 @@ func runWorker(ctx context.Context, ld *leader, w int, ops []plannedOp) error {
 			cancel()
 			opCtx = c
 		}
-		op, lsn, appendErr, err := ld.appendEntry(opCtx, w, p.mutations)
+		op, ticket, appendErr, err := ld.appendEntry(opCtx, w, p.mutations)
+		lsn := ticket.LSN()
 		if p.yield {
 			runtime.Gosched()
 		}
@@ -220,7 +233,7 @@ func runWorker(ctx context.Context, ld *leader, w int, ops []plannedOp) error {
 		case p.noWait:
 			ld.history.end(op, w, Unknown, lsn, errNoWait)
 		default:
-			if err := ld.log.WaitCommitted(opCtx, lsn); err != nil {
+			if err := ld.log.WaitCommitted(opCtx, ticket); err != nil {
 				ld.history.end(op, w, Unknown, lsn, err)
 			} else {
 				ld.history.end(op, w, OK, lsn, nil)

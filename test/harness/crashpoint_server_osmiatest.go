@@ -26,6 +26,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -1110,6 +1111,8 @@ func precomputeReplays(ctx context.Context, commits []Commit) (_ []Replay, err e
 // it verifies each WAL entry's bytes against the committed scenario entry and
 // applies it onto its durable state.
 type serverRestart struct {
+	journaltest.NoSnapshots
+
 	sid    string
 	m      *statemachine.Machine
 	prefix []Commit

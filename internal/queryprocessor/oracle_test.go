@@ -415,11 +415,11 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lsn, err := log.Append(t.Context(), encoded)
+		ticket, err := log.Append(t.Context(), encoded)
 		if err != nil {
 			t.Fatal(err)
 		}
-		<-m.Views().Wait(lsn)
+		<-m.Views().Wait(ticket.LSN())
 	}
 
 	// Insert rows crossing 0, 65535->65536 (chunk 0 -> chunk 1), and 131071->131072 (chunk 1 -> chunk 2).

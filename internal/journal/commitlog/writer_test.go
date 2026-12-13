@@ -144,7 +144,7 @@ func TestTheWriterIsQuietAfterAFailedWrite(t *testing.T) {
 
 	f.arm(opSync, isSegment)
 	lsn := mustAppend(t, s, payload("s", 2))
-	if err := s.WaitCommitted(t.Context(), lsn); !errors.Is(err, journal.ErrWriteFailed) {
+	if err := s.WaitCommitted(t.Context(), at(lsn)); !errors.Is(err, journal.ErrWriteFailed) {
 		t.Fatalf("WaitCommitted(%d) = %v, want an error with %v", lsn, err, journal.ErrWriteFailed)
 	}
 	ex.RunUntilQuiet()

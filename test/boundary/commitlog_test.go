@@ -71,16 +71,18 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 			w := testworkers.Start(len(active), func(idx int) error {
 				id := active[idx]
 				s := shards[id]
+				var last logentry.Ticket
 				for i := 1; i <= perActive; i++ {
-					lsn, err := s.Append(t.Context(), fmt.Appendf(nil, "%s-%d", id, i))
+					ticket, err := s.Append(t.Context(), fmt.Appendf(nil, "%s-%d", id, i))
 					if err != nil {
 						return err
 					}
-					if int(lsn) != i {
-						return fmt.Errorf("shard %s got LSN %d, want %d", id, lsn, i)
+					if int(ticket.LSN()) != i {
+						return fmt.Errorf("shard %s got LSN %d, want %d", id, ticket.LSN(), i)
 					}
+					last = ticket
 				}
-				return s.WaitCommitted(t.Context(), perActive)
+				return s.WaitCommitted(t.Context(), last)
 			})
 			if err := w.Wait(); err != nil {
 				t.Fatal(err)
@@ -133,10 +135,11 @@ func TestCommitLogMultiShardBoundaries(t *testing.T) {
 			if err := journaltest.RunTo(t.Context(), idle2, newRecorder(t, idle2, 1), 2); !errors.Is(err, journal.ErrDataCorrupted) {
 				t.Fatalf("idle Run from LSN 1 (< checkpoint 2) = %v, want ErrDataCorrupted", err)
 			}
-			if next := mustAppend(t, idle2, []byte("idle-3")); next != 3 {
-				t.Fatalf("idle Append after restart = LSN %d, want 3", next)
+			next := mustAppend(t, idle2, []byte("idle-3"))
+			if next.LSN() != 3 {
+				t.Fatalf("idle Append after restart = LSN %d, want 3", next.LSN())
 			}
-			if err := idle2.WaitCommitted(t.Context(), 3); err != nil {
+			if err := idle2.WaitCommitted(t.Context(), next); err != nil {
 				t.Fatal(err)
 			}
 

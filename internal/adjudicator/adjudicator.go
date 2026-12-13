@@ -324,12 +324,13 @@ import (
 
 // Journal is the Journal as the Adjudicator uses it. A journal.Log is one.
 type Journal interface {
-	// Append takes the entry with the bytes data, and returns its LSN. When
-	// it returns an error, the entry got no LSN, and never commits.
-	Append(ctx context.Context, data []byte) (logentry.LSN, error)
-	// WaitCommitted waits until the entry at lsn is committed. It returns
-	// an error when it cannot tell whether the entry is committed.
-	WaitCommitted(ctx context.Context, lsn logentry.LSN) error
+	// Append takes the entry with the bytes data, and returns its Ticket.
+	// When it returns an error, the entry got no LSN, and never commits.
+	Append(ctx context.Context, data []byte) (logentry.Ticket, error)
+	// WaitCommitted waits until the entry of ticket is committed. It
+	// returns an error when the entry does not commit, or when it cannot
+	// tell whether the entry is committed.
+	WaitCommitted(ctx context.Context, ticket logentry.Ticket) error
 }
 
 // Metrics records the metrics of the Adjudicator. Its methods are safe for
@@ -434,6 +435,12 @@ type Adjudicator struct {
 	// serial uses it. appendedAtomic mirrors appended for concurrent readers.
 	appended       logentry.LSN
 	appendedAtomic atomic.Uint64
+	// floor is the LSN of the last entry before the term. Every entry after
+	// it is an entry that the Adjudicator appended.
+	floor logentry.LSN
+	// term is the term of the Tickets of the entries that the Adjudicator
+	// appended, or 0 before the first one.
+	term atomic.Uint64
 	// sharedHistory is the local Shard 0 CommitHistory for validating
 	// req.SharedReads on Data Shard write commits, or nil on Meta/Shard 0.
 	sharedHistory *CommitHistory
@@ -516,6 +523,7 @@ func Start(c Config) *Adjudicator {
 		metrics:       c.Metrics,
 		serial:        make(chan struct{}, 1),
 		appended:      c.Floor,
+		floor:         c.Floor,
 		sharedHistory: c.SharedHistory,
 		shared:        make(chan struct{}, 1),
 		catalog:       c.CatalogVersion,
@@ -1087,10 +1095,12 @@ func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion 
 		return 0, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
 	}
 	a.waits.handOver(ctx)
-	lsn, err := a.journal.Append(ctx, data)
+	ticket, err := a.journal.Append(ctx, data)
+	lsn := ticket.LSN()
 	a.waits.handedOver(lsn, err == nil)
 	switch {
 	case err == nil:
+		a.term.Store(uint64(ticket.Term()))
 		a.appended = lsn
 		a.appendedAtomic.Store(uint64(lsn))
 		return lsn, nil
@@ -1113,7 +1123,7 @@ func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) commi
 	}
 	wctx, stop := a.waits.until(ctx)
 	defer stop()
-	err := a.journal.WaitCommitted(wctx, ans.LSN)
+	err := a.journal.WaitCommitted(wctx, a.ticket(ans.LSN))
 	if err == nil {
 		return ans
 	}
@@ -1125,6 +1135,13 @@ func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) commi
 		return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the server stopped waiting for the log layer to confirm the commit of the entry of the transaction, because the wait for the transactions in progress reached its limit while the server stops; the transaction may have committed or not")}
 	}
 	return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")}
+}
+
+// ticket returns the Ticket of the entry at lsn, which the Adjudicator
+// appended: lsn is after its floor. The Adjudicator appends its entries in
+// one term.
+func (a *Adjudicator) ticket(lsn logentry.LSN) logentry.Ticket {
+	return logentry.NewTicket(logentry.Term(a.term.Load()), lsn)
 }
 
 // Release records that the caller of the commit of the entry at lsn, which

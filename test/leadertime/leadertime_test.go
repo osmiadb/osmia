@@ -181,11 +181,12 @@ func (n *node) appendEntry(t *testing.T, i int) time.Time {
 	if err != nil {
 		t.Fatalf("encode the entry of operation %d: %v", i, err)
 	}
-	lsn, err := n.log.Append(t.Context(), data)
+	ticket, err := n.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatalf("append the entry of operation %d: %v", i, err)
 	}
-	if err := n.log.WaitCommitted(t.Context(), lsn); err != nil {
+	lsn := ticket.LSN()
+	if err := n.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatalf("wait for the commit of the entry at LSN %d: %v", lsn, err)
 	}
 	n.waitApplied(t, lsn)
@@ -234,6 +235,7 @@ func (n *node) shutdown() error {
 // records the leader time of each entry that the Machine applied. So the
 // test reads the Machine while Run runs.
 type machine struct {
+	journaltest.NoSnapshots
 	m *statemachine.Machine
 
 	mu sync.Mutex

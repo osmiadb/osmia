@@ -163,7 +163,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 		if c.tenantLog != nil {
 			e = newEnv(t, false)
 			c.tenantLog.Log = e.log
-			e.run = journaltest.Start(t.Context(), c.tenantLog, e.machine)
+			e.run = journaltest.Start(t.Context(), c.tenantLog, journaltest.WithoutSnapshots(e.machine))
 			log = c.tenantLog
 		} else {
 			e = newEnv(t, true)

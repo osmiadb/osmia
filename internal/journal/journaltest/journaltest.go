@@ -15,6 +15,9 @@
 //   - Start calls Run in a new goroutine. The waits of its Run read one state
 //     under one lock, and look first at whether the State Machine has the
 //     entries.
+//
+// NoSnapshots gives the snapshot methods to a State Machine of a test that
+// runs on a Journal of one node, which never passes or asks for a snapshot.
 package journaltest
 
 import (
@@ -103,6 +106,16 @@ func (s *upTo) Apply(lsn logentry.LSN, data []byte) error {
 	return nil
 }
 
+func (s *upTo) TakeSnapshot() (journal.Snapshot, error) { return s.sm.TakeSnapshot() }
+
+func (s *upTo) InstallSnapshot(snap journal.Snapshot) error {
+	if err := s.sm.InstallSnapshot(snap); err != nil {
+		return err
+	}
+	s.check()
+	return nil
+}
+
 // check records that sm reached target, and stops the run then.
 func (s *upTo) check() {
 	s.mu.Lock()
@@ -170,6 +183,16 @@ func (t tracked) Apply(lsn logentry.LSN, data []byte) error {
 		return err
 	}
 	t.run.advance(lsn)
+	return nil
+}
+
+func (t tracked) TakeSnapshot() (journal.Snapshot, error) { return t.sm.TakeSnapshot() }
+
+func (t tracked) InstallSnapshot(snap journal.Snapshot) error {
+	if err := t.sm.InstallSnapshot(snap); err != nil {
+		return err
+	}
+	t.run.advance(t.sm.AppliedLSN())
 	return nil
 }
 
@@ -273,4 +296,34 @@ func withCause(ctx context.Context, err error) error {
 		return fmt.Errorf("%w: %w", err, cause)
 	}
 	return err
+}
+
+// ErrNoSnapshots is the error of the methods of NoSnapshots.
+var ErrNoSnapshots = errors.New("the state machine of the test takes and installs no snapshot")
+
+// NoSnapshots gives the snapshot methods of journal.StateMachine to a State
+// Machine of a test that embeds it. Both methods fail with ErrNoSnapshots.
+type NoSnapshots struct{}
+
+// TakeSnapshot fails with ErrNoSnapshots.
+func (NoSnapshots) TakeSnapshot() (journal.Snapshot, error) { return nil, ErrNoSnapshots }
+
+// InstallSnapshot fails with ErrNoSnapshots.
+func (NoSnapshots) InstallSnapshot(journal.Snapshot) error { return ErrNoSnapshots }
+
+// Applier is a State Machine without the snapshot methods.
+type Applier interface {
+	AppliedLSN() logentry.LSN
+	Apply(lsn logentry.LSN, data []byte) error
+}
+
+// WithoutSnapshots returns the State Machine a, whose snapshot methods fail
+// with ErrNoSnapshots.
+func WithoutSnapshots(a Applier) journal.StateMachine {
+	return withoutSnapshots{Applier: a}
+}
+
+type withoutSnapshots struct {
+	Applier
+	NoSnapshots
 }

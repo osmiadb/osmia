@@ -12,6 +12,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/journal"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
 )
@@ -42,24 +43,28 @@ func newHalter(b *bytes.Buffer) (*halt.Halter, *exits) {
 }
 
 // noMachine is a State Machine that applies nothing.
-type noMachine struct{}
+type noMachine struct{ journaltest.NoSnapshots }
 
 func (noMachine) AppliedLSN() logentry.LSN         { return 0 }
 func (noMachine) Apply(logentry.LSN, []byte) error { return nil }
 
 // failingLog is a Journal whose calls return the errors of its fields.
 type failingLog struct {
-	appendErr, waitErr, runErr, checkpointErr, closeErr error
+	appendErr, waitErr, readErr, runErr, checkpointErr, closeErr error
 }
 
-func (l *failingLog) Append(context.Context, []byte) (logentry.LSN, error) {
+func (l *failingLog) Append(context.Context, []byte) (logentry.Ticket, error) {
 	if l.appendErr != nil {
-		return 0, l.appendErr
+		return logentry.Ticket{}, l.appendErr
 	}
-	return 1, nil
+	return logentry.NewTicket(1, 1), nil
 }
-func (l *failingLog) WaitCommitted(context.Context, logentry.LSN) error { return l.waitErr }
-func (l *failingLog) CommittedLSN() logentry.LSN                        { return 0 }
+func (l *failingLog) WaitCommitted(context.Context, logentry.Ticket) error { return l.waitErr }
+func (l *failingLog) CommittedLSN() logentry.LSN                           { return 0 }
+func (l *failingLog) LeaderState() (journal.LeaderState, <-chan struct{}) {
+	return journal.LeaderState{Term: 1, Leading: true, Ready: true}, nil
+}
+func (l *failingLog) ReadLSN(context.Context) (logentry.LSN, error) { return 0, l.readErr }
 func (l *failingLog) Run(ctx context.Context, _ journal.StateMachine) error {
 	if l.runErr != nil {
 		return l.runErr
@@ -85,8 +90,12 @@ func TestStopOnFailureStopsOnAFailedWriteAndOnCorruptedData(t *testing.T) {
 			return err
 		}, "write_failed"},
 		{"WaitCommitted after a failed write", &failingLog{waitErr: writeFailed}, func(ctx context.Context, l journal.Log) error {
-			return l.WaitCommitted(ctx, 1)
+			return l.WaitCommitted(ctx, logentry.NewTicket(1, 1))
 		}, "write_failed"},
+		{"ReadLSN on corrupted data", &failingLog{readErr: corrupted}, func(ctx context.Context, l journal.Log) error {
+			_, err := l.ReadLSN(ctx)
+			return err
+		}, "data_corrupted"},
 		{"Run on corrupted data", &failingLog{runErr: corrupted}, func(ctx context.Context, l journal.Log) error {
 			return l.Run(ctx, noMachine{})
 		}, "data_corrupted"},
@@ -133,8 +142,22 @@ func TestStopOnFailurePassesTheErrorsAfterWhichTheProcessKeepsRunning(t *testing
 			return err
 		}, tooLarge},
 		{"WaitCommitted after the end of its context", &failingLog{waitErr: context.Canceled}, func(l journal.Log) error {
-			return l.WaitCommitted(canceled, 1)
+			return l.WaitCommitted(canceled, logentry.NewTicket(1, 1))
 		}, context.Canceled},
+		{"Append on a node that is not the leader", &failingLog{appendErr: journal.ErrNotLeader}, func(l journal.Log) error {
+			_, err := l.Append(t.Context(), []byte("x"))
+			return err
+		}, journal.ErrNotLeader},
+		{"WaitCommitted of a lost entry", &failingLog{waitErr: journal.ErrEntryLost}, func(l journal.Log) error {
+			return l.WaitCommitted(t.Context(), logentry.NewTicket(1, 1))
+		}, journal.ErrEntryLost},
+		{"WaitCommitted after a lost leadership", &failingLog{waitErr: journal.ErrCommitUnknown}, func(l journal.Log) error {
+			return l.WaitCommitted(t.Context(), logentry.NewTicket(1, 1))
+		}, journal.ErrCommitUnknown},
+		{"ReadLSN on a node that is not the leader", &failingLog{readErr: journal.ErrNotLeader}, func(l journal.Log) error {
+			_, err := l.ReadLSN(t.Context())
+			return err
+		}, journal.ErrNotLeader},
 		{"Run after the end of its context", &failingLog{}, func(l journal.Log) error {
 			return l.Run(canceled, noMachine{})
 		}, context.Canceled},
@@ -156,5 +179,17 @@ func TestStopOnFailurePassesTheErrorsAfterWhichTheProcessKeepsRunning(t *testing
 				t.Errorf("the call exited with %v and wrote %q, want no stop", got, b.String())
 			}
 		})
+	}
+}
+
+// The node takes and installs no snapshot of a shard. A Journal of one node
+// never asks for one, and never passes one.
+func TestTheNodeTakesAndInstallsNoSnapshot(t *testing.T) {
+	var a shardApplier
+	if _, err := a.TakeSnapshot(); !errors.Is(err, errNoSnapshots) {
+		t.Errorf("TakeSnapshot = %v, want errNoSnapshots", err)
+	}
+	if err := a.InstallSnapshot(nil); !errors.Is(err, errNoSnapshots) {
+		t.Errorf("InstallSnapshot = %v, want errNoSnapshots", err)
 	}
 }

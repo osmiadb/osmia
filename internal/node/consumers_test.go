@@ -330,11 +330,11 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 // closedJournal is a Journal that is closed: it takes no entry.
 type closedJournal struct{}
 
-func (closedJournal) Append(context.Context, []byte) (logentry.LSN, error) {
-	return 0, journal.ErrClosed
+func (closedJournal) Append(context.Context, []byte) (logentry.Ticket, error) {
+	return logentry.Ticket{}, journal.ErrClosed
 }
 
-func (closedJournal) WaitCommitted(context.Context, logentry.LSN) error { return journal.ErrClosed }
+func (closedJournal) WaitCommitted(context.Context, logentry.Ticket) error { return journal.ErrClosed }
 
 // Settle gives LEADER_UNAVAILABLE to the actions on a shard that takes no
 // entry, and the actions on the other shards take effect.

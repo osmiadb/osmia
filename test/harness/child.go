@@ -356,8 +356,8 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 	for _, ev := range rec.history() {
 		last = max(last, ev.LSN)
 	}
-	if last > 0 {
-		if err := l.WaitCommitted(ctx, last); err != nil {
+	if ticket := ld.lastTicket(); !ticket.IsZero() {
+		if err := l.WaitCommitted(ctx, ticket); err != nil {
 			return nil, errors.Join(err, stopRun(liveRun))
 		}
 	}
@@ -379,9 +379,9 @@ func loadLife(ctx context.Context, spec childSpec, l journal.Log, machines state
 	out := &lifeRecord{Live: &state, Layers: &layers, Views: views}
 
 	for i, data := range spec.Foreign {
-		lsn, err := l.Append(ctx, data)
+		ticket, err := l.Append(ctx, data)
 		if err == nil {
-			err = l.WaitCommitted(ctx, lsn)
+			err = l.WaitCommitted(ctx, ticket)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("append foreign entry %d: %w", i, err)
@@ -407,17 +407,17 @@ func tornTail(ctx context.Context, dir string, ld *leader, w int) (*tailCut, err
 		return nil, err
 	}
 	mutations := []logentry.Mutation{logentry.TablePut{Key: []byte("torn"), Value: []byte("the entry of the torn tail")}}
-	op, lsn, appendErr, err := ld.appendEntry(ctx, w, mutations)
+	op, ticket, appendErr, err := ld.appendEntry(ctx, w, mutations)
 	switch {
 	case err != nil:
 		return nil, err
 	case appendErr != nil:
 		return nil, fmt.Errorf("append the entry of the torn tail: %w", appendErr)
 	}
-	if err := ld.log.WaitCommitted(ctx, lsn); err != nil {
+	if err := ld.log.WaitCommitted(ctx, ticket); err != nil {
 		return nil, fmt.Errorf("wait for the commit of the entry of the torn tail: %w", err)
 	}
-	ld.history.end(op, w, Unknown, lsn, errCut)
+	ld.history.end(op, w, Unknown, ticket.LSN(), errCut)
 	after, err := fileSizes(dir)
 	if err != nil {
 		return nil, err
@@ -527,6 +527,8 @@ func replayLife(ctx context.Context, l journal.Log, machines stateMachines) (_ *
 // entries. It records each entry, and applies it. Unlike a tap, it fails on
 // an entry that the Machine refuses.
 type restart struct {
+	journaltest.NoSnapshots
+
 	m *statemachine.Machine
 	// from is the LSN of the state of the Machine when it opened, and
 	// opened is the Table / State layer that it opened from the disk, or

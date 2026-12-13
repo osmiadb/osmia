@@ -61,7 +61,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 	}
 	log := mem.New()
 	ctx, cancel := context.WithCancel(context.Background())
-	run := journaltest.Start(ctx, log, m)
+	run := journaltest.Start(ctx, log, journaltest.WithoutSnapshots(m))
 
 	proc, err := startOn(ctx, log, m.Views(), clk, nil)
 	if err != nil {
@@ -1025,7 +1025,7 @@ func openCowShardNode(tb testing.TB, ex *background.Executor, id, dir string, me
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	run := journaltest.Start(ctx, log, machine)
+	run := journaltest.Start(ctx, log, journaltest.WithoutSnapshots(machine))
 	views := machine.Views()
 	state := stateViews{views}
 	highest, err := HighestObjectID(state)

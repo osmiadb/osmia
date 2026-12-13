@@ -189,14 +189,24 @@ type groupEntry struct {
 	lsn      logentry.LSN
 }
 
-// ShardLog is a per-shard handle implementing journal.Log.
+// ShardLog is a per-shard handle implementing journal.Log. It is the leader
+// of term 1 from Shard to Close, ready from the LSN that the shard had
+// committed when Shard returned it.
 type ShardLog struct {
 	log   *CommitLog
 	state *shardState
+	// ready is the committed LSN of the shard when Shard returned the
+	// handle.
+	ready logentry.LSN
+	// leading is closed at Close, when the handle stops being the leader.
+	leading chan struct{}
 
 	mu     sync.Mutex
 	closed bool
 }
+
+// term is the term of leadership of every ShardLog.
+const term logentry.Term = 1
 
 var _ journal.Log = (*ShardLog)(nil)
 
@@ -389,7 +399,7 @@ func (c *CommitLog) Shard(id string) (*ShardLog, error) {
 		c.shardsByID[id] = st
 		c.shardsByNum[num] = st
 	}
-	return &ShardLog{log: c, state: st}, nil
+	return &ShardLog{log: c, state: st, ready: st.committed, leading: make(chan struct{})}, nil
 }
 
 // PendingBytes returns the total WAL bytes from the oldest uncheckpointed
@@ -476,28 +486,28 @@ func (s *ShardLog) isClosed() bool {
 }
 
 // Append assigns the next per-shard LSN to data and queues it for commit.
-func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
+func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("append an entry to shard %q: %w", s.state.id, err)
+		return logentry.Ticket{}, fmt.Errorf("append an entry to shard %q: %w", s.state.id, err)
 	}
 	c := s.log
 	if len(data) > c.maxEntry {
-		return 0, fmt.Errorf("append an entry of %d bytes to shard %q: the CommitLog takes entries of at most %d bytes", len(data), s.state.id, c.maxEntry)
+		return logentry.Ticket{}, fmt.Errorf("append an entry of %d bytes to shard %q: the CommitLog takes entries of at most %d bytes", len(data), s.state.id, c.maxEntry)
 	}
 	s.mu.Lock()
 	handleClosed := s.closed
 	s.mu.Unlock()
 	if handleClosed {
-		return 0, journal.ErrClosed
+		return logentry.Ticket{}, journal.ErrClosed
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
 	case c.closed:
-		return 0, journal.ErrClosed
+		return logentry.Ticket{}, journal.ErrClosed
 	case c.failed != nil:
-		return 0, fmt.Errorf("append an entry to shard %q: %w", s.state.id, c.failed)
+		return logentry.Ticket{}, fmt.Errorf("append an entry to shard %q: %w", s.state.id, c.failed)
 	}
 	st := s.state
 	lsn := st.next
@@ -509,7 +519,7 @@ func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.LSN, error
 		st.committed = lsn
 		c.memPendingBytes += int64(len(cp))
 		st.notify()
-		return lsn, nil
+		return logentry.NewTicket(term, lsn), nil
 	}
 
 	var g *group
@@ -525,11 +535,13 @@ func (s *ShardLog) Append(ctx context.Context, data []byte) (logentry.LSN, error
 	g.entries = append(g.entries, groupEntry{shardNum: st.num, lsn: lsn})
 	c.lastShard, c.lastLSN = st, lsn
 	c.wakeWriter()
-	return lsn, nil
+	return logentry.NewTicket(term, lsn), nil
 }
 
-// WaitCommitted waits until lsn is durably committed for this shard.
-func (s *ShardLog) WaitCommitted(ctx context.Context, lsn logentry.LSN) error {
+// WaitCommitted waits until the entry of ticket is durably committed for
+// this shard.
+func (s *ShardLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	lsn := ticket.LSN()
 	c := s.log
 	st := s.state
 	for {
@@ -541,10 +553,10 @@ func (s *ShardLog) WaitCommitted(ctx context.Context, lsn logentry.LSN) error {
 		case c.closed:
 			c.mu.Unlock()
 			return journal.ErrClosed
-		case lsn == 0 || lsn >= st.next:
+		case ticket.Term() != term || lsn == 0 || lsn >= st.next:
 			last := st.next - 1
 			c.mu.Unlock()
-			return fmt.Errorf("wait for the commit of shard %q at LSN %d: no entry has this LSN, and the last LSN is %d", st.id, lsn, last)
+			return fmt.Errorf("wait for the commit of shard %q at LSN %d of term %d: no entry has this ticket, and the last entry has LSN %d in term %d", st.id, lsn, ticket.Term(), last, term)
 		case lsn <= st.committed:
 			c.mu.Unlock()
 			return nil
@@ -568,6 +580,32 @@ func (s *ShardLog) CommittedLSN() logentry.LSN {
 	s.log.mu.Lock()
 	defer s.log.mu.Unlock()
 	return s.state.committed
+}
+
+// LeaderState returns the leader of term 1 until Close.
+func (s *ShardLog) LeaderState() (journal.LeaderState, <-chan struct{}) {
+	if s.isClosed() {
+		return journal.LeaderState{Term: term}, s.leading
+	}
+	return journal.LeaderState{Term: term, Leading: true, Ready: true, ReadyLSN: s.ready}, s.leading
+}
+
+// ReadLSN returns the last committed LSN of this shard, because no other
+// node can take the leadership.
+func (s *ShardLog) ReadLSN(ctx context.Context) (logentry.LSN, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("confirm the leadership of shard %q for a read: %w", s.state.id, err)
+	}
+	if s.isClosed() {
+		return 0, journal.ErrClosed
+	}
+	c := s.log
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return 0, journal.ErrClosed
+	}
+	return s.state.committed, nil
 }
 
 var errRunning = errors.New("the log layer passes entries to a state machine already, and passes them to one state machine at a time")
@@ -1135,6 +1173,7 @@ func (s *ShardLog) Close() error {
 	}
 	s.closed = true
 	s.mu.Unlock()
+	close(s.leading)
 
 	c := s.log
 	st := s.state

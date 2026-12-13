@@ -70,11 +70,11 @@ func TestAStartOnAStatePastTheEndOfTheWALStopsWithDataCorrupted(t *testing.T) {
 		entries, _ := sizedEntries(t, 4)
 		for i, data := range entries {
 			testport.SetDefect("commit_without_fsync", i >= 2)
-			lsn, err := n.global.log.Append(t.Context(), data)
+			ticket, err := n.global.log.Append(t.Context(), data)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := n.global.log.WaitCommitted(t.Context(), lsn); err != nil {
+			if err := n.global.log.WaitCommitted(t.Context(), ticket); err != nil {
 				t.Fatal(err)
 			}
 		}

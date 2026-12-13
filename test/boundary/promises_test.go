@@ -20,7 +20,7 @@ func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 		t.Run("one caller", func(t *testing.T) {
 			l := ll.openLog(t)
 			for i := 1; i <= 5; i++ {
-				if got := mustAppend(t, l, payload(i)); got != logentry.LSN(i) {
+				if got := mustAppend(t, l, payload(i)).LSN(); got != logentry.LSN(i) {
 					t.Fatalf("Append of entry %d returned LSN %d, want %d", i, got, i)
 				}
 			}
@@ -40,11 +40,11 @@ func TestAssignsLSNsInTheOrderOfReceipt(t *testing.T) {
 			data := func(c, i int) []byte { return fmt.Appendf(nil, "caller %d entry %d", c, i) }
 			appends := testworkers.Start(callers, func(c int) error {
 				for i := range each {
-					lsn, err := l.Append(t.Context(), data(c, i))
+					ticket, err := l.Append(t.Context(), data(c, i))
 					if err != nil {
 						return fmt.Errorf("caller %d: Append of entry %d: %w", c, i, err)
 					}
-					got[c] = append(got[c], lsn)
+					got[c] = append(got[c], ticket.LSN())
 				}
 				return nil
 			})
@@ -115,7 +115,7 @@ func TestKeepsCommittedEntries(t *testing.T) {
 			if got := l.CommittedLSN(); got != 4 {
 				t.Errorf("CommittedLSN after the restart = %d, want 4", got)
 			}
-			if got := mustAppend(t, l, payload(5)); got != 5 {
+			if got := mustAppend(t, l, payload(5)).LSN(); got != 5 {
 				t.Errorf("Append after the restart returned LSN %d, want 5", got)
 			}
 			r := newRecorder(t, l, 0)
@@ -144,12 +144,12 @@ func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
 			appends := testworkers.Start(callers, func(c int) error {
 				for i := range each {
 					data := fmt.Appendf(nil, "caller %d entry %d", c, i)
-					lsn, err := l.Append(t.Context(), data)
+					ticket, err := l.Append(t.Context(), data)
 					if err != nil {
 						return fmt.Errorf("caller %d: Append of entry %d: %w", c, i, err)
 					}
 					mu.Lock()
-					want[lsn] = data
+					want[ticket.LSN()] = data
 					mu.Unlock()
 				}
 				return nil
@@ -171,14 +171,15 @@ func TestPassesOnlyCommittedEntriesInLSNOrderOnce(t *testing.T) {
 			l := ll.openLog(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if lsn, err := l.Append(ctx, []byte("refused")); err == nil {
-				t.Fatalf("Append with an ended context returned LSN %d, want an error", lsn)
+			if ticket, err := l.Append(ctx, []byte("refused")); err == nil {
+				t.Fatalf("Append with an ended context returned LSN %d, want an error", ticket.LSN())
 			}
 			// The refused entry got no LSN, so the next entry gets LSN 1.
-			if got := mustAppend(t, l, payload(1)); got != 1 {
-				t.Fatalf("Append after the refused entry returned LSN %d, want 1", got)
+			first := mustAppend(t, l, payload(1))
+			if first.LSN() != 1 {
+				t.Fatalf("Append after the refused entry returned LSN %d, want 1", first.LSN())
 			}
-			if err := l.WaitCommitted(t.Context(), 1); err != nil {
+			if err := l.WaitCommitted(t.Context(), first); err != nil {
 				t.Fatalf("WaitCommitted(1): %v", err)
 			}
 			if got := l.CommittedLSN(); got != 1 {
@@ -279,12 +280,18 @@ func TestStartsAStateMachineAfterTheCheckpoint(t *testing.T) {
 // TestFailsAsTheInterfaceSays checks the errors that journal.Log gives.
 func TestFailsAsTheInterfaceSays(t *testing.T) {
 	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		t.Run("WaitCommitted of an LSN that no entry has", func(t *testing.T) {
+		t.Run("WaitCommitted of a ticket that no entry has", func(t *testing.T) {
 			l := ll.openLog(t)
-			appendCommitted(t, l, payload(1))
-			for _, lsn := range []logentry.LSN{0, 2} {
-				if err := l.WaitCommitted(t.Context(), lsn); err == nil {
-					t.Errorf("WaitCommitted(%d) = nil, want an error", lsn)
+			first := mustAppend(t, l, payload(1))
+			if err := l.WaitCommitted(t.Context(), first); err != nil {
+				t.Fatalf("WaitCommitted(%d): %v", first.LSN(), err)
+			}
+			for _, ticket := range []logentry.Ticket{
+				{},
+				logentry.NewTicket(first.Term(), 2),
+			} {
+				if err := l.WaitCommitted(t.Context(), ticket); err == nil {
+					t.Errorf("WaitCommitted of LSN %d in term %d = nil, want an error", ticket.LSN(), ticket.Term())
 				}
 			}
 		})
@@ -353,7 +360,7 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 
 		t.Run("after Close", func(t *testing.T) {
 			l := ll.openLog(t)
-			appendCommitted(t, l, payload(1))
+			first := mustAppend(t, l, payload(1))
 			r := newRecorder(t, l, 0)
 			ru := start(t, l, r)
 			ru.wait(t, 1)
@@ -363,11 +370,14 @@ func TestFailsAsTheInterfaceSays(t *testing.T) {
 			if err := ru.Wait(t.Context()); !errors.Is(err, journal.ErrClosed) {
 				t.Errorf("the Run at Close returned %v, want ErrClosed", err)
 			}
-			if lsn, err := l.Append(t.Context(), payload(2)); !errors.Is(err, journal.ErrClosed) {
-				t.Errorf("Append = %d, %v, want ErrClosed", lsn, err)
+			if ticket, err := l.Append(t.Context(), payload(2)); !errors.Is(err, journal.ErrClosed) {
+				t.Errorf("Append = LSN %d, %v, want ErrClosed", ticket.LSN(), err)
 			}
-			if err := l.WaitCommitted(t.Context(), 1); !errors.Is(err, journal.ErrClosed) {
+			if err := l.WaitCommitted(t.Context(), first); !errors.Is(err, journal.ErrClosed) {
 				t.Errorf("WaitCommitted = %v, want ErrClosed", err)
+			}
+			if lsn, err := l.ReadLSN(t.Context()); !errors.Is(err, journal.ErrClosed) {
+				t.Errorf("ReadLSN = %d, %v, want ErrClosed", lsn, err)
 			}
 			if err := l.Run(t.Context(), newRecorder(t, l, 0)); !errors.Is(err, journal.ErrClosed) {
 				t.Errorf("Run = %v, want ErrClosed", err)

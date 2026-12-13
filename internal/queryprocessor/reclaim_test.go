@@ -52,7 +52,7 @@ func openLife(t *testing.T, fsys vfs.FS, c clock.Clock) *life {
 		t.Fatalf("open the state machine: %v", err)
 	}
 	e := &life{env: &env{log: &recordingLog{Log: mem.New()}, machine: m, ex: ex}}
-	e.run = journaltest.Start(t.Context(), e.log, m)
+	e.run = journaltest.Start(t.Context(), e.log, journaltest.WithoutSnapshots(m))
 	t.Cleanup(func() { e.stop(t) })
 	return e
 }

@@ -31,7 +31,7 @@ import (
 // end, when nothing closed it before.
 func begin(t testing.TB, l *Processor) *txn.Tx {
 	t.Helper()
-	s, err := l.snapshot(t.Context(), l.journal.CommittedLSN(), false)
+	s, err := l.snapshot(t.Context(), mustReadLSN(t, l.journal), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func TestACommitAfterAChangeOfTheCatalogIsBuiltAgain(t *testing.T) {
 			a := begin(t, l)
 			runIn(t, a, c.steps...)
 			batch(t, l, step("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))
-			catalogAt := l.journal.CommittedLSN()
+			catalogAt := mustReadLSN(t, l.journal)
 			var answers []commitrequest.Answer
 			var catalogs []logentry.LSN
 			var mutations [][]logentry.Mutation

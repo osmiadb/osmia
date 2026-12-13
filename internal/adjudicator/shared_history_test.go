@@ -262,7 +262,7 @@ func TestSharedProposedLSNWaitsForACommitWhoseSharedReadsPassedTheCheck(t *testi
 					ans = Answer{Kind: Unknown, Err: err}
 				}
 				if ans.Kind == Committed {
-					a.Release(ans.LSN)
+					a.Release(ans.Ticket)
 				}
 				answers <- ans
 			}()

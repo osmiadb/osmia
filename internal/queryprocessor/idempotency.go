@@ -288,6 +288,9 @@ type recordCount struct {
 	// the changes after the removal began.
 	counting       bool
 	sinceN, sinceB int64
+	// void is true when the state changed under the removal in progress in
+	// a way that the changes do not tell: its read does not count.
+	void bool
 }
 
 // change adds n records of bytes bytes, which can be negative.
@@ -307,7 +310,16 @@ func (c *recordCount) change(n, bytes int64) {
 func (c *recordCount) begin() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.counting, c.sinceN, c.sinceB = true, 0, 0
+	c.counting, c.sinceN, c.sinceB, c.void = true, 0, 0, false
+}
+
+// invalidate makes the count of the removal in progress void. The count
+// keeps its value with the changes until the next removal counts the
+// records again.
+func (c *recordCount) invalidate() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.void = c.counting
 }
 
 // counted ends the count of a removal, which read n records of bytes bytes.
@@ -317,10 +329,19 @@ func (c *recordCount) begin() {
 func (c *recordCount) counted(n, bytes int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.n, c.bytes = n+c.sinceN, bytes+c.sinceB
-	c.counting = false
+	if !c.void {
+		c.n, c.bytes = n+c.sinceN, bytes+c.sinceB
+	}
+	c.counting, c.void = false, false
 	c.metrics.IdempotencyRecords(c.n, c.bytes)
 }
+
+// RecountIdempotencyRecords tells p that its state changed in a way that the
+// commits of p do not tell, such as a snapshot that the State Machine
+// installed or a new term of the leadership. The removal in progress then
+// does not count the records from what it read, and the next removal counts
+// them again from the state.
+func (p *Processor) RecountIdempotencyRecords() { p.records.invalidate() }
 
 // removalInterval is the leader time from the end of one removal of the
 // expired records to the start of the next. A record expires at most this
@@ -469,7 +490,11 @@ func (r *Removal) goOn() {
 // the last record. The read is not a transaction, so its view is not a live
 // snapshot.
 func (p *Processor) readRecords(ctx context.Context, lower, upper []byte, now time.Time, n, bytes *int64) (expired [][]byte, next []byte, err error) {
-	s, err := p.view(ctx, p.journal.CommittedLSN())
+	lsn, err := p.readLSN(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, err := p.view(ctx, lsn)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -526,7 +551,11 @@ func (p *Processor) removeRecords(ctx context.Context, keys [][]byte, now time.T
 			held = append(held, key)
 		}
 	}
-	s, err := p.view(ctx, p.journal.CommittedLSN())
+	lsn, err := p.readLSN(ctx)
+	if err != nil {
+		return err
+	}
+	s, err := p.view(ctx, lsn)
 	if err != nil {
 		return err
 	}
@@ -570,7 +599,7 @@ func (p *Processor) removeRecords(ctx context.Context, keys [][]byte, now time.T
 		case commitrequest.Committed:
 		}
 		p.records.change(-int64(len(req.Mutations)), -bytes)
-		return p.applied(ctx, ans.LSN)
+		return p.applied(ctx, ans.Ticket)
 	}
 }
 

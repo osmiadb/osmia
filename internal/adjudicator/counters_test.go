@@ -304,7 +304,7 @@ func TestARunAloneMakesRoomForItsCounters(t *testing.T) {
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("the commit of the run alone = %+v, %v, want Committed", ans, err)
 		}
-		a.Release(ans.LSN)
+		a.Release(ans.Ticket)
 
 		if _, err := a.TakeNumber(t.Context(), counterMark("c"), 100, fresh, s.read("c")); err != nil {
 			t.Fatal(err)

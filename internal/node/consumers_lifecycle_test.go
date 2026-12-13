@@ -699,7 +699,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("inject corrupt consumer meta: ans=%+v err=%v", ans, err)
 		}
-		n.global.adj.Release(ans.LSN)
+		n.global.adj.Release(ans.Ticket)
 		if err := waitShardAppliedLSN(t.Context(), n.global, ans.LSN); err != nil {
 			t.Fatal(err)
 		}

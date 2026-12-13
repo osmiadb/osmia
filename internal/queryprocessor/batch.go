@@ -346,7 +346,11 @@ func (b *batchRun) part(step int) (field reasons.MetadataField, index int, kind 
 // errConflict when the batch conflicts, and then keeps in b the
 // preconditions of the run and the LSN to read from.
 func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Result, error) {
-	s, err := p.snapshot(ctx, max(p.journal.CommittedLSN(), b.seen), false)
+	lsn, err := p.readLSN(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s, err := p.snapshot(ctx, max(lsn, b.seen), false)
 	if err != nil {
 		return nil, err
 	}

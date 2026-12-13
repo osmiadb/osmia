@@ -671,6 +671,10 @@ type Answer struct {
 	// LSN is the LSN of the entry of Committed, and the LSN to read from of
 	// Aborted.
 	LSN logentry.LSN
+	// Ticket is the Ticket of the entry of Committed, or the zero Ticket
+	// when Committed has no entry. The caller of the commit releases the
+	// entry with it.
+	Ticket logentry.Ticket
 	// Reason is the reason of Aborted.
 	Reason Reason
 	// Read is, for Aborted with the reason Conflict, the index in the Reads

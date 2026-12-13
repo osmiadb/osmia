@@ -21,6 +21,14 @@
 // Every snapshot of the term is at the floor or after it, so no entry of an
 // earlier term is after a snapshot, and the history needs none of them.
 //
+// A commit waits for its entry by the Ticket that the Journal gave the
+// entry, and not by its LSN: after a change of the leader, another entry
+// can take the LSN of an entry that never commits. The errors of the
+// Journal tell the outcome. An entry that the Journal did not take, or that
+// it knows is lost, did not commit, and the commit fails with
+// LEADER_UNAVAILABLE. An entry whose fate the Journal cannot tell answers
+// Unknown with COMMIT_RESULT_UNKNOWN.
+//
 // The history pairs a bounded FIFO eviction queue with two maxLSN-augmented
 // Interval B-Trees: one for single-key writes and one for general ranges. Each
 // tree deduplicates identical ranges by storing the highest live LSN, prunes
@@ -364,6 +372,13 @@ type Config struct {
 	// Closed is the error in the chain of an error of Journal after it
 	// closed.
 	Closed error
+	// NotLeader is the error in the chain of an error of Append when the
+	// node is not the leader, or when the leader dropped the entry. The
+	// Journal then never commits the entry.
+	NotLeader error
+	// EntryLost is the error in the chain of an error of WaitCommitted when
+	// the entry never commits.
+	EntryLost error
 	// Clock is the clock under the leader time.
 	Clock clock.Clock
 	// LeaderTime is the leader time of the last entry before the term. The
@@ -422,9 +437,10 @@ type Config struct {
 // for concurrent use.
 type Adjudicator struct {
 	journal Journal
-	closed  error
-	clock   *LeaderClock
-	metrics Metrics
+	// closed, notLeader, and entryLost are the errors of Config.
+	closed, notLeader, entryLost error
+	clock                        *LeaderClock
+	metrics                      Metrics
 
 	// serial holds one token. A commit holds it while it decides its
 	// request and appends the entry. A run alone holds it from its start to
@@ -438,9 +454,6 @@ type Adjudicator struct {
 	// floor is the LSN of the last entry before the term. Every entry after
 	// it is an entry that the Adjudicator appended.
 	floor logentry.LSN
-	// term is the term of the Tickets of the entries that the Adjudicator
-	// appended, or 0 before the first one.
-	term atomic.Uint64
 	// sharedHistory is the local Shard 0 CommitHistory for validating
 	// req.SharedReads on Data Shard write commits, or nil on Meta/Shard 0.
 	sharedHistory *CommitHistory
@@ -519,6 +532,8 @@ func Start(c Config) *Adjudicator {
 	a := &Adjudicator{
 		journal:       c.Journal,
 		closed:        c.Closed,
+		notLeader:     c.NotLeader,
+		entryLost:     c.EntryLost,
 		clock:         lc,
 		metrics:       c.Metrics,
 		serial:        make(chan struct{}, 1),
@@ -629,12 +644,14 @@ func (a *Adjudicator) SharedProposedLSN(ctx context.Context) (logentry.LSN, erro
 // commits that arrive together share one sync of the Journal.
 //
 // Commit returns an error, and no answer, when the request did not run: ctx
-// ended before the Journal took the entry, the Journal is closed
-// (LEADER_UNAVAILABLE), or the request is not valid. The Journal then never
-// commits an entry of req.
+// ended before the Journal took the entry, the Journal is closed or the node
+// is not the leader (LEADER_UNAVAILABLE), the Journal knows that it lost the
+// entry (LEADER_UNAVAILABLE), or the request is not valid. The Journal then
+// never commits an entry of req.
 //
-// When the answer is Committed with an LSN, ctx stays among the contexts
-// that StopWaiting returns until the caller calls Release with the LSN.
+// When the answer is Committed with an entry, ctx stays among the contexts
+// that StopWaiting returns until the caller calls Release with the Ticket of
+// the answer.
 func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	if err := checkMarks(req.Marks); err != nil {
 		return commitrequest.Answer{}, err
@@ -668,7 +685,7 @@ func (a *Adjudicator) Commit(ctx context.Context, req commitrequest.Request) (co
 			}
 			continue
 		}
-		return a.await(ctx, ans), nil
+		return a.await(ctx, ans)
 	}
 }
 
@@ -712,7 +729,7 @@ func (r *Alone) Commit(ctx context.Context, req commitrequest.Request) (commitre
 	if err != nil {
 		return commitrequest.Answer{}, err
 	}
-	return r.a.await(ctx, ans), nil
+	return r.a.await(ctx, ans)
 }
 
 // decide decides the request req of the run alone, and appends its entry
@@ -817,9 +834,9 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if pre.streams != nil {
 		pre.streams.catalog = a.catalog
 	}
-	var promoted logentry.LSN
+	var promoted logentry.Ticket
 	defer func() {
-		if promoted != 0 && (ans.Kind != commitrequest.Committed || ans.LSN != promoted) {
+		if !promoted.IsZero() && (ans.Kind != commitrequest.Committed || ans.Ticket != promoted) {
 			a.waits.done(promoted)
 		}
 	}()
@@ -862,7 +879,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	streams := run.mutations()
 	if len(streams) == 0 && transitionOnly(req) {
 		a.streams.applyConsumers(run)
-		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
+		return commitrequest.Answer{Kind: commitrequest.Committed, LSN: promoted.LSN(), Ticket: promoted, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
 	}
 	if len(updates) > 0 || len(streams) > 0 {
 		out := make([]logentry.Mutation, 0, len(mutations)+len(updates)+len(streams))
@@ -883,14 +900,15 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 		mutations = append(mutations, more...)
 	}
-	lsn, err := a.append(ctx, now, req.CatalogVersion, mutations)
+	ticket, err := a.append(ctx, now, req.CatalogVersion, mutations)
 	if err != nil {
 		return commitrequest.Answer{}, false, err
 	}
+	lsn := ticket.LSN()
 	if a.readsShared(req) {
 		a.sharedProposed = lsn
 	}
-	a.counters.appended(lsn, filled, req.Mutations)
+	a.counters.appended(ticket, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)
 	a.streams.commit(lsn, req.Mutations, run)
 	writes := req.Writes
@@ -912,7 +930,7 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		}
 	}
 	a.metrics.TxHistorySize(a.history.size)
-	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Emits: run.emits, Deliveries: run.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
+	return commitrequest.Answer{Kind: commitrequest.Committed, LSN: lsn, Ticket: ticket, Emits: run.emits, Deliveries: run.deliveries, More: run.more, HasNextDue: run.hasNext, NextDue: run.next}, false, nil
 }
 
 // detachDropped takes each Consumer that the catalog change req drops off
@@ -942,13 +960,13 @@ func (a *Adjudicator) detachDropped(ctx context.Context, req commitrequest.Reque
 				return run == nil && err == nil, err
 			}
 			if mutations := run.mutations(); len(mutations) > 0 {
-				lsn, err := a.append(ctx, now, 0, mutations)
+				ticket, err := a.append(ctx, now, 0, mutations)
 				if err != nil {
 					return false, err
 				}
-				a.waits.done(lsn)
-				a.streams.commit(lsn, nil, run)
-				a.history.add(lsn, run.writes)
+				a.waits.done(ticket)
+				a.streams.commit(ticket.LSN(), nil, run)
+				a.history.add(ticket.LSN(), run.writes)
 				a.metrics.TxHistorySize(a.history.size)
 			}
 			if done {
@@ -1004,13 +1022,14 @@ func (a *Adjudicator) conflict(req commitrequest.Request) (commitrequest.Answer,
 // snapshot before them conflicts. The entry of the request comes after them,
 // and the Journal commits the entries in the order of their LSNs, so a
 // caller that waits for the entry of the request waits for them too. last
-// is the LSN of the last of them, or 0 when promoteDue appended none: the
+// is the Ticket of the last of them, or the zero Ticket when promoteDue
+// appended none: the
 // caller answers a request of transitions that writes no entry of its own
 // with it, and records that no one waits for it otherwise. retry is true
 // when promoteDue needs state that the cache does not hold.
-func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now time.Time) (last logentry.LSN, retry bool, err error) {
+func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now time.Time) (last logentry.Ticket, retry bool, err error) {
 	if loads == nil {
-		return 0, false, nil
+		return logentry.Ticket{}, false, nil
 	}
 	for _, id := range loads.streams {
 		for {
@@ -1022,16 +1041,16 @@ func (a *Adjudicator) promoteDue(ctx context.Context, loads *streamLoads, now ti
 			if len(mutations) == 0 {
 				break
 			}
-			lsn, err := a.append(ctx, now, 0, mutations)
+			ticket, err := a.append(ctx, now, 0, mutations)
 			if err != nil {
 				return last, false, err
 			}
-			if last != 0 {
+			if !last.IsZero() {
 				a.waits.done(last)
 			}
-			last = lsn
-			a.streams.commit(lsn, nil, run)
-			a.history.add(lsn, run.writes)
+			last = ticket
+			a.streams.commit(ticket.LSN(), nil, run)
+			a.history.add(ticket.LSN(), run.writes)
 			a.metrics.TxHistorySize(a.history.size)
 		}
 	}
@@ -1084,69 +1103,67 @@ func (a *Adjudicator) fill(mutations []logentry.Mutation, marks []commitrequest.
 }
 
 // append appends the entry of mutations with the leader time now, and
-// returns its LSN. The caller holds the token of serial, so the leader times
-// of the entries do not go back in the order of their LSNs.
+// returns its Ticket. The caller holds the token of serial, so the leader
+// times of the entries do not go back in the order of their LSNs.
 //
-// When append fails, the entry has no LSN, and the Journal never commits it.
-// It fails with LEADER_UNAVAILABLE when the Journal is closed.
-func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, mutations []logentry.Mutation) (logentry.LSN, error) {
+// When append fails, the Journal did not take the entry, and never commits
+// it. It fails with LEADER_UNAVAILABLE when the Journal is closed, or when
+// the node is not the leader.
+func (a *Adjudicator) append(ctx context.Context, now time.Time, catalogVersion logentry.LSN, mutations []logentry.Mutation) (logentry.Ticket, error) {
 	data, err := logentry.EncodeEntry(logentry.Entry{LeaderTime: now, CatalogVersion: catalogVersion, Mutations: mutations})
 	if err != nil {
-		return 0, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
+		return logentry.Ticket{}, fmt.Errorf("encode the entry of %d mutations: %w", len(mutations), err)
 	}
 	a.waits.handOver(ctx)
 	ticket, err := a.journal.Append(ctx, data)
-	lsn := ticket.LSN()
-	a.waits.handedOver(lsn, err == nil)
+	a.waits.handedOver(ticket, err == nil)
 	switch {
 	case err == nil:
-		a.term.Store(uint64(ticket.Term()))
-		a.appended = lsn
-		a.appendedAtomic.Store(uint64(lsn))
-		return lsn, nil
+		a.appended = ticket.LSN()
+		a.appendedAtomic.Store(uint64(ticket.LSN()))
+		return ticket, nil
 	case ctx.Err() != nil:
-		return 0, ctx.Err()
+		return logentry.Ticket{}, ctx.Err()
 	case a.closed != nil && errors.Is(err, a.closed):
-		return 0, dberr.New(reasons.LeaderUnavailable, "the log layer is closed, so the transaction did not commit")
+		return logentry.Ticket{}, dberr.New(reasons.LeaderUnavailable, "the log layer is closed, so the transaction did not commit")
+	case a.notLeader != nil && errors.Is(err, a.notLeader):
+		return logentry.Ticket{}, dberr.New(reasons.LeaderUnavailable, "the node is not the leader of the log layer, so the transaction did not commit")
 	}
-	return 0, fmt.Errorf("append the entry of %d mutations: %w", len(mutations), err)
+	return logentry.Ticket{}, fmt.Errorf("append the entry of %d mutations: %w", len(mutations), err)
 }
 
 // await waits until the Journal committed the entry of the answer ans, when
-// ans is Committed with an entry, and returns the answer. It answers Unknown
-// with COMMIT_RESULT_UNKNOWN when the Journal cannot tell whether the entry
-// is committed, and when StopWaiting ends the wait first. It answers Unknown
-// with the error of ctx when ctx ends first.
-func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) commitrequest.Answer {
-	if ans.Kind != commitrequest.Committed || ans.LSN == 0 {
-		return ans
+// ans is Committed with an entry, and returns the answer. It fails with
+// LEADER_UNAVAILABLE when the Journal knows that the entry never commits.
+// It answers Unknown with COMMIT_RESULT_UNKNOWN when the Journal cannot tell
+// whether the entry commits, and when StopWaiting ends the wait first. It
+// answers Unknown with the error of ctx when ctx ends first.
+func (a *Adjudicator) await(ctx context.Context, ans commitrequest.Answer) (commitrequest.Answer, error) {
+	if ans.Kind != commitrequest.Committed || ans.Ticket.IsZero() {
+		return ans, nil
 	}
 	wctx, stop := a.waits.until(ctx)
 	defer stop()
-	err := a.journal.WaitCommitted(wctx, a.ticket(ans.LSN))
+	err := a.journal.WaitCommitted(wctx, ans.Ticket)
 	if err == nil {
-		return ans
+		return ans, nil
 	}
-	a.waits.done(ans.LSN)
+	a.waits.done(ans.Ticket)
 	switch {
+	case a.entryLost != nil && errors.Is(err, a.entryLost):
+		return commitrequest.Answer{}, dberr.New(reasons.LeaderUnavailable, "the log layer lost the entry of the transaction after a change of the leader, so the transaction did not commit")
 	case ctx.Err() != nil:
-		return commitrequest.Answer{Kind: commitrequest.Unknown, Err: ctx.Err()}
+		return commitrequest.Answer{Kind: commitrequest.Unknown, Err: ctx.Err()}, nil
 	case a.waits.passed():
-		return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the server stopped waiting for the log layer to confirm the commit of the entry of the transaction, because the wait for the transactions in progress reached its limit while the server stops; the transaction may have committed or not")}
+		return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the server stopped waiting for the log layer to confirm the commit of the entry of the transaction, because the wait for the transactions in progress reached its limit while the server stops; the transaction may have committed or not")}, nil
 	}
-	return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")}
+	return commitrequest.Answer{Kind: commitrequest.Unknown, Err: dberr.New(reasons.CommitResultUnknown, "the log layer did not confirm the commit of the entry of the transaction, so the transaction may have committed or not")}, nil
 }
 
-// ticket returns the Ticket of the entry at lsn, which the Adjudicator
-// appended: lsn is after its floor. The Adjudicator appends its entries in
-// one term.
-func (a *Adjudicator) ticket(lsn logentry.LSN) logentry.Ticket {
-	return logentry.NewTicket(logentry.Term(a.term.Load()), lsn)
-}
-
-// Release records that the caller of the commit of the entry at lsn, which
-// the Adjudicator answered with Committed, no longer waits for the entry.
-func (a *Adjudicator) Release(lsn logentry.LSN) { a.waits.done(lsn) }
+// Release records that the caller of the commit of the entry of ticket,
+// which the Adjudicator answered with Committed, no longer waits for the
+// entry.
+func (a *Adjudicator) Release(ticket logentry.Ticket) { a.waits.done(ticket) }
 
 // StopWaiting ends the wait of each commit for the Journal, and closes the
 // channel of Stopped. A commit whose entry the Journal has not committed

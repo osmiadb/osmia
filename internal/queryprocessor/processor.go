@@ -3,7 +3,11 @@
 // Transaction, and the reads of Query.
 //
 // A request reads a snapshot: the state at one LSN, which the State Machine
-// gives. A query reads its snapshot, and ends. A batch runs its statements in
+// gives. Before each snapshot, the Journal of the shard confirms with a
+// quorum that the node is the leader, and gives the LSN of the last
+// committed entry. A node that cannot confirm it reads nothing, and the
+// request fails with LEADER_UNAVAILABLE: its state can miss a commit of a
+// new leader. A query reads its snapshot, and ends. A batch runs its statements in
 // a transaction over its snapshot, and sends the commit request of the
 // transaction to the Adjudicator. The Adjudicator decides the commits one at
 // a time, so the transactions are serializable in the order of the LSNs of
@@ -156,10 +160,12 @@ type View interface {
 // Journal is the Journal as a read asks it: for the LSN that the read must
 // see. The node passes it.
 type Journal interface {
-	// CommittedLSN returns the LSN of the last committed entry. A request
-	// reads the state at it or after it, so it reads every commit that
-	// returned before it started.
-	CommittedLSN() logentry.LSN
+	// ReadLSN confirms with a quorum that the node is the leader, and
+	// returns the LSN of the last committed entry. A request reads the
+	// state at it or after it, so it reads every commit that returned
+	// before it started. It fails when the node cannot confirm the
+	// leadership, and the request must not read then.
+	ReadLSN(ctx context.Context) (logentry.LSN, error)
 }
 
 // Adjudicator is the Adjudicator as a batch asks it: for an object ID, a
@@ -188,9 +194,9 @@ type Adjudicator interface {
 	// Alone begins a run alone: until it ends, the Adjudicator decides no
 	// other request.
 	Alone(ctx context.Context) (Alone, error)
-	// Release records that the caller of the commit of the entry at lsn no
-	// longer waits for the entry.
-	Release(lsn logentry.LSN)
+	// Release records that the caller of the commit of the entry of ticket
+	// no longer waits for the entry.
+	Release(ticket logentry.Ticket)
 	// StopWaiting ends the waits of the commits for the Journal, and
 	// returns the contexts of the commits that wait.
 	StopWaiting() []context.Context
@@ -297,7 +303,10 @@ type Processor struct {
 // applied every entry that the Journal committed. When the state has no
 // catalog, Start commits the entry that starts it.
 func Start(ctx context.Context, c Config) (*Processor, error) {
-	committed := c.Journal.CommittedLSN()
+	committed, err := readLSN(ctx, c.Journal)
+	if err != nil {
+		return nil, fmt.Errorf("start the leader: %w", err)
+	}
 	applied, err := c.Storage.Applied()
 	if err != nil {
 		return nil, fmt.Errorf("start the leader: %w", err)
@@ -404,7 +413,7 @@ func (p *Processor) bootstrap(ctx context.Context, lsn logentry.LSN) error {
 	case ans.Kind != commitrequest.Committed:
 		return fmt.Errorf("the entry that starts the catalog got the answer %d, and a request that reads nothing on the empty state commits", ans.Kind)
 	}
-	return p.applied(ctx, ans.LSN)
+	return p.applied(ctx, ans.Ticket)
 }
 
 // Snapshots returns the registry of the live snapshots.
@@ -457,9 +466,16 @@ func (p *Processor) openShard0Snapshot(ctx context.Context) (*snapshot, error) {
 	global := p.router.Global()
 	if sp, ok := global.(ShardProcessor); ok && sp.Processor() != nil && sp.Processor() != p {
 		gp := sp.Processor()
-		return gp.snapshot(ctx, gp.journal.CommittedLSN(), false)
+		lsn, err := gp.readLSN(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return gp.snapshot(ctx, lsn, false)
 	}
-	lsn := global.Journal().CommittedLSN()
+	lsn, err := readLSN(ctx, global.Journal())
+	if err != nil {
+		return nil, err
+	}
 	select {
 	case <-global.Storage().Wait(lsn):
 	case <-ctx.Done():
@@ -532,7 +548,11 @@ func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN
 		if err := p.router.CatchUpCatalog(ctx, target, p.shardID, shardmap.GlobalID); err != nil {
 			return nil, nil, err
 		}
-		s, err = p.snapshot(ctx, max(p.journal.CommittedLSN(), minLSN), false)
+		committed, err := p.readLSN(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		s, err = p.snapshot(ctx, max(committed, minLSN), false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -549,7 +569,11 @@ func (p *Processor) afterShared(ctx context.Context, s *snapshot, minLSN logentr
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
-	lsn := max(p.journal.CommittedLSN(), proposed, minLSN)
+	committed, err := p.readLSN(ctx)
+	if err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	lsn := max(committed, proposed, minLSN)
 	if s.LSN() >= lsn {
 		return s, nil
 	}
@@ -918,6 +942,22 @@ func newRequest(ctx context.Context, tn tenant.ID) *account.Request {
 // stateStopped is the error of a transaction or a query that cannot read
 // the state, because the State Machine stopped after a failed write or
 // closed.
+// readLSN returns the LSN of the last committed entry of j, after j
+// confirmed with a quorum that the node is the leader. It fails with the
+// error of ctx when ctx ends first, and with LEADER_UNAVAILABLE when j
+// cannot confirm the leadership: a read on the state of the node then can
+// miss a commit of another leader, so the request reads nothing.
+func readLSN(ctx context.Context, j Journal) (logentry.LSN, error) {
+	lsn, err := j.ReadLSN(ctx)
+	switch {
+	case err == nil:
+		return lsn, nil
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		return 0, err
+	}
+	return 0, dberr.New(reasons.LeaderUnavailable, "the node could not confirm with a quorum that it is the leader, so it reads no state that can miss a commit")
+}
+
 func stateStopped() error {
 	return dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transaction and no query")
 }
@@ -1041,6 +1081,10 @@ func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*s
 		catalogs:  r.catalogs,
 	}, nil
 }
+
+// readLSN returns the LSN of the last committed entry, which the Journal
+// confirmed with a quorum, as readLSN of the Journal of r does.
+func (r *reader) readLSN(ctx context.Context) (logentry.LSN, error) { return readLSN(ctx, r.journal) }
 
 // view waits until the State Machine applied the entries up to lsn, and
 // returns a view of the state. The view is not a snapshot of a transaction

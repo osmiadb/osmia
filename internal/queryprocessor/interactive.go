@@ -124,7 +124,12 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 		}
 		defer key.release()
 	}
-	s, err := p.snapshot(ctx, p.journal.CommittedLSN(), false)
+	lsn, err := p.readLSN(ctx)
+	if err != nil {
+		p.end(kindInteractive)
+		return err
+	}
+	s, err := p.snapshot(ctx, lsn, false)
 	if err != nil {
 		p.end(kindInteractive)
 		return err

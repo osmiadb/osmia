@@ -67,7 +67,7 @@ func (c *contender) fit([]exec.Result) error {
 	c.runs = append(c.runs, r)
 	if concurrent := len(c.runs) - 1; !r.alone && concurrent < len(c.others) {
 		batch(c.t, c.l, c.others[concurrent]...)
-		c.committed = append(c.committed, c.l.journal.CommittedLSN())
+		c.committed = append(c.committed, mustReadLSN(c.t, c.l.journal))
 	}
 	c.clock.now = c.clock.now.Add(c.took)
 	return nil

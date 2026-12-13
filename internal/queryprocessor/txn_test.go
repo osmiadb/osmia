@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"sync/atomic"
@@ -48,17 +49,59 @@ type recordingLog struct {
 	// appendErr, when not nil, is the error of each Append, which then
 	// takes no entry. Only the goroutine of the test sets it.
 	appendErr error
+	// lose, when it is true, makes each Append give a Ticket of lostTerm
+	// and keep no entry, as a leader that a new leader replaced: the
+	// entry never commits. Only the goroutine of the test sets it.
+	lose bool
+	// readErr and waitErr, when not nil, are the errors of each ReadLSN
+	// and of each WaitCommitted. Only the goroutine of the test sets them.
+	readErr, waitErr error
 }
+
+// lostTerm is the term of the Tickets of the entries that a recordingLog
+// loses.
+const lostTerm logentry.Term = 99
 
 func (l *recordingLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
 	if l.appendErr != nil {
 		return logentry.Ticket{}, l.appendErr
+	}
+	if l.lose {
+		return logentry.NewTicket(lostTerm, l.CommittedLSN()+1), nil
 	}
 	ticket, err := l.Log.Append(ctx, data)
 	if err == nil {
 		l.entries = append(l.entries, bytes.Clone(data))
 	}
 	return ticket, err
+}
+
+func (l *recordingLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	switch {
+	case ticket.Term() == lostTerm:
+		return fmt.Errorf("a new leader took the LSN %d: %w", ticket.LSN(), journal.ErrEntryLost)
+	case l.waitErr != nil:
+		return l.waitErr
+	}
+	return l.Log.WaitCommitted(ctx, ticket)
+}
+
+func (l *recordingLog) ReadLSN(ctx context.Context) (logentry.LSN, error) {
+	if l.readErr != nil {
+		return 0, l.readErr
+	}
+	return l.Log.ReadLSN(ctx)
+}
+
+// mustReadLSN returns the LSN that j confirms for a read, and fails the test
+// on an error.
+func mustReadLSN(t testing.TB, j Journal) logentry.LSN {
+	t.Helper()
+	lsn, err := j.ReadLSN(t.Context())
+	if err != nil {
+		t.Fatalf("ReadLSN: %v", err)
+	}
+	return lsn
 }
 
 // openStateMachine opens the State Machine in the directory dir on fsys,
@@ -145,6 +188,8 @@ func startOn(ctx context.Context, log journal.Log, views *statemachine.Views, c 
 	adj := adjudicator.Start(adjudicator.Config{
 		Journal:    log,
 		Closed:     journal.ErrClosed,
+		NotLeader:  journal.ErrNotLeader,
+		EntryLost:  journal.ErrEntryLost,
 		Clock:      c,
 		LeaderTime: views.LeaderTime(),
 		Floor:      log.CommittedLSN(),
@@ -350,7 +395,7 @@ func TestAScanReadsTheWritesOfTheTransactionInTheOrderOfTheKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := e.start(t, &fixedClock{t0})
-	s, err := l.snapshot(t.Context(), l.journal.CommittedLSN(), false)
+	s, err := l.snapshot(t.Context(), mustReadLSN(t, l.journal), false)
 	if err != nil {
 		t.Fatal(err)
 	}

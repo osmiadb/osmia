@@ -71,7 +71,7 @@ var errEnoughKeys = errors.New("the read of the range has enough keys")
 // state, as begin does.
 func beginIn(t testing.TB, l *Processor, tn tenant.ID) *txn.Tx {
 	t.Helper()
-	s, err := l.snapshot(t.Context(), l.journal.CommittedLSN(), false)
+	s, err := l.snapshot(t.Context(), mustReadLSN(t, l.journal), false)
 	if err != nil {
 		t.Fatal(err)
 	}

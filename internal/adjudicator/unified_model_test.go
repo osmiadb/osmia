@@ -198,7 +198,7 @@ func (m *unifiedAdjModel) addConsumer(c Consumer, filter string) {
 	if err != nil || ans.Kind != Committed {
 		m.t.Fatalf("addConsumer(%d): ans=%+v err=%v", c.ID, ans, err)
 	}
-	m.a.Release(ans.LSN)
+	m.a.Release(ans.Ticket)
 	m.set = next
 	m.recordHistory(ans.LSN, nil)
 	m.consumers[c.ID] = &uConsumer{
@@ -546,7 +546,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				t.Fatalf("seed %d initial backfill c2: %+v %v", seed, bfAns, err)
 			}
 			if bfAns.LSN != 0 {
-				m.a.Release(bfAns.LSN)
+				m.a.Release(bfAns.Ticket)
 			}
 			if !bfAns.More {
 				break
@@ -611,7 +611,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				}
 				switch ans.Kind {
 				case Committed:
-					m.a.Release(ans.LSN)
+					m.a.Release(ans.Ticket)
 					m.applyModelBitmapEdits(req.BitmapEdits, nil)
 					m.recordHistory(ans.LSN, []Range{Point(k)})
 					if m.a.bitmaps.floor > 0 {
@@ -676,7 +676,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 						if err != nil || ans.Kind != Committed {
 							t.Fatalf("counter commit: %+v %v", ans, err)
 						}
-						m.a.Release(ans.LSN)
+						m.a.Release(ans.Ticket)
 						mc.written = max(mc.taken, mc.reserved)
 					case 2:
 						// Leave counter dirty (uncommitted) to force deterministic (at, key) WAL flush on eviction.
@@ -705,7 +705,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					if err != nil || ans.Kind != Committed {
 						t.Fatalf("delete counter: %+v %v", ans, err)
 					}
-					m.a.Release(ans.LSN)
+					m.a.Release(ans.Ticket)
 					mc.taken, mc.reserved, mc.written = 0, 0, 0
 					mc.deletedAt = ans.LSN
 					m.recordHistory(ans.LSN, req.Writes)
@@ -733,7 +733,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					if err != nil || ans.Kind != Committed {
 						t.Fatalf("same-batch counter delete+restore: %+v %v", ans, err)
 					}
-					m.a.Release(ans.LSN)
+					m.a.Release(ans.Ticket)
 					mc.written = max(mc.taken, mc.reserved)
 					m.recordHistory(ans.LSN, req.Writes)
 				}
@@ -767,7 +767,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				if err != nil || ans.Kind != Committed || len(ans.Emits) != 1 {
 					t.Fatalf("StreamEmit: %+v %v", ans, err)
 				}
-				m.a.Release(ans.LSN)
+				m.a.Release(ans.Ticket)
 				m.promoteModelDue(sid, m.clk.now.UnixMicro())
 				em := ans.Emits[0]
 				st := m.streams[sid]
@@ -794,7 +794,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					if err != nil || extAns.Kind != Committed {
 						t.Fatalf("StreamExtend: %+v %v", extAns, err)
 					}
-					m.a.Release(extAns.LSN)
+					m.a.Release(extAns.Ticket)
 					sc.visibleAt = m.clk.now.UnixMicro() + sch.AfterMicros
 					seenStreamExtend++
 				} else {
@@ -822,7 +822,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					t.Fatalf("ConsumerDeliver(%d): %+v %v", c.ID, ans, err)
 				}
 				if ans.LSN != 0 {
-					m.a.Release(ans.LSN)
+					m.a.Release(ans.Ticket)
 				}
 				m.recordDeliveries(c.ID, ans.Deliveries)
 				if !ans.More {
@@ -865,7 +865,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					if err != nil || ans.Kind != Committed {
 						t.Fatalf("ConsumerSettle(%d, action=%d): %+v %v", cid, action, ans, err)
 					}
-					m.a.Release(ans.LSN)
+					m.a.Release(ans.Ticket)
 					m.promoteModelDue(mc.def.Stream, now)
 					switch action {
 					case commitrequest.SettleAck:
@@ -905,7 +905,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 							t.Fatalf("ConsumerExpire(%d): %+v %v", c.ID, ans, err)
 						}
 						if ans.LSN != 0 {
-							m.a.Release(ans.LSN)
+							m.a.Release(ans.Ticket)
 						}
 						if !ans.More {
 							break
@@ -969,7 +969,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		if err != nil || emitAns.Kind != Committed {
 			t.Fatalf("seed %d WORKQUEUE emit: %+v %v", seed, emitAns, err)
 		}
-		m.a.Release(emitAns.LSN)
+		m.a.Release(emitAns.Ticket)
 
 		beforeDropLSN := m.j.last
 		dropSpan := keyspace.ConsumerStateGroupSpan(c2.ID)
@@ -985,7 +985,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		if err != nil || dropAns.Kind != Committed {
 			t.Fatalf("seed %d WORKQUEUE drop c2: %+v %v", seed, dropAns, err)
 		}
-		m.a.Release(dropAns.LSN)
+		m.a.Release(dropAns.Ticket)
 		if dropAns.LSN > beforeDropLSN+1 {
 			seenDetachDropped++
 		}
@@ -1016,7 +1016,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				t.Fatalf("seed %d WORKQUEUE backfill c3: %+v %v", seed, bfAns, err)
 			}
 			if bfAns.LSN != 0 {
-				m.a.Release(bfAns.LSN)
+				m.a.Release(bfAns.Ticket)
 			}
 			if !bfAns.More {
 				break
@@ -1034,7 +1034,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				t.Fatalf("seed %d WORKQUEUE deliver c3: %+v %v", seed, delAns, err)
 			}
 			if delAns.LSN != 0 {
-				m.a.Release(delAns.LSN)
+				m.a.Release(delAns.Ticket)
 			}
 			for _, d := range delAns.Deliveries {
 				if d.EventID == wqEvID {
@@ -1101,7 +1101,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("emitFor(%q, %d): %+v %v", typ, nTenants, ans, err)
 		}
-		m.a.Release(ans.LSN)
+		m.a.Release(ans.Ticket)
 		for i, em := range ans.Emits {
 			tn := fmt.Sprintf("tn-%03d", i)
 			ve := &uVisibleEvent{eventID: em.EventID, hasTenant: true, tenant: tn, typ: typ, visibleAt: em.VisibleAt.UnixMicro(), seq: em.Seq}
@@ -1123,7 +1123,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 				t.Fatalf("deliver(%d): %+v %v", c.ID, ans, err)
 			}
 			if ans.LSN != 0 {
-				m.a.Release(ans.LSN)
+				m.a.Release(ans.Ticket)
 			}
 			m.recordDeliveries(c.ID, ans.Deliveries)
 			delivered += len(ans.Deliveries)
@@ -1145,7 +1145,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 				if err != nil || ackAns.Kind != Committed {
 					t.Fatalf("ack(%d): %+v %v", c.ID, ackAns, err)
 				}
-				m.a.Release(ackAns.LSN)
+				m.a.Release(ackAns.Ticket)
 				delete(m.consumers[c.ID].inflight, d.EventID)
 			}
 			if !ans.More {
@@ -1240,7 +1240,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("session 1 emit batch %d: %+v %v", start, ans, err)
 		}
-		m.a.Release(ans.LSN)
+		m.a.Release(ans.Ticket)
 		for i, em := range ans.Emits {
 			tn := fmt.Sprintf("cold-%04d", start+i)
 			ve := &uVisibleEvent{eventID: em.EventID, hasTenant: true, tenant: tn, typ: "ev", visibleAt: em.VisibleAt.UnixMicro(), seq: em.Seq}
@@ -1259,7 +1259,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			t.Fatalf("session 1 deliver: %+v %v", delAns, err)
 		}
 		if delAns.LSN != 0 {
-			m.a.Release(delAns.LSN)
+			m.a.Release(delAns.Ticket)
 		}
 		session1Deliveries = append(session1Deliveries, delAns.Deliveries...)
 		if !delAns.More && len(session1Deliveries) < 10 {
@@ -1287,7 +1287,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		if err != nil || nakAns.Kind != Committed {
 			t.Fatalf("session 1 NAK %d: %+v %v", i, nakAns, err)
 		}
-		m.a.Release(nakAns.LSN)
+		m.a.Release(nakAns.Ticket)
 		inf := m.consumers[c.ID].inflight[d.EventID]
 		delete(m.consumers[c.ID].inflight, d.EventID)
 		m.consumers[c.ID].retry[d.EventID] = &uRetry{
@@ -1332,7 +1332,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			t.Fatalf("cold-start load step %d: %+v %v", step, loadAns, err)
 		}
 		if loadAns.LSN != 0 {
-			m.a.Release(loadAns.LSN)
+			m.a.Release(loadAns.Ticket)
 		}
 		loadSteps++
 		st, err = m.a.ConsumerState(t.Context(), c.ID)
@@ -1354,7 +1354,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			if err != nil || eAns.Kind != Committed {
 				t.Fatalf("live emit during load: %+v %v", eAns, err)
 			}
-			m.a.Release(eAns.LSN)
+			m.a.Release(eAns.Ticket)
 			em := eAns.Emits[0]
 			ve := &uVisibleEvent{eventID: evID, hasTenant: true, tenant: tn, typ: "ev", visibleAt: em.VisibleAt.UnixMicro(), seq: em.Seq}
 			m.streams[sid].visible[evID] = ve
@@ -1375,7 +1375,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 				if err != nil || sAns.Kind != Committed {
 					t.Fatalf("live ACK during load: %+v %v", sAns, err)
 				}
-				m.a.Release(sAns.LSN)
+				m.a.Release(sAns.Ticket)
 				delete(m.consumers[c.ID].inflight, d.EventID)
 				settledWhileLoading = true
 			}
@@ -1402,7 +1402,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			t.Fatalf("post-load expire: %+v %v", expAns, err)
 		}
 		if expAns.LSN != 0 {
-			m.a.Release(expAns.LSN)
+			m.a.Release(expAns.Ticket)
 		}
 		if !expAns.More {
 			break
@@ -1426,7 +1426,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			t.Fatalf("post-load deliver: %+v %v", dAns, err)
 		}
 		if dAns.LSN != 0 {
-			m.a.Release(dAns.LSN)
+			m.a.Release(dAns.Ticket)
 		}
 		m.recordDeliveries(c.ID, dAns.Deliveries)
 		var ackOps []commitrequest.StreamOp
@@ -1451,7 +1451,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			if err != nil || aAns.Kind != Committed {
 				t.Fatalf("post-load batch ACK: %+v %v", aAns, err)
 			}
-			m.a.Release(aAns.LSN)
+			m.a.Release(aAns.Ticket)
 		}
 		if !dAns.More {
 			m.verifyD1(c.ID, now)
@@ -1519,7 +1519,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || ans.Kind != Committed {
 			t.Fatalf("seed W1: %+v %v", ans, err)
 		}
-		m.a.Release(ans.LSN)
+		m.a.Release(ans.Ticket)
 		m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{1}}}, nil)
 
 		// Evict bm0 from its cache before worker preloads.
@@ -1533,7 +1533,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			if err != nil || a2.Kind != Committed {
 				t.Fatalf("evict W1 %d: %+v %v", i, a2, err)
 			}
-			m.a.Release(a2.LSN)
+			m.a.Release(a2.Ticket)
 			m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: k, Set: []uint16{uint16(i + 1)}}}, nil)
 		}
 
@@ -1562,7 +1562,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || aloneAns.Kind != Committed {
 			t.Fatalf("Alone.Commit during W1: %+v %v", aloneAns, err)
 		}
-		m.a.Release(aloneAns.LSN)
+		m.a.Release(aloneAns.Ticket)
 		m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: bm0, Set: []uint16{3}}}, nil)
 
 		// Advance bitmap, seq, counter, stream, and history floors further while w1 is paused.
@@ -1581,7 +1581,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			if err != nil || pushAns.Kind != Committed {
 				t.Fatalf("push during W1 %d: %+v %v", i, pushAns, err)
 			}
-			m.a.Release(pushAns.LSN)
+			m.a.Release(pushAns.Ticket)
 			m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: k, Set: []uint16{10}}}, nil)
 		}
 		// Advance counter floor via TakeNumber flush across 4 counters.
@@ -1598,7 +1598,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || w1Ans.Kind != Committed {
 			t.Fatalf("w1 after W1 interleaving: %+v %v", w1Ans, err)
 		}
-		m.a.Release(w1Ans.LSN)
+		m.a.Release(w1Ans.Ticket)
 		m.applyModelBitmapEdits(workerReq.BitmapEdits, nil)
 		if ctrl.Count("w1", adjtest.WindowW2) == 0 {
 			t.Fatal("w1 did not retry through Window W2 after W1 cache floor advancement")
@@ -1623,7 +1623,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || sAns.Kind != Committed {
 			t.Fatalf("schedule W2a: %+v %v", sAns, err)
 		}
-		m.a.Release(sAns.LSN)
+		m.a.Release(sAns.Ticket)
 		m.advance(2 * time.Second)
 
 		// Drive w2a across its promoteDue preload rounds, evicting bm1 at each
@@ -1658,7 +1658,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 				if err != nil || evAns.Kind != Committed {
 					t.Fatalf("evict bm1 during W2a: %+v %v", evAns, err)
 				}
-				m.a.Release(evAns.LSN)
+				m.a.Release(evAns.Ticket)
 				m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: k, Set: []uint16{base + uint16(i)}}}, nil)
 			}
 		}
@@ -1697,7 +1697,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || midAns.Kind != Committed {
 			t.Fatalf("mid W2a commit: %+v %v", midAns, err)
 		}
-		m.a.Release(midAns.LSN)
+		m.a.Release(midAns.Ticket)
 		m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: bm1, Set: []uint16{30}}}, nil)
 
 		pW2Active.Release()
@@ -1705,7 +1705,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || w2aAns.Kind != Committed {
 			t.Fatalf("w2a commit: %+v %v", w2aAns, err)
 		}
-		m.a.Release(w2aAns.LSN)
+		m.a.Release(w2aAns.Ticket)
 		m.applyModelBitmapEdits(w2aReq.BitmapEdits, nil)
 		m.verifyC1()
 		m.verifyJ1()
@@ -1726,7 +1726,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || eAns.Kind != Committed {
 			t.Fatalf("emit W2b: %+v %v", eAns, err)
 		}
-		m.a.Release(eAns.LSN)
+		m.a.Release(eAns.Ticket)
 
 		// Drive w2b across its detachDropped preload rounds, evicting bm2 at each
 		// W1 until detachDropped appends its detach WAL entry and then pauses at
@@ -1761,7 +1761,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 				if err != nil || evAns.Kind != Committed {
 					t.Fatalf("evict bm2 during W2b: %+v %v", evAns, err)
 				}
-				m.a.Release(evAns.LSN)
+				m.a.Release(evAns.Ticket)
 				m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: k, Set: []uint16{base + uint16(i)}}}, nil)
 			}
 		}
@@ -1798,7 +1798,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || midAns.Kind != Committed {
 			t.Fatalf("mid W2b commit: %+v %v", midAns, err)
 		}
-		m.a.Release(midAns.LSN)
+		m.a.Release(midAns.Ticket)
 		m.applyModelBitmapEdits([]commitrequest.BitmapEdit{{Key: bm2, Set: []uint16{50}}}, nil)
 
 		pW2.Release()
@@ -1806,7 +1806,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		if err != nil || w2bAns.Kind != Committed {
 			t.Fatalf("w2b commit: %+v %v", w2bAns, err)
 		}
-		m.a.Release(w2bAns.LSN)
+		m.a.Release(w2bAns.Ticket)
 		m.applyModelBitmapEdits(w2bReq.BitmapEdits, nil)
 		m.verifyC1()
 		m.verifyJ1()

@@ -46,7 +46,7 @@ func commitAsProcessor(t *testing.T, n *Node, sh *shardUnit, req commitrequest.R
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
-	sh.adj.Release(ans.LSN)
+	sh.adj.Release(ans.Ticket)
 }
 
 // readState reads the last state of sh with read.
@@ -177,7 +177,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
 			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)
 		}
-		sh.adj.Release(ans.LSN)
+		sh.adj.Release(ans.Ticket)
 		<-paused
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
 			commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: a},

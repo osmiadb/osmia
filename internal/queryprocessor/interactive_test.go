@@ -200,7 +200,7 @@ func TestAnAbortedCommitFailsAnInteractiveTransactionWithTxConflict(t *testing.T
 			m := newRecordedMetrics()
 			l := startWith(t, m)
 			batch(t, l, step(createT))
-			adj := &abortingAdjudicator{Adjudicator: l.adj, reason: c.reason, last: l.journal.CommittedLSN}
+			adj := &abortingAdjudicator{Adjudicator: l.adj, reason: c.reason, last: func() logentry.LSN { return mustReadLSN(t, l.journal) }}
 			l.adj = adj
 			err := l.Transaction(t.Context(), Begin{}, func(tx *Interactive) (End, error) {
 				_, err := tx.Execute(step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))

@@ -19,7 +19,7 @@ import (
 
 // holdLog is a Journal that can hold the commit of its entries. After hold,
 // the next entry that Append takes and each entry after it stay uncommitted
-// until release: CommittedLSN stays before them, WaitCommitted waits for
+// until release: CommittedLSN and ReadLSN stay before them, WaitCommitted waits for
 // release, and Run passes none of them to the State Machine. So the entry is
 // appended, and no reader reads it, as an entry that waits for the sync of
 // the Journal. Its methods are safe for concurrent use.
@@ -100,6 +100,16 @@ func (h *holdLog) CommittedLSN() logentry.LSN {
 		return h.from - 1
 	}
 	return lsn
+}
+
+func (h *holdLog) ReadLSN(ctx context.Context) (logentry.LSN, error) {
+	lsn, err := h.Log.ReadLSN(ctx)
+	if err != nil || !h.held(lsn) {
+		return lsn, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.from - 1, nil
 }
 
 func (h *holdLog) Run(ctx context.Context, sm journal.StateMachine) error {
@@ -272,15 +282,15 @@ func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *t
 	router.catchUp = func(ctx context.Context, minVer logentry.LSN, ids ...string) error {
 		switch {
 		case newVer == 0 && slices.Equal(ids, []string{shardmap.GlobalID}):
-			for id := int64(100); tProc.journal.CommittedLSN() < gProc.journal.CommittedLSN(); id++ {
+			for id := int64(100); mustReadLSN(t, tProc.journal) < mustReadLSN(t, gProc.journal); id++ {
 				if _, err := tProc.ExecuteTx(ctx, tn, []Step{{SQL: "INSERT INTO items (id, v) VALUES (?, 1)", Params: []types.Value{types.Int64Value(id)}}}, nil, nil); err != nil {
 					return err
 				}
 			}
 			execLocalDDL(t, tProc, alter)
-			newVer = tProc.journal.CommittedLSN()
+			newVer = mustReadLSN(t, tProc.journal)
 		case newVer != 0 && !caughtUp && minVer >= newVer && slices.Contains(ids, shardmap.GlobalID):
-			if got := gProc.journal.CommittedLSN(); got != newVer-1 {
+			if got := mustReadLSN(t, gProc.journal); got != newVer-1 {
 				return fmt.Errorf("Shard 0 is at LSN %d, and its ALTER TABLE must get the LSN %d of the one of the Data Shard", got, newVer)
 			}
 			execLocalDDL(t, gProc, alter)
@@ -288,7 +298,7 @@ func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *t
 		}
 		return nil
 	}
-	s, err := tProc.snapshot(t.Context(), tProc.journal.CommittedLSN(), false)
+	s, err := tProc.snapshot(t.Context(), mustReadLSN(t, tProc.journal), false)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}

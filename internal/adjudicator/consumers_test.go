@@ -150,7 +150,7 @@ func (e *consumerEnv) changeCatalog(t *testing.T, set *testSet, mutations ...log
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("the change of the catalog = %+v, %v", ans, err)
 	}
-	e.a.Release(ans.LSN)
+	e.a.Release(ans.Ticket)
 	e.set = set
 }
 
@@ -160,7 +160,7 @@ func (e *consumerEnv) commitOps(t *testing.T, ops ...commitrequest.StreamOp) (An
 	t.Helper()
 	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, StreamOps: ops, Catalog: e.a.catalog})
 	if err == nil && ans.Kind == Committed && ans.LSN != 0 {
-		e.a.Release(ans.LSN)
+		e.a.Release(ans.Ticket)
 	}
 	return ans, err
 }

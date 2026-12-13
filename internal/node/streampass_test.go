@@ -104,7 +104,7 @@ func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardU
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("the request of the client = %+v, %v", ans, err)
 	}
-	sh.adj.Release(ans.LSN)
+	sh.adj.Release(ans.Ticket)
 	if name := <-ran; name != n.transitions.name {
 		t.Fatalf("the step that ran is of %q, want %q", name, n.transitions.name)
 	}

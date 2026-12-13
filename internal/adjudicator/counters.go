@@ -107,6 +107,10 @@ type counters struct {
 	// deleted keys, of the last entry that wrote a counter that the
 	// Adjudicator let go, or of the last entry before the term.
 	floor logentry.LSN
+	// floorTicket is the Ticket of the entry of the term at floor, or the
+	// zero Ticket when floor is the LSN of a state, which holds only
+	// committed entries.
+	floorTicket logentry.Ticket
 	// deletes are the deletes of the entries that deleted ranges or counters,
 	// in the order of their LSNs, and deleteBytes their size, which stays
 	// within deleteBudget, maxDeleteBytes. deletes holds each such entry
@@ -142,6 +146,9 @@ type counter struct {
 	// and the LSN of the state from which the Adjudicator read the counter.
 	written uint64
 	at      logentry.LSN
+	// atTicket is the Ticket of the entry at at, or the zero Ticket before
+	// the first entry: a state holds only committed entries.
+	atTicket logentry.Ticket
 }
 
 // high returns the value that an entry of c writes: at least each number
@@ -267,12 +274,12 @@ func (a *Adjudicator) flush(ctx context.Context, marks []commitrequest.Mark) err
 	if len(mutations) == 0 {
 		return nil
 	}
-	lsn, err := a.append(ctx, now, 0, mutations)
+	ticket, err := a.append(ctx, now, 0, mutations)
 	if err != nil {
 		return err
 	}
-	a.counters.appended(lsn, filled, nil)
-	a.waits.done(lsn)
+	a.counters.appended(ticket, filled, nil)
+	a.waits.done(ticket)
 	return nil
 }
 
@@ -327,12 +334,16 @@ func (cs *counters) raise(m commitrequest.Mark, limit, n uint64, read commitrequ
 // committed it. Otherwise it appends an entry that writes the counters with
 // their marks, and waits for it. A counter that the Adjudicator no longer
 // holds has its value in an entry at or before the floor, unless an entry
-// deleted it.
+// deleted it. SaveNumbers waits by the Ticket of the entry of the term that
+// wrote the values, and does not wait for a value that a state holds: a
+// state holds only committed entries.
 //
 // SaveNumbers fails with the error of ctx when ctx ends first, and with
-// LEADER_UNAVAILABLE when the Journal is closed or does not confirm the
-// entry. The caller then does not show the numbers: a later term can give
-// them again.
+// LEADER_UNAVAILABLE when the Journal is closed, when the node is not the
+// leader, or when the Journal does not confirm the entry. The caller then
+// does not show the numbers: a later term can give them again. The
+// transaction of the caller has not committed, so its fate is known even
+// when the fate of the entry of the save is not.
 func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Save) error {
 	marks, wait := a.counters.reserve(saves)
 	own := len(marks) > 0
@@ -344,26 +355,25 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 		mutations, filled := a.fill(nil, marks, now, nil)
 		if len(mutations) == 0 {
 			own = false
-			wait = max(wait, a.counters.floorLSN())
+			wait = laterTicket(wait, a.counters.floorTicketOf())
 			a.unlock()
 		} else {
-			lsn, err := a.append(ctx, now, 0, mutations)
+			ticket, err := a.append(ctx, now, 0, mutations)
 			if err == nil {
-				a.counters.appended(lsn, filled, nil)
+				a.counters.appended(ticket, filled, nil)
 			}
 			a.unlock()
 			if err != nil {
 				return err
 			}
-			wait = lsn
+			wait = ticket
 		}
 	}
-	if wait <= a.floor {
-		// The entries up to the floor committed before the term.
+	if wait.IsZero() {
 		return nil
 	}
 	wctx, stop := a.waits.until(ctx)
-	err := a.journal.WaitCommitted(wctx, a.ticket(wait))
+	err := a.journal.WaitCommitted(wctx, wait)
 	stop()
 	if own {
 		a.waits.done(wait)
@@ -427,7 +437,9 @@ func (cs *counters) room() bool {
 		h := cs.held[k]
 		if h.high() == h.written {
 			delete(cs.held, k)
-			cs.floor = max(cs.floor, h.at)
+			if h.at > cs.floor {
+				cs.floor, cs.floorTicket = h.at, h.atTicket
+			}
 		}
 	}
 	return len(cs.held) < cs.max
@@ -473,11 +485,12 @@ func (cs *counters) value(key []byte) (*counter, uint64) {
 	return c, c.high()
 }
 
-// floorLSN returns the current floor LSN of cs.
-func (cs *counters) floorLSN() logentry.LSN {
+// floorTicketOf returns the Ticket of the entry of the term at the floor of
+// cs, or the zero Ticket when a state holds the floor.
+func (cs *counters) floorTicketOf() logentry.Ticket {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	return cs.floor
+	return cs.floorTicket
 }
 
 // preloadDeleted reads the persisted bytes of any Counter mark whose key is
@@ -575,15 +588,16 @@ func (cs *counters) prepareDeleted(marks []commitrequest.Mark, mutations []logen
 	return restored, false
 }
 
-// appended records that the entry at lsn, which the Journal took, wrote each
-// counter of filled with its value, and had the mutations mutations. Then
-// the Adjudicator lets go of each counter whose key a mutation deletes, and
-// raises the floor to lsn when a mutation deletes keys.
-func (cs *counters) appended(lsn logentry.LSN, filled []filled, mutations []logentry.Mutation) {
+// appended records that the entry of ticket, which the Journal took, wrote
+// each counter of filled with its value, and had the mutations mutations.
+// Then the Adjudicator lets go of each counter whose key a mutation
+// deletes, and raises the floor to the entry when a mutation deletes keys.
+func (cs *counters) appended(ticket logentry.Ticket, filled []filled, mutations []logentry.Mutation) {
+	lsn := ticket.LSN()
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	for _, f := range filled {
-		f.c.written, f.c.at = f.value, lsn
+		f.c.written, f.c.at, f.c.atTicket = f.value, lsn, ticket
 	}
 	var ranges, keys []commitrequest.Range
 	for _, m := range mutations {
@@ -593,10 +607,10 @@ func (cs *counters) appended(lsn logentry.LSN, filled []filled, mutations []loge
 				keys = append(keys, commitrequest.Point(m.Key))
 				delete(cs.held, string(m.Key))
 			}
-			cs.floor = lsn
+			cs.floor, cs.floorTicket = lsn, ticket
 		case logentry.TableDeleteRange:
 			ranges = append(ranges, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
-			cs.floor = lsn
+			cs.floor, cs.floorTicket = lsn, ticket
 		}
 	}
 	if len(ranges) > 0 {
@@ -633,20 +647,21 @@ func (cs *counters) keepDeletes(d entryDeletes) {
 
 // reserve returns the marks of the saves whose numbers no entry wrote: the
 // reserved number of each such counter becomes saveAhead numbers after the
-// number of the save, or its highest number. It also returns the LSN of the
-// last entry that wrote the numbers of the other saves.
-func (cs *counters) reserve(saves []commitrequest.Save) ([]commitrequest.Mark, logentry.LSN) {
+// number of the save, or its highest number. It also returns the Ticket of
+// the last entry of the term that wrote the numbers of the other saves, or
+// the zero Ticket when states hold all of them.
+func (cs *counters) reserve(saves []commitrequest.Save) ([]commitrequest.Mark, logentry.Ticket) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	var marks []commitrequest.Mark
-	var wait logentry.LSN
+	var wait logentry.Ticket
 	for _, s := range saves {
 		c, ok := cs.held[string(s.Mark.Key)]
 		switch {
 		case !ok:
-			wait = max(wait, cs.floor)
+			wait = laterTicket(wait, cs.floorTicket)
 		case c.written >= s.Number:
-			wait = max(wait, c.at)
+			wait = laterTicket(wait, c.atTicket)
 		default:
 			upTo := c.limit
 			if c.limit >= saveAhead && s.Number < c.limit-saveAhead {
@@ -657,4 +672,13 @@ func (cs *counters) reserve(saves []commitrequest.Save) ([]commitrequest.Mark, l
 		}
 	}
 	return marks, wait
+}
+
+// laterTicket returns the later of the Tickets a and b, as compareTickets
+// orders them. The zero Ticket is before every other Ticket.
+func laterTicket(a, b logentry.Ticket) logentry.Ticket {
+	if compareTickets(a, b) < 0 {
+		return b
+	}
+	return a
 }

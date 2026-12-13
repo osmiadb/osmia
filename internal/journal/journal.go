@@ -64,10 +64,13 @@ type Log interface {
 	// returns nil. It returns nil only for that entry, and never for
 	// another entry at the same LSN. A committed entry is never lost.
 	//
-	// It returns ErrEntryLost when the entry never commits: another entry
-	// took its LSN, or the Journal committed past its LSN without it. It
-	// returns ErrCommitUnknown when the node lost the leadership, or the
-	// Journal cannot tell whether the entry commits. It returns the error of
+	// It returns ErrEntryLost when the node knows that the entry never
+	// commits: another entry took its LSN, or the Journal committed past its
+	// LSN without it. This holds also after the node lost the leadership.
+	// It returns ErrCommitUnknown only when the node does not know either,
+	// and lost the leadership while the fate of the entry is open. A wait
+	// that the Close of the Journal ends with the fate open returns
+	// ErrClosed, which also leaves the fate unknown. It returns the error of
 	// ctx when ctx ends first.
 	WaitCommitted(ctx context.Context, ticket logentry.Ticket) error
 

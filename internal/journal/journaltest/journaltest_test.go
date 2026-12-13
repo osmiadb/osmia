@@ -396,6 +396,17 @@ func TestRunsPassASnapshotAndItsLSN(t *testing.T) {
 	})
 }
 
+func TestRunToRefusesASnapshotAfterTheTarget(t *testing.T) {
+	m := &machine{}
+	err := journaltest.RunTo(t.Context(), &script{snapshot: 5, last: 6}, m, 4)
+	if err == nil {
+		t.Fatal("RunTo(4) through a snapshot at LSN 5 = nil, want an error")
+	}
+	if got := m.AppliedLSN(); got != 0 {
+		t.Errorf("the state machine has the entries up to LSN %d, want LSN 0: RunTo installed a snapshot after its target", got)
+	}
+}
+
 func TestNoSnapshotsFails(t *testing.T) {
 	var n journaltest.NoSnapshots
 	if _, err := n.TakeSnapshot(); !errors.Is(err, journaltest.ErrNoSnapshots) {

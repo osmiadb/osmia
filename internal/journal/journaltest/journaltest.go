@@ -58,8 +58,8 @@ var errPastTarget = errors.New("the entry is after the target of the run")
 // returned. It returns nil at once when sm has the entries up to target
 // before the call.
 //
-// RunTo stops Run when sm reaches target, and refuses each entry after
-// target. Run can pass the next entry before it sees that it must stop, so
+// RunTo stops Run when sm reaches target, and refuses each entry and each
+// snapshot of the state after target. Run can pass the next entry before it sees that it must stop, so
 // RunTo decides only after Run returned, from whether sm reached target. It
 // returns an error when Run returned before that, with the error of Run in
 // the chain, and when Run returned another error than the one of its stop.
@@ -109,6 +109,9 @@ func (s *upTo) Apply(lsn logentry.LSN, data []byte) error {
 func (s *upTo) TakeSnapshot() (journal.Snapshot, error) { return s.sm.TakeSnapshot() }
 
 func (s *upTo) InstallSnapshot(snap journal.Snapshot) error {
+	if snap.LSN() > s.target {
+		return errPastTarget
+	}
 	if err := s.sm.InstallSnapshot(snap); err != nil {
 		return err
 	}

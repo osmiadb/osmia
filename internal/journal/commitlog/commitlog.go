@@ -111,6 +111,9 @@ type CommitLog struct {
 	nextShardNum uint32
 	shardsByID   map[string]*shardState
 	shardsByNum  map[uint32]*shardState
+	// handles holds the ShardLogs that Shard returned and that are not
+	// closed. Close ends their leadership.
+	handles map[*ShardLog]struct{}
 
 	// persistedShards and persistedCheckpointed reflect the shard table
 	// written into the header of the newest segment.
@@ -190,16 +193,18 @@ type groupEntry struct {
 }
 
 // ShardLog is a per-shard handle implementing journal.Log. It is the leader
-// of term 1 from Shard to Close, ready from the LSN that the shard had
-// committed when Shard returned it.
+// of term 1 from Shard until its Close or the Close of its CommitLog, ready
+// from the LSN that the shard had committed when Shard returned it.
 type ShardLog struct {
 	log   *CommitLog
 	state *shardState
 	// ready is the committed LSN of the shard when Shard returned the
 	// handle.
 	ready logentry.LSN
-	// leading is closed at Close, when the handle stops being the leader.
-	leading chan struct{}
+	// leading is closed, once by endLeading, when the handle stops being
+	// the leader: at its Close or at the Close of the CommitLog.
+	leading    chan struct{}
+	endLeading sync.Once
 
 	mu     sync.Mutex
 	closed bool
@@ -227,6 +232,7 @@ func Open(fsys vfs.FS, dir string, opts Options) (*CommitLog, error) {
 		metrics:               opts.Metrics,
 		shardsByID:            make(map[string]*shardState),
 		shardsByNum:           make(map[uint32]*shardState),
+		handles:               make(map[*ShardLog]struct{}),
 		persistedShards:       make(map[uint32]bool),
 		persistedCheckpointed: make(map[uint32]logentry.LSN),
 		removeMu:              make(chan struct{}, 1),
@@ -287,6 +293,7 @@ func OpenMem() *CommitLog {
 		nextShardNum: 1,
 		shardsByID:   make(map[string]*shardState),
 		shardsByNum:  make(map[uint32]*shardState),
+		handles:      make(map[*ShardLog]struct{}),
 	}
 }
 
@@ -399,7 +406,9 @@ func (c *CommitLog) Shard(id string) (*ShardLog, error) {
 		c.shardsByID[id] = st
 		c.shardsByNum[num] = st
 	}
-	return &ShardLog{log: c, state: st, ready: st.committed, leading: make(chan struct{})}, nil
+	s := &ShardLog{log: c, state: st, ready: st.committed, leading: make(chan struct{})}
+	c.handles[s] = struct{}{}
+	return s, nil
 }
 
 // PendingBytes returns the total WAL bytes from the oldest uncheckpointed
@@ -447,7 +456,12 @@ func (c *CommitLog) Close() error {
 	for _, st := range c.shardsByNum {
 		st.notify()
 	}
+	handles := c.handles
+	c.handles = nil
 	c.mu.Unlock()
+	for s := range handles {
+		s.stopLeading()
+	}
 	if c.mem {
 		return nil
 	}
@@ -582,12 +596,20 @@ func (s *ShardLog) CommittedLSN() logentry.LSN {
 	return s.state.committed
 }
 
-// LeaderState returns the leader of term 1 until Close.
+// LeaderState returns the leader of term 1 until the Close of the handle or
+// of its CommitLog.
 func (s *ShardLog) LeaderState() (journal.LeaderState, <-chan struct{}) {
-	if s.isClosed() {
+	select {
+	case <-s.leading:
 		return journal.LeaderState{Term: term}, s.leading
+	default:
+		return journal.LeaderState{Term: term, Leading: true, Ready: true, ReadyLSN: s.ready}, s.leading
 	}
-	return journal.LeaderState{Term: term, Leading: true, Ready: true, ReadyLSN: s.ready}, s.leading
+}
+
+// stopLeading ends the leadership of the handle: it closes leading once.
+func (s *ShardLog) stopLeading() {
+	s.endLeading.Do(func() { close(s.leading) })
 }
 
 // ReadLSN returns the last committed LSN of this shard, because no other
@@ -1173,10 +1195,13 @@ func (s *ShardLog) Close() error {
 	}
 	s.closed = true
 	s.mu.Unlock()
-	close(s.leading)
+	s.stopLeading()
 
 	c := s.log
 	st := s.state
+	c.mu.Lock()
+	delete(c.handles, s)
+	c.mu.Unlock()
 	if c.mem {
 		c.mu.Lock()
 		st.notify()

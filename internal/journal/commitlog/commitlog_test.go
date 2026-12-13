@@ -1101,3 +1101,28 @@ func TestScanFramesPreservesMultiShardFrameOrder(t *testing.T) {
 		}
 	})
 }
+
+// The Close of the CommitLog ends the leadership of each open ShardLog: the
+// channel of LeaderState closes, and the handle no longer leads.
+func TestCloseOfTheCommitLogEndsTheLeadershipOfItsShards(t *testing.T) {
+	c := OpenMem()
+	s := mustShard(t, c, "shard_0")
+	st, changed := s.LeaderState()
+	if !st.Leading || !st.Ready {
+		t.Fatalf("LeaderState of an open handle = %+v, want a ready leader", st)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("CommitLog.Close: %v", err)
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("the channel of LeaderState is open after the Close of the CommitLog")
+	}
+	if st, _ := s.LeaderState(); st.Leading || st.Ready {
+		t.Errorf("LeaderState after the Close of the CommitLog = %+v, want a handle that does not lead", st)
+	}
+	if err := s.Close(); err != nil && !errors.Is(err, journal.ErrClosed) {
+		t.Errorf("ShardLog.Close after the Close of the CommitLog: %v", err)
+	}
+}

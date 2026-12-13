@@ -57,6 +57,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -68,9 +69,11 @@ import (
 )
 
 // Txn is the transaction in which a statement runs. The statement reads and
-// writes the keys of the tables through package access.
+// writes the keys of the tables through package access, and the keys of the
+// catalog through package ddl.
 type Txn interface {
 	access.StreamReader
+	ddl.Txn
 	// NewObjectID returns an object ID that the instance never gave, for a
 	// new object. It is not a read of the transaction, so transactions that
 	// create objects at the same time do not conflict on it. The commit of
@@ -613,23 +616,23 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.CreateSchema:
 		return r.createSchema(p)
 	case *plan.DropSchema:
-		return Result{}, access.DropNamespace(tx, acct, p.ID, p.Name, p.Cascade)
+		return Result{}, ddl.DropNamespace(tx, acct, p.ID, p.Name, p.Cascade)
 	case *plan.CreateType:
 		return r.createType(p)
 	case *plan.DropType:
-		return Result{}, access.DropType(tx, p.Namespace, p.Name, p.Full, p.ID)
+		return Result{}, ddl.DropType(tx, p.Namespace, p.Name, p.Full, p.ID)
 	case *plan.CreateTable:
 		return r.createTable(p)
 	case *plan.DropTable:
-		return Result{}, access.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
+		return Result{}, ddl.DropTable(tx, p.Namespace, p.Name, p.Full, p.ID)
 	case *plan.AlterTable:
 		return r.alterTable(p, env)
 	case *plan.CreateStream:
 		return r.createStream(p)
 	case *plan.AlterStream:
-		return Result{}, access.AlterStream(tx, p.Full, p.Def)
+		return Result{}, ddl.AlterStream(tx, p.Full, p.Def)
 	case *plan.DropStream:
-		return Result{}, access.DropStream(tx, p.Namespace, p.Name, p.Full, p.ID, p.Cascade)
+		return Result{}, ddl.DropStream(tx, p.Namespace, p.Name, p.Full, p.ID, p.Cascade)
 	case *plan.TruncateStream:
 		return r.truncateStream(p)
 	case *plan.Emit:
@@ -652,9 +655,9 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.CreateConsumer:
 		return r.createConsumer(p)
 	case *plan.AlterConsumer:
-		return Result{}, access.AlterConsumer(tx, p.Full, p.Def)
+		return Result{}, ddl.AlterConsumer(tx, p.Full, p.Def)
 	case *plan.DropConsumer:
-		return Result{}, access.DropConsumer(tx, p.Namespace, p.Name, p.ID)
+		return Result{}, ddl.DropConsumer(tx, p.Namespace, p.Name, p.ID)
 	case *plan.Nothing:
 		return Result{}, nil
 	}

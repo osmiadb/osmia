@@ -1,0 +1,75 @@
+package ddl
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
+)
+
+var (
+	int64Type  = types.Of(types.Int64)
+	stringType = types.Of(types.String)
+	nullString = typestest.Nullable(types.Of(types.String))
+	nullInt64  = typestest.Nullable(types.Of(types.Int64))
+)
+
+// memTxn is a Txn over a map of keys. Its writes go to the map at once.
+type memTxn struct{ keys map[string][]byte }
+
+func (m *memTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { return m.get(key) }
+
+func (m *memTxn) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
+	return m.scan(lower, upper, fn)
+}
+
+// get returns the value at key.
+func (m *memTxn) get(key []byte) ([]byte, bool, error) {
+	v, ok := m.keys[string(key)]
+	return v, ok, nil
+}
+
+// scan calls fn with each key from lower up to upper and its value.
+func (m *memTxn) scan(lower, upper []byte, fn func(key, value []byte) error) error {
+	var in []string
+	for k := range m.keys {
+		if k >= string(lower) && (upper == nil || k < string(upper)) {
+			in = append(in, k)
+		}
+	}
+	sort.Strings(in)
+	for _, k := range in {
+		if err := fn([]byte(k), m.keys[k]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *memTxn) Put(key, value []byte)                   { m.keys[string(key)] = value }
+func (m *memTxn) Delete(key []byte)                       { delete(m.keys, string(key)) }
+func (m *memTxn) DeleteRange(_, _ []byte)                 {}
+func (m *memTxn) CatalogBytes() (int64, error)            { return catalog.Scan(m.scan).Bytes() }
+func (m *memTxn) Lookup(key []byte) ([]byte, bool, error) { return m.get(key) }
+
+// wantReason fails the test when err is not the error want of the list.
+func wantReason(t *testing.T, what string, err error, want reasons.Error) {
+	t.Helper()
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || e.Reason() != want {
+		t.Errorf("%s = %v, want the error %s", what, err, want.Reason())
+	}
+}
+
+// statementAccount returns the account of a statement that never stops.
+func statementAccount(*testing.T) *account.Statement {
+	return account.NewRequest(context.Background(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+}

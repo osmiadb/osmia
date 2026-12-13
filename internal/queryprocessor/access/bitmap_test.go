@@ -158,7 +158,6 @@ func (m *bitmapMemTxn) Truncated(*catalog.Table, tenant.ID) {}
 func (m *bitmapMemTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }
-func (m *bitmapMemTxn) CatalogBytes() (int64, error) { return 0, nil }
 
 func (m *bitmapMemTxn) SetBitmapBit(chunkKey []byte, offset uint16) error {
 	m.bitmapOps[string(chunkKey)]++

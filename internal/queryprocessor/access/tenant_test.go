@@ -194,7 +194,6 @@ func (m *memTxn) PutRow(key, value []byte, _ txn.Rows)          { m.Put(key, val
 func (m *memTxn) DeleteRow(key []byte, _ txn.Rows)              { m.Delete(key) }
 func (m *memTxn) DeleteRange(_, _ []byte)                       {}
 func (m *memTxn) Wrote([]byte) bool                             { return false }
-func (m *memTxn) CatalogBytes() (int64, error)                  { return catalog.Scan(m.scan).Bytes() }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)       { return m.get(key) }
 func (m *memTxn) Require(_ txn.Precondition)                    {}
 func (m *memTxn) Truncated(*catalog.Table, tenant.ID)           {}

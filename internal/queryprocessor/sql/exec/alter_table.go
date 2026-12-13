@@ -3,13 +3,14 @@ package exec
 import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
 
 // alterTable runs the plan p of an ALTER TABLE in the Env env: it writes the
 // definition of the table after the statement, and the definitions of the
-// other tables that the statement changes, through access.AlterTable. The
+// other tables that the statement changes, through ddl.AlterTable. The
 // DEFAULT of a column that the statement adds gives the value of the rows
 // that are there, at the transaction time of env. A new name of the table
 // moves its name.
@@ -28,22 +29,22 @@ func (r *run) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
 	}
 	full := p.Full
 	if n := p.Rename; n != nil {
-		if err := access.RenameTable(r.tx, n.Namespace, n.From, n.To, def.ID); err != nil {
+		if err := ddl.RenameTable(r.tx, n.Namespace, n.From, n.To, def.ID); err != nil {
 			return Result{}, err
 		}
 		schema, _ := catalog.SplitName(p.Full)
 		full = schema + "." + n.To
-		if err := access.RenameTableTypeUsers(r.tx, def, full); err != nil {
+		if err := ddl.RenameTableTypeUsers(r.tx, def, full); err != nil {
 			return Result{}, err
 		}
 	}
-	if err := access.AlterTable(r.tx, p.Old, def, full, p.Peers); err != nil {
+	if err := ddl.AlterTable(r.tx, p.Old, def, full, p.Peers); err != nil {
 		return Result{}, err
 	}
 	if p.CheckLinks {
 		id := def.ID
 		r.tx.DeferDDLCheck(func(c catalog.Reader) error {
-			return access.CheckTableLinkTypes(c, id, full)
+			return ddl.CheckTableLinkTypes(c, id, full)
 		})
 	}
 	return Result{}, nil

@@ -71,7 +71,6 @@ func (s *state) PutRow(key, value []byte, _ txn.Rows)          { s.Put(key, valu
 func (s *state) DeleteRow(key []byte, _ txn.Rows)              { s.Delete(key) }
 func (s *state) DeleteRange(_, _ []byte)                       {}
 func (s *state) Wrote([]byte) bool                             { return false }
-func (s *state) CatalogBytes() (int64, error)                  { return catalog.Scan(s.scan).Bytes() }
 func (s *state) Lookup(key []byte) ([]byte, bool, error)       { return s.get(key) }
 func (s *state) Require(txn.Precondition)                      {}
 func (s *state) Truncated(*catalog.Table, tenant.ID)           {}

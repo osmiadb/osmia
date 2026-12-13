@@ -105,9 +105,9 @@ var defaultRules = Rules{
 			MayUse: []string{
 				"node",
 				"queryprocessor",
-				"queryprocessor/catalog",
+				"queryprocessor/sql/bind",
+				"queryprocessor/sql/exec",
 				"queryprocessor/types",
-				"queryprocessor/sql/syntax",
 				"format",
 				"process/config",
 				"process/halt",
@@ -115,7 +115,7 @@ var defaultRules = Rules{
 		},
 		"cli": {
 			MayUse: []string{
-				"queryprocessor",
+				"queryprocessor/sql/bind",
 				"queryprocessor/sql/syntax",
 				"queryprocessor/types",
 			},
@@ -123,7 +123,9 @@ var defaultRules = Rules{
 		"node": {
 			MayUse: []string{
 				"queryprocessor",
+				"queryprocessor/access",
 				"queryprocessor/catalog",
+				"queryprocessor/sql/sysview",
 				"queryprocessor/types",
 				"adjudicator",
 				"journal",
@@ -144,21 +146,116 @@ var defaultRules = Rules{
 		"queryprocessor": {
 			Responsibility: QueryProcessor,
 			MayUse: []string{
+				"queryprocessor/sql/exec",
+				"queryprocessor/sql/plan",
+				"queryprocessor/sql/bind",
 				"queryprocessor/sql/syntax",
+				"queryprocessor/sql/sysview",
+				"queryprocessor/access",
+				"queryprocessor/txn",
 				"queryprocessor/catalog",
+				"queryprocessor/account",
 				"queryprocessor/types",
 				"commitrequest",
 				"format",
 			},
 		},
+		"queryprocessor/sql/exec": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/sql/plan",
+				"queryprocessor/sql/bind",
+				"queryprocessor/sql/syntax",
+				"queryprocessor/sql/sysview",
+				"queryprocessor/ddl",
+				"queryprocessor/access",
+				"queryprocessor/txn",
+				"queryprocessor/catalog",
+				"queryprocessor/account",
+				"queryprocessor/types",
+				"commitrequest",
+				"format",
+			},
+		},
+		"queryprocessor/sql/sysview": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/access",
+				"queryprocessor/catalog",
+				"queryprocessor/account",
+				"queryprocessor/types",
+				"format",
+			},
+		},
+		"queryprocessor/access": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/txn",
+				"queryprocessor/catalog",
+				"queryprocessor/account",
+				"queryprocessor/types",
+				"commitrequest",
+				"format",
+			},
+		},
+		"queryprocessor/txn": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/catalog",
+				"queryprocessor/account",
+				"queryprocessor/types",
+				"commitrequest",
+				"format",
+			},
+		},
+		"queryprocessor/ddl": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/catalog",
+				"queryprocessor/account",
+				"queryprocessor/types",
+				"format",
+			},
+		},
+		"queryprocessor/sql/plan": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/sql/bind",
+				"queryprocessor/sql/syntax",
+				"queryprocessor/catalog",
+				"queryprocessor/types",
+			},
+		},
+		"queryprocessor/sql/bind": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/sql/ddlsettings",
+				"queryprocessor/sql/syntax",
+				"queryprocessor/catalog",
+				"queryprocessor/account",
+				"queryprocessor/types",
+			},
+		},
+		"queryprocessor/sql/ddlsettings": {
+			Responsibility: QueryProcessor,
+			MayUse: []string{
+				"queryprocessor/sql/syntax",
+				"queryprocessor/catalog",
+				"queryprocessor/types",
+			},
+		},
+		"queryprocessor/sql/syntax": {
+			Responsibility: QueryProcessor,
+		},
 		"queryprocessor/catalog": {
 			Responsibility: QueryProcessor,
 			MayUse:         []string{"queryprocessor/types", "format"},
 		},
-		"queryprocessor/types": {
+		"queryprocessor/account": {
 			Responsibility: QueryProcessor,
+			MayUse:         []string{"queryprocessor/types"},
 		},
-		"queryprocessor/sql/syntax": {
+		"queryprocessor/types": {
 			Responsibility: QueryProcessor,
 		},
 		"adjudicator": {

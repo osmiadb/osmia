@@ -1,8 +1,8 @@
 package exec
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 )
 
@@ -13,7 +13,7 @@ func (r *run) createSchema(p *plan.CreateSchema) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{}, access.CreateNamespace(r.tx, p.Name, &catalog.Namespace{ID: id})
+	return Result{}, ddl.CreateNamespace(r.tx, p.Name, &catalog.Namespace{ID: id})
 }
 
 // createType runs the plan p of a CREATE TYPE. The nominal type gets an object
@@ -25,5 +25,5 @@ func (r *run) createType(p *plan.CreateType) (Result, error) {
 	}
 	nt := p.Def.Clone()
 	nt.ID = id
-	return Result{}, access.CreateType(r.tx, p.Namespace, p.Name, p.Full, nt)
+	return Result{}, ddl.CreateType(r.tx, p.Namespace, p.Name, p.Full, nt)
 }

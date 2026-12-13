@@ -7,9 +7,8 @@
 // unique constraints of the row, checks that no other row has the primary
 // key of a new row, and turns a range of a key of a table into the range of
 // keys that a scan reads: the keys of the rows for the primary key, and the
-// keys of the entries for a unique constraint or an index. The keys of the
-// definitions and of the names of the tables that DDL writes are built here
-// too. Package keyspace builds every key from its parts.
+// keys of the entries for a unique constraint or an index. Package keyspace
+// builds every key from its parts.
 //
 // The definition of a table says whether the keys of its rows have a tenant
 // ID: they have one when the table has a tenant column. The tenant ID of the
@@ -28,10 +27,9 @@
 // (changes.go).
 //
 // The events of the Streams are no rows: stream.go checks the parts of an
-// event, which the transaction keeps until its commit, reads the events of
-// a Stream through the keys of its indexes, and writes the definitions of
-// the Streams. streampage.go reads a page of the events of one tenant in the
-// order of seq. deadletters.go reads the events in the DLQ of a Consumer,
+// event, which the transaction keeps until its commit, and reads the events
+// of a Stream through the keys of its indexes. streampage.go reads a page of
+// the events of one tenant in the order of seq. deadletters.go reads the events in the DLQ of a Consumer,
 // and consumers_view.go the counts of the Consumers that the system views
 // and the metrics show.
 //
@@ -110,10 +108,6 @@ type Txn interface {
 	// Lookup returns the value at key, as Get does, and adds nothing to the
 	// reads of the transaction.
 	Lookup(key []byte) (value []byte, found bool, err error)
-	// CatalogBytes returns the size of the catalog as the transaction reads
-	// it: the sum of the sizes of the encoded definitions of its objects. It
-	// adds nothing to the reads of the transaction.
-	CatalogBytes() (int64, error)
 }
 
 // ReverseTxn extends Txn with reverse range scanning and explicit OCC read

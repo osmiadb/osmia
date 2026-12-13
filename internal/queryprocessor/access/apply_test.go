@@ -24,7 +24,6 @@ func (w *writeCounter) PutRow(_, _ []byte, _ txn.Rows) { w.puts++ }
 func (w *writeCounter) DeleteRow(_ []byte, _ txn.Rows) { w.deletes++ }
 func (w *writeCounter) DeleteRange(_, _ []byte)        {}
 func (w *writeCounter) Wrote([]byte) bool              { return false }
-func (w *writeCounter) CatalogBytes() (int64, error)   { return 0, nil }
 
 func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)       { return w.Get(nil, key) }
 func (w *writeCounter) Require(_ txn.Precondition)                    {}

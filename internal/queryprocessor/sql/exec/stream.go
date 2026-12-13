@@ -18,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -185,7 +186,7 @@ func (r *run) createStream(p *plan.CreateStream) (Result, error) {
 	}
 	def := p.Def.Clone()
 	def.ID = id
-	return Result{}, access.CreateStream(r.tx, p.Namespace, p.Name, p.Full, def)
+	return Result{}, ddl.CreateStream(r.tx, p.Namespace, p.Name, p.Full, def)
 }
 
 // truncateStream runs the plan p of a TRUNCATE STREAM. It deletes the events

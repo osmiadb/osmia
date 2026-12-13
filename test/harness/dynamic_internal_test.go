@@ -627,3 +627,68 @@ func TestRenameAfterCancelRenamesTheEmitsAfterACancel(t *testing.T) {
 		t.Errorf("renameAfterCancel changed the request of the run")
 	}
 }
+
+// refusedReadScript returns requests that one worker sends one after the
+// other: a table with a row, a Query with only one of the two control
+// parameters of an OPTIONAL term, and a paginated Query with a label of
+// ORDER BY SWITCH that no branch has. The server refuses both Queries.
+func refusedReadScript() ([]txOp, []Outcome) {
+	return []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(1), StringValue("a"), NullValue(), Int64Value(startAmount)}}, markerStep(2)}},
+		{method: MethodQuery, steps: []Step{{SQL: fmt.Sprintf(optionalSearches[0], "t0"), Params: []Value{Int64Value(0), OmittedValue(), NullValue(), OmittedValue(), OmittedValue()}}}, probe: true},
+		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, w, b, n FROM t0" + fmt.Sprintf(switchOrder, "by_key"), Params: []Value{StringValue("no_branch")}, PageSize: 2}}, probe: true},
+	}, []Outcome{OK, OK, Fail, Fail}
+}
+
+// TestCheckTransactionsJudgesOnlyTheAnswerOfARefusedRead checks the reads
+// that the server refuses before they run. The checks of what a read saw
+// skip them, because a refused read sees nothing: a failure with
+// OBJECT_NOT_FOUND, as a fault can give, is no violation, and a success is
+// a violation of TX-3 and no error of the checks.
+func TestCheckTransactionsJudgesOnlyTheAnswerOfARefusedRead(t *testing.T) {
+	reqs, want := refusedReadScript()
+	ops, commits, _ := runScript(t, reqs, want)
+	if ops[2].Reason != reasons.InvalidRequest.Reason() || ops[3].Reason != reasons.InvalidValue.Reason() {
+		t.Fatalf("the refused reads failed with %q and %q, want INVALID_REQUEST and INVALID_VALUE", ops[2].Reason, ops[3].Reason)
+	}
+	vs, err := CheckTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v on the run, want none", vs)
+	}
+	edit := func(i int, f func(*Op)) []Op {
+		out := slices.Clone(ops)
+		op := out[i]
+		f(&op)
+		out[i] = op
+		return out
+	}
+	notFound := func(op *Op) {
+		op.Reason, op.Code = reasons.ObjectNotFound.Reason(), "NOT_FOUND"
+	}
+	ok := func(op *Op) {
+		op.Outcome, op.Reason, op.Code, op.Error = OK, "", "", ""
+		op.Response = &Response{Results: []StepResult{{
+			Count:   1,
+			Columns: []Column{{Name: "k", Type: "INT64"}, {Name: "w", Type: "STRING"}, {Name: "b", Type: "BOOL"}, {Name: "n", Type: "INT64"}},
+			Rows:    [][]Value{{Int64Value(1), StringValue("a"), NullValue(), Int64Value(startAmount)}},
+		}}}
+	}
+	for _, i := range []int{2, 3} {
+		t.Run(fmt.Sprintf("operation %d fails with OBJECT_NOT_FOUND", i), func(t *testing.T) {
+			vs, err := CheckTransactions(edit(i, notFound), commits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(vs) > 0 {
+				t.Errorf("CheckTransactions reported %v, want none", vs)
+			}
+		})
+		t.Run(fmt.Sprintf("operation %d succeeds", i), func(t *testing.T) {
+			checkReports(t, edit(i, ok), commits, "TX-3", fmt.Sprintf("operation %d succeeded", ops[i].ID))
+		})
+	}
+}

@@ -1732,10 +1732,11 @@ type observation struct {
 
 // observations returns what the reads of operation i saw. A replayed
 // response holds what the reads of another send of the key saw, which the
-// checks of the keys compare.
+// checks of the keys compare. The server refuses an operation of c.refused
+// before its statements run, and checkRefused judges its answer.
 func (c *txChecker) observations(i int) ([]observation, error) {
 	op := c.ops[i]
-	if replayed(op) {
+	if replayed(op) || c.refused[i] {
 		return nil, nil
 	}
 	var out []observation
@@ -1836,6 +1837,10 @@ func (c *txChecker) checkReads() error {
 // at a time returns it.
 func (c *txChecker) checkOrders() {
 	for i, op := range c.ops {
+		if c.refused[i] {
+			// checkRefused judges the answer of a refused operation.
+			continue
+		}
 		res := results(op)
 		for j, s := range c.statements[i] {
 			q, ok := s.(*syntax.Query)

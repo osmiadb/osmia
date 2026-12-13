@@ -415,7 +415,7 @@ func (c *txChecker) buildTokenBounds() {
 	for _, i := range order {
 		op := c.ops[i]
 		res := results(op)
-		if len(res) == 0 {
+		if len(res) == 0 || c.refused[i] {
 			continue
 		}
 		for j, s := range c.statements[i] {
@@ -531,7 +531,7 @@ func (c *txChecker) checkPageChains() {
 		)
 		for idx, i := range list {
 			op := c.ops[i]
-			if op.Outcome != OK || op.Response == nil || len(op.Response.Results) != 1 || len(op.Request.Steps) != 1 {
+			if op.Outcome != OK || op.Response == nil || len(op.Response.Results) != 1 || len(op.Request.Steps) != 1 || c.refused[i] {
 				continue
 			}
 			step := op.Request.Steps[0]
@@ -616,7 +616,7 @@ func (c *txChecker) checkPageChains() {
 // SceneInteractiveSameSnapshotPagination.
 func (c *txChecker) checkSingleSnapshotPagination() error {
 	for i, op := range c.ops {
-		if op.Request == nil || op.Request.Method == MethodQuery || replayed(op) {
+		if op.Request == nil || op.Request.Method == MethodQuery || replayed(op) || c.refused[i] {
 			continue
 		}
 		res := results(op)

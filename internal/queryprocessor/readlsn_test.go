@@ -60,7 +60,7 @@ func TestARequestOfANodeThatCannotConfirmItsLeadershipReadsNothing(t *testing.T)
 // fails the query with LEADER_UNAVAILABLE.
 func TestAScatterReadFailsWhenOneShardCannotConfirmItsLeadership(t *testing.T) {
 	e := newMultiEnv(t)
-	e.ddl(step("CREATE TABLE users (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE users (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	id := int64(0)
 	for _, tns := range byShard {

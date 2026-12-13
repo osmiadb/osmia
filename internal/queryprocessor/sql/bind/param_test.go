@@ -586,7 +586,7 @@ func TestAParameterOfOneRowOfVALUESKnowsTheRow(t *testing.T) {
 		{"INSERT INTO t (id, s) VALUES (1, 'a'), ($x, 'b')", []int{2}},
 		{"INSERT INTO t (id, s) VALUES ($x, 'a'), ($x, 'b')", []int{0}},
 		{"INSERT INTO t (id, s) VALUES ($x, 'a')", []int{0}},
-		{"INSERT INTO t (id, s) VALUES (1, 'a'), ($x, 'b') ON CONFLICT (id) DO UPDATE SET id = $x", []int{0}},
+		{"INSERT INTO t (id, s) VALUES (1, 'a'), ($x, 'b') ON CONFLICT (id) DO UPDATE SET s = 'c' WHERE t.id = $x", []int{0}},
 	} {
 		b, err := bindInBound(t, c.sql, cat, cat)
 		if err != nil {

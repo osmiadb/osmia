@@ -108,9 +108,9 @@ const (
 	createAltP            = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
 	createAltR            = "CREATE TABLE " + altChild + " (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO " + altParent + ", LINK ql (q) TO " + altParent + ")"
 	createAltQ            = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t TIMESTAMP, u Nullable(STRING), PRIMARY KEY (k))"
-	createAltTenantA      = "CREATE TABLE " + altTenantA + " (g STRING, k INT64, w STRING, n INT64, u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u))"
-	createAltTenantTypes  = "CREATE TABLE " + altTenantTypes + " (g STRING, k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), gen Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), CONSTRAINT d_alty_ck CHECK (k >= 0))"
-	createAltTenantBitmap = "CREATE TABLE " + altTenantBitmap + " (g STRING, k INT64, w STRING, u Nullable(STRING), b1 INT64, b2 STRING, b3 INT64, b4 STRING, TENANT KEY (g), PRIMARY KEY (k), INDEX (b1), INDEX (b2), INDEX (b3), INDEX (b4))"
+	createAltTenantA      = "CREATE TABLE " + altTenantA + " (g h_tenant, k INT64, w STRING, n INT64, u Nullable(STRING), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u)) TENANT KEY (g)"
+	createAltTenantTypes  = "CREATE TABLE " + altTenantTypes + " (g h_tenant, k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), gen Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT d_alty_ck CHECK (k >= 0)) TENANT KEY (g)"
+	createAltTenantBitmap = "CREATE TABLE " + altTenantBitmap + " (g h_tenant, k INT64, w STRING, u Nullable(STRING), b1 INT64, b2 STRING, b3 INT64, b4 STRING, PRIMARY KEY (k), INDEX (b1), INDEX (b2), INDEX (b3), INDEX (b4)) TENANT KEY (g)"
 )
 
 // altTime is the time that a write of the TIMESTAMP t of altGen gives as a
@@ -187,6 +187,7 @@ func alterCreateSteps() []Step {
 	return []Step{
 		{SQL: createAltA}, {SQL: createAltB},
 		{SQL: createAltP}, {SQL: createAltR}, {SQL: createAltQ},
+		{SQL: createTenantType},
 		{SQL: createAltTenantA}, {SQL: createAltTenantTypes}, {SQL: createAltTenantBitmap},
 	}
 }

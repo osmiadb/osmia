@@ -75,7 +75,7 @@ func tenantRequests() []txOp {
 	}
 	key := Step{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(0), Int64Value(10)}}
 	return []txOp{
-		opTenantDDL:        {method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
+		opTenantDDL:        {method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
 		opTenantSetupPlain: in("", insert("t0", row(1, markerTenantSetupPlain)), marker(markerTenantSetupPlain)),
 		opTenantSetupA:     in(tenantA, insert("tn0", row(1, markerTenantSetupA), row(2, markerTenantSetupA)), markerIn(tenantA, markerTenantSetupA)),
 		opTenantSetupB:     in(tenantB, insert("tn0", row(1, markerTenantSetupB), row(2, markerTenantSetupB)), markerIn(tenantB, markerTenantSetupB)),
@@ -288,7 +288,7 @@ func TestSameDefinitionComparesTheTenantColumn(t *testing.T) {
 	without := parse(createData("t0", false))
 	table := func(tenant bool) *catalog.Table {
 		cols := []catalog.Column{
-			{ID: 1, Name: "g", Type: types.Of(types.String)},
+			{ID: 1, Name: "g", Type: types.NominalOf(types.NominalTarget{ID: 900, Schema: catalog.PublicName, Name: "h_tenant", IsTenant: true}, types.Of(types.String))},
 			{ID: 2, Name: "k", Type: types.Of(types.Int64)},
 			{ID: 3, Name: "w", Type: types.Of(types.String)},
 			{ID: 4, Name: "b", Type: typestest.Nullable(types.Of(types.Bool))},
@@ -296,12 +296,15 @@ func TestSameDefinitionComparesTheTenantColumn(t *testing.T) {
 		}
 		t := &catalog.Table{ID: 9, Columns: cols, MaxColumnID: 5, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{2}}}
 		if tenant {
-			t.TenantColumn = 1
+			t.TenantColumn, t.TenantType = 1, 900
 		} else {
 			t.Columns = cols[1:]
 			t.PrimaryKey.Columns = []catalog.ColumnID{2}
 		}
 		return t
+	}
+	sameDefinition := func(s *syntax.CreateTable, t *catalog.Table) error {
+		return sameDefinitionWith(s, nil, t, testTenantType)
 	}
 	if err := sameDefinition(withTenant, table(true)); err != nil {
 		t.Errorf("sameDefinition of a table with the tenant column of its statement: %v", err)
@@ -392,7 +395,7 @@ func TestCheckRemovedKeysReportsARowThatAPurgeLeaves(t *testing.T) {
 
 func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
 			{SQL: "INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []Value{Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(Int64Value(1), Int64Value(2)), NullValue(), StringValue("a")}},
 			markerStepIn(tenantA, 2),

@@ -50,8 +50,9 @@ func wantLinked(link string) failure {
 // REFERENCE_VIOLATION, with the table and the column of the link: an
 // INSERT, and an UPDATE that changes the link. An UPDATE that keeps the
 // value of the link does not check it. A removal of a row that a link
-// names, and a change of its primary key, fail with DEPENDENTS_EXIST, with
-// the link as <table>.<column>. The checks see the state at the end of the
+// names fails with DEPENDENTS_EXIST, with the link as <table>.<column>. An
+// UPDATE does not change a primary key, and fails with INVALID_REQUEST. The
+// checks see the state at the end of the
 // statement: one INSERT can write a row and a row that names it in either
 // order, and one DELETE can remove a manager and the employees that name
 // it. The results show nominal column types as <namespace>.<type> and the
@@ -82,7 +83,7 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				{"INSERT INTO invoices (id, customer, note) SELECT id, id, NULL FROM customers", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH"}},
 				{"INSERT INTO invoice_lines (invoice, line_no) VALUES (12, 1)", wantReferenceViolation("public.invoice_lines", "invoice_link")},
 				{"DELETE FROM customers WHERE id = 1", wantLinked("public.invoices.customer_link")},
-				{"UPDATE customers SET id = 3 WHERE id = 1", wantLinked("public.invoices.customer_link")},
+				{"UPDATE customers SET id = 3 WHERE id = 1", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
 				{"DELETE FROM invoices WHERE id = 10", wantLinked("public.invoice_lines.invoice_link")},
 			} {
 				want := tc.want
@@ -99,7 +100,8 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				"UPDATE invoices SET note = 'kept' WHERE id = 10",
 				"INSERT INTO invoices (id, customer, note) SELECT CAST(CAST(id AS INT64) + 100 AS invoice_id), id, NULL FROM customers",
 				"DELETE FROM invoices WHERE id = 102",
-				"UPDATE customers SET id = 3 WHERE id = 2",
+				"DELETE FROM customers WHERE id = 2",
+				"INSERT INTO customers (id, name) VALUES (3, 'b')",
 				"INSERT INTO employees (id, manager) VALUES (2, 1), (1, NULL), (3, 2)",
 				"DELETE FROM employees WHERE id IN (2, 3)",
 			)...)
@@ -217,7 +219,8 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE customers (id INT64, name STRING, PRIMARY KEY (id))",
 				"CREATE TABLE pairs (a INT64, b INT64, PRIMARY KEY (a, b))",
-				"CREATE TABLE accounts (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE accounts (tenant_id tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)",
 			)...)
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
@@ -229,7 +232,7 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO billing.customers)", schemaFailure(connect.CodeNotFound, "OBJECT_NOT_FOUND", "billing")},
 				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO pairs)", invalid},
 				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO accounts)", invalid},
-				{"CREATE TABLE x (tenant_id STRING, id INT64, c INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK c_link (c) TO customers)", invalid},
+				{"CREATE TABLE x (tenant_id tk_string, id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO customers) TENANT KEY (tenant_id)", invalid},
 				{"CREATE TABLE x (id INT64, parent INT64, PRIMARY KEY (id), LINK p_link (parent) TO x)", invalid},
 				{"CREATE TABLE x (id INT64, PRIMARY KEY (id), LINK p_link (id) TO x)", invalid},
 				{"CREATE TABLE x (id INT64, c INT64, PRIMARY KEY (id), LINK c_link (c) TO system.tables)", invalid},
@@ -292,8 +295,9 @@ func TestTheLinksOfATenantStayInIt(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE customers (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK customer_link (customer) TO customers)",
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE customers (tenant_id tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)",
+				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers) TENANT KEY (tenant_id)",
 			)...)
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 2)"), sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t2', 1)"))
@@ -380,8 +384,9 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.execDDL(t, sqlStep("DROP TABLE outside"), sqlStep("DROP SCHEMA sales CASCADE"))
 
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE customers (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK customer_link (customer) TO customers)",
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE customers (tenant_id tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)",
+				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers) TENANT KEY (tenant_id)",
 			)...)
 			cl.batchIn(t, "t1",
 				sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"),
@@ -434,7 +439,7 @@ func TestExplainShowsTheKeysAndTheChecksOfLinks(t *testing.T) {
 				{"EXPLAIN UPDATE invoices SET customer = 2 WHERE id = 1", rows(readOf("invoices", "id"), check("customers", "PRIMARY_KEY", "", "id"))},
 				{"EXPLAIN DELETE FROM customers WHERE id = 1", rows(readOf("customers", "id"), check("invoices", "INDEX", "customer", "customer"))},
 				{"EXPLAIN DELETE FROM invoices", rows(readOf("invoices"), check("invoice_lines", "PRIMARY_KEY", "", "invoice"))},
-				{"EXPLAIN UPDATE employees SET id = 3 WHERE id = 1", rows(readOf("employees", "id"), check("employees", "INDEX", "manager", "manager"))},
+				{"EXPLAIN DELETE FROM employees WHERE id = 1", rows(readOf("employees", "id"), check("employees", "INDEX", "manager", "manager"))},
 			} {
 				cl.checkBoth(t, q.sql, nil, explainColumns, q.want, true)
 			}
@@ -463,7 +468,7 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				tenant, create string
 			}{
 				{"", ""},
-				{"t1", "tenant_id STRING, "},
+				{"t1", "tenant_id tk_string, "},
 			} {
 				prefix := "plain_"
 				row := func(vs string) string { return vs }
@@ -476,11 +481,12 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				customers, invoices := prefix+"customers", prefix+"invoices"
 				tenantClause := ""
 				if tc.tenant != "" {
-					tenantClause = "TENANT KEY (tenant_id), "
+					tenantClause = " TENANT KEY (tenant_id)"
 				}
 				cl.execDDL(t,
-					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, "+tenantClause+"PRIMARY KEY (id))"),
-					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer INT64, "+tenantClause+"PRIMARY KEY (id), LINK customer_link (customer) TO "+customers+")"),
+					sqlStep(createTKString),
+					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, PRIMARY KEY (id))"+tenantClause),
+					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO "+customers+")"+tenantClause),
 				)
 				in := func(sqls ...string) *osmiav1.ExecuteTxRequest {
 					req := sqlBatch(sqls...)

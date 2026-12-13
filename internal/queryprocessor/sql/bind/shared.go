@@ -9,25 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
-// bindSharedTable validates SHARED clauses in CREATE TABLE and sets t.Shared.
-// Duplicate SHARED declarations and SHARED with TENANT KEY fail with
-// INVALID_REQUEST.
-func bindSharedTable(t *catalog.Table, s *syntax.CreateTable, full string) error {
-	if len(s.Shares) == 0 {
-		return nil
-	}
-	if len(s.Shares) > 1 {
-		//msgcheck:allow full is the qualified name of the table
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s declares SHARED more than once; declare SHARED once", full))
-	}
-	if len(s.TenantKeys) > 0 {
-		//msgcheck:allow full is the qualified name of the table
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s declares both TENANT KEY and SHARED; a table cannot declare both", full))
-	}
-	t.Shared = true
-	return nil
-}
-
 // checkTableAccess enforces table access boundaries for non-DDL statements:
 // a request with a tenant ID accesses TENANT KEY tables and reads SHARED
 // standard tables (while rejecting non-SHARED non-tenant tables), and a

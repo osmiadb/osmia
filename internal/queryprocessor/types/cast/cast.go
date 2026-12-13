@@ -172,7 +172,9 @@ func convert(from, to types.Type) (Func, error) {
 
 // convertNominal handles CAST involving at least one Nominal type (neither
 // Nullable). Only M -> M, M <-> B (its base scalar type), and M <-> JSON are
-// allowed; all other combinations fail with TYPE_MISMATCH.
+// allowed; all other combinations fail with TYPE_MISMATCH. A CAST to a
+// tenant type over STRING fails with INVALID_VALUE for a value that breaks
+// the rule of tenant IDs.
 func convertNominal(from, to types.Type) (Func, error) {
 	if from.Kind() == types.Nominal && to.Kind() == types.Nominal {
 		if from.Equal(to) {
@@ -201,11 +203,16 @@ func convertNominal(from, to types.Type) (Func, error) {
 		return nil, mismatch(from, to, "")
 	}
 	if from.Kind() == types.JSON {
-		return jsonToScalar(from, base)
+		return jsonToScalar(from, to)
 	}
 	if from.Kind() == base.Kind() {
 		if base.Kind() == types.Decimal {
 			return decimalToDecimal(from, base)
+		}
+		if to.NominalTarget().IsTenant && base.Kind() == types.String {
+			return func(v types.Value) (types.Value, error) {
+				return v, types.CheckTenantValue(to, v)
+			}, nil
 		}
 		return keep, nil
 	}

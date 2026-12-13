@@ -83,7 +83,7 @@ func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
 			for _, sql := range []string{
 				"INSERT INTO t (id) VALUES (9)",
 				"EXPLAIN INSERT INTO t (id) VALUES (9)",
-				"UPDATE t SET id = 9 WHERE id = 1",
+				"DELETE FROM t WHERE id = 1",
 				"EMIT INTO s TYPE 'e'",
 			} {
 				req := sqlBatch("SELECT id FROM t", sql)

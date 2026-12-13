@@ -576,10 +576,23 @@ func stateViolation(format string, args ...any) Violation {
 	return Violation{Check: CheckNameState, Invariant: "TX-5", Message: fmt.Sprintf(format, args...)}
 }
 
+// nominalTypeText returns the definition of nt in a form that names the
+// tables of its users by their names.
+func nominalTypeText(nt *catalog.NominalType) string {
+	users := make([]string, len(nt.Users))
+	for i, u := range nt.Users {
+		users[i] = fmt.Sprintf("%s.%d", u.TableName, u.Column)
+	}
+	slices.Sort(users)
+	return fmt.Sprintf("%s tenant=%t users=%v", nt.Base, nt.IsTenant, users)
+}
+
 // decodedState is the content of the Table / State and Stream layers, with the tables and Streams of the namespace public decoded.
 type decodedState struct {
 	// tables holds each table of the namespace public by its name, types the
-	// descriptor of each nominal type of the namespace public by its name, and
+	// definition of each nominal type of the namespace public by its name,
+	// with the tables of its users by their names and not by their object
+	// IDs, which the run and the serial run can give apart, and
 	// streams the value of the descriptor of each Stream of the namespace
 	// public, which does not hold the object ID of the Stream, by its name.
 	tables       map[string]decodedTable
@@ -637,8 +650,8 @@ func decodeState(m Model) (decodedState, []Violation) {
 				tables[id] = t
 				continue
 			}
-			if _, ok := d.(*catalog.NominalType); ok {
-				nomTypes[id] = value
+			if nt, ok := d.(*catalog.NominalType); ok {
+				nomTypes[id] = nominalTypeText(nt)
 				continue
 			}
 			if _, ok := d.(*catalog.Stream); ok {

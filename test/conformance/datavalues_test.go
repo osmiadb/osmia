@@ -141,7 +141,7 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 			}{
 				{"a key of a literal that a row has", sqlStep("INSERT INTO marked (k, n, note) VALUES (" + lit + ", 1, NULL)"), "UNIQUE_VIOLATION", execOnly},
 				{"a key of a parameter that a row has", sqlStep("INSERT INTO marked (k, n, note) VALUES ($p1, $p2, NULL)", str, num), "UNIQUE_VIOLATION", execOnly},
-				{"a key that an update gives two rows", sqlStep("UPDATE marked SET k = " + lit), "UNIQUE_VIOLATION", execOnly},
+				{"an update of a key", sqlStep("UPDATE marked SET k = " + lit), "INVALID_REQUEST", execOnly},
 				{"NULL in a column that does not allow NULL", sqlStep("INSERT INTO marked (k, note) VALUES ($p1, "+lit+")", stringValue(markerParameter+"x")), "NOT_NULL_VIOLATION", execOnly},
 				{"a parameter of another type", sqlStep("INSERT INTO marked (k, n, note) VALUES ($p1, 1, NULL)", num), "TYPE_MISMATCH", execOnly},
 				{"a literal of another type", sqlStep("SELECT k FROM marked WHERE n = " + lit), "TYPE_MISMATCH", both},

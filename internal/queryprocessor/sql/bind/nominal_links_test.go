@@ -40,6 +40,12 @@ func (c *memCatalog) addType(ns, id catalog.ObjectID, name string, base types.Ty
 	return nt
 }
 
+func (c *memCatalog) addTenantType(ns, id catalog.ObjectID, name string, base types.Type) *catalog.NominalType {
+	nt := c.addType(ns, id, name, base)
+	nt.IsTenant = true
+	return nt
+}
+
 func (c *memCatalog) addTable(ns catalog.ObjectID, name string, def *catalog.Table) {
 	c.names[ns][name] = catalog.NameTarget{Kind: catalog.KindTable, ID: def.ID}
 	c.descs[def.ID] = def
@@ -116,21 +122,28 @@ func TestCreateAndDropTypeBind(t *testing.T) {
 
 func TestNominalTypesInTableCapabilities(t *testing.T) {
 	cat := newMemCatalog()
-	cat.addType(catalog.PublicID, 100, "tenant_code", types.Of(types.String))
+	cat.addTenantType(catalog.PublicID, 100, "tenant_code", types.Of(types.String))
+	cat.addType(catalog.PublicID, 104, "plain_code", types.Of(types.String))
 	cat.addType(catalog.PublicID, 101, "seq_id", types.Of(types.Int64))
 	cat.addType(catalog.PublicID, 102, "event_at", types.Of(types.Timestamp))
 	cat.addType(catalog.PublicID, 103, "bad_tenant", types.Of(types.Bool))
 
 	for _, sql := range []string{
-		"CREATE TABLE t (tid tenant_code, id seq_id AUTO_INCREMENT, TENANT KEY (tid), PRIMARY KEY (id))",
+		"CREATE TABLE t (tid tenant_code, id seq_id AUTO_INCREMENT, PRIMARY KEY (id)) TENANT KEY (tid)",
 		"CREATE TABLE events (at event_at, id seq_id, INDEX (at), PRIMARY KEY (id))",
 	} {
 		if _, err := bindIn(t, sql, cat, cat); err != nil {
 			t.Errorf("%s: unexpected error %v", sql, err)
 		}
 	}
-	if _, err := bindIn(t, "CREATE TABLE bad (tid bad_tenant, id INT64, TENANT KEY (tid), PRIMARY KEY (id))", cat, cat); reasonOf(err) != reasons.InvalidRequest {
-		t.Errorf("non-STRING nominal TENANT KEY: got %v, want INVALID_REQUEST", err)
+	for _, sql := range []string{
+		"CREATE TABLE bad (tid bad_tenant, id INT64, PRIMARY KEY (id)) TENANT KEY (tid)",
+		"CREATE TABLE bad (tid plain_code, id INT64, PRIMARY KEY (id)) TENANT KEY (tid)",
+		"CREATE TABLE bad (tid STRING, id INT64, PRIMARY KEY (id)) TENANT KEY (tid)",
+	} {
+		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.InvalidRequest {
+			t.Errorf("%s: got %v, want INVALID_REQUEST", sql, err)
+		}
 	}
 }
 
@@ -146,9 +159,10 @@ func TestCompositeLinkDDLAutoIndexesAndValidation(t *testing.T) {
 	cat.addTable(catalog.PublicID, "parents", parents)
 
 	tenanted := catalog.NewTable(11)
-	_, _ = tenanted.AddColumn("tid", types.Of(types.String))
+	cat.addTenantType(catalog.PublicID, 101, "tenant_code", types.Of(types.String))
+	_, _ = tenanted.AddColumn("tid", types.NominalOf(types.NominalTarget{ID: 101, Schema: "public", Name: "tenant_code", IsTenant: true}, types.Of(types.String)))
 	_, _ = tenanted.AddColumn("id", types.Of(types.Int64))
-	tenanted.TenantColumn = 1
+	tenanted.TenantColumn, tenanted.TenantType = 1, 101
 	_ = tenanted.SetPrimaryKey("_pk", []catalog.ColumnID{2})
 	cat.addTable(catalog.PublicID, "tenanted", tenanted)
 

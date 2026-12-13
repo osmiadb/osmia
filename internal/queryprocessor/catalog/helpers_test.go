@@ -35,6 +35,21 @@ func accounts(t testing.TB, id ObjectID) *Table {
 	return tbl
 }
 
+// withTenant makes the column col of tbl, of the base type of a tenant type,
+// a column of the tenant type typeID, and the tenant column of tbl.
+func withTenant(tbl *Table, col ColumnID, typeID ObjectID) *Table {
+	pos, _ := tbl.ColumnIndex(col)
+	c := &tbl.Columns[pos]
+	c.Type = tenantType(typeID, c.Type)
+	tbl.TenantColumn, tbl.TenantType = col, typeID
+	return tbl
+}
+
+// tenantType returns the tenant type public.t<typeID> over base.
+func tenantType(typeID ObjectID, base types.Type) types.Type {
+	return types.NominalOf(types.NominalTarget{ID: uint64(typeID), Schema: "public", Name: "tenant_type", IsTenant: true}, base)
+}
+
 // composite returns a table with the ID id, with a primary key of three
 // columns of three types:
 //

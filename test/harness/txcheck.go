@@ -1611,7 +1611,7 @@ func tenantValue(c catalog.Column, tn string) (Value, error) {
 	if err != nil {
 		return Value{}, err
 	}
-	v, ok := id.Value(c.Type.Kind())
+	v, ok := id.Value(c.Type.ValueType().Kind())
 	if !ok {
 		return Value{}, fmt.Errorf("no value of the tenant column %s has the tenant ID of the batch", c.Name)
 	}
@@ -1630,12 +1630,10 @@ func sameNominalType(s *syntax.CreateType, nt *catalog.NominalType) error {
 	if !sameType(nt.Base, want) {
 		return fmt.Errorf("the nominal type has base %s in the descriptor, and %s in the statement", nt.Base, want)
 	}
+	if nt.IsTenant != s.Tenant {
+		return fmt.Errorf("the nominal type is a tenant type %t in the descriptor, and %t in the statement", nt.IsTenant, s.Tenant)
+	}
 	return nil
-}
-
-// sameDefinition returns an error when the table t does not match s.
-func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
-	return sameDefinitionWith(s, nil, t, nil)
 }
 
 // sameDefinitionWith returns an error when the table t does not match s (plus
@@ -1645,8 +1643,8 @@ func sameDefinitionWith(s *syntax.CreateTable, alters []*syntax.AlterTable, t *c
 	if t == nil {
 		return errors.New("the entry has no descriptor of the table")
 	}
-	if t.Shared != (len(s.Shares) > 0) {
-		return fmt.Errorf("the descriptor is SHARED %t, and the statement %t", t.Shared, len(s.Shares) > 0)
+	if t.Shared != (s.Scope == syntax.ScopeShared) {
+		return fmt.Errorf("the descriptor is SHARED %t, and the statement %t", t.Shared, s.Scope == syntax.ScopeShared)
 	}
 	if len(t.Columns) != len(s.Columns) {
 		return fmt.Errorf("the descriptor has %d columns, and the statement %d", len(t.Columns), len(s.Columns))
@@ -1695,8 +1693,8 @@ func sameDefinitionWith(s *syntax.CreateTable, alters []*syntax.AlterTable, t *c
 		return fmt.Errorf("the primary key is %v in the descriptor, and %v in the statement", got, pk)
 	}
 	var tenantKey, gotTenant string
-	if len(s.TenantKeys) == 1 {
-		tenantKey = s.TenantKeys[0].Name
+	if s.Scope == syntax.ScopeTenant {
+		tenantKey = s.TenantKey.Name
 	}
 	if t.HasTenant() {
 		i, ok := t.ColumnIndex(t.TenantColumn)

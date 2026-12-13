@@ -185,10 +185,11 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 // table t, with their expressions in the scope sc. It returns the position
 // of each column of set in the columns of t, its expression, and its
 // OPTIONAL item: 1 + the index of the item, or 0 for an assignment without
-// OPTIONAL. SET names each column once. It cannot name the tenant column,
-// whatever its value: the tenant of a row never changes. It cannot name a
-// generated column either: the statement computes it from the row after
-// SET.
+// OPTIONAL. SET names each column once. It cannot name a column of the
+// primary key or the tenant column, whatever its value: the primary key and
+// the tenant of a row never change, so a link that points to a row keeps
+// pointing to it. It cannot name a generated column either: the statement
+// computes it from the row after SET.
 func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, []int, error) {
 	targets, values, items := make([]int, len(set)), make([]*Expr, len(set)), make([]int, len(set))
 	for i, a := range set {
@@ -206,6 +207,10 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 		if t.Def.Columns[pos].ID == t.Def.TenantColumn {
 			//msgcheck:allow the names of a column and a table are allowed in an error
 			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is the column of TENANT KEY of the table %s; the tenant of a row does not change", a.Column.Name, t.Name))
+		}
+		if slices.Contains(t.Def.PrimaryKey.Columns, t.Def.Columns[pos].ID) {
+			//msgcheck:allow the names of a column and a table are allowed in an error
+			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is a column of the primary key of the table %s; the primary key of a row does not change, so delete the row and insert a new one", a.Column.Name, t.Name))
 		}
 		targets[i] = pos
 		check := func() (err error) {

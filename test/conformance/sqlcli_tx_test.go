@@ -58,6 +58,7 @@ func TestSQLScriptRollsBackAnOpenTransaction(t *testing.T) {
 func TestSQLBeginForTenant(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
+	sqlCLI(t, s, "", "-c", createTKString).wantExit(t, 0)
 	sqlCLI(t, s, "", "-c", createInvoices).wantExit(t, 0)
 	sqlCLI(t, s, "", "-c", "BEGIN FOR TENANT 'tenant_1'; INSERT INTO invoices (id, amount) VALUES (1, 10); COMMIT;").wantExit(t, 0)
 	sqlCLI(t, s, "", "--tenant", "tenant_2", "-c", "BEGIN; INSERT INTO invoices (id, amount) VALUES (2, 20); COMMIT;").wantExit(t, 0)

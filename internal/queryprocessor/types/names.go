@@ -47,3 +47,48 @@ func CheckName(objectType, name string) error {
 	}
 	return nil
 }
+
+// TenantIDMaxBytes is the limit of the size of a tenant ID, in bytes.
+const TenantIDMaxBytes = 128
+
+// CheckTenantID returns INVALID_VALUE when s breaks the rule of tenant IDs:
+// 1 to TenantIDMaxBytes bytes, each an ASCII letter, a digit, '.', '_', ':',
+// or '-'. of names s in the message, such as "the field tenant of the
+// request". The message holds no byte of s.
+func CheckTenantID(s, of string) error {
+	if len(s) == 0 {
+		//msgcheck:allow the callers pass names built from constants and the names of objects
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s is empty, and a tenant ID has 1 to %d bytes", of, TenantIDMaxBytes))
+	}
+	if len(s) > TenantIDMaxBytes {
+		//msgcheck:allow the callers pass names built from constants and the names of objects
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s has %d bytes, more than the limit of %d bytes of a tenant ID", of, len(s), TenantIDMaxBytes))
+	}
+	for i := range len(s) {
+		if !tenantIDByte(s[i]) {
+			//msgcheck:allow the callers pass names built from constants and the names of objects
+			return dberr.New(reasons.InvalidValue, fmt.Sprintf("%s has a byte at the position %d that a tenant ID does not allow; a tenant ID has only ASCII letters, digits, '.', '_', ':', and '-'", of, i))
+		}
+	}
+	return nil
+}
+
+// tenantIDByte reports whether a tenant ID can have the byte c.
+func tenantIDByte(c byte) bool {
+	switch {
+	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		return true
+	}
+	return c == '.' || c == '_' || c == ':' || c == '-'
+}
+
+// CheckTenantValue returns INVALID_VALUE when t is a tenant type over STRING,
+// Nullable or not, and v is a STRING that breaks the rule of tenant IDs, as
+// CheckTenantID says. It returns nil for the other types and for NULL. It
+// does not look into the parts of an Array, a Struct, or a Map: Check does.
+func CheckTenantValue(t Type, v Value) error {
+	if t.kind != Nominal || !t.nominal.IsTenant || v.kind != String {
+		return nil
+	}
+	return CheckTenantID(v.s, "a value of the tenant type "+t.nominal.FullName())
+}

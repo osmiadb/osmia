@@ -84,9 +84,10 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 	// generated column, JSON, Array/Struct/Map, and REF; target table for REF;
 	// shared table; and a stream for EMIT.
 	ddl := []Step{
-		step("CREATE TABLE orgs (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE orgs (tn tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 		step("CREATE TABLE items (" +
-			"tn STRING, " +
+			"tn tk_string, " +
 			"id INT64, " +
 			"code STRING, " +
 			"score INT64, " +
@@ -96,25 +97,23 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 			"attrs Map(STRING, STRING), " +
 			"org_id Nullable(INT64), " +
 			"city STRING AS (meta.city) STORED, " +
-			"TENANT KEY (tn), " +
 			"PRIMARY KEY (id), " +
 			"UNIQUE (code), " +
 			"CHECK (score >= 0), " +
 			"INDEX (city), " +
 			"INDEX (tags), " +
-			"LINK org (org_id) TO orgs)"),
+			"LINK org (org_id) TO orgs) TENANT KEY (tn)"),
 		step("CREATE TABLE ledger (" +
-			"tn STRING, " +
+			"tn tk_string, " +
 			"id INT64, " +
 			"amt DECIMAL(12, 2), " +
 			"ratio FLOAT64, " +
 			"span INTERVAL, " +
 			"org_id Nullable(INT64), " +
-			"TENANT KEY (tn), " +
 			"PRIMARY KEY (id), " +
 			"INDEX (amt), " +
 			"INDEX (ratio), " +
-			"LINK org (org_id) TO orgs)"),
+			"LINK org (org_id) TO orgs) TENANT KEY (tn)"),
 		step("CREATE TABLE shared_kv (k STRING, v Nullable(INT64), PRIMARY KEY (k))"),
 		step("CREATE STREAM alerts"),
 		step("CREATE CONSUMER alerts_worker ON alerts"),
@@ -1161,8 +1160,9 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	if err := cluster.ddl(tb,
 		step("CREATE TABLE f_orgs (id INT64, name STRING, tier INT64, PRIMARY KEY (id), INDEX (tier))"),
 		step("CREATE TABLE f_items (id INT64, code Nullable(STRING), score Nullable(INT64), amt Nullable(DECIMAL(10, 2)), city Nullable(STRING), tags Array(STRING), g Nullable(INT64) AS (CASE WHEN score IS NULL THEN NULL ELSE score * 2 END) STORED, org_id Nullable(INT64), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), INDEX (tags), LINK org (org_id) TO f_orgs)"),
-		step("CREATE TABLE f_t_orgs (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
-		step("CREATE TABLE f_t_items (tn STRING, id INT64, code Nullable(STRING), score Nullable(INT64), city Nullable(STRING), org_id Nullable(INT64), TENANT KEY (tn), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), LINK org (org_id) TO f_t_orgs)"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE f_t_orgs (tn tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		step("CREATE TABLE f_t_items (tn tk_string, id INT64, code Nullable(STRING), score Nullable(INT64), city Nullable(STRING), org_id Nullable(INT64), PRIMARY KEY (id), UNIQUE (code), INDEX (score), INDEX (city), LINK org (org_id) TO f_t_orgs) TENANT KEY (tn)"),
 		step("CREATE STREAM f_stream"),
 		step("CREATE CONSUMER f_worker ON f_stream"),
 	); err != nil {
@@ -1541,10 +1541,10 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 						idVal+100, scoreVal, cityVal,
 					)))
 				}
-			case 3: // Shared KV PK-moving UPDATE chain inside one Tx.
+			case 3: // Shared KV INSERT then UPDATE of the same row inside one Tx.
 				_ = cluster.execShared(t,
 					step(fmt.Sprintf("INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (%d, 'mv_%d', %d, 0.00, %s, ARRAY['m'], 1) ON CONFLICT (id) DO NOTHING", idVal+200, idVal, scoreVal, cityVal)),
-					step(fmt.Sprintf("UPDATE f_items SET id = %d, score = %d WHERE id = %d", idVal+300, scoreVal+5, idVal+200)),
+					step(fmt.Sprintf("UPDATE f_items SET score = %d WHERE id = %d", scoreVal+5, idVal+200)),
 				)
 			case 4: // Tenant KV INSERT / UPDATE / DELETE (including LINK delete attempt).
 				if arg&1 == 0 {

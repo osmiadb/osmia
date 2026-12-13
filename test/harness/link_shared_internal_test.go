@@ -123,17 +123,18 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 	// 1. Setup marker tables, nominal types, composite LINK tables, and SHARED table.
 	add(ddl(1,
 		createMarkerTable,
+		createTenantType,
 		createTenantMarkerTable,
 		"CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))",
 		"CREATE TYPE nom_id AS INT64",
 		"CREATE TABLE nom_p (id INT64, label STRING, PRIMARY KEY (id))",
 		"CREATE TABLE nom_c (id INT64, pid Nullable(INT64), PRIMARY KEY (id), LINK p (pid) TO nom_p)",
-		"CREATE TABLE cp (g STRING, a INT64, b INT64, rank Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (a, b), INDEX (rank))",
-		"CREATE TABLE cp2 (g STRING, a INT64, c INT64, label STRING, TENANT KEY (g), PRIMARY KEY (a, c))",
-		"CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO cp, LINK l2 (a, c) TO cp2)",
-		"CREATE TABLE cc_pk (g STRING, a INT64, b INT64, seq INT64, w STRING, TENANT KEY (g), PRIMARY KEY (a, b, seq), LINK lp (a, b) TO cp)",
-		"CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, SHARED, PRIMARY KEY (k), INDEX (v))",
-		"CREATE TABLE tn_sh_out (g STRING, k INT64, cfg_k INT64, seen_v INT64, w STRING, TENANT KEY (g), PRIMARY KEY (k))",
+		"CREATE TABLE cp (g h_tenant, a INT64, b INT64, rank Nullable(INT64), w STRING, PRIMARY KEY (a, b), INDEX (rank)) TENANT KEY (g)",
+		"CREATE TABLE cp2 (g h_tenant, a INT64, c INT64, label STRING, PRIMARY KEY (a, c)) TENANT KEY (g)",
+		"CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO cp, LINK l2 (a, c) TO cp2) TENANT KEY (g)",
+		"CREATE TABLE cc_pk (g h_tenant, a INT64, b INT64, seq INT64, w STRING, PRIMARY KEY (a, b, seq), LINK lp (a, b) TO cp) TENANT KEY (g)",
+		"CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k), INDEX (v)) SHARED",
+		"CREATE TABLE tn_sh_out (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 	), OK)
 
 	// 2. Populate Shard 0 tables + zero-rewrite multi-table LINK SET DATA TYPE migration.
@@ -269,7 +270,7 @@ func TestCheckTransactionsDetectsStaleSharedRead(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
@@ -308,7 +309,7 @@ func TestCheckSharedIsolationDetectsAcceptedTenantWriteAndNonSharedRead(t *testi
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE priv_t (k INT64, v INT64, PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", probe: true, minLatestCatalog: true, steps: []Step{
@@ -354,11 +355,12 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TYPE nom_x AS INT64"},
 			{SQL: "CREATE TABLE nom_tbl (id nom_x, PRIMARY KEY (id))"},
-			{SQL: "CREATE TABLE cp (g STRING, a INT64, b INT64, TENANT KEY (g), PRIMARY KEY (a, b))"},
-			{SQL: "CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), TENANT KEY (g), PRIMARY KEY (id), LINK l1 (a, b) TO cp)"},
+			{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, PRIMARY KEY (a, b)) TENANT KEY (g)"},
+			{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), PRIMARY KEY (id), LINK l1 (a, b) TO cp) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 			{SQL: "INSERT INTO cp (a, b) VALUES (1, 2)"},
@@ -376,7 +378,8 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		return out
 	}
 
-	// Find descriptor keys for nom_x, nom_tbl, and cp.
+	// Find descriptor keys for nom_x, the only nominal type that is not a
+	// tenant type, and cp.
 	var nomTypeKey, cpTableKey string
 	var nomTypeID, cpTableID catalog.ObjectID
 	var origNT *catalog.NominalType
@@ -395,7 +398,9 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		}
 		switch d := d.(type) {
 		case *catalog.NominalType:
-			nomTypeKey, nomTypeID, origNT = k, id, d
+			if !d.IsTenant {
+				nomTypeKey, nomTypeID, origNT = k, id, d
+			}
 		case *catalog.Table:
 			if len(d.PrimaryKey.Columns) == 2 && d.HasTenant() {
 				cpTableKey, cpTableID, cpColID = k, id, d.Columns[0].ID
@@ -624,9 +629,10 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 		reqs := []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 				{SQL: createMarkerTable},
+				{SQL: createTenantType},
 				{SQL: createTenantMarkerTable},
-				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 				step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
@@ -684,9 +690,10 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 		reqs := []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 				{SQL: createMarkerTable},
+				{SQL: createTenantType},
 				{SQL: createTenantMarkerTable},
-				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 				step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
@@ -733,8 +740,9 @@ func TestExprCheckDetectsSpuriousNotNullFailure(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), TENANT KEY (g), PRIMARY KEY (id))"},
+			{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), PRIMARY KEY (id)) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 			{SQL: "INSERT INTO cc (id, a) VALUES (1, 0), (2, NULL)"},
@@ -940,10 +948,11 @@ func TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit(t *testing.T
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))"},
-			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
@@ -1008,16 +1017,17 @@ func TestNoOpMetaDDLNotTreatedAsEpochBoundary(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, key: ddlMarkerKey(3), steps: []Step{
-			{SQL: "CREATE TABLE IF NOT EXISTS sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE IF NOT EXISTS sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
@@ -1171,9 +1181,10 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, SHARED, PRIMARY KEY (k))"},
-			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
+			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 			{SQL: "CREATE TABLE alta (k INT64, w STRING, PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
@@ -1469,9 +1480,10 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, SHARED, PRIMARY KEY (k))"},
-			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
+			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 			step("INSERT INTO sh_cfg (k, v, tag) VALUES ($p1, $p2, $p3)", i(1), i(20), s("init")),
@@ -1788,9 +1800,10 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 			reqs := []txOp{
 				{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 					{SQL: createMarkerTable},
+					{SQL: createTenantType},
 					{SQL: createTenantMarkerTable},
-					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-					{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 				}},
 				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
@@ -1857,9 +1870,10 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
@@ -1938,9 +1952,10 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
-			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(0), i(1), i(20)),
@@ -2041,10 +2056,11 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 			reqs := []txOp{
 				{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 					{SQL: createMarkerTable},
+					{SQL: createTenantType},
 					{SQL: createTenantMarkerTable},
-					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-					{SQL: "CREATE TABLE sh_b (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
-					{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
+					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+					{SQL: "CREATE TABLE sh_b (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
+					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
 				}},
 				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(1), i(20)),

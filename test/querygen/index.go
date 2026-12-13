@@ -189,6 +189,10 @@ var indexNominalTypes = []struct {
 	{"ig_str", "STRING"},
 }
 
+// indexTenantType is the tenant type of the column tenant_id of the tables of
+// a tenanted IndexGen.
+const indexTenantType = "ig_tenant"
+
 // icol is a column of a generated table besides its links.
 type icol struct {
 	name string
@@ -585,6 +589,9 @@ func (g *IndexGen) Create() []Twin {
 	for _, nt := range indexNominalTypes {
 		out = append(out, Twin{Indexed: "CREATE TYPE IF NOT EXISTS " + nt.name + " AS " + nt.base})
 	}
+	if g.tenanted {
+		out = append(out, Twin{Indexed: "CREATE TENANT TYPE IF NOT EXISTS " + indexTenantType + " AS STRING"})
+	}
 	for i, tb := range g.tables {
 		name := g.tableName(i)
 		letters := []byte("bcdefghjkmnpqrstvwxyz")
@@ -596,7 +603,7 @@ func (g *IndexGen) Create() []Twin {
 		}
 		var defs []pair
 		if g.tenanted {
-			defs = append(defs, both("tenant_id STRING"), both("TENANT KEY (tenant_id)"))
+			defs = append(defs, both("tenant_id "+indexTenantType))
 		}
 		for _, c := range icols {
 			def := c.name + " " + columnType(c)
@@ -625,7 +632,11 @@ func (g *IndexGen) Create() []Twin {
 		for _, k := range tb.indexes {
 			defs = append(defs, pair{"INDEX (" + k + ")", ""})
 		}
-		create := cat(both("CREATE TABLE "), name, both(" ("), joinSkipEmpty(defs), both(")"))
+		scope := ""
+		if g.tenanted {
+			scope = " TENANT KEY (tenant_id)"
+		}
+		create := cat(both("CREATE TABLE "), name, both(" ("), joinSkipEmpty(defs), both(")"+scope))
 		out = append(out, Twin{Indexed: create[0], Plain: create[1]})
 	}
 	return out
@@ -1044,8 +1055,8 @@ func (g *IndexGen) pkWhere(i int, row *irow) string {
 }
 
 // Write returns a statement that changes the rows of both sets: an UPDATE
-// of one row that changes the values of its keys, typed/nominal columns, and
-// links, a DELETE of one row that no link names, an UPSERT, or an UPDATE or
+// of one row that changes the values of its unique keys, typed/nominal
+// columns, and links outside its primary key, a DELETE of one row that no link names, an UPSERT, or an UPDATE or
 // DELETE whose generated condition chooses its rows.
 func (g *IndexGen) Write() Twin {
 	g.names = 0
@@ -1087,7 +1098,7 @@ func (g *IndexGen) Write() Twin {
 		if g.r.IntN(2) == 0 {
 			sets = append(sets, "tags = "+g.ints(), "names = "+g.strs(), "ntags = "+g.nomInts(), "rec = "+g.nomStructValue(), "nmap = "+g.nomMapValue())
 		}
-		if g.r.IntN(2) == 0 && (len(tb.pkIdx) == 1 || !g.referenced(i, row)) {
+		if g.r.IntN(2) == 0 && len(tb.pkIdx) == 1 {
 			g.fillLinkCols(i, row)
 			for _, lc := range tb.linkCols {
 				sets = append(sets, lc.name+" = "+keyText(row.colVals[lc.name]))
@@ -2468,12 +2479,12 @@ func (g *IndexGen) CreateShared() []Twin {
 	}
 	out = append(out,
 		Twin{
-			Indexed: "CREATE TABLE i_sh_plans (id ig_i64, tier Nullable(ig_str), code STRING, weight INT64, SHARED, PRIMARY KEY (id), INDEX (tier), INDEX (code), INDEX (weight))",
-			Plain:   "CREATE TABLE p_sh_plans (id ig_i64, tier Nullable(ig_str), code STRING, weight INT64, SHARED, PRIMARY KEY (id))",
+			Indexed: "CREATE TABLE i_sh_plans (id ig_i64, tier Nullable(ig_str), code STRING, weight INT64, PRIMARY KEY (id), INDEX (tier), INDEX (code), INDEX (weight)) SHARED",
+			Plain:   "CREATE TABLE p_sh_plans (id ig_i64, tier Nullable(ig_str), code STRING, weight INT64, PRIMARY KEY (id)) SHARED",
 		},
 		Twin{
-			Indexed: "CREATE TABLE i_sh_items (id INT64, plan_id Nullable(ig_i64), tag Nullable(STRING), score INT64, SHARED, PRIMARY KEY (id), LINK plan_lnk (plan_id) TO i_sh_plans, INDEX (tag), INDEX (score))",
-			Plain:   "CREATE TABLE p_sh_items (id INT64, plan_id Nullable(ig_i64), tag Nullable(STRING), score INT64, SHARED, PRIMARY KEY (id))",
+			Indexed: "CREATE TABLE i_sh_items (id INT64, plan_id Nullable(ig_i64), tag Nullable(STRING), score INT64, PRIMARY KEY (id), LINK plan_lnk (plan_id) TO i_sh_plans, INDEX (tag), INDEX (score)) SHARED",
+			Plain:   "CREATE TABLE p_sh_items (id INT64, plan_id Nullable(ig_i64), tag Nullable(STRING), score INT64, PRIMARY KEY (id)) SHARED",
 		},
 	)
 	return out

@@ -255,7 +255,11 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		if vt.Kind() == 0 {
 			panic(fmt.Sprintf("cast: the unresolved nominal type %s has no value of JSON", t))
 		}
-		return fromJSON(dec, vt)
+		v, err := fromJSON(dec, vt)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return v, types.CheckTenantValue(t, v)
 	}
 	// The other kinds have no value of JSON: jsonable refuses them.
 	//exhaustive:ignore
@@ -390,12 +394,16 @@ func jsonMap(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		tok, err := dec.ReadToken()
 		mustRead(err)
 		// The token holds the key only until the next read.
-		key := tok.String()
+		// The token holds the key only until the next read.
+		k := types.StringValue(tok.String())
+		if err := types.CheckTenantValue(t.Key(), k); err != nil {
+			return types.Value{}, within(err, "the key of the member "+strconv.Itoa(i)+" of the object")
+		}
 		v, err := fromJSON(dec, t.Value())
 		if err != nil {
 			return types.Value{}, within(err, "the value of the member "+strconv.Itoa(i)+" of the object")
 		}
-		keys = append(keys, types.StringValue(key))
+		keys = append(keys, k)
 		values = append(values, v)
 	}
 	_, err = dec.ReadToken()

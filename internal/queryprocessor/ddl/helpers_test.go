@@ -58,6 +58,7 @@ func (m *memTxn) Put(key, value []byte)                   { m.keys[string(key)] 
 func (m *memTxn) Delete(key []byte)                       { delete(m.keys, string(key)) }
 func (m *memTxn) DeleteRange(_, _ []byte)                 {}
 func (m *memTxn) CatalogBytes() (int64, error)            { return catalog.Scan(m.scan).Bytes() }
+func (m *memTxn) TenantTypes() (int, error)               { return catalog.Scan(m.scan).TenantTypes() }
 func (m *memTxn) Lookup(key []byte) ([]byte, bool, error) { return m.get(key) }
 
 // wantReason fails the test when err is not the error want of the list.

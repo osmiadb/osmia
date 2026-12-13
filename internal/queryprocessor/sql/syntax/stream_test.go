@@ -17,6 +17,7 @@ func TestStreamStatements(t *testing.T) {
 		},
 		{"CREATE STREAM if", "(create-stream if)"},
 		{"CREATE STREAM s (a = $p1, b = f(1))", "(create-stream s (settings a = $p1, b = (call f 1)))"},
+		{"CREATE STREAM s (w workspace_id, n INT64) TENANT KEY (w) WITH (max_age = '1 day')", "(create-stream s (column w (named workspace_id)) (column n INT64) (tenant-key w) (with (settings max_age = '1 day')))"},
 		{
 			"CREATE STREAM IF NOT EXISTS billing.invoice_paid (invoice_id billing.invoice_id, amount DECIMAL(12, 2), paid_at TIMESTAMP DEFAULT NOW(), CHECK (amount >= 0)) WITH (retention = 'LIMITS', max_age = '7 days')",
 			"(create-stream if-not-exists billing.invoice_paid (column invoice_id (named billing.invoice_id)) (column amount (DECIMAL 12 2)) (column paid_at TIMESTAMP (default (call NOW))) (check (>= amount 0)) (with (settings retention = 'LIMITS', max_age = '7 days')))",

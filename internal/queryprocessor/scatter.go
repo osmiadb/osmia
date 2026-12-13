@@ -647,6 +647,7 @@ func (b *metaBindView) Require(txn.Precondition)                                
 func (b *metaBindView) Truncated(*catalog.Table, tenant.Key)                     { b.mv.wroteOnce() }
 func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.Key) bool           { return false }
 func (b *metaBindView) CatalogBytes() (int64, error)                             { b.mv.wroteOnce(); return 0, b.mv.wrote() }
+func (b *metaBindView) TenantTypes() (int, error)                                { b.mv.wroteOnce(); return 0, b.mv.wrote() }
 func (b *metaBindView) NewObjectID() (catalog.ObjectID, error) {
 	b.mv.wroteOnce()
 	return 0, b.mv.wrote()
@@ -1766,6 +1767,7 @@ func (mv *MultiView) DeleteRow([]byte, txn.Rows)             { mv.wroteOnce() }
 func (mv *MultiView) DeleteRange([]byte, []byte)             { mv.wroteOnce() }
 func (mv *MultiView) DeleteRanges(txn.Ranges) error          { mv.wroteOnce(); return mv.wrote() }
 func (mv *MultiView) CatalogBytes() (int64, error)           { mv.wroteOnce(); return 0, mv.wrote() }
+func (mv *MultiView) TenantTypes() (int, error)              { mv.wroteOnce(); return 0, mv.wrote() }
 func (mv *MultiView) Wrote([]byte) bool                      { return false }
 func (mv *MultiView) NewObjectID() (catalog.ObjectID, error) { mv.wroteOnce(); return 0, mv.wrote() }
 func (mv *MultiView) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {

@@ -755,7 +755,7 @@ func kindFromTypeName(t *testing.T, typeName string) rangegen.Kind {
 	switch {
 	case s == "INT64" || s == "p_id" || s == "public.p_id":
 		return rangegen.Int64
-	case s == "STRING":
+	case s == "STRING" || s == "public.rg_tenant":
 		return rangegen.String
 	case strings.HasPrefix(s, "DECIMAL("):
 		return rangegen.Decimal

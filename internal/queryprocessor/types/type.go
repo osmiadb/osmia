@@ -61,11 +61,14 @@ type Type struct {
 // NominalTarget identifies a nominal scalar type: its object ID, namespace
 // name, and type name. Two resolved nominal types are the same type when their
 // IDs match; unresolved nominal types (ID == 0, parsed without a catalog)
-// compare by Schema and Name.
+// compare by Schema and Name. IsTenant is true for a tenant type, which
+// CREATE TENANT TYPE defines: each value of a tenant type over STRING
+// follows the rule of tenant IDs.
 type NominalTarget struct {
-	ID     uint64
-	Schema string
-	Name   string
+	ID       uint64
+	Schema   string
+	Name     string
+	IsTenant bool
 }
 
 // FullName returns "<schema>.<name>", or "<name>" when Schema is empty.

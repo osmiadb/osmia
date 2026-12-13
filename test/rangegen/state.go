@@ -61,7 +61,7 @@ type WriteFootprint struct {
 	Ranges []WriteRange
 }
 
-// MutationKind enumerates all 7 Tx B DML mutation classes.
+// MutationKind enumerates all 6 Tx B DML mutation classes.
 type MutationKind int
 
 const (
@@ -70,7 +70,6 @@ const (
 	MutUpdateUnindexed
 	MutUpdateIndexedCol
 	MutUpdateUniqueCol
-	MutUpdateMovePK
 	MutTruncateTable
 )
 
@@ -87,8 +86,6 @@ func (k MutationKind) String() string {
 		return "MutUpdateIndexedCol"
 	case MutUpdateUniqueCol:
 		return "MutUpdateUniqueCol"
-	case MutUpdateMovePK:
-		return "MutUpdateMovePK"
 	case MutTruncateTable:
 		return "MutTruncateTable"
 	default:
@@ -96,7 +93,7 @@ func (k MutationKind) String() string {
 	}
 }
 
-// AllMutationKinds returns all 7 Tx B mutation classes in canonical order.
+// AllMutationKinds returns all 6 Tx B mutation classes in canonical order.
 func AllMutationKinds() []MutationKind {
 	return []MutationKind{
 		MutInsert,
@@ -104,7 +101,6 @@ func AllMutationKinds() []MutationKind {
 		MutUpdateUnindexed,
 		MutUpdateIndexedCol,
 		MutUpdateUniqueCol,
-		MutUpdateMovePK,
 		MutTruncateTable,
 	}
 }
@@ -340,14 +336,14 @@ func (db *ShadowDB) ApplyMutation(m Mutation) (WriteFootprint, error) {
 		}
 		old := existing.Clone()
 		// Check incoming REF links (excluding self-reference to the deleted row itself).
-		if err := db.checkIncomingRemoved(m.Tenant, t, old, nil); err != nil {
+		if err := db.checkIncomingRemoved(m.Tenant, t, old); err != nil {
 			return WriteFootprint{}, err
 		}
 		ts := db.Table(m.Tenant, m.Table)
 		ts.Rows = slices.Delete(ts.Rows, idx, idx+1)
 		return writeFootprintChange(t, m.Tenant, &old, nil), nil
 
-	case MutUpdateUnindexed, MutUpdateIndexedCol, MutUpdateUniqueCol, MutUpdateMovePK:
+	case MutUpdateUnindexed, MutUpdateIndexedCol, MutUpdateUniqueCol:
 		idx, existing := db.FindByPK(m.Tenant, m.Table, m.OldPK)
 		if idx < 0 {
 			return WriteFootprint{}, fmt.Errorf("update %s: row %v not found", m.Table, m.OldPK)
@@ -362,13 +358,8 @@ func (db *ShadowDB) ApplyMutation(m Mutation) (WriteFootprint, error) {
 		if t.HasTenant {
 			next.Values[t.TenantCol] = StrVal(m.Tenant)
 		}
-		oldPK := ExtractPK(t, old.Values)
-		newPK := ExtractPK(t, next.Values)
-		moved := !TuplesEqual(oldPK, newPK)
-		if moved {
-			if dupIdx, _ := db.FindByPK(m.Tenant, m.Table, newPK); dupIdx >= 0 {
-				return WriteFootprint{}, fmt.Errorf("update %s: target PK %v already exists", m.Table, newPK)
-			}
+		if newPK := ExtractPK(t, next.Values); !TuplesEqual(ExtractPK(t, old.Values), newPK) {
+			return WriteFootprint{}, fmt.Errorf("update %s: the update changes the primary key to %v, which an update does not change", m.Table, newPK)
 		}
 		ts := db.Table(m.Tenant, m.Table)
 		for _, u := range t.Uniques {
@@ -388,11 +379,6 @@ func (db *ShadowDB) ApplyMutation(m Mutation) (WriteFootprint, error) {
 		// Tentatively update row so self-REF checks see the post-update state.
 		saved := ts.Rows[idx]
 		ts.Rows[idx] = next
-		if moved {
-			slices.SortFunc(ts.Rows, func(a, b ShadowRow) int {
-				return CompareTuple(ExtractPK(t, a.Values), ExtractPK(t, b.Values))
-			})
-		}
 		// Check forward REFs.
 		for _, col := range t.RefColumns() {
 			v := next.Values[col]
@@ -401,26 +387,8 @@ func (db *ShadowDB) ApplyMutation(m Mutation) (WriteFootprint, error) {
 			}
 			target := t.Columns[col].RefTarget
 			if fIdx, _ := db.FindByPK(m.Tenant, target, []Value{v}); fIdx < 0 {
-				// Restore on error.
-				curIdx, _ := db.FindByPK(m.Tenant, m.Table, newPK)
-				ts.Rows[curIdx] = saved
-				if moved {
-					slices.SortFunc(ts.Rows, func(a, b ShadowRow) int {
-						return CompareTuple(ExtractPK(t, a.Values), ExtractPK(t, b.Values))
-					})
-				}
+				ts.Rows[idx] = saved
 				return WriteFootprint{}, fmt.Errorf("reference violation on %s.%s -> %s(%v)", m.Table, t.Columns[col].Name, target, v)
-			}
-		}
-		// Check incoming REFs when PK moved.
-		if moved {
-			if err := db.checkIncomingRemoved(m.Tenant, t, old, &next); err != nil {
-				curIdx, _ := db.FindByPK(m.Tenant, m.Table, newPK)
-				ts.Rows[curIdx] = saved
-				slices.SortFunc(ts.Rows, func(a, b ShadowRow) int {
-					return CompareTuple(ExtractPK(t, a.Values), ExtractPK(t, b.Values))
-				})
-				return WriteFootprint{}, err
 			}
 		}
 		return writeFootprintChange(t, m.Tenant, &old, &next), nil
@@ -444,7 +412,7 @@ func (db *ShadowDB) ApplyMutation(m Mutation) (WriteFootprint, error) {
 	}
 }
 
-func (db *ShadowDB) checkIncomingRemoved(ten string, t *TableDef, old ShadowRow, replacement *ShadowRow) error {
+func (db *ShadowDB) checkIncomingRemoved(ten string, t *TableDef, old ShadowRow) error {
 	if len(t.Incoming) == 0 {
 		return nil
 	}
@@ -452,7 +420,7 @@ func (db *ShadowDB) checkIncomingRemoved(ten string, t *TableDef, old ShadowRow,
 	for _, in := range t.Incoming {
 		childState := db.Table(ten, in.Table)
 		for _, row := range childState.Rows {
-			if in.Table == t.Name && replacement == nil && row.RowID == old.RowID && TuplesEqual(ExtractPK(t, row.Values), ExtractPK(t, old.Values)) {
+			if in.Table == t.Name && row.RowID == old.RowID && TuplesEqual(ExtractPK(t, row.Values), ExtractPK(t, old.Values)) {
 				continue
 			}
 			if !row.Values[in.ColPos].Null && row.Values[in.ColPos].Equal(oldKeyVal) {
@@ -474,7 +442,7 @@ func hasAnyNull(vs []Value) bool {
 
 // writeFootprintChange computes the EXACT physical KV write-set for a row
 // insertion (old == nil), deletion (next == nil), or same-tenant update (both
-// non-nil, including PK-move with RowID reuse and zero unchanged bitmap writes).
+// non-nil, with zero unchanged bitmap writes).
 func writeFootprintChange(t *TableDef, ten string, old, next *ShadowRow) WriteFootprint {
 	var fp WriteFootprint
 	add := func(wk WriteKey) { fp.Keys = append(fp.Keys, wk) }

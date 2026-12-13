@@ -162,7 +162,7 @@ func probeDistinctTenants(t *testing.T, s *osmiaServer, cl *client, want int) []
 // the shard_id observed for each tenant.
 func probeDistinctTenantsWithShards(t *testing.T, s *osmiaServer, cl *client, want int) ([]string, []string) {
 	t.Helper()
-	if _, err := cl.rawTx(t.Context(), sqlBatch("CREATE TABLE _shard_probe (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE _shard_probe (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")); err != nil {
 		t.Fatalf("create _shard_probe: %v", err)
 	}
 	defer func() {
@@ -200,7 +200,7 @@ func probeDistinctTenantsWithShards(t *testing.T, s *osmiaServer, cl *client, wa
 // on server s using only black-box RPCs and /metrics.
 func probeSameShardTenants(t *testing.T, s *osmiaServer, cl *client, want int) []string {
 	t.Helper()
-	if _, err := cl.rawTx(t.Context(), sqlBatch("CREATE TABLE _same_shard_probe (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE _same_shard_probe (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")); err != nil {
 		t.Fatalf("create _same_shard_probe: %v", err)
 	}
 	defer func() {

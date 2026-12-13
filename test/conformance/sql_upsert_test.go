@@ -14,7 +14,7 @@ import (
 
 // The table of the example of upsert: a counter for each name in each
 // tenant.
-const createCounters = "CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, TENANT KEY (tenant_id), PRIMARY KEY (name))"
+const createCounters = "CREATE TABLE counters (tenant_id tk_string, name STRING, value INT64, PRIMARY KEY (name)) TENANT KEY (tenant_id)"
 
 // upsertCounter adds excluded.value to the counter of its name, or inserts
 // the counter, and returns its value.
@@ -52,7 +52,7 @@ func TestAnUpsertInsertsARowOrChangesTheRowOfItsKey(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createCounters))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createCounters))
 			for _, want := range []int64{1, 2} {
 				checkResult(t, "the upsert of the counter a of t1", cl.batchIn(t, "t1", sqlStep(upsertCounter, stringValue("t1"), stringValue("a")))[0], valueColumn, int64Rows(want), true)
 			}
@@ -142,11 +142,10 @@ func TestAnUpsertFindsTheRowOfAUniqueConstraint(t *testing.T) {
 // The row that DO UPDATE writes keeps the rules of the table, as the row of
 // UPDATE does: each generated column gets the value of its expression for
 // the row after SET, a CHECK constraint holds for the row, a link names a
-// row that exists, and a row that a link names keeps its key. The row that
+// row that exists, and SET does not change the primary key. The row that
 // the statement would insert has the values of its generated columns too,
 // which excluded reads. EXPLAIN shows the reads of the checks of the links:
-// the target of each link, and, when DO UPDATE changes the primary key,
-// the rows that point to the row.
+// the target of each link.
 func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -167,8 +166,8 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 			cl.fails(t, wantReferenceViolation("public.stock", "shelf_link"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (2, 9, 20, 3) ON CONFLICT (id) DO NOTHING"))
 			cl.batch(t, sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 9, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = 7"))
 
-			cl.fails(t, wantLinked("public.stock.shelf_link"), sqlStep("INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3"))
-			cl.batch(t, sqlStep("INSERT INTO shelves (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 3"))
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("INSERT INTO shelves (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 3"))
+			cl.batch(t, sqlStep("DELETE FROM shelves WHERE id = 1"), sqlStep("INSERT INTO shelves (id) VALUES (3)"))
 
 			want := []*osmiav1.Row{values(int64Value(1), int64Value(2), int64Value(7), int64Value(70))}
 			cl.checkBoth(t, "SELECT id, shelf, qty, total FROM stock", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "shelf", Type: "INT64"}, {Name: "qty", Type: "INT64"}, {Name: "total", Type: "INT64"}}, want, false)
@@ -186,7 +185,6 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 			}{
 				{"EXPLAIN INSERT INTO stock (id, shelf, price, qty) VALUES (1, 2, 20, 3) ON CONFLICT (id) DO NOTHING", []*osmiav1.Row{target}},
 				{"EXPLAIN INSERT INTO stock (id, shelf, price, qty) VALUES (1, 2, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = 1", []*osmiav1.Row{target}},
-				{"EXPLAIN INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3", []*osmiav1.Row{check("stock", "INDEX", "shelf", "shelf")}},
 			} {
 				cl.checkBoth(t, q.sql, nil, explainColumns, q.want, true)
 			}
@@ -234,11 +232,11 @@ func TestAnUpsertChecksItsConflictTargetAndItsSet(t *testing.T) {
 			cl.batch(t,
 				sqlStep("INSERT INTO pairs (a, b, c) VALUES (1, 2, 3)"),
 				sqlStep("INSERT INTO pairs (a, b, c) VALUES (2, 1, 3) ON CONFLICT (c) DO UPDATE SET c = pairs.c + excluded.c"),
-				sqlStep("INSERT INTO pairs (a, b, c) VALUES (1, 2, 0) ON CONFLICT (b, a) DO UPDATE SET b = 5"),
+				sqlStep("INSERT INTO pairs (a, b, c) VALUES (1, 2, 0) ON CONFLICT (b, a) DO UPDATE SET c = 10"),
 				sqlStep("INSERT INTO excluded (id, n) VALUES (1, 2) ON CONFLICT (id) DO NOTHING"),
 			)
 			cl.checkBoth(t, "SELECT a, b, c, d FROM pairs", nil, []*osmiav1.Column{{Name: "a", Type: "INT64"}, {Name: "b", Type: "INT64"}, {Name: "c", Type: "INT64"}, {Name: "d", Type: "INT64"}},
-				[]*osmiav1.Row{values(int64Value(1), int64Value(5), int64Value(6), int64Value(7))}, false)
+				[]*osmiav1.Row{values(int64Value(1), int64Value(2), int64Value(10), int64Value(11))}, false)
 		},
 	})
 }

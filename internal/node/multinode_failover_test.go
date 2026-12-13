@@ -35,8 +35,9 @@ func (c *simCluster) groupOf(id string) *journaltest.Group {
 func (c *simCluster) createTables(p *queryprocessor.Processor, ta tenant.Key) {
 	c.t.Helper()
 	c.mustDDL(p,
-		"CREATE TABLE kv (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))",
-		"CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
+		"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE kv (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
+		"CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
 	c.mustExec(p, ta, "INSERT INTO kv (id, v) VALUES (1, 10)")
 	c.mustExec(p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 100)")
 }

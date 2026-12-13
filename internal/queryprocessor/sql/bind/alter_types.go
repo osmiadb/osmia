@@ -69,12 +69,16 @@ type typeChange struct {
 	// nominalSwitch is true when switching between a nominal type M and its
 	// exact base scalar type B without changing Nullable.
 	nominalSwitch bool
+	// addsTenantRule is true when the change makes a STRING column a column
+	// of a tenant type over STRING, whose values follow the rule of tenant
+	// IDs.
+	addsTenantRule bool
 }
 
 // class returns the class of the change: a change that needs the rows
 // checked runs in the background.
 func (c typeChange) class() alterClass {
-	if c.refusesNull {
+	if c.refusesNull || c.addsTenantRule {
 		return background
 	}
 	return immediate
@@ -109,6 +113,7 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", col.Name, full, from, to))
 		}
 		base, c.nominalSwitch = t, true
+		c.addsTenantRule = t.NominalTarget().IsTenant && f.Kind() == types.String
 	default:
 		//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
 		return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes the type %s of the column %s of the table %s to %s, which needs a conversion of the values; add a column AS (CAST(...)) STORED, and swap the columns after it is filled", from, col.Name, full, to))
@@ -124,9 +129,10 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 }
 
 // setDataType binds ALTER COLUMN <column> SET DATA TYPE <type>. The change
-// of the type is one of typeChange, of its class. A column of the primary
-// key, of TENANT KEY, or with AUTO_INCREMENT does not come
-// to allow NULL, which fails with INVALID_REQUEST. The type of the column
+// of the type is one of typeChange, of its class. The type of the column of
+// TENANT KEY does not change, and a column of the primary key or with
+// AUTO_INCREMENT does not come to allow NULL, which fail with
+// INVALID_REQUEST. The type of the column
 // of the primary key that a REF points to does not change, which fails with
 // DEPENDENTS_EXIST. A REF that turns into the type of its key loses its key
 // and its place among the links that point to its target. A REF that stops
@@ -137,6 +143,10 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 		return err
 	}
 	col := a.Def.Columns[pos]
+	if col.ID == a.Def.TenantColumn {
+		//msgcheck:allow the names of a column and a table are allowed in an error
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the column of its TENANT KEY, whose type cannot change", col.Name, a.Full))
+	}
 	to, err := b.bindColumnType(s.Type)
 	if err != nil {
 		return err
@@ -174,14 +184,13 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 
 // keepsNotNull fails with INVALID_REQUEST when col, a column of t, which
 // is the table full, is a column that never holds NULL: a column of the
-// primary key or of TENANT KEY, or an AUTO_INCREMENT column.
+// primary key, or an AUTO_INCREMENT column. The type of the column of
+// TENANT KEY never changes.
 func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 	var what string
 	switch {
 	case slices.Contains(t.PrimaryKey.Columns, col.ID):
 		what = "a column of the primary key"
-	case col.ID == t.TenantColumn:
-		what = "the column of TENANT KEY"
 	case col.AutoIncrement:
 		what = "an AUTO_INCREMENT column"
 	default:

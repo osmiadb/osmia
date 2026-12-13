@@ -29,7 +29,20 @@ func items(t *testing.T) *catalog.Table {
 	return tbl
 }
 
-// oneTable is a catalog with the namespace public and its table t alone.
+// itemsWithNote returns the table items with a column after its columns:
+//
+//	id INT64, name STRING, note STRING, PRIMARY KEY (id)
+func itemsWithNote(t *testing.T) *catalog.Table {
+	t.Helper()
+	tbl := items(t)
+	if _, err := tbl.AddColumn("note", types.Of(types.String)); err != nil {
+		t.Fatal(err)
+	}
+	return tbl
+}
+
+// oneTable is a catalog with the namespace public, its table t, and the
+// tenant types of testTenantTypes.
 // reads counts the reads of the catalog.
 type oneTable struct {
 	t     *catalog.Table
@@ -43,6 +56,8 @@ func (c oneTable) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bo
 		return catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}, true, nil
 	case ns == catalog.PublicID && name == "t":
 		return c.t.Object(), true, nil
+	case ns == catalog.PublicID && testTenantTypes[name] != nil:
+		return testTenantTypes[name].Object(), true, nil
 	}
 	return catalog.NameTarget{}, false, nil
 }
@@ -52,7 +67,7 @@ func (c oneTable) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, err
 	if id == c.t.ID {
 		return c.t, true, nil
 	}
-	return nil, false, nil
+	return tables{}.Descriptor(id)
 }
 
 // bindIn binds sql with the catalog uses for the names that the statement
@@ -364,7 +379,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"EMIT INTO s",
 		"SELECT count(*) FILTER (WHERE id > 0) FROM t",
 		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day'",
-		"CREATE TENANT TYPE tenant_id AS STRING",
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT",
 		"PURGE TENANT FORCE",
@@ -377,8 +391,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"CANCEL ON s NAMED 'n'",
 		"SELECT * FROM unsettled_events(w)",
 		"SELECT * FROM completed_events(w)",
-		"CREATE TABLE tr_t (tn STRING, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)",
-		"CREATE TABLE tr_sh (id INT64, PRIMARY KEY (id)) SHARED",
 		"CROSS TENANT SELECT * FROM t",
 		"CROSS TENANT EXCLUDING FENCED SELECT * FROM t",
 		"EXPLAIN CROSS TENANT SELECT * FROM t",

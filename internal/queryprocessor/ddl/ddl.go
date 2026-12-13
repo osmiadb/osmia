@@ -58,6 +58,10 @@ type Txn interface {
 	// it: the sum of the sizes of the encoded definitions of its objects. It
 	// adds nothing to the reads of the transaction.
 	CatalogBytes() (int64, error)
+	// TenantTypes returns the number of the tenant types of the catalog as
+	// the transaction reads it. It adds nothing to the reads of the
+	// transaction.
+	TenantTypes() (int, error)
 }
 
 // unnamed returns the reads of tx with no source, as the statements that
@@ -74,11 +78,22 @@ func deleteSpans(tx Txn, spans []keyspace.Span) {
 }
 
 // CreateType writes the definition of the new nominal type nt and its name
-// name in the namespace ns. full is the name of nt with its namespace.
+// name in the namespace ns. full is the name of nt with its namespace. A new
+// tenant type that makes the instance have more tenant types than
+// catalog.TenantTypesMax fails with INVALID_VALUE.
 func CreateType(tx Txn, ns catalog.ObjectID, name, full string, nt *catalog.NominalType) error {
 	target, err := catalog.EncodeNameTarget(nt.Object())
 	if err != nil {
 		return err
+	}
+	if nt.IsTenant {
+		n, err := tx.TenantTypes()
+		if err != nil {
+			return err
+		}
+		if err := catalog.CheckTenantTypes(n, n+1); err != nil {
+			return err
+		}
 	}
 	if err := putDefinition(tx, nt, full); err != nil {
 		return err

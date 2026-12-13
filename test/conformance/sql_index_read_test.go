@@ -526,8 +526,9 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			tenants := probeDistinctTenants(t, s, cl, 2)
 			t1, t2 := tenants[0], tenants[1]
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp)"),
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE tp (ten tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ten)"),
+				sqlStep("CREATE TABLE tc (ten tk_string, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp) TENANT KEY (ten)"),
 				sqlStep("CREATE TABLE sp (id INT64, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE sc (id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO sp)"),
 			)
@@ -598,9 +599,10 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 		tenants := probeDistinctTenants(t, s, cl, 2)
 		t1, t2 := tenants[0], tenants[1]
 		cl.execDDL(t,
-			sqlStep("CREATE TABLE tp (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE tc (ten STRING, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, TENANT KEY (ten), PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp)"),
-			sqlStep("CREATE TABLE tlog (ten STRING, id INT64, TENANT KEY (ten), PRIMARY KEY (id))"),
+			sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+			sqlStep("CREATE TABLE tp (ten tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ten)"),
+			sqlStep("CREATE TABLE tc (ten tk_string, id INT64, parent INT64, s STRING, tags Array(STRING), ord INT64, PRIMARY KEY (id), INDEX (s), INDEX (tags), INDEX (ord), LINK parent_link (parent) TO tp) TENANT KEY (ten)"),
+			sqlStep("CREATE TABLE tlog (ten tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (ten)"),
 		)
 		cl.batchIn(t, t1,
 			sqlStep("INSERT INTO tp (id) VALUES (1), (2)"),

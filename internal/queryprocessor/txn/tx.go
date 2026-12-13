@@ -442,6 +442,55 @@ func (t *Tx) catalogBytes(s State, v *catalog.Version) (before, after int64, err
 	return before, after, nil
 }
 
+// TenantTypes returns the number of the tenant types of the catalog as the
+// statements of t read it: the number at the snapshot of t, with the
+// definitions that t wrote or deleted in place of those at the snapshot. It
+// records no read.
+func (t *Tx) TenantTypes() (int, error) {
+	if err := t.acct.Err(); err != nil {
+		return 0, err
+	}
+	delta, err := t.tenantTypesDelta(t.snapshot)
+	if err != nil {
+		return 0, err
+	}
+	n, err := t.snapshot.Catalog().TenantTypes(t.snapshot.Scan)
+	return n + delta, err
+}
+
+// tenantTypesDelta returns the number of the tenant types that the
+// definitions of t add to the catalog of the state s: the tenant types
+// that t wrote, less those that it overwrote or deleted.
+func (t *Tx) tenantTypesDelta(s State) (int, error) {
+	span := keyspace.DescriptorSpan()
+	delta := 0
+	for _, k := range t.writes.keys(span.Start, span.End) {
+		old, found, err := s.Get([]byte(k))
+		if err != nil {
+			return 0, err
+		}
+		if found {
+			tenant, err := catalog.IsTenantTypeDescriptor(old)
+			if err != nil {
+				return 0, err
+			}
+			if tenant {
+				delta--
+			}
+		}
+		if w, _ := t.writes.get([]byte(k)); !w.deleted {
+			tenant, err := catalog.IsTenantTypeDescriptor(w.value)
+			if err != nil {
+				return 0, err
+			}
+			if tenant {
+				delta++
+			}
+		}
+	}
+	return delta, nil
+}
+
 // writesOver is the state with the writes of the transaction t over it.
 type writesOver struct {
 	t     *Tx

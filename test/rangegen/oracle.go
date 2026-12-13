@@ -14,8 +14,6 @@ type BoundaryRole int
 const (
 	RoleCoverNonCoveredUpdate BoundaryRole = iota
 	RoleCoverCoveredUpdate
-	RoleCoverPKMoveNoPKProj
-	RoleCoverPKMoveWithPKProj
 	RolePageBeforeStart
 	RolePageInsideWindow
 	RolePageAtLookahead
@@ -45,8 +43,6 @@ func (r BoundaryRole) String() string {
 	names := [...]string{
 		RoleCoverNonCoveredUpdate:     "CoverNonCoveredUpdate",
 		RoleCoverCoveredUpdate:        "CoverCoveredUpdate",
-		RoleCoverPKMoveNoPKProj:       "CoverPKMoveNoPKProj",
-		RoleCoverPKMoveWithPKProj:     "CoverPKMoveWithPKProj",
 		RolePageBeforeStart:           "PageBeforeStart",
 		RolePageInsideWindow:          "PageInsideWindow",
 		RolePageAtLookahead:           "PageAtLookahead",
@@ -81,8 +77,6 @@ func AllBoundaryRoles() []BoundaryRole {
 	return []BoundaryRole{
 		RoleCoverNonCoveredUpdate,
 		RoleCoverCoveredUpdate,
-		RoleCoverPKMoveNoPKProj,
-		RoleCoverPKMoveWithPKProj,
 		RolePageBeforeStart,
 		RolePageInsideWindow,
 		RolePageAtLookahead,
@@ -212,7 +206,7 @@ func PredictConflict(txARes *TxShadowResult, txBWrites WriteFootprint, role Boun
 	// or UNIQUE lookahead base-row elision are not specification promises.
 	//exhaustive:ignore
 	switch role {
-	case RoleCoverNonCoveredUpdate, RoleCoverPKMoveNoPKProj, RolePageLookaheadNonKeyUpdate:
+	case RoleCoverNonCoveredUpdate, RolePageLookaheadNonKeyUpdate:
 		return PrecisionPrediction{Verdict: MayConflict, MinStep: -1}
 	}
 	return PrecisionPrediction{Verdict: MustNotConflict, MinStep: -1}

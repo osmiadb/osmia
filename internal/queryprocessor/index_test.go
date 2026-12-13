@@ -21,7 +21,8 @@ import (
 // and an Array column, with inline single-column bitmap indexes declared in
 // CREATE TABLE.
 var createDocsDDL = []Step{
-	step("CREATE TABLE docs (id INT64, s Nullable(STRING), tags Array(STRING), tn STRING, TENANT KEY (tn), PRIMARY KEY (id), INDEX (s), INDEX (tags))"),
+	step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+	step("CREATE TABLE docs (id INT64, s Nullable(STRING), tags Array(STRING), tn tk_string, PRIMARY KEY (id), INDEX (s), INDEX (tags)) TENANT KEY (tn)"),
 }
 
 func seedDocs(t *testing.T, l *Processor) {
@@ -168,7 +169,7 @@ func checkDocEntries(t *testing.T, when string, state kv.Reader) {
 
 // Inline single-column INDEX (<column>) definitions keep forward (0x00),
 // reverse (0x01), and row_id_map entries in step with the table rows across
-// INSERT, UPDATE (including PK updates), DELETE, and INSERT ... SELECT.
+// INSERT, UPDATE, DELETE, and INSERT ... SELECT.
 func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
@@ -187,7 +188,8 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 	}{
 		{"t1", "UPDATE docs SET s = 'c' WHERE id = 1"},
 		{"t2", "UPDATE docs SET tags = ARRAY['x', 'w'] WHERE id >= 2"},
-		{"t1", "UPDATE docs SET id = id + 10"},
+		{"t1", "INSERT INTO docs (id, s, tags) SELECT id + 10, s, tags FROM docs WHERE id < 10"},
+		{"t1", "DELETE FROM docs WHERE id < 10"},
 		{"t2", "DELETE FROM docs WHERE id = 2"},
 		{"t1", "INSERT INTO docs (id, s, tags) SELECT id + 100, s, tags FROM docs"},
 	} {

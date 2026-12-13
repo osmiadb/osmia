@@ -206,28 +206,24 @@ func (w *World) CreateDDL() []Twin {
 	createOrg := func(tb *worldTable) Twin {
 		var idxDefs, plnDefs []string
 		if tb.tenanted {
-			idxDefs = append(idxDefs, "tn STRING")
-			plnDefs = append(plnDefs, "tn STRING")
+			idxDefs = append(idxDefs, "tn "+worldTenantType)
+			plnDefs = append(plnDefs, "tn "+worldTenantType)
 		}
 		common := []string{"id INT64", "name STRING", "tier INT64"}
 		idxDefs = append(idxDefs, common...)
 		plnDefs = append(plnDefs, common...)
-		if tb.tenanted {
-			idxDefs = append(idxDefs, "TENANT KEY (tn)")
-			plnDefs = append(plnDefs, "TENANT KEY (tn)")
-		}
 		idxDefs = append(idxDefs, "PRIMARY KEY (id)", "INDEX (tier)")
 		plnDefs = append(plnDefs, "PRIMARY KEY (id)")
 		return Twin{
-			Indexed: fmt.Sprintf("CREATE TABLE %s (%s)", tb.name(RepIndexed), strings.Join(idxDefs, ", ")),
-			Plain:   fmt.Sprintf("CREATE TABLE %s (%s)", tb.name(RepPlain), strings.Join(plnDefs, ", ")),
+			Indexed: fmt.Sprintf("CREATE TABLE %s (%s)%s", tb.name(RepIndexed), strings.Join(idxDefs, ", "), tb.scope()),
+			Plain:   fmt.Sprintf("CREATE TABLE %s (%s)%s", tb.name(RepPlain), strings.Join(plnDefs, ", "), tb.scope()),
 		}
 	}
 	createItems := func(tb *worldTable) Twin {
 		var idxDefs, plnDefs []string
 		if tb.tenanted {
-			idxDefs = append(idxDefs, "tn STRING")
-			plnDefs = append(plnDefs, "tn STRING")
+			idxDefs = append(idxDefs, "tn "+worldTenantType)
+			plnDefs = append(plnDefs, "tn "+worldTenantType)
 		}
 		common := []string{
 			"id INT64",
@@ -244,10 +240,6 @@ func (w *World) CreateDDL() []Twin {
 		plnDefs = append(plnDefs, common...)
 		idxDefs = append(idxDefs, "org Nullable(INT64)")
 		plnDefs = append(plnDefs, "org Nullable(INT64)")
-		if tb.tenanted {
-			idxDefs = append(idxDefs, "TENANT KEY (tn)")
-			plnDefs = append(plnDefs, "TENANT KEY (tn)")
-		}
 		idxDefs = append(idxDefs,
 			"PRIMARY KEY (id)",
 			"UNIQUE (code)",
@@ -259,11 +251,12 @@ func (w *World) CreateDDL() []Twin {
 		)
 		plnDefs = append(plnDefs, "PRIMARY KEY (id)")
 		return Twin{
-			Indexed: fmt.Sprintf("CREATE TABLE %s (%s)", tb.name(RepIndexed), strings.Join(idxDefs, ", ")),
-			Plain:   fmt.Sprintf("CREATE TABLE %s (%s)", tb.name(RepPlain), strings.Join(plnDefs, ", ")),
+			Indexed: fmt.Sprintf("CREATE TABLE %s (%s)%s", tb.name(RepIndexed), strings.Join(idxDefs, ", "), tb.scope()),
+			Plain:   fmt.Sprintf("CREATE TABLE %s (%s)%s", tb.name(RepPlain), strings.Join(plnDefs, ", "), tb.scope()),
 		}
 	}
 	out = append(out,
+		Twin{Indexed: "CREATE TENANT TYPE IF NOT EXISTS " + worldTenantType + " AS STRING"},
 		createOrg(w.kvSharedOrgs),
 		createItems(w.kvSharedItems),
 		createOrg(w.kvTenantOrgs),
@@ -272,6 +265,18 @@ func (w *World) CreateDDL() []Twin {
 		Twin{Indexed: fmt.Sprintf("CREATE CONSUMER %s ON %s", w.consumerName, w.streamName)},
 	)
 	return out
+}
+
+// worldTenantType is the tenant type of the tenant column tn of the tenanted
+// tables of the world.
+const worldTenantType = "qg_tenant"
+
+// scope returns the scope clause of the CREATE TABLE of tb.
+func (tb *worldTable) scope() string {
+	if tb.tenanted {
+		return " TENANT KEY (tn)"
+	}
+	return ""
 }
 
 // SeedShared returns initial shared-table (Shard 0) KV and NoTenant Stream
@@ -559,9 +564,10 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 
 	var scripts []TxOverlayScript
 
-	// 1. PK-moving UPDATE chain (exercises write.origin + bitmap/unique move).
+	// 1. UPDATE chain of one row over uncommitted writes (exercises
+	// write.origin and the bitmap entries of the changed columns).
 	scripts = append(scripts, TxOverlayScript{
-		Name:   "pk_moving_update_chain",
+		Name:   "update_chain",
 		Tenant: tn,
 		Steps: []OverlayStep{
 			{
@@ -573,15 +579,15 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("UPDATE %s SET id = %d, score = 20, city = 'Osaka', tags = ARRAY['b'] WHERE id = %d RETURNING id, score, city", itemI, pkMid, pkBase),
-					Plain:   fmt.Sprintf("UPDATE %s SET id = %d, score = 20, city = 'Osaka', tags = ARRAY['b'] WHERE id = %d RETURNING id, score, city", itemP, pkMid, pkBase),
+					Indexed: fmt.Sprintf("UPDATE %s SET score = 20, city = 'Osaka', tags = ARRAY['b'] WHERE id = %d RETURNING id, score, city", itemI, pkBase),
+					Plain:   fmt.Sprintf("UPDATE %s SET score = 20, city = 'Osaka', tags = ARRAY['b'] WHERE id = %d RETURNING id, score, city", itemP, pkBase),
 				},
 				VerifyResult: true,
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("UPDATE %s SET id = %d, score = 30, city = 'Kyoto' WHERE id = %d RETURNING id, score, city", itemI, pkEnd, pkMid),
-					Plain:   fmt.Sprintf("UPDATE %s SET id = %d, score = 30, city = 'Kyoto' WHERE id = %d RETURNING id, score, city", itemP, pkEnd, pkMid),
+					Indexed: fmt.Sprintf("UPDATE %s SET score = 30, city = 'Kyoto' WHERE id = %d RETURNING id, score, city", itemI, pkBase),
+					Plain:   fmt.Sprintf("UPDATE %s SET score = 30, city = 'Kyoto' WHERE id = %d RETURNING id, score, city", itemP, pkBase),
 				},
 				VerifyResult: true,
 			},

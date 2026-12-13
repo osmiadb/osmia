@@ -127,9 +127,10 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 		return []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 				{SQL: createMarkerTable},
+				{SQL: createTenantType},
 				{SQL: createTenantMarkerTable},
-				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, SHARED, PRIMARY KEY (k))"},
-				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, cfg_k INT64, seen_v INT64, w STRING, TENANT KEY (g), PRIMARY KEY (k))"},
+				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k)) SHARED"},
+				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)"},
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
 				step("INSERT INTO sh_cfg (k, v, tag, w) VALUES ($p1, $p2, $p3, $p4)", i(0), i(10), s("v1"), s("setup")),
@@ -216,9 +217,10 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 		return []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
 				{SQL: createMarkerTable},
+				{SQL: createTenantType},
 				{SQL: createTenantMarkerTable},
-				{SQL: "CREATE TABLE cp (g STRING, a INT64, b INT64, w STRING, TENANT KEY (g), PRIMARY KEY (a, b))"},
-				{SQL: "CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (id), LINK l1 (a, b) TO cp)"},
+				{SQL: "CREATE TABLE cp (g h_tenant, a INT64, b INT64, w STRING, PRIMARY KEY (a, b)) TENANT KEY (g)"},
+				{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, PRIMARY KEY (id), LINK l1 (a, b) TO cp) TENANT KEY (g)"},
 			}},
 			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
 				step("INSERT INTO cp (a, b, w) VALUES ($p1, $p2, $p3)", i(1), i(2), s("parent")),

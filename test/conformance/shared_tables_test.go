@@ -26,19 +26,23 @@ func TestSharedTablesReadAfterWriteAndAccessControl(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			tenants := probeDistinctTenants(t, s, cl, 2)
 
-			// Invalid SHARED DDL declarations fail with INVALID_REQUEST.
+			// SHARED follows the closing parenthesis once, and not with TENANT KEY.
 			for _, badDDL := range []string{
-				"CREATE TABLE sh_dup (id INT64, SHARED, SHARED, PRIMARY KEY (id))",
-				"CREATE TABLE sh_both (tn STRING, id INT64, TENANT KEY (tn), SHARED, PRIMARY KEY (id))",
+				"CREATE TABLE sh_dup (id INT64, PRIMARY KEY (id)) SHARED SHARED",
+				"CREATE TABLE sh_both (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn) SHARED",
+				"CREATE TABLE sh_inside (id INT64, SHARED, PRIMARY KEY (id))",
 			} {
 				got := cl.executeTx(t, sqlBatch(badDDL))
-				wantError(t, badDDL, got, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "0"})
+				if got.code != connect.CodeInvalidArgument || got.reason != "SQL_SYNTAX" {
+					t.Errorf("%s = %v, want SQL_SYNTAX", badDDL, got)
+				}
 			}
 
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE sh_plans (id INT64, name STRING, max_tasks INT64, SHARED, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sh_plans (id INT64, name STRING, max_tasks INT64, PRIMARY KEY (id)) SHARED"),
 				sqlStep("CREATE TABLE sh_private (id INT64, secret STRING, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sh_tasks (tn STRING, id INT64, plan_id INT64, note STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE sh_tasks (tn tk_string, id INT64, plan_id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
 
 			// Verify system.tables.is_shared reports true only for sh_plans.
@@ -164,8 +168,9 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			tn := tenants[0]
 
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE sh_plans (id INT64, code STRING, tier STRING, lim INT64, SHARED, INDEX (tier), CONSTRAINT uq_code UNIQUE (code), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sh_orders (tn STRING, id INT64, lim INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sh_plans (id INT64, code STRING, tier STRING, lim INT64, INDEX (tier), CONSTRAINT uq_code UNIQUE (code), PRIMARY KEY (id)) SHARED"),
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE sh_orders (tn tk_string, id INT64, lim INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
 			if got := cl.executeTx(t, sqlBatch(
 				"INSERT INTO sh_plans (id, code, tier, lim) VALUES (1, 'free', 'basic', 10), (2, 'pro', 'paid', 100)",
@@ -351,8 +356,9 @@ func TestSharedTablesBatchAutoRetryOnConcurrentShard0Write(t *testing.T) {
 			tn := tenants[0]
 
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE sh_cfg (id INT64, rate INT64, SHARED, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE sh_bill (tn STRING, id INT64, applied_rate INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE sh_cfg (id INT64, rate INT64, PRIMARY KEY (id)) SHARED"),
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE sh_bill (tn tk_string, id INT64, applied_rate INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
 			if got := cl.executeTx(t, sqlBatch("INSERT INTO sh_cfg (id, rate) VALUES (1, 10)")); got.code != 0 {
 				t.Fatalf("seed sh_cfg = %v", got)
@@ -410,7 +416,7 @@ func TestSharedTablesPagination(t *testing.T) {
 			tenants := probeDistinctTenants(t, s, cl, 1)
 			tn := tenants[0]
 
-			cl.execDDL(t, sqlStep("CREATE TABLE sh_cat (id INT64, grp STRING, SHARED, INDEX (grp), PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE sh_cat (id INT64, grp STRING, INDEX (grp), PRIMARY KEY (id)) SHARED"))
 			if got := cl.executeTx(t, sqlBatch(
 				"INSERT INTO sh_cat (id, grp) VALUES (1, 'a'), (2, 'a'), (3, 'a'), (4, 'b'), (5, 'a')",
 			)); got.code != 0 {

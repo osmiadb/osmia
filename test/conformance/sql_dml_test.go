@@ -277,19 +277,15 @@ func TestInsertUpdateAndDeleteChangeTheRows(t *testing.T) {
 			checkResult(t, "SELECT in the batch", res[5], itemsColumns, after, false)
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, after, false)
 
-			// Every row takes the key of the next row, which moves too.
-			res = cl.batch(t, sqlStep("UPDATE items SET id = id + 1"), sqlStep("UPDATE items SET id = id - 1 WHERE id > 100"))
-			if res[0].GetCount() != 3 || res[1].GetCount() != 0 {
-				t.Errorf("the counts of the UPDATE statements are %d and %d, want 3 and 0", res[0].GetCount(), res[1].GetCount())
-			}
-			moved := []*osmiav1.Row{item(2, "a", ptr(10)), item(3, "b", nil), item(4, "c", ptr(31))}
-			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, moved, false)
+			// An UPDATE does not change the primary key of a row.
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("UPDATE items SET id = id + 1"))
+			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, after, false)
 
 			res = cl.batch(t, sqlStep("DELETE FROM items WHERE id = 99"), sqlStep("DELETE FROM items WHERE qty > 20 OR qty = 10"))
 			if res[0].GetCount() != 0 || res[1].GetCount() != 2 {
 				t.Errorf("the counts of the DELETE statements are %d and %d, want 0 and 2", res[0].GetCount(), res[1].GetCount())
 			}
-			left := []*osmiav1.Row{item(3, "b", nil)}
+			left := []*osmiav1.Row{item(2, "b", nil)}
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, left, false)
 			if c.configuration == configSingleNode {
 				s = s.restart(t)

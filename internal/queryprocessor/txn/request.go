@@ -126,7 +126,9 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 // of the catalog again on the catalog of s with the definitions of t, as a
 // transaction that committed after the snapshot can have made the catalog
 // larger. When the definitions of t make that catalog larger and over the
-// limit, BuildAgain fails with SIZE_LIMIT_EXCEEDED.
+// limit, BuildAgain fails with SIZE_LIMIT_EXCEEDED. It checks the limit of
+// the number of the tenant types again in the same way, and fails with
+// INVALID_VALUE.
 //
 // When a row or a delete does not build, or the writes grow over their
 // limit, BuildAgain fails, and t must not commit.
@@ -148,6 +150,19 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 		}
 		if err := catalog.CheckGrowth(before, after); err != nil {
 			return commitrequest.Request{}, err
+		}
+		added, err := t.tenantTypesDelta(s)
+		if err != nil {
+			return commitrequest.Request{}, err
+		}
+		if added > 0 {
+			n, err := v.TenantTypes(s.Scan)
+			if err != nil {
+				return commitrequest.Request{}, err
+			}
+			if err := catalog.CheckTenantTypes(n, n+added); err != nil {
+				return commitrequest.Request{}, err
+			}
 		}
 	}
 	for _, p := range t.Preconditions() {

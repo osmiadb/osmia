@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // defaultPrimaryKeyName is the name of a primary key that the statement does
@@ -24,8 +23,8 @@ const defaultPrimaryKeyName = "_pkey"
 const reservedPrefix = "_"
 
 // bindCreateTable binds CREATE TABLE [IF NOT EXISTS] <table> (<column>
-// <type>, ..., [TENANT KEY (<column>),] [CONSTRAINT <name>] PRIMARY KEY
-// (<column>, ...)). It reads the names of the namespace and of the table through
+// <type>, ..., [CONSTRAINT <name>] PRIMARY KEY (<column>, ...)) [TENANT KEY
+// (<column>) | SHARED]. It reads the names of the namespace and of the table through
 // Reads, so the transaction reads that the name is not used. With IF NOT
 // EXISTS, a name that an object already has binds to Nothing, and the
 // statement does not check its definition.
@@ -93,12 +92,13 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		return nil, err
 	}
 	t := catalog.NewTable(0)
+	if err := checkTenantKeyColumnDef(s, full); err != nil {
+		return nil, err
+	}
 	if err := checkUnbuilt(s); err != nil {
 		return nil, err
 	}
-	if err := bindSharedTable(t, s, full); err != nil {
-		return nil, err
-	}
+	t.Shared = s.Scope == syntax.ScopeShared
 	for _, c := range s.Columns {
 		if err := checkColumnName(c.Name.Name); err != nil {
 			return nil, err
@@ -177,25 +177,39 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 
 // tenantKey makes the column of the TENANT KEY of the statement s, when it
 // has one, the tenant column of t. full is the name of the table with its
-// namespace. A table has at most one TENANT KEY.
+// namespace.
 func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
-	switch len(s.TenantKeys) {
-	case 0:
+	if s.Scope != syntax.ScopeTenant {
 		return nil
-	case 1:
-		return setTenantColumn(t, s.TenantKeys[0].Name, full)
 	}
-	//msgcheck:allow the name of a table is allowed in an error
-	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has two tenant keys; a table has one", full))
+	return setTenantColumn(t, s.TenantKey.Name, full)
+}
+
+// checkTenantKeyColumnDef fails with INVALID_REQUEST when the column of the
+// TENANT KEY of the statement s has DEFAULT, AUTO_INCREMENT, a generated
+// expression, or a TTL: each would give the column a value that the
+// statement that writes the row does not name, and the column decides the
+// tenant of the row. full is the name of the table with its namespace.
+func checkTenantKeyColumnDef(s *syntax.CreateTable, full string) error {
+	if s.Scope != syntax.ScopeTenant {
+		return nil
+	}
+	for _, c := range s.Columns {
+		if c.Name.Name != s.TenantKey.Name {
+			continue
+		}
+		if c.Default != nil || c.AutoIncrement || c.Generated != nil || c.TTL != nil {
+			//msgcheck:allow the names of a column and a table are allowed in an error
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s has DEFAULT, AUTO_INCREMENT, a generated expression, or a TTL; the column of TENANT KEY has none of them", c.Name.Name, full))
+		}
+	}
+	return nil
 }
 
 // checkUnbuilt fails with UNIMPLEMENTED when the statement s declares what
-// this server does not build: a trailing TENANT KEY or SHARED, the TTL of
-// the table or of its columns, and an ENFORCED link.
+// this server does not build: the TTL of the table or of its columns, and
+// an ENFORCED link.
 func checkUnbuilt(s *syntax.CreateTable) error {
-	if s.TrailingScope {
-		return notBuilt("this server does not build trailing TENANT KEY or SHARED clauses")
-	}
 	if len(s.InTupleTTLs) > 0 {
 		return notBuilt("this server does not build in-tuple TTL clauses")
 	}
@@ -289,23 +303,25 @@ func constraintName(t *catalog.Table, name *syntax.Ident, given, full string) (s
 }
 
 // setTenantColumn makes the column name the tenant column of t: the column
-// of TENANT KEY. The column is STRING, UUID, INT64, or UINT64, and does not allow NULL. The
-// column can also be a column of the primary key. full is the
-// name of the table with its namespace.
+// of TENANT KEY. The column is of a tenant type, which CREATE TENANT TYPE
+// defines, and does not allow NULL. The column can also be a column of the
+// primary key. full is the name of the table with its namespace.
 func setTenantColumn(t *catalog.Table, name, full string) error {
 	pos, ok := t.ColumnIndexByName(name)
 	if !ok {
 		return notFound(catalog.ObjectColumn, full+"."+name)
 	}
 	col := t.Columns[pos]
+	nominal := col.Type.NonNull()
 	switch {
-	case !tenant.ColumnKind(col.Type.ValueType().Kind()):
+	case nominal.Kind() != types.Nominal || !nominal.NominalTarget().IsTenant:
 		//msgcheck:allow the message holds the names of a column, a table, and a type, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s has the type %s; the column of TENANT KEY has the type STRING, UUID, INT64, or UINT64", col.Name, full, col.Type))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s has the type %s; the column of TENANT KEY has a tenant type, which CREATE TENANT TYPE defines", col.Name, full, col.Type))
 	case col.Type.Nullable():
 		//msgcheck:allow the names of a column and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of TENANT KEY of the table %s allows NULL; the column of TENANT KEY does not allow NULL", col.Name, full))
 	}
 	t.TenantColumn = col.ID
+	t.TenantType = catalog.ObjectID(nominal.NominalTarget().ID)
 	return nil
 }

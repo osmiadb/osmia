@@ -20,6 +20,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 	"github.com/osmiadb/osmia/internal/testkit/leakcheck"
 	"github.com/osmiadb/osmia/internal/tzdata"
 	"github.com/osmiadb/osmia/internal/version"
@@ -287,14 +288,14 @@ func testCatalog(t *testing.T) (*state, []*catalog.Table) {
 	for _, c := range []struct {
 		name string
 		typ  types.Type
-	}{{"tn", types.Of(types.String)}, {"id", types.Of(types.Int64)}, {"note", nullable(t, types.Of(types.String))}, {"n", types.Of(types.Int64)}} {
+	}{{"tn", typestest.Tenant(types.Of(types.String))}, {"id", types.Of(types.Int64)}, {"note", nullable(t, types.Of(types.String))}, {"n", types.Of(types.Int64)}} {
 		if _, err := accounts.AddColumn(c.name, c.typ); err != nil {
 			t.Fatal(err)
 		}
 	}
 	accounts.Columns[2].Default = &catalog.Expression{SQL: "'x'"}
 	accounts.Columns[3].AutoIncrement = true
-	accounts.TenantColumn = 1
+	accounts.TenantColumn, accounts.TenantType = 1, typestest.TenantTypeID
 	if err := accounts.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +384,7 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 			"'billing' | 'invoices' | 'total' | 2 | 'Nullable(DECIMAL(12, 2))' | NULL | NULL | FALSE",
 			"'billing' | 'invoices' | 'tags' | 3 | 'Array(STRING)' | NULL | NULL | FALSE",
 			"'billing' | 'invoices' | 'doubled' | 4 | 'INT64' | NULL | 'id * 2' | FALSE",
-			"'public' | 'accounts' | 'tn' | 1 | 'STRING' | NULL | NULL | FALSE",
+			"'public' | 'accounts' | 'tn' | 1 | 'public.tk_string' | NULL | NULL | FALSE",
 			"'public' | 'accounts' | 'id' | 2 | 'INT64' | NULL | NULL | FALSE",
 			"'public' | 'accounts' | 'note' | 3 | 'Nullable(STRING)' | '''x''' | NULL | FALSE",
 			"'public' | 'accounts' | 'n' | 4 | 'INT64' | NULL | NULL | TRUE",

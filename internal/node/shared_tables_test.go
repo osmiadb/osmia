@@ -82,7 +82,8 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	// 1. Before any SHARED table exists, a tenanted interactive Transaction
 	// holds the snapshot of its Tenant Shard alone.
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
-		{SQL: "CREATE TABLE items (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
+		{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+		{SQL: "CREATE TABLE items (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE items: %v", err)
 	}
@@ -102,7 +103,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	// snapshot of the SHARED tables at its first read of one, and releases it
 	// on end.
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
-		{SQL: "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))"},
+		{SQL: "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE plans: %v", err)
 	}
@@ -165,8 +166,9 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	tnA, _, _, _ := distinctShardTenants(t)
 
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
-		{SQL: "CREATE TABLE plans (id INT64, name STRING, lim INT64, SHARED, PRIMARY KEY (id))"},
-		{SQL: "CREATE TABLE orders (tn STRING, id INT64, note STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
+		{SQL: "CREATE TABLE plans (id INT64, name STRING, lim INT64, PRIMARY KEY (id)) SHARED"},
+		{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+		{SQL: "CREATE TABLE orders (tn tk_string, id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (tn)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("DDL: %v", err)
 	}
@@ -277,8 +279,9 @@ func TestSharedCatalogSkewAlignmentAndMinCatalogVersion(t *testing.T) {
 	tnA, _, shardA, _ := distinctShardTenants(t)
 
 	_, meta, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
-		{SQL: "CREATE TABLE plans (id INT64, name STRING, SHARED, PRIMARY KEY (id))"},
-		{SQL: "CREATE TABLE tasks (tn STRING, id INT64, plan_id INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
+		{SQL: "CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id)) SHARED"},
+		{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+		{SQL: "CREATE TABLE tasks (tn tk_string, id INT64, plan_id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
 	}, nil, nil)
 	if err != nil {
 		t.Fatalf("DDL: %v", err)

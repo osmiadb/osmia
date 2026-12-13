@@ -384,6 +384,12 @@ message ColumnType {
   string nominal_schema_name = 12;
   // Skip: as precision.
   string nominal_type_name = 13;
+  // Whether the nominal scalar type is a tenant type. A type never changes
+  // between a tenant type and another nominal type, so each column type
+  // holds it as the type descriptor does.
+  //
+  // Skip: as precision.
+  bool nominal_is_tenant = 14;
 }
 
 // StructField is a field of a Struct.

@@ -67,10 +67,10 @@ func TestTruncateTableRemovesEveryRowOfTheTable(t *testing.T) {
 // The tables of the tests of tenants in this file: invoices has the STRING
 // tenant column tenant_id, members the INT64 tenant column org, and plans
 // has no TENANT KEY.
-const createMembers = "CREATE TABLE members (org INT64, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"
+const createMembers = "CREATE TABLE members (org tk_int64, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"
 
 var (
-	membersColumns = []*osmiav1.Column{{Name: "org", Type: "INT64"}, {Name: "id", Type: "INT64"}}
+	membersColumns = []*osmiav1.Column{{Name: "org", Type: "public.tk_int64"}, {Name: "id", Type: "INT64"}}
 	plansColumns   = []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}}
 )
 
@@ -95,7 +95,7 @@ func TestTruncateTableInATenantRemovesTheRowsOfThatTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createInvoices), sqlStep(createMembers), sqlStep(createPlans))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices), sqlStep(createTKInt64), sqlStep(createMembers), sqlStep(createPlans))
 			cl.batchIn(t, "a", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"))
 			cl.batchIn(t, "ab", sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 30), (4, 40)"))
@@ -161,7 +161,7 @@ func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createInvoices), sqlStep(createMembers), sqlStep(createPlans))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices), sqlStep(createTKInt64), sqlStep(createMembers), sqlStep(createPlans))
 			cl.batchIn(t, "7", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"), sqlStep("INSERT INTO members (id) VALUES (1)"))
 			cl.batchIn(t, "a", sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 30)"))
@@ -218,7 +218,7 @@ func TestPurgeTenantReachesATableCreatedAfterItsSnapshot(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createPlans))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createPlans))
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
 			conflictsOf := func() float64 {
 				if c.sendMode == sendInteractive {
@@ -229,7 +229,7 @@ func TestPurgeTenantReachesATableCreatedAfterItsSnapshot(t *testing.T) {
 			before := conflictsOf()
 			for _, table := range []string{"invoices", "late"} {
 				got, _ := heldTx(t, cl, control, inTenant("a", sqlStep("PURGE TENANT 'a'")), func() {
-					cl.execDDL(t, sqlStep("CREATE TABLE "+table+" (tenant_id STRING, id INT64, amount INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"))
+					cl.execDDL(t, sqlStep("CREATE TABLE "+table+" (tenant_id tk_string, id INT64, amount INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)"))
 					cl.batchIn(t, "a", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
 					cl.batchIn(t, "b", sqlStep("INSERT INTO "+table+" (id, amount) VALUES (1, 10)"))
 				})

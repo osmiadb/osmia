@@ -101,7 +101,7 @@ func newBitmapCover(t Table, kt keyspace.Tenant, cols []int, where *BitmapExpr, 
 			continue
 		}
 		if pos == d.tenant {
-			v, ok := t.Tenant.Value(t.Def.Columns[pos].Type.Kind())
+			v, ok := t.Tenant.Value(t.Def.Columns[pos].Type.ValueType().Kind())
 			if !ok {
 				// No row has a tenant ID that is no value of its tenant
 				// column, such as "007" for an INT64 column: the scan finds

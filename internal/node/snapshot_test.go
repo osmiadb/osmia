@@ -62,7 +62,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 func TestAQueryAcrossTheTenantsThatEndsAsItStartsFails(t *testing.T) {
 	n, lead := openLead(t)
 	ta, tb, _, _ := distinctShardTenants(t)
-	if err := runSQL(t, lead, "CREATE TABLE kv (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"); err != nil {
+	if err := runSQL(t, lead, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE kv (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"); err != nil {
 		t.Fatal(err)
 	}
 	for _, tn := range []tenant.Key{ta, tb} {

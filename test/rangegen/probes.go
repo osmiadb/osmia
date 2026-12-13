@@ -43,7 +43,7 @@ type BoundaryProbe struct {
 }
 
 // Suite builds the deterministic comprehensive suite of Scenarios covering all
-// 8 ProjModes, all 5 PageModes, all 7 MutationKinds, uncommitted OverlaySteps,
+// 8 ProjModes, all 5 PageModes, all 6 MutationKinds, uncommitted OverlaySteps,
 // REF multi-hop & terminal .id, checkNoLink (REF + PK-leading), UNIQUE
 // multi-NULL / collision / ON CONFLICT, and randomized multi-index predicates.
 func BuildSuite(cluster *Cluster, db *ShadowDB, r *rand.Rand, randomCount int) []Scenario {
@@ -260,16 +260,11 @@ func BuildSuite(cluster *Cluster, db *ShadowDB, r *rand.Rand, randomCount int) [
 		OrderBy: []SortKey{{Col: vCol}}, PageMode: PageNonKeyOrderHeap, PageSize: 2,
 	}))
 
-	// --- 3. checkNoLink (DELETE & PK-move on parent p row 50 which has 0 dependents) ---
+	// --- 3. checkNoLink (DELETE on parent p row 50 which has 0 dependents) ---
 	eq50 := &Expr{Kind: ExprEq, Col: idCol, Op: fixedOp("50", IntVal(50)), SQL: "id = 50"}
 	suite = append(suite, makeSel("check_nolink_delete_p50", &StmtSpec{
 		Kind: StmtDelete, Table: "p", Where: eq50,
 		SQL: "DELETE FROM p WHERE id = 50",
-	}))
-	suite = append(suite, makeSel("check_nolink_pkmove_p50", &StmtSpec{
-		Kind: StmtUpdate, Table: "p", Where: eq50,
-		SetCols: []int{idCol}, SetVals: []Value{IntVal(55)},
-		SQL: "UPDATE p SET id = 55 WHERE id = 50",
 	}))
 
 	// --- 4. UNIQUE multiple-NULL coexistence, non-NULL collision, and ON CONFLICT (u1) DO UPDATE ---
@@ -804,49 +799,7 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 		}
 	}
 
-	// Helper: find an existing row on tbl whose PK has no incoming dependents (safe for DELETE / PK-move).
-	findMovableRow := func(tbl *TableDef, candidates []ShadowRow) (ShadowRow, bool) {
-		for _, cand := range candidates {
-			if len(tbl.Incoming) == 0 {
-				return cand, true
-			}
-			// Test if moving PK to a fresh key succeeds on a clone.
-			fresh := freshPKFor(db, tbl, ten, cand)
-			next := slices.Clone(cand.Values)
-			for i, pkc := range tbl.PK {
-				next[pkc] = fresh[i]
-			}
-			m := Mutation{Kind: MutUpdateMovePK, Tenant: ten, Table: tbl.Name, OldPK: ExtractPK(tbl, cand.Values), NewValues: next}
-			if _, err := db.Clone().ApplyMutation(m); err == nil {
-				return cand, true
-			}
-		}
-		return ShadowRow{}, false
-	}
-
-	// Helper: build a PK-move mutation keeping all non-PK columns identical!
-	makePKMove := func(tbl *TableDef, tenantID string, row ShadowRow) (Mutation, bool) {
-		fresh := freshPKFor(db, tbl, tenantID, row)
-		next := slices.Clone(row.Values)
-		for i, pkc := range tbl.PK {
-			next[pkc] = fresh[i]
-		}
-		oldPK := ExtractPK(tbl, row.Values)
-		m := Mutation{
-			Kind:      MutUpdateMovePK,
-			Tenant:    tenantID,
-			Table:     tbl.Name,
-			SQLs:      []string{BuildUpdateSQL(tbl, oldPK, tbl.PK, next)},
-			OldPK:     oldPK,
-			NewValues: next,
-		}
-		if _, err := db.Clone().ApplyMutation(m); err != nil {
-			return Mutation{}, false
-		}
-		return m, true
-	}
-
-	// --- 1. Covering-scan probes (CoverNonCoveredUpdate, CoverCoveredUpdate, CoverPKMoveNoPKProj, CoverPKMoveWithPKProj) ---
+	// --- 1. Covering-scan probes (CoverNonCoveredUpdate, CoverCoveredUpdate) ---
 	if target.MainScan != nil && target.MainScan.Cover.Covered {
 		cov := target.MainScan.Cover
 		// Pick a live row on t that matches the scan (use a row whose PK/RowID is in the scan or matches WHERE).
@@ -891,34 +844,6 @@ func SynthesizeProbes(cluster *Cluster, db *ShadowDB, sc *Scenario, txARes *TxSh
 				})
 			}
 
-			// 1c. PK-move on covered bitmap scan: c.pk == false -> NO conflict; c.pk == true -> CONFLICT!
-			if target.MainScan.Kind == PlanBitmap {
-				// Find a movable matching row (on p, row 50 has no dependents; if not in hitRows, try all hitRows).
-				if movable, ok := findMovableRow(t, hitRows); ok {
-					if m, ok := makePKMove(t, ten, movable); ok {
-						if !cov.NeedsPK {
-							addProbe(RoleCoverPKMoveNoPKProj, "PK-move preserving indexed cols (c.pk==false)", m)
-						} else {
-							addProbe(RoleCoverPKMoveWithPKProj, "PK-move preserving indexed cols (c.pk==true)", m)
-						}
-					}
-				} else if t.Name == "p" {
-					// If hitRows all have dependents (e.g. id=10), update row 50 to match? No, S0 is fixed.
-					// Ensure a row with no dependents (id=50) matches or test on id=40 (which has no dependents either!).
-					// Row 40 has no dependents in Seed!
-					if _, r40 := db.FindByPK(ten, "p", []Value{IntVal(40)}); r40 != nil {
-						if stmt.Where == nil || stmt.Where.Eval(r40.Values, nil, nil) == TruthTrue {
-							if m, ok := makePKMove(t, ten, *r40); ok {
-								if !cov.NeedsPK {
-									addProbe(RoleCoverPKMoveNoPKProj, "PK-move on p(40) (c.pk==false)", m)
-								} else {
-									addProbe(RoleCoverPKMoveWithPKProj, "PK-move on p(40) (c.pk==true)", m)
-								}
-							}
-						}
-					}
-				}
-			}
 		}
 	}
 
@@ -1240,18 +1165,6 @@ func synthGeneralProbes(
 			gotOut = true
 		}
 	}
-}
-
-func freshPKFor(db *ShadowDB, t *TableDef, ten string, row ShadowRow) []Value {
-	pk := ExtractPK(t, row.Values)
-	for off := 1; off < 100; off++ {
-		cand := slices.Clone(pk)
-		cand[len(cand)-1] = OutOfDomainValue(t.Columns[t.PK[len(t.PK)-1]].Kind, 20+off)
-		if idx, _ := db.FindByPK(ten, t.Name, cand); idx < 0 {
-			return cand
-		}
-	}
-	return pk
 }
 
 func makeFreshCRefRow(t *TableDef, ten string, k0, k1, parent Value) []Value {

@@ -478,7 +478,8 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 	l := startLeader(t, e)
 	batch(t, l,
 		step("CREATE TABLE shared (id INT64, name STRING, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenanted (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE tenanted (tn tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
 	ta, err := tenant.ForBootstrap("a")
 	if err != nil {

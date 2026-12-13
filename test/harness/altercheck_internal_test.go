@@ -100,7 +100,7 @@ func TestCheckSerialRenamesTheSetColumnOfAnUpdateOfNoRow(t *testing.T) {
 		setup        []Step
 	}{
 		{name: "without a tenant", setup: []Step{{SQL: createMarkerTable}, {SQL: "CREATE TABLE t (k INT64, n INT64, PRIMARY KEY (k))"}}},
-		{name: "with a tenant", tenant: "a", setup: []Step{{SQL: createTenantMarkerTable}, {SQL: "CREATE TABLE t (g STRING, k INT64, n INT64, TENANT KEY (g), PRIMARY KEY (k))"}}},
+		{name: "with a tenant", tenant: "a", setup: []Step{{SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: "CREATE TABLE t (g h_tenant, k INT64, n INT64, PRIMARY KEY (k)) TENANT KEY (g)"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rename := txOp{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{{SQL: "ALTER TABLE t RENAME COLUMN n TO m"}}}

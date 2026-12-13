@@ -536,9 +536,10 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE customers (tenant_id STRING, id INT64, name STRING, TENANT KEY (tenant_id), PRIMARY KEY (id))",
-				"CREATE TABLE invoices (tenant_id STRING, id INT64, customer_id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), LINK customer (customer_id) TO customers)",
-				"CREATE TABLE lines (tenant_id STRING, invoice_id INT64, n INT64, TENANT KEY (tenant_id), PRIMARY KEY (invoice_id, n), LINK invoice (invoice_id) TO invoices)",
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE customers (tenant_id tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (tenant_id)",
+				"CREATE TABLE invoices (tenant_id tk_string, id INT64, customer_id INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers) TENANT KEY (tenant_id)",
+				"CREATE TABLE lines (tenant_id tk_string, invoice_id INT64, n INT64, PRIMARY KEY (invoice_id, n), LINK invoice (invoice_id) TO invoices) TENANT KEY (tenant_id)",
 			)...)
 			cl.batchIn(t, "t1", linkSteps(
 				"INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 1, 'a1')",
@@ -559,33 +560,33 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 			}{
 				{
 					sql:     "SELECT i.tenant_id, i.id, i.customer.name AS name FROM invoices AS i",
-					columns: cols("tenant_id", "STRING", "id", "INT64", "name", "STRING"),
+					columns: cols("tenant_id", "public.tk_string", "id", "INT64", "name", "STRING"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10), s1("a1")), values(s1("t2"), i(10), s1("b2")), values(s1("t2"), i(11), s1("a2"))},
 				},
 				{
 					sql:     "SELECT i.tenant_id, i.id, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id AND l.tenant_id = i.tenant_id) AS n FROM invoices AS i",
-					columns: cols("tenant_id", "STRING", "id", "INT64", "n", "Nullable(INT64)"),
+					columns: cols("tenant_id", "public.tk_string", "id", "INT64", "n", "Nullable(INT64)"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10), i(2)), values(s1("t2"), i(10), i(1)), values(s1("t2"), i(11), i(1))},
 				},
 				{
 					sql:     "SELECT i.tenant_id, i.id, ARRAY(SELECT l.n FROM lines AS l WHERE l.invoice_id = i.id AND l.tenant_id = i.tenant_id ORDER BY l.n) AS ns FROM invoices AS i",
-					columns: cols("tenant_id", "STRING", "id", "INT64", "ns", "Array(INT64)"),
+					columns: cols("tenant_id", "public.tk_string", "id", "INT64", "ns", "Array(INT64)"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10), arrayValue(i(1), i(2))), values(s1("t2"), i(10), arrayValue(i(1))), values(s1("t2"), i(11), arrayValue(i(1)))},
 				},
 				{
 					sql:     "SELECT i.tenant_id, i.customer.name AS name, count(*) AS n FROM invoices AS i GROUP BY i.tenant_id, i.customer_id",
-					columns: cols("tenant_id", "STRING", "name", "STRING", "n", "INT64"),
+					columns: cols("tenant_id", "public.tk_string", "name", "STRING", "n", "INT64"),
 					want:    []*osmiav1.Row{values(s1("t1"), s1("a1"), i(1)), values(s1("t2"), s1("a2"), i(1)), values(s1("t2"), s1("b2"), i(1))},
 				},
 				{
 					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer_id = $p1",
 					params:  []*osmiav1.Value{i(1)},
-					columns: cols("tenant_id", "STRING", "id", "INT64"),
+					columns: cols("tenant_id", "public.tk_string", "id", "INT64"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10)), values(s1("t2"), i(11))},
 				},
 				{
 					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer_id IS NOT DISTINCT FROM 1",
-					columns: cols("tenant_id", "STRING", "id", "INT64"),
+					columns: cols("tenant_id", "public.tk_string", "id", "INT64"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10)), values(s1("t2"), i(11))},
 				},
 			} {
@@ -597,7 +598,7 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 				sqlStep("INSERT INTO customers (tenant_id, id, name) VALUES ('t1', 2, 'b1')"),
 				sqlStep("SELECT c.tenant_id, c.name FROM customers AS c WHERE c.id = last_insert_value(customers.id)"),
 			)
-			checkResult(t, "a SELECT of the key of the last insert", res[1], cols("tenant_id", "STRING", "name", "STRING"), []*osmiav1.Row{values(s1("t1"), s1("b1"))}, false)
+			checkResult(t, "a SELECT of the key of the last insert", res[1], cols("tenant_id", "public.tk_string", "name", "STRING"), []*osmiav1.Row{values(s1("t1"), s1("b1"))}, false)
 		},
 	})
 }
@@ -723,9 +724,9 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 		cl.execDDL(t, linkSteps(
 			"CREATE TYPE cast_id AS INT64",
 			"CREATE TYPE unnest_id AS INT64",
-			"CREATE TABLE shared_base (id INT64, label STRING, SHARED, PRIMARY KEY (id))",
+			"CREATE TABLE shared_base (id INT64, label STRING, PRIMARY KEY (id)) SHARED",
 			"CREATE TABLE private_cfg (id INT64, secret STRING, PRIMARY KEY (id))",
-			"CREATE TABLE shared_mid (id INT64, base_id INT64, cfg_id INT64, SHARED, PRIMARY KEY (id), LINK base (base_id) TO shared_base, LINK cfg (cfg_id) TO private_cfg)",
+			"CREATE TABLE shared_mid (id INT64, base_id INT64, cfg_id INT64, PRIMARY KEY (id), LINK base (base_id) TO shared_base, LINK cfg (cfg_id) TO private_cfg) SHARED",
 			"CREATE TABLE parents (id INT64, name STRING, PRIMARY KEY (id))",
 			"CREATE TABLE kids (id INT64, parent_id INT64, PRIMARY KEY (id), LINK parent (parent_id) TO parents)",
 			"CREATE TABLE log (id INT64, PRIMARY KEY (id))",

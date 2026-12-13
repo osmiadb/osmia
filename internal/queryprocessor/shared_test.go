@@ -284,8 +284,9 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 
 	ddl := []Step{
-		{SQL: "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))"},
-		{SQL: "CREATE TABLE items (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
+		{SQL: "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED"},
+		{SQL: "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"},
+		{SQL: "CREATE TABLE items (tn tk_string, id INT64, v INT64, PRIMARY KEY (id)) TENANT KEY (tn)"},
 	}
 	execLocalDDL(t, gProc, ddl...)
 	execLocalDDL(t, tProc, ddl...)

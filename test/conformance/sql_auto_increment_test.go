@@ -17,7 +17,7 @@ import (
 const (
 	createNumberedOrders = "CREATE TABLE orders (id INT64 AUTO_INCREMENT, item STRING, PRIMARY KEY (id))"
 	createNumberedLines  = "CREATE TABLE lines (id INT64 AUTO_INCREMENT, order_id INT64, item STRING, PRIMARY KEY (id))"
-	createNumberedNotes  = "CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"
+	createNumberedNotes  = "CREATE TABLE notes (tenant_id tk_string, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id)) TENANT KEY (tenant_id)"
 )
 
 // idColumn is the column of the results that return id alone.
@@ -46,7 +46,7 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep(createNumberedOrders),
 				sqlStep(createNumberedLines),
-				sqlStep(createNumberedNotes),
+				sqlStep(createTKString), sqlStep(createNumberedNotes),
 			)
 			r := cl.batch(t,
 				sqlStep("INSERT INTO orders (item) VALUES ('a'), ('b') RETURNING id"),

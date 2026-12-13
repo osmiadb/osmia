@@ -184,12 +184,12 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 				sqlStep("CREATE STREAM IF NOT EXISTS a (max_size = '1 KiB')"),
 			)
 			week := intervalValue(7*24*3600, 0)
-			cl.checkBoth(t, streamsQuery+" ORDER BY stream_name", nil, streamsColumns[:17], []*osmiav1.Row{
+			cl.checkView(t, streamsQuery+" ORDER BY stream_name", nil, streamsColumns[:17], []*osmiav1.Row{
 				streamRow("a", "LIMITS", nil, nil, nil, "REJECT", 0, 0, nil, 0),
 				streamRow("b", "WORKQUEUE", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST", 0, 0, float64Value(0), 0),
 			}, true)
 			cl.execDDL(t, sqlStep("ALTER STREAM b SET (max_age = NULL, max_size = '1 MiB', max_size_per_tenant = NULL, on_full = 'REJECT')"))
-			cl.checkBoth(t, streamsQuery+" WHERE stream_name = 'b'", nil, streamsColumns[:17], []*osmiav1.Row{
+			cl.checkView(t, streamsQuery+" WHERE stream_name = 'b'", nil, streamsColumns[:17], []*osmiav1.Row{
 				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT", 0, 0, float64Value(0), 0),
 			}, true)
 			for _, f := range []struct {
@@ -232,7 +232,7 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 			cl.emitIn(t, "", sqlStep("EMIT INTO s.x TYPE 'e' PAYLOAD X'00'"))
 			cl.execDDL(t, sqlStep("DROP SCHEMA s CASCADE"), sqlStep("CREATE SCHEMA s"), sqlStep("CREATE STREAM s.x"))
 			cl.checkBoth(t, "SELECT "+eventColumns+" FROM s.x", nil, eventColumnsOf, nil, false)
-			cl.checkBoth(t, streamsQuery+" ORDER BY schema_name, stream_name", nil, streamsColumns[:17], []*osmiav1.Row{
+			cl.checkView(t, streamsQuery+" ORDER BY schema_name, stream_name", nil, streamsColumns[:17], []*osmiav1.Row{
 				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT", 0, 0, float64Value(0), 0),
 				values(stringValue("s"), stringValue("x"), stringValue("LIMITS"), nullValue(), nullValue(), nullValue(), stringValue("REJECT"),
 					nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0), uint64Value(0), uint64Value(0), nullValue(), uint64Value(0)),
@@ -1044,7 +1044,7 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 				return values(stringValue("public"), stringValue("ev"), tenant, uint64Value(n), uint64Value(size), utilization, uint64Value(n), boolValue(true))
 			}
 			acme := row(stringValue("acme"), 2, 5, float64Value(5.0/(1<<20)*100))
-			cl.checkIn(t, "acme", sql, cols, []*osmiav1.Row{acme}, true)
+			cl.checkQueryIn(t, "acme", sql, cols, []*osmiav1.Row{acme}, true)
 			cl.checkQueryIn(t, "", sql+" ORDER BY tenant NULLS FIRST", cols, []*osmiav1.Row{
 				row(nullValue(), 1, 2, nullValue()), acme, row(stringValue("beta"), 1, 0, float64Value(0)),
 			}, true)

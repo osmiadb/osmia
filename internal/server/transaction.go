@@ -37,7 +37,7 @@ import (
 func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
 	var replayed *osmiav1.CommitTxResult
 	committed := &osmiav1.CommitTxResult{}
-	b, err := begin(stream, &replayed, &committed)
+	b, err := begin(ctx, stream, &replayed, &committed)
 	if err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func (s *databaseService) Transaction(ctx context.Context, stream osmiav1connect
 // returns the begin of the transaction. The replay of the first response of
 // its idempotency key goes to replayed, and the record of the key holds the
 // response in committed.
-func begin(stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed, committed **osmiav1.CommitTxResult) (queryprocessor.Begin, error) {
+func begin(ctx context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream, replayed, committed **osmiav1.CommitTxResult) (queryprocessor.Begin, error) {
 	msg, err := stream.Receive()
 	if errors.Is(err, io.EOF) {
 		return queryprocessor.Begin{}, dberr.New(reasons.InvalidRequest, "the client ended the stream before BeginTx; a stream of Transaction begins with BeginTx")
@@ -98,7 +98,7 @@ func begin(stream osmiav1connect.DatabaseServiceTransactionServerStream, replaye
 	if err != nil {
 		return queryprocessor.Begin{}, err
 	}
-	key, err := interactiveIdempotency(b, replayed, committed)
+	key, err := interactiveIdempotency(ctx, b, replayed, committed)
 	if err != nil {
 		return queryprocessor.Begin{}, err
 	}

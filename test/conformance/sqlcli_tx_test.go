@@ -76,9 +76,10 @@ func TestSQLBeginForTenant(t *testing.T) {
 
 // In a BEGIN CATALOG, DDL and authentication statements commit together at
 // COMMIT: all of them, or none of them. A statement of another class among
-// them fails at once, before COMMIT. An empty BEGIN CATALOG fails at
-// COMMIT, and so does BEGIN CATALOG with --tenant. The error of COMMIT names
-// the statement that failed.
+// them fails at once, before COMMIT, and so does a built-in type that
+// breaks its rules. An empty BEGIN CATALOG fails at COMMIT, and so does
+// BEGIN CATALOG with --tenant. The error of COMMIT names the statement that
+// failed.
 func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
@@ -106,12 +107,13 @@ func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
 		script string
 		exit   int
 	}{
-		"a failure at COMMIT":  {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
-		"a mixed statement":    {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); INSERT INTO ddl_a (id) VALUES (1); COMMIT;", 1},
-		"a nested BEGIN":       {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); BEGIN; COMMIT;", 1},
-		"an empty transaction": {"BEGIN CATALOG; COMMIT;", 1},
-		"ROLLBACK":             {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); ROLLBACK;", 0},
-		"DDL in BEGIN":         {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
+		"a failure at COMMIT":          {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
+		"a mixed statement":            {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); INSERT INTO ddl_a (id) VALUES (1); COMMIT;", 1},
+		"a nested BEGIN":               {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); BEGIN; COMMIT;", 1},
+		"an empty transaction":         {"BEGIN CATALOG; COMMIT;", 1},
+		"ROLLBACK":                     {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); ROLLBACK;", 0},
+		"a type that breaks its rules": {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, v DECIMAL(100, 2), PRIMARY KEY (id)); ROLLBACK;", 1},
+		"DDL in BEGIN":                 {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := sqlCLI(t, s, "", "-c", tc.script)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/background"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -541,7 +542,7 @@ func interactiveKey(key, response string) (*InteractiveKey, *replayed) {
 		TTL:      time.Hour,
 		Hash:     [sha256.Size]byte{1},
 		Response: func() ([]byte, error) { return []byte(response), nil },
-		Replay: func(response []byte) error {
+		Replay: func(response []byte, _ logentry.LSN) error {
 			r.got, r.response = true, string(response)
 			return nil
 		},

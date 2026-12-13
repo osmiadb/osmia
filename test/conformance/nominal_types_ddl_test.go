@@ -20,7 +20,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   EachSendMode(),
+		send:   NoTransactions("the test reads system views, which Query alone reads"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
@@ -41,7 +41,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				"DROP TYPE IF EXISTS nonexistent_type",
 			)...)
 
-			cl.checkBoth(t, "SELECT schema_name, type_name, base_type FROM system.types ORDER BY type_name", nil,
+			cl.checkView(t, "SELECT schema_name, type_name, base_type FROM system.types ORDER BY type_name", nil,
 				[]*osmiav1.Column{
 					{Name: "schema_name", Type: "STRING"},
 					{Name: "type_name", Type: "STRING"},
@@ -113,7 +113,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				"CREATE TABLE nom_events (at t_ts, k t_i64, PRIMARY KEY (k), INDEX (at))",
 			)...)
 
-			cl.checkBoth(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'nom_users' ORDER BY ordinal_position", nil,
+			cl.checkView(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'nom_users' ORDER BY ordinal_position", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}, {Name: "data_type", Type: "STRING"}},
 				[]*osmiav1.Row{
 					values(stringValue("tid"), stringValue("public.t_str")),
@@ -176,7 +176,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 			if c.configuration == configSingleNode {
 				s = s.restart(t)
 				cl = newClient(t, s, c.entryPoint)
-				cl.checkBoth(t, "SELECT type_name FROM system.types WHERE type_name = 't_i64'", nil,
+				cl.checkView(t, "SELECT type_name FROM system.types WHERE type_name = 't_i64'", nil,
 					[]*osmiav1.Column{{Name: "type_name", Type: "STRING"}},
 					[]*osmiav1.Row{values(stringValue("t_i64"))}, false)
 			}

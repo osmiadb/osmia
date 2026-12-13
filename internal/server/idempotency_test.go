@@ -167,7 +167,7 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	var replayed *osmiav1.CommitTxResult
 	committed := &osmiav1.CommitTxResult{}
-	key, err := interactiveIdempotency(&osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed, &committed)
+	key, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed, &committed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,10 +176,10 @@ func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := key.Replay(first); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetCount() != 2 {
+	if err := key.Replay(first, 0); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetCount() != 2 {
 		t.Fatalf("the replay of the first commit = %v, %v, want the CommitTxResult with its result and replayed", replayed, err)
 	}
-	if err := key.Replay([]byte{0xff}); err == nil {
+	if err := key.Replay([]byte{0xff}, 0); err == nil {
 		t.Error("the replay of bytes that are no response succeeded")
 	}
 }
@@ -192,7 +192,7 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	hash := func(b *osmiav1.BeginTx) [32]byte {
 		t.Helper()
 		var replayed, committed *osmiav1.CommitTxResult
-		key, err := interactiveIdempotency(b, &replayed, &committed)
+		key, err := interactiveIdempotency(t.Context(), b, &replayed, &committed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -216,11 +216,11 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 		t.Error("a fingerprint of 64 bytes has the hash of another begin")
 	}
 	var replayed, committed *osmiav1.CommitTxResult
-	_, err := interactiveIdempotency(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, &replayed, &committed)
+	_, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, &replayed, &committed)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue {
 		t.Errorf("a fingerprint of 65 bytes = %v, want INVALID_VALUE", err)
 	}
-	_, err = interactiveIdempotency(&osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, &replayed, &committed)
+	_, err = interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, &replayed, &committed)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("a fingerprint with no key = %v, want INVALID_REQUEST", err)
 	}

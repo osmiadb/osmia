@@ -705,7 +705,7 @@ func (it *Interactive) recorded() (bool, error) {
 			case r.kind != recordOfTransaction || r.hash != k.Hash:
 				err = keyReused(r, recordOfTransaction)
 			default:
-				if err = k.Replay(r.response); err == nil {
+				if err = k.Replay(r.response, it.catalog); err == nil {
 					err = errEnded
 				}
 			}

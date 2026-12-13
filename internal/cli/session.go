@@ -286,9 +286,9 @@ func errAbortedCommit() error {
 }
 
 // hold checks the statement sql of a transaction of BEGIN CATALOG, and holds
-// it for COMMIT. The statement must parse, and be a statement that
-// ExecuteCatalogTx sends: DDL, or a statement of authentication. Otherwise
-// the transaction aborts.
+// it for COMMIT. The statement must parse, be a statement that
+// ExecuteCatalogTx sends: DDL, or a statement of authentication, and pass
+// checkStatic. Otherwise the transaction aborts.
 func (s *session) hold(sql string) error {
 	parsed, perr := syntax.Parse(sql)
 	if perr != nil {
@@ -296,6 +296,9 @@ func (s *session) hold(sql string) error {
 	}
 	if kind := parsed.Statement.Kind(); !kind.Class().Sends(statements.RpcExecuteCatalogTx) {
 		return s.fail(fmt.Errorf("INVALID_REQUEST: a transaction of BEGIN CATALOG cannot hold %s, which is a statement of the class %s; it holds DDL and statements of authentication alone", kind.Name(), kind.Class().Title()))
+	}
+	if err := checkStatic(sql, parsed); err != nil {
+		return s.fail(err)
 	}
 	s.tx.catalog = append(s.tx.catalog, sql)
 	return nil

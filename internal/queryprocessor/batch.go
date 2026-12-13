@@ -10,8 +10,10 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -273,7 +275,13 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 		}
 	}
 	ver := s.Catalog().Version()
-	tx := p.newTxWithShared(s, shared, b.req)
+	lead := &uncommittedLeader{ids: leader{p: p}, state: s, numbers: map[string]uint64{}}
+	var tx *txn.Tx
+	if shared == nil {
+		tx = txn.New(s, lead, b.req)
+	} else {
+		tx = txn.NewWithShared(s, shared, lead, b.req)
+	}
 	if b.readOnly {
 		tx.ReadOnly()
 	}
@@ -282,6 +290,58 @@ func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Res
 		return nil, 0, err
 	}
 	return results, ver, nil
+}
+
+// uncommittedLeader is the txn.Leader of a run that commits nothing. It
+// gives the numbers of the counters of AUTO_INCREMENT columns and of row IDs
+// from the values of the counters in the state that the run reads, and
+// keeps what the run takes and raises to itself: the counters of the
+// Adjudicator do not change, so a dry run uses up no number that a later
+// commit could take. The numbers are above every number of a row of the
+// state, as the commits write the counters with their rows. It takes object
+// IDs from the Adjudicator, which never gives an object ID twice.
+type uncommittedLeader struct {
+	ids   leader
+	state *snapshot
+	// numbers holds, by the key of each counter that the run used, the
+	// highest number that the run took or raised the counter to.
+	numbers map[string]uint64
+}
+
+func (l *uncommittedLeader) NewObjectID() (uint64, error) { return l.ids.NewObjectID() }
+
+func (l *uncommittedLeader) TakeNumber(_ context.Context, m commitrequest.Mark, limit uint64, _ logentry.LSN) (uint64, error) {
+	n, err := l.number(m.Key)
+	if err != nil || n >= limit {
+		return 0, err
+	}
+	l.numbers[string(m.Key)] = n + 1
+	return n + 1, nil
+}
+
+func (l *uncommittedLeader) RaiseCounter(_ context.Context, m commitrequest.Mark, limit, n uint64) error {
+	cur, err := l.number(m.Key)
+	if err != nil {
+		return err
+	}
+	l.numbers[string(m.Key)] = max(cur, min(n, limit))
+	return nil
+}
+
+// number returns the highest number that the counter at key gave: the
+// number that the run took or raised it to, or else its value in the state.
+func (l *uncommittedLeader) number(key []byte) (uint64, error) {
+	if n, ok := l.numbers[string(key)]; ok {
+		return n, nil
+	}
+	value, found, err := l.state.Get(key)
+	if err != nil || !found {
+		return 0, err
+	}
+	if kind, ok := keys.KindOf(key); ok && kind == keys.RowIdCounter {
+		return access.DecodeRowIDCounter(value)
+	}
+	return access.DecodeCounter(value)
 }
 
 // errDryRunDeferred is the failure of a statement of a dry run whose
@@ -552,13 +612,14 @@ func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error) ([]exec
 
 // complete completes the results out of a batch with what the commit gave
 // the events of its transaction, in f: the rows of each statement that
-// returned values that the commit gives. Then it checks the results with
-// fit, when fit is not nil.
+// returned values that the commit gives, and the error of a statement has
+// the index of the statement in out. Then it checks the results with fit,
+// when fit is not nil.
 func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Result) error) error {
-	for _, r := range out {
+	for i, r := range out {
 		if r.Complete != nil {
 			if err := r.Complete(f.Emits); err != nil {
-				return err
+				return AtStep(i, err)
 			}
 		}
 	}

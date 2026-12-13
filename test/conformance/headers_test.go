@@ -354,3 +354,54 @@ func TestCatalogVersionHeaderOnQuery(t *testing.T) {
 		},
 	})
 }
+
+// A BeginTx returns the catalog version of its snapshot in
+// x-osmia-catalog-version, also when its idempotency key replays the first
+// commit.
+func TestCatalogVersionHeaderOnAReplayedBeginTx(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		begin := func(what string) (*txStream, *osmiav1.TransactionResponse, uint64) {
+			t.Helper()
+			ctx, info := connect.NewClientContext(t.Context())
+			stream, err := cl.db.Transaction(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := stream.Close(); err != nil {
+					t.Errorf("close the stream of Transaction: %v", err)
+				}
+			})
+			tx := &txStream{stream: stream}
+			got, res := tx.call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "k"}))
+			if got.code != 0 {
+				t.Fatalf("%s = %v", what, got)
+			}
+			return tx, res, parseCatalogVersionHeader(t, what, info.ResponseHeader().Values(catalogVersionHeader))
+		}
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+		tx, res, v1 := begin("the first BeginTx")
+		if res.GetBegun() == nil {
+			t.Fatalf("the first BeginTx = %v, want begun", res)
+		}
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("the first commit = %v", got)
+		}
+		got, _, hdrs := cl.catalogTxWithHeaders(t, &osmiav1.ExecuteCatalogTxRequest{Statements: sqlSteps("CREATE TABLE u (id INT64, PRIMARY KEY (id))")})
+		if got.code != 0 {
+			t.Fatalf("CREATE TABLE u = %v", got)
+		}
+		v2 := parseCatalogVersionHeader(t, "CREATE TABLE u", hdrs)
+		_, res, v := begin("the BeginTx that replays")
+		if !res.GetCommitted().GetReplayed() {
+			t.Fatalf("the second BeginTx with the key = %v, want the replay of the first commit", res)
+		}
+		if v != v2 || v2 <= v1 {
+			t.Errorf("the replayed BeginTx has the catalog version %d, want %d of its snapshot, more than %d", v, v2, v1)
+		}
+	}))
+}

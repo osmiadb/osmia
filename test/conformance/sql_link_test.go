@@ -248,7 +248,7 @@ func TestCreateTableChecksItsLinks(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE TABLE d (id INT64, c INT64 DEFAULT 1, PRIMARY KEY (id), LINK c_link (c) TO customers)"))
 			cl.batch(t, sqlStep("INSERT INTO customers (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO d (id) VALUES (1)"))
 			cl.fails(t, wantReferenceViolation("public.d", "c_link"), sqlStep("DELETE FROM d"), sqlStep("DELETE FROM customers"), sqlStep("INSERT INTO d (id) VALUES (2)"))
-			cl.checkBoth(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'z'", nil,
+			cl.checkView(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'z'", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}, {Name: "data_type", Type: "STRING"}},
 				[]*osmiav1.Row{
 					values(stringValue("id"), stringValue("INT64")),

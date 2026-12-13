@@ -2,6 +2,7 @@ package server
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"math"
@@ -15,6 +16,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 )
@@ -268,12 +270,13 @@ const fingerprintMaxBytes = 64
 // interactiveIdempotency returns the idempotency key of the interactive
 // transaction that b begins, with the hash of b without its tag, and with
 // the functions that record its response, committed, and replay the first
-// response to replayed. It returns nil when b has no key, and fails as
+// response to replayed, with the catalog version of its snapshot in the
+// header of the response of ctx. It returns nil when b has no key, and fails as
 // idempotencyKey does. A fingerprint over fingerprintMaxBytes fails with
 // INVALID_VALUE, and a fingerprint with no key with INVALID_REQUEST. The
 // messages name the size of the fingerprint alone, as its bytes can be a
 // value of the data of the client.
-func interactiveIdempotency(b *osmiav1.BeginTx, replayed, committed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
+func interactiveIdempotency(ctx context.Context, b *osmiav1.BeginTx, replayed, committed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
 	key, ttl, ok, err := idempotencyKey(b.GetIdempotencyKey(), b.GetIdempotencyTtl(), "BeginTx")
 	if err != nil {
 		return nil, err
@@ -294,13 +297,14 @@ func interactiveIdempotency(b *osmiav1.BeginTx, replayed, committed **osmiav1.Co
 		Response: func() ([]byte, error) {
 			return proto.Marshal(*committed)
 		},
-		Replay: func(response []byte) error {
+		Replay: func(response []byte, catalogVersion logentry.LSN) error {
 			r := &osmiav1.CommitTxResult{}
 			if err := proto.Unmarshal(response, r); err != nil {
 				return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)
 			}
 			r.Replayed = true
 			*replayed = r
+			setCatalogVersionHeader(ctx, uint64(catalogVersion))
 			return nil
 		},
 	}, nil

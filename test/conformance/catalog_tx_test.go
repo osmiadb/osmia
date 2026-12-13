@@ -77,9 +77,9 @@ func TestADryRunOfACatalogTransactionChangesNothing(t *testing.T) {
 // its checks and asserts, and commits nothing: a later step reads the
 // writes of an earlier one, a constraint or an assert fails it at its step,
 // and Query then reads none of its writes. Its header has the catalog
-// version that it read. A RETURNING of a value that the commit gives fails
-// with INVALID_REQUEST, as a dry run has no commit. dry_run with an
-// idempotency key or TTL fails with INVALID_REQUEST.
+// version that it read. A dry run changes no counter of an AUTO_INCREMENT
+// column, even when it writes the largest number of the type. dry_run with
+// an idempotency key or TTL fails with INVALID_REQUEST.
 func TestADryRunOfABatchCommitsNothing(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -115,10 +115,19 @@ func TestADryRunOfABatchCommitsNothing(t *testing.T) {
 			}}
 			checkFailure(t, "a dry run with an assert that fails", cl.executeTx(t, asserted), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1"}})
 
-			seq := sqlBatch("SELECT id FROM t", "EMIT INTO s TYPE 'e' RETURNING seq")
-			seq.DryRun = true
-			checkFailure(t, "a dry run with RETURNING seq", cl.executeTx(t, seq), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
 			wantIDs(t, "after the dry runs that failed", cl, 1)
+
+			cl.execDDL(t, sqlStep("CREATE TABLE n (id INT64 AUTO_INCREMENT, v Nullable(STRING), PRIMARY KEY (id))"))
+			full := sqlBatch("INSERT INTO n (id) VALUES (9223372036854775807)", "INSERT INTO n (v) VALUES ('a')")
+			full.DryRun = true
+			checkFailure(t, "a dry run that takes a number after the largest one", cl.executeTx(t, full), failure{connect.CodeOutOfRange, "VALUE_OUT_OF_RANGE", map[string]string{"stepIndex": "1"}})
+			raised := sqlBatch("INSERT INTO n (id) VALUES (9223372036854775807)")
+			raised.DryRun = true
+			if got := cl.executeTx(t, raised); got.code != 0 {
+				t.Fatalf("the dry run of an INSERT of the largest number = %v", got)
+			}
+			r := cl.batch(t, sqlStep("INSERT INTO n (v) VALUES ('a') RETURNING id"))
+			checkResult(t, "an INSERT that takes a number after the dry runs", r[0], idColumn, int64Rows(1), true)
 
 			for _, req := range []*osmiav1.ExecuteTxRequest{
 				{Steps: sqlSteps("INSERT INTO t (id) VALUES (5)"), DryRun: true, IdempotencyKey: "k"},

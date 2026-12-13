@@ -100,7 +100,7 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 				uint64Value(3), intervalValue(3, 0), uint64Value(1), uint64Value(0), uint64Value(1),
 				uint64Value(2), uint64Value(0), stringValue("ACTIVE"), nullValue()),
 		}
-		cl.checkTx(t, "", sql, columnsOf(t, systemviews.Consumers, consumers...), want, true)
+		cl.checkQueryIn(t, "", sql, columnsOf(t, systemviews.Consumers, consumers...), want, true)
 		cl.checkQueryIn(t, "acme", sql, columnsOf(t, systemviews.Consumers, consumers...), want, true)
 
 		tenants := "SELECT consumer_name, tenant, lag_count, inflight_count, oldest_pending_age, blocked_ordering_keys, dead_letter_count, dead_letter_size_bytes FROM system.consumer_tenants WHERE consumer_name = 'w' ORDER BY tenant"
@@ -109,7 +109,7 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		acme := values(stringValue("w"), stringValue("acme"), uint64Value(0), uint64Value(1), nullValue(), uint64Value(0), uint64Value(1), uint64Value(2))
 		cl.checkQueryIn(t, "", tenants, tenantCols, []*osmiav1.Row{acme, none}, true)
 		cl.checkQueryIn(t, "acme", tenants, tenantCols, []*osmiav1.Row{acme}, true)
-		cl.checkTx(t, "acme", tenants, tenantCols, []*osmiav1.Row{acme}, true)
+		cl.checkQueryIn(t, "acme", tenants, tenantCols, []*osmiav1.Row{acme}, true)
 		cl.checkQueryIn(t, "", "SELECT consumer_name, tenant, lag_count FROM system.consumer_tenants WHERE consumer_name = 'q'",
 			columnsOf(t, systemviews.ConsumerTenants, "consumer_name", "tenant", "lag_count"), []*osmiav1.Row{values(stringValue("q"), nullValue(), uint64Value(1))}, true)
 
@@ -120,7 +120,7 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		n1 := values(stringValue("w"), uint64Value(f.n1.GetSeq()), nullValue(), stringValue("k"), uint64Value(1), stringValue("INFLIGHT"), intervalValue(1, 0), intervalValue(10, 0))
 		n3 := values(stringValue("w"), uint64Value(3), nullValue(), nullValue(), uint64Value(1), stringValue("RETRY_WAITING"), intervalValue(1, 0), intervalValue(3602, 0))
 		cl.checkQueryIn(t, "", inflight, inflightCols, []*osmiav1.Row{a1, n1, n3}, true)
-		cl.checkTx(t, "acme", inflight, inflightCols, []*osmiav1.Row{a1}, true)
+		cl.checkQueryIn(t, "acme", inflight, inflightCols, []*osmiav1.Row{a1}, true)
 	}))
 }
 

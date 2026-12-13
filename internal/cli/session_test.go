@@ -226,8 +226,10 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 
 // BEGIN CATALOG holds the statements, checks each one when it arrives, and
 // sends them in one ExecuteCatalogTx at COMMIT. ROLLBACK sends nothing. A
-// statement that does not parse, a statement of another class, and a nested
-// BEGIN abort the transaction at once, and send nothing. An empty BEGIN
+// statement that does not parse, a statement with a built-in type or a name
+// of a new table or column that breaks the rules, a statement of another
+// class, and a nested BEGIN abort the transaction at once, and send nothing.
+// A named type, which the catalog decides, fails at COMMIT. An empty BEGIN
 // CATALOG fails at COMMIT, and --tenant rejects BEGIN CATALOG. The error of
 // COMMIT names the statement at its stepIndex, and the position of its
 // sqlOffset.
@@ -257,7 +259,7 @@ func TestSessionSendsABeginCatalogInOneExecuteCatalogTx(t *testing.T) {
 	}
 
 	rec.calls = nil
-	run("BEGIN CATALOG", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "ROLLBACK")
+	run("BEGIN CATALOG", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "CREATE TABLE h (id INT64, v Struct(a public.money, b DECIMAL(38, 2)), w Nullable(TIMESTAMP('UTC')), PRIMARY KEY (id))", "ROLLBACK")
 	if len(rec.calls) != 0 || s.inTx() {
 		t.Fatalf("ROLLBACK sent %v, in a transaction %v", rec.calls, s.inTx())
 	}
@@ -275,6 +277,15 @@ func TestSessionSendsABeginCatalogInOneExecuteCatalogTx(t *testing.T) {
 		"START JOB DELETE FROM a",
 		"EXPLAIN SELECT * FROM a",
 		"CREATE TABLE d (id INT64 PRIMARY",
+		"CREATE TABLE d2 (id INT64, v DECIMAL(100, 2), PRIMARY KEY (id))",
+		"CREATE TABLE d2 (id INT64, v DECIMAL(5, 10), PRIMARY KEY (id))",
+		"CREATE TABLE d2 (id INT64, v Nullable(Array(DECIMAL(0, 0))), PRIMARY KEY (id))",
+		"CREATE TABLE d2 (id INT64, v Map(STRING, Nullable(Nullable(INT64))), PRIMARY KEY (id))",
+		"CREATE TABLE d2 (id INT64, v Struct(a public.money, b DECIMAL(100, 2)), PRIMARY KEY (id))",
+		"CREATE TABLE d2 (id INT64, v TIMESTAMP('Nowhere/Nothing'), PRIMARY KEY (id))",
+		"ALTER TABLE a ADD COLUMN v DECIMAL(100, 2)",
+		"CREATE TABLE D2 (id INT64, PRIMARY KEY (id))",
+		"CREATE TABLE d2 (Id INT64, PRIMARY KEY (Id))",
 		"BEGIN",
 		"BEGIN CATALOG",
 	} {

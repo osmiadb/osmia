@@ -125,7 +125,7 @@ func TestAddColumnGivesTheRowsThatAreThereTheValueOfItsDefault(t *testing.T) {
 				values(int64Value(5), stringValue("e"), nullValue(), nullValue(), int64Value(1), t1),
 			}, true)
 			query, cols := tableColumns("items")
-			cl.checkBoth(t, query, nil, cols, []*osmiav1.Row{
+			cl.checkView(t, query, nil, cols, []*osmiav1.Row{
 				columnRow("id", 1, "INT64", nil, nil),
 				columnRow("name", 2, "STRING", nil, nil),
 				columnRow("qty", 3, "Nullable(INT64)", nil, nil),
@@ -183,7 +183,7 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 			}
 			cl.execDDLFails(t, existsAlready("COLUMN", "public.items.qty"), sqlStep("ALTER TABLE items ADD COLUMN note Nullable(STRING)"), sqlStep("ALTER TABLE items ADD COLUMN qty INT64 DEFAULT 1"))
 			query, cols := tableColumns("items")
-			cl.checkBoth(t, query, nil, cols, []*osmiav1.Row{
+			cl.checkView(t, query, nil, cols, []*osmiav1.Row{
 				columnRow("id", 1, "INT64", nil, nil),
 				columnRow("name", 2, "STRING", nil, nil),
 				columnRow("qty", 3, "Nullable(INT64)", nil, nil),
@@ -325,8 +325,8 @@ func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 				}, true)
 			cl.checkBoth(t, "SELECT * FROM docs WHERE body = 'b'", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "title", Type: "STRING"}, {Name: "body", Type: "Nullable(STRING)"}, {Name: "code", Type: "STRING"}}, nil, false)
-			cl.checkBoth(t, "SELECT count(*) AS n FROM system.indexes WHERE table_name = 'docs'", nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, false)
-			cl.checkBoth(t, "SELECT constraint_name FROM system.constraints WHERE table_name = 'docs' ORDER BY constraint_name", nil,
+			cl.checkView(t, "SELECT count(*) AS n FROM system.indexes WHERE table_name = 'docs'", nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, false)
+			cl.checkView(t, "SELECT constraint_name FROM system.constraints WHERE table_name = 'docs' ORDER BY constraint_name", nil,
 				[]*osmiav1.Column{{Name: "constraint_name", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("_pkey")), values(stringValue("title_ok"))}, true)
 		},
 	})
@@ -372,7 +372,7 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 			cl.checkBoth(t, "SELECT id, item, item_link.name AS name FROM entries ORDER BY id", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "item", Type: "INT64"}, {Name: "name", Type: "STRING"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(1), stringValue("a")), values(int64Value(2), int64Value(1), stringValue("a"))}, true)
-			cl.checkBoth(t, "SELECT schema_name, table_name FROM system.tables ORDER BY schema_name, table_name", nil,
+			cl.checkView(t, "SELECT schema_name, table_name FROM system.tables ORDER BY schema_name, table_name", nil,
 				[]*osmiav1.Column{{Name: "schema_name", Type: "STRING"}, {Name: "table_name", Type: "STRING"}},
 				[]*osmiav1.Row{
 					values(stringValue("public"), stringValue("entries")),
@@ -380,7 +380,7 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 					values(stringValue("public"), stringValue("tags")),
 					values(stringValue("shop"), stringValue("baskets")),
 				}, true)
-			cl.checkBoth(t, "SELECT definition FROM system.constraints WHERE constraint_type = 'CHECK'", nil,
+			cl.checkView(t, "SELECT definition FROM system.constraints WHERE constraint_type = 'CHECK'", nil,
 				[]*osmiav1.Column{{Name: "definition", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("entries.id > 0 AND public.entries.id < 100"))}, false)
 			cl.execDDL(t, sqlStep("ALTER TABLE entries DROP LINK tag_link"), sqlStep("ALTER TABLE entries DROP COLUMN tag"), sqlStep("DROP TABLE tags"))
 		},
@@ -431,16 +431,16 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 			checkResult(t, "SELECT of the renamed column of TENANT KEY", cl.batchIn(t, "a", sqlStep("SELECT team, id, body FROM notes"))[0],
 				[]*osmiav1.Column{{Name: "team", Type: "STRING"}, {Name: "id", Type: "INT64"}, {Name: "body", Type: "STRING"}},
 				[]*osmiav1.Row{values(stringValue("a"), int64Value(1), stringValue("x"))}, false)
-			cl.checkBoth(t, "SELECT tenant_column FROM system.tables WHERE table_name = 'notes'", nil,
+			cl.checkView(t, "SELECT tenant_column FROM system.tables WHERE table_name = 'notes'", nil,
 				[]*osmiav1.Column{{Name: "tenant_column", Type: "Nullable(STRING)"}}, []*osmiav1.Row{values(stringValue("team"))}, false)
 			query, cols := tableColumns("stock")
-			cl.checkBoth(t, query, nil, cols, []*osmiav1.Row{
+			cl.checkView(t, query, nil, cols, []*osmiav1.Row{
 				columnRow("id", 1, "INT64", nil, nil),
 				columnRow("item", 2, "INT64", nil, nil),
 				columnRow("units", 3, "INT64", nil, nil),
 				columnRow("twice", 4, "INT64", nil, str("units * 2")),
 			}, true)
-			cl.checkBoth(t, "SELECT definition FROM system.constraints WHERE constraint_name = 'amount_ok'", nil,
+			cl.checkView(t, "SELECT definition FROM system.constraints WHERE constraint_name = 'amount_ok'", nil,
 				[]*osmiav1.Column{{Name: "definition", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("stock.units >= 0"))}, false)
 		},
 	})
@@ -506,9 +506,9 @@ func TestDropIndexAndConstraintTakeAwayTheirRules(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO codes (id, name, code) VALUES (3, '', 'x')"))
 			cl.checkBoth(t, "SELECT id FROM codes WHERE name = 'b' OR code = 'x' ORDER BY id", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}},
 				[]*osmiav1.Row{values(int64Value(1)), values(int64Value(2)), values(int64Value(3))}, true)
-			cl.checkBoth(t, "SELECT constraint_name FROM system.constraints WHERE table_name = 'codes'", nil,
+			cl.checkView(t, "SELECT constraint_name FROM system.constraints WHERE table_name = 'codes'", nil,
 				[]*osmiav1.Column{{Name: "constraint_name", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("_pkey"))}, false)
-			cl.checkBoth(t, "SELECT count(*) AS n FROM system.indexes WHERE table_name = 'codes'", nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, false)
+			cl.checkView(t, "SELECT count(*) AS n FROM system.indexes WHERE table_name = 'codes'", nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, false)
 		},
 	})
 }

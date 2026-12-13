@@ -101,16 +101,13 @@ func TestATableHasAtMost1000Columns(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   EachSendMode(),
+		send:   NoTransactions("the test reads system views, which Query alone reads"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.ddlFails(t, "CREATE TABLE of 1,001 columns", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep(createWideTable("wide", tableMaxColumns)))
 			cl.ddl(t, "CREATE TABLE of 1,000 columns", sqlStep(createWideTable("wide", tableMaxColumns-1)))
-			r := cl.batch(t, sqlStep("SELECT count(*) FROM system.columns WHERE table_name = 'wide'"))[0]
-			if got := r.GetRows().GetRows(); len(got) != 1 || got[0].GetValues()[0].GetInt64Value() != tableMaxColumns {
-				t.Errorf("the columns of the table wide in system.columns = %v, want %d", got, tableMaxColumns)
-			}
+			cl.checkView(t, "SELECT count(*) AS n FROM system.columns WHERE table_name = 'wide'", nil, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(tableMaxColumns))}, false)
 		},
 	})
 }

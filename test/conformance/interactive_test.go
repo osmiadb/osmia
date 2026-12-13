@@ -704,6 +704,39 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		got, _ = tx.commitWithSteps(t, sqlStep("INSERT INTO t (id) VALUES (5)"), sqlStep("INSERT INTO t (id) VALUES (1)"))
 		checkFailure(t, "CommitTx with a duplicate key", got, failure{connect.CodeAlreadyExists, "UNIQUE_VIOLATION", map[string]string{"constraint": "_pkey", "objectName": "public.t", "objectType": "TABLE", "stepIndex": "1"}})
+
+		divide := "EMIT INTO s TYPE 'e' RETURNING seq / (seq - seq)"
+		tx = cl.begin(t, &osmiav1.BeginTx{})
+		got, _ = tx.commitWithSteps(t, sqlStep("SELECT id FROM t"), sqlStep(divide))
+		checkFailure(t, "CommitTx with a RETURNING that divides by 0", got, failure{connect.CodeOutOfRange, "DIVISION_BY_ZERO", map[string]string{"stepIndex": "1"}})
+		checkFailure(t, "ExecuteTx with a RETURNING that divides by 0", cl.executeTx(t, sqlBatch("SELECT id FROM t", divide)), failure{connect.CodeOutOfRange, "DIVISION_BY_ZERO", map[string]string{"stepIndex": "1"}})
 		wantIDs(t, "after the commits that failed", cl, 1, 2)
+		if got, q := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT type FROM s"}); got.code != 0 || len(q.GetRows()) != 1 {
+			t.Errorf("the stream s after the commits that failed = %v, %d events, want the 1 of the first commit", got, len(q.GetRows()))
+		}
+	}))
+}
+
+// A step of CommitTx that conflicts fails with TX_CONFLICT with no
+// stepIndex, as a statement before CommitTx does: here a PURGE TENANT after
+// the begin deleted the counter of the AUTO_INCREMENT column that the step
+// takes a number from.
+func TestAStepOfCommitTxThatConflictsHasNoStepIndex(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep(createNumberedNotes))
+		cl.batchIn(t, "a", sqlStep("INSERT INTO notes (body) VALUES ('x')"))
+
+		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: "a"})
+		cl.batchIn(t, "a", sqlStep("PURGE TENANT 'a'"))
+		got, _ := tx.commitWithSteps(t, sqlStep("SELECT 1"), sqlStep("INSERT INTO notes (body) VALUES ('y')"))
+		if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {
+			t.Fatalf("CommitTx with an INSERT after the purge of its counter = %v, want TX_CONFLICT", got)
+		}
+		if i, ok := got.metadata["stepIndex"]; ok {
+			t.Errorf("TX_CONFLICT of a step of CommitTx has stepIndex %s, want none", i)
+		}
 	}))
 }

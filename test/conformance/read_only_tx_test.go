@@ -175,3 +175,58 @@ func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
 		}
 	}))
 }
+
+// A view of the namespace system is for Query alone. A statement that reads
+// one in a transaction fails with INVALID_REQUEST: in a batch that writes,
+// in a dry run, and in a read-only batch, in the FROM of the statement, of
+// a subquery, or of a WITH, and in EXPLAIN of such a SELECT. Query reads
+// the view.
+func TestATransactionCannotReadASystemView(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("read_only and dry_run are fields of ExecuteTxRequest; the interactive form has its own test"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT count(*) FROM system.tables"}); got.code != 0 {
+				t.Fatalf("Query of system.tables = %v", got)
+			}
+			for _, sql := range []string{
+				"SELECT count(*) FROM system.tables",
+				"SELECT id FROM t WHERE id IN (SELECT 1 FROM system.tables)",
+				"WITH v AS (SELECT name FROM system.tables) SELECT count(*) FROM v",
+				"EXPLAIN SELECT count(*) FROM system.tables",
+			} {
+				for _, tc := range []struct {
+					what string
+					req  *osmiav1.ExecuteTxRequest
+				}{
+					{"a batch", sqlBatch("SELECT id FROM t", sql)},
+					{"a dry run", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t", sql), DryRun: true}},
+					{"a read-only batch", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t", sql), ReadOnly: true}},
+				} {
+					checkFailure(t, tc.what+" with "+sql, cl.executeTx(t, tc.req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
+				}
+			}
+		},
+	})
+}
+
+// A statement of an interactive transaction that reads a view of the
+// namespace system fails with INVALID_REQUEST, in a transaction that may
+// write and in a read-only one.
+func TestAnInteractiveTransactionCannotReadASystemView(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		for _, b := range []*osmiav1.BeginTx{{}, {ReadOnly: true}} {
+			tx := cl.begin(t, b)
+			got, _ := tx.execute(t, sqlStep("SELECT count(*) FROM system.tables"))
+			checkFailure(t, fmt.Sprintf("SELECT of system.tables in the transaction of %v", b), got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+		}
+	}))
+}

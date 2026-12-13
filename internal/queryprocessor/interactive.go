@@ -51,8 +51,9 @@ type InteractiveKey struct {
 	// commit calls it again after it completed their results.
 	Response func() ([]byte, error)
 	// Replay receives the first response of a valid record of the key with
-	// the same hash. Transaction then runs nothing.
-	Replay func(response []byte) error
+	// the same hash, and the catalog version of the snapshot of the begin
+	// that read the record. Transaction then runs nothing.
+	Replay func(response []byte, catalogVersion logentry.LSN) error
 }
 
 // End is how the client ends an interactive transaction. The zero End is
@@ -260,7 +261,8 @@ func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
 // transaction with Commit.
 //
 // When a statement fails, the transaction aborts, and CommitSteps returns
-// the error with the index of the statement in steps. A read-only
+// the error with the index of the statement in steps. A TX_CONFLICT has no
+// index: its metadata names the read that conflicted. A read-only
 // transaction carries no statement in its commit: CommitSteps then fails
 // with INVALID_REQUEST, and the transaction aborts.
 func (it *Interactive) CommitSteps(steps []Step, fit func([]exec.Result) error) error {
@@ -277,7 +279,10 @@ func (it *Interactive) CommitSteps(steps []Step, fit func([]exec.Result) error) 
 	for j, s := range steps {
 		res, err := it.run(s, nil)
 		if err != nil {
-			it.end(AtStep(j, err))
+			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.TxConflict {
+				err = AtStep(j, err)
+			}
+			it.end(err)
 			return it.err
 		}
 		results[j] = res

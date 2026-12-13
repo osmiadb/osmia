@@ -91,9 +91,13 @@ var stateItems = []stateItem{
 // notState holds each field of Machine that is not a part of the state, and
 // why.
 var notState = map[string]string{
-	"views":  "the Views read the Table / State layer, which is an item of the state",
-	"failed": "a Machine with a failed write has no digest",
-	"closed": "a closed Machine has no state to read",
+	"views":       "the Views read the Table / State layer, which is an item of the state",
+	"failed":      "a Machine with a failed write has no digest",
+	"closed":      "a closed Machine has no state to read",
+	"fsys":        "the disk holds the layers, which are items of the state",
+	"dir":         "the directory holds the layers, which are items of the state",
+	"tablesOpts":  "the options of the Table / State layer do not change what it holds",
+	"streamsOpts": "the options of the Stream layer do not change what it holds",
 }
 
 // TestEachFieldOfAMachineIsAnItemOfTheStateOrNot fails when a field of

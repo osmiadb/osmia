@@ -71,7 +71,13 @@ import (
 // Journal calls it from one goroutine. Other goroutines read the state
 // through Views.
 type Machine struct {
-	tables *kv.EngineStore
+	fsys vfs.FS
+	dir  string
+	// tablesOpts and streamsOpts are the options with which the Machine
+	// opens its layers, at the open and after an install.
+	tablesOpts  kv.Options
+	streamsOpts stream.Options
+	tables      *kv.EngineStore
 	// streams is the Stream layer. The owner goroutine of the Table / State
 	// layer reads it to sync it before each flush.
 	streams    atomic.Pointer[stream.Store]
@@ -108,6 +114,10 @@ const (
 	// StageBeforeStreamReclaim runs in Views.reclaim after snapshotting the
 	// open-view pin LSN and before calling stream.Store.Reclaim.
 	StageBeforeStreamReclaim
+	// StageInstallDrain runs in InstallSnapshot after the Views stopped
+	// giving new Views, and before the install waits for the open Views to
+	// close.
+	StageInstallDrain
 )
 
 // Options are the options of Open.
@@ -159,6 +169,9 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	if err := makeDir(fsys, dir); err != nil {
 		return nil, err
 	}
+	if err := finishInstall(fsys, dir); err != nil {
+		return nil, err
+	}
 	tablesOnBroken := o.Tables.OnBroken
 	var brokenOnce sync.Once
 	wrapBroken := func(primary func(error)) func(error) {
@@ -176,33 +189,44 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 	reportTables := wrapBroken(tablesOnBroken)
 	reportStreams := wrapBroken(o.Streams.OnBroken)
 
-	m := &Machine{views: &Views{onBroken: reportStreams}}
-	o.Tables.Group, o.Tables.BeforeFlush, o.Tables.AfterFlush = keyspace.Group, m.beforeFlush, m.afterFlush
-	o.Tables.OnBroken = reportTables
-	tables, err := kv.Open(fsys, filepath.Join(dir, tablesDir), o.Tables)
+	m := &Machine{fsys: fsys, dir: dir, views: newViews(reportStreams)}
+	m.tablesOpts = o.Tables
+	m.tablesOpts.Group, m.tablesOpts.BeforeFlush, m.tablesOpts.AfterFlush = keyspace.Group, m.beforeFlush, m.afterFlush
+	m.tablesOpts.OnBroken = reportTables
+	m.streamsOpts = o.Streams
+	if m.streamsOpts.SegmentSize == 0 {
+		m.streamsOpts.SegmentSize = o.StreamSegmentSize
+	}
+	m.streamsOpts.OnBroken = reportStreams
+	tables, streams, r, err := m.openLayers()
 	if err != nil {
 		return nil, err
-	}
-	r, err := readRoot(tables)
-	if err != nil {
-		return nil, errors.Join(err, tables.Close())
-	}
-	if err := stream.Cut(fsys, filepath.Join(dir, streamsDir), r.streams, r.lsn); err != nil {
-		return nil, errors.Join(err, tables.Close())
-	}
-	streamOpts := o.Streams
-	if streamOpts.SegmentSize == 0 {
-		streamOpts.SegmentSize = o.StreamSegmentSize
-	}
-	streamOpts.OnBroken = reportStreams
-	streams, err := stream.Open(fsys, filepath.Join(dir, streamsDir), r.streams, streamOpts)
-	if err != nil {
-		return nil, errors.Join(err, tables.Close())
 	}
 	m.tables, m.applied, m.leaderTime, m.catalog = tables, r.lsn, r.leaderTime, r.catalog
 	m.streams.Store(streams)
 	m.views.start(tables, streams, r.lsn, r.leaderTime, r.catalog)
 	return m, nil
+}
+
+// openLayers opens the Table / State layer at its durable state, reads its
+// root, cuts the Stream layer back to the root, and opens it.
+func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
+	tables, err := kv.Open(m.fsys, filepath.Join(m.dir, tablesDir), m.tablesOpts)
+	if err != nil {
+		return nil, nil, root{}, err
+	}
+	r, err := readRoot(tables)
+	if err != nil {
+		return nil, nil, root{}, errors.Join(err, tables.Close())
+	}
+	if err := stream.Cut(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, r.lsn); err != nil {
+		return nil, nil, root{}, errors.Join(err, tables.Close())
+	}
+	streams, err := stream.Open(m.fsys, filepath.Join(m.dir, streamsDir), r.streams, m.streamsOpts)
+	if err != nil {
+		return nil, nil, root{}, errors.Join(err, tables.Close())
+	}
+	return tables, streams, r, nil
 }
 
 // beforeFlush makes the events that the Machine appended durable. The Table
@@ -537,6 +561,11 @@ func (m *Machine) Close() error {
 	m.closed = true
 	m.views.stop(ErrClosed)
 	// The Table / State layer syncs the Stream layer before a flush, so it
-	// closes first.
-	return errors.Join(err, m.tables.Close(), m.streams.Load().Close())
+	// closes first. After an install that failed, the layers can be closed
+	// already, and the Stream layer can be nil.
+	err = errors.Join(err, m.tables.Close())
+	if streams := m.streams.Load(); streams != nil {
+		err = errors.Join(err, streams.Close())
+	}
+	return err
 }

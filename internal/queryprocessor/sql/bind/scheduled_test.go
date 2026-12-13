@@ -83,7 +83,7 @@ func TestScheduledEventsReadsTheStreamThatItsArgumentNames(t *testing.T) {
 			t.Fatalf("%s: the source is %T, want *ScheduledEvents", c.sql, q.From[0].Source)
 		}
 		if src.Stream.Def.ID != 40 || src.Stream.Every != c.every || src.Stream.Tenant != c.tn {
-			t.Errorf("%s: the source reads %+v, want the Stream 40 with every tenant %v and the tenant %v", c.sql, src.Stream.Stream, c.every, c.tn)
+			t.Errorf("%s: the source reads %+v, want the Stream 40 with every tenant %v and the tenant %v", c.sql, src.Stream.StreamRef, c.every, c.tn)
 		}
 		cols := q.From[0].Columns
 		if len(cols) != 11 || cols[10].Name != "receipt" || cols[10].Type.String() != "STRING" {

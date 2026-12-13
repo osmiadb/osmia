@@ -1,4 +1,4 @@
-package access
+package account
 
 import "github.com/osmiadb/osmia/internal/queryprocessor/types"
 

@@ -6,7 +6,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -49,7 +48,7 @@ func (b *binder) checkConstraints(t *catalog.Table, s *syntax.CreateTable, full 
 			continue
 		}
 		reads := map[int]bool{}
-		if _, err := b.checkCondition(c.Check, Table{Table: access.Table{Def: t, Name: full}, Schema: strings.TrimSuffix(full, "."+short), Object: short, As: short}, reads); err != nil {
+		if _, err := b.checkCondition(c.Check, Table{TableRef: catalog.TableRef{Def: t, Name: full}, Schema: strings.TrimSuffix(full, "."+short), Object: short, As: short}, reads); err != nil {
 			return err
 		}
 		var names []string

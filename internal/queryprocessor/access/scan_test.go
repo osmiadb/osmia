@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -29,7 +28,7 @@ func pairs(t *testing.T) Table {
 	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	return Table{Def: tbl, Name: "public.t"}
+	return Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}}
 }
 
 // statementAccount returns the account of a statement that never stops.
@@ -180,7 +179,7 @@ type recordingTxn struct {
 	reads [][2][]byte
 }
 
-func (m *recordingTxn) Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (m *recordingTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	m.reads = append(m.reads, [2][]byte{lower, upper})
 	return m.memTxn.Scan(src, lower, upper, fn)
 }

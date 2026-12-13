@@ -13,7 +13,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -90,7 +89,7 @@ func (c *ddlCatalog) alter(t *testing.T, sql string) (*AlterTable, error) {
 		return nil, err
 	}
 	a := st.(*AlterTable)
-	for _, d := range append([]access.Definition{{Def: a.Def, Name: a.Full}}, a.Peers...) {
+	for _, d := range append([]catalog.TableDefinition{{Def: a.Def, Name: a.Full}}, a.Peers...) {
 		if _, err := catalog.EncodeDescriptor(d.Def); err != nil {
 			t.Fatalf("%s writes the definition of %s, which does not encode: %v", sql, d.Name, err)
 		}
@@ -106,7 +105,7 @@ func (c *ddlCatalog) apply(t *testing.T, sql string) *AlterTable {
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
-	for _, d := range append([]access.Definition{{Def: a.Def}}, a.Peers...) {
+	for _, d := range append([]catalog.TableDefinition{{Def: a.Def}}, a.Peers...) {
 		*c.byID(d.Def.ID) = *d.Def
 	}
 	return a

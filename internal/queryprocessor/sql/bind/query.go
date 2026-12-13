@@ -6,7 +6,6 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -123,17 +122,17 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		if src.Every && !pinsTenant(out.Where) {
 			return nil, everyTenantPage()
 		}
-		unique = []int{access.SeqColumn}
+		unique = []int{catalog.SeqColumn}
 	case *ScheduledEvents:
 		if src.Stream.Every && !pinsTenant(out.Where) {
 			return nil, everyTenantPage()
 		}
-		unique = []int{access.SeqColumn}
+		unique = []int{catalog.SeqColumn}
 	case *DeadLetters:
 		if src.Every && !pinsTenant(out.Where) {
 			return nil, everyTenantPage()
 		}
-		unique = []int{access.EventIDColumn}
+		unique = []int{catalog.EventIDColumn}
 	default:
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), or dead_letters() in FROM")
 	}
@@ -259,11 +258,11 @@ func pinsTenant(where *Expr) bool {
 	fixed := func(x *Expr) bool { return x.Deps.Items == 0 && !x.Volatile }
 	for _, x := range terms {
 		switch {
-		case x.Form == FormIsNull && x.Args[0].Slot == access.TenantColumn:
+		case x.Form == FormIsNull && x.Args[0].Slot == catalog.TenantColumn:
 			return true
 		case x.Form == FormCompare && x.Op == syntax.OpEq:
 			l, r := x.Args[0], x.Args[1]
-			if l.Slot == access.TenantColumn && fixed(r) || r.Slot == access.TenantColumn && fixed(l) {
+			if l.Slot == catalog.TenantColumn && fixed(r) || r.Slot == catalog.TenantColumn && fixed(l) {
 				return true
 			}
 		}

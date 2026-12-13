@@ -11,7 +11,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -99,7 +98,7 @@ func (s *schema) must(sql string) *AlterTable {
 
 // peer returns the definition of the table id that a writes, or nil.
 func peer(a *AlterTable, id catalog.ObjectID) *catalog.Table {
-	if i := slices.IndexFunc(a.Peers, func(p access.Definition) bool { return p.Def.ID == id }); i >= 0 {
+	if i := slices.IndexFunc(a.Peers, func(p catalog.TableDefinition) bool { return p.Def.ID == id }); i >= 0 {
 		return a.Peers[i].Def
 	}
 	return nil

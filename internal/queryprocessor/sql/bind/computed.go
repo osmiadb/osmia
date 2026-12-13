@@ -8,7 +8,7 @@ import (
 )
 
 // computedMax is the limit of the size of a value that an expression
-// computes, in the bytes that access.ValueMemorySize counts for the value. An
+// computes, in the bytes that account.ValueMemorySize counts for the value. An
 // operator, a function, a composite literal, and a CAST check each value that
 // they build with checkComputed: a value in the middle of an expression, and
 // the value of the whole expression. A value of a column or of a parameter is
@@ -19,7 +19,7 @@ const computedMax = 32 << 20
 // offset at of the statement computes, is at most computedMax. Otherwise it
 // returns SIZE_LIMIT_EXCEEDED with the limit computed_value. what names the
 // operator or the function, such as "the operator ||". size comes from
-// access.ValueMemorySize, or from access.BytesMemorySize for a value of STRING
+// account.ValueMemorySize, or from account.BytesMemorySize for a value of STRING
 // or BYTES, which a caller can check before it builds the value.
 func checkComputed(size int, what string, at int) error {
 	if size <= computedMax {

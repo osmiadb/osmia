@@ -7,7 +7,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reservedwords"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -108,7 +107,7 @@ func (b *binder) keptNames(def *catalog.Table, full string, f func(k keptText, n
 			return err
 		}
 	}
-	t := Table{Table: access.Table{Def: def, Name: full}, Schema: strings.TrimSuffix(full, "."+short), Object: short, As: short}
+	t := Table{TableRef: catalog.TableRef{Def: def, Name: full}, Schema: strings.TrimSuffix(full, "."+short), Object: short, As: short}
 	for i, c := range def.Checks {
 		e, err := parseKept(def, c.Condition.SQL)
 		if err != nil {

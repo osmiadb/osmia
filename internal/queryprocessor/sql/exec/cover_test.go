@@ -317,7 +317,7 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 	// stored returns the working-memory body size of the row with the primary
 	// key id.
 	stored := func(id types.Value) int {
-		tbl := access.Table{Def: c.tbl, Tenant: x}
+		tbl := access.Table{TableRef: catalog.TableRef{Def: c.tbl, Tenant: x}}
 		key, err := tbl.RowKey([]types.Value{id})
 		if err != nil {
 			t.Fatal(err)
@@ -330,7 +330,7 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return access.RowMemorySize(len(key)+len(v), row)
+		return account.RowMemorySize(len(key)+len(v), row)
 	}
 	const first = "SELECT id, e FROM t WHERE e > 'e' ORDER BY e LIMIT 1"
 	one, _ := c.run(c.plan(first, nil), nil, first)
@@ -348,18 +348,18 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 		{"SELECT id, k1 FROM t WHERE k1 = 3 ORDER BY id DESC", nil, func(res Result) int {
 			n := 0
 			for _, r := range res.Rows {
-				n += access.SortRowOverhead + stored(r[0]) + access.ValueSlotBytes
+				n += account.SortRowOverhead + stored(r[0]) + account.ValueSlotBytes
 			}
 			return n
 		}},
-		{"SELECT (SELECT id FROM t WHERE e = ?)", []types.Value{e}, func(Result) int { return access.ValueMemorySize(id) }},
-		{"SELECT ? IN (SELECT id FROM t WHERE e = ?)", []types.Value{types.Int64Value(0), e}, func(Result) int { return access.HashEntryOverhead + access.ValueMemorySize(id) }},
+		{"SELECT (SELECT id FROM t WHERE e = ?)", []types.Value{e}, func(Result) int { return account.ValueMemorySize(id) }},
+		{"SELECT ? IN (SELECT id FROM t WHERE e = ?)", []types.Value{types.Int64Value(0), e}, func(Result) int { return account.HashEntryOverhead + account.ValueMemorySize(id) }},
 	} {
 		p := c.plan(q.sql, q.params)
 		res, _ := c.run(p, q.params, q.sql)
 		total := q.rows(res)
 		for _, r := range res.Rows {
-			total += access.CollectedRowSize(r)
+			total += account.CollectedRowSize(r)
 		}
 		for _, held := range []int{account.MemoryMax - total, account.MemoryMax - total + 1} {
 			acct := account.NewRequest(t.Context(), x, account.User).Transaction(func() error { return nil }).Statement()

@@ -10,22 +10,22 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
 // A value that an expression computes has at most 32 MiB, as
-// access.BytesMemorySize counts a STRING or a BYTES value. A value with one
+// account.BytesMemorySize counts a STRING or a BYTES value. A value with one
 // byte more fails with SIZE_LIMIT_EXCEEDED and the limit computed_value, and
 // the message names the operator, its offset, the size, and the limit.
 func TestAComputedValueOverTheLimitFails(t *testing.T) {
-	n := computedMax - access.ValueSlotBytes
-	if access.BytesMemorySize(n) != computedMax {
-		t.Fatalf("access.BytesMemorySize(%d) = %d, want %d", n, access.BytesMemorySize(n), computedMax)
+	n := computedMax - account.ValueSlotBytes
+	if account.BytesMemorySize(n) != computedMax {
+		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", n, account.BytesMemorySize(n), computedMax)
 	}
-	if err := checkComputed(access.BytesMemorySize(n), "the operator ||", 7); err != nil {
+	if err := checkComputed(account.BytesMemorySize(n), "the operator ||", 7); err != nil {
 		t.Errorf("a value of exactly %d bytes: %v, want no error", computedMax, err)
 	}
-	err := checkComputed(access.BytesMemorySize(n+1), "the operator ||", 7)
+	err := checkComputed(account.BytesMemorySize(n+1), "the operator ||", 7)
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded {
 		t.Fatalf("a value of %d bytes: %v, want SIZE_LIMIT_EXCEEDED", computedMax+1, err)

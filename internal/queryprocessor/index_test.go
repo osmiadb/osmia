@@ -48,7 +48,7 @@ func seedDocs(t *testing.T, l *Processor) {
 func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name string) {
 	t.Helper()
 	def := definitionIn(t, state, name)
-	tbl := access.Table{Def: def, Name: "public." + name}
+	tbl := access.Table{TableRef: catalog.TableRef{Def: def, Name: "public." + name}}
 
 	wantMap := map[string][]byte{}
 	wantFwd := map[string][]uint16{}
@@ -70,7 +70,7 @@ func checkTableBitmapState(t *testing.T, when string, state kv.Reader, name stri
 		for _, k := range ukeys {
 			wantUnique[string(k)] = true
 		}
-		if access.HasBitmapIndexes(def) {
+		if catalog.HasBitmapIndexes(def) {
 			if rowID == 0 {
 				t.Errorf("%s: row %x of %s has row_id 0", when, key, name)
 				return nil

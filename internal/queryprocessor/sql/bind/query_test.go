@@ -409,7 +409,7 @@ func TestOrderByReadsTheRowsOfTheResultWhenAStepSaysSo(t *testing.T) {
 	}
 
 	outer := newScope(nil)
-	outer.put(tableRelation(Table{Object: "o", Schema: "public", Table: sel.query.From[0].Source.(*Table).Table}, nil))
+	outer.put(tableRelation(Table{Object: "o", Schema: "public", TableRef: sel.query.From[0].Source.(*Table).TableRef}, nil))
 	first := newScope(outer)
 	first.put(tableRelation(*sel.query.From[0].Source.(*Table), nil))
 	second := first.sibling()

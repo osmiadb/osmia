@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -277,12 +276,12 @@ type batchRun struct {
 	// createdTypes holds CREATE TYPE statements, droppedTypes holds dropped
 	// nominal type names, batchTypes holds nominal types created or dropped in
 	// this batch, and createdStreams holds CREATE STREAM statements.
-	created          map[string]*syntax.CreateTable
-	createdAlters    map[string][]*syntax.AlterTable
-	createdTypes     map[string]*syntax.CreateType
-	droppedTypes     map[string]bool
-	batchTypes       map[string]*catalog.NominalType
-	createdStreams   map[string]*syntax.CreateStream
+	created        map[string]*syntax.CreateTable
+	createdAlters  map[string][]*syntax.AlterTable
+	createdTypes   map[string]*syntax.CreateType
+	droppedTypes   map[string]bool
+	batchTypes     map[string]*catalog.NominalType
+	createdStreams map[string]*syntax.CreateStream
 	// createdConsumers holds the statements that create a Consumer, and
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
 	createdConsumers map[string]*syntax.CreateConsumer
@@ -941,7 +940,7 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		b.names[name] = nil
 		b.keyDeletes[string(catalog.NameKey(catalog.PublicID, name))] = true
 		b.keyDeletes[string(catalog.DescriptorKey(t.ID))] = true
-		b.deleteRanges(access.TableSpans(t.ID), func(ref rowRef, _ []Value) bool { return ref.table == t.ID })
+		b.deleteRanges(catalog.TableSpans(t.ID), func(ref rowRef, _ []Value) bool { return ref.table == t.ID })
 		return nil, nil
 	case *syntax.TruncateTable:
 		t, err := b.table(s.Table.Name.Name)

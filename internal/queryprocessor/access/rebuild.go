@@ -51,7 +51,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 		return fmt.Errorf("build the rows of the table %d again: the rows are of the type %T, which package access does not build", def.ID, r)
 	}
 	old := rw.t.Def
-	t := Table{Def: def, Name: rw.t.Name, Tenant: rw.t.Tenant}.Prepare()
+	t := Prepare(catalog.TableRef{Def: def, Name: rw.t.Name, Tenant: rw.t.Tenant})
 	removed := map[string]*Row{}
 	for _, ch := range changes {
 		value, found, err := before(ch.Key)
@@ -82,7 +82,7 @@ func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, b
 			return err
 		}
 		c := Change{New: next, N: -1}
-		if prev, ok := removed[string(ch.Origin)]; ok && ch.Origin != nil && (!HasBitmapIndexes(def) || prev.rowID == next.rowID) {
+		if prev, ok := removed[string(ch.Origin)]; ok && ch.Origin != nil && (!catalog.HasBitmapIndexes(def) || prev.rowID == next.rowID) {
 			c.Old = prev
 			delete(removed, string(ch.Origin))
 		}
@@ -143,7 +143,7 @@ func (b Builder) row(t *Table, old *catalog.Table, ch txn.RowChange) (*Row, erro
 	if err != nil {
 		return nil, err
 	}
-	if HasBitmapIndexes(t.Def) {
+	if catalog.HasBitmapIndexes(t.Def) {
 		if rowID == 0 {
 			return nil, fmt.Errorf("build a row of the table %d again: the table has bitmap indexes, and the row has no row ID", t.Def.ID)
 		}
@@ -196,7 +196,7 @@ func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
 	kind, _, _ := keyspace.GroupID(key)
 	switch kind {
 	case keys.RowIdCounter:
-		return HasBitmapIndexes(def), nil
+		return catalog.HasBitmapIndexes(def), nil
 	case keys.AutoIncrement:
 		_, col, _, err := keyspace.DecodeAutoIncrementKey(key, def.HasTenant())
 		if err != nil {

@@ -35,9 +35,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
 // Plan is the plan of a statement: *Select, *Explain, *Insert, *Update,
@@ -316,7 +315,7 @@ func build(s bind.Statement) Plan {
 type Read struct {
 	// ObjectType is TABLE or STREAM.
 	ObjectType string
-	txn.ReadName
+	catalog.ReadName
 	// Check is true for the read of a check of a link, which reads the key
 	// of the row that a link names, or the range of the rows that point to
 	// a row that the statement removes.
@@ -401,15 +400,15 @@ func pathRead(p *bind.Path) Read {
 
 // PathSource returns the source of the reads of the path p: the reads of the
 // rows that its values name.
-func PathSource(p *bind.Path) txn.Source { return (*pathSource)(p) }
+func PathSource(p *bind.Path) catalog.ReadSource { return (*pathSource)(p) }
 
 // pathSource is a path, as the source of its reads.
 type pathSource bind.Path
 
 // ReadName returns the name of the read of the path, as EXPLAIN shows it.
-func (p *pathSource) ReadName() txn.ReadName {
-	n := txn.ReadName{Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name}
-	n.KeyType, n.KeyName, n.RangeColumns = access.KeyName(p.Target.Def, access.Key{Kind: access.PrimaryKey}, len(p.Target.Def.PrimaryKey.Columns))
+func (p *pathSource) ReadName() catalog.ReadName {
+	n := catalog.ReadName{Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name}
+	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(p.Target.Def, catalog.Key{Kind: catalog.PrimaryKeyKind}, len(p.Target.Def.PrimaryKey.Columns))
 	return n
 }
 

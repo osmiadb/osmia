@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -133,7 +133,7 @@ func inWith(t *testing.T, sql string, x types.Value, rows [][]types.Value, w Wor
 func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 	i, null := types.Int64Value, types.Null()
 	ints := [][]types.Value{{i(1)}, {i(1)}, {null}, {i(2)}, {null}, {i(1)}, {i(3)}}
-	wantIntHolds := 4 * (access.HashEntryOverhead + access.ValueSlotBytes)
+	wantIntHolds := 4 * (account.HashEntryOverhead + account.ValueSlotBytes)
 	for _, c := range []struct {
 		x    types.Value
 		want types.Value
@@ -148,7 +148,7 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 	}
 	pair := func(a, b types.Value) types.Value { return types.StructValue([]types.Value{a, b}) }
 	pairs := [][]types.Value{{pair(i(1), i(1))}, {pair(i(2), null)}, {pair(i(2), null)}, {pair(i(3), i(3))}}
-	wantPairHolds := 3 * (access.HashEntryOverhead + 3*access.ValueSlotBytes)
+	wantPairHolds := 3 * (account.HashEntryOverhead + 3*account.ValueSlotBytes)
 	for _, c := range []struct {
 		x    types.Value
 		want types.Value

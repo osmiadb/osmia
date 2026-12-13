@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -195,7 +196,7 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 // of an event name of its Stream, apart from a read of its events, and its
 // metadata has the kind of the key and no range columns or path.
 func TestTheConflictOfAReadOfAnEventNameNamesTheEventName(t *testing.T) {
-	r := txn.Conflicted{Named: true, Name: txn.ReadName{Stream: true, Schema: "public", Object: "s", KeyType: txn.KeyTypeEventName}}
+	r := txn.Conflicted{Named: true, Name: catalog.ReadName{Stream: true, Schema: "public", Object: "s", KeyType: txn.KeyTypeEventName}}
 	if got, want := conflictRead(r), "the read of an event name of the stream public.s"; got != want {
 		t.Errorf("the read of an event name is named %q, want %q", got, want)
 	}

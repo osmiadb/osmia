@@ -46,7 +46,7 @@ func tableOf(t testing.TB, id catalog.ObjectID, columns []types.Type, pk ...int)
 	if _, err := catalog.EncodeDescriptor(tbl); err != nil {
 		t.Fatalf("the table is not valid: %v", err)
 	}
-	return Table{Def: tbl, Name: "public.t"}
+	return Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.t"}}
 }
 
 // everyType returns a table with a column of each type, and composite types
@@ -298,11 +298,11 @@ func TestAStructReadsItsValueAfterAFieldIsAddedOrDropped(t *testing.T) {
 		return types.Field{Name: name, ID: id, Type: t}
 	}
 	table := func(typ types.Type, maxField types.FieldID) Table {
-		return Table{Name: "public.t", Def: &catalog.Table{
+		return Table{TableRef: catalog.TableRef{Name: "public.t", Def: &catalog.Table{
 			ID: 5, KeyVersion: catalog.KeyVersion1, MaxColumnID: 2, MaxConstraintID: 1,
 			Columns:    []catalog.Column{{ID: 1, Name: "id", Type: types.Of(types.Int64)}, {ID: 2, Name: "s", Type: typ, MaxFieldID: maxField}},
 			PrimaryKey: catalog.PrimaryKey{ID: 1, Name: "pk", Columns: []catalog.ColumnID{1}},
-		}}
+		}}}
 	}
 	before := table(structOf(f("a", 1, types.Of(types.Int64)), f("b", 2, nullInt)), 2)
 	key, value, err := before.EncodeRow([]types.Value{types.Int64Value(1), types.StructValue([]types.Value{types.Int64Value(7), types.Int64Value(8)})})

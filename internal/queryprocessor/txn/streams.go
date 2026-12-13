@@ -227,7 +227,7 @@ func (t *Tx) mayBeScheduled(sch commitrequest.Schedule) bool {
 // with the name, or else the event of the snapshot with the name, unless a
 // CANCEL of t names the event. It reads the key on the snapshot when no
 // event of t holds the name, through the source src.
-func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src Source) (bool, error) {
+func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src catalog.ReadSource) (bool, error) {
 	_, _, taken, err := t.namedEvent(id, tn, key, src)
 	return taken, err
 }
@@ -236,7 +236,7 @@ func (t *Tx) nameTaken(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src 
 // with the name whose key is key, as nameTaken finds it. own is true when t
 // emitted the event; otherwise the receipt of ev has no token. found is
 // false when no such event is scheduled, as t sees it.
-func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src Source) (ev namedEvent, own, found bool, err error) {
+func (t *Tx) namedEvent(id catalog.ObjectID, tn keyspace.Tenant, key []byte, src catalog.ReadSource) (ev namedEvent, own, found bool, err error) {
 	if ev, ok := t.names.named[string(key)]; ok {
 		if _, gone := t.names.canceled[ev.idKey]; !gone {
 			return ev, true, true, nil
@@ -350,8 +350,8 @@ func eventNameOf(stream string) eventNameRead {
 	return eventNameRead{schema: stream[:max(i, 0)], object: stream[i+1:]}
 }
 
-func (r eventNameRead) ReadName() ReadName {
-	return ReadName{Stream: true, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
+func (r eventNameRead) ReadName() catalog.ReadName {
+	return catalog.ReadName{Stream: true, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
 }
 
 // eventTenant returns the tenant of an event with the tenant ID tenant, or
@@ -388,7 +388,7 @@ func (t *Tx) PurgeStreams(tenant string) {
 // id, whose namespace has the name schema, and which has the name object, as
 // UseTable does for a table. The conflict names the Stream.
 func (t *Tx) UseStream(id catalog.ObjectID, schema, object string) {
-	t.use(id, ReadName{Stream: true, Schema: schema, Object: object})
+	t.use(id, catalog.ReadName{Stream: true, Schema: schema, Object: object})
 }
 
 // StreamEvent returns the bytes of the event at the position pos of the

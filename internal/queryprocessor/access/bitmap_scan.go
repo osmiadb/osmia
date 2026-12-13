@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -20,7 +20,7 @@ type BitmapOrderCol struct {
 	IndexID    uint32
 	Desc       bool
 	NullsFirst bool
-	Source     txn.Source
+	Source     catalog.ReadSource
 }
 
 // BitmapScanOptions configures ScanBitmap.
@@ -39,10 +39,10 @@ type BitmapScanOptions struct {
 	OrderByPK   bool
 	OrderPKDesc bool
 	PKRange     Range
-	PKSource    txn.Source
+	PKSource    catalog.ReadSource
 	// RowSource attributes row_id_map, table_row, and 0x01 point reads of a
 	// row for OCC.
-	RowSource txn.Source
+	RowSource catalog.ReadSource
 	// Columns holds the positions of the columns that the caller reads, or is
 	// nil for every column. When the keys of the scan hold each of them, a
 	// row holds their values and NULL in each other column, and the scan
@@ -93,10 +93,10 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	// Source table without bitmap indexes (e.g., PK-prefix LINK cross-link WHERE):
 	// handle OrderByPK via ScanPage (with 0-bitmap lazy probes) or pull back small
 	// targets into PK-prefix spans / stream table_row lazily.
-	if !HasBitmapIndexes(t.Def) {
+	if !catalog.HasBitmapIndexes(t.Def) {
 		if opts.OrderByPK {
 			rng := opts.PKRange
-			rng.Key = Key{Kind: PrimaryKey}
+			rng.Key = catalog.Key{Kind: catalog.PrimaryKeyKind}
 			src := opts.PKSource
 			if src == nil {
 				src = opts.RowSource
@@ -118,7 +118,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	}
 	if opts.OrderByPK {
 		rng := opts.PKRange
-		rng.Key = Key{Kind: PrimaryKey}
+		rng.Key = catalog.Key{Kind: catalog.PrimaryKeyKind}
 		src := opts.PKSource
 		if src == nil {
 			src = opts.RowSource
@@ -306,7 +306,7 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 			return true
 		}
 		keys := make([][]byte, len(opts.OrderBy))
-		rowMem := BitmapOrderEntryOverhead + len(opts.OrderBy)*BitmapOrderKeyOverhead
+		rowMem := account.BitmapOrderEntryOverhead + len(opts.OrderBy)*account.BitmapOrderKeyOverhead
 		for i, oc := range opts.OrderBy {
 			revKey, err := keyspace.BitmapReverseKey(tableID, uint64(oc.IndexID), kt, rowID)
 			if err != nil {
@@ -416,9 +416,9 @@ type BitmapPageOptions struct {
 	// the expression to NULL).
 	ExtraNullWhere *BitmapExpr
 	// OrderSource attributes 0x00 range reads on OrderIndexID for OCC.
-	OrderSource txn.Source
+	OrderSource catalog.ReadSource
 	// RowSource attributes row_id_map, table_row, and 0x01 reads for OCC.
-	RowSource txn.Source
+	RowSource catalog.ReadSource
 	// ScanLimit overrides PageScanMaxBytes when positive; PageScanNoLimit
 	// disables the scanned-byte cutoff.
 	ScanLimit int64
@@ -755,7 +755,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 					if phase.isNull && extraNullBM != nil {
 						seenInNull[rid] = struct{}{}
 					}
-					if err := groupScope.Hold(BitmapOrderEntryOverhead); err != nil {
+					if err := groupScope.Hold(account.BitmapOrderEntryOverhead); err != nil {
 						matchErr = err
 						return false
 					}
@@ -774,7 +774,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 					if _, dup := seenInNull[rid]; dup {
 						return true
 					}
-					if err := groupScope.Hold(BitmapOrderEntryOverhead); err != nil {
+					if err := groupScope.Hold(account.BitmapOrderEntryOverhead); err != nil {
 						matchErr = err
 						return false
 					}
@@ -824,7 +824,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 						if err := tx.RecordReadKey(opts.RowSource, mapKey); err != nil {
 							return err
 						}
-						groupScope.ReleaseBytes(BitmapOrderEntryOverhead)
+						groupScope.ReleaseBytes(account.BitmapOrderEntryOverhead)
 						skippedMapBytes += mapBytes
 						continue
 					}
@@ -1753,7 +1753,7 @@ func streamLazyMultiOrderBy(
 						}
 						vals[k-1] = v
 						encs[k-1] = enc
-						if err := groupScope.Hold(ValueMemorySize(v) + len(enc)); err != nil {
+						if err := groupScope.Hold(account.ValueMemorySize(v) + len(enc)); err != nil {
 							return err
 						}
 					}
@@ -2245,8 +2245,8 @@ type CrossLinkPageOptions struct {
 	OrderExcludeNull bool
 	Where            *BitmapExpr
 	LazyLinks        []AdaptiveLinkPred
-	OrderSource      txn.Source
-	RowSource        txn.Source
+	OrderSource      catalog.ReadSource
+	RowSource        catalog.ReadSource
 	ScanLimit        int64
 }
 
@@ -2320,7 +2320,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 		lazyProbes []*lazyLinkProbe
 	)
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
-		if HasBitmapIndexes(t.Def) {
+		if catalog.HasBitmapIndexes(t.Def) {
 			st, err := prepareAdaptiveLinks(tx, acct, adaptScope, t, opts.Where, opts.LazyLinks)
 			if err != nil {
 				return BitmapPageResult{}, err
@@ -2415,7 +2415,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 		mapBytes int64
 	}
 
-	originHasBitmaps := HasBitmapIndexes(t.Def)
+	originHasBitmaps := catalog.HasBitmapIndexes(t.Def)
 	mode := PageContinue
 	processedUnits := 0
 
@@ -2505,7 +2505,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 							pullBytes += int64(n)
 							return nil
 						}
-						if err := groupScope.Hold(BitmapOrderEntryOverhead + len(key) + len(value)); err != nil {
+						if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(key) + len(value)); err != nil {
 							return err
 						}
 						ties = append(ties, tieEntry{
@@ -2575,7 +2575,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 					skippedMapBytes += mb
 					return true
 				}
-				if err := groupScope.Hold(BitmapOrderEntryOverhead + len(mapKey) + len(pkBytes)); err != nil {
+				if err := groupScope.Hold(account.BitmapOrderEntryOverhead + len(mapKey) + len(pkBytes)); err != nil {
 					gatherErr = err
 					return false
 				}

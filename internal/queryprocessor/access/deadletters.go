@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -32,49 +30,11 @@ import (
 // an event that moves to the DLQ in that range, or leaves it, conflicts with
 // the read, and a change outside the range does not.
 
-// The positions of the columns of an event of a DLQ after the columns of
-// StreamColumns.
-const (
-	DeadLetteredAtColumn = PayloadColumn + 1 + iota
-	DeadLetterReasonColumn
-	LastErrorColumn
-	DeliverCountColumn
-	RedriveCountColumn
-)
-
 // The values of the column dead_letter_reason.
 const (
 	deadLetterMaxDeliver = "MAX_DELIVER"
 	deadLetterTerm       = "TERM"
 )
-
-// deadLetterColumns holds the columns of the events of a DLQ, in their
-// order.
-var deadLetterColumns = func() []StreamColumn {
-	nullableString, err := types.NullableOf(types.Of(types.String))
-	if err != nil {
-		panic("access: a STRING cannot be Nullable: " + err.Error())
-	}
-	return append(slices.Clip(streamColumns),
-		StreamColumn{Name: "dead_lettered_at", Type: types.Of(types.Timestamp)},
-		StreamColumn{Name: "dead_letter_reason", Type: types.Of(types.String)},
-		StreamColumn{Name: "last_error", Type: nullableString},
-		StreamColumn{Name: "deliver_count", Type: types.Of(types.Uint64)},
-		StreamColumn{Name: "redrive_count", Type: types.Of(types.Uint64)},
-	)
-}()
-
-// DeadLetterColumns returns the columns of the events of a DLQ, in their
-// order: the columns of StreamColumns, and then the columns of the DLQ. The
-// caller does not change them.
-func DeadLetterColumns() []StreamColumn { return deadLetterColumns }
-
-// DeadLetters is the DLQ of one Consumer, as one statement reads it.
-type DeadLetters struct {
-	// Consumer is the definition of the Consumer. It can be shared, so the
-	// package does not change it.
-	Consumer *catalog.Consumer
-}
 
 // ScanDeadLetters calls fn with the values of each event in the DLQ of the
 // Consumer d, through the source src: of the tenant kt, or of every tenant
@@ -82,7 +42,7 @@ type DeadLetters struct {
 // dead_lettered_at and then of event_id. The values are in the order of
 // DeadLetterColumns. It records the read of the range of each tenant, and
 // passes each key and each event through acct.
-func ScanDeadLetters(tx StreamReader, src txn.Source, acct *account.Statement, d DeadLetters, every bool, kt keyspace.Tenant, fn func(values []types.Value) error) error {
+func ScanDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, every bool, kt keyspace.Tenant, fn func(values []types.Value) error) error {
 	id := uint64(d.Consumer.ID)
 	if !every {
 		return scanTenantDeadLetters(tx, src, acct, d, kt, fn)
@@ -102,7 +62,7 @@ func ScanDeadLetters(tx StreamReader, src txn.Source, acct *account.Statement, d
 
 // scanTenantDeadLetters calls fn with the values of each event in the DLQ
 // of the Consumer d for the tenant kt, as ScanDeadLetters does.
-func scanTenantDeadLetters(tx StreamReader, src txn.Source, acct *account.Statement, d DeadLetters, kt keyspace.Tenant, fn func(values []types.Value) error) error {
+func scanTenantDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, fn func(values []types.Value) error) error {
 	span, err := keyspace.ConsumerDLQSpan(uint64(d.Consumer.ID), kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
@@ -148,7 +108,7 @@ var errMatchStop = errors.New("the read of the DLQ stops")
 // whole range when fn did not stop. So a commit after the snapshot that
 // changes an event in the keys before that key, or adds one there, is a
 // conflict, and an event that moves to the DLQ after them is not.
-func MatchDeadLetters(tx StreamReader, acct *account.Statement, d DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error)) error {
+func MatchDeadLetters(tx StreamReader, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error)) error {
 	id := uint64(d.Consumer.ID)
 	whole, err := keyspace.ConsumerDLQSpan(id, kt)
 	if err != nil {
@@ -223,7 +183,7 @@ type DeadLetterPageOptions struct {
 // its headers. It calls fn with the values of each event, in the order of
 // DeadLetterColumns. It records the read of the keys of the DLQ that it
 // touched.
-func ScanDeadLetterPage(tx StreamReader, src txn.Source, acct *account.Statement, d DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanDeadLetterPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
 	id := uint64(d.Consumer.ID)
 	whole, err := keyspace.ConsumerDLQSpan(id, kt)
 	if err != nil {

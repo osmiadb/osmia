@@ -3,8 +3,8 @@ package access
 import (
 	"bytes"
 	"cmp"
-	"errors"
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"math/rand/v2"
@@ -36,7 +36,7 @@ type bitmapMemTxn struct {
 	keys         map[string][]byte
 	counters     map[string]uint64
 	reads        []commitrequest.Range
-	readSources  []txn.Source
+	readSources  []catalog.ReadSource
 	getCounts    map[string]int
 	lookupCounts map[string]int
 	puts         map[string]int
@@ -63,7 +63,7 @@ func (m *bitmapMemTxn) resetCounters() {
 	m.bitmapOps = map[string]int{}
 }
 
-func (m *bitmapMemTxn) Get(src txn.Source, key []byte) ([]byte, bool, error) {
+func (m *bitmapMemTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	m.reads = append(m.reads, commitrequest.Point(key))
 	m.readSources = append(m.readSources, src)
 	m.getCounts[string(key)]++
@@ -77,13 +77,13 @@ func (m *bitmapMemTxn) Lookup(key []byte) ([]byte, bool, error) {
 	return bytes.Clone(v), ok, nil
 }
 
-func (m *bitmapMemTxn) Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (m *bitmapMemTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	m.reads = append(m.reads, commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)})
 	m.readSources = append(m.readSources, src)
 	return m.LookupRange(lower, upper, fn)
 }
 
-func (m *bitmapMemTxn) ScanReverse(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (m *bitmapMemTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	m.reads = append(m.reads, commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)})
 	m.readSources = append(m.readSources, src)
 	return m.LookupRangeReverse(lower, upper, fn)
@@ -115,13 +115,13 @@ func (m *bitmapMemTxn) LookupRangeReverse(lower, upper []byte, fn func(key, valu
 	return nil
 }
 
-func (m *bitmapMemTxn) RecordReadRange(src txn.Source, lower, upper []byte) error {
+func (m *bitmapMemTxn) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
 	m.reads = append(m.reads, commitrequest.Range{Lower: bytes.Clone(lower), Upper: bytes.Clone(upper)})
 	m.readSources = append(m.readSources, src)
 	return nil
 }
 
-func (m *bitmapMemTxn) RecordReadKey(src txn.Source, key []byte) error {
+func (m *bitmapMemTxn) RecordReadKey(src catalog.ReadSource, key []byte) error {
 	m.reads = append(m.reads, commitrequest.Point(key))
 	m.readSources = append(m.readSources, src)
 	return nil
@@ -152,8 +152,8 @@ func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) {
 	}
 }
 
-func (m *bitmapMemTxn) Wrote(key []byte) bool                 { return m.puts[string(key)] > 0 }
-func (m *bitmapMemTxn) Require(txn.Precondition)              {}
+func (m *bitmapMemTxn) Wrote(key []byte) bool               { return m.puts[string(key)] > 0 }
+func (m *bitmapMemTxn) Require(txn.Precondition)            {}
 func (m *bitmapMemTxn) Truncated(*catalog.Table, tenant.ID) {}
 func (m *bitmapMemTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
@@ -214,8 +214,8 @@ func (m *bitmapMemTxn) readsOverlapKey(key []byte) bool {
 
 type namedSource string
 
-func (s namedSource) ReadName() txn.ReadName {
-	return txn.ReadName{Schema: "public", Object: "items", KeyType: KeyTypeIndex, KeyName: string(s)}
+func (s namedSource) ReadName() catalog.ReadName {
+	return catalog.ReadName{Schema: "public", Object: "items", KeyType: catalog.KeyTypeIndex, KeyName: string(s)}
 }
 
 // bitmapItemsTable builds a single-column bitmap-indexed table:
@@ -273,11 +273,11 @@ func bitmapItemsTable(t *testing.T, id catalog.ObjectID, tenanted bool) Table {
 		MaxLinkID:   1,
 		KeyVersion:  1,
 	}
-	tbl := Table{Def: def, Name: "public.items"}
+	tbl := Table{TableRef: catalog.TableRef{Def: def, Name: "public.items"}}
 	if tenanted {
 		tbl.Tenant = tenantID(t, "t1")
 	}
-	return tbl.Prepare()
+	return Prepare(tbl.TableRef)
 }
 
 func makeItemValues(tenanted bool, tn string, id int64, status types.Value, score types.Value, tags types.Value, parent types.Value, note types.Value) []types.Value {
@@ -301,7 +301,7 @@ func strArray(elems ...string) types.Value {
 // no tag 0x00 prefix in table_row).
 func TestBitmapZeroExtraWriteOnUnindexedTable(t *testing.T) {
 	tbl := accounts(t, 20)
-	if HasBitmapIndexes(tbl.Def) {
+	if catalog.HasBitmapIndexes(tbl.Def) {
 		t.Fatal("accounts has no indexes or ref keys, want HasBitmapIndexes == false")
 	}
 	m := newBitmapMemTxn()
@@ -475,7 +475,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	}
 
 	// 4. Incoming LINK check rejects parent delete while r1Moved points to parent 500.
-	parentTbl := Table{
+	parentTbl := Table{TableRef: catalog.TableRef{
 		Def: &catalog.Table{
 			ID:           100,
 			TenantColumn: 1,
@@ -489,10 +489,10 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 		},
 		Name:   "public.parents",
 		Tenant: tenantID(t, "t1"),
-		Links: &Links{
-			TableIncoming: []TableIncoming{{Def: tbl.Def, Name: tbl.Name, Link: tbl.Def.Links[0], Columns: []int{5}}},
+		Links: &catalog.Links{
+			TableIncoming: []catalog.TableIncoming{{Def: tbl.Def, Name: tbl.Name, Link: tbl.Def.Links[0], Columns: []int{5}}},
 		},
-	}
+	}}
 	pRow := encoded(t, parentTbl, []types.Value{types.StringValue("t1"), types.Int64Value(500)})
 	if err := ApplyBitmap(m, statement(t), &parentTbl, "VALUES", Change{New: pRow}); err != nil {
 		t.Fatal(err)
@@ -842,7 +842,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 	}
 
 	// Verify has_all(not_null_array, ARRAY[]) returns LiveRows directly without scanning NullRows.
-	notNullArrTbl := Table{
+	notNullArrTbl := Table{TableRef: catalog.TableRef{
 		Def: &catalog.Table{
 			ID: 24,
 			Columns: []catalog.Column{
@@ -859,7 +859,7 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 			KeyVersion:  1,
 		},
 		Name: "public.nn_arr",
-	}
+	}}
 	for i := int64(1); i <= 5; i++ {
 		r := encoded(t, notNullArrTbl, []types.Value{types.Int64Value(i), strArray()})
 		if err := ApplyBitmap(m, statement(t), &notNullArrTbl, "VALUES", Change{New: r}); err != nil {
@@ -1418,16 +1418,16 @@ func (s *accessTestSnap) ScanReverse(lower, upper []byte, fn func(key, value []b
 	}
 	return nil
 }
-func (s *accessTestSnap) LSN() logentry.LSN          { return s.lsn }
-func (s *accessTestSnap) Taken() time.Time           { return s.taken }
-func (s *accessTestSnap) Catalog() *catalog.Version  { return catalog.NewVersions().Take(0) }
-func (s *accessTestSnap) Check() error               { return nil }
+func (s *accessTestSnap) LSN() logentry.LSN           { return s.lsn }
+func (s *accessTestSnap) Taken() time.Time            { return s.taken }
+func (s *accessTestSnap) Catalog() *catalog.Version   { return catalog.NewVersions().Take(0) }
+func (s *accessTestSnap) Check() error                { return nil }
 func (s *accessTestSnap) Cursor() (txn.Cursor, error) { return accessTestCursor{s}, nil }
 func (s *accessTestSnap) StreamEvent(logentry.StreamID, uint64) ([]byte, error) {
 	return nil, errors.New("the snapshot of the test holds no event")
 }
 
-func (s *accessTestSnap) Close() error               { return nil }
+func (s *accessTestSnap) Close() error { return nil }
 
 type accessTestCursor struct{ s *accessTestSnap }
 
@@ -1514,9 +1514,9 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	projects := Table{Def: projectsDef}
-	milestones := Table{Def: milestonesDef}
-	tasks := Table{Def: tasksDef}
+	projects := Table{TableRef: catalog.TableRef{Def: projectsDef}}
+	milestones := Table{TableRef: catalog.TableRef{Def: milestonesDef}}
+	tasks := Table{TableRef: catalog.TableRef{Def: tasksDef}}
 
 	tx := newBitmapMemTxn()
 	acct := statement(t)
@@ -1636,8 +1636,8 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		projects := Table{Def: projectsDef}
-		milestones := Table{Def: milestonesDef}
+		projects := Table{TableRef: catalog.TableRef{Def: projectsDef}}
+		milestones := Table{TableRef: catalog.TableRef{Def: milestonesDef}}
 		tx := newBitmapMemTxn()
 		acct := statement(t)
 
@@ -1715,8 +1715,8 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		targets := Table{Def: targetsDef}
-		items := Table{Def: itemsDef}
+		targets := Table{TableRef: catalog.TableRef{Def: targetsDef}}
+		items := Table{TableRef: catalog.TableRef{Def: itemsDef}}
 		tx := newBitmapMemTxn()
 		acct := statement(t)
 

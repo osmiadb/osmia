@@ -6,7 +6,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -182,7 +181,7 @@ func (b *binder) peer(a *AlterTable, id catalog.ObjectID, name string) (*catalog
 	if id == a.Def.ID {
 		return a.Def, nil
 	}
-	if i := slices.IndexFunc(a.Peers, func(p access.Definition) bool { return p.Def.ID == id }); i >= 0 {
+	if i := slices.IndexFunc(a.Peers, func(p catalog.TableDefinition) bool { return p.Def.ID == id }); i >= 0 {
 		return a.Peers[i].Def, nil
 	}
 	def, err := b.readTable(id)
@@ -190,7 +189,7 @@ func (b *binder) peer(a *AlterTable, id catalog.ObjectID, name string) (*catalog
 		return nil, err
 	}
 	def = def.Clone()
-	a.Peers = append(a.Peers, access.Definition{Def: def, Name: name})
+	a.Peers = append(a.Peers, catalog.TableDefinition{Def: def, Name: name})
 	return def, nil
 }
 

@@ -3,10 +3,11 @@ package queryprocessor
 import (
 	"bytes"
 	"errors"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 
 	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -124,13 +125,13 @@ func TestTheEntryOfADropDeletesTheRangesOfTheTable(t *testing.T) {
 	batch(t, l, step(createT))
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL), (2, 'b', TRUE)"))
 	id := definitionIn(t, lastState(t, e), "t").ID
-	if got := keysIn(t, lastState(t, e), access.RowSpan(id).Start, access.RowSpan(id).End); len(got) != 2 {
+	if got := keysIn(t, lastState(t, e), catalog.RowSpan(id).Start, catalog.RowSpan(id).End); len(got) != 2 {
 		t.Fatalf("the table has %d rows before the drop, want 2", len(got))
 	}
 	batch(t, l, step("DROP TABLE t"))
 
 	var want []logentry.Mutation
-	for _, s := range access.TableSpans(id) {
+	for _, s := range catalog.TableSpans(id) {
 		want = append(want, logentry.TableDeleteRange{Lower: s.Start, Upper: s.End})
 	}
 	want = append(want, logentry.TableDelete{Key: catalog.DescriptorKey(id)}, logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "t")})
@@ -138,7 +139,7 @@ func TestTheEntryOfADropDeletesTheRangesOfTheTable(t *testing.T) {
 		t.Errorf("the entry of DROP TABLE has the mutations %v, want %v", got, want)
 	}
 	state := lastState(t, e)
-	for _, s := range access.TableSpans(id) {
+	for _, s := range catalog.TableSpans(id) {
 		if got := keysIn(t, state, s.Start, s.End); len(got) != 0 {
 			t.Errorf("the range [%x, %x) of the dropped table has the keys %x after the drop", s.Start, s.End, got)
 		}
@@ -162,8 +163,8 @@ func TestTheEntryOfATruncateDeletesTheRowsAndKeepsTheCounters(t *testing.T) {
 	tbl := definitionIn(t, lastState(t, e), "t")
 	batch(t, l, step("TRUNCATE TABLE t"), step("INSERT INTO t (id, name, ok) VALUES (3, 'c', NULL)"))
 
-	spans := access.TableSpans(tbl.ID)
-	key, value, err := access.Table{Def: tbl}.EncodeRow(row(i64(3), str("c"), types.Null()))
+	spans := catalog.TableSpans(tbl.ID)
+	key, value, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRow(row(i64(3), str("c"), types.Null()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +194,7 @@ func TestABatchThatDropsItsNewTableWritesNoRow(t *testing.T) {
 	before := highestID(t, lastState(t, e))
 	batch(t, l, step(createT), step("DROP TABLE t"))
 	id := before + 1
-	rows := access.RowSpan(id)
+	rows := catalog.RowSpan(id)
 	for _, eff := range lastEntry(t, e).Mutations {
 		if p, ok := eff.(logentry.TablePut); ok && rows.Contains(p.Key) {
 			t.Errorf("the entry writes the row %x of the dropped table", p.Key)
@@ -255,7 +256,7 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL), (2, 'b', NULL)"))
 	tbl := definitionIn(t, lastState(t, e), "t")
 	key := func(id int64) []byte {
-		k, _, err := access.Table{Def: tbl}.EncodeRow(row(i64(id), str("x"), types.Null()))
+		k, _, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.EncodeRow(row(i64(id), str("x"), types.Null()))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -271,7 +272,7 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	rows := access.RowSpan(tbl.ID)
+	rows := catalog.RowSpan(tbl.ID)
 	tx.Put(key(3), []byte("before"))
 	tx.DeleteRange(rows.Start, rows.End)
 	tx.Put(key(4), []byte("after"))
@@ -442,7 +443,7 @@ func TestAReaderOfADroppedTableThatWroteConflicts(t *testing.T) {
 		{"SELECT * FROM t WHERE id > 5 AND id < 3", false},
 	} {
 		batch(t, l, step(createT))
-	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
+		batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
 		id := uint64(tableOf(t, l, "t").ID)
 		steps := []Step{step(c.read), step("INSERT INTO u (id) VALUES (?)", i64(int64(i)))}
 		a := begin(t, l)

@@ -26,7 +26,6 @@ import (
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -823,15 +822,15 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	usedMem := 0
 	for i := range 7 {
 		tn := byShard[sids[i]][0]
-		usedMem += access.SortRowOverhead + access.ValueSlotBytes +
-			access.ValuesMemorySize([]types.Value{
+		usedMem += account.SortRowOverhead + account.ValueSlotBytes +
+			account.ValuesMemorySize([]types.Value{
 				types.StringValue(tn),
 				types.Int64Value(int64(i + 1)),
 				types.StringValue(chunk),
 			})
 	}
-	row8Base := access.SortRowOverhead + access.ValueSlotBytes +
-		access.ValuesMemorySize([]types.Value{
+	row8Base := account.SortRowOverhead + account.ValueSlotBytes +
+		account.ValuesMemorySize([]types.Value{
 			types.StringValue(probeTn),
 			types.Int64Value(8),
 			types.StringValue(""),

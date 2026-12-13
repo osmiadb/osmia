@@ -302,7 +302,7 @@ type Conflicted struct {
 	InStep bool
 	// Name names the read. Named is false for a read with no name, such as
 	// a read of a DDL statement, or of a check of a precondition.
-	Name  ReadName
+	Name  catalog.ReadName
 	Named bool
 }
 

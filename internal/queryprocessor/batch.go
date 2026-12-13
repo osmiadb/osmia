@@ -636,21 +636,21 @@ func emitOne(tx *txn.Tx, e Emit, lead exec.Leader) (EmitResult, error) {
 	}
 	tx.UseStream(s.Def.ID, s.Schema, s.Object)
 	ev := access.Event{Type: e.Type, HasOrderingKey: e.OrderingKey != "", OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload}
-	ev.HasTenant, ev.Tenant = access.EventTenant(s.Stream)
+	ev.HasTenant, ev.Tenant = access.EventTenant(s.StreamRef)
 	id := lead.NewV7()
-	event, err := access.NewEvent(s.Stream, ev, id)
+	event, err := access.NewEvent(s.StreamRef, ev, id)
 	if err != nil {
 		return EmitResult{}, err
 	}
 	event.HasName, event.Name = e.Name != "", e.Name
-	done, err := exec.EmitEvent(tx, lead, s.Stream, event, e.Visibility)
+	done, err := exec.EmitEvent(tx, lead, s.StreamRef, event, e.Visibility)
 	if err != nil {
 		return EmitResult{}, err
 	}
 	if done.Ignored {
 		return EmitResult{Ignored: true}, nil
 	}
-	access.WroteStream(tx, s.Stream)
+	access.WroteStream(tx, s.StreamRef)
 	return EmitResult{EventID: id, Receipt: done.Receipt}, nil
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -196,14 +197,14 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 	// held is the size of the rows with an id up to 25, as the table
 	// stores them, and ids the size of their ids in a result.
 	var sorted, ids int64
-	span := access.RowSpan(tbl.ID)
+	span := catalog.RowSpan(tbl.ID)
 	err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-		row, err := access.Table{Def: tbl}.DecodeRow(key, value)
+		row, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
 		if err == nil && row[0].AsInt64() <= 25 {
 			joined := append(row, types.Int64Value(1))
-			joinedSize := len(key) + len(value) + access.ValuesMemorySize([]types.Value{types.Int64Value(1)})
-			sorted += int64(access.SortRowOverhead + access.RowMemorySize(joinedSize, joined) + access.ValueSlotBytes)
-			ids += int64(access.CollectedRowSize(row[:1]))
+			joinedSize := len(key) + len(value) + account.ValuesMemorySize([]types.Value{types.Int64Value(1)})
+			sorted += int64(account.SortRowOverhead + account.RowMemorySize(joinedSize, joined) + account.ValueSlotBytes)
+			ids += int64(account.CollectedRowSize(row[:1]))
 		}
 		return err
 	})

@@ -7,7 +7,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -19,7 +18,7 @@ type OnConflict struct {
 	// Keys holds the keys on which a row conflicts: the primary key or the
 	// unique constraint whose columns ON CONFLICT names, or, when it names
 	// none, the primary key and then each unique constraint.
-	Keys []access.Key
+	Keys []catalog.Key
 	// Update is DO UPDATE, or nil for DO NOTHING.
 	Update *ConflictUpdate
 }
@@ -91,12 +90,12 @@ func (b *binder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) 
 // or the key has it. Without names, conflictKeys returns the primary key
 // and each unique constraint. It fails with INVALID_REQUEST when no key has
 // the columns.
-func conflictKeys(names []*syntax.Ident, t Table) ([]access.Key, error) {
+func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 	def := t.Def
 	if names == nil {
-		keys := []access.Key{{Kind: access.PrimaryKey}}
+		keys := []catalog.Key{{Kind: catalog.PrimaryKeyKind}}
 		for _, u := range def.Uniques {
-			keys = append(keys, access.Key{Kind: access.UniqueKey, ID: uint32(u.ID)})
+			keys = append(keys, catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)})
 		}
 		return keys, nil
 	}
@@ -121,11 +120,11 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]access.Key, error) {
 	}
 	want := keyed(ids)
 	if slices.Equal(keyed(def.PrimaryKey.Columns), want) {
-		return []access.Key{{Kind: access.PrimaryKey}}, nil
+		return []catalog.Key{{Kind: catalog.PrimaryKeyKind}}, nil
 	}
 	for _, u := range def.Uniques {
 		if slices.Equal(keyed(u.Columns), want) {
-			return []access.Key{{Kind: access.UniqueKey, ID: uint32(u.ID)}}, nil
+			return []catalog.Key{{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)}}, nil
 		}
 	}
 	list := make([]string, len(names))

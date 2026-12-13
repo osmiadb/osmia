@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -197,7 +198,7 @@ func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *
 			return false, err
 		}
 		if keep {
-			if err := r.acct.Hold(access.RowMemorySize(access.ValuesSize(row), row)); err != nil {
+			if err := r.acct.Hold(account.RowMemorySize(access.ValuesSize(row), row)); err != nil {
 				return false, err
 			}
 			rows = append(rows, access.Row{Values: row})

@@ -6,7 +6,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/ddlsettings"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -20,13 +19,13 @@ import (
 // OBJECT_NOT_FOUND, with the type of the object that the statement wanted.
 //
 // A statement reads the events of a Stream as the rows of the columns of
-// access.StreamColumns. A transaction with a tenant ID reads the events of
+// catalog.StreamColumns. A transaction with a tenant ID reads the events of
 // its tenant, a transaction without one the events with no tenant, and a
 // Query without one the events of every tenant.
 
 // Stream is a Stream that a statement reads or writes.
 type Stream struct {
-	access.Stream
+	catalog.StreamRef
 	// Schema is the name of the namespace of the Stream, and Object the
 	// name of the Stream in it.
 	Schema, Object string
@@ -100,7 +99,7 @@ type Emit struct {
 	Named          bool
 	IgnoreConflict bool
 	// Returning holds the items of RETURNING, which read the row of an
-	// event, in the columns of access.StreamColumns, and then receipt.
+	// event, in the columns of catalog.StreamColumns, and then receipt.
 	Returning
 	// Deferred says, for each item of Returning, that the item reads seq,
 	// emitted_at, or visible_at, whose values the commit gives: the
@@ -190,10 +189,10 @@ func (b *binder) useStream(name *syntax.ObjectName) (Stream, error) {
 	full := schema + "." + name.Name.Name
 	_, tenanted := b.tenant.Get()
 	return Stream{
-		Stream: access.Stream{Def: s, Name: full, Tenant: b.tenant, Every: b.query && !tenanted},
-		Schema: schema,
-		Object: name.Name.Name,
-		As:     name.Name.Name,
+		StreamRef: catalog.StreamRef{Def: s, Name: full, Tenant: b.tenant, Every: b.query && !tenanted},
+		Schema:    schema,
+		Object:    name.Name.Name,
+		As:        name.Name.Name,
 	}, nil
 }
 
@@ -209,7 +208,7 @@ func StreamNamed(c catalog.Reader, schema, name string, tn tenant.ID) (Stream, e
 
 // streamColumns returns the columns of the events of a Stream.
 func streamColumns() []Column {
-	cols := access.StreamColumns()
+	cols := catalog.StreamColumns()
 	out := make([]Column, len(cols))
 	for i, c := range cols {
 		out[i] = Column{Name: c.Name, Type: c.Type}
@@ -377,7 +376,7 @@ func (b *binder) bindTruncateStream(s *syntax.TruncateStream) (Statement, error)
 }
 
 // The positions of the columns of an event that the commit gives.
-var committedColumns = []int{access.SeqColumn, access.EmittedAtColumn, access.VisibleAtColumn}
+var committedColumns = []int{catalog.SeqColumn, catalog.EmittedAtColumn, catalog.VisibleAtColumn}
 
 // receiptColumn is the column of RETURNING of an EMIT after the columns of
 // the event: the receipt of an event with VISIBLE AT or VISIBLE AFTER, and
@@ -449,7 +448,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 }
 
 // headersType returns the type of the headers of an event.
-func headersType() types.Type { return access.StreamColumns()[access.HeadersColumn].Type }
+func headersType() types.Type { return catalog.StreamColumns()[catalog.HeadersColumn].Type }
 
 // checkEmitTypes checks the types of the parts of the event of the EMIT s,
 // which the items of the query of out give.

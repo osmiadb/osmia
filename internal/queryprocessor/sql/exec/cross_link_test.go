@@ -78,7 +78,7 @@ type recordingTxn struct {
 	reads []recordedRead
 }
 
-func (r *recordingTxn) record(src txn.Source, key []byte) {
+func (r *recordingTxn) record(src catalog.ReadSource, key []byte) {
 	if src != nil {
 		r.seeks = append(r.seeks, scanSeekEvent{
 			path:  src.ReadName().Path,
@@ -87,7 +87,7 @@ func (r *recordingTxn) record(src txn.Source, key []byte) {
 	}
 }
 
-func (r *recordingTxn) recordRead(src txn.Source, lower, upper []byte) {
+func (r *recordingTxn) recordRead(src catalog.ReadSource, lower, upper []byte) {
 	k, _ := keys.KindOf(lower)
 	path := ""
 	if src != nil {
@@ -101,30 +101,30 @@ func (r *recordingTxn) recordRead(src txn.Source, lower, upper []byte) {
 	})
 }
 
-func (r *recordingTxn) Get(src txn.Source, key []byte) ([]byte, bool, error) {
+func (r *recordingTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	r.record(src, key)
 	r.recordRead(src, key, nil)
 	return r.pageTestTxn.Get(src, key)
 }
 
-func (r *recordingTxn) Scan(src txn.Source, start, end []byte, fn func(key, value []byte) error) error {
+func (r *recordingTxn) Scan(src catalog.ReadSource, start, end []byte, fn func(key, value []byte) error) error {
 	r.record(src, start)
 	r.recordRead(src, start, end)
 	return r.pageTestTxn.Scan(src, start, end, fn)
 }
 
-func (r *recordingTxn) ScanReverse(src txn.Source, start, end []byte, fn func(key, value []byte) error) error {
+func (r *recordingTxn) ScanReverse(src catalog.ReadSource, start, end []byte, fn func(key, value []byte) error) error {
 	r.record(src, start)
 	r.recordRead(src, start, end)
 	return r.pageTestTxn.ScanReverse(src, start, end, fn)
 }
 
-func (r *recordingTxn) RecordReadRange(src txn.Source, lower, upper []byte) error {
+func (r *recordingTxn) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
 	r.recordRead(src, lower, upper)
 	return r.pageTestTxn.RecordReadRange(src, lower, upper)
 }
 
-func (r *recordingTxn) RecordReadKey(src txn.Source, key []byte) error {
+func (r *recordingTxn) RecordReadKey(src catalog.ReadSource, key []byte) error {
 	r.recordRead(src, key, nil)
 	return r.pageTestTxn.RecordReadKey(src, key)
 }
@@ -135,13 +135,13 @@ func (r *recordingTxn) Cursor() (txn.ReadCursor, error) {
 
 type recordingCursor struct{ r *recordingTxn }
 
-func (c *recordingCursor) Get(src txn.Source, key []byte) ([]byte, bool, error) {
+func (c *recordingCursor) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return c.r.Get(src, key)
 }
-func (c *recordingCursor) Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *recordingCursor) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.r.Scan(src, lower, upper, fn)
 }
-func (c *recordingCursor) ScanReverse(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *recordingCursor) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.r.ScanReverse(src, lower, upper, fn)
 }
 func (c *recordingCursor) Lookup(key []byte) ([]byte, bool, error) {

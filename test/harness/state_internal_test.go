@@ -47,7 +47,7 @@ func tableOf(t *testing.T, m Model, name string) *catalog.Table {
 // with NULL in the column col.
 func withNull(t *testing.T, tbl *catalog.Table, key, value []byte, col string) []byte {
 	t.Helper()
-	row, err := access.Table{Def: tbl}.DecodeRow(key, value)
+	row, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func withNull(t *testing.T, tbl *catalog.Table, key, value []byte, col string) [
 		t.Fatalf("the table %d has no column %s", tbl.ID, col)
 	}
 	row[i] = types.Null()
-	_, out, err := access.Table{Def: nullable(tbl)}.EncodeRow(row)
+	_, out, err := access.Table{TableRef: catalog.TableRef{Def: nullable(tbl)}}.EncodeRow(row)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestCheckStateFindsNoViolationInTheScript(t *testing.T) {
 func TestCheckStateReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 	m := scriptState(t)
 	t0 := tableOf(t, m, "t0")
-	key, err := access.Table{Def: t0}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := access.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestCheckStateReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 func TestCheckStateReportsARowWhoseKeyIsNotAPrimaryKey(t *testing.T) {
 	m := scriptState(t)
 	t0 := tableOf(t, m, "t0")
-	key, err := access.Table{Def: t0}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := access.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestCheckTransactionsReportsAnEntryThatWritesANullInAColumnThatDoesNotAllow
 	a := commitOf(t, commits, 2)
 	commits[a] = editEntry(t, commits[a], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for i, eff := range mutations {
-			if p, ok := eff.(logentry.TablePut); ok && access.RowSpan(t0.ID).Contains(p.Key) {
+			if p, ok := eff.(logentry.TablePut); ok && catalog.RowSpan(t0.ID).Contains(p.Key) {
 				mutations[i] = logentry.TablePut{Key: p.Key, Value: withNull(t, t0, p.Key, p.Value, "w")}
 				break
 			}
@@ -201,23 +201,23 @@ func linkedState(t *testing.T) (Model, *catalog.Table) {
 func putRow(t *testing.T, m Model, def *catalog.Table, values ...types.Value) {
 	t.Helper()
 	var rowID uint64
-	if access.HasBitmapIndexes(def) {
+	if catalog.HasBitmapIndexes(def) {
 		rowID = uint64(values[0].AsInt64())
 	}
-	key, value, err := access.Table{Def: def}.EncodeRowWithID(values, rowID)
+	key, value, err := access.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID(values, rowID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.Tables[string(key)] = string(value)
-	ukeys, err := access.Table{Def: def}.UniqueKeys(values)
+	ukeys, err := access.Table{TableRef: catalog.TableRef{Def: def}}.UniqueKeys(values)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range ukeys {
 		m.Tables[string(k)] = ""
 	}
-	if access.HasBitmapIndexes(def) {
-		be, err := access.Table{Def: def}.BitmapRowEntries(values, rowID)
+	if catalog.HasBitmapIndexes(def) {
+		be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, rowID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -339,7 +339,7 @@ func TestCheckStateReportsARowThatBreaksACheckConstraint(t *testing.T) {
 func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	m, def := ruledState(t)
 	values := []types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(0), types.Int64Value(5)}
-	ukeys, err := access.Table{Def: def}.UniqueKeys(values)
+	ukeys, err := access.Table{TableRef: catalog.TableRef{Def: def}}.UniqueKeys(values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +348,7 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 		stateReports(t, CheckState(m), "has no entry", "of the row")
 		m.Tables[string(k)] = ""
 	}
-	be, err := access.Table{Def: def}.BitmapRowEntries(values, 1)
+	be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestCheckStateReportsAMissingEntryAndAnEntryOfNoRow(t *testing.T) {
 	stateReports(t, CheckState(m), "has no row_id_map entry")
 	m.Tables[string(be.RowIDMapKey)] = savedMap
 
-	key, value, err := access.Table{Def: def}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)}, 1)
+	key, value, err := access.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(1), types.Int64Value(2), types.Int64Value(5)}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestCheckStateReportsALinkToNoRow(t *testing.T) {
 	if vs := CheckState(m); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on a link to a row, want none", vs)
 	}
-	key, err := access.Table{Def: customers}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := access.Table{TableRef: catalog.TableRef{Def: customers}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func bitmapArrayState(t *testing.T) (Model, *catalog.Table, *catalog.Table) {
 func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 	base, plain, items := bitmapArrayState(t)
 	row1 := []types.Value{types.Int64Value(1), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("a"), types.StringValue("b")})}
-	be1, err := access.Table{Def: items}.BitmapRowEntries(row1, 1)
+	be1, err := access.Table{TableRef: catalog.TableRef{Def: items}}.BitmapRowEntries(row1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,7 +550,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 
 	t.Run("unindexed table row carrying non-zero row_id tag", func(t *testing.T) {
 		m := clone()
-		k, v, err := access.Table{Def: plain}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(10)}, 1)
+		k, v, err := access.Table{TableRef: catalog.TableRef{Def: plain}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(10)}, 1)
 		if err != nil {
 			t.Fatal(err)
 		}

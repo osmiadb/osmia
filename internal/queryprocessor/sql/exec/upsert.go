@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -50,7 +51,7 @@ type upserted struct {
 // row as it inserts it, and an INSERT ... SELECT gives its last row after it
 // decided them all.
 func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
-	t := p.Table.Table
+	t := r.table(p.Table.TableRef)
 	u := upserted{}
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
@@ -86,7 +87,7 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 			if err != nil {
 				return false, err
 			}
-			if err := held.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
+			if err := held.Hold(account.RowMemorySize(row.Size(), row.Values)); err != nil {
 				return false, err
 			}
 			rows = append(rows, row)
@@ -198,7 +199,7 @@ func (u *upserted) add(r *run, p *plan.Insert, row access.Row) error {
 	if p.Items == nil {
 		return nil
 	}
-	if err := r.acct.Hold(access.RowMemorySize(row.Size(), row.Values)); err != nil {
+	if err := r.acct.Hold(account.RowMemorySize(row.Size(), row.Values)); err != nil {
 		return err
 	}
 	u.rows = append(u.rows, row)

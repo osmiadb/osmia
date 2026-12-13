@@ -36,9 +36,9 @@ type state struct {
 
 func newState() *state { return &state{keys: map[string][]byte{}, rowIDs: map[string]uint64{}} }
 
-func (s *state) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return s.get(key) }
+func (s *state) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { return s.get(key) }
 
-func (s *state) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (s *state) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return s.scan(lower, upper, fn)
 }
 
@@ -77,7 +77,7 @@ func (s *state) Require(txn.Precondition)                      {}
 func (s *state) Truncated(*catalog.Table, tenant.ID)           {}
 func (s *state) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
 
-func (s *state) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (s *state) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	var in []string
 	for k := range s.keys {
 		if k >= string(lower) && (upper == nil || k < string(upper)) {
@@ -101,8 +101,8 @@ func (s *state) LookupRangeReverse(lower, upper []byte, fn func(key, value []byt
 	return s.ScanReverse(nil, lower, upper, fn)
 }
 
-func (s *state) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
-func (s *state) RecordReadKey(txn.Source, []byte) error           { return nil }
+func (s *state) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
+func (s *state) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
 
 func (s *state) SetBitmapBit(chunkKey []byte, offset uint16) error {
 	var ch bitmap.Chunk
@@ -162,7 +162,7 @@ func (s *state) object(t *testing.T, ns catalog.ObjectID, name string, d catalog
 // rows writes the rows of the table def.
 func (s *state) rows(t *testing.T, def *catalog.Table, rows ...[]types.Value) {
 	t.Helper()
-	tbl := access.Table{Def: def, Name: "the table of the test"}
+	tbl := access.Table{TableRef: catalog.TableRef{Def: def, Name: "the table of the test"}}
 	for _, values := range rows {
 		row, err := access.Encode(tbl, values)
 		if err != nil {
@@ -250,16 +250,12 @@ func literal(t *testing.T, x types.Value) string {
 	return ""
 }
 
-// The server reads the views of system.server, of the definitions, of the
-// Streams, and of the Consumers, and no other view of the list.
-func TestTheServerBuildsTheViewsOfTheServerAndOfTheDefinitions(t *testing.T) {
-	built := []systemviews.View{
-		systemviews.Server, systemviews.Schemas, systemviews.Types, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Links, systemviews.Constraints,
-		systemviews.Streams, systemviews.StreamTenants, systemviews.Consumers, systemviews.ConsumerTenants, systemviews.Inflight,
-	}
+// catalog.SystemViewBuilt reports a view as built exactly when this package
+// has a reader for it.
+func TestSystemViewBuiltMatchesTheReaders(t *testing.T) {
 	for _, v := range systemviews.All() {
-		if got, want := Built(v), slices.Contains(built, v); got != want {
-			t.Errorf("Built(%s) = %v, want %v", v, got, want)
+		if got, want := catalog.SystemViewBuilt(v), views.Of(v) != nil; got != want {
+			t.Errorf("catalog.SystemViewBuilt(%s) = %v, want %v", v, got, want)
 		}
 	}
 	err := Read(systemviews.Jobs, newState().context(t, ""), func([]types.Value) error { return nil })

@@ -82,7 +82,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -131,7 +130,7 @@ type Statement interface {
 
 // Table is a table that a statement reads or writes.
 type Table struct {
-	access.Table
+	catalog.TableRef
 	// Schema is the name of the namespace of the table, and Object is the
 	// name of the table in it.
 	Schema, Object string
@@ -456,11 +455,11 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 		tn = tenant.ID{}
 	}
 	return Table{
-		Table:  access.Table{Def: t, Name: full, Tenant: tn}.Prepare(),
-		Schema: schema,
-		Object: name.Name.Name,
-		As:     name.Name.Name,
-		Reads:  newColumnSet(len(t.Columns)),
+		TableRef: catalog.TableRef{Def: t, Name: full, Tenant: tn},
+		Schema:   schema,
+		Object:   name.Name.Name,
+		As:       name.Name.Name,
+		Reads:    newColumnSet(len(t.Columns)),
 	}, nil
 }
 

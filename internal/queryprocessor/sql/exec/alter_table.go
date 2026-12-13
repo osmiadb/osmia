@@ -31,7 +31,7 @@ func (r *run) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
 		if err := access.RenameTable(r.tx, n.Namespace, n.From, n.To, def.ID); err != nil {
 			return Result{}, err
 		}
-		schema, _ := access.SplitName(p.Full)
+		schema, _ := catalog.SplitName(p.Full)
 		full = schema + "." + n.To
 		if err := access.RenameTableTypeUsers(r.tx, def, full); err != nil {
 			return Result{}, err

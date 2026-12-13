@@ -1,82 +1,16 @@
 package access
 
 import (
-	"cmp"
-	"slices"
-	"strings"
-
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
 // A read of a statement has a name, which the record of the reads of the
 // transaction keeps, so that a conflict names the read that a later commit
 // wrote into. The name has the items of the row of EXPLAIN that shows the
-// read. The functions of this file give the names of the reads that the
-// package makes for a write and for the checks of links, and the parts of
-// a name that every read of a key shares, so that EXPLAIN and a conflict
-// name a read alike.
-
-// The kinds of the keys that a read uses, as EXPLAIN shows them.
-const (
-	KeyTypePrimaryKey = "PRIMARY_KEY"
-	KeyTypeUnique     = "UNIQUE"
-	KeyTypeIndex      = "INDEX"
-)
-
-// KeyName returns the kind of the key k of the table def, as EXPLAIN shows
-// it, the name of the key, and the names of its first n columns, or of all
-// its columns when n is negative. The name of the primary key is empty. It
-// returns no kind when def has no such key.
-func KeyName(def *catalog.Table, k Key, n int) (kind, name string, columns []string) {
-	var ids []catalog.ColumnID
-	switch k.Kind {
-	case PrimaryKey:
-		kind, ids = KeyTypePrimaryKey, def.PrimaryKey.Columns
-	case UniqueKey:
-		for _, u := range def.Uniques {
-			if uint32(u.ID) == k.ID {
-				kind, name, ids = KeyTypeUnique, u.Name, u.Columns
-			}
-		}
-	case IndexKey:
-		for _, ix := range def.Indexes {
-			if uint32(ix.ID) == k.ID {
-				kind, ids = KeyTypeIndex, []catalog.ColumnID{ix.Column}
-				name = columnName(def, ix.Column)
-			}
-		}
-	}
-	if n < 0 || n > len(ids) {
-		n = len(ids)
-	}
-	if n > 0 {
-		columns = make([]string, n)
-		for i, id := range ids[:n] {
-			columns[i] = columnName(def, id)
-		}
-	}
-	return kind, name, columns
-}
-
-// columnName returns the name of the column id of def, or "" when def has
-// no such column.
-func columnName(def *catalog.Table, id catalog.ColumnID) string {
-	if pos, found := def.ColumnIndex(id); found {
-		return def.Columns[pos].Name
-	}
-	return ""
-}
-
-// SplitName returns the name of the namespace and the name of the object of
-// full, the name of an object with its namespace. A name has no ".", so the
-// last "." ends the name of the namespace.
-func SplitName(full string) (schema, object string) {
-	if i := strings.LastIndexByte(full, '.'); i >= 0 {
-		return full[:i], full[i+1:]
-	}
-	return catalog.PublicName, full
-}
+// read. This file gives the names of the reads of the keys that the
+// package makes for a write. They take the parts of a name that every read
+// of a key shares from catalog, so that EXPLAIN and a conflict name a read
+// alike.
 
 // unnamed returns the reads of tx with no source, as the statements that
 // change the definitions read the catalog.
@@ -93,72 +27,15 @@ func unnamed(tx Txn) catalog.Get {
 type keyRead struct {
 	def  *catalog.Table
 	name string
-	key  Key
+	key  catalog.Key
 }
 
 // keyOf returns the source of a read of the key k of t.
-func keyOf(t Table, k Key) keyRead { return keyRead{def: t.Def, name: t.Name, key: k} }
+func keyOf(t Table, k catalog.Key) keyRead { return keyRead{def: t.Def, name: t.Name, key: k} }
 
-func (r keyRead) ReadName() txn.ReadName {
-	n := txn.ReadName{}
-	n.Schema, n.Object = SplitName(r.name)
-	n.KeyType, n.KeyName, n.RangeColumns = KeyName(r.def, r.key, -1)
-	return n
-}
-
-// ReadName returns the name of the read of the check of the target of a
-// table-level LINK: the primary key of the target table.
-func (t *TableTarget) ReadName() txn.ReadName {
-	n := txn.ReadName{}
-	n.Schema, n.Object = SplitName(t.Name)
-	n.KeyType, n.KeyName, n.RangeColumns = KeyName(t.Def, Key{Kind: PrimaryKey}, -1)
-	return n
-}
-
-// ReadNames returns the EXPLAIN / OCC read names for checking an incoming
-// table-level LINK on parent DELETE or PK-updating UPDATE:
-//   - a single PRIMARY_KEY read (range_columns = link constituent columns) when
-//     the link matches a prefix of the child table's primary key;
-//   - otherwise, PRIMARY_KEY first for any constituent that is the sole column
-//     of a 1-column PK, followed by INDEX reads for the remaining constituent
-//     columns ordered by key_name (column name) in UTF-8 byte order.
-func (in *TableIncoming) ReadNames() []txn.ReadName {
-	if in.Def.LinkMatchesPKPrefix(in.Link) {
-		return []txn.ReadName{in.pkPrefixReadName()}
-	}
-	var pk []txn.ReadName
-	var idx []txn.ReadName
-	solePK := catalog.ColumnID(0)
-	if len(in.Def.PrimaryKey.Columns) == 1 {
-		solePK = in.Def.PrimaryKey.Columns[0]
-	}
-	for _, pos := range in.Columns {
-		if in.Def.Columns[pos].ID == solePK {
-			pk = append(pk, in.columnReadName(pos, true))
-		} else {
-			idx = append(idx, in.columnReadName(pos, false))
-		}
-	}
-	slices.SortFunc(idx, func(a, b txn.ReadName) int { return cmp.Compare(a.KeyName, b.KeyName) })
-	return append(pk, idx...)
-}
-
-func (in *TableIncoming) pkPrefixReadName() txn.ReadName {
-	cols := make([]string, len(in.Columns))
-	for i, pos := range in.Columns {
-		cols[i] = in.Def.Columns[pos].Name
-	}
-	n := txn.ReadName{KeyType: KeyTypePrimaryKey, RangeColumns: cols}
-	n.Schema, n.Object = SplitName(in.Name)
-	return n
-}
-
-func (in *TableIncoming) columnReadName(pos int, isPK bool) txn.ReadName {
-	col := in.Def.Columns[pos].Name
-	n := txn.ReadName{KeyType: KeyTypeIndex, KeyName: col, RangeColumns: []string{col}}
-	if isPK {
-		n.KeyType, n.KeyName = KeyTypePrimaryKey, ""
-	}
-	n.Schema, n.Object = SplitName(in.Name)
+func (r keyRead) ReadName() catalog.ReadName {
+	n := catalog.ReadName{}
+	n.Schema, n.Object = catalog.SplitName(r.name)
+	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.def, r.key, -1)
 	return n
 }

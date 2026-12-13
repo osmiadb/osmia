@@ -89,7 +89,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 
 	stdTx := newPageTestTxn(oneTable{t: stdTbl})
 	acctSetup := account.NewRequest(tb.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
-	atbl := access.Table{Def: stdTbl, Name: "public.t"}.Prepare()
+	atbl := access.Prepare(catalog.TableRef{Def: stdTbl, Name: "public.t"})
 	for i := range int64(4) {
 		note := types.Null()
 		if i%2 == 0 {

@@ -70,9 +70,9 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 	defer c.close()
 	ctx := Context(t)
 	for _, sql := range []string{
+		createTenantType,
 		"CREATE STREAM " + resetStream,
 		"CREATE CONSUMER " + resetConsumer + " ON " + resetStream + " (start_at = 'EARLIEST', ack_wait = '1 minute', max_inflight_per_tenant = 100)",
-		createTenantType,
 		"CREATE TABLE " + resetTable + " (g h_tenant, k STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 	} {
 		mustExec(ctx, t, c, "", Step{SQL: sql})

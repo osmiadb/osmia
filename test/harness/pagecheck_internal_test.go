@@ -22,8 +22,8 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 		{
 			method: MethodExecuteTx,
 			steps: []Step{
-				step(createMarkerTable),
 				step(createTenantType),
+				step(createMarkerTable),
 				step(createTenantMarkerTable),
 				step(createData("t0", false)),
 				step(createData("tn0", false)),
@@ -195,7 +195,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 		setup := []txOp{
 			{
 				method: MethodExecuteTx,
-				steps:  []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}},
+				steps:  []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}},
 				key:    ddlMarkerKey(1),
 			},
 			{

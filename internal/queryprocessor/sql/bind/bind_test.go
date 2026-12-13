@@ -2,6 +2,7 @@ package bind
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -10,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // items returns the table with the object ID 7:
@@ -182,42 +184,30 @@ func TestDDLOfANameThatIsUsedOrMissingBindsToNothingWithIf(t *testing.T) {
 	}
 }
 
-// The tenant ID of PURGE TENANT takes a STRING or an INT64 that reads no
-// column, or a NULL, which fails when the statement runs. PURGE TENANT in a
-// transaction without a tenant ID fails with INVALID_REQUEST.
-func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
-	tn, err := tenant.ForBootstrap("tenant_42")
+// PURGE TENANT names no tenant: it binds to the purge of the tenant of the
+// request. PURGE TENANT FORCE fails with UNIMPLEMENTED.
+func TestPurgeTenantNamesNoTenant(t *testing.T) {
+	tn, err := tenant.Parse(typestest.TenantTypeID, "tenant_42", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	for _, c := range []struct {
-		sql   string
-		table *catalog.Table
-		tn    tenant.Key
-		want  reasons.Error
-	}{
-		{sql: "PURGE TENANT 'tenant_42'", table: items(t), tn: tn},
-		{sql: "PURGE TENANT 7", table: items(t), tn: tn},
-		{sql: "PURGE TENANT $p1", table: items(t), tn: tn},
-		{sql: "PURGE TENANT FALSE", table: items(t), tn: tn, want: reasons.TypeMismatch},
-		{sql: "PURGE TENANT 'tenant_42'", table: items(t), want: reasons.InvalidRequest},
+	cat := oneTable{t: items(t), reads: &n}
+	for sql, want := range map[string]reasons.Error{
+		"PURGE TENANT":       {},
+		"PURGE TENANT FORCE": reasons.Unimplemented,
 	} {
-		cat := oneTable{t: c.table, reads: &n}
-		p, perr := syntax.Parse(c.sql)
+		p, perr := syntax.Parse(sql)
 		if perr != nil {
-			t.Fatalf("parse %q: %v", c.sql, perr)
+			t.Fatalf("parse %q: %v", sql, perr)
 		}
-		b, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: c.tn})
-		if reasonOf(err) != c.want || (err == nil) != (c.want == reasons.Error{}) {
-			t.Errorf("bind %q (tenant %+v): %v, want the reason %v", c.sql, c.tn, err, c.want)
+		b, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: tn})
+		if reasonOf(err) != want {
+			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
 			continue
 		}
-		if err != nil {
-			continue
-		}
-		if b.Statement.(*PurgeTenant).Tenant == nil {
-			t.Errorf("bind %q has no tenant ID", c.sql)
+		if _, ok := b.Statement.(*PurgeTenant); err == nil && !ok {
+			t.Errorf("bind %q = %#v, want a PurgeTenant", sql, b.Statement)
 		}
 	}
 }
@@ -232,7 +222,7 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	shared := items(t)
 	tenanted := catalog.NewTable(8)
-	for _, c := range []catalog.Column{{Name: "tn", Type: types.Of(types.String)}, {Name: "id", Type: types.Of(types.Int64)}} {
+	for _, c := range []catalog.Column{{Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {Name: "id", Type: types.Of(types.Int64)}} {
 		if _, err := tenanted.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)
 		}
@@ -240,9 +230,9 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	if err := tenanted.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
-	tenanted.TenantColumn = 1
+	tenanted.TenantColumn, tenanted.TenantType = 1, typestest.TenantTypeID
 	cat := tables{"shared": shared, "tn": tenanted}
-	tn, err := tenant.ForBootstrap("a")
+	tn, err := tenant.Parse(typestest.TenantTypeID, "a", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +276,6 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 		"UPDATE tn SET id = 2 WHERE id = 1",
 		"DELETE FROM tn WHERE id = 1",
 		"TRUNCATE TABLE tn",
-		"PURGE TENANT 'a'",
 		"EXPLAIN SELECT * FROM tn",
 		"EXPLAIN SELECT * FROM system.table_tenants",
 		"EXPLAIN INSERT INTO tn (tn, id) VALUES ('a', 1)",
@@ -300,12 +289,23 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT * FROM tn",
 		"SELECT * FROM system.table_tenants",
-		"SELECT * FROM shared WHERE id IN (SELECT id FROM tn)",
 		"EXPLAIN SELECT * FROM tn",
 		"EXPLAIN SELECT * FROM system.table_tenants",
 	} {
-		if got := bindReq(sql, Request{Query: true}); got != (reasons.Error{}) {
-			t.Errorf("no-tenant Query bind %q: reason %v, want success", sql, got)
+		if got := bindReq(sql, Request{Query: true}); got != reasons.InvalidRequest {
+			t.Errorf("no-tenant Query bind %q: reason %v, want INVALID_REQUEST", sql, got)
+		}
+		if got := bindReq("CROSS TENANT "+strings.TrimPrefix(sql, "EXPLAIN "), Request{Query: true}); got != (reasons.Error{}) {
+			t.Errorf("CROSS TENANT bind of %q: reason %v, want success", sql, got)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT * FROM shared WHERE id IN (SELECT id FROM tn)",
+		"CROSS TENANT SELECT * FROM shared WHERE id IN (SELECT id FROM tn)",
+		"CROSS TENANT SELECT * FROM tn WHERE id IN (SELECT id FROM shared)",
+	} {
+		if got := bindReq(sql, Request{Query: true}); got != reasons.InvalidRequest {
+			t.Errorf("no-tenant Query bind %q, which reads a GLOBAL table and a TENANT KEY table: reason %v, want INVALID_REQUEST", sql, got)
 		}
 	}
 
@@ -315,7 +315,7 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 		"EXPLAIN UPDATE tn SET id = 2",
 		"EXPLAIN DELETE FROM tn",
 		"EXPLAIN TRUNCATE TABLE tn",
-		"EXPLAIN PURGE TENANT 'a'",
+		"EXPLAIN PURGE TENANT",
 	} {
 		if got := bindReq(sql, Request{Query: true}); got != reasons.InvalidRequest {
 			t.Errorf("no-tenant Query bind %q: reason %v, want INVALID_REQUEST", sql, got)
@@ -380,7 +380,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"SELECT count(*) FILTER (WHERE id > 0) FROM t",
 		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day'",
 		"EMIT ASYNC INTO s (id) VALUES (1)",
-		"PURGE TENANT",
 		"PURGE TENANT FORCE",
 		"CREATE TABLE e_lnk (id INT64, PRIMARY KEY (id), LINK p (id) TO t ENFORCED)",
 		"ALTER TABLE t ADD LINK p (id) TO t ENFORCED",
@@ -391,10 +390,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"CANCEL ON s NAMED 'n'",
 		"SELECT * FROM unsettled_events(w)",
 		"SELECT * FROM completed_events(w)",
-		"CROSS TENANT SELECT * FROM t",
-		"CROSS TENANT EXCLUDING FENCED SELECT * FROM t",
-		"EXPLAIN CROSS TENANT SELECT * FROM t",
-		"EXPLAIN CROSS TENANT EXCLUDING FENCED SELECT * FROM t",
 		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
 		"CREATE CONSUMER c2 ON s START AT EARLIEST",
 		"CREATE CONSUMER c3 ON s WITH (ack_wait = '30 seconds')",
@@ -407,6 +402,147 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {
 			t.Errorf("bind %q: %v, want UNIMPLEMENTED", sql, err)
+		}
+	}
+}
+
+// modeTables returns a catalog of the tables of the tests of the modes of a
+// request:
+//
+//	ta: tn tk_string, k INT64, v INT64, PRIMARY KEY (k), TENANT KEY (tn)
+//	tb: tn tk_int64, k INT64, PRIMARY KEY (k), TENANT KEY (tn)
+//	s:  k INT64, v INT64, PRIMARY KEY (k), SHARED
+//	g:  k INT64, PRIMARY KEY (k)
+func modeTables(t *testing.T) tables {
+	t.Helper()
+	tenantOf := func(name string) types.Type {
+		nt := testTenantTypes[name]
+		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name, IsTenant: true}, nt.Base)
+	}
+	build := func(id catalog.ObjectID, cols []catalog.Column, pk catalog.ColumnID) *catalog.Table {
+		tbl := catalog.NewTable(id)
+		for _, c := range cols {
+			if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{pk}); err != nil {
+			t.Fatal(err)
+		}
+		return tbl
+	}
+	i64 := types.Of(types.Int64)
+	ta := build(20, []catalog.Column{{Name: "tn", Type: tenantOf("tk_string")}, {Name: "k", Type: i64}, {Name: "v", Type: i64}}, 2)
+	ta.TenantColumn, ta.TenantType = 1, testTenantTypes["tk_string"].ID
+	tb := build(21, []catalog.Column{{Name: "tn", Type: tenantOf("tk_int64")}, {Name: "k", Type: i64}}, 2)
+	tb.TenantColumn, tb.TenantType = 1, testTenantTypes["tk_int64"].ID
+	s := build(22, []catalog.Column{{Name: "k", Type: i64}, {Name: "v", Type: i64}}, 1)
+	s.Shared = true
+	g := build(23, []catalog.Column{{Name: "k", Type: i64}}, 1)
+	return tables{"ta": ta, "tb": tb, "s": s, "g": g}
+}
+
+// A request with a tenant reads and writes the TENANT KEY tables of its
+// tenant type and reads the SHARED tables. A request without one reads and
+// writes the GLOBAL and SHARED tables. A CROSS TENANT query, which only
+// Query without a tenant and without pagination sends, reads the TENANT KEY
+// tables of every tenant type and the SHARED tables, at least one TENANT KEY
+// table or other target across tenants. Each other access fails with
+// INVALID_REQUEST, and EXCLUDING FENCED with UNIMPLEMENTED.
+func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
+	cat := modeTables(t)
+	ofA, err := tenant.Parse(uint64(testTenantTypes["tk_string"].ID), "x", "the tenant ID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindReq := func(sql string, req Request) reasons.Error {
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		_, err := Bind(p, Catalog{Uses: cat, Reads: cat}, req)
+		return reasonOf(err)
+	}
+	none := reasons.Error{}
+	for _, c := range []struct {
+		sql  string
+		req  Request
+		want reasons.Error
+	}{
+		// A request with a tenant.
+		{"SELECT * FROM ta", Request{Tenant: ofA, Query: true}, none},
+		{"INSERT INTO ta (k, v) VALUES (1, 1)", Request{Tenant: ofA}, none},
+		{"SELECT * FROM ta WHERE k IN (SELECT k FROM s)", Request{Tenant: ofA}, none},
+		{"SELECT * FROM tb", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
+		{"INSERT INTO tb (k) VALUES (1)", Request{Tenant: ofA}, reasons.InvalidRequest},
+		{"SELECT * FROM ta WHERE k IN (SELECT k FROM tb)", Request{Tenant: ofA}, reasons.InvalidRequest},
+		{"SELECT * FROM g", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
+		{"UPDATE s SET v = 1", Request{Tenant: ofA}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT * FROM ta", Request{Tenant: ofA, Query: true}, reasons.InvalidRequest},
+		// A request without a tenant.
+		{"SELECT * FROM g", Request{Query: true}, none},
+		{"UPDATE s SET v = 1", Request{}, none},
+		{"SELECT * FROM g WHERE k IN (SELECT k FROM s)", Request{}, none},
+		{"SELECT * FROM ta", Request{Query: true}, reasons.InvalidRequest},
+		{"SELECT * FROM g WHERE k IN (SELECT k FROM tb)", Request{Query: true}, reasons.InvalidRequest},
+		{"SELECT * FROM ta", Request{Query: true, Paginated: true}, reasons.InvalidRequest},
+		// A CROSS TENANT query.
+		{"CROSS TENANT SELECT * FROM ta", Request{Query: true}, none},
+		{"CROSS TENANT SELECT a.k FROM ta AS a WHERE a.k IN (SELECT b.k FROM tb AS b)", Request{Query: true}, none},
+		{"CROSS TENANT SELECT * FROM ta WHERE k IN (SELECT k FROM s)", Request{Query: true}, none},
+		{"EXPLAIN CROSS TENANT SELECT * FROM tb", Request{Query: true}, none},
+		{"CROSS TENANT SELECT * FROM ta", Request{}, reasons.InvalidRequest},
+		{"EXPLAIN CROSS TENANT SELECT * FROM ta", Request{}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT * FROM ta", Request{Query: true, Paginated: true}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT * FROM ta WHERE k IN (SELECT k FROM g)", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT * FROM s", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT 1", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT * FROM ta WHERE k IN (SELECT 1 FROM system.tables)", Request{Query: true}, reasons.InvalidRequest},
+		{"CROSS TENANT SELECT * FROM system.table_tenants", Request{Query: true}, none},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM ta", Request{Query: true}, reasons.Unimplemented},
+		{"CROSS TENANT EXCLUDING FENCED SELECT * FROM system.table_tenants", Request{Query: true}, reasons.InvalidRequest},
+	} {
+		if got := bindReq(c.sql, c.req); got != c.want {
+			t.Errorf("bind %q with %+v: reason %v, want %v", c.sql, c.req, got, c.want)
+		}
+	}
+}
+
+// A correlated subquery of a CROSS TENANT query that reads a TENANT KEY
+// table pins the tenant of each such table: a term of the outermost AND of
+// its WHERE is <tenant column> = <expression>, where the expression has the
+// tenant type of the table and reads no item of the FROM of the subquery.
+// A value fixed for the subquery, such as a literal of the tenant type,
+// pins it too. Each form of a subquery takes the rule, and so does each
+// SELECT part of a UNION. A subquery that reads no TENANT KEY table, and one
+// that is not correlated, has no such term.
+func TestACorrelatedSubqueryAcrossTenantsPinsTheTenant(t *testing.T) {
+	cat := modeTables(t)
+	for _, c := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"CROSS TENANT SELECT o.k, (SELECT max(i.v) FROM ta AS i WHERE i.tn = o.tn AND i.k > o.k) FROM ta AS o", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE EXISTS (SELECT 1 FROM ta AS i WHERE o.tn = i.tn AND i.k = o.v)", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE o.v IN (SELECT i.k FROM ta AS i WHERE i.tn = o.tn)", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k, ARRAY(SELECT i.k FROM ta AS i WHERE i.tn = o.tn ORDER BY i.k) FROM ta AS o", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.tn = o.tn UNION ALL SELECT 1 FROM ta AS j WHERE j.tn = o.tn AND j.k = 1)", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k, (SELECT s.v FROM s WHERE s.k = o.k) FROM ta AS o", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE o.k IN (SELECT i.k FROM ta AS i WHERE i.v > 1)", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k, (SELECT max(i.v) FROM ta AS i WHERE i.k > o.k) FROM ta AS o", reasons.InvalidRequest},
+		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.tn = o.tn OR i.k = o.k)", reasons.InvalidRequest},
+		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE o.v IN (SELECT i.k FROM ta AS i WHERE i.tn = i.tn AND i.v = o.v)", reasons.InvalidRequest},
+		{"CROSS TENANT SELECT o.k, ARRAY(SELECT i.k FROM ta AS i WHERE i.v = o.v) FROM ta AS o", reasons.InvalidRequest},
+		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.tn = o.tn UNION ALL SELECT 1 FROM ta AS j WHERE j.k = o.k)", reasons.InvalidRequest},
+		{"CROSS TENANT SELECT o.k FROM tb AS o WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.tn = 'x' AND i.k = o.k)", reasons.Error{}},
+	} {
+		p, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", c.sql, perr)
+		}
+		_, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Query: true})
+		if got := reasonOf(err); got != c.want {
+			t.Errorf("bind %q: %v, want the reason %v", c.sql, err, c.want)
 		}
 	}
 }

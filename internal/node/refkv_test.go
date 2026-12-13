@@ -361,12 +361,14 @@ func TestSharedDataSizeCountsTheChunksOfBitmapIndexes(t *testing.T) {
 	closeNode(n)
 }
 
-// oneShardTenants returns two tenants of one Tenant Shard, and the shard.
-func oneShardTenants(t *testing.T) (tenant.Key, tenant.Key, string) {
+// oneShardTenants returns two tenants of the tenant type tk_string of the
+// catalog of p on one Tenant Shard, and the shard.
+func oneShardTenants(t *testing.T, p *queryprocessor.Processor) (tenant.Key, tenant.Key, string) {
 	t.Helper()
 	first := map[string]tenant.Key{}
+	typeID := tkTenant(t, p, "x").TypeID()
 	for i := range 200 {
-		tn, err := tenant.ForBootstrap(fmt.Sprintf("tenant-%03d", i))
+		tn, err := tenant.Parse(typeID, fmt.Sprintf("tenant-%03d", i), "the tenant ID")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -404,7 +406,7 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Lead: %v", err)
 		}
-		ta, tb, shard := oneShardTenants(t)
+		ta, tb, shard := oneShardTenants(t, p)
 		mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 		reads := []func(tn tenant.Key) error{
 			func(tn tenant.Key) error {
@@ -455,7 +457,7 @@ func refTenantOf(tn tenant.Key) keyspace.Tenant {
 // changed the catalog. Its begin opens no snapshot of the SHARED tables.
 func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
-	ta, _, shardA, _ := distinctShardTenants(t)
+	ta, _, shardA, _ := distinctShardTenants(t, p)
 	mustRun(t, p, tenant.Key{},
 		"CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED",
 		"CREATE TABLE tiers (id INT64, name STRING, PRIMARY KEY (id)) SHARED",
@@ -547,7 +549,7 @@ func refRootOf(n *Node) refRoot {
 // conflict aborts, and ends the run, so the next commit of the shard runs.
 func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
-	ta, _, shardA, _ := distinctShardTenants(t)
+	ta, _, shardA, _ := distinctShardTenants(t, p)
 	mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (1)")
 	sh := n.byID[shardA]
@@ -597,7 +599,7 @@ func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Lead: %v", err)
 		}
-		ta, _, shardA, _ := distinctShardTenants(t)
+		ta, _, shardA, _ := distinctShardTenants(t, p)
 		mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
 		synctest.Wait()
 		sh := n.byID[shardA]
@@ -689,7 +691,7 @@ func recordRefPublishes(t *testing.T, n *Node) func() []refPublish {
 // a conflict.
 func TestTheProjectionPublishesAnEntryBeforeTheStateMachine(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
-	ta, _, _, _ := distinctShardTenants(t)
+	ta, _, _, _ := distinctShardTenants(t, p)
 	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, PRIMARY KEY (id)) SHARED")
 	publishes := recordRefPublishes(t, n)
 	_, before := n.ref.sharedData()

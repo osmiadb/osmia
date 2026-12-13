@@ -71,7 +71,7 @@ func (sel *selectPart) orderByResult() {
 // bindSelect binds the statement SELECT.
 func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 	if q.CrossTenant {
-		return nil, notBuilt("this server does not build CROSS TENANT queries")
+		return b.bindCrossTenant(q)
 	}
 	if b.paginated {
 		return b.bindPaginatedSelect(q)
@@ -81,6 +81,102 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 		return nil, err
 	}
 	return &Select{Query: *bound}, nil
+}
+
+// bindCrossTenant binds CROSS TENANT [EXCLUDING FENCED] <query>: a read of
+// the rows and the events of every tenant, which only Query sends, without
+// a tenant and without pagination. The query reads at least one target
+// across tenants: a TENANT KEY table, a Stream, a DLQ, or a view of the
+// tenants. It reads no GLOBAL table and no other view, as checkTableAccess
+// and systemView check. EXCLUDING FENCED fails with UNIMPLEMENTED, and with
+// INVALID_REQUEST for a query that reads a view, which takes no EXCLUDING
+// FENCED. Each correlated subquery of the query obeys checkCorrelated.
+func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
+	_, tenanted := b.tenant.Get()
+	switch {
+	case !b.query:
+		return nil, dberr.New(reasons.InvalidRequest, "a transaction cannot run a CROSS TENANT query; send it with Query")
+	case tenanted:
+		return nil, dberr.New(reasons.InvalidRequest, "a request with a tenant cannot send a CROSS TENANT query, which reads every tenant; send it without a tenant")
+	case b.paginated:
+		return nil, dberr.New(reasons.InvalidRequest, "a CROSS TENANT query cannot be paginated; send it with page_size 0")
+	}
+	b.cross = true
+	defer func() { b.cross = false }()
+	bound, err := b.bindQueryAt(q, newScope(nil), true)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case q.ExcludingFenced && b.systemViews:
+		return nil, dberr.New(reasons.InvalidRequest, "CROSS TENANT EXCLUDING FENCED cannot read a view of the namespace system; send the query with CROSS TENANT alone")
+	case q.ExcludingFenced:
+		return nil, notBuilt("this server does not build CROSS TENANT EXCLUDING FENCED")
+	case b.crossTargets == 0:
+		return nil, dberr.New(reasons.InvalidRequest, "a CROSS TENANT query reads no TENANT KEY table, Stream, DLQ, or view of the tenants; send a query that reads no tenant without CROSS TENANT")
+	}
+	for _, sq := range b.subqueries {
+		if err := checkCorrelated(sq); err != nil {
+			return nil, err
+		}
+	}
+	return &Select{Query: *bound}, nil
+}
+
+// checkCorrelated checks a subquery sq of a CROSS TENANT query. When sq is
+// correlated, it reads rows of the query that encloses it, and runs again
+// for each of them: each TENANT KEY table in the FROM of each of its SELECT
+// parts then has a term <tenant column> = <expression> in the outermost AND
+// of the WHERE of the part, where the expression reads no item of that FROM,
+// and has the tenant type of the table. So a run of sq reads one tenant of
+// each table, and never the rows of every tenant for each row outside it.
+// A subquery that reads no TENANT KEY table, such as one that reads SHARED
+// tables, has no such term. It fails with INVALID_REQUEST.
+func checkCorrelated(sq *Subquery) error {
+	if sq.Deps.None() {
+		return nil
+	}
+	parts := append([]*Query{sq.Query}, sq.Query.Parts...)
+	for _, part := range parts {
+		offset := 0
+		for _, item := range part.From {
+			t, ok := item.Source.(*Table)
+			if ok && t.Def.HasTenant() {
+				pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
+				if !pinsTenantColumn(part.Where, offset+pos, t.Def.TenantType) {
+					//msgcheck:allow the message holds the names of a table, of its column, and of its tenant type, which the rule allows
+					return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the correlated subquery of the CROSS TENANT query reads the TENANT KEY table %s.%s at offset %d, and the outermost AND of its WHERE has no term %s = <expression> whose expression reads no item of its FROM and has the tenant type %s; such a subquery would read every tenant for each row of the query", t.Schema, t.Object, item.At, t.Def.Columns[pos].Name, tenantTypeName(t.Def)))
+				}
+			}
+			offset += len(item.Columns)
+		}
+	}
+	return nil
+}
+
+// pinsTenantColumn reports whether a term of the outermost AND of where is
+// <column> = <expression>, where the column is the slot slot and the
+// expression reads no item of the FROM of its level, is not Volatile, and
+// has the tenant type typ.
+func pinsTenantColumn(where *Expr, slot int, typ catalog.ObjectID) bool {
+	if where == nil {
+		return false
+	}
+	terms := []*Expr{where}
+	if where.Form == FormAnd {
+		terms = where.Args
+	}
+	pinned := func(col, other *Expr) bool {
+		t := other.typ.NonNull()
+		return col.Slot == slot && other.Deps.Items == 0 && !other.Volatile &&
+			t.Kind() == types.Nominal && catalog.ObjectID(t.NominalTarget().ID) == typ
+	}
+	for _, x := range terms {
+		if x.Form == FormCompare && x.Op == syntax.OpEq && (pinned(x.Args[0], x.Args[1]) || pinned(x.Args[1], x.Args[0])) {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxSwitchBranches is the most WHEN branches that one ORDER BY SWITCH has.
@@ -256,27 +352,13 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	var unique []int
 	switch src := out.From[0].Source.(type) {
 	case *Table:
-		if src.EveryTenant() {
-			return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read across tenants; specify a tenant ID on the request")
-		}
 		for _, colID := range src.Def.PrimaryKey.Columns {
 			pos, _ := src.Def.ColumnIndex(colID)
 			unique = append(unique, pos)
 		}
-	case *Stream:
-		if src.Every && !pinsTenant(out.Where) {
-			return nil, everyTenantPage()
-		}
-		unique = []int{catalog.SeqColumn}
-	case *ScheduledEvents:
-		if src.Stream.Every && !pinsTenant(out.Where) {
-			return nil, everyTenantPage()
-		}
+	case *Stream, *ScheduledEvents:
 		unique = []int{catalog.SeqColumn}
 	case *DeadLetters:
-		if src.Every && !pinsTenant(out.Where) {
-			return nil, everyTenantPage()
-		}
 		unique = []int{catalog.EventIDColumn}
 	default:
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), or dead_letters() in FROM")
@@ -391,39 +473,6 @@ func CheckPageShape(q *syntax.Query) error {
 	default:
 		return nil
 	}
-}
-
-// everyTenantPage returns the error of a paginated SELECT that reads the
-// events of every tenant.
-func everyTenantPage() error {
-	return dberr.New(reasons.InvalidRequest, "a paginated SELECT cannot read the events of every tenant; specify a tenant ID on the request, or write tenant = <value> or tenant IS NULL in WHERE")
-}
-
-// pinsTenant reports whether the condition where of a paginated SELECT,
-// which reads the events of a Stream or of a DLQ alone, makes a read of every tenant a
-// read of one tenant: a term of its outermost AND is tenant IS NULL, or
-// tenant = <value> with a value that reads no event and has one value for
-// the statement. The planner narrows the read by the same terms.
-func pinsTenant(where *Expr) bool {
-	terms := []*Expr{where}
-	if where == nil {
-		terms = nil
-	} else if where.Form == FormAnd {
-		terms = where.Args
-	}
-	fixed := func(x *Expr) bool { return x.Deps.Items == 0 && !x.Volatile }
-	for _, x := range terms {
-		switch {
-		case x.Form == FormIsNull && x.Args[0].Slot == catalog.TenantColumn:
-			return true
-		case x.Form == FormCompare && x.Op == syntax.OpEq:
-			l, r := x.Args[0], x.Args[1]
-			if l.Slot == catalog.TenantColumn && fixed(r) || r.Slot == catalog.TenantColumn && fixed(l) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // bindQuery binds the query q: [WITH ...] SELECT ... [UNION ...] [ORDER BY

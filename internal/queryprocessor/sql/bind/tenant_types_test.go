@@ -9,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // CREATE TENANT TYPE takes STRING, UUID, INT64, and UINT64 as its base
@@ -171,7 +172,7 @@ func TestSetDoesNotNameAColumnOfThePrimaryKey(t *testing.T) {
 func TestALiteralOfATenantTypeOverStringFollowsTheRule(t *testing.T) {
 	var n int
 	c := oneTable{t: tenantItems(t), reads: &n}
-	tn, err := tenant.ForBootstrap("a")
+	tn, err := tenant.Parse(typestest.TenantTypeID, "a", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

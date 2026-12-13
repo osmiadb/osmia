@@ -808,7 +808,7 @@ func TestTheDeletionOfAnEventEndsItsDelivery(t *testing.T) {
 			t.Fatalf("the stream got %q, want one event of each tenant", eventTypes(got))
 		}
 		cl.batchIn(t, ts[0], sqlStep("TRUNCATE STREAM jobs"))
-		cl.batchIn(t, ts[1], sqlStep("PURGE TENANT $p1", stringValue(ts[1])))
+		cl.batchIn(t, ts[1], sqlStep("PURGE TENANT"))
 		if r := cl.settleReasons(t, ackAction(byType["truncated"]), ackAction(byType["purged"])); !slices.Equal(r, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
 			t.Errorf("ACK after TRUNCATE STREAM and PURGE TENANT = %q, want RECEIPT_INVALID", r)
 		}

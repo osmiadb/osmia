@@ -123,12 +123,12 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		tb.Fatalf("seed DDL failed: %v", err)
 	}
 
-	t1, err := tenant.ForBootstrap("t1")
+	t1, err := tkString(proc, "t1")
 	if err != nil {
 		h.close(tb)
 		tb.Fatal(err)
 	}
-	t2, err := tenant.ForBootstrap("t2")
+	t2, err := tkString(proc, "t2")
 	if err != nil {
 		h.close(tb)
 		tb.Fatal(err)
@@ -789,7 +789,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"DELETE FROM items WHERE id = 2 RETURNING id", "t1", nil, 0, ""},
 		{"ALTER TABLE shared_kv ADD COLUMN extra Nullable(STRING)", "", nil, 0, ""},
 		{"TRUNCATE TABLE shared_kv", "", nil, 0, ""},
-		{"PURGE TENANT 't1'", "t1", nil, 0, ""},
+		{"PURGE TENANT", "t1", nil, 0, ""},
 		{"EMIT INTO alerts TYPE 'ping' PAYLOAD CAST($p1 AS BYTES) RETURNING receipt", "t1", []byte{7, 2, 'o', 'k'}, 0, ""},
 
 		// Adversarial / boundary SQL and malformed tokens.
@@ -823,12 +823,12 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 	f.Fuzz(func(t *testing.T, sql, tenantStr string, paramBytes []byte, pageSize uint32, pageToken string) {
 		var tn tenant.Key
 		if tenantStr != "" {
-			parsed, err := tenant.ForBootstrap(tenantStr)
+			parsed, err := tkString(h.proc, tenantStr)
 			if err != nil {
 				assertNoInternalError(t, "tenant.Parse", sql, err)
 				// Still exercise SQL execution under a valid tenant when tenantStr is malformed.
 				if len(tenantStr)%2 == 0 {
-					tn, _ = tenant.ForBootstrap("t1")
+					tn, _ = tkString(h.proc, "t1")
 				}
 			} else {
 				tn = parsed
@@ -1098,12 +1098,7 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	ex := backgroundtest.New(tb, clock.Real{})
 	clk := &fixedClock{t0}
 	placement := shardmap.Default()
-	byShard := tenantsAcrossAllDataShards(placement, 1)
 	sids := shardmap.DefaultDataShardIDs()
-	tenants := make([]string, len(sids))
-	for i, sid := range sids {
-		tenants[i] = byShard[sid][0]
-	}
 
 	allIDs := append([]string{shardmap.MetaID, shardmap.GlobalID}, sids...)
 	fsByID := make(map[string]*vfs.Mem, len(allIDs))
@@ -1153,7 +1148,6 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 		ref:      refNode,
 		nodes:    nodes,
 		catalogs: catalogs,
-		tenants:  tenants,
 	}
 
 	// Seed 3-Store schema across meta, all shards, and ref.
@@ -1168,6 +1162,12 @@ func newCowMultiFuzzBase(tb testing.TB) *cowMultiFuzzBase {
 	); err != nil {
 		tb.Fatalf("seed cow multi DDL: %v", err)
 	}
+	byShard := tenantsAcrossAllDataShards(placement, tkStringID(tb, qProc), 1)
+	tenants := make([]string, len(sids))
+	for i, sid := range sids {
+		tenants[i] = byShard[sid][0]
+	}
+	cluster.tenants = tenants
 	if err := cluster.execShared(tb,
 		step("INSERT INTO f_orgs (id, name, tier) VALUES (1, 'alpha', 1), (2, 'beta', 2)"),
 		step("INSERT INTO f_items (id, code, score, amt, city, tags, org_id) VALUES (1, 'c1', 10, 1.50, 'Tokyo', ARRAY['x','y'], 1), (2, 'c2', 20, -0.50, 'Osaka', ARRAY['y'], 2), (3, NULL, NULL, NULL, NULL, ARRAY[], NULL)"),
@@ -1347,11 +1347,11 @@ func (c *cowMultiFuzzCluster) execShared(tb testing.TB, steps ...Step) error {
 
 func (c *cowMultiFuzzCluster) execTenant(tb testing.TB, tnStr string, steps ...Step) error {
 	tb.Helper()
-	tn, err := tenant.ForBootstrap(tnStr)
+	tn, err := tkString(c.query, tnStr)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	sh, err := c.router.ShardForTenant(tenant.BootstrapTypeID, tnStr)
+	sh, err := c.router.ShardForTenant(tkStringID(tb, c.query), tnStr)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -1383,7 +1383,7 @@ func (c *cowMultiFuzzCluster) checkQuery(t *testing.T, tnStr, sql string, pageSi
 	var tn tenant.Key
 	if tnStr != "" {
 		var err error
-		tn, err = tenant.ForBootstrap(tnStr)
+		tn, err = tkString(c.query, tnStr)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1568,7 +1568,7 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 					)
 				}
 			case 6: // PURGE TENANT.
-				_ = cluster.execTenant(t, tn, step(fmt.Sprintf("PURGE TENANT '%s'", tn)))
+				_ = cluster.execTenant(t, tn, step("PURGE TENANT"))
 			case 7: // Cross-tenant KV + REF path differential query.
 				cluster.checkQuery(t, "", "SELECT tn, id, score, city, org.name FROM f_t_items WHERE score IS NOT NULL OR city = 'Tokyo' ORDER BY tn, id", 0)
 			case 8: // Cross-store WITH + UNION ALL + GROUP BY differential query.

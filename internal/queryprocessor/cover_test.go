@@ -96,14 +96,14 @@ func TestAReadByAUniqueConstraintThatReadsItsColumnsRecordsItsEntriesAlone(t *te
 func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_int64 AS INT64"), step("CREATE TABLE n (tn tk_int64, id INT64, s STRING, e STRING, PRIMARY KEY (id), INDEX (s), UNIQUE (e)) TENANT KEY (tn)"))
-	seven, err := tenant.ForBootstrap("7")
+	seven, err := l.ResolveTenant(t.Context(), "tk_int64", "7", "the tenant of the test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := executeTx(l, t.Context(), seven, []Step{step("INSERT INTO n (id, s, e) VALUES (1, 'a', 'x')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	padded, err := tenant.ForBootstrap("007")
+	padded, err := tenant.Parse(seven.TypeID(), "007", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

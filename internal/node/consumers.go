@@ -56,11 +56,13 @@ const defectConsumerColdStartIgnoresInflight = "consumer_cold_start_ignores_infl
 const maxDeliverBatch = 256
 
 // consumerSet is the set of the Consumers of the catalog of a Data Shard, as
-// the Adjudicator of the shard reads it.
+// the Adjudicator of the shard reads it, with the names of the tenant types
+// of the catalog, by their object IDs, which name the tenant of a delivery.
 type consumerSet struct {
-	catalog   logentry.LSN
-	streams   map[logentry.StreamID]*setStream
-	consumers map[uint64]adjudicator.Consumer
+	catalog     logentry.LSN
+	streams     map[logentry.StreamID]*setStream
+	consumers   map[uint64]adjudicator.Consumer
+	tenantTypes map[catalog.ObjectID]string
 }
 
 // setStream is a Stream of a consumerSet: its retention, its Consumers in
@@ -158,7 +160,11 @@ func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
 		return nil, err
 	}
 	get := catalog.Get(v.Get)
-	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[uint64]adjudicator.Consumer{}}
+	tenantTypes, err := catalog.Scan(v.Scan).TenantTypeNames()
+	if err != nil {
+		return nil, err
+	}
+	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[uint64]adjudicator.Consumer{}, tenantTypes: tenantTypes}
 	for _, d := range defs {
 		st := &setStream{workQueue: d.def.Retention == catalog.RetentionWorkQueue}
 		for _, a := range d.def.Consumers {
@@ -423,13 +429,18 @@ type Worker struct {
 
 // Delivered is a delivery of an event to a worker.
 type Delivered struct {
-	Receipt      string
-	EventID      [16]byte
-	Seq          uint64
-	EmittedAt    time.Time
-	Type         string
+	Receipt   string
+	EventID   [16]byte
+	Seq       uint64
+	EmittedAt time.Time
+	Type      string
+	// HasTenant is true for an event of a tenant: of the tenant type
+	// TenantTypeID, whose name with its namespace is TenantType, and the
+	// tenant ID Tenant. TenantType is empty when the catalog no longer has
+	// the tenant type.
 	HasTenant    bool
 	TenantTypeID uint64
+	TenantType   string
 	Tenant       string
 	DeliverCount uint64
 	RedriveCount uint64
@@ -787,8 +798,13 @@ func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) 
 	if err != nil {
 		return false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server delivers no event")
 	}
+	set, err := sh.consumers.at(v)
+	if err != nil {
+		return false, errors.Join(err, v.Close())
+	}
 	out := make([]Delivered, 0, len(ans.Deliveries))
 	for _, d := range ans.Deliveries {
+		typeName := set.tenantTypes[catalog.ObjectID(d.TenantTypeID)]
 		raw, err := v.StreamEvent(d.Stream, d.Pos)
 		if errors.Is(err, statemachine.ErrNoEvent) {
 			// The limits of the Stream deleted the event after its
@@ -804,7 +820,7 @@ func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) 
 		}
 		out = append(out, Delivered{
 			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: time.UnixMicro(d.EmittedAt).UTC(), Type: d.Type,
-			HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, DeliverCount: d.DeliverCount, RedriveCount: d.RedriveCount,
+			HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, TenantType: typeName, Tenant: d.Tenant, DeliverCount: d.DeliverCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Payload: ev.Payload, OrderingKey: d.OrderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
 		})
 	}
@@ -951,7 +967,7 @@ func settleReceipt(s string) (r keyspace.Receipt, ok bool) {
 		return keyspace.Receipt{}, false
 	}
 	if id, has := r.Tenant.ID(); has {
-		if _, err := tenant.Parse(r.Tenant.TypeID(), "", id, "the tenant of the receipt"); err != nil {
+		if _, err := tenant.Parse(r.Tenant.TypeID(), id, "the tenant of the receipt"); err != nil {
 			return keyspace.Receipt{}, false
 		}
 	}

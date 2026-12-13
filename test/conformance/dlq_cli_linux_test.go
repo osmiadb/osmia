@@ -10,7 +10,7 @@ import (
 // On a terminal, osmia dlq redrive and osmia dlq delete show the target and
 // ask before they change anything. An answer other than y, or the end of
 // the input, changes nothing and exits with 1. The answer y runs the
-// command.
+// command on the events with no tenant.
 func TestDLQCLIAsksOnATerminal(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
@@ -29,6 +29,6 @@ func TestDLQCLIAsksOnATerminal(t *testing.T) {
 		}
 		checkDLQ(t, g, "a1", "a2", "b1", "e1", "e2")
 		runOnTerminal(t, args("delete"), "y\n", false).wantExit(t, 0)
-		checkDLQ(t, g, "b1")
+		checkDLQ(t, g, "a1", "a2", "b1")
 	}))
 }

@@ -108,7 +108,7 @@ const nakDelayMax = 24 * time.Hour
 func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE STREAM out"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE STREAM out"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
 			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", emitStep("ack"), emitStep("nak"), emitStep("term"))
 		cl.emitIn(t, "acme", emitStep("tenant"))
@@ -167,7 +167,7 @@ func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"))
 		cl.emitIn(t, "", emitStep("a"), emitStep("b"), emitStep("c"))
 		cl.emitIn(t, "acme", emitStep("t"))
 		scheduled := stringValue(cl.scheduledReceipt(t, "s", ""))
@@ -241,7 +241,7 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 	parallel(t)
 	reason := "the batch with an idempotency key is sent twice, and its replay is a response of ExecuteTx"
 	runScenario(t, settleScenario(AllConfigs(), BatchOnly(reason), func(t *testing.T, cl, worker *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
 			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", emitStep("ack"), emitStep("nak"), emitStep("term"), emitStep("later"))
 		cl.emitIn(t, "acme", emitStep("tenant"))

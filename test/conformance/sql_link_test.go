@@ -309,11 +309,11 @@ func TestTheLinksOfATenantStayInIt(t *testing.T) {
 			cl.failsIn(t, "t1", wantLinked("public.invoices.customer_link"), sqlStep("DELETE FROM customers"))
 			cl.batchIn(t, "t2", sqlStep("DELETE FROM invoices WHERE id = 10"), sqlStep("DELETE FROM customers WHERE id = 1"))
 			cl.failsIn(t, "t1", wantLinked("public.invoices.customer_link"), sqlStep("DELETE FROM customers WHERE id = 1"))
-			cl.batchIn(t, "t1", sqlStep("PURGE TENANT 't1'"))
-			cl.checkQueryIn(t, "", "SELECT id, customer FROM invoices",
+			cl.batchIn(t, "t1", sqlStep("PURGE TENANT"))
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT id, customer FROM invoices",
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "INT64"}},
 				[]*osmiav1.Row{values(int64Value(11), int64Value(2))}, false)
-			cl.checkQueryIn(t, "", "SELECT id FROM customers", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(2), false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT id FROM customers", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(2), false)
 		},
 	})
 }
@@ -401,7 +401,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 			cl.batchIn(t, "t2", sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"), sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 1)"),
 				sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
-			cl.checkQueryIn(t, "", "SELECT id FROM customers", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT id FROM customers", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, false)
 		},
 	})
 }

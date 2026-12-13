@@ -60,7 +60,7 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
 			advance := stopClock(t, c.configuration, cl, control)
 			res := cl.sendNotRecorded(t, inTenant("",
 				sqlStep("EMIT INTO ev TYPE 'later' ORDERING KEY 'k' HEADERS MAP['h' => 'v'] PAYLOAD X'01' VISIBLE AFTER INTERVAL '2 hours' NAMED 'n' RETURNING receipt"),
@@ -80,7 +80,7 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 			}
 			cl.checkTx(t, "", sql, scheduledFactsOf, want, true)
 			cl.checkQueryIn(t, "", "SELECT "+scheduledFacts+" FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at", scheduledFactsOf, want, true)
-			cl.checkQueryIn(t, "", "SELECT type FROM scheduled_events(ev) ORDER BY type", typeColumn, typeRows("acme", "later", "soon"), true)
+			cl.checkEveryEvent(t, "SELECT type FROM scheduled_events(ev) ORDER BY type", typeColumn, typeRows("later", "soon", "acme"), true)
 
 			read := cl.queryNotRecorded(t, "", "SELECT receipt FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY seq")
 			if len(read) != 2 || read[0].GetValues()[0].GetStringValue() != emitted[0].GetStringValue() || read[1].GetValues()[0].GetStringValue() != emitted[1].GetStringValue() {
@@ -90,20 +90,20 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 			cl.checkTx(t, "", "SELECT type FROM scheduled_events(ev)", typeColumn, typeRows("soon"), true)
 
 			advance(time.Hour)
-			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY type", typeColumn, typeRows("acme", "plain", "soon"))
+			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY type", typeColumn, typeRows("plain", "soon"))
+			checkVisible(t, c, cl, "CROSS TENANT SELECT type FROM ev ORDER BY type", typeColumn, typeRows("acme"))
 			cl.checkQueryIn(t, "", "SELECT type FROM scheduled_events(ev)", typeColumn, nil, true)
 			cl.checkTx(t, "", "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows("soon", "plain"), true)
 		},
 	})
 }
 
-// A transaction with a tenant ID reads the scheduled events of its tenant,
-// and a transaction without one the scheduled events with no tenant. A
-// Query without a tenant ID reads the scheduled events of every tenant, or
-// of one tenant when WHERE has tenant IS NULL or tenant = <value>.
-// Conditions on seq and emitted_at give the same rows as on any column. A
-// paginated Query that reads every tenant fails with INVALID_REQUEST, and so
-// does its EXPLAIN.
+// A request with a tenant ID reads the scheduled events of its tenant, and
+// a request without one the scheduled events with no tenant. A CROSS TENANT
+// query reads the scheduled events of every tenant, or of one tenant when
+// WHERE has tenant = <value>. Conditions on seq and emitted_at give the same
+// rows as on any column. A paginated CROSS TENANT query fails with
+// INVALID_REQUEST.
 func TestScheduledEventsReadsTheTenantsOfItsRequest(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -113,7 +113,7 @@ func TestScheduledEventsReadsTheTenantsOfItsRequest(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
 			cl.emitIn(t, "",
 				sqlStep("EMIT INTO ev TYPE 'n1' PAYLOAD X''"+visibleAtFar(0)),
 				sqlStep("EMIT INTO ev TYPE 'n2' PAYLOAD X''"+visibleAtFar(0)),
@@ -125,10 +125,12 @@ func TestScheduledEventsReadsTheTenantsOfItsRequest(t *testing.T) {
 				tenant, sql string
 				want        []string
 			}{
-				{"", "SELECT type FROM scheduled_events(ev) ORDER BY type", []string{"a1", "a2", "b1", "n1", "n2"}},
+				{"", "SELECT type FROM scheduled_events(ev) ORDER BY type", []string{"n1", "n2"}},
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY type", []string{"n1", "n2"}},
-				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY type", []string{"a1", "a2"}},
-				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant = 'nobody'", nil},
+				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme'", nil},
+				{"", "CROSS TENANT SELECT type FROM scheduled_events(ev) ORDER BY type", []string{"a1", "a2", "b1"}},
+				{"", "CROSS TENANT SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY type", []string{"a1", "a2"}},
+				{"", "CROSS TENANT SELECT type FROM scheduled_events(ev) WHERE tenant = 'nobody'", nil},
 				{"acme", "SELECT type FROM scheduled_events(ev) ORDER BY type", []string{"a1", "a2"}},
 				{"beta", "SELECT type FROM scheduled_events(ev) WHERE emitted_at <= NOW()", []string{"b1"}},
 			} {
@@ -149,17 +151,16 @@ func TestScheduledEventsReadsTheTenantsOfItsRequest(t *testing.T) {
 			}
 
 			for _, sql := range []string{
-				"SELECT type FROM scheduled_events(ev) ORDER BY visible_at",
-				"SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' OR tenant IS NULL ORDER BY visible_at",
-				"EXPLAIN SELECT type FROM scheduled_events(ev) ORDER BY visible_at",
+				"CROSS TENANT SELECT type FROM scheduled_events(ev) ORDER BY visible_at",
+				"EXPLAIN CROSS TENANT SELECT type FROM scheduled_events(ev) ORDER BY visible_at",
 			} {
 				if out, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, PageSize: 2}); out.reason != "INVALID_REQUEST" {
 					t.Errorf("Query of %s with page_size = %v, want INVALID_REQUEST", sql, out)
 				}
 			}
-			explain := "EXPLAIN SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY visible_at"
+			explain := "EXPLAIN SELECT type FROM scheduled_events(ev) ORDER BY visible_at"
 			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: explain, PageSize: 1})
-			if out.code != 0 || !slices.EqualFunc(res.GetRows(), []*osmiav1.Row{paged(scheduledRead("scheduled_events", "ev", "tenant"), true)}, rowsEqual) || res.GetNextPageToken() != "" || res.GetPrevPageToken() != "" {
+			if out.code != 0 || !slices.EqualFunc(res.GetRows(), []*osmiav1.Row{paged(scheduledRead("scheduled_events", "ev"), true)}, rowsEqual) || res.GetNextPageToken() != "" || res.GetPrevPageToken() != "" {
 				t.Errorf("Query of %s with page_size = %v, want its read and no page_token", explain, out)
 			}
 		},
@@ -187,7 +188,7 @@ func TestExplainShowsTheReadOfScheduledEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
 			for _, q := range []struct {
 				sql  string
 				want []*osmiav1.Row
@@ -254,7 +255,7 @@ func TestScheduledEventsPagination(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
 			// The events e2 and e6 become visible at the second 1, e1, e3,
 			// and e5 at the second 2, and e4 at the second 3.
 			var steps []*osmiav1.SqlStep
@@ -276,12 +277,12 @@ func TestScheduledEventsPagination(t *testing.T) {
 			}{
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at", byTime},
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at DESC", reversed},
-				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY visible_at", []string{"a2", "a3", "a1"}},
+				{"acme", "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", []string{"a2", "a3", "a1"}},
 				{"acme", "SELECT type FROM scheduled_events(ev) ORDER BY visible_at DESC", []string{"a1", "a3", "a2"}},
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at, seq DESC", []string{"e6", "e2", "e5", "e3", "e1", "e4"}},
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL AND type <> 'e3' ORDER BY type DESC", []string{"e6", "e5", "e4", "e2", "e1"}},
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY SWITCH $s DEFAULT 'time' WHEN 'time' THEN visible_at WHEN 'type' THEN type DESC END", byTime},
-				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY SWITCH $s DEFAULT 'type' WHEN 'time' THEN visible_at WHEN 'type' THEN type DESC END", []string{"a3", "a2", "a1"}},
+				{"acme", "SELECT type FROM scheduled_events(ev) ORDER BY SWITCH $s DEFAULT 'type' WHEN 'time' THEN visible_at WHEN 'type' THEN type DESC END", []string{"a3", "a2", "a1"}},
 			} {
 				walkQuery(t, cl, q.tenant, q.sql, 2).check(t, "Query of "+q.sql, q.want)
 			}

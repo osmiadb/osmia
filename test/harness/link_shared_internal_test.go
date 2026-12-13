@@ -122,8 +122,8 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 
 	// 1. Setup marker tables, nominal types, composite LINK tables, and SHARED table.
 	add(ddl(1,
-		createMarkerTable,
 		createTenantType,
+		createMarkerTable,
 		createTenantMarkerTable,
 		"CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))",
 		"CREATE TYPE nom_id AS INT64",
@@ -269,6 +269,7 @@ func TestCheckTransactionsDetectsStaleSharedRead(t *testing.T) {
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
+			{SQL: createTenantType},
 			{SQL: createMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 		}},
@@ -354,8 +355,8 @@ func TestCheckSharedIsolationDetectsAcceptedTenantWriteAndNonSharedRead(t *testi
 func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TYPE nom_x AS INT64"},
 			{SQL: "CREATE TABLE nom_tbl (id nom_x, PRIMARY KEY (id))"},
@@ -628,8 +629,8 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 	t.Run("skewed_catalog_epoch", func(t *testing.T) {
 		reqs := []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-				{SQL: createMarkerTable},
 				{SQL: createTenantType},
+				{SQL: createMarkerTable},
 				{SQL: createTenantMarkerTable},
 				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -689,8 +690,8 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 	t.Run("causal_cycle", func(t *testing.T) {
 		reqs := []txOp{
 			{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-				{SQL: createMarkerTable},
 				{SQL: createTenantType},
+				{SQL: createMarkerTable},
 				{SQL: createTenantMarkerTable},
 				{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 				{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -739,8 +740,8 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 func TestExprCheckDetectsSpuriousNotNullFailure(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TABLE cc (g h_tenant, id INT64, a Nullable(INT64), PRIMARY KEY (id)) TENANT KEY (g)"},
 		}},
@@ -947,8 +948,8 @@ func TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit(t *testing.T
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE np (id INT64, c INT64, PRIMARY KEY (id))"},
@@ -1016,8 +1017,8 @@ func TestNoOpMetaDDLNotTreatedAsEpochBoundary(t *testing.T) {
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -1180,8 +1181,8 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -1479,8 +1480,8 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, tag STRING, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -1799,8 +1800,8 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			reqs := []txOp{
 				{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-					{SQL: createMarkerTable},
 					{SQL: createTenantType},
+					{SQL: createMarkerTable},
 					{SQL: createTenantMarkerTable},
 					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 					{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -1869,8 +1870,8 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -1951,8 +1952,8 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 	const updates = 9
 	reqs := []txOp{
 		{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-			{SQL: createMarkerTable},
 			{SQL: createTenantType},
+			{SQL: createMarkerTable},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 			{SQL: "CREATE TABLE tn_sh_out (g h_tenant, k INT64, seen_v INT64, PRIMARY KEY (k)) TENANT KEY (g)"},
@@ -2055,8 +2056,8 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 		t.Run(h.name, func(t *testing.T) {
 			reqs := []txOp{
 				{method: MethodExecuteTx, key: ddlMarkerKey(1), steps: []Step{
-					{SQL: createMarkerTable},
 					{SQL: createTenantType},
+					{SQL: createMarkerTable},
 					{SQL: createTenantMarkerTable},
 					{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},
 					{SQL: "CREATE TABLE sh_b (k INT64, v INT64, PRIMARY KEY (k)) SHARED"},

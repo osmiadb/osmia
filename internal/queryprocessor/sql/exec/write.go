@@ -2,18 +2,14 @@ package exec
 
 import (
 	"errors"
-	"fmt"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/ddl"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // insert runs the plan p of an INSERT. The count is the number of the rows.
@@ -479,47 +475,22 @@ func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
 	return Result{}, nil
 }
 
-// purgeTenant runs the plan p of a PURGE TENANT. It removes the rows of the
-// tenant in each table with a tenant column that exists at the commit, as
-// ranges of keys, and the events of the tenant in each Stream that
-// exists at the commit, so it reads no row and no event, and uses no table.
-// The rows that the transaction writes after it stay. The statement has no
-// count.
-func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
-	id, err := r.namedTenant(p.Tenant, "PURGE TENANT", env)
-	if err != nil {
-		return Result{}, err
+// purgeTenant runs a PURGE TENANT. It removes the rows of the tenant of the
+// transaction in each table of its tenant type with a tenant column that
+// exists at the commit, as ranges of keys, and the events of the tenant in
+// each Stream that exists at the commit, so it reads no row and no event,
+// and uses no table. The rows that the transaction writes after it stay.
+// The statement has no count.
+func (r *run) purgeTenant() (Result, error) {
+	id := r.tx.Tenant()
+	if _, ok := id.Get(); !ok {
+		return Result{}, errors.New("PURGE TENANT runs in a transaction without a tenant")
 	}
 	if err := r.tx.DeleteRanges(access.PurgeTenant(id)); err != nil {
 		return Result{}, err
 	}
 	r.tx.PurgeStreams(id)
 	return Result{}, nil
-}
-
-// namedTenant returns the tenant ID of the value of x, which the clause
-// clause of the statement names. It fails with INVALID_VALUE when the value
-// is NULL, or breaks the rule of tenant IDs, and with TENANT_MISMATCH when
-// the transaction has another tenant ID. A NULL does not stand for every
-// tenant, so that a parameter with no value does not widen the statement.
-func (r *run) namedTenant(x *bind.Expr, clause string, env *bind.Env) (tenant.Key, error) {
-	v, err := x.Eval(nil, env)
-	if err != nil {
-		return tenant.Key{}, err
-	}
-	if v.IsNull() {
-		return tenant.Key{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the tenant ID of %s is NULL, and a NULL names no tenant", clause))
-	}
-	id, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, v, "the tenant ID of "+clause)
-	if err != nil {
-		return tenant.Key{}, err
-	}
-	if tx, ok := r.tx.Tenant().Get(); ok {
-		if s, _ := id.Get(); s != tx {
-			return tenant.Key{}, dberr.New(reasons.TenantMismatch, fmt.Sprintf("%s names another tenant ID than the transaction; a transaction with a tenant ID works only on its tenant", clause))
-		}
-	}
-	return id, nil
 }
 
 // createTable runs the plan p of a CREATE TABLE. The table gets an object ID

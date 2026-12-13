@@ -104,7 +104,7 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO t_children (tid, id, pa, pb) VALUES ('t1', 1, 1, 2)"))
 			cl.failsIn(t, "t1", wantTableLinkDependents("public.t_children.p"),
 				sqlStep("DELETE FROM t_parents WHERE a = 1 AND b = 2"))
-			cl.batchIn(t, "t1", sqlStep("PURGE TENANT 't1'"))
+			cl.batchIn(t, "t1", sqlStep("PURGE TENANT"))
 
 			if c.configuration == configSingleNode {
 				s = s.restart(t)

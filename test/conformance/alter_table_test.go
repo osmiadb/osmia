@@ -205,7 +205,7 @@ func TestAlterTableRunsOnlyInABatchOfDDL(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createItems))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createItems))
 			const alter = "ALTER TABLE items ADD COLUMN note Nullable(STRING)"
 			invalid := func(what string, got outcome) {
 				t.Helper()

@@ -8,7 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // events is what a shard holds of the events of one tenant of a Stream:
@@ -100,7 +100,7 @@ func TestSystemStreamsSumsTheShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	putShard(shard1, def.ID, acme)
-	if err := putTenant(shard1, def.ID, keyspace.ForTenant(tenant.BootstrapTypeID, "acme"), 0, acme); err != nil {
+	if err := putTenant(shard1, def.ID, keyspace.ForTenant(typestest.TenantTypeID, "acme"), 0, acme); err != nil {
 		t.Fatal(err)
 	}
 	c := meta.context(t, "")
@@ -156,18 +156,18 @@ func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 			unmatched: 1, oldestUnmatched: now.Add(-time.Second).UnixMicro(),
 			scheduled: 1, scheduledBytes: 20, next: now.Add(time.Second).UnixMicro(),
 		}},
-		{keyspace.ForTenant(tenant.BootstrapTypeID, "a"), events{
+		{keyspace.ForTenant(typestest.TenantTypeID, "a"), events{
 			visible: 2, visibleBytes: 30, oldest: now.Add(-2 * time.Second).UnixMicro(),
 			unmatched: 1, oldestUnmatched: now.Add(-1500 * time.Millisecond).UnixMicro(),
 		}},
-		{keyspace.ForTenant(tenant.BootstrapTypeID, "b"), events{scheduled: 3, scheduledBytes: 40, next: now.Add(4 * time.Second).UnixMicro()}},
+		{keyspace.ForTenant(typestest.TenantTypeID, "b"), events{scheduled: 3, scheduledBytes: 40, next: now.Add(4 * time.Second).UnixMicro()}},
 	}
 	for i, tn := range tenants {
 		if err := putTenant(s, def.ID, tn.kt, uint64(i*10), tn.e); err != nil {
 			t.Fatal(err)
 		}
 	}
-	held, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(tenant.BootstrapTypeID, "a"))
+	held, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(typestest.TenantTypeID, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}

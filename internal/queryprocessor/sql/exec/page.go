@@ -231,9 +231,8 @@ func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.Rea
 // A read of the visible events in the order of seq reads a page of the index
 // by sequence number, and a read of the scheduled events in the order of
 // visible_at a page of their index by visible_at. A read in another order
-// reads every event of the range, as runHeapPage does, and so does a read
-// whose tenant does not evaluate, which reads every tenant: WHERE then
-// evaluates the term of the tenant on each event.
+// reads every event of the range, as runHeapPage does. A paginated SELECT
+// reads one tenant, or the events with no tenant.
 func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	if hasTok && tok.skipValue {
 		return 0, PageTokens{}, invalidPageToken()
@@ -246,7 +245,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 	if !ok {
 		return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
 	}
-	if pp.KeyOrder == plan.NoKeyOrder || rng.Every {
+	if pp.KeyOrder == plan.NoKeyOrder {
 		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
 			err := r.scanEvents(sp.Scan, rng, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)

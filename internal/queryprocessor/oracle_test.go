@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
@@ -21,16 +22,32 @@ import (
 	"github.com/osmiadb/osmia/test/querygen"
 )
 
-func mustParseTenant(t testing.TB, tnStr string) tenant.Key {
+// mustParseTenant returns the tenant of the tenant ID tnStr of the tenant
+// type of the world of querygen in the catalog of p, or the zero Key for
+// an empty tnStr.
+func mustParseTenant(t testing.TB, p *Processor, tnStr string) tenant.Key {
 	t.Helper()
 	if tnStr == "" {
 		return tenant.Key{}
 	}
-	tn, err := tenant.ForBootstrap(tnStr)
+	tn, err := p.ResolveTenant(context.Background(), querygen.TenantType, tnStr, "the tenant of the test")
 	if err != nil {
 		t.Fatalf("parse tenant %q: %v", tnStr, err)
 	}
 	return tn
+}
+
+// qgTenantType creates the tenant type of the world of querygen in e, when
+// it does not exist yet, and returns its object ID, which places the
+// tenants of the world on their shards.
+func qgTenantType(t testing.TB, e *multiEnv) uint64 {
+	t.Helper()
+	e.tenantType = querygen.TenantType
+	if tn, err := e.query.ResolveTenant(context.Background(), querygen.TenantType, "x", "the tenant of the test"); err == nil {
+		return tn.TypeID()
+	}
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS " + querygen.TenantType + " AS STRING"))
+	return mustParseTenant(t, e.query, "x").TypeID()
 }
 
 func twinStepsQP(tws ...querygen.Twin) []Step {
@@ -48,7 +65,7 @@ func twinStepsQP(tws ...querygen.Twin) []Step {
 
 func execMultiAndRefQuery(t *testing.T, e *multiEnv, tnStr, sql string) (exec.Result, error) {
 	t.Helper()
-	tn := mustParseTenant(t, tnStr)
+	tn := mustParseTenant(t, e.query, tnStr)
 	got, gErr := runQueryResult(t.Context(), e.query, tn, sql)
 	want, wErr := runQueryResult(t.Context(), e.ref, tn, sql)
 	switch {
@@ -77,7 +94,7 @@ func execMultiAndRefQuery(t *testing.T, e *multiEnv, tnStr, sql string) (exec.Re
 
 func walkMultiAndRefPages(t *testing.T, e *multiEnv, tnStr, sql string, pageSize uint32) [][]types.Value {
 	t.Helper()
-	tn := mustParseTenant(t, tnStr)
+	tn := mustParseTenant(t, e.query, tnStr)
 	walk := func(p *Processor, label string) ([][]types.Value, [][]types.Value) {
 		var (
 			fwd      [][]types.Value
@@ -249,7 +266,7 @@ func checkTLPQuad(t *testing.T, e *multiEnv, quad querygen.TLPQuad) {
 // forward/backward QueryPage, error Reason parity, and scan-count routing).
 func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 	e := newMultiEnv(t)
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 2)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, qgTenantType(t, e), 2)
 	sids := shardmap.DefaultDataShardIDs()
 	var tenants []string
 	for _, sid := range sids {
@@ -309,7 +326,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 	// Routing invariants via instrumentedShard counters.
 	// 1. Single-tenant KV query touches ONLY that tenant's owning Data Shard.
 	targetTn := tenants[3]
-	ownSh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, targetTn)
+	ownSh, err := e.router.ShardForTenant(qgTenantType(t, e), targetTn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +381,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 // 65535->65536 and 131071->131072.
 func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 	e := newMultiEnv(t)
-	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, qgTenantType(t, e), 1)
 	sids := shardmap.DefaultDataShardIDs()
 	tenants := make([]string, len(sids))
 	for i, sid := range sids {
@@ -479,7 +496,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 	// Part A: Multi-epoch evolution across all 8 ALTER TABLE steps on MultiCluster vs Ref.
 	t.Run("MultiEpochEvolution", func(t *testing.T) {
 		e := newMultiEnv(t)
-		byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+		byShard := tenantsAcrossAllDataShards(e.router.placement, qgTenantType(t, e), 1)
 		sids := shardmap.DefaultDataShardIDs()
 		tenants := []string{byShard[sids[0]][0], byShard[sids[1]][0], byShard[sids[2]][0]}
 
@@ -671,7 +688,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 	t.Run("3StoreTxOverlaysMultiAndRef", func(t *testing.T) {
 		e := newMultiEnv(t)
-		byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
+		byShard := tenantsAcrossAllDataShards(e.router.placement, qgTenantType(t, e), 1)
 		sids := shardmap.DefaultDataShardIDs()
 		t0 := byShard[sids[0]][0]
 		t1 := byShard[sids[1]][0]
@@ -686,7 +703,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 
 		runScriptOn := func(p *Processor, sc querygen.TxOverlayScript) {
 			t.Helper()
-			tn := mustParseTenant(t, sc.Tenant)
+			tn := mustParseTenant(t, e.query, sc.Tenant)
 			var (
 				steps  []Step
 				checks []struct {
@@ -818,7 +835,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if tn == "" {
 				multiTarget = e.router.global.proc
 			} else {
-				sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tn)
+				sh, err := e.router.ShardForTenant(qgTenantType(t, e), tn)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -832,7 +849,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 
 		// PURGE TENANT + re-insert within one transaction on t1 across MultiCluster and Ref.
 		purgeSteps := []Step{
-			step(fmt.Sprintf("PURGE TENANT '%s'", t1)),
+			step("PURGE TENANT"),
 			step(fmt.Sprintf("INSERT INTO %s (tn, id, name, tier) VALUES ('%s', 901, 'reborn', 1)", w.TableName("t_orgs", querygen.RepIndexed), t1)),
 			step(fmt.Sprintf("INSERT INTO %s (tn, id, name, tier) VALUES ('%s', 901, 'reborn', 1)", w.TableName("t_orgs", querygen.RepPlain), t1)),
 		}

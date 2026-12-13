@@ -93,20 +93,17 @@ func (g *queryGen) v(v Value) {
 func (g *queryGen) step() Step { return Step{SQL: g.sql.String(), Params: g.params} }
 
 // any returns a table of the data scoped to the query: tenant tables when
-// g.tn is non-empty, shared tables when g.tn is "" inside a transaction, or
-// any table for a CROSS TENANT Query.
+// g.tn is non-empty, and shared tables when g.tn is "". A Query without a
+// tenant reads no tenant table: it reads the Global Shard alone.
 func (g *queryGen) any() string {
 	var names, permanent []string
 	switch {
 	case g.tn != "":
 		names = g.p.tenantTables
 		permanent = g.p.tenantTables[:setupTenantTables]
-	case !g.queryOnly:
+	default:
 		names = slices.Concat(g.p.tables, g.p.dropped)
 		permanent = g.p.tables[:g.p.created]
-	default:
-		names = g.p.all()
-		permanent = slices.Concat(g.p.tables[:g.p.created], g.p.tenantTables[:setupTenantTables])
 	}
 	if g.r.IntN(4) > 0 {
 		names = permanent

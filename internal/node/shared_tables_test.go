@@ -76,7 +76,7 @@ func (c *collectRows) Row(vals []types.Value) error {
 func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	vc := clock.NewVirtual(clock.Real{})
 	n, p := openTestNode(t, vc)
-	tnA, _, shardA, _ := distinctShardTenants(t)
+	tnA, _, shardA, _ := distinctShardTenants(t, p)
 	proc := n.byID[shardA].proc
 
 	// 1. Before any SHARED table exists, a tenanted interactive Transaction
@@ -163,7 +163,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 
 func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
-	tnA, _, _, _ := distinctShardTenants(t)
+	tnA, _, _, _ := distinctShardTenants(t, p)
 
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE plans (id INT64, name STRING, lim INT64, PRIMARY KEY (id)) SHARED"},
@@ -276,7 +276,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 
 func TestSharedCatalogSkewAlignmentAndMinCatalogVersion(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
-	tnA, _, shardA, _ := distinctShardTenants(t)
+	tnA, _, shardA, _ := distinctShardTenants(t, p)
 
 	_, meta, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 		{SQL: "CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id)) SHARED"},

@@ -12,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
 )
@@ -33,7 +32,7 @@ func seedDocs(t *testing.T, l *Processor) {
 		{"t1", "INSERT INTO docs (id, s, tags) VALUES (1, 'a', ARRAY['x', 'y', 'x']), (3, 'b', ARRAY['z'])"},
 		{"t2", "INSERT INTO docs (id, s, tags) VALUES (2, NULL, ARRAY[]), (4, 'a', ARRAY['y'])"},
 	} {
-		tn, err := tenant.ForBootstrap(c.tn)
+		tn, err := tkString(l, c.tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -193,7 +192,7 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 		{"t2", "DELETE FROM docs WHERE id = 2"},
 		{"t1", "INSERT INTO docs (id, s, tags) SELECT id + 100, s, tags FROM docs"},
 	} {
-		tn, err := tenant.ForBootstrap(c.tn)
+		tn, err := tkString(l, c.tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -216,18 +215,18 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	span := keyspace.IndexEntryGroupSpan(uint64(id))
 	mapSpan := keyspace.RowIdMapGroupSpan(uint64(id))
 	tenantOf := func(key string) string {
-		_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(key), tenant.BootstrapTypeID)
+		_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(key), tkStringID(t, l))
 		if err != nil {
 			t.Fatal(err)
 		}
 		s, _ := kt.ID()
 		return s
 	}
-	t1, err := tenant.ForBootstrap("t1")
+	t1, err := tkString(l, "t1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := tenant.ForBootstrap("t2")
+	t2, err := tkString(l, "t2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +238,7 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 		t.Errorf("after TRUNCATE TABLE in the tenant t1, the index entries are %x, want the entries of t2 alone", left)
 	}
 	checkDocEntries(t, "after TRUNCATE TABLE in the tenant t1", lastState(t, e))
-	if _, err := executeTx(l, t.Context(), t2, []Step{step("PURGE TENANT 't2'")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), t2, []Step{step("PURGE TENANT")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if left := keysIn(t, lastState(t, e), span.Start, span.End); len(left) != 0 {
@@ -284,11 +283,11 @@ func TestTheIndexesSurviveACheckpointAndAReplay(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, createDocsDDL...)
 	seedDocs(t, l)
-	t1, err := tenant.ForBootstrap("t1")
+	t1, err := tkString(l, "t1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := tenant.ForBootstrap("t2")
+	t2, err := tkString(l, "t2")
 	if err != nil {
 		t.Fatal(err)
 	}

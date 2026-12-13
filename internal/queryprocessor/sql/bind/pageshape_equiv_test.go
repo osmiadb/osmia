@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // pageShapeCatalog holds a standard table t, a table with Array(STRING) u, a
@@ -357,7 +358,7 @@ func assertPageShapeEquivalence(t testing.TB, c pageShapeCatalog, tn tenant.Key,
 
 func TestCheckPageShapeEquivalence(t *testing.T) {
 	cat := newPageShapeCatalog(t)
-	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +449,7 @@ func TestCheckPageShapeEquivalence(t *testing.T) {
 
 func FuzzCheckPageShapeEquivalence(f *testing.F) {
 	cat := newPageShapeCatalog(f)
-	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
+	tn, err := tenant.Of(typestest.TenantTypeID, types.StringValue("acme"), "")
 	if err != nil {
 		f.Fatal(err)
 	}

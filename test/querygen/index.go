@@ -189,9 +189,9 @@ var indexNominalTypes = []struct {
 	{"ig_str", "STRING"},
 }
 
-// indexTenantType is the tenant type of the column tenant_id of the tables of
+// IndexTenantType is the tenant type of the column tenant_id of the tables of
 // a tenanted IndexGen.
-const indexTenantType = "ig_tenant"
+const IndexTenantType = "ig_tenant"
 
 // icol is a column of a generated table besides its links.
 type icol struct {
@@ -590,7 +590,7 @@ func (g *IndexGen) Create() []Twin {
 		out = append(out, Twin{Indexed: "CREATE TYPE IF NOT EXISTS " + nt.name + " AS " + nt.base})
 	}
 	if g.tenanted {
-		out = append(out, Twin{Indexed: "CREATE TENANT TYPE IF NOT EXISTS " + indexTenantType + " AS STRING"})
+		out = append(out, Twin{Indexed: "CREATE TENANT TYPE IF NOT EXISTS " + IndexTenantType + " AS STRING"})
 	}
 	for i, tb := range g.tables {
 		name := g.tableName(i)
@@ -603,7 +603,7 @@ func (g *IndexGen) Create() []Twin {
 		}
 		var defs []pair
 		if g.tenanted {
-			defs = append(defs, both("tenant_id "+indexTenantType))
+			defs = append(defs, both("tenant_id "+IndexTenantType))
 		}
 		for _, c := range icols {
 			def := c.name + " " + columnType(c)
@@ -2098,10 +2098,10 @@ func (g *IndexGen) Query() Twin {
 	return g.query(false)
 }
 
-// CrossTenantQuery returns a query of one TENANT KEY table intended for a
-// cross-tenant Query (no tenant ID on the request). It includes t.tenant_id
-// in the SELECT list and in the ORDER BY tie-breaker so cross-tenant row
-// ordering is deterministic when Ordered is true.
+// CrossTenantQuery returns a CROSS TENANT query of one TENANT KEY table,
+// for a Query with no tenant on the request. It includes t.tenant_id in the
+// SELECT list and in the ORDER BY tie-breaker so cross-tenant row ordering
+// is deterministic when Ordered is true.
 func (g *IndexGen) CrossTenantQuery() Twin {
 	return g.query(true)
 }
@@ -2181,6 +2181,9 @@ func (g *IndexGen) query(crossTenant bool) Twin {
 			q = cat(q, both(" LIMIT "+strconv.Itoa(1+g.r.IntN(5))))
 		}
 		ordered = true
+	}
+	if crossTenant {
+		q = cat(both("CROSS TENANT "), q)
 	}
 	return Twin{Indexed: q[0], Plain: q[1], Ordered: ordered, Features: g.featureList(), Params: params}
 }

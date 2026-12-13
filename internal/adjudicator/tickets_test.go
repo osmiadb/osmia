@@ -538,3 +538,37 @@ func TestSharedDataLimitCountsTheAppliedAndTheAppendedEntries(t *testing.T) {
 		return a.Commit(t.Context(), grow(4, "\x01f", 1))
 	})
 }
+
+// A wait for the tickets of every tenant waits for each ticket that was
+// given before it, of each tenant and of each tenant type, and for no
+// ticket given after the wait began.
+func TestWaitAllRefTicketsWaitsForTheEarlierTicketsOfEveryTenant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		if err := a.WaitAllRefTickets(t.Context()); err != nil {
+			t.Fatalf("WaitAllRefTickets with no ticket: %v", err)
+		}
+		tn1 := keyspace.ForTenant(1, "t")
+		tn2 := keyspace.ForTenant(2, "t")
+		first := a.AcquireRefTicket(tn1)
+		second := a.AcquireRefTicket(tn2)
+		done := make(chan error, 1)
+		go func() { done <- a.WaitAllRefTickets(t.Context()) }()
+		synctest.Wait()
+		late := a.AcquireRefTicket(tn1)
+		a.ReleaseRefTicket(tn1, first, false)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("WaitAllRefTickets returned while an earlier ticket of another tenant type was held")
+		}
+		a.ReleaseRefTicket(tn2, second, false)
+		synctest.Wait()
+		if len(done) != 1 {
+			t.Fatal("WaitAllRefTickets did not return after the earlier tickets of every tenant were released, while a later ticket is held")
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("WaitAllRefTickets: %v", err)
+		}
+		a.ReleaseRefTicket(tn1, late, false)
+	})
+}

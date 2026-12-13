@@ -391,3 +391,13 @@ func (a termAdjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant)
 	}
 	return adj.WaitRefTickets(ctx, tn)
 }
+
+// WaitAllRefTickets waits for the tickets of every tenant of the term, as
+// WaitRefTickets does for one.
+func (a termAdjudicator) WaitAllRefTickets(ctx context.Context) error {
+	adj := a.sh.adj.Load()
+	if adj == nil {
+		return nil
+	}
+	return adj.WaitAllRefTickets(ctx)
+}

@@ -583,7 +583,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 				}
 			case strings.HasPrefix(step.SQL, "DROP TABLE "):
 				b.ddl = true
-			case strings.HasPrefix(step.SQL, "PURGE TENANT "):
+			case step.SQL == "PURGE TENANT":
 				if tn := purgedTenant(op.Request, step); tn != "" {
 					b.purged = append(b.purged, tn)
 				}
@@ -992,11 +992,11 @@ func purgedTenant(req *Request, step Step) string {
 	if perr != nil {
 		return ""
 	}
-	s, ok := p.Statement.(*syntax.PurgeTenant)
+	_, ok := p.Statement.(*syntax.PurgeTenant)
 	if !ok || !stepParamsMatch(p, len(step.Params)) {
 		return ""
 	}
-	tn, err := statementTenant(s.Tenant, step.Params, req.Tenant)
+	tn, err := batchPurgedTenant(req.Tenant)
 	if err != nil {
 		return ""
 	}

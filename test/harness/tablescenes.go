@@ -100,7 +100,7 @@ func countRuleScenes(ops []Op, events int) Scenes {
 			continue
 		}
 		if op.Request.Method == MethodQuery && op.Request.Tenant == "" && op.Outcome == OK && len(op.Request.Steps) == 1 &&
-			strings.HasPrefix(op.Request.Steps[0].SQL, pathsAndChildren) && op.Response != nil && len(op.Response.Results) == 1 &&
+			strings.HasPrefix(op.Request.Steps[0].SQL, "CROSS TENANT "+pathsAndChildren) && op.Response != nil && len(op.Response.Results) == 1 &&
 			len(op.Response.Results[0].Rows) > 0 {
 			s[ScenePathsWithoutTenant]++
 		}

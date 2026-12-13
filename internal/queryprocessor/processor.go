@@ -219,6 +219,9 @@ type Adjudicator interface {
 	// of SHARED tables the node began to check before the call ended, or
 	// the State Machine applied its entry. It fails when ctx ends first.
 	WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error
+	// WaitAllRefTickets waits as WaitRefTickets does, for the commits of
+	// every tenant.
+	WaitAllRefTickets(ctx context.Context) error
 }
 
 // Ref is the projection of the SHARED tables of the Global Shard on the
@@ -744,8 +747,6 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 				return ok, err
 			}
 		}
-	case *syntax.PurgeTenant:
-		return walkExprForShared(s.Tenant, cat)
 	}
 	return false, nil
 }
@@ -1186,4 +1187,58 @@ func buildPageRequest(sql string, parsed *syntax.Parsed, params ParamMap, tn ten
 		Token:       pageToken,
 		Fingerprint: exec.QueryFingerprint(sql, parsed, params, tn),
 	}, nil
+}
+
+// ResolveTenant returns the tenant that a request names with the name of a
+// tenant type typ and the tenant ID id, as tenant.Resolve does: the zero
+// Key when both are empty. It finds the tenant type in the catalog of Meta,
+// after Meta applied each entry that it committed before the call. of names
+// the field of the request in the messages.
+func (p *Processor) ResolveTenant(ctx context.Context, typ, id, of string) (tenant.Key, error) {
+	if typ == "" && id == "" {
+		return tenant.Key{}, nil
+	}
+	if _, err := p.router.MetaCatalogVersion(ctx); err != nil {
+		return tenant.Key{}, err
+	}
+	v, err := p.router.Meta().Storage().View()
+	if err != nil {
+		return tenant.Key{}, stateStopped()
+	}
+	k, err := tenant.Resolve(catalogTypes{catalog.Get(v.Get)}, typ, id, of)
+	if cerr := v.Close(); cerr != nil {
+		return tenant.Key{}, errors.Join(err, cerr)
+	}
+	return k, err
+}
+
+// catalogTypes finds the types of the catalog c for tenant.Resolve.
+type catalogTypes struct{ c catalog.Reader }
+
+// Type returns the type name in the namespace schema.
+func (t catalogTypes) Type(schema, name string) (tenant.Type, error) {
+	ns, found, err := t.c.Name(catalog.NoNamespace, schema)
+	if err != nil {
+		return tenant.Type{}, err
+	}
+	if !found || ns.Kind != catalog.KindNamespace {
+		return tenant.Type{}, catalog.NotFound(catalog.ObjectSchema, schema)
+	}
+	full := schema + "." + name
+	target, found, err := t.c.Name(ns.ID, name)
+	if err != nil {
+		return tenant.Type{}, err
+	}
+	if !found || target.Kind != catalog.KindType {
+		return tenant.Type{}, catalog.NotFound(catalog.ObjectNominalType, full)
+	}
+	d, found, err := t.c.Descriptor(target.ID)
+	if err != nil {
+		return tenant.Type{}, err
+	}
+	nt, ok := d.(*catalog.NominalType)
+	if !found || !ok {
+		return tenant.Type{}, fmt.Errorf("the name of the type %d names no definition of a nominal type", target.ID)
+	}
+	return tenant.Type{ID: uint64(nt.ID), Tenant: nt.IsTenant, Base: nt.Base.Kind()}, nil
 }

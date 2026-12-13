@@ -50,7 +50,7 @@ func tenanted(t testing.TB, id catalog.ObjectID, kind types.Kind, inKey bool) Ta
 // tenantID returns the tenant ID s.
 func tenantID(t testing.TB, s string) tenant.Key {
 	t.Helper()
-	id, err := tenant.ForBootstrap(s)
+	id, err := tenant.Parse(typestest.TenantTypeID, s, "the tenant ID")
 	if err != nil {
 		t.Fatalf("parse the tenant ID %q: %v", s, err)
 	}
@@ -87,12 +87,12 @@ func TestTheKeyOfARowHasTheTenantIDOfItsTenantColumn(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: EncodeRow(%#v): %v", name, row, err)
 				}
-				id, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, row[0], "the tenant column")
+				id, err := tenant.Of(typestest.TenantTypeID, row[0], "the tenant column")
 				if err != nil {
 					t.Fatal(err)
 				}
 				s, _ := id.Get()
-				span, err := keyspace.TableRowSpan(11, keyspace.ForTenant(tenant.BootstrapTypeID, s).Scope())
+				span, err := keyspace.TableRowSpan(11, keyspace.ForTenant(typestest.TenantTypeID, s).Scope())
 				if err != nil || !span.Contains(key) {
 					t.Errorf("%s: the key %x of the row %#v is not in the range of the tenant %q", name, key, row, s)
 				}
@@ -265,7 +265,7 @@ func TestAScanReadsTheRowsOfTheTenantOfTheTransaction(t *testing.T) {
 func TestAKeyWithATenantIDThatNoRowHasDoesNotDecode(t *testing.T) {
 	str, num, inKey := tenanted(t, 11, types.String, false), tenanted(t, 11, types.Int64, false), tenanted(t, 11, types.String, true)
 	key := func(tn string, pk ...keyspace.Value) []byte {
-		k, err := keyspace.TableRowKey(11, keyspace.ForTenant(tenant.BootstrapTypeID, tn), pk)
+		k, err := keyspace.TableRowKey(11, keyspace.ForTenant(typestest.TenantTypeID, tn), pk)
 		if err != nil {
 			t.Fatalf("TableRowKey: %v", err)
 		}

@@ -11,11 +11,9 @@ import (
 // compare seq with a value that is fixed for the scan narrow a read by
 // sequence number, and those that compare emitted_at narrow a read by time.
 // The scan reads by sequence number unless only emitted_at narrows it. A
-// read of every tenant, which a Query without a tenant ID makes, reads the
-// whole Stream, unless WHERE has the term tenant IS NULL or tenant =
-// <value>: the read is then a read of one tenant, which seq or emitted_at
-// narrows. The choice never inspects the events or the values of the
-// parameters.
+// read of every tenant, which a CROSS TENANT query makes, reads the events
+// of each tenant whole. The choice never inspects the events or the values
+// of the parameters.
 //
 // scheduled_events(<stream>) reads the scheduled events of a Stream by the
 // same rules, with the indexes of the scheduled events: by sequence number,
@@ -27,7 +25,6 @@ import (
 const (
 	seqName       = "seq"
 	emittedAtName = "emitted_at"
-	tenantName    = "tenant"
 )
 
 // StreamScan gives the events of a Stream, each with the columns of
@@ -44,12 +41,6 @@ type StreamScan struct {
 	// they bound by seq. Each bound is fixed for the scan.
 	ByTime       bool
 	Lower, Upper []Bound
-	// Pinned is true when WHERE makes a read of every tenant a read of one
-	// tenant: of the events with no tenant when TenantNull is true, and
-	// else of the tenant of the value of Tenant.
-	Pinned     bool
-	TenantNull bool
-	Tenant     *bind.Expr
 }
 
 // Inputs returns no node.
@@ -80,13 +71,10 @@ func init() {
 // place.
 func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *StreamScan {
 	scan := &StreamScan{Stream: s, At: at}
-	conds := terms(where)
 	if s.Every {
-		scan.Pinned, scan.TenantNull, scan.Tenant = pinnedTenant(conds, place)
-		if !scan.Pinned {
-			return scan
-		}
+		return scan
 	}
+	conds := terms(where)
 	seqLower, seqUpper := streamBounds(conds, place, catalog.SeqColumn)
 	if len(seqLower)+len(seqUpper) > 0 {
 		scan.Lower, scan.Upper = seqLower, seqUpper
@@ -99,42 +87,10 @@ func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *Stre
 	return scan
 }
 
-// pinnedTenant returns how the terms conds make a read of the events of
-// every tenant, of the item of FROM at place, a read of one tenant: pinned
-// is true when a term is tenant IS NULL, and then null is true, or tenant =
-// <value> with a value that is fixed for the scan, which tenant is.
-func pinnedTenant(conds []*bind.Expr, place Place) (pinned, null bool, tenant *bind.Expr) {
-	for _, x := range conds {
-		switch {
-		case x.Form == bind.FormIsNull && streamColumn(x.Args[0], place, catalog.TenantColumn):
-			return true, true, nil
-		case x.Form == bind.FormCompare && x.Op == syntax.OpEq:
-			if v, ok := compared(x, place, catalog.TenantColumn); ok {
-				return true, false, v
-			}
-		}
-	}
-	return false, false, nil
-}
-
 // streamColumn reports whether x is the column pos of the events of the
 // item of FROM at place.
 func streamColumn(x *bind.Expr, place Place, pos int) bool {
 	return x.Slot >= 0 && x.Slot-place.Offset == pos
-}
-
-// compared returns the other operand of the comparison x, when one operand
-// is the column pos of the events at place and the other is fixed for the
-// scan.
-func compared(x *bind.Expr, place Place, pos int) (*bind.Expr, bool) {
-	l, r := x.Args[0], x.Args[1]
-	switch {
-	case streamColumn(l, place, pos) && fixedExprs(place, r):
-		return r, true
-	case streamColumn(r, place, pos) && fixedExprs(place, l):
-		return l, true
-	}
-	return nil, false
 }
 
 // streamBounds returns the bounds that the terms conds give the column pos
@@ -265,9 +221,6 @@ func (s *StreamScan) ReadName() catalog.ReadName {
 		n.RangeColumns = append(n.RangeColumns, emittedAtName)
 	case len(s.Lower)+len(s.Upper) > 0:
 		n.RangeColumns = append(n.RangeColumns, seqName)
-	}
-	if s.Pinned {
-		n.RangeColumns = append(n.RangeColumns, tenantName)
 	}
 	return n
 }

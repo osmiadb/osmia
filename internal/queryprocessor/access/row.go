@@ -119,7 +119,7 @@ func rowKey(t *catalog.Table, kt keyspace.Tenant, pk []types.Value) ([]byte, err
 // tenant id: no tenant ID when t has no tenant column, and id otherwise. It
 // is the one place that gives the tenant part of a key, so the part agrees
 // with the definition. It fails when t has a tenant column and id is the
-// zero ID.
+// zero ID, or a tenant of another tenant type than t.
 func keyTenant(t *catalog.Table, id tenant.Key) (keyspace.Tenant, error) {
 	if !t.HasTenant() {
 		return keyspace.NoTenant(), nil
@@ -127,6 +127,9 @@ func keyTenant(t *catalog.Table, id tenant.Key) (keyspace.Tenant, error) {
 	s, ok := id.Get()
 	if !ok {
 		return keyspace.Tenant{}, fmt.Errorf("encode the key of a row of the table %d: the table has a tenant column, and the row has no tenant ID", t.ID)
+	}
+	if id.TypeID() != t.TenantTypeID() {
+		return keyspace.Tenant{}, fmt.Errorf("encode the key of a row of the table %d: the table has the tenant type %d, and the tenant has the tenant type %d", t.ID, t.TenantTypeID(), id.TypeID())
 	}
 	return keyspace.ForTenant(t.TenantTypeID(), s), nil
 }
@@ -148,7 +151,7 @@ func rowTenant(t *catalog.Table, name string, row []types.Value) (tenant.Key, er
 	if err := checkValue(t, c, row[pos]); err != nil {
 		return tenant.Key{}, fmt.Errorf("encode a row: %w", err)
 	}
-	return tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, row[pos], "the tenant column "+c.Name+" of a row of the table "+name)
+	return tenant.Of(t.TenantTypeID(), row[pos], "the tenant column "+c.Name+" of a row of the table "+name)
 }
 
 // tenantSpans returns the spans of the keys of the rows of the tenant id in
@@ -431,7 +434,7 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	}
 	c := t.Columns[d.tenant]
 	s, _ := kt.ID()
-	tid, err := tenant.ForBootstrap(s)
+	tid, err := tenant.Parse(t.TenantTypeID(), s, "the tenant ID")
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID breaks the rule of tenant IDs", t.ID)
 	}

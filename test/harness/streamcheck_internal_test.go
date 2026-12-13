@@ -282,7 +282,7 @@ func goodStreamHistory(t *testing.T) *streamHistory {
 	read := Step{SQL: "SELECT * FROM ev_keep ORDER BY seq"}
 	h.addOp(MethodQuery, tenantA, OK, &Response{Results: []StepResult{readResult(eventA1, eventA2)}}, read)
 	h.addOp(MethodQuery, "", OK, &Response{Results: []StepResult{readResult(eventA1, event0, eventA2)}}, read)
-	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tenantA)}})
+	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "PURGE TENANT"})
 	h.addOp(MethodQuery, "", OK, &Response{Results: []StepResult{readResult(event0)}}, read)
 	h.addOp(MethodExecuteTx, tenantB, OK, &Response{}, emitOfEvent("ev_keep", eventB))
 	h.commits = []streamCommit{

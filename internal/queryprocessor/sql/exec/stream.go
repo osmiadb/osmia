@@ -23,7 +23,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -71,18 +70,6 @@ func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(val
 func streamRange(n *plan.StreamScan, left []types.Value, env *bind.Env) (rng access.StreamRange, ok bool, err error) {
 	s := n.Stream
 	switch {
-	case n.Pinned && n.TenantNull:
-		rng.Tenant = keyspace.NoTenant()
-	case n.Pinned:
-		v, err := n.Tenant.Eval(left, env)
-		switch {
-		case err != nil:
-			rng.Every = true
-		case v.IsNull() || v.Kind() != types.String:
-			return rng, false, nil
-		default:
-			rng.Tenant = keyspace.ForTenant(tenant.BootstrapTypeID, v.AsString())
-		}
 	case s.Every:
 		rng.Every = true
 	default:
@@ -456,15 +443,16 @@ func cancelReceipt(tx Txn, s string) error {
 
 // receiptTenant fails with TENANT_MISMATCH when the receipt of an event of
 // the tenant tn names an event of another tenant than tx: a transaction
-// with a tenant ID settles and cancels the events of its tenant, and one
-// without a tenant ID the events with no tenant.
+// with a tenant ID settles and cancels the events of its tenant, the same
+// tenant type and the same tenant ID, and one without a tenant ID the
+// events with no tenant.
 func receiptTenant(tx Txn, tn keyspace.Tenant) error {
 	txID, tenanted := tx.Tenant().Get()
 	id, has := tn.ID()
 	switch {
 	case tenanted && !has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event with no tenant; a transaction with a tenant ID settles and cancels only the events of its tenant")
-	case tenanted && id != txID:
+	case tenanted && (id != txID || tn.TypeID() != tx.Tenant().TypeID()):
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another tenant than the transaction; a transaction with a tenant ID settles and cancels only the events of its tenant")
 	case !tenanted && has:
 		return dberr.New(reasons.TenantMismatch, "the receipt names an event of a tenant; a transaction without a tenant ID settles and cancels only the events with no tenant, so specify the tenant ID on the request")

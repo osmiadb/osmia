@@ -17,8 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Kind is the scalar or array kind of a generated column.
@@ -469,13 +467,13 @@ func (tc TenantCluster) All() []string {
 
 // SynthesizeTenantCluster deterministically synthesizes a Target tenant in
 // bucket B (1 <= B <= 1022) and all 5 adversarial neighbors from SHA-256
-// 10-bit bucket hashing, as tenants of the bootstrap tenant type.
-func SynthesizeTenantCluster(seed uint64) TenantCluster {
+// 10-bit bucket hashing, as tenants of the tenant type typeID.
+func SynthesizeTenantCluster(seed, typeID uint64) TenantCluster {
 	var target string
 	var bucket uint16
 	for i := uint64(0); ; i++ {
 		cand := fmt.Sprintf("m%d_%d", seed, i)
-		b := TenantBucket(tenant.BootstrapTypeID, cand)
+		b := TenantBucket(typeID, cand)
 		if b >= 1 && b <= TenantBucketCount-2 {
 			target, bucket = cand, b
 			break
@@ -484,7 +482,7 @@ func SynthesizeTenantCluster(seed uint64) TenantCluster {
 	find := func(prefix string, want uint16, extra func(string) bool) string {
 		for i := 0; ; i++ {
 			cand := prefix + strconv.Itoa(i)
-			if TenantBucket(tenant.BootstrapTypeID, cand) == want && (extra == nil || extra(cand)) {
+			if TenantBucket(typeID, cand) == want && (extra == nil || extra(cand)) {
 				return cand
 			}
 		}

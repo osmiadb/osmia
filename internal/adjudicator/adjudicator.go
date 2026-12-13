@@ -320,8 +320,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1287,6 +1289,38 @@ func (a *Adjudicator) ReleaseRefTicket(tn keyspace.Tenant, gen uint64, entry boo
 // first.
 func (a *Adjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error {
 	t := &a.refTickets
+	t.mu.Lock()
+	upto := t.last
+	t.mu.Unlock()
+	return a.waitRefTickets(ctx, tn, upto)
+}
+
+// WaitAllRefTickets waits until each ticket that was given before the call
+// ended, of every tenant. It does not wait for the tickets given after the
+// call. It fails when ctx ends first.
+func (a *Adjudicator) WaitAllRefTickets(ctx context.Context) error {
+	t := &a.refTickets
+	t.mu.Lock()
+	t.prune(a.Stopped())
+	upto := t.last
+	tenants := slices.SortedFunc(maps.Keys(t.queues), func(a, b keyspace.Tenant) int {
+		ai, _ := a.ID()
+		bi, _ := b.ID()
+		return cmp.Or(cmp.Compare(a.TypeID(), b.TypeID()), strings.Compare(ai, bi))
+	})
+	t.mu.Unlock()
+	for _, tn := range tenants {
+		if err := a.waitRefTickets(ctx, tn, upto); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// waitRefTickets waits until each ticket of the tenant tn whose number is
+// at most upto ended. It fails when ctx ends first.
+func (a *Adjudicator) waitRefTickets(ctx context.Context, tn keyspace.Tenant, upto uint64) error {
+	t := &a.refTickets
 	stopped := a.Stopped()
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1295,7 +1329,6 @@ func (a *Adjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) er
 	if q == nil {
 		return nil
 	}
-	upto := t.last
 	q.waits++
 	defer func() {
 		q.waits--

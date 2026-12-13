@@ -30,7 +30,8 @@ type TableRef struct {
 }
 
 // EveryTenant reports whether the statement reads the rows of every tenant
-// of t: t has a tenant column, and the transaction has no tenant ID. The key
+// of t: t has a tenant column, and the request has no tenant, which a CROSS
+// TENANT query is. The key
 // of a row has the tenant ID before the primary key, so these rows are not in
 // the order of the primary key, and a range of the primary key is no range
 // of their keys.
@@ -153,7 +154,7 @@ type StreamRef struct {
 	// true.
 	Tenant tenant.Key
 	// Every is true when the statement reads the events of every tenant: a
-	// Query without a tenant ID.
+	// CROSS TENANT query.
 	Every bool
 }
 

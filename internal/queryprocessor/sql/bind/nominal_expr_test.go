@@ -429,7 +429,7 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 		}
 		var reads int
 		cat := oneTable{t: tbl, reads: &reads}
-		goodTn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue(tc.goodTen), "")
+		goodTn, err := tenant.Of(200, types.StringValue(tc.goodTen), "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -481,7 +481,7 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 
 		// Incompatible transaction tenant ID fails with TENANT_MISMATCH.
 		if tc.badTen != "" {
-			badTn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue(tc.badTen), "")
+			badTn, err := tenant.Of(200, types.StringValue(tc.badTen), "")
 			if err != nil {
 				t.Fatal(err)
 			}

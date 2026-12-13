@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // consumerViewState is the state of a Stream and of its Consumer 5 on one
@@ -70,7 +71,7 @@ func (s *consumerViewState) stats(id uint64, kt keyspace.Tenant, st keyspace.Con
 func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 	s := &consumerViewState{t: t, keys: map[string][]byte{}}
 	const id, other = 5, 6
-	live, held, both, done, others := keyspace.ForTenant(tenant.BootstrapTypeID, "live"), keyspace.ForTenant(tenant.BootstrapTypeID, "held"), keyspace.ForTenant(tenant.BootstrapTypeID, "both"), keyspace.ForTenant(tenant.BootstrapTypeID, "done"), keyspace.ForTenant(tenant.BootstrapTypeID, "others")
+	live, held, both, done, others := keyspace.ForTenant(typestest.TenantTypeID, "live"), keyspace.ForTenant(typestest.TenantTypeID, "held"), keyspace.ForTenant(typestest.TenantTypeID, "both"), keyspace.ForTenant(typestest.TenantTypeID, "done"), keyspace.ForTenant(typestest.TenantTypeID, "others")
 	s.live(live, 10)
 	s.stats(id, live, keyspace.ConsumerTenantStats{LagCount: 2})
 	s.owner(held, 3, keyspace.StreamOwnerConsumer(id))
@@ -104,7 +105,7 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 	if len(all) != 3 || all["live"].LagCount != 2 || all["held"].DLQBytes != 7 || all["both"].InflightCount != 1 {
 		t.Errorf("the tenants of the Consumer = %+v, want live, held, and both with their counts", all)
 	}
-	held1, err := tenant.ForBootstrap("held")
+	held1, err := tenant.Parse(typestest.TenantTypeID, "held", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

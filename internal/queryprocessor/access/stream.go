@@ -37,10 +37,11 @@ import (
 // its conflicts. The visible events of one tenant are one range of each
 // index, and so are the visible events with no tenant. A scheduled event,
 // which is not visible yet, has no key of these indexes, so no read of the
-// Stream finds it. A read of the events of every tenant, which only a Query
-// without a tenant ID makes, reads the whole Stream: the ranges of the
-// tenants are apart, so no condition on seq or emitted_at narrows it, and it
-// takes the keys of the index by sequence number alone.
+// Stream finds it. A read of the events of every tenant, which only a CROSS
+// TENANT query makes, reads the keys of the Stream of every tenant, before
+// the keys of the events with no tenant: the ranges of the tenants are
+// apart, so no condition on seq or emitted_at narrows it, and it takes the
+// keys of the index by sequence number alone.
 
 // EventTenant returns the tenant of an event that the transaction of the
 // Stream s emits: the tenant ID of the transaction, or none when the
@@ -273,11 +274,13 @@ type StreamReader interface {
 }
 
 // StreamRange is what a scan of the events of a Stream reads. A read of
-// every tenant reads the whole Stream, and a read of one tenant reads a
-// range of one of its indexes.
+// every tenant reads the keys of the Stream of each tenant, and a read of
+// one tenant, or of the events with no tenant, reads a range of one of its
+// indexes.
 type StreamRange struct {
-	// Every is true for a read of the events of every tenant. Tenant is the
-	// tenant of the events of another read.
+	// Every is true for a read of the events of every tenant, without the
+	// events with no tenant. Tenant is the tenant of the events of another
+	// read.
 	Every  bool
 	Tenant keyspace.Tenant
 	// ByTime is true for a read of the index by emitted_at, and false for a
@@ -298,8 +301,13 @@ type StreamRange struct {
 // or its bounds leave nothing.
 func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 	if r.Every {
-		s := keyspace.StreamEventGroupSpan(id)
-		return s.Start, s.End, true, nil
+		// The keys of the events with no tenant are after the keys of
+		// every tenant.
+		none, err := keyspace.StreamEventSpan(id, keyspace.NoTenant().Scope())
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return keyspace.StreamEventGroupSpan(id).Start, none.Start, true, nil
 	}
 	var whole keyspace.Span
 	if r.ByTime {

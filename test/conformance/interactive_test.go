@@ -316,7 +316,7 @@ func TestTheMessagesOfAStreamOfTransactionComeInOrder(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 		invalid := failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}}
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
@@ -730,7 +730,7 @@ func TestAStepOfCommitTxThatConflictsHasNoStepIndex(t *testing.T) {
 		cl.batchIn(t, "a", sqlStep("INSERT INTO notes (body) VALUES ('x')"))
 
 		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a")})
-		cl.batchIn(t, "a", sqlStep("PURGE TENANT 'a'"))
+		cl.batchIn(t, "a", sqlStep("PURGE TENANT"))
 		got, _ := tx.commitWithSteps(t, sqlStep("SELECT 1"), sqlStep("INSERT INTO notes (body) VALUES ('y')"))
 		if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {
 			t.Fatalf("CommitTx with an INSERT after the purge of its counter = %v, want TX_CONFLICT", got)

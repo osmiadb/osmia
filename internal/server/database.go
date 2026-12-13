@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync/atomic"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -58,10 +57,6 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 	if err := refuseUncommitted(req.GetReadOnly(), req.GetDryRun(), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteTxRequest"); err != nil {
 		return nil, err
 	}
-	tn, err := requestTenant(req.GetTenant(), "ExecuteTxRequest")
-	if err != nil {
-		return nil, err
-	}
 	var res *osmiav1.ExecuteTxResponse
 	key, err := batchIdempotency(req, &res)
 	if err != nil {
@@ -76,6 +71,10 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		return nil, err
 	}
 	ctx, err = withMinCatalogVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tn, err := requestTenant(ctx, l, req.GetTenant(), "ExecuteTxRequest")
 	if err != nil {
 		return nil, err
 	}
@@ -168,10 +167,6 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	case req.GetDryRun():
 		return nil, unbuilt("dry_run", "StartJobRequest")
 	}
-	tn, err := requestTenantID(req.GetTenant(), "StartJobRequest")
-	if err != nil {
-		return nil, err
-	}
 	if _, _, _, err := idempotencyKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "StartJobRequest"); err != nil {
 		return nil, err
 	}
@@ -187,6 +182,10 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	if err != nil {
 		return nil, err
 	}
+	tn, err := requestTenant(ctx, l, req.GetTenant(), "StartJobRequest")
+	if err != nil {
+		return nil, err
+	}
 	return nil, s.failed(ctx, l.StartJob(ctx, tn, req.GetSql(), ps))
 }
 
@@ -194,16 +193,16 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 // control, for the job of the tenant ID of the request, or of no tenant.
 // This server runs no job, so a statement that passes the checks fails with
 // UNIMPLEMENTED.
-func (s *databaseService) ControlJob(_ context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
-	tn, err := requestTenantID(req.GetTenant(), "ControlJobRequest")
-	if err != nil {
-		return nil, err
-	}
+func (s *databaseService) ControlJob(ctx context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
 	ps, err := params(req.GetParams(), "the statement")
 	if err != nil {
 		return nil, err
 	}
 	l, err := s.running()
+	if err != nil {
+		return nil, err
+	}
+	tn, err := requestTenant(ctx, l, req.GetTenant(), "ControlJobRequest")
 	if err != nil {
 		return nil, err
 	}
@@ -319,48 +318,11 @@ func unbuilt(field, message string) error {
 
 // requestTenant returns the tenant in the field tenant of a request of the
 // message message, such as ExecuteTxRequest: the zero Key when the request
-// omits it, or sets neither its type nor its id. It fails with
-// INVALID_REQUEST when the request sets one of them alone, with
-// OBJECT_NOT_FOUND when no tenant type has the name of its type, and with
-// INVALID_VALUE when its id breaks the rule of tenant IDs. The server checks
-// the tenant of a request here alone, and passes it on as a tenant.Key.
-//
-// A type without a namespace is in the namespace public. The bootstrap
-// tenant type is the only tenant type.
-func requestTenant(k *osmiav1.TenantKey, message string) (tenant.Key, error) {
-	typ, id := k.GetType(), k.GetId()
-	switch {
-	case typ == "" && id == "":
-		return tenant.Key{}, nil
-	case typ == "":
-		//msgcheck:allow the message holds the names of fields and of a message of the schema of osmia.v1
-		return tenant.Key{}, dberr.New(reasons.InvalidRequest, "the field tenant of "+message+" has an id and no type; a tenant has both")
-	case id == "":
-		//msgcheck:allow the message holds the names of fields and of a message of the schema of osmia.v1
-		return tenant.Key{}, dberr.New(reasons.InvalidRequest, "the field tenant of "+message+" has a type and no id; a tenant has both")
-	}
-	if !strings.Contains(typ, ".") {
-		typ = "public." + typ
-	}
-	if typ != tenant.BootstrapTypeName {
-		//msgcheck:allow the message and the metadata hold the name of a type, which the rule allows
-		return tenant.Key{}, dberr.New(reasons.ObjectNotFound, "the tenant type "+typ+" does not exist",
-			dberr.Field(reasons.MetadataObjectType, "TYPE"),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, typ))
-	}
-	return tenant.Parse(tenant.BootstrapTypeID, tenant.BootstrapTypeName, id, "the field tenant of "+message)
-}
-
-// requestTenantID returns the tenant of the tenant ID s of the bootstrap
-// tenant type, in the field tenant of a request of the message message that
-// gives a tenant as a string: the zero Key when s is empty. It fails with
-// INVALID_VALUE when s breaks the rule of tenant IDs.
-func requestTenantID(s, message string) (tenant.Key, error) {
-	if s == "" {
-		return tenant.Key{}, nil
-	}
-	return tenant.Parse(tenant.BootstrapTypeID, tenant.BootstrapTypeName, s, "the field tenant of "+message)
+// omits it, or sets neither its type nor its id. l finds the tenant type in
+// the catalog, as tenant.Resolve says. The server checks the tenant of a
+// request here alone, and passes it on as a tenant.Key.
+func requestTenant(ctx context.Context, l *queryprocessor.Processor, k *osmiav1.TenantKey, message string) (tenant.Key, error) {
+	return l.ResolveTenant(ctx, k.GetType(), k.GetId(), "the field tenant of "+message)
 }
 
 // running returns the leader. It fails with LEADER_UNAVAILABLE before the

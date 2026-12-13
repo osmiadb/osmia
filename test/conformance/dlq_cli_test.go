@@ -28,7 +28,7 @@ func dlqCLIScenario(run func(t *testing.T, c combination)) scenario {
 func dlqCLIServer(t *testing.T, c combination) (*osmiaServer, *client, *consumeStream) {
 	t.Helper()
 	s, _, g, advance := dlqOpsServer(t, c)
-	g.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+	g.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
 	g.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X'01'"), sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X'02'"))
 	g.emitIn(t, "acme", sqlStep("EMIT INTO jobs TYPE 'a1' PAYLOAD X'03'"), sqlStep("EMIT INTO jobs TYPE 'a2' PAYLOAD X'04'"))
 	g.emitIn(t, "beta", sqlStep("EMIT INTO jobs TYPE 'b1' PAYLOAD X'05'"))
@@ -47,48 +47,59 @@ func dlqCLI(t *testing.T, s *osmiaServer, args ...string) cliRun {
 // checkDLQ checks the types of the events of the DLQ of w, of every tenant.
 func checkDLQ(t *testing.T, g *client, types ...string) {
 	t.Helper()
-	g.checkQueryIn(t, "", "SELECT type FROM dead_letters(w) ORDER BY type", typeColumn, typeRows(types...), true)
+	g.checkEveryEvent(t, "SELECT type FROM dead_letters(w)", typeColumn, typeRows(types...), false)
 }
 
 // osmia dlq redrive and osmia dlq delete take the events of the DLQ for
-// which --where holds, across the tenants, or of the tenant of --tenant.
-// --limit takes the events with no tenant first, then the tenants in
-// order, and in each the oldest first. A second run takes the events that
-// the first one left. --dry-run and a run on a standard input that is not
-// a terminal without --yes change nothing, and the second fails with the
-// exit code 3. Redriven events are delivered again.
-func TestDLQCLIRedrivesAndDeletesAcrossTenants(t *testing.T) {
+// which --where holds: the events with no tenant, or the events of the
+// tenant of --tenant. --limit takes the oldest first. A second run takes the
+// events that the first one left. --dry-run and a run on a standard input
+// that is not a terminal without --yes change nothing, and the second fails
+// with the exit code 3. Redriven events are delivered again.
+func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
 		s, g, cs := dlqCLIServer(t, c)
 		all := []string{"a1", "a2", "b1", "e1", "e2"}
 
 		for _, cmd := range []string{"redrive", "delete"} {
-			r := dlqCLI(t, s, cmd, "w", "--dry-run")
-			r.wantExit(t, 0)
-			recs := r.jsonRecords(t)
-			if len(recs) != 1 || recs[0]["total"] != 5.0 {
-				t.Errorf("osmia dlq %s --dry-run shows %v, want a total of 5", cmd, recs)
+			for _, tc := range []struct {
+				args  []string
+				total float64
+			}{
+				{nil, 2},
+				{[]string{"--tenant", "tk_string:beta"}, 1},
+			} {
+				r := dlqCLI(t, s, append([]string{cmd, "w", "--dry-run"}, tc.args...)...)
+				r.wantExit(t, 0)
+				recs := r.jsonRecords(t)
+				if len(recs) != 1 || recs[0]["total"] != tc.total {
+					t.Errorf("osmia dlq %s --dry-run %v shows %v, want a total of %v", cmd, tc.args, recs, tc.total)
+				}
 			}
 			dlqCLI(t, s, cmd, "w").wantExit(t, 3)
 		}
 		checkDLQ(t, g, all...)
 
-		dlqCLI(t, s, "redrive", "w", "--yes", "--where", "type <> 'b1'", "--limit", "3").wantExit(t, 0)
-		checkDLQ(t, g, "a2", "b1")
-		cs.credit(t, 3)
-		redriven := eventTypes(cs.take(t, 3))
-		slices.Sort(redriven)
-		if !slices.Equal(redriven, []string{"a1", "e1", "e2"}) {
-			t.Errorf("the deliveries after the redrive are %v, want a1, e1, and e2", redriven)
+		dlqCLI(t, s, "redrive", "w", "--yes", "--tenant", "tk_string:acme", "--limit", "1").wantExit(t, 0)
+		checkDLQ(t, g, "a2", "b1", "e1", "e2")
+		cs.credit(t, 1)
+		if redriven := eventTypes(cs.take(t, 1)); !slices.Equal(redriven, []string{"a1"}) {
+			t.Errorf("the deliveries after the redrive are %v, want a1", redriven)
 		}
 
-		dlqCLI(t, s, "redrive", "public.w", "--yes", "--where", "type <> 'b1'").wantExit(t, 0)
-		checkDLQ(t, g, "b1")
+		dlqCLI(t, s, "redrive", "public.w", "--yes", "--where", "type <> 'e2'").wantExit(t, 0)
+		checkDLQ(t, g, "a2", "b1", "e2")
+		cs.credit(t, 1)
+		if redriven := eventTypes(cs.take(t, 1)); !slices.Equal(redriven, []string{"e1"}) {
+			t.Errorf("the deliveries after the redrive are %v, want e1", redriven)
+		}
 
-		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "acme").wantExit(t, 0)
+		dlqCLI(t, s, "delete", "w", "--yes").wantExit(t, 0)
+		checkDLQ(t, g, "a2", "b1")
+		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "tk_string:acme").wantExit(t, 0)
 		checkDLQ(t, g, "b1")
-		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "beta", "--format", "table").wantExit(t, 0)
+		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "tk_string:beta", "--format", "table").wantExit(t, 0)
 		checkDLQ(t, g)
 	}))
 }

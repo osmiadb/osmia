@@ -259,7 +259,7 @@ func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 	var id tenant.Key
 	if tn != "" {
 		var err error
-		if id, err = tenant.ForBootstrap(tn); err != nil {
+		if id, err = tenant.Parse(tenantType, tn, "the tenant ID"); err != nil {
 			return err
 		}
 	}

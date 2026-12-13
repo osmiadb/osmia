@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // shardKeys is the state of one shard: its keys and their values.
@@ -64,7 +65,7 @@ func lookShards(shards ...shardKeys) Look {
 // with the counts of both.
 func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 	const id = 7
-	a, b, c := keyspace.ForTenant(tenant.BootstrapTypeID, "a"), keyspace.ForTenant(tenant.BootstrapTypeID, "b"), keyspace.ForTenant(tenant.BootstrapTypeID, "c")
+	a, b, c := keyspace.ForTenant(typestest.TenantTypeID, "a"), keyspace.ForTenant(typestest.TenantTypeID, "b"), keyspace.ForTenant(typestest.TenantTypeID, "c")
 	shardA, shardB := shardKeys{}, shardKeys{}
 	stA := keyspace.StreamTenantStats{VisibleCount: 2, VisibleBytes: 20, OldestVisibleAt: 100, OldestVisibleSeq: 1, ScheduledCount: 1, ScheduledBytes: 5, NextScheduledAt: 500, NextScheduledSeq: 3}
 	stB := keyspace.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 300, NextScheduledSeq: 4, MinLivePos: 3}
@@ -103,7 +104,7 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 	if got, want := read(tenant.Key{}), fmt.Sprint(all); got != want {
 		t.Errorf("the tenants are %s, want %s", got, want)
 	}
-	pinned, err := tenant.ForBootstrap("b")
+	pinned, err := tenant.Parse(typestest.TenantTypeID, "b", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

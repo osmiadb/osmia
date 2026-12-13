@@ -40,8 +40,8 @@ import (
 // key by event ID are the times of the event: the bytes of the event keep
 // the times of its commit. The receipt of each event is built again from
 // the key by event ID, so a read gives the receipt that the EMIT returned.
-// A read of the scheduled events of every tenant, which only a Query
-// without a tenant ID makes, finds the tenants with scheduled events by the
+// A read of the scheduled events of every tenant, which only a CROSS TENANT
+// query makes, finds the tenants with scheduled events by the
 // key of the next scheduled event of each tenant on each shard, and reads
 // the index by visible_at of each of them.
 
@@ -357,7 +357,8 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 // the read of the range, and passes each event through acct. The events
 // are those at the snapshot of the transaction: no EMIT and no CANCEL of
 // the transaction is in them. A read of every tenant reads the index by
-// visible_at of each tenant with scheduled events.
+// visible_at of each tenant with scheduled events, and reads no event with
+// no tenant.
 func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := uint64(s.Def.ID)
 	if !r.Every {
@@ -369,7 +370,7 @@ func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 			return err
 		}
 		kt, err := keyspace.DecodeStreamTenantPart(value)
-		if err != nil {
+		if err != nil || !kt.HasTenant() {
 			return err
 		}
 		return scanScheduled(tx, src, acct, id, StreamRange{Tenant: kt}, fn)

@@ -213,12 +213,13 @@ func TestTheConflictOfAReadOfAnEventNameNamesTheEventName(t *testing.T) {
 func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	tn, err := tenant.ForBootstrap("t1")
+	batch(t, l, step(createTenantType))
+	tn, err := tkString(l, "t1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	purge := beginIn(t, l, tn)
-	runInTenant(t, l, purge, tn, step("PURGE TENANT 't1'"))
+	runInTenant(t, l, purge, tn, step("PURGE TENANT"))
 	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}

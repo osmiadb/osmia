@@ -506,7 +506,7 @@ func TestQueryFingerprintSeparatesTheTenantTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := func(typeID uint64) tenant.Key {
-		k, err := tenant.Parse(typeID, "t", "acme", "the tenant ID")
+		k, err := tenant.Parse(typeID, "acme", "the tenant ID")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -86,7 +86,7 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 				t.Fatalf("Query of system.tables = %v, want columns", got)
 			}
 			checkRowSet(t, "the columns of system.tables", res.GetColumns(), nil, viewColumns(systemviews.Tables), nil, false)
-			qgot, qres := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM system.table_tenants"})
+			qgot, qres := cl.query(t, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT * FROM system.table_tenants"})
 			if qgot.code != 0 {
 				t.Fatalf("Query of system.table_tenants = %v, want columns", qgot)
 			}
@@ -118,7 +118,7 @@ func TestSystemTableTenantsShowsTheTenantsOfTheQuery(t *testing.T) {
 			row := func(tn string) *osmiav1.Row {
 				return values(stringValue("public"), stringValue("docs"), stringValue(tn), boolValue(true), boolValue(true))
 			}
-			cl.checkQueryIn(t, "", tenants, columns, []*osmiav1.Row{row("a"), row("b")}, false)
+			cl.checkQueryIn(t, "", "CROSS TENANT "+tenants, columns, []*osmiav1.Row{row("a"), row("b")}, false)
 			cl.checkQueryIn(t, "a", tenants, columns, []*osmiav1.Row{row("a")}, false)
 			cl.checkQueryIn(t, "c", tenants, columns, nil, false)
 
@@ -197,6 +197,9 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			// as the free space of the disk, differ between the runs.
 			for _, v := range systemviews.All() {
 				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
+				if v == systemviews.TableTenants || v == systemviews.StreamTenants || v == systemviews.ConsumerTenants {
+					sql = "CROSS TENANT " + sql
+				}
 				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 				if got.code == connect.CodeUnimplemented {
 					continue

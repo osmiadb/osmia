@@ -47,7 +47,7 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 		step("CREATE TABLE settings (id tk_string, plan STRING, PRIMARY KEY (id)) TENANT KEY (id)"),
 		step("CREATE TABLE counters (tenant_id tk_string, name STRING, value INT64, PRIMARY KEY (tenant_id, name)) TENANT KEY (tenant_id)"),
 	)
-	tn, err := tenant.ForBootstrap("t1")
+	tn, err := tkString(l, "t1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,8 +61,8 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 			t.Fatalf("the upserts with the plan %s: %v", plan, err)
 		}
 	}
-	wantRows(t, "settings", query(t, l, "SELECT plan FROM settings"), [][]types.Value{{str("pro")}})
-	wantRows(t, "counters", query(t, l, "SELECT name, value FROM counters ORDER BY name"), [][]types.Value{{str("a"), i64(2)}, {str("b"), i64(2)}})
+	wantRows(t, "settings", query(t, l, "CROSS TENANT SELECT plan FROM settings"), [][]types.Value{{str("pro")}})
+	wantRows(t, "counters", query(t, l, "CROSS TENANT SELECT name, value FROM counters ORDER BY name"), [][]types.Value{{str("a"), i64(2)}, {str("b"), i64(2)}})
 }
 
 // The row that an INSERT ... ON CONFLICT would insert takes the next number
@@ -151,7 +151,7 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 		step("CREATE TABLE stock (tenant_id tk_string, id INT64, shelf_id INT64, label Nullable(STRING), PRIMARY KEY (id), LINK shelf (shelf_id) TO shelves) TENANT KEY (tenant_id)"),
 	)
 	for _, name := range []string{"a", "b"} {
-		tn, err := tenant.ForBootstrap(name)
+		tn, err := tkString(l, name)
 		if err != nil {
 			t.Fatal(err)
 		}

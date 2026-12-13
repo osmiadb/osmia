@@ -45,7 +45,6 @@ func FuzzParse(f *testing.F) {
 		"TRUNCATE TABLE s.t",
 		"PURGE TENANT;",
 		"PURGE TENANT FORCE;",
-		"PURGE TENANT 'tenant_42';",
 		"EXPLAIN UPDATE t SET a = $p1 WHERE b = $p2",
 		"CREATE STREAM IF NOT EXISTS s.e (retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = -1)",
 		"CREATE STREAM IF NOT EXISTS billing.invoice_paid (id invoice_id, amount DECIMAL(12, 2), CHECK (amount >= 0)) WITH (retention = 'LIMITS', max_age = '7 days')",

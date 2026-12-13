@@ -31,6 +31,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 type pageTestTxn struct {
@@ -483,7 +484,7 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 		var tn tenant.Key
 		if hasTenant {
 			var err error
-			tn, err = tenant.ForBootstrap(tid)
+			tn, err = tenant.Parse(typestest.TenantTypeID, tid, "the tenant ID")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -60,11 +60,7 @@ func execSQLTenant(t *testing.T, lead *queryprocessor.Processor, tn string, sql 
 	t.Helper()
 	var tid tenant.Key
 	if tn != "" {
-		var err error
-		tid, err = tenant.ForBootstrap(tn)
-		if err != nil {
-			t.Fatal(err)
-		}
+		tid = tkTenant(t, lead, tn)
 	}
 	steps := make([]queryprocessor.Step, len(sql))
 	for i, s := range sql {

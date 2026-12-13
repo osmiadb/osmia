@@ -304,7 +304,7 @@ message ExecuteCatalogTxResponse {
 }
 
 message StartJobRequest {
-  string tenant = 1;                // If omitted, the job does not specify a tenant ID.
+  TenantKey tenant = 1;             // If omitted, the job does not specify a tenant.
   string sql = 2;                   // One statement that begins with START JOB.
   map<string, Value> params = 3;
   string idempotency_key = 4;
@@ -319,7 +319,7 @@ message StartJobResponse {
 }
 
 message ControlJobRequest {
-  string tenant = 1;                // The tenant of a job of one tenant. Omit it for any other job.
+  TenantKey tenant = 1;             // The tenant of a job of one tenant. Omit it for any other job.
   string sql = 2;                   // One statement of the class job_control.
   map<string, Value> params = 3;
 }

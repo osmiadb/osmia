@@ -183,17 +183,22 @@ func stream(name *syntax.ObjectName, c catalog.Reader) (*catalog.Stream, string,
 }
 
 // useStream returns the Stream name, which the statement only uses, with
-// the tenant ID of the transaction. It reads the names and the definition
-// from the catalog Uses. The definition is shared, so no stage changes it.
+// the tenant of the transaction: the events of the tenant, the events with
+// no tenant for a request without a tenant, or the events of every tenant
+// for a CROSS TENANT query, whose target the Stream is. It reads the names
+// and the definition from the catalog Uses. The definition is shared, so no
+// stage changes it.
 func (b *binder) useStream(name *syntax.ObjectName) (Stream, error) {
 	s, schema, err := stream(name, b.catalog.Uses)
 	if err != nil {
 		return Stream{}, err
 	}
 	full := schema + "." + name.Name.Name
-	_, tenanted := b.tenant.Get()
+	if b.cross {
+		b.crossTargets++
+	}
 	return Stream{
-		StreamRef: catalog.StreamRef{Def: s, Name: full, Tenant: b.tenant, Every: b.query && !tenanted},
+		StreamRef: catalog.StreamRef{Def: s, Name: full, Tenant: b.tenant, Every: b.cross},
 		Schema:    schema,
 		Object:    name.Name.Name,
 		As:        name.Name.Name,
@@ -409,7 +414,6 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	st.Every = false
 	str, bytesType := types.Of(types.String), types.Of(types.Bytes)
 	items := []*syntax.SelectItem{{At: s.Type.Pos(), Expr: s.Type}}
 	targets := []types.Type{str}
@@ -540,7 +544,6 @@ func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	st.Every = false
 	x, err := b.compileForParam(s.Name, &scope{}, types.Of(types.String))
 	if err != nil {
 		return nil, err

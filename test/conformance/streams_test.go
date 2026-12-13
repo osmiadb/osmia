@@ -102,9 +102,7 @@ func (c *client) emitIn(t *testing.T, tenant string, steps ...*osmiav1.SqlStep) 
 
 // checkTx runs the query sql in one transaction with the tenant ID tenant,
 // in the send mode of c, and fails the test when it does not return the
-// columns columns and the rows want. A Query without a tenant ID reads the
-// events of every tenant, and a transaction without one the events with no
-// tenant, so the tests of the events check the two apart.
+// columns columns and the rows want.
 func (c *client) checkTx(t *testing.T, tenant, sql string, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool) {
 	t.Helper()
 	what := sql + " with the tenant " + strconv.Quote(tenant)
@@ -255,7 +253,7 @@ func TestEmitsOfOneEventMakeTheSameEvent(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM domain_events"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM domain_events"))
 			sql := "EMIT INTO domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS MAP['traceparent' => $p1, 'source' => 'billing'] PAYLOAD $p2"
 			for _, tenant := range []string{"", "acme"} {
 				cl.emitIn(t, tenant, sqlStep(sql, stringValue("00-1"), bytesValue('{', '}')))
@@ -271,10 +269,9 @@ func TestEmitsOfOneEventMakeTheSameEvent(t *testing.T) {
 			}
 			// Each event counts its payload and the names and the values of
 			// its headers: 2 + 11 + 4 + 6 + 7 bytes.
-			cl.checkQueryIn(t, "", "SELECT tenant, event_count, size_bytes FROM system.stream_tenants", []*osmiav1.Column{
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, size_bytes FROM system.stream_tenants", []*osmiav1.Column{
 				{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
 			}, []*osmiav1.Row{
-				values(nullValue(), uint64Value(3), uint64Value(90)),
 				values(stringValue("acme"), uint64Value(3), uint64Value(90)),
 			}, false)
 		},
@@ -385,7 +382,7 @@ func TestTheOperationsOnAStreamShowInNoReadOfTheirTransaction(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
 			countOf := []*osmiav1.Column{{Type: "INT64"}}
 			results := cl.emitIn(t, "",
 				sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'00'"),
@@ -401,7 +398,7 @@ func TestTheOperationsOnAStreamShowInNoReadOfTheirTransaction(t *testing.T) {
 			cl.checkBoth(t, "SELECT count(*) FROM ev", nil, countOf, []*osmiav1.Row{values(int64Value(0))}, true)
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'00'"))
 			results = cl.batchIn(t, "acme",
-				sqlStep("PURGE TENANT 'acme'"),
+				sqlStep("PURGE TENANT"),
 				sqlStep("SELECT count(*) FROM ev"),
 			)
 			checkResult(t, "a read after a PURGE TENANT of its transaction", results[1], countOf, []*osmiav1.Row{values(int64Value(1))}, true)
@@ -502,7 +499,7 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
 			emit := func(clauses string) string { return "EMIT INTO ev " + clauses }
 			var manyHeaders []string
@@ -549,7 +546,7 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 				sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v']"),
 			)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' ORDERING KEY 'k:1' HEADERS MAP['trace-id_2' => ''] PAYLOAD X'03'"))
-			cl.checkQueryIn(t, "", "SELECT "+eventColumns+" FROM ev ORDER BY tenant NULLS FIRST, seq", eventColumnsOf, []*osmiav1.Row{
+			cl.checkEveryEvent(t, "SELECT "+eventColumns+" FROM ev ORDER BY tenant NULLS FIRST, seq", eventColumnsOf, []*osmiav1.Row{
 				event(1, "a.b-c_d.e9", "", "k:1", headers("trace-id_2", ""), 3),
 				event(1, "e", "acme", "", headers(), 1),
 				event(2, "e", "acme", "", headers(), 2),
@@ -611,7 +608,7 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM full (max_size = '1 MiB')"),
+				sqlStep(createTKString), sqlStep("CREATE STREAM full (max_size = '1 MiB')"),
 				sqlStep("CREATE STREAM dropping (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
 				sqlStep("CREATE STREAM quota (max_size_per_tenant = '1 MiB')"),
 				sqlStep("CREATE STREAM quota_dropping (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"),
@@ -650,7 +647,7 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 					values(stringValue("acme"), stringValue("second")),
 				}},
 			} {
-				cl.checkQueryIn(t, "", "SELECT tenant, type FROM "+w.stream+" ORDER BY tenant NULLS FIRST, type", typed, w.want, true)
+				cl.checkEveryEvent(t, "SELECT tenant, type FROM "+w.stream+" ORDER BY tenant NULLS FIRST, type", typed, w.want, true)
 			}
 			cl.checkQueryIn(t, "", "SELECT stream_name, event_count, size_bytes, utilization_pct FROM system.streams WHERE stream_name IN ('full', 'dropping') ORDER BY stream_name", []*osmiav1.Column{
 				{Name: "stream_name", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"}, {Name: "utilization_pct", Type: "Nullable(FLOAT64)"},
@@ -658,10 +655,9 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 				values(stringValue("dropping"), uint64Value(1), uint64Value(600<<10), float64Value(600.0/1024*100)),
 				values(stringValue("full"), uint64Value(1), uint64Value(600<<10), float64Value(600.0/1024*100)),
 			}, true)
-			cl.checkQueryIn(t, "", "SELECT tenant, event_count, utilization_pct FROM system.stream_tenants WHERE stream_name = 'quota' ORDER BY tenant NULLS FIRST", []*osmiav1.Column{
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, utilization_pct FROM system.stream_tenants WHERE stream_name = 'quota' ORDER BY tenant NULLS FIRST", []*osmiav1.Column{
 				{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "event_count", Type: "UINT64"}, {Name: "utilization_pct", Type: "Nullable(FLOAT64)"},
 			}, []*osmiav1.Row{
-				values(nullValue(), uint64Value(2), nullValue()),
 				values(stringValue("acme"), uint64Value(1), float64Value(600.0/1024*100)),
 				values(stringValue("beta"), uint64Value(1), float64Value(600.0/1024*100)),
 			}, true)
@@ -682,21 +678,21 @@ func TestMaxAgeDeletesTheEventsThatAreTooOld(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev (max_age = '10 seconds')"), sqlStep("CREATE STREAM kept"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (max_age = '10 seconds')"), sqlStep("CREATE STREAM kept"))
 			advance := stopClock(t, c.configuration, cl, control)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"), sqlStep("EMIT INTO kept TYPE 'old' PAYLOAD X''"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"))
 			typed := []*osmiav1.Column{{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "type", Type: "STRING"}}
 			advance(9 * time.Second)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X''"))
-			cl.checkQueryIn(t, "", "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", typed, []*osmiav1.Row{
+			cl.checkEveryEvent(t, "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", typed, []*osmiav1.Row{
 				values(nullValue(), stringValue("new")), values(nullValue(), stringValue("old")), values(stringValue("acme"), stringValue("old")),
 			}, true)
 			advance(time.Second)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'newer' PAYLOAD X''"))
 			want := []*osmiav1.Row{values(nullValue(), stringValue("new")), values(nullValue(), stringValue("newer"))}
 			if c.configuration == configInMemory {
-				cl.checkQueryIn(t, "", "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", typed, want, true)
+				cl.checkEveryEvent(t, "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", typed, want, true)
 			} else {
 				awaitRows(t, cl, "", "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", want)
 			}
@@ -748,10 +744,10 @@ func checkAfterAdvance(t *testing.T, cf configuration, cl *client, tenant, sql s
 }
 
 // The events that a statement reads depend on the tenant ID of its
-// transaction: a transaction with a tenant ID reads the events of its
-// tenant, a transaction without one the events with no tenant, and a Query
-// without one the events of every tenant, or of one tenant when WHERE has
-// tenant IS NULL or tenant = <value>. Conditions on seq and emitted_at give
+// request: a request with a tenant ID reads the events of its tenant, a
+// request without one the events with no tenant, and a CROSS TENANT query
+// the events of every tenant, or of one tenant when WHERE has
+// tenant = <value>. Conditions on seq and emitted_at give
 // the same rows as on any column. A statement reads a Stream with tables:
 // in subqueries, with EXISTS, and with the functions of JSON on its
 // payload and headers. A 'WORKQUEUE' Stream shows its events, which no
@@ -766,7 +762,7 @@ func TestReadTheEventsOfAStream(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM ev"),
+				sqlStep(createTKString), sqlStep("CREATE STREAM ev"),
 				sqlStep("CREATE STREAM jobs (retention = 'WORKQUEUE')"),
 				sqlStep("CREATE TABLE invoices (id INT64, status STRING, PRIMARY KEY (id))"),
 			)
@@ -803,7 +799,7 @@ func TestReadTheEventsOfAStream(t *testing.T) {
 				{"SELECT tenant, type FROM ev WHERE tenant = $p1", []*osmiav1.Value{stringValue("a b")}, nil},
 				{"SELECT tenant, type FROM ev WHERE seq >= 2", nil, []*osmiav1.Row{values(nullValue(), stringValue("invoice.created")), values(stringValue("acme"), stringValue("a.two"))}},
 			} {
-				cl.checkQueryParamsIn(t, "", q.sql+" ORDER BY tenant NULLS FIRST, type", q.params, tenantType, q.want, true)
+				cl.checkEveryEvent(t, q.sql+" ORDER BY tenant NULLS FIRST, type", tenantType, q.want, true, q.params...)
 			}
 			for _, q := range []struct {
 				sql  string
@@ -822,9 +818,6 @@ func TestReadTheEventsOfAStream(t *testing.T) {
 				cl.checkTx(t, "", q.sql, seqType, q.want, true)
 			}
 			cl.checkIn(t, "acme", "SELECT seq, type FROM ev WHERE seq >= 2 AND emitted_at <= NOW()", seqType, []*osmiav1.Row{values(uint64Value(2), stringValue("a.two"))}, true)
-			// The read of every tenant in a Query evaluates the term on tenant
-			// first, so the payloads of the tenants, which are no JSON, are
-			// not cast.
 			joined := `SELECT e.seq, e.type, (SELECT i.status FROM invoices AS i WHERE i.id = CAST(json_value(CAST(e.payload AS JSON), '$.invoice_id') AS INT64)) AS status
 				FROM ev AS e
 				WHERE e.tenant IS NULL AND EXISTS (SELECT 1 FROM invoices AS i WHERE i.id = CAST(json_value(CAST(e.payload AS JSON), '$.invoice_id') AS INT64))
@@ -856,9 +849,8 @@ func streamRead(path, name string, cols ...string) *osmiav1.Row {
 // EXPLAIN shows a row for each read of a Stream, with no key: the columns
 // of seq, emitted_at, and tenant that narrow its range. A condition on seq
 // narrows a read of one tenant, and one on emitted_at narrows it when none
-// on seq does. A Query without a tenant ID reads the events of every
-// tenant, which a condition narrows only with a condition on tenant. The
-// tenant ID of a transaction narrows no column. An EMIT ... FROM shows the
+// on seq does. A CROSS TENANT query reads the events of every tenant, which
+// no condition narrows. The tenant ID of a request narrows no column. An EMIT ... FROM shows the
 // reads of its query.
 func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 	parallel(t)
@@ -869,7 +861,7 @@ func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE invoices (id INT64, PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE invoices (id INT64, PRIMARY KEY (id))"))
 			for _, tenant := range []string{"", "acme"} {
 				for _, q := range []struct {
 					sql  string
@@ -885,9 +877,7 @@ func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 					{"EXPLAIN TRUNCATE STREAM ev", nil},
 				} {
 					cl.checkTx(t, tenant, q.sql, explainColumns, q.want, true)
-					if tenant != "" {
-						cl.checkQueryIn(t, tenant, q.sql, explainColumns, q.want, true)
-					}
+					cl.checkQueryIn(t, tenant, q.sql, explainColumns, q.want, true)
 				}
 			}
 			cl.checkTx(t, "", "EXPLAIN SELECT id FROM invoices WHERE EXISTS (SELECT 1 FROM ev WHERE seq = CAST(invoices.id AS UINT64))", explainColumns, []*osmiav1.Row{readOf("invoices"), streamRead("ev", "ev", "seq")}, true)
@@ -896,10 +886,9 @@ func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 				sql  string
 				want []*osmiav1.Row
 			}{
-				{"EXPLAIN SELECT * FROM ev WHERE seq >= 2", []*osmiav1.Row{streamRead("ev", "ev")}},
-				{"EXPLAIN SELECT * FROM ev WHERE tenant IS NULL", []*osmiav1.Row{streamRead("ev", "ev", "tenant")}},
-				{"EXPLAIN SELECT * FROM ev WHERE tenant = 'acme' AND seq >= 2", []*osmiav1.Row{streamRead("ev", "ev", "seq", "tenant")}},
-				{"EXPLAIN SELECT * FROM ev WHERE emitted_at < NOW() AND tenant = 'acme'", []*osmiav1.Row{streamRead("ev", "ev", "emitted_at", "tenant")}},
+				{"EXPLAIN CROSS TENANT SELECT * FROM ev WHERE seq >= 2", []*osmiav1.Row{streamRead("ev", "ev")}},
+				{"EXPLAIN CROSS TENANT SELECT * FROM ev WHERE tenant = 'acme' AND seq >= 2", []*osmiav1.Row{streamRead("ev", "ev")}},
+				{"EXPLAIN CROSS TENANT SELECT * FROM ev WHERE emitted_at < NOW() AND tenant = 'acme'", []*osmiav1.Row{streamRead("ev", "ev")}},
 			} {
 				cl.checkQueryIn(t, "", q.sql, explainColumns, q.want, true)
 			}
@@ -968,7 +957,7 @@ func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
 			for _, tenant := range []string{"", "acme", "beta"} {
 				cl.emitIn(t, tenant, sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"))
 			}
@@ -978,7 +967,7 @@ func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X''"))
 			cl.batchIn(t, "beta", sqlStep("TRUNCATE STREAM ev"))
 			cl.checkTx(t, "", "SELECT seq, type FROM ev", []*osmiav1.Column{streamColumns[1], streamColumns[4]}, []*osmiav1.Row{values(uint64Value(3), stringValue("new"))}, true)
-			cl.checkQueryIn(t, "", "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST", []*osmiav1.Column{streamColumns[5], streamColumns[4]}, []*osmiav1.Row{
+			cl.checkEveryEvent(t, "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST", []*osmiav1.Column{streamColumns[5], streamColumns[4]}, []*osmiav1.Row{
 				values(nullValue(), stringValue("new")), values(stringValue("acme"), stringValue("new")),
 			}, true)
 		},
@@ -1002,18 +991,16 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 				cl.emitIn(t, tenant, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"), sqlStep("EMIT INTO other TYPE 'e' PAYLOAD X'02'"))
 			}
 			cl.batchIn(t, "acme", sqlStep("INSERT INTO items (id) VALUES (1)"))
-			cl.batchIn(t, "acme", sqlStep("PURGE TENANT 'acme'"))
+			cl.batchIn(t, "acme", sqlStep("PURGE TENANT"))
 			for _, stream := range []string{"ev", "other"} {
-				cl.checkQueryIn(t, "", "SELECT tenant FROM "+stream+" ORDER BY tenant NULLS FIRST", []*osmiav1.Column{streamColumns[5]}, []*osmiav1.Row{
+				cl.checkEveryEvent(t, "SELECT tenant FROM "+stream+" ORDER BY tenant NULLS FIRST", []*osmiav1.Column{streamColumns[5]}, []*osmiav1.Row{
 					values(nullValue()), values(stringValue("beta")),
 				}, true)
 			}
-			cl.checkQueryIn(t, "", "SELECT stream_name, tenant, event_count, size_bytes FROM system.stream_tenants ORDER BY stream_name, tenant NULLS FIRST", []*osmiav1.Column{
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT stream_name, tenant, event_count, size_bytes FROM system.stream_tenants ORDER BY stream_name, tenant NULLS FIRST", []*osmiav1.Column{
 				{Name: "stream_name", Type: "STRING"}, {Name: "tenant", Type: "Nullable(STRING)"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
 			}, []*osmiav1.Row{
-				values(stringValue("ev"), nullValue(), uint64Value(1), uint64Value(1)),
 				values(stringValue("ev"), stringValue("beta"), uint64Value(1), uint64Value(1)),
-				values(stringValue("other"), nullValue(), uint64Value(1), uint64Value(1)),
 				values(stringValue("other"), stringValue("beta"), uint64Value(1), uint64Value(1)),
 			}, true)
 			cl.checkIn(t, "acme", "SELECT count(*) FROM items", []*osmiav1.Column{{Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, true)
@@ -1022,9 +1009,9 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 }
 
 // system.stream_tenants has a row for each tenant with events in each
-// Stream, and one for the events with no tenant. A transaction with a
-// tenant ID sees the rows of its tenant, and a transaction without one
-// cannot read the view: it reads it with Query.
+// Stream. A Query with a tenant ID sees the row of its tenant, and a CROSS
+// TENANT query the rows of every tenant. A Query without a tenant and
+// without CROSS TENANT, and a transaction, cannot read the view.
 func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -1034,7 +1021,7 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev (retention = 'WORKQUEUE', max_size_per_tenant = '1 MiB')"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (retention = 'WORKQUEUE', max_size_per_tenant = '1 MiB')"))
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'0102'"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['k' => 'vv'] PAYLOAD X'01'"), sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"))
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
@@ -1045,9 +1032,11 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 			}
 			acme := row(stringValue("acme"), 2, 5, float64Value(5.0/(1<<20)*100))
 			cl.checkQueryIn(t, "acme", sql, cols, []*osmiav1.Row{acme}, true)
-			cl.checkQueryIn(t, "", sql+" ORDER BY tenant NULLS FIRST", cols, []*osmiav1.Row{
-				row(nullValue(), 1, 2, nullValue()), acme, row(stringValue("beta"), 1, 0, float64Value(0)),
+			cl.checkQueryIn(t, "", "CROSS TENANT "+sql+" ORDER BY tenant NULLS FIRST", cols, []*osmiav1.Row{
+				acme, row(stringValue("beta"), 1, 0, float64Value(0)),
 			}, true)
+			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
+			checkFailure(t, "Query of "+sql+" without a tenant and without CROSS TENANT", got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"})
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep(sql))
 		},
 	})
@@ -1064,7 +1053,7 @@ func TestMetricsOfStreams(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev (max_size = '2 MiB')"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (max_size = '2 MiB')"))
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'0102'"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'03'"))
 			families := endpointsScrape(t, s)

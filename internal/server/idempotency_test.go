@@ -82,7 +82,7 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 // of the schema: the fields 1, 2, 6, 9, and 10 of the request, each message
 // as its canonical bytes, and the entries of the map in the order a, b, c.
 func TestTheHashOfARequestIsStable(t *testing.T) {
-	const want = "9546c0791ed16c9009be4f4c024115a4fcbdc3be8bea847935ce3f73db62fe74"
+	const want = "77adea2dfe72c6dd88eb73d5257e271367bfe673467dc489016b797b136476f2"
 	got := requestHash(hashedRequest().ProtoReflect(), "tag")
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("the hash of the request is %x, want %s", got, want)

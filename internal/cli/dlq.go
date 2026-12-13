@@ -248,9 +248,19 @@ func (r *dlqRun) cond(cutoff bool) string {
 	return strings.Join(parts, " AND ")
 }
 
+// tenantOf returns the tenant of the chunks of tn: the tenant ID of tn of the
+// tenant type of --tenant, or nil for the events with no tenant.
+func (r *dlqRun) tenantOf(tn dlqTenant) *osmiav1.TenantKey {
+	if !tn.hasTenant {
+		return nil
+	}
+	typ, _, _ := strings.Cut(r.opts.tenant, ":")
+	return &osmiav1.TenantKey{Type: typ, Id: tn.tenant}
+}
+
 // summary reads the count of the matching events of each tenant and
-// dead_letter_reason with one Query, with the tenant of --tenant, or across
-// the tenants without it. The CLI holds one entry for each of them.
+// dead_letter_reason with one Query, with the tenant of --tenant, or of the
+// events with no tenant without it. The CLI holds one entry for each of them.
 func (r *dlqRun) summary(ctx context.Context) (dlqPlan, error) {
 	stream, err := r.db.Query(ctx, &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tenantKey(r.opts.tenant), Tag: r.opts.tag})
 	if err != nil {
@@ -385,7 +395,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 					Sql:    r.action.statement(r.consumer, r.cond(true), n),
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
-				Tenant: tenantKey(tn.tenant),
+				Tenant: r.tenantOf(tn),
 				Tag:    r.opts.tag,
 			})
 			if err != nil {

@@ -64,8 +64,6 @@ func TestStatements(t *testing.T) {
 		// PURGE TENANT.
 		{"PURGE TENANT", "(purge-tenant)"},
 		{"purge tenant force;", "(purge-tenant force)"},
-		{"PURGE TENANT 'tenant_42'", "(purge-tenant 'tenant_42')"},
-		{"purge tenant $p1;", "(purge-tenant $p1)"},
 
 		// CREATE TABLE.
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id))", "(create-table t (column id INT64) (primary-key (id)))"},
@@ -324,7 +322,9 @@ func TestStatementErrors(t *testing.T) {
 		{"TRUNCATE TABLE t CASCADE", 17, "expected the end of the statement, found a name"},
 		{"PURGE TENANT FORCE 'a'", 19, "expected the end of the statement, found a string literal"},
 		{"PURGE TENANT FORCE KEEP OUTBOX DEDUP", 19, "expected the end of the statement, found a name"},
-		{"PURGE TENANT 'a' 'b'", 17, "expected the end of the statement, found a string literal"},
+		{"PURGE TENANT 'a'", 13, "expected the end of the statement, found a string literal"},
+		{"PURGE TENANT $p1", 13, "expected the end of the statement, found a parameter"},
+		{"PURGE TENANT tenant_id", 13, "expected the end of the statement, found a name"},
 	}
 	for _, tt := range tests {
 		checkError(t, tt.sql, "SQL_SYNTAX", tt.offset, tt.message)
@@ -361,7 +361,7 @@ func TestStatementKinds(t *testing.T) {
 		{"DELETE FROM DEAD_LETTERS(w)", statements.DeleteFromDeadLetters},
 		{"SEEK CONSUMER w TO EARLIEST", statements.SeekConsumer},
 		{"TRUNCATE STREAM s", statements.TruncateStream},
-		{"PURGE TENANT 'a'", statements.PurgeTenant},
+		{"PURGE TENANT", statements.PurgeTenant},
 		{"CREATE SCHEMA billing", statements.CreateSchema},
 		{"DROP SCHEMA billing CASCADE", statements.DropSchema},
 		{"CREATE TYPE task_id AS UUID", statements.CreateType},
@@ -438,7 +438,7 @@ func TestNodePositions(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT 1", "INSERT INTO t (a) VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t",
 		"CREATE TABLE t (a INT64)", "DROP TABLE t", "EXPLAIN SELECT 1", "TRUNCATE TABLE t",
-		"PURGE TENANT 'a'",
+		"PURGE TENANT",
 	} {
 		parsed, err := Parse(sql)
 		if err != nil {

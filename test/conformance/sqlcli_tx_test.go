@@ -53,16 +53,17 @@ func TestSQLScriptRollsBackAnOpenTransaction(t *testing.T) {
 	}
 }
 
-// BEGIN FOR TENANT runs the transaction with the tenant ID, and --tenant
-// gives the tenant ID of a BEGIN without one.
+// BEGIN FOR TENANT runs the transaction with the tenant ID, which is the
+// tenant ID of --tenant, and --tenant gives the tenant of a BEGIN without
+// one.
 func TestSQLBeginForTenant(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 	sqlCLI(t, s, "", "-c", createTKString).wantExit(t, 0)
 	sqlCLI(t, s, "", "-c", createInvoices).wantExit(t, 0)
-	sqlCLI(t, s, "", "-c", "BEGIN FOR TENANT 'tenant_1'; INSERT INTO invoices (id, amount) VALUES (1, 10); COMMIT;").wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "tenant_2", "-c", "BEGIN; INSERT INTO invoices (id, amount) VALUES (2, 20); COMMIT;").wantExit(t, 0)
-	r := sqlCLI(t, s, "", "-c", "SELECT tenant_id, id FROM invoices ORDER BY id")
+	sqlCLI(t, s, "", "--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT 'tenant_1'; INSERT INTO invoices (id, amount) VALUES (1, 10); COMMIT;").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:tenant_2", "-c", "BEGIN; INSERT INTO invoices (id, amount) VALUES (2, 20); COMMIT;").wantExit(t, 0)
+	r := sqlCLI(t, s, "", "-c", "CROSS TENANT SELECT tenant_id, id FROM invoices ORDER BY id")
 	r.wantExit(t, 0)
 	var tenants []any
 	for _, rec := range r.jsonRecords(t) {
@@ -133,7 +134,7 @@ func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
 func TestSQLRefusesBeginCatalogWithATenant(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
-	r := sqlCLI(t, s, "", "--tenant", "tenant_1", "-c", "BEGIN CATALOG; CREATE TABLE ddl_t (id INT64, PRIMARY KEY (id)); COMMIT;")
+	r := sqlCLI(t, s, "", "--tenant", "tk_string:tenant_1", "-c", "BEGIN CATALOG; CREATE TABLE ddl_t (id INT64, PRIMARY KEY (id)); COMMIT;")
 	r.wantExit(t, 1)
 	after := sqlCLI(t, s, "", "-c", "SELECT table_name FROM system.tables WHERE table_name = 'ddl_t'")
 	after.wantExit(t, 0)

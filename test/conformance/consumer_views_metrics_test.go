@@ -41,7 +41,7 @@ func newConsumerFixture(t *testing.T, c combination) *consumerFixture {
 	s, control := startControlledIn(t, c.configuration)
 	f := &consumerFixture{s: s, cl: newClient(t, s, c.entryPoint), g: newClient(t, s, entryGRPC)}
 	f.cl.execDDL(t,
-		sqlStep("CREATE STREAM jobs"),
+		sqlStep(createTKString), sqlStep("CREATE STREAM jobs"),
 		sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 5, ack_wait = '10 seconds', max_deliver = 2, retry_delay_min = '2 seconds', retry_delay_max = '1 minute', dead_letter_max_age = '1 day', dead_letter_max_size = '2 MiB')"),
 		sqlStep("CREATE STREAM wq (retention = 'WORKQUEUE')"),
 		sqlStep("CREATE CONSUMER q ON wq (filter = 'a.#')"),
@@ -105,13 +105,12 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 
 		tenants := "SELECT consumer_name, tenant, lag_count, inflight_count, oldest_pending_age, blocked_ordering_keys, dead_letter_count, dead_letter_size_bytes FROM system.consumer_tenants WHERE consumer_name = 'w' ORDER BY tenant"
 		tenantCols := columnsOf(t, systemviews.ConsumerTenants, "consumer_name", "tenant", "lag_count", "inflight_count", "oldest_pending_age", "blocked_ordering_keys", "dead_letter_count", "dead_letter_size_bytes")
-		none := values(stringValue("w"), nullValue(), uint64Value(1), uint64Value(2), intervalValue(3, 0), uint64Value(1), uint64Value(0), uint64Value(0))
 		acme := values(stringValue("w"), stringValue("acme"), uint64Value(0), uint64Value(1), nullValue(), uint64Value(0), uint64Value(1), uint64Value(2))
-		cl.checkQueryIn(t, "", tenants, tenantCols, []*osmiav1.Row{acme, none}, true)
+		cl.checkQueryIn(t, "", "CROSS TENANT "+tenants, tenantCols, []*osmiav1.Row{acme}, true)
 		cl.checkQueryIn(t, "acme", tenants, tenantCols, []*osmiav1.Row{acme}, true)
 		cl.checkQueryIn(t, "acme", tenants, tenantCols, []*osmiav1.Row{acme}, true)
-		cl.checkQueryIn(t, "", "SELECT consumer_name, tenant, lag_count FROM system.consumer_tenants WHERE consumer_name = 'q'",
-			columnsOf(t, systemviews.ConsumerTenants, "consumer_name", "tenant", "lag_count"), []*osmiav1.Row{values(stringValue("q"), nullValue(), uint64Value(1))}, true)
+		cl.checkQueryIn(t, "", "CROSS TENANT SELECT consumer_name, tenant, lag_count FROM system.consumer_tenants WHERE consumer_name = 'q'",
+			columnsOf(t, systemviews.ConsumerTenants, "consumer_name", "tenant", "lag_count"), nil, true)
 
 		inflight := "SELECT consumer_name, seq, tenant, ordering_key, deliver_count, state, delivered_at - TIMESTAMP '" + clockStart + "' AS delivered, ack_deadline_at - delivered_at AS window FROM system.inflight ORDER BY tenant, seq"
 		inflightCols := append(columnsOf(t, systemviews.Inflight, "consumer_name", "seq", "tenant", "ordering_key", "deliver_count", "state"),
@@ -138,7 +137,7 @@ func TestTheStreamViewsCountTheEventsThatMatchNoConsumer(t *testing.T) {
 			values(stringValue("wq"), uint64Value(2), intervalValue(3, 0)),
 		}
 		f.cl.checkQueryIn(t, "", "SELECT stream_name, unmatched_count, oldest_unmatched_age FROM system.streams ORDER BY stream_name", columnsOf(t, systemviews.Streams, names...), want, true)
-		f.cl.checkQueryIn(t, "", "SELECT stream_name, unmatched_count, oldest_unmatched_age FROM system.stream_tenants WHERE tenant IS NULL ORDER BY stream_name", columnsOf(t, systemviews.StreamTenants, names...), want, true)
+		f.cl.checkQueryIn(t, "", "CROSS TENANT SELECT stream_name, unmatched_count, oldest_unmatched_age FROM system.stream_tenants WHERE tenant IS NULL ORDER BY stream_name", columnsOf(t, systemviews.StreamTenants, names...), nil, true)
 	}))
 }
 

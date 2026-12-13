@@ -1607,7 +1607,7 @@ func rowKey(t *catalog.Table, row []Value) (string, error) {
 // tenantValue returns the value of the tenant column c whose tenant ID is
 // tn.
 func tenantValue(c catalog.Column, tn string) (Value, error) {
-	id, err := tenant.ForBootstrap(tn)
+	id, err := tenant.Parse(tenantType, tn, "the tenant ID")
 	if err != nil {
 		return Value{}, err
 	}

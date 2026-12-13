@@ -161,7 +161,7 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 				t.Fatalf("held batch = %v, want success", got)
 			}
 
-			got, rows := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT COUNT(*) FROM sh_conc"})
+			got, rows := cl.query(t, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT COUNT(*) FROM sh_conc"})
 			if got.code != 0 || len(rows.GetRows()) != 1 || rows.GetRows()[0].GetValues()[0].GetInt64Value() != 4 {
 				t.Fatalf("total rows after release = %v rows=%v, want 4", got, rows.GetRows())
 			}
@@ -170,7 +170,7 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 }
 
 // TestMultiShardCrossTenantQueries exercises CROSS TENANT queries reading a
-// shared table (the Global Shard) and TENANT KEY tables populated across multiple Data
+// SHARED table and TENANT KEY tables populated across multiple Data
 // Shards, including joins, aggregates, ORDER BY / LIMIT, and system.table_tenants.
 func TestMultiShardCrossTenantQueries(t *testing.T) {
 	parallel(t)
@@ -183,7 +183,7 @@ func TestMultiShardCrossTenantQueries(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			tenants := probeDistinctTenants(t, s, cl, 3)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE ct_tiers (id INT64, name STRING, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE ct_tiers (id INT64, name STRING, PRIMARY KEY (id)) SHARED"),
 				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 				sqlStep("CREATE TABLE ct_usage (tn tk_string, id INT64, tier_id INT64, units INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
@@ -205,24 +205,26 @@ func TestMultiShardCrossTenantQueries(t *testing.T) {
 			}
 
 			// 1. Multi-shard scan + ORDER BY + LIMIT.
-			c.checkQuery(t, cl, "SELECT id, units FROM ct_usage ORDER BY units DESC LIMIT 2",
+			c.checkQuery(t, cl, "CROSS TENANT SELECT id, units FROM ct_usage ORDER BY units DESC LIMIT 2",
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "units", Type: "INT64"}},
 				[]*osmiav1.Row{
 					{Values: []*osmiav1.Value{int64Value(3), int64Value(300)}},
 					{Values: []*osmiav1.Value{int64Value(2), int64Value(200)}},
 				}, true)
 
-			// 2. Cross-shard subquery correlating TENANT KEY table across shards with shared table (the Global Shard).
-			c.checkQuery(t, cl, "SELECT t.name, (SELECT SUM(u.units) FROM ct_usage AS u WHERE u.tier_id = t.id) AS total FROM ct_tiers AS t ORDER BY t.name",
-				[]*osmiav1.Column{{Name: "name", Type: "STRING"}, {Name: "total", Type: "Nullable(INT64)"}},
+			// 2. A subquery that reads only the SHARED table correlates with the
+			// TENANT KEY table across shards.
+			c.checkQuery(t, cl, "CROSS TENANT SELECT (SELECT t.name FROM ct_tiers AS t WHERE t.id = u.tier_id) AS name, u.units FROM ct_usage AS u ORDER BY u.units",
+				[]*osmiav1.Column{{Name: "name", Type: "Nullable(STRING)"}, {Name: "units", Type: "INT64"}},
 				[]*osmiav1.Row{
-					{Values: []*osmiav1.Value{stringValue("pro"), int64Value(400)}},
+					{Values: []*osmiav1.Value{stringValue("pro"), int64Value(100)}},
 					{Values: []*osmiav1.Value{stringValue("team"), int64Value(200)}},
+					{Values: []*osmiav1.Value{stringValue("pro"), int64Value(300)}},
 				}, true)
 
 			// 3. system.table_tenants reports all 3 distinct tenants across shards.
 			got, res := cl.query(t, &osmiav1.QueryRequest{
-				Sql: "SELECT tenant FROM system.table_tenants WHERE table_name = 'ct_usage' ORDER BY tenant",
+				Sql: "CROSS TENANT SELECT tenant FROM system.table_tenants WHERE table_name = 'ct_usage' ORDER BY tenant",
 			})
 			if got.code != 0 || len(res.GetRows()) != len(tenants) {
 				t.Fatalf("system.table_tenants = %v rows=%v, want %d tenants", got, res.GetRows(), len(tenants))

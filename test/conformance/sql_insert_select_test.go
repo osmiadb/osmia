@@ -226,7 +226,7 @@ func TestInsertSelectWithATenantIDWritesTheRowsOfItsTenant(t *testing.T) {
 			i, str := int64Value, stringValue
 			checkResult(t, "INSERT ... SELECT with the tenant acme", r, cols("tenant_id", "public.tk_string", "id", "INT64", "amount", "INT64"),
 				[]*osmiav1.Row{values(str("acme"), i(11), i(101))}, false)
-			cl.checkQueryIn(t, "", "SELECT * FROM invoices", cols("tenant_id", "public.tk_string", "id", "INT64", "amount", "INT64"), []*osmiav1.Row{
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT * FROM invoices", cols("tenant_id", "public.tk_string", "id", "INT64", "amount", "INT64"), []*osmiav1.Row{
 				values(str("acme"), i(1), i(100)), values(str("beta"), i(2), i(200)), values(str("acme"), i(11), i(101)),
 			}, false)
 		},

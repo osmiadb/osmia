@@ -241,13 +241,13 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		return s.commitCatalog(ctx, "", []string{sql})
 	case c.Sends(statements.RpcStartJob):
-		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, Tag: s.opts.tag})
+		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: tenantKey(s.opts.tenant), Tag: s.opts.tag})
 		if err != nil {
 			return &statementError{err: rpcError("", err)}
 		}
 		return s.out.done("START JOB " + resp.GetJobId())
 	case c.Sends(statements.RpcControlJob):
-		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: s.opts.tenant}); err != nil {
+		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: tenantKey(s.opts.tenant)}); err != nil {
 			return &statementError{err: rpcError("", err)}
 		}
 		return s.out.done(parsed.Statement.Kind().Name())
@@ -379,14 +379,16 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 		s.tx = transaction{state: txCatalogBuffered}
 		return s.out.done("BEGIN")
 	}
-	tenant := s.opts.tenant
+	tn := tenantKey(s.opts.tenant)
 	if tc.Tenant != nil {
-		if tenant != "" && tenant != tc.Tenant.ID {
+		if tn != nil && tn.GetId() != tc.Tenant.ID {
 			return &statementError{err: errors.New("BEGIN: the tenant ID of FOR TENANT is not the tenant ID of --tenant; give one of them")}
 		}
-		tenant = tc.Tenant.ID
+		// FOR TENANT names no tenant type: the type is the one of --tenant,
+		// and without it the server refuses the tenant, which has no type.
+		tn = &osmiav1.TenantKey{Type: tn.GetType(), Id: tc.Tenant.ID}
 	}
-	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tenantKey(tenant), Tag: s.opts.tag, ReadOnly: tc.ReadOnly})
+	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, Tag: s.opts.tag, ReadOnly: tc.ReadOnly})
 	if err != nil {
 		return &statementError{err: rpcError("BEGIN", err)}
 	}

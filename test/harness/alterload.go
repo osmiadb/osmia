@@ -412,9 +412,9 @@ func (p *planner) altTenantOp(rng *rand.Rand) txOp {
 	case k < 72:
 		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT k, w, n FROM " + altTenantA + " WHERE n >= $p1 ORDER BY k", Params: []Value{Int64Value(startAmount - 20)}}}}
 	case k < 80:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT g, k, w, n FROM " + altTenantA + " WHERE n >= $p1 ORDER BY g, k", Params: []Value{Int64Value(startAmount - 20)}}}}
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT g, k, w, n FROM " + altTenantA + " WHERE n >= $p1 ORDER BY g, k", Params: []Value{Int64Value(startAmount - 20)}}}}
 	default:
-		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT g, count(*) AS c, sum(n) AS s FROM " + altTenantA + " GROUP BY g ORDER BY g"}}}
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT g, count(*) AS c, sum(n) AS s FROM " + altTenantA + " GROUP BY g ORDER BY g"}}}
 	}
 }
 
@@ -919,11 +919,14 @@ func (p *planner) indexStraddle(b string) []txOp {
 }
 
 // altFinalReads returns the Queries that read the tables of the changes
-// after the load.
+// after the load, with CROSS TENANT for the tables with a tenant column.
 func altFinalReads() []txOp {
 	var ops []txOp
-	for _, name := range []string{altNames[0], altNames[1], altTypes, altParent, altChild, altGen, altTenantA, altTenantTypes, altTenantBitmap} {
+	for _, name := range []string{altNames[0], altNames[1], altTypes, altParent, altChild, altGen} {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(name)}})
+	}
+	for _, name := range []string{altTenantA, altTenantTypes, altTenantBitmap} {
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
 	}
 	return ops
 }

@@ -55,7 +55,7 @@ func TestANewLeaderReplacesTheEntryThatTheOldLeaderDidNotCommit(t *testing.T) {
 		c := newSimCluster(t, 2, 3, 3)
 		defer c.close()
 		p1 := c.lead(1)
-		ta, _, shardA, _ := distinctShardTenants(t)
+		ta, _, shardA, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 		g := c.groupOf(shardA)
 
@@ -122,7 +122,7 @@ func TestALeaderThatAPartitionCutOffReadsNothing(t *testing.T) {
 		c := newSimCluster(t, 3, 3, 3)
 		defer c.close()
 		p1 := c.lead(1)
-		ta, _, _, _ := distinctShardTenants(t)
+		ta, _, _, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 
 		c.sim.Isolate(1)
@@ -154,7 +154,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 		c := newSimCluster(t, 6, 3, 3)
 		defer c.close()
 		p1 := c.lead(1)
-		ta, _, shardA, _ := distinctShardTenants(t)
+		ta, _, shardA, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 		c.mustDDL(p1, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
 		n1 := c.nodes[1].n
@@ -202,7 +202,7 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 		c := newSimCluster(t, 7, 3, 3)
 		defer c.close()
 		p1 := c.lead(1)
-		ta, _, shardA, _ := distinctShardTenants(t)
+		ta, _, shardA, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 		n1 := c.nodes[1].n
 		g0 := c.groupOf(shardmap.GlobalID)
@@ -269,7 +269,7 @@ func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) 
 		c := newSimCluster(t, 8, 3, 3)
 		defer c.close()
 		p1 := c.lead(1)
-		ta, tb, shardA, _ := distinctShardTenants(t)
+		ta, tb, shardA, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
 		c.mustExec(p1, tb, "INSERT INTO kv (id, v) VALUES (2, 20)")
 		n1 := c.nodes[1].n
@@ -287,7 +287,7 @@ func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) 
 				t.Fatalf("move the leadership of shard %q to node 2: %v", shardA, err)
 			}
 		}}
-		err := p1.Query(ctx, tenant.Key{}, "SELECT id FROM kv", nil, rows)
+		err := p1.Query(ctx, tenant.Key{}, "CROSS TENANT SELECT id FROM kv", nil, rows)
 		wantLeaderUnavailable(t, "a query across the tenants after one of its shards stopped leading", err)
 		if n1.meta.adj.Load() == nil {
 			t.Fatal("node 1 stopped leading Meta")

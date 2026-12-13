@@ -21,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // coverTable returns the table public.t with the object ID 21:
@@ -43,7 +44,7 @@ func coverTable(t *testing.T) *catalog.Table {
 	nullStr := must(types.NullableOf(str))
 	tbl := catalog.NewTable(21)
 	for _, c := range []catalog.Column{
-		{Name: "tn", Type: str},
+		{Name: "tn", Type: typestest.Tenant(str)},
 		{Name: "id", Type: types.Of(types.Int64)},
 		{Name: "s", Type: nullStr},
 		{Name: "n", Type: types.Of(types.Int64)},
@@ -58,7 +59,7 @@ func coverTable(t *testing.T) *catalog.Table {
 			t.Fatal(err)
 		}
 	}
-	tbl.TenantColumn = 1
+	tbl.TenantColumn, tbl.TenantType = 1, typestest.TenantTypeID
 	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
@@ -126,11 +127,11 @@ func (c coverRun) exec(ten tenant.Key, sql string) {
 // some of them.
 func newCoverRun(t *testing.T) (coverRun, tenant.Key) {
 	t.Helper()
-	x, err := tenant.ForBootstrap("x")
+	x, err := tenant.Parse(typestest.TenantTypeID, "x", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}
-	y, err := tenant.ForBootstrap("y")
+	y, err := tenant.Parse(typestest.TenantTypeID, "y", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -335,7 +335,7 @@ func TestConsumerDDLRunsOnlyInABatchOfDDL(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER c ON ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER c ON ev"))
 			invalid := func(what string, got outcome) {
 				t.Helper()
 				if got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" {

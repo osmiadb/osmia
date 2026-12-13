@@ -294,11 +294,11 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE docs (id INT64, s STRING, tn tk_string, PRIMARY KEY (id), INDEX (s)) TENANT KEY (tn)"),
 	)
-	x, err := tenant.ForBootstrap("x")
+	x, err := tkString(l, "x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	y, err := tenant.ForBootstrap("y")
+	y, err := tkString(l, "y")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,11 +321,11 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 		!types.Equal(got[1][3], str("INDEX")) || !types.Equal(got[1][4], str("s")) {
 		t.Errorf("EXPLAIN in the tenant x = %v, want PRIMARY_KEY () and INDEX s", got)
 	}
-	everyTenant := query(t, l, sql)
+	everyTenant := query(t, l, "CROSS TENANT "+sql)
 	if want := [][]types.Value{row(i64(1)), row(i64(2)), row(i64(4))}; !reflect.DeepEqual(everyTenant.Rows, want) {
 		t.Errorf("the rows of every tenant with s = 'a' = %v, want %v", everyTenant.Rows, want)
 	}
-	explainedAll := query(t, l, "EXPLAIN "+sql)
+	explainedAll := query(t, l, "EXPLAIN CROSS TENANT "+sql)
 	if got := explainedAll.Rows; len(got) != 1 || !types.Equal(got[0][3], str("PRIMARY_KEY")) || got[0][5].Len() != 0 {
 		t.Errorf("EXPLAIN without a tenant = %v, want a read of the whole table by the primary key", got)
 	}

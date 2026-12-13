@@ -590,7 +590,7 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 					want:    []*osmiav1.Row{values(s1("t1"), i(10)), values(s1("t2"), i(11))},
 				},
 			} {
-				cl.checkQueryParamsIn(t, "", q.sql, q.params, q.columns, q.want, false)
+				cl.checkQueryParamsIn(t, "", "CROSS TENANT "+q.sql, q.params, q.columns, q.want, false)
 			}
 			cl.checkIn(t, "t2", "SELECT i.id, i.customer.name AS name, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id) AS n FROM invoices AS i",
 				cols("id", "INT64", "name", "STRING", "n", "Nullable(INT64)"), []*osmiav1.Row{values(i(10), s1("b2"), i(1)), values(i(11), s1("a2"), i(1))}, false)
@@ -722,6 +722,7 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, linkSteps(
+			createTKString,
 			"CREATE TYPE cast_id AS INT64",
 			"CREATE TYPE unnest_id AS INT64",
 			"CREATE TABLE shared_base (id INT64, label STRING, PRIMARY KEY (id)) SHARED",

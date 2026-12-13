@@ -78,8 +78,6 @@
 package bind
 
 import (
-	"fmt"
-
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -267,11 +265,8 @@ type TruncateTable struct {
 	Table Table
 }
 
-// PurgeTenant is a PURGE TENANT.
-type PurgeTenant struct {
-	// Tenant is the tenant ID that the statement names.
-	Tenant *Expr
-}
+// PurgeTenant is a PURGE TENANT of the tenant of the request.
+type PurgeTenant struct{}
 
 // CreateTable is a CREATE TABLE of a table whose name no object has.
 type CreateTable struct {
@@ -334,6 +329,15 @@ type binder struct {
 	tenant    tenant.Key
 	query     bool
 	paginated bool
+	// cross is true while the binder checks a CROSS TENANT query, and
+	// crossTargets counts the objects that the query reads across
+	// tenants: the TENANT KEY tables, the Streams, the DLQs, and the
+	// system views of the tenants.
+	cross        bool
+	crossTargets int
+	// systemViews is true when the statement reads a view of the namespace
+	// system.
+	systemViews bool
 	// returning is true while binding a RETURNING list, which has no UNION.
 	returning bool
 	// deferred holds bare '?' SELECT items keyed by query level until
@@ -494,10 +498,6 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 	full := schema + "." + name.Name.Name
 	if err := b.checkTableAccess(t, full); err != nil {
 		return Table{}, err
-	}
-	if b.paginated && t.HasTenant() && b.tenant == (tenant.Key{}) {
-		//msgcheck:allow full is the qualified name of the table
-		return Table{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a paginated SELECT cannot read the TENANT KEY table %s across tenants; specify a tenant ID on the request", full))
 	}
 	tn := b.tenant
 	if testport.Enabled && testport.Defect(defectIgnoresTenant) {

@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // keyed returns the table with the object ID 7:
@@ -209,7 +210,7 @@ func TestPriority3PrefixWithoutSingleColumnUnique(t *testing.T) {
 func TestEveryTenantTableScansPrimaryKeyUnnarrowed(t *testing.T) {
 	tbl := catalog.NewTable(9)
 	for _, c := range []catalog.Column{
-		{Name: "tenant_id", Type: types.Of(types.Int64)},
+		{Name: "tenant_id", Type: typestest.Tenant(types.Of(types.Int64))},
 		{Name: "id", Type: types.Of(types.Int64)},
 		{Name: "d", Type: types.Of(types.Int64)},
 	} {
@@ -217,7 +218,7 @@ func TestEveryTenantTableScansPrimaryKeyUnnarrowed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tbl.TenantColumn = 1
+	tbl.TenantColumn, tbl.TenantType = 1, typestest.TenantTypeID
 	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
@@ -225,8 +226,8 @@ func TestEveryTenantTableScansPrimaryKeyUnnarrowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, sql := range []string{
-		"SELECT * FROM t WHERE id = 1",
-		"SELECT * FROM t WHERE d = 2 ORDER BY d",
+		"CROSS TENANT SELECT * FROM t WHERE id = 1",
+		"CROSS TENANT SELECT * FROM t WHERE d = 2 ORDER BY d",
 	} {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {

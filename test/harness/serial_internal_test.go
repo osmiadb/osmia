@@ -142,7 +142,7 @@ func purgedKeyRequests() []txOp {
 			markerStepIn("a", 2),
 		}},
 		opPurgedKeyFirst:  key,
-		opPurgedKeyPurge:  {method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}, markerStepIn("a", 4)}},
+		opPurgedKeyPurge:  {method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT"}, markerStepIn("a", 4)}},
 		opPurgedKeySecond: key,
 	}
 }

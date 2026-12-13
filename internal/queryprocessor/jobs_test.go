@@ -20,7 +20,7 @@ import (
 func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.Real{})
 	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE t (tn tk_string, id INT64, s Nullable(STRING), PRIMARY KEY (id)) TENANT KEY (tn)"))
-	tn, err := tenant.ForBootstrap("a")
+	tn, err := tkString(l, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.Real{})
 	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE t (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
-	tn, err := tenant.ForBootstrap("a")
+	tn, err := tkString(l, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,8 +127,8 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE jt (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	e.ddl(step("CREATE TABLE g (id INT64, PRIMARY KEY (id))"))
-	tnStr := tenantsAcrossAllDataShards(e.router.placement, 1)["shard_2"][0]
-	tn, err := tenant.ForBootstrap(tnStr)
+	tnStr := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)["shard_2"][0]
+	tn, err := tkString(e.query, tnStr)
 	if err != nil {
 		t.Fatal(err)
 	}

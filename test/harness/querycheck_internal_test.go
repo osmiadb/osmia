@@ -358,8 +358,8 @@ func tenantQueryRequests() []txOp {
 		{
 			method: MethodExecuteTx,
 			steps: []Step{
-				step(createMarkerTable),
 				step(createTenantType),
+				step(createMarkerTable),
 				step(createTenantMarkerTable),
 				step(createData("tn1", false)),
 				step("CREATE TABLE tn0 (g h_tenant, k INT64, p INT64, PRIMARY KEY (k), LINK pl (p) TO tn1) TENANT KEY (g)"),
@@ -384,9 +384,9 @@ func tenantQueryRequests() []txOp {
 				markerStepIn("tb", 3),
 			},
 		},
-		query("SELECT x.g, x.k AS xk, x.pl.n AS yn FROM tn0 AS x"),
-		query("SELECT x.g, x.k FROM tn0 AS x WHERE EXISTS (SELECT 1 FROM tn1 AS y WHERE y.g = x.g AND y.k = x.k AND y.n = 3)"),
-		query("SELECT x.k FROM tn0 AS x UNION SELECT y.k FROM tn1 AS y"),
+		query("CROSS TENANT SELECT x.g, x.k AS xk, x.pl.n AS yn FROM tn0 AS x"),
+		query("CROSS TENANT SELECT x.g, x.k FROM tn0 AS x WHERE EXISTS (SELECT 1 FROM tn1 AS y WHERE y.g = x.g AND y.k = x.k AND y.n = 3)"),
+		query("CROSS TENANT SELECT x.k FROM tn0 AS x UNION SELECT y.k FROM tn1 AS y"),
 	}
 }
 

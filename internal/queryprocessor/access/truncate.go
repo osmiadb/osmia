@@ -51,9 +51,9 @@ func TruncateTenant(tx Txn, t Table, id tenant.Key) error {
 
 // PurgeTenant returns the delete of PURGE TENANT of the tenant id, for
 // txn.Tx.DeleteRanges: the rows of the tenant in each table with a tenant
-// column, with their index entries and unique entries, the counters of the
-// tenant of the AUTO_INCREMENT columns of those tables, and the idempotency
-// keys of the tenant. The span of the idempotency keys depends on no table,
+// column of its tenant type, with their index entries and unique entries,
+// the counters of the tenant of the AUTO_INCREMENT columns of those tables,
+// and the idempotency keys of the tenant. The span of the idempotency keys depends on no table,
 // so the delete has a range in every catalog.
 func PurgeTenant(id tenant.Key) txn.Ranges { return purge{id: id} }
 
@@ -70,9 +70,11 @@ func TruncateTenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, erro
 }
 
 // PurgeTenantSpans returns the key spans deleted by PURGE TENANT for tenant id
-// across tables: idempotency keys plus, for every tenanted table, table_row,
-// index_entry, unique_entry, ref_key, row_id_map, auto_increment, and
-// row_id_counter.
+// across tables: idempotency keys plus, for every table with a tenant column
+// of the tenant type of id, table_row, index_entry, unique_entry, ref_key,
+// row_id_map, auto_increment, and row_id_counter. The keys of a table hold
+// no tenant type, so a table of another tenant type, whose rows of the same
+// tenant ID are another tenant, has no span.
 func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	s, ok := id.Get()
 	if !ok {
@@ -86,7 +88,7 @@ func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, 
 	spans := []keyspace.Span{idempotency}
 	keepLater := testport.Enabled && testport.Defect(defectPurgeKeepsLaterTables)
 	for _, t := range tables {
-		if !t.HasTenant() {
+		if t.TenantTypeID() != id.TypeID() {
 			continue
 		}
 		ts, err := tenantSpans(t, id)

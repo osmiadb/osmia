@@ -10,8 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // bindInsert binds INSERT INTO <table> [(<column>, ...)] VALUES (...), ...
@@ -258,33 +256,14 @@ func (b *binder) bindTruncateTable(s *syntax.TruncateTable) (Statement, error) {
 	return &TruncateTable{Table: t}, nil
 }
 
-// bindPurgeTenant binds PURGE TENANT <expression>.
+// bindPurgeTenant binds PURGE TENANT [FORCE]. The statement removes the
+// tenant of the request, which exec.Check requires, and names none itself.
+// PURGE TENANT FORCE fails with UNIMPLEMENTED.
 func (b *binder) bindPurgeTenant(s *syntax.PurgeTenant) (Statement, error) {
-	if s.Tenant == nil || s.Force {
-		return nil, notBuilt("this server does not build operand-less PURGE TENANT or FORCE")
+	if s.Force {
+		return nil, notBuilt("this server does not build PURGE TENANT FORCE")
 	}
-	if _, ok := b.tenant.Get(); !ok {
-		return nil, dberr.New(reasons.InvalidRequest, "a transaction without a tenant ID cannot run PURGE TENANT; specify the tenant ID on the request")
-	}
-	x, err := b.tenantID(s.Tenant, "PURGE TENANT")
-	if err != nil {
-		return nil, err
-	}
-	return &PurgeTenant{Tenant: x}, nil
-}
-
-// tenantID checks the expression e, which names a tenant ID in the clause
-// clause of a statement. It reads no column, and has the type STRING, UUID,
-// INT64, or UINT64, as a tenant column does. A NULL fails when the statement runs.
-func (b *binder) tenantID(e syntax.Expr, clause string) (*Expr, error) {
-	x, err := b.compileForParam(e, &scope{}, types.Of(types.String))
-	if err != nil {
-		return nil, err
-	}
-	if !isNull(x.typ) && !tenant.ColumnKind(x.typ.ValueType().Kind()) {
-		return nil, mismatch(e.Pos(), fmt.Sprintf("%s takes a tenant ID of the type STRING, UUID, INT64, or UINT64, and the expression has the type %s", clause, x.typ))
-	}
-	return x, nil
+	return &PurgeTenant{}, nil
 }
 
 // paramUnnest reports whether the query q gives one row for each element of

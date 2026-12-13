@@ -397,15 +397,27 @@ func (c *client) control(t *testing.T, req *osmiav1.ControlRequest) outcome {
 	return record(t, "Control", res, err)
 }
 
-// bootstrapTenantType is the name of the tenant type of every table with a
-// tenant column that the tests create.
-const bootstrapTenantType = "public._bootstrap_tenant"
-
-// tenantKey returns the tenant of a request with the tenant ID id, or nil
-// for an empty id: the request then has no tenant.
+// tenantKey returns the tenant of a request with the tenant id, or nil for
+// an empty id: the request then has no tenant. id is a tenant ID of the
+// tenant type tk_string, the tenant type of most tables with a tenant column
+// that the tests create, or <type>/<tenant ID>, which ofType gives, for
+// another tenant type: no tenant ID has a '/'.
 func tenantKey(id string) *osmiav1.TenantKey {
+	if typ, tn, ok := strings.Cut(id, "/"); ok {
+		return typedTenantKey(typ, tn)
+	}
+	return typedTenantKey("tk_string", id)
+}
+
+// ofType returns the tenant of the tenant ID id of the tenant type typ, in
+// the form that tenantKey and the helpers that take a tenant take.
+func ofType(typ, id string) string { return typ + "/" + id }
+
+// typedTenantKey returns the tenant of a request with the tenant ID id of the
+// tenant type typ, or nil for an empty id.
+func typedTenantKey(typ, id string) *osmiav1.TenantKey {
 	if id == "" {
 		return nil
 	}
-	return &osmiav1.TenantKey{Type: bootstrapTenantType, Id: id}
+	return &osmiav1.TenantKey{Type: typ, Id: id}
 }

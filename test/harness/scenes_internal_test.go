@@ -118,11 +118,10 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 		plainInsert  = "INSERT INTO t0 (k, w, b, n) VALUES (1, 'w', NULL, 100)"
 		marker       = "INSERT INTO " + markerTable + " (id) VALUES (1)"
 	)
-	// purge returns a batch without a tenant ID that purges the tenant tn.
-	purge := func(w, invoked, ended int, tn string) Op {
-		op := txOpOf(w, 0, invoked, ended, OK, "", "PURGE TENANT $p1", marker)
-		op.Request.Steps[0].Params = []Value{StringValue(tn)}
-		return op
+	// purge returns a batch that purges the tenant of its request, which in
+	// gives it.
+	purge := func(w, invoked, ended int) Op {
+		return txOpOf(w, 0, invoked, ended, OK, "", "PURGE TENANT", marker)
 	}
 	// in returns the batch of txOpOf with the tenant ID tn, and the counts
 	// counts of its statements when it succeeded.
@@ -160,11 +159,11 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 			in("a", nil, txOpOf(0, 0, 0, 1, Fail, "INVALID_REQUEST", plainInsert)),
 		}, Scenes{SceneTenantSharedRejected: 1}},
 		{"a purge that overlaps writes of its tenant", []Op{
-			in("a", nil, purge(0, 0, 3, "a")),
+			in("a", nil, purge(0, 0, 3)),
 			in("a", []uint64{1, 1}, txOpOf(1, 0, 1, 2, OK, "", tenantUpdate, marker)),
 		}, Scenes{ScenePurgeAndWrites: 1}},
 		{"no purge and writes of one tenant: another tenant, and one after the other", []Op{
-			in("b", nil, purge(0, 0, 3, "b")),
+			in("b", nil, purge(0, 0, 3)),
 			in("a", []uint64{1, 1}, txOpOf(1, 0, 4, 5, OK, "", tenantUpdate, marker)),
 			in("b", []uint64{1, 1}, txOpOf(1, 0, 6, 7, OK, "", tenantUpdate, marker)),
 		}, Scenes{}},

@@ -238,6 +238,8 @@ func TestSQLRefusesAnErrorInTheArguments(t *testing.T) {
 		"a format":               {args: []string{"--format", "csv"}},
 		"OSMIA_FORMAT":           {env: []string{"OSMIA_FORMAT=csv"}},
 		"a flag twice":           {args: []string{"--tenant", "a", "--tenant", "b"}},
+		"a tenant with no type":  {args: []string{"--tenant", "acme"}},
+		"a tenant with no ID":    {args: []string{"--tenant", "tk_string:"}},
 		"an address with a host": {args: []string{"--addr", "10.0.0.1:7600"}},
 		"an address":             {args: []string{"--addr", "nowhere"}},
 		"-c with no value":       {args: []string{"-c"}},
@@ -286,7 +288,7 @@ func TestSQLRefusesATransactionStatementThatDoesNotFit(t *testing.T) {
 		"ROLLBACK with no transaction": {"-c", "ROLLBACK"},
 		"BEGIN FOR with no tenant":     {"-c", "BEGIN FOR"},
 		"BEGIN with another word":      {"-c", "BEGIN TRANSACTION"},
-		"two tenant IDs":               {"--tenant", "tenant_1", "-c", "BEGIN FOR TENANT 'tenant_2'"},
+		"two tenant IDs":               {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT 'tenant_2'"},
 		"a file that does not exist":   {"-f", "missing.sql"},
 	} {
 		t.Run(name, func(t *testing.T) {

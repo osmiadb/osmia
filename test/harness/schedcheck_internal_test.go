@@ -175,7 +175,7 @@ func TestScheduledChecksReportACancelOfAnInvalidReceipt(t *testing.T) {
 
 	h = goodScheduledHistory(t)
 	h.commits[4].more = []logentry.Mutation{purgeRange(t, schedID, tenantA)}
-	h.ops[opSchedCancel].Request.Steps = []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tenantA)}}}
+	h.ops[opSchedCancel].Request.Steps = []Step{{SQL: "PURGE TENANT"}}
 	h.ops[opSchedIgnored].Request.Steps = []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(receiptOf(t, evNamed))}}}
 	h.ops[opSchedReadScheduled].Response = &Response{Results: []StepResult{scheduledResult(t)}}
 	h.ops[opSchedReadVisible].Response = &Response{Results: []StepResult{readResult()}}

@@ -392,10 +392,10 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 			}
 		}
 
-		// PURGE TENANT 'a' clears Tenant A's data and idempotency record only.
+		// PURGE TENANT of the tenant a clears Tenant A's data and idempotency record only.
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
 			Tenant: tenantKey("a"),
-			Steps:  []*osmiav1.SqlStep{{Sql: "PURGE TENANT 'a'"}},
+			Steps:  []*osmiav1.SqlStep{{Sql: "PURGE TENANT"}},
 		})
 
 		// Tenant A now executes freshly (re-inserts row 1 without replay).
@@ -405,7 +405,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 		}
 		// Meta DDL, Shard 0 shared DML, and Tenant B still replay untouched.
 		if !ddlReplayed() {
-			t.Fatal("Meta DDL resend after PURGE TENANT 'a' lost its replay record")
+			t.Fatal("Meta DDL resend after PURGE TENANT of the tenant a lost its replay record")
 		}
 		for _, tc := range []struct {
 			name string
@@ -416,7 +416,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 		} {
 			res := mustExecTx(t, env.client, tc.req)
 			if !res.GetReplayed() {
-				t.Fatalf("%s resend after PURGE TENANT 'a' lost its replay record", tc.name)
+				t.Fatalf("%s resend after PURGE TENANT of the tenant a lost its replay record", tc.name)
 			}
 		}
 	})

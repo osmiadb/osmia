@@ -152,10 +152,9 @@ func (s waitHook) Wait(lsn logentry.LSN) <-chan struct{} {
 // the Journal; the commit comes while the request waits for the ticket of
 // the tenant write.
 func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing.T) {
-	tn, err := tenant.ForBootstrap("acme")
-	if err != nil {
-		t.Fatalf("tenant.Parse: %v", err)
-	}
+	// tn is the tenant acme in the catalog of the shards of each run, which
+	// the run sets.
+	var tn tenant.Key
 	// Each read returns the lim of the SHARED row and the number of the
 	// tenant rows.
 	reads := []struct {
@@ -212,6 +211,10 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 					},
 				})
 				t.Cleanup(log.release)
+				var err error
+				if tn, err = tkString(tProc, "acme"); err != nil {
+					t.Fatal(err)
+				}
 				tenantWrite := func(ctx context.Context) error {
 					_, err := executeTx(tProc, ctx, tn, []Step{
 						{SQL: "SELECT lim FROM plans WHERE id = 1"},
@@ -272,11 +275,11 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 // Data Shard after the first snapshot, and on Shard 0 at its catch-up, at the
 // same LSN, so both have the same catalog version.
 func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *testing.T) {
-	tn, err := tenant.ForBootstrap("acme")
+	gProc, tProc, router := startTwoShardHarness(t, nil)
+	tn, err := tkString(tProc, "acme")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}
-	gProc, tProc, router := startTwoShardHarness(t, nil)
 	alter := Step{SQL: "ALTER TABLE plans ADD COLUMN extra INT64 DEFAULT 7"}
 	var newVer logentry.LSN
 	var caughtUp bool

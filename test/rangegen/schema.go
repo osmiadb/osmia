@@ -266,12 +266,14 @@ type Cluster struct {
 }
 
 // NewCluster builds a deterministic relational Cluster for seed and mode.
-func NewCluster(seed uint64, mode Mode) *Cluster {
+// typeID is the object ID of the tenant type TenantType of the database,
+// which places the tenants of a ModeTenanted Cluster in their buckets.
+func NewCluster(seed uint64, mode Mode, typeID uint64) *Cluster {
 	r := rand.New(rand.NewPCG(seed+17, seed*31+97))
 	hasTenant := mode == ModeTenanted
 	var tc TenantCluster
 	if hasTenant {
-		tc = SynthesizeTenantCluster(seed)
+		tc = SynthesizeTenantCluster(seed, typeID)
 	}
 
 	// Rotate scalar kinds deterministically across seeds so Int64, String, and
@@ -288,7 +290,7 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 		if !hasTenant {
 			return cols, -1
 		}
-		return append([]ColumnDef{{Name: "tn", Kind: String, IsTenant: true, NominalType: tenantType}}, cols...), 0
+		return append([]ColumnDef{{Name: "tn", Kind: String, IsTenant: true, NominalType: TenantType}}, cols...), 0
 	}
 
 	// 1. Parent + Self-LINK table p.
@@ -426,13 +428,13 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 	}
 }
 
-// tenantType is the tenant type of the tenant column tn.
-const tenantType = "rg_tenant"
+// TenantType is the tenant type of the tenant column tn.
+const TenantType = "rg_tenant"
 
 // CreateDDL returns the CREATE TYPE and CREATE TABLE statements in dependency order.
 func (c *Cluster) CreateDDL() []string {
 	out := make([]string, 0, len(c.TableOrder)+2)
-	out = append(out, "CREATE TYPE p_id AS INT64", "CREATE TENANT TYPE IF NOT EXISTS "+tenantType+" AS STRING")
+	out = append(out, "CREATE TYPE p_id AS INT64", "CREATE TENANT TYPE IF NOT EXISTS "+TenantType+" AS STRING")
 	for _, name := range c.TableOrder {
 		out = append(out, c.Tables[name].CreateSQL())
 	}
@@ -446,7 +448,7 @@ func (c *Cluster) DropDDL() []string {
 	for i := len(c.TableOrder) - 1; i >= 0; i-- {
 		out = append(out, "DROP TABLE IF EXISTS "+c.TableOrder[i])
 	}
-	out = append(out, "DROP TYPE IF EXISTS p_id", "DROP TYPE IF EXISTS "+tenantType)
+	out = append(out, "DROP TYPE IF EXISTS p_id", "DROP TYPE IF EXISTS "+TenantType)
 	return out
 }
 

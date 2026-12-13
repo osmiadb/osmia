@@ -187,7 +187,7 @@ func (s *state) context(t *testing.T, tn string) *Context {
 	var id tenant.Key
 	if tn != "" {
 		var err error
-		if id, err = tenant.ForBootstrap(tn); err != nil {
+		if id, err = tenant.Parse(typestest.TenantTypeID, tn, "the tenant ID"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -469,7 +469,7 @@ func TestTheTenantsOfATableAddUpToTheTable(t *testing.T) {
 // reader passes. A transaction without one, and a view of another rule,
 // see each row.
 func TestATransactionWithATenantIDSeesTheRowsOfItsTenant(t *testing.T) {
-	a, err := tenant.ForBootstrap("a")
+	a, err := tenant.Parse(typestest.TenantTypeID, "a", "the tenant ID")
 	if err != nil {
 		t.Fatal(err)
 	}

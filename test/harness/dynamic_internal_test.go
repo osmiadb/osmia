@@ -610,3 +610,20 @@ func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 		t.Error("no Transaction got a cut")
 	}
 }
+
+// TestRenameAfterCancelRenamesTheEmitsAfterACancel checks the statements
+// that the serial run sends for a Transaction that cancels an event and
+// emits another with its name: the EMIT after the CANCEL takes another name,
+// and the EMIT before it and the request of the run stay.
+func TestRenameAfterCancelRenamesTheEmitsAfterACancel(t *testing.T) {
+	emit := "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE"
+	params := []Value{StringValue("t"), BytesValue([]byte("x")), NullValue(), StringValue("n")}
+	steps := []Step{{SQL: emit, Params: params}, {SQL: "CANCEL $p1", Params: []Value{StringValue("r")}}, {SQL: emit, Params: params}}
+	got := renameAfterCancel(steps)
+	if *got[0].Params[3].String != "n" || *got[2].Params[3].String != "n"+serialSuffix {
+		t.Errorf("the names are %s and %s, want n and n%s", *got[0].Params[3].String, *got[2].Params[3].String, serialSuffix)
+	}
+	if *steps[2].Params[3].String != "n" {
+		t.Errorf("renameAfterCancel changed the request of the run")
+	}
+}

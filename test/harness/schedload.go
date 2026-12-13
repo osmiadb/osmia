@@ -51,11 +51,10 @@ import (
 // each EMIT with a name of eventNames the result of the run. A CANCEL
 // cancels only events without a name, or the event with a name of its own
 // of its Transaction, for the same reason: the serial run leaves out each
-// CANCEL, whose receipt names an event of the run. In the serial run, the
-// second EMIT with the name of its own emits nothing, as ON CONFLICT IGNORE
-// says, and the event of the first holds the name in place of the event of
-// the second: the checks do not compare the result of an EMIT with
-// RETURNING.
+// CANCEL, whose receipt names an event of the run. The serial run gives the
+// second EMIT with the name of its own another name (renameAfterCancel), so
+// that it emits its event as in the run, and the checks do not compare the
+// result of an EMIT with RETURNING.
 //
 // The setup emits an event with the first name to the Stream of the
 // scheduled events, for no tenant and for each tenant (setupEvents). Before

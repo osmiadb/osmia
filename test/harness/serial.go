@@ -47,7 +47,8 @@ import (
 // or of the Consumers, and the checks do not compare the result of an EMIT
 // with RETURNING. A CANCEL of the load cancels only an event without a name,
 // or an event with a name of its own of its transaction, which then emits
-// another event with the name and RETURNING, and an event with a name stays
+// another event with the name and RETURNING, and which the serial run sends
+// with another name (renameAfterCancel), and an event with a name stays
 // scheduled for an hour or more, so each other EMIT with a name gives the
 // result of the run.
 

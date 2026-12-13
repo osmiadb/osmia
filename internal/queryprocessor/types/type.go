@@ -507,8 +507,7 @@ func (t Type) GiveFieldIDs(last FieldID) (Type, FieldID, error) {
 }
 
 // String returns the name of t in SQL, such as "DECIMAL(12, 2)",
-// "TIMESTAMP('Asia/Tokyo')", "public.task_id", or "Struct(id INT64,
-// name Nullable(STRING))".
+// "public.task_id", or "Struct(id INT64, name Nullable(STRING))".
 // A statement can write the type with this name. A part without a type is
 // "NULL", and a field without a name has only its type.
 func (t Type) String() string {

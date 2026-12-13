@@ -58,3 +58,13 @@ func timestamp(t testing.TB, s string) Timestamp {
 // isReason reports whether a wanted result of a test is the reason of an
 // error.
 func isReason(s string) bool { return s == "INVALID_VALUE" || s == "VALUE_OUT_OF_RANGE" }
+
+// date returns the Date of the text YYYY-MM-DD.
+func date(t testing.TB, s string) Date {
+	t.Helper()
+	d, err := ParseDate(s)
+	if err != nil {
+		t.Fatalf("ParseDate(%q): %v", s, err)
+	}
+	return d
+}

@@ -16,7 +16,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/jsonvalue"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -39,7 +38,6 @@ var (
 	dateT     = types.Of(types.Date)
 	intervalT = types.Of(types.Interval)
 	jsonT     = types.Of(types.JSON)
-	tsTokyo   = types.TimestampIn(must(timeval.LoadZone("Asia/Tokyo")))
 )
 
 // must returns v, and panics when err is not nil.
@@ -115,7 +113,8 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"a large FLOAT64 to STRING", float64T, stringT, types.Float64Value(1e21), types.StringValue("1e+21"), ok},
 		{"a UUID to STRING", uuidT, stringT, text(t, uuidT, "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), types.StringValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), ok},
 		{"a TIMESTAMP to STRING", tsT, stringT, instant, types.StringValue("2026-01-14T15:00:00.000000Z"), ok},
-		{"a TIMESTAMP in a time zone to STRING", tsTokyo, stringT, instant, types.StringValue("2026-01-15T00:00:00.000000+09:00"), ok},
+		{"the first TIMESTAMP to STRING with a year of 4 digits", tsT, stringT, text(t, tsT, "0001-01-01T00:00:00Z"), types.StringValue("0001-01-01T00:00:00.000000Z"), ok},
+		{"the last TIMESTAMP to STRING in UTC", tsT, stringT, text(t, tsT, "9999-12-31T23:59:59.999999Z"), types.StringValue("9999-12-31T23:59:59.999999Z"), ok},
 		{"a DATE to STRING", dateT, stringT, text(t, dateT, "2026-01-15"), types.StringValue("2026-01-15"), ok},
 		{"an INTERVAL to STRING", intervalT, stringT, text(t, intervalT, "-90 minutes"), types.StringValue("-1 hour -30 minutes"), ok},
 
@@ -129,7 +128,9 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"a STRING to FLOAT64", stringT, float64T, types.StringValue("1.5e2"), types.Float64Value(150), ok},
 		{"a STRING of a UUID in uppercase", stringT, uuidT, types.StringValue("0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091"), types.Value{}, invalid},
 		{"a STRING of a TIMESTAMP without an offset", stringT, tsT, types.StringValue("2026-01-15T00:00:00"), types.Value{}, invalid},
-		{"a STRING of a time in a time zone", stringT, tsTokyo, types.StringValue("2026-01-15T00:00:00"), instant, ok},
+		{"a STRING of a TIMESTAMP with an offset", stringT, tsT, types.StringValue("2026-01-15T00:00:00+09:00"), instant, ok},
+		{"a STRING of a TIMESTAMP before the range", stringT, tsT, types.StringValue("0000-12-31T23:59:59Z"), types.Value{}, outOfRange},
+		{"a STRING of a TIMESTAMP with a year of 5 digits", stringT, tsT, types.StringValue("10000-01-01T00:00:00+09:00"), types.Value{}, invalid},
 		{"a STRING of a DATE that does not exist", stringT, dateT, types.StringValue("2026-02-30"), types.Value{}, invalid},
 		{"a STRING of an INTERVAL too long", stringT, intervalT, types.StringValue("3652501 days"), types.Value{}, outOfRange},
 		{"a STRING to BYTES", stringT, bytesT, types.StringValue("é"), types.BytesValue("é"), ok},
@@ -142,11 +143,7 @@ func TestCastConvertsEachValueByItsRule(t *testing.T) {
 		{"a JSON to STRING", jsonT, stringT, types.JSONValue(`{"a":"x"}`), types.StringValue(`{"a":"x"}`), ok},
 		{"a JSON to BYTES", jsonT, bytesT, types.JSONValue(`"x"`), types.BytesValue(`"x"`), ok},
 
-		{"a TIMESTAMP to the DATE of its time zone", tsTokyo, dateT, instant, text(t, dateT, "2026-01-15"), ok},
-		{"a TIMESTAMP to the DATE in UTC", tsT, dateT, instant, text(t, dateT, "2026-01-14"), ok},
-		{"the last TIMESTAMP to a DATE after 9999", tsTokyo, dateT, text(t, tsT, "9999-12-31T23:59:59.999999Z"), types.Value{}, outOfRange},
-		{"a DATE to the start of the day in a time zone", dateT, tsTokyo, text(t, dateT, "2026-01-15"), instant, ok},
-		{"a TIMESTAMP to another time zone", tsT, tsTokyo, instant, instant, ok},
+		{"a TIMESTAMP to TIMESTAMP", tsT, tsT, instant, instant, ok},
 	}
 	for _, c := range cases {
 		f, _, err := cast.Compile(c.from, c.to)
@@ -176,6 +173,8 @@ func TestCastRefusesThePairsWithoutAConversion(t *testing.T) {
 		{bytesT, int64T},
 		{uuidT, bytesT},
 		{dateT, intervalT},
+		{tsT, dateT},
+		{dateT, tsT},
 		{intervalT, int64T},
 		{int64T, jsonT},
 		{arrayT(int64T), arrayT(uint64T)},
@@ -234,7 +233,7 @@ func TestCastGivesANullableTypeWhereItCanGiveNull(t *testing.T) {
 		{types.Type{}, dateT, nullable(dateT)},
 		{int64T, nullable(stringT), nullable(stringT)},
 		{jsonT, int64T, nullable(int64T)},
-		{jsonT, tsTokyo, nullable(tsTokyo)},
+		{jsonT, tsT, nullable(tsT)},
 		{jsonT, stringT, stringT},
 		{jsonT, bytesT, bytesT},
 		{jsonT, jsonT, jsonT},
@@ -318,7 +317,7 @@ func TestCastOfAStructOrAMapToJSON(t *testing.T) {
 		types.Field{Name: "s", Type: stringT},
 		types.Field{Name: "b", Type: bytesT},
 		types.Field{Name: "n", Type: typestest.Nullable(decimalT(5, 2))},
-		types.Field{Name: "a", Type: arrayT(tsTokyo)},
+		types.Field{Name: "a", Type: arrayT(tsT)},
 		types.Field{Name: "j", Type: jsonT},
 		types.Field{Name: "f", Type: float64T},
 		types.Field{Name: "m", Type: mapT(stringT, intervalT)},
@@ -331,7 +330,7 @@ func TestCastOfAStructOrAMapToJSON(t *testing.T) {
 		types.JSONValue(`{"x":[1.10]}`), types.Float64Value(1e21), m, types.Uint64Value(math.MaxUint64), types.Null(),
 	})
 	got, err := cast.ToJSON(v, row)
-	want := `{"a":["2026-01-15T00:00:00.000000+09:00"],"b":"AP8=","f":1e+21,"j":{"x":[1.10]},"m":{"y":"0 seconds","z":"1 day"},"n":1.50,"s":"é\"\n","t":null,"u":18446744073709551615}`
+	want := `{"a":["2026-01-14T15:00:00.000000Z"],"b":"AP8=","f":1e+21,"j":{"x":[1.10]},"m":{"y":"0 seconds","z":"1 day"},"n":1.50,"s":"é\"\n","t":null,"u":18446744073709551615}`
 	if err != nil || got != want {
 		t.Errorf("ToJSON = %s, %v, want %s", got, err, want)
 	}
@@ -381,7 +380,7 @@ func TestCastOfJSONToAType(t *testing.T) {
 		{`["AP8"]`, arrayT(bytesT), types.Value{}, invalid},
 		{`["AP9="]`, arrayT(bytesT), types.Value{}, invalid},
 		{`["AP8=\n"]`, arrayT(bytesT), types.Value{}, invalid},
-		{`["2026-01-15T00:00:00"]`, arrayT(tsTokyo), types.ArrayValue([]types.Value{text(t, tsT, "2026-01-14T15:00:00Z")}), ok},
+		{`["2026-01-15T00:00:00+09:00"]`, arrayT(tsT), types.ArrayValue([]types.Value{text(t, tsT, "2026-01-14T15:00:00Z")}), ok},
 		{`["2026-01-15T00:00:00"]`, arrayT(tsT), types.Value{}, invalid},
 		{`["2026-02-30"]`, arrayT(dateT), types.Value{}, invalid},
 		{`["1 day", "-3652500 days"]`, arrayT(intervalT), types.ArrayValue([]types.Value{text(t, intervalT, "1 day"), text(t, intervalT, "-3652500 days")}), ok},
@@ -421,7 +420,8 @@ func TestCastOfJSONToAType(t *testing.T) {
 		{`0.1`, float64T, types.Float64Value(0.1), ok},
 		{`1e400`, float64T, types.Value{}, outOfRange},
 		{`"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"`, uuidT, text(t, uuidT, "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), ok},
-		{`"2026-01-15T00:00:00"`, tsTokyo, text(t, tsT, "2026-01-14T15:00:00Z"), ok},
+		{`"2026-01-15T00:00:00+09:00"`, tsT, text(t, tsT, "2026-01-14T15:00:00Z"), ok},
+		{`"2026-01-15T00:00:00"`, tsT, types.Value{}, invalid},
 		{`"2026-02-30"`, dateT, types.Value{}, invalid},
 		{`"1 day"`, intervalT, text(t, intervalT, "1 day"), ok},
 		{`1`, intervalT, types.Value{}, invalid},

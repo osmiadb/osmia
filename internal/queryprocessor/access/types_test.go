@@ -53,15 +53,11 @@ func tableOf(t testing.TB, id catalog.ObjectID, columns []types.Type, pk ...int)
 // in each other.
 func everyType(t testing.TB, id catalog.ObjectID) Table {
 	t.Helper()
-	tokyo, err := timeval.LoadZone("Asia/Tokyo")
-	if err != nil {
-		t.Fatal(err)
-	}
 	nullString := typestest.Nullable(types.Of(types.String))
 	columns := []types.Type{
 		types.Of(types.Int64),
 		types.Of(types.Bool), types.Of(types.Uint64), types.Of(types.Float64), decimalOf(12, 2), decimalOf(38, 0), decimalOf(38, 38),
-		types.Of(types.String), types.Of(types.Bytes), types.Of(types.UUID), types.TimestampIn(tokyo), types.Of(types.Timestamp),
+		types.Of(types.String), types.Of(types.Bytes), types.Of(types.UUID), types.Of(types.Timestamp),
 		types.Of(types.Date), types.Of(types.Interval), types.Of(types.JSON), typestest.Nullable(types.Of(types.JSON)),
 		arrayOf(structOf(types.Field{Name: "x", Type: types.Of(types.Int64)}, types.Field{Name: "y", Type: nullString})),
 		mapOf(types.Of(types.String), arrayOf(types.Of(types.Int64))),

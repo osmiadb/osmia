@@ -259,7 +259,7 @@ func TestSessionSendsABeginCatalogInOneExecuteCatalogTx(t *testing.T) {
 	}
 
 	rec.calls = nil
-	run("BEGIN CATALOG", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "CREATE TABLE h (id INT64, v Struct(a public.money, b DECIMAL(38, 2)), w Nullable(TIMESTAMP('UTC')), PRIMARY KEY (id))", "ROLLBACK")
+	run("BEGIN CATALOG", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "CREATE TABLE h (id INT64, v Struct(a public.money, b DECIMAL(38, 2)), w Nullable(TIMESTAMP), PRIMARY KEY (id))", "ROLLBACK")
 	if len(rec.calls) != 0 || s.inTx() {
 		t.Fatalf("ROLLBACK sent %v, in a transaction %v", rec.calls, s.inTx())
 	}

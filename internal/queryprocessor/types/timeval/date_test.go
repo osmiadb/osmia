@@ -153,12 +153,12 @@ func TestDateStart(t *testing.T) {
 		got, err := d.Start(zone(t, tt.zone))
 		if isReason(tt.want) {
 			if reason(err) != tt.want {
-				t.Errorf("Start(%s, %q) = %s, %v, want %s", tt.date, tt.zone, got.Format(Zone{}), err, tt.want)
+				t.Errorf("Start(%s, %q) = %s, %v, want %s", tt.date, tt.zone, got.Format(), err, tt.want)
 			}
 			continue
 		}
 		if err != nil || got.Micros() != micros(t, tt.want) {
-			t.Errorf("Start(%s, %q) = %s, %v, want %s", tt.date, tt.zone, got.Format(Zone{}), err, tt.want)
+			t.Errorf("Start(%s, %q) = %s, %v, want %s", tt.date, tt.zone, got.Format(), err, tt.want)
 		}
 	}
 }

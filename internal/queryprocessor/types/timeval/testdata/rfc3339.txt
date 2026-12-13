@@ -1,6 +1,6 @@
 # The examples of RFC 3339, section 5.8, and what ParseTimestamp makes of
-# each: the instant, as Format writes it without a time zone, or the reason
-# of the error. See README.md.
+# each: the instant, as Format writes it, or the reason of the error. See
+# README.md.
 1985-04-12T23:20:50.52Z	1985-04-12T23:20:50.520000Z
 1996-12-19T16:39:57-08:00	1996-12-20T00:39:57.000000Z
 1990-12-31T23:59:60Z	INVALID_VALUE

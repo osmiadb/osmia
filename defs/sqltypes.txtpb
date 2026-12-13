@@ -106,7 +106,6 @@ types {
 types {
   name: "TIMESTAMP"
   forms: "TIMESTAMP"
-  forms: "TIMESTAMP('<tz>')"
   description: "An instant (`0001-01-01T00:00:00Z` to `9999-12-31T23:59:59.999999Z`, in microseconds)"
   equality: true
   order: true

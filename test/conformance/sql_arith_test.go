@@ -167,8 +167,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				{arithT0 + " - INTERVAL '30 minutes'", "TIMESTAMP", timestampValue(arithInstant-1800, 0)},
 				{"TIMESTAMP '2026-01-16T00:00:00Z' - " + arithT0, "INTERVAL", intervalValue(86400, 0)},
 				{arithT0 + " - TIMESTAMP '2026-01-16T00:00:00.5Z'", "INTERVAL", intervalValue(-86400, -500000000)},
-				{"CAST(" + arithT0 + " AS TIMESTAMP('Asia/Tokyo')) + INTERVAL '1 hour'", "TIMESTAMP('Asia/Tokyo')", timestampValue(arithInstant+3600, 0)},
-				{"CAST(CAST(" + arithT0 + " AS TIMESTAMP('Asia/Tokyo')) - INTERVAL '1 hour' AS STRING)", "STRING", stringValue("2026-01-15T08:00:00.000000+09:00")},
+				{"CAST(" + arithT0 + " - INTERVAL '1 hour' AS STRING)", "STRING", stringValue("2026-01-14T23:00:00.000000Z")},
 				{"DATE '2026-01-15' + INTERVAL '2 days'", "DATE", dateValue(2026, 1, 17)},
 				{"DATE '2026-01-15' + INTERVAL '-1 day'", "DATE", dateValue(2026, 1, 14)},
 				{"DATE '2026-03-01' - INTERVAL '24 hours'", "DATE", dateValue(2026, 2, 28)},
@@ -216,13 +215,13 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 			// The operators on the values of columns and parameters. A row
 			// of NULL gives NULL for each.
 			cl.execDDL(t, sqlStep("CREATE TABLE nums (id INT64, i Nullable(INT64), u Nullable(UINT64), d Nullable(DECIMAL(12, 2)), f Nullable(FLOAT64), "+
-				"ts Nullable(TIMESTAMP('Asia/Tokyo')), dt Nullable(DATE), iv Nullable(INTERVAL), PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO nums (id, i, u, d, f, ts, dt, iv) VALUES (1, 7, 7, 10.25, 2.5, '2026-01-15T09:00:00', '2026-01-15', '1 day'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
+				"ts Nullable(TIMESTAMP), dt Nullable(DATE), iv Nullable(INTERVAL), PRIMARY KEY (id))"))
+			cl.batch(t, sqlStep("INSERT INTO nums (id, i, u, d, f, ts, dt, iv) VALUES (1, 7, 7, 10.25, 2.5, '2026-01-15T09:00:00+09:00', '2026-01-15', '1 day'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
 			const selectNums = "SELECT id, -i AS a, i * CAST($p1 AS INT64) AS b, 2 * u AS c, d * 1.08 AS e, d * CAST($p2 AS DECIMAL(12, 1)) AS p, -d AS g, f / 2 AS h, ts + iv AS k, dt - iv AS m, iv * i AS n, abs(i - 10) AS o FROM nums ORDER BY id"
 			numsColumns := []*osmiav1.Column{
 				{Name: "id", Type: int64Type}, {Name: "a", Type: "Nullable(INT64)"}, {Name: "b", Type: "Nullable(INT64)"}, {Name: "c", Type: "Nullable(UINT64)"},
 				{Name: "e", Type: "Nullable(DECIMAL(38, 4))"}, {Name: "p", Type: "Nullable(DECIMAL(38, 3))"}, {Name: "g", Type: "Nullable(DECIMAL(12, 2))"},
-				{Name: "h", Type: "Nullable(FLOAT64)"}, {Name: "k", Type: "Nullable(TIMESTAMP('Asia/Tokyo'))"}, {Name: "m", Type: "Nullable(DATE)"},
+				{Name: "h", Type: "Nullable(FLOAT64)"}, {Name: "k", Type: "Nullable(TIMESTAMP)"}, {Name: "m", Type: "Nullable(DATE)"},
 				{Name: "n", Type: "Nullable(INTERVAL)"}, {Name: "o", Type: "Nullable(INT64)"},
 			}
 			null := nullValue()
@@ -249,7 +248,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 			cl.batch(t, sqlStep("UPDATE nums SET d = round(d / 4, 2), i = i + 1, u = u * 2, f = f - 0.5, ts = ts + INTERVAL '1 hour', dt = dt + INTERVAL '1 day', iv = iv / 2"))
 			cl.checkBoth(t, "SELECT d, i, u, f, ts, dt, iv FROM nums ORDER BY id", nil, []*osmiav1.Column{
 				{Name: "d", Type: "Nullable(DECIMAL(12, 2))"}, {Name: "i", Type: "Nullable(INT64)"}, {Name: "u", Type: "Nullable(UINT64)"}, {Name: "f", Type: "Nullable(FLOAT64)"},
-				{Name: "ts", Type: "Nullable(TIMESTAMP('Asia/Tokyo'))"}, {Name: "dt", Type: "Nullable(DATE)"}, {Name: "iv", Type: "Nullable(INTERVAL)"},
+				{Name: "ts", Type: "Nullable(TIMESTAMP)"}, {Name: "dt", Type: "Nullable(DATE)"}, {Name: "iv", Type: "Nullable(INTERVAL)"},
 			}, []*osmiav1.Row{
 				values(decimalValue("2.56"), int64Value(8), uint64Value(14), float64Value(2), timestampValue(arithInstant+3600, 0), dateValue(2026, 1, 16), intervalValue(43200, 0)),
 				values(null, null, null, null, null, null, null),

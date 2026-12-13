@@ -175,15 +175,15 @@ const (
 	// DECIMAL with 38 digits, and the largest of the scales of the two
 	// operands and 9.
 	ResultRule_RESULT_RULE_DECIMAL_DIVIDE ResultRule = 8
-	// `TIMESTAMP`
-	// TIMESTAMP in the time zone of the type of the first operand.
-	ResultRule_RESULT_RULE_TIMESTAMP_OF_FIRST ResultRule = 9
 	// `Array(K)`
 	// An Array of the type of the keys of the Map of the first argument.
 	ResultRule_RESULT_RULE_KEYS ResultRule = 10
 	// `T`
 	// The type of the first argument without Nullable.
 	ResultRule_RESULT_RULE_NON_NULL ResultRule = 11
+	// same type as the second argument
+	// The type of the second argument.
+	ResultRule_RESULT_RULE_SECOND_ARGUMENT ResultRule = 12
 )
 
 // Enum value maps for ResultRule.
@@ -198,23 +198,23 @@ var (
 		6:  "RESULT_RULE_DECIMAL_ADD",
 		7:  "RESULT_RULE_DECIMAL_MULTIPLY",
 		8:  "RESULT_RULE_DECIMAL_DIVIDE",
-		9:  "RESULT_RULE_TIMESTAMP_OF_FIRST",
 		10: "RESULT_RULE_KEYS",
 		11: "RESULT_RULE_NON_NULL",
+		12: "RESULT_RULE_SECOND_ARGUMENT",
 	}
 	ResultRule_value = map[string]int32{
-		"RESULT_RULE_UNSPECIFIED":        0,
-		"RESULT_RULE_ARGUMENT":           1,
-		"RESULT_RULE_ROUND":              2,
-		"RESULT_RULE_SUM":                3,
-		"RESULT_RULE_AVG":                4,
-		"RESULT_RULE_COLUMN":             5,
-		"RESULT_RULE_DECIMAL_ADD":        6,
-		"RESULT_RULE_DECIMAL_MULTIPLY":   7,
-		"RESULT_RULE_DECIMAL_DIVIDE":     8,
-		"RESULT_RULE_TIMESTAMP_OF_FIRST": 9,
-		"RESULT_RULE_KEYS":               10,
-		"RESULT_RULE_NON_NULL":           11,
+		"RESULT_RULE_UNSPECIFIED":      0,
+		"RESULT_RULE_ARGUMENT":         1,
+		"RESULT_RULE_ROUND":            2,
+		"RESULT_RULE_SUM":              3,
+		"RESULT_RULE_AVG":              4,
+		"RESULT_RULE_COLUMN":           5,
+		"RESULT_RULE_DECIMAL_ADD":      6,
+		"RESULT_RULE_DECIMAL_MULTIPLY": 7,
+		"RESULT_RULE_DECIMAL_DIVIDE":   8,
+		"RESULT_RULE_KEYS":             10,
+		"RESULT_RULE_NON_NULL":         11,
+		"RESULT_RULE_SECOND_ARGUMENT":  12,
 	}
 )
 
@@ -717,7 +717,7 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x17ARG_RULE_STRING_LITERAL\x10\v\x12\x1c\n" +
 	"\x18ARG_RULE_FLOAT64_LITERAL\x10\f\x12\x10\n" +
 	"\fARG_RULE_KEY\x10\r\x12\x15\n" +
-	"\x11ARG_RULE_NULLABLE\x10\x0e*\xcf\x02\n" +
+	"\x11ARG_RULE_NULLABLE\x10\x0e*\xf2\x02\n" +
 	"\n" +
 	"ResultRule\x12\x1b\n" +
 	"\x17RESULT_RULE_UNSPECIFIED\x10\x00\x12\x18\n" +
@@ -728,11 +728,11 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x12RESULT_RULE_COLUMN\x10\x05\x12\x1b\n" +
 	"\x17RESULT_RULE_DECIMAL_ADD\x10\x06\x12 \n" +
 	"\x1cRESULT_RULE_DECIMAL_MULTIPLY\x10\a\x12\x1e\n" +
-	"\x1aRESULT_RULE_DECIMAL_DIVIDE\x10\b\x12\"\n" +
-	"\x1eRESULT_RULE_TIMESTAMP_OF_FIRST\x10\t\x12\x14\n" +
+	"\x1aRESULT_RULE_DECIMAL_DIVIDE\x10\b\x12\x14\n" +
 	"\x10RESULT_RULE_KEYS\x10\n" +
 	"\x12\x18\n" +
-	"\x14RESULT_RULE_NON_NULL\x10\vB\xb4\x01\n" +
+	"\x14RESULT_RULE_NON_NULL\x10\v\x12\x1f\n" +
+	"\x1bRESULT_RULE_SECOND_ARGUMENT\x10\f\"\x04\b\t\x10\t*\x1eRESULT_RULE_TIMESTAMP_OF_FIRSTB\xb4\x01\n" +
 	"\x11com.osmia.defs.v1B\rSqltypesProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (

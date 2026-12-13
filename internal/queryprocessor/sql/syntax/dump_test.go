@@ -183,13 +183,7 @@ func dumpTo(b *strings.Builder, n any) {
 				items = append(items, fmt.Sprintf("(%s %s)", f.Name.Name, dump(f.Type)))
 			}
 			list(typeName(n.Kind), items...)
-		case TypeTimestamp:
-			if n.TimeZone != nil {
-				list(typeName(n.Kind), n.TimeZone)
-				return
-			}
-			w("%s", typeName(n.Kind))
-		case TypeBool, TypeInt64, TypeUint64, TypeFloat64, TypeString, TypeBytes, TypeUUID, TypeDate, TypeInterval, TypeJSON:
+		case TypeBool, TypeInt64, TypeUint64, TypeFloat64, TypeString, TypeBytes, TypeUUID, TypeTimestamp, TypeDate, TypeInterval, TypeJSON:
 			w("%s", typeName(n.Kind))
 		}
 	case *Query:

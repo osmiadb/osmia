@@ -64,6 +64,9 @@ func TestACallHasAFormOfItsFunction(t *testing.T) {
 		"SELECT coalesce() AS v",
 		"SELECT nullif(1) AS v",
 		"SELECT count(id, id) AS v FROM t",
+		"SELECT date_trunc('day') AS v",
+		"SELECT date_part('day', DATE '2026-01-15', 'UTC', 'UTC') AS v",
+		"SELECT to_date(NOW()) AS v",
 	} {
 		_, err := bindIn(t, sql, cat, cat)
 		name := strings.Index(sql, "SELECT ") + len("SELECT ")
@@ -80,6 +83,8 @@ func TestACallHasAFormOfItsFunction(t *testing.T) {
 		"SELECT json_object('a', 1, 'b', 2) AS v",
 		"SELECT json_array() AS v",
 		"SELECT json_array(1, 'a', NULL) AS v",
+		"SELECT date_trunc('day', NOW(), 'UTC') AS v",
+		"SELECT date_trunc('month', DATE '2026-01-15') AS v",
 	} {
 		if _, err := bindIn(t, sql, cat, cat); err != nil {
 			t.Errorf("%s: %v", sql, err)

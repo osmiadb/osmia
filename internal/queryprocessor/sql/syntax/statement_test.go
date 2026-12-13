@@ -293,6 +293,8 @@ func TestStatementErrors(t *testing.T) {
 		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (b DESC))", 60, "expected ')', found a reserved word"},
 		{"CREATE TABLE t (a INT64, b INT64, PRIMARY KEY (a), INDEX (b ASC))", 60, "expected ')', found a reserved word"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a), INDEX ())", 49, "expected the name of a column, found ')'"},
+		{"CREATE TABLE t (a INT64, b TIMESTAMP('Asia/Tokyo'), PRIMARY KEY (a))", 36, "expected ')', found '('"},
+		{"CREATE TYPE ts AS TIMESTAMP('UTC')", 27, "expected the end of the statement, found '('"},
 		{"CREATE INDEX i ON t (a)", 7, "expected the kind of the statement, found a name"},
 		{"ALTER INDEX i ON t REBUILD", 6, "expected the kind of the statement, found a name"},
 		{"DROP INDEX i ON t", 5, "expected the kind of the statement, found a name"},
@@ -518,7 +520,7 @@ func TestCreateAndDropTypeSyntax(t *testing.T) {
 	}{
 		{"CREATE TYPE task_id AS UUID", "(create-type task_id UUID)"},
 		{"CREATE TYPE IF NOT EXISTS billing.amount AS DECIMAL(12, 2)", "(create-type if-not-exists billing.amount (DECIMAL 12 2))"},
-		{"CREATE TYPE ts AS TIMESTAMP('Asia/Tokyo')", "(create-type ts (TIMESTAMP 'Asia/Tokyo'))"},
+		{"CREATE TYPE ts AS TIMESTAMP", "(create-type ts TIMESTAMP)"},
 		{"CREATE TYPE if AS INT64", "(create-type if INT64)"},
 		{"CREATE TYPE b AS a", "(create-type b (named a))"},
 		{"DROP TYPE task_id", "(drop-type task_id)"},

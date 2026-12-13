@@ -9,10 +9,12 @@
 // 315,576,000,000 seconds. A Timestamp, a Date, or an Interval exists only
 // inside its range, because every function that makes one checks the range.
 //
-// A Zone is the time zone argument of a TIMESTAMP type. It gives the offset
-// that the text of a Timestamp has, the reading of a text without an
-// offset, and the calendar of the conversion between Timestamp and Date.
-// The zones come from the embedded time zone data of package tzdata.
+// A Timestamp has no time zone: its text is always in UTC. A Zone is the
+// time zone argument of the calendar functions. It gives the calendar of
+// the conversion between Timestamp and Date, of DateTrunc and DatePart,
+// and the reading of a text without an offset in ParseLocal. The zones
+// come from the embedded time zone data of package tzdata, and never from
+// the time zone of the operating system.
 //
 // A function that fails returns a *dberr.Error. Its reason is INVALID_VALUE
 // when a text or a value is malformed, and VALUE_OUT_OF_RANGE when a value
@@ -47,10 +49,8 @@ const (
 	maxMicros = (maxDays+1)*microsPerDay - 1
 )
 
-// Zone is the time zone of a TIMESTAMP type. The zero Zone is the type
-// without a time zone argument: its times are in UTC, and its text writes
-// the offset as Z. Two Zones are equal with == when they have the same
-// name.
+// Zone is a time zone of the IANA Time Zone Database. The zero Zone is
+// UTC. Two Zones are equal with == when they have the same name.
 type Zone struct {
 	loc *time.Location
 }
@@ -64,14 +64,6 @@ func LoadZone(name string) (Zone, error) {
 		return Zone{}, dberr.New(reasons.InvalidValue, "the time zone is not a name of the IANA Time Zone Database that the server has; a name is case-sensitive, such as Asia/Tokyo")
 	}
 	return Zone{loc: loc}, nil
-}
-
-// Name returns the IANA name of the zone. ok is false for the zero Zone.
-func (z Zone) Name() (name string, ok bool) {
-	if z.loc == nil {
-		return "", false
-	}
-	return z.loc.String(), true
 }
 
 // offset returns the offset of the zone from UTC at the instant sec, in Unix
@@ -157,19 +149,9 @@ func appendDigits(b []byte, n int64, width int) []byte {
 	return append(b, buf[i:]...)
 }
 
-// digits returns the number of decimal digits of n, which is not negative.
-func digits(n int64) int {
-	d := 1
-	for ; n >= 10; n /= 10 {
-		d++
-	}
-	return d
-}
-
-// appendDate appends the date y-m-d as YYYY-MM-DD. The year 10000 has 5
-// digits.
+// appendDate appends the date y-m-d as YYYY-MM-DD. y is from 1 to 9999.
 func appendDate(b []byte, y, m, d int64) []byte {
-	b = appendDigits(b, y, max(4, digits(y)))
+	b = appendDigits(b, y, 4)
 	b = append(b, '-')
 	b = appendDigits(b, m, 2)
 	b = append(b, '-')
@@ -203,8 +185,6 @@ const (
 	badSecond
 	longFraction
 	badOffset
-	// zeroYear is a year of 5 digits that begins with 0.
-	zeroYear
 )
 
 func isDigit(c byte) bool { return '0' <= c && c <= '9' }
@@ -218,27 +198,19 @@ type civil struct {
 }
 
 // scanDate reads YYYY-MM-DD at the start of s into c, and returns the
-// length of the date. When long is true, the year can have 5 digits that do
-// not begin with 0.
-func scanDate(s string, c *civil, long bool) (int, fault) {
-	y := 4
-	if long && len(s) > 4 && isDigit(s[4]) {
-		if s[0] == '0' {
-			return 0, fault{zeroYear, 0}
-		}
-		y = 5
-	}
-	if f := scanForm(s, 0, "ddddd"[:y]+"-dd-dd"); f != (fault{}) {
+// length of the date.
+func scanDate(s string, c *civil) (int, fault) {
+	if f := scanForm(s, 0, "dddd-dd-dd"); f != (fault{}) {
 		return 0, f
 	}
-	c.year, c.month, c.day = number(s[0:y]), number(s[y+1:y+3]), number(s[y+4:y+6])
+	c.year, c.month, c.day = number(s[0:4]), number(s[5:7]), number(s[8:10])
 	if c.month < 1 || c.month > 12 {
-		return 0, fault{badMonth, y + 1}
+		return 0, fault{badMonth, 5}
 	}
 	if c.day < 1 || c.day > daysIn(c.year, c.month) {
-		return 0, fault{badDay, y + 4}
+		return 0, fault{badDay, 8}
 	}
-	return y + 6, fault{}
+	return 10, fault{}
 }
 
 // scanForm checks that s has the form at the offset at. In form, d is a

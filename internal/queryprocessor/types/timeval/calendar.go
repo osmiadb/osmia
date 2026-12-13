@@ -49,6 +49,30 @@ func ParsePartUnit(name string) (Unit, error) {
 	return 0, dberr.New(reasons.InvalidValue, "the unit of date_part is not 'year', 'quarter', 'month', 'day', 'hour', 'minute', 'second', or 'dow'")
 }
 
+// ParseDateTruncUnit returns the unit of date_trunc of a DATE that name
+// names, in lower case. It fails with INVALID_VALUE for another name.
+func ParseDateTruncUnit(name string) (Unit, error) {
+	// The other units are no unit of a DATE.
+	//exhaustive:ignore
+	switch u := unitNames[name]; u {
+	case UnitYear, UnitQuarter, UnitMonth, UnitWeek:
+		return u, nil
+	}
+	return 0, dberr.New(reasons.InvalidValue, "the unit of date_trunc of a DATE is not 'year', 'quarter', 'month', or 'week'")
+}
+
+// ParseDatePartUnit returns the unit of date_part of a DATE that name
+// names, in lower case. It fails with INVALID_VALUE for another name.
+func ParseDatePartUnit(name string) (Unit, error) {
+	// The other units are no unit of a DATE.
+	//exhaustive:ignore
+	switch u := unitNames[name]; u {
+	case UnitYear, UnitQuarter, UnitMonth, UnitDay, UnitDayOfWeek:
+		return u, nil
+	}
+	return 0, dberr.New(reasons.InvalidValue, "the unit of date_part of a DATE is not 'year', 'quarter', 'month', 'day', or 'dow'")
+}
+
 var unitNames = map[string]Unit{
 	"year":    UnitYear,
 	"quarter": UnitQuarter,
@@ -179,6 +203,50 @@ func DatePart(u Unit, t Timestamp, z Zone) int64 {
 		return secOfDay % 60
 	}
 	return isoWeekday(days)
+}
+
+// DateTruncDate returns the first day of the unit u that has d. u is a
+// unit of ParseDateTruncUnit. The day is in the range of DATE, as
+// 0001-01-01 is a Monday and the first day of its year.
+func DateTruncDate(u Unit, d Date) Date { return Date{days: int32(firstDay(u, int64(d.days)))} }
+
+// DatePartDate returns the field u of d. u is a unit of ParseDatePartUnit.
+func DatePartDate(u Unit, d Date) int64 {
+	days := int64(d.days)
+	y, m, day := civilFromDays(days)
+	// Only the units of ParseDatePartUnit reach here.
+	//exhaustive:ignore
+	switch u {
+	case UnitYear:
+		return y
+	case UnitQuarter:
+		return (m-1)/3 + 1
+	case UnitMonth:
+		return m
+	case UnitDay:
+		return day
+	}
+	return isoWeekday(days)
+}
+
+// AddMonths returns d moved by months months, back for a negative months.
+// A day that the month of the result does not have becomes the last day of
+// that month. It fails with VALUE_OUT_OF_RANGE when the date is outside the
+// range of DATE.
+func AddMonths(d Date, months int64) (Date, error) {
+	y, m, day := d.Civil()
+	// The range of DATE has fewer than 12 * 10000 months, so a larger
+	// months is outside it, and the sum below cannot overflow.
+	const span = 12 * 10_000
+	if months < -span || months > span {
+		return Date{}, outOfRangeDate()
+	}
+	index := y*12 + (m - 1) + months
+	ny, nm := floorDiv(index, 12), index-floorDiv(index, 12)*12+1
+	if ny < 1 || ny > 9999 {
+		return Date{}, outOfRangeDate()
+	}
+	return Date{days: int32(daysFromCivil(ny, nm, min(day, daysIn(ny, nm))))}, nil
 }
 
 // TimeBucket returns the start of the bucket of the width width that has t:

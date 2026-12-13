@@ -217,15 +217,15 @@ const (
 	// DECIMAL with 38 digits, and the largest of the scales of the two
 	// operands and 9.
 	ResultRuleDecimalDivide ResultRule = 8
-	// `TIMESTAMP`
-	// TIMESTAMP in the time zone of the type of the first operand.
-	ResultRuleTimestampOfFirst ResultRule = 9
 	// `Array(K)`
 	// An Array of the type of the keys of the Map of the first argument.
 	ResultRuleKeys ResultRule = 10
 	// `T`
 	// The type of the first argument without Nullable.
 	ResultRuleNonNull ResultRule = 11
+	// same type as the second argument
+	// The type of the second argument.
+	ResultRuleSecondArgument ResultRule = 12
 )
 
 // String returns the name of the value in lower case, or "" for a number
@@ -248,12 +248,12 @@ func (v ResultRule) String() string {
 		return "decimal_multiply"
 	case ResultRuleDecimalDivide:
 		return "decimal_divide"
-	case ResultRuleTimestampOfFirst:
-		return "timestamp_of_first"
 	case ResultRuleKeys:
 		return "keys"
 	case ResultRuleNonNull:
 		return "non_null"
+	case ResultRuleSecondArgument:
+		return "second_argument"
 	}
 	return ""
 }

@@ -225,10 +225,39 @@ func init() {
 	exprForms[gBytes] = []exprForm{
 		binop(gBytes, "||"), litop(gBytes, "||", func(g *exprGen) string { return "X'00ff'" }),
 	}
+	// The calendar functions take a time zone and a unit as literals.
+	zoneLit := func(g *exprGen) string { return quote(exZones[g.r.IntN(len(exZones))]) }
+	unitLit := func(units ...string) func(g *exprGen) string {
+		return func(g *exprGen) string { return quote(units[g.r.IntN(len(units))]) }
+	}
+	truncUnit := unitLit("year", "quarter", "month", "week", "day", "hour", "minute", "second")
+	dateTruncUnit := unitLit("year", "quarter", "month", "week")
+	partUnit := unitLit("year", "quarter", "month", "day", "hour", "minute", "second", "dow")
+	datePartUnit := unitLit("year", "quarter", "month", "day", "dow")
+	exprForms[gInt] = append(exprForms[gInt],
+		plain(func(g *exprGen, d int) string {
+			return "date_part(" + partUnit(g) + ", " + g.expr(gTs, d-1) + ", " + zoneLit(g) + ")"
+		}),
+		plain(func(g *exprGen, d int) string {
+			return "date_part(" + datePartUnit(g) + ", " + g.expr(gDate, d-1) + ")"
+		}),
+	)
 	exprForms[gTs] = []exprForm{
 		plain(func(g *exprGen, d int) string { return "(" + g.expr(gTs, d-1) + " + " + g.expr(gIv, d-1) + ")" }),
 		plain(func(g *exprGen, d int) string { return "(" + g.expr(gTs, d-1) + " - " + g.expr(gIv, d-1) + ")" }),
 		litop(gTs, "+", ivLit), litop(gTs, "-", ivLit),
+		plain(func(g *exprGen, d int) string {
+			return "date_trunc(" + truncUnit(g) + ", " + g.expr(gTs, d-1) + ", " + zoneLit(g) + ")"
+		}),
+		plain(func(g *exprGen, d int) string { return "to_timestamp(" + g.expr(gDate, d-1) + ", " + zoneLit(g) + ")" }),
+		call("time_bucket", gIv, gTs),
+		plain(func(g *exprGen, d int) string {
+			text := quote(exLocalTimes[g.r.IntN(len(exLocalTimes))])
+			if g.r.IntN(4) == 0 {
+				text = g.expr(gStr, d-1)
+			}
+			return "parse_timestamp(" + text + ", " + zoneLit(g) + ")"
+		}),
 	}
 	// A DATE moves by whole days, and fails with a part of a day.
 	dayLit := func(g *exprGen) string {
@@ -240,6 +269,11 @@ func init() {
 	exprForms[gDate] = []exprForm{
 		plain(func(g *exprGen, d int) string { return "(" + g.expr(gDate, d-1) + " + " + g.expr(gIv, d-1) + ")" }),
 		litop(gDate, "-", dayLit), litop(gDate, "+", dayLit), litop(gDate, "-", dayLit), litop(gDate, "+", dayLit),
+		plain(func(g *exprGen, d int) string { return "to_date(" + g.expr(gTs, d-1) + ", " + zoneLit(g) + ")" }),
+		plain(func(g *exprGen, d int) string {
+			return "date_trunc(" + dateTruncUnit(g) + ", " + g.expr(gDate, d-1) + ")"
+		}),
+		call("add_months", gDate, gInt),
 	}
 	exprForms[gIv] = []exprForm{
 		binop(gIv, "+"), binop(gIv, "-"), litop(gIv, "*", intLit),

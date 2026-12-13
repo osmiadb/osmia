@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -230,8 +231,7 @@ func (opForms) NegateFloat64(operators.Form) opKernel {
 	}
 }
 
-// The times. A TIMESTAMP that moves by an INTERVAL keeps the time zone of
-// its type.
+// The times.
 
 // moveTimestamp returns the kernel of TIMESTAMP + INTERVAL, or of
 // TIMESTAMP - INTERVAL when sign is negative.
@@ -456,48 +456,65 @@ func arithExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
 	return expect{}
 }
 
-// arithParamExpect returns what a '?' parameter operand of op expects when the
-// other operand has the type known (before '?' when knownFirst is true). It
-// returns a type only when the operator uniquely determines the complete type
-// of '?': DECIMAL arithmetic (whose result scale depends on the unknown scale
-// of '?') and ambiguous multi-form operators (such as TIMESTAMP - ? or
-// INT64 * ?) return an empty expect so bind rejects '?' with TYPE_MISMATCH.
-func arithParamExpect(op syntax.BinaryOp, known types.Type, knownFirst bool) expect {
+// arithParamExpect returns what the parameter p, an operand of op, expects
+// when the other operand has the type known (before p when knownFirst is
+// true). It returns a type when the operator determines the complete type
+// of p: the one type of p that a form takes, or else the type that the
+// earlier places of p fix, when a form takes it. Before a nominal TIMESTAMP
+// or DATE M, a difference takes M alone. DECIMAL arithmetic (whose result
+// scale depends on the unknown scale of p) and other operators with several
+// forms (such as TIMESTAMP - p or INT64 * p) return an empty expect, so bind
+// rejects p with TYPE_MISMATCH.
+func (b *binder) arithParamExpect(p syntax.Expr, op syntax.BinaryOp, known types.Type, knownFirst bool) (expect, error) {
 	t := known.NonNull()
 	if t.Kind() == 0 || t.Kind() == types.Decimal {
-		return expect{}
+		return expect{}, nil
 	}
 	if t.Kind() == types.Nominal {
-		if knownFirst && (op == syntax.OpAdd || op == syntax.OpSub) {
-			if base, ok := t.BaseType(); ok && base.Kind() == types.Timestamp {
-				return expect{t: types.Of(types.Interval)}
-			}
+		// Only a TIMESTAMP or a DATE of a nominal type takes the other
+		// operand, as nominalOperands says.
+		base, ok := t.BaseType()
+		if !ok || base.Kind() != types.Timestamp && base.Kind() != types.Date {
+			return expect{}, nil
 		}
-		return expect{}
+		if !knownFirst {
+			if op != syntax.OpSub {
+				return expect{}, nil
+			}
+			return expect{t: t}, nil
+		}
+		t = base
 	}
 	k := sqlType(t.Kind())
-	var match sqltypes.Type
-	count := 0
+	var cands []sqltypes.Type
 	for _, f := range arithOperators[op].Forms() {
 		ts := f.Operands()
-		var cand sqltypes.Type
 		switch {
 		case knownFirst && ts[0] == k:
-			cand = ts[1]
+			cands = append(cands, ts[1])
 		case !knownFirst && ts[1] == k:
-			cand = ts[0]
-		default:
-			continue
-		}
-		if count == 0 || cand != match {
-			match = cand
-			count++
+			cands = append(cands, ts[0])
 		}
 	}
-	if count == 1 {
-		return expect{t: typeOf(match)}
+	cands = slices.Compact(cands)
+	if len(cands) == 1 {
+		return expect{t: typeOf(cands[0])}, nil
 	}
-	return expect{}
+	param, ok := p.(*syntax.Param)
+	if !ok {
+		return expect{}, nil
+	}
+	spec, ok, err := b.knownParam(param)
+	if err != nil || !ok {
+		return expect{}, err
+	}
+	m := spec.Type.NonNull()
+	for _, c := range cands {
+		if c := typeOf(c); m.Equal(c) || overBase(m, c) {
+			return expect{t: m, baseArg: spec.baseArg}, nil
+		}
+	}
+	return expect{}, nil
 }
 
 // compileArith checks a chain of the arithmetic operators of one level,
@@ -514,7 +531,9 @@ func (b *binder) compileArith(e *syntax.Fold, sc *scope) (*Expr, error) {
 		if i > 0 || y == nil {
 			var want expect
 			if rank(s.Y) == paramOnly {
-				want = arithParamExpect(s.Op, typ, true)
+				if want, err = b.arithParamExpect(s.Y, s.Op, typ, true); err != nil {
+					return nil, err
+				}
 			} else {
 				want = arithExpect(s.Op, typ, true)
 				if i == 0 && rank(e.First) == takesAll {
@@ -546,7 +565,11 @@ func (b *binder) arithFirst(e *syntax.Fold, sc *scope) (first, y *Expr, err erro
 		if y, err = b.compile(s.Y, sc); err != nil {
 			return nil, nil, err
 		}
-		first, err = b.compileAs(e.First, sc, arithParamExpect(s.Op, y.typ, false))
+		var want expect
+		if want, err = b.arithParamExpect(e.First, s.Op, y.typ, false); err != nil {
+			return nil, nil, err
+		}
+		first, err = b.compileAs(e.First, sc, want)
 		return first, y, err
 	case r0 == takesAll && r1 < takesAll:
 		if y, err = b.compile(s.Y, sc); err != nil {
@@ -570,38 +593,11 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 		return foldStep{y: y, apply: func(types.Value, types.Value, *Env) (types.Value, error) { return types.Null(), nil }}, types.Type{}, nil
 	}
 	nullable := isNull(x) || isNull(y.typ) || x.Nullable() || y.typ.Nullable()
-	if x.Kind() == types.Nominal {
-		if (s.Op == syntax.OpAdd || s.Op == syntax.OpSub) && (isNull(y.typ) || y.typ.Kind() == types.Interval) {
-			if base, ok := x.BaseType(); ok && base.Kind() == types.Timestamp {
-				t := x.NonNull()
-				where := site{what: "the operator " + name, at: s.At, typ: t}
-				resType := t
-				if nullable {
-					resType, _ = types.NullableOf(t)
-				}
-				sign := int64(1)
-				if s.Op == syntax.OpSub {
-					sign = -1
-				}
-				kernel := moveTimestamp(sign)
-				return foldStep{y: y, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
-					if v.IsNull() || w.IsNull() {
-						return types.Null(), nil
-					}
-					r, f := kernel(v, w, where.typ)
-					if f != noFault {
-						return types.Value{}, where.err(f)
-					}
-					return r, nil
-				}}, resType, nil
-			}
-		}
-		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
+	bx, by, err := nominalOperands(s, name, x, y.typ)
+	if err != nil {
+		return foldStep{}, types.Type{}, err
 	}
-	if y.typ.Kind() == types.Nominal {
-		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
-	}
-	xt, yt, err := operandTypes(s, op, name, x, y.typ)
+	xt, yt, err := operandTypes(s, op, name, bx, by)
 	if err != nil {
 		return foldStep{}, types.Type{}, err
 	}
@@ -611,6 +607,10 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 			return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take the types %s and %s in this order; write the operand of the type %s first", name, x, y.typ, y.typ))
 		}
 		return foldStep{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y.typ))
+	}
+	// The rule of the argument gives the nominal type of x.
+	if !isNull(x) {
+		xt = x
 	}
 	t, err := resultType(form.Result(), []types.Type{xt.NonNull(), yt.NonNull()}, nil)
 	if err != nil {
@@ -632,6 +632,32 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 		}
 		return r, nil
 	}}, t, nil
+}
+
+// nominalOperands returns the types x and y of the operands of the step s,
+// whose operator has the name name, with each nominal type replaced by its
+// base type, where the operator takes it. A nominal type M over TIMESTAMP
+// or DATE is an operand of three forms: M + INTERVAL and M - INTERVAL,
+// whose result has the type M, and M - M, whose result has the type of the
+// difference of the base type. The INTERVAL of the first two can have a
+// nominal type over INTERVAL, also next to a TIMESTAMP or a DATE. Any other
+// operand of a nominal type fails with TYPE_MISMATCH, as do two different
+// nominal types and a nominal type and its base type.
+func nominalOperands(s syntax.Step, name string, x, y types.Type) (types.Type, types.Type, error) {
+	nx, ny := x.Kind() == types.Nominal, y.Kind() == types.Nominal
+	if !nx && !ny {
+		return x, y, nil
+	}
+	bx, by := x.ValueType(), y.ValueType()
+	timeX := bx.Kind() == types.Timestamp || bx.Kind() == types.Date
+	additive := s.Op == syntax.OpAdd || s.Op == syntax.OpSub
+	switch {
+	case nx && ny && s.Op == syntax.OpSub && timeX && x.NonNull().Equal(y.NonNull()):
+		return bx, by, nil
+	case additive && timeX && (isNull(y) || by.Kind() == types.Interval):
+		return bx, by, nil
+	}
+	return types.Type{}, types.Type{}, mismatch(s.At, fmt.Sprintf("the operator %s does not take operands of the types %s and %s", name, x, y))
 }
 
 // operandTypes returns the types x and y of the operands of the step s,

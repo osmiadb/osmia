@@ -47,15 +47,6 @@ func decimalOf(p, s int) types.Type        { return typestest.Must(types.Decimal
 // field returns the field name of the type t.
 func field(name string, t types.Type) types.Field { return types.Field{Name: name, Type: t} }
 
-func zone(t *testing.T, name string) timeval.Zone {
-	t.Helper()
-	z, err := timeval.LoadZone(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return z
-}
-
 // The name of a type is the name that a statement writes, and the name of
 // a field that is a reserved word is in double quotes.
 func TestTypeNamesAreTheNamesOfSQL(t *testing.T) {
@@ -68,7 +59,6 @@ func TestTypeNamesAreTheNamesOfSQL(t *testing.T) {
 		{types.Of(types.Uint64), "UINT64"},
 		{decimalOf(12, 2), "DECIMAL(12, 2)"},
 		{types.Of(types.Timestamp), "TIMESTAMP"},
-		{types.TimestampIn(zone(t, "Asia/Tokyo")), "TIMESTAMP('Asia/Tokyo')"},
 		{arrayOf(types.Of(types.UUID)), "Array(UUID)"},
 		{mapOf(stringType, arrayOf(int64Type)), "Map(STRING, Array(INT64))"},
 		{typestest.Nullable(structOf(field("id", int64Type), field("name", typestest.Nullable(stringType)))), "Nullable(Struct(id INT64, name Nullable(STRING)))"},
@@ -206,7 +196,6 @@ func TestTypesAreEqualByTheirKindsArgumentsAndParts(t *testing.T) {
 		{int64Type, typestest.Nullable(int64Type), false},
 		{decimalOf(12, 2), decimalOf(12, 2), true},
 		{decimalOf(12, 2), decimalOf(18, 2), false},
-		{types.Of(types.Timestamp), types.TimestampIn(zone(t, "Asia/Tokyo")), true},
 		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 7, int64Type)), true},
 		{structOf(field("a", int64Type)), structOf(field("b", int64Type)), false},
 		{structOf(field("a", int64Type), field("b", stringType)), structOf(field("b", stringType), field("a", int64Type)), false},
@@ -221,14 +210,12 @@ func TestTypesAreEqualByTheirKindsArgumentsAndParts(t *testing.T) {
 	}
 }
 
-// Two types are identical when they are equal, with the same time zone in
-// each TIMESTAMP and the same ID in each field of a Struct, also inside an
-// Array and a Map. The name of the table of a REF does not count.
-func TestTypesAreIdenticalWithTheirZonesAndTheIDsOfTheirFields(t *testing.T) {
+// Two types are identical when they are equal, with the same ID in each
+// field of a Struct, also inside an Array and a Map.
+func TestTypesAreIdenticalWithTheIDsOfTheirFields(t *testing.T) {
 	withID := func(name string, id types.FieldID, t types.Type) types.Field {
 		return types.Field{Name: name, ID: id, Type: t}
 	}
-	tokyo := types.TimestampIn(zone(t, "Asia/Tokyo"))
 	for _, c := range []struct {
 		a, b types.Type
 		want bool
@@ -236,15 +223,13 @@ func TestTypesAreIdenticalWithTheirZonesAndTheIDsOfTheirFields(t *testing.T) {
 		{int64Type, int64Type, true},
 		{int64Type, typestest.Nullable(int64Type), false},
 		{decimalOf(12, 2), decimalOf(18, 2), false},
-		{tokyo, types.TimestampIn(zone(t, "Asia/Tokyo")), true},
-		{types.Of(types.Timestamp), tokyo, false},
-		{arrayOf(tokyo), arrayOf(types.Of(types.Timestamp)), false},
-		{mapOf(stringType, tokyo), mapOf(stringType, types.Of(types.Timestamp)), false},
+		{types.Of(types.Timestamp), types.Of(types.Timestamp), true},
 		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 1, int64Type)), true},
 		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 7, int64Type)), false},
 		{structOf(withID("a", 1, int64Type)), structOf(withID("b", 1, int64Type)), false},
 		{structOf(withID("a", 1, int64Type)), structOf(withID("a", 1, int64Type), withID("b", 2, typestest.Nullable(int64Type))), false},
-		{arrayOf(structOf(withID("a", 1, tokyo))), arrayOf(structOf(withID("a", 1, types.Of(types.Timestamp)))), false},
+		{arrayOf(structOf(withID("a", 1, int64Type))), arrayOf(structOf(withID("a", 2, int64Type))), false},
+		{mapOf(stringType, structOf(withID("a", 1, int64Type))), mapOf(stringType, structOf(withID("a", 2, int64Type))), false},
 	} {
 		if got := c.a.Identical(c.b); got != c.want || c.b.Identical(c.a) != c.want {
 			t.Errorf("%s and %s are identical: %v, want %v", c.a, c.b, got, c.want)
@@ -305,7 +290,7 @@ func TestAColumnAcceptsAValueWhosePartsHaveItsKinds(t *testing.T) {
 		{int64Type, i64(1), true},
 		{types.Of(types.Uint64), i64(1), false},
 		{decimalOf(5, 2), types.DecimalValue(dec(t, "1.234")), true},
-		{types.TimestampIn(zone(t, "Asia/Tokyo")), types.TimestampValue(timeval.Timestamp{}), true},
+		{types.Of(types.Timestamp), types.TimestampValue(timeval.Timestamp{}), true},
 		{arrayOf(int64Type), types.ArrayValue(nil), true},
 		{arrayOf(int64Type), types.ArrayValue([]types.Value{i64(1)}), true},
 		{arrayOf(int64Type), types.ArrayValue([]types.Value{s("a")}), false},
@@ -747,7 +732,6 @@ func TestTheLengthOfAValue(t *testing.T) {
 }
 
 func TestNominalType(t *testing.T) {
-	tokyo := zone(t, "Asia/Tokyo")
 	orderedBases := []types.Type{
 		types.Of(types.Bool),
 		int64Type,
@@ -758,7 +742,6 @@ func TestNominalType(t *testing.T) {
 		types.Of(types.Bytes),
 		types.Of(types.UUID),
 		types.Of(types.Timestamp),
-		types.TimestampIn(tokyo),
 		types.Of(types.Date),
 		types.Of(types.Interval),
 	}

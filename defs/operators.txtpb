@@ -364,7 +364,7 @@ forms {
   operator: "add"
   operands: "TIMESTAMP"
   operands: "INTERVAL"
-  result { rule: RESULT_RULE_TIMESTAMP_OF_FIRST }
+  result { rule: RESULT_RULE_ARGUMENT }
   description: "A result out of the range fails with `VALUE_OUT_OF_RANGE`"
   table: FORM_TABLE_TIMES
 }
@@ -372,7 +372,7 @@ forms {
   operator: "subtract"
   operands: "TIMESTAMP"
   operands: "INTERVAL"
-  result { rule: RESULT_RULE_TIMESTAMP_OF_FIRST }
+  result { rule: RESULT_RULE_ARGUMENT }
   description: "A result out of the range fails with `VALUE_OUT_OF_RANGE`"
   table: FORM_TABLE_TIMES
 }
@@ -388,7 +388,7 @@ forms {
   operator: "add"
   operands: "DATE"
   operands: "INTERVAL"
-  result { type: "DATE" }
+  result { rule: RESULT_RULE_ARGUMENT }
   description: "Takes only an `INTERVAL` of a whole number of days. A part of a day fails with `INVALID_VALUE`. A result out of the range fails with `VALUE_OUT_OF_RANGE`"
   table: FORM_TABLE_TIMES
 }
@@ -396,7 +396,7 @@ forms {
   operator: "subtract"
   operands: "DATE"
   operands: "INTERVAL"
-  result { type: "DATE" }
+  result { rule: RESULT_RULE_ARGUMENT }
   description: "Takes only an `INTERVAL` of a whole number of days. A part of a day fails with `INVALID_VALUE`. A result out of the range fails with `VALUE_OUT_OF_RANGE`"
   table: FORM_TABLE_TIMES
 }

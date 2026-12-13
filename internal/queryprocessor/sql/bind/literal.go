@@ -26,9 +26,7 @@ import (
 //     it exactly, and fails with VALUE_OUT_OF_RANGE when it does not. It
 //     takes the FLOAT64 nearest to it.
 //   - A string takes UUID, TIMESTAMP, DATE, INTERVAL, and JSON, and fails
-//     with INVALID_VALUE when it is not in the form of the type. In a
-//     TIMESTAMP with a time zone, a string without an offset is a time on
-//     the clock of that zone.
+//     with INVALID_VALUE when it is not in the form of the type.
 //   - ARRAY[...], STRUCT(...), and MAP[...] take the type, and their parts
 //     expect its parts. ARRAY[] and MAP[] have no other type, and STRUCT(...)
 //     without names takes the names of the fields from it.
@@ -66,10 +64,9 @@ const (
 	// ownType is an operand with a type of its own: a column or a general
 	// expression.
 	ownType = iota
-	// zoneOnly is a typed literal (which adopts a matching nominal type and,
-	// for TIMESTAMP, the time zone for texts without an offset) or a
-	// zero-argument generator call (uuidv7, uuidv4, NOW) that adopts a
-	// matching nominal type.
+	// zoneOnly is a typed literal or a zero-argument generator call
+	// (uuidv7, uuidv4, NOW): it takes only a matching nominal type from its
+	// place.
 	zoneOnly
 	// takesAll is a literal that takes its type from its place.
 	takesAll
@@ -190,8 +187,7 @@ var textTypes = map[types.Kind]bool{
 // textLiteral returns the expression of the literal at the offset at whose
 // text is text: a string literal when kind is STRING, or a typed literal of
 // the kind. A string literal takes the type that want expects when textTypes
-// has its kind. A TIMESTAMP reads a text without an offset as a time in the
-// time zone that want expects. The type of the literal has no time zone.
+// has its kind.
 func textLiteral(at int, text string, kind types.Kind, want expect) (*Expr, error) {
 	w := want.t.NonNull()
 	var nom types.Type
@@ -210,11 +206,7 @@ func textLiteral(at int, text string, kind types.Kind, want expect) (*Expr, erro
 		}
 		return constantOf(types.StringValue(text), resType), nil
 	}
-	read := types.Of(kind)
-	if kind == types.Timestamp && w.Kind() == types.Timestamp {
-		read = w
-	}
-	v, err := cast.Parse(text, read)
+	v, err := cast.Parse(text, types.Of(kind))
 	if err != nil {
 		return nil, literalError(err, at)
 	}
@@ -703,10 +695,6 @@ func unifyNonNull(a, b types.Type) (types.Type, bool) {
 		scale := max(a.Scale(), b.Scale())
 		t, err := types.DecimalOf(max(a.Precision()-a.Scale(), b.Precision()-b.Scale())+scale, scale)
 		return t, err == nil
-	case types.Timestamp:
-		if a.Zone() != b.Zone() {
-			return types.Of(types.Timestamp), true
-		}
 	case types.Array:
 		elem, ok := unify(a.Elem(), b.Elem())
 		if !ok {

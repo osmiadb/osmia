@@ -18,11 +18,8 @@ var KeyKinds = []types.Kind{types.Bool, types.Int64, types.Uint64, types.Float64
 // scalarKinds are the kinds that hold no other value.
 var scalarKinds = append(append([]types.Kind{}, KeyKinds...), types.JSON)
 
-// zones are the time zones of the TIMESTAMP types that Type makes.
-var zones = []string{"", "Asia/Tokyo", "America/New_York"}
-
 // KeyType returns a type that a key can hold, of the kind k: k itself, or
-// for DECIMAL and TIMESTAMP, one with arguments from r.
+// for DECIMAL, one with arguments from r.
 func KeyType(r *rand.Rand, k types.Kind) types.Type {
 	// The other kinds have no argument.
 	//exhaustive:ignore
@@ -30,16 +27,6 @@ func KeyType(r *rand.Rand, k types.Kind) types.Type {
 	case types.Decimal:
 		p := 1 + r.IntN(decimal.MaxDigits)
 		return Must(types.DecimalOf(p, r.IntN(p+1)))
-	case types.Timestamp:
-		name := zones[r.IntN(len(zones))]
-		if name == "" {
-			return types.Of(types.Timestamp)
-		}
-		z, err := timeval.LoadZone(name)
-		if err != nil {
-			panic(err)
-		}
-		return types.TimestampIn(z)
 	}
 	return types.Of(k)
 }
@@ -263,7 +250,7 @@ func containsValue(values []types.Value, v types.Value) bool {
 
 // timestamp returns the microseconds of the instant s.
 func timestamp(s string) int64 {
-	ts, err := timeval.ParseTimestamp(s, timeval.Zone{})
+	ts, err := timeval.ParseTimestamp(s)
 	if err != nil {
 		panic(err)
 	}

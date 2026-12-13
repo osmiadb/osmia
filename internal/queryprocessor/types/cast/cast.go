@@ -21,12 +21,10 @@
 //   - JSON to BOOL, a numeric type, UUID, TIMESTAMP, DATE, and INTERVAL,
 //     as the value of JSON of the type,
 //   - JSON to an Array, a Struct, or a Map with STRING keys, and an Array,
-//     a Struct, or a Map with STRING keys to JSON,
-//   - TIMESTAMP to DATE, and DATE to TIMESTAMP.
+//     a Struct, or a Map with STRING keys to JSON.
 //
 // The identity of an Array, a Struct, or a Map takes the same type only:
-// the same types of its parts, with the same arguments of DECIMAL. A CAST
-// to a TIMESTAMP type gives the value the time zone of that type.
+// the same types of its parts, with the same arguments of DECIMAL.
 package cast
 
 import (
@@ -143,9 +141,6 @@ var rules = map[pair]rule{
 	{types.Array, types.JSON}:  compositeToJSON,
 	{types.Struct, types.JSON}: compositeToJSON,
 	{types.Map, types.JSON}:    compositeToJSON,
-
-	{types.Timestamp, types.Date}: timestampToDate,
-	{types.Date, types.Timestamp}: dateToTimestamp,
 }
 
 // jsonScalars holds the kinds without parts that a CAST of JSON gives as
@@ -406,24 +401,4 @@ func bytesToJSON(v types.Value) (types.Value, error) {
 		return types.Value{}, err.DBError("the BYTES value")
 	}
 	return types.JSONValue(text), nil
-}
-
-func timestampToDate(from, _ types.Type) (Func, error) {
-	return func(v types.Value) (types.Value, error) {
-		d, err := v.AsTimestamp().Date(from.Zone())
-		if err != nil {
-			return types.Value{}, err
-		}
-		return types.DateValue(d), nil
-	}, nil
-}
-
-func dateToTimestamp(_, to types.Type) (Func, error) {
-	return func(v types.Value) (types.Value, error) {
-		ts, err := v.AsDate().Start(to.Zone())
-		if err != nil {
-			return types.Value{}, err
-		}
-		return types.TimestampValue(ts), nil
-	}, nil
 }

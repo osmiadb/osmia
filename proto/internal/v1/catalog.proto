@@ -344,11 +344,6 @@ message ColumnType {
   uint32 precision = 3;
   // Skip: as precision.
   uint32 scale = 4;
-  // The name of the time zone of TIMESTAMP('<tz>') in the IANA Time Zone
-  // Database. It is empty for TIMESTAMP without a time zone.
-  //
-  // Skip: as precision.
-  string time_zone = 5;
   // The type of the elements of an Array, and of the values of a Map.
   //
   // Skip: as precision.
@@ -361,8 +356,8 @@ message ColumnType {
   //
   // Skip: as precision.
   repeated StructField fields = 8;
-  reserved 9, 10;
-  reserved "ref_table_id", "ref_table_name";
+  reserved 5, 9, 10;
+  reserved "time_zone", "ref_table_id", "ref_table_name";
   // The object ID, namespace name, and type name of a nominal scalar type.
   // element holds the underlying ordered scalar ColumnType.
   //

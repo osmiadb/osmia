@@ -24,19 +24,9 @@ func sourceZones(t *testing.T) map[string]tzdatatest.Zone {
 	return zones
 }
 
-// localText returns the RFC 3339 text of the instant sec plus micros
-// microseconds on a clock with the offset, as Go writes it.
-func localText(sec, micros, offset int64) string {
-	text := time.Unix(sec+offset, micros*1000).UTC().Format("2006-01-02T15:04:05.000000")
-	sign := "+"
-	if offset < 0 {
-		sign, offset = "-", -offset
-	}
-	return text + sign + time.Unix(offset, 0).UTC().Format("15:04")
-}
-
-// TestTimestampAgreesWithTheSource writes the instants at each change of the
-// offset of each zone, and reads the times on its clock around each change.
+// TestTimestampAgreesWithTheSource finds the date of the instants at each
+// change of the offset of each zone, and reads the times on its clock around
+// each change.
 // It compares the results with the offsets that the source files give.
 func TestTimestampAgreesWithTheSource(t *testing.T) {
 	for name, src := range sourceZones(t) {
@@ -49,10 +39,6 @@ func TestTimestampAgreesWithTheSource(t *testing.T) {
 				{c.At, 0, c.Offset},
 			} {
 				ts, _ := TimestampFromMicros(m.sec*microsPerSecond + m.micros)
-				cut := m.offset - m.offset%60
-				if got, want := ts.Format(z), localText(m.sec, m.micros, cut); got != want {
-					t.Errorf("%s: Format(%d) = %s, want %s", name, ts.Micros(), got, want)
-				}
 				d, err := ts.Date(z)
 				if want := floorDiv(m.sec+m.offset, secondsPerDay); err != nil || int64(d.Days()) != want {
 					t.Errorf("%s: Date(%d) = %d, %v, want %d", name, ts.Micros(), d.Days(), err, want)
@@ -62,15 +48,15 @@ func TestTimestampAgreesWithTheSource(t *testing.T) {
 			low, high := c.At+min(before, c.Offset), c.At+max(before, c.Offset)
 			for _, wall := range []int64{low - 1, low, (low + high) / 2, high - 1, high} {
 				text := time.Unix(wall, 0).UTC().Format("2006-01-02T15:04:05") + ".25"
-				got, err := ParseTimestamp(text, z)
+				got, err := ParseLocal(text, z)
 				switch found := src.Instants(wall); len(found) {
 				case 1:
 					if err != nil || got.Micros() != found[0]*microsPerSecond+250_000 {
-						t.Errorf("%s: ParseTimestamp(%q) = %d, %v, want %d", name, text, got.Micros(), err, found[0]*microsPerSecond+250_000)
+						t.Errorf("%s: ParseLocal(%q) = %d, %v, want %d", name, text, got.Micros(), err, found[0]*microsPerSecond+250_000)
 					}
 				default:
 					if reason(err) != "INVALID_VALUE" {
-						t.Errorf("%s: ParseTimestamp(%q) = %d, %v, want INVALID_VALUE: the clock reads it %d times", name, text, got.Micros(), err, len(found))
+						t.Errorf("%s: ParseLocal(%q) = %d, %v, want INVALID_VALUE: the clock reads it %d times", name, text, got.Micros(), err, len(found))
 					}
 				}
 			}
@@ -104,14 +90,14 @@ func TestDateStartAgreesWithTheSource(t *testing.T) {
 				sec := start.Micros() / microsPerSecond
 				if found := src.Instants(days * secondsPerDay); len(found) > 0 {
 					if sec != found[0] {
-						t.Errorf("%s: Start(%s) = %s, want %s", name, d.Format(), start.Format(Zone{}), time.Unix(found[0], 0).UTC().Format(time.RFC3339))
+						t.Errorf("%s: Start(%s) = %s, want %s", name, d.Format(), start.Format(), time.Unix(found[0], 0).UTC().Format(time.RFC3339))
 					}
 					continue
 				}
 				after := floorDiv(sec+src.OffsetAt(sec), secondsPerDay)
 				earlier := floorDiv(sec-1+src.OffsetAt(sec-1), secondsPerDay)
 				if after < days || earlier >= days {
-					t.Errorf("%s: Start(%s) = %s, whose day on the clock is %d, and %d one second before, want %d", name, d.Format(), start.Format(Zone{}), after, earlier, days)
+					t.Errorf("%s: Start(%s) = %s, whose day on the clock is %d, and %d one second before, want %d", name, d.Format(), start.Format(), after, earlier, days)
 				}
 			}
 			before = c.Offset

@@ -44,7 +44,7 @@ func TestComparisonsOfEveryType(t *testing.T) {
 				{"X'ff' != X'FF'", b, no},
 				{"UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091' < UUID '8193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", b, yes},
 				{"TIMESTAMP '2026-01-15T09:00:00+09:00' = TIMESTAMP '2026-01-15T00:00:00Z'", b, yes},
-				{"CAST(TIMESTAMP '2026-01-15T00:00:00Z' AS TIMESTAMP('Asia/Tokyo')) = TIMESTAMP '2026-01-15T00:00:00Z'", b, yes},
+				{"TIMESTAMP '2026-01-15 00:00:00-00:30' = TIMESTAMP '2026-01-15T00:30:00Z'", b, yes},
 				{"DATE '2026-01-15' <= DATE '2026-01-14'", b, no},
 				{"INTERVAL '-1 day' < INTERVAL '0 seconds'", b, yes},
 				{"INTERVAL '1 day' = INTERVAL '24 hours'", b, yes},

@@ -407,46 +407,46 @@ var operatorTable = [...]operatorEntry{
 // formTable holds the forms. Its first entry is the zero value of Form.
 var formTable = [...]formEntry{
 	{},
-	{operator: Add, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                      // INT64 + INT64
-	{operator: Add, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                                   // UINT64 + UINT64
-	{operator: Add, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalAdd, false)},               // DECIMAL + DECIMAL
-	{operator: Add, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                                // FLOAT64 + FLOAT64
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                 // INT64 - INT64
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                              // UINT64 - UINT64
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalAdd, false)},          // DECIMAL - DECIMAL
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                           // FLOAT64 - FLOAT64
-	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                 // INT64 * INT64
-	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                              // UINT64 * UINT64
-	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalMultiply, false)},     // DECIMAL * DECIMAL
-	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                           // FLOAT64 * FLOAT64
-	{operator: Divide, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                   // INT64 / INT64
-	{operator: Divide, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                                // UINT64 / UINT64
-	{operator: Divide, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalDivide, false)},         // DECIMAL / DECIMAL
-	{operator: Divide, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                             // FLOAT64 / FLOAT64
-	{operator: Negate, operands: []sqltypes.Type{sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                                   // -INT64
-	{operator: Negate, operands: []sqltypes.Type{sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, false)},                                // -DECIMAL
-	{operator: Negate, operands: []sqltypes.Type{sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                                               // -FLOAT64
-	{operator: Modulo, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                   // INT64 % INT64
-	{operator: Modulo, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                                // UINT64 % UINT64
-	{operator: Add, operands: []sqltypes.Type{sqltypes.Timestamp, sqltypes.Interval}, result: sqltypes.ResultByRule(sqltypes.ResultRuleTimestampOfFirst, false)},      // TIMESTAMP + INTERVAL
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Timestamp, sqltypes.Interval}, result: sqltypes.ResultByRule(sqltypes.ResultRuleTimestampOfFirst, false)}, // TIMESTAMP - INTERVAL
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Timestamp, sqltypes.Timestamp}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                      // TIMESTAMP - TIMESTAMP
-	{operator: Add, operands: []sqltypes.Type{sqltypes.Date, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Date, false)},                                     // DATE + INTERVAL
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Date, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Date, false)},                                // DATE - INTERVAL
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Date, sqltypes.Date}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                   // DATE - DATE
-	{operator: Add, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                             // INTERVAL + INTERVAL
-	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                        // INTERVAL - INTERVAL
-	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                           // INTERVAL * INT64
-	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                           // INT64 * INTERVAL
-	{operator: Divide, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                             // INTERVAL / INT64
-	{operator: Divide, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                             // INTERVAL / INTERVAL
-	{operator: Negate, operands: []sqltypes.Type{sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                                             // -INTERVAL
-	{operator: And, operands: []sqltypes.Type{sqltypes.Bool, sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                         // BOOL AND BOOL
-	{operator: Or, operands: []sqltypes.Type{sqltypes.Bool, sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                          // BOOL OR BOOL
-	{operator: Not, operands: []sqltypes.Type{sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                                        // NOT BOOL
-	{operator: Concat, operands: []sqltypes.Type{sqltypes.String, sqltypes.String}, result: sqltypes.ResultOf(sqltypes.String, false)},                                // STRING || STRING
-	{operator: Concat, operands: []sqltypes.Type{sqltypes.Bytes, sqltypes.Bytes}, result: sqltypes.ResultOf(sqltypes.Bytes, false)},                                   // BYTES || BYTES
-	{operator: Like, operands: []sqltypes.Type{sqltypes.String, sqltypes.String}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                    // STRING [NOT] LIKE STRING
+	{operator: Add, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                  // INT64 + INT64
+	{operator: Add, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                               // UINT64 + UINT64
+	{operator: Add, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalAdd, false)},           // DECIMAL + DECIMAL
+	{operator: Add, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                            // FLOAT64 + FLOAT64
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                             // INT64 - INT64
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                          // UINT64 - UINT64
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalAdd, false)},      // DECIMAL - DECIMAL
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                       // FLOAT64 - FLOAT64
+	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                             // INT64 * INT64
+	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                          // UINT64 * UINT64
+	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalMultiply, false)}, // DECIMAL * DECIMAL
+	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                       // FLOAT64 * FLOAT64
+	{operator: Divide, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                               // INT64 / INT64
+	{operator: Divide, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                            // UINT64 / UINT64
+	{operator: Divide, operands: []sqltypes.Type{sqltypes.Decimal, sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleDecimalDivide, false)},     // DECIMAL / DECIMAL
+	{operator: Divide, operands: []sqltypes.Type{sqltypes.Float64, sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                         // FLOAT64 / FLOAT64
+	{operator: Negate, operands: []sqltypes.Type{sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                                               // -INT64
+	{operator: Negate, operands: []sqltypes.Type{sqltypes.Decimal}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, false)},                            // -DECIMAL
+	{operator: Negate, operands: []sqltypes.Type{sqltypes.Float64}, result: sqltypes.ResultOf(sqltypes.Float64, false)},                                           // -FLOAT64
+	{operator: Modulo, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                               // INT64 % INT64
+	{operator: Modulo, operands: []sqltypes.Type{sqltypes.Uint64, sqltypes.Uint64}, result: sqltypes.ResultOf(sqltypes.Uint64, false)},                            // UINT64 % UINT64
+	{operator: Add, operands: []sqltypes.Type{sqltypes.Timestamp, sqltypes.Interval}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, false)},          // TIMESTAMP + INTERVAL
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Timestamp, sqltypes.Interval}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, false)},     // TIMESTAMP - INTERVAL
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Timestamp, sqltypes.Timestamp}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                  // TIMESTAMP - TIMESTAMP
+	{operator: Add, operands: []sqltypes.Type{sqltypes.Date, sqltypes.Interval}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, false)},               // DATE + INTERVAL
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Date, sqltypes.Interval}, result: sqltypes.ResultByRule(sqltypes.ResultRuleArgument, false)},          // DATE - INTERVAL
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Date, sqltypes.Date}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                               // DATE - DATE
+	{operator: Add, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                         // INTERVAL + INTERVAL
+	{operator: Subtract, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                    // INTERVAL - INTERVAL
+	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                       // INTERVAL * INT64
+	{operator: Multiply, operands: []sqltypes.Type{sqltypes.Int64, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                       // INT64 * INTERVAL
+	{operator: Divide, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Int64}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                         // INTERVAL / INT64
+	{operator: Divide, operands: []sqltypes.Type{sqltypes.Interval, sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Int64, false)},                         // INTERVAL / INTERVAL
+	{operator: Negate, operands: []sqltypes.Type{sqltypes.Interval}, result: sqltypes.ResultOf(sqltypes.Interval, false)},                                         // -INTERVAL
+	{operator: And, operands: []sqltypes.Type{sqltypes.Bool, sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                     // BOOL AND BOOL
+	{operator: Or, operands: []sqltypes.Type{sqltypes.Bool, sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                      // BOOL OR BOOL
+	{operator: Not, operands: []sqltypes.Type{sqltypes.Bool}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                                    // NOT BOOL
+	{operator: Concat, operands: []sqltypes.Type{sqltypes.String, sqltypes.String}, result: sqltypes.ResultOf(sqltypes.String, false)},                            // STRING || STRING
+	{operator: Concat, operands: []sqltypes.Type{sqltypes.Bytes, sqltypes.Bytes}, result: sqltypes.ResultOf(sqltypes.Bytes, false)},                               // BYTES || BYTES
+	{operator: Like, operands: []sqltypes.Type{sqltypes.String, sqltypes.String}, result: sqltypes.ResultOf(sqltypes.Bool, false)},                                // STRING [NOT] LIKE STRING
 }
 
 // levelTable holds the levels. Its first entry is the zero value of Level.

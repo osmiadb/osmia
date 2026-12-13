@@ -152,9 +152,8 @@ func all(n int, part func(int) Truth) Truth {
 // the values of an empty Map: TypeOf has the zero Kind there. A Struct
 // value has no names of its fields, so the fields of its type have no
 // names. A DECIMAL value gives DECIMAL(38, s), with the scale s of the
-// value, and a TIMESTAMP value TIMESTAMP without a time zone. The type of an
-// Array is the type of its elements together: a part that one element does
-// not give, another can.
+// value. The type of an Array is the type of its elements together: a part
+// that one element does not give, another can.
 //
 // TypeOf fails with TYPE_MISMATCH when two elements of an Array, two keys or
 // two values of a Map, have different types.

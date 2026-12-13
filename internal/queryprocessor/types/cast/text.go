@@ -14,8 +14,7 @@ import (
 // Format returns the text form of v, a value of the type t that is not
 // NULL: BOOL, a numeric type, UUID, TIMESTAMP, DATE, INTERVAL, STRING, or
 // JSON. A DECIMAL has the digits of the scale of t after the point, and a
-// TIMESTAMP the offset of the time zone of t. Format panics for a value of
-// another kind.
+// TIMESTAMP is in UTC. Format panics for a value of another kind.
 func Format(v types.Value, t types.Type) string {
 	t = t.ValueType()
 	// The other kinds have no text form.
@@ -38,7 +37,7 @@ func Format(v types.Value, t types.Type) string {
 	case types.UUID:
 		return v.AsUUID().String()
 	case types.Timestamp:
-		return v.AsTimestamp().Format(t.Zone())
+		return v.AsTimestamp().Format()
 	case types.Date:
 		return v.AsDate().Format()
 	case types.Interval:
@@ -54,8 +53,7 @@ func Format(v types.Value, t types.Type) string {
 // Parse reads the text s as a value of the type t, which is not Nullable:
 // BOOL, a numeric type, UUID, TIMESTAMP, DATE, INTERVAL, STRING, BYTES, or
 // JSON. A DECIMAL is read in its text form, and then fits DECIMAL(p, s) of
-// t. A TIMESTAMP can lack its offset when t has a time zone: the text is
-// then a time on the clock of that zone. A BYTES value is the bytes of the
+// t. A TIMESTAMP must have its offset. A BYTES value is the bytes of the
 // text. Parse panics for a type of another kind.
 //
 // It fails with INVALID_VALUE when s is not in the form of the type, and
@@ -105,7 +103,7 @@ func Parse(s string, t types.Type) (types.Value, error) {
 		}
 		return types.UUIDValue(u), nil
 	case types.Timestamp:
-		ts, err := timeval.ParseTimestamp(s, t.Zone())
+		ts, err := timeval.ParseTimestamp(s)
 		if err != nil {
 			return types.Value{}, err
 		}

@@ -122,8 +122,7 @@ func typeTables() ([]typeTable, error) {
 }
 
 // scalarTypes returns a type of each kind that holds no other value: of
-// DECIMAL, with the edges of its precision and its scale, and of TIMESTAMP,
-// without a time zone and with one.
+// DECIMAL, with the edges of its precision and its scale.
 func scalarTypes() ([]types.Type, error) {
 	var out []types.Type
 	for k := types.Kind(1); k.Valid(); k++ {
@@ -137,12 +136,6 @@ func scalarTypes() ([]types.Type, error) {
 				}
 				out = append(out, t)
 			}
-		case k == types.Timestamp:
-			z, err := timeval.LoadZone("Asia/Tokyo")
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, types.Of(k), types.TimestampIn(z))
 		default:
 			out = append(out, types.Of(k))
 		}
@@ -151,7 +144,7 @@ func scalarTypes() ([]types.Type, error) {
 }
 
 // typeName returns the name of the type t in the names of the columns and
-// the tables of the load, such as decimal_12_4 or timestamp_asia_tokyo.
+// the tables of the load, such as decimal_12_4.
 func typeName(t types.Type) string {
 	name := strings.ToLower(t.Kind().String())
 	// The other kinds have no argument.
@@ -159,10 +152,6 @@ func typeName(t types.Type) string {
 	switch t.Kind() {
 	case types.Decimal:
 		name += fmt.Sprintf("_%d_%d", t.Precision(), t.Scale())
-	case types.Timestamp:
-		if zone, ok := t.Zone().Name(); ok {
-			name += "_" + strings.ToLower(strings.ReplaceAll(zone, "/", "_"))
-		}
 	}
 	return name
 }

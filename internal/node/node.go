@@ -1274,7 +1274,10 @@ type shardAdjudicator struct {
 }
 
 // commitShared commits req of the Tenant Shard sh, which read SHARED
-// tables, with commit. It holds a ticket of the tenant of req from before
+// tables, with commit, the commit of adj. adj is the Adjudicator of the term
+// of sh that the caller took once: the ticket and the commit belong to the
+// same term, also when a new term of sh starts while the projection catches
+// up. It holds a ticket of the tenant of req from before
 // the check of its reads of SHARED tables until the State Machine of sh
 // applied its entry, or until the commit ends without one. The ticket
 // outlasts the call when ctx ends after the Journal took the entry. With the
@@ -1283,11 +1286,7 @@ type shardAdjudicator struct {
 // the history of the projection after the snapshot of req: a write after it
 // aborts req with SharedConflict. Then it commits req with commit. A
 // failure to catch up fails the commit before its entry, as ReadLSN does.
-func (n *Node) commitShared(ctx context.Context, sh *shardUnit, req commitrequest.Request, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
-	adj, err := sh.leading()
-	if err != nil {
-		return commitrequest.Answer{}, err
-	}
+func (n *Node) commitShared(ctx context.Context, sh *shardUnit, adj *adjudicator.Adjudicator, req commitrequest.Request, commit func(context.Context, commitrequest.Request) (commitrequest.Answer, error)) (commitrequest.Answer, error) {
 	gen := adj.AcquireRefTicket(req.Tenant)
 	if _, err := (refSource{n: n}).ReadIndex(ctx); err != nil {
 		adj.ReleaseRefTicket(req.Tenant, gen, false)
@@ -1348,7 +1347,10 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 	var ans commitrequest.Answer
 	var err error
 	if len(req.SharedReads) > 0 && a.sh != a.n.global {
-		ans, err = a.n.commitShared(ctx, a.sh, req, a.termAdjudicator.Commit)
+		var adj *adjudicator.Adjudicator
+		if adj, err = a.sh.leading(); err == nil {
+			ans, err = a.n.commitShared(ctx, a.sh, adj, req, adj.Commit)
+		}
 	} else {
 		ans, err = a.termAdjudicator.Commit(ctx, req)
 	}
@@ -1365,7 +1367,7 @@ func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 	if err != nil {
 		return nil, err
 	}
-	return shardAlone{Alone: r, a: a}, nil
+	return shardAlone{Alone: r, adj: adj, a: a}, nil
 }
 
 // shardAlone is a run alone of a shard: its commit checks the reads of
@@ -1373,14 +1375,16 @@ func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, erro
 // leaves work for the pass of the transitions wakes it.
 type shardAlone struct {
 	*adjudicator.Alone
-	a shardAdjudicator
+	// adj is the Adjudicator of the term that began the run.
+	adj *adjudicator.Adjudicator
+	a   shardAdjudicator
 }
 
 func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
 	var ans commitrequest.Answer
 	var err error
 	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
-		ans, err = r.a.n.commitShared(ctx, r.a.sh, req, r.Alone.Commit)
+		ans, err = r.a.n.commitShared(ctx, r.a.sh, r.adj, req, r.Alone.Commit)
 		r.End()
 	} else {
 		ans, err = r.Alone.Commit(ctx, req)

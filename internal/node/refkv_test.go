@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
@@ -20,6 +21,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -570,6 +572,87 @@ func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 		t.Fatalf("the commit of the run alone = %+v, %v, want an abort before the floor of the SHARED tables", ans, err)
 	}
 	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (2)")
+}
+
+// A commit that reads SHARED tables commits in the term whose Adjudicator
+// gave its ticket. When the term ends and a new term of the shard starts
+// while the projection catches up, the commit fails with the end of its
+// term, and the new term takes no entry of it.
+func TestACommitWithSharedReadsStaysInTheTermOfItsTicket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatalf("Lead: %v", err)
+		}
+		ta, _, shardA, _ := distinctShardTenants(t)
+		mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
+		synctest.Wait()
+		sh := n.byID[shardA]
+		views := sh.machine.Views()
+		ended := adjudicator.Start(adjudicator.Config{
+			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
+			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadRange: readRange(views), Consumers: n.consumerSource(sh),
+		})
+		live := sh.adj.Swap(ended)
+		snapshot, sharedSnapshot := sh.log.CommittedLSN(), n.ref.publishedLSN()
+		// The Global Shard seems to have appended an entry that the
+		// projection does not hold, so the commit waits for the projection.
+		global := n.global.adj.Swap(adjudicator.Start(adjudicator.Config{
+			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clock.Real{}, Floor: sharedSnapshot + 1, CatalogVersion: n.global.catalogVersion(),
+		}))
+
+		key := []byte("node test key")
+		type result struct {
+			ans commitrequest.Answer
+			err error
+		}
+		done := make(chan result, 1)
+		commit := testworkers.Start(1, func(int) error {
+			ans, err := shardAdjudicator{termAdjudicator{n: n, sh: sh}}.Commit(t.Context(), commitrequest.Request{
+				Tenant:         refTenantOf(ta),
+				Snapshot:       snapshot,
+				Writes:         []commitrequest.Range{commitrequest.Point(key)},
+				Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
+				Catalog:        sh.catalogVersion(),
+				SharedSnapshot: sharedSnapshot,
+				SharedReads:    []commitrequest.Range{commitrequest.Point([]byte("node test shared key"))},
+			})
+			done <- result{ans, err}
+			return nil
+		})
+		synctest.Wait()
+		n.global.adj.Store(global)
+		if len(done) != 0 {
+			_ = commit.Wait()
+			t.Fatalf("the commit ended before the projection caught up: %+v", <-done)
+		}
+		ended.StopWaiting()
+		sh.adj.Store(live)
+		mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
+		if err := commit.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		got := <-done
+		if !hasReasonOf(got.err, reasons.LeaderUnavailable) {
+			t.Fatalf("the commit whose term ended = %+v, %v, want LEADER_UNAVAILABLE", got.ans, got.err)
+		}
+		if appended := live.AppendedLSN(); appended != snapshot {
+			t.Fatalf("the new term appended up to LSN %d after LSN %d", appended, snapshot)
+		}
+	})
 }
 
 // refPublish is what a publish of the projection saw: the LSN that it

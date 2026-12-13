@@ -207,32 +207,6 @@ kinds {
   class: KEY_CLASS_DATA
 }
 kinds {
-  name: "columnar_part"
-  tag: "15"
-  parts: "table ID"
-  parts: "partition day"
-  parts: "part hash"
-  value: "The description of the `.cpart` file"
-  description: "One live `.cpart` file of the Columnar Store, which holds rows of an Append-Only table for one UTC day"
-  encodings: "uint"
-  encodings: "opaque"
-  encodings: "opaque"
-  class: KEY_CLASS_DATA
-}
-kinds {
-  name: "columnar_tombstone"
-  tag: "16"
-  parts: "table ID"
-  parts: "tenant ID (empty for a deletion of the whole table)"
-  parts: "LSN"
-  value: "What the deletion removes"
-  description: "One logical deletion of rows of an Append-Only table in the Columnar Store, at the LSN of the entry that committed it. Snapshots after the commit of the deletion do not read the rows"
-  encodings: "uint"
-  encodings: "tenant"
-  encodings: "uint"
-  class: KEY_CLASS_DATA
-}
-kinds {
   name: "shard_map"
   tag: "17"
   value: "The shard placement map: epoch, virtual bucket ranges, and tenant pins"
@@ -264,17 +238,6 @@ kinds {
   class: KEY_CLASS_DATA
 }
 kinds {
-  name: "columnar_seq"
-  tag: "1a"
-  parts: "table ID"
-  parts: "tenant ID"
-  value: "The highest internal sequence number given"
-  description: "The counter of the internal sequence numbers of the rows of one Append-Only table. A table with a tenant column has one counter for each tenant"
-  encodings: "uint"
-  encodings: "table_tenant"
-  class: KEY_CLASS_DATA
-}
-kinds {
   name: "stream_event"
   tag: "1b"
   parts: "stream ID"
@@ -298,13 +261,7 @@ kinds {
   encodings: "opaque"
   class: KEY_CLASS_DATA
 }
-kinds {
-  name: "columnar_table"
-  tag: "1d"
-  parts: "table ID"
-  value: "The columns of the table as the Columnar Store reads and writes its rows: the ID, the kind, the scale, and the index of each column, and the value that the rows from before a column hold in it"
-  description: "The columns of one Append-Only table in the Columnar Store, after the last change of its columns. A `.cpart` file written before an `ADD COLUMN` lacks the column, and its rows hold the value of the rows from before the column"
-  encodings: "uint"
-  class: KEY_CLASS_DATA
-}
 retired: "reclaim"
+retired: "columnar_tombstone"
+retired: "columnar_seq"
+retired: "columnar_table"

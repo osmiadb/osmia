@@ -11,7 +11,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -66,13 +65,8 @@ type TableState struct {
 	// StreamError records any StreamRoot/StreamEvent error or missing
 	// ErrNoEvent on deleted/unborn/dropped stream endpoints seen by a view.
 	StreamError string `json:"stream_error,omitempty"`
-	// Columnar holds the rows of each table of the Columnar Store that a
-	// view read: none for a start. ColumnarError says why a view did not
-	// read them.
-	Columnar      map[uint64][]columnar.Row `json:"columnar,omitempty"`
-	ColumnarError string                    `json:"columnar_error,omitempty"`
 	// CatalogVersion, HasDigest, Digest, and DigestError capture the pinned
-	// catalog version and 4-domain View.Digest() of a view.
+	// catalog version and View.Digest() of a view.
 	CatalogVersion logentry.LSN        `json:"catalog_version,omitzero"`
 	HasDigest      bool                `json:"has_digest,omitzero"`
 	Digest         statemachine.Digest `json:"digest,omitzero"`
@@ -139,15 +133,12 @@ func CheckOpened(commits []Commit, opened TableState) []Violation {
 // CheckViews checks SE-2 on views, the reads of views that a life held while
 // the State Machine applied later entries: each read the writes of the
 // committed entries up to its LSN, and none of a later entry, including
-// StreamRoot/StreamEvent pinning, CatalogVersion, and View.Digest(). It also
-// checks CL-2 on the rows of the Columnar Store that each view read, while
-// the State Machine flushed its MemParts, and merged and rewrote its parts.
+// StreamRoot/StreamEvent pinning, CatalogVersion, and View.Digest().
 func CheckViews(commits []Commit, views []TableState) []Violation {
 	var vs []Violation
 	wantDigests, wantCatalogs := expectedViewMetadata(commits, views)
 	for _, v := range views {
 		vs = append(vs, checkTables("SE-2", fmt.Sprintf("the view at LSN %d", v.LSN), commits, v)...)
-		vs = append(vs, checkViewRows(commits, v)...)
 		vs = append(vs, checkViewStreams(commits, v)...)
 		if v.HasDigest {
 			if wantCat, ok := wantCatalogs[v.LSN]; ok && v.CatalogVersion != wantCat {
@@ -274,10 +265,8 @@ func expectedViewMetadata(commits []Commit, views []TableState) (map[logentry.LS
 
 // checkTables returns the violations of invariant when the keys and the
 // values of got, which what names, are not those that the committed entries
-// up to the LSN of got write. It leaves out the keys of the kinds
-// columnar_part and columnar_tombstone, which the State Machine writes for
-// the files of the Columnar Store and the model does not build. The
-// messages name the keys, and not the values.
+// up to the LSN of got write. The messages name the keys, and not the
+// values.
 func checkTables(invariant, what string, commits []Commit, got TableState) []Violation {
 	var vs []Violation
 	add := func(format string, args ...any) {
@@ -294,7 +283,7 @@ func checkTables(invariant, what string, commits []Commit, got TableState) []Vio
 	}
 	keys := slices.Sorted(maps.Keys(want))
 	for k := range got.Tables {
-		if _, ok := want[k]; !ok && !columnarKey([]byte(k)) {
+		if _, ok := want[k]; !ok {
 			keys = append(keys, k)
 		}
 	}
@@ -336,8 +325,6 @@ type jsonTableState struct {
 	Tables         map[string]string                   `json:"tables"`
 	Streams        map[logentry.StreamID][]StreamEvent `json:"streams,omitempty"`
 	StreamError    string                              `json:"stream_error,omitempty"`
-	Columnar       map[uint64][]columnar.Row           `json:"columnar,omitempty"`
-	ColumnarError  string                              `json:"columnar_error,omitempty"`
 	CatalogVersion logentry.LSN                        `json:"catalog_version,omitzero"`
 	HasDigest      bool                                `json:"has_digest,omitzero"`
 	Digest         statemachine.Digest                 `json:"digest,omitzero"`
@@ -349,7 +336,6 @@ type jsonTableState struct {
 func (s TableState) MarshalJSON() ([]byte, error) {
 	return json.Marshal(jsonTableState{
 		LSN: s.LSN, Tables: hexTables(s.Tables), Streams: s.Streams, StreamError: s.StreamError,
-		Columnar: s.Columnar, ColumnarError: s.ColumnarError,
 		CatalogVersion: s.CatalogVersion, HasDigest: s.HasDigest, Digest: s.Digest, DigestError: s.DigestError,
 	})
 }
@@ -365,7 +351,6 @@ func (s *TableState) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	s.LSN, s.Tables, s.Streams, s.StreamError = j.LSN, tables, j.Streams, j.StreamError
-	s.Columnar, s.ColumnarError = j.Columnar, j.ColumnarError
 	s.CatalogVersion, s.HasDigest, s.Digest, s.DigestError = j.CatalogVersion, j.HasDigest, j.Digest, j.DigestError
 	return nil
 }

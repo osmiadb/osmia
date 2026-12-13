@@ -78,7 +78,6 @@ func TestCheckOnlineChangesReportsARewriteOfRows(t *testing.T) {
 	span := keyspace.TableRowGroupSpan(41)
 	rows := logentry.TableDeleteRange{Lower: span.Start, Upper: span.End}
 	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{rows}), alterOps()), "OP-1", "deletes the range", "whose definition stays")
-	onlineReports(t, CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{logentry.ColumnarDelete{TableID: 41}}), alterOps()), "OP-1", "deletes rows of the Append-Only table 41")
 	drop := logentry.TableDelete{Key: catalog.DescriptorKey(41)}
 	if vs := CheckOnlineChanges(alterFrames(t, nil, []logentry.Mutation{drop, rows}), alterOps()); len(vs) > 0 {
 		t.Fatalf("a sync that also drops the table: got the violations %v, want none", vs)

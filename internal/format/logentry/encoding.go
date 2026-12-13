@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -17,10 +16,7 @@ import (
 // encode e.LSN, because the Journal gives the LSN when it receives the
 // bytes. It fails when a mutation is nil or a pointer, when a TableDeleteRange
 // does not have Lower before Upper, when a StreamDelete breaks the rules of
-// CheckStreamDelete, when a Columnar mutation breaks the rules of
-// CheckColumnarAppend, CheckColumnarDelete, CheckExpireColumnarParts, or
-// CheckColumnarAlterTable, or
-// when the leader time is outside the years 1 to 9999. Every build
+// CheckStreamDelete, or when the leader time is outside the years 1 to 9999. Every build
 // refuses to apply such an entry, so the leader must not pass it to the
 // Journal.
 func EncodeEntry(e Entry) ([]byte, error) {
@@ -48,35 +44,15 @@ func EncodeEntry(e Entry) ([]byte, error) {
 			kind = &internalv1.Effect{Kind: &internalv1.Effect_TableDeleteRange{TableDeleteRange: &internalv1.TableDeleteRange{Lower: eff.Lower, Upper: eff.Upper}}}
 		case StreamAppend:
 			kind = &internalv1.Effect{Kind: &internalv1.Effect_StreamAppend{StreamAppend: &internalv1.StreamAppend{StreamId: uint64(eff.Stream), Position: eff.Position, Events: eff.Events}}}
-		case ColumnarAppend:
-			if err := CheckColumnarAppend(i, len(e.Mutations), eff); err != nil {
-				return nil, fmt.Errorf("encode the entry: %w", err)
-			}
-			kind = &internalv1.Effect{Kind: &internalv1.Effect_ColumnarAppend{ColumnarAppend: columnarAppendMessage(eff)}}
-		case ColumnarDelete:
-			if err := CheckColumnarDelete(i, len(e.Mutations), eff); err != nil {
-				return nil, fmt.Errorf("encode the entry: %w", err)
-			}
-			kind = &internalv1.Effect{Kind: &internalv1.Effect_ColumnarDelete{ColumnarDelete: &internalv1.ColumnarDelete{TableId: eff.TableID, HasTenant: eff.HasTenant, Tenant: eff.Tenant}}}
-		case ExpireColumnarParts:
-			if err := CheckExpireColumnarParts(i, len(e.Mutations), eff); err != nil {
-				return nil, fmt.Errorf("encode the entry: %w", err)
-			}
-			kind = &internalv1.Effect{Kind: &internalv1.Effect_ExpireColumnarParts{ExpireColumnarParts: expireMessage(eff)}}
 		case StreamDelete:
 			if err := CheckStreamDelete(i, len(e.Mutations), eff); err != nil {
 				return nil, fmt.Errorf("encode the entry: %w", err)
 			}
 			kind = &internalv1.Effect{Kind: &internalv1.Effect_StreamDelete{StreamDelete: streamDeleteMessage(eff)}}
-		case ColumnarAlterTable:
-			if err := CheckColumnarAlterTable(i, len(e.Mutations), eff); err != nil {
-				return nil, fmt.Errorf("encode the entry: %w", err)
-			}
-			kind = &internalv1.Effect{Kind: &internalv1.Effect_ColumnarAlterTable{ColumnarAlterTable: alterMessage(eff)}}
 		case nil:
 			return nil, fmt.Errorf("encode the entry: mutation %d of %d is nil", i, len(e.Mutations))
 		default:
-			return nil, fmt.Errorf("encode the entry: mutation %d of %d has the type %T, and the mutations are the types TablePut, TableDelete, TableDeleteRange, StreamAppend, StreamDelete, ColumnarAppend, ColumnarDelete, ExpireColumnarParts, and ColumnarAlterTable", i, len(e.Mutations), eff)
+			return nil, fmt.Errorf("encode the entry: mutation %d of %d has the type %T, and the mutations are the types TablePut, TableDelete, TableDeleteRange, StreamAppend, and StreamDelete", i, len(e.Mutations), eff)
 		}
 		msg.Effects[i] = kind
 	}
@@ -164,157 +140,9 @@ func DecodeEntry(lsn LSN, data []byte) (Entry, error) {
 				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
 			}
 			e.Mutations[i] = d
-		case *internalv1.Effect_ColumnarAppend:
-			a, err := columnarAppend(i, len(msg.Effects), kind.ColumnarAppend)
-			if err != nil {
-				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
-			}
-			e.Mutations[i] = a
-		case *internalv1.Effect_ColumnarDelete:
-			d := kind.ColumnarDelete
-			del := ColumnarDelete{TableID: d.GetTableId(), HasTenant: d.GetHasTenant(), Tenant: d.GetTenant()}
-			if err := CheckColumnarDelete(i, len(msg.Effects), del); err != nil {
-				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
-			}
-			e.Mutations[i] = del
-		case *internalv1.Effect_ExpireColumnarParts:
-			x := expire(kind.ExpireColumnarParts)
-			if err := CheckExpireColumnarParts(i, len(msg.Effects), x); err != nil {
-				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
-			}
-			e.Mutations[i] = x
-		case *internalv1.Effect_ColumnarAlterTable:
-			a, err := alterTable(i, len(msg.Effects), kind.ColumnarAlterTable)
-			if err != nil {
-				return Entry{}, fmt.Errorf("decode the entry at LSN %d: %w", lsn, err)
-			}
-			e.Mutations[i] = a
 		default:
 			return Entry{}, &unknownMutationError{lsn: lsn, i: i, n: len(msg.Effects)}
 		}
 	}
 	return e, nil
-}
-
-// columnarAppendMessage returns the message of a, which CheckColumnarAppend
-// accepts.
-func columnarAppendMessage(a ColumnarAppend) *internalv1.ColumnarAppend {
-	msg := &internalv1.ColumnarAppend{
-		TableId:           a.TableID,
-		PartitionDay:      a.PartitionDay,
-		HasTenant:         a.HasTenant,
-		Tenant:            a.Tenant,
-		TimeIndexColumnId: a.TimeIndexColumnID,
-		Columns:           make([]*internalv1.ColumnarColumn, len(a.Columns)),
-		FirstSeq:          a.FirstSeq,
-		Timestamps:        a.Timestamps,
-		Rows:              a.Rows,
-	}
-	for j, c := range a.Columns {
-		msg.Columns[j] = &internalv1.ColumnarColumn{
-			ColumnId: c.ColumnID,
-			Kind:     internalv1.TypeKind(c.Kind),
-			Nullable: c.Nullable,
-			Scale:    uint32(c.Scale),
-			Indexed:  c.Indexed,
-		}
-	}
-	return msg
-}
-
-// columnarAppend returns the ColumnarAppend of msg, the mutation i of n. It
-// fails when a kind or a scale does not fit in a byte, or when the result
-// breaks a rule of CheckColumnarAppend.
-func columnarAppend(i, n int, msg *internalv1.ColumnarAppend) (ColumnarAppend, error) {
-	a := ColumnarAppend{
-		TableID:           msg.GetTableId(),
-		PartitionDay:      msg.GetPartitionDay(),
-		HasTenant:         msg.GetHasTenant(),
-		Tenant:            msg.GetTenant(),
-		TimeIndexColumnID: msg.GetTimeIndexColumnId(),
-		Columns:           make([]ColumnarColumnSpec, len(msg.GetColumns())),
-		FirstSeq:          msg.GetFirstSeq(),
-		Timestamps:        msg.GetTimestamps(),
-		Rows:              msg.GetRows(),
-	}
-	for j, c := range msg.GetColumns() {
-		kind, scale := c.GetKind(), c.GetScale()
-		if kind < 0 || kind > math.MaxUint8 || scale > math.MaxUint8 {
-			return ColumnarAppend{}, fmt.Errorf("mutation %d of %d appends rows to the Append-Only table %d, and its column %d has the kind %d and the scale %d; each fits in a byte", i, n, a.TableID, j, kind, scale)
-		}
-		a.Columns[j] = ColumnarColumnSpec{
-			ColumnID: c.GetColumnId(),
-			Kind:     uint8(kind),
-			Nullable: c.GetNullable(),
-			Scale:    uint8(scale),
-			Indexed:  c.GetIndexed(),
-		}
-	}
-	if err := CheckColumnarAppend(i, n, a); err != nil {
-		return ColumnarAppend{}, err
-	}
-	return a, nil
-}
-
-// expireMessage returns the message of x.
-func expireMessage(x ExpireColumnarParts) *internalv1.ExpireColumnarParts {
-	msg := &internalv1.ExpireColumnarParts{TableId: x.TableID, Partitions: make([]*internalv1.ExpiredPartition, len(x.Partitions))}
-	for j, p := range x.Partitions {
-		msg.Partitions[j] = &internalv1.ExpiredPartition{PartitionDay: p.PartitionDay, MaxTimestamp: p.MaxTimestamp}
-	}
-	return msg
-}
-
-// expire returns the ExpireColumnarParts of msg.
-func expire(msg *internalv1.ExpireColumnarParts) ExpireColumnarParts {
-	x := ExpireColumnarParts{TableID: msg.GetTableId(), Partitions: make([]ExpiredPartition, len(msg.GetPartitions()))}
-	for j, p := range msg.GetPartitions() {
-		x.Partitions[j] = ExpiredPartition{PartitionDay: p.GetPartitionDay(), MaxTimestamp: p.GetMaxTimestamp()}
-	}
-	return x
-}
-
-// alterMessage returns the message of a, which CheckColumnarAlterTable
-// accepts.
-func alterMessage(a ColumnarAlterTable) *internalv1.ColumnarAlterTable {
-	msg := &internalv1.ColumnarAlterTable{TableId: a.TableID, Columns: make([]*internalv1.ColumnarAlterColumn, len(a.Columns)), DroppedColumnIds: a.DroppedColumnIDs}
-	for j, c := range a.Columns {
-		msg.Columns[j] = &internalv1.ColumnarAlterColumn{
-			ColumnId:             c.ColumnID,
-			Kind:                 internalv1.TypeKind(c.Kind),
-			Scale:                uint32(c.Scale),
-			Indexed:              c.Indexed,
-			HasOriginDefault:     c.HasOriginDefault,
-			OriginDefaultPayload: c.OriginDefault,
-		}
-	}
-	return msg
-}
-
-// alterTable returns the ColumnarAlterTable of msg, the mutation i of n. It
-// fails when a kind or a scale does not fit in a byte, or when the result
-// breaks a rule of CheckColumnarAlterTable.
-func alterTable(i, n int, msg *internalv1.ColumnarAlterTable) (ColumnarAlterTable, error) {
-	a := ColumnarAlterTable{TableID: msg.GetTableId(), DroppedColumnIDs: msg.GetDroppedColumnIds()}
-	if cols := msg.GetColumns(); len(cols) > 0 {
-		a.Columns = make([]ColumnarAlterColumn, len(cols))
-	}
-	for j, c := range msg.GetColumns() {
-		kind, scale := c.GetKind(), c.GetScale()
-		if kind < 0 || kind > math.MaxUint8 || scale > math.MaxUint8 {
-			return ColumnarAlterTable{}, fmt.Errorf("mutation %d of %d changes the columns of the Append-Only table %d, and its column %d has the kind %d and the scale %d; each fits in a byte", i, n, a.TableID, j, kind, scale)
-		}
-		a.Columns[j] = ColumnarAlterColumn{
-			ColumnID:         c.GetColumnId(),
-			Kind:             uint8(kind),
-			Scale:            uint8(scale),
-			Indexed:          c.GetIndexed(),
-			HasOriginDefault: c.GetHasOriginDefault(),
-			OriginDefault:    c.GetOriginDefaultPayload(),
-		}
-	}
-	if err := CheckColumnarAlterTable(i, n, a); err != nil {
-		return ColumnarAlterTable{}, err
-	}
-	return a, nil
 }

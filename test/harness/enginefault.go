@@ -163,10 +163,9 @@ func writeEngineChange(path string, data []byte, off int64, bit byte) (engineCha
 }
 
 // checkChangedEngine checks SE-6 on life, which ran after the change c of a
-// committed file of the storage engine or of a part of the Columnar Store,
-// and ended with stop. A stop is a stop with data_corrupted, which CheckStop
-// checks, and its line names the file that c changed: no other file has a
-// changed byte. A life that did not stop, or that stopped in the stop that
+// committed file of the storage engine, and ended with stop. A stop is a
+// stop with data_corrupted, which CheckStop checks, and its line names the
+// file that c changed: no other file has a changed byte. A life that did not stop, or that stopped in the stop that
 // SIGTERM began after the server answered every request of the life
 // (Stop.Terminated), read what the life before it read: each Query of the
 // life before it that succeeded gets the same rows again, or ends with an

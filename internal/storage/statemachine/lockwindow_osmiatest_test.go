@@ -3,10 +3,8 @@
 package statemachine_test
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -153,177 +150,11 @@ func TestLockWindowStreamMutate(t *testing.T) {
 	})
 }
 
-// TestLockWindowW1PublishBefore pauses Apply(L) at StageAfterPublishBefore
-// during (1) a MemPart flush, (2) a ColumnarAlterTable, and (3) a ColumnarDelete,
-// proving concurrent Views().View() observes L-1 cleanly with Ref[L-1].Digest.
-func TestLockWindowW1PublishBefore(t *testing.T) {
-	testport.SetSmallThresholds(true)
-	t.Cleanup(func() { testport.SetSmallThresholds(false) })
-
-	cases := []struct {
-		name    string
-		prepare func(t *testing.T, m *statemachine.Machine) logentry.Entry
-	}{
-		{
-			name: "MemPart flush",
-			prepare: func(t *testing.T, m *statemachine.Machine) logentry.Entry {
-				// LSN 1 flushes, LSN 2 stays in MemParts, LSN 3 exceeds smallFlushMax (4 KiB) and flushes MemParts.
-				applyAll(t, m,
-					entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}},
-					entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{appendRows(7, "a", 2, 2)}},
-				)
-				// Build an append of ~5 KiB so txn.Finish(false) flushes MemParts during LSN 3.
-				big := logentry.ColumnarAppend{
-					TableID: 7, PartitionDay: rowsDay, HasTenant: true, Tenant: "a", TimeIndexColumnID: 1, FirstSeq: 3,
-					Columns: []logentry.ColumnarColumnSpec{
-						{ColumnID: 1, Kind: kindTimestamp},
-						{ColumnID: 2, Kind: kindString, Nullable: true},
-					},
-				}
-				payload := strings.Repeat("x", 512)
-				for i := range 10 {
-					ts := int64(rowsDay)*logentry.MicrosPerDay + int64(10+i)*1_000_000
-					big.Timestamps = append(big.Timestamps, ts)
-					big.Rows = append(big.Rows, field(field(nil, 1, appendVarint(ts)), 2, []byte(payload)))
-				}
-				return logentry.Entry{LeaderTime: t0.Add(2 * time.Second), Mutations: []logentry.Mutation{big}}
-			},
-		},
-		{
-			name: "ColumnarAlterTable",
-			prepare: func(t *testing.T, m *statemachine.Machine) logentry.Entry {
-				applyAll(t, m,
-					entry{at: t0, mutations: []logentry.Mutation{appendWith("a", 1, 1, []uint32{1, 2}, map[uint32][]byte{2: []byte("old-flushed")})}},
-					entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{appendWith("b", 2, 2, []uint32{1, 2}, map[uint32][]byte{2: []byte("old-mem")})}},
-				)
-				return logentry.Entry{
-					LeaderTime: t0.Add(2 * time.Second),
-					Mutations: []logentry.Mutation{logentry.ColumnarAlterTable{
-						TableID:          7,
-						DroppedColumnIDs: []uint32{2},
-						Columns: []logentry.ColumnarAlterColumn{
-							{ColumnID: 1, Kind: kindTimestamp},
-							{ColumnID: 3, Kind: kindString, HasOriginDefault: true, OriginDefault: []byte("origin-v")},
-						},
-					}},
-				}
-			},
-		},
-		{
-			name: "ColumnarDelete",
-			prepare: func(t *testing.T, m *statemachine.Machine) logentry.Entry {
-				applyAll(t, m,
-					entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}},
-					entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{appendRows(7, "a", 2, 2), appendRows(7, "b", 1, 3)}},
-				)
-				return logentry.Entry{
-					LeaderTime: t0.Add(2 * time.Second),
-					Mutations:  []logentry.Mutation{logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "a"}},
-				}
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ex := backgroundtest.New(t, clock.Real{})
-				m, err := statemachine.Open(vfs.NewMem(), umDir, statemachine.Options{
-					Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
-					StreamSegmentSize: umSegSize,
-				})
-				if err != nil {
-					t.Fatalf("Open: %v", err)
-				}
-				defer func() {
-					if err := m.Close(); err != nil {
-						t.Errorf("Close: %v", err)
-					}
-				}()
-
-				nextEntry := tc.prepare(t, m)
-				prevLSN := m.AppliedLSN()
-				nextLSN := prevLSN + 1
-				refPrev := digest(t, m)
-				rawNext := mustEncode(t, nextEntry)
-
-				gate := newStageGate(statemachine.StageAfterPublishBefore)
-				statemachine.SetCommitHook(gate.hook)
-				defer statemachine.SetCommitHook(nil)
-
-				var pinned *statemachine.View
-				gate.armed.Store(true)
-				err = testworkers.Start(2, func(i int) error {
-					if i == 0 {
-						return m.Apply(nextLSN, rawNext)
-					}
-					<-gate.entered
-					v, err := m.Views().View()
-					if err != nil {
-						close(gate.release)
-						return fmt.Errorf("View at W1: %w", err)
-					}
-					pinned = v
-					if v.LSN() != prevLSN {
-						close(gate.release)
-						return fmt.Errorf("W1 View.LSN() = %d, want %d", v.LSN(), prevLSN)
-					}
-					if d, err := v.Digest(); err != nil {
-						close(gate.release)
-						return fmt.Errorf("W1 View.Digest: %w", err)
-					} else if d != refPrev {
-						close(gate.release)
-						return fmt.Errorf("W1 View.Digest = %s, want %s", d, refPrev)
-					}
-					close(gate.release)
-					return nil
-				}).Wait()
-				if err != nil {
-					if pinned != nil {
-						closeView(t, pinned)
-					}
-					t.Fatal(err)
-				}
-
-				refNext := digest(t, m)
-				checkpointAndWait(t, ex, m)
-				if d, err := pinned.Digest(); err != nil || d != refPrev {
-					closeView(t, pinned)
-					t.Fatalf("W1 pinned View.Digest after commit+checkpoint = (%s, %v), want %s", d, err, refPrev)
-				}
-				closeView(t, pinned)
-
-				vNow := view(t, m)
-				defer closeView(t, vNow)
-				if d, err := vNow.Digest(); err != nil || vNow.LSN() != nextLSN || d != refNext {
-					t.Fatalf("post-W1 View = (LSN %d, %s, %v), want (%d, %s)", vNow.LSN(), d, err, nextLSN, refNext)
-				}
-			})
-		})
-	}
-}
-
-func appendVarint(v int64) []byte {
-	var buf [10]byte
-	u := uint64(v) << 1
-	if v < 0 {
-		u = ^u
-	}
-	n := 0
-	for u >= 0x80 {
-		buf[n] = byte(u) | 0x80
-		u >>= 7
-		n++
-	}
-	buf[n] = byte(u)
-	return buf[:n+1]
-}
-
 // TestLockWindowW2TablesWrite pauses Apply(L) at StageAfterTablesWrite (after
-// tables.Write, BEFORE PublishAfter / publishLocked(L)), lets an automatic KV
-// flush and afterFlush complete while paused, proves concurrent Views().View()
-// observes L with Ref[L].Digest, and proves zero retired .cpart or .seg files
-// remain on disk after v.Close().
+// tables.Write, BEFORE the publication of L), lets an automatic KV flush and
+// afterFlush complete while paused, proves concurrent Views().View() observes
+// L with Ref[L].Digest, and proves zero retired .seg files remain on disk
+// after v.Close().
 func TestLockWindowW2TablesWrite(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
@@ -344,31 +175,23 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 			}
 		}()
 
-		// LSN 1: create solo-tenant .cpart ("retire"), stream 1 with 2 segments (seg 0 = pos 0..1, seg 1 = pos 2..3),
+		// LSN 1: create stream 1 with 2 segments (seg 0 = pos 0..1, seg 1 = pos 2..3),
 		// and KV keys so 4 range deletes will trigger an automatic KV flush.
 		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{
-			appendRows(7, "retire", 1, 1),
 			emit(1, 0, "e0", "e1", "e2", "e3"),
 			put("r/a", "1"), put("r/b", "2"), put("r/c", "3"), put("r/d", "4"),
 		}})
 		checkpointAndWait(t, ex, m)
 
-		// Capture the retired .cpart and .seg names before LSN 2 deletes them.
-		cpartsBefore, err := mem.List(filepath.Join(umDir, "columnar"))
-		if err != nil || len(cpartsBefore) != 1 {
-			t.Fatalf("columnar files before L=2 = %v, %v, want 1 .cpart", cpartsBefore, err)
-		}
-		retiredCPart := cpartsBefore[0]
+		// Name the .seg that LSN 2 retires.
 		retiredSeg := "00000000000000000000-00000000.seg"
 
-		// Prepare LSN 2: delete solo-tenant "retire", retire stream 1 seg 0 (pos 0..2),
-		// keep a live tenant "keep" in MemParts, and include 4 TableDeleteRanges to trigger
-		// automatic KV flush (MemtableRangeDeletionsMax = 4 under small thresholds).
+		// Prepare LSN 2: retire stream 1 seg 0 (pos 0..2), and include 4
+		// TableDeleteRanges to trigger automatic KV flush
+		// (MemtableRangeDeletionsMax = 4 under small thresholds).
 		entryL2 := logentry.Entry{
 			LeaderTime: t0.Add(time.Second),
 			Mutations: []logentry.Mutation{
-				logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "retire"},
-				appendRows(7, "keep", 1, 2),
 				deleteEvents(1, 0, 2),
 				delRange("r/a", "r/b"),
 				delRange("r/b", "r/c"),
@@ -380,7 +203,6 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 
 		// Precompute Ref[2].Digest on an empty Machine.
 		refM := build(t, entry{at: t0, mutations: []logentry.Mutation{
-			appendRows(7, "retire", 1, 1),
 			emit(1, 0, "e0", "e1", "e2", "e3"),
 			put("r/a", "1"), put("r/b", "2"), put("r/c", "3"), put("r/d", "4"),
 		}})
@@ -400,25 +222,19 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 				return m.Apply(2, rawL2)
 			}
 			<-gate.entered
-			// Let the automatic KV flush & afterFlush finish BEFORE PublishAfter / publishLocked(2).
+			// Let the automatic KV flush & afterFlush finish BEFORE the publication of LSN 2.
 			ex.RunUntilQuiet()
-			tables, _ := m.Layers()
-			dur, err := tables.DurableApplied()
+			durable, err := m.CheckpointLSN()
 			if err != nil {
 				close(gate.release)
-				return fmt.Errorf("DurableApplied at W2: %w", err)
+				return fmt.Errorf("CheckpointLSN at W2: %w", err)
 			}
-			var rec internalv1.AppliedRecord
-			if err := protoUnmarshal(dur, &rec); err != nil {
+			if durable != 2 {
 				close(gate.release)
-				return fmt.Errorf("decode DurableApplied at W2: %w", err)
-			}
-			if rec.GetLsn() != 2 {
-				close(gate.release)
-				return fmt.Errorf("expected automatic KV flush to reach LSN 2 at W2, got LSN %d", rec.GetLsn())
+				return fmt.Errorf("expected automatic KV flush to reach LSN 2 at W2, got LSN %d", durable)
 			}
 
-			// Concurrent View at W2 (after KV flush + afterFlush, before PublishAfter/publishLocked).
+			// Concurrent View at W2 (after KV flush + afterFlush, before the publication).
 			v, err := m.Views().View()
 			if err != nil {
 				close(gate.release)
@@ -446,121 +262,17 @@ func TestLockWindowW2TablesWrite(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// After Apply(2) finishes PublishAfter & publishLocked(2), vAtW2 must still match Ref[2].
+		// After Apply(2) publishes LSN 2, vAtW2 must still match Ref[2].
 		if d, err := vAtW2.Digest(); err != nil || d != refL2 {
 			closeView(t, vAtW2)
 			t.Fatalf("W2 View.Digest after Apply returned = (%s, %v), want %s", d, err, refL2)
 		}
-		// Close vAtW2 and wait; zero retired .cpart or .seg files may remain on disk.
+		// Close vAtW2 and wait; zero retired .seg files may remain on disk.
 		closeView(t, vAtW2)
 		ex.RunUntilQuiet()
 
-		if colFiles, err := mem.List(filepath.Join(umDir, "columnar")); err == nil && slices.Contains(colFiles, retiredCPart) {
-			t.Fatalf("retired columnar part %s still on disk after W2 View.Close: %v", retiredCPart, colFiles)
-		}
 		if segFiles, err := mem.List(filepath.Join(umDir, "streams", fmt.Sprintf("%020d", 1))); err == nil && slices.Contains(segFiles, retiredSeg) {
 			t.Fatalf("retired stream segment %s still on disk after W2 View.Close: %v", retiredSeg, segFiles)
-		}
-	})
-}
-
-// TestLockWindowW3StepWrite pauses CommitColumnarStep between tables.Write and
-// AfterCommit (StageAfterStepWrite), verifying concurrent Views().View() reads
-// exact Ref[L].Digest before and after commit, and that retired .cpart files
-// leave disk once the View closes.
-func TestLockWindowW3StepWrite(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		mem := vfs.NewMem()
-		ex := backgroundtest.New(t, clock.Real{})
-		m, err := statemachine.Open(mem, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex},
-			StreamSegmentSize: smallSegments,
-		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		defer func() {
-			if err := m.Close(); err != nil {
-				t.Errorf("Close: %v", err)
-			}
-		}()
-
-		applyAll(t, m,
-			entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1), appendRows(7, "b", 1, 2)}},
-			entry{at: t0.Add(time.Second), mutations: []logentry.Mutation{logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "a"}}},
-		)
-		checkpointAndWait(t, ex, m)
-		oldParts, err := mem.List(filepath.Join(umDir, "columnar"))
-		if err != nil || len(oldParts) != 1 {
-			t.Fatalf("old parts = %v, %v, want 1", oldParts, err)
-		}
-		retiredPart := oldParts[0]
-		refL := digest(t, m)
-
-		st, err := m.PlanColumnarStep()
-		if err != nil || st == nil {
-			t.Fatalf("PlanColumnarStep = (%v, %v), want rewrite step", st, err)
-		}
-		if err := st.Run(); err != nil {
-			st.Release()
-			t.Fatalf("st.Run: %v", err)
-		}
-
-		gate := newStageGate(statemachine.StageAfterStepWrite)
-		statemachine.SetCommitHook(gate.hook)
-		defer statemachine.SetCommitHook(nil)
-
-		var vAtW3 *statemachine.View
-		gate.armed.Store(true)
-		err = testworkers.Start(2, func(i int) error {
-			if i == 0 {
-				cerr := m.CommitColumnarStep(st)
-				st.Release()
-				return cerr
-			}
-			<-gate.entered
-			v, err := m.Views().View()
-			if err != nil {
-				close(gate.release)
-				return fmt.Errorf("View at W3: %w", err)
-			}
-			vAtW3 = v
-			if v.LSN() != 2 {
-				close(gate.release)
-				return fmt.Errorf("W3 View.LSN() = %d, want 2", v.LSN())
-			}
-			if d, err := v.Digest(); err != nil {
-				close(gate.release)
-				return fmt.Errorf("W3 View.Digest: %w", err)
-			} else if d != refL {
-				close(gate.release)
-				return fmt.Errorf("W3 View.Digest = %s, want %s", d, refL)
-			}
-			close(gate.release)
-			return nil
-		}).Wait()
-		if err != nil {
-			if vAtW3 != nil {
-				closeView(t, vAtW3)
-			}
-			t.Fatal(err)
-		}
-
-		// CommitColumnarStep froze KV; wait for background flush + AfterFlush while vAtW3 is still open.
-		ex.RunUntilQuiet()
-		if d, err := vAtW3.Digest(); err != nil || d != refL {
-			closeView(t, vAtW3)
-			t.Fatalf("W3 View.Digest after Freeze+AfterFlush = (%s, %v), want %s", d, err, refL)
-		}
-		closeView(t, vAtW3)
-		ex.RunUntilQuiet()
-
-		newParts, err := mem.List(filepath.Join(umDir, "columnar"))
-		if err != nil {
-			t.Fatalf("List columnar: %v", err)
-		}
-		if slices.Contains(newParts, retiredPart) || len(newParts) != 1 {
-			t.Fatalf("columnar parts after W3 View.Close = %v, want 1 replacement part without %s", newParts, retiredPart)
 		}
 	})
 }
@@ -782,7 +494,7 @@ func assertCleanReopen(t *testing.T, disk *vfs.Mem, segSize int64, commits [][]b
 }
 
 // TestFaultMatrixF1BeforeFlushSync injects vfs.Fault into beforeFlush Stream
-// Sync and Columnar Sync, proving OnBroken fires exactly once, zero disk
+// Sync, proving OnBroken fires exactly once, zero disk
 // mutations occur after break, and reopening recovers cleanly from prior manifest.
 func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 	cases := []struct {
@@ -791,7 +503,6 @@ func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 		mut    logentry.Mutation
 	}{
 		{"F1a stream Sync", filepath.Join(umDir, "streams") + "/", emit(1, 1, "e1")},
-		{"F1b columnar Sync", filepath.Join(umDir, "columnar") + "/", appendRows(7, "b", 1, 2)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -809,7 +520,6 @@ func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 				}
 				e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{
 					emit(1, 0, "e0"),
-					appendRows(7, "a", 1, 1),
 				}})
 				e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{tc.mut}})
 				if err := m.Apply(1, e1); err != nil {
@@ -832,44 +542,6 @@ func TestFaultMatrixF1BeforeFlushSync(t *testing.T) {
 			})
 		})
 	}
-}
-
-// TestFaultMatrixF2AfterFlushCPartUnlink injects vfs.Fault into afterFlush
-// .cpart unlink, proving OnBroken fires exactly once, no disk writes follow,
-// and reopening recovers cleanly from the prior manifest.
-func TestFaultMatrixF2AfterFlushCPartUnlink(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		fe := newFaultEnv(func(class vfs.Class, path string) bool {
-			return class == vfs.ClassWrite && strings.HasPrefix(path, filepath.Join(umDir, "columnar")+"/") && strings.HasSuffix(path, ".cpart")
-		})
-		ex := backgroundtest.New(t, clock.Real{})
-		m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-			Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
-			StreamSegmentSize: smallSegments,
-		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
-		e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
-		e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "a"}}})
-		if err := m.Apply(1, e1); err != nil {
-			t.Fatalf("Apply(1): %v", err)
-		}
-		checkpointAndWait(t, ex, m)
-		if err := m.Apply(2, e2); err != nil {
-			t.Fatalf("Apply(2): %v", err)
-		}
-		ref2 := digest(t, m)
-
-		fe.armed.Store(true)
-		if err := m.Checkpoint(); err != nil {
-			t.Fatalf("Checkpoint (before async afterFlush unlink): %v", err)
-		}
-		ex.RunUntilQuiet()
-		_ = m.Close()
-		fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
-		assertCleanReopen(t, fe.mem.Clone(), smallSegments, [][]byte{e1, e2}, ref2)
-	})
 }
 
 // TestFaultMatrixF3AfterFlushStreamReclaim injects vfs.Fault into afterFlush
@@ -958,44 +630,9 @@ func TestFaultMatrixF3AfterFlushStreamReclaim(t *testing.T) {
 }
 
 // TestFaultMatrixF4ViewCloseDelayedReclaim injects vfs.Fault into View.Close()
-// delayed .cpart unlink and delayed .seg unlink / compaction, proving OnBroken
+// delayed .seg unlink / compaction, proving OnBroken
 // fires once, zero writes occur after break, and reopening recovers cleanly.
 func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
-	t.Run("F4a delayed cpart unlink", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			fe := newFaultEnv(func(class vfs.Class, path string) bool {
-				return class == vfs.ClassWrite && strings.HasPrefix(path, filepath.Join(umDir, "columnar")+"/") && strings.HasSuffix(path, ".cpart")
-			})
-			ex := backgroundtest.New(t, clock.Real{})
-			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
-				StreamSegmentSize: smallSegments,
-			})
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
-			e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{logentry.ColumnarDelete{TableID: 7, HasTenant: true, Tenant: "a"}}})
-			if err := m.Apply(1, e1); err != nil {
-				t.Fatalf("Apply(1): %v", err)
-			}
-			checkpointAndWait(t, ex, m)
-			v := view(t, m) // pins the .cpart so Checkpoint 2 cannot unlink it yet
-			if err := m.Apply(2, e2); err != nil {
-				t.Fatalf("Apply(2): %v", err)
-			}
-			ref2 := digest(t, m)
-			checkpointAndWait(t, ex, m)
-
-			fe.armed.Store(true)
-			_ = v.Close()
-			ex.RunUntilQuiet()
-			_ = m.Close()
-			fe.assertBrokenOnceNoPostWrites(t, errInjectedFault)
-			assertCleanReopen(t, fe.mem.Clone(), smallSegments, [][]byte{e1, e2}, ref2)
-		})
-	})
-
 	t.Run("F4b delayed seg unlink", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fe := newFaultEnv(func(class vfs.Class, path string) bool {
@@ -1071,71 +708,9 @@ func TestFaultMatrixF4ViewCloseDelayedReclaim(t *testing.T) {
 	})
 }
 
-// TestFaultMatrixF5CorruptionVsContextCanceled verifies that bit-flip corruption
-// during ScanColumnar and StreamEvent fires OnBroken exactly once with zero
-// post-break disk mutations, whereas context.Canceled in ScanColumnar fires
-// OnBroken zero times and leaves the Machine healthy and reopenable.
-func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
-	t.Run("F5a ScanColumnar bit-flip corruption", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			fe := newFaultEnv(nil)
-			ex := backgroundtest.New(t, clock.Real{})
-			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
-				StreamSegmentSize: smallSegments,
-			})
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			defer func() { _ = m.Close() }()
-			e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
-			if err := m.Apply(1, e1); err != nil {
-				t.Fatalf("Apply(1): %v", err)
-			}
-			checkpointAndWait(t, ex, m)
-			cleanBackup := fe.mem.Clone()
-			refM := build(t, entry{at: t0, mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
-			ref1 := digest(t, refM)
-
-			// Flip a byte inside the .cpart payload on disk (without warming m's chunk cache).
-			names, err := fe.mem.List(filepath.Join(umDir, "columnar"))
-			if err != nil || len(names) == 0 {
-				t.Fatalf("List columnar: %v, %v", names, err)
-			}
-			cpartPath := filepath.Join(umDir, "columnar", names[0])
-			f, err := fe.mem.OpenReadWrite(cpartPath)
-			if err != nil {
-				t.Fatalf("OpenReadWrite %s: %v", cpartPath, err)
-			}
-			var b [1]byte
-			info, err := f.Stat()
-			if err != nil {
-				t.Fatalf("Stat: %v", err)
-			}
-			off := info.Size() / 2
-			if _, err := f.ReadAt(b[:], off); err != nil {
-				t.Fatalf("ReadAt: %v", err)
-			}
-			b[0] ^= 0xff
-			if _, err := f.WriteAt(b[:], off); err != nil {
-				t.Fatalf("WriteAt: %v", err)
-			}
-			_ = f.Close()
-
-			v := view(t, m)
-			err = v.ScanColumnar(statemachine.ColumnarRead{Table: 7, TimeMin: math.MinInt64, TimeMax: math.MaxInt64}, func(statemachine.ColumnarBatch) error { return nil })
-			if !errors.Is(err, diskerr.ErrDataCorrupted) {
-				_ = v.Close()
-				t.Fatalf("ScanColumnar on bit-flipped .cpart = %v, want ErrDataCorrupted", err)
-			}
-			_ = v.Close()
-			ex.RunUntilQuiet()
-			_ = m.Close()
-			fe.assertBrokenOnceNoPostWrites(t, diskerr.ErrDataCorrupted)
-			assertCleanReopen(t, cleanBackup, smallSegments, [][]byte{e1}, ref1)
-		})
-	})
-
+// TestFaultMatrixF5StreamCorruption verifies that bit-flip corruption during
+// StreamEvent fires OnBroken exactly once with zero post-break disk mutations.
+func TestFaultMatrixF5StreamCorruption(t *testing.T) {
 	t.Run("F5b StreamEvent bit-flip corruption", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fe := newFaultEnv(nil)
@@ -1180,62 +755,6 @@ func TestFaultMatrixF5CorruptionVsContextCanceled(t *testing.T) {
 			_ = m.Close()
 			fe.assertBrokenOnceNoPostWrites(t, diskerr.ErrDataCorrupted)
 			assertCleanReopen(t, cleanBackup, smallSegments, [][]byte{e1}, ref1)
-		})
-	})
-
-	t.Run("F5c context.Canceled fires OnBroken zero times", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			fe := newFaultEnv(nil)
-			ex := backgroundtest.New(t, clock.Real{})
-			m, err := statemachine.Open(fe.fsys, umDir, statemachine.Options{
-				Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: fe.onBroken},
-				StreamSegmentSize: smallSegments,
-			})
-			if err != nil {
-				t.Fatalf("Open: %v", err)
-			}
-			e1 := mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{appendRows(7, "a", 1, 1)}})
-			e2 := mustEncode(t, logentry.Entry{LeaderTime: t0.Add(time.Second), Mutations: []logentry.Mutation{appendRows(7, "b", 1, 2)}})
-			if err := m.Apply(1, e1); err != nil {
-				t.Fatalf("Apply(1): %v", err)
-			}
-			checkpointAndWait(t, ex, m)
-
-			v := view(t, m)
-			// Cancel from Select callback.
-			err = v.ScanColumnar(statemachine.ColumnarRead{
-				Table:   7,
-				TimeMin: math.MinInt64,
-				TimeMax: math.MaxInt64,
-				Filter:  []uint32{1},
-				Select:  func(statemachine.ColumnarBatch) ([]int, error) { return nil, context.Canceled },
-			}, func(statemachine.ColumnarBatch) error { return nil })
-			if !errors.Is(err, context.Canceled) || errors.Is(err, diskerr.ErrDataCorrupted) {
-				t.Fatalf("ScanColumnar Select cancel = %v, want context.Canceled alone", err)
-			}
-			// Cancel from batch emit callback.
-			err = v.ScanColumnar(statemachine.ColumnarRead{
-				Table:   7,
-				TimeMin: math.MinInt64,
-				TimeMax: math.MaxInt64,
-			}, func(statemachine.ColumnarBatch) error { return context.Canceled })
-			if !errors.Is(err, context.Canceled) || errors.Is(err, diskerr.ErrDataCorrupted) {
-				t.Fatalf("ScanColumnar fn cancel = %v, want context.Canceled alone", err)
-			}
-			closeView(t, v)
-
-			if err := m.Apply(2, e2); err != nil {
-				t.Fatalf("Apply(2) after context.Canceled: %v", err)
-			}
-			checkpointAndWait(t, ex, m)
-			ref2 := digest(t, m)
-			if err := m.Close(); err != nil {
-				t.Fatalf("Close after context.Canceled: %v", err)
-			}
-			if n := fe.onBrokenN.Load(); n != 0 {
-				t.Fatalf("OnBroken called %d times on context.Canceled, want 0", n)
-			}
-			assertCleanReopen(t, fe.mem.Clone(), smallSegments, [][]byte{e1, e2}, ref2)
 		})
 	})
 }

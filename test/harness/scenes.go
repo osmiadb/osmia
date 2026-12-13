@@ -247,11 +247,11 @@ var StreamSceneNames = []string{SceneStreamFull, SceneStreamDropOldest, SceneStr
 // the test-only build counts. A run of many faults reaches each of them.
 var EngineSceneNames = []string{SceneMergeWithOlderSnapshot, SceneReadAfterFailure}
 
-// engineScenes returns the counts of EngineSceneNames and of
-// ColumnarPortScenes in this process. They are 0 in the release build.
+// engineScenes returns the counts of EngineSceneNames in this process. They
+// are 0 in the release build.
 func engineScenes() Scenes {
 	s := Scenes{}
-	for _, name := range slices.Concat(EngineSceneNames, ColumnarPortScenes) {
+	for _, name := range EngineSceneNames {
 		s[name] = testport.SceneCount(name)
 	}
 	return s
@@ -262,7 +262,7 @@ func engineScenes() Scenes {
 var batchScenes = slices.Concat([]string{
 	SceneRetried, SceneSerialized, SceneMergeWithOlderSnapshot, SceneReadAfterFailure,
 	SceneStreamFull, SceneStreamDropOldest, SceneStreamMaxAge, SceneStreamTenantQuota, SceneStreamSegment, SceneStreamSegmentCompacted,
-}, ColumnarPortScenes, AlterPortScenes)
+}, AlterPortScenes)
 
 // TxSceneNames are the names of the scenes of the load of batches and
 // interactive transactions on a server. A run of many faults on servers

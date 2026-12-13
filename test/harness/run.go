@@ -193,7 +193,7 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 		}
 	}()
 	kvStore, _ := lm.Layers()
-	live := &liveMachine{m: lm.Machine, kvFlush: kvStore, hold: true, steps: true}
+	live := &liveMachine{m: lm.Machine, kvFlush: kvStore, hold: true}
 	liveRun := journaltest.Start(ctx, l, live)
 	rec := &recorder{}
 	ld := newLeader(l, cfg.Faults.Clock(newSeedClock(cfg.Seed)), rec)
@@ -242,12 +242,9 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 		return fmt.Errorf("read the views of the state machine of the run: %w", err)
 	}
 	finished = true
-	files, err := lm.finishColumnar()
-	if err != nil {
+	if err := lm.Close(); err != nil {
 		return fmt.Errorf("close the state machine of the run: %w", err)
 	}
-	// The Machine ran the steps after its last entry.
-	files.Quiet = true
 
 	if cfg.LogLayer.Reopen != nil {
 		if err := cfg.Faults.BeforeReopen(disk, dataDir); err != nil {
@@ -306,7 +303,6 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 	}
 	if len(res.Commits) > 0 {
 		res.Violations = append(res.Violations, CheckViews(res.Commits, views)...)
-		res.Violations = append(res.Violations, CheckParts(res.Commits, res.Live.LSN, 0, files.Parts)...)
 		if !res.Stop.Stopped && res.Stop.Want == "" {
 			secVs, err := checkSectionReplays(res.Commits, res.Live, sfs.snapshotList())
 			if err != nil {
@@ -315,7 +311,6 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 			res.Violations = append(res.Violations, secVs...)
 		}
 	}
-	res.Violations = append(res.Violations, CheckColumnarFiles("the state machine of the run", files)...)
 	if sc, ok := cfg.Faults.(sceneCounter); ok {
 		res.Scenes.Add(sc.Scenes())
 	}
@@ -354,9 +349,9 @@ func (res *Result) check(lag *Violation) error {
 // Machine.
 type liveMachine struct {
 	m *statemachine.Machine
-	// kvFlush, when non-nil, flushes KV alone every kvFlushEvery entries so
-	// sectionFS captures Split (colFlushed < kvLSN) durable states without
-	// altering Columnar MemPart flush boundaries.
+	// kvFlush, when non-nil, flushes KV alone every kvFlushEvery entries, as
+	// the layer does by itself between the checkpoints, so sectionFS
+	// captures more durable states.
 	kvFlush *kv.EngineStore
 	// every, when it is not 0, makes the Machine make a checkpoint after
 	// each entry whose LSN is a multiple of every.
@@ -368,10 +363,6 @@ type liveMachine struct {
 	views       []*statemachine.View
 	closedViews []TableState
 	seenStreams map[logentry.StreamID]bool
-	// steps, when it is true, makes the Machine run the steps of its
-	// Columnar Store after each entry, and after its checkpoint, until it
-	// plans none.
-	steps bool
 }
 
 // The views that a life with the load holds: one after each viewEvery
@@ -457,9 +448,6 @@ func (s *liveMachine) Apply(lsn logentry.LSN, data []byte) error {
 		if err := s.kvFlush.Flush(); err != nil {
 			return err
 		}
-	}
-	if s.steps {
-		return runSteps(s.m)
 	}
 	return nil
 }
@@ -604,7 +592,7 @@ func (s *liveMachine) readViews() ([]TableState, error) {
 	return out, errors.Join(errs...)
 }
 
-// readAndCloseView reads KV, Columnar, StreamRoot/StreamEvent (including
+// readAndCloseView reads KV, StreamRoot/StreamEvent (including
 // ErrNoEvent probes at deleted, past-end, and unborn/dropped endpoints),
 // CatalogVersion, and View.Digest() from v, and closes v.
 func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (TableState, error) {
@@ -677,11 +665,6 @@ func readAndCloseView(v *statemachine.View, seenStreams []logentry.StreamID) (Ta
 			ts.Streams[id] = events
 		}
 	}
-	// A view that cannot read its rows of the Columnar Store breaks
-	// CL-2, which CheckViews reports.
-	if ts.Columnar, err = readSnapshot(v.Columnar()); err != nil {
-		ts.Columnar, ts.ColumnarError = nil, err.Error()
-	}
 	if d, derr := v.Digest(); derr != nil {
 		ts.DigestError = derr.Error()
 	} else {
@@ -703,14 +686,13 @@ type sectionSnap struct {
 
 // sectionFS wraps a *vfs.Mem and captures deduplicated CoW mem.Clone()
 // snapshots on every KV manifest directory sync and on every post-reclaim file
-// removal in the Stream or Columnar directories.
+// removal in the Stream directory.
 type sectionFS struct {
 	vfs.FS
-	mem    *vfs.Mem
-	root   string
-	kvDir  string
-	stDir  string
-	colDir string
+	mem   *vfs.Mem
+	root  string
+	kvDir string
+	stDir string
 
 	mu              sync.Mutex
 	manifestRenamed bool
@@ -720,13 +702,12 @@ type sectionFS struct {
 
 func newSectionFS(mem *vfs.Mem, rootDir string) *sectionFS {
 	return &sectionFS{
-		FS:     mem,
-		mem:    mem,
-		root:   filepath.Clean(rootDir),
-		kvDir:  filepath.Clean(filepath.Join(rootDir, engineDir)),
-		stDir:  filepath.Clean(filepath.Join(rootDir, streamDir)),
-		colDir: filepath.Clean(filepath.Join(rootDir, columnarDir)),
-		seen:   map[[sha256.Size]byte]bool{},
+		FS:    mem,
+		mem:   mem,
+		root:  filepath.Clean(rootDir),
+		kvDir: filepath.Clean(filepath.Join(rootDir, engineDir)),
+		stDir: filepath.Clean(filepath.Join(rootDir, streamDir)),
+		seen:  map[[sha256.Size]byte]bool{},
 	}
 }
 
@@ -761,7 +742,7 @@ func (c *sectionFS) Remove(name string) error {
 	err := c.FS.Remove(name)
 	if err == nil {
 		clean := filepath.Clean(name)
-		if strings.HasPrefix(clean, c.stDir+string(filepath.Separator)) || strings.HasPrefix(clean, c.colDir+string(filepath.Separator)) {
+		if strings.HasPrefix(clean, c.stDir+string(filepath.Separator)) {
 			c.capture("post-reclaim:" + filepath.Base(clean))
 		}
 	}
@@ -841,9 +822,8 @@ func hashMemTree(fsys *vfs.Mem, root string) [sha256.Size]byte {
 	return out
 }
 
-// checkSectionReplays reopens every captured CoW sectionFS flush (including
-// Split colFlushed < kvLSN states), replays the trailing commits, and checks
-// exact 4-domain state digest parity against live.
+// checkSectionReplays reopens every captured CoW sectionFS flush, replays the
+// trailing commits, and checks exact state digest parity against live.
 func checkSectionReplays(commits []Commit, live State, sections []sectionSnap) ([]Violation, error) {
 	if len(sections) == 0 {
 		return nil, nil

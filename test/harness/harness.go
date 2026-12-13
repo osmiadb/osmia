@@ -96,9 +96,7 @@
 //     a dropped table, or of a range that a committed entry deleted.
 //   - CheckModel checks TX-2 at the unit of an entry, without a State
 //     Machine: it compares the two layers with a model of the committed
-//     entries. It checks CL-1 on the rows of the Columnar Store, through the
-//     changes of the columns of the Append-Only tables. A run on a server
-//     checks the layers of each shard.
+//     entries. A run on a server checks the layers of each shard.
 //   - CheckOnlineChanges checks OP-1 on a run on a server: the entries of an
 //     immediate ALTER TABLE, on Meta and in the sync of the catalog to each
 //     Data Shard, rewrite no row, and a transaction that ran across a DROP
@@ -114,19 +112,10 @@
 //     either.
 //   - CheckOpened checks SE-1 on the Table / State layer that a start opens
 //     after a crash, and CheckViews checks SE-2 on the views that a life
-//     held while it applied later entries, and CL-2 on the rows of the
-//     Columnar Store that they read while the State Machine flushed its
-//     MemParts and merged and rewrote its parts.
-//   - CheckParts checks CL-3: the same entries, with the same checkpoints
-//     and steps, applied to a new State Machine, give parts of the same
-//     names. CheckSameParts checks it on the entries of each shard of a run
-//     on a server.
-//   - CheckColumnarFiles checks CL-4 on the files that a State Machine leaves
-//     when it closes: each is a part that its state names, and no deletion
-//     waits for a rewrite after every step ran (columnar.go).
+//     held while it applied later entries.
 //   - A run of a fault on a server checks SE-6 after a changed bit of a data
-//     file of the storage engine or of a part of the Columnar Store, and
-//     SE-10 after a failed write to a file of the engine.
+//     file of the storage engine, and SE-10 after a failed write to a file
+//     of the engine.
 //
 // MeasureConsumerMemory and MeasureConsumerDisk measure the memory and the
 // disk of the Consumers for the scale checks (consumerscale.go).
@@ -260,17 +249,6 @@ const streamEvents uint64 = 1 << 40
 // run on a server has: its burst, its purge of a tenant, and whether it
 // waits for the max_age of a Stream.
 const streamStreamShape uint64 = 1 << 41
-
-// streamColumnar is the stream of the Columnar mutations of worker 0 of a run
-// at the boundary between the Journal and the State Machine: worker w reads
-// streamColumnar + w, so that these mutations leave the other streams of the
-// worker as they are.
-const streamColumnar uint64 = 1 << 42
-
-// streamColumnarAlter is the stream of the changes of the columns of
-// colAltered, and of the appends to it, that worker 0 of a run at the
-// boundary between the Journal and the State Machine makes.
-const streamColumnarAlter uint64 = 1 << 48
 
 // streamScheduled is the stream of the requests of worker 0 of a run on a
 // server on the scheduled events: worker w reads streamScheduled + w, so that

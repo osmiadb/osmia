@@ -82,8 +82,7 @@ func (p *Pool) Stats() PoolStats {
 }
 
 // Turn is the place of an owner of background steps in the queue of the
-// turns of a Pool, such as the task of a store on the Pool, or the steps of
-// the Columnar Stores of a node. The steps that are not urgent of all the
+// turns of a Pool, such as the task of a store on the Pool. The steps that are not urgent of all the
 // places of a Pool run one at a time, and get their turns in the order in
 // which they ask for them. After each step, the next one waits for the
 // bytes of the step divided by background_speed: the pace.

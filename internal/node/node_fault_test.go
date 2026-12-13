@@ -115,9 +115,9 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the node: %v", err)
 	}
-	// The Journal stops passing entries, and the steps of the Columnar
-	// Store stop, so that only the test calls the State Machine, and no
-	// call runs when the write fails.
+	// The Journal stops passing entries, and the checkpoint by time stops,
+	// so that only the test calls the State Machine, and no call runs when
+	// the write fails.
 	stopBackground(t, s)
 	// Each entry has one put of 1 MiB. The Table / State layer freezes its
 	// memtable at the first write after the memtable is full, and its

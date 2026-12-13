@@ -37,9 +37,7 @@ func onlineViolation(invariant, format string, args ...any) Violation {
 //     takes away. It writes no row, and deletes no range of rows.
 //
 //   - The entries of the sync of such a batch to each Data Shard write no
-//     row, and delete no range of rows, no rows of the Columnar Store, of a
-//     table whose definition stays. They change the columns of an
-//     Append-Only table with a ColumnarAlterTable, which writes no part.
+//     row, and delete no range of rows of a table whose definition stays.
 //
 //   - A Transaction of the load that ran across a DROP COLUMN commits when
 //     it neither read nor wrote the column, and one that ran across a DROP
@@ -218,14 +216,6 @@ func checkAlterSync(fe commitlog.FrameEntry, e logentry.Entry, v logentry.LSN) [
 			if id, ok := rowTable(m.Lower); ok && !dropped[id] {
 				add("deletes the range [%x, %x) of the rows of the table %d, whose definition stays", m.Lower, m.Upper, id)
 			}
-		case logentry.ColumnarAppend:
-			add("appends rows to the Append-Only table %d", m.TableID)
-		case logentry.ColumnarDelete:
-			if !dropped[m.TableID] {
-				add("deletes rows of the Append-Only table %d, whose definition stays", m.TableID)
-			}
-		case logentry.ExpireColumnarParts:
-			add("expires days of the Append-Only table %d", m.TableID)
 		}
 	}
 	return vs

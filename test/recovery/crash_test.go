@@ -60,9 +60,9 @@ func TestRecoversFromACrashAtEveryBoundaryOfTheCheckpoint(t *testing.T) {
 	t.Logf("the recording has %d operations", len(sc.ops))
 	for _, want := range []vfs.OpKind{vfs.OpRename, vfs.OpRemove} {
 		if !slices.ContainsFunc(sc.ops, func(op vfs.Op) bool {
-			return op.Kind == want && (strings.HasSuffix(op.Path, ".cpart") || strings.HasSuffix(op.NewPath, ".cpart"))
+			return op.Kind == want && (strings.HasSuffix(op.Path, ".seg") || strings.HasSuffix(op.NewPath, ".seg"))
 		}) {
-			t.Fatalf("the recording has no operation of the kind %v on a part of the columnar store", want)
+			t.Fatalf("the recording has no operation of the kind %v on a segment of the stream layer", want)
 		}
 	}
 	disks, err := sc.checkEveryCrash(t.Context())
@@ -78,11 +78,6 @@ func TestRecoversFromACrashAtEveryBoundaryOfTheCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("the test checked %d disks for %d crashes", disks, (len(sc.ops)+1)*len(crashes))
-	if n := sc.splits.Load(); n == 0 {
-		t.Errorf("no crash left a columnar store behind its table / state layer, so the test checks no replay of the columnar store alone")
-	} else {
-		t.Logf("%d disks started the columnar store before the table / state layer", n)
-	}
 }
 
 // scenario is one recording of the scenario of the crash test, with what the
@@ -101,9 +96,6 @@ type scenario struct {
 	// ex runs the background work of the Machines that the checks of the
 	// crashes open.
 	ex *background.Executor
-	// splits counts the disks whose Columnar Store starts before their
-	// Table / State layer.
-	splits atomic.Int64
 }
 
 // recordScenario runs the scenario of the crash test on a new disk, and
@@ -145,16 +137,11 @@ func recordScenario(t *testing.T) *scenario {
 		kvSteps += runStores(t, liveEx, v)
 		next = to
 	}
-	steps := 0
 	for _, at := range crashCheckpoints {
 		applyTo(at)
 		checkpoint(t, l, live)
 		sc.checkpointed = append(sc.checkpointed, len(rec.Ops()))
 		kvSteps += runStores(t, liveEx, v)
-		steps += runSteps(t, live)
-	}
-	if steps == 0 {
-		t.Fatalf("the recording runs no step of the columnar store, so it has no replacement of a part")
 	}
 	if kvSteps == 0 {
 		t.Fatalf("the recording runs no step of the KV Store, so it has none of its merges")
@@ -302,7 +289,7 @@ func (sc *scenario) checkEveryCrash(ctx context.Context) (int64, error) {
 			}
 			checked[key] = true
 			disks.Add(1)
-			if err := checkRecovery(ctx, sc.ex, disk, mustHave, checkpoint, sc.digests, &sc.splits); err != nil {
+			if err := checkRecovery(ctx, sc.ex, disk, mustHave, checkpoint, sc.digests); err != nil {
 				return &crashFailure{
 					boundary: b, crash: c.name, fates: fates, mustHave: mustHave, checkpoint: checkpoint,
 					err: fmt.Errorf("crash at boundary %d of %d, after %v, with the fate %q: %w", b, len(sc.ops), opBefore(sc.ops, b), c.name, err),
@@ -352,14 +339,14 @@ func opBefore(ops []vfs.Op, b int) string {
 
 // checkRecovery opens the WAL and the Machine on the disk that a crash left,
 // with the background work of the Machine on ex.
-// The Machine must start at the LSN checkpoint or after it, with every store
+// The Machine must start at the LSN checkpoint or after it, with both stores
 // at that LSN: the digest of the replay of the entries up to it. The WAL must
 // have the entries up to LSN mustHave, and the Machine must then build the
 // digest of the replay of every committed entry from the empty state.
 //
 // checkRecovery runs on a goroutine that is not the one of the test. So it
 // returns each failure, and fails no test.
-func checkRecovery(ctx context.Context, ex *background.Executor, disk *vfs.Mem, mustHave, checkpoint int, digests []statemachine.Digest, splits *atomic.Int64) (err error) {
+func checkRecovery(ctx context.Context, ex *background.Executor, disk *vfs.Mem, mustHave, checkpoint int, digests []statemachine.Digest) (err error) {
 	l, err := openWALOn(disk)
 	if err != nil {
 		return err
@@ -382,25 +369,26 @@ func checkRecovery(ctx context.Context, ex *background.Executor, disk *vfs.Mem, 
 			err = errors.Join(err, fmt.Errorf("close the state machine: %w", cerr))
 		}
 	}()
-	start, at := m.AppliedLSN(), m.StateLSN()
-	if int(start) < checkpoint || start > at || at > committed {
-		return fmt.Errorf("the state machine starts at LSN %d with its table / state layer at LSN %d, want from the checkpoint at LSN %d to the last committed LSN %d", start, at, checkpoint, committed)
+	start := m.AppliedLSN()
+	if int(start) < checkpoint || start > committed {
+		return fmt.Errorf("the state machine starts at LSN %d, want from the checkpoint at LSN %d to the last committed LSN %d", start, checkpoint, committed)
 	}
-	if start < at {
-		splits.Add(1)
+	durable, err := m.CheckpointLSN()
+	if err != nil {
+		return fmt.Errorf("the state machine at its start: %w", err)
 	}
-	if err := tryRunTo(ctx, l, m, at); err != nil {
-		return fmt.Errorf("run the state machine from LSN %d to the LSN %d of its table / state layer: %w", start, at, err)
+	if durable != start {
+		return fmt.Errorf("the state machine starts at LSN %d with CheckpointLSN %d, want the LSN of its start", start, durable)
 	}
 	got, err := m.Digest()
 	if err != nil {
 		return fmt.Errorf("the state machine at its start: %w", err)
 	}
-	if got != digests[at] {
-		return fmt.Errorf("the state machine starts at LSN %d with the digest %s, and the replay up to LSN %d has %s: its stores are not at one LSN", at, got, at, digests[at])
+	if got != digests[start] {
+		return fmt.Errorf("the state machine starts at LSN %d with the digest %s, and the replay up to LSN %d has %s: its stores are not at one LSN", start, got, start, digests[start])
 	}
 	if err := tryRunTo(ctx, l, m, committed); err != nil {
-		return fmt.Errorf("run the state machine from LSN %d: %w", at, err)
+		return fmt.Errorf("run the state machine from LSN %d: %w", start, err)
 	}
 	if got, err = m.Digest(); err != nil {
 		return fmt.Errorf("the state machine: %w", err)
@@ -438,29 +426,4 @@ func replayDigests(t testing.TB, entries [][]byte) []statemachine.Digest {
 		digests = append(digests, digestOf(t, m))
 	}
 	return digests
-}
-
-// runSteps runs the background steps of the Columnar Store of m until there
-// is none, as a node does.
-func runSteps(t testing.TB, m *statemachine.Machine) int {
-	t.Helper()
-	n := 0
-	for {
-		st, err := m.PlanColumnarStep()
-		if err != nil {
-			t.Fatalf("PlanColumnarStep: %v", err)
-		}
-		if st == nil {
-			return n
-		}
-		err = st.Run()
-		if err == nil {
-			err = m.CommitColumnarStep(st)
-		}
-		st.Release()
-		if err != nil {
-			t.Fatalf("a step of the columnar store: %v", err)
-		}
-		n++
-	}
 }

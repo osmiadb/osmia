@@ -13,7 +13,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // alterScriptRequests are the requests of a script of ALTER TABLE on one
@@ -276,41 +275,6 @@ func TestRenameCandidatesFollowTheRenamesAfterTheStart(t *testing.T) {
 	steps := renameSteps([]Step{{SQL: "UPDATE b SET bc = 1 WHERE c = 2"}}, got[1])
 	if steps[0].SQL != "UPDATE a SET bc = 1 WHERE d = 2" {
 		t.Fatalf("renameSteps = %q, want the whole words renamed", steps[0].SQL)
-	}
-}
-
-// TestColumnSetsAlterGivesTheRowsFromBeforeTheValue checks the model of the
-// Columnar Store across ColumnarAlterTable: the rows of the table from before
-// an added column get its value, a later row with no field of it stays NULL,
-// and a drop removes the field of each row.
-func TestColumnSetsAlterGivesTheRowsFromBeforeTheValue(t *testing.T) {
-	field := func(id uint32, payload byte) rowField { return rowField{column: id, payload: []byte{payload}} }
-	value := func(fs ...rowField) []byte {
-		v, err := alterRowValue(nil, nil, fs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return v
-	}
-	cols := columnSets{}
-	cols.appended(logentry.ColumnarAppend{TableID: 9, Columns: []logentry.ColumnarColumnSpec{{ColumnID: 1}, {ColumnID: 2}}})
-	rows, err := cols.alter(logentry.ColumnarAlterTable{TableID: 9, Columns: []logentry.ColumnarAlterColumn{{ColumnID: 1}, {ColumnID: 2}, {ColumnID: 3, HasOriginDefault: true, OriginDefault: []byte{6}}}}, []columnar.Row{{Value: value(field(1, 1), field(2, 2))}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := value(field(1, 1), field(2, 2), field(3, 6)); !bytes.Equal(rows[0].Value, want) {
-		t.Fatalf("the row from before the column is %x, want %x", rows[0].Value, want)
-	}
-	rows = append(rows, columnar.Row{Value: value(field(1, 4))})
-	rows, err = cols.alter(logentry.ColumnarAlterTable{TableID: 9, Columns: []logentry.ColumnarAlterColumn{{ColumnID: 1}, {ColumnID: 3, HasOriginDefault: true, OriginDefault: []byte{6}}}, DroppedColumnIDs: []uint32{2}}, rows)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := value(field(1, 1), field(3, 6)); !bytes.Equal(rows[0].Value, want) {
-		t.Fatalf("the first row after the drop is %x, want %x", rows[0].Value, want)
-	}
-	if want := value(field(1, 4)); !bytes.Equal(rows[1].Value, want) {
-		t.Fatalf("the row after the add is %x, want %x", rows[1].Value, want)
 	}
 }
 

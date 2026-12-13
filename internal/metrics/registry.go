@@ -55,9 +55,6 @@ type Registry struct {
 	// until the server sets it, and the metrics have no series then.
 	consumers      atomic.Pointer[func() ([]Consumer, error)]
 	settleFailures *metrics.OsmiaSettleFailuresTotalMetric
-	// columnar returns the numbers of the metrics of the Columnar Store. It
-	// is nil until the server opened the storage.
-	columnar atomic.Pointer[func() (Columnar, error)]
 }
 
 // catalogObserver gives the values of the gauges of the catalog: versions
@@ -168,9 +165,6 @@ func NewRegistry(logWriteFailures func() uint64, memoryLimit int64) (*Registry, 
 		return nil, err
 	}
 	if err := r.registerConsumers(); err != nil {
-		return nil, err
-	}
-	if err := r.registerColumnar(); err != nil {
 		return nil, err
 	}
 	if err := registerProcess(r.reg); err != nil {

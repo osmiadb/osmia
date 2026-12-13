@@ -95,7 +95,7 @@ func TestTheCheckOfSE10EndsTheFailureAtTheBreakOnIt(t *testing.T) {
 	}
 }
 
-func TestSE10CoversAllThreeStores(t *testing.T) {
+func TestSE10CoversBothStores(t *testing.T) {
 	cases := []struct {
 		name    string
 		dirs    []string
@@ -107,12 +107,6 @@ func TestSE10CoversAllThreeStores(t *testing.T) {
 			dirs:    []string{"state", filepath.Join("state", engineDir)},
 			old:     filepath.Join("state", engineDir, "1.value"),
 			failing: filepath.Join("state", engineDir, "2.tmp"),
-		},
-		{
-			name:    "columnar",
-			dirs:    []string{"state", filepath.Join("state", columnarDir)},
-			old:     filepath.Join("state", columnarDir, "part1.cpart"),
-			failing: filepath.Join("state", columnarDir, "part2.cpart.tmp"),
 		},
 		{
 			name:    "stream",
@@ -163,35 +157,19 @@ func TestSE10CoversAllThreeStores(t *testing.T) {
 	}
 }
 
-func TestInjectorMatchesColumnarAndStreamSteps(t *testing.T) {
-	colMergePath := filepath.Join("state", columnarDir, "merge-1.cpart.tmp")
-	colRewritePath := filepath.Join("state", columnarDir, "rewrite-1.cpart.tmp")
+func TestInjectorMatchesStreamSteps(t *testing.T) {
 	streamCompactPath := filepath.Join("state", streamDir, "00000000000000000001", "00000000000000000000-00000001.seg.tmp")
-	watchWriter(colMergePath, "merge")
-	watchWriter(colRewritePath, "rewrite")
+	otherPath := filepath.Join("state", streamDir, "00000000000000000002", "00000000000000000000-00000001.seg.tmp")
 	watchStreamStep(streamCompactPath, "compact")
 
-	cases := []struct {
-		step     string
-		wantPath string
-		skipPath string
-	}{
-		{StepColumnarMerge, colMergePath, colRewritePath},
-		{StepColumnarRewrite, colRewritePath, colMergePath},
-		{StepStreamCompact, streamCompactPath, colMergePath},
+	in, err := newInjector([]DiskFault{{Op: DiskWrite, Step: StepStreamCompact, Errno: syscall.EIO}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range cases {
-		t.Run(c.step, func(t *testing.T) {
-			in, err := newInjector([]DiskFault{{Op: DiskWrite, Step: c.step, Errno: syscall.EIO}}, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := in.inject(vfs.ClassWrite, c.skipPath); err != nil {
-				t.Fatalf("unexpected fault on non-matching path %s: %v", c.skipPath, err)
-			}
-			if err := in.inject(vfs.ClassWrite, c.wantPath); !errors.Is(err, syscall.EIO) {
-				t.Fatalf("inject(%s) = %v, want EIO", c.wantPath, err)
-			}
-		})
+	if err := in.inject(vfs.ClassWrite, otherPath); err != nil {
+		t.Fatalf("unexpected fault on non-matching path %s: %v", otherPath, err)
+	}
+	if err := in.inject(vfs.ClassWrite, streamCompactPath); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("inject(%s) = %v, want EIO", streamCompactPath, err)
 	}
 }

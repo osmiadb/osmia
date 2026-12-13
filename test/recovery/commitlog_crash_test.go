@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
@@ -543,33 +542,13 @@ func TestCommitLogCrashCheckCatchesDropsSecondShardDefect(t *testing.T) {
 	})
 }
 
-// entriesWithStreamDelete builds n 3-store entries (KV + Stream + Columnar)
-// via entries and appends one final entry containing a StreamDelete range
-// deletion and a TablePut so stream position retirement is exercised across
-// multi-shard crash boundaries alongside Columnar deletes and TTL expiry.
-func entriesWithStreamDelete(t testing.TB, n int) [][]byte {
-	t.Helper()
-	out := entries(t, n)
-	del, err := logentry.EncodeEntry(logentry.Entry{
-		LeaderTime: t0.Add(time.Duration(n+1) * time.Millisecond),
-		Mutations: []logentry.Mutation{
-			logentry.TablePut{Key: []byte("k_after_sdel"), Value: []byte("ok")},
-			logentry.StreamDelete{Stream: 2, Ranges: []logentry.StreamPosRange{{Start: 0, End: 2}}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("EncodeEntry StreamDelete: %v", err)
-	}
-	return append(out, del)
-}
-
 func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	opts := commitlog.Options{SegmentSize: 1024}
 	shardIDs := []string{"meta", "shard_0", "shard_1"}
 	allEntries := map[string][][]byte{
 		"meta":    entries(t, 10),
-		"shard_0": entriesWithStreamDelete(t, 18),
-		"shard_1": entriesWithStreamDelete(t, 10),
+		"shard_0": entries(t, 18),
+		"shard_1": entries(t, 10),
 	}
 	digests := make(map[string][]statemachine.Digest, len(shardIDs))
 	for _, id := range shardIDs {
@@ -577,7 +556,7 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	}
 
 	// Pre-warm each shard with 2 entries so the VFS recording begins on live
-	// multi-shard group-commit writes, checkpoints, and columnar steps.
+	// multi-shard group-commit writes and checkpoints.
 	const warm = 2
 	startDisk := vfs.NewMem()
 	clWarm, err := commitlog.Open(startDisk, commitLogDir, opts)
@@ -666,31 +645,29 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 		}
 		kvSteps += runStores(t, liveEx, v)
 	}
-	steps := 0
 	doCheckpoint := func(id string) {
 		startB := len(rec.Ops())
 		at := logentry.LSN(nextIdx[id])
 		checkpoint(t, handles[id], machines[id])
 		cps = append(cps, clCheckpoint{shard: id, lsn: at, startBoundary: startB, endBoundary: len(rec.Ops())})
 		kvSteps += runStores(t, liveEx, v)
-		steps += runSteps(t, machines[id])
 	}
 
-	// Phase 1: multi-shard group commit through LSN 6, then flush mixed .cpart
-	// on shard_0 and checkpoint shard_1.
+	// Phase 1: multi-shard group commit through LSN 6, then checkpoint
+	// shard_0 and shard_1.
 	groupBurst(map[string]int{"meta": 6, "shard_0": 6, "shard_1": 6})
 	doCheckpoint("shard_0")
 	doCheckpoint("shard_1")
 
-	// Phase 2: ColumnarDelete(a) at LSN 9 on all shards, StreamDelete at LSN 11
-	// on shard_1, staggered checkpoints and .cpart compaction steps.
+	// Phase 2: the StreamDelete at LSN 9 retires segments on all shards,
+	// with staggered checkpoints that remove them.
 	groupBurst(map[string]int{"meta": 10, "shard_0": 12, "shard_1": len(allEntries["shard_1"])})
 	doCheckpoint("meta")
 	doCheckpoint("shard_0")
 	doCheckpoint("shard_1")
 
-	// Phase 3: ColumnarDelete(b) at LSN 15, checkpoint + .cpart removal steps,
-	// then ExpireColumnarParts (17) and StreamDelete (19) on shard_0.
+	// Phase 3: the drop of stream 3 at LSN 15 and a checkpoint on shard_0,
+	// then the StreamDelete at LSN 17 on shard_0.
 	groupBurst(map[string]int{"meta": 10, "shard_0": 16, "shard_1": len(allEntries["shard_1"])})
 	doCheckpoint("shard_0")
 	groupBurst(map[string]int{"meta": 10, "shard_0": len(allEntries["shard_0"]), "shard_1": len(allEntries["shard_1"])})
@@ -703,9 +680,6 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	}
 
 	ops := rec.Ops()
-	if steps == 0 {
-		t.Fatalf("recording ran 0 columnar steps across %d ops, want at least 1", len(ops))
-	}
 	if kvSteps == 0 {
 		t.Fatalf("recording ran 0 steps of the KV Stores across %d ops, so it has none of their merges", len(ops))
 	}
@@ -727,7 +701,6 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	defer debug.SetGCPercent(gcPercent)
 
 	var disks atomic.Int64
-	var splits atomic.Int64
 	ex := backgroundtest.New(t, clock.Real{})
 	err = testworkers.Each(len(ops)+1, func(b int) error {
 		mustHave := make(map[string]logentry.LSN, len(shardIDs))
@@ -781,19 +754,11 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 					_ = clRe.Close()
 					return fmt.Errorf("boundary %d shard %q with %q: statemachine.Open: %w", b, id, c.name, err)
 				}
-				start, at := m.AppliedLSN(), m.StateLSN()
-				if start < cpFloor[id] || start > at || at > committed {
+				at := m.AppliedLSN()
+				if at < cpFloor[id] || at > committed {
 					_ = m.Close()
 					_ = clRe.Close()
-					return fmt.Errorf("boundary %d shard %q with %q: AppliedLSN=%d with StateLSN=%d, want [%d, %d]", b, id, c.name, start, at, cpFloor[id], committed)
-				}
-				if start < at {
-					splits.Add(1)
-				}
-				if err := tryRunTo(t.Context(), s, m, at); err != nil {
-					_ = m.Close()
-					_ = clRe.Close()
-					return fmt.Errorf("boundary %d shard %q with %q: tryRunTo(%d): %w", b, id, c.name, at, err)
+					return fmt.Errorf("boundary %d shard %q with %q: AppliedLSN=%d, want [%d, %d]", b, id, c.name, at, cpFloor[id], committed)
 				}
 				got, err := m.Digest()
 				if err != nil {
@@ -839,8 +804,5 @@ func TestCommitLogCrashRecoveryWithStateMachines(t *testing.T) {
 	if disks.Load() <= int64(len(ops)+1) {
 		t.Fatalf("checked only %d unique crash disks across %d boundaries, want torn/random fates to exercise distinct states", disks.Load(), len(ops)+1)
 	}
-	if splits.Load() == 0 {
-		t.Fatalf("checked %d unique crash disks with 0 split-LSN recoveries (AppliedLSN < StateLSN)", disks.Load())
-	}
-	t.Logf("checked %d unique crash disks across %d boundaries (%d columnar steps, %d split-LSN recoveries)", disks.Load(), len(ops)+1, steps, splits.Load())
+	t.Logf("checked %d unique crash disks across %d boundaries", disks.Load(), len(ops)+1)
 }

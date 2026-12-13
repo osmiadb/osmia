@@ -244,9 +244,8 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 
 	t.Run("missing stream event", func(t *testing.T) {
 		m := Model{
-			Tables:   maps.Clone(state.Tables),
-			Columnar: state.Columnar,
-			Streams:  map[logentry.StreamID][]StreamEvent{keepID: nil},
+			Tables:  maps.Clone(state.Tables),
+			Streams: map[logentry.StreamID][]StreamEvent{keepID: nil},
 		}
 		serialReports(t, ops, commits, m, "the Stream "+keepStream+" has other events")
 	})

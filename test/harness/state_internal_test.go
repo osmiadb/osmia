@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 )
 
 // scriptState runs scriptRequests on a server, and returns the content of
@@ -599,7 +598,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 	})
 }
 
-func TestCheckStateColumnarAndStreamFalsification(t *testing.T) {
+func TestCheckStateStreamFalsification(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
@@ -615,7 +614,6 @@ func TestCheckStateColumnarAndStreamFalsification(t *testing.T) {
 	if vs := CheckState(base); len(vs) > 0 {
 		t.Fatalf("CheckState on a clean state reported %v, want none", vs)
 	}
-	markerTbl := tableOf(t, base, markerTable)
 	keepTarget, err := catalog.DecodeNameTarget([]byte(base.Tables[string(catalog.NameKey(catalog.PublicID, keepStream))]))
 	if err != nil {
 		t.Fatal(err)
@@ -623,30 +621,12 @@ func TestCheckStateColumnarAndStreamFalsification(t *testing.T) {
 	keepID := logentry.StreamID(keepTarget.ID)
 
 	clone := func() Model {
-		col := make(map[uint64][]columnar.Row, len(base.Columnar))
-		for k, v := range base.Columnar {
-			col[k] = slices.Clone(v)
-		}
 		st := make(map[logentry.StreamID][]StreamEvent, len(base.Streams))
 		for k, v := range base.Streams {
 			st[k] = slices.Clone(v)
 		}
-		return Model{Tables: maps.Clone(base.Tables), Columnar: col, Streams: st}
+		return Model{Tables: maps.Clone(base.Tables), Streams: st}
 	}
-
-	t.Run("columnar_seq and columnar rows", func(t *testing.T) {
-		m := clone()
-		seq, err := keyspace.ColumnarSeqKey(uint64(markerTbl.ID), keyspace.NoTenant())
-		if err != nil {
-			t.Fatal(err)
-		}
-		m.Tables[string(seq)] = "\x08\x01"
-		stateReports(t, CheckState(m), "columnar_seq key", "no table keeps its rows in the Columnar Store")
-
-		m2 := clone()
-		m2.Columnar[uint64(markerTbl.ID)] = []columnar.Row{{Seq: 1, Time: 100}}
-		stateReports(t, CheckState(m2), "columnar store has 1 rows of the table", "no table keeps its rows in the Columnar Store")
-	})
 
 	t.Run("orphan stream keys, bad stream event, and missing Stream layer event", func(t *testing.T) {
 		m := clone()

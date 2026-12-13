@@ -233,3 +233,39 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 		})
 	}
 }
+
+// mustEncode returns b, and panics on err.
+func mustEncode(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// fixedClock is a clock that stays at one time, the base of a Virtual clock.
+type fixedClock struct{ at time.Time }
+
+func (c fixedClock) Now() time.Time { return c.at }
+
+// commitMetaCatalog commits the catalog mutations on Meta alone, as a DDL
+// does: the Data Shards keep the catalog before it until a sync.
+func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
+	t.Helper()
+	var writes []commitrequest.Range
+	for _, m := range muts {
+		if p, ok := m.(logentry.TablePut); ok {
+			writes = append(writes, commitrequest.Point(p.Key))
+		}
+	}
+	ans, err := n.metaAdj.Commit(t.Context(), commitrequest.Request{
+		Snapshot: n.meta.log.CommittedLSN(), Writes: writes, Mutations: muts,
+		Catalog: n.meta.catalogVersion(), ChangesCatalog: true,
+	})
+	if err != nil || ans.Kind != commitrequest.Committed {
+		t.Fatalf("commit the catalog = %+v, %v", ans, err)
+	}
+	n.metaAdj.Release(ans.LSN)
+	if err := waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
+		t.Fatal(err)
+	}
+}

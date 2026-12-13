@@ -4,7 +4,6 @@ package statemachine_test
 
 import (
 	"bytes"
-	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
@@ -31,8 +29,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/storagefixed"
-	"github.com/osmiadb/osmia/internal/gen/internalv1"
-	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -45,7 +41,7 @@ const (
 	umSegSize = 192 // 32B header + 8*(16B+4B) = 192B; drives frequent rotation and gen 0->1->2 compaction
 )
 
-// Pure 3-store reference model (does not call statemachine package logic).
+// Pure 2-store reference model (does not call statemachine package logic).
 
 type umStream struct {
 	events  [][]byte
@@ -63,25 +59,18 @@ func (s *umStream) clone() *umStream {
 	return &umStream{events: evs, deleted: *s.deleted.Clone()}
 }
 
-type umColRow struct {
-	row  columnar.Row
-	cols map[uint32]bool
-}
-
 type UnifiedModel struct {
 	lsn        logentry.LSN
 	leaderTime time.Time
 	catalog    logentry.LSN
 	kv         map[string][]byte
 	streams    map[uint64]*umStream
-	cols       map[uint64][]umColRow
 }
 
 func NewUnifiedModel() *UnifiedModel {
 	return &UnifiedModel{
 		kv:      map[string][]byte{},
 		streams: map[uint64]*umStream{},
-		cols:    map[uint64][]umColRow{},
 	}
 }
 
@@ -132,61 +121,6 @@ func (m *UnifiedModel) Apply(lsn logentry.LSN, e logentry.Entry) error {
 				}
 			}
 			changedStreams[id] = true
-		case logentry.ColumnarAppend:
-			colSet := make(map[uint32]bool, len(mu.Columns))
-			for _, c := range mu.Columns {
-				colSet[c.ColumnID] = true
-			}
-			tenant := ""
-			if mu.HasTenant {
-				tenant = mu.Tenant
-			}
-			for j, raw := range mu.Rows {
-				r := columnar.Row{
-					Tenant: tenant,
-					Time:   mu.Timestamps[j],
-					Seq:    mu.FirstSeq + uint64(j),
-					LSN:    uint64(lsn),
-					Value:  bytes.Clone(raw),
-				}
-				m.cols[mu.TableID] = append(m.cols[mu.TableID], umColRow{row: r, cols: maps.Clone(colSet)})
-			}
-		case logentry.ColumnarDelete:
-			m.cols[mu.TableID] = slices.DeleteFunc(m.cols[mu.TableID], func(r umColRow) bool {
-				return r.row.LSN < uint64(lsn) && (!mu.HasTenant || r.row.Tenant == mu.Tenant)
-			})
-			if !mu.HasTenant {
-				delete(m.kv, string(keyspace.ColumnarTableKey(mu.TableID)))
-			}
-		case logentry.ExpireColumnarParts:
-			for _, p := range mu.Partitions {
-				m.cols[mu.TableID] = slices.DeleteFunc(m.cols[mu.TableID], func(r umColRow) bool {
-					return r.row.LSN < uint64(lsn) && logentry.PartitionDayOf(r.row.Time) == p.PartitionDay && r.row.Time <= p.MaxTimestamp
-				})
-			}
-		case logentry.ColumnarAlterTable:
-			m.kv[string(keyspace.ColumnarTableKey(mu.TableID))] = encodeModelLayout(mu)
-			newCols := make(map[uint32]bool, len(mu.Columns))
-			for _, c := range mu.Columns {
-				newCols[c.ColumnID] = true
-			}
-			rows := m.cols[mu.TableID]
-			for j := range rows {
-				fields, err := decodeModelFields(rows[j].row.Value)
-				if err != nil {
-					return err
-				}
-				var v []byte
-				for _, c := range mu.Columns {
-					if p, ok := fields[c.ColumnID]; ok {
-						v = field(v, uint64(c.ColumnID), p)
-					} else if c.HasOriginDefault && !rows[j].cols[c.ColumnID] {
-						v = field(v, uint64(c.ColumnID), c.OriginDefault)
-					}
-				}
-				rows[j].row.Value = v
-				rows[j].cols = maps.Clone(newCols)
-			}
 		}
 	}
 
@@ -202,66 +136,12 @@ func (m *UnifiedModel) Apply(lsn logentry.LSN, e logentry.Entry) error {
 	return nil
 }
 
-// encodeModelLayout encodes a ColumnarAlterTable into the canonical columnar_table
-// (0x1d) KV value without calling columnar or statemachine internals.
-func encodeModelLayout(a logentry.ColumnarAlterTable) []byte {
-	const (
-		version = 1
-		indexed = 1
-		origin  = 2
-	)
-	b := binary.AppendUvarint([]byte{version}, uint64(len(a.Columns)))
-	for _, c := range a.Columns {
-		b = binary.LittleEndian.AppendUint32(b, c.ColumnID)
-		var flags byte
-		if c.Indexed {
-			flags |= indexed
-		}
-		if c.HasOriginDefault {
-			flags |= origin
-		}
-		b = append(b, c.Kind, c.Scale, flags)
-		if c.HasOriginDefault {
-			b = binary.AppendUvarint(b, uint64(len(c.OriginDefault)))
-			b = append(b, c.OriginDefault...)
-		}
-	}
-	return b
-}
-
-func decodeModelFields(b []byte) (map[uint32][]byte, error) {
-	out := map[uint32][]byte{}
-	for len(b) > 0 {
-		id, n := binary.Uvarint(b)
-		if n <= 0 || id == 0 || id > math.MaxUint32 {
-			return nil, fmt.Errorf("invalid field column ID")
-		}
-		b = b[n:]
-		lv, n := binary.Uvarint(b)
-		if n <= 0 {
-			return nil, fmt.Errorf("invalid field length")
-		}
-		b = b[n:]
-		if lv == 0 {
-			continue
-		}
-		sz := lv - 1
-		if sz > uint64(len(b)) {
-			return nil, fmt.Errorf("truncated field payload")
-		}
-		out[uint32(id)] = bytes.Clone(b[:sz])
-		b = b[sz:]
-	}
-	return out, nil
-}
-
 type UnifiedSnap struct {
 	lsn        logentry.LSN
 	leaderTime time.Time
 	catalog    logentry.LSN
 	kv         map[string][]byte
 	streams    map[uint64]*umStream
-	cols       map[uint64][]columnar.Row
 }
 
 func (m *UnifiedModel) Snapshot() UnifiedSnap {
@@ -275,41 +155,16 @@ func (m *UnifiedModel) Snapshot() UnifiedSnap {
 			stCopy[id] = st.clone()
 		}
 	}
-	colCopy := make(map[uint64][]columnar.Row, len(m.cols))
-	for table, rows := range m.cols {
-		if len(rows) == 0 {
-			continue
-		}
-		rs := make([]columnar.Row, len(rows))
-		for i, r := range rows {
-			rs[i] = r.row
-			rs[i].Value = bytes.Clone(r.row.Value)
-		}
-		slices.SortFunc(rs, func(a, b columnar.Row) int {
-			if c := cmp.Compare(logentry.PartitionDayOf(a.Time), logentry.PartitionDayOf(b.Time)); c != 0 {
-				return c
-			}
-			if c := strings.Compare(a.Tenant, b.Tenant); c != 0 {
-				return c
-			}
-			if c := cmp.Compare(a.Time, b.Time); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.Seq, b.Seq)
-		})
-		colCopy[table] = rs
-	}
 	return UnifiedSnap{
 		lsn:        m.lsn,
 		leaderTime: m.leaderTime,
 		catalog:    m.catalog,
 		kv:         kvCopy,
 		streams:    stCopy,
-		cols:       colCopy,
 	}
 }
 
-// Digest computes the 4-domain SHA-256 state digest directly from s,
+// Digest computes the 3-domain SHA-256 state digest directly from s,
 // independently of statemachine.Machine.Digest and (*statemachine.View).Digest.
 func (s UnifiedSnap) Digest() statemachine.Digest {
 	h := sha256.New()
@@ -324,12 +179,11 @@ func (s UnifiedSnap) Digest() statemachine.Digest {
 	}
 
 	const (
-		domHeader   = 1
-		domKV       = 2
-		domStream   = 3
-		domColumnar = 4
-		endMark     = 0
-		itemMark    = 1
+		domHeader = 1
+		domKV     = 2
+		domStream = 3
+		endMark   = 0
+		itemMark  = 1
 	)
 
 	wUint(domHeader)
@@ -363,200 +217,14 @@ func (s UnifiedSnap) Digest() statemachine.Digest {
 	}
 	wUint(endMark)
 
-	wUint(domColumnar)
-	for _, table := range slices.Sorted(maps.Keys(s.cols)) {
-		for _, r := range s.cols[table] {
-			wUint(itemMark)
-			wUint(table)
-			wBytes([]byte(r.Tenant))
-			wUint(uint64(r.Time))
-			wUint(r.Seq)
-			wUint(r.LSN)
-			wBytes(r.Value)
-		}
-	}
-	wUint(endMark)
-
 	var d statemachine.Digest
 	h.Sum(d[:0])
 	return d
 }
 
-func isBookkeepingKey(key []byte) bool {
-	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) || bytes.HasPrefix(key, keys.ColumnarTombstone.Tag())
-}
-
-// Columnar schema & rich value generators (special FLOAT64 + >64B strings).
-
-var (
-	umKindFloat64 = uint8(internalv1.TypeKind_TYPE_KIND_FLOAT64)
-	umKindBytes   = uint8(internalv1.TypeKind_TYPE_KIND_BYTES)
-	umKindUUID    = uint8(internalv1.TypeKind_TYPE_KIND_UUID)
-	umLongPrefix  = strings.Repeat("p", 64)
-	umRichStrings = []string{
-		"",
-		"s0",
-		"s1",
-		umLongPrefix + "a",
-		umLongPrefix + "b",
-		umLongPrefix + "z",
-	}
-	umRichFloats = []float64{
-		math.Copysign(0, -1), // -0.0
-		0.0,                  // +0.0
-		-12.5,
-		42.25,
-		math.Inf(1),
-		math.Inf(-1),
-		math.NaN(),
-	}
-)
-
-type umTableSchema struct {
-	tableID   uint64
-	hasTenant bool
-	cols      []logentry.ColumnarAlterColumn
-	nextColID uint32
-	nextSeq   uint64
-}
-
-func newUMTableSchema(tableID uint64, hasTenant bool) *umTableSchema {
-	return &umTableSchema{
-		tableID:   tableID,
-		hasTenant: hasTenant,
-		cols: []logentry.ColumnarAlterColumn{
-			{ColumnID: 1, Kind: kindTimestamp},
-			{ColumnID: 2, Kind: kindString, Indexed: true},
-			{ColumnID: 3, Kind: umKindFloat64, Indexed: true},
-			{ColumnID: 4, Kind: kindInt64},
-			{ColumnID: 5, Kind: umKindUUID, Indexed: true},
-		},
-		nextColID: 6,
-		nextSeq:   1,
-	}
-}
-
-func (s *umTableSchema) buildAppend(r *rand.Rand, tenant string, day int32, nRows int, sentinel string) logentry.ColumnarAppend {
-	if !s.hasTenant {
-		tenant = ""
-	}
-	a := logentry.ColumnarAppend{
-		TableID:           s.tableID,
-		PartitionDay:      day,
-		HasTenant:         s.hasTenant,
-		Tenant:            tenant,
-		TimeIndexColumnID: 1,
-		FirstSeq:          s.nextSeq,
-	}
-	s.nextSeq += uint64(nRows)
-	for _, c := range s.cols {
-		a.Columns = append(a.Columns, logentry.ColumnarColumnSpec{
-			ColumnID: c.ColumnID,
-			Kind:     c.Kind,
-			Nullable: c.ColumnID != 1,
-			Scale:    c.Scale,
-			Indexed:  c.Indexed,
-		})
-	}
-	for i := range nRows {
-		ts := int64(day)*logentry.MicrosPerDay + int64(r.IntN(86000))*1_000_000 + int64(i)
-		a.Timestamps = append(a.Timestamps, ts)
-		var row []byte
-		for _, c := range s.cols {
-			if c.ColumnID == 1 {
-				row = field(row, 1, binary.AppendVarint(nil, ts))
-				continue
-			}
-			if sentinel != "" && c.Kind == kindString && i == 0 {
-				row = field(row, uint64(c.ColumnID), []byte(sentinel))
-				continue
-			}
-			if r.IntN(5) == 0 {
-				continue // NULL
-			}
-			switch c.Kind {
-			case kindString:
-				row = field(row, uint64(c.ColumnID), []byte(umRichStrings[r.IntN(len(umRichStrings))]))
-			case umKindFloat64:
-				f := umRichFloats[r.IntN(len(umRichFloats))]
-				row = field(row, uint64(c.ColumnID), binary.BigEndian.AppendUint64(nil, math.Float64bits(f)))
-			case kindInt64:
-				row = field(row, uint64(c.ColumnID), binary.AppendVarint(nil, int64(r.IntN(200))-100))
-			case umKindUUID:
-				u := make([]byte, 16)
-				u[15] = byte(r.IntN(4))
-				row = field(row, uint64(c.ColumnID), u)
-			case umKindBytes:
-				row = field(row, uint64(c.ColumnID), []byte{byte(r.IntN(8)), byte(r.IntN(8))})
-			}
-		}
-		a.Rows = append(a.Rows, row)
-	}
-	return a
-}
-
-func (s *umTableSchema) alter(mode int, r *rand.Rand) logentry.ColumnarAlterTable {
-	a := logentry.ColumnarAlterTable{TableID: s.tableID}
-	switch mode {
-	case 0: // ADD COLUMN with empty []byte{} OriginDefault (distinct from NULL)
-		c := logentry.ColumnarAlterColumn{
-			ColumnID:         s.nextColID,
-			Kind:             kindString,
-			HasOriginDefault: true,
-			OriginDefault:    []byte{},
-		}
-		s.nextColID++
-		s.cols = append(s.cols, c)
-	case 1: // ADD COLUMN with NULL (HasOriginDefault == false)
-		c := logentry.ColumnarAlterColumn{
-			ColumnID:         s.nextColID,
-			Kind:             umKindBytes,
-			HasOriginDefault: false,
-		}
-		s.nextColID++
-		s.cols = append(s.cols, c)
-	case 2: // ADD COLUMN with non-empty OriginDefault
-		c := logentry.ColumnarAlterColumn{
-			ColumnID:         s.nextColID,
-			Kind:             kindInt64,
-			HasOriginDefault: true,
-			OriginDefault:    binary.AppendVarint(nil, int64(r.IntN(50)+1)),
-		}
-		s.nextColID++
-		s.cols = append(s.cols, c)
-	default: // DROP a non-time-index column (keeping col 2 & 3 when possible)
-		var droppable []int
-		for i := 1; i < len(s.cols); i++ {
-			if s.cols[i].ColumnID != 2 && s.cols[i].ColumnID != 3 {
-				droppable = append(droppable, i)
-			}
-		}
-		if len(droppable) == 0 && len(s.cols) > 2 {
-			droppable = []int{len(s.cols) - 1}
-		}
-		if len(droppable) > 0 {
-			idx := droppable[r.IntN(len(droppable))]
-			a.DroppedColumnIDs = []uint32{s.cols[idx].ColumnID}
-			s.cols = slices.Delete(s.cols, idx, idx+1)
-		} else {
-			c := logentry.ColumnarAlterColumn{
-				ColumnID:         s.nextColID,
-				Kind:             kindString,
-				HasOriginDefault: true,
-				OriginDefault:    []byte("def"),
-			}
-			s.nextColID++
-			s.cols = append(s.cols, c)
-		}
-	}
-	a.Columns = slices.Clone(s.cols)
-	return a
-}
-
 // verifyUnifiedView checks KV forward/reverse/cursor scans, StreamRoot/StreamEvent,
-// Columnar scans (including Equal on >64B strings & special FLOAT64), CatalogVersion,
-// and v.Digest() against snap and wantDigest.
-func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statemachine.Digest, streamIDs []uint64, tableIDs []uint64) error {
+// CatalogVersion, and v.Digest() against snap and wantDigest.
+func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statemachine.Digest, streamIDs []uint64) error {
 	if v.LSN() != snap.lsn {
 		return fmt.Errorf("View.LSN() = %d, want %d", v.LSN(), snap.lsn)
 	}
@@ -577,13 +245,10 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 		return fmt.Errorf("UnifiedSnap.Digest() at LSN %d = %s, want %s", snap.lsn, modelDig, wantDigest)
 	}
 
-	// KV forward scan (!ownKey).
+	// KV forward scan.
 	gotKV := map[string][]byte{}
 	var fwdKeys []string
 	if err := v.Scan(nil, nil, func(k, val []byte) error {
-		if isBookkeepingKey(k) {
-			return nil
-		}
 		ks := string(k)
 		gotKV[ks] = bytes.Clone(val)
 		fwdKeys = append(fwdKeys, ks)
@@ -604,9 +269,6 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 	// KV reverse scan matches reverse of forward scan.
 	var revKeys []string
 	if err := v.ScanReverse(nil, nil, func(k, val []byte) error {
-		if isBookkeepingKey(k) {
-			return nil
-		}
 		ks := string(k)
 		if !bytes.Equal(val, snap.kv[ks]) {
 			return fmt.Errorf("View.ScanReverse[%x] value mismatch", k)
@@ -628,9 +290,6 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 	}
 	var curKeys []string
 	if err := cur.Scan(nil, nil, func(k, val []byte) error {
-		if isBookkeepingKey(k) {
-			return nil
-		}
 		ks := string(k)
 		if !bytes.Equal(val, snap.kv[ks]) {
 			return fmt.Errorf("Cursor.Scan[%x] value mismatch", k)
@@ -647,9 +306,6 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 	}
 	var curRev []string
 	if err := cur.ScanReverse(nil, nil, func(k, _ []byte) error {
-		if isBookkeepingKey(k) {
-			return nil
-		}
 		curRev = append(curRev, string(k))
 		return nil
 	}); err != nil {
@@ -708,99 +364,12 @@ func verifyUnifiedView(v *statemachine.View, snap UnifiedSnap, wantDigest statem
 		}
 	}
 
-	// Columnar scans (full forward, reverse, and filtered ScanColumnar).
-	for _, tid := range tableIDs {
-		wantRows := snap.cols[tid]
-		var gotRows []columnar.Row
-		if err := v.Columnar().Scan(tid, columnar.ScanOptions{}, func(r columnar.Row) error {
-			r.Value = bytes.Clone(r.Value)
-			gotRows = append(gotRows, r)
-			return nil
-		}); err != nil {
-			return fmt.Errorf("View.Columnar.Scan(%d) at LSN %d: %w", tid, snap.lsn, err)
-		}
-		if len(gotRows) != len(wantRows) {
-			return fmt.Errorf("View.Columnar.Scan(%d) at LSN %d got %d rows, want %d", tid, snap.lsn, len(gotRows), len(wantRows))
-		}
-		for i := range wantRows {
-			g, w := gotRows[i], wantRows[i]
-			if g.Tenant != w.Tenant || g.Time != w.Time || g.Seq != w.Seq || g.LSN != w.LSN || !bytes.Equal(g.Value, w.Value) {
-				return fmt.Errorf("View.Columnar.Scan(%d)[%d] at LSN %d = %+v, want %+v", tid, i, snap.lsn, g, w)
-			}
-		}
-
-		// Reverse scan check.
-		var revCount int
-		if err := v.Columnar().Scan(tid, columnar.ScanOptions{Reverse: true}, func(r columnar.Row) error {
-			idx := len(wantRows) - 1 - revCount
-			if idx < 0 {
-				return fmt.Errorf("reverse scan yielded extra row")
-			}
-			w := wantRows[idx]
-			if r.Tenant != w.Tenant || r.Time != w.Time || r.Seq != w.Seq || !bytes.Equal(r.Value, w.Value) {
-				return fmt.Errorf("reverse scan mismatch at %d: got %+v, want %+v", revCount, r, w)
-			}
-			revCount++
-			return nil
-		}); err != nil {
-			return fmt.Errorf("View.Columnar.ScanReverse(%d) at LSN %d: %w", tid, snap.lsn, err)
-		}
-		if revCount != len(wantRows) {
-			return fmt.Errorf("View.Columnar.ScanReverse(%d) got %d rows, want %d", tid, revCount, len(wantRows))
-		}
-
-		// ScanColumnar Equal filter over >64B string and -0.0 FLOAT64 (hint must never drop matching rows).
-		if len(wantRows) > 0 {
-			longTarget := []byte(umLongPrefix + "a")
-			negZero := binary.BigEndian.AppendUint64(nil, math.Float64bits(math.Copysign(0, -1)))
-			for _, tc := range []struct {
-				col     uint32
-				payload []byte
-			}{
-				{2, longTarget},
-				{3, negZero},
-			} {
-				wantMatches := 0
-				for _, r := range wantRows {
-					fs, err := decodeModelFields(r.Value)
-					if err == nil {
-						if p, ok := fs[tc.col]; ok && bytes.Equal(p, tc.payload) {
-							wantMatches++
-						}
-					}
-				}
-				gotMatches := 0
-				err := v.ScanColumnar(statemachine.ColumnarRead{
-					Table:   tid,
-					TimeMin: math.MinInt64,
-					TimeMax: math.MaxInt64,
-					Equal:   map[uint32][][]byte{tc.col: {tc.payload}},
-				}, func(b statemachine.ColumnarBatch) error {
-					for _, val := range b.Values {
-						fs, err := decodeModelFields(val)
-						if err == nil {
-							if p, ok := fs[tc.col]; ok && bytes.Equal(p, tc.payload) {
-								gotMatches++
-							}
-						}
-					}
-					return nil
-				})
-				if err != nil {
-					return fmt.Errorf("View.ScanColumnar(%d, col=%d): %w", tid, tc.col, err)
-				}
-				if gotMatches != wantMatches {
-					return fmt.Errorf("View.ScanColumnar(%d, col=%d) matched %d rows, want %d", tid, tc.col, gotMatches, wantMatches)
-				}
-			}
-		}
-	}
 	return nil
 }
 
 // crossSectionFS wraps a *vfs.Mem and captures a CoW mem.Clone() snapshot on
 // every <dir>/kv directory Sync after a .manifest rename, and on every Remove
-// in <dir>/streams or <dir>/columnar (post-reclaim states).
+// in <dir>/streams (post-reclaim states).
 type crossSection struct {
 	label string
 	sig   string
@@ -809,10 +378,9 @@ type crossSection struct {
 
 type crossSectionFS struct {
 	vfs.FS
-	mem    *vfs.Mem
-	kvDir  string
-	stDir  string
-	colDir string
+	mem   *vfs.Mem
+	kvDir string
+	stDir string
 
 	mu              sync.Mutex
 	manifestRenamed bool
@@ -821,11 +389,10 @@ type crossSectionFS struct {
 
 func newCrossSectionFS(mem *vfs.Mem, rootDir string) *crossSectionFS {
 	return &crossSectionFS{
-		FS:     mem,
-		mem:    mem,
-		kvDir:  filepath.Clean(filepath.Join(rootDir, "kv")),
-		stDir:  filepath.Clean(filepath.Join(rootDir, "streams")),
-		colDir: filepath.Clean(filepath.Join(rootDir, "columnar")),
+		FS:    mem,
+		mem:   mem,
+		kvDir: filepath.Clean(filepath.Join(rootDir, "kv")),
+		stDir: filepath.Clean(filepath.Join(rootDir, "streams")),
 	}
 }
 
@@ -851,7 +418,7 @@ func (c *crossSectionFS) Remove(name string) error {
 	err := c.FS.Remove(name)
 	if err == nil {
 		clean := filepath.Clean(name)
-		if strings.HasPrefix(clean, c.stDir+string(filepath.Separator)) || strings.HasPrefix(clean, c.colDir+string(filepath.Separator)) {
+		if strings.HasPrefix(clean, c.stDir+string(filepath.Separator)) {
 			c.capture("post-reclaim-remove:" + filepath.Base(clean))
 		}
 	}
@@ -962,36 +529,19 @@ func diskContainsBytes(fsys vfs.FS, dir string, needle []byte) ([]string, error)
 	return hits, err
 }
 
-// checkDiskHygiene verifies post-Open directory hygiene across columnar/ and streams/:
-// zero .tmp files, zero orphan .cpart files, zero stale dropped stream dirs, and
-// zero duplicate .seg generations for the same first position.
+// checkDiskHygiene verifies post-Open directory hygiene: dir holds only kv/
+// and streams/, and streams/ has zero .tmp files, zero stale dropped stream
+// dirs, and zero duplicate .seg generations for the same first position.
 func checkDiskHygiene(fsys vfs.FS, dir string, m *statemachine.Machine) error {
 	tables, _ := m.Layers()
-	liveParts := map[string]bool{}
-	if err := tables.Scan(keys.ColumnarPart.Tag(), keys.ColumnarPart.End(), func(key, value []byte) error {
-		p, err := columnar.DecodePart(key, value)
-		if err != nil {
-			return err
-		}
-		liveParts[p.Name()] = true
-		return nil
-	}); err != nil {
-		return fmt.Errorf("scan live columnar parts: %w", err)
+	names, err := fsys.List(dir)
+	if err != nil {
+		return fmt.Errorf("list %s: %w", dir, err)
 	}
-	colDir := filepath.Join(dir, "columnar")
-	if colNames, err := fsys.List(colDir); err == nil {
-		for _, n := range colNames {
-			if strings.HasSuffix(n, ".tmp") {
-				return fmt.Errorf("orphan columnar temp file %q after Open", n)
-			}
-			if strings.HasSuffix(n, ".cpart") && !liveParts[n] {
-				return fmt.Errorf("orphan columnar part %q not named by KV after Open", n)
-			}
+	for _, n := range names {
+		if n != "kv" && n != "streams" {
+			return fmt.Errorf("%s holds %q after Open, want only kv and streams", dir, n)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("list columnar dir: %w", err)
-	} else if len(liveParts) > 0 {
-		return fmt.Errorf("columnar dir missing while KV names %d parts", len(liveParts))
 	}
 
 	liveStreams := map[uint64]bool{}
@@ -1058,20 +608,12 @@ type pinnedView struct {
 }
 
 type umCoverage struct {
-	sawSplitFlush              bool
-	sawValueFile               bool
-	sawValueRewrite            bool
-	sawMultiGenSeg             bool
-	sawStreamDropWhilePinned   bool
-	sawSoloTenantUnlink        bool
-	sawMixedTenantTombstone    bool
-	sawExpire                  bool
-	sawAlterEmptyDefault       bool
-	sawWholeTableClearedLayout bool
-	sawDataShardCatalogOnly    bool
-	sawRejectedInvalid         bool
-	sawStepCommitOK            bool
-	sawStepCommitRetired       bool
+	sawValueFile             bool
+	sawValueRewrite          bool
+	sawMultiGenSeg           bool
+	sawStreamDropWhilePinned bool
+	sawDataShardCatalogOnly  bool
+	sawRejectedInvalid       bool
 }
 
 type umRunResult struct {
@@ -1081,7 +623,7 @@ type umRunResult struct {
 	sections []crossSection
 }
 
-// runUnifiedDriver runs the deterministic 15-operation 3-store workload inside
+// runUnifiedDriver runs the deterministic 11-operation 2-store workload inside
 // its own synctest bubble and returns the committed WAL and captured cross-sections.
 func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence bool) umRunResult {
 	t.Helper()
@@ -1117,27 +659,20 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		var lsn logentry.LSN
 
 		allStreams := []uint64{1, 2, 3, 4, 99} // 99 stays unborn
-		allTables := []uint64{10, 11}
-		schemas := map[uint64]*umTableSchema{
-			10: newUMTableSchema(10, true),
-			11: newUMTableSchema(11, false),
-		}
-		day0 := rowsDay
-		day1 := rowsDay + 1
 
 		// Anchor + sliding ring of up to 6 PinnedViews.
 		var anchor *pinnedView
 		var ring []*pinnedView
 		closeAllViews := func() {
 			if anchor != nil {
-				if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams, allTables); err != nil {
+				if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams); err != nil {
 					t.Fatalf("anchor view before close: %v", err)
 				}
 				closeView(t, anchor.v)
 				anchor = nil
 			}
 			for _, pv := range ring {
-				if err := verifyUnifiedView(pv.v, pv.snap, pv.wantDigest, allStreams, allTables); err != nil {
+				if err := verifyUnifiedView(pv.v, pv.snap, pv.wantDigest, allStreams); err != nil {
 					t.Fatalf("ring view before close: %v", err)
 				}
 				closeView(t, pv.v)
@@ -1155,7 +690,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			pv := &pinnedView{v: v, snap: model.Snapshot(), wantDigest: d}
 			if asAnchor {
 				if anchor != nil {
-					if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams, allTables); err != nil {
+					if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams); err != nil {
 						t.Fatalf("rotating anchor view: %v", err)
 					}
 					closeView(t, anchor.v)
@@ -1166,7 +701,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			if len(ring) >= 5 {
 				old := ring[0]
 				ring = ring[1:]
-				if err := verifyUnifiedView(old.v, old.snap, old.wantDigest, allStreams, allTables); err != nil {
+				if err := verifyUnifiedView(old.v, old.snap, old.wantDigest, allStreams); err != nil {
 					t.Fatalf("evicting ring view at LSN %d: %v", old.snap.lsn, err)
 				}
 				closeView(t, old.v)
@@ -1176,12 +711,12 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 
 		verifyAllPinned := func() {
 			if anchor != nil {
-				if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams, allTables); err != nil {
+				if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams); err != nil {
 					t.Fatalf("anchor view check at live LSN %d: %v", lsn, err)
 				}
 			}
 			for _, pv := range ring {
-				if err := verifyUnifiedView(pv.v, pv.snap, pv.wantDigest, allStreams, allTables); err != nil {
+				if err := verifyUnifiedView(pv.v, pv.snap, pv.wantDigest, allStreams); err != nil {
 					t.Fatalf("ring view check at live LSN %d: %v", lsn, err)
 				}
 			}
@@ -1219,28 +754,9 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			return 0
 		}
 
-		checkSplitFlush := func() {
-			ex.RunUntilQuiet()
-			ckptLSN, err := m.CheckpointLSN()
-			if err != nil {
-				t.Fatalf("CheckpointLSN: %v", err)
-			}
-			tables, _ := m.Layers()
-			rawApp, err := tables.DurableApplied()
-			if err != nil {
-				t.Fatalf("DurableApplied: %v", err)
-			}
-			if len(rawApp) > 0 && ckptLSN < m.AppliedLSN() {
-				var rec internalv1.AppliedRecord
-				if err := protoUnmarshal(rawApp, &rec); err == nil && logentry.LSN(rec.GetColumnarFlushedLsn()) < logentry.LSN(rec.GetLsn()) {
-					cov.sawSplitFlush = true
-				}
-			}
-		}
-
 		// --- Deterministic preamble covering every required mechanism cleanly ---
 
-		// 1. Composite 3-store entry (LSN 1: KV + Catalog + Stream + Columnar solo-tenant + mixed-tenant).
+		// 1. Composite 2-store entry (LSN 1: KV + Catalog + Stream).
 		applyEntry(logentry.Entry{
 			Mutations: []logentry.Mutation{
 				logentry.TablePut{Key: kvRowKey(1, "k0"), Value: []byte("v0")},
@@ -1251,8 +767,6 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					[]byte("s1-8"), []byte("s1-9"),
 				}},
 				logentry.StreamAppend{Stream: 2, Position: 0, Events: [][]byte{[]byte("s2-0"), []byte("s2-1"), []byte("s2-2"), []byte("s2-3")}},
-				schemas[10].buildAppend(r, "solo", day0, 3, ""),
-				schemas[11].buildAppend(r, "", day0, 2, ""),
 			},
 		})
 
@@ -1286,7 +800,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		})
 		checkpointAndWait(t, ex, m)
 		// Verify anchor view still reads stream 2 events despite Drop + Checkpoint.
-		if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams, allTables); err != nil {
+		if err := verifyUnifiedView(anchor.v, anchor.snap, anchor.wantDigest, allStreams); err != nil {
 			t.Fatalf("anchor view after stream 2 drop: %v", err)
 		}
 		cov.sawStreamDropWhilePinned = true
@@ -1321,65 +835,16 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			}
 		}
 
-		// 5. Columnar solo-tenant immediate unlink vs mixed-tenant tombstone + ExpireColumnarParts.
+		// 5. TableDeleteRange + StreamDelete.
 		applyEntry(logentry.Entry{
 			Mutations: []logentry.Mutation{
-				schemas[10].buildAppend(r, "mixA", day1, 2, ""),
-				schemas[10].buildAppend(r, "mixB", day1, 2, ""),
-			},
-		})
-		checkpointAndWait(t, ex, m)
-		// Solo tenant "solo" on day0 -> immediate part drop; mixed tenant "mixA" on day1 -> tombstone.
-		applyEntry(logentry.Entry{
-			Mutations: []logentry.Mutation{
-				logentry.ColumnarDelete{TableID: 10, HasTenant: true, Tenant: "solo"},
-				logentry.ColumnarDelete{TableID: 10, HasTenant: true, Tenant: "mixA"},
-			},
-		})
-		cov.sawSoloTenantUnlink = true
-		if m.Columnar().Stats().DeletedDataParts > 0 {
-			cov.sawMixedTenantTombstone = true
-		}
-
-		// Interleaved step #1: Plan + Run, interleave non-conflicting KV/Columnar append, Commit -> ok == true.
-		if st, err := m.PlanColumnarStep(); err != nil {
-			t.Fatalf("PlanColumnarStep(ok): %v", err)
-		} else if st != nil {
-			if err := st.Run(); err != nil {
-				st.Release()
-				t.Fatalf("st.Run(ok): %v", err)
-			}
-			// Interleave a non-conflicting append (stays in MemParts so CommitColumnarStep's Freeze() creates Split Flush!).
-			applyEntry(logentry.Entry{
-				Mutations: []logentry.Mutation{
-					logentry.TablePut{Key: kvRowKey(1, "interleave-ok"), Value: []byte("yes")},
-					schemas[10].buildAppend(r, "mixB", day1, 1, ""),
-				},
-			})
-			beforeStats := m.Columnar().Stats()
-			if err := m.CommitColumnarStep(st); err != nil {
-				st.Release()
-				t.Fatalf("CommitColumnarStep(ok): %v", err)
-			}
-			st.Release()
-			ex.RunUntilQuiet()
-			if afterStats := m.Columnar().Stats(); afterStats.DeletedDataParts < beforeStats.DeletedDataParts {
-				cov.sawStepCommitOK = true
-			}
-			checkSplitFlush()
-		}
-
-		// 6. TableDeleteRange + StreamDelete while Columnar MemParts hold unflushed rows -> Split Flush!
-		applyEntry(logentry.Entry{
-			Mutations: []logentry.Mutation{
-				schemas[10].buildAppend(r, "split-t", day0, 2, ""),
 				logentry.TablePut{Key: kvRowKey(3, "a"), Value: []byte("1")},
 				logentry.TablePut{Key: kvRowKey(3, "b"), Value: []byte("2")},
 				logentry.TablePut{Key: kvRowKey(3, "c"), Value: []byte("3")},
 				logentry.TablePut{Key: kvRowKey(3, "d"), Value: []byte("4")},
 			},
 		})
-		// 4 TableDeleteRanges hit MemtableRangeDeletionsMax=4 -> automatic KV flush with colFlushed < kvLSN.
+		// 4 TableDeleteRanges hit MemtableRangeDeletionsMax=4 -> automatic KV flush.
 		for i := range 4 {
 			lo := kvRowKey(3, string(byte('a'+i)))
 			hi := kvRowKey(3, string(byte('b'+i)))
@@ -1389,55 +854,15 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 			}
 			applyEntry(logentry.Entry{Mutations: muts})
 		}
-		checkSplitFlush()
 
-		// 7. ColumnarAlterTable (empty []byte{} default vs NULL, DROP COLUMN) + ExpireColumnarParts +
-		// Interleaved step #2 (retired input -> ok == false) + whole-table delete clearing columnar_table.
-		applyEntry(logentry.Entry{Mutations: []logentry.Mutation{schemas[10].alter(0, r)}}) // empty []byte{} default
-		cov.sawAlterEmptyDefault = true
-		applyEntry(logentry.Entry{Mutations: []logentry.Mutation{schemas[10].alter(1, r)}}) // NULL default
-		applyEntry(logentry.Entry{Mutations: []logentry.Mutation{schemas[10].alter(3, r)}}) // DROP COLUMN
-		checkpointAndWait(t, ex, m)
-		applyEntry(logentry.Entry{
-			Mutations: []logentry.Mutation{
-				logentry.ExpireColumnarParts{
-					TableID:    10,
-					Partitions: []logentry.ExpiredPartition{{PartitionDay: day0, MaxTimestamp: int64(day0)*logentry.MicrosPerDay + logentry.MicrosPerDay - 1}},
-				},
-			},
-		})
-		cov.sawExpire = true
-
-		// Plan a step on table 10, run it, then whole-table delete table 10 before Commit -> retired input (ok == false).
-		if st, err := m.PlanColumnarStep(); err != nil {
-			t.Fatalf("PlanColumnarStep(retire): %v", err)
-		} else if st != nil {
-			if err := st.Run(); err != nil {
-				st.Release()
-				t.Fatalf("st.Run(retire): %v", err)
-			}
-			applyEntry(logentry.Entry{
-				Mutations: []logentry.Mutation{logentry.ColumnarDelete{TableID: 10}},
-			})
-			if _, ok := model.kv[string(keyspace.ColumnarTableKey(10))]; !ok {
-				cov.sawWholeTableClearedLayout = true
-			}
-			if err := m.CommitColumnarStep(st); err != nil {
-				st.Release()
-				t.Fatalf("CommitColumnarStep(retire): %v", err)
-			}
-			st.Release()
-			cov.sawStepCommitRetired = true
-		}
-
-		// 8. Data-Shard catalog-version-only entry (CatalogVersion > 0, empty KV mutations).
+		// 6. Data-Shard catalog-version-only entry (CatalogVersion > 0, empty KV mutations).
 		applyEntry(logentry.Entry{CatalogVersion: lsn + 100})
 		cov.sawDataShardCatalogOnly = true
 		if m.CatalogVersion() != lsn-1+100 {
 			t.Fatalf("Data-Shard CatalogVersion = %d, want %d", m.CatalogVersion(), lsn-1+100)
 		}
 
-		// 9. Rejected invalid entries leave Machine, Digest(), and all open Views unharmed.
+		// 7. Rejected invalid entries leave Machine, Digest(), and all open Views unharmed.
 		rejectCases := func() {
 			beforeDig := digest(t, m)
 			beforeLSN := m.AppliedLSN()
@@ -1452,25 +877,12 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					logentry.TablePut{Key: keyspace.StreamEndKey(1), Value: binary.BigEndian.AppendUint64(nil, 1)},
 				}})},
 				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
-					logentry.TablePut{Key: keyspace.ColumnarTableKey(10), Value: []byte{1, 0}},
-				}})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
-					logentry.TableDeleteRange{Lower: keys.ColumnarPart.Tag(), Upper: keys.ColumnarPart.End()},
-				}})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
 					logentry.StreamAppend{Stream: 1, Position: streamEnd(1) + 5, Events: [][]byte{[]byte("bad")}},
 				}})},
 				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
 					logentry.StreamDelete{Stream: 1, Ranges: []logentry.StreamPosRange{{Start: 0, End: streamEnd(1) + 1}}},
 				}})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
-					schemas[10].buildAppend(r, "a", day0, 1, ""),
-					logentry.ColumnarDelete{TableID: 10},
-				}})},
-				{lsn + 1, mustEncode(t, logentry.Entry{LeaderTime: curTime, Mutations: []logentry.Mutation{
-					schemas[10].buildAppend(r, "a", day0, 1, ""),
-					schemas[10].alter(2, r),
-				}})},
+				{lsn + 1, reservedKindEntry(t)},
 			}
 			for idx, bc := range badEntries {
 				if err := m.Apply(bc.lsn, bc.raw); err == nil {
@@ -1485,17 +897,11 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 		}
 		rejectCases()
 
-		// Reset table 10 schema after whole-table delete so subsequent random appends start cleanly.
-		schemas[10] = newUMTableSchema(10, true)
-
-		// --- Randomized 15-operation loop ---
+		// --- Randomized 11-operation loop ---
 		for step := range randomOps {
-			switch r.IntN(15) {
-			case 0: // Composite 3-store entry
+			switch r.IntN(11) {
+			case 0: // Composite 2-store entry
 				sid := uint64(r.IntN(3) + 1)
-				tid := allTables[r.IntN(len(allTables))]
-				day := []int32{day0, day1}[r.IntN(2)]
-				tenant := []string{"tA", "tB", "tC"}[r.IntN(3)]
 				applyEntry(logentry.Entry{
 					Mutations: []logentry.Mutation{
 						logentry.TablePut{Key: kvRowKey(1, fmt.Sprintf("k%02d", r.IntN(24))), Value: fmt.Appendf(nil, "v-%d", step)},
@@ -1503,10 +909,9 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 							fmt.Appendf(nil, "e-%d-%d-0", sid, step),
 							fmt.Appendf(nil, "e-%d-%d-1", sid, step),
 						}},
-						schemas[tid].buildAppend(r, tenant, day, 1+r.IntN(3), ""),
 					},
 				})
-			case 1: // TableDeleteRange + StreamDelete while MemParts hold unflushed rows
+			case 1: // TableDeleteRange + StreamDelete
 				loIdx := r.IntN(20)
 				hiIdx := loIdx + 1 + r.IntN(4)
 				muts := []logentry.Mutation{
@@ -1518,7 +923,6 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					muts = append(muts, logentry.StreamDelete{Stream: logentry.StreamID(sid), Ranges: []logentry.StreamPosRange{{Start: p, End: p + 1}}})
 				}
 				applyEntry(logentry.Entry{Mutations: muts})
-				checkSplitFlush()
 			case 2: // Large KV value put or delete (>256B)
 				key := kvRowKey(2, fmt.Sprintf("lv-%02d", r.IntN(14)))
 				if r.IntN(3) == 0 {
@@ -1551,20 +955,7 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 					}
 					applyEntry(logentry.Entry{Mutations: []logentry.Mutation{logentry.StreamDelete{Stream: logentry.StreamID(sid), Ranges: []logentry.StreamPosRange{{Start: a, End: b}}}}})
 				}
-			case 5: // Columnar tenant delete
-				tenant := []string{"tA", "tB", "tC"}[r.IntN(3)]
-				applyEntry(logentry.Entry{Mutations: []logentry.Mutation{logentry.ColumnarDelete{TableID: 10, HasTenant: true, Tenant: tenant}}})
-			case 6: // ExpireColumnarParts
-				tid := allTables[r.IntN(len(allTables))]
-				day := []int32{day0, day1}[r.IntN(2)]
-				maxTS := int64(day)*logentry.MicrosPerDay + int64(r.IntN(86000))*1_000_000
-				applyEntry(logentry.Entry{Mutations: []logentry.Mutation{
-					logentry.ExpireColumnarParts{TableID: tid, Partitions: []logentry.ExpiredPartition{{PartitionDay: day, MaxTimestamp: maxTS}}},
-				}})
-			case 7: // ColumnarAlterTable
-				tid := allTables[r.IntN(len(allTables))]
-				applyEntry(logentry.Entry{Mutations: []logentry.Mutation{schemas[tid].alter(r.IntN(4), r)}})
-			case 8: // Catalog update (Meta descriptor put or Data-Shard CatalogVersion-only)
+			case 5: // Catalog update (Meta descriptor put or Data-Shard CatalogVersion-only)
 				if r.IntN(2) == 0 {
 					applyEntry(logentry.Entry{CatalogVersion: model.catalog + 1})
 				} else {
@@ -1572,9 +963,9 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 						logentry.TablePut{Key: keyspace.DescriptorKey(uint64(10 + r.IntN(4))), Value: fmt.Appendf(nil, "d-%d", step)},
 					}})
 				}
-			case 9: // Rejected invalid entry
+			case 6: // Rejected invalid entry
 				rejectCases()
-			case 10: // Explicit Checkpoint
+			case 7: // Explicit Checkpoint
 				checkpointAndWait(t, ex, m)
 				if kvFiles, err := mem.List(filepath.Join(umDir, "kv")); err == nil {
 					for _, fn := range kvFiles {
@@ -1583,49 +974,27 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 						}
 					}
 				}
-			case 11: // Plan/Run/CommitColumnarStep (with optional interleaved mutation)
-				st, err := m.PlanColumnarStep()
-				if err != nil {
-					t.Fatalf("PlanColumnarStep: %v", err)
-				}
-				if st != nil {
-					if err := st.Run(); err != nil {
-						st.Release()
-						t.Fatalf("st.Run: %v", err)
-					}
-					if r.IntN(2) == 0 {
-						applyEntry(logentry.Entry{Mutations: []logentry.Mutation{
-							schemas[10].buildAppend(r, "tA", day0, 1, ""),
-						}})
-					}
-					if err := m.CommitColumnarStep(st); err != nil {
-						st.Release()
-						t.Fatalf("CommitColumnarStep: %v", err)
-					}
-					st.Release()
-					checkSplitFlush()
-				}
-			case 12: // Pin View into sliding ring (up to 6 open Views total)
+			case 8: // Pin View into sliding ring (up to 6 open Views total)
 				pinCurrentView(false)
-			case 13: // Rotate/close oldest view to let Stream & Columnar reclaim advance
+			case 9: // Rotate/close oldest view to let Stream reclaim advance
 				if len(ring) > 0 {
 					pv := ring[0]
 					ring = ring[1:]
-					if err := verifyUnifiedView(pv.v, pv.snap, pv.wantDigest, allStreams, allTables); err != nil {
+					if err := verifyUnifiedView(pv.v, pv.snap, pv.wantDigest, allStreams); err != nil {
 						t.Fatalf("close ring view: %v", err)
 					}
 					closeView(t, pv.v)
 				} else if anchor != nil {
 					pinCurrentView(true)
 				}
-			case 14: // Virtual clock advance (minor step during active workload)
+			case 10: // Virtual clock advance (minor step during active workload)
 				backgroundtest.RunFor(t, ex, v, time.Minute)
 			}
 
 			if step%10 == 0 || step == randomOps-1 {
 				verifyAllPinned()
 				cur := view(t, m)
-				if err := verifyUnifiedView(cur, model.Snapshot(), digest(t, m), allStreams, allTables); err != nil {
+				if err := verifyUnifiedView(cur, model.Snapshot(), digest(t, m), allStreams); err != nil {
 					closeView(t, cur)
 					t.Fatalf("live View check at step %d (LSN %d): %v", step, lsn, err)
 				}
@@ -1647,11 +1016,9 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				sentKVSmall = "SENTINEL_KV_SMALL_9F3A7C1D"
 				sentKVLarge = "SENTINEL_KV_LARGE_8B2E6A4C"
 				sentStream  = "SENTINEL_STREAM_EV_7D1C5B3A"
-				sentColRow  = "SENTINEL_COL_ROW_6E0B4A2F"
-				sentColDrop = "SENTINEL_COL_DROP_5F9A3E1D"
 			)
 
-			// Write sentinels into KV (small + large .value group), Stream, and Columnar (row + dropped col).
+			// Write sentinels into KV (small + large .value group) and Stream.
 			var largeGroup []logentry.Mutation
 			for i := range 8 {
 				payload := bytes.Repeat([]byte(sentKVLarge), 14) // 364B > 256B; 8*364B = 2912B >= 2KiB
@@ -1662,28 +1029,6 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				logentry.TablePut{Key: kvRowKey(8, "small-b"), Value: []byte("keep-neighbor")},
 				logentry.StreamAppend{Stream: 4, Position: streamEnd(4), Events: [][]byte{[]byte(sentStream), []byte("s4-tail")}},
 			)
-			// Add a dedicated column on table 11 that we will drop via Alter.
-			dropColID := schemas[11].nextColID
-			schemas[11].nextColID++
-			schemas[11].cols = append(schemas[11].cols, logentry.ColumnarAlterColumn{ColumnID: dropColID, Kind: kindString})
-			applyEntry(logentry.Entry{
-				Mutations: []logentry.Mutation{logentry.ColumnarAlterTable{TableID: 11, Columns: slices.Clone(schemas[11].cols)}},
-			})
-			// Append row carrying sentColDrop in dropColID and sentColRow in table 10.
-			ts := int64(day1)*logentry.MicrosPerDay + 5000
-			var col11Specs []logentry.ColumnarColumnSpec
-			for _, c := range schemas[11].cols {
-				col11Specs = append(col11Specs, logentry.ColumnarColumnSpec{ColumnID: c.ColumnID, Kind: c.Kind, Nullable: c.ColumnID != 1, Indexed: c.Indexed})
-			}
-			row11 := field(field(nil, 1, binary.AppendVarint(nil, ts)), uint64(dropColID), []byte(sentColDrop))
-			largeGroup = append(largeGroup,
-				schemas[10].buildAppend(r, "erase-me", day1, 1, sentColRow),
-				logentry.ColumnarAppend{
-					TableID: 11, PartitionDay: day1, TimeIndexColumnID: 1, FirstSeq: schemas[11].nextSeq,
-					Columns: col11Specs, Timestamps: []int64{ts}, Rows: [][]byte{row11},
-				},
-			)
-			schemas[11].nextSeq++
 			applyEntry(logentry.Entry{Mutations: largeGroup})
 			checkpointAndWait(t, ex, m)
 
@@ -1695,8 +1040,6 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				{sentKVSmall, filepath.Join(umDir, "kv")},
 				{sentKVLarge, filepath.Join(umDir, "kv")},
 				{sentStream, filepath.Join(umDir, "streams")},
-				{sentColRow, filepath.Join(umDir, "columnar")},
-				{sentColDrop, filepath.Join(umDir, "columnar")},
 			} {
 				hits, err := diskContainsBytes(mem, sc.subdir, []byte(sc.sent))
 				if err != nil {
@@ -1707,37 +1050,27 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 				}
 			}
 
-			// Delete all sentinels across all 3 stores.
-			schemas[11].cols = slices.DeleteFunc(schemas[11].cols, func(c logentry.ColumnarAlterColumn) bool {
-				return c.ColumnID == dropColID
-			})
+			// Delete all sentinels across both stores.
 			delMuts := []logentry.Mutation{
 				logentry.TableDeleteRange{Lower: kvRowKey(8, "small-a"), Upper: kvRowKey(8, "small-b")},
 				logentry.TableDeleteRange{Lower: kvRowKey(9, "er-00"), Upper: kvRowKey(9, "er-99")},
 				logentry.StreamDelete{Stream: 4, Drop: true},
-				logentry.ColumnarDelete{TableID: 10, HasTenant: true, Tenant: "erase-me"},
-				logentry.ColumnarAlterTable{TableID: 11, DroppedColumnIDs: []uint32{dropColID}, Columns: slices.Clone(schemas[11].cols)},
 			}
 			applyEntry(logentry.Entry{Mutations: delMuts})
-			checkpointAndWait(t, ex, m)
-
-			// Drain all Columnar background steps (rewriting dropped column + deleted tenant).
-			runSteps(t, m)
 			checkpointAndWait(t, ex, m)
 
 			// Advance virtual clock past RewriteStartAge (12h), RewriteUrgentAge (20h), and +24h quiescence.
 			backgroundtest.RunFor(t, ex, v, storagefixed.RewriteStartAge+time.Second)
 			backgroundtest.RunFor(t, ex, v, storagefixed.RewriteUrgentAge-storagefixed.RewriteStartAge+time.Second)
 			backgroundtest.RunFor(t, ex, v, 24*time.Hour-storagefixed.RewriteUrgentAge)
-			runSteps(t, m)
 			checkpointAndWait(t, ex, m)
 
 			if st, err := tables.Stats(); err == nil && st.StepBytes[4] > 0 {
 				cov.sawValueRewrite = true
 			}
 
-			// Verify deleted sentinel bytes appear in ZERO files across kv/, streams/, and columnar/.
-			for _, sent := range []string{sentKVSmall, sentKVLarge, sentStream, sentColRow, sentColDrop} {
+			// Verify deleted sentinel bytes appear in ZERO files across kv/ and streams/.
+			for _, sent := range []string{sentKVSmall, sentKVLarge, sentStream} {
 				hits, err := diskContainsBytes(mem, umDir, []byte(sent))
 				if err != nil {
 					t.Fatalf("scan disk for %s: %v", sent, err)
@@ -1763,58 +1096,11 @@ func runUnifiedDriver(t *testing.T, seed uint64, randomOps int, doQuiescence boo
 	return res
 }
 
-func protoUnmarshal(data []byte, msg *internalv1.AppliedRecord) error {
-	// Decode via standard google.golang.org/protobuf already used by test helpers via statemachine.
-	// Only field 1 (Lsn) and field 4 (ColumnarFlushedLsn) are needed; use a fresh KV-independent reader.
-	for len(data) > 0 {
-		tag, n := binary.Uvarint(data)
-		if n <= 0 {
-			return errors.New("bad tag")
-		}
-		data = data[n:]
-		fieldNum := tag >> 3
-		wireType := tag & 7
-		switch wireType {
-		case 0: // varint
-			v, m := binary.Uvarint(data)
-			if m <= 0 {
-				return errors.New("bad varint")
-			}
-			data = data[m:]
-			switch fieldNum {
-			case 1:
-				msg.Lsn = v
-			case 4:
-				msg.ColumnarFlushedLsn = v
-			}
-		case 2: // length-delimited
-			l, m := binary.Uvarint(data)
-			if m <= 0 || l > uint64(len(data)-m) {
-				return errors.New("bad bytes")
-			}
-			data = data[m+int(l):]
-		case 1:
-			if len(data) < 8 {
-				return errors.New("bad fixed64")
-			}
-			data = data[8:]
-		case 5:
-			if len(data) < 4 {
-				return errors.New("bad fixed32")
-			}
-			data = data[4:]
-		default:
-			return errors.New("unknown wire type")
-		}
-	}
-	return nil
-}
-
-// TestUnifiedModel15OpsAndQuiescenceErasure drives the unified 3-store State
-// Machine through all 15 operations across multiple seeds, verifies UnifiedModel
+// TestUnifiedModelOpsAndQuiescenceErasure drives the unified 2-store State
+// Machine through all 11 operations across multiple seeds, verifies UnifiedModel
 // and pinned Views (anchor + sliding ring up to 6), and proves +24h physical
-// byte erasure across kv/, streams/, and columnar/.
-func TestUnifiedModel15OpsAndQuiescenceErasure(t *testing.T) {
+// byte erasure across kv/ and streams/.
+func TestUnifiedModelOpsAndQuiescenceErasure(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 
@@ -1822,9 +1108,6 @@ func TestUnifiedModel15OpsAndQuiescenceErasure(t *testing.T) {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
 			res := runUnifiedDriver(t, seed, 55, i == 0)
 			c := res.cov
-			if !c.sawSplitFlush {
-				t.Errorf("seed %d: never observed Split Recovery flush (colFlushed < kvLSN)", seed)
-			}
 			if !c.sawValueFile {
 				t.Errorf("seed %d: never observed KV .value file creation", seed)
 			}
@@ -1837,19 +1120,9 @@ func TestUnifiedModel15OpsAndQuiescenceErasure(t *testing.T) {
 			if !c.sawStreamDropWhilePinned {
 				t.Errorf("seed %d: never observed stream drop while older View open", seed)
 			}
-			if !c.sawSoloTenantUnlink || !c.sawMixedTenantTombstone {
-				t.Errorf("seed %d: missing solo unlink (%t) or mixed tombstone (%t)", seed, c.sawSoloTenantUnlink, c.sawMixedTenantTombstone)
-			}
-			if !c.sawExpire || !c.sawAlterEmptyDefault || !c.sawWholeTableClearedLayout {
-				t.Errorf("seed %d: missing expire (%t), empty default (%t), or whole-table layout clear (%t)",
-					seed, c.sawExpire, c.sawAlterEmptyDefault, c.sawWholeTableClearedLayout)
-			}
 			if !c.sawDataShardCatalogOnly || !c.sawRejectedInvalid {
 				t.Errorf("seed %d: missing data-shard catalog-only (%t) or rejected invalid (%t)",
 					seed, c.sawDataShardCatalogOnly, c.sawRejectedInvalid)
-			}
-			if !c.sawStepCommitOK || !c.sawStepCommitRetired {
-				t.Errorf("seed %d: missing step commit ok (%t) or retired (%t)", seed, c.sawStepCommitOK, c.sawStepCommitRetired)
 			}
 		})
 	}
@@ -1913,11 +1186,11 @@ func TestVerifyAllCrossSections(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 
-	// 1. Run rich 3-store driver capturing every CoW cross-section on KV manifest sync & reclaim.
+	// 1. Run rich 2-store driver capturing every CoW cross-section on KV manifest sync & reclaim.
 	res := runUnifiedDriver(t, 777, 45, false)
 
 	// 2. Also record a focused crash-boundary run over vfs.Recording (LoseUnsynced & KeepUnsynced)
-	// exercising Split Flush, Stream compaction/drop, Columnar steps, and Checkpoint on the SAME WAL.
+	// exercising Stream compaction/drop and Checkpoint on the SAME WAL.
 	rec := vfs.NewRecording(vfs.NewMem())
 	synctest.Test(t, func(t *testing.T) {
 		ex := backgroundtest.New(t, clock.Real{})
@@ -1933,17 +1206,7 @@ func TestVerifyAllCrossSections(t *testing.T) {
 			if err := m.Apply(lsn, raw); err != nil {
 				t.Fatalf("recording Apply LSN %d: %v", lsn, err)
 			}
-			// Periodically run a Columnar step (with Freeze -> Split Flush) or Checkpoint.
-			switch i % 11 {
-			case 4:
-				if st, err := m.PlanColumnarStep(); err == nil && st != nil {
-					if err := st.Run(); err == nil {
-						_ = m.CommitColumnarStep(st)
-					}
-					st.Release()
-				}
-				ex.RunUntilQuiet()
-			case 9:
+			if i%11 == 9 {
 				checkpointAndWait(t, ex, m)
 			}
 		}
@@ -1995,7 +1258,7 @@ func TestVerifyAllCrossSections(t *testing.T) {
 	}
 
 	// 5. Verify every unique cross-section in parallel via testworkers.Each.
-	var splitRecoveryCount, fullCheckpointCount atomic.Int64
+	var checkpointCount atomic.Int64
 	err := testworkers.Each(len(unique), func(i int) error {
 		cs := unique[i]
 		disk := cs.disk.Clone()
@@ -2013,42 +1276,15 @@ func TestVerifyAllCrossSections(t *testing.T) {
 			}
 		}()
 
-		C, K := m.AppliedLSN(), m.StateLSN()
-		if C > K || K > N {
-			return fmt.Errorf("cross-section %d (%s): invalid (C=%d, K=%d) for N=%d", i, cs.label, C, K, N)
+		K := m.AppliedLSN()
+		if K > N {
+			return fmt.Errorf("cross-section %d (%s): starts at LSN %d after N=%d", i, cs.label, K, N)
 		}
 		if err := checkDiskHygiene(disk, umDir, m); err != nil {
-			return fmt.Errorf("cross-section %d (%s, C=%d, K=%d): hygiene: %w", i, cs.label, C, K, err)
+			return fmt.Errorf("cross-section %d (%s, K=%d): hygiene: %w", i, cs.label, K, err)
 		}
-
-		if C < K {
-			splitRecoveryCount.Add(1)
-			// Split Recovery window: Views().View() and Digest() must reject access,
-			// and PlanColumnarStep() must return (nil, nil).
-			for m.AppliedLSN() < K {
-				if v, err := m.Views().View(); err == nil {
-					_ = v.Close()
-					return fmt.Errorf("cross-section %d (%s): View succeeded during split recovery at %d/%d", i, cs.label, m.AppliedLSN(), K)
-				}
-				if _, err := m.Digest(); err == nil {
-					return fmt.Errorf("cross-section %d (%s): Digest succeeded during split recovery at %d/%d", i, cs.label, m.AppliedLSN(), K)
-				}
-				if st, err := m.PlanColumnarStep(); err != nil {
-					if st != nil {
-						st.Release()
-					}
-					return fmt.Errorf("cross-section %d (%s): PlanColumnarStep during split recovery: %w", i, cs.label, err)
-				} else if st != nil {
-					st.Release()
-					return fmt.Errorf("cross-section %d (%s): PlanColumnarStep returned non-nil step during split recovery", i, cs.label)
-				}
-				next := m.AppliedLSN() + 1
-				if err := m.Apply(next, res.entries[next-1]); err != nil {
-					return fmt.Errorf("cross-section %d (%s): replay LSN %d: %w", i, cs.label, next, err)
-				}
-			}
-		} else if K > 0 {
-			fullCheckpointCount.Add(1)
+		if K > 0 {
+			checkpointCount.Add(1)
 		}
 
 		// At LSN K: Machine.Digest(), View.Digest(), CatalogVersion, and LeaderTime must match Ref[K].
@@ -2057,7 +1293,7 @@ func TestVerifyAllCrossSections(t *testing.T) {
 			return fmt.Errorf("cross-section %d (%s): Digest at K=%d: %w", i, cs.label, K, err)
 		}
 		if gotK != ref[K].digest {
-			return fmt.Errorf("cross-section %d (%s, C=%d, K=%d): Digest = %s, want Ref[%d] %s", i, cs.label, C, K, gotK, K, ref[K].digest)
+			return fmt.Errorf("cross-section %d (%s, K=%d): Digest = %s, want Ref[%d] %s", i, cs.label, K, gotK, K, ref[K].digest)
 		}
 		if m.CatalogVersion() != ref[K].catalog {
 			return fmt.Errorf("cross-section %d (%s): CatalogVersion at K=%d = %d, want %d", i, cs.label, K, m.CatalogVersion(), ref[K].catalog)
@@ -2080,27 +1316,10 @@ func TestVerifyAllCrossSections(t *testing.T) {
 			return fmt.Errorf("cross-section %d (%s): View.Digest at K=%d = %s, want %s", i, cs.label, K, vKDig, ref[K].digest)
 		}
 
-		// Replay remaining entries K+1..N, run steps, checkpoint, and verify Ref[N].
+		// Replay remaining entries K+1..N, checkpoint, and verify Ref[N].
 		for next := K + 1; next <= N; next++ {
 			if err := m.Apply(next, res.entries[next-1]); err != nil {
 				return fmt.Errorf("cross-section %d (%s): forward Apply LSN %d: %w", i, cs.label, next, err)
-			}
-		}
-		for range 32 {
-			st, err := m.PlanColumnarStep()
-			if err != nil {
-				return fmt.Errorf("cross-section %d (%s): PlanColumnarStep: %w", i, cs.label, err)
-			}
-			if st == nil {
-				break
-			}
-			err = st.Run()
-			if err == nil {
-				err = m.CommitColumnarStep(st)
-			}
-			st.Release()
-			if err != nil {
-				return fmt.Errorf("cross-section %d (%s): step: %w", i, cs.label, err)
 			}
 		}
 		if err := m.Checkpoint(); err != nil {
@@ -2133,12 +1352,8 @@ func TestVerifyAllCrossSections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if splitRecoveryCount.Load() == 0 {
-		t.Fatalf("verified %d unique cross-sections, but 0 were Split Recovery (colFlushed < kvLSN)", len(unique))
+	if checkpointCount.Load() == 0 {
+		t.Fatalf("verified %d unique cross-sections, but 0 started after a checkpoint (K > 0)", len(unique))
 	}
-	if fullCheckpointCount.Load() == 0 {
-		t.Fatalf("verified %d unique cross-sections, but 0 were full checkpoints (C == K > 0)", len(unique))
-	}
-	t.Logf("verified %d unique cross-sections (%d split-recovery, %d full-checkpoint)",
-		len(unique), splitRecoveryCount.Load(), fullCheckpointCount.Load())
+	t.Logf("verified %d unique cross-sections (%d after a checkpoint)", len(unique), checkpointCount.Load())
 }

@@ -431,7 +431,6 @@ func TestHashNodeDiskAndCriticalFates(t *testing.T) {
 	criticalOps := []vfs.Op{
 		{Kind: vfs.OpWrite, Path: "/data/shards/meta/tables/0001.manifest.tmp"},
 		{Kind: vfs.OpWrite, Path: "/data/shards/shard_0/streams/1/000000.seg.tmp"},
-		{Kind: vfs.OpWrite, Path: "/data/shards/shard_1/columnar/p1.cpart.tmp"},
 		{Kind: vfs.OpRename, Path: "/a", NewPath: "/b"},
 		{Kind: vfs.OpRemove, Path: "/data/wal/000001.wal"},
 	}

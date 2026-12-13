@@ -13,15 +13,12 @@ import (
 
 // The background work of the node runs as tasks of the executor of its
 // options. Each task is a step function: a step does a bounded amount of
-// work, at most one request to the Adjudicator of a shard, one step of a
-// Columnar Store, or one checkpoint, and returns when the task has work
-// again. Its class says whether it stops at a pause of the autonomous work.
+// work, at most one request to the Adjudicator of a shard, or one
+// checkpoint, and returns when the task has work again. Its class says whether it stops at a pause of the autonomous work.
 //
 //   - The checkpoint by time (Maintenance) waits for the time at which the
 //     checkpoint is due, on the clock of the node. The apply of the first
 //     entry after a checkpoint sets that time, and wakes it.
-//   - The steps of the Columnar Stores (Maintenance) run one step of one
-//     shard each, as columnar.go says.
 //   - The removal of the expired records of the idempotency keys
 //     (Maintenance) reads and removes one chunk of the records each, as the
 //     Removal of the Query Processor says.
@@ -31,8 +28,8 @@ import (
 //   - Each Consumer with workers has a dispatcher (Autonomous), which runs
 //     one request of deliveries each, as consumers.go says.
 //
-// startNode registers the checkpoint by time and the steps of the Columnar
-// Stores, Lead the tasks that need the leader, and the attach of the first
+// startNode registers the checkpoint by time, Lead the tasks that need the
+// leader, and the attach of the first
 // worker of a Consumer its dispatcher. A step that fails with an error of
 // the DB tries again: the next pass, or a retry after a time. A step that
 // fails with any other error stops the process through Stop of the options,

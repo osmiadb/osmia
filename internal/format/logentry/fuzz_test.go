@@ -3,7 +3,6 @@ package logentry_test
 import (
 	"reflect"
 	"testing"
-	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -26,7 +25,6 @@ func FuzzDecodeEntry(f *testing.F) {
 		f.Add(data)
 	}
 
-	day := logentry.PartitionDayOf(0)
 	addValid(logentry.Entry{LeaderTime: t0})
 	addValid(logentry.Entry{
 		LeaderTime:     t0,
@@ -41,42 +39,6 @@ func FuzzDecodeEntry(f *testing.F) {
 			logentry.StreamDelete{Stream: 8, Drop: true},
 		},
 	})
-	addValid(logentry.Entry{
-		LeaderTime: t0.Add(time.Second),
-		Mutations: []logentry.Mutation{
-			logentry.ColumnarAppend{
-				TableID:           10,
-				PartitionDay:      day,
-				HasTenant:         true,
-				Tenant:            "tenant-a",
-				TimeIndexColumnID: 1,
-				Columns: []logentry.ColumnarColumnSpec{
-					{ColumnID: 1, Kind: uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP), Nullable: false},
-					{ColumnID: 2, Kind: uint8(internalv1.TypeKind_TYPE_KIND_DECIMAL), Nullable: true, Scale: 4, Indexed: true},
-				},
-				FirstSeq:   1,
-				Timestamps: []int64{100, 200},
-				Rows:       [][]byte{[]byte("r1"), []byte("r2")},
-			},
-			logentry.ColumnarDelete{TableID: 10, HasTenant: true, Tenant: "tenant-a"},
-			logentry.ExpireColumnarParts{
-				TableID: 10,
-				Partitions: []logentry.ExpiredPartition{
-					{PartitionDay: day, MaxTimestamp: 500},
-					{PartitionDay: day + 1, MaxTimestamp: logentry.MicrosPerDay + 1},
-				},
-			},
-			logentry.ColumnarAlterTable{
-				TableID: 10,
-				Columns: []logentry.ColumnarAlterColumn{
-					{ColumnID: 1, Kind: uint8(internalv1.TypeKind_TYPE_KIND_TIMESTAMP)},
-					{ColumnID: 3, Kind: uint8(internalv1.TypeKind_TYPE_KIND_STRING), HasOriginDefault: true, OriginDefault: []byte("x")},
-				},
-				DroppedColumnIDs: []uint32{2},
-			},
-		},
-	})
-
 	// Forward-compatible entry carrying unknown fields.
 	withUnknown := &internalv1.Entry{
 		LeaderTime: timestamppb.New(t0),

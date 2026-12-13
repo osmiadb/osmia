@@ -1093,3 +1093,11 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.Consumer
 func (n *Node) consumersReady(sh *shardUnit) func([]uint64) {
 	return func(ids []uint64) { n.consumers.ready(sh, ids) }
 }
+
+// signal puts a value in c, unless it holds one. It does not wait.
+func signal(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}

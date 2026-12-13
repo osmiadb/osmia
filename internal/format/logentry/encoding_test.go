@@ -110,6 +110,14 @@ func marshal(t *testing.T, m proto.Message) []byte {
 	return data
 }
 
+// reserved returns a mutation whose kind has the reserved field number n of
+// Effect, which an earlier build used for a kind that this build removed.
+func reserved(n protowire.Number) *internalv1.Effect {
+	eff := &internalv1.Effect{}
+	eff.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, n, protowire.BytesType), nil))
+	return eff
+}
+
 func TestDecodeEntryRefusesDataThatIsNotAnEntryOfThisBuild(t *testing.T) {
 	ts := timestamppb.New(t0)
 	// unknownKind is a mutation with only a field that this build does not
@@ -146,6 +154,11 @@ func TestDecodeEntryRefusesDataThatIsNotAnEntryOfThisBuild(t *testing.T) {
 			unknownKind,
 		}}),
 		want:    "mutation 1 of 2 has a kind that this build does not know",
+		unknown: true,
+	}, {
+		name:    "a mutation of a reserved kind",
+		data:    marshal(t, &internalv1.Entry{LeaderTime: ts, Effects: []*internalv1.Effect{reserved(5), reserved(6), reserved(7), reserved(9)}}),
+		want:    "mutation 0 of 4 has a kind that this build does not know",
 		unknown: true,
 	}, {
 		name: "a range deletion whose lower key is its upper key",

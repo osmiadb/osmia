@@ -95,7 +95,7 @@ type probeStats struct {
 // runNodeResumptionProbes clones baseDisk via CoW, opens a full in-process Node
 // with a rewound clock (-5s behind maxLeaderTime), calls Lead, runs all five
 // post-recovery continuation probes, closes with a clean re-checkpoint, and
-// verifies StateLSN <= CommittedLSN across all shards.
+// verifies AppliedLSN <= CommittedLSN across all shards.
 func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *vfs.Mem, lsns crashLSNs, liveLayers map[string]Model) ([]Violation, probeStats) {
 	var stats probeStats
 	stats.runs = 1
@@ -181,7 +181,7 @@ func runNodeResumptionProbes(ctx context.Context, sc *serverScenario, baseDisk *
 	}
 
 	// Probe 5: Fresh atomic transaction of a row and an event + clean re-checkpoint on Close
-	// + reopen verification that StateLSN <= CommittedLSN on every shard.
+	// + reopen verification that AppliedLSN <= CommittedLSN on every shard.
 	p5Vs, didAtomicWrite := probeAtomicWriteAndRecheckpoint(ctx, n, lead, probeDisk, sc, metaVer, metaNames, &closed, &stopMu, &stopErr)
 	vs = append(vs, p5Vs...)
 	if didAtomicWrite {
@@ -842,7 +842,7 @@ func countActiveConsumerInflight(v *statemachine.View, consumerID uint64) (int, 
 
 // probeAtomicWriteAndRecheckpoint verifies Probe 5: a fresh atomic Tx of a
 // row and an event (KV + Stream), clean re-checkpoint via Node.Close(ctx, true), and
-// post-checkpoint reopen invariant StateLSN <= CommittedLSN on all 10 shards.
+// post-checkpoint reopen invariant AppliedLSN <= CommittedLSN on all 10 shards.
 func probeAtomicWriteAndRecheckpoint(
 	ctx context.Context,
 	n *node.Node,
@@ -883,7 +883,7 @@ func probeAtomicWriteAndRecheckpoint(
 		return vs, didAtomicWrite
 	}
 
-	// Reopen CommitLog and every shard's State Machine to verify StateLSN <= CommittedLSN.
+	// Reopen CommitLog and every shard's State Machine to verify AppliedLSN <= CommittedLSN.
 	cl, err := commitlog.Open(probeDisk, filepath.Join(crashDataDir, serverWALDir), commitlog.Options{})
 	if err != nil {
 		return append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("reopen CommitLog after re-checkpoint: %v", err)})...), didAtomicWrite
@@ -904,14 +904,14 @@ func probeAtomicWriteAndRecheckpoint(
 			vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("reopen shard %q state machine after re-checkpoint: %v", sid, merr)})...)
 			continue
 		}
-		stateLSN := m.StateLSN()
+		stateLSN := m.AppliedLSN()
 		if cerr := m.Close(); cerr != nil {
 			vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("close shard %q state machine after re-checkpoint: %v", sid, cerr)})...)
 		}
 		if stateLSN > committed {
 			vs = append(vs, CheckStop(Stop{
 				Stopped: true,
-				Cause:   fmt.Sprintf("after re-checkpoint shard %q StateLSN %d > CommittedLSN %d", sid, stateLSN, committed),
+				Cause:   fmt.Sprintf("after re-checkpoint shard %q AppliedLSN %d > CommittedLSN %d", sid, stateLSN, committed),
 			})...)
 		}
 	}

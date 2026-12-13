@@ -70,7 +70,7 @@ func (h *streamHistory) addOp(method, tenant string, o Outcome, res *Response, s
 // sequence number seq, whose payload begins with the tag of the marker m and
 // the place k.
 func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEvent {
-	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, Type: "order.created", HasTenant: tn != "", Tenant: tn}
+	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, Type: "order.created", HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn}
 	e.EventID[0], e.EventID[1], e.EventID[15] = byte(m), byte(k), byte(seq)
 	e.Payload = append([]byte(eventTag(m, k)), strings.Repeat("x", size)...)
 	return e
@@ -236,7 +236,7 @@ func tokenOf(e logentry.StreamEvent) uint64 { return uint64(e.Seq)<<8 | uint64(e
 // tenantKey returns the tenant of the event e in a key.
 func tenantKey(e logentry.StreamEvent) keyspace.Tenant {
 	if e.HasTenant {
-		return keyspace.ForTenant(e.Tenant)
+		return keyspace.ForTenant(tenantType, e.Tenant)
 	}
 	return keyspace.NoTenant()
 }
@@ -245,7 +245,7 @@ func tenantKey(e logentry.StreamEvent) keyspace.Tenant {
 // id, which a TRUNCATE STREAM or a PURGE TENANT deletes.
 func purgeRange(t *testing.T, id logentry.StreamID, tn string) logentry.TableDeleteRange {
 	t.Helper()
-	span, err := keyspace.StreamEventSpan(uint64(id), keyspace.ForTenant(tn).Scope())
+	span, err := keyspace.StreamEventSpan(uint64(id), keyspace.ForTenant(tenantType, tn).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +413,7 @@ func TestStreamChecksReportAStreamOverItsLimits(t *testing.T) {
 		h.commits = append(h.commits, streamCommit{op: i, shard: shard, events: []streamEventOf{{limitID, e}}})
 	}
 	vs := h.check()
-	wantStreamViolation(t, vs, "EV-9", "the Stream ev_drop holds 1048586 bytes of events on the shard \"shard_0\", more than its max_size of 1048576 bytes")
+	wantStreamViolation(t, vs, "EV-9", "the Stream ev_drop holds 1048586 bytes of events on the shard \"global\", more than its max_size of 1048576 bytes")
 	wantStreamViolation(t, vs, "EV-9", "the Stream ev_drop holds 1048586 bytes of events of the tenant tenant-a, more than its max_size_per_tenant of 1048576 bytes")
 }
 

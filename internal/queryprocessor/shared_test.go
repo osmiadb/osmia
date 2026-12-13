@@ -100,10 +100,10 @@ func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.Leade
 func (e twoShardEntry) Processor() *Processor          { return e.proc }
 func (e twoShardEntry) BeginInFlight() (func(), error) { return e.proc.BeginSlot() }
 
-func (r *twoShardRouter) Meta() Shard                          { return r.global }
-func (r *twoShardRouter) Global() Shard                        { return r.global }
-func (r *twoShardRouter) DataShards() []Shard                  { return []Shard{r.tenant} }
-func (r *twoShardRouter) ShardForTenant(string) (Shard, error) { return r.tenant, nil }
+func (r *twoShardRouter) Meta() Shard                                  { return r.global }
+func (r *twoShardRouter) Global() Shard                                { return r.global }
+func (r *twoShardRouter) DataShards() []Shard                          { return []Shard{r.tenant} }
+func (r *twoShardRouter) ShardForTenant(uint64, string) (Shard, error) { return r.tenant, nil }
 func (r *twoShardRouter) MetaCatalogVersion(context.Context) (logentry.LSN, error) {
 	v, err := r.global.proc.storage.View()
 	if err != nil {
@@ -125,7 +125,7 @@ func execLocalDDL(t *testing.T, p *Processor, steps ...Step) {
 	prev := p.multiShard
 	p.multiShard = false
 	defer func() { p.multiShard = prev }()
-	if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 		t.Fatalf("local DDL on %s: %v", p.shardID, err)
 	}
 }
@@ -219,7 +219,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	}
 	execLocalDDL(t, gProc, ddl...)
 	execLocalDDL(t, tProc, ddl...)
-	if _, err := executeTx(gProc, t.Context(), tenant.ID{}, []Step{
+	if _, err := executeTx(gProc, t.Context(), tenant.Key{}, []Step{
 		{SQL: "INSERT INTO plans (id, lim) VALUES (1, 42)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("INSERT plans: %v", err)
@@ -228,7 +228,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 }
 
 func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *testing.T) {
-	tn, err := tenant.Parse("acme", "test")
+	tn, err := tenant.ForBootstrap("acme")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *te
 }
 
 func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
-	tn, err := tenant.Parse("acme", "test")
+	tn, err := tenant.ForBootstrap("acme")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}

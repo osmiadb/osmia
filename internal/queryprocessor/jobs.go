@@ -26,7 +26,7 @@ import (
 // statement and its parameters on its last committed state, as a statement
 // of a transaction binds. This server runs no job, so a statement that
 // passes the checks fails with UNIMPLEMENTED.
-func (p *Processor) StartJob(ctx context.Context, tn tenant.ID, sql string, params ParamMap) error {
+func (p *Processor) StartJob(ctx context.Context, tn tenant.Key, sql string, params ParamMap) error {
 	parsed, err := parse(sql, statements.RpcStartJob, tn, params)
 	if err != nil {
 		return err
@@ -45,7 +45,7 @@ func (p *Processor) StartJob(ctx context.Context, tn tenant.ID, sql string, para
 			target = p.router.Meta()
 		}
 	case ok:
-		sh, err := p.router.ShardForTenant(id)
+		sh, err := p.router.ShardForTenant(tn.TypeID(), id)
 		if err != nil {
 			return err
 		}
@@ -79,7 +79,7 @@ func startJobOf(s syntax.Statement) *syntax.StartJob {
 // the names names, with the tenant ID tn and the named parameters params.
 // A request with a tenant ID cannot send a job that the Meta Shard
 // registers.
-func checkJobRequest(j *syntax.StartJob, names []string, tn tenant.ID, params ParamMap) error {
+func checkJobRequest(j *syntax.StartJob, names []string, tn tenant.Key, params ParamMap) error {
 	if _, ok := tn.Get(); ok && metaJob(j) {
 		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send START JOB ALTER TABLE or START JOB CROSS TENANT, whose job the Meta Shard registers; send it without a tenant ID")
 	}
@@ -121,7 +121,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, parsed *
 // job of one tenant, and the Meta Shard and the Global Shard for any other
 // job. This server runs no job, so a statement whose parameters pass the
 // checks fails with UNIMPLEMENTED.
-func (p *Processor) ControlJob(tn tenant.ID, sql string, params ParamMap) error {
+func (p *Processor) ControlJob(tn tenant.Key, sql string, params ParamMap) error {
 	parsed, err := parse(sql, statements.RpcControlJob, tn, params)
 	if err != nil {
 		return err
@@ -130,7 +130,7 @@ func (p *Processor) ControlJob(tn tenant.ID, sql string, params ParamMap) error 
 		return err
 	}
 	if id, ok := tn.Get(); ok {
-		if _, err := p.router.ShardForTenant(id); err != nil {
+		if _, err := p.router.ShardForTenant(tn.TypeID(), id); err != nil {
 			return err
 		}
 	}
@@ -143,7 +143,7 @@ func (p *Processor) ControlJob(tn tenant.ID, sql string, params ParamMap) error 
 // tenant ID. This server runs no statement of operational control, so a
 // statement whose parameters pass the checks fails with UNIMPLEMENTED.
 func (p *Processor) Control(sql string, params ParamMap) error {
-	parsed, err := parse(sql, statements.RpcControl, tenant.ID{}, params)
+	parsed, err := parse(sql, statements.RpcControl, tenant.Key{}, params)
 	if err != nil {
 		return err
 	}

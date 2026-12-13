@@ -198,7 +198,7 @@ func (Builder) Counter(def *catalog.Table, key []byte) (bool, error) {
 	case keys.RowIdCounter:
 		return catalog.HasBitmapIndexes(def), nil
 	case keys.AutoIncrement:
-		_, col, _, err := keyspace.DecodeAutoIncrementKey(key, def.HasTenant())
+		_, col, _, err := keyspace.DecodeAutoIncrementKey(key, def.TenantTypeID())
 		if err != nil {
 			return false, err
 		}

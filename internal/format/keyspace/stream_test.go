@@ -104,7 +104,7 @@ func FuzzStreamEventKeys(f *testing.F) {
 	f.Fuzz(func(t *testing.T, stream uint64, hasTenant bool, tid string, seq uint64, at int64, rawID []byte, name string) {
 		tenant := keyspace.NoTenant()
 		if hasTenant {
-			tenant = keyspace.ForTenant(tid)
+			tenant = keyspace.ForTenant(testTenantType, tid)
 		}
 		if _, err := keyspace.StreamBySeqKey(stream, tenant, seq); err != nil {
 			if !hasTenant || !strings.Contains(tid, "\x00") {
@@ -134,19 +134,19 @@ func FuzzStreamEventKeys(f *testing.F) {
 				t.Fatalf("the key %s %x is not in the range of its stream or of its tenant", ek.name, k)
 			}
 			if !hasTenant {
-				if spanOf(t)(keyspace.StreamEventSpan(stream, keyspace.Buckets(0, keyspace.BucketCount))).Contains(k) {
+				if spanOf(t)(keyspace.StreamEventSpan(stream, keyspace.BucketsForType(testTenantType, 0, keyspace.BucketCount))).Contains(k) {
 					t.Fatalf("the key %x of no tenant is in the range of the buckets", k)
 				}
 				continue
 			}
-			b := keyspace.BucketOf(tid)
-			if !spanOf(t)(keyspace.StreamEventSpan(stream, keyspace.Buckets(b, b+1))).Contains(k) {
+			b := keyspace.BucketOf(testTenantType, tid)
+			if !spanOf(t)(keyspace.StreamEventSpan(stream, keyspace.BucketsForType(testTenantType, b, b+1))).Contains(k) {
 				t.Fatalf("the key %x is not in the range of the bucket %d of its tenant", k, b)
 			}
 			if spanOf(t)(keyspace.StreamEventSpan(stream, keyspace.NoTenant().Scope())).Contains(k) {
 				t.Fatalf("the key %x of a tenant is in the range of no tenant", k)
 			}
-			if spanOf(t)(keyspace.StreamEventSpan(stream, keyspace.ForTenant(tid+"x").Scope())).Contains(k) {
+			if spanOf(t)(keyspace.StreamEventSpan(stream, keyspace.ForTenant(testTenantType, tid+"x").Scope())).Contains(k) {
 				t.Fatalf("the key %x is in the range of a longer tenant ID", k)
 			}
 		}
@@ -225,7 +225,7 @@ func FuzzStreamMetaKeys(f *testing.F) {
 		}
 		tenant := keyspace.NoTenant()
 		if hasTenant {
-			tenant = keyspace.ForTenant(tid)
+			tenant = keyspace.ForTenant(testTenantType, tid)
 		}
 		part, err := keyspace.EncodeStreamTenantPart(tenant)
 		if err != nil {
@@ -257,7 +257,7 @@ func TestTheStreamKeysAreInTheOrderOfTheirParts(t *testing.T) {
 			want = append(want, at{tm, n})
 		}
 	}
-	tenant := keyspace.ForTenant("t")
+	tenant := keyspace.ForTenant(testTenantType, "t")
 	k := keyOf(t)
 	for name, key := range map[string]func(at) []byte{
 		"by emitted_at":           func(a at) []byte { return k(keyspace.StreamByEmittedAtKey(9, tenant, a.time, a.n)) },
@@ -425,7 +425,7 @@ func TestTheStreamValuesRefuseBrokenBytes(t *testing.T) {
 }
 
 func TestTheStreamKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
-	bad := keyspace.ForTenant("a\x00b")
+	bad := keyspace.ForTenant(testTenantType, "a\x00b")
 	var id [16]byte
 	for name, build := range map[string]func() ([]byte, error){
 		"counts":                  func() ([]byte, error) { return keyspace.StreamTenantStatsKey(1, bad) },

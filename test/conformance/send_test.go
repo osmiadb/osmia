@@ -72,7 +72,7 @@ func rawTx(db osmiav1connect.DatabaseServiceClient, ctx context.Context, req *os
 // CLUSTER, so the first words decide the RPC, as a client of the server
 // decides it with no read of the catalog.
 func catalogRequest(req *osmiav1.ExecuteTxRequest) bool {
-	if req.GetTenant() != "" || len(req.GetSteps()) == 0 {
+	if req.GetTenant().GetId() != "" || len(req.GetSteps()) == 0 {
 		return false
 	}
 	words := strings.Fields(strings.ToUpper(req.GetSteps()[0].GetSql()))

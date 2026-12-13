@@ -468,7 +468,7 @@ func evalTenantID(tenantExpr *Expr, relName string, row []types.Value, env *Env)
 	if err != nil {
 		return "", err
 	}
-	id, err := tenant.Of(tv, "the tenant column of a row of "+relName)
+	id, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, tv, "the tenant column of a row of "+relName)
 	if err != nil {
 		return "", err
 	}
@@ -1157,7 +1157,7 @@ func (b *binder) linkDefinition(id catalog.ObjectID) (*catalog.Table, error) {
 func (b *binder) pathTable(def *catalog.Table, schema, object string) Table {
 	tn := b.tenant
 	if testport.Enabled && testport.Defect(defectIgnoresTenant) {
-		tn = tenant.ID{}
+		tn = tenant.Key{}
 	}
 	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, Tenant: tn}, Schema: schema, Object: object, As: object}
 }

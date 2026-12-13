@@ -28,7 +28,7 @@ type pageWalk struct {
 func walkQuery(t *testing.T, cl *client, tenant, sql string, size uint32, params ...*osmiav1.Value) pageWalk {
 	t.Helper()
 	page := func(tok string) *osmiav1.QueryResponse {
-		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenant, PageSize: size, PageToken: tok})
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenantKey(tenant), PageSize: size, PageToken: tok})
 		if out.code != 0 {
 			t.Fatalf("Query of %s with the tenant %q and the page_token %q = %v", sql, tenant, tok, out)
 		}
@@ -186,7 +186,7 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 
 			sql := "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq"
 			_, first := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("acme")), PageSize: 2})
-			_, own := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT type FROM ev ORDER BY seq", Tenant: "acme", PageSize: 2})
+			_, own := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT type FROM ev ORDER BY seq", Tenant: tenantKey("acme"), PageSize: 2})
 			for _, bad := range []struct {
 				what string
 				req  *osmiav1.QueryRequest
@@ -194,7 +194,7 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 				{"a page_token that is not one", &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("acme")), PageSize: 2, PageToken: "not-a-token"}},
 				{"the page_token of other parameters", &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("beta")), PageSize: 2, PageToken: first.GetNextPageToken()}},
 				{"the page_token of another query", &osmiav1.QueryRequest{Sql: "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq DESC", Params: paramsOf(stringValue("acme")), PageSize: 2, PageToken: first.GetNextPageToken()}},
-				{"the page_token of another tenant", &osmiav1.QueryRequest{Sql: "SELECT type FROM ev ORDER BY seq", Tenant: "beta", PageSize: 2, PageToken: own.GetNextPageToken()}},
+				{"the page_token of another tenant", &osmiav1.QueryRequest{Sql: "SELECT type FROM ev ORDER BY seq", Tenant: tenantKey("beta"), PageSize: 2, PageToken: own.GetNextPageToken()}},
 			} {
 				if out, _ := queryPage(t, cl, bad.req); out.reason != "INVALID_VALUE" {
 					t.Errorf("Query with %s = %v, want INVALID_VALUE", bad.what, out)

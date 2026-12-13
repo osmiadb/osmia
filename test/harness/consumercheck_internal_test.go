@@ -112,7 +112,7 @@ func tenantOfTest(tn string) keyspace.Tenant {
 	if tn == "" {
 		return keyspace.NoTenant()
 	}
-	return keyspace.ForTenant(tn)
+	return keyspace.ForTenant(tenantType, tn)
 }
 
 // streamEvent makes the event n of the tenant tn with the ordering key key,
@@ -126,7 +126,7 @@ func (h *consumerHistory) streamEvent(tn string, n byte, key string) {
 	ev := testEvent(n, key)
 	h.c.streams.byID[id] = &committedEvent{
 		event: logentry.StreamEvent{
-			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, Type: ev.Type, HasTenant: tn != "", Tenant: tn,
+			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, Type: ev.Type, HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn,
 			HasOrderingKey: key != "", OrderingKey: key, Payload: []byte(fmt.Sprintf("e%d.0;", n)),
 		},
 		lsn: 1, heldAt: 1,

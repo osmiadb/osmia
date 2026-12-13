@@ -296,10 +296,11 @@ func (l *streamLoads) isLoose(id string) bool {
 	return false
 }
 
-// tenantOf returns the Tenant of a tenant ID that a request gives.
-func tenantOf(has bool, id string) keyspace.Tenant {
+// tenantOf returns the Tenant of a tenant type ID and a tenant ID that a
+// request gives.
+func tenantOf(has bool, typeID uint64, id string) keyspace.Tenant {
 	if has {
-		return keyspace.ForTenant(id)
+		return keyspace.ForTenant(typeID, id)
 	}
 	return keyspace.NoTenant()
 }
@@ -443,7 +444,7 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 		stream, tenant := opStream(op), keyspace.NoTenant()
 		switch op := op.(type) {
 		case commitrequest.StreamEmit:
-			tenant = tenantOf(op.Event.HasTenant, op.Event.Tenant)
+			tenant = tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
 			if err := checkEmit(op); err != nil {
 				return fmt.Errorf("stream operation %d of %d emits to stream %d, %w", i, len(req.StreamOps), stream, err)
 			}
@@ -455,24 +456,24 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 				return fmt.Errorf("stream operation %d of %d emits to stream %d with limits that differ from those of an earlier emit to it", i, len(req.StreamOps), stream)
 			}
 		case commitrequest.StreamTruncate:
-			tenant = tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 		case commitrequest.StreamPurgeTenant:
-			tenant = keyspace.ForTenant(op.Tenant)
+			tenant = keyspace.ForTenant(op.TenantTypeID, op.Tenant)
 		case commitrequest.StreamExpire:
 			if op.MaxAgeMicros <= 0 {
 				return fmt.Errorf("stream operation %d of %d expires the events of stream %d with a max_age that is not more than 0", i, len(req.StreamOps), stream)
 			}
 		case commitrequest.StreamPromote:
 		case commitrequest.StreamCancel:
-			tenant = tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 		case commitrequest.StreamExtend:
-			tenant = tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 		case commitrequest.ConsumerDeliver:
 			if op.Max <= 0 || op.Max > commitrequest.MaxDeliveredEvents {
 				return fmt.Errorf("stream operation %d of %d delivers %d events, and a delivery takes 1 to %d", i, len(req.StreamOps), op.Max, commitrequest.MaxDeliveredEvents)
 			}
 		case commitrequest.ConsumerSettle:
-			tenant = tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 			if op.Action < commitrequest.SettleAck || op.Action > commitrequest.SettleExtend {
 				return fmt.Errorf("stream operation %d of %d settles with the action %d, which has no meaning", i, len(req.StreamOps), op.Action)
 			}
@@ -481,11 +482,11 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 			}
 		case commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill:
 		case commitrequest.ConsumerRedrive:
-			tenant = tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 		case commitrequest.ConsumerDeleteDLQ:
-			tenant = tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 		case commitrequest.ConsumerSeek:
-			tenant = tenantOf(op.HasTenant, op.Tenant)
+			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 			if op.To < commitrequest.SeekEarliest || op.To > commitrequest.SeekSeq {
 				return fmt.Errorf("stream operation %d of %d seeks to the place %d, which has no meaning", i, len(req.StreamOps), op.To)
 			}
@@ -551,7 +552,7 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 	for _, op := range req.StreamOps {
 		switch op := op.(type) {
 		case commitrequest.StreamEmit:
-			s, tenant := uint64(op.Stream), tenantOf(op.Event.HasTenant, op.Event.Tenant)
+			s, tenant := uint64(op.Stream), tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
 			wantTenant(s, tenant)
 			l.wantPoint(keyspace.StreamEndKey(s))
 			lim := op.Limits
@@ -569,28 +570,28 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 				}
 			}
 		case commitrequest.StreamTruncate:
-			wantTenant(uint64(op.Stream), tenantOf(op.HasTenant, op.Tenant))
+			wantTenant(uint64(op.Stream), tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant))
 		case commitrequest.StreamPurgeTenant:
-			wantTenant(uint64(op.Stream), keyspace.ForTenant(op.Tenant))
+			wantTenant(uint64(op.Stream), keyspace.ForTenant(op.TenantTypeID, op.Tenant))
 		case commitrequest.StreamExpire:
 			l.wantPoint(keyspace.StreamShardStatsKey(uint64(op.Stream)))
 			l.wantWindow(keyspace.StreamShardAgeSpan(uint64(op.Stream)), streamWindow)
 		case commitrequest.StreamPromote:
 			l.wantPoint(keyspace.StreamShardStatsKey(uint64(op.Stream)))
 		case commitrequest.StreamCancel:
-			s, tenant := uint64(op.Stream), tenantOf(op.HasTenant, op.Tenant)
+			s, tenant := uint64(op.Stream), tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 			wantTenant(s, tenant)
 			if key, err := keyspace.StreamSchedByIDKey(s, tenant, op.EventID); err == nil {
 				l.wantPoint(key)
 			}
 		case commitrequest.StreamExtend:
-			s, tenant := uint64(op.Stream), tenantOf(op.HasTenant, op.Tenant)
+			s, tenant := uint64(op.Stream), tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 			wantTenant(s, tenant)
 			if key, err := keyspace.StreamSchedByIDKey(s, tenant, op.EventID); err == nil {
 				l.wantPoint(key)
 			}
 		case commitrequest.ConsumerSettle:
-			tenant := tenantOf(op.HasTenant, op.Tenant)
+			tenant := tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 			l.wantPoint(keyspace.ConsumerShardMetaKey(op.Consumer))
 			if key, err := keyspace.ConsumerTenantStatsKey(op.Consumer, tenant); err == nil {
 				l.wantPoint(key)
@@ -603,11 +604,11 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 				l.wantPoint(keyspace.ConsumerShardMetaKey(id))
 			}
 		case commitrequest.ConsumerRedrive:
-			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.Tenant), op.Items)
+			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant), op.Items)
 		case commitrequest.ConsumerDeleteDLQ:
-			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.Tenant), op.Items)
+			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant), op.Items)
 		case commitrequest.ConsumerSeek:
-			tenant := tenantOf(op.HasTenant, op.Tenant)
+			tenant := tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
 			wantTenant(uint64(op.Stream), tenant)
 			wantDLQ(l, op.Consumer, tenant, nil)
 		}
@@ -1851,7 +1852,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	if !r.shardStats(s) || !r.streamEnd(s) {
 		return nil
 	}
-	tenant := tenantOf(e.Event.HasTenant, e.Event.Tenant)
+	tenant := tenantOf(e.Event.HasTenant, e.Event.TenantTypeID, e.Event.Tenant)
 	t, ok := r.tenant(s, tenant)
 	if !ok {
 		return nil
@@ -1984,7 +1985,7 @@ func (r *streamRun) cancel(c commitrequest.StreamCancel) error {
 	if !r.shardStats(s) {
 		return nil
 	}
-	t, ok := r.tenant(s, tenantOf(c.HasTenant, c.Tenant))
+	t, ok := r.tenant(s, tenantOf(c.HasTenant, c.TenantTypeID, c.Tenant))
 	if !ok {
 		return nil
 	}
@@ -2026,7 +2027,7 @@ func (r *streamRun) extend(e commitrequest.StreamExtend) error {
 	if !r.shardStats(s) {
 		return nil
 	}
-	t, ok := r.tenant(s, tenantOf(e.HasTenant, e.Tenant))
+	t, ok := r.tenant(s, tenantOf(e.HasTenant, e.TenantTypeID, e.Tenant))
 	if !ok {
 		return nil
 	}
@@ -2220,10 +2221,10 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		case commitrequest.StreamEmit:
 			err = r.emit(op)
 		case commitrequest.StreamTruncate:
-			r.truncate(op.Stream, tenantOf(op.HasTenant, op.Tenant), false)
+			r.truncate(op.Stream, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant), false)
 		case commitrequest.StreamPurgeTenant:
 			if !testport.Enabled || !testport.Defect(defectPurgeKeepsEvents) {
-				r.truncate(op.Stream, keyspace.ForTenant(op.Tenant), testport.Enabled && testport.Defect(defectPurgeKeepsConsumerState))
+				r.truncate(op.Stream, keyspace.ForTenant(op.TenantTypeID, op.Tenant), testport.Enabled && testport.Defect(defectPurgeKeepsConsumerState))
 			}
 		case commitrequest.StreamExpire:
 			if at, stays, _ := r.expire(r.stream(op.Stream), op.MaxAgeMicros, commitrequest.MaxExpiredEvents); stays && at <= math.MaxInt64-op.MaxAgeMicros {

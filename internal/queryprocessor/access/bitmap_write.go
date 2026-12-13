@@ -224,7 +224,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
-	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(rowKey, t.Def.HasTenant())
+	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(rowKey, t.Def.TenantTypeID())
 	if err != nil {
 		return BitmapRowEntries{}, err
 	}
@@ -260,7 +260,7 @@ func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEn
 }
 
 func rowKeyTenantAndPK(def *catalog.Table, row *Row) (keyspace.Tenant, []byte, error) {
-	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(row.key, def.HasTenant())
+	_, kt, pkBytes, err := keyspace.DecodeTableRowPrefix(row.key, def.TenantTypeID())
 	if err != nil {
 		return keyspace.Tenant{}, nil, err
 	}

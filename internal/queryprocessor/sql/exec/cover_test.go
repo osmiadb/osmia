@@ -114,7 +114,7 @@ func (c coverRun) run(p plan.Plan, params []types.Value, sql string) (Result, ma
 }
 
 // exec runs sql in the tenant ten.
-func (c coverRun) exec(ten tenant.ID, sql string) {
+func (c coverRun) exec(ten tenant.Key, sql string) {
 	c.t.Helper()
 	c.tx.tenant = ten
 	c.run(c.plan(sql, nil), nil, sql)
@@ -124,13 +124,13 @@ func (c coverRun) exec(ten tenant.ID, sql string) {
 // the tenant x, which it fills in the tenants x and y with rows of values
 // from small sets, so that the values repeat, and then changes and deletes
 // some of them.
-func newCoverRun(t *testing.T) (coverRun, tenant.ID) {
+func newCoverRun(t *testing.T) (coverRun, tenant.Key) {
 	t.Helper()
-	x, err := tenant.Parse("x", "the tenant of the test")
+	x, err := tenant.ForBootstrap("x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	y, err := tenant.Parse("y", "the tenant of the test")
+	y, err := tenant.ForBootstrap("y")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func newCoverRun(t *testing.T) (coverRun, tenant.ID) {
 		}
 		return v
 	}
-	rows := map[tenant.ID][]string{}
+	rows := map[tenant.Key][]string{}
 	for id := 1; id <= 400; id++ {
 		ten, name := x, "x"
 		if id%5 == 0 {
@@ -165,7 +165,7 @@ func newCoverRun(t *testing.T) (coverRun, tenant.ID) {
 			rng.IntN(7),
 			value(3, fmt.Sprintf("'k%d'", id))))
 	}
-	for _, ten := range []tenant.ID{x, y} {
+	for _, ten := range []tenant.Key{x, y} {
 		vs := rows[ten]
 		for len(vs) > 0 {
 			n := min(len(vs), 50)

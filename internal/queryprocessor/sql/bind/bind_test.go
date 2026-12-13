@@ -139,7 +139,7 @@ func TestBindReadsTheNamesThatDDLChangesFromReads(t *testing.T) {
 			tables = append(tables, s.Table)
 		}
 		for _, tb := range tables {
-			if tb.Tenant != (tenant.ID{}) || tb.Name != "public.t" || tb.Schema != "public" || tb.Object != "t" {
+			if tb.Tenant != (tenant.Key{}) || tb.Name != "public.t" || tb.Schema != "public" || tb.Object != "t" {
 				t.Errorf("%q binds the table %+v, want public.t with no tenant", c.sql, tb)
 			}
 		}
@@ -171,7 +171,7 @@ func TestDDLOfANameThatIsUsedOrMissingBindsToNothingWithIf(t *testing.T) {
 // column, or a NULL, which fails when the statement runs. PURGE TENANT in a
 // transaction without a tenant ID fails with INVALID_REQUEST.
 func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
-	tn, err := tenant.Parse("tenant_42", "test")
+	tn, err := tenant.ForBootstrap("tenant_42")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 	for _, c := range []struct {
 		sql   string
 		table *catalog.Table
-		tn    tenant.ID
+		tn    tenant.Key
 		want  reasons.Error
 	}{
 		{sql: "PURGE TENANT 'tenant_42'", table: items(t), tn: tn},
@@ -195,7 +195,7 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 		}
 		b, err := Bind(p, Catalog{Uses: cat, Reads: cat}, Request{Tenant: c.tn})
 		if reasonOf(err) != c.want || (err == nil) != (c.want == reasons.Error{}) {
-			t.Errorf("bind %q (tenant %q): %v, want the reason %v", c.sql, c.tn, err, c.want)
+			t.Errorf("bind %q (tenant %+v): %v, want the reason %v", c.sql, c.tn, err, c.want)
 			continue
 		}
 		if err != nil {
@@ -227,7 +227,7 @@ func TestSingleShardTableAndViewBoundaries(t *testing.T) {
 	}
 	tenanted.TenantColumn = 1
 	cat := tables{"shared": shared, "tn": tenanted}
-	tn, err := tenant.Parse("a", "test")
+	tn, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
 	}

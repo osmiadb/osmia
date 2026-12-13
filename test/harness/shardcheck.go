@@ -273,9 +273,9 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			vs = append(vs, shardViolation("SH-1", "ShardMap range references unknown shard %q", r.ShardID))
 		}
 	}
-	for tid, sid := range sm.Pins {
+	for tn, sid := range sm.Pins {
 		if !knownShards[sid] {
-			vs = append(vs, shardViolation("SH-1", "ShardMap pin for %q references unknown shard %q", tid, sid))
+			vs = append(vs, shardViolation("SH-1", "ShardMap pin for %d:%q references unknown shard %q", tn.TypeID, tn.ID, sid))
 		}
 	}
 
@@ -302,12 +302,12 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			want := sm.ShardForTenant(tenantID)
+			want := sm.ShardForTenant(tenantType, tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "idempotency key for tenant %q placed on shard %q (%s), want %q", tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.TableRow.Tag()):
-			id, _, _, derr := keyspace.DecodeTableRowPrefix(key, false)
+			id, _, _, derr := keyspace.DecodeTableRowPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -321,7 +321,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			_, tn, _, derr := keyspace.DecodeTableRowPrefix(key, true)
+			_, tn, _, derr := keyspace.DecodeTableRowPrefix(key, tenantType)
 			if derr != nil {
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d row key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -331,12 +331,12 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d row key on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tenantID)
+			want := sm.ShardForTenant(tenantType, tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d row for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.IndexEntry.Tag()):
-			id, _, _, _, derr := keyspace.DecodeIndexEntryPrefix(key, false)
+			id, _, _, _, derr := keyspace.DecodeIndexEntryPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -350,7 +350,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			_, _, tn, _, derr := keyspace.DecodeIndexEntryPrefix(key, true)
+			_, _, tn, _, derr := keyspace.DecodeIndexEntryPrefix(key, tenantType)
 			if derr != nil {
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d index entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -360,12 +360,12 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d index entry on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tenantID)
+			want := sm.ShardForTenant(tenantType, tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d index entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.UniqueEntry.Tag()):
-			id, _, _, _, derr := keyspace.DecodeUniqueEntryPrefix(key, false)
+			id, _, _, _, derr := keyspace.DecodeUniqueEntryPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -379,7 +379,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			_, _, tn, _, derr := keyspace.DecodeUniqueEntryPrefix(key, true)
+			_, _, tn, _, derr := keyspace.DecodeUniqueEntryPrefix(key, tenantType)
 			if derr != nil {
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d unique entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -389,7 +389,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d unique entry on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tenantID)
+			want := sm.ShardForTenant(tenantType, tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d unique entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -402,13 +402,13 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			want := shardmap.GlobalID
 			tenantID, hasTenant := tn.ID()
 			if hasTenant {
-				want = sm.ShardForTenant(tenantID)
+				want = sm.ShardForTenant(tenantType, tenantID)
 			}
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "the stream_event key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.RowIdMap.Tag()):
-			id, _, _, derr := keyspace.DecodeRowIdMapPrefix(key, false)
+			id, _, _, derr := keyspace.DecodeRowIdMapPrefix(key, 0)
 			if derr != nil {
 				return
 			}
@@ -422,7 +422,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			_, tn, _, derr := keyspace.DecodeRowIdMapPrefix(key, true)
+			_, tn, _, derr := keyspace.DecodeRowIdMapPrefix(key, tenantType)
 			if derr != nil {
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d row_id_map entry on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -432,7 +432,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d row_id_map entry on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tenantID)
+			want := sm.ShardForTenant(tenantType, tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d row_id_map entry for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -446,7 +446,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				return
 			}
 			if !tbl.HasTenant() {
-				if _, _, derr := keyspace.DecodeRowIdCounterKey(key, false); derr != nil {
+				if _, _, derr := keyspace.DecodeRowIdCounterKey(key, 0); derr != nil {
 					vs = append(vs, shardViolation("SH-1", "shared table %d row_id_counter key on shard %q (%s) failed decode: %v", id, shardID, where, derr))
 					return
 				}
@@ -455,7 +455,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			_, tn, derr := keyspace.DecodeRowIdCounterKey(key, true)
+			_, tn, derr := keyspace.DecodeRowIdCounterKey(key, tenantType)
 			if derr != nil {
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d row_id_counter on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -465,14 +465,14 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d row_id_counter on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tenantID)
+			want := sm.ShardForTenant(tenantType, tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d row_id_counter for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
 		case bytes.HasPrefix(key, keys.AutoIncrement.Tag()):
-			id, _, _, derr := keyspace.DecodeAutoIncrementKey(key, false)
+			id, _, _, derr := keyspace.DecodeAutoIncrementKey(key, 0)
 			if derr != nil {
-				id, _, _, derr = keyspace.DecodeAutoIncrementKey(key, true)
+				id, _, _, derr = keyspace.DecodeAutoIncrementKey(key, tenantType)
 				if derr != nil {
 					return
 				}
@@ -482,7 +482,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				return
 			}
 			if !tbl.HasTenant() {
-				if _, _, _, derr := keyspace.DecodeAutoIncrementKey(key, false); derr != nil {
+				if _, _, _, derr := keyspace.DecodeAutoIncrementKey(key, 0); derr != nil {
 					vs = append(vs, shardViolation("SH-1", "shared table %d auto-increment key on shard %q (%s) failed decode: %v", id, shardID, where, derr))
 					return
 				}
@@ -491,7 +491,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				}
 				return
 			}
-			_, _, tn, derr := keyspace.DecodeAutoIncrementKey(key, true)
+			_, _, tn, derr := keyspace.DecodeAutoIncrementKey(key, tenantType)
 			if derr != nil {
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d auto-increment key on shard %q (%s) failed tenant decode: %v", id, shardID, where, derr))
 				return
@@ -501,7 +501,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				vs = append(vs, shardViolation("SH-1", "tenanted table %d auto-increment key on shard %q (%s) has no tenant", id, shardID, where))
 				return
 			}
-			want := sm.ShardForTenant(tenantID)
+			want := sm.ShardForTenant(tenantType, tenantID)
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "table %d auto-increment key for tenant %q placed on shard %q (%s), want %q", id, tenantID, shardID, where, want))
 			}
@@ -516,7 +516,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 				want := shardmap.GlobalID
 				tenantID, hasTenant := tn.ID()
 				if hasTenant {
-					want = sm.ShardForTenant(tenantID)
+					want = sm.ShardForTenant(tenantType, tenantID)
 				}
 				if shardID != want {
 					vs = append(vs, shardViolation("SH-1", "consumer_state %s key %x %s is on shard %q (%s), want %q", what, key, describeTenant(hasTenant, tenantID), shardID, where, want))
@@ -531,7 +531,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 			want := shardmap.GlobalID
 			tenantID, hasTenant := tn.ID()
 			if hasTenant {
-				want = sm.ShardForTenant(tenantID)
+				want = sm.ShardForTenant(tenantType, tenantID)
 			}
 			if shardID != want {
 				vs = append(vs, shardViolation("SH-1", "consumer_state key %x %s is on shard %q (%s), want %q", key, describeTenant(hasTenant, tenantID), shardID, where, want))
@@ -555,7 +555,7 @@ func CheckShardPlacement(layersByShard map[string]Model, commitsByShard map[stri
 		}
 		want := shardmap.GlobalID
 		if ev.HasTenant {
-			want = sm.ShardForTenant(ev.Tenant)
+			want = sm.ShardForTenant(tenantType, ev.Tenant)
 		}
 		if shardID != want {
 			vs = append(vs, shardViolation("SH-1", "stream %d event %s placed on shard %q (%s), want %q", streamID, describeTenant(ev.HasTenant, ev.Tenant), shardID, where, want))

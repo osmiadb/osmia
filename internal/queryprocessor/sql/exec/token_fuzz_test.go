@@ -88,7 +88,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 	}
 
 	stdTx := newPageTestTxn(oneTable{t: stdTbl})
-	acctSetup := account.NewRequest(tb.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctSetup := account.NewRequest(tb.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	atbl := access.Prepare(catalog.TableRef{Def: stdTbl, Name: "public.t"})
 	for i := range int64(4) {
 		note := types.Null()
@@ -123,7 +123,7 @@ func buildFuzzPagedPlans(tb testing.TB) []fuzzPagePlan {
 		return fuzzPagePlan{
 			plan:  p,
 			order: sel.Page.Order,
-			fp:    QueryFingerprint(sql, parsed, nil, tenant.ID{}),
+			fp:    QueryFingerprint(sql, parsed, nil, tenant.Key{}),
 			tx:    tx,
 		}
 	}
@@ -393,7 +393,7 @@ func FuzzDecodePageToken(f *testing.F) {
 			}
 
 			if pPlan != nil && candidate != "" {
-				acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				sink := &pageStreamSink{}
 				_, serr := StreamPage(pPlan.tx, acct, pPlan.plan, nil, &pageTestLeader{}, PageRequest{
 					Size:        2,
@@ -462,24 +462,24 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 			{State: bind.ParamValue, Value: types.BytesValue(s)},
 		}
 		seen := map[[sha256.Size]byte]string{
-			QueryFingerprint(sql, joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.ID{}): "one parameter of the joined names",
-			QueryFingerprint(sql, parsed, nil, tenant.ID{}):                                          "no parameter",
+			QueryFingerprint(sql, joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.Key{}): "one parameter of the joined names",
+			QueryFingerprint(sql, parsed, nil, tenant.Key{}):                                          "no parameter",
 		}
 		if len(seen) != 2 {
 			t.Fatalf("names %q and %q: the fingerprints of one parameter and of none are the same", n1, n2)
 		}
 		for i, a := range slots {
 			for j, b := range slots {
-				fp := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.ID{})
+				fp := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{})
 				what := fmt.Sprintf("slots %d and %d", i, j)
 				if prev, ok := seen[fp]; ok {
 					t.Fatalf("names %q and %q: %s give the fingerprint of %s", n1, n2, what, prev)
 				}
 				seen[fp] = what
-				if again := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.ID{}); again != fp {
+				if again := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the map", n1, n2, what)
 				}
-				if again := QueryFingerprint(sql, swapped, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.ID{}); again != fp {
+				if again := QueryFingerprint(sql, swapped, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the parameters", n1, n2, what)
 				}
 				sent := map[string]bind.ParamSlot{}
@@ -489,7 +489,7 @@ func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 				if b.State != bind.ParamOmitted {
 					sent[n2] = b
 				}
-				if again := QueryFingerprint(sql, two, sent, tenant.ID{}); again != fp {
+				if again := QueryFingerprint(sql, two, sent, tenant.Key{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint when the request leaves out the omitted parameters", n1, n2, what)
 				}
 			}

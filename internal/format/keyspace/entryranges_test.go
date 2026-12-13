@@ -54,7 +54,7 @@ func TestTheRangeOfAColumnHoldsTheEntriesInItsBounds(t *testing.T) {
 		{"an index", keyspace.IndexEntryRangeSpan, keyspace.IndexEntryKey},
 		{"a unique constraint", keyspace.UniqueEntryRangeSpan, keyspace.UniqueEntryKey},
 	}
-	tenant := keyspace.ForTenant("t1")
+	tenant := keyspace.ForTenant(testTenantType, "t1")
 	for _, k := range kinds {
 		for _, desc := range []bool{false, true} {
 			key := func(first string, n *int64, pk int64) []byte {

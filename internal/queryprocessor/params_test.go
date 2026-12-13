@@ -113,7 +113,7 @@ func (discardRows) Row([]types.Value) error     { return nil }
 // write with NULL passes parameter validation and fails with NOT_NULL_VIOLATION.
 func TestStaticParamPrepareEndToEnd(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.Real{})
-	var noTenant tenant.ID
+	var noTenant tenant.Key
 	if _, err := executeTx(l, t.Context(), noTenant, []Step{step("CREATE TABLE t (id INT64, d DECIMAL(5, 2), PRIMARY KEY (id))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -36,7 +36,7 @@ import (
 // INVALID_REQUEST when t settled or canceled the receipt before, and with
 // TX_TOO_LARGE when the writes of t would grow over their limit.
 func (t *Tx) Settle(s commitrequest.ConsumerSettle, workQueue bool) error {
-	key, err := keyspace.ConsumerInflightKey(s.Consumer, eventTenant(s.HasTenant, s.Tenant), s.EventID)
+	key, err := keyspace.ConsumerInflightKey(s.Consumer, eventTenant(s.HasTenant, s.TenantTypeID, s.Tenant), s.EventID)
 	if err != nil {
 		return err
 	}
@@ -131,14 +131,15 @@ func (t *Tx) TakeDeadLetters(stream, consumer catalog.ObjectID, name string, red
 		return nil, err
 	}
 	id, has := t.Tenant().Get()
-	d := &DeadLetterTake{t: t, stream: stream, tenant: eventTenant(has, id), at: -1}
+	typeID := t.Tenant().TypeID()
+	d := &DeadLetterTake{t: t, stream: stream, tenant: keyTenant(t.Tenant()), at: -1}
 	bound := func(items []commitrequest.DeadLetter) (int, error) {
 		if redrive {
-			op := commitrequest.ConsumerRedrive{Stream: logentry.StreamID(stream), Consumer: uint64(consumer), HasTenant: has, Tenant: id, Items: items}
+			op := commitrequest.ConsumerRedrive{Stream: logentry.StreamID(stream), Consumer: uint64(consumer), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
 			d.op = streamOp{kind: opRedrive, name: name, redrive: op}
 			return op.MaxWrites()
 		}
-		op := commitrequest.ConsumerDeleteDLQ{Stream: logentry.StreamID(stream), Consumer: uint64(consumer), HasTenant: has, Tenant: id, Items: items}
+		op := commitrequest.ConsumerDeleteDLQ{Stream: logentry.StreamID(stream), Consumer: uint64(consumer), HasTenant: has, TenantTypeID: typeID, Tenant: id, Items: items}
 		d.op = streamOp{kind: opDeleteDLQ, name: name, deleteDLQ: op}
 		return op.MaxWrites()
 	}

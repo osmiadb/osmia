@@ -28,6 +28,13 @@ message StreamEventRecord {
   // names. No two headers have the same name.
   repeated StreamEventHeader headers = 9;
   bytes payload = 10;
+  // The tenant type ID of the event. An event with no tenant does not have
+  // it.
+  //
+  // Skip: the State Machine keeps the bytes of the event as the leader
+  // encoded them, and an old binary that skips this field reads the tenant
+  // ID of the event alone, as it reads the events that it wrote.
+  optional uint64 tenant_type_id = 11;
 }
 
 // StreamEventHeader is one header of an event.

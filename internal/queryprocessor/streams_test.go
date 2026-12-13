@@ -69,7 +69,7 @@ var errEnoughKeys = errors.New("the read of the range has enough keys")
 
 // beginIn returns a transaction with the tenant ID tn on the last committed
 // state, as begin does.
-func beginIn(t testing.TB, l *Processor, tn tenant.ID) *txn.Tx {
+func beginIn(t testing.TB, l *Processor, tn tenant.Key) *txn.Tx {
 	t.Helper()
 	s, err := l.snapshot(t.Context(), mustReadLSN(t, l.journal), false)
 	if err != nil {
@@ -86,7 +86,7 @@ func beginIn(t testing.TB, l *Processor, tn tenant.ID) *txn.Tx {
 
 // runInTenant runs the steps in tx, whose tenant ID is tn, with the leader
 // of l, and fails the test on an error.
-func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.ID, steps ...Step) []exec.Result {
+func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.Key, steps ...Step) []exec.Result {
 	t.Helper()
 	parsed := make([]*syntax.Parsed, len(steps))
 	for i, s := range steps {
@@ -105,7 +105,7 @@ func runInTenant(t testing.TB, l *Processor, tx *txn.Tx, tn tenant.ID, steps ...
 
 // eventCount returns the number of the rows that the query sql gives with the
 // tenant ID tn.
-func eventCount(t *testing.T, l *Processor, tn tenant.ID, sql string) int {
+func eventCount(t *testing.T, l *Processor, tn tenant.Key, sql string) int {
 	t.Helper()
 	var rows countRows
 	if err := l.Query(t.Context(), tn, sql, nil, &rows); err != nil {
@@ -134,12 +134,12 @@ func (r *countRows) Row([]types.Value) error {
 func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("CREATE STREAM s"), step("CREATE STREAM other"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s"), step("CREATE STREAM other"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	emit := func(stream string) {
 		t.Helper()
-		if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("EMIT INTO " + stream + " TYPE 'e' PAYLOAD X'00'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("EMIT INTO " + stream + " TYPE 'e' PAYLOAD X'00'")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -166,9 +166,9 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			tx := begin(t, l)
 			id++
-			runInTenant(t, l, tx, tenant.ID{}, step(c.read), step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
+			runInTenant(t, l, tx, tenant.Key{}, step(c.read), step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			if c.emit == "" {
-				if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("DROP STREAM s")}, nil, nil); err != nil {
+				if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("DROP STREAM s")}, nil, nil); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -213,13 +213,13 @@ func TestTheConflictOfAReadOfAnEventNameNamesTheEventName(t *testing.T) {
 func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	tn, err := tenant.Parse("t1", "the tenant of the test")
+	tn, err := tenant.ForBootstrap("t1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	purge := beginIn(t, l, tn)
 	runInTenant(t, l, purge, tn, step("PURGE TENANT 't1'"))
-	if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := executeTx(l, t.Context(), tn, []Step{step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")}, nil, nil); err != nil {
@@ -242,18 +242,18 @@ func TestPurgeTenantDeletesTheEventsOfAStreamCreatedAfterItsSnapshot(t *testing.
 func TestAnEmitCommitsAfterAnotherChangeOfTheCatalog(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("CREATE STREAM s (max_size = '1 MiB')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s (max_size = '1 MiB')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	tx := begin(t, l)
-	runInTenant(t, l, tx, tenant.ID{}, step("EMIT INTO s TYPE 'e' PAYLOAD X'00'"))
-	if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
+	runInTenant(t, l, tx, tenant.Key{}, step("EMIT INTO s TYPE 'e' PAYLOAD X'00'"))
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE TABLE x (id INT64, PRIMARY KEY (id))")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.commit(t.Context(), tx, l.adj.Commit); err != nil {
 		t.Fatalf("the commit of the EMIT = %v, want nil", err)
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 1 {
 		t.Errorf("the stream has %d events, want 1", n)
 	}
 }
@@ -265,7 +265,7 @@ func TestAnEmitCommitsAfterAnotherChangeOfTheCatalog(t *testing.T) {
 func TestAnInteractiveEmitReturnsWhatItKnowsBeforeTheCommit(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CREATE STREAM s")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {

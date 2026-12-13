@@ -187,7 +187,7 @@ func TestConcurrentBitmapEditsMergeWithoutLostUpdatesOrFalseConflicts(t *testing
 	cs := newChunkStore(j)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
 
-	k := fwdKey(t, 1, 1, keyspace.ForTenant("t1"), 42, 0)
+	k := fwdKey(t, 1, 1, keyspace.ForTenant(testTenantType, "t1"), 42, 0)
 
 	// Seed pre-existing bits 0..7 in the store (uncached in Adjudicator).
 	var seed bitmap.Chunk
@@ -306,8 +306,8 @@ func TestBitmapEditEmitsTableDeleteWhenEmptyAndRecordsConflictPoint(t *testing.T
 	cs := newChunkStore(j)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
 
-	k := fwdKey(t, 5, 2, keyspace.ForTenant("t1"), 100, 0)
-	fwdSpan, err := keyspace.BitmapForwardValueSpan(5, 2, keyspace.ForTenant("t1"), keyspace.BitmapOf(keyspace.Int64(100)))
+	k := fwdKey(t, 5, 2, keyspace.ForTenant(testTenantType, "t1"), 100, 0)
+	fwdSpan, err := keyspace.BitmapForwardValueSpan(5, 2, keyspace.ForTenant(testTenantType, "t1"), keyspace.BitmapOf(keyspace.Int64(100)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,8 +383,8 @@ func TestBitmapCacheInvalidationOnTableDeleteRange(t *testing.T) {
 	cs := newChunkStore(j)
 	a := Start(Config{Journal: j, Clock: fixedClock{}, ReadChunk: cs.read})
 
-	t1 := keyspace.ForTenant("t1")
-	t2 := keyspace.ForTenant("t2")
+	t1 := keyspace.ForTenant(testTenantType, "t1")
+	t2 := keyspace.ForTenant(testTenantType, "t2")
 	kT1 := fwdKey(t, 10, 1, t1, 5, 0)
 	kT2 := fwdKey(t, 10, 1, t2, 5, 0)
 
@@ -622,12 +622,12 @@ func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	a := Start(Config{Journal: j, Clock: fixedClock{}})
 	s := &state{values: map[string]uint64{}}
 
-	ctrKey, err := keyspace.RowIdCounterKey(42, keyspace.ForTenant("t1"))
+	ctrKey, err := keyspace.RowIdCounterKey(42, keyspace.ForTenant(testTenantType, "t1"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Reject wrong key kind.
-	badKey, _ := keyspace.AutoIncrementKey(42, 1, keyspace.ForTenant("t1"))
+	badKey, _ := keyspace.AutoIncrementKey(42, 1, keyspace.ForTenant(testTenantType, "t1"))
 	if _, err := a.TakeRowID(t.Context(), badKey, fresh, s.read(string(badKey))); err == nil {
 		t.Fatal("TakeRowID accepted non-row_id_counter key")
 	}
@@ -660,7 +660,7 @@ func TestRowIDCounterMonotonicAndMaxUint64Boundary(t *testing.T) {
 	}
 
 	// TableDeleteRange resets counter and fails stale snapshot with CounterDeleted.
-	span, err := keyspace.RowIdCounterSpan(42, keyspace.ForTenant("t1").Scope())
+	span, err := keyspace.RowIdCounterSpan(42, keyspace.ForTenant(testTenantType, "t1").Scope())
 	if err != nil {
 		t.Fatal(err)
 	}

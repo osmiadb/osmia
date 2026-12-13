@@ -262,10 +262,10 @@ func probeCatalogConvergence(
 
 	if _, ok := metaNames["t0"]; ok {
 		var rows probeRows
-		if err := lead.Query(ctx, tenant.ID{}, "SELECT count(*) FROM t0", nil, &rows); err != nil {
+		if err := lead.Query(ctx, tenant.Key{}, "SELECT count(*) FROM t0", nil, &rows); err != nil {
 			vs = append(vs, shardViolation("SH-3", "post-restart SELECT on t0 failed: %v", err))
 		}
-		if _, err := executeTx(lead, ctx, tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900001, 'probe1', true, 1)"},
 		}, nil, nil); err != nil {
 			vs = append(vs, shardViolation("SH-3", "post-restart INSERT on t0 failed: %v", err))
@@ -394,16 +394,16 @@ func probeMultiShardRecovery(
 		return nil
 	}
 	var cross probeRows
-	if err := lead.Query(ctx, tenant.ID{}, "SELECT count(*) FROM tn0", nil, &cross); err != nil {
+	if err := lead.Query(ctx, tenant.Key{}, "SELECT count(*) FROM tn0", nil, &cross); err != nil {
 		vs = append(vs, shardViolation("SH-3", "cross-shard Query on tn0 failed after restart: %v", err))
 	}
-	if _, err := executeTx(lead, ctx, tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 		{SQL: "SELECT count(*) FROM t0"},
 		{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900002, 'probe2', false, 2)"},
 	}, nil, nil); err != nil {
 		vs = append(vs, shardViolation("SH-3", "shard_0 read/write ExecuteTx failed after restart: %v", err))
 	}
-	tn, err := tenant.Parse(sc.tenants[0], "probe tenant")
+	tn, err := tenant.ForBootstrap(sc.tenants[0])
 	if err != nil {
 		return append(vs, shardViolation("SH-3", "parse probe tenant %q: %v", sc.tenants[0], err))
 	}
@@ -433,7 +433,7 @@ func probeMonotonicityAndCounters(
 	var vs []Violation
 
 	// 1. NOW() and uuidv7() under rewound clock.
-	res, err := executeTx(lead, ctx, tenant.ID{}, []queryprocessor.Step{
+	res, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 		{SQL: "SELECT NOW(), uuidv7(), uuidv7()"},
 	}, nil, nil)
 	if err != nil {
@@ -491,9 +491,9 @@ func probeMonotonicityAndCounters(
 			}
 			if autoColID != 0 {
 				tnStr := sc.tenants[0]
-				tnShard := shardmap.Default().ShardForTenant(tnStr)
-				preMax := preCrashAutoInc(liveLayers[tnShard], uint64(apID), uint64(autoColID), keyspace.ForTenant(tnStr))
-				tn, terr := tenant.Parse(tnStr, "probe ap tenant")
+				tnShard := shardmap.Default().ShardForTenant(tenantType, tnStr)
+				preMax := preCrashAutoInc(liveLayers[tnShard], uint64(apID), uint64(autoColID), keyspace.ForTenant(tenantType, tnStr))
+				tn, terr := tenant.ForBootstrap(tnStr)
 				if terr == nil {
 					apRes, aerr := executeTx(lead, ctx, tn, []queryprocessor.Step{
 						{SQL: "INSERT INTO " + apTable + " (n, w) VALUES (1, 'probe3') RETURNING id"},
@@ -518,7 +518,7 @@ func probeMonotonicityAndCounters(
 	// 3. Internal row_id counter non-reuse on bmTable (shared, shard_0).
 	if bmID, ok := metaNames[bmTable]; ok {
 		preMaxRowID := preCrashRowID(liveLayers[shardmap.GlobalID], uint64(bmID), keyspace.NoTenant())
-		if _, berr := executeTx(lead, ctx, tenant.ID{}, []queryprocessor.Step{
+		if _, berr := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO " + bmTable + " (id, cat, flag, tags, p, w) VALUES (9000001, 1, true, ARRAY['probe3'], NULL, 'probe3')"},
 		}, nil, nil); berr != nil {
 			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-7", Message: fmt.Sprintf("post-restart bitmap insert into %s failed: %v", bmTable, berr)})
@@ -539,7 +539,7 @@ func probeMonotonicityAndCounters(
 	// 4. Stream seq counter non-reuse on ev_keep (shared, shard_0).
 	if evID, ok := metaNames["ev_keep"]; ok {
 		preMaxSeq := preCrashStreamSeq(liveLayers[shardmap.GlobalID], uint64(evID))
-		evRes, eerr := executeTx(lead, ctx, tenant.ID{}, []queryprocessor.Step{
+		evRes, eerr := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{
 				SQL:    "EMIT INTO ev_keep TYPE 'probe.check' PAYLOAD $p1 RETURNING seq",
 				Params: paramsOf(types.BytesValue("probe3")),
@@ -620,7 +620,7 @@ func preCrashRowID(m Model, tableID uint64, kt keyspace.Tenant) uint64 {
 			if !sp.Contains(kb) {
 				continue
 			}
-			if _, _, rowID, derr := keyspace.DecodeRowIdMapKey(kb, kt.HasTenant()); derr == nil && rowID > best {
+			if _, _, rowID, derr := keyspace.DecodeRowIdMapKey(kb, kt.TypeID()); derr == nil && rowID > best {
 				best = rowID
 			}
 		}
@@ -860,7 +860,7 @@ func probeAtomicWriteAndRecheckpoint(
 	_, hasT0 := metaNames["t0"]
 	_, hasKeep := metaNames["ev_keep"]
 	if hasT0 && hasKeep {
-		if _, err := executeTx(lead, ctx, tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900005, 'probe5', false, 5)"},
 			{SQL: "EMIT INTO ev_keep TYPE 'probe.tx5' PAYLOAD $p1", Params: paramsOf(types.BytesValue("probe5"))},
 		}, nil, nil); err != nil {

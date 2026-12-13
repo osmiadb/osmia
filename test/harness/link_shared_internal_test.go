@@ -514,7 +514,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 			if !bytes.HasPrefix([]byte(k), keys.TableRow.Tag()) {
 				continue
 			}
-			tid, _, _, err := keyspace.DecodeTableRowPrefix([]byte(k), false)
+			tid, _, _, err := keyspace.DecodeTableRowPrefix([]byte(k), 0)
 			if err == nil && catalog.ObjectID(tid) == cpTableID {
 				delete(m.Tables, k)
 				deleted++
@@ -771,7 +771,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 		return p.Statement
 	}
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant("ta")
+	s1 := sm.ShardForTenant(tenantType, "ta")
 	const (
 		lsnM  logentry.LSN = 1
 		lsnG1 logentry.LSN = 2
@@ -850,7 +850,7 @@ func TestSerialStepsPreservesPreCommitSlotOnSharedReorder(t *testing.T) {
 // serialSteps, and report TX-3 from checkSerial.
 func TestReorderSharedCommitsDetectsCycle(t *testing.T) {
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant("ta")
+	s1 := sm.ShardForTenant(tenantType, "ta")
 	const (
 		lsnM  logentry.LSN = 1
 		lsnG1 logentry.LSN = 2
@@ -1054,12 +1054,12 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 		return p.Statement
 	}
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant("ta")
+	s1 := sm.ShardForTenant(tenantType, "ta")
 	// Find a tenant on a different Data Shard than s1.
 	var otherTn, s2 string
 	for k := range 64 {
 		cand := "t_" + string(rune('a'+(k%26))) + string(rune('0'+(k/26)))
-		if sh := sm.ShardForTenant(cand); sh != s1 {
+		if sh := sm.ShardForTenant(tenantType, cand); sh != s1 {
 			otherTn, s2 = cand, sh
 			break
 		}
@@ -1387,7 +1387,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 		// D0 on tenant-1 starts after M2 ended -> M2 -> D0 -> D1 (same shard).
 		// D1 linearizes before G1 -> D1 -> G1, forming cycle G1 -> M2 -> D0 -> D1 -> G1.
 		sm := shardmap.Default()
-		s1 := sm.ShardForTenant("tenant-1")
+		s1 := sm.ShardForTenant(tenantType, "tenant-1")
 		const (
 			lsnM1 logentry.LSN = 1
 			lsnG0 logentry.LSN = 2
@@ -1514,7 +1514,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	readCast := parseStmt("SELECT k, CAST(v AS nom_v) FROM sh_cfg WHERE k = 1")
 	readUnnest := parseStmt("SELECT u.x FROM unnest($p1) AS u(x Nullable(Array(nom_v)))")
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant("tenant-1")
+	s1 := sm.ShardForTenant(tenantType, "tenant-1")
 	d1LSN := createTypeLSN + 1
 	for _, tc := range []struct {
 		name string
@@ -1610,11 +1610,11 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 // D_s2 does not read a SHARED table itself.
 func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 	sm := shardmap.Default()
-	s1 := sm.ShardForTenant("ta")
+	s1 := sm.ShardForTenant(tenantType, "ta")
 	var s2 string
 	for k := range 64 {
 		cand := "t_" + string(rune('a'+(k%26))) + string(rune('0'+(k/26)))
-		if sh := sm.ShardForTenant(cand); sh != s1 {
+		if sh := sm.ShardForTenant(tenantType, cand); sh != s1 {
 			s2 = sh
 			break
 		}

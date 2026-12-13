@@ -160,7 +160,7 @@ func execSQL(t *testing.T, tx Txn, cat catalog.Reader, sql string, params ...typ
 		t.Fatalf("bind %q: %v", sql, err)
 	}
 	p := plan.Build(bound.Statement)
-	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	res, err := Execute(tx, acct, p, bind.Values(params...), &pageTestLeader{})
 	if err != nil {
 		t.Fatalf("exec %q: %v", sql, err)
@@ -359,10 +359,10 @@ func TestFinalizedBatchAscendingMultiSeekAndDedup(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 
 		tx.seeks = nil
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 4, Fingerprint: fp, ScanLimit: 64 << 20})
 		if err != nil {
 			t.Fatal(err)
@@ -423,7 +423,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := plan.Build(bound.Statement)
-			fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+			fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 
 			// Verify plan selected CrossLinkOrder.
 			scans := plan.Scans(p)
@@ -436,7 +436,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 			var lastPrev string
 			tok := ""
 			for steps := 0; steps < 64; steps++ {
-				acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{
 					Size:        3,
 					Token:       tok,
@@ -468,7 +468,7 @@ func TestCrossLinkPaginationByteCutoffAndZeroLeak(t *testing.T) {
 			var pages [][]int64
 			tok = lastPrev
 			for steps := 0; steps < 64; steps++ {
-				acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{
 					Size:        3,
 					Token:       tok,
@@ -585,7 +585,7 @@ func TestCompositeLinkPullBackEliminatesCrossProductFalsePositives(t *testing.T)
 		t.Fatalf("expected Bitmap plan, got %+v", scans)
 	}
 
-	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	r, env := newRun(tx, acct, p, nil, &pageTestLeader{})
 	defer func() { _ = r.closeCursors() }()
 	var rawIDs []int64
@@ -645,12 +645,12 @@ func TestCompositeOrderByPKWithBitmapPKInListPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+	fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 
 	var got []int64
 	tok := ""
 	for step := 0; step < 10; step++ {
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
 		if err != nil {
 			t.Fatalf("page %d: %v", step, err)
@@ -743,12 +743,12 @@ func TestNullableCompositePKShortcutWhereOnLeadingCol(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+	fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 
 	var paged []int64
 	tok := ""
 	for step := 0; step < 10; step++ {
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
 		if err != nil {
 			t.Fatalf("page %d: %v", step, err)
@@ -1049,7 +1049,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		}
 		pNP := plan.Build(boundNP.Statement)
 		scansNP := plan.Scans(pNP)
-		acctNP := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		rNP, envNP := newRun(tx, acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
@@ -1072,10 +1072,10 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 
 		// With Size=2, PageLookahead must not see CLOSED projects as matching rows.
-		acctLook := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acctLook := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		prFull, err := ExecutePage(tx, acctLook, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: fp, ScanLimit: 64 << 20})
 		if err != nil {
 			t.Fatalf("full page: %v", err)
@@ -1087,7 +1087,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		var paged []int64
 		tok := ""
 		for step := 0; step < 10; step++ {
-			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 			pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
 			if err != nil {
 				t.Fatalf("page %d: %v", step, err)
@@ -1121,7 +1121,7 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 		pNP := plan.Build(boundNP.Statement)
 		scansNP := plan.Scans(pNP)
 		tx.reads = nil
-		acctNP := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acctNP := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		rNP, envNP := newRun(tx, acctNP, pNP, nil, &pageTestLeader{})
 		defer func() { _ = rNP.closeCursors() }()
 		var rawNP []int64
@@ -1155,9 +1155,9 @@ func TestZeroBitmapSourceCrossLinkExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		p := plan.Build(bound.Statement)
-		fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 
-		acctFull := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acctFull := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		prFull, err := ExecutePage(tx, acctFull, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp, ScanLimit: 64 << 20})
 		if err != nil {
 			t.Fatalf("full page: %v", err)
@@ -1543,7 +1543,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 				t.Fatal(err)
 			}
 			p := plan.Build(bound.Statement)
-			fp := QueryFingerprint(tc.sql, parsed, nil, tenant.ID{})
+			fp := QueryFingerprint(tc.sql, parsed, nil, tenant.Key{})
 
 			tx.reads = nil
 			var fwd []int64
@@ -1551,7 +1551,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 			tok := ""
 			steps := 0
 			for ; steps < 64; steps++ {
-				acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{
 					Size:        2,
 					Token:       tok,
@@ -1600,7 +1600,7 @@ func TestBitmapAndCrossLinkPageCutoffRejectedProbesAndEmptyGroups(t *testing.T) 
 			tok = lastPrev
 			bsteps := 0
 			for ; bsteps < 64; bsteps++ {
-				acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				pr, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{
 					Size:        2,
 					Token:       tok,
@@ -1698,11 +1698,11 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 			if len(sel.Page.Order) != 2 {
 				t.Fatalf("%q: len(Page.Order) = %d, want 2 (no duplicate project_id)", tc.sql, len(sel.Page.Order))
 			}
-			fp := QueryFingerprint(tc.sql, parsed, nil, tenant.ID{})
+			fp := QueryFingerprint(tc.sql, parsed, nil, tenant.Key{})
 			var got []int64
 			tok := ""
 			for step := 0; step < 10; step++ {
-				acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+				acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 				pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
 				if err != nil {
 					t.Fatalf("%q page %d: %v", tc.sql, step, err)
@@ -1774,11 +1774,11 @@ func TestCrossLinkPKShortcutKeyOrderPagination(t *testing.T) {
 		if sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.ExtraNullWhere != nil {
 			t.Fatalf("expected direct local col shortcut with ExtraNullWhere==nil, got %+v", sel.Page.Scan.Bitmap)
 		}
-		fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 		var got []int64
 		tok := ""
 		for step := 0; step < 10; step++ {
-			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 			pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
 			if err != nil {
 				t.Fatalf("page %d: %v", step, err)
@@ -2010,11 +2010,11 @@ func TestNullableCompositePKShortcutFullPKTieBreak(t *testing.T) {
 		if sel.Page.Scan.Bitmap == nil || sel.Page.Scan.Bitmap.ExtraNullWhere == nil {
 			t.Fatalf("expected Bitmap plan with ExtraNullWhere != nil, got %+v", sel.Page.Scan.Bitmap)
 		}
-		fp := QueryFingerprint(sql, parsed, nil, tenant.ID{})
+		fp := QueryFingerprint(sql, parsed, nil, tenant.Key{})
 		var got []int64
 		tok := ""
 		for step := 0; step < 10; step++ {
-			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 			pr, err := ExecutePage(tx, acct, sel, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp, ScanLimit: 64 << 20})
 			if err != nil {
 				t.Fatalf("page %d: %v", step, err)

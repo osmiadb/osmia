@@ -78,7 +78,7 @@ func TestTheValuesOfAnInCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 		{account.MemoryMax - size, true},
 		{account.MemoryMax - size + 1, false},
 	} {
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		if err := acct.Hold(c.held); err != nil {
 			t.Fatal(err)
 		}
@@ -200,7 +200,7 @@ func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
 		{"s IN (NULL, NULL)", false, nil},
 	} {
 		r, ok, err := values(uniqueRangeOf(t, c.where), nil, &bind.Env{}, func() *account.Statement {
-			return account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			return account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		}, &rangeBuffer{})
 		var got [][]types.Value
 		for _, col := range r.Columns {
@@ -216,7 +216,7 @@ func TestTheValuesOfARangeFollowTheirConditions(t *testing.T) {
 // NullOperand for NULL has_any/has_all arguments, and falls back to
 // access.BitmapAllRows when evaluating a fixed expression fails at runtime.
 func TestEvalBitmapExprSemanticsAndFallback(t *testing.T) {
-	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	r := &run{acct: acct}
 	env := &bind.Env{Work: acct}
 
@@ -261,7 +261,7 @@ func TestTheElementsOfHasAnyCountInTheWorkingMemoryOfTheScan(t *testing.T) {
 		{account.MemoryMax - size, true},
 		{account.MemoryMax - size + 1, false},
 	} {
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		if err := acct.Hold(c.held); err != nil {
 			t.Fatal(err)
 		}

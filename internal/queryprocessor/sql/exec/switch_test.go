@@ -39,7 +39,7 @@ func switchTxn(t *testing.T) (*pageTestTxn, *catalog.Table) {
 	tbl := makePageTestTable(t)
 	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
-	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	for _, r := range switchRows {
 		row, err := access.Encode(atbl, []types.Value{types.Int64Value(r[0]), types.Int64Value(r[1]), types.StringValue("")})
 		if err != nil {
@@ -101,7 +101,7 @@ func compileSwitch(t *testing.T, tbl *catalog.Table, run switchRun, paginated bo
 	if run.state != bind.ParamOmitted {
 		slots["s"] = bind.ParamSlot{State: run.state, Value: v}
 	}
-	return plan.Build(bound.Statement), &bind.ParamValues{Values: []types.Value{v}, Omitted: mask}, QueryFingerprint(switchSQL, parsed, slots, tenant.ID{})
+	return plan.Build(bound.Statement), &bind.ParamValues{Values: []types.Value{v}, Omitted: mask}, QueryFingerprint(switchSQL, parsed, slots, tenant.Key{})
 }
 
 // idsOf returns the first column of rows.
@@ -130,7 +130,7 @@ func TestASwitchRunsTheBranchThatItsParameterNames(t *testing.T) {
 	tx, tbl := switchTxn(t)
 	for _, tc := range switchRuns {
 		p, params, _ := compileSwitch(t, tbl, tc.run, false)
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		res, err := Execute(tx, acct, p, params, &pageTestLeader{})
 		if reasonOfErr(err) != tc.err {
 			t.Errorf("%s: Execute = %v, want %v", tc.run.name, err, tc.err)
@@ -149,7 +149,7 @@ func TestASwitchRunsTheBranchThatItsParameterNames(t *testing.T) {
 func TestAPaginatedSwitchPagesInTheOrderOfItsBranch(t *testing.T) {
 	tx, tbl := switchTxn(t)
 	page := func(p plan.Plan, params *bind.ParamValues, fp [32]byte, tok string) (Result, error) {
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		return ExecutePage(tx, acct, p, params, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp})
 	}
 	tokens := map[string]string{}

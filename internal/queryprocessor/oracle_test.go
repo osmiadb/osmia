@@ -21,12 +21,12 @@ import (
 	"github.com/osmiadb/osmia/test/querygen"
 )
 
-func mustParseTenant(t testing.TB, tnStr string) tenant.ID {
+func mustParseTenant(t testing.TB, tnStr string) tenant.Key {
 	t.Helper()
 	if tnStr == "" {
-		return tenant.ID{}
+		return tenant.Key{}
 	}
-	tn, err := tenant.Parse(tnStr, "oracle tenant")
+	tn, err := tenant.ForBootstrap(tnStr)
 	if err != nil {
 		t.Fatalf("parse tenant %q: %v", tnStr, err)
 	}
@@ -300,8 +300,8 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 	}
 	// Cross-tenant paginated query fails with INVALID_REQUEST on both MultiCluster and Ref.
 	crossPageSQL := fmt.Sprintf("SELECT tn, id FROM %s ORDER BY id", w.TableName("t_items", querygen.RepIndexed))
-	_, mErr := e.query.QueryPage(t.Context(), tenant.ID{}, crossPageSQL, nil, 2, "", &queryRows{})
-	_, rErr := e.ref.QueryPage(t.Context(), tenant.ID{}, crossPageSQL, nil, 2, "", &queryRows{})
+	_, mErr := e.query.QueryPage(t.Context(), tenant.Key{}, crossPageSQL, nil, 2, "", &queryRows{})
+	_, rErr := e.ref.QueryPage(t.Context(), tenant.Key{}, crossPageSQL, nil, 2, "", &queryRows{})
 	if errorReason(mErr) != reasons.InvalidRequest || errorReason(rErr) != reasons.InvalidRequest {
 		t.Fatalf("cross-tenant QueryPage reasons: multi=%v ref=%v, want INVALID_REQUEST", mErr, rErr)
 	}
@@ -309,7 +309,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 	// Routing invariants via instrumentedShard counters.
 	// 1. Single-tenant KV query touches ONLY that tenant's owning Data Shard.
 	targetTn := tenants[3]
-	ownSh, err := e.router.ShardForTenant(targetTn)
+	ownSh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, targetTn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -818,7 +818,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if tn == "" {
 				multiTarget = e.router.global.proc
 			} else {
-				sh, err := e.router.ShardForTenant(tn)
+				sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tn)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -859,7 +859,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = s.Close() }()
-		tx := p.newTx(s, newRequest(t.Context(), tenant.ID{}))
+		tx := p.newTx(s, newRequest(t.Context(), tenant.Key{}))
 
 		dmlSteps := []string{
 			"INSERT INTO rc_t (id, code, v) VALUES (3, 'c', 30)",
@@ -871,7 +871,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		}
 		for i, sql := range dmlSteps {
 			acct := tx.Statement(i)
-			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.ID{}, nil)
+			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.Key{}, nil)
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
 			}

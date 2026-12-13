@@ -383,7 +383,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	seenShards := map[string]bool{}
 	for idx := 0; len(p.tenants) < wantTenants; idx++ {
 		cand := fmt.Sprintf("tenant-%d", idx)
-		sid := shardmap.Default().ShardForTenant(cand)
+		sid := shardmap.Default().ShardForTenant(tenantType, cand)
 		if seenShards[sid] {
 			continue
 		}
@@ -1282,7 +1282,7 @@ func (c *serverClient) executeTx(ctx context.Context, in *osmiav1.ExecuteTxReque
 // CLUSTER, so the first words decide the RPC, as a client of the server
 // decides it with no read of the catalog.
 func catalogRequest(in *osmiav1.ExecuteTxRequest) bool {
-	if in.GetTenant() != "" || len(in.GetSteps()) == 0 {
+	if in.GetTenant() != nil || len(in.GetSteps()) == 0 {
 		return false
 	}
 	words := strings.Fields(strings.ToUpper(in.GetSteps()[0].GetSql()))
@@ -1321,7 +1321,7 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		if err != nil {
 			return nil, err
 		}
-		in := &osmiav1.ExecuteTxRequest{Tenant: req.Tenant, IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly}
+		in := &osmiav1.ExecuteTxRequest{Tenant: requestTenant(req.Tenant), IdempotencyKey: req.Key, IdempotencyTtl: protoTTL(req.TTLSeconds), ReadOnly: req.ReadOnly}
 		for _, s := range req.Steps {
 			step, err := protoStep(s)
 			if err != nil {
@@ -1377,7 +1377,7 @@ func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error
 		stream, err := c.db.Query(callCtx, &osmiav1.QueryRequest{
 			Sql:       req.Steps[0].SQL,
 			Params:    params,
-			Tenant:    req.Tenant,
+			Tenant:    requestTenant(req.Tenant),
 			PageSize:  req.Steps[0].PageSize,
 			PageToken: req.Steps[0].PageToken,
 		})
@@ -2008,9 +2008,9 @@ func expectedFailureEnd(sendErr error, cut bool, req *Request) (end Event, ok bo
 // tenantOnShardOf returns the first tenant ID prefix-0, prefix-1, and so on
 // that the default shard map places on the Data Shard of the tenant tn.
 func tenantOnShardOf(tn, prefix string) string {
-	shard := shardmap.Default().ShardForTenant(tn)
+	shard := shardmap.Default().ShardForTenant(tenantType, tn)
 	for i := 0; ; i++ {
-		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(cand) == shard {
+		if cand := fmt.Sprintf("%s-%d", prefix, i); shardmap.Default().ShardForTenant(tenantType, cand) == shard {
 			return cand
 		}
 	}

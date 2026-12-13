@@ -115,7 +115,7 @@ func FuzzConsumerKeys(f *testing.F) {
 	f.Fuzz(func(t *testing.T, consumer uint64, hasTenant bool, tid string, at int64, n uint64, rawID []byte, name string) {
 		tenant := keyspace.NoTenant()
 		if hasTenant {
-			tenant = keyspace.ForTenant(tid)
+			tenant = keyspace.ForTenant(testTenantType, tid)
 		}
 		if _, err := keyspace.ConsumerTenantStatsKey(consumer, tenant); err != nil {
 			if !hasTenant || !strings.Contains(tid, "\x00") {
@@ -160,7 +160,7 @@ func FuzzConsumerKeys(f *testing.F) {
 			if got := spanOf(t)(keyspace.ConsumerTransientSpan(consumer, tenant)).Contains(ck.key); got != transient(ck.name) {
 				t.Fatalf("the key %s is in the range that a SEEK replaces: %v", ck.name, got)
 			}
-			if hasTenant && (noTenant.Contains(ck.key) || spanOf(t)(keyspace.ConsumerTenantStateSpan(consumer, keyspace.ForTenant(tid+"x"))).Contains(ck.key)) {
+			if hasTenant && (noTenant.Contains(ck.key) || spanOf(t)(keyspace.ConsumerTenantStateSpan(consumer, keyspace.ForTenant(testTenantType, tid+"x"))).Contains(ck.key)) {
 				t.Fatalf("the key %s is in the range of another tenant", ck.name)
 			}
 		}
@@ -188,7 +188,7 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 			}
 		}
 	}
-	tenant := keyspace.ForTenant("t")
+	tenant := keyspace.ForTenant(testTenantType, "t")
 	k := keyOf(t)
 	ident := func(b byte) [16]byte { return [16]byte{b, 15: b} }
 	for name, key := range map[string]func(at) []byte{
@@ -268,7 +268,7 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 		time   int64
 		tenant keyspace.Tenant
 	}
-	ages := []age{{-1, keyspace.ForTenant("a")}, {0, keyspace.ForTenant("a")}, {0, keyspace.NoTenant()}, {5, keyspace.ForTenant("b")}}
+	ages := []age{{-1, keyspace.ForTenant(testTenantType, "a")}, {0, keyspace.ForTenant(testTenantType, "a")}, {0, keyspace.NoTenant()}, {5, keyspace.ForTenant(testTenantType, "b")}}
 	gotAges := slices.Clone(ages)
 	slices.Reverse(gotAges)
 	slices.SortStableFunc(gotAges, func(a, b age) int {
@@ -421,7 +421,7 @@ func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
 }
 
 func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
-	bad := keyspace.ForTenant("a\x00b")
+	bad := keyspace.ForTenant(testTenantType, "a\x00b")
 	var id [16]byte
 	for name, build := range map[string]func() ([]byte, error){
 		"counts": func() ([]byte, error) { return keyspace.ConsumerTenantStatsKey(1, bad) },
@@ -452,12 +452,12 @@ func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 	}
 	// The keys of the shard have the prefix of no tenant: the same marks
 	// under the prefix of a tenant do not decode.
-	stats := keyOf(t)(keyspace.ConsumerTenantStatsKey(1, keyspace.ForTenant("a")))
+	stats := keyOf(t)(keyspace.ConsumerTenantStatsKey(1, keyspace.ForTenant(testTenantType, "a")))
 	meta := append(bytes.Clone(stats[:len(stats)-1]), 0x00)
 	if _, err := keyspace.DecodeConsumerShardMetaKey(meta); err == nil {
 		t.Error("DecodeConsumerShardMetaKey read a key under the prefix of a tenant")
 	}
-	if _, err := keyspace.ConsumerHeldPosKey(1, keyspace.ForTenant("a"), 0, 1); err == nil {
+	if _, err := keyspace.ConsumerHeldPosKey(1, keyspace.ForTenant(testTenantType, "a"), 0, 1); err == nil {
 		t.Error("ConsumerHeldPosKey took the holder 0")
 	}
 }

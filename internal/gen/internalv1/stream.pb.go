@@ -46,8 +46,15 @@ type StreamEventRecord struct {
 	Name *string `protobuf:"bytes,8,opt,name=name,proto3,oneof" json:"name,omitempty"`
 	// The headers of the event, in increasing order of the bytes of their
 	// names. No two headers have the same name.
-	Headers       []*StreamEventHeader `protobuf:"bytes,9,rep,name=headers,proto3" json:"headers,omitempty"`
-	Payload       []byte               `protobuf:"bytes,10,opt,name=payload,proto3" json:"payload,omitempty"`
+	Headers []*StreamEventHeader `protobuf:"bytes,9,rep,name=headers,proto3" json:"headers,omitempty"`
+	Payload []byte               `protobuf:"bytes,10,opt,name=payload,proto3" json:"payload,omitempty"`
+	// The tenant type ID of the event. An event with no tenant does not have
+	// it.
+	//
+	// Skip: the State Machine keeps the bytes of the event as the leader
+	// encoded them, and an old binary that skips this field reads the tenant
+	// ID of the event alone, as it reads the events that it wrote.
+	TenantTypeId  *uint64 `protobuf:"varint,11,opt,name=tenant_type_id,json=tenantTypeId,proto3,oneof" json:"tenant_type_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -152,6 +159,13 @@ func (x *StreamEventRecord) GetPayload() []byte {
 	return nil
 }
 
+func (x *StreamEventRecord) GetTenantTypeId() uint64 {
+	if x != nil && x.TenantTypeId != nil {
+		return *x.TenantTypeId
+	}
+	return 0
+}
+
 // StreamEventHeader is one header of an event.
 type StreamEventHeader struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -209,7 +223,7 @@ var File_internal_v1_stream_proto protoreflect.FileDescriptor
 
 const file_internal_v1_stream_proto_rawDesc = "" +
 	"\n" +
-	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\x83\x03\n" +
+	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\xc1\x03\n" +
 	"\x11StreamEventRecord\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\fR\aeventId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12*\n" +
@@ -221,10 +235,12 @@ const file_internal_v1_stream_proto_rawDesc = "" +
 	"\x04name\x18\b \x01(\tH\x02R\x04name\x88\x01\x01\x128\n" +
 	"\aheaders\x18\t \x03(\v2\x1e.internal.v1.StreamEventHeaderR\aheaders\x12\x18\n" +
 	"\apayload\x18\n" +
-	" \x01(\fR\apayloadB\t\n" +
+	" \x01(\fR\apayload\x12)\n" +
+	"\x0etenant_type_id\x18\v \x01(\x04H\x03R\ftenantTypeId\x88\x01\x01B\t\n" +
 	"\a_tenantB\x0f\n" +
 	"\r_ordering_keyB\a\n" +
-	"\x05_name\"=\n" +
+	"\x05_nameB\x11\n" +
+	"\x0f_tenant_type_id\"=\n" +
 	"\x11StreamEventHeader\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05valueB\x9d\x01\n" +

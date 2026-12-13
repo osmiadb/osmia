@@ -256,10 +256,10 @@ func openScaleNode(ctx context.Context, dir string, checkpointAmount int64, setu
 
 // run runs the statements in a batch with the tenant ID tn, or with none.
 func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
-	var id tenant.ID
+	var id tenant.Key
 	if tn != "" {
 		var err error
-		if id, err = tenant.Parse(tn, "the tenant"); err != nil {
+		if id, err = tenant.ForBootstrap(tn); err != nil {
 			return err
 		}
 	}

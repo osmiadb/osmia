@@ -51,7 +51,7 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TableRowKey shared 2: %v", err)
 	}
-	tnRow1, err := keyspace.TableRowKey(uint64(tenantTbl.ID), keyspace.ForTenant("acme"), []keyspace.Value{keyspace.Int64(1)})
+	tnRow1, err := keyspace.TableRowKey(uint64(tenantTbl.ID), keyspace.ForTenant(tenant.BootstrapTypeID, "acme"), []keyspace.Value{keyspace.Int64(1)})
 	if err != nil {
 		t.Fatalf("TableRowKey tenant 1: %v", err)
 	}
@@ -67,7 +67,7 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	sharedSnap.values[string(shRow1)] = []byte("shared-v1")
 	sharedSnap.values[string(shRow2)] = []byte("shared-v2")
 
-	tn, _ := tenant.Parse("acme", "test")
+	tn, _ := tenant.ForBootstrap("acme")
 	req := account.NewRequest(t.Context(), tn, account.User)
 	tx := NewWithShared(localSnap, sharedSnap, nil, req)
 
@@ -195,7 +195,7 @@ func TestTxSharedReadsRespectTransactionReadBudget(t *testing.T) {
 	localSnap.values[string(catalog.DescriptorKey(sharedTbl.ID))] = encodeTableDesc(t, sharedTbl)
 	sharedSnap := newSnapshot(2)
 
-	tn, _ := tenant.Parse("acme", "test")
+	tn, _ := tenant.ForBootstrap("acme")
 	tx := NewWithShared(localSnap, sharedSnap, nil, account.NewRequest(t.Context(), tn, account.User))
 	defer func() { _ = tx.Close() }()
 	tx.Statement(0)

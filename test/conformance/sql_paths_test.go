@@ -750,7 +750,7 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 			"SELECT m.cfg.id FROM shared_mid AS m",
 			"SELECT m.cfg.(id, secret) FROM shared_mid AS m",
 		} {
-			got, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: "t1", Sql: bad})
+			got, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("t1"), Sql: bad})
 			checkFailure(t, "tenanted SHARED->non-SHARED "+bad, got, invalid)
 		}
 

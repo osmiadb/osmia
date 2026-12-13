@@ -832,7 +832,7 @@ func (c *txChecker) matchTenantSharedIn(i int, obs []observation, done []int) (s
 	const maxPairs = 4096
 	sm := shardmap.Default()
 	tn := c.ops[i].Request.Tenant
-	sid := sm.ShardForTenant(tn)
+	sid := sm.ShardForTenant(tenantType, tn)
 	opEnd := c.ops[i].Ended
 
 	touched := map[string]bool{}

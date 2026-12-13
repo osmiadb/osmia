@@ -229,7 +229,7 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 		t.Fatal(err)
 	}
 	_, err = e.commitOps(t, commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 		Action: action, HasDelay: hasDelay, DelayMicros: delay.Microseconds(),
 	})
 	return err
@@ -875,9 +875,9 @@ func TestTruncateDeletesTheStateOfTheConsumersForTheTenant(t *testing.T) {
 		}
 	}
 	before := e.checkConsumer(t, c)
-	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, Tenant: "a"})
+	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
 	after := e.checkConsumer(t, c)
-	partA, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+	partA, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if _, ok := after.tenants[string(partA)]; ok {
 		t.Fatal("the state of the truncated tenant stays")
 	}
@@ -1525,7 +1525,7 @@ func (m *schedRefModel) addEmit(t *testing.T, consumerID uint64, now int64, op c
 	t.Helper()
 	tn := keyspace.NoTenant()
 	if op.Event.HasTenant {
-		tn = keyspace.ForTenant(op.Event.Tenant)
+		tn = keyspace.ForTenant(testTenantType, op.Event.Tenant)
 	}
 	visAt := em.VisibleAt.UnixMicro()
 	pkey, err := keyspace.ConsumerPendingKey(consumerID, tn, keyspace.ConsumerQueuePos{QueuedAt: visAt, Seq: em.Seq}, op.Event.EventID)
@@ -2065,7 +2065,7 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 				hi := backoff(c, ev.deliveries, func(n int64) int64 { return n - 1 })
 				tn := keyspace.NoTenant()
 				if ev.hasTenant {
-					tn = keyspace.ForTenant(ev.tenant)
+					tn = keyspace.ForTenant(testTenantType, ev.tenant)
 				}
 				ikey, err := keyspace.ConsumerInflightKey(c.ID, tn, ev.id)
 				if err != nil {
@@ -2098,10 +2098,10 @@ func runSchedulerModel(t *testing.T, cfg schedModelConfig) (reached map[string]i
 			tn := hot[rnd.IntN(len(hot))]
 			now := e.clk.now.UnixMicro()
 			m.promoteAt(now)
-			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: tn != "", Tenant: tn})
+			e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: tn != "", TenantTypeID: testTenantType, Tenant: tn})
 			m.truncateTenant(tn)
 			m.reached["TRUNCATE"]++
-			ten := tenantOf(tn != "", tn)
+			ten := tenantOf(tn != "", testTenantType, tn)
 			skey, err := keyspace.ConsumerTenantStatsKey(c.ID, ten)
 			if err != nil {
 				t.Fatal(err)
@@ -2234,7 +2234,7 @@ func checkReached(t *testing.T, reached map[string]int, runs int) {
 // as the state holds them. Each event is of the tenant of ds[0].
 func (e *consumerEnv) dlqItems(t *testing.T, c Consumer, ds ...commitrequest.Delivery) []commitrequest.DeadLetter {
 	t.Helper()
-	part, err := keyspace.EncodeStreamTenantPart(tenantOf(ds[0].HasTenant, ds[0].Tenant))
+	part, err := keyspace.EncodeStreamTenantPart(tenantOf(ds[0].HasTenant, ds[0].TenantTypeID, ds[0].Tenant))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2253,13 +2253,13 @@ func (e *consumerEnv) dlqItems(t *testing.T, c Consumer, ds ...commitrequest.Del
 // redriveOf returns the REDRIVE of the events ds from the DLQ of c.
 func (e *consumerEnv) redriveOf(t *testing.T, c Consumer, ds ...commitrequest.Delivery) commitrequest.ConsumerRedrive {
 	t.Helper()
-	return commitrequest.ConsumerRedrive{Stream: c.Stream, Consumer: c.ID, HasTenant: ds[0].HasTenant, Tenant: ds[0].Tenant, Items: e.dlqItems(t, c, ds...)}
+	return commitrequest.ConsumerRedrive{Stream: c.Stream, Consumer: c.ID, HasTenant: ds[0].HasTenant, TenantTypeID: ds[0].TenantTypeID, Tenant: ds[0].Tenant, Items: e.dlqItems(t, c, ds...)}
 }
 
 // deleteOf returns the deletion of the events ds from the DLQ of c.
 func (e *consumerEnv) deleteOf(t *testing.T, c Consumer, ds ...commitrequest.Delivery) commitrequest.ConsumerDeleteDLQ {
 	t.Helper()
-	return commitrequest.ConsumerDeleteDLQ{Stream: c.Stream, Consumer: c.ID, HasTenant: ds[0].HasTenant, Tenant: ds[0].Tenant, Items: e.dlqItems(t, c, ds...)}
+	return commitrequest.ConsumerDeleteDLQ{Stream: c.Stream, Consumer: c.ID, HasTenant: ds[0].HasTenant, TenantTypeID: ds[0].TenantTypeID, Tenant: ds[0].Tenant, Items: e.dlqItems(t, c, ds...)}
 }
 
 // settleAll settles each delivery of ds with the action, in their order.
@@ -2475,7 +2475,7 @@ func TestARedriveSkipsAnEventThatTheRequestRemovedFromTheDLQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleTerm}
+	term := commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleTerm}
 	e.mustCommit(t, term, e.redriveOf(t, c, ds[0]), e.deleteOf(t, c, ds[0]))
 	st := e.checkConsumer(t, c)
 	if st.meta.ShardDLQCount != 1 || st.meta.DLQDroppedCount != 1 || st.meta.RedrivenCount != 0 {
@@ -2496,7 +2496,7 @@ func TestTruncateDeletesTheHoldOfARedrivenEvent(t *testing.T) {
 	if st := e.checkConsumer(t, c); len(st.owners) != 1 || st.meta.ShardDLQCount != 0 {
 		t.Fatalf("after the REDRIVE the state has %d owner keys and the counts %+v, want 1 owner key and an empty DLQ", len(st.owners), st.meta)
 	}
-	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, Tenant: "a"})
+	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
 	if st := e.checkConsumer(t, c); len(st.tenants) != 0 || len(st.owners) != 0 {
 		t.Fatalf("after the TRUNCATE the state has %d tenants and %d owner keys, want none", len(st.tenants), len(st.owners))
 	}
@@ -2514,10 +2514,10 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+	e.mustCommit(t, commitrequest.ConsumerSettle{Stream: 1, Consumer: c.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 		Action: commitrequest.SettleTerm, HasReason: true, Reason: "boom"})
 	lastError := func() (bool, string) {
-		part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+		part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 		for _, d := range e.readConsumer(t, c).tenants[string(part)].dlq {
 			return d.HasLastError, d.LastError
 		}
@@ -2538,7 +2538,7 @@ func TestARedriveKeepsTheLastError(t *testing.T) {
 // seekOf returns the SEEK of the Consumer c for the tenant to the place to,
 // with the time at or the sequence number seq of its place.
 func seekOf(c Consumer, tenant string, to commitrequest.SeekTo, at int64, seq uint64) commitrequest.ConsumerSeek {
-	return commitrequest.ConsumerSeek{Stream: c.Stream, Consumer: c.ID, HasTenant: tenant != "", Tenant: tenant, To: to, TimeMicros: at, Seq: seq}
+	return commitrequest.ConsumerSeek{Stream: c.Stream, Consumer: c.ID, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, To: to, TimeMicros: at, Seq: seq}
 }
 
 // backfillAll runs the backfills of the Consumer c until they end.
@@ -2705,7 +2705,7 @@ func TestASeekKeepsTheDLQAndForgetsTheRedrivenEvents(t *testing.T) {
 		t.Fatalf("the delivery after the REDRIVE = %+v, want the redriven event", redelivered)
 	}
 	st := e.checkConsumer(t, c)
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if ts := st.tenants[string(part)]; ts.stats.HeldCount != 3 || len(ts.redriveHeld) != 1 {
 		t.Fatalf("before the SEEK the counts are %+v, want 3 held, one by a redriven event", ts.stats)
 	}
@@ -2811,7 +2811,7 @@ func TestASeekGivesTheRestOfItsEventsInBackfillSteps(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleTerm, dead...)
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
 	st := e.checkConsumer(t, c)
-	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if ts := st.tenants[string(part)]; len(ts.pending) != commitrequest.MaxSeekEvents || !ts.stats.HasSeekBackfill {
 		t.Fatalf("the entry of the SEEK gave %d events and a backfill %v, want %d and a backfill", len(ts.pending), ts.stats.HasSeekBackfill, commitrequest.MaxSeekEvents)
 	}
@@ -2882,7 +2882,7 @@ func TestTruncateAndASecondSeekEndTheBackfillOfASeek(t *testing.T) {
 		t.Fatal("a SEEK TO LATEST kept the backfill of the SEEK before it")
 	}
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
-	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, Tenant: "a"})
+	e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
 	if st := e.checkConsumer(t, c); len(st.seeking) != 0 || len(st.tenants) != 0 {
 		t.Fatalf("after the TRUNCATE %d tenants have a backfill and %d have state, want none", len(st.seeking), len(st.tenants))
 	}
@@ -2957,7 +2957,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 		pick := func(n int) int { return rng.IntN(n) }
 		consumer := func() Consumer { return live[pick(len(live))] }
 		dlqOf := func(c Consumer, tenant string) []commitrequest.DeadLetter {
-			part, err := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", tenant))
+			part, err := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3027,14 +3027,14 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 			case k == 8:
 				c, tenant := consumer(), tenants[pick(3)]
 				if items := dlqOf(c, tenant); len(items) > 0 {
-					op := commitrequest.ConsumerRedrive{Stream: 1, Consumer: c.ID, HasTenant: tenant != "", Tenant: tenant, Items: items}
+					op := commitrequest.ConsumerRedrive{Stream: 1, Consumer: c.ID, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Items: items}
 					if pick(2) == 0 {
 						seen["a REDRIVE"]++
 						e.mustCommit(t, op)
 						redriveC, redriveTenant, redrove = c, tenant, true
 					} else {
 						seen["a deletion from a DLQ"]++
-						e.mustCommit(t, commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: c.ID, HasTenant: tenant != "", Tenant: tenant, Items: items})
+						e.mustCommit(t, commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: c.ID, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Items: items})
 					}
 				}
 			case k == 9:
@@ -3042,7 +3042,7 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 				if redrove && pick(2) == 0 && slices.ContainsFunc(live, func(l Consumer) bool { return l.ID == redriveC.ID }) {
 					c, tenant = redriveC, redriveTenant
 				}
-				part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", tenant))
+				part, _ := keyspace.EncodeStreamTenantPart(tenantOf(tenant != "", testTenantType, tenant))
 				if ts := e.readConsumer(t, c).tenants[string(part)]; ts != nil && len(ts.redriveHeld) > 0 {
 					seen["a SEEK of a tenant with redriven events"]++
 				}
@@ -3067,9 +3067,9 @@ func TestTheSeeksAndTheDLQsKeepTheNeededPositions(t *testing.T) {
 				e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: (10 * time.Second).Microseconds()})
 			case k == 12:
 				if tenant := tenants[pick(3)]; tenant == "" || pick(2) == 0 {
-					e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: tenant != "", Tenant: tenant})
+					e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant})
 				} else {
-					e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, Tenant: tenant})
+					e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: tenant})
 				}
 			case k == 13 && len(live) == 2 && step > 300:
 				span := keyspace.ConsumerStateGroupSpan(c2.ID)
@@ -3220,7 +3220,7 @@ func TestANewLeaderGoesOnWithTheBackfillOfASeek(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleTerm, ds[n-3:]...)
 	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
 	e.mustCommit(t, e.redriveOf(t, c, ds[n-1]), e.deleteOf(t, c, ds[n-2]))
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant("a"))
+	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}

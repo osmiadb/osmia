@@ -179,7 +179,7 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 // clock moves again. The clock stands, as the clock of the operating
 // system that a test of the test-only build stops. The executor runs in the
 // stepped mode, and the test moves the clock past the work between the
-// step of the pass on shard_0 and its steps on the other shards.
+// step of the pass on the Global Shard and its steps on the other shards.
 func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for _, c := range []struct {
@@ -187,14 +187,14 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 		// pass is the pass, and move the move of the clock past the work.
 		pass func(n *Node) *shardPass
 		move time.Duration
-		// work makes the work on shard_0. It returns what the test runs
-		// after the step of the pass on shard_0, and whether the pass did
+		// work makes the work on the Global Shard. It returns what the test runs
+		// after the step of the pass on the Global Shard, and whether the pass did
 		// the work.
 		work func(t *testing.T, n *Node) (after func(), done func() bool)
 	}{
 		{
 			// The delivery comes after the step, so the time of the next
-			// transition of shard_0 does not have its deadline.
+			// transition of the Global Shard does not have its deadline.
 			name: "the expiry of a delivery",
 			pass: func(n *Node) *shardPass { return &n.transitions },
 			move: 2 * time.Second,

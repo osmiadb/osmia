@@ -219,7 +219,7 @@ func probeSameShardTenants(t *testing.T, s *osmiaServer, cl *client, want int) [
 		_ = cl.queryNotRecorded(t, cand, "SELECT id FROM _same_shard_probe")
 		var matched string
 		for id, lag := range catalogSyncLags(t, s) {
-			if lag == 0 && id != "shard_0" {
+			if lag == 0 && id != "global" {
 				matched = id
 				break
 			}

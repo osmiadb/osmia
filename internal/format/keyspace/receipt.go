@@ -14,11 +14,12 @@ import (
 // shard of the event from the receipt alone.
 //
 // The bytes of a receipt are, in this order: the version of the format (1
-// byte, 0x01), the kind (1 byte), the object ID (8 bytes), the event ID (16
+// byte, 0x01), the tenant type ID of the event (8 bytes, 0 for an event with
+// no tenant), the kind (1 byte), the object ID (8 bytes), the event ID (16
 // bytes), the seek epoch (8 bytes), the token (8 bytes), the flags (1 byte),
 // the bytes of the tenant ID, and the CRC-32C of all the bytes before it (4
 // bytes). The numbers are in big endian order. The flag 0x01 says that the
-// event has a tenant. The tenant ID is all the bytes between the flags and
+// event has a tenant, and then the tenant type ID is not 0. The tenant ID is all the bytes between the flags and
 // the CRC: it is empty for an event with no tenant, and not empty for an
 // event with a tenant. The string of a receipt is these bytes in base64url
 // with no padding.
@@ -41,7 +42,7 @@ const (
 	receiptVersion   byte = 0x01
 	receiptHasTenant byte = 0x01
 	// receiptFixed is the number of the bytes before the tenant ID.
-	receiptFixed = 1 + 1 + 8 + 16 + 8 + 8 + 1
+	receiptFixed = 1 + 8 + 1 + 8 + 16 + 8 + 8 + 1
 	receiptCRC   = 4
 )
 
@@ -63,7 +64,8 @@ type Receipt struct {
 var ErrReceipt = errors.New("the string is not a receipt")
 
 // EncodeReceipt returns the string of the receipt r. It fails when the kind
-// of r has no meaning, or when r has a tenant with an empty tenant ID.
+// of r has no meaning, or when r has a tenant with an empty tenant ID or a
+// tenant type ID that is not valid.
 func EncodeReceipt(r Receipt) (string, error) {
 	if r.Kind != ReceiptScheduled && r.Kind != ReceiptDelivery {
 		return "", fmt.Errorf("encode a receipt: the kind %d has no meaning", r.Kind)
@@ -72,8 +74,15 @@ func EncodeReceipt(r Receipt) (string, error) {
 	if has && id == "" {
 		return "", errors.New("encode a receipt: the event has a tenant with an empty tenant ID")
 	}
+	if has {
+		if err := checkTypeID(r.Tenant.typeID); err != nil {
+			return "", fmt.Errorf("encode a receipt: %w", err)
+		}
+	}
 	b := make([]byte, 0, receiptFixed+len(id)+receiptCRC)
-	b = append(b, receiptVersion, byte(r.Kind))
+	b = append(b, receiptVersion)
+	b = binary.BigEndian.AppendUint64(b, r.Tenant.typeID)
+	b = append(b, byte(r.Kind))
 	b = binary.BigEndian.AppendUint64(b, r.ObjectID)
 	b = append(b, r.EventID[:]...)
 	b = binary.BigEndian.AppendUint64(b, r.SeekEpoch)
@@ -90,7 +99,8 @@ func EncodeReceipt(r Receipt) (string, error) {
 // DecodeReceipt reads a string that EncodeReceipt made. It fails with
 // ErrReceipt in the chain when s is not such a string: when it is not
 // base64url with no padding, its CRC does not match, its version, kind, or
-// flags have no meaning, or its tenant ID does not agree with its flags.
+// flags have no meaning, or its tenant type ID or tenant ID does not agree
+// with its flags.
 func DecodeReceipt(s string) (Receipt, error) {
 	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
 	// The decoder skips the bytes \r and \n, which no receipt has.
@@ -107,26 +117,32 @@ func DecodeReceipt(s string) (Receipt, error) {
 	if body[0] != receiptVersion {
 		return Receipt{}, fmt.Errorf("%w: its version %d has no meaning", ErrReceipt, body[0])
 	}
+	typeID := binary.BigEndian.Uint64(body[1:])
 	r := Receipt{
-		Kind:      ReceiptKind(body[1]),
-		ObjectID:  binary.BigEndian.Uint64(body[2:]),
-		EventID:   [16]byte(body[10:26]),
-		SeekEpoch: binary.BigEndian.Uint64(body[26:]),
-		Token:     binary.BigEndian.Uint64(body[34:]),
+		Kind:      ReceiptKind(body[9]),
+		ObjectID:  binary.BigEndian.Uint64(body[10:]),
+		EventID:   [16]byte(body[18:34]),
+		SeekEpoch: binary.BigEndian.Uint64(body[34:]),
+		Token:     binary.BigEndian.Uint64(body[42:]),
 	}
 	if r.Kind != ReceiptScheduled && r.Kind != ReceiptDelivery {
 		return Receipt{}, fmt.Errorf("%w: its kind %d has no meaning", ErrReceipt, r.Kind)
 	}
-	flags, id := body[42], body[receiptFixed:]
+	flags, id := body[50], body[receiptFixed:]
 	switch {
 	case flags&^receiptHasTenant != 0:
 		return Receipt{}, fmt.Errorf("%w: its flags %#x have a bit with no meaning", ErrReceipt, flags)
 	case flags&receiptHasTenant == 0 && len(id) != 0:
 		return Receipt{}, fmt.Errorf("%w: it has %d bytes of a tenant ID and no tenant", ErrReceipt, len(id))
+	case flags&receiptHasTenant == 0 && typeID != 0:
+		return Receipt{}, fmt.Errorf("%w: it has the tenant type ID %d and no tenant", ErrReceipt, typeID)
 	case flags&receiptHasTenant != 0 && len(id) == 0:
 		return Receipt{}, fmt.Errorf("%w: it has a tenant with an empty tenant ID", ErrReceipt)
 	case flags&receiptHasTenant != 0:
-		r.Tenant = ForTenant(string(id))
+		if err := checkTypeID(typeID); err != nil {
+			return Receipt{}, fmt.Errorf("%w: %w", ErrReceipt, err)
+		}
+		r.Tenant = ForTenant(typeID, string(id))
 	}
 	return r, nil
 }

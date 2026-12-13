@@ -275,21 +275,21 @@ func TestBidirectionalCrossLinkWhereAndMultiHop(t *testing.T) {
 
 			// 2. Tenant-scoped cross-link WHERE (tenant_a and tenant_b have inverted plan tiers)
 			//    and SHARED cross-link WHERE read from a tenanted request.
-			rcA, resA := cl.query(t, &osmiav1.QueryRequest{Tenant: "tenant_a", Sql: "SELECT s.id FROM subs AS s WHERE s.plan.tier = 'PRO' AND s.active = 1"})
+			rcA, resA := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("tenant_a"), Sql: "SELECT s.id FROM subs AS s WHERE s.plan.tier = 'PRO' AND s.active = 1"})
 			if rcA.code != 0 {
 				t.Fatalf("tenant_a query failed: %v", rcA)
 			}
 			if got := rowInt64s(resA.GetRows(), 0); !slices.Equal(got, []int64{1}) {
 				t.Errorf("tenant_a cross-link = %v, want [1]", got)
 			}
-			rcB, resB := cl.query(t, &osmiav1.QueryRequest{Tenant: "tenant_b", Sql: "SELECT s.id FROM subs AS s WHERE s.plan.tier = 'PRO' AND s.active = 1"})
+			rcB, resB := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("tenant_b"), Sql: "SELECT s.id FROM subs AS s WHERE s.plan.tier = 'PRO' AND s.active = 1"})
 			if rcB.code != 0 {
 				t.Fatalf("tenant_b query failed: %v", rcB)
 			}
 			if got := rowInt64s(resB.GetRows(), 0); !slices.Equal(got, []int64{11}) {
 				t.Errorf("tenant_b cross-link = %v, want [11]", got)
 			}
-			rcSh, resSh := cl.query(t, &osmiav1.QueryRequest{Tenant: "tenant_a", Sql: "SELECT i.id FROM sh_items AS i WHERE i.plan.tier = 'PRO' AND i.active = 1"})
+			rcSh, resSh := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey("tenant_a"), Sql: "SELECT i.id FROM sh_items AS i WHERE i.plan.tier = 'PRO' AND i.active = 1"})
 			if rcSh.code != 0 {
 				t.Fatalf("tenanted SHARED cross-link query failed: %v", rcSh)
 			}

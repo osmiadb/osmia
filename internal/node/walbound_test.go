@@ -67,7 +67,7 @@ func closeBound(t *testing.T, n *Node, codes *[]int) {
 // runBatch runs the statements as one batch on lead.
 func runBatch(t *testing.T, lead *queryprocessor.Processor, steps ...queryprocessor.Step) {
 	t.Helper()
-	if _, err := executeTx(lead, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(lead, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 		t.Fatalf("run the batch %v: %v", steps, err)
 	}
 }

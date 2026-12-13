@@ -457,7 +457,7 @@ func tenantOf(v Value) (id string, ok bool) {
 	default:
 		return "", false
 	}
-	tid, err := tenant.Of(tv, "")
+	tid, err := tenant.Of(tenantType, tenant.BootstrapTypeName, tv, "")
 	if err != nil {
 		return "", false
 	}

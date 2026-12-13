@@ -928,7 +928,7 @@ func isSharedTableName(name *syntax.ObjectName, cat catalog.Reader) (bool, error
 
 // newRequest returns the account of a request of a client with the tenant
 // ID tn, which ctx cancels.
-func newRequest(ctx context.Context, tn tenant.ID) *account.Request {
+func newRequest(ctx context.Context, tn tenant.Key) *account.Request {
 	return account.NewRequest(ctx, tn, account.User)
 }
 
@@ -1008,7 +1008,7 @@ func newReader(journal Journal, storage Storage, now func() time.Time, lead exec
 type services struct {
 	v7        func() uuid.UUID
 	server    sysview.Server
-	sysLookup func(ctx context.Context, tn tenant.ID, localLook catalog.Scan) sysview.LookupFunc
+	sysLookup func(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc
 }
 
 func (s services) NewV7() uuid.UUID { return s.v7() }
@@ -1017,7 +1017,7 @@ func (services) NewV4() uuid.UUID { return uuid.NewV4() }
 
 func (s services) Server() sysview.Server { return s.server }
 
-func (s services) SystemLookup(ctx context.Context, tn tenant.ID, localLook catalog.Scan) sysview.LookupFunc {
+func (s services) SystemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
 	if s.sysLookup == nil {
 		return nil
 	}
@@ -1121,7 +1121,7 @@ func (r *reader) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 
 // buildPageRequest validates request-level pagination parameters and computes
 // the query fingerprint when pageSize > 0.
-func buildPageRequest(sql string, parsed *syntax.Parsed, params ParamMap, tn tenant.ID, pageSize uint32, pageToken string) (exec.PageRequest, error) {
+func buildPageRequest(sql string, parsed *syntax.Parsed, params ParamMap, tn tenant.Key, pageSize uint32, pageToken string) (exec.PageRequest, error) {
 	if pageSize == 0 {
 		if pageToken != "" {
 			return exec.PageRequest{}, dberr.New(reasons.InvalidRequest, "page_token is set while page_size is 0; set page_size to a positive integer to paginate")

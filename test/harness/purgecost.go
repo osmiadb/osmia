@@ -100,12 +100,12 @@ var purgeTenants = func() []string {
 	names := make([]string, 0, want)
 	for i := 0; len(names) < want; i++ {
 		cand := fmt.Sprintf("k%03d", i)
-		if sm.ShardForTenant(cand) == purgeTargetShard {
+		if sm.ShardForTenant(tenantType, cand) == purgeTargetShard {
 			names = append(names, cand)
 		}
 	}
 	slices.SortFunc(names, func(a, b string) int {
-		return cmp.Or(cmp.Compare(keyspace.BucketOf(a), keyspace.BucketOf(b)), strings.Compare(a, b))
+		return cmp.Or(cmp.Compare(keyspace.BucketOf(tenantType, a), keyspace.BucketOf(tenantType, b)), strings.Compare(a, b))
 	})
 	return names
 }()
@@ -224,7 +224,7 @@ func (m *purgeCostRun) fill() error {
 	}
 	r := rand.New(rand.NewPCG(7, 8))
 	insert := func(g string, rows int) error {
-		tn, err := tenant.Parse(g, "the tenant")
+		tn, err := tenant.ForBootstrap(g)
 		if err != nil {
 			return err
 		}
@@ -273,7 +273,7 @@ func (m *purgeCostRun) fill() error {
 
 // run runs the statement sql in a batch with no tenant ID.
 func (m *purgeCostRun) run(sql string, params ...types.Value) error {
-	if _, err := executeTx(m.p, m.ctx, tenant.ID{}, []queryprocessor.Step{{SQL: sql, Params: paramsOf(params...)}}, nil, nil); err != nil {
+	if _, err := executeTx(m.p, m.ctx, tenant.Key{}, []queryprocessor.Step{{SQL: sql, Params: paramsOf(params...)}}, nil, nil); err != nil {
 		return fmt.Errorf("%s: %w", sql, err)
 	}
 	return nil
@@ -281,7 +281,7 @@ func (m *purgeCostRun) run(sql string, params ...types.Value) error {
 
 // runIn runs the statement sql in a batch with the tenant ID name.
 func (m *purgeCostRun) runIn(name, sql string, params ...types.Value) error {
-	tn, err := tenant.Parse(name, "the tenant")
+	tn, err := tenant.ForBootstrap(name)
 	if err != nil {
 		return err
 	}
@@ -321,7 +321,7 @@ func (m *purgeCostRun) waitMerged() error {
 // purge runs PURGE TENANT for the tenant name, and waits until the storage
 // engine flushed the deletion.
 func (m *purgeCostRun) purge(name string) error {
-	tn, err := tenant.Parse(name, "the tenant")
+	tn, err := tenant.ForBootstrap(name)
 	if err != nil {
 		return err
 	}
@@ -404,7 +404,7 @@ func (m *purgeCostRun) timeScans() (time.Duration, error) {
 // their mean time. query returns the query i, its values, and the number
 // of its rows.
 func (m *purgeCostRun) time(n int, query func(i int) (string, []types.Value, int)) (time.Duration, error) {
-	tn, err := tenant.Parse(measuredTenant, "the tenant")
+	tn, err := tenant.ForBootstrap(measuredTenant)
 	if err != nil {
 		return 0, err
 	}

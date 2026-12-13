@@ -424,7 +424,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 	})
 
 	t.Run("cross-shard clock skew does not mix shard clocks", func(t *testing.T) {
-		shardA := shardmap.Default().ShardForTenant("tenant-0")
+		shardA := shardmap.Default().ShardForTenant(tenantType, "tenant-0")
 		shardB := shardmap.GlobalID
 		if shardA == shardB {
 			t.Fatal("expected distinct shards")

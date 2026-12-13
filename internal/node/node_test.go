@@ -632,7 +632,7 @@ func paramsOf(vs ...types.Value) queryprocessor.ParamMap {
 // executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
 // when tn is the zero ID and the first step is a statement that
 // ExecuteCatalogTx sends, such as DDL.
-func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.ID, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
+func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.Key, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
 	if _, ok := tn.Get(); !ok && len(steps) > 0 {
 		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
 			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)

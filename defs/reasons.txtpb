@@ -184,7 +184,7 @@ errors {
 errors {
   name: "SIZE_LIMIT_EXCEEDED"
   code: RESOURCE_EXHAUSTED
-  situation: "A row, a request, a response, an event, the working memory of a statement, a value that an expression computes, a definition, or the catalog exceeded its size limit"
+  situation: "A row, a request, a response, an event, the working memory of a statement, a value that an expression computes, a definition, the catalog, or the total data of SHARED tables exceeded its size limit"
   retry: RETRY_NEVER
 }
 errors {
@@ -303,6 +303,7 @@ metadata_fields {
   values: "computed_value"
   values: "definition"
   values: "catalog"
+  values: "shared_data_size"
   values: "writes"
   values: "read_record"
   values: "transactions_in_progress"

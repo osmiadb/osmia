@@ -326,7 +326,7 @@ func simpleTableQuery(table, col string) *syntax.Query {
 
 // assertPageShapeEquivalence checks both Soundness and Completeness (IFF) of
 // CheckPageShape against Bind(..., Paginated: true) on a single-tenant request.
-func assertPageShapeEquivalence(t testing.TB, c pageShapeCatalog, tn tenant.ID, q *syntax.Query, label string) {
+func assertPageShapeEquivalence(t testing.TB, c pageShapeCatalog, tn tenant.Key, q *syntax.Query, label string) {
 	t.Helper()
 	parsed := &syntax.Parsed{Statement: q}
 	cat := Catalog{Uses: c, Reads: c}
@@ -357,7 +357,7 @@ func assertPageShapeEquivalence(t testing.TB, c pageShapeCatalog, tn tenant.ID, 
 
 func TestCheckPageShapeEquivalence(t *testing.T) {
 	cat := newPageShapeCatalog(t)
-	tn, err := tenant.Of(types.StringValue("acme"), "")
+	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestCheckPageShapeEquivalence(t *testing.T) {
 
 func FuzzCheckPageShapeEquivalence(f *testing.F) {
 	cat := newPageShapeCatalog(f)
-	tn, err := tenant.Of(types.StringValue("acme"), "")
+	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		f.Fatal(err)
 	}

@@ -67,7 +67,7 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 			},
 			Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 1}},
 		}},
-		Tenant:   "acme",
+		Tenant:   tenantKey("acme"),
 		Tag:      "checkout",
 		ReadOnly: true,
 	}
@@ -82,7 +82,7 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 // of the schema: the fields 1, 2, 6, 9, and 10 of the request, each message
 // as its canonical bytes, and the entries of the map in the order a, b, c.
 func TestTheHashOfARequestIsStable(t *testing.T) {
-	const want = "fcb8580854ef8a74b3b3aafba250755414f0fee72dc606090bd326bebfd9cfa4"
+	const want = "9546c0791ed16c9009be4f4c024115a4fcbdc3be8bea847935ce3f73db62fe74"
 	got := requestHash(hashedRequest().ProtoReflect(), "tag")
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("the hash of the request is %x, want %s", got, want)
@@ -120,7 +120,7 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 		{"a NULL parameter", func(r *osmiav1.ExecuteTxRequest) {
 			r.Steps[0].Params["b"] = &osmiav1.Value{Kind: &osmiav1.Value_Null{}}
 		}, false},
-		{"another tenant ID", func(r *osmiav1.ExecuteTxRequest) { r.Tenant = "other" }, false},
+		{"another tenant ID", func(r *osmiav1.ExecuteTxRequest) { r.Tenant = tenantKey("other") }, false},
 		{"another TTL", func(r *osmiav1.ExecuteTxRequest) { r.IdempotencyTtl = durationpb.New(time.Hour) }, false},
 		{"no TTL", func(r *osmiav1.ExecuteTxRequest) { r.IdempotencyTtl = nil }, false},
 		{"one more statement", func(r *osmiav1.ExecuteTxRequest) {
@@ -205,7 +205,7 @@ func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
 	for _, b := range []*osmiav1.BeginTx{
 		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("b")},
 		{IdempotencyKey: "k"},
-		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), Tenant: "x"},
+		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), Tenant: tenantKey("x")},
 		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), IdempotencyTtl: durationpb.New(2 * time.Hour)},
 	} {
 		if hash(b) == base {

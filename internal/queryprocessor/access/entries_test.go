@@ -98,7 +98,7 @@ func encoded(t *testing.T, tbl Table, values []types.Value) *Row {
 // statement returns the account of a statement of a transaction that does
 // not end.
 func statement(t *testing.T) *account.Statement {
-	return account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	return account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 }
 
 // entryKeysIn returns the keys of the unique entries of the table tbl in m.

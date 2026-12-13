@@ -329,7 +329,7 @@ func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, 
 		if err := ev.acct.Pass(n); err != nil {
 			return err
 		}
-		_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, ev.t.Def.HasTenant())
+		_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, ev.t.Def.TenantTypeID())
 		if err != nil {
 			return err
 		}
@@ -375,7 +375,7 @@ func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog
 		if err := ev.acct.Pass(n); err != nil {
 			return err
 		}
-		_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ev.t.Def.HasTenant(), valKind)
+		_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, ev.t.Def.TenantTypeID(), valKind)
 		if err != nil {
 			return err
 		}
@@ -1850,7 +1850,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 				if err := acct.Pass(n); err != nil {
 					return err
 				}
-				_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, origin.Def.HasTenant(), valKind)
+				_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, origin.Def.TenantTypeID(), valKind)
 				if err != nil {
 					return err
 				}
@@ -1990,7 +1990,7 @@ func unionUnsetLinkRows(tx ReverseTxn, acct *account.Statement, hop BitmapLinkHo
 			if err := acct.Pass(n); err != nil {
 				return err
 			}
-			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, origin.Def.HasTenant(), valKind)
+			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, origin.Def.TenantTypeID(), valKind)
 			if err != nil {
 				return err
 			}

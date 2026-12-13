@@ -32,18 +32,18 @@ func wantSizes(t *testing.T, m *memTxn, tbl Table) (Size, map[string]Size) {
 		)
 		switch {
 		case keyspace.TableRowGroupSpan(id).Contains(key):
-			_, kt, _, err = keyspace.DecodeTableRowPrefix(key, tbl.Def.HasTenant())
+			_, kt, _, err = keyspace.DecodeTableRowPrefix(key, tbl.Def.TenantTypeID())
 			row = true
 		case keyspace.IndexEntryGroupSpan(id).Contains(key):
-			_, _, kt, _, err = keyspace.DecodeIndexEntryPrefix(key, tbl.Def.HasTenant())
+			_, _, kt, _, err = keyspace.DecodeIndexEntryPrefix(key, tbl.Def.TenantTypeID())
 		case keyspace.UniqueEntryGroupSpan(id).Contains(key):
-			_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix(key, tbl.Def.HasTenant())
+			_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix(key, tbl.Def.TenantTypeID())
 		case keyspace.AutoIncrementGroupSpan(id).Contains(key):
-			_, _, kt, err = keyspace.DecodeAutoIncrementKey(key, tbl.Def.HasTenant())
+			_, _, kt, err = keyspace.DecodeAutoIncrementKey(key, tbl.Def.TenantTypeID())
 		case keyspace.RowIdMapGroupSpan(id).Contains(key):
-			_, kt, _, err = keyspace.DecodeRowIdMapKey(key, tbl.Def.HasTenant())
+			_, kt, _, err = keyspace.DecodeRowIdMapKey(key, tbl.Def.TenantTypeID())
 		case keyspace.RowIdCounterGroupSpan(id).Contains(key):
-			_, kt, err = keyspace.DecodeRowIdCounterKey(key, tbl.Def.HasTenant())
+			_, kt, err = keyspace.DecodeRowIdCounterKey(key, tbl.Def.TenantTypeID())
 		default:
 			continue
 		}
@@ -96,7 +96,7 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 		for _, tn := range []string{"t1", "t3"} {
 			kt := keyspace.NoTenant()
 			if tenanted {
-				kt = keyspace.ForTenant(tn)
+				kt = keyspace.ForTenant(tenant.BootstrapTypeID, tn)
 			}
 			key, err := keyspace.AutoIncrementKey(uint64(tbl.Def.ID), uint64(tbl.Def.Columns[2].ID), kt)
 			if err != nil {
@@ -124,13 +124,13 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 		}
 		var order []string
 		got := map[string]Size{}
-		err := TenantSizes(look, statement(t), tbl.Def, tenant.ID{}, func(id string, s Size) error {
+		err := TenantSizes(look, statement(t), tbl.Def, tenant.Key{}, func(id string, s Size) error {
 			order = append(order, id)
 			got[id] = s
 			return nil
 		})
 		inKeyOrder := slices.IsSortedFunc(order, func(a, b string) int {
-			return cmp.Or(cmp.Compare(keyspace.BucketOf(a), keyspace.BucketOf(b)), strings.Compare(a, b))
+			return cmp.Or(cmp.Compare(keyspace.BucketOf(tenant.BootstrapTypeID, a), keyspace.BucketOf(tenant.BootstrapTypeID, b)), strings.Compare(a, b))
 		})
 		if err != nil || !maps.Equal(got, tenants) || !inKeyOrder {
 			t.Errorf("TenantSizes = %v in the order %q, %v, want %v", got, order, err, tenants)
@@ -153,7 +153,7 @@ func TestTheSizeOfATableCountsEachKeyOfTheTable(t *testing.T) {
 
 		stop := errors.New("stop")
 		calls := 0
-		if err := TenantSizes(look, statement(t), tbl.Def, tenant.ID{}, func(string, Size) error { calls++; return stop }); !errors.Is(err, stop) || calls != 1 {
+		if err := TenantSizes(look, statement(t), tbl.Def, tenant.Key{}, func(string, Size) error { calls++; return stop }); !errors.Is(err, stop) || calls != 1 {
 			t.Errorf("TenantSizes with an fn that fails = %v after %d calls, want the error of fn after 1 call", err, calls)
 		}
 		broken := func(_, _ []byte, _ func(key, value []byte) error) error { return stop }

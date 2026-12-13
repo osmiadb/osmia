@@ -11,7 +11,8 @@ message ShardMap {
   // Sorted, contiguous, non-overlapping half-open bucket ranges covering
   // [0, 1024).
   repeated BucketRange ranges = 2;
-  // Explicit tenant-to-shard pins, sorted by tenant_id when marshaled.
+  // Explicit tenant-to-shard pins, sorted by tenant_type_id and then
+  // tenant_id when marshaled.
   repeated TenantPin pins = 3;
 }
 
@@ -23,8 +24,13 @@ message BucketRange {
   string shard_id = 3;
 }
 
-// TenantPin pins one tenant ID to a dedicated Data Shard.
+// TenantPin pins one tenant to a dedicated Data Shard.
 message TenantPin {
   string tenant_id = 1;
   string shard_id = 2;
+  // The tenant type ID of the tenant.
+  //
+  // Skip: an old binary that skips this field routes the pin by its tenant
+  // ID alone, as it routes the pins that it wrote.
+  uint64 tenant_type_id = 3;
 }

@@ -31,7 +31,7 @@ func (r *run) systemView(n *plan.SystemView, _ *bind.Env, _ []types.Value, out e
 	}); ok {
 		c.SystemLookup = sl.SystemLookup
 	} else if sl, ok := r.lead.(interface {
-		SystemLookup(ctx context.Context, tn tenant.ID, localLook catalog.Scan) sysview.LookupFunc
+		SystemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc
 	}); ok {
 		ctx := r.acct.Transaction().Request().Context()
 		c.SystemLookup = sl.SystemLookup(ctx, r.tx.Tenant(), r.tx.LookupRange)

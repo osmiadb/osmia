@@ -17,7 +17,7 @@ import (
 // inTenant returns the request of a batch of the statements steps with the
 // tenant ID tenant. The empty tenant is a batch with no tenant ID.
 func inTenant(tenant string, steps ...*osmiav1.SqlStep) *osmiav1.ExecuteTxRequest {
-	return &osmiav1.ExecuteTxRequest{Tenant: tenant, Steps: steps}
+	return &osmiav1.ExecuteTxRequest{Tenant: tenantKey(tenant), Steps: steps}
 }
 
 // batchIn runs the statements steps in one batch with the tenant ID tenant,
@@ -71,7 +71,7 @@ func (c *client) checkQueryIn(t *testing.T, tenant, sql string, columns []*osmia
 func (c *client) checkQueryParamsIn(t *testing.T, tenant, sql string, params []*osmiav1.Value, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool) {
 	t.Helper()
 	what := sql + " with the tenant " + strconv.Quote(tenant)
-	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenant})
+	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenantKey(tenant)})
 	if got.code != 0 {
 		t.Fatalf("Query of %s = %v, want the rows", what, got)
 	}
@@ -264,7 +264,7 @@ func TestTheTenantOfARequestFollowsTheRuleOfTenantIDs(t *testing.T) {
 			for _, tenant := range []string{strings.Repeat("x", 129), "a b", "a/b", "a@b", "é", "a\x00"} {
 				got := cl.executeTx(t, inTenant(tenant, sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 0)")))
 				checkFailure(t, "ExecuteTx with the tenant "+strconv.Quote(tenant), got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{}})
-				got, _ = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM invoices", Tenant: tenant})
+				got, _ = cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM invoices", Tenant: tenantKey(tenant)})
 				checkFailure(t, "Query with the tenant "+strconv.Quote(tenant), got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{}})
 			}
 			cl.checkQueryIn(t, "", "SELECT id FROM invoices", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(1, 1), false)
@@ -500,7 +500,7 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				"SELECT id FROM invoices WHERE EXISTS (SELECT 1 FROM plans)",
 				"WITH p AS (SELECT id FROM plans) SELECT id FROM invoices WHERE id IN (SELECT id FROM p)",
 			} {
-				qgot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Tenant: "a"})
+				qgot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Tenant: tenantKey("a")})
 				checkFailure(t, "Query with tenant of "+sql, qgot, invalid)
 			}
 

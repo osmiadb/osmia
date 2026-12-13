@@ -493,8 +493,7 @@ func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
 	if err := r.tx.DeleteRanges(access.PurgeTenant(id)); err != nil {
 		return Result{}, err
 	}
-	s, _ := id.Get()
-	r.tx.PurgeStreams(s)
+	r.tx.PurgeStreams(id)
 	return Result{}, nil
 }
 
@@ -503,21 +502,21 @@ func (r *run) purgeTenant(p *plan.PurgeTenant, env *bind.Env) (Result, error) {
 // is NULL, or breaks the rule of tenant IDs, and with TENANT_MISMATCH when
 // the transaction has another tenant ID. A NULL does not stand for every
 // tenant, so that a parameter with no value does not widen the statement.
-func (r *run) namedTenant(x *bind.Expr, clause string, env *bind.Env) (tenant.ID, error) {
+func (r *run) namedTenant(x *bind.Expr, clause string, env *bind.Env) (tenant.Key, error) {
 	v, err := x.Eval(nil, env)
 	if err != nil {
-		return tenant.ID{}, err
+		return tenant.Key{}, err
 	}
 	if v.IsNull() {
-		return tenant.ID{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the tenant ID of %s is NULL, and a NULL names no tenant", clause))
+		return tenant.Key{}, dberr.New(reasons.InvalidValue, fmt.Sprintf("the tenant ID of %s is NULL, and a NULL names no tenant", clause))
 	}
-	id, err := tenant.Of(v, "the tenant ID of "+clause)
+	id, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, v, "the tenant ID of "+clause)
 	if err != nil {
-		return tenant.ID{}, err
+		return tenant.Key{}, err
 	}
 	if tx, ok := r.tx.Tenant().Get(); ok {
 		if s, _ := id.Get(); s != tx {
-			return tenant.ID{}, dberr.New(reasons.TenantMismatch, fmt.Sprintf("%s names another tenant ID than the transaction; a transaction with a tenant ID works only on its tenant", clause))
+			return tenant.Key{}, dberr.New(reasons.TenantMismatch, fmt.Sprintf("%s names another tenant ID than the transaction; a transaction with a tenant ID works only on its tenant", clause))
 		}
 	}
 	return id, nil

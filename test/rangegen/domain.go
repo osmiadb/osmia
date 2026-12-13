@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Kind is the scalar or array kind of a generated column.
@@ -402,10 +404,12 @@ func randomTagArray(r *rand.Rand, alphabet []string) Value {
 // TenantBucketCount is the number of virtual tenant buckets (10-bit SHA-256).
 const TenantBucketCount = 1024
 
-// TenantBucket computes the deterministic 10-bit virtual bucket of tenantID:
-// low 10 bits of the first two big-endian bytes of SHA-256(tenantID).
-func TenantBucket(tenantID string) uint16 {
-	sum := sha256.Sum256([]byte(tenantID))
+// TenantBucket computes the deterministic 10-bit virtual bucket of the
+// tenant ID tenantID of the tenant type typeID: the low 10 bits of the first
+// two big-endian bytes of SHA-256 of the 8-byte big-endian typeID followed by
+// tenantID.
+func TenantBucket(typeID uint64, tenantID string) uint16 {
+	sum := sha256.Sum256(append(binary.BigEndian.AppendUint64(nil, typeID), tenantID...))
 	return binary.BigEndian.Uint16(sum[:2]) & (TenantBucketCount - 1)
 }
 
@@ -457,13 +461,13 @@ func (tc TenantCluster) All() []string {
 
 // SynthesizeTenantCluster deterministically synthesizes a Target tenant in
 // bucket B (1 <= B <= 1022) and all 5 adversarial neighbors from SHA-256
-// 10-bit bucket hashing.
+// 10-bit bucket hashing, as tenants of the bootstrap tenant type.
 func SynthesizeTenantCluster(seed uint64) TenantCluster {
 	var target string
 	var bucket uint16
 	for i := uint64(0); ; i++ {
 		cand := fmt.Sprintf("m%d_%d", seed, i)
-		b := TenantBucket(cand)
+		b := TenantBucket(tenant.BootstrapTypeID, cand)
 		if b >= 1 && b <= TenantBucketCount-2 {
 			target, bucket = cand, b
 			break
@@ -472,7 +476,7 @@ func SynthesizeTenantCluster(seed uint64) TenantCluster {
 	find := func(prefix string, want uint16, extra func(string) bool) string {
 		for i := 0; ; i++ {
 			cand := prefix + strconv.Itoa(i)
-			if TenantBucket(cand) == want && (extra == nil || extra(cand)) {
+			if TenantBucket(tenant.BootstrapTypeID, cand) == want && (extra == nil || extra(cand)) {
 				return cand
 			}
 		}

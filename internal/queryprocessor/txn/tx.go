@@ -239,7 +239,7 @@ func (t *Tx) ReadOnly() { t.reads.off = true }
 
 // Tenant returns the tenant ID of the request of t, or the zero ID when it
 // has none.
-func (t *Tx) Tenant() tenant.ID { return t.acct.Request().Tenant() }
+func (t *Tx) Tenant() tenant.Key { return t.acct.Request().Tenant() }
 
 // Snapshot returns the snapshot that t reads.
 func (t *Tx) Snapshot() Snapshot { return t.snapshot }
@@ -881,7 +881,7 @@ func (t *Tx) PutRow(key, value []byte, rows Rows) {
 // the tenants in tenants.
 type truncation struct {
 	all     bool
-	tenants map[tenant.ID]bool
+	tenants map[tenant.Key]bool
 }
 
 // Truncated records that a statement of t truncated the rows of the table
@@ -889,7 +889,7 @@ type truncation struct {
 // the links that point to the table in def. A later write of a row of the
 // table ends the record of HasTruncated. t keeps def for its commit, as
 // BuildAgain says.
-func (t *Tx) Truncated(def *catalog.Table, ten tenant.ID) {
+func (t *Tx) Truncated(def *catalog.Table, ten tenant.Key) {
 	id := def.ID
 	if !slices.ContainsFunc(t.truncatedDefs, func(d truncatedDef) bool { return d.def.ID == id }) {
 		t.truncatedDefs = append(t.truncatedDefs, truncatedDef{def: def, step: t.step})
@@ -902,7 +902,7 @@ func (t *Tx) Truncated(def *catalog.Table, ten tenant.ID) {
 		tr.all = true
 	} else {
 		if tr.tenants == nil {
-			tr.tenants = map[tenant.ID]bool{}
+			tr.tenants = map[tenant.Key]bool{}
 		}
 		tr.tenants[ten] = true
 	}
@@ -913,7 +913,7 @@ func (t *Tx) Truncated(def *catalog.Table, ten tenant.ID) {
 // table id of the tenant ten, or of every tenant for the zero ID, and t
 // wrote no row of the table after that. Rows of every tenant hold the rows
 // of each tenant.
-func (t *Tx) HasTruncated(id catalog.ObjectID, ten tenant.ID) bool {
+func (t *Tx) HasTruncated(id catalog.ObjectID, ten tenant.Key) bool {
 	tr, ok := t.truncated[id]
 	if !ok {
 		return false

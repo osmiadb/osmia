@@ -485,7 +485,7 @@ func deadlineOf(msg *osmiav1.DeliveredMessage) time.Time {
 // record records the delivery msg.
 func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
 	d := &DeliveryRecord{
-		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: msg.GetType(), Tenant: msg.GetTenant(),
+		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: msg.GetType(), Tenant: msg.GetTenant().GetId(),
 		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), RedriveCount: msg.GetRedriveCount(),
 		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: payloadTag(msg.GetPayload()),
 	}
@@ -685,7 +685,7 @@ func tenantOfReceipt(receipt string) string {
 func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.DeliveredMessage, action, method string, rollback bool) error {
 	cw.markers++
 	m := cw.markers
-	tn := msg.GetTenant()
+	tn := msg.GetTenant().GetId()
 	receipt := StringValue(msg.GetReceipt())
 	var steps []Step
 	var settlements []Settlement

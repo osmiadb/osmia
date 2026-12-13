@@ -81,7 +81,7 @@ func TestAnInteractiveUpdateRaisesTheCounter(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createNumberedNotes))
 		insert := sqlStep("INSERT INTO notes (body) VALUES ('n') RETURNING id")
-		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: "t1"})
+		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("t1")})
 		checkResult(t, "the first INSERT", tx.run(t, insert), idColumn, int64Rows(1), true)
 		tx.run(t, sqlStep("UPDATE notes SET id = 40 WHERE id = 1"))
 		checkResult(t, "the INSERT after UPDATE SET id = 40", tx.run(t, insert), idColumn, int64Rows(41), true)

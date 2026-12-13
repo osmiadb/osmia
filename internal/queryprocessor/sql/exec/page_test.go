@@ -36,7 +36,7 @@ import (
 type pageTestTxn struct {
 	keys    map[string][]byte
 	cat     catalog.Reader
-	tenant  tenant.ID
+	tenant  tenant.Key
 	now     time.Time
 	nextNum uint64
 	// points counts the reads of one key, through Get and Lookup, by the
@@ -73,8 +73,8 @@ func (m *pageTestTxn) PutRow(key, value []byte, _ txn.Rows) { m.Put(key, value) 
 func (m *pageTestTxn) DeleteRow(key []byte, _ txn.Rows)     { m.Delete(key) }
 func (m *pageTestTxn) Wrote(_ []byte) bool                  { return false }
 func (m *pageTestTxn) Require(_ txn.Precondition)           {}
-func (m *pageTestTxn) Truncated(*catalog.Table, tenant.ID)  {}
-func (m *pageTestTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
+func (m *pageTestTxn) Truncated(*catalog.Table, tenant.Key) {}
+func (m *pageTestTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool {
 	return false
 }
 func (m *pageTestTxn) DeleteRange(lower, upper []byte) {
@@ -143,10 +143,10 @@ func (m *pageTestTxn) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string
 func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string) error {
 	return errors.New("the transaction of the test moves no consumer")
 }
-func (m *pageTestTxn) Emits() int                                            { return 0 }
-func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string) {}
-func (m *pageTestTxn) PurgeStreams(string)                                   {}
-func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)                { return 100, nil }
+func (m *pageTestTxn) Emits() int                                          { return 0 }
+func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, tenant.Key) {}
+func (m *pageTestTxn) PurgeStreams(tenant.Key)                             {}
+func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)              { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
 	m.nextNum++
 	return m.nextNum, nil
@@ -196,7 +196,7 @@ func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                 
 func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }
-func (m *pageTestTxn) Tenant() tenant.ID               { return m.tenant }
+func (m *pageTestTxn) Tenant() tenant.Key              { return m.tenant }
 func (m *pageTestTxn) Time() time.Time                 { return m.now }
 func (m *pageTestTxn) Catalog() catalog.Reader         { return m.cat }
 func (m *pageTestTxn) Cursor() (txn.ReadCursor, error) { return &pageTestCursor{m: m}, nil }
@@ -290,7 +290,7 @@ func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []typ
 		t.Fatalf("bind %q: %v", sql, err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(sql, parsed, paramSlots(params), tenant.ID{})
+	fp := QueryFingerprint(sql, parsed, paramSlots(params), tenant.Key{})
 	return p, fp
 }
 
@@ -479,10 +479,10 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 		if perr != nil {
 			t.Fatalf("parse %q: %v", sql, perr)
 		}
-		var tn tenant.ID
+		var tn tenant.Key
 		if hasTenant {
 			var err error
-			tn, err = tenant.Parse(tid, "tenant")
+			tn, err = tenant.ForBootstrap(tid)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -527,7 +527,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 	tbl := makePageTestTable(t)
 	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
-	acctSetup := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctSetup := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 
 	// Insert 150 rows x 512 KiB = ~75 MiB (> 64 MiB statement_memory limit).
 	// ORDER BY v DESC uses NoKeyOrder (bounded heap of page_size + 1 = 4 rows).
@@ -549,7 +549,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 
 	sql := "SELECT id, v, pad FROM t ORDER BY v DESC"
 	p, fp := compilePaginated(t, tbl, sql, nil)
-	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	sink := &pageStreamSink{}
 	toks, err := StreamPage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fp}, sink)
 	if err != nil {
@@ -567,7 +567,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 		t.Fatalf("expected non-empty next_page_token")
 	}
 	// Follow next_page_token and verify next 3 rows also succeed within memory bound.
-	acct2 := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct2 := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	sink2 := &pageStreamSink{}
 	if _, err := StreamPage(tx, acct2, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: toks.Next, Fingerprint: fp}, sink2); err != nil {
 		t.Fatalf("StreamPage page 2 failed: %v", err)
@@ -583,7 +583,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 	tbl := makePageTestTable(t)
 	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
-	acctSetup := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctSetup := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 
 	// Row id=3 has v=0, so 100/v causes DIVISION_BY_ZERO only when id=3 is returned.
 	for _, r := range [][2]int64{{1, 10}, {2, 20}, {3, 0}, {4, 40}, {5, 50}} {
@@ -606,7 +606,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 		"SELECT id, 100 / v FROM t ORDER BY pad",
 	} {
 		p, fp := compilePaginated(t, tbl, sql, nil)
-		acct1 := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct1 := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		res1, err := ExecutePage(tx, acct1, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Fingerprint: fp})
 		if err != nil {
 			t.Fatalf("%s page 1 failed: %v", sql, err)
@@ -615,7 +615,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 			t.Fatalf("%s page 1 rows = %v, want ids 1, 2", sql, res1.Rows)
 		}
 		// Page 2 includes id=3 (v=0) and must fail with DIVISION_BY_ZERO.
-		acct2 := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct2 := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		_, err = ExecutePage(tx, acct2, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: res1.NextPageToken, Fingerprint: fp})
 		var e *dberr.Error
 		if !errors.As(err, &e) || e.Reason() != reasons.DivisionByZero {
@@ -626,7 +626,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 	// Volatile expression uuidv7() shared between SELECT and ORDER BY evaluates once.
 	volSQL := "SELECT id, uuidv7() AS u FROM t ORDER BY u"
 	pVol, fpVol := compilePaginated(t, tbl, volSQL, nil)
-	acctVol := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctVol := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	resVol, err := ExecutePage(tx, acctVol, pVol, nil, &pageTestLeader{}, PageRequest{Size: 3, Fingerprint: fpVol})
 	if err != nil {
 		t.Fatalf("volatile ORDER BY failed: %v", err)
@@ -646,7 +646,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	tbl := makePageTestTable(t)
 	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
-	acctSetup := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctSetup := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 
 	// Insert 6 rows of 14 MiB each.
 	// Going prev from id=4 reverses 3 rows = 42 MiB:
@@ -672,7 +672,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 
 	// Token pointing before id=4 (prev_page_token): reverses rows 3, 2, 1 (42 MiB).
 	tok3 := encodePageToken(true, false, fp, []types.Value{types.Int64Value(4)})
-	acctOK := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctOK := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	resOK, err := ExecutePage(tx, acctOK, p, nil, &pageTestLeader{}, PageRequest{Size: 3, Token: tok3, Fingerprint: fp})
 	if err != nil {
 		t.Fatalf("ExecutePage prev 42 MiB failed (possible double-count): %v", err)
@@ -683,7 +683,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 
 	// Token pointing before id=6 with size 5 on 14 MiB rows hits the 64 MiB scan cutoff at 4 rows (56 MiB).
 	tok5 := encodePageToken(true, false, fp, []types.Value{types.Int64Value(6)})
-	acctCut := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctCut := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	resCut, err := ExecutePage(tx, acctCut, p, nil, &pageTestLeader{}, PageRequest{Size: 5, Token: tok5, Fingerprint: fp})
 	if err != nil {
 		t.Fatalf("ExecutePage prev cutoff failed: %v", err)
@@ -715,14 +715,14 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	pExp, fpExp := compilePaginated(t, tbl2, sqlExpand, nil)
 	tokExp := encodePageToken(true, false, fpExp, []types.Value{types.Int64Value(6)})
 
-	acctFailExec := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctFailExec := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	_, err = ExecutePage(tx2, acctFailExec, pExp, nil, &pageTestLeader{}, PageRequest{Size: 5, Token: tokExp, Fingerprint: fpExp})
 	var e *dberr.Error
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded || !strings.Contains(e.Error(), "working memory") {
 		t.Fatalf("ExecutePage prev 70 MiB err = %v, want SIZE_LIMIT_EXCEEDED(statement_memory)", err)
 	}
 
-	acctFailStream := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acctFailStream := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	_, err = StreamPage(tx2, acctFailStream, pExp, nil, &pageTestLeader{}, PageRequest{Size: 5, Token: tokExp, Fingerprint: fpExp}, &pageStreamSink{})
 	if !errors.As(err, &e) || e.Reason() != reasons.SizeLimitExceeded || !strings.Contains(e.Error(), "working memory") {
 		t.Fatalf("StreamPage prev 70 MiB err = %v, want SIZE_LIMIT_EXCEEDED(statement_memory)", err)
@@ -766,7 +766,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 		tbl := makeIndexedTable(t)
 		atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 		tx := newPageTestTxn(oneTable{t: tbl})
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 		insert := func(id, c, u int64) access.Row {
 			row, err := access.Encode(atbl, []types.Value{types.Int64Value(id), types.Int64Value(c), types.Int64Value(u)})
 			if err != nil {
@@ -828,7 +828,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			if pages > 10 {
 				t.Fatalf("bitmap forward pagination did not terminate after %d pages (last token %q)", pages, tok)
 			}
-			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp})
 			if err != nil {
 				t.Fatalf("page %d: %v", pages, err)
@@ -856,7 +856,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			if pages > 10 {
 				t.Fatalf("bitmap reverse pagination did not terminate after %d pages (last token %q)", pages, tok)
 			}
-			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp})
 			if err != nil {
 				t.Fatalf("page %d: %v", pages, err)
@@ -886,7 +886,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			if pages > 10 {
 				t.Fatalf("unique forward pagination did not terminate after %d pages (last token %q)", pages, tok)
 			}
-			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 1, Token: tok, Fingerprint: fp})
 			if err != nil {
 				t.Fatalf("page %d: %v", pages, err)
@@ -913,7 +913,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			if pages > 10 {
 				t.Fatalf("bitmap cutoff pagination did not terminate after %d pages (last token %q)", pages, tok)
 			}
-			acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+			acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 			res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: 1})
 			if err != nil {
 				t.Fatalf("page %d: %v", pages, err)

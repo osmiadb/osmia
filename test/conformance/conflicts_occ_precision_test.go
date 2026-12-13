@@ -64,7 +64,7 @@ func TestDropIndexWithConcurrentMatchingInsertPreventsPhantomRead(t *testing.T) 
 			connect.CodeAborted, "TX_CONFLICT", readMetadata("public.t", "INDEX", "k", "k", "t"))
 
 		// 2. Secondary bitmap INDEX on a TENANT KEY table.
-		txTen := cl.begin(t, &osmiav1.BeginTx{Tenant: "t1"})
+		txTen := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("t1")})
 		rTen := txTen.run(t, sqlStep("SELECT id FROM tt WHERE k = 7"))
 		if got := rowInt64s(rTen.GetRows().GetRows(), 0); !slices.Equal(got, []int64{1}) {
 			t.Fatalf("tenant SELECT before DROP INDEX = %v, want [1]", got)

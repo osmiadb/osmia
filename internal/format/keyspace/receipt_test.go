@@ -23,7 +23,7 @@ func FuzzReceipt(f *testing.F) {
 		r := keyspace.Receipt{Kind: keyspace.ReceiptKind(kind), ObjectID: object, SeekEpoch: epoch, Token: token}
 		copy(r.EventID[:], rawID)
 		if hasTenant {
-			r.Tenant = keyspace.ForTenant(tid)
+			r.Tenant = keyspace.ForTenant(testTenantType, tid)
 		}
 		s, err := keyspace.EncodeReceipt(r)
 		valid := (kind == 1 || kind == 2) && (!hasTenant || tid != "")
@@ -72,7 +72,7 @@ func FuzzReceipt(f *testing.F) {
 // receiptBytes returns the bytes of a receipt with a tenant.
 func receiptBytes(t *testing.T) []byte {
 	t.Helper()
-	s, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 9, EventID: [16]byte{1, 2, 3}, Token: 77, Tenant: keyspace.ForTenant("tenant-a")})
+	s, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 9, EventID: [16]byte{1, 2, 3}, Token: 77, Tenant: keyspace.ForTenant(testTenantType, "tenant-a")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func withCRC(body []byte) string {
 
 // The CRC catches every change of one bit and every cut, and a receipt with
 // a right CRC still fails when its version, kind, or flags have no meaning,
-// or its tenant ID does not agree with its flags.
+// or its tenant type ID or tenant ID does not agree with its flags.
 func TestABrokenReceiptDoesNotDecode(t *testing.T) {
 	good := receiptBytes(t)
 	for i := range len(good) * 8 {
@@ -112,23 +112,36 @@ func TestABrokenReceiptDoesNotDecode(t *testing.T) {
 		b[at] = v
 		return b
 	}
-	noTenant := append(append([]byte(nil), body[:42]...), 0)
-	urlOnly := withCRC(append(append([]byte(nil), body[:42]...), 1, 0xfb, 0xff, 0xfe))
+	// The tenant type ID is at the bytes 1 to 8, the kind at the byte 9, and
+	// the flags at the byte 50.
+	if got := binary.BigEndian.Uint64(body[1:9]); got != testTenantType {
+		t.Fatalf("the receipt has the tenant type ID %d after its version, want %d", got, testTenantType)
+	}
+	withType := func(b []byte, typeID uint64) []byte {
+		b = append([]byte(nil), b...)
+		binary.BigEndian.PutUint64(b[1:9], typeID)
+		return b
+	}
+	noTenant := append(withType(body[:50], 0), 0)
+	urlOnly := withCRC(append(withType(body[:50], 0), 1, 0xfb, 0xff, 0xfe))
 	if !strings.ContainsAny(urlOnly, "-_") {
 		t.Fatalf("the receipt %q has no character of base64url alone", urlOnly)
 	}
 	for name, s := range map[string]string{
-		"version 2":                    withCRC(change(0, 2)),
-		"kind 0":                       withCRC(change(1, 0)),
-		"kind 3":                       withCRC(change(1, 3)),
-		"a flag with no meaning":       withCRC(change(42, 0x03)),
-		"a tenant ID and no flag":      withCRC(change(42, 0)),
-		"the flag and no tenant ID":    withCRC(append(append([]byte(nil), body[:42]...), 1)),
-		"padding":                      base64.RawURLEncoding.EncodeToString(good) + "=",
-		"standard base64":              strings.NewReplacer("-", "+", "_", "/").Replace(urlOnly),
-		"a newline":                    withCRC(noTenant) + "\n",
-		"the empty string":             "",
-		"a receipt with trailing data": base64.RawURLEncoding.EncodeToString(append(append([]byte(nil), good...), 0)),
+		"version 2":                         withCRC(change(0, 2)),
+		"kind 0":                            withCRC(change(9, 0)),
+		"kind 3":                            withCRC(change(9, 3)),
+		"a flag with no meaning":            withCRC(change(50, 0x03)),
+		"a tenant ID and no flag":           withCRC(withType(change(50, 0), 0)),
+		"a tenant type ID and no flag":      withCRC(append(append([]byte(nil), body[:50]...), 0)),
+		"the flag and the tenant type ID 0": withCRC(withType(body, 0)),
+		"a tenant type ID above the bound":  withCRC(withType(body, keyspace.MaxTenantTypeID)),
+		"the flag and no tenant ID":         withCRC(append(append([]byte(nil), body[:50]...), 1)),
+		"padding":                           base64.RawURLEncoding.EncodeToString(good) + "=",
+		"standard base64":                   strings.NewReplacer("-", "+", "_", "/").Replace(urlOnly),
+		"a newline":                         withCRC(noTenant) + "\n",
+		"the empty string":                  "",
+		"a receipt with trailing data":      base64.RawURLEncoding.EncodeToString(append(append([]byte(nil), good...), 0)),
 	} {
 		if _, err := keyspace.DecodeReceipt(s); !errors.Is(err, keyspace.ErrReceipt) {
 			t.Errorf("%s: the receipt decodes: %v", name, err)
@@ -144,8 +157,9 @@ func TestABrokenReceiptDoesNotDecode(t *testing.T) {
 func TestAReceiptKeepsItsFields(t *testing.T) {
 	for _, r := range []keyspace.Receipt{
 		{Kind: keyspace.ReceiptScheduled, ObjectID: 1, EventID: [16]byte{0xff}, Token: math.MaxUint64},
-		{Kind: keyspace.ReceiptDelivery, ObjectID: math.MaxUint64, SeekEpoch: 3, Tenant: keyspace.ForTenant("t")},
-		{Kind: keyspace.ReceiptScheduled, Tenant: keyspace.ForTenant(strings.Repeat("x", 128))},
+		{Kind: keyspace.ReceiptDelivery, ObjectID: math.MaxUint64, SeekEpoch: 3, Tenant: keyspace.ForTenant(testTenantType, "t")},
+		{Kind: keyspace.ReceiptScheduled, Tenant: keyspace.ForTenant(testTenantType, strings.Repeat("x", 128))},
+		{Kind: keyspace.ReceiptDelivery, Tenant: keyspace.ForTenant(keyspace.MaxTenantTypeID-1, "t")},
 	} {
 		s, err := keyspace.EncodeReceipt(r)
 		if err != nil {
@@ -158,7 +172,10 @@ func TestAReceiptKeepsItsFields(t *testing.T) {
 			t.Errorf("DecodeReceipt(%q) = %+v, %v, want %+v", s, got, err, r)
 		}
 	}
-	if _, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, Tenant: keyspace.ForTenant("")}); err == nil {
+	if _, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, Tenant: keyspace.ForTenant(testTenantType, "")}); err == nil {
 		t.Error("EncodeReceipt took a tenant with an empty tenant ID")
+	}
+	if _, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, Tenant: keyspace.ForTenant(keyspace.MaxTenantTypeID, "t")}); err == nil {
+		t.Error("EncodeReceipt took a tenant with a tenant type ID at the bound")
 	}
 }

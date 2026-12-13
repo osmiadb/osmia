@@ -71,5 +71,5 @@ func wantReason(t *testing.T, what string, err error, want reasons.Error) {
 
 // statementAccount returns the account of a statement that never stops.
 func statementAccount(*testing.T) *account.Statement {
-	return account.NewRequest(context.Background(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	return account.NewRequest(context.Background(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 }

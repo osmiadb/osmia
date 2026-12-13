@@ -42,7 +42,7 @@ func (c streamAndTable) Descriptor(id catalog.ObjectID) (catalog.Descriptor, boo
 // bindScheduled binds sql on a catalog with the Stream ev and the table t,
 // as a statement of a request with the tenant ID tn, a Query when query is
 // true.
-func bindScheduled(t *testing.T, sql string, tn tenant.ID, query bool) (Statement, error) {
+func bindScheduled(t *testing.T, sql string, tn tenant.Key, query bool) (Statement, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
@@ -59,18 +59,18 @@ func bindScheduled(t *testing.T, sql string, tn tenant.ID, query bool) (Statemen
 // function. It reads the events of the tenant of the request, or of every
 // tenant in a Query without a tenant ID, as FROM <stream> does.
 func TestScheduledEventsReadsTheStreamThatItsArgumentNames(t *testing.T) {
-	acme, err := tenant.Of(types.StringValue("acme"), "")
+	acme, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		sql   string
-		tn    tenant.ID
+		tn    tenant.Key
 		query bool
 		every bool
 	}{
-		{"SELECT * FROM scheduled_events(ev)", tenant.ID{}, true, true},
-		{"SELECT x.receipt, x.seq FROM scheduled_events(public.ev) AS x", tenant.ID{}, false, false},
+		{"SELECT * FROM scheduled_events(ev)", tenant.Key{}, true, true},
+		{"SELECT x.receipt, x.seq FROM scheduled_events(public.ev) AS x", tenant.Key{}, false, false},
 		{"SELECT scheduled_events.receipt FROM scheduled_events(ev)", acme, true, false},
 	} {
 		st, err := bindScheduled(t, c.sql, c.tn, c.query)
@@ -110,7 +110,7 @@ func TestTheArgumentOfScheduledEventsIsTheNameOfAStream(t *testing.T) {
 		{"SELECT 1 FROM scheduled_events(ev, ev)", reasons.SqlSyntax},
 		{"SELECT 1 FROM scheduled_events()", reasons.SqlSyntax},
 	} {
-		if _, err := bindScheduled(t, c.sql, tenant.ID{}, false); reasonOf(err) != c.want {
+		if _, err := bindScheduled(t, c.sql, tenant.Key{}, false); reasonOf(err) != c.want {
 			t.Errorf("%s: %v, want %v", c.sql, err, c.want)
 		}
 	}

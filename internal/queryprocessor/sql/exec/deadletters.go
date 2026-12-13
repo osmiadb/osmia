@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 func init() { register((*run).deadLetterScan) }
@@ -55,12 +56,12 @@ func deadLetterTenant(n *plan.DeadLetterScan, left []types.Value, env *bind.Env)
 		case v.IsNull() || v.Kind() != types.String:
 			return false, keyspace.Tenant{}, false
 		}
-		return false, keyspace.ForTenant(v.AsString()), true
+		return false, keyspace.ForTenant(tenant.BootstrapTypeID, v.AsString()), true
 	case s.Every:
 		return true, keyspace.Tenant{}, true
 	}
 	if id, has := s.Tenant.Get(); has {
-		return false, keyspace.ForTenant(id), true
+		return false, keyspace.ForTenant(s.Tenant.TypeID(), id), true
 	}
 	return false, keyspace.NoTenant(), true
 }

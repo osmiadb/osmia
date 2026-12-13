@@ -263,10 +263,10 @@ func (p *planner) consumerOp(rng *rand.Rand) txOp {
 // tenant of tenants, on the shard of the first of them.
 func floodTenant(tenants []string) string {
 	sm := shardmap.Default()
-	shard := sm.ShardForTenant(tenants[0])
+	shard := sm.ShardForTenant(tenantType, tenants[0])
 	for i := 0; ; i++ {
 		tn := fmt.Sprintf("flood-%d", i)
-		if sm.ShardForTenant(tn) == shard && !slices.Contains(tenants, tn) {
+		if sm.ShardForTenant(tenantType, tn) == shard && !slices.Contains(tenants, tn) {
 			return tn
 		}
 	}

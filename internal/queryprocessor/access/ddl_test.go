@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 func TestTheSpansOfATableBeginWithTheTagOfTheirKindAndTheTableID(t *testing.T) {
@@ -117,7 +118,7 @@ func TestPurgeTenantBuildsTheSpansOfItsTenantInEachTableWithATenantColumn(t *tes
 	if len(spans) != 7 {
 		t.Fatalf("PURGE TENANT built %d spans, want 7: the idempotency keys, plus table_row, row_id_map, and row_id_counter for each of the two tenanted tables", len(spans))
 	}
-	idempotency, err := keyspace.IdempotencyKeySpan(keyspace.ForTenant("7").Scope())
+	idempotency, err := keyspace.IdempotencyKeySpan(keyspace.ForTenant(tenant.BootstrapTypeID, "7").Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,17 +183,17 @@ func TestTheDeletesOfATenantHoldTheEntriesOfItsRows(t *testing.T) {
 	rowIDCounters := map[string][]byte{}
 	rowIDMaps := map[string][]byte{}
 	for _, tn := range []string{"t1", "t2"} {
-		key, err := keyspace.AutoIncrementKey(9, 1, keyspace.ForTenant(tn))
+		key, err := keyspace.AutoIncrementKey(9, 1, keyspace.ForTenant(tenant.BootstrapTypeID, tn))
 		if err != nil {
 			t.Fatal(err)
 		}
 		counters[tn] = key
-		rc, err := keyspace.RowIdCounterKey(9, keyspace.ForTenant(tn))
+		rc, err := keyspace.RowIdCounterKey(9, keyspace.ForTenant(tenant.BootstrapTypeID, tn))
 		if err != nil {
 			t.Fatal(err)
 		}
 		rowIDCounters[tn] = rc
-		rm, err := keyspace.RowIdMapKey(9, keyspace.ForTenant(tn), 1)
+		rm, err := keyspace.RowIdMapKey(9, keyspace.ForTenant(tenant.BootstrapTypeID, tn), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -211,9 +212,9 @@ func TestTheDeletesOfATenantHoldTheEntriesOfItsRows(t *testing.T) {
 		}
 		entries := 0
 		for _, k := range entryKeysIn(&m.memTxn, tbl) {
-			_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(k), true)
+			_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(k), tenant.BootstrapTypeID)
 			if err != nil {
-				_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix([]byte(k), true)
+				_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix([]byte(k), tenant.BootstrapTypeID)
 			}
 			if err != nil {
 				t.Fatal(err)

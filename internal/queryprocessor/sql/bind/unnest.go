@@ -53,7 +53,7 @@ type DeadLetters struct {
 	// Tenant is the tenant ID of the transaction, or the zero ID when it has
 	// none. Every is true when the statement reads the DLQ of every tenant:
 	// a Query without a tenant ID.
-	Tenant tenant.ID
+	Tenant tenant.Key
 	Every  bool
 	// As is the name of the item of FROM: the name that AS gives, or else
 	// dead_letters. It is empty for the DLQ that a REDRIVE or a DELETE FROM

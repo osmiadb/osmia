@@ -94,7 +94,7 @@ func pageTestTable(t *testing.T) Table {
 
 func TestScanReversePrimaryAndUnique(t *testing.T) {
 	tx := newPageMemTxn()
-	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	tbl := pageTestTable(t)
 
 	for _, r := range [][]types.Value{
@@ -138,7 +138,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 
 func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx := newPageMemTxn()
-	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 	tbl := pageTestTable(t)
 
 	for i := int64(1); i <= 5; i++ {

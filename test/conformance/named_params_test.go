@@ -110,7 +110,7 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 				return got
 			}
 			queryIn := func(tenant, sql string) outcome {
-				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Tenant: tenant})
+				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Tenant: tenantKey(tenant)})
 				return got
 			}
 			startJob := func(tenant, sql string) outcome {

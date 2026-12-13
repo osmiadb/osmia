@@ -151,7 +151,7 @@ func TestDrainWaitsForAnInteractiveTransactionInProgress(t *testing.T) {
 		if len(drained) != 0 {
 			t.Fatal("Drain returned while an interactive transaction is in progress")
 		}
-		err := l.Transaction(t.Context(), Begin{Tenant: tenant.ID{}}, func(*Interactive) (End, error) {
+		err := l.Transaction(t.Context(), Begin{Tenant: tenant.Key{}}, func(*Interactive) (End, error) {
 			t.Error("Transaction called its function after Drain began")
 			return Rollback, nil
 		})

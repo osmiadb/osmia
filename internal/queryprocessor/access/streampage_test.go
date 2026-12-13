@@ -74,7 +74,7 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 }
 
 func pageStatement(t *testing.T) *account.Statement {
-	return account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
+	return account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
 }
 
 // pageOf reads a page with ScanStreamPage, ending it with a lookahead after
@@ -148,7 +148,7 @@ func TestScanStreamPageLookaheadIsNotCounted(t *testing.T) {
 // up to the key that it touched last: the lookahead, the last event before a
 // cut off, or the end of the range.
 func TestScanStreamPageRecordsTheTouchedSpan(t *testing.T) {
-	kt := keyspace.ForTenant("a")
+	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "a")
 	key := func(seq uint64) []byte {
 		k, err := keyspace.StreamBySeqKey(pageStreamID, kt, seq)
 		if err != nil {
@@ -250,7 +250,7 @@ func scheduledStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base ui
 	for seq := uint64(1); seq <= 6; seq++ {
 		at, visible := int64(seq)*100, scheduledVisibleAt[seq]
 		id := scheduledEventID(seq)
-		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at, Type: "s", HasTenant: has, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
+		e := logentry.StreamEvent{EventID: id, Seq: seq, EmittedAt: at, VisibleAt: at, Type: "s", HasTenant: has, TenantTypeID: tenant.BootstrapTypeID, Tenant: tid, Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}}, Payload: bytes.Repeat([]byte{'p'}, payloadBytes)}
 		data, err := logentry.EncodeStreamEvent(e)
 		if err != nil {
 			t.Fatal(err)
@@ -362,7 +362,7 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 // A scheduled event has the times of its key by event ID, and the receipt
 // that the token of that key and its tenant give.
 func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
-	kt := keyspace.ForTenant("acme")
+	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "acme")
 	tx, s := newScheduledTxn(t, 1, kt)
 	var rows [][]types.Value
 	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Tenant: kt}, func(values []types.Value) error {
@@ -396,7 +396,7 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 // last event before a cut off, or the end of the range. A boundary of
 // visible_at and seq orders the events of one visible_at by seq.
 func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
-	kt := keyspace.ForTenant("a")
+	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "a")
 	key := func(seq uint64) []byte {
 		k, err := keyspace.StreamSchedByTimeKey(pageStreamID, kt, scheduledVisibleAt[seq], seq)
 		if err != nil {
@@ -451,7 +451,7 @@ func TestScanScheduledPageRecordsTheTouchedSpan(t *testing.T) {
 // the read of the range that it read. A read of every tenant reads the
 // events of each tenant with scheduled events.
 func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
-	a, none := keyspace.ForTenant("a"), keyspace.NoTenant()
+	a, none := keyspace.ForTenant(tenant.BootstrapTypeID, "a"), keyspace.NoTenant()
 	span := func(s keyspace.Span, err error) keyspace.Span {
 		t.Helper()
 		if err != nil {
@@ -501,7 +501,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 		})
 	}
 
-	tx, s := newScheduledTxn(t, 1, a, none, keyspace.ForTenant("b"))
+	tx, s := newScheduledTxn(t, 1, a, none, keyspace.ForTenant(tenant.BootstrapTypeID, "b"))
 	got := map[string][]uint64{}
 	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
 		tenant := "none"

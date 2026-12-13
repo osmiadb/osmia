@@ -60,7 +60,7 @@ func settleOf(t *testing.T, c Consumer, d commitrequest.Delivery, action commitr
 		t.Fatal(err)
 	}
 	return commitrequest.ConsumerSettle{
-		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 		Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason,
 	}
 }
@@ -161,7 +161,7 @@ func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
 	checkBound(t, e, "a REDRIVE ahead of the backfill", redrive.MaxWrites, redrive)
 	del := e.deleteOf(t, c, ds[n-3])
 	checkBound(t, e, "a deletion ahead of the backfill", del.MaxWrites, del)
-	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(longTenant))
+	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, longTenant))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			op := commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 				Action: action, HasDelay: action == commitrequest.SettleNak, HasReason: reason != "", Reason: reason,
 			}
 			bound, err := op.MaxWrites(workQueue)
@@ -281,7 +281,7 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.mustCommit(t, commitrequest.ConsumerSettle{
-				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+				Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 				Action: commitrequest.SettleTerm, HasReason: true, Reason: longReason,
 			})
 		}

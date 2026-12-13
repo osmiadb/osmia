@@ -15,10 +15,10 @@ type dlqOp func(items []commitrequest.DeadLetter) interface{ MaxWrites() (int, e
 
 var dlqOps = map[string]dlqOp{
 	"redrive": func(items []commitrequest.DeadLetter) interface{ MaxWrites() (int, error) } {
-		return commitrequest.ConsumerRedrive{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "acme", Items: items}
+		return commitrequest.ConsumerRedrive{Stream: 1, Consumer: 2, HasTenant: true, TenantTypeID: testTenantType, Tenant: "acme", Items: items}
 	},
 	"delete": func(items []commitrequest.DeadLetter) interface{ MaxWrites() (int, error) } {
-		return commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "acme", Items: items}
+		return commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: 2, HasTenant: true, TenantTypeID: testTenantType, Tenant: "acme", Items: items}
 	},
 }
 
@@ -47,8 +47,8 @@ func TestTheBoundOfADLQOperationGrowsWithItsEvents(t *testing.T) {
 // The bound fails for a tenant ID that a key cannot hold.
 func TestTheBoundOfADLQOperationRefusesATenantThatNoKeyHolds(t *testing.T) {
 	for name, op := range map[string]interface{ MaxWrites() (int, error) }{
-		"redrive": commitrequest.ConsumerRedrive{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "a\x00b"},
-		"delete":  commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "a\x00b"},
+		"redrive": commitrequest.ConsumerRedrive{Stream: 1, Consumer: 2, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a\x00b"},
+		"delete":  commitrequest.ConsumerDeleteDLQ{Stream: 1, Consumer: 2, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a\x00b"},
 	} {
 		if _, err := op.MaxWrites(); err == nil {
 			t.Errorf("%s: the bound of a tenant ID with the byte 0 has no error", name)
@@ -63,7 +63,7 @@ func TestTheBoundOfADLQOperationRefusesATenantThatNoKeyHolds(t *testing.T) {
 func TestTheBoundOfASeekCountsItsEvents(t *testing.T) {
 	bound := func(tenant string) int {
 		t.Helper()
-		n, err := commitrequest.ConsumerSeek{Stream: 1, Consumer: 2, HasTenant: true, Tenant: tenant, To: commitrequest.SeekEarliest}.MaxWrites()
+		n, err := commitrequest.ConsumerSeek{Stream: 1, Consumer: 2, HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, To: commitrequest.SeekEarliest}.MaxWrites()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -73,7 +73,10 @@ func TestTheBoundOfASeekCountsItsEvents(t *testing.T) {
 	if short <= 0 || long-short <= commitrequest.MaxSeekEvents {
 		t.Errorf("the bounds of a SEEK of the tenant IDs a and ab are %d and %d, want a step of more than %d", short, long, commitrequest.MaxSeekEvents)
 	}
-	if _, err := (commitrequest.ConsumerSeek{Stream: 1, Consumer: 2, HasTenant: true, Tenant: "a\x00b"}).MaxWrites(); err == nil {
+	if _, err := (commitrequest.ConsumerSeek{Stream: 1, Consumer: 2, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a\x00b"}).MaxWrites(); err == nil {
 		t.Error("the bound of a SEEK of a tenant ID with the byte 0 has no error")
 	}
 }
+
+// testTenantType is the tenant type ID of the tenants of the tests.
+const testTenantType uint64 = 1

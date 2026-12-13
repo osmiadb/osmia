@@ -380,7 +380,7 @@ func TestGroupByCompositeLinkAndSharedLinkAccess(t *testing.T) {
 	}
 
 	// SHARED -> SHARED allowed in tenanted Query; SHARED -> non-SHARED rejected in tenanted Query and allowed without tenant.
-	tn, err := tenant.Parse("tenant-1", "test")
+	tn, err := tenant.ForBootstrap("tenant-1")
 	if err != nil {
 		t.Fatal(err)
 	}

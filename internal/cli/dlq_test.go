@@ -52,7 +52,7 @@ var limitRE = regexp.MustCompile(` LIMIT ([0-9]+)$`)
 
 func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: req.GetTenant(), tag: req.GetTag()})
+	f.calls = append(f.calls, dlqCall{rpc: "Query", sql: req.GetSql(), tenant: req.GetTenant().GetId(), tag: req.GetTag()})
 	f.mu.Unlock()
 	return stream.Send(&osmiav1.QueryResponse{Rows: f.rows})
 }
@@ -60,7 +60,7 @@ func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osm
 func (f *fakeDLQ) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	st := req.GetSteps()[0]
 	f.mu.Lock()
-	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: req.GetTenant(), tag: req.GetTag(), params: st.GetParams()})
+	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: req.GetTenant().GetId(), tag: req.GetTag(), params: st.GetParams()})
 	f.execs++
 	n := f.execs
 	f.mu.Unlock()

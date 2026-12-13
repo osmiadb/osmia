@@ -429,6 +429,7 @@ type Delivered struct {
 	EmittedAt    time.Time
 	Type         string
 	HasTenant    bool
+	TenantTypeID uint64
 	Tenant       string
 	DeliverCount uint64
 	RedriveCount uint64
@@ -803,7 +804,7 @@ func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) 
 		}
 		out = append(out, Delivered{
 			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: time.UnixMicro(d.EmittedAt).UTC(), Type: d.Type,
-			HasTenant: d.HasTenant, Tenant: d.Tenant, DeliverCount: d.DeliverCount, RedriveCount: d.RedriveCount,
+			HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, DeliverCount: d.DeliverCount, RedriveCount: d.RedriveCount,
 			Headers: ev.Headers, Payload: ev.Payload, OrderingKey: d.OrderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
 		})
 	}
@@ -950,7 +951,7 @@ func settleReceipt(s string) (r keyspace.Receipt, ok bool) {
 		return keyspace.Receipt{}, false
 	}
 	if id, has := r.Tenant.ID(); has {
-		if _, err := tenant.Parse(id, "the tenant of the receipt"); err != nil {
+		if _, err := tenant.Parse(r.Tenant.TypeID(), "", id, "the tenant of the receipt"); err != nil {
 			return keyspace.Receipt{}, false
 		}
 	}
@@ -972,7 +973,7 @@ func (n *Node) receiptShard(r keyspace.Receipt) (*shardUnit, error) {
 	if !has {
 		return n.global, nil
 	}
-	sh, err := n.router.ShardForTenant(id)
+	sh, err := n.router.ShardForTenant(r.Tenant.TypeID(), id)
 	if err != nil {
 		return nil, err
 	}
@@ -995,9 +996,9 @@ func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) err
 	var op commitrequest.StreamOp
 	switch {
 	case r.Kind == keyspace.ReceiptScheduled && a.Kind == SettleCancel:
-		op = commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tn, EventID: r.EventID, Token: r.Token}
+		op = commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tn, EventID: r.EventID, Token: r.Token}
 	case r.Kind == keyspace.ReceiptScheduled && a.Kind == SettleExtend:
-		op = commitrequest.StreamExtend{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tn, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
+		op = commitrequest.StreamExtend{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tn, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
 	case r.Kind == keyspace.ReceiptDelivery && a.Kind != SettleCancel:
 		stream, ok, err := n.consumerStream(sh, r.ObjectID)
 		if err != nil {
@@ -1007,7 +1008,7 @@ func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) err
 			return adjudicatorReceiptInvalid()
 		}
 		s := commitrequest.ConsumerSettle{
-			Stream: stream, Consumer: r.ObjectID, HasTenant: has, Tenant: tn, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Stream: stream, Consumer: r.ObjectID, HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tn, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 			HasReason: a.HasReason, Reason: a.Reason,
 		}
 		switch a.Kind {

@@ -116,7 +116,7 @@ func (c *client) checkTx(t *testing.T, tenant, sql string, columns []*osmiav1.Co
 // record the call.
 func (c *client) queryNotRecorded(t *testing.T, tenant, sql string, params ...*osmiav1.Value) []*osmiav1.Row {
 	t.Helper()
-	stream, err := c.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenant})
+	stream, err := c.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenantKey(tenant)})
 	if err != nil {
 		t.Fatalf("Query of %s: %v", sql, err)
 	}

@@ -120,7 +120,7 @@ func rowKey(t *catalog.Table, kt keyspace.Tenant, pk []types.Value) ([]byte, err
 // is the one place that gives the tenant part of a key, so the part agrees
 // with the definition. It fails when t has a tenant column and id is the
 // zero ID.
-func keyTenant(t *catalog.Table, id tenant.ID) (keyspace.Tenant, error) {
+func keyTenant(t *catalog.Table, id tenant.Key) (keyspace.Tenant, error) {
 	if !t.HasTenant() {
 		return keyspace.NoTenant(), nil
 	}
@@ -128,7 +128,7 @@ func keyTenant(t *catalog.Table, id tenant.ID) (keyspace.Tenant, error) {
 	if !ok {
 		return keyspace.Tenant{}, fmt.Errorf("encode the key of a row of the table %d: the table has a tenant column, and the row has no tenant ID", t.ID)
 	}
-	return keyspace.ForTenant(s), nil
+	return keyspace.ForTenant(t.TenantTypeID(), s), nil
 }
 
 // rowTenant returns the tenant ID of the row row of t, which has a value for
@@ -136,19 +136,19 @@ func keyTenant(t *catalog.Table, id tenant.ID) (keyspace.Tenant, error) {
 // zero ID when t has no tenant column. It fails with INVALID_VALUE when the
 // value breaks the rule of tenant IDs, and fails when the value does not fit
 // the column. name is the name of the table, for the error.
-func rowTenant(t *catalog.Table, name string, row []types.Value) (tenant.ID, error) {
+func rowTenant(t *catalog.Table, name string, row []types.Value) (tenant.Key, error) {
 	if !t.HasTenant() {
-		return tenant.ID{}, nil
+		return tenant.Key{}, nil
 	}
 	pos, found := t.ColumnIndex(t.TenantColumn)
 	if !found {
-		return tenant.ID{}, fmt.Errorf("the table %d has the tenant column ID %d, which is no column of the table", t.ID, t.TenantColumn)
+		return tenant.Key{}, fmt.Errorf("the table %d has the tenant column ID %d, which is no column of the table", t.ID, t.TenantColumn)
 	}
 	c := t.Columns[pos]
 	if err := checkValue(t, c, row[pos]); err != nil {
-		return tenant.ID{}, fmt.Errorf("encode a row: %w", err)
+		return tenant.Key{}, fmt.Errorf("encode a row: %w", err)
 	}
-	return tenant.Of(row[pos], "the tenant column "+c.Name+" of a row of the table "+name)
+	return tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, row[pos], "the tenant column "+c.Name+" of a row of the table "+name)
 }
 
 // tenantSpans returns the spans of the keys of the rows of the tenant id in
@@ -157,7 +157,7 @@ func rowTenant(t *catalog.Table, name string, row []types.Value) (tenant.ID, err
 // rows: one span for the rows, then one for each index, one for each unique
 // constraint, and one for each key of a REF column. It fails when t
 // has no tenant column, or id is the zero ID.
-func tenantSpans(t *catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
+func tenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	if !t.HasTenant() {
 		return nil, fmt.Errorf("the spans of a tenant of the table %d: the table has no tenant column", t.ID)
 	}
@@ -413,7 +413,7 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	if d.err != nil {
 		return nil, d.err
 	}
-	id, kt, values, err := keyspace.DecodeTableRowKey(key, t.HasTenant(), d.kinds)
+	id, kt, values, err := keyspace.DecodeTableRowKey(key, t.TenantTypeID(), d.kinds)
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: %w", t.ID, err)
 	}
@@ -431,7 +431,7 @@ func (d *rowDecoder) decodeKey(t *catalog.Table, key []byte) ([]types.Value, err
 	}
 	c := t.Columns[d.tenant]
 	s, _ := kt.ID()
-	tid, err := tenant.Parse(s, "the tenant ID of the key")
+	tid, err := tenant.ForBootstrap(s)
 	if err != nil {
 		return nil, fmt.Errorf("decode the key of a row of the table %d: the tenant ID breaks the rule of tenant IDs", t.ID)
 	}
@@ -555,7 +555,7 @@ func (tbl Table) EncodeRowWithID(row []types.Value, rowID uint64) (key, value []
 
 // encodeRow returns the key and the value of the row row of t, whose tenant
 // ID is id, from rowTenant.
-func encodeRow(t *catalog.Table, id tenant.ID, row []types.Value) (key, value []byte, err error) {
+func encodeRow(t *catalog.Table, id tenant.Key, row []types.Value) (key, value []byte, err error) {
 	pk, err := primaryKeyOf(t, row)
 	if err != nil {
 		return nil, nil, err

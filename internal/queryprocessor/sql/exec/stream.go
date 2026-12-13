@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -80,13 +81,13 @@ func streamRange(n *plan.StreamScan, left []types.Value, env *bind.Env) (rng acc
 		case v.IsNull() || v.Kind() != types.String:
 			return rng, false, nil
 		default:
-			rng.Tenant = keyspace.ForTenant(v.AsString())
+			rng.Tenant = keyspace.ForTenant(tenant.BootstrapTypeID, v.AsString())
 		}
 	case s.Every:
 		rng.Every = true
 	default:
 		if id, ok := s.Tenant.Get(); ok {
-			rng.Tenant = keyspace.ForTenant(id)
+			rng.Tenant = keyspace.ForTenant(s.Tenant.TypeID(), id)
 		}
 	}
 	if rng.Every {
@@ -195,8 +196,7 @@ func (r *run) createStream(p *plan.CreateStream) (Result, error) {
 func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 	s := p.Stream
 	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
-	tid, has := s.Tenant.Get()
-	r.tx.TruncateStream(s.Def.ID, s.Name, has, tid)
+	r.tx.TruncateStream(s.Def.ID, s.Name, s.Tenant)
 	access.WroteStream(r.tx, s.StreamRef)
 	return Result{}, nil
 }
@@ -285,7 +285,7 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 		return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the TYPE of the event is NULL; an event has a TYPE")
 	}
 	e.Type = typ.AsString()
-	e.HasTenant, e.Tenant = access.EventTenant(p.Stream.StreamRef)
+	e.HasTenant, e.TenantTypeID, e.Tenant = access.EventTenant(p.Stream.StreamRef)
 	if p.HasOrderingKey {
 		if v := next(); !v.IsNull() {
 			e.HasOrderingKey, e.OrderingKey = true, v.AsString()
@@ -492,10 +492,10 @@ func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if err := checkEventName(name); err != nil {
 		return Result{}, err
 	}
-	has, tenant := access.EventTenant(s.StreamRef)
+	has, typeID, tenant := access.EventTenant(s.StreamRef)
 	tn := keyspace.NoTenant()
 	if has {
-		tn = keyspace.ForTenant(tenant)
+		tn = keyspace.ForTenant(typeID, tenant)
 	}
 	canceled, err := r.tx.CancelNamed(s.Def.ID, s.Name, tn, name)
 	if err != nil || !canceled {

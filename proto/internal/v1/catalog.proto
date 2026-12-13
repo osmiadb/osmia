@@ -38,6 +38,11 @@ message TypeDescriptor {
   // The table columns that use this nominal type (including inside Nullable,
   // Array, Struct, or Map), in the order of their table IDs and then column IDs.
   repeated TypeUser users = 2;
+  // Whether the type is a tenant type.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  bool is_tenant = 3;
 }
 
 // TypeUser is a table column that uses a nominal type.
@@ -107,6 +112,12 @@ message TableDescriptor {
   //
   // Skip: as tenant_column_id.
   repeated IncomingTableLink incoming_table_links = 19;
+  // The object ID of the tenant type of the tenant column, or 0 when the
+  // table has no tenant column, or its tenant column is not of a declared
+  // tenant type.
+  //
+  // Skip: as tenant_column_id.
+  uint64 tenant_type_id = 20;
 }
 
 // LinkDescriptor is a table-level LINK definition on a standard table.
@@ -122,6 +133,12 @@ message LinkDescriptor {
   uint64 target_table_id = 4;
   string target_schema = 5;
   string target_name = 6;
+  // Whether the link is ENFORCED: a write checks that the target row
+  // exists.
+  //
+  // Skip: as TableDescriptor.tenant_column_id, because the State Machine
+  // never reads a descriptor.
+  bool enforced = 7;
 }
 
 // IncomingTableLink is a table-level LINK of a table that points to the table

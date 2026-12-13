@@ -9,7 +9,7 @@
 //
 // # Shards
 //
-// A node runs 10 shards: "meta" (catalog, auth, and ShardMap), "shard_0"
+// A node runs 10 shards: "meta" (catalog, auth, and ShardMap), "global"
 // (global shared tables and tenantless events), and "shard_1".."shard_8"
 // (tenant Data Shards). All 10 shards share one CommitLog, one kv.Pool, and
 // one catalog.Versions cache, while each shard owns an independent State
@@ -159,7 +159,7 @@ const (
 )
 
 // AllShardIDs returns the canonical 10 shard IDs of a node in deterministic
-// order: "meta", "shard_0", "shard_1".."shard_8".
+// order: "meta", "global", "shard_1".."shard_8".
 func AllShardIDs() []string {
 	data := shardmap.DefaultDataShardIDs()
 	ids := make([]string, 0, 2+len(data))
@@ -250,7 +250,7 @@ type Node struct {
 	byID          map[string]*shardUnit
 	meta          *shardUnit
 	global        *shardUnit
-	dataShards    []*shardUnit // shard_0 and shard_1..shard_8
+	dataShards    []*shardUnit // global and shard_1..shard_8
 	router        *nodeRouter
 	syncer        *CatalogSyncer
 	metaAdj       *metaAdjudicator
@@ -773,9 +773,9 @@ func (n *Node) validateShardMapOwnership(sm shardmap.Map) error {
 			return fmt.Errorf("shard map range [%d, %d) references missing shard %q", r.Start, r.End, r.ShardID)
 		}
 	}
-	for tid, sid := range sm.Pins {
+	for _, sid := range sm.Pins {
 		if n.byID[sid] == nil {
-			return fmt.Errorf("shard map pin for tenant %q references missing shard %q", tid, sid)
+			return fmt.Errorf("shard map pin for a tenant references missing shard %q", sid)
 		}
 	}
 	return nil

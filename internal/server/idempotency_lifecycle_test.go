@@ -352,7 +352,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 
 		// Scope 3: Tenant A.
 		tenantAReq := &osmiav1.ExecuteTxRequest{
-			Tenant:         "a",
+			Tenant:         tenantKey("a"),
 			IdempotencyKey: key,
 			IdempotencyTtl: ttl,
 			Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
@@ -364,7 +364,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 
 		// Scope 4: Tenant B.
 		tenantBReq := &osmiav1.ExecuteTxRequest{
-			Tenant:         "b",
+			Tenant:         tenantKey("b"),
 			IdempotencyKey: key,
 			IdempotencyTtl: ttl,
 			Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
@@ -394,7 +394,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 
 		// PURGE TENANT 'a' clears Tenant A's data and idempotency record only.
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Tenant: "a",
+			Tenant: tenantKey("a"),
 			Steps:  []*osmiav1.SqlStep{{Sql: "PURGE TENANT 'a'"}},
 		})
 

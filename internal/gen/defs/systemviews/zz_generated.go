@@ -828,7 +828,7 @@ var viewTable = [...]viewEntry{
 		{name: "disk_free_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The free space of the data directory of the node, in bytes"},
 	}},
 	{name: "shards", access: AccessOperator, columns: []Column{
-		{name: "shard_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the shard (`'meta'`, `'shard_0'`, `'shard_1'`, and so on)"},
+		{name: "shard_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the shard (`'meta'`, `'global'`, `'shard_1'`, and so on)"},
 		{name: "epoch", typeName: "UINT64", typ: sqltypes.Uint64, description: "The `epoch` of the current `ShardMap`"},
 		{name: "bucket_start", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The start of the range of the virtual buckets that the shard serves, included. `NULL` for Meta, Shard 0, and a shard dedicated to a pinned tenant"},
 		{name: "bucket_end", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The end of the range of the virtual buckets that the shard serves, not included. `NULL` for the same shards as `bucket_start`"},

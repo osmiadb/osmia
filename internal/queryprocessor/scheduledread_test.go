@@ -82,7 +82,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 			}
 			tx := begin(t, l)
 			id++
-			runInTenant(t, l, tx, tenant.ID{}, tc.read(), step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
+			runInTenant(t, l, tx, tenant.Key{}, tc.read(), step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			tc.between()
 			err := l.commit(t.Context(), tx, l.adj.Commit)
 			if tc.want == nil {
@@ -112,7 +112,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 func pageOf(t *testing.T, l *Processor, sql string, size uint32, tok string) (*queryRows, exec.PageTokens, error) {
 	t.Helper()
 	out := &queryRows{}
-	toks, err := l.QueryPage(t.Context(), tenant.ID{}, sql, nil, size, tok, out)
+	toks, err := l.QueryPage(t.Context(), tenant.Key{}, sql, nil, size, tok, out)
 	return out, toks, err
 }
 

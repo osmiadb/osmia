@@ -198,7 +198,7 @@ func checkAlterSync(fe commitlog.FrameEntry, e logentry.Entry, v logentry.LSN) [
 		if !bytes.HasPrefix(key, keys.TableRow.Tag()) {
 			return 0, false
 		}
-		id, _, _, err := keyspace.DecodeTableRowPrefix(key, false)
+		id, _, _, err := keyspace.DecodeTableRowPrefix(key, 0)
 		return id, err == nil
 	}
 	for _, m := range e.Mutations {

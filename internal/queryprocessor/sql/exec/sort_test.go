@@ -15,7 +15,7 @@ import (
 // sortRun returns a statement whose transaction ends when end returns an
 // error.
 func sortRun(t *testing.T, end func() error) *run {
-	tx := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(end)
+	tx := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(end)
 	return &run{statement: newStatement(nil, nil, nil), acct: tx.Statement()}
 }
 

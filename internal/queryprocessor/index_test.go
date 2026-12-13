@@ -32,7 +32,7 @@ func seedDocs(t *testing.T, l *Processor) {
 		{"t1", "INSERT INTO docs (id, s, tags) VALUES (1, 'a', ARRAY['x', 'y', 'x']), (3, 'b', ARRAY['z'])"},
 		{"t2", "INSERT INTO docs (id, s, tags) VALUES (2, NULL, ARRAY[]), (4, 'a', ARRAY['y'])"},
 	} {
-		tn, err := tenant.Parse(c.tn, "the tenant of the test")
+		tn, err := tenant.ForBootstrap(c.tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -191,7 +191,7 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 		{"t2", "DELETE FROM docs WHERE id = 2"},
 		{"t1", "INSERT INTO docs (id, s, tags) SELECT id + 100, s, tags FROM docs"},
 	} {
-		tn, err := tenant.Parse(c.tn, "the tenant of the test")
+		tn, err := tenant.ForBootstrap(c.tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -214,18 +214,18 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	span := keyspace.IndexEntryGroupSpan(uint64(id))
 	mapSpan := keyspace.RowIdMapGroupSpan(uint64(id))
 	tenantOf := func(key string) string {
-		_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(key), true)
+		_, _, kt, _, err := keyspace.DecodeIndexEntryPrefix([]byte(key), tenant.BootstrapTypeID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		s, _ := kt.ID()
 		return s
 	}
-	t1, err := tenant.Parse("t1", "the tenant of the test")
+	t1, err := tenant.ForBootstrap("t1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := tenant.Parse("t2", "the tenant of the test")
+	t2, err := tenant.ForBootstrap("t2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,11 +282,11 @@ func TestTheIndexesSurviveACheckpointAndAReplay(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, createDocsDDL...)
 	seedDocs(t, l)
-	t1, err := tenant.Parse("t1", "the tenant of the test")
+	t1, err := tenant.ForBootstrap("t1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := tenant.Parse("t2", "the tenant of the test")
+	t2, err := tenant.ForBootstrap("t2")
 	if err != nil {
 		t.Fatal(err)
 	}

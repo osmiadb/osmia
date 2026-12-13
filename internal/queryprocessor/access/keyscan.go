@@ -154,7 +154,7 @@ func (e *entryKeys) rowKey(key []byte) ([]byte, error) {
 // decodeEntry decodes key into its base table_row key and the encoded values
 // of the indexed columns.
 func (e *entryKeys) decodeEntry(key []byte) ([]byte, []keyspace.EntryValue, error) {
-	_, _, kt, entryVals, pk, err := keyspace.DecodeUniqueEntryKey(key, e.t.Def.HasTenant(), e.decode, e.pk)
+	_, _, kt, entryVals, pk, err := keyspace.DecodeUniqueEntryKey(key, e.t.Def.TenantTypeID(), e.decode, e.pk)
 	if err != nil {
 		return nil, nil, err
 	}

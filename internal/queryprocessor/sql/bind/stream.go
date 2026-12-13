@@ -205,7 +205,7 @@ func (b *binder) useStream(name *syntax.ObjectName) (Stream, error) {
 // tenant ID tn uses it. It reads the names and the definition from c. A
 // name that no Stream has fails with OBJECT_NOT_FOUND, also a name that
 // breaks the rules of names.
-func StreamNamed(c catalog.Reader, schema, name string, tn tenant.ID) (Stream, error) {
+func StreamNamed(c catalog.Reader, schema, name string, tn tenant.Key) (Stream, error) {
 	b := &binder{catalog: Catalog{Uses: c}, tenant: tn}
 	return b.useStream(&syntax.ObjectName{Schema: &syntax.Ident{Name: schema}, Name: &syntax.Ident{Name: name}})
 }

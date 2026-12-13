@@ -35,16 +35,16 @@ import (
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
-func distinctShardTenants(t *testing.T) (tenantA, tenantB tenant.ID, shardA, shardB string) {
+func distinctShardTenants(t *testing.T) (tenantA, tenantB tenant.Key, shardA, shardB string) {
 	t.Helper()
 	sm := shardmap.Default()
 	for i := range 200 {
 		raw := fmt.Sprintf("tenant-%03d", i)
-		cand, err := tenant.Parse(raw, "test tenant")
+		cand, err := tenant.ForBootstrap(raw)
 		if err != nil {
 			t.Fatalf("parse tenant: %v", err)
 		}
-		sid := sm.ShardForTenant(raw)
+		sid := sm.ShardForTenant(testTenantType, raw)
 		if shardA == "" {
 			tenantA, shardA = cand, sid
 			continue
@@ -55,7 +55,7 @@ func distinctShardTenants(t *testing.T) (tenantA, tenantB tenant.ID, shardA, sha
 		}
 	}
 	t.Fatal("failed to find two tenants mapped to distinct data shards")
-	return tenant.ID{}, tenant.ID{}, "", ""
+	return tenant.Key{}, tenant.Key{}, "", ""
 }
 
 func scrapeMetricLines(t *testing.T, reg *metrics.Registry) map[string]string {
@@ -97,7 +97,7 @@ func TestTenShardTopologyAndDiskLayout(t *testing.T) {
 	})
 
 	wantIDs := []string{
-		"meta", "shard_0",
+		"meta", "global",
 		"shard_1", "shard_2", "shard_3", "shard_4",
 		"shard_5", "shard_6", "shard_7", "shard_8",
 	}
@@ -328,7 +328,7 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 		if err != nil {
 			t.Fatalf("lead: %v", err)
 		}
-		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE items (id INT64, tn STRING, v STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 		}, nil, nil); err != nil {
 			t.Fatalf("CREATE TABLE items: %v", err)
@@ -390,7 +390,7 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lead: %v", err)
 	}
-	if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE shared_log (id INT64, body STRING, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE items (id INT64, tn STRING, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
@@ -400,10 +400,10 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	payload := strings.Repeat("x", 600)
 	for i := range 6 {
 		idVal := int64(i + 1)
-		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO shared_log (id, body) VALUES ($p1, $p2)", Params: paramsOf(types.Int64Value(idVal), types.StringValue(payload))},
 		}, nil, nil); err != nil {
-			t.Fatalf("insert shard_0 #%d: %v", i, err)
+			t.Fatalf("insert the Global Shard #%d: %v", i, err)
 		}
 		if _, err := executeTx(lead, t.Context(), tenantA, []queryprocessor.Step{
 			{SQL: "INSERT INTO items (id, body) VALUES ($p1, $p2)", Params: paramsOf(types.Int64Value(idVal), types.StringValue(payload))},
@@ -459,7 +459,7 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	}
 }
 
-// Expired idempotency_key records are swept across meta, shard_0, and all
+// Expired idempotency_key records are swept across meta, the Global Shard, and all
 // tenant shards within the retention bound.
 func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -489,9 +489,9 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		// removal after the clock moves is the one at its time.
 		n.o.Executor.RunUntilQuiet()
 
-		// Record one keyed DDL (meta), one keyed tenantless write (shard_0),
+		// Record one keyed DDL (meta), one keyed tenantless write (the Global Shard),
 		// and two keyed tenant writes (shardA and shardB) with 1s TTL.
-		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE g (id INT64, PRIMARY KEY (id))"},
 			{SQL: "CREATE TABLE u (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 		}, nil, &queryprocessor.Idempotency{
@@ -502,7 +502,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("keyed DDL: %v", err)
 		}
-		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO g (id) VALUES (1)"},
 		}, nil, &queryprocessor.Idempotency{
 			Key:      "k-global",
@@ -514,7 +514,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		}
 		tenantA, tenantB, shardA, shardB := distinctShardTenants(t)
 		for _, tc := range []struct {
-			tn  tenant.ID
+			tn  tenant.Key
 			key string
 		}{
 			{tenantA, "k-ta"},
@@ -707,7 +707,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	}
 
 	// Non-catalog entries on Meta do not inflate osmia_catalog_sync_lag_versions.
-	lagBefore := n.syncer.LagVersions(n.byID["shard_0"].catalogVersion(), n.meta.catalogVersion())
+	lagBefore := n.syncer.LagVersions(n.byID["global"].catalogVersion(), n.meta.catalogVersion())
 	snap := n.meta.log.CommittedLSN()
 	smKey := keyspace.ShardMapKey()
 	ans, err := n.meta.adj.Load().Commit(t.Context(), commitrequest.Request{
@@ -726,18 +726,18 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	if err := waitShardApplied(t.Context(), n.meta); err != nil {
 		t.Fatalf("wait meta apply: %v", err)
 	}
-	lagAfterNonCatalog := n.syncer.LagVersions(n.byID["shard_0"].catalogVersion(), n.meta.catalogVersion())
+	lagAfterNonCatalog := n.syncer.LagVersions(n.byID["global"].catalogVersion(), n.meta.catalogVersion())
 	if lagAfterNonCatalog != lagBefore {
 		t.Errorf("LagVersions changed after non-catalog Meta write: got %d, want %d", lagAfterNonCatalog, lagBefore)
 	}
-	if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE m2 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE m2: %v", err)
 	}
 	// After DDL #2 finishes, every Data Shard was caught up to V1 by the schema
 	// lease, so lag relative to V2 is 1 (not raw Meta LSN delta >= 2).
-	if got := n.syncer.LagVersions(n.byID["shard_0"].catalogVersion(), n.meta.catalogVersion()); got != 1 {
+	if got := n.syncer.LagVersions(n.byID["global"].catalogVersion(), n.meta.catalogVersion()); got != 1 {
 		t.Errorf("LagVersions after DDL #2 = %d, want 1", got)
 	}
 }
@@ -772,7 +772,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 		t.Fatalf("Lead: %v", err)
 	}
 
-	if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE items (id INT64, PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE items: %v", err)
@@ -783,14 +783,14 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 		t.Fatal("meta catalogVersion = 0 after DDL, want > 0")
 	}
 
-	if err := n.syncer.SyncShardsTo(t.Context(), v1, "shard_0"); err != nil {
+	if err := n.syncer.SyncShardsTo(t.Context(), v1, "global"); err != nil {
 		t.Fatalf("first SyncShardsTo: %v", err)
 	}
 
-	sh := n.byID["shard_0"]
+	sh := n.byID["global"]
 	// Invoking syncFromDiff, Adjudicator.Commit, or applyDelta for the
 	// already-committed version (even with stale or equal req.Catalog) must not
-	// append a second CatalogVersion v1 frame to shard_0.
+	// append a second CatalogVersion v1 frame to the Global Shard.
 	if err := n.syncer.syncFromDiff(t.Context(), sh, v1); err != nil {
 		t.Fatalf("syncFromDiff after already synced: %v", err)
 	}
@@ -822,7 +822,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 	var count int
 	if err := n.commitLog.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
 		for _, f := range frames {
-			if f.ShardID != "shard_0" {
+			if f.ShardID != "global" {
 				continue
 			}
 			e, derr := logentry.DecodeEntry(f.LSN, f.Data)
@@ -838,7 +838,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 		t.Fatalf("ScanFrames: %v", err)
 	}
 	if count != 1 {
-		t.Fatalf("shard_0 committed CatalogVersion %d %d times, want 1", v1, count)
+		t.Fatalf("the Global Shard committed CatalogVersion %d %d times, want 1", v1, count)
 	}
 }
 
@@ -1028,7 +1028,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 					t.Fatalf("lead: %v", err)
 				}
 
-				if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+				if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 					{SQL: "CREATE TABLE d0 (id INT64, PRIMARY KEY (id))"},
 				}, nil, nil); err != nil {
 					t.Fatalf("CREATE TABLE d0: %v", err)
@@ -1046,7 +1046,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 				ctx1, cancel1 := context.WithCancel(t.Context())
 				defer cancel1()
 				w1 := testworkers.Start(1, func(int) error {
-					_, err := executeTx(lead, ctx1, tenant.ID{}, []queryprocessor.Step{
+					_, err := executeTx(lead, ctx1, tenant.Key{}, []queryprocessor.Step{
 						{SQL: "CREATE TABLE d1 (id INT64, PRIMARY KEY (id))"},
 					}, nil, nil)
 					return err
@@ -1182,7 +1182,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 			t.Fatalf("lead: %v", err)
 		}
 
-		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.Key{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE d0 (id INT64, PRIMARY KEY (id))"},
 		}, nil, nil); err != nil {
 			t.Fatalf("CREATE TABLE d0: %v", err)
@@ -1195,7 +1195,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 		ctx1, cancel1 := context.WithCancel(t.Context())
 		defer cancel1()
 		w1 := testworkers.Start(1, func(int) error {
-			return n.syncer.SyncShardsTo(ctx1, v1, "shard_0")
+			return n.syncer.SyncShardsTo(ctx1, v1, "global")
 		})
 		<-hit
 
@@ -1205,7 +1205,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 		}
 
 		w2 := testworkers.Start(1, func(int) error {
-			return n.syncer.SyncShardsTo(t.Context(), v1, "shard_0")
+			return n.syncer.SyncShardsTo(t.Context(), v1, "global")
 		})
 		synctest.Wait()
 
@@ -1217,7 +1217,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 		var count int
 		if err := n.commitLog.ScanFrames(t.Context(), func(frames []commitlog.FrameEntry) error {
 			for _, f := range frames {
-				if f.ShardID != "shard_0" {
+				if f.ShardID != "global" {
 					continue
 				}
 				e, derr := logentry.DecodeEntry(f.LSN, f.Data)
@@ -1233,7 +1233,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 			t.Fatalf("ScanFrames: %v", err)
 		}
 		if count != 1 {
-			t.Fatalf("shard_0 committed CatalogVersion %d %d times, want 1", v1, count)
+			t.Fatalf("the Global Shard committed CatalogVersion %d %d times, want 1", v1, count)
 		}
 	})
 }

@@ -25,10 +25,10 @@ func (w *writeCounter) DeleteRow(_ []byte, _ txn.Rows) { w.deletes++ }
 func (w *writeCounter) DeleteRange(_, _ []byte)        {}
 func (w *writeCounter) Wrote([]byte) bool              { return false }
 
-func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)       { return w.Get(nil, key) }
-func (w *writeCounter) Require(_ txn.Precondition)                    {}
-func (w *writeCounter) Truncated(*catalog.Table, tenant.ID)           {}
-func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
+func (w *writeCounter) Lookup(key []byte) ([]byte, bool, error)        { return w.Get(nil, key) }
+func (w *writeCounter) Require(_ txn.Precondition)                     {}
+func (w *writeCounter) Truncated(*catalog.Table, tenant.Key)           {}
+func (w *writeCounter) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
 
 // The loops of Apply pass each write through the account of the statement.
 // When the transaction ended, Apply stops at the first check, after 1024
@@ -52,7 +52,7 @@ func TestApplyStopsAtTheEndOfItsTransaction(t *testing.T) {
 		{"removals", func(i int) Change { return Change{Old: &rows[i], N: i} }, func(w *writeCounter) int { return w.deletes }},
 	} {
 		end := errors.New("the snapshot ended")
-		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return end }).Statement()
+		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return end }).Statement()
 		changes := make([]Change, len(rows))
 		for i := range changes {
 			changes[i] = c.change(i)

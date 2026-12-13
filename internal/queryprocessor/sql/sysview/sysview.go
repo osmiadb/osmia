@@ -67,7 +67,7 @@ type Context struct {
 	SystemLookup LookupFunc
 	// Tenant is the tenant ID of the transaction, or the zero ID when it
 	// has none.
-	Tenant tenant.ID
+	Tenant tenant.Key
 	// Acct is the account of the statement.
 	Acct *account.Statement
 	// Server is the state of the server.
@@ -134,7 +134,7 @@ func Read(v systemviews.View, c *Context, yield func(row []types.Value) error) e
 // A view of the rule AccessTenant shows a transaction with a tenant ID only
 // the rows whose column tenant has that ID. Every other transaction, and
 // every other view, sees each row.
-func visible(v systemviews.View, tn tenant.ID, yield func(row []types.Value) error) (func(row []types.Value) error, error) {
+func visible(v systemviews.View, tn tenant.Key, yield func(row []types.Value) error) (func(row []types.Value) error, error) {
 	s, ok := tn.Get()
 	if v.Access() != systemviews.AccessTenant || !ok {
 		return yield, nil

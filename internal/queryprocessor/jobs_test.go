@@ -20,26 +20,26 @@ import (
 func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.Real{})
 	batch(t, l, step("CREATE TABLE t (tn STRING, id INT64, s Nullable(STRING), TENANT KEY (tn), PRIMARY KEY (id))"))
-	tn, err := tenant.Parse("a", "the test tenant")
+	tn, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := paramsOf(types.Int64Value(1))
 	for _, c := range []struct {
 		name   string
-		tn     tenant.ID
+		tn     tenant.Key
 		sql    string
 		params ParamMap
 		want   reasons.Error
 	}{
 		{"an UPDATE of one tenant", tn, "START JOB UPDATE t SET s = 'x' WHERE id = $p1", id, reasons.Unimplemented},
-		{"a DELETE across the tenants", tenant.ID{}, "START JOB CROSS TENANT DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
-		{"an ALTER TABLE", tenant.ID{}, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.Unimplemented},
+		{"a DELETE across the tenants", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
+		{"an ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.Unimplemented},
 		{"an ALTER TABLE with a tenant ID", tn, "START JOB ALTER TABLE t ADD INDEX (s)", nil, reasons.InvalidRequest},
 		{"CROSS TENANT with a tenant ID", tn, "START JOB CROSS TENANT DELETE FROM t", nil, reasons.InvalidRequest},
-		{"an ALTER TABLE that runs in no job", tenant.ID{}, "START JOB ALTER TABLE t DROP COLUMN s", nil, reasons.InvalidRequest},
-		{"a table that does not exist", tenant.ID{}, "START JOB DELETE FROM u", nil, reasons.ObjectNotFound},
-		{"a statement that is not START JOB", tenant.ID{}, "DELETE FROM t", nil, reasons.InvalidRequest},
+		{"an ALTER TABLE that runs in no job", tenant.Key{}, "START JOB ALTER TABLE t DROP COLUMN s", nil, reasons.InvalidRequest},
+		{"a table that does not exist", tenant.Key{}, "START JOB DELETE FROM u", nil, reasons.ObjectNotFound},
+		{"a statement that is not START JOB", tenant.Key{}, "DELETE FROM t", nil, reasons.InvalidRequest},
 		{"a parameter that the request omits", tn, "START JOB DELETE FROM t WHERE id = $p1", nil, reasons.InvalidRequest},
 		{"a parameter that the statement does not have", tn, "START JOB DELETE FROM t", id, reasons.InvalidRequest},
 		{"a parameter with a name that breaks the rule", tn, "START JOB DELETE FROM t WHERE id = $P1", nil, reasons.InvalidValue},
@@ -50,17 +50,17 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name   string
-		tn     tenant.ID
+		tn     tenant.Key
 		sql    string
 		params ParamMap
 		want   reasons.Error
 	}{
 		{"PAUSE JOB of a job of one tenant", tn, "PAUSE JOB $p1", id, reasons.Unimplemented},
-		{"KILL JOB of a job of no tenant", tenant.ID{}, "KILL JOB 'j'", nil, reasons.Unimplemented},
+		{"KILL JOB of a job of no tenant", tenant.Key{}, "KILL JOB 'j'", nil, reasons.Unimplemented},
 		{"a parameter that the request omits", tn, "RESUME JOB $p1", nil, reasons.InvalidRequest},
 		{"a parameter that the statement does not have", tn, "RESUME JOB 'j'", id, reasons.InvalidRequest},
-		{"a statement of operational control", tenant.ID{}, "PAUSE CONSUMER c", nil, reasons.InvalidRequest},
-		{"START JOB", tenant.ID{}, "START JOB DELETE FROM t", nil, reasons.InvalidRequest},
+		{"a statement of operational control", tenant.Key{}, "PAUSE CONSUMER c", nil, reasons.InvalidRequest},
+		{"START JOB", tenant.Key{}, "START JOB DELETE FROM t", nil, reasons.InvalidRequest},
 	} {
 		wantReason(t, "ControlJob of "+c.name, l.ControlJob(c.tn, c.sql, c.params), c.want)
 	}
@@ -87,20 +87,20 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.Real{})
 	batch(t, l, step("CREATE TABLE t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
-	tn, err := tenant.Parse("a", "the test tenant")
+	tn, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := paramsOf(types.Int64Value(1))
 	cases := []struct {
 		name   string
-		tn     tenant.ID
+		tn     tenant.Key
 		sql    string
 		params ParamMap
 		want   reasons.Error
 	}{
 		{"a DELETE of one tenant", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", id, reasons.Unimplemented},
-		{"a DELETE across the tenants", tenant.ID{}, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.Unimplemented},
+		{"a DELETE across the tenants", tenant.Key{}, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.Unimplemented},
 		{"CROSS TENANT with a tenant ID", tn, "EXPLAIN START JOB CROSS TENANT DELETE FROM t", nil, reasons.InvalidRequest},
 		{"a parameter that the request omits", tn, "EXPLAIN START JOB DELETE FROM t WHERE id = $p1", nil, reasons.InvalidRequest},
 		{"a parameter that the statement does not have", tn, "EXPLAIN START JOB DELETE FROM t", id, reasons.InvalidRequest},
@@ -128,20 +128,20 @@ func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	e.ddl(step("CREATE TABLE jt (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
 	e.ddl(step("CREATE TABLE g (id INT64, PRIMARY KEY (id))"))
 	tnStr := tenantsAcrossAllDataShards(e.router.placement, 1)["shard_2"][0]
-	tn, err := tenant.Parse(tnStr, "the test tenant")
+	tn, err := tenant.ForBootstrap(tnStr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		name   string
-		tn     tenant.ID
+		tn     tenant.Key
 		sql    string
 		shards []string
 	}{
-		{"ALTER TABLE", tenant.ID{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil},
-		{"CROSS TENANT", tenant.ID{}, "START JOB CROSS TENANT DELETE FROM jt", nil},
+		{"ALTER TABLE", tenant.Key{}, "START JOB ALTER TABLE jt ADD INDEX (tn)", nil},
+		{"CROSS TENANT", tenant.Key{}, "START JOB CROSS TENANT DELETE FROM jt", nil},
 		{"one tenant", tn, "START JOB DELETE FROM jt", []string{"shard_2"}},
-		{"no tenant", tenant.ID{}, "START JOB DELETE FROM g", []string{shardmap.GlobalID}},
+		{"no tenant", tenant.Key{}, "START JOB DELETE FROM g", []string{shardmap.GlobalID}},
 	} {
 		e.router.catchUpCalls = nil
 		wantReason(t, "StartJob of "+c.name, e.query.StartJob(t.Context(), c.tn, c.sql, nil), reasons.Unimplemented)

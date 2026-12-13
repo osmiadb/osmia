@@ -60,7 +60,7 @@ func TestAFailedFitCommitsNothing(t *testing.T) {
 	before := e.log.CommittedLSN()
 	refused := dberr.New(reasons.SizeLimitExceeded, "the response is too large")
 	var got []exec.Result
-	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"), step("SELECT * FROM t")}, func(res []exec.Result) error {
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"), step("SELECT * FROM t")}, func(res []exec.Result) error {
 		got = res
 		return refused
 	}, nil)
@@ -99,7 +99,7 @@ func TestTheErrorOfAStatementHasItsIndex(t *testing.T) {
 		}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, err := executeTx(l, t.Context(), tenant.ID{}, c.steps, c.fit, nil)
+			_, err := executeTx(l, t.Context(), tenant.Key{}, c.steps, c.fit, nil)
 			e, ok := errors.AsType[*dberr.Error](err)
 			if !ok {
 				t.Fatalf("ExecuteTx = %v, want an error of the list", err)

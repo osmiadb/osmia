@@ -104,7 +104,7 @@ func TestAResendWithARecordedKeyGetsTheFirstResponse(t *testing.T) {
 
 			tenantAdd := func(tn string) *osmiav1.ExecuteTxRequest {
 				req := sqlBatch("UPDATE tenant_counter SET n = n + 1 WHERE id = 1", "SELECT n FROM tenant_counter WHERE id = 1")
-				req.Tenant = tn
+				req.Tenant = tenantKey(tn)
 				req.IdempotencyKey = "order-tenant"
 				return req
 			}

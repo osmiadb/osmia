@@ -52,7 +52,7 @@ views {
 views {
   name: "shards"
   access: "operator"
-  columns { name: "shard_id" type: "STRING" description: "The ID of the shard (`'meta'`, `'shard_0'`, `'shard_1'`, and so on)" }
+  columns { name: "shard_id" type: "STRING" description: "The ID of the shard (`'meta'`, `'global'`, `'shard_1'`, and so on)" }
   columns { name: "epoch" type: "UINT64" description: "The `epoch` of the current `ShardMap`" }
   columns { name: "bucket_start" type: "UINT64" nullable: true description: "The start of the range of the virtual buckets that the shard serves, included. `NULL` for Meta, Shard 0, and a shard dedicated to a pinned tenant" }
   columns { name: "bucket_end" type: "UINT64" nullable: true description: "The end of the range of the virtual buckets that the shard serves, not included. `NULL` for the same shards as `bucket_start`" }

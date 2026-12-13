@@ -35,7 +35,7 @@ func begin(t testing.TB, l *Processor) *txn.Tx {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tenant.ID{}))
+	tx := l.newTx(s, newRequest(t.Context(), tenant.Key{}))
 	t.Cleanup(func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -57,7 +57,7 @@ func parseSteps(t testing.TB, steps []Step) []*syntax.Parsed {
 	}
 	parsed := make([]*syntax.Parsed, len(steps))
 	for i, s := range steps {
-		p, err := parse(s.SQL, rpc, tenant.ID{}, s.Params)
+		p, err := parse(s.SQL, rpc, tenant.Key{}, s.Params)
 		if err != nil {
 			t.Fatalf("parse %q: %v", s.SQL, err)
 		}
@@ -226,7 +226,7 @@ func TestAConflictingBatchRunsAgainAlone(t *testing.T) {
 	if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A = %v, want a conflict", err)
 	}
-	res, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.ID{}), parsed: parseSteps(t, steps), steps: steps})
+	res, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
 	if err != nil {
 		t.Fatalf("the run of A alone: %v", err)
 	}
@@ -409,12 +409,12 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 	batch(t, l, step(createT))
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
 	r := newReader(e.log, stateViews{e.machine.Views()}, (&fixedClock{t0}).Now, nil)
-	parsed, err := parse("SELECT * FROM t", statements.RpcQuery, tenant.ID{}, nil)
+	parsed, err := parse("SELECT * FROM t", statements.RpcQuery, tenant.Key{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-	if err := r.query(t.Context(), newRequest(t.Context(), tenant.ID{}), parsed, nil, res); err != nil {
+	if err := r.query(t.Context(), newRequest(t.Context(), tenant.Key{}), parsed, nil, res); err != nil {
 		t.Fatalf("the query of the reader: %v", err)
 	}
 	res.Count = uint64(len(res.Rows))

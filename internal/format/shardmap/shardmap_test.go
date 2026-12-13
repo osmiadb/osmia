@@ -15,15 +15,18 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
+// testTenantType is the tenant type ID of the tenants of the tests.
+const testTenantType uint64 = 1
+
 func TestCanonicalShardIDs(t *testing.T) {
-	if shardmap.MetaID != "meta" || shardmap.GlobalID != "shard_0" {
-		t.Fatalf("canonical IDs = %q, %q, want meta, shard_0", shardmap.MetaID, shardmap.GlobalID)
+	if shardmap.MetaID != "meta" || shardmap.GlobalID != "global" {
+		t.Fatalf("canonical IDs = %q, %q, want meta, global", shardmap.MetaID, shardmap.GlobalID)
 	}
 	wantDefaults := []string{"shard_1", "shard_2", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"}
 	if got := shardmap.DefaultDataShardIDs(); !slices.Equal(got, wantDefaults) {
 		t.Errorf("DefaultDataShardIDs() = %q, want %q", got, wantDefaults)
 	}
-	for _, id := range []string{"meta", "shard_0", "shard_1", "shard_8", "shard_9", "shard_1024"} {
+	for _, id := range []string{"meta", "global", "shard_1", "shard_8", "shard_9", "shard_1024"} {
 		if !shardmap.IsValidShardID(id) {
 			t.Errorf("IsValidShardID(%q) = false, want true", id)
 		}
@@ -33,7 +36,7 @@ func TestCanonicalShardIDs(t *testing.T) {
 			t.Errorf("IsValidDataShardID(%q) = false, want true", id)
 		}
 	}
-	for _, id := range []string{"", "meta", "shard_0", "shard_01", "shard_-1", "shard_", "shard_abc", "shard_1 ", "other"} {
+	for _, id := range []string{"", "meta", "global", "shard_0", "shard_01", "shard_-1", "shard_", "shard_abc", "shard_1 ", "other"} {
 		if shardmap.IsValidDataShardID(id) {
 			t.Errorf("IsValidDataShardID(%q) = true, want false", id)
 		}
@@ -74,7 +77,7 @@ func TestPinRoutingPrecedenceAndReferenceModel(t *testing.T) {
 	var pinned, peer string
 	for i := 0; pinned == ""; i++ {
 		id := fmt.Sprintf("tenant-%d", i)
-		b := keyspace.BucketOf(id)
+		b := keyspace.BucketOf(testTenantType, id)
 		if other, ok := byBucket[b]; ok {
 			pinned, peer = other, id
 		} else {
@@ -90,8 +93,8 @@ func TestPinRoutingPrecedenceAndReferenceModel(t *testing.T) {
 			{Start: 257, End: 700, ShardID: "shard_3"},
 			{Start: 700, End: 1024, ShardID: "shard_4"},
 		},
-		Pins: map[string]string{
-			pinned: "shard_9",
+		Pins: map[shardmap.Tenant]string{
+			{TypeID: testTenantType, ID: pinned}: "shard_9",
 		},
 	}
 	if err := m.Validate(); err != nil {
@@ -100,10 +103,10 @@ func TestPinRoutingPrecedenceAndReferenceModel(t *testing.T) {
 
 	// Naive linear reference oracle for SH-1 routing.
 	ref := func(tenantID string) string {
-		if s, ok := m.Pins[tenantID]; ok {
+		if s, ok := m.Pins[shardmap.Tenant{TypeID: testTenantType, ID: tenantID}]; ok {
 			return s
 		}
-		b := keyspace.BucketOf(tenantID)
+		b := keyspace.BucketOf(testTenantType, tenantID)
 		for _, r := range m.Ranges {
 			if b >= r.Start && b < r.End {
 				return r.ShardID
@@ -112,15 +115,15 @@ func TestPinRoutingPrecedenceAndReferenceModel(t *testing.T) {
 		return ""
 	}
 
-	if got := m.ShardForTenant(pinned); got != "shard_9" {
+	if got := m.ShardForTenant(testTenantType, pinned); got != "shard_9" {
 		t.Errorf("pinned tenant routed to %q, want shard_9", got)
 	}
-	if got, want := m.ShardForTenant(peer), ref(peer); got != want || got == "shard_9" {
+	if got, want := m.ShardForTenant(testTenantType, peer), ref(peer); got != want || got == "shard_9" {
 		t.Errorf("unpinned peer in same bucket routed to %q, want %q (not shard_9)", got, want)
 	}
 	for i := range 2000 {
 		id := fmt.Sprintf("t-%d", i)
-		if got, want := m.ShardForTenant(id), ref(id); got != want || got == "" {
+		if got, want := m.ShardForTenant(testTenantType, id), ref(id); got != want || got == "" {
 			t.Fatalf("ShardForTenant(%q) = %q, want %q", id, got, want)
 		}
 	}
@@ -143,10 +146,10 @@ func TestMarshalAndUnmarshalRoundTripAndDeterminism(t *testing.T) {
 					{Start: 0, End: 512, ShardID: "shard_1"},
 					{Start: 512, End: 1024, ShardID: "shard_2"},
 				},
-				Pins: map[string]string{
-					"zebra":  "shard_9",
-					"alpha":  "shard_10",
-					"middle": "shard_1",
+				Pins: map[shardmap.Tenant]string{
+					{TypeID: testTenantType, ID: "zebra"}:  "shard_9",
+					{TypeID: testTenantType, ID: "alpha"}:  "shard_10",
+					{TypeID: testTenantType, ID: "middle"}: "shard_1",
 				},
 			},
 		},
@@ -334,7 +337,7 @@ func TestValidateRejectsSH1Violations(t *testing.T) {
 			m: shardmap.Map{
 				Epoch:  1,
 				Ranges: []shardmap.BucketRange{{Start: 0, End: 1024, ShardID: "shard_1"}},
-				Pins:   map[string]string{"": "shard_2"},
+				Pins:   map[shardmap.Tenant]string{{TypeID: testTenantType, ID: ""}: "shard_2"},
 			},
 		},
 		{
@@ -342,7 +345,7 @@ func TestValidateRejectsSH1Violations(t *testing.T) {
 			m: shardmap.Map{
 				Epoch:  1,
 				Ranges: []shardmap.BucketRange{{Start: 0, End: 1024, ShardID: "shard_1"}},
-				Pins:   map[string]string{"a\x00b": "shard_2"},
+				Pins:   map[shardmap.Tenant]string{{TypeID: testTenantType, ID: "a\x00b"}: "shard_2"},
 			},
 		},
 		{
@@ -350,15 +353,31 @@ func TestValidateRejectsSH1Violations(t *testing.T) {
 			m: shardmap.Map{
 				Epoch:  1,
 				Ranges: []shardmap.BucketRange{{Start: 0, End: 1024, ShardID: "shard_1"}},
-				Pins:   map[string]string{"t1": shardmap.MetaID},
+				Pins:   map[shardmap.Tenant]string{{TypeID: testTenantType, ID: "t1"}: shardmap.MetaID},
 			},
 		},
 		{
-			name: "pin with invalid shard ID shard_0",
+			name: "pin with invalid shard ID global",
 			m: shardmap.Map{
 				Epoch:  1,
 				Ranges: []shardmap.BucketRange{{Start: 0, End: 1024, ShardID: "shard_1"}},
-				Pins:   map[string]string{"t1": shardmap.GlobalID},
+				Pins:   map[shardmap.Tenant]string{{TypeID: testTenantType, ID: "t1"}: shardmap.GlobalID},
+			},
+		},
+		{
+			name: "pin with the tenant type ID 0",
+			m: shardmap.Map{
+				Epoch:  1,
+				Ranges: []shardmap.BucketRange{{Start: 0, End: 1024, ShardID: "shard_1"}},
+				Pins:   map[shardmap.Tenant]string{{ID: "t1"}: "shard_2"},
+			},
+		},
+		{
+			name: "pin with a tenant type ID at the bound",
+			m: shardmap.Map{
+				Epoch:  1,
+				Ranges: []shardmap.BucketRange{{Start: 0, End: 1024, ShardID: "shard_1"}},
+				Pins:   map[shardmap.Tenant]string{{TypeID: keyspace.MaxTenantTypeID, ID: "t1"}: "shard_2"},
 			},
 		},
 	}
@@ -404,8 +423,8 @@ func TestUnmarshalRejectsInvalidWireData(t *testing.T) {
 				Epoch:  1,
 				Ranges: []*internalv1.BucketRange{{Start: 0, End: 1024, ShardId: "shard_1"}},
 				Pins: []*internalv1.TenantPin{
-					{TenantId: "t1", ShardId: "shard_2"},
-					{TenantId: "t1", ShardId: "shard_3"},
+					{TenantTypeId: testTenantType, TenantId: "t1", ShardId: "shard_2"},
+					{TenantTypeId: testTenantType, TenantId: "t1", ShardId: "shard_3"},
 				},
 			}),
 		},
@@ -423,5 +442,41 @@ func TestUnmarshalRejectsInvalidWireData(t *testing.T) {
 				t.Errorf("Unmarshal() = %+v, want an error", got)
 			}
 		})
+	}
+}
+
+// A pin names a tenant by its type and its ID: the same tenant ID of another
+// type is another tenant, which routes by its own bucket, and the pins of
+// both survive a round trip in the order of their types.
+func TestPinsTellTheTenantTypesApart(t *testing.T) {
+	const other = testTenantType + 1
+	m := shardmap.Map{
+		Epoch:  1,
+		Ranges: shardmap.Default().Ranges,
+		Pins: map[shardmap.Tenant]string{
+			{TypeID: other, ID: "acme"}:          "shard_9",
+			{TypeID: testTenantType, ID: "zeta"}: "shard_10",
+		},
+	}
+	if got := m.ShardForTenant(other, "acme"); got != "shard_9" {
+		t.Errorf("ShardForTenant(other, acme) = %q, want the pinned shard_9", got)
+	}
+	if got, want := m.ShardForTenant(testTenantType, "acme"), m.ShardForBucket(keyspace.BucketOf(testTenantType, "acme")); got != want {
+		t.Errorf("ShardForTenant(testTenantType, acme) = %q, want the shard of its bucket %q", got, want)
+	}
+	data, err := shardmap.Marshal(m)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var msg internalv1.ShardMap
+	if err := proto.Unmarshal(data, &msg); err != nil {
+		t.Fatalf("decode the bytes of Marshal: %v", err)
+	}
+	if pins := msg.GetPins(); len(pins) != 2 || pins[0].GetTenantTypeId() != testTenantType || pins[0].GetTenantId() != "zeta" || pins[1].GetTenantTypeId() != other {
+		t.Fatalf("pins = %v, want zeta of the first type, then acme of the other type", pins)
+	}
+	back, err := shardmap.Unmarshal(data)
+	if err != nil || !maps.Equal(back.Pins, m.Pins) {
+		t.Fatalf("Unmarshal = %v, %v, want the pins of the map", back.Pins, err)
 	}
 }

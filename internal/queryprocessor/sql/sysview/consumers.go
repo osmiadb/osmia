@@ -65,7 +65,7 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 		}
 		var lag, blocked uint64
 		oldest := int64(math.MaxInt64)
-		err = access.ReadConsumerTenants(look, c.Acct, d, tenant.ID{}, func(ct access.ConsumerTenant) error {
+		err = access.ReadConsumerTenants(look, c.Acct, d, tenant.Key{}, func(ct access.ConsumerTenant) error {
 			lag += ct.Stats.LagCount
 			blocked += ct.Stats.BlockedKeyCount
 			if ct.Stats.LagCount > 0 {

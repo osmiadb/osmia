@@ -557,7 +557,7 @@ func TestCheckTransactionsAllowsExpiredShortTTLResend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.ForTenant("a"))
+	prefix, err := keyspace.IdempotencyKeyPrefix(keyspace.ForTenant(tenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -918,7 +918,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	byShard := map[string]string{}
 	for idx := range 200 {
 		tn := fmt.Sprintf("tenant-%d", idx)
-		sid := sm.ShardForTenant(tn)
+		sid := sm.ShardForTenant(tenantType, tn)
 		if _, ok := byShard[sid]; !ok {
 			byShard[sid] = tn
 		}
@@ -1003,7 +1003,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	for _, sid := range shards {
 		sv := c.model.version("tn0", midTarget[sid])
 		for _, row := range sv.rows {
-			if tn, ok := rowTenantString(tn0, row); ok && sm.ShardForTenant(tn) == sid {
+			if tn, ok := rowTenantString(tn0, row); ok && sm.ShardForTenant(tenantType, tn) == sid {
 				wantRows = append(wantRows, row)
 			}
 		}
@@ -1221,11 +1221,11 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbmCtrKey, err := keyspace.RowIdCounterKey(uint64(tbmDef.ID), keyspace.ForTenant("a"))
+	tbmCtrKey, err := keyspace.RowIdCounterKey(uint64(tbmDef.ID), keyspace.ForTenant(tenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tbmMapSpan, err := keyspace.RowIdMapSpan(uint64(tbmDef.ID), keyspace.ForTenant("a").Scope())
+	tbmMapSpan, err := keyspace.RowIdMapSpan(uint64(tbmDef.ID), keyspace.ForTenant(tenantType, "a").Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1234,14 +1234,14 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 		if !bytes.HasPrefix(k, keys.IndexEntry.Tag()) {
 			return false
 		}
-		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, false)
+		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, 0)
 		return err == nil && catalog.ObjectID(tid) == bmDef.ID && len(rest) > 0 && rest[0] == 0x00
 	}
 	isRevIdx := func(k []byte) bool {
 		if !bytes.HasPrefix(k, keys.IndexEntry.Tag()) {
 			return false
 		}
-		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, false)
+		tid, _, _, rest, err := keyspace.DecodeIndexEntryPrefix(k, 0)
 		return err == nil && catalog.ObjectID(tid) == bmDef.ID && len(rest) > 0 && rest[0] == 0x01
 	}
 

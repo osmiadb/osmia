@@ -90,7 +90,7 @@ func keyTenant(t *catalog.Table, key string) (id string, ok bool) {
 	if t == nil || !t.HasTenant() {
 		return "", false
 	}
-	_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(key), true)
+	_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(key), tenantType)
 	if err != nil {
 		return "", false
 	}

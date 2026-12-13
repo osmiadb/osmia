@@ -196,7 +196,7 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	tenantDesc := merged.Tables[string(catalog.DescriptorKey(tenantTbl.ID))]
 
 	const tn = "tenant-a"
-	rightTenantShard := sm.ShardForTenant(tn)
+	rightTenantShard := sm.ShardForTenant(tenantType, tn)
 	wrongTenantShard := shardmap.GlobalID
 	if wrongTenantShard == rightTenantShard {
 		wrongTenantShard = "shard_1"
@@ -215,7 +215,7 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kt := keyspace.ForTenant(tn)
+	kt := keyspace.ForTenant(tenantType, tn)
 	tenantFwd, err := keyspace.BitmapForwardKey(uint64(tenantTbl.ID), uint64(tenantTbl.Indexes[0].ID), kt, keyspace.BitmapOf(keyspace.Int64(1)), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -343,23 +343,23 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	keepID := logentry.StreamID(keepTarget.ID)
 
 	const tn = "tenant-a"
-	rightTenantShard := sm.ShardForTenant(tn)
+	rightTenantShard := sm.ShardForTenant(tenantType, tn)
 	wrongTenantShard := shardmap.GlobalID
 	if wrongTenantShard == rightTenantShard {
 		wrongTenantShard = "shard_1"
 	}
 	wrongSharedShard := "shard_1"
 
-	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(tn))
+	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(tenantType, tn))
 	if err != nil {
 		t.Fatal(err)
 	}
 	consShardMetaKey := keyspace.ConsumerShardMetaKey(99)
-	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(tn))
+	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(tenantType, tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(tn))
+	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(tenantType, tn))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", HasTenant: true, Tenant: tn, Payload: []byte("b")})
+	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", HasTenant: true, TenantTypeID: tenantType, Tenant: tn, Payload: []byte("b")})
 	if err != nil {
 		t.Fatal(err)
 	}

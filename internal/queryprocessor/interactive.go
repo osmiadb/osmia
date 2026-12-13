@@ -22,7 +22,7 @@ import (
 // Begin is what an interactive transaction begins with.
 type Begin struct {
 	// Tenant is the tenant ID of the transaction, or the zero ID for none.
-	Tenant tenant.ID
+	Tenant tenant.Key
 	// Key is the idempotency key of the transaction, or nil for none.
 	Key *InteractiveKey
 	// ReadOnly is true for a transaction that only reads its snapshot: each
@@ -96,7 +96,7 @@ func (p *Processor) Transaction(ctx context.Context, b Begin, run func(*Interact
 	var target Shard
 	targetShard := shardmap.GlobalID
 	if id, ok := b.Tenant.Get(); ok {
-		sh, err := p.router.ShardForTenant(id)
+		sh, err := p.router.ShardForTenant(b.Tenant.TypeID(), id)
 		if err != nil {
 			return err
 		}

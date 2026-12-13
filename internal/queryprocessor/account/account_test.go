@@ -21,7 +21,7 @@ func TestMain(m *testing.M) { os.Exit(leakcheck.Run(m)) }
 // newTransaction returns the account of a transaction of a request of a
 // client, whose snapshot never ends.
 func newTransaction(t *testing.T) *Transaction {
-	return NewRequest(t.Context(), tenant.ID{}, User).Transaction(func() error { return nil })
+	return NewRequest(t.Context(), tenant.Key{}, User).Transaction(func() error { return nil })
 }
 
 // wantLimit fails the test when err is not the error want with the
@@ -213,7 +213,7 @@ func TestPassChecksAfterAFixedAmountOfWork(t *testing.T) {
 	expired := dberr.New(reasons.SnapshotExpired, "the transaction held its snapshot past the limit")
 	var end error
 	checks := 0
-	tx := NewRequest(t.Context(), tenant.ID{}, User).Transaction(func() error {
+	tx := NewRequest(t.Context(), tenant.Key{}, User).Transaction(func() error {
 		checks++
 		return end
 	})
@@ -251,7 +251,7 @@ func TestPassChecksAfterAFixedAmountOfWork(t *testing.T) {
 // snapshot, and keeps reporting it.
 func TestCheckReportsTheCancellationOfTheRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	tx := NewRequest(ctx, tenant.ID{}, User).Transaction(func() error {
+	tx := NewRequest(ctx, tenant.Key{}, User).Transaction(func() error {
 		return dberr.New(reasons.SnapshotExpired, "the transaction held its snapshot past the limit")
 	})
 	cancel()
@@ -265,7 +265,7 @@ func TestCheckReportsTheCancellationOfTheRequest(t *testing.T) {
 
 // A request carries its tenant and the class of its work to its accounts.
 func TestARequestCarriesItsTenantAndItsClass(t *testing.T) {
-	acme, err := tenant.Parse("acme", "the tenant")
+	acme, err := tenant.ForBootstrap("acme")
 	if err != nil {
 		t.Fatalf("parse the tenant ID acme: %v", err)
 	}

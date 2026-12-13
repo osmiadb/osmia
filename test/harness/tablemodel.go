@@ -219,7 +219,7 @@ func (r *tableRules) complete(row []Value) (fails failures, failed bool, err err
 func counterKey(t *catalog.Table, pos int, tn string) (string, error) {
 	kt := keyspace.NoTenant()
 	if t.HasTenant() {
-		kt = keyspace.ForTenant(tn)
+		kt = keyspace.ForTenant(tenantType, tn)
 	}
 	key, err := keyspace.AutoIncrementKey(uint64(t.ID), uint64(t.Columns[pos].ID), kt)
 	return string(key), err
@@ -669,7 +669,7 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 					b.expectedRowIDs[string(newRawKey)] = newRowID
 				}
 			} else {
-				_, kt, _, kerr := keyspace.DecodeTableRowPrefix(newRawKey, t.HasTenant())
+				_, kt, _, kerr := keyspace.DecodeTableRowPrefix(newRawKey, t.TenantTypeID())
 				if kerr == nil {
 					if ctrKey, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt); cerr == nil {
 						b.rowIDCounters[string(ctrKey)] = true
@@ -793,7 +793,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			}) {
 				continue
 			}
-			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.HasTenant())
+			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
 			if err != nil {
 				continue
 			}
@@ -805,7 +805,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			if sr.rowID == 0 || b.ch.rowTables[rawKey] != t {
 				continue
 			}
-			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.HasTenant())
+			_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
 			if err != nil {
 				continue
 			}
@@ -822,7 +822,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			if written || !bytes.HasPrefix([]byte(k), keys.RowIdMap.Tag()) {
 				continue
 			}
-			tid, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(k), t.HasTenant())
+			tid, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(k), t.TenantTypeID())
 			if err != nil || catalog.ObjectID(tid) != t.ID || rid == 0 {
 				continue
 			}
@@ -839,7 +839,7 @@ func (b *batchRun) takeNewRowID(t *catalog.Table, rawRowKey []byte) (uint64, boo
 			slices.Sort(b.newRowIDs[tk])
 		}
 	}
-	_, kt, _, err := keyspace.DecodeTableRowPrefix(rawRowKey, t.HasTenant())
+	_, kt, _, err := keyspace.DecodeTableRowPrefix(rawRowKey, t.TenantTypeID())
 	if err != nil {
 		return 0, false
 	}

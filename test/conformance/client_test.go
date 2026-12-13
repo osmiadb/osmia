@@ -396,3 +396,16 @@ func (c *client) control(t *testing.T, req *osmiav1.ControlRequest) outcome {
 	res, err := c.db.Control(t.Context(), req)
 	return record(t, "Control", res, err)
 }
+
+// bootstrapTenantType is the name of the tenant type of every table with a
+// tenant column that the tests create.
+const bootstrapTenantType = "public._bootstrap_tenant"
+
+// tenantKey returns the tenant of a request with the tenant ID id, or nil
+// for an empty id: the request then has no tenant.
+func tenantKey(id string) *osmiav1.TenantKey {
+	if id == "" {
+		return nil
+	}
+	return &osmiav1.TenantKey{Type: bootstrapTenantType, Id: id}
+}

@@ -252,7 +252,7 @@ func (r *dlqRun) cond(cutoff bool) string {
 // dead_letter_reason with one Query, with the tenant of --tenant, or across
 // the tenants without it. The CLI holds one entry for each of them.
 func (r *dlqRun) summary(ctx context.Context) (dlqPlan, error) {
-	stream, err := r.db.Query(ctx, &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: r.opts.tenant, Tag: r.opts.tag})
+	stream, err := r.db.Query(ctx, &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tenantKey(r.opts.tenant), Tag: r.opts.tag})
 	if err != nil {
 		return dlqPlan{}, fmt.Errorf("read the summary of the DLQ: %w", rpcError("", err))
 	}
@@ -385,7 +385,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 					Sql:    r.action.statement(r.consumer, r.cond(true), n),
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
-				Tenant: tn.tenant,
+				Tenant: tenantKey(tn.tenant),
 				Tag:    r.opts.tag,
 			})
 			if err != nil {

@@ -103,8 +103,8 @@ type Txn interface {
 	// checked the links that point to it in def. HasTruncated reports
 	// whether a statement of the transaction did so for the rows of ten, and
 	// the transaction wrote no row of the table since.
-	Truncated(def *catalog.Table, ten tenant.ID)
-	HasTruncated(id catalog.ObjectID, ten tenant.ID) bool
+	Truncated(def *catalog.Table, ten tenant.Key)
+	HasTruncated(id catalog.ObjectID, ten tenant.Key) bool
 	// Lookup returns the value at key, as Get does, and adds nothing to the
 	// reads of the transaction.
 	Lookup(key []byte) (value []byte, found bool, err error)
@@ -244,16 +244,16 @@ func Encode(t Table, values []types.Value) (Row, error) {
 // writtenTenant returns the tenant ID of the row values that a statement
 // writes to t, as rowTenant does. It fails with TENANT_MISMATCH when the row
 // is of another tenant than the transaction.
-func (t Table) writtenTenant(values []types.Value) (tenant.ID, error) {
+func (t Table) writtenTenant(values []types.Value) (tenant.Key, error) {
 	def := t.Def
 	id, err := rowTenant(def, t.Name, values)
 	if err != nil {
-		return tenant.ID{}, err
+		return tenant.Key{}, err
 	}
 	if _, ok := t.Tenant.Get(); ok && def.HasTenant() && id != t.Tenant {
 		pos, _ := def.ColumnIndex(def.TenantColumn)
 		//msgcheck:allow the message holds the names of a column and a table, which the rule allows
-		return tenant.ID{}, dberr.New(reasons.TenantMismatch, fmt.Sprintf("the tenant column %s of a row of the table %s has another tenant ID than the transaction; a transaction with a tenant ID writes only the rows of its tenant", def.Columns[pos].Name, t.Name))
+		return tenant.Key{}, dberr.New(reasons.TenantMismatch, fmt.Sprintf("the tenant column %s of a row of the table %s has another tenant ID than the transaction; a transaction with a tenant ID writes only the rows of its tenant", def.Columns[pos].Name, t.Name))
 	}
 	return id, nil
 }

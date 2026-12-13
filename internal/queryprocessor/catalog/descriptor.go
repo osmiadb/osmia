@@ -201,6 +201,16 @@ func (t *Table) SetPrimaryKey(name string, columns []ColumnID) error {
 // such a table have a tenant ID.
 func (t *Table) HasTenant() bool { return t.TenantColumn != 0 }
 
+// TenantTypeID returns the tenant type ID of the tenant column of t, which
+// the keys of its rows have, or 0 when t has no tenant column. A tenant
+// column is of the bootstrap tenant type.
+func (t *Table) TenantTypeID() uint64 {
+	if t.TenantColumn == 0 {
+		return 0
+	}
+	return tenant.BootstrapTypeID
+}
+
 // ColumnIndex returns the position of the column id in t.Columns. found is
 // false when t has no such column.
 func (t *Table) ColumnIndex(id ColumnID) (i int, found bool) {

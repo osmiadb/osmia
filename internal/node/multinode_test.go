@@ -208,7 +208,7 @@ func (c *simCluster) within(d time.Duration) (context.Context, context.CancelFun
 }
 
 // execOn runs the statements sql in one batch of the tenant tn on p.
-func execOn(ctx context.Context, p *queryprocessor.Processor, tn tenant.ID, sql ...string) error {
+func execOn(ctx context.Context, p *queryprocessor.Processor, tn tenant.Key, sql ...string) error {
 	steps := make([]queryprocessor.Step, len(sql))
 	for i, s := range sql {
 		steps[i] = queryprocessor.Step{SQL: s}
@@ -229,7 +229,7 @@ func ddlOn(ctx context.Context, p *queryprocessor.Processor, sql ...string) erro
 
 // queryInts runs sql as a query of tn on p, and returns the first column of
 // each row, as INT64.
-func queryInts(ctx context.Context, p *queryprocessor.Processor, tn tenant.ID, sql string) ([]int64, error) {
+func queryInts(ctx context.Context, p *queryprocessor.Processor, tn tenant.Key, sql string) ([]int64, error) {
 	var rows collectRows
 	if err := p.Query(ctx, tn, sql, nil, &rows); err != nil {
 		return nil, err
@@ -242,7 +242,7 @@ func queryInts(ctx context.Context, p *queryprocessor.Processor, tn tenant.ID, s
 }
 
 // mustInts is queryInts that fails the test on an error.
-func (c *simCluster) mustInts(p *queryprocessor.Processor, tn tenant.ID, sql string) []int64 {
+func (c *simCluster) mustInts(p *queryprocessor.Processor, tn tenant.Key, sql string) []int64 {
 	c.t.Helper()
 	ctx, cancel := c.within(time.Minute)
 	defer cancel()
@@ -254,7 +254,7 @@ func (c *simCluster) mustInts(p *queryprocessor.Processor, tn tenant.ID, sql str
 }
 
 // mustExec is execOn that fails the test on an error.
-func (c *simCluster) mustExec(p *queryprocessor.Processor, tn tenant.ID, sql ...string) {
+func (c *simCluster) mustExec(p *queryprocessor.Processor, tn tenant.Key, sql ...string) {
 	c.t.Helper()
 	ctx, cancel := c.within(time.Minute)
 	defer cancel()

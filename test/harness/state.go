@@ -52,10 +52,10 @@ func CheckState(m Model) []Violation {
 // decodeRowIDCounterTableID extracts the table ID from a row_id_counter key,
 // accepting either a shared or tenanted key layout.
 func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
-	if id, _, err := keyspace.DecodeRowIdCounterKey(key, false); err == nil {
+	if id, _, err := keyspace.DecodeRowIdCounterKey(key, 0); err == nil {
 		return catalog.ObjectID(id), nil
 	}
-	id, _, err := keyspace.DecodeRowIdCounterKey(key, true)
+	id, _, err := keyspace.DecodeRowIdCounterKey(key, tenantType)
 	if err != nil {
 		return 0, err
 	}
@@ -111,21 +111,21 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the state has row_id_counter key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.RowIdMap.Tag()):
-			id, _, _, err := keyspace.DecodeRowIdMapPrefix(kb, false)
+			id, _, _, err := keyspace.DecodeRowIdMapPrefix(kb, 0)
 			if err != nil {
 				vs = append(vs, stateViolation("the row_id_map key %x does not decode: %v", kb, err))
 			} else if tables[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has row_id_map key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.IndexEntry.Tag()):
-			id, _, _, _, err := keyspace.DecodeIndexEntryPrefix(kb, false)
+			id, _, _, _, err := keyspace.DecodeIndexEntryPrefix(kb, 0)
 			if err != nil {
 				vs = append(vs, stateViolation("the index_entry key %x does not decode: %v", kb, err))
 			} else if tables[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has index_entry key %x of the table %d, which has no descriptor", kb, id))
 			}
 		case bytes.HasPrefix(kb, keys.UniqueEntry.Tag()):
-			id, _, _, _, err := keyspace.DecodeUniqueEntryPrefix(kb, false)
+			id, _, _, _, err := keyspace.DecodeUniqueEntryPrefix(kb, 0)
 			if err != nil {
 				vs = append(vs, stateViolation("the unique_entry key %x does not decode: %v", kb, err))
 			} else if tables[catalog.ObjectID(id)] == nil {
@@ -274,7 +274,7 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the unindexed table %d has row_id_counter entry %x", id, key))
 				continue
 			}
-			if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(key), t.HasTenant()); err != nil {
+			if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(key), t.TenantTypeID()); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_counter key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -300,7 +300,7 @@ func ruleViolations(m Model) []Violation {
 				vs = append(vs, stateViolation("the unindexed table %d has row_id_map entry %x", id, key))
 				continue
 			}
-			if _, _, _, err := keyspace.DecodeRowIdMapKey([]byte(key), t.HasTenant()); err != nil {
+			if _, _, _, err := keyspace.DecodeRowIdMapKey([]byte(key), t.TenantTypeID()); err != nil {
 				vs = append(vs, stateViolation("the table %d row_id_map key %x does not decode: %v", id, key, err))
 				continue
 			}
@@ -443,9 +443,9 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 		}
 	}
 	var vs []Violation
-	ten := tenant.ID{}
+	ten := tenant.Key{}
 	if pos, ok := t.ColumnIndex(t.TenantColumn); ok && t.HasTenant() {
-		if ten, err = tenant.Of(typed[pos], "the tenant column"); err != nil {
+		if ten, err = tenant.Of(tenantType, tenant.BootstrapTypeName, typed[pos], "the tenant column"); err != nil {
 			return nil
 		}
 	}
@@ -498,7 +498,7 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 				s.rowIDMaps[mapKey] = be.PKBytes
 				kt := keyspace.NoTenant()
 				if t.HasTenant() {
-					kt = keyspace.ForTenant(tn)
+					kt = keyspace.ForTenant(tenantType, tn)
 				}
 				if ctrKey, cerr := keyspace.RowIdCounterKey(uint64(t.ID), kt); cerr == nil {
 					ck := string(ctrKey)
@@ -527,7 +527,7 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 // links returns the violations of the links of the row of t at key, with the
 // values row and typed, of the tenant ten: a value of a link that names no
 // row of its target.
-func (s *tableState) links(key string, row []Value, typed []types.Value, ten tenant.ID) []Violation {
+func (s *tableState) links(key string, row []Value, typed []types.Value, ten tenant.Key) []Violation {
 	var vs []Violation
 	t := s.t
 	for _, lnk := range t.Links {
@@ -556,7 +556,7 @@ func (s *tableState) links(key string, row []Value, typed []types.Value, ten ten
 		}
 		of := ten
 		if !target.HasTenant() {
-			of = tenant.ID{}
+			of = tenant.Key{}
 		}
 		named, err := access.Table{Def: target, Tenant: of}.RowKey(keyVals)
 		if err != nil {
@@ -848,7 +848,7 @@ func entryRowViolations(lsn logentry.LSN, ch *entryChanges) []Violation {
 func isLiveStreamEvent(m Model, sid logentry.StreamID, ev logentry.StreamEvent) bool {
 	kt := keyspace.NoTenant()
 	if ev.HasTenant {
-		kt = keyspace.ForTenant(ev.Tenant)
+		kt = keyspace.ForTenant(tenantType, ev.Tenant)
 	}
 	if k, err := keyspace.StreamBySeqKey(uint64(sid), kt, ev.Seq); err == nil {
 		if _, ok := m.Tables[string(k)]; ok {

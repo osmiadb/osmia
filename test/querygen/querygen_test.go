@@ -237,7 +237,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 		if len(steps) == 0 {
 			return
 		}
-		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx %v: %v", sqls, err)
 		}
 	}
@@ -251,7 +251,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 			m[name] = bind.ParamSlot{State: bind.ParamValue, Value: types.BoolValue(v)}
 		}
 		sink := &querySink{}
-		err := p.Query(t.Context(), tenant.ID{}, sql, m, sink)
+		err := p.Query(t.Context(), tenant.Key{}, sql, m, sink)
 		return sink.cols, sink.rows, err
 	}
 
@@ -347,7 +347,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 // executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
 // when tn is the zero ID and the first step is a statement that
 // ExecuteCatalogTx sends, such as DDL.
-func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.ID, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
+func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.Key, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
 	if _, ok := tn.Get(); !ok && len(steps) > 0 {
 		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
 			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)

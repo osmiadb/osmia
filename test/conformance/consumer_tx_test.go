@@ -312,7 +312,7 @@ func TestTheSettlementStatementsOfABatch(t *testing.T) {
 		if second.code != 0 || !res.GetReplayed() {
 			t.Errorf("the batch of the settlements sent again = %v, want the first response, replayed", second)
 		}
-		if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: "acme", Steps: []*osmiav1.SqlStep{ackOf(tenant)}}); got.code != 0 {
+		if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey("acme"), Steps: []*osmiav1.SqlStep{ackOf(tenant)}}); got.code != 0 {
 			t.Errorf("a batch of an ACK alone with the tenant of the event = %v, want its commit", got)
 		}
 		if n := cl.countOf(t, "done"); n != 1 {

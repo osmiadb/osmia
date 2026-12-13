@@ -74,10 +74,10 @@ type ConsumerTenant struct {
 // process, or in the DLQ. It reads them with look: of the tenant tn alone,
 // or of every tenant and of the events with no tenant for the zero ID. It
 // passes each key through acct, when it is not nil.
-func ReadConsumerTenants(look Look, acct *account.Statement, c *catalog.Consumer, tn tenant.ID, fn func(ConsumerTenant) error) error {
+func ReadConsumerTenants(look Look, acct *account.Statement, c *catalog.Consumer, tn tenant.Key, fn func(ConsumerTenant) error) error {
 	id, stream := uint64(c.ID), uint64(c.Stream)
 	if s, ok := tn.Get(); ok {
-		return consumerTenant(look, acct, id, keyspace.ForTenant(s), fn)
+		return consumerTenant(look, acct, id, keyspace.ForTenant(tn.TypeID(), s), fn)
 	}
 	owners := keyspace.StreamShardMinPosSpan(stream)
 	return look(owners.Start, owners.End, func(k, v []byte) error {

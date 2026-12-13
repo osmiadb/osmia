@@ -489,7 +489,12 @@ type TypeDescriptor struct {
 	BaseType *ColumnType `protobuf:"bytes,1,opt,name=base_type,json=baseType,proto3" json:"base_type,omitempty"`
 	// The table columns that use this nominal type (including inside Nullable,
 	// Array, Struct, or Map), in the order of their table IDs and then column IDs.
-	Users         []*TypeUser `protobuf:"bytes,2,rep,name=users,proto3" json:"users,omitempty"`
+	Users []*TypeUser `protobuf:"bytes,2,rep,name=users,proto3" json:"users,omitempty"`
+	// Whether the type is a tenant type.
+	//
+	// Skip: an old binary that skips this field applies each entry as a new
+	// binary does, because the State Machine never reads a descriptor.
+	IsTenant      bool `protobuf:"varint,3,opt,name=is_tenant,json=isTenant,proto3" json:"is_tenant,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -536,6 +541,13 @@ func (x *TypeDescriptor) GetUsers() []*TypeUser {
 		return x.Users
 	}
 	return nil
+}
+
+func (x *TypeDescriptor) GetIsTenant() bool {
+	if x != nil {
+		return x.IsTenant
+	}
+	return false
 }
 
 // TypeUser is a table column that uses a nominal type.
@@ -692,8 +704,14 @@ type TableDescriptor struct {
 	//
 	// Skip: as tenant_column_id.
 	IncomingTableLinks []*IncomingTableLink `protobuf:"bytes,19,rep,name=incoming_table_links,json=incomingTableLinks,proto3" json:"incoming_table_links,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// The object ID of the tenant type of the tenant column, or 0 when the
+	// table has no tenant column, or its tenant column is not of a declared
+	// tenant type.
+	//
+	// Skip: as tenant_column_id.
+	TenantTypeId  uint64 `protobuf:"varint,20,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TableDescriptor) Reset() {
@@ -824,6 +842,13 @@ func (x *TableDescriptor) GetIncomingTableLinks() []*IncomingTableLink {
 	return nil
 }
 
+func (x *TableDescriptor) GetTenantTypeId() uint64 {
+	if x != nil {
+		return x.TenantTypeId
+	}
+	return 0
+}
+
 // LinkDescriptor is a table-level LINK definition on a standard table.
 type LinkDescriptor struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -838,6 +863,12 @@ type LinkDescriptor struct {
 	TargetTableId uint64 `protobuf:"varint,4,opt,name=target_table_id,json=targetTableId,proto3" json:"target_table_id,omitempty"`
 	TargetSchema  string `protobuf:"bytes,5,opt,name=target_schema,json=targetSchema,proto3" json:"target_schema,omitempty"`
 	TargetName    string `protobuf:"bytes,6,opt,name=target_name,json=targetName,proto3" json:"target_name,omitempty"`
+	// Whether the link is ENFORCED: a write checks that the target row
+	// exists.
+	//
+	// Skip: as TableDescriptor.tenant_column_id, because the State Machine
+	// never reads a descriptor.
+	Enforced      bool `protobuf:"varint,7,opt,name=enforced,proto3" json:"enforced,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -912,6 +943,13 @@ func (x *LinkDescriptor) GetTargetName() string {
 		return x.TargetName
 	}
 	return ""
+}
+
+func (x *LinkDescriptor) GetEnforced() bool {
+	if x != nil {
+		return x.Enforced
+	}
+	return false
 }
 
 // IncomingTableLink is a table-level LINK of a table that points to the table
@@ -2138,16 +2176,17 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x06stream\x18\x03 \x01(\v2\x1d.internal.v1.StreamDescriptorH\x00R\x06stream\x12=\n" +
 	"\bconsumer\x18\x04 \x01(\v2\x1f.internal.v1.ConsumerDescriptorH\x00R\bconsumer\x12@\n" +
 	"\fnominal_type\x18\x05 \x01(\v2\x1b.internal.v1.TypeDescriptorH\x00R\vnominalTypeB\x06\n" +
-	"\x04kind\"s\n" +
+	"\x04kind\"\x90\x01\n" +
 	"\x0eTypeDescriptor\x124\n" +
 	"\tbase_type\x18\x01 \x01(\v2\x17.internal.v1.ColumnTypeR\bbaseType\x12+\n" +
-	"\x05users\x18\x02 \x03(\v2\x15.internal.v1.TypeUserR\x05users\"a\n" +
+	"\x05users\x18\x02 \x03(\v2\x15.internal.v1.TypeUserR\x05users\x12\x1b\n" +
+	"\tis_tenant\x18\x03 \x01(\bR\bisTenant\"a\n" +
 	"\bTypeUser\x12\x19\n" +
 	"\btable_id\x18\x01 \x01(\x04R\atableId\x12\x1b\n" +
 	"\tcolumn_id\x18\x02 \x01(\rR\bcolumnId\x12\x1d\n" +
 	"\n" +
 	"table_name\x18\x03 \x01(\tR\ttableName\"\x15\n" +
-	"\x13NamespaceDescriptor\"\xa4\x06\n" +
+	"\x13NamespaceDescriptor\"\xca\x06\n" +
 	"\x0fTableDescriptor\x127\n" +
 	"\acolumns\x18\x01 \x03(\v2\x1d.internal.v1.ColumnDescriptorR\acolumns\x12B\n" +
 	"\vprimary_key\x18\x02 \x01(\v2!.internal.v1.PrimaryKeyDescriptorR\n" +
@@ -2166,7 +2205,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\tis_shared\x18\x10 \x01(\bR\bisShared\x12\x1e\n" +
 	"\vmax_link_id\x18\x11 \x01(\rR\tmaxLinkId\x121\n" +
 	"\x05links\x18\x12 \x03(\v2\x1b.internal.v1.LinkDescriptorR\x05links\x12P\n" +
-	"\x14incoming_table_links\x18\x13 \x03(\v2\x1e.internal.v1.IncomingTableLinkR\x12incomingTableLinksJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\xc1\x01\n" +
+	"\x14incoming_table_links\x18\x13 \x03(\v2\x1e.internal.v1.IncomingTableLinkR\x12incomingTableLinks\x12$\n" +
+	"\x0etenant_type_id\x18\x14 \x01(\x04R\ftenantTypeIdJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10R\bref_keysR\x0eincoming_linksR\vappend_onlyR\x14time_index_column_idR\x13ttl_interval_micros\"\xdd\x01\n" +
 	"\x0eLinkDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1d\n" +
@@ -2175,7 +2215,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x0ftarget_table_id\x18\x04 \x01(\x04R\rtargetTableId\x12#\n" +
 	"\rtarget_schema\x18\x05 \x01(\tR\ftargetSchema\x12\x1f\n" +
 	"\vtarget_name\x18\x06 \x01(\tR\n" +
-	"targetName\"\x83\x01\n" +
+	"targetName\x12\x1a\n" +
+	"\benforced\x18\a \x01(\bR\benforced\"\x83\x01\n" +
 	"\x11IncomingTableLink\x12\x19\n" +
 	"\btable_id\x18\x01 \x01(\x04R\atableId\x12\x17\n" +
 	"\alink_id\x18\x02 \x01(\rR\x06linkId\x12\x1d\n" +

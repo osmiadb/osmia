@@ -606,11 +606,68 @@ func (x *MapEntry) GetValue() *Value {
 	return nil
 }
 
+// TenantKey names one tenant: the name of its tenant type, and its tenant
+// ID. type is "<namespace>.<type>", or "<type>" for a type in the namespace
+// public. id is the tenant ID in the canonical text form of the base type of
+// the tenant type. A request that omits the message does not specify a
+// tenant.
+type TenantKey struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Type          string                 `protobuf:"bytes,1,opt,name=type,proto3" json:"type,omitempty"`
+	Id            string                 `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TenantKey) Reset() {
+	*x = TenantKey{}
+	mi := &file_osmia_v1_database_service_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TenantKey) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TenantKey) ProtoMessage() {}
+
+func (x *TenantKey) ProtoReflect() protoreflect.Message {
+	mi := &file_osmia_v1_database_service_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TenantKey.ProtoReflect.Descriptor instead.
+func (*TenantKey) Descriptor() ([]byte, []int) {
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *TenantKey) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *TenantKey) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
 type QueryRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Sql           string                 `protobuf:"bytes,1,opt,name=sql,proto3" json:"sql,omitempty"`
 	Params        map[string]*Value      `protobuf:"bytes,7,rep,name=params,proto3" json:"params,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	Tenant        string                 `protobuf:"bytes,3,opt,name=tenant,proto3" json:"tenant,omitempty"`                        // If omitted, the read does not specify a tenant ID.
+	Tenant        *TenantKey             `protobuf:"bytes,3,opt,name=tenant,proto3" json:"tenant,omitempty"`                        // If omitted, the read does not specify a tenant.
 	Tag           string                 `protobuf:"bytes,4,opt,name=tag,proto3" json:"tag,omitempty"`                              // Optional. A name that identifies the operation.
 	PageSize      uint32                 `protobuf:"varint,5,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`   // Optional. The maximum number of rows in one page. 0 disables pagination.
 	PageToken     string                 `protobuf:"bytes,6,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"` // Optional. An opaque token from a previous page response.
@@ -620,7 +677,7 @@ type QueryRequest struct {
 
 func (x *QueryRequest) Reset() {
 	*x = QueryRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[7]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -632,7 +689,7 @@ func (x *QueryRequest) String() string {
 func (*QueryRequest) ProtoMessage() {}
 
 func (x *QueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[7]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -645,7 +702,7 @@ func (x *QueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryRequest.ProtoReflect.Descriptor instead.
 func (*QueryRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{7}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *QueryRequest) GetSql() string {
@@ -662,11 +719,11 @@ func (x *QueryRequest) GetParams() map[string]*Value {
 	return nil
 }
 
-func (x *QueryRequest) GetTenant() string {
+func (x *QueryRequest) GetTenant() *TenantKey {
 	if x != nil {
 		return x.Tenant
 	}
-	return ""
+	return nil
 }
 
 func (x *QueryRequest) GetTag() string {
@@ -702,7 +759,7 @@ type QueryResponse struct {
 
 func (x *QueryResponse) Reset() {
 	*x = QueryResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[8]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -714,7 +771,7 @@ func (x *QueryResponse) String() string {
 func (*QueryResponse) ProtoMessage() {}
 
 func (x *QueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[8]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -727,7 +784,7 @@ func (x *QueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryResponse.ProtoReflect.Descriptor instead.
 func (*QueryResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{8}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *QueryResponse) GetColumns() []*Column {
@@ -773,7 +830,7 @@ type TransactionRequest struct {
 
 func (x *TransactionRequest) Reset() {
 	*x = TransactionRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[9]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -785,7 +842,7 @@ func (x *TransactionRequest) String() string {
 func (*TransactionRequest) ProtoMessage() {}
 
 func (x *TransactionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[9]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -798,7 +855,7 @@ func (x *TransactionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransactionRequest.ProtoReflect.Descriptor instead.
 func (*TransactionRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{9}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *TransactionRequest) GetAction() isTransactionRequest_Action {
@@ -874,7 +931,7 @@ func (*TransactionRequest_Rollback) isTransactionRequest_Action() {}
 
 type BeginTx struct {
 	state                  protoimpl.MessageState `protogen:"open.v1"`
-	Tenant                 string                 `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"`                                                               // If omitted, the transaction does not specify a tenant ID.
+	Tenant                 *TenantKey             `protobuf:"bytes,1,opt,name=tenant,proto3" json:"tenant,omitempty"`                                                               // If omitted, the transaction does not specify a tenant.
 	IdempotencyKey         string                 `protobuf:"bytes,2,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`                         // If the key is recorded, the stream ends with committed (with replayed set) instead of begun.
 	IdempotencyTtl         *durationpb.Duration   `protobuf:"bytes,3,opt,name=idempotency_ttl,json=idempotencyTtl,proto3" json:"idempotency_ttl,omitempty"`                         // If omitted, 1 hour. The maximum is 7 days.
 	Tag                    string                 `protobuf:"bytes,4,opt,name=tag,proto3" json:"tag,omitempty"`                                                                     // Optional. A name that identifies the operation.
@@ -886,7 +943,7 @@ type BeginTx struct {
 
 func (x *BeginTx) Reset() {
 	*x = BeginTx{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[10]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -898,7 +955,7 @@ func (x *BeginTx) String() string {
 func (*BeginTx) ProtoMessage() {}
 
 func (x *BeginTx) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[10]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -911,14 +968,14 @@ func (x *BeginTx) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginTx.ProtoReflect.Descriptor instead.
 func (*BeginTx) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{10}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{11}
 }
 
-func (x *BeginTx) GetTenant() string {
+func (x *BeginTx) GetTenant() *TenantKey {
 	if x != nil {
 		return x.Tenant
 	}
-	return ""
+	return nil
 }
 
 func (x *BeginTx) GetIdempotencyKey() string {
@@ -965,7 +1022,7 @@ type CommitTx struct {
 
 func (x *CommitTx) Reset() {
 	*x = CommitTx{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[11]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -977,7 +1034,7 @@ func (x *CommitTx) String() string {
 func (*CommitTx) ProtoMessage() {}
 
 func (x *CommitTx) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[11]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -990,7 +1047,7 @@ func (x *CommitTx) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitTx.ProtoReflect.Descriptor instead.
 func (*CommitTx) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{11}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *CommitTx) GetSteps() []*SqlStep {
@@ -1008,7 +1065,7 @@ type RollbackTx struct {
 
 func (x *RollbackTx) Reset() {
 	*x = RollbackTx{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[12]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1020,7 +1077,7 @@ func (x *RollbackTx) String() string {
 func (*RollbackTx) ProtoMessage() {}
 
 func (x *RollbackTx) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[12]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1033,7 +1090,7 @@ func (x *RollbackTx) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RollbackTx.ProtoReflect.Descriptor instead.
 func (*RollbackTx) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{12}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{13}
 }
 
 type TransactionResponse struct {
@@ -1050,7 +1107,7 @@ type TransactionResponse struct {
 
 func (x *TransactionResponse) Reset() {
 	*x = TransactionResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[13]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1062,7 +1119,7 @@ func (x *TransactionResponse) String() string {
 func (*TransactionResponse) ProtoMessage() {}
 
 func (x *TransactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[13]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1075,7 +1132,7 @@ func (x *TransactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransactionResponse.ProtoReflect.Descriptor instead.
 func (*TransactionResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{13}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *TransactionResponse) GetResult() isTransactionResponse_Result {
@@ -1142,7 +1199,7 @@ type BeginTxResult struct {
 
 func (x *BeginTxResult) Reset() {
 	*x = BeginTxResult{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[14]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1154,7 +1211,7 @@ func (x *BeginTxResult) String() string {
 func (*BeginTxResult) ProtoMessage() {}
 
 func (x *BeginTxResult) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[14]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1167,7 +1224,7 @@ func (x *BeginTxResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BeginTxResult.ProtoReflect.Descriptor instead.
 func (*BeginTxResult) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{14}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{15}
 }
 
 type CommitTxResult struct {
@@ -1180,7 +1237,7 @@ type CommitTxResult struct {
 
 func (x *CommitTxResult) Reset() {
 	*x = CommitTxResult{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[15]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1192,7 +1249,7 @@ func (x *CommitTxResult) String() string {
 func (*CommitTxResult) ProtoMessage() {}
 
 func (x *CommitTxResult) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[15]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1205,7 +1262,7 @@ func (x *CommitTxResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CommitTxResult.ProtoReflect.Descriptor instead.
 func (*CommitTxResult) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{15}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CommitTxResult) GetResults() []*StepResult {
@@ -1228,8 +1285,8 @@ type ExecuteTxRequest struct {
 	IdempotencyTtl *durationpb.Duration   `protobuf:"bytes,2,opt,name=idempotency_ttl,json=idempotencyTtl,proto3" json:"idempotency_ttl,omitempty"` // If omitted, 1 hour. The maximum is 7 days.
 	// SQL steps that run in order. Each step can have a conditional guard.
 	Steps []*SqlStep `protobuf:"bytes,9,rep,name=steps,proto3" json:"steps,omitempty"`
-	// The tenant ID. If omitted, the transaction does not specify a tenant ID.
-	Tenant string `protobuf:"bytes,6,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	// The tenant. If omitted, the transaction does not specify a tenant.
+	Tenant *TenantKey `protobuf:"bytes,6,opt,name=tenant,proto3" json:"tenant,omitempty"`
 	// Optional. A name that identifies the operation.
 	Tag string `protobuf:"bytes,7,opt,name=tag,proto3" json:"tag,omitempty"`
 	// The transaction only reads its snapshot.
@@ -1242,7 +1299,7 @@ type ExecuteTxRequest struct {
 
 func (x *ExecuteTxRequest) Reset() {
 	*x = ExecuteTxRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[16]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1254,7 +1311,7 @@ func (x *ExecuteTxRequest) String() string {
 func (*ExecuteTxRequest) ProtoMessage() {}
 
 func (x *ExecuteTxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[16]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1267,7 +1324,7 @@ func (x *ExecuteTxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteTxRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteTxRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{16}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ExecuteTxRequest) GetIdempotencyKey() string {
@@ -1291,11 +1348,11 @@ func (x *ExecuteTxRequest) GetSteps() []*SqlStep {
 	return nil
 }
 
-func (x *ExecuteTxRequest) GetTenant() string {
+func (x *ExecuteTxRequest) GetTenant() *TenantKey {
 	if x != nil {
 		return x.Tenant
 	}
-	return ""
+	return nil
 }
 
 func (x *ExecuteTxRequest) GetTag() string {
@@ -1333,7 +1390,7 @@ type SqlStep struct {
 
 func (x *SqlStep) Reset() {
 	*x = SqlStep{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[17]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1345,7 +1402,7 @@ func (x *SqlStep) String() string {
 func (*SqlStep) ProtoMessage() {}
 
 func (x *SqlStep) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[17]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1358,7 +1415,7 @@ func (x *SqlStep) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SqlStep.ProtoReflect.Descriptor instead.
 func (*SqlStep) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{17}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SqlStep) GetSql() string {
@@ -1411,7 +1468,7 @@ type Assertion struct {
 
 func (x *Assertion) Reset() {
 	*x = Assertion{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[18]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1423,7 +1480,7 @@ func (x *Assertion) String() string {
 func (*Assertion) ProtoMessage() {}
 
 func (x *Assertion) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[18]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1436,7 +1493,7 @@ func (x *Assertion) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Assertion.ProtoReflect.Descriptor instead.
 func (*Assertion) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{18}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *Assertion) GetCondition() isAssertion_Condition {
@@ -1505,7 +1562,7 @@ type ExecuteTxResponse struct {
 
 func (x *ExecuteTxResponse) Reset() {
 	*x = ExecuteTxResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[19]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1517,7 +1574,7 @@ func (x *ExecuteTxResponse) String() string {
 func (*ExecuteTxResponse) ProtoMessage() {}
 
 func (x *ExecuteTxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[19]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1530,7 +1587,7 @@ func (x *ExecuteTxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteTxResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteTxResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{19}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ExecuteTxResponse) GetResults() []*StepResult {
@@ -1559,7 +1616,7 @@ type StepResult struct {
 
 func (x *StepResult) Reset() {
 	*x = StepResult{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[20]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1571,7 +1628,7 @@ func (x *StepResult) String() string {
 func (*StepResult) ProtoMessage() {}
 
 func (x *StepResult) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[20]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1584,7 +1641,7 @@ func (x *StepResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StepResult.ProtoReflect.Descriptor instead.
 func (*StepResult) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{20}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *StepResult) GetCount() uint64 {
@@ -1625,7 +1682,7 @@ type ResultSet struct {
 
 func (x *ResultSet) Reset() {
 	*x = ResultSet{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[21]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1637,7 +1694,7 @@ func (x *ResultSet) String() string {
 func (*ResultSet) ProtoMessage() {}
 
 func (x *ResultSet) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[21]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1650,7 +1707,7 @@ func (x *ResultSet) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResultSet.ProtoReflect.Descriptor instead.
 func (*ResultSet) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{21}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ResultSet) GetColumns() []*Column {
@@ -1677,7 +1734,7 @@ type Column struct {
 
 func (x *Column) Reset() {
 	*x = Column{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[22]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1689,7 +1746,7 @@ func (x *Column) String() string {
 func (*Column) ProtoMessage() {}
 
 func (x *Column) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[22]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1702,7 +1759,7 @@ func (x *Column) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Column.ProtoReflect.Descriptor instead.
 func (*Column) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{22}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *Column) GetName() string {
@@ -1728,7 +1785,7 @@ type Row struct {
 
 func (x *Row) Reset() {
 	*x = Row{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[23]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1740,7 +1797,7 @@ func (x *Row) String() string {
 func (*Row) ProtoMessage() {}
 
 func (x *Row) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[23]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1753,7 +1810,7 @@ func (x *Row) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Row.ProtoReflect.Descriptor instead.
 func (*Row) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{23}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *Row) GetValues() []*Value {
@@ -1771,7 +1828,7 @@ type Ack struct {
 
 func (x *Ack) Reset() {
 	*x = Ack{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[24]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1783,7 +1840,7 @@ func (x *Ack) String() string {
 func (*Ack) ProtoMessage() {}
 
 func (x *Ack) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[24]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1796,7 +1853,7 @@ func (x *Ack) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Ack.ProtoReflect.Descriptor instead.
 func (*Ack) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{24}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{25}
 }
 
 type Nak struct {
@@ -1809,7 +1866,7 @@ type Nak struct {
 
 func (x *Nak) Reset() {
 	*x = Nak{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[25]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1821,7 +1878,7 @@ func (x *Nak) String() string {
 func (*Nak) ProtoMessage() {}
 
 func (x *Nak) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[25]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1834,7 +1891,7 @@ func (x *Nak) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Nak.ProtoReflect.Descriptor instead.
 func (*Nak) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{25}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *Nak) GetDelay() *durationpb.Duration {
@@ -1860,7 +1917,7 @@ type Term struct {
 
 func (x *Term) Reset() {
 	*x = Term{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[26]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1872,7 +1929,7 @@ func (x *Term) String() string {
 func (*Term) ProtoMessage() {}
 
 func (x *Term) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[26]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1885,7 +1942,7 @@ func (x *Term) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Term.ProtoReflect.Descriptor instead.
 func (*Term) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{26}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *Term) GetReason() string {
@@ -1903,7 +1960,7 @@ type Cancel struct {
 
 func (x *Cancel) Reset() {
 	*x = Cancel{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[27]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1915,7 +1972,7 @@ func (x *Cancel) String() string {
 func (*Cancel) ProtoMessage() {}
 
 func (x *Cancel) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[27]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1928,7 +1985,7 @@ func (x *Cancel) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Cancel.ProtoReflect.Descriptor instead.
 func (*Cancel) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{27}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{28}
 }
 
 type Extend struct {
@@ -1939,7 +1996,7 @@ type Extend struct {
 
 func (x *Extend) Reset() {
 	*x = Extend{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[28]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1951,7 +2008,7 @@ func (x *Extend) String() string {
 func (*Extend) ProtoMessage() {}
 
 func (x *Extend) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[28]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1964,7 +2021,7 @@ func (x *Extend) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Extend.ProtoReflect.Descriptor instead.
 func (*Extend) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{28}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{29}
 }
 
 type SettleAction struct {
@@ -1984,7 +2041,7 @@ type SettleAction struct {
 
 func (x *SettleAction) Reset() {
 	*x = SettleAction{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[29]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1996,7 +2053,7 @@ func (x *SettleAction) String() string {
 func (*SettleAction) ProtoMessage() {}
 
 func (x *SettleAction) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[29]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2009,7 +2066,7 @@ func (x *SettleAction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettleAction.ProtoReflect.Descriptor instead.
 func (*SettleAction) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{29}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *SettleAction) GetReceipt() string {
@@ -2114,7 +2171,7 @@ type SettleRequest struct {
 
 func (x *SettleRequest) Reset() {
 	*x = SettleRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[30]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2126,7 +2183,7 @@ func (x *SettleRequest) String() string {
 func (*SettleRequest) ProtoMessage() {}
 
 func (x *SettleRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[30]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2139,7 +2196,7 @@ func (x *SettleRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettleRequest.ProtoReflect.Descriptor instead.
 func (*SettleRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{30}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *SettleRequest) GetActions() []*SettleAction {
@@ -2158,7 +2215,7 @@ type SettleResponse struct {
 
 func (x *SettleResponse) Reset() {
 	*x = SettleResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[31]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2170,7 +2227,7 @@ func (x *SettleResponse) String() string {
 func (*SettleResponse) ProtoMessage() {}
 
 func (x *SettleResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[31]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2183,7 +2240,7 @@ func (x *SettleResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettleResponse.ProtoReflect.Descriptor instead.
 func (*SettleResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{31}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *SettleResponse) GetResults() []*SettleResult {
@@ -2203,7 +2260,7 @@ type SettleResult struct {
 
 func (x *SettleResult) Reset() {
 	*x = SettleResult{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[32]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2215,7 +2272,7 @@ func (x *SettleResult) String() string {
 func (*SettleResult) ProtoMessage() {}
 
 func (x *SettleResult) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[32]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2228,7 +2285,7 @@ func (x *SettleResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SettleResult.ProtoReflect.Descriptor instead.
 func (*SettleResult) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{32}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *SettleResult) GetReceipt() string {
@@ -2255,7 +2312,7 @@ type ControlRequest struct {
 
 func (x *ControlRequest) Reset() {
 	*x = ControlRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[33]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2267,7 +2324,7 @@ func (x *ControlRequest) String() string {
 func (*ControlRequest) ProtoMessage() {}
 
 func (x *ControlRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[33]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2280,7 +2337,7 @@ func (x *ControlRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlRequest.ProtoReflect.Descriptor instead.
 func (*ControlRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{33}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ControlRequest) GetSql() string {
@@ -2305,7 +2362,7 @@ type ControlResponse struct {
 
 func (x *ControlResponse) Reset() {
 	*x = ControlResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[34]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2317,7 +2374,7 @@ func (x *ControlResponse) String() string {
 func (*ControlResponse) ProtoMessage() {}
 
 func (x *ControlResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[34]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2330,7 +2387,7 @@ func (x *ControlResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlResponse.ProtoReflect.Descriptor instead.
 func (*ControlResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{34}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{35}
 }
 
 type ExecuteCatalogTxRequest struct {
@@ -2346,7 +2403,7 @@ type ExecuteCatalogTxRequest struct {
 
 func (x *ExecuteCatalogTxRequest) Reset() {
 	*x = ExecuteCatalogTxRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[35]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2358,7 +2415,7 @@ func (x *ExecuteCatalogTxRequest) String() string {
 func (*ExecuteCatalogTxRequest) ProtoMessage() {}
 
 func (x *ExecuteCatalogTxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[35]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2371,7 +2428,7 @@ func (x *ExecuteCatalogTxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteCatalogTxRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteCatalogTxRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{35}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ExecuteCatalogTxRequest) GetStatements() []*SqlStep {
@@ -2419,7 +2476,7 @@ type ExecuteCatalogTxResponse struct {
 
 func (x *ExecuteCatalogTxResponse) Reset() {
 	*x = ExecuteCatalogTxResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[36]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2431,7 +2488,7 @@ func (x *ExecuteCatalogTxResponse) String() string {
 func (*ExecuteCatalogTxResponse) ProtoMessage() {}
 
 func (x *ExecuteCatalogTxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[36]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2444,7 +2501,7 @@ func (x *ExecuteCatalogTxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteCatalogTxResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteCatalogTxResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{36}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ExecuteCatalogTxResponse) GetResults() []*StepResult {
@@ -2476,7 +2533,7 @@ type StartJobRequest struct {
 
 func (x *StartJobRequest) Reset() {
 	*x = StartJobRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[37]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2488,7 +2545,7 @@ func (x *StartJobRequest) String() string {
 func (*StartJobRequest) ProtoMessage() {}
 
 func (x *StartJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[37]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2501,7 +2558,7 @@ func (x *StartJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartJobRequest.ProtoReflect.Descriptor instead.
 func (*StartJobRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{37}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *StartJobRequest) GetTenant() string {
@@ -2563,7 +2620,7 @@ type StartJobResponse struct {
 
 func (x *StartJobResponse) Reset() {
 	*x = StartJobResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[38]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2575,7 +2632,7 @@ func (x *StartJobResponse) String() string {
 func (*StartJobResponse) ProtoMessage() {}
 
 func (x *StartJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[38]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2588,7 +2645,7 @@ func (x *StartJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartJobResponse.ProtoReflect.Descriptor instead.
 func (*StartJobResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{38}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *StartJobResponse) GetJobId() string {
@@ -2616,7 +2673,7 @@ type ControlJobRequest struct {
 
 func (x *ControlJobRequest) Reset() {
 	*x = ControlJobRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[39]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2628,7 +2685,7 @@ func (x *ControlJobRequest) String() string {
 func (*ControlJobRequest) ProtoMessage() {}
 
 func (x *ControlJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[39]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2641,7 +2698,7 @@ func (x *ControlJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlJobRequest.ProtoReflect.Descriptor instead.
 func (*ControlJobRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{39}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ControlJobRequest) GetTenant() string {
@@ -2675,7 +2732,7 @@ type ControlJobResponse struct {
 
 func (x *ControlJobResponse) Reset() {
 	*x = ControlJobResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[40]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2687,7 +2744,7 @@ func (x *ControlJobResponse) String() string {
 func (*ControlJobResponse) ProtoMessage() {}
 
 func (x *ControlJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[40]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2700,7 +2757,7 @@ func (x *ControlJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlJobResponse.ProtoReflect.Descriptor instead.
 func (*ControlJobResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{40}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ControlJobResponse) GetState() string {
@@ -2730,7 +2787,7 @@ type ConsumeRequest struct {
 
 func (x *ConsumeRequest) Reset() {
 	*x = ConsumeRequest{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[41]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2742,7 +2799,7 @@ func (x *ConsumeRequest) String() string {
 func (*ConsumeRequest) ProtoMessage() {}
 
 func (x *ConsumeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[41]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2755,7 +2812,7 @@ func (x *ConsumeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConsumeRequest.ProtoReflect.Descriptor instead.
 func (*ConsumeRequest) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{41}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *ConsumeRequest) GetAction() isConsumeRequest_Action {
@@ -2808,7 +2865,7 @@ type SubscribeInit struct {
 
 func (x *SubscribeInit) Reset() {
 	*x = SubscribeInit{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[42]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2820,7 +2877,7 @@ func (x *SubscribeInit) String() string {
 func (*SubscribeInit) ProtoMessage() {}
 
 func (x *SubscribeInit) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[42]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2833,7 +2890,7 @@ func (x *SubscribeInit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribeInit.ProtoReflect.Descriptor instead.
 func (*SubscribeInit) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{42}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *SubscribeInit) GetConsumer() string {
@@ -2852,7 +2909,7 @@ type PullCredit struct {
 
 func (x *PullCredit) Reset() {
 	*x = PullCredit{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[43]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2864,7 +2921,7 @@ func (x *PullCredit) String() string {
 func (*PullCredit) ProtoMessage() {}
 
 func (x *PullCredit) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[43]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2877,7 +2934,7 @@ func (x *PullCredit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PullCredit.ProtoReflect.Descriptor instead.
 func (*PullCredit) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{43}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *PullCredit) GetCount() uint32 {
@@ -2896,7 +2953,7 @@ type ConsumeResponse struct {
 
 func (x *ConsumeResponse) Reset() {
 	*x = ConsumeResponse{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[44]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2908,7 +2965,7 @@ func (x *ConsumeResponse) String() string {
 func (*ConsumeResponse) ProtoMessage() {}
 
 func (x *ConsumeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[44]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2921,7 +2978,7 @@ func (x *ConsumeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConsumeResponse.ProtoReflect.Descriptor instead.
 func (*ConsumeResponse) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{44}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *ConsumeResponse) GetMessage() *DeliveredMessage {
@@ -2938,7 +2995,7 @@ type DeliveredMessage struct {
 	Seq           uint64                 `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
 	EmittedAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=emitted_at,json=emittedAt,proto3" json:"emitted_at,omitempty"`
 	Type          string                 `protobuf:"bytes,5,opt,name=type,proto3" json:"type,omitempty"`
-	Tenant        string                 `protobuf:"bytes,6,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Tenant        *TenantKey             `protobuf:"bytes,6,opt,name=tenant,proto3" json:"tenant,omitempty"` // The tenant of the event. Omitted for an event with no tenant.
 	DeliverCount  uint64                 `protobuf:"varint,7,opt,name=deliver_count,json=deliverCount,proto3" json:"deliver_count,omitempty"`
 	Headers       map[string]string      `protobuf:"bytes,8,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	Payload       []byte                 `protobuf:"bytes,9,opt,name=payload,proto3" json:"payload,omitempty"`
@@ -2951,7 +3008,7 @@ type DeliveredMessage struct {
 
 func (x *DeliveredMessage) Reset() {
 	*x = DeliveredMessage{}
-	mi := &file_osmia_v1_database_service_proto_msgTypes[45]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2963,7 +3020,7 @@ func (x *DeliveredMessage) String() string {
 func (*DeliveredMessage) ProtoMessage() {}
 
 func (x *DeliveredMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_osmia_v1_database_service_proto_msgTypes[45]
+	mi := &file_osmia_v1_database_service_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2976,7 +3033,7 @@ func (x *DeliveredMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeliveredMessage.ProtoReflect.Descriptor instead.
 func (*DeliveredMessage) Descriptor() ([]byte, []int) {
-	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{45}
+	return file_osmia_v1_database_service_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *DeliveredMessage) GetReceipt() string {
@@ -3014,11 +3071,11 @@ func (x *DeliveredMessage) GetType() string {
 	return ""
 }
 
-func (x *DeliveredMessage) GetTenant() string {
+func (x *DeliveredMessage) GetTenant() *TenantKey {
 	if x != nil {
 		return x.Tenant
 	}
-	return ""
+	return nil
 }
 
 func (x *DeliveredMessage) GetDeliverCount() uint64 {
@@ -3107,11 +3164,14 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\aentries\x18\x01 \x03(\v2\x12.osmia.v1.MapEntryR\aentries\"T\n" +
 	"\bMapEntry\x12!\n" +
 	"\x03key\x18\x01 \x01(\v2\x0f.osmia.v1.ValueR\x03key\x12%\n" +
-	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value\"\x94\x02\n" +
+	"\x05value\x18\x02 \x01(\v2\x0f.osmia.v1.ValueR\x05value\"/\n" +
+	"\tTenantKey\x12\x12\n" +
+	"\x04type\x18\x01 \x01(\tR\x04type\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"\xa9\x02\n" +
 	"\fQueryRequest\x12\x10\n" +
 	"\x03sql\x18\x01 \x01(\tR\x03sql\x12:\n" +
-	"\x06params\x18\a \x03(\v2\".osmia.v1.QueryRequest.ParamsEntryR\x06params\x12\x16\n" +
-	"\x06tenant\x18\x03 \x01(\tR\x06tenant\x12\x10\n" +
+	"\x06params\x18\a \x03(\v2\".osmia.v1.QueryRequest.ParamsEntryR\x06params\x12+\n" +
+	"\x06tenant\x18\x03 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x10\n" +
 	"\x03tag\x18\x04 \x01(\tR\x03tag\x12\x1b\n" +
 	"\tpage_size\x18\x05 \x01(\rR\bpageSize\x12\x1d\n" +
 	"\n" +
@@ -3129,9 +3189,9 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\aexecute\x18\x02 \x01(\v2\x11.osmia.v1.SqlStepH\x00R\aexecute\x12,\n" +
 	"\x06commit\x18\x03 \x01(\v2\x12.osmia.v1.CommitTxH\x00R\x06commit\x122\n" +
 	"\brollback\x18\x04 \x01(\v2\x14.osmia.v1.RollbackTxH\x00R\brollbackB\b\n" +
-	"\x06action\"\xf6\x01\n" +
-	"\aBeginTx\x12\x16\n" +
-	"\x06tenant\x18\x01 \x01(\tR\x06tenant\x12'\n" +
+	"\x06action\"\x8b\x02\n" +
+	"\aBeginTx\x12+\n" +
+	"\x06tenant\x18\x01 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12'\n" +
 	"\x0fidempotency_key\x18\x02 \x01(\tR\x0eidempotencyKey\x12B\n" +
 	"\x0fidempotency_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\x0eidempotencyTtl\x12\x10\n" +
 	"\x03tag\x18\x04 \x01(\tR\x03tag\x12\x1b\n" +
@@ -3149,12 +3209,12 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"\rBeginTxResult\"b\n" +
 	"\x0eCommitTxResult\x12.\n" +
 	"\aresults\x18\x03 \x03(\v2\x14.osmia.v1.StepResultR\aresults\x12\x1a\n" +
-	"\breplayed\x18\x02 \x01(\bR\breplayedJ\x04\b\x01\x10\x02\"\xa0\x02\n" +
+	"\breplayed\x18\x02 \x01(\bR\breplayedJ\x04\b\x01\x10\x02\"\xb5\x02\n" +
 	"\x10ExecuteTxRequest\x12'\n" +
 	"\x0fidempotency_key\x18\x01 \x01(\tR\x0eidempotencyKey\x12B\n" +
 	"\x0fidempotency_ttl\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x0eidempotencyTtl\x12'\n" +
-	"\x05steps\x18\t \x03(\v2\x11.osmia.v1.SqlStepR\x05steps\x12\x16\n" +
-	"\x06tenant\x18\x06 \x01(\tR\x06tenant\x12\x10\n" +
+	"\x05steps\x18\t \x03(\v2\x11.osmia.v1.SqlStepR\x05steps\x12+\n" +
+	"\x06tenant\x18\x06 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12\x10\n" +
 	"\x03tag\x18\a \x01(\tR\x03tag\x12\x1b\n" +
 	"\tread_only\x18\n" +
 	" \x01(\bR\breadOnly\x12\x17\n" +
@@ -3266,15 +3326,15 @@ const file_osmia_v1_database_service_proto_rawDesc = "" +
 	"PullCredit\x12\x14\n" +
 	"\x05count\x18\x01 \x01(\rR\x05count\"G\n" +
 	"\x0fConsumeResponse\x124\n" +
-	"\amessage\x18\x01 \x01(\v2\x1a.osmia.v1.DeliveredMessageR\amessage\"\xfc\x03\n" +
+	"\amessage\x18\x01 \x01(\v2\x1a.osmia.v1.DeliveredMessageR\amessage\"\x91\x04\n" +
 	"\x10DeliveredMessage\x12\x18\n" +
 	"\areceipt\x18\x01 \x01(\tR\areceipt\x12\x19\n" +
 	"\bevent_id\x18\x02 \x01(\tR\aeventId\x12\x10\n" +
 	"\x03seq\x18\x03 \x01(\x04R\x03seq\x129\n" +
 	"\n" +
 	"emitted_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\temittedAt\x12\x12\n" +
-	"\x04type\x18\x05 \x01(\tR\x04type\x12\x16\n" +
-	"\x06tenant\x18\x06 \x01(\tR\x06tenant\x12#\n" +
+	"\x04type\x18\x05 \x01(\tR\x04type\x12+\n" +
+	"\x06tenant\x18\x06 \x01(\v2\x13.osmia.v1.TenantKeyR\x06tenant\x12#\n" +
 	"\rdeliver_count\x18\a \x01(\x04R\fdeliverCount\x12A\n" +
 	"\aheaders\x18\b \x03(\v2'.osmia.v1.DeliveredMessage.HeadersEntryR\aheaders\x12\x18\n" +
 	"\apayload\x18\t \x01(\fR\apayload\x12!\n" +
@@ -3311,7 +3371,7 @@ func file_osmia_v1_database_service_proto_rawDescGZIP() []byte {
 	return file_osmia_v1_database_service_proto_rawDescData
 }
 
-var file_osmia_v1_database_service_proto_msgTypes = make([]protoimpl.MessageInfo, 52)
+var file_osmia_v1_database_service_proto_msgTypes = make([]protoimpl.MessageInfo, 53)
 var file_osmia_v1_database_service_proto_goTypes = []any{
 	(*GetServerInfoRequest)(nil),     // 0: osmia.v1.GetServerInfoRequest
 	(*GetServerInfoResponse)(nil),    // 1: osmia.v1.GetServerInfoResponse
@@ -3320,61 +3380,62 @@ var file_osmia_v1_database_service_proto_goTypes = []any{
 	(*StructValue)(nil),              // 4: osmia.v1.StructValue
 	(*MapValue)(nil),                 // 5: osmia.v1.MapValue
 	(*MapEntry)(nil),                 // 6: osmia.v1.MapEntry
-	(*QueryRequest)(nil),             // 7: osmia.v1.QueryRequest
-	(*QueryResponse)(nil),            // 8: osmia.v1.QueryResponse
-	(*TransactionRequest)(nil),       // 9: osmia.v1.TransactionRequest
-	(*BeginTx)(nil),                  // 10: osmia.v1.BeginTx
-	(*CommitTx)(nil),                 // 11: osmia.v1.CommitTx
-	(*RollbackTx)(nil),               // 12: osmia.v1.RollbackTx
-	(*TransactionResponse)(nil),      // 13: osmia.v1.TransactionResponse
-	(*BeginTxResult)(nil),            // 14: osmia.v1.BeginTxResult
-	(*CommitTxResult)(nil),           // 15: osmia.v1.CommitTxResult
-	(*ExecuteTxRequest)(nil),         // 16: osmia.v1.ExecuteTxRequest
-	(*SqlStep)(nil),                  // 17: osmia.v1.SqlStep
-	(*Assertion)(nil),                // 18: osmia.v1.Assertion
-	(*ExecuteTxResponse)(nil),        // 19: osmia.v1.ExecuteTxResponse
-	(*StepResult)(nil),               // 20: osmia.v1.StepResult
-	(*ResultSet)(nil),                // 21: osmia.v1.ResultSet
-	(*Column)(nil),                   // 22: osmia.v1.Column
-	(*Row)(nil),                      // 23: osmia.v1.Row
-	(*Ack)(nil),                      // 24: osmia.v1.Ack
-	(*Nak)(nil),                      // 25: osmia.v1.Nak
-	(*Term)(nil),                     // 26: osmia.v1.Term
-	(*Cancel)(nil),                   // 27: osmia.v1.Cancel
-	(*Extend)(nil),                   // 28: osmia.v1.Extend
-	(*SettleAction)(nil),             // 29: osmia.v1.SettleAction
-	(*SettleRequest)(nil),            // 30: osmia.v1.SettleRequest
-	(*SettleResponse)(nil),           // 31: osmia.v1.SettleResponse
-	(*SettleResult)(nil),             // 32: osmia.v1.SettleResult
-	(*ControlRequest)(nil),           // 33: osmia.v1.ControlRequest
-	(*ControlResponse)(nil),          // 34: osmia.v1.ControlResponse
-	(*ExecuteCatalogTxRequest)(nil),  // 35: osmia.v1.ExecuteCatalogTxRequest
-	(*ExecuteCatalogTxResponse)(nil), // 36: osmia.v1.ExecuteCatalogTxResponse
-	(*StartJobRequest)(nil),          // 37: osmia.v1.StartJobRequest
-	(*StartJobResponse)(nil),         // 38: osmia.v1.StartJobResponse
-	(*ControlJobRequest)(nil),        // 39: osmia.v1.ControlJobRequest
-	(*ControlJobResponse)(nil),       // 40: osmia.v1.ControlJobResponse
-	(*ConsumeRequest)(nil),           // 41: osmia.v1.ConsumeRequest
-	(*SubscribeInit)(nil),            // 42: osmia.v1.SubscribeInit
-	(*PullCredit)(nil),               // 43: osmia.v1.PullCredit
-	(*ConsumeResponse)(nil),          // 44: osmia.v1.ConsumeResponse
-	(*DeliveredMessage)(nil),         // 45: osmia.v1.DeliveredMessage
-	nil,                              // 46: osmia.v1.QueryRequest.ParamsEntry
-	nil,                              // 47: osmia.v1.SqlStep.ParamsEntry
-	nil,                              // 48: osmia.v1.ControlRequest.ParamsEntry
-	nil,                              // 49: osmia.v1.StartJobRequest.ParamsEntry
-	nil,                              // 50: osmia.v1.ControlJobRequest.ParamsEntry
-	nil,                              // 51: osmia.v1.DeliveredMessage.HeadersEntry
-	(structpb.NullValue)(0),          // 52: google.protobuf.NullValue
-	(*timestamppb.Timestamp)(nil),    // 53: google.protobuf.Timestamp
-	(*date.Date)(nil),                // 54: google.type.Date
-	(*durationpb.Duration)(nil),      // 55: google.protobuf.Duration
+	(*TenantKey)(nil),                // 7: osmia.v1.TenantKey
+	(*QueryRequest)(nil),             // 8: osmia.v1.QueryRequest
+	(*QueryResponse)(nil),            // 9: osmia.v1.QueryResponse
+	(*TransactionRequest)(nil),       // 10: osmia.v1.TransactionRequest
+	(*BeginTx)(nil),                  // 11: osmia.v1.BeginTx
+	(*CommitTx)(nil),                 // 12: osmia.v1.CommitTx
+	(*RollbackTx)(nil),               // 13: osmia.v1.RollbackTx
+	(*TransactionResponse)(nil),      // 14: osmia.v1.TransactionResponse
+	(*BeginTxResult)(nil),            // 15: osmia.v1.BeginTxResult
+	(*CommitTxResult)(nil),           // 16: osmia.v1.CommitTxResult
+	(*ExecuteTxRequest)(nil),         // 17: osmia.v1.ExecuteTxRequest
+	(*SqlStep)(nil),                  // 18: osmia.v1.SqlStep
+	(*Assertion)(nil),                // 19: osmia.v1.Assertion
+	(*ExecuteTxResponse)(nil),        // 20: osmia.v1.ExecuteTxResponse
+	(*StepResult)(nil),               // 21: osmia.v1.StepResult
+	(*ResultSet)(nil),                // 22: osmia.v1.ResultSet
+	(*Column)(nil),                   // 23: osmia.v1.Column
+	(*Row)(nil),                      // 24: osmia.v1.Row
+	(*Ack)(nil),                      // 25: osmia.v1.Ack
+	(*Nak)(nil),                      // 26: osmia.v1.Nak
+	(*Term)(nil),                     // 27: osmia.v1.Term
+	(*Cancel)(nil),                   // 28: osmia.v1.Cancel
+	(*Extend)(nil),                   // 29: osmia.v1.Extend
+	(*SettleAction)(nil),             // 30: osmia.v1.SettleAction
+	(*SettleRequest)(nil),            // 31: osmia.v1.SettleRequest
+	(*SettleResponse)(nil),           // 32: osmia.v1.SettleResponse
+	(*SettleResult)(nil),             // 33: osmia.v1.SettleResult
+	(*ControlRequest)(nil),           // 34: osmia.v1.ControlRequest
+	(*ControlResponse)(nil),          // 35: osmia.v1.ControlResponse
+	(*ExecuteCatalogTxRequest)(nil),  // 36: osmia.v1.ExecuteCatalogTxRequest
+	(*ExecuteCatalogTxResponse)(nil), // 37: osmia.v1.ExecuteCatalogTxResponse
+	(*StartJobRequest)(nil),          // 38: osmia.v1.StartJobRequest
+	(*StartJobResponse)(nil),         // 39: osmia.v1.StartJobResponse
+	(*ControlJobRequest)(nil),        // 40: osmia.v1.ControlJobRequest
+	(*ControlJobResponse)(nil),       // 41: osmia.v1.ControlJobResponse
+	(*ConsumeRequest)(nil),           // 42: osmia.v1.ConsumeRequest
+	(*SubscribeInit)(nil),            // 43: osmia.v1.SubscribeInit
+	(*PullCredit)(nil),               // 44: osmia.v1.PullCredit
+	(*ConsumeResponse)(nil),          // 45: osmia.v1.ConsumeResponse
+	(*DeliveredMessage)(nil),         // 46: osmia.v1.DeliveredMessage
+	nil,                              // 47: osmia.v1.QueryRequest.ParamsEntry
+	nil,                              // 48: osmia.v1.SqlStep.ParamsEntry
+	nil,                              // 49: osmia.v1.ControlRequest.ParamsEntry
+	nil,                              // 50: osmia.v1.StartJobRequest.ParamsEntry
+	nil,                              // 51: osmia.v1.ControlJobRequest.ParamsEntry
+	nil,                              // 52: osmia.v1.DeliveredMessage.HeadersEntry
+	(structpb.NullValue)(0),          // 53: google.protobuf.NullValue
+	(*timestamppb.Timestamp)(nil),    // 54: google.protobuf.Timestamp
+	(*date.Date)(nil),                // 55: google.type.Date
+	(*durationpb.Duration)(nil),      // 56: google.protobuf.Duration
 }
 var file_osmia_v1_database_service_proto_depIdxs = []int32{
-	52, // 0: osmia.v1.Value.null:type_name -> google.protobuf.NullValue
-	53, // 1: osmia.v1.Value.timestamp_value:type_name -> google.protobuf.Timestamp
-	54, // 2: osmia.v1.Value.date_value:type_name -> google.type.Date
-	55, // 3: osmia.v1.Value.interval_value:type_name -> google.protobuf.Duration
+	53, // 0: osmia.v1.Value.null:type_name -> google.protobuf.NullValue
+	54, // 1: osmia.v1.Value.timestamp_value:type_name -> google.protobuf.Timestamp
+	55, // 2: osmia.v1.Value.date_value:type_name -> google.type.Date
+	56, // 3: osmia.v1.Value.interval_value:type_name -> google.protobuf.Duration
 	3,  // 4: osmia.v1.Value.array_value:type_name -> osmia.v1.ArrayValue
 	4,  // 5: osmia.v1.Value.struct_value:type_name -> osmia.v1.StructValue
 	5,  // 6: osmia.v1.Value.map_value:type_name -> osmia.v1.MapValue
@@ -3383,79 +3444,83 @@ var file_osmia_v1_database_service_proto_depIdxs = []int32{
 	6,  // 9: osmia.v1.MapValue.entries:type_name -> osmia.v1.MapEntry
 	2,  // 10: osmia.v1.MapEntry.key:type_name -> osmia.v1.Value
 	2,  // 11: osmia.v1.MapEntry.value:type_name -> osmia.v1.Value
-	46, // 12: osmia.v1.QueryRequest.params:type_name -> osmia.v1.QueryRequest.ParamsEntry
-	22, // 13: osmia.v1.QueryResponse.columns:type_name -> osmia.v1.Column
-	23, // 14: osmia.v1.QueryResponse.rows:type_name -> osmia.v1.Row
-	10, // 15: osmia.v1.TransactionRequest.begin:type_name -> osmia.v1.BeginTx
-	17, // 16: osmia.v1.TransactionRequest.execute:type_name -> osmia.v1.SqlStep
-	11, // 17: osmia.v1.TransactionRequest.commit:type_name -> osmia.v1.CommitTx
-	12, // 18: osmia.v1.TransactionRequest.rollback:type_name -> osmia.v1.RollbackTx
-	55, // 19: osmia.v1.BeginTx.idempotency_ttl:type_name -> google.protobuf.Duration
-	17, // 20: osmia.v1.CommitTx.steps:type_name -> osmia.v1.SqlStep
-	14, // 21: osmia.v1.TransactionResponse.begun:type_name -> osmia.v1.BeginTxResult
-	20, // 22: osmia.v1.TransactionResponse.step:type_name -> osmia.v1.StepResult
-	15, // 23: osmia.v1.TransactionResponse.committed:type_name -> osmia.v1.CommitTxResult
-	20, // 24: osmia.v1.CommitTxResult.results:type_name -> osmia.v1.StepResult
-	55, // 25: osmia.v1.ExecuteTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
-	17, // 26: osmia.v1.ExecuteTxRequest.steps:type_name -> osmia.v1.SqlStep
-	47, // 27: osmia.v1.SqlStep.params:type_name -> osmia.v1.SqlStep.ParamsEntry
-	18, // 28: osmia.v1.SqlStep.assert:type_name -> osmia.v1.Assertion
-	20, // 29: osmia.v1.ExecuteTxResponse.results:type_name -> osmia.v1.StepResult
-	21, // 30: osmia.v1.StepResult.rows:type_name -> osmia.v1.ResultSet
-	22, // 31: osmia.v1.ResultSet.columns:type_name -> osmia.v1.Column
-	23, // 32: osmia.v1.ResultSet.rows:type_name -> osmia.v1.Row
-	2,  // 33: osmia.v1.Row.values:type_name -> osmia.v1.Value
-	55, // 34: osmia.v1.Nak.delay:type_name -> google.protobuf.Duration
-	24, // 35: osmia.v1.SettleAction.ack:type_name -> osmia.v1.Ack
-	25, // 36: osmia.v1.SettleAction.nak:type_name -> osmia.v1.Nak
-	26, // 37: osmia.v1.SettleAction.term:type_name -> osmia.v1.Term
-	28, // 38: osmia.v1.SettleAction.extend:type_name -> osmia.v1.Extend
-	27, // 39: osmia.v1.SettleAction.cancel:type_name -> osmia.v1.Cancel
-	29, // 40: osmia.v1.SettleRequest.actions:type_name -> osmia.v1.SettleAction
-	32, // 41: osmia.v1.SettleResponse.results:type_name -> osmia.v1.SettleResult
-	48, // 42: osmia.v1.ControlRequest.params:type_name -> osmia.v1.ControlRequest.ParamsEntry
-	17, // 43: osmia.v1.ExecuteCatalogTxRequest.statements:type_name -> osmia.v1.SqlStep
-	55, // 44: osmia.v1.ExecuteCatalogTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
-	20, // 45: osmia.v1.ExecuteCatalogTxResponse.results:type_name -> osmia.v1.StepResult
-	49, // 46: osmia.v1.StartJobRequest.params:type_name -> osmia.v1.StartJobRequest.ParamsEntry
-	55, // 47: osmia.v1.StartJobRequest.idempotency_ttl:type_name -> google.protobuf.Duration
-	50, // 48: osmia.v1.ControlJobRequest.params:type_name -> osmia.v1.ControlJobRequest.ParamsEntry
-	42, // 49: osmia.v1.ConsumeRequest.init:type_name -> osmia.v1.SubscribeInit
-	43, // 50: osmia.v1.ConsumeRequest.credit:type_name -> osmia.v1.PullCredit
-	45, // 51: osmia.v1.ConsumeResponse.message:type_name -> osmia.v1.DeliveredMessage
-	53, // 52: osmia.v1.DeliveredMessage.emitted_at:type_name -> google.protobuf.Timestamp
-	51, // 53: osmia.v1.DeliveredMessage.headers:type_name -> osmia.v1.DeliveredMessage.HeadersEntry
-	55, // 54: osmia.v1.DeliveredMessage.ack_wait:type_name -> google.protobuf.Duration
-	2,  // 55: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 56: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 57: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 58: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	2,  // 59: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
-	7,  // 60: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
-	16, // 61: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
-	9,  // 62: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
-	41, // 63: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
-	30, // 64: osmia.v1.DatabaseService.Settle:input_type -> osmia.v1.SettleRequest
-	33, // 65: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
-	35, // 66: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
-	37, // 67: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
-	39, // 68: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
-	0,  // 69: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
-	8,  // 70: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
-	19, // 71: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
-	13, // 72: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
-	44, // 73: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
-	31, // 74: osmia.v1.DatabaseService.Settle:output_type -> osmia.v1.SettleResponse
-	34, // 75: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
-	36, // 76: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
-	38, // 77: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
-	40, // 78: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
-	1,  // 79: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
-	70, // [70:80] is the sub-list for method output_type
-	60, // [60:70] is the sub-list for method input_type
-	60, // [60:60] is the sub-list for extension type_name
-	60, // [60:60] is the sub-list for extension extendee
-	0,  // [0:60] is the sub-list for field type_name
+	47, // 12: osmia.v1.QueryRequest.params:type_name -> osmia.v1.QueryRequest.ParamsEntry
+	7,  // 13: osmia.v1.QueryRequest.tenant:type_name -> osmia.v1.TenantKey
+	23, // 14: osmia.v1.QueryResponse.columns:type_name -> osmia.v1.Column
+	24, // 15: osmia.v1.QueryResponse.rows:type_name -> osmia.v1.Row
+	11, // 16: osmia.v1.TransactionRequest.begin:type_name -> osmia.v1.BeginTx
+	18, // 17: osmia.v1.TransactionRequest.execute:type_name -> osmia.v1.SqlStep
+	12, // 18: osmia.v1.TransactionRequest.commit:type_name -> osmia.v1.CommitTx
+	13, // 19: osmia.v1.TransactionRequest.rollback:type_name -> osmia.v1.RollbackTx
+	7,  // 20: osmia.v1.BeginTx.tenant:type_name -> osmia.v1.TenantKey
+	56, // 21: osmia.v1.BeginTx.idempotency_ttl:type_name -> google.protobuf.Duration
+	18, // 22: osmia.v1.CommitTx.steps:type_name -> osmia.v1.SqlStep
+	15, // 23: osmia.v1.TransactionResponse.begun:type_name -> osmia.v1.BeginTxResult
+	21, // 24: osmia.v1.TransactionResponse.step:type_name -> osmia.v1.StepResult
+	16, // 25: osmia.v1.TransactionResponse.committed:type_name -> osmia.v1.CommitTxResult
+	21, // 26: osmia.v1.CommitTxResult.results:type_name -> osmia.v1.StepResult
+	56, // 27: osmia.v1.ExecuteTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
+	18, // 28: osmia.v1.ExecuteTxRequest.steps:type_name -> osmia.v1.SqlStep
+	7,  // 29: osmia.v1.ExecuteTxRequest.tenant:type_name -> osmia.v1.TenantKey
+	48, // 30: osmia.v1.SqlStep.params:type_name -> osmia.v1.SqlStep.ParamsEntry
+	19, // 31: osmia.v1.SqlStep.assert:type_name -> osmia.v1.Assertion
+	21, // 32: osmia.v1.ExecuteTxResponse.results:type_name -> osmia.v1.StepResult
+	22, // 33: osmia.v1.StepResult.rows:type_name -> osmia.v1.ResultSet
+	23, // 34: osmia.v1.ResultSet.columns:type_name -> osmia.v1.Column
+	24, // 35: osmia.v1.ResultSet.rows:type_name -> osmia.v1.Row
+	2,  // 36: osmia.v1.Row.values:type_name -> osmia.v1.Value
+	56, // 37: osmia.v1.Nak.delay:type_name -> google.protobuf.Duration
+	25, // 38: osmia.v1.SettleAction.ack:type_name -> osmia.v1.Ack
+	26, // 39: osmia.v1.SettleAction.nak:type_name -> osmia.v1.Nak
+	27, // 40: osmia.v1.SettleAction.term:type_name -> osmia.v1.Term
+	29, // 41: osmia.v1.SettleAction.extend:type_name -> osmia.v1.Extend
+	28, // 42: osmia.v1.SettleAction.cancel:type_name -> osmia.v1.Cancel
+	30, // 43: osmia.v1.SettleRequest.actions:type_name -> osmia.v1.SettleAction
+	33, // 44: osmia.v1.SettleResponse.results:type_name -> osmia.v1.SettleResult
+	49, // 45: osmia.v1.ControlRequest.params:type_name -> osmia.v1.ControlRequest.ParamsEntry
+	18, // 46: osmia.v1.ExecuteCatalogTxRequest.statements:type_name -> osmia.v1.SqlStep
+	56, // 47: osmia.v1.ExecuteCatalogTxRequest.idempotency_ttl:type_name -> google.protobuf.Duration
+	21, // 48: osmia.v1.ExecuteCatalogTxResponse.results:type_name -> osmia.v1.StepResult
+	50, // 49: osmia.v1.StartJobRequest.params:type_name -> osmia.v1.StartJobRequest.ParamsEntry
+	56, // 50: osmia.v1.StartJobRequest.idempotency_ttl:type_name -> google.protobuf.Duration
+	51, // 51: osmia.v1.ControlJobRequest.params:type_name -> osmia.v1.ControlJobRequest.ParamsEntry
+	43, // 52: osmia.v1.ConsumeRequest.init:type_name -> osmia.v1.SubscribeInit
+	44, // 53: osmia.v1.ConsumeRequest.credit:type_name -> osmia.v1.PullCredit
+	46, // 54: osmia.v1.ConsumeResponse.message:type_name -> osmia.v1.DeliveredMessage
+	54, // 55: osmia.v1.DeliveredMessage.emitted_at:type_name -> google.protobuf.Timestamp
+	7,  // 56: osmia.v1.DeliveredMessage.tenant:type_name -> osmia.v1.TenantKey
+	52, // 57: osmia.v1.DeliveredMessage.headers:type_name -> osmia.v1.DeliveredMessage.HeadersEntry
+	56, // 58: osmia.v1.DeliveredMessage.ack_wait:type_name -> google.protobuf.Duration
+	2,  // 59: osmia.v1.QueryRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 60: osmia.v1.SqlStep.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 61: osmia.v1.ControlRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 62: osmia.v1.StartJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	2,  // 63: osmia.v1.ControlJobRequest.ParamsEntry.value:type_name -> osmia.v1.Value
+	8,  // 64: osmia.v1.DatabaseService.Query:input_type -> osmia.v1.QueryRequest
+	17, // 65: osmia.v1.DatabaseService.ExecuteTx:input_type -> osmia.v1.ExecuteTxRequest
+	10, // 66: osmia.v1.DatabaseService.Transaction:input_type -> osmia.v1.TransactionRequest
+	42, // 67: osmia.v1.DatabaseService.Consume:input_type -> osmia.v1.ConsumeRequest
+	31, // 68: osmia.v1.DatabaseService.Settle:input_type -> osmia.v1.SettleRequest
+	34, // 69: osmia.v1.DatabaseService.Control:input_type -> osmia.v1.ControlRequest
+	36, // 70: osmia.v1.DatabaseService.ExecuteCatalogTx:input_type -> osmia.v1.ExecuteCatalogTxRequest
+	38, // 71: osmia.v1.DatabaseService.StartJob:input_type -> osmia.v1.StartJobRequest
+	40, // 72: osmia.v1.DatabaseService.ControlJob:input_type -> osmia.v1.ControlJobRequest
+	0,  // 73: osmia.v1.DatabaseService.GetServerInfo:input_type -> osmia.v1.GetServerInfoRequest
+	9,  // 74: osmia.v1.DatabaseService.Query:output_type -> osmia.v1.QueryResponse
+	20, // 75: osmia.v1.DatabaseService.ExecuteTx:output_type -> osmia.v1.ExecuteTxResponse
+	14, // 76: osmia.v1.DatabaseService.Transaction:output_type -> osmia.v1.TransactionResponse
+	45, // 77: osmia.v1.DatabaseService.Consume:output_type -> osmia.v1.ConsumeResponse
+	32, // 78: osmia.v1.DatabaseService.Settle:output_type -> osmia.v1.SettleResponse
+	35, // 79: osmia.v1.DatabaseService.Control:output_type -> osmia.v1.ControlResponse
+	37, // 80: osmia.v1.DatabaseService.ExecuteCatalogTx:output_type -> osmia.v1.ExecuteCatalogTxResponse
+	39, // 81: osmia.v1.DatabaseService.StartJob:output_type -> osmia.v1.StartJobResponse
+	41, // 82: osmia.v1.DatabaseService.ControlJob:output_type -> osmia.v1.ControlJobResponse
+	1,  // 83: osmia.v1.DatabaseService.GetServerInfo:output_type -> osmia.v1.GetServerInfoResponse
+	74, // [74:84] is the sub-list for method output_type
+	64, // [64:74] is the sub-list for method input_type
+	64, // [64:64] is the sub-list for extension type_name
+	64, // [64:64] is the sub-list for extension extendee
+	0,  // [0:64] is the sub-list for field type_name
 }
 
 func init() { file_osmia_v1_database_service_proto_init() }
@@ -3481,30 +3546,30 @@ func file_osmia_v1_database_service_proto_init() {
 		(*Value_StructValue)(nil),
 		(*Value_MapValue)(nil),
 	}
-	file_osmia_v1_database_service_proto_msgTypes[9].OneofWrappers = []any{
+	file_osmia_v1_database_service_proto_msgTypes[10].OneofWrappers = []any{
 		(*TransactionRequest_Begin)(nil),
 		(*TransactionRequest_Execute)(nil),
 		(*TransactionRequest_Commit)(nil),
 		(*TransactionRequest_Rollback)(nil),
 	}
-	file_osmia_v1_database_service_proto_msgTypes[13].OneofWrappers = []any{
+	file_osmia_v1_database_service_proto_msgTypes[14].OneofWrappers = []any{
 		(*TransactionResponse_Begun)(nil),
 		(*TransactionResponse_Step)(nil),
 		(*TransactionResponse_Committed)(nil),
 	}
-	file_osmia_v1_database_service_proto_msgTypes[18].OneofWrappers = []any{
+	file_osmia_v1_database_service_proto_msgTypes[19].OneofWrappers = []any{
 		(*Assertion_CountEq)(nil),
 		(*Assertion_CountMin)(nil),
 		(*Assertion_CountMax)(nil),
 	}
-	file_osmia_v1_database_service_proto_msgTypes[29].OneofWrappers = []any{
+	file_osmia_v1_database_service_proto_msgTypes[30].OneofWrappers = []any{
 		(*SettleAction_Ack)(nil),
 		(*SettleAction_Nak)(nil),
 		(*SettleAction_Term)(nil),
 		(*SettleAction_Extend)(nil),
 		(*SettleAction_Cancel)(nil),
 	}
-	file_osmia_v1_database_service_proto_msgTypes[41].OneofWrappers = []any{
+	file_osmia_v1_database_service_proto_msgTypes[42].OneofWrappers = []any{
 		(*ConsumeRequest_Init)(nil),
 		(*ConsumeRequest_Credit)(nil),
 	}
@@ -3514,7 +3579,7 @@ func file_osmia_v1_database_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_osmia_v1_database_service_proto_rawDesc), len(file_osmia_v1_database_service_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   52,
+			NumMessages:   53,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

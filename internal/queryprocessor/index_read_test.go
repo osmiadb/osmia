@@ -119,7 +119,7 @@ func TestBitmapShortCircuitErrorPreservation(t *testing.T) {
 		t.Errorf("short-circuit guarded query returned %v, want 0 rows", got.Rows)
 	}
 	// Unguarded (TRUE branch matches rows): per-row WHERE evaluates 1 / 0 and fails.
-	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("SELECT id FROM idx WHERE n = 1 AND n = 1 / 0")}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("SELECT id FROM idx WHERE n = 1 AND n = 1 / 0")}, nil, nil)
 	var dbe *dberr.Error
 	if !errors.As(err, &dbe) || dbe.Reason() != reasons.DivisionByZero {
 		t.Errorf("unguarded 1 / 0 query = %v, want DIVISION_BY_ZERO", err)
@@ -293,11 +293,11 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 	batch(t, l,
 		step("CREATE TABLE docs (id INT64, s STRING, tn STRING, TENANT KEY (tn), PRIMARY KEY (id), INDEX (s))"),
 	)
-	x, err := tenant.Parse("x", "the tenant of the test")
+	x, err := tenant.ForBootstrap("x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	y, err := tenant.Parse("y", "the tenant of the test")
+	y, err := tenant.ForBootstrap("y")
 	if err != nil {
 		t.Fatal(err)
 	}

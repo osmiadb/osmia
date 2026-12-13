@@ -74,14 +74,14 @@ func paramMap(ps map[string]querygen.Param) queryprocessor.ParamMap {
 	return out
 }
 
-func runUnpaginatedIn(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string) [][]types.Value {
+func runUnpaginatedIn(t *testing.T, p *queryprocessor.Processor, tn tenant.Key, sql string) [][]types.Value {
 	t.Helper()
 	return runTwinIn(t, p, tn, sql, nil)
 }
 
 // runTwinIn runs the query sql with the named parameters params and the
 // tenant ID tn, and returns its rows.
-func runTwinIn(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string, params map[string]querygen.Param) [][]types.Value {
+func runTwinIn(t *testing.T, p *queryprocessor.Processor, tn tenant.Key, sql string, params map[string]querygen.Param) [][]types.Value {
 	t.Helper()
 	sink := &querySink{}
 	if err := p.Query(t.Context(), tn, sql, paramMap(params), sink); err != nil {
@@ -92,10 +92,10 @@ func runTwinIn(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql stri
 
 func runUnpaginated(t *testing.T, p *queryprocessor.Processor, sql string) [][]types.Value {
 	t.Helper()
-	return runUnpaginatedIn(t, p, tenant.ID{}, sql)
+	return runUnpaginatedIn(t, p, tenant.Key{}, sql)
 }
 
-func walkForwardAndBackwardIn(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string, pageSize uint32, want [][]types.Value) {
+func walkForwardAndBackwardIn(t *testing.T, p *queryprocessor.Processor, tn tenant.Key, sql string, pageSize uint32, want [][]types.Value) {
 	t.Helper()
 	walkWithParams(t, p, tn, sql, nil, pageSize, want)
 }
@@ -103,7 +103,7 @@ func walkForwardAndBackwardIn(t *testing.T, p *queryprocessor.Processor, tn tena
 // walkWithParams reads every page of the query sql with the named
 // parameters params forward, and then backward from the last page, and
 // checks that each walk gives the rows want.
-func walkWithParams(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string, params queryprocessor.ParamMap, pageSize uint32, want [][]types.Value) {
+func walkWithParams(t *testing.T, p *queryprocessor.Processor, tn tenant.Key, sql string, params queryprocessor.ParamMap, pageSize uint32, want [][]types.Value) {
 	t.Helper()
 	var (
 		fwdRows  [][]types.Value
@@ -175,7 +175,7 @@ func walkWithParams(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql
 
 func walkForwardAndBackward(t *testing.T, p *queryprocessor.Processor, sql string, pageSize uint32, want [][]types.Value) {
 	t.Helper()
-	walkForwardAndBackwardIn(t, p, tenant.ID{}, sql, pageSize, want)
+	walkForwardAndBackwardIn(t, p, tenant.Key{}, sql, pageSize, want)
 }
 
 func walkInteractiveForwardAndBackward(t *testing.T, itx *queryprocessor.Interactive, sql string, pageSize uint32, want [][]types.Value) {
@@ -408,7 +408,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 		if len(steps) == 0 {
 			return
 		}
-		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx %v: %v", sqls, err)
 		}
 	}
@@ -436,7 +436,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 			mustExec(inserts...)
 			for range 8 {
 				tw := g.Write()
-				res, err := executeTx(p, t.Context(), tenant.ID{}, execBatch(tw.Indexed, tw.Plain), nil, nil)
+				res, err := executeTx(p, t.Context(), tenant.Key{}, execBatch(tw.Indexed, tw.Plain), nil, nil)
 				if err != nil {
 					t.Fatalf("Write %s / %s: %v", tw.Indexed, tw.Plain, err)
 				}
@@ -450,7 +450,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 				recordQueryFeatures(tw.Indexed, features)
 				recordStructuredFeatures(tw.Features, features)
 				recordExplainFeatures(t, p, tw.Indexed, features)
-				gotIdx := runTwinIn(t, p, tenant.ID{}, tw.Indexed, tw.Params)
+				gotIdx := runTwinIn(t, p, tenant.Key{}, tw.Indexed, tw.Params)
 				gotPlain := runUnpaginated(t, p, tw.Plain)
 				if tw.Ordered {
 					assertRowsEqual(t, tw.Indexed+" vs "+tw.Plain, gotIdx, gotPlain)
@@ -475,7 +475,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 					walkForwardAndBackward(t, p, tw.Plain, ps, refPlain)
 				}
 				if qIdx%10 == 0 {
-					res, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
+					res, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
 						{SQL: tw.Indexed, PageSize: ps1},
 					}, nil, nil)
 					if err != nil {
@@ -491,7 +491,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 					}
 					if res[0].NextPageToken != "" {
 						expSink := &querySink{}
-						expToks, err := p.QueryPage(t.Context(), tenant.ID{}, "EXPLAIN "+tw.Indexed, nil, ps1, res[0].NextPageToken, expSink)
+						expToks, err := p.QueryPage(t.Context(), tenant.Key{}, "EXPLAIN "+tw.Indexed, nil, ps1, res[0].NextPageToken, expSink)
 						if err != nil {
 							t.Fatalf("EXPLAIN with page_token %q: %v", tw.Indexed, err)
 						}
@@ -532,7 +532,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	p := openInMemoryProcessor(t)
 
-	execIn := func(tn tenant.ID, sqls ...string) {
+	execIn := func(tn tenant.Key, sqls ...string) {
 		t.Helper()
 		steps := make([]queryprocessor.Step, 0, len(sqls))
 		for _, s := range sqls {
@@ -547,15 +547,15 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 
 	// Deterministic regression check for self-referencing REF path reads across
 	// WHERE and RETURNING inside INSERT ... ON CONFLICT DO UPDATE.
-	execIn(tenant.ID{},
+	execIn(tenant.Key{},
 		"CREATE TABLE i_upref (id INT64, a INT64, up_id Nullable(INT64), PRIMARY KEY (id), INDEX (a), LINK up (up_id) TO i_upref)",
 		"CREATE TABLE p_upref (id INT64, a INT64, up Nullable(INT64), PRIMARY KEY (id))",
 	)
-	execIn(tenant.ID{},
+	execIn(tenant.Key{},
 		"INSERT INTO i_upref (id, a, up_id) VALUES (1, 10, 1), (2, 20, 1)",
 		"INSERT INTO p_upref (id, a, up) VALUES (1, 10, 1), (2, 20, 1)",
 	)
-	upRes, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
+	upRes, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "INSERT INTO i_upref (id, a, up_id) VALUES (1, 99, 1), (2, 30, 1) ON CONFLICT (id) DO UPDATE SET a = i_upref.up.a + excluded.a WHERE i_upref.up.a >= 0 RETURNING id, a, up.a"},
 		{SQL: "INSERT INTO p_upref (id, a, up) VALUES (1, 99, 1), (2, 30, 1) ON CONFLICT (id) DO UPDATE SET a = (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up) + excluded.a WHERE (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up) >= 0 RETURNING id, a, (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up)"},
 	}, nil, nil)
@@ -564,7 +564,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	}
 	assertRowsEqual(t, "self-referencing upsert RETURNING", upRes[0].Rows, upRes[1].Rows)
 
-	runSuite := func(t *testing.T, g *querygen.IndexGen, tn tenant.ID) {
+	runSuite := func(t *testing.T, g *querygen.IndexGen, tn tenant.Key) {
 		t.Helper()
 		var inserts []string
 		for _, tw := range g.Insert(5) {
@@ -700,8 +700,8 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	for _, tw := range gShared.Create() {
 		creates = append(creates, tw.Indexed, tw.Plain)
 	}
-	execIn(tenant.ID{}, creates...)
-	runSuite(t, gShared, tenant.ID{})
+	execIn(tenant.Key{}, creates...)
+	runSuite(t, gShared, tenant.Key{})
 
 	// TENANT KEY tables across two tenants + cross-tenant Query parity.
 	gTen1 := querygen.NewTenantedIndexGen(rand.New(rand.NewPCG(99, 2026)))
@@ -710,12 +710,12 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	for _, tw := range gTen1.Create() {
 		creates = append(creates, tw.Indexed, tw.Plain)
 	}
-	execIn(tenant.ID{}, creates...)
-	t1, err := tenant.Parse("t1", "test tenant")
+	execIn(tenant.Key{}, creates...)
+	t1, err := tenant.ForBootstrap("t1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := tenant.Parse("t2", "test tenant")
+	t2, err := tenant.ForBootstrap("t2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,7 +725,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	// Cross-tenant Query (no tenant ID) must match between Indexed and Plain twins.
 	for range 20 {
 		q := gTen1.CrossTenantQuery()
-		gotIdx := runTwinIn(t, p, tenant.ID{}, q.Indexed, q.Params)
+		gotIdx := runTwinIn(t, p, tenant.Key{}, q.Indexed, q.Params)
 		gotPlain := runUnpaginated(t, p, q.Plain)
 		if q.Ordered {
 			assertRowsEqual(t, q.Indexed+" vs "+q.Plain, gotIdx, gotPlain)
@@ -741,17 +741,17 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	for _, tw := range gTen1.CreateShared() {
 		sharedCreates = append(sharedCreates, tw.Indexed, tw.Plain)
 	}
-	execIn(tenant.ID{}, sharedCreates...)
+	execIn(tenant.Key{}, sharedCreates...)
 	var sharedInserts []string
 	for _, tw := range gTen1.InsertShared(6) {
 		sharedInserts = append(sharedInserts, tw.Indexed, tw.Plain)
 	}
-	execIn(tenant.ID{}, sharedInserts...)
+	execIn(tenant.Key{}, sharedInserts...)
 
 	sharedFeatures := map[string]int{}
 	for _, pair := range []struct {
 		g  *querygen.IndexGen
-		tn tenant.ID
+		tn tenant.Key
 	}{
 		{gTen1, t1},
 		{gTen2, t2},
@@ -875,7 +875,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		for i, s := range sqls {
 			steps[i] = queryprocessor.Step{SQL: s}
 		}
-		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx: %v", err)
 		}
 	}
@@ -1139,7 +1139,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 	highs := map[uint64]int{}
 	exact := map[uint64]bool{}
 	if err := view.Scan(span.Start, span.End, func(k, _ []byte) error {
-		_, _, rid, derr := keyspace.DecodeRowIdMapKey(k, false)
+		_, _, rid, derr := keyspace.DecodeRowIdMapKey(k, 0)
 		if derr != nil {
 			return derr
 		}
@@ -1373,7 +1373,7 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 		for i, s := range sqls {
 			steps[i] = queryprocessor.Step{SQL: s}
 		}
-		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx: %v", err)
 		}
 	}
@@ -1724,7 +1724,7 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 		for i, s := range sqls {
 			steps[i] = queryprocessor.Step{SQL: s}
 		}
-		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx: %v", err)
 		}
 	}
@@ -1984,7 +1984,7 @@ func walkDeletingBoundaries(t *testing.T, p *queryprocessor.Processor, sql strin
 	t.Helper()
 	page := func(tok string) (rows [][]types.Value, next, prev string) {
 		sink := &querySink{}
-		toks, err := p.QueryPage(t.Context(), tenant.ID{}, sql, params, 2, tok, sink)
+		toks, err := p.QueryPage(t.Context(), tenant.Key{}, sql, params, 2, tok, sink)
 		if err != nil {
 			t.Fatalf("page of %q after a deletion: %v", sql, err)
 		}
@@ -2044,7 +2044,7 @@ func sortParam(label string) queryprocessor.ParamMap {
 func switchBranchOrders(t *testing.T, p *queryprocessor.Processor, sql, label string) map[string]bool {
 	t.Helper()
 	sink := &querySink{}
-	if _, err := p.QueryPage(t.Context(), tenant.ID{}, "EXPLAIN "+sql, sortParam(label), 1, "", sink); err != nil {
+	if _, err := p.QueryPage(t.Context(), tenant.Key{}, "EXPLAIN "+sql, sortParam(label), 1, "", sink); err != nil {
 		t.Fatalf("EXPLAIN %q with page_size 1: %v", sql, err)
 	}
 	branch, ordered := -1, -1
@@ -2089,7 +2089,7 @@ func TestOrderBySwitchPaginationEquivalence(t *testing.T) {
 		for i, s := range sqls {
 			steps[i] = queryprocessor.Step{SQL: s}
 		}
-		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx %v: %v", sqls, err)
 		}
 	}
@@ -2127,8 +2127,8 @@ func TestOrderBySwitchPaginationEquivalence(t *testing.T) {
 					}
 					want := runUnpaginated(t, p, ref)
 					ps := pageSizes[(i+round)%len(pageSizes)]
-					walkWithParams(t, p, tenant.ID{}, sc.Indexed, sortParam(label), ps, want)
-					walkWithParams(t, p, tenant.ID{}, sc.Plain, sortParam(label), ps, want)
+					walkWithParams(t, p, tenant.Key{}, sc.Indexed, sortParam(label), ps, want)
+					walkWithParams(t, p, tenant.Key{}, sc.Plain, sortParam(label), ps, want)
 				}
 			}
 		}

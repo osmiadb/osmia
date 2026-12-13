@@ -228,7 +228,7 @@ func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	passed := ""
 	for i := range tenants {
 		name := fmt.Sprintf("tenant-%04d", i)
-		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(name))
+		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, name))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -313,7 +313,7 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 	var target commitrequest.Delivery
 	var best []byte
 	for _, d := range all {
-		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(d.Tenant))
+		span, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, d.Tenant))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -433,7 +433,7 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	var earlyStart, lateStart []byte
 	for i := range tenants {
 		name := fmt.Sprintf("tenant-%04d", i)
-		sp, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(name))
+		sp, err := keyspace.ConsumerTenantStateSpan(c.ID, keyspace.ForTenant(testTenantType, name))
 		if err != nil {
 			t.Fatal(err)
 		}

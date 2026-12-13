@@ -110,7 +110,7 @@ type Catalog struct {
 type Request struct {
 	// Tenant is the tenant ID of the transaction, or the zero ID when it
 	// has none.
-	Tenant tenant.ID
+	Tenant tenant.Key
 	// Query is true for the Query RPC (read-only) and false for ExecuteTx
 	// and Transaction.
 	Query bool
@@ -331,7 +331,7 @@ func (*Nothing) bound()       {}
 type binder struct {
 	catalog   Catalog
 	params    []ParamSpec
-	tenant    tenant.ID
+	tenant    tenant.Key
 	query     bool
 	paginated bool
 	// returning is true while binding a RETURNING list, which has no UNION.
@@ -495,13 +495,13 @@ func (b *binder) useTable(name *syntax.ObjectName) (Table, error) {
 	if err := b.checkTableAccess(t, full); err != nil {
 		return Table{}, err
 	}
-	if b.paginated && t.HasTenant() && b.tenant == (tenant.ID{}) {
+	if b.paginated && t.HasTenant() && b.tenant == (tenant.Key{}) {
 		//msgcheck:allow full is the qualified name of the table
 		return Table{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("a paginated SELECT cannot read the TENANT KEY table %s across tenants; specify a tenant ID on the request", full))
 	}
 	tn := b.tenant
 	if testport.Enabled && testport.Defect(defectIgnoresTenant) {
-		tn = tenant.ID{}
+		tn = tenant.Key{}
 	}
 	return Table{
 		TableRef: catalog.TableRef{Def: t, Name: full, Tenant: tn},

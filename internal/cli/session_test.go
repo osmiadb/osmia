@@ -101,7 +101,7 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 			if a.Begin.GetReadOnly() {
 				begin += " READ ONLY"
 			}
-			if tn := a.Begin.GetTenant(); tn != "" {
+			if tn := a.Begin.GetTenant().GetId(); tn != "" {
 				begin += " FOR TENANT " + tn
 			}
 			d.record(begin)

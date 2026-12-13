@@ -361,7 +361,7 @@ func TestTheMessagesOfAStreamOfTransactionComeInOrder(t *testing.T) {
 		if got.code != connect.CodeUnimplemented || got.reason != "" {
 			t.Errorf("BeginTx with a tag = %v, want UNIMPLEMENTED with no reason", got)
 		}
-		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tenant: strings.Repeat("x", 129)}))
+		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tenant: tenantKey(strings.Repeat("x", 129))}))
 		checkFailure(t, "BeginTx with a tenant ID over its limit", got, failure{connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}})
 		if n := interactiveCount(t, s, "osmia_queries_active"); n != 0 {
 			t.Errorf("osmia_queries_active{kind=\"INTERACTIVE_TX\"} = %v after every stream ended, want 0", n)
@@ -729,7 +729,7 @@ func TestAStepOfCommitTxThatConflictsHasNoStepIndex(t *testing.T) {
 		cl.execDDL(t, sqlStep(createNumberedNotes))
 		cl.batchIn(t, "a", sqlStep("INSERT INTO notes (body) VALUES ('x')"))
 
-		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: "a"})
+		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a")})
 		cl.batchIn(t, "a", sqlStep("PURGE TENANT 'a'"))
 		got, _ := tx.commitWithSteps(t, sqlStep("SELECT 1"), sqlStep("INSERT INTO notes (body) VALUES ('y')"))
 		if got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {

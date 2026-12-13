@@ -131,27 +131,70 @@ func (b *binder) bindCrossTenant(q *syntax.Query) (Statement, error) {
 // and has the tenant type of the table. So a run of sq reads one tenant of
 // each table, and never the rows of every tenant for each row outside it.
 // A subquery that reads no TENANT KEY table, such as one that reads SHARED
-// tables, has no such term. It fails with INVALID_REQUEST.
+// tables, has no such term. An item of that FROM that names a query of WITH
+// runs the query again at each run of sq, and the WHERE of sq does not
+// narrow the query: such a query reads a TENANT KEY table only when it pins
+// the tenant in its own WHERE, as a correlated subquery that this check
+// takes on its own. Any other subquery fails with INVALID_REQUEST.
 func checkCorrelated(sq *Subquery) error {
 	if sq.Deps.None() {
 		return nil
 	}
-	parts := append([]*Query{sq.Query}, sq.Query.Parts...)
-	for _, part := range parts {
+	for _, part := range sq.Query.selectParts() {
 		offset := 0
 		for _, item := range part.From {
-			t, ok := item.Source.(*Table)
-			if ok && t.Def.HasTenant() {
+			switch src := item.Source.(type) {
+			case *Table:
+				t := src
+				if !t.Def.HasTenant() {
+					break
+				}
 				pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
 				if !pinsTenantColumn(part.Where, offset+pos, t.Def.TenantType) {
 					//msgcheck:allow the message holds the names of a table, of its column, and of its tenant type, which the rule allows
 					return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the correlated subquery of the CROSS TENANT query reads the TENANT KEY table %s.%s at offset %d, and the outermost AND of its WHERE has no term %s = <expression> whose expression reads no item of its FROM and has the tenant type %s; such a subquery would read every tenant for each row of the query", t.Schema, t.Object, item.At, t.Def.Columns[pos].Name, tenantTypeName(t.Def)))
+				}
+			case *WithRef:
+				if t := readsEveryTenant(src.Query); t != nil {
+					//msgcheck:allow the message holds the name of a table, which the rule allows
+					return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the correlated subquery of the CROSS TENANT query reads at offset %d a query of WITH that reads every tenant of the TENANT KEY table %s.%s, and runs it again for each row of the query; write the query of WITH inside the subquery, and pin the tenant column of the table in its WHERE", item.At, t.Schema, t.Object))
 				}
 			}
 			offset += len(item.Columns)
 		}
 	}
 	return nil
+}
+
+// readsEveryTenant returns a TENANT KEY table that each run of the query of
+// WITH q reads for every tenant, or nil: a table in the FROM of a SELECT
+// part of q, or of a query of WITH that q reads. A query of WITH that reads
+// rows outside itself is a correlated subquery, which checkCorrelated takes
+// on its own, so it gives no table here.
+func readsEveryTenant(q *Subquery) *Table {
+	if !q.Deps.None() {
+		return nil
+	}
+	for _, part := range q.Query.selectParts() {
+		for _, item := range part.From {
+			switch src := item.Source.(type) {
+			case *Table:
+				if src.Def.HasTenant() {
+					return src
+				}
+			case *WithRef:
+				if t := readsEveryTenant(src.Query); t != nil {
+					return t
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// selectParts returns the SELECT parts of q: q, and the parts of its UNION.
+func (q *Query) selectParts() []*Query {
+	return append([]*Query{q}, q.Parts...)
 }
 
 // pinsTenantColumn reports whether a term of the outermost AND of where is

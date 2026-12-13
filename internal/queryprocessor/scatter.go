@@ -533,6 +533,8 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		var ref *shardSnap
 		if shared {
 			ref, opened, err = p.openCrossShards(ctx, targetShards, sharedTables(pl), metaCatVer)
+		} else if scope == scopeCross && len(targetShards) > 0 {
+			opened, err = openTenantShards(ctx, targetShards)
 		} else if len(targetShards) > 0 {
 			opened, err = openShardsParallel(ctx, targetShards)
 		}
@@ -645,14 +647,7 @@ func (p *Processor) openCrossShards(ctx context.Context, shards []Shard, tables 
 		if g1.CatalogVersion() > catVer {
 			return nil, nil, errors.Join(errCatalogAdvanced, g1.Close())
 		}
-		for _, sh := range shards {
-			if sp, ok := sh.(ShardProcessor); ok && sp.Processor() != nil {
-				if err := sp.Processor().adj.WaitAllRefTickets(ctx); err != nil {
-					return nil, nil, errors.Join(err, g1.Close())
-				}
-			}
-		}
-		opened, err := openShardsParallel(ctx, shards)
+		opened, err := openTenantShards(ctx, shards)
 		if err != nil {
 			return nil, nil, errors.Join(err, g1.Close())
 		}
@@ -673,6 +668,23 @@ func (p *Processor) openCrossShards(ctx context.Context, shards []Shard, tables 
 			return nil, nil, err
 		}
 	}
+}
+
+// openTenantShards opens the snapshots of the Data Shards shards of a CROSS
+// TENANT query. Before it takes the snapshot of a shard, it waits for each
+// commit of the shard whose reads of SHARED tables the node was checking,
+// of every tenant: so a snapshot holds the entry of each such commit that
+// read a state of the SHARED tables before a later write of the Global
+// Shard. It talks to no other shard.
+func openTenantShards(ctx context.Context, shards []Shard) ([]*shardSnap, error) {
+	for _, sh := range shards {
+		if sp, ok := sh.(ShardProcessor); ok && sp.Processor() != nil {
+			if err := sp.Processor().adj.WaitAllRefTickets(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return openShardsParallel(ctx, shards)
 }
 
 func openShardsParallel(ctx context.Context, shards []Shard) ([]*shardSnap, error) {

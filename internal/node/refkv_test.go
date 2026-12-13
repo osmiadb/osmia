@@ -445,6 +445,51 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 	})
 }
 
+// A CROSS TENANT query that reads no SHARED table waits, before it takes
+// the snapshot of each Tenant Shard, for the commits of every tenant of the
+// shard whose reads of SHARED tables the node was checking.
+func TestACrossTenantQueryWaitsForTheRefTicketsOfEveryTenant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, _, codes := testHalter()
+		n, err := Open(withExecutor(t, Options{InMemory: true, Clock: clock.Real{}, Stop: h.Stop}))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() {
+			if err := n.Close(context.Background(), true); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if len(*codes) != 0 {
+				t.Errorf("unexpected halt codes: %v", *codes)
+			}
+		}()
+		p, err := n.Lead(t.Context())
+		if err != nil {
+			t.Fatalf("Lead: %v", err)
+		}
+		ta, _, shard := oneShardTenants(t, p)
+		mustRun(t, p, tenant.Key{}, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
+		adj := n.byID[shard].adj.Load()
+		gen := adj.AcquireRefTicket(refTenantOf(ta))
+		done := make(chan struct{}, 1)
+		calls := testworkers.Start(1, func(int) error {
+			defer func() { done <- struct{}{} }()
+			_, err := queryInts(t.Context(), p, tenant.Key{}, "CROSS TENANT SELECT id FROM items")
+			return err
+		})
+		synctest.Wait()
+		if len(done) != 0 {
+			adj.ReleaseRefTicket(refTenantOf(ta), gen, false)
+			_ = calls.Wait()
+			t.Fatal("the CROSS TENANT query began while a commit of a tenant held its ticket")
+		}
+		adj.ReleaseRefTicket(refTenantOf(ta), gen, false)
+		if err := calls.Wait(); err != nil {
+			t.Fatalf("the CROSS TENANT query after the release of the ticket: %v", err)
+		}
+	})
+}
+
 // refTenantOf returns the tenant of the keys of tn.
 func refTenantOf(tn tenant.Key) keyspace.Tenant {
 	id, _ := tn.Get()

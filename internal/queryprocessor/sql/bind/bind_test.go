@@ -515,7 +515,9 @@ func TestTheModesOfARequestDecideTheTablesThatItAccesses(t *testing.T) {
 // A value fixed for the subquery, such as a literal of the tenant type,
 // pins it too. Each form of a subquery takes the rule, and so does each
 // SELECT part of a UNION. A subquery that reads no TENANT KEY table, and one
-// that is not correlated, has no such term.
+// that is not correlated, has no such term. A query of WITH that a
+// correlated subquery reads, and that reads a TENANT KEY table, pins the
+// tenant in its own WHERE.
 func TestACorrelatedSubqueryAcrossTenantsPinsTheTenant(t *testing.T) {
 	cat := modeTables(t)
 	for _, c := range []struct {
@@ -535,6 +537,20 @@ func TestACorrelatedSubqueryAcrossTenantsPinsTheTenant(t *testing.T) {
 		{"CROSS TENANT SELECT o.k, ARRAY(SELECT i.k FROM ta AS i WHERE i.v = o.v) FROM ta AS o", reasons.InvalidRequest},
 		{"CROSS TENANT SELECT o.k FROM ta AS o WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.tn = o.tn UNION ALL SELECT 1 FROM ta AS j WHERE j.k = o.k)", reasons.InvalidRequest},
 		{"CROSS TENANT SELECT o.k FROM tb AS o WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.tn = 'x' AND i.k = o.k)", reasons.Error{}},
+		// A query of WITH runs again for each run of the subquery that
+		// names it, and the conditions of the subquery do not narrow it. So
+		// it pins the tenant itself, in its own WHERE.
+		{"CROSS TENANT WITH w AS (SELECT * FROM ta) SELECT o.k, (SELECT max(i.v) FROM w AS i WHERE i.k > o.k) FROM ta AS o", reasons.InvalidRequest},
+		{"CROSS TENANT WITH w AS (SELECT * FROM ta) SELECT o.k, (SELECT max(i.v) FROM w AS i WHERE i.tn = o.tn AND i.k > o.k) FROM ta AS o", reasons.InvalidRequest},
+		{"CROSS TENANT WITH w AS (SELECT * FROM ta), w2 AS (SELECT k FROM w) SELECT o.k FROM ta AS o WHERE EXISTS (SELECT 1 FROM w2 WHERE w2.k = o.k)", reasons.InvalidRequest},
+		{"CROSS TENANT WITH w AS (SELECT k FROM s UNION ALL SELECT k FROM ta) SELECT o.k FROM ta AS o WHERE EXISTS (SELECT 1 FROM w WHERE w.k = o.k)", reasons.InvalidRequest},
+		{"CROSS TENANT SELECT o.k, (WITH w AS (SELECT * FROM ta) SELECT max(w.v) FROM w WHERE w.tn = o.tn) FROM ta AS o", reasons.InvalidRequest},
+		{"CROSS TENANT SELECT o.k, (WITH w AS (SELECT * FROM ta AS i WHERE i.tn = o.tn) SELECT max(w.v) FROM w WHERE w.k > o.k) FROM ta AS o", reasons.Error{}},
+		{"CROSS TENANT SELECT o.k, (WITH w AS (SELECT * FROM ta AS i WHERE i.k = o.k) SELECT max(w.v) FROM w) FROM ta AS o", reasons.InvalidRequest},
+		{"CROSS TENANT WITH w AS (SELECT * FROM s) SELECT o.k, (SELECT max(w.v) FROM w WHERE w.k > o.k) FROM ta AS o", reasons.Error{}},
+		{"CROSS TENANT WITH w AS (SELECT * FROM ta) SELECT o.k FROM ta AS o WHERE o.k IN (SELECT w.k FROM w)", reasons.Error{}},
+		{"CROSS TENANT WITH w AS (SELECT * FROM ta AS a WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.k = a.v)) SELECT * FROM w", reasons.InvalidRequest},
+		{"CROSS TENANT WITH w AS (SELECT * FROM ta AS a WHERE EXISTS (SELECT 1 FROM ta AS i WHERE i.tn = a.tn AND i.k = a.v)) SELECT * FROM w", reasons.Error{}},
 	} {
 		p, perr := syntax.Parse(c.sql)
 		if perr != nil {

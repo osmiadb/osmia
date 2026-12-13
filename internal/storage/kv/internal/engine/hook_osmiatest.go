@@ -13,6 +13,18 @@ func hook(p swapPoint) {
 	}
 }
 
+// onWoken, when it is not nil, runs in wait after the wait ends, before
+// wait takes the lock again. A test sets it to choose what changes before
+// the waiting call looks at the engine again.
+var onWoken func()
+
+// woken runs onWoken.
+func woken() {
+	if onWoken != nil {
+		onWoken()
+	}
+}
+
 // onStep, when it is not nil, gets the counts of each merge and push-down
 // that ends with no failure.
 var onStep func(mergeStats)

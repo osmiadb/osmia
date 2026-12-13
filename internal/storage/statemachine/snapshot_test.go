@@ -419,3 +419,46 @@ func TestASnapshotReadsAHeldSegmentAfterItsStreamIDIsUsedAgain(t *testing.T) {
 		t.Errorf("after the install, the digest is %s, want %s", got, want)
 	}
 }
+
+// The function that InstallSnapshotWith calls runs after the install opened
+// the installed state and before the Views give it: it reads the installed
+// state through its View, while Applied returns the LSN before the install
+// and the channel of Wait at the LSN of the snapshot is open. After the
+// install, the channel is closed and Applied returns the LSN of the snapshot.
+func TestTheHookOfAnInstallRunsBeforeTheInstalledStateIsPublished(t *testing.T) {
+	src, _ := buildSource(t, vfs.NewMem())
+	snap := takeSnapshot(t, src)
+	dst, _ := buildLagging(t, vfs.NewMem())
+	before, err := dst.Views().Applied()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait := dst.Views().Wait(snap.LSN())
+	ran := false
+	err = dst.InstallSnapshotWith(snap, func(v *statemachine.View) error {
+		ran = true
+		if v.LSN() != snap.LSN() || v.CatalogVersion() != 5 {
+			t.Errorf("the View of the hook is at LSN %d with the catalog version %d, want %d and 5", v.LSN(), v.CatalogVersion(), snap.LSN())
+		}
+		if lsn, err := dst.Views().Applied(); err != nil || lsn != before {
+			t.Errorf("in the hook, Applied = %d, %v, want the LSN %d before the install", lsn, err, before)
+		}
+		select {
+		case <-wait:
+			t.Error("in the hook, the channel of Wait at the LSN of the snapshot is closed")
+		default:
+		}
+		return nil
+	})
+	if err != nil || !ran {
+		t.Fatalf("InstallSnapshotWith = %v, and the hook ran: %t", err, ran)
+	}
+	select {
+	case <-wait:
+	default:
+		t.Fatal("after the install, the channel of Wait at the LSN of the snapshot is open")
+	}
+	if lsn, err := dst.Views().Applied(); err != nil || lsn != snap.LSN() {
+		t.Errorf("after the install, Applied = %d, %v, want %d", lsn, err, snap.LSN())
+	}
+}

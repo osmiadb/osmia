@@ -88,10 +88,12 @@ func (r *journalRun) TakeSnapshot() (journal.Snapshot, error) { return r.applier
 // InstallSnapshot installs snap, and then counts the entries up to its LSN
 // as passed: it closes the channels of caughtUp up to that LSN.
 func (r *journalRun) InstallSnapshot(snap journal.Snapshot) error {
-	if err := r.applier.InstallSnapshot(snap); err != nil {
-		return err
-	}
-	lsn := snap.LSN()
+	return r.applier.install(snap, r.passedSnapshot)
+}
+
+// passedSnapshot counts the entries up to lsn, the LSN of an installed
+// snapshot, as passed: it closes the channels of caughtUp up to lsn.
+func (r *journalRun) passedSnapshot(lsn logentry.LSN) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.passed = max(r.passed, lsn)
@@ -101,7 +103,6 @@ func (r *journalRun) InstallSnapshot(snap journal.Snapshot) error {
 		n++
 	}
 	r.waits = slices.Delete(r.waits, 0, n)
-	return nil
 }
 
 // caughtUp returns a channel that is closed once Apply returned for the

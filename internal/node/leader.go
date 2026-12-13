@@ -21,8 +21,10 @@ import (
 // State Machine of the shard applied the entries up to the ReadyLSN of the
 // term. Then it starts the Adjudicator of the term of each shard, on the
 // state at that LSN: its highest object ID, its leader time, and its
-// catalog version. After Lead, a stage of the executor watches the
-// LeaderState of each shard.
+// catalog version. A term whose state of the leadership changes before the
+// node applied its ReadyLSN does not start: a later term has its own
+// ReadyLSN, and its own state to start on. After Lead, a stage of the
+// executor watches the LeaderState of each shard.
 //
 // When the Journal says that the node no longer leads the shard, or leads a
 // later term, the watch ends the term of the shard at once: the shard has no
@@ -55,7 +57,7 @@ func readLSNError(ctx context.Context, sh *shardUnit, err error) error {
 		return err
 	}
 	//msgcheck:allow the ID of a shard is the name of an object of the node
-	return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the node could not confirm with a quorum that it leads shard %q, so it reads no catalog that can miss a commit", sh.id))
+	return dberr.New(reasons.LeaderUnavailable, fmt.Sprintf("the node could not confirm with a quorum that it leads shard %q, so it reads nothing that can miss a commit", sh.id))
 }
 
 // leading returns the Adjudicator of the term that the node leads on sh, or
@@ -75,7 +77,11 @@ func (n *Node) waitLeading(ctx context.Context, sh *shardUnit) (journal.LeaderSt
 	for {
 		st, changed := sh.log.LeaderState()
 		if st.Leading && st.Ready {
-			return st, waitShardAppliedLSN(ctx, sh, st.ReadyLSN)
+			current, err := n.appliedReady(ctx, sh, st, changed)
+			if err != nil || current {
+				return st, err
+			}
+			continue
 		}
 		select {
 		case <-changed:
@@ -87,23 +93,76 @@ func (n *Node) waitLeading(ctx context.Context, sh *shardUnit) (journal.LeaderSt
 	}
 }
 
-// termClock returns the LeaderClock of a term whose state has the leader
-// time floor. The terms of the shards share one clock, so that the leader
-// times of the node do not go back across the shards. When the state of the
-// shard has a later leader time than that clock, from a leader whose clock
-// was ahead, the node replaces the clock with one at that time, so that the
-// leader time of the shard does not go back.
+// waitLeadingAll waits until the node leads every shard and is ready, as
+// waitLeading does, and returns the states of the leadership of the shards,
+// which are all current at its return: a shard whose state changed while
+// waitLeadingAll waited for another shard is waited for again.
+func (n *Node) waitLeadingAll(ctx context.Context) ([]journal.LeaderState, error) {
+	states := make([]journal.LeaderState, len(n.shards))
+	for {
+		for i, sh := range n.shards {
+			st, err := n.waitLeading(ctx, sh)
+			if err != nil {
+				return nil, err
+			}
+			states[i] = st
+		}
+		current := true
+		for i, sh := range n.shards {
+			if now, _ := sh.log.LeaderState(); now != states[i] {
+				current = false
+			}
+		}
+		if current {
+			return states, nil
+		}
+	}
+}
+
+// appliedReady waits until the State Machine of sh applied the entries up to
+// the ReadyLSN of the term st, which the Journal gave with the channel
+// changed, and reports whether st is still the state of the leadership of
+// sh after it. It reports false at once when the state changes first: the
+// state of a later term has another ReadyLSN, and the node starts a term
+// only on the state at its own ReadyLSN.
+func (n *Node) appliedReady(ctx context.Context, sh *shardUnit, st journal.LeaderState, changed <-chan struct{}) (bool, error) {
+	select {
+	case <-sh.machine.Views().Wait(st.ReadyLSN):
+	case <-changed:
+		return false, nil
+	case <-n.stopCh:
+		return false, n.failureErr()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	if applied, err := sh.machine.Views().Applied(); err != nil || applied < st.ReadyLSN {
+		return false, dberr.New(reasons.LeaderUnavailable, "the shard state machine stopped before applying the entries of the term")
+	}
+	now, _ := sh.log.LeaderState()
+	return now == st, nil
+}
+
+// termClock returns the LeaderClock of the terms of the shards, raised to
+// floor, the leader time of the state that a term starts on. The terms of
+// the shards share one clock, so that the leader times and the UUIDs of the
+// node do not go back across the shards, and the raise keeps them after
+// each entry and UUID that another leader committed before the term.
 func (n *Node) termClock(floor time.Time) *adjudicator.LeaderClock {
 	n.clockMu.Lock()
 	defer n.clockMu.Unlock()
-	if n.clock == nil || n.clock.Now().Before(floor) {
+	if n.clock == nil {
 		n.clock = adjudicator.NewLeaderClock(n.o.Clock, floor)
+	} else {
+		n.clock.Advance(floor)
 	}
 	return n.clock
 }
 
 // startTerm starts the Adjudicator of the term st of sh, on the state of sh,
-// which applied the entries up to st.ReadyLSN.
+// which applied the entries up to st.ReadyLSN. The Query Processor of sh,
+// when it has one, takes live snapshots and counts its records again before
+// the Adjudicator serves the term, so that no request sees the term while
+// its snapshots still fail with the end of the term before.
 func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	views := sh.machine.Views()
 	state := stateViews{views}
@@ -138,8 +197,16 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if sh != n.meta && sh != n.global {
 		c.SharedHistory = n.shard0History
 	}
+	adj := adjudicator.Start(c)
 	sh.term = st.Term
-	sh.adj.Store(adjudicator.Start(c))
+	if sh.proc != nil {
+		sh.proc.RecountIdempotencyRecords()
+		sh.proc.ResumeNew()
+	}
+	if fn := n.beforeTerm.Load(); fn != nil {
+		(*fn)(sh)
+	}
+	sh.adj.Store(adj)
 	return nil
 }
 
@@ -173,20 +240,20 @@ func (n *Node) watchLeadership(ctx context.Context, sh *shardUnit) error {
 			n.endTerm(sh)
 		}
 		if sh.adj.Load() == nil && st.Leading && st.Ready {
-			if err := waitShardAppliedLSN(ctx, sh, st.ReadyLSN); err != nil {
+			current, err := n.appliedReady(ctx, sh, st, changed)
+			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				n.recordFailure(err)
 				return err
 			}
+			if !current {
+				continue
+			}
 			if err := n.startTerm(sh, st); err != nil {
 				n.recordFailure(err)
 				return err
-			}
-			if sh.proc != nil {
-				sh.proc.RecountIdempotencyRecords()
-				sh.proc.ResumeNew()
 			}
 			n.transitions.wake()
 			n.retirement.wake()

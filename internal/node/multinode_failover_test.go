@@ -6,9 +6,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/testkit/sim"
 )
@@ -183,5 +188,93 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 		_, err = n1.Subscribe(ctx, "c", 0)
 		wantLeaderUnavailable(t, "Subscribe after the end of the term", err)
 		c.sim.Heal(1)
+	})
+}
+
+// A Data Shard whose node no longer leads Shard 0 commits no write that read
+// SHARED tables: the history of the SHARED writes of the node can miss the
+// writes of the new leader of Shard 0, so the commit fails with
+// LEADER_UNAVAILABLE.
+func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSimCluster(t, 7, 3, 3)
+		defer c.close()
+		p1 := c.lead(1)
+		ta, _, shardA, _ := distinctShardTenants(t)
+		c.createTables(p1, ta)
+		n1 := c.nodes[1].n
+		g0 := c.groupOf(shardmap.GlobalID)
+		if err := g0.Transfer(2); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := c.within(time.Minute)
+		defer cancel()
+		if err := c.sim.WaitUntil(ctx, func() bool {
+			id, ok := g0.ReadyLeader()
+			return ok && id == 2 && n1.global.adj.Load() == nil
+		}); err != nil {
+			t.Fatalf("move the leadership of Shard 0 to node 2: %v", err)
+		}
+		sh := n1.byID[shardA]
+		key := []byte("node test key")
+		_, err := shardAdjudicator{termAdjudicator{n: n1, sh: sh}}.Commit(ctx, commitrequest.Request{
+			Snapshot:       sh.log.CommittedLSN(),
+			Writes:         []commitrequest.Range{commitrequest.Point(key)},
+			Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
+			Catalog:        sh.catalogVersion(),
+			SharedSnapshot: n1.global.log.CommittedLSN(),
+			SharedReads:    []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
+		})
+		wantLeaderUnavailable(t, "a write that read SHARED tables on a node that does not lead Shard 0", err)
+	})
+}
+
+// pausingRows calls pause at the first row, as a client that waits before it
+// reads the next row.
+type pausingRows struct {
+	rows  int
+	pause func()
+}
+
+func (r *pausingRows) Columns([]exec.Column) error { return nil }
+
+func (r *pausingRows) Row([]types.Value) error {
+	r.rows++
+	if r.rows == 1 {
+		r.pause()
+	}
+	return nil
+}
+
+// A query across the tenants that a client reads slowly holds a view of
+// each shard that it reads. When one of those shards stops leading, while
+// the node still leads Meta, the end of its term ends the query at once:
+// its views close, so that the shard can install a snapshot, and the query
+// fails with LEADER_UNAVAILABLE.
+func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSimCluster(t, 8, 3, 3)
+		defer c.close()
+		p1 := c.lead(1)
+		ta, tb, shardA, _ := distinctShardTenants(t)
+		c.createTables(p1, ta)
+		c.mustExec(p1, tb, "INSERT INTO kv (id, v) VALUES (2, 20)")
+		n1 := c.nodes[1].n
+		sh, g := n1.byID[shardA], c.groupOf(shardA)
+		ctx, cancel := c.within(time.Minute)
+		defer cancel()
+		rows := &pausingRows{pause: func() {
+			if err := g.Transfer(2); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.sim.WaitUntil(ctx, func() bool { return sh.adj.Load() == nil }); err != nil {
+				t.Fatalf("move the leadership of shard %q to node 2: %v", shardA, err)
+			}
+		}}
+		err := p1.Query(ctx, tenant.ID{}, "SELECT id FROM kv", nil, rows)
+		wantLeaderUnavailable(t, "a query across the tenants after one of its shards stopped leading", err)
+		if n1.meta.adj.Load() == nil {
+			t.Fatal("node 1 stopped leading Meta")
+		}
 	})
 }

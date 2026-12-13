@@ -292,6 +292,9 @@ type Node struct {
 	dueMu        sync.Mutex
 	due          time.Time
 	afterApply   atomic.Pointer[func(logentry.LSN)]
+	// beforeTerm, when it is not nil, runs when a term of a shard starts,
+	// before its Adjudicator serves it. Only tests set it.
+	beforeTerm atomic.Pointer[func(*shardUnit)]
 }
 
 // Open opens the CommitLog, shared KV Pool, and all 10 shard State Machines
@@ -589,13 +592,9 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	if n.leader != nil {
 		return nil, errors.New("the node leads already")
 	}
-	states := make([]journal.LeaderState, len(n.shards))
-	for i, sh := range n.shards {
-		st, err := n.waitLeading(ctx, sh)
-		if err != nil {
-			return nil, err
-		}
-		states[i] = st
+	states, err := n.waitLeadingAll(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	var maxLeaderTime time.Time
@@ -1205,11 +1204,17 @@ type shardAdjudicator struct {
 	termAdjudicator
 }
 
-// waitShard0Applied waits until Shard 0 has applied every entry committed or
-// appended to Shard 0 up to now, ensuring shard0History holds all prior Shard 0
-// writes before a Data Shard write commit validates SharedReads.
+// waitShard0Applied confirms that the node leads Shard 0 with ReadLSN, and
+// waits until Shard 0 has applied every entry committed up to then or
+// appended to Shard 0 since, ensuring shard0History holds all prior Shard 0
+// writes before a Data Shard write commit validates SharedReads. A node
+// that does not lead Shard 0 can miss writes of Shard 0 that its history
+// does not have, so the commit fails with LEADER_UNAVAILABLE.
 func (n *Node) waitShard0Applied(ctx context.Context) error {
-	target := n.global.log.CommittedLSN()
+	target, err := n.global.log.ReadLSN(ctx)
+	if err != nil {
+		return readLSNError(ctx, n.global, err)
+	}
 	if adj := n.global.adj.Load(); adj != nil {
 		target = max(target, adj.AppendedLSN())
 	}

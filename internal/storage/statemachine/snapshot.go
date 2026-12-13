@@ -326,13 +326,27 @@ func (m *Machine) takeSnapshot() (_ *Snapshot, err error) {
 // a failed write does. Open then finishes the install when it made the
 // file .installing durable, and starts at the state before it otherwise.
 func (m *Machine) InstallSnapshot(src SnapshotSource) error {
-	if err := m.installSnapshot(src); err != nil {
+	return m.InstallSnapshotWith(src, nil)
+}
+
+// InstallSnapshotWith is InstallSnapshot, and calls beforePublish, when it
+// is not nil, after m opened the installed state and before the Views give
+// it: no View of the installed state opens, no channel of Wait up to its
+// LSN closes, and Applied returns the LSN before the install, until
+// beforePublish returns. beforePublish gets a View of the installed state,
+// which it must not keep: the install closes the View after beforePublish
+// returns. The owner of m rebuilds in it what it keeps from the applied
+// entries, so that no reader of the installed state sees what it kept from
+// before. When beforePublish fails, the install still ends, and
+// InstallSnapshotWith returns its error.
+func (m *Machine) InstallSnapshotWith(src SnapshotSource, beforePublish func(*View) error) error {
+	if err := m.installSnapshot(src, beforePublish); err != nil {
 		return fmt.Errorf("install the snapshot at LSN %d: %w", src.LSN(), err)
 	}
 	return nil
 }
 
-func (m *Machine) installSnapshot(src SnapshotSource) error {
+func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) error) error {
 	switch {
 	case m.closed:
 		return ErrClosed
@@ -370,8 +384,18 @@ func (m *Machine) installSnapshot(src SnapshotSource) error {
 	}
 	m.tables, m.applied, m.leaderTime, m.catalog = tables, r.lsn, r.leaderTime, r.catalog
 	m.streams.Store(streams)
+	var hookErr error
+	if beforePublish != nil {
+		m.views.open(tables, streams, r.lsn)
+		v, err := m.views.heldView(r.lsn)
+		if err == nil {
+			err = beforePublish(v)
+			err = errors.Join(err, v.Close())
+		}
+		hookErr = err
+	}
 	m.views.start(tables, streams, r.lsn, r.leaderTime, r.catalog)
-	return nil
+	return hookErr
 }
 
 // stage copies the files of src to the directories .incoming.kv and

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"testing"
 	"testing/synctest"
 
@@ -35,7 +36,12 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		w := n.consumers.attach(1<<40, 1, "public.ghost")
 		defer w.Close()
 
-		if err := n.installed(n.meta, n.meta.machine.AppliedLSN()); err != nil {
+		v, err := n.meta.machine.Views().View()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gone, err := n.installed(n.meta, v)
+		if err = errors.Join(err, v.Close(), closeDispatchers(gone)); err != nil {
 			t.Fatal(err)
 		}
 		if _, ok := n.syncer.deltasFor(before, after); ok {

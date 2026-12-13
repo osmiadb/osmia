@@ -1,6 +1,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
@@ -18,10 +19,15 @@ import (
 // snapshot, under the lock of the apply of the shard.
 //
 // An install skips the entries up to the LSN of the snapshot, so the node
-// sets again each thing that it keeps from the entries that it applies:
+// sets again each thing that it keeps from the entries that it applies. It
+// does so after the State Machine opened the installed state and before it
+// publishes it, reading the state through the View that the install gives,
+// so that no reader of the installed state, and no wait for its LSN, sees
+// what the node kept from before:
 //
 //   - the saved LSN of the shard, which is the LSN of the installed state,
-//     and the entries that the run of its Journal passed;
+//     and, once the state is published, the entries that the run of its
+//     Journal passed;
 //   - on Shard 0, the history of the writes of the SHARED tables, whose
 //     floor becomes the LSN of the snapshot, so that a commit that read
 //     SHARED tables at a snapshot before it aborts and runs again;
@@ -29,7 +35,8 @@ import (
 //     becomes the catalog version of the snapshot, so that a Data Shard
 //     behind it catches up by the difference of the catalogs, and the
 //     workers of each Consumer that the catalog of the snapshot does not
-//     have;
+//     have, whose dispatchers close after the install, because a step of a
+//     dispatcher can wait for it;
 //   - the time of the next transition of the shard, the Consumers and the
 //     Streams of its catalog, the ends of its streams for the counters of
 //     the emitted events, and the count of the records of its idempotency
@@ -80,30 +87,48 @@ func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) {
 	return machineSnapshot{snap}, nil
 }
 
-// InstallSnapshot replaces the state of the shard with snap, and then sets
-// again what the node keeps from the entries of the shard, as the
-// documentation of the package says.
+// InstallSnapshot replaces the state of the shard with snap, and sets again
+// what the node keeps from the entries of the shard, as the documentation of
+// the package says, before any reader sees the installed state.
 func (a shardApplier) InstallSnapshot(snap journal.Snapshot) error {
+	return a.install(snap, nil)
+}
+
+// install is InstallSnapshot, and calls passed with the LSN of snap, when it
+// is not nil, after the State Machine published the installed state, as the
+// run of the Journal counts an entry as passed after its Apply.
+func (a shardApplier) install(snap journal.Snapshot, passed func(logentry.LSN)) error {
 	sh := a.sh
+	lsn := snap.LSN()
+	var gone []*subscription
 	sh.applyMu.Lock()
-	err := sh.machine.InstallSnapshot(journalSnapshot{snap})
-	if err == nil {
-		var cp logentry.LSN
-		cp, err = sh.machine.CheckpointLSN()
-		if err == nil {
-			sh.saved = cp
-		}
+	err := sh.machine.InstallSnapshotWith(journalSnapshot{snap}, func(v *statemachine.View) error {
+		sh.saved = lsn
+		var err error
+		gone, err = a.n.installed(sh, v)
+		return err
+	})
+	if err == nil && passed != nil {
+		passed(lsn)
 	}
 	sh.applyMu.Unlock()
+	// A step of a dispatcher can wait for the install, so the dispatchers
+	// of the Consumers that the snapshot does not have close after it.
+	err = errors.Join(err, closeDispatchers(gone))
 	if err != nil {
 		return fmt.Errorf("install a snapshot of shard %q: %w", sh.id, err)
 	}
-	return a.n.installed(sh, snap.LSN())
+	return nil
 }
 
 // installed sets again what the node keeps from the entries of sh after sh
-// installed a snapshot at lsn.
-func (n *Node) installed(sh *shardUnit, lsn logentry.LSN) error {
+// installed a snapshot whose state v reads. The installed state is not
+// published yet, so it reads that state from v. On Meta, it returns the
+// subscriptions of the Consumers that the snapshot does not have, whose
+// workers it detached, and whose dispatchers the caller closes.
+func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, error) {
+	lsn := v.LSN()
+	var gone []*subscription
 	stale := testport.Enabled && testport.Defect(defectNodeKeepsStaleState)
 	switch sh.id {
 	case shardmap.GlobalID:
@@ -112,9 +137,11 @@ func (n *Node) installed(sh *shardUnit, lsn logentry.LSN) error {
 		}
 	case shardmap.MetaID:
 		if !stale {
-			n.syncer.reset(sh.catalogVersion())
-			if err := n.consumers.dropMissing(func(id uint64) (bool, error) { return n.consumerExists(catalog.ObjectID(id)) }); err != nil {
-				return fmt.Errorf("drop the workers of the consumers that the snapshot of shard %q at LSN %d does not have: %w", sh.id, lsn, err)
+			n.syncer.reset(v.CatalogVersion())
+			var err error
+			gone, err = n.consumers.detachMissing(func(id uint64) (bool, error) { return consumerIn(v, catalog.ObjectID(id)) })
+			if err != nil {
+				return gone, fmt.Errorf("detach the workers of the consumers that the snapshot of shard %q at LSN %d does not have: %w", sh.id, lsn, err)
 			}
 		}
 	}
@@ -127,5 +154,5 @@ func (n *Node) installed(sh *shardUnit, lsn logentry.LSN) error {
 	if sh.proc != nil {
 		sh.proc.RecountIdempotencyRecords()
 	}
-	return nil
+	return gone, nil
 }

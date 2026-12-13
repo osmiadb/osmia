@@ -337,6 +337,37 @@ func (v *Views) unpin(lsn logentry.LSN) {
 // View returns a View of the state at the last LSN that the Machine
 // published, or at a later LSN. The caller must close the View.
 //
+// open gives v the layers of an installed snapshot at lsn, which v does not
+// publish yet: View still waits for the install, Wait does not close its
+// channels, and Applied returns the LSN before the install. start then
+// publishes the layers.
+func (v *Views) open(tables *kv.EngineStore, streams *stream.Store, lsn logentry.LSN) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.tables, v.streams = tables, streams
+	v.durable, v.pins = lsn, map[logentry.LSN]int{}
+}
+
+// heldView returns a View of the layers that open gave, at lsn, before start
+// publishes them. The caller closes it before start.
+func (v *Views) heldView(lsn logentry.LSN) (*View, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	tables, err := v.tables.View()
+	if err != nil {
+		return nil, err
+	}
+	data, err := tables.Applied()
+	if err == nil {
+		var r record
+		if r, err = decodeRecord(data); err == nil {
+			v.pins[lsn]++
+			return &View{tables: tables, streams: v.streams, views: v, record: r, pin: lsn}, nil
+		}
+	}
+	return nil, errors.Join(err, tables.Close())
+}
+
 // View fails after the Machine stopped after a failed write, and after the
 // Machine closed, with ErrClosed in the chain.
 func (v *Views) View() (*View, error) {

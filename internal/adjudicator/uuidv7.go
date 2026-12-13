@@ -122,3 +122,20 @@ func (l *LeaderClock) nextV7(seed uint64) v7State {
 	}
 	return l.ids
 }
+
+// Advance raises the LeaderClock to floor, the leader time of the last
+// entry in a state that a new term starts on: the leader time does not go
+// back from floor, and the next UUID takes a millisecond after the one of
+// floor, as for a LeaderClock that NewLeaderClock started at floor. Another
+// leader can have given UUIDs in the millisecond of floor, so the next UUID
+// takes a later millisecond also when the LeaderClock gave UUIDs in it.
+func (l *LeaderClock) Advance(floor time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if f := wall(floor); l.last.Before(f) {
+		l.last = f
+	}
+	if start := v7Start(floor); start.millis >= l.ids.millis {
+		l.ids = start
+	}
+}

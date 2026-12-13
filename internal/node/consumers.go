@@ -304,24 +304,38 @@ func (e *consumerEngine) detachAll(closeErr error) error {
 	return err
 }
 
-// dropMissing drops the subscription of each Consumer that exists reports
-// missing from the catalog.
-func (e *consumerEngine) dropMissing(exists func(id uint64) (bool, error)) error {
+// detachMissing detaches with OBJECT_NOT_FOUND the workers of each Consumer
+// that exists reports missing from the catalog, and removes its
+// subscription. It does not wait, and returns the subscriptions, whose
+// dispatchers the caller closes with closeDispatchers.
+func (e *consumerEngine) detachMissing(exists func(id uint64) (bool, error)) ([]*subscription, error) {
 	e.mu.Lock()
 	ids := slices.Sorted(maps.Keys(e.subs))
 	e.mu.Unlock()
+	var gone []*subscription
 	for _, id := range ids {
 		ok, err := exists(id)
 		if err != nil {
-			return err
+			return gone, err
 		}
-		if !ok {
-			if err := e.drop(id); err != nil {
-				return err
-			}
+		e.mu.Lock()
+		sub := e.subs[id]
+		e.mu.Unlock()
+		if !ok && sub != nil {
+			sub.detach(catalog.NotFound(catalog.ObjectConsumer, sub.name))
+			gone = append(gone, sub)
 		}
 	}
-	return nil
+	return gone, nil
+}
+
+// closeDispatchers closes the dispatchers of subs, which left the engine.
+func closeDispatchers(subs []*subscription) error {
+	var err error
+	for _, sub := range subs {
+		err = errors.Join(err, sub.closeDispatcher())
+	}
+	return err
 }
 
 // subscription is a Consumer with workers. Its dispatcher asks the shards
@@ -356,6 +370,14 @@ func (sub *subscription) wake() {
 // removes sub from the engine, and closes its dispatcher. The caller holds
 // no mutex of the engine.
 func (sub *subscription) end(closeErr error) error {
+	sub.detach(closeErr)
+	return sub.closeDispatcher()
+}
+
+// detach detaches each worker of sub with the error closeErr or with none,
+// and removes sub from the engine. It does not wait. The caller holds no
+// mutex of the engine, and closes the dispatcher of sub after it.
+func (sub *subscription) detach(closeErr error) {
 	e := sub.e
 	e.mu.Lock()
 	for _, w := range sub.workers {
@@ -371,7 +393,6 @@ func (sub *subscription) end(closeErr error) error {
 		delete(e.subs, sub.id)
 	}
 	e.mu.Unlock()
-	return sub.closeDispatcher()
 }
 
 // closeDispatcher closes the dispatcher of sub, which left the engine, and
@@ -469,6 +490,12 @@ func (n *Node) consumerExists(id catalog.ObjectID) (bool, error) {
 		return false, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
 	}
 	defer func() { _ = v.Close() }()
+	return consumerIn(v, id)
+}
+
+// consumerIn reports whether the Consumer descriptor id exists in the
+// catalog of the state v of Meta.
+func consumerIn(v *statemachine.View, id catalog.ObjectID) (bool, error) {
 	d, found, err := catalog.Get(v.Get).Descriptor(id)
 	if err != nil || !found {
 		return false, err

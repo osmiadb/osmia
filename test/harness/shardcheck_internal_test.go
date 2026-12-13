@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
@@ -376,7 +377,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 
 	baseLayers := func() map[string]Model {
 		meta := map[string]string{
-			string(keyspace.ShardMapKey()):                         smBytes,
+			string(keyspace.ShardMapKey()):                          smBytes,
 			string(catalog.DescriptorKey(catalog.ObjectID(keepID))): merged.Tables[string(catalog.DescriptorKey(catalog.ObjectID(keepID)))],
 		}
 		m := map[string]Model{
@@ -478,7 +479,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 			mut  logentry.Mutation
 			word string
 		}{
-			{"StreamAppend", stApp, "stream 5 event"},
+			{"StreamAppend", stApp, fmt.Sprintf("stream %d event", keepID)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				entries := map[string][]Commit{wrongTenantShard: {{LSN: 1, Data: makeEntry(tc.mut)}}}

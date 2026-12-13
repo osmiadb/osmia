@@ -116,7 +116,11 @@ func (p *parser) assignments() []*Assignment {
 		}
 		col := p.ident("the name of a column")
 		p.expect(tEq)
-		list = append(list, &Assignment{At: at, Optional: opt, Column: col, Value: p.expr()})
+		value := p.expr
+		if opt {
+			value = func() Expr { return p.optionalPart(p.expr) }
+		}
+		list = append(list, &Assignment{At: at, Optional: opt, Column: col, Value: value()})
 		if p.peek().kind != tComma {
 			return list
 		}

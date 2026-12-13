@@ -240,9 +240,16 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 		}
 	}
 
-	runQ := func(sql string) ([]bind.Column, [][]types.Value, error) {
+	runQ := func(sql string, params map[string]bool) ([]bind.Column, [][]types.Value, error) {
+		var m queryprocessor.ParamMap
+		for name, v := range params {
+			if m == nil {
+				m = queryprocessor.ParamMap{}
+			}
+			m[name] = bind.ParamSlot{State: bind.ParamValue, Value: types.BoolValue(v)}
+		}
 		sink := &querySink{}
-		err := p.Query(t.Context(), tenant.ID{}, sql, nil, sink)
+		err := p.Query(t.Context(), tenant.ID{}, sql, m, sink)
 		return sink.cols, sink.rows, err
 	}
 
@@ -266,7 +273,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 		total := map[string]int{}
 
 		for _, cs := range g.Cases(20) {
-			wantCols, wantRows, qErr := runQ(cs.Query)
+			wantCols, wantRows, qErr := runQ(cs.Query, cs.Params)
 			var qReason reasons.Error
 			if qErr != nil {
 				var ok bool
@@ -283,7 +290,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 				var gotParts [][][]types.Value
 				var fErr error
 				for _, stmt := range f.Statements {
-					cols, rows, err := runQ(stmt)
+					cols, rows, err := runQ(stmt, nil)
 					if err != nil {
 						fErr = err
 						break

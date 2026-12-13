@@ -155,15 +155,12 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if b.job {
-		return nil, notBuilt("this server does not run the job of START JOB UPDATE")
-	}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
 	}
 	sc := tableScope(t, nil)
 	out := &Update{Table: t}
-	if out.Targets, out.Values, err = b.assignments(s.Set, t, sc); err != nil {
+	if out.Targets, out.Values, out.Optional, err = b.assignments(s.Set, t, sc); err != nil {
 		return nil, err
 	}
 	out.AutoIncrement = setAutoColumns(t, out.Targets)
@@ -183,38 +180,46 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 
 // assignments binds the assignments set of SET, which change a row of the
 // table t, with their expressions in the scope sc. It returns the position
-// of each column of set in the columns of t, and its expression. SET names
-// each column once. It cannot name the tenant column, whatever its value:
-// the tenant of a row never changes. It cannot name a generated column
-// either: the statement computes it from the row after SET.
-func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, error) {
-	targets, values := make([]int, len(set)), make([]*Expr, len(set))
+// of each column of set in the columns of t, its expression, and its
+// OPTIONAL item: 1 + the index of the item, or 0 for an assignment without
+// OPTIONAL. SET names each column once. It cannot name the tenant column,
+// whatever its value: the tenant of a row never changes. It cannot name a
+// generated column either: the statement computes it from the row after
+// SET.
+func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]int, []*Expr, []int, error) {
+	targets, values, items := make([]int, len(set)), make([]*Expr, len(set)), make([]int, len(set))
 	for i, a := range set {
-		if a.Optional {
-			return nil, nil, notBuilt("this server does not build SET OPTIONAL")
-		}
 		pos, ok := t.Def.ColumnIndexByName(a.Column.Name)
 		if !ok {
-			return nil, nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+a.Column.Name)
+			return nil, nil, nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+a.Column.Name)
 		}
 		if slices.Contains(targets[:i], pos) {
 			//msgcheck:allow the name of a column is allowed in an error
-			return nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s twice", a.Column.Name))
+			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s twice", a.Column.Name))
 		}
 		if t.Def.Columns[pos].Generated != nil {
-			return nil, nil, writesGenerated(t, a.Column.Name)
+			return nil, nil, nil, writesGenerated(t, a.Column.Name)
 		}
 		if t.Def.Columns[pos].ID == t.Def.TenantColumn {
 			//msgcheck:allow the names of a column and a table are allowed in an error
-			return nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is the column of TENANT KEY of the table %s; the tenant of a row does not change", a.Column.Name, t.Name))
+			return nil, nil, nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement sets the column %s, which is the column of TENANT KEY of the table %s; the tenant of a row does not change", a.Column.Name, t.Name))
 		}
 		targets[i] = pos
+		check := func() (err error) {
+			values[i], err = b.assigned(a.Value, t.Def.Columns[pos], sc)
+			return err
+		}
 		var err error
-		if values[i], err = b.assigned(a.Value, t.Def.Columns[pos], sc); err != nil {
-			return nil, nil, err
+		if a.Optional {
+			items[i], err = b.inOptional(a.At, check)
+		} else {
+			err = check()
+		}
+		if err != nil {
+			return nil, nil, nil, err
 		}
 	}
-	return targets, values, nil
+	return targets, values, items, nil
 }
 
 // bindDelete binds DELETE FROM <table> [WHERE <condition>].
@@ -222,9 +227,6 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
-	}
-	if b.job {
-		return nil, notBuilt("this server does not run the job of START JOB DELETE")
 	}
 	out := &Delete{Table: t}
 	if s.Where != nil {

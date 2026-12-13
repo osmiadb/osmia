@@ -58,6 +58,10 @@ type Aggregate struct {
 	// keeps is true when the state of the call keeps values of its
 	// argument, as min, max, and percentile do.
 	keeps bool
+	// Optional is 1 + the index of the OPTIONAL item that has the call, or
+	// 0 for a call outside every item. A run that omits the item neither
+	// evaluates the argument nor feeds the state.
+	Optional int
 }
 
 // Keeps reports whether the state of a keeps values of its argument, as
@@ -135,7 +139,7 @@ func (b *binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope
 	if err != nil {
 		return nil, err
 	}
-	a := &Aggregate{Distinct: e.Distinct, start: start}
+	a := &Aggregate{Distinct: e.Distinct, start: start, Optional: b.optional}
 	_, a.keeps = start().(valueKeeper)
 	if len(c.args) > 0 {
 		a.Arg = c.args[0]

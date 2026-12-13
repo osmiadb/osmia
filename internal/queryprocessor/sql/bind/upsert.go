@@ -32,6 +32,9 @@ type ConflictUpdate struct {
 	// expression.
 	Targets []int
 	Values  []*Expr
+	// Optional holds the OPTIONAL item of each assignment of SET: 1 + the
+	// index of the item, or 0 for an assignment without OPTIONAL.
+	Optional []int
 	// AutoIncrement holds the AUTO_INCREMENT columns that SET writes.
 	AutoIncrement []AutoColumn
 	// Where is the condition of WHERE, or nil.
@@ -70,7 +73,7 @@ func (b *binder) onConflict(c *syntax.OnConflict, t Table) (*OnConflict, error) 
 	sc := tableScope(t, nil)
 	sc.put(tableRelation(t, &syntax.Ident{Name: excluded}))
 	u := &ConflictUpdate{}
-	if u.Targets, u.Values, err = b.assignments(c.Set, t, sc); err != nil {
+	if u.Targets, u.Values, u.Optional, err = b.assignments(c.Set, t, sc); err != nil {
 		return nil, err
 	}
 	u.AutoIncrement = setAutoColumns(t, u.Targets)

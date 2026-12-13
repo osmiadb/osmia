@@ -61,5 +61,12 @@ func (b *binder) bindStartJob(s *syntax.StartJob) (Statement, error) {
 	if _, err := b.statement(s.Statement); err != nil {
 		return nil, err
 	}
+	params, err := b.paramTable()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := b.optionalItems(params); err != nil {
+		return nil, err
+	}
 	return nil, notBuilt("this server does not run the job of START JOB " + s.Statement.Kind().Name())
 }

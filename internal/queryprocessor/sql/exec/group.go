@@ -34,7 +34,8 @@ type groups struct {
 
 // group runs the Group n. It reads every row of its input, and evaluates
 // the keys and the argument of each aggregate for each row, before it
-// passes a row. The working memory of the statement counts what the groups
+// passes a row: of each aggregate but those of the OPTIONAL items that the
+// run omits. The working memory of the statement counts what the groups
 // hold: each group's fixed overhead, keys, aggregate states, each value that
 // an aggregate with DISTINCT takes, and the values that an aggregate such as
 // max or percentile keeps until the Group ends. Then it passes the row of
@@ -57,6 +58,9 @@ func (r *run) group(n *plan.Group, env *bind.Env, left []types.Value, out emit) 
 			return false, err
 		}
 		for i, a := range n.Aggregates {
+			if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
+				continue
+			}
 			// count(*) takes NULL for each row.
 			var v types.Value
 			if a.Arg != nil {

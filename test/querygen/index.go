@@ -82,6 +82,34 @@ type Twin struct {
 	Ordered bool
 	// Features lists the structured AST features emitted in Indexed.
 	Features []string
+	// Params holds the named parameters that the request of Indexed sends,
+	// by their names. Plain has no parameter: it holds their values, and
+	// leaves out each term whose parameters the request omits.
+	Params map[string]Param
+}
+
+// ParamKind is the kind of the value of a Param.
+type ParamKind int
+
+// The kinds of the values of the parameters.
+const (
+	// ParamNull is NULL.
+	ParamNull ParamKind = iota
+	// ParamInt is the INT64 Ints[0].
+	ParamInt
+	// ParamString is the STRING Strings[0].
+	ParamString
+	// ParamInts is the Array(INT64) Ints.
+	ParamInts
+	// ParamStrings is the Array(STRING) Strings.
+	ParamStrings
+)
+
+// Param is the value of a named parameter of a request.
+type Param struct {
+	Kind    ParamKind
+	Ints    []int64
+	Strings []string
 }
 
 // pair is a text with a form for each set of tables: the form for the
@@ -1145,6 +1173,14 @@ func (g *IndexGen) upsert(i int) (Twin, bool) {
 		tb.next += 1 + int64(g.r.IntN(2))
 		tb.rows = append(tb.rows, added)
 		g.fill(i, added)
+		// DO UPDATE gives existing the unique values of excl, so the added
+		// row keeps clear of them too.
+		for added.u != "NULL" && added.u == excl.u {
+			added.u = g.newU(tb, added)
+		}
+		for added.s != "NULL" && added.a == excl.a && added.s == excl.s {
+			added.a, added.s = g.newAS(tb, added)
+		}
 		vals = append(vals, "("+strings.Join(g.rowValues(i, added), ", ")+")")
 	}
 
@@ -1701,6 +1737,9 @@ func (g *IndexGen) leafTerm(src source) pair {
 		}
 		return cat(both("has_all("), x, both(", "+g.arrayConstant(op)+")"))
 	}
+	if t, ok := g.nullSafeTerm(op); ok {
+		return t
+	}
 	n := g.r.IntN(14)
 	if op.link != nil && len(op.link.cols) == 1 && (n >= 9 || n >= 6 && !op.col.null) {
 		// The comparisons and BETWEEN take the key of a single-column link.
@@ -1725,6 +1764,60 @@ func (g *IndexGen) leafTerm(src source) pair {
 	}
 	lo, hi := g.constant(op), g.constant(op)
 	return cat(x, both(" BETWEEN "+lo+" AND "+hi))
+}
+
+// nullSafeKind reports whether a condition can compare a column of the
+// kind k with an Array of its constants and with NULL: the constants of
+// the kind all have the type of the column.
+func nullSafeKind(k valueKind) bool {
+	switch k {
+	case intKind, stringKind, uint64Kind, uuidKind, boolKind, dateKind, nomIntKind, nomStringKind:
+		return true
+	case decimalKind, floatKind, timestampKind, intervalKind, bytesKind, intsKind, stringsKind, nomIntsKind, nomStructKind, nomMapKind:
+	}
+	return false
+}
+
+// nullSafeTerm returns, at times, a condition on the scalar operand op that
+// NULL takes part in: op IS NOT DISTINCT FROM a constant or NULL, in either
+// order, or has(<array of constants>, op), with an empty Array at times. A
+// single-column link compares by its key. It returns false when it gives no
+// condition.
+func (g *IndexGen) nullSafeTerm(op operand) (pair, bool) {
+	if g.r.IntN(7) != 0 {
+		return pair{}, false
+	}
+	if op.link != nil {
+		if len(op.link.cols) != 1 {
+			return pair{}, false
+		}
+		op = keyStep(op)
+	}
+	if !nullSafeKind(op.col.kind) {
+		return pair{}, false
+	}
+	c := g.constant(op)
+	if g.r.IntN(3) == 0 {
+		c = "NULL"
+	}
+	switch g.r.IntN(4) {
+	case 0:
+		g.mark("not_distinct")
+		return cat(op.text, both(" IS NOT DISTINCT FROM "+c)), true
+	case 1:
+		g.mark("not_distinct")
+		return cat(both(c+" IS NOT DISTINCT FROM "), op.text), true
+	}
+	g.mark("reverse_has")
+	vs := make([]string, g.r.IntN(4))
+	for i := range vs {
+		vs[i] = g.constant(op)
+	}
+	arr := "ARRAY[" + strings.Join(vs, ", ") + "]"
+	if len(vs) == 0 {
+		arr = "CAST(ARRAY[] AS Array(" + columnType(icol{kind: op.col.kind}) + "))"
+	}
+	return cat(both("has("+arr+", "), op.text, both(")")), true
 }
 
 // subWhere builds a subquery WHERE predicate with inOuterWhere cleared so
@@ -2021,10 +2114,25 @@ func (g *IndexGen) query(crossTenant bool) Twin {
 		q = cat(q, both(" WHERE t.u = "+strconv.Itoa(g.r.IntN(40))))
 		return Twin{Indexed: q[0], Plain: q[1], Ordered: false, Features: g.featureList()}
 	}
-	if g.r.IntN(6) > 0 {
+	hasWhere := g.r.IntN(6) > 0
+	if hasWhere {
 		g.inOuterWhere = true
 		q = cat(q, both(" WHERE "), g.where(src, 1))
 		g.inOuterWhere = false
+	}
+	var params map[string]Param
+	if g.r.IntN(3) == 0 {
+		var terms pair
+		terms, params = g.optionalTerms(src)
+		for k := range 2 {
+			switch {
+			case terms[k] == "":
+			case hasWhere:
+				q[k] += " AND " + terms[k]
+			default:
+				q[k] += " WHERE " + terms[k]
+			}
+		}
 	}
 	ordered := false
 	if g.r.IntN(5) < 3 {
@@ -2063,7 +2171,106 @@ func (g *IndexGen) query(crossTenant bool) Twin {
 		}
 		ordered = true
 	}
-	return Twin{Indexed: q[0], Plain: q[1], Ordered: ordered, Features: g.featureList()}
+	return Twin{Indexed: q[0], Plain: q[1], Ordered: ordered, Features: g.featureList(), Params: params}
+}
+
+// optionalTerms returns 1 or 2 terms OPTIONAL (<condition>) of src for
+// Indexed, each with its own parameters, which the request sends as values,
+// as NULL, or not at all, and the parameters that it sends. Plain holds the
+// condition of each term whose parameters the request sends, with their
+// values in their places, and no other term. The terms of each form are
+// joined by AND, and the form of Plain is empty when it has no term.
+func (g *IndexGen) optionalTerms(src source) (pair, map[string]Param) {
+	params := map[string]Param{}
+	var idx, plain []string
+	for k := range 1 + g.r.IntN(2) {
+		op, ok := g.paramOperand(src)
+		if !ok {
+			continue
+		}
+		g.mark("optional")
+		name := "o" + strconv.Itoa(k+1)
+		value, literal := g.paramValue(op)
+		omitted := g.r.IntN(3) == 0
+		var cond pair
+		switch g.r.IntN(3) {
+		case 0:
+			cond = pair{op.text[0] + " = $" + name, op.text[1] + " = " + literal}
+		case 1:
+			cond = pair{op.text[0] + " IS NOT DISTINCT FROM $" + name, op.text[1] + " IS NOT DISTINCT FROM " + literal}
+		default:
+			value, literal = g.arrayParamValue(op)
+			cond = pair{"has($" + name + ", " + op.text[0] + ")", "has(" + literal + ", " + op.text[1] + ")"}
+		}
+		idx = append(idx, "OPTIONAL ("+cond[0]+")")
+		if !omitted {
+			params[name] = value
+			plain = append(plain, "("+cond[1]+")")
+		}
+	}
+	return pair{strings.Join(idx, " AND "), strings.Join(plain, " AND ")}, params
+}
+
+// paramOperand returns an operand of src of the type INT64 or STRING that a
+// parameter can take: a column, or the key of a single-column link. It
+// returns false when it finds none.
+func (g *IndexGen) paramOperand(src source) (operand, bool) {
+	for range 8 {
+		op := g.operand(src)
+		if op.link != nil {
+			if len(op.link.cols) != 1 {
+				continue
+			}
+			op = keyStep(op)
+		}
+		if op.col.kind == intKind || op.col.kind == stringKind {
+			return op, true
+		}
+	}
+	return operand{}, false
+}
+
+// paramValue returns a value of the type of op, or NULL, for a parameter,
+// with its literal.
+func (g *IndexGen) paramValue(op operand) (Param, string) {
+	if g.r.IntN(4) == 0 {
+		return Param{Kind: ParamNull}, "NULL"
+	}
+	c := g.constant(op)
+	if op.col.kind == stringKind {
+		return Param{Kind: ParamString, Strings: []string{strings.Trim(c, "'")}}, c
+	}
+	n, err := strconv.ParseInt(c, 10, 64)
+	if err != nil {
+		panic("querygen: an INT64 constant is not an integer: " + c)
+	}
+	return Param{Kind: ParamInt, Ints: []int64{n}}, c
+}
+
+// arrayParamValue returns an Array of 0 to 3 values of the type of op for a
+// parameter, with its literal.
+func (g *IndexGen) arrayParamValue(op operand) (Param, string) {
+	p := Param{Kind: ParamInts}
+	if op.col.kind == stringKind {
+		p.Kind = ParamStrings
+	}
+	var lits []string
+	for range g.r.IntN(4) {
+		v, lit := g.paramValue(op)
+		switch v.Kind {
+		case ParamNull:
+			continue
+		case ParamInt, ParamInts:
+			p.Ints = append(p.Ints, v.Ints...)
+		case ParamString, ParamStrings:
+			p.Strings = append(p.Strings, v.Strings...)
+		}
+		lits = append(lits, lit)
+	}
+	if len(lits) == 0 {
+		return p, "CAST(ARRAY[] AS Array(" + columnType(icol{kind: op.col.kind}) + "))"
+	}
+	return p, "ARRAY[" + strings.Join(lits, ", ") + "]"
 }
 
 // PaginatedTwin is a paginated query pair with unpaginated reference forms

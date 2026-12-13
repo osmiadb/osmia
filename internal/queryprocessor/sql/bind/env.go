@@ -24,6 +24,8 @@ import (
 type Env struct {
 	// Params holds the values of the parameters, in their order.
 	Params []types.Value
+	// Omitted holds the OPTIONAL items that the request of the run omits.
+	Omitted OptionalMask
 	// Now is the transaction time, to the microsecond: the leader time at
 	// which the transaction took its snapshot. A batch that the server runs
 	// again takes a new snapshot, so each run of it has the time of its own

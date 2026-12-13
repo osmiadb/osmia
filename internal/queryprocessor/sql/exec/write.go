@@ -291,20 +291,24 @@ func encodeRow(t access.Table, row []types.Value, generated []bind.ColumnExpr, e
 // holds each change until it writes them, and counts the row before and the
 // row after in its working memory. Each generated column gets the value of
 // its expression for the row after SET. A value that SET writes to an
-// AUTO_INCREMENT column raises its counter.
+// AUTO_INCREMENT column raises its counter. An assignment whose OPTIONAL
+// item the request omits keeps the value of its column. When the request
+// omits every assignment, the statement writes nothing: it counts the rows
+// for which WHERE holds, and RETURNING reads them as they are.
 func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
 	t := r.table(p.Scan.Table.TableRef)
+	set := usedAssignments(p.Optional, env)
+	if len(set) == 0 {
+		return r.matched(p, env)
+	}
+	auto := usedAutoColumns(p.AutoIncrement, p.Targets, set)
 	var changes []access.Change
 	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
 		row := slices.Clone(old.Values)
-		for i, x := range p.Values {
-			v, err := x.Eval(old.Values, env)
-			if err != nil {
-				return false, err
-			}
-			row[p.Targets[i]] = v
+		if err := assign(row, old.Values, p.Targets, p.Values, set, env); err != nil {
+			return false, err
 		}
-		if err := r.number(t, p.AutoIncrement, row); err != nil {
+		if err := r.number(t, auto, row); err != nil {
 			return false, err
 		}
 		next, err := encodeRow(t, row, p.Generated, env)
@@ -335,6 +339,69 @@ func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
 		written[i] = *c.New
 	}
 	return r.returned(p.Returning, uint64(len(changes)), written, env)
+}
+
+// matched runs the plan p of an UPDATE whose request omits every
+// assignment of SET: it reads the rows for which WHERE holds, as update
+// does, and writes nothing. The count is the number of those rows. With
+// RETURNING, the statement holds each row until it ends, and counts it in
+// its working memory.
+func (r *run) matched(p *plan.Update, env *bind.Env) (Result, error) {
+	var rows []access.Row
+	n := uint64(0)
+	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
+		n++
+		if p.Items == nil {
+			return true, nil
+		}
+		if err := r.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
+			return false, err
+		}
+		rows = append(rows, old)
+		return true, nil
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	return r.returned(p.Returning, n, rows, env)
+}
+
+// usedAssignments returns the indexes of the assignments of SET that a run
+// in env uses, in their order: each assignment without OPTIONAL, whose
+// item in optional is 0, and each whose OPTIONAL item the request sends.
+func usedAssignments(optional []int, env *bind.Env) []int {
+	set := make([]int, 0, len(optional))
+	for i, item := range optional {
+		if item == 0 || !env.Omitted.Omitted(item-1) {
+			set = append(set, i)
+		}
+	}
+	return set
+}
+
+// usedAutoColumns returns the AUTO_INCREMENT columns of auto that the
+// assignments set of SET write, with the positions targets.
+func usedAutoColumns(auto []bind.AutoColumn, targets, set []int) []bind.AutoColumn {
+	if len(set) == len(targets) {
+		return auto
+	}
+	return slices.DeleteFunc(slices.Clone(auto), func(a bind.AutoColumn) bool {
+		return !slices.ContainsFunc(set, func(i int) bool { return targets[i] == a.Pos })
+	})
+}
+
+// assign sets in row the value of each assignment of set, an index in
+// targets and values, for the row src that the expressions read. It does
+// not evaluate the expressions of the other assignments.
+func assign(row, src []types.Value, targets []int, values []*bind.Expr, set []int, env *bind.Env) error {
+	for _, i := range set {
+		v, err := values[i].Eval(src, env)
+		if err != nil {
+			return err
+		}
+		row[targets[i]] = v
+	}
+	return nil
 }
 
 // delete runs the plan p of a DELETE. It reads the range of the scan through

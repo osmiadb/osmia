@@ -240,6 +240,9 @@ type Update struct {
 	// expression, which reads the row before the statement.
 	Targets []int
 	Values  []*Expr
+	// Optional holds the OPTIONAL item of each assignment of SET: 1 + the
+	// index of the item, or 0 for an assignment without OPTIONAL.
+	Optional []int
 	// Generated holds the expression of each generated column, which reads
 	// the row after SET.
 	Generated []ColumnExpr
@@ -368,6 +371,20 @@ type binder struct {
 	paramNames  []string
 	occurrences [][]int
 	ids         []int
+	// optionals holds the offset of each OPTIONAL item of the statement, in
+	// the order in which the binder meets them, and optional is 1 + the
+	// index of the item that the binder checks, or 0 outside every item.
+	// itemOf holds the value of optional at each occurrence of a parameter,
+	// by the index of the occurrence. optionalAt holds 1 + the index of
+	// each item by its offset: an item that the binder checks again stays
+	// one item.
+	optionals  []int
+	optional   int
+	itemOf     []int
+	optionalAt map[int]int
+	// in is the subquery whose query the binder checks, or nil outside
+	// every subquery.
+	in *Subquery
 	// valueRow is the row of a multi-row VALUES, counted from 1, while the
 	// binder checks it, and 0 otherwise.
 	valueRow int
@@ -397,6 +414,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 		catalog:   c,
 		params:    make([]ParamSpec, p.Params),
 		ids:       make([]int, p.Params),
+		itemOf:    make([]int, p.Params),
 		tenant:    req.Tenant,
 		query:     req.Query,
 		paginated: req.Paginated,
@@ -409,7 +427,11 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	if err != nil {
 		return Bound{}, err
 	}
-	return Bound{Statement: st, Params: params}, nil
+	optionals, err := b.optionalItems(params)
+	if err != nil {
+		return Bound{}, err
+	}
+	return Bound{Statement: st, Params: params, Optionals: optionals}, nil
 }
 
 // statement binds the statement s with the function of its kind, and gives
@@ -419,6 +441,7 @@ func (b *binder) statement(s syntax.Statement) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	b.resolveOptional()
 	if n, ok := st.(interface {
 		nest([]*Subquery, []*Path, []UsedType, []UsedLink)
 	}); ok {

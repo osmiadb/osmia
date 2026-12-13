@@ -30,10 +30,10 @@ func (p *parser) expr() Expr {
 
 // topCondition parses the condition of WHERE or HAVING, allowing OPTIONAL
 // (<condition>) only as the whole condition or as direct operands of top-level
-// AND.
+// AND, and not inside another OPTIONAL item.
 func (p *parser) topCondition() Expr {
 	saved := p.allowOptional
-	p.allowOptional = true
+	p.allowOptional = !p.inOptional
 	x := p.exprPrec(precOr)
 	p.allowOptional = saved
 	checkTopOptional(x)
@@ -534,10 +534,18 @@ func (p *parser) optional() Expr {
 	p.markFold(at)
 	p.expect(tLParen)
 	p.enter()
-	cond := p.expr()
+	cond := p.optionalPart(p.expr)
 	p.leave()
 	p.expect(tRParen)
 	return &Optional{At: at, Cond: cond}
+}
+
+// optionalPart parses the inside of an OPTIONAL item with parse.
+func (p *parser) optionalPart(parse func() Expr) Expr {
+	saved := p.inOptional
+	p.inOptional = true
+	defer func() { p.inOptional = saved }()
+	return parse()
 }
 
 // exists parses EXISTS (subquery).

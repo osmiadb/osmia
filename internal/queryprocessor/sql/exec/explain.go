@@ -49,7 +49,7 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 			KeyName:      orNull(r.KeyName),
 			RangeColumns: types.ArrayValue(cols),
 			Path:         orNull(r.Path),
-			Optional:     types.BoolValue(false),
+			Optional:     types.BoolValue(r.Optional),
 			SortBranch:   types.Null(),
 			KeyOrdered:   keyOrdered(r.Order),
 		}.Values())

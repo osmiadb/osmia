@@ -50,6 +50,65 @@ type Subquery struct {
 	// its tables store it: a fixed subquery that gives one value, and a
 	// fixed IN (<query>).
 	KeepsRows bool
+	// Optional is true when each place that runs the subquery is inside an
+	// OPTIONAL item: a run that omits the items does not run it.
+	Optional bool
+	// gates holds the places that run the subquery: the place of its text,
+	// or each item of FROM that names it, for a query of WITH.
+	gates []gate
+}
+
+// gate is a place of a statement that runs a subquery or reads a path. in
+// is the subquery whose text has the place, or nil for a place outside
+// every subquery. optional is true when the place is inside an OPTIONAL
+// item of the text.
+type gate struct {
+	in       *Subquery
+	optional bool
+}
+
+// gate returns the place that the binder checks.
+func (b *binder) gate() gate { return gate{in: b.in, optional: b.optional > 0} }
+
+// resolveOptional sets Optional of each subquery and of each path of the
+// statement: a place runs only under an OPTIONAL item when it is inside
+// one, or when its subquery runs only under such items. A place in a
+// subquery that the binder checked and then dropped, as the check of a
+// query of WITH does, runs nothing.
+func (b *binder) resolveOptional() {
+	live := make(map[*Subquery]bool, len(b.subqueries))
+	for _, q := range b.subqueries {
+		live[q] = true
+	}
+	memo := map[*Subquery]bool{}
+	var gated func(gs []gate) bool
+	optional := func(q *Subquery) bool {
+		v, ok := memo[q]
+		if !ok {
+			v = gated(q.gates)
+			memo[q] = v
+		}
+		return v
+	}
+	gated = func(gs []gate) bool {
+		seen := false
+		for _, g := range gs {
+			if g.in != nil && !live[g.in] {
+				continue
+			}
+			if !g.optional && (g.in == nil || !optional(g.in)) {
+				return false
+			}
+			seen = true
+		}
+		return seen
+	}
+	for _, q := range b.subqueries {
+		q.Optional = optional(q)
+	}
+	for _, p := range b.paths {
+		p.Optional = gated(p.gates)
+	}
 }
 
 // UsedType is a nominal type referenced directly by a statement (such as in
@@ -101,9 +160,12 @@ func (b *binder) subqueryWithInTarget(q *syntax.Query, sc *scope, inTarget types
 	if err := b.rule.subquery(q.At); err != nil {
 		return nil, err
 	}
-	sq := &Subquery{Index: len(b.subqueries)}
+	sq := &Subquery{Index: len(b.subqueries), gates: []gate{b.gate()}}
 	b.subqueries = append(b.subqueries, sq)
 	volatile := b.volatile
+	in := b.in
+	b.in = sq
+	defer func() { b.in = in }()
 	inner := newScope(sc)
 	if inTarget.NonNull().Complete() {
 		if b.inTargets == nil {

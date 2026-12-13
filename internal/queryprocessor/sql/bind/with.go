@@ -40,6 +40,10 @@ type withDef struct {
 	// sq is the query as a subquery of the statement, or nil until an item
 	// of FROM names it.
 	sq *Subquery
+	// optional is the OPTIONAL item at the place of the WITH, as
+	// binder.optional: a parameter of the query belongs to the item of its
+	// place in the text, wherever an item of FROM names the query.
+	optional int
 }
 
 // WithRef is the source of an item of FROM that names a query of WITH.
@@ -73,9 +77,10 @@ func (b *binder) bindWith(q *syntax.Query, sc *scope) error {
 			}
 		}
 		def := &withDef{
-			name:  cte.Name,
-			query: cte.Query,
-			view:  &scope{parent: sc.parent, level: &level{with: sc.level.with[:i:i]}},
+			name:     cte.Name,
+			query:    cte.Query,
+			view:     &scope{parent: sc.parent, level: &level{with: sc.level.with[:i:i]}},
+			optional: b.optional,
 		}
 		subqueries, paths, usedTypes, usedLinks, volatile := len(b.subqueries), len(b.paths), len(b.usedTypes), len(b.usedLinks), b.volatile
 		sq, err := b.subquery(cte.Query, def.view)
@@ -104,10 +109,16 @@ func (b *binder) withQuery(name *syntax.TableName, sc *scope) (src Source, ok bo
 	if def == nil {
 		return nil, false, nil
 	}
+	ref := b.gate()
 	if def.sq == nil {
-		if def.sq, err = b.subquery(def.query, def.view); err != nil {
+		optional := b.optional
+		b.optional = def.optional
+		def.sq, err = b.subquery(def.query, def.view)
+		b.optional = optional
+		if err != nil {
 			return nil, false, err
 		}
+		def.sq.gates = nil
 	} else if def.sq.Volatile {
 		// The query runs again for this item, so the queries that hold the
 		// item are Volatile too.
@@ -120,6 +131,7 @@ func (b *binder) withQuery(name *syntax.TableName, sc *scope) (src Source, ok bo
 			s.level.outer.Outer = true
 		}
 	}
+	def.sq.gates = append(def.sq.gates, ref)
 	r := &relation{name: def.name.Name, columns: append([]Column(nil), def.columns...), at: name.Pos()}
 	if name.Alias != nil {
 		r.name = name.Alias.Name

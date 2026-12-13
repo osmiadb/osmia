@@ -161,7 +161,7 @@ func execSQL(t *testing.T, tx Txn, cat catalog.Reader, sql string, params ...typ
 	}
 	p := plan.Build(bound.Statement)
 	acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
-	res, err := Execute(tx, acct, p, params, &pageTestLeader{})
+	res, err := Execute(tx, acct, p, bind.Values(params...), &pageTestLeader{})
 	if err != nil {
 		t.Fatalf("exec %q: %v", sql, err)
 	}

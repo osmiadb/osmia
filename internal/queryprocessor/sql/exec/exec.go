@@ -310,15 +310,20 @@ type run struct {
 
 // newRun returns the run of the plan p of a statement in tx, with the
 // account acct of the statement, and the Env of its evaluations, with the
-// values params of its parameters and the leader lead, which gives the
-// UUIDs. Its expressions read the transaction time of tx, to the
+// values params of its parameters and the OPTIONAL items that they omit,
+// or with no parameter when params is nil, and the leader lead, which
+// gives the UUIDs. Its expressions read the transaction time of tx, to the
 // microsecond of a TIMESTAMP, and count their work in acct. The statement
 // uses the definition of each table that it scans, and of each table that
 // a path reads.
-func newRun(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, lead Leader) (*run, *bind.Env) {
+func newRun(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (*run, *bind.Env) {
 	useTables(tx, p)
 	r := &run{statement: newStatement(tx, lead, plan.Subqueries(p)), acct: acct}
-	return r, &bind.Env{Params: params, Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: tx}
+	env := &bind.Env{Now: transactionTime(tx), IDs: lead, Work: acct, Queries: r, Inserts: tx}
+	if params != nil {
+		env.Params, env.Omitted = params.Values, params.Omitted
+	}
+	return r, env
 }
 
 // defectNowGoesBack is the defect switch that makes NOW() take the time of
@@ -541,7 +546,7 @@ func columnIDs(def *catalog.Table, pos []int) []catalog.ColumnID {
 // the UUIDs of the statement and the state of the server. When Execute
 // fails, tx can hold a part of the writes of the statement, and the
 // transaction must not commit.
-func Execute(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, lead Leader) (Result, error) {
+func Execute(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader) (Result, error) {
 	r, env := newRun(tx, acct, p, params, lead)
 	res, err := r.execute(p, env)
 	if cerr := r.closeCursors(); cerr != nil {
@@ -632,7 +637,7 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 // the statement wait, and the statement reads no more meanwhile. When
 // Stream fails after it passed rows, those rows are the first rows of the
 // result.
-func Stream(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, lead Leader, out Rows) error {
+func Stream(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, out Rows) error {
 	if s, ok := p.(*plan.Select); ok {
 		r, env := newRun(tx, acct, p, params, lead)
 		_, err := r.selectRows(s, env, out)

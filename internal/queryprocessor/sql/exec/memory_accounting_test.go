@@ -132,7 +132,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 		"d AS (SELECT s FROM c UNION ALL SELECT s FROM c) " +
 		"SELECT s FROM d ORDER BY s"
 	acct := newMemAcct(t, nil)
-	err := Stream(tx, acct, planSQL(t, tx, oneRowOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	err := Stream(tx, acct, planSQL(t, tx, oneRowOver, []types.Value{chunk}, false), bind.Values([]types.Value{chunk}...), &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "OneRow UNION ALL Sort 80 MiB", err)
 
 	// 4 x 10 MiB = 40 MiB <= 64 MiB succeeds and charges >= 40 MiB.
@@ -143,7 +143,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 		"SELECT s FROM c ORDER BY s"
 	acct = newMemAcct(t, nil)
 	sink := &sinkRows{}
-	if err := Stream(tx, acct, planSQL(t, tx, oneRowUnder, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, sink); err != nil {
+	if err := Stream(tx, acct, planSQL(t, tx, oneRowUnder, []types.Value{chunk}, false), bind.Values([]types.Value{chunk}...), &pageTestLeader{}, sink); err != nil {
 		t.Fatalf("OneRow UNION ALL Sort 40 MiB failed: %v", err)
 	}
 	if sink.count != 4 || acct.Memory() < 4*(10<<20) {
@@ -153,7 +153,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 	// 2. CTE projecting a 10 MiB computed string over 8 tiny 1-col table rows -> ORDER BY.
 	const cteOver = "WITH c AS (SELECT id, $p1 || CAST(id AS STRING) AS big FROM t) SELECT id, big FROM c ORDER BY big"
 	acct = newMemAcct(t, nil)
-	err = Stream(tx, acct, planSQL(t, tx, cteOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	err = Stream(tx, acct, planSQL(t, tx, cteOver, []types.Value{chunk}, false), bind.Values([]types.Value{chunk}...), &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "CTE expanded projection Sort 80 MiB", err)
 
 	// 3. IN (<query>) over OneRow/UNION ALL producing 8 distinct 10 MiB values.
@@ -164,7 +164,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 		"d AS (SELECT s || '5' AS s FROM c UNION ALL SELECT s || '6' AS s FROM c) " +
 		"SELECT id FROM t WHERE id = 1 AND 'none' IN (SELECT s FROM d)"
 	acct = newMemAcct(t, nil)
-	err = Stream(tx, acct, planSQL(t, tx, inOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	err = Stream(tx, acct, planSQL(t, tx, inOver, []types.Value{chunk}, false), bind.Values([]types.Value{chunk}...), &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "OneRow UNION ALL IN subquery 80 MiB", err)
 }
 
@@ -182,14 +182,14 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 	// 1. Sort with computed ORDER BY expression: 8 x 10 MiB > 64 MiB fails.
 	const sortOver = "SELECT id FROM t ORDER BY ($p1 || CAST(id AS STRING))"
 	acct := newMemAcct(t, nil)
-	err := Stream(tx, acct, planSQL(t, tx, sortOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
+	err := Stream(tx, acct, planSQL(t, tx, sortOver, []types.Value{chunk}, false), bind.Values([]types.Value{chunk}...), &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "Sort computed ORDER BY key 80 MiB", err)
 
 	// 4 x 10 MiB <= 64 MiB succeeds and charges >= 40 MiB.
 	const sortUnder = "SELECT id FROM t WHERE id <= 4 ORDER BY ($p1 || CAST(id AS STRING))"
 	acct = newMemAcct(t, nil)
 	sink := &sinkRows{}
-	if err := Stream(tx, acct, planSQL(t, tx, sortUnder, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, sink); err != nil {
+	if err := Stream(tx, acct, planSQL(t, tx, sortUnder, []types.Value{chunk}, false), bind.Values([]types.Value{chunk}...), &pageTestLeader{}, sink); err != nil {
 		t.Fatalf("Sort computed ORDER BY key 40 MiB failed: %v", err)
 	}
 	if sink.count != 4 || acct.Memory() < 4*(10<<20) {
@@ -201,7 +201,7 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 	const pageSQL = "SELECT id FROM t ORDER BY ($p1 || CAST(id AS STRING)), id"
 	p := planSQL(t, tx, pageSQL, []types.Value{chunk}, true)
 	acct = newMemAcct(t, nil)
-	_, err = StreamPage(tx, acct, p, []types.Value{chunk}, &pageTestLeader{}, PageRequest{Size: 7}, &sinkRows{})
+	_, err = StreamPage(tx, acct, p, bind.Values([]types.Value{chunk}...), &pageTestLeader{}, PageRequest{Size: 7}, &sinkRows{})
 	wantStatementMemoryLimit(t, "runHeapPage computed ORDER BY key 80 MiB", err)
 	if acct.Memory() != 0 {
 		t.Fatalf("runHeapPage leaked %d bytes on SIZE_LIMIT_EXCEEDED", acct.Memory())
@@ -211,7 +211,7 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 	// via eviction and releases all held bytes when done.
 	acct = newMemAcct(t, nil)
 	sink = &sinkRows{}
-	tokens, err := StreamPage(tx, acct, p, []types.Value{chunk}, &pageTestLeader{}, PageRequest{Size: 3}, sink)
+	tokens, err := StreamPage(tx, acct, p, bind.Values([]types.Value{chunk}...), &pageTestLeader{}, PageRequest{Size: 3}, sink)
 	if err != nil {
 		t.Fatalf("runHeapPage computed ORDER BY key page_size=3 failed: %v", err)
 	}
@@ -837,7 +837,7 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 	_, emptyTx := memTable(t, nil, [][]types.Value{{types.Int64Value(1)}})
 	atParam := []types.Value{makeEmptyObjJSON(fitCount)}
 	sink := &sinkRows{}
-	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castStructSQL, atParam, false), atParam, &pageTestLeader{}, sink); err != nil {
+	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castStructSQL, atParam, false), bind.Values(atParam...), &pageTestLeader{}, sink); err != nil {
 		t.Fatalf("CAST JSON to %d 256-NULL Structs failed: %v", fitCount, err)
 	}
 	if sink.count != 1 {
@@ -845,18 +845,18 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 	}
 
 	overParam := []types.Value{makeEmptyObjJSON(fitCount + 1)}
-	err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castStructSQL, overParam, false), overParam, &pageTestLeader{}, &sinkRows{})
+	err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castStructSQL, overParam, false), bind.Values(overParam...), &pageTestLeader{}, &sinkRows{})
 	wantComputedValueLimit(t, "CAST JSON to 256-NULL Structs over 32 MiB", err)
 
 	// 2. CAST(ARRAY[STRING] AS JSON) expanding '\x00' -> '\u0000' (6x expansion).
 	const castJSONSQL = "SELECT CAST(ARRAY[CAST($p1 AS STRING)] AS JSON) IS NOT NULL AS ok"
 	atNul := []types.Value{types.StringValue(strings.Repeat("\x00", 5<<20))}
 	sink = &sinkRows{}
-	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, atNul, false), atNul, &pageTestLeader{}, sink); err != nil {
+	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, atNul, false), bind.Values(atNul...), &pageTestLeader{}, sink); err != nil {
 		t.Fatalf("CAST ARRAY[5 MiB NUL string] to JSON failed: %v", err)
 	}
 	overNul := []types.Value{types.StringValue(strings.Repeat("\x00", 6<<20))}
-	err = Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, overNul, false), overNul, &pageTestLeader{}, &sinkRows{})
+	err = Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, overNul, false), bind.Values(overNul...), &pageTestLeader{}, &sinkRows{})
 	wantComputedValueLimit(t, "CAST ARRAY[6 MiB NUL string] to JSON over 32 MiB", err)
 
 	// 3. map_keys(m) over a Map(STRING, INT64) column that fits in a 32 MiB row

@@ -78,6 +78,9 @@ type Subplans struct {
 	// keepsRows holds, at the Index of each subquery, whether the statement
 	// keeps values of its rows by the size of the rows (cover.go).
 	keepsRows []bool
+	// optional holds, at the Index of each subquery, whether it is inside
+	// an OPTIONAL item.
+	optional []bool
 }
 
 // subplans returns the plans of the subqueries, and the paths.
@@ -130,6 +133,7 @@ func nested(n bind.Nested) Subplans {
 		}
 		s.Subqueries = append(s.Subqueries, root)
 		s.keepsRows = append(s.keepsRows, q.KeepsRows)
+		s.optional = append(s.optional, q.Optional)
 	}
 	return s
 }
@@ -155,6 +159,9 @@ type Update struct {
 	// expression.
 	Targets []int
 	Values  []*bind.Expr
+	// Optional holds the OPTIONAL item of each assignment of SET: 1 + the
+	// index of the item, or 0 for an assignment without OPTIONAL.
+	Optional []int
 	// Generated holds the expression of each generated column, which reads
 	// the row after SET.
 	Generated []bind.ColumnExpr
@@ -253,7 +260,7 @@ func build(s bind.Statement) Plan {
 		}
 		return p
 	case *bind.Update:
-		return &Update{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, nil, false, Place{}), Where: s.Where, Targets: s.Targets, Values: s.Values, Generated: s.Generated, AutoIncrement: s.AutoIncrement, Returning: s.Returning}
+		return &Update{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, nil, false, Place{}), Where: s.Where, Targets: s.Targets, Values: s.Values, Optional: s.Optional, Generated: s.Generated, AutoIncrement: s.AutoIncrement, Returning: s.Returning}
 	case *bind.Delete:
 		return &Delete{Subplans: nested(s.Nested), Scan: buildScan(s.Table, 0, s.Where, nil, false, Place{}), Where: s.Where, Returning: s.Returning}
 	case *bind.TruncateTable:
@@ -320,6 +327,9 @@ type Read struct {
 	// Order tells whether the read gives the rows of a page of a paginated
 	// SELECT in the order of its key.
 	Order PageOrder
+	// Optional is true when only OPTIONAL items of the statement use the
+	// read, so a run that omits them does not read it.
+	Optional bool
 }
 
 // PageOrder tells how the read of a paginated SELECT gives the rows of a
@@ -372,11 +382,13 @@ func Reads(p Plan) []Read {
 	}
 	page := pageOf(p)
 	hopByPath := map[int][]Read{}
+	optional := optionalScans(p)
 	for _, s := range Scans(p) {
 		for i, r := range s.reads() {
 			if page != nil && page.Scan == s && i == s.topRead() {
 				r.Order = page.order()
 			}
+			r.Optional = r.Optional || optional[s]
 			all = append(all, placed{read: r, at: s.At, path: -1})
 		}
 		if s.Bitmap != nil {
@@ -386,21 +398,24 @@ func Reads(p Plan) []Read {
 				}
 				reads := make([]Read, len(hg.Reads))
 				for i, sr := range hg.Reads {
-					reads[i] = Read{ReadName: sr.ReadName()}
+					// The first read of a hop reads the rows of the path,
+					// which an expression outside OPTIONAL can read too.
+					opt := sr.Optional && (i > 0 || hg.Path.Optional)
+					reads[i] = Read{ReadName: sr.ReadName(), Optional: opt || optional[s]}
 				}
 				hopByPath[hg.Path.Index] = reads
 			}
 		}
 	}
 	for _, s := range StreamScans(p) {
-		r := Read{ReadName: s.ReadName()}
+		r := Read{ReadName: s.ReadName(), Optional: optional[s]}
 		if page != nil && page.Stream != nil && page.Stream.Scan == s {
 			r.Order = page.order()
 		}
 		all = append(all, placed{read: r, at: s.At, path: -1})
 	}
 	for _, s := range DeadLetterScans(p) {
-		r := Read{ReadName: s.ReadName()}
+		r := Read{ReadName: s.ReadName(), Optional: optional[s]}
 		if page != nil && page.DeadLetters != nil && page.DeadLetters.Scan == s {
 			r.Order = page.order()
 		}
@@ -413,7 +428,9 @@ func Reads(p Plan) []Read {
 			}
 			continue
 		}
-		all = append(all, placed{read: pathRead(path), at: path.At, path: path.First, hop: path.Hops})
+		r := pathRead(path)
+		r.Optional = path.Optional
+		all = append(all, placed{read: r, at: path.At, path: path.First, hop: path.Hops})
 	}
 	slices.SortStableFunc(all, func(a, b placed) int {
 		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.path, b.path), cmp.Compare(a.hop, b.hop))
@@ -514,6 +531,23 @@ func walkPlan(p Plan) *walk {
 		w.node(n)
 	}
 	return &w
+}
+
+// optionalScans returns the nodes of the subqueries of the plan p that are
+// inside OPTIONAL items: their scans, scans of Streams, and scans of DLQs.
+func optionalScans(p Plan) map[Node]bool {
+	s, ok := p.(interface{ subplans() *Subplans })
+	if !ok {
+		return nil
+	}
+	sub := s.subplans()
+	var w walk
+	for i, n := range sub.Subqueries {
+		if sub.optional[i] {
+			w.node(n)
+		}
+	}
+	return w.seen
 }
 
 // walk collects the scans of the nodes of a plan.

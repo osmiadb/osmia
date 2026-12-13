@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,7 +18,7 @@ const (
 	// same chance.
 	Uniform Mode = iota + 1
 	// PCT picks the runnable actor of the highest priority. Each actor gets
-	// a random priority when it first appears, and the priority of the
+	// a random priority from the seed and its name, and the priority of the
 	// picked actor drops to the lowest at a few steps chosen at random. Such
 	// runs find a race that needs one actor to stop at a certain step, which
 	// a Uniform run almost never makes.
@@ -92,19 +93,18 @@ type Scheduler struct {
 	// drops are the steps after which a PCT Scheduler drops the priority of
 	// the picked actor.
 	drops []uint64
-	// pick draws the actors of Uniform steps, and prio draws the priorities
-	// of PCT actors.
-	pick, prio *rand.Rand
+	seed  uint64
+	// pick draws the actors of Uniform steps.
+	pick *rand.Rand
 
 	now   time.Duration
 	steps uint64
-	seq   uint64
 
 	// future holds the events that are not due, with the earliest first.
 	future eventHeap
 	actors map[ActorID]*actor
 	// runnable holds the actors that have a due event: in the order of
-	// their entry for Uniform, and as a heap of the highest priority first
+	// their names for Uniform, and as a heap of the highest priority first
 	// for PCT.
 	runnable []*actor
 
@@ -125,7 +125,11 @@ type actor struct {
 	head  int
 	// live is the number of the due events that are not canceled.
 	live int
+	// prio is the PCT priority. It starts at a number drawn from the seed
+	// and the name of the actor.
 	prio int64
+	// seq is the number of the events scheduled on the actor.
+	seq uint64
 	// index is the place of the actor in runnable, or -1.
 	index int
 }
@@ -184,8 +188,8 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	s := &Scheduler{
 		mode:   cfg.Mode,
 		depth:  cfg.Depth,
+		seed:   cfg.Seed,
 		pick:   Stream(cfg.Seed, "sched/pick"),
-		prio:   Stream(cfg.Seed, "sched/prio"),
 		actors: map[ActorID]*actor{},
 	}
 	setup := Stream(cfg.Seed, "sched/setup")
@@ -204,10 +208,18 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 	default:
 		panic(fmt.Sprintf("sim: the scheduler depth is %d; it must be 1 or 2", cfg.Depth))
 	}
-	for range s.depth {
-		s.drops = append(s.drops, 1+setup.Uint64N(uint64(cfg.Budget)))
+	// The drop steps are distinct, drawn without replacement: the k-th draw
+	// counts only the steps not drawn yet.
+	for len(s.drops) < min(s.depth, cfg.Budget) {
+		step := 1 + setup.Uint64N(uint64(cfg.Budget-len(s.drops)))
+		for _, d := range s.drops {
+			if d <= step {
+				step++
+			}
+		}
+		s.drops = append(s.drops, step)
+		slices.Sort(s.drops)
 	}
-	slices.Sort(s.drops)
 	return s
 }
 
@@ -244,8 +256,9 @@ func (s *Scheduler) Pending() bool {
 func (s *Scheduler) At(at time.Duration, actor ActorID, fn func()) *Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq++
-	e := &Event{s: s, at: max(at, s.now), seq: s.seq, actor: s.actorLocked(actor), fn: fn}
+	a := s.actorLocked(actor)
+	a.seq++
+	e := &Event{s: s, at: max(at, s.now), seq: a.seq, actor: a, fn: fn}
 	if e.at <= s.now {
 		s.dueLocked(e)
 	} else {
@@ -288,7 +301,7 @@ func (s *Scheduler) Run(limit int) int {
 func (s *Scheduler) actorLocked(id ActorID) *actor {
 	a := s.actors[id]
 	if a == nil {
-		a = &actor{id: id, index: -1, prio: 1 + s.prio.Int64N(1<<62)}
+		a = &actor{id: id, index: -1, prio: 1 + Stream(s.seed, "sched/prio/"+string(id)).Int64N(1<<62)}
 		s.actors[id] = a
 	}
 	return a
@@ -385,8 +398,9 @@ func (s *Scheduler) prioritizeLocked(a *actor) {
 // run adds a to the runnable actors.
 func (s *Scheduler) run(a *actor) {
 	if s.mode == Uniform {
-		a.index = len(s.runnable)
-		s.runnable = append(s.runnable, a)
+		i, _ := slices.BinarySearchFunc(s.runnable, a.id, func(b *actor, id ActorID) int { return strings.Compare(string(b.id), string(id)) })
+		s.runnable = slices.Insert(s.runnable, i, a)
+		s.renumber(i)
 		return
 	}
 	heap.Push(actorHeap{s}, a)
@@ -395,15 +409,20 @@ func (s *Scheduler) run(a *actor) {
 // unrun removes a from the runnable actors.
 func (s *Scheduler) unrun(a *actor) {
 	if s.mode == Uniform {
-		last := s.runnable[len(s.runnable)-1]
-		s.runnable[a.index] = last
-		last.index = a.index
-		s.runnable[len(s.runnable)-1] = nil
-		s.runnable = s.runnable[:len(s.runnable)-1]
+		i := a.index
+		s.runnable = slices.Delete(s.runnable, i, i+1)
 		a.index = -1
+		s.renumber(i)
 		return
 	}
 	heap.Remove(actorHeap{s}, a.index)
+}
+
+// renumber sets the index of each Uniform runnable actor from place i on.
+func (s *Scheduler) renumber(i int) {
+	for ; i < len(s.runnable); i++ {
+		s.runnable[i].index = i
+	}
 }
 
 // actorHeap is the heap of the runnable actors of a PCT Scheduler, with the
@@ -442,8 +461,10 @@ func (h actorHeap) Pop() any {
 	return a
 }
 
-// eventHeap is a heap of pending events, with the earliest first, and the
-// first scheduled first among events of the same time.
+// eventHeap is a heap of pending events, with the earliest first. Events of
+// the same time come in the order of the names of their actors, and of their
+// scheduling on one actor, so the order does not depend on which goroutine
+// scheduled first.
 type eventHeap []*Event
 
 func (h eventHeap) Len() int { return len(h) }
@@ -451,6 +472,9 @@ func (h eventHeap) Len() int { return len(h) }
 func (h eventHeap) Less(i, j int) bool {
 	if h[i].at != h[j].at {
 		return h[i].at < h[j].at
+	}
+	if h[i].actor != h[j].actor {
+		return h[i].actor.id < h[j].actor.id
 	}
 	return h[i].seq < h[j].seq
 }

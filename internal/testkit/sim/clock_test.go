@@ -1,6 +1,7 @@
 package sim_test
 
 import (
+	"math"
 	"math/big"
 	"testing"
 	"time"
@@ -145,5 +146,55 @@ func TestNodeClockTimerFiresAtFirstInstant(t *testing.T) {
 				t.Fatalf("drift %d: a timer of %d fired at %d; want the first virtual time of elapsed %d", drift, d, at, d)
 			}
 		}
+	}
+}
+
+// TestNodeClockTimerOfLargestDuration checks a timer of the largest
+// duration: a fast clock reaches its time before the last virtual time, and
+// it fires at the first instant, without overflow. On other clocks it never
+// fires, and Stop stops it once.
+func TestNodeClockTimerOfLargestDuration(t *testing.T) {
+	for _, drift := range []int64{-100, 0, 100} {
+		s := sim.NewScheduler(sim.SchedulerConfig{Seed: 1, Budget: 10})
+		c := sim.NewNodeClock(s, sim.ClockConfig{Epoch: epoch, DriftPPM: drift})
+		runTo(s, 1)
+		tm := c.NewTimer(math.MaxInt64)
+		s.Run(10)
+		if drift <= 0 {
+			if len(tm.C()) != 0 {
+				t.Fatalf("drift %d: a timer beyond the last virtual time fired", drift)
+			}
+			if !tm.Stop() || tm.Stop() {
+				t.Fatalf("drift %d: Stop did not stop the timer once", drift)
+			}
+			continue
+		}
+		at := s.Now()
+		want := new(big.Int).Add(big.NewInt(1), big.NewInt(math.MaxInt64))
+		if len(tm.C()) != 1 || bigElapsed(at, drift).Cmp(want) < 0 || bigElapsed(at-1, drift).Cmp(want) >= 0 {
+			t.Fatalf("drift %d: the timer fired at %d; want the first time of elapsed %s", drift, at, want)
+		}
+	}
+}
+
+// bigElapsed is refElapsed without the limit of 64 bits.
+func bigElapsed(t time.Duration, drift int64) *big.Int {
+	p := new(big.Int).Mul(big.NewInt(int64(t)), big.NewInt(drift))
+	p.Quo(p, big.NewInt(1_000_000))
+	return p.Add(p, big.NewInt(int64(t)))
+}
+
+func TestNodeClockJumpDoesNotWrap(t *testing.T) {
+	s := sim.NewScheduler(sim.SchedulerConfig{Seed: 1, Budget: 10})
+	c := sim.NewNodeClock(s, sim.ClockConfig{Epoch: epoch, Offset: sim.MaxOffset})
+	runTo(s, time.Hour)
+	before := c.Now()
+	c.Jump(math.MaxInt64)
+	if after := c.Now(); !after.After(before) || after.Sub(before) != math.MaxInt64 {
+		t.Fatalf("a jump of the largest duration moved the clock from %s to %s", before, after)
+	}
+	c.Jump(math.MinInt64)
+	if after := c.Now(); !after.Before(before) {
+		t.Fatalf("a jump back of the largest duration moved the clock from %s to %s", before, after)
 	}
 }

@@ -1,6 +1,7 @@
 package sim_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -157,7 +158,7 @@ func TestPCTFindsRaceThatUniformMisses(t *testing.T) {
 }
 
 // TestPCTRescuesPoller checks that a PCT Scheduler drops the priority of an
-// actor that polls while another actor is runnable, after StarvationLimit
+// actor that polls while another actor is runnable, after 100
 // steps in a row.
 func TestPCTRescuesPoller(t *testing.T) {
 	atLimit := 0
@@ -178,10 +179,10 @@ func TestPCTRescuesPoller(t *testing.T) {
 		if !set {
 			t.Fatalf("seed %d: the writer never ran", seed)
 		}
-		if polls > sim.StarvationLimit {
-			t.Fatalf("seed %d: the poller ran %d times before the writer; want at most %d", seed, polls, sim.StarvationLimit)
+		if polls > 100 {
+			t.Fatalf("seed %d: the poller ran %d times before the writer; want at most 100", seed, polls)
 		}
-		if polls == sim.StarvationLimit {
+		if polls == 100 {
 			atLimit++
 		}
 	}
@@ -189,5 +190,60 @@ func TestPCTRescuesPoller(t *testing.T) {
 	// the starvation limit stops it there.
 	if atLimit < 60 {
 		t.Errorf("the starvation limit stopped the poller in %d of 200 seeds; want about half", atLimit)
+	}
+}
+
+// TestPCTDepthTwoDropsTwice checks that a PCT Scheduler of depth 2 drops
+// priorities at two distinct steps: three actors that stay runnable switch
+// exactly twice in a run longer than the budget.
+func TestPCTDepthTwoDropsTwice(t *testing.T) {
+	for seed := range uint64(300) {
+		s := sim.NewScheduler(sim.SchedulerConfig{Seed: seed, Budget: 10, Mode: sim.PCT, Depth: 2})
+		var picks []sim.ActorID
+		for i := range 3 {
+			id := sim.ClientActor(i)
+			var step func()
+			step = func() {
+				picks = append(picks, id)
+				s.At(0, id, step)
+			}
+			s.At(0, id, step)
+		}
+		s.Run(20)
+		switches := 0
+		for i := 1; i < len(picks); i++ {
+			if picks[i] != picks[i-1] {
+				switches++
+			}
+		}
+		if switches != 2 {
+			t.Fatalf("seed %d: the picked actor switched %d times in %v; want 2", seed, switches, picks)
+		}
+	}
+}
+
+// TestSchedulerIgnoresRegistrationOrder checks that the order in which
+// actors first schedule events changes no step.
+func TestSchedulerIgnoresRegistrationOrder(t *testing.T) {
+	for _, mode := range []sim.Mode{sim.Uniform, sim.PCT} {
+		for seed := range uint64(50) {
+			run := func(order []int) []sim.ActorID {
+				s := sim.NewScheduler(sim.SchedulerConfig{Seed: seed, Budget: 50, Mode: mode})
+				var picks []sim.ActorID
+				for _, i := range order {
+					id := sim.ClientActor(i)
+					for k := range 5 {
+						at := time.Duration(k%2) * time.Millisecond
+						s.At(at, id, func() { picks = append(picks, id) })
+					}
+				}
+				s.Run(100)
+				return picks
+			}
+			a, b := run([]int{0, 1, 2, 3}), run([]int{3, 1, 0, 2})
+			if !slices.Equal(a, b) {
+				t.Fatalf("%v seed %d: the order of registration changed the steps:\n%v\n%v", mode, seed, a, b)
+			}
+		}
 	}
 }

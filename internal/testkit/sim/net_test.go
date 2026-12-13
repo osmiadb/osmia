@@ -104,7 +104,7 @@ func TestPacketNetGray(t *testing.T) {
 	n.Send(1, 2, "slow")
 	n.Send(2, 1, "fast")
 	s.Run(10)
-	want := map[any]time.Duration{"fast": 10 * time.Millisecond, "slow": sim.GrayFactor * 10 * time.Millisecond}
+	want := map[any]time.Duration{"fast": 10 * time.Millisecond, "slow": 200 * time.Millisecond}
 	for _, a := range *got {
 		if a.at != want[a.p.Payload] {
 			t.Errorf("%v arrived at %s; want %s", a.p.Payload, a.at, want[a.p.Payload])

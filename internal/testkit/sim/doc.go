@@ -34,9 +34,13 @@
 // goroutines. Code that blocks, such as a node that waits for a message,
 // runs on goroutines of a bubble of testing/synctest, and Drive runs the
 // Scheduler there: before each step it waits until every other goroutine of
-// the bubble is durably blocked. The run stays deterministic when each step
-// wakes at most one goroutine, because two goroutines that run at the same
-// time can schedule their events in either order. The goroutines wait on
-// the timers of a NodeClock and on the channel of PacketNet.Mailbox, which
+// the bubble is durably blocked. The goroutines that one step wakes may
+// run at the same time, and the run does not depend on which of them
+// schedules first: an actor takes its priority from the seed and its name,
+// and events of one time run in the order of the names of their actors. So
+// the run stays deterministic when the events of one actor, and the draws
+// of one fault class of a Gate, come from one goroutine at a time, such as
+// the goroutine of the node that owns them. The goroutines wait on the
+// timers of a NodeClock and on the channel of PacketNet.Mailbox, which
 // run on the time of the Scheduler, and not on the timers of the bubble.
 package sim

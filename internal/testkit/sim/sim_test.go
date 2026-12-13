@@ -153,3 +153,46 @@ func TestDriveRunsBlockingNodes(t *testing.T) {
 		t.Fatalf("two runs differ:\n%s\n%s", log, again)
 	}
 }
+
+// TestDriveIgnoresGoroutineOrder runs nodes on goroutines of a bubble that
+// all set timers of one duration before the first step, so the order in
+// which the goroutines run decides the order of the calls. The steps must
+// not depend on it.
+func TestDriveIgnoresGoroutineOrder(t *testing.T) {
+	for _, mode := range []sim.Mode{sim.Uniform, sim.PCT} {
+		run := func() string {
+			var log string
+			synctest.Test(t, func(t *testing.T) {
+				s := sim.NewScheduler(sim.SchedulerConfig{Seed: 8, Budget: 100, Mode: mode})
+				const nodes, rounds = 8, 5
+				lines := make(chan string, nodes*rounds)
+				done := make(chan struct{}, nodes)
+				for i := range nodes {
+					c := sim.NewNodeClock(s, sim.ClockConfig{Epoch: epoch, Actor: sim.TickActor(sim.NodeID(i))})
+					go func() {
+						for r := range rounds {
+							<-c.NewTimer(time.Millisecond).C()
+							lines <- fmt.Sprintf("%d node %d round %d\n", s.Now(), i, r)
+						}
+						done <- struct{}{}
+					}()
+				}
+				sim.Drive(s, 1000)
+				for range nodes {
+					<-done
+				}
+				close(lines)
+				for l := range lines {
+					log += l
+				}
+			})
+			return log
+		}
+		first := run()
+		for range 20 {
+			if again := run(); again != first {
+				t.Fatalf("%v: two runs differ:\n%s\n%s", mode, first, again)
+			}
+		}
+	}
+}

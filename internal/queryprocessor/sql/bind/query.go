@@ -1,6 +1,7 @@
 package bind
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -8,6 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // Query is a query after bind: the query of the statement SELECT, or a
@@ -35,6 +37,9 @@ type Query struct {
 	// the values of Items, in their order.
 	Order         []SortKey
 	OrderByResult bool
+	// Switch is ORDER BY SWITCH, or nil. A query with Switch has no Order:
+	// each branch of Switch holds its own.
+	Switch *OrderSwitch
 	// Limit is the expression of LIMIT, or nil when the query has no LIMIT.
 	// It has the type INT64.
 	Limit *Expr
@@ -71,11 +76,126 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 	if b.paginated {
 		return b.bindPaginatedSelect(q)
 	}
-	bound, err := b.bindQuery(q, newScope(nil))
+	bound, err := b.bindQueryAt(q, newScope(nil), true)
 	if err != nil {
 		return nil, err
 	}
 	return &Select{Query: *bound}, nil
+}
+
+// MaxSwitchBranches is the most WHEN branches that one ORDER BY SWITCH has.
+const MaxSwitchBranches = 64
+
+// OrderSwitch is ORDER BY SWITCH $<param> [DEFAULT '<label>'] WHEN
+// '<label>' THEN <order_item>, ... END after bind. A run reads the
+// parameter and takes the order of one branch.
+type OrderSwitch struct {
+	// Name is the name of the parameter, and Param reads its value.
+	Name  string
+	Param *Expr
+	// Item is 1 + the index of the item of the omission mask that the
+	// parameter controls when the switch has DEFAULT, and 0 otherwise. A
+	// run that omits the parameter takes the branch Default.
+	Item    int
+	Default int
+	// Branches holds the branches in the order of the text.
+	Branches []SwitchBranch
+}
+
+// SwitchBranch is one WHEN branch of ORDER BY SWITCH: its label, and the
+// items of its ORDER BY.
+type SwitchBranch struct {
+	Label string
+	Order []SortKey
+}
+
+// Branch returns the index of the branch that the run in env takes: the
+// branch whose label is the value of the parameter, or the DEFAULT branch
+// when the request omits the parameter. A NULL value and a value that is no
+// label fail with INVALID_VALUE. The errors never hold the value, which is
+// data of the request. It compares the value with each label in turn: a
+// switch has at most MaxSwitchBranches branches, and an index that a map of
+// the value gave would make the plan of the run derive from a data value.
+func (s *OrderSwitch) Branch(env *Env) (int, error) {
+	if s.Item > 0 && env.Omitted.Omitted(s.Item-1) {
+		return s.Default, nil
+	}
+	v, err := s.Param.Eval(nil, env)
+	if err != nil {
+		return 0, err
+	}
+	if v.IsNull() {
+		//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+		return 0, dberr.New(reasons.InvalidValue, "the parameter $"+s.Name+" of ORDER BY SWITCH is NULL; send the label of one of its WHEN branches")
+	}
+	label := v.AsString()
+	for i, br := range s.Branches {
+		if br.Label == label {
+			return i, nil
+		}
+	}
+	//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+	return 0, dberr.New(reasons.InvalidValue, "the value of the parameter $"+s.Name+" of ORDER BY SWITCH is not the label of any of its WHEN branches; send one of the labels")
+}
+
+// bindSwitch binds ORDER BY SWITCH sw of the top-level query whose ORDER BY
+// reads sel. complete, when it is not nil, completes the order of each
+// branch. A switch with more than MaxSwitchBranches branches, a label that
+// breaks the rule of the names of objects, and a label of two branches fail
+// with INVALID_VALUE. A DEFAULT that names no branch fails with
+// INVALID_REQUEST. The parameter takes the type STRING. With DEFAULT, the
+// parameter controls an item of the omission mask, so a request can omit
+// it unless the statement also requires it elsewhere.
+func (b *binder) bindSwitch(sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) []SortKey) (*OrderSwitch, error) {
+	if len(sw.Branches) > MaxSwitchBranches {
+		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY SWITCH has %d WHEN branches, more than the limit of %d", len(sw.Branches), MaxSwitchBranches))
+	}
+	out := &OrderSwitch{Name: sw.Param.Name}
+	labels := make(map[string]int, len(sw.Branches))
+	for i, w := range sw.Branches {
+		label := w.Label.Text
+		if err := types.CheckName("ORDER BY SWITCH label", label); err != nil {
+			return nil, err
+		}
+		if _, dup := labels[label]; dup {
+			//msgcheck:allow the label follows the rule of the names of objects, which an error can hold
+			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the label %q of ORDER BY SWITCH is the label of two WHEN branches; give each branch its own label", label))
+		}
+		labels[label] = i
+		order, err := b.orderBy(w.OrderBy, sel)
+		if err != nil {
+			return nil, err
+		}
+		if complete != nil {
+			order = complete(order)
+		}
+		out.Branches = append(out.Branches, SwitchBranch{Label: label, Order: order})
+	}
+	bindParam := func() (err error) {
+		out.Param, err = b.compileParam(sw.Param, expect{t: types.Of(types.String)})
+		if err == nil {
+			b.params[sw.Param.Index].sortSwitch = true
+		}
+		return err
+	}
+	if sw.Default == nil {
+		return out, bindParam()
+	}
+	d, ok := labels[sw.Default.Text]
+	if !ok {
+		//msgcheck:allow the label is a literal of the statement that follows the rule of the names of objects
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT label %q of ORDER BY SWITCH is the label of no WHEN branch; name one of its labels", sw.Default.Text))
+	}
+	out.Default = d
+	var err error
+	out.Item, err = b.inOptional(sw.At, bindParam)
+	return out, err
+}
+
+// topOnlySwitch returns the error of ORDER BY SWITCH outside the top-level
+// query of a SELECT.
+func topOnlySwitch() error {
+	return dberr.New(reasons.InvalidRequest, "ORDER BY SWITCH is only allowed in the ORDER BY of the top-level query of a SELECT, and not in a subquery, WITH, INSERT ... SELECT, or EMIT")
 }
 
 // bindPaginatedSelect validates pagination eligibility on the top-level SELECT,
@@ -83,10 +203,7 @@ func (b *binder) bindSelect(q *syntax.Query) (Statement, error) {
 // target at the end of ORDER BY using the direction of the last explicit ORDER
 // BY item.
 func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
-	if q.OrderSwitch != nil {
-		return nil, notBuilt("this server does not build ORDER BY SWITCH")
-	}
-	if len(q.OrderBy) == 0 {
+	if len(q.OrderBy) == 0 && q.OrderSwitch == nil {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires ORDER BY")
 	}
 	if err := CheckPageShape(q); err != nil {
@@ -139,33 +256,44 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	default:
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), or dead_letters() in FROM")
 	}
+	baseRel := sel.sc.relations[0]
+	complete := func(order []SortKey) []SortKey { return completeOrder(order, unique, baseRel) }
+	if q.OrderSwitch != nil {
+		if out.Switch, err = b.bindSwitch(q.OrderSwitch, sel, complete); err != nil {
+			return nil, err
+		}
+		return &Select{Query: *out, Paginated: true}, nil
+	}
 	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
 		return nil, err
 	}
-	// Auto-complete missing unique-key columns in key definition order using
-	// the direction of the last explicit ORDER BY item (ASC NULLS LAST when
-	// ASC, DESC NULLS FIRST when DESC).
-	lastDesc := out.Order[len(out.Order)-1].Desc
-	baseRel := sel.sc.relations[0]
+	out.Order = complete(out.Order)
+	return &Select{Query: *out, Paginated: true}, nil
+}
+
+// completeOrder returns order with the columns of the unique key unique of
+// the relation rel that order does not have at its end, in the order of the
+// key, in the direction of the last item of order: ASC NULLS LAST after an
+// ASC item, and DESC NULLS FIRST after a DESC item.
+func completeOrder(order []SortKey, unique []int, rel *relation) []SortKey {
+	lastDesc := order[len(order)-1].Desc
 	for _, pos := range unique {
-		if slices.ContainsFunc(out.Order, func(k SortKey) bool {
+		if slices.ContainsFunc(order, func(k SortKey) bool {
 			if k.Value.Slot == pos {
 				return true
 			}
-			if lp, ok := k.Value.LinkCol.DirectLocalPos(0); ok && lp == pos {
-				return true
-			}
-			return false
+			lp, ok := k.Value.LinkCol.DirectLocalPos(0)
+			return ok && lp == pos
 		}) {
 			continue
 		}
-		out.Order = append(out.Order, SortKey{
-			Value:      columnRef{rel: baseRel, pos: pos}.expr(0),
+		order = append(order, SortKey{
+			Value:      columnRef{rel: rel, pos: pos}.expr(0),
 			Desc:       lastDesc,
 			NullsFirst: lastDesc,
 		})
 	}
-	return &Select{Query: *out, Paginated: true}, nil
+	return order
 }
 
 // pageShapeTables classifies each table function as eligible for pagination.
@@ -283,8 +411,14 @@ func pinsTenant(where *Expr) bool {
 // item of a single SELECT part takes its type after LIMIT, which can give
 // it, and before ORDER BY, which reads the item.
 func (b *binder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
-	if q.OrderSwitch != nil {
-		return nil, notBuilt("this server does not build ORDER BY SWITCH")
+	return b.bindQueryAt(q, sc, false)
+}
+
+// bindQueryAt binds the query q as bindQuery does. top is true for the
+// top-level query of a SELECT, which alone can have ORDER BY SWITCH.
+func (b *binder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, error) {
+	if q.OrderSwitch != nil && !top {
+		return nil, topOnlySwitch()
 	}
 	for _, s := range q.Selects {
 		if s.From != nil {
@@ -307,6 +441,10 @@ func (b *binder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
 	}
 	if err := b.resolveOwnDeferred(sc.level, out); err != nil {
 		return nil, err
+	}
+	if q.OrderSwitch != nil {
+		out.Switch, err = b.bindSwitch(q.OrderSwitch, sel, nil)
+		return out, err
 	}
 	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
 		return nil, err

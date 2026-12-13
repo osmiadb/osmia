@@ -42,6 +42,8 @@ type ParamSpec struct {
 	// parameter is in no such row or in two rows: an error of its value
 	// names the row by rowIndex.
 	ValueRow int
+	// sortSwitch is true for the parameter of ORDER BY SWITCH.
+	sortSwitch bool
 }
 
 // AnyDecimal reports whether DECIMAL precision and scale are unconstrained at
@@ -203,9 +205,12 @@ func (b *binder) paramTable() (ParamTable, error) {
 }
 
 // optionalItems returns the OPTIONAL items of the statement, with the
-// parameters of the table t that control each. An item whose parameters
-// are all required, or that has no parameter, can never be omitted, and
-// fails with INVALID_REQUEST.
+// parameters of the table t that control each, and the item of the
+// parameter of an ORDER BY SWITCH with DEFAULT. An OPTIONAL item whose
+// parameters are all required, or that has no parameter, can never be
+// omitted, and fails with INVALID_REQUEST. The item of ORDER BY SWITCH has
+// no control when the statement also requires its parameter: a request then
+// never omits it.
 func (b *binder) optionalItems(t ParamTable) ([]OptionalItem, error) {
 	if len(b.optionals) == 0 {
 		return nil, nil
@@ -215,16 +220,22 @@ func (b *binder) optionalItems(t ParamTable) ([]OptionalItem, error) {
 		items[i].Pos = pos
 	}
 	for i, item := range b.itemOf {
-		if item == 0 || t[b.ids[i]].Required {
+		if item == 0 {
 			continue
 		}
 		it := &items[item-1]
+		if b.params[i].sortSwitch {
+			it.Switch = true
+		}
+		if t[b.ids[i]].Required {
+			continue
+		}
 		if !slices.Contains(it.Controls, b.ids[i]) {
 			it.Controls = append(it.Controls, b.ids[i])
 		}
 	}
 	for _, it := range items {
-		if len(it.Controls) == 0 {
+		if len(it.Controls) == 0 && !it.Switch {
 			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the OPTIONAL item at offset %d has no parameter that only OPTIONAL items have, so a request can never omit it; give it such a parameter, or remove OPTIONAL", it.Pos))
 		}
 		slices.Sort(it.Controls)
@@ -340,15 +351,18 @@ func (b *binder) compileForParam(e syntax.Expr, sc *scope, typ types.Type) (*Exp
 	return b.compile(e, sc)
 }
 
-// OptionalItem is one OPTIONAL item of a statement: a condition OPTIONAL
-// (<condition>) of WHERE or HAVING, or an assignment OPTIONAL <column> =
-// <expression> of SET. Pos is the offset of OPTIONAL in the text. Controls
-// holds the ParamIDs of the parameters that the item has and that no part
-// of the statement outside every OPTIONAL item has, in ascending order. It
-// is never empty.
+// OptionalItem is one item of a statement that a request omits by omitting
+// its parameters: a condition OPTIONAL (<condition>) of WHERE or HAVING, an
+// assignment OPTIONAL <column> = <expression> of SET, or the parameter of
+// ORDER BY SWITCH with DEFAULT, for which Switch is true. Pos is the offset
+// of OPTIONAL or of SWITCH in the text. Controls holds the ParamIDs of the
+// parameters that the item has and that no part of the statement outside
+// every item has, in ascending order. It is empty only for the item of
+// ORDER BY SWITCH whose parameter the statement also requires.
 type OptionalItem struct {
 	Pos      int
 	Controls []int
+	Switch   bool
 }
 
 // OptionalMask holds one bit for each OPTIONAL item of a statement, by the

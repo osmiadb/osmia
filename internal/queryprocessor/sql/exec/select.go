@@ -33,11 +33,15 @@ func (c *collected) Row(values []types.Value) error {
 // the columns to out, and then each row of the result as its nodes make
 // the row, and returns the number of the rows.
 func (r *run) selectRows(p *plan.Select, env *bind.Env, out Rows) (uint64, error) {
+	p, err := selectBranch(p, env)
+	if err != nil {
+		return 0, err
+	}
 	if err := out.Columns(p.Columns); err != nil {
 		return 0, err
 	}
 	var n uint64
-	err := r.rows(p.Root, env, nil, func(row []types.Value, _ int) (bool, error) {
+	err = r.rows(p.Root, env, nil, func(row []types.Value, _ int) (bool, error) {
 		n++
 		return true, out.Row(row)
 	})

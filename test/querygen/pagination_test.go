@@ -97,6 +97,14 @@ func runUnpaginated(t *testing.T, p *queryprocessor.Processor, sql string) [][]t
 
 func walkForwardAndBackwardIn(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string, pageSize uint32, want [][]types.Value) {
 	t.Helper()
+	walkWithParams(t, p, tn, sql, nil, pageSize, want)
+}
+
+// walkWithParams reads every page of the query sql with the named
+// parameters params forward, and then backward from the last page, and
+// checks that each walk gives the rows want.
+func walkWithParams(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string, params queryprocessor.ParamMap, pageSize uint32, want [][]types.Value) {
+	t.Helper()
 	var (
 		fwdRows  [][]types.Value
 		tok      string
@@ -106,7 +114,7 @@ func walkForwardAndBackwardIn(t *testing.T, p *queryprocessor.Processor, tn tena
 	)
 	for {
 		sink := &querySink{}
-		toks, err := p.QueryPage(t.Context(), tn, sql, nil, pageSize, tok, sink)
+		toks, err := p.QueryPage(t.Context(), tn, sql, params, pageSize, tok, sink)
 		if err != nil {
 			t.Fatalf("forward page %d (size=%d) %q: %v", pages, pageSize, sql, err)
 		}
@@ -141,7 +149,7 @@ func walkForwardAndBackwardIn(t *testing.T, p *queryprocessor.Processor, tn tena
 	bPages := 0
 	for tok != "" {
 		sink := &querySink{}
-		toks, err := p.QueryPage(t.Context(), tn, sql, nil, pageSize, tok, sink)
+		toks, err := p.QueryPage(t.Context(), tn, sql, params, pageSize, tok, sink)
 		if err != nil {
 			t.Fatalf("backward page %d (size=%d) %q: %v", bPages, pageSize, sql, err)
 		}
@@ -1962,5 +1970,136 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("all-nominal interactive tx (commit=%v): %v", end, err)
 		}
+	}
+}
+
+// sortParam returns the parameters of a SwitchCase that send the label, or
+// that omit $sort when label is empty.
+func sortParam(label string) queryprocessor.ParamMap {
+	if label == "" {
+		return nil
+	}
+	return queryprocessor.ParamMap{"sort": bind.ParamSlot{State: bind.ParamValue, Value: types.StringValue(label)}}
+}
+
+// switchBranchOrders returns the values of key_ordered of the rows of
+// EXPLAIN of the paginated query sql, sent with $sort label, that have a
+// sort_branch, by the label.
+func switchBranchOrders(t *testing.T, p *queryprocessor.Processor, sql, label string) map[string]bool {
+	t.Helper()
+	sink := &querySink{}
+	if _, err := p.QueryPage(t.Context(), tenant.ID{}, "EXPLAIN "+sql, sortParam(label), 1, "", sink); err != nil {
+		t.Fatalf("EXPLAIN %q with page_size 1: %v", sql, err)
+	}
+	branch, ordered := -1, -1
+	for i, c := range sink.cols {
+		switch c.Name {
+		case "sort_branch":
+			branch = i
+		case "key_ordered":
+			ordered = i
+		}
+	}
+	out := map[string]bool{}
+	for _, row := range sink.rows {
+		if row[branch].IsNull() {
+			if !row[ordered].IsNull() {
+				t.Fatalf("EXPLAIN %q: a row without sort_branch has key_ordered %v", sql, row[ordered])
+			}
+			continue
+		}
+		label := row[branch].AsString()
+		if _, dup := out[label]; dup {
+			t.Fatalf("EXPLAIN %q: two rows of the branch %s", sql, label)
+		}
+		out[label] = row[ordered].AsBool()
+	}
+	return out
+}
+
+// Each branch of a generated ORDER BY SWITCH, named by its label or taken
+// by DEFAULT, pages forward and backward through the rows that its reference
+// query gives: the order of the branch with the primary key after it in the
+// direction of its last item. So do the table with indexes, where some
+// branches read in the order of a key, and the table without, where every
+// branch sorts. A walk whose boundary rows another statement deletes between
+// pages still gives each row once, in the order of the reference.
+func TestOrderBySwitchPaginationEquivalence(t *testing.T) {
+	p := openInMemoryProcessor(t)
+	mustExec := func(sqls ...string) {
+		t.Helper()
+		steps := make([]queryprocessor.Step, len(sqls))
+		for i, s := range sqls {
+			steps[i] = queryprocessor.Step{SQL: s}
+		}
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+			t.Fatalf("ExecuteTx %v: %v", sqls, err)
+		}
+	}
+	pageSizes := []uint32{1, 2, 3, 7}
+	orders := map[bool]int{}
+	for seed := range uint64(4) {
+		r := rand.New(rand.NewPCG(seed+31, seed+1304))
+		for _, s := range querygen.SwitchTables() {
+			mustExec(s)
+		}
+		next := 1
+		for round := range 2 {
+			n := 4 + r.IntN(10)
+			mustExec(querygen.SwitchRows(r, next, n)...)
+			next += n
+			for i := range 6 {
+				sc := querygen.NewSwitchCase(r)
+				for label, ordered := range switchBranchOrders(t, p, sc.Indexed, sc.Labels[0]) {
+					if !slices.Contains(sc.Labels, label) {
+						t.Fatalf("EXPLAIN %q names the branch %s", sc.Indexed, label)
+					}
+					orders[ordered]++
+				}
+				if got := switchBranchOrders(t, p, sc.Plain, sc.Labels[0]); len(got) != len(sc.Labels) {
+					t.Fatalf("EXPLAIN %q has %d branches, want %d", sc.Plain, len(got), len(sc.Labels))
+				}
+				labels := slices.Clone(sc.Labels)
+				if sc.Default != "" {
+					labels = append(labels, "")
+				}
+				for _, label := range labels {
+					ref := sc.Refs[label]
+					if label == "" {
+						ref = sc.Refs[sc.Default]
+					}
+					want := runUnpaginated(t, p, ref)
+					ps := pageSizes[(i+round)%len(pageSizes)]
+					walkWithParams(t, p, tenant.ID{}, sc.Indexed, sortParam(label), ps, want)
+					walkWithParams(t, p, tenant.ID{}, sc.Plain, sortParam(label), ps, want)
+				}
+			}
+		}
+		sc := querygen.NewSwitchCase(r)
+		label := sc.Labels[r.IntN(len(sc.Labels))]
+		want := runUnpaginated(t, p, sc.Refs[label])
+		var got [][]types.Value
+		for tok := ""; ; {
+			sink := &querySink{}
+			toks, err := p.QueryPage(t.Context(), tenant.ID{}, sc.Indexed, sortParam(label), 2, tok, sink)
+			if err != nil {
+				t.Fatalf("page of %q after a deletion: %v", sc.Indexed, err)
+			}
+			got = append(got, sink.rows...)
+			if toks.Next == "" {
+				break
+			}
+			if last := sink.rows; len(last) > 0 && r.IntN(2) == 0 {
+				id := last[len(last)-1][0].AsInt64()
+				mustExec(fmt.Sprintf("DELETE FROM sw_indexed WHERE id = %d", id), fmt.Sprintf("DELETE FROM sw_plain WHERE id = %d", id))
+			}
+			tok = toks.Next
+		}
+		assertRowsEqual(t, sc.Indexed+" [deleted boundaries]", got, want)
+		mustExec("DROP TABLE sw_indexed")
+		mustExec("DROP TABLE sw_plain")
+	}
+	if orders[true] == 0 || orders[false] == 0 {
+		t.Errorf("the generated branches read in the order of a key %d times and sorted %d times; want both", orders[true], orders[false])
 	}
 }

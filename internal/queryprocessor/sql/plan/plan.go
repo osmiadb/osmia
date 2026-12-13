@@ -60,6 +60,17 @@ type Select struct {
 	Root Node
 	// Page is non-nil when the SELECT is planned for pagination (page_size > 0).
 	Page *PagePlan
+	// Switch is the plan of ORDER BY SWITCH, or nil. A SELECT with Switch
+	// has no Root and no Page: each branch of Switch has its own, and a run
+	// takes the plan of one branch with Branch.
+	Switch *SwitchPlan
+}
+
+// Branch returns the plan of the SELECT s with ORDER BY SWITCH that takes
+// the branch i: a SELECT without Switch, with the subplans of s.
+func (s *Select) Branch(i int) *Select {
+	br := s.Switch.Branches[i]
+	return &Select{Subplans: s.Subplans, Columns: s.Columns, Root: br.Root, Page: br.Page}
 }
 
 // Subplans holds the plans of the subqueries of a statement, its paths, and
@@ -238,16 +249,12 @@ func Build(s bind.Statement) Plan {
 func build(s bind.Statement) Plan {
 	switch s := s.(type) {
 	case *bind.Select:
-		if s.Paginated {
-			return paginatedSelect(s)
+		if s.Switch != nil {
+			return switchSelect(s)
 		}
-		root := query(&s.Query)
-		if s.Limit != nil {
-			if proj, ok := root.(*Project); ok {
-				proj.Batch = true
-			}
-		}
-		return &Select{Subplans: nested(s.Nested), Columns: s.Columns, Root: root}
+		out := &Select{Subplans: nested(s.Nested), Columns: s.Columns}
+		out.Root, out.Page = selectRoot(&s.Query, s.Paginated)
+		return out
 	case *bind.Explain:
 		return &Explain{Of: Build(s.Statement)}
 	case *bind.Insert:
@@ -330,6 +337,12 @@ type Read struct {
 	// Optional is true when only OPTIONAL items of the statement use the
 	// read, so a run that omits them does not read it.
 	Optional bool
+	// SortBranch is the label of the branch of ORDER BY SWITCH whose order
+	// the read gives, and empty for every other read.
+	SortBranch string
+	// top is true for the top-level read of the statement: the read whose
+	// order gives the rows of the base scan of its top-level query.
+	top bool
 }
 
 // PageOrder tells how the read of a paginated SELECT gives the rows of a
@@ -370,8 +383,12 @@ func (r Read) String() string {
 // paths that begin at the table of an INSERT, as in its RETURNING, come
 // first. The read of the DLQ by a REDRIVE or a DELETE FROM dead_letters()
 // comes first. The reads of the scan of a paginated SELECT have the order of
-// its page.
+// its page. A SELECT with ORDER BY SWITCH gives the reads of its branches as
+// switchReads says.
 func Reads(p Plan) []Read {
+	if s, ok := p.(*Select); ok && s.Switch != nil {
+		return switchReads(s)
+	}
 	type placed struct {
 		read          Read
 		at, path, hop int
@@ -381,12 +398,16 @@ func Reads(p Plan) []Read {
 		all = append(all, placed{read: Read{ReadName: m.ReadName()}, at: -1, path: -1})
 	}
 	page := pageOf(p)
+	top := topSource(p)
 	hopByPath := map[int][]Read{}
 	optional := optionalScans(p)
 	for _, s := range Scans(p) {
 		for i, r := range s.reads() {
-			if page != nil && page.Scan == s && i == s.topRead() {
-				r.Order = page.order()
+			if top == Node(s) && i == s.topRead() {
+				r.top = true
+				if page != nil {
+					r.Order = page.order()
+				}
 			}
 			r.Optional = r.Optional || optional[s]
 			all = append(all, placed{read: r, at: s.At, path: -1})
@@ -408,14 +429,14 @@ func Reads(p Plan) []Read {
 		}
 	}
 	for _, s := range StreamScans(p) {
-		r := Read{ReadName: s.ReadName(), Optional: optional[s]}
+		r := Read{ReadName: s.ReadName(), Optional: optional[s], top: top == Node(s)}
 		if page != nil && page.Stream != nil && page.Stream.Scan == s {
 			r.Order = page.order()
 		}
 		all = append(all, placed{read: r, at: s.At, path: -1})
 	}
 	for _, s := range DeadLetterScans(p) {
-		r := Read{ReadName: s.ReadName(), Optional: optional[s]}
+		r := Read{ReadName: s.ReadName(), Optional: optional[s], top: top == Node(s)}
 		if page != nil && page.DeadLetters != nil && page.DeadLetters.Scan == s {
 			r.Order = page.order()
 		}
@@ -515,7 +536,12 @@ func walkPlan(p Plan) *walk {
 	var w walk
 	switch p := p.(type) {
 	case *Select:
-		w.node(p.Root)
+		if p.Switch == nil {
+			w.node(p.Root)
+		}
+		for _, br := range p.Switch.branches() {
+			w.node(br.Root)
+		}
 	case *Insert:
 		if p.Source != nil {
 			w.node(p.Source)

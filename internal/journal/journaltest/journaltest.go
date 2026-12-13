@@ -18,6 +18,43 @@
 //
 // NoSnapshots gives the snapshot methods to a State Machine of a test that
 // runs on a Journal of one node, which never passes or asks for a snapshot.
+//
+// # A simulated group of nodes
+//
+// Cluster simulates several nodes in one process, on the parts of
+// internal/testkit/sim, and Group is the Journal of one shard on them: a
+// Raft group with a replica on some of the nodes. Log of a node is the
+// journal.Log of the shard on that node, so the boundary tests and the tests
+// of a node run on it as on a Journal of one node. A test also cuts and
+// heals links, makes a replica start an election, moves the leadership, adds
+// a node, restarts a node, and waits on the virtual time.
+//
+// A replica follows Raft. Its term only grows. A candidate needs the votes
+// of a quorum, and a node votes only for a log at least as new as its own. A
+// new leader appends an entry with no LSN, and is ready when that entry
+// commits, at the LSN of the last entry before it. A leader that heard from
+// no quorum for an election timeout steps down. A read waits for the next
+// round of heartbeats after it, and one round confirms every read that waits
+// for it. A follower drops the entries after the first entry whose term
+// differs from the leader, and only entries that are not committed. An
+// entry and its ticket have the term of the leader that received it, and
+// the commit of an entry of a later term at or after its index tells that
+// the entry is lost.
+//
+// A replica drops the entries up to a checkpoint. When a replica needs the
+// entries that the leader dropped, the leader sends the snapshot that it
+// keeps, or asks the Run on its node for one with TakeSnapshot, after the
+// State Machine applied every committed entry. A snapshot carries the
+// membership at its LSN, and a replica refuses a snapshot whose membership
+// does not have it. The leader keeps the last snapshot that it took, and a
+// follower the last one that it got. Run passes that snapshot in place of
+// the entries that the log no longer has.
+//
+// Every event of the simulation, and every call of a Log, holds one lock of
+// the Cluster. Its driver runs one event at a time, when every other
+// goroutine of the bubble waits. So the replicas change only in the events
+// and in the calls of the test, and the same seed with the same calls gives
+// the same trace. Defects turn on bugs that the boundary tests must catch.
 package journaltest
 
 import (

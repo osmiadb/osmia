@@ -33,8 +33,8 @@ func readyLeader(t *testing.T, l journal.Log) journal.LeaderState {
 // it checks commits and answers reads: the last committed LSN before the
 // first entry of the term. The tickets of the entries have the term.
 func TestTellsTheLeadership(t *testing.T) {
-	forEachLogLayer(t, func(t *testing.T, ll logLayer) {
-		t.Run("after the open", func(t *testing.T) {
+	t.Run("after the open", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			st := readyLeader(t, l)
 			if st.ReadyLSN != 0 {
@@ -53,8 +53,10 @@ func TestTellsTheLeadership(t *testing.T) {
 				t.Errorf("LeaderState after three commits = %+v, want %+v", got, st)
 			}
 		})
+	})
 
-		t.Run("across a restart", func(t *testing.T) {
+	t.Run("across a restart", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			if ll.restart == nil {
 				t.Skipf("the log layer %s keeps nothing across a restart", ll.name)
 			}
@@ -66,8 +68,10 @@ func TestTellsTheLeadership(t *testing.T) {
 				t.Errorf("LeaderState after a restart with 4 committed entries = %+v, want ReadyLSN 4", st)
 			}
 		})
+	})
 
-		t.Run("at Close", func(t *testing.T) {
+	t.Run("at Close", func(t *testing.T) {
+		forEachLogLayer(t, func(t *testing.T, ll logLayer) {
 			l := ll.openLog(t)
 			readyLeader(t, l)
 			_, changed := l.LeaderState()

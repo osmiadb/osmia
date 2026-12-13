@@ -179,6 +179,19 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"has_any(a, ARRAY[9])", nil, `[{"bool":false}]`},
 		{"has_all(a, ARRAY[1, 3])", nil, `[{"bool":true}]`},
 		{"length(a)", nil, `[{"int64":3}]`},
+		// An Array that an expression gives can be NULL: CASE without ELSE,
+		// NULLIF, and the field of a NULL Struct. A subscript, has, and
+		// length of it give NULL, and a subscript gives it before the
+		// check of the range.
+		{"CASE WHEN i = 0 THEN a END", nil, `[{"null":true}]`},
+		{"NULLIF(a, ARRAY[1, 2, 3])", nil, `[{"null":true}]`},
+		{"(CASE WHEN i = 0 THEN a END)[9]", nil, `[{"null":true}]`},
+		{"has(CASE WHEN i = 0 THEN a END, 2)", nil, `[{"null":true}]`},
+		{"NOT has(NULLIF(a, ARRAY[1, 2, 3]), 2)", nil, `[{"null":true}]`},
+		{"has_any(CASE WHEN i = 0 THEN a END, ARRAY[1])", nil, `[{"null":true}]`},
+		{"length(CASE WHEN i = 0 THEN a END)", nil, `[{"null":true}]`},
+		{"NULLIF(a, ARRAY[1])", nil, `[{"array":[{"int64":1},{"int64":2},{"int64":3}]}]`},
+		{"COALESCE(CASE WHEN i = 0 THEN a END, ARRAY[5])", nil, `[{"array":[{"int64":5}]}]`},
 		// Strings.
 		{"substring('abc', 2)", nil, `[{"string":"bc"}]`},
 		{"substring('abc', 0)", nil, "error INVALID_VALUE"},

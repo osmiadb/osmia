@@ -122,10 +122,6 @@ func (t *typ) scalarType() *typ {
 // ordered reports whether the values of t have an order.
 func (t *typ) ordered() bool { return kinds[t.kind].ordered }
 
-// holdsNull reports whether an expression of t can be NULL: an Array and a
-// Map have no NULL.
-func (t *typ) holdsNull() bool { return t.kind != kindArray && t.kind != kindMap }
-
 // nullable returns Nullable(t).
 func nullable(t *typ) *typ {
 	u := *t
@@ -409,7 +405,7 @@ func (g *Gen) jsonOf(t *typ) string {
 // literal returns a constant of the base type of t: NULL at times when t
 // is Nullable.
 func (g *Gen) literal(t *typ) string {
-	if t.holdsNull() && g.r.IntN(6) == 0 {
+	if g.r.IntN(6) == 0 {
 		return "CAST(NULL AS " + t.base() + ")"
 	}
 	return g.value(t)

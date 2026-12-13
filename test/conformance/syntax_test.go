@@ -94,8 +94,8 @@ func TestASyntaxErrorHasTheOffsetInTheStatement(t *testing.T) {
 	})
 }
 
-// A Nullable type that holds a Nullable, an Array, or a Map type, an Array
-// type that holds a Nullable, an Array, or a JSON type, and a Map type whose
+// A Nullable type that holds a Nullable type, an Array type that holds a
+// Nullable, an Array, or a JSON type, and a Map type whose
 // keys are Nullable or of a type without an order, or whose values are
 // Nullable, fail with SQL_SYNTAX. The DB has no such type. sqlOffset is the
 // offset of the type inside that breaks the rule. A column of CREATE TABLE and the type of a CAST fail in
@@ -112,9 +112,9 @@ func TestANestedTypeThatTheDBDoesNotHaveIsASyntaxError(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			for _, nt := range []struct{ typ, at string }{
 				{"Nullable(Nullable(INT64))", "Nullable(INT64)"},
-				{"Nullable(Array(INT64))", "Array"},
+				{"Nullable(Nullable(Array(INT64)))", "Nullable(Array"},
 				{"Array(Nullable(INT64))", "Nullable"},
-				{"Nullable(Map(STRING, INT64))", "Map"},
+				{"Nullable(Map(STRING, Nullable(INT64)))", "Nullable(INT64)"},
 				{"Array(Array(INT64))", "Array(INT64)"},
 				{"Array(JSON)", "JSON"},
 				{"Map(JSON, INT64)", "JSON"},

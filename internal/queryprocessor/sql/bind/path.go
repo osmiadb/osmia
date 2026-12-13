@@ -295,7 +295,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 						return types.Value{}, err
 					}
 					if v.IsNull() {
-						return types.NullOf(typ), nil
+						return types.Null(), nil
 					}
 					if i == pkIdx {
 						out = v
@@ -330,7 +330,7 @@ func (b *binder) linkColumn(h *linkHandle, pos, at, depth int, sc *scope) (*Expr
 				return types.Value{}, err
 			}
 			if v.IsNull() {
-				return types.NullOf(typ), nil
+				return types.Null(), nil
 			}
 			keyVals[i] = v
 		}
@@ -952,7 +952,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 			return types.Value{}, err
 		}
 		if !ok {
-			return types.NullOf(ft), nil
+			return types.Null(), nil
 		}
 		var childRow []types.Value
 		if childPath != nil {

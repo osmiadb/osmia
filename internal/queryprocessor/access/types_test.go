@@ -109,7 +109,7 @@ func columnTypes(tbl Table) []string {
 func TestARowOfAnyTypeDecodesToItsValues(t *testing.T) {
 	r := rand.New(rand.NewPCG(seed, 21))
 	for i := range 300 {
-		tbl := tableOf(t, catalog.ObjectID(5+i), []types.Type{types.Of(types.Int64), typestest.Type(r, 3), typestest.Type(r, 3)}, 0)
+		tbl := tableOf(t, catalog.ObjectID(5+i), []types.Type{types.Of(types.Int64), typestest.ColumnType(r, 3), typestest.ColumnType(r, 3)}, 0)
 		for range 10 {
 			checkRoundTrip(t, tbl, randomRow(r, tbl))
 		}

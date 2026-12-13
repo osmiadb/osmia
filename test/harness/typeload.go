@@ -193,6 +193,7 @@ func tyColumns(scalars []types.Type) ([][2]string, error) {
 		[2]string{"am", "Array(Map(STRING, INT64))"},
 		[2]string{"st", `Struct(id INT64, "order" DATE, name Nullable(STRING), tags Array(STRING), attrs Map(STRING, JSON), doc JSON, sub Nullable(Struct(x FLOAT64, at Nullable(TIMESTAMP))))`},
 		[2]string{"nst", "Nullable(Struct(flag BOOL, ref Nullable(UUID)))"},
+		[2]string{"nsc", "Nullable(Struct(tags Array(STRING), attrs Map(STRING, INT64)))"},
 		[2]string{"ms", "Map(STRING, Struct(a INT64, b Nullable(BOOL)))"},
 		[2]string{"ma", "Map(DECIMAL(12, 3), Array(INT64))"},
 		[2]string{"mm", "Map(INTERVAL, Map(STRING, BOOL))"},

@@ -56,7 +56,7 @@ func (g *Gen) nullableColumn(sc *scope, t *typ) (ref, bool) {
 	var levels []int
 	for s := sc; s != nil; s = s.outer {
 		for _, c := range s.cols {
-			if !c.t.null || !c.t.holdsNull() {
+			if !c.t.null {
 				continue
 			}
 			if t != nil && c.t.base() != t.base() {
@@ -206,9 +206,9 @@ func (g *Gen) multiColScalarSubquery(sc *scope, st *typ) (string, bool) {
 	for _, f := range st.fields {
 		itFeats := g.captureFeatures(func() {
 			e := g.expr(sub.sc, f.t, 1)
-			if f.t.null && f.t.holdsNull() {
+			if f.t.null {
 				e = "CASE WHEN TRUE THEN " + e + " ELSE CAST(NULL AS " + f.t.base() + ") END"
-			} else if f.t.holdsNull() {
+			} else {
 				e = "COALESCE(" + e + ", " + g.value(f.t) + ")"
 			}
 			sub.items = append(sub.items, item{text: e, alias: f.name, t: f.t})
@@ -235,7 +235,7 @@ func (g *Gen) general(sc *scope, t *typ, depth int) (string, bool) {
 		if g.r.IntN(3) == 0 {
 			s += " WHEN " + g.pred(sc, depth) + " THEN " + g.expr(sc, t, depth)
 		}
-		if !t.holdsNull() || g.r.IntN(3) > 0 {
+		if g.r.IntN(3) > 0 {
 			s += " ELSE " + g.expr(sc, t, depth)
 		}
 		return s + " END", true
@@ -245,16 +245,13 @@ func (g *Gen) general(sc *scope, t *typ, depth int) (string, bool) {
 		for range 1 + g.r.IntN(2) {
 			s += " WHEN " + paren(g.expr(sc, u, depth)) + " THEN " + paren(g.expr(sc, t, depth))
 		}
-		if !t.holdsNull() || g.r.IntN(3) > 0 {
+		if g.r.IntN(3) > 0 {
 			s += " ELSE " + paren(g.expr(sc, t, depth))
 		}
 		return s + " END", true
 	case 2:
 		return "COALESCE(" + g.expr(sc, t, depth) + ", " + g.expr(sc, t, depth) + ")", true
 	case 3:
-		if !t.holdsNull() {
-			return "", false
-		}
 		return "NULLIF(" + g.expr(sc, t, depth) + ", " + g.expr(sc, t, depth) + ")", true
 	case 4:
 		// Guarded non_null(c) inside CASE short-circuit.
@@ -512,12 +509,12 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 func (g *Gen) one2(ts ...*typ) *typ { return ts[g.r.IntN(len(ts))] }
 
 // linkPred returns a cross-link predicate over a LINK path in sc, exercising
-// equality, range, IS NULL, and NOT over single-hop, multi-hop, and composite
-// partial-NULL links.
+// equality, range, IS NULL, NOT, and NOT has of an Array over single-hop,
+// multi-hop, and composite partial-NULL links.
 func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 	var linkRefs []ref
 	for _, c := range sc.cols {
-		if c.isLink && c.t.holdsNull() {
+		if c.isLink {
 			linkRefs = append(linkRefs, c)
 		}
 	}
@@ -538,6 +535,14 @@ func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 		case linkPathMultiHop:
 			g.mark("cross_link_where_multihop")
 		}
+	}
+	if r.t.kind == kindArray && r.t.null && g.r.IntN(2) == 0 {
+		// A Nullable link gives a NULL Array, and has of it is NULL, so
+		// NOT has passes no row whose link has no target.
+		if g.inWhere {
+			g.mark("not_has_nullable_link_array")
+		}
+		return "NOT has(" + r.text + ", " + paren(g.value(r.t.elem)) + ")", true
 	}
 	switch g.r.IntN(4) {
 	case 0:

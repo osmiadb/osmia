@@ -35,8 +35,13 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 				cols("id", "Nullable(INT64)"), []*osmiav1.Row{values(i(0)), values(i(1)), values(i(2))}, true)
 			cl.checkBoth(t, "SELECT has($p1, 'b') AS h, $p2->'k' AS j, COALESCE($p3, 'fallback') AS c",
 				[]*osmiav1.Value{arrayValue(str("a"), str("b")), jsonValue(`{"k":1}`), null},
-				cols("h", "BOOL", "j", "Nullable(JSON)", "c", "STRING"),
+				cols("h", "Nullable(BOOL)", "j", "Nullable(JSON)", "c", "STRING"),
 				[]*osmiav1.Row{values(boolValue(true), jsonValue("1"), str("fallback"))}, true)
+			// A parameter of an Array or a Map in an expression is Nullable, as
+			// a parameter of each other type is: its null_value is NULL.
+			cl.checkBoth(t, "SELECT has($p1, 'a') AS h, has_any($p1, ARRAY['a']) AS n, COALESCE($p1, ARRAY['z']) AS z", []*osmiav1.Value{null},
+				cols("h", "Nullable(BOOL)", "n", "Nullable(BOOL)", "z", "Array(STRING)"), []*osmiav1.Row{values(null, null, arrayValue(str("z")))}, true)
+			cl.checkBoth(t, "SELECT id FROM sp_items WHERE tags = $p1", []*osmiav1.Value{null}, cols("id", "INT64"), nil, true)
 			cl.checkBoth(t, "SELECT id FROM sp_items WHERE id IN (SELECT $p1)", []*osmiav1.Value{i(1)},
 				cols("id", "INT64"), []*osmiav1.Row{values(i(1))}, true)
 
@@ -71,16 +76,16 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 			// A required parameter that the request leaves out fails with INVALID_REQUEST.
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("SELECT id FROM sp_items WHERE id = $p1"))
 
-			// Non-Nullable CAST(? AS T), wire mismatch on CAST(? AS BYTES), and NULL for Array/Map
-			// all fail with TYPE_MISMATCH and sqlOffset at '?'.
+			// Non-Nullable CAST(? AS T), wire mismatch on CAST(? AS BYTES), and NULL for the
+			// Array of a standalone unnest all fail with TYPE_MISMATCH and sqlOffset at '?'.
 			for _, cs := range []struct {
 				sql   string
 				param *osmiav1.Value
 			}{
 				{"SELECT CAST($p1 AS INT64) AS v", null},
 				{"SELECT CAST($p1 AS BYTES) AS v", str("hi")},
-				{"SELECT has($p1, 'a') AS v", null},
-				{"SELECT id FROM sp_items WHERE tags = $p1", null},
+				{"SELECT CAST($p1 AS Array(STRING)) AS v", null},
+				{"SELECT u FROM unnest($p1) AS u(u STRING)", null},
 			} {
 				off := strconv.Itoa(strings.Index(cs.sql, "$p1"))
 				cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": off}},
@@ -93,6 +98,11 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 				reason:   "NOT_NULL_VIOLATION",
 				metadata: map[string]string{"objectType": "TABLE", "objectName": "public.sp_items", "column": "name"},
 			}, sqlStep("INSERT INTO sp_items (id, name, d, tags) VALUES (99, $p1, 1.00, ARRAY[])", null))
+			cl.fails(t, failure{
+				code:     connect.CodeFailedPrecondition,
+				reason:   "NOT_NULL_VIOLATION",
+				metadata: map[string]string{"objectType": "TABLE", "objectName": "public.sp_items", "column": "tags"},
+			}, sqlStep("INSERT INTO sp_items (id, name, d, tags) VALUES (99, 'x', 1.00, $p1)", null))
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep("CREATE TABLE sp_items (id INT64, name STRING, d DECIMAL(8, 2), tags Array(STRING), PRIMARY KEY (id))"))
@@ -225,7 +235,9 @@ func TestMultiColumnScalarSubqueries(t *testing.T) {
 // Standalone FROM unnest(?) AS u(...) supports 1-column scalar arrays, 1-field
 // struct arrays, 2+-column struct arrays, empty arrays, and top-level batch
 // INSERT ... SELECT with omitted column types, while rejecting pagination,
-// START JOB, uninferred omitted types, and MaxFields/MaxDepth violations.
+// START JOB, uninferred omitted types, MaxFields/MaxDepth violations, and a
+// Nullable Array: a NULL parameter and a scalar subquery fail with
+// TYPE_MISMATCH.
 func TestStandaloneFromUnnest(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -235,7 +247,8 @@ func TestStandaloneFromUnnest(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE unnest_rows (id INT64, code STRING, note Nullable(STRING), PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE unnest_rows (id INT64, code STRING, note Nullable(STRING), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE unnest_tags (id INT64, tags Array(STRING), PRIMARY KEY (id))"))
 			i, str, null := int64Value, stringValue, nullValue()
 
 			// 1-col flat scalar array (non-empty and empty).
@@ -268,6 +281,17 @@ func TestStandaloneFromUnnest(t *testing.T) {
 
 			// Batch INSERT ... SELECT ... FROM unnest(?) AS u(...) with omitted types: empty then non-empty, plus ON CONFLICT & RETURNING.
 			const insertBatch = "INSERT INTO unnest_rows (id, code, note) SELECT u.id, u.code, u.note FROM unnest($p1) AS u(id, code, note)"
+			// The parameter of unnest is an Array that is not Nullable: its
+			// null_value fails, and does not insert no rows.
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(insertBatch, "$p1")}},
+				sqlStep(insertBatch, nullValue()))
+			// An Array that can be NULL, such as a scalar subquery, fails with
+			// TYPE_MISMATCH, and COALESCE expands NULL to no rows.
+			emptyOrNull := "SELECT u FROM unnest((SELECT tags FROM unnest_tags WHERE id = 0)) AS u"
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emptyOrNull, "(SELECT")}},
+				sqlStep(emptyOrNull))
+			cl.checkBoth(t, "SELECT u FROM unnest(COALESCE((SELECT tags FROM unnest_tags WHERE id = 0), ARRAY[])) AS u", nil,
+				cols("u", "STRING"), nil, false)
 			res := cl.batch(t, sqlStep(insertBatch, arrayValue()))
 			if res[0].GetCount() != 0 {
 				t.Fatalf("empty unnest INSERT count = %d, want 0", res[0].GetCount())

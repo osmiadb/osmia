@@ -49,25 +49,22 @@ type Func func(types.Value) (types.Value, error)
 // the type of a parameter does: the conversion then checks the value against
 // to, as the write of a column does.
 //
-// The conversion of NULL is the NULL of to. An Array and a Map have no
-// NULL: the conversion of NULL to them is the empty Array and the empty
-// Map, the values that have nothing. The null of JSON is the same where
-// the type of JSON of to takes it: a CAST of JSON to a type of jsonScalars,
-// to an Array, or to a Map gives the value that has nothing for it. The type
-// of the result is to, Nullable when the conversion can give NULL and
-// Nullable holds to.
+// The conversion of NULL is NULL. The null of JSON is NULL where the type
+// of JSON of to takes it: a CAST of JSON to a type of jsonScalars, to an
+// Array, or to a Map gives NULL for it. The type of the result is to,
+// Nullable when the conversion can give NULL.
 //
 // Compile fails with TYPE_MISMATCH when CAST has no conversion from from to
 // to.
 func Compile(from, to types.Type) (Func, types.Type, error) {
 	typ := to
-	nullable := from.Kind() == 0 || from.Nullable() || from.Kind() == types.JSON && (jsonScalars[to.Kind()] || to.Kind() == types.Nominal)
-	if nullable && !typ.Nullable() && types.CheckNullable(typ) == nil {
+	nullable := from.Kind() == 0 || from.Nullable() || from.Kind() == types.JSON && (jsonScalars[to.Kind()] || to.Kind() == types.Nominal || to.Kind() == types.Array || to.Kind() == types.Map)
+	if nullable && !typ.Nullable() {
 		typ, _ = types.NullableOf(typ)
 	}
 	to = to.NonNull()
 	if from.Kind() == 0 {
-		return func(types.Value) (types.Value, error) { return types.NullOf(to), nil }, typ, nil
+		return func(types.Value) (types.Value, error) { return types.Null(), nil }, typ, nil
 	}
 	f, err := convert(from.NonNull(), to)
 	if err != nil {
@@ -75,7 +72,7 @@ func Compile(from, to types.Type) (Func, types.Type, error) {
 	}
 	return func(v types.Value) (types.Value, error) {
 		if v.IsNull() {
-			return types.NullOf(to), nil
+			return types.Null(), nil
 		}
 		return f(v)
 	}, typ, nil

@@ -113,8 +113,15 @@ func TestTheRulesOfTheTypesRefuseTheTypesThatBreakThem(t *testing.T) {
 		want  reasons.Error
 	}{
 		{"Nullable(Nullable(INT64))", func() (types.Type, error) { return types.NullableOf(typestest.Nullable(int64Type)) }, syntax},
-		{"Nullable(Array(INT64))", func() (types.Type, error) { return types.NullableOf(arrayOf(int64Type)) }, syntax},
-		{"Nullable(Map(STRING, INT64))", func() (types.Type, error) { return types.NullableOf(mapOf(stringType, int64Type)) }, syntax},
+		{"Nullable(Array(INT64))", func() (types.Type, error) { return types.NullableOf(arrayOf(int64Type)) }, reasons.Error{}},
+		{"Nullable(Map(STRING, INT64))", func() (types.Type, error) { return types.NullableOf(mapOf(stringType, int64Type)) }, reasons.Error{}},
+		{"Nullable(Nullable(Array(INT64)))", func() (types.Type, error) {
+			return types.NullableOf(typestest.Nullable(arrayOf(int64Type)))
+		}, syntax},
+		{"Array(Nullable(Array(INT64)))", func() (types.Type, error) { return types.ArrayOf(typestest.Nullable(arrayOf(int64Type))) }, syntax},
+		{"Map(STRING, Nullable(Map(STRING, INT64)))", func() (types.Type, error) {
+			return types.MapOf(stringType, typestest.Nullable(mapOf(stringType, int64Type)))
+		}, syntax},
 		{"Nullable(Struct(a INT64))", func() (types.Type, error) { return types.NullableOf(structOf(field("a", int64Type))) }, reasons.Error{}},
 		{"Nullable(JSON)", func() (types.Type, error) { return types.NullableOf(jsonType) }, reasons.Error{}},
 		{"Array(Nullable(INT64))", func() (types.Type, error) { return types.ArrayOf(typestest.Nullable(int64Type)) }, syntax},
@@ -158,7 +165,7 @@ func TestTheRulesOfTheTypesRefuseTheTypesThatBreakThem(t *testing.T) {
 }
 
 // The rules of nesting hold for the types of each kind: a Nullable type
-// holds no Nullable, Array, or Map, an Array no Nullable, Array, or JSON,
+// holds no Nullable, an Array no Nullable, Array, or JSON,
 // and a Map has keys of a kind with an order, and no Nullable keys or
 // values.
 func TestTheRulesOfNestingHoldForEachKind(t *testing.T) {
@@ -166,7 +173,7 @@ func TestTheRulesOfNestingHoldForEachKind(t *testing.T) {
 	for range 300 {
 		inner := typestest.Type(r, 2)
 		k := inner.Kind()
-		if got, want := types.CheckNullable(inner) == nil, !inner.Nullable() && k != types.Array && k != types.Map; got != want {
+		if got, want := types.CheckNullable(inner) == nil, !inner.Nullable(); got != want {
 			t.Errorf("CheckNullable(%s) holds: %v, want %v", inner, got, want)
 		}
 		if got, want := types.CheckElement(inner) == nil, !inner.Nullable() && k != types.Array && k != types.JSON; got != want {
@@ -877,5 +884,52 @@ func TestNominalType(t *testing.T) {
 			}()
 			types.NominalOf(types.NominalTarget{ID: 99, Schema: "public", Name: "bad"}, bad)
 		}()
+	}
+}
+
+// A column, and a field of a Struct in a column, cannot be of
+// Nullable(Array(T)) or Nullable(Map(K, V)): CheckStoredColumnType fails
+// with INVALID_REQUEST exactly when a part of the type is one, at any
+// level, and holds for every type that typestest.ColumnType gives.
+func TestAStoredColumnHasNoNullableCollection(t *testing.T) {
+	var hasNullableCollection func(types.Type) bool
+	hasNullableCollection = func(t types.Type) bool {
+		if t.Nullable() && (t.Kind() == types.Array || t.Kind() == types.Map) {
+			return true
+		}
+		//exhaustive:ignore
+		switch t.Kind() {
+		case types.Array:
+			return hasNullableCollection(t.Elem())
+		case types.Map:
+			return hasNullableCollection(t.Key()) || hasNullableCollection(t.Value())
+		case types.Struct:
+			for _, f := range t.Fields() {
+				if hasNullableCollection(f.Type) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	r := rand.New(rand.NewPCG(seed, 31))
+	found := 0
+	for range 1000 {
+		typ := typestest.Type(r, 4)
+		err := types.CheckStoredColumnType(typ)
+		want := reasons.Error{}
+		if hasNullableCollection(typ) {
+			want = reasons.InvalidRequest
+			found++
+		}
+		if got := reasonOf(err); got != want || (err == nil) != (want == reasons.Error{}) {
+			t.Errorf("CheckStoredColumnType(%s) = %v, want the reason %v", typ, err, want)
+		}
+		if col := typestest.ColumnType(r, 4); types.CheckStoredColumnType(col) != nil {
+			t.Errorf("CheckStoredColumnType(%s) of a column type fails", col)
+		}
+	}
+	if found == 0 {
+		t.Fatal("no type had a Nullable Array or Map")
 	}
 }

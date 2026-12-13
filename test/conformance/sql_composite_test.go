@@ -37,10 +37,10 @@ const insertDocs = `INSERT INTO docs (id, tags, attrs, lists, addr, alt, people)
 // arr[i] reads an element counted from 1, m[k] the value of a key, and
 // .field a field of a Struct, also of a nested one, after the table, and
 // of an expression in parentheses. A missing key, a NULL subscript, and a
-// field of a NULL Struct give NULL, or the empty value for an Array and a
-// Map. length counts the elements, and has, has_any, and has_all find
-// values as IS NOT DISTINCT FROM does, so an element whose field is NULL is
-// found. The errors of these sections fail the statement, and the batch
+// field of a NULL Struct give NULL, also for an Array and a Map, whose type
+// is then Nullable(Array(T)) or Nullable(Map(K, V)). length counts the
+// elements, and has, has_any, and has_all find values as = does, so an
+// element whose field is NULL is not found, and NOT has finds it. The errors of these sections fail the statement, and the batch
 // writes nothing.
 func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 	parallel(t)
@@ -86,8 +86,11 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 				{"tags[id + 1]", "STRING", stringValue("b")},
 				{"attrs['color']", "Nullable(STRING)", stringValue("red")},
 				{"attrs['size']", "Nullable(STRING)", null},
-				{"lists['k'][2]", "INT64", int64Value(2)},
-				{"lists['nope']", "Array(INT64)", arrayValue()},
+				{"lists['k'][2]", "Nullable(INT64)", int64Value(2)},
+				{"lists['nope']", "Nullable(Array(INT64))", null},
+				{"lists['nope'][5]", "Nullable(INT64)", null},
+				{"length(lists['nope'])", "Nullable(INT64)", null},
+				{"has(lists['nope'], 1)", "Nullable(BOOL)", null},
 				{"addr.city", "STRING", stringValue("Tokyo")},
 				{"docs.addr.geo.lat", "INT64", int64Value(35)},
 				{"public.docs.addr.geo.lng", "INT64", int64Value(139)},
@@ -101,20 +104,29 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 				{"length(tags)", "INT64", int64Value(2)},
 				{"has(tags, 'b')", "BOOL", yes},
 				{"has(tags, 'z')", "BOOL", no},
-				{"has(people, STRUCT('ann' AS name, NULL AS nick))", "BOOL", yes},
+				{"has(people, STRUCT('ann' AS name, NULL AS nick))", "BOOL", no},
+				{"NOT has(people, STRUCT('ann' AS name, NULL AS nick))", "BOOL", yes},
+				{"has(people, STRUCT('bob' AS name, 'b' AS nick))", "BOOL", yes},
 				{"has_any(tags, ARRAY['z', 'a'])", "BOOL", yes},
 				{"has_any(ARRAY['z'], tags)", "BOOL", no},
 				{"has_all(tags, ARRAY['b', 'a', 'b'])", "BOOL", yes},
 				{"has_all(tags, ARRAY['a', 'z'])", "BOOL", no},
-				{"has_all(people, people)", "BOOL", yes},
+				{"has_all(people, people)", "BOOL", no},
+				{"has_any(people, people)", "BOOL", yes},
 			})
 			checkItems(" FROM docs WHERE id = 2", nil, []item{
 				{"attrs['color']", "Nullable(STRING)", null},
 				{"addr.zip", "Nullable(STRING)", stringValue("600")},
 				{"addr.opt.n", "Nullable(INT64)", null},
 				{"alt.city", "Nullable(STRING)", null},
-				{"alt.lines", "Array(STRING)", arrayValue()},
-				{"alt.extra", "Map(STRING, INT64)", mapValue()},
+				{"alt.lines", "Nullable(Array(STRING))", null},
+				{"alt.extra", "Nullable(Map(STRING, INT64))", null},
+				{"alt.lines[1]", "Nullable(STRING)", null},
+				{"alt.extra['q']", "Nullable(INT64)", null},
+				{"has(alt.lines, 'y')", "Nullable(BOOL)", null},
+				{"NOT has(alt.lines, 'y')", "Nullable(BOOL)", null},
+				{"COALESCE(alt.lines, ARRAY['none'])", "Array(STRING)", arrayValue(stringValue("none"))},
+				{"lists", "Map(STRING, Array(INT64))", mapValue()},
 				{"alt.geo", "Nullable(Struct(lat INT64))", null},
 				{"alt.geo.lat", "Nullable(INT64)", null},
 				{"length(tags)", "INT64", int64Value(0)},
@@ -137,7 +149,17 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 				{"length(ARRAY[1, 2, 3])", "INT64", int64Value(3)},
 				{"length(NULL)", "Nullable(INT64)", null},
 				{"has(ARRAY[1, 2], NULL)", "Nullable(BOOL)", null},
-				{"has(ARRAY[STRUCT(1 AS a, CAST(NULL AS Nullable(INT64)) AS b)], STRUCT(1 AS a, CAST(NULL AS Nullable(INT64)) AS b))", "BOOL", yes},
+				{"has(ARRAY[STRUCT(1 AS a, CAST(NULL AS Nullable(INT64)) AS b)], STRUCT(1 AS a, CAST(NULL AS Nullable(INT64)) AS b))", "BOOL", no},
+				{"CAST(NULL AS Array(INT64))", "Nullable(Array(INT64))", null},
+				{"CAST(NULL AS Map(STRING, INT64))", "Nullable(Map(STRING, INT64))", null},
+				{"CAST(JSON 'null' AS Array(INT64))", "Nullable(Array(INT64))", null},
+				{"CAST(JSON 'null' AS Map(STRING, INT64))", "Nullable(Map(STRING, INT64))", null},
+				{"CAST(JSON '[]' AS Array(INT64))", "Nullable(Array(INT64))", arrayValue()},
+				{"CAST(ARRAY[1] AS Nullable(Array(INT64)))", "Nullable(Array(INT64))", arrayValue(int64Value(1))},
+				{"CASE WHEN FALSE THEN ARRAY[1] END", "Nullable(Array(INT64))", null},
+				{"NULLIF(ARRAY[1], ARRAY[1])", "Nullable(Array(INT64))", null},
+				{"CAST(NULL AS Array(INT64))[1]", "Nullable(INT64)", null},
+				{"MAP['k' => ARRAY[1]]['nope']", "Nullable(Array(INT64))", null},
 			})
 			ids := []*osmiav1.Column{{Name: "id", Type: "INT64"}}
 			for _, q := range []struct {
@@ -209,7 +231,7 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 
 // length counts the keys of a Map, map_contains_key finds a key as m[k]
 // does, and map_keys gives the keys in their ascending order. A NULL
-// argument gives NULL. An argument of another type fails with TYPE_MISMATCH
+// argument, also a NULL Map, gives NULL. An argument of another type fails with TYPE_MISMATCH
 // at the argument. A CHECK constraint can limit the number of the keys with
 // length.
 func TestMapFunctionsReadTheKeys(t *testing.T) {
@@ -227,10 +249,10 @@ func TestMapFunctionsReadTheKeys(t *testing.T) {
 			yes, no, null := boolValue(true), boolValue(false), nullValue()
 			cl.checkBoth(t, "SELECT id, length(attrs) AS n, map_contains_key(attrs, 'color') AS c, map_contains_key(lists, $p1) AS k, map_keys(alt.extra) AS e, map_keys(attrs) AS a FROM docs ORDER BY id",
 				[]*osmiav1.Value{stringValue("k")},
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "c", Type: "BOOL"}, {Name: "k", Type: "Nullable(BOOL)"}, {Name: "e", Type: "Array(STRING)"}, {Name: "a", Type: "Array(STRING)"}},
+				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "c", Type: "BOOL"}, {Name: "k", Type: "Nullable(BOOL)"}, {Name: "e", Type: "Nullable(Array(STRING))"}, {Name: "a", Type: "Array(STRING)"}},
 				[]*osmiav1.Row{
 					values(int64Value(1), int64Value(1), yes, yes, arrayValue(stringValue("q")), arrayValue(stringValue("color"))),
-					values(int64Value(2), int64Value(0), no, no, arrayValue(), arrayValue()),
+					values(int64Value(2), int64Value(0), no, no, null, arrayValue()),
 				}, true)
 			cl.checkBoth(t, "SELECT map_keys(MAP[3 => 'c', 1 => 'a', 2 => 'b']) AS k, length(MAP[1.5 => 1, 2.5 => 2]) AS n, "+
 				"map_contains_key(MAP[1.50 => 'x'], 1.5) AS d, map_contains_key(MAP['a' => 1], NULL) AS kn, map_contains_key(NULL, 1) AS mn",
@@ -258,6 +280,55 @@ func TestMapFunctionsReadTheKeys(t *testing.T) {
 			cl.checkBoth(t, "SELECT id, attrs FROM limited", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "attrs", Type: "Map(STRING, INT64)"}},
 				[]*osmiav1.Row{values(int64Value(1), mapValue(stringValue("a"), int64Value(1), stringValue("b"), int64Value(2)))}, true)
+		},
+	})
+}
+
+// A column, and a field of a Struct in a column, cannot be of
+// Nullable(Array(T)) or Nullable(Map(K, V)): CREATE TABLE, ADD COLUMN, SET
+// DATA TYPE, and ADD FIELD fail with INVALID_REQUEST. A stored Array and Map
+// hold no elements in one way, the empty value. A parameter that writes a
+// column of an Array or a Map has a Nullable type, and its null_value fails
+// with NOT_NULL_VIOLATION, while an empty array_value and map_value write
+// the empty values, which read back as they are, not as NULL.
+func TestAStoredColumnHoldsNoNullArrayOrMap(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE bag (id INT64, tags Array(STRING), attrs Map(STRING, INT64), meta Nullable(Struct(a INT64)), PRIMARY KEY (id))"))
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			for _, sql := range []string{
+				"CREATE TABLE bad (id INT64, tags Nullable(Array(STRING)), PRIMARY KEY (id))",
+				"CREATE TABLE bad (id INT64, attrs Nullable(Map(STRING, INT64)), PRIMARY KEY (id))",
+				"CREATE TABLE bad (id INT64, s Struct(tags Nullable(Array(STRING))), PRIMARY KEY (id))",
+				"CREATE TABLE bad (id INT64, s Array(Struct(m Nullable(Map(STRING, INT64)))), PRIMARY KEY (id))",
+				"ALTER TABLE bag ADD COLUMN more Nullable(Array(INT64))",
+				"ALTER TABLE bag ALTER COLUMN tags SET DATA TYPE Nullable(Array(STRING))",
+				"ALTER TABLE bag ALTER COLUMN attrs SET DATA TYPE Nullable(Map(STRING, INT64))",
+				"ALTER TABLE bag ALTER COLUMN meta ADD FIELD xs Nullable(Array(INT64))",
+			} {
+				cl.execDDLFails(t, invalid, sqlStep(sql))
+			}
+			insert := "INSERT INTO bag (id, tags, attrs) VALUES ($p1, $p2, $p3)"
+			notNull := violation("NOT_NULL_VIOLATION")
+			for _, ps := range [][]*osmiav1.Value{
+				{int64Value(9), nullValue(), mapValue()},
+				{int64Value(9), arrayValue(), nullValue()},
+			} {
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(insert, ps...)}})
+				if got.code != notNull.code || got.reason != notNull.reason {
+					t.Errorf("ExecuteTx of %s with a null_value = %v, want %s", insert, got, notNull.reason)
+				}
+			}
+			cl.batch(t, sqlStep(insert, int64Value(1), arrayValue(), mapValue()))
+			cl.checkBoth(t, "SELECT tags, attrs, meta.a AS a, CAST(NULL AS Array(STRING)) AS none FROM bag", nil,
+				[]*osmiav1.Column{{Name: "tags", Type: "Array(STRING)"}, {Name: "attrs", Type: "Map(STRING, INT64)"}, {Name: "a", Type: "Nullable(INT64)"}, {Name: "none", Type: "Nullable(Array(STRING))"}},
+				[]*osmiav1.Row{values(arrayValue(), mapValue(), nullValue(), nullValue())}, true)
 		},
 	})
 }

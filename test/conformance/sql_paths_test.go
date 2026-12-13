@@ -82,9 +82,16 @@ func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 				},
 				{
 					"SELECT c.id, c.org.name AS org, c.org.sites AS sites, c.org.id AS o FROM customers AS c",
-					cols("id", "INT64", "org", "Nullable(STRING)", "sites", "Array(STRING)", "o", "Nullable(INT64)"),
-					[]*osmiav1.Row{values(i(1), s("acme"), arr(s("kyoto"), s("nara")), i(100)), values(i(2), null, arr(), null)},
+					cols("id", "INT64", "org", "Nullable(STRING)", "sites", "Nullable(Array(STRING))", "o", "Nullable(INT64)"),
+					[]*osmiav1.Row{values(i(1), s("acme"), arr(s("kyoto"), s("nara")), i(100)), values(i(2), null, null, null)},
 				},
+				// The Array of a link without a row is NULL, not the empty
+				// Array: has of it is NULL, so neither has nor NOT has passes
+				// the row.
+				{"SELECT c.id FROM customers AS c WHERE NOT has(c.org.sites, 'osaka')", cols("id", "INT64"), int64Rows(1)},
+				{"SELECT c.id FROM customers AS c WHERE has(c.org.sites, 'kyoto') IS NULL", cols("id", "INT64"), int64Rows(2)},
+				{"SELECT c.id, length(c.org.sites) AS n FROM customers AS c", cols("id", "INT64", "n", "Nullable(INT64)"), []*osmiav1.Row{values(i(1), i(2)), values(i(2), null)}},
+				{"SELECT c.id, COALESCE(c.org.sites, ARRAY[]) AS sites FROM customers AS c", cols("id", "INT64", "sites", "Array(STRING)"), []*osmiav1.Row{values(i(1), arr(s("kyoto"), s("nara"))), values(i(2), arr())}},
 				{
 					"SELECT e.name, e.manager.name AS m, e.manager.manager.name AS mm FROM employees AS e",
 					cols("name", "STRING", "m", "Nullable(STRING)", "mm", "Nullable(STRING)"),
@@ -143,7 +150,8 @@ func TestAPathReadsTheRowThatALinkNames(t *testing.T) {
 // to the key reads no row, and works there, also through a link of the
 // table to itself. A path that reads a row that
 // its statement removed fails with REFERENCE_VIOLATION, with the link of
-// the path.
+// the path. unnest of the Array of a link that can have no row, a Nullable
+// Array, fails with TYPE_MISMATCH.
 func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -166,6 +174,9 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), PRIMARY KEY (id), LINK p (p_id) TO y, CHECK (p.n <> ''))", invalid},
 				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), m Nullable(STRING) AS (p.n) STORED, PRIMARY KEY (id), LINK p (p_id) TO y)", invalid},
 				{"DELETE FROM employees WHERE id IN (2, 3) RETURNING id, manager.name AS m", failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.employees", "link": "manager"}}},
+				// unnest does not expand the Array of a link that can have no
+				// row, a Nullable Array, to no rows.
+				{"SELECT c.id, u FROM customers AS c, unnest(c.org.sites) AS u", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf("SELECT c.id, u FROM customers AS c, unnest(c.org.sites) AS u", "c.org.sites")}}},
 			} {
 				if strings.HasPrefix(q.sql, "CREATE ") {
 					cl.execDDLFails(t, q.want, sqlStep(q.sql))
@@ -631,7 +642,7 @@ func TestCompositeLinkPathsAndMultiFieldProjections(t *testing.T) {
 				}, true)
 
 			// 2. Non-PK composite LINK traversal and multi-field projections on LINK and Nullable(Struct):
-			//    deduplicated EXPLAIN rows, partial-NULL short-circuit to NULL / empty Array, and default trailing column names.
+			//    deduplicated EXPLAIN rows, partial-NULL short-circuit to NULL, also for an Array, and default trailing column names.
 			cl.checkBoth(t, "EXPLAIN SELECT t.milestone.title, t.milestone.(title AS lbl, project.(id, name)) FROM tasks AS t", nil, explainColumns,
 				[]*osmiav1.Row{
 					readAs("t", "tasks"),
@@ -642,13 +653,13 @@ func TestCompositeLinkPathsAndMultiFieldProjections(t *testing.T) {
 				cols(
 					"id", "public.task_id",
 					"title", "Nullable(STRING)",
-					"tags", "Array(STRING)",
+					"tags", "Nullable(Array(STRING))",
 					"milestone", "Nullable(Struct(lbl STRING, project Struct(id public.project_id, name STRING)))",
 					"meta", "Nullable(Struct(city STRING, addr Struct(zip STRING)))",
 				),
 				[]*osmiav1.Row{
 					values(i(1), sv("M1"), arr(sv("x")), st(sv("M1"), st(i(10), sv("Alpha"))), st(sv("kyoto"), st(sv("600")))),
-					values(i(2), null, arr(), null, null),
+					values(i(2), null, null, null, null),
 					values(i(3), sv("M2"), arr(sv("y")), st(sv("M2"), st(i(20), sv("Beta"))), st(sv("osaka"), st(sv("530")))),
 				}, true)
 

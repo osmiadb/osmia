@@ -85,9 +85,9 @@ var typeTable = [...]typeEntry{
 	{name: "DATE", equality: true, order: true, key: true, index: true, nullable: true},
 	{name: "INTERVAL", equality: true, order: true, key: true, index: true, nullable: true},
 	{name: "JSON", equality: true, order: false, key: false, index: false, nullable: true},
-	{name: "Array", equality: true, order: false, key: false, index: true, nullable: false},
+	{name: "Array", equality: true, order: false, key: false, index: true, nullable: true},
 	{name: "Struct", equality: true, order: false, key: false, index: false, nullable: true},
-	{name: "Map", equality: true, order: false, key: false, index: false, nullable: false},
+	{name: "Map", equality: true, order: false, key: false, index: false, nullable: true},
 }
 
 // ArgRule is a type of an argument or an operand that words give, and not

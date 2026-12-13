@@ -317,8 +317,8 @@ func ruledState(t *testing.T) (Model, *catalog.Table) {
 // rows with NULL in it do not.
 func TestCheckStateReportsTwoRowsWithTheValuesOfAUniqueConstraint(t *testing.T) {
 	m, def := ruledState(t)
-	putRow(t, m, def, types.Int64Value(3), types.NullOf(orNull(types.Of(types.Int64))), types.Int64Value(0), types.Int64Value(5))
-	putRow(t, m, def, types.Int64Value(4), types.NullOf(orNull(types.Of(types.Int64))), types.Int64Value(0), types.Int64Value(5))
+	putRow(t, m, def, types.Int64Value(3), types.Null(), types.Int64Value(0), types.Int64Value(5))
+	putRow(t, m, def, types.Int64Value(4), types.Null(), types.Int64Value(0), types.Int64Value(5))
 	if vs := CheckState(m); len(vs) > 0 {
 		t.Errorf("CheckState reported %v on two rows with NULL in a unique column, want none", vs)
 	}

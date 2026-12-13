@@ -151,8 +151,8 @@ func composites(t *testing.T) (oneTable, []types.Value) {
 }
 
 // arr[i] reads the element i of an Array, counted from 1. A subscript out
-// of the range fails with VALUE_OUT_OF_RANGE, and a NULL subscript gives
-// NULL, or the empty value for an element that cannot be NULL. A subscript
+// of the range fails with VALUE_OUT_OF_RANGE, and a NULL subscript or a
+// NULL Array gives NULL, before the check of the range. A subscript
 // that is not an INT64, and [] after a value that is not an Array or a Map,
 // fail with TYPE_MISMATCH.
 func TestASubscriptReadsTheElementCountedFromOne(t *testing.T) {
@@ -173,7 +173,7 @@ func TestASubscriptReadsTheElementCountedFromOne(t *testing.T) {
 		{"ss[2]", ok("Struct(a INT64, b Nullable(STRING))", `{"a":2,"b":null}`)},
 		{"ss[1].b", ok("Nullable(STRING)", "p")},
 		{"ss[ni].a", ok("Nullable(INT64)", "NULL")},
-		{"ARRAY[MAP['k' => 1]][ni]", ok("Map(STRING, INT64)", "{}")},
+		{"ARRAY[MAP['k' => 1]][ni]", ok("Nullable(Map(STRING, INT64))", "NULL")},
 		{"ARRAY[MAP['k' => 1]][1]['k']", ok("Nullable(INT64)", "1")},
 		{"ARRAY[1, 2][2]", ok("INT64", "2")},
 		{"arr['1']", failsAt(reasons.TypeMismatch, 4)},
@@ -185,8 +185,8 @@ func TestASubscriptReadsTheElementCountedFromOne(t *testing.T) {
 	})
 }
 
-// m[k] reads the value of the key k of a Map. A missing key and a NULL key
-// give NULL, or the empty value for a value that cannot be NULL. A key of
+// m[k] reads the value of the key k of a Map. A missing key, a NULL key,
+// and a NULL Map give NULL, also for a value that is an Array. A key of
 // another type fails with TYPE_MISMATCH. A number keeps its own digits, as
 // in a comparison.
 func TestAKeyReadsTheValueOfAMap(t *testing.T) {
@@ -198,10 +198,13 @@ func TestAKeyReadsTheValueOfAMap(t *testing.T) {
 		{"m['k']", ok("Nullable(INT64)", "5")},
 		{"m['nope']", ok("Nullable(INT64)", "NULL")},
 		{"m[NULL]", ok("Nullable(INT64)", "NULL")},
-		{"ma['k']", ok("Array(INT64)", "[7,8]")},
-		{"ma['nope']", ok("Array(INT64)", "[]")},
-		{"ma['k'][2]", ok("INT64", "8")},
-		{"ma['nope'][1]", fails(reasons.ValueOutOfRange)},
+		{"ma['k']", ok("Nullable(Array(INT64))", "[7,8]")},
+		{"ma['nope']", ok("Nullable(Array(INT64))", "NULL")},
+		{"ma['k'][2]", ok("Nullable(INT64)", "8")},
+		{"ma['nope'][1]", ok("Nullable(INT64)", "NULL")},
+		{"ma['nope'][0]", ok("Nullable(INT64)", "NULL")},
+		{"ma['k'][3]", fails(reasons.ValueOutOfRange)},
+		{"ma['nope']['x']", failsAt(reasons.TypeMismatch, 11)},
 		{"md[1.5]", ok("Nullable(STRING)", "p")},
 		{"md[1.50]", ok("Nullable(STRING)", "p")},
 		{"md[1.234]", ok("Nullable(STRING)", "NULL")},
@@ -213,9 +216,8 @@ func TestAKeyReadsTheValueOfAMap(t *testing.T) {
 }
 
 // col.field reads a field of a Struct, also of a nested one and of an
-// expression in parentheses. A field of a Nullable Struct is Nullable, or
-// keeps its type when it cannot be Nullable, and a NULL Struct gives NULL
-// or the empty value. A name that the Struct does not have, and a field of
+// expression in parentheses. A field of a Nullable Struct is Nullable, and
+// a NULL Struct gives NULL, also for a field that is an Array or a Map. A name that the Struct does not have, and a field of
 // a value that is not a Struct, fail with TYPE_MISMATCH at the name.
 func TestAFieldReadsAPartOfAStruct(t *testing.T) {
 	cat, row := composites(t)
@@ -236,8 +238,8 @@ func TestAFieldReadsAPartOfAStruct(t *testing.T) {
 		{"s.g.h", ok("Nullable(INT64)", "9")},
 		{"ns.a", ok("Nullable(INT64)", "NULL")},
 		{"ns.b", ok("Nullable(STRING)", "NULL")},
-		{"ns.e", ok("Array(INT64)", "[]")},
-		{"ns.f", ok("Map(STRING, INT64)", "{}")},
+		{"ns.e", ok("Nullable(Array(INT64))", "NULL")},
+		{"ns.f", ok("Nullable(Map(STRING, INT64))", "NULL")},
 		{"ns.g", ok("Nullable(Struct(h INT64))", "NULL")},
 		{"ns.g.h", ok("Nullable(INT64)", "NULL")},
 		{"ns.n", ok("Nullable(INT64)", "NULL")},
@@ -319,9 +321,9 @@ func TestANameOfBothTheTableAndAColumnFails(t *testing.T) {
 }
 
 // length counts the elements of an Array, and the functions has, has_any,
-// and has_all find values in it as IS NOT DISTINCT FROM does: an element
-// whose field is NULL is found, and the result is TRUE or FALSE. A NULL
-// argument gives NULL. A literal Array takes the type of the elements from
+// and has_all find values in it as = does: an element matches when = gives
+// TRUE, so an element whose field is NULL is not found, and the result is
+// TRUE or FALSE. A NULL argument, also a NULL Array, gives NULL. A literal Array takes the type of the elements from
 // the other argument. A wrong number of arguments fails with SQL_SYNTAX at
 // the name, and an argument of another type with TYPE_MISMATCH.
 func TestTheFunctionsOfArraysFindValuesAsTheSame(t *testing.T) {
@@ -331,7 +333,8 @@ func TestTheFunctionsOfArraysFindValuesAsTheSame(t *testing.T) {
 		want result
 	}{
 		{"length(arr)", ok("INT64", "3")},
-		{"length(ma['nope'])", ok("INT64", "0")},
+		{"length(ma['nope'])", ok("Nullable(INT64)", "NULL")},
+		{"length(ma['k'])", ok("Nullable(INT64)", "2")},
 		{"length(NULL)", ok("Nullable(INT64)", "NULL")},
 		{"length(id)", failsAt(reasons.TypeMismatch, 7)},
 		{"length()", failsAt(reasons.SqlSyntax, 0)},
@@ -343,7 +346,12 @@ func TestTheFunctionsOfArraysFindValuesAsTheSame(t *testing.T) {
 		{"has(arr, NULL)", ok("Nullable(BOOL)", "NULL")},
 		{"has(NULL, 1)", ok("Nullable(BOOL)", "NULL")},
 		{"has(tags, 'y')", ok("BOOL", "true")},
-		{"has(ss, STRUCT(2 AS a, NULL AS b))", ok("BOOL", "true")},
+		{"has(ss, STRUCT(2 AS a, NULL AS b))", ok("BOOL", "false")},
+		{"NOT has(ss, STRUCT(2 AS a, NULL AS b))", ok("BOOL", "true")},
+		{"has(ss, STRUCT(1 AS a, 'p' AS b))", ok("BOOL", "true")},
+		{"has(ma['nope'], 7)", ok("Nullable(BOOL)", "NULL")},
+		{"NOT has(ma['nope'], 7)", ok("Nullable(BOOL)", "NULL")},
+		{"has(ma['k'], 7)", ok("Nullable(BOOL)", "true")},
 		{"has(ss, STRUCT(2, 'p'))", ok("BOOL", "false")},
 		{"has(sj, STRUCT(JSON '1.0' AS j))", ok("BOOL", "true")},
 		{"has(ARRAY[42], u)", ok("BOOL", "true")},
@@ -359,8 +367,10 @@ func TestTheFunctionsOfArraysFindValuesAsTheSame(t *testing.T) {
 		{"has_all(arr, ARRAY[30, 10, 10])", ok("BOOL", "true")},
 		{"has_all(arr, ARRAY[10, 5])", ok("BOOL", "false")},
 		{"has_all(arr, CAST(ARRAY[] AS Array(INT64)))", ok("BOOL", "true")},
-		{"has_all(ss, ss)", ok("BOOL", "true")},
-		{"has_all(ss, ARRAY[STRUCT(2 AS a, NULL AS b)])", ok("BOOL", "true")},
+		{"has_all(ss, ss)", ok("BOOL", "false")},
+		{"has_any(ss, ss)", ok("BOOL", "true")},
+		{"has_any(ma['nope'], ARRAY[7])", ok("Nullable(BOOL)", "NULL")},
+		{"has_all(ss, ARRAY[STRUCT(2 AS a, NULL AS b)])", ok("BOOL", "false")},
 		{"has_any(sj, ARRAY[STRUCT(JSON '1.00' AS j)])", ok("BOOL", "true")},
 		{"has_all(NULL, arr)", ok("Nullable(BOOL)", "NULL")},
 		{"has_any(arr, tags)", failsAt(reasons.TypeMismatch, 13)},
@@ -383,7 +393,7 @@ func TestTheFunctionsOfMapsReadTheKeys(t *testing.T) {
 		{"length(m)", ok("INT64", "1")},
 		{"length(MAP['b' => 1, 'a' => 2])", ok("INT64", "2")},
 		{"length(s.f)", ok("INT64", "1")},
-		{"length(ns.f)", ok("INT64", "0")},
+		{"length(ns.f)", ok("Nullable(INT64)", "NULL")},
 		{"map_contains_key(m, 'k')", ok("BOOL", "true")},
 		{"map_contains_key(m, 'K')", ok("BOOL", "false")},
 		{"map_contains_key(md, 1.50)", ok("BOOL", "true")},
@@ -398,7 +408,7 @@ func TestTheFunctionsOfMapsReadTheKeys(t *testing.T) {
 		{"map_keys(m)", ok("Array(STRING)", `["k"]`)},
 		{"map_keys(MAP['b' => 1, 'c' => 3, 'a' => 2])", ok("Array(STRING)", `["a","b","c"]`)},
 		{"map_keys(ma)", ok("Array(STRING)", `["k"]`)},
-		{"map_keys(ns.f)", ok("Array(STRING)", "[]")},
+		{"map_keys(ns.f)", ok("Nullable(Array(STRING))", "NULL")},
 		{"length(map_keys(NULL))", ok("Nullable(INT64)", "NULL")},
 		{"map_keys(arr)", failsAt(reasons.TypeMismatch, 9)},
 	})

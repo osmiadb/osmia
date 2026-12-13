@@ -164,6 +164,13 @@ func TestAValueOfEachTypeReadsBackFromItsText(t *testing.T) {
 		}
 		return v.want
 	})
+	// A CAST of JSON to an Array or a Map can give NULL, for the null of
+	// JSON, so its type is Nullable.
+	for i, typ := range types {
+		if typ.kind == kindArray || typ.kind == kindMap {
+			columns[i+1].Type = "Nullable(" + typ.nonNull().String() + ")"
+		}
+	}
 	startReadOnlyIn(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),

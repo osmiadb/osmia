@@ -201,6 +201,9 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 		{"START JOB ALTER TABLE items ADD COLUMN note Nullable(INT64)", s.tabs, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN n STRING AUTO_INCREMENT", none, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN g INT64 AS (qty + uuidv7()) STORED", none, reasons.InvalidRequest, nil},
+		{"ALTER TABLE items ADD COLUMN tags Nullable(Array(STRING))", s.tabs, reasons.InvalidRequest, nil},
+		{"ALTER TABLE items ADD COLUMN attrs Nullable(Map(STRING, INT64))", none, reasons.InvalidRequest, nil},
+		{"ALTER TABLE items ADD COLUMN st Nullable(Struct(a Nullable(Array(INT64))))", s.tabs, reasons.InvalidRequest, nil},
 	} {
 		_, err := s.alterIn(c.sql, c.snapshot)
 		wantError(t, c.sql, err, c.want, c.meta)

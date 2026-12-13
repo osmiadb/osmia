@@ -90,16 +90,16 @@ func compositeToJSON(from, to types.Type) (Func, error) {
 const jsonNull = "null"
 
 // jsonToComposite is the rule of a CAST of JSON to an Array, a Struct, or a
-// Map with STRING keys. The null of JSON gives the empty Array and the empty
-// Map, as NULL does. A Struct does not take it.
+// Map with STRING keys. The null of JSON gives NULL for an Array and a Map,
+// as NULL does. A Struct does not take it.
 func jsonToComposite(from, to types.Type) (Func, error) {
 	if err := jsonable(to, from, to); err != nil {
 		return nil, err
 	}
-	empty := to.Kind() != types.Struct
+	null := to.Kind() != types.Struct
 	return func(v types.Value) (types.Value, error) {
-		if empty && v.AsJSON() == jsonNull {
-			return types.NullOf(to), nil
+		if null && v.AsJSON() == jsonNull {
+			return types.Null(), nil
 		}
 		return FromJSON(v.AsJSON(), to)
 	}, nil

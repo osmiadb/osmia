@@ -531,7 +531,7 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 				{emit("TYPE 'e' HEADERS MAP['' => 'v'] PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['h' => NULL] PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS NULL PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{nullValue()}, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), "$p1")}}},
+				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{nullValue()}, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['h' => 'a', 'h' => 'b'] PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{headers(manyHeaders...)}, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['h' => $p1] PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("v", 16<<10))}, invalidValue},

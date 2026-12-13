@@ -153,7 +153,7 @@ func (b *binder) bindUnnestNoCols(fnName string, f *syntax.TableFunc, arg syntax
 				if aerr != nil {
 					return nil, aerr
 				}
-				x, err = b.compileAs(arg, sc, expect{t: arrType})
+				x, err = b.compileUnnestArray(arg, sc, arrType)
 				if err != nil {
 					return nil, err
 				}
@@ -265,7 +265,7 @@ func (b *binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sc
 		if err != nil {
 			return nil, false, err
 		}
-		x, err := b.compileAs(arg, sc, expect{t: arrType})
+		x, err := b.compileUnnestArray(arg, sc, arrType)
 		if err != nil {
 			return nil, false, err
 		}
@@ -308,7 +308,7 @@ func (b *binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sc
 		if err != nil {
 			return nil, false, err
 		}
-		x, err := b.compileAs(arg, sc, expect{t: arrType})
+		x, err := b.compileUnnestArray(arg, sc, arrType)
 		if err != nil {
 			return nil, false, err
 		}
@@ -332,7 +332,7 @@ func (b *binder) compileUnnestTyped(f *syntax.TableFunc, arg syntax.Expr, sc *sc
 	if err != nil {
 		return nil, false, err
 	}
-	x, err := b.compileAs(arg, sc, expect{t: arrType})
+	x, err := b.compileUnnestArray(arg, sc, arrType)
 	if err != nil {
 		return nil, false, err
 	}
@@ -472,11 +472,25 @@ func (b *binder) inferUnnestInsertTypes(f *syntax.TableFunc, sc *scope, alias st
 	return inferred, true, nil
 }
 
-// checkUnnestArray verifies that typ is a complete Array type.
+// compileUnnestArray checks the argument arg of unnest where it expects
+// arrType, an Array that is not Nullable. A parameter takes arrType as its
+// type, without Nullable, so that its NULL fails with TYPE_MISMATCH and is
+// not expanded to no rows.
+func (b *binder) compileUnnestArray(arg syntax.Expr, sc *scope, arrType types.Type) (*Expr, error) {
+	if p, ok := arg.(*syntax.Param); ok {
+		return b.compileExactParam(p, arrType)
+	}
+	return b.compileAs(arg, sc, expect{t: arrType})
+}
+
+// checkUnnestArray verifies that typ is a complete Array type that is not
+// Nullable: unnest does not expand a missing Array to no rows.
 func checkUnnestArray(arg syntax.Expr, typ types.Type) error {
 	switch {
 	case isNull(typ):
 		return mismatch(arg.Pos(), "unnest takes an Array, and the argument has the type NULL")
+	case typ.Nullable() && typ.Kind() == types.Array:
+		return mismatch(arg.Pos(), fmt.Sprintf("the function unnest takes an Array that is not Nullable, and the argument has the type %s; write COALESCE(<array>, ARRAY[]) to expand NULL to no rows", typ))
 	case typ.Kind() != types.Array:
 		return mismatch(arg.Pos(), fmt.Sprintf("the function unnest takes Array as its argument 1, and the argument has the type %s", typ))
 	case !typ.Complete():

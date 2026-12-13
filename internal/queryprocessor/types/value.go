@@ -39,20 +39,6 @@ type Value struct {
 // Null returns NULL.
 func Null() Value { return Value{} }
 
-// NullOf returns the value of the type t that has nothing: the empty Array
-// and the empty Map, which have no NULL, and NULL for the other types.
-func NullOf(t Type) Value {
-	// The other kinds have a NULL.
-	//exhaustive:ignore
-	switch t.kind {
-	case Array:
-		return ArrayValue(nil)
-	case Map:
-		return Value{kind: Map}
-	}
-	return Null()
-}
-
 // BoolValue returns the BOOL value v.
 func BoolValue(v bool) Value {
 	if v {

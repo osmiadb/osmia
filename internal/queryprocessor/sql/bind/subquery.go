@@ -271,8 +271,8 @@ func columnsStruct(cols []Column, what string, at int) (types.Type, error) {
 }
 
 // compileScalarQuery checks a subquery that gives one value, in the scope sc.
-// A 1-column query of type T returns orNone(T) (NULL, or empty Array/Map, on 0
-// rows; the value on 1 row). A 2+-column query returns Nullable(Struct(...))
+// A 1-column query of type T returns orNone(T) (NULL on 0 rows; the value on
+// 1 row). A 2+-column query returns Nullable(Struct(...))
 // (NULL on 0 rows; a Struct of all columns on 1 row, charged against
 // computed_value and statement_memory). A second row fails with
 // VALUE_OUT_OF_RANGE.
@@ -296,14 +296,13 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 			return nil, err
 		}
 	}
-	none := types.NullOf(typ)
 	q.KeepsRows = q.Fixed()
 	if !one {
 		q.Holds = !q.Fixed()
 	}
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		return keep(q, env, func(hold func(int) error) (types.Value, error) {
-			v, rows := none, 0
+			v, rows := types.Null(), 0
 			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
 				if rows++; rows > 1 {
 					return false, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the subquery at the offset %d returns more than one row, and a subquery that gives one value returns at most one", e.Query.At))

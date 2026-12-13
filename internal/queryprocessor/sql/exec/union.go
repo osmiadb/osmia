@@ -3,7 +3,6 @@ package exec
 import (
 	"hash/maphash"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -49,7 +48,7 @@ type rowSet struct {
 
 // add adds row to the set, and reports whether the set did not have it. It
 // holds the row in the working memory of the statement with
-// access.HashEntrySize. Each comparison with a row of the same hash passes
+// account.HashEntrySize. Each comparison with a row of the same hash passes
 // its turn through the account.
 func (s *rowSet) add(r *run, acct *account.Statement, row []types.Value) (bool, error) {
 	var h maphash.Hash
@@ -66,7 +65,7 @@ func (s *rowSet) add(r *run, acct *account.Statement, row []types.Value) (bool, 
 			return false, nil
 		}
 	}
-	if err := acct.Hold(access.HashEntrySize(row)); err != nil {
+	if err := acct.Hold(account.HashEntrySize(row)); err != nil {
 		return false, err
 	}
 	s.rows[key] = append(s.rows[key], row)

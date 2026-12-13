@@ -15,8 +15,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 const (

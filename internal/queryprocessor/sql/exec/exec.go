@@ -299,6 +299,10 @@ type statement struct {
 	// run of the subquery or the Sort resets them.
 	runs  []*subRun
 	sorts map[*plan.Sort]*sortBuffer
+	// tables holds the Table of each definition of a table that the
+	// statement reads or writes, which Prepare made once for the
+	// statement, by the definition.
+	tables map[*catalog.Table]access.Table
 }
 
 // newStatement returns the statement that runs in tx, with the leader
@@ -308,7 +312,21 @@ func newStatement(tx Txn, lead Leader, subqueries []plan.Node) *statement {
 		tx: tx, lead: lead, subqueries: subqueries,
 		kept: map[int]any{}, followed: map[int]*followed{}, cursors: map[any]*cursor{},
 		runs: make([]*subRun, len(subqueries)), sorts: map[*plan.Sort]*sortBuffer{},
+		tables: map[*catalog.Table]access.Table{},
 	}
+}
+
+// table returns the Table of t with the decoder of its rows. The statement
+// prepares the decoder once for each definition, and each scan and write of
+// the statement, and each run of its subqueries, uses it.
+func (s *statement) table(t catalog.TableRef) access.Table {
+	p, ok := s.tables[t.Def]
+	if !ok {
+		p = access.Prepare(t)
+		s.tables[t.Def] = p
+	}
+	p.TableRef = t
+	return p
 }
 
 // run is a run of a statement, or of a subquery of it: the statement, and

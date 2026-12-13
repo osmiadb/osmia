@@ -1,7 +1,7 @@
 package exec
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -26,7 +26,7 @@ func (r *run) unnest(n *plan.Unnest, env *bind.Env, left []types.Value, out emit
 		} else {
 			row = []types.Value{e}
 		}
-		size := access.ValuesMemorySize(row)
+		size := account.ValuesMemorySize(row)
 		if err := r.acct.Pass(size); err != nil {
 			return err
 		}

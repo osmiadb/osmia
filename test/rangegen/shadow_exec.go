@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// ReadSource mirrors txn.ReadName (and TX_CONFLICT metadata / EXPLAIN columns).
+// ReadSource mirrors catalog.ReadName (and TX_CONFLICT metadata / EXPLAIN columns).
 type ReadSource struct {
 	Schema       string
 	Object       string

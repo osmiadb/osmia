@@ -206,7 +206,7 @@ func TestCheckSerialStateReportsARowThatTheSerialRunDoesNotWrite(t *testing.T) {
 	ops, commits, state := serialScript(t)
 	state.Tables = maps.Clone(state.Tables)
 	t0 := tableOf(t, state, "t0")
-	key, err := access.Table{Def: t0}.RowKey([]types.Value{types.Int64Value(1)})
+	key, err := access.Table{TableRef: catalog.TableRef{Def: t0}}.RowKey([]types.Value{types.Int64Value(1)})
 	if err != nil {
 		t.Fatal(err)
 	}

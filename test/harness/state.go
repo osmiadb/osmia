@@ -267,7 +267,7 @@ func ruleViolations(m Model) []Violation {
 			}
 		}
 		// Verify row_id_counter entries.
-		hasBitmap := access.HasBitmapIndexes(t)
+		hasBitmap := catalog.HasBitmapIndexes(t)
 		counters := map[string]uint64{}
 		for _, key := range within(keyspace.RowIdCounterGroupSpan(uint64(id))) {
 			if !hasBitmap {
@@ -483,7 +483,7 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 			s.entries[string(k)] = key
 		}
 	}
-	if access.HasBitmapIndexes(t) {
+	if catalog.HasBitmapIndexes(t) {
 		if rowID == 0 {
 			vs = append(vs, stateViolation("the row %x of the table %d has no internal row ID", key, t.ID))
 		} else {

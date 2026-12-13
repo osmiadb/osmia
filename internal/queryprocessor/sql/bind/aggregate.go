@@ -8,7 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -90,7 +90,7 @@ func (s *State) Add(v types.Value, env *Env) error {
 }
 
 // KeptBytes returns the size of the values of the argument that the state
-// keeps, when its call Keeps, and 0 otherwise: access.ValueMemorySize of the
+// keeps, when its call Keeps, and 0 otherwise: account.ValueMemorySize of the
 // value that min or max keeps, and 8 bytes for each value that percentile
 // keeps.
 func (s *State) KeptBytes() int {
@@ -393,4 +393,4 @@ func (s *extreme) add(v types.Value, env *Env) error {
 
 func (s *extreme) result() (types.Value, error) { return s.v, nil }
 
-func (s *extreme) keptBytes() int { return access.ValueMemorySize(s.v) }
+func (s *extreme) keptBytes() int { return account.ValueMemorySize(s.v) }

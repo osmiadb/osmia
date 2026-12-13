@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json/v2"
 	"fmt"
-	"github.com/osmiadb/osmia/internal/format/keyspace"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"maps"
 	"os"
 	"path/filepath"
@@ -13,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -125,15 +125,15 @@ func TestCheckRemovedKeysReportsAKeyOfADroppedTable(t *testing.T) {
 	dropC, recreate := commits[commitOf(t, commits, markerDropC)], commits[commitOf(t, commits, markerRecreateT0)]
 	c, oldT0 := droppedID(t, dropC), droppedID(t, recreate)
 	create := commits[commitOf(t, commits, 4)]
-	rowKey, rowValue := putIn(t, commits[commitOf(t, commits, markerInsertC)], access.RowSpan(c))
+	rowKey, rowValue := putIn(t, commits[commitOf(t, commits, markerInsertC)], catalog.RowSpan(c))
 	descriptor, descriptorValue := putIn(t, create, keySpan(catalog.DescriptorKey(c)))
 	name, nameValue := putIn(t, create, keySpan(catalog.NameKey(catalog.PublicID, "t1")))
-	oldRow, oldRowValue := putIn(t, commits[commitOf(t, commits, 2)], access.RowSpan(oldT0))
+	oldRow, oldRowValue := putIn(t, commits[commitOf(t, commits, 2)], catalog.RowSpan(oldT0))
 	oldName, err := catalog.EncodeNameTarget(catalog.NameTarget{Kind: catalog.KindTable, ID: oldT0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	spans := access.TableSpans(c)
+	spans := catalog.TableSpans(c)
 	droppedAt := fmt.Sprintf("which the committed entry at LSN %d dropped", dropC.LSN)
 	recreatedAt := fmt.Sprintf("which the committed entry at LSN %d dropped", recreate.LSN)
 	for _, tc := range []struct {
@@ -170,7 +170,7 @@ func TestCheckRemovedKeysReportsAKeyOfADroppedTable(t *testing.T) {
 func TestCheckRemovedKeysReadsOnlyTheEntriesUpToTheState(t *testing.T) {
 	_, commits, state, layers := dropScript(t)
 	d := commitOf(t, commits, markerDropC)
-	rowKey, rowValue := putIn(t, commits[commitOf(t, commits, markerInsertC)], access.RowSpan(droppedID(t, commits[d])))
+	rowKey, rowValue := putIn(t, commits[commitOf(t, commits, markerInsertC)], catalog.RowSpan(droppedID(t, commits[d])))
 	m := Model{Tables: maps.Clone(layers.Tables), Streams: layers.Streams}
 	m.Tables[rowKey] = rowValue
 	if vs := CheckRemovedKeys(commits, State{LSN: commits[d].LSN - 1}, m); len(vs) > 0 {
@@ -192,8 +192,8 @@ func TestCheckTransactionsReportsADropThatTheEntryDoesNotDo(t *testing.T) {
 	}{
 		{"a range", func(eff logentry.Mutation) bool {
 			r, ok := eff.(logentry.TableDeleteRange)
-			return ok && bytes.Equal(r.Lower, access.RowSpan(c).Start)
-		}, []string{fmt.Sprintf("does not delete the range [%x, %x) of its statements", access.RowSpan(c).Start, access.RowSpan(c).End)}},
+			return ok && bytes.Equal(r.Lower, catalog.RowSpan(c).Start)
+		}, []string{fmt.Sprintf("does not delete the range [%x, %x) of its statements", catalog.RowSpan(c).Start, catalog.RowSpan(c).End)}},
 		{"the descriptor", func(eff logentry.Mutation) bool {
 			k, ok := eff.(logentry.TableDelete)
 			return ok && bytes.Equal(k.Key, catalog.DescriptorKey(c))
@@ -222,9 +222,9 @@ func TestCheckTransactionsReportsARowOfNoTable(t *testing.T) {
 	ops, commits, _, _ := dropScript(t)
 	dropC := commitOf(t, commits, markerDropC)
 	c := droppedID(t, commits[dropC])
-	rowKey, rowValue := putIn(t, commits[commitOf(t, commits, markerInsertC)], access.RowSpan(c))
+	rowKey, rowValue := putIn(t, commits[commitOf(t, commits, markerInsertC)], catalog.RowSpan(c))
 	never := catalog.ObjectID(1 << 30)
-	neverKey := append(slices.Clone(access.RowSpan(never).Start), 0x80)
+	neverKey := append(slices.Clone(catalog.RowSpan(never).Start), 0x80)
 	// The last batch with a marker inserts into t0 after it is recreated.
 	last := commitOf(t, commits, markerInsertT0)
 	for _, tc := range []struct {
@@ -361,7 +361,7 @@ func TestCheckRemovedKeysStreamFalsification(t *testing.T) {
 		commitsDrop := []Commit{encode(t, 1, logentry.TableDelete{Key: catalog.DescriptorKey(catalog.ObjectID(streamID))})}
 		mDrop := Model{
 			Tables: map[string]string{
-				string(evKey):                                     "x",
+				string(evKey): "x",
 				string(keyspace.StreamShardStatsKey(uint64(streamID))): "x",
 				string(keyspace.StreamEndKey(uint64(streamID))):        "x",
 			},

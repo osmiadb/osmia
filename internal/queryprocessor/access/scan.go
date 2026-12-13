@@ -8,7 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 )
@@ -21,7 +21,7 @@ import (
 // holds a range for each combination of the values of those columns that
 // meet their conditions. A Range with no column holds every row.
 type Range struct {
-	Key     Key
+	Key     catalog.Key
 	Columns []Column
 }
 
@@ -70,8 +70,8 @@ type keyLayout interface {
 }
 
 // layout returns the layout of the keys of the key k of t.
-func (t Table) layout(k Key) (keyLayout, error) {
-	if k.Kind == PrimaryKey {
+func (t Table) layout(k catalog.Key) (keyLayout, error) {
+	if k.Kind == catalog.PrimaryKeyKind {
 		return rowKeys{t}, nil
 	}
 	return t.entryKeysOf(k)
@@ -150,7 +150,7 @@ func (r Range) ranges(t Table, acct *account.Statement, fn func(keyspace.Span) e
 
 func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn func(keyspace.Span) error) error {
 	if t.EveryTenant() {
-		if r.Key.Kind != PrimaryKey {
+		if r.Key.Kind != catalog.PrimaryKeyKind {
 			return fmt.Errorf("a read of the rows of every tenant of the table %d reads by the key %+v, and such a read reads by the primary key", t.Def.ID, r.Key)
 		}
 		all, err := keyspace.TableRowSpan(uint64(t.Def.ID), keyspace.AllTenants())
@@ -451,8 +451,8 @@ var errRecorded = errors.New("the range is recorded")
 // The scan passes each range after the first through the account acct, as
 // a turn of the loop over its ranges. Each read of the scan has the source
 // src, the read of the statement that the scan is.
-func Scan(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src txn.Source, fn func(row Row, size int) (bool, error)) error {
-	if r.Key.Kind != PrimaryKey {
+func Scan(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+	if r.Key.Kind != catalog.PrimaryKeyKind {
 		return scanEntries(tx, acct, t, r, cols, src, fn)
 	}
 	return scanKeys(tx, acct, t, r, src, func(key, value []byte) (bool, error) {
@@ -468,7 +468,7 @@ func Scan(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src txn
 // with each key and its value, as Scan does with each row. fn returns false
 // to stop the scan, which still adds each range of r to the reads of tx,
 // with the source src.
-func scanKeys(tx Txn, acct *account.Statement, t Table, r Range, src txn.Source, fn func(key, value []byte) (bool, error)) error {
+func scanKeys(tx Txn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
 	more, n := true, 0
 	return r.ranges(t, acct, func(s keyspace.Span) error {
 		if n++; n > 1 {
@@ -498,8 +498,8 @@ func scanKeys(tx Txn, acct *account.Statement, t Table, r Range, src txn.Source,
 
 // ScanReverse reads the rows of t in the ranges of r through tx in reverse key
 // order, across primary keys, unique constraints, indexes, and REF keys.
-func ScanReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.Source, fn func(row Row, size int) (bool, error)) error {
-	if r.Key.Kind != PrimaryKey {
+func ScanReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
+	if r.Key.Kind != catalog.PrimaryKeyKind {
 		return scanEntriesReverse(tx, acct, t, r, src, fn)
 	}
 	return scanKeysReverse(tx, acct, t, r, src, func(key, value []byte) (bool, error) {
@@ -511,7 +511,7 @@ func ScanReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src t
 	})
 }
 
-func scanKeysReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.Source, fn func(key, value []byte) (bool, error)) error {
+func scanKeysReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
 	more, n := true, 0
 	return r.rangesOrder(t, acct, true, func(s keyspace.Span) error {
 		if n++; n > 1 {

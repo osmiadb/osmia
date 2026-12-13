@@ -10,7 +10,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -442,7 +441,7 @@ func TestANodeStopsItsInputsWhenItsReceiverTakesNoMoreRow(t *testing.T) {
 // the statement.
 func TestASortHoldsItsRowsAndCountsThem(t *testing.T) {
 	keys := []bind.SortKey{{Value: slot(0), Desc: true}}
-	wantHeld := int64(3 * (access.SortRowOverhead + access.ValueSlotBytes + access.ValueSlotBytes))
+	wantHeld := int64(3 * (account.SortRowOverhead + account.ValueSlotBytes + account.ValueSlotBytes))
 	for _, c := range []struct {
 		store bool
 		want  []string

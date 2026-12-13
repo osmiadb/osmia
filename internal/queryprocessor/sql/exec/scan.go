@@ -5,9 +5,9 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -67,7 +67,7 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 			case len(vs) == 0:
 				return access.Range{}, false, nil
 			case len(vs) > 1:
-				if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 					return access.Range{}, false, err
 				}
 			}
@@ -135,7 +135,7 @@ func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func()
 	}
 	vs = buf.values[first:len(buf.values):len(buf.values)]
 	if len(xs) > 1 {
-		if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
+		if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 			return nil, false, err
 		}
 	}
@@ -147,7 +147,7 @@ func equalValues(xs []*bind.Expr, left []types.Value, env *bind.Env, acct func()
 // fixed expression fails at runtime (and the statement account has not failed),
 // that leaf falls back to access.BitmapAllRows so per-row WHERE evaluation
 // preserves short-circuit error semantics.
-func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource txn.Source, baseHasBM bool) (*access.BitmapExpr, error) {
+func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (*access.BitmapExpr, error) {
 	fallback := func(leaf *plan.BitmapExpr) (*access.BitmapExpr, error) {
 		if err := r.acct.Pass(0); err != nil {
 			return nil, err
@@ -190,7 +190,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			vs[i] = v
 		}
 		if len(vs) > 1 {
-			if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
+			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 				return nil, err
 			}
 		}
@@ -205,7 +205,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 			vs = append(vs, types.Null())
 		}
 		if len(vs) > 1 {
-			if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
+			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 				return nil, err
 			}
 		}
@@ -254,7 +254,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		}
 		vs := v.Elems()
 		if len(vs) > 1 {
-			if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
+			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 				return nil, err
 			}
 		}
@@ -277,7 +277,7 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		}, nil
 
 	case plan.BitmapLink:
-		hops := buildAccessLinkHops(e.Link.Hops)
+		hops := r.accessLinkHops(e.Link.Hops)
 		le := &access.BitmapLinkExpr{
 			Hops:   hops,
 			IsNull: e.Link.IsNull,
@@ -361,7 +361,7 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 				continue
 			}
 			if len(nonNull) > 1 {
-				if err := acct().Hold(access.ValuesMemorySize(nonNull)); err != nil {
+				if err := acct().Hold(account.ValuesMemorySize(nonNull)); err != nil {
 					return access.Range{}, false, false, false, err
 				}
 			}
@@ -383,7 +383,7 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 				continue
 			}
 			if len(vs) > 1 {
-				if err := acct().Hold(access.ValuesMemorySize(vs)); err != nil {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
 					return access.Range{}, false, false, false, err
 				}
 			}
@@ -425,7 +425,7 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 	return rng, empty, unknown, false, nil
 }
 
-func buildAccessLinkHops(hops []plan.PlannedLinkHop) []access.BitmapLinkHop {
+func (r *run) accessLinkHops(hops []plan.PlannedLinkHop) []access.BitmapLinkHop {
 	out := make([]access.BitmapLinkHop, len(hops))
 	for i, h := range hops {
 		cols := make([]access.LinkColumnAccess, len(h.Cols))
@@ -440,8 +440,8 @@ func buildAccessLinkHops(hops []plan.PlannedLinkHop) []access.BitmapLinkHop {
 		}
 		out[i] = access.BitmapLinkHop{
 			Link:           *h.Link,
-			Origin:         h.Origin.Table,
-			Target:         h.Target.Table,
+			Origin:         r.table(h.Origin.TableRef),
+			Target:         r.table(h.Target.TableRef),
 			PKPrefix:       h.PKPrefix,
 			PKSource:       h.PKSource,
 			Cols:           cols,
@@ -561,7 +561,7 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 	if err != nil {
 		return err
 	}
-	return access.Scan(tx, r.acct, s.Table.Table, rng, s.Columns, s, func(row access.Row, size int) (bool, error) {
+	return access.Scan(tx, r.acct, r.table(s.Table.TableRef), rng, s.Columns, s, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err
@@ -577,14 +577,14 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	}
 	bp := s.Bitmap
 	rowSource := bitmapRowSource(bp)
-	baseHasBM := access.HasBitmapIndexes(s.Table.Def)
+	baseHasBM := catalog.HasBitmapIndexes(s.Table.Def)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
 		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(bp.Where, clo, left, env, getAcct, rowSource, baseHasBM)
 		if err != nil || empty {
 			return err
 		}
-		hop := buildAccessLinkHops([]plan.PlannedLinkHop{clo.Hop})[0]
+		hop := r.accessLinkHops([]plan.PlannedLinkHop{clo.Hop})[0]
 		opts := access.CrossLinkPageOptions{
 			Hop:              hop,
 			OrderIndexID:     clo.OrderKey.ID,
@@ -601,7 +601,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			OrderSource:      clo.OrderSource,
 			RowSource:        rowSource,
 		}
-		_, err = access.ScanCrossLinkPage(tx, r.acct, s.Table.Table, opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
+		_, err = access.ScanCrossLinkPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
 			if err != nil || !more {
 				return access.PageStop, err
@@ -636,7 +636,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			RowSource:      oc.Source,
 			Columns:        s.Columns,
 		}
-		_, err = access.ScanBitmapPage(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (access.PageAction, error) {
+		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
 			if err != nil || !more {
 				return access.PageStop, err
@@ -676,7 +676,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			RowSource:      oc.Source,
 			Columns:        s.Columns,
 		}
-		_, err = access.ScanBitmapPage(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (access.PageAction, error) {
+		_, err = access.ScanBitmapPage(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (access.PageAction, error) {
 			more, err := fn(row, size)
 			if err != nil || !more {
 				return access.PageStop, err
@@ -695,7 +695,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	}
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
-	pkRangeVal := access.Range{Key: access.Key{Kind: access.PrimaryKey}}
+	pkRangeVal := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
 	if bp.OrderByPK {
 		pkRange, pkEmpty, rest := splitTopLevelPKRange(localWhere)
 		if pkEmpty {
@@ -727,7 +727,7 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		RowSource:   rowSource,
 		Columns:     s.Columns,
 	}
-	return access.ScanBitmap(tx, r.acct, s.Table.Table, opts, func(row access.Row, size int) (bool, error) {
+	return access.ScanBitmap(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)
 		if err != nil || !more {
 			return false, err

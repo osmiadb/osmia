@@ -16,14 +16,14 @@ import (
 
 func TestARowDecodesToTheValuesThatWereEncoded(t *testing.T) {
 	r := rand.New(rand.NewPCG(seed, 1))
-	for _, tbl := range []Table{accounts(t, 5), composite(t, 0x1234), gaps(math.MaxUint64), accounts(t, 5).Prepare(), composite(t, 0x1234).Prepare(), gaps(math.MaxUint64).Prepare()} {
+	for _, tbl := range []Table{accounts(t, 5), composite(t, 0x1234), gaps(math.MaxUint64), Prepare(accounts(t, 5).TableRef), Prepare(composite(t, 0x1234).TableRef), Prepare(gaps(math.MaxUint64).TableRef)} {
 		for range 500 {
 			row := randomRow(r, tbl)
 			key, value, err := tbl.EncodeRow(row)
 			if err != nil {
 				t.Fatalf("table %d: EncodeRow: %v", tbl.Def.ID, err)
 			}
-			if !RowSpan(tbl.Def.ID).Contains(key) {
+			if !catalog.RowSpan(tbl.Def.ID).Contains(key) {
 				t.Errorf("table %d: the key %x is not in the span of the rows of the table", tbl.Def.ID, key)
 			}
 			got, err := tbl.DecodeRow(key, value)
@@ -114,8 +114,8 @@ func TestTheSpanOfTheFirstValuesOfAPrimaryKeyHoldsTheRowsThatBeginWithThem(t *te
 			}
 		}
 	}
-	if all, err := tbl.keySpan(nil); err != nil || !bytes.Equal(all.Start, RowSpan(5).Start) || !bytes.Equal(all.End, RowSpan(5).End) {
-		t.Errorf("keySpan(nil) = [%x, %x), %v, want the span of the rows [%x, %x)", all.Start, all.End, err, RowSpan(5).Start, RowSpan(5).End)
+	if all, err := tbl.keySpan(nil); err != nil || !bytes.Equal(all.Start, catalog.RowSpan(5).Start) || !bytes.Equal(all.End, catalog.RowSpan(5).End) {
+		t.Errorf("keySpan(nil) = [%x, %x), %v, want the span of the rows [%x, %x)", all.Start, all.End, err, catalog.RowSpan(5).Start, catalog.RowSpan(5).End)
 	}
 }
 
@@ -223,7 +223,7 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 		t.Fatalf("RowKey: %v", err)
 	}
 	cValue := join(field(4, 0), field(5, 0))
-	prefix := RowSpan(6).Start
+	prefix := catalog.RowSpan(6).Start
 	// rawKey returns the key of a row of the table 6 with the values, which
 	// need not fit the columns of the primary key.
 	rawKey := func(values ...keyspace.Value) []byte {
@@ -237,7 +237,7 @@ func TestDecodeRowRefusesBytesThatEncodeRowDoesNotWrite(t *testing.T) {
 	one := rawKey(keyspace.String("a"), keyspace.Bool(true), keyspace.Int64(1))[len(aTrue):]
 	for name, k := range map[string][]byte{
 		"a key of another kind":                   catalog.DescriptorKey(6),
-		"a key of another table":                  append(RowSpan(7).Start, cKey[len(prefix):]...),
+		"a key of another table":                  append(catalog.RowSpan(7).Start, cKey[len(prefix):]...),
 		"a key with a byte after the primary key": append(slices.Clone(cKey), 0),
 		"a key that ends in the primary key":      cKey[:len(cKey)-1],
 		"a key with no primary key":               prefix,

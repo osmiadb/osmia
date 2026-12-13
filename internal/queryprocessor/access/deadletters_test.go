@@ -69,13 +69,13 @@ func dlqStream(t *testing.T, tx *streamMemTxn, kt keyspace.Tenant, base uint64, 
 
 // newDLQTxn returns a transaction with the DLQ of dlqStream for each tenant
 // of kts, the first at the positions from 100, and the DLQ.
-func newDLQTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (schedMemTxn, DeadLetters) {
+func newDLQTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (schedMemTxn, catalog.DeadLetters) {
 	t.Helper()
 	tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
 	for i, kt := range kts {
 		dlqStream(t, tx, kt, 100*uint64(i+1), payloadBytes)
 	}
-	return schedMemTxn{tx}, DeadLetters{Consumer: &catalog.Consumer{ID: dlqConsumerID, Stream: pageStreamID}}
+	return schedMemTxn{tx}, catalog.DeadLetters{Consumer: &catalog.Consumer{ID: dlqConsumerID, Stream: pageStreamID}}
 }
 
 // An event of a DLQ has the columns of an event of a Stream, with the
@@ -96,19 +96,19 @@ func TestAnEventOfTheDLQHasTheColumnsOfItsKeyAndValue(t *testing.T) {
 	}
 	var order []uint64
 	for _, v := range rows {
-		seq := v[SeqColumn].AsUint64()
+		seq := v[catalog.SeqColumn].AsUint64()
 		order = append(order, seq)
-		if len(v) != len(DeadLetterColumns()) || v[EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || v[VisibleAtColumn].AsTimestamp().Micros() != int64(seq)*200 ||
-			v[TenantColumn].AsString() != "acme" || v[DeadLetteredAtColumn].AsTimestamp().Micros() != dlqAt[seq] ||
-			v[DeliverCountColumn].AsUint64() != seq || v[RedriveCountColumn].AsUint64() != 2*seq {
+		if len(v) != len(catalog.DeadLetterColumns()) || v[catalog.EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || v[catalog.VisibleAtColumn].AsTimestamp().Micros() != int64(seq)*200 ||
+			v[catalog.TenantColumn].AsString() != "acme" || v[catalog.DeadLetteredAtColumn].AsTimestamp().Micros() != dlqAt[seq] ||
+			v[catalog.DeliverCountColumn].AsUint64() != seq || v[catalog.RedriveCountColumn].AsUint64() != 2*seq {
 			t.Errorf("the event %d = %v, want the times, the tenant, and the counts of its key and value", seq, v)
 		}
 		reason, lastError := "TERM", types.Null()
 		if seq%2 == 0 {
 			reason, lastError = "MAX_DELIVER", types.StringValue(fmt.Sprintf("r%d", seq))
 		}
-		if v[DeadLetterReasonColumn].AsString() != reason || !types.Identical(v[LastErrorColumn], lastError) {
-			t.Errorf("the event %d has the reason %v and the last error %v, want %s and %v", seq, v[DeadLetterReasonColumn], v[LastErrorColumn], reason, lastError)
+		if v[catalog.DeadLetterReasonColumn].AsString() != reason || !types.Identical(v[catalog.LastErrorColumn], lastError) {
+			t.Errorf("the event %d has the reason %v and the last error %v, want %s and %v", seq, v[catalog.DeadLetterReasonColumn], v[catalog.LastErrorColumn], reason, lastError)
 		}
 	}
 	if !slices.Equal(order, dlqOrder) {
@@ -132,10 +132,10 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 	var got []string
 	err := ScanDeadLetters(tx, nil, pageStatement(t), d, true, keyspace.Tenant{}, func(values []types.Value) error {
 		tn := "NULL"
-		if v := values[TenantColumn]; !v.IsNull() {
+		if v := values[catalog.TenantColumn]; !v.IsNull() {
 			tn = v.AsString()
 		}
-		got = append(got, fmt.Sprintf("%s/%d", tn, values[SeqColumn].AsUint64()))
+		got = append(got, fmt.Sprintf("%s/%d", tn, values[catalog.SeqColumn].AsUint64()))
 		return nil
 	})
 	if err != nil {
@@ -152,11 +152,11 @@ func TestScanDeadLettersReadsEveryTenantWithEventsInTheDLQ(t *testing.T) {
 // dlqPageOf reads a page of the DLQ of kt with ScanDeadLetterPage, ending it
 // with a lookahead after size events, and returns the sequence numbers of
 // the events that fn got.
-func dlqPageOf(t *testing.T, tx schedMemTxn, d DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, size int) ([]uint64, PageScanResult) {
+func dlqPageOf(t *testing.T, tx schedMemTxn, d catalog.DeadLetters, kt keyspace.Tenant, opts DeadLetterPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
 	res, err := ScanDeadLetterPage(tx, nil, pageStatement(t), d, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
-		got = append(got, values[SeqColumn].AsUint64())
+		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
 		}

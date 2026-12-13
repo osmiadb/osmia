@@ -7,16 +7,17 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The unique constraint of docs that a scan can read by, with the positions of
 // its columns in the table.
 var docKeys = []struct {
-	key  Key
+	key  catalog.Key
 	cols []int
 }{
-	{Key{UniqueKey, 2}, []int{2, 1}},
+	{catalog.Key{Kind: catalog.UniqueKeyKind, ID: 2}, []int{2, 1}},
 }
 
 // compareValues compares two values of a column of docs that are not NULL:
@@ -181,20 +182,20 @@ func TestAScanOfABrokenKeyFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	pass := func(Row, int) (bool, error) { return true, nil }
-	byUnique := Range{Key: Key{UniqueKey, 2}, Columns: []Column{{Equal: [][]types.Value{{types.Int64Value(0)}}}}}
+	byUnique := Range{Key: catalog.Key{Kind: catalog.UniqueKeyKind, ID: 2}, Columns: []Column{{Equal: [][]types.Value{{types.Int64Value(0)}}}}}
 	if err := Scan(m, statement(t), tbl, byUnique, nil, nil, pass); err != nil {
 		t.Fatalf("the scan by the unique constraint of a row = %v, want nil", err)
 	}
 	for name, r := range map[string]Range{
-		"an index key (not supported by Scan)":             {Key: Key{IndexKey, 1}},
-		"a unique constraint that the table does not have": {Key: Key{UniqueKey, 9}},
+		"an index key (not supported by Scan)":             {Key: catalog.Key{Kind: catalog.IndexKeyKind, ID: 1}},
+		"a unique constraint that the table does not have": {Key: catalog.Key{Kind: catalog.UniqueKeyKind, ID: 9}},
 	} {
 		if err := Scan(m, statement(t), tbl, r, nil, nil, pass); err == nil {
 			t.Errorf("the scan by %s = nil, want an error", name)
 		}
 	}
 	every := docs(t, 9, true)
-	if err := Scan(m, statement(t), every, Range{Key: Key{UniqueKey, 2}}, nil, nil, pass); err == nil {
+	if err := Scan(m, statement(t), every, Range{Key: catalog.Key{Kind: catalog.UniqueKeyKind, ID: 2}}, nil, nil, pass); err == nil {
 		t.Errorf("the scan of every tenant by a unique constraint = nil, want an error")
 	}
 	key, err := tbl.RowKey([]types.Value{types.Int64Value(1)})

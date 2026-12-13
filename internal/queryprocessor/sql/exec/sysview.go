@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -37,7 +37,7 @@ func (r *run) systemView(n *plan.SystemView, _ *bind.Env, _ []types.Value, out e
 		c.SystemLookup = sl.SystemLookup(ctx, r.tx.Tenant(), r.tx.LookupRange)
 	}
 	err := sysview.Read(n.View, c, func(row []types.Value) error {
-		size := access.ValuesMemorySize(row)
+		size := account.ValuesMemorySize(row)
 		if err := r.acct.Pass(size); err != nil {
 			return err
 		}

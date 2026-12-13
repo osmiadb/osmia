@@ -239,7 +239,7 @@ func probeCatalogConvergence(
 			oldTbl, okOld := oldDesc.(*catalog.Table)
 			newTbl, okNew := newDesc.(*catalog.Table)
 			if okOld && okNew {
-				dropped, derr := access.DroppedSpans(oldTbl, newTbl)
+				dropped, derr := catalog.DroppedSpans(oldTbl, newTbl)
 				if derr != nil {
 					vs = append(vs, shardViolation("SH-3", "compute dropped spans for altered table %d on shard %q: %v", newTbl.ID, sid, derr))
 					continue
@@ -279,7 +279,7 @@ func checkDroppedObjectAbsent(v *statemachine.View, sid string, d catalog.Descri
 	var vs []Violation
 	switch obj := d.(type) {
 	case *catalog.Table:
-		for _, sp := range access.TableSpans(obj.ID) {
+		for _, sp := range catalog.TableSpans(obj.ID) {
 			has, err := viewHasKeyInSpan(v, sp)
 			if err != nil {
 				vs = append(vs, shardViolation("SH-3", "scan dropped table %d span on shard %q: %v", obj.ID, sid, err))

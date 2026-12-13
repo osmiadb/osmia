@@ -6,7 +6,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 )
 
 // SystemView is the source of an item of FROM that names a view of the
@@ -29,7 +28,7 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	if !ok {
 		return nil, notFound("table", catalog.SystemName+"."+object)
 	}
-	if !sysview.Built(v) {
+	if !catalog.SystemViewBuilt(v) {
 		return nil, notBuilt("this server does not build the view " + v.String())
 	}
 	if v.Access() == systemviews.AccessTenant {

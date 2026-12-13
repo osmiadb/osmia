@@ -1,7 +1,7 @@
 package plan
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 )
 
@@ -13,7 +13,7 @@ import (
 // source, and a conflict on them names no read.
 
 // DeadLetterScan gives the events of the DLQ of a Consumer, each with the
-// columns of access.DeadLetterColumns.
+// columns of catalog.DeadLetterColumns.
 type DeadLetterScan struct {
 	Source bind.DeadLetters
 	// Pinned is true when WHERE makes a read of every tenant a read of one
@@ -28,7 +28,7 @@ type DeadLetterScan struct {
 func (*DeadLetterScan) Inputs() []Node { return nil }
 
 // Width returns the number of the columns of the events of a DLQ.
-func (*DeadLetterScan) Width() int { return len(access.DeadLetterColumns()) }
+func (*DeadLetterScan) Width() int { return len(catalog.DeadLetterColumns()) }
 
 func init() {
 	registerSource(func(s *bind.DeadLetters, _ bind.FromItem, at Place, ctx fromContext) Node {
@@ -57,9 +57,9 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 	p := &DeadLetterPage{Scan: s, AtKey: -1, IDKey: -1}
 	for k, key := range order {
 		switch slot := key.Value.Slot; {
-		case slot == access.DeadLetteredAtColumn && p.AtKey < 0:
+		case slot == catalog.DeadLetteredAtColumn && p.AtKey < 0:
 			p.AtKey = k
-		case slot == access.EventIDColumn && p.IDKey < 0:
+		case slot == catalog.EventIDColumn && p.IDKey < 0:
 			p.IDKey = k
 		}
 	}
@@ -73,11 +73,11 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 	var keys []bind.SortKey
 	for _, k := range order {
-		if k.Value.Slot != access.TenantColumn {
+		if k.Value.Slot != catalog.TenantColumn {
 			keys = append(keys, k)
 		}
 	}
-	index := []int{access.DeadLetteredAtColumn, access.EventIDColumn}
+	index := []int{catalog.DeadLetteredAtColumn, catalog.EventIDColumn}
 	if len(keys) != len(index) {
 		return NoKeyOrder
 	}
@@ -121,6 +121,6 @@ func (*DeleteDeadLetters) planned() {}
 
 // deadLetterMatch returns the read of the bound match m.
 func deadLetterMatch(m bind.DeadLetterMatch) DeadLetterMatch {
-	lower, upper := streamBounds(terms(m.Where), Place{}, access.DeadLetteredAtColumn)
+	lower, upper := streamBounds(terms(m.Where), Place{}, catalog.DeadLetteredAtColumn)
 	return DeadLetterMatch{DeadLetterMatch: m, Lower: lower, Upper: upper}
 }

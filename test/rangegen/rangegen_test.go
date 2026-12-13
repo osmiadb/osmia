@@ -640,7 +640,7 @@ func rangesOverlap(aLo, aHi, bLo, bHi []byte) bool {
 	return true
 }
 
-func readNameToMeta(n txn.ReadName, step int) map[string]string {
+func readNameToMeta(n catalog.ReadName, step int) map[string]string {
 	m := map[string]string{
 		"objectType":   "table",
 		"objectName":   n.Schema + "." + n.Object,

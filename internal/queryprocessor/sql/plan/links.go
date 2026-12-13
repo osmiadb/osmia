@@ -3,12 +3,12 @@ package plan
 import (
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
 // setsKey reports whether SET of a statement that changes rows of t, with
 // the columns at targets, changes their primary keys or tenant column.
-func setsKey(t access.Table, targets []int) bool {
+func setsKey(t catalog.TableRef, targets []int) bool {
 	return slices.ContainsFunc(targets, func(pos int) bool {
 		id := t.Def.Columns[pos].ID
 		return slices.Contains(t.Def.PrimaryKey.Columns, id) || (t.Def.HasTenant() && id == t.Def.TenantColumn)
@@ -22,22 +22,22 @@ func setsKey(t access.Table, targets []int) bool {
 // the table, the read of the rows that point to a removed row. A check
 // reads whatever the rows are, so the reads depend only on the statement.
 func checkReads(p Plan) []Read {
-	var t access.Table
+	var t catalog.TableRef
 	var writes, removes bool
 	var updateTargets []int
 	switch p := p.(type) {
 	case *Insert:
-		t, writes = p.Table.Table, true
+		t, writes = p.Table.TableRef, true
 		if c := p.OnConflict; c != nil && c.Update != nil {
 			removes = setsKey(t, c.Update.Targets)
 		}
 	case *Update:
-		t = p.Scan.Table.Table
+		t = p.Scan.Table.TableRef
 		updateTargets = p.Targets
 		writes = true
 		removes = setsKey(t, p.Targets)
 	case *Delete:
-		t, removes = p.Scan.Table.Table, true
+		t, removes = p.Scan.Table.TableRef, true
 	default:
 		return nil
 	}

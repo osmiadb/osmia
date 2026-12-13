@@ -240,7 +240,7 @@ func rowSpanOf(t *testing.T, commits []Commit, name string) keyspace.Span {
 	if !ok {
 		t.Fatalf("the commits have no table %s", name)
 	}
-	return access.RowSpan(id)
+	return catalog.RowSpan(id)
 }
 
 // editEntry returns c with the mutations of its entry changed by edit.
@@ -1039,7 +1039,7 @@ func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
 	tbl := tableOf(t, m, "t0")
 	descKey := string(catalog.DescriptorKey(tbl.ID))
 	nameKey := string(catalog.NameKey(catalog.PublicID, "t0"))
-	rowSpan := access.RowSpan(tbl.ID)
+	rowSpan := catalog.RowSpan(tbl.ID)
 	var rowKey, rowVal string
 	for k, v := range m.Tables {
 		if rowSpan.Contains([]byte(k)) {
@@ -1212,7 +1212,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	idxPurge := commitOf(t, commits, mPurge)
 	idxDrop := len(commits) - 1
 
-	bmRowSpan := access.RowSpan(bmDef.ID)
+	bmRowSpan := catalog.RowSpan(bmDef.ID)
 	bmCtrKey, err := keyspace.RowIdCounterKey(uint64(bmDef.ID), keyspace.NoTenant())
 	if err != nil {
 		t.Fatal(err)
@@ -1255,13 +1255,13 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 
 	// Read row_id of row 1 and row 2 from op 1.
 	rowIDOf := func(c Commit, pk int64) uint64 {
-		rk, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(pk)})
+		rk, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(pk)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, m := range effectsOf(t, c) {
 			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, rk) {
-				_, rid, err := access.Table{Def: bmDef}.DecodeRowWithID(p.Key, p.Value)
+				_, rid, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1282,11 +1282,11 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 				if !ok || !bytes.Equal(p.Key, oldRowKey) {
 					continue
 				}
-				vals, _, err := access.Table{Def: bmDef}.DecodeRowWithID(p.Key, p.Value)
+				vals, _, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.DecodeRowWithID(p.Key, p.Value)
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, newVal, err := access.Table{Def: bmDef}.EncodeRowWithID(vals, newRID)
+				_, newVal, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.EncodeRowWithID(vals, newRID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1414,7 +1414,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("reused row_id after DELETE", func(t *testing.T) {
-		rk3, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(3)})
+		rk3, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(3)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1424,7 +1424,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("reused row_id after TRUNCATE", func(t *testing.T) {
-		rk4, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(4)})
+		rk4, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(4)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1443,7 +1443,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	})
 
 	t.Run("PK-moving UPDATE changes row_id", func(t *testing.T) {
-		rk11, err := access.Table{Def: bmDef}.RowKey([]types.Value{types.Int64Value(11)})
+		rk11, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(11)})
 		if err != nil {
 			t.Fatal(err)
 		}

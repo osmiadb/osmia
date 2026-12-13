@@ -402,7 +402,7 @@ func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
 				Step:   lu.step,
 				InStep: lu.step >= 0,
 				Named:  true,
-				Name: ReadName{
+				Name: catalog.ReadName{
 					Definition: true,
 					ObjectType: "link",
 					Object:     lu.tableShort + "." + lu.linkName,
@@ -414,7 +414,7 @@ func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
 				Step:   lu.step,
 				InStep: lu.step >= 0,
 				Named:  true,
-				Name: ReadName{
+				Name: catalog.ReadName{
 					Definition: true,
 					ObjectType: "link",
 					Object:     lu.tableShort + "." + lu.linkName,

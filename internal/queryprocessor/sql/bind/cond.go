@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -544,7 +544,7 @@ func (b *binder) compileConcat(e *syntax.Chain, sc *scope, want expect) (*Expr, 
 				}
 				size += len(parts[i])
 				if i > 0 {
-					if err := checkComputed(access.BytesMemorySize(size), "the operator || before the operand", e.Terms[i].Pos()); err != nil {
+					if err := checkComputed(account.BytesMemorySize(size), "the operator || before the operand", e.Terms[i].Pos()); err != nil {
 						return types.Value{}, err
 					}
 				}

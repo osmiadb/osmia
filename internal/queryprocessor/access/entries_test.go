@@ -48,7 +48,7 @@ func docs(t testing.TB, id catalog.ObjectID, tenanted bool) Table {
 	if _, err := catalog.EncodeDescriptor(tbl); err != nil {
 		t.Fatal(err)
 	}
-	return Table{Def: tbl, Name: "public.docs"}
+	return Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.docs"}}
 }
 
 // docRow returns a row of docs from r, with values from small sets, so that

@@ -22,7 +22,7 @@ func TestTheSpansOfATableBeginWithTheTagOfTheirKindAndTheTableID(t *testing.T) {
 		t.Errorf("the key of a row %x is a key of the kind %q, want %q", row, got.Name(), keys.TableRow.Name())
 	}
 	for i, kind := range []keys.Kind{keys.TableRow, keys.IndexEntry, keys.UniqueEntry, keys.RowIdMap, keys.AutoIncrement, keys.RowIdCounter} {
-		s := TableSpans(9)[i]
+		s := catalog.TableSpans(9)[i]
 		if got, id, ok := keyspace.GroupID(s.Start); !ok || got != kind || id != 9 {
 			t.Errorf("the span %d of the table 9 starts at %x, of the kind %q and the ID %d, want %q and 9", i, s.Start, got.Name(), id, kind.Name())
 		}
@@ -76,11 +76,11 @@ func TestTheSpansOfATableHoldOnlyTheKeysOfThatTable(t *testing.T) {
 		}
 		tableKeys[5] = append(tableKeys[5], rowIDCounter)
 		for _, a := range tables {
-			spans := TableSpans(a)
+			spans := catalog.TableSpans(a)
 			if len(spans) != 6 {
 				t.Fatalf("TableSpans(%d) has %d spans, want 6", a, len(spans))
 			}
-			if got := RowSpan(a); !bytes.Equal(got.Start, spans[0].Start) || !bytes.Equal(got.End, spans[0].End) {
+			if got := catalog.RowSpan(a); !bytes.Equal(got.Start, spans[0].Start) || !bytes.Equal(got.End, spans[0].End) {
 				t.Errorf("RowSpan(%d) = [%x, %x), and the span of the rows of TableSpans is [%x, %x)", a, got.Start, got.End, spans[0].Start, spans[0].End)
 			}
 			for i, s := range spans {

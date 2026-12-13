@@ -270,7 +270,7 @@ func (q *queryRead) readView(shared bool, fn func(v View) error) error {
 
 // Get returns the value at key: a query records no read, so it has no use
 // for the source of the read.
-func (q *queryRead) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return q.get(key) }
+func (q *queryRead) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { return q.get(key) }
 
 // get returns the value at key.
 func (q *queryRead) get(key []byte) (value []byte, found bool, err error) {
@@ -307,16 +307,16 @@ func (q *queryRead) LookupRangeReverse(lower, upper []byte, fn func(key, value [
 }
 
 // RecordReadRange is a no-op because a query records no read.
-func (q *queryRead) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
+func (q *queryRead) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
 
 // RecordReadKey is a no-op because a query records no read.
-func (q *queryRead) RecordReadKey(txn.Source, []byte) error { return nil }
+func (q *queryRead) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
 
 // Scan calls fn with each key from lower up to upper and its value. It reads
 // the keys in chunks, and calls fn for the keys of a chunk after it has
 // read the chunk. A query records no read, so it has no use for the source
 // of the read.
-func (q *queryRead) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (q *queryRead) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := q.isSharedKey(lower)
 	if err != nil {
 		return err
@@ -326,7 +326,7 @@ func (q *queryRead) Scan(_ txn.Source, lower, upper []byte, fn func(key, value [
 
 // ScanReverse calls fn with each key from lower up to upper and its value, in
 // reverse key order, chunked by queryChunkKeys and queryChunkBytes.
-func (q *queryRead) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (q *queryRead) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := q.isSharedKey(lower)
 	if err != nil {
 		return err
@@ -490,7 +490,7 @@ func (c *queryCursor) cursorFor(shared bool, v View) (txn.Cursor, error) {
 
 // Scan calls fn with each key from lower up to upper and its value, as
 // queryRead.Scan does.
-func (c *queryCursor) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *queryCursor) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := c.q.isSharedKey(lower)
 	if err != nil {
 		return err
@@ -500,7 +500,7 @@ func (c *queryCursor) Scan(_ txn.Source, lower, upper []byte, fn func(key, value
 
 // ScanReverse calls fn with each key from lower up to upper and its value, in
 // reverse key order, as queryRead.ScanReverse does.
-func (c *queryCursor) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *queryCursor) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	shared, err := c.q.isSharedKey(lower)
 	if err != nil {
 		return err

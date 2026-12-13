@@ -141,11 +141,11 @@ func conflictRead(r txn.Conflicted) string {
 	switch n.KeyType {
 	case "":
 		return "the definition of " + table
-	case access.KeyTypePrimaryKey:
+	case catalog.KeyTypePrimaryKey:
 		return "the read of " + table + " by its primary key"
-	case access.KeyTypeUnique:
+	case catalog.KeyTypeUnique:
 		return "the read of " + table + " by the unique constraint " + n.KeyName
-	case access.KeyTypeIndex:
+	case catalog.KeyTypeIndex:
 		return "the read of " + table + " by the index " + n.KeyName
 	}
 	return "the read of " + table

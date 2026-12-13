@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -127,7 +126,7 @@ func TestScanBitmapOrderByDoesNotPreallocateFullCardinalityBeforeHold(t *testing
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	err = ScanBitmap(tx, acct, Table{Def: tbl}, BitmapScanOptions{
+	err = ScanBitmap(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapScanOptions{
 		Where:   &BitmapExpr{Kind: BitmapEq, IndexID: uint32(idxA), Value: types.Int64Value(1)},
 		OrderBy: []BitmapOrderCol{{IndexID: uint32(idxB)}},
 	}, func(Row, int) (bool, error) { return true, nil })
@@ -179,7 +178,7 @@ func TestScanBitmapPageTieGroupDoesNotPreallocateBeforeHold(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	_, err := ScanBitmapPage(tx, acct, Table{Def: tbl}, BitmapPageOptions{
+	_, err := ScanBitmapPage(tx, acct, Table{TableRef: catalog.TableRef{Def: tbl}}, BitmapPageOptions{
 		OrderIndexID: uint32(idxA),
 		ScanLimit:    PageScanNoLimit,
 		Columns:      []int{1}, // covering (a only) -> byRowID=true
@@ -212,18 +211,18 @@ func newQuietTxn(m *bitmapMemTxn) *quietTxn {
 	return &quietTxn{bitmapMemTxn: m, sorted: slices.Sorted(maps.Keys(m.keys))}
 }
 
-func (q *quietTxn) Get(_ txn.Source, key []byte) ([]byte, bool, error) { return q.Lookup(key) }
+func (q *quietTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) { return q.Lookup(key) }
 
 func (q *quietTxn) Lookup(key []byte) ([]byte, bool, error) {
 	v, ok := q.keys[string(key)]
 	return bytes.Clone(v), ok, nil
 }
 
-func (q *quietTxn) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (q *quietTxn) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return q.LookupRange(lower, upper, fn)
 }
 
-func (q *quietTxn) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (q *quietTxn) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return q.LookupRangeReverse(lower, upper, fn)
 }
 
@@ -252,8 +251,8 @@ func (q *quietTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []
 	return nil
 }
 
-func (q *quietTxn) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
-func (q *quietTxn) RecordReadKey(txn.Source, []byte) error           { return nil }
+func (q *quietTxn) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
+func (q *quietTxn) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
 
 // liveHeap returns the live heap of the process after a full collection.
 func liveHeap() uint64 {
@@ -309,7 +308,7 @@ func heldAmplification(t *testing.T, n int, hold func(i int, next func()) int64)
 func TestBitmapOperatorsHeapAmplificationAndZeroLeak(t *testing.T) {
 	tbl, idxA, idxB := bitmapMemoryTestTable(t)
 	m := newBitmapMemTxn()
-	at := Table{Def: tbl}
+	at := Table{TableRef: catalog.TableRef{Def: tbl}}
 
 	// Insert 3,000 rows with interleaved values so bitmaps stay non-trivial
 	// (array/bitset containers) and form a large tie group on a = 0.

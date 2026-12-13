@@ -6,9 +6,9 @@
 // The type handlers has one method for each view of the list, which returns
 // the reader of the view, or nil for a view that this server does not
 // build. A view added to the list does not compile until its method exists.
-// Built tells bind whether a statement can name a view, so a statement on a
-// view that the server does not build fails with UNIMPLEMENTED before it
-// runs.
+// catalog.SystemViewBuilt tells bind whether a statement can name a view,
+// so a statement on a view that the server does not build fails with
+// UNIMPLEMENTED before it runs. It names the views that have a reader here.
 //
 // A reader reads in a Context: the catalog and the keys as the statement
 // reads them, at the snapshot of its transaction, with the writes of the
@@ -114,12 +114,9 @@ type Reader = systemviews.Reader[*Context, []types.Value]
 // views holds the reader of each view.
 var views = systemviews.NewTable[*Context, types.Value](handlers{})
 
-// Built reports whether this server reads the view v.
-func Built(v systemviews.View) bool { return views.Of(v) != nil }
-
 // Read calls yield with each row of the view v that the context c sees, as
 // its values in the order of the columns of v. It stops at the first error
-// of yield, and returns it. v is a view that Built reports.
+// of yield, and returns it. v is a view that catalog.SystemViewBuilt reports.
 func Read(v systemviews.View, c *Context, yield func(row []types.Value) error) error {
 	r := views.Of(v)
 	if r == nil {

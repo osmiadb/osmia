@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -44,13 +45,13 @@ type cursorTxn struct {
 
 // Scan calls fn with each key from lower up to upper and its value, as the
 // Scan of the Txn does, through the cursor.
-func (t *cursorTxn) Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (t *cursorTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return t.c.Scan(src, lower, upper, fn)
 }
 
 // ScanReverse calls fn with each key from lower up to upper and its value, in
 // reverse key order, through the cursor.
-func (t *cursorTxn) ScanReverse(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (t *cursorTxn) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return t.c.ScanReverse(src, lower, upper, fn)
 }
 

@@ -9,7 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -77,12 +77,12 @@ func caseGrowth(n int) int { return n + n/2 }
 // s, so mapCase checks its size before it builds it, as the value that what
 // at the offset pos computes.
 func mapCase(s string, to func(rune) rune, what string, pos int) (string, error) {
-	if access.BytesMemorySize(caseGrowth(len(s))) > computedMax {
+	if account.BytesMemorySize(caseGrowth(len(s))) > computedMax {
 		n := 0
 		for _, r := range s {
 			n += utf8.RuneLen(to(r))
 		}
-		if err := checkComputed(access.BytesMemorySize(n), what, pos); err != nil {
+		if err := checkComputed(account.BytesMemorySize(n), what, pos); err != nil {
 			return "", err
 		}
 	}

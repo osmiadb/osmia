@@ -587,7 +587,7 @@ type metaBindView struct {
 	mv *MultiView
 }
 
-func (b *metaBindView) Get(_ txn.Source, key []byte) ([]byte, bool, error) {
+func (b *metaBindView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return b.mv.metaGet(key)
 }
 func (b *metaBindView) Lookup(key []byte) ([]byte, bool, error) { return b.mv.metaGet(key) }
@@ -595,10 +595,10 @@ func (b *metaBindView) Catalog() catalog.Reader                 { return b.mv.Ca
 func (b *metaBindView) SnapshotCatalog() catalog.Reader         { return b.mv.Catalog() }
 func (b *metaBindView) Tenant() tenant.ID                       { return b.mv.Tenant() }
 func (b *metaBindView) Time() time.Time                         { return b.mv.Time() }
-func (b *metaBindView) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (b *metaBindView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return b.mv.scanSingle(b.mv.meta, lower, upper, fn)
 }
-func (b *metaBindView) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (b *metaBindView) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return b.mv.scanSingleReverse(b.mv.meta, lower, upper, fn)
 }
 func (b *metaBindView) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -607,20 +607,20 @@ func (b *metaBindView) LookupRange(lower, upper []byte, fn func(key, value []byt
 func (b *metaBindView) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
 	return b.ScanReverse(nil, lower, upper, fn)
 }
-func (b *metaBindView) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
-func (b *metaBindView) RecordReadKey(txn.Source, []byte) error           { return nil }
-func (b *metaBindView) Cursor() (txn.ReadCursor, error)                  { return b.mv.Cursor() }
-func (b *metaBindView) Put([]byte, []byte)                               { b.mv.wroteOnce() }
-func (b *metaBindView) Delete([]byte)                                    { b.mv.wroteOnce() }
-func (b *metaBindView) PutRow([]byte, []byte, txn.Rows)                  { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRow([]byte, txn.Rows)                       { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRange([]byte, []byte)                       { b.mv.wroteOnce() }
-func (b *metaBindView) DeleteRanges(txn.Ranges) error                    { b.mv.wroteOnce(); return b.mv.wrote() }
-func (b *metaBindView) Wrote([]byte) bool                                { return false }
-func (b *metaBindView) Require(txn.Precondition)                         { b.mv.wroteOnce() }
-func (b *metaBindView) Truncated(*catalog.Table, tenant.ID)              { b.mv.wroteOnce() }
-func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.ID) bool    { return false }
-func (b *metaBindView) CatalogBytes() (int64, error)                     { b.mv.wroteOnce(); return 0, b.mv.wrote() }
+func (b *metaBindView) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
+func (b *metaBindView) RecordReadKey(catalog.ReadSource, []byte) error           { return nil }
+func (b *metaBindView) Cursor() (txn.ReadCursor, error)                          { return b.mv.Cursor() }
+func (b *metaBindView) Put([]byte, []byte)                                       { b.mv.wroteOnce() }
+func (b *metaBindView) Delete([]byte)                                            { b.mv.wroteOnce() }
+func (b *metaBindView) PutRow([]byte, []byte, txn.Rows)                          { b.mv.wroteOnce() }
+func (b *metaBindView) DeleteRow([]byte, txn.Rows)                               { b.mv.wroteOnce() }
+func (b *metaBindView) DeleteRange([]byte, []byte)                               { b.mv.wroteOnce() }
+func (b *metaBindView) DeleteRanges(txn.Ranges) error                            { b.mv.wroteOnce(); return b.mv.wrote() }
+func (b *metaBindView) Wrote([]byte) bool                                        { return false }
+func (b *metaBindView) Require(txn.Precondition)                                 { b.mv.wroteOnce() }
+func (b *metaBindView) Truncated(*catalog.Table, tenant.ID)                      { b.mv.wroteOnce() }
+func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.ID) bool            { return false }
+func (b *metaBindView) CatalogBytes() (int64, error)                             { b.mv.wroteOnce(); return 0, b.mv.wrote() }
 func (b *metaBindView) NewObjectID() (catalog.ObjectID, error) {
 	b.mv.wroteOnce()
 	return 0, b.mv.wrote()
@@ -1030,7 +1030,7 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 }
 
 // Get returns the value at key, routing in O(1) to the single owning shard.
-func (mv *MultiView) Get(_ txn.Source, key []byte) ([]byte, bool, error) {
+func (mv *MultiView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return mv.get(key)
 }
 
@@ -1063,17 +1063,17 @@ func (mv *MultiView) LookupRangeReverse(lower, upper []byte, fn func(key, value 
 	return mv.ScanReverse(nil, lower, upper, fn)
 }
 
-func (mv *MultiView) RecordReadRange(txn.Source, []byte, []byte) error { return nil }
+func (mv *MultiView) RecordReadRange(catalog.ReadSource, []byte, []byte) error { return nil }
 
-func (mv *MultiView) RecordReadKey(txn.Source, []byte) error { return nil }
+func (mv *MultiView) RecordReadKey(catalog.ReadSource, []byte) error { return nil }
 
-func (mv *MultiView) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mv *MultiView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return mv.scanWith(lower, upper, fn, func(sn *shardSnap) (scanner, error) {
 		return sn.view, nil
 	})
 }
 
-func (mv *MultiView) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mv *MultiView) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (reverseScanner, error) {
 		return sn.view, nil
 	})
@@ -1535,11 +1535,11 @@ func (mc *multiCursor) scannerFor(sn *shardSnap) (scanner, error) {
 	return vc, nil
 }
 
-func (mc *multiCursor) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mc *multiCursor) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return mc.mv.scanWith(lower, upper, fn, mc.scannerFor)
 }
 
-func (mc *multiCursor) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (mc *multiCursor) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return mc.mv.scanReverseWith(lower, upper, fn, func(sn *shardSnap) (reverseScanner, error) {
 		sc, err := mc.scannerFor(sn)
 		if err != nil {
@@ -1725,8 +1725,8 @@ func (mv *MultiView) Truncated(*catalog.Table, tenant.ID) { mv.wroteOnce() }
 func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }
-func (mv *MultiView) Tenant() tenant.ID                         { return mv.acct.Request().Tenant() }
-func (mv *MultiView) Time() time.Time                           { return mv.meta.taken }
+func (mv *MultiView) Tenant() tenant.ID                                        { return mv.acct.Request().Tenant() }
+func (mv *MultiView) Time() time.Time                                          { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string)                {}
 func (mv *MultiView) UseType(catalog.ObjectID, string, string)                 {}
 func (mv *MultiView) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}

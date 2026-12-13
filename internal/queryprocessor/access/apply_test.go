@@ -14,8 +14,8 @@ import (
 // writeCounter is a Txn with no row. It counts the puts and the deletes.
 type writeCounter struct{ puts, deletes int }
 
-func (w *writeCounter) Get(txn.Source, []byte) ([]byte, bool, error) { return nil, false, nil }
-func (w *writeCounter) Scan(_ txn.Source, _, _ []byte, _ func(key, value []byte) error) error {
+func (w *writeCounter) Get(catalog.ReadSource, []byte) ([]byte, bool, error) { return nil, false, nil }
+func (w *writeCounter) Scan(_ catalog.ReadSource, _, _ []byte, _ func(key, value []byte) error) error {
 	return nil
 }
 func (w *writeCounter) Put(_, _ []byte)                { w.puts++ }

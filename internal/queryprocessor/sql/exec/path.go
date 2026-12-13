@@ -8,6 +8,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -46,8 +47,8 @@ func sameKey(a, b []types.Value) bool {
 	return true
 }
 
-func resolvePathTarget(p *bind.Path, tenantID string) (access.Table, error) {
-	t := p.Target.Table
+func (r *run) resolvePathTarget(p *bind.Path, tenantID string) (access.Table, error) {
+	t := r.table(p.Target.TableRef)
 	if t.EveryTenant() {
 		if tenantID == "" {
 			return access.Table{}, fmt.Errorf("the path %s reads the table %s of every tenant with no tenant ID", p.Name, t.Name)
@@ -71,7 +72,7 @@ func resolvePathTarget(p *bind.Path, tenantID string) (access.Table, error) {
 // counts in the working memory of the statement.
 func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.Value, bool, error) {
 	if batch := r.pathBatch[p.Index]; batch != nil {
-		if t, err := resolvePathTarget(p, tenantID); err == nil {
+		if t, err := r.resolvePathTarget(p, tenantID); err == nil {
 			if rk, err := t.RowKey(key); err == nil {
 				if bf, ok := batch[string(rk)]; ok {
 					return bf.row, bf.found, nil
@@ -83,7 +84,7 @@ func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.
 	if last != nil && last.tenant == tenantID && sameKey(last.key, key) {
 		return last.row, last.found, nil
 	}
-	t, err := resolvePathTarget(p, tenantID)
+	t, err := r.resolvePathTarget(p, tenantID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -91,7 +92,7 @@ func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.
 	for i, v := range key {
 		cols[i] = access.Column{Equal: [][]types.Value{{v}}}
 	}
-	rng := access.Range{Key: access.Key{Kind: access.PrimaryKey}, Columns: cols}
+	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Columns: cols}
 	var row []types.Value
 	size, found := 0, false
 	c := r.claim(pathCursor(p.Index))
@@ -115,7 +116,7 @@ func (r *run) Follow(p *bind.Path, key []types.Value, tenantID string) ([]types.
 	}
 	last.held.Release()
 	last.key, last.tenant, last.row, last.found = nil, "", nil, false
-	if err := last.held.Hold(access.RowMemorySize(size, row)); err != nil {
+	if err := last.held.Hold(account.RowMemorySize(size, row)); err != nil {
 		return nil, false, err
 	}
 	last.key, last.tenant, last.row, last.found = slices.Clone(key), tenantID, row, found
@@ -203,7 +204,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 			if err != nil || !ok {
 				continue
 			}
-			t, err := resolvePathTarget(p, tenantID)
+			t, err := r.resolvePathTarget(p, tenantID)
 			if err != nil {
 				continue
 			}
@@ -238,7 +239,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 			for i, v := range sk.vals {
 				cols[i] = access.Column{Equal: [][]types.Value{{v}}}
 			}
-			rng := access.Range{Key: access.Key{Kind: access.PrimaryKey}, Columns: cols}
+			rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Columns: cols}
 			var targetRow []types.Value
 			size, found := 0, false
 			err = access.Scan(tx, r.acct, sk.t, rng, nil, src, func(read access.Row, n int) (bool, error) {
@@ -255,7 +256,7 @@ func (r *run) prefetchPaths(rows [][]types.Value, items []*bind.Expr, storedItem
 				r.pathBatch = prevBatch
 				return nil, false, err
 			}
-			charge := access.HashEntryOverhead + len(sk.rk) + access.RowMemorySize(size, targetRow)
+			charge := account.HashEntryOverhead + len(sk.rk) + account.RowMemorySize(size, targetRow)
 			if err := batchScope.Hold(charge); err != nil {
 				c.release()
 				r.pathBatch = prevBatch
@@ -384,7 +385,7 @@ func (r *run) evalCorrelatedSubqueryBatch(item *bind.Expr, rows [][]types.Value,
 			results[idx] = batchSubResult{err: err}
 			continue
 		}
-		if err := batchScope.Hold(access.ValueMemorySize(v)); err != nil {
+		if err := batchScope.Hold(account.ValueMemorySize(v)); err != nil {
 			return nil, err
 		}
 		results[idx] = batchSubResult{val: v}
@@ -450,7 +451,7 @@ func (r *run) projectBatch(rows [][]types.Value, sizes []int, orderVals [][]type
 		}
 		sz := 0
 		if sizes != nil {
-			sz = access.RowMemorySize(sizes[i], vals)
+			sz = account.RowMemorySize(sizes[i], vals)
 		}
 		more, err := emitRow(i, vals, sz)
 		if err != nil || !more {

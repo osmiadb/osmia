@@ -6,7 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -250,13 +250,13 @@ func (b *binder) compileScalarQuery(e *syntax.Subquery, sc *scope) (*Expr, error
 					return true, nil
 				}
 				v = types.StructValue(slices.Clone(r))
-				if err := checkComputed(access.ValueMemorySize(v), "a scalar subquery", e.Query.At); err != nil {
+				if err := checkComputed(account.ValueMemorySize(v), "a scalar subquery", e.Query.At); err != nil {
 					return false, err
 				}
 				return true, nil
 			})
 			if err == nil && rows == 1 {
-				err = hold(access.ValueMemorySize(v))
+				err = hold(account.ValueMemorySize(v))
 			}
 			return v, err
 		})
@@ -404,12 +404,12 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 	x := q.expr(typ, func(row []types.Value, env *Env) (types.Value, error) {
 		return keep(q, env, func(hold func(int) error) (types.Value, error) {
 			var elems []types.Value
-			size := access.ValueSlotBytes
+			size := account.ValueSlotBytes
 			err := env.Queries.Run(q, row, env, func(r []types.Value, _ int) (bool, error) {
 				// The run of a subquery that is not fixed counts the row
 				// itself, and hold counts nothing.
 				if q.Fixed() {
-					if err := hold(access.ValuesMemorySize(r)); err != nil {
+					if err := hold(account.ValuesMemorySize(r)); err != nil {
 						return false, err
 					}
 				}
@@ -417,7 +417,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 				if !one {
 					v = types.StructValue(r)
 				}
-				size += access.ValueMemorySize(v)
+				size += account.ValueMemorySize(v)
 				if err := checkComputed(size, "ARRAY(<query>)", e.At); err != nil {
 					return false, err
 				}
@@ -428,7 +428,7 @@ func (b *binder) compileArrayQuery(e *syntax.ArrayQuery, sc *scope) (*Expr, erro
 				return types.Value{}, err
 			}
 			v := types.ArrayValue(elems)
-			return v, checkComputed(access.ValueMemorySize(v), "ARRAY(<query>)", e.At)
+			return v, checkComputed(account.ValueMemorySize(v), "ARRAY(<query>)", e.At)
 		})
 	})
 	x.Query = q
@@ -494,7 +494,7 @@ func collectValues(q *Subquery, row []types.Value, env *Env, hold func(int) erro
 				return err == nil, err
 			}
 		}
-		if err := hold(access.HashEntryOverhead + access.ValueMemorySize(v)); err != nil {
+		if err := hold(account.HashEntryOverhead + account.ValueMemorySize(v)); err != nil {
 			return false, err
 		}
 		s.add(v, h)

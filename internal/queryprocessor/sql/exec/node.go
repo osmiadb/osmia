@@ -6,7 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -162,7 +162,7 @@ func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out em
 				}
 				values[j] = v
 			}
-			return out(values, access.RowMemorySize(size, values))
+			return out(values, account.RowMemorySize(size, values))
 		})
 	}
 	bufScope := r.acct.Scope()
@@ -194,7 +194,7 @@ func (r *run) project(n *plan.Project, env *bind.Env, left []types.Value, out em
 		return more, err
 	}
 	err := r.rows(n.Input, env, left, func(row []types.Value, size int) (bool, error) {
-		held := access.RowMemorySize(size, row)
+		held := account.RowMemorySize(size, row)
 		if err := bufScope.Hold(held); err != nil {
 			return false, err
 		}

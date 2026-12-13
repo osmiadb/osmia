@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -132,7 +131,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 						}
 						return scope
 					}
-					whereExpr, err := r.evalBitmapExpr(bp.Where, nil, env, getAcct, bitmapRowSource(bp), access.HasBitmapIndexes(pp.Scan.Table.Def))
+					whereExpr, err := r.evalBitmapExpr(bp.Where, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
 					if err != nil {
 						return 0, PageTokens{}, err
 					}
@@ -141,7 +140,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 					if pkEmpty {
 						return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
 					}
-					rng := access.Range{Key: access.Key{Kind: access.PrimaryKey}}
+					rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
 					if pkRange != nil {
 						rng = *pkRange
 					}
@@ -198,7 +197,7 @@ type pageScan func(reverse bool, fn func(row access.Row, size int) (access.PageA
 
 // tablePageScan returns the pageScan of the range rng of the table of pp,
 // through the source src, from boundary.
-func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src txn.Source, where *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest) pageScan {
+func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src catalog.ReadSource, where *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, boundary *access.PageBoundary, page PageRequest) pageScan {
 	return func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts := access.PageScanOptions{
 			Reverse:   reverse,
@@ -207,7 +206,7 @@ func (r *run) tablePageScan(pp *plan.PagePlan, rng access.Range, src txn.Source,
 			LazyLinks: lazyLinks,
 			ScanLimit: page.ScanLimit,
 		}
-		return access.ScanPage(r.tx, r.acct, pp.Scan.Table.Table, rng, src, opts, fn)
+		return access.ScanPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), rng, src, opts, fn)
 	}
 }
 
@@ -237,7 +236,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 				if err != nil || !ok {
 					return err
 				}
-				more, err := fn(access.Row{Values: values}, access.ValuesMemorySize(values))
+				more, err := fn(access.Row{Values: values}, account.ValuesMemorySize(values))
 				if err == nil && !more {
 					err = errEnough
 				}
@@ -270,7 +269,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanStreamPage(r.tx, sp.Scan, r.acct, sp.Scan.Stream.Stream, seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanStreamPage(r.tx, sp.Scan, r.acct, sp.Scan.Stream.StreamRef, seqRng, timeRng, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}
@@ -290,7 +289,7 @@ func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, kt keyspace.Tenant, hasTo
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanScheduledPage(r.tx, nil, r.acct, sp.Scan.Stream.Stream, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanScheduledPage(r.tx, nil, r.acct, sp.Scan.Stream.StreamRef, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}
@@ -358,19 +357,19 @@ func buildPageBoundary(pp *plan.PagePlan, rng access.Range, tok decodedPageToken
 	return b, true
 }
 
-func scanKeyColumnPositions(def *catalog.Table, k access.Key) []int {
+func scanKeyColumnPositions(def *catalog.Table, k catalog.Key) []int {
 	var ids []catalog.ColumnID
 	switch k.Kind {
-	case access.PrimaryKey:
+	case catalog.PrimaryKeyKind:
 		ids = def.PrimaryKey.Columns
-	case access.UniqueKey:
+	case catalog.UniqueKeyKind:
 		for _, u := range def.Uniques {
 			if uint32(u.ID) == k.ID {
 				ids = u.Columns
 				break
 			}
 		}
-	case access.IndexKey:
+	case catalog.IndexKeyKind:
 	}
 	out := make([]int, len(ids))
 	for i, id := range ids {
@@ -412,7 +411,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 				return access.PageStop, err
 			}
 			if batching {
-				sz := access.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
+				sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
 				if err := pageScope.Hold(sz); err != nil {
 					return access.PageStop, err
 				}
@@ -504,7 +503,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 			return access.PageStop, err
 		}
 		if batching {
-			sz := access.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
+			sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
 			if err := revScope.Hold(sz); err != nil {
 				return access.PageStop, err
 			}
@@ -516,7 +515,7 @@ func (r *run) runKeyOrderPage(pp *plan.PagePlan, scan pageScan, hasTok bool, tok
 			if err != nil {
 				return access.PageStop, err
 			}
-			sz := access.CollectedRowSize(proj)
+			sz := account.CollectedRowSize(proj)
 			if err := revScope.Hold(sz); err != nil {
 				return access.PageStop, err
 			}
@@ -632,7 +631,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 	}
 
 	rowSource := bitmapRowSource(bp)
-	baseHasBM := access.HasBitmapIndexes(pp.Scan.Table.Def)
+	baseHasBM := catalog.HasBitmapIndexes(pp.Scan.Table.Def)
 	var (
 		orderLower, orderUpper          []access.Bound
 		orderNullOnly, orderExcludeNull bool
@@ -696,7 +695,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 		RowSource:        oc.Source,
 	}
 	return r.driveBitmapPage(pp, func(fn func(row access.Row, size int) (access.PageAction, error)) (access.BitmapPageResult, error) {
-		return access.ScanBitmapPage(r.tx, r.acct, pp.Scan.Table.Table, opts, fn)
+		return access.ScanBitmapPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, fn)
 	}, hasTok, tok, page, env, out)
 }
 
@@ -720,7 +719,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decod
 		return scope
 	}
 
-	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(bp.Where, clo, nil, env, getAcct, bitmapRowSource(bp), access.HasBitmapIndexes(pp.Scan.Table.Def))
+	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(bp.Where, clo, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
@@ -738,7 +737,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decod
 	if isPrev {
 		desc, nullsFirst, pkDesc = !desc, !nullsFirst, !pkDesc
 	}
-	hop := buildAccessLinkHops([]plan.PlannedLinkHop{clo.Hop})[0]
+	hop := r.accessLinkHops([]plan.PlannedLinkHop{clo.Hop})[0]
 	opts := access.CrossLinkPageOptions{
 		Hop:              hop,
 		OrderIndexID:     clo.OrderKey.ID,
@@ -757,7 +756,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decod
 		RowSource:        bitmapRowSource(bp),
 	}
 	return r.driveBitmapPage(pp, func(fn func(row access.Row, size int) (access.PageAction, error)) (access.BitmapPageResult, error) {
-		return access.ScanCrossLinkPage(r.tx, r.acct, pp.Scan.Table.Table, opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
+		return access.ScanCrossLinkPage(r.tx, r.acct, r.table(pp.Scan.Table.TableRef), opts, func(row access.Row, _ types.Value, size int) (access.PageAction, error) {
 			return fn(row, size)
 		})
 	}, hasTok, tok, page, env, out)
@@ -816,7 +815,7 @@ func (r *run) driveBitmapPage(
 				return access.PageStop, err
 			}
 			if batching {
-				sz := access.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
+				sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
 				if err := pageScope.Hold(sz); err != nil {
 					return access.PageStop, err
 				}
@@ -904,7 +903,7 @@ func (r *run) driveBitmapPage(
 			return access.PageStop, err
 		}
 		if batching {
-			sz := access.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
+			sz := account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, orderVals)
 			if err := revScope.Hold(sz); err != nil {
 				return access.PageStop, err
 			}
@@ -916,7 +915,7 @@ func (r *run) driveBitmapPage(
 			if err != nil {
 				return access.PageStop, err
 			}
-			sz := access.CollectedRowSize(proj)
+			sz := account.CollectedRowSize(proj)
 			if err := revScope.Hold(sz); err != nil {
 				return access.PageStop, err
 			}
@@ -991,7 +990,7 @@ func (r *run) splitCrossLinkOrderWhere(
 	left []types.Value,
 	env *bind.Env,
 	acct func() *account.Statement,
-	baseRowSource txn.Source,
+	baseRowSource catalog.ReadSource,
 	baseHasBM bool,
 ) (lower, upper []access.Bound, nullOnly, excludeNull bool, remWhere *access.BitmapExpr, lazyLinks []access.AdaptiveLinkPred, empty bool, err error) {
 	if where == nil {
@@ -1021,7 +1020,7 @@ func (r *run) splitCrossLinkOrderWhere(
 				remAccess = append(remAccess, &access.BitmapExpr{
 					Kind: access.BitmapLink,
 					Link: &access.BitmapLinkExpr{
-						Hops:       buildAccessLinkHops(ch.Link.Hops),
+						Hops:       r.accessLinkHops(ch.Link.Hops),
 						TargetExpr: remTarget,
 						IsNull:     ch.Link.IsNull,
 					},
@@ -1051,7 +1050,7 @@ func (r *run) splitCrossLinkOrderWhere(
 // splitOrderWhere separates top-level AND conjuncts on orderKey (equality,
 // range, IS NULL) into direct ScanBitmapPage span bounds so OCC spans stay
 // page-scoped, leaving all remaining conjuncts in remWhere.
-func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey access.Key, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource txn.Source, baseHasBM bool) (lower, upper []access.Bound, nullOnly, excludeNull bool, remWhere *access.BitmapExpr, empty bool, err error) {
+func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left []types.Value, env *bind.Env, acct func() *account.Statement, baseRowSource catalog.ReadSource, baseHasBM bool) (lower, upper []access.Bound, nullOnly, excludeNull bool, remWhere *access.BitmapExpr, empty bool, err error) {
 	if where == nil {
 		return nil, nil, false, false, nil, false, nil
 	}
@@ -1195,7 +1194,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 				}
 			}
 		}
-		heldSize := access.SortRowOverhead + access.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, keys)
+		heldSize := account.SortRowOverhead + account.RowMemorySize(size, row.Values) + orderKeysMemorySize(pp.Order, keys)
 		cand := held{row: row.Values, keys: keys, size: heldSize}
 		if uint64(len(h)) < maxHeap {
 			if err := heapScope.Hold(heldSize); err != nil {
@@ -1303,7 +1302,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 			rawKeys[i] = item.keys
 		}
 		if _, err := r.projectBatch(rawRows, nil, rawKeys, pp.Items, pp.StoredItem, env, func(i int, proj []types.Value, _ int) (bool, error) {
-			sz := access.CollectedRowSize(proj)
+			sz := account.CollectedRowSize(proj)
 			if err := revScope.Hold(sz); err != nil {
 				return false, err
 			}
@@ -1319,7 +1318,7 @@ func (r *run) runHeapPage(pp *plan.PagePlan, scan func(fn func(row access.Row, s
 			if err != nil {
 				return 0, PageTokens{}, err
 			}
-			sz := access.CollectedRowSize(proj)
+			sz := account.CollectedRowSize(proj)
 			if err := revScope.Hold(sz); err != nil {
 				return 0, PageTokens{}, err
 			}
@@ -1365,9 +1364,9 @@ func orderKeysMemorySize(order []bind.SortKey, keys []types.Value) int {
 	n := 0
 	for i, k := range order {
 		if k.Value.Slot < 0 {
-			n += access.ValueMemorySize(keys[i])
+			n += account.ValueMemorySize(keys[i])
 		} else {
-			n += access.ValueSlotBytes
+			n += account.ValueSlotBytes
 		}
 	}
 	return n

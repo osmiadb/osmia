@@ -6,7 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -710,7 +710,7 @@ func (b *binder) compileLinkProject(h *linkHandle, items []*syntax.ProjectItem, 
 				return types.Value{}, err
 			}
 			v := types.StructValue(vals)
-			if err := checkComputed(access.ValueMemorySize(v), "the projection .(...)", at); err != nil {
+			if err := checkComputed(account.ValueMemorySize(v), "the projection .(...)", at); err != nil {
 				return types.Value{}, err
 			}
 			return v, nil
@@ -1068,7 +1068,7 @@ func compileStructProject(t types.Type, items []*syntax.ProjectItem, at int) (ty
 			return types.Value{}, err
 		}
 		out := types.StructValue(vals)
-		if err := checkComputed(access.ValueMemorySize(out), "the projection .(...)", at); err != nil {
+		if err := checkComputed(account.ValueMemorySize(out), "the projection .(...)", at); err != nil {
 			return types.Value{}, err
 		}
 		return out, nil
@@ -1154,7 +1154,7 @@ func (b *binder) pathTable(def *catalog.Table, schema, object string) Table {
 	if testport.Enabled && testport.Defect(defectIgnoresTenant) {
 		tn = tenant.ID{}
 	}
-	return Table{Table: access.Table{Def: def, Name: schema + "." + object, Tenant: tn}.Prepare(), Schema: schema, Object: object, As: object}
+	return Table{TableRef: catalog.TableRef{Def: def, Name: schema + "." + object, Tenant: tn}, Schema: schema, Object: object, As: object}
 }
 
 // path returns the deduplicated Path of the statement for linkHandle h,

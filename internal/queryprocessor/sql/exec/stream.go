@@ -39,7 +39,7 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 		return err
 	}
 	err = r.scanEvents(n, rng, func(values []types.Value) error {
-		more, err := out(values, access.ValuesMemorySize(values))
+		more, err := out(values, account.ValuesMemorySize(values))
 		switch {
 		case err != nil:
 			return err
@@ -60,9 +60,9 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 // read.
 func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(values []types.Value) error) error {
 	if n.Scheduled {
-		return access.ScanScheduled(r.tx, nil, r.acct, n.Stream.Stream, rng, fn)
+		return access.ScanScheduled(r.tx, nil, r.acct, n.Stream.StreamRef, rng, fn)
 	}
-	return access.ScanStream(r.tx, n, r.acct, n.Stream.Stream, rng, fn)
+	return access.ScanStream(r.tx, n, r.acct, n.Stream.StreamRef, rng, fn)
 }
 
 // streamRange returns the range that the scan n reads for the row left, in
@@ -197,7 +197,7 @@ func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
 	tid, has := s.Tenant.Get()
 	r.tx.TruncateStream(s.Def.ID, s.Name, has, tid)
-	access.WroteStream(r.tx, s.Stream)
+	access.WroteStream(r.tx, s.StreamRef)
 	return Result{}, nil
 }
 
@@ -228,7 +228,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 		if err != nil {
 			return false, err
 		}
-		done, err := EmitEvent(r.tx, r.lead, s.Stream, e, v)
+		done, err := EmitEvent(r.tx, r.lead, s.StreamRef, e, v)
 		if err != nil {
 			return false, err
 		}
@@ -246,7 +246,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 		return Result{}, err
 	}
 	if n > 0 {
-		access.WroteStream(r.tx, s.Stream)
+		access.WroteStream(r.tx, s.StreamRef)
 	}
 	if p.Items == nil {
 		return Result{Count: uint64(n)}, nil
@@ -274,7 +274,7 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 		return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the TYPE of the event is NULL; an event has a TYPE")
 	}
 	e.Type = typ.AsString()
-	e.HasTenant, e.Tenant = access.EventTenant(p.Stream.Stream)
+	e.HasTenant, e.Tenant = access.EventTenant(p.Stream.StreamRef)
 	if p.HasOrderingKey {
 		if v := next(); !v.IsNull() {
 			e.HasOrderingKey, e.OrderingKey = true, v.AsString()
@@ -319,7 +319,7 @@ func (r *run) event(p *plan.Emit, row []types.Value) (logentry.StreamEvent, Visi
 			return logentry.StreamEvent{}, Visibility{}, dberr.New(reasons.InvalidValue, "the NAMED of the event is NULL; write a name, or no NAMED for an event with no name")
 		}
 	}
-	ev, err := access.NewEvent(p.Stream.Stream, e, r.lead.NewV7())
+	ev, err := access.NewEvent(p.Stream.StreamRef, e, r.lead.NewV7())
 	if err != nil {
 		return logentry.StreamEvent{}, Visibility{}, err
 	}
@@ -352,7 +352,7 @@ const eventNameMaxBytes = commitrequest.MaxEventNameBytes
 // or after its period, gets a schedule with a random token for its receipt,
 // from lead. The commit fails with VALUE_OUT_OF_RANGE when the commit time
 // plus the period is after the last instant of TIMESTAMP.
-func EmitEvent(tx Txn, lead Leader, s access.Stream, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
+func EmitEvent(tx Txn, lead Leader, s catalog.StreamRef, e logentry.StreamEvent, v Visibility) (txn.Emitted, error) {
 	sch := commitrequest.Schedule{LatestMicros: timeval.MaxTimestampMicros, IgnoreConflict: v.IgnoreConflict}
 	switch v.Kind {
 	case bind.VisibleAtCommit:
@@ -481,7 +481,7 @@ func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if err := checkEventName(name); err != nil {
 		return Result{}, err
 	}
-	has, tenant := access.EventTenant(s.Stream)
+	has, tenant := access.EventTenant(s.StreamRef)
 	tn := keyspace.NoTenant()
 	if has {
 		tn = keyspace.ForTenant(tenant)
@@ -548,7 +548,7 @@ func newEmitReturning(p *plan.Emit, acct *account.Statement) emitReturning {
 // committedColumn reports whether x is one of the columns seq, emitted_at,
 // and visible_at alone.
 func committedColumn(x *bind.Expr) bool {
-	return x.Slot == access.SeqColumn || x.Slot == access.EmittedAtColumn || x.Slot == access.VisibleAtColumn
+	return x.Slot == catalog.SeqColumn || x.Slot == catalog.EmittedAtColumn || x.Slot == catalog.VisibleAtColumn
 }
 
 // add adds the row of RETURNING of the event e, whose receipt is receipt,
@@ -576,12 +576,12 @@ func (ret *emitReturning) add(e logentry.StreamEvent, receipt string, env *bind.
 		}
 		row[j] = v
 	}
-	if err := ret.acct.Hold(access.CollectedRowSize(row)); err != nil {
+	if err := ret.acct.Hold(account.CollectedRowSize(row)); err != nil {
 		return err
 	}
 	ret.rows = append(ret.rows, row)
 	if ret.events != nil {
-		if err := ret.acct.Hold(access.CollectedRowSize(values)); err != nil {
+		if err := ret.acct.Hold(account.CollectedRowSize(values)); err != nil {
 			return err
 		}
 		ret.events = append(ret.events, values)
@@ -642,9 +642,9 @@ func committedValues(a commitrequest.AssignedEmit) (map[int]types.Value, error) 
 		return nil, err
 	}
 	return map[int]types.Value{
-		access.SeqColumn:       types.Uint64Value(a.Seq),
-		access.EmittedAtColumn: types.TimestampValue(emitted),
-		access.VisibleAtColumn: types.TimestampValue(visible),
+		catalog.SeqColumn:       types.Uint64Value(a.Seq),
+		catalog.EmittedAtColumn: types.TimestampValue(emitted),
+		catalog.VisibleAtColumn: types.TimestampValue(visible),
 	}, nil
 }
 

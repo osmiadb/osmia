@@ -7,7 +7,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -21,33 +20,12 @@ import (
 // are the ranges of the entries alone (cover.go).
 // Single-column secondary indexes are scanned through ScanBitmap and ScanBitmapPage.
 
-// KeyKind is the kind of a key of a table that a scan reads with.
-type KeyKind uint8
-
-// The kinds of the keys.
-const (
-	// PrimaryKey is the primary key of the table.
-	PrimaryKey KeyKind = iota
-	// UniqueKey is a unique constraint of the table.
-	UniqueKey
-	// IndexKey is an index of the table.
-	IndexKey
-)
-
-// Key is a key of a table that a scan reads the rows with. ID is the ID of
-// the unique constraint or of the index, and 0 for the primary key. The zero
-// Key is the primary key.
-type Key struct {
-	Kind KeyKind
-	ID   uint32
-}
-
 // entryKeys is a unique constraint of a table, as the keys of its entries hold
 // the values of its columns, for the rows of the tenant of the statement.
 type entryKeys struct {
 	t   Table
 	kt  keyspace.Tenant
-	key Key
+	key catalog.Key
 	// columns are the columns of the entries, in the order of their key.
 	columns []entryColumn
 	// decode holds how the entries hold the values of columns, and pk the
@@ -58,9 +36,9 @@ type entryKeys struct {
 
 // entryKeysOf returns the entries of the unique constraint k of t. It fails
 // when k is not a UniqueKey or t has no such unique constraint.
-func (t Table) entryKeysOf(k Key) (*entryKeys, error) {
+func (t Table) entryKeysOf(k catalog.Key) (*entryKeys, error) {
 	var columns []catalog.ColumnID
-	if k.Kind == UniqueKey {
+	if k.Kind == catalog.UniqueKeyKind {
 		for _, u := range t.Def.Uniques {
 			if uint32(u.ID) == k.ID {
 				columns = u.Columns
@@ -217,7 +195,7 @@ func (e *entryKeys) cursorValues(values []types.Value, entryVals []keyspace.Entr
 // entries of a unique constraint, as Scan does, with the columns cols. It
 // passes each entry through acct, as a turn of the loop over the entries. The
 // reads of the entries and of the rows have the source src.
-func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src txn.Source, fn func(row Row, size int) (bool, error)) error {
+func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
 	e, err := t.entryKeysOf(r.Key)
 	if err != nil {
 		return err
@@ -256,7 +234,7 @@ func scanEntries(tx Txn, acct *account.Statement, t Table, r Range, cols []int, 
 	})
 }
 
-func scanEntriesReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.Source, fn func(row Row, size int) (bool, error)) error {
+func scanEntriesReverse(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(row Row, size int) (bool, error)) error {
 	e, err := t.entryKeysOf(r.Key)
 	if err != nil {
 		return err

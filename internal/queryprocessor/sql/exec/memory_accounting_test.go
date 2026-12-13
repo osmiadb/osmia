@@ -40,7 +40,7 @@ func memTable(t *testing.T, cols []catalog.Column, rows [][]types.Value) (*catal
 		t.Fatal(err)
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
-	at := access.Table{Def: tbl}
+	at := access.Table{TableRef: catalog.TableRef{Def: tbl}}
 	for _, row := range rows {
 		k, v, err := at.EncodeRow(row)
 		if err != nil {
@@ -755,14 +755,14 @@ func TestWideNullStructComputedValueLimit(t *testing.T) {
 		allNull[i] = types.Null()
 	}
 	sv := types.StructValue(allNull)
-	oneStructBytes := access.ValueMemorySize(sv)
-	if want := (1 + structFields) * access.ValueSlotBytes; oneStructBytes != want {
+	oneStructBytes := account.ValueMemorySize(sv)
+	if want := (1 + structFields) * account.ValueSlotBytes; oneStructBytes != want {
 		t.Fatalf("ValueMemorySize(256-NULL Struct) = %d, want %d", oneStructBytes, want)
 	}
 	// Exact boundary: fitCount elements fit in 32 MiB (computed_value), and
 	// fitCount+1 elements exceed 32 MiB.
 	const computedMax = 32 << 20
-	fitCount := (computedMax - access.ValueSlotBytes) / oneStructBytes
+	fitCount := (computedMax - account.ValueSlotBytes) / oneStructBytes
 	rows := make([][]types.Value, fitCount+1)
 	for i := range rows {
 		rows[i] = []types.Value{types.Int64Value(int64(i + 1)), sv}
@@ -809,8 +809,8 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 		structFields = 256
 	)
 	// 1. CAST(JSON AS Array(Struct(f0 Nullable(INT64), ..., f255 Nullable(INT64))))
-	oneStructBytes := (1 + structFields) * access.ValueSlotBytes
-	fitCount := (computedMax - access.ValueSlotBytes) / oneStructBytes
+	oneStructBytes := (1 + structFields) * account.ValueSlotBytes
+	fitCount := (computedMax - account.ValueSlotBytes) / oneStructBytes
 
 	var fieldDefs strings.Builder
 	for i := range structFields {

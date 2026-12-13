@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -235,7 +234,7 @@ func TestAChangeOfADefinitionWithNoNewRuleDoesNotConflict(t *testing.T) {
 
 // A Data Shard that catches up by the difference of two catalogs deletes
 // the keys that a change of a definition of a table took away, as the
-// entries of the DDL delete them: the same spans as access.DroppedSpans.
+// entries of the DDL delete them: the same spans as catalog.DroppedSpans.
 // The put of the definition of a table is no write of the entry of the
 // sync, and the put of another definition is.
 func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
@@ -264,7 +263,7 @@ func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spans, err := access.DroppedSpans(old, def)
+	spans, err := catalog.DroppedSpans(old, def)
 	if err != nil {
 		t.Fatal(err)
 	}

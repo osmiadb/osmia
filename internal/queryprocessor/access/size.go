@@ -25,7 +25,7 @@ type Size struct {
 func TableSize(look catalog.Scan, acct *account.Statement, t *catalog.Table) (Size, error) {
 	var s Size
 	// The first span of TableSpans holds the rows.
-	for i, span := range TableSpans(t.ID) {
+	for i, span := range catalog.TableSpans(t.ID) {
 		err := look(span.Start, span.End, func(key, value []byte) error {
 			if i == 0 {
 				s.Rows++

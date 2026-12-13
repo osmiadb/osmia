@@ -67,14 +67,14 @@ type Txn interface {
 	// Get returns the value at key, and adds key to the reads of the
 	// transaction, as a read through the source src, or with no source for
 	// nil.
-	Get(src txn.Source, key []byte) (value []byte, found bool, err error)
+	Get(src catalog.ReadSource, key []byte) (value []byte, found bool, err error)
 	// Scan calls fn with each key from lower up to upper and its value, in
 	// the order of the keys, and adds the range to the reads of the
 	// transaction, as a read through the source src, or with no source for
 	// nil. lower is in the range, and upper is not. A nil upper is after
 	// every key. fn must not keep key or value after it returns. Scan stops
 	// at the first error of fn, and returns it.
-	Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error
+	Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
 	// Put writes value at key. The transaction keeps key and value, so the
 	// caller does not change them after the call.
 	Put(key, value []byte)
@@ -122,7 +122,7 @@ type ReverseTxn interface {
 	Txn
 	// ScanReverse calls fn with each key from lower up to upper and its value,
 	// in reverse key order, and adds the range to the reads of the transaction.
-	ScanReverse(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error
+	ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
 	// LookupRange calls fn with each key from lower up to upper and its value,
 	// in key order, without adding the range to the reads of the transaction.
 	LookupRange(lower, upper []byte, fn func(key, value []byte) error) error
@@ -132,41 +132,21 @@ type ReverseTxn interface {
 	LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error
 	// RecordReadRange adds the half-open range [lower, upper) to the reads of
 	// the transaction under src without scanning.
-	RecordReadRange(src txn.Source, lower, upper []byte) error
+	RecordReadRange(src catalog.ReadSource, lower, upper []byte) error
 	// RecordReadKey adds the point read of key to the reads of the transaction
 	// under src without reading its value.
-	RecordReadKey(src txn.Source, key []byte) error
+	RecordReadKey(src catalog.ReadSource, key []byte) error
 }
 
-// Table is a table as one statement reads and writes it.
+// Table is a table as one statement reads and writes it, with the decoder
+// of its rows when Prepare made it. Its methods encode and decode the rows of
+// the table.
 type Table struct {
-	// Def is the definition of the table. It can be shared, so the package
-	// does not change it.
-	Def *catalog.Table
-	// Name is the name of the table with its namespace, for the errors.
-	Name string
-	// Tenant is the tenant ID of the transaction of the statement, or the
-	// zero ID when the transaction has none. In a table with a tenant
-	// column, the statement reads and writes only the rows of Tenant, and
-	// with the zero ID the rows of every tenant. A table without a tenant
-	// column has no tenants, so the statement reads and writes each of its
-	// rows.
-	Tenant tenant.ID
-	// Links holds what the checks of the links of a write to the table
-	// read, or nil for a statement that only reads the table, or whose
-	// table has no link and is the target of none.
-	Links *Links
+	catalog.TableRef
 	// decoder is the decoder of the rows of the table that Prepare made,
 	// or nil.
 	decoder *rowDecoder
 }
-
-// EveryTenant reports whether the statement reads the rows of every tenant
-// of t: t has a tenant column, and the transaction has no tenant ID. The key
-// of a row has the tenant ID before the primary key, so these rows are not in
-// the order of the primary key, and a range of the primary key is no range
-// of their keys.
-func (t Table) EveryTenant() bool { return t.Def.HasTenant() && t.Tenant == tenant.ID{} }
 
 // rowMaxBytes is the limit of the size of a row, counted in the bytes of the
 // encoded value of the row. A statement that writes a larger row fails with

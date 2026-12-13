@@ -31,12 +31,6 @@ type BitmapTxn interface {
 
 var _ BitmapTxn = (*txn.Tx)(nil)
 
-// HasBitmapIndexes reports whether def maintains internal row IDs and
-// single-column bitmap indexes (explicit INDEX (<col>) or automatic LINK indexes).
-func HasBitmapIndexes(def *catalog.Table) bool {
-	return len(def.Indexes) > 0
-}
-
 // bitmapIndexSpec describes one single-column bitmap index on a table.
 type bitmapIndexSpec struct {
 	id      uint64
@@ -219,7 +213,7 @@ type BitmapRowEntries struct {
 // row with values and assigned rowID. When the table has no bitmap indexes, it
 // returns a zero BitmapRowEntries.
 func (t Table) BitmapRowEntries(values []types.Value, rowID uint64) (BitmapRowEntries, error) {
-	if !HasBitmapIndexes(t.Def) {
+	if !catalog.HasBitmapIndexes(t.Def) {
 		return BitmapRowEntries{}, nil
 	}
 	specs, err := bitmapIndexSpecs(t.Def)

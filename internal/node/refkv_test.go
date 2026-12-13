@@ -7,6 +7,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -253,13 +254,7 @@ func TestSharedDataSizeLimit(t *testing.T) {
 
 	exceeds := func(step string, err error) {
 		t.Helper()
-		de, ok := errors.AsType[*dberr.Error](err)
-		if !ok || de.Reason() != reasons.SizeLimitExceeded {
-			t.Fatalf("%s = %v, want SIZE_LIMIT_EXCEEDED", step, err)
-		}
-		if meta := errMetadata(t, de); meta["limit"] != "shared_data_size" {
-			t.Fatalf("%s has the metadata %v, want the limit shared_data_size", step, meta)
-		}
+		sharedLimitExceeded(t, step, err)
 	}
 	insert := func(p *queryprocessor.Processor, id int, name string) error {
 		_, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: fmt.Sprintf("INSERT INTO plans (id, name) VALUES (%d, '%s')", id, name)}}, nil, nil)
@@ -294,6 +289,74 @@ func TestSharedDataSizeLimit(t *testing.T) {
 	if err := n.Close(context.Background(), true); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+}
+
+// sharedLimitExceeded checks that the step failed at the limit of the data
+// of the SHARED tables.
+func sharedLimitExceeded(t *testing.T, step string, err error) {
+	t.Helper()
+	de, ok := errors.AsType[*dberr.Error](err)
+	if !ok || de.Reason() != reasons.SizeLimitExceeded {
+		t.Fatalf("%s = %v, want SIZE_LIMIT_EXCEEDED", step, err)
+	}
+	if meta := errMetadata(t, de); meta["limit"] != "shared_data_size" {
+		t.Fatalf("%s has the metadata %v, want the limit shared_data_size", step, meta)
+	}
+}
+
+// The limit of the data of the SHARED tables counts the chunks of their
+// bitmap indexes, which the Adjudicator writes: an INSERT that adds a
+// chunk passes only up to the limit, an UPDATE that makes a row smaller
+// but adds a chunk fails at the limit, and an UPDATE that makes a row
+// larger but deletes a chunk passes at the limit.
+func TestSharedDataSizeCountsTheChunksOfBitmapIndexes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	run := func(p *queryprocessor.Processor, sql string) error {
+		_, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{{SQL: sql}}, nil, nil)
+		return err
+	}
+	closeNode := func(n *Node) {
+		t.Helper()
+		if err := refMatchesGlobal(n); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Close(context.Background(), true); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+	n, p := openRefNode(t, dir, 0)
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, name STRING, note STRING, SHARED, PRIMARY KEY (id), INDEX (name))")
+	empty := refRootOf(n).bytes
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, note) VALUES (1, 'aaaa', '')")
+	row := refRootOf(n).bytes - empty
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, name, note) VALUES (2, 'aaaa', '')", "INSERT INTO plans (id, name, note) VALUES (3, 'zzzz', '')")
+	base := refRootOf(n).bytes
+	closeNode(n)
+
+	const insert = "INSERT INTO plans (id, name, note) VALUES (4, 'yyyy', '')"
+	n, p = openRefNode(t, dir, base+row-1)
+	sharedLimitExceeded(t, "an INSERT with a new chunk one byte past the limit", run(p, insert))
+	closeNode(n)
+
+	n, p = openRefNode(t, dir, base+row)
+	if err := run(p, insert); err != nil {
+		t.Fatalf("an INSERT with a new chunk up to the limit: %v", err)
+	}
+	full := refRootOf(n).bytes
+	if full != base+row {
+		t.Fatalf("the data of the SHARED tables holds %d bytes, want %d", full, base+row)
+	}
+	closeNode(n)
+
+	n, p = openRefNode(t, dir, full)
+	sharedLimitExceeded(t, "an UPDATE that makes a row smaller and adds a chunk", run(p, "UPDATE plans SET name = 'aa' WHERE id = 1"))
+	if err := run(p, "UPDATE plans SET name = 'aaaa', note = 'xx' WHERE id = 3"); err != nil {
+		t.Fatalf("an UPDATE that makes a row larger and deletes a chunk at the limit: %v", err)
+	}
+	if got := refRootOf(n).bytes; got >= full {
+		t.Fatalf("the data of the SHARED tables holds %d bytes after the UPDATE that deletes a chunk, want less than %d", got, full)
+	}
+	closeNode(n)
 }
 
 // oneShardTenants returns two tenants of one Tenant Shard, and the shard.
@@ -362,7 +425,7 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 		})
 		synctest.Wait()
 		if len(done) != 0 {
-			adj.ReleaseRefTicket(refTenantOf(ta), gen)
+			adj.ReleaseRefTicket(refTenantOf(ta), gen, false)
 			_ = calls.Wait()
 			t.Fatalf("%d reads of the tenant began while a commit of the tenant held its ticket, want 0", len(done))
 		}
@@ -371,7 +434,7 @@ func TestTenantSnapshotsWaitForTheRefTicketsOfTheirTenantOnly(t *testing.T) {
 				t.Fatalf("the read %d of another tenant of the shard: %v", i, err)
 			}
 		}
-		adj.ReleaseRefTicket(refTenantOf(ta), gen)
+		adj.ReleaseRefTicket(refTenantOf(ta), gen, false)
 		if err := calls.Wait(); err != nil {
 			t.Fatalf("the reads of the tenant after the release of the ticket: %v", err)
 		}
@@ -456,7 +519,7 @@ func TestALazyTransactionChecksEachSharedTableAtItsFirstRead(t *testing.T) {
 
 	err = p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if got, err := read(it, "SELECT lim FROM plans WHERE id = 1"); err != nil || got != 30 {
-			return queryprocessor.Rollback, fmt.Errorf("the read of the SHARED table = %d, %v, want 30", got, err)
+			return queryprocessor.Rollback, fmt.Errorf("the read of the SHARED table = %d, %w, want 30", got, err)
 		}
 		if _, err := it.Execute(queryprocessor.Step{SQL: "INSERT INTO items (id) VALUES (1)"}); err != nil {
 			return queryprocessor.Rollback, err
@@ -507,4 +570,88 @@ func TestARunAloneWhoseSharedReadsConflictEndsTheRun(t *testing.T) {
 		t.Fatalf("the commit of the run alone = %+v, %v, want an abort before the floor of the SHARED tables", ans, err)
 	}
 	mustRun(t, p, ta, "INSERT INTO items (id) VALUES (2)")
+}
+
+// refPublish is what a publish of the projection saw: the LSN that it
+// published, the floor of the history, and the LSN that the State Machine
+// of the Global Shard had published.
+type refPublish struct {
+	lsn, floor, applied logentry.LSN
+}
+
+// recordRefPublishes records each publish of the projection of n, until
+// the test ends. The record returns the publishes up to then.
+func recordRefPublishes(t *testing.T, n *Node) func() []refPublish {
+	var mu sync.Mutex
+	var seen []refPublish
+	hook := func(root refRoot) {
+		applied, _ := n.global.machine.Views().Applied()
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, refPublish{lsn: root.published, floor: n.ref.history.Floor(), applied: applied})
+	}
+	n.ref.beforePublish.Store(&hook)
+	t.Cleanup(func() { n.ref.beforePublish.Store(nil) })
+	return func() []refPublish {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(seen)
+	}
+}
+
+// The projection publishes an entry of the Global Shard before the State
+// Machine of the Global Shard does. So once a write of a SHARED table
+// returns, the projection holds it and its bytes, and a read-only
+// transaction of a tenant that begins then reads the SHARED table without
+// a conflict.
+func TestTheProjectionPublishesAnEntryBeforeTheStateMachine(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	ta, _, _, _ := distinctShardTenants(t)
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
+	publishes := recordRefPublishes(t, n)
+	_, before := n.ref.sharedData()
+	mustRun(t, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 10)")
+	lsn := n.global.adj.Load().AppendedLSN()
+	if published, bytes := n.ref.sharedData(); published < lsn || bytes <= before {
+		t.Fatalf("after the INSERT at LSN %d, the projection is at LSN %d with %d bytes, want the LSN and more than %d bytes", lsn, published, bytes, before)
+	}
+	for _, seen := range publishes() {
+		if seen.applied >= seen.lsn {
+			t.Fatalf("the projection published LSN %d after the State Machine of the Global Shard published LSN %d", seen.lsn, seen.applied)
+		}
+	}
+	err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: ta, ReadOnly: true}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+		_, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"})
+		return queryprocessor.Rollback, err
+	})
+	if err != nil {
+		t.Fatalf("a read-only transaction of a tenant after the INSERT: %v", err)
+	}
+}
+
+// An install of a snapshot of the Global Shard sets the floor of the
+// history of the projection before the projection publishes the installed
+// state, so a wait for that state ends on the floor.
+func TestAnInstallOnTheGlobalShardSetsTheFloorBeforeItPublishes(t *testing.T) {
+	n, p := openTestNode(t, clock.Real{})
+	mustRun(t, p, tenant.Key{}, "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))", "INSERT INTO plans (id, lim) VALUES (1, 10)")
+	publishes := recordRefPublishes(t, n)
+	n.global.applyMu.Lock()
+	v, err := n.global.machine.Views().View()
+	if err != nil {
+		n.global.applyMu.Unlock()
+		t.Fatal(err)
+	}
+	_, err = n.installed(n.global, v)
+	n.global.applyMu.Unlock()
+	if err = errors.Join(err, v.Close()); err != nil {
+		t.Fatal(err)
+	}
+	seen := publishes()
+	if len(seen) != 1 || seen[0].lsn != v.LSN() || seen[0].floor < v.LSN() {
+		t.Fatalf("the install at LSN %d published %+v, want one publish of the LSN with the floor at it", v.LSN(), seen)
+	}
+	if err := refMatchesGlobal(n); err != nil {
+		t.Fatal(err)
+	}
 }

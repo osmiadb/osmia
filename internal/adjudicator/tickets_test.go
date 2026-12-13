@@ -341,17 +341,17 @@ func TestWaitRefTicketsWaitsForTheEarlierTicketsOfItsTenantOnly(t *testing.T) {
 			t.Fatal("WaitRefTickets returned while two earlier tickets of its tenant were held")
 		}
 
-		a.ReleaseRefTicket(tn1, late)
-		a.ReleaseRefTicket(tn1, other)
-		a.ReleaseRefTicket(tn2, first)
-		a.ReleaseRefTicket(tn1, second)
+		a.ReleaseRefTicket(tn1, late, false)
+		a.ReleaseRefTicket(tn1, other, false)
+		a.ReleaseRefTicket(tn2, first, false)
+		a.ReleaseRefTicket(tn1, second, false)
 		synctest.Wait()
 		if len(done) != 0 {
 			t.Fatal("WaitRefTickets returned while the first earlier ticket of its tenant was held")
 		}
 
-		a.ReleaseRefTicket(tn1, second)
-		a.ReleaseRefTicket(tn1, first)
+		a.ReleaseRefTicket(tn1, second, false)
+		a.ReleaseRefTicket(tn1, first, false)
 		synctest.Wait()
 		if len(done) != 1 {
 			t.Fatal("WaitRefTickets did not return after the earlier tickets of its tenant were released")
@@ -361,8 +361,8 @@ func TestWaitRefTicketsWaitsForTheEarlierTicketsOfItsTenantOnly(t *testing.T) {
 		}
 
 		late2 := a.AcquireRefTicket(tn1)
-		a.ReleaseRefTicket(tn1, late2)
-		a.ReleaseRefTicket(tn2, other)
+		a.ReleaseRefTicket(tn1, late2, false)
+		a.ReleaseRefTicket(tn2, other, false)
 		if n := len(a.refTickets.queues); n != 0 {
 			t.Fatalf("the Adjudicator keeps %d queues of tickets after every ticket was released, want 0", n)
 		}
@@ -384,11 +384,105 @@ func TestWaitRefTicketsEndsWithItsContext(t *testing.T) {
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("WaitRefTickets after the end of its context = %v, want context.Canceled", err)
 		}
-		a.ReleaseRefTicket(tn, gen)
+		a.ReleaseRefTicket(tn, gen, false)
 		if n := len(a.refTickets.queues); n != 0 {
 			t.Fatalf("the Adjudicator keeps %d queues of tickets, want 0", n)
 		}
 	})
+}
+
+// appliedLSNs is the State Machine of a test: a wait for an LSN ends when
+// the test applies it.
+type appliedLSNs struct {
+	mu      sync.Mutex
+	applied logentry.LSN
+	waits   map[logentry.LSN]chan struct{}
+}
+
+func (s *appliedLSNs) wait(lsn logentry.LSN) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waits == nil {
+		s.waits = map[logentry.LSN]chan struct{}{}
+	}
+	c, ok := s.waits[lsn]
+	if !ok {
+		c = make(chan struct{})
+		s.waits[lsn] = c
+		if lsn <= s.applied {
+			close(c)
+		}
+	}
+	return c
+}
+
+// apply applies the entries up to lsn.
+func (s *appliedLSNs) apply(lsn logentry.LSN) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applied = lsn
+	for l, c := range s.waits {
+		if l <= lsn {
+			close(c)
+			delete(s.waits, l)
+		}
+	}
+}
+
+// A ticket whose commit ended after the Journal took its entry lasts until
+// the State Machine applied the entry, also when the context of the commit
+// ended first: a wait for the tickets of the tenant waits for the apply.
+// It lasts until the term stops when the entry is not applied before. A
+// ticket released with no entry ends at once.
+func TestARefTicketLastsUntilItsEntryIsApplied(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			j := newTermJournal(1, 0)
+			var sm appliedLSNs
+			a := Start(Config{Journal: j, NotLeader: errNotLeader, EntryLost: errEntryLost, Clock: fixedClock{}, WaitApplied: sm.wait})
+			tn := keyspace.ForTenant(1, "t1")
+			gen := a.AcquireRefTicket(tn)
+			req := write(0, "\x01a")
+			req.Tenant, req.RefTicket = tn, gen
+			ctx, cancel := context.WithCancel(t.Context())
+			out := commitIn(a, ctx, req)
+			synctest.Wait()
+			cancel()
+			r := <-out
+			if r.err != nil || r.ans.Kind != Unknown {
+				t.Fatalf("the commit whose context ended after the append = %+v, %v, want Unknown", r.ans, r.err)
+			}
+			a.ReleaseRefTicket(tn, gen, true)
+
+			done := make(chan error, 1)
+			go func() { done <- a.WaitRefTickets(t.Context(), tn) }()
+			synctest.Wait()
+			if len(done) != 0 {
+				t.Fatal("WaitRefTickets returned before the State Machine applied the entry of a released ticket")
+			}
+			if stop {
+				a.StopWaiting()
+			} else {
+				sm.apply(1)
+			}
+			synctest.Wait()
+			if len(done) != 1 {
+				t.Fatalf("WaitRefTickets did not return after the end of the ticket (stop %v)", stop)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("WaitRefTickets: %v", err)
+			}
+			if n := len(a.refTickets.queues); n != 0 || len(a.refTickets.held) != 0 {
+				t.Fatalf("the Adjudicator keeps %d queues and %d held tickets after the end of the ticket, want none", n, len(a.refTickets.held))
+			}
+
+			none := a.AcquireRefTicket(tn)
+			a.ReleaseRefTicket(tn, none, true)
+			if n := len(a.refTickets.queues); n != 0 {
+				t.Fatalf("a ticket with no entry lasts after its release in %d queues, want 0", n)
+			}
+		})
+	}
 }
 
 // The Adjudicator of the Global Shard rejects a request that makes the data

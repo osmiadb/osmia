@@ -58,7 +58,7 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 			if err != nil {
 				return exec.PageTokens{}, err
 			}
-			if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
+			if sp, ok := target.(ShardProcessor); ok && sp.Processor() != nil {
 				return sp.Processor().queryLocalPage(ctx, req, parsed, params, page, target.ID(), out)
 			}
 			if err := p.begin(kindQuery); err != nil {

@@ -167,7 +167,7 @@ func (a ticketAdjudicator) Commit(ctx context.Context, req commitrequest.Request
 		return a.Adjudicator.Commit(ctx, req)
 	}
 	gen := a.raw.AcquireRefTicket(req.Tenant)
-	defer a.raw.ReleaseRefTicket(req.Tenant, gen)
+	defer a.raw.ReleaseRefTicket(req.Tenant, gen, false)
 	ans, err := a.Adjudicator.Commit(ctx, req)
 	if err == nil && ans.Kind == commitrequest.Committed && !ans.Ticket.IsZero() {
 		<-a.storage.Wait(ans.LSN)

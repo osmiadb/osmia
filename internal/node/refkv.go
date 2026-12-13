@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
@@ -58,6 +59,10 @@ type refKV struct {
 	waits []refWait
 	// closed is true after close.
 	closed bool
+
+	// beforePublish, when it is not nil, runs in publish before the waits
+	// end, with the root that publish publishes. Tests set it.
+	beforePublish atomic.Pointer[func(refRoot)]
 }
 
 // refRoot is the root of the projection: lastRef is the LSN of the last
@@ -137,7 +142,7 @@ func openRefKV(o Options, opts kv.Options, global globalState) (*refKV, error) {
 		return r, nil
 	}
 	r.history = adjudicator.NewCommitHistory(global.LSN())
-	if err := r.rebuild(global); err != nil {
+	if err := r.rebuild(global, false); err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
 	return r, nil
@@ -159,10 +164,11 @@ func (r *refKV) loadShared() error {
 }
 
 // rebuild replaces the projection with the catalog and the SHARED tables of
-// the state v. The caller sets the floor of the history at the LSN of v. A
-// rebuild that does not end leaves a root that no open takes, so the next
-// open rebuilds again.
-func (r *refKV) rebuild(v globalState) error {
+// the state v. With resetHistory, it sets the floor of the history at the
+// LSN of v before it publishes v, so that a wait for that LSN ends on the
+// history of v. A rebuild that does not end leaves a root that no open
+// takes, so the next open rebuilds again.
+func (r *refKV) rebuild(v globalState, resetHistory bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var b kv.Batch
@@ -222,6 +228,9 @@ func (r *refKV) rebuild(v globalState) error {
 		return err
 	}
 	r.shared = shared
+	if resetHistory {
+		r.history.ResetFloor(v.LSN())
+	}
 	r.publish(root)
 	return nil
 }
@@ -345,9 +354,8 @@ func catalogAfter(lsn logentry.LSN, e logentry.Entry, before logentry.LSN) logen
 	return before
 }
 
-// apply publishes the entry e at lsn of the Global Shard, which the State
-// Machine applied, with the change c that change returned before the
-// State Machine applied it. An entry that changes no key of the projection
+// apply publishes the entry e at lsn of the Global Shard, with the change c
+// that change returned, before the State Machine applies it. An entry that changes no key of the projection
 // only moves its LSN, and writes nothing. The caller holds the lock of the
 // apply of the Global Shard.
 func (r *refKV) apply(lsn logentry.LSN, e logentry.Entry, c refChange) error {
@@ -465,6 +473,9 @@ func (r *refKV) bytesDelta(mutations []logentry.Mutation) (int64, error) {
 // publish makes root the state that the views read, and ends the waits for
 // its LSN. The caller holds mu.
 func (r *refKV) publish(root refRoot) {
+	if fn := r.beforePublish.Load(); fn != nil {
+		(*fn)(root)
+	}
 	r.root = root
 	kept := r.waits[:0]
 	for _, w := range r.waits {

@@ -134,11 +134,8 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, 
 	stale := testport.Enabled && testport.Defect(defectNodeKeepsStaleState)
 	switch sh.id {
 	case shardmap.GlobalID:
-		if err := n.ref.rebuild(v); err != nil {
+		if err := n.ref.rebuild(v, !stale); err != nil {
 			return nil, err
-		}
-		if !stale {
-			n.ref.history.ResetFloor(lsn)
 		}
 	case shardmap.MetaID:
 		if !stale {

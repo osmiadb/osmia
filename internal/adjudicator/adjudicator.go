@@ -55,9 +55,11 @@
 //
 // The Adjudicator of the Global Shard keeps the limit of the bytes of the
 // data of the SHARED tables. The node gives it the bytes that the applied
-// entries hold, and the Adjudicator adds the SharedDataDelta of each entry
-// that it appended after them. A request whose SharedDataDelta is positive
-// fails with SIZE_LIMIT_EXCEEDED when the sum would pass the limit. A
+// entries hold, and the Adjudicator adds the change of each entry that it
+// appended after them: its SharedDataDelta, and the change of the bytes of
+// the chunks of its BitmapEdits that are Shared, which the Adjudicator
+// makes. A request whose change is positive fails with
+// SIZE_LIMIT_EXCEEDED when the sum would pass the limit. A
 // request that makes the data smaller passes over the limit too, so that a
 // user can delete rows to make room.
 //
@@ -313,6 +315,7 @@
 package adjudicator
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -426,6 +429,11 @@ type Config struct {
 	// the Adjudicator of the Global Shard has them.
 	MaxSharedDataBytes int64
 	SharedData         func() (logentry.LSN, int64)
+	// WaitApplied returns a channel that closes when the State Machine of
+	// the shard applied the entry at an LSN, or stopped. A ticket whose
+	// entry the Journal took lasts until it closes. When it is nil, a ticket
+	// ends at its release.
+	WaitApplied func(logentry.LSN) <-chan struct{}
 
 	// Optional cache budget overrides; zero uses the default (or small-threshold)
 	// budget for each cache.
@@ -538,7 +546,7 @@ func Start(c Config) *Adjudicator {
 		serial:     make(chan struct{}, 1),
 		appended:   c.Floor,
 		floor:      c.Floor,
-		refTickets: refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}},
+		refTickets: refTickets{queues: map[keyspace.Tenant]*tenantRefQueue{}, applied: c.WaitApplied},
 		shared:     sharedData{max: c.MaxSharedDataBytes, applied: c.SharedData},
 		catalog:    c.CatalogVersion,
 		history:    history{floor: c.Floor, max: histMax},
@@ -824,15 +832,16 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 	if req.Catalog < a.catalog || (req.ChangesCatalog && req.CatalogVersion > 0 && req.CatalogVersion <= a.catalog) {
 		return commitrequest.Answer{Kind: commitrequest.BuildAgain, Catalog: a.CatalogLSN()}, false, nil
 	}
-	if err := a.shared.check(req.SharedDataDelta); err != nil {
-		return commitrequest.Answer{}, false, err
-	}
 	if retry, err := a.detachDropped(ctx, req, pre.streams, now); err != nil || retry {
 		return commitrequest.Answer{}, retry, err
 	}
-	updates, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
+	updates, sharedChunks, missing, err := a.bitmaps.prepare(req.BitmapEdits, req.Mutations, pre.chunks)
 	if err != nil || len(missing) > 0 {
 		return commitrequest.Answer{}, len(missing) > 0, err
+	}
+	sharedDelta := req.SharedDataDelta + sharedChunks
+	if err := a.shared.check(sharedDelta); err != nil {
+		return commitrequest.Answer{}, false, err
 	}
 	run, err := a.streams.prepare(req.StreamOps, pre.streams, now)
 	if err != nil || run == nil {
@@ -872,7 +881,10 @@ func (a *Adjudicator) decide(ctx context.Context, req commitrequest.Request, pre
 		return commitrequest.Answer{}, false, err
 	}
 	lsn := ticket.LSN()
-	a.shared.appended(lsn, req.SharedDataDelta)
+	if req.RefTicket != 0 {
+		a.refTickets.appended(req.Tenant, req.RefTicket, lsn)
+	}
+	a.shared.appended(lsn, sharedDelta)
 	a.counters.appended(ticket, filled, req.Mutations)
 	a.bitmaps.commit(lsn, req.Mutations, updates)
 	a.streams.commit(lsn, req.Mutations, run)
@@ -1175,38 +1187,79 @@ type refTickets struct {
 	// last is the number of the last ticket given.
 	last   uint64
 	queues map[keyspace.Tenant]*tenantRefQueue
+	// applied is Config.WaitApplied.
+	applied func(logentry.LSN) <-chan struct{}
+	// held holds the tickets that were released while the State Machine
+	// had not applied their entries, in increasing order of the LSNs of
+	// the entries. Each stays in its queue until its entry is applied or
+	// the term stops.
+	held []heldRefTicket
 }
 
-// tenantRefQueue holds the tickets of one tenant that are not released.
+// heldRefTicket is a released ticket gen of the tenant tn that lasts until
+// the State Machine applied its entry at lsn.
+type heldRefTicket struct {
+	tn  keyspace.Tenant
+	gen uint64
+	lsn logentry.LSN
+}
+
+// tenantRefQueue holds the tickets of one tenant that did not end.
 // The map of refTickets holds it while it has a ticket or a wait.
 type tenantRefQueue struct {
-	// active holds the numbers of the tickets, in increasing order.
-	active []uint64
-	// released closes when a ticket is released, and is replaced then.
+	// active holds the tickets, in increasing order of their numbers.
+	active []refTicket
+	// released closes when a ticket is released or ends, and is replaced
+	// then.
 	released chan struct{}
 	// waits counts the calls of WaitRefTickets that wait on the queue.
 	waits int
 }
 
+// refTicket is a ticket: its number, and the LSN of its entry when the
+// Journal took it, or 0. held is true after its release.
+type refTicket struct {
+	gen  uint64
+	lsn  logentry.LSN
+	held bool
+}
+
 // AcquireRefTicket gives a ticket of the tenant tn, and returns its number.
-// The caller releases it with ReleaseRefTicket.
+// The caller releases it with ReleaseRefTicket, and puts the number in the
+// RefTicket of its request.
 func (a *Adjudicator) AcquireRefTicket(tn keyspace.Tenant) uint64 {
 	t := &a.refTickets
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.prune(a.Stopped())
 	t.last++
 	q := t.queues[tn]
 	if q == nil {
 		q = &tenantRefQueue{released: make(chan struct{})}
 		t.queues[tn] = q
 	}
-	q.active = append(q.active, t.last)
+	q.active = append(q.active, refTicket{gen: t.last})
 	return t.last
 }
 
-// ReleaseRefTicket gives back the ticket gen of the tenant tn. A ticket
-// that is not held, such as one released before, is ignored.
-func (a *Adjudicator) ReleaseRefTicket(tn keyspace.Tenant, gen uint64) {
+// appended gives the ticket gen of tn the LSN lsn of the entry that the
+// Journal took.
+func (t *refTickets) appended(tn keyspace.Tenant, gen uint64, lsn logentry.LSN) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if q := t.queues[tn]; q != nil {
+		if i, found := q.find(gen); found {
+			q.active[i].lsn = lsn
+		}
+	}
+}
+
+// ReleaseRefTicket releases the ticket gen of the tenant tn. When entry is
+// true and the Journal took the entry of the ticket, the Journal can still
+// commit it, so the ticket lasts until the State Machine applied the entry
+// or the term stops. Otherwise the ticket ends at once. A ticket that is
+// not held, such as one released before, is ignored.
+func (a *Adjudicator) ReleaseRefTicket(tn keyspace.Tenant, gen uint64, entry bool) {
 	t := &a.refTickets
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1214,24 +1267,30 @@ func (a *Adjudicator) ReleaseRefTicket(tn keyspace.Tenant, gen uint64) {
 	if q == nil {
 		return
 	}
-	i, found := slices.BinarySearch(q.active, gen)
-	if !found {
+	i, found := q.find(gen)
+	if !found || q.active[i].held {
 		return
 	}
-	q.active = slices.Delete(q.active, i, i+1)
-	close(q.released)
-	q.released = make(chan struct{})
-	t.drop(tn, q)
+	if lsn := q.active[i].lsn; entry && lsn != 0 && t.applied != nil && !closed(t.applied(lsn)) && !closed(a.Stopped()) {
+		q.active[i].held = true
+		j, _ := slices.BinarySearchFunc(t.held, lsn, func(h heldRefTicket, lsn logentry.LSN) int { return cmp.Compare(h.lsn, lsn) })
+		t.held = slices.Insert(t.held, j, heldRefTicket{tn: tn, gen: gen, lsn: lsn})
+		q.wake()
+		return
+	}
+	t.end(tn, q, i)
 }
 
 // WaitRefTickets waits until each ticket of the tenant tn that was given
-// before the call is released. It does not wait for the tickets of other
+// before the call ended. It does not wait for the tickets of other
 // tenants, nor for those given after the call. It fails when ctx ends
 // first.
 func (a *Adjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error {
 	t := &a.refTickets
+	stopped := a.Stopped()
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.prune(stopped)
 	q := t.queues[tn]
 	if q == nil {
 		return nil
@@ -1242,19 +1301,72 @@ func (a *Adjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) er
 		q.waits--
 		t.drop(tn, q)
 	}()
-	for len(q.active) > 0 && q.active[0] <= upto {
+	for len(q.active) > 0 && q.active[0].gen <= upto {
 		released := q.released
+		var applied, stop <-chan struct{}
+		if first := q.active[0]; first.held {
+			applied, stop = t.applied(first.lsn), stopped
+		}
 		t.mu.Unlock()
-		//detcheck:allow a snapshot of a tenant waits for the release of the tickets of the tenant, and honors the context of its request
+		//detcheck:allow a snapshot of a tenant waits for the end of the tickets of the tenant, and honors the context of its request
 		select {
 		case <-released:
+		case <-applied:
+		case <-stop:
 		case <-ctx.Done():
 			t.mu.Lock()
 			return ctx.Err()
 		}
 		t.mu.Lock()
+		t.prune(stopped)
 	}
 	return nil
+}
+
+// prune ends the held tickets whose entries the State Machine applied, and
+// every held ticket once stopped is closed. The caller holds mu.
+func (t *refTickets) prune(stopped <-chan struct{}) {
+	all := len(t.held) > 0 && closed(stopped)
+	n := 0
+	for n < len(t.held) && (all || closed(t.applied(t.held[n].lsn))) {
+		h := t.held[n]
+		if q := t.queues[h.tn]; q != nil {
+			if i, found := q.find(h.gen); found {
+				t.end(h.tn, q, i)
+			}
+		}
+		n++
+	}
+	t.held = slices.Delete(t.held, 0, n)
+}
+
+// end ends the ticket at i of the queue q of tn. The caller holds mu.
+func (t *refTickets) end(tn keyspace.Tenant, q *tenantRefQueue, i int) {
+	q.active = slices.Delete(q.active, i, i+1)
+	q.wake()
+	t.drop(tn, q)
+}
+
+// find returns the index of the ticket gen in q.
+func (q *tenantRefQueue) find(gen uint64) (int, bool) {
+	return slices.BinarySearchFunc(q.active, gen, func(r refTicket, gen uint64) int { return cmp.Compare(r.gen, gen) })
+}
+
+// wake wakes the waits on q.
+func (q *tenantRefQueue) wake() {
+	close(q.released)
+	q.released = make(chan struct{})
+}
+
+// closed reports whether the channel c is closed.
+func closed(c <-chan struct{}) bool {
+	//detcheck:allow a select of one case and a default has no choice to make
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
 }
 
 // drop removes the queue q of tn when it holds no ticket and no wait. The

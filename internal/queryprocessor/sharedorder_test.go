@@ -179,6 +179,13 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 			}
 			return rows.Rows[0][0].AsInt64(), rows.Rows[0][1].AsInt64(), nil
 		}},
+		{"QueryOnTheTenantShard", func(ctx context.Context, _, tProc *Processor) (int64, int64, error) {
+			rows := &queryRows{}
+			if err := tProc.Query(ctx, tn, "SELECT lim, (SELECT COUNT(*) FROM items) FROM plans WHERE id = 1", nil, rows); err != nil {
+				return 0, 0, err
+			}
+			return rows.Rows[0][0].AsInt64(), rows.Rows[0][1].AsInt64(), nil
+		}},
 	}
 	for _, appendedOnly := range []bool{false, true} {
 		for _, r := range reads {

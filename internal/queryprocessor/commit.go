@@ -195,7 +195,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 	}
 	req.Tenant = refTenant(tx.Tenant())
 	if p.holdsShared() {
-		if req.SharedDataDelta, err = sharedDataDelta(req.Mutations, tx.Snapshot().Get, tx.SnapshotCatalog()); err != nil {
+		if err = sharedData(&req, tx.Snapshot().Get, tx.SnapshotCatalog()); err != nil {
 			return 0, false, abort(tx, err)
 		}
 	}
@@ -271,7 +271,7 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 	}}
 	req, err = tx.BuildAgain(req, view, v, b)
 	if err == nil && p.holdsShared() {
-		req.SharedDataDelta, err = sharedDataDelta(req.Mutations, view.Get, v.Reader(view.Get))
+		err = sharedData(&req, view.Get, v.Reader(view.Get))
 	}
 	p.catalogs.Release(v)
 	if cerr := view.Close(); err == nil {
@@ -313,16 +313,18 @@ func (p *Processor) holdsShared() bool {
 	return !p.isTenantShard() && p.shardID != shardmap.MetaID
 }
 
-// sharedDataDelta returns the change of the bytes of the data of the SHARED
-// tables that mutations make on the state that get reads, whose catalog cat
-// is: the sizes of the keys and the values of the rows, the row ID maps,
+// sharedData sets the SharedDataDelta of req, the change of the bytes of
+// the data of the SHARED tables that the mutations of req make on the state
+// that get reads, whose catalog cat is, and marks the BitmapEdits of req on
+// the SHARED tables as Shared: the Adjudicator adds the change of their
+// chunks, which it makes. The change of the mutations is the sizes of the keys and the values of the rows, the row ID maps,
 // and the entries of the indexes and of the unique constraints of the
 // SHARED tables that they write, less the sizes of those that they replace
 // or delete. A deletion of a range counts as no change, and a key that an
 // earlier deletion of a range in mutations holds counts as absent before.
 // So the change is never less than the change that the entry makes. It
 // reads each key that mutations write once.
-func sharedDataDelta(mutations []logentry.Mutation, get func([]byte) ([]byte, bool, error), cat catalog.Reader) (int64, error) {
+func sharedData(req *commitrequest.Request, get func([]byte) ([]byte, bool, error), cat catalog.Reader) error {
 	tables := map[uint64]bool{}
 	shared := func(key []byte) (bool, error) {
 		kind, id, ok := keyspace.GroupID(key)
@@ -357,7 +359,7 @@ func sharedDataDelta(mutations []logentry.Mutation, get func([]byte) ([]byte, bo
 		}
 		return int64(len(key) + len(v)), nil
 	}
-	for _, m := range mutations {
+	for _, m := range req.Mutations {
 		var key []byte
 		var size int64
 		switch m := m.(type) {
@@ -373,17 +375,25 @@ func sharedDataDelta(mutations []logentry.Mutation, get func([]byte) ([]byte, bo
 		}
 		is, err := shared(key)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		if !is {
 			continue
 		}
 		n, err := old(key)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		delta += size - n
 		sizes[string(key)] = size
 	}
-	return delta, nil
+	for i := range req.BitmapEdits {
+		is, err := shared(req.BitmapEdits[i].Key)
+		if err != nil {
+			return err
+		}
+		req.BitmapEdits[i].Shared = is
+	}
+	req.SharedDataDelta = delta
+	return nil
 }

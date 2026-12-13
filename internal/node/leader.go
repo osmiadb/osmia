@@ -199,6 +199,7 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		c.MaxSharedDataBytes = n.o.MaxSharedDataBytes
 		c.SharedData = n.ref.sharedData
 	}
+	c.WaitApplied = views.Wait
 	adj := adjudicator.Start(c)
 	sh.term = st.Term
 	if sh.proc != nil {

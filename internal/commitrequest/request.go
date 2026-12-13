@@ -43,13 +43,19 @@ type Request struct {
 	// Tenant Shard with SharedReads holds a ticket of the tenant until the
 	// entry is applied, and the snapshots of the tenant wait for it.
 	Tenant keyspace.Tenant
+	// RefTicket is the number of the ticket of Tenant that the commit
+	// holds, or 0. When the Journal takes the entry of the request, the
+	// ticket gets its LSN, so that the ticket lasts until the entry is
+	// applied.
+	RefTicket uint64
 	// SharedDataDelta is the change of the bytes of the data of the SHARED
 	// tables that the mutations make on the Global Shard: the keys and the
 	// values of the rows, the row ID maps, the index entries, and the unique
 	// entries that they write, less those that they replace or delete. A
-	// deletion of a range counts as no change. A request whose
-	// SharedDataDelta is positive is rejected when the data of the SHARED
-	// tables would grow over its limit.
+	// deletion of a range counts as no change. The chunks of the
+	// BitmapEdits are not in it: the Adjudicator adds their change. A
+	// request whose change is positive is rejected when the data of the
+	// SHARED tables would grow over its limit.
 	SharedDataDelta int64
 	// Writes are the ranges that the transaction declares as written. When
 	// the request commits, its entry joins the history with them, and a
@@ -538,11 +544,13 @@ type AssignedEmit struct {
 }
 
 // BitmapEdit applies bit sets and clears (offsets 0..4095) to one 4,096-bit
-// forward bitmap index chunk at Key.
+// forward bitmap index chunk at Key. Shared is true when the chunk is of a
+// SHARED table, so that its bytes count in the data of the SHARED tables.
 type BitmapEdit struct {
-	Key   []byte
-	Set   []uint16
-	Clear []uint16
+	Key    []byte
+	Set    []uint16
+	Clear  []uint16
+	Shared bool
 }
 
 // ReadRange reads the first keys of the range from lower up to upper, at

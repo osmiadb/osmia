@@ -28,14 +28,17 @@
 // Shard applies an entry that changes the catalog or the data of a SHARED
 // table, including a TRUNCATE and the deletion of the ranges of a dropped
 // table or index, the node first adds the ranges of the SHARED tables that
-// the entry writes to the history of the projection, then applies the entry
-// to the State Machine, and then writes those changes and the root to the
-// projection in one batch and publishes it. An entry that changes neither
-// only moves the LSN of the projection, in memory. Each entry must follow
+// the entry writes to the history of the projection, then writes those
+// changes and the root to the projection in one batch and publishes it, and
+// then applies the entry to the State Machine. So a wait for the State
+// Machine of the Global Shard at an LSN ends with the projection at that
+// LSN too. An entry that changes neither only moves the LSN of the
+// projection, in memory. Each entry must follow
 // the last one that the projection holds, so the projection never misses
 // one. The history keeps the writes of the SHARED tables, up to 128 MiB,
 // with the LSN of the projection when the node opened or installed a
-// snapshot as its floor.
+// snapshot as its floor. An install sets that floor before the projection
+// publishes the installed state.
 //
 // The checkpoint of the Global Shard writes the root at the LSN of the
 // checkpoint, and makes the projection durable. A node that opens on a
@@ -995,7 +998,9 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 // applyGlobal applies the entry at lsn to the State Machine of the Global
 // Shard, and to the projection of the SHARED tables. The history of the
 // projection gets the writes of the SHARED tables of the entry before the
-// projection publishes it. The caller holds the lock of the apply of the
+// projection publishes it, and the projection publishes it before the State
+// Machine does: a wait for the State Machine at lsn then ends with the
+// projection at lsn too. The caller holds the lock of the apply of the
 // Global Shard.
 func (n *Node) applyGlobal(lsn logentry.LSN, data []byte) error {
 	e, err := logentry.DecodeEntry(lsn, data)
@@ -1007,10 +1012,10 @@ func (n *Node) applyGlobal(lsn logentry.LSN, data []byte) error {
 		return fmt.Errorf("project the entry at LSN %d of the Global Shard: %w", lsn, err)
 	}
 	n.ref.history.Add(lsn, c.writes)
-	if err := n.global.machine.Apply(lsn, data); err != nil {
+	if err := n.ref.apply(lsn, e, c); err != nil {
 		return err
 	}
-	return n.ref.apply(lsn, e, c)
+	return n.global.machine.Apply(lsn, data)
 }
 
 func (n *Node) setDue() {
@@ -1271,7 +1276,8 @@ type shardAdjudicator struct {
 // commitShared commits req of the Tenant Shard sh, which read SHARED
 // tables, with commit. It holds a ticket of the tenant of req from before
 // the check of its reads of SHARED tables until the State Machine of sh
-// applied its entry, or until the commit ends without one. With the
+// applied its entry, or until the commit ends without one. The ticket
+// outlasts the call when ctx ends after the Journal took the entry. With the
 // ticket, it catches the projection up with the Global Shard, outside the
 // token of serial of the Adjudicator, and checks the reads of req against
 // the history of the projection after the snapshot of req: a write after it
@@ -1283,14 +1289,20 @@ func (n *Node) commitShared(ctx context.Context, sh *shardUnit, req commitreques
 		return commitrequest.Answer{}, err
 	}
 	gen := adj.AcquireRefTicket(req.Tenant)
-	defer adj.ReleaseRefTicket(req.Tenant, gen)
 	if _, err := (refSource{n: n}).ReadIndex(ctx); err != nil {
+		adj.ReleaseRefTicket(req.Tenant, gen, false)
 		return commitrequest.Answer{}, err
 	}
 	if reason, read, conflict := n.ref.history.Check(req.SharedSnapshot, req.SharedReads); conflict {
+		defer adj.ReleaseRefTicket(req.Tenant, gen, false)
 		return n.sharedConflict(ctx, adj, req, reason, read, commit)
 	}
+	req.RefTicket = gen
 	ans, err := commit(ctx, req)
+	// An error says that the Journal never commits an entry of req. After
+	// an answer, the ticket lasts until the shard applied the entry, also
+	// when ctx ends first.
+	defer adj.ReleaseRefTicket(req.Tenant, gen, err == nil)
 	if err == nil && ans.Kind == commitrequest.Committed && !ans.Ticket.IsZero() {
 		//detcheck:allow the ticket of a commit lasts until the shard applied its entry, the end of the term, or the end of its request
 		select {
@@ -1369,7 +1381,7 @@ func (r shardAlone) Commit(ctx context.Context, req commitrequest.Request) (comm
 	var err error
 	if len(req.SharedReads) > 0 && r.a.sh != r.a.n.global {
 		ans, err = r.a.n.commitShared(ctx, r.a.sh, req, r.Alone.Commit)
-		r.Alone.End()
+		r.End()
 	} else {
 		ans, err = r.Alone.Commit(ctx, req)
 	}

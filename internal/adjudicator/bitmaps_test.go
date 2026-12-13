@@ -775,10 +775,10 @@ func rangeDeleteTime(t *testing.T, n int) time.Duration {
 		c.commit(lsn, del, nil)
 		best = min(best, clock.Real{}.Now().Sub(start))
 	}
-	if _, missing, err := c.prepare(inside, nil, nil); err != nil || len(missing) != n {
+	if _, _, missing, err := c.prepare(inside, nil, nil); err != nil || len(missing) != n {
 		t.Fatalf("after the range delete, %d of the %d chunks in the range need a read (err %v), want all", len(missing), n, err)
 	}
-	if _, missing, err := c.prepare(outside, nil, nil); err != nil || len(missing) != 0 {
+	if _, _, missing, err := c.prepare(outside, nil, nil); err != nil || len(missing) != 0 {
 		t.Fatalf("after the range delete, %d of the %d chunks outside the range need a read (err %v), want none", len(missing), n, err)
 	}
 	return best
@@ -945,7 +945,7 @@ func TestBitmapCacheGivesTheCommittedChunks(t *testing.T) {
 							t.Fatal(err)
 						}
 						var missing [][]byte
-						if updates, missing, err = c.prepare(edits, mutations, pre); err != nil {
+						if updates, _, missing, err = c.prepare(edits, mutations, pre); err != nil {
 							t.Fatal(err)
 						}
 						if len(missing) == 0 {

@@ -10,6 +10,8 @@ import (
 	"testing/synctest"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
@@ -308,5 +310,231 @@ func TestSaveNumbersWaitsForTheEntryOfTheTermByItsTicket(t *testing.T) {
 		if ctxs := a.StopWaiting(); len(ctxs) != 0 {
 			t.Fatalf("StopWaiting returned %d contexts after the saves ended, want none", len(ctxs))
 		}
+	})
+}
+
+// A wait for the tickets of a tenant waits for each ticket of the tenant that
+// was given before it, and for no other ticket: not for a ticket of another
+// tenant, and not for a ticket given after the wait began. A release of a
+// ticket that is not held changes nothing.
+func TestWaitRefTicketsWaitsForTheEarlierTicketsOfItsTenantOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		tn1 := keyspace.ForTenant(1, "t1")
+		tn2 := keyspace.ForTenant(1, "t2")
+		if err := a.WaitRefTickets(t.Context(), tn1); err != nil {
+			t.Fatalf("WaitRefTickets with no ticket: %v", err)
+		}
+
+		other := a.AcquireRefTicket(tn2)
+		if err := a.WaitRefTickets(t.Context(), tn1); err != nil {
+			t.Fatalf("WaitRefTickets of a tenant while another tenant holds a ticket: %v", err)
+		}
+
+		first := a.AcquireRefTicket(tn1)
+		second := a.AcquireRefTicket(tn1)
+		done := make(chan error, 1)
+		go func() { done <- a.WaitRefTickets(t.Context(), tn1) }()
+		late := a.AcquireRefTicket(tn1)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("WaitRefTickets returned while two earlier tickets of its tenant were held")
+		}
+
+		a.ReleaseRefTicket(tn1, late, false)
+		a.ReleaseRefTicket(tn1, other, false)
+		a.ReleaseRefTicket(tn2, first, false)
+		a.ReleaseRefTicket(tn1, second, false)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("WaitRefTickets returned while the first earlier ticket of its tenant was held")
+		}
+
+		a.ReleaseRefTicket(tn1, second, false)
+		a.ReleaseRefTicket(tn1, first, false)
+		synctest.Wait()
+		if len(done) != 1 {
+			t.Fatal("WaitRefTickets did not return after the earlier tickets of its tenant were released")
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("WaitRefTickets: %v", err)
+		}
+
+		late2 := a.AcquireRefTicket(tn1)
+		a.ReleaseRefTicket(tn1, late2, false)
+		a.ReleaseRefTicket(tn2, other, false)
+		if n := len(a.refTickets.queues); n != 0 {
+			t.Fatalf("the Adjudicator keeps %d queues of tickets after every ticket was released, want 0", n)
+		}
+	})
+}
+
+// A wait for the tickets of a tenant ends with its context, and leaves no
+// queue behind.
+func TestWaitRefTicketsEndsWithItsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := Start(Config{Journal: newJournal(0), Clock: fixedClock{}})
+		tn := keyspace.ForTenant(1, "t1")
+		gen := a.AcquireRefTicket(tn)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- a.WaitRefTickets(ctx, tn) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("WaitRefTickets after the end of its context = %v, want context.Canceled", err)
+		}
+		a.ReleaseRefTicket(tn, gen, false)
+		if n := len(a.refTickets.queues); n != 0 {
+			t.Fatalf("the Adjudicator keeps %d queues of tickets, want 0", n)
+		}
+	})
+}
+
+// appliedLSNs is the State Machine of a test: a wait for an LSN ends when
+// the test applies it.
+type appliedLSNs struct {
+	mu      sync.Mutex
+	applied logentry.LSN
+	waits   map[logentry.LSN]chan struct{}
+}
+
+func (s *appliedLSNs) wait(lsn logentry.LSN) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waits == nil {
+		s.waits = map[logentry.LSN]chan struct{}{}
+	}
+	c, ok := s.waits[lsn]
+	if !ok {
+		c = make(chan struct{})
+		s.waits[lsn] = c
+		if lsn <= s.applied {
+			close(c)
+		}
+	}
+	return c
+}
+
+// apply applies the entries up to lsn.
+func (s *appliedLSNs) apply(lsn logentry.LSN) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applied = lsn
+	for l, c := range s.waits {
+		if l <= lsn {
+			close(c)
+			delete(s.waits, l)
+		}
+	}
+}
+
+// A ticket whose commit ended after the Journal took its entry lasts until
+// the State Machine applied the entry, also when the context of the commit
+// ended first: a wait for the tickets of the tenant waits for the apply.
+// It lasts until the term stops when the entry is not applied before. A
+// ticket released with no entry ends at once.
+func TestARefTicketLastsUntilItsEntryIsApplied(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			j := newTermJournal(1, 0)
+			var sm appliedLSNs
+			a := Start(Config{Journal: j, NotLeader: errNotLeader, EntryLost: errEntryLost, Clock: fixedClock{}, WaitApplied: sm.wait})
+			tn := keyspace.ForTenant(1, "t1")
+			gen := a.AcquireRefTicket(tn)
+			req := write(0, "\x01a")
+			req.Tenant, req.RefTicket = tn, gen
+			ctx, cancel := context.WithCancel(t.Context())
+			out := commitIn(a, ctx, req)
+			synctest.Wait()
+			cancel()
+			r := <-out
+			if r.err != nil || r.ans.Kind != Unknown {
+				t.Fatalf("the commit whose context ended after the append = %+v, %v, want Unknown", r.ans, r.err)
+			}
+			a.ReleaseRefTicket(tn, gen, true)
+
+			done := make(chan error, 1)
+			go func() { done <- a.WaitRefTickets(t.Context(), tn) }()
+			synctest.Wait()
+			if len(done) != 0 {
+				t.Fatal("WaitRefTickets returned before the State Machine applied the entry of a released ticket")
+			}
+			if stop {
+				a.StopWaiting()
+			} else {
+				sm.apply(1)
+			}
+			synctest.Wait()
+			if len(done) != 1 {
+				t.Fatalf("WaitRefTickets did not return after the end of the ticket (stop %v)", stop)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("WaitRefTickets: %v", err)
+			}
+			if n := len(a.refTickets.queues); n != 0 || len(a.refTickets.held) != 0 {
+				t.Fatalf("the Adjudicator keeps %d queues and %d held tickets after the end of the ticket, want none", n, len(a.refTickets.held))
+			}
+
+			none := a.AcquireRefTicket(tn)
+			a.ReleaseRefTicket(tn, none, true)
+			if n := len(a.refTickets.queues); n != 0 {
+				t.Fatalf("a ticket with no entry lasts after its release in %d queues, want 0", n)
+			}
+		})
+	}
+}
+
+// The Adjudicator of the Global Shard rejects a request that makes the data
+// of the SHARED tables larger than the limit, after the bytes that the
+// applied entries hold and the changes of the entries that it appended after
+// them. A request that makes the data no larger commits over the limit.
+func TestSharedDataLimitCountsTheAppliedAndTheAppendedEntries(t *testing.T) {
+	j := newJournal(0)
+	var appliedLSN logentry.LSN
+	appliedBytes := int64(90)
+	a := Start(Config{Journal: j, Clock: fixedClock{}, MaxSharedDataBytes: 100, SharedData: func() (logentry.LSN, int64) { return appliedLSN, appliedBytes }})
+	grow := func(snapshot logentry.LSN, key string, delta int64) Request {
+		req := write(snapshot, key)
+		req.SharedDataDelta = delta
+		return req
+	}
+	if ans := commit(t, a, grow(0, "\x01a", 10)); ans.Kind != Committed || ans.LSN != 1 {
+		t.Fatalf("a request up to the limit got %+v, want Committed at LSN 1", ans)
+	}
+	rejected := func(name string, run func() (Answer, error)) {
+		t.Helper()
+		ans, err := run()
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.SizeLimitExceeded {
+			t.Fatalf("%s got %+v, %v, want SIZE_LIMIT_EXCEEDED", name, ans, err)
+		}
+	}
+	rejected("a request one byte over the limit after an appended entry", func() (Answer, error) {
+		return a.Commit(t.Context(), grow(1, "\x01b", 1))
+	})
+	rejected("the request of a run alone over the limit", func() (Answer, error) {
+		alone, err := a.Alone(t.Context())
+		if err != nil {
+			return Answer{}, err
+		}
+		return alone.Commit(t.Context(), grow(alone.LSN(), "\x01b", 1))
+	})
+	if n := j.count(); n != 1 {
+		t.Fatalf("the journal has %d entries after the rejected requests, want 1", n)
+	}
+	if ans := commit(t, a, grow(1, "\x01c", 0)); ans.Kind != Committed {
+		t.Fatalf("a request that changes no byte over the limit got %+v, want Committed", ans)
+	}
+	if ans := commit(t, a, grow(2, "\x01d", -5)); ans.Kind != Committed || ans.LSN != 3 {
+		t.Fatalf("a request that makes the data smaller got %+v, want Committed at LSN 3", ans)
+	}
+	// The applied entries up to LSN 2 hold 100 bytes; the entry at LSN 3
+	// is appended only.
+	appliedLSN, appliedBytes = 2, 100
+	if ans := commit(t, a, grow(3, "\x01e", 5)); ans.Kind != Committed {
+		t.Fatalf("a request back up to the limit got %+v, want Committed", ans)
+	}
+	rejected("a request one byte over the limit after the applied entries", func() (Answer, error) {
+		return a.Commit(t.Context(), grow(4, "\x01f", 1))
 	})
 }

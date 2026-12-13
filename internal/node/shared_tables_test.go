@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -75,21 +76,22 @@ func (c *collectRows) Row(vals []types.Value) error {
 func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	vc := clock.NewVirtual(clock.Real{})
 	n, p := openTestNode(t, vc)
-	tnA, _, _, _ := distinctShardTenants(t)
+	tnA, _, shardA, _ := distinctShardTenants(t)
+	proc := n.byID[shardA].proc
 
 	// 1. Before any SHARED table exists, a tenanted interactive Transaction
-	// must NOT pin a Shard 0 snapshot.
+	// holds the snapshot of its Tenant Shard alone.
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE items (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE items: %v", err)
 	}
 	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
-		if got := n.global.proc.Snapshots().Len(); got != 0 {
-			t.Fatalf("Shard 0 live snapshots without SHARED tables = %d, want 0", got)
-		}
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT id FROM items"}); err != nil {
 			return queryprocessor.Rollback, err
+		}
+		if got := proc.Snapshots().Len(); got != 1 {
+			return queryprocessor.Rollback, fmt.Errorf("live snapshots of the Tenant Shard without SHARED tables = %d, want 1", got)
 		}
 		return queryprocessor.Commit, nil
 	}); err != nil {
@@ -97,7 +99,8 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	}
 
 	// 2. Create a SHARED table. Now a tenanted interactive Transaction pins a
-	// Shard 0 snapshot at Begin and releases it on end.
+	// snapshot of the SHARED tables at its first read of one, and releases it
+	// on end.
 	if _, err := executeTx(p, t.Context(), tenant.Key{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
@@ -110,22 +113,25 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	}
 
 	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
-		if got := n.global.proc.Snapshots().Len(); got != 1 {
-			t.Fatalf("Shard 0 live snapshots with SHARED table = %d, want 1", got)
+		if got := proc.Snapshots().Len(); got != 1 {
+			return queryprocessor.Rollback, fmt.Errorf("live snapshots of the Tenant Shard before a read of a SHARED table = %d, want 1", got)
 		}
 		res, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"})
 		if err != nil {
 			return queryprocessor.Rollback, err
 		}
 		if len(res.Rows) != 1 || res.Rows[0][0].AsInt64() != 100 {
-			t.Fatalf("plans read = %v, want [[100]]", res.Rows)
+			return queryprocessor.Rollback, fmt.Errorf("plans read = %v, want [[100]]", res.Rows)
+		}
+		if got := proc.Snapshots().Len(); got != 2 {
+			return queryprocessor.Rollback, fmt.Errorf("live snapshots of the Tenant Shard after a read of a SHARED table = %d, want 2", got)
 		}
 		return queryprocessor.Rollback, nil
 	}); err != nil {
 		t.Fatalf("Transaction with SHARED table: %v", err)
 	}
-	if got := n.global.proc.Snapshots().Len(); got != 0 {
-		t.Fatalf("Shard 0 live snapshots after rollback = %d, want 0", got)
+	if got := proc.Snapshots().Len(); got != 0 {
+		t.Fatalf("live snapshots of the Tenant Shard after rollback = %d, want 0", got)
 	}
 
 	// 3. Verify SNAPSHOT_EXPIRED triggers when virtual clock advances past 5m
@@ -149,8 +155,8 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 	if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.SnapshotExpired {
 		t.Fatalf("expired interactive tx err = %v, want SNAPSHOT_EXPIRED", err)
 	}
-	if got := n.global.proc.Snapshots().Len(); got != 0 {
-		t.Fatalf("Shard 0 live snapshots after expiry = %d, want 0", got)
+	if got := proc.Snapshots().Len(); got != 0 {
+		t.Fatalf("live snapshots of the Tenant Shard after expiry = %d, want 0", got)
 	}
 }
 
@@ -180,7 +186,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "INSERT INTO orders (id, note) VALUES (1, 'a')"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		n.shard0History.ResetFloor(n.global.machine.AppliedLSN() + 10)
+		n.ref.history.ResetFloor(n.global.machine.AppliedLSN() + 10)
 		return queryprocessor.Commit, nil
 	})
 	if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.TxConflict {
@@ -190,19 +196,19 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	}
 
 	// Restore floor to current Shard 0 AppliedLSN for subsequent checks.
-	n.shard0History.ResetFloor(n.global.machine.AppliedLSN())
+	n.ref.history.ResetFloor(n.global.machine.AppliedLSN())
 
 	// Read-only tenanted transaction survives floor bump without conflict.
 	if err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tnA}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		n.shard0History.ResetFloor(n.global.machine.AppliedLSN() + 10)
+		n.ref.history.ResetFloor(n.global.machine.AppliedLSN() + 10)
 		return queryprocessor.Commit, nil
 	}); err != nil {
 		t.Fatalf("read-only tx after floor bump = %v, want nil", err)
 	}
-	n.shard0History.ResetFloor(n.global.machine.AppliedLSN())
+	n.ref.history.ResetFloor(n.global.machine.AppliedLSN())
 
 	// 2. Unrelated DDL sync on Shard 0 does NOT cause false conflict because
 	// shard0Writes skips catalog descriptor keys.

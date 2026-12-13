@@ -60,14 +60,23 @@
 // that version, which the package catalog keeps, so a statement on an object
 // whose definition did not change decodes no definition.
 //
-// A request of a tenant on a Data Shard reads the SHARED tables on a snapshot
-// of Shard 0. It pins that snapshot first, and then the snapshot of the Data
-// Shard: at or after the last committed entry, and the last entry whose
-// reads of SHARED tables passed the check of the Adjudicator, both as they
-// are after the snapshot of Shard 0. A tenant write that read a SHARED row
-// before a write of Shard 0 comes before that write, so a request that reads
-// the write of Shard 0 reads the tenant write too. A request that reads no
-// SHARED table pins no snapshot of Shard 0.
+// A request of a tenant on a Tenant Shard reads the SHARED tables on a
+// snapshot of the projection of the Global Shard that the node keeps (Ref).
+// Each snapshot of a tenant on a Tenant Shard first waits for the commits of
+// the tenant whose reads of SHARED tables the node was checking. A Query and
+// a batch pin the snapshot of the projection first, after the projection
+// caught up with the Global Shard, then wait for those commits, and then pin
+// the snapshot of the Tenant Shard at or after its last committed entry. A
+// tenant write that read a SHARED row before a write of the Global Shard
+// comes before that write, so a request that reads the write of the Global
+// Shard reads the tenant write too. An interactive transaction records the
+// LSN of the projection when it begins, and pins the snapshot of the
+// projection at its first read of a SHARED table, as lazyShared says. A
+// request that reads no SHARED table pins no snapshot of the projection.
+//
+// The Query Processor of the Global Shard gives each commit request the
+// change of the bytes of the data of the SHARED tables that its mutations
+// make, and the Adjudicator keeps their limit with it.
 //
 // A CROSS TENANT read-only Query (tenant == "") runs over MultiView, which
 // opens linearizable snapshots in parallel across only the shards needed by
@@ -100,6 +109,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -205,11 +215,30 @@ type Adjudicator interface {
 	// than every UUID that NewV7 returned before, and every UUID that a
 	// committed transaction of an earlier term wrote.
 	NewV7() uuid.UUID
-	// SharedProposedLSN returns the LSN of the last entry that the
-	// Adjudicator appended for a commit whose reads of SHARED tables passed
-	// the check, or 0. It covers each such commit whose check passed before
-	// the call. It fails when ctx ends first.
-	SharedProposedLSN(ctx context.Context) (logentry.LSN, error)
+	// WaitRefTickets waits until each commit of the tenant tn whose reads
+	// of SHARED tables the node began to check before the call ended, or
+	// the State Machine applied its entry. It fails when ctx ends first.
+	WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error
+}
+
+// Ref is the projection of the SHARED tables of the Global Shard on the
+// node, from which a Tenant Shard reads them. The node passes it.
+type Ref interface {
+	// ReadIndex confirms the leadership of the Global Shard, waits until
+	// the projection holds every entry that the Global Shard committed
+	// before the call, and returns the LSN that it then holds.
+	ReadIndex(ctx context.Context) (logentry.LSN, error)
+	// View returns a view of the last state of the projection.
+	View() (View, error)
+	// PublishedLSN returns the LSN of the last entry of the Global Shard
+	// that the projection holds. It does not wait.
+	PublishedLSN() logentry.LSN
+	// Wait waits until the projection holds the entry at lsn.
+	Wait(ctx context.Context, lsn logentry.LSN) error
+	// Check checks reads of the state of the projection at snapshot
+	// against the writes of the SHARED tables after it, as the
+	// CommitHistory of the Adjudicator does.
+	Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool)
 }
 
 // Alone is a run alone.
@@ -244,7 +273,7 @@ type Config struct {
 	Metrics Metrics
 	// Server is the state of the server, which system.server shows.
 	Server sysview.Server
-	// Router routes shard lookups and catalog catch-up across Meta, Shard 0,
+	// Router routes shard lookups and catalog catch-up across Meta, the Global Shard,
 	// and Data Shards. When nil, Processor uses a single-shard adapter.
 	Router ShardRouter
 	// Catalogs is the shared catalog version cache across shards. When nil,
@@ -259,6 +288,9 @@ type Config struct {
 	// Holding, when non-nil, shares the batch_hold active flag across shards
 	// so holding one batch does not block other shards.
 	Holding *atomic.Bool
+	// Ref is the projection of the SHARED tables, from which a Tenant Shard
+	// reads them. Only a Tenant Shard has it.
+	Ref Ref
 }
 
 // Processor runs the batches and the queries. Its methods are safe for
@@ -273,6 +305,8 @@ type Processor struct {
 	router     ShardRouter
 	shardID    string
 	multiShard bool
+	// ref is the projection of the SHARED tables, or nil.
+	ref Ref
 	// holding points to the active batch_hold flag (either ownHolding or shared).
 	holding    *atomic.Bool
 	ownHolding atomic.Bool
@@ -326,6 +360,7 @@ func Start(ctx context.Context, c Config) (*Processor, error) {
 		router:     c.Router,
 		shardID:    c.ShardID,
 		multiShard: c.Router != nil,
+		ref:        c.Ref,
 		holding:    c.Holding,
 		kinds:      map[string]int{},
 	}
@@ -450,61 +485,72 @@ func (p *Processor) newTxWithShared(s, shared *snapshot, req *account.Request) *
 	return txn.NewWithShared(s, shared, leader{p: p}, req)
 }
 
-// isTenantShard reports whether p is a multi-shard tenant Data Shard (neither
-// Meta nor Shard 0) that needs a separate Shard 0 snapshot to read SHARED tables.
+// isTenantShard reports whether p is a multi-shard Tenant Shard (neither
+// Meta nor the Global Shard), which reads SHARED tables from the projection.
 func (p *Processor) isTenantShard() bool {
 	return p.multiShard && p.shardID != "" && p.shardID != shardmap.GlobalID && p.shardID != shardmap.MetaID
 }
 
-// openShard0Snapshot opens a linearizable snapshot on Shard 0, tracking it in
-// Shard 0's live snapshot registry for SNAPSHOT_EXPIRED and MVCC GC when Shard 0
-// owns a Processor.
-func (p *Processor) openShard0Snapshot(ctx context.Context) (*snapshot, error) {
-	global := p.router.Global()
-	if sp, ok := global.(ShardProcessor); ok && sp.Processor() != nil && sp.Processor() != p {
-		gp := sp.Processor()
-		lsn, err := gp.readLSN(ctx)
-		if err != nil {
+// refTenant returns the tenant of the keys of tn.
+func refTenant(tn tenant.Key) keyspace.Tenant {
+	if id, ok := tn.Get(); ok {
+		return keyspace.ForTenant(tn.TypeID(), id)
+	}
+	return keyspace.NoTenant()
+}
+
+// tenantSnapshot returns the snapshot of a request of the tenant tn, as
+// confirmedSnapshot does. On a Tenant Shard, it first waits for each commit
+// of tn whose reads of SHARED tables the node was checking, so that the
+// snapshot holds the entry of each such commit that read a state of the
+// SHARED tables before a later write of the Global Shard. It talks to no
+// other shard.
+func (p *Processor) tenantSnapshot(ctx context.Context, tn tenant.Key, minLSN logentry.LSN) (*snapshot, error) {
+	if p.isTenantShard() {
+		if err := p.adj.WaitRefTickets(ctx, refTenant(tn)); err != nil {
 			return nil, err
 		}
-		return gp.snapshot(ctx, lsn, false)
 	}
-	lsn, err := readLSN(ctx, global.Journal())
-	if err != nil {
+	return p.confirmedSnapshot(ctx, minLSN)
+}
+
+// openRefSnapshot catches the projection of the SHARED tables up with the
+// Global Shard, and returns a snapshot of it, in the registry of the live
+// snapshots of p.
+func (p *Processor) openRefSnapshot(ctx context.Context) (*snapshot, error) {
+	if _, err := p.ref.ReadIndex(ctx); err != nil {
 		return nil, err
 	}
-	select {
-	case <-global.Storage().Wait(lsn):
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if _, err := global.Storage().Applied(); err != nil {
-		return nil, stateStopped()
-	}
-	view, err := global.Storage().View()
+	return p.refSnapshot()
+}
+
+// refSnapshot returns a snapshot of the last state of the projection of the
+// SHARED tables, in the registry of the live snapshots of p.
+func (p *Processor) refSnapshot() (*snapshot, error) {
+	view, err := p.ref.View()
 	if err != nil {
 		return nil, stateStopped()
 	}
 	return &snapshot{
 		View:      view,
-		entry:     p.snapshots.add(view.LSN(), global.LeaderTime()),
+		entry:     p.snapshots.add(view.LSN(), p.now()),
 		snapshots: p.snapshots,
 		catalog:   p.catalogs.Take(view.CatalogVersion()),
 		catalogs:  p.catalogs,
 	}, nil
 }
 
-// alignSharedSnapshot returns the snapshots of a request on a tenant Data
-// Shard that s pinned: the snapshot of the Data Shard, and the snapshot of
-// Shard 0 when need(s) returns true. When need(s) returns false, Shard 0 is
-// never touched, and it returns s. Otherwise it pins the snapshot of Shard 0
-// first, and then the snapshot of the Data Shard with afterShared, with the
-// catalog_version of the snapshot that need decided on, respecting
-// min_catalog_version and catching up whichever shard lags. When the
-// catalog_versions differ, it pins both again, and need decides again.
-// minLSN is the LSN that the snapshot of the Data Shard must be at or after.
-// On error, s is closed.
-func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN logentry.LSN, need func(*snapshot) (bool, error)) (*snapshot, *snapshot, error) {
+// alignSharedSnapshot returns the snapshots of a request of the tenant tn
+// on a Tenant Shard that s pinned: the snapshot of the Tenant Shard, and
+// the snapshot of the projection of the SHARED tables when need(s) returns
+// true. When need(s) returns false, it reads no SHARED table, and returns
+// s. Otherwise it pins the snapshot of the projection first, and then the
+// snapshot of the Tenant Shard with afterShared, with the catalog_version
+// of the snapshot that need decided on, respecting min_catalog_version and
+// catching up whichever shard lags. When the catalog_versions differ, it
+// pins both again, and need decides again. minLSN is the LSN that the
+// snapshot of the Tenant Shard must be at or after. On error, s is closed.
+func (p *Processor) alignSharedSnapshot(ctx context.Context, tn tenant.Key, s *snapshot, minLSN logentry.LSN, need func(*snapshot) (bool, error)) (*snapshot, *snapshot, error) {
 	if !p.isTenantShard() {
 		return s, nil, nil
 	}
@@ -522,11 +568,11 @@ func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN
 		if err := p.router.CatchUpCatalog(ctx, targetVer, shardmap.GlobalID); err != nil {
 			return nil, nil, errors.Join(err, s.Close())
 		}
-		shared, err := p.openShard0Snapshot(ctx)
+		shared, err := p.openRefSnapshot(ctx)
 		if err != nil {
 			return nil, nil, errors.Join(err, s.Close())
 		}
-		s, err = p.afterShared(ctx, s, minLSN)
+		s, err = p.afterShared(ctx, tn, s, minLSN)
 		if err != nil {
 			return nil, nil, errors.Join(err, shared.Close())
 		}
@@ -545,28 +591,28 @@ func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN
 		if err := p.router.CatchUpCatalog(ctx, target, p.shardID, shardmap.GlobalID); err != nil {
 			return nil, nil, err
 		}
-		s, err = p.confirmedSnapshot(ctx, minLSN)
+		s, err = p.tenantSnapshot(ctx, tn, minLSN)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 }
 
-// afterShared returns the snapshot of the Data Shard of a request that
-// pinned its snapshot of Shard 0 before the call: at or after minLSN, the
-// last committed entry, and the SharedProposedLSN of the Adjudicator. It
-// returns s when s is at or after them, and closes s otherwise. On error, s
-// is closed.
-func (p *Processor) afterShared(ctx context.Context, s *snapshot, minLSN logentry.LSN) (*snapshot, error) {
-	proposed, err := p.adj.SharedProposedLSN(ctx)
-	if err != nil {
+// afterShared returns the snapshot of the Tenant Shard of a request of the
+// tenant tn that pinned its snapshot of the projection before the call: it
+// waits for the commits of tn whose reads of SHARED tables the node was
+// checking, and returns a snapshot at or after minLSN and the last
+// committed entry. It returns s when s is at or after them, and closes s
+// otherwise. On error, s is closed.
+func (p *Processor) afterShared(ctx context.Context, tn tenant.Key, s *snapshot, minLSN logentry.LSN) (*snapshot, error) {
+	if err := p.adj.WaitRefTickets(ctx, refTenant(tn)); err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
 	committed, err := p.readLSN(ctx)
 	if err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
-	lsn := max(committed, proposed, minLSN)
+	lsn := max(committed, minLSN)
 	if s.LSN() >= lsn {
 		return s, nil
 	}

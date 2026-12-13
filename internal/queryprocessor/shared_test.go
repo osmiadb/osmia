@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -146,18 +147,84 @@ type twoShards struct {
 	// tenantWait, when it is not nil, runs before each wait of the Query
 	// Processor of shard_1 for its State Machine, with the LSN of the wait.
 	tenantWait func(logentry.LSN)
+	// ticketWait, when it is not nil, runs before each wait of shard_1 for
+	// the tickets of a tenant.
+	ticketWait func()
 }
 
-// startTwoShards starts the Query Processors of Shard 0 and of the tenant
-// shard shard_1 with the setup c. The Adjudicator of shard_1 checks the
-// SHARED reads against a history of the writes of Shard 0 that stays empty,
-// so a SHARED read of the tests conflicts with no write of Shard 0.
+// ticketAdjudicator is the Adjudicator of shard_1 of startTwoShards. As the
+// node does, a commit that read SHARED tables holds a ticket of its tenant
+// from before its commit until the State Machine applied its entry.
+type ticketAdjudicator struct {
+	Adjudicator
+	raw     *adjudicator.Adjudicator
+	storage Storage
+	before  func()
+}
+
+func (a ticketAdjudicator) Commit(ctx context.Context, req commitrequest.Request) (commitrequest.Answer, error) {
+	if len(req.SharedReads) == 0 {
+		return a.Adjudicator.Commit(ctx, req)
+	}
+	gen := a.raw.AcquireRefTicket(req.Tenant)
+	defer a.raw.ReleaseRefTicket(req.Tenant, gen, false)
+	ans, err := a.Adjudicator.Commit(ctx, req)
+	if err == nil && ans.Kind == commitrequest.Committed && !ans.Ticket.IsZero() {
+		<-a.storage.Wait(ans.LSN)
+	}
+	return ans, err
+}
+
+func (a ticketAdjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error {
+	if a.before != nil {
+		a.before()
+	}
+	return a.raw.WaitRefTickets(ctx, tn)
+}
+
+// testRef is the projection of the SHARED tables of startTwoShards: the
+// state of the Global Shard itself, with a history of its writes that stays
+// empty, so a SHARED read of the tests conflicts with no write of the Global
+// Shard.
+type testRef struct {
+	router  *twoShardRouter
+	history *adjudicator.CommitHistory
+}
+
+func (r testRef) global() *Processor { return r.router.global.proc }
+
+func (r testRef) ReadIndex(ctx context.Context) (logentry.LSN, error) {
+	lsn, err := r.global().readLSN(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return lsn, r.global().waitApplied(ctx, lsn)
+}
+
+func (r testRef) View() (View, error) { return r.global().storage.View() }
+
+func (r testRef) PublishedLSN() logentry.LSN {
+	lsn, _ := r.global().storage.Applied()
+	return lsn
+}
+
+func (r testRef) Wait(ctx context.Context, lsn logentry.LSN) error {
+	return r.global().waitApplied(ctx, lsn)
+}
+
+func (r testRef) Check(snapshot logentry.LSN, reads []commitrequest.Range) (commitrequest.Reason, int, bool) {
+	return r.history.Check(snapshot, reads)
+}
+
+// startTwoShards starts the Query Processors of the Global Shard and of the
+// tenant shard shard_1 with the setup c. shard_1 reads the SHARED tables
+// through a testRef.
 func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShardRouter) {
 	t.Helper()
 	clk := clock.NewVirtual(&fixedClock{t0})
 	router := &twoShardRouter{}
 
-	makeShard := func(id string, c twoShards, shared *adjudicator.CommitHistory) *Processor {
+	makeShard := func(id string, c twoShards, ref Ref) *Processor {
 		var e *env
 		var log journal.Log
 		if c.tenantLog != nil {
@@ -175,15 +242,14 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			t.Fatalf("HighestObjectID(%s): %v", id, err)
 		}
 		rawAdj := adjudicator.Start(adjudicator.Config{
-			Journal:       log,
-			Closed:        journal.ErrClosed,
-			Clock:         clk,
-			LeaderTime:    e.machine.Views().LeaderTime(),
-			Floor:         log.CommittedLSN(),
-			ObjectIDs:     highest,
-			ReadChunk:     ReadChunk(state),
-			ReadRange:     readRange(state),
-			SharedHistory: shared,
+			Journal:    log,
+			Closed:     journal.ErrClosed,
+			Clock:      clk,
+			LeaderTime: e.machine.Views().LeaderTime(),
+			Floor:      log.CommittedLSN(),
+			ObjectIDs:  highest,
+			ReadChunk:  ReadChunk(state),
+			ReadRange:  readRange(state),
 		})
 		var adj Adjudicator = &testAdjudicator{Adjudicator: rawAdj}
 		if c.wrapTenantAdj != nil {
@@ -193,6 +259,9 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 		if c.tenantWait != nil {
 			storage = waitHook{Storage: state, before: c.tenantWait}
 		}
+		if ref != nil {
+			adj = ticketAdjudicator{Adjudicator: adj, raw: rawAdj, storage: state, before: c.ticketWait}
+		}
 		proc, err := Start(t.Context(), Config{
 			Storage:     storage,
 			Journal:     log,
@@ -201,6 +270,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 			Router:      router,
 			Catalogs:    catalog.NewVersions(),
 			ShardID:     id,
+			Ref:         ref,
 		})
 		if err != nil {
 			t.Fatalf("Start(%s): %v", id, err)
@@ -209,7 +279,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	}
 
 	gProc := makeShard(shardmap.GlobalID, twoShards{}, nil)
-	tProc := makeShard("shard_1", c, adjudicator.NewCommitHistory(0))
+	tProc := makeShard("shard_1", c, testRef{router: router, history: adjudicator.NewCommitHistory(0)})
 	router.global = twoShardEntry{id: shardmap.GlobalID, proc: gProc}
 	router.tenant = twoShardEntry{id: "shard_1", proc: tProc}
 

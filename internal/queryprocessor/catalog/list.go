@@ -71,3 +71,23 @@ func (s Scan) HasSharedTables() (bool, error) {
 	}
 	return found, err
 }
+
+// SharedTables calls fn with the ID of each SHARED table of the state, in
+// the order of the IDs. It stops at the first error of fn, and returns it.
+func (s Scan) SharedTables(fn func(id ObjectID) error) error {
+	span := keyspace.DescriptorSpan()
+	return s(span.Start, span.End, func(key, value []byte) error {
+		var msg internalv1.Descriptor
+		if err := unmarshal(value, &msg); err != nil {
+			return err
+		}
+		if tbl := msg.GetTable(); tbl == nil || !tbl.GetIsShared() {
+			return nil
+		}
+		id, err := keyspace.DecodeDescriptorKey(key)
+		if err != nil {
+			return err
+		}
+		return fn(ObjectID(id))
+	})
+}

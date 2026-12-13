@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/adjudicator"
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal"
@@ -194,9 +195,11 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 		c.ConsumersReady = n.consumersReady(sh)
 		n.recordLeadEnds(sh)
 	}
-	if sh != n.meta && sh != n.global {
-		c.SharedHistory = n.shard0History
+	if sh == n.global {
+		c.MaxSharedDataBytes = n.o.MaxSharedDataBytes
+		c.SharedData = n.ref.sharedData
 	}
+	c.WaitApplied = views.Wait
 	adj := adjudicator.Start(c)
 	sh.term = st.Term
 	if sh.proc != nil {
@@ -376,10 +379,15 @@ func (a termAdjudicator) NewV7() uuid.UUID {
 	return a.n.termClock(time.Time{}).NewV7()
 }
 
-func (a termAdjudicator) SharedProposedLSN(ctx context.Context) (logentry.LSN, error) {
-	adj, err := a.sh.leading()
-	if err != nil {
-		return 0, err
+// WaitRefTickets waits until each ticket of the tenant tn that the
+// Adjudicator of the term gave before the call is released. Before the
+// Adjudicator of a term serves it, no commit of the term holds a ticket,
+// and it returns at once: the read of the leadership of the request
+// decides whether the request runs.
+func (a termAdjudicator) WaitRefTickets(ctx context.Context, tn keyspace.Tenant) error {
+	adj := a.sh.adj.Load()
+	if adj == nil {
+		return nil
 	}
-	return adj.SharedProposedLSN(ctx)
+	return adj.WaitRefTickets(ctx, tn)
 }

@@ -58,7 +58,7 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, pa
 			if err != nil {
 				return exec.PageTokens{}, err
 			}
-			if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
+			if sp, ok := target.(ShardProcessor); ok && sp.Processor() != nil {
 				return sp.Processor().queryLocalPage(ctx, req, parsed, params, page, target.ID(), out)
 			}
 			if err := p.begin(kindQuery); err != nil {
@@ -91,13 +91,13 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, pa
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return exec.PageTokens{}, err
 	}
-	s, err := p.confirmedSnapshot(ctx, 0)
+	s, err := p.tenantSnapshot(ctx, req.Tenant(), 0)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
 	var shared *snapshot
 	if p.isTenantShard() {
-		s, shared, err = p.alignSharedSnapshot(ctx, s, 0, func(sn *snapshot) (bool, error) {
+		s, shared, err = p.alignSharedSnapshot(ctx, req.Tenant(), s, 0, func(sn *snapshot) (bool, error) {
 			return stmtReferencesShared(parsed.Statement, sn)
 		})
 		if err != nil {
@@ -202,8 +202,8 @@ var errChunkFull = errors.New("the chunk of the scan is full")
 // of a query that passed its limit meanwhile.
 type queryRead struct {
 	// snapshot is the snapshot of the query. Its view is in view while it
-	// is open. sharedSnapshot is the optional pinned Shard 0 snapshot for
-	// reading SHARED tables in a tenanted Query.
+	// is open. sharedSnapshot is the optional pinned snapshot of the
+	// SHARED tables of a Query of a tenant.
 	snapshot       *snapshot
 	sharedSnapshot *snapshot
 	// acct is the account of the read of the query. Only the goroutine of
@@ -235,7 +235,7 @@ type queryRead struct {
 var _ exec.Txn = (*queryRead)(nil)
 
 // isSharedKey reports whether key targets table data of a SHARED table when
-// q holds a pinned Shard 0 snapshot. Called outside q.mu.
+// q holds a pinned snapshot of the SHARED tables. Called outside q.mu.
 func (q *queryRead) isSharedKey(key []byte) (bool, error) {
 	if q.sharedSnapshot == nil {
 		return false, nil

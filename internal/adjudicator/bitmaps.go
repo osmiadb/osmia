@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -334,10 +335,12 @@ func (c *bitmapCache) preload(ctx context.Context, edits []commitrequest.BitmapE
 // prepare computes the canonical post-edit chunk bytes for every distinct key
 // in edits without mutating the cache. If any needed key was evicted or
 // invalidated after preload, missing is non-empty and the caller must release
-// serial and reload.
-func (c *bitmapCache) prepare(edits []commitrequest.BitmapEdit, mutations []logentry.Mutation, preloaded map[string]loadedChunk) (updates []bitmapUpdate, missing [][]byte, err error) {
+// serial and reload. sharedDelta is the change of the bytes of the chunks
+// of the SHARED tables: the keys and the values of the chunks after the
+// edits, less those before them.
+func (c *bitmapCache) prepare(edits []commitrequest.BitmapEdit, mutations []logentry.Mutation, preloaded map[string]loadedChunk) (updates []bitmapUpdate, sharedDelta int64, missing [][]byte, err error) {
 	if len(edits) == 0 {
-		return nil, nil, nil
+		return nil, 0, nil, nil
 	}
 	deleted := deletedInBatch(mutations)
 
@@ -381,23 +384,37 @@ func (c *bitmapCache) prepare(edits []commitrequest.BitmapEdit, mutations []loge
 	}
 	c.mu.Unlock()
 	if len(missing) > 0 {
-		return nil, missing, nil
+		return nil, 0, missing, nil
 	}
 
 	updates = make([]bitmapUpdate, len(order))
 	for i, g := range order {
 		ch, err := bitmap.DecodeChunk(bases[i])
 		if err != nil {
-			return nil, nil, fmt.Errorf("decode cached bitmap chunk: %w", err)
+			return nil, 0, nil, fmt.Errorf("decode cached bitmap chunk: %w", err)
 		}
 		for _, e := range g.edits {
 			if err := ch.Apply(e.Set, e.Clear); err != nil {
-				return nil, nil, err
+				return nil, 0, nil, err
 			}
 		}
-		updates[i] = bitmapUpdate{key: g.key, data: ch.Encode()}
+		data := ch.Encode()
+		updates[i] = bitmapUpdate{key: g.key, data: data}
+		if slices.ContainsFunc(g.edits, func(e commitrequest.BitmapEdit) bool { return e.Shared }) {
+			sharedDelta += chunkBytes(g.key, data) - chunkBytes(g.key, bases[i])
+		}
 	}
-	return updates, nil, nil
+	return updates, sharedDelta, nil, nil
+}
+
+// chunkBytes returns the bytes that the chunk data at key holds in the
+// state: its key and its value, or 0 when data is empty and the key is
+// absent.
+func chunkBytes(key, data []byte) int64 {
+	if len(data) == 0 {
+		return 0
+	}
+	return int64(len(key) + len(data))
 }
 
 // commit applies cache invalidations for mutations and records updates at lsn

@@ -171,6 +171,9 @@ func TestTheNodeStopsWhenTheTablesFailWhileNoEntryIsApplied(t *testing.T) {
 			t.Errorf("close shard %q State Machine = %v", sh.id, cerr)
 		}
 	}
+	if err := s.ref.close(); err != nil {
+		t.Errorf("close the projection of the SHARED tables: %v", err)
+	}
 	if err := s.pool.Close(); err != nil {
 		t.Errorf("close the KV pool: %v", err)
 	}

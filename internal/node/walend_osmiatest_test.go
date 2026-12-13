@@ -46,6 +46,9 @@ func closeStopped(t *testing.T, n *Node) {
 			t.Errorf("close shard %q state machine: %v", sh.id, err)
 		}
 	}
+	if err := n.ref.close(); err != nil {
+		t.Errorf("close the projection of the SHARED tables: %v", err)
+	}
 	if err := n.pool.Close(); err != nil {
 		t.Errorf("close the KV pool: %v", err)
 	}

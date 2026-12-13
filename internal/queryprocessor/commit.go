@@ -3,12 +3,16 @@ package queryprocessor
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -189,6 +193,12 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 	if err != nil {
 		return 0, false, abort(tx, err)
 	}
+	req.Tenant = refTenant(tx.Tenant())
+	if p.holdsShared() {
+		if err = sharedData(&req, tx.Snapshot().Get, tx.SnapshotCatalog()); err != nil {
+			return 0, false, abort(tx, err)
+		}
+	}
 	if err := tx.Close(); err != nil {
 		return 0, false, err
 	}
@@ -260,6 +270,9 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 		return bind.ColumnDefault(def, c, tx.Time(), p.lead)
 	}}
 	req, err = tx.BuildAgain(req, view, v, b)
+	if err == nil && p.holdsShared() {
+		err = sharedData(&req, view.Get, v.Reader(view.Get))
+	}
 	p.catalogs.Release(v)
 	if cerr := view.Close(); err == nil {
 		err = cerr
@@ -291,4 +304,96 @@ func abort(tx *txn.Tx, err error) error {
 		return errors.Join(err, cerr)
 	}
 	return err
+}
+
+// holdsShared reports whether the shard of p holds the data of the SHARED
+// tables: the Global Shard, or the one shard of a Query Processor with no
+// router.
+func (p *Processor) holdsShared() bool {
+	return !p.isTenantShard() && p.shardID != shardmap.MetaID
+}
+
+// sharedData sets the SharedDataDelta of req, the change of the bytes of
+// the data of the SHARED tables that the mutations of req make on the state
+// that get reads, whose catalog cat is, and marks the BitmapEdits of req on
+// the SHARED tables as Shared: the Adjudicator adds the change of their
+// chunks, which it makes. The change of the mutations is the sizes of the keys and the values of the rows, the row ID maps,
+// and the entries of the indexes and of the unique constraints of the
+// SHARED tables that they write, less the sizes of those that they replace
+// or delete. A deletion of a range counts as no change, and a key that an
+// earlier deletion of a range in mutations holds counts as absent before.
+// So the change is never less than the change that the entry makes. It
+// reads each key that mutations write once.
+func sharedData(req *commitrequest.Request, get func([]byte) ([]byte, bool, error), cat catalog.Reader) error {
+	tables := map[uint64]bool{}
+	shared := func(key []byte) (bool, error) {
+		kind, id, ok := keyspace.GroupID(key)
+		if !ok || (kind != keys.TableRow && kind != keys.IndexEntry && kind != keys.UniqueEntry && kind != keys.RowIdMap) {
+			return false, nil
+		}
+		if is, known := tables[id]; known {
+			return is, nil
+		}
+		d, found, err := cat.Descriptor(catalog.ObjectID(id))
+		if err != nil {
+			return false, err
+		}
+		t, isTable := d.(*catalog.Table)
+		is := found && isTable && t.Shared
+		tables[id] = is
+		return is, nil
+	}
+	var delta int64
+	sizes := map[string]int64{}
+	var deleted []keyspace.Span
+	old := func(key []byte) (int64, error) {
+		if n, ok := sizes[string(key)]; ok {
+			return n, nil
+		}
+		if slices.ContainsFunc(deleted, func(s keyspace.Span) bool { return s.Contains(key) }) {
+			return 0, nil
+		}
+		v, found, err := get(key)
+		if err != nil || !found {
+			return 0, err
+		}
+		return int64(len(key) + len(v)), nil
+	}
+	for _, m := range req.Mutations {
+		var key []byte
+		var size int64
+		switch m := m.(type) {
+		case logentry.TablePut:
+			key, size = m.Key, int64(len(m.Key)+len(m.Value))
+		case logentry.TableDelete:
+			key = m.Key
+		case logentry.TableDeleteRange:
+			deleted = append(deleted, keyspace.Span{Start: m.Lower, End: m.Upper})
+			continue
+		default:
+			continue
+		}
+		is, err := shared(key)
+		if err != nil {
+			return err
+		}
+		if !is {
+			continue
+		}
+		n, err := old(key)
+		if err != nil {
+			return err
+		}
+		delta += size - n
+		sizes[string(key)] = size
+	}
+	for i := range req.BitmapEdits {
+		is, err := shared(req.BitmapEdits[i].Key)
+		if err != nil {
+			return err
+		}
+		req.BitmapEdits[i].Shared = is
+	}
+	req.SharedDataDelta = delta
+	return nil
 }

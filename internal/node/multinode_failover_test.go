@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -217,7 +218,10 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 		}
 		sh := n1.byID[shardA]
 		key := []byte("node test key")
+		adj := sh.adj.Load()
+		appended := adj.AppendedLSN()
 		_, err := shardAdjudicator{termAdjudicator{n: n1, sh: sh}}.Commit(ctx, commitrequest.Request{
+			Tenant:         refTenantOf(ta),
 			Snapshot:       sh.log.CommittedLSN(),
 			Writes:         []commitrequest.Range{commitrequest.Point(key)},
 			Mutations:      []logentry.Mutation{logentry.TablePut{Key: key, Value: []byte("x")}},
@@ -226,6 +230,14 @@ func TestAWriteThatReadSharedTablesNeedsTheLeaderOfShard0(t *testing.T) {
 			SharedReads:    []commitrequest.Range{{Lower: []byte{0}, Upper: []byte{0xff, 0xff, 0xff, 0xff}}},
 		})
 		wantLeaderUnavailable(t, "a write that read SHARED tables on a node that does not lead Shard 0", err)
+		if got := adj.AppendedLSN(); got != appended {
+			t.Fatalf("the failed write appended entries up to LSN %d, want none after LSN %d", got, appended)
+		}
+		ended, end := context.WithCancel(ctx)
+		end()
+		if err := adj.WaitRefTickets(ended, refTenantOf(ta)); err != nil {
+			t.Fatalf("the failed write kept the ticket of its tenant: %v", err)
+		}
 	})
 }
 

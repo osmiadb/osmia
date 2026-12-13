@@ -244,10 +244,17 @@ func (l txLoad) withCuts(s Seed, kind int) []txWorker {
 				ops[i].cut = &txCut{afterCommit: true, delay: cutDelay(rng)}
 			case ops[i].method == MethodTransaction && kind == cutInRequest:
 				// A Transaction that decides can cut at its first decided
-				// statement too.
+				// statement too, and one whose last statements go only in
+				// CommitTx.steps cuts before them.
 				n := len(ops[i].steps)
-				if ops[i].decide != nil {
+				switch {
+				case ops[i].commitOnly && ops[i].decide == nil:
+					n -= ops[i].commitSteps
+				case ops[i].decide != nil && !ops[i].commitOnly:
 					n++
+				}
+				if n <= 0 {
+					continue
 				}
 				ops[i].cut = &txCut{step: 1 + rng.IntN(n), answered: rng.IntN(2) == 0}
 			case ops[i].method == MethodExecuteTx && kind == cutInRequest:
@@ -289,8 +296,12 @@ type txRun struct {
 	finish string
 	cut    bool
 	// replayed says that the server answered BeginTx with the committed
-	// answer of the idempotency key, in place of begun.
+	// answer of the idempotency key, in place of begun. results then holds
+	// the results of that answer.
 	replayed bool
+	// commitSteps is the number of the statements that the client sent in
+	// CommitTx.steps.
+	commitSteps int
 	// err is the error that ended the transaction: of the server, of the
 	// connection, or errClientCut.
 	err error
@@ -329,8 +340,17 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		run.err = err
 		return run, nil
 	case !end && p.key != "" && res.GetCommitted().GetReplayed():
-		// The key has a valid record: the stream ends after committed.
+		// The key has a valid record: the stream ends after committed,
+		// which holds the results of the statements of CommitTx.steps of
+		// the send that committed.
 		run.replayed = true
+		for _, st := range res.GetCommitted().GetResults() {
+			sr, err := resultOf(st.GetCount(), st.GetRows().GetColumns(), st.GetRows().GetRows())
+			if err != nil {
+				return run, err
+			}
+			run.results = append(run.results, sr)
+		}
 		res, end, err = t.answer()
 		if err == nil && !end {
 			return run, outOfOrder("BeginTx", "the end of the stream after committed", res)
@@ -375,8 +395,13 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		}
 		if !placed && decided {
 			placed = true
-			if p.commitSteps > 0 && !rollback && pw == nil && p.cut == nil {
+			// A cut in a statement before CommitTx.steps leaves out
+			// CommitTx, and a cut after CommitTx keeps its statements.
+			if p.commitSteps > 0 && !rollback && pw == nil {
 				commitAt = max(i, len(steps)-p.commitSteps)
+				if p.cut != nil && !p.cut.afterCommit && p.cut.step > commitAt {
+					commitAt = -1
+				}
 			}
 		}
 		if i == len(steps) || i == commitAt {
@@ -485,6 +510,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		}
 		commit.Steps = append(commit.Steps, step)
 	}
+	run.commitSteps = len(commit.Steps)
 	if err := t.send(&osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: commit}}); err != nil {
 		run.err = err
 		return run, nil
@@ -587,7 +613,7 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, r
 	if err != nil {
 		return Event{}, err
 	}
-	end := Event{Type: string(o), Response: &Response{Results: run.results, Replayed: run.replayed}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut}
+	end := Event{Type: string(o), Response: &Response{Results: run.results, Replayed: run.replayed}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut, CommitSteps: run.commitSteps}
 	if run.err != nil {
 		end.Error = run.err.Error()
 	}

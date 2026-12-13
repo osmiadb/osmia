@@ -256,8 +256,11 @@ type txOp struct {
 	// one snapshot, and records no read.
 	readOnly bool
 	// commitSteps is the number of the last statements of a Transaction
-	// that go in CommitTx.steps, or 0 for none.
+	// that go in CommitTx.steps, or 0 for none. commitOnly says that they
+	// go nowhere else: a cut of the connection in a statement comes before
+	// them.
 	commitSteps int
+	commitOnly  bool
 	// forced is the kind of a Transaction whose between batch commits while
 	// it runs (Request.Forced), or "".
 	forced string
@@ -1294,11 +1297,12 @@ func catalogRequest(in *osmiav1.ExecuteTxRequest) bool {
 }
 
 // send sends req, and returns the response. It sends a Transaction with the
-// statements of req, and commits it.
+// statements of req, the last CommitSteps of them in CommitTx.steps, and
+// commits it.
 func (c *serverClient) send(ctx context.Context, req *Request) (*Response, error) {
 	switch req.Method {
 	case MethodTransaction:
-		tx := txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds, readOnly: req.ReadOnly}
+		tx := txOp{tenant: req.Tenant, steps: req.Steps, key: req.Key, ttlSeconds: req.TTLSeconds, readOnly: req.ReadOnly, commitSteps: req.CommitSteps}
 		if req.Key != "" {
 			// A fingerprint without a key is no request of the API: a
 			// send without the key, as the serial run makes, has none.
@@ -1627,7 +1631,6 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 		Straddle:          p.straddle,
 		ReadOnly:          p.readOnly,
 		Forced:            p.forced,
-		CommitSteps:       p.commitSteps,
 		Planned:           p.planned && p.straddle == "",
 		FailsWith:         p.failsWith,
 	}

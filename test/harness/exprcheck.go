@@ -12,12 +12,15 @@ import (
 
 // errorFailures are the failures of the errors of the evaluation of the
 // expressions, ruleFailures those of the rules of the tables, and
-// typeFailures those of a value of another type than its place, which
-// checkErrors checks.
+// typeFailures those of a value of another type than its place, and
+// assertFailures that of an assert of a statement whose count does not
+// pass, which checkErrors checks.
 const (
-	errorFailures = failRange | failZero | failInvalid | failNotNull
-	ruleFailures  = failUnique | failCheck | failReference | failDependents
-	typeFailures  = failType
+	errorFailures   = failRange | failZero | failInvalid | failNotNull
+	ruleFailures    = failUnique | failCheck | failReference | failDependents
+	typeFailures    = failType
+	assertFailures  = failAssert
+	checkedFailures = errorFailures | ruleFailures | typeFailures | assertFailures
 )
 
 // checkErrors checks the error of each request that failed with the reason
@@ -25,7 +28,8 @@ const (
 // INVALID_VALUE, or NOT_NULL_VIOLATION, of a rule of the tables: UNIQUE_VIOLATION,
 // CHECK_VIOLATION, REFERENCE_VIOLATION, or DEPENDENTS_EXIST, or of a value
 // of another type than the column that it goes into: TYPE_MISMATCH, which
-// a write of a Struct whose fields a change changed gets. The statements
+// a write of a Struct whose fields a change changed gets, or of an assert
+// of a statement whose count does not pass: ASSERTION_FAILED. The statements
 // of the request run on the states that it can have read, as in checkReads,
 // and one of them gives an error with that reason. The load causes the
 // errors of the expressions only with such statements. A request whose
@@ -42,7 +46,7 @@ const (
 func (c *txChecker) checkErrors() error {
 	done := c.done()
 	for i, op := range c.ops {
-		want := failureOf(op.Reason) & (errorFailures | ruleFailures | typeFailures)
+		want := failureOf(op.Reason) & checkedFailures
 		if want == failType {
 			if _, judged := straddleOf(c.ops, i); op.Request.Planned || judged {
 				continue
@@ -68,7 +72,7 @@ func (c *txChecker) checkErrors() error {
 			stmts = append(stmts, j)
 		}
 		switch {
-		case !runs && want&ruleFailures != 0:
+		case !runs && want&(ruleFailures|assertFailures) != 0:
 			continue
 		case !runs:
 			c.add("", "operation %d failed with %s, which the load causes only with statements that read and write rows", op.ID, op.Reason)
@@ -87,7 +91,7 @@ func (c *txChecker) checkErrors() error {
 			}
 		}
 		if got&want == 0 {
-			c.add("TX-4", "operation %d failed with %s, and its statements give that error on no committed state from LSN %d to LSN %d: they can give %s", op.ID, op.Reason, lower, upper, got&(errorFailures|ruleFailures|typeFailures))
+			c.add("TX-4", "operation %d failed with %s, and its statements give that error on no committed state from LSN %d to LSN %d: they can give %s", op.ID, op.Reason, lower, upper, got&checkedFailures)
 		}
 	}
 	return nil
@@ -154,12 +158,14 @@ func rowStatement(s syntax.Statement) (names []string, ok bool) {
 
 // errorsAt returns the reasons of the errors that the statements stmts of
 // operation i can give on the state at lsn of the tables: of each statement
-// up to the first that fails.
+// up to the first that fails. A statement with an assert whose count on the
+// state does not pass fails with ASSERTION_FAILED, and one whose count the
+// model does not give can.
 func (c *txChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.LSN) (failures, error) {
 	op := c.ops[i]
 	b := newBatchRun(c.model.stateAt(tables, lsn), &entryChanges{}, op.Request.Tenant)
 	for _, j := range stmts {
-		_, err := b.run(c.statements[i][j], op.Request.Steps[j].Params)
+		res, err := b.run(c.statements[i][j], op.Request.Steps[j].Params)
 		if errors.Is(err, errNotRun) {
 			return 0, fmt.Errorf("statement %d: %w", j, err)
 		}
@@ -168,6 +174,13 @@ func (c *txChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.L
 		}
 		if err != nil {
 			break
+		}
+		if a := op.Request.Steps[j].Assert; a != nil {
+			if n, ok := modelCount(res); !ok {
+				b.fails |= failAssert
+			} else if !a.holds(n) {
+				return b.fails | failAssert, nil
+			}
 		}
 	}
 	return b.fails, nil

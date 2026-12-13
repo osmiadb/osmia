@@ -246,6 +246,45 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		}
 	})
 
+	t.Run("M=1 replayed Transaction gives the results of CommitTx.steps", func(t *testing.T) {
+		read := StepResult{Count: 2, Rows: [][]Value{{Int64Value(1)}, {Int64Value(2)}}}
+		marker := StepResult{Count: 1}
+		for _, tc := range []struct {
+			name        string
+			commitSteps int
+			replay      []StepResult
+			want        bool
+		}{
+			{"the tail", 1, []StepResult{marker}, false},
+			{"no statement in CommitTx", 0, nil, false},
+			{"missing", 1, nil, true},
+			{"wrong count", 1, []StepResult{{Count: 2}}, true},
+			{"every result", 1, []StepResult{read, marker}, true},
+			{"a result without CommitTx.steps", 0, []StepResult{marker}, true},
+		} {
+			ops := []Op{
+				{Worker: 0, Invoked: 0, Ended: 1, Outcome: OK, Request: &Request{Method: MethodTransaction, Key: "ktx", CommitSteps: tc.commitSteps, Steps: []Step{{SQL: "SELECT k FROM t0"}, markerStep(1)}}, Response: &Response{Results: []StepResult{read, marker}}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: OK, Request: &Request{Method: MethodTransaction, Key: "ktx"}, Response: &Response{Replayed: true, Results: tc.replay}},
+			}
+			c := makeSyntheticChecker(ops,
+				map[int][]logentry.LSN{0: {10}, 1: {10}},
+				nil,
+				[]logentry.LSN{10},
+				map[logentry.LSN]time.Time{10: base},
+				nil,
+			)
+			if err := c.readRequests(); err != nil {
+				t.Fatal(err)
+			}
+			c.commitOp = map[logentry.LSN]int{10: 0}
+			c.checkKeys(c.done())
+			got := slices.ContainsFunc(c.violations, func(v Violation) bool { return v.Invariant == "TX-6" })
+			if got != tc.want {
+				t.Errorf("%s: violations = %v, want TX-6: %t", tc.name, c.violations, tc.want)
+			}
+		}
+	})
+
 	t.Run("M=1 tampered Transaction Emits on replay is TX-6", func(t *testing.T) {
 		ops := []Op{
 			{Worker: 0, Invoked: 0, Ended: 1, Outcome: OK, Request: &Request{Method: MethodTransaction, Key: "ktx", Steps: []Step{markerStep(1)}}, Response: &Response{Emits: []EmitResult{{EventID: id1, Seq: 1, Receipt: "r1"}}}},

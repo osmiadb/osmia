@@ -184,7 +184,7 @@ const (
 	SceneOptionalMixed = "optional_terms_given_and_left_out"
 	// SceneOptionalNoWrite is a committed UPDATE whose OPTIONAL items of SET
 	// the request all left out, and whose WHERE matched a row: it returned
-	// the row, and wrote nothing.
+	// the row and counted it, and wrote nothing.
 	SceneOptionalNoWrite = "optional_update_without_writes"
 	// SceneOptionalPartialRejected is a request whose OPTIONAL term had only
 	// some of its control parameters, which failed with INVALID_REQUEST.
@@ -204,6 +204,14 @@ const (
 	// SceneCommitSteps is a Transaction that committed with statements in
 	// CommitTx.steps, and got their results.
 	SceneCommitSteps = "commit_steps_committed"
+	// SceneCommitEmitReturning is a Transaction that committed with an EMIT
+	// in CommitTx.steps that returns seq, emitted_at, and visible_at, which
+	// the commit gives, and got the row of its event.
+	SceneCommitEmitReturning = "commit_steps_emit_returning"
+	// SceneCommitCancelRename is a Transaction that committed with a CANCEL
+	// and then an EMIT with a name in CommitTx.steps, and got the row of the
+	// event of the EMIT.
+	SceneCommitCancelRename = "commit_steps_cancel_then_same_name_emit"
 	// SceneAssertionFailed is a request that failed with ASSERTION_FAILED.
 	SceneAssertionFailed = "assertion_failed"
 	// SceneReadOnlyPages is a read_only batch or Transaction that succeeded,
@@ -212,11 +220,12 @@ const (
 )
 
 // DynamicSceneNames are the scenes of the dynamic SQL: OPTIONAL terms and
-// items, ORDER BY SWITCH, and read_only transactions.
+// items, ORDER BY SWITCH, read_only transactions, and CommitTx.steps.
 var DynamicSceneNames = []string{
 	SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected,
 	SceneSwitchBothWays, SceneSwitchLabelRejected, SceneReadOnlyPages,
 	SceneOptionalOmittedCommit, SceneOptionalActiveConflict, SceneCommitSteps, SceneAssertionFailed,
+	SceneCommitEmitReturning, SceneCommitCancelRename,
 }
 
 // forcedRunOf returns the end of ops[i], a Transaction of a kind of
@@ -709,7 +718,7 @@ func countDynamicScenes(ops []Op) Scenes {
 			case strings.Contains(st.SQL, "ORDER BY SWITCH") && st.PageDir == PageBackward && st.PageToken != "":
 				s[SceneSwitchBothWays]++
 			case strings.HasPrefix(st.SQL, "UPDATE ") && strings.Contains(st.SQL, "SET OPTIONAL") && len(st.Params) >= 3 &&
-				st.Params[0].isOmitted() && st.Params[1].isOmitted() && st.Params[2].isOmitted() && len(res[j].Rows) > 0:
+				st.Params[0].isOmitted() && st.Params[1].isOmitted() && st.Params[2].isOmitted() && len(res[j].Rows) > 0 && res[j].Count > 0:
 				s[SceneOptionalNoWrite]++
 			case strings.HasPrefix(st.SQL, "SELECT ") && strings.Contains(st.SQL, "OPTIONAL (") &&
 				slices.ContainsFunc(st.Params, Value.isOmitted) && slices.ContainsFunc(st.Params, func(v Value) bool { return !v.isOmitted() }):
@@ -724,6 +733,19 @@ func countDynamicScenes(ops []Op) Scenes {
 		}
 		if op.Request.CommitSteps > 0 && op.Outcome == OK && len(res) == len(op.Request.Steps) {
 			s[SceneCommitSteps]++
+			canceled := false
+			for j := len(res) - op.Request.CommitSteps; j < len(res); j++ {
+				sql := op.Request.Steps[j].SQL
+				switch {
+				case strings.HasPrefix(sql, "CANCEL "):
+					canceled = true
+				case strings.HasPrefix(sql, "EMIT ") && strings.HasSuffix(sql, " RETURNING "+committedReturning) && len(res[j].Rows) == 1:
+					s[SceneCommitEmitReturning]++
+					if canceled && strings.Contains(sql, " NAMED ") {
+						s[SceneCommitCancelRename]++
+					}
+				}
+			}
 		}
 		if op.Reason == reasons.AssertionFailed.Reason() {
 			s[SceneAssertionFailed]++

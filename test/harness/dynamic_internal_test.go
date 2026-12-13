@@ -1,12 +1,18 @@
 package harness
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
@@ -291,17 +297,55 @@ func TestCheckReadOnlyRefusesAConflictOfABatch(t *testing.T) {
 }
 
 // TestCheckRefusedRefusesASuccess checks a request that the server refuses
-// before it runs: its success is a violation, and its failure is not.
+// before it runs: its success is a violation, and so is its failure with the
+// other reason of a refusal or with the reason of an error of a run. Its
+// failure with the reason of the refusal, or with an error that comes before
+// the server reads the statement, is not.
 func TestCheckRefusedRefusesASuccess(t *testing.T) {
-	for _, o := range []Outcome{OK, Fail} {
+	request, value := reasons.InvalidRequest.Reason(), reasons.InvalidValue.Reason()
+	for _, tc := range []struct {
+		o      Outcome
+		reason string
+		r      reasons.Error
+		want   int
+	}{
+		{OK, "", reasons.InvalidRequest, 1},
+		{Fail, request, reasons.InvalidRequest, 0},
+		{Fail, value, reasons.InvalidRequest, 1},
+		{Fail, request, reasons.InvalidValue, 1},
+		{Fail, value, reasons.InvalidValue, 0},
+		{Fail, reasons.DivisionByZero.Reason(), reasons.InvalidValue, 1},
+		{Fail, reasons.LeaderUnavailable.Reason(), reasons.InvalidRequest, 0},
+		{Fail, "", reasons.InvalidRequest, 0},
+	} {
 		c := &txChecker{refused: map[int]bool{}}
-		c.checkRefused(0, Op{Outcome: o, Request: &Request{}}, 0, refused(reasons.InvalidRequest, "a test"))
-		want := 0
-		if o == OK {
-			want = 1
+		c.checkRefused(0, Op{Outcome: tc.o, Reason: tc.reason, Request: &Request{}}, 0, refused(tc.r, "a test"))
+		if len(c.violations) != tc.want || !c.refused[0] {
+			t.Errorf("outcome %s with %q for a refusal with %s: %d violations, refused %t, want %d and true", tc.o, tc.reason, tc.r.Reason(), len(c.violations), c.refused[0], tc.want)
 		}
-		if len(c.violations) != want || !c.refused[0] {
-			t.Errorf("outcome %s: %d violations, refused %t, want %d and true", o, len(c.violations), c.refused[0], want)
+	}
+}
+
+// TestCheckOutputLeaksFindsAnEncodedFingerprint checks EL-1 on an
+// idempotency_fingerprint, which is bytes: a log line or an error that holds
+// it, or its hex or its base64, is a violation.
+func TestCheckOutputLeaksFindsAnEncodedFingerprint(t *testing.T) {
+	fp := fingerprintMarker + "abcdef"
+	ops := []Op{{ID: 0, Outcome: Fail, Request: &Request{Method: MethodTransaction, Key: "k", Fingerprint: fp}}}
+	if vs := CheckOutputLeaks(ops, []LogLine{{Text: "a line"}}); len(vs) > 0 {
+		t.Fatalf("clean ops and logs reported %v, want none", vs)
+	}
+	for _, text := range []string{
+		fp,
+		hex.EncodeToString([]byte(fp)),
+		strings.ToUpper(hex.EncodeToString([]byte(fp))),
+		base64.StdEncoding.EncodeToString([]byte(fp)),
+		hex.EncodeToString([]byte(fingerprintMarker + "other")),
+		base64.StdEncoding.EncodeToString([]byte(fingerprintMarker + "other")),
+	} {
+		vs := CheckOutputLeaks(ops, []LogLine{{Text: `{"fp":"` + text + `"}`}})
+		if len(vs) != 1 || vs[0].Invariant != "EL-1" || !strings.Contains(vs[0].Message, "idempotency_fingerprint") {
+			t.Errorf("a log line with %s: %v, want one violation of EL-1 of an idempotency_fingerprint", text, vs)
 		}
 	}
 }
@@ -311,7 +355,9 @@ func TestCheckRefusedRefusesASuccess(t *testing.T) {
 // committed UPDATE of left out items that matched a row, the refusals of a
 // partial OPTIONAL term and of an unknown label, a backward page of ORDER BY
 // SWITCH, a read_only batch of two pages, a Transaction with CommitTx.steps,
-// and a failed assert.
+// a failed assert, and a Transaction that cancels an event and emits another
+// with its name and the RETURNING of the commit in CommitTx.steps. An UPDATE
+// of left out items whose count is 0 is not the scene of such an UPDATE.
 func TestCountDynamicScenesCountsTheRequests(t *testing.T) {
 	omit := OmittedValue()
 	row := StepResult{Count: 1, Rows: [][]Value{{Int64Value(1)}}}
@@ -325,10 +371,241 @@ func TestCountDynamicScenesCountsTheRequests(t *testing.T) {
 		{Outcome: OK, Request: &Request{Method: MethodTransaction, CommitSteps: 1, Steps: []Step{{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []Value{Int64Value(1)}}}}, Response: &Response{Results: []StepResult{{Count: 1}}}},
 		{Outcome: Fail, Reason: reasons.AssertionFailed.Reason(), Request: &Request{Steps: []Step{{SQL: "UPDATE t SET n = 1", Assert: &Assert{Kind: AssertEq, N: 1}}}}},
 	}
+	emit := StepResult{Count: 1, Rows: [][]Value{{Uint64Value(1), StringValue("x"), StringValue("x"), NullValue()}}}
+	rename := []Step{
+		{SQL: "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING receipt"},
+		{SQL: "CANCEL $p1"},
+		{SQL: "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + committedReturning},
+	}
+	ops = append(ops,
+		// An UPDATE of left out items whose count is 0 is not the scene.
+		Op{Outcome: OK, Request: &Request{Steps: []Step{{SQL: "UPDATE t SET OPTIONAL n = $p1, OPTIONAL b = $p2, OPTIONAL w = $p3 WHERE k = $p4", Params: []Value{omit, omit, omit, Int64Value(1)}}}}, Response: &Response{Results: []StepResult{{Rows: row.Rows}}}},
+		Op{Outcome: OK, Request: &Request{Method: MethodTransaction, CommitSteps: 2, Steps: rename}, Response: &Response{Results: []StepResult{row, {}, emit}}},
+	)
 	s := countDynamicScenes(ops)
-	for _, name := range []string{SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected, SceneSwitchLabelRejected, SceneSwitchBothWays, SceneReadOnlyPages, SceneCommitSteps, SceneAssertionFailed} {
+	for _, name := range []string{SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected, SceneSwitchLabelRejected, SceneSwitchBothWays, SceneReadOnlyPages, SceneAssertionFailed, SceneCommitEmitReturning, SceneCommitCancelRename} {
 		if s[name] != 1 {
 			t.Errorf("the scene %s has the count %d, want 1", name, s[name])
 		}
+	}
+	if s[SceneCommitSteps] != 2 {
+		t.Errorf("the scene %s has the count %d, want 2", SceneCommitSteps, s[SceneCommitSteps])
+	}
+}
+
+// omittedUpdateScript returns requests that one worker sends one after the
+// other: an UPDATE whose OPTIONAL items of SET the request all leaves out,
+// whose WHERE matches the row of key 1, and whose assert passes, and the
+// same UPDATE whose assert does not pass, which fails with ASSERTION_FAILED.
+func omittedUpdateScript() ([]txOp, []Outcome) {
+	omit := OmittedValue()
+	update := func(a *Assert) Step {
+		return Step{SQL: fmt.Sprintf(optionalUpdate, "t0"), Params: []Value{omit, omit, omit, Int64Value(1), NullValue()}, Assert: a}
+	}
+	return []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(1), StringValue("a"), NullValue(), Int64Value(startAmount)}}, markerStep(2)}},
+		{method: MethodExecuteTx, steps: []Step{update(&Assert{Kind: AssertEq, N: 1}), markerStep(3)}},
+		{method: MethodExecuteTx, steps: []Step{update(&Assert{Kind: AssertMax, N: 0}), markerStep(4)}},
+	}, []Outcome{
+		OK, OK, OK, Fail,
+	}
+}
+
+// TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites checks an
+// UPDATE whose OPTIONAL items of SET the request all left out against the
+// model: its count is the number of the rows that its WHERE matched. A
+// count of 0, an assert that passes on the server and not on the model, and
+// an ASSERTION_FAILED of an assert that the model passes, are violations.
+func TestCheckTransactionsJudgesTheCountOfAnUpdateWithoutWrites(t *testing.T) {
+	reqs, want := omittedUpdateScript()
+	ops, commits, _ := runScript(t, reqs, want)
+	if ops[3].Reason != reasons.AssertionFailed.Reason() {
+		t.Fatalf("operation 3 failed with %q, want ASSERTION_FAILED", ops[3].Reason)
+	}
+	vs, err := CheckTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v on the run, want none", vs)
+	}
+	edit := func(i int, f func(*Op)) []Op {
+		out := slices.Clone(ops)
+		op := out[i]
+		req, res := *op.Request, *op.Response
+		req.Steps, res.Results = slices.Clone(req.Steps), slices.Clone(res.Results)
+		op.Request, op.Response = &req, &res
+		f(&op)
+		out[i] = op
+		return out
+	}
+	t.Run("count", func(t *testing.T) {
+		checkReports(t, edit(2, func(op *Op) { op.Response.Results[0].Count = 0 }), commits, "TX-3", "operation 2", "returned the count 0, and the state before the entry gives 1 rows")
+	})
+	t.Run("assert", func(t *testing.T) {
+		bad := edit(2, func(op *Op) {
+			op.Request.Steps[0].Assert = &Assert{Kind: AssertMax, N: 0}
+			op.Response.Results[0].Count = 0
+		})
+		checkReports(t, bad, commits, "TX-3", "operation 2", "count on the state before the entry is 1, which does not pass its assert max 0")
+	})
+	t.Run("assertion failed", func(t *testing.T) {
+		bad := slices.Clone(ops)
+		op := bad[3]
+		req := *op.Request
+		req.Steps = slices.Clone(req.Steps)
+		req.Steps[0].Assert = &Assert{Kind: AssertEq, N: 1}
+		op.Request = &req
+		bad[3] = op
+		checkReports(t, bad, commits, "TX-4", "operation 3 failed with ASSERTION_FAILED")
+	})
+}
+
+// commitEmitScript returns requests that one worker sends one after the
+// other: a Transaction that emits an event in CommitTx.steps with the
+// RETURNING of the columns that the commit gives, and one that emits an
+// event with a name, and in CommitTx.steps cancels it and emits another
+// event with the same name (renameOp). A Transaction with an idempotency key
+// that emits an event in CommitTx.steps then goes twice, and its second send
+// gets the results of the statements of CommitTx.steps of the first.
+func commitEmitScript() ([]txOp, []Outcome) {
+	spec, _ := streamSpecOf(schedStream)
+	p := &planner{markers: 1}
+	rng := rand.New(rand.NewPCG(1, 2))
+	events := p.events(rng, "", 1, false)
+	events[0].stream, events[0].structured = schedStream, false
+	events[0].vis = visibility{kind: visAfter, after: time.Hour, committed: true}
+	steps, _, _ := p.emitStepsSoon("", events)
+	first := txOp{method: MethodTransaction, steps: p.marked(steps), commitSteps: 2, commitOnly: true}
+	rename := p.renameOp(rng, "")
+	keyed := p.events(rng, "", 1, false)
+	keyed[0].stream, keyed[0].structured = schedStream, false
+	keyed[0].vis = visibility{committed: true}
+	steps, _, _ = p.emitStepsSoon("", keyed)
+	again := txOp{method: MethodTransaction, steps: p.marked(steps), commitSteps: 2, commitOnly: true, key: "key-commit-steps", ttlSeconds: longTTLSeconds}
+	return []txOp{
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: "CREATE STREAM " + schedStream + " (" + spec.settings + ")"}}, key: ddlMarkerKey(1)},
+		first, rename, again, again,
+	}, []Outcome{OK, OK, OK, OK, OK}
+}
+
+// TestCheckTransactionsJudgesTheEmitsOfCommitSteps checks the EMIT
+// statements of CommitTx.steps against the committed events: the seq, the
+// emitted_at, and the visible_at that an EMIT returns are those of its
+// event, and an EMIT with the name of an event that a CANCEL before it
+// canceled emits its event.
+func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
+	reqs, want := commitEmitScript()
+	ops, commits, _ := runScript(t, reqs, want)
+	for _, i := range []int{1, 2, 3} {
+		if n := ops[i].Request.CommitSteps; n != reqs[i].commitSteps {
+			t.Fatalf("operation %d sent %d statements in CommitTx.steps, want %d", i, n, reqs[i].commitSteps)
+		}
+	}
+	if !replayed(ops[4]) || len(ops[4].Response.Results) != 2 {
+		t.Fatalf("the second send of the key got %+v, want the 2 results of CommitTx.steps replayed", ops[4].Response)
+	}
+	vs, err := CheckTransactions(ops, commits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vs) > 0 {
+		t.Fatalf("CheckTransactions reported %v on the run, want none", vs)
+	}
+	if s := countDynamicScenes(ops); s[SceneCommitEmitReturning] != 3 || s[SceneCommitCancelRename] != 1 {
+		t.Fatalf("the scenes of CommitTx.steps are %v, want 3 and 1", s)
+	}
+	// row returns ops with the row of the statement j of operation i
+	// changed by f.
+	row := func(i, j int, f func([]Value) []Value) []Op {
+		out := slices.Clone(ops)
+		op := out[i]
+		res := *op.Response
+		res.Results = slices.Clone(res.Results)
+		r := res.Results[j]
+		r.Rows = [][]Value{f(slices.Clone(r.Rows[0]))}
+		res.Results[j] = r
+		op.Response = &res
+		out[i] = op
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		col  int
+		v    Value
+	}{
+		{"seq", 0, Uint64Value(1 << 40)},
+		{"emitted_at", 1, TimestampValue(0, 0)},
+		{"visible_at", 2, TimestampValue(0, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, at := range [][2]int{{1, 0}, {2, 2}} {
+				bad := row(at[0], at[1], func(r []Value) []Value { r[tc.col] = tc.v; return r })
+				checkReports(t, bad, commits, "EV-1", fmt.Sprintf("statement %d of operation %d returns the seq", at[1], at[0]))
+			}
+		})
+	}
+	t.Run("replay", func(t *testing.T) {
+		checkReports(t, row(4, 0, func(r []Value) []Value { r[0] = Uint64Value(1 << 40); return r }), commits, "TX-6", "operation 4 got a replayed response")
+		short := slices.Clone(ops)
+		op := short[4]
+		res := *op.Response
+		res.Results = res.Results[1:]
+		op.Response = &res
+		short[4] = op
+		checkReports(t, short, commits, "TX-6", "operation 4 got a replayed response")
+	})
+	t.Run("renamed event left out", func(t *testing.T) {
+		emit := ops[2].Request.Steps[2]
+		payload := emit.Params[slices.IndexFunc(emit.Params, func(v Value) bool { return v.Bytes != nil })]
+		raw, err := hex.DecodeString(*payload.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := slices.Clone(commits)
+		k := commitOf(t, bad, 3)
+		bad[k] = editEntry(t, bad[k], func(mutations []logentry.Mutation) []logentry.Mutation {
+			for m, eff := range mutations {
+				a, ok := eff.(logentry.StreamAppend)
+				if !ok {
+					continue
+				}
+				a.Events = slices.DeleteFunc(slices.Clone(a.Events), func(data []byte) bool {
+					ev, err := logentry.DecodeStreamEvent(data)
+					return err == nil && string(ev.Payload) == string(raw)
+				})
+				mutations[m] = a
+			}
+			return mutations
+		})
+		checkReports(t, ops, bad, "TX-2", "operation 2", "does not append the event")
+	})
+}
+
+// TestWithCutsCutsBeforeTheStatementsOfCommitOnly checks the cuts in a
+// statement of a Transaction whose last statements go only in
+// CommitTx.steps: each comes before them, and a Transaction with no other
+// statement gets none.
+func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
+	steps := []Step{{SQL: "SELECT 1"}, {SQL: "SELECT 2"}, {SQL: "SELECT 3"}}
+	var ops []txOp
+	for range 200 {
+		ops = append(ops, txOp{method: MethodTransaction, steps: steps, commitSteps: 2, commitOnly: true}, txOp{method: MethodTransaction, steps: steps[:2], commitSteps: 2, commitOnly: true})
+	}
+	cuts := 0
+	for _, w := range (txLoad{workers: []txWorker{{ops: ops}}}).withCuts(Seed(1), cutInRequest) {
+		for _, op := range w.ops {
+			if op.cut == nil {
+				continue
+			}
+			cuts++
+			if op.cut.step > len(op.steps)-op.commitSteps {
+				t.Errorf("a Transaction of %d statements, whose last %d go only in CommitTx.steps, cuts at its statement %d", len(op.steps), op.commitSteps, op.cut.step)
+			}
+		}
+	}
+	if cuts == 0 {
+		t.Error("no Transaction got a cut")
 	}
 }

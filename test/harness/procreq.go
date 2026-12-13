@@ -112,9 +112,31 @@ func paramTuples(rows, width int) string {
 // parameters that its request gives, before it runs.
 var errRefused = errors.New("the server refuses the statement for its parameters")
 
+// refusedError is the error of a statement that the server refuses with
+// the reason of reason. It wraps errRefused.
+type refusedError struct {
+	reason reasons.Error
+	msg    string
+}
+
+func (e *refusedError) Error() string {
+	return fmt.Sprintf("%v with %s: %s", errRefused, e.reason.Reason(), e.msg)
+}
+
+func (e *refusedError) Unwrap() error { return errRefused }
+
 // refused returns an error that wraps errRefused, with the reason r.
 func refused(r reasons.Error, format string, args ...any) error {
-	return fmt.Errorf("%w with %s: %s", errRefused, r.Reason(), fmt.Sprintf(format, args...))
+	return &refusedError{reason: r, msg: fmt.Sprintf(format, args...)}
+}
+
+// refusedReason returns the reason of err, an error that refused returned.
+func refusedReason(err error) (string, bool) {
+	re, ok := errors.AsType[*refusedError](err)
+	if !ok {
+		return "", false
+	}
+	return re.reason.Reason(), true
 }
 
 // resolveDynamic changes the statement of p, whose Step has the values
@@ -141,7 +163,7 @@ func refused(r reasons.Error, format string, args ...any) error {
 // statement, and of the SELECT parts of a query at its top. An OPTIONAL
 // part elsewhere stays, and the model does not run it.
 func resolveDynamic(sql string, p *syntax.Parsed, params []Value) error {
-	if p.Params == 0 {
+	if p.Params == 0 && !strings.Contains(sql, "OPTIONAL") && !strings.Contains(sql, "SWITCH") {
 		return nil
 	}
 	var (

@@ -56,7 +56,8 @@ type Request struct {
 	// ForcedOptionalOmitted or ForcedOptionalActive (txload.go).
 	Forced string `json:"forced,omitempty"`
 	// CommitSteps is the number of the last statements of a Transaction
-	// that its client sent in CommitTx.steps, or 0 for none.
+	// that its client sent in CommitTx.steps, or 0 for none. Ops takes it
+	// from the end of the operation.
 	CommitSteps int `json:"commit_steps,omitzero"`
 	// ReadOnly says that a batch or a Transaction is read_only: it reads one
 	// snapshot, records no read, and writes nothing.

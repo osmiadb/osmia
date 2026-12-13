@@ -263,7 +263,12 @@ func extreme(vs []Value, sign int) Value {
 // typed literal, so that the serial run writes the same rows.
 func (c *txChecker) serialRequest(s SerialStep) Request {
 	req := c.serialValues(s)
-	req.Steps = slices.DeleteFunc(slices.Clone(req.Steps), func(st Step) bool { return serialLeftOut(st.SQL) })
+	// The statements of CommitTx.steps that the serial run keeps go there
+	// too: some can go nowhere else.
+	tail := len(req.Steps) - min(req.CommitSteps, len(req.Steps))
+	kept := slices.DeleteFunc(slices.Clone(req.Steps[tail:]), func(st Step) bool { return serialLeftOut(st.SQL) })
+	req.CommitSteps = len(kept)
+	req.Steps = append(slices.DeleteFunc(slices.Clone(req.Steps[:tail]), func(st Step) bool { return serialLeftOut(st.SQL) }), kept...)
 	req.Settlements = nil
 	return req
 }

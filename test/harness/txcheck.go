@@ -324,12 +324,22 @@ func (c *txChecker) readRequests() error {
 // checkRefused checks operation op, whose statement j the server refuses
 // before it runs for the parameters of its request, as err says: an
 // OPTIONAL part with some of its control parameters, or a label of ORDER BY
-// SWITCH that no branch has. The operation fails. A success is a violation
-// of TX-3, as no run of the statement gives a result.
+// SWITCH that no branch has. The operation fails with the reason of err. A
+// success is a violation of TX-3, as no run of the statement gives a
+// result. A failure with the other reason of a refusal, or with the reason
+// of an error of a run of a statement, is a violation of TX-4. An error
+// that comes before the server reads the statement, as of a leader, is not.
 func (c *txChecker) checkRefused(i int, op Op, j int, err error) {
 	c.refused[i] = true
-	if op.Outcome == OK && (op.Response == nil || !op.Response.Replayed) {
+	if op.Response != nil && op.Response.Replayed {
+		return
+	}
+	want, _ := refusedReason(err)
+	switch {
+	case op.Outcome == OK:
 		c.add("TX-3", "operation %d succeeded, and %v in its statement %d", op.ID, err, j)
+	case op.Outcome == Fail && op.Reason != want && (op.Reason == reasons.InvalidRequest.Reason() || failureOf(op.Reason) != 0):
+		c.add("TX-4", "operation %d failed with %q, and %v in its statement %d", op.ID, describeError(op), err, j)
 	}
 }
 
@@ -563,6 +573,30 @@ type entryReadCheck struct {
 	step int
 	what string
 	res  *relation
+}
+
+// countMismatch reports whether got, the result of a statement of a request
+// of the method, has another count than the rows of res, the result of the
+// statement on the model, and returns that number of rows. The count of a
+// statement with rows is the number of the rows: the rows that a read
+// returns, and the rows that a write with RETURNING inserts, updates, or
+// removes. A Query has no count.
+func countMismatch(method string, got StepResult, res *relation) (uint64, bool) {
+	if method == MethodQuery {
+		return 0, false
+	}
+	n := uint64(res.shown())
+	return n, got.Count != n
+}
+
+// modelCount returns the count that the statement whose result on the
+// model is res has, and false when the model does not give it: a statement
+// without rows.
+func modelCount(res *relation) (uint64, bool) {
+	if res == nil {
+		return 0, false
+	}
+	return uint64(res.shown()), true
 }
 
 // entryPageCheck holds a paginated read produced by re-executing step of op at
@@ -888,6 +922,10 @@ func (c *txChecker) checkEntryReads() {
 		}
 		if seen := resultSet(got[rc.step].Rows); !rc.res.gives(seen) {
 			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned other rows than the state before the entry has: %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, describeRowDiff("the "+rc.what, seen, "the state", rowSet(rc.res.rows)))
+			continue
+		}
+		if n, ok := countMismatch(c.ops[opIdx].Request.Method, got[rc.step], rc.res); ok {
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned the count %d, and the state before the entry gives %d rows", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, got[rc.step].Count, n)
 		}
 	}
 	stepBoundsByLSN := map[logentry.LSN]map[string]pageBoundary{}
@@ -1121,6 +1159,10 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		}
 		if err != nil {
 			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, err)
+			return nil
+		}
+		if n, ok := modelCount(res); ok && steps[j].Assert != nil && !steps[j].Assert.holds(n) {
+			add("TX-3", "has its statement %d, whose count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, n, steps[j].Assert.Kind, steps[j].Assert.N)
 			return nil
 		}
 		if res != nil {

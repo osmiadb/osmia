@@ -54,6 +54,7 @@ const (
 	failReference
 	failDependents
 	failType
+	failAssert
 )
 
 // failureReasons holds the reason of each failure.
@@ -70,6 +71,7 @@ var failureReasons = [...]struct {
 	{failReference, reasons.ReferenceViolation},
 	{failDependents, reasons.DependentsExist},
 	{failType, reasons.TypeMismatch},
+	{failAssert, reasons.AssertionFailed},
 }
 
 // failureOf returns the failure of the reason, or 0 for a reason of no

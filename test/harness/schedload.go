@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -30,19 +31,31 @@ import (
 //     it with that receipt in the same transaction,
 //   - a Transaction that reads the receipt of the next scheduled event
 //     without a name with scheduled_events(), and cancels it,
+//   - a Transaction that emits an event in CommitTx.steps, with RETURNING
+//     seq, emitted_at, visible_at, and receipt, which the commit gives,
+//   - a Transaction that emits an event with a name of its own, with ON
+//     CONFLICT IGNORE and RETURNING receipt, and then in CommitTx.steps
+//     cancels it with the receipt and emits an event with the same name,
+//     with ON CONFLICT IGNORE and the RETURNING of the commit,
 //   - a batch that emits an event with a name, with ON CONFLICT REJECT or
 //     IGNORE, or without ON CONFLICT,
 //   - a Query that reads the scheduled events with scheduled_events(), on
 //     one page, or a page at a time of its tenant or of no tenant, or that
 //     reads the visible events.
 //
-// A name is one of eventNames, and only an event that stays scheduled for
-// an hour or more, or that is visible at its commit, has one, so that no
-// event with a name becomes visible after its commit in a run, and the run
-// of the batches one at a time in the commit order gives each EMIT with a
-// name the result of the run. A CANCEL cancels only
-// events without a name for the same reason: the serial run leaves out each
-// CANCEL, whose receipt names an event of the run.
+// A name is one of eventNames, or a name of its own of a Transaction that
+// cancels its event and emits another with the name. Only an event that
+// stays scheduled for an hour or more, or that is visible at its commit, has
+// one, so that no event with a name becomes visible after its commit in a
+// run, and the run of the batches one at a time in the commit order gives
+// each EMIT with a name of eventNames the result of the run. A CANCEL
+// cancels only events without a name, or the event with a name of its own
+// of its Transaction, for the same reason: the serial run leaves out each
+// CANCEL, whose receipt names an event of the run. In the serial run, the
+// second EMIT with the name of its own emits nothing, as ON CONFLICT IGNORE
+// says, and the event of the first holds the name in place of the event of
+// the second: the checks do not compare the result of an EMIT with
+// RETURNING.
 //
 // The setup emits an event with the first name to the Stream of the
 // scheduled events, for no tenant and for each tenant (setupEvents). Before
@@ -97,8 +110,10 @@ type visibility struct {
 	// name, or 0 for none.
 	name     string
 	conflict syntax.EmitConflict
-	// receipt says RETURNING receipt.
-	receipt bool
+	// receipt says RETURNING receipt, and committed RETURNING seq,
+	// emitted_at, visible_at, receipt: the columns that the commit gives,
+	// which only a batch and CommitTx.steps return.
+	receipt, committed bool
 }
 
 // clause writes the clauses of the visibility of an EMIT after its PAYLOAD,
@@ -107,7 +122,6 @@ type visibility struct {
 func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bool) {
 	switch v.kind {
 	case visNone:
-		return 0, false
 	case visAfter:
 		iv, _ := timeval.IntervalFromMicros(v.after.Microseconds())
 		sql.WriteString(" VISIBLE AFTER " + mark(len(*params)))
@@ -130,7 +144,10 @@ func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bo
 			sql.WriteString(" ON CONFLICT IGNORE")
 		}
 	}
-	if v.receipt {
+	switch {
+	case v.committed:
+		sql.WriteString(" RETURNING " + committedReturning)
+	case v.receipt:
 		sql.WriteString(" RETURNING receipt")
 	}
 	return at, ok
@@ -150,6 +167,10 @@ func (v visibility) structured(em *Emit) {
 	}
 	em.Name, em.IgnoreConflict = v.name, v.conflict == syntax.ConflictIgnore
 }
+
+// committedReturning is the RETURNING of an EMIT of the columns that the
+// commit gives the event, and of its receipt.
+const committedReturning = "seq, emitted_at, visible_at, receipt"
 
 // paramPlace is a parameter of a statement of a request.
 type paramPlace struct{ step, param int }
@@ -325,8 +346,12 @@ func (p *planner) schedOp(rng *rand.Rand) []txOp {
 		return []txOp{p.schedEmitOp(rng, tn, true, raceVisibility), p.cancelKeptOp(tn)}
 	case k < 50:
 		return []txOp{p.cancelKeptOp(tn)}
-	case k < 58:
+	case k < 54:
 		return []txOp{p.emitCancelOp(rng, tn, schedVisibility(rng))}
+	case k < 56:
+		return []txOp{p.emitCommitOp(rng, tn)}
+	case k < 58:
+		return []txOp{p.renameOp(rng, tn)}
 	case k < 64:
 		return []txOp{p.readCancelOp(tn)}
 	case k < 76:
@@ -393,6 +418,55 @@ func (p *planner) emitCancelOp(rng *rand.Rand, tn string, vis visibility) txOp {
 			return nil, true
 		}
 		return []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(r)}}, marker}, false
+	}}
+}
+
+// emitCommitOp returns a Transaction with the tenant ID tn, or with none,
+// that sometimes writes rows of a table, and emits an event with a
+// visibility of schedVisibility and RETURNING seq, emitted_at, visible_at,
+// and receipt, in CommitTx.steps with its marker: an interactive statement
+// cannot return the columns that the commit gives.
+func (p *planner) emitCommitOp(rng *rand.Rand, tn string) txOp {
+	events := p.schedEvents(rng, tn, 1, false, schedVisibility)
+	events[0].vis.committed = true
+	steps, _, soon := p.emitStepsSoon(tn, events)
+	if rng.IntN(2) == 0 {
+		writes := p.writes(rng, tn)
+		for k := range soon {
+			soon[k].place.step += len(writes)
+		}
+		steps = append(writes, steps...)
+	}
+	return txOp{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), sched: &schedFill{soon: soon}, commitSteps: 2, commitOnly: true}
+}
+
+// renameOp returns a Transaction with the tenant ID tn, or with none, that
+// emits an event with a name of its own that stays scheduled, with ON
+// CONFLICT IGNORE and RETURNING receipt, and then in CommitTx.steps cancels
+// it with the receipt and emits another event with the same name, with ON
+// CONFLICT IGNORE and RETURNING seq, emitted_at, visible_at, and receipt.
+// The CANCEL releases the name, so the second EMIT emits its event.
+func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
+	p.markers++
+	name := fmt.Sprintf("%s.own.%d", markerEventName, p.markers)
+	marker := markerStepIn(tn, p.markers)
+	events := p.events(rng, tn, 2, false)
+	for k := range events {
+		vis := visibility{kind: visAfter, after: time.Hour}
+		if rng.IntN(2) == 0 {
+			vis = visibility{kind: visAt, at: futureTime.Add(time.Duration(rng.IntN(1000)) * time.Second)}
+		}
+		vis.name, vis.conflict = name, syntax.ConflictIgnore
+		vis.receipt, vis.committed = k == 0, k == 1
+		events[k].stream, events[k].structured, events[k].vis = schedStream, false, vis
+	}
+	steps, _, _ := p.emitStepsSoon(tn, events)
+	return txOp{method: MethodTransaction, tenant: tn, steps: steps[:1], commitSteps: 3, commitOnly: true, decide: func(res []StepResult) ([]Step, bool) {
+		r, ok := firstReceipt(res)
+		if !ok {
+			return nil, true
+		}
+		return []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(r)}}, steps[1], marker}, false
 	}}
 }
 
@@ -463,7 +537,10 @@ func (p *planner) scheduledReadOp(rng *rand.Rand, tn string) txOp {
 //   - a Transaction that emits an event that becomes visible after an hour
 //     and cancels it, which never becomes visible then,
 //   - a Transaction that emits an event that is visible at the commit and
-//     cancels it, whose commit fails because the receipt is not valid then.
+//     cancels it, whose commit fails because the receipt is not valid then,
+//   - a Transaction that emits an event in CommitTx.steps with the RETURNING
+//     of the columns that the commit gives, and one that cancels an event
+//     with a name and emits another with the same name in CommitTx.steps.
 func (p *planner) schedSetupOps(rng *rand.Rand) []txOp {
 	events := p.events(rng, "", 1, false)
 	events[0].stream, events[0].structured = schedStream, false
@@ -473,6 +550,8 @@ func (p *planner) schedSetupOps(rng *rand.Rand) []txOp {
 		{method: MethodExecuteTx, steps: p.marked(steps)},
 		p.emitCancelOp(rng, "", visibility{kind: visAfter, after: time.Hour}),
 		p.emitCancelOp(rng, "", visibility{kind: visAt, at: pastTime}),
+		p.emitCommitOp(rng, ""),
+		p.renameOp(rng, ""),
 	}
 }
 

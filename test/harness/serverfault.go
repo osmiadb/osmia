@@ -538,9 +538,15 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	}
 	long := life.load && l.long
 	cliAdvance := life.sqlCLIPagination && life.sqlCLIClockAdvance && testport.Enabled
+	// The reads of a life after a kill end with the batches of promoteOps.
+	// The pass of the transitions runs at the start of the leader and at
+	// the time of each scheduled event, so it would make the events that
+	// the kill left scheduled visible before those batches. The life holds
+	// the pass back from them, so that the batches make them visible.
+	holdPromotions := l.killed && !life.load && testport.Enabled
 	var ctl *controlSocket
 	var initReqs []controlRequest
-	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() || stopInTerm {
+	if len(life.clock) > 0 || long || cliAdvance || !life.clockAt.IsZero() || stopInTerm || holdPromotions {
 		if ctl, err = listenControl(); err != nil {
 			return Stop{}, nil, 0, err
 		}
@@ -551,6 +557,9 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 	}
 	if cliAdvance || stopInTerm {
 		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testports.IdempotencyRemovalTurn.Name(), On: true})
+	}
+	if holdPromotions {
+		initReqs = append(initReqs, controlRequest{Op: "fault", Kind: "clock", Name: testports.PromotionHold.Name(), On: true})
 	}
 	p, err := startServer(ctx, l.dir, fmt.Sprintf("life-%d.spec.json", i), spec, ctl, initReqs...)
 	if err != nil {

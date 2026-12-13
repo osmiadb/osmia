@@ -505,6 +505,9 @@ func (c *txChecker) entryReadsMatch(before checkMark, i int) bool {
 		if seen := resultSet(got[rc.step].Rows); !rc.res.gives(seen) {
 			return false
 		}
+		if _, differ := countMismatch(op.Request.Method, got[rc.step], rc.res); differ {
+			return false
+		}
 	}
 	return true
 }

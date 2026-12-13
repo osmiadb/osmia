@@ -170,7 +170,28 @@ func (g *queryGen) where(x string) {
 // with none when tn is "".
 func (p *planner) query(rng *rand.Rand, tn string, queryOnly bool) Step {
 	g := &queryGen{p: p, r: rng, tn: tn, queryOnly: queryOnly}
-	switch rng.IntN(19) {
+	switch rng.IntN(21) {
+	case 19:
+		// Arrays and Maps that can be NULL: a CASE without ELSE, NULLIF,
+		// and a subquery of one value that finds no row, of the values of a
+		// row, and has() over them, with one parameter in two places.
+		g.w("SELECT x.k, CASE WHEN x.b THEN ARRAY[x.n, ")
+		at := len(g.params)
+		g.v(Int64Value(startAmount))
+		g.w("] END AS arr, NULLIF(ARRAY[x.n], ARRAY[x.n + ", mark(at), " - ", mark(at), "]) AS other, CASE WHEN x.b IS NOT NULL THEN MAP['n' => x.n, 'm' => ", mark(at), "] END AS m, (SELECT ARRAY[y.n] FROM ", g.keyed(), " AS y WHERE y.k = x.k + ")
+		g.v(Int64Value(int64(uniqueKeys)))
+		g.w(") AS none, has(CASE WHEN x.b THEN ARRAY[x.n] END, ", mark(at), ") AS found FROM ", g.any(), " AS x")
+		g.where("x")
+	case 20:
+		// OPTIONAL terms that the request gives, gives as NULL, or leaves
+		// out, beside a required range.
+		g.w("SELECT x.k, x.b, x.n FROM ", g.any(), " AS x WHERE ")
+		g.narrow("x")
+		g.w(" AND OPTIONAL (x.b IS NOT DISTINCT FROM ")
+		g.v(flagParam(rng))
+		g.w(") AND OPTIONAL (has(")
+		g.v(omitOr(rng, amountsParam(rng)))
+		g.w(", x.n))")
 	case 0:
 		// The value of a row of a second table, and the rows of the first
 		// that have one.

@@ -39,6 +39,9 @@ type keyGroup struct {
 	tenant, key string
 	ttl         time.Duration
 	method      string
+	// fingerprint is the idempotency_fingerprint of the BeginTx of the
+	// sends of a Transaction, or "".
+	fingerprint string
 	ops         []int
 	marker      int64
 }
@@ -62,8 +65,8 @@ type keyEpoch struct {
 // keyRequest is the tenant, the key, the method, and the TTL of a send with
 // an idempotency key.
 type keyRequest struct {
-	tenant, key, method string
-	ttl                 time.Duration
+	tenant, key, method, fingerprint string
+	ttl                              time.Duration
 }
 
 // groupKeys puts each non-probe operation with an idempotency key in the group
@@ -85,7 +88,7 @@ func (c *txChecker) groupKeys() error {
 	}
 	keyed := func(req *Request) bool { return req.Key != "" && !req.isKeyReuseProbe() }
 	requestOf := func(req *Request) keyRequest {
-		return keyRequest{tenant: req.Tenant, key: req.Key, method: req.Method, ttl: req.ttl()}
+		return keyRequest{tenant: req.Tenant, key: req.Key, method: req.Method, fingerprint: req.Fingerprint, ttl: req.ttl()}
 	}
 	// markers holds the markers that the sends of each keyRequest sent.
 	markers := map[keyRequest][]int64{}
@@ -124,11 +127,11 @@ func (c *txChecker) groupKeys() error {
 		if !ok {
 			g = len(c.groups)
 			index[id] = g
-			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method, marker: id.marker})
+			c.groups = append(c.groups, keyGroup{tenant: req.Tenant, key: req.Key, ttl: req.ttl(), method: req.Method, fingerprint: req.Fingerprint, marker: id.marker})
 		}
 		kg := &c.groups[g]
-		if req.ttl() != kg.ttl || req.Method != kg.method {
-			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL or method than operation %d", op.ID, req.Key, req.Tenant, c.ops[kg.ops[0]].ID)
+		if req.ttl() != kg.ttl || req.Method != kg.method || req.Fingerprint != kg.fingerprint {
+			return fmt.Errorf("operation %d sends the key %q of the tenant %q with another TTL, method, or idempotency_fingerprint than operation %d", op.ID, req.Key, req.Tenant, c.ops[kg.ops[0]].ID)
 		}
 		kg.ops = append(kg.ops, i)
 		c.group[i] = g
@@ -522,14 +525,14 @@ func (c *txChecker) buildKeyEpochs(tenant, key string, groupIdxs, probeOps []int
 				if e := c.executor(item.groupIdx); e >= 0 {
 					commitOp, assigned = e, true
 					if c.ops[e].Outcome == OK {
-						first = c.ops[e].Response
+						first = replayOf(c.ops[e])
 					}
 				}
 			} else if c.multiAssigned[lsn] {
 				e := c.commitOp[lsn]
 				commitOp, assigned = e, true
 				if c.ops[e].Outcome == OK && !replayed(c.ops[e]) {
-					first = c.ops[e].Response
+					first = replayOf(c.ops[e])
 				}
 			}
 		} else {
@@ -541,7 +544,7 @@ func (c *txChecker) buildKeyEpochs(tenant, key string, groupIdxs, probeOps []int
 			ttl, method = op.Request.ttl(), op.Request.Method
 			commitOp, assigned = execOp, true
 			if op.Outcome == OK && !replayed(op) {
-				first = op.Response
+				first = replayOf(op)
 			}
 		}
 		var nextLSN logentry.LSN
@@ -609,18 +612,25 @@ func (c *txChecker) mustReadRecord(i int, e keyEpoch, shard string, lower, upper
 	return c.beforeExpiryOnShard(i, shard, e.expiry, e.ttl)
 }
 
-// diffReplay compares a replayed response got against the first response want
-// for method: full diffResponses (Results, Emits) for ExecuteTx,
-// and exact Emits comparison for Transaction (which returns no step Results on
-// replay).
-func diffReplay(method string, want, got *Response) string {
-	if method == MethodTransaction {
-		if len(got.Results) != 0 {
-			return fmt.Sprintf("returns %d step results on a replayed Transaction, want 0", len(got.Results))
-		}
-		return diffResponses(&Response{Emits: want.Emits}, &Response{Emits: got.Emits}, nil)
-	}
+// diffReplay compares a replayed response got against want, the response
+// that a replay of the key gives (replayOf), as the end of a sentence about
+// the replayed send.
+func diffReplay(want, got *Response) string {
 	return diffResponses(want, got, nil)
+}
+
+// replayOf returns the response that a replay of the key of op, a send that
+// committed and got its answer, gives: of a batch, the response of op, and
+// of a Transaction, the results of the statements of its CommitTx.steps,
+// which the server keeps with the key, or no result when it sent none.
+func replayOf(op Op) *Response {
+	if op.Request.Method != MethodTransaction {
+		return op.Response
+	}
+	res := *op.Response
+	n := min(op.Request.CommitSteps, len(res.Results))
+	res.Results = res.Results[len(res.Results)-n:]
+	return &res
 }
 
 // checkKeys checks TX-6 on all idempotency keys (across all epochs and reuse
@@ -750,7 +760,7 @@ func (c *txChecker) checkKeys(done []int) {
 					e := &epochs[cands[0]]
 					if e.first == nil {
 						e.first = op.Response
-					} else if d := diffReplay(op.Request.Method, e.first, op.Response); d != "" {
+					} else if d := diffReplay(e.first, op.Response); d != "" {
 						c.add("TX-6", "operation %d got a replayed response of the key %q of the tenant %q that is not the first response: it %s", op.ID, b.key, b.tenant, d)
 					}
 				} else {
@@ -762,7 +772,7 @@ func (c *txChecker) checkKeys(done []int) {
 							matched = true
 							break
 						}
-						d := diffReplay(op.Request.Method, e.first, op.Response)
+						d := diffReplay(e.first, op.Response)
 						if d == "" {
 							matched = true
 							break

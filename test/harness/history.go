@@ -84,6 +84,9 @@ type Event struct {
 	// request ran. Only the end has them.
 	Finish string `json:"finish,omitempty"`
 	Cut    bool   `json:"cut,omitempty"`
+	// CommitSteps is the number of the last statements of a Transaction
+	// that its client sent in CommitTx.steps. Only the end has it.
+	CommitSteps int `json:"commit_steps,omitzero"`
 	// Code, Reason, and ErrorLimit are the code, the reason, and the
 	// metadata "limit" field of the error that ended a request, such as
 	// "already_exists" and "UNIQUE_VIOLATION". Reason is "" when the error
@@ -293,6 +296,9 @@ func Ops(h []Event) ([]Op, error) {
 			op.Outcome, op.LSN, op.Error = o, ev.LSN, ev.Error
 			op.Response, op.Code, op.Reason, op.ErrorLimit, op.Ended = ev.Response, ev.Code, ev.Reason, ev.ErrorLimit, i
 			op.Finish, op.Cut = ev.Finish, ev.Cut
+			if op.Request != nil && op.Request.Method == MethodTransaction {
+				op.Request.CommitSteps = ev.CommitSteps
+			}
 		default:
 			return nil, fmt.Errorf("event %d has the type %q; the types are invoke, step, ok, fail, and unknown", i, ev.Type)
 		}

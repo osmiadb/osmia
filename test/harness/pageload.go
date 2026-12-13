@@ -39,7 +39,9 @@ const pageTokenMarker = "osmia_harness_secret_page_token_el1_marker"
 const snapshotLimitAdvance = 6 * time.Minute
 
 // pageQuerySpec describes a paginated SELECT and an alternate-order SQL query
-// for mismatched page_token probes.
+// for mismatched page_token probes. labelProbe, when it is not nil, holds
+// the parameters of the SELECT with a label of ORDER BY SWITCH that no
+// branch has.
 type pageQuerySpec struct {
 	table      string
 	sql        string
@@ -47,6 +49,43 @@ type pageQuerySpec struct {
 	params     []Value
 	pkOmitSQL  string
 	tenantOnly bool
+	labelProbe []Value
+}
+
+// switchOrder is the ORDER BY SWITCH of the paginated reads of the tables of
+// the data, with %s for its DEFAULT. Its branches order by the key, which
+// the scan of the key gives, and by other columns, with an index or
+// without, in both directions; the server completes each branch with the
+// key. switchLabels are the labels of its branches.
+const switchOrder = " ORDER BY SWITCH $p1 DEFAULT '%s' WHEN 'by_key' THEN k ASC WHEN 'by_key_desc' THEN k DESC WHEN 'by_amount' THEN n DESC WHEN 'by_flag' THEN b ASC NULLS FIRST, n ASC END"
+
+var switchLabels = []string{"by_key", "by_key_desc", "by_amount", "by_flag"}
+
+// switchLabelMarker is a label of ORDER BY SWITCH that no branch has, which
+// the label probes send to verify EL-1: no error and no log line holds it.
+const switchLabelMarker = "osmia_harness_secret_switch_label_el1_marker"
+
+// switchSpec returns a paginated read of the table tbl of the data, of the
+// columns cols, with ORDER BY SWITCH and an OPTIONAL term on b. The label is
+// one of switchLabels, or left out for the DEFAULT. Its alternate SQL has
+// another DEFAULT, so that a page_token of the read does not fit it.
+func switchSpec(rng *rand.Rand, tbl, cols string, tenantOnly bool) pageQuerySpec {
+	label := OmittedValue()
+	if rng.IntN(4) != 0 {
+		label = StringValue(switchLabels[rng.IntN(len(switchLabels))])
+	}
+	def := switchLabels[rng.IntN(len(switchLabels))]
+	alt := switchLabels[(slices.Index(switchLabels, def)+1)%len(switchLabels)]
+	read := "SELECT " + cols + " FROM " + tbl + " WHERE OPTIONAL (b IS NOT DISTINCT FROM $p2)"
+	flag := flagParam(rng)
+	return pageQuerySpec{
+		table:      tbl,
+		sql:        read + fmt.Sprintf(switchOrder, def),
+		altSQL:     read + fmt.Sprintf(switchOrder, alt),
+		params:     []Value{label, flag},
+		tenantOnly: tenantOnly,
+		labelProbe: []Value{StringValue(switchLabelMarker), flag},
+	}
 }
 
 // pageOp returns a multi-page forward and backward paginated read operation
@@ -81,6 +120,8 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 			pw.useMarkerToken = true
 		case 1:
 			pw.invalidProbeSQL = spec.altSQL
+		case 2:
+			pw.labelProbe = spec.labelProbe
 		}
 		return txOp{
 			method:   MethodQuery,
@@ -116,6 +157,7 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 			steps:    []Step{step},
 			rollback: rollback,
 			pageWalk: pw,
+			readOnly: pw.trailing == nil && rng.IntN(2) == 0,
 		}
 	default:
 		pw := &pageWalk{
@@ -130,6 +172,7 @@ func (p *planner) pageOp(rng *rand.Rand) txOp {
 			tenant:   tn,
 			steps:    []Step{step},
 			pageWalk: pw,
+			readOnly: pw.trailing == nil && rng.IntN(2) == 0,
 		}
 	}
 }
@@ -205,7 +248,9 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		if p.created > 1 && rng.IntN(2) == 0 {
 			tbl = p.tables[1+rng.IntN(p.created-1)]
 		}
-		switch rng.IntN(6) {
+		switch rng.IntN(8) {
+		case 6, 7:
+			return switchSpec(rng, tbl, "k, n, b, w", false)
 		case 0:
 			return pageQuerySpec{
 				table:     tbl,
@@ -322,7 +367,9 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 			tenantOnly: true,
 		}
 	case 4, 5:
-		switch rng.IntN(4) {
+		switch rng.IntN(5) {
+		case 4:
+			return linkSwitchSpec(rng)
 		case 0:
 			return pageQuerySpec{
 				table:      ccTable,
@@ -358,7 +405,9 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		if setupTenantTables > 1 && rng.IntN(2) == 0 {
 			tbl = p.tenantTables[1+rng.IntN(setupTenantTables-1)]
 		}
-		switch rng.IntN(5) {
+		switch rng.IntN(7) {
+		case 5, 6:
+			return switchSpec(rng, tbl, "g, k, n, b, w", true)
 		case 0:
 			return pageQuerySpec{
 				table:      tbl,
@@ -399,6 +448,40 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 				tenantOnly: true,
 			}
 		}
+	}
+}
+
+// linkSwitch is the ORDER BY SWITCH of the paginated reads of ccTable, with
+// %s for its DEFAULT: by the key, or by a column of the row that the link
+// names.
+const linkSwitch = " ORDER BY SWITCH $p1 DEFAULT '%s' WHEN 'by_id' THEN s.id ASC WHEN 'by_rank' THEN s.l1.rank DESC NULLS LAST END"
+
+// linkSwitchSpec returns a paginated read of ccTable with OPTIONAL terms on
+// a column of the row that its link names, and with ORDER BY SWITCH. Each
+// term has its parameter, NULL for IS NOT DISTINCT FROM, or none.
+func linkSwitchSpec(rng *rand.Rand) pageQuerySpec {
+	labels := []string{"by_id", "by_rank"}
+	label := OmittedValue()
+	if rng.IntN(3) != 0 {
+		label = StringValue(labels[rng.IntN(len(labels))])
+	}
+	rank := OmittedValue()
+	switch rng.IntN(4) {
+	case 0:
+		rank = NullValue()
+	case 1:
+		rank = Int64Value(int64(10 + 5*rng.IntN(4)))
+	}
+	read := "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE OPTIONAL (s.l1.rank >= $p2) AND OPTIONAL (s.l1.rank IS NOT DISTINCT FROM $p3)"
+	def := labels[rng.IntN(len(labels))]
+	params := []Value{label, omitOr(rng, Int64Value(int64(10+5*rng.IntN(3)))), rank}
+	return pageQuerySpec{
+		table:      ccTable,
+		sql:        read + fmt.Sprintf(linkSwitch, def),
+		altSQL:     read + fmt.Sprintf(linkSwitch, labels[1-slices.Index(labels, def)]),
+		params:     params,
+		tenantOnly: true,
+		labelProbe: append([]Value{StringValue(switchLabelMarker)}, params[1:]...),
 	}
 }
 

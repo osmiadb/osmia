@@ -129,6 +129,9 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	c.buildTokenBounds()
 	c.checkEntryReads()
 	c.checkOutcomes()
+	c.checkForced()
+	c.checkReadOnly()
+	c.checkAsserts()
 	c.checkKeys(c.done())
 	if err := c.checkReads(); err != nil {
 		return nil, err
@@ -167,6 +170,10 @@ type txChecker struct {
 	// statements holds the parsed statements of the request of each
 	// operation.
 	statements [][]syntax.Statement
+	// refused holds the operations with a statement that the server
+	// refuses before it runs for the parameters of the request
+	// (resolveDynamic).
+	refused map[int]bool
 	// marker holds the marker of each operation, or 0 for an operation
 	// without one, and byMarker the operation of each marker.
 	marker   []int64
@@ -259,6 +266,7 @@ func (c *txChecker) add(invariant, format string, args ...any) {
 // of each batch.
 func (c *txChecker) readRequests() error {
 	c.statements = make([][]syntax.Statement, len(c.ops))
+	c.refused = map[int]bool{}
 	c.commitOp = map[logentry.LSN]int{}
 	for i, op := range c.ops {
 		if op.Request == nil {
@@ -269,8 +277,13 @@ func (c *txChecker) readRequests() error {
 			if perr != nil {
 				return fmt.Errorf("statement %d of operation %d does not parse: %w", j, op.ID, perr)
 			}
-			if p.Params != len(s.Params) {
-				return fmt.Errorf("statement %d of operation %d has %d parameters, and the request gives %d", j, op.ID, p.Params, len(s.Params))
+			if !stepParamsMatch(p, len(s.Params)) {
+				return fmt.Errorf("statement %d of operation %d has the parameters %v, and the request gives %d values", j, op.ID, p.ParamNames, len(s.Params))
+			}
+			if err := resolveDynamic(s.SQL, p, s.Params); errors.Is(err, errRefused) {
+				c.checkRefused(i, op, j, err)
+			} else if err != nil {
+				return fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 			}
 			c.statements[i] = append(c.statements[i], p.Statement)
 			m, ok, err := markerOf(p.Statement, s.Params)
@@ -306,6 +319,80 @@ func (c *txChecker) readRequests() error {
 		}
 	}
 	return c.groupKeys()
+}
+
+// checkRefused checks operation op, whose statement j the server refuses
+// before it runs for the parameters of its request, as err says: an
+// OPTIONAL part with some of its control parameters, or a label of ORDER BY
+// SWITCH that no branch has. The operation fails with the reason of err. A
+// success is a violation of TX-3, as no run of the statement gives a
+// result. A failure with the other reason of a refusal, or with the reason
+// of an error of a run of a statement, is a violation of TX-4. An error
+// that comes before the server reads the statement, as of a leader, is not.
+func (c *txChecker) checkRefused(i int, op Op, j int, err error) {
+	c.refused[i] = true
+	if op.Response != nil && op.Response.Replayed {
+		return
+	}
+	want, _ := refusedReason(err)
+	switch {
+	case op.Outcome == OK:
+		c.add("TX-3", "operation %d succeeded, and %v in its statement %d", op.ID, err, j)
+	case op.Outcome == Fail && op.Reason != want && (op.Reason == reasons.InvalidRequest.Reason() || failureOf(op.Reason) != 0):
+		c.add("TX-4", "operation %d failed with %q, and %v in its statement %d", op.ID, describeError(op), err, j)
+	}
+}
+
+// checkForced checks the Transactions of the kinds of Request.Forced whose
+// batch committed while they ran (forcedRunOf). One of
+// ForcedOptionalOmitted commits: a TX_CONFLICT says that the server read an
+// index or recorded a read for an OPTIONAL term that the request left out.
+// One of ForcedOptionalActive fails with TX_CONFLICT: a commit is a
+// violation of TX-3, as its read in the commit order has the row that the
+// batch changed.
+func (c *txChecker) checkForced() {
+	for i, op := range c.ops {
+		end, ok := forcedRunOf(c.ops, i)
+		switch {
+		case !ok:
+		case op.Request.Forced == ForcedOptionalOmitted && end == reasons.TxConflict.Reason():
+			c.add("TX-3", "operation %d, a Transaction whose OPTIONAL term on an indexed column the request left out, failed with TX_CONFLICT after a batch changed that column of a row outside its range: the term records no read", op.ID)
+		case op.Request.Forced == ForcedOptionalActive && end == committed:
+			c.add("TX-3", "operation %d, a Transaction that read the rows of an OPTIONAL term that the request gave, committed after a batch gave a row the value of the term", op.ID)
+		}
+	}
+}
+
+// checkAsserts checks the asserts of the statements of the requests that
+// succeeded: the count of the result of each statement with an assert
+// passes it. A commit of a statement whose count does not pass is a
+// violation of TX-3, as its run fails with ASSERTION_FAILED.
+func (c *txChecker) checkAsserts() {
+	for _, op := range c.ops {
+		if op.Outcome != OK || op.Response == nil || op.Response.Replayed {
+			continue
+		}
+		for j, st := range op.Request.Steps {
+			if st.Assert == nil || j >= len(op.Response.Results) {
+				continue
+			}
+			if n := op.Response.Results[j].Count; !st.Assert.holds(n) {
+				c.add("TX-3", "operation %d succeeded, and its statement %d has the count %d, which does not pass its assert %s %d", op.ID, j, n, st.Assert.Kind, st.Assert.N)
+			}
+		}
+	}
+}
+
+// checkReadOnly checks the read_only batches: each reads one snapshot and
+// records no read, so none fails with TX_CONFLICT. A read_only
+// Transaction can fail with TX_CONFLICT after a change of a SHARED table or
+// of the catalog, which the load makes, so the check leaves it out.
+func (c *txChecker) checkReadOnly() {
+	for _, op := range c.ops {
+		if op.Request.ReadOnly && op.Request.Method == MethodExecuteTx && op.Reason == reasons.TxConflict.Reason() {
+			c.add("TX-3", "operation %d, a read_only batch, failed with TX_CONFLICT: it records no read", op.ID)
+		}
+	}
 }
 
 // markerOf returns the marker that the statement s with the parameters
@@ -486,6 +573,30 @@ type entryReadCheck struct {
 	step int
 	what string
 	res  *relation
+}
+
+// countMismatch reports whether got, the result of a statement of a request
+// of the method, has another count than the rows of res, the result of the
+// statement on the model, and returns that number of rows. The count of a
+// statement with rows is the number of the rows: the rows that a read
+// returns, and the rows that a write with RETURNING inserts, updates, or
+// removes. A Query has no count.
+func countMismatch(method string, got StepResult, res *relation) (uint64, bool) {
+	if method == MethodQuery {
+		return 0, false
+	}
+	n := uint64(res.shown())
+	return n, got.Count != n
+}
+
+// modelCount returns the count that the statement whose result on the
+// model is res has, and false when the model does not give it: a statement
+// without rows.
+func modelCount(res *relation) (uint64, bool) {
+	if res == nil {
+		return 0, false
+	}
+	return uint64(res.shown()), true
 }
 
 // entryPageCheck holds a paginated read produced by re-executing step of op at
@@ -811,6 +922,10 @@ func (c *txChecker) checkEntryReads() {
 		}
 		if seen := resultSet(got[rc.step].Rows); !rc.res.gives(seen) {
 			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned other rows than the state before the entry has: %s", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, describeRowDiff("the "+rc.what, seen, "the state", rowSet(rc.res.rows)))
+			continue
+		}
+		if n, ok := countMismatch(c.ops[opIdx].Request.Method, got[rc.step], rc.res); ok {
+			c.add("TX-3", "the committed entry at LSN %d of the transaction of operation %d has its %s %d, which returned the count %d, and the state before the entry gives %d rows", rc.lsn, c.ops[opIdx].ID, rc.what, rc.step, got[rc.step].Count, n)
 		}
 	}
 	stepBoundsByLSN := map[logentry.LSN]map[string]pageBoundary{}
@@ -876,8 +991,11 @@ func (c *txChecker) checkEntry(lsn logentry.LSN, i int, ch *entryChanges) error 
 		steps := renameSteps(c.ops[i].Request.Steps, names)
 		stmts := make([]syntax.Statement, len(steps))
 		for j, st := range steps {
-			p, err := syntax.Parse(st.SQL)
-			if err != nil {
+			p, perr := syntax.Parse(st.SQL)
+			if perr != nil {
+				return fmt.Errorf("statement %d of operation %d with the names %v: %w", j, c.ops[i].ID, names, perr)
+			}
+			if err := resolveDynamic(st.SQL, p, st.Params); err != nil {
 				return fmt.Errorf("statement %d of operation %d with the names %v: %w", j, c.ops[i].ID, names, err)
 			}
 			stmts[j] = p.Statement
@@ -1041,6 +1159,10 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		}
 		if err != nil {
 			add("TX-3", "has its statement %d, which fails on the state before the entry: %v", j, err)
+			return nil
+		}
+		if n, ok := modelCount(res); ok && steps[j].Assert != nil && !steps[j].Assert.holds(n) {
+			add("TX-3", "has its statement %d, whose count on the state before the entry is %d, which does not pass its assert %s %d: the statement fails with ASSERTION_FAILED", j, n, steps[j].Assert.Kind, steps[j].Assert.N)
 			return nil
 		}
 		if res != nil {

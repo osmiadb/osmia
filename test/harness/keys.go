@@ -152,6 +152,9 @@ func (p *planner) addKeys(seed Seed, l *txLoad) {
 			if !isDDL {
 				op.key = keyFor(rng, m, op.tenant, tenants)
 			}
+			if op.method == MethodTransaction && rng.IntN(2) == 0 {
+				op.fingerprint = fingerprintFor(op.key, 0)
+			}
 			tenants[op.key] = append(tenants[op.key], op.tenant)
 			if rng.IntN(2) == 0 {
 				op.ttlSeconds = longTTLSeconds
@@ -268,10 +271,30 @@ func (p *planner) addReuseProbes(rng *rand.Rand, l *txLoad, workers []int) {
 	}
 	pairs = append(pairs, []txOp{ddlBase, ddlReuse})
 
+	// 5. A Transaction with another idempotency_fingerprint than the
+	// Transaction that recorded the key.
+	fpTenant := ""
+	if len(p.tenants) > 0 && rng.IntN(2) == 0 {
+		fpTenant = p.tenants[rng.IntN(len(p.tenants))]
+	}
+	fpKey := fmt.Sprintf("key-reuse-fp-%d", p.markers)
+	fpBase := txOp{method: MethodTransaction, tenant: fpTenant, key: fpKey, ttlSeconds: longTTLSeconds, fingerprint: fingerprintFor(fpKey, 0), steps: p.markedIn(fpTenant, nil)}
+	fpReuse := txOp{method: MethodTransaction, tenant: fpTenant, key: fpKey, ttlSeconds: longTTLSeconds, fingerprint: fingerprintFor(fpKey, 1), steps: p.markedIn(fpTenant, nil), failsWith: reused}
+	pairs = append(pairs, []txOp{fpBase, fpReuse})
+
 	for idx, pair := range pairs {
 		w := workers[idx%len(workers)]
 		l.workers[w].ops = append(l.workers[w].ops, pair...)
 	}
+}
+
+// fingerprintMarker begins each idempotency_fingerprint of the load, which
+// EL-1 checks: no error and no log line holds it.
+const fingerprintMarker = "osmia_harness_secret_fp_el1_"
+
+// fingerprintFor returns the idempotency_fingerprint number n of the key.
+func fingerprintFor(key string, n int) string {
+	return fmt.Sprintf("%s%d_%s", fingerprintMarker, n, key)
 }
 
 // keyFor returns the key of the transaction with the marker m and the tenant

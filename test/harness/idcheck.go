@@ -263,9 +263,59 @@ func extreme(vs []Value, sign int) Value {
 // typed literal, so that the serial run writes the same rows.
 func (c *txChecker) serialRequest(s SerialStep) Request {
 	req := c.serialValues(s)
-	req.Steps = slices.DeleteFunc(slices.Clone(req.Steps), func(st Step) bool { return serialLeftOut(st.SQL) })
+	req.Steps = renameAfterCancel(req.Steps)
+	// The statements of CommitTx.steps that the serial run keeps go there
+	// too: some can go nowhere else.
+	tail := len(req.Steps) - min(req.CommitSteps, len(req.Steps))
+	kept := slices.DeleteFunc(slices.Clone(req.Steps[tail:]), func(st Step) bool { return serialLeftOut(st.SQL) })
+	req.CommitSteps = len(kept)
+	req.Steps = append(slices.DeleteFunc(slices.Clone(req.Steps[:tail]), func(st Step) bool { return serialLeftOut(st.SQL) }), kept...)
 	req.Settlements = nil
 	return req
+}
+
+// serialSuffix is what the serial run adds to the name of an EMIT after a
+// CANCEL (renameAfterCancel).
+const serialSuffix = ".serial"
+
+// renameAfterCancel returns steps in which each EMIT with a name after a
+// CANCEL has the name with serialSuffix. The serial run leaves out the
+// CANCEL, whose event then holds the name that the EMIT takes in the run.
+// With a name of its own, the EMIT emits its event in the serial run too,
+// so that the later events of its Stream get the sequence numbers of the
+// run.
+func renameAfterCancel(steps []Step) []Step {
+	canceled, cloned := false, false
+	out := steps
+	for j, st := range steps {
+		p, err := syntax.Parse(st.SQL)
+		if err != nil {
+			continue
+		}
+		switch s := p.Statement.(type) {
+		case *syntax.Cancel:
+			canceled = true
+		case *syntax.Emit:
+			if !canceled || s.Visibility == nil || s.Visibility.Named == nil {
+				continue
+			}
+			np, ok := s.Visibility.Named.(*syntax.Param)
+			if !ok {
+				continue
+			}
+			k, ok := paramIndex(np.Name, len(st.Params))
+			if !ok || st.Params[k].String == nil {
+				continue
+			}
+			if !cloned {
+				out, cloned = slices.Clone(steps), true
+			}
+			params := slices.Clone(st.Params)
+			params[k] = StringValue(*st.Params[k].String + serialSuffix)
+			out[j].Params = params
+		}
+	}
+	return out
 }
 
 // serialValues returns the request of the step s of a serial run with the

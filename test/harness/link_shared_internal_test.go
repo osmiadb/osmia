@@ -1821,7 +1821,7 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 			hist[ta].Invoked = hist[g1].Ended + 1
 			b := hist[tb]
 			b.Response = &Response{Results: []StepResult{
-				{Columns: b.Response.Results[0].Columns, Rows: [][]Value{{i(1), i(20)}}},
+				{Columns: b.Response.Results[0].Columns, Count: 1, Rows: [][]Value{{i(1), i(20)}}},
 				b.Response.Results[1], b.Response.Results[2],
 			}}
 			hist[tb] = b
@@ -1907,7 +1907,7 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 			}
 			hist[d2].Invoked = hist[g1].Ended
 			r := hist[d2].Response.Results
-			hist[d2].Response = &Response{Results: []StepResult{r[0], {Columns: r[1].Columns, Rows: [][]Value{{i(1), i(20)}}}, r[2], r[3]}}
+			hist[d2].Response = &Response{Results: []StepResult{r[0], {Columns: r[1].Columns, Count: 1, Rows: [][]Value{{i(1), i(20)}}}, r[2], r[3]}}
 
 			c, err := checkTransactionsMulti(hist, commits, shardOf)
 			if err != nil {
@@ -1993,8 +1993,8 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 			r := hist[d2].Response.Results
 			hist[d2].Response = &Response{Results: []StepResult{
 				r[0],
-				{Columns: r[1].Columns, Rows: [][]Value{{i(0), i(0)}}},
-				{Columns: r[2].Columns, Rows: [][]Value{{i(1), i(tc.row1)}}},
+				{Columns: r[1].Columns, Count: 1, Rows: [][]Value{{i(0), i(0)}}},
+				{Columns: r[2].Columns, Count: 1, Rows: [][]Value{{i(1), i(tc.row1)}}},
 				r[3], r[4],
 			}}
 
@@ -2105,7 +2105,7 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 					hist[d].Request = &req
 					hist[d].Invoked, hist[d2].Invoked = hist[g1].Ended, hist[g1].Ended
 					res := hist[d2].Response.Results
-					hist[d2].Response = &Response{Results: []StepResult{res[0], {Columns: res[1].Columns, Rows: [][]Value{{i(1), i(tc.b)}}}, res[2], res[3]}}
+					hist[d2].Response = &Response{Results: []StepResult{res[0], {Columns: res[1].Columns, Count: 1, Rows: [][]Value{{i(1), i(tc.b)}}}, res[2], res[3]}}
 
 					c, err := checkTransactionsMulti(hist, commits, shardOf)
 					if err != nil {

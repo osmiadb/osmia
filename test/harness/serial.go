@@ -45,9 +45,12 @@ import (
 // TERM, and each structured Settlement, whose receipt names an event of the
 // run, each REDRIVE, delete from a DLQ, and SEEK, and each read of a Stream
 // or of the Consumers, and the checks do not compare the result of an EMIT
-// with RETURNING. A CANCEL of the load cancels
-// only an event without a name, and an event with a name stays scheduled for
-// an hour or more, so each EMIT with a name gives the result of the run.
+// with RETURNING. A CANCEL of the load cancels only an event without a name,
+// or an event with a name of its own of its transaction, which then emits
+// another event with the name and RETURNING, and which the serial run sends
+// with another name (renameAfterCancel), and an event with a name stays
+// scheduled for an hour or more, so each other EMIT with a name gives the
+// result of the run.
 
 // CheckNameSerial is the name of the check of a serial run.
 const CheckNameSerial = "serial"

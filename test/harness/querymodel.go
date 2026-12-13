@@ -256,6 +256,8 @@ func walkExpr(e syntax.Expr, visit func(syntax.Expr) error) error {
 	case *syntax.Param, *syntax.Literal, *syntax.TypedLiteral, *syntax.ColumnRef, *syntax.Exists, *syntax.Subquery, *syntax.ArrayQuery:
 	case *syntax.Unary:
 		kids = []syntax.Expr{e.X}
+	case *syntax.Optional:
+		kids = []syntax.Expr{e.Cond}
 	case *syntax.Binary:
 		kids = []syntax.Expr{e.L, e.R}
 	case *syntax.Chain:

@@ -290,12 +290,14 @@ type wantEvent struct {
 
 // wantVis is the visibility of an event that a batch emits: VISIBLE AFTER
 // after, or VISIBLE AT at, in microseconds, or neither. ignore says ON
-// CONFLICT IGNORE, and receipt RETURNING receipt.
+// CONFLICT IGNORE, receipt RETURNING receipt, and committed RETURNING seq,
+// emitted_at, visible_at, receipt.
 type wantVis struct {
 	after, at bool
 	micros    int64
 	ignore    bool
 	receipt   bool
+	committed bool
 }
 
 // given reports whether the event has VISIBLE AT or VISIBLE AFTER, which
@@ -421,8 +423,8 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 }
 
 // emitOf returns the event of the EMIT s with the parameters params. The
-// load writes each clause of an EMIT with a parameter, and returns no
-// column but receipt.
+// load writes each clause of an EMIT with a parameter, and returns the
+// column receipt, or the columns of committedReturning.
 func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	if s.From != nil {
 		return wantEvent{}, notRunForm("an EMIT with FROM")
@@ -477,9 +479,20 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 		return wantEvent{}, err
 	}
 	if len(s.Returning) > 0 {
-		c, ok := s.Returning[0].Expr.(*syntax.ColumnRef)
-		if len(s.Returning) != 1 || !ok || len(c.Parts) != 1 || c.Parts[0].Name != "receipt" {
-			return wantEvent{}, notRunForm("an EMIT that returns another column than receipt")
+		var names []string
+		for _, item := range s.Returning {
+			c, ok := item.Expr.(*syntax.ColumnRef)
+			if !ok || len(c.Parts) != 1 || item.Alias != nil {
+				return wantEvent{}, notRunForm("an EMIT that returns another item than a column")
+			}
+			names = append(names, c.Parts[0].Name)
+		}
+		switch strings.Join(names, ", ") {
+		case "receipt":
+		case committedReturning:
+			w.vis.committed = true
+		default:
+			return wantEvent{}, notRunForm("an EMIT that returns the columns %v", names)
 		}
 		w.vis.receipt = true
 	}
@@ -970,20 +983,57 @@ func (c *txChecker) checkReturnedReceiptsAt(i int, lsn logentry.LSN, res []StepR
 		}
 		idx := slices.IndexFunc(sc.appended[lsn], func(ce *committedEvent) bool { return string(ce.event.Payload) == w.payload })
 		rows := res[j].Rows
+		width := 1
+		if w.vis.committed {
+			width = 4
+		}
 		switch {
 		case idx < 0 && len(rows) == 0:
 		case idx < 0:
 			add("TX-2", "statement %d of operation %d returns %d rows, and the committed entry at LSN %d appends no event %s", j, op.ID, len(rows), lsn, payloadTag([]byte(w.payload)))
-		case len(rows) != 1 || len(rows[0]) != 1 || !rows[0][0].isNull() && rows[0][0].String == nil:
+		case len(rows) != 1 || len(rows[0]) != width || !rows[0][width-1].isNull() && rows[0][width-1].String == nil:
 			add("EV-5", "statement %d of operation %d returns no receipt of its event %s", j, op.ID, sc.appended[lsn][idx].tag())
 		default:
+			ce := sc.appended[lsn][idx]
+			if w.vis.committed {
+				if d := committedColumns(rows[0], ce.event); d != "" {
+					add("EV-1", "statement %d of operation %d returns %s, and the committed entry at LSN %d gives its event %s %s", j, op.ID, d, lsn, ce.tag(), describeCommitted(ce.event))
+				}
+			}
 			var receipt string
-			if v := rows[0][0].String; v != nil {
+			if v := rows[0][width-1].String; v != nil {
 				receipt = *v
 			}
-			c.checkGivenReceiptTo(i, sc.appended[lsn][idx], w, receipt, add)
+			c.checkGivenReceiptTo(i, ce, w, receipt, add)
 		}
 	}
+}
+
+// committedColumns returns how row, the seq, emitted_at, and visible_at that
+// an EMIT returned, differs from those of the committed event ev, or "".
+func committedColumns(row []Value, ev logentry.StreamEvent) string {
+	seq, emitted, visible := row[0], row[1], row[2]
+	if seq.Uint64 == nil || emitted.Timestamp == nil || visible.Timestamp == nil {
+		return fmt.Sprintf("the seq %s, the emitted_at %s, and the visible_at %s, which are not a UINT64 and two TIMESTAMPs", rowText([]Value{seq}), rowText([]Value{emitted}), rowText([]Value{visible}))
+	}
+	e, err := parseTimestamp(*emitted.Timestamp)
+	if err != nil {
+		return "the emitted_at " + *emitted.Timestamp
+	}
+	v, err := parseTimestamp(*visible.Timestamp)
+	if err != nil {
+		return "the visible_at " + *visible.Timestamp
+	}
+	if *seq.Uint64 != ev.Seq || e.UnixMicro() != ev.EmittedAt || v.UnixMicro() != ev.VisibleAt {
+		return fmt.Sprintf("the seq %d, the emitted_at %d, and the visible_at %d", *seq.Uint64, e.UnixMicro(), v.UnixMicro())
+	}
+	return ""
+}
+
+// describeCommitted returns the seq, the emitted_at, and the visible_at of
+// the event ev, in microseconds, for a message.
+func describeCommitted(ev logentry.StreamEvent) string {
+	return fmt.Sprintf("the seq %d, the emitted_at %d, and the visible_at %d", ev.Seq, ev.EmittedAt, ev.VisibleAt)
 }
 
 // eventIDText returns the event ID id in the standard form of a UUID.

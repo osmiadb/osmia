@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -11,8 +13,12 @@ import (
 // lines lines: no value that a secret or the data of the load holds appears
 // in an error or a log line. The values are each page_token that the
 // history sent or got, each receipt that it sent or got, and the markers
-// pageTokenMarker, markerReceipt, and markerEventName, with which each name
-// of an event of the load begins.
+// pageTokenMarker, markerReceipt, markerEventName, with which each name of
+// an event of the load begins, switchLabelMarker, the label of ORDER BY
+// SWITCH that no branch has, and fingerprintMarker, with which each
+// idempotency_fingerprint begins. An idempotency_fingerprint is bytes, so
+// the checks also look for the hex and the standard base64 of each, and of
+// fingerprintMarker.
 func CheckOutputLeaks(ops []Op, lines []LogLine) []Violation {
 	return checkOutputLeaks(ops, nil, lines)
 }
@@ -21,12 +27,24 @@ func CheckOutputLeaks(ops []Op, lines []LogLine) []Violation {
 // of the Settles of the record of the Consumers consumes, with the receipts
 // of its deliveries.
 func checkOutputLeaks(ops []Op, consumes []ConsumeRecord, lines []LogLine) []Violation {
-	values := map[string]string{pageTokenMarker: "a page_token", markerReceipt: "a receipt", markerEventName: "a name of an event"}
+	values := map[string]string{pageTokenMarker: "a page_token", markerReceipt: "a receipt", markerEventName: "a name of an event", switchLabelMarker: "a label of ORDER BY SWITCH", fingerprintMarker: "an idempotency_fingerprint"}
 	keep := func(v, what string) {
 		if v != "" {
 			values[v] = what
 		}
 	}
+	keepBytes := func(v string) {
+		if v == "" {
+			return
+		}
+		keep(v, "an idempotency_fingerprint")
+		keep(hex.EncodeToString([]byte(v)), "an idempotency_fingerprint in hex")
+		keep(strings.ToUpper(hex.EncodeToString([]byte(v))), "an idempotency_fingerprint in hex")
+		// The base64 of a prefix whose length is a multiple of three is a
+		// prefix of the base64 of the whole.
+		keep(base64.StdEncoding.EncodeToString([]byte(v[:len(v)-len(v)%3])), "an idempotency_fingerprint in base64")
+	}
+	keepBytes(fingerprintMarker)
 	for _, rc := range consumes {
 		if rc.Delivery != nil {
 			keep(rc.Delivery.Receipt, "a receipt")
@@ -34,6 +52,7 @@ func checkOutputLeaks(ops []Op, consumes []ConsumeRecord, lines []LogLine) []Vio
 	}
 	for _, op := range ops {
 		if op.Request != nil {
+			keepBytes(op.Request.Fingerprint)
 			for _, s := range op.Request.Settlements {
 				keep(s.Receipt, "a receipt")
 			}

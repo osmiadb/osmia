@@ -44,9 +44,24 @@ type Request struct {
 	// request leaves it out. KeyReuseProbe says that the request intentionally
 	// reuses an idempotency key with different content, TTL, or method
 	// expecting IDEMPOTENCY_KEY_REUSED.
-	Key           string `json:"key,omitempty"`
-	TTLSeconds    int64  `json:"ttl_seconds,omitzero"`
+	Key        string `json:"key,omitempty"`
+	TTLSeconds int64  `json:"ttl_seconds,omitzero"`
+	// Fingerprint is the idempotency_fingerprint of the BeginTx of a
+	// Transaction with a key, or "" for none.
+	Fingerprint   string `json:"fingerprint,omitempty"`
 	KeyReuseProbe bool   `json:"key_reuse_probe,omitempty"`
+	// Forced is the kind of a Transaction of the load whose client sends a
+	// batch of the same worker after its first statements, so that the
+	// batch commits while the Transaction runs, or "" for another request:
+	// ForcedOptionalOmitted or ForcedOptionalActive (txload.go).
+	Forced string `json:"forced,omitempty"`
+	// CommitSteps is the number of the last statements of a Transaction
+	// that its client sent in CommitTx.steps, or 0 for none. Ops takes it
+	// from the end of the operation.
+	CommitSteps int `json:"commit_steps,omitzero"`
+	// ReadOnly says that a batch or a Transaction is read_only: it reads one
+	// snapshot, records no read, and writes nothing.
+	ReadOnly bool `json:"read_only,omitempty"`
 	// MinCatalogVersion is the value sent in the x-osmia-min-catalog-version
 	// header, or "" when the request omits it.
 	MinCatalogVersion string `json:"min_catalog_version,omitempty"`
@@ -257,13 +272,62 @@ const (
 	PageBackward = "backward"
 )
 
-// Step is one statement of a request, with its parameters and optional pagination.
+// Step is one statement of a request, with its parameters, its optional
+// pagination, and its optional assert.
 type Step struct {
 	SQL       string  `json:"sql"`
 	Params    []Value `json:"params,omitempty"`
 	PageSize  uint32  `json:"page_size,omitzero"`
 	PageToken string  `json:"page_token,omitempty"`
 	PageDir   string  `json:"page_dir,omitempty"`
+	Assert    *Assert `json:"assert,omitempty"`
+}
+
+// Assert is the assert of a statement: the count of its result is N, at
+// least N, or at most N, as Kind says.
+type Assert struct {
+	Kind string `json:"kind"`
+	N    uint64 `json:"n"`
+}
+
+// The kinds of an Assert.
+const (
+	AssertEq  = "eq"
+	AssertMin = "min"
+	AssertMax = "max"
+)
+
+// holds reports whether count passes a.
+func (a *Assert) holds(count uint64) bool {
+	switch a.Kind {
+	case AssertEq:
+		return count == a.N
+	case AssertMin:
+		return count >= a.N
+	}
+	return count <= a.N
+}
+
+// protoStep returns the statement st as a SqlStep of osmia.v1.
+func protoStep(st Step) (*osmiav1.SqlStep, error) {
+	params, err := protoParams(st.Params)
+	if err != nil {
+		return nil, err
+	}
+	out := &osmiav1.SqlStep{Sql: st.SQL, Params: params, PageSize: st.PageSize, PageToken: st.PageToken}
+	if a := st.Assert; a != nil {
+		switch a.Kind {
+		case AssertEq:
+			out.Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: a.N}}
+		case AssertMin:
+			out.Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMin{CountMin: a.N}}
+		case AssertMax:
+			out.Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMax{CountMax: a.N}}
+		default:
+			return nil, fmt.Errorf("an assert of a statement has the kind %q", a.Kind)
+		}
+	}
+	return out, nil
 }
 
 // Response is the answer of a server to a request that succeeded, or the

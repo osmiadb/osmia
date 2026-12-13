@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"slices"
 	"strings"
 
@@ -177,7 +178,85 @@ const (
 	// ORDER BY across a LINK path (s.<link>.<col>) that overlaps concurrent
 	// writes to the source or target table in the same tenant and life.
 	SceneCrossLinkOrderPagination = "cross_link_order_pagination_overlaps_writes"
+	// SceneOptionalMixed is a read that succeeded, with an OPTIONAL term
+	// whose control parameters the request left out, and one whose control
+	// parameters it gave.
+	SceneOptionalMixed = "optional_terms_given_and_left_out"
+	// SceneOptionalNoWrite is a committed UPDATE whose OPTIONAL items of SET
+	// the request all left out, and whose WHERE matched a row: it returned
+	// the row and counted it, and wrote nothing.
+	SceneOptionalNoWrite = "optional_update_without_writes"
+	// SceneOptionalPartialRejected is a request whose OPTIONAL term had only
+	// some of its control parameters, which failed with INVALID_REQUEST.
+	SceneOptionalPartialRejected = "optional_partial_parameters_rejected"
+	// SceneSwitchBothWays is a paginated read with ORDER BY SWITCH that read
+	// a page backward after it read pages forward.
+	SceneSwitchBothWays = "switch_pagination_both_ways"
+	// SceneSwitchLabelRejected is a read with a label of ORDER BY SWITCH that
+	// no branch has, which failed with INVALID_VALUE.
+	SceneSwitchLabelRejected = "switch_label_rejected"
+	// SceneOptionalOmittedCommit is a Transaction of ForcedOptionalOmitted
+	// that committed after its batch committed.
+	SceneOptionalOmittedCommit = "optional_omitted_concurrent_write_commit"
+	// SceneOptionalActiveConflict is a Transaction of ForcedOptionalActive
+	// that failed with TX_CONFLICT after its batch committed.
+	SceneOptionalActiveConflict = "optional_active_concurrent_write_conflict"
+	// SceneCommitSteps is a Transaction that committed with statements in
+	// CommitTx.steps, and got their results.
+	SceneCommitSteps = "commit_steps_committed"
+	// SceneCommitEmitReturning is a Transaction that committed with an EMIT
+	// in CommitTx.steps that returns seq, emitted_at, and visible_at, which
+	// the commit gives, and got the row of its event.
+	SceneCommitEmitReturning = "commit_steps_emit_returning"
+	// SceneCommitCancelRename is a Transaction that committed with a CANCEL
+	// and then an EMIT with a name in CommitTx.steps, and got the row of the
+	// event of the EMIT.
+	SceneCommitCancelRename = "commit_steps_cancel_then_same_name_emit"
+	// SceneAssertionFailed is a request that failed with ASSERTION_FAILED.
+	SceneAssertionFailed = "assertion_failed"
+	// SceneReadOnlyPages is a read_only batch or Transaction that succeeded,
+	// and read two or more pages on its snapshot.
+	SceneReadOnlyPages = "read_only_pages"
 )
+
+// DynamicSceneNames are the scenes of the dynamic SQL: OPTIONAL terms and
+// items, ORDER BY SWITCH, read_only transactions, and CommitTx.steps.
+var DynamicSceneNames = []string{
+	SceneOptionalMixed, SceneOptionalNoWrite, SceneOptionalPartialRejected,
+	SceneSwitchBothWays, SceneSwitchLabelRejected, SceneReadOnlyPages,
+	SceneOptionalOmittedCommit, SceneOptionalActiveConflict, SceneCommitSteps, SceneAssertionFailed,
+	SceneCommitEmitReturning, SceneCommitCancelRename,
+}
+
+// forcedRunOf returns the end of ops[i], a Transaction of a kind of
+// Request.Forced: a commit, or the reason of its error. ok is false when its
+// outcome is unknown, when its client cut its connection, when no server
+// answered its end (noAnswer), when its first read returned no row, and
+// when its batch, the first batch of its worker while it ran, did not commit
+// an update of one row: the batch that inserted the rows can have failed, or
+// committed after the snapshot of the Transaction, which then conflicts.
+func forcedRunOf(ops []Op, i int) (end string, ok bool) {
+	tx := ops[i]
+	if tx.Request == nil || tx.Request.Forced == "" || tx.Outcome == Unknown || tx.Ended < 0 || tx.Cut {
+		return "", false
+	}
+	if (tx.Outcome != OK && noAnswer(tx.Reason)) || tx.Response == nil || len(tx.Response.Results) == 0 || len(tx.Response.Results[0].Rows) == 0 {
+		return "", false
+	}
+	for _, op := range ops {
+		if op.Worker != tx.Worker || op.Invoked <= tx.Invoked || op.Invoked >= tx.Ended || op.Request == nil || op.Request.Method != MethodExecuteTx {
+			continue
+		}
+		if op.Outcome != OK || op.Response == nil || len(op.Response.Results) == 0 || op.Response.Results[0].Count != 1 {
+			return "", false
+		}
+		if tx.Outcome == OK {
+			return committed, true
+		}
+		return tx.Reason, true
+	}
+	return "", false
+}
 
 // LinkSharedSceneNames are the scenes of composite LINK races, cross-shard
 // SHARED OCC conflicts, and cross-link ORDER BY pagination.
@@ -265,9 +344,10 @@ var batchScenes = slices.Concat([]string{
 }, AlterPortScenes)
 
 // TxSceneNames are the names of the scenes of the load of batches and
-// interactive transactions on a server. A run of many faults on servers
-// reaches each of them: a single run reaches only some of them.
-var TxSceneNames = []string{
+// interactive transactions on a server, with the scenes of the dynamic SQL.
+// A run of many faults on servers reaches each of them: a single run
+// reaches only some of them.
+var TxSceneNames = slices.Concat(DynamicSceneNames, []string{
 	SceneKillInCommit, SceneSharedSync, SceneRetried, SceneSerialized, SceneTxConflict,
 	SceneBatchUnknown, SceneKillInCheckpoint, SceneDDLAndDML, SceneCreatesOfOneName,
 	SceneTenantsOverlap, SceneDDLDMLMixRejected, SceneTenantSharedRejected, ScenePurgeAndWrites, SceneKillAfterPurge,
@@ -276,7 +356,7 @@ var TxSceneNames = []string{
 	ScenePaginatedQueryOverlapsWrites, SceneInteractiveSameSnapshotPagination, SceneSQLCLIPaginationPastSnapshotLimit,
 	SceneBitmapIndexConcurrentWrites, SceneBitmapPaginatedMultiFilterOverlapsWrites, SceneBitmapWorkingMemoryLimitExceeded,
 	SceneCompositeLinkParentDeleteChildInsert, SceneSharedUpdateVsTenantWriteConflict, SceneCrossLinkOrderPagination,
-}
+})
 
 // SceneNames are the names of the scenes that CountScenes counts.
 var SceneNames = []string{SceneTableAndStream, SceneOverlap, SceneUnknown, SceneFail, SceneSameLeaderTime}
@@ -380,7 +460,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 		SceneTxConflict: 0, SceneBatchUnknown: 0, SceneDDLAndDML: 0, SceneCreatesOfOneName: 0, SceneTenantsOverlap: 0, SceneDDLDMLMixRejected: 0, SceneTenantSharedRejected: 0, ScenePurgeAndWrites: 0,
 		SceneInteractiveConflict: 0, SceneCutInRequest: 0, SceneCutAfterCommit: 0, SceneCrossTenantMultiShardQuery: 0,
 		ScenePaginatedQueryOverlapsWrites: 0,
-		SceneBitmapIndexConcurrentWrites: 0, SceneBitmapPaginatedMultiFilterOverlapsWrites: 0, SceneBitmapWorkingMemoryLimitExceeded: 0,
+		SceneBitmapIndexConcurrentWrites:  0, SceneBitmapPaginatedMultiFilterOverlapsWrites: 0, SceneBitmapWorkingMemoryLimitExceeded: 0,
 		SceneCompositeLinkParentDeleteChildInsert: 0, SceneSharedUpdateVsTenantWriteConflict: 0, SceneCrossLinkOrderPagination: 0,
 	}
 	type batch struct {
@@ -608,7 +688,90 @@ func countTxScenes(ops []Op, events int) Scenes {
 			s[SceneCrossLinkOrderPagination]++
 		}
 	}
+	s.Add(countDynamicScenes(ops))
 	return s
+}
+
+// countDynamicScenes counts the scenes of the dynamic SQL of ops
+// (DynamicSceneNames).
+func countDynamicScenes(ops []Op) Scenes {
+	s := Scenes{}
+	for _, name := range DynamicSceneNames {
+		s[name] = 0
+	}
+	for _, op := range ops {
+		if op.Request == nil {
+			continue
+		}
+		var res []StepResult
+		if op.Response != nil {
+			res = op.Response.Results
+		}
+		pages := 0
+		for j, st := range op.Request.Steps {
+			switch {
+			case op.Reason == reasons.InvalidRequest.Reason() && strings.Contains(st.SQL, "OPTIONAL (") && partialOptional(st):
+				s[SceneOptionalPartialRejected]++
+			case op.Reason == reasons.InvalidValue.Reason() && strings.Contains(st.SQL, "ORDER BY SWITCH") && slices.ContainsFunc(st.Params, func(v Value) bool { return v.String != nil && *v.String == switchLabelMarker }):
+				s[SceneSwitchLabelRejected]++
+			case op.Outcome != OK || j >= len(res):
+			case strings.Contains(st.SQL, "ORDER BY SWITCH") && st.PageDir == PageBackward && st.PageToken != "":
+				s[SceneSwitchBothWays]++
+			case strings.HasPrefix(st.SQL, "UPDATE ") && strings.Contains(st.SQL, "SET OPTIONAL") && len(st.Params) >= 3 &&
+				st.Params[0].isOmitted() && st.Params[1].isOmitted() && st.Params[2].isOmitted() && len(res[j].Rows) > 0 && res[j].Count > 0:
+				s[SceneOptionalNoWrite]++
+			case strings.HasPrefix(st.SQL, "SELECT ") && strings.Contains(st.SQL, "OPTIONAL (") &&
+				slices.ContainsFunc(st.Params, Value.isOmitted) && slices.ContainsFunc(st.Params, func(v Value) bool { return !v.isOmitted() }):
+				s[SceneOptionalMixed]++
+			}
+			if st.PageSize > 0 && op.Outcome == OK && j < len(res) {
+				pages++
+			}
+		}
+		if op.Request.ReadOnly && op.Outcome == OK && pages >= 2 {
+			s[SceneReadOnlyPages]++
+		}
+		if op.Request.CommitSteps > 0 && op.Outcome == OK && len(res) == len(op.Request.Steps) {
+			s[SceneCommitSteps]++
+			canceled := false
+			for j := len(res) - op.Request.CommitSteps; j < len(res); j++ {
+				sql := op.Request.Steps[j].SQL
+				switch {
+				case strings.HasPrefix(sql, "CANCEL "):
+					canceled = true
+				case strings.HasPrefix(sql, "EMIT ") && strings.HasSuffix(sql, " RETURNING "+committedReturning) && len(res[j].Rows) == 1:
+					s[SceneCommitEmitReturning]++
+					if canceled && strings.Contains(sql, " NAMED ") {
+						s[SceneCommitCancelRename]++
+					}
+				}
+			}
+		}
+		if op.Reason == reasons.AssertionFailed.Reason() {
+			s[SceneAssertionFailed]++
+		}
+	}
+	for i, op := range ops {
+		end, ok := forcedRunOf(ops, i)
+		switch {
+		case !ok:
+		case op.Request.Forced == ForcedOptionalOmitted && end == committed:
+			s[SceneOptionalOmittedCommit]++
+		case op.Request.Forced == ForcedOptionalActive && end == reasons.TxConflict.Reason():
+			s[SceneOptionalActiveConflict]++
+		}
+	}
+	return s
+}
+
+// partialOptional reports whether the statement st has an OPTIONAL part
+// with only some of its control parameters (resolveDynamic).
+func partialOptional(st Step) bool {
+	p, err := syntax.Parse(st.SQL)
+	if err != nil {
+		return false
+	}
+	return errors.Is(resolveDynamic(st.SQL, p, st.Params), errRefused)
 }
 
 // hasCrossLinkOrder reports whether sql is a SELECT with an ORDER BY item
@@ -830,7 +993,7 @@ func purgedTenant(req *Request, step Step) string {
 		return ""
 	}
 	s, ok := p.Statement.(*syntax.PurgeTenant)
-	if !ok || p.Params != len(step.Params) {
+	if !ok || !stepParamsMatch(p, len(step.Params)) {
 		return ""
 	}
 	tn, err := statementTenant(s.Tenant, step.Params, req.Tenant)

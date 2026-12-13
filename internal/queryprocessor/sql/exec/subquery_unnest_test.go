@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -87,7 +88,7 @@ func TestMultiColumnScalarSubqueryExecAndLimits(t *testing.T) {
 	// 32 MiB computed_value limit: two 17 MiB strings in one 2-col scalar subquery Struct exceed 32 MiB.
 	big17 := types.StringValue(strings.Repeat("a", 17<<20))
 	const overComputed = "SELECT (SELECT CAST($p1 AS STRING) AS a, CAST($p2 AS STRING) AS b) AS p"
-	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overComputed, []types.Value{big17, big17}, false), []types.Value{big17, big17}, &pageTestLeader{}, &sinkRows{})
+	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overComputed, []types.Value{big17, big17}, false), bind.Values([]types.Value{big17, big17}...), &pageTestLeader{}, &sinkRows{})
 	wantComputedValueLimit(t, "2-col scalar subquery over 32 MiB", err)
 
 	// 64 MiB statement_memory limit: three fixed 2-col scalar subqueries each holding ~24 MiB (> 64 MiB total).
@@ -97,7 +98,7 @@ func TestMultiColumnScalarSubqueryExecAndLimits(t *testing.T) {
 		"(SELECT CAST($p3 AS STRING) AS a, CAST($p4 AS STRING) AS b) AS p2, " +
 		"(SELECT CAST($p5 AS STRING) AS a, CAST($p6 AS STRING) AS b) AS p3"
 	params := []types.Value{big12, big12, big12, big12, big12, big12}
-	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overMem, params, false), params, &pageTestLeader{}, &sinkRows{})
+	err = Stream(tx, newMemAcct(t, nil), planSQL(t, tx, overMem, params, false), bind.Values(params...), &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "three 24 MiB fixed 2-col scalar subqueries over 64 MiB", err)
 }
 
@@ -109,7 +110,7 @@ func TestStandaloneUnnestExec(t *testing.T) {
 
 	// 1-col flat scalar array.
 	p1 := []types.Value{types.ArrayValue([]types.Value{types.Int64Value(3), types.Int64Value(1), types.Int64Value(2)})}
-	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest($p1) AS u(x INT64) ORDER BY u.x", p1, false), p1, &pageTestLeader{})
+	res, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.x FROM unnest($p1) AS u(x INT64) ORDER BY u.x", p1, false), bind.Values(p1...), &pageTestLeader{})
 	if err != nil || len(res.Rows) != 3 || res.Rows[0][0].AsInt64() != 1 || res.Rows[2][0].AsInt64() != 3 {
 		t.Fatalf("1-col unnest = (%v, %v), want [1, 2, 3]", res.Rows, err)
 	}
@@ -127,7 +128,7 @@ func TestStandaloneUnnestExec(t *testing.T) {
 		types.StructValue([]types.Value{types.Int64Value(3), types.StringValue("c"), types.Int64Value(20)}),
 	})
 	p2 := []types.Value{structArr}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s, u.n FROM unnest($p1) AS u(id INT64, s Nullable(STRING), n INT64) WHERE u.n >= 20 ORDER BY u.n DESC LIMIT 2", p2, false), p2, &pageTestLeader{})
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s, u.n FROM unnest($p1) AS u(id INT64, s Nullable(STRING), n INT64) WHERE u.n >= 20 ORDER BY u.n DESC LIMIT 2", p2, false), bind.Values(p2...), &pageTestLeader{})
 	if err != nil || len(res.Rows) != 2 {
 		t.Fatalf("3-col unnest ORDER BY LIMIT = (%v, %v), want 2 rows", res.Rows, err)
 	}
@@ -140,18 +141,18 @@ func TestStandaloneUnnestExec(t *testing.T) {
 
 	// Empty array produces 0 rows.
 	empty := []types.Value{types.ArrayValue(nil)}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s FROM unnest($p1) AS u(id INT64, s Nullable(STRING))", empty, false), empty, &pageTestLeader{})
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, "SELECT u.id, u.s FROM unnest($p1) AS u(id INT64, s Nullable(STRING))", empty, false), bind.Values(empty...), &pageTestLeader{})
 	if err != nil || len(res.Rows) != 0 {
 		t.Fatalf("empty unnest = (%v, %v), want 0 rows", res.Rows, err)
 	}
 
 	// Batch INSERT ... SELECT ... FROM unnest(?) AS u(id, s, n) with omitted types (empty then non-empty).
 	const insertSQL = "INSERT INTO t (id, s, n) SELECT u.id, u.s, u.n FROM unnest($p1) AS u(id, s, n)"
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, empty, false), empty, &pageTestLeader{})
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, empty, false), bind.Values(empty...), &pageTestLeader{})
 	if err != nil || res.Count != 0 {
 		t.Fatalf("empty batch insert = (count=%d, err=%v), want 0", res.Count, err)
 	}
-	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, p2, false), p2, &pageTestLeader{})
+	res, err = Execute(tx, newMemAcct(t, nil), planSQL(t, tx, insertSQL, p2, false), bind.Values(p2...), &pageTestLeader{})
 	if err != nil || res.Count != 3 {
 		t.Fatalf("non-empty batch insert = (count=%d, err=%v), want 3", res.Count, err)
 	}

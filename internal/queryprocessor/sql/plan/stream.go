@@ -171,7 +171,7 @@ func streamBounds(conds []*bind.Expr, place Place, pos int) (lower, upper []Boun
 				add(op, l)
 			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot, bind.FormIn, bind.FormIsNull,
-			bind.FormHas, bind.FormHasAny, bind.FormHasAll, bind.FormInQuery:
+			bind.FormHas, bind.FormHasAny, bind.FormHasAll, bind.FormInQuery, bind.FormOptional:
 		}
 	}
 	return lower, upper

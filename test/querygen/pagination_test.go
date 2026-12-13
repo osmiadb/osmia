@@ -40,10 +40,51 @@ func (s *querySink) Row(v []types.Value) error {
 	return nil
 }
 
+// paramMap returns the named parameters ps of a request, by their names.
+func paramMap(ps map[string]querygen.Param) queryprocessor.ParamMap {
+	if len(ps) == 0 {
+		return nil
+	}
+	out := make(queryprocessor.ParamMap, len(ps))
+	for name, v := range ps {
+		var x types.Value
+		switch v.Kind {
+		case querygen.ParamNull:
+			out[name] = bind.ParamSlot{State: bind.ParamNull, Value: types.Null()}
+			continue
+		case querygen.ParamInt:
+			x = types.Int64Value(v.Ints[0])
+		case querygen.ParamString:
+			x = types.StringValue(v.Strings[0])
+		case querygen.ParamInts:
+			elems := make([]types.Value, len(v.Ints))
+			for i, n := range v.Ints {
+				elems[i] = types.Int64Value(n)
+			}
+			x = types.ArrayValue(elems)
+		case querygen.ParamStrings:
+			elems := make([]types.Value, len(v.Strings))
+			for i, s := range v.Strings {
+				elems[i] = types.StringValue(s)
+			}
+			x = types.ArrayValue(elems)
+		}
+		out[name] = bind.ParamSlot{State: bind.ParamValue, Value: x}
+	}
+	return out
+}
+
 func runUnpaginatedIn(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string) [][]types.Value {
 	t.Helper()
+	return runTwinIn(t, p, tn, sql, nil)
+}
+
+// runTwinIn runs the query sql with the named parameters params and the
+// tenant ID tn, and returns its rows.
+func runTwinIn(t *testing.T, p *queryprocessor.Processor, tn tenant.ID, sql string, params map[string]querygen.Param) [][]types.Value {
+	t.Helper()
 	sink := &querySink{}
-	if err := p.Query(t.Context(), tn, sql, nil, sink); err != nil {
+	if err := p.Query(t.Context(), tn, sql, paramMap(params), sink); err != nil {
 		t.Fatalf("unpaginated (tenant=%v) %q: %v", tn, sql, err)
 	}
 	return sink.rows
@@ -401,7 +442,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 				recordQueryFeatures(tw.Indexed, features)
 				recordStructuredFeatures(tw.Features, features)
 				recordExplainFeatures(t, p, tw.Indexed, features)
-				gotIdx := runUnpaginated(t, p, tw.Indexed)
+				gotIdx := runTwinIn(t, p, tenant.ID{}, tw.Indexed, tw.Params)
 				gotPlain := runUnpaginated(t, p, tw.Plain)
 				if tw.Ordered {
 					assertRowsEqual(t, tw.Indexed+" vs "+tw.Plain, gotIdx, gotPlain)
@@ -466,6 +507,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 		"explain_index", "explain_multi_index", "explain_order_only_index",
 		"explain_bitmap_pk", "explain_cross_link_hop", "explain_cross_link_order",
 		"explain_pk_prefix_link", "explain_unique",
+		"optional", "not_distinct", "reverse_has",
 	} {
 		if features[req] == 0 {
 			t.Errorf("generated queries did not exercise required feature %q (counts=%v)", req, features)
@@ -532,7 +574,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		var checks []stepCheck
 		addTwin := func(tw querygen.Twin, pageSize uint32, ordered bool) {
 			iIdx := len(batchSteps)
-			batchSteps = append(batchSteps, queryprocessor.Step{SQL: tw.Indexed, PageSize: pageSize})
+			batchSteps = append(batchSteps, queryprocessor.Step{SQL: tw.Indexed, Params: paramMap(tw.Params), PageSize: pageSize})
 			pIdx := len(batchSteps)
 			batchSteps = append(batchSteps, queryprocessor.Step{SQL: tw.Plain, PageSize: pageSize})
 			checks = append(checks, stepCheck{idx: iIdx, plain: pIdx, ordered: ordered, label: tw.Indexed + " vs " + tw.Plain})
@@ -576,7 +618,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 			snap := g.Snapshot()
 			err := p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tn}, func(itx *queryprocessor.Interactive) (queryprocessor.End, error) {
 				runTwin := func(tw querygen.Twin, ordered bool) {
-					rIdx, err := itx.Execute(queryprocessor.Step{SQL: tw.Indexed})
+					rIdx, err := itx.Execute(queryprocessor.Step{SQL: tw.Indexed, Params: paramMap(tw.Params)})
 					if err != nil {
 						t.Fatalf("interactive %s: %v", tw.Indexed, err)
 					}
@@ -633,7 +675,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 			// Post-Commit / Post-Rollback parity via Query.
 			for range 8 {
 				q := g.Query()
-				gotIdx := runUnpaginatedIn(t, p, tn, q.Indexed)
+				gotIdx := runTwinIn(t, p, tn, q.Indexed, q.Params)
 				gotPlain := runUnpaginatedIn(t, p, tn, q.Plain)
 				if q.Ordered {
 					assertRowsEqual(t, q.Indexed+" vs "+q.Plain, gotIdx, gotPlain)
@@ -675,7 +717,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 	// Cross-tenant Query (no tenant ID) must match between Indexed and Plain twins.
 	for range 20 {
 		q := gTen1.CrossTenantQuery()
-		gotIdx := runUnpaginated(t, p, q.Indexed)
+		gotIdx := runTwinIn(t, p, tenant.ID{}, q.Indexed, q.Params)
 		gotPlain := runUnpaginated(t, p, q.Plain)
 		if q.Ordered {
 			assertRowsEqual(t, q.Indexed+" vs "+q.Plain, gotIdx, gotPlain)

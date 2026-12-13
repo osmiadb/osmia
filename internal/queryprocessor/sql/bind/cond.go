@@ -567,3 +567,39 @@ func (b *binder) compileConcat(e *syntax.Chain, sc *scope, want expect) (*Expr, 
 		return types.StringValue(s.String()), nil
 	}, terms...), nil
 }
+
+// inOptional calls check with the binder inside a new OPTIONAL item at the
+// offset at of the text, and returns 1 + the index of the item. A parameter
+// that check meets belongs to the item.
+func (b *binder) inOptional(at int, check func() error) (int, error) {
+	b.optionals = append(b.optionals, at)
+	item := len(b.optionals)
+	saved := b.optional
+	b.optional = item
+	defer func() { b.optional = saved }()
+	return item, check()
+}
+
+// compileOptional checks OPTIONAL (<condition>) e, a term of the top-level
+// AND of WHERE or HAVING, or the whole of the clause. A run that omits the
+// item gives TRUE without evaluating the condition, so its subqueries and
+// paths read nothing: the AND then holds when its other terms hold, and a
+// clause of the item alone holds for each row.
+func (b *binder) compileOptional(e *syntax.Optional, sc *scope) (*Expr, error) {
+	var cond *Expr
+	item, err := b.inOptional(e.At, func() (err error) {
+		cond, err = b.condition(e.Cond, sc, "OPTIONAL")
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	x := newExpr(cond.typ, func(row []types.Value, env *Env) (types.Value, error) {
+		if env.Omitted.Omitted(item - 1) {
+			return types.BoolValue(true), nil
+		}
+		return cond.eval(row, env)
+	}, cond)
+	x.Form, x.Args, x.Optional = FormOptional, []*Expr{cond}, item
+	return x, nil
+}

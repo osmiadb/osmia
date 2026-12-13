@@ -839,3 +839,46 @@ func TestUncorrelatedInSubqueryDynamicBitmapOCCPrecision(t *testing.T) {
 		}
 	}))
 }
+
+// A read by IS NOT DISTINCT FROM or by has(<array>, <column>) on an indexed
+// column reads the entries of its values alone: the entries of the value,
+// or of NULL, or of each element of the Array. A commit of a row with
+// another value does not conflict with it, and a commit of a row with one
+// of its values does.
+func TestNullSafeAndArrayReadsConflictOnlyWithTheirValues(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t,
+			sqlStep("CREATE TABLE d (id INT64, s Nullable(STRING), PRIMARY KEY (id), INDEX (s))"),
+			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
+		)
+		cl.batch(t, sqlStep("INSERT INTO d (id, s) VALUES (1, 'a'), (2, NULL), (3, 'b')"))
+		next := int64(100)
+		for _, tc := range []struct {
+			read     string
+			params   []*osmiav1.Value
+			write    string
+			conflict bool
+		}{
+			{"SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1", []*osmiav1.Value{stringValue("a")}, "'c'", false},
+			{"SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1", []*osmiav1.Value{stringValue("a")}, "'a'", true},
+			{"SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1", []*osmiav1.Value{nullValue()}, "'a'", false},
+			{"SELECT id FROM d WHERE s IS NOT DISTINCT FROM $p1", []*osmiav1.Value{nullValue()}, "NULL", true},
+			{"SELECT id FROM d WHERE has($p1, s)", []*osmiav1.Value{arrayValue(stringValue("a"), stringValue("b"))}, "'c'", false},
+			{"SELECT id FROM d WHERE has($p1, s)", []*osmiav1.Value{arrayValue(stringValue("a"), stringValue("b"))}, "'b'", true},
+			{"SELECT id FROM d WHERE has($p1, s)", []*osmiav1.Value{arrayValue()}, "'a'", false},
+		} {
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			tx.run(t, sqlStep(tc.read, tc.params...))
+			next++
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(next)))
+			cl.batch(t, sqlStep("INSERT INTO d (id, s) VALUES ($p1, "+tc.write+")", int64Value(next)))
+			got := tx.commit(t)
+			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
+				t.Errorf("commit of %s with %v after an insert of %s = %v, want a conflict: %v", tc.read, tc.params, tc.write, got, tc.conflict)
+			}
+		}
+	}))
+}

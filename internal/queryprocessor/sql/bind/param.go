@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -86,6 +88,8 @@ type ParamTable []ParamEntry
 type Bound struct {
 	Statement Statement
 	Params    ParamTable
+	// Optionals holds the OPTIONAL items of the statement, by their indexes.
+	Optionals []OptionalItem
 }
 
 // deferredParam records a bare '?' in a SELECT item whose type may be inferred
@@ -148,6 +152,7 @@ func (b *binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 // follows the rule of the names of objects, or the statement fails with
 // INVALID_VALUE.
 func (b *binder) paramOccurrence(p *syntax.Param) error {
+	b.itemOf[p.Index] = b.optional
 	if id, ok := b.paramIDs[p.Name]; ok {
 		b.occurrences[id] = append(b.occurrences[id], p.Index)
 		return nil
@@ -168,8 +173,8 @@ func (b *binder) paramOccurrence(p *syntax.Param) error {
 // paramTable returns the named parameters of the statement: for each name,
 // the unification of the specs of its occurrences, in the order of the
 // first occurrences of the names in the text. It gives each occurrence the
-// ParamID of its name, its index in the table. Each parameter is required:
-// the request sends it.
+// ParamID of its name, its index in the table. A parameter with an
+// occurrence outside every OPTIONAL item is required: the request sends it.
 func (b *binder) paramTable() (ParamTable, error) {
 	occs := make([][]int, len(b.paramNames))
 	for n := range b.paramNames {
@@ -191,9 +196,40 @@ func (b *binder) paramTable() (ParamTable, error) {
 		for _, i := range occs[n] {
 			b.ids[i] = id
 		}
-		t[id] = ParamEntry{Name: b.paramNames[n], ParamSpec: spec, Required: true}
+		required := slices.ContainsFunc(occs[n], func(i int) bool { return b.itemOf[i] == 0 })
+		t[id] = ParamEntry{Name: b.paramNames[n], ParamSpec: spec, Required: required}
 	}
 	return t, nil
+}
+
+// optionalItems returns the OPTIONAL items of the statement, with the
+// parameters of the table t that control each. An item whose parameters
+// are all required, or that has no parameter, can never be omitted, and
+// fails with INVALID_REQUEST.
+func (b *binder) optionalItems(t ParamTable) ([]OptionalItem, error) {
+	if len(b.optionals) == 0 {
+		return nil, nil
+	}
+	items := make([]OptionalItem, len(b.optionals))
+	for i, pos := range b.optionals {
+		items[i].Pos = pos
+	}
+	for i, item := range b.itemOf {
+		if item == 0 || t[b.ids[i]].Required {
+			continue
+		}
+		it := &items[item-1]
+		if !slices.Contains(it.Controls, b.ids[i]) {
+			it.Controls = append(it.Controls, b.ids[i])
+		}
+	}
+	for _, it := range items {
+		if len(it.Controls) == 0 {
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the OPTIONAL item at offset %d has no parameter that only OPTIONAL items have, so a request can never omit it; give it such a parameter, or remove OPTIONAL", it.Pos))
+		}
+		slices.Sort(it.Controls)
+	}
+	return items, nil
 }
 
 // unified returns the unification of the specs of the occurrences occ, in
@@ -302,4 +338,71 @@ func (b *binder) compileForParam(e syntax.Expr, sc *scope, typ types.Type) (*Exp
 		return b.compileAs(e, sc, expect{t: typ})
 	}
 	return b.compile(e, sc)
+}
+
+// OptionalItem is one OPTIONAL item of a statement: a condition OPTIONAL
+// (<condition>) of WHERE or HAVING, or an assignment OPTIONAL <column> =
+// <expression> of SET. Pos is the offset of OPTIONAL in the text. Controls
+// holds the ParamIDs of the parameters that the item has and that no part
+// of the statement outside every OPTIONAL item has, in ascending order. It
+// is never empty.
+type OptionalItem struct {
+	Pos      int
+	Controls []int
+}
+
+// OptionalMask holds one bit for each OPTIONAL item of a statement, by the
+// index of the item: the bit is set when the request omits the item. The
+// zero OptionalMask omits no item.
+type OptionalMask []uint64
+
+// Omitted reports whether the mask omits the OPTIONAL item i.
+func (m OptionalMask) Omitted(i int) bool {
+	w := i / 64
+	return w < len(m) && m[w]&(1<<(i%64)) != 0
+}
+
+// ParamValues holds what a run of a statement reads of its parameters: the
+// value of each parameter by its ParamID, and the OPTIONAL items that the
+// request omits. The value of an omitted parameter is NULL, and no
+// expression that the run evaluates reads it.
+type ParamValues struct {
+	Values  []types.Value
+	Omitted OptionalMask
+}
+
+// Values returns the ParamValues of the values vs, which omit no OPTIONAL
+// item.
+func Values(vs ...types.Value) *ParamValues { return &ParamValues{Values: vs} }
+
+// MaskOf returns the OptionalMask of the OPTIONAL items items for a request
+// that omits the parameter of the ParamID id when omitted(id) is true. An
+// item is omitted when the request omits each parameter of its Controls,
+// and is used when the request sends each of them, as a value or as NULL.
+// A request that sends some of them and omits the others fails with
+// INVALID_REQUEST, before the statement reads or writes anything. The
+// error names the first such item in the text.
+func MaskOf(items []OptionalItem, t ParamTable, omitted func(id int) bool) (OptionalMask, error) {
+	var m OptionalMask
+	for i, it := range items {
+		sent, left := -1, -1
+		for _, id := range it.Controls {
+			if omitted(id) {
+				left = id
+			} else {
+				sent = id
+			}
+		}
+		switch {
+		case sent >= 0 && left >= 0:
+			//msgcheck:allow the names of parameters follow the rule of the names of objects, which an error can hold; the offset is a number
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s and omits the parameter %s, which both control the OPTIONAL item at offset %d; send all of them or none", t[sent].Name, t[left].Name, it.Pos))
+		case left >= 0:
+			for len(m) <= i/64 {
+				m = append(m, 0)
+			}
+			m[i/64] |= 1 << (i % 64)
+		}
+	}
+	return m, nil
 }

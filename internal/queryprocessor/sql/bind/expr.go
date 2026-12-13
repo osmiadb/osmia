@@ -71,6 +71,9 @@ const (
 	FormHasAll
 	// FormInQuery is Args[0] IN (Query), with a subquery and without NOT.
 	FormInQuery
+	// FormOptional is OPTIONAL (Args[0]): the condition of the OPTIONAL
+	// item Optional - 1, which a run that omits the item does not evaluate.
+	FormOptional
 )
 
 // Expr is an expression after bind. It holds no value of a parameter: Eval
@@ -109,6 +112,9 @@ type Expr struct {
 	Form Form
 	Op   syntax.BinaryOp
 	Args []*Expr
+	// Optional is 1 + the index of the OPTIONAL item of the form
+	// FormOptional, and 0 for another form.
+	Optional int
 	// Query is the subquery of the form FormInQuery, and nil otherwise.
 	Query *Subquery
 	// name is the default output column name of the expression (for a column,
@@ -298,7 +304,7 @@ func (b *binder) compileForm(e syntax.Expr, sc *scope, want expect) (*Expr, erro
 	case *syntax.Case:
 		return b.compileCase(e, sc, want)
 	case *syntax.Optional:
-		return nil, notBuilt("this server does not build OPTIONAL")
+		return b.compileOptional(e, sc)
 	case *syntax.Exists:
 		return b.compileExists(e, sc)
 	case *syntax.Subquery:

@@ -50,6 +50,9 @@ type Subquery struct {
 	// its tables store it: a fixed subquery that gives one value, and a
 	// fixed IN (<query>).
 	KeepsRows bool
+	// Optional is true when the subquery is inside an OPTIONAL item: a run
+	// that omits the item does not run it.
+	Optional bool
 }
 
 // UsedType is a nominal type referenced directly by a statement (such as in
@@ -101,7 +104,7 @@ func (b *binder) subqueryWithInTarget(q *syntax.Query, sc *scope, inTarget types
 	if err := b.rule.subquery(q.At); err != nil {
 		return nil, err
 	}
-	sq := &Subquery{Index: len(b.subqueries)}
+	sq := &Subquery{Index: len(b.subqueries), Optional: b.optional > 0}
 	b.subqueries = append(b.subqueries, sq)
 	volatile := b.volatile
 	inner := newScope(sc)

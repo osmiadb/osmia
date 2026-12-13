@@ -12,6 +12,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -51,7 +52,7 @@ func TestADirectInsertFromUnnestHoldsNoRowOfTheArray(t *testing.T) {
 	peak := func(sql string, n int) int64 {
 		t.Helper()
 		acct := newMemAcct(t, nil)
-		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), []types.Value{items(first, n, 100)}, &pageTestLeader{})
+		res, err := Execute(tx, acct, planSQL(t, tx, sql, nil, false), bind.Values([]types.Value{items(first, n, 100)}...), &pageTestLeader{})
 		if err != nil || res.Count != uint64(n) {
 			t.Fatalf("%s with %d elements = %+v, %v", sql, n, res, err)
 		}
@@ -89,7 +90,7 @@ func TestAnErrorOfAnInputRowNamesTheRow(t *testing.T) {
 		{direct + " WHERE u.id > 0", []types.Value{types.ArrayValue([]types.Value{items(5, 1, 1).Elems()[0], items(5, 1, 1).Elems()[0]})}, reasons.UniqueViolation, -1},
 		{"INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest($p1) AS u(id INT64, v STRING) LIMIT 1", []types.Value{items(7, 1, 1)}, reasons.Error{}, -1},
 	} {
-		_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, c.sql, nil, false), c.params, &pageTestLeader{})
+		_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, c.sql, nil, false), bind.Values(c.params...), &pageTestLeader{})
 		if c.reason == (reasons.Error{}) {
 			if err != nil {
 				t.Errorf("%s = %v, want no error", c.sql, err)

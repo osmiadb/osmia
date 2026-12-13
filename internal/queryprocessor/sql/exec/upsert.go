@@ -40,6 +40,8 @@ type upserted struct {
 	// has RETURNING, and n counts them.
 	rows []access.Row
 	n    uint64
+	// wrote is true when the statement wrote a row.
+	wrote bool
 }
 
 // upsert runs the plan p of an INSERT ... ON CONFLICT. The count is the
@@ -106,7 +108,7 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if p.Source != nil && last != nil {
 		r.tx.Inserted(t.Def, last)
 	}
-	if u.n > 0 {
+	if u.wrote {
 		access.Wrote(r.tx, t)
 	}
 	return r.returned(p.Returning, u.n, u.rows, env)
@@ -119,7 +121,9 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 // the order of the keys. With such a row, DO NOTHING writes nothing, and DO
 // UPDATE changes that row when its WHERE holds for the row of t and the row
 // as excluded. A value that SET writes to an AUTO_INCREMENT column raises
-// its counter. Each generated column of the row after SET gets the value of
+// its counter. An assignment whose OPTIONAL item the request omits keeps
+// the value of its column; when the request omits every assignment, DO
+// UPDATE writes nothing, and counts the row of t as it is. Each generated column of the row after SET gets the value of
 // its expression, and the row then meets the CHECK constraints of t.
 func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access.Row, n int, of string, env *bind.Env) (bool, error) {
 	var old access.Row
@@ -138,6 +142,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 			return false, err
 		}
 		r.forget()
+		u.wrote = true
 		return true, u.add(r, p, row)
 	}
 	set := p.OnConflict.Update
@@ -153,15 +158,15 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 	if err != nil || !ok {
 		return false, err
 	}
-	values := slices.Clone(old.Values)
-	for i, x := range set.Values {
-		v, err := x.Eval(both, env)
-		if err != nil {
-			return false, err
-		}
-		values[set.Targets[i]] = v
+	used := usedAssignments(set.Optional, env)
+	if len(used) == 0 {
+		return false, u.add(r, p, old)
 	}
-	if err := r.number(*t, set.AutoIncrement, values); err != nil {
+	values := slices.Clone(old.Values)
+	if err := assign(values, both, set.Targets, set.Values, used, env); err != nil {
+		return false, err
+	}
+	if err := r.number(*t, usedAutoColumns(set.AutoIncrement, set.Targets, used), values); err != nil {
 		return false, err
 	}
 	next, err := encodeRow(*t, values, p.Generated, env)
@@ -175,6 +180,7 @@ func (r *run) upsertRow(p *plan.Insert, t *access.Table, u *upserted, row access
 		return false, err
 	}
 	r.forget()
+	u.wrote = true
 	return false, u.add(r, p, next)
 }
 

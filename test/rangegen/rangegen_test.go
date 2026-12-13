@@ -582,7 +582,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten string, steps []rangegen.Pla
 				pr.ScanLimit = 1
 			}
 		}
-		res, err := exec.ExecutePage(tx, acct, p, values, directExecLeader{}, pr)
+		res, err := exec.ExecutePage(tx, acct, p, bind.Values(values...), directExecLeader{}, pr)
 		if err != nil {
 			t.Fatalf("direct exec %q: %v", st.Spec.SQL, err)
 		}

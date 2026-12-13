@@ -6,7 +6,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // A statement passes through four stages: the parser turns the text into a
@@ -28,9 +27,11 @@ type statementTx interface {
 // SQL and schema context, with pagination eligibility when paginated is true.
 // It checks the named parameters params of the request against the
 // parameters of the statement, and returns its plan and the values of its
-// parameters by their ParamIDs. query is true when running via Query RPC,
-// false for ExecuteTx and Transaction.
-func prepare(tx statementTx, parsed *syntax.Parsed, params ParamMap, query, paginated bool) (plan.Plan, []types.Value, error) {
+// parameters by their ParamIDs, with the OPTIONAL items that params omit. A
+// request that sends a part of the parameters that control one OPTIONAL
+// item fails with INVALID_REQUEST before the statement runs. query is true
+// when running via Query RPC, false for ExecuteTx and Transaction.
+func prepare(tx statementTx, parsed *syntax.Parsed, params ParamMap, query, paginated bool) (plan.Plan, *bind.ParamValues, error) {
 	// The statements that change the definitions read the catalog through
 	// the transaction, and those reads have no source.
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
@@ -43,5 +44,9 @@ func prepare(tx statementTx, parsed *syntax.Parsed, params ParamMap, query, pagi
 	if err != nil {
 		return nil, nil, err
 	}
-	return plan.Build(bound.Statement), values, nil
+	omitted, err := bind.MaskOf(bound.Optionals, bound.Params, func(id int) bool { return params[bound.Params[id].Name].State == bind.ParamOmitted })
+	if err != nil {
+		return nil, nil, err
+	}
+	return plan.Build(bound.Statement), &bind.ParamValues{Values: values, Omitted: omitted}, nil
 }

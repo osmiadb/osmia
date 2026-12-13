@@ -84,7 +84,7 @@ func compareEncodedBitmapValues(a, b []byte, desc, nullsFirst bool) int {
 // of the scan hold every column of opts.Columns, it gives each row from them
 // instead, and fn gets the bytes of the keys that the scan read for the row.
 func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScanOptions, fn func(row Row, size int) (bool, error)) error {
-	if opts.Where == nil && len(opts.LazyLinks) == 0 {
+	if opts.Where == nil && len(opts.LazyLinks) == 0 && !opts.OrderByPK {
 		return fmt.Errorf("bitmap scan on table %d: Where expression is nil", t.Def.ID)
 	}
 	if t.EveryTenant() {

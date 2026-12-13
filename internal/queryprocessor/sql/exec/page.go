@@ -15,7 +15,7 @@ import (
 
 // ExecutePage runs the plan p with optional pagination parameters page.
 // When page.Size == 0, behavior matches Execute.
-func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, lead Leader, page PageRequest) (Result, error) {
+func ExecutePage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest) (Result, error) {
 	if page.Size == 0 {
 		return Execute(tx, acct, p, params, lead)
 	}
@@ -53,7 +53,7 @@ func (r *run) executePage(p plan.Plan, env *bind.Env, page PageRequest) (Result,
 
 // StreamPage runs the plan p of a query with optional pagination parameters
 // page, passing columns and rows to out and returning the page tokens.
-func StreamPage(tx Txn, acct *account.Statement, p plan.Plan, params []types.Value, lead Leader, page PageRequest, out Rows) (PageTokens, error) {
+func StreamPage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.ParamValues, lead Leader, page PageRequest, out Rows) (PageTokens, error) {
 	if page.Size == 0 {
 		return PageTokens{}, Stream(tx, acct, p, params, lead, out)
 	}
@@ -131,9 +131,12 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 						}
 						return scope
 					}
-					whereExpr, err := r.evalBitmapExpr(bp.Where, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
-					if err != nil {
-						return 0, PageTokens{}, err
+					var whereExpr *access.BitmapExpr
+					if where := usedWhere(bp.Where, env); where != nil {
+						var err error
+						if whereExpr, err = r.evalBitmapExpr(where, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def)); err != nil {
+							return 0, PageTokens{}, err
+						}
 					}
 					localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 					pkRange, pkEmpty, localWhere := splitTopLevelPKRange(localWhere)
@@ -643,14 +646,14 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 		// Nullable composite PK-shortcut ORDER BY: keep WHERE predicates on
 		// oc.Key in remWhere so rows with (p_id = X, m_id IS NULL) are still
 		// visited in the merged NULL phase.
-		if bp.Where != nil {
-			remExpr, err = r.evalBitmapExpr(bp.Where, nil, env, getAcct, rowSource, baseHasBM)
+		if where := usedWhere(bp.Where, env); where != nil {
+			remExpr, err = r.evalBitmapExpr(where, nil, env, getAcct, rowSource, baseHasBM)
 			if err != nil {
 				return 0, PageTokens{}, err
 			}
 		}
 	} else {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remExpr, empty, err = r.splitOrderWhere(bp.Where, oc.Key, nil, env, getAcct, rowSource, baseHasBM)
+		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remExpr, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.Key, nil, env, getAcct, rowSource, baseHasBM)
 		if err != nil {
 			return 0, PageTokens{}, err
 		}
@@ -719,7 +722,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decod
 		return scope
 	}
 
-	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(bp.Where, clo, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
+	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(usedWhere(bp.Where, env), clo, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
@@ -1124,7 +1127,7 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 			nullOnly = true
 		case plan.BitmapAnd, plan.BitmapOr, plan.BitmapNot, plan.BitmapIn,
 			plan.BitmapInQuery, plan.BitmapHas, plan.BitmapHasAny, plan.BitmapHasAll,
-			plan.BitmapPK, plan.BitmapLink:
+			plan.BitmapPK, plan.BitmapLink, plan.BitmapNotDistinct, plan.BitmapInArray:
 			rem = append(rem, ch)
 		}
 	}

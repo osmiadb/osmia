@@ -51,6 +51,9 @@ const (
 	// BitmapLink evaluates a single- or multi-hop cross-link predicate into a
 	// row_id bitmap on the origin table with 3-valued logic on Nullable links.
 	BitmapLink
+	// BitmapIsTrue is Children[0] IS TRUE: TRUE where Children[0] is TRUE,
+	// and FALSE on every other live row, which it reads under Source.
+	BitmapIsTrue
 )
 
 // LinkColumnAccess describes one constituent column of a LINK on a table:
@@ -119,6 +122,10 @@ type BitmapExpr struct {
 	// BitmapHasAll is SQL NULL (distinguished from an empty ARRAY[] where
 	// len(Values) == 0 && !NullOperand).
 	NullOperand bool
+	// NullUnknown is true for a BitmapIn of has(<array>, <col>): with no
+	// value, it is UNKNOWN on the rows whose <col> is NULL, and FALSE on
+	// the others.
+	NullUnknown bool
 	// Lower and Upper hold range bounds for BitmapRange.
 	Lower, Upper []Bound
 	// PKRange, PKEmpty, and PKUnknown configure BitmapPK leaves.
@@ -518,6 +525,9 @@ func (ev *bitmapEvaluator) eval(e *BitmapExpr, needTrue, needFalse bool) (bitmap
 	case BitmapLink:
 		return ev.evalLink(e.Link, needTrue, needFalse)
 
+	case BitmapIsTrue:
+		return ev.evalIsTrue(e, needTrue, needFalse)
+
 	default:
 		return bitmapEvalPair{}, fmt.Errorf("evaluate bitmap expression: unknown kind %d", e.Kind)
 	}
@@ -705,6 +715,25 @@ func (ev *bitmapEvaluator) evalIn(e *BitmapExpr, needTrue, needFalse bool) (bitm
 	if spec.isArray {
 		return bitmapEvalPair{}, fmt.Errorf("BitmapIn cannot target Array index %s", spec.what)
 	}
+	if len(e.Values) == 0 && e.NullUnknown {
+		// has(ARRAY[], x) is FALSE where x is not NULL, and UNKNOWN where
+		// it is.
+		var p bitmapEvalPair
+		if needTrue {
+			p.trueBM = newTrackedBitmap(ev.scope)
+		}
+		if needFalse {
+			if err := ev.recordComplementaryNonNullSpans(spec, e.Source, nil); err != nil {
+				p.trueBM.release()
+				return bitmapEvalPair{}, err
+			}
+			if p.falseBM, err = ev.nonNullRows(spec, e.Source); err != nil {
+				p.trueBM.release()
+				return bitmapEvalPair{}, err
+			}
+		}
+		return p, nil
+	}
 	if len(e.Values) == 0 {
 		// SQL x IN () is FALSE for every live row (including NULL).
 		var p bitmapEvalPair
@@ -882,6 +911,41 @@ func (ev *bitmapEvaluator) evalIsNotNull(e *BitmapExpr, needTrue, needFalse bool
 		return bitmapEvalPair{}, err
 	}
 	return bitmapEvalPair{trueBM: p.falseBM, falseBM: p.trueBM}, nil
+}
+
+// evalIsTrue evaluates Children[0] IS TRUE, which is never UNKNOWN: the
+// rows for which the child is TRUE, and as FALSE the other live rows.
+func (ev *bitmapEvaluator) evalIsTrue(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {
+	if len(e.Children) != 1 {
+		return bitmapEvalPair{}, fmt.Errorf("evaluate BitmapIsTrue: got %d children, want 1", len(e.Children))
+	}
+	child, err := ev.eval(e.Children[0], true, false)
+	if err != nil {
+		return bitmapEvalPair{}, err
+	}
+	p := bitmapEvalPair{trueBM: child.trueBM}
+	if needFalse {
+		live, err := ev.getLiveRows(e.Source)
+		if err != nil {
+			p.trueBM.release()
+			return bitmapEvalPair{}, err
+		}
+		if p.falseBM, err = live.cloneInto(ev.scope); err != nil {
+			p.trueBM.release()
+			return bitmapEvalPair{}, err
+		}
+		p.falseBM.bm.AndNot(p.trueBM.bm)
+		if err := p.falseBM.sync(); err != nil {
+			p.trueBM.release()
+			p.falseBM.release()
+			return bitmapEvalPair{}, err
+		}
+	}
+	if !needTrue {
+		p.trueBM.release()
+		p.trueBM = nil
+	}
+	return p, nil
 }
 
 func (ev *bitmapEvaluator) evalHas(e *BitmapExpr, needTrue, needFalse bool) (bitmapEvalPair, error) {

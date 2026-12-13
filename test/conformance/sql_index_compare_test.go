@@ -51,8 +51,11 @@ var indexKeyKinds = []string{
 // unpaginated and forward/backward paginated queries (walking both the indexed
 // and plain twins page-by-page) combining AND, OR, NOT, equality, IN,
 // IN (<query>), range bounds, BETWEEN, IS NULL / IS NOT NULL, has, has_any,
-// has_all (including ARRAY[]), and ORDER BY (ASC, DESC, NULLS FIRST, NULLS
-// LAST) give the same rows on both sets. The test fails when the reads on the
+// has_all (including ARRAY[]), IS NOT DISTINCT FROM with values and NULL,
+// has(<array>, <column>), terms OPTIONAL (<condition>) whose parameters the
+// request sends or omits (the other set holds the values, and leaves out the
+// omitted terms), and ORDER BY (ASC, DESC, NULLS FIRST, NULLS LAST) give the
+// same rows on both sets. The test fails when the reads on the
 // set with indexes do not choose each kind of key and multi-index combination.
 func TestIndexesGiveTheRowsOfTablesWithoutThem(t *testing.T) {
 	parallel(t)
@@ -153,7 +156,7 @@ func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
 					var checks []check
 					addTwin := func(tw querygen.Twin, pageSize uint32, ordered bool) {
 						iPos := len(steps)
-						steps = append(steps, &osmiav1.SqlStep{Sql: tw.Indexed, PageSize: pageSize})
+						steps = append(steps, &osmiav1.SqlStep{Sql: tw.Indexed, Params: twinParams(tw.Params), PageSize: pageSize})
 						pPos := len(steps)
 						steps = append(steps, &osmiav1.SqlStep{Sql: tw.Plain, PageSize: pageSize})
 						checks = append(checks, check{
@@ -253,7 +256,7 @@ func TestIndexesMatchPlainInInteractiveTransactions(t *testing.T) {
 				tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
 
 				runTwin := func(tw querygen.Twin, ordered bool) {
-					ri := tx.run(t, sqlStep(tw.Indexed))
+					ri := tx.run(t, named(tw.Indexed, twinParams(tw.Params)))
 					rp := tx.run(t, sqlStep(tw.Plain))
 					what := func() string {
 						return fmt.Sprintf("interactive (tenant=%q commit=%v) %s vs %s", tn, doCommit, tw.Indexed, tw.Plain)
@@ -327,11 +330,43 @@ func TestIndexesMatchPlainInInteractiveTransactions(t *testing.T) {
 // without indexes, when it has one, after the form for the tables with
 // them.
 func twinSteps(tw querygen.Twin) []*osmiav1.SqlStep {
-	steps := []*osmiav1.SqlStep{sqlStep(tw.Indexed)}
+	steps := []*osmiav1.SqlStep{named(tw.Indexed, twinParams(tw.Params))}
 	if tw.Plain != "" {
 		steps = append(steps, sqlStep(tw.Plain))
 	}
 	return steps
+}
+
+// twinParams returns the named parameters ps of the form of a twin for the
+// tables with indexes, as a request sends them.
+func twinParams(ps map[string]querygen.Param) map[string]*osmiav1.Value {
+	if len(ps) == 0 {
+		return nil
+	}
+	out := make(map[string]*osmiav1.Value, len(ps))
+	for name, p := range ps {
+		switch p.Kind {
+		case querygen.ParamNull:
+			out[name] = nullValue()
+		case querygen.ParamInt:
+			out[name] = int64Value(p.Ints[0])
+		case querygen.ParamString:
+			out[name] = stringValue(p.Strings[0])
+		case querygen.ParamInts:
+			vs := make([]*osmiav1.Value, len(p.Ints))
+			for i, n := range p.Ints {
+				vs[i] = int64Value(n)
+			}
+			out[name] = arrayValue(vs...)
+		case querygen.ParamStrings:
+			vs := make([]*osmiav1.Value, len(p.Strings))
+			for i, v := range p.Strings {
+				vs[i] = stringValue(v)
+			}
+			out[name] = arrayValue(vs...)
+		}
+	}
+	return out
 }
 
 // checkTwinQuery runs the two forms of the query tw with Query, and checks
@@ -341,7 +376,7 @@ func checkTwinQuery(t *testing.T, cl *client, tn string, tw querygen.Twin) {
 	what := func() string {
 		return fmt.Sprintf("the query %s and the query %s (tenant=%q)", tw.Indexed, tw.Plain, tn)
 	}
-	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Indexed, Tenant: tn})
+	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Indexed, Params: twinParams(tw.Params), Tenant: tn})
 	want, wantRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Plain, Tenant: tn})
 	if got.code != 0 || want.code != 0 {
 		t.Errorf("%s: %v and %v, want their rows", what(), got, want)

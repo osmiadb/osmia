@@ -35,6 +35,9 @@ type Path struct {
 	// OriginTable is the qualified name of the table owning the last LINK, and
 	// LinkName is the name of that LINK (used for REFERENCE_VIOLATION metadata).
 	OriginTable, LinkName string
+	// Optional is true when every step that reads the path is inside an
+	// OPTIONAL item: a run that omits the items does not read it.
+	Optional bool
 }
 
 // LinkHop describes one LINK traversal step from an origin table to a target
@@ -1163,6 +1166,7 @@ func (b *binder) path(h *linkHandle, at int) *Path {
 	for _, p := range b.paths {
 		if p.At == h.rel.at && p.Name == h.pathName {
 			p.First = min(p.First, at)
+			p.Optional = p.Optional && b.optional > 0
 			return p
 		}
 	}
@@ -1175,6 +1179,7 @@ func (b *binder) path(h *linkHandle, at int) *Path {
 		Target:      b.pathTable(h.targetDef, h.targetSchema, h.targetObject),
 		OriginTable: h.originTable,
 		LinkName:    h.link.Name,
+		Optional:    b.optional > 0,
 	}
 	b.paths = append(b.paths, p)
 	return p

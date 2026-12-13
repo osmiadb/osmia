@@ -670,8 +670,16 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 				return trTrue
 			}
 			return trFalse
+		case BitmapIsTrue:
+			if evalOracle(e.Children[0], r) == trTrue {
+				return trTrue
+			}
+			return trFalse
 		case BitmapIn:
 			v := colVal(e.IndexID)
+			if e.NullUnknown && len(e.Values) == 0 && v.IsNull() {
+				return trUnknown
+			}
 			acc := trFalse
 			for _, w := range e.Values {
 				if v.IsNull() || w.IsNull() {
@@ -779,6 +787,13 @@ func TestBitmap3VLAlgebraReferenceModel(t *testing.T) {
 		"in_with_null":       {Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}},
 		"not_in_with_null":   {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.StringValue("open"), types.Null()}}}},
 		"in_empty":           {Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil},
+		"in_array_empty":     {Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil, NullUnknown: true},
+		"not_in_array_empty": {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil, NullUnknown: true}}},
+		"in_array_null":      {Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.Null()}, NullUnknown: true},
+		"not_in_array_null":  {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: []types.Value{types.Null()}, NullUnknown: true}}},
+		"is_true_eq":         {Kind: BitmapIsTrue, Source: s1, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}},
+		"not_is_true_eq":     {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIsTrue, Source: s1, Children: []*BitmapExpr{{Kind: BitmapEq, IndexID: 1, Source: s1, Value: types.StringValue("open")}}}}},
+		"not_is_true_range":  {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIsTrue, Source: s2, Children: []*BitmapExpr{{Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(0), Inclusive: true}}}}}}},
 		"not_in_empty":       {Kind: BitmapNot, Children: []*BitmapExpr{{Kind: BitmapIn, IndexID: 1, Source: s1, Values: nil}}},
 		"range_lt":           {Kind: BitmapRange, IndexID: 2, Source: s2, Upper: []Bound{{Value: types.Int64Value(10), Inclusive: false}}},
 		"range_between":      {Kind: BitmapRange, IndexID: 2, Source: s2, Lower: []Bound{{Value: types.Int64Value(0), Inclusive: true}}, Upper: []Bound{{Value: types.Int64Value(10), Inclusive: true}}},

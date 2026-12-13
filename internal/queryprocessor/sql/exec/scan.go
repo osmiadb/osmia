@@ -2,6 +2,7 @@ package exec
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -260,6 +261,41 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 		}
 		return &access.BitmapExpr{Kind: kind, IndexID: e.Key.ID, Source: e.Source, Values: vs}, nil
 
+	case plan.BitmapNotDistinct:
+		v, err := e.Value.Eval(left, env)
+		if err != nil {
+			if err := r.acct.Pass(0); err != nil {
+				return nil, err
+			}
+			return &access.BitmapExpr{Kind: access.BitmapAllRows, Source: baseRowSource}, nil
+		}
+		if v.IsNull() {
+			return r.evalBitmapExpr(e.Children[1], left, env, acct, baseRowSource, baseHasBM)
+		}
+		eq, err := r.evalBitmapExpr(e.Children[0], left, env, acct, baseRowSource, baseHasBM)
+		if err != nil || !e.Exact {
+			return eq, err
+		}
+		// Under NOT, the rows for which the equality is UNKNOWN are rows for
+		// which IS NOT DISTINCT FROM is FALSE.
+		return &access.BitmapExpr{Kind: access.BitmapIsTrue, Source: baseRowSource, Children: []*access.BitmapExpr{eq}}, nil
+
+	case plan.BitmapInArray:
+		v, err := e.Value.Eval(left, env)
+		if err != nil {
+			return fallback(e)
+		}
+		if v.IsNull() {
+			return &access.BitmapExpr{Kind: access.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: []types.Value{types.Null()}}, nil
+		}
+		vs := v.Elems()
+		if len(vs) > 1 {
+			if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+				return nil, err
+			}
+		}
+		return &access.BitmapExpr{Kind: access.BitmapIn, IndexID: e.Key.ID, Source: e.Source, Values: vs, NullUnknown: true}, nil
+
 	case plan.BitmapPK:
 		rng, empty, unknown, failed, err := r.evalRange3VL(e.PKRange, left, env, acct, false)
 		if err != nil {
@@ -366,6 +402,30 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 				}
 			}
 			col.Equal = append(col.Equal, nonNull)
+		}
+		for _, ax := range c.Arrays {
+			v, evalErr := ax.Eval(left, env)
+			if evalErr != nil {
+				if perr := r.acct.Pass(0); perr != nil {
+					return access.Range{}, false, false, false, perr
+				}
+				return access.Range{}, false, false, true, nil
+			}
+			if v.IsNull() {
+				empty, unknown = true, true
+				continue
+			}
+			vs := v.Elems()
+			if len(vs) == 0 {
+				empty = true
+				continue
+			}
+			if len(vs) > 1 {
+				if err := acct().Hold(account.ValuesMemorySize(vs)); err != nil {
+					return access.Range{}, false, false, false, err
+				}
+			}
+			col.Equal = append(col.Equal, vs)
 		}
 		for _, qx := range c.Queries {
 			vs, hasNull, qerr := qx.ValuesWithNull(env)
@@ -518,11 +578,44 @@ func splitTopLevelPKRange(where *access.BitmapExpr) (pkRange *access.Range, pkEm
 	return pkRange, false, rest
 }
 
+// bitmapRowSource returns the read of the bitmap plan bp under which a scan
+// reads its rows: the first read that no OPTIONAL term alone uses, or the
+// primary key.
 func bitmapRowSource(bp *plan.BitmapPlan) *plan.ScanRead {
-	if len(bp.Reads) > 0 {
-		return bp.Reads[0]
+	for _, r := range bp.Reads {
+		if !r.Optional {
+			return r
+		}
 	}
-	return bp.PKSource
+	if bp.PKSource != nil || len(bp.Reads) == 0 {
+		return bp.PKSource
+	}
+	return bp.Reads[0]
+}
+
+// usedWhere returns the bitmap predicate where of WHERE without the
+// subtrees of the OPTIONAL terms that env omits, or nil when env omits each
+// term of where. The subtree of an OPTIONAL term is where itself, or a
+// child of its top-level AND. A run reads nothing for the subtrees that it
+// leaves out.
+func usedWhere(where *plan.BitmapExpr, env *bind.Env) *plan.BitmapExpr {
+	omitted := func(e *plan.BitmapExpr) bool { return e.Optional > 0 && env.Omitted.Omitted(e.Optional-1) }
+	switch {
+	case where == nil || omitted(where):
+		return nil
+	case where.Kind != plan.BitmapAnd || !slices.ContainsFunc(where.Children, omitted):
+		return where
+	}
+	children := slices.DeleteFunc(slices.Clone(where.Children), omitted)
+	switch len(children) {
+	case 0:
+		return nil
+	case 1:
+		return children[0]
+	}
+	out := *where
+	out.Children = children
+	return &out
 }
 
 // scan reads the rows of s and calls fn with each row and its size. It
@@ -578,9 +671,10 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 	bp := s.Bitmap
 	rowSource := bitmapRowSource(bp)
 	baseHasBM := catalog.HasBitmapIndexes(s.Table.Def)
+	where := usedWhere(bp.Where, env)
 
 	if clo := bp.CrossLinkOrder; clo != nil {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(bp.Where, clo, left, env, getAcct, rowSource, baseHasBM)
+		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(where, clo, left, env, getAcct, rowSource, baseHasBM)
 		if err != nil || empty {
 			return err
 		}
@@ -654,9 +748,11 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		// keep WHERE predicates on oc.Key in remWhere so rows with
 		// (p_id = X, m_id IS NULL) are still visited in the merged NULL phase.
 		oc := bp.OrderBy[0]
-		whereExpr, err := r.evalBitmapExpr(bp.Where, left, env, getAcct, rowSource, baseHasBM)
-		if err != nil {
-			return err
+		var whereExpr *access.BitmapExpr
+		if where != nil {
+			if whereExpr, err = r.evalBitmapExpr(where, left, env, getAcct, rowSource, baseHasBM); err != nil {
+				return err
+			}
 		}
 		remWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 		extraNull, err := r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct, rowSource, baseHasBM)
@@ -689,9 +785,11 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		return err
 	}
 
-	whereExpr, err := r.evalBitmapExpr(bp.Where, left, env, getAcct, rowSource, baseHasBM)
-	if err != nil {
-		return err
+	var whereExpr *access.BitmapExpr
+	if where != nil {
+		if whereExpr, err = r.evalBitmapExpr(where, left, env, getAcct, rowSource, baseHasBM); err != nil {
+			return err
+		}
 	}
 	localWhere, lazyLinks := splitTopLevelAdaptiveLinks(whereExpr)
 
@@ -715,6 +813,10 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 			NullsFirst: oc.NullsFirst,
 			Source:     oc.Source,
 		}
+	}
+	if localWhere == nil && len(lazyLinks) == 0 && !bp.OrderByPK {
+		// A run that omits each term of WHERE reads every live row.
+		localWhere = &access.BitmapExpr{Kind: access.BitmapAllRows, Source: rowSource}
 	}
 	opts := access.BitmapScanOptions{
 		Where:       localWhere,

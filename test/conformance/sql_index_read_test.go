@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -86,6 +87,12 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has_any($p1, tags)", params: []*osmiav1.Value{arr("x", "y")}, want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has_all(tags, $p1) AND n = 2", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "tags", "tags"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s IS NOT DISTINCT FROM $p1", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE $p1 IS NOT DISTINCT FROM s", params: []*osmiav1.Value{nullValue()}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE NOT (s IS NOT DISTINCT FROM $p1)", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has($p1, s)", params: []*osmiav1.Value{arr("a", "c")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE NOT has($p1, s)", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has(ARRAY[2, 5], id) AND n = 2", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x'] OR has(tags, 'x')", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x']", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s != 'a' AND NOT has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
@@ -143,6 +150,23 @@ func TestAReadByAnIndexReturnsTheRowsOfAReadWithoutIt(t *testing.T) {
 				"has_all(tags, CAST(ARRAY[] AS Array(STRING)))",
 				"has(tags, 'y') AND n >= 2",
 				"id IN (SELECT id FROM docs WHERE has(tags, 'y'))",
+				"s IS NOT DISTINCT FROM 'a'",
+				"'b' IS NOT DISTINCT FROM s",
+				"s IS NOT DISTINCT FROM NULL",
+				"NOT (s IS NOT DISTINCT FROM 'a')",
+				"NOT (s IS NOT DISTINCT FROM NULL)",
+				"n = 2 AND NOT (s IS NOT DISTINCT FROM 'b')",
+				"has(ARRAY['a', 'c'], s)",
+				"NOT has(ARRAY['a', 'c'], s)",
+				"has(CAST(ARRAY[] AS Array(STRING)), s)",
+				"NOT has(CAST(ARRAY[] AS Array(STRING)), s)",
+				"has(NULL, s)",
+				"NOT has(NULL, s)",
+				"has(ARRAY[2, 5], id) AND n >= 1",
+				"NOT has(ARRAY[2, 5], id) AND n >= 1",
+				"has(CAST(ARRAY[] AS Array(INT64)), id) AND n >= 1",
+				"NOT has(ARRAY[1, 3], n)",
+				"has(ARRAY[1, 3], n) OR s IS NOT DISTINCT FROM NULL",
 			} {
 				got, want := "SELECT id FROM docs WHERE "+where, "SELECT id FROM plain WHERE "+where
 				code, res := cl.query(t, &osmiav1.QueryRequest{Sql: want})
@@ -602,4 +626,52 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 		wantError(t, "same-tenant bitmap conflict", txConf.commit(t), connect.CodeAborted, "TX_CONFLICT",
 			readMetadata("public.tc", "INDEX", "s", "s", "tc"))
 	}))
+}
+
+// A condition IS NOT DISTINCT FROM or has(<array>, ...) on a column of a
+// link reads the index of the column of the target, and returns the rows
+// that the same condition on a table without indexes returns: NULL matches
+// the rows whose link names no row and the rows whose target has NULL in the
+// column, and NOT keeps them out of its rows.
+func TestAConditionOnAColumnOfALinkWithNullReturnsTheRowsOfAReadWithoutIndexes(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it reads committed rows with Query and in a batch"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE owners (id INT64, name Nullable(STRING), PRIMARY KEY (id), INDEX (name))"),
+				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners, INDEX (kind))"),
+				sqlStep("CREATE TABLE plain_owners (id INT64, name Nullable(STRING), PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE plain_pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id))"),
+			)
+			const owners = " (id, name) VALUES (1, 'ann'), (2, NULL), (3, 'bob')"
+			const pets = " (id, owner_id, kind) VALUES (1, 1, 'cat'), (2, 2, 'dog'), (3, NULL, 'cat'), (4, 3, 'dog'), (5, 1, 'dog')"
+			cl.batch(t, sqlStep("INSERT INTO owners"+owners), sqlStep("INSERT INTO plain_owners"+owners), sqlStep("INSERT INTO pets"+pets), sqlStep("INSERT INTO plain_pets"+pets))
+			cl.checkBoth(t, "EXPLAIN SELECT p.id FROM pets AS p WHERE p.owner.name IS NOT DISTINCT FROM $p1", []*osmiav1.Value{stringValue("ann")}, explainColumns,
+				[]*osmiav1.Row{keyReadAs("p", "pets", "INDEX", "owner_id", "owner_id"), keyReadAs("p.owner", "owners", "PRIMARY_KEY", "", "id"), keyReadAs("p.owner", "owners", "INDEX", "name", "name")}, true)
+			plainName := "(SELECT o.name FROM plain_owners AS o WHERE o.id = p.owner_id)"
+			for _, cond := range []string{
+				"%s IS NOT DISTINCT FROM 'ann'",
+				"%s IS NOT DISTINCT FROM NULL",
+				"NOT (%s IS NOT DISTINCT FROM 'ann')",
+				"NOT (%s IS NOT DISTINCT FROM NULL)",
+				"has(ARRAY['ann', 'bob'], %s)",
+				"NOT has(ARRAY['bob'], %s)",
+				"has(CAST(ARRAY[] AS Array(STRING)), %s)",
+				"kind = 'dog' AND has(ARRAY['ann'], %s)",
+			} {
+				got := "SELECT p.id FROM pets AS p WHERE " + strings.ReplaceAll(cond, "%s", "p.owner.name")
+				want := "SELECT p.id FROM plain_pets AS p WHERE " + strings.ReplaceAll(cond, "%s", plainName)
+				code, res := cl.query(t, &osmiav1.QueryRequest{Sql: want})
+				if code.code != 0 {
+					t.Fatalf("Query of %s = %v, want the rows", want, code)
+				}
+				cl.checkBoth(t, got, nil, cols("id", "INT64"), res.GetRows(), false)
+			}
+		},
+	})
 }

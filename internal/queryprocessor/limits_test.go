@@ -118,7 +118,7 @@ func TestABatchAbortedAtTheBudgetOfTheHistoryRunsAgain(t *testing.T) {
 		t.Errorf("the commit of the reader R = %v, want nil", err)
 	}
 	limit := func(context.Context, commitrequest.Request) (commitrequest.Answer, error) {
-		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.HistoryLimit, LSN: l.journal.CommittedLSN()}, nil
+		return commitrequest.Answer{Kind: commitrequest.Aborted, Reason: commitrequest.HistoryLimit, LSN: mustReadLSN(t, l.journal)}, nil
 	}
 	err := l.commit(t.Context(), a, limit)
 	if !errors.Is(err, errHistoryLimit) || !errors.Is(err, errConflict) {

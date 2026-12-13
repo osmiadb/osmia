@@ -578,6 +578,8 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		sh.adj = adjudicator.Start(adjudicator.Config{
 			Journal:        sh.log,
 			Closed:         journal.ErrClosed,
+			NotLeader:      journal.ErrNotLeader,
+			EntryLost:      journal.ErrEntryLost,
 			Clock:          n.o.Clock,
 			LeaderClock:    sharedClock,
 			LeaderTime:     views.LeaderTime(),
@@ -607,6 +609,8 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	rawMetaAdj := adjudicator.Start(adjudicator.Config{
 		Journal:        n.meta.log,
 		Closed:         journal.ErrClosed,
+		NotLeader:      journal.ErrNotLeader,
+		EntryLost:      journal.ErrEntryLost,
 		Clock:          n.o.Clock,
 		LeaderClock:    sharedClock,
 		LeaderTime:     metaViews.LeaderTime(),
@@ -744,7 +748,7 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 		}
 		return shardmap.Map{}, fmt.Errorf("persist initial shard map got answer %d", ans.Kind)
 	}
-	defer n.meta.adj.Release(ans.LSN)
+	defer n.meta.adj.Release(ans.Ticket)
 	select {
 	case <-n.meta.machine.Views().Wait(ans.LSN):
 		return sm, nil

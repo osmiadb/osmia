@@ -264,7 +264,7 @@ func commitMetaCatalog(t *testing.T, n *Node, muts []logentry.Mutation) {
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the catalog = %+v, %v", ans, err)
 	}
-	n.metaAdj.Release(ans.LSN)
+	n.metaAdj.Release(ans.Ticket)
 	if err := waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
 		t.Fatal(err)
 	}

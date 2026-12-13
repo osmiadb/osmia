@@ -25,7 +25,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		if err != nil || ans.Kind != commitrequest.Committed {
 			t.Fatalf("emit on %s = %+v, %v", sh.id, ans, err)
 		}
-		sh.adj.Release(ans.LSN)
+		sh.adj.Release(ans.Ticket)
 		<-sh.machine.Views().Wait(ans.LSN)
 	}
 	emit(r.shA, r.tA, "of a")

@@ -129,7 +129,7 @@ func (p *Processor) countConflict(kind string, limited bool) {
 // failLong fails with the error of the precondition instead, as a run after
 // the conflict would.
 func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Duration) error {
-	s, err := p.snapshot(ctx, b.seen, false)
+	s, err := p.confirmedSnapshot(ctx, b.seen)
 	if err != nil {
 		return err
 	}
@@ -152,7 +152,7 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 // during runAloneBatch into TX_CONFLICT with read metadata (or no read
 // metadata on history eviction), after rechecking preconditions.
 func (p *Processor) failSharedConflict(ctx context.Context, b *batchRun) error {
-	s, err := p.snapshot(ctx, b.seen, false)
+	s, err := p.confirmedSnapshot(ctx, b.seen)
 	if err != nil {
 		return err
 	}

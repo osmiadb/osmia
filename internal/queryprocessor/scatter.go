@@ -107,7 +107,11 @@ func (r singleShardRouter) DataShards() []Shard                  { return []Shar
 func (r singleShardRouter) ShardForTenant(string) (Shard, error) { return r.shard, nil }
 
 func (r singleShardRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
-	if err := r.shard.reader.waitApplied(ctx, r.shard.reader.journal.CommittedLSN()); err != nil {
+	lsn, err := r.shard.reader.readLSN(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := r.shard.reader.waitApplied(ctx, lsn); err != nil {
 		return 0, err
 	}
 	v, err := r.shard.reader.storage.View()
@@ -307,7 +311,11 @@ func openShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	if err != nil {
 		return nil, err
 	}
-	lsn := sh.Journal().CommittedLSN()
+	lsn, err := readLSN(ctx, sh.Journal())
+	if err != nil {
+		release()
+		return nil, err
+	}
 	select {
 	case <-sh.Storage().Wait(lsn):
 	case <-ctx.Done():
@@ -1643,7 +1651,10 @@ func scanTempShard(ctx context.Context, acct *account.Transaction, sh Shard, low
 }
 
 func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
-	lsn := sh.Journal().CommittedLSN()
+	lsn, err := readLSN(ctx, sh.Journal())
+	if err != nil {
+		return nil, err
+	}
 	select {
 	case <-sh.Storage().Wait(lsn):
 	case <-ctx.Done():

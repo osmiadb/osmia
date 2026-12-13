@@ -162,7 +162,7 @@ func TestStopWaitingEndsTheWaitsForTheJournal(t *testing.T) {
 		wantReason(t, "a commit whose wait ended", ans.Err, reasons.CommitResultUnknown)
 		<-a.Stopped()
 
-		a.Release(done.LSN)
+		a.Release(done.Ticket)
 		if ctxs := a.StopWaiting(); len(ctxs) != 0 {
 			t.Fatalf("StopWaiting returned %d contexts after the release, want none", len(ctxs))
 		}
@@ -189,7 +189,7 @@ func TestStopWaitingReturnsTheCommitsThatItWakes(t *testing.T) {
 		released := make(chan struct{})
 		go func() {
 			<-a.Stopped()
-			a.Release(ans.LSN)
+			a.Release(ans.Ticket)
 			close(released)
 		}()
 		synctest.Wait()
@@ -221,7 +221,7 @@ func TestARunAloneDecidesNoOtherRequest(t *testing.T) {
 		go func() {
 			ans, _ := a.Commit(t.Context(), write(5, "a"))
 			if ans.Kind == Committed {
-				a.Release(ans.LSN)
+				a.Release(ans.Ticket)
 			}
 			answers <- ans
 		}()
@@ -233,7 +233,7 @@ func TestARunAloneDecidesNoOtherRequest(t *testing.T) {
 		if err != nil || ans.Kind != Committed || ans.LSN != 6 {
 			t.Fatalf("the commit of the run alone got %+v, %v, want Committed at LSN 6", ans, err)
 		}
-		a.Release(ans.LSN)
+		a.Release(ans.Ticket)
 		alone.End()
 		if _, err := alone.Commit(t.Context(), write(6, "b")); err == nil {
 			t.Error("a second commit of the run alone got no error")

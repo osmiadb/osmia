@@ -236,7 +236,7 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 		// Each entry keeps more old versions for the live snapshots, so the
 		// snapshots that passed their limit end here.
 		p.snapshots.expire()
-		if err := p.applied(ctx, ans.LSN); err != nil {
+		if err := p.applied(ctx, ans.Ticket); err != nil {
 			return 0, false, err
 		}
 		p.metrics.TxCommitTook(p.wall.Now().Sub(start))
@@ -249,18 +249,23 @@ func (p *Processor) commitCatalog(ctx context.Context, tx *txn.Tx, send send) (v
 }
 
 // buildAgain returns req, the request of tx, with the writes of tx built
-// again with the catalog at lsn, which the answer BuildAgain gave. It waits
-// until the State Machine applied the entry at lsn, and reads the catalog of
-// the last state that it applied: the catalog of lsn, or of a later
-// version. The new request has the version of that catalog. The rows that tx
-// wrote give their writes again through the table access, and tx reads no
-// row again. A column that the catalog added has its DEFAULT at the
+// again with the catalog at lsn, which the answer BuildAgain gave. It
+// confirms the leadership with readLSN, waits until the State Machine
+// applied the entry at lsn and the entries that readLSN gave, and reads the
+// catalog of the last state that it applied: the catalog of lsn, or of a
+// later version. The new request has the version of that catalog. The rows
+// that tx wrote give their writes again through the table access, and tx
+// reads no row again. A column that the catalog added has its DEFAULT at the
 // transaction time of tx in a row that tx inserted. When a change of a
 // definition conflicts with tx, buildAgain fails with conflictError, which
 // names the definition, and with the LSN to read from at lsn: the batch runs
 // again on a state with the change.
 func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitrequest.Request, lsn logentry.LSN) (commitrequest.Request, error) {
-	if err := p.waitApplied(ctx, lsn); err != nil {
+	committed, err := p.readLSN(ctx)
+	if err != nil {
+		return commitrequest.Request{}, err
+	}
+	if err := p.waitApplied(ctx, max(lsn, committed)); err != nil {
 		return commitrequest.Request{}, err
 	}
 	view, err := p.storage.View()
@@ -282,14 +287,14 @@ func (p *Processor) buildAgain(ctx context.Context, tx *txn.Tx, req commitreques
 	return req, err
 }
 
-// applied waits until the State Machine applied the entry at lsn, which the
-// Journal committed, and then releases the commit of the entry in the
+// applied waits until the State Machine applied the entry of ticket, which
+// the Journal committed, and then releases the commit of the entry in the
 // Adjudicator. When StopWaiting ends the wait first, applied returns nil:
 // the entry is committed, and a later start applies it.
-func (p *Processor) applied(ctx context.Context, lsn logentry.LSN) error {
-	defer p.adj.Release(lsn)
+func (p *Processor) applied(ctx context.Context, ticket logentry.Ticket) error {
+	defer p.adj.Release(ticket)
 	select {
-	case <-p.storage.Wait(lsn):
+	case <-p.storage.Wait(ticket.LSN()):
 	case <-p.adj.Stopped():
 	case <-ctx.Done():
 		return ctx.Err()

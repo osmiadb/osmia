@@ -389,7 +389,7 @@ func (s *CatalogSyncer) applyDelta(ctx context.Context, sh *shardUnit, version l
 			return ans.Err
 		case commitrequest.Committed:
 		}
-		defer sh.adj.Release(ans.LSN)
+		defer sh.adj.Release(ans.Ticket)
 		if err := waitShardAppliedLSN(ctx, sh, ans.LSN); err != nil {
 			return err
 		}
@@ -725,7 +725,7 @@ func (m *metaAdjudicator) syncPrevVersion(ctx context.Context) error {
 	return m.syncer.SyncAllTo(ctx, v)
 }
 
-func (m *metaAdjudicator) Release(lsn logentry.LSN)       { m.adj.Release(lsn) }
+func (m *metaAdjudicator) Release(t logentry.Ticket)      { m.adj.Release(t) }
 func (m *metaAdjudicator) StopWaiting() []context.Context { return m.adj.StopWaiting() }
 func (m *metaAdjudicator) Stopped() <-chan struct{}       { return m.adj.Stopped() }
 func (m *metaAdjudicator) LeaderTime() time.Time          { return m.adj.LeaderTime() }

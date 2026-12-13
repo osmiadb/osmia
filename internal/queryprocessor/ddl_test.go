@@ -262,7 +262,7 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 		}
 		return k
 	}
-	s, err := l.snapshot(t.Context(), l.journal.CommittedLSN(), false)
+	s, err := l.snapshot(t.Context(), mustReadLSN(t, l.journal), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 	l := startLeader(t, e)
 	batch(t, l, step(createT))
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
-	s, err := l.snapshot(t.Context(), l.journal.CommittedLSN(), false)
+	s, err := l.snapshot(t.Context(), mustReadLSN(t, l.journal), false)
 	if err != nil {
 		t.Fatal(err)
 	}

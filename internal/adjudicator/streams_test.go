@@ -148,7 +148,7 @@ func (e *streamEnv) commitOps(t *testing.T, ops ...commitrequest.StreamOp) (Answ
 	t.Helper()
 	ans, err := e.a.Commit(t.Context(), Request{Snapshot: e.j.last, StreamOps: ops})
 	if err == nil && ans.Kind == Committed && ans.LSN != 0 {
-		e.a.Release(ans.LSN)
+		e.a.Release(ans.Ticket)
 	}
 	return ans, err
 }
@@ -724,7 +724,7 @@ func TestConcurrentEmitsGetIncreasingSequenceNumbers(t *testing.T) {
 			if ans.Kind != Committed || len(ans.Emits) != 2 {
 				return fmt.Errorf("worker %d step %d = %+v, want Committed with 2 events", id, step, ans)
 			}
-			e.a.Release(ans.LSN)
+			e.a.Release(ans.Ticket)
 		}
 		return nil
 	})
@@ -963,7 +963,7 @@ func TestFinalizeSeesTheEventsBeforeTheEntry(t *testing.T) {
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("Commit = %+v, %v", ans, err)
 	}
-	e.a.Release(ans.LSN)
+	e.a.Release(ans.Ticket)
 	at := t0.Add(time.Microsecond)
 	want := []commitrequest.AssignedEmit{
 		{EventID: ops[0].(commitrequest.StreamEmit).Event.EventID, Seq: 1, EmittedAt: at, VisibleAt: at},
@@ -1429,7 +1429,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 	if err != nil || ans.Kind != Committed {
 		t.Fatalf("a run alone that read and EMITs into the stream after the visible_at of its events = %+v, %v, want Committed", ans, err)
 	}
-	e.a.Release(ans.LSN)
+	e.a.Release(ans.Ticket)
 	if ans.LSN != before+2 {
 		t.Fatalf("the entry of the run alone is at LSN %d, want %d after the entry of the promotion", ans.LSN, before+2)
 	}

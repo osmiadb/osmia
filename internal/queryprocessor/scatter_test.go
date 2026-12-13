@@ -408,7 +408,7 @@ func (e *multiEnv) ddl(steps ...Step) {
 			e.t.Fatalf("shard %s sync DDL %d = (%+v, %v)", s.id, metaLSN, ans, err)
 		}
 		<-s.machine.Views().Wait(ans.LSN)
-		s.adj.Release(ans.LSN)
+		s.adj.Release(ans.Ticket)
 	}
 	if _, err := e.ref.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("ref ExecuteTx DDL: %v", err)
@@ -1163,7 +1163,7 @@ func (r *routing) put(t *testing.T, sh *instrumentedShard, key, val []byte) {
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("put on %s = %+v, %v", sh.id, ans, err)
 	}
-	sh.adj.Release(ans.LSN)
+	sh.adj.Release(ans.Ticket)
 	<-sh.machine.Views().Wait(ans.LSN)
 }
 
@@ -1689,7 +1689,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 			e.t.Fatalf("commit DLQ keys: ans=%+v err=%v", ans, err)
 		}
 		<-m.Views().Wait(ans.LSN)
-		proc.adj.Release(ans.LSN)
+		proc.adj.Release(ans.Ticket)
 	}
 
 	commitDLQ(targetShard.proc, targetShard.log, targetShard.machine, streamID.ID, consumerID.ID)

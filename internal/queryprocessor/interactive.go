@@ -124,7 +124,7 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 		}
 		defer key.release()
 	}
-	s, err := p.snapshot(ctx, p.journal.CommittedLSN(), false)
+	s, err := p.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		p.end(kindInteractive)
 		return err
@@ -348,7 +348,7 @@ func (it *Interactive) end(err error) {
 // entries that it conflicted with, it returns the error of that
 // precondition instead.
 func (p *Processor) conflicted(ctx context.Context, preconditions []txn.Required, c conflictError) error {
-	s, err := p.snapshot(ctx, c.last, false)
+	s, err := p.confirmedSnapshot(ctx, c.last)
 	if err != nil {
 		return err
 	}

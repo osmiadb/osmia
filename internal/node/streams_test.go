@@ -78,7 +78,7 @@ func changeCatalog(t *testing.T, n *Node, mutations []logentry.Mutation, marks [
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit the change of the catalog = %+v, %v", ans, err)
 	}
-	n.metaAdj.Release(ans.LSN)
+	n.metaAdj.Release(ans.Ticket)
 	if err := waitShardAppliedLSN(t.Context(), n.meta, ans.LSN); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func commitOn(t *testing.T, sh *shardUnit, req commitrequest.Request) commitrequ
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit on shard %q = %+v, %v", sh.id, ans, err)
 	}
-	sh.adj.Release(ans.LSN)
+	sh.adj.Release(ans.Ticket)
 	if err := waitShardAppliedLSN(t.Context(), sh, ans.LSN); err != nil {
 		t.Fatal(err)
 	}

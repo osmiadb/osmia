@@ -781,7 +781,7 @@ func (n *Node) consumerCommit(ctx context.Context, sh *shardUnit, op commitreque
 		switch ans.Kind {
 		case commitrequest.Committed:
 			if ans.LSN != 0 {
-				sh.adj.Release(ans.LSN)
+				sh.adj.Release(ans.Ticket)
 			}
 			return ans, nil
 		case commitrequest.BuildAgain:

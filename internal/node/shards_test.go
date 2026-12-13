@@ -722,7 +722,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	if ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit non-catalog meta entry kind = %d, want Committed", ans.Kind)
 	}
-	n.meta.adj.Release(ans.LSN)
+	n.meta.adj.Release(ans.Ticket)
 	if err := waitShardApplied(t.Context(), n.meta); err != nil {
 		t.Fatalf("wait meta apply: %v", err)
 	}
@@ -1098,7 +1098,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 							return fmt.Errorf("alone commit kind = %d: %w", ans.Kind, ans.Err)
 						}
 						ddl2LSN.Store(uint64(ans.LSN))
-						n.metaAdj.Release(ans.LSN)
+						n.metaAdj.Release(ans.Ticket)
 						<-n.meta.machine.Views().Wait(ans.LSN)
 						return nil
 					}
@@ -1116,7 +1116,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 						return fmt.Errorf("commit kind = %d: %w", ans.Kind, ans.Err)
 					}
 					ddl2LSN.Store(uint64(ans.LSN))
-					n.metaAdj.Release(ans.LSN)
+					n.metaAdj.Release(ans.Ticket)
 					<-n.meta.machine.Views().Wait(ans.LSN)
 					return nil
 				})

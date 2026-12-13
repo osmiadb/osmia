@@ -1309,7 +1309,7 @@ func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 			tb.Fatalf("cow shard %s sync DDL %d = (%+v, %v)", s.id, metaLSN, ans, err)
 		}
 		<-s.machine.Views().Wait(ans.LSN)
-		s.adj.Release(ans.LSN)
+		s.adj.Release(ans.Ticket)
 	}
 	return nil
 }

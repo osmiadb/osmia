@@ -854,7 +854,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		)
 		batch(t, p, step("INSERT INTO rc_t (id, code, v) VALUES (1, 'a', 10), (2, 'b', 20)"))
 
-		s, err := p.snapshot(t.Context(), p.journal.CommittedLSN(), false)
+		s, err := p.snapshot(t.Context(), mustReadLSN(t, p.journal), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -896,7 +896,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			t.Fatalf("tx.Request: %v", err)
 		}
 		batch(t, p, step("ALTER TABLE rc_t ADD COLUMN extra INT64 DEFAULT 5"))
-		lsn := p.journal.CommittedLSN()
+		lsn := mustReadLSN(t, p.journal)
 		if _, err := p.buildAgain(t.Context(), tx, req, lsn); err != nil {
 			t.Fatalf("p.buildAgain: %v", err)
 		}

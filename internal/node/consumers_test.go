@@ -301,7 +301,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Type: "late", Payload: []byte("late")}}
 			ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, Catalog: sh.catalogVersion()})
 			if err == nil && ans.Kind == commitrequest.Committed {
-				sh.adj.Release(ans.LSN)
+				sh.adj.Release(ans.Ticket)
 			} else {
 				hookErr = fmt.Errorf("emit in the hook = %+v: %w", ans, err)
 			}

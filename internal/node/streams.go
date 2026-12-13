@@ -340,7 +340,7 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 	switch ans.Kind {
 	case commitrequest.Committed:
 		if ans.LSN != 0 {
-			sh.adj.Release(ans.LSN)
+			sh.adj.Release(ans.Ticket)
 			return nil
 		}
 	case commitrequest.Unknown:
@@ -488,7 +488,7 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 	}
 	switch ans.Kind {
 	case commitrequest.Committed:
-		sh.adj.Release(ans.LSN)
+		sh.adj.Release(ans.Ticket)
 		if len(d.Ranges) == maxRetiredRanges {
 			return nil
 		}

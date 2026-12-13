@@ -130,7 +130,7 @@ func commit(t *testing.T, a *Adjudicator, req Request) Answer {
 		t.Fatalf("Commit: %v", err)
 	}
 	if ans.Kind == Committed && ans.LSN != 0 {
-		a.Release(ans.LSN)
+		a.Release(ans.Ticket)
 	}
 	return ans
 }
@@ -360,7 +360,7 @@ func (m *model) decide(req Request) (Answer, []logentry.Mutation) {
 	if req.ChangesCatalog {
 		m.catalog = lsn
 	}
-	return Answer{Kind: Committed, LSN: lsn}, mutations
+	return Answer{Kind: Committed, LSN: lsn, Ticket: logentry.NewTicket(journalTerm, lsn)}, mutations
 }
 
 // appendUvarint appends v to b in the varint encoding of unsigned

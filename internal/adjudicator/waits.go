@@ -1,6 +1,7 @@
 package adjudicator
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -18,9 +19,11 @@ type waits struct {
 	// Journal now, or nil. One commit at a time hands its entry, because
 	// the commit holds the token of serial.
 	handing context.Context
-	// byLSN holds the context of each commit whose entry the Journal took,
-	// by the LSN of the entry, until the commit is done.
-	byLSN map[logentry.LSN]context.Context
+	// byTicket holds the context of each commit whose entry the Journal
+	// took, by the Ticket of the entry, until the commit is done. Two
+	// entries can have one LSN in two terms, so the LSN alone does not
+	// name the entry.
+	byTicket map[logentry.Ticket]context.Context
 	// limit ends when stop is called. Then no commit waits for the
 	// Journal, and the channel of stopped is closed.
 	limit context.Context
@@ -28,7 +31,7 @@ type waits struct {
 }
 
 func newWaits() *waits {
-	w := &waits{byLSN: map[logentry.LSN]context.Context{}}
+	w := &waits{byTicket: map[logentry.Ticket]context.Context{}}
 	w.limit, w.pass = context.WithCancel(context.Background())
 	return w
 }
@@ -42,23 +45,23 @@ func (w *waits) handOver(ctx context.Context) {
 }
 
 // handedOver records that the Journal took the entry that handOver
-// recorded, and gave it lsn, when took is true. The commit then waits for
-// the entry until done. When took is false, the Journal did not take the
-// entry, and the commit waits for nothing.
-func (w *waits) handedOver(lsn logentry.LSN, took bool) {
+// recorded, and gave it ticket, when took is true. The commit then waits
+// for the entry until done. When took is false, the Journal did not take
+// the entry, and the commit waits for nothing.
+func (w *waits) handedOver(ticket logentry.Ticket, took bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if took {
-		w.byLSN[lsn] = w.handing
+		w.byTicket[ticket] = w.handing
 	}
 	w.handing = nil
 }
 
-// done records that the commit of the entry at lsn no longer waits.
-func (w *waits) done(lsn logentry.LSN) {
+// done records that the commit of the entry of ticket no longer waits.
+func (w *waits) done(ticket logentry.Ticket) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.byLSN, lsn)
+	delete(w.byTicket, ticket)
 }
 
 // until returns a context that ends when ctx ends, or when stop is called.
@@ -86,12 +89,17 @@ func (w *waits) stop() []context.Context {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.pass()
-	ctxs := make([]context.Context, 0, len(w.byLSN)+1)
+	ctxs := make([]context.Context, 0, len(w.byTicket)+1)
 	if w.handing != nil {
 		ctxs = append(ctxs, w.handing)
 	}
-	for _, lsn := range slices.Sorted(maps.Keys(w.byLSN)) {
-		ctxs = append(ctxs, w.byLSN[lsn])
+	for _, t := range slices.SortedFunc(maps.Keys(w.byTicket), compareTickets) {
+		ctxs = append(ctxs, w.byTicket[t])
 	}
 	return ctxs
+}
+
+// compareTickets orders Tickets by their terms, and then by their LSNs.
+func compareTickets(a, b logentry.Ticket) int {
+	return cmp.Or(cmp.Compare(a.Term(), b.Term()), cmp.Compare(a.LSN(), b.LSN()))
 }

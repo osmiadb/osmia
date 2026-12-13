@@ -316,14 +316,14 @@ func sizedEntries(t *testing.T, n int) ([][]byte, int64) {
 func applyEach(t *testing.T, s *Node, entries [][]byte) {
 	t.Helper()
 	for _, data := range entries {
-		lsn, err := s.global.log.Append(t.Context(), data)
+		ticket, err := s.global.log.Append(t.Context(), data)
 		if err != nil {
 			t.Fatalf("append an entry: %v", err)
 		}
-		if err := s.global.log.WaitCommitted(t.Context(), lsn); err != nil {
-			t.Fatalf("wait for the commit of LSN %d: %v", lsn, err)
+		if err := s.global.log.WaitCommitted(t.Context(), ticket); err != nil {
+			t.Fatalf("wait for the commit of LSN %d: %v", ticket.LSN(), err)
 		}
-		<-s.global.machine.Views().Wait(lsn)
+		<-s.global.machine.Views().Wait(ticket.LSN())
 	}
 }
 
@@ -483,15 +483,15 @@ func TestApplySamplesPendingBytesBeforeWakingViewWaiters(t *testing.T) {
 	applyEach(t, s, entries[:3])
 	<-paused3
 
-	lsn4, err := s.global.log.Append(t.Context(), entries[3])
+	ticket4, err := s.global.log.Append(t.Context(), entries[3])
 	if err != nil {
 		t.Fatalf("append entry 4: %v", err)
 	}
-	if err := s.global.log.WaitCommitted(t.Context(), lsn4); err != nil {
-		t.Fatalf("wait for the commit of LSN %d: %v", lsn4, err)
+	if err := s.global.log.WaitCommitted(t.Context(), ticket4); err != nil {
+		t.Fatalf("wait for the commit of LSN %d: %v", ticket4.LSN(), err)
 	}
 	resume()
-	<-s.global.machine.Views().Wait(lsn4)
+	<-s.global.machine.Views().Wait(ticket4.LSN())
 	applyEach(t, s, entries[4:])
 
 	if err := s.Close(t.Context(), true); err != nil {
@@ -526,11 +526,11 @@ func TestTheNodeStopsWhenTheRemovalOfTheRecordsFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lsn, err := s.global.log.Append(t.Context(), data)
+	ticket, err := s.global.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.global.log.WaitCommitted(t.Context(), lsn); err != nil {
+	if err := s.global.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Lead(t.Context()); err != nil {

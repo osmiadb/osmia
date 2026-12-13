@@ -234,7 +234,7 @@ func TestARunAfterAConflictWaitsForTheEntryThatItConflictedWith(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		run := journaltest.Start(t.Context(), log, m)
+		run := journaltest.Start(t.Context(), log, journaltest.WithoutSnapshots(m))
 		defer func() {
 			if err := log.Close(); err != nil {
 				t.Errorf("close the log layer: %v", err)

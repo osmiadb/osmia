@@ -27,6 +27,8 @@ import (
 
 // collector is a State Machine that collects the data of every entry.
 type collector struct {
+	journaltest.NoSnapshots
+
 	data [][]byte
 }
 
@@ -314,21 +316,22 @@ type lateLog struct {
 	pending [][]byte
 }
 
-func (l *lateLog) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
+func (l *lateLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return logentry.Ticket{}, err
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.pending = append(l.pending, bytes.Clone(data))
-	return l.CommittedLSN() + logentry.LSN(len(l.pending)), nil
+	st, _ := l.LeaderState()
+	return logentry.NewTicket(st.Term, l.CommittedLSN()+logentry.LSN(len(l.pending))), nil
 }
 
-func (l *lateLog) WaitCommitted(ctx context.Context, lsn logentry.LSN) error {
-	if err := l.commit(lsn); err != nil {
+func (l *lateLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	if err := l.commit(ticket.LSN()); err != nil {
 		return err
 	}
-	return l.Log.WaitCommitted(ctx, lsn)
+	return l.Log.WaitCommitted(ctx, ticket)
 }
 
 // commit commits the entries up to lsn.
@@ -393,7 +396,7 @@ type uncommittingLog struct {
 	*mem.Log
 }
 
-func (uncommittingLog) WaitCommitted(context.Context, logentry.LSN) error { return errDiskFailed }
+func (uncommittingLog) WaitCommitted(context.Context, logentry.Ticket) error { return errDiskFailed }
 
 func TestRunReportsAStopWhenTheLastEntryIsNotCommitted(t *testing.T) {
 	ll := harness.LogLayer{

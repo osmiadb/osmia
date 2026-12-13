@@ -100,8 +100,8 @@ func recordScenario(ctx context.Context, s Seed, run crashRun) (_ *scenario, err
 	for _, ev := range sc.rec.history() {
 		last = max(last, ev.LSN)
 	}
-	if werr == nil && last > 0 {
-		werr = l.WaitCommitted(ctx, last)
+	if ticket := ld.lastTicket(); werr == nil && !ticket.IsZero() {
+		werr = l.WaitCommitted(ctx, ticket)
 	}
 	if werr == nil {
 		werr = liveRun.WaitApplied(ctx, last)
@@ -334,6 +334,8 @@ func checkCrash(ctx context.Context, sc *scenario, b int, f crashFate) (_ []Viol
 // collector is a State Machine that records each committed entry, and keeps
 // no state.
 type collector struct {
+	journaltest.NoSnapshots
+
 	// The goroutine of Run writes these fields. The run reads them after Run
 	// returns.
 	applied logentry.LSN

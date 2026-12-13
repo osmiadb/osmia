@@ -83,6 +83,12 @@ func (r *journalRun) Apply(lsn logentry.LSN, data []byte) error {
 	return nil
 }
 
+func (r *journalRun) TakeSnapshot() (journal.Snapshot, error) { return r.applier.TakeSnapshot() }
+
+func (r *journalRun) InstallSnapshot(snap journal.Snapshot) error {
+	return r.applier.InstallSnapshot(snap)
+}
+
 // caughtUp returns a channel that is closed once Apply returned for the
 // entries that the Journal committed before the call, or at once when it
 // returned for them already.
@@ -102,7 +108,9 @@ func (r *journalRun) caughtUp() <-chan struct{} {
 
 // stoppingLog is a Journal that passes each call to another Journal, and
 // calls a stop function when that Journal could not make a write durable, or
-// could not read committed data correctly: the failures of halt.Fatal. Run
+// could not read committed data correctly: the failures of halt.Fatal. The
+// errors of a lost leadership, ErrNotLeader, ErrEntryLost, and
+// ErrCommitUnknown, are not among them: the process keeps running. Run
 // also calls it when it ends for another reason than the end of its context
 // or Close: then a write of the Journal failed, the State Machine refused a
 // committed entry, or the Journal has a defect. So the owner stops after a
@@ -132,19 +140,31 @@ func (l *stoppingLog) stopOnFatal(ctx context.Context, err error) error {
 	return err
 }
 
-func (l *stoppingLog) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
-	lsn, err := l.log.Append(ctx, data)
+func (l *stoppingLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
+	ticket, err := l.log.Append(ctx, data)
+	if err != nil {
+		return logentry.Ticket{}, l.stopOnFatal(ctx, err)
+	}
+	return ticket, nil
+}
+
+func (l *stoppingLog) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
+	return l.stopOnFatal(ctx, l.log.WaitCommitted(ctx, ticket))
+}
+
+func (l *stoppingLog) CommittedLSN() logentry.LSN { return l.log.CommittedLSN() }
+
+func (l *stoppingLog) LeaderState() (journal.LeaderState, <-chan struct{}) {
+	return l.log.LeaderState()
+}
+
+func (l *stoppingLog) ReadLSN(ctx context.Context) (logentry.LSN, error) {
+	lsn, err := l.log.ReadLSN(ctx)
 	if err != nil {
 		return 0, l.stopOnFatal(ctx, err)
 	}
 	return lsn, nil
 }
-
-func (l *stoppingLog) WaitCommitted(ctx context.Context, lsn logentry.LSN) error {
-	return l.stopOnFatal(ctx, l.log.WaitCommitted(ctx, lsn))
-}
-
-func (l *stoppingLog) CommittedLSN() logentry.LSN { return l.log.CommittedLSN() }
 
 func (l *stoppingLog) Run(ctx context.Context, sm journal.StateMachine) error {
 	err := l.log.Run(ctx, sm)

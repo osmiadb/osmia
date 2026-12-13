@@ -64,14 +64,14 @@ func TestQuietWaitsForTheApplyOfTheCommittedEntries(t *testing.T) {
 
 	entries, _ := sizedEntries(t, 2)
 	commit := func(data []byte) logentry.LSN {
-		lsn, err := n.global.log.Append(t.Context(), data)
+		ticket, err := n.global.log.Append(t.Context(), data)
 		if err != nil {
 			t.Fatalf("append an entry: %v", err)
 		}
-		if err := n.global.log.WaitCommitted(t.Context(), lsn); err != nil {
-			t.Fatalf("wait for the commit of LSN %d: %v", lsn, err)
+		if err := n.global.log.WaitCommitted(t.Context(), ticket); err != nil {
+			t.Fatalf("wait for the commit of LSN %d: %v", ticket.LSN(), err)
 		}
-		return lsn
+		return ticket.LSN()
 	}
 	first := commit(entries[0])
 	<-entered[0]

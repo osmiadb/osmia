@@ -130,22 +130,22 @@ func (ll logLayer) openLog(t *testing.T) journal.Log {
 
 func payload(i int) []byte { return fmt.Appendf(nil, "entry %d", i) }
 
-func mustAppend(t *testing.T, l journal.Log, data []byte) logentry.LSN {
+func mustAppend(t *testing.T, l journal.Log, data []byte) logentry.Ticket {
 	t.Helper()
-	lsn, err := l.Append(t.Context(), data)
+	ticket, err := l.Append(t.Context(), data)
 	if err != nil {
 		t.Fatalf("Append(%q): %v", data, err)
 	}
-	return lsn
+	return ticket
 }
 
 // appendCommitted appends the entries, and waits until each is committed.
 func appendCommitted(t *testing.T, l journal.Log, entries ...[]byte) {
 	t.Helper()
 	for _, data := range entries {
-		lsn := mustAppend(t, l, data)
-		if err := l.WaitCommitted(t.Context(), lsn); err != nil {
-			t.Fatalf("WaitCommitted(%d): %v", lsn, err)
+		ticket := mustAppend(t, l, data)
+		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
+			t.Fatalf("WaitCommitted(%d): %v", ticket.LSN(), err)
 		}
 	}
 }
@@ -185,6 +185,7 @@ func appliedFrom(first logentry.LSN, entries [][]byte) []event {
 // reports a call that breaks a promise of the Journal: an entry that is not
 // the one after the last, and an entry that is not committed.
 type recorder struct {
+	journaltest.NoSnapshots
 	t   *testing.T
 	log journal.Log
 	// failAt makes Apply of the entry at this LSN fail, once, when it is not

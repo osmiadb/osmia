@@ -250,7 +250,7 @@ func openShardNode(t testing.TB, id string, clk clock.Clock, m testMetrics, cata
 		t.Fatalf("open state machine %s: %v", id, err)
 	}
 	log := &recordingLog{Log: mem.New()}
-	run := journaltest.Start(t.Context(), log, machine)
+	run := journaltest.Start(t.Context(), log, journaltest.WithoutSnapshots(machine))
 	t.Cleanup(func() {
 		if err := run.Stop(); !errors.Is(err, context.Canceled) {
 			t.Errorf("stop journaltest %s: %v", id, err)

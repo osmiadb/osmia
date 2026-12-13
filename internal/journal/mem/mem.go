@@ -1,6 +1,7 @@
 // Package mem is the Journal for --in-memory. It keeps the entries in
 // memory, and commits each entry when it receives it. It writes nothing to
-// the disk, so the entries end with the process.
+// the disk, so the entries end with the process. It is the leader of term 1
+// from New to Close.
 package mem
 
 import (
@@ -23,6 +24,8 @@ type Log struct {
 	// changed is closed, and replaced by a new channel, when an entry
 	// commits, and at Close.
 	changed chan struct{}
+	// leading is closed at Close, when the Log stops being the leader.
+	leading chan struct{}
 	closed  bool
 	running bool
 	// checkpointed is the LSN of the last checkpoint, or 0.
@@ -35,9 +38,12 @@ type Log struct {
 
 var _ journal.Log = (*Log)(nil)
 
+// term is the term of leadership of every Log.
+const term logentry.Term = 1
+
 // New returns a Log with no entries.
 func New() *Log {
-	return &Log{changed: make(chan struct{})}
+	return &Log{changed: make(chan struct{}), leading: make(chan struct{})}
 }
 
 // last returns the LSN of the last entry. l.mu must be held.
@@ -52,30 +58,30 @@ func (l *Log) notify() {
 }
 
 // Append receives the entry, and commits it at once.
-func (l *Log) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
+func (l *Log) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, fmt.Errorf("append an entry: %w", err)
+		return logentry.Ticket{}, fmt.Errorf("append an entry: %w", err)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
-		return 0, journal.ErrClosed
+		return logentry.Ticket{}, journal.ErrClosed
 	}
 	l.entries = append(l.entries, bytes.Clone(data))
 	l.notify()
-	return l.last(), nil
+	return logentry.NewTicket(term, l.last()), nil
 }
 
-// WaitCommitted returns nil when Append gave lsn, because the Log commits
+// WaitCommitted returns nil when Append gave ticket, because the Log commits
 // each entry when it receives it.
-func (l *Log) WaitCommitted(_ context.Context, lsn logentry.LSN) error {
+func (l *Log) WaitCommitted(_ context.Context, ticket logentry.Ticket) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
 		return journal.ErrClosed
 	}
-	if lsn == 0 || lsn > l.last() {
-		return fmt.Errorf("wait for the commit of the entry at LSN %d: no entry has this LSN, and the last LSN is %d", lsn, l.last())
+	if lsn := ticket.LSN(); ticket.Term() != term || lsn == 0 || lsn > l.last() {
+		return fmt.Errorf("wait for the commit of the entry at LSN %d of term %d: no entry has this ticket, and the last entry has LSN %d in term %d", lsn, ticket.Term(), l.last(), term)
 	}
 	return nil
 }
@@ -85,6 +91,30 @@ func (l *Log) CommittedLSN() logentry.LSN {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.last()
+}
+
+// LeaderState returns the leader of term 1, ready from LSN 0, until Close.
+func (l *Log) LeaderState() (journal.LeaderState, <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return journal.LeaderState{Term: term}, l.leading
+	}
+	return journal.LeaderState{Term: term, Leading: true, Ready: true}, l.leading
+}
+
+// ReadLSN returns the LSN of the last entry, because no other node can
+// take the leadership.
+func (l *Log) ReadLSN(ctx context.Context) (logentry.LSN, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("confirm the leadership for a read: %w", err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return 0, journal.ErrClosed
+	}
+	return l.last(), nil
 }
 
 // errRunning is the error of a second Run while one runs.
@@ -183,5 +213,6 @@ func (l *Log) Close() error {
 	l.closed = true
 	l.entries = nil
 	l.notify()
+	close(l.leading)
 	return nil
 }

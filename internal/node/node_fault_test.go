@@ -234,7 +234,7 @@ func TestTheNodeStopsWhenACheckpointWhileItRunsFails(t *testing.T) {
 // with one put and the leader time i, and waits for their commit.
 func appendCommitted(t *testing.T, s *Node, from, to int) {
 	t.Helper()
-	var last logentry.LSN
+	var last logentry.Ticket
 	for i := from; i < to; i++ {
 		data, err := logentry.EncodeEntry(logentry.Entry{
 			LeaderTime: time.Unix(int64(i), 0),
@@ -248,7 +248,7 @@ func appendCommitted(t *testing.T, s *Node, from, to int) {
 		}
 	}
 	if err := s.global.log.WaitCommitted(t.Context(), last); err != nil {
-		t.Fatalf("wait for the commit of LSN %d: %v", last, err)
+		t.Fatalf("wait for the commit of LSN %d: %v", last.LSN(), err)
 	}
 }
 
@@ -339,13 +339,13 @@ func TestTheNodeStopsWhenAWriteOfTheWALFailsAfterItsCallerGaveUp(t *testing.T) {
 		}
 		entries, _ := sizedEntries(t, 1)
 		armed.Store(true)
-		lsn, err := s.global.log.Append(t.Context(), entries[0])
+		ticket, err := s.global.log.Append(t.Context(), entries[0])
 		if err != nil {
 			t.Fatalf("append an entry: %v", err)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if err := s.global.log.WaitCommitted(ctx, lsn); !errors.Is(err, context.Canceled) {
+		if err := s.global.log.WaitCommitted(ctx, ticket); !errors.Is(err, context.Canceled) {
 			t.Fatalf("WaitCommitted with a context that ended = %v, want %v", err, context.Canceled)
 		}
 		synctest.Wait()

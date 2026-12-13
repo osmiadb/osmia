@@ -371,6 +371,22 @@ func TestSaveNumbersWritesTheNumbersBeforeTheCallerShowsThem(t *testing.T) {
 	}
 }
 
+// A counter that the Adjudicator does not hold has its value in an entry at
+// or before the floor, which committed before the term. SaveNumbers then
+// waits for no entry of the term: the Journal has no ticket of the term for
+// such an entry.
+func TestSaveNumbersOfACounterBeforeTheTermWaitsForNoEntry(t *testing.T) {
+	j := newJournal(5)
+	j.waitErr = errors.New("the save waited for an entry")
+	a := Start(Config{Journal: j, Clock: fixedClock{}, Floor: 5})
+	if err := a.SaveNumbers(t.Context(), []commitrequest.Save{{Mark: counterMark("c"), Number: 3}}); err != nil {
+		t.Fatalf("SaveNumbers of a counter that the Adjudicator does not hold = %v, want nil", err)
+	}
+	if j.count() != 0 {
+		t.Fatalf("the journal took %d entries, want none", j.count())
+	}
+}
+
 // takeAt takes a number from the counter at key for a transaction whose
 // snapshot is at the LSN snapshot.
 func takeAt(t *testing.T, a *Adjudicator, s *state, key string, snapshot logentry.LSN) (uint64, error) {

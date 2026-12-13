@@ -59,14 +59,14 @@ func writeCheckpointWAL(t *testing.T, dir string, entries [][]byte) {
 		_ = cl.Close()
 		t.Fatalf("open shard %q: %v", shardmap.GlobalID, err)
 	}
-	var last logentry.LSN
+	var last logentry.Ticket
 	for _, e := range entries {
 		if last, err = l.Append(t.Context(), e); err != nil {
 			t.Fatalf("append an entry to the WAL: %v", err)
 		}
 	}
 	if err := l.WaitCommitted(t.Context(), last); err != nil {
-		t.Fatalf("wait for the commit of LSN %d: %v", last, err)
+		t.Fatalf("wait for the commit of LSN %d: %v", last.LSN(), err)
 	}
 	if err := l.Close(); err != nil {
 		t.Fatalf("close the shard log: %v", err)

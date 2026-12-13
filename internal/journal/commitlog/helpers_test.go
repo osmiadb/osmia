@@ -72,18 +72,25 @@ func mustShard(t *testing.T, c *CommitLog, id string) *ShardLog {
 
 func mustAppend(t *testing.T, s *ShardLog, data []byte) logentry.LSN {
 	t.Helper()
-	lsn, err := s.Append(t.Context(), data)
+	ticket, err := s.Append(t.Context(), data)
 	if err != nil {
 		t.Fatalf("Append(%q): %v", data, err)
 	}
-	return lsn
+	if ticket.Term() != term {
+		t.Fatalf("Append(%q) gave a ticket of term %d, want term %d", data, ticket.Term(), term)
+	}
+	return ticket.LSN()
 }
+
+// at returns the ticket of the entry at lsn: the term of a ShardLog does not
+// change.
+func at(lsn logentry.LSN) logentry.Ticket { return logentry.NewTicket(term, lsn) }
 
 func appendCommitted(t *testing.T, s *ShardLog, entries ...[]byte) {
 	t.Helper()
 	for _, data := range entries {
 		lsn := mustAppend(t, s, data)
-		if err := s.WaitCommitted(t.Context(), lsn); err != nil {
+		if err := s.WaitCommitted(t.Context(), at(lsn)); err != nil {
 			t.Fatalf("WaitCommitted(%d): %v", lsn, err)
 		}
 	}
@@ -196,6 +203,8 @@ type collected struct {
 }
 
 type collector struct {
+	journaltest.NoSnapshots
+
 	mu      sync.Mutex
 	got     collected
 	applied logentry.LSN

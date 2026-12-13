@@ -80,12 +80,12 @@ func entries(t testing.TB, n int) [][]byte {
 func appendCommitted(t testing.TB, l journal.Log, entries ...[]byte) {
 	t.Helper()
 	for _, data := range entries {
-		lsn, err := l.Append(t.Context(), data)
+		ticket, err := l.Append(t.Context(), data)
 		if err != nil {
 			t.Fatalf("Append: %v", err)
 		}
-		if err := l.WaitCommitted(t.Context(), lsn); err != nil {
-			t.Fatalf("WaitCommitted(%d): %v", lsn, err)
+		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
+			t.Fatalf("WaitCommitted(%d): %v", ticket.LSN(), err)
 		}
 	}
 }
@@ -101,7 +101,7 @@ func runTo(t testing.TB, l journal.Log, m *statemachine.Machine, target logentry
 
 // tryRunTo is runTo that returns its error.
 func tryRunTo(ctx context.Context, l journal.Log, m *statemachine.Machine, target logentry.LSN) error {
-	return journaltest.RunTo(ctx, l, m, target)
+	return journaltest.RunTo(ctx, l, journaltest.WithoutSnapshots(m), target)
 }
 
 // openMachine opens the Machine in dir on disk, on a new executor of

@@ -64,27 +64,34 @@ func newJournal(last logentry.LSN) *journal {
 	return &journal{last: last, entries: map[logentry.LSN][]byte{}}
 }
 
-func (j *journal) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
+// journalTerm is the term of the tickets of the journal.
+const journalTerm logentry.Term = 3
+
+func (j *journal) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
 	if j.hold != nil {
 		<-j.hold
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return logentry.Ticket{}, err
 	}
 	if j.appendErr != nil {
-		return 0, j.appendErr
+		return logentry.Ticket{}, j.appendErr
 	}
 	j.last++
 	j.entries[j.last] = bytes.Clone(data)
-	return j.last, nil
+	return logentry.NewTicket(journalTerm, j.last), nil
 }
 
-func (j *journal) WaitCommitted(ctx context.Context, _ logentry.LSN) error {
+func (j *journal) WaitCommitted(ctx context.Context, ticket logentry.Ticket) error {
 	j.mu.Lock()
+	_, took := j.entries[ticket.LSN()]
 	err, block := j.waitErr, j.block
 	j.mu.Unlock()
+	if ticket.Term() != journalTerm || !took {
+		return fmt.Errorf("the journal of the test took no entry with the ticket of LSN %d in term %d", ticket.LSN(), ticket.Term())
+	}
 	if block {
 		<-ctx.Done()
 		return ctx.Err()

@@ -212,13 +212,9 @@ func run(ctx context.Context, cfg Config, dataDir string, res *Result) (err erro
 	// of the last entry that Append took before it reads the committed LSN.
 	// Otherwise the Journal can commit an entry after the State Machine
 	// of the run stopped.
-	var last logentry.LSN
-	for _, ev := range res.History {
-		last = max(last, ev.LSN)
-	}
-	if last > 0 {
+	if last := ld.lastTicket(); !last.IsZero() {
 		if err := l.WaitCommitted(ctx, last); err != nil {
-			stops = append(stops, fmt.Errorf("the log layer did not commit the entry at LSN %d: %w", last, err))
+			stops = append(stops, fmt.Errorf("the log layer did not commit the entry at LSN %d: %w", last.LSN(), err))
 		}
 	}
 	var lag *Violation
@@ -348,6 +344,8 @@ func (res *Result) check(lag *Violation) error {
 // liveMachine is the State Machine of a run. It passes each call to its
 // Machine.
 type liveMachine struct {
+	journaltest.NoSnapshots
+
 	m *statemachine.Machine
 	// kvFlush, when non-nil, flushes KV alone every kvFlushEvery entries, as
 	// the layer does by itself between the checkpoints, so sectionFS
@@ -457,6 +455,8 @@ func (s *liveMachine) Apply(lsn logentry.LSN, data []byte) error {
 // Machine. It accepts every entry, also after the Machine refuses one, so
 // that the record has every commit.
 type tap struct {
+	journaltest.NoSnapshots
+
 	m *statemachine.Machine
 
 	// The goroutine of Run writes these fields. The run reads them after Run

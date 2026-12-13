@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -39,9 +40,29 @@ type script struct {
 	// noError makes Run return nil after the entry at last. A Journal that
 	// keeps its promises never does that.
 	noError bool
+	// snapshot makes Run pass, first, a snapshot at this LSN in place of
+	// the entries up to it, when it is after the state of the State
+	// Machine. The snapshot comes from TakeSnapshot of the State Machine,
+	// when take is set.
+	snapshot logentry.LSN
+	take     bool
 }
 
 func (l *script) Run(ctx context.Context, sm journal.StateMachine) error {
+	if l.take {
+		snap, err := sm.TakeSnapshot()
+		if err != nil {
+			return err
+		}
+		if err := snap.Close(); err != nil {
+			return err
+		}
+	}
+	if l.snapshot > sm.AppliedLSN() {
+		if err := sm.InstallSnapshot(lsnSnapshot(l.snapshot)); err != nil {
+			return err
+		}
+	}
 	for lsn := sm.AppliedLSN() + 1; lsn <= l.last; lsn++ {
 		if !l.eager && ctx.Err() != nil {
 			return ctx.Err()
@@ -60,10 +81,20 @@ func (l *script) Run(ctx context.Context, sm journal.StateMachine) error {
 	return ctx.Err()
 }
 
+// lsnSnapshot is a snapshot with no files at its LSN.
+type lsnSnapshot logentry.LSN
+
+func (s lsnSnapshot) LSN() logentry.LSN                    { return logentry.LSN(s) }
+func (lsnSnapshot) Files() []journal.SnapshotFile          { return nil }
+func (lsnSnapshot) Open(string) (*io.SectionReader, error) { return nil, errors.New("no file") }
+func (lsnSnapshot) Close() error                           { return nil }
+
 // machine is a State Machine that keeps only the LSN of its last entry. It
 // refuses the entry at failAt.
 type machine struct {
 	failAt logentry.LSN
+	// took counts the calls of TakeSnapshot.
+	took int
 
 	mu      sync.Mutex
 	applied logentry.LSN
@@ -85,6 +116,20 @@ func (m *machine) Apply(lsn logentry.LSN, _ []byte) error {
 	return nil
 }
 
+func (m *machine) TakeSnapshot() (journal.Snapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.took++
+	return lsnSnapshot(m.applied), nil
+}
+
+func (m *machine) InstallSnapshot(snap journal.Snapshot) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.applied = snap.LSN()
+	return nil
+}
+
 // stop stops r at the end of the test, and fails the test unless Run then
 // returned the error of its context.
 func stop(t *testing.T, r *journaltest.Run) {
@@ -98,12 +143,12 @@ func stop(t *testing.T, r *journaltest.Run) {
 func appendCommitted(t *testing.T, l journal.Log, n int) {
 	t.Helper()
 	for range n {
-		lsn, err := l.Append(t.Context(), []byte("entry"))
+		ticket, err := l.Append(t.Context(), []byte("entry"))
 		if err != nil {
 			t.Fatalf("Append: %v", err)
 		}
-		if err := l.WaitCommitted(t.Context(), lsn); err != nil {
-			t.Fatalf("WaitCommitted(%d): %v", lsn, err)
+		if err := l.WaitCommitted(t.Context(), ticket); err != nil {
+			t.Fatalf("WaitCommitted(%d): %v", ticket.LSN(), err)
 		}
 	}
 }
@@ -321,5 +366,53 @@ func TestStopEndsTheRunAndReturnsItsError(t *testing.T) {
 	}
 	if err := r.Wait(t.Context()); !errors.Is(err, context.Canceled) {
 		t.Errorf("Wait after Stop = %v, want %v", err, context.Canceled)
+	}
+}
+
+func TestRunsPassASnapshotAndItsLSN(t *testing.T) {
+	t.Run("RunTo", func(t *testing.T) {
+		m := &machine{}
+		l := &script{snapshot: 4, last: 6, take: true}
+		if err := journaltest.RunTo(t.Context(), l, m, 4); err != nil {
+			t.Fatalf("RunTo(4) through a snapshot at LSN 4 = %v, want nil", err)
+		}
+		if got := m.AppliedLSN(); got != 4 {
+			t.Errorf("the state machine has the entries up to LSN %d, want LSN 4", got)
+		}
+		if m.took != 1 {
+			t.Errorf("TakeSnapshot ran %d times, want 1", m.took)
+		}
+	})
+	t.Run("Start", func(t *testing.T) {
+		m := &machine{}
+		r := journaltest.Start(t.Context(), &script{snapshot: 4, last: 4, take: true}, m)
+		if err := r.WaitApplied(t.Context(), 4); err != nil {
+			t.Fatalf("WaitApplied(4) after a snapshot at LSN 4 = %v, want nil", err)
+		}
+		stop(t, r)
+		if m.took != 1 {
+			t.Errorf("TakeSnapshot ran %d times, want 1", m.took)
+		}
+	})
+}
+
+func TestRunToRefusesASnapshotAfterTheTarget(t *testing.T) {
+	m := &machine{}
+	err := journaltest.RunTo(t.Context(), &script{snapshot: 5, last: 6}, m, 4)
+	if err == nil {
+		t.Fatal("RunTo(4) through a snapshot at LSN 5 = nil, want an error")
+	}
+	if got := m.AppliedLSN(); got != 0 {
+		t.Errorf("the state machine has the entries up to LSN %d, want LSN 0: RunTo installed a snapshot after its target", got)
+	}
+}
+
+func TestNoSnapshotsFails(t *testing.T) {
+	var n journaltest.NoSnapshots
+	if _, err := n.TakeSnapshot(); !errors.Is(err, journaltest.ErrNoSnapshots) {
+		t.Errorf("TakeSnapshot = %v, want ErrNoSnapshots", err)
+	}
+	if err := n.InstallSnapshot(lsnSnapshot(1)); !errors.Is(err, journaltest.ErrNoSnapshots) {
+		t.Errorf("InstallSnapshot = %v, want ErrNoSnapshots", err)
 	}
 }

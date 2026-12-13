@@ -50,15 +50,15 @@ type recordingLog struct {
 	appendErr error
 }
 
-func (l *recordingLog) Append(ctx context.Context, data []byte) (logentry.LSN, error) {
+func (l *recordingLog) Append(ctx context.Context, data []byte) (logentry.Ticket, error) {
 	if l.appendErr != nil {
-		return 0, l.appendErr
+		return logentry.Ticket{}, l.appendErr
 	}
-	lsn, err := l.Log.Append(ctx, data)
+	ticket, err := l.Log.Append(ctx, data)
 	if err == nil {
 		l.entries = append(l.entries, bytes.Clone(data))
 	}
-	return lsn, err
+	return ticket, err
 }
 
 // openStateMachine opens the State Machine in the directory dir on fsys,
@@ -91,7 +91,7 @@ func newEnv(t testing.TB, feed bool) *env {
 	}
 	e := &env{log: &recordingLog{Log: mem.New()}, machine: m, ex: ex}
 	if feed {
-		e.run = journaltest.Start(t.Context(), e.log, m)
+		e.run = journaltest.Start(t.Context(), e.log, journaltest.WithoutSnapshots(m))
 	}
 	t.Cleanup(func() {
 		if e.run != nil {
@@ -342,11 +342,11 @@ func TestAScanReadsTheWritesOfTheTransactionInTheOrderOfTheKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lsn, err := e.log.Append(t.Context(), data)
+	ticket, err := e.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.run.WaitApplied(t.Context(), lsn); err != nil {
+	if err := e.run.WaitApplied(t.Context(), ticket.LSN()); err != nil {
 		t.Fatal(err)
 	}
 	l := e.start(t, &fixedClock{t0})
@@ -478,17 +478,17 @@ func TestTheLeaderTimeDoesNotGoBackFromTheLastEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lsn, err := e.log.Append(t.Context(), data)
+	ticket, err := e.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.run.WaitApplied(t.Context(), lsn); err != nil {
+	if err := e.run.WaitApplied(t.Context(), ticket.LSN()); err != nil {
 		t.Fatal(err)
 	}
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step(createT))
 	for i, data := range e.log.entries[1:] {
-		got, err := logentry.DecodeEntry(lsn+logentry.LSN(i)+1, data)
+		got, err := logentry.DecodeEntry(ticket.LSN()+logentry.LSN(i)+1, data)
 		if err != nil {
 			t.Fatal(err)
 		}

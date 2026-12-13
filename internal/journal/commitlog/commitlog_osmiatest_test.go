@@ -84,10 +84,10 @@ func TestDropsSecondShardDefectPort(t *testing.T) {
 		mustAppend(t, s1, payload("shard_0", 2))
 		gates.free(0)
 
-		if err := s0.WaitCommitted(t.Context(), 3); err != nil {
+		if err := s0.WaitCommitted(t.Context(), at(3)); err != nil {
 			t.Fatal(err)
 		}
-		if err := s1.WaitCommitted(t.Context(), 2); err != nil {
+		if err := s1.WaitCommitted(t.Context(), at(2)); err != nil {
 			t.Fatal(err)
 		}
 		mustClose(t, c)

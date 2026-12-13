@@ -868,6 +868,15 @@ func (a shardApplier) AppliedLSN() logentry.LSN {
 	return a.sh.machine.AppliedLSN()
 }
 
+// errNoSnapshots is the error of the snapshot methods of shardApplier.
+var errNoSnapshots = errors.New("the node takes and installs no snapshot of the state of a shard")
+
+// TakeSnapshot fails: the node takes no snapshot of a shard.
+func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) { return nil, errNoSnapshots }
+
+// InstallSnapshot fails: the node installs no snapshot of a shard.
+func (a shardApplier) InstallSnapshot(journal.Snapshot) error { return errNoSnapshots }
+
 func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
 	n := a.n
@@ -1037,6 +1046,12 @@ type untilApplied struct {
 }
 
 func (u *untilApplied) AppliedLSN() logentry.LSN { return u.applier.AppliedLSN() }
+
+func (u *untilApplied) TakeSnapshot() (journal.Snapshot, error) { return u.applier.TakeSnapshot() }
+
+func (u *untilApplied) InstallSnapshot(snap journal.Snapshot) error {
+	return u.applier.InstallSnapshot(snap)
+}
 
 func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
 	err := u.applier.Apply(lsn, data)

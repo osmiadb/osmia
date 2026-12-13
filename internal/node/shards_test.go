@@ -161,11 +161,11 @@ func TestShardMapPersistsAcrossRestartAndRejectsCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode corrupt shard map entry: %v", err)
 	}
-	lsn, err := n2.meta.log.Append(t.Context(), data)
+	ticket, err := n2.meta.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatalf("append corrupt shard map: %v", err)
 	}
-	if err := n2.meta.log.WaitCommitted(t.Context(), lsn); err != nil {
+	if err := n2.meta.log.WaitCommitted(t.Context(), ticket); err != nil {
 		t.Fatalf("wait corrupt shard map commit: %v", err)
 	}
 	if err := n2.Close(t.Context(), true); err != nil {

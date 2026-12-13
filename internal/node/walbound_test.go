@@ -177,14 +177,14 @@ func appendWaiting(t *testing.T, n *Node, key string) logentry.LSN {
 	if err != nil {
 		t.Fatalf("encode the entry: %v", err)
 	}
-	lsn, err := n.global.log.Append(t.Context(), data)
+	ticket, err := n.global.log.Append(t.Context(), data)
 	if err != nil {
 		t.Fatalf("append the entry: %v", err)
 	}
-	if err := n.global.log.WaitCommitted(t.Context(), lsn); err != nil {
-		t.Fatalf("wait for the commit of LSN %d: %v", lsn, err)
+	if err := n.global.log.WaitCommitted(t.Context(), ticket); err != nil {
+		t.Fatalf("wait for the commit of LSN %d: %v", ticket.LSN(), err)
 	}
-	return lsn
+	return ticket.LSN()
 }
 
 // checkpointWith makes a checkpoint of n, as at its time, while an entry

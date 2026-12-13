@@ -358,11 +358,12 @@ func (a *Adjudicator) SaveNumbers(ctx context.Context, saves []commitrequest.Sav
 			wait = lsn
 		}
 	}
-	if wait == 0 {
+	if wait <= a.floor {
+		// The entries up to the floor committed before the term.
 		return nil
 	}
 	wctx, stop := a.waits.until(ctx)
-	err := a.journal.WaitCommitted(wctx, wait)
+	err := a.journal.WaitCommitted(wctx, a.ticket(wait))
 	stop()
 	if own {
 		a.waits.done(wait)

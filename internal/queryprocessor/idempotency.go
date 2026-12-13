@@ -336,6 +336,14 @@ func (c *recordCount) counted(n, bytes int64) {
 	c.metrics.IdempotencyRecords(c.n, c.bytes)
 }
 
+// discard ends the count of a removal that did not read every record. The
+// count keeps its value with the changes.
+func (c *recordCount) discard() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counting, c.void = false, false
+}
+
 // RecountIdempotencyRecords tells p that its state changed in a way that the
 // commits of p do not tell, such as a snapshot that the State Machine
 // installed or a new term of the leadership. The removal in progress then
@@ -376,8 +384,10 @@ const removalChunk = 1000
 // A step that fails with an error of the DB, such as a leader that stops
 // or a commit whose result is not known, leaves the rest of the records of
 // its shard to the next removal, and the removal goes on with the next
-// shard. A step returns any other failure, which the owner treats as a stop
-// of the leader.
+// shard. The count of the records of that shard then keeps its value with
+// the changes, because the removal did not read all of them. A step
+// returns any other failure, which the owner treats as a stop of the
+// leader.
 type Removal struct {
 	p    *Processor
 	wake func()
@@ -424,8 +434,12 @@ func (r *Removal) Step(ctx context.Context) (background.Next, error) {
 		r.lower = next
 		return background.Next{More: true}, nil
 	}
-	sp.records.counted(r.n, r.bytes)
-	if err != nil {
+	if err == nil {
+		sp.records.counted(r.n, r.bytes)
+	} else {
+		// The removal did not read every record of the shard, so it
+		// counts none of them.
+		sp.records.discard()
 		if ctx.Err() != nil {
 			r.shards = nil
 			return background.Next{}, ctx.Err()

@@ -91,11 +91,7 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, pa
 	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
 		return exec.PageTokens{}, err
 	}
-	lsn, err := p.readLSN(ctx)
-	if err != nil {
-		return exec.PageTokens{}, err
-	}
-	s, err := p.snapshot(ctx, lsn, false)
+	s, err := p.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -121,11 +117,7 @@ func (r *reader) query(ctx context.Context, req *account.Request, parsed *syntax
 // its parameters and optional pagination on the state at the LSN that the
 // Journal committed, passing its result to out.
 func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
-	lsn, err := r.readLSN(ctx)
-	if err != nil {
-		return exec.PageTokens{}, err
-	}
-	s, err := r.snapshot(ctx, lsn, false)
+	s, err := r.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}

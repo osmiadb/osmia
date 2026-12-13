@@ -548,11 +548,7 @@ func (p *Processor) alignSharedSnapshot(ctx context.Context, s *snapshot, minLSN
 		if err := p.router.CatchUpCatalog(ctx, target, p.shardID, shardmap.GlobalID); err != nil {
 			return nil, nil, err
 		}
-		committed, err := p.readLSN(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		s, err = p.snapshot(ctx, max(committed, minLSN), false)
+		s, err = p.confirmedSnapshot(ctx, minLSN)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1085,6 +1081,17 @@ func (r *reader) snapshot(ctx context.Context, lsn logentry.LSN, alone bool) (*s
 // readLSN returns the LSN of the last committed entry, which the Journal
 // confirmed with a quorum, as readLSN of the Journal of r does.
 func (r *reader) readLSN(ctx context.Context) (logentry.LSN, error) { return readLSN(ctx, r.journal) }
+
+// confirmedSnapshot confirms the leadership with readLSN, and returns a
+// snapshot at the LSN that readLSN gives, or at minLSN when it is later. It
+// opens no snapshot when readLSN fails.
+func (r *reader) confirmedSnapshot(ctx context.Context, minLSN logentry.LSN) (*snapshot, error) {
+	lsn, err := r.readLSN(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return r.snapshot(ctx, max(lsn, minLSN), false)
+}
 
 // view waits until the State Machine applied the entries up to lsn, and
 // returns a view of the state. The view is not a snapshot of a transaction

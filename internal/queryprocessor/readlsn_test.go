@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -161,4 +162,87 @@ func TestRecountIdempotencyRecordsVoidsTheCountInProgress(t *testing.T) {
 	l.records.begin()
 	l.records.counted(5, 50)
 	wantRecords(t, metrics, 5, 50)
+}
+
+// viewCount is the State Machine as the Query Processor asks it, and counts
+// the views that it opens.
+type viewCount struct {
+	Storage
+	views int
+}
+
+func (c *viewCount) View() (View, error) {
+	c.views++
+	return c.Storage.View()
+}
+
+// The reads after a conflict, a BuildAgain, and the snapshot of a run alone
+// confirm the leadership too: on a node that cannot confirm it, each fails
+// with LEADER_UNAVAILABLE and opens no view.
+func TestTheReadsAfterAConflictConfirmTheLeadership(t *testing.T) {
+	e := newEnv(t, true)
+	l := e.start(t, &fixedClock{t0})
+	batch(t, l, step(createIDs))
+	batch(t, l, step(insert1))
+	tx := begin(t, l)
+	defer func() {
+		if err := tx.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	seen := mustReadLSN(t, l.journal)
+	views := &viewCount{Storage: l.storage}
+	l.storage = views
+	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
+
+	b := &batchRun{req: newRequest(t.Context(), tenant.ID{}), seen: seen}
+	_, err := l.runAloneBatch(t.Context(), b)
+	wantReason(t, "a run alone", err, reasons.LeaderUnavailable)
+	wantReason(t, "the failure of a long batch", l.failLong(t.Context(), b, shortBatch), reasons.LeaderUnavailable)
+	wantReason(t, "the failure of a batch that conflicted on a SHARED table", l.failSharedConflict(t.Context(), b), reasons.LeaderUnavailable)
+	wantReason(t, "the recheck of an interactive transaction that conflicted", l.conflicted(t.Context(), nil, conflictError{last: seen}), reasons.LeaderUnavailable)
+	_, err = l.buildAgain(t.Context(), tx, commitrequest.Request{}, seen)
+	wantReason(t, "a BuildAgain", err, reasons.LeaderUnavailable)
+	if views.views != 0 {
+		t.Fatalf("the reads of a node that cannot confirm its leadership opened %d views, want none", views.views)
+	}
+}
+
+// A removal step that cannot confirm the leadership leaves the count of the
+// records as it was, and the commits after it change that count.
+func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
+	metrics := newRecordedMetrics()
+	e := newEnv(t, true)
+	l, err := startOn(t.Context(), e.log, e.machine.Views(), &fixedClock{t0}, metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch(t, l, step(createIDs))
+	k, _ := interactiveKey("k1", "r")
+	if err := commitWith(t, l, k, step(insert1)); err != nil {
+		t.Fatal(err)
+	}
+	key1, err := recordKey(tenant.ID{}, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	size1 := recordSize(key1, []byte("r"))
+	wantRecords(t, metrics, 1, size1)
+
+	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
+	if _, err := l.Removal(func() {}).Step(t.Context()); err != nil {
+		t.Fatalf("a removal step that cannot confirm the leadership = %v, want nil", err)
+	}
+	wantRecords(t, metrics, 1, size1)
+
+	e.log.readErr = nil
+	k, _ = interactiveKey("k2", "r")
+	if err := commitWith(t, l, k, step(insert2)); err != nil {
+		t.Fatal(err)
+	}
+	key2, err := recordKey(tenant.ID{}, "k2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRecords(t, metrics, 2, size1+recordSize(key2, []byte("r")))
 }

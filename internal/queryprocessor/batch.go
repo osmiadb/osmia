@@ -346,11 +346,7 @@ func (b *batchRun) part(step int) (field reasons.MetadataField, index int, kind 
 // errConflict when the batch conflicts, and then keeps in b the
 // preconditions of the run and the LSN to read from.
 func (p *Processor) runConcurrent(ctx context.Context, b *batchRun) ([]exec.Result, error) {
-	lsn, err := p.readLSN(ctx)
-	if err != nil {
-		return nil, err
-	}
-	s, err := p.snapshot(ctx, max(lsn, b.seen), false)
+	s, err := p.confirmedSnapshot(ctx, b.seen)
 	if err != nil {
 		return nil, err
 	}
@@ -439,11 +435,17 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 				return nil, err
 			}
 		}
+		// The leadership is confirmed before the run alone, which stops
+		// every other commit while it lasts.
+		confirmed, err := p.readLSN(ctx)
+		if err != nil {
+			return nil, err
+		}
 		alone, err := p.adj.Alone(ctx)
 		if err != nil {
 			return nil, err
 		}
-		s, err := p.snapshot(ctx, alone.LSN(), true)
+		s, err := p.snapshot(ctx, max(confirmed, alone.LSN()), true)
 		if err != nil {
 			alone.End()
 			return nil, err

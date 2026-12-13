@@ -1973,6 +1973,62 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 	}
 }
 
+// walkDeletingBoundaries pages through the paginated query sql with params
+// by pages of 2 rows, forward and then backward, and deletes the boundary
+// row of a page with del after it read the page, at random by r. The walk
+// forward gives each row that the reference query ref gave before the walk,
+// once, in its order: a row that del deleted after its page still came on
+// its page. The walk backward from the last page gives each row before the
+// last page that ref gives when it starts, in its order.
+func walkDeletingBoundaries(t *testing.T, p *queryprocessor.Processor, sql string, params queryprocessor.ParamMap, ref string, r *rand.Rand, del func(id int64)) {
+	t.Helper()
+	page := func(tok string) (rows [][]types.Value, next, prev string) {
+		sink := &querySink{}
+		toks, err := p.QueryPage(t.Context(), tenant.ID{}, sql, params, 2, tok, sink)
+		if err != nil {
+			t.Fatalf("page of %q after a deletion: %v", sql, err)
+		}
+		return sink.rows, toks.Next, toks.Prev
+	}
+	want := runUnpaginated(t, p, ref)
+	var got, last [][]types.Value
+	var prev string
+	for tok := ""; ; {
+		rows, next, pv := page(tok)
+		got, last, prev = append(got, rows...), rows, pv
+		if next == "" {
+			break
+		}
+		if len(rows) > 0 && r.IntN(2) == 0 {
+			del(rows[len(rows)-1][0].AsInt64())
+		}
+		tok = next
+	}
+	assertRowsEqual(t, sql+" [forward, deleted boundaries]", got, want)
+	if prev == "" || len(last) == 0 {
+		return
+	}
+	before := runUnpaginated(t, p, ref)
+	end := slices.IndexFunc(before, func(row []types.Value) bool { return row[0].AsInt64() == last[0][0].AsInt64() })
+	if end < 0 {
+		t.Fatalf("%q: the first row of the last page is not in the rows of %q", sql, ref)
+	}
+	var pages [][][]types.Value
+	for tok := prev; tok != ""; {
+		rows, _, pv := page(tok)
+		pages = append(pages, rows)
+		if len(rows) > 0 && r.IntN(2) == 0 {
+			del(rows[0][0].AsInt64())
+		}
+		tok = pv
+	}
+	var back [][]types.Value
+	for i := len(pages) - 1; i >= 0; i-- {
+		back = append(back, pages[i]...)
+	}
+	assertRowsEqual(t, sql+" [backward, deleted boundaries]", back, before[:end])
+}
+
 // sortParam returns the parameters of a SwitchCase that send the label, or
 // that omit $sort when label is empty.
 func sortParam(label string) queryprocessor.ParamMap {
@@ -2023,7 +2079,8 @@ func switchBranchOrders(t *testing.T, p *queryprocessor.Processor, sql, label st
 // direction of its last item. So do the table with indexes, where some
 // branches read in the order of a key, and the table without, where every
 // branch sorts. A walk whose boundary rows another statement deletes between
-// pages still gives each row once, in the order of the reference.
+// pages still gives each row once, in the order of the reference, forward
+// and backward, on either table.
 func TestOrderBySwitchPaginationEquivalence(t *testing.T) {
 	p := openInMemoryProcessor(t)
 	mustExec := func(sqls ...string) {
@@ -2075,27 +2132,17 @@ func TestOrderBySwitchPaginationEquivalence(t *testing.T) {
 				}
 			}
 		}
-		sc := querygen.NewSwitchCase(r)
-		label := sc.Labels[r.IntN(len(sc.Labels))]
-		want := runUnpaginated(t, p, sc.Refs[label])
-		var got [][]types.Value
-		for tok := ""; ; {
-			sink := &querySink{}
-			toks, err := p.QueryPage(t.Context(), tenant.ID{}, sc.Indexed, sortParam(label), 2, tok, sink)
-			if err != nil {
-				t.Fatalf("page of %q after a deletion: %v", sc.Indexed, err)
+		for _, plain := range []bool{false, true} {
+			sc := querygen.NewSwitchCase(r)
+			sql := sc.Indexed
+			if plain {
+				sql = sc.Plain
 			}
-			got = append(got, sink.rows...)
-			if toks.Next == "" {
-				break
-			}
-			if last := sink.rows; len(last) > 0 && r.IntN(2) == 0 {
-				id := last[len(last)-1][0].AsInt64()
+			label := sc.Labels[r.IntN(len(sc.Labels))]
+			walkDeletingBoundaries(t, p, sql, sortParam(label), sc.Refs[label], r, func(id int64) {
 				mustExec(fmt.Sprintf("DELETE FROM sw_indexed WHERE id = %d", id), fmt.Sprintf("DELETE FROM sw_plain WHERE id = %d", id))
-			}
-			tok = toks.Next
+			})
 		}
-		assertRowsEqual(t, sc.Indexed+" [deleted boundaries]", got, want)
 		mustExec("DROP TABLE sw_indexed")
 		mustExec("DROP TABLE sw_plain")
 	}

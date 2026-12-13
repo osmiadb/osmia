@@ -198,11 +198,8 @@ func TestNonNullShortCircuitExec(t *testing.T) {
 			t.Fatal(uerr)
 		}
 		md := d.(*errdetails.ErrorInfo).GetMetadata()
-		if _, hasTable := md["table"]; hasTable {
-			t.Errorf("non_null NOT_NULL_VIOLATION has unexpected table metadata: %v", md)
-		}
-		if _, hasCol := md["column"]; hasCol {
-			t.Errorf("non_null NOT_NULL_VIOLATION has unexpected column metadata: %v", md)
+		if len(md) > 0 {
+			t.Errorf("non_null NOT_NULL_VIOLATION has metadata %v, want none: it names no object and no column", md)
 		}
 	}
 }

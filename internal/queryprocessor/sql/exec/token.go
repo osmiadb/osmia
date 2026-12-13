@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
+	"maps"
 	"math"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -44,6 +46,9 @@ const (
 	valTagArray
 	valTagStruct
 	valTagMap
+	// valTagOmitted is a named parameter that the request omits, apart from
+	// NULL and from the empty STRING.
+	valTagOmitted
 )
 
 // PageRequest holds the pagination options of a statement execution.
@@ -74,6 +79,40 @@ type decodedPageToken struct {
 // (or EXPLAIN <SELECT>, stripping the leading EXPLAIN), its typed parameter
 // values, and its tenant scope (hasTenant, tenant).
 func QueryFingerprint(sql string, parsed *syntax.Parsed, params []types.Value, tn tenant.ID) [sha256.Size]byte {
+	buf := []byte{0xff}
+	buf = binary.AppendUvarint(buf, uint64(len(params)))
+	for _, v := range params {
+		buf = appendTypedValue(buf, v)
+	}
+	return fingerprint(sql, parsed, buf, tn)
+}
+
+// NamedQueryFingerprint computes the fingerprint of a parsed SELECT, as
+// QueryFingerprint does, with the named parameters params of the request:
+// each name with its state and value, in the UTF-8 byte order of the names,
+// so the order of the map does not count. An omitted parameter, NULL, and
+// the empty STRING each give other bytes.
+func NamedQueryFingerprint(sql string, parsed *syntax.Parsed, params map[string]bind.ParamSlot, tn tenant.ID) [sha256.Size]byte {
+	buf := []byte{0xfe}
+	buf = binary.AppendUvarint(buf, uint64(len(params)))
+	for _, name := range slices.Sorted(maps.Keys(params)) {
+		buf = binary.AppendUvarint(buf, uint64(len(name)))
+		buf = append(buf, name...)
+		switch slot := params[name]; slot.State {
+		case bind.ParamOmitted:
+			buf = append(buf, valTagOmitted)
+		case bind.ParamNull:
+			buf = append(buf, valTagNull)
+		case bind.ParamValue:
+			buf = appendTypedValue(buf, slot.Value)
+		}
+	}
+	return fingerprint(sql, parsed, buf, tn)
+}
+
+// fingerprint returns the SHA-256 of the canonical text of the query of
+// parsed, the encoded parameters params, and the tenant scope tn.
+func fingerprint(sql string, parsed *syntax.Parsed, params []byte, tn tenant.ID) [sha256.Size]byte {
 	stmt := parsed.Statement
 	if ex, ok := stmt.(*syntax.Explain); ok {
 		stmt = ex.Statement
@@ -85,12 +124,7 @@ func QueryFingerprint(sql string, parsed *syntax.Parsed, params []types.Value, t
 	if q != nil {
 		syntax.WriteCanonicalQuery(h, sql, q)
 	}
-	var buf []byte
-	buf = append(buf, 0xff)
-	buf = binary.AppendUvarint(buf, uint64(len(params)))
-	for _, v := range params {
-		buf = appendTypedValue(buf, v)
-	}
+	buf := params
 	if id, ok := tn.Get(); ok {
 		buf = append(buf, 1)
 		buf = binary.AppendUvarint(buf, uint64(len(id)))

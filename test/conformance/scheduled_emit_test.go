@@ -412,7 +412,7 @@ func TestACancelByNameConflictsWithTheEventBecomingVisible(t *testing.T) {
 		advance(time.Minute)
 		checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows("soon"))
 		wantError(t, "CommitTx after the event became visible", a.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			map[string]string{"objectType": "stream", "objectName": "public.ev", "keyType": "EVENT_NAME"})
+			map[string]string{"objectType": "STREAM", "objectName": "public.ev", "keyType": "EVENT_NAME"})
 		checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows("soon"))
 
 		b := cl.begin(t, &osmiav1.BeginTx{})

@@ -8,14 +8,18 @@ import (
 // dead_letters(<consumer>) reads the DLQ of a Consumer. A read of every
 // tenant, which a Query without a tenant ID makes, reads the DLQ of each
 // tenant, unless WHERE has the term tenant IS NULL or tenant = <value>, as
-// a read of a Stream does: the read is then a read of one tenant. EXPLAIN
-// shows no row for it, as for scheduled_events(), so its reads have no
-// source, and a conflict on them names no read.
+// a read of a Stream does: the read is then a read of one tenant. Its row of
+// EXPLAIN names the Consumer, with the key DEAD_LETTERED_AT.
+
+// The names of the columns of the events of a DLQ that narrow its read.
+const deadLetteredAtName = "dead_lettered_at"
 
 // DeadLetterScan gives the events of the DLQ of a Consumer, each with the
 // columns of catalog.DeadLetterColumns.
 type DeadLetterScan struct {
 	Source bind.DeadLetters
+	// At is the offset of the item in the text of the statement.
+	At int
 	// Pinned is true when WHERE makes a read of every tenant a read of one
 	// tenant: of the events with no tenant when TenantNull is true, and
 	// else of the tenant of the value of Tenant.
@@ -31,13 +35,30 @@ func (*DeadLetterScan) Inputs() []Node { return nil }
 func (*DeadLetterScan) Width() int { return len(catalog.DeadLetterColumns()) }
 
 func init() {
-	registerSource(func(s *bind.DeadLetters, _ bind.FromItem, at Place, ctx fromContext) Node {
-		scan := &DeadLetterScan{Source: *s}
+	registerSource(func(s *bind.DeadLetters, item bind.FromItem, at Place, ctx fromContext) Node {
+		scan := &DeadLetterScan{Source: *s, At: item.At}
 		if s.Every {
 			scan.Pinned, scan.TenantNull, scan.Tenant = pinnedTenant(terms(ctx.where), at)
 		}
 		return scan
 	})
+}
+
+// ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
+// A scan is the source of its reads.
+func (s *DeadLetterScan) ReadName() catalog.ReadName {
+	n := deadLetterReadName(s.Source)
+	n.Path = s.Source.As
+	if s.Pinned {
+		n.RangeColumns = append(n.RangeColumns, tenantName)
+	}
+	return n
+}
+
+// deadLetterReadName returns the name of a read of the DLQ d, with no range
+// and no path.
+func deadLetterReadName(d bind.DeadLetters) catalog.ReadName {
+	return catalog.ReadName{ObjectType: catalog.ObjectConsumer, Schema: d.Schema, Object: d.Object, KeyType: catalog.KeyTypeDeadLetteredAt}
 }
 
 // DeadLetterPage is the read of the events of a DLQ by a paginated SELECT,
@@ -96,7 +117,7 @@ func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
 // the keys of the DLQ of the Consumer of one tenant, in the order of
 // dead_lettered_at and then of event_id, which the terms of WHERE that
 // compare dead_lettered_at with a value fixed for the statement narrow.
-// EXPLAIN shows no row for it, as for a read of dead_letters().
+// EXPLAIN shows its row as for a read of dead_letters(), without a path.
 type DeadLetterMatch struct {
 	bind.DeadLetterMatch
 	// Lower and Upper bound dead_lettered_at.
@@ -118,6 +139,16 @@ type DeleteDeadLetters struct {
 
 func (*RedriveConsumer) planned()   {}
 func (*DeleteDeadLetters) planned() {}
+
+// ReadName returns the name of the read of m, as EXPLAIN shows it. The match
+// is the source of its reads.
+func (m *DeadLetterMatch) ReadName() catalog.ReadName {
+	n := deadLetterReadName(m.Source)
+	if len(m.Lower)+len(m.Upper) > 0 {
+		n.RangeColumns = []string{deadLetteredAtName}
+	}
+	return n
+}
 
 // deadLetterMatch returns the read of the bound match m.
 func deadLetterMatch(m bind.DeadLetterMatch) DeadLetterMatch {

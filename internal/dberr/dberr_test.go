@@ -15,7 +15,7 @@ import (
 
 func TestWireHasTheCodeTheMessageAndErrorInfo(t *testing.T) {
 	ce := New(reasons.ObjectNotFound, "table app.users does not exist",
-		Field(reasons.MetadataObjectType, "table"), Field(reasons.MetadataObjectName, "app.users")).Wire("t")
+		Field(reasons.MetadataObjectType, "TABLE"), Field(reasons.MetadataObjectName, "app.users")).Wire("t")
 	if ce.Code() != connect.CodeNotFound || ce.Message() != "table app.users does not exist" {
 		t.Errorf("Wire = %v, want NOT_FOUND with the message", ce)
 	}
@@ -28,7 +28,7 @@ func TestWireHasTheCodeTheMessageAndErrorInfo(t *testing.T) {
 	}
 	info, ok := m.(*errdetails.ErrorInfo)
 	if !ok || info.GetReason() != "OBJECT_NOT_FOUND" || info.GetDomain() != "osmiadb" ||
-		info.GetMetadata()["objectType"] != "table" || info.GetMetadata()["objectName"] != "app.users" {
+		info.GetMetadata()["objectType"] != "TABLE" || info.GetMetadata()["objectName"] != "app.users" {
 		t.Errorf("the detail is %v, want ErrorInfo of OBJECT_NOT_FOUND with the metadata", m)
 	}
 }
@@ -68,7 +68,7 @@ func size(t *testing.T, ce *connect.Error) int {
 func TestWireCutsALongMessageToTheLimit(t *testing.T) {
 	name := strings.Repeat("é", MaxBytes)
 	ce := New(reasons.ObjectNotFound, "table "+name+" does not exist",
-		Field(reasons.MetadataObjectType, "table"), Field(reasons.MetadataObjectName, "app.users")).Wire("t")
+		Field(reasons.MetadataObjectType, "TABLE"), Field(reasons.MetadataObjectName, "app.users")).Wire("t")
 	if got := size(t, ce); got > MaxBytes || got < MaxBytes-len("é")-len(ellipsis) {
 		t.Errorf("the error has %d bytes, want at most %d and close to it", got, MaxBytes)
 	}
@@ -87,7 +87,7 @@ func TestWireCutsALongMessageToTheLimit(t *testing.T) {
 func TestWireCutsTheMetadataOnlyWhenItAloneExceedsTheLimit(t *testing.T) {
 	long := strings.Repeat("a", MaxBytes)
 	ce := New(reasons.ObjectNotFound, "the object does not exist",
-		Field(reasons.MetadataObjectType, "table"), Field(reasons.MetadataObjectName, long)).Wire("t")
+		Field(reasons.MetadataObjectType, "TABLE"), Field(reasons.MetadataObjectName, long)).Wire("t")
 	if got := size(t, ce); got > MaxBytes {
 		t.Errorf("the error has %d bytes, want at most %d", got, MaxBytes)
 	}
@@ -120,11 +120,11 @@ func metadata(t *testing.T, ce *connect.Error) map[string]string {
 }
 
 func TestWithAddsFieldsToACopy(t *testing.T) {
-	e := New(reasons.ObjectNotFound, "table t does not exist", Field(reasons.MetadataObjectType, "table"))
+	e := New(reasons.ObjectNotFound, "table t does not exist", Field(reasons.MetadataObjectType, "TABLE"))
 	a := e.With(Field(reasons.MetadataStepIndex, "1"))
 	b := e.With(Field(reasons.MetadataStepIndex, "2"))
-	if got := metadata(t, a.Wire("t")); got["objectType"] != "table" || got["stepIndex"] != "1" || a.Reason() != reasons.ObjectNotFound || a.Error() != e.Error() {
-		t.Errorf("With(stepIndex=1) has the metadata %v, want objectType=table and stepIndex=1 with the reason and the message of e", got)
+	if got := metadata(t, a.Wire("t")); got["objectType"] != "TABLE" || got["stepIndex"] != "1" || a.Reason() != reasons.ObjectNotFound || a.Error() != e.Error() {
+		t.Errorf("With(stepIndex=1) has the metadata %v, want objectType=TABLE and stepIndex=1 with the reason and the message of e", got)
 	}
 	if got := metadata(t, b.Wire("t")); got["stepIndex"] != "2" {
 		t.Errorf("a second With has the metadata %v, want stepIndex=2", got)
@@ -147,5 +147,21 @@ func TestWithinPrefixesTheMessageAndKeepsTheRest(t *testing.T) {
 	}
 	if e.Error() != "a value is too large" {
 		t.Errorf("e has the message %q after Within, want its own", e.Error())
+	}
+}
+
+func TestWireTurnsAValueOutsideTheListOfAFieldIntoInternal(t *testing.T) {
+	for _, v := range []string{"table", "TABLES", ""} {
+		ce := New(reasons.ObjectNotFound, "the table app.users does not exist",
+			Field(reasons.MetadataObjectType, v), Field(reasons.MetadataObjectName, "app.users")).Wire("t")
+		if ce.Code() != connect.CodeInternal || strings.Contains(ce.Message(), "app.users") {
+			t.Errorf("Wire with objectType %q = %v, want INTERNAL without the message", v, ce)
+		}
+	}
+	for _, v := range reasons.MetadataObjectType.Values() {
+		ce := New(reasons.ObjectNotFound, "m", Field(reasons.MetadataObjectType, v)).Wire("t")
+		if ce.Code() != connect.CodeNotFound {
+			t.Errorf("Wire with objectType %q = %v, want NOT_FOUND", v, ce)
+		}
 	}
 }

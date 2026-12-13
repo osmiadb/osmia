@@ -2,6 +2,7 @@
 package dberr
 
 import (
+	"fmt"
 	"slices"
 	"unicode/utf8"
 
@@ -86,6 +87,9 @@ func (e *Error) Wire(traceID string) *connect.Error {
 	if e.err.Reason() == "" {
 		return connect.NewError(e.err.Code(), cut(message, MaxBytes))
 	}
+	if err := checkValues(e.metadata); err != nil {
+		return Internal(err).Wire(traceID)
+	}
 	metadata := fit(e.metadata)
 	used := 0
 	for k, v := range metadata {
@@ -102,6 +106,18 @@ func (e *Error) Wire(traceID string) *connect.Error {
 		return Internal(err).Wire(traceID)
 	}
 	return ce.WithDetail(d)
+}
+
+// checkValues fails when a field of the list of the values of the field
+// has a value that is not in that list. Such a value is a defect in the DB: a
+// client compares the value with the list.
+func checkValues(fields []FieldValue) error {
+	for _, f := range fields {
+		if vs := f.field.Values(); vs != nil && !slices.Contains(vs, f.value) {
+			return fmt.Errorf("the metadata field %s has the value %q, which is not in its list", f.field.Name(), f.value)
+		}
+	}
+	return nil
 }
 
 // fit returns the metadata as a map. When the keys and the values exceed

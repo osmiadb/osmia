@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -34,7 +35,7 @@ func checkRow(t bind.Table, row []types.Value, env *bind.Env) error {
 			//msgcheck:allow the message and the metadata hold the names of a table and of a constraint, which the rule allows
 			return dberr.New(reasons.CheckViolation, fmt.Sprintf("a row of the table %s breaks the CHECK constraint %s", t.Name, c.Name),
 				//msgcheck:allow the name of a table is allowed in an error
-				dberr.Field(reasons.MetadataTable, t.Name),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
 				//msgcheck:allow the name of a constraint is allowed in an error
 				dberr.Field(reasons.MetadataConstraint, c.Name))
 		}

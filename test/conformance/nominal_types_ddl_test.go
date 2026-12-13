@@ -87,23 +87,23 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				cl.execDDLFails(t, failure{
 					code:     connect.CodeAlreadyExists,
 					reason:   "OBJECT_ALREADY_EXISTS",
-					metadata: map[string]string{"objectType": "type", "objectName": "public." + name},
+					metadata: map[string]string{"objectType": "TYPE", "objectName": "public." + name},
 				}, sqlStep("CREATE TYPE "+name+" AS INT64"))
 			}
 			cl.execDDLFails(t, failure{
 				code:     connect.CodeAlreadyExists,
 				reason:   "OBJECT_ALREADY_EXISTS",
-				metadata: map[string]string{"objectType": "table", "objectName": "public.t_i64"},
+				metadata: map[string]string{"objectType": "TABLE", "objectName": "public.t_i64"},
 			}, sqlStep("CREATE TABLE t_i64 (id INT64, PRIMARY KEY (id))"))
 			cl.execDDLFails(t, failure{
 				code:     connect.CodeAlreadyExists,
 				reason:   "OBJECT_ALREADY_EXISTS",
-				metadata: map[string]string{"objectType": "stream", "objectName": "public.t_i64"},
+				metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t_i64"},
 			}, sqlStep("CREATE STREAM t_i64"))
 			cl.execDDLFails(t, failure{
 				code:     connect.CodeAlreadyExists,
 				reason:   "OBJECT_ALREADY_EXISTS",
-				metadata: map[string]string{"objectType": "consumer", "objectName": "public.t_i64"},
+				metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.t_i64"},
 			}, sqlStep("CREATE CONSUMER t_i64 ON existing_stream"))
 
 			// Tables using nominal types directly and inside Nullable, Array, Struct, Map,
@@ -128,19 +128,19 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 			for _, tc := range []struct {
 				typ, col string
 			}{
-				{"t_str", "nom_users.tid"},
-				{"t_i64", "nom_users.id"},
-				{"t_u64", "nom_users.opt"},
-				{"t_uuid", "nom_users.arr"},
-				{"t_dec", "nom_users.st"},
-				{"t_date", "nom_users.mp"},
-				{"t_bytes", "nom_users.mp"},
-				{"t_ts", "nom_events.at"},
+				{"t_str", "public.nom_users.tid"},
+				{"t_i64", "public.nom_users.id"},
+				{"t_u64", "public.nom_users.opt"},
+				{"t_uuid", "public.nom_users.arr"},
+				{"t_dec", "public.nom_users.st"},
+				{"t_date", "public.nom_users.mp"},
+				{"t_bytes", "public.nom_users.mp"},
+				{"t_ts", "public.nom_events.at"},
 			} {
 				want := failure{
 					code:     connect.CodeFailedPrecondition,
 					reason:   "DEPENDENTS_EXIST",
-					metadata: map[string]string{"objectType": "column", "objectName": tc.col},
+					metadata: map[string]string{"objectType": "COLUMN", "objectName": tc.col},
 				}
 				cl.execDDLFails(t, want, sqlStep("DROP TYPE "+tc.typ))
 				cl.execDDLFails(t, want, sqlStep("DROP TYPE "+tc.typ+" CASCADE"))
@@ -161,13 +161,13 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 			cl.execDDLFails(t, failure{
 				code:     connect.CodeFailedPrecondition,
 				reason:   "DEPENDENTS_EXIST",
-				metadata: map[string]string{"objectType": "schema", "objectName": "alpha"},
+				metadata: map[string]string{"objectType": "SCHEMA", "objectName": "alpha"},
 			}, sqlStep("DROP SCHEMA alpha"))
 			// DROP SCHEMA alpha CASCADE drops alpha.local_tbl first, then hits beta.remote_tbl on alpha.shared_id.
 			cl.execDDLFails(t, failure{
 				code:     connect.CodeFailedPrecondition,
 				reason:   "DEPENDENTS_EXIST",
-				metadata: map[string]string{"objectType": "column", "objectName": "remote_tbl.id"},
+				metadata: map[string]string{"objectType": "COLUMN", "objectName": "beta.remote_tbl.id"},
 			}, sqlStep("DROP SCHEMA alpha CASCADE"))
 			// Dropping beta.remote_tbl lets DROP SCHEMA alpha CASCADE drop alpha.local_tbl, alpha.local_id, alpha.shared_id, and alpha.
 			cl.execDDL(t, sqlStep("DROP TABLE beta.remote_tbl"), sqlStep("DROP SCHEMA alpha CASCADE"))
@@ -214,7 +214,7 @@ func TestNominalAlterColumnSameDDLTransaction(t *testing.T) {
 			linkMismatch := failure{
 				code:     connect.CodeFailedPrecondition,
 				reason:   "DEPENDENTS_EXIST",
-				metadata: map[string]string{"objectType": "link", "objectName": "children.parent"},
+				metadata: map[string]string{"objectType": "LINK", "objectName": "public.children.parent"},
 			}
 			cl.execDDLFails(t, linkMismatch, sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE org_id"))
 			cl.execDDLFails(t, linkMismatch, sqlStep("ALTER TABLE children ALTER COLUMN parent_id SET DATA TYPE org_id"))
@@ -290,7 +290,7 @@ func TestNominalInteractiveConflicts(t *testing.T) {
 			t.Fatalf("read-only tx commit across nominal SET DATA TYPE = %v, want success", got)
 		}
 		wantError(t, "write tx across nominal->base SET DATA TYPE", tx1.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			map[string]string{"objectType": "table", "objectName": "public.parents"})
+			map[string]string{"objectType": "TABLE", "objectName": "public.parents"})
 
 		// Interactive in-flight write reading a nominal column conflicts with DROP TYPE (objectType=type, objectName=public.org_id).
 		cl.execDDL(t,
@@ -306,7 +306,7 @@ func TestNominalInteractiveConflicts(t *testing.T) {
 			sqlStep("DROP TYPE org_id"),
 		)
 		wantError(t, "write tx across DROP TYPE", tx2.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			map[string]string{"objectType": "type", "objectName": "public.org_id"})
+			map[string]string{"objectType": "TYPE", "objectName": "public.org_id"})
 	}))
 }
 

@@ -192,7 +192,7 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 		{"ALTER TABLE items ADD COLUMN note STRING", s.tabs, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN note STRING", none, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN note STRING DEFAULT NULL", s.tabs, reasons.InvalidRequest, nil},
-		{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", s.tabs, reasons.ObjectAlreadyExists, map[string]string{"objectType": "column", "objectName": "items.name"}},
+		{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", s.tabs, reasons.ObjectAlreadyExists, map[string]string{"objectType": "COLUMN", "objectName": "public.items.name"}},
 		{"ALTER TABLE items ADD COLUMN _note Nullable(STRING)", s.tabs, reasons.InvalidValue, nil},
 		{"ALTER TABLE items ADD COLUMN Note Nullable(STRING)", s.tabs, reasons.InvalidValue, nil},
 		{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL now() SET NULL", s.tabs, reasons.Unimplemented, nil},
@@ -295,13 +295,13 @@ func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 		want reasons.Error
 		meta map[string]string
 	}{
-		{"ALTER TABLE items DROP COLUMN nope", reasons.ObjectNotFound, map[string]string{"objectType": "column", "objectName": "items.nope"}},
+		{"ALTER TABLE items DROP COLUMN nope", reasons.ObjectNotFound, map[string]string{"objectType": "COLUMN", "objectName": "public.items.nope"}},
 		{"ALTER TABLE items DROP COLUMN id", reasons.InvalidRequest, nil},
 		{"ALTER TABLE items DROP COLUMN org", reasons.InvalidRequest, nil},
-		{"ALTER TABLE items DROP COLUMN code", reasons.DependentsExist, map[string]string{"objectType": "constraint", "objectName": "items.code_key"}},
-		{"ALTER TABLE items DROP COLUMN name", reasons.DependentsExist, map[string]string{"objectType": "constraint", "objectName": "items.name_ok"}},
-		{"ALTER TABLE items DROP COLUMN qty", reasons.DependentsExist, map[string]string{"objectType": "column", "objectName": "items.total"}},
-		{"ALTER TABLE items DROP COLUMN tag_id", reasons.DependentsExist, map[string]string{"objectType": "link", "objectName": "items.tag"}},
+		{"ALTER TABLE items DROP COLUMN code", reasons.DependentsExist, map[string]string{"objectType": "CONSTRAINT", "objectName": "public.items.code_key"}},
+		{"ALTER TABLE items DROP COLUMN name", reasons.DependentsExist, map[string]string{"objectType": "CONSTRAINT", "objectName": "public.items.name_ok"}},
+		{"ALTER TABLE items DROP COLUMN qty", reasons.DependentsExist, map[string]string{"objectType": "COLUMN", "objectName": "public.items.total"}},
+		{"ALTER TABLE items DROP COLUMN tag_id", reasons.DependentsExist, map[string]string{"objectType": "LINK", "objectName": "public.items.tag"}},
 	} {
 		_, err := s.alter(c.sql)
 		wantError(t, c.sql, err, c.want, c.meta)
@@ -346,8 +346,8 @@ func TestRenameTableMovesTheNameAndTheNamesOfTheLinks(t *testing.T) {
 		meta map[string]string
 	}{
 		{"ALTER TABLE items RENAME TO Goods", reasons.InvalidValue, nil},
-		{"ALTER TABLE items RENAME TO lines", reasons.ObjectAlreadyExists, map[string]string{"objectType": "table", "objectName": "public.lines"}},
-		{"ALTER TABLE items RENAME TO items", reasons.ObjectAlreadyExists, map[string]string{"objectType": "table", "objectName": "public.items"}},
+		{"ALTER TABLE items RENAME TO lines", reasons.ObjectAlreadyExists, map[string]string{"objectType": "TABLE", "objectName": "public.lines"}},
+		{"ALTER TABLE items RENAME TO items", reasons.ObjectAlreadyExists, map[string]string{"objectType": "TABLE", "objectName": "public.items"}},
 	} {
 		_, err := s.alter(c.sql)
 		wantError(t, c.sql, err, c.want, c.meta)
@@ -396,8 +396,8 @@ func TestRenameColumnWritesTheNewNameIntoTheExpressions(t *testing.T) {
 		want reasons.Error
 		meta map[string]string
 	}{
-		{"ALTER TABLE items RENAME COLUMN nope TO n", reasons.ObjectNotFound, map[string]string{"objectType": "column", "objectName": "items.nope"}},
-		{"ALTER TABLE items RENAME COLUMN qty TO total", reasons.ObjectAlreadyExists, map[string]string{"objectType": "column", "objectName": "items.total"}},
+		{"ALTER TABLE items RENAME COLUMN nope TO n", reasons.ObjectNotFound, map[string]string{"objectType": "COLUMN", "objectName": "public.items.nope"}},
+		{"ALTER TABLE items RENAME COLUMN qty TO total", reasons.ObjectAlreadyExists, map[string]string{"objectType": "COLUMN", "objectName": "public.items.total"}},
 		{"ALTER TABLE items RENAME COLUMN qty TO _qty", reasons.InvalidValue, nil},
 	} {
 		_, err := s.alter(c.sql)
@@ -478,10 +478,10 @@ func TestDropIndexAndConstraintTakeAwayWhatTheyName(t *testing.T) {
 		want reasons.Error
 		meta map[string]string
 	}{
-		{"ALTER TABLE items DROP INDEX (code)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "items.code"}},
-		{"ALTER TABLE items DROP INDEX (tag_id)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "items.tag_id"}},
-		{"ALTER TABLE items DROP INDEX (nope)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "items.nope"}},
-		{"ALTER TABLE items DROP CONSTRAINT nope", reasons.ObjectNotFound, map[string]string{"objectType": "constraint", "objectName": "items.nope"}},
+		{"ALTER TABLE items DROP INDEX (code)", reasons.ObjectNotFound, map[string]string{"objectType": "INDEX", "objectName": "public.items.code"}},
+		{"ALTER TABLE items DROP INDEX (tag_id)", reasons.ObjectNotFound, map[string]string{"objectType": "INDEX", "objectName": "public.items.tag_id"}},
+		{"ALTER TABLE items DROP INDEX (nope)", reasons.ObjectNotFound, map[string]string{"objectType": "INDEX", "objectName": "public.items.nope"}},
+		{"ALTER TABLE items DROP CONSTRAINT nope", reasons.ObjectNotFound, map[string]string{"objectType": "CONSTRAINT", "objectName": "public.items.nope"}},
 		{"ALTER TABLE items DROP CONSTRAINT _pkey", reasons.InvalidRequest, nil},
 	} {
 		_, err := s.alter(c.sql)

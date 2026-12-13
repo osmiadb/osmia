@@ -24,6 +24,22 @@ var explainColumns = func() []*osmiav1.Column {
 	return out
 }()
 
+// explainRow returns the row of EXPLAIN with the values vs of the columns
+// from object_type to path, and the values of a read that no OPTIONAL term
+// makes, that gives the order of no branch of ORDER BY SWITCH, and that gives
+// no page.
+func explainRow(vs ...*osmiav1.Value) *osmiav1.Row {
+	return values(append(vs, boolValue(false), nullValue(), nullValue())...)
+}
+
+// paged returns the row r of EXPLAIN of a read of the top level of a SELECT
+// with page_size > 0: key_ordered is ordered.
+func paged(r *osmiav1.Row, ordered bool) *osmiav1.Row {
+	vs := slices.Clone(r.GetValues())
+	vs[len(vs)-1] = boolValue(ordered)
+	return values(vs...)
+}
+
 // readOf returns the row of EXPLAIN of a read of the table public.table by
 // its primary key, whose range the columns of the key cols narrow. The
 // statement names the table with no alias.
@@ -38,7 +54,7 @@ func readAs(path, table string, cols ...string) *osmiav1.Row {
 	for i, c := range cols {
 		names[i] = stringValue(c)
 	}
-	return values(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(names...), stringValue(path))
+	return explainRow(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(names...), stringValue(path))
 }
 
 // EXPLAIN returns a row for each read of a table by its statement, in the
@@ -197,9 +213,9 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 				{sqlStep("EXPLAIN COMMIT"), invalid},
 				{sqlStep("EXPLAIN EXPLAIN SELECT * FROM orders"), invalid},
 				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = ?"), invalid},
-				{sqlStep("EXPLAIN SELECT * FROM nothing"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "public.nothing"}}},
+				{sqlStep("EXPLAIN SELECT * FROM nothing"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.nothing"}}},
 				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = ?", stringValue("1")), failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "40"}}},
-				{sqlStep("EXPLAIN REDRIVE CONSUMER c"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "consumer", "objectName": "public.c"}}},
+				{sqlStep("EXPLAIN REDRIVE CONSUMER c"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.c"}}},
 			} {
 				cl.fails(t, q.want, q.step)
 			}
@@ -790,4 +806,98 @@ func hundredths(t *testing.T, s string) int64 {
 		n = -n
 	}
 	return n
+}
+
+// explainedRead returns the metadata of TX_CONFLICT that names the read of
+// the row r of EXPLAIN: its object, its key, the columns that narrow its
+// range, and its path, without an item whose value is NULL.
+func explainedRead(r *osmiav1.Row) map[string]string {
+	v := r.GetValues()
+	m := map[string]string{"objectType": v[0].GetStringValue(), "objectName": v[1].GetStringValue() + "." + v[2].GetStringValue()}
+	for i, k := range map[int]string{3: "keyType", 4: "keyName", 6: "path"} {
+		if _, null := v[i].GetKind().(*osmiav1.Value_Null); !null {
+			m[k] = v[i].GetStringValue()
+		}
+	}
+	var cols []string
+	for _, c := range v[5].GetArrayValue().GetValues() {
+		cols = append(cols, c.GetStringValue())
+	}
+	m["rangeColumns"] = strings.Join(cols, ",")
+	return m
+}
+
+// The read of the events of a Stream and of its scheduled events each have
+// one row of EXPLAIN, and a conflict on the read names it with the items of
+// that row: the Stream, the key EVENT_SEQ or VISIBLE_AT, the columns that
+// narrow the range, and the path.
+func TestExplainNamesTheReadsOfAStreamAsTheirConflictsDo(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
+		for i, tc := range []struct{ read, write string }{
+			{"SELECT seq FROM %s AS e WHERE seq >= 1", "EMIT INTO %s TYPE 'e' PAYLOAD X''"},
+			{"SELECT seq FROM %s WHERE emitted_at >= NOW()", "EMIT INTO %s TYPE 'e' PAYLOAD X''"},
+			{"SELECT seq FROM scheduled_events(%s) AS s", "EMIT INTO %s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"},
+			{"SELECT seq FROM scheduled_events(%s)", "EMIT INTO %s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"},
+		} {
+			stream := "ev" + strconv.Itoa(i)
+			cl.execDDL(t, sqlStep("CREATE STREAM "+stream))
+			read := strings.Replace(tc.read, "%s", stream, 1)
+			a := cl.begin(t, &osmiav1.BeginTx{})
+			rows := a.run(t, sqlStep("EXPLAIN "+read)).GetRows().GetRows()
+			if len(rows) != 1 {
+				t.Fatalf("EXPLAIN %s has the rows %v, want one", read, rows)
+			}
+			a.run(t, sqlStep(read))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			cl.emitIn(t, "", sqlStep(strings.Replace(tc.write, "%s", stream, 1)))
+			wantError(t, "the commit after a conflict on "+read, a.commit(t), connect.CodeAborted, "TX_CONFLICT", explainedRead(rows[0]))
+		}
+	}))
+}
+
+// EXPLAIN <SELECT> with page_size > 0 shows in key_ordered whether the read
+// of the top level of the SELECT gives the rows in the order of its key,
+// and stops at the end of a page, or reads every row that matches. A path
+// that the SELECT reads has NULL, and so has each read of EXPLAIN without
+// page_size.
+func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the test sends EXPLAIN with page_size by Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE owners (id INT64, name STRING, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE pets (id INT64, owner INT64, name STRING, PRIMARY KEY (id), LINK owner_link (owner) TO owners)"),
+			)
+			for _, tc := range []struct {
+				sql  string
+				want []*osmiav1.Row
+			}{
+				{"SELECT id FROM pets ORDER BY id", []*osmiav1.Row{paged(readOf("pets"), true)}},
+				{"SELECT id FROM pets ORDER BY id DESC", []*osmiav1.Row{paged(readOf("pets"), true)}},
+				{"SELECT id FROM pets ORDER BY name", []*osmiav1.Row{paged(readOf("pets"), false)}},
+				{"SELECT p.id, p.owner_link.name AS o FROM pets AS p ORDER BY p.id", []*osmiav1.Row{paged(readAs("p", "pets"), true), readAs("p.owner_link", "owners", "id")}},
+			} {
+				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, PageSize: 1})
+				if out.code != 0 {
+					t.Fatalf("EXPLAIN %s with page_size = 1 = %+v", tc.sql, out)
+				}
+				checkRowSet(t, "EXPLAIN "+tc.sql+" with page_size = 1", res.GetColumns(), res.GetRows(), explainColumns, tc.want, true)
+				unpaged := make([]*osmiav1.Row, len(tc.want))
+				for i, r := range tc.want {
+					unpaged[i] = paged(r, false)
+					unpaged[i].Values[len(r.GetValues())-1] = nullValue()
+				}
+				cl.checkQueryIn(t, "", "EXPLAIN "+tc.sql, explainColumns, unpaged, true)
+			}
+		},
+	})
 }

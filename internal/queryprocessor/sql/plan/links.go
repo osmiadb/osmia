@@ -54,13 +54,13 @@ func checkReads(p Plan) []Read {
 			if updateTargets != nil && !setsTenant && !slices.ContainsFunc(target.Columns, func(pos int) bool { return slices.Contains(updateTargets, pos) }) {
 				continue
 			}
-			reads = append(reads, Read{ObjectType: "TABLE", ReadName: target.ReadName(), Check: true})
+			reads = append(reads, Read{ReadName: target.ReadName(), Check: true})
 		}
 	}
 	if removes {
 		for i := range t.Links.TableIncoming {
 			for _, rn := range t.Links.TableIncoming[i].ReadNames() {
-				reads = append(reads, Read{ObjectType: "TABLE", ReadName: rn, Check: true})
+				reads = append(reads, Read{ReadName: rn, Check: true})
 			}
 		}
 	}

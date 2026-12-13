@@ -480,9 +480,9 @@ func argTypeOf(a sqltypes.Arg) argType {
 		var want expect
 		switch {
 		case k == types.Decimal:
-			want = expect{t: decimalType(0), compare: true}
+			want = expect{t: decimalType(0), compare: true, baseArg: true}
 		case !k.Composite():
-			want.t = types.Of(k)
+			want = expect{t: types.Of(k), baseArg: true}
 		}
 		return argType{
 			want:  func(types.Type) expect { return want },

@@ -42,7 +42,7 @@ func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 		}
 		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
 		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the type %s", nsName, full),
-			dberr.Field(reasons.MetadataObjectType, "type"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectNominalType),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full))
 	}
@@ -114,7 +114,7 @@ func nominalTypeDesc(name *syntax.ObjectName, c catalog.Reader) (*catalog.Nomina
 		return nil, 0, "", err
 	}
 	if !found || target.Kind != catalog.KindType {
-		return nil, 0, "", notFound("type", full)
+		return nil, 0, "", notFound(catalog.ObjectNominalType, full)
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {

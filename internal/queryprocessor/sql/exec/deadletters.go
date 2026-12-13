@@ -14,14 +14,14 @@ func init() { register((*run).deadLetterScan) }
 
 // deadLetterScan runs the DeadLetterScan n: it reads the events of the DLQ
 // of its Consumer, of the tenant that the value of its term of the tenant
-// gives for the row left, and passes each event as a row. The read has no
-// source, as EXPLAIN shows no row for it.
+// gives for the row left, and passes each event as a row. The read has the
+// scan as its source.
 func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types.Value, out emit) error {
 	every, kt, ok := deadLetterTenant(n, left, env)
 	if !ok {
 		return nil
 	}
-	err := access.ScanDeadLetters(r.tx, nil, r.acct, n.Source.DeadLetters, every, kt, func(values []types.Value) error {
+	err := access.ScanDeadLetters(r.tx, n, r.acct, n.Source.DeadLetters, every, kt, func(values []types.Value) error {
 		more, err := out(values, access.ValuesSize(values))
 		switch {
 		case err != nil:
@@ -83,7 +83,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 	d := dp.Scan.Source.DeadLetters
 	if pp.KeyOrder == plan.NoKeyOrder || every {
 		return r.runHeapPage(pp, func(fn func(row access.Row, size int) (bool, error)) error {
-			err := access.ScanDeadLetters(r.tx, nil, r.acct, d, every, kt, func(values []types.Value) error {
+			err := access.ScanDeadLetters(r.tx, dp.Scan, r.acct, d, every, kt, func(values []types.Value) error {
 				ok, err := holds(pp.Where, values, env)
 				if err != nil || !ok {
 					return err
@@ -108,7 +108,7 @@ func (r *run) deadLetterSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPa
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanDeadLetterPage(r.tx, nil, r.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanDeadLetterPage(r.tx, dp.Scan, r.acct, d, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}

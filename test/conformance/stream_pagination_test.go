@@ -177,7 +177,7 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 			}
 			explain := "EXPLAIN SELECT type FROM ev WHERE tenant = 'acme' ORDER BY seq"
 			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: explain, PageSize: 1})
-			if out.code != 0 || !slices.EqualFunc(res.GetRows(), []*osmiav1.Row{streamRead("ev", "ev", "tenant")}, rowsEqual) || res.GetNextPageToken() != "" || res.GetPrevPageToken() != "" {
+			if out.code != 0 || !slices.EqualFunc(res.GetRows(), []*osmiav1.Row{paged(streamRead("ev", "ev", "tenant"), true)}, rowsEqual) || res.GetNextPageToken() != "" || res.GetPrevPageToken() != "" {
 				t.Errorf("Query of %s with page_size = %v, want its read and no page_token", explain, out)
 			}
 
@@ -341,7 +341,7 @@ func TestStreamPaginationConflictsOnlyInItsPage(t *testing.T) {
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
 		}
 		sql := "SELECT type FROM ev ORDER BY seq"
-		conflict := map[string]string{"objectType": "stream", "objectName": "public.ev", "rangeColumns": "", "path": "ev"}
+		conflict := map[string]string{"objectType": "STREAM", "objectName": "public.ev", "keyType": "EVENT_SEQ", "rangeColumns": "", "path": "ev"}
 		for i, tc := range []struct {
 			name  string
 			pages int

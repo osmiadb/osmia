@@ -404,7 +404,7 @@ func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.L
 		}
 		if !exists {
 			w.Close()
-			return nil, catalog.NotFound("consumer", qualifiedName)
+			return nil, catalog.NotFound(catalog.ObjectConsumer, qualifiedName)
 		}
 	}
 	return w, nil
@@ -439,7 +439,7 @@ func (n *Node) consumerNamed(name string) (*catalog.Consumer, string, logentry.L
 	}
 	defer func() { _ = v.Close() }()
 	get := catalog.Get(v.Get)
-	notFound := catalog.NotFound("consumer", qualified)
+	notFound := catalog.NotFound(catalog.ObjectConsumer, qualified)
 	ns, found, err := get.Name(catalog.NoNamespace, schema)
 	if err != nil {
 		return nil, "", 0, err
@@ -503,7 +503,7 @@ func (e *consumerEngine) drop(id uint64) error {
 	if !ok {
 		return nil
 	}
-	return sub.end(catalog.NotFound("consumer", sub.name))
+	return sub.end(catalog.NotFound(catalog.ObjectConsumer, sub.name))
 }
 
 // ready records that the Consumers ids can have events to deliver on sh.

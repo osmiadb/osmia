@@ -253,7 +253,7 @@ func TestConstraintsRefuseTheirViolations(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			notNull := failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.items", "column": "name"}}
+			notNull := failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.items", "column": "name"}}
 			for _, step := range []*osmiav1.SqlStep{
 				sqlStep("INSERT INTO items (id) VALUES (3)"),
 				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, NULL, NULL)"),
@@ -262,16 +262,16 @@ func TestConstraintsRefuseTheirViolations(t *testing.T) {
 			} {
 				cl.fails(t, notNull, sqlStep("INSERT INTO items (id, name, qty) VALUES (9, 'z', NULL)"), step)
 			}
-			unique := failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.items", "constraint": "_pkey"}}
+			unique := failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.items", "constraint": "_pkey"}}
 			for _, step := range []*osmiav1.SqlStep{
 				sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'c', NULL)"),
-				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, 'c', NULL), (3, 'd', NULL)"),
 				sqlStep("UPDATE items SET id = 2 WHERE id = 1"),
 				sqlStep("UPDATE items SET id = 5"),
 			} {
 				cl.fails(t, unique, sqlStep("INSERT INTO items (id, name, qty) VALUES (9, 'z', NULL)"), step)
 			}
-			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.named", "constraint": "named_key"}},
+			cl.fails(t, atRow(unique, 1), sqlStep("INSERT INTO items (id, name, qty) VALUES (9, 'z', NULL)"), sqlStep("INSERT INTO items (id, name, qty) VALUES (3, 'c', NULL), (3, 'd', NULL)"))
+			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.named", "constraint": "named_key"}},
 				sqlStep("INSERT INTO named (k) VALUES ('x')"))
 			cl.checkBoth(t, "SELECT * FROM items", nil, itemsColumns, []*osmiav1.Row{item(1, "a", nil), item(2, "b", ptr(1))}, false)
 		},

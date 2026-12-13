@@ -30,7 +30,7 @@ func uniqueMember(id int64, email, org string, n int64) *osmiav1.Row {
 // wantUniqueViolation is the failure of a statement that breaks the unique
 // constraint constraint of the table table.
 func wantUniqueViolation(table, constraint string) failure {
-	return failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": table, "constraint": constraint}}
+	return failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": table, "constraint": constraint}}
 }
 
 // A statement fails with UNIQUE_VIOLATION, with the table and the name of
@@ -63,7 +63,7 @@ func TestAUniqueConstraintKeepsItsColumnsUnique(t *testing.T) {
 			}{
 				{"INSERT INTO members (id, email, org, n) VALUES (4, 'a', 'p', 1)", email},
 				{"INSERT INTO members (id, email, org, n) VALUES (4, 'b', 'o', 1)", orgN},
-				{"INSERT INTO members (id, email, org, n) VALUES (4, 'b', 'p', 1), (5, 'b', 'q', 1)", email},
+				{"INSERT INTO members (id, email, org, n) VALUES (4, 'b', 'p', 1), (5, 'b', 'q', 1)", atRow(email, 1)},
 				{"UPDATE members SET email = 'a' WHERE id = 2", email},
 				{"UPDATE members SET n = 1", orgN},
 				{"INSERT INTO members (id, email, org, n) SELECT id + 10, email, 'p', n FROM members WHERE id = 1", email},
@@ -168,8 +168,8 @@ func TestCreateTableNamesAndChecksItsUniqueConstraints(t *testing.T) {
 				{"CREATE TABLE over (" + columns + ", CONSTRAINT _a_key UNIQUE (a))", invalidValue},
 				{"CREATE TABLE over (" + columns + ", CONSTRAINT Big UNIQUE (a))", invalidValue},
 				{"CREATE TABLE over (" + columns + ", CONSTRAINT " + strings.Repeat("k", 64) + " UNIQUE (a))", invalidValue},
-				{"CREATE TABLE over (" + columns + ", CONSTRAINT k UNIQUE (a), CONSTRAINT k UNIQUE (id))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "constraint", "objectName": "over.k"}}},
-				{"CREATE TABLE over (" + columns + ", UNIQUE (nope))", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "over.nope"}}},
+				{"CREATE TABLE over (" + columns + ", CONSTRAINT k UNIQUE (a), CONSTRAINT k UNIQUE (id))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "CONSTRAINT", "objectName": "public.over.k"}}},
+				{"CREATE TABLE over (" + columns + ", UNIQUE (nope))", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.over.nope"}}},
 				{"CREATE TABLE over (" + columns + ", UNIQUE (a, id, a))", invalid},
 				{"CREATE TABLE over (" + columns + ", UNIQUE (j))", invalid},
 				{"CREATE TABLE over (" + columns + ", UNIQUE (arr))", invalid},
@@ -211,7 +211,7 @@ func TestATableHasAtMost64UniqueConstraints(t *testing.T) {
 			cl.execDDL(t, sqlStep(create(64, "")))
 			cl.batch(t, sqlStep("INSERT INTO many (id, n) VALUES (1, 1)"))
 			got := cl.executeTx(t, sqlBatch("INSERT INTO many (id, n) VALUES (2, 1)"))
-			if got.code != connect.CodeAlreadyExists || got.reason != "UNIQUE_VIOLATION" || got.metadata["table"] != "public.many" || !strings.HasPrefix(got.metadata["constraint"], "_n_key") {
+			if got.code != connect.CodeAlreadyExists || got.reason != "UNIQUE_VIOLATION" || got.metadata["objectType"] != "TABLE" || got.metadata["objectName"] != "public.many" || !strings.HasPrefix(got.metadata["constraint"], "_n_key") {
 				t.Errorf("an INSERT of a value of n that a row has = %v, want UNIQUE_VIOLATION of a constraint _n_key...", got)
 			}
 		},

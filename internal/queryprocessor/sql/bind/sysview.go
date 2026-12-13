@@ -26,7 +26,7 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	object := name.Name.Name.Name
 	v, ok := systemviews.Lookup(object)
 	if !ok {
-		return nil, notFound("table", catalog.SystemName+"."+object)
+		return nil, notFound(catalog.ObjectTable, catalog.SystemName+"."+object)
 	}
 	if !catalog.SystemViewBuilt(v) {
 		return nil, notBuilt("this server does not build the view " + v.String())

@@ -194,7 +194,7 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 		failsWith(t, sql, err, reasons.InvalidRequest, nil)
 	}
 	_, err = c.alter(t, "ALTER TABLE t ALTER COLUMN nope SET DATA TYPE INT64")
-	failsWith(t, "SET DATA TYPE of a column that the table does not have", err, reasons.ObjectNotFound, map[string]string{"objectType": "column", "objectName": "t.nope"})
+	failsWith(t, "SET DATA TYPE of a column that the table does not have", err, reasons.ObjectNotFound, map[string]string{"objectType": "COLUMN", "objectName": "public.t.nope"})
 }
 
 // A column of the primary key, of TENANT KEY, or with AUTO_INCREMENT does not
@@ -214,7 +214,7 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 	c := newDDL(t,
 		"CREATE TABLE parents (id DECIMAL(12, 2), at TIMESTAMP, PRIMARY KEY (id))",
 		"CREATE TABLE kids (id INT64, parent_id DECIMAL(12, 2), PRIMARY KEY (id), LINK parent (parent_id) TO parents)")
-	meta := map[string]string{"objectType": "link", "objectName": "kids.parent"}
+	meta := map[string]string{"objectType": "LINK", "objectName": "public.kids.parent"}
 	_, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(18, 2)")
 	failsWith(t, "a wider key", err, reasons.DependentsExist, meta)
 	if _, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN at SET DATA TYPE TIMESTAMP('Asia/Tokyo')"); err != nil {
@@ -231,8 +231,8 @@ func TestSetDataTypeFailsWhenADependentBreaks(t *testing.T) {
 		sql  string
 		meta map[string]string
 	}{
-		{"ALTER TABLE t ALTER COLUMN n SET DATA TYPE INT64", map[string]string{"objectType": "column", "objectName": "t.n"}},
-		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP", map[string]string{"objectType": "constraint", "objectName": "t._at_check"}},
+		{"ALTER TABLE t ALTER COLUMN n SET DATA TYPE INT64", map[string]string{"objectType": "COLUMN", "objectName": "public.t.n"}},
+		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP", map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t._at_check"}},
 	} {
 		_, err := c.alter(t, tc.sql)
 		failsWith(t, tc.sql, err, reasons.DependentsExist, tc.meta)
@@ -307,7 +307,7 @@ func TestATimeZoneChangeFailsWhenAnExpressionReadsTheZone(t *testing.T) {
 			}
 			continue
 		}
-		failsWith(t, "CHECK ("+tc.check+")", err, reasons.DependentsExist, map[string]string{"objectType": "constraint", "objectName": "t.c"})
+		failsWith(t, "CHECK ("+tc.check+")", err, reasons.DependentsExist, map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t.c"})
 	}
 	for _, tc := range []struct {
 		column, alter string
@@ -329,7 +329,7 @@ func TestATimeZoneChangeFailsWhenAnExpressionReadsTheZone(t *testing.T) {
 			}
 			continue
 		}
-		failsWith(t, tc.column, err, reasons.DependentsExist, map[string]string{"objectType": "column", "objectName": "t.g"})
+		failsWith(t, tc.column, err, reasons.DependentsExist, map[string]string{"objectType": "COLUMN", "objectName": "public.t.g"})
 	}
 }
 
@@ -492,9 +492,9 @@ func TestTheFieldActionsFailWhenADependentBreaks(t *testing.T) {
 		sql  string
 		meta map[string]string
 	}{
-		{"ALTER TABLE t ALTER COLUMN s DROP FIELD a", map[string]string{"objectType": "column", "objectName": "t.g"}},
-		{"ALTER TABLE t ALTER COLUMN x DROP FIELD b", map[string]string{"objectType": "constraint", "objectName": "t.c"}},
-		{"ALTER TABLE t ALTER COLUMN d ADD FIELD z Nullable(INT64)", map[string]string{"objectType": "column", "objectName": "t.d"}},
+		{"ALTER TABLE t ALTER COLUMN s DROP FIELD a", map[string]string{"objectType": "COLUMN", "objectName": "public.t.g"}},
+		{"ALTER TABLE t ALTER COLUMN x DROP FIELD b", map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t.c"}},
+		{"ALTER TABLE t ALTER COLUMN d ADD FIELD z Nullable(INT64)", map[string]string{"objectType": "COLUMN", "objectName": "public.t.d"}},
 	} {
 		_, err := c.alter(t, tc.sql)
 		failsWith(t, tc.sql, err, reasons.DependentsExist, tc.meta)
@@ -554,13 +554,13 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		want   reasons.Error
 		meta   map[string]string
 	}{
-		{"ADD INDEX (nope)", reasons.ObjectNotFound, map[string]string{"objectType": "column", "objectName": "t.nope"}},
+		{"ADD INDEX (nope)", reasons.ObjectNotFound, map[string]string{"objectType": "COLUMN", "objectName": "public.t.nope"}},
 		{"ADD INDEX (n)", reasons.InvalidRequest, nil},
 		{"ADD INDEX (id)", reasons.InvalidRequest, nil},
-		{"ADD CONSTRAINT u UNIQUE (n)", reasons.ObjectAlreadyExists, map[string]string{"objectType": "constraint", "objectName": "t.u"}},
+		{"ADD CONSTRAINT u UNIQUE (n)", reasons.ObjectAlreadyExists, map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t.u"}},
 		{"ADD CHECK (nope > 0)", reasons.ObjectNotFound, nil},
-		{"REBUILD INDEX (k)", reasons.ObjectNotFound, map[string]string{"objectType": "index", "objectName": "t.k"}},
-		{"REBUILD CONSTRAINT nope", reasons.ObjectNotFound, map[string]string{"objectType": "constraint", "objectName": "t.nope"}},
+		{"REBUILD INDEX (k)", reasons.ObjectNotFound, map[string]string{"objectType": "INDEX", "objectName": "public.t.k"}},
+		{"REBUILD CONSTRAINT nope", reasons.ObjectNotFound, map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t.nope"}},
 		{"REBUILD CONSTRAINT positive", reasons.InvalidRequest, nil},
 		{"REBUILD CONSTRAINT _pkey", reasons.InvalidRequest, nil},
 		{"ADD LINK pk_parent (id) TO parents", reasons.Error{}, nil},

@@ -1,8 +1,10 @@
 package exec
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -20,87 +22,154 @@ import (
 // An INSERT ... VALUES writes each row before it evaluates the next, and
 // reads its primary key through Get, so the transaction reads that the key
 // does not exist. It checks the links of its rows after the last row, so a
-// row can name a row that a later row of VALUES inserts.
+// row can name a row that a later row of VALUES inserts. An INSERT ...
+// SELECT whose query is a direct FROM unnest(<parameter>) writes each row
+// in the same way, as the query gives it: the query reads no table, so it
+// never reads a row of the statement itself, and the statement holds no
+// row of the array beyond the row that it writes.
 //
-// An INSERT ... SELECT runs its query to the end before it writes a row,
-// so the query reads the rows as of the start of the statement, and never
-// a row of the statement itself. It holds each row until it writes them,
-// and counts it in its working memory. It then writes the rows, and reads
-// the primary key of each, as an INSERT ... VALUES does.
+// Another INSERT ... SELECT runs its query to the end before it writes a
+// row, so the query reads the rows as of the start of the statement, and
+// never a row of the statement itself. It holds each row until it writes
+// them, and counts it in its working memory. It then writes the rows, and
+// reads the primary key of each, as an INSERT ... VALUES does.
+//
+// An error of a row of VALUES with two or more rows, or of a row of a
+// direct FROM unnest(<parameter>), names the row by rowIndex.
 //
 // After it writes a row, last_insert_value() of the transaction gives the
-// row: an INSERT ... VALUES gives each row as it writes it, and an
-// INSERT ... SELECT gives its last row after it wrote them all.
+// row: an INSERT ... VALUES or a direct INSERT ... SELECT gives each row as
+// it writes it, and another INSERT ... SELECT gives its last row after it
+// wrote them all.
 func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
 	if p.OnConflict != nil {
 		return r.upsert(p, env)
 	}
+	if p.Source == nil || p.DirectUnnest {
+		return r.insertEach(p, t, env)
+	}
 	var written []access.Row
-	if p.Source == nil {
-		var checks access.Checks
-		for i, exprs := range p.Rows {
-			values := make([]types.Value, len(exprs))
-			for j, x := range exprs {
-				v, err := x.Eval(nil, env)
-				if err != nil {
-					return Result{}, err
-				}
-				values[j] = v
-			}
-			next, err := r.insertRow(p, values, env)
-			if err != nil {
-				return Result{}, err
-			}
-			if err := checks.Apply(r.tx, r.acct, &t, "VALUES", access.Change{New: &next, N: i}); err != nil {
-				return Result{}, err
-			}
-			r.forget()
-			r.tx.Inserted(t.Def, next.Values)
-			if p.Items != nil {
-				if err := r.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
-					return Result{}, err
-				}
-				written = append(written, next)
-			}
-		}
-		if err := checks.Finish(r.tx, r.acct); err != nil {
-			return Result{}, err
-		}
-	} else {
-		var changes []access.Change
-		err := r.rows(p.Source, env, nil, func(values []types.Value, _ int) (bool, error) {
-			next, err := r.insertRow(p, values, env)
-			if err != nil {
-				return false, err
-			}
-			if err := r.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
-				return false, err
-			}
-			changes = append(changes, access.Change{New: &next, N: len(changes)})
-			written = append(written, next)
-			return true, nil
-		})
+	var changes []access.Change
+	err := r.rows(p.Source, env, nil, func(values []types.Value, _ int) (bool, error) {
+		next, err := r.insertRow(p, values, env)
 		if err != nil {
-			return Result{}, err
+			return false, err
 		}
-		if err := access.Apply(r.tx, r.acct, &t, "the rows of the SELECT", changes...); err != nil {
-			return Result{}, err
+		if err := r.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
+			return false, err
+		}
+		changes = append(changes, access.Change{New: &next, N: len(changes)})
+		written = append(written, next)
+		return true, nil
+	})
+	if err != nil {
+		return Result{}, err
+	}
+	if err := access.Apply(r.tx, r.acct, &t, "the rows of the SELECT", changes...); err != nil {
+		return Result{}, err
+	}
+	r.forget()
+	if len(changes) > 0 {
+		r.tx.Inserted(t.Def, changes[len(changes)-1].New.Values)
+		access.Wrote(r.tx, t)
+	}
+	return r.returned(p.Returning, uint64(len(written)), written, env)
+}
+
+// insertEach runs the plan p of an INSERT ... VALUES, or of an INSERT ...
+// SELECT with a direct query, into the table t: it writes each row before
+// it takes the next, as insert says.
+func (r *run) insertEach(p *plan.Insert, t access.Table, env *bind.Env) (Result, error) {
+	var checks access.Checks
+	var written []access.Row
+	of, indexed := "VALUES", len(p.Rows) > 1
+	if p.Source != nil {
+		of, indexed = "the rows of the SELECT", true
+	}
+	n := 0
+	write := func(values []types.Value) error {
+		next, err := r.insertRow(p, values, env)
+		if err != nil {
+			return err
+		}
+		if err := checks.Apply(r.tx, r.acct, &t, of, access.Change{New: &next, N: n}); err != nil {
+			return err
 		}
 		r.forget()
-		if len(changes) > 0 {
-			r.tx.Inserted(t.Def, changes[len(changes)-1].New.Values)
+		r.tx.Inserted(t.Def, next.Values)
+		if p.Items != nil {
+			if err := r.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
+				return err
+			}
+			written = append(written, next)
 		}
+		n++
+		return nil
 	}
-	n := len(p.Rows)
-	if p.Source != nil {
-		n = len(written)
+	var err error
+	if p.Source == nil {
+		for _, exprs := range p.Rows {
+			if err = r.insertValues(exprs, env, write); err != nil {
+				break
+			}
+		}
+	} else {
+		err = r.rows(p.Source, env, nil, func(values []types.Value, _ int) (bool, error) {
+			return true, write(values)
+		})
+	}
+	if err == nil {
+		err = checks.Finish(r.tx, r.acct)
+	}
+	if err != nil {
+		if indexed {
+			return Result{}, atRow(err, n)
+		}
+		return Result{}, err
 	}
 	if n > 0 {
 		access.Wrote(r.tx, t)
 	}
 	return r.returned(p.Returning, uint64(n), written, env)
+}
+
+// insertValues evaluates the expressions exprs of a row of VALUES, and
+// writes the row with write.
+func (r *run) insertValues(exprs []*bind.Expr, env *bind.Env, write func([]types.Value) error) error {
+	values := make([]types.Value, len(exprs))
+	for j, x := range exprs {
+		v, err := x.Eval(nil, env)
+		if err != nil {
+			return err
+		}
+		values[j] = v
+	}
+	return write(values)
+}
+
+// rowReasons are the reasons of the errors of the check or the write of
+// one input row of a statement.
+var rowReasons = []reasons.Error{
+	reasons.TypeMismatch, reasons.InvalidValue, reasons.ValueOutOfRange, reasons.SizeLimitExceeded,
+	reasons.NotNullViolation, reasons.CheckViolation, reasons.UniqueViolation, reasons.TenantMismatch,
+	reasons.ReferenceViolation, reasons.NamedEventExists,
+}
+
+// atRow returns err, an error of the input row n of a statement, counted
+// from 0, with rowIndex when its reason is one of rowReasons. An error of a
+// check after the last row names the row that owed the check.
+func atRow(err error, n int) error {
+	if re, ok := errors.AsType[*access.RowError](err); ok {
+		n = re.Row
+	}
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || !slices.Contains(rowReasons, e.Reason()) {
+		return err
+	}
+	//msgcheck:allow the value is the decimal digits of the position of the row in the statement
+	return e.With(dberr.Field(reasons.MetadataRowIndex, strconv.Itoa(n)))
 }
 
 // insertRow returns the row that an INSERT writes for the values of its

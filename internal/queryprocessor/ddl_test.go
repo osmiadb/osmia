@@ -372,7 +372,7 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := map[string]string{"objectType": "table", "objectName": "public.t"}
+		want := map[string]string{"objectType": "TABLE", "objectName": "public.t"}
 		if got := m.(*errdetails.ErrorInfo).GetMetadata(); !reflect.DeepEqual(got, want) {
 			t.Errorf("the condition on the state after the drop has the metadata %v, want %v", got, want)
 		}

@@ -212,6 +212,11 @@ type Insert struct {
 	// Query is the query of INSERT ... SELECT, or nil. Each row of its
 	// result has one value for each target, as a row of Rows does.
 	Query *Query
+	// DirectUnnest says that Query gives one row for each element of the
+	// array of a standalone FROM unnest(<parameter>), in the order of the
+	// array, and reads no table: the statement writes each row as Query
+	// gives it, and an error of a row names its element by rowIndex.
+	DirectUnnest bool
 	// Tenant is the value of the last target, the tenant column, which the
 	// statement fills with the tenant ID of the transaction, or nil.
 	Tenant *Expr
@@ -329,9 +334,10 @@ type binder struct {
 	// deferred holds bare '?' SELECT items keyed by query level until
 	// bindUnion resolves or rejects them.
 	deferred map[*level][]deferredParam
-	// insertLevel and insertSelects record the top-level INSERT ... SELECT
-	// query so standalone FROM unnest(...) with omitted column types can
-	// reverse-infer column types from target columns.
+	// insertLevel and insertSelects record the top-level query of an INSERT
+	// ... SELECT or of an EMIT, so that a standalone FROM unnest(...) with
+	// omitted column types can reverse-infer column types from the target
+	// columns or the clauses of the EMIT.
 	insertLevel   *level
 	insertSelects []*syntax.Select
 	// inTargets maps a subquery level of X IN (<query>) to the static type
@@ -347,6 +353,14 @@ type binder struct {
 	// volatile is the number of the calls of volatile functions that the
 	// binder checked so far.
 	volatile int
+	// named is true for a statement with a '$<name>' parameter.
+	named bool
+	// paramIDs holds the ParamID of each '$<name>' by its name, paramNames
+	// the names by their ParamIDs, and occurrences the indexes of the
+	// occurrences of each name in params, by ParamID.
+	paramIDs    map[string]int
+	paramNames  []string
+	occurrences [][]int
 	// rule is the rule of the expression that the definition of a table
 	// keeps, while the binder checks one, and nil otherwise.
 	rule *exprRule
@@ -360,9 +374,6 @@ type binder struct {
 // specifications. A statement of a kind that this server does not run fails
 // with UNIMPLEMENTED.
 func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
-	if p.NamedParams {
-		return Bound{}, notBuilt("this server does not build named parameters")
-	}
 	if req.Paginated {
 		inner := p.Statement
 		if ex, ok := inner.(*syntax.Explain); ok {
@@ -375,6 +386,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	b := &binder{
 		catalog:   c,
 		params:    make([]ParamSpec, p.Params),
+		named:     p.NamedParams,
 		tenant:    req.Tenant,
 		query:     req.Query,
 		paginated: req.Paginated,
@@ -383,7 +395,14 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 	if err != nil {
 		return Bound{}, err
 	}
-	return Bound{Statement: st, Params: b.params}, nil
+	if !p.NamedParams {
+		return Bound{Statement: st, Params: b.params}, nil
+	}
+	named, err := b.paramTable()
+	if err != nil {
+		return Bound{}, err
+	}
+	return Bound{Statement: st, Named: named}, nil
 }
 
 // statement binds the statement s with the function of its kind, and gives
@@ -417,7 +436,7 @@ func (b *binder) recordUsedType(id catalog.ObjectID, schema, name string) {
 
 // recordUsedLink records a table-level LINK traversed by the statement so
 // execution marks it via tx.UseLink for concurrent DROP LINK conflict checks.
-func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, tableObject, linkName string) {
+func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, table, linkName string) {
 	if tableID == 0 || linkID == 0 {
 		return
 	}
@@ -426,7 +445,7 @@ func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID,
 			return
 		}
 	}
-	b.usedLinks = append(b.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, TableObject: tableObject, LinkName: linkName})
+	b.usedLinks = append(b.usedLinks, UsedLink{TableID: tableID, LinkID: linkID, Table: table, LinkName: linkName})
 }
 
 // defectIgnoresTenant is the defect of the test-only build that gives the

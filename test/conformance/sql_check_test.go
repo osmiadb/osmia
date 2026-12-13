@@ -32,7 +32,7 @@ func checkedOrder(id, amount, discount, lo, hi int64) *osmiav1.Row {
 // wantCheckViolation is the failure of a statement that breaks the CHECK
 // constraint constraint of the table table.
 func wantCheckViolation(table, constraint string) failure {
-	return failure{code: connect.CodeFailedPrecondition, reason: "CHECK_VIOLATION", metadata: map[string]string{"table": table, "constraint": constraint}}
+	return failure{code: connect.CodeFailedPrecondition, reason: "CHECK_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": table, "constraint": constraint}}
 }
 
 // A statement fails with CHECK_VIOLATION, with the table and the name of
@@ -63,7 +63,7 @@ func TestACheckConstraintRejectsARowThatMakesItFalse(t *testing.T) {
 				{"INSERT INTO orders (id, amount, discount, lo, hi) VALUES (3, -1, NULL, 1, 1)", amount},
 				{"INSERT INTO orders (id, amount, discount, lo, hi) VALUES (3, 1, 50, 1, 1)", discount},
 				{"INSERT INTO orders (id, amount, discount, lo, hi) VALUES (3, 1, NULL, 2, 1)", ordered},
-				{"INSERT INTO orders (id, amount, discount, lo, hi) VALUES (3, 1, NULL, 1, 1), (4, -1, NULL, 1, 1)", amount},
+				{"INSERT INTO orders (id, amount, discount, lo, hi) VALUES (3, 1, NULL, 1, 1), (4, -1, NULL, 1, 1)", atRow(amount, 1)},
 				{"UPDATE orders SET amount = amount - 5", amount},
 				{"UPDATE orders SET discount = 50 WHERE id = 1", discount},
 				{"UPDATE orders SET lo = hi + 1 WHERE id = 2", ordered},
@@ -154,7 +154,7 @@ func TestCreateTableNamesItsCheckConstraints(t *testing.T) {
 			cl.execDDLFails(t, invalidValue, sqlStep(fmt.Sprintf("CREATE TABLE over (id INT64, %s INT64, PRIMARY KEY (id), CHECK (%s > 0), CHECK (%s < 9))", long, long, long)))
 			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE over (id INT64, "+strings.Repeat("d", 31)+" INT64, "+strings.Repeat("e", 31)+" INT64, PRIMARY KEY (id), CHECK ("+strings.Repeat("d", 31)+" < "+strings.Repeat("e", 31)+"))"))
 			cl.execDDLFails(t, invalidValue, sqlStep("CREATE TABLE over (id INT64, PRIMARY KEY (id), CONSTRAINT _id_check CHECK (id > 0))"))
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "constraint", "objectName": "over.k"}},
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "CONSTRAINT", "objectName": "public.over.k"}},
 				sqlStep("CREATE TABLE over (id INT64, n INT64, PRIMARY KEY (id), CONSTRAINT k UNIQUE (n), CONSTRAINT k CHECK (n > 0))"))
 			cl.execDDL(t, sqlStep(fmt.Sprintf("CREATE TABLE over (id INT64, %s INT64, PRIMARY KEY (id), CHECK (%s > 0), CONSTRAINT second CHECK (%s < 9))", long, long, long)))
 			cl.fails(t, wantCheckViolation("public.over", "second"), sqlStep("INSERT INTO over (id, "+long+") VALUES (1, 9)"))
@@ -184,7 +184,7 @@ func TestCreateTableChecksTheConditionOfACheckConstraint(t *testing.T) {
 				want failure
 			}{
 				{"id + 1", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": fmt.Sprint(len(head))}}},
-				{"nope > 0", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "over.nope"}}},
+				{"nope > 0", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.over.nope"}}},
 				{"id > $1", failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": fmt.Sprint(len(head) + len("id > "))}}},
 				{"id > (SELECT max(id) FROM other)", invalid},
 				{"EXISTS (SELECT 1 FROM other)", invalid},

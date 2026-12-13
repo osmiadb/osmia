@@ -146,7 +146,7 @@ func checkTruncate(tx Txn, t *catalog.Table, name string, ten tenant.ID) error {
 		if l.Table != t.ID && !tx.HasTruncated(l.Table, ten) {
 			//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
 			return dberr.New(reasons.DependentsExist, fmt.Sprintf("TRUNCATE TABLE of the table %s, which the link %s of the table %s points to; truncate that table first in the same transaction", name, l.LinkName, l.TableName),
-				dberr.Field(reasons.MetadataObjectType, "link"),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 				//msgcheck:allow the name of an object is allowed in an error
 				dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
 		}

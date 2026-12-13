@@ -58,7 +58,7 @@ func (b *binder) alterTypes(s *syntax.AlterTable, a *AlterTable) error {
 func alteredColumn(s *syntax.AlterTable, a *AlterTable) (int, error) {
 	pos, ok := a.Def.ColumnIndexByName(s.Column.Name)
 	if !ok {
-		return 0, notFound("column", s.Name.Name.Name+"."+s.Column.Name)
+		return 0, notFound(catalog.ObjectColumn, a.Full+"."+s.Column.Name)
 	}
 	return pos, nil
 }
@@ -199,7 +199,7 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 		}
 	}
 	short := s.Name.Name.Name
-	if err := b.checkLinkedKey(a.Def, col, c.to, c.nominalSwitch, short); err != nil {
+	if err := b.checkLinkedKey(a.Def, col, c.to, c.nominalSwitch, a.Full); err != nil {
 		return err
 	}
 	if c.nominalSwitch {
@@ -215,7 +215,7 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 		return err
 	}
 	if c.zone {
-		return b.checkZoneUses(a.Def, short, pos)
+		return b.checkZoneUses(a.Def, a.Full, pos)
 	}
 	return nil
 }
@@ -243,7 +243,7 @@ func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 // type of a column referenced by a table-level LINK. For nominal-to-base
 // switches (nominalSwitch == true), table-level LINK agreement is checked at
 // the end of the DDL ExecuteTx instead of immediately.
-func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.Type, nominalSwitch bool, short string) error {
+func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
 	isPK := slices.Contains(t.PrimaryKey.Columns, col.ID)
 	if nominalSwitch || sameType(col.Type.NonNull(), to.NonNull()) {
 		return nil
@@ -252,7 +252,7 @@ func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.T
 		l := t.IncomingTableLinks[0]
 		//msgcheck:allow the message and the metadata hold the names of tables, a column, and a link, which the rule allows
 		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the link %s of the table %s points to its rows; drop that link first", col.Name, l.LinkName, l.TableName),
-			dberr.Field(reasons.MetadataObjectType, "link"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
 	}
@@ -260,9 +260,9 @@ func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.T
 		if slices.Contains(l.Columns, col.ID) {
 			//msgcheck:allow the message and the metadata hold the names of a column and a link, which the rule allows
 			return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the column %s, which the link %s uses; drop that link first", col.Name, l.Name),
-				dberr.Field(reasons.MetadataObjectType, "link"),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, short+"."+l.Name))
+				dberr.Field(reasons.MetadataObjectName, full+"."+l.Name))
 		}
 	}
 	return nil
@@ -302,18 +302,18 @@ func (b *binder) checkDependents(a *AlterTable, short, column string) error {
 	t := a.Def
 	for _, c := range t.Columns {
 		if c.Default != nil {
-			x, err := b.keptAgain(t, short, c, c.Default, b.columnDefault)
+			x, err := b.keptAgain(t, a.Full, c, c.Default, b.columnDefault)
 			if err == nil && isNull(x.typ) && !c.Type.Nullable() {
 				//msgcheck:allow the name of a column is allowed in an error
 				err = dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT is NULL, and the column %s does not allow NULL", c.Name))
 			}
 			if err != nil {
-				return dependent(err, "column", short+"."+c.Name, "the DEFAULT of the column "+c.Name, column, a.Full)
+				return dependent(err, catalog.ObjectColumn, a.Full+"."+c.Name, "the DEFAULT of the column "+c.Name, column, a.Full)
 			}
 		}
 		if c.Generated != nil {
-			if _, err := b.keptAgain(t, short, c, c.Generated, b.generatedValue); err != nil {
-				return dependent(err, "column", short+"."+c.Name, "the generated column "+c.Name, column, a.Full)
+			if _, err := b.keptAgain(t, a.Full, c, c.Generated, b.generatedValue); err != nil {
+				return dependent(err, catalog.ObjectColumn, a.Full+"."+c.Name, "the generated column "+c.Name, column, a.Full)
 			}
 		}
 	}
@@ -324,7 +324,7 @@ func (b *binder) checkDependents(a *AlterTable, short, column string) error {
 			return err
 		}
 		if _, err := b.checkCondition(e, tbl, nil); err != nil {
-			return dependent(err, "constraint", short+"."+ck.Name, "the CHECK constraint "+ck.Name, column, a.Full)
+			return dependent(err, catalog.ObjectConstraint, a.Full+"."+ck.Name, "the CHECK constraint "+ck.Name, column, a.Full)
 		}
 	}
 	return nil
@@ -334,12 +334,12 @@ func (b *binder) checkDependents(a *AlterTable, short, column string) error {
 // for the column col, as check binds it. A text that does not parse is a
 // defect, which fails with INTERNAL. An error of the bind is the error of
 // check.
-func (b *binder) keptAgain(t *catalog.Table, short string, col catalog.Column, x *catalog.Expression, check func(*catalog.Table, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
+func (b *binder) keptAgain(t *catalog.Table, full string, col catalog.Column, x *catalog.Expression, check func(*catalog.Table, string, catalog.Column, syntax.Expr) (*Expr, error)) (*Expr, error) {
 	e, err := parseKept(t, x.SQL)
 	if err != nil {
 		return nil, err
 	}
-	return check(t, short, col, e)
+	return check(t, full, col, e)
 }
 
 // dependent returns the DEPENDENTS_EXIST error of a change of the column
@@ -648,7 +648,7 @@ var zoneProbeNames = [2]string{"Etc/GMT-14", "Etc/GMT+12"}
 // of the zones of zoneProbeNames.
 type zoneProbe struct {
 	b      *binder
-	short  string
+	full   string
 	tables [2]*catalog.Table
 }
 
@@ -659,9 +659,9 @@ type probeBind [2]map[syntax.Expr]*Expr
 
 // checkZoneUses fails with DEPENDENTS_EXIST when a generated column or a
 // CHECK constraint of t reads the time zone of the TIMESTAMP column at pos.
-// short is the name of t without its namespace.
-func (b *binder) checkZoneUses(t *catalog.Table, short string, pos int) error {
-	p := zoneProbe{b: b, short: short}
+// full is the name of t with its namespace.
+func (b *binder) checkZoneUses(t *catalog.Table, full string, pos int) error {
+	p := zoneProbe{b: b, full: full}
 	for i, name := range zoneProbeNames {
 		z, err := timeval.LoadZone(name)
 		if err != nil {
@@ -684,7 +684,7 @@ func (b *binder) checkZoneUses(t *catalog.Table, short string, pos int) error {
 			return nil
 		}
 		//msgcheck:allow the message and the metadata hold the names of objects, which the rule allows; what is built from constants and names
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s reads the time zone of the column %s of the table %s, and SET DATA TYPE changes it; drop it first, and add it again after the change", what, col.Name, short),
+		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s reads the time zone of the column %s of the table %s, and SET DATA TYPE changes it; drop it first, and add it again after the change", what, col.Name, full),
 			//msgcheck:allow the type of an object is a constant of the callers
 			dberr.Field(reasons.MetadataObjectType, objectType),
 			//msgcheck:allow the name of an object is allowed in an error
@@ -692,13 +692,13 @@ func (b *binder) checkZoneUses(t *catalog.Table, short string, pos int) error {
 	}
 	for i, c := range t.Columns {
 		if c.Generated != nil {
-			if err := use(*c.Generated, i, "column", short+"."+c.Name, "the generated column "+c.Name); err != nil {
+			if err := use(*c.Generated, i, catalog.ObjectColumn, full+"."+c.Name, "the generated column "+c.Name); err != nil {
 				return err
 			}
 		}
 	}
 	for _, ck := range t.Checks {
-		if err := use(ck.Condition, -1, "constraint", short+"."+ck.Name, "the CHECK constraint "+ck.Name); err != nil {
+		if err := use(ck.Condition, -1, catalog.ObjectConstraint, full+"."+ck.Name, "the CHECK constraint "+ck.Name); err != nil {
 			return err
 		}
 	}
@@ -716,7 +716,7 @@ func (p zoneProbe) reads(e syntax.Expr, generated int) bool {
 	for i, t := range p.tables {
 		seen := map[syntax.Expr]*Expr{}
 		b := &binder{catalog: p.b.catalog, tenant: p.b.tenant, observe: func(e syntax.Expr, x *Expr) { seen[e] = x }}
-		sc := rowScope(t, p.short, nil)
+		sc := rowScope(t, p.full, nil)
 		var err error
 		if generated >= 0 {
 			_, err = b.assigned(e, t.Columns[generated], sc)

@@ -216,7 +216,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = pkTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (3, 20)"))
 			got, _ := pkTx.call(t, "CommitTx", commitMessage)
 			wantError(t, "PK SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType":   "table",
+				"objectType":   "TABLE",
 				"objectName":   "public.sh_plans",
 				"keyType":      "PRIMARY_KEY",
 				"rangeColumns": "id",
@@ -232,7 +232,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = idxTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (4, 300)"))
 			got, _ = idxTx.call(t, "CommitTx", commitMessage)
 			wantError(t, "INDEX SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType":   "table",
+				"objectType":   "TABLE",
 				"objectName":   "public.sh_plans",
 				"keyType":      "INDEX",
 				"keyName":      "tier",
@@ -249,7 +249,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = uqTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (5, 300)"))
 			got, _ = uqTx.call(t, "CommitTx", commitMessage)
 			wantError(t, "UNIQUE SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType":   "table",
+				"objectType":   "TABLE",
 				"objectName":   "public.sh_plans",
 				"keyType":      "UNIQUE",
 				"keyName":      "uq_code",
@@ -269,7 +269,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = sharedFirst.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (6, 30)"))
 			got, _ = sharedFirst.call(t, "CommitTx", commitMessage)
 			wantError(t, "shared-first unified conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType":   "table",
+				"objectType":   "TABLE",
 				"objectName":   "public.sh_plans",
 				"keyType":      "PRIMARY_KEY",
 				"rangeColumns": "id",
@@ -286,7 +286,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = localFirst.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (7, 35)"))
 			got, _ = localFirst.call(t, "CommitTx", commitMessage)
 			wantError(t, "local-first unified conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType":   "table",
+				"objectType":   "TABLE",
 				"objectName":   "public.sh_orders",
 				"keyType":      "PRIMARY_KEY",
 				"rangeColumns": "id",
@@ -302,7 +302,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = truncTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (8, 35)"))
 			got, _ = truncTx.call(t, "CommitTx", commitMessage)
 			wantError(t, "TRUNCATE SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType":   "table",
+				"objectType":   "TABLE",
 				"objectName":   "public.sh_plans",
 				"keyType":      "PRIMARY_KEY",
 				"rangeColumns": "id",
@@ -317,7 +317,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = dropColTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (9, 35)"))
 			got, _ = dropColTx.call(t, "CommitTx", commitMessage)
 			wantError(t, "DROP COLUMN SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType": "table",
+				"objectType": "TABLE",
 				"objectName": "public.sh_plans",
 			})
 
@@ -327,7 +327,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			_ = dropTblTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (10, 35)"))
 			got, _ = dropTblTx.call(t, "CommitTx", commitMessage)
 			wantError(t, "DROP TABLE SHARED conflict", got, connect.CodeAborted, "TX_CONFLICT", map[string]string{
-				"objectType": "table",
+				"objectType": "TABLE",
 				"objectName": "public.sh_plans",
 			})
 		},

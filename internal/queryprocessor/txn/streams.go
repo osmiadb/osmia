@@ -351,7 +351,7 @@ func eventNameOf(stream string) eventNameRead {
 }
 
 func (r eventNameRead) ReadName() catalog.ReadName {
-	return catalog.ReadName{Stream: true, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
+	return catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
 }
 
 // eventTenant returns the tenant of an event with the tenant ID tenant, or
@@ -388,7 +388,7 @@ func (t *Tx) PurgeStreams(tenant string) {
 // id, whose namespace has the name schema, and which has the name object, as
 // UseTable does for a table. The conflict names the Stream.
 func (t *Tx) UseStream(id catalog.ObjectID, schema, object string) {
-	t.use(id, catalog.ReadName{Stream: true, Schema: schema, Object: object})
+	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: schema, Object: object})
 }
 
 // StreamEvent returns the bytes of the event at the position pos of the
@@ -500,7 +500,7 @@ func streamDef(c catalog.Reader, id catalog.ObjectID, name string) (*catalog.Str
 	}
 	s, ok := d.(*catalog.Stream)
 	if !found || !ok {
-		return nil, catalog.NotFound("stream", name)
+		return nil, catalog.NotFound(catalog.ObjectStream, name)
 	}
 	return s, nil
 }
@@ -514,7 +514,7 @@ func consumerDef(c catalog.Reader, id catalog.ObjectID, name string) error {
 		return err
 	}
 	if _, ok := d.(*catalog.Consumer); !found || !ok {
-		return catalog.NotFound("consumer", name)
+		return catalog.NotFound(catalog.ObjectConsumer, name)
 	}
 	return nil
 }

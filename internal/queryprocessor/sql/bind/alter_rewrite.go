@@ -100,7 +100,7 @@ func (b *binder) keptNames(def *catalog.Table, full string, f func(k keptText, n
 		rule := generatedRule(def, c)
 		rule.names, names = record, nil
 		cb := &binder{catalog: b.catalog, tenant: b.tenant}
-		if _, err := cb.kept(rule, short, func(sc *scope) (*Expr, error) { return cb.assigned(e, c, sc) }); err != nil {
+		if _, err := cb.kept(rule, full, func(sc *scope) (*Expr, error) { return cb.assigned(e, c, sc) }); err != nil {
 			return err
 		}
 		if err := f(keptText{col: i, check: -1}, names); err != nil {

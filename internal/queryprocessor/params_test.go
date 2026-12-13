@@ -2,6 +2,7 @@ package queryprocessor
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -161,4 +162,66 @@ func errMeta(t *testing.T, err error) map[string]string {
 		t.Fatal(uerr)
 	}
 	return d.(*errdetails.ErrorInfo).GetMetadata()
+}
+
+// namedParams checks the named parameters of a request against the named
+// parameters of its statement, and gives their values by ParamID. A name
+// that breaks the rule of the names fails with INVALID_VALUE, and an
+// unknown name, a value slot with no value, and an omitted required
+// parameter with INVALID_REQUEST. The names are checked in the UTF-8 byte
+// order, so the error does not depend on the order of the map. A value
+// that does not match its parameter fails with the error of the value, with
+// the name of the parameter and without the value.
+func TestNamedParamsCheckTheMapOfARequest(t *testing.T) {
+	nullInt, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := bind.ParamTable{
+		{Name: "x", ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 7}, Required: true},
+		{Name: "y", ParamSpec: bind.ParamSpec{Type: types.Of(types.String), Exact: true, Pos: 30}, Required: true},
+		{Name: "z", ParamSpec: bind.ParamSpec{Type: nullInt, Pos: 40}},
+	}
+	value := func(v types.Value) bind.ParamSlot { return bind.ParamSlot{State: bind.ParamValue, Value: v} }
+	null := bind.ParamSlot{State: bind.ParamNull}
+
+	got, err := namedParams(ParamMap{"y": value(types.StringValue("a")), "x": null}, table)
+	if err != nil || len(got) != 3 || !got[0].IsNull() || got[1].AsString() != "a" || !got[2].IsNull() {
+		t.Errorf("namedParams of $x NULL, $y 'a', $z omitted = %v, %v; want [NULL 'a' NULL]", got, err)
+	}
+	got, err = namedParams(ParamMap{"y": value(types.StringValue("a")), "x": value(types.Int64Value(4)), "z": value(types.Int64Value(5))}, table)
+	if err != nil || got[0].AsInt64() != 4 || got[2].AsInt64() != 5 {
+		t.Errorf("namedParams of $x 4, $y 'a', $z 5 = %v, %v", got, err)
+	}
+
+	const secret = "secret_value_42"
+	for _, c := range []struct {
+		name string
+		m    ParamMap
+		want reasons.Error
+	}{
+		{"an uppercase name", ParamMap{"X": null, "x": null, "y": value(types.StringValue("a"))}, reasons.InvalidValue},
+		{"a long name", ParamMap{strings.Repeat("a", types.NameMaxBytes+1): null, "x": null, "y": value(types.StringValue("a"))}, reasons.InvalidValue},
+		{"a bad name before an unknown name", ParamMap{"Z": null, "a": null, "x": null, "y": value(types.StringValue("a"))}, reasons.InvalidValue},
+		{"an unknown name", ParamMap{"w": null, "x": null, "y": value(types.StringValue("a"))}, reasons.InvalidRequest},
+		{"a value slot with no value", ParamMap{"x": {State: bind.ParamValue}, "y": value(types.StringValue("a"))}, reasons.InvalidRequest},
+		{"an absent required parameter", ParamMap{"x": null}, reasons.InvalidRequest},
+		{"an omitted required parameter", ParamMap{"x": null, "y": {State: bind.ParamOmitted}}, reasons.InvalidRequest},
+		{"NULL for a CAST that does not allow NULL", ParamMap{"x": null, "y": null}, reasons.TypeMismatch},
+		{"a value of another type", ParamMap{"x": value(types.StringValue(secret)), "y": value(types.StringValue("a"))}, reasons.TypeMismatch},
+		{"a STRING that is not UTF-8", ParamMap{"x": null, "y": value(types.StringValue("\xff" + secret))}, reasons.InvalidValue},
+	} {
+		_, err := namedParams(c.m, table)
+		if !hasReason(err, c.want) {
+			t.Errorf("%s: namedParams = %v, want %v", c.name, err, c.want.Reason())
+			continue
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: the message %q holds the value of a parameter", c.name, err.Error())
+		}
+	}
+	_, err = namedParams(ParamMap{"x": value(types.StringValue(secret)), "y": value(types.StringValue("a"))}, table)
+	if !strings.HasPrefix(err.Error(), "the parameter $x: ") || errMeta(t, err)["sqlOffset"] != "7" {
+		t.Errorf("the error of the value of $x = %q (%v), want the name $x first and the offset 7", err.Error(), errMeta(t, err))
+	}
 }

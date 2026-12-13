@@ -39,7 +39,7 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	}
 	out := &Insert{Table: t}
 	if s.Query != nil {
-		if out.Query, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
+		if out.Query, out.DirectUnnest, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
 			return nil, err
 		}
 	} else if out.Rows, err = b.insertValues(s.Values, t, targets); err != nil {
@@ -119,7 +119,7 @@ func insertColumns(names []*syntax.Ident, t Table) ([]int, error) {
 	for i, n := range names {
 		pos := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.Name == n.Name })
 		if pos < 0 {
-			return nil, notFound("column", t.Object+"."+n.Name)
+			return nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+n.Name)
 		}
 		if cols[pos].Generated != nil {
 			return nil, writesGenerated(t, n.Name)
@@ -181,7 +181,7 @@ func (b *binder) assignments(set []*syntax.Assignment, t Table, sc *scope) ([]in
 		}
 		pos, ok := t.Def.ColumnIndexByName(a.Column.Name)
 		if !ok {
-			return nil, nil, notFound("column", t.Object+"."+a.Column.Name)
+			return nil, nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+a.Column.Name)
 		}
 		if slices.Contains(targets[:i], pos) {
 			//msgcheck:allow the name of a column is allowed in an error
@@ -265,6 +265,44 @@ func (b *binder) tenantID(e syntax.Expr, clause string) (*Expr, error) {
 
 // hasStandaloneUnnest reports whether any SELECT part of q reads a standalone
 // 1-item FROM unnest(...).
+// paramUnnest reports whether the query q gives one row for each element of
+// the array of a parameter, in the order of the array: q is one SELECT whose
+// FROM is a standalone unnest(<parameter>), with no WITH, WHERE, GROUP BY,
+// HAVING, DISTINCT, UNION, ORDER BY, or LIMIT.
+func paramUnnest(q *syntax.Query) bool {
+	if len(q.With) > 0 || len(q.Selects) != 1 || len(q.OrderBy) > 0 || q.OrderSwitch != nil || q.Limit != nil {
+		return false
+	}
+	s := q.Selects[0]
+	if s.Distinct || s.Where != nil || len(s.GroupBy) > 0 || s.Having != nil || s.From == nil || s.From.Unnest != nil {
+		return false
+	}
+	tf, ok := s.From.First.(*syntax.TableFunc)
+	if !ok || lowerASCII(tf.Name.Name) != "unnest" || len(tf.Args) != 1 {
+		return false
+	}
+	_, ok = tf.Args[0].(*syntax.Param)
+	return ok
+}
+
+// bindRowQuery binds the query q of an INSERT ... SELECT or of an EMIT in
+// the scope sc, whose level has the types of the targets, and reports
+// whether the query is direct: paramUnnest holds for it, and its items read
+// no subquery and no path. A direct query reads no row of a table, so the
+// statement can write each of its rows as the query gives it, and an error
+// of a row names the element of the array by rowIndex.
+func (b *binder) bindRowQuery(q *syntax.Query, sc *scope) (*Query, bool, error) {
+	prevLevel, prevSelects := b.insertLevel, b.insertSelects
+	b.insertLevel, b.insertSelects = sc.level, q.Selects
+	defer func() { b.insertLevel, b.insertSelects = prevLevel, prevSelects }()
+	subqueries, paths := len(b.subqueries), len(b.paths)
+	out, err := b.bindQuery(q, sc)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, paramUnnest(q) && len(b.subqueries) == subqueries && len(b.paths) == paths, nil
+}
+
 func hasStandaloneUnnest(q *syntax.Query) bool {
 	if q == nil {
 		return false

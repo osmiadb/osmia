@@ -209,19 +209,19 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 				{"CREATE STREAM c (max_age = '999 milliseconds')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
 				{"CREATE STREAM c (on_full = 'DROP_NEWEST')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
 				{"CREATE STREAM c (max_age = 5)", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf("CREATE STREAM c (max_age = 5)", "5")}}},
-				{"CREATE STREAM a", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "stream", "objectName": "public.a"}}},
-				{"CREATE TABLE a (id INT64, PRIMARY KEY (id))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "public.a"}}},
+				{"CREATE STREAM a", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.a"}}},
+				{"CREATE TABLE a (id INT64, PRIMARY KEY (id))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}},
 				{"CREATE STREAM \"Bad\"", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"DROP TABLE a", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "public.a"}}},
-				{"ALTER STREAM nope SET (max_size = NULL)", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "stream", "objectName": "public.nope"}}},
+				{"DROP TABLE a", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}},
+				{"ALTER STREAM nope SET (max_size = NULL)", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.nope"}}},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "stream", "objectName": "public.t"}}, sqlStep("CREATE STREAM t"))
-			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "stream", "objectName": "public.t"}}, sqlStep("DROP STREAM t"))
-			notTable := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "public.a"}}
-			notStream := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "stream", "objectName": "public.t"}}
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}, sqlStep("CREATE STREAM t"))
+			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}, sqlStep("DROP STREAM t"))
+			notTable := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}
+			notStream := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}
 			cl.fails(t, notTable, sqlStep("INSERT INTO a (id) VALUES (1)"))
 			cl.fails(t, notTable, sqlStep("TRUNCATE TABLE a"))
 			cl.fails(t, notStream, sqlStep("EMIT INTO t TYPE 'e' PAYLOAD X''"))
@@ -233,7 +233,7 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 				sqlStep("CREATE SCHEMA s"),
 				sqlStep("CREATE STREAM s.x"),
 			)
-			cl.execDDLFails(t, failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "schema", "objectName": "s"}}, sqlStep("DROP SCHEMA s"))
+			cl.execDDLFails(t, failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "SCHEMA", "objectName": "s"}}, sqlStep("DROP SCHEMA s"))
 			cl.emitIn(t, "", sqlStep("EMIT INTO s.x TYPE 'e' PAYLOAD X'00'"))
 			cl.execDDL(t, sqlStep("DROP SCHEMA s CASCADE"), sqlStep("CREATE SCHEMA s"), sqlStep("CREATE STREAM s.x"))
 			cl.checkBoth(t, "SELECT "+eventColumns+" FROM s.x", nil, eventColumnsOf, nil, false)
@@ -621,8 +621,8 @@ func TestAStructuredEmitChecksItsEvent(t *testing.T) {
 				{"an empty type", &osmiav1.EmitMutation{Stream: "ev"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
 				{"a header of the DB", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Headers: map[string]string{"_x": "v"}}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
 				{"a name without a visibility", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Name: "n"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"a table", &osmiav1.EmitMutation{Stream: "t", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "stream", "objectName": "public.t"}}},
-				{"a namespace that does not exist", &osmiav1.EmitMutation{Stream: "nope.ev", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "schema", "objectName": "nope"}}},
+				{"a table", &osmiav1.EmitMutation{Stream: "t", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}},
+				{"a namespace that does not exist", &osmiav1.EmitMutation{Stream: "nope.ev", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "SCHEMA", "objectName": "nope"}}},
 			} {
 				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Emits: []*osmiav1.EmitMutation{ok, f.emit}})
 				f.want.metadata = withField(f.want.metadata, "emitIndex", "1")
@@ -905,7 +905,7 @@ func streamRead(path, name string, cols ...string) *osmiav1.Row {
 	for i, c := range cols {
 		names[i] = stringValue(c)
 	}
-	return values(stringValue("STREAM"), stringValue("public"), stringValue(name), nullValue(), nullValue(), arrayValue(names...), stringValue(path))
+	return explainRow(stringValue("STREAM"), stringValue("public"), stringValue(name), stringValue("EVENT_SEQ"), nullValue(), arrayValue(names...), stringValue(path))
 }
 
 // EXPLAIN shows a row for each read of a Stream, with no key: the columns
@@ -977,7 +977,7 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 		cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM gone"), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
 		cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
 		streamMetadata := func(object, rangeColumns, path string) map[string]string {
-			return map[string]string{"objectType": "stream", "objectName": object, "rangeColumns": rangeColumns, "path": path}
+			return map[string]string{"objectType": "STREAM", "objectName": object, "keyType": "EVENT_SEQ", "rangeColumns": rangeColumns, "path": path}
 		}
 		for i, tc := range []struct {
 			name, read, write string
@@ -989,7 +989,7 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 			{"a read of every event", "SELECT * FROM ev WHERE type = 'none'", "EMIT INTO ev TYPE 'e' PAYLOAD X''", streamMetadata("public.ev", "", "ev")},
 			{"a read by time", "SELECT * FROM ev WHERE emitted_at >= NOW()", "EMIT INTO ev TYPE 'e' PAYLOAD X''", streamMetadata("public.ev", "emitted_at", "ev")},
 			{"a truncate", "SELECT * FROM ev WHERE seq = 1", "TRUNCATE STREAM ev", streamMetadata("public.ev", "seq", "ev")},
-			{"a dropped stream", "SELECT * FROM gone WHERE seq = 1", "DROP STREAM gone", map[string]string{"objectType": "stream", "objectName": "public.gone"}},
+			{"a dropped stream", "SELECT * FROM gone WHERE seq = 1", "DROP STREAM gone", map[string]string{"objectType": "STREAM", "objectName": "public.gone"}},
 		} {
 			a := cl.begin(t, &osmiav1.BeginTx{})
 			a.run(t, sqlStep(tc.read))

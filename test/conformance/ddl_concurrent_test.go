@@ -214,7 +214,7 @@ func TestBatchesCreateTablesAtTheSameTime(t *testing.T) {
 				cl.execDDL(t, sqlStep("CREATE TABLE z (k STRING, PRIMARY KEY (k))"))
 			})
 			checkFailure(t, "the second of two batches that create the table z", got,
-				failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "public.z", "stepIndex": "0"}})
+				failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.z", "stepIndex": "0"}})
 			cl.checkBoth(t, "SELECT * FROM z", nil, []*osmiav1.Column{{Name: "k", Type: "STRING"}}, nil, false)
 		},
 	})

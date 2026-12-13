@@ -305,7 +305,7 @@ func TestTheStatementOfASeekChecksItsParts(t *testing.T) {
 		checkFailure(t, "Query of SEEK CONSUMER", got, invalid)
 		cl.checkBoth(t, "EXPLAIN SEEK CONSUMER w TO EARLIEST", nil, explainColumns, nil, true)
 		cl.checkBoth(t, "EXPLAIN SEEK CONSUMER w TO SEQ (SELECT max(k) FROM marks WHERE k = 1)", nil, explainColumns, []*osmiav1.Row{readOf("marks", "k")}, true)
-		cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "consumer", "objectName": "public.jobs"}}, sqlStep("SEEK CONSUMER jobs TO LATEST"))
+		cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.jobs"}}, sqlStep("SEEK CONSUMER jobs TO LATEST"))
 		mismatch := func(offset string) failure {
 			return failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": offset}}
 		}

@@ -105,6 +105,10 @@ type Emit struct {
 	// emitted_at, or visible_at, whose values the commit gives: the
 	// statement evaluates it when the transaction commits.
 	Deferred []bool
+	// DirectUnnest says that Query gives one event for each element of the
+	// array of a standalone FROM unnest(<parameter>), in the order of the
+	// array: an error of an event names its element by rowIndex.
+	DirectUnnest bool
 }
 
 // Visible is when the events of an EMIT become visible.
@@ -165,7 +169,7 @@ func stream(name *syntax.ObjectName, c catalog.Reader) (*catalog.Stream, string,
 	}
 	full := nsName + "." + name.Name.Name
 	if !found || target.Kind != catalog.KindStream {
-		return nil, "", notFound("stream", full)
+		return nil, "", notFound(catalog.ObjectStream, full)
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {
@@ -272,7 +276,7 @@ func (b *binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
 		}
 		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
 		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the stream %s", nsName, full),
-			dberr.Field(reasons.MetadataObjectType, "stream"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full))
 	}
@@ -435,7 +439,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy}
 	sc := newScope(nil)
 	sc.level.targets = targets
-	if out.Query, err = b.bindQuery(q, sc); err != nil {
+	if out.Query, out.DirectUnnest, err = b.bindRowQuery(q, sc); err != nil {
 		return nil, err
 	}
 	if err := checkEmitTypes(s, out, items); err != nil {

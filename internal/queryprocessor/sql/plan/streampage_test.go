@@ -182,10 +182,10 @@ func TestAPaginatedQueryOfScheduledEventsWithoutATenantPinsOne(t *testing.T) {
 // A read of scheduled_events() narrows by seq, by emitted_at, and by
 // tenant as a read of the Stream does: a Query without a tenant ID reads
 // every tenant, which seq and emitted_at narrow only when WHERE pins the
-// tenant. It is not a read that EXPLAIN shows: a statement that reads the
-// Stream and its scheduled events has the read of the Stream alone. Its
-// rows have the column receipt after the columns of the events.
-func TestAReadOfScheduledEventsIsNotARowOfExplain(t *testing.T) {
+// tenant. EXPLAIN shows it as a read of the Stream with the key VISIBLE_AT,
+// apart from a read of the visible events, whose key is EVENT_SEQ. Its rows
+// have the column receipt after the columns of the events.
+func TestAReadOfScheduledEventsIsARowOfExplainWithItsOwnKey(t *testing.T) {
 	for _, c := range []struct {
 		sql       string
 		byTime    bool
@@ -193,11 +193,11 @@ func TestAReadOfScheduledEventsIsNotARowOfExplain(t *testing.T) {
 		pinned    bool
 		wantReads string
 	}{
-		{"SELECT * FROM scheduled_events(ev)", false, 0, false, ""},
-		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW()", false, 0, false, ""},
-		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW() AND s.tenant = 'a'", false, 1, true, ""},
-		{"SELECT * FROM scheduled_events(ev) WHERE emitted_at < NOW() AND tenant IS NULL", true, 1, true, ""},
-		{"SELECT * FROM ev WHERE seq IN (SELECT seq FROM scheduled_events(ev))", false, 0, false, "STREAM public.ev  ()"},
+		{"SELECT * FROM scheduled_events(ev)", false, 0, false, "STREAM public.ev VISIBLE_AT ()"},
+		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW()", false, 0, false, "STREAM public.ev VISIBLE_AT ()"},
+		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW() AND s.tenant = 'a'", false, 1, true, "STREAM public.ev VISIBLE_AT (seq, tenant)"},
+		{"SELECT * FROM scheduled_events(ev) WHERE emitted_at < NOW() AND tenant IS NULL", true, 1, true, "STREAM public.ev VISIBLE_AT (emitted_at, tenant)"},
+		{"SELECT * FROM ev WHERE seq IN (SELECT seq FROM scheduled_events(ev))", false, 0, false, "STREAM public.ev EVENT_SEQ (); STREAM public.ev VISIBLE_AT ()"},
 	} {
 		p, perr := syntax.Parse(c.sql)
 		if perr != nil {

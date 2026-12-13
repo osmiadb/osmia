@@ -14,7 +14,7 @@ import (
 // schemaFailure returns the failure of the reason reason, with the code
 // code, of the namespace name.
 func schemaFailure(code connect.Code, reason, name string) failure {
-	return failure{code: code, reason: reason, metadata: map[string]string{"objectType": "schema", "objectName": name}}
+	return failure{code: code, reason: reason, metadata: map[string]string{"objectType": "SCHEMA", "objectName": name}}
 }
 
 // CREATE SCHEMA makes a namespace, and a table in it has its own name: a
@@ -51,7 +51,7 @@ func TestCreateSchemaMakesANamespace(t *testing.T) {
 				cl.execDDLFails(t, schemaFailure(connect.CodeAlreadyExists, "OBJECT_ALREADY_EXISTS", name), sqlStep("CREATE SCHEMA "+name))
 			}
 			cl.execDDLFails(t, schemaFailure(connect.CodeAlreadyExists, "OBJECT_ALREADY_EXISTS", "audit"), sqlStep("CREATE SCHEMA audit"), sqlStep("CREATE SCHEMA audit"))
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "billing.notes"}}, sqlStep("CREATE TABLE billing.notes (k BOOL, PRIMARY KEY (k))"))
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "billing.notes"}}, sqlStep("CREATE TABLE billing.notes (k BOOL, PRIMARY KEY (k))"))
 			for _, sql := range []string{"CREATE SCHEMA Billing", "CREATE SCHEMA \"9lives\"", "CREATE SCHEMA \"a-b\""} {
 				cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep(sql))
 			}
@@ -110,7 +110,7 @@ func TestDropSchemaDropsAnEmptyNamespaceOrUsesCascade(t *testing.T) {
 			}
 			cl.execDDL(t, sqlStep("CREATE SCHEMA billing"), sqlStep("CREATE TABLE billing.notes (id INT64, body STRING, PRIMARY KEY (id))"))
 			cl.checkBoth(t, "SELECT * FROM billing.notes", nil, notesColumns, nil, false)
-			cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "billing.tags"}}, sqlStep("SELECT * FROM billing.tags"))
+			cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "billing.tags"}}, sqlStep("SELECT * FROM billing.tags"))
 			if c.configuration == configSingleNode {
 				s = s.restart(t)
 				cl = newClient(t, s, c.entryPoint)

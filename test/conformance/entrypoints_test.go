@@ -47,7 +47,7 @@ func TestSameFailureOnEveryEntryPoint(t *testing.T) {
 func TestRunnerMatrixComparesEntryPointsAndSendModes(t *testing.T) {
 	parallel(t)
 	const method = "Method"
-	info := map[string]string{"objectType": "table"}
+	info := map[string]string{"objectType": "TABLE"}
 	cases := map[string]func(c combination) outcome{
 		"same success": func(combination) outcome {
 			return outcome{method: method, response: "1"}

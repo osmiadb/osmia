@@ -148,7 +148,7 @@ func TestSystemViewsReadTheDefinitionsOfTheTransaction(t *testing.T) {
 			plans := []*osmiav1.Row{values(stringValue("plans"), stringValue("id")), values(stringValue("plans"), stringValue("name"))}
 			cl.checkBoth(t, names, nil, columns, plans, false)
 
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "public.plans"}},
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.plans"}},
 				sqlStep("CREATE TABLE gone (id INT64, PRIMARY KEY (id))"),
 				sqlStep(createViewPlans))
 			cl.checkBoth(t, names, nil, columns, plans, false)
@@ -192,7 +192,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			} {
 				cl.execDDLFails(t, readOnly, sqlStep(sql))
 			}
-			cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "system.nope"}}, sqlStep("SELECT * FROM system.nope"))
+			cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "system.nope"}}, sqlStep("SELECT * FROM system.nope"))
 			// LIMIT 0 reads the columns alone: the values of a view, such
 			// as the free space of the disk, differ between the runs.
 			for _, v := range systemviews.All() {

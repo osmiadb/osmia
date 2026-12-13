@@ -7,6 +7,13 @@ const (
 	KeyTypePrimaryKey = "PRIMARY_KEY"
 	KeyTypeUnique     = "UNIQUE"
 	KeyTypeIndex      = "INDEX"
+	// KeyTypeEventSeq is the key of the events of a Stream, in the order of
+	// their sequence numbers or of their times.
+	KeyTypeEventSeq = "EVENT_SEQ"
+	// KeyTypeVisibleAt is the key of the scheduled events of a Stream.
+	KeyTypeVisibleAt = "VISIBLE_AT"
+	// KeyTypeDeadLetteredAt is the key of the DLQ of a Consumer.
+	KeyTypeDeadLetteredAt = "DEAD_LETTERED_AT"
 )
 
 // KeyName returns the kind of the key k of the table def, as EXPLAIN shows

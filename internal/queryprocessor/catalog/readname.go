@@ -12,39 +12,49 @@ type ReadSource interface {
 	ReadName() ReadName
 }
 
+// The kinds of the objects that an error and EXPLAIN name, in the text of
+// the metadata field objectType and of the column object_type of EXPLAIN.
+const (
+	ObjectSchema      = "SCHEMA"
+	ObjectNominalType = "TYPE"
+	ObjectTable       = "TABLE"
+	ObjectStream      = "STREAM"
+	ObjectConsumer    = "CONSUMER"
+	ObjectColumn      = "COLUMN"
+	ObjectLink        = "LINK"
+	ObjectIndex       = "INDEX"
+	ObjectConstraint  = "CONSTRAINT"
+)
+
 // ReadName names a read of a statement by the items of the row of EXPLAIN
-// that shows the read: the table, the key that the read uses, the columns of
-// the key that narrow its range, and the path. The read of the definition of
-// a table has the name of the table alone.
+// that shows the read: the object, the key that the read uses, the columns
+// of the key that narrow its range, and the path. The read of the
+// definition of an object has the name of the object alone.
 type ReadName struct {
-	// Stream is true for a read of a Stream, and false for a read of a
-	// table.
-	Stream bool
+	// ObjectType is the kind of the object, one of the Object constants:
+	// ObjectTable, ObjectStream, or ObjectConsumer for a read of data, and
+	// also ObjectNominalType or ObjectLink for the read of a definition.
+	ObjectType string
 	// Definition is true for the read of the definition of the object,
 	// which reads no key of its data.
 	Definition bool
-	// ObjectType names the kind of object for a definition read when it is
-	// neither a table nor a Stream, such as "type" or "link". When empty,
-	// Stream decides between "stream" and "table".
-	ObjectType string
 	// Schema is the name of the namespace of the object, and Object its
-	// name (or "<table>.<link>" when ObjectType is "link" and Schema is
-	// empty).
+	// name: "<table>.<link>" for a link.
 	Schema, Object string
 	// KeyType is the kind of the key that the read uses, as EXPLAIN shows
-	// it: PRIMARY KEY, UNIQUE, INDEX, or REF. It is empty for the read of
-	// the definition of a table, which reads no key.
+	// it. It is empty for the read of a definition, which reads no key.
 	KeyType string
-	// KeyName is the name of the unique constraint, of the index, or of the
-	// REF column whose key the read uses. It is empty for the primary key.
+	// KeyName is the name of the unique constraint or of the indexed column
+	// whose key the read uses. It is empty for the other keys.
 	KeyName string
 	// RangeColumns are the columns of the key, from the first up to the last
 	// column that narrows the range of the read. It is empty when nothing
-	// narrows the range. A read of a Stream has no key, and its columns are
-	// the columns of the events that narrow its range.
+	// narrows the range. For a read of events, they are the columns of the
+	// events that narrow its range.
 	RangeColumns []string
-	// Path is the alias or the name by which the statement reads the table,
-	// or the path of a read of a path. It is empty for a read that the
-	// statement makes for a check, or for the key of a row that it writes.
+	// Path is the alias or the name by which the statement reads the
+	// object, or the path of a read of a path. It is empty for a read that
+	// the statement makes for a check, or for the key of a row that it
+	// writes.
 	Path string
 }

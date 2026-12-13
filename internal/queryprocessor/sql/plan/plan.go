@@ -306,21 +306,38 @@ func build(s bind.Statement) Plan {
 	panic("plan: a bound statement of an unknown kind")
 }
 
-// Read is a read of a table or of a Stream by a statement, as EXPLAIN shows
-// it: the kind of its object, and its name, which a conflict on the read
-// gives too. The Path of a read is the name by which the statement reads the
-// table or the Stream: its alias, or its name, or the path of a read of a
-// path, such as e.manager.manager. It is empty for the read of a check of a
-// link.
+// Read is a read of a table, of a Stream, or of a Consumer by a statement,
+// as EXPLAIN shows it: its name, which a conflict on the read gives too. The
+// Path of a read is the name by which the statement reads the object: its
+// alias, or its name, or the path of a read of a path, such as
+// e.manager.manager. It is empty for the read of a check of a link.
 type Read struct {
-	// ObjectType is TABLE or STREAM.
-	ObjectType string
 	catalog.ReadName
 	// Check is true for the read of a check of a link, which reads the key
 	// of the row that a link names, or the range of the rows that point to
 	// a row that the statement removes.
 	Check bool
+	// Order tells whether the read gives the rows of a page of a paginated
+	// SELECT in the order of its key.
+	Order PageOrder
 }
+
+// PageOrder tells how the read of a paginated SELECT gives the rows of a
+// page.
+type PageOrder uint8
+
+const (
+	// NotPaged is the order of a read that gives no page: a read of a
+	// statement without pagination, or a read of a path, a subquery, or a
+	// check of a link.
+	NotPaged PageOrder = iota
+	// KeyOrderedPage is the order of a read of the order of its key, which
+	// stops at the end of a page.
+	KeyOrderedPage
+	// HeapPage is the order of a read of every matching row, which the
+	// statement sorts for each page.
+	HeapPage
+)
 
 // String returns r in one line.
 func (r Read) String() string {
@@ -341,17 +358,25 @@ func (r Read) String() string {
 // the key of a row that a statement writes, as INSERT does, is not a read
 // here: the reads of an INSERT ... SELECT are those of its query, and the
 // paths that begin at the table of an INSERT, as in its RETURNING, come
-// first. A read of the scheduled events of a Stream is not a read here
-// either.
+// first. The read of the DLQ by a REDRIVE or a DELETE FROM dead_letters()
+// comes first. The reads of the scan of a paginated SELECT have the order of
+// its page.
 func Reads(p Plan) []Read {
 	type placed struct {
 		read          Read
 		at, path, hop int
 	}
 	var all []placed
+	if m := deadLetterMatchOf(p); m != nil {
+		all = append(all, placed{read: Read{ReadName: m.ReadName()}, at: -1, path: -1})
+	}
+	page := pageOf(p)
 	hopByPath := map[int][]Read{}
 	for _, s := range Scans(p) {
 		for _, r := range s.reads() {
+			if page != nil && page.Scan == s {
+				r.Order = page.order()
+			}
 			all = append(all, placed{read: r, at: s.At, path: -1})
 		}
 		if s.Bitmap != nil {
@@ -361,17 +386,25 @@ func Reads(p Plan) []Read {
 				}
 				reads := make([]Read, len(hg.Reads))
 				for i, sr := range hg.Reads {
-					reads[i] = Read{ObjectType: "TABLE", ReadName: sr.ReadName()}
+					reads[i] = Read{ReadName: sr.ReadName()}
 				}
 				hopByPath[hg.Path.Index] = reads
 			}
 		}
 	}
 	for _, s := range StreamScans(p) {
-		if s.Scheduled {
-			continue
+		r := Read{ReadName: s.ReadName()}
+		if page != nil && page.Stream != nil && page.Stream.Scan == s {
+			r.Order = page.order()
 		}
-		all = append(all, placed{read: Read{ObjectType: "STREAM", ReadName: s.ReadName()}, at: s.At, path: -1})
+		all = append(all, placed{read: r, at: s.At, path: -1})
+	}
+	for _, s := range DeadLetterScans(p) {
+		r := Read{ReadName: s.ReadName()}
+		if page != nil && page.DeadLetters != nil && page.DeadLetters.Scan == s {
+			r.Order = page.order()
+		}
+		all = append(all, placed{read: r, at: s.At, path: -1})
 	}
 	for _, path := range Paths(p) {
 		if hrs, ok := hopByPath[path.Index]; ok {
@@ -395,7 +428,7 @@ func Reads(p Plan) []Read {
 // pathRead returns the read of the path p, as EXPLAIN shows it: a read of
 // one key of the primary key of its target.
 func pathRead(p *bind.Path) Read {
-	return Read{ObjectType: "TABLE", ReadName: (*pathSource)(p).ReadName()}
+	return Read{ReadName: (*pathSource)(p).ReadName()}
 }
 
 // PathSource returns the source of the reads of the path p: the reads of the
@@ -407,7 +440,7 @@ type pathSource bind.Path
 
 // ReadName returns the name of the read of the path, as EXPLAIN shows it.
 func (p *pathSource) ReadName() catalog.ReadName {
-	n := catalog.ReadName{Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: p.Target.Schema, Object: p.Target.Object, Path: p.Name}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(p.Target.Def, catalog.Key{Kind: catalog.PrimaryKeyKind}, len(p.Target.Def.PrimaryKey.Columns))
 	return n
 }
@@ -428,6 +461,35 @@ func StreamScans(p Plan) []*StreamScan {
 	w := walkPlan(p)
 	slices.SortStableFunc(w.streams, func(a, b *StreamScan) int { return cmp.Compare(a.At, b.At) })
 	return w.streams
+}
+
+// DeadLetterScans returns the scans of the DLQs of Consumers of the plan p,
+// in the order in which they appear in the text of the statement, as Scans
+// does.
+func DeadLetterScans(p Plan) []*DeadLetterScan {
+	w := walkPlan(p)
+	slices.SortStableFunc(w.deadLetters, func(a, b *DeadLetterScan) int { return cmp.Compare(a.At, b.At) })
+	return w.deadLetters
+}
+
+// deadLetterMatchOf returns the read of the DLQ of the plan p of a REDRIVE or
+// of a DELETE FROM dead_letters(), or nil for the plan of another statement.
+func deadLetterMatchOf(p Plan) *DeadLetterMatch {
+	switch p := p.(type) {
+	case *RedriveConsumer:
+		return &p.DeadLetterMatch
+	case *DeleteDeadLetters:
+		return &p.DeadLetterMatch
+	}
+	return nil
+}
+
+// pageOf returns the page of the plan p of a paginated SELECT, or nil.
+func pageOf(p Plan) *PagePlan {
+	if s, ok := p.(*Select); ok {
+		return s.Page
+	}
+	return nil
 }
 
 // walkPlan collects the scans of the nodes of the plan p, and of the nodes
@@ -456,9 +518,10 @@ func walkPlan(p Plan) *walk {
 
 // walk collects the scans of the nodes of a plan.
 type walk struct {
-	seen    map[Node]bool
-	scans   []*Scan
-	streams []*StreamScan
+	seen        map[Node]bool
+	scans       []*Scan
+	streams     []*StreamScan
+	deadLetters []*DeadLetterScan
 }
 
 // node collects the scans of the node n and of the nodes under it, unless
@@ -476,6 +539,8 @@ func (w *walk) node(n Node) {
 		w.scans = append(w.scans, n)
 	case *StreamScan:
 		w.streams = append(w.streams, n)
+	case *DeadLetterScan:
+		w.deadLetters = append(w.deadLetters, n)
 	}
 	for _, in := range n.Inputs() {
 		w.node(in)

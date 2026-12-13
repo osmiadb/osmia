@@ -6,9 +6,11 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -417,4 +419,83 @@ func startAsked(t *testing.T, args []string) (*process, func(req string) map[str
 		return resp
 	}
 	return p, control
+}
+
+// atRow returns f with the metadata rowIndex of the input row n of the
+// statement, counted from 0.
+func atRow(f failure, n int) failure {
+	m := maps.Clone(f.metadata)
+	m["rowIndex"] = strconv.Itoa(n)
+	f.metadata = m
+	return f
+}
+
+// An error names its object by objectType, in UPPER_SNAKE_CASE, and
+// objectName, in the canonical form: <namespace>.<name> for a table and
+// <namespace>.<table>.<name> for a column, a link, an index, or a
+// constraint. The violation of a constraint of a table names the table, and
+// no key table. A NULL of non_null() is no violation of a column, and names
+// nothing. An error of one input row of a VALUES with two or more rows, or of
+// one element of the array of a direct FROM unnest(<parameter>) of an
+// INSERT or an EMIT, has the position of the row in rowIndex, counted from
+// 0; a VALUES of one row, and an INSERT ... SELECT with WHERE, have none.
+func TestErrorsNameTheObjectAndTheInputRow(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE SCHEMA app"),
+				sqlStep("CREATE TABLE app.parents (id INT64, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE app.items (id INT64, name STRING, qty INT64, parent Nullable(INT64), PRIMARY KEY (id), CHECK (qty > 0), LINK parent_link (parent) TO app.parents)"),
+				sqlStep("CREATE STREAM app.ev"),
+			)
+			cl.batch(t, sqlStep("INSERT INTO app.parents (id) VALUES (1)"))
+			table := map[string]string{"objectType": "TABLE", "objectName": "app.items"}
+			with := func(reason string, code connect.Code, kv ...string) failure {
+				m := maps.Clone(table)
+				for i := 0; i < len(kv); i += 2 {
+					m[kv[i]] = kv[i+1]
+				}
+				return failure{code: code, reason: reason, metadata: m}
+			}
+			notNull := with("NOT_NULL_VIOLATION", connect.CodeFailedPrecondition, "column", "name")
+			check := with("CHECK_VIOLATION", connect.CodeFailedPrecondition, "constraint", "_qty_check")
+			unique := with("UNIQUE_VIOLATION", connect.CodeAlreadyExists, "constraint", "_pkey")
+			reference := with("REFERENCE_VIOLATION", connect.CodeFailedPrecondition, "link", "parent_link")
+			rows := func(vs ...*osmiav1.Value) []*osmiav1.Value { return []*osmiav1.Value{arrayValue(vs...)} }
+			item := func(id int64, name string, qty int64) *osmiav1.Value {
+				return structValue(int64Value(id), stringValue(name), int64Value(qty))
+			}
+			const unnest = "INSERT INTO app.items (id, name, qty) SELECT u.id, u.name, u.qty FROM unnest(?) AS u(id INT64, name STRING, qty INT64)"
+			for _, tc := range []struct {
+				sql    string
+				params []*osmiav1.Value
+				want   failure
+			}{
+				{"INSERT INTO app.items (id, name, qty) VALUES (1, NULL, 1)", nil, notNull},
+				{"INSERT INTO app.items (id, name, qty) VALUES (1, 'a', 1), (2, NULL, 1)", nil, atRow(notNull, 1)},
+				{"INSERT INTO app.items (id, name, qty) VALUES (1, 'a', 1), (2, 'b', 0), (3, 'c', 1)", nil, atRow(check, 1)},
+				{"INSERT INTO app.items (id, name, qty) VALUES (1, 'a', 1), (2, 'b', 1), (1, 'c', 1)", nil, atRow(unique, 2)},
+				{"INSERT INTO app.items (id, name, qty, parent) VALUES (1, 'a', 1, 1), (2, 'b', 1, 9), (3, 'c', 1, 1)", nil, atRow(reference, 1)},
+				{unnest, rows(item(1, "a", 1), item(2, "b", 1), item(3, "c", 0)), atRow(check, 2)},
+				{unnest, rows(item(1, "a", 1), item(1, "b", 1)), atRow(unique, 1)},
+				{unnest + " WHERE u.id > 0", rows(item(1, "a", 1), item(2, "b", 0)), check},
+				{"SELECT non_null(CAST(NULL AS Nullable(INT64))) AS v", nil, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{}}},
+				{"SELECT nope FROM app.items", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "app.items.nope"}}},
+				{"WITH w AS (SELECT id FROM app.items) SELECT w.nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN"}}},
+				{"EMIT INTO app.ev TYPE u.t PAYLOAD X'' FROM unnest(?) AS u(t Nullable(STRING), n INT64)", rows(structValue(stringValue("a"), int64Value(1)), structValue(nullValue(), int64Value(2))), failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "1"}}},
+			} {
+				cl.fails(t, tc.want, sqlStep(tc.sql, tc.params...))
+			}
+			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "INDEX", "objectName": "app.items.name"}},
+				sqlStep("ALTER TABLE app.items DROP INDEX (name)"))
+			cl.execDDLFails(t, failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "LINK", "objectName": "app.items.parent_link"}},
+				sqlStep("ALTER TABLE app.items DROP COLUMN parent"))
+		},
+	})
 }

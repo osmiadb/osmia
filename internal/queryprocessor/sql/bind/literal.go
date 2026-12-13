@@ -54,6 +54,9 @@ type expect struct {
 	// for a DECIMAL keeps its own digits, and the value of a literal is not
 	// checked against the type, as it is not stored.
 	compare bool
+	// baseArg is true for an argument of a scalar function that takes the
+	// base type t: a parameter there unifies with a nominal type over t.
+	baseArg bool
 }
 
 // The ranks of the operands of a comparison: how much of its type an

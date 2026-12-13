@@ -389,7 +389,7 @@ func TestAMissingColumnIsNotFound(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createItems))
-			want := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "items.nope"}}
+			want := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.items.nope"}}
 			for _, sql := range []string{
 				"SELECT nope FROM items",
 				"SELECT id FROM items WHERE nope = 1",
@@ -402,7 +402,7 @@ func TestAMissingColumnIsNotFound(t *testing.T) {
 			} {
 				cl.fails(t, want, sqlStep(sql))
 			}
-			want.metadata["objectName"] = "other.nope"
+			want.metadata["objectName"] = "public.other.nope"
 			cl.execDDLFails(t, want, sqlStep("CREATE TABLE other (id INT64, PRIMARY KEY (nope))"))
 		},
 	})

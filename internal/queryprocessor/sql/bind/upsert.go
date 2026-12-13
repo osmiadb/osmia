@@ -103,7 +103,7 @@ func conflictKeys(names []*syntax.Ident, t Table) ([]catalog.Key, error) {
 	for _, n := range names {
 		pos, ok := def.ColumnIndexByName(n.Name)
 		if !ok {
-			return nil, notFound("column", t.Object+"."+n.Name)
+			return nil, notFound(catalog.ObjectColumn, t.Schema+"."+t.Object+"."+n.Name)
 		}
 		id := def.Columns[pos].ID
 		if slices.Contains(ids, id) {

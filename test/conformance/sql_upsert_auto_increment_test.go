@@ -65,7 +65,7 @@ func TestAWrittenValueRaisesTheCounterOfAnAutoIncrementColumn(t *testing.T) {
 			checkResult(t, "the INSERT of t2 after DO UPDATE SET id = 30", r[2], idColumn, int64Rows(31), true)
 			checkResult(t, "the INSERT of t1 after the writes of t2", cl.batchIn(t, "t1", sqlStep(noteInsert))[0], idColumn, int64Rows(52), true)
 
-			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.orders", "column": "id"}},
+			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.orders", "column": "id"}},
 				sqlStep("INSERT INTO orders (id, item) VALUES (NULL, 'null')"))
 		},
 	})
@@ -142,7 +142,7 @@ func TestTheRowThatAnUpsertWouldInsertIsValid(t *testing.T) {
 			checkResult(t, "the DO UPDATE of a", r[1], idColumn, int64Rows(1), true)
 			checkResult(t, "the insert of b after the gap", r[2], idColumn, int64Rows(3), true)
 
-			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.users", "column": "name"}},
+			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.users", "column": "name"}},
 				sqlStep("INSERT INTO users (email, logins) VALUES ('a', 1) ON CONFLICT (email) DO UPDATE SET logins = users.logins + 1"))
 			cl.fails(t, wantCheckViolation("public.users", "logins_min"),
 				sqlStep("INSERT INTO users (email, name, logins) VALUES ('a', 'N', 0) ON CONFLICT (email) DO UPDATE SET logins = users.logins + 1"))

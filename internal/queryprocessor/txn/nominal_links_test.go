@@ -35,8 +35,8 @@ func TestUseTypeRecordsDefinitionReadWithTypeMetadata(t *testing.T) {
 	if !c.InStep || c.Step != 2 || !c.Named {
 		t.Fatalf("Conflicted(%d) = %+v, want Step=2 Named=true", idx, c)
 	}
-	if c.Name.ObjectType != "type" || c.Name.Schema != "public" || c.Name.Object != "task_id" || !c.Name.Definition {
-		t.Errorf("Conflicted(%d).Name = %+v, want ObjectType=type Schema=public Object=task_id Definition=true", idx, c.Name)
+	if c.Name.ObjectType != catalog.ObjectNominalType || c.Name.Schema != "public" || c.Name.Object != "task_id" || !c.Name.Definition {
+		t.Errorf("Conflicted(%d).Name = %+v, want ObjectType=TYPE Schema=public Object=task_id Definition=true", idx, c.Name)
 	}
 }
 
@@ -65,7 +65,7 @@ func TestBuildAgainConflictsWhenUsedLinkIsDropped(t *testing.T) {
 	tx := New(snap, &counter{}, request(t))
 	tx.Statement(1)
 	tx.UseTable(7, "public", "children")
-	tx.UseLink(7, linkID, "children", "parent")
+	tx.UseLink(7, linkID, "public.children", "parent")
 	tx.Put([]byte("\x7fx"), []byte("v"))
 	req, failure, err := tx.Request()
 	if err != nil || failure != nil {
@@ -88,8 +88,8 @@ func TestBuildAgainConflictsWhenUsedLinkIsDropped(t *testing.T) {
 	if !d.Read.Named || !d.Read.InStep || d.Read.Step != 1 {
 		t.Fatalf("DefinitionChanged.Read = %+v, want Step=1 Named=true", d.Read)
 	}
-	if d.Read.Name.ObjectType != "link" || d.Read.Name.Object != "children.parent" || d.Read.Name.Schema != "" || !d.Read.Name.Definition {
-		t.Errorf("DefinitionChanged.Read.Name = %+v, want ObjectType=link Object=children.parent", d.Read.Name)
+	if d.Read.Name.ObjectType != catalog.ObjectLink || d.Read.Name.Object != "children.parent" || d.Read.Name.Schema != "public" || !d.Read.Name.Definition {
+		t.Errorf("DefinitionChanged.Read.Name = %+v, want ObjectType=LINK Schema=public Object=children.parent", d.Read.Name)
 	}
 }
 

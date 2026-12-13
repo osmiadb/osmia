@@ -3,6 +3,8 @@ package queryprocessor
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"unicode/utf8"
 
@@ -33,6 +35,72 @@ func validateParams(params []types.Value, specs []bind.ParamSpec) error {
 		}
 	}
 	return nil
+}
+
+// ParamMap holds the named parameters of a request: the slot of each
+// '$<name>' that the request sends, by its name.
+type ParamMap map[string]bind.ParamSlot
+
+// namedParams checks the named parameters m of a request against the named
+// parameters t of its statement, and returns the value of each parameter by
+// its ParamID, as Env.Params holds them. A name that breaks the rule of the
+// names of objects fails with INVALID_VALUE. A name that the statement does
+// not have, a slot with the state ParamValue and no value, and a required
+// parameter that m omits fail with INVALID_REQUEST. A value that does not
+// match the type of its parameter fails as validateParam says. It checks
+// the names of m in the UTF-8 byte order, so the error of a request does not
+// depend on the order of the map, and the values in the order of t. The
+// errors name the parameters, and never hold their values.
+func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
+	ids := make(map[string]int, len(t))
+	for id, e := range t {
+		ids[e.Name] = id
+	}
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		if err := types.CheckName("parameter", name); err != nil {
+			return nil, err
+		}
+		if _, ok := ids[name]; !ok {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s, and the statement has no parameter $%s", name, name))
+		}
+		if slot := m[name]; slot.State == bind.ParamValue && slot.Value.IsNull() {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s with no value; send null_value for NULL, or leave the parameter out", name))
+		}
+	}
+	values := make([]types.Value, len(t))
+	for id, e := range t {
+		slot := m[e.Name]
+		switch slot.State {
+		case bind.ParamOmitted:
+			if e.Required {
+				//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+				return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request does not send the parameter %s, which the statement requires", e.Name))
+			}
+			continue
+		case bind.ParamNull:
+			values[id] = types.Null()
+		case bind.ParamValue:
+			values[id] = slot.Value
+		}
+		if err := validateParam(values[id], e.ParamSpec); err != nil {
+			return nil, withinParameter(err, e.Name)
+		}
+	}
+	return values, nil
+}
+
+// withinParameter returns err, an error of the value of the parameter
+// $name, with the name of the parameter in front of its message. It keeps
+// the reason and the metadata of err.
+func withinParameter(err error, name string) error {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return err
+	}
+	//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+	return e.Within("the parameter $" + name)
 }
 
 // validateParam checks one runtime value v against its statically inferred

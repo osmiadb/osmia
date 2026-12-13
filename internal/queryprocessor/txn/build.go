@@ -122,10 +122,10 @@ type DefinitionChanged struct {
 func (e DefinitionChanged) Error() string {
 	n := e.Read.Name
 	switch n.ObjectType {
-	case "type":
+	case catalog.ObjectNominalType:
 		return fmt.Sprintf("the definition of the type %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
-	case "link":
-		return fmt.Sprintf("the definition of the link %s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Object)
+	case catalog.ObjectLink:
+		return fmt.Sprintf("the definition of the link %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
 	}
 	return fmt.Sprintf("the definition of the table %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
 }
@@ -241,7 +241,7 @@ func (t *Tx) UseColumns(def *catalog.Table, schema, object string, use ColumnUse
 	}
 	w, ok := t.written[def.ID]
 	if !ok {
-		w = &columnsWritten{object: object}
+		w = &columnsWritten{table: schema + "." + object}
 		t.written[def.ID] = w
 	}
 	for _, c := range use.Written {
@@ -283,10 +283,10 @@ type WriteCondition interface {
 }
 
 // columnsWritten is the columns of a table that the statements of a
-// transaction wrote, with their names at the snapshot. The table has the
-// name object in its namespace.
+// transaction wrote, with their names at the snapshot.
 type columnsWritten struct {
-	object  string
+	// table is the name of the table with its namespace.
+	table   string
 	columns []catalog.ColumnID
 	names   []string
 }
@@ -315,7 +315,7 @@ func (c withColumns) Check(state State) error {
 	}
 	for i, id := range c.written.columns {
 		if _, has := def.ColumnIndex(id); !has {
-			return catalog.NotFound("column", c.written.object+"."+c.written.names[i])
+			return catalog.NotFound(catalog.ObjectColumn, c.written.table+"."+c.written.names[i])
 		}
 	}
 	return nil
@@ -380,11 +380,18 @@ type usedLink struct {
 // linkUse records the first statement that traversed or checked a table-level
 // LINK.
 type linkUse struct {
-	step       int
-	table      catalog.ObjectID
-	link       catalog.LinkID
-	tableShort string
-	linkName   string
+	step      int
+	table     catalog.ObjectID
+	link      catalog.LinkID
+	tableName string
+	linkName  string
+}
+
+// readName returns the name of the read of the definition of the link of
+// lu.
+func (lu linkUse) readName() catalog.ReadName {
+	schema, table := catalog.SplitName(lu.tableName)
+	return catalog.ReadName{Definition: true, ObjectType: catalog.ObjectLink, Schema: schema, Object: table + "." + lu.linkName}
 }
 
 // changedLinks returns the conflict of the first table-level LINK used by a
@@ -402,11 +409,7 @@ func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
 				Step:   lu.step,
 				InStep: lu.step >= 0,
 				Named:  true,
-				Name: catalog.ReadName{
-					Definition: true,
-					ObjectType: "link",
-					Object:     lu.tableShort + "." + lu.linkName,
-				},
+				Name:   lu.readName(),
 			}, true, nil
 		}
 		if _, has := def.LinkByID(lu.link); !has {
@@ -414,11 +417,7 @@ func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
 				Step:   lu.step,
 				InStep: lu.step >= 0,
 				Named:  true,
-				Name: catalog.ReadName{
-					Definition: true,
-					ObjectType: "link",
-					Object:     lu.tableShort + "." + lu.linkName,
-				},
+				Name:   lu.readName(),
 			}, true, nil
 		}
 	}

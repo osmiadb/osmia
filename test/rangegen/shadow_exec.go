@@ -31,7 +31,7 @@ func (a ReadSource) Equal(b ReadSource) bool {
 // When includeStep is true (batch transactions), stepIndex is included.
 func (src ReadSource) ConflictMeta(step int, includeStep bool) map[string]string {
 	m := map[string]string{
-		"objectType":   "table",
+		"objectType":   "TABLE",
 		"objectName":   src.Schema + "." + src.Object,
 		"keyType":      src.KeyType,
 		"rangeColumns": strings.Join(src.RangeColumns, ","),

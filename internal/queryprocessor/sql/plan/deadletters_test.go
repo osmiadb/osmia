@@ -120,8 +120,8 @@ func TestAQueryOfDeadLettersWithoutATenantPinsOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(Reads(Build(s.Statement))) != 0 {
-		t.Errorf("%s has the reads %v, want none, as EXPLAIN shows none", sql, Reads(Build(s.Statement)))
+	if got, want := formatReads(Reads(Build(s.Statement))), "CONSUMER public.w DEAD_LETTERED_AT (tenant)"; got != want {
+		t.Errorf("%s has the reads %q, want %q", sql, got, want)
 	}
 }
 
@@ -143,9 +143,9 @@ func dlqWriteOf(t *testing.T, tn tenant.ID, sql string) (Plan, error) {
 
 // A REDRIVE and a DELETE FROM dead_letters() read the DLQ of the tenant of
 // the transaction in the order of its keys, from the bounds that the terms of
-// WHERE give dead_lettered_at with a value fixed for the statement. Their
-// subqueries are subqueries of the statement, whose reads EXPLAIN shows,
-// and the DLQ itself has no read there.
+// WHERE give dead_lettered_at with a value fixed for the statement. EXPLAIN
+// shows the read of the DLQ first, as a read of the Consumer with the key
+// DEAD_LETTERED_AT and no path, and then the reads of their subqueries.
 func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 	tn, err := tenant.Of(types.StringValue("acme"), "")
 	if err != nil {
@@ -155,17 +155,18 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		sql             string
 		lower, upper    int
 		subqueries      int
-		reads, redrive  bool
+		redrive         bool
 		limit, returned bool
+		reads           string
 	}{
-		{sql: "REDRIVE CONSUMER w", redrive: true},
-		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at >= ? AND dead_lettered_at < ? LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true},
-		{sql: "REDRIVE CONSUMER public.w WHERE dead_lettered_at BETWEEN ? AND ? AND type = 'x'", lower: 1, upper: 1, redrive: true},
-		{sql: "REDRIVE CONSUMER w WHERE ? = dead_lettered_at", lower: 1, upper: 1, redrive: true},
-		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at > emitted_at OR dead_lettered_at < ?", redrive: true},
-		{sql: "REDRIVE CONSUMER w WHERE type IN (SELECT type FROM ev WHERE seq = 1)", subqueries: 1, reads: true, redrive: true},
-		{sql: "DELETE FROM dead_letters(w) WHERE dead_lettered_at <= ? LIMIT ? RETURNING type", upper: 1, limit: true, returned: true},
-		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev.seq = dead_letters.seq)", subqueries: 1, reads: true},
+		{sql: "REDRIVE CONSUMER w", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at >= ? AND dead_lettered_at < ? LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER public.w WHERE dead_lettered_at BETWEEN ? AND ? AND type = 'x'", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER w WHERE ? = dead_lettered_at", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at > emitted_at OR dead_lettered_at < ?", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "REDRIVE CONSUMER w WHERE type IN (SELECT type FROM ev WHERE seq = 1)", subqueries: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (seq)"},
+		{sql: "DELETE FROM dead_letters(w) WHERE dead_lettered_at <= ? LIMIT ? RETURNING type", upper: 1, limit: true, returned: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev.seq = dead_letters.seq)", subqueries: 1, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (seq)"},
 	} {
 		p, err := dlqWriteOf(t, tn, c.sql)
 		if err != nil {
@@ -190,8 +191,8 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		if got := len(Subqueries(p)); got != c.subqueries {
 			t.Errorf("%s: the plan has %d subqueries, want %d", c.sql, got, c.subqueries)
 		}
-		if reads := Reads(p); (len(reads) > 0) != c.reads {
-			t.Errorf("%s: EXPLAIN shows the reads %v", c.sql, reads)
+		if got := formatReads(Reads(p)); got != c.reads {
+			t.Errorf("%s: EXPLAIN shows the reads %q, want %q", c.sql, got, c.reads)
 		}
 	}
 }

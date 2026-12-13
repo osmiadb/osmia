@@ -103,6 +103,14 @@ type PagePlan struct {
 	OneCol      []bool
 }
 
+// order returns the order of the page of p for the rows of EXPLAIN.
+func (p *PagePlan) order() PageOrder {
+	if p.KeyOrder == NoKeyOrder {
+		return HeapPage
+	}
+	return KeyOrderedPage
+}
+
 // paginatedSelect builds the plan of a paginated SELECT statement.
 func paginatedSelect(s *bind.Select) *Select {
 	rows := fromOpts(&s.Query, true)

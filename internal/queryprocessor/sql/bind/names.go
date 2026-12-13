@@ -28,7 +28,7 @@ func namespace(schema *syntax.Ident, c catalog.Reader) (catalog.ObjectID, string
 		return 0, "", err
 	}
 	if !found {
-		return 0, "", notFound("schema", name)
+		return 0, "", notFound(catalog.ObjectSchema, name)
 	}
 	if target.Kind != catalog.KindNamespace {
 		return 0, "", fmt.Errorf("the name key of the namespace %q names a %s", name, target.Kind)
@@ -50,10 +50,10 @@ func table(name *syntax.ObjectName, c catalog.Reader) (*catalog.Table, string, e
 		return nil, "", err
 	}
 	if !found {
-		return nil, "", notFound("table", full)
+		return nil, "", notFound(catalog.ObjectTable, full)
 	}
 	if target.Kind != catalog.KindTable {
-		return nil, "", notFound("table", full)
+		return nil, "", notFound(catalog.ObjectTable, full)
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {

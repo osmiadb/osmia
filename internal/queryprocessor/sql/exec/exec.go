@@ -102,9 +102,9 @@ type Txn interface {
 	// namespace and name are schema and object.
 	UseType(id catalog.ObjectID, schema, object string)
 	// UseLink records that a statement traversed or checked the table-level
-	// LINK link on table table, whose short table name is tableShort and link
-	// name is linkName.
-	UseLink(table catalog.ObjectID, link catalog.LinkID, tableShort, linkName string)
+	// LINK link on table table, whose name with its namespace is tableName,
+	// and whose link name is linkName.
+	UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string)
 	// DeferDDLCheck registers fn to run at the end of a DDL transaction
 	// against the transaction's final catalog view before committing.
 	DeferDDLCheck(fn func(catalog.Reader) error)
@@ -398,7 +398,7 @@ func useTables(tx Txn, p plan.Plan) {
 		tx.UseType(ut.ID, ut.Schema, ut.Name)
 	}
 	for _, ul := range plan.UsedLinks(p) {
-		tx.UseLink(ul.TableID, ul.LinkID, ul.TableObject, ul.LinkName)
+		tx.UseLink(ul.TableID, ul.LinkID, ul.Table, ul.LinkName)
 	}
 	switch p := p.(type) {
 	case *plan.Insert:
@@ -421,12 +421,12 @@ func useTables(tx Txn, p plan.Plan) {
 		if p.Table.Links != nil {
 			for i := range p.Table.Links.TableTargets {
 				l := p.Table.Links.TableTargets[i].Link
-				tx.UseLink(def.ID, l.ID, p.Table.Object, l.Name)
+				tx.UseLink(def.ID, l.ID, p.Table.Name, l.Name)
 			}
 			if p.OnConflict != nil && p.OnConflict.Update != nil && setsKeyCols(def, p.OnConflict.Update.Targets) {
 				for i := range p.Table.Links.TableIncoming {
 					in := p.Table.Links.TableIncoming[i]
-					tx.UseLink(in.Def.ID, in.Link.ID, shortTableName(in.Name), in.Link.Name)
+					tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 				}
 			}
 		}
@@ -444,13 +444,13 @@ func useTables(tx Txn, p plan.Plan) {
 			for i := range p.Scan.Table.Links.TableTargets {
 				target := &p.Scan.Table.Links.TableTargets[i]
 				if setsTenant || slices.ContainsFunc(target.Columns, func(pos int) bool { return slices.Contains(p.Targets, pos) }) {
-					tx.UseLink(def.ID, target.Link.ID, p.Scan.Table.Object, target.Link.Name)
+					tx.UseLink(def.ID, target.Link.ID, p.Scan.Table.Name, target.Link.Name)
 				}
 			}
 			if setsKeyCols(def, p.Targets) {
 				for i := range p.Scan.Table.Links.TableIncoming {
 					in := p.Scan.Table.Links.TableIncoming[i]
-					tx.UseLink(in.Def.ID, in.Link.ID, shortTableName(in.Name), in.Link.Name)
+					tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 				}
 			}
 		}
@@ -458,12 +458,12 @@ func useTables(tx Txn, p plan.Plan) {
 		if p.Scan.Table.Links != nil {
 			for i := range p.Scan.Table.Links.TableIncoming {
 				in := p.Scan.Table.Links.TableIncoming[i]
-				tx.UseLink(in.Def.ID, in.Link.ID, shortTableName(in.Name), in.Link.Name)
+				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 			}
 		}
 	case *plan.TruncateTable:
 		for _, in := range p.Table.Def.IncomingTableLinks {
-			tx.UseLink(in.Table, in.Link, shortTableName(in.TableName), in.LinkName)
+			tx.UseLink(in.Table, in.Link, in.TableName, in.LinkName)
 		}
 	case *plan.CreateTable:
 		useTableNominalTypes(tx, p.Def)
@@ -477,13 +477,6 @@ func setsKeyCols(def *catalog.Table, targets []int) bool {
 		id := def.Columns[pos].ID
 		return slices.Contains(def.PrimaryKey.Columns, id) || (def.HasTenant() && id == def.TenantColumn)
 	})
-}
-
-func shortTableName(full string) string {
-	if i := strings.LastIndexByte(full, '.'); i >= 0 {
-		return full[i+1:]
-	}
-	return full
 }
 
 func useTableNominalTypes(tx Txn, def *catalog.Table) {

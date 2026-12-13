@@ -34,9 +34,8 @@ func sameName(a, b *syntax.ObjectName) bool {
 // links binds the table-level LINK declarations of CREATE TABLE s into t.
 func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	counts := map[uint64]int{}
-	short := s.Name.Name.Name
 	for _, ld := range s.Links {
-		if err := b.addTableLink(t, ld, s, short, full, counts, nil); err != nil {
+		if err := b.addTableLink(t, ld, s, full, counts, nil); err != nil {
 			return err
 		}
 	}
@@ -51,7 +50,7 @@ func (b *binder) links(t *catalog.Table, s *syntax.CreateTable, full string) err
 // the target primary key, mandatory-only cycle freedom, per-table and incoming
 // link limits, and ensures shared per-column bitmap auto-indexes when the link
 // does not match a prefix of t's primary key.
-func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.CreateTable, short, full string, counts map[uint64]int, a *AlterTable) error {
+func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.CreateTable, full string, counts map[uint64]int, a *AlterTable) error {
 	name := ld.Name.Name
 	if err := types.CheckName("link", name); err != nil {
 		return err
@@ -59,16 +58,16 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 	if _, dup := t.ColumnIndexByName(name); dup {
 		//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, name),
-			dberr.Field(reasons.MetadataObjectType, "link"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, short+"."+name))
+			dberr.Field(reasons.MetadataObjectName, full+"."+name))
 	}
 	if t.HasLink(name) {
 		//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, name),
-			dberr.Field(reasons.MetadataObjectType, "link"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, short+"."+name))
+			dberr.Field(reasons.MetadataObjectName, full+"."+name))
 	}
 	if len(t.Links)+1 > maxLinksPerTable {
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
@@ -111,7 +110,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 	for i, ident := range ld.Columns {
 		pos, ok := t.ColumnIndexByName(ident.Name)
 		if !ok {
-			return notFound("column", short+"."+ident.Name)
+			return notFound(catalog.ObjectColumn, full+"."+ident.Name)
 		}
 		col := t.Columns[pos]
 		if slices.Contains(colIDs[:i], col.ID) {

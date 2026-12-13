@@ -426,3 +426,54 @@ func checkNoTokenLeak(t *testing.T, e *dberr.Error, tok, secret string) {
 		t.Fatalf("error leaked raw page_token: msg=%q wire=%q", msg, wire)
 	}
 }
+
+// The fingerprint of a query with named parameters tells apart an omitted
+// parameter, NULL, the empty STRING, and other values, and the parameter of
+// each name: two parameters of two names never give the fingerprint of other
+// values of the two, or of one parameter whose name joins the two names.
+// The order of the map does not count, and named parameters never give the
+// fingerprint of positional ones.
+func FuzzNamedQueryFingerprintSeparatesEachParameter(f *testing.F) {
+	f.Add("a", "b", "")
+	f.Add("ab", "a", "x")
+	f.Add("a_1", "a", "\x00")
+	const sql = "SELECT 1 AS v"
+	parsed, perr := syntax.Parse(sql)
+	if perr != nil {
+		f.Fatal(perr)
+	}
+	f.Fuzz(func(t *testing.T, n1, n2, s string) {
+		if n1 == "" || n2 == "" || n1 == n2 {
+			return
+		}
+		slots := []bind.ParamSlot{
+			{State: bind.ParamOmitted},
+			{State: bind.ParamNull},
+			{State: bind.ParamValue, Value: types.StringValue(s)},
+			{State: bind.ParamValue, Value: types.StringValue(s + "x")},
+			{State: bind.ParamValue, Value: types.BytesValue(s)},
+		}
+		seen := map[[sha256.Size]byte]string{
+			QueryFingerprint(sql, parsed, nil, tenant.ID{}):                                               "no positional parameter",
+			NamedQueryFingerprint(sql, parsed, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.ID{}): "one parameter of the joined names",
+			NamedQueryFingerprint(sql, parsed, map[string]bind.ParamSlot{}, tenant.ID{}):                  "no named parameter",
+			NamedQueryFingerprint(sql, parsed, map[string]bind.ParamSlot{n1: slots[2]}, tenant.ID{}):      "the parameter n1 alone",
+		}
+		if len(seen) != 4 {
+			t.Fatalf("names %q and %q: two of the fingerprints of one parameter, none, and a positional query are the same", n1, n2)
+		}
+		for i, a := range slots {
+			for j, b := range slots {
+				fp := NamedQueryFingerprint(sql, parsed, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.ID{})
+				what := fmt.Sprintf("slots %d and %d", i, j)
+				if prev, ok := seen[fp]; ok {
+					t.Fatalf("names %q and %q: %s give the fingerprint of %s", n1, n2, what, prev)
+				}
+				seen[fp] = what
+				if again := NamedQueryFingerprint(sql, parsed, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.ID{}); again != fp {
+					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the map", n1, n2, what)
+				}
+			}
+		}
+	})
+}

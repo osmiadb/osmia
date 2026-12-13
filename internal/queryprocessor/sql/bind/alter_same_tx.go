@@ -38,7 +38,7 @@ func (b *binder) addOrRebuild(s *syntax.AlterTable, a *AlterTable) error {
 	case syntax.AlterRebuildIndex:
 		return rebuildIndex(s, a)
 	case syntax.AlterAddLink:
-		return b.addTableLink(a.Def, s.Link, nil, s.Name.Name.Name, a.Full, map[uint64]int{}, a)
+		return b.addTableLink(a.Def, s.Link, nil, a.Full, map[uint64]int{}, a)
 	}
 	return rebuildConstraint(s, a)
 }
@@ -54,7 +54,7 @@ func rebuildIndex(s *syntax.AlterTable, a *AlterTable) error {
 	col := a.Def.Columns[pos]
 	i := slices.IndexFunc(a.Def.Indexes, func(ix catalog.Index) bool { return ix.Column == col.ID })
 	if i < 0 {
-		return notFound("index", s.Name.Name.Name+"."+col.Name)
+		return notFound(catalog.ObjectIndex, a.Full+"."+col.Name)
 	}
 	a.Def.Indexes[i].KeyVersion = catalog.NewEntryKeyVersion
 	return nil
@@ -76,5 +76,5 @@ func rebuildConstraint(s *syntax.AlterTable, a *AlterTable) error {
 		//msgcheck:allow the names of a constraint and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the constraint %s of the table %s is the primary key or a CHECK constraint; REBUILD CONSTRAINT rebuilds the entries of a unique constraint", name, a.Full))
 	}
-	return notFound("constraint", s.Name.Name.Name+"."+name)
+	return notFound(catalog.ObjectConstraint, a.Full+"."+name)
 }

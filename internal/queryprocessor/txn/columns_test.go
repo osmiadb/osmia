@@ -113,7 +113,7 @@ func (c wroteTable) Table() catalog.ObjectID { return c.id }
 
 func (c wroteTable) Check(state State) error {
 	if _, found, err := state.Get(catalog.DescriptorKey(c.id)); err != nil || !found {
-		return errors.Join(err, catalog.NotFound("table", "public.t"))
+		return errors.Join(err, catalog.NotFound(catalog.ObjectTable, "public.t"))
 	}
 	return nil
 }

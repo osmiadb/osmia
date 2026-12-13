@@ -196,7 +196,7 @@ func TestAFailedBatchReturnsTheErrorAloneAndAppliesNothing(t *testing.T) {
 			cl.batch(t, setup...)
 			badValue := sqlSteps("SELECT * FROM accounts", "SELECT * FROM accounts", "INSERT INTO accounts (id, owner, active) VALUES (?, ?, ?)")
 			badValue[2].Params = []*osmiav1.Value{int64Value(4), {}, nullValue()}
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "public.accounts"}},
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.accounts"}},
 				sqlStep("CREATE TABLE others (id INT64, PRIMARY KEY (id))"), sqlStep(createAccounts))
 			for _, c := range []struct {
 				name   string
@@ -227,7 +227,7 @@ func TestAFailedBatchReturnsTheErrorAloneAndAppliesNothing(t *testing.T) {
 			}
 			checkQuery(t, "Query after the failed batches", cl)
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM others"})
-			wantError(t, "Query of the table that a failed batch created", got, connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "table", "objectName": "public.others"})
+			wantError(t, "Query of the table that a failed batch created", got, connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "TABLE", "objectName": "public.others"})
 		},
 	})
 }

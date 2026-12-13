@@ -3,6 +3,7 @@ package bind
 import (
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2/connectproto"
@@ -41,13 +42,16 @@ func sqlOffsetOf(t *testing.T, err error) (int, bool) {
 	return off, true
 }
 
-// Static parameter inference resolves parameters bidirectionally from
-// columns, literals, operators, functions, UNION branches, subqueries, and
-// statement clauses, giving Nullable(T) for non-Array/Map types and T for
-// Array/Map types.
-func TestStaticParameterInferenceContexts(t *testing.T) {
+// paramCatalog returns a catalog with the table t, whose columns have the
+// types that the parameters of the tests take.
+func paramCatalog(t *testing.T) oneTable {
+	t.Helper()
 	tbl := catalog.NewTable(7)
 	dec10, err := types.DecimalOf(10, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec12, err := types.DecimalOf(12, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +86,10 @@ func TestStaticParameterInferenceContexts(t *testing.T) {
 		{Name: "j", Type: types.Of(types.JSON)},
 		{Name: "tags", Type: arrStr},
 		{Name: "m", Type: mapSI},
+		{Name: "d2", Type: nullable(t, dec12)},
+		{Name: "nid", Type: nullable(t, types.NominalOf(types.NominalTarget{ID: 30, Schema: "public", Name: "order_id"}, types.Of(types.Int64)))},
+		{Name: "nid2", Type: nullable(t, types.NominalOf(types.NominalTarget{ID: 31, Schema: "public", Name: "user_id"}, types.Of(types.Int64)))},
+		{Name: "nname", Type: nullable(t, types.NominalOf(types.NominalTarget{ID: 32, Schema: "public", Name: "code"}, types.Of(types.String)))},
 	} {
 		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)
@@ -91,17 +99,36 @@ func TestStaticParameterInferenceContexts(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reads int
-	cat := oneTable{t: tbl, reads: &reads}
+	return oneTable{t: tbl, reads: &reads}
+}
 
-	type wantParam struct {
-		typ        string
-		exact      bool
-		anyDecimal bool
+// nullable returns Nullable(typ).
+func nullable(t *testing.T, typ types.Type) types.Type {
+	t.Helper()
+	n, err := types.NullableOf(typ)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range []struct {
-		sql  string
-		want []wantParam
-	}{
+	return n
+}
+
+// wantParam is the spec that a parameter of a case of paramCases takes.
+type wantParam struct {
+	typ        string
+	exact      bool
+	anyDecimal bool
+}
+
+// paramCase is a statement with '?' parameters, and the spec of each.
+type paramCase struct {
+	sql  string
+	want []wantParam
+}
+
+// paramCases returns statements whose '?' parameters take their types from
+// each context of the static inference, on the table of paramCatalog.
+func paramCases() []paramCase {
+	return []paramCase{
 		// Comparisons, bidirectional.
 		{"SELECT id FROM t WHERE id = ?", []wantParam{{typ: "Nullable(INT64)"}}},
 		{"SELECT id FROM t WHERE ? = id", []wantParam{{typ: "Nullable(INT64)"}}},
@@ -189,7 +216,17 @@ func TestStaticParameterInferenceContexts(t *testing.T) {
 		{"SELECT CAST(? AS TIMESTAMP('Asia/Tokyo')) AS v", []wantParam{{typ: "TIMESTAMP('Asia/Tokyo')", exact: true}}},
 		{"SELECT CAST(? AS Array(STRING)) AS v", []wantParam{{typ: "Array(STRING)", exact: true}}},
 		{"SELECT CAST(CAST(? AS STRING) AS BYTES) AS v", []wantParam{{typ: "STRING", exact: true}}},
-	} {
+	}
+}
+
+// Static parameter inference resolves parameters bidirectionally from
+// columns, literals, operators, functions, UNION branches, subqueries, and
+// statement clauses, giving Nullable(T) for non-Array/Map types and T for
+// Array/Map types.
+func TestStaticParameterInferenceContexts(t *testing.T) {
+	cat := paramCatalog(t)
+
+	for _, c := range paramCases() {
 		b, err := bindInBound(t, c.sql, cat, cat)
 		if err != nil {
 			t.Errorf("bind %q: %v", c.sql, err)
@@ -292,5 +329,214 @@ func TestUnresolvedParametersFailWithTypeMismatchAndOffset(t *testing.T) {
 	_, err = Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Paginated: true})
 	if got := reasonOf(err); got != reasons.TypeMismatch {
 		t.Errorf("paginated SELECT ?: got %v, want TYPE_MISMATCH", err)
+	}
+}
+
+// named returns sql with each '?' written as a '$<name>' of its own: $p1,
+// $p2, and so on, in the order of the text. The statements of paramCases
+// have no '?' in a literal.
+func named(sql string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range sql {
+		if r == '?' {
+			n++
+			b.WriteString("$p" + strconv.Itoa(n))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// A statement whose parameters are all distinct '$<name>' parameters binds
+// each of them as the '?' in its place: the same type, Exact, and
+// anyDecimal, with the ParamIDs in the order of the text, and each
+// parameter required.
+func TestNamedParametersTakeTheSpecsOfPositionalParameters(t *testing.T) {
+	cat := paramCatalog(t)
+	for _, c := range paramCases() {
+		pos, err := bindInBound(t, c.sql, cat, cat)
+		if err != nil {
+			t.Fatalf("bind %q: %v", c.sql, err)
+		}
+		sql := named(c.sql)
+		got, err := bindInBound(t, sql, cat, cat)
+		if err != nil {
+			t.Errorf("bind %q: %v", sql, err)
+			continue
+		}
+		if got.Params != nil || len(got.Named) != len(pos.Params) {
+			t.Errorf("bind %q: Params %v and %d named parameters, want no Params and %d named parameters", sql, got.Params, len(got.Named), len(pos.Params))
+			continue
+		}
+		for i, e := range got.Named {
+			p := pos.Params[i]
+			decimal := p.Type.NonNull().Kind() == types.Decimal
+			if e.Name != "p"+strconv.Itoa(i+1) || !e.Required || !e.Type.Equal(p.Type) || e.Exact != p.Exact || decimal && e.AnyDecimal() != p.AnyDecimal() {
+				t.Errorf("bind %q: the parameter %d is %+v, want $p%d, required, with the spec %+v", sql, i, e, i+1, p)
+			}
+		}
+	}
+}
+
+// The occurrences of one '$<name>' share one value, so their types unify:
+// a DECIMAL of any digits takes the fixed DECIMAL(p, s) of another place,
+// an argument of a scalar function that takes the base type B takes a
+// nominal type over B, and CAST fixes the type with its Nullable. Two fixed
+// DECIMAL types, two nominal types, a nominal type and its base type in
+// the places of a column, or two other types fail with TYPE_MISMATCH at the
+// later occurrence.
+func TestTheOccurrencesOfANamedParameterUnify(t *testing.T) {
+	cat := paramCatalog(t)
+	for _, c := range []struct {
+		sql        string
+		typ        string
+		exact      bool
+		anyDecimal bool
+	}{
+		{"SELECT id FROM t WHERE id = $x OR id > $x", "Nullable(INT64)", false, false},
+		{"SELECT id FROM t WHERE d > $x AND d < $x", "Nullable(DECIMAL(10, 2))", false, true},
+		{"UPDATE t SET d = $x WHERE d > $x", "Nullable(DECIMAL(10, 2))", false, false},
+		{"UPDATE t SET d2 = $x WHERE d > $x", "Nullable(DECIMAL(12, 2))", false, false},
+		{"SELECT id FROM t WHERE d2 > $x AND d = $x", "Nullable(DECIMAL(12, 2))", false, true},
+		{"SELECT id FROM t WHERE d > $x AND CAST($x AS DECIMAL(12, 2)) IS NOT NULL", "DECIMAL(12, 2)", true, false},
+		{"SELECT id FROM t WHERE nname = $x AND upper($x) = 'A'", "Nullable(public.code)", false, false},
+		{"SELECT id FROM t WHERE upper($x) = 'A' AND nname = $x", "Nullable(public.code)", false, false},
+		{"SELECT id FROM t WHERE upper($x) = 'A' AND lower($x) = 'a'", "Nullable(STRING)", false, false},
+		{"SELECT id FROM t WHERE ns = $x AND CAST($x AS STRING) <> ''", "STRING", true, false},
+		{"SELECT CAST($x AS Nullable(STRING)) AS a, CAST($x AS Nullable(STRING)) AS b", "Nullable(STRING)", true, false},
+	} {
+		b, err := bindInBound(t, c.sql, cat, cat)
+		if err != nil {
+			t.Errorf("bind %q: %v", c.sql, err)
+			continue
+		}
+		if len(b.Named) != 1 {
+			t.Errorf("bind %q: %d named parameters, want 1", c.sql, len(b.Named))
+			continue
+		}
+		e := b.Named[0]
+		decimal := e.Type.NonNull().Kind() == types.Decimal
+		if e.Name != "x" || e.Type.String() != c.typ || e.Exact != c.exact || decimal && e.AnyDecimal() != c.anyDecimal {
+			t.Errorf("bind %q: $x is (type=%s exact=%t anyDecimal=%t), want (type=%s exact=%t anyDecimal=%t)", c.sql, e.Type, e.Exact, e.AnyDecimal(), c.typ, c.exact, c.anyDecimal)
+		}
+	}
+	for _, c := range []struct {
+		sql string
+		at  int
+	}{
+		{"UPDATE t SET d = $x, d2 = $x", 26},
+		{"SELECT id FROM t WHERE nid = $x OR nid2 = $x", 42},
+		{"SELECT id FROM t WHERE nid = $x OR id = $x", 40},
+		{"SELECT id FROM t WHERE id = $x OR s = $x", 38},
+		{"SELECT CAST($x AS STRING) AS a, CAST($x AS Nullable(STRING)) AS b", 37},
+	} {
+		_, err := bindInBound(t, c.sql, cat, cat)
+		if off, ok := sqlOffsetOf(t, err); reasonOf(err) != reasons.TypeMismatch || !ok || off != c.at {
+			t.Errorf("bind %q = %v, want TYPE_MISMATCH at the offset %d", c.sql, err, c.at)
+		}
+	}
+}
+
+// The value of a '$<name>' is the value of its ParamID, the index of the
+// name in the order of the first occurrences, whatever the place of the
+// occurrence.
+func TestANamedParameterReadsTheValueOfItsParamID(t *testing.T) {
+	cat := paramCatalog(t)
+	b, err := bindInBound(t, "SELECT $b + $a + $b AS v", cat, cat)
+	if err == nil {
+		t.Fatalf("bind of parameters with no type = %+v, want TYPE_MISMATCH", b)
+	}
+	b, err = bindInBound(t, "SELECT CAST($b AS INT64) - CAST($a AS INT64) - CAST($b AS INT64) AS v", cat, cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Named) != 2 || b.Named[0].Name != "b" || b.Named[1].Name != "a" {
+		t.Fatalf("the named parameters are %+v, want $b and then $a", b.Named)
+	}
+	q := b.Statement.(*Select)
+	v, err := q.Items[0].Eval(nil, &Env{Params: []types.Value{types.Int64Value(10), types.Int64Value(3)}, Work: unlimited{}})
+	if err != nil || v.AsInt64() != 10-3-10 {
+		t.Errorf("$b - $a - $b with $b = 10 and $a = 3 = %v, %v, want -3", v, err)
+	}
+}
+
+// A statement writes all its parameters as '?' or all as '$<name>': a '?'
+// in a statement with a '$<name>' fails with INVALID_REQUEST. The name of a
+// '$<name>' follows the rule of the names of objects, or the statement
+// fails with INVALID_VALUE.
+func TestNamedParametersFollowTheirForm(t *testing.T) {
+	cat := paramCatalog(t)
+	for _, c := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"SELECT id FROM t WHERE id = $x AND s = ?", reasons.InvalidRequest},
+		{"SELECT id FROM t WHERE id = ? AND s = $x", reasons.InvalidRequest},
+		{"SELECT id FROM t WHERE id = $X", reasons.InvalidValue},
+		{"SELECT id FROM t WHERE id = $" + strings.Repeat("a", types.NameMaxBytes+1), reasons.InvalidValue},
+	} {
+		if _, err := bindInBound(t, c.sql, cat, cat); reasonOf(err) != c.want {
+			t.Errorf("bind %q = %v, want %v", c.sql, err, c.want.Reason())
+		}
+	}
+	if b, err := bindInBound(t, "SELECT id FROM t WHERE id = $"+strings.Repeat("a", types.NameMaxBytes), cat, cat); err != nil || len(b.Named) != 1 {
+		t.Errorf("a name of %d bytes = %+v, %v, want one named parameter", types.NameMaxBytes, b, err)
+	}
+}
+
+// bindEmit binds sql on a catalog with the Stream ev and the table t.
+func bindEmit(t *testing.T, sql string) (Bound, error) {
+	t.Helper()
+	p, perr := syntax.Parse(sql)
+	if perr != nil {
+		t.Fatalf("parse %q: %v", sql, perr)
+	}
+	c := streamAndTable{s: catalog.NewStream(40), t: items(t)}
+	return Bind(p, Catalog{Uses: c, Reads: c}, Request{})
+}
+
+// The columns of a standalone FROM unnest(<parameter>) of an EMIT, which
+// the statement writes without types, take the types of the clauses that
+// they give, as the columns of an INSERT ... SELECT take the types of the
+// target columns: the parameter is then an Array of a Struct of those types.
+// A column that gives no clause has no type, and the EMIT fails with
+// TYPE_MISMATCH. The EMIT is direct, and names the element of an error by
+// rowIndex, only without WHERE and ORDER BY.
+func TestTheColumnsOfAnUnnestOfAnEmitTakeTheTypesOfItsClauses(t *testing.T) {
+	for _, c := range []struct {
+		sql    string
+		typ    string
+		direct bool
+	}{
+		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest(?) AS u(t, p)", "Array(Struct(t STRING, p BYTES))", true},
+		{"EMIT INTO ev TYPE u.t ORDERING KEY u.k HEADERS u.h PAYLOAD X'' FROM unnest($e) AS u(t, k, h)", "Array(Struct(t STRING, k STRING, h Map(STRING, STRING)))", true},
+		{"EMIT INTO ev TYPE t PAYLOAD p VISIBLE AT at FROM unnest(?) AS u(t, p, at)", "Array(Struct(t STRING, p BYTES, at TIMESTAMP))", true},
+		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest(?) AS u(t, p) WHERE u.t <> 'x'", "Array(Struct(t STRING, p BYTES))", false},
+		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest(?) AS u(t, p) ORDER BY u.t", "Array(Struct(t STRING, p BYTES))", false},
+		{"EMIT INTO ev TYPE u.t PAYLOAD X'' FROM unnest(?) AS u(t STRING)", "Array(STRING)", true},
+	} {
+		b, err := bindEmit(t, c.sql)
+		if err != nil {
+			t.Errorf("bind %q: %v", c.sql, err)
+			continue
+		}
+		specs := b.Params
+		if len(b.Named) > 0 {
+			specs = []ParamSpec{b.Named[0].ParamSpec}
+		}
+		e, ok := b.Statement.(*Emit)
+		if len(specs) != 1 || specs[0].Type.String() != c.typ || !ok || e.DirectUnnest != c.direct {
+			t.Errorf("bind %q: the parameters %+v, direct %v, want %s and direct %v", c.sql, specs, ok && e.DirectUnnest, c.typ, c.direct)
+		}
+	}
+	for _, sql := range []string{
+		"EMIT INTO ev TYPE 'x' PAYLOAD u.p FROM unnest(?) AS u(t, p)",
+		"EMIT INTO ev TYPE u.t || 'x' PAYLOAD u.p FROM unnest(?) AS u(t, p)",
+	} {
+		if _, err := bindEmit(t, sql); reasonOf(err) != reasons.TypeMismatch {
+			t.Errorf("bind %q = %v, want TYPE_MISMATCH", sql, err)
+		}
 	}
 }

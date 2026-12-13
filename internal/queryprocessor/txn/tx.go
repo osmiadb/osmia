@@ -1015,24 +1015,24 @@ func (t *Tx) Require(p Precondition) {
 // the table, or changed its definition, and t wrote. The conflict names the
 // table.
 func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
-	t.use(id, catalog.ReadName{Schema: schema, Object: object})
+	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: schema, Object: object})
 }
 
 // UseType records that a statement of t used the nominal type id, whose
 // namespace has the name schema, and which has the name object. The commit of
 // t conflicts when an entry after the snapshot of t dropped the type and t
-// wrote. The conflict names the type (objectType="type",
+// wrote. The conflict names the type (objectType="TYPE",
 // objectName="<schema>.<object>").
 func (t *Tx) UseType(id catalog.ObjectID, schema, object string) {
-	t.use(id, catalog.ReadName{ObjectType: "type", Schema: schema, Object: object})
+	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectNominalType, Schema: schema, Object: object})
 }
 
 // UseLink records that a statement of t traversed or checked the table-level
-// LINK link on table table, whose short table name is tableShort and link name
+// LINK link on table table, whose name with its namespace is tableName and link name
 // is linkName. When t wrote and a commit after the snapshot dropped the link,
-// BuildAgain conflicts naming the link (objectType="link",
-// objectName="<tableShort>.<linkName>").
-func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableShort, linkName string) {
+// BuildAgain conflicts naming the link (objectType="LINK",
+// objectName="<tableName>.<linkName>", with the namespace of the table).
+func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string) {
 	k := usedLink{table: table, link: link}
 	if _, ok := t.usedLinks[k]; ok {
 		return
@@ -1042,11 +1042,11 @@ func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableShort, li
 	}
 	t.usedLinks[k] = struct{}{}
 	t.linkUses = append(t.linkUses, linkUse{
-		step:       t.step,
-		table:      table,
-		link:       link,
-		tableShort: tableShort,
-		linkName:   linkName,
+		step:      t.step,
+		table:     table,
+		link:      link,
+		tableName: tableName,
+		linkName:  linkName,
 	})
 }
 

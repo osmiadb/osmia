@@ -96,7 +96,7 @@ func (r *ScanRead) ReadName() catalog.ReadName {
 	if path == "" {
 		path = r.Table.As
 	}
-	n := catalog.ReadName{Schema: r.Table.Schema, Object: r.Table.Object, Path: path}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: r.Table.Schema, Object: r.Table.Object, Path: path}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.Table.Def, r.Key, r.RangeCols)
 	return n
 }
@@ -393,14 +393,14 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 // reads returns all EXPLAIN Read rows for s.
 func (s *Scan) reads() []Read {
 	if s.Bitmap == nil {
-		return []Read{{ObjectType: "TABLE", ReadName: s.ReadName()}}
+		return []Read{{ReadName: s.ReadName()}}
 	}
 	out := make([]Read, 0, len(s.Bitmap.Reads)+1)
 	if s.Bitmap.PKSource != nil {
-		out = append(out, Read{ObjectType: "TABLE", ReadName: s.Bitmap.PKSource.ReadName()})
+		out = append(out, Read{ReadName: s.Bitmap.PKSource.ReadName()})
 	}
 	for _, r := range s.Bitmap.Reads {
-		out = append(out, Read{ObjectType: "TABLE", ReadName: r.ReadName()})
+		out = append(out, Read{ReadName: r.ReadName()})
 	}
 	return out
 }
@@ -408,7 +408,7 @@ func (s *Scan) reads() []Read {
 // ReadName returns the name of the read of a non-bitmap scan s, as EXPLAIN
 // shows it. A scan is the source of its reads.
 func (s *Scan) ReadName() catalog.ReadName {
-	n := catalog.ReadName{Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(s.Table.Def, s.Range.Key, len(s.Range.Columns))
 	return n
 }

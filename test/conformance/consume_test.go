@@ -366,7 +366,7 @@ func TestConsumeRefusesAStreamThatBreaksItsForm(t *testing.T) {
 		if err == nil {
 			t.Fatal("a stream of a Consumer that does not exist ended with no error")
 		}
-		if got := outcomeOf(t, "Consume", nil, err); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" || got.metadata["objectType"] != "consumer" || got.metadata["objectName"] != "public.nope" {
+		if got := outcomeOf(t, "Consume", nil, err); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" || got.metadata["objectType"] != "CONSUMER" || got.metadata["objectName"] != "public.nope" {
 			t.Errorf("a stream of a Consumer that does not exist = %+v, want OBJECT_NOT_FOUND of the consumer public.nope", got)
 		}
 	}))
@@ -1023,7 +1023,7 @@ func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
 
 			admin.execDDL(t, sqlStep("DROP CONSUMER w"))
 			wantError(t, "Consume stream after DROP CONSUMER", outcomeOf(t, "Consume stream after DROP CONSUMER", nil, cs1.end(t)),
-				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "consumer", "objectName": "public.w"})
+				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"})
 
 			// Recreate Consumer with the same name and verify clean delivery.
 			admin.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE CONSUMER w2 ON jobs"))
@@ -1042,9 +1042,9 @@ func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
 			// 2. DROP STREAM ... CASCADE ends all active waiting Consume streams on that Stream.
 			admin.execDDL(t, sqlStep("DROP STREAM jobs CASCADE"))
 			wantError(t, "Consume stream w after DROP STREAM CASCADE", outcomeOf(t, "Consume stream w after DROP STREAM CASCADE", nil, cs2.end(t)),
-				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "consumer", "objectName": "public.w"})
+				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "CONSUMER", "objectName": "public.w"})
 			wantError(t, "Consume stream w2 after DROP STREAM CASCADE", outcomeOf(t, "Consume stream w2 after DROP STREAM CASCADE", nil, cs3.end(t)),
-				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "consumer", "objectName": "public.w2"})
+				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "CONSUMER", "objectName": "public.w2"})
 
 			// Recreate Stream and Consumer with the same names and verify clean delivery.
 			admin.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))

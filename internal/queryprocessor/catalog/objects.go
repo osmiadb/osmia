@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"fmt"
+	"strings"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -182,15 +183,21 @@ func DecodeIDCounter(value []byte) (ObjectID, error) {
 	return ObjectID(msg.GetHighestId()), nil
 }
 
-// NotFound returns the OBJECT_NOT_FOUND error of the object of the type
-// objectType with the name name.
+// NotFound returns the OBJECT_NOT_FOUND error of the object of the kind
+// objectType, one of the Object constants, with the canonical name name.
 func NotFound(objectType, name string) error {
-	//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
-	return dberr.New(reasons.ObjectNotFound, fmt.Sprintf("the %s %s does not exist", objectType, name),
+	//msgcheck:allow the message and the metadata hold the kind and the name of an object, which the rule allows
+	return dberr.New(reasons.ObjectNotFound, fmt.Sprintf("the %s %s does not exist", KindWords(objectType), name),
 		//msgcheck:allow the type of an object is a constant of the callers
 		dberr.Field(reasons.MetadataObjectType, objectType),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, name))
+}
+
+// KindWords returns the words of the kind of object objectType, one of the
+// Object constants, in a message: "token issuer" for TOKEN_ISSUER.
+func KindWords(objectType string) string {
+	return strings.ToLower(strings.ReplaceAll(objectType, "_", " "))
 }
 
 // Bootstrap returns the mutations of the entry that starts the catalog of a new

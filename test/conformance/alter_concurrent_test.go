@@ -45,7 +45,7 @@ func seenRows(t *testing.T, cl *client, what string, ids ...int64) {
 }
 
 // droppedColumn is the OBJECT_NOT_FOUND of the column c of marks.
-var droppedColumn = notFoundOf("column", "marks.c")
+var droppedColumn = notFoundOf("COLUMN", "public.marks.c")
 
 // A batch that wrote a column, which another batch dropped after the
 // snapshot of the first, fails with OBJECT_NOT_FOUND, with the type and the
@@ -183,7 +183,7 @@ func TestADropOfAColumnDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) 
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.marks"}}
+		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.marks"}}
 		for _, tc := range []struct {
 			name  string
 			steps []string

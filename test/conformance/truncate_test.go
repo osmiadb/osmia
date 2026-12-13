@@ -44,7 +44,7 @@ func TestTruncateTableRemovesEveryRowOfTheTable(t *testing.T) {
 			after := []*osmiav1.Row{note(1, "d"), note(4, "e")}
 			checkResult(t, "SELECT after the INSERT that follows TRUNCATE TABLE", res[4], notesColumns, after, false)
 
-			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.notes", "constraint": "_pkey"}},
+			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.notes", "constraint": "_pkey"}},
 				sqlStep("TRUNCATE TABLE notes"),
 				sqlStep("INSERT INTO notes (id, body) VALUES (5, 'f')"),
 				sqlStep("INSERT INTO notes (id, body) VALUES (5, 'g')"))
@@ -122,7 +122,7 @@ func TestTruncateTableInATenantRemovesTheRowsOfThatTenant(t *testing.T) {
 
 			cl.batchIn(t, "ab", sqlStep("TRUNCATE TABLE invoices"))
 			cl.batch(t, sqlStep("TRUNCATE TABLE plans"))
-			cl.failsIn(t, "b", failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.invoices", "constraint": "_pkey"}},
+			cl.failsIn(t, "b", failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.invoices", "constraint": "_pkey"}},
 				sqlStep("TRUNCATE TABLE invoices"),
 				sqlStep("INSERT INTO invoices (id, amount) VALUES (5, 50)"),
 				sqlStep("INSERT INTO invoices (id, amount) VALUES (5, 51)"))

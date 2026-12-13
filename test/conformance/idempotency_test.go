@@ -116,7 +116,7 @@ func TestAResendWithARecordedKeyGetsTheFirstResponse(t *testing.T) {
 			// A batch that fails records nothing.
 			failing := keyedAdd("order-2", 0)
 			failing.Statements = append(failing.Statements, sqlStep("INSERT INTO counter (id, n) VALUES (1, 0)"))
-			want := failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.counter", "constraint": "_pkey", "stepIndex": "2"}}
+			want := failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.counter", "constraint": "_pkey", "stepIndex": "2"}}
 			checkFailure(t, "a keyed batch that fails", cl.executeTx(t, failing), want)
 			checkFailure(t, "the resend of the batch that failed", cl.executeTx(t, failing), want)
 			got, res = cl.executeTxResponse(t, keyedAdd("order-2", 0))

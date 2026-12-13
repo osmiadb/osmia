@@ -91,7 +91,7 @@ func TestJoinAndASecondItemOfFromFail(t *testing.T) {
 			} {
 				cl.fails(t, q.want(q.sql), sqlStep(q.sql))
 			}
-			missing := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "o.nothing"}}
+			missing := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.orders.nothing"}}
 			cl.fails(t, missing, sqlStep("SELECT o.id FROM orders AS o, unnest(o.nothing) AS n"))
 		},
 	}, orderTables)

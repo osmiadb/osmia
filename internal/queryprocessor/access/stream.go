@@ -82,7 +82,7 @@ func (c streamExists) Check(state txn.State) error {
 		return err
 	}
 	if !found {
-		return catalog.NotFound("stream", c.name)
+		return catalog.NotFound(catalog.ObjectStream, c.name)
 	}
 	return nil
 }

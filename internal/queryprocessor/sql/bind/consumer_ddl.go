@@ -65,7 +65,7 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 		return nil, 0, "", err
 	}
 	if !found || target.Kind != catalog.KindConsumer {
-		return nil, 0, "", notFound("consumer", nsName+"."+name.Name.Name)
+		return nil, 0, "", notFound(catalog.ObjectConsumer, nsName+"."+name.Name.Name)
 	}
 	d, found, err := c.Descriptor(target.ID)
 	if err != nil {
@@ -107,7 +107,7 @@ func (b *binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error)
 		}
 		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
 		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the consumer %s", nsName, full),
-			dberr.Field(reasons.MetadataObjectType, "consumer"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectConsumer),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full))
 	}

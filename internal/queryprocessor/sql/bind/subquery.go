@@ -62,10 +62,11 @@ type UsedType struct {
 
 // UsedLink is a table-level LINK traversed by a statement.
 type UsedLink struct {
-	TableID     catalog.ObjectID
-	LinkID      catalog.LinkID
-	TableObject string
-	LinkName    string
+	TableID catalog.ObjectID
+	LinkID  catalog.LinkID
+	// Table is the name of the table of the link, with its namespace.
+	Table    string
+	LinkName string
 }
 
 // Nested holds the subqueries, paths, used nominal types, and used links of a

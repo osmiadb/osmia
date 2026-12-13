@@ -219,11 +219,28 @@ func (s *scope) resolveMember(ref *syntax.ColumnRef) (*scope, int, memberRef, []
 		}
 		return sc, lvl, m, fields, nil
 	}
-	name := ref.Parts[0].Name
 	if len(s.relations) == 1 {
-		name = s.relations[0].name + "." + name
+		return nil, 0, memberRef{}, nil, s.relations[0].missingColumn(ref.Parts[0].Name)
 	}
-	return nil, 0, memberRef{}, nil, notFound("column", name)
+	return nil, 0, memberRef{}, nil, columnNotFound(ref.Parts[0].Name)
+}
+
+// missingColumn returns the OBJECT_NOT_FOUND error of the column name, which
+// the relation r does not have. A table names the column by its canonical
+// name. Another relation, such as a query of WITH, is no object of the
+// catalog, and the error names no object.
+func (r *relation) missingColumn(name string) error {
+	if r.table == nil {
+		return columnNotFound(r.name + "." + name)
+	}
+	return notFound(catalog.ObjectColumn, r.schema+"."+r.object+"."+name)
+}
+
+// columnNotFound returns the OBJECT_NOT_FOUND error of the column name, of
+// no object of the catalog: it has the kind of the object and no name.
+func columnNotFound(name string) error {
+	//msgcheck:allow the message holds the name of a column in the text of the statement, which the rule allows
+	return dberr.New(reasons.ObjectNotFound, fmt.Sprintf("the column %s does not exist", name), dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn))
 }
 
 // read returns the expression that reads the column c of the level of s
@@ -306,7 +323,7 @@ func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident
 	case len(qualified) == 1:
 		return qualified[0], rest, true, nil
 	case named != nil:
-		return memberRef{}, nil, false, notFound("column", named.name+"."+missing)
+		return memberRef{}, nil, false, named.missingColumn(missing)
 	}
 	return memberRef{}, nil, false, nil
 }
@@ -323,7 +340,7 @@ func (s *scope) named(parts []*syntax.Ident) (*relation, error) {
 	if r := s.qualified[q]; r != nil {
 		return r, nil
 	}
-	return nil, notFound("table", full)
+	return nil, notFound(catalog.ObjectTable, full)
 }
 
 // resolveRef resolves a dot-separated reference ref in scope sc to either a

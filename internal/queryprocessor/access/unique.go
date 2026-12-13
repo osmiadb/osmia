@@ -77,7 +77,7 @@ func uniqueViolation(t Table, u catalog.Unique) error {
 	//msgcheck:allow the message and the metadata hold the names of a table, of columns, and of a constraint, which the rule allows
 	return dberr.New(reasons.UniqueViolation, fmt.Sprintf("two rows of the table %s have the same values in the columns %s; the constraint %s keeps them unique", t.Name, strings.Join(names, ", "), u.Name),
 		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataTable, t.Name),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
 		//msgcheck:allow the name of a constraint is allowed in an error
 		dberr.Field(reasons.MetadataConstraint, u.Name))
 }

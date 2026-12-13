@@ -35,6 +35,9 @@ func (*Unnest) source() {}
 // and then the receipt of the event.
 type ScheduledEvents struct {
 	Stream Stream
+	// As is the name of the item: the name that AS gives, or else
+	// scheduled_events.
+	As string
 }
 
 func (*ScheduledEvents) source() {}
@@ -52,6 +55,10 @@ type DeadLetters struct {
 	// a Query without a tenant ID.
 	Tenant tenant.ID
 	Every  bool
+	// As is the name of the item of FROM: the name that AS gives, or else
+	// dead_letters. It is empty for the DLQ that a REDRIVE or a DELETE FROM
+	// dead_letters() takes from.
+	As string
 }
 
 func (*DeadLetters) source() {}
@@ -507,7 +514,7 @@ func (tableFunctions) ScheduledEvents(functions.Signature) tableKernel {
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
-		return &ScheduledEvents{Stream: s}, nil
+		return &ScheduledEvents{Stream: s, As: r.name}, nil
 	}
 }
 
@@ -540,6 +547,7 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 		if err := sc.add(r, f.Pos()); err != nil {
 			return nil, err
 		}
+		src.As = r.name
 		return src, nil
 	}
 }

@@ -111,7 +111,7 @@ func TestAssertOnAStatementWithNoCountIsAnInvalidRequest(t *testing.T) {
 			cl.checkBoth(t, "SELECT * FROM temp_t", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, false)
 			for _, table := range []string{"accounts", "others"} {
 				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM " + table})
-				wantError(t, "Query of "+table+" after the refused batches", got, connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "table", "objectName": "public." + table})
+				wantError(t, "Query of "+table+" after the refused batches", got, connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "TABLE", "objectName": "public." + table})
 			}
 		},
 	})
@@ -136,10 +136,10 @@ func TestAssertOnAStatementThatFailsGivesTheErrorOfTheStatement(t *testing.T) {
 			const extraInsert = "INSERT INTO accounts (id, owner, active) VALUES (2, '" + markerSQLLiteral + "', NULL)"
 			cl.batch(t, sqlStep(insert))
 			const createOthers = "CREATE TABLE others (id INT64, PRIMARY KEY (id))"
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "public.accounts"}},
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.accounts"}},
 				sqlStep(createOthers),
 				&osmiav1.SqlStep{Sql: createAccounts, Assert: countEq(0)})
-			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.accounts", "constraint": "_pkey"}},
+			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.accounts", "constraint": "_pkey"}},
 				sqlStep(extraInsert),
 				&osmiav1.SqlStep{Sql: insert, Assert: countEq(1)})
 			cl.fails(t, missingTable("gone"),

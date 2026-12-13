@@ -93,17 +93,16 @@ var (
 	MetadataSettlementIndex = MetadataField{5}  // settlementIndex
 	MetadataObjectType      = MetadataField{6}  // objectType
 	MetadataObjectName      = MetadataField{7}  // objectName
-	MetadataTable           = MetadataField{8}  // table
-	MetadataConstraint      = MetadataField{9}  // constraint
-	MetadataColumn          = MetadataField{10} // column
-	MetadataLink            = MetadataField{11} // link
-	MetadataLimit           = MetadataField{12} // limit
-	MetadataJobId           = MetadataField{13} // jobId
-	MetadataSqlOffset       = MetadataField{14} // sqlOffset
-	MetadataKeyType         = MetadataField{15} // keyType
-	MetadataKeyName         = MetadataField{16} // keyName
-	MetadataRangeColumns    = MetadataField{17} // rangeColumns
-	MetadataPath            = MetadataField{18} // path
+	MetadataConstraint      = MetadataField{8}  // constraint
+	MetadataColumn          = MetadataField{9}  // column
+	MetadataLink            = MetadataField{10} // link
+	MetadataLimit           = MetadataField{11} // limit
+	MetadataJobId           = MetadataField{12} // jobId
+	MetadataSqlOffset       = MetadataField{13} // sqlOffset
+	MetadataKeyType         = MetadataField{14} // keyType
+	MetadataKeyName         = MetadataField{15} // keyName
+	MetadataRangeColumns    = MetadataField{16} // rangeColumns
+	MetadataPath            = MetadataField{17} // path
 )
 
 type errorEntry struct {
@@ -151,17 +150,17 @@ var errorTable = [...]errorEntry{
 	{
 		reason:   "CHECK_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
-		metadata: []MetadataField{MetadataTable, MetadataConstraint},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
 	},
 	{
 		reason:   "NOT_NULL_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
-		metadata: []MetadataField{MetadataTable, MetadataColumn},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataColumn},
 	},
 	{
 		reason:   "REFERENCE_VIOLATION",
 		code:     9, // FAILED_PRECONDITION
-		metadata: []MetadataField{MetadataTable, MetadataLink},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataLink},
 	},
 	{
 		reason:   "DEPENDENTS_EXIST",
@@ -180,7 +179,7 @@ var errorTable = [...]errorEntry{
 	{
 		reason:   "UNIQUE_VIOLATION",
 		code:     6, // ALREADY_EXISTS
-		metadata: []MetadataField{MetadataTable, MetadataConstraint},
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
 	},
 	{
 		reason: "NAMED_EVENT_EXISTS",
@@ -297,16 +296,15 @@ var fieldTable = [...]fieldEntry{
 	{name: "rowIndex"},
 	{name: "emitIndex"},
 	{name: "settlementIndex"},
-	{name: "objectType", values: []string{"schema", "type", "table", "column", "link", "index", "constraint", "stream", "consumer", "role", "token", "token_issuer", "job", "query", "node"}},
+	{name: "objectType", values: []string{"SCHEMA", "TYPE", "TABLE", "STREAM", "CONSUMER", "COLUMN", "LINK", "INDEX", "CONSTRAINT", "ROLE", "TOKEN", "TOKEN_ISSUER", "JOB", "QUERY", "NODE", "SHARD"}},
 	{name: "objectName"},
-	{name: "table"},
 	{name: "constraint"},
 	{name: "column"},
 	{name: "link"},
 	{name: "limit", values: []string{"row", "request", "response", "event", "statement_memory", "computed_value", "definition", "catalog", "writes", "read_record", "transactions_in_progress"}},
 	{name: "jobId"},
 	{name: "sqlOffset"},
-	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "EVENT_NAME"}},
+	{name: "keyType", values: []string{"PRIMARY_KEY", "UNIQUE", "INDEX", "EVENT_NAME", "EVENT_SEQ", "VISIBLE_AT", "DEAD_LETTERED_AT"}},
 	{name: "keyName"},
 	{name: "rangeColumns"},
 	{name: "path"},

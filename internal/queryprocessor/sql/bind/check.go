@@ -57,7 +57,7 @@ func (b *binder) checkConstraints(t *catalog.Table, s *syntax.CreateTable, full 
 				names = append(names, col.Name)
 			}
 		}
-		name, err := constraintName(t, c.Name, t.GiveConstraintName(names, "check"), short, full)
+		name, err := constraintName(t, c.Name, t.GiveConstraintName(names, "check"), full)
 		if err != nil {
 			return err
 		}

@@ -235,8 +235,8 @@ metadata_fields {
 }
 metadata_fields {
   name: "rowIndex"
-  description: "The number of the row that failed in the batch. It is the position in `rows` of the `AppendBatch`, counted from 0"
-  errors_with_field: "Errors in the check or the write of one row, such as `TYPE_MISMATCH`, `NOT_NULL_VIOLATION`, `CHECK_VIOLATION`, `TENANT_MISMATCH`, `INVALID_VALUE`, and `SIZE_LIMIT_EXCEEDED`"
+  description: "The number of the input row that failed in the statement. It is the position of the row in the `VALUES` of an `INSERT` or an `EMIT` with two or more rows, or the position of the element in the array of a standalone `FROM unnest(<parameter>)` that feeds an `INSERT` or an `EMIT`, counted from 0. For a structured `AppendBatch`, it is the position in `rows`"
+  errors_with_field: "Errors in the check or the write of one input row: `TYPE_MISMATCH`, `INVALID_VALUE`, `VALUE_OUT_OF_RANGE`, `SIZE_LIMIT_EXCEEDED`, `NOT_NULL_VIOLATION`, `CHECK_VIOLATION`, `UNIQUE_VIOLATION`, `TENANT_MISMATCH`, `REFERENCE_VIOLATION`, and `NAMED_EVENT_EXISTS`"
 }
 metadata_fields {
   name: "emitIndex"
@@ -250,38 +250,39 @@ metadata_fields {
 }
 metadata_fields {
   name: "objectType"
-  description: "The kind of the object"
+  description: "The kind of the object, in the same text as the column `object_type` of `EXPLAIN` and of the system views"
   reasons: "OBJECT_NOT_FOUND"
   reasons: "OBJECT_ALREADY_EXISTS"
   reasons: "DEPENDENTS_EXIST"
   reasons: "TX_CONFLICT"
-  values: "schema"
-  values: "type"
-  values: "table"
-  values: "column"
-  values: "link"
-  values: "index"
-  values: "constraint"
-  values: "stream"
-  values: "consumer"
-  values: "role"
-  values: "token"
-  values: "token_issuer"
-  values: "job"
-  values: "query"
-  values: "node"
+  reasons: "UNIQUE_VIOLATION"
+  reasons: "CHECK_VIOLATION"
+  reasons: "NOT_NULL_VIOLATION"
+  reasons: "REFERENCE_VIOLATION"
+  values: "SCHEMA"
+  values: "TYPE"
+  values: "TABLE"
+  values: "STREAM"
+  values: "CONSUMER"
+  values: "COLUMN"
+  values: "LINK"
+  values: "INDEX"
+  values: "CONSTRAINT"
+  values: "ROLE"
+  values: "TOKEN"
+  values: "TOKEN_ISSUER"
+  values: "JOB"
+  values: "QUERY"
+  values: "NODE"
+  values: "SHARD"
 }
 metadata_fields {
   name: "objectName"
-  description: "The name of the object, with its namespace. The name of a column, an index, or a constraint is `<table>.<name>`, without the namespace"
+  description: "The canonical name of the object. It is `<name>` for an object of the instance, such as a namespace or a role, `<namespace>.<name>` for an object of a namespace, such as a table or a Stream, and `<namespace>.<parent>.<name>` for a column, a link, an index, or a constraint. The name of an index is the name of its column"
   reasons: "OBJECT_NOT_FOUND"
   reasons: "OBJECT_ALREADY_EXISTS"
   reasons: "DEPENDENTS_EXIST"
   reasons: "TX_CONFLICT"
-}
-metadata_fields {
-  name: "table"
-  description: "The name of the table, with its namespace"
   reasons: "UNIQUE_VIOLATION"
   reasons: "CHECK_VIOLATION"
   reasons: "NOT_NULL_VIOLATION"
@@ -340,6 +341,9 @@ metadata_fields {
   values: "UNIQUE"
   values: "INDEX"
   values: "EVENT_NAME"
+  values: "EVENT_SEQ"
+  values: "VISIBLE_AT"
+  values: "DEAD_LETTERED_AT"
 }
 metadata_fields {
   name: "keyName"
@@ -356,3 +360,4 @@ metadata_fields {
   description: "Which read of the statement conflicted, as the column `path` of `EXPLAIN` shows it"
   reasons: "TX_CONFLICT"
 }
+retired: "table"

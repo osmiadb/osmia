@@ -128,7 +128,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 
 			// The primary key is unique in each tenant.
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 300)"))
-			cl.failsIn(t, "a", failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.invoices", "constraint": "_pkey"}},
+			cl.failsIn(t, "a", failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.invoices", "constraint": "_pkey"}},
 				sqlStep("INSERT INTO invoices (id, amount) VALUES (3, 31)"))
 
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 2, 20), invoice("a", 3, 30)}, false)
@@ -209,7 +209,7 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 			invalidRequest := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
 
-			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "t.org"}},
+			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.t.org"}},
 				sqlStep("CREATE TABLE t (id INT64, TENANT KEY (org), PRIMARY KEY (id))"))
 			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org BOOL, id INT64, TENANT KEY (org), PRIMARY KEY (id))"))
 			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org Nullable(STRING), id INT64, TENANT KEY (org), PRIMARY KEY (id))"))

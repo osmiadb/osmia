@@ -37,14 +37,14 @@ var conflictTables = []string{
 
 // eventNameMetadata is the metadata of TX_CONFLICT that names a read of an
 // event name of the Stream ev.
-var eventNameMetadata = map[string]string{"objectType": "stream", "objectName": "public.ev", "keyType": "EVENT_NAME"}
+var eventNameMetadata = map[string]string{"objectType": "STREAM", "objectName": "public.ev", "keyType": "EVENT_NAME"}
 
 // readMetadata returns the metadata of TX_CONFLICT that names a read of the
 // table object, with its namespace, by the key of the kind keyType with the
 // name keyName, whose range the columns rangeColumns narrow, by the path
 // path. An empty keyName or path is not in the metadata.
 func readMetadata(object, keyType, keyName, rangeColumns, path string) map[string]string {
-	m := map[string]string{"objectType": "table", "objectName": object, "keyType": keyType, "rangeColumns": rangeColumns}
+	m := map[string]string{"objectType": "TABLE", "objectName": object, "keyType": keyType, "rangeColumns": rangeColumns}
 	if keyName != "" {
 		m["keyName"] = keyName
 	}
@@ -99,7 +99,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			{"the values of a unique constraint that an INSERT finds absent", []string{"INSERT INTO u (id, email) VALUES (1, 'a@example.com')"}, []string{"INSERT INTO u (id, email) VALUES (2, 'a@example.com')"}, readMetadata("public.u", "UNIQUE", "u_email", "email", "")},
 			{"the check of a link", []string{"INSERT INTO orders (id, customer) VALUES (1, 1)"}, []string{"UPDATE customers SET name = 'd' WHERE id = 1"}, readMetadata("public.customers", "PRIMARY_KEY", "", "id", "")},
 			{"the reads of two statements", []string{"SELECT n FROM w AS first WHERE id = 1", "SELECT n FROM w AS second WHERE id = 2"}, []string{"UPDATE w SET n = 2 WHERE id = 2", "UPDATE w SET n = 2 WHERE id = 1"}, readMetadata("public.w", "PRIMARY_KEY", "", "id", "first")},
-			{"the definition of a table that a DDL statement dropped", []string{"SELECT n FROM gone WHERE id = 1"}, []string{"DROP TABLE gone"}, map[string]string{"objectType": "table", "objectName": "public.gone"}},
+			{"the definition of a table that a DDL statement dropped", []string{"SELECT n FROM gone WHERE id = 1"}, []string{"DROP TABLE gone"}, map[string]string{"objectType": "TABLE", "objectName": "public.gone"}},
 			{"a multi-index bitmap read hitting its first index", []string{"SELECT id FROM bm WHERE a = 1 AND b = 2 ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (10, 1, 99, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "a", "a", "bm")},
 			{"a multi-index bitmap read hitting its second index", []string{"SELECT id FROM bm WHERE a = 1 AND b = 2 ORDER BY ord"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (11, 99, 2, 99, ARRAY[], 2)"}, readMetadata("public.bm", "INDEX", "b", "b", "bm")},
 			{"a multi-index LINK and Array read hitting LINK auto-index", []string{"SELECT id FROM bm WHERE parent = 1 AND has(tags, 'x')"}, []string{"INSERT INTO bm (id, a, b, ord, tags, parent) VALUES (12, 99, 99, 99, ARRAY['z'], 1)"}, readMetadata("public.bm", "INDEX", "parent", "parent", "bm")},
@@ -175,7 +175,7 @@ func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
 				r.cl.batch(t, sqlStep("CANCEL (SELECT receipt FROM scheduled_events(s))"))
 			})
 			wantError(t, "the long batch whose Emit keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT",
-				map[string]string{"objectType": "stream", "objectName": "public.s", "keyType": "EVENT_NAME", "emitIndex": "1"})
+				map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_NAME", "emitIndex": "1"})
 		},
 	})
 }

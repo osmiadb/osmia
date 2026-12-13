@@ -103,12 +103,12 @@ var errMatchStop = errors.New("the read of the DLQ stops")
 // values reads through acct. A REDRIVE and a DELETE FROM dead_letters() read
 // the DLQ with it.
 //
-// It records the read of the keys that it touched, with no source: from the
+// It records the read of the keys that it touched, through the source src: from the
 // start of rng up to the key at which fn stopped, that key included, or the
 // whole range when fn did not stop. So a commit after the snapshot that
 // changes an event in the keys before that key, or adds one there, is a
 // conflict, and an event that moves to the DLQ after them is not.
-func MatchDeadLetters(tx StreamReader, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error)) error {
+func MatchDeadLetters(tx StreamReader, src catalog.ReadSource, acct *account.Statement, d catalog.DeadLetters, kt keyspace.Tenant, rng DeadLetterRange, fn func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error)) error {
 	id := uint64(d.Consumer.ID)
 	whole, err := keyspace.ConsumerDLQSpan(id, kt)
 	if err != nil {
@@ -154,9 +154,9 @@ func MatchDeadLetters(tx StreamReader, acct *account.Statement, d catalog.DeadLe
 		return err
 	}
 	if stopped {
-		return tx.RecordReadRange(nil, lower, keyAfter(touched))
+		return tx.RecordReadRange(src, lower, keyAfter(touched))
 	}
-	return tx.RecordReadRange(nil, lower, upper)
+	return tx.RecordReadRange(src, lower, upper)
 }
 
 // DeadLetterPageOptions configures ScanDeadLetterPage.

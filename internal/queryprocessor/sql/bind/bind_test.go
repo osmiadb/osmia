@@ -364,7 +364,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"EMIT INTO s",
 		"SELECT count(*) FILTER (WHERE id > 0) FROM t",
 		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM ? TO ? STEP '1 day'",
-		"SELECT id FROM t WHERE id = $id",
 		"SELECT id FROM t WHERE OPTIONAL (id = ?)",
 		"UPDATE t SET OPTIONAL id = 1 WHERE id = 1",
 		"SELECT id FROM t ORDER BY SWITCH $sort WHEN 'a' THEN id ASC END",

@@ -28,7 +28,7 @@ type keyRead struct {
 func keyOf(t Table, k catalog.Key) keyRead { return keyRead{def: t.Def, name: t.Name, key: k} }
 
 func (r keyRead) ReadName() catalog.ReadName {
-	n := catalog.ReadName{}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable}
 	n.Schema, n.Object = catalog.SplitName(r.name)
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.def, r.key, -1)
 	return n

@@ -279,7 +279,7 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 // scheduledKeyOrderPage runs the paginated SELECT pp of the scheduled events
 // of the tenant kt of a Stream in the order of visible_at and then of seq:
 // it reads a page of their index by visible_at from the boundary of the
-// token tok. The read has no source, as EXPLAIN shows no row for it.
+// token tok. The scan of pp is the source of the read.
 func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, kt keyspace.Tenant, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	sp := pp.Stream
 	opts := access.StreamPageOptions{ScanLimit: page.ScanLimit}
@@ -289,7 +289,7 @@ func (r *run) scheduledKeyOrderPage(pp *plan.PagePlan, kt keyspace.Tenant, hasTo
 	}
 	scan := func(reverse bool, fn func(row access.Row, size int) (access.PageAction, error)) (access.PageScanResult, error) {
 		opts.Reverse = reverse
-		return access.ScanScheduledPage(r.tx, nil, r.acct, sp.Scan.Stream.StreamRef, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
+		return access.ScanScheduledPage(r.tx, sp.Scan, r.acct, sp.Scan.Stream.StreamRef, kt, opts, func(values []types.Value, size int) (access.PageAction, error) {
 			return fn(access.Row{Values: values}, size)
 		})
 	}

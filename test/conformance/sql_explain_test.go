@@ -24,6 +24,22 @@ var explainColumns = func() []*osmiav1.Column {
 	return out
 }()
 
+// explainRow returns the row of EXPLAIN with the values vs of the columns
+// from object_type to path, and the values of a read that no OPTIONAL term
+// makes, that gives the order of no branch of ORDER BY SWITCH, and that gives
+// no page.
+func explainRow(vs ...*osmiav1.Value) *osmiav1.Row {
+	return values(append(vs, boolValue(false), nullValue(), nullValue())...)
+}
+
+// paged returns the row r of EXPLAIN of a read of the top level of a SELECT
+// with page_size > 0: key_ordered is ordered.
+func paged(r *osmiav1.Row, ordered bool) *osmiav1.Row {
+	vs := slices.Clone(r.GetValues())
+	vs[len(vs)-1] = boolValue(ordered)
+	return values(vs...)
+}
+
 // readOf returns the row of EXPLAIN of a read of the table public.table by
 // its primary key, whose range the columns of the key cols narrow. The
 // statement names the table with no alias.
@@ -38,7 +54,7 @@ func readAs(path, table string, cols ...string) *osmiav1.Row {
 	for i, c := range cols {
 		names[i] = stringValue(c)
 	}
-	return values(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(names...), stringValue(path))
+	return explainRow(stringValue("TABLE"), stringValue("public"), stringValue(table), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(names...), stringValue(path))
 }
 
 // EXPLAIN returns a row for each read of a table by its statement, in the
@@ -197,9 +213,9 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 				{sqlStep("EXPLAIN COMMIT"), invalid},
 				{sqlStep("EXPLAIN EXPLAIN SELECT * FROM orders"), invalid},
 				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = ?"), invalid},
-				{sqlStep("EXPLAIN SELECT * FROM nothing"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "public.nothing"}}},
+				{sqlStep("EXPLAIN SELECT * FROM nothing"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.nothing"}}},
 				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = ?", stringValue("1")), failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "40"}}},
-				{sqlStep("EXPLAIN REDRIVE CONSUMER c"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "consumer", "objectName": "public.c"}}},
+				{sqlStep("EXPLAIN REDRIVE CONSUMER c"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.c"}}},
 			} {
 				cl.fails(t, q.want, q.step)
 			}
@@ -790,4 +806,162 @@ func hundredths(t *testing.T, s string) int64 {
 		n = -n
 	}
 	return n
+}
+
+// explainedRead returns the metadata of TX_CONFLICT that names the read of
+// the row r of EXPLAIN: its object, its key, the columns that narrow its
+// range, and its path, without an item whose value is NULL.
+func explainedRead(r *osmiav1.Row) map[string]string {
+	v := r.GetValues()
+	m := map[string]string{"objectType": v[0].GetStringValue(), "objectName": v[1].GetStringValue() + "." + v[2].GetStringValue()}
+	for i, k := range map[int]string{3: "keyType", 4: "keyName", 6: "path"} {
+		if _, null := v[i].GetKind().(*osmiav1.Value_Null); !null {
+			m[k] = v[i].GetStringValue()
+		}
+	}
+	var cols []string
+	for _, c := range v[5].GetArrayValue().GetValues() {
+		cols = append(cols, c.GetStringValue())
+	}
+	m["rangeColumns"] = strings.Join(cols, ",")
+	return m
+}
+
+// The read of the events of a Stream and of its scheduled events each have
+// one row of EXPLAIN, and a conflict on the read names it with the items of
+// that row: the Stream, the key EVENT_SEQ or VISIBLE_AT, the columns that
+// narrow the range, and the path.
+func TestExplainNamesTheReadsOfAStreamAsTheirConflictsDo(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
+		for i, tc := range []struct{ read, write string }{
+			{"SELECT seq FROM %s AS e WHERE seq >= 1", "EMIT INTO %s TYPE 'e' PAYLOAD X''"},
+			{"SELECT seq FROM %s WHERE emitted_at >= NOW()", "EMIT INTO %s TYPE 'e' PAYLOAD X''"},
+			{"SELECT seq FROM scheduled_events(%s) AS s", "EMIT INTO %s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"},
+			{"SELECT seq FROM scheduled_events(%s)", "EMIT INTO %s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"},
+		} {
+			stream := "ev" + strconv.Itoa(i)
+			cl.execDDL(t, sqlStep("CREATE STREAM "+stream))
+			read := strings.Replace(tc.read, "%s", stream, 1)
+			a := cl.begin(t, &osmiav1.BeginTx{})
+			rows := a.run(t, sqlStep("EXPLAIN "+read)).GetRows().GetRows()
+			if len(rows) != 1 {
+				t.Fatalf("EXPLAIN %s has the rows %v, want one", read, rows)
+			}
+			a.run(t, sqlStep(read))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			cl.emitIn(t, "", sqlStep(strings.Replace(tc.write, "%s", stream, 1)))
+			wantError(t, "the commit after a conflict on "+read, a.commit(t), connect.CodeAborted, "TX_CONFLICT", explainedRead(rows[0]))
+		}
+	}))
+}
+
+// EXPLAIN <SELECT> with page_size > 0 shows in key_ordered whether the read
+// of the top level of the SELECT gives the rows in the order of its key,
+// and stops at the end of a page, or reads every row that matches. A read of
+// an index that only filters the rows by WHERE has NULL, and so have a path
+// that the SELECT reads and each read of EXPLAIN without page_size.
+func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the test sends EXPLAIN with page_size by Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE owners (id INT64, name STRING, PRIMARY KEY (id))"),
+				sqlStep("CREATE TABLE pets (id INT64, owner INT64, name STRING, PRIMARY KEY (id), LINK owner_link (owner) TO owners)"),
+				sqlStep("CREATE TABLE tags (id INT64, v INT64, w INT64, PRIMARY KEY (id), INDEX (v), INDEX (w))"),
+				sqlStep("CREATE TABLE people (id INT64, name STRING, PRIMARY KEY (id), INDEX (name))"),
+				sqlStep("CREATE TABLE projects (id INT64, owner INT64, name STRING, PRIMARY KEY (id), INDEX (name), INDEX (owner), LINK owner_link (owner) TO people)"),
+			)
+			for _, tc := range []struct {
+				sql  string
+				want []*osmiav1.Row
+			}{
+				{"SELECT id FROM pets ORDER BY id", []*osmiav1.Row{paged(readOf("pets"), true)}},
+				{"SELECT id FROM pets ORDER BY id DESC", []*osmiav1.Row{paged(readOf("pets"), true)}},
+				{"SELECT id FROM pets ORDER BY name", []*osmiav1.Row{paged(readOf("pets"), false)}},
+				{"SELECT p.id, p.owner_link.name AS o FROM pets AS p ORDER BY p.id", []*osmiav1.Row{paged(readAs("p", "pets"), true), readAs("p.owner_link", "owners", "id")}},
+				{"SELECT id FROM tags WHERE v > 1 ORDER BY id", []*osmiav1.Row{paged(readOf("tags"), true), keyRead("tags", "INDEX", "v", "v")}},
+				{"SELECT id FROM tags WHERE v > 1 ORDER BY w", []*osmiav1.Row{keyRead("tags", "INDEX", "v", "v"), paged(keyRead("tags", "INDEX", "w"), true)}},
+				{"SELECT p.id FROM projects AS p WHERE p.name = 'test' ORDER BY p.owner_link.name", []*osmiav1.Row{keyReadAs("p", "projects", "INDEX", "name", "name"), paged(keyReadAs("p", "projects", "INDEX", "owner", "owner"), true), readAs("p.owner_link", "people", "id"), keyReadAs("p.owner_link", "people", "INDEX", "name")}},
+			} {
+				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, PageSize: 1})
+				if out.code != 0 {
+					t.Fatalf("EXPLAIN %s with page_size = 1 = %+v", tc.sql, out)
+				}
+				checkRowSet(t, "EXPLAIN "+tc.sql+" with page_size = 1", res.GetColumns(), res.GetRows(), explainColumns, tc.want, true)
+				unpaged := make([]*osmiav1.Row, len(tc.want))
+				for i, r := range tc.want {
+					unpaged[i] = paged(r, false)
+					unpaged[i].Values[len(r.GetValues())-1] = nullValue()
+				}
+				cl.checkQueryIn(t, "", "EXPLAIN "+tc.sql, explainColumns, unpaged, true)
+			}
+		},
+	})
+}
+
+// A batch whose read of the events of a Stream, of its scheduled events, or
+// of the DLQ of a Consumer conflicts in each of its runs gets TX_CONFLICT on
+// each entry point, and the metadata names the read as its row of EXPLAIN
+// does, with the index of the statement of the read.
+func TestExplainNamesTheReadsOfABatchAsItsConflictsDo(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
+		run: func(t *testing.T, c combination) {
+			r := startRetryServer(t, c)
+			g := newClient(t, r.s, entryGRPC)
+			r.cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER dlq ON ev"))
+			var steps []*osmiav1.SqlStep
+			for range concurrentRuns {
+				steps = append(steps, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
+			}
+			r.cl.emitIn(t, "", steps...)
+			cs := g.consume(t, "dlq")
+			cs.credit(t, concurrentRuns)
+			for _, m := range cs.take(t, concurrentRuns) {
+				g.settleOK(t, termAction(m.GetReceipt(), ""))
+			}
+			r.control(`{"op":"fault","kind":"clock","name":"` + faultShortBatchLimit + `","on":true}`)
+			for _, tc := range []struct {
+				read  string
+				write func(i int) *osmiav1.ExecuteTxRequest
+			}{
+				{"SELECT seq FROM ev", func(int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("EMIT INTO ev TYPE 'e' PAYLOAD X''")
+				}},
+				{"SELECT seq FROM scheduled_events(ev)", func(int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("EMIT INTO ev TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'")
+				}},
+				{"SELECT seq FROM dead_letters(dlq)", func(i int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("DELETE FROM dead_letters(dlq) WHERE seq = " + strconv.Itoa(i+1))
+				}},
+			} {
+				out, res := r.cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.read})
+				rows := res.GetRows()
+				if out.code != 0 || len(rows) != 1 {
+					t.Fatalf("EXPLAIN %s = %v with the rows %v, want one row", tc.read, out, rows)
+				}
+				want := explainedRead(rows[0])
+				want["stepIndex"] = "0"
+				got, _ := r.conflictEachRunWith(t, sqlBatch(tc.read, "UPDATE w SET n = n + 1 WHERE id = 1"), func(i int) {
+					if got := r.cl.executeTx(t, tc.write(i)); got.code != 0 {
+						t.Fatalf("the write in the run %d of the batch of %s = %v, want its results", i, tc.read, got)
+					}
+				})
+				wantError(t, "the batch of "+tc.read+" that keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT", want)
+			}
+			r.wantN(t, 0)
+		},
+	})
 }

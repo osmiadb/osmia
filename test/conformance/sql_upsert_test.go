@@ -167,7 +167,7 @@ func TestAnUpsertKeepsTheRulesOfTheTable(t *testing.T) {
 			cl.fails(t, wantReferenceViolation("public.stock", "shelf_link"), sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (2, 9, 20, 3) ON CONFLICT (id) DO NOTHING"))
 			cl.batch(t, sqlStep("INSERT INTO stock (id, shelf, price, qty) VALUES (1, 9, 20, 3) ON CONFLICT (id) DO UPDATE SET qty = 7"))
 
-			cl.fails(t, wantLinked("stock.shelf_link"), sqlStep("INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3"))
+			cl.fails(t, wantLinked("public.stock.shelf_link"), sqlStep("INSERT INTO shelves (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET id = 3"))
 			cl.batch(t, sqlStep("INSERT INTO shelves (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 3"))
 
 			want := []*osmiav1.Row{values(int64Value(1), int64Value(2), int64Value(7), int64Value(70))}
@@ -221,11 +221,11 @@ func TestAnUpsertChecksItsConflictTargetAndItsSet(t *testing.T) {
 				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (a) DO UPDATE SET c = 4", invalid},
 				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (a, b, c) DO NOTHING", invalid},
 				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (a, a, b) DO NOTHING", invalid},
-				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (a, nope) DO NOTHING", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "pairs.nope"}}},
+				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (a, nope) DO NOTHING", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.pairs.nope"}}},
 				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (b, a) DO UPDATE SET d = 4", invalid},
 				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (b, a) DO UPDATE SET c = 4, c = 5", invalid},
 				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (c) DO UPDATE SET c = c + 1", invalid},
-				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (c) DO UPDATE SET nope = 1", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "pairs.nope"}}},
+				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (c) DO UPDATE SET nope = 1", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.pairs.nope"}}},
 				{"INSERT INTO pairs (a, b, c) VALUES (1, 2, 3) ON CONFLICT (c) DO UPDATE SET c = TRUE", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "79"}}},
 				{"INSERT INTO excluded (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 3", invalid},
 			} {

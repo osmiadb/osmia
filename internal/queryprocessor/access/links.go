@@ -52,7 +52,23 @@ type tableTargetCheck struct {
 	t      Table
 	target *catalog.TableTarget
 	key    []byte
+	// row is the index of the first row of the statement that owes the
+	// check.
+	row int
 }
+
+// RowError is an error of a check that Finish runs after the last row of
+// the statement, with the index of the row of the statement that owed the
+// check: the N of its Change.
+type RowError struct {
+	Row int
+	Err error
+}
+
+func (e *RowError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the error of the check.
+func (e *RowError) Unwrap() error { return e.Err }
 
 // removedKey is the key of a row of t that the statement took away: key,
 // with the tenant id of the row and the values of its primary key columns.
@@ -133,7 +149,7 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 				return err
 			}
 			c.tableNamed[dedup] = true
-			c.tableTargets = append(c.tableTargets, tableTargetCheck{t: t, target: target, key: key})
+			c.tableTargets = append(c.tableTargets, tableTargetCheck{t: t, target: target, key: key, row: ch.N})
 		}
 	}
 	if len(t.Links.TableIncoming) == 0 || !ch.moves() || c.gone[string(ch.Old.key)] {
@@ -173,7 +189,8 @@ func tableTargetKey(target catalog.TableTarget, id tenant.ID, vals []types.Value
 }
 
 // Finish runs the checks that c keeps, on the state at the end of the
-// statement: after the last call of Apply. It reads through tx, and passes
+// statement: after the last call of Apply. The REFERENCE_VIOLATION of a row
+// that names a target that does not exist is a RowError. It reads through tx, and passes
 // each key that it reads through acct. The read of the key of a target has
 // the target as its source, and the read of the rows that point to a key
 // has the link. The read of a key that the statement took away has the
@@ -189,7 +206,7 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 			return err
 		}
 		if !found {
-			return tableReferenceViolation(ch)
+			return &RowError{Row: ch.row, Err: tableReferenceViolation(ch)}
 		}
 	}
 	for _, r := range c.removed {
@@ -399,7 +416,7 @@ func tableReferenceViolation(ch tableTargetCheck) error {
 	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
 	return dberr.New(reasons.ReferenceViolation, fmt.Sprintf("the link %s of a row of the table %s names a row that the table %s does not have%s", ch.target.Link.Name, ch.t.Name, ch.target.Name, where),
 		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataTable, ch.t.Name),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, ch.t.Name),
 		//msgcheck:allow the name of a link is allowed in an error
 		dberr.Field(reasons.MetadataLink, ch.target.Link.Name))
 }
@@ -410,7 +427,7 @@ func tableLinkedRow(name string, in catalog.TableIncoming) error {
 	link := catalog.LinkName(in.Name, in.Link.Name)
 	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
 	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the statement removes a row of the table %s, or changes its primary key, and the link %s of the table %s still points to the row; remove the rows that point to it first", name, in.Link.Name, in.Name),
-		dberr.Field(reasons.MetadataObjectType, "link"),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, link))
 }

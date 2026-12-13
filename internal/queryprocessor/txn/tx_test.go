@@ -423,7 +423,7 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			}
 			for i, want := range []Conflicted{
 				{Step: 0, InStep: true},
-				{Step: 1, InStep: true, Name: catalog.ReadName{Definition: true, Schema: "public", Object: "t"}, Named: true},
+				{Step: 1, InStep: true, Name: catalog.ReadName{ObjectType: catalog.ObjectTable, Definition: true, Schema: "public", Object: "t"}, Named: true},
 				{Step: 1, InStep: true},
 				{},
 			} {

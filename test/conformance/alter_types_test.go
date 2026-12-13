@@ -58,7 +58,7 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				sqlStep("CREATE TABLE t (id INT64, name STRING, d DECIMAL(5, 2), at TIMESTAMP('Asia/Tokyo'), p INT64, PRIMARY KEY (id), INDEX (name), LINK p_link (p) TO parents)"))
 			cl.batch(t, sqlStep("INSERT INTO parents (id) VALUES (1)"),
 				sqlStep("INSERT INTO t (id, name, d, at, p) VALUES (1, 'a', 123.45, '2026-01-15T09:00:00', 1)"))
-			cl.fails(t, wantLinked("t.p_link"), sqlStep("DELETE FROM parents WHERE id = 1"))
+			cl.fails(t, wantLinked("public.t.p_link"), sqlStep("DELETE FROM parents WHERE id = 1"))
 
 			cl.execDDL(t,
 				sqlStep("ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING)"),
@@ -126,8 +126,8 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 				sqlStep("CREATE TABLE kids (id INT64, parent DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (parent) TO parents)"),
 				sqlStep("CREATE TABLE heirs (id DECIMAL(5, 2), PRIMARY KEY (id), LINK parent_link (id) TO parents)"),
 				sqlStep("CREATE TABLE wills (id INT64, heir DECIMAL(5, 2), PRIMARY KEY (id), LINK heir_link (heir) TO heirs)"))
-			cl.execDDLFails(t, wantDependent("link", "kids.parent_link"), sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
-			cl.execDDLFails(t, wantDependent("link", "wills.heir_link"), sqlStep("ALTER TABLE heirs ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
+			cl.execDDLFails(t, wantDependent("LINK", "public.kids.parent_link"), sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
+			cl.execDDLFails(t, wantDependent("LINK", "public.wills.heir_link"), sqlStep("ALTER TABLE heirs ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
 			cl.execDDL(t, sqlStep("DROP TABLE wills"), sqlStep("DROP TABLE heirs"))
 			cl.execDDL(t, sqlStep("ALTER TABLE kids DROP LINK parent_link"),
 				sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
@@ -163,8 +163,8 @@ func TestATimeZoneChangeFailsWhileAnExpressionReadsTheZone(t *testing.T) {
 				CONSTRAINT recent CHECK (ends > '2026-01-01T00:00:00')
 			)`))
 			cl.batch(t, sqlStep("INSERT INTO events (id, at, ends) VALUES (1, '2026-01-15T09:00:00', '2026-01-15T10:00:00')"))
-			cl.execDDLFails(t, wantDependent("column", "events.label"), sqlStep("ALTER TABLE events ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/Paris')"))
-			cl.execDDLFails(t, wantDependent("constraint", "events.recent"), sqlStep("ALTER TABLE events ALTER COLUMN ends SET DATA TYPE TIMESTAMP('Europe/Paris')"))
+			cl.execDDLFails(t, wantDependent("COLUMN", "public.events.label"), sqlStep("ALTER TABLE events ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/Paris')"))
+			cl.execDDLFails(t, wantDependent("CONSTRAINT", "public.events.recent"), sqlStep("ALTER TABLE events ALTER COLUMN ends SET DATA TYPE TIMESTAMP('Europe/Paris')"))
 			cl.execDDL(t, sqlStep("ALTER TABLE events ALTER COLUMN label DROP EXPRESSION"), sqlStep("ALTER TABLE events ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/Paris')"))
 			cl.batch(t, sqlStep("INSERT INTO events (id, at, ends, label) VALUES (2, '2026-01-15T01:00:00', '2026-01-15T10:00:00', 'b')"))
 			cl.checkBoth(t, "SELECT id, label, CAST(at AS STRING) AS at, CAST(later AS STRING) AS later FROM events", nil,
@@ -197,7 +197,7 @@ func TestDropExpressionKeepsTheStoredValues(t *testing.T) {
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER TABLE t ALTER COLUMN n DROP EXPRESSION"))
 			cl.execDDL(t, sqlStep("ALTER TABLE t ALTER COLUMN g DROP EXPRESSION"))
 			cl.batch(t, sqlStep("UPDATE t SET n = 7"), sqlStep("INSERT INTO t (id, n, g) VALUES (2, 3, 100)"))
-			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.t", "column": "g"}},
+			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.t", "column": "g"}},
 				sqlStep("INSERT INTO t (id, n) VALUES (3, 1)"))
 			if c.configuration == configSingleNode {
 				s = s.restart(t)
@@ -244,7 +244,7 @@ func TestTheFieldActionsChangeTheStructsOfTheRows(t *testing.T) {
 				sqlStep("ALTER TABLE t ALTER COLUMN xs ADD FIELD z Nullable(INT64)"),
 				sqlStep("ALTER TABLE t ALTER COLUMN m ADD FIELD z Nullable(INT64)"))
 			cl.execDDL(t, sqlStep("ALTER TABLE t ALTER COLUMN s ADD FIELD b Nullable(STRING)"))
-			cl.execDDLFails(t, wantDependent("column", "t.g"), sqlStep("ALTER TABLE t ALTER COLUMN s DROP FIELD aa"))
+			cl.execDDLFails(t, wantDependent("COLUMN", "public.t.g"), sqlStep("ALTER TABLE t ALTER COLUMN s DROP FIELD aa"))
 			cl.batch(t, sqlStep("INSERT INTO t (id, s, xs, m) VALUES (2, STRUCT(2 AS aa, 'two' AS c, 'b2' AS b), ARRAY[STRUCT(11 AS x, 12 AS z)], MAP['k' => STRUCT(21 AS y, 22 AS z)])"))
 			cl.fails(t, wantCheckViolation("public.t", "positive"), sqlStep("UPDATE t SET s = STRUCT(-1 AS aa, NULL AS c, NULL AS b) WHERE id = 1"))
 			if c.configuration == configSingleNode {
@@ -334,9 +334,9 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 			cl.batch(t, sqlStep("INSERT INTO a (id, n, k) VALUES (1, 1, 1)"), sqlStep("INSERT INTO b (id, a_id) VALUES (1, 1)"), sqlStep("UPDATE a SET b_id = 1 WHERE id = 1"))
 			cl.fails(t, wantUniqueViolation("public.a", "k_key"), sqlStep("INSERT INTO a (id, n, k) VALUES (2, 2, 1)"))
 			cl.fails(t, wantCheckViolation("public.a", "_k_check"), sqlStep("INSERT INTO a (id, n, k) VALUES (2, 2, 0)"))
-			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.a", "column": "n"}}, sqlStep("INSERT INTO a (id, k) VALUES (2, 2)"))
+			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a", "column": "n"}}, sqlStep("INSERT INTO a (id, k) VALUES (2, 2)"))
 			cl.fails(t, wantReferenceViolation("public.a", "b_link"), sqlStep("INSERT INTO a (id, b_id, n, k) VALUES (2, 9, 2, 2)"))
-			cl.fails(t, wantLinked("a.b_link"), sqlStep("DELETE FROM b WHERE id = 1"))
+			cl.fails(t, wantLinked("public.a.b_link"), sqlStep("DELETE FROM b WHERE id = 1"))
 			cl.checkBoth(t, "SELECT id FROM a WHERE n = 1", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(1))}, false)
 		},
 	})
@@ -395,7 +395,7 @@ func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 				cl = newClient(t, s, c.entryPoint)
 				check(cl)
 			}
-			pk := failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.d", "constraint": "_pkey"}}
+			pk := failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.d", "constraint": "_pkey"}}
 			cl.fails(t, pk, sqlStep("INSERT INTO d (k, u, x, at, ua, s, q, r) VALUES (1.1, 9, 9, NOW(), NOW(), 'z', 1, 1)"))
 			cl.fails(t, wantUniqueViolation("public.d", "u_key"), sqlStep("INSERT INTO d (k, u, x, at, ua, s, q, r) VALUES (9, 2.2, 9, NOW(), NOW(), 'z', 1, 1)"))
 			cl.fails(t, wantUniqueViolation("public.d", "ua_key"), sqlStep("INSERT INTO d (k, u, x, at, ua, s, q, r) VALUES (9, 9, 9, NOW(), '2026-01-15T01:00:00Z', 'z', 1, 1)"))
@@ -428,8 +428,8 @@ func TestATimeZoneChangeFailsWhileHasOrAJSONOfAnArrayReadsTheZone(t *testing.T) 
 			cl.execDDL(t, sqlStep("CREATE TABLE z (id INT64, n INT64, at TIMESTAMP('Asia/Tokyo'), PRIMARY KEY (id), CONSTRAINT c CHECK (has(ARRAY['2026-01-15T09:00:00'], at)))"),
 				sqlStep("CREATE TABLE j (id INT64, at TIMESTAMP('Asia/Tokyo'), g JSON AS (CAST(ARRAY[at] AS JSON)) STORED, PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO z (id, n, at) VALUES (1, 0, '2026-01-15T00:00:00Z')"), sqlStep("INSERT INTO j (id, at) VALUES (1, '2026-01-15T00:00:00Z')"))
-			cl.execDDLFails(t, wantDependent("constraint", "z.c"), sqlStep("ALTER TABLE z ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/London')"))
-			cl.execDDLFails(t, wantDependent("column", "j.g"), sqlStep("ALTER TABLE j ALTER COLUMN at SET DATA TYPE TIMESTAMP"))
+			cl.execDDLFails(t, wantDependent("CONSTRAINT", "public.z.c"), sqlStep("ALTER TABLE z ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/London')"))
+			cl.execDDLFails(t, wantDependent("COLUMN", "public.j.g"), sqlStep("ALTER TABLE j ALTER COLUMN at SET DATA TYPE TIMESTAMP"))
 			cl.batch(t, sqlStep("UPDATE z SET n = 1 WHERE id = 1"), sqlStep("INSERT INTO j (id, at) VALUES (2, '2026-01-15T00:00:00Z')"))
 			cl.checkBoth(t, "SELECT id, g FROM j ORDER BY id", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "g", Type: "JSON"}},
@@ -490,7 +490,7 @@ func TestRowsTakeTheFieldAndTypeChangesOfArraysAndMaps(t *testing.T) {
 			sqlStep("ALTER TABLE t ALTER COLUMN m ADD FIELD w Nullable(STRING)"),
 			sqlStep("ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(10, 2)"),
 			sqlStep("ALTER TABLE t DROP LINK r_link"))
-		checkFailure(t, "CommitTx after the type changes", tx.commit(t), failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.t"}})
+		checkFailure(t, "CommitTx after the type changes", tx.commit(t), failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.t"}})
 		cl.batch(t, sqlStep("DELETE FROM p WHERE id = 2"))
 		check := func(cl *client) {
 			t.Helper()
@@ -533,7 +533,7 @@ func TestNestedFieldPathsChangeTheRowsAndTheExpressions(t *testing.T) {
 			sqlStep("ALTER TABLE t ALTER COLUMN s RENAME FIELD b.e.f TO ff"),
 			sqlStep("ALTER TABLE t ALTER COLUMN s DROP FIELD b.e.g"),
 			sqlStep("ALTER TABLE t ALTER COLUMN s ADD FIELD b.e.g Nullable(STRING)"))
-		checkFailure(t, "CommitTx after the field actions", tx.commit(t), failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.t"}})
+		checkFailure(t, "CommitTx after the field actions", tx.commit(t), failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.t"}})
 		cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES (2, STRUCT(2 AS a, STRUCT('y' AS cc, ARRAY[STRUCT(6 AS ff, NULL AS g)] AS e, NULL AS d) AS b))"))
 		sType := "Struct(a INT64, b Struct(cc STRING, e Array(Struct(ff INT64, g Nullable(STRING))), d Nullable(INT64)))"
 		check := func(cl *client, first *osmiav1.Value, h int64) {

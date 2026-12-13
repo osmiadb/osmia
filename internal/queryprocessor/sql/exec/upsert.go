@@ -43,12 +43,13 @@ type upserted struct {
 }
 
 // upsert runs the plan p of an INSERT ... ON CONFLICT. The count is the
-// number of the rows that it inserted and changed. An INSERT ... SELECT
-// runs its query to the end before it decides a row, as INSERT ... SELECT
-// does without ON CONFLICT, and holds each row of the query until the
-// statement decided them all. last_insert_value() of the transaction gives
-// the last row that the statement inserted: an INSERT ... VALUES gives each
-// row as it inserts it, and an INSERT ... SELECT gives its last row after it
+// number of the rows that it inserted and changed. It takes its rows as
+// insert does: an INSERT ... SELECT whose query does not stream runs its
+// query to the end before it decides a row, and holds each row of the query
+// until the statement decided them all. An error of a row names it by
+// rowIndex as insert says. last_insert_value() of the transaction gives the
+// last row that the statement inserted: an INSERT ... VALUES gives each row
+// as it inserts it, and an INSERT ... SELECT gives its last row after it
 // decided them all.
 func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	t := r.table(p.Table.TableRef)
@@ -56,62 +57,54 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 	if p.OnConflict.Update != nil {
 		u.keys = map[string]bool{}
 	}
-	if p.Source == nil {
-		for i, exprs := range p.Rows {
-			values := make([]types.Value, len(exprs))
-			for j, x := range exprs {
-				v, err := x.Eval(nil, env)
-				if err != nil {
-					return Result{}, err
-				}
-				values[j] = v
-			}
-			row, err := r.insertRow(p, values, env)
-			if err != nil {
-				return Result{}, err
-			}
-			inserted, err := r.upsertRow(p, &t, &u, row, i, "VALUES", env)
-			if err != nil {
-				return Result{}, err
-			}
-			if inserted {
+	of, indexed := "VALUES", len(p.Rows) > 1
+	if p.Source != nil {
+		of, indexed = "the rows of the SELECT", p.RowIndexed
+	}
+	var last []types.Value
+	n := 0
+	decide := func(values []types.Value) error {
+		row, err := r.insertRow(p, values, env)
+		if err != nil {
+			return &access.RowError{Row: n, Err: err}
+		}
+		inserted, err := r.upsertRow(p, &t, &u, row, n, of, env)
+		if err != nil {
+			return &access.RowError{Row: n, Err: err}
+		}
+		if inserted {
+			if p.Source == nil {
 				r.tx.Inserted(t.Def, row.Values)
 			}
+			last = row.Values
 		}
-	} else {
-		held := r.acct.Scope()
-		defer held.Release()
-		var rows []access.Row
-		err := r.rows(p.Source, env, nil, func(values []types.Value, _ int) (bool, error) {
-			row, err := r.insertRow(p, values, env)
-			if err != nil {
-				return false, err
-			}
-			if err := held.Hold(account.RowMemorySize(row.Size(), row.Values)); err != nil {
-				return false, err
-			}
-			rows = append(rows, row)
-			return true, nil
-		})
-		if err != nil {
-			return Result{}, err
-		}
-		var last []types.Value
-		for i, row := range rows {
-			inserted, err := r.upsertRow(p, &t, &u, row, i, "the rows of the SELECT", env)
-			if err != nil {
-				return Result{}, err
-			}
-			if inserted {
-				last = row.Values
-			}
-		}
-		if last != nil {
-			r.tx.Inserted(t.Def, last)
-		}
+		n++
+		return nil
 	}
-	if err := u.checks.Finish(r.tx, r.acct); err != nil {
+	var err error
+	switch {
+	case p.Source == nil:
+		for _, exprs := range p.Rows {
+			if err = r.insertValues(exprs, n, env, decide); err != nil {
+				break
+			}
+		}
+	case p.StreamDirect:
+		err = r.streamedRows(p.Source, env, decide)
+	default:
+		err = r.heldRows(p.Source, env, decide)
+	}
+	if err == nil {
+		err = u.checks.Finish(r.tx, r.acct)
+	}
+	if err != nil {
+		if indexed {
+			return Result{}, atRow(err)
+		}
 		return Result{}, err
+	}
+	if p.Source != nil && last != nil {
+		r.tx.Inserted(t.Def, last)
 	}
 	if u.n > 0 {
 		access.Wrote(r.tx, t)

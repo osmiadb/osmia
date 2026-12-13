@@ -107,7 +107,7 @@ func TestCatalogVersionHeaderOnDDLAndReplays(t *testing.T) {
 			// 3. Failed DDL emits no x-osmia-catalog-version header.
 			got, _, hdrs = cl.execTxWithHeaders(t, sqlBatch("CREATE TABLE h_t1 (id INT64, PRIMARY KEY (id))"))
 			wantError(t, "duplicate CREATE TABLE h_t1", got, connect.CodeAlreadyExists, "OBJECT_ALREADY_EXISTS",
-				map[string]string{"objectType": "table", "objectName": "public.h_t1", "stepIndex": "0"})
+				map[string]string{"objectType": "TABLE", "objectName": "public.h_t1", "stepIndex": "0"})
 			if len(hdrs) != 0 {
 				t.Errorf("failed DDL emitted %s = %v, want none", catalogVersionHeader, hdrs)
 			}

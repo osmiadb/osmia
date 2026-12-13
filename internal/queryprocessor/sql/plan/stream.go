@@ -19,9 +19,9 @@ import (
 //
 // scheduled_events(<stream>) reads the scheduled events of a Stream by the
 // same rules, with the indexes of the scheduled events: by sequence number,
-// by emitted_at, and by visible_at when nothing narrows the read. EXPLAIN
-// shows no row for it, so its reads have no source, and a conflict on them
-// names no read.
+// by emitted_at, and by visible_at when nothing narrows the read. Its row of
+// EXPLAIN has the key VISIBLE_AT, and the row of a read of the visible
+// events the key EVENT_SEQ.
 
 // The names of the columns of the events that narrow the read of a Stream.
 const (
@@ -70,6 +70,7 @@ func init() {
 	registerSource(func(s *bind.ScheduledEvents, item bind.FromItem, at Place, ctx fromContext) Node {
 		scan := buildStreamScan(s.Stream, item.At, ctx.where, at)
 		scan.Scheduled = true
+		scan.Stream.As = s.As
 		return scan
 	})
 }
@@ -255,7 +256,10 @@ func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *StreamScan) ReadName() catalog.ReadName {
-	n := catalog.ReadName{Stream: true, Schema: s.Stream.Schema, Object: s.Stream.Object, Path: s.Stream.As}
+	n := catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: s.Stream.Schema, Object: s.Stream.Object, KeyType: catalog.KeyTypeEventSeq, Path: s.Stream.As}
+	if s.Scheduled {
+		n.KeyType = catalog.KeyTypeVisibleAt
+	}
 	switch {
 	case len(s.Lower)+len(s.Upper) > 0 && s.ByTime:
 		n.RangeColumns = append(n.RangeColumns, emittedAtName)

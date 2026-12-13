@@ -58,15 +58,15 @@ func TestNominalTypeUsersDropNamespaceAndCheckTableLinkTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// DROP TYPE fails with DEPENDENTS_EXIST naming column u.id.
+	// DROP TYPE fails with DEPENDENTS_EXIST naming the column s2.u.id.
 	err := DropType(tx, 10, "t_id", "s1.t_id", 20)
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.DependentsExist {
 		t.Fatalf("DropType in use = %v, want DEPENDENTS_EXIST", err)
 	}
 	meta := errMetadata(t, de)
-	if meta[reasons.MetadataObjectType.Name()] != "column" || meta[reasons.MetadataObjectName.Name()] != "u.id" {
-		t.Errorf("DropType metadata = %v, want column u.id", meta)
+	if meta[reasons.MetadataObjectType.Name()] != "COLUMN" || meta[reasons.MetadataObjectName.Name()] != "s2.u.id" {
+		t.Errorf("DropType metadata = %v, want COLUMN s2.u.id", meta)
 	}
 
 	// DROP SCHEMA s1 CASCADE fails because s2.u still uses s1.t_id.

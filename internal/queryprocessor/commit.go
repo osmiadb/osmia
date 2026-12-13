@@ -44,17 +44,16 @@ type conflictError struct {
 }
 
 // conflictFields returns the fields of the metadata of TX_CONFLICT that name
-// the read r: the table or the Stream of the read, the key of the read of a
-// table, the columns that narrow its range, and its path, and, when b is not
-// nil, the index of the part of the batch b that made the read: stepIndex
-// for a statement, emitIndex for a structured Emit, and settlementIndex for
-// a structured Settlement. A batch sends its parts in one request, so the
-// index tells the client which part it is. An interactive transaction sends
-// one statement at a time, and its errors have no index: b is nil. The read
-// of a definition has the object alone. The read of the events of a Stream
-// has no key, and has rangeColumns also when nothing narrows its range, as
-// the empty string. The read of an event name of a Stream has the kind of
-// its key alone, as EXPLAIN shows no row for it.
+// the read r: the object of the read, the key that it used, the columns that
+// narrow its range, and its path, as the row of EXPLAIN of the read gives
+// them, and, when b is not nil, the index of the part of the batch b that
+// made the read: stepIndex for a statement, emitIndex for a structured Emit,
+// and settlementIndex for a structured Settlement. A batch sends its parts in
+// one request, so the index tells the client which part it is. An
+// interactive transaction sends one statement at a time, and its errors have
+// no index: b is nil. The read of a definition has the object alone. The
+// read of an event name of a Stream has the kind of its key alone, as
+// EXPLAIN shows no row for it.
 func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	var fields []dberr.FieldValue
 	if b != nil && r.InStep {
@@ -66,39 +65,18 @@ func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 		return fields
 	}
 	n := r.Name
-	objectType := n.ObjectType
-	if objectType == "" {
-		objectType = "table"
-		if n.Stream {
-			objectType = "stream"
-		}
-	}
-	objectName := n.Object
-	if n.Schema != "" {
-		objectName = n.Schema + "." + n.Object
-	}
 	//msgcheck:allow the type of an object is one of a fixed set of constants
-	fields = append(fields, dberr.Field(reasons.MetadataObjectType, objectType),
-		//msgcheck:allow the name of a table, stream, type, or link is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, objectName))
-	if n.Definition || !n.Stream && n.KeyType == "" {
-		return fields
-	}
-	if n.Stream && n.KeyType != "" {
-		//msgcheck:allow the kind of a key is a constant
-		return append(fields, dberr.Field(reasons.MetadataKeyType, n.KeyType))
-	}
-	if n.Stream {
-		//msgcheck:allow the names of columns are allowed in an error
-		fields = append(fields, dberr.Field(reasons.MetadataRangeColumns, strings.Join(n.RangeColumns, ",")))
-		if n.Path != "" {
-			//msgcheck:allow a path is an alias or a name of a stream, which an error can hold
-			fields = append(fields, dberr.Field(reasons.MetadataPath, n.Path))
-		}
+	fields = append(fields, dberr.Field(reasons.MetadataObjectType, n.ObjectType),
+		//msgcheck:allow the name of a table, stream, consumer, type, or link is allowed in an error
+		dberr.Field(reasons.MetadataObjectName, n.Schema+"."+n.Object))
+	if n.Definition || n.KeyType == "" {
 		return fields
 	}
 	//msgcheck:allow the kind of a key is a constant of the list of the kinds that EXPLAIN shows
 	fields = append(fields, dberr.Field(reasons.MetadataKeyType, n.KeyType))
+	if n.KeyType == txn.KeyTypeEventName {
+		return fields
+	}
 	if n.KeyName != "" {
 		//msgcheck:allow the name of a constraint, an index, or a column is allowed in an error
 		fields = append(fields, dberr.Field(reasons.MetadataKeyName, n.KeyName))
@@ -106,7 +84,7 @@ func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	//msgcheck:allow the names of columns are allowed in an error
 	fields = append(fields, dberr.Field(reasons.MetadataRangeColumns, strings.Join(n.RangeColumns, ",")))
 	if n.Path != "" {
-		//msgcheck:allow a path is an alias or a name of a table and names of columns, which an error can hold
+		//msgcheck:allow a path is an alias or a name of an object and names of columns, which an error can hold
 		fields = append(fields, dberr.Field(reasons.MetadataPath, n.Path))
 	}
 	return fields
@@ -121,23 +99,30 @@ func conflictRead(r txn.Conflicted) string {
 		return ""
 	}
 	n := r.Name
+	name := n.Schema + "." + n.Object
 	switch n.ObjectType {
-	case "type":
-		return "the definition of the type " + n.Schema + "." + n.Object
-	case "link":
-		return "the definition of the link " + n.Object
-	}
-	if n.Stream {
-		stream := "the stream " + n.Schema + "." + n.Object
+	case catalog.ObjectNominalType:
+		return "the definition of the type " + name
+	case catalog.ObjectLink:
+		return "the definition of the link " + name
+	case catalog.ObjectConsumer:
+		if n.Definition {
+			return "the definition of the consumer " + name
+		}
+		return "the read of the dead letters of the consumer " + name
+	case catalog.ObjectStream:
+		stream := "the stream " + name
 		switch {
 		case n.Definition:
 			return "the definition of " + stream
 		case n.KeyType == txn.KeyTypeEventName:
 			return "the read of an event name of " + stream
+		case n.KeyType == catalog.KeyTypeVisibleAt:
+			return "the read of the scheduled events of " + stream
 		}
 		return "the read of the events of " + stream
 	}
-	table := "the table " + n.Schema + "." + n.Object
+	table := "the table " + name
 	switch n.KeyType {
 	case "":
 		return "the definition of " + table

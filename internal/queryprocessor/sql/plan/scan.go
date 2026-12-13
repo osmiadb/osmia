@@ -96,7 +96,7 @@ func (r *ScanRead) ReadName() catalog.ReadName {
 	if path == "" {
 		path = r.Table.As
 	}
-	n := catalog.ReadName{Schema: r.Table.Schema, Object: r.Table.Object, Path: path}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: r.Table.Schema, Object: r.Table.Object, Path: path}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.Table.Def, r.Key, r.RangeCols)
 	return n
 }
@@ -393,22 +393,54 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 // reads returns all EXPLAIN Read rows for s.
 func (s *Scan) reads() []Read {
 	if s.Bitmap == nil {
-		return []Read{{ObjectType: "TABLE", ReadName: s.ReadName()}}
+		return []Read{{ReadName: s.ReadName()}}
 	}
 	out := make([]Read, 0, len(s.Bitmap.Reads)+1)
 	if s.Bitmap.PKSource != nil {
-		out = append(out, Read{ObjectType: "TABLE", ReadName: s.Bitmap.PKSource.ReadName()})
+		out = append(out, Read{ReadName: s.Bitmap.PKSource.ReadName()})
 	}
 	for _, r := range s.Bitmap.Reads {
-		out = append(out, Read{ObjectType: "TABLE", ReadName: r.ReadName()})
+		out = append(out, Read{ReadName: r.ReadName()})
 	}
 	return out
+}
+
+// topRead returns the index in the reads of the scan s of its top-level
+// read: the read whose order gives the rows of s in the order of ORDER BY,
+// or else the read of the primary key, or else the first read. An order by
+// a column of a link takes the rows of s through the read of the link on
+// s. The other reads of a bitmap scan only filter the rows by WHERE.
+func (s *Scan) topRead() int {
+	b := s.Bitmap
+	if b == nil || b.OrderByPK {
+		return 0
+	}
+	var top *ScanRead
+	switch {
+	case len(b.OrderBy) > 0:
+		top = b.OrderBy[0].Source
+	case b.CrossLinkOrder != nil && b.CrossLinkOrder.Hop.PKSource != nil:
+		top = b.CrossLinkOrder.Hop.PKSource
+	case b.CrossLinkOrder != nil && len(b.CrossLinkOrder.Hop.Cols) > 0:
+		top = b.CrossLinkOrder.Hop.Cols[0].Source
+	}
+	if top == nil || top == b.PKSource {
+		return 0
+	}
+	i := slices.Index(b.Reads, top)
+	if i < 0 {
+		return 0
+	}
+	if b.PKSource != nil {
+		i++
+	}
+	return i
 }
 
 // ReadName returns the name of the read of a non-bitmap scan s, as EXPLAIN
 // shows it. A scan is the source of its reads.
 func (s *Scan) ReadName() catalog.ReadName {
-	n := catalog.ReadName{Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
+	n := catalog.ReadName{ObjectType: catalog.ObjectTable, Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
 	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(s.Table.Def, s.Range.Key, len(s.Range.Columns))
 	return n
 }

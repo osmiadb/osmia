@@ -160,7 +160,7 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 			}{
 				{"ALTER TABLE items ADD COLUMN note STRING", invalidRequest},
 				{"ALTER TABLE items ADD COLUMN note STRING DEFAULT NULL", invalidRequest},
-				{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", existsAlready("column", "items.name")},
+				{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", existsAlready("COLUMN", "public.items.name")},
 				{"ALTER TABLE items ADD COLUMN _note Nullable(STRING)", invalidValue},
 				{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL now() SET NULL", unbuilt},
 				{"ALTER TABLE items ADD COLUMN note Nullable(STRING) IN BACKGROUND", invalidRequest},
@@ -173,11 +173,11 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 				{"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7() IN BACKGROUND", unbuilt},
 				{"ALTER TABLE items ADD LINK tag_link (name) TO tags", invalidRequest},
 				{"ALTER TABLE items ADD LINK tag_link (name) TO tags IN BACKGROUND", unbuilt},
-				{"ALTER TABLE nowhere ADD COLUMN note Nullable(STRING)", notFoundOf("table", "public.nowhere")},
+				{"ALTER TABLE nowhere ADD COLUMN note Nullable(STRING)", notFoundOf("TABLE", "public.nowhere")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
-			cl.execDDLFails(t, existsAlready("column", "items.qty"), sqlStep("ALTER TABLE items ADD COLUMN note Nullable(STRING)"), sqlStep("ALTER TABLE items ADD COLUMN qty INT64 DEFAULT 1"))
+			cl.execDDLFails(t, existsAlready("COLUMN", "public.items.qty"), sqlStep("ALTER TABLE items ADD COLUMN note Nullable(STRING)"), sqlStep("ALTER TABLE items ADD COLUMN qty INT64 DEFAULT 1"))
 			query, cols := tableColumns("items")
 			cl.checkBoth(t, query, nil, cols, []*osmiav1.Row{
 				columnRow("id", 1, "INT64", nil, nil),
@@ -268,7 +268,7 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 					values(int64Value(1), int64Value(6), int64Value(1), boolValue(true), stringValue("x")),
 					values(int64Value(2), int64Value(8), int64Value(2), boolValue(true), nullValue()),
 				}, true)
-			cl.execDDLFails(t, dependents("link", "logs.tag_link"), sqlStep("DROP TABLE tags"))
+			cl.execDDLFails(t, dependents("LINK", "public.logs.tag_link"), sqlStep("DROP TABLE tags"))
 		},
 	})
 }
@@ -297,14 +297,14 @@ func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"ALTER TABLE docs DROP COLUMN nope", notFoundOf("column", "docs.nope")},
+				{"ALTER TABLE docs DROP COLUMN nope", notFoundOf("COLUMN", "public.docs.nope")},
 				{"ALTER TABLE docs DROP COLUMN id", invalidRequest},
 				{"ALTER TABLE notes DROP COLUMN org", invalidRequest},
-				{"ALTER TABLE docs DROP COLUMN code", dependents("constraint", "docs.code_key")},
-				{"ALTER TABLE docs DROP COLUMN title", dependents("constraint", "docs.title_ok")},
-				{"ALTER TABLE docs DROP COLUMN total", dependents("column", "docs.twice")},
-				{"ALTER TABLE docs DROP COLUMN tag", dependents("link", "docs.tag_link")},
-				{"DROP TABLE tags", dependents("link", "docs.tag_link")},
+				{"ALTER TABLE docs DROP COLUMN code", dependents("CONSTRAINT", "public.docs.code_key")},
+				{"ALTER TABLE docs DROP COLUMN title", dependents("CONSTRAINT", "public.docs.title_ok")},
+				{"ALTER TABLE docs DROP COLUMN total", dependents("COLUMN", "public.docs.twice")},
+				{"ALTER TABLE docs DROP COLUMN tag", dependents("LINK", "public.docs.tag_link")},
+				{"DROP TABLE tags", dependents("LINK", "public.docs.tag_link")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
@@ -350,22 +350,22 @@ func TestRenameTableMovesTheTableToTheNewName(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"ALTER TABLE lines RENAME TO items", existsAlready("table", "public.items")},
-				{"ALTER TABLE lines RENAME TO lines", existsAlready("table", "public.lines")},
+				{"ALTER TABLE lines RENAME TO items", existsAlready("TABLE", "public.items")},
+				{"ALTER TABLE lines RENAME TO lines", existsAlready("TABLE", "public.lines")},
 				{`ALTER TABLE lines RENAME TO "Entries"`, invalidValue},
-				{"ALTER TABLE nowhere RENAME TO entries", notFoundOf("table", "public.nowhere")},
+				{"ALTER TABLE nowhere RENAME TO entries", notFoundOf("TABLE", "public.nowhere")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
 			cl.execDDL(t, sqlStep("ALTER TABLE lines RENAME TO entries"), sqlStep("ALTER TABLE items RENAME TO goods"), sqlStep("ALTER TABLE shop.carts RENAME TO baskets"))
-			cl.fails(t, notFoundOf("table", "public.lines"), sqlStep("SELECT * FROM lines"))
-			cl.fails(t, notFoundOf("table", "public.carts"), sqlStep("SELECT * FROM carts"))
+			cl.fails(t, notFoundOf("TABLE", "public.lines"), sqlStep("SELECT * FROM lines"))
+			cl.fails(t, notFoundOf("TABLE", "public.carts"), sqlStep("SELECT * FROM carts"))
 			cl.batch(t, sqlStep("INSERT INTO entries (id, item) VALUES (2, 1)"), sqlStep("INSERT INTO shop.baskets (id) VALUES (1)"))
 			cl.failsAs(t, violation("CHECK_VIOLATION"), "INSERT INTO entries (id, item) VALUES (100, 1)")
 			cl.failsAs(t, violation("REFERENCE_VIOLATION"), "INSERT INTO entries (id, item) VALUES (3, 2)")
-			cl.failsAs(t, dependents("link", "entries.item_link"), "DELETE FROM goods WHERE id = 1")
-			cl.execDDLFails(t, dependents("link", "entries.item_link"), sqlStep("DROP TABLE goods"))
-			cl.execDDLFails(t, dependents("link", "entries.tag_link"), sqlStep("DROP TABLE tags"))
+			cl.failsAs(t, dependents("LINK", "public.entries.item_link"), "DELETE FROM goods WHERE id = 1")
+			cl.execDDLFails(t, dependents("LINK", "public.entries.item_link"), sqlStep("DROP TABLE goods"))
+			cl.execDDLFails(t, dependents("LINK", "public.entries.tag_link"), sqlStep("DROP TABLE tags"))
 			cl.checkBoth(t, "SELECT id, item, item_link.name AS name FROM entries ORDER BY id", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "item", Type: "INT64"}, {Name: "name", Type: "STRING"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(1), stringValue("a")), values(int64Value(2), int64Value(1), stringValue("a"))}, true)
@@ -407,15 +407,15 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"ALTER TABLE stock RENAME COLUMN nope TO n", notFoundOf("column", "stock.nope")},
-				{"ALTER TABLE stock RENAME COLUMN amount TO twice", existsAlready("column", "stock.twice")},
+				{"ALTER TABLE stock RENAME COLUMN nope TO n", notFoundOf("COLUMN", "public.stock.nope")},
+				{"ALTER TABLE stock RENAME COLUMN amount TO twice", existsAlready("COLUMN", "public.stock.twice")},
 				{"ALTER TABLE stock RENAME COLUMN amount TO _amount", invalidValue},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
 			cl.execDDL(t, sqlStep("ALTER TABLE stock RENAME COLUMN amount TO units"), sqlStep("ALTER TABLE items RENAME COLUMN id TO item_id"),
 				sqlStep("ALTER TABLE notes RENAME COLUMN org TO team"))
-			cl.fails(t, notFoundOf("column", "stock.amount"), sqlStep("SELECT amount FROM stock"))
+			cl.fails(t, notFoundOf("COLUMN", "public.stock.amount"), sqlStep("SELECT amount FROM stock"))
 			cl.batch(t, sqlStep("INSERT INTO items (item_id, name) VALUES (2, 'b')"), sqlStep("INSERT INTO stock (id, item, units) VALUES (2, 2, 5)"))
 			cl.failsAs(t, violation("CHECK_VIOLATION"), "INSERT INTO stock (id, item, units) VALUES (3, 1, -1)")
 			cl.batchIn(t, "a", sqlStep("INSERT INTO notes (id, body) VALUES (1, 'x')"))
@@ -464,7 +464,7 @@ func TestSetAndDropDefaultTakeNoComputedColumn(t *testing.T) {
 				{"ALTER TABLE counts ALTER COLUMN n SET DEFAULT 1", invalidRequest},
 				{"ALTER TABLE counts ALTER COLUMN n DROP DEFAULT", invalidRequest},
 				{"ALTER TABLE counts ALTER COLUMN a SET DEFAULT NULL", invalidRequest},
-				{"ALTER TABLE counts ALTER COLUMN nope SET DEFAULT 1", notFoundOf("column", "counts.nope")},
+				{"ALTER TABLE counts ALTER COLUMN nope SET DEFAULT 1", notFoundOf("COLUMN", "public.counts.nope")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
@@ -491,15 +491,15 @@ func TestDropIndexAndConstraintTakeAwayTheirRules(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"ALTER TABLE codes DROP INDEX (code)", notFoundOf("index", "codes.code")},
-				{"ALTER TABLE codes DROP INDEX (nope)", notFoundOf("index", "codes.nope")},
-				{"ALTER TABLE codes DROP CONSTRAINT nope", notFoundOf("constraint", "codes.nope")},
+				{"ALTER TABLE codes DROP INDEX (code)", notFoundOf("INDEX", "public.codes.code")},
+				{"ALTER TABLE codes DROP INDEX (nope)", notFoundOf("INDEX", "public.codes.nope")},
+				{"ALTER TABLE codes DROP CONSTRAINT nope", notFoundOf("CONSTRAINT", "public.codes.nope")},
 				{"ALTER TABLE codes DROP CONSTRAINT _pkey", invalidRequest},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
 			cl.execDDL(t, sqlStep("ALTER TABLE codes DROP INDEX (name)"), sqlStep("ALTER TABLE codes DROP CONSTRAINT code_key"), sqlStep("ALTER TABLE codes DROP CONSTRAINT name_ok"))
-			cl.execDDLFails(t, notFoundOf("index", "codes.name"), sqlStep("ALTER TABLE codes DROP INDEX (name)"))
+			cl.execDDLFails(t, notFoundOf("INDEX", "public.codes.name"), sqlStep("ALTER TABLE codes DROP INDEX (name)"))
 			cl.batch(t, sqlStep("INSERT INTO codes (id, name, code) VALUES (3, '', 'x')"))
 			cl.checkBoth(t, "SELECT id FROM codes WHERE name = 'b' OR code = 'x' ORDER BY id", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}},
 				[]*osmiav1.Row{values(int64Value(1)), values(int64Value(2)), values(int64Value(3))}, true)

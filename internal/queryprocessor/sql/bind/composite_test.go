@@ -298,7 +298,7 @@ func TestANameOfBothTheTableAndAColumnFails(t *testing.T) {
 		{"SELECT public.x AS v FROM t AS u", failsAt(reasons.TypeMismatch, 14)},
 		{"SELECT nope.x AS v FROM t", fails(reasons.ObjectNotFound)},
 		{"SELECT u.nope AS v FROM t AS u", fails(reasons.ObjectNotFound)},
-		{"SELECT a.b AS v", fails(reasons.ObjectNotFound)},
+		{"SELECT a.b AS v", failsAt(reasons.ObjectNotFound, 7)},
 	} {
 		got := result{}
 		s, err := bindIn(t, c.sql, cat, cat)

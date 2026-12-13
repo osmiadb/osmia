@@ -108,8 +108,8 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 		t.Fatalf("missing composite parent = %v, want REFERENCE_VIOLATION", err)
 	}
 	meta := errMetadata(t, de)
-	if meta[reasons.MetadataTable.Name()] != "public.children" || meta[reasons.MetadataLink.Name()] != "p" {
-		t.Errorf("REFERENCE_VIOLATION metadata = %v, want table=public.children link=p", meta)
+	if meta[reasons.MetadataObjectType.Name()] != "TABLE" || meta[reasons.MetadataObjectName.Name()] != "public.children" || meta[reasons.MetadataLink.Name()] != "p" {
+		t.Errorf("REFERENCE_VIOLATION metadata = %v, want objectType=TABLE objectName=public.children link=p", meta)
 	}
 
 	// Insert child referencing (1, 3) and another referencing (4, 2):
@@ -124,7 +124,7 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 		t.Fatalf("deleting unreferenced parent (1,2) with non-overlapping children = %v, want nil", err)
 	}
 
-	// Deleting parent (1, 3) MUST fail with DEPENDENTS_EXIST (objectType=link, objectName=children.p).
+	// Deleting parent (1, 3) MUST fail with DEPENDENTS_EXIST (objectType=LINK, objectName=public.children.p).
 	p13, _ := Encode(parent, []types.Value{types.Int64Value(1), types.Int64Value(3)})
 	err = Apply(tx, acct, &parent, "DELETE", Change{Old: &p13, N: 0})
 	de, ok = errors.AsType[*dberr.Error](err)
@@ -132,8 +132,8 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 		t.Fatalf("deleting referenced parent (1,3) = %v, want DEPENDENTS_EXIST", err)
 	}
 	meta = errMetadata(t, de)
-	if meta[reasons.MetadataObjectType.Name()] != "link" || meta[reasons.MetadataObjectName.Name()] != "children.p" {
-		t.Errorf("DEPENDENTS_EXIST metadata = %v, want link children.p", meta)
+	if meta[reasons.MetadataObjectType.Name()] != "LINK" || meta[reasons.MetadataObjectName.Name()] != "public.children.p" {
+		t.Errorf("DEPENDENTS_EXIST metadata = %v, want LINK public.children.p", meta)
 	}
 
 	// Builder.Truncation detects newly added IncomingTableLinks.

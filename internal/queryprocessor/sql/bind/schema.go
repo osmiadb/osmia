@@ -52,7 +52,7 @@ func (b *binder) bindCreateSchema(s *syntax.CreateSchema) (Statement, error) {
 		}
 		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
 		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already exists", name),
-			dberr.Field(reasons.MetadataObjectType, "schema"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectSchema),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, name))
 	}

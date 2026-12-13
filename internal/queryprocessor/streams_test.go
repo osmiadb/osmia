@@ -156,12 +156,12 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 		want map[string]string
 	}{
 		{"below the new event", "SELECT * FROM s WHERE seq < 3", "s", nil},
-		{"at the new event", "SELECT * FROM s AS e WHERE seq >= 3", "s", map[string]string{"objectType": "stream", "objectName": "public.s", "rangeColumns": "seq", "path": "e"}},
+		{"at the new event", "SELECT * FROM s AS e WHERE seq >= 3", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "seq", "path": "e"}},
 		{"before the time of the snapshot", "SELECT * FROM s WHERE emitted_at < NOW()", "s", nil},
-		{"after the time of the snapshot", "SELECT * FROM s WHERE emitted_at >= NOW()", "s", map[string]string{"objectType": "stream", "objectName": "public.s", "rangeColumns": "emitted_at", "path": "s"}},
-		{"the whole stream", "SELECT * FROM s", "s", map[string]string{"objectType": "stream", "objectName": "public.s", "rangeColumns": "", "path": "s"}},
+		{"after the time of the snapshot", "SELECT * FROM s WHERE emitted_at >= NOW()", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "emitted_at", "path": "s"}},
+		{"the whole stream", "SELECT * FROM s", "s", map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_SEQ", "rangeColumns": "", "path": "s"}},
 		{"another stream", "SELECT * FROM s", "other", nil},
-		{"a dropped stream", "SELECT * FROM s WHERE seq < 0", "", map[string]string{"objectType": "stream", "objectName": "public.s"}},
+		{"a dropped stream", "SELECT * FROM s WHERE seq < 0", "", map[string]string{"objectType": "STREAM", "objectName": "public.s"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tx := begin(t, l)
@@ -196,11 +196,11 @@ func TestAReadOfAStreamConflictsOnlyWithTheEventsOfItsRange(t *testing.T) {
 // of an event name of its Stream, apart from a read of its events, and its
 // metadata has the kind of the key and no range columns or path.
 func TestTheConflictOfAReadOfAnEventNameNamesTheEventName(t *testing.T) {
-	r := txn.Conflicted{Named: true, Name: catalog.ReadName{Stream: true, Schema: "public", Object: "s", KeyType: txn.KeyTypeEventName}}
+	r := txn.Conflicted{Named: true, Name: catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: "public", Object: "s", KeyType: txn.KeyTypeEventName}}
 	if got, want := conflictRead(r), "the read of an event name of the stream public.s"; got != want {
 		t.Errorf("the read of an event name is named %q, want %q", got, want)
 	}
-	want := map[string]string{"objectType": "stream", "objectName": "public.s", "keyType": "EVENT_NAME"}
+	want := map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_NAME"}
 	if got := metadataOf(t, dberr.New(reasons.TxConflict, "", conflictFields(r, nil)...)); !maps.Equal(got, want) {
 		t.Errorf("the metadata of the conflict = %v, want %v", got, want)
 	}

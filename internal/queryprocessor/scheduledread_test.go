@@ -19,10 +19,10 @@ import (
 // events of its tenant, in the range that seq narrows. A commit after the
 // snapshot of a transaction conflicts with the transaction only when it
 // adds, cancels, or makes visible a scheduled event in that range: an
-// event that is visible at its commit is no scheduled event. EXPLAIN shows
-// no row for the read, so the conflict names no read: its metadata has the
-// index of the statement in a batch alone. The drop of the Stream conflicts
-// with the transaction, and names the Stream.
+// event that is visible at its commit is no scheduled event. The conflict
+// names the read as its row of EXPLAIN does: the Stream, the key VISIBLE_AT,
+// the columns that narrow the range, and the path. The drop of the Stream
+// conflicts with the transaction, and names the Stream.
 func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(t *testing.T) {
 	e := newEnv(t, true)
 	c := &fixedClock{t0}
@@ -62,17 +62,17 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 		want map[string]string
 	}{
 		{"below the new event", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < ?", types.Uint64Value(next)) }, emit("s", later), nil},
-		{"at the new event", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq >= ?", types.Uint64Value(next)) }, emit("s", later), map[string]string{}},
-		{"the whole index", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", later), map[string]string{}},
+		{"at the new event", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq >= ?", types.Uint64Value(next)) }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "seq", "path": "scheduled_events"}},
+		{"the whole index", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
 		{"an event that is visible at its commit", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", ""), nil},
 		{"an event of another stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("other", later), nil},
 		{"a cancel before the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < ?", types.Uint64Value(next)) }, cancelOne, nil},
-		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{}},
+		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
 		{"the move to the visible events", emit("s", "VISIBLE AFTER INTERVAL '1 minute'"), func() Step { return step("SELECT * FROM scheduled_events(s)") }, func() {
 			c.now = c.now.Add(2 * time.Minute)
 			emit("s", "")()
-		}, map[string]string{}},
-		{"a dropped stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < 0") }, func() { batch(t, l, step("DROP STREAM s")) }, map[string]string{"objectType": "stream", "objectName": "public.s"}},
+		}, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
+		{"a dropped stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < 0") }, func() { batch(t, l, step("DROP STREAM s")) }, map[string]string{"objectType": "STREAM", "objectName": "public.s"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.before != nil {

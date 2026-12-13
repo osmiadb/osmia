@@ -222,15 +222,15 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 			"EXPLAIN REDRIVE CONSUMER w WHERE type IN (SELECT k FROM kinds WHERE k = 'x') LIMIT 1",
 			"EXPLAIN DELETE FROM dead_letters(w) WHERE type IN (SELECT k FROM kinds WHERE k = 'x') RETURNING type",
 		} {
-			cl.checkBoth(t, sql, nil, explainColumns, []*osmiav1.Row{readOf("kinds", "k")}, true)
+			cl.checkBoth(t, sql, nil, explainColumns, []*osmiav1.Row{dlqMatch("w"), readOf("kinds", "k")}, true)
 		}
-		cl.checkBoth(t, "EXPLAIN REDRIVE CONSUMER w", nil, explainColumns, nil, true)
+		cl.checkBoth(t, "EXPLAIN REDRIVE CONSUMER w", nil, explainColumns, []*osmiav1.Row{dlqMatch("w")}, true)
 
 		for _, sql := range []string{"REDRIVE CONSUMER w", "DELETE FROM dead_letters(w)"} {
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 			checkFailure(t, "Query of "+sql, got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"})
 		}
-		notFound := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "consumer", "objectName": "public.jobs"}}
+		notFound := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.jobs"}}
 		cl.fails(t, notFound, sqlStep("REDRIVE CONSUMER jobs"))
 		cl.fails(t, notFound, sqlStep("DELETE FROM dead_letters(jobs)"))
 		cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "25"}}, sqlStep("DELETE FROM dead_letters('w')"))

@@ -86,9 +86,6 @@ func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target 
 		return x, true, nil, err
 	}
 	if p, ok := e.(*syntax.Param); ok {
-		if p.Name != "" {
-			return nil, false, nil, notBuilt("this server does not build named parameters")
-		}
 		if err := b.rule.param(p.Pos()); err != nil {
 			return nil, false, nil, err
 		}
@@ -98,9 +95,10 @@ func (b *binder) selectItem(e syntax.Expr, sc *scope, col int) (x *Expr, target 
 				return x, false, nil, err
 			}
 		}
-		if !b.returning && !b.paginated && sc.level != nil {
-			// Defer resolution until bindUnion sees every SELECT part of the
-			// query; a single-part SELECT rejects it there with TYPE_MISMATCH.
+		if !b.returning && sc.level != nil {
+			// Defer resolution until the binder sees every SELECT part of the
+			// query and its LIMIT; a parameter that neither gives a type fails
+			// then with TYPE_MISMATCH.
 			return &Expr{Slot: -1}, false, p, nil
 		}
 	}

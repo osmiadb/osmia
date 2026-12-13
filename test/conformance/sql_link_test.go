@@ -37,13 +37,13 @@ func linkSteps(sqls ...string) []*osmiav1.SqlStep {
 // wantReferenceViolation is the failure of a statement that writes a value
 // of the link of the table table that names no row.
 func wantReferenceViolation(table, link string) failure {
-	return failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"table": table, "link": link}}
+	return failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": table, "link": link}}
 }
 
 // wantLinked is the failure of a statement that removes a row, or a table,
 // that the link, <table>.<link>, still points to.
 func wantLinked(link string) failure {
-	return failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "link", "objectName": link}}
+	return failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "LINK", "objectName": link}}
 }
 
 // A write of a value of a link that names no row fails with
@@ -77,13 +77,13 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				want failure
 			}{
 				{"INSERT INTO invoices (id, customer, note) VALUES (12, 3, NULL)", missingCustomer},
-				{"INSERT INTO invoices (id, customer, note) VALUES (12, 2, NULL), (13, 3, NULL)", missingCustomer},
+				{"INSERT INTO invoices (id, customer, note) VALUES (12, 2, NULL), (13, 3, NULL)", atRow(missingCustomer, 1)},
 				{"UPDATE invoices SET customer = 3 WHERE id = 10", missingCustomer},
 				{"INSERT INTO invoices (id, customer, note) SELECT id, id, NULL FROM customers", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH"}},
 				{"INSERT INTO invoice_lines (invoice, line_no) VALUES (12, 1)", wantReferenceViolation("public.invoice_lines", "invoice_link")},
-				{"DELETE FROM customers WHERE id = 1", wantLinked("invoices.customer_link")},
-				{"UPDATE customers SET id = 3 WHERE id = 1", wantLinked("invoices.customer_link")},
-				{"DELETE FROM invoices WHERE id = 10", wantLinked("invoice_lines.invoice_link")},
+				{"DELETE FROM customers WHERE id = 1", wantLinked("public.invoices.customer_link")},
+				{"UPDATE customers SET id = 3 WHERE id = 1", wantLinked("public.invoices.customer_link")},
+				{"DELETE FROM invoices WHERE id = 10", wantLinked("public.invoice_lines.invoice_link")},
 			} {
 				want := tc.want
 				if want.reason == "TYPE_MISMATCH" {
@@ -103,7 +103,7 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				"INSERT INTO employees (id, manager) VALUES (2, 1), (1, NULL), (3, 2)",
 				"DELETE FROM employees WHERE id IN (2, 3)",
 			)...)
-			cl.fails(t, wantLinked("employees.manager_link"), sqlStep("INSERT INTO employees (id, manager) VALUES (2, 1)"), sqlStep("DELETE FROM employees WHERE id = 1"))
+			cl.fails(t, wantLinked("public.employees.manager_link"), sqlStep("INSERT INTO employees (id, manager) VALUES (2, 1)"), sqlStep("DELETE FROM employees WHERE id = 1"))
 			cl.batch(t, linkSteps("INSERT INTO employees (id, manager) VALUES (2, 1)", "DELETE FROM employees")...)
 
 			invoices := []*osmiav1.Column{{Name: "id", Type: "public.invoice_id"}, {Name: "customer", Type: "public.customer_id"}, {Name: "note", Type: "Nullable(STRING)"}}
@@ -118,7 +118,7 @@ func TestALinkNamesARowThatExists(t *testing.T) {
 				cl = newClient(t, s, c.entryPoint)
 				cl.checkBoth(t, "SELECT * FROM invoices", nil, invoices, want, false)
 			}
-			cl.fails(t, wantLinked("invoices.customer_link"), sqlStep("DELETE FROM customers"))
+			cl.fails(t, wantLinked("public.invoices.customer_link"), sqlStep("DELETE FROM customers"))
 			cl.batch(t, linkSteps("DELETE FROM invoice_lines", "DELETE FROM invoices", "DELETE FROM customers")...)
 		},
 	})
@@ -302,9 +302,9 @@ func TestTheLinksOfATenantStayInIt(t *testing.T) {
 			cl.failsIn(t, "t2", missing, sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 3)"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 1)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 1)"), sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 11, 2)"))
-			cl.failsIn(t, "t1", wantLinked("invoices.customer_link"), sqlStep("DELETE FROM customers"))
+			cl.failsIn(t, "t1", wantLinked("public.invoices.customer_link"), sqlStep("DELETE FROM customers"))
 			cl.batchIn(t, "t2", sqlStep("DELETE FROM invoices WHERE id = 10"), sqlStep("DELETE FROM customers WHERE id = 1"))
-			cl.failsIn(t, "t1", wantLinked("invoices.customer_link"), sqlStep("DELETE FROM customers WHERE id = 1"))
+			cl.failsIn(t, "t1", wantLinked("public.invoices.customer_link"), sqlStep("DELETE FROM customers WHERE id = 1"))
 			cl.batchIn(t, "t1", sqlStep("PURGE TENANT 't1'"))
 			cl.checkQueryIn(t, "", "SELECT id, customer FROM invoices",
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "customer", Type: "INT64"}},
@@ -340,7 +340,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				"INSERT INTO invoices (id, customer, note) VALUES (10, 1, NULL)",
 				"INSERT INTO employees (id, manager) VALUES (1, NULL), (2, 1)",
 			)...)
-			customers := wantLinked("invoices.customer_link")
+			customers := wantLinked("public.invoices.customer_link")
 			for _, sql := range []string{"DROP TABLE customers", "TRUNCATE TABLE customers", "DROP SCHEMA public CASCADE"} {
 				if sql == "DROP SCHEMA public CASCADE" {
 					cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep(sql))
@@ -352,7 +352,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				}
 				cl.fails(t, customers, sqlStep(sql))
 			}
-			cl.execDDLFails(t, wantLinked("payments.invoice_link"), sqlStep("DROP TABLE invoice_lines"), sqlStep("DROP TABLE invoices"))
+			cl.execDDLFails(t, wantLinked("billing.payments.invoice_link"), sqlStep("DROP TABLE invoice_lines"), sqlStep("DROP TABLE invoices"))
 			cl.fails(t, customers, linkSteps(
 				"TRUNCATE TABLE billing.payments",
 				"TRUNCATE TABLE invoice_lines",
@@ -360,7 +360,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				"INSERT INTO invoices (id, customer, note) VALUES (11, 1, NULL)",
 				"TRUNCATE TABLE customers",
 			)...)
-			cl.fails(t, wantLinked("payments.invoice_link"), sqlStep("TRUNCATE TABLE invoice_lines"), sqlStep("TRUNCATE TABLE invoices"))
+			cl.fails(t, wantLinked("billing.payments.invoice_link"), sqlStep("TRUNCATE TABLE invoice_lines"), sqlStep("TRUNCATE TABLE invoices"))
 			cl.batch(t, linkSteps(
 				"TRUNCATE TABLE employees",
 				"TRUNCATE TABLE billing.payments",
@@ -376,7 +376,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				"CREATE TABLE sales.orders (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers)",
 				"CREATE TABLE outside (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO sales.customers)",
 			)...)
-			cl.execDDLFails(t, wantLinked("outside.customer_link"), sqlStep("DROP SCHEMA sales CASCADE"))
+			cl.execDDLFails(t, wantLinked("public.outside.customer_link"), sqlStep("DROP SCHEMA sales CASCADE"))
 			cl.execDDL(t, sqlStep("DROP TABLE outside"), sqlStep("DROP SCHEMA sales CASCADE"))
 
 			cl.execDDL(t, linkSteps(
@@ -392,7 +392,7 @@ func TestARemovalOfATableKeepsTheLinksToIt(t *testing.T) {
 				sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t2', 10, 1)"),
 			)
 			cl.batchIn(t, "t1", sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
-			cl.failsIn(t, "t2", wantLinked("invoices.customer_link"), sqlStep("TRUNCATE TABLE customers"))
+			cl.failsIn(t, "t2", wantLinked("public.invoices.customer_link"), sqlStep("TRUNCATE TABLE customers"))
 			cl.batchIn(t, "t2", sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO customers (tenant_id, id) VALUES ('t1', 1)"), sqlStep("INSERT INTO invoices (tenant_id, id, customer) VALUES ('t1', 10, 1)"),
 				sqlStep("TRUNCATE TABLE invoices"), sqlStep("TRUNCATE TABLE customers"))
@@ -499,7 +499,7 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 				got, _ := heldBatch(t, cl, control, in("DELETE FROM "+customers+" WHERE id = 1"), func() {
 					run("INSERT INTO " + invoices + cols("id, customer") + " VALUES (" + row("10, 1") + ")")
 				})
-				want := wantLinked(invoices + ".customer_link")
+				want := wantLinked("public." + invoices + ".customer_link")
 				want.metadata["stepIndex"] = "0"
 				checkFailure(t, "a removal of a parent after an insert of its child", got, want)
 				if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
@@ -559,7 +559,7 @@ func TestANewLinkChecksARemovalOnTheOldDefinition(t *testing.T) {
 				cl.execDDL(t, sqlStep("CREATE TABLE notes (id INT64, customer INT64, PRIMARY KEY (id), LINK customer_link (customer) TO customers)"))
 				cl.batch(t, sqlStep("INSERT INTO notes (id, customer) VALUES (1, 1)"))
 			})
-			want := wantLinked("notes.customer_link")
+			want := wantLinked("public.notes.customer_link")
 			want.metadata["stepIndex"] = "0"
 			checkFailure(t, "a removal on the definition from before the new link", got, want)
 			if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {

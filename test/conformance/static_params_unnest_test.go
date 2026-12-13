@@ -91,7 +91,7 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 			cl.fails(t, failure{
 				code:     connect.CodeFailedPrecondition,
 				reason:   "NOT_NULL_VIOLATION",
-				metadata: map[string]string{"table": "public.sp_items", "column": "name"},
+				metadata: map[string]string{"objectType": "TABLE", "objectName": "public.sp_items", "column": "name"},
 			}, sqlStep("INSERT INTO sp_items (id, name, d, tags) VALUES (99, ?, 1.00, ARRAY[])", null))
 		},
 	}, func(t *testing.T, admin *client) {

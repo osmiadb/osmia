@@ -427,7 +427,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 			t.Fatalf("EXPLAIN with page_size=1 failed: %+v", outExp)
 		}
 		checkRowSet(t, "EXPLAIN of paginated WHERE a = 1 ORDER BY id ASC", resExp.GetColumns(), resExp.GetRows(), explainColumns, []*osmiav1.Row{
-			readOf("mbpk"),
+			paged(readOf("mbpk"), true),
 			keyRead("mbpk", "INDEX", "a", "a"),
 		}, true)
 

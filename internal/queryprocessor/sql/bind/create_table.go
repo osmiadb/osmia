@@ -46,7 +46,7 @@ func (b *binder) bindCreateTable(s *syntax.CreateTable) (Statement, error) {
 		}
 		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
 		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the table %s", nsName, full),
-			dberr.Field(reasons.MetadataObjectType, "table"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full))
 	}
@@ -108,10 +108,10 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 			return nil, err
 		}
 		if _, dup := t.ColumnIndexByName(c.Name.Name); dup {
-			column := short + "." + c.Name.Name
+			column := full + "." + c.Name.Name
 			//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
 			return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s has two columns with the name %s", full, c.Name.Name),
-				dberr.Field(reasons.MetadataObjectType, "column"),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 				//msgcheck:allow the name of an object is allowed in an error
 				dberr.Field(reasons.MetadataObjectName, column))
 		}
@@ -134,7 +134,7 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		//msgcheck:allow the name of a table is allowed in an error
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has no primary key; a table has one", full))
 	}
-	pkName, err := constraintName(t, pk.Name, defaultPrimaryKeyName, short, full)
+	pkName, err := constraintName(t, pk.Name, defaultPrimaryKeyName, full)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 	for i, c := range pk.Columns {
 		pos, ok := t.ColumnIndexByName(c.Name)
 		if !ok {
-			return nil, notFound("column", short+"."+c.Name)
+			return nil, notFound(catalog.ObjectColumn, full+"."+c.Name)
 		}
 		col := t.Columns[pos]
 		switch {
@@ -180,7 +180,7 @@ func tenantKey(t *catalog.Table, s *syntax.CreateTable, full string) error {
 	case 0:
 		return nil
 	case 1:
-		return setTenantColumn(t, s.TenantKeys[0].Name, s.Name.Name.Name, full)
+		return setTenantColumn(t, s.TenantKeys[0].Name, full)
 	}
 	//msgcheck:allow the name of a table is allowed in an error
 	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the table %s has two tenant keys; a table has one", full))
@@ -251,15 +251,15 @@ func checkColumnName(name string) error {
 }
 
 // constraintName returns the name of a new constraint of the table t: name,
-// which CONSTRAINT gives, or given when name is nil. short and full are the
-// name of the table without and with its namespace. A name that the
+// which CONSTRAINT gives, or given when name is nil. full is the
+// name of the table with its namespace. A name that the
 // statement gives follows the rule of the names of objects, does not begin
 // with "_", which the DB keeps for the names that it gives, and is the name
 // of no constraint of t, or else gives OBJECT_ALREADY_EXISTS. A name that
 // the DB gives and that is longer than the limit of a name gives
 // INVALID_VALUE: the DB does not shorten it, because a shortened name could
 // be the name of another constraint.
-func constraintName(t *catalog.Table, name *syntax.Ident, given, short, full string) (string, error) {
+func constraintName(t *catalog.Table, name *syntax.Ident, given, full string) (string, error) {
 	if name == nil {
 		if len(given) > types.NameMaxBytes {
 			//msgcheck:allow the message holds the name of a table and the start of the name of a constraint, which the rule allows; the names of columns, which are lowercase letters, digits, and _, make the name, so its start is whole characters
@@ -278,21 +278,21 @@ func constraintName(t *catalog.Table, name *syntax.Ident, given, short, full str
 	if t.HasConstraint(n) {
 		//msgcheck:allow the message and the metadata hold the names of a constraint and a table, which the rule allows
 		return "", dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s has two constraints with the name %s", full, n),
-			dberr.Field(reasons.MetadataObjectType, "constraint"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectConstraint),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, short+"."+n))
+			dberr.Field(reasons.MetadataObjectName, full+"."+n))
 	}
 	return n, nil
 }
 
 // setTenantColumn makes the column name the tenant column of t: the column
 // of TENANT KEY. The column is STRING, UUID, INT64, or UINT64, and does not allow NULL. The
-// column can also be a column of the primary key. short and full are the
-// name of the table without and with its namespace.
-func setTenantColumn(t *catalog.Table, name, short, full string) error {
+// column can also be a column of the primary key. full is the
+// name of the table with its namespace.
+func setTenantColumn(t *catalog.Table, name, full string) error {
 	pos, ok := t.ColumnIndexByName(name)
 	if !ok {
-		return notFound("column", short+"."+name)
+		return notFound(catalog.ObjectColumn, full+"."+name)
 	}
 	col := t.Columns[pos]
 	switch {

@@ -56,12 +56,11 @@ func (r *run) streamScan(n *plan.StreamScan, env *bind.Env, left []types.Value, 
 }
 
 // scanEvents calls fn with the values of each event of the scan n in the
-// range rng: of each visible event, with n as the source of the reads, or
-// of each scheduled event, with no source, as EXPLAIN shows no row for the
-// read.
+// range rng: of each visible event, or of each scheduled event, with n as
+// the source of the reads.
 func (r *run) scanEvents(n *plan.StreamScan, rng access.StreamRange, fn func(values []types.Value) error) error {
 	if n.Scheduled {
-		return access.ScanScheduled(r.tx, nil, r.acct, n.Stream.StreamRef, rng, fn)
+		return access.ScanScheduled(r.tx, n, r.acct, n.Stream.StreamRef, rng, fn)
 	}
 	return access.ScanStream(r.tx, n, r.acct, n.Stream.StreamRef, rng, fn)
 }
@@ -210,6 +209,10 @@ func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 // emits: an event whose name conflicts, with ON CONFLICT IGNORE, does not
 // count.
 //
+// An error of the event of an element of the array of a query that gives
+// one event for each element (plan.Emit.RowIndexed) names the element by
+// rowIndex.
+//
 // RETURNING gives one row for each event that the transaction emits. An
 // item that reads seq, emitted_at, or visible_at gets its value from the
 // commit: the result has Complete, which the commit calls. The rows of
@@ -223,7 +226,7 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 	if p.Items != nil {
 		ret = newEmitReturning(p, r.acct)
 	}
-	n := 0
+	n, at := 0, 0
 	err := r.rows(p.Source, env, nil, func(row []types.Value, _ int) (bool, error) {
 		e, v, err := r.event(p, row)
 		if err != nil {
@@ -241,9 +244,16 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 				}
 			}
 		}
-		return true, r.acct.Pass(0)
+		if err := r.acct.Pass(0); err != nil {
+			return false, err
+		}
+		at++
+		return true, nil
 	})
 	if err != nil {
+		if p.RowIndexed {
+			return Result{}, atRow(&access.RowError{Row: at, Err: err})
+		}
 		return Result{}, err
 	}
 	if n > 0 {

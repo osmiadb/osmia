@@ -255,7 +255,7 @@ func TestAPrimaryKeyOfEachTypeKeepsTheOrderOfItsValues(t *testing.T) {
 				[]*osmiav1.Row{values(decimalValue("-1.50")), values(decimalValue("0.00"))}, true)
 			cl.checkBoth(t, "SELECT k FROM k3 WHERE k > ? ORDER BY k", []*osmiav1.Value{decimalValue("1000")}, dec, nil, true)
 			cl.checkBoth(t, "SELECT k FROM k3 WHERE k = ?", []*osmiav1.Value{decimalValue("1.251")}, dec, nil, true)
-			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.k3", "constraint": "_pkey"}},
+			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.k3", "constraint": "_pkey"}},
 				sqlStep("INSERT INTO k3 (k, n) VALUES (?, 9)", decimalValue("1.250")))
 		},
 	})

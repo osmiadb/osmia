@@ -140,9 +140,9 @@ func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 		cl.checkTx(t, "", "SELECT type FROM dead_letters(w) WHERE ordering_key IN (SELECT k FROM notes)", typeColumn, typeRows("t1"), true)
 		cl.checkTx(t, "", "SELECT k AS type FROM notes WHERE k IN (SELECT ordering_key FROM dead_letters(w) WHERE dead_letter_reason = 'TERM')", typeColumn, typeRows("o1"), true)
 
-		consumerMissing := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "consumer", "objectName": "public.nope"}}
+		consumerMissing := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.nope"}}
 		cl.fails(t, consumerMissing, sqlStep("SELECT * FROM dead_letters(nope)"))
-		cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "consumer", "objectName": "public.jobs"}}, sqlStep("SELECT * FROM dead_letters(jobs)"))
+		cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.jobs"}}, sqlStep("SELECT * FROM dead_letters(jobs)"))
 		cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "27"}}, sqlStep("SELECT * FROM dead_letters('w')"))
 	}))
 }
@@ -432,10 +432,28 @@ func TestDeadLettersPaginationEndsAPageAt64MiBOfEvents(t *testing.T) {
 	})
 }
 
-// EXPLAIN shows no row for a read of dead_letters(), also in a subquery: a
-// statement that reads the Stream and the DLQ shows the read of the Stream
-// alone.
-func TestExplainShowsNoReadOfDeadLetters(t *testing.T) {
+// dlqRead returns the row of EXPLAIN of a read of the DLQ of the Consumer
+// public.name by the path path, whose range the columns cols narrow.
+func dlqRead(path, name string, cols ...string) *osmiav1.Row {
+	names := make([]*osmiav1.Value, len(cols))
+	for i, c := range cols {
+		names[i] = stringValue(c)
+	}
+	return explainRow(stringValue("CONSUMER"), stringValue("public"), stringValue(name), stringValue("DEAD_LETTERED_AT"), nullValue(), arrayValue(names...), stringValue(path))
+}
+
+// dlqMatch returns the row of EXPLAIN of the read of the DLQ of the Consumer
+// public.name by a REDRIVE or a DELETE FROM dead_letters(), which has no
+// path, whose range the columns cols narrow.
+func dlqMatch(name string, cols ...string) *osmiav1.Row {
+	r := dlqRead("", name, cols...)
+	r.Values[6] = nullValue()
+	return r
+}
+
+// EXPLAIN shows a row for a read of dead_letters(), also in a subquery: a
+// read of the Consumer with the key DEAD_LETTERED_AT.
+func TestExplainShowsTheReadOfDeadLetters(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
@@ -445,8 +463,8 @@ func TestExplainShowsNoReadOfDeadLetters(t *testing.T) {
 			sql  string
 			want []*osmiav1.Row
 		}{
-			{"EXPLAIN SELECT * FROM dead_letters(w) WHERE tenant IS NULL", nil},
-			{"EXPLAIN SELECT type FROM ev WHERE seq IN (SELECT seq FROM dead_letters(w))", []*osmiav1.Row{streamRead("ev", "ev")}},
+			{"EXPLAIN SELECT * FROM dead_letters(w) WHERE tenant IS NULL", []*osmiav1.Row{dlqRead("dead_letters", "w")}},
+			{"EXPLAIN SELECT type FROM ev WHERE seq IN (SELECT seq FROM dead_letters(w) AS d)", []*osmiav1.Row{streamRead("ev", "ev"), dlqRead("d", "w")}},
 		} {
 			cl.checkTx(t, "", q.sql, explainColumns, q.want, true)
 			cl.checkQueryIn(t, "acme", q.sql, explainColumns, q.want, true)
@@ -459,8 +477,8 @@ func TestExplainShowsNoReadOfDeadLetters(t *testing.T) {
 // the next event for a page in the order of dead_lettered_at, and the whole
 // DLQ of the tenant for its last page or for another read. A change outside
 // the range, such as a move of an event of another tenant, or of an event
-// after the page, commits apart from it. EXPLAIN shows no row for the read,
-// so the conflict names no read. An interactive transaction reads each page
+// after the page, commits apart from it. The conflict names the read as its
+// row of EXPLAIN does. An interactive transaction reads each page
 // at its snapshot: an event that moved to the DLQ after the snapshot is not
 // in its pages.
 func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
@@ -534,7 +552,7 @@ func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 				}
 				continue
 			}
-			wantError(t, "the commit after "+tc.name, got, connect.CodeAborted, "TX_CONFLICT", map[string]string{})
+			wantError(t, "the commit after "+tc.name, got, connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "CONSUMER", "objectName": "public." + consumer, "keyType": "DEAD_LETTERED_AT", "rangeColumns": "", "path": "dead_letters"})
 		}
 
 		cl.execDDL(t, sqlStep("CREATE STREAM snap"), sqlStep("CREATE CONSUMER s ON snap"))

@@ -18,11 +18,10 @@ func (*binder) indexes(t *catalog.Table, s *syntax.CreateTable, full string) err
 	if len(s.Indexes) == 0 {
 		return nil
 	}
-	short := s.Name.Name.Name
 	for _, ix := range s.Indexes {
 		pos, ok := t.ColumnIndexByName(ix.Column.Name)
 		if !ok {
-			return notFound("column", short+"."+ix.Column.Name)
+			return notFound(catalog.ObjectColumn, full+"."+ix.Column.Name)
 		}
 		col := t.Columns[pos]
 		indexable := col.Type.Keyable()

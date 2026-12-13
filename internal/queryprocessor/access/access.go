@@ -211,7 +211,7 @@ func Encode(t Table, values []types.Value) (Row, error) {
 				//msgcheck:allow the message and the metadata hold the names of a table and a column, which the rule allows
 				return Row{}, dberr.New(reasons.NotNullViolation, fmt.Sprintf("the column %s of the table %s does not allow NULL", c.Name, t.Name),
 					//msgcheck:allow the name of a table is allowed in an error
-					dberr.Field(reasons.MetadataTable, t.Name),
+					dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
 					//msgcheck:allow the name of a column is allowed in an error
 					dberr.Field(reasons.MetadataColumn, c.Name))
 			}
@@ -326,7 +326,7 @@ func duplicateKey(t Table, which string) error {
 	//msgcheck:allow the message and the metadata hold the names of a table and a constraint, which the rule allows; which is built from constants and numbers
 	return dberr.New(reasons.UniqueViolation, fmt.Sprintf("%s has the primary key of another row of the table %s; the constraint %s keeps the primary key unique", which, t.Name, t.Def.PrimaryKey.Name),
 		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataTable, t.Name),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
 		//msgcheck:allow the name of a constraint is allowed in an error
 		dberr.Field(reasons.MetadataConstraint, t.Def.PrimaryKey.Name))
 }
@@ -363,7 +363,7 @@ func (c tableExists) Check(state txn.State) error {
 		return err
 	}
 	if !found {
-		return catalog.NotFound("table", c.name)
+		return catalog.NotFound(catalog.ObjectTable, c.name)
 	}
 	return nil
 }

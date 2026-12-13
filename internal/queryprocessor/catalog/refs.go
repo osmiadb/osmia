@@ -3,7 +3,6 @@ package catalog
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -72,20 +71,15 @@ type TableIncoming struct {
 	Columns []int
 }
 
-// LinkName returns the name of the link or column of the table table, whose
-// name has its namespace, as the errors give it: the name of the table
-// without its namespace, ".", and the name.
-func LinkName(table, name string) string {
-	if i := strings.LastIndexByte(table, '.'); i >= 0 {
-		table = table[i+1:]
-	}
-	return table + "." + name
-}
+// LinkName returns the canonical name of the link, the column, the index,
+// or the constraint name of the table table, whose name has its namespace,
+// as the errors give it: "<namespace>.<table>.<name>".
+func LinkName(table, name string) string { return table + "." + name }
 
 // ReadName returns the name of the read of the check of the target of a
 // table-level LINK: the primary key of the target table.
 func (t *TableTarget) ReadName() ReadName {
-	n := ReadName{}
+	n := ReadName{ObjectType: ObjectTable}
 	n.Schema, n.Object = SplitName(t.Name)
 	n.KeyType, n.KeyName, n.RangeColumns = KeyName(t.Def, Key{Kind: PrimaryKeyKind}, -1)
 	return n
@@ -127,7 +121,7 @@ func (in *TableIncoming) PKPrefixReadName() ReadName {
 	for i, pos := range in.Columns {
 		cols[i] = in.Def.Columns[pos].Name
 	}
-	n := ReadName{KeyType: KeyTypePrimaryKey, RangeColumns: cols}
+	n := ReadName{ObjectType: ObjectTable, KeyType: KeyTypePrimaryKey, RangeColumns: cols}
 	n.Schema, n.Object = SplitName(in.Name)
 	return n
 }
@@ -137,7 +131,7 @@ func (in *TableIncoming) PKPrefixReadName() ReadName {
 // isPK is true, and of the index of the column otherwise.
 func (in *TableIncoming) ColumnReadName(pos int, isPK bool) ReadName {
 	col := in.Def.Columns[pos].Name
-	n := ReadName{KeyType: KeyTypeIndex, KeyName: col, RangeColumns: []string{col}}
+	n := ReadName{ObjectType: ObjectTable, KeyType: KeyTypeIndex, KeyName: col, RangeColumns: []string{col}}
 	if isPK {
 		n.KeyType, n.KeyName = KeyTypePrimaryKey, ""
 	}

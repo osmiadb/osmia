@@ -141,7 +141,7 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 		t.Errorf("the transaction has %d events, want 3", tx.Emits())
 	}
 	reads := 0
-	want := catalog.ReadName{Stream: true, Schema: "public", Object: "s", KeyType: KeyTypeEventName}
+	want := catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: "public", Object: "s", KeyType: KeyTypeEventName}
 	for _, r := range tx.Reads() {
 		if name, ok := tx.reads.named(r); r.Kind != keys.StreamEvent || r.Object != stream || !ok || !reflect.DeepEqual(name, want) {
 			t.Errorf("the read of %x has the kind %s, the object %d, and the name %+v, want a read of an event name of the Stream", r.Lower, r.Kind.Name(), r.Object, name)

@@ -102,6 +102,9 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		return nil, err
 	}
 	out := sel.query
+	if err := b.resolveOwnDeferred(sc.level, out); err != nil {
+		return nil, err
+	}
 	if len(out.From) != 1 {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
 	}
@@ -276,7 +279,9 @@ func pinsTenant(where *Expr) bool {
 // encloses q.
 //
 // The clauses bind in this order, each in the step of its area: WITH, the
-// first SELECT part, UNION, ORDER BY, and LIMIT.
+// first SELECT part, UNION, LIMIT, and ORDER BY. A bare parameter that is an
+// item of a single SELECT part takes its type after LIMIT, which can give
+// it, and before ORDER BY, which reads the item.
 func (b *binder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
 	if q.OrderSwitch != nil {
 		return nil, notBuilt("this server does not build ORDER BY SWITCH")
@@ -297,10 +302,13 @@ func (b *binder) bindQuery(q *syntax.Query, sc *scope) (*Query, error) {
 		return nil, err
 	}
 	out := sel.query
-	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
+	if out.Limit, err = b.count(q.Limit); err != nil {
 		return nil, err
 	}
-	if out.Limit, err = b.count(q.Limit); err != nil {
+	if err := b.resolveOwnDeferred(sc.level, out); err != nil {
+		return nil, err
+	}
+	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
 		return nil, err
 	}
 	return out, nil

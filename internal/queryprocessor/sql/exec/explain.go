@@ -49,12 +49,29 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 			KeyName:      orNull(r.KeyName),
 			RangeColumns: types.ArrayValue(cols),
 			Path:         orNull(r.Path),
+			Optional:     types.BoolValue(false),
+			SortBranch:   types.Null(),
+			KeyOrdered:   keyOrdered(r.Order),
 		}.Values())
 		if err != nil {
 			return Result{}, err
 		}
 	}
 	return Result{Count: uint64(len(res.rows)), Columns: explainColumns, Rows: res.rows}, nil
+}
+
+// keyOrdered returns the value of the column key_ordered of a read with the
+// order o: NULL for a read that gives no page.
+func keyOrdered(o plan.PageOrder) types.Value {
+	switch o {
+	case plan.NotPaged:
+		return types.Null()
+	case plan.KeyOrderedPage:
+		return types.BoolValue(true)
+	case plan.HeapPage:
+		return types.BoolValue(false)
+	}
+	return types.Null()
 }
 
 // orNull returns s as a STRING value, or NULL when s is empty.

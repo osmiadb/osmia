@@ -162,7 +162,7 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 		}
 	}
 	if rel.table != nil {
-		b.recordUsedLink(rel.table.ID, lnk.ID, rel.object, lnk.Name)
+		b.recordUsedLink(rel.table.ID, lnk.ID, rel.schema+"."+rel.object, lnk.Name)
 	}
 	keys := make([]*Expr, len(lnk.Columns))
 	colPos := make([]int, len(lnk.Columns))
@@ -243,7 +243,7 @@ func (b *binder) followLinkStep(h *linkHandle, name *syntax.Ident, depth int, sc
 		nextH, err := b.stepLink(h, &nextLnk, name.At, depth, sc)
 		return nil, nextH, err
 	}
-	return nil, nil, notFound("column", h.targetObject+"."+name.Name)
+	return nil, nil, notFound(catalog.ObjectColumn, h.targetSchema+"."+h.targetObject+"."+name.Name)
 }
 
 // linkColumn resolves column pos of h.targetDef from linkHandle h.
@@ -384,7 +384,7 @@ func (b *binder) stepLink(h *linkHandle, nextLnk *catalog.Link, at, depth int, s
 			return nil, err
 		}
 	}
-	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetObject, nextLnk.Name)
+	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 	nextKeys := make([]*Expr, len(nextLnk.Columns))
 	nextColPos := make([]int, len(nextLnk.Columns))
 	nextNullable := h.nullable
@@ -748,7 +748,7 @@ func (b *binder) compileLinkProjectItem(h *linkHandle, item *syntax.ProjectItem,
 	}
 	nextLnk, ok := h.targetDef.LinkByName(first.Name)
 	if !ok {
-		return types.Type{}, nil, false, 0, false, nil, nil, notFound("column", h.targetObject+"."+first.Name)
+		return types.Type{}, nil, false, 0, false, nil, nil, notFound(catalog.ObjectColumn, h.targetSchema+"."+h.targetObject+"."+first.Name)
 	}
 	// Resolve a nested link step inside h.(...), where h is guaranteed non-NULL.
 	return b.compileNestedLinkProjectItem(h, &nextLnk, item, depth, sc)
@@ -771,7 +771,7 @@ func (b *binder) compileNestedLinkProjectItem(h *linkHandle, nextLnk *catalog.Li
 			return types.Type{}, nil, false, 0, false, nil, nil, err
 		}
 	}
-	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetObject, nextLnk.Name)
+	b.recordUsedLink(h.targetDef.ID, nextLnk.ID, h.targetSchema+"."+h.targetObject, nextLnk.Name)
 
 	// Extract constituent columns of nextLnk from h's keyVals / targetRow.
 	keyGetters := make([]linkItemEval, len(nextLnk.Columns))
@@ -1112,7 +1112,7 @@ func missingTarget(p *Path) error {
 	//msgcheck:allow the message and the metadata hold the names of a path, of tables, and of a link, which the rule allows
 	return dberr.New(reasons.ReferenceViolation, fmt.Sprintf("the path %s reads the row of the table %s that the link %s of the table %s names, and the statement has no such row at this point: it removed the row, or did not write it yet", p.Name, p.Target.Name, p.LinkName, p.OriginTable),
 		//msgcheck:allow the name of a table is allowed in an error
-		dberr.Field(reasons.MetadataTable, p.OriginTable),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, p.OriginTable),
 		//msgcheck:allow the name of a link is allowed in an error
 		dberr.Field(reasons.MetadataLink, p.LinkName))
 }

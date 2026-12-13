@@ -29,7 +29,7 @@ func note(id int64, body string) *osmiav1.Row { return values(int64Value(id), st
 // missingTable returns the error of a table of the namespace public with the
 // name name that does not exist.
 func missingTable(name string) failure {
-	return failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "table", "objectName": "public." + name}}
+	return failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public." + name}}
 }
 
 // A batch runs CREATE TABLE and DROP TABLE among its DML, and each statement
@@ -72,7 +72,7 @@ func TestABatchCreatesAndDropsTablesAmongItsDML(t *testing.T) {
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM gone"})
 			checkFailure(t, "Query of a table that no batch created", got, missingTable("gone"))
 
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "public.notes"}},
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.notes"}},
 				sqlStep("CREATE TABLE gone (id INT64, PRIMARY KEY (id))"),
 				sqlStep("DROP TABLE tags"),
 				sqlStep(createNotes))
@@ -115,11 +115,11 @@ func TestExistingAndMissingTablesAreReported(t *testing.T) {
 			cl.execDDL(t, sqlStep(createNotes))
 			cl.batch(t, sqlStep("INSERT INTO notes (id, body) VALUES (1, 'a')"))
 
-			exists := failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "table", "objectName": "public.notes"}}
+			exists := failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.notes"}}
 			cl.execDDLFails(t, exists, sqlStep(createNotes))
 			cl.execDDLFails(t, exists, sqlStep("CREATE TABLE public.notes (k BOOL, PRIMARY KEY (k))"))
 			cl.execDDLFails(t, exists, sqlStep(createTags), sqlStep("CREATE TABLE notes (k BOOL, PRIMARY KEY (k))"))
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "column", "objectName": "pairs.a"}},
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.pairs.a"}},
 				sqlStep("CREATE TABLE pairs (a INT64, b STRING, a BOOL, PRIMARY KEY (b))"))
 			cl.execDDLFails(t, missingTable("nope"), sqlStep("DROP TABLE nope"))
 			cl.execDDLFails(t, missingTable("nope"), sqlStep("DROP TABLE public.nope"))
@@ -208,7 +208,7 @@ func TestTheDefinitionOfATableIsChecked(t *testing.T) {
 			} {
 				cl.execDDLFails(t, invalid, sqlStep(sql))
 			}
-			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "bad.c"}},
+			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.bad.c"}},
 				sqlStep("CREATE TABLE bad (a INT64, PRIMARY KEY (a, c))"))
 			for _, ref := range []struct{ sql, at string }{
 				{"CREATE TABLE bad (a INT64 REFERENCES notes (id), PRIMARY KEY (a))", "REFERENCES"},
@@ -227,12 +227,12 @@ func TestTheDefinitionOfATableIsChecked(t *testing.T) {
 				sqlStep("CREATE TABLE flags (f BOOL, CONSTRAINT flags_key PRIMARY KEY (f))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO pairs (a, b, c, v) VALUES (1, 'x', TRUE, NULL), (1, 'x', FALSE, 1), (1, 'y', TRUE, 2), (2, 'x', TRUE, 3)"))
-			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.pairs", "constraint": "_pkey"}},
+			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.pairs", "constraint": "_pkey"}},
 				sqlStep("INSERT INTO pairs (a, b, c, v) VALUES (1, 'y', TRUE, 4)"))
 			cl.batch(t, sqlStep("INSERT INTO flags (f) VALUES (TRUE), (FALSE)"))
-			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"table": "public.flags", "constraint": "flags_key"}},
+			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.flags", "constraint": "flags_key"}},
 				sqlStep("INSERT INTO flags (f) VALUES (FALSE)"))
-			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"table": "public.pairs", "column": "b"}},
+			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.pairs", "column": "b"}},
 				sqlStep("INSERT INTO pairs (a, b, c, v) VALUES (3, NULL, TRUE, NULL)"))
 			pairsColumns := []*osmiav1.Column{{Name: "a", Type: "INT64"}, {Name: "b", Type: "STRING"}, {Name: "c", Type: "BOOL"}, {Name: "v", Type: "Nullable(INT64)"}}
 			cl.checkBoth(t, "SELECT * FROM pairs WHERE a = 1 AND b = 'x' ORDER BY c", nil, pairsColumns, []*osmiav1.Row{

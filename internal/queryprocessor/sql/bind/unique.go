@@ -16,7 +16,6 @@ import (
 // the name of CONSTRAINT, or the name that t gives. The table has at most
 // maxEntrySets indexes and unique constraints.
 func (b *binder) uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full string) error {
-	short := s.Name.Name.Name
 	for _, c := range s.Constraints {
 		if c.Kind != syntax.ConstraintUnique {
 			continue
@@ -26,7 +25,7 @@ func (b *binder) uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full
 		for i, ident := range c.Columns {
 			pos, ok := t.ColumnIndexByName(ident.Name)
 			if !ok {
-				return notFound("column", short+"."+ident.Name)
+				return notFound(catalog.ObjectColumn, full+"."+ident.Name)
 			}
 			col := t.Columns[pos]
 			switch {
@@ -40,7 +39,7 @@ func (b *binder) uniqueConstraints(t *catalog.Table, s *syntax.CreateTable, full
 			ids[i] = col.ID
 			names[i] = col.Name
 		}
-		name, err := constraintName(t, c.Name, t.GiveConstraintName(names, "key"), short, full)
+		name, err := constraintName(t, c.Name, t.GiveConstraintName(names, "key"), full)
 		if err != nil {
 			return err
 		}

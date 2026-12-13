@@ -784,11 +784,14 @@ type ExplainRow[V any] struct {
 	KeyName      V // key_name Nullable(STRING)
 	RangeColumns V // range_columns Array(STRING)
 	Path         V // path Nullable(STRING)
+	Optional     V // optional BOOL
+	SortBranch   V // sort_branch Nullable(STRING)
+	KeyOrdered   V // key_ordered Nullable(BOOL)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ExplainRow[V]) Values() []V {
-	return []V{r.ObjectType, r.SchemaName, r.ObjectName, r.KeyType, r.KeyName, r.RangeColumns, r.Path}
+	return []V{r.ObjectType, r.SchemaName, r.ObjectName, r.KeyType, r.KeyName, r.RangeColumns, r.Path, r.Optional, r.SortBranch, r.KeyOrdered}
 }
 
 type viewEntry struct {
@@ -1060,11 +1063,14 @@ var viewTable = [...]viewEntry{
 
 // explainColumns holds the columns of the rows of EXPLAIN.
 var explainColumns = []Column{
-	{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "`'TABLE'` or `'STREAM'`"},
+	{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object that it reads: `'TABLE'`, `'STREAM'`, or `'CONSUMER'`"},
 	{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the object"},
 	{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
-	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index). `NULL` for a Stream"},
-	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` when it reads with the primary key, and for a Stream"},
+	{name: "key_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The kind of the key that it reads with: `'PRIMARY_KEY'`, `'UNIQUE'` (a unique constraint), or `'INDEX'` (an index) for a table, `'EVENT_SEQ'` for the events of a Stream, `'VISIBLE_AT'` for the scheduled events of a Stream, and `'DEAD_LETTERED_AT'` for the DLQ of a Consumer"},
+	{name: "key_name", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the unique constraint or the indexed column whose key it reads with. `NULL` for the other keys"},
 	{name: "range_columns", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns that narrow the range that it reads, in order. An empty array means that no condition narrows the range"},
-	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For a table or a Stream that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`"},
+	{name: "path", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Which read of the statement the row shows. For an object that the statement names, its alias, or its name when it has no alias. For a path, the path, such as `e.manager.manager`. `NULL` for a read of a check of a `LINK`, and for the read of the DLQ by `REDRIVE` and `DELETE FROM dead_letters()`"},
+	{name: "optional", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether only an `OPTIONAL` term of `WHERE` makes the read, so that the omission of a parameter skips it"},
+	{name: "sort_branch", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The label of the branch of `ORDER BY SWITCH` whose order the read gives. `NULL` for the other reads"},
+	{name: "key_ordered", typeName: "Nullable(BOOL)", typ: sqltypes.Bool, nullable: true, description: "For the read of the top level of `EXPLAIN <SELECT>` with `page_size > 0`, whether the read gives the rows in the order of its key, so that it stops at the end of a page. `NULL` for the other reads"},
 }

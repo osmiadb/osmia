@@ -139,7 +139,7 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 func tableLinkedTable(name string, l catalog.IncomingTableLink, what string) error {
 	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows; what is a constant of the callers
 	return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the table %s, which the link %s of the table %s points to; drop that link or table first, or in the same statement", what, name, l.LinkName, l.TableName),
-		dberr.Field(reasons.MetadataObjectType, "link"),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
 }
@@ -184,7 +184,7 @@ func dropType(tx Txn, dt droppedType, what string) error {
 		column := def.Columns[pos].Name
 		//msgcheck:allow the message and the metadata hold the names of a type, a table, and a column, which the rule allows; what is a constant of the callers
 		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the type %s, which the column %s of the table %s uses; drop or alter that column first", what, dt.full, column, u.TableName),
-			dberr.Field(reasons.MetadataObjectType, "column"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(u.TableName, column)))
 	}
@@ -437,7 +437,7 @@ func checkLinkTypesAgree(child, parent *catalog.Table, l catalog.Link, childFull
 func linkTypeMismatch(childFull string, l catalog.Link) error {
 	//msgcheck:allow the message and the metadata hold the names of a table and a link, which the rule allows
 	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the link %s of the table %s no longer matches the primary key column types of %s.%s; update the linked columns and target primary key together in the same DDL transaction", l.Name, childFull, l.TargetSchema, l.TargetName),
-		dberr.Field(reasons.MetadataObjectType, "link"),
+		dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 		//msgcheck:allow the name of an object is allowed in an error
 		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(childFull, l.Name)))
 }

@@ -180,7 +180,7 @@ func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *
 	}
 	var n uint64
 	var rows []access.Row
-	err = access.MatchDeadLetters(r.tx, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
+	err = access.MatchDeadLetters(r.tx, m, r.acct, src.DeadLetters, kt, rng, func(it commitrequest.DeadLetter, values func() ([]types.Value, error)) (bool, error) {
 		taken, err := take.Taken(it.EventID)
 		if err != nil || taken {
 			return true, err

@@ -3,6 +3,8 @@ package queryprocessor
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"unicode/utf8"
 
@@ -35,22 +37,128 @@ func validateParams(params []types.Value, specs []bind.ParamSpec) error {
 	return nil
 }
 
-// validateParam checks one runtime value v against its statically inferred
-// specification spec.
-func validateParam(v types.Value, spec bind.ParamSpec) error {
-	if v.IsNull() {
-		if spec.Type.Nullable() {
-			return nil
-		}
-		//msgcheck:allow spec.Type is a SQL type name, and spec.Pos is an integer byte offset
-		return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value is NULL, and the parameter has the type %s", spec.Type)).With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+// ParamMap holds the named parameters of a request: the slot of each
+// '$<name>' that the request sends, by its name.
+type ParamMap map[string]bind.ParamSlot
+
+// namedParams checks the named parameters m of a request against the named
+// parameters t of its statement, and returns the value of each parameter by
+// its ParamID, as Env.Params holds them. A name that breaks the rule of the
+// names of objects fails with INVALID_VALUE. A name that the statement does
+// not have, a slot with the state ParamValue and no value, and a required
+// parameter that m omits fail with INVALID_REQUEST. A value that does not
+// match the type of its parameter fails as validateParam says. It checks
+// the names of m in the UTF-8 byte order, so the error of a request does not
+// depend on the order of the map, and the values in the order of t. The
+// errors name the parameters, and never hold their values.
+func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
+	ids := make(map[string]int, len(t))
+	for id, e := range t {
+		ids[e.Name] = id
 	}
-	err := validateValue(v, spec.Type, spec.AnyDecimal())
-	if e, ok := errors.AsType[*dberr.Error](err); ok && e.Reason() == reasons.TypeMismatch {
-		//msgcheck:allow spec.Pos is an integer byte offset
-		return e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		if err := types.CheckName("parameter", name); err != nil {
+			return nil, err
+		}
+		if _, ok := ids[name]; !ok {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s, and the statement has no parameter $%s", name, name))
+		}
+		if slot := m[name]; slot.State == bind.ParamValue && slot.Value.IsNull() {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s with no value; send null_value for NULL, or leave the parameter out", name))
+		}
+	}
+	values := make([]types.Value, len(t))
+	for id, e := range t {
+		slot := m[e.Name]
+		switch slot.State {
+		case bind.ParamOmitted:
+			if e.Required {
+				//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+				return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request does not send the parameter %s, which the statement requires", e.Name))
+			}
+			continue
+		case bind.ParamNull:
+			values[id] = types.Null()
+		case bind.ParamValue:
+			values[id] = slot.Value
+		}
+		if err := validateParam(values[id], e.ParamSpec); err != nil {
+			return nil, withinParameter(err, e.Name)
+		}
+	}
+	return values, nil
+}
+
+// withinParameter returns err, an error of the value of the parameter
+// $name, with the name of the parameter in front of its message. It keeps
+// the reason and the metadata of err.
+func withinParameter(err error, name string) error {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok {
+		return err
+	}
+	//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+	return e.Within("the parameter $" + name)
+}
+
+// validateParam checks one runtime value v against its statically inferred
+// specification spec. An error of an element of the array of a RowIndexed
+// parameter names the element by rowIndex, and an error of a parameter that
+// one row of a multi-row VALUES holds names that row.
+func validateParam(v types.Value, spec bind.ParamSpec) error {
+	row, err := checkParam(v, spec)
+	if err == nil {
+		return nil
+	}
+	if row < 0 {
+		row = spec.ValueRow - 1
+	}
+	if row >= 0 {
+		return bind.AtRow(err, row)
 	}
 	return err
+}
+
+// checkParam checks v against spec as validateParam does, and returns the
+// index of the element of the array of a RowIndexed parameter that fails,
+// or -1.
+func checkParam(v types.Value, spec bind.ParamSpec) (int, error) {
+	if v.IsNull() {
+		if spec.Type.Nullable() {
+			return -1, nil
+		}
+		//msgcheck:allow spec.Type is a SQL type name, and spec.Pos is an integer byte offset
+		return -1, dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value is NULL, and the parameter has the type %s", spec.Type)).With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+	}
+	var err error
+	row := -1
+	if vt := spec.Type.ValueType().NonNull(); spec.RowIndexed && vt.Kind() == types.Array && v.Kind() == types.Array {
+		row, err = validateElems(v, vt.Elem(), spec.AnyDecimal())
+	} else {
+		err = validateValue(v, spec.Type, spec.AnyDecimal())
+	}
+	if e, ok := errors.AsType[*dberr.Error](err); ok && e.Reason() == reasons.TypeMismatch {
+		//msgcheck:allow spec.Pos is an integer byte offset
+		err = e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+	}
+	return row, err
+}
+
+// validateElems checks each element of the non-NULL Array value v against
+// the type elem of the elements, as validateValue does, and returns the
+// index of the element that fails, counted from 0, with its error.
+func validateElems(v types.Value, elem types.Type, anyDecimal bool) (int, error) {
+	for j, e := range v.Elems() {
+		if e.IsNull() {
+			return j, dberr.New(reasons.InvalidValue, fmt.Sprintf("the element %d of the Array is NULL; an Array has no NULL element", j+1))
+		}
+		if err := validateValue(e, elem, anyDecimal); err != nil {
+			return j, withinPart(err, fmt.Sprintf("the element %d of the Array", j+1))
+		}
+	}
+	return -1, nil
 }
 
 // validateValue checks that non-NULL value v matches the type t, unwrapping
@@ -75,14 +183,8 @@ func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 			return dberr.New(reasons.InvalidValue, "the STRING value is not valid UTF-8")
 		}
 	case types.Array:
-		for j, e := range v.Elems() {
-			if e.IsNull() {
-				return dberr.New(reasons.InvalidValue, fmt.Sprintf("the element %d of the Array is NULL; an Array has no NULL element", j+1))
-			}
-			if err := validateValue(e, vt.Elem(), anyDecimal); err != nil {
-				return withinPart(err, fmt.Sprintf("the element %d of the Array", j+1))
-			}
-		}
+		_, err := validateElems(v, vt.Elem(), anyDecimal)
+		return err
 	case types.Map:
 		for j := range v.Entries() {
 			k, val := v.Entry(j)

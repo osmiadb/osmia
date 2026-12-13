@@ -2,6 +2,7 @@ package bind
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
@@ -219,11 +220,33 @@ func (s *scope) resolveMember(ref *syntax.ColumnRef) (*scope, int, memberRef, []
 		}
 		return sc, lvl, m, fields, nil
 	}
-	name := ref.Parts[0].Name
+	first := ref.Parts[0]
 	if len(s.relations) == 1 {
-		name = s.relations[0].name + "." + name
+		return nil, 0, memberRef{}, nil, s.relations[0].missingColumn(first.Name, first.At)
 	}
-	return nil, 0, memberRef{}, nil, notFound("column", name)
+	return nil, 0, memberRef{}, nil, columnNotFound(first.Name, first.At)
+}
+
+// missingColumn returns the OBJECT_NOT_FOUND error of the column name, which
+// the relation r does not have, and which the statement names at the offset
+// at. A table names the column by its canonical name. Another relation,
+// such as a query of WITH, is no object of the catalog, and the error names
+// no object.
+func (r *relation) missingColumn(name string, at int) error {
+	if r.table == nil {
+		return columnNotFound(r.name+"."+name, at)
+	}
+	return notFound(catalog.ObjectColumn, r.schema+"."+r.object+"."+name)
+}
+
+// columnNotFound returns the OBJECT_NOT_FOUND error of the column name, of
+// no object of the catalog, which the statement names at the offset at: it
+// has the kind of the object and the offset, and no name.
+func columnNotFound(name string, at int) error {
+	//msgcheck:allow the message holds the name of a column in the text of the statement, which the rule allows
+	return dberr.New(reasons.ObjectNotFound, fmt.Sprintf("the column %s does not exist", name), dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
+		//msgcheck:allow the value is the decimal digits of a byte offset in the statement
+		dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(at)))
 }
 
 // read returns the expression that reads the column c of the level of s
@@ -270,7 +293,7 @@ func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident
 	// named is the first relation that the names in front name, and missing
 	// the name after it, which is neither a column nor a link of it.
 	var named *relation
-	var missing string
+	var missing *syntax.Ident
 	var qualified []memberRef
 	var rest []*syntax.Ident
 	for n := 1; n <= 2 && n < len(parts); n++ {
@@ -288,7 +311,7 @@ func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident
 			qualified, rest = append(qualified, memberRef{rel: r, pos: -1, link: lnk}), parts[n+1:]
 		}
 		if named == nil {
-			named, missing = r, parts[n].Name
+			named, missing = r, parts[n]
 		}
 	}
 	switch {
@@ -306,16 +329,17 @@ func (s *scope) find(parts []*syntax.Ident) (m memberRef, fields []*syntax.Ident
 	case len(qualified) == 1:
 		return qualified[0], rest, true, nil
 	case named != nil:
-		return memberRef{}, nil, false, notFound("column", named.name+"."+missing)
+		return memberRef{}, nil, false, named.missingColumn(missing.Name, missing.At)
 	}
 	return memberRef{}, nil, false, nil
 }
 
 // named returns the relation of s that the names parts refer to in front of
-// '*'. It returns OBJECT_NOT_FOUND when s has no such relation.
+// '*'. It returns OBJECT_NOT_FOUND of the table when s has no such relation:
+// a name alone names a table of the namespace public, as in FROM.
 func (s *scope) named(parts []*syntax.Ident) (*relation, error) {
 	q := qualifier{name: parts[len(parts)-1].Name}
-	full := q.name
+	full := catalog.PublicName + "." + q.name
 	if len(parts) == 2 {
 		q.schema = parts[0].Name
 		full = q.schema + "." + q.name
@@ -323,7 +347,7 @@ func (s *scope) named(parts []*syntax.Ident) (*relation, error) {
 	if r := s.qualified[q]; r != nil {
 		return r, nil
 	}
-	return nil, notFound("table", full)
+	return nil, notFound(catalog.ObjectTable, full)
 }
 
 // resolveRef resolves a dot-separated reference ref in scope sc to either a

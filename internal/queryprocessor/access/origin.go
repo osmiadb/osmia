@@ -21,7 +21,7 @@ func OriginDefault(t Table, c catalog.Column, v types.Value) ([]byte, error) {
 			//msgcheck:allow the message and the metadata hold the names of a table and a column, which the rule allows
 			return nil, dberr.New(reasons.NotNullViolation, fmt.Sprintf("the DEFAULT of the column %s of the table %s is NULL, and the column does not allow NULL", c.Name, t.Name),
 				//msgcheck:allow the name of a table is allowed in an error
-				dberr.Field(reasons.MetadataTable, t.Name),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable), dberr.Field(reasons.MetadataObjectName, t.Name),
 				//msgcheck:allow the name of a column is allowed in an error
 				dberr.Field(reasons.MetadataColumn, c.Name))
 		}

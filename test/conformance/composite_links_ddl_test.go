@@ -13,7 +13,7 @@ func wantTableLinkRefViolation(table, link string) failure {
 	return failure{
 		code:     connect.CodeFailedPrecondition,
 		reason:   "REFERENCE_VIOLATION",
-		metadata: map[string]string{"table": table, "link": link},
+		metadata: map[string]string{"objectType": "TABLE", "objectName": table, "link": link},
 	}
 }
 
@@ -21,7 +21,7 @@ func wantTableLinkDependents(link string) failure {
 	return failure{
 		code:     connect.CodeFailedPrecondition,
 		reason:   "DEPENDENTS_EXIST",
-		metadata: map[string]string{"objectType": "link", "objectName": link},
+		metadata: map[string]string{"objectType": "LINK", "objectName": link},
 	}
 }
 
@@ -78,16 +78,16 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 			)
 
 			// Deleting or PK-updating referenced milestone fails with DEPENDENTS_EXIST (objectType=link).
-			cl.fails(t, wantTableLinkDependents("tasks.primary_ms"),
+			cl.fails(t, wantTableLinkDependents("public.tasks.primary_ms"),
 				sqlStep("DELETE FROM milestones WHERE org = 1 AND seq = 20"))
-			cl.fails(t, wantTableLinkDependents("tasks.primary_ms"),
+			cl.fails(t, wantTableLinkDependents("public.tasks.primary_ms"),
 				sqlStep("UPDATE milestones SET seq = 21 WHERE org = 1 AND seq = 20"))
-			cl.fails(t, wantTableLinkDependents("tasks.backup_ms"),
+			cl.fails(t, wantTableLinkDependents("public.tasks.backup_ms"),
 				sqlStep("DELETE FROM ms_items WHERE org = 1 AND seq = 10"),
 				sqlStep("DELETE FROM milestones WHERE org = 1 AND seq = 10"))
 
 			// TRUNCATE TABLE parent fails unless children are truncated first in the same tx.
-			cl.fails(t, wantTableLinkDependents("tasks.primary_ms"), sqlStep("TRUNCATE TABLE milestones"))
+			cl.fails(t, wantTableLinkDependents("public.tasks.primary_ms"), sqlStep("TRUNCATE TABLE milestones"))
 			cl.batch(t, linkSteps("TRUNCATE TABLE ms_items", "TRUNCATE TABLE tasks", "TRUNCATE TABLE milestones")...)
 
 			// Tenanted composite LINK: stays within tenant; PURGE TENANT bypasses links.
@@ -100,7 +100,7 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 			cl.failsIn(t, "t1", wantTableLinkRefViolation("public.t_children", "p"),
 				sqlStep("INSERT INTO t_children (tid, id, pa, pb) VALUES ('t1', 1, 3, 4)"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO t_children (tid, id, pa, pb) VALUES ('t1', 1, 1, 2)"))
-			cl.failsIn(t, "t1", wantTableLinkDependents("t_children.p"),
+			cl.failsIn(t, "t1", wantTableLinkDependents("public.t_children.p"),
 				sqlStep("DELETE FROM t_parents WHERE a = 1 AND b = 2"))
 			cl.batchIn(t, "t1", sqlStep("PURGE TENANT 't1'"))
 
@@ -165,23 +165,14 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 				}, false)
 
 			// EXPLAIN DELETE FROM parents shows PRIMARY_KEY check for pk_child and INDEX rows ordered by key_name for idx_child.
-			cl.checkBoth(t, "EXPLAIN DELETE FROM parents WHERE a = 1 AND b = 2", nil,
-				[]*osmiav1.Column{
-					{Name: "object_type", Type: "STRING"},
-					{Name: "schema_name", Type: "STRING"},
-					{Name: "object_name", Type: "STRING"},
-					{Name: "key_type", Type: "Nullable(STRING)"},
-					{Name: "key_name", Type: "Nullable(STRING)"},
-					{Name: "range_columns", Type: "Array(STRING)"},
-					{Name: "path", Type: "Nullable(STRING)"},
-				},
+			cl.checkBoth(t, "EXPLAIN DELETE FROM parents WHERE a = 1 AND b = 2", nil, explainColumns,
 				[]*osmiav1.Row{
-					values(stringValue("TABLE"), stringValue("public"), stringValue("parents"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), stringValue("parents")),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("pk_child"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b1"), arrayValue(stringValue("b1")), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), nullValue()),
-					values(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b2"), arrayValue(stringValue("b2")), nullValue()),
+					explainRow(stringValue("TABLE"), stringValue("public"), stringValue("parents"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), stringValue("parents")),
+					explainRow(stringValue("TABLE"), stringValue("public"), stringValue("pk_child"), stringValue("PRIMARY_KEY"), nullValue(), arrayValue(stringValue("a"), stringValue("b")), nullValue()),
+					explainRow(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), nullValue()),
+					explainRow(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b1"), arrayValue(stringValue("b1")), nullValue()),
+					explainRow(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("a"), arrayValue(stringValue("a")), nullValue()),
+					explainRow(stringValue("TABLE"), stringValue("public"), stringValue("idx_child"), stringValue("INDEX"), stringValue("b2"), arrayValue(stringValue("b2")), nullValue()),
 				}, false)
 
 			// DROP INDEX on shared explicit+link-auto index flips is_explicit=false; second DROP INDEX -> OBJECT_NOT_FOUND.
@@ -189,7 +180,7 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 			cl.execDDLFails(t, failure{
 				code:     connect.CodeNotFound,
 				reason:   "OBJECT_NOT_FOUND",
-				metadata: map[string]string{"objectType": "index", "objectName": "idx_child.a"},
+				metadata: map[string]string{"objectType": "INDEX", "objectName": "public.idx_child.a"},
 			}, sqlStep("ALTER TABLE idx_child DROP INDEX (a)"))
 
 			// DROP LINK l2 drops b2 auto-index while keeping shared a and b1; DROP LINK l1 drops a and b1 too.
@@ -278,7 +269,7 @@ func TestCompositeLinksConcurrentBatchOCC(t *testing.T) {
 			got, _ := heldBatch(t, cl, control, sqlBatch("DELETE FROM parents WHERE a = 1 AND b = 10"), func() {
 				cl.batch(t, sqlStep("INSERT INTO children (id, pa, pb) VALUES (1, 1, 10)"))
 			})
-			wantDep := wantTableLinkDependents("children.p")
+			wantDep := wantTableLinkDependents("public.children.p")
 			wantDep.metadata["stepIndex"] = "0"
 			checkFailure(t, "held parent DELETE vs concurrent child INSERT", got, wantDep)
 			if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
@@ -303,7 +294,7 @@ func TestCompositeLinksConcurrentBatchOCC(t *testing.T) {
 				cl.execDDL(t, sqlStep("CREATE TABLE extra_children (id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK ep (pa, pb) TO parents)"))
 				cl.batch(t, sqlStep("INSERT INTO extra_children (id, pa, pb) VALUES (1, 4, 40)"))
 			})
-			wantExtra := wantTableLinkDependents("extra_children.ep")
+			wantExtra := wantTableLinkDependents("public.extra_children.ep")
 			wantExtra.metadata["stepIndex"] = "0"
 			checkFailure(t, "held parent DELETE vs concurrent new table LINK", got, wantExtra)
 			if after := batchTxCounts(t, s); after.conflicts != before.conflicts+1 {
@@ -315,7 +306,7 @@ func TestCompositeLinksConcurrentBatchOCC(t *testing.T) {
 
 // TestCompositeLinksInteractiveOCCAndDropLinkConflict verifies interactive
 // parent DELETE vs child INSERT TX_CONFLICT metadata and in-flight write
-// TX_CONFLICT on DROP LINK (objectType="link", objectName="<table>.<link>").
+// TX_CONFLICT on DROP LINK (objectType="LINK", objectName="<table>.<link>").
 func TestCompositeLinksInteractiveOCCAndDropLinkConflict(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -340,7 +331,7 @@ func TestCompositeLinksInteractiveOCCAndDropLinkConflict(t *testing.T) {
 		txIns.run(t, sqlStep("INSERT INTO children (id, pa, pb) VALUES (99, 1, 10)"))
 		cl.execDDL(t, sqlStep("ALTER TABLE children DROP LINK p"))
 		wantError(t, "interactive child INSERT across DROP LINK", txIns.commit(t), connect.CodeAborted, "TX_CONFLICT",
-			map[string]string{"objectType": "link", "objectName": "children.p"})
+			map[string]string{"objectType": "LINK", "objectName": "public.children.p"})
 	}))
 }
 

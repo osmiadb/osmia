@@ -20,25 +20,24 @@ import (
 // columns, which no action changes, and the commit removes the entries of
 // an index or a constraint that the action drops as ranges.
 func (b *binder) alterColumns(s *syntax.AlterTable, a *AlterTable) error {
-	short := s.Name.Name.Name
 	//exhaustive:ignore
 	switch s.Action {
 	case syntax.AlterAddColumn:
-		return b.addColumn(s, a, short)
+		return b.addColumn(s, a)
 	case syntax.AlterDropColumn:
-		return b.dropColumn(s, a, short)
+		return b.dropColumn(s, a)
 	case syntax.AlterRenameTable:
 		return b.renameTable(s, a)
 	case syntax.AlterRenameColumn:
-		return b.renameColumn(s, a, short)
+		return b.renameColumn(s, a)
 	case syntax.AlterSetDefault, syntax.AlterDropDefault:
-		return b.alterDefault(s, a, short)
+		return b.alterDefault(s, a)
 	case syntax.AlterDropIndex:
-		return dropIndex(s, a, short)
+		return dropIndex(s, a)
 	case syntax.AlterDropLink:
-		return b.dropLink(s, a, short)
+		return b.dropLink(s, a)
 	}
-	return dropConstraint(s, a, short)
+	return dropConstraint(s, a)
 }
 
 // addColumn binds ADD COLUMN <column definition> into a: the column comes
@@ -56,7 +55,7 @@ func (b *binder) alterColumns(s *syntax.AlterTable, a *AlterTable) error {
 // once. A column that does not allow NULL and has none of these has no
 // value for the rows that are there, and fails with INVALID_REQUEST, also
 // on a table without rows.
-func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) error {
+func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
 	c, def, full := s.ColumnDef, a.Def, a.Full
 	name := c.Name.Name
 	if err := checkColumnName(name); err != nil {
@@ -65,16 +64,16 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 	if _, dup := def.ColumnIndexByName(name); dup {
 		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, name),
-			dberr.Field(reasons.MetadataObjectType, "column"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, short+"."+name))
+			dberr.Field(reasons.MetadataObjectName, full+"."+name))
 	}
 	if def.HasLink(name) {
 		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, name),
-			dberr.Field(reasons.MetadataObjectType, "column"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, short+"."+name))
+			dberr.Field(reasons.MetadataObjectName, full+"."+name))
 	}
 	if c.TTL != nil {
 		return notBuilt("this server does not build the TTL of a standard table and of its columns")
@@ -92,7 +91,7 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 	switch {
 	case c.Default != nil:
 		def.Columns[pos].Default = &catalog.Expression{SQL: c.DefaultText}
-		x, err := b.checkedDefault(def, short, full, def.Columns[pos], c.Default)
+		x, err := b.checkedDefault(def, full, def.Columns[pos], c.Default)
 		if err != nil {
 			return err
 		}
@@ -102,7 +101,7 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable, short string) er
 		a.Origin = &ColumnExpr{Pos: pos, Value: x}
 	case c.Generated != nil:
 		def.Columns[pos].Generated = &catalog.Expression{SQL: c.GeneratedText}
-		if _, err := b.generatedValue(def, short, def.Columns[pos], c.Generated); err != nil {
+		if _, err := b.generatedValue(def, full, def.Columns[pos], c.Generated); err != nil {
 			return err
 		}
 		class = background
@@ -193,26 +192,26 @@ func (b *binder) peer(a *AlterTable, id catalog.ObjectID, name string) (*catalog
 	return def, nil
 }
 
-// columnOf returns the position of the column name in def, the table
-// short, or OBJECT_NOT_FOUND.
-func columnOf(def *catalog.Table, name, short string) (int, error) {
+// columnOf returns the position of the column name in def, the table full,
+// whose name has its namespace, or OBJECT_NOT_FOUND.
+func columnOf(def *catalog.Table, name, full string) (int, error) {
 	pos, found := def.ColumnIndexByName(name)
 	if !found {
-		return 0, notFound("column", short+"."+name)
+		return 0, notFound(catalog.ObjectColumn, full+"."+name)
 	}
 	return pos, nil
 }
 
 // dependentsExist returns the DEPENDENTS_EXIST error of the drop of the
-// column column of the table full, whose name without its namespace is
-// short, which the object name of the type objectType reads.
-func dependentsExist(column, full, short, objectType, name string) error {
-	//msgcheck:allow the message and the metadata hold the names of a column, a table, and an object, and the type of the object, which the rule allows
-	return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP COLUMN %s of the table %s: the %s %s reads the column; drop it first, in the same transaction or before", column, full, objectType, name),
+// column column of the table full, whose name has its namespace, which the
+// member name of the table of the kind objectType reads.
+func dependentsExist(column, full, objectType, name string) error {
+	//msgcheck:allow the message and the metadata hold the names of a column, a table, and an object, and the kind of the object, which the rule allows
+	return dberr.New(reasons.DependentsExist, fmt.Sprintf("DROP COLUMN %s of the table %s: the %s %s reads the column; drop it first, in the same transaction or before", column, full, catalog.KindWords(objectType), name),
 		//msgcheck:allow the type of an object is a constant of the callers
 		dberr.Field(reasons.MetadataObjectType, objectType),
 		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, short+"."+name))
+		dberr.Field(reasons.MetadataObjectName, full+"."+name))
 }
 
 // dropColumn binds DROP COLUMN <column> into a. A column of the primary key
@@ -224,9 +223,9 @@ func dependentsExist(column, full, short, objectType, name string) error {
 // its target, go with the column. The rows keep the value of the column
 // until each is written again, and a read skips it: no column gets its ID
 // again.
-func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable, short string) error {
+func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable) error {
 	def, full := a.Def, a.Full
-	pos, err := columnOf(def, s.Column.Name, short)
+	pos, err := columnOf(def, s.Column.Name, full)
 	if err != nil {
 		return err
 	}
@@ -241,12 +240,12 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable, short string) e
 	}
 	for _, u := range def.Uniques {
 		if slices.Contains(u.Columns, col.ID) {
-			return dependentsExist(col.Name, full, short, "constraint", u.Name)
+			return dependentsExist(col.Name, full, catalog.ObjectConstraint, u.Name)
 		}
 	}
 	for _, l := range def.Links {
 		if slices.Contains(l.Columns, col.ID) {
-			return dependentsExist(col.Name, full, short, "link", l.Name)
+			return dependentsExist(col.Name, full, catalog.ObjectLink, l.Name)
 		}
 	}
 	use := nameUse{table: def.ID, column: col.ID}
@@ -255,9 +254,9 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable, short string) e
 			return nil
 		}
 		if k.check >= 0 {
-			return dependentsExist(col.Name, full, short, "constraint", def.Checks[k.check].Name)
+			return dependentsExist(col.Name, full, catalog.ObjectConstraint, def.Checks[k.check].Name)
 		}
-		return dependentsExist(col.Name, full, short, "column", def.Columns[k.col].Name)
+		return dependentsExist(col.Name, full, catalog.ObjectColumn, def.Columns[k.col].Name)
 	})
 	if err != nil {
 		return err
@@ -290,7 +289,7 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 	if found {
 		//msgcheck:allow the message and the metadata hold the names of a namespace and a table, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the table %s", nsName, full),
-			dberr.Field(reasons.MetadataObjectType, "table"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full))
 	}
@@ -339,9 +338,9 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 // name. When the column is the column of the primary key, the expressions
 // of the tables whose links point to the table, which read it after the
 // name of the link, write the new name too.
-func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable, short string) error {
+func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable) error {
 	def, full := a.Def, a.Full
-	pos, err := columnOf(def, s.Column.Name, short)
+	pos, err := columnOf(def, s.Column.Name, full)
 	if err != nil {
 		return err
 	}
@@ -352,16 +351,16 @@ func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable, short string)
 	if _, dup := def.ColumnIndexByName(to); dup {
 		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a column with the name %s", full, to),
-			dberr.Field(reasons.MetadataObjectType, "column"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, short+"."+to))
+			dberr.Field(reasons.MetadataObjectName, full+"."+to))
 	}
 	if def.HasLink(to) {
 		//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
 		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s already has a link with the name %s", full, to),
-			dberr.Field(reasons.MetadataObjectType, "column"),
+			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, short+"."+to))
+			dberr.Field(reasons.MetadataObjectName, full+"."+to))
 	}
 	use := nameUse{table: def.ID, column: def.Columns[pos].ID}
 	def.Columns[pos].Name = to
@@ -388,9 +387,9 @@ func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable, short string)
 // and an AUTO_INCREMENT column take their values from their expression and
 // their counter, and take no DEFAULT, so the statement fails with
 // INVALID_REQUEST. A new DEFAULT passes the checks of CREATE TABLE.
-func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable, short string) error {
+func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable) error {
 	def, full := a.Def, a.Full
-	pos, err := columnOf(def, s.Column.Name, short)
+	pos, err := columnOf(def, s.Column.Name, full)
 	if err != nil {
 		return err
 	}
@@ -408,7 +407,7 @@ func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable, short string)
 		return nil
 	}
 	def.Columns[pos].Default = &catalog.Expression{SQL: s.DefaultText}
-	_, err = b.checkedDefault(def, short, full, def.Columns[pos], s.Default)
+	_, err = b.checkedDefault(def, full, def.Columns[pos], s.Default)
 	return err
 }
 
@@ -416,14 +415,14 @@ func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable, short string)
 // the column goes, and the commit removes its entries. A column without an
 // index, such as a link, whose key is no index, fails with
 // OBJECT_NOT_FOUND.
-func dropIndex(s *syntax.AlterTable, a *AlterTable, short string) error {
+func dropIndex(s *syntax.AlterTable, a *AlterTable) error {
 	def := a.Def
 	i := -1
 	if pos, found := def.ColumnIndexByName(s.Column.Name); found {
 		i = slices.IndexFunc(def.Indexes, func(ix catalog.Index) bool { return ix.Column == def.Columns[pos].ID && ix.Explicit })
 	}
 	if i < 0 {
-		return notFound("index", short+"."+s.Column.Name)
+		return notFound(catalog.ObjectIndex, a.Full+"."+s.Column.Name)
 	}
 	if def.IsLinkAutoIndex(def.Indexes[i].Column) {
 		def.Indexes[i].Explicit = false
@@ -437,12 +436,12 @@ func dropIndex(s *syntax.AlterTable, a *AlterTable, short string) error {
 // the incoming link record from the target table, and drops any automatic
 // single-column bitmap index on constituent columns that is neither explicitly
 // declared nor required by another non-PK-prefix link.
-func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable, short string) error {
+func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable) error {
 	def := a.Def
 	name := s.LinkName.Name
 	i := slices.IndexFunc(def.Links, func(l catalog.Link) bool { return l.Name == name })
 	if i < 0 {
-		return notFound("link", short+"."+name)
+		return notFound(catalog.ObjectLink, a.Full+"."+name)
 	}
 	l := def.Links[i]
 	def.Links = slices.Delete(def.Links, i, i+1)
@@ -461,7 +460,7 @@ func (b *binder) dropLink(s *syntax.AlterTable, a *AlterTable, short string) err
 // or the CHECK constraint of the name goes, and the commit removes the
 // entries of a unique constraint. The primary key stays, so it fails with
 // INVALID_REQUEST.
-func dropConstraint(s *syntax.AlterTable, a *AlterTable, short string) error {
+func dropConstraint(s *syntax.AlterTable, a *AlterTable) error {
 	def, name := a.Def, s.ConstraintName.Name
 	if name == def.PrimaryKey.Name {
 		//msgcheck:allow the names of a constraint and a table are allowed in an error
@@ -475,5 +474,5 @@ func dropConstraint(s *syntax.AlterTable, a *AlterTable, short string) error {
 		def.Checks = slices.Delete(def.Checks, i, i+1)
 		return nil
 	}
-	return notFound("constraint", short+"."+name)
+	return notFound(catalog.ObjectConstraint, a.Full+"."+name)
 }

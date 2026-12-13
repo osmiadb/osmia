@@ -212,8 +212,8 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		clk := clock.Real{}
 		beforeDrop := clk.Now()
 		execSQLTenant(t, lead, "", "DROP CONSUMER c")
-		wantObjectNotFound(t, "w1 after DROP CONSUMER", <-err1Ch, "consumer", "public.c")
-		wantObjectNotFound(t, "w2 after DROP CONSUMER", <-err2Ch, "consumer", "public.c")
+		wantObjectNotFound(t, "w1 after DROP CONSUMER", <-err1Ch, "CONSUMER", "public.c")
+		wantObjectNotFound(t, "w2 after DROP CONSUMER", <-err2Ch, "CONSUMER", "public.c")
 		if elapsed := clk.Now().Sub(beforeDrop); elapsed != 0 {
 			t.Fatalf("DROP CONSUMER took %v virtual time to wake workers, want 0", elapsed)
 		}
@@ -259,7 +259,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 			t.Fatal("w3 woke before DROP STREAM CASCADE")
 		}
 		execSQLTenant(t, lead, "", "DROP STREAM s CASCADE")
-		wantObjectNotFound(t, "w3 after DROP STREAM CASCADE", <-err3Ch, "consumer", "public.c")
+		wantObjectNotFound(t, "w3 after DROP STREAM CASCADE", <-err3Ch, "CONSUMER", "public.c")
 		n.o.Executor.RunUntilQuiet()
 		n.consumers.mu.Lock()
 		remainingSubs = len(n.consumers.subs)

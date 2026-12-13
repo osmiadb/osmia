@@ -50,38 +50,38 @@ func TestCreateAlterAndDropConsumer(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"CREATE CONSUMER email_worker ON async_jobs", existsAlready("consumer", "public.email_worker")},
-				{"CREATE CONSUMER t ON async_jobs", existsAlready("consumer", "public.t")},
-				{"CREATE CONSUMER async_jobs ON async_jobs", existsAlready("consumer", "public.async_jobs")},
-				{"CREATE TABLE email_worker (id INT64, PRIMARY KEY (id))", existsAlready("table", "public.email_worker")},
-				{"CREATE STREAM email_worker", existsAlready("stream", "public.email_worker")},
-				{"CREATE CONSUMER c ON nope", notFoundOf("stream", "public.nope")},
-				{"CREATE CONSUMER c ON t", notFoundOf("stream", "public.t")},
-				{"CREATE CONSUMER c ON audit", notFoundOf("stream", "public.audit")},
-				{"CREATE CONSUMER c ON nope.async_jobs", notFoundOf("schema", "nope")},
+				{"CREATE CONSUMER email_worker ON async_jobs", existsAlready("CONSUMER", "public.email_worker")},
+				{"CREATE CONSUMER t ON async_jobs", existsAlready("CONSUMER", "public.t")},
+				{"CREATE CONSUMER async_jobs ON async_jobs", existsAlready("CONSUMER", "public.async_jobs")},
+				{"CREATE TABLE email_worker (id INT64, PRIMARY KEY (id))", existsAlready("TABLE", "public.email_worker")},
+				{"CREATE STREAM email_worker", existsAlready("STREAM", "public.email_worker")},
+				{"CREATE CONSUMER c ON nope", notFoundOf("STREAM", "public.nope")},
+				{"CREATE CONSUMER c ON t", notFoundOf("STREAM", "public.t")},
+				{"CREATE CONSUMER c ON audit", notFoundOf("STREAM", "public.audit")},
+				{"CREATE CONSUMER c ON nope.async_jobs", notFoundOf("SCHEMA", "nope")},
 				{"CREATE CONSUMER \"Bad\" ON async_jobs", invalidValue},
-				{"ALTER CONSUMER nope SET (max_deliver = 3)", notFoundOf("consumer", "public.nope")},
-				{"ALTER CONSUMER async_jobs SET (max_deliver = 3)", notFoundOf("consumer", "public.async_jobs")},
-				{"ALTER CONSUMER t SET (max_deliver = 3)", notFoundOf("consumer", "public.t")},
+				{"ALTER CONSUMER nope SET (max_deliver = 3)", notFoundOf("CONSUMER", "public.nope")},
+				{"ALTER CONSUMER async_jobs SET (max_deliver = 3)", notFoundOf("CONSUMER", "public.async_jobs")},
+				{"ALTER CONSUMER t SET (max_deliver = 3)", notFoundOf("CONSUMER", "public.t")},
 				{"ALTER CONSUMER email_worker SET (filter = '#')", invalidRequest},
 				{"ALTER CONSUMER email_worker SET (start_at = 'EARLIEST')", invalidRequest},
-				{"ALTER STREAM audit SET (max_size = NULL)", notFoundOf("stream", "public.audit")},
-				{"DROP STREAM audit", notFoundOf("stream", "public.audit")},
-				{"DROP TABLE audit", notFoundOf("table", "public.audit")},
-				{"DROP CONSUMER t", notFoundOf("consumer", "public.t")},
-				{"DROP CONSUMER nope", notFoundOf("consumer", "public.nope")},
+				{"ALTER STREAM audit SET (max_size = NULL)", notFoundOf("STREAM", "public.audit")},
+				{"DROP STREAM audit", notFoundOf("STREAM", "public.audit")},
+				{"DROP TABLE audit", notFoundOf("TABLE", "public.audit")},
+				{"DROP CONSUMER t", notFoundOf("CONSUMER", "public.t")},
+				{"DROP CONSUMER nope", notFoundOf("CONSUMER", "public.nope")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
-			cl.fails(t, notFoundOf("table", "public.audit"), sqlStep("INSERT INTO audit (id) VALUES (1)"))
-			cl.fails(t, notFoundOf("stream", "public.audit"), sqlStep("EMIT INTO audit TYPE 'e' PAYLOAD X''"))
+			cl.fails(t, notFoundOf("TABLE", "public.audit"), sqlStep("INSERT INTO audit (id) VALUES (1)"))
+			cl.fails(t, notFoundOf("STREAM", "public.audit"), sqlStep("EMIT INTO audit TYPE 'e' PAYLOAD X''"))
 			cl.execDDL(t,
 				sqlStep("DROP CONSUMER IF EXISTS nope"),
 				sqlStep("DROP CONSUMER IF EXISTS t"),
 				sqlStep("DROP CONSUMER email_worker"),
 				sqlStep("DROP CONSUMER audit CASCADE"),
 			)
-			cl.execDDLFails(t, notFoundOf("consumer", "public.email_worker"), sqlStep("DROP CONSUMER email_worker"))
+			cl.execDDLFails(t, notFoundOf("CONSUMER", "public.email_worker"), sqlStep("DROP CONSUMER email_worker"))
 			cl.execDDL(t,
 				sqlStep("DROP STREAM async_jobs"),
 				sqlStep("CREATE STREAM email_worker"),
@@ -282,17 +282,17 @@ func TestDropAStreamOrANamespaceWithConsumers(t *testing.T) {
 				sqlStep("CREATE CONSUMER a.d ON y"),
 				sqlStep("CREATE CONSUMER e ON y"),
 			)
-			cl.execDDLFails(t, dependentsExist("consumer", "b.c"), sqlStep("DROP STREAM a.x"))
-			cl.execDDLFails(t, dependentsExist("schema", "a"), sqlStep("DROP SCHEMA a"))
-			cl.execDDLFails(t, dependentsExist("schema", "b"), sqlStep("DROP SCHEMA b"))
+			cl.execDDLFails(t, dependentsExist("CONSUMER", "b.c"), sqlStep("DROP STREAM a.x"))
+			cl.execDDLFails(t, dependentsExist("SCHEMA", "a"), sqlStep("DROP SCHEMA a"))
+			cl.execDDLFails(t, dependentsExist("SCHEMA", "b"), sqlStep("DROP SCHEMA b"))
 			cl.execDDL(t, sqlStep("DROP SCHEMA a CASCADE"))
 			for _, f := range []struct {
 				sql  string
 				want failure
 			}{
-				{"DROP CONSUMER b.c", notFoundOf("consumer", "b.c")},
-				{"DROP CONSUMER a.d", notFoundOf("schema", "a")},
-				{"DROP STREAM y", dependentsExist("consumer", "public.e")},
+				{"DROP CONSUMER b.c", notFoundOf("CONSUMER", "b.c")},
+				{"DROP CONSUMER a.d", notFoundOf("SCHEMA", "a")},
+				{"DROP STREAM y", dependentsExist("CONSUMER", "public.e")},
 			} {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
@@ -304,7 +304,7 @@ func TestDropAStreamOrANamespaceWithConsumers(t *testing.T) {
 				sqlStep("CREATE CONSUMER f ON b.x"),
 				sqlStep("CREATE CONSUMER g ON y"),
 			)
-			cl.execDDLFails(t, dependentsExist("consumer", "public.e"), sqlStep("DROP STREAM y"))
+			cl.execDDLFails(t, dependentsExist("CONSUMER", "public.e"), sqlStep("DROP STREAM y"))
 			cl.execDDL(t, sqlStep("DROP STREAM y CASCADE"), sqlStep("DROP SCHEMA b CASCADE"))
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE e (id INT64, PRIMARY KEY (id))"),
@@ -349,7 +349,7 @@ func TestConsumerDDLRunsOnlyInABatchOfDDL(t *testing.T) {
 				invalid("ExecuteTx with EMIT of "+sql, cl.executeTx(t, sqlBatch(sql, "EMIT INTO ev TYPE 'e' PAYLOAD X''")))
 				invalid("ExecuteTx with SELECT of "+sql, cl.executeTx(t, sqlBatch("SELECT 1", sql)))
 			}
-			cl.execDDLFails(t, existsAlready("consumer", "public.c"), sqlStep("CREATE CONSUMER c ON ev"))
+			cl.execDDLFails(t, existsAlready("CONSUMER", "public.c"), sqlStep("CREATE CONSUMER c ON ev"))
 			cl.execDDL(t, sqlStep("ALTER CONSUMER c SET (max_deliver = 3)"))
 			versions := make([]uint64, 0, 3)
 			for _, sql := range []string{"CREATE CONSUMER d ON ev", "ALTER CONSUMER d SET (max_deliver = 3)", "DROP CONSUMER d"} {

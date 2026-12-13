@@ -124,7 +124,7 @@ func (b *binder) insertedColumn(e syntax.Expr) (*lastInsert, error) {
 	column := parts[len(parts)-1].Name
 	pos, ok := t.ColumnIndexByName(column)
 	if !ok {
-		return nil, notFound("column", full+"."+column)
+		return nil, notFound(catalog.ObjectColumn, full+"."+column)
 	}
 	col := t.Columns[pos]
 	return &lastInsert{table: t.ID, column: col.ID, name: full, typ: col.Type}, nil

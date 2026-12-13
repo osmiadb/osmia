@@ -48,7 +48,7 @@ func defectError() error {
 // sizedError returns an OBJECT_NOT_FOUND error whose message and metadata
 // have n bytes together.
 func sizedError(n int) *dberr.Error {
-	const objectType, prefix, suffix = "table", "table ", " does not exist"
+	const objectType, prefix, suffix = "TABLE", "table ", " does not exist"
 	used := len(reasons.MetadataObjectType.Name()) + len(objectType) + len(reasons.MetadataObjectName.Name()) + len(prefix) + len(suffix)
 	// The name is in the message and in the metadata, so each holds half of
 	// the bytes that are left. An odd byte goes to the message.

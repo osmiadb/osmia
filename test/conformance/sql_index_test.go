@@ -125,7 +125,7 @@ func TestCreateTableInlineIndexChecksItsDefinition(t *testing.T) {
 				{"INDEX (am))", invalid},
 				{"INDEX (n), INDEX (n))", invalid},
 				{"INDEX (id))", invalid},
-				{"INDEX (nope))", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "every.nope"}}},
+				{"INDEX (nope))", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.every.nope"}}},
 			} {
 				cl.execDDLFails(t, tc.want, sqlStep(prefix+tc.suffix))
 			}

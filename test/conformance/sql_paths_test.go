@@ -157,7 +157,7 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 				sql  string
 				want failure
 			}{
-				{"SELECT i.customer.nope AS x FROM invoices AS i", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "column", "objectName": "customers.nope"}}},
+				{"SELECT i.customer.nope AS x FROM invoices AS i", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.customers.nope"}}},
 				{"SELECT i.customer AS x FROM invoices AS i", invalid},
 				{"SELECT i.customer.org AS x FROM invoices AS i", invalid},
 				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers, CHECK (c.name <> ''))", invalid},
@@ -165,7 +165,7 @@ func TestAPathFailsWhenItCannotReadItsRow(t *testing.T) {
 				{"CREATE TABLE x (id INT64, c_id INT64, PRIMARY KEY (id), LINK c (c_id) TO customers, CHECK (c.id > 0))", invalid},
 				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), PRIMARY KEY (id), LINK p (p_id) TO y, CHECK (p.n <> ''))", invalid},
 				{"CREATE TABLE y (id INT64, n STRING, p_id Nullable(INT64), m Nullable(STRING) AS (p.n) STORED, PRIMARY KEY (id), LINK p (p_id) TO y)", invalid},
-				{"DELETE FROM employees WHERE id IN (2, 3) RETURNING id, manager.name AS m", failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"table": "public.employees", "link": "manager"}}},
+				{"DELETE FROM employees WHERE id IN (2, 3) RETURNING id, manager.name AS m", failure{code: connect.CodeFailedPrecondition, reason: "REFERENCE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.employees", "link": "manager"}}},
 			} {
 				if strings.HasPrefix(q.sql, "CREATE ") {
 					cl.execDDLFails(t, q.want, sqlStep(q.sql))
@@ -749,7 +749,7 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 		txLink.run(t, sqlStep("INSERT INTO log (id) VALUES (1)"))
 		cl.execDDL(t, sqlStep("ALTER TABLE kids DROP LINK parent"))
 		wantError(t, "interactive tx across DROP LINK", txLink.commit(t),
-			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "link", "objectName": "kids.parent"})
+			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "LINK", "objectName": "public.kids.parent"})
 
 		// In-flight DROP TYPE conflicts with an interactive tx that used CAST(? AS cast_id) and wrote.
 		txCast := cl.begin(t, &osmiav1.BeginTx{})
@@ -757,7 +757,7 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 		txCast.run(t, sqlStep("INSERT INTO log (id) VALUES (2)"))
 		cl.execDDL(t, sqlStep("DROP TYPE cast_id"))
 		wantError(t, "interactive tx across DROP TYPE (CAST)", txCast.commit(t),
-			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "type", "objectName": "public.cast_id"})
+			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "TYPE", "objectName": "public.cast_id"})
 
 		// In-flight DROP TYPE conflicts with an interactive tx that used FROM unnest(?) AS u(id unnest_id) and wrote.
 		txUnnest := cl.begin(t, &osmiav1.BeginTx{})
@@ -765,6 +765,6 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 		txUnnest.run(t, sqlStep("INSERT INTO log (id) VALUES (3)"))
 		cl.execDDL(t, sqlStep("DROP TYPE unnest_id"))
 		wantError(t, "interactive tx across DROP TYPE (unnest)", txUnnest.commit(t),
-			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "type", "objectName": "public.unnest_id"})
+			connect.CodeAborted, "TX_CONFLICT", map[string]string{"objectType": "TYPE", "objectName": "public.unnest_id"})
 	}))
 }

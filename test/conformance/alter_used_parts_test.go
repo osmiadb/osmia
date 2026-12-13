@@ -190,7 +190,7 @@ func TestAChangeOfAPartDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) 
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.parts"}}
+		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.parts"}}
 		for _, tc := range partsCases {
 			partsSetUp(t, cl)
 			tx := cl.begin(t, &osmiav1.BeginTx{})
@@ -290,7 +290,7 @@ func TestAFieldActionConflictsWithATransactionThatComputedAGeneratedColumnFromTh
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "table", "objectName": "public.gj"}}
+		conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.gj"}}
 		for _, w := range structJSONWrites {
 			for _, tc := range structJSONChanges {
 				structJSONSetUp(t, cl)

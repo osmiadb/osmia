@@ -86,17 +86,17 @@ func CreateType(tx Txn, ns catalog.ObjectID, name, full string, nt *catalog.Nomi
 	if err != nil {
 		return err
 	}
-	if err := putDefinition(tx, nt, full); err != nil {
-		return err
-	}
 	if nt.IsTenant {
 		n, err := tx.TenantTypes()
 		if err != nil {
 			return err
 		}
-		if err := catalog.CheckTenantTypes(n-1, n); err != nil {
+		if err := catalog.CheckTenantTypes(n, n+1); err != nil {
 			return err
 		}
+	}
+	if err := putDefinition(tx, nt, full); err != nil {
+		return err
 	}
 	tx.Put(catalog.NameKey(ns, name), target)
 	return nil

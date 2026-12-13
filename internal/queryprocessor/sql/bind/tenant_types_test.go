@@ -64,6 +64,23 @@ func TestTheColumnOfTenantKeyHasNoComputedValue(t *testing.T) {
 	}
 }
 
+// The DEFAULT of a column of a tenant type over STRING that is not the
+// column of TENANT KEY follows the rule of tenant IDs, and fails with
+// INVALID_VALUE otherwise.
+func TestTheDefaultOfATenantTypeOverStringFollowsTheRule(t *testing.T) {
+	cat := tables{}
+	sql := "CREATE TABLE t (id INT64, k tk_string DEFAULT 'acme-1', PRIMARY KEY (id))"
+	if _, err := bindIn(t, sql, cat, cat); err != nil {
+		t.Errorf("%s = %v", sql, err)
+	}
+	for _, d := range []string{"'bad value'", "''", "'é'"} {
+		sql := "CREATE TABLE t (id INT64, k tk_string DEFAULT " + d + ", PRIMARY KEY (id))"
+		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.InvalidValue {
+			t.Errorf("%s = %v, want INVALID_VALUE", sql, err)
+		}
+	}
+}
+
 // ALTER TABLE does not drop the column of TENANT KEY, change its type, or
 // give it a DEFAULT, and fails with INVALID_REQUEST. It renames the column.
 func TestAlterTableKeepsTheColumnOfTenantKey(t *testing.T) {

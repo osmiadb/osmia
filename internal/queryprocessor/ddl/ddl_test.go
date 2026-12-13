@@ -13,8 +13,8 @@ import (
 )
 
 // An instance has at most catalog.TenantTypesMax tenant types. The tenant
-// type after them fails with INVALID_VALUE and writes no name. A nominal
-// type that is no tenant type does not count.
+// type after them fails with INVALID_VALUE and writes no name or
+// definition. A nominal type that is no tenant type does not count.
 func TestCreateTypeChecksTheLimitOfTheTenantTypes(t *testing.T) {
 	tx := &memTxn{keys: map[string][]byte{}}
 	if err := CreateNamespace(tx, "public", &catalog.Namespace{ID: catalog.PublicID}); err != nil {
@@ -36,6 +36,9 @@ func TestCreateTypeChecksTheLimitOfTheTenantTypes(t *testing.T) {
 	}
 	if _, found, _ := tx.get(catalog.NameKey(catalog.PublicID, "over")); found {
 		t.Errorf("the tenant type over the limit wrote its name")
+	}
+	if _, found, _ := tx.get(catalog.DescriptorKey(301)); found {
+		t.Errorf("the tenant type over the limit wrote its definition")
 	}
 }
 

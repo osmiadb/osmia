@@ -394,12 +394,16 @@ func jsonMap(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		tok, err := dec.ReadToken()
 		mustRead(err)
 		// The token holds the key only until the next read.
-		key := tok.String()
+		// The token holds the key only until the next read.
+		k := types.StringValue(tok.String())
+		if err := types.CheckTenantValue(t.Key(), k); err != nil {
+			return types.Value{}, within(err, "the key of the member "+strconv.Itoa(i)+" of the object")
+		}
 		v, err := fromJSON(dec, t.Value())
 		if err != nil {
 			return types.Value{}, within(err, "the value of the member "+strconv.Itoa(i)+" of the object")
 		}
-		keys = append(keys, types.StringValue(key))
+		keys = append(keys, k)
 		values = append(values, v)
 	}
 	_, err = dec.ReadToken()

@@ -1636,11 +1636,6 @@ func sameNominalType(s *syntax.CreateType, nt *catalog.NominalType) error {
 	return nil
 }
 
-// sameDefinition returns an error when the table t does not match s.
-func sameDefinition(s *syntax.CreateTable, t *catalog.Table) error {
-	return sameDefinitionWith(s, nil, t, nil)
-}
-
 // sameDefinitionWith returns an error when the table t does not match s (plus
 // any same-batch ALTER TABLE ADD LINK statements alters), resolving nominal
 // types with resolveType.

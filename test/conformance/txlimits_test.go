@@ -66,26 +66,26 @@ func (m stringKeyRowSize) rowBytes(id string) (key, all int) {
 func measureStringKeyTable(t *testing.T, _ *osmiaServer, cl *client, table string) stringKeyRowSize {
 	t.Helper()
 	maxIDLen := probeMaxSize(t, table+" key overhead", maxKeyBytes-128, maxKeyBytes, func(n int) bool {
-		_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
-			sqlStep(fmt.Sprintf("INSERT INTO %s (id) VALUES (?)", table), stringValue(strings.Repeat("p", n))),
+		_, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
+			sqlStep(fmt.Sprintf("INSERT INTO %s (id) VALUES ($p1)", table), stringValue(strings.Repeat("p", n))),
 			sqlStep(fmt.Sprintf("DELETE FROM %s", table)),
 		}})
 		return err == nil
 	})
 	baseKey := maxKeyBytes - maxIDLen
 
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("INSERT INTO %s (id) VALUES ('')", table))); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch(fmt.Sprintf("INSERT INTO %s (id) VALUES ('')", table))); err != nil {
 		t.Fatalf("insert empty-key probe row into %s: %v", table, err)
 	}
 	s0 := tableSizeBytes(t, cl, table)
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("DELETE FROM %s WHERE id = ''", table))); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch(fmt.Sprintf("DELETE FROM %s WHERE id = ''", table))); err != nil {
 		t.Fatalf("delete empty-key probe row from %s: %v", table, err)
 	}
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("INSERT INTO %s (id) VALUES ('0123456789')", table))); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch(fmt.Sprintf("INSERT INTO %s (id) VALUES ('0123456789')", table))); err != nil {
 		t.Fatalf("insert 10-byte probe row into %s: %v", table, err)
 	}
 	s10 := tableSizeBytes(t, cl, table)
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(fmt.Sprintf("DELETE FROM %s WHERE id = '0123456789'", table))); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch(fmt.Sprintf("DELETE FROM %s WHERE id = '0123456789'", table))); err != nil {
 		t.Fatalf("delete 10-byte probe row from %s: %v", table, err)
 	}
 	if (s10-s0)%10 != 0 || s10 <= s0 {
@@ -236,15 +236,15 @@ func TestTheRecordOfTheReadsOfATransactionHasALimit(t *testing.T) {
 			maxExtra := probeMaxSize(t, "tx read_record boundary", 0, 512, func(extra int) bool {
 				req := sqlBatch("SELECT * FROM empty")
 				for _, id := range baseIDs {
-					req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES (?)", Params: []*osmiav1.Value{stringValue(id)}})
+					req.Steps = append(req.Steps, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES ($p1)", Params: paramsOf(stringValue(id))})
 				}
-				req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES (?)", Params: []*osmiav1.Value{stringValue(lastBase + strings.Repeat("x", extra))}})
+				req.Steps = append(req.Steps, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES ($p1)", Params: paramsOf(stringValue(lastBase + strings.Repeat("x", extra)))})
 				// Delete all inserted keys in a cleanup step only if commit would
 				// succeed: instead, add an intentional unique violation at the end?
 				// Even simpler: use a fresh probe prefix per probe and clean up after.
-				_, err := cl.db.ExecuteTx(t.Context(), req)
+				_, err := cl.rawTx(t.Context(), req)
 				if err == nil {
-					_, _ = cl.db.ExecuteTx(t.Context(), sqlBatch("DELETE FROM keys"))
+					_, _ = cl.rawTx(t.Context(), sqlBatch("DELETE FROM keys"))
 				}
 				return err == nil
 			})
@@ -260,16 +260,16 @@ func TestTheRecordOfTheReadsOfATransactionHasALimit(t *testing.T) {
 				}
 				req := sqlBatch("SELECT * FROM empty")
 				for _, id := range ids {
-					req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES (?)", Params: []*osmiav1.Value{stringValue(id)}})
+					req.Steps = append(req.Steps, &osmiav1.SqlStep{Sql: "INSERT INTO keys (id) VALUES ($p1)", Params: paramsOf(stringValue(id))})
 				}
 				got, res := cl.executeTxResponse(t, req)
 				if over == 0 {
-					if got.code != 0 || len(res.GetResults()) != len(req.GetStatements()) {
+					if got.code != 0 || len(res.GetResults()) != len(req.GetSteps()) {
 						t.Fatalf("a batch whose record of the reads has %d bytes = %v, want a result for each statement", maxTxReadBytes, got)
 					}
 					continue
 				}
-				if last := fmt.Sprint(len(req.GetStatements()) - 1); got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || !maps.Equal(got.metadata, map[string]string{"stepIndex": last, "limit": "read_record"}) {
+				if last := fmt.Sprint(len(req.GetSteps()) - 1); got.code != connect.CodeResourceExhausted || got.reason != "TX_TOO_LARGE" || !maps.Equal(got.metadata, map[string]string{"stepIndex": last, "limit": "read_record"}) {
 					t.Fatalf("a batch whose record of the reads has %d bytes = %v, want RESOURCE_EXHAUSTED with TX_TOO_LARGE and limit=read_record at the step %s, the last", maxTxReadBytes+1, got, last)
 				}
 			}

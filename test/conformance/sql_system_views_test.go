@@ -211,7 +211,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 					checkRowSet(t, "the columns of "+v.String(), res.GetColumns(), nil, viewColumns(v), nil, false)
 					continue
 				}
-				got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(sql)}})
+				got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(sql)}})
 				if got.code == connect.CodeUnimplemented {
 					continue
 				}

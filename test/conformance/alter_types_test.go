@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -44,7 +45,7 @@ var unimplemented = failure{code: connect.CodeUnimplemented}
 // its values, and the target loses the link. A TIMESTAMP reads its instant
 // in the new zone. The changes stay after a restart. The other changes
 // fail with INVALID_REQUEST, and the changes that check the rows of a
-// table that exists need IN BACKGROUND, which this server does not run.
+// table that exists need START JOB, which this server does not run.
 func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -93,14 +94,18 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(8, 2)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 3)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN p SET DATA TYPE STRING", invalidRequest},
-				{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2) IN BACKGROUND", invalidRequest},
+				{"START JOB ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", invalidRequest},
-				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING IN BACKGROUND", unimplemented},
+				{"START JOB ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", unimplemented},
 				{"ALTER TABLE t ADD LINK p_link (p) TO parents", invalidRequest},
-				{"ALTER TABLE t ADD LINK p_link (p) TO parents IN BACKGROUND", unimplemented},
+				{"START JOB ALTER TABLE t ADD LINK p_link (p) TO parents", unimplemented},
 				{"ALTER TABLE t SET TTL NOW()", unimplemented},
 				{"ALTER TABLE t DROP TTL", unimplemented},
 			} {
+				if strings.HasPrefix(tc.sql, "START JOB ") {
+					cl.startJobFails(t, tc.want, tc.sql)
+					continue
+				}
 				cl.execDDLFails(t, tc.want, sqlStep(tc.sql))
 			}
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)"), sqlStep("ALTER TABLE t ALTER COLUMN id SET DATA TYPE Nullable(INT64)"))
@@ -279,9 +284,9 @@ func TestTheFieldActionsChangeTheStructsOfTheRows(t *testing.T) {
 // ADD CHECK, REBUILD INDEX, REBUILD CONSTRAINT, a column that stops
 // allowing NULL, and the type of a key that turns into a REF, also to a
 // table that points back. The system views show them, and the writes after
-// the transaction follow them. IN BACKGROUND on such a table, a cycle of
-// REF columns that do not allow NULL, and the same actions on a table that
-// exists without IN BACKGROUND fail with INVALID_REQUEST.
+// the transaction follow them. A cycle of REF columns that do not allow
+// NULL, and the same actions on a table that exists without START JOB fail
+// with INVALID_REQUEST.
 func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -302,15 +307,13 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 				sqlStep("ALTER TABLE a REBUILD INDEX (n)"),
 				sqlStep("ALTER TABLE a REBUILD CONSTRAINT k_key"))
 			for _, sql := range []string{
-				"ALTER TABLE x ADD INDEX (k) IN BACKGROUND",
-				"ALTER TABLE x ALTER COLUMN n SET DATA TYPE INT64 IN BACKGROUND",
 				"ALTER TABLE x ADD LINK y_link (k) TO y",
 			} {
 				cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE x (id INT64, b_id Nullable(INT64), n Nullable(INT64), k INT64, PRIMARY KEY (id))"),
 					sqlStep("CREATE TABLE y (id INT64, x_id INT64, PRIMARY KEY (id), LINK x_link (x_id) TO x)"), sqlStep(sql))
 			}
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER TABLE a ADD INDEX (k)"))
-			cl.execDDLFails(t, unimplemented, sqlStep("ALTER TABLE a ADD INDEX (k) IN BACKGROUND"))
+			cl.startJobFails(t, unimplemented, "START JOB ALTER TABLE a ADD INDEX (k)")
 			if c.configuration == configSingleNode {
 				s = s.restart(t)
 				cl = newClient(t, s, c.entryPoint)

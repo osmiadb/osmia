@@ -61,11 +61,10 @@ func (tt typeTable) insert() *osmiav1.SqlStep {
 	for i := range tt.types {
 		names = append(names, column(i))
 	}
-	marks := "(" + strings.Repeat("?, ", len(tt.types)) + "?)"
 	var rows []string
 	var params []*osmiav1.Value
 	for id, row := range tt.rows {
-		rows = append(rows, marks)
+		rows = append(rows, "("+marks(len(params), len(tt.types)+1)+")")
 		params = append(params, int64Value(int64(id)))
 		for _, v := range row {
 			params = append(params, v.sent)
@@ -261,7 +260,7 @@ func TestTheComparisonsOfEachTypeAgreeWithTheOrderOfAPrimaryKey(t *testing.T) {
 					params = append(params, v.sent)
 				}
 				ddlSteps = append(ddlSteps, sqlStep("CREATE TABLE "+table+" (k "+typ.String()+", PRIMARY KEY (k))"))
-				dmlSteps = append(dmlSteps, sqlStep("INSERT INTO "+table+" (k) VALUES "+strings.TrimSuffix(strings.Repeat("(?), ", len(params)), ", "), params...))
+				dmlSteps = append(dmlSteps, sqlStep("INSERT INTO "+table+" (k) VALUES "+tuples(len(params), 1), params...))
 			}
 			cl.execDDL(t, ddlSteps...)
 			cl.batch(t, dmlSteps...)
@@ -292,7 +291,7 @@ func checkKeyOrder(t *testing.T, cl *client, table string, typ *sqlType, keys []
 	for j, v := range keys {
 		for _, op := range []string{"<", "=", ">"} {
 			name := map[string]string{"<": "lt", "=": "eq", ">": "gt"}[op] + strconv.Itoa(j)
-			items = append(items, "k "+op+" ? AS "+name)
+			items = append(items, "k "+op+" "+marks(len(params), 1)+" AS "+name)
 			columns = append(columns, &osmiav1.Column{Name: name, Type: "Nullable(BOOL)"})
 			params = append(params, v.sent)
 		}
@@ -316,7 +315,7 @@ func (c *client) checkValues(t *testing.T, sql string, params []*osmiav1.Value, 
 	t.Helper()
 	r := c.batch(t, sqlStep(sql, params...))[0]
 	compareValues(t, "ExecuteTx", r.GetRows().GetColumns(), r.GetRows().GetRows(), columns, want)
-	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: params})
+	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...)})
 	if got.code != 0 {
 		t.Fatalf("Query of %.200s = %v, want the rows", sql, got)
 	}

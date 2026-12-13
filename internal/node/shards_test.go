@@ -216,7 +216,7 @@ func TestDDLCommitsWithSingleCommitLogFsync(t *testing.T) {
 	}
 
 	before := scrapeMetricLines(t, reg)["osmia_commitlog_fsync_duration_seconds_count"]
-	_, meta1, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	_, meta1, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 		{SQL: "CREATE TABLE t1 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil)
 	if err != nil {
@@ -260,7 +260,7 @@ func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 			t.Fatalf("lead: %v", err)
 		}
 
-		_, meta1, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		_, meta1, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 			{SQL: "CREATE TABLE t1 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 		}, nil, nil)
 		if err != nil {
@@ -283,7 +283,7 @@ func TestSchemaLeaseWaitsForAllDataShardsBeforeNextDDL(t *testing.T) {
 		blockedShard.syncGate <- struct{}{}
 
 		calls := testworkers.Start(1, func(int) error {
-			_, _, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+			_, _, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 				{SQL: "CREATE TABLE t2 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 			}, nil, nil)
 			return err
@@ -328,7 +328,7 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 		if err != nil {
 			t.Fatalf("lead: %v", err)
 		}
-		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE items (id INT64, tn STRING, v STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 		}, nil, nil); err != nil {
 			t.Fatalf("CREATE TABLE items: %v", err)
@@ -347,7 +347,7 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 
 		// Start a concurrent write on tenant A (must block on shardA.adj).
 		callsA := testworkers.Start(1, func(int) error {
-			_, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
+			_, err := executeTx(lead, t.Context(), tenantA, []queryprocessor.Step{
 				{SQL: "INSERT INTO items (id, v) VALUES (1, 'a')"},
 			}, nil, nil)
 			return err
@@ -355,7 +355,7 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 		synctest.Wait()
 
 		// Write on tenant B must commit cleanly while tenant A is blocked on shard A.
-		if _, err := lead.ExecuteTx(t.Context(), tenantB, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenantB, []queryprocessor.Step{
 			{SQL: "INSERT INTO items (id, v) VALUES (2, 'b')"},
 		}, nil, nil); err != nil {
 			alone.End()
@@ -390,7 +390,7 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lead: %v", err)
 	}
-	if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE shared_log (id INT64, body STRING, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE items (id INT64, tn STRING, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
@@ -400,18 +400,18 @@ func TestMultiShardCheckpointReclaimsWALAndResetsPendingBytes(t *testing.T) {
 	payload := strings.Repeat("x", 600)
 	for i := range 6 {
 		idVal := int64(i + 1)
-		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
-			{SQL: "INSERT INTO shared_log (id, body) VALUES (?, ?)", Params: []types.Value{types.Int64Value(idVal), types.StringValue(payload)}},
+		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
+			{SQL: "INSERT INTO shared_log (id, body) VALUES ($p1, $p2)", Params: paramsOf(types.Int64Value(idVal), types.StringValue(payload))},
 		}, nil, nil); err != nil {
 			t.Fatalf("insert shard_0 #%d: %v", i, err)
 		}
-		if _, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
-			{SQL: "INSERT INTO items (id, body) VALUES (?, ?)", Params: []types.Value{types.Int64Value(idVal), types.StringValue(payload)}},
+		if _, err := executeTx(lead, t.Context(), tenantA, []queryprocessor.Step{
+			{SQL: "INSERT INTO items (id, body) VALUES ($p1, $p2)", Params: paramsOf(types.Int64Value(idVal), types.StringValue(payload))},
 		}, nil, nil); err != nil {
 			t.Fatalf("insert %s #%d: %v", shardA, i, err)
 		}
-		if _, err := lead.ExecuteTx(t.Context(), tenantB, []queryprocessor.Step{
-			{SQL: "INSERT INTO items (id, body) VALUES (?, ?)", Params: []types.Value{types.Int64Value(idVal), types.StringValue(payload)}},
+		if _, err := executeTx(lead, t.Context(), tenantB, []queryprocessor.Step{
+			{SQL: "INSERT INTO items (id, body) VALUES ($p1, $p2)", Params: paramsOf(types.Int64Value(idVal), types.StringValue(payload))},
 		}, nil, nil); err != nil {
 			t.Fatalf("insert %s #%d: %v", shardB, i, err)
 		}
@@ -491,7 +491,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 
 		// Record one keyed DDL (meta), one keyed tenantless write (shard_0),
 		// and two keyed tenant writes (shardA and shardB) with 1s TTL.
-		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE g (id INT64, PRIMARY KEY (id))"},
 			{SQL: "CREATE TABLE u (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 		}, nil, &queryprocessor.Idempotency{
@@ -502,7 +502,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("keyed DDL: %v", err)
 		}
-		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO g (id) VALUES (1)"},
 		}, nil, &queryprocessor.Idempotency{
 			Key:      "k-global",
@@ -520,7 +520,7 @@ func TestExpiredIdempotencySweepCleansAllShards(t *testing.T) {
 			{tenantA, "k-ta"},
 			{tenantB, "k-tb"},
 		} {
-			if _, err := lead.ExecuteTx(t.Context(), tc.tn, []queryprocessor.Step{
+			if _, err := executeTx(lead, t.Context(), tc.tn, []queryprocessor.Step{
 				{SQL: "INSERT INTO u (id) VALUES (1)"},
 			}, nil, &queryprocessor.Idempotency{
 				Key:      tc.key,
@@ -600,7 +600,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 
 	// Perform a DDL on Meta without hitting any Data Shard yet, so Data Shards
 	// show lag = 1 and local catalog version stays behind meta.
-	_, ddlMeta, err := lead.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	_, ddlMeta, err := lead.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 		{SQL: "CREATE TABLE m (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil)
 	if err != nil {
@@ -645,7 +645,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 
 	// Write on tenantA to catch up shardA cleanly to lag 0 while other shards remain at lag 1.
 	tenantA, _, shardA, _ := distinctShardTenants(t)
-	if _, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenantA, []queryprocessor.Step{
 		{SQL: "INSERT INTO m (id) VALUES (42)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("insert m: %v", err)
@@ -659,7 +659,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	if err := n.checkpoint(); err != nil {
 		t.Fatalf("checkpoint: %v", err)
 	}
-	if _, err := lead.ExecuteTx(t.Context(), tenantA, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenantA, []queryprocessor.Step{
 		{SQL: "SELECT id FROM m WHERE id = 42"},
 	}, nil, nil); err != nil {
 		t.Fatalf("select m: %v", err)
@@ -730,7 +730,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	if lagAfterNonCatalog != lagBefore {
 		t.Errorf("LagVersions changed after non-catalog Meta write: got %d, want %d", lagAfterNonCatalog, lagBefore)
 	}
-	if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE m2 (id INT64, tn STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE m2: %v", err)
@@ -772,7 +772,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 		t.Fatalf("Lead: %v", err)
 	}
 
-	if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE items (id INT64, PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE items: %v", err)
@@ -1028,7 +1028,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 					t.Fatalf("lead: %v", err)
 				}
 
-				if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+				if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 					{SQL: "CREATE TABLE d0 (id INT64, PRIMARY KEY (id))"},
 				}, nil, nil); err != nil {
 					t.Fatalf("CREATE TABLE d0: %v", err)
@@ -1046,7 +1046,7 @@ func TestSchemaLeaseWaitsForUncommittedDDLAfterCallerCancels(t *testing.T) {
 				ctx1, cancel1 := context.WithCancel(t.Context())
 				defer cancel1()
 				w1 := testworkers.Start(1, func(int) error {
-					_, err := lead.ExecuteTx(ctx1, tenant.ID{}, []queryprocessor.Step{
+					_, err := executeTx(lead, ctx1, tenant.ID{}, []queryprocessor.Step{
 						{SQL: "CREATE TABLE d1 (id INT64, PRIMARY KEY (id))"},
 					}, nil, nil)
 					return err
@@ -1182,7 +1182,7 @@ func TestCatalogSyncerWaitsForUncommittedDataShardSyncAfterCallerCancels(t *test
 			t.Fatalf("lead: %v", err)
 		}
 
-		if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE d0 (id INT64, PRIMARY KEY (id))"},
 		}, nil, nil); err != nil {
 			t.Fatalf("CREATE TABLE d0: %v", err)

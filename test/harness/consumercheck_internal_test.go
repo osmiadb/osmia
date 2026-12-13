@@ -381,7 +381,7 @@ func TestTheChecksOfTheConsumersReportADLQOverItsMaxSize(t *testing.T) {
 }
 
 func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *testing.T) {
-	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}}}, Outcome: OK}
+	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}}}, Outcome: OK}
 	h := newConsumerHistory(t, purge)
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(0)
@@ -607,7 +607,7 @@ func TestTheChecksOfTheConsumersReportADeliveryAfterTheDLQDeletedTheEvent(t *tes
 
 // After a PURGE TENANT, no event of the tenant from before it comes back.
 func TestTheChecksOfTheConsumersReportAnEventOfAPurgedTenantDeliveredAfterThePurge(t *testing.T) {
-	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}}}, Outcome: OK}
+	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}}}, Outcome: OK}
 	h := newConsumerHistory(t, purge)
 	h.entry(-1, h.pending("a", 1, ""))
 	span, err := keyspace.ConsumerTenantStateSpan(testConsumer, tenantOfTest("a"))
@@ -915,7 +915,7 @@ func keyRedriveRules(t *testing.T, count uint64) *consumerHistory {
 		}
 	}
 	purge := Op{
-		ID: 1, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}, markerStepIn("a", 2)}},
+		ID: 1, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}, markerStepIn("a", 2)}},
 		Outcome: OK, Invoked: 2, Ended: 3, Response: &Response{Results: []StepResult{{Count: 0}, {Count: 1}}},
 	}
 	h := newConsumerHistory(t, redrive(0, 0), purge, redrive(2, count))

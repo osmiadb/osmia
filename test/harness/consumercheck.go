@@ -667,11 +667,14 @@ func (c *txChecker) readSettlements(consumes []ConsumeRecord) {
 				continue
 			}
 			p, ok := st.Receipt.(*syntax.Param)
-			params := op.Request.Steps[j].Params
-			if !ok || p.Index >= len(params) || params[p.Index].String == nil {
+			if !ok {
 				continue
 			}
-			if d, ok := deliveryOf(*params[p.Index].String); ok {
+			receipt, ok := paramOf(op.Request.Steps[j].Params, p)
+			if !ok || receipt.String == nil {
+				continue
+			}
+			if d, ok := deliveryOf(*receipt.String); ok {
 				acts = append(acts, settleAct{action: settleActionOf(st), ev: d.ev, token: d.token, rec: -1})
 			}
 		}

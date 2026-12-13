@@ -162,7 +162,7 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 		read func(ctx context.Context, gProc, tProc *Processor) (int64, int64, error)
 	}{
 		{"ExecuteTx", func(ctx context.Context, _, tProc *Processor) (int64, int64, error) {
-			res, err := tProc.ExecuteTx(ctx, tn, []Step{
+			res, err := executeTx(tProc, ctx, tn, []Step{
 				{SQL: "SELECT lim FROM plans WHERE id = 1"},
 				{SQL: "SELECT COUNT(*) FROM items"},
 			}, nil, nil)
@@ -213,7 +213,7 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 				})
 				t.Cleanup(log.release)
 				tenantWrite := func(ctx context.Context) error {
-					_, err := tProc.ExecuteTx(ctx, tn, []Step{
+					_, err := executeTx(tProc, ctx, tn, []Step{
 						{SQL: "SELECT lim FROM plans WHERE id = 1"},
 						{SQL: "INSERT INTO items (id, v) VALUES (7, 42)"},
 					}, nil, nil)
@@ -238,7 +238,7 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 					} else if err := tenantWrite(ctx); err != nil {
 						return fmt.Errorf("the tenant write: %w", err)
 					}
-					if _, err := gProc.ExecuteTx(ctx, tenant.ID{}, []Step{{SQL: "UPDATE plans SET lim = 43 WHERE id = 1"}}, nil, nil); err != nil {
+					if _, err := executeTx(gProc, ctx, tenant.ID{}, []Step{{SQL: "UPDATE plans SET lim = 43 WHERE id = 1"}}, nil, nil); err != nil {
 						return fmt.Errorf("the write of Shard 0: %w", err)
 					}
 					return nil
@@ -283,7 +283,7 @@ func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *t
 		switch {
 		case newVer == 0 && slices.Equal(ids, []string{shardmap.GlobalID}):
 			for id := int64(100); mustReadLSN(t, tProc.journal) < mustReadLSN(t, gProc.journal); id++ {
-				if _, err := tProc.ExecuteTx(ctx, tn, []Step{{SQL: "INSERT INTO items (id, v) VALUES (?, 1)", Params: []types.Value{types.Int64Value(id)}}}, nil, nil); err != nil {
+				if _, err := executeTx(tProc, ctx, tn, []Step{{SQL: "INSERT INTO items (id, v) VALUES ($p1, 1)", Params: paramsOf(types.Int64Value(id))}}, nil, nil); err != nil {
 					return err
 				}
 			}

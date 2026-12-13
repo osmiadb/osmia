@@ -387,23 +387,24 @@ func TestExportSpecJSONIncludesPublicListsAndAPIAndOmitsTestOnlyAndRetired(t *te
 		t.Errorf("Query description missing leading or trailing comment: %q", qMethod.Description)
 	}
 
-	emitIdx := slices.IndexFunc(spec.API.Messages, func(m messageExport) bool { return m.Name == "EmitMutation" })
-	if emitIdx < 0 {
-		t.Fatalf("EmitMutation is missing from api.messages")
+	stepIdx := slices.IndexFunc(spec.API.Messages, func(m messageExport) bool { return m.Name == "SqlStep" })
+	if stepIdx < 0 {
+		t.Fatalf("SqlStep is missing from api.messages")
 	}
-	emitMsg := spec.API.Messages[emitIdx]
-	if len(emitMsg.Messages) != 0 {
-		t.Errorf("EmitMutation.messages = %v, want synthetic map entry omitted", emitMsg.Messages)
+	stepMsg := spec.API.Messages[stepIdx]
+	if len(stepMsg.Messages) != 0 {
+		t.Errorf("SqlStep.messages = %v, want synthetic map entry omitted", stepMsg.Messages)
 	}
-	hIdx := slices.IndexFunc(emitMsg.Fields, func(f fieldExport) bool { return f.Name == "headers" })
-	if hIdx < 0 || emitMsg.Fields[hIdx].Type != "map<string, string>" {
-		t.Errorf("EmitMutation.headers = %+v, want type map<string, string>", emitMsg.Fields)
+	pIdx := slices.IndexFunc(stepMsg.Fields, func(f fieldExport) bool { return f.Name == "params" })
+	if pIdx < 0 || stepMsg.Fields[pIdx].Type != "map<string, Value>" {
+		t.Errorf("SqlStep.params = %+v, want type map<string, Value>", stepMsg.Fields)
 	}
-	if len(emitMsg.Enums) != 1 || emitMsg.Enums[0].Name != "OnConflict" {
-		t.Errorf("EmitMutation.enums = %+v, want [OnConflict]", emitMsg.Enums)
+	valueIdx := slices.IndexFunc(spec.API.Messages, func(m messageExport) bool { return m.Name == "Value" })
+	if valueIdx < 0 {
+		t.Fatalf("Value is missing from api.messages")
 	}
-	if len(emitMsg.Oneofs) != 1 || emitMsg.Oneofs[0].Name != "visibility" || emitMsg.Oneofs[0].Description == "" {
-		t.Errorf("EmitMutation.oneofs = %+v, want [visibility with description]", emitMsg.Oneofs)
+	if oneofs := spec.API.Messages[valueIdx].Oneofs; len(oneofs) != 1 || oneofs[0].Name != "kind" {
+		t.Errorf("Value.oneofs = %+v, want [kind]", oneofs)
 	}
 }
 

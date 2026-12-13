@@ -187,7 +187,7 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 		"ALTER TABLE t ALTER COLUMN id SET DATA TYPE UINT64",
 		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE STRUCT(a INT64, b STRING, c STRING)",
 		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE STRUCT(a INT64, b Nullable(STRING))",
-		"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(18, 2) IN BACKGROUND",
+		"START JOB ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(18, 2)",
 		"ALTER TABLE t ALTER COLUMN id SET DATA TYPE Nullable(INT64)",
 	} {
 		_, err := c.alter(t, sql)
@@ -335,7 +335,7 @@ func TestATimeZoneChangeFailsWhenAnExpressionReadsTheZone(t *testing.T) {
 
 // DROP EXPRESSION turns a generated column into a column with no
 // expression and no DEFAULT. A column that is not generated fails with
-// INVALID_REQUEST, and so does IN BACKGROUND.
+// INVALID_REQUEST, and so does START JOB.
 func TestDropExpressionKeepsTheColumnWithoutItsExpression(t *testing.T) {
 	c := newDDL(t, "CREATE TABLE t (id INT64, n INT64 DEFAULT 1, g INT64 AS (n * 2) STORED, PRIMARY KEY (id))")
 	a, err := c.alter(t, "ALTER TABLE t ALTER COLUMN g DROP EXPRESSION")
@@ -345,7 +345,7 @@ func TestDropExpressionKeepsTheColumnWithoutItsExpression(t *testing.T) {
 	if pos, _ := a.Def.ColumnIndexByName("g"); a.Def.Columns[pos].Generated != nil || a.Def.Columns[pos].Default != nil {
 		t.Errorf("the column is %+v, want no expression and no DEFAULT", a.Def.Columns[pos])
 	}
-	for _, sql := range []string{"ALTER TABLE t ALTER COLUMN n DROP EXPRESSION", "ALTER TABLE t ALTER COLUMN g DROP EXPRESSION IN BACKGROUND"} {
+	for _, sql := range []string{"ALTER TABLE t ALTER COLUMN n DROP EXPRESSION", "START JOB ALTER TABLE t ALTER COLUMN g DROP EXPRESSION"} {
 		_, err := c.alter(t, sql)
 		failsWith(t, sql, err, reasons.InvalidRequest, nil)
 	}
@@ -424,7 +424,7 @@ func TestTheFieldActionsKeepTheRulesOfTheFields(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN s RENAME FIELD b TO c", reasons.InvalidRequest},
 		{"ALTER TABLE t ALTER COLUMN full RENAME FIELD f0 TO f1", reasons.InvalidRequest},
 		{"ALTER TABLE t ALTER COLUMN s RENAME FIELD a TO \"A\"", reasons.InvalidValue},
-		{"ALTER TABLE t ALTER COLUMN s ADD FIELD b Nullable(INT64) IN BACKGROUND", reasons.InvalidRequest},
+		{"START JOB ALTER TABLE t ALTER COLUMN s ADD FIELD b Nullable(INT64)", reasons.InvalidRequest},
 	} {
 		_, err := c.alter(t, tc.sql)
 		failsWith(t, tc.sql, err, tc.want, nil)
@@ -507,9 +507,8 @@ func TestTheFieldActionsFailWhenADependentBreaks(t *testing.T) {
 // On a table that the transaction created, the actions that run in the
 // background on a table that exists end at once in place: ADD INDEX, ADD
 // UNIQUE, ADD CHECK, REBUILD INDEX, REBUILD CONSTRAINT, NOT NULL, and ADD LINK.
-// On a table that exists they need IN BACKGROUND, which this server does
-// not run. IN BACKGROUND on a table that the transaction created fails with
-// INVALID_REQUEST.
+// On a table that exists they need START JOB, which this server does not
+// run.
 func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 	const create = "CREATE TABLE %s (id INT64, n Nullable(INT64), k INT64, m INT64, PRIMARY KEY (id), CONSTRAINT u UNIQUE (k), CONSTRAINT positive CHECK (m > 0), INDEX (n))"
 	c := newDDL(t, "CREATE TABLE parents (id INT64, PRIMARY KEY (id))", fmt.Sprintf(create, "old"))
@@ -542,12 +541,10 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 		case !tc.check(a.Def):
 			t.Errorf("%s on a table of the transaction gives %+v", tc.action, a.Def)
 		}
-		_, err = c.alter(t, "ALTER TABLE t "+tc.action+" IN BACKGROUND")
-		failsWith(t, tc.action+" IN BACKGROUND on a table of the transaction", err, reasons.InvalidRequest, nil)
 		_, err = c.alter(t, "ALTER TABLE old "+tc.action)
 		failsWith(t, tc.action+" on a table that exists", err, reasons.InvalidRequest, nil)
-		_, err = c.alter(t, "ALTER TABLE old "+tc.action+" IN BACKGROUND")
-		failsWith(t, tc.action+" IN BACKGROUND on a table that exists", err, reasons.Unimplemented, nil)
+		_, err = c.alter(t, "START JOB ALTER TABLE old "+tc.action)
+		failsWith(t, "START JOB "+tc.action+" on a table that exists", err, reasons.Unimplemented, nil)
 	}
 	for _, tc := range []struct {
 		action string

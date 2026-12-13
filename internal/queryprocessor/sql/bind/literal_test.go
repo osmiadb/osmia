@@ -392,10 +392,10 @@ func TestAParameterTakesItsTypeFromContext(t *testing.T) {
 		sql  string
 		want types.Kind
 	}{
-		{"SELECT id FROM t WHERE u = ?", types.Uint64},
-		{"SELECT id FROM t WHERE uu = ?", types.UUID},
-		{"SELECT id FROM t WHERE ? = 1", types.Int64},
-		{"INSERT INTO t (id, dt) VALUES (1, ?)", types.Date},
+		{"SELECT id FROM t WHERE u = $p1", types.Uint64},
+		{"SELECT id FROM t WHERE uu = $p1", types.UUID},
+		{"SELECT id FROM t WHERE $p1 = 1", types.Int64},
+		{"INSERT INTO t (id, dt) VALUES (1, $p1)", types.Date},
 	} {
 		b, err := bindInBound(t, c.sql, cat, cat)
 		if err != nil {

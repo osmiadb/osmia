@@ -70,9 +70,12 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 				var exprs []string
 				var columns []*osmiav1.Column
 				var row []*osmiav1.Value
+				next := 0
 				for i, it := range items {
 					name := "v" + strconv.Itoa(i)
-					exprs = append(exprs, it.expr+" AS "+name)
+					expr, n := numbered(it.expr, next)
+					next += n
+					exprs = append(exprs, expr+" AS "+name)
 					columns = append(columns, &osmiav1.Column{Name: name, Type: it.typ})
 					row = append(row, it.want)
 				}
@@ -120,9 +123,9 @@ func TestElementsEntriesAndFieldsOfCompositeValues(t *testing.T) {
 				{"has_all(tags, CAST(ARRAY[] AS Array(STRING)))", "BOOL", yes},
 			})
 			checkItems(" FROM docs WHERE id = 1", []*osmiav1.Value{int64Value(2), stringValue("color"), nullValue()}, []item{
-				{"tags[?]", "Nullable(STRING)", stringValue("b")},
-				{"attrs[?]", "Nullable(STRING)", stringValue("red")},
-				{"tags[?]", "Nullable(STRING)", null},
+				{"tags[$p1]", "Nullable(STRING)", stringValue("b")},
+				{"attrs[$p1]", "Nullable(STRING)", stringValue("red")},
+				{"tags[$p1]", "Nullable(STRING)", null},
 			})
 			checkItems("", nil, []item{
 				{"ARRAY[10, 20, 30][3]", "INT64", int64Value(30)},
@@ -222,7 +225,7 @@ func TestMapFunctionsReadTheKeys(t *testing.T) {
 				sqlStep("CREATE TABLE limited (id INT64, attrs Map(STRING, INT64), CHECK (length(attrs) <= 2), PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep(insertDocs))
 			yes, no, null := boolValue(true), boolValue(false), nullValue()
-			cl.checkBoth(t, "SELECT id, length(attrs) AS n, map_contains_key(attrs, 'color') AS c, map_contains_key(lists, ?) AS k, map_keys(alt.extra) AS e, map_keys(attrs) AS a FROM docs ORDER BY id",
+			cl.checkBoth(t, "SELECT id, length(attrs) AS n, map_contains_key(attrs, 'color') AS c, map_contains_key(lists, $p1) AS k, map_keys(alt.extra) AS e, map_keys(attrs) AS a FROM docs ORDER BY id",
 				[]*osmiav1.Value{stringValue("k")},
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "c", Type: "BOOL"}, {Name: "k", Type: "Nullable(BOOL)"}, {Name: "e", Type: "Array(STRING)"}, {Name: "a", Type: "Array(STRING)"}},
 				[]*osmiav1.Row{

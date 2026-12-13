@@ -105,13 +105,10 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -1122,31 +1119,9 @@ func (r *reader) waitApplied(ctx context.Context, lsn logentry.LSN) error {
 	return nil
 }
 
-// preparePage binds the parsed statement in the catalog of tx with pagination
-// eligibility enabled when paginated is true, validates params against the
-// inferred parameter specifications, and returns its plan.
-func preparePage(tx statementTx, parsed *syntax.Parsed, params []types.Value, query, paginated bool) (plan.Plan, error) {
-	if !paginated {
-		return prepare(tx, parsed, params, query)
-	}
-	if err := checkParamCount(len(params), parsed.Params); err != nil {
-		return nil, err
-	}
-	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
-	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-	bound, err := bind.Bind(parsed, c, bind.Request{Tenant: tx.Tenant(), Query: query, Paginated: true})
-	if err != nil {
-		return nil, err
-	}
-	if err := validateParams(params, bound.Params); err != nil {
-		return nil, err
-	}
-	return plan.Build(bound.Statement), nil
-}
-
 // buildPageRequest validates request-level pagination parameters and computes
 // the query fingerprint when pageSize > 0.
-func buildPageRequest(sql string, parsed *syntax.Parsed, params []types.Value, tn tenant.ID, pageSize uint32, pageToken string) (exec.PageRequest, error) {
+func buildPageRequest(sql string, parsed *syntax.Parsed, params ParamMap, tn tenant.ID, pageSize uint32, pageToken string) (exec.PageRequest, error) {
 	if pageSize == 0 {
 		if pageToken != "" {
 			return exec.PageRequest{}, dberr.New(reasons.InvalidRequest, "page_token is set while page_size is 0; set page_size to a positive integer to paginate")

@@ -67,7 +67,7 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 	l := e.start(t, c)
 	batch(t, l, step("CREATE STREAM s"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
 	named := func(name, extra string) Step {
-		return step("EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED ? "+extra, types.StringValue(name))
+		return step("EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED $p1 "+extra, types.StringValue(name))
 	}
 	id := 0
 	// check runs read in a transaction that also writes a row, then
@@ -76,7 +76,7 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tx := begin(t, l)
 			id++
-			runInTenant(t, l, tx, tenant.ID{}, read, step("INSERT INTO w (id) VALUES (?)", types.Int64Value(int64(id))))
+			runInTenant(t, l, tx, tenant.ID{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			between()
 			err := l.commit(t.Context(), tx, l.adj.Commit)
 			if _, ok := errors.AsType[conflictError](err); ok != conflict || !ok && err != nil {
@@ -87,7 +87,7 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 	check("an EMIT of the name", named("free", ""), func() { batch(t, l, named("free", "")) }, true)
 	check("an EMIT of another name", named("mine", ""), func() { batch(t, l, named("yours", "")) }, false)
 	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING receipt")
-	check("a CANCEL of the event with the name", named("held", "ON CONFLICT IGNORE"), func() { batch(t, l, step("CANCEL ?", receipt)) }, true)
+	check("a CANCEL of the event with the name", named("held", "ON CONFLICT IGNORE"), func() { batch(t, l, step("CANCEL $p1", receipt)) }, true)
 	batch(t, l, named("due", ""))
 	check("the commit makes the event with the name visible", named("due", "ON CONFLICT IGNORE"), func() { c.now = c.now.Add(2 * time.Minute) }, true)
 }
@@ -107,14 +107,14 @@ func TestADropOfTheStreamMakesTheReceiptOfACancelInvalid(t *testing.T) {
 		drop      string
 		want      reasons.Error
 	}{
-		{step("CANCEL ?", receipt), "DROP STREAM s", reasons.ReceiptInvalid},
+		{step("CANCEL $p1", receipt), "DROP STREAM s", reasons.ReceiptInvalid},
 		{step("EMIT INTO t TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"), "DROP STREAM t", reasons.ObjectNotFound},
 	} {
 		err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(c.statement); err != nil {
 				return Rollback, err
 			}
-			if _, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(c.drop)}, nil, nil); err != nil {
+			if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(c.drop)}, nil, nil); err != nil {
 				return Rollback, err
 			}
 			return Commit, nil
@@ -136,14 +136,14 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 	batch(t, l, step("CREATE STREAM s"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
 	id := 0
 	named := func(name string) Step {
-		return step("EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED ?", types.StringValue(name))
+		return step("EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED $p1", types.StringValue(name))
 	}
-	cancel := func(name string) Step { return step("CANCEL FROM s NAMED ?", types.StringValue(name)) }
+	cancel := func(name string) Step { return step("CANCEL FROM s NAMED $p1", types.StringValue(name)) }
 	check := func(name string, read Step, count uint64, between func(), conflict bool) {
 		t.Run(name, func(t *testing.T) {
 			tx := begin(t, l)
 			id++
-			res := runInTenant(t, l, tx, tenant.ID{}, read, step("INSERT INTO w (id) VALUES (?)", types.Int64Value(int64(id))))
+			res := runInTenant(t, l, tx, tenant.ID{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			if res[0].Count != count {
 				t.Fatalf("%s has the count %d, want %d", read.SQL, res[0].Count, count)
 			}
@@ -158,7 +158,7 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 	batch(t, l, named("mine"), named("yours"))
 	check("a CANCEL of another name", cancel("mine"), 1, func() { batch(t, l, cancel("yours")) }, false)
 	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING receipt")
-	check("a CANCEL of the event with the name", cancel("held"), 1, func() { batch(t, l, step("CANCEL ?", receipt)) }, true)
+	check("a CANCEL of the event with the name", cancel("held"), 1, func() { batch(t, l, step("CANCEL $p1", receipt)) }, true)
 	batch(t, l, named("due"))
 	check("the commit makes the event with the name visible", cancel("due"), 1, func() { c.now = c.now.Add(2 * time.Minute) }, true)
 }
@@ -171,7 +171,7 @@ func TestACancelByNameChecksTheName(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"))
 	for _, name := range []string{"", strings.Repeat("n", 256), "a\nb"} {
-		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("CANCEL FROM s NAMED ?", types.StringValue(name))}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("CANCEL FROM s NAMED $p1", types.StringValue(name))}, nil, nil)
 		wantReason(t, "a CANCEL by the name "+strconv.Quote(name), err, reasons.InvalidValue)
 	}
 }
@@ -208,14 +208,14 @@ func TestAnEventOfTheTransactionThatIsVisibleAtTheCommitHoldsNoName(t *testing.T
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"))
 	scheduled := func(name string) Step {
-		return step("EMIT INTO s TYPE 'scheduled' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED ?", types.StringValue(name))
+		return step("EMIT INTO s TYPE 'scheduled' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED $p1", types.StringValue(name))
 	}
 	var steps []Step
 	names := []string{"past", "now", "zero", "negative"}
 	for i, visibility := range []string{"VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z'", "VISIBLE AT NOW()", "VISIBLE AFTER INTERVAL '0 seconds'", "VISIBLE AFTER INTERVAL '-1 hour'"} {
-		steps = append(steps, step("EMIT INTO s TYPE 'visible' PAYLOAD X'' "+visibility+" NAMED ?", types.StringValue(names[i])), scheduled(names[i]))
+		steps = append(steps, step("EMIT INTO s TYPE 'visible' PAYLOAD X'' "+visibility+" NAMED $p1", types.StringValue(names[i])), scheduled(names[i]))
 	}
-	res, err := l.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil)
+	res, err := executeTx(l, t.Context(), tenant.ID{}, steps, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestAnEventOfTheTransactionThatIsVisibleAtTheCommitHoldsNoName(t *testing.T
 		t.Errorf("the stream has %d visible events of the type visible, want %d", n, len(names))
 	}
 	for _, name := range names {
-		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{scheduled(name)}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{scheduled(name)}, nil, nil)
 		wantReason(t, "an EMIT of the name "+name+" of the scheduled event", err, reasons.NamedEventExists)
 	}
 }
@@ -255,9 +255,7 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 		return Commit, err
 	})
 	wantReason(t, "the second EMIT of the name", err, reasons.NamedEventExists)
-	var it *Interactive
 	err = l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
-		it = i
 		if _, err := i.Execute(first); err != nil {
 			return Rollback, err
 		}
@@ -271,9 +269,8 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the commit after the time of the first event = %v, want nil", err)
 	}
-	emitted := it.Emitted()
-	if len(emitted) != 1 || !emitted[0].VisibleAt.Equal(emitted[0].EmittedAt) {
-		t.Errorf("the commit gave %+v, want the first event alone, visible at the commit", emitted)
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM scheduled_events(s)"); n != 0 {
+		t.Errorf("the stream has %d scheduled events, want none: the commit makes the first one visible", n)
 	}
 	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
 		t.Errorf("the stream has %d visible events, want the first one", n)
@@ -281,15 +278,14 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 }
 
 // The receipt that an EMIT returns in an interactive transaction is the
-// receipt that the commit gives the event.
+// receipt that the commit gives the event: a CANCEL of it after the commit
+// cancels the event. An event with no visibility has no receipt.
 func TestTheReceiptOfAnInteractiveEmitIsTheReceiptOfTheCommit(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"))
 	var got []types.Value
-	var it *Interactive
 	err := l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
-		it = i
 		for _, sql := range []string{
 			"EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt",
 			"EMIT INTO s TYPE 'e' PAYLOAD X'' RETURNING receipt",
@@ -305,8 +301,10 @@ func TestTheReceiptOfAnInteractiveEmitIsTheReceiptOfTheCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	emitted := it.Emitted()
-	if len(emitted) != 2 || got[0].IsNull() || got[0].AsString() != emitted[0].Receipt || !got[1].IsNull() || emitted[1].Receipt != "" {
-		t.Errorf("the EMITs returned %v, and the commit gave %+v, want the same receipt, and none for the event with no visibility", got, emitted)
+	if got[0].IsNull() || !got[1].IsNull() {
+		t.Fatalf("the EMITs returned the receipts %v, want one for the scheduled event alone", got)
+	}
+	if res := batch(t, l, step("CANCEL $p1", got[0])); res[0].Count != 1 {
+		t.Errorf("a CANCEL of the receipt that the EMIT returned cancels %d events, want 1", res[0].Count)
 	}
 }

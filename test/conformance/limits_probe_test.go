@@ -83,7 +83,7 @@ func probeMaxSize(t *testing.T, what string, lo, hi int, ok func(n int) bool) in
 // outcome, returning whether the query succeeded.
 func (c *client) queryOKNotRecorded(t *testing.T, sql string, params ...*osmiav1.Value) bool {
 	t.Helper()
-	stream, err := c.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: sql, Params: params})
+	stream, err := c.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...)})
 	if err != nil {
 		return false
 	}
@@ -112,7 +112,7 @@ func maxComputedStrBytes(t *testing.T, cl *client) int {
 // recording an outcome.
 func tableSizeBytes(t *testing.T, cl *client, table string) int {
 	t.Helper()
-	rows := cl.queryNotRecorded(t, "", "SELECT size_bytes FROM system.tables WHERE table_name = ?", stringValue(table))
+	rows := cl.queryNotRecorded(t, "", "SELECT size_bytes FROM system.tables WHERE table_name = $p1", stringValue(table))
 	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
 		t.Fatalf("system.tables for %q returned %d rows, want 1", table, len(rows))
 	}
@@ -162,11 +162,11 @@ func probeDistinctTenants(t *testing.T, s *osmiaServer, cl *client, want int) []
 // the shard_id observed for each tenant.
 func probeDistinctTenantsWithShards(t *testing.T, s *osmiaServer, cl *client, want int) ([]string, []string) {
 	t.Helper()
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch("CREATE TABLE _shard_probe (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch("CREATE TABLE _shard_probe (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")); err != nil {
 		t.Fatalf("create _shard_probe: %v", err)
 	}
 	defer func() {
-		_, _ = cl.db.ExecuteTx(t.Context(), sqlBatch("DROP TABLE _shard_probe"))
+		_, _ = cl.rawTx(t.Context(), sqlBatch("DROP TABLE _shard_probe"))
 	}()
 	lags := catalogSyncLags(t, s)
 	seen := map[string]bool{}
@@ -200,18 +200,18 @@ func probeDistinctTenantsWithShards(t *testing.T, s *osmiaServer, cl *client, wa
 // on server s using only black-box RPCs and /metrics.
 func probeSameShardTenants(t *testing.T, s *osmiaServer, cl *client, want int) []string {
 	t.Helper()
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch("CREATE TABLE _same_shard_probe (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch("CREATE TABLE _same_shard_probe (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")); err != nil {
 		t.Fatalf("create _same_shard_probe: %v", err)
 	}
 	defer func() {
-		_, _ = cl.db.ExecuteTx(t.Context(), sqlBatch("DROP TABLE _same_shard_probe"))
+		_, _ = cl.rawTx(t.Context(), sqlBatch("DROP TABLE _same_shard_probe"))
 	}()
 	byShard := map[string][]string{}
 	for i := range 500 {
 		if i > 0 {
 			// Advance Meta catalog version so every data shard starts with lag > 0.
 			ddl := fmt.Sprintf("ALTER TABLE _same_shard_probe ADD COLUMN c%d Nullable(INT64)", i)
-			if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(ddl)); err != nil {
+			if _, err := cl.rawTx(t.Context(), sqlBatch(ddl)); err != nil {
 				t.Fatalf("advance catalog version for shard probe: %v", err)
 			}
 		}

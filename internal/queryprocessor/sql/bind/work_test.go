@@ -65,35 +65,35 @@ func TestEachStepCountsTheSizeOfItsValues(t *testing.T) {
 		expr   string
 		params []types.Value
 	}{
-		{"CAST(? AS STRING) = ?", []types.Value{long, long}},
-		{"? IN ('b', ?)", []types.Value{long, long}},
-		{"CASE CAST(? AS STRING) WHEN ? THEN 1 END", []types.Value{long, long}},
-		{"nullif(CAST(? AS STRING), ?)", []types.Value{long, long}},
-		{"CAST(? AS STRING) BETWEEN ? AND ?", []types.Value{long, long, long}},
-		{"? LIKE ?", []types.Value{long, str("%")}},
-		{"CAST(? AS STRING) || ?", []types.Value{long, long}},
-		{"lower(?)", []types.Value{long}},
-		{"upper(?)", []types.Value{long}},
-		{"char_length(?)", []types.Value{long}},
-		{"trim(?)", []types.Value{long}},
-		{"trim(?, ?)", []types.Value{long, long}},
-		{"substring(?, 2)", []types.Value{long}},
-		{"CAST(CAST(? AS STRING) AS JSON)", []types.Value{str(longJSON.AsJSON())}},
-		{"CAST(? AS JSON) = ?", []types.Value{longJSON, longJSON}},
-		{"?->'a'", []types.Value{longJSON}},
-		{"?->>'a'", []types.Value{longJSON}},
-		{"json_value(?, '$[0]')", []types.Value{longJSON}},
-		{"json_query(?, '$[0]')", []types.Value{longJSON}},
-		{"json_exists(?, '$[0]')", []types.Value{longJSON}},
-		{"json_contains(?, ?)", []types.Value{longJSON, longJSON}},
-		{"json_set(?, '$[0]', 2)", []types.Value{longJSON}},
-		{"json_remove(?, '$[0]')", []types.Value{longJSON}},
-		{"json_array(CAST(? AS STRING))", []types.Value{long}},
-		{"json_object('k', CAST(? AS JSON))", []types.Value{longJSON}},
-		{"has(?, 'b')", []types.Value{longArray}},
-		{"has_any(CAST(? AS Array(STRING)), ?)", []types.Value{longArray, longArray}},
-		{"has_all(CAST(? AS Array(STRING)), ?)", []types.Value{longArray, longArray}},
-		{"CAST(? AS Array(STRING)) = ?", []types.Value{longArray, longArray}},
+		{"CAST($p1 AS STRING) = $p2", []types.Value{long, long}},
+		{"$p1 IN ('b', $p2)", []types.Value{long, long}},
+		{"CASE CAST($p1 AS STRING) WHEN $p2 THEN 1 END", []types.Value{long, long}},
+		{"nullif(CAST($p1 AS STRING), $p2)", []types.Value{long, long}},
+		{"CAST($p1 AS STRING) BETWEEN $p2 AND $p3", []types.Value{long, long, long}},
+		{"$p1 LIKE $p2", []types.Value{long, str("%")}},
+		{"CAST($p1 AS STRING) || $p2", []types.Value{long, long}},
+		{"lower($p1)", []types.Value{long}},
+		{"upper($p1)", []types.Value{long}},
+		{"char_length($p1)", []types.Value{long}},
+		{"trim($p1)", []types.Value{long}},
+		{"trim($p1, $p2)", []types.Value{long, long}},
+		{"substring($p1, 2)", []types.Value{long}},
+		{"CAST(CAST($p1 AS STRING) AS JSON)", []types.Value{str(longJSON.AsJSON())}},
+		{"CAST($p1 AS JSON) = $p2", []types.Value{longJSON, longJSON}},
+		{"$p1->'a'", []types.Value{longJSON}},
+		{"$p1->>'a'", []types.Value{longJSON}},
+		{"json_value($p1, '$[0]')", []types.Value{longJSON}},
+		{"json_query($p1, '$[0]')", []types.Value{longJSON}},
+		{"json_exists($p1, '$[0]')", []types.Value{longJSON}},
+		{"json_contains($p1, $p2)", []types.Value{longJSON, longJSON}},
+		{"json_set($p1, '$[0]', 2)", []types.Value{longJSON}},
+		{"json_remove($p1, '$[0]')", []types.Value{longJSON}},
+		{"json_array(CAST($p1 AS STRING))", []types.Value{long}},
+		{"json_object('k', CAST($p1 AS JSON))", []types.Value{longJSON}},
+		{"has($p1, 'b')", []types.Value{longArray}},
+		{"has_any(CAST($p1 AS Array(STRING)), $p2)", []types.Value{longArray, longArray}},
+		{"has_all(CAST($p1 AS Array(STRING)), $p2)", []types.Value{longArray, longArray}},
+		{"CAST($p1 AS Array(STRING)) = $p2", []types.Value{longArray, longArray}},
 	} {
 		want := 0
 		for _, v := range c.params {
@@ -111,7 +111,7 @@ func TestEachStepCountsTheSizeOfItsValues(t *testing.T) {
 		}
 	}
 	short := types.StringValue(strings.Repeat("a", smallStep-1))
-	if _, err := evalWith(t, "CAST(? AS STRING) = ?", []types.Value{short, types.StringValue("")}, &stopAt{at: 1}); err != nil {
+	if _, err := evalWith(t, "CAST($p1 AS STRING) = $p2", []types.Value{short, types.StringValue("")}, &stopAt{at: 1}); err != nil {
 		t.Errorf("a comparison of values of %d bytes in an account that stops at once = %v, want no count", smallStep-1, err)
 	}
 }
@@ -146,9 +146,9 @@ func TestALongLoopStopsWithTheAccount(t *testing.T) {
 		expr   string
 		params []types.Value
 	}{
-		{"? LIKE ?", []types.Value{types.StringValue(strings.Repeat("a", 4<<10)), types.StringValue("%b")}},
-		{"json_contains(?, ?)", []types.Value{objects(100, false), objects(100, true)}},
-		{"has_all(CAST(? AS Array(Struct(j JSON))), ?)", []types.Value{structs(100, false), structs(100, true)}},
+		{"$p1 LIKE $p2", []types.Value{types.StringValue(strings.Repeat("a", 4<<10)), types.StringValue("%b")}},
+		{"json_contains($p1, $p2)", []types.Value{objects(100, false), objects(100, true)}},
+		{"has_all(CAST($p1 AS Array(Struct(j JSON))), $p2)", []types.Value{structs(100, false), structs(100, true)}},
 	} {
 		counted := &stopAt{at: math.MaxInt}
 		if _, err := evalWith(t, c.expr, c.params, counted); err != nil {

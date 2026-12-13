@@ -97,7 +97,7 @@ func (r *reclaimServer) fill(t *testing.T, name string, rnd *rand.Rand) {
 	for b := range reclaimBatches {
 		var steps []*osmiav1.SqlStep
 		for i := range reclaimRowsPerBatch {
-			steps = append(steps, sqlStep("INSERT INTO "+name+" (id, body) VALUES (?, ?)", int64Value(int64(b*reclaimRowsPerBatch+i)), stringValue(randomLetters(rnd, reclaimBodyBytes))))
+			steps = append(steps, sqlStep("INSERT INTO "+name+" (id, body) VALUES ($p1, $p2)", int64Value(int64(b*reclaimRowsPerBatch+i)), stringValue(randomLetters(rnd, reclaimBodyBytes))))
 		}
 		r.cl.batch(t, steps...)
 	}

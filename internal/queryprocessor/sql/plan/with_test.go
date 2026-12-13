@@ -20,7 +20,7 @@ func TestTheReadsOfWithUnionAndUnnestAreInTheOrderOfTheText(t *testing.T) {
 		{"WITH w AS (SELECT id FROM u), v AS (SELECT a FROM t) SELECT * FROM v", []string{"TABLE public.t PRIMARY_KEY ()"}},
 		{"WITH w AS (SELECT id FROM u), v AS (SELECT id FROM w) SELECT a FROM t", []string{"TABLE public.t PRIMARY_KEY ()"}},
 		{"WITH w AS (SELECT id FROM u), v AS (SELECT id FROM w) SELECT * FROM t WHERE t.c IN (SELECT v.id FROM v)", []string{"TABLE public.u PRIMARY_KEY ()", "TABLE public.t PRIMARY_KEY ()"}},
-		{"SELECT a FROM t WHERE a = ? UNION SELECT id FROM u UNION ALL SELECT x FROM unnest(ARRAY[1]) AS x", []string{"TABLE public.t PRIMARY_KEY (a)", "TABLE public.u PRIMARY_KEY ()"}},
+		{"SELECT a FROM t WHERE a = $p1 UNION SELECT id FROM u UNION ALL SELECT x FROM unnest(ARRAY[1]) AS x", []string{"TABLE public.t PRIMARY_KEY (a)", "TABLE public.u PRIMARY_KEY ()"}},
 		{"SELECT u.id FROM u, unnest(ARRAY[u.a]) AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.a = x)", []string{"TABLE public.u PRIMARY_KEY ()", "TABLE public.t PRIMARY_KEY (a)"}},
 	} {
 		p := Build(selectOf(t, c, q.sql))

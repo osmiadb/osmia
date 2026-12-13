@@ -120,8 +120,8 @@ func CheckOnlineChanges(frames []commitlog.FrameEntry, ops []Op) []Violation {
 	return vs
 }
 
-// immediateAlters reports whether steps are ALTER TABLE statements, each
-// without IN BACKGROUND.
+// immediateAlters reports whether steps are ALTER TABLE statements, which
+// apply at once: an ALTER TABLE in a job begins with START JOB.
 func immediateAlters(steps []Step) bool {
 	if len(steps) == 0 {
 		return false
@@ -131,8 +131,7 @@ func immediateAlters(steps []Step) bool {
 		if err != nil {
 			return false
 		}
-		a, ok := p.Statement.(*syntax.AlterTable)
-		if !ok || a.InBackground {
+		if _, ok := p.Statement.(*syntax.AlterTable); !ok {
 			return false
 		}
 	}

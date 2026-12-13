@@ -9,10 +9,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
-	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
@@ -108,33 +105,33 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 		atStep bool
 	}{
 		{"an ACK of NULL", tenant.ID{}, step("ACK NULL"), reasons.InvalidValue, true},
-		{"a NAK of a NULL parameter", tenant.ID{}, step("NAK ?", types.Null()), reasons.InvalidValue, true},
+		{"a NAK of a NULL parameter", tenant.ID{}, step("NAK $p1", types.Null()), reasons.InvalidValue, true},
 		{"an ACK of a string that is no receipt", tenant.ID{}, step("ACK 'r'"), reasons.ReceiptInvalid, true},
 		{"an ACK of an empty string", tenant.ID{}, step("ACK ''"), reasons.ReceiptInvalid, true},
-		{"an ACK of the receipt of a scheduled event", tenant.ID{}, step("ACK ?", str(scheduled)), reasons.ReceiptInvalid, true},
-		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.ID{}, step("ACK ?", str(receiptOfKind(t, keyspace.ReceiptScheduled, w, ""))), reasons.ReceiptInvalid, true},
-		{"a CANCEL of the receipt of a delivery", tenant.ID{}, step("CANCEL ?", str(none)), reasons.ReceiptInvalid, true},
-		{"an ACK of a delivery of a Consumer that does not exist", tenant.ID{}, step("ACK ?", str(ofNoConsumer)), reasons.ReceiptInvalid, true},
-		{"an ACK of an event of a tenant with no tenant ID", tenant.ID{}, step("ACK ?", str(ofAcme)), reasons.TenantMismatch, true},
-		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK ?", str(none)), reasons.TenantMismatch, true},
-		{"an ACK of an event of another tenant", acme, step("ACK ?", str(ofOther)), reasons.TenantMismatch, true},
-		{"a NAK with a DELAY of -1 microsecond", tenant.ID{}, step("NAK ? DELAY ?", str(none), iv(-1)), reasons.InvalidValue, true},
-		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.ID{}, step("NAK ? DELAY ?", str(none), iv(day+1)), reasons.InvalidValue, true},
-		{"a TERM with a REASON of 1025 bytes", tenant.ID{}, step("TERM ? REASON ?", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
-		{"a NAK with a REASON of 1025 bytes", tenant.ID{}, step("NAK ? REASON ?", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
-		{"an ACK", tenant.ID{}, step("ACK ?", str(none)), reasons.ReceiptInvalid, false},
-		{"an ACK with the tenant of the receipt", acme, step("ACK ?", str(ofAcme)), reasons.ReceiptInvalid, false},
-		{"a NAK with a DELAY of 0", tenant.ID{}, step("NAK ? DELAY ?", str(none), iv(0)), reasons.ReceiptInvalid, false},
-		{"a NAK with a DELAY of 24 hours", tenant.ID{}, step("NAK ? DELAY ?", str(none), iv(day)), reasons.ReceiptInvalid, false},
-		{"a NAK with a NULL DELAY and REASON", tenant.ID{}, step("NAK ? DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, false},
-		{"a TERM with a REASON of 1024 bytes", tenant.ID{}, step("TERM ? REASON ?", str(none), str(strings.Repeat("r", 1024))), reasons.ReceiptInvalid, false},
-		{"an ACK of a subquery", tenant.ID{}, step("ACK (SELECT CAST(? AS STRING))", str(none)), reasons.ReceiptInvalid, false},
+		{"an ACK of the receipt of a scheduled event", tenant.ID{}, step("ACK $p1", str(scheduled)), reasons.ReceiptInvalid, true},
+		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.ID{}, step("ACK $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, w, ""))), reasons.ReceiptInvalid, true},
+		{"a CANCEL of the receipt of a delivery", tenant.ID{}, step("CANCEL $p1", str(none)), reasons.ReceiptInvalid, true},
+		{"an ACK of a delivery of a Consumer that does not exist", tenant.ID{}, step("ACK $p1", str(ofNoConsumer)), reasons.ReceiptInvalid, true},
+		{"an ACK of an event of a tenant with no tenant ID", tenant.ID{}, step("ACK $p1", str(ofAcme)), reasons.TenantMismatch, true},
+		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK $p1", str(none)), reasons.TenantMismatch, true},
+		{"an ACK of an event of another tenant", acme, step("ACK $p1", str(ofOther)), reasons.TenantMismatch, true},
+		{"a NAK with a DELAY of -1 microsecond", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, true},
+		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, true},
+		{"a TERM with a REASON of 1025 bytes", tenant.ID{}, step("TERM $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
+		{"a NAK with a REASON of 1025 bytes", tenant.ID{}, step("NAK $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
+		{"an ACK", tenant.ID{}, step("ACK $p1", str(none)), reasons.ReceiptInvalid, false},
+		{"an ACK with the tenant of the receipt", acme, step("ACK $p1", str(ofAcme)), reasons.ReceiptInvalid, false},
+		{"a NAK with a DELAY of 0", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(0)), reasons.ReceiptInvalid, false},
+		{"a NAK with a DELAY of 24 hours", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(day)), reasons.ReceiptInvalid, false},
+		{"a NAK with a NULL DELAY and REASON", tenant.ID{}, step("NAK $p1 DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, false},
+		{"a TERM with a REASON of 1024 bytes", tenant.ID{}, step("TERM $p1 REASON $p2", str(none), str(strings.Repeat("r", 1024))), reasons.ReceiptInvalid, false},
+		{"an ACK of a subquery", tenant.ID{}, step("ACK (SELECT CAST($p1 AS STRING))", str(none)), reasons.ReceiptInvalid, false},
 	} {
 		write := step("INSERT INTO rows (id) VALUES (1)")
 		if _, ok := c.tn.Get(); ok {
 			write = step("INSERT INTO notes (body) VALUES ('x')")
 		}
-		_, err := l.ExecuteTx(t.Context(), c.tn, []Step{write, c.st}, nil, nil)
+		_, err := executeTx(l, t.Context(), c.tn, []Step{write, c.st}, nil, nil)
 		meta := map[string]string{}
 		if c.atStep {
 			meta["stepIndex"] = "1"
@@ -153,7 +150,7 @@ func TestExplainOfASettlement(t *testing.T) {
 	for _, st := range []Step{
 		step("EXPLAIN ACK 'not a receipt'"),
 		step("EXPLAIN NAK NULL DELAY INTERVAL '25 hours' REASON 'r'"),
-		step("EXPLAIN TERM ? REASON NULL", types.StringValue("r")),
+		step("EXPLAIN TERM $p1 REASON NULL", types.StringValue("r")),
 	} {
 		if res := batch(t, l, st); res[0].Count != 0 {
 			t.Errorf("%s = %v, want no row", st.SQL, res[0].Rows)
@@ -161,75 +158,23 @@ func TestExplainOfASettlement(t *testing.T) {
 	}
 }
 
-// One transaction names a receipt once, across its statements and its
-// structured Settlements, whatever the actions: the second fails with
-// INVALID_REQUEST at once, with the index of its part.
+// One transaction names a receipt once across its statements, whatever the
+// actions: the second fails with INVALID_REQUEST at once, with the index of
+// its statement.
 func TestATransactionNamesAReceiptOnce(t *testing.T) {
 	l, w := settleEnv(t)
 	r := deliveryReceipt(t, w, "")
 	scheduled := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt").AsString()
-	ack := exec.Settlement{Action: statements.Ack, Receipt: r}
-	term := exec.Settlement{Action: statements.Term, Receipt: r, HasReason: true, Reason: "x"}
-	cancel := exec.Settlement{Action: statements.Cancel, Receipt: scheduled}
 	for _, c := range []struct {
 		name string
 		b    Batch
 		meta map[string]string
 	}{
-		{"an ACK and a NAK", Batch{Steps: []Step{step("ACK ?", types.StringValue(r)), step("NAK ?", types.StringValue(r))}}, map[string]string{"stepIndex": "1"}},
-		{"an ACK and a structured TERM", Batch{Steps: []Step{step("ACK ?", types.StringValue(r))}, Settlements: []exec.Settlement{term}}, map[string]string{"settlementIndex": "0"}},
-		{"two structured settlements", Batch{Settlements: []exec.Settlement{ack, term}}, map[string]string{"settlementIndex": "1"}},
-		{"a CANCEL and a structured Cancel", Batch{Steps: []Step{step("CANCEL ?", types.StringValue(scheduled))}, Settlements: []exec.Settlement{ack, cancel}}, map[string]string{"settlementIndex": "1"}},
+		{"an ACK and a NAK", Batch{Steps: []Step{step("ACK $p1", types.StringValue(r)), step("NAK $p1", types.StringValue(r))}}, map[string]string{"stepIndex": "1"}},
+		{"an ACK and a TERM", Batch{Steps: []Step{step("ACK $p1", types.StringValue(r)), step("TERM $p1 REASON 'x'", types.StringValue(r))}}, map[string]string{"stepIndex": "1"}},
+		{"two CANCELs", Batch{Steps: []Step{step("CANCEL $p1", types.StringValue(scheduled)), step("ACK $p1", types.StringValue(r)), step("CANCEL $p1", types.StringValue(scheduled))}}, map[string]string{"stepIndex": "2"}},
 	} {
 		_, _, err := l.ExecuteBatch(t.Context(), c.b)
 		wantFailure(t, c.name, err, reasons.InvalidRequest, c.meta)
 	}
-}
-
-// The structured Settlements of a batch run after its statements, its
-// structured AppendBatches, and its structured Emits, and an error of one
-// has its index. A structured Cancel cancels a scheduled event as CANCEL
-// does: a batch of a Cancel alone commits. A batch with DDL takes no
-// structured Settlement.
-func TestTheStructuredSettlementsOfABatch(t *testing.T) {
-	l, w := settleEnv(t)
-	emitNamed := "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' RETURNING receipt"
-	scheduled := receiptIn(t, l, emitNamed).AsString()
-	named := Emit{Stream: "s", Type: "e", Name: "n", Visibility: exec.Visibility{Kind: bind.VisibleAfter, After: hour(t)}}
-	cancel := exec.Settlement{Action: statements.Cancel, Receipt: scheduled}
-	_, _, err := l.ExecuteBatch(t.Context(), Batch{Emits: []Emit{named}, Settlements: []exec.Settlement{cancel}})
-	wantFailure(t, "a structured Emit of a name, and a structured Cancel of the event with the name", err, reasons.NamedEventExists, map[string]string{"emitIndex": "0"})
-	for _, c := range []struct {
-		name string
-		b    Batch
-		want reasons.Error
-		meta map[string]string
-	}{
-		{"an ACK of the receipt of a scheduled event", Batch{Settlements: []exec.Settlement{{Action: statements.Ack, Receipt: scheduled}}}, reasons.ReceiptInvalid, map[string]string{"settlementIndex": "0"}},
-		{"a Cancel of the receipt of a delivery", Batch{Settlements: []exec.Settlement{cancel, {Action: statements.Cancel, Receipt: deliveryReceipt(t, w, "")}}}, reasons.ReceiptInvalid, map[string]string{"settlementIndex": "1"}},
-		{"a Cancel of an empty receipt", Batch{Settlements: []exec.Settlement{{Action: statements.Cancel}}}, reasons.ReceiptInvalid, map[string]string{"settlementIndex": "0"}},
-		{"a settlement with DDL", Batch{Steps: []Step{step("CREATE TABLE t (id INT64, PRIMARY KEY (id))")}, Settlements: []exec.Settlement{cancel}}, reasons.InvalidRequest, map[string]string{"settlementIndex": "0"}},
-	} {
-		_, _, err := l.ExecuteBatch(t.Context(), c.b)
-		wantFailure(t, c.name, err, c.want, c.meta)
-	}
-	if _, _, err := l.ExecuteBatch(t.Context(), Batch{Settlements: []exec.Settlement{cancel}}); err != nil {
-		t.Fatalf("a batch of a structured Cancel alone = %v", err)
-	}
-	if n := query(t, l, "SELECT * FROM scheduled_events(s)").Count; n != 0 {
-		t.Errorf("after the Cancel, the Stream has %d scheduled events, want none", n)
-	}
-	if res := batch(t, l, step(emitNamed)); len(res[0].Rows) != 1 {
-		t.Errorf("an EMIT of the name of the canceled event returned %v, want its receipt", res[0].Rows)
-	}
-}
-
-// hour returns the INTERVAL of one hour.
-func hour(t *testing.T) timeval.Interval {
-	t.Helper()
-	v, ok := timeval.IntervalFromMicros(60 * 60 * 1_000_000)
-	if !ok {
-		t.Fatal("no INTERVAL of one hour")
-	}
-	return v
 }

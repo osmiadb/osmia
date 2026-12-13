@@ -197,10 +197,11 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		}
 		return outcome{}, notRunForm("the expression %T", e)
 	case *syntax.Param:
-		if e.Index >= len(ev.params) {
-			return outcome{}, fmt.Errorf("the statement has %d parameters, and no parameter %d", len(ev.params), e.Index+1)
+		p, ok := paramOf(ev.params, e)
+		if !ok {
+			return outcome{}, fmt.Errorf("the statement has %d parameters, and no parameter $%s", len(ev.params), e.Name)
 		}
-		v, err := paramValue(ev.params[e.Index])
+		v, err := paramValue(p)
 		if err != nil {
 			return outcome{}, err
 		}

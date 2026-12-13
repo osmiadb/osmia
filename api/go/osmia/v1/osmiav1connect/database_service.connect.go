@@ -37,6 +37,13 @@ const (
 	DatabaseServiceSettleProcedure = "/osmia.v1.DatabaseService/Settle"
 	// DatabaseServiceControlProcedure is the procedure name of the DatabaseService's Control RPC.
 	DatabaseServiceControlProcedure = "/osmia.v1.DatabaseService/Control"
+	// DatabaseServiceExecuteCatalogTxProcedure is the procedure name of the DatabaseService's
+	// ExecuteCatalogTx RPC.
+	DatabaseServiceExecuteCatalogTxProcedure = "/osmia.v1.DatabaseService/ExecuteCatalogTx"
+	// DatabaseServiceStartJobProcedure is the procedure name of the DatabaseService's StartJob RPC.
+	DatabaseServiceStartJobProcedure = "/osmia.v1.DatabaseService/StartJob"
+	// DatabaseServiceControlJobProcedure is the procedure name of the DatabaseService's ControlJob RPC.
+	DatabaseServiceControlJobProcedure = "/osmia.v1.DatabaseService/ControlJob"
 	// DatabaseServiceGetServerInfoProcedure is the procedure name of the DatabaseService's
 	// GetServerInfo RPC.
 	DatabaseServiceGetServerInfoProcedure = "/osmia.v1.DatabaseService/GetServerInfo"
@@ -85,6 +92,27 @@ var (
 			Procedure:  DatabaseServiceControlProcedure,
 		}
 	})
+	databaseServiceExecuteCatalogTxSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("ExecuteCatalogTx"),
+			Procedure:  DatabaseServiceExecuteCatalogTxProcedure,
+		}
+	})
+	databaseServiceStartJobSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("StartJob"),
+			Procedure:  DatabaseServiceStartJobProcedure,
+		}
+	})
+	databaseServiceControlJobSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("ControlJob"),
+			Procedure:  DatabaseServiceControlJobProcedure,
+		}
+	})
 	databaseServiceGetServerInfoSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -98,7 +126,7 @@ var (
 type DatabaseServiceClient interface {
 	// Read-only query. It reads a snapshot.
 	Query(context.Context, *v1.QueryRequest) (DatabaseServiceQueryClientStream, error)
-	// Batch transaction. It commits SQL, EMIT, and transactional ACK atomically.
+	// Batch transaction. It commits its SQL steps atomically on one data shard.
 	ExecuteTx(context.Context, *v1.ExecuteTxRequest) (*v1.ExecuteTxResponse, error)
 	// Interactive transaction. It reads a snapshot and checks for conflicts at commit.
 	Transaction(context.Context) (DatabaseServiceTransactionClientStream, error)
@@ -108,6 +136,12 @@ type DatabaseServiceClient interface {
 	Settle(context.Context, *v1.SettleRequest) (*v1.SettleResponse, error)
 	// Statement for operational control. It is not a transaction. It sends exactly one statement.
 	Control(context.Context, *v1.ControlRequest) (*v1.ControlResponse, error)
+	// Catalog transaction. It commits DDL and statements of authentication atomically on the Meta Shard.
+	ExecuteCatalogTx(context.Context, *v1.ExecuteCatalogTxRequest) (*v1.ExecuteCatalogTxResponse, error)
+	// Registration of a background job. It sends exactly one START JOB statement.
+	StartJob(context.Context, *v1.StartJobRequest) (*v1.StartJobResponse, error)
+	// Change of the state of a job. It is not a transaction. It sends exactly one statement.
+	ControlJob(context.Context, *v1.ControlJobRequest) (*v1.ControlJobResponse, error)
 	// The version of the server, and the level of the features that clients can use.
 	GetServerInfo(context.Context, *v1.GetServerInfoRequest) (*v1.GetServerInfoResponse, error)
 }
@@ -215,7 +249,7 @@ func (s DatabaseServiceConsumeClientStream) Close() error {
 type DatabaseServiceHandler interface {
 	// Read-only query. It reads a snapshot.
 	Query(context.Context, *v1.QueryRequest, DatabaseServiceQueryServerStream) error
-	// Batch transaction. It commits SQL, EMIT, and transactional ACK atomically.
+	// Batch transaction. It commits its SQL steps atomically on one data shard.
 	ExecuteTx(context.Context, *v1.ExecuteTxRequest) (*v1.ExecuteTxResponse, error)
 	// Interactive transaction. It reads a snapshot and checks for conflicts at commit.
 	Transaction(context.Context, DatabaseServiceTransactionServerStream) error
@@ -225,6 +259,12 @@ type DatabaseServiceHandler interface {
 	Settle(context.Context, *v1.SettleRequest) (*v1.SettleResponse, error)
 	// Statement for operational control. It is not a transaction. It sends exactly one statement.
 	Control(context.Context, *v1.ControlRequest) (*v1.ControlResponse, error)
+	// Catalog transaction. It commits DDL and statements of authentication atomically on the Meta Shard.
+	ExecuteCatalogTx(context.Context, *v1.ExecuteCatalogTxRequest) (*v1.ExecuteCatalogTxResponse, error)
+	// Registration of a background job. It sends exactly one START JOB statement.
+	StartJob(context.Context, *v1.StartJobRequest) (*v1.StartJobResponse, error)
+	// Change of the state of a job. It is not a transaction. It sends exactly one statement.
+	ControlJob(context.Context, *v1.ControlJobRequest) (*v1.ControlJobResponse, error)
 	// The version of the server, and the level of the features that clients can use.
 	GetServerInfo(context.Context, *v1.GetServerInfoRequest) (*v1.GetServerInfoResponse, error)
 }
@@ -240,6 +280,9 @@ func RegisterDatabaseServiceHandler(server *connect.Server, svc DatabaseServiceH
 		connect.Method{Spec: databaseServiceConsumeSpec(), Handler: adapter.consume},
 		connect.Method{Spec: databaseServiceSettleSpec(), Handler: adapter.settle},
 		connect.Method{Spec: databaseServiceControlSpec(), Handler: adapter.control},
+		connect.Method{Spec: databaseServiceExecuteCatalogTxSpec(), Handler: adapter.executeCatalogTx},
+		connect.Method{Spec: databaseServiceStartJobSpec(), Handler: adapter.startJob},
+		connect.Method{Spec: databaseServiceControlJobSpec(), Handler: adapter.controlJob},
 		connect.Method{Spec: databaseServiceGetServerInfoSpec(), Handler: adapter.getServerInfo},
 	)
 }
@@ -335,6 +378,18 @@ func (UnimplementedDatabaseServiceHandler) Control(context.Context, *v1.ControlR
 	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.Control is not implemented")
 }
 
+func (UnimplementedDatabaseServiceHandler) ExecuteCatalogTx(context.Context, *v1.ExecuteCatalogTxRequest) (*v1.ExecuteCatalogTxResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.ExecuteCatalogTx is not implemented")
+}
+
+func (UnimplementedDatabaseServiceHandler) StartJob(context.Context, *v1.StartJobRequest) (*v1.StartJobResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.StartJob is not implemented")
+}
+
+func (UnimplementedDatabaseServiceHandler) ControlJob(context.Context, *v1.ControlJobRequest) (*v1.ControlJobResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.ControlJob is not implemented")
+}
+
 func (UnimplementedDatabaseServiceHandler) GetServerInfo(context.Context, *v1.GetServerInfoRequest) (*v1.GetServerInfoResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.GetServerInfo is not implemented")
 }
@@ -386,6 +441,30 @@ func (c *databaseServiceClient) Settle(ctx context.Context, req *v1.SettleReques
 func (c *databaseServiceClient) Control(ctx context.Context, req *v1.ControlRequest) (*v1.ControlResponse, error) {
 	var res v1.ControlResponse
 	if err := c.client.CallUnary(ctx, databaseServiceControlSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *databaseServiceClient) ExecuteCatalogTx(ctx context.Context, req *v1.ExecuteCatalogTxRequest) (*v1.ExecuteCatalogTxResponse, error) {
+	var res v1.ExecuteCatalogTxResponse
+	if err := c.client.CallUnary(ctx, databaseServiceExecuteCatalogTxSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *databaseServiceClient) StartJob(ctx context.Context, req *v1.StartJobRequest) (*v1.StartJobResponse, error) {
+	var res v1.StartJobResponse
+	if err := c.client.CallUnary(ctx, databaseServiceStartJobSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *databaseServiceClient) ControlJob(ctx context.Context, req *v1.ControlJobRequest) (*v1.ControlJobResponse, error) {
+	var res v1.ControlJobResponse
+	if err := c.client.CallUnary(ctx, databaseServiceControlJobSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -447,6 +526,42 @@ func (h databaseServiceHandler) control(ctx context.Context, _ connect.Spec, str
 		return err
 	}
 	res, err := h.svc.Control(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h databaseServiceHandler) executeCatalogTx(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ExecuteCatalogTxRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ExecuteCatalogTx(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h databaseServiceHandler) startJob(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.StartJobRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.StartJob(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h databaseServiceHandler) controlJob(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ControlJobRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ControlJob(ctx, &req)
 	if err != nil {
 		return err
 	}

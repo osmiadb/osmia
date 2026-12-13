@@ -24,12 +24,12 @@ var createTwinsDDL, createTwinsDML = func() ([]Step, []Step) {
 	const cols = "id INT64, s Nullable(STRING), n INT64, tags Array(STRING), u INT64, PRIMARY KEY (id)"
 	const rows = " (id, s, n, tags, u) VALUES (1, 'a', 1, ARRAY['x'], 10), (2, 'b', 2, ARRAY['x', 'y'], 20), (3, NULL, 3, ARRAY[], 30), (4, 'a', 2, ARRAY['y', 'y'], 40), (5, 'c', 1, ARRAY['z', 'x', 'y'], 50), (6, NULL, 2, ARRAY['z'], 60)"
 	return []Step{
-			step("CREATE TABLE plain (" + cols + ")"),
-			step("CREATE TABLE idx (" + cols + ", INDEX (s), INDEX (n), INDEX (tags))"),
-		}, []Step{
-			step("INSERT INTO plain" + rows),
-			step("INSERT INTO idx" + rows),
-		}
+		step("CREATE TABLE plain (" + cols + ")"),
+		step("CREATE TABLE idx (" + cols + ", INDEX (s), INDEX (n), INDEX (tags))"),
+	}, []Step{
+		step("INSERT INTO plain" + rows),
+		step("INSERT INTO idx" + rows),
+	}
 }()
 
 // A read by single-column bitmap indexes returns the exact same rows as the
@@ -119,7 +119,7 @@ func TestBitmapShortCircuitErrorPreservation(t *testing.T) {
 		t.Errorf("short-circuit guarded query returned %v, want 0 rows", got.Rows)
 	}
 	// Unguarded (TRUE branch matches rows): per-row WHERE evaluates 1 / 0 and fails.
-	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("SELECT id FROM idx WHERE n = 1 AND n = 1 / 0")}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("SELECT id FROM idx WHERE n = 1 AND n = 1 / 0")}, nil, nil)
 	var dbe *dberr.Error
 	if !errors.As(err, &dbe) || dbe.Reason() != reasons.DivisionByZero {
 		t.Errorf("unguarded 1 / 0 query = %v, want DIVISION_BY_ZERO", err)
@@ -301,14 +301,14 @@ func TestAReadByAnIndexOfATenantReadsTheRowsOfTheTenant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), x, []Step{step("INSERT INTO docs (id, s) VALUES (1, 'a'), (3, 'b'), (4, 'a')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), x, []Step{step("INSERT INTO docs (id, s) VALUES (1, 'a'), (3, 'b'), (4, 'a')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), y, []Step{step("INSERT INTO docs (id, s) VALUES (2, 'a')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), y, []Step{step("INSERT INTO docs (id, s) VALUES (2, 'a')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	const sql = "SELECT id FROM docs WHERE s = 'a' ORDER BY id"
-	res, err := l.ExecuteTx(t.Context(), x, []Step{step(sql), step("EXPLAIN " + sql)}, nil, nil)
+	res, err := executeTx(l, t.Context(), x, []Step{step(sql), step("EXPLAIN " + sql)}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -69,23 +69,23 @@ func TestEachReadOfATableChoosesItsKeyByTheRule(t *testing.T) {
 				params []*osmiav1.Value
 				want   []*osmiav1.Row
 			}{
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s = ?", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE s = ?", params: []*osmiav1.Value{nullValue()}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s = $p1", params: []*osmiav1.Value{str("a")}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE s = $p1", params: []*osmiav1.Value{nullValue()}, want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s IS NULL", want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE 'b' < s", want: rows(keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1", want: rows(keyRead("docs", "INDEX", "n", "n"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND id > 1", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1", want: rows(readOf("docs", "id"))},
 				// Priority 1 tie-break: PRIMARY KEY beats UNIQUE and bypasses bitmap index s.
-				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1 AND s = ?", params: []*osmiav1.Value{str("a")}, want: rows(readOf("docs", "id"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE id = 1 AND s = $p1", params: []*osmiav1.Value{str("a")}, want: rows(readOf("docs", "id"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 1 AND s IS NULL", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s = 'a' AND n IN (1, 2)", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n > 1 AND s = 'a'", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE id > 1 AND n IS NULL", want: rows(readOf("docs", "id"), keyRead("docs", "INDEX", "n", "n"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE n = 2 AND s >= 'a'", want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "s", "s"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE has_any(?, tags)", params: []*osmiav1.Value{arr("x", "y")}, want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
-				{sql: "EXPLAIN SELECT * FROM docs WHERE has_all(tags, ?) AND n = 2", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "tags", "tags"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has_any($p1, tags)", params: []*osmiav1.Value{arr("x", "y")}, want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
+				{sql: "EXPLAIN SELECT * FROM docs WHERE has_all(tags, $p1) AND n = 2", params: []*osmiav1.Value{arr()}, want: rows(keyRead("docs", "INDEX", "n", "n"), keyRead("docs", "INDEX", "tags", "tags"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x'] OR has(tags, 'x')", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE tags = ARRAY['x']", want: rows(readOf("docs"))},
 				{sql: "EXPLAIN SELECT * FROM docs WHERE s != 'a' AND NOT has(tags, 'x')", want: rows(keyRead("docs", "INDEX", "tags", "tags"))},
@@ -223,7 +223,7 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 				// Batch A writes a row of its own, so that its commit checks
 				// its reads.
 				log++
-				cc.a.Statements = append(cc.a.Statements, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(log)))
+				cc.a.Steps = append(cc.a.Steps, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(log)))
 				got, res := heldBatch(t, cl, control, cc.a, func() {
 					if got := cl.executeTx(t, cc.b); got.code != 0 {
 						t.Fatalf("%s: batch B = %v, want its results", cc.name, got)

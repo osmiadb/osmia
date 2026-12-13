@@ -32,9 +32,12 @@ func (c *client) checkExprs(t *testing.T, cases []exprCase, params ...*osmiav1.V
 	items := make([]string, len(cases))
 	columns := make([]*osmiav1.Column, len(cases))
 	row := make([]*osmiav1.Value, len(cases))
+	next := 0
 	for i, cs := range cases {
 		name := "v" + strconv.Itoa(i)
-		items[i] = cs.expr + " AS " + name
+		expr, n := numbered(cs.expr, next)
+		next += n
+		items[i] = expr + " AS " + name
 		columns[i] = &osmiav1.Column{Name: name, Type: cs.typ}
 		row[i] = cs.want
 	}
@@ -206,7 +209,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 				{"CAST(NULL AS UINT64) % 0", "Nullable(UINT64)", nullValue()},
 				{"abs(CAST(NULL AS FLOAT64))", "Nullable(FLOAT64)", nullValue()},
 				{"round(NULL, 2)", "Nullable(DECIMAL(38, 2))", nullValue()},
-				{"7 + ?", "Nullable(INT64)", nullValue()},
+				{"7 + $p1", "Nullable(INT64)", nullValue()},
 				{"CAST(NULL + NULL AS INT64)", "Nullable(INT64)", nullValue()},
 			}, nullValue())
 
@@ -215,7 +218,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE TABLE nums (id INT64, i Nullable(INT64), u Nullable(UINT64), d Nullable(DECIMAL(12, 2)), f Nullable(FLOAT64), "+
 				"ts Nullable(TIMESTAMP('Asia/Tokyo')), dt Nullable(DATE), iv Nullable(INTERVAL), PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO nums (id, i, u, d, f, ts, dt, iv) VALUES (1, 7, 7, 10.25, 2.5, '2026-01-15T09:00:00', '2026-01-15', '1 day'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"))
-			const selectNums = "SELECT id, -i AS a, i * CAST(? AS INT64) AS b, 2 * u AS c, d * 1.08 AS e, d * CAST(? AS DECIMAL(12, 1)) AS p, -d AS g, f / 2 AS h, ts + iv AS k, dt - iv AS m, iv * i AS n, abs(i - 10) AS o FROM nums ORDER BY id"
+			const selectNums = "SELECT id, -i AS a, i * CAST($p1 AS INT64) AS b, 2 * u AS c, d * 1.08 AS e, d * CAST($p2 AS DECIMAL(12, 1)) AS p, -d AS g, f / 2 AS h, ts + iv AS k, dt - iv AS m, iv * i AS n, abs(i - 10) AS o FROM nums ORDER BY id"
 			numsColumns := []*osmiav1.Column{
 				{Name: "id", Type: int64Type}, {Name: "a", Type: "Nullable(INT64)"}, {Name: "b", Type: "Nullable(INT64)"}, {Name: "c", Type: "Nullable(UINT64)"},
 				{Name: "e", Type: "Nullable(DECIMAL(38, 4))"}, {Name: "p", Type: "Nullable(DECIMAL(38, 3))"}, {Name: "g", Type: "Nullable(DECIMAL(12, 2))"},
@@ -238,7 +241,7 @@ func TestArithmeticGivesTheValueOfItsRule(t *testing.T) {
 			one1 := []*osmiav1.Row{values(int64Value(1))}
 			cl.checkBoth(t, "SELECT id FROM nums WHERE i * 2 > 10", nil, idColumn, one1, false)
 			cl.checkBoth(t, "SELECT id FROM nums WHERE id = 3 - 2", nil, idColumn, one1, false)
-			cl.checkBoth(t, "SELECT id FROM nums WHERE d * 2 = 20.50 AND ts + INTERVAL '1 hour' > ?", []*osmiav1.Value{timestampValue(arithInstant, 0)}, idColumn, one1, false)
+			cl.checkBoth(t, "SELECT id FROM nums WHERE d * 2 = 20.50 AND ts + INTERVAL '1 hour' > $p1", []*osmiav1.Value{timestampValue(arithInstant, 0)}, idColumn, one1, false)
 
 			// A value that a statement writes keeps the digits of the
 			// column: the quotient of / is not rounded to them.
@@ -327,7 +330,7 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				sqlStep("SELECT 1 / 0 AS n"),
 				sqlStep("SELECT 1 % 0 AS n"),
 				sqlStep("SELECT 1 / qty AS n FROM items"),
-				sqlStep("SELECT 1 % ? AS n", int64Value(0)),
+				sqlStep("SELECT 1 % $p1 AS n", int64Value(0)),
 				sqlStep("SELECT CAST(1 AS UINT64) / 0 AS n"),
 				sqlStep("SELECT CAST(1 AS UINT64) % 0 AS n"),
 				sqlStep("SELECT 1e0 / 0e0 AS n"),
@@ -366,7 +369,7 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				{"SELECT qty + CAST(1 AS UINT64) AS n FROM items", "+", nil},
 				{"SELECT 1.5 + 2 AS n", "+", nil},
 				{"SELECT qty * CAST(1 AS FLOAT64) AS n FROM items", "*", nil},
-				{"SELECT qty + ? AS n FROM items", "?", []*osmiav1.Value{decimalValue("1.5")}},
+				{"SELECT qty + $p1 AS n FROM items", "$p1", []*osmiav1.Value{decimalValue("1.5")}},
 				{"SELECT 1.5 % 1.0 AS n", "%", nil},
 				{"SELECT 1e0 % 2e0 AS n", "%", nil},
 				{"SELECT 'a' * 2 AS n", "*", nil},
@@ -378,8 +381,8 @@ func TestArithmeticFailsWithTheErrorOfItsRule(t *testing.T) {
 				{"SELECT abs(INTERVAL '1 day') AS n", "INTERVAL", nil},
 				{"SELECT round(qty, 2) AS n FROM items", "qty", nil},
 				{"SELECT round(INTERVAL '1 day', 2) AS n", "INTERVAL", nil},
-				{"SELECT round(1.5e0, ?) AS n", "?", []*osmiav1.Value{int64Value(1)}},
-				{"SELECT round(1.5, ?) AS n", "?", []*osmiav1.Value{int64Value(1)}},
+				{"SELECT round(1.5e0, $p1) AS n", "$p1", []*osmiav1.Value{int64Value(1)}},
+				{"SELECT round(1.5, $p1) AS n", "$p1", []*osmiav1.Value{int64Value(1)}},
 				{"SELECT round(1.5, 1.0) AS n", "1.0", nil},
 				{"SELECT round_half_even(1.5, NULL) AS n", "NULL", nil},
 				{"SELECT round(1.5, 1 + 1) AS n", "1 + 1", nil},

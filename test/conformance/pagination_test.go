@@ -75,7 +75,7 @@ func rowStrings(rows []*osmiav1.Row, col int) []string {
 func pageStep(sql string, pageSize uint32, token string, params ...*osmiav1.Value) *osmiav1.SqlStep {
 	return &osmiav1.SqlStep{
 		Sql:       sql,
-		Params:    params,
+		Params:    paramsOf(params...),
 		PageSize:  pageSize,
 		PageToken: token,
 	}
@@ -357,13 +357,13 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 				sqlStep("CREATE TABLE scoped (ten STRING, id INT64, v INT64, TENANT KEY (ten), PRIMARY KEY (ten, id))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO shared (id, v, tags) VALUES (1, 10, ARRAY[1]), (2, 20, ARRAY[2]), (3, 30, ARRAY[3])"))
-			cl.batchIn(t, t1, sqlStep("INSERT INTO scoped (ten, id, v) VALUES (?, 1, 100), (?, 2, 200), (?, 3, 300)", stringValue(t1), stringValue(t1), stringValue(t1)))
-			cl.batchIn(t, t2, sqlStep("INSERT INTO scoped (ten, id, v) VALUES (?, 1, 900), (?, 2, 800)", stringValue(t2), stringValue(t2)))
+			cl.batchIn(t, t1, sqlStep("INSERT INTO scoped (ten, id, v) VALUES ($p1, 1, 100), ($p2, 2, 200), ($p3, 3, 300)", stringValue(t1), stringValue(t1), stringValue(t1)))
+			cl.batchIn(t, t2, sqlStep("INSERT INTO scoped (ten, id, v) VALUES ($p1, 1, 900), ($p2, 2, 800)", stringValue(t2), stringValue(t2)))
 
 			// Shared table paginated Query with empty tenant succeeds.
 			outSh, pSh := queryPage(t, cl, &osmiav1.QueryRequest{
-				Sql:      "SELECT id, v FROM shared WHERE v >= ? ORDER BY id ASC",
-				Params:   []*osmiav1.Value{int64Value(10)},
+				Sql:      "SELECT id, v FROM shared WHERE v >= $p1 ORDER BY id ASC",
+				Params:   paramsOf(int64Value(10)),
 				PageSize: 1,
 			})
 			if outSh.code != 0 || pSh.GetNextPageToken() == "" {
@@ -374,13 +374,13 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			// Canonical equivalence: comments, whitespace, trailing semicolon,
 			// keyword/built-in casing all accept the exact same page_token.
 			equivSQLs := []string{
-				"/* lead */ select id, v from shared where v >= ? -- note\n order by id asc ;",
-				"SELECT   id,  v   FROM  shared  WHERE  v >= ?  ORDER  BY  id  ASC",
+				"/* lead */ select id, v from shared where v >= $p1 -- note\n order by id asc ;",
+				"SELECT   id,  v   FROM  shared  WHERE  v >= $p1  ORDER  BY  id  ASC",
 			}
 			for _, eq := range equivSQLs {
 				outEq, resEq := queryPage(t, cl, &osmiav1.QueryRequest{
 					Sql:       eq,
-					Params:    []*osmiav1.Value{int64Value(10)},
+					Params:    paramsOf(int64Value(10)),
 					PageSize:  1,
 					PageToken: baseTok,
 				})
@@ -394,10 +394,10 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 				name string
 				req  *osmiav1.QueryRequest
 			}{
-				{"different ORDER BY", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= ? ORDER BY id DESC", Params: []*osmiav1.Value{int64Value(10)}, PageSize: 1, PageToken: baseTok}},
-				{"different param value", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= ? ORDER BY id ASC", Params: []*osmiav1.Value{int64Value(11)}, PageSize: 1, PageToken: baseTok}},
-				{"padded base64 token", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= ? ORDER BY id ASC", Params: []*osmiav1.Value{int64Value(10)}, PageSize: 1, PageToken: baseTok + "="}},
-				{"corrupt token", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= ? ORDER BY id ASC", Params: []*osmiav1.Value{int64Value(10)}, PageSize: 1, PageToken: "not-valid-base64!!!"}},
+				{"different ORDER BY", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= $p1 ORDER BY id DESC", Params: paramsOf(int64Value(10)), PageSize: 1, PageToken: baseTok}},
+				{"different param value", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= $p1 ORDER BY id ASC", Params: paramsOf(int64Value(11)), PageSize: 1, PageToken: baseTok}},
+				{"padded base64 token", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= $p1 ORDER BY id ASC", Params: paramsOf(int64Value(10)), PageSize: 1, PageToken: baseTok + "="}},
+				{"corrupt token", &osmiav1.QueryRequest{Sql: "SELECT id, v FROM shared WHERE v >= $p1 ORDER BY id ASC", Params: paramsOf(int64Value(10)), PageSize: 1, PageToken: "not-valid-base64!!!"}},
 			}
 			for _, tc := range mismatchReqs {
 				out, _ := queryPage(t, cl, tc.req)
@@ -407,11 +407,11 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			}
 
 			// Different parameter type with same numeric value (INT64 vs UINT64) must mismatch.
-			outPT, resPT := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, CAST(? AS INT64) FROM shared ORDER BY id", Params: []*osmiav1.Value{int64Value(10)}, PageSize: 1})
+			outPT, resPT := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, CAST($p1 AS INT64) FROM shared ORDER BY id", Params: paramsOf(int64Value(10)), PageSize: 1})
 			if outPT.code != 0 || resPT.GetNextPageToken() == "" {
 				t.Fatalf("param type query page 1 failed: %+v", outPT)
 			}
-			outPTBad, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, CAST(? AS UINT64) FROM shared ORDER BY id", Params: []*osmiav1.Value{uint64Value(10)}, PageSize: 1, PageToken: resPT.GetNextPageToken()})
+			outPTBad, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT id, CAST($p1 AS UINT64) FROM shared ORDER BY id", Params: paramsOf(uint64Value(10)), PageSize: 1, PageToken: resPT.GetNextPageToken()})
 			if outPTBad.reason != "INVALID_VALUE" {
 				t.Errorf("different param type: got %+v, want INVALID_VALUE", outPTBad)
 			}
@@ -466,8 +466,8 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			}
 			for _, tc := range ineligible {
 				outTx, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
-					Tenant:     tc.tenant,
-					Statements: []*osmiav1.SqlStep{tc.step},
+					Tenant: tc.tenant,
+					Steps:  []*osmiav1.SqlStep{tc.step},
 				})
 				if outTx.reason != "INVALID_REQUEST" {
 					t.Errorf("ExecuteTx ineligible %s: got %+v, want INVALID_REQUEST", tc.name, outTx)
@@ -490,7 +490,7 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			// changed page_size or page_token with IDEMPOTENCY_KEY_REUSED.
 			idemReq := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "page-idem-key-1",
-				Statements:     []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 1, "")},
+				Steps:          []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 1, "")},
 			}
 			outIdem1, resIdem1 := cl.executeTxResponse(t, idemReq)
 			if outIdem1.code != 0 || resIdem1.GetReplayed() || resIdem1.GetResults()[0].GetNextPageToken() == "" {
@@ -508,14 +508,14 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			}
 			outReuseSize, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "page-idem-key-1",
-				Statements:     []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 2, "")},
+				Steps:          []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 2, "")},
 			})
 			if outReuseSize.reason != "IDEMPOTENCY_KEY_REUSED" {
 				t.Errorf("idempotency changed page_size: got %+v, want IDEMPOTENCY_KEY_REUSED", outReuseSize)
 			}
 			outReuseTok, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "page-idem-key-1",
-				Statements:     []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 1, resIdem1.GetResults()[0].GetNextPageToken())},
+				Steps:          []*osmiav1.SqlStep{pageStep("SELECT id FROM shared ORDER BY id", 1, resIdem1.GetResults()[0].GetNextPageToken())},
 			})
 			if outReuseTok.reason != "IDEMPOTENCY_KEY_REUSED" {
 				t.Errorf("idempotency changed page_token: got %+v, want IDEMPOTENCY_KEY_REUSED", outReuseTok)
@@ -568,7 +568,7 @@ func TestPaginationScanCutoffDeferredEvalAndPrevMemory(t *testing.T) {
 
 			// 2. 64 MiB scan cutoff including 0-matching-row cutoff.
 			// Insert 5 rows of 18 MiB each (total 90 MiB > 64 MiB); only id=5 has keep=TRUE.
-			chunk18SQL := "INSERT INTO bigt (id, keep, pad) VALUES (?, ?, (" + sqlRepeatQuery('z', 18<<20) + "))"
+			chunk18SQL := "INSERT INTO bigt (id, keep, pad) VALUES ($p1, $p2, (" + sqlRepeatQuery('z', 18<<20) + "))"
 			for i := int64(1); i <= 5; i++ {
 				cl.batch(t, sqlStep(chunk18SQL, int64Value(i), boolValue(i == 5)))
 			}
@@ -600,7 +600,7 @@ func TestPaginationScanCutoffDeferredEvalAndPrevMemory(t *testing.T) {
 			// - Reversing 3 rows (42 MiB <= 64 MiB) succeeds in ExecuteTx (no double-count!).
 			// - Reversing 5 rows (70 MiB > 64 MiB) fails with SIZE_LIMIT_EXCEEDED(statement_memory) on both Query and ExecuteTx!
 			cl.execDDL(t, sqlStep("CREATE TABLE revt (id INT64, pad STRING, PRIMARY KEY (id))"))
-			chunk7SQL := "INSERT INTO revt (id, pad) VALUES (?, (" + sqlRepeatQuery('m', 7<<20) + "))"
+			chunk7SQL := "INSERT INTO revt (id, pad) VALUES ($p1, (" + sqlRepeatQuery('m', 7<<20) + "))"
 			for i := int64(1); i <= 6; i++ {
 				cl.batch(t, sqlStep(chunk7SQL, int64Value(i)))
 			}
@@ -635,7 +635,7 @@ func TestPaginationScanCutoffDeferredEvalAndPrevMemory(t *testing.T) {
 				t.Errorf("Query prev 70 MiB = %+v, want SIZE_LIMIT_EXCEEDED(limit=statement_memory)", outPrevQ)
 			}
 			outPrevTx, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
-				Statements: []*osmiav1.SqlStep{pageStep(revSQL, 5, rF6.GetPrevPageToken())},
+				Steps: []*osmiav1.SqlStep{pageStep(revSQL, 5, rF6.GetPrevPageToken())},
 			})
 			if outPrevTx.reason != "SIZE_LIMIT_EXCEEDED" || outPrevTx.metadata["limit"] != "statement_memory" {
 				t.Errorf("ExecuteTx prev 70 MiB = %+v, want SIZE_LIMIT_EXCEEDED(limit=statement_memory)", outPrevTx)
@@ -744,7 +744,7 @@ func TestPaginationBitmapMultiIndexScanCutoff(t *testing.T) {
 			cl.execDDL(t, sqlStep(
 				"CREATE TABLE bmcut (id INT64, a INT64, b INT64, ord INT64, keep BOOL, pad STRING, PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (ord))",
 			))
-			chunk18SQL := "INSERT INTO bmcut (id, a, b, ord, keep, pad) VALUES (?, 1, 2, ?, ?, (" + sqlRepeatQuery('z', 18<<20) + "))"
+			chunk18SQL := "INSERT INTO bmcut (id, a, b, ord, keep, pad) VALUES ($p1, 1, 2, $p2, $p3, (" + sqlRepeatQuery('z', 18<<20) + "))"
 			for i := int64(1); i <= 5; i++ {
 				keep := i == 1 || i == 5
 				cl.batch(t, sqlStep(

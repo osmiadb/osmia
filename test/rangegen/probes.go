@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -652,7 +653,7 @@ func genScalarLeaf(t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand, oute
 		case 1, 2:
 			v := SeedDomains[k][r.IntN(len(SeedDomains[k]))]
 			stmt.Params = append(stmt.Params, v)
-			return fixedOp("?", v)
+			return fixedOp("$p"+strconv.Itoa(len(stmt.Params)), v)
 		case 3, 4, 5:
 			v := ProbeConstants[k][r.IntN(len(ProbeConstants[k]))]
 			return fixedOp(v.SQL(), v)
@@ -724,7 +725,7 @@ func genArrayLeaf(t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand) *Expr
 		v := StrVal(TagConstants[r.IntN(len(TagConstants))])
 		if r.IntN(4) == 0 {
 			stmt.Params = append(stmt.Params, v)
-			return fixedOp("?", v)
+			return fixedOp("$p"+strconv.Itoa(len(stmt.Params)), v)
 		}
 		return fixedOp(v.SQL(), v)
 	}
@@ -740,7 +741,7 @@ func genArrayLeaf(t *TableDef, alias string, stmt *StmtSpec, r *rand.Rand) *Expr
 		}
 		if r.IntN(4) == 0 {
 			stmt.Params = append(stmt.Params, v)
-			return fixedOp("?", v)
+			return fixedOp("$p"+strconv.Itoa(len(stmt.Params)), v)
 		}
 		return fixedOp(v.SQL(), v)
 	}

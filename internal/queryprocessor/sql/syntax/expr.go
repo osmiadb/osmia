@@ -164,8 +164,7 @@ func (p *parser) infixPrec() int {
 		case "LIKE":
 			return precRange
 		case "IN":
-			// IN is an operator only before '(', so that IN BACKGROUND
-			// can end a statement after an expression.
+			// IN is an operator only before '(', which begins its list.
 			if p.peekAt(1).kind == tLParen {
 				return precRange
 			}
@@ -422,8 +421,7 @@ func (p *parser) primary() Expr {
 		return &Literal{At: t.pos, Kind: literalKinds[t.kind], Text: t.text}
 	case tParam:
 		p.advance()
-		p.params++
-		return &Param{At: t.pos, Index: p.params - 1, Name: t.text}
+		return p.param(t)
 	case tLParen:
 		p.advance()
 		p.enter()

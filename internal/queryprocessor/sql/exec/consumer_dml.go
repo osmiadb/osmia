@@ -19,12 +19,10 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// Settlement is one settlement of a transaction, by a statement or by a
-// structured Settlement of a batch: an ACK, a NAK, or a TERM of the receipt
-// of a delivery, or a CANCEL of the receipt of a scheduled event.
-type Settlement struct {
-	// Action is statements.Ack, statements.Nak, statements.Term, or
-	// statements.Cancel.
+// settlement is one settlement of a transaction by a statement: an ACK, a
+// NAK, or a TERM of the receipt of a delivery.
+type settlement struct {
+	// Action is statements.Ack, statements.Nak, or statements.Term.
 	Action  statements.Kind
 	Receipt string
 	// HasDelay and Delay are the DELAY of a NAK, and HasReason and Reason
@@ -33,16 +31,6 @@ type Settlement struct {
 	Delay     timeval.Interval
 	HasReason bool
 	Reason    string
-}
-
-// Settle gives tx the settlement s, which takes effect at the commit: a
-// CANCEL as the statement CANCEL <receipt> cancels, and an ACK, a NAK, or a
-// TERM as the statement settles.
-func Settle(tx Txn, s Settlement) error {
-	if s.Action == statements.Cancel {
-		return cancelReceipt(tx, s.Receipt)
-	}
-	return settleReceipt(tx, s)
 }
 
 // settle runs the plan p of an ACK, a NAK, or a TERM, which settles as
@@ -56,7 +44,7 @@ func (r *run) settle(p *plan.Settle, env *bind.Env) error {
 	if receipt.IsNull() {
 		return dberr.New(reasons.InvalidValue, "the receipt is NULL; ACK, NAK, and TERM take the receipt of a delivery")
 	}
-	s := Settlement{Action: p.Action, Receipt: receipt.AsString()}
+	s := settlement{Action: p.Action, Receipt: receipt.AsString()}
 	if p.Delay != nil {
 		v, err := p.Delay.Eval(nil, env)
 		if err != nil {
@@ -91,7 +79,7 @@ func (r *run) settle(p *plan.Settle, env *bind.Env) error {
 // the settlement is the Stream of the Consumer, and neither the Stream of a
 // Consumer nor the retention of a Stream changes, so the settlement counts
 // in the writes of tx the most that it writes on that Stream.
-func settleReceipt(tx Txn, s Settlement) error {
+func settleReceipt(tx Txn, s settlement) error {
 	switch {
 	case s.HasDelay && (s.Delay.Micros() < 0 || s.Delay.Micros() > commitrequest.MaxNakDelayMicros):
 		return dberr.New(reasons.InvalidValue, "the DELAY of the NAK is outside the range from 0 to 24 hours")

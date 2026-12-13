@@ -178,7 +178,7 @@ func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 
 			res = cl.batchIn(t, "a",
 				sqlStep("INSERT INTO invoices (id, amount) VALUES (4, 40)"),
-				sqlStep("PURGE TENANT ?", stringValue("a")),
+				sqlStep("PURGE TENANT $p1", stringValue("a")),
 				sqlStep("INSERT INTO invoices (id, amount) VALUES (5, 50)"),
 				sqlStep("SELECT * FROM invoices"))
 			checkResult(t, "SELECT after PURGE TENANT and INSERT", res[3], invoicesColumns, []*osmiav1.Row{invoice("a", 5, 50)}, false)
@@ -186,7 +186,7 @@ func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 			cl.batchIn(t, "8", sqlStep("PURGE TENANT '8'"))
 			cl.failsIn(t, "b", failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("PURGE TENANT 'a'"))
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			cl.failsIn(t, "b", invalid, sqlStep("PURGE TENANT ?", nullValue()))
+			cl.failsIn(t, "b", invalid, sqlStep("PURGE TENANT $p1", nullValue()))
 			cl.failsIn(t, "b", invalid, sqlStep("PURGE TENANT 'b'"), sqlStep("PURGE TENANT 'a b'"))
 
 			check := func(cl *client) {

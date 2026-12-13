@@ -54,22 +54,22 @@ func exprScriptRequests() []txOp {
 			key:    ddlMarkerKey(10),
 		},
 		exprOpSetup: batch(
-			Step{SQL: "INSERT INTO ex (k, i, d, a, m, st, j) VALUES (?, ?, ?, ?, ?, ?, ?), (?, ?, ?, ?, ?, ?, ?)", Params: slices.Concat(row(0, 7, "2.5"), row(3, 0, "-1.0001"))},
+			Step{SQL: "INSERT INTO ex (k, i, d, a, m, st, j) VALUES ($p1, $p2, $p3, $p4, $p5, $p6, $p7), ($p8, $p9, $p10, $p11, $p12, $p13, $p14)", Params: slices.Concat(row(0, 7, "2.5"), row(3, 0, "-1.0001"))},
 			markerStep(1),
 		),
 		exprOpRead:     query(read),
-		exprOpUpdate:   batch(Step{SQL: "UPDATE ex SET i = i + 1, d = round(d * 1.5, 4), st = st WHERE k = ?", Params: []Value{Int64Value(0)}}, markerStep(2)),
-		exprOpDivision: query("SELECT k, 10 / i FROM ex WHERE k = ?", Int64Value(3)),
+		exprOpUpdate:   batch(Step{SQL: "UPDATE ex SET i = i + 1, d = round(d * 1.5, 4), st = st WHERE k = $p1", Params: []Value{Int64Value(0)}}, markerStep(2)),
+		exprOpDivision: query("SELECT k, 10 / i FROM ex WHERE k = $p1", Int64Value(3)),
 		exprOpIDs: batch(
-			Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), ?, ?, NOW()), (uuidv7(), ?, ?, NOW())", Params: []Value{Int64Value(3), Int64Value(0), Int64Value(3), Int64Value(1)}},
+			Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW()), (uuidv7(), $p3, $p4, NOW())", Params: []Value{Int64Value(3), Int64Value(0), Int64Value(3), Int64Value(1)}},
 			markerStep(3),
 		),
 		exprOpIDQuery: query(idQuery),
 		exprOpMoreIDs: batch(
-			Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), ?, ?, NOW())", Params: []Value{Int64Value(4), Int64Value(0)}},
+			Step{SQL: "INSERT INTO gen (u, m, i, t) VALUES (uuidv7(), $p1, $p2, NOW())", Params: []Value{Int64Value(4), Int64Value(0)}},
 			markerStep(4),
 		),
-		exprOpReadOnly: batch(Step{SQL: read}, Step{SQL: "SELECT k, has(a, k), length(a) FROM ex WHERE k BETWEEN ? AND ? ORDER BY k", Params: []Value{Int64Value(0), Int64Value(5)}}),
+		exprOpReadOnly: batch(Step{SQL: read}, Step{SQL: "SELECT k, has(a, k), length(a) FROM ex WHERE k BETWEEN $p1 AND $p2 ORDER BY k", Params: []Value{Int64Value(0), Int64Value(5)}}),
 	}
 }
 

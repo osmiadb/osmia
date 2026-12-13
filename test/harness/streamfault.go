@@ -58,7 +58,7 @@ func streamSeedOp() txOp {
 		method: MethodExecuteTx,
 		steps: []Step{
 			{
-				SQL:    "EMIT INTO " + keepStream + " TYPE ? PAYLOAD ?",
+				SQL:    "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2",
 				Params: []Value{StringValue(eventTypes[0]), BytesValue(payload)},
 			},
 			markerStep(streamSeedMarker),
@@ -75,7 +75,7 @@ func streamCompactCheckpointOp(seq int) txOp {
 		method: MethodExecuteTx,
 		steps: []Step{
 			{
-				SQL:    "INSERT INTO t0 (k, w, b, n) VALUES (?, ?, true, 1)",
+				SQL:    "INSERT INTO t0 (k, w, b, n) VALUES ($p1, $p2, true, 1)",
 				Params: []Value{Int64Value(key), StringValue(strings.Repeat("c", 4600))},
 			},
 			markerStep(m),

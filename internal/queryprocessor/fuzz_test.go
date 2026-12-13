@@ -119,7 +119,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		step("CREATE STREAM alerts"),
 		step("CREATE CONSUMER alerts_worker ON alerts"),
 	}
-	if _, err := proc.ExecuteTx(ctx, tenant.ID{}, ddl, nil, nil); err != nil {
+	if _, err := executeTx(proc, ctx, tenant.ID{}, ddl, nil, nil); err != nil {
 		h.close(tb)
 		tb.Fatalf("seed DDL failed: %v", err)
 	}
@@ -135,7 +135,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		tb.Fatal(err)
 	}
 
-	if _, err := proc.ExecuteTx(ctx, t1, []Step{
+	if _, err := executeTx(proc, ctx, t1, []Step{
 		step("INSERT INTO orgs (tn, id, name) VALUES ('t1', 1, 'acme')"),
 		step("INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES " +
 			"('t1', 1, 'c1', 10, '{\"a\":1,\"b\":\"hi\",\"arr\":[10,20]}', ARRAY['x','y'], STRUCT('Tokyo', 1), MAP['k' => 'v'], 1), " +
@@ -154,7 +154,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		tb.Fatalf("seed t1 data failed: %v", err)
 	}
 
-	if _, err := proc.ExecuteTx(ctx, t2, []Step{
+	if _, err := executeTx(proc, ctx, t2, []Step{
 		step("INSERT INTO orgs (tn, id, name) VALUES ('t2', 2, 'beta')"),
 		step("INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES " +
 			"('t2', 10, 'c10', 30, '{\"a\":3}', ARRAY['z'], STRUCT('Kyoto', 3), MAP['role' => 'admin'], 2)"),
@@ -166,7 +166,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		tb.Fatalf("seed t2 data failed: %v", err)
 	}
 
-	if _, err := proc.ExecuteTx(ctx, tenant.ID{}, []Step{
+	if _, err := executeTx(proc, ctx, tenant.ID{}, []Step{
 		step("INSERT INTO shared_kv (k, v) VALUES ('alpha', 10), ('beta', NULL)"),
 	}, nil, nil); err != nil {
 		h.close(tb)
@@ -613,14 +613,14 @@ func verifyPaginationWalk(
 	steps := 1
 	for curNext != "" && steps < maxFuzzPageSteps {
 		var pSink fuzzRowsSink
-		pToks, err := h.proc.QueryPage(t.Context(), tn, sql, params, pageSize, curNext, &pSink)
+		pToks, err := h.proc.QueryPage(t.Context(), tn, sql, paramsOf(params...), pageSize, curNext, &pSink)
 		assertNoInternalError(t, "QueryPage(next)", sql, err)
 		if err != nil {
 			// A deferred SELECT-list expression can fail on a later page;
 			// unpaginated Query must then also fail (non-INTERNAL).
 			if unpag == nil {
 				var uSink fuzzRowsSink
-				uErr := h.proc.Query(t.Context(), tn, sql, params, &uSink)
+				uErr := h.proc.Query(t.Context(), tn, sql, paramsOf(params...), &uSink)
 				assertNoInternalError(t, "Query(unpaginated after page err)", sql, uErr)
 				if uErr == nil {
 					t.Fatalf("QueryPage(%q, pageSize=%d) failed on page %d (%v), but unpaginated Query succeeded", sql, pageSize, steps, err)
@@ -655,7 +655,7 @@ func verifyPaginationWalk(
 	// Compare completed forward walk against unpaginated Query (pageSize == 0).
 	if unpag == nil {
 		var uSink fuzzRowsSink
-		uErr := h.proc.Query(t.Context(), tn, sql, params, &uSink)
+		uErr := h.proc.Query(t.Context(), tn, sql, paramsOf(params...), &uSink)
 		assertNoInternalError(t, "Query(unpaginated)", sql, uErr)
 		if uErr != nil {
 			if !isTxLimitError(uErr) {
@@ -682,7 +682,7 @@ func verifyPaginationWalk(
 	if steps > 1 {
 		var fullSink fuzzRowsSink
 		fullSize := uint32(len(fwdRows) + 1)
-		fullToks, fullErr := h.proc.QueryPage(t.Context(), tn, sql, params, fullSize, "", &fullSink)
+		fullToks, fullErr := h.proc.QueryPage(t.Context(), tn, sql, paramsOf(params...), fullSize, "", &fullSink)
 		assertNoInternalError(t, "QueryPage(full)", sql, fullErr)
 		if fullErr != nil {
 			if !isTxLimitError(fullErr) {
@@ -707,7 +707,7 @@ func verifyPaginationWalk(
 	bwdSteps := 1
 	for curPrev != "" && bwdSteps < maxFuzzPageSteps {
 		var bSink fuzzRowsSink
-		bToks, err := h.proc.QueryPage(t.Context(), tn, sql, params, pageSize, curPrev, &bSink)
+		bToks, err := h.proc.QueryPage(t.Context(), tn, sql, paramsOf(params...), pageSize, curPrev, &bSink)
 		assertNoInternalError(t, "QueryPage(prev)", sql, err)
 		if err != nil {
 			t.Fatalf("QueryPage(%q, pageSize=%d) backward step %d failed: %v", sql, pageSize, bwdSteps, err)
@@ -759,7 +759,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"SELECT id FROM items WHERE has_any(tags, ARRAY['x', 'z']) AND NOT has_all(tags, ARRAY['w']) ORDER BY id DESC", "t1", nil, 1, ""},
 		{"SELECT city, count(*), sum(score), min(score), max(score) FROM items GROUP BY city HAVING count(*) >= 1 ORDER BY city", "t1", nil, 0, ""},
 		{"SELECT id FROM items WHERE id IN (SELECT id FROM orgs) OR EXISTS (SELECT 1 FROM shared_kv WHERE v IS NOT NULL)", "t1", nil, 0, ""},
-		{"WITH x AS (SELECT id, score FROM items WHERE score > ?) SELECT id, CAST(score AS STRING) FROM x ORDER BY id", "t1", []byte{2, 0, 0, 0, 0, 0, 0, 0, 5}, 2, ""},
+		{"WITH x AS (SELECT id, score FROM items WHERE score > $p1) SELECT id, CAST(score AS STRING) FROM x ORDER BY id", "t1", []byte{2, 0, 0, 0, 0, 0, 0, 0, 5}, 2, ""},
 		{"SELECT id FROM items UNION ALL SELECT id FROM orgs", "t1", nil, 0, ""},
 		{"SELECT * FROM items, unnest(items.tags) AS u ORDER BY id", "t1", nil, 0, ""},
 		{"SELECT tn, id, city FROM items ORDER BY id", "", nil, 2, ""},
@@ -773,7 +773,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"SELECT * FROM system.streams ORDER BY name", "", nil, 0, ""},
 		{"SELECT * FROM system.table_tenants ORDER BY table_name, tenant", "t1", nil, 0, ""},
 		{"SELECT * FROM system.consumers", "", nil, 0, ""},
-		{"EXPLAIN SELECT id, city FROM items WHERE city = ? ORDER BY id", "t1", []byte{6, 5, 'T', 'o', 'k', 'y', 'o'}, 1, ""},
+		{"EXPLAIN SELECT id, city FROM items WHERE city = $p1 ORDER BY id", "t1", []byte{6, 5, 'T', 'o', 'k', 'y', 'o'}, 1, ""},
 		{"SELECT k, coalesce(v, 0) + 1 FROM shared_kv ORDER BY k", "", nil, 0, ""},
 		{"SELECT CASE WHEN score > 15 THEN score / 2 ELSE score * 2 END, CAST(doc->>'a' AS Nullable(INT64)) FROM items", "t1", nil, 0, ""},
 		{"SELECT id FROM items WHERE code LIKE 'c%' ESCAPE '!' AND score BETWEEN 5 AND 25 AND meta.rank IS DISTINCT FROM NULL", "t1", nil, 0, ""},
@@ -789,7 +789,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"ALTER TABLE shared_kv ADD COLUMN extra Nullable(STRING)", "", nil, 0, ""},
 		{"TRUNCATE TABLE shared_kv", "", nil, 0, ""},
 		{"PURGE TENANT 't1'", "t1", nil, 0, ""},
-		{"EMIT INTO alerts TYPE 'ping' PAYLOAD CAST(? AS BYTES) RETURNING receipt", "t1", []byte{7, 2, 'o', 'k'}, 0, ""},
+		{"EMIT INTO alerts TYPE 'ping' PAYLOAD CAST($p1 AS BYTES) RETURNING receipt", "t1", []byte{7, 2, 'o', 'k'}, 0, ""},
 
 		// Adversarial / boundary SQL and malformed tokens.
 		{"SELECT 1 / 0", "", nil, 0, ""},
@@ -799,9 +799,9 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		{"SELECT id FROM items ORDER BY id", "t1", nil, 1, "not-a-valid-token"},
 		{"SELECT id FROM items ORDER BY id", "t1", nil, 0, "token-without-page-size"},
 		{"SELECT * FROM no_such_table", "t1", nil, 0, ""},
-		{"SELECT ? + ?", "t1", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1, 6, 1, 'x'}, 0, ""},
+		{"SELECT $p1 + $p2", "t1", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1, 6, 1, 'x'}, 0, ""},
 		{"INSERT INTO items (tn, id, code, score, doc, tags, meta, attrs, org_id) VALUES ('t1', 4, 'c4', -1, '{}', ARRAY[], STRUCT('Tokyo', NULL), MAP[], NULL)", "t1", nil, 0, ""},
-		{"SELECT id FROM items WHERE id = ?", "bad tenant!", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1}, 0, ""},
+		{"SELECT id FROM items WHERE id = $p1", "bad tenant!", []byte{2, 0, 0, 0, 0, 0, 0, 0, 1}, 0, ""},
 	}
 	for _, s := range seeds {
 		f.Add(s.sql, s.tenant, s.params, s.pageSize, s.pageToken)
@@ -862,9 +862,9 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		var qErr error
 		var pageToks exec.PageTokens
 		if pageSize > 0 || pageToken != "" {
-			pageToks, qErr = h.proc.QueryPage(t.Context(), tn, sql, params, pageSize, pageToken, &qSink)
+			pageToks, qErr = h.proc.QueryPage(t.Context(), tn, sql, paramsOf(params...), pageSize, pageToken, &qSink)
 		} else {
-			qErr = h.proc.Query(t.Context(), tn, sql, params, &qSink)
+			qErr = h.proc.Query(t.Context(), tn, sql, paramsOf(params...), &qSink)
 		}
 		assertNoInternalError(t, "Query", sql, qErr)
 		if qErr == nil && !isQueryClass {
@@ -874,11 +874,11 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 		// 2. Run ExecuteTx with the identical SQL, tenant, params, and pagination.
 		txStep := Step{
 			SQL:       sql,
-			Params:    params,
+			Params:    paramsOf(params...),
 			PageSize:  pageSize,
 			PageToken: pageToken,
 		}
-		txRes, txErr := h.proc.ExecuteTx(t.Context(), tn, []Step{txStep}, nil, nil)
+		txRes, txErr := executeTx(h.proc, t.Context(), tn, []Step{txStep}, nil, nil)
 		assertNoInternalError(t, "ExecuteTx", sql, txErr)
 
 		mutated := h.log.CommittedLSN() != h.seededLSN
@@ -932,7 +932,7 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 					verifyPaginationWalk(t, h, tn, sql, params, pageSize, &qSink, pageToks, nil)
 					if len(qSink.rows) > 1 && pageToks.Next == "" && pageSize > 1 {
 						var p1Sink fuzzRowsSink
-						p1Toks, p1Err := h.proc.QueryPage(t.Context(), tn, sql, params, 1, "", &p1Sink)
+						p1Toks, p1Err := h.proc.QueryPage(t.Context(), tn, sql, paramsOf(params...), 1, "", &p1Sink)
 						assertNoInternalError(t, "QueryPage(pageSize=1)", sql, p1Err)
 						if p1Err != nil {
 							t.Fatalf("QueryPage(%q, pageSize=%d) succeeded, but pageSize=1 failed: %v", sql, pageSize, p1Err)
@@ -941,14 +941,14 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 					}
 				case pageSize == 0 && pageToken == "" && len(qSink.rows) >= 2:
 					var p1Sink fuzzRowsSink
-					p1Toks, p1Err := h.proc.QueryPage(t.Context(), tn, sql, params, 1, "", &p1Sink)
+					p1Toks, p1Err := h.proc.QueryPage(t.Context(), tn, sql, paramsOf(params...), 1, "", &p1Sink)
 					assertNoInternalError(t, "QueryPage(probe pageSize=1)", sql, p1Err)
 					if p1Err == nil {
 						verifyPaginationWalk(t, h, tn, sql, params, 1, &p1Sink, p1Toks, &qSink)
 					}
 				case pageSize > 0 && pageToken != "" && pageToks.Next != "":
 					var nextSink fuzzRowsSink
-					_, nextErr := h.proc.QueryPage(t.Context(), tn, sql, params, pageSize, pageToks.Next, &nextSink)
+					_, nextErr := h.proc.QueryPage(t.Context(), tn, sql, paramsOf(params...), pageSize, pageToks.Next, &nextSink)
 					assertNoInternalError(t, "QueryPage(next)", sql, nextErr)
 				}
 			}
@@ -1265,9 +1265,9 @@ func (c *cowMultiFuzzCluster) close(tb testing.TB) {
 
 func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 	tb.Helper()
-	_, mErr := c.query.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	_, mErr := executeTx(c.query, context.Background(), tenant.ID{}, steps, nil, nil)
 	assertNoInternalError(tb, "multi DDL", steps[0].SQL, mErr)
-	_, rErr := c.ref.inst.proc.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	_, rErr := executeTx(c.ref.inst.proc, context.Background(), tenant.ID{}, steps, nil, nil)
 	assertNoInternalError(tb, "ref DDL", steps[0].SQL, rErr)
 	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
 		tb.Fatalf("DDL %q parity mismatch: multi=%v ref=%v", steps[0].SQL, mErr, rErr)
@@ -1316,9 +1316,9 @@ func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 
 func (c *cowMultiFuzzCluster) execShared(tb testing.TB, steps ...Step) error {
 	tb.Helper()
-	mRes, mErr := c.router.global.proc.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	mRes, mErr := executeTx(c.router.global.proc, context.Background(), tenant.ID{}, steps, nil, nil)
 	assertNoInternalError(tb, "multi shared ExecuteTx", steps[0].SQL, mErr)
-	rRes, rErr := c.ref.inst.proc.ExecuteTx(context.Background(), tenant.ID{}, steps, nil, nil)
+	rRes, rErr := executeTx(c.ref.inst.proc, context.Background(), tenant.ID{}, steps, nil, nil)
 	assertNoInternalError(tb, "ref shared ExecuteTx", steps[0].SQL, rErr)
 	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
 		tb.Fatalf("shared ExecuteTx %q parity mismatch: multi=%v ref=%v", steps[0].SQL, mErr, rErr)
@@ -1349,9 +1349,9 @@ func (c *cowMultiFuzzCluster) execTenant(tb testing.TB, tnStr string, steps ...S
 		tb.Fatal(err)
 	}
 	inst := sh.(*instrumentedShard)
-	mRes, mErr := inst.proc.ExecuteTx(context.Background(), tn, steps, nil, nil)
+	mRes, mErr := executeTx(inst.proc, context.Background(), tn, steps, nil, nil)
 	assertNoInternalError(tb, "multi tenant ExecuteTx", steps[0].SQL, mErr)
-	rRes, rErr := c.ref.inst.proc.ExecuteTx(context.Background(), tn, steps, nil, nil)
+	rRes, rErr := executeTx(c.ref.inst.proc, context.Background(), tn, steps, nil, nil)
 	assertNoInternalError(tb, "ref tenant ExecuteTx", steps[0].SQL, rErr)
 	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
 		tb.Fatalf("tenant(%s) ExecuteTx %q parity mismatch: multi=%v ref=%v", tnStr, steps[0].SQL, mErr, rErr)

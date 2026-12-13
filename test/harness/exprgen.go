@@ -460,7 +460,7 @@ func (g *exprGen) param(k gkind) string {
 		}
 	}
 	g.params = append(g.params, v)
-	return "CAST(? AS " + paramSQLTypes[k] + ")"
+	return "CAST(" + mark(len(g.params)-1) + " AS " + paramSQLTypes[k] + ")"
 }
 
 // column returns an expression for the column c of exTable in an INSERT or
@@ -475,7 +475,7 @@ func (g *exprGen) column(c string, d int) string {
 		ev := exValues{r: g.r}
 		v := ev.of(c)
 		g.params = append(g.params, v)
-		return "?"
+		return mark(len(g.params) - 1)
 	case "d":
 		if g.r.IntN(4) == 0 {
 			return g.expr(gDec, d)

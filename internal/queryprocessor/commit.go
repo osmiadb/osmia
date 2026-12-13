@@ -46,10 +46,9 @@ type conflictError struct {
 // conflictFields returns the fields of the metadata of TX_CONFLICT that name
 // the read r: the object of the read, the key that it used, the columns that
 // narrow its range, and its path, as the row of EXPLAIN of the read gives
-// them, and, when b is not nil, the index of the part of the batch b that
-// made the read: stepIndex for a statement, emitIndex for a structured Emit,
-// and settlementIndex for a structured Settlement. A batch sends its parts in
-// one request, so the index tells the client which part it is. An
+// them, and, when b is not nil, the stepIndex of the statement of the batch
+// b that made the read. A batch sends its statements in one request, so the
+// index tells the client which statement it is. An
 // interactive transaction sends one statement at a time, and its errors have
 // no index: b is nil. The read of a definition has the object alone. The
 // read of an event name of a Stream has the kind of its key alone, as
@@ -57,9 +56,8 @@ type conflictError struct {
 func conflictFields(r txn.Conflicted, b *batchRun) []dberr.FieldValue {
 	var fields []dberr.FieldValue
 	if b != nil && r.InStep {
-		field, index, _ := b.part(r.Step)
-		//msgcheck:allow the value is the decimal digits of the position of the part in its batch
-		fields = append(fields, dberr.Field(field, strconv.Itoa(index)))
+		//msgcheck:allow the value is the decimal digits of the position of the statement in its batch
+		fields = append(fields, dberr.Field(reasons.MetadataStepIndex, strconv.Itoa(r.Step)))
 	}
 	if !r.Named {
 		return fields

@@ -53,6 +53,17 @@ enum Rpc {
   // The RPC Control, which runs one statement of operational control
   // outside a transaction.
   RPC_CONTROL = 4;
+  // ExecuteCatalogTx
+  // The RPC ExecuteCatalogTx, which runs DDL and statements of
+  // authentication as one transaction of the catalog.
+  RPC_EXECUTE_CATALOG_TX = 5;
+  // StartJob
+  // The RPC StartJob, which registers one background job.
+  RPC_START_JOB = 6;
+  // ControlJob
+  // The RPC ControlJob, which changes the state of one job outside a
+  // transaction.
+  RPC_CONTROL_JOB = 7;
 }
 
 // Statement is one kind of statement of SQL.

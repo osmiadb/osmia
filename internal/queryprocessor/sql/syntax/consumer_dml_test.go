@@ -11,20 +11,20 @@ func TestSettleStatements(t *testing.T) {
 	for _, tt := range []struct {
 		sql, want string
 	}{
-		{"ACK ?", "(ack ?0)"},
+		{"ACK $p1", "(ack $p1)"},
 		{"ACK ON email_worker $receipt", "(ack (on email_worker) $receipt)"},
 		{"NAK ON billing.worker $receipt DELAY INTERVAL '10 minutes' REASON 'timeout'", "(nak (on billing.worker) $receipt (delay (INTERVAL '10 minutes')) (reason 'timeout'))"},
 		{"TERM ON billing.worker $receipt REASON 'poison'", "(term (on billing.worker) $receipt (reason 'poison'))"},
 		{"ack 'abc';", "(ack 'abc')"},
-		{"ACK (SELECT receipt FROM jobs WHERE id = ?)", "(ack (subquery (query (select [receipt] (from jobs) (where (= id ?0))))))"},
-		{"NAK ?", "(nak ?0)"},
-		{"NAK ? DELAY INTERVAL '10 minutes'", "(nak ?0 (delay (INTERVAL '10 minutes')))"},
-		{"NAK ? REASON 'payment API timeout'", "(nak ?0 (reason 'payment API timeout'))"},
-		{"nak ? delay ? reason ? || 'x';", "(nak ?0 (delay ?1) (reason (|| ?2 'x')))"},
-		{"NAK ? DELAY NULL REASON NULL", "(nak ?0 (delay NULL) (reason NULL))"},
-		{"TERM ?", "(term ?0)"},
-		{"TERM ? REASON 'invalid order'", "(term ?0 (reason 'invalid order'))"},
-		{"EXPLAIN NAK ? DELAY ?", "(explain (nak ?0 (delay ?1)))"},
+		{"ACK (SELECT receipt FROM jobs WHERE id = $p1)", "(ack (subquery (query (select [receipt] (from jobs) (where (= id $p1))))))"},
+		{"NAK $p1", "(nak $p1)"},
+		{"NAK $p1 DELAY INTERVAL '10 minutes'", "(nak $p1 (delay (INTERVAL '10 minutes')))"},
+		{"NAK $p1 REASON 'payment API timeout'", "(nak $p1 (reason 'payment API timeout'))"},
+		{"nak $p1 delay $p2 reason $p3 || 'x';", "(nak $p1 (delay $p2) (reason (|| $p3 'x')))"},
+		{"NAK $p1 DELAY NULL REASON NULL", "(nak $p1 (delay NULL) (reason NULL))"},
+		{"TERM $p1", "(term $p1)"},
+		{"TERM $p1 REASON 'invalid order'", "(term $p1 (reason 'invalid order'))"},
+		{"EXPLAIN NAK $p1 DELAY $p2", "(explain (nak $p1 (delay $p2)))"},
 		// The words of the statements are not reserved: each is a name where
 		// the grammar does not expect it.
 		{"ACK ack", "(ack ack)"},
@@ -53,17 +53,17 @@ func TestSettleStatementErrors(t *testing.T) {
 		at, message string
 	}{
 		{"ACK", "", "expected an expression, found the end of the statement"},
-		{"ACK ? REASON 'x'", "REASON", "expected the end of the statement, found a name"},
-		{"ACK ? DELAY INTERVAL '1 minute'", "DELAY", "expected the end of the statement, found a name"},
-		{"ACK ?, ?", ",", "expected the end of the statement, found ','"},
+		{"ACK $p1 REASON 'x'", "REASON", "expected the end of the statement, found a name"},
+		{"ACK $p1 DELAY INTERVAL '1 minute'", "DELAY", "expected the end of the statement, found a name"},
+		{"ACK $p1, $p2", ",", "expected the end of the statement, found ','"},
 		{"NAK", "", "expected an expression, found the end of the statement"},
-		{"NAK ? DELAY", "", "expected an expression, found the end of the statement"},
-		{"NAK ? REASON", "", "expected an expression, found the end of the statement"},
-		{"NAK ? REASON 'x' DELAY ?", "DELAY", "expected the end of the statement, found a name"},
-		{"NAK ? DELAY ? DELAY ?", "DELAY", "expected the end of the statement, found a name"},
+		{"NAK $p1 DELAY", "", "expected an expression, found the end of the statement"},
+		{"NAK $p1 REASON", "", "expected an expression, found the end of the statement"},
+		{"NAK $p1 REASON 'x' DELAY $p2", "DELAY", "expected the end of the statement, found a name"},
+		{"NAK $p1 DELAY $p2 DELAY $p3", "DELAY", "expected the end of the statement, found a name"},
 		{"TERM", "", "expected an expression, found the end of the statement"},
-		{"TERM ? DELAY ?", "DELAY", "expected the end of the statement, found a name"},
-		{"TERM ? REASON ? REASON ?", "REASON", "expected the end of the statement, found a name"},
+		{"TERM $p1 DELAY $p2", "DELAY", "expected the end of the statement, found a name"},
+		{"TERM $p1 REASON $p2 REASON $p3", "REASON", "expected the end of the statement, found a name"},
 	} {
 		off := len(tt.sql)
 		if tt.at != "" {
@@ -76,14 +76,14 @@ func TestSettleStatementErrors(t *testing.T) {
 // TestSettlePositions checks the offsets of the nodes of ACK, NAK, and TERM,
 // which an error of a later stage reports in sqlOffset, and their kinds.
 func TestSettlePositions(t *testing.T) {
-	const nak = "  NAK ? DELAY 1 REASON 2"
+	const nak = "  NAK $p1 DELAY 1 REASON 2"
 	parsed, err := Parse(nak)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := parsed.Statement.(*Settle)
-	if s.Kind() != statements.Nak || s.Pos() != 2 || s.Receipt.Pos() != 6 || s.Delay.Pos() != 14 || s.Reason.Pos() != 23 {
-		t.Errorf("%q: the kind %s and the offsets %d, %d, %d, %d, want NAK and 2, 6, 14, 23", nak, s.Kind(), s.Pos(), s.Receipt.Pos(), s.Delay.Pos(), s.Reason.Pos())
+	if s.Kind() != statements.Nak || s.Pos() != 2 || s.Receipt.Pos() != 6 || s.Delay.Pos() != 16 || s.Reason.Pos() != 25 {
+		t.Errorf("%q: the kind %s and the offsets %d, %d, %d, %d, want NAK and 2, 6, 16, 25", nak, s.Kind(), s.Pos(), s.Receipt.Pos(), s.Delay.Pos(), s.Reason.Pos())
 	}
 }
 
@@ -98,8 +98,8 @@ func TestRedriveConsumerStatements(t *testing.T) {
 		{"REDRIVE FROM dead_letters(w)", "(redrive (dead-letters w))"},
 		{"REDRIVE FROM dead_letters(billing.worker) AS d WHERE d._dead_letter_reason = 'MAX_DELIVER' LIMIT 10 RETURNING d._event_id", "(redrive (dead-letters billing.worker as d) (where (= d._dead_letter_reason 'MAX_DELIVER')) (limit 10) (returning [d._event_id]))"},
 		{"redrive consumer billing.w;", "(redrive-consumer billing.w)"},
-		{"REDRIVE CONSUMER w WHERE type = 'x' AND dead_lettered_at > ? LIMIT 10", "(redrive-consumer w (where (and (= type 'x') (> dead_lettered_at ?0))) (limit 10))"},
-		{"REDRIVE CONSUMER w LIMIT ?", "(redrive-consumer w (limit ?0))"},
+		{"REDRIVE CONSUMER w WHERE type = 'x' AND dead_lettered_at > $p1 LIMIT 10", "(redrive-consumer w (where (and (= type 'x') (> dead_lettered_at $p1))) (limit 10))"},
+		{"REDRIVE CONSUMER w LIMIT $p1", "(redrive-consumer w (limit $p1))"},
 		{"REDRIVE CONSUMER w WHERE ordering_key IN (SELECT k FROM t)", "(redrive-consumer w (where (in ordering_key (query (select [k] (from t))))))"},
 		{"EXPLAIN REDRIVE CONSUMER w WHERE redrive_count = 0", "(explain (redrive-consumer w (where (= redrive_count 0))))"},
 		// REDRIVE is not reserved: it is a name where the grammar does not
@@ -119,7 +119,9 @@ func TestRedriveConsumerStatements(t *testing.T) {
 }
 
 // REDRIVE takes WHERE before LIMIT, and neither RETURNING nor IN
-// BACKGROUND. A DELETE FROM dead_letters() takes no IN BACKGROUND either.
+// BACKGROUND. A DELETE FROM dead_letters() takes no IN BACKGROUND either,
+// and no statement takes IN BACKGROUND: START JOB in front registers a job.
+// START JOB takes no statement on dead_letters().
 func TestRedriveConsumerStatementErrors(t *testing.T) {
 	for _, tt := range []struct {
 		sql, at, message string
@@ -133,6 +135,14 @@ func TestRedriveConsumerStatementErrors(t *testing.T) {
 		{"DELETE FROM dead_letters(w) WHERE a RETURNING b IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
 		{"INSERT INTO dead_letters(billing.worker) VALUES (1)", "VALUES", "expected the list of the columns that the INSERT writes, found a name; an INSERT names its columns after dead_letters()"},
 		{"INSERT INTO dead_letters(w) (a) VALUES (1) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"UPDATE t SET a = 1 IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"DELETE FROM t WHERE a = 1 IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"INSERT INTO t (a) SELECT a FROM u IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"ALTER TABLE t ADD INDEX (a) IN BACKGROUND", "IN", "expected the end of the statement, found a reserved word"},
+		{"START JOB DELETE FROM dead_letters(w)", "DELETE", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
+		{"START JOB CROSS TENANT INSERT INTO dead_letters(w) (a) SELECT a FROM u", "INSERT", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
+		{"START JOB CROSS TENANT ALTER TABLE t ADD INDEX (a)", "ALTER", "expected UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
+		{"START JOB EMIT INTO s TYPE 'a'", "EMIT", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 	} {
 		off := len(tt.sql)
 		if tt.at != "" {
@@ -149,7 +159,7 @@ func TestSeekConsumerStatements(t *testing.T) {
 		{"SEEK CONSUMER w TO EARLIEST", "(seek-consumer w earliest)"},
 		{"seek consumer billing.w to latest;", "(seek-consumer billing.w latest)"},
 		{"SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '2 hours'", "(seek-consumer w (timestamp (- (call NOW) (INTERVAL '2 hours'))))"},
-		{"SEEK CONSUMER w TO TIMESTAMP ?", "(seek-consumer w (timestamp ?0))"},
+		{"SEEK CONSUMER w TO TIMESTAMP $p1", "(seek-consumer w (timestamp $p1))"},
 		{"SEEK CONSUMER w TO SEQ 12345", "(seek-consumer w (seq 12345))"},
 		{"SEEK CONSUMER w TO SEQ (SELECT max(n) FROM t)", "(seek-consumer w (seq (subquery (query (select [(call max n)] (from t))))))"},
 		{"EXPLAIN SEEK CONSUMER w TO LATEST", "(explain (seek-consumer w latest))"},

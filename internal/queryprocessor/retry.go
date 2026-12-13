@@ -139,8 +139,7 @@ func (p *Processor) failLong(ctx context.Context, b *batchRun, limit time.Durati
 	}
 	message := fmt.Sprintf("the batch conflicted with other transactions in each of its %d runs, and its last run took %s, at or over the limit of %s for a batch that the server runs alone", b.runs, b.took, limit)
 	if read := conflictRead(b.read); read != "" && b.read.InStep {
-		_, index, kind := b.part(b.read.Step)
-		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of %s %d", read, kind, index+1)
+		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", read, b.read.Step+1)
 	} else if read != "" {
 		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
 	}
@@ -162,8 +161,7 @@ func (p *Processor) failSharedConflict(ctx context.Context, b *batchRun) error {
 	}
 	message := fmt.Sprintf("the batch conflicted with concurrent writes to a SHARED table in each of its %d serialized runs", aloneSharedRetries)
 	if read := conflictRead(b.read); read != "" && b.read.InStep {
-		_, index, kind := b.part(b.read.Step)
-		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of %s %d", read, kind, index+1)
+		message += fmt.Sprintf("; in the last run, a transaction that committed after its snapshot wrote into %s of the statement %d", read, b.read.Step+1)
 	} else if read != "" {
 		message += "; in the last run, a transaction that committed after its snapshot wrote into " + read
 	}

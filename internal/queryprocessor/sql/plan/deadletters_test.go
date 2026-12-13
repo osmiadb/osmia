@@ -160,12 +160,12 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		reads           string
 	}{
 		{sql: "REDRIVE CONSUMER w", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
-		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at >= ? AND dead_lettered_at < ? LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER public.w WHERE dead_lettered_at BETWEEN ? AND ? AND type = 'x'", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER w WHERE ? = dead_lettered_at", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at > emitted_at OR dead_lettered_at < ?", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at >= $p1 AND dead_lettered_at < $p2 LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER public.w WHERE dead_lettered_at BETWEEN $p1 AND $p2 AND type = 'x'", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER w WHERE $p1 = dead_lettered_at", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at > emitted_at OR dead_lettered_at < $p1", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
 		{sql: "REDRIVE CONSUMER w WHERE type IN (SELECT type FROM ev WHERE seq = 1)", subqueries: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (seq)"},
-		{sql: "DELETE FROM dead_letters(w) WHERE dead_lettered_at <= ? LIMIT ? RETURNING type", upper: 1, limit: true, returned: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
+		{sql: "DELETE FROM dead_letters(w) WHERE dead_lettered_at <= $p1 LIMIT $p2 RETURNING type", upper: 1, limit: true, returned: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
 		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev.seq = dead_letters.seq)", subqueries: 1, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (seq)"},
 	} {
 		p, err := dlqWriteOf(t, tn, c.sql)

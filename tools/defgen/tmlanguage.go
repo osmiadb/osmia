@@ -498,7 +498,7 @@ func buildTextMateGrammar(lists map[string]source) ([]byte, error) {
 				Patterns: []tmPattern{
 					{
 						Name:  "variable.parameter.sql",
-						Match: `\$[a-z_][a-z0-9_]*|\?`,
+						Match: `\$[a-z_][a-z0-9_]*`,
 					},
 				},
 			},

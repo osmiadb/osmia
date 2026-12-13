@@ -101,7 +101,7 @@ func TestMinCatalogVersionReturnsLeaderUnavailableWhileStartingOrStopping(t *tes
 			ctx, info := connect.NewClientContext(t.Context())
 			info.RequestHeader().Set(minCatalogVersionHeader, hdr)
 			_, err := cl.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
-				Statements: []*osmiav1.SqlStep{{Sql: "SELECT 1"}},
+				Steps: []*osmiav1.SqlStep{{Sql: "SELECT 1"}},
 			})
 			ce, ok := errors.AsType[*connect.Error](err)
 			if !ok || ce.Code() != connect.CodeUnavailable {

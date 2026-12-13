@@ -215,12 +215,11 @@ type Rows interface {
 // Column is a column of the rows of a result.
 type Column = bind.Column
 
-// Check checks that the RPC rpc can send the statement p, with params values
-// of parameters, in a transaction or a query with the tenant ID tn. It
-// returns INVALID_REQUEST when it cannot. The class of the kind of the
-// statement decides the RPCs that can send it, and whether a request with a
-// tenant ID can.
-func Check(p *syntax.Parsed, params int, rpc statements.Rpc, tn tenant.ID) error {
+// Check checks that the RPC rpc can send the statement p, in a transaction
+// or a request with the tenant ID tn. It returns INVALID_REQUEST when it
+// cannot. The class of the kind of the statement decides the RPCs that can
+// send it, and whether a request with a tenant ID can.
+func Check(p *syntax.Parsed, rpc statements.Rpc, tn tenant.ID) error {
 	kind := p.Statement.Kind()
 	class := kind.Class()
 	if !class.Sends(rpc) {
@@ -228,13 +227,7 @@ func Check(p *syntax.Parsed, params int, rpc statements.Rpc, tn tenant.ID) error
 	}
 	if _, ok := tn.Get(); ok && !class.TenantID() {
 		//msgcheck:allow the names of the kind and of its class are constants of the list of the statements, such as CREATE TABLE and DDL
-		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+"; send it in a transaction without a tenant ID")
-	}
-	if p.NamedParams {
-		return dberr.New(reasons.Unimplemented, "this server does not build named parameters")
-	}
-	if params != p.Params {
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement has %d parameters, and the request sends %d values", p.Params, params))
+		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+"; send it in a request without a tenant ID")
 	}
 	return nil
 }
@@ -253,31 +246,6 @@ func notSendable(kind statements.Kind, rpc statements.Rpc) error {
 	}
 	//msgcheck:allow the names of the kind, of its class, and of the RPCs are constants of the list of the statements, such as INSERT, Table DML, and Query
 	return dberr.New(reasons.InvalidRequest, rpc.Text()+" cannot send "+kind.Name()+", which is a statement of the class "+class.Title()+why)
-}
-
-// isDDLOrAuth reports whether class is DDL or authentication and privileges.
-func isDDLOrAuth(c statements.Class) bool {
-	return c == statements.CreateTable.Class() || c == statements.CreateRole.Class()
-}
-
-// CheckBatchMix enforces that an ExecuteTx batch does not mix DDL or
-// authentication statements with query or DML statements. hasDDL and hasData
-// track the classes seen so far across the steps of the batch.
-func CheckBatchMix(kind statements.Kind, hasDDL, hasData *bool) error {
-	if isDDLOrAuth(kind.Class()) {
-		if *hasData {
-			//msgcheck:allow kind.Name() is a constant statement name from the statement list
-			return dberr.New(reasons.InvalidRequest, "cannot mix "+kind.Name()+" with query or DML statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx")
-		}
-		*hasDDL = true
-		return nil
-	}
-	if *hasDDL {
-		//msgcheck:allow kind.Name() is a constant statement name from the statement list
-		return dberr.New(reasons.InvalidRequest, "cannot mix "+kind.Name()+" with DDL or authentication statements in one ExecuteTx; run DDL and authentication statements in a separate ExecuteTx")
-	}
-	*hasData = true
-	return nil
 }
 
 // statement is one statement as it runs: what the runs of the statement

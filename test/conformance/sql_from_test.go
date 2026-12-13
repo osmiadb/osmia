@@ -132,7 +132,7 @@ func TestUnnestAfterACommaGivesEachRowWithEachElement(t *testing.T) {
 					ordered: true,
 				},
 				{
-					sql:     "SELECT o.id, x FROM orders AS o, unnest(CAST(? AS Array(INT64))) AS x WHERE x = o.id",
+					sql:     "SELECT o.id, x FROM orders AS o, unnest(CAST($p1 AS Array(INT64))) AS x WHERE x = o.id",
 					params:  []*osmiav1.Value{arrayValue(i(2), i(3), i(4))},
 					columns: cols("id", "INT64", "x", "INT64"),
 					want:    []*osmiav1.Row{values(i(2), i(2)), values(i(3), i(3))},
@@ -314,7 +314,7 @@ func TestAReadNarrowedByASubqueryConflictsOnItsRanges(t *testing.T) {
 				// Batch A writes a row of its own, so that its commit checks
 				// its reads.
 				log++
-				cc.a.Statements = append(cc.a.Statements, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(log)))
+				cc.a.Steps = append(cc.a.Steps, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(log)))
 				got, res := heldBatch(t, cl, control, cc.a, func() {
 					if got := cl.executeTx(t, cc.b); got.code != 0 {
 						t.Fatalf("%s: batch B = %v, want its results", cc.name, got)

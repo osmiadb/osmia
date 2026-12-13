@@ -9,7 +9,6 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // The tests in this file settle deliveries in transactions: with the
@@ -86,23 +85,6 @@ func (c *client) scheduledReceipt(t *testing.T, typ, name string) string {
 	return receiptOf(t, res.GetResults()[0]).GetStringValue()
 }
 
-// The structured settlements of ExecuteTx.
-func ackSettlement(receipt string) *osmiav1.Settlement {
-	return &osmiav1.Settlement{Receipt: receipt, Action: &osmiav1.Settlement_Ack{Ack: &osmiav1.Ack{}}}
-}
-
-func nakSettlement(receipt string, delay *durationpb.Duration, reason string) *osmiav1.Settlement {
-	return &osmiav1.Settlement{Receipt: receipt, Action: &osmiav1.Settlement_Nak{Nak: &osmiav1.Nak{Delay: delay, Reason: reason}}}
-}
-
-func termSettlement(receipt, reason string) *osmiav1.Settlement {
-	return &osmiav1.Settlement{Receipt: receipt, Action: &osmiav1.Settlement_Term{Term: &osmiav1.Term{Reason: reason}}}
-}
-
-func cancelSettlement(receipt string) *osmiav1.Settlement {
-	return &osmiav1.Settlement{Receipt: receipt, Action: &osmiav1.Settlement_Cancel{Cancel: &osmiav1.Cancel{}}}
-}
-
 // wantAll fails the test unless each of got is want.
 func wantAll(t *testing.T, what string, got []string, want string) {
 	t.Helper()
@@ -134,10 +116,10 @@ func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 		cs.credit(t, 4)
 		got := byType(t, cs.take(t, 4))
 		receipt := func(typ string) *osmiav1.Value { return stringValue(got[typ].GetReceipt()) }
-		cl.emitIn(t, "", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("EMIT INTO out TYPE 'done' PAYLOAD X''"), sqlStep("ACK ?", receipt("ack")))
-		cl.batch(t, sqlStep("INSERT INTO done (id) VALUES (2)"), sqlStep("NAK ? DELAY INTERVAL '0 seconds' REASON 'retry'", receipt("nak")))
-		cl.batch(t, sqlStep("TERM ? REASON 'invalid'", receipt("term")), sqlStep("INSERT INTO done (id) VALUES (3)"))
-		cl.batchIn(t, "acme", sqlStep("ACK ?", receipt("tenant")))
+		cl.emitIn(t, "", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("EMIT INTO out TYPE 'done' PAYLOAD X''"), sqlStep("ACK $p1", receipt("ack")))
+		cl.batch(t, sqlStep("INSERT INTO done (id) VALUES (2)"), sqlStep("NAK $p1 DELAY INTERVAL '0 seconds' REASON 'retry'", receipt("nak")))
+		cl.batch(t, sqlStep("TERM $p1 REASON 'invalid'", receipt("term")), sqlStep("INSERT INTO done (id) VALUES (3)"))
+		cl.batchIn(t, "acme", sqlStep("ACK $p1", receipt("tenant")))
 		if n := cl.countOf(t, "done"); n != 3 {
 			t.Errorf("the table has %d rows after the transactions that settled, want 3", n)
 		}
@@ -153,8 +135,8 @@ func TestSettlementsCommitWithTheWritesOfTheirTransaction(t *testing.T) {
 			t.Fatalf("after the NAK, the stream got %v, want the second delivery of nak", again)
 		}
 
-		req := &osmiav1.ExecuteTxRequest{IdempotencyKey: "settle-once", Statements: []*osmiav1.SqlStep{
-			sqlStep("INSERT INTO done (id) VALUES (4)"), sqlStep("ACK ?", stringValue(again.GetReceipt())),
+		req := &osmiav1.ExecuteTxRequest{IdempotencyKey: "settle-once", Steps: []*osmiav1.SqlStep{
+			sqlStep("INSERT INTO done (id) VALUES (4)"), sqlStep("ACK $p1", stringValue(again.GetReceipt())),
 		}}
 		// A resend of an interactive transaction gets its first commit
 		// alone, and a resend of a batch the results of its statements too,
@@ -211,33 +193,33 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 			steps  []*osmiav1.SqlStep
 			want   failure
 		}{
-			{"a statement whose assert fails after an ACK", "", []*osmiav1.SqlStep{sqlStep("ACK ?", a), {Sql: "SELECT * FROM jobs", Assert: countEq(0)}}, invalid("ASSERTION_FAILED", 1)},
-			{"an ACK of NULL after an ACK", "", []*osmiav1.SqlStep{sqlStep("ACK ?", a), sqlStep("ACK NULL")}, invalid("INVALID_VALUE", 1)},
-			{"a NAK of a NULL parameter", "", []*osmiav1.SqlStep{sqlStep("NAK ?", nullValue())}, invalid("INVALID_VALUE", 0)},
+			{"a statement whose assert fails after an ACK", "", []*osmiav1.SqlStep{sqlStep("ACK $p1", a), {Sql: "SELECT * FROM jobs", Assert: countEq(0)}}, invalid("ASSERTION_FAILED", 1)},
+			{"an ACK of NULL after an ACK", "", []*osmiav1.SqlStep{sqlStep("ACK $p1", a), sqlStep("ACK NULL")}, invalid("INVALID_VALUE", 1)},
+			{"a NAK of a NULL parameter", "", []*osmiav1.SqlStep{sqlStep("NAK $p1", nullValue())}, invalid("INVALID_VALUE", 0)},
 			{"an ACK of an INT64", "", []*osmiav1.SqlStep{sqlStep("ACK 1")}, invalid("TYPE_MISMATCH", 0, "sqlOffset", "4")},
-			{"a NAK with a DELAY of a STRING", "", []*osmiav1.SqlStep{sqlStep("NAK ? DELAY '1 minute'", a)}, invalid("TYPE_MISMATCH", 0, "sqlOffset", "12")},
+			{"a NAK with a DELAY of a STRING", "", []*osmiav1.SqlStep{sqlStep("NAK $p1 DELAY '1 minute'", a)}, invalid("TYPE_MISMATCH", 0, "sqlOffset", "14")},
 			{"an ACK of a string that is no receipt", "", []*osmiav1.SqlStep{sqlStep("ACK 'receipt'")}, invalid("RECEIPT_INVALID", 0)},
-			{"an ACK of the receipt of a scheduled event", "", []*osmiav1.SqlStep{sqlStep("ACK ?", scheduled)}, invalid("RECEIPT_INVALID", 0)},
-			{"a CANCEL of the receipt of a delivery", "", []*osmiav1.SqlStep{sqlStep("CANCEL ?", a)}, invalid("RECEIPT_INVALID", 0)},
-			{"an ACK of an event of a tenant with no tenant ID", "", []*osmiav1.SqlStep{sqlStep("ACK ?", ta)}, invalid("TENANT_MISMATCH", 0)},
-			{"an ACK of an event with no tenant with a tenant ID", "acme", []*osmiav1.SqlStep{sqlStep("ACK ?", a)}, invalid("TENANT_MISMATCH", 0)},
-			{"an ACK of an event of another tenant", "other", []*osmiav1.SqlStep{sqlStep("ACK ?", ta)}, invalid("TENANT_MISMATCH", 0)},
-			{"a NAK with a DELAY of -1 microsecond", "", []*osmiav1.SqlStep{sqlStep("NAK ? DELAY ?", a, intervalValue(0, -1000))}, invalid("INVALID_VALUE", 0)},
-			{"a NAK with a DELAY of 24 hours and 1 microsecond", "", []*osmiav1.SqlStep{sqlStep("NAK ? DELAY ?", a, intervalValue(int64(nakDelayMax/time.Second), 1000))}, invalid("INVALID_VALUE", 0)},
-			{"a NAK with a REASON of 1025 bytes", "", []*osmiav1.SqlStep{sqlStep("NAK ? REASON ?", a, long)}, invalid("INVALID_VALUE", 0)},
-			{"a TERM with a REASON of 1025 bytes", "", []*osmiav1.SqlStep{sqlStep("TERM ? REASON ?", a, long)}, invalid("INVALID_VALUE", 0)},
-			{"two ACKs of one receipt", "", []*osmiav1.SqlStep{sqlStep("ACK ?", a), sqlStep("ACK ?", a)}, invalid("INVALID_REQUEST", 1)},
-			{"an ACK and a TERM of one receipt", "", []*osmiav1.SqlStep{sqlStep("ACK ?", a), sqlStep("TERM ?", a)}, invalid("INVALID_REQUEST", 1)},
+			{"an ACK of the receipt of a scheduled event", "", []*osmiav1.SqlStep{sqlStep("ACK $p1", scheduled)}, invalid("RECEIPT_INVALID", 0)},
+			{"a CANCEL of the receipt of a delivery", "", []*osmiav1.SqlStep{sqlStep("CANCEL $p1", a)}, invalid("RECEIPT_INVALID", 0)},
+			{"an ACK of an event of a tenant with no tenant ID", "", []*osmiav1.SqlStep{sqlStep("ACK $p1", ta)}, invalid("TENANT_MISMATCH", 0)},
+			{"an ACK of an event with no tenant with a tenant ID", "acme", []*osmiav1.SqlStep{sqlStep("ACK $p1", a)}, invalid("TENANT_MISMATCH", 0)},
+			{"an ACK of an event of another tenant", "other", []*osmiav1.SqlStep{sqlStep("ACK $p1", ta)}, invalid("TENANT_MISMATCH", 0)},
+			{"a NAK with a DELAY of -1 microsecond", "", []*osmiav1.SqlStep{sqlStep("NAK $p1 DELAY $p2", a, intervalValue(0, -1000))}, invalid("INVALID_VALUE", 0)},
+			{"a NAK with a DELAY of 24 hours and 1 microsecond", "", []*osmiav1.SqlStep{sqlStep("NAK $p1 DELAY $p2", a, intervalValue(int64(nakDelayMax/time.Second), 1000))}, invalid("INVALID_VALUE", 0)},
+			{"a NAK with a REASON of 1025 bytes", "", []*osmiav1.SqlStep{sqlStep("NAK $p1 REASON $p2", a, long)}, invalid("INVALID_VALUE", 0)},
+			{"a TERM with a REASON of 1025 bytes", "", []*osmiav1.SqlStep{sqlStep("TERM $p1 REASON $p2", a, long)}, invalid("INVALID_VALUE", 0)},
+			{"two ACKs of one receipt", "", []*osmiav1.SqlStep{sqlStep("ACK $p1", a), sqlStep("ACK $p1", a)}, invalid("INVALID_REQUEST", 1)},
+			{"an ACK and a TERM of one receipt", "", []*osmiav1.SqlStep{sqlStep("ACK $p1", a), sqlStep("TERM $p1", a)}, invalid("INVALID_REQUEST", 1)},
 		} {
 			checkFailure(t, f.name, cl.executeTx(t, inTenant(f.tenant, f.steps...)), f.want)
 		}
 		if r := worker.settleReasons(t, extendAction(a.GetStringValue()), extendAction(ta.GetStringValue())); !slices.Equal(r, []string{"", ""}) {
 			t.Fatalf("EXTEND of the deliveries after the transactions that failed = %q, want each in progress", r)
 		}
-		cl.batch(t, sqlStep("NAK ? DELAY ? REASON ?", a, intervalValue(int64(nakDelayMax/time.Second), 0), stringValue(strings.Repeat("r", 1024))))
-		cl.batch(t, sqlStep("NAK ? DELAY INTERVAL '0 seconds'", b))
-		cl.batch(t, sqlStep("NAK ? DELAY NULL REASON NULL", c))
-		cl.batchIn(t, "acme", sqlStep("TERM ? REASON NULL", ta))
+		cl.batch(t, sqlStep("NAK $p1 DELAY $p2 REASON $p3", a, intervalValue(int64(nakDelayMax/time.Second), 0), stringValue(strings.Repeat("r", 1024))))
+		cl.batch(t, sqlStep("NAK $p1 DELAY INTERVAL '0 seconds'", b))
+		cl.batch(t, sqlStep("NAK $p1 DELAY NULL REASON NULL", c))
+		cl.batchIn(t, "acme", sqlStep("TERM $p1 REASON NULL", ta))
 		wantAll(t, "Settle of the receipts that the transactions settled", worker.settleReasons(t,
 			ackAction(a.GetStringValue()), ackAction(b.GetStringValue()), ackAction(c.GetStringValue()), ackAction(ta.GetStringValue()),
 		), "RECEIPT_INVALID")
@@ -248,19 +230,16 @@ func TestATransactionThatFailsSettlesNothing(t *testing.T) {
 	}))
 }
 
-// The structured settlements of ExecuteTx run after its statements, its
-// appends, and its emits, each in their order, and commit with them: Ack,
-// Nak, and Term settle a delivery as ACK, NAK, and TERM do, and Cancel
-// cancels a scheduled event as CANCEL does. A batch can have settlements
-// alone. An error of a settlement has its index in settlementIndex, and a
+// The ACK, NAK, TERM, and CANCEL statements of a batch commit with its other
+// statements, in their order, and a batch can have settlements alone. An
+// error of a settlement has the index of its statement in stepIndex, and a
 // failure leaves each delivery in progress. One transaction names a receipt
-// once across its statements and its settlements. A batch with DDL takes no
-// settlement. A structured emit of a name that a scheduled event holds fails
-// before the Cancel of that event runs. A batch with an idempotency key sent
-// again settles nothing more.
-func TestTheStructuredSettlementsOfABatch(t *testing.T) {
+// once across its statements. An EMIT of a name that a scheduled event holds
+// fails before a later CANCEL of that event runs. A batch with an
+// idempotency key sent again settles nothing more.
+func TestTheSettlementStatementsOfABatch(t *testing.T) {
 	parallel(t)
-	reason := "the settlements of the request are fields of ExecuteTx, which an interactive transaction does not send"
+	reason := "the batch with an idempotency key is sent twice, and its replay is a response of ExecuteTx"
 	runScenario(t, settleScenario(AllConfigs(), BatchOnly(reason), func(t *testing.T, cl, worker *client) {
 		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_deliver = 5)"),
 			sqlStep("CREATE TABLE done (id INT64, PRIMARY KEY (id))"))
@@ -272,54 +251,46 @@ func TestTheStructuredSettlementsOfABatch(t *testing.T) {
 		cs.credit(t, 5)
 		got := byType(t, cs.take(t, 5))
 		ack, nak, term, later, tenant := got["ack"].GetReceipt(), got["nak"].GetReceipt(), got["term"].GetReceipt(), got["later"].GetReceipt(), got["tenant"].GetReceipt()
-		at := func(field string, i int) map[string]string { return map[string]string{field: strconv.Itoa(i)} }
-		emitNamed := &osmiav1.EmitMutation{Stream: "jobs", Type: "named", Name: "n", Visibility: &osmiav1.EmitMutation_VisibleAfter{VisibleAfter: durationpb.New(time.Hour)}}
+		at := func(i int) map[string]string { return map[string]string{"stepIndex": strconv.Itoa(i)} }
+		ackOf := func(r string) *osmiav1.SqlStep { return sqlStep("ACK $p1", stringValue(r)) }
+		nakOf := func(r string, delay *osmiav1.Value, reason string) *osmiav1.SqlStep {
+			return sqlStep("NAK $p1 DELAY $p2 REASON $p3", stringValue(r), delay, stringValue(reason))
+		}
+		termOf := func(r, reason string) *osmiav1.SqlStep {
+			return sqlStep("TERM $p1 REASON $p2", stringValue(r), stringValue(reason))
+		}
+		cancelOf := func(r string) *osmiav1.SqlStep { return sqlStep("CANCEL $p1", stringValue(r)) }
+		emitNamed := sqlStep("EMIT INTO jobs TYPE 'named' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'")
+		micros := func(d time.Duration) *osmiav1.Value { return intervalValue(int64(d/time.Second), int32(d%time.Second)) }
 		for _, f := range []struct {
-			name string
-			req  *osmiav1.ExecuteTxRequest
-			want failure
+			name  string
+			steps []*osmiav1.SqlStep
+			want  failure
 		}{
-			{"an ACK and a structured Nak of one receipt",
-				&osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("ACK ?", stringValue(ack))}, Settlements: []*osmiav1.Settlement{nakSettlement(ack, nil, "")}},
-				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at("settlementIndex", 0)}},
-			{"two structured settlements of one receipt",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{ackSettlement(nak), ackSettlement(ack), termSettlement(ack, "")}},
-				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at("settlementIndex", 2)}},
-			{"a CANCEL and a structured Cancel of one receipt",
-				&osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("CANCEL ?", stringValue(other))}, Settlements: []*osmiav1.Settlement{cancelSettlement(other)}},
-				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at("settlementIndex", 0)}},
-			{"a structured Emit of a name, and a structured Cancel of the event with the name",
-				&osmiav1.ExecuteTxRequest{Emits: []*osmiav1.EmitMutation{emitNamed}, Settlements: []*osmiav1.Settlement{cancelSettlement(named)}},
-				failure{connect.CodeAlreadyExists, "NAMED_EVENT_EXISTS", at("emitIndex", 0)}},
-			{"a structured Ack of the receipt of a scheduled event",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{ackSettlement(ack), ackSettlement(named)}},
-				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at("settlementIndex", 1)}},
-			{"a structured Cancel of the receipt of a delivery",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{cancelSettlement(ack)}},
-				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at("settlementIndex", 0)}},
-			{"a structured Ack of an empty receipt",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{ackSettlement("")}},
-				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at("settlementIndex", 0)}},
-			{"a structured Ack of an event of a tenant with no tenant ID",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{ackSettlement(tenant)}},
-				failure{connect.CodeInvalidArgument, "TENANT_MISMATCH", at("settlementIndex", 0)}},
-			{"a settlement with no action",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{ackSettlement(ack), {Receipt: nak}}},
-				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at("settlementIndex", 1)}},
-			{"a structured Nak with a delay of -1 microsecond",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{nakSettlement(nak, durationpb.New(-time.Microsecond), "")}},
-				failure{connect.CodeInvalidArgument, "INVALID_VALUE", at("settlementIndex", 0)}},
-			{"a structured Nak with a delay of 24 hours and 1 microsecond",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{nakSettlement(nak, durationpb.New(nakDelayMax+time.Microsecond), "")}},
-				failure{connect.CodeInvalidArgument, "INVALID_VALUE", at("settlementIndex", 0)}},
-			{"a structured Term with a reason of 1025 bytes",
-				&osmiav1.ExecuteTxRequest{Settlements: []*osmiav1.Settlement{termSettlement(term, strings.Repeat("r", 1025))}},
-				failure{connect.CodeInvalidArgument, "INVALID_VALUE", at("settlementIndex", 0)}},
-			{"a structured settlement with DDL",
-				&osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("CREATE TABLE more (id INT64, PRIMARY KEY (id))")}, Settlements: []*osmiav1.Settlement{ackSettlement(ack)}},
-				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at("settlementIndex", 0)}},
+			{"an ACK and a NAK of one receipt", []*osmiav1.SqlStep{ackOf(ack), nakOf(ack, nullValue(), "")},
+				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at(1)}},
+			{"three settlements, two of one receipt", []*osmiav1.SqlStep{ackOf(nak), ackOf(ack), termOf(ack, "")},
+				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at(2)}},
+			{"two CANCELs of one receipt", []*osmiav1.SqlStep{cancelOf(other), cancelOf(other)},
+				failure{connect.CodeInvalidArgument, "INVALID_REQUEST", at(1)}},
+			{"an EMIT of a name, and a CANCEL of the event with the name", []*osmiav1.SqlStep{emitNamed, cancelOf(named)},
+				failure{connect.CodeAlreadyExists, "NAMED_EVENT_EXISTS", at(0)}},
+			{"an ACK of the receipt of a scheduled event", []*osmiav1.SqlStep{ackOf(ack), ackOf(named)},
+				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at(1)}},
+			{"a CANCEL of the receipt of a delivery", []*osmiav1.SqlStep{cancelOf(ack)},
+				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at(0)}},
+			{"an ACK of an empty receipt", []*osmiav1.SqlStep{ackOf("")},
+				failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", at(0)}},
+			{"an ACK of an event of a tenant with no tenant ID", []*osmiav1.SqlStep{ackOf(tenant)},
+				failure{connect.CodeInvalidArgument, "TENANT_MISMATCH", at(0)}},
+			{"a NAK with a DELAY of -1 microsecond", []*osmiav1.SqlStep{nakOf(nak, micros(-time.Microsecond), "")},
+				failure{connect.CodeInvalidArgument, "INVALID_VALUE", at(0)}},
+			{"a NAK with a DELAY of 24 hours and 1 microsecond", []*osmiav1.SqlStep{nakOf(nak, micros(nakDelayMax+time.Microsecond), "")},
+				failure{connect.CodeInvalidArgument, "INVALID_VALUE", at(0)}},
+			{"a TERM with a REASON of 1025 bytes", []*osmiav1.SqlStep{termOf(term, strings.Repeat("r", 1025))},
+				failure{connect.CodeInvalidArgument, "INVALID_VALUE", at(0)}},
 		} {
-			checkFailure(t, f.name, cl.executeTx(t, f.req), f.want)
+			checkFailure(t, f.name, cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: f.steps}), f.want)
 		}
 		if r := worker.settleReasons(t, extendAction(ack), extendAction(nak), extendAction(term), extendAction(tenant)); !slices.Equal(r, []string{"", "", "", ""}) {
 			t.Fatalf("EXTEND of the deliveries after the batches that failed = %q, want each in progress", r)
@@ -327,10 +298,10 @@ func TestTheStructuredSettlementsOfABatch(t *testing.T) {
 
 		req := &osmiav1.ExecuteTxRequest{
 			IdempotencyKey: "settle-once",
-			Statements:     []*osmiav1.SqlStep{sqlStep("INSERT INTO done (id) VALUES (1)")},
-			Settlements: []*osmiav1.Settlement{
-				ackSettlement(ack), nakSettlement(nak, durationpb.New(0), "retry"), termSettlement(term, strings.Repeat("r", 1024)),
-				nakSettlement(later, durationpb.New(nakDelayMax), ""), cancelSettlement(other),
+			Steps: []*osmiav1.SqlStep{
+				sqlStep("INSERT INTO done (id) VALUES (1)"),
+				ackOf(ack), nakOf(nak, micros(0), "retry"), termOf(term, strings.Repeat("r", 1024)),
+				nakOf(later, micros(nakDelayMax), ""), cancelOf(other),
 			},
 		}
 		first, res := cl.executeTxResponse(t, req)
@@ -341,19 +312,19 @@ func TestTheStructuredSettlementsOfABatch(t *testing.T) {
 		if second.code != 0 || !res.GetReplayed() {
 			t.Errorf("the batch of the settlements sent again = %v, want the first response, replayed", second)
 		}
-		if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: "acme", Settlements: []*osmiav1.Settlement{ackSettlement(tenant)}}); got.code != 0 {
-			t.Errorf("a batch of a structured Ack alone with the tenant of the event = %v, want its commit", got)
+		if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: "acme", Steps: []*osmiav1.SqlStep{ackOf(tenant)}}); got.code != 0 {
+			t.Errorf("a batch of an ACK alone with the tenant of the event = %v, want its commit", got)
 		}
 		if n := cl.countOf(t, "done"); n != 1 {
 			t.Errorf("the table has %d rows after the batch sent twice, want 1", n)
 		}
 		if n := cl.countOf(t, "scheduled_events(jobs)"); n != 1 {
-			t.Errorf("the Stream has %d scheduled events after the Cancel, want 1: the event with the name", n)
+			t.Errorf("the Stream has %d scheduled events after the CANCEL, want 1: the event with the name", n)
 		}
 		wantAll(t, "Settle of the receipts that the batches settled", worker.settleReasons(t,
 			ackAction(ack), ackAction(nak), ackAction(term), ackAction(later), ackAction(tenant),
 		), "RECEIPT_INVALID")
-		cl.emitIn(t, "", sqlStep("CANCEL ?", stringValue(named)), sqlStep("EMIT INTO jobs TYPE 'named' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
+		cl.emitIn(t, "", sqlStep("CANCEL $p1", stringValue(named)), sqlStep("EMIT INTO jobs TYPE 'named' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
 		cs.credit(t, 1)
 		if again := cs.next(t); again.GetType() != "nak" || again.GetDeliverCount() != 2 {
 			t.Errorf("after the Nak with a delay of 0, the stream got %v, want the second delivery of nak", again)
@@ -380,7 +351,7 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 		first := cs.next(t)
 		adv(10 * time.Second)
 		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
-		got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("ACK ?", stringValue(first.GetReceipt()))))
+		got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("ACK $p1", stringValue(first.GetReceipt()))))
 		checkFailure(t, "a transaction that acks a delivery at its deadline", got, stale)
 		cs.credit(t, 1)
 		second := cs.next(t)
@@ -388,7 +359,7 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 			t.Fatalf("after ack_wait, the stream got %v, want the second delivery", second)
 		}
 		worker.settleOK(t, ackAction(second.GetReceipt()))
-		got = cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (2)"), sqlStep("TERM ?", stringValue(second.GetReceipt()))))
+		got = cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (2)"), sqlStep("TERM $p1", stringValue(second.GetReceipt()))))
 		checkFailure(t, "a transaction that terms a delivery that a worker acked", got, stale)
 		if n := cl.countOf(t, "done"); n != 0 {
 			t.Errorf("the table has %d rows after the transactions with invalid receipts, want none", n)
@@ -398,7 +369,7 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 		cs.credit(t, 1)
 		third := cs.next(t)
 		cl.execDDL(t, sqlStep("DROP CONSUMER w"))
-		got = cl.executeTx(t, inTenant("", sqlStep("NAK ?", stringValue(third.GetReceipt()))))
+		got = cl.executeTx(t, inTenant("", sqlStep("NAK $p1", stringValue(third.GetReceipt()))))
 		checkFailure(t, "a NAK of a delivery of a dropped Consumer", got, failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{"stepIndex": "0"}})
 	}))
 }
@@ -426,14 +397,14 @@ func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 		}
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("ACK ?", receipt))
+		tx.run(t, sqlStep("ACK $p1", receipt))
 		if got, _ := tx.call(t, "RollbackTx", rollbackMessage); got.code != 0 || got.response != endOfStream {
 			t.Errorf("RollbackTx = %v, want the end of the stream", got)
 		}
 		inProgress("RollbackTx")
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("ACK ?", receipt))
+		tx.run(t, sqlStep("ACK $p1", receipt))
 		if err := tx.stream.Close(); err != nil {
 			t.Fatalf("close the stream of Transaction: %v", err)
 		}
@@ -442,7 +413,7 @@ func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("SELECT * FROM done WHERE id = 1"))
-		tx.run(t, sqlStep("ACK ?", receipt))
+		tx.run(t, sqlStep("ACK $p1", receipt))
 		cl.batch(t, sqlStep("DELETE FROM done WHERE id = 1"))
 		tx.run(t, sqlStep("INSERT INTO done (id) VALUES (2)"))
 		if got := tx.commit(t); got.code != connect.CodeAborted || got.reason != "TX_CONFLICT" {
@@ -452,8 +423,8 @@ func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		emitted := tx.run(t, sqlStep("EMIT INTO jobs TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt"))
-		tx.run(t, sqlStep("CANCEL ?", receiptOf(t, emitted)))
-		tx.run(t, sqlStep("ACK ?", receipt))
+		tx.run(t, sqlStep("CANCEL $p1", receiptOf(t, emitted)))
+		tx.run(t, sqlStep("ACK $p1", receipt))
 		if got := tx.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx of an EMIT, its CANCEL, and an ACK = %v, want committed", got)
 		}

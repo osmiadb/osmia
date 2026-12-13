@@ -15,7 +15,9 @@ func TestDLQCLIAsksOnATerminal(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
 		s, g, _ := dlqCLIServer(t, c)
-		args := func(cmd string) []string { return []string{"dlq", cmd, "w", "--where", "type <> 'b1'", "--addr", s.addr} }
+		args := func(cmd string) []string {
+			return []string{"dlq", cmd, "w", "--where", "type <> 'b1'", "--addr", s.addr}
+		}
 		for _, cmd := range []string{"redrive", "delete"} {
 			for _, answer := range []string{"n\n", endOfInput} {
 				r := runOnTerminal(t, args(cmd), answer, false)

@@ -141,23 +141,20 @@ var (
 
 // The fields of the metadata, in the order of the list.
 var (
-	MetadataStepIndex       = MetadataField{1}  // stepIndex
-	MetadataAppendIndex     = MetadataField{2}  // appendIndex
-	MetadataRowIndex        = MetadataField{3}  // rowIndex
-	MetadataEmitIndex       = MetadataField{4}  // emitIndex
-	MetadataSettlementIndex = MetadataField{5}  // settlementIndex
-	MetadataObjectType      = MetadataField{6}  // objectType
-	MetadataObjectName      = MetadataField{7}  // objectName
-	MetadataConstraint      = MetadataField{8}  // constraint
-	MetadataColumn          = MetadataField{9}  // column
-	MetadataLink            = MetadataField{10} // link
-	MetadataLimit           = MetadataField{11} // limit
-	MetadataJobId           = MetadataField{12} // jobId
-	MetadataSqlOffset       = MetadataField{13} // sqlOffset
-	MetadataKeyType         = MetadataField{14} // keyType
-	MetadataKeyName         = MetadataField{15} // keyName
-	MetadataRangeColumns    = MetadataField{16} // rangeColumns
-	MetadataPath            = MetadataField{17} // path
+	MetadataStepIndex    = MetadataField{1}  // stepIndex
+	MetadataRowIndex     = MetadataField{2}  // rowIndex
+	MetadataObjectType   = MetadataField{3}  // objectType
+	MetadataObjectName   = MetadataField{4}  // objectName
+	MetadataConstraint   = MetadataField{5}  // constraint
+	MetadataColumn       = MetadataField{6}  // column
+	MetadataLink         = MetadataField{7}  // link
+	MetadataLimit        = MetadataField{8}  // limit
+	MetadataJobId        = MetadataField{9}  // jobId
+	MetadataSqlOffset    = MetadataField{10} // sqlOffset
+	MetadataKeyType      = MetadataField{11} // keyType
+	MetadataKeyName      = MetadataField{12} // keyName
+	MetadataRangeColumns = MetadataField{13} // rangeColumns
+	MetadataPath         = MetadataField{14} // path
 )
 
 type errorEntry struct {
@@ -386,10 +383,7 @@ type fieldEntry struct {
 var fieldTable = [...]fieldEntry{
 	{},
 	{name: "stepIndex"},
-	{name: "appendIndex"},
 	{name: "rowIndex"},
-	{name: "emitIndex"},
-	{name: "settlementIndex"},
 	{name: "objectType", values: []string{"SCHEMA", "TYPE", "TABLE", "STREAM", "CONSUMER", "COLUMN", "LINK", "INDEX", "CONSTRAINT", "ROLE", "TOKEN", "TOKEN_ISSUER", "JOB", "QUERY", "NODE", "SHARD"}},
 	{name: "objectName"},
 	{name: "constraint"},

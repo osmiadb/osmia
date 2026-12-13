@@ -180,8 +180,8 @@ func TestChecksPassOnNominalCompositeLinkAndSharedScript(t *testing.T) {
 		step("INSERT INTO cp (a, b, rank, w) VALUES (0, 0, 10, 'p00'), (0, 1, 20, 'p01'), (1, 0, 10, 'p10'), (1, 1, NULL, 'p11')"),
 		step("INSERT INTO cp2 (a, c, label) VALUES (0, 0, 'l00'), (0, 1, 'l01'), (1, 0, 'l10')"),
 		step("INSERT INTO cc (id, a, b, c, w) VALUES (1, 0, 0, 0, 'c1'), (2, 1, 0, 0, 'c2'), (3, 1, 1, NULL, 'c3')"),
-		step("INSERT INTO cc (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest(?) AS u(id, a, b, c, w)", ArrayValue()),
-		step("INSERT INTO cc (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest(?) AS u(id, a, b, c, w)", unnestRows),
+		step("INSERT INTO cc (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest($p1) AS u(id, a, b, c, w)", ArrayValue()),
+		step("INSERT INTO cc (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest($p1) AS u(id, a, b, c, w)", unnestRows),
 		step("INSERT INTO cc_pk (a, b, seq, w) VALUES (0, 0, 1, 'pk1')"),
 		markerStepIn("ta", 12),
 	), OK)
@@ -270,15 +270,15 @@ func TestCheckTransactionsDetectsStaleSharedRead(t *testing.T) {
 			{SQL: "CREATE TABLE sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
 			markerStep(3),
 		}},
 		{method: MethodQuery, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
 		}},
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK})
@@ -627,23 +627,23 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-				step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+				step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
 				markerStep(2),
 			}},
 			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-				step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+				step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
 				markerStepIn("ta", 3),
 			}},
 			{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{
 				{SQL: "CREATE TABLE ep2_marker (id INT64, PRIMARY KEY (id))"},
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-				step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+				step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
 				markerStep(5),
 			}},
 			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-				step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
-				step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+				step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
+				step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 			}},
 		}
 		ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK, OK})
@@ -687,20 +687,20 @@ func TestMatchTenantSharedInRejectsSkewedEpochAndCausalCycle(t *testing.T) {
 				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-				step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+				step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
 				markerStep(2),
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-				step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+				step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
 				markerStep(3),
 			}},
 			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-				step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(20)),
+				step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(20)),
 				markerStepIn("ta", 4),
 			}},
 			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-				step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
-				step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+				step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
+				step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 			}},
 		}
 		ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
@@ -944,24 +944,24 @@ func TestMatchTenantSharedInAllowsIntermediateUnrelatedShard0Commit(t *testing.T
 			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO np (id, c) VALUES (?, ?)", i(1), i(99)),
+			step("INSERT INTO np (id, c) VALUES ($p1, $p2)", i(1), i(99)),
 			markerStep(3),
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(20), i(0)),
+			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(20), i(0)),
 			markerStep(4),
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
 			markerStepIn("ta", 5),
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
-			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 		}},
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK, OK})
@@ -1011,19 +1011,19 @@ func TestNoOpMetaDDLNotTreatedAsEpochBoundary(t *testing.T) {
 			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(0), i(10)),
+			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(0), i(10)),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, key: ddlMarkerKey(3), steps: []Step{
 			{SQL: "CREATE TABLE IF NOT EXISTS sh_cfg (k INT64, v INT64, SHARED, PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
 			markerStepIn("ta", 4),
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
-			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
 		}},
 	}
 	ops, commits, shardOf, _, _, _ := runMultiScript(t, reqs, []Outcome{OK, OK, OK, OK, OK})
@@ -1067,10 +1067,10 @@ func TestReorderedReadSlotsDoesNotBreakOnOtherShardCommit(t *testing.T) {
 	}
 
 	const (
-		lsnM    logentry.LSN = 1
-		lsnDs2  logentry.LSN = 2
-		lsnDs1  logentry.LSN = 3
-		lsnG1   logentry.LSN = 4
+		lsnM   logentry.LSN = 1
+		lsnDs2 logentry.LSN = 2
+		lsnDs1 logentry.LSN = 3
+		lsnG1  logentry.LSN = 4
 	)
 	m := newTxModel()
 	m.versions["sh_cfg"] = []*tableVersion{{lsn: lsnM}, {lsn: lsnG1}}
@@ -1175,19 +1175,19 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			{SQL: "CREATE TABLE alta (k INT64, w STRING, PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v, tag) VALUES (?, ?, ?)", i(1), i(20), s("init")),
+			step("INSERT INTO sh_cfg (k, v, tag) VALUES ($p1, $p2, $p3)", i(1), i(20), s("init")),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = v + 1, tag = ? WHERE k = ?", s("t4"), i(1)),
+			step("UPDATE sh_cfg SET v = v + 1, tag = $p1 WHERE k = $p2", s("t4"), i(1)),
 			markerStep(3),
 		}},
 		{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{
 			{SQL: "ALTER TABLE alta ADD COLUMN dk3 Nullable(INT64)"},
 		}},
 		{method: MethodTransaction, tenant: "tenant-1", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, v, tag FROM sh_cfg WHERE k = ?", i(1)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(100), i(20)),
+			step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(100), i(20)),
 			markerStepIn("tenant-1", 5),
 		}},
 	}
@@ -1251,7 +1251,7 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			reqs[0],
 			reqs[1],
 			{method: MethodExecuteTx, tenant: "tenant-1", minLatestCatalog: true, steps: []Step{
-				step("INSERT INTO tn_sh_out (k, seen_v) SELECT ?, v FROM sh_cfg WHERE k = ?", i(100), i(1)),
+				step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg WHERE k = $p2", i(100), i(1)),
 				markerStepIn("tenant-1", 5),
 			}},
 			reqs[2],
@@ -1403,15 +1403,15 @@ func TestSharedLinearizeAcrossUnrelatedMetaDDL(t *testing.T) {
 			{ID: 6, Invoked: 15, Ended: 35, Outcome: OK, Request: &Request{Method: MethodTransaction, Tenant: "tenant-1"}},
 		}
 		c := &txChecker{
-			ops:       synOps,
-			lsns:      []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1},
-			commitOp:  map[logentry.LSN]int{lsnM1: 0, lsnG0: 1, lsnG1: 2, lsnM2: 3, lsnD0: 4, lsnD1: 5},
-			committed: map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnM2}, 4: {lsnD0}, 5: {lsnD1}},
-			group:     []int{-1, -1, -1, -1, -1, -1},
-			marker:    []int64{1, 2, 3, 4, 5, 6},
-			model:     newTxModel(),
+			ops:        synOps,
+			lsns:       []logentry.LSN{lsnM1, lsnG0, lsnG1, lsnM2, lsnD0, lsnD1},
+			commitOp:   map[logentry.LSN]int{lsnM1: 0, lsnG0: 1, lsnG1: 2, lsnM2: 3, lsnD0: 4, lsnD1: 5},
+			committed:  map[int][]logentry.LSN{0: {lsnM1}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnM2}, 4: {lsnD0}, 5: {lsnD1}},
+			group:      []int{-1, -1, -1, -1, -1, -1},
+			marker:     []int64{1, 2, 3, 4, 5, 6},
+			model:      newTxModel(),
 			multiShard: true,
-			metaLSNs:  []logentry.LSN{lsnM1, lsnM2},
+			metaLSNs:   []logentry.LSN{lsnM1, lsnM2},
 			shardOf: map[logentry.LSN]string{
 				lsnM1: shardmap.MetaID, lsnG0: shardmap.GlobalID, lsnG1: shardmap.GlobalID,
 				lsnM2: shardmap.MetaID, lsnD0: s1, lsnD1: s1,
@@ -1472,11 +1472,11 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v, tag) VALUES (?, ?, ?)", i(1), i(20), s("init")),
+			step("INSERT INTO sh_cfg (k, v, tag) VALUES ($p1, $p2, $p3)", i(1), i(20), s("init")),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = v + 1, tag = ? WHERE k = ?", s("t4"), i(1)),
+			step("UPDATE sh_cfg SET v = v + 1, tag = $p1 WHERE k = $p2", s("t4"), i(1)),
 			markerStep(3),
 		}},
 		{method: MethodExecuteTx, key: ddlMarkerKey(4), steps: []Step{
@@ -1510,7 +1510,7 @@ func TestSharedLinearizeNominalTypeScope(t *testing.T) {
 	// objectScope.types and block sharedCommitCandidates from crossing
 	// CREATE TYPE nom_v.
 	readCast := parseStmt("SELECT k, CAST(v AS nom_v) FROM sh_cfg WHERE k = 1")
-	readUnnest := parseStmt("SELECT u.x FROM unnest(?) AS u(x Nullable(Array(nom_v)))")
+	readUnnest := parseStmt("SELECT u.x FROM unnest($p1) AS u(x Nullable(Array(nom_v)))")
 	sm := shardmap.Default()
 	s1 := sm.ShardForTenant("tenant-1")
 	d1LSN := createTypeLSN + 1
@@ -1645,14 +1645,14 @@ func TestReorderSharedCommitsEnforcesShardCausalFloorCycle(t *testing.T) {
 		{ID: 7, Invoked: 12, Ended: 48, Outcome: OK, Request: &Request{Method: MethodTransaction}},
 	}
 	c := &txChecker{
-		ops:       ops,
-		lsns:      []logentry.LSN{lsnM0, lsnG0, lsnG1, lsnDs2, lsnM1, lsnD0, lsnD1},
-		commitOp:  map[logentry.LSN]int{lsnM0: 0, lsnG0: 1, lsnG1: 2, lsnDs2: 3, lsnM1: 4, lsnD0: 5, lsnD1: 6},
-		committed: map[int][]logentry.LSN{0: {lsnM0}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnDs2}, 4: {lsnM1}, 5: {lsnD0}, 6: {lsnD1}},
-		group:     []int{-1, -1, -1, -1, -1, -1, -1},
-		model:     newTxModel(),
+		ops:        ops,
+		lsns:       []logentry.LSN{lsnM0, lsnG0, lsnG1, lsnDs2, lsnM1, lsnD0, lsnD1},
+		commitOp:   map[logentry.LSN]int{lsnM0: 0, lsnG0: 1, lsnG1: 2, lsnDs2: 3, lsnM1: 4, lsnD0: 5, lsnD1: 6},
+		committed:  map[int][]logentry.LSN{0: {lsnM0}, 1: {lsnG0}, 2: {lsnG1}, 3: {lsnDs2}, 4: {lsnM1}, 5: {lsnD0}, 6: {lsnD1}},
+		group:      []int{-1, -1, -1, -1, -1, -1, -1},
+		model:      newTxModel(),
 		multiShard: true,
-		metaLSNs:  []logentry.LSN{lsnM0, lsnM1},
+		metaLSNs:   []logentry.LSN{lsnM0, lsnM1},
 		shardOf: map[logentry.LSN]string{
 			lsnM0: shardmap.MetaID, lsnG0: shardmap.GlobalID, lsnG1: shardmap.GlobalID,
 			lsnDs2: s2, lsnM1: shardmap.MetaID, lsnD0: s1, lsnD1: s1,
@@ -1791,21 +1791,21 @@ func TestSharedFloorLeavesOutAnUpdateOfARowThatTheCommitDoesNotRead(t *testing.T
 					{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 				}},
 				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-					step("INSERT INTO sh_cfg (k, v) VALUES (?, ?), (?, ?)", i(0), i(10), i(1), i(20)),
+					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
 					markerStep(2),
 				}},
 				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-					step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(21), i(1)),
+					step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
 					markerStep(3),
 				}},
 				{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-					step("SELECT k, v FROM sh_cfg WHERE k = ?", i(tc.readByA)),
-					step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(0)),
+					step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(tc.readByA)),
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(0)),
 					markerStepIn("ta", 4),
 				}},
 				{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-					step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
-					step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(20)),
+					step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)),
 					markerStepIn("ta", 5),
 				}},
 			}
@@ -1860,22 +1860,22 @@ func TestSharedFloorFollowsTheSendThatMadeTheCommit(t *testing.T) {
 			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?), (?, ?)", i(0), i(10), i(1), i(20)),
+			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(10), i(1), i(20)),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(21), i(1)),
+			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
 			markerStep(3),
 		}},
 		{method: MethodExecuteTx, tenant: "ta", key: "key-d", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(10)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(10)),
 			markerStepIn("ta", 4),
 		}},
 		{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(20)),
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(20)),
 			markerStepIn("ta", 5),
 		}},
 	}
@@ -1941,31 +1941,31 @@ func TestSharedFloorGoesDownThroughEachVersion(t *testing.T) {
 			{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("INSERT INTO sh_cfg (k, v) VALUES (?, ?), (?, ?)", i(0), i(0), i(1), i(20)),
+			step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2), ($p3, $p4)", i(0), i(0), i(1), i(20)),
 			markerStep(2),
 		}},
 		{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(21), i(1)),
+			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(21), i(1)),
 			markerStep(3),
 		}},
 	}
 	for u := range updates {
 		reqs = append(reqs, txOp{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-			step("UPDATE sh_cfg SET v = ? WHERE k = ?", i(int64(u+1)), i(0)),
+			step("UPDATE sh_cfg SET v = $p1 WHERE k = $p2", i(int64(u+1)), i(0)),
 			markerStep(int64(4 + u)),
 		}})
 	}
 	reqs = append(reqs,
 		txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(1), i(21)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(1), i(21)),
 			markerStepIn("ta", 100),
 		}},
 		txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-			step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(0)),
-			step("SELECT k, v FROM sh_cfg WHERE k = ?", i(1)),
-			step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(0)),
+			step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(0)),
+			step("SELECT k, v FROM sh_cfg WHERE k = $p1", i(1)),
+			step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(0)),
 			markerStepIn("ta", 101),
 		}},
 	)
@@ -2045,17 +2045,17 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 					{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, seen_v INT64, TENANT KEY (g), PRIMARY KEY (k))"},
 				}},
 				{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-					step("INSERT INTO sh_cfg (k, v) VALUES (?, ?)", i(1), i(20)),
-					step("INSERT INTO sh_b (k, v) VALUES (?, ?)", i(1), i(100)),
+					step("INSERT INTO sh_cfg (k, v) VALUES ($p1, $p2)", i(1), i(20)),
+					step("INSERT INTO sh_b (k, v) VALUES ($p1, $p2)", i(1), i(100)),
 					markerStep(2),
 				}},
 				{method: MethodExecuteTx, key: ddlMarkerKey(3), minLatestCatalog: true, steps: []Step{
 					{SQL: "ALTER TABLE sh_cfg RENAME TO sh_cfg2"},
 				}},
 			}
-			g := []Step{step("UPDATE sh_b SET v = ? WHERE k = ?", i(101), i(1)), markerStep(4)}
+			g := []Step{step("UPDATE sh_b SET v = $p1 WHERE k = $p2", i(101), i(1)), markerStep(4)}
 			if !h.m2 {
-				g = slices.Insert(g, 0, step("UPDATE sh_cfg2 SET v = ? WHERE k = ?", i(21), i(1)))
+				g = slices.Insert(g, 0, step("UPDATE sh_cfg2 SET v = $p1 WHERE k = $p2", i(21), i(1)))
 			}
 			reqs = append(reqs, txOp{method: MethodExecuteTx, minLatestCatalog: true, steps: g})
 			if h.m2 {
@@ -2065,13 +2065,13 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 			}
 			reqs = append(reqs,
 				txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-					step("INSERT INTO tn_sh_out (k, seen_v) SELECT ?, v FROM sh_cfg2 WHERE k = ?", i(1), i(1)),
+					step("INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg2 WHERE k = $p2", i(1), i(1)),
 					markerStepIn("ta", 6),
 				}},
 				txOp{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-					step("SELECT k, seen_v FROM tn_sh_out WHERE k = ?", i(1)),
-					step("SELECT k, v FROM sh_b WHERE k = ?", i(1)),
-					step("INSERT INTO tn_sh_out (k, seen_v) VALUES (?, ?)", i(2), i(100)),
+					step("SELECT k, seen_v FROM tn_sh_out WHERE k = $p1", i(1)),
+					step("SELECT k, v FROM sh_b WHERE k = $p1", i(1)),
+					step("INSERT INTO tn_sh_out (k, seen_v) VALUES ($p1, $p2)", i(2), i(100)),
 					markerStepIn("ta", 7),
 				}},
 			)
@@ -2099,7 +2099,7 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 					hist := slices.Clone(ops)
 					req := *hist[d].Request
 					req.Steps = slices.Clone(req.Steps)
-					req.Steps[0].SQL = "INSERT INTO tn_sh_out (k, seen_v) SELECT ?, v FROM sh_cfg WHERE k = ?"
+					req.Steps[0].SQL = "INSERT INTO tn_sh_out (k, seen_v) SELECT $p1, v FROM sh_cfg WHERE k = $p2"
 					hist[d].Request = &req
 					hist[d].Invoked, hist[d2].Invoked = hist[g1].Ended, hist[g1].Ended
 					res := hist[d2].Response.Results

@@ -79,7 +79,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 
 	// 1. Before any SHARED table exists, a tenanted interactive Transaction
 	// must NOT pin a Shard 0 snapshot.
-	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE items (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE items: %v", err)
@@ -98,12 +98,12 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 
 	// 2. Create a SHARED table. Now a tenanted interactive Transaction pins a
 	// Shard 0 snapshot at Begin and releases it on end.
-	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("CREATE TABLE plans: %v", err)
 	}
-	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "INSERT INTO plans (id, lim) VALUES (1, 100)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("INSERT plans: %v", err)
@@ -135,7 +135,7 @@ func TestSharedTablesZeroOverheadSnapshotPinningAndExpiry(t *testing.T) {
 			t.Fatalf("vc.Advance: %v", err)
 		}
 		// Commit on Shard 0 triggers Shard 0 snapshot expiry watcher.
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "UPDATE plans SET lim = 200 WHERE id = 1"},
 		}, nil, nil); err != nil {
 			t.Fatalf("Shard 0 UPDATE: %v", err)
@@ -158,13 +158,13 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
 	tnA, _, _, _ := distinctShardTenants(t)
 
-	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "CREATE TABLE plans (id INT64, name STRING, lim INT64, SHARED, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE orders (tn STRING, id INT64, note STRING, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil); err != nil {
 		t.Fatalf("DDL: %v", err)
 	}
-	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "INSERT INTO plans (id, name, lim) VALUES (1, 'pro', 50)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("INSERT plans: %v", err)
@@ -210,7 +210,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "CREATE TABLE unrelated (id INT64, PRIMARY KEY (id))"},
 		}, nil, nil); err != nil {
 			return queryprocessor.Rollback, err
@@ -228,7 +228,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT lim FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "ALTER TABLE plans DROP COLUMN lim"},
 		}, nil, nil); err != nil {
 			return queryprocessor.Rollback, err
@@ -249,7 +249,7 @@ func TestSharedHistoryFloorEvictionAndSchemaChangeConflicts(t *testing.T) {
 		if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT name FROM plans WHERE id = 1"}); err != nil {
 			return queryprocessor.Rollback, err
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 			{SQL: "DROP TABLE plans"},
 		}, nil, nil); err != nil {
 			return queryprocessor.Rollback, err
@@ -270,14 +270,14 @@ func TestSharedCatalogSkewAlignmentAndMinCatalogVersion(t *testing.T) {
 	n, p := openTestNode(t, clock.Real{})
 	tnA, _, shardA, _ := distinctShardTenants(t)
 
-	_, meta, err := p.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	_, meta, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 		{SQL: "CREATE TABLE plans (id INT64, name STRING, SHARED, PRIMARY KEY (id))"},
 		{SQL: "CREATE TABLE tasks (tn STRING, id INT64, plan_id INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
 	}, nil, nil)
 	if err != nil {
 		t.Fatalf("DDL: %v", err)
 	}
-	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	if _, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "INSERT INTO plans (id, name) VALUES (1, 'v1')"},
 	}, nil, nil); err != nil {
 		t.Fatalf("INSERT plans: %v", err)
@@ -285,7 +285,7 @@ func TestSharedCatalogSkewAlignmentAndMinCatalogVersion(t *testing.T) {
 
 	// Advance catalog on Meta and sync ONLY shardA (leaving shard_0 lagging)
 	// before a tenanted Query with min_catalog_version.
-	_, meta2, err := p.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	_, meta2, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 		{SQL: "ALTER TABLE plans ADD COLUMN tier STRING DEFAULT 'free'"},
 	}, nil, nil)
 	if err != nil {
@@ -315,7 +315,7 @@ func TestSharedCatalogSkewAlignmentAndMinCatalogVersion(t *testing.T) {
 
 	// Now advance catalog again and sync ONLY shard_0 (leaving shardA lagging)
 	// before a tenanted ExecuteTx reading plans and writing tasks.
-	_, meta3, err := p.ExecuteTxMeta(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	_, meta3, err := p.ExecuteCatalogTx(t.Context(), []queryprocessor.Step{
 		{SQL: "ALTER TABLE plans ADD COLUMN active BOOL DEFAULT TRUE"},
 	}, nil, nil)
 	if err != nil {
@@ -324,7 +324,7 @@ func TestSharedCatalogSkewAlignmentAndMinCatalogVersion(t *testing.T) {
 	if err := n.syncer.SyncShardsTo(t.Context(), meta3.CatalogVersion, n.global.id); err != nil {
 		t.Fatalf("SyncShardsTo(shard_0): %v", err)
 	}
-	res, err := p.ExecuteTx(t.Context(), tnA, []queryprocessor.Step{
+	res, err := executeTx(p, t.Context(), tnA, []queryprocessor.Step{
 		{SQL: "SELECT active FROM plans WHERE id = 1"},
 		{SQL: "INSERT INTO tasks (id, plan_id) VALUES (1, 1)"},
 	}, nil, nil)

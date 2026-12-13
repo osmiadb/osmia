@@ -102,7 +102,7 @@ func TestTheRangeOfTheFirstItemFollowsWhere(t *testing.T) {
 		sql  string
 		want []string
 	}{
-		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x WHERE u.id = ?", []string{"TABLE public.u PRIMARY_KEY (id)"}},
+		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x WHERE u.id = $p1", []string{"TABLE public.u PRIMARY_KEY (id)"}},
 		{"SELECT * FROM u, unnest(ARRAY[u.a]) AS x WHERE u.id = x", []string{"TABLE public.u PRIMARY_KEY ()"}},
 		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = 1 AND t.b > 'x' AND x = 2", []string{"TABLE public.t PRIMARY_KEY (a, b)"}},
 		{"SELECT * FROM t, unnest(ARRAY[t.c]) AS x WHERE t.a = x OR t.a = 1", []string{"TABLE public.t PRIMARY_KEY ()"}},

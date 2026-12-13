@@ -187,12 +187,12 @@ func TestTheRangeOfIntervalHoldsBothEnds(t *testing.T) {
 				values(intervalValue(-315576000000, 0)), values(intervalValue(-315575913600, 0)),
 				values(intervalValue(315575913600, 0)), values(intervalValue(315576000000, 0)),
 			}, true)
-			cl.checkBoth(t, "SELECT INTERVAL '3652500 days' AS a, CAST('-315576000000 seconds' AS INTERVAL) AS b, CAST(? AS INTERVAL) AS c", []*osmiav1.Value{intervalValue(-315575999999, -999999000)},
+			cl.checkBoth(t, "SELECT INTERVAL '3652500 days' AS a, CAST('-315576000000 seconds' AS INTERVAL) AS b, CAST($p1 AS INTERVAL) AS c", []*osmiav1.Value{intervalValue(-315575999999, -999999000)},
 				[]*osmiav1.Column{{Name: "a", Type: "INTERVAL"}, {Name: "b", Type: "INTERVAL"}, {Name: "c", Type: "INTERVAL"}},
 				[]*osmiav1.Row{values(intervalValue(315576000000, 0), intervalValue(-315576000000, 0), intervalValue(-315575999999, -999999000))}, true)
 			outOfRange := failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}
 			for _, v := range []*osmiav1.Value{intervalValue(315576000000, 1000), intervalValue(-315576000000, -1000)} {
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("INSERT INTO spans (k) VALUES (?)", v)}})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("INSERT INTO spans (k) VALUES ($p1)", v)}})
 				if got.code != outOfRange.code || got.reason != outOfRange.reason {
 					t.Errorf("an INTERVAL parameter one microsecond past an end: %v, want VALUE_OUT_OF_RANGE", got)
 				}
@@ -209,6 +209,6 @@ func TestTheRangeOfIntervalHoldsBothEnds(t *testing.T) {
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep("CREATE TABLE spans (k INTERVAL, PRIMARY KEY (k))"))
-		admin.batch(t, sqlStep("INSERT INTO spans (k) VALUES (?), (?), (INTERVAL '-3652499 days'), ('3652499 days')", intervalValue(315576000000, 0), intervalValue(-315576000000, 0)))
+		admin.batch(t, sqlStep("INSERT INTO spans (k) VALUES ($p1), ($p2), (INTERVAL '-3652499 days'), ('3652499 days')", intervalValue(315576000000, 0), intervalValue(-315576000000, 0)))
 	})
 }

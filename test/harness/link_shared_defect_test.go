@@ -91,7 +91,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 			method:           MethodExecuteTx,
 			minLatestCatalog: true,
 			steps: []Step{
-				step("UPDATE sh_cfg SET v = ?, tag = ?, w = ? WHERE k = ?", i(20), s("v2"), s("s0"), i(0)),
+				step("UPDATE sh_cfg SET v = $p1, tag = $p2, w = $p3 WHERE k = $p4", i(20), s("v2"), s("s0"), i(0)),
 				markerStep(3),
 			},
 		}
@@ -100,7 +100,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 			tenant:           "ta",
 			minLatestCatalog: true,
 			steps: []Step{
-				step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES (?, ?, ?, ?)", i(99), i(0), i(20), s("barrier")),
+				step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)", i(99), i(0), i(20), s("barrier")),
 				markerStepIn("ta", 4),
 			},
 		}
@@ -109,7 +109,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 			method:           MethodTransaction,
 			tenant:           "ta",
 			minLatestCatalog: true,
-			steps:            []Step{step("SELECT k, v, tag FROM sh_cfg WHERE k = ?", i(0))},
+			steps:            []Step{step("SELECT k, v, tag FROM sh_cfg WHERE k = $p1", i(0))},
 			between:          &updOnShard0,
 			betweenMore:      []txOp{barrier},
 			decide: func(res []StepResult) ([]Step, bool) {
@@ -118,7 +118,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 					seenV = i(*res[0].Rows[0][1].Int64)
 				}
 				return []Step{
-					step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES (?, ?, ?, ?)", i(1), i(0), seenV, s("stale")),
+					step("INSERT INTO tn_sh_out (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)", i(1), i(0), seenV, s("stale")),
 					markerStepIn("ta", 5),
 				}, false
 			},
@@ -132,7 +132,7 @@ func TestDefectShard0SharedOCCBypassed(t *testing.T) {
 				{SQL: "CREATE TABLE tn_sh_out (g STRING, k INT64, cfg_k INT64, seen_v INT64, w STRING, TENANT KEY (g), PRIMARY KEY (k))"},
 			}},
 			{method: MethodExecuteTx, minLatestCatalog: true, steps: []Step{
-				step("INSERT INTO sh_cfg (k, v, tag, w) VALUES (?, ?, ?, ?)", i(0), i(10), s("v1"), s("setup")),
+				step("INSERT INTO sh_cfg (k, v, tag, w) VALUES ($p1, $p2, $p3, $p4)", i(0), i(10), s("v1"), s("setup")),
 				markerStep(2),
 			}},
 			straddle,
@@ -198,7 +198,7 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 			tenant:           "ta",
 			minLatestCatalog: true,
 			steps: []Step{
-				step("INSERT INTO cc (id, a, b, w) VALUES (?, ?, ?, ?)", i(10), i(1), i(2), s("child")),
+				step("INSERT INTO cc (id, a, b, w) VALUES ($p1, $p2, $p3, $p4)", i(10), i(1), i(2), s("child")),
 				markerStepIn("ta", 3),
 			},
 		}
@@ -206,7 +206,7 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 			method:           MethodTransaction,
 			tenant:           "ta",
 			minLatestCatalog: true,
-			steps:            []Step{step("DELETE FROM cp WHERE a = ? AND b = ?", i(1), i(2))},
+			steps:            []Step{step("DELETE FROM cp WHERE a = $p1 AND b = $p2", i(1), i(2))},
 			between:          &insertChild,
 			decide: func([]StepResult) ([]Step, bool) {
 				return []Step{markerStepIn("ta", 4)}, false
@@ -221,7 +221,7 @@ func TestDefectCompositeLinkDeleteCheckBypassed(t *testing.T) {
 				{SQL: "CREATE TABLE cc (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (id), LINK l1 (a, b) TO cp)"},
 			}},
 			{method: MethodExecuteTx, tenant: "ta", minLatestCatalog: true, steps: []Step{
-				step("INSERT INTO cp (a, b, w) VALUES (?, ?, ?)", i(1), i(2), s("parent")),
+				step("INSERT INTO cp (a, b, w) VALUES ($p1, $p2, $p3)", i(1), i(2), s("parent")),
 				markerStepIn("ta", 2),
 			}},
 			deleteParent,

@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,16 +16,67 @@ import (
 // The tests in this file run INSERT, UPDATE, DELETE, and SELECT with WHERE,
 // ORDER BY, and LIMIT, and check the rows that they leave and return.
 
-// sqlStep returns a statement with the values of its parameters.
+// sqlStep returns a statement with the values of its parameters, which the
+// statement names $p1, $p2, and so on, in the order of params.
 func sqlStep(sql string, params ...*osmiav1.Value) *osmiav1.SqlStep {
-	return &osmiav1.SqlStep{Sql: sql, Params: params}
+	return &osmiav1.SqlStep{Sql: sql, Params: paramsOf(params...)}
+}
+
+// marks returns the parameters $p<from+1> to $p<from+n>, separated by
+// commas: the marks of n values that follow from values in params.
+func marks(from, n int) string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = "$p" + strconv.Itoa(from+i+1)
+	}
+	return strings.Join(out, ", ")
+}
+
+// tuples returns the rows rows of VALUES, each with width parameters, from
+// $p1 on.
+func tuples(rows, width int) string {
+	out := make([]string, rows)
+	for i := range out {
+		out[i] = "(" + marks(i*width, width) + ")"
+	}
+	return strings.Join(out, ", ")
+}
+
+// numbered returns expr, an expression of a statement that joins several,
+// with each parameter $p<n> as $p<n+from>, and the greatest n of expr. An
+// expression names its own parameters from $p1, in the order of its values,
+// and the statement takes the values of each in turn.
+func numbered(expr string, from int) (string, int) {
+	most := 0
+	out := paramName.ReplaceAllStringFunc(expr, func(p string) string {
+		n, _ := strconv.Atoi(p[2:]) // the pattern has only digits
+		most = max(most, n)
+		return "$p" + strconv.Itoa(n+from)
+	})
+	return out, most
+}
+
+// paramName is a parameter of a test, $p<n>.
+var paramName = regexp.MustCompile(`\$p[0-9]+`)
+
+// paramsOf returns the named parameters of a request that sends the values
+// vs as $p1, $p2, and so on.
+func paramsOf(vs ...*osmiav1.Value) map[string]*osmiav1.Value {
+	if len(vs) == 0 {
+		return nil
+	}
+	m := make(map[string]*osmiav1.Value, len(vs))
+	for i, v := range vs {
+		m["p"+strconv.Itoa(i+1)] = v
+	}
+	return m
 }
 
 // batch runs the statements steps in one batch, and returns their results.
 // It fails the test when the batch fails.
 func (c *client) batch(t *testing.T, steps ...*osmiav1.SqlStep) []*osmiav1.StepResult {
 	t.Helper()
-	got, res := c.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: steps})
+	got, res := c.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 	if got.code != 0 || len(res.GetResults()) != len(steps) {
 		t.Fatalf("ExecuteTx of %q = %v, want %d results", steps[0].GetSql(), got, len(steps))
 	}
@@ -53,7 +105,7 @@ func checkFailure(t *testing.T, what string, got outcome, want failure) {
 // reason has the number of that statement in stepIndex.
 func (c *client) fails(t *testing.T, want failure, steps ...*osmiav1.SqlStep) {
 	t.Helper()
-	got := c.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: steps})
+	got := c.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 	checkFailure(t, "ExecuteTx of "+steps[len(steps)-1].GetSql(), got, stepFailure(want, len(steps)))
 }
 
@@ -70,26 +122,37 @@ func stepFailure(want failure, n int) failure {
 	return want
 }
 
-// execDDL runs the statements steps directly over ExecuteTx, and returns their
-// results. It always uses ExecuteTx so tests running across all send modes can
-// issue DDL without sending it over an interactive Transaction.
+// execDDL runs the statements steps in one ExecuteCatalogTx, and returns
+// their results.
 func (c *client) execDDL(t *testing.T, steps ...*osmiav1.SqlStep) []*osmiav1.StepResult {
 	t.Helper()
-	res, err := c.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: steps})
-	got := record(t, "ExecuteTx", res, err)
+	res, err := c.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: steps})
+	got := record(t, "ExecuteCatalogTx", res, err)
 	if got.code != 0 || len(res.GetResults()) != len(steps) {
-		t.Fatalf("ExecuteTx of %q = %v, want %d results", steps[0].GetSql(), got, len(steps))
+		t.Fatalf("ExecuteCatalogTx of %q = %v, want %d results", steps[0].GetSql(), got, len(steps))
 	}
 	return res.GetResults()
 }
 
-// execDDLFails runs the statements steps directly over ExecuteTx, and fails
-// the test when the batch does not fail with want at its last statement.
+// execDDLFails runs the statements steps in one ExecuteCatalogTx, and fails
+// the test when the transaction does not fail with want at its last
+// statement.
 func (c *client) execDDLFails(t *testing.T, want failure, steps ...*osmiav1.SqlStep) {
 	t.Helper()
-	res, err := c.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: steps})
-	got := record(t, "ExecuteTx", res, err)
-	checkFailure(t, "ExecuteTx of "+steps[len(steps)-1].GetSql(), got, stepFailure(want, len(steps)))
+	res, err := c.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: steps})
+	got := record(t, "ExecuteCatalogTx", res, err)
+	checkFailure(t, "ExecuteCatalogTx of "+steps[len(steps)-1].GetSql(), got, stepFailure(want, len(steps)))
+}
+
+// startJobFails sends the statement sql with StartJob, and fails the test
+// when it does not fail with the code and the reason of want.
+func (c *client) startJobFails(t *testing.T, want failure, sql string) {
+	t.Helper()
+	res, err := c.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: sql})
+	got := record(t, "StartJob", res, err)
+	if got.code != want.code || got.reason != want.reason {
+		t.Errorf("StartJob of %s = %v, want the code %s and the reason %s", sql, got, want.code, want.reason)
+	}
 }
 
 // rowList returns each row in the form of Protobuf JSON, in the order of
@@ -153,7 +216,7 @@ func (c *client) checkBoth(t *testing.T, sql string, params []*osmiav1.Value, co
 	t.Helper()
 	r := c.batch(t, sqlStep(sql, params...))[0]
 	checkResult(t, "ExecuteTx of "+sql, r, columns, want, ordered)
-	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: params})
+	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...)})
 	if got.code != 0 {
 		t.Fatalf("Query of %s = %v, want the rows", sql, got)
 	}
@@ -198,7 +261,7 @@ func TestInsertUpdateAndDeleteChangeTheRows(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createItems))
 			res := cl.batch(t,
-				sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', 10), (2, 'b', NULL), (?, ?, ?)", int64Value(3), stringValue("c"), int64Value(30)),
+				sqlStep("INSERT INTO items (id, name, qty) VALUES (1, 'a', 10), (2, 'b', NULL), ($p1, $p2, $p3)", int64Value(3), stringValue("c"), int64Value(30)),
 				sqlStep("INSERT INTO items (name, id) VALUES ('d', 4)"),
 				sqlStep("UPDATE items SET qty = qty + 1 WHERE id >= 2"),
 				sqlStep("UPDATE items SET name = 'a' WHERE id = 1"),
@@ -274,11 +337,11 @@ func TestSelectFiltersSortsAndLimitsTheRows(t *testing.T) {
 				ordered bool
 			}{
 				{"SELECT id FROM items WHERE id = 3", nil, ids(3), true},
-				{"SELECT id FROM items WHERE id > 1 AND id <= ?", []*osmiav1.Value{int64Value(4)}, ids(2, 3, 4), false},
+				{"SELECT id FROM items WHERE id > 1 AND id <= $p1", []*osmiav1.Value{int64Value(4)}, ids(2, 3, 4), false},
 				{"SELECT id FROM items WHERE 2 < id AND id < 5 AND id != 3", nil, ids(4), false},
 				{"SELECT id FROM items WHERE qty = 5 OR name = 'a'", nil, ids(1, 2, 3, 4), false},
 				{"SELECT id FROM items WHERE id = 1 AND id = 2", nil, ids(), false},
-				{"SELECT id FROM items WHERE id = ?", []*osmiav1.Value{nullValue()}, ids(), false},
+				{"SELECT id FROM items WHERE id = $p1", []*osmiav1.Value{nullValue()}, ids(), false},
 				{"SELECT id FROM items WHERE NOT qty > 4", nil, ids(4), false},
 				{"SELECT id FROM items ORDER BY id DESC", nil, ids(5, 4, 3, 2, 1), true},
 				{"SELECT id FROM items ORDER BY name, id DESC", nil, ids(5, 4, 2, 1, 3), true},
@@ -286,7 +349,7 @@ func TestSelectFiltersSortsAndLimitsTheRows(t *testing.T) {
 				{"SELECT id FROM items ORDER BY qty DESC, id", nil, ids(2, 5, 1, 3, 4), true},
 				{"SELECT id FROM items ORDER BY id LIMIT 2", nil, ids(1, 2), true},
 				{"SELECT id FROM items WHERE id > 3 ORDER BY id LIMIT 2", nil, ids(4, 5), true},
-				{"SELECT id FROM items WHERE name < 'c' ORDER BY name DESC LIMIT ?", []*osmiav1.Value{int64Value(1)}, ids(1), true},
+				{"SELECT id FROM items WHERE name < 'c' ORDER BY name DESC LIMIT $p1", []*osmiav1.Value{int64Value(1)}, ids(1), true},
 				{"SELECT id FROM items ORDER BY id LIMIT 9", nil, ids(1, 2, 3, 4, 5), true},
 				{"SELECT id FROM items WHERE id > 3 LIMIT 0", nil, ids(), true},
 				{"SELECT i.id FROM items AS i WHERE i.qty < 6 ORDER BY i.id", nil, ids(1, 3, 4), true},
@@ -309,8 +372,8 @@ func TestSelectFiltersSortsAndLimitsTheRows(t *testing.T) {
 				[]*osmiav1.Row{values(int64Value(3), stringValue("x"))}, true)
 
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			cl.fails(t, invalidValue, sqlStep("SELECT id FROM items LIMIT ?", int64Value(-1)))
-			cl.fails(t, invalidValue, sqlStep("SELECT id FROM items ORDER BY id LIMIT ?", nullValue()))
+			cl.fails(t, invalidValue, sqlStep("SELECT id FROM items LIMIT $p1", int64Value(-1)))
+			cl.fails(t, invalidValue, sqlStep("SELECT id FROM items ORDER BY id LIMIT $p1", nullValue()))
 		},
 	})
 }

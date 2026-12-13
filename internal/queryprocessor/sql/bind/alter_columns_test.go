@@ -198,7 +198,7 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 		{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL now() SET NULL", s.tabs, reasons.Unimplemented, nil},
 		{"ALTER TABLE items ADD COLUMN note INT64 DEFAULT 'x'", s.tabs, reasons.TypeMismatch, nil},
 		{"ALTER TABLE items ADD COLUMN note INT64 DEFAULT qty", s.tabs, reasons.InvalidRequest, nil},
-		{"ALTER TABLE items ADD COLUMN note Nullable(INT64) IN BACKGROUND", s.tabs, reasons.InvalidRequest, nil},
+		{"START JOB ALTER TABLE items ADD COLUMN note Nullable(INT64)", s.tabs, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN n STRING AUTO_INCREMENT", none, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN g INT64 AS (qty + uuidv7()) STORED", none, reasons.InvalidRequest, nil},
 	} {
@@ -208,8 +208,8 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 }
 
 // ADD COLUMN whose values the DB computes for each row runs in a job on a
-// table that existed: without IN BACKGROUND it fails with INVALID_REQUEST,
-// and with it with UNIMPLEMENTED. On a table that the transaction created,
+// table that existed: without START JOB it fails with INVALID_REQUEST, and
+// with it with UNIMPLEMENTED. On a table that the transaction created,
 // which has no rows, it applies at once, with the rules of CREATE TABLE.
 func TestAddColumnOfAValueForEachRowAppliesAtOnceOnlyOnANewTable(t *testing.T) {
 	s := newSchema(t, createItems, "CREATE TABLE tags (id INT64, label STRING, PRIMARY KEY (id))")
@@ -221,14 +221,12 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnlyOnANewTable(t *testing.T) {
 	} {
 		_, err := s.alter(sql)
 		wantError(t, sql, err, reasons.InvalidRequest, nil)
-		_, err = s.alter(sql + " IN BACKGROUND")
-		wantError(t, sql+" IN BACKGROUND", err, reasons.Unimplemented, nil)
+		_, err = s.alter("START JOB " + sql)
+		wantError(t, "START JOB "+sql, err, reasons.Unimplemented, nil)
 		new := tables{"tags": s.tabs["tags"]}
 		if _, err := s.alterIn(sql, new); err != nil {
 			t.Errorf("%s on a new table: %v", sql, err)
 		}
-		_, err = s.alterIn(sql+" IN BACKGROUND", new)
-		wantError(t, sql+" IN BACKGROUND on a new table", err, reasons.InvalidRequest, nil)
 	}
 	new := tables{"tags": s.tabs["tags"]}
 	a, err := s.alterIn("ALTER TABLE items ADD COLUMN g INT64 AS (qty * 2) STORED", new)

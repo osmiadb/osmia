@@ -52,7 +52,7 @@ func runSQL(t *testing.T, lead *queryprocessor.Processor, sql ...string) error {
 	for i, s := range sql {
 		steps[i] = queryprocessor.Step{SQL: s}
 	}
-	_, err := lead.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil)
+	_, err := executeTx(lead, t.Context(), tenant.ID{}, steps, nil, nil)
 	return err
 }
 
@@ -157,7 +157,7 @@ func TestABatchThatTruncatesATableOfANewLinkRunsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := 0
-	_, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "TRUNCATE TABLE a"}}, func([]exec.Result) error {
+	_, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "TRUNCATE TABLE a"}}, func([]exec.Result) error {
 		runs++
 		if runs == 1 {
 			return linkTo(t, lead)
@@ -183,7 +183,7 @@ func linkTo(t *testing.T, lead *queryprocessor.Processor) error {
 // checkLinked fails the test when the row of b does not point to a row of a.
 func checkLinked(t *testing.T, lead *queryprocessor.Processor) {
 	t.Helper()
-	res, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "SELECT id FROM a"}, {SQL: "SELECT id FROM b"}}, nil, nil)
+	res, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "SELECT id FROM a"}, {SQL: "SELECT id FROM b"}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestAChangeOfADefinitionWithNoNewRuleDoesNotConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the commit of the insert after the drop of the link: %v", err)
 	}
-	res, err := lead.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "SELECT id FROM a ORDER BY id"}}, nil, nil)
+	res, err := executeTx(lead, t.Context(), tenant.ID{}, []queryprocessor.Step{{SQL: "SELECT id FROM a ORDER BY id"}}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

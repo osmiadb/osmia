@@ -114,10 +114,10 @@ func TestBatchesAndQueriesReadTheCommittedRows(t *testing.T) {
 			if r := resDDL[0]; !proto.Equal(r, &osmiav1.StepResult{}) {
 				t.Errorf("the result of CREATE TABLE is %v, want the count 0 and no rows", r)
 			}
-			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
 				{
-					Sql:    "INSERT INTO accounts (id, owner, active) VALUES (?, ?, ?), (1, '" + markerSQLLiteral + "', ?)",
-					Params: []*osmiav1.Value{int64Value(2), stringValue(markerParameter), boolValue(true), nullValue()},
+					Sql:    "INSERT INTO accounts (id, owner, active) VALUES ($p1, $p2, $p3), (1, '" + markerSQLLiteral + "', $p4)",
+					Params: paramsOf(int64Value(2), stringValue(markerParameter), boolValue(true), nullValue()),
 				},
 				{Sql: "SELECT * FROM accounts"},
 			}})
@@ -133,14 +133,14 @@ func TestBatchesAndQueriesReadTheCommittedRows(t *testing.T) {
 			}
 			checkRows(t, "the SELECT after the INSERT in the batch", r.GetRows().GetColumns(), r.GetRows().GetRows(), accountsRows)
 
-			got, res = cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: "SELECT * FROM accounts"}}})
+			got, res = cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "SELECT * FROM accounts"}}})
 			checkSelect(t, "a later batch", got, res)
 			checkQuery(t, "a later Query", cl)
 
 			if c.configuration == configSingleNode {
 				s = s.restart(t)
 				cl = newClient(t, s, c.entryPoint)
-				got, res = cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: "SELECT * FROM accounts"}}})
+				got, res = cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "SELECT * FROM accounts"}}})
 				checkSelect(t, "a batch after the restart", got, res)
 				checkQuery(t, "a Query after the restart", cl)
 			}
@@ -158,7 +158,7 @@ func TestAQueryOfAnEmptyTableReturnsTheColumns(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: createAccounts}}}); got.code != 0 {
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: createAccounts}}}); got.code != 0 {
 				t.Fatalf("ExecuteTx of CREATE TABLE = %v, want a response", got)
 			}
 			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
@@ -182,19 +182,19 @@ func TestAnEmptyBatchAndAWrongNumberOfValuesAreInvalidRequests(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: createAccounts}}}); got.code != 0 {
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: createAccounts}}}); got.code != 0 {
 				t.Fatalf("ExecuteTx of CREATE TABLE = %v, want a response", got)
 			}
-			query, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts", Params: []*osmiav1.Value{int64Value(1)}})
+			query, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts", Params: paramsOf(int64Value(1))})
 			for _, got := range []outcome{
 				cl.executeTx(t, &osmiav1.ExecuteTxRequest{}),
-				cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{
-					Sql:    "INSERT INTO accounts (id, owner, active) VALUES (?, ?, ?)",
-					Params: []*osmiav1.Value{int64Value(1), stringValue(markerParameter)},
+				cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{
+					Sql:    "INSERT INTO accounts (id, owner, active) VALUES ($p1, $p2, $p3)",
+					Params: paramsOf(int64Value(1), stringValue(markerParameter)),
 				}}}),
-				cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{
+				cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{
 					Sql:    "SELECT * FROM accounts",
-					Params: []*osmiav1.Value{int64Value(1)},
+					Params: paramsOf(int64Value(1)),
 				}}}),
 				query,
 			} {

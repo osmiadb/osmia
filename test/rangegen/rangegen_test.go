@@ -24,6 +24,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/node"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
@@ -261,14 +262,14 @@ func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
 						for _, ov := range sc.OverlaySteps {
 							if _, err := tx.Execute(queryprocessor.Step{
 								SQL:    ov.Spec.SQL,
-								Params: toTypesValues(t, ov.Spec.Params),
+								Params: toParamMap(t, ov.Spec.Params),
 							}); err != nil {
 								return queryprocessor.Rollback, err
 							}
 						}
 						tStep := queryprocessor.Step{
 							SQL:       stmt.SQL,
-							Params:    toTypesValues(t, stmt.Params),
+							Params:    toParamMap(t, stmt.Params),
 							PageSize:  sc.PageSize,
 							PageToken: realPageToken,
 						}
@@ -281,8 +282,8 @@ func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
 						}
 						if !txARes.WroteAny {
 							if _, err := tx.Execute(queryprocessor.Step{
-								SQL:    "INSERT INTO log (id) VALUES (?)",
-								Params: []types.Value{types.Int64Value(logSeq)},
+								SQL:    "INSERT INTO log (id) VALUES ($p1)",
+								Params: queryprocessor.ParamMap{"p1": {State: bind.ParamValue, Value: types.Int64Value(logSeq)}},
 							}); err != nil {
 								return queryprocessor.Rollback, err
 							}
@@ -327,11 +328,11 @@ func TestExactPhysicalExplainReadSetOCCDuality(t *testing.T) {
 					// Read-only Query & read-only Transaction never conflict!
 					if sc.IsReadOnly && wantConflict && sc.PageMode == rangegen.PageNone {
 						var qSink sink
-						if err := env.p.Query(t.Context(), tenID, stmt.SQL, toTypesValues(t, stmt.Params), &qSink); err != nil {
+						if err := env.p.Query(t.Context(), tenID, stmt.SQL, toParamMap(t, stmt.Params), &qSink); err != nil {
 							t.Errorf("%s: read-only Query failed: %v", sc.Name, err)
 						}
 						if err := env.p.Transaction(t.Context(), queryprocessor.Begin{Tenant: tenID}, func(tx *queryprocessor.Interactive) (queryprocessor.End, error) {
-							if _, err := tx.Execute(queryprocessor.Step{SQL: stmt.SQL, Params: toTypesValues(t, stmt.Params)}); err != nil {
+							if _, err := tx.Execute(queryprocessor.Step{SQL: stmt.SQL, Params: toParamMap(t, stmt.Params)}); err != nil {
 								return queryprocessor.Rollback, err
 							}
 							return queryprocessor.Commit, nil
@@ -425,7 +426,7 @@ func (e *testNodeEnv) execDDL(t *testing.T, sqls ...string) {
 	for i, s := range sqls {
 		steps[i] = queryprocessor.Step{SQL: s}
 	}
-	if _, err := e.p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		t.Fatalf("DDL %v: %v", sqls, err)
 	}
 }
@@ -436,7 +437,7 @@ func (e *testNodeEnv) execBatch(t *testing.T, ten string, sqls ...string) {
 	for i, s := range sqls {
 		steps[i] = queryprocessor.Step{SQL: s}
 	}
-	if _, err := e.p.ExecuteTx(t.Context(), parseTenant(t, ten), steps, nil, nil); err != nil {
+	if _, err := executeTx(e.p, t.Context(), parseTenant(t, ten), steps, nil, nil); err != nil {
 		t.Fatalf("ExecuteTx(%q, %v): %v", ten, sqls, err)
 	}
 }
@@ -445,7 +446,7 @@ func (e *testNodeEnv) explain(t *testing.T, ten, sql string, params []rangegen.V
 	t.Helper()
 	var sk sink
 	tenID := parseTenant(t, ten)
-	tvs := toTypesValues(t, params)
+	tvs := toParamMap(t, params)
 	if pageSize > 0 {
 		if _, err := e.p.QueryPage(t.Context(), tenID, "EXPLAIN "+sql, tvs, pageSize, "", &sk); err != nil {
 			t.Fatalf("EXPLAIN(pageSize=%d) %q: %v", pageSize, sql, err)
@@ -497,7 +498,7 @@ func (e *testNodeEnv) preparePage(t *testing.T, s0 *rangegen.ShadowDB, sc *range
 	// Advance PrimePages forward on both ShadowDB and real Processor to obtain
 	// synchronized logical boundary and real opaque page_token.
 	tenID := parseTenant(t, sc.Tenant)
-	tvs := toTypesValues(t, stmt.Params)
+	tvs := toParamMap(t, stmt.Params)
 	var tok string
 	var bound *rangegen.ShadowPageBoundary
 	var prevBound *rangegen.ShadowPageBoundary
@@ -556,7 +557,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten string, steps []rangegen.Pla
 		if parseErr != nil {
 			t.Fatalf("direct parse %q: %v", st.Spec.SQL, parseErr)
 		}
-		params := toTypesValues(t, st.Spec.Params)
+		params := toParamMap(t, st.Spec.Params)
 		isLast := i == len(steps)-1
 		paginated := isLast && pageReq != nil && pageReq.PageSize > 0
 		reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
@@ -566,6 +567,10 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten string, steps []rangegen.Pla
 			t.Fatalf("direct bind %q: %v", st.Spec.SQL, err)
 		}
 		p := plan.Build(bound.Statement)
+		values := make([]types.Value, len(bound.Params))
+		for id, e := range bound.Params {
+			values[id] = params[e.Name].Value
+		}
 		var pr exec.PageRequest
 		if paginated {
 			pr = exec.PageRequest{
@@ -577,7 +582,7 @@ func (e *testNodeEnv) runDirectTx(t *testing.T, ten string, steps []rangegen.Pla
 				pr.ScanLimit = 1
 			}
 		}
-		res, err := exec.ExecutePage(tx, acct, p, params, directExecLeader{}, pr)
+		res, err := exec.ExecutePage(tx, acct, p, values, directExecLeader{}, pr)
 		if err != nil {
 			t.Fatalf("direct exec %q: %v", st.Spec.SQL, err)
 		}
@@ -813,14 +818,21 @@ func parseTenant(t *testing.T, id string) tenant.ID {
 	return tid
 }
 
-func toTypesValues(t *testing.T, vs []rangegen.Value) []types.Value {
+// toParamMap returns the named parameters of a request that sends the
+// values vs as $p1, $p2, and so on: NULL for a NULL value.
+func toParamMap(t *testing.T, vs []rangegen.Value) queryprocessor.ParamMap {
 	t.Helper()
 	if len(vs) == 0 {
 		return nil
 	}
-	out := make([]types.Value, len(vs))
+	out := make(queryprocessor.ParamMap, len(vs))
 	for i, v := range vs {
-		out[i] = toTypesValue(t, v)
+		tv := toTypesValue(t, v)
+		slot := bind.ParamSlot{State: bind.ParamValue, Value: tv}
+		if tv.IsNull() {
+			slot = bind.ParamSlot{State: bind.ParamNull, Value: types.Null()}
+		}
+		out["p"+strconv.Itoa(i+1)] = slot
 	}
 	return out
 }
@@ -934,4 +946,17 @@ func errorMetadata(t *testing.T, e *dberr.Error) map[string]string {
 		}
 	}
 	return nil
+}
+
+// executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
+// when tn is the zero ID and the first step is a statement that
+// ExecuteCatalogTx sends, such as DDL.
+func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.ID, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
+	if _, ok := tn.Get(); !ok && len(steps) > 0 {
+		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
+			return res, err
+		}
+	}
+	return l.ExecuteTx(ctx, tn, steps, fit, key)
 }

@@ -74,7 +74,7 @@ func TestDefaultsFillTheColumnsThatAnInsertDoesNotWrite(t *testing.T) {
 			paid := "paid"
 			r := cl.batch(t,
 				sqlStep("INSERT INTO invoices (n) VALUES (1), (2)"),
-				sqlStep("INSERT INTO invoices (n, status, note, tags) VALUES (3, 'PAID', ?, ARRAY['x']), (4, 'OPEN', NULL, ARRAY['new'])", stringValue(paid)),
+				sqlStep("INSERT INTO invoices (n, status, note, tags) VALUES (3, 'PAID', $p1, ARRAY['x']), (4, 'OPEN', NULL, ARRAY['new'])", stringValue(paid)),
 				sqlStep("INSERT INTO invoices (n) SELECT n + 10 FROM invoices WHERE n <= 2"),
 				sqlStep("INSERT INTO invoices (n) VALUES (5) RETURNING n, status, note, amount, tags, at"),
 				sqlStep("INSERT INTO fails (id, n) VALUES (1, 7)"),
@@ -330,7 +330,7 @@ func TestCreateTableChecksTheExpressionsOfItsColumns(t *testing.T) {
 			}{
 				{sql: badTable("a INT64, b INT64 DEFAULT a"), want: invalid},
 				{sql: badTable("a INT64 DEFAULT a + 1"), want: invalid},
-				{sql: badTable("a INT64 DEFAULT ?"), params: []*osmiav1.Value{int64Value(1)}, want: invalid},
+				{sql: badTable("a INT64 DEFAULT $p1"), params: []*osmiav1.Value{int64Value(1)}, want: invalid},
 				{sql: badTable("a INT64 DEFAULT (SELECT 1)"), want: invalid},
 				{sql: badTable("a BOOL DEFAULT EXISTS (SELECT 1)"), want: invalid},
 				{sql: badTable("a INT64 DEFAULT count(*)"), want: invalid},
@@ -341,7 +341,7 @@ func TestCreateTableChecksTheExpressionsOfItsColumns(t *testing.T) {
 				{sql: badTable("a TIMESTAMP AS (NOW()) STORED"), want: invalid},
 				{sql: badTable("a UUID AS (uuidv7()) STORED"), want: invalid},
 				{sql: badTable("a STRING AS (CAST(uuidv4() AS STRING)) STORED"), want: invalid},
-				{sql: badTable("b INT64, a INT64 AS (b + ?) STORED"), params: []*osmiav1.Value{int64Value(1)}, want: invalid},
+				{sql: badTable("b INT64, a INT64 AS (b + $p1) STORED"), params: []*osmiav1.Value{int64Value(1)}, want: invalid},
 				{sql: badTable("b INT64, a BOOL AS (b IN (SELECT 1)) STORED"), want: invalid},
 				{sql: badTable("b INT64, a INT64 AS (sum(b)) STORED"), want: invalid},
 				{sql: badTable("b INT64, a INT64 AS (last_insert_value(bad.b)) STORED"), want: invalid},

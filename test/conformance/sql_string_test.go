@@ -41,9 +41,12 @@ func TestStringAndByteFunctions(t *testing.T) {
 				var exprs []string
 				var columns []*osmiav1.Column
 				var row []*osmiav1.Value
+				next := 0
 				for i, it := range items {
 					name := "v" + strconv.Itoa(i)
-					exprs = append(exprs, it.expr+" AS "+name)
+					expr, n := numbered(it.expr, next)
+					next += n
+					exprs = append(exprs, expr+" AS "+name)
 					columns = append(columns, &osmiav1.Column{Name: name, Type: it.typ})
 					row = append(row, it.want)
 				}
@@ -72,9 +75,9 @@ func TestStringAndByteFunctions(t *testing.T) {
 				{"substring(n, 1)", "Nullable(STRING)", null},
 			})
 			check("", []*osmiav1.Value{stringValue("日本語"), int64Value(2), null}, []item{
-				{"char_length(?)", "Nullable(INT64)", int64Value(3)},
-				{"substring('日本語', ?)", "Nullable(STRING)", stringValue("本語")},
-				{"substring('abc', 1, ?)", "Nullable(STRING)", null},
+				{"char_length($p1)", "Nullable(INT64)", int64Value(3)},
+				{"substring('日本語', $p1)", "Nullable(STRING)", stringValue("本語")},
+				{"substring('abc', 1, $p1)", "Nullable(STRING)", null},
 			})
 			check("", nil, []item{
 				{"lower('ABC Ǆ')", "STRING", stringValue("abc ǆ")},
@@ -132,7 +135,7 @@ func TestStringAndByteFunctions(t *testing.T) {
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep("CREATE TABLE texts (id INT64, s STRING, n Nullable(STRING), b BYTES, PRIMARY KEY (id))"))
-		admin.batch(t, sqlStep("INSERT INTO texts (id, s, n, b) VALUES (1, ?, NULL, x'00ff10')", stringValue(" \t\nStraße Ǆ ΣΑΣ İı\v\f\r ")))
+		admin.batch(t, sqlStep("INSERT INTO texts (id, s, n, b) VALUES (1, $p1, NULL, x'00ff10')", stringValue(" \t\nStraße Ǆ ΣΑΣ İı\v\f\r ")))
 	})
 }
 
@@ -165,11 +168,11 @@ func TestACaseMappingOverTheComputedValueLimitFails(t *testing.T) {
 			upperArg := strings.Repeat("\u0250", k) + strings.Repeat("a", pad)
 			size := []*osmiav1.Column{{Name: "n", Type: "Nullable(INT64)"}}
 			want := []*osmiav1.Row{values(int64Value(int64(3*k + pad)))}
-			cl.checkBoth(t, "SELECT byte_length(lower(?)) AS n", []*osmiav1.Value{stringValue(lowerArg)}, size, want, true)
-			cl.checkBoth(t, "SELECT byte_length(upper(?)) AS n", []*osmiav1.Value{stringValue(upperArg)}, size, want, true)
+			cl.checkBoth(t, "SELECT byte_length(lower($p1)) AS n", []*osmiav1.Value{stringValue(lowerArg)}, size, want, true)
+			cl.checkBoth(t, "SELECT byte_length(upper($p1)) AS n", []*osmiav1.Value{stringValue(upperArg)}, size, want, true)
 			over := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "computed_value"}}
-			cl.fails(t, over, sqlStep("SELECT byte_length(lower(?)) AS n", stringValue(lowerArg+"A")))
-			cl.fails(t, over, sqlStep("SELECT byte_length(upper(?)) AS n", stringValue(upperArg+"a")))
+			cl.fails(t, over, sqlStep("SELECT byte_length(lower($p1)) AS n", stringValue(lowerArg+"A")))
+			cl.fails(t, over, sqlStep("SELECT byte_length(upper($p1)) AS n", stringValue(upperArg+"a")))
 		},
 	}, nil)
 }
@@ -282,13 +285,13 @@ func TestLowerAndUpperFollowTheUnicodeData(t *testing.T) {
 			if len(verRows) != 1 || verRows[0].GetValues()[0].GetStringValue() != testdataVer {
 				t.Fatalf("system.server unicode_version = %v, want %s", verRows, testdataVer)
 			}
-			const sql = "SELECT lower(?) AS l, upper(?) AS u"
+			const sql = "SELECT lower($p1) AS l, upper($p2) AS u"
 			for _, ch := range chunks {
 				arg := stringValue(string(ch.arg))
 				params := []*osmiav1.Value{arg, arg}
 				r := cl.batch(t, sqlStep(sql, params...))[0]
 				checkMapped(t, "ExecuteTx", ch.arg, r.GetRows().GetRows(), ch.lower, ch.upper)
-				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Params: params})
+				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...)})
 				if got.code != 0 {
 					t.Fatalf("Query of %s from %U = %v, want the row", sql, ch.arg[0], got)
 				}

@@ -29,7 +29,7 @@ func TestTheRowThatAnUpsertWouldInsertMeetsTheRulesOfTheTable(t *testing.T) {
 		{"INSERT INTO items (id, name, qty) VALUES (1, 'a', -1) ON CONFLICT (id) DO UPDATE SET qty = 2", reasons.CheckViolation},
 		{"INSERT INTO items (id, qty) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET qty = items.qty + excluded.qty", reasons.NotNullViolation},
 	} {
-		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(c.sql)}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(c.sql)}, nil, nil)
 		wantReason(t, c.sql, err, c.want)
 	}
 	wantRows(t, "the rows after the failures", query(t, l, "SELECT * FROM items"), [][]types.Value{{i64(1), str("a"), i64(1)}})
@@ -52,11 +52,11 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 	}
 	for _, plan := range []string{"free", "pro"} {
 		steps := []Step{
-			step("INSERT INTO settings (plan) VALUES (?) ON CONFLICT (id) DO UPDATE SET plan = excluded.plan", str(plan)),
+			step("INSERT INTO settings (plan) VALUES ($p1) ON CONFLICT (id) DO UPDATE SET plan = excluded.plan", str(plan)),
 			step("INSERT INTO counters (name, value) VALUES ('a', 1) ON CONFLICT (name) DO UPDATE SET value = counters.value + 1"),
 			step("INSERT INTO counters (name, value) VALUES ('b', 1) ON CONFLICT (tenant_id, name) DO UPDATE SET value = counters.value + 1"),
 		}
-		if _, err := l.ExecuteTx(t.Context(), tn, steps, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tn, steps, nil, nil); err != nil {
 			t.Fatalf("the upserts with the plan %s: %v", plan, err)
 		}
 	}
@@ -74,7 +74,7 @@ func TestAnUpsertNumbersTheRowsThatItInserts(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l, step("CREATE TABLE users (id INT64 AUTO_INCREMENT, email STRING, PRIMARY KEY (id), UNIQUE (email))"))
-	const upsert = "INSERT INTO users (email) VALUES (?) ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING id, last_insert_value(users.id)"
+	const upsert = "INSERT INTO users (email) VALUES ($p1) ON CONFLICT (email) DO UPDATE SET email = excluded.email RETURNING id, last_insert_value(users.id)"
 	res := batch(t, l,
 		step(upsert, str("a")),
 		step(upsert, str("a")),
@@ -118,12 +118,12 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 		{"INSERT INTO kv (k, v) VALUES ('a', 2), ('bb', 3) ON CONFLICT (k) DO UPDATE SET v = excluded.v", keys},
 		{"INSERT INTO kv (k, v) SELECT k, v FROM kv ON CONFLICT (k) DO NOTHING", 0},
 	} {
-		parsed, err := parse(c.sql, 0, statements.RpcExecuteTx, tenant.ID{})
+		parsed, err := parse(c.sql, statements.RpcExecuteTx, tenant.ID{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, err := prepare(tx, parsed, nil, false)
+		p, _, err := prepare(tx, parsed, nil, false, false)
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
@@ -151,13 +151,13 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := l.ExecuteTx(t.Context(), tn, []Step{
-			step("INSERT INTO shelves (id, name) VALUES (1, ?), (2, ?)", str(name+"1"), str(name+"2")),
+		if _, err := executeTx(l, t.Context(), tn, []Step{
+			step("INSERT INTO shelves (id, name) VALUES (1, $p1), (2, $p2)", str(name+"1"), str(name+"2")),
 			step("INSERT INTO stock (id, shelf_id, label) VALUES (1, 1, NULL)"),
 		}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		res, err := l.ExecuteTx(t.Context(), tn, []Step{
+		res, err := executeTx(l, t.Context(), tn, []Step{
 			step("INSERT INTO stock (id, shelf_id, label) VALUES (1, 2, NULL) ON CONFLICT (id) DO UPDATE SET label = stock.shelf.name || '>' || excluded.shelf.name, shelf_id = excluded.shelf_id RETURNING tenant_id, label, shelf.name"),
 		}, nil, nil)
 		if err != nil {

@@ -79,18 +79,13 @@ func (c *client) sendNotRecorded(t *testing.T, req *osmiav1.ExecuteTxRequest) *o
 }
 
 // emitTx sends req in the send mode of c, and returns the response. It
-// fails the test when the transaction fails. It records the outcome without
-// the emits of the response: their values differ from run to run, and an
-// interactive transaction gets the events of its EMITs in the answer to its
-// commit, while a batch gets only those of its structured emits.
+// fails the test when the transaction fails.
 func (c *client) emitTx(t *testing.T, req *osmiav1.ExecuteTxRequest) *osmiav1.ExecuteTxResponse {
 	t.Helper()
 	res, err := c.send(t.Context(), req)
 	var recorded proto.Message
 	if err == nil {
-		cp := proto.CloneOf(res)
-		cp.Emits = nil
-		recorded = cp
+		recorded = res
 	}
 	if got := record(t, "ExecuteTx", recorded, err); got.code != 0 {
 		t.Fatalf("ExecuteTx of %v = %v, want its results", req, got)
@@ -121,7 +116,7 @@ func (c *client) checkTx(t *testing.T, tenant, sql string, columns []*osmiav1.Co
 // record the call.
 func (c *client) queryNotRecorded(t *testing.T, tenant, sql string, params ...*osmiav1.Value) []*osmiav1.Row {
 	t.Helper()
-	stream, err := c.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: sql, Params: params, Tenant: tenant})
+	stream, err := c.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenant})
 	if err != nil {
 		t.Fatalf("Query of %s: %v", sql, err)
 	}
@@ -246,30 +241,27 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 	})
 }
 
-// A structured emit and an EMIT with the same parts make the same event:
-// the same type, tenant, ordering key, headers, and payload, and the same
-// size in the counts of the Stream. The events of one Stream and one
+// EMITs of the same parts, as literals or as parameters, and with or
+// without the namespace of the Stream, make the same event: the same type,
+// tenant, ordering key, headers, and payload, and the same size in the
+// counts of the Stream. The events of one Stream and one
 // tenant get the sequence numbers in the order of the commits.
-func TestAStructuredEmitAndAnEmitMakeTheSameEvent(t *testing.T) {
+func TestEmitsOfOneEventMakeTheSameEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("a structured emit is a field of a batch"),
+		send:   EachSendMode(),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM domain_events"))
-			sql := "EMIT INTO domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS MAP['traceparent' => ?, 'source' => 'billing'] PAYLOAD ?"
-			hs := map[string]string{"traceparent": "00-1", "source": "billing"}
+			sql := "EMIT INTO domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS MAP['traceparent' => $p1, 'source' => 'billing'] PAYLOAD $p2"
 			for _, tenant := range []string{"", "acme"} {
 				cl.emitIn(t, tenant, sqlStep(sql, stringValue("00-1"), bytesValue('{', '}')))
-				cl.emitTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenant, Emits: []*osmiav1.EmitMutation{{
-					Stream: "domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: hs, Payload: []byte("{}"),
-				}}})
-				cl.emitTx(t, &osmiav1.ExecuteTxRequest{Tenant: tenant, Emits: []*osmiav1.EmitMutation{{
-					Stream: "public.domain_events", Type: "invoice.paid", OrderingKey: "order:7", Headers: hs, Payload: []byte("{}"),
-				}}})
+				cl.emitIn(t, tenant, sqlStep("EMIT INTO domain_events TYPE $p1 ORDERING KEY $p2 HEADERS $p3 PAYLOAD $p4",
+					stringValue("invoice.paid"), stringValue("order:7"), headers("traceparent", "00-1", "source", "billing"), bytesValue('{', '}')))
+				cl.emitIn(t, tenant, sqlStep("EMIT INTO public.domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS MAP['source' => 'billing', 'traceparent' => '00-1'] PAYLOAD X'7B7D'"))
 				h := headers("source", "billing", "traceparent", "00-1")
 				cl.checkQueryIn(t, tenant, "SELECT "+eventColumns+" FROM domain_events ORDER BY seq", eventColumnsOf, []*osmiav1.Row{
 					event(1, "invoice.paid", tenant, "order:7", h, '{', '}'),
@@ -289,9 +281,9 @@ func TestAStructuredEmitAndAnEmitMakeTheSameEvent(t *testing.T) {
 	})
 }
 
-// The RETURNING of an EMIT in a batch, and the result of a structured emit,
-// give the values that the commit gave the event: the same event_id, seq,
-// emitted_at, and visible_at as a later read of the event. emitted_at and
+// The RETURNING of an EMIT in a batch gives the values that the commit gave
+// the event: the same event_id, seq, emitted_at, and visible_at as a later
+// read of the event. emitted_at and
 // visible_at are the commit time. EMIT ... FROM emits one event for each
 // row, in the order of ORDER BY, and returns them in that order.
 func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
@@ -306,11 +298,10 @@ func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE invoices (id INT64, due INT64, PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO invoices (id, due) VALUES (1, 30), (2, 10), (3, 20)"))
 			res := cl.sendNotRecorded(t, &osmiav1.ExecuteTxRequest{
-				Statements: []*osmiav1.SqlStep{
+				Steps: []*osmiav1.SqlStep{
 					sqlStep("EMIT INTO ev TYPE 'one' PAYLOAD X'01' RETURNING *"),
 					sqlStep("EMIT INTO ev TYPE 'invoice.due' PAYLOAD CAST(CAST(id AS STRING) AS BYTES) FROM invoices WHERE due > 5 ORDER BY due RETURNING seq, emitted_at = visible_at, seq * 10, payload"),
 				},
-				Emits: []*osmiav1.EmitMutation{{Stream: "ev", Type: "structured", Payload: []byte{2}}},
 			})
 			ret := res.GetResults()[0].GetRows()
 			wantColumns := append(append([]*osmiav1.Column{}, streamColumns...), &osmiav1.Column{Name: "receipt", Type: "Nullable(STRING)"})
@@ -324,19 +315,11 @@ func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
 				values(uint64Value(3), boolValue(true), uint64Value(30), bytesValue('3')),
 				values(uint64Value(4), boolValue(true), uint64Value(40), bytesValue('1')),
 			}, true)
-			emitted := res.GetEmits()
-			read = cl.queryNotRecorded(t, "", "SELECT event_id, seq, emitted_at, visible_at FROM ev WHERE seq = 5")
-			if len(emitted) != 1 || len(read) != 1 || emitted[0].GetEventId() != read[0].GetValues()[0].GetUuidValue() || emitted[0].GetSeq() != 5 ||
-				!emitted[0].GetEmittedAt().AsTime().Equal(read[0].GetValues()[2].GetTimestampValue().AsTime()) ||
-				!emitted[0].GetVisibleAt().AsTime().Equal(read[0].GetValues()[3].GetTimestampValue().AsTime()) {
-				t.Errorf("the structured emit gave %v, and a read of the event gives %v, want the same event", emitted, read)
-			}
 			cl.checkBoth(t, "SELECT seq, type FROM ev WHERE emitted_at = visible_at ORDER BY seq", nil, []*osmiav1.Column{streamColumns[1], streamColumns[4]}, []*osmiav1.Row{
 				values(uint64Value(1), stringValue("one")),
 				values(uint64Value(2), stringValue("invoice.due")),
 				values(uint64Value(3), stringValue("invoice.due")),
 				values(uint64Value(4), stringValue("invoice.due")),
-				values(uint64Value(5), stringValue("structured")),
 			}, true)
 		},
 	})
@@ -344,10 +327,9 @@ func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
 
 // An interactive transaction returns the result of an EMIT before its
 // commit, so its RETURNING cannot read seq, emitted_at, or visible_at: the
-// statement fails with INVALID_REQUEST. It can read event_id. The answer to
-// CommitTx gives each event of the transaction with the values that the
-// commit gave it, in the order of the events.
-func TestAnInteractiveTransactionGetsItsEventsInTheAnswerToCommit(t *testing.T) {
+// statement fails with INVALID_REQUEST. It can read event_id, which the
+// commit gives the event.
+func TestAnInteractiveEmitReturnsTheIDOfItsEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
@@ -376,20 +358,16 @@ func TestAnInteractiveTransactionGetsItsEventsInTheAnswerToCommit(t *testing.T) 
 			}
 			ids = append(ids, answer.GetStep().GetRows().GetRows()[0].GetValues()[0].GetUuidValue())
 		}
-		answer, err := exchange(stream, commitMessage)
-		if err != nil {
-			t.Fatalf("CommitTx: %v", err)
+		if answer, err := exchange(stream, commitMessage); err != nil || answer.GetCommitted() == nil {
+			t.Fatalf("CommitTx = %v, %v", answer, err)
 		}
-		emits := answer.GetCommitted().GetEmits()
-		read := cl.queryNotRecorded(t, "", "SELECT event_id, seq, emitted_at, visible_at FROM ev ORDER BY seq")
-		if len(emits) != 2 || len(read) != 2 {
-			t.Fatalf("the commit gave %v, and the stream has %v, want two events", emits, read)
+		read := cl.queryNotRecorded(t, "", "SELECT event_id FROM ev ORDER BY seq")
+		if len(read) != 2 {
+			t.Fatalf("the stream has %v, want two events", read)
 		}
-		for i, e := range emits {
-			r := read[i].GetValues()
-			if e.GetEventId() != ids[i] || e.GetEventId() != r[0].GetUuidValue() || e.GetSeq() != r[1].GetUint64Value() ||
-				!e.GetEmittedAt().AsTime().Equal(r[2].GetTimestampValue().AsTime()) || !e.GetVisibleAt().AsTime().Equal(r[3].GetTimestampValue().AsTime()) {
-				t.Errorf("the commit gave the event %v, the statement returned the ID %s, and the stream has %v, want the same event", e, ids[i], r)
+		for i, id := range ids {
+			if got := read[i].GetValues()[0].GetUuidValue(); got != id {
+				t.Errorf("the event %d of the stream has the ID %s, and the statement returned %s, want the same", i, got, id)
 			}
 		}
 	}))
@@ -433,24 +411,26 @@ func TestTheOperationsOnAStreamShowInNoReadOfTheirTransaction(t *testing.T) {
 }
 
 // A request with an idempotency key whose record is valid gets the first
-// response with replayed: the results of its EMITs and of its structured
-// emits, with the values that the first commit gave the events, and the
-// events are in the Stream once. An interactive transaction with the key
-// gets the events of its first commit.
+// response with replayed: the results of its EMITs, with the values that the
+// first commit gave the events, and the events are in the Stream once. An
+// interactive transaction with the key gets its first commit with
+// replayed, and its event is in the Stream once.
 func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("the batch has structured emits, and the test sends its interactive transactions itself"),
+		send:   BatchOnly("RETURNING seq of a batch, and the test sends its interactive transactions itself"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
 			req := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "emit-1",
-				Statements:     []*osmiav1.SqlStep{sqlStep("EMIT INTO ev TYPE 'sql' PAYLOAD X'01' RETURNING event_id, seq, emitted_at")},
-				Emits:          []*osmiav1.EmitMutation{{Stream: "ev", Type: "structured", Payload: []byte{2}}},
+				Steps: []*osmiav1.SqlStep{
+					sqlStep("EMIT INTO ev TYPE 'sql' PAYLOAD X'01' RETURNING event_id, seq, emitted_at"),
+					sqlStep("EMIT INTO ev TYPE 'second' PAYLOAD X'02' RETURNING event_id, seq, emitted_at"),
+				},
 			}
 			first := cl.sendNotRecorded(t, req)
 			second := cl.sendNotRecorded(t, req)
@@ -463,7 +443,7 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 			}
 			cl.checkBoth(t, "SELECT seq, type FROM ev ORDER BY seq", nil, []*osmiav1.Column{streamColumns[1], streamColumns[4]}, []*osmiav1.Row{
 				values(uint64Value(1), stringValue("sql")),
-				values(uint64Value(2), stringValue("structured")),
+				values(uint64Value(2), stringValue("second")),
 			}, true)
 			if c.entryPoint != entryGRPC {
 				return
@@ -491,8 +471,11 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if len(answers[0].GetEmits()) != 1 || answers[0].GetEmits()[0].GetSeq() != 3 || !answers[1].GetReplayed() || !proto.Equal(answers[0].GetEmits()[0], answers[1].GetEmits()[0]) {
-				t.Errorf("the commits of the interactive transactions gave %v, want the event 3, and then the same event with replayed", answers)
+			if answers[0].GetReplayed() || !answers[1].GetReplayed() {
+				t.Errorf("the commits of the interactive transactions gave %v, want a commit, and then the same with replayed", answers)
+			}
+			if rows := cl.queryNotRecorded(t, "", "SELECT type FROM ev WHERE seq > 2"); len(rows) != 1 || rows[0].GetValues()[0].GetStringValue() != "interactive" {
+				t.Errorf("the stream has the events %v after the seq 2, want the event of the interactive transaction once", rows)
 			}
 		},
 	})
@@ -536,22 +519,22 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 				{emit("TYPE '_db' PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'a..b' PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'Upper' PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE ? PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("a", 256))}, invalidValue},
-				{emit("TYPE ? PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("a.", 16) + "a")}, invalidValue},
+				{emit("TYPE $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("a", 256))}, invalidValue},
+				{emit("TYPE $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("a.", 16) + "a")}, invalidValue},
 				{emit("TYPE 'e' PAYLOAD NULL"), nil, invalidValue},
 				{emit("TYPE 'e' ORDERING KEY '' PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' ORDERING KEY ? PAYLOAD X''"), []*osmiav1.Value{stringValue("a\nb")}, invalidValue},
-				{emit("TYPE 'e' ORDERING KEY ? PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("k", 256))}, invalidValue},
+				{emit("TYPE 'e' ORDERING KEY $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue("a\nb")}, invalidValue},
+				{emit("TYPE 'e' ORDERING KEY $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("k", 256))}, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['_db' => 'v'] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ? PAYLOAD X''"), []*osmiav1.Value{headers("_db", "v")}, invalidValue},
+				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{headers("_db", "v")}, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['Upper' => 'v'] PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['' => 'v'] PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['h' => NULL] PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS NULL PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ? PAYLOAD X''"), []*osmiav1.Value{nullValue()}, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS ? PAYLOAD X''"), "?")}}},
+				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{nullValue()}, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), "$p1")}}},
 				{emit("TYPE 'e' HEADERS MAP['h' => 'a', 'h' => 'b'] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS ? PAYLOAD X''"), []*osmiav1.Value{headers(manyHeaders...)}, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['h' => ?] PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("v", 16<<10))}, invalidValue},
+				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{headers(manyHeaders...)}, invalidValue},
+				{emit("TYPE 'e' HEADERS MAP['h' => $p1] PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("v", 16<<10))}, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['" + strings.Repeat("h", 65) + "' => 'v'] PAYLOAD X''"), nil, invalidValue},
 				{emit("TYPE 'e' HEADERS MAP['h' => 5] PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS MAP['h' => 5] PAYLOAD X''"), "MAP")}}},
 				{emit("TYPE 'e' HEADERS 'h' PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS 'h' PAYLOAD X''"), "'h'")}}},
@@ -562,7 +545,7 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 			cl.emitIn(t, "acme",
 				sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"),
 				sqlStep("EMIT INTO ev TYPE 'e' ORDERING KEY NULL HEADERS MAP[] PAYLOAD X'02'"),
-				sqlStep("EMIT INTO ev TYPE 'e' HEADERS ? PAYLOAD X'04'", headers("b", "2", "a", "1")),
+				sqlStep("EMIT INTO ev TYPE 'e' HEADERS $p1 PAYLOAD X'04'", headers("b", "2", "a", "1")),
 				sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v']"),
 			)
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' ORDERING KEY 'k:1' HEADERS MAP['trace-id_2' => ''] PAYLOAD X'03'"))
@@ -591,47 +574,9 @@ func TestAnEventHasAtMostOneMebibyte(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
 			payload := make([]byte, 1<<20-2)
-			sql := "EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v'] PAYLOAD ?"
+			sql := "EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v'] PAYLOAD $p1"
 			cl.emitIn(t, "", sqlStep(sql, bytesValue(payload...)))
 			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}}, sqlStep(sql, bytesValue(append(payload, 0)...)))
-		},
-	})
-}
-
-// A structured emit follows the rules of an EMIT, and its error has the
-// index of the emit in emitIndex. A batch can have emits and no statement.
-// A batch that sends DDL cannot have a structured emit. A name of a Stream
-// that names no Stream fails with OBJECT_NOT_FOUND.
-func TestAStructuredEmitChecksItsEvent(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entry:  AllEntryPoints(),
-		config: AllConfigs(),
-		send:   BatchOnly("a structured emit is a field of a batch"),
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-			ok := &osmiav1.EmitMutation{Stream: "ev", Type: "e"}
-			for _, f := range []struct {
-				name string
-				emit *osmiav1.EmitMutation
-				want failure
-			}{
-				{"an empty type", &osmiav1.EmitMutation{Stream: "ev"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"a header of the DB", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Headers: map[string]string{"_x": "v"}}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"a name without a visibility", &osmiav1.EmitMutation{Stream: "ev", Type: "e", Name: "n"}, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"a table", &osmiav1.EmitMutation{Stream: "t", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}},
-				{"a namespace that does not exist", &osmiav1.EmitMutation{Stream: "nope.ev", Type: "e"}, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "SCHEMA", "objectName": "nope"}}},
-			} {
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Emits: []*osmiav1.EmitMutation{ok, f.emit}})
-				f.want.metadata = withField(f.want.metadata, "emitIndex", "1")
-				checkFailure(t, "a structured emit with "+f.name, got, f.want)
-			}
-			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))")}, Emits: []*osmiav1.EmitMutation{ok}})
-			checkFailure(t, "a structured emit with DDL", got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{"emitIndex": "0"}})
-			cl.emitTx(t, &osmiav1.ExecuteTxRequest{Emits: []*osmiav1.EmitMutation{ok, ok}})
-			cl.checkBoth(t, "SELECT count(*) FROM ev", nil, []*osmiav1.Column{{Type: "INT64"}}, []*osmiav1.Row{values(int64Value(2))}, true)
 		},
 	})
 }
@@ -673,7 +618,7 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 			)
 			payload := bytesValue(make([]byte, 600<<10)...)
 			emit := func(stream, typ string) *osmiav1.SqlStep {
-				return sqlStep("EMIT INTO "+stream+" TYPE '"+typ+"' PAYLOAD ?", payload)
+				return sqlStep("EMIT INTO "+stream+" TYPE '"+typ+"' PAYLOAD $p1", payload)
 			}
 			cl.emitIn(t, "", emit("full", "first"))
 			// The commit decides the limits, so the error has no stepIndex.
@@ -854,8 +799,8 @@ func TestReadTheEventsOfAStream(t *testing.T) {
 					values(nullValue(), stringValue("invoice.created")), values(nullValue(), stringValue("invoice.paid")),
 				}},
 				{"SELECT tenant, type FROM ev WHERE tenant = 'acme' AND seq > 1", nil, []*osmiav1.Row{values(stringValue("acme"), stringValue("a.two"))}},
-				{"SELECT tenant, type FROM ev WHERE tenant = ?", []*osmiav1.Value{stringValue("beta")}, []*osmiav1.Row{values(stringValue("beta"), stringValue("b.one"))}},
-				{"SELECT tenant, type FROM ev WHERE tenant = ?", []*osmiav1.Value{stringValue("a b")}, nil},
+				{"SELECT tenant, type FROM ev WHERE tenant = $p1", []*osmiav1.Value{stringValue("beta")}, []*osmiav1.Row{values(stringValue("beta"), stringValue("b.one"))}},
+				{"SELECT tenant, type FROM ev WHERE tenant = $p1", []*osmiav1.Value{stringValue("a b")}, nil},
 				{"SELECT tenant, type FROM ev WHERE seq >= 2", nil, []*osmiav1.Row{values(nullValue(), stringValue("invoice.created")), values(stringValue("acme"), stringValue("a.two"))}},
 			} {
 				cl.checkQueryParamsIn(t, "", q.sql+" ORDER BY tenant NULLS FIRST, type", q.params, tenantType, q.want, true)
@@ -993,7 +938,7 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 		} {
 			a := cl.begin(t, &osmiav1.BeginTx{})
 			a.run(t, sqlStep(tc.read))
-			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
 			if strings.HasPrefix(tc.write, "DROP") {
 				cl.execDDL(t, sqlStep(tc.write))
 			} else {

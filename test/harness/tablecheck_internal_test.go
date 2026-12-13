@@ -53,34 +53,34 @@ func ruleRequests() []txOp {
 	return []txOp{
 		rDDL: {method: MethodExecuteTx, steps: ddl, key: ddlMarkerKey(10)},
 		rSetupShared: batch("",
-			step("INSERT INTO np (id, u, c, w) VALUES (?, ?, ?, ?), (?, ?, ?, ?)", i(0), i(0), i(0), s("a"), i(1), i(1), i(1), s("b")),
-			step("INSERT INTO nc (id, p, w) VALUES (?, ?, ?)", i(10), i(0), s("c")),
+			step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4), ($p5, $p6, $p7, $p8)", i(0), i(0), i(0), s("a"), i(1), i(1), i(1), s("b")),
+			step("INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3)", i(10), i(0), s("c")),
 			markerStep(1)),
 		rSetupTA: batch("ta",
-			step("INSERT INTO ap (n, w) VALUES (?, ?), (?, ?)", i(100), s("a1"), i(90), s("a2")),
-			step("INSERT INTO ac (p, k, w) VALUES (?, ?, ?)", i(1), i(0), s("x")),
-			step("INSERT INTO em (id, m, w) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)",
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4)", i(100), s("a1"), i(90), s("a2")),
+			step("INSERT INTO ac (p, k, w) VALUES ($p1, $p2, $p3)", i(1), i(0), s("x")),
+			step("INSERT INTO em (id, m, w) VALUES ($p1, $p2, $p3), ($p4, $p5, $p6), ($p7, $p8, $p9), ($p10, $p11, $p12)",
 				i(0), null, s("e0"), i(1), i(0), s("e1"), i(2), i(0), s("e2"), i(3), i(1), s("e3")),
 			markerStepIn("ta", 11)),
 		rSetupTB: batch("tb",
-			step("INSERT INTO ap (n, w) VALUES (?, ?)", i(100), s("b1")),
-			step("INSERT INTO ac (p, k, w) VALUES (?, ?, ?)", i(1), i(0), s("y")),
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2)", i(100), s("b1")),
+			step("INSERT INTO ac (p, k, w) VALUES ($p1, $p2, $p3)", i(1), i(0), s("y")),
 			markerStepIn("tb", 12)),
 		rPaths:      query(pathsAndChildren),
 		rChildren:   query("SELECT x.g, x.id, x.n, x.d, ARRAY(SELECT c.k FROM ac AS c WHERE c.p = x.id AND c.g = x.g ORDER BY k) AS ks FROM ap AS x"),
 		rChildPaths: query("SELECT c.g, c.p, c.pl.n, c.pl.d FROM ac AS c"),
-		rIn:         query("SELECT c.id FROM nc AS c WHERE c.p IN (SELECT x.id FROM np AS x WHERE x.c = ?)", i(0)),
-		rUnique:     batch("", step("INSERT INTO np (id, u, c, w) VALUES (?, ?, ?, ?)", i(5), i(1), i(0), s("f")), markerStep(2)),
-		rCheck:      batch("ta", step("UPDATE ap SET n = n + ?, w = ? WHERE id = ?", i(-200), s("f"), i(1)), markerStepIn("ta", 3)),
-		rReference:  batch("tb", step("INSERT INTO ac (p, k, w) VALUES (?, ?, ?)", i(2), i(5), s("f")), markerStepIn("tb", 4)),
-		rDependents: batch("", step("DELETE FROM np WHERE id = ?", i(0)), markerStep(5)),
+		rIn:         query("SELECT c.id FROM nc AS c WHERE c.p IN (SELECT x.id FROM np AS x WHERE x.c = $p1)", i(0)),
+		rUnique:     batch("", step("INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4)", i(5), i(1), i(0), s("f")), markerStep(2)),
+		rCheck:      batch("ta", step("UPDATE ap SET n = n + $p1, w = $p2 WHERE id = $p3", i(-200), s("f"), i(1)), markerStepIn("ta", 3)),
+		rReference:  batch("tb", step("INSERT INTO ac (p, k, w) VALUES ($p1, $p2, $p3)", i(2), i(5), s("f")), markerStepIn("tb", 4)),
+		rDependents: batch("", step("DELETE FROM np WHERE id = $p1", i(0)), markerStep(5)),
 		rNumbers: batch("ta",
-			step("INSERT INTO ap (n, w) VALUES (?, ?), (?, ?) RETURNING id, n, d", i(100), s("a3"), i(80), s("a4")),
-			step("UPDATE ap SET n = n + ?, w = ? WHERE id = ? RETURNING id, n, d", i(10), s("a1"), i(1)),
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4) RETURNING id, n, d", i(100), s("a3"), i(80), s("a4")),
+			step("UPDATE ap SET n = n + $p1, w = $p2 WHERE id = $p3 RETURNING id, n, d", i(10), s("a1"), i(1)),
 			markerStepIn("ta", 6)),
-		rIndexed: batch("", step("UPDATE np SET c = ?, u = ?, w = ? WHERE id = ?", i(2), null, s("b"), i(1)), markerStep(7)),
-		rManager: batch("ta", step("DELETE FROM em WHERE id = ? OR m = ?", i(1), i(1)), markerStepIn("ta", 8)),
-		rAfter:   query("SELECT x.id, x.u, x.c FROM np AS x WHERE x.c = ?", i(2)),
+		rIndexed: batch("", step("UPDATE np SET c = $p1, u = $p2, w = $p3 WHERE id = $p4", i(2), null, s("b"), i(1)), markerStep(7)),
+		rManager: batch("ta", step("DELETE FROM em WHERE id = $p1 OR m = $p2", i(1), i(1)), markerStepIn("ta", 8)),
+		rAfter:   query("SELECT x.id, x.u, x.c FROM np AS x WHERE x.c = $p1", i(2)),
 	}
 }
 
@@ -342,15 +342,15 @@ func TestCountRuleScenesCountsTheScenesOfTheHistory(t *testing.T) {
 	}
 	i, s := Int64Value, StringValue
 	unique := func(u int64) Step {
-		return Step{SQL: "INSERT INTO np (id, u, c, w) VALUES (?, ?, ?, ?)", Params: []Value{i(9), i(u), i(0), s("m")}}
+		return Step{SQL: "INSERT INTO np (id, u, c, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{i(9), i(u), i(0), s("m")}}
 	}
-	indexed := Step{SQL: "UPDATE np SET c = ?, w = ? WHERE id = ?", Params: []Value{i(1), s("m"), i(0)}}
-	generated := Step{SQL: "UPDATE ap SET n = n + ?, w = ? WHERE id = ?", Params: []Value{i(1), s("m"), i(1)}}
-	number := Step{SQL: "INSERT INTO ap (n, w) VALUES (?, ?)", Params: []Value{i(100), s("m")}}
-	deleteAP := Step{SQL: "DELETE FROM ap WHERE id = ?", Params: []Value{i(2)}}
-	child := Step{SQL: "INSERT INTO ac (g, p, k, w) VALUES (?, ?, ?, ?)", Params: []Value{s("ta"), i(2), i(5), s("m")}}
-	deleteNP := Step{SQL: "DELETE FROM np WHERE id = ?", Params: []Value{i(1)}}
-	plainChild := Step{SQL: "INSERT INTO nc (id, p, w) VALUES (?, ?, ?)", Params: []Value{i(9), i(1), s("m")}}
+	indexed := Step{SQL: "UPDATE np SET c = $p1, w = $p2 WHERE id = $p3", Params: []Value{i(1), s("m"), i(0)}}
+	generated := Step{SQL: "UPDATE ap SET n = n + $p1, w = $p2 WHERE id = $p3", Params: []Value{i(1), s("m"), i(1)}}
+	number := Step{SQL: "INSERT INTO ap (n, w) VALUES ($p1, $p2)", Params: []Value{i(100), s("m")}}
+	deleteAP := Step{SQL: "DELETE FROM ap WHERE id = $p1", Params: []Value{i(2)}}
+	child := Step{SQL: "INSERT INTO ac (g, p, k, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{s("ta"), i(2), i(5), s("m")}}
+	deleteNP := Step{SQL: "DELETE FROM np WHERE id = $p1", Params: []Value{i(1)}}
+	plainChild := Step{SQL: "INSERT INTO nc (id, p, w) VALUES ($p1, $p2, $p3)", Params: []Value{i(9), i(1), s("m")}}
 	for _, tc := range []struct {
 		name string
 		ops  []Op
@@ -388,14 +388,14 @@ func TestCheckTransactionsTransientTenantRowIDDoesNotCollideAcrossTenants(t *tes
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(10)},
 		batch("tenant-0",
-			step("INSERT INTO ap (n, w) VALUES (?, ?), (?, ?)", i(100), s("t0-1"), i(100), s("t0-2")),
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4)", i(100), s("t0-1"), i(100), s("t0-2")),
 			markerStepIn("tenant-0", 1)),
 		batch("tenant-1",
-			step("INSERT INTO ap (n, w) VALUES (?, ?)", i(100), s("t1-1")),
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2)", i(100), s("t1-1")),
 			markerStepIn("tenant-1", 2)),
 		batch("tenant-1",
-			step("INSERT INTO ap (n, w) VALUES (?, ?)", i(100), s("t1-2")),
-			step("DELETE FROM ap WHERE id = ?", i(2)),
+			step("INSERT INTO ap (n, w) VALUES ($p1, $p2)", i(100), s("t1-2")),
+			step("DELETE FROM ap WHERE id = $p1", i(2)),
 			markerStepIn("tenant-1", 3)),
 	}
 	want := []Outcome{OK, OK, OK, OK}

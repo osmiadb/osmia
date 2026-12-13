@@ -49,8 +49,8 @@ func typeScriptRequests() []txOp {
 			key: ddlMarkerKey(10),
 		},
 		typeOpSetup: batch(
-			Step{SQL: "INSERT INTO kf (k, v) VALUES (?, ?), (?, ?), (?, ?)", Params: []Value{Float64Value(2.5), Int64Value(1), negZero, Int64Value(2), Float64Value(-1.5), Int64Value(3)}},
-			Step{SQL: "INSERT INTO tv (k, d, s, m, ts) VALUES (?, ?, ?, ?, ?)", Params: []Value{
+			Step{SQL: "INSERT INTO kf (k, v) VALUES ($p1, $p2), ($p3, $p4), ($p5, $p6)", Params: []Value{Float64Value(2.5), Int64Value(1), negZero, Int64Value(2), Float64Value(-1.5), Int64Value(3)}},
+			Step{SQL: "INSERT INTO tv (k, d, s, m, ts) VALUES ($p1, $p2, $p3, $p4, $p5)", Params: []Value{
 				Int64Value(1), DecimalValue("1.5"), StructValue(Int64Value(7), NullValue()),
 				MapValue(MapEntry{Key: Float64Value(2.5), Value: StringValue("b")}, MapEntry{Key: negZero, Value: StringValue("a")}),
 				TimestampValue(-1, 999999500),
@@ -59,8 +59,8 @@ func typeScriptRequests() []txOp {
 		),
 		typeOpOrderedRead: query("SELECT * FROM kf ORDER BY k"),
 		typeOpRead:        query("SELECT * FROM tv"),
-		typeOpUpdate:      batch(Step{SQL: "UPDATE tv SET d = ? WHERE k = ?", Params: []Value{DecimalValue("+2.500"), Int64Value(1)}}, markerStep(2)),
-		typeOpRangeRead:   query("SELECT * FROM kf WHERE k >= ? AND k < ? ORDER BY k", negZero, Float64Value(3)),
+		typeOpUpdate:      batch(Step{SQL: "UPDATE tv SET d = $p1 WHERE k = $p2", Params: []Value{DecimalValue("+2.500"), Int64Value(1)}}, markerStep(2)),
+		typeOpRangeRead:   query("SELECT * FROM kf WHERE k >= $p1 AND k < $p2 ORDER BY k", negZero, Float64Value(3)),
 	}
 }
 

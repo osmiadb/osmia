@@ -69,7 +69,7 @@ func createWideTable(name string, columns int) string {
 // place of its SQL.
 func (c *client) ddl(t *testing.T, what string, steps ...*osmiav1.SqlStep) {
 	t.Helper()
-	res, err := c.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: steps})
+	res, err := c.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: steps})
 	if got := record(t, "ExecuteTx", res, err); got.code != 0 {
 		t.Fatalf("%s = %v, want its results", what, got)
 	}
@@ -80,7 +80,7 @@ func (c *client) ddl(t *testing.T, what string, steps ...*osmiav1.SqlStep) {
 // statement. what names the batch in the message, in place of its SQL.
 func (c *client) ddlFails(t *testing.T, what string, want failure, steps ...*osmiav1.SqlStep) {
 	t.Helper()
-	res, err := c.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: steps})
+	res, err := c.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: steps})
 	checkFailure(t, what, record(t, "ExecuteTx", res, err), stepFailure(want, len(steps)))
 }
 

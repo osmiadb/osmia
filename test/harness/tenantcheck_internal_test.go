@@ -67,13 +67,13 @@ func tenantRequests() []txOp {
 		return []Value{Int64Value(k), StringValue(fmt.Sprintf("m%d", m)), NullValue(), Int64Value(startAmount)}
 	}
 	insert := func(table string, rows ...[]Value) Step {
-		s := Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", len(rows)), ", ")}
+		s := Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + paramTuples(len(rows), 4)}
 		for _, r := range rows {
 			s.Params = append(s.Params, r...)
 		}
 		return s
 	}
-	key := Step{SQL: "SELECT * FROM tn0 WHERE k >= ? AND k < ?", Params: []Value{Int64Value(0), Int64Value(10)}}
+	key := Step{SQL: "SELECT * FROM tn0 WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(0), Int64Value(10)}}
 	return []txOp{
 		opTenantDDL:        {method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(markerTenantDDL)},
 		opTenantSetupPlain: in("", insert("t0", row(1, markerTenantSetupPlain)), marker(markerTenantSetupPlain)),
@@ -81,15 +81,15 @@ func tenantRequests() []txOp {
 		opTenantSetupB:     in(tenantB, insert("tn0", row(1, markerTenantSetupB), row(2, markerTenantSetupB)), markerIn(tenantB, markerTenantSetupB)),
 		opInsertInA:        in(tenantA, insert("tn0", row(3, markerInsertInA)), markerIn(tenantA, markerInsertInA)),
 		opQueryInA:         {method: MethodQuery, tenant: tenantA, steps: []Step{selectAll("tn0")}},
-		opUpdateInB:        in(tenantB, Step{SQL: "UPDATE tn0 SET n = n + ?, w = ? WHERE k = ?", Params: []Value{Int64Value(5), StringValue(fmt.Sprintf("m%d", markerUpdateInB)), Int64Value(1)}}, markerIn(tenantB, markerUpdateInB)),
-		opDeleteInB:        in(tenantB, Step{SQL: "DELETE FROM tn0 WHERE k = ?", Params: []Value{Int64Value(2)}}, markerIn(tenantB, markerDeleteInB)),
+		opUpdateInB:        in(tenantB, Step{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(5), StringValue(fmt.Sprintf("m%d", markerUpdateInB)), Int64Value(1)}}, markerIn(tenantB, markerUpdateInB)),
+		opDeleteInB:        in(tenantB, Step{SQL: "DELETE FROM tn0 WHERE k = $p1", Params: []Value{Int64Value(2)}}, markerIn(tenantB, markerDeleteInB)),
 		opTruncateInA:      in(tenantA, Step{SQL: "TRUNCATE TABLE tn0"}, insert("tn0", row(5, markerTruncateInA)), markerIn(tenantA, markerTruncateInA)),
 		opReadInB:          in(tenantB, key),
 		opTruncatePlain:    in("", Step{SQL: "TRUNCATE TABLE t0"}, marker(markerTruncatePlain)),
 		opQueryEveryTenant: {method: MethodQuery, steps: []Step{selectAll("tn0")}},
 		opInsertInB:        in(tenantB, insert("tn0", row(6, markerInsertInB)), markerIn(tenantB, markerInsertInB)),
 		opTruncateForB:     in(tenantB, Step{SQL: "TRUNCATE TABLE tn0"}, markerIn(tenantB, markerTruncateForB)),
-		opPurgeA:           in(tenantA, Step{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tenantA)}}, markerIn(tenantA, markerPurgeA)),
+		opPurgeA:           in(tenantA, Step{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tenantA)}}, markerIn(tenantA, markerPurgeA)),
 		opQueryAfterPurge:  {method: MethodQuery, steps: []Step{selectAll("tn0")}},
 	}
 }
@@ -394,11 +394,11 @@ func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}, {SQL: createRuleTables[6]}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
-			{SQL: "INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w) VALUES (?, ?, ?, ?, ?, ?)", Params: []Value{Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(Int64Value(1), Int64Value(2)), NullValue(), StringValue("a")}},
+			{SQL: "INSERT INTO " + tbmTable + " (id, cat, flag, tags, p, w) VALUES ($p1, $p2, $p3, $p4, $p5, $p6)", Params: []Value{Int64Value(1), Int64Value(10), BoolValue(true), ArrayValue(Int64Value(1), Int64Value(2)), NullValue(), StringValue("a")}},
 			markerStepIn(tenantA, 2),
 		}},
 		{method: MethodExecuteTx, tenant: tenantA, steps: []Step{
-			{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tenantA)}},
+			{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tenantA)}},
 			markerStepIn(tenantA, 3),
 		}},
 	}

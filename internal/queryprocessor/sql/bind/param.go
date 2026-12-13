@@ -4,15 +4,13 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // ParamSpec describes the statically inferred type of a parameter of a bound
-// statement: of one '?', or of one occurrence of a '$<name>', or of all the
-// occurrences of a '$<name>' together.
+// statement: of one occurrence of a '$<name>', or of all the occurrences of
+// a '$<name>' together.
 type ParamSpec struct {
 	// Type is the complete static type inferred for the parameter. In
 	// expression contexts of base type T, Type is Nullable(T) when Nullable
@@ -83,15 +81,11 @@ type ParamEntry struct {
 // ParamID of the parameter: the index of its value in Env.Params.
 type ParamTable []ParamEntry
 
-// Bound is the result of binding one statement: the bound statement and the
-// statically inferred parameter specifications. A statement with '?'
-// parameters has Params, one for each '?' in the order of the text, and a
-// statement with '$<name>' parameters has Named. A statement without
-// parameters has neither.
+// Bound is the result of binding one statement: the bound statement and its
+// named parameters, with their statically inferred types.
 type Bound struct {
 	Statement Statement
-	Params    []ParamSpec
-	Named     ParamTable
+	Params    ParamTable
 }
 
 // deferredParam records a bare '?' in a SELECT item whose type may be inferred
@@ -110,7 +104,7 @@ func (b *binder) compileParam(e *syntax.Param, want expect) (*Expr, error) {
 	}
 	t := want.t.NonNull()
 	if !t.Complete() {
-		return nil, mismatch(e.Pos(), "the parameter ? has no type from its static context; write CAST(? AS <type>)")
+		return nil, mismatch(e.Pos(), "the parameter $"+e.Name+" has no type from its static context; write CAST($"+e.Name+" AS <type>)")
 	}
 	if t.Kind() == types.Timestamp {
 		t = types.Of(types.Timestamp)
@@ -138,16 +132,11 @@ func (b *binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 	if p.Index < 0 || p.Index >= len(b.params) {
 		return nil, fmt.Errorf("bind: parameter index %d out of range (%d)", p.Index, len(b.params))
 	}
-	if p.Name == "" && b.named {
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement has the parameter ? at the offset %d and a $<name> parameter; write all its parameters as $<name>", p.Pos()))
-	}
 	spec.Pos = p.Pos()
 	spec.ValueRow = b.valueRow
 	b.params[p.Index] = spec
-	if p.Name != "" {
-		if err := b.paramOccurrence(p); err != nil {
-			return nil, err
-		}
+	if err := b.paramOccurrence(p); err != nil {
+		return nil, err
 	}
 	ids, i := b.ids, p.Index
 	return newExpr(spec.Type, func(_ []types.Value, env *Env) (types.Value, error) {
@@ -225,7 +214,7 @@ func (b *binder) unified(n int, occ []int) (ParamSpec, error) {
 // none.
 func (b *binder) knownParam(p *syntax.Param) (ParamSpec, bool, error) {
 	n, ok := b.paramIDs[p.Name]
-	if p.Name == "" || !ok {
+	if !ok {
 		return ParamSpec{}, false, nil
 	}
 	occ := slices.Clone(b.occurrences[n])

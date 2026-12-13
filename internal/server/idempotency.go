@@ -97,6 +97,33 @@ func batchIdempotency(req *osmiav1.ExecuteTxRequest, res **osmiav1.ExecuteTxResp
 	}, nil
 }
 
+// catalogIdempotency returns the idempotency key of the catalog transaction
+// req, as batchIdempotency returns the key of a batch, with the functions
+// that record and replay its response res.
+func catalogIdempotency(req *osmiav1.ExecuteCatalogTxRequest, res **osmiav1.ExecuteCatalogTxResponse) (*queryprocessor.Idempotency, error) {
+	key, ttl, ok, err := idempotencyKey(req.GetIdempotencyKey(), req.GetIdempotencyTtl(), "ExecuteCatalogTxRequest")
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &queryprocessor.Idempotency{
+		Key:  key,
+		TTL:  ttl,
+		Hash: requestHash(req.ProtoReflect(), "tag"),
+		Response: func() ([]byte, error) {
+			return proto.Marshal(*res)
+		},
+		Replay: func(response []byte) error {
+			r := &osmiav1.ExecuteCatalogTxResponse{}
+			if err := proto.Unmarshal(response, r); err != nil {
+				return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)
+			}
+			r.Replayed = true
+			*res = r
+			return nil
+		},
+	}, nil
+}
+
 // requestHash returns the SHA-256 hash of the canonical bytes of the request
 // m without its field skip. Two requests with the same fields and values
 // have the same hash, so the hash compares two requests.
@@ -239,9 +266,8 @@ func appendField(b []byte, number protoreflect.FieldNumber, fd protoreflect.Fiel
 // and replay the first response to replayed. It returns nil when b has no
 // key, and fails as idempotencyKey does.
 //
-// The response of the commit holds the emits of the transaction, which the
-// commit completes. A record that a batch wrote gives the emits of its
-// response.
+// A record that a batch wrote replays as an answer to CommitTx with no
+// result.
 func interactiveIdempotency(b *osmiav1.BeginTx, replayed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
 	key, ttl, ok, err := idempotencyKey(b.GetIdempotencyKey(), b.GetIdempotencyTtl(), "BeginTx")
 	if err != nil || !ok {
@@ -250,19 +276,15 @@ func interactiveIdempotency(b *osmiav1.BeginTx, replayed **osmiav1.CommitTxResul
 	return &queryprocessor.InteractiveKey{
 		Key: key,
 		TTL: ttl,
-		Response: func(emits []queryprocessor.EmitResult) ([]byte, error) {
-			return proto.Marshal(&osmiav1.CommitTxResult{Emits: emitResults(emits)})
+		Response: func() ([]byte, error) {
+			return proto.Marshal(&osmiav1.CommitTxResult{})
 		},
 		Replay: func(fromBatch bool, response []byte) error {
 			r := &osmiav1.CommitTxResult{}
-			if fromBatch {
-				batch := &osmiav1.ExecuteTxResponse{}
-				if err := proto.Unmarshal(response, batch); err != nil {
+			if !fromBatch {
+				if err := proto.Unmarshal(response, r); err != nil {
 					return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)
 				}
-				r.Emits = batch.GetEmits()
-			} else if err := proto.Unmarshal(response, r); err != nil {
-				return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)
 			}
 			r.Replayed = true
 			*replayed = r

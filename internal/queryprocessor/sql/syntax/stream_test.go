@@ -16,7 +16,7 @@ func TestStreamStatements(t *testing.T) {
 			"(create-stream if-not-exists app.domain_events (settings retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = 5, m = (neg 1)))",
 		},
 		{"CREATE STREAM if", "(create-stream if)"},
-		{"CREATE STREAM s (a = ?, b = f(1))", "(create-stream s (settings a = ?0, b = (call f 1)))"},
+		{"CREATE STREAM s (a = $p1, b = f(1))", "(create-stream s (settings a = $p1, b = (call f 1)))"},
 		{
 			"CREATE STREAM IF NOT EXISTS billing.invoice_paid (invoice_id billing.invoice_id, amount DECIMAL(12, 2), paid_at TIMESTAMP DEFAULT NOW(), CHECK (amount >= 0)) WITH (retention = 'LIMITS', max_age = '7 days')",
 			"(create-stream if-not-exists billing.invoice_paid (column invoice_id (named billing.invoice_id)) (column amount (DECIMAL 12 2)) (column paid_at TIMESTAMP (default (call NOW))) (check (>= amount 0)) (with (settings retention = 'LIMITS', max_age = '7 days')))",
@@ -44,28 +44,28 @@ func TestStreamStatements(t *testing.T) {
 		{"truncate stream app.e;", "(truncate-stream app.e)"},
 
 		// EMIT.
-		{"EMIT INTO s TYPE 'a' PAYLOAD ?", "(emit s (type 'a') (payload ?0))"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD $p1", "(emit s (type 'a') (payload $p1))"},
 		{"EMIT INTO s TYPE 'a'", "(emit s (type 'a'))"},
-		{"EMIT INTO s TYPE 'a' HEADERS ? VISIBLE AFTER ? NAMED ? RETURNING receipt", "(emit s (type 'a') (headers ?0) (visible-after ?1 (named ?2)) (returning [receipt]))"},
+		{"EMIT INTO s TYPE 'a' HEADERS $p1 VISIBLE AFTER $p2 NAMED $p3 RETURNING receipt", "(emit s (type 'a') (headers $p1) (visible-after $p2 (named $p3)) (returning [receipt]))"},
 		{
-			"emit into app.s type ? ordering key 'order:7' headers MAP['traceparent' => ?, 'source' => 'billing'] payload CAST(? AS BYTES) returning event_id, seq AS n",
-			"(emit app.s (type ?0) (ordering-key 'order:7') (headers (map (=> 'traceparent' ?1) (=> 'source' 'billing'))) (payload (cast ?2 BYTES)) (returning [event_id, seq as n]))",
+			"emit into app.s type $p1 ordering key 'order:7' headers MAP['traceparent' => $p2, 'source' => 'billing'] payload CAST($p3 AS BYTES) returning event_id, seq AS n",
+			"(emit app.s (type $p1) (ordering-key 'order:7') (headers (map (=> 'traceparent' $p2) (=> 'source' 'billing'))) (payload (cast $p3 BYTES)) (returning [event_id, seq as n]))",
 		},
-		{"EMIT INTO s TYPE 'a' HEADERS ? PAYLOAD ?", "(emit s (type 'a') (headers ?0) (payload ?1))"},
+		{"EMIT INTO s TYPE 'a' HEADERS $p1 PAYLOAD $p2", "(emit s (type 'a') (headers $p1) (payload $p2))"},
 		{"EMIT INTO s TYPE 'a' HEADERS h || MAP[] PAYLOAD p FROM t", "(emit s (type 'a') (headers (|| h (map))) (payload p) (from t))"},
 		{
 			"EMIT INTO t TYPE 'x' PAYLOAD p VISIBLE AT NOW() + INTERVAL '1 hour'",
 			"(emit t (type 'x') (payload p) (visible-at (+ (call NOW) (INTERVAL '1 hour'))))",
 		},
 		{
-			"EMIT INTO t TYPE 'x' PAYLOAD ? VISIBLE AFTER INTERVAL '30 minutes' NAMED 'order:123:expire' ON CONFLICT IGNORE RETURNING receipt",
-			"(emit t (type 'x') (payload ?0) (visible-after (INTERVAL '30 minutes') (named 'order:123:expire') on-conflict-ignore) (returning [receipt]))",
+			"EMIT INTO t TYPE 'x' PAYLOAD $p1 VISIBLE AFTER INTERVAL '30 minutes' NAMED 'order:123:expire' ON CONFLICT IGNORE RETURNING receipt",
+			"(emit t (type 'x') (payload $p1) (visible-after (INTERVAL '30 minutes') (named 'order:123:expire') on-conflict-ignore) (returning [receipt]))",
 		},
 		{
-			"EMIT INTO t TYPE 'x' PAYLOAD ? VISIBLE AT ? NAMED ? ON CONFLICT REJECT",
-			"(emit t (type 'x') (payload ?0) (visible-at ?1 (named ?2) on-conflict-reject))",
+			"EMIT INTO t TYPE 'x' PAYLOAD $p1 VISIBLE AT $p2 NAMED $p3 ON CONFLICT REJECT",
+			"(emit t (type 'x') (payload $p1) (visible-at $p2 (named $p3) on-conflict-reject))",
 		},
-		{"EMIT INTO t TYPE 'x' PAYLOAD ? VISIBLE AFTER ? NAMED ?", "(emit t (type 'x') (payload ?0) (visible-after ?1 (named ?2)))"},
+		{"EMIT INTO t TYPE 'x' PAYLOAD $p1 VISIBLE AFTER $p2 NAMED $p3", "(emit t (type 'x') (payload $p1) (visible-after $p2 (named $p3)))"},
 		{
 			"EMIT INTO e TYPE 'invoice.overdue' PAYLOAD CAST(json_object('id', id) AS BYTES) FROM invoices WHERE due < NOW() AND status = 'UNPAID' ORDER BY due DESC, id RETURNING *",
 			"(emit e (type 'invoice.overdue') (payload (cast (call json_object 'id' id) BYTES)) (from invoices) (where (and (< due (call NOW)) (= status 'UNPAID'))) (order-by due desc, id) (returning [*]))",
@@ -74,10 +74,10 @@ func TestStreamStatements(t *testing.T) {
 			"EMIT INTO e TYPE 'x' PAYLOAD p VISIBLE AFTER d FROM t AS r, unnest(r.items) AS i ORDER BY i",
 			"(emit e (type 'x') (payload p) (visible-after d) (from (t as r) (func unnest r.items as i)) (order-by i))",
 		},
-		{"EXPLAIN EMIT INTO s TYPE 'a' PAYLOAD ?", "(explain (emit s (type 'a') (payload ?0)))"},
+		{"EXPLAIN EMIT INTO s TYPE 'a' PAYLOAD $p1", "(explain (emit s (type 'a') (payload $p1)))"},
 		{
-			"EMIT INTO billing.invoice_paid (invoice_id, amount) VALUES (?, ?), (1, 2) ORDERING KEY 'k' HEADERS MAP['h' => 'v'] RETURNING _event_id, invoice_id",
-			"(emit billing.invoice_paid (columns invoice_id amount) (values ?0 ?1) (values 1 2) (ordering-key 'k') (headers (map (=> 'h' 'v'))) (returning [_event_id, invoice_id]))",
+			"EMIT INTO billing.invoice_paid (invoice_id, amount) VALUES ($p1, $p2), (1, 2) ORDERING KEY 'k' HEADERS MAP['h' => 'v'] RETURNING _event_id, invoice_id",
+			"(emit billing.invoice_paid (columns invoice_id amount) (values $p1 $p2) (values 1 2) (ordering-key 'k') (headers (map (=> 'h' 'v'))) (returning [_event_id, invoice_id]))",
 		},
 		{
 			"EMIT INTO billing.invoice_overdue (invoice_id, amount) VALUES (i.id, i.amount) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE FROM billing.invoices AS i WHERE i.status = 'UNPAID' ORDER BY i.due_date RETURNING _event_id, _receipt",
@@ -94,17 +94,17 @@ func TestStreamStatements(t *testing.T) {
 		},
 
 		// CANCEL.
-		{"CANCEL ?", "(cancel ?0)"},
+		{"CANCEL $p1", "(cancel $p1)"},
 		{"CANCEL ON orders.payment_timers RECEIPT $receipt", "(cancel (on orders.payment_timers) (receipt $receipt))"},
 		{"CANCEL ON orders.payment_timers NAMED 'order:123:expire'", "(cancel (on orders.payment_timers) (named 'order:123:expire'))"},
 		{"cancel 'abc';", "(cancel 'abc')"},
-		{"CANCEL (SELECT receipt FROM scheduled_events(s) WHERE name = ?)", "(cancel (subquery (query (select [receipt] (from (func scheduled_events s)) (where (= name ?0))))))"},
+		{"CANCEL (SELECT receipt FROM scheduled_events(s) WHERE name = $p1)", "(cancel (subquery (query (select [receipt] (from (func scheduled_events s)) (where (= name $p1))))))"},
 		{"CANCEL r || x", "(cancel (|| r x))"},
-		{"EXPLAIN CANCEL ?", "(explain (cancel ?0))"},
+		{"EXPLAIN CANCEL $p1", "(explain (cancel $p1))"},
 		{"CANCEL cancel", "(cancel cancel)"},
 		{"CANCEL FROM payment_timers NAMED 'order:123:expire'", "(cancel payment_timers (named 'order:123:expire'))"},
-		{"cancel from app.s named ? || 'x';", "(cancel app.s (named (|| ?0 'x')))"},
-		{"EXPLAIN CANCEL FROM s NAMED ?", "(explain (cancel s (named ?0)))"},
+		{"cancel from app.s named $p1 || 'x';", "(cancel app.s (named (|| $p1 'x')))"},
+		{"EXPLAIN CANCEL FROM s NAMED $p1", "(explain (cancel s (named $p1)))"},
 		{"CANCEL named", "(cancel named)"},
 
 		// The words of the Stream statements are not reserved: each is a
@@ -196,8 +196,8 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"CANCEL ON s 'n'", "'n'", "expected RECEIPT or NAMED, found a string literal"},
 		{"CANCEL ON s RECEIPT", "", "expected an expression, found the end of the statement"},
 		{"CANCEL ON s NAMED", "", "expected an expression, found the end of the statement"},
-		{"CANCEL ? 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
-		{"CANCEL ?, ?", ",", "expected the end of the statement, found ','"},
+		{"CANCEL $p1 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
+		{"CANCEL $p1, $p2", ",", "expected the end of the statement, found ','"},
 	}
 	for _, tt := range tests {
 		off := len(tt.sql)
@@ -211,7 +211,7 @@ func TestStreamStatementErrors(t *testing.T) {
 // TestStreamPositions checks the offsets of the nodes of the Stream
 // statements, which an error of a later stage reports in sqlOffset.
 func TestStreamPositions(t *testing.T) {
-	const emit = "EMIT INTO app.s TYPE ? ORDERING KEY k HEADERS MAP['h' => ?] PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
+	const emit = "EMIT INTO app.s TYPE $p1 ORDERING KEY k HEADERS MAP['h' => $p2] PAYLOAD p VISIBLE AFTER d NAMED n FROM r WHERE w ORDER BY o RETURNING x"
 	parsed, err := Parse(emit)
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +241,7 @@ func TestStreamPositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := parsed.Statement.(*DropStream)
-	const cancel = "CANCEL  r || ?"
+	const cancel = "CANCEL  r || $p1"
 	parsed, err = Parse(cancel)
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +254,7 @@ func TestStreamPositions(t *testing.T) {
 	}{
 		{emit, e, "EMIT"},
 		{emit, e.Stream, "app.s"},
-		{emit, e.Type, "?"},
+		{emit, e.Type, "$p1"},
 		{emit, e.OrderingKey, "k "},
 		{emit, e.Headers, "MAP["},
 		{emit, e.Payload, "p VISIBLE"},

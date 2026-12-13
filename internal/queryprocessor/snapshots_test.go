@@ -88,12 +88,12 @@ func TestABatchThatHoldsItsSnapshotPastTheLimitFails(t *testing.T) {
 			return nil
 		}
 	}
-	if _, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)")}, hold(snapshotHoldMax), nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)")}, hold(snapshotHoldMax), nil); err != nil {
 		t.Fatalf("a batch that held its snapshot for the limit = %v, want its commit", err)
 	}
 	committed := e.log.CommittedLSN()
 	for _, sql := range []string{"INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL)", "SELECT * FROM t"} {
-		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(sql)}, hold(snapshotHoldMax+time.Nanosecond), nil)
+		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(sql)}, hold(snapshotHoldMax+time.Nanosecond), nil)
 		wantReason(t, "a batch of "+sql+" that held its snapshot past the limit", err, reasons.SnapshotExpired)
 	}
 	if after := e.log.CommittedLSN(); after != committed {
@@ -119,7 +119,7 @@ func TestAQueryPassesEveryRowAcrossTheChunksOfItsScan(t *testing.T) {
 	// Each large row has more bytes than a chunk.
 	large := strings.Repeat("x", queryChunkBytes+1)
 	for id := small + 1; id <= small+3; id++ {
-		batch(t, l, step("INSERT INTO t (id, s) VALUES (?, ?)", i64(int64(id)), str(large)))
+		batch(t, l, step("INSERT INTO t (id, s) VALUES ($p1, $p2)", i64(int64(id)), str(large)))
 	}
 	want := batch(t, l, step("SELECT * FROM t"))[0]
 	got := query(t, l, "SELECT * FROM t")
@@ -230,9 +230,9 @@ func TestAQueryFailsWhenTheEvaluationOfOneRowPassesTheLimit(t *testing.T) {
 		candidate[i] = fmt.Sprintf(`{"k":%d}`, n-1-i)
 	}
 	array := func(elems []string) types.Value { return types.JSONValue("[" + strings.Join(elems, ",") + "]") }
-	batch(t, l, step("INSERT INTO t (id, doc) VALUES (1, ?), (2, ?)", types.JSONValue("[]"), array(doc)))
+	batch(t, l, step("INSERT INTO t (id, doc) VALUES (1, $p1), (2, $p2)", types.JSONValue("[]"), array(doc)))
 	rows := &queryRows{wait: func() { c.start(time.Minute) }}
-	err := l.Query(t.Context(), tenant.ID{}, "SELECT id, json_contains(doc, ?) FROM t", []types.Value{array(candidate)}, rows)
+	err := l.Query(t.Context(), tenant.ID{}, "SELECT id, json_contains(doc, $p1) FROM t", paramsOf(array(candidate)), rows)
 	wantReason(t, "a query whose evaluation of one row passed the limit", err, reasons.SnapshotExpired)
 	if want := [][]types.Value{row(i64(1), types.BoolValue(false))}; !reflect.DeepEqual(rows.Rows, want) {
 		t.Errorf("the query passed %d rows, want the first row alone, with FALSE", len(rows.Rows))

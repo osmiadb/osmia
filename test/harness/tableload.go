@@ -303,7 +303,7 @@ type tuples struct {
 
 // add adds a row with the values vs.
 func (ts *tuples) add(vs ...Value) {
-	ts.texts = append(ts.texts, "(?"+strings.Repeat(", ?", len(vs)-1)+")")
+	ts.texts = append(ts.texts, "("+paramMarks(len(ts.params), len(vs))+")")
 	ts.params = append(ts.params, vs...)
 }
 
@@ -332,14 +332,14 @@ func (p *planner) ruleOp(rng *rand.Rand) txOp {
 				method: MethodExecuteTx,
 				tenant: tn,
 				probe:  true,
-				steps:  []Step{{SQL: "UPDATE " + shCfgTable + " SET v = ?, w = ? WHERE k = ?", Params: []Value{Int64Value(99), p.writer(), Int64Value(0)}}},
+				steps:  []Step{{SQL: "UPDATE " + shCfgTable + " SET v = $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(99), p.writer(), Int64Value(0)}}},
 			}
 		}
 		return txOp{
 			method: MethodQuery,
 			tenant: tn,
 			probe:  true,
-			steps:  []Step{{SQL: "SELECT id, c FROM " + npTable + " WHERE id = ?", Params: []Value{Int64Value(0)}}},
+			steps:  []Step{{SQL: "SELECT id, c FROM " + npTable + " WHERE id = $p1", Params: []Value{Int64Value(0)}}},
 		}
 	case tn != "" && k < 35:
 		// Interactive Transaction reading SHARED table on Shard 0 and writing tenanted table on Data Shard.
@@ -347,13 +347,13 @@ func (p *planner) ruleOp(rng *rand.Rand) txOp {
 		outK := p.newKey(0)
 		w := p.writer()
 		rest := p.markedIn(tn, []Step{{
-			SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) VALUES (?, ?, ?, ?)",
+			SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) VALUES ($p1, $p2, $p3, $p4)",
 			Params: []Value{outK, cfgK, Int64Value(0), w},
 		}})
 		return txOp{
 			method: MethodTransaction,
 			tenant: tn,
-			steps:  []Step{{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = ?", Params: []Value{cfgK}}},
+			steps:  []Step{{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = $p1", Params: []Value{cfgK}}},
 			decide: func(res []StepResult) ([]Step, bool) {
 				seenV := Int64Value(0)
 				if len(res) > 0 && len(res[0].Rows) > 0 && len(res[0].Rows[0]) >= 2 && res[0].Rows[0][1].Int64 != nil {
@@ -506,17 +506,17 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 			return []Value{id, p.uniqueValue(rng), Int64Value(int64(rng.IntN(3))), w}
 		})}, 1
 	case k < 22:
-		return []Step{{SQL: "UPDATE " + npTable + " SET c = ?, w = ? WHERE id = ?", Params: []Value{Int64Value(int64(rng.IntN(3))), w, p.npHot(rng)}}}, 0
+		return []Step{{SQL: "UPDATE " + npTable + " SET c = $p1, w = $p2 WHERE id = $p3", Params: []Value{Int64Value(int64(rng.IntN(3))), w, p.npHot(rng)}}}, 0
 	case k < 27:
-		return []Step{{SQL: "UPDATE " + npTable + " SET u = ?, w = ? WHERE id = ?", Params: []Value{p.uniqueValue(rng), w, p.npHot(rng)}}}, 0
+		return []Step{{SQL: "UPDATE " + npTable + " SET u = $p1, w = $p2 WHERE id = $p3", Params: []Value{p.uniqueValue(rng), w, p.npHot(rng)}}}, 0
 	case k < 36:
 		n := 1 + rng.IntN(2)
 		return []Step{insert(ncTable, "id, p, w", n, func(j int) []Value { return []Value{p.newKey(row + j), p.npHot(rng), w} })}, n
 	case k < 42:
 		id := p.npHot(rng)
-		del := Step{SQL: "DELETE FROM " + npTable + " WHERE id = ?", Params: []Value{id}}
+		del := Step{SQL: "DELETE FROM " + npTable + " WHERE id = $p1", Params: []Value{id}}
 		if rng.IntN(2) == 0 {
-			return []Step{{SQL: "DELETE FROM " + ncTable + " WHERE p = ?", Params: []Value{id}}, del}, 0
+			return []Step{{SQL: "DELETE FROM " + ncTable + " WHERE p = $p1", Params: []Value{id}}, del}, 0
 		}
 		return []Step{del}, 0
 	case k < 46:
@@ -538,22 +538,22 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 	case k < 63:
 		// UPDATE multiple single-column bitmap indexes on bm.
 		return []Step{{
-			SQL:    "UPDATE " + bmTable + " SET cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			SQL:    "UPDATE " + bmTable + " SET cat = $p1, flag = $p2, tags = $p3, w = $p4 WHERE id = $p5",
 			Params: []Value{Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmStrTags(rng), w, bmKey(rng)},
 		}}, 0
 	case k < 66:
 		// PK-moving UPDATE on bm preserving internal row_id.
 		return []Step{{
-			SQL:    "UPDATE " + bmTable + " SET id = ?, cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			SQL:    "UPDATE " + bmTable + " SET id = $p1, cat = $p2, flag = $p3, tags = $p4, w = $p5 WHERE id = $p6",
 			Params: []Value{p.newKey(row), Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmStrTags(rng), w, bmKey(rng)},
 		}}, 1
 	case k < 72:
 		// DELETE hot non-sentinel row from bm.
-		return []Step{{SQL: "DELETE FROM " + bmTable + " WHERE id = ?", Params: []Value{bmKey(rng)}}}, 0
+		return []Step{{SQL: "DELETE FROM " + bmTable + " WHERE id = $p1", Params: []Value{bmKey(rng)}}}, 0
 	case k < 82:
 		// UPDATE SHARED table sh_cfg on Shard 0 concurrently with tenanted readers/writers.
 		return []Step{{
-			SQL:    "UPDATE " + shCfgTable + " SET v = v + 1, tag = ?, w = ? WHERE k = ?",
+			SQL:    "UPDATE " + shCfgTable + " SET v = v + 1, tag = $p1, w = $p2 WHERE k = $p3",
 			Params: []Value{StringValue(fmt.Sprintf("t%d", rng.IntN(5))), w, shCfgKey()},
 		}}, 0
 	case k < 87:
@@ -561,13 +561,13 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		id := p.newKey(row)
 		uid := UUIDValue(fmt.Sprintf("01900000-0000-7000-8000-%012x", uint64(*id.Int64)&0xffffffffffff))
 		return []Step{{
-			SQL:    "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES (?, ?, ?, ?)",
+			SQL:    "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES ($p1, $p2, $p3, $p4)",
 			Params: []Value{id, StringValue(fmt.Sprintf("c%d", rng.IntN(4))), uid, w},
 		}}, 1
 	case k < 92:
 		// UPDATE nominal-typed table nom_t.
 		return []Step{{
-			SQL:    "UPDATE " + nomTable + " SET code = ?, w = ? WHERE id = ?",
+			SQL:    "UPDATE " + nomTable + " SET code = $p1, w = $p2 WHERE id = $p3",
 			Params: []Value{StringValue(fmt.Sprintf("c%d", rng.IntN(4))), w, Int64Value(int64(rng.IntN(3)))},
 		}}, 0
 	case k < 103:
@@ -577,7 +577,7 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		}
 		return []Step{s}, 0
 	case k < 114:
-		s := Step{SQL: "UPDATE " + apTable + " SET n = n + ?, w = ? WHERE id = ?", Params: []Value{Int64Value(int64(rng.IntN(121) - 60)), w, p.apHot(rng)}}
+		s := Step{SQL: "UPDATE " + apTable + " SET n = n + $p1, w = $p2 WHERE id = $p3", Params: []Value{Int64Value(int64(rng.IntN(121) - 60)), w, p.apHot(rng)}}
 		if rng.IntN(3) == 0 {
 			s.SQL += " RETURNING id, n, d"
 		}
@@ -587,14 +587,14 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		return []Step{insert(acTable, "p, k, w", n, func(j int) []Value { return []Value{p.apHot(rng), p.newKey(row + j), w} })}, n
 	case k < 128:
 		id := p.apHot(rng)
-		del := Step{SQL: "DELETE FROM " + apTable + " WHERE id = ?", Params: []Value{id}}
+		del := Step{SQL: "DELETE FROM " + apTable + " WHERE id = $p1", Params: []Value{id}}
 		if rng.IntN(2) == 0 {
-			return []Step{{SQL: "DELETE FROM " + acTable + " WHERE p = ?", Params: []Value{id}}, del}, 0
+			return []Step{{SQL: "DELETE FROM " + acTable + " WHERE p = $p1", Params: []Value{id}}, del}, 0
 		}
 		return []Step{del}, 0
 	case k < 134:
 		id := emKey(rng)
-		return []Step{{SQL: "DELETE FROM " + emTable + " WHERE id = ? OR m = ?", Params: []Value{id, id}}}, 0
+		return []Step{{SQL: "DELETE FROM " + emTable + " WHERE id = $p1 OR m = $p2", Params: []Value{id, id}}}, 0
 	case k < 140:
 		id, n := emKey(rng), 0
 		if rng.IntN(2) == 0 {
@@ -610,7 +610,7 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		if rng.IntN(4) > 0 {
 			m = emKey(rng)
 		}
-		return []Step{{SQL: "UPDATE " + emTable + " SET m = ?, w = ? WHERE id = ?", Params: []Value{m, w, emKey(rng)}}}, 0
+		return []Step{{SQL: "UPDATE " + emTable + " SET m = $p1, w = $p2 WHERE id = $p3", Params: []Value{m, w, emKey(rng)}}}, 0
 	case k < 155:
 		// INSERT into tenanted multi-index bitmap table tn_bm.
 		n := 1 + rng.IntN(2)
@@ -628,18 +628,18 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 	case k < 163:
 		// UPDATE multiple single-column bitmap indexes on tn_bm.
 		return []Step{{
-			SQL:    "UPDATE " + tbmTable + " SET cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			SQL:    "UPDATE " + tbmTable + " SET cat = $p1, flag = $p2, tags = $p3, w = $p4 WHERE id = $p5",
 			Params: []Value{Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
 		}}, 0
 	case k < 166:
 		// PK-moving UPDATE on tn_bm preserving internal row_id.
 		return []Step{{
-			SQL:    "UPDATE " + tbmTable + " SET id = ?, cat = ?, flag = ?, tags = ?, w = ? WHERE id = ?",
+			SQL:    "UPDATE " + tbmTable + " SET id = $p1, cat = $p2, flag = $p3, tags = $p4, w = $p5 WHERE id = $p6",
 			Params: []Value{p.newKey(row), Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
 		}}, 1
 	case k < 172:
 		// DELETE hot row from tn_bm.
-		return []Step{{SQL: "DELETE FROM " + tbmTable + " WHERE id = ?", Params: []Value{bmKey(rng)}}}, 0
+		return []Step{{SQL: "DELETE FROM " + tbmTable + " WHERE id = $p1", Params: []Value{bmKey(rng)}}}, 0
 	case k < 174:
 		// TRUNCATE tn_bm + re-insert verifying row_id non-reuse.
 		trunc := Step{SQL: "TRUNCATE TABLE " + tbmTable}
@@ -650,11 +650,11 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 	case k < 182:
 		// DELETE composite-LINK parent cp (sometimes clearing children first, sometimes racing directly).
 		a, b := cpCoord(), cpCoord()
-		del := Step{SQL: "DELETE FROM " + cpTable + " WHERE a = ? AND b = ?", Params: []Value{a, b}}
+		del := Step{SQL: "DELETE FROM " + cpTable + " WHERE a = $p1 AND b = $p2", Params: []Value{a, b}}
 		if rng.IntN(2) == 0 {
 			return []Step{
-				{SQL: "DELETE FROM " + ccTable + " WHERE a = ? AND b = ?", Params: []Value{a, b}},
-				{SQL: "DELETE FROM " + ccPKTable + " WHERE a = ? AND b = ?", Params: []Value{a, b}},
+				{SQL: "DELETE FROM " + ccTable + " WHERE a = $p1 AND b = $p2", Params: []Value{a, b}},
+				{SQL: "DELETE FROM " + ccPKTable + " WHERE a = $p1 AND b = $p2", Params: []Value{a, b}},
 				del,
 			}, 0
 		}
@@ -665,7 +665,7 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		if rng.IntN(2) == 0 {
 			return []Step{insert(cpTable, "a, b, rank, w", 1, func(int) []Value { return []Value{a, b, cpRank(), w} })}, 0
 		}
-		return []Step{{SQL: "UPDATE " + cpTable + " SET rank = ?, w = ? WHERE a = ? AND b = ?", Params: []Value{cpRank(), w, a, b}}}, 0
+		return []Step{{SQL: "UPDATE " + cpTable + " SET rank = $p1, w = $p2 WHERE a = $p3 AND b = $p4", Params: []Value{cpRank(), w, a, b}}}, 0
 	case k < 195:
 		// INSERT into composite-LINK child cc (full link, partial-NULL, or all-NULL) racing with DELETE FROM cp.
 		n := 1 + rng.IntN(2)
@@ -684,14 +684,14 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		// Standalone FROM unnest(?) AS u(...) batch INSERT into cc (including partial-NULL and empty arrays).
 		if rng.IntN(6) == 0 {
 			return []Step{{
-				SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest(?) AS u(id, a, b, c, w)",
+				SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest($p1) AS u(id, a, b, c, w)",
 				Params: []Value{ArrayValue()},
 			}}, 0
 		}
 		r1 := StructValue(p.newKey(row), cpCoord(), cpCoord(), cpCoord(), w)
 		r2 := StructValue(p.newKey(row+1), cpCoord(), NullValue(), cpCoord(), w)
 		return []Step{{
-			SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest(?) AS u(id, a, b, c, w)",
+			SQL:    "INSERT INTO " + ccTable + " (id, a, b, c, w) SELECT u.id, u.a, u.b, u.c, u.w FROM unnest($p1) AS u(id, a, b, c, w)",
 			Params: []Value{ArrayValue(r1, r2)},
 		}}, 2
 	case k < 206:
@@ -703,19 +703,19 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 		// UPDATE or DELETE composite-LINK child cc (or exercise non_null NOT_NULL_VIOLATION on NULL a).
 		switch rng.IntN(3) {
 		case 0:
-			return []Step{{SQL: "DELETE FROM " + ccTable + " WHERE id = ?", Params: []Value{ccKey()}}}, 0
+			return []Step{{SQL: "DELETE FROM " + ccTable + " WHERE id = $p1", Params: []Value{ccKey()}}}, 0
 		case 1:
-			return []Step{{SQL: "UPDATE " + ccTable + " SET a = ?, b = ?, w = ? WHERE id = ?", Params: []Value{cpCoord(), cpCoord(), w, ccKey()}}}, 0
+			return []Step{{SQL: "UPDATE " + ccTable + " SET a = $p1, b = $p2, w = $p3 WHERE id = $p4", Params: []Value{cpCoord(), cpCoord(), w, ccKey()}}}, 0
 		default:
-			return []Step{{SQL: "UPDATE " + ccTable + " SET w = ? WHERE non_null(a) >= 0", Params: []Value{w}}}, 0
+			return []Step{{SQL: "UPDATE " + ccTable + " SET w = $p1 WHERE non_null(a) >= 0", Params: []Value{w}}}, 0
 		}
 	default:
 		// Tenanted ExecuteTx reading SHARED table sh_cfg and writing tenanted table tn_sh_out.
 		cfgK := shCfgKey()
 		return []Step{
-			{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = ?", Params: []Value{cfgK}},
+			{SQL: "SELECT k, v, tag FROM " + shCfgTable + " WHERE k = $p1", Params: []Value{cfgK}},
 			{
-				SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT ?, k, v, ? FROM " + shCfgTable + " WHERE k = ?",
+				SQL:    "INSERT INTO " + tnShOutTable + " (k, cfg_k, seen_v, w) SELECT $p1, k, v, $p2 FROM " + shCfgTable + " WHERE k = $p3",
 				Params: []Value{p.newKey(row), w, cfgK},
 			},
 		}, 1

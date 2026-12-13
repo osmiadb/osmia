@@ -83,7 +83,7 @@ func TestAutoIncrementNumbersTheRowsOfATableAndOfEachTenant(t *testing.T) {
 				t.Errorf("the INSERT after the earlier numbers returned %v, want a number above 11", got)
 			}
 
-			cl.batch(t, sqlStep("INSERT INTO orders (id, item) VALUES (?, 'last')", int64Value(math.MaxInt64)))
+			cl.batch(t, sqlStep("INSERT INTO orders (id, item) VALUES ($p1, 'last')", int64Value(math.MaxInt64)))
 			cl.fails(t, failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}, sqlStep("INSERT INTO orders (item) VALUES ('over')"))
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE bad (id STRING AUTO_INCREMENT, PRIMARY KEY (id))"))

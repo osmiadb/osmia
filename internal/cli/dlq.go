@@ -211,7 +211,7 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 	if hasWhere {
 		// The run binds no parameter of --where.
 		if parsed, perr := syntax.Parse(r.summarySQL()); perr != nil || parsed.Params != 0 {
-			return dlqArgs{}, usagef("--where has a parameter (?), and osmia %s has no value to bind to it", action.cmd.Name())
+			return dlqArgs{}, usagef("--where has a parameter ($<name>), and osmia %s has no value to bind to it", action.cmd.Name())
 		}
 	}
 	if hasLimit {
@@ -240,7 +240,7 @@ func checkConsumerName(name string) error {
 func (r *dlqRun) cond(cutoff bool) string {
 	var parts []string
 	if cutoff {
-		parts = append(parts, "dead_lettered_at <= ?")
+		parts = append(parts, "dead_lettered_at <= $cutoff")
 	}
 	if r.hasWhere {
 		parts = append(parts, "("+r.where+"\n)")
@@ -381,9 +381,9 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 		for remaining > 0 {
 			n := min(chunk, remaining)
 			resp, err := r.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
-				Statements: []*osmiav1.SqlStep{{
+				Steps: []*osmiav1.SqlStep{{
 					Sql:    r.action.statement(r.consumer, r.cond(true), n),
-					Params: []*osmiav1.Value{{Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
+					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
 				Tenant: tn.tenant,
 				Tag:    r.opts.tag,

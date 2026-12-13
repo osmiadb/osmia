@@ -6,9 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -140,18 +143,23 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 	if f.interrupted {
 		f.late++
 	}
-	steps := make([]Step, 0, len(req.GetStatements())+1)
-	for _, st := range req.GetStatements() {
+	steps := make([]Step, 0, len(req.GetSteps())+1)
+	for _, st := range req.GetSteps() {
+		// A Step names its parameters $p1, $p2, and so on, by the order of
+		// its values: the parameters of the command take these names in
+		// the order of their own names.
+		sql := st.GetSql()
 		var params []Value
-		for _, p := range st.GetParams() {
-			v, err := valueOfProto(p)
+		for _, name := range slices.Sorted(maps.Keys(st.GetParams())) {
+			v, err := valueOfProto(st.GetParams()[name])
 			if err != nil {
 				f.err = errors.Join(f.err, err)
 				return nil, connect.NewError(connect.CodeInternal, err.Error())
 			}
+			sql = regexp.MustCompile(`\$`+regexp.QuoteMeta(name)+`\b`).ReplaceAllLiteralString(sql, mark(len(params)))
 			params = append(params, v)
 		}
-		steps = append(steps, Step{SQL: st.GetSql(), Params: params})
+		steps = append(steps, Step{SQL: sql, Params: params})
 	}
 	f.markers++
 	op := txOp{method: MethodExecuteTx, tenant: req.GetTenant(), steps: append(steps, markerStepIn(req.GetTenant(), f.markers))}

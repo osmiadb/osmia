@@ -31,7 +31,7 @@ func TestExpressions(t *testing.T) {
 		{"TRUE", "TRUE"},
 		{"false", "FALSE"},
 		{"null", "NULL"},
-		{"?", "?0"},
+		{"$x", "$x"},
 		{"a", "a"},
 		{"t.a", "t.a"},
 		{"s.t.a", "s.t.a"},
@@ -70,7 +70,7 @@ func TestExpressions(t *testing.T) {
 		{"a BETWEEN 1 AND 2", "(between a 1 2)"},
 		{"a NOT BETWEEN b + 1 AND c", "(not-between a (+ b 1) c)"},
 		{"a BETWEEN 1 AND 2 AND b", "(and (between a 1 2) b)"},
-		{"a IN (1, 2, ?)", "(in a 1 2 ?0)"},
+		{"a IN (1, 2, $p1)", "(in a 1 2 $p1)"},
 		{"a NOT IN (1)", "(not-in a 1)"},
 		{"a IN (SELECT b FROM t)", "(in a (query (select [b] (from t))))"},
 		{"a LIKE 'x%'", "(like a 'x%')"},
@@ -160,8 +160,8 @@ func TestExpressions(t *testing.T) {
 		{"ARRAY(WITH w AS (SELECT 1) SELECT * FROM w)[1]", "(index (array-query (query (with w (query (select [1]))) (select [*] (from w)))) 1)"},
 		{"NOW() - INTERVAL '90 days'", "(- (call NOW) (INTERVAL '90 days'))"},
 
-		// Parameters count from 0 in order.
-		{"? + ? * ?", "(+ ?0 (* ?1 ?2))"},
+		// Parameters have names.
+		{"$a + $b * $a", "(+ $a (* $b $a))"},
 	}
 	for _, tt := range tests {
 		if got := dump(parseExpr(t, tt.sql)); got != tt.want {

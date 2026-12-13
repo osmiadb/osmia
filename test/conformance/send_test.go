@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"strconv"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -22,11 +23,15 @@ var errNoSendMode = errors.New("the scenario sends a transaction, and declares n
 
 // send sends req as one transaction in the send mode of c, and returns the
 // response, or the error of the transaction. In both modes, the response
-// has the result of each statement, the emits, and replayed, and an error at
-// a statement has the index of the statement in stepIndex, as a batch has.
-// An error that is not of the RPC protocol says that the request cannot be
-// sent in the mode of c.
+// has the result of each statement and replayed, and an error at a
+// statement has the index of the statement in stepIndex, as a batch has. An
+// error that is not of the RPC protocol says that the request cannot be sent
+// in the mode of c. A transaction of the catalog goes to ExecuteCatalogTx in
+// either mode, as catalogRequest says.
 func (c *client) send(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	if catalogRequest(req) {
+		return c.rawTx(ctx, req)
+	}
 	switch c.mode {
 	case sendBatch:
 		return c.db.ExecuteTx(ctx, req)
@@ -36,14 +41,57 @@ func (c *client) send(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmi
 	return nil, errNoSendMode
 }
 
+// rawTx sends req as one batch, with ExecuteCatalogTx when it is a
+// transaction of the catalog, as catalogRequest says, and with ExecuteTx
+// otherwise, in either send mode of c.
+func (c *client) rawTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	return rawTx(c.db, ctx, req)
+}
+
+// rawTx sends req with db, as the method rawTx of a client does.
+func rawTx(db osmiav1connect.DatabaseServiceClient, ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	if !catalogRequest(req) {
+		return db.ExecuteTx(ctx, req)
+	}
+	res, err := db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{
+		Statements:     req.GetSteps(),
+		IdempotencyKey: req.GetIdempotencyKey(),
+		IdempotencyTtl: req.GetIdempotencyTtl(),
+		Tag:            req.GetTag(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &osmiav1.ExecuteTxResponse{Results: res.GetResults(), Replayed: res.GetReplayed()}, nil
+}
+
+// catalogRequest reports whether req is a transaction of the catalog: one
+// with no tenant ID whose first statement begins with CREATE, ALTER, DROP,
+// GRANT, or REVOKE, other than ALTER CLUSTER. Each statement that begins
+// with these words is DDL or a statement of authentication, but ALTER
+// CLUSTER, so the first words decide the RPC, as a client of the server
+// decides it with no read of the catalog.
+func catalogRequest(req *osmiav1.ExecuteTxRequest) bool {
+	if req.GetTenant() != "" || len(req.GetSteps()) == 0 {
+		return false
+	}
+	words := strings.Fields(strings.ToUpper(req.GetSteps()[0].GetSql()))
+	if len(words) < 2 || words[0] == "ALTER" && words[1] == "CLUSTER" {
+		return false
+	}
+	switch words[0] {
+	case "CREATE", "ALTER", "DROP", "GRANT", "REVOKE":
+		return true
+	}
+	return false
+}
+
 // sendInteractive sends req as an interactive transaction: on one stream of
 // Transaction, BeginTx with the fields of req that it has, one SqlStep for
 // each statement, and CommitTx. It reads the answer to each message before it
 // sends the next, as an application does that decides each statement after
 // the result of the one before. It adds stepIndex to the error of a
-// statement, because the client knows which statement it sent. An
-// interactive transaction has no appends, no emits, and no settlements of
-// the request, so sendInteractive refuses a request that has them.
+// statement, because the client knows which statement it sent.
 func (c *client) sendInteractive(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	return c.sendInteractiveHeld(ctx, req, nil)
 }
@@ -52,9 +100,6 @@ func (c *client) sendInteractive(ctx context.Context, req *osmiav1.ExecuteTxRequ
 // between is non-nil, calls between after all statements have executed and
 // before sending CommitTx.
 func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTxRequest, between func()) (res *osmiav1.ExecuteTxResponse, err error) {
-	if len(req.GetAppends()) > 0 || len(req.GetEmits()) > 0 || len(req.GetSettlements()) > 0 {
-		return nil, errors.New("an interactive transaction cannot send the appends, the emits, and the settlements of a batch: declare the scenario BatchOnly with the reason")
-	}
 	stream, err := c.db.Transaction(ctx)
 	if err != nil {
 		return nil, err
@@ -76,13 +121,13 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 	if committed := answer.GetCommitted(); committed != nil {
 		// The key of the transaction is recorded: the server ends the stream
 		// with the recorded commit, and runs no statement.
-		return &osmiav1.ExecuteTxResponse{Emits: committed.GetEmits(), Replayed: committed.GetReplayed()}, endsWithNoError(stream)
+		return &osmiav1.ExecuteTxResponse{Replayed: committed.GetReplayed()}, endsWithNoError(stream)
 	}
 	if answer.GetBegun() == nil {
 		return nil, fmt.Errorf("the answer to BeginTx is %v, want begun", answer)
 	}
-	res = &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetStatements()))}
-	for i, st := range req.GetStatements() {
+	res = &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetSteps()))}
+	for i, st := range req.GetSteps() {
 		answer, err := exchange(stream, executeMessage(st))
 		if err != nil {
 			return nil, atStep(i, err)
@@ -102,7 +147,7 @@ func (c *client) sendInteractiveHeld(ctx context.Context, req *osmiav1.ExecuteTx
 	if committed == nil {
 		return nil, fmt.Errorf("the answer to CommitTx is %v, want committed", answer)
 	}
-	res.Emits, res.Replayed = committed.GetEmits(), committed.GetReplayed()
+	res.Replayed = committed.GetReplayed()
 	return res, endsWithNoError(stream)
 }
 

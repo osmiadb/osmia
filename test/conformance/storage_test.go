@@ -159,7 +159,7 @@ func checkDroppedTable(t *testing.T, defects ...string) dropCheck {
 			id := int64Value(int64(b*dropRowsPerBatch + i))
 			k, g := randomLetters(rnd, dropBodyBytes), randomLetters(rnd, dropBodyBytes)
 			kept, gone = append(kept, k), append(gone, g)
-			steps = append(steps, sqlStep("INSERT INTO kept (id, body) VALUES (?, ?)", id, stringValue(k)), sqlStep("INSERT INTO gone (id, body) VALUES (?, ?)", id, stringValue(g)))
+			steps = append(steps, sqlStep("INSERT INTO kept (id, body) VALUES ($p1, $p2)", id, stringValue(k)), sqlStep("INSERT INTO gone (id, body) VALUES ($p1, $p2)", id, stringValue(g)))
 		}
 		one.cl.batch(t, steps...)
 	}
@@ -267,7 +267,7 @@ func TestTheMetricsOfTheStorageEngineShowItsState(t *testing.T) {
 		var steps []*osmiav1.SqlStep
 		for i := range dropRowsPerBatch {
 			id := int64Value(int64(b*dropRowsPerBatch + i))
-			steps = append(steps, sqlStep("INSERT INTO kept (id, body) VALUES (?, ?)", id, stringValue(randomLetters(rnd, dropBodyBytes))), sqlStep("INSERT INTO gone (id, body) VALUES (?, ?)", id, stringValue(randomLetters(rnd, dropBodyBytes))))
+			steps = append(steps, sqlStep("INSERT INTO kept (id, body) VALUES ($p1, $p2)", id, stringValue(randomLetters(rnd, dropBodyBytes))), sqlStep("INSERT INTO gone (id, body) VALUES ($p1, $p2)", id, stringValue(randomLetters(rnd, dropBodyBytes))))
 		}
 		r.cl.batch(t, steps...)
 	}

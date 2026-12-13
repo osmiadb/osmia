@@ -23,6 +23,7 @@ import (
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
@@ -69,7 +70,7 @@ func execSQLTenant(t *testing.T, lead *queryprocessor.Processor, tn string, sql 
 	for i, s := range sql {
 		steps[i] = queryprocessor.Step{SQL: s}
 	}
-	if _, err := lead.ExecuteTx(t.Context(), tid, steps, nil, nil); err != nil {
+	if _, err := executeTx(lead, t.Context(), tid, steps, nil, nil); err != nil {
 		t.Fatalf("ExecuteTx(%q, %v): %v", tn, sql, err)
 	}
 }
@@ -473,12 +474,15 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			}
 			cid1, cid2 = uint64(d1.ID), uint64(d2.ID)
 
+			emit := func(typ string, payload []byte) queryprocessor.Step {
+				return queryprocessor.Step{SQL: "EMIT INTO s TYPE '" + typ + "' PAYLOAD $p1", Params: paramsOf(types.BytesValue(string(payload)))}
+			}
 			if _, _, err := lead1.ExecuteBatch(t.Context(), queryprocessor.Batch{
-				Emits: []queryprocessor.Emit{
-					{Stream: "s", Type: "a.inflight", Payload: []byte{1, 2}},
-					{Stream: "s", Type: "a.dlq", Payload: []byte{3, 4}},
-					{Stream: "s", Type: "b.dlq1", Payload: bytes.Repeat([]byte("x"), 700<<10)},
-					{Stream: "s", Type: "b.dlq2", Payload: bytes.Repeat([]byte("y"), 700<<10)},
+				Steps: []queryprocessor.Step{
+					emit("a.inflight", []byte{1, 2}),
+					emit("a.dlq", []byte{3, 4}),
+					emit("b.dlq1", bytes.Repeat([]byte("x"), 700<<10)),
+					emit("b.dlq2", bytes.Repeat([]byte("y"), 700<<10)),
 				},
 			}); err != nil {
 				t.Fatalf("ExecuteBatch emits: %v", err)

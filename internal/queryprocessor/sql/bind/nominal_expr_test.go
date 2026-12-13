@@ -124,10 +124,10 @@ func TestNominalExpressionRulesAccepted(t *testing.T) {
 		{"SELECT tl FROM t WHERE tl = '1 hour'", "public.ttl", ""},
 
 		// Parameters infer nominal types.
-		{"SELECT id FROM t WHERE id = ?", "public.order_id", "Nullable(public.order_id)"},
-		{"SELECT ac FROM t WHERE ? = ac", "public.acct_id", "Nullable(public.acct_id)"},
-		{"SELECT ts FROM t WHERE ts > ?", "public.created_at", "Nullable(public.created_at)"},
-		{"INSERT INTO t (id, em, ac, ts) VALUES (?, ?, ?, ?)", "", "Nullable(public.order_id)"},
+		{"SELECT id FROM t WHERE id = $p1", "public.order_id", "Nullable(public.order_id)"},
+		{"SELECT ac FROM t WHERE $p1 = ac", "public.acct_id", "Nullable(public.acct_id)"},
+		{"SELECT ts FROM t WHERE ts > $p1", "public.created_at", "Nullable(public.created_at)"},
+		{"INSERT INTO t (id, em, ac, ts) VALUES ($p1, $p2, $p3, $p4)", "", "Nullable(public.order_id)"},
 
 		// uuidv7()/uuidv4() adopt UUID-based nominal types; NOW() adopts TIMESTAMP-based nominal types.
 		{"SELECT ac FROM t WHERE ac = uuidv7() OR ac = uuidv4()", "public.acct_id", ""},
@@ -148,14 +148,14 @@ func TestNominalExpressionRulesAccepted(t *testing.T) {
 		// TIMESTAMP nominal +/- INTERVAL returns the same TIMESTAMP nominal type.
 		{"SELECT ts + INTERVAL '1 hour' AS v FROM t", "public.created_at", ""},
 		{"SELECT ts - INTERVAL '30 minutes' AS v FROM t", "public.created_at", ""},
-		{"SELECT ts + ? AS v FROM t", "Nullable(public.created_at)", "Nullable(INTERVAL)"},
-		{"SELECT ts - ? AS v FROM t", "Nullable(public.created_at)", "Nullable(INTERVAL)"},
+		{"SELECT ts + $p1 AS v FROM t", "Nullable(public.created_at)", "Nullable(INTERVAL)"},
+		{"SELECT ts - $p1 AS v FROM t", "Nullable(public.created_at)", "Nullable(INTERVAL)"},
 
 		// CASE, COALESCE, NULLIF, ARRAY[], IN with nominal values and base literals.
 		{"SELECT COALESCE(nid, 99) AS v FROM t", "public.order_id", ""},
 		{"SELECT CASE WHEN fl = TRUE THEN id ELSE 0 END AS v FROM t", "public.order_id", ""},
 		{"SELECT ARRAY[id, 1, 2] AS v FROM t", "Array(public.order_id)", ""},
-		{"SELECT id FROM t WHERE id IN (1, 2, ?)", "public.order_id", "Nullable(public.order_id)"},
+		{"SELECT id FROM t WHERE id IN (1, 2, $p1)", "public.order_id", "Nullable(public.order_id)"},
 	} {
 		b, err := bindInBound(t, c.sql, cat, cat)
 		if err != nil {
@@ -263,7 +263,7 @@ func TestNonNullBindAndEval(t *testing.T) {
 		{"SELECT non_null(nid) AS v FROM t", "public.order_id"},
 		{"SELECT non_null(nem) AS v FROM t", "public.email"},
 		{"SELECT non_null(n_raw_i) AS v FROM t", "INT64"},
-		{"SELECT non_null(CAST(? AS Nullable(Struct(a INT64)))) AS v", "Struct(a INT64)"},
+		{"SELECT non_null(CAST($p1 AS Nullable(Struct(a INT64)))) AS v", "Struct(a INT64)"},
 	} {
 		s, err := bindIn(t, c.sql, cat, cat)
 		if err != nil {
@@ -281,7 +281,7 @@ func TestNonNullBindAndEval(t *testing.T) {
 		"SELECT non_null(1)",
 		"SELECT non_null(NULL)",
 		"SELECT non_null(ARRAY[1])",
-		"SELECT non_null(?)",
+		"SELECT non_null($p1)",
 	} {
 		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.TypeMismatch {
 			t.Errorf("bind %q: got %v, want TYPE_MISMATCH", sql, err)
@@ -289,7 +289,7 @@ func TestNonNullBindAndEval(t *testing.T) {
 	}
 
 	// Runtime evaluation: non-NULL passes through; NULL fails with NOT_NULL_VIOLATION and no table/column metadata.
-	s, err := bindIn(t, "SELECT non_null(CAST(? AS Nullable(INT64))) AS v", cat, cat)
+	s, err := bindIn(t, "SELECT non_null(CAST($p1 AS Nullable(INT64))) AS v", cat, cat)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 
 		// Omitted nominal TENANT KEY column in INSERT ... VALUES and INSERT ... SELECT auto-fills with nominal type.
 		for _, sql := range []string{
-			"INSERT INTO t (id) VALUES (?)",
+			"INSERT INTO t (id) VALUES ($p1)",
 			"INSERT INTO t (id) SELECT 1",
 		} {
 			parsed, perr := syntax.Parse(sql)
@@ -384,7 +384,7 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 		}
 
 		// Explicit nominal TENANT KEY parameter infers Nullable(nominal).
-		parsed, perr := syntax.Parse("INSERT INTO t (tid, id) VALUES (?, 1)")
+		parsed, perr := syntax.Parse("INSERT INTO t (tid, id) VALUES ($p1, 1)")
 		if perr != nil {
 			t.Fatal(perr)
 		}

@@ -157,7 +157,7 @@ func TestStreamSettingErrors(t *testing.T) {
 		{"ALTER STREAM s SET (max_size = NULL, max_size = NULL)", "INVALID_REQUEST", ""},
 
 		// A value that is not a literal.
-		{"CREATE STREAM s (max_age = ?)", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s (max_age = $p1)", "INVALID_REQUEST", ""},
 		{"CREATE STREAM s (max_age = '7 ' || 'days')", "INVALID_REQUEST", ""},
 		{"CREATE STREAM s (max_age = secret)", "INVALID_REQUEST", ""},
 		{"CREATE STREAM s (max_age = lower('7 DAYS'))", "INVALID_REQUEST", ""},

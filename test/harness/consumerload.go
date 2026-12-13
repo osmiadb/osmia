@@ -378,7 +378,7 @@ func (p *planner) seekOpTo(tn, target string) txOp {
 		table = cwTenantTable
 	}
 	from, to := effectKeySpan(cwFanName)
-	reset := Step{SQL: "DELETE FROM " + table + " WHERE k >= ? AND k < ?", Params: []Value{StringValue(from), StringValue(to)}}
+	reset := Step{SQL: "DELETE FROM " + table + " WHERE k >= $p1 AND k < $p2", Params: []Value{StringValue(from), StringValue(to)}}
 	seek := Step{SQL: "SEEK CONSUMER " + cwFanName + " TO " + target}
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{reset, seek})}
 }

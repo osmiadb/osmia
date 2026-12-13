@@ -225,28 +225,13 @@ errors {
 }
 metadata_fields {
   name: "stepIndex"
-  description: "The number of the statement that failed. It is the position in the `statements` of `ExecuteTx`, counted from 0"
-  errors_with_field: "Errors of a statement of `ExecuteTx`, also errors in its parsing and its parameters. `TX_CONFLICT` of `ExecuteTx`, for the statement of the read that conflicted"
-}
-metadata_fields {
-  name: "appendIndex"
-  description: "The position in `appends` of `ExecuteTx` of the structured `AppendBatch` that failed, counted from 0. It is \"0\": no table takes the rows of an `AppendBatch`, so the request fails at the first one"
-  errors_with_field: "`INVALID_REQUEST` of `ExecuteTx` when `appends` is not empty"
+  description: "The number of the statement that failed. It is the position in the `steps` of `ExecuteTx`, or in the `statements` of `ExecuteCatalogTx`, counted from 0"
+  errors_with_field: "Errors of a statement of `ExecuteTx` or `ExecuteCatalogTx`, also errors in its parsing and its parameters. `TX_CONFLICT` of `ExecuteTx`, for the statement of the read that conflicted"
 }
 metadata_fields {
   name: "rowIndex"
-  description: "The number of the input row that failed in the statement. It is the position of the row in the `VALUES` of an `INSERT` or an `EMIT` with two or more rows, or the position of the element in the array of a standalone `FROM unnest(<parameter>)` that feeds an `INSERT` or an `EMIT`, counted from 0. For a structured `AppendBatch`, it is the position in `rows`"
+  description: "The number of the input row that failed in the statement. It is the position of the row in the `VALUES` of an `INSERT` or an `EMIT` with two or more rows, or the position of the element in the array of a standalone `FROM unnest(<parameter>)` that feeds an `INSERT` or an `EMIT`, counted from 0"
   errors_with_field: "Errors in the check or the write of one input row: `TYPE_MISMATCH`, `INVALID_VALUE`, `VALUE_OUT_OF_RANGE`, `SIZE_LIMIT_EXCEEDED`, `NOT_NULL_VIOLATION`, `CHECK_VIOLATION`, `UNIQUE_VIOLATION`, `TENANT_MISMATCH`, `REFERENCE_VIOLATION`, and `NAMED_EVENT_EXISTS`"
-}
-metadata_fields {
-  name: "emitIndex"
-  description: "The number of the structured `Emit` that failed. It is the position in `emits`, counted from 0"
-  errors_with_field: "Errors in a structured `Emit`. `TX_CONFLICT` of `ExecuteTx`, for the `Emit` of the read that conflicted"
-}
-metadata_fields {
-  name: "settlementIndex"
-  description: "The number of the settlement that failed. It is the position in `settlements`, counted from 0"
-  errors_with_field: "Errors in a settlement"
 }
 metadata_fields {
   name: "objectType"
@@ -361,3 +346,6 @@ metadata_fields {
   reasons: "TX_CONFLICT"
 }
 retired: "table"
+retired: "appendIndex"
+retired: "emitIndex"
+retired: "settlementIndex"

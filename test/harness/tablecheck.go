@@ -581,8 +581,10 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 		for k, tuple := range ins.Values {
 			tn := req.Tenant
 			if g >= 0 {
-				if p, ok := tuple[g].(*syntax.Param); ok && req.Steps[j].Params[p.Index].String != nil {
-					tn = *req.Steps[j].Params[p.Index].String
+				if p, ok := tuple[g].(*syntax.Param); ok {
+					if v, ok := paramOf(req.Steps[j].Params, p); ok && v.String != nil {
+						tn = *v.String
+					}
 				}
 			}
 			if k > 0 {
@@ -597,7 +599,7 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 				b.WriteString(numberText(left[key][0]) + ", ")
 				left[key] = left[key][1:]
 			}
-			b.WriteString(strings.TrimSuffix(strings.Repeat("?, ", len(tuple)), ", ") + ")")
+			b.WriteString(paramMarks(k*len(tuple), len(tuple)) + ")")
 		}
 		if _, ret, ok := strings.Cut(req.Steps[j].SQL, " RETURNING "); ok {
 			b.WriteString(" RETURNING " + ret)

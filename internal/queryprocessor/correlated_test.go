@@ -24,13 +24,13 @@ import (
 // to the record of the transaction.
 func runCounted(t *testing.T, tx *txn.Tx, i int, sql string) (rows, reads int) {
 	t.Helper()
-	parsed, err := parse(sql, 0, statements.RpcTransaction, tenant.ID{})
+	parsed, err := parse(sql, statements.RpcTransaction, tenant.ID{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	before := len(tx.Reads())
 	st := tx.Statement(i)
-	p, err := prepare(tx, parsed, nil, false)
+	p, _, err := prepare(tx, parsed, nil, false, false)
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
@@ -181,7 +181,7 @@ func TestSubqueriesAtTheNestingLimitRunInASmallStack(t *testing.T) {
 	if res := batch(t, l, step(nestedSubqueries(levels))); len(res[0].Rows) != 3 {
 		t.Errorf("the %d levels of subqueries return %d rows, want 3", levels, len(res[0].Rows))
 	}
-	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(nestedSubqueries(levels + 1))}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(nestedSubqueries(levels + 1))}, nil, nil)
 	wantReason(t, "subqueries one level over the limit of the nesting", err, reasons.InvalidValue)
 }
 
@@ -218,12 +218,12 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25", ids},
 		{"SELECT a.id FROM t AS a, unnest(ARRAY[1]) AS x WHERE a.id <= 25 ORDER BY a.s", sorted + ids},
 	} {
-		parsed, err := parse(c.sql, 0, statements.RpcTransaction, tenant.ID{})
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, err := prepare(tx, parsed, nil, false)
+		p, _, err := prepare(tx, parsed, nil, false, false)
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
@@ -240,7 +240,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 	batch(t, l, step("CREATE TABLE wide (id INT64, s STRING, PRIMARY KEY (id))"))
 	var steps []Step
 	for id := range 20 {
-		steps = append(steps, step("INSERT INTO wide (id, s) VALUES (?, ?)", i64(int64(id)), str(strings.Repeat("w", 16<<10))))
+		steps = append(steps, step("INSERT INTO wide (id, s) VALUES ($p1, $p2)", i64(int64(id)), str(strings.Repeat("w", 16<<10))))
 	}
 	batch(t, l, steps...)
 	if rows := int64(20 * 400); rows*(16<<10) <= account.MemoryMax {
@@ -259,12 +259,12 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 		{pairs + " ORDER BY a.s", true},
 		{pairs + " WHERE x = 1 ORDER BY a.s", false},
 	} {
-		parsed, err := parse(c.sql, 0, statements.RpcTransaction, tenant.ID{})
+		parsed, err := parse(c.sql, statements.RpcTransaction, tenant.ID{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, err := prepare(tx, parsed, nil, false)
+		p, _, err := prepare(tx, parsed, nil, false, false)
 		if err != nil {
 			t.Fatal(err)
 		}

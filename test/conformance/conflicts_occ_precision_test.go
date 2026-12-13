@@ -266,7 +266,7 @@ func TestPaginatedForwardAndReverseOCCBoundariesAcrossKeyTypes(t *testing.T) {
 				t.Fatalf("%s reverse page = %v, want [70 80]", tc.name, got)
 			}
 			logID++
-			txRevOK.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(logID)))
+			txRevOK.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logID)))
 			cl.batch(t,
 				sqlStep("INSERT INTO rev (id, u_code, k) VALUES "+tc.belowRow),
 				sqlStep("INSERT INTO rev (id, u_code, k) VALUES "+tc.aboveRow),
@@ -279,7 +279,7 @@ func TestPaginatedForwardAndReverseOCCBoundariesAcrossKeyTypes(t *testing.T) {
 			txRevConf := cl.begin(t, &osmiav1.BeginTx{})
 			txRevConf.run(t, pageStep(tc.sql, 2, prevTok))
 			logID++
-			txRevConf.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(logID)))
+			txRevConf.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logID)))
 			cl.batch(t, sqlStep("INSERT INTO rev (id, u_code, k) VALUES "+tc.inWindowRow))
 			wantError(t, tc.name+" commit after in-window INSERT", txRevConf.commit(t),
 				connect.CodeAborted, "TX_CONFLICT", tc.wantMeta)
@@ -314,7 +314,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 		logID := int64(0)
 		nextLog := func() *osmiav1.SqlStep {
 			logID++
-			return sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(logID))
+			return sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logID))
 		}
 
 		// 1. WHERE a = 1 AND b = 2 ORDER BY ord ASC (forward page_size = 2).
@@ -480,8 +480,8 @@ func TestPaginatedScanCutoffOCCPrecision(t *testing.T) {
 		for i := int64(1); i <= 5; i++ {
 			keep := i == 5
 			cl.batch(t,
-				sqlStep("INSERT INTO bigt (id, keep, pad) VALUES (?, ?, ?)", int64Value(i*10), boolValue(keep), stringValue(chunk18)),
-				sqlStep("INSERT INTO bmcut (id, a, ord, keep, pad) VALUES (?, 1, ?, ?, ?)", int64Value(i), int64Value(i*10), boolValue(keep), stringValue(chunk18)),
+				sqlStep("INSERT INTO bigt (id, keep, pad) VALUES ($p1, $p2, $p3)", int64Value(i*10), boolValue(keep), stringValue(chunk18)),
+				sqlStep("INSERT INTO bmcut (id, a, ord, keep, pad) VALUES ($p1, 1, $p2, $p3, $p4)", int64Value(i), int64Value(i*10), boolValue(keep), stringValue(chunk18)),
 			)
 		}
 
@@ -659,7 +659,7 @@ func TestArrayBitmapPredicateOCCPrecision(t *testing.T) {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
 			tx.run(t, sqlStep(tc.query))
 			logID++
-			tx.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(logID)))
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logID)))
 			cl.batch(t, sqlStep(tc.write))
 			if tc.conflict {
 				wantError(t, tc.name, tx.commit(t), connect.CodeAborted, "TX_CONFLICT", tagMeta)
@@ -710,7 +710,7 @@ func TestMultiHopNullableLinkPathOCCPrecision(t *testing.T) {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
 			tx.run(t, sqlStep(query))
 			logID++
-			tx.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(logID)))
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logID)))
 			for _, w := range writes {
 				cl.batch(t, sqlStep(w))
 			}
@@ -829,7 +829,7 @@ func TestUncorrelatedInSubqueryDynamicBitmapOCCPrecision(t *testing.T) {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
 			tx.run(t, sqlStep(tc.query))
 			logID++
-			tx.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(logID)))
+			tx.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logID)))
 			cl.batch(t, sqlStep(tc.write))
 			if tc.want != nil {
 				wantError(t, tc.name, tx.commit(t), connect.CodeAborted, "TX_CONFLICT", tc.want)

@@ -75,7 +75,7 @@ func TestSQLScopeSyntaxTheDBDoesNotHaveFails(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			for _, f := range forms {
 				at := strings.Index(f.sql, f.at)
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: sqlSteps("INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", f.sql)})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps("INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", f.sql)})
 				if !isSyntaxError(got, at) {
 					t.Errorf("ExecuteTx of %s = %v, want INVALID_ARGUMENT with SQL_SYNTAX and sqlOffset=%d", f.sql, got, at)
 				}
@@ -110,13 +110,13 @@ func TestAReservedWordIsANameOnlyInQuotes(t *testing.T) {
 				n := strings.ToLower(word)
 				// The error is at the word.
 				table := "CREATE TABLE " + n + " (a INT64, PRIMARY KEY (a))"
-				if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: sqlSteps(table)}); !isSyntaxError(got, len("CREATE TABLE ")) {
+				if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps(table)}); !isSyntaxError(got, len("CREATE TABLE ")) {
 					t.Errorf("ExecuteTx of %s = %v, want INVALID_ARGUMENT with SQL_SYNTAX and sqlOffset=%d", table, got, len("CREATE TABLE "))
 				}
 				// A word that begins a constraint, in the place of a column,
 				// is an error later in the definition.
 				column := "CREATE TABLE t (" + n + " INT64, PRIMARY KEY (" + n + "))"
-				if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: sqlSteps(column)}); !isSQLSyntax(got) {
+				if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps(column)}); !isSQLSyntax(got) {
 					t.Errorf("ExecuteTx of %s = %v, want INVALID_ARGUMENT with SQL_SYNTAX", column, got)
 				}
 				for _, sql := range []string{
@@ -239,7 +239,7 @@ func TestASemicolonMayEndTheOneStatementOfAStep(t *testing.T) {
 				"SELECT * FROM accounts;;",
 				"INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL); DELETE FROM accounts",
 			} {
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: sqlSteps(sql)})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps(sql)})
 				if got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" {
 					t.Errorf("ExecuteTx of %s = %v, want INVALID_ARGUMENT with INVALID_REQUEST", sql, got)
 				}

@@ -409,7 +409,7 @@ func TestNominalCastUnnestAndDefaultColumnNames(t *testing.T) {
 
 	// CAST(x AS nominal_type), CAST(? AS nominal_type), and FROM unnest(?) AS u(id task_id, ...)
 	// all resolve nominal types and record UsedType.
-	selCast := bindSelect(t, cat, "SELECT CAST(? AS task_id) AS tid, CAST(1 AS project_id) AS pid", Request{})
+	selCast := bindSelect(t, cat, "SELECT CAST($p1 AS task_id) AS tid, CAST(1 AS project_id) AS pid", Request{})
 	if len(selCast.Types) != 2 {
 		t.Fatalf("CAST UsedTypes = %+v, want 2 nominal types", selCast.Types)
 	}
@@ -417,7 +417,7 @@ func TestNominalCastUnnestAndDefaultColumnNames(t *testing.T) {
 		t.Fatalf("CAST column types = (%s, %s), want (public.task_id, public.project_id)", selCast.Columns[0].Type, selCast.Columns[1].Type)
 	}
 
-	selUnnest := bindSelect(t, cat, "SELECT u.tid, u.pid FROM unnest(?) AS u(tid task_id, pid project_id)", Request{})
+	selUnnest := bindSelect(t, cat, "SELECT u.tid, u.pid FROM unnest($p1) AS u(tid task_id, pid project_id)", Request{})
 	if len(selUnnest.Types) != 2 {
 		t.Fatalf("unnest UsedTypes = %+v, want 2 nominal types", selUnnest.Types)
 	}

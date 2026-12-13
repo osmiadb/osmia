@@ -141,7 +141,7 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 		{i(2), types.BoolValue(true)},
 		{i(5), null},
 	} {
-		v, runner, err := inWith(t, "SELECT ? IN (SELECT id FROM u) AS v", c.x, ints, unlimited{})
+		v, runner, err := inWith(t, "SELECT $p1 IN (SELECT id FROM u) AS v", c.x, ints, unlimited{})
 		if err != nil || !types.Equal(v, c.want) || runner.holds != wantIntHolds {
 			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.holds, c.want, wantIntHolds)
 		}
@@ -159,7 +159,7 @@ func TestTheSetOfINHoldsEachValueOnce(t *testing.T) {
 		{pair(i(3), null), null},
 		{pair(i(4), null), types.BoolValue(false)},
 	} {
-		v, runner, err := inWith(t, "SELECT ? IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v", c.x, pairs, unlimited{})
+		v, runner, err := inWith(t, "SELECT $p1 IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v", c.x, pairs, unlimited{})
 		if err != nil || !types.Equal(v, c.want) || runner.holds != wantPairHolds {
 			t.Errorf("%v IN the set = %v, %v, and the set holds %d bytes; want %v, and %d", c.x, v, err, runner.holds, c.want, wantPairHolds)
 		}
@@ -175,7 +175,7 @@ func TestINCountsEachComparisonOfItsSet(t *testing.T) {
 	for n := range 100 {
 		pairs = append(pairs, []types.Value{types.StructValue([]types.Value{types.Int64Value(int64(n)), types.Null()})})
 	}
-	const sql = "SELECT ? IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v"
+	const sql = "SELECT $p1 IN (SELECT STRUCT(id AS a, ref AS b) FROM u) AS v"
 	x := types.StructValue([]types.Value{types.Int64Value(1000), types.Int64Value(1000)})
 	counted := &stopAt{at: math.MaxInt}
 	if v, _, err := inWith(t, sql, x, pairs, counted); err != nil || v.IsNull() || v.AsBool() {

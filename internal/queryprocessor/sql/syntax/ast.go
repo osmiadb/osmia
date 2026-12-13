@@ -81,13 +81,13 @@ type TypedLiteral struct {
 	Text string
 }
 
-// Param is a parameter, written '$<name>' (or legacy '?' with empty Name).
+// Param is one occurrence of a parameter, written '$<name>'.
 type Param struct {
 	At int
-	// Index is the position of the parameter among the parameters of the
+	// Index is the position of the occurrence among the occurrences of the
 	// statement, counted from 0.
 	Index int
-	// Name is the parameter name after '$', or empty for '?'.
+	// Name is the name of the parameter after '$'.
 	Name string
 }
 
@@ -684,8 +684,7 @@ type Insert struct {
 	Query      *Query
 	OnConflict *OnConflict
 	// Returning is nil when the statement has no RETURNING.
-	Returning    []*SelectItem
-	InBackground bool
+	Returning []*SelectItem
 }
 
 // OnConflict is the ON CONFLICT part of INSERT.
@@ -709,12 +708,11 @@ type Assignment struct {
 
 // Update is UPDATE.
 type Update struct {
-	At           int
-	Table        *ObjectName
-	Set          []*Assignment
-	Where        Expr
-	Returning    []*SelectItem
-	InBackground bool
+	At        int
+	Table     *ObjectName
+	Set       []*Assignment
+	Where     Expr
+	Returning []*SelectItem
 }
 
 // Delete is DELETE, from a table or from dead_letters(<consumer>).
@@ -727,11 +725,9 @@ type Delete struct {
 	Alias       *Ident
 	Where       Expr
 	// Limit is the LIMIT of a delete from dead_letters(), or nil when the
-	// statement has no LIMIT. A delete from a table has no LIMIT, and a
-	// delete from dead_letters() has no IN BACKGROUND.
-	Limit        Expr
-	Returning    []*SelectItem
-	InBackground bool
+	// statement has no LIMIT. A delete from a table has no LIMIT.
+	Limit     Expr
+	Returning []*SelectItem
 }
 
 // CreateTable is CREATE TABLE.
@@ -859,6 +855,16 @@ type Explain struct {
 	Statement Statement
 }
 
+// StartJob is START JOB [CROSS TENANT] <statement>: the registration of a
+// job that runs the statement in the background. Statement is an
+// *AlterTable, which has no CROSS TENANT, or an *Update, a *Delete from a
+// table, or an *Insert into a table.
+type StartJob struct {
+	At          int
+	CrossTenant bool
+	Statement   Statement
+}
+
 // Unparsed is a statement that the parser recognizes by its first keywords
 // and does not parse further. Its kind is never one of the kinds that the
 // parser parses.
@@ -899,6 +905,9 @@ func (n *PurgeTenant) Pos() int { return n.At }
 
 // Pos returns the offset of EXPLAIN.
 func (n *Explain) Pos() int { return n.At }
+
+// Pos returns the offset of START.
+func (n *StartJob) Pos() int { return n.At }
 
 // Pos returns the offset of the first keyword.
 func (n *Unparsed) Pos() int { return n.At }
@@ -941,6 +950,9 @@ func (*PurgeTenant) Kind() statements.Kind { return statements.PurgeTenant }
 
 // Kind returns statements.Explain.
 func (*Explain) Kind() statements.Kind { return statements.Explain }
+
+// Kind returns statements.StartJob.
+func (*StartJob) Kind() statements.Kind { return statements.StartJob }
 
 // Kind returns the kind that the first keywords name.
 func (n *Unparsed) Kind() statements.Kind { return n.kind }

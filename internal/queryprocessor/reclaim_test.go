@@ -113,10 +113,10 @@ func fillT(t *testing.T, e *life, l *Processor) [][]byte {
 		for i := range rowsPerBatch {
 			name := letters(r, 64)
 			names = append(names, []byte(name))
-			steps = append(steps, step("INSERT INTO t (id, name, ok) VALUES (?, ?, NULL)", i64(int64(b*rowsPerBatch+i)), str(name)))
+			steps = append(steps, step("INSERT INTO t (id, name, ok) VALUES ($p1, $p2, NULL)", i64(int64(b*rowsPerBatch+i)), str(name)))
 		}
 		for i := range rowsPerBatch * keptPerDropped {
-			steps = append(steps, step("INSERT INTO u (id, v) VALUES (?, ?)", i64(int64((b*rowsPerBatch*keptPerDropped)+i)), str(letters(r, 64))))
+			steps = append(steps, step("INSERT INTO u (id, v) VALUES ($p1, $p2)", i64(int64((b*rowsPerBatch*keptPerDropped)+i)), str(letters(r, 64))))
 		}
 		batch(t, l, steps...)
 	}
@@ -403,7 +403,7 @@ func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 		r := rand.New(rand.NewPCG(5, 6))
 		batch(t, l, step("CREATE TABLE u (id INT64, v STRING, PRIMARY KEY (id))"))
 		for i := range scaleRows {
-			batch(t, l, step("INSERT INTO u (id, v) VALUES (?, ?)", i64(int64(i)), str(letters(r, scaleValue))))
+			batch(t, l, step("INSERT INTO u (id, v) VALUES ($p1, $p2)", i64(int64(i)), str(letters(r, scaleValue))))
 		}
 		measure := func() uint64 {
 			tables, _ := e.machine.Layers()
@@ -425,7 +425,7 @@ func oldVersionsGrowth(t *testing.T, rate int) uint64 {
 		n := 0
 		for range snapshotHoldMax / time.Second {
 			for range rate {
-				batch(t, l, step("UPDATE u SET v = ? WHERE id = ?", str(letters(r, scaleValue)), i64(int64(n%scaleRows))))
+				batch(t, l, step("UPDATE u SET v = $p1 WHERE id = $p2", str(letters(r, scaleValue)), i64(int64(n%scaleRows))))
 				n++
 			}
 			sleep(t, time.Second)

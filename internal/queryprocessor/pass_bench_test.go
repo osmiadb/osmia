@@ -70,7 +70,7 @@ func BenchmarkAKiBOfAScanOfLargeRows(b *testing.B) {
 	batch(b, l, step("CREATE TABLE t (id INT64, s STRING, PRIMARY KEY (id))"))
 	large := strings.Repeat("x", 1<<20)
 	for id := range rows {
-		batch(b, l, step("INSERT INTO t (id, s) VALUES (?, ?)", i64(int64(id)), str(large)))
+		batch(b, l, step("INSERT INTO t (id, s) VALUES ($p1, $p2)", i64(int64(id)), str(large)))
 	}
 	tx := begin(b, l)
 	scan := step("SELECT id FROM t WHERE s = 'none'")

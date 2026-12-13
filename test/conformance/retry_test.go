@@ -113,7 +113,7 @@ func (r *retryServer) conflictEachRunWith(t *testing.T, a *osmiav1.ExecuteTxRequ
 		err error
 	)
 	calls := testworkers.Start(1, func(int) error {
-		res, err = r.cl.db.ExecuteTx(t.Context(), a)
+		res, err = r.cl.rawTx(t.Context(), a)
 		return nil
 	})
 	for i := range concurrentRuns {

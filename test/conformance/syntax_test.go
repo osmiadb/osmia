@@ -68,7 +68,7 @@ func TestASyntaxErrorHasTheOffsetInTheStatement(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			for _, e := range syntaxErrors() {
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
 					{Sql: "INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)"},
 					{Sql: e.sql},
 				}})
@@ -81,7 +81,7 @@ func TestASyntaxErrorHasTheOffsetInTheStatement(t *testing.T) {
 				}
 			}
 			const unknownType = "CREATE TABLE prices (id INT64, price VARCHAR(255), PRIMARY KEY (id))"
-			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: unknownType}}}); !isSyntaxError(got, strings.Index(unknownType, "VARCHAR")) {
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: unknownType}}}); !isSyntaxError(got, strings.Index(unknownType, "VARCHAR")) {
 				t.Errorf("ExecuteTx of a type that the specification does not have = %v, want INVALID_ARGUMENT with SQL_SYNTAX and sqlOffset=%d", got, strings.Index(unknownType, "VARCHAR"))
 			}
 			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
@@ -162,14 +162,14 @@ func TestAStatementOverTheSizeLimitFails(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			at, over := paddedSelect(statementMaxBytes), paddedSelect(statementMaxBytes+1)
-			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: at}}})
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: at}}})
 			if got.code != 0 || len(res.GetResults()) != 1 {
 				t.Errorf("ExecuteTx of a statement of %d bytes = %v, want one result", statementMaxBytes, got)
 			}
 			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: at}); got.code != 0 {
 				t.Errorf("Query of a statement of %d bytes = %v, want the rows", statementMaxBytes, got)
 			}
-			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: over}}})
+			got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: over}}})
 			if got.code != connect.CodeInvalidArgument || got.reason != "INVALID_VALUE" {
 				t.Errorf("ExecuteTx of a statement of %d bytes = %v, want INVALID_ARGUMENT with INVALID_VALUE", statementMaxBytes+1, got)
 			}
@@ -232,7 +232,7 @@ func TestAStatementOverTheNestingLimitFails(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createAccounts))
-			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: nestedInsert(1, statementMaxDepth)}}})
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: nestedInsert(1, statementMaxDepth)}}})
 			if got.code != 0 || len(res.GetResults()) != 1 || res.GetResults()[0].GetCount() != 1 {
 				t.Errorf("ExecuteTx of an INSERT that nests %d levels = %v, want the count 1", statementMaxDepth, got)
 			}
@@ -251,7 +251,7 @@ func TestAStatementOverTheNestingLimitFails(t *testing.T) {
 
 			over := []string{nestedInsert(2, statementMaxDepth+1), mixedWhere(statementMaxDepth + 1)}
 			for _, sql := range over {
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: sql}}})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: sql}}})
 				if got.code != connect.CodeInvalidArgument || got.reason != "INVALID_VALUE" {
 					t.Errorf("ExecuteTx of a statement that nests %d levels = %v, want INVALID_ARGUMENT with INVALID_VALUE", statementMaxDepth+1, got)
 				}

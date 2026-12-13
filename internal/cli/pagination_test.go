@@ -129,7 +129,7 @@ func (m *mockPagedDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream
 
 func (m *mockPagedDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
 	m.mu.Lock()
-	for _, st := range req.GetStatements() {
+	for _, st := range req.GetSteps() {
 		m.execCalls = append(m.execCalls, stepCall{
 			sql:       strings.TrimSpace(st.GetSql()),
 			pageSize:  st.GetPageSize(),
@@ -140,13 +140,13 @@ func (m *mockPagedDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest
 	m.mu.Unlock()
 
 	if handler != nil {
-		for _, st := range req.GetStatements() {
+		for _, st := range req.GetSteps() {
 			if err := handler(st); err != nil {
 				return nil, err
 			}
 		}
 	}
-	results := make([]*osmiav1.StepResult, len(req.GetStatements()))
+	results := make([]*osmiav1.StepResult, len(req.GetSteps()))
 	for i := range results {
 		results[i] = &osmiav1.StepResult{Count: 1}
 	}
@@ -440,7 +440,6 @@ func TestSQLNonInteractiveMultiPageQueryAndTxLoops(t *testing.T) {
 	addr := startMockPagedServer(t, db)
 
 	script := strings.Join([]string{
-		"CREATE TABLE t (id INT64, PRIMARY KEY (id))",
 		"INSERT INTO t (id) VALUES (1)",
 		"SELECT id FROM t ORDER BY id",
 		"EXPLAIN SELECT id FROM t ORDER BY id",
@@ -473,7 +472,6 @@ func TestSQLNonInteractiveMultiPageQueryAndTxLoops(t *testing.T) {
 
 	// Verify exact RPC page_size / page_token / tenant routing.
 	wantExec := []stepCall{
-		{sql: "CREATE TABLE t (id INT64, PRIMARY KEY (id))", pageSize: 0},
 		{sql: "INSERT INTO t (id) VALUES (1)", pageSize: 0},
 	}
 	if !slices.Equal(db.execCalls, wantExec) {

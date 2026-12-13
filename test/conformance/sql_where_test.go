@@ -32,13 +32,13 @@ func TestATermOfWhereFailsOnlyWhereTheOrderOfAndReachesIt(t *testing.T) {
 			}{
 				{"SELECT id FROM items WHERE FALSE AND id = " + overflow, nil},
 				{"SELECT id FROM items WHERE name = 'z' AND id = " + overflow, nil},
-				{"SELECT id FROM items WHERE name = 'z' AND id > ? - 1", []*osmiav1.Value{minInt64}},
+				{"SELECT id FROM items WHERE name = 'z' AND id > $p1 - 1", []*osmiav1.Value{minInt64}},
 			} {
 				cl.checkBoth(t, q.sql, q.params, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, false)
 			}
 			for _, step := range []*osmiav1.SqlStep{
 				sqlStep("UPDATE items SET name = 'c' WHERE FALSE AND id = " + overflow),
-				sqlStep("DELETE FROM items WHERE name = 'z' AND id < ? - 1", minInt64),
+				sqlStep("DELETE FROM items WHERE name = 'z' AND id < $p1 - 1", minInt64),
 			} {
 				if r := cl.batch(t, step)[0]; r.GetCount() != 0 {
 					t.Errorf("ExecuteTx of %s has the count %d, want 0", step.GetSql(), r.GetCount())
@@ -48,7 +48,7 @@ func TestATermOfWhereFailsOnlyWhereTheOrderOfAndReachesIt(t *testing.T) {
 			for _, step := range []*osmiav1.SqlStep{
 				sqlStep("SELECT id FROM items WHERE id = " + overflow),
 				sqlStep("SELECT id FROM items WHERE qty = 5 AND id = " + overflow),
-				sqlStep("UPDATE items SET name = 'c' WHERE id > ? - 1", minInt64),
+				sqlStep("UPDATE items SET name = 'c' WHERE id > $p1 - 1", minInt64),
 				sqlStep("DELETE FROM items WHERE qty IS NULL AND id = " + overflow),
 			} {
 				cl.fails(t, want, sqlStep("UPDATE items SET name = 'changed'"), step)

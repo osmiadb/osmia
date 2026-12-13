@@ -327,10 +327,14 @@ func markerOf(s syntax.Statement, params []Value) (int64, bool, error) {
 		return 0, false, errors.New("the insert of a marker has not the marker value")
 	}
 	p, ok := ins.Values[0][colIdx].(*syntax.Param)
-	if !ok || params[p.Index].Int64 == nil || *params[p.Index].Int64 <= 0 {
+	var v Value
+	if ok {
+		v, ok = paramOf(params, p)
+	}
+	if !ok || v.Int64 == nil || *v.Int64 <= 0 {
 		return 0, false, errors.New("the insert of a marker has no parameter with a positive INT64")
 	}
-	return *params[p.Index].Int64, true, nil
+	return *v.Int64, true, nil
 }
 
 // apply checks the commit cm against the batch of its marker, and applies it

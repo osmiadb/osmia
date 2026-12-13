@@ -109,7 +109,7 @@ func TestAColumnOfEachTypeReturnsTheValuesOfItsParameters(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			const insert = "INSERT INTO every (id, b, u, f, d, s, by, uu, ts, tz, dt, iv, j, a, m, ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+			const insert = "INSERT INTO every (id, b, u, f, d, s, by, uu, ts, tz, dt, iv, j, a, m, ns) VALUES ($p1, $p2, $p3, $p4, $p5, $p6, $p7, $p8, $p9, $p10, $p11, $p12, $p13, $p14, $p15, $p16)"
 			first := []*osmiav1.Value{
 				int64Value(1),
 				boolValue(true), uint64Value(math.MaxUint64), float64Value(-1.5e300), decimalValue("1.5"),
@@ -154,14 +154,14 @@ func TestAColumnOfEachTypeReturnsTheValuesOfItsParameters(t *testing.T) {
 			cl.checkBoth(t, "SELECT * FROM every ORDER BY id", nil, everyColumns, want, true)
 
 			// A parameter takes the type of the column that it sets.
-			cl.batch(t, sqlStep("UPDATE every SET d = ?, m = ?, ns = ? WHERE id = 2", decimalValue("7"), mapValue(stringValue("k"), arrayValue(int64Value(-1))), structValue(decimalValue("0.5"), mapValue())))
+			cl.batch(t, sqlStep("UPDATE every SET d = $p1, m = $p2, ns = $p3 WHERE id = 2", decimalValue("7"), mapValue(stringValue("k"), arrayValue(int64Value(-1))), structValue(decimalValue("0.5"), mapValue())))
 			want[1].Values[4] = decimalValue("7.00")
 			want[1].Values[14] = mapValue(stringValue("k"), arrayValue(int64Value(-1)))
 			want[1].Values[15] = structValue(decimalValue("0.5"), mapValue())
-			cl.checkBoth(t, "SELECT * FROM every WHERE id = ?", []*osmiav1.Value{int64Value(2)}, everyColumns, want[1:], true)
+			cl.checkBoth(t, "SELECT * FROM every WHERE id = $p1", []*osmiav1.Value{int64Value(2)}, everyColumns, want[1:], true)
 
 			// CAST(? AS T) gives a standalone parameter its static type.
-			cl.checkBoth(t, "SELECT CAST(? AS DECIMAL(38, 1)) AS d, CAST(? AS Array(UUID)) AS a, CAST(? AS UINT64) AS u", []*osmiav1.Value{decimalValue("1.50"), arrayValue(uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), uint64Value(7)},
+			cl.checkBoth(t, "SELECT CAST($p1 AS DECIMAL(38, 1)) AS d, CAST($p2 AS Array(UUID)) AS a, CAST($p3 AS UINT64) AS u", []*osmiav1.Value{decimalValue("1.50"), arrayValue(uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), uint64Value(7)},
 				[]*osmiav1.Column{{Name: "d", Type: "DECIMAL(38, 1)"}, {Name: "a", Type: "Array(UUID)"}, {Name: "u", Type: "UINT64"}},
 				[]*osmiav1.Row{values(decimalValue("1.5"), arrayValue(uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")), uint64Value(7))}, true)
 
@@ -226,7 +226,7 @@ func TestAPrimaryKeyOfEachTypeKeepsTheOrderOfItsValues(t *testing.T) {
 				// The rows go in from the middle out, so that no order of the
 				// inserts is the order of the keys.
 				for _, j := range outOfOrder(len(kc.sent)) {
-					steps = append(steps, sqlStep("INSERT INTO "+table+" (k, n) VALUES (?, ?)", kc.sent[j], int64Value(int64(j))))
+					steps = append(steps, sqlStep("INSERT INTO "+table+" (k, n) VALUES ($p1, $p2)", kc.sent[j], int64Value(int64(j))))
 				}
 				cl.batch(t, steps...)
 				columns := []*osmiav1.Column{{Name: "k", Type: kc.typ}}
@@ -244,19 +244,19 @@ func TestAPrimaryKeyOfEachTypeKeepsTheOrderOfItsValues(t *testing.T) {
 				mid := len(kc.sent) / 2
 				cl.checkBoth(t, "SELECT k FROM "+table+" ORDER BY k", nil, columns, rows(returned...), true)
 				cl.checkBoth(t, "SELECT k FROM "+table+" ORDER BY k DESC", nil, columns, rows(reversed...), true)
-				cl.checkBoth(t, "SELECT k FROM "+table+" WHERE k > ? ORDER BY k", kc.sent[mid:mid+1], columns, rows(returned[mid+1:]...), true)
-				cl.checkBoth(t, "SELECT k FROM "+table+" WHERE k >= ? AND k < ? ORDER BY k", []*osmiav1.Value{kc.sent[1], kc.sent[len(kc.sent)-1]}, columns, rows(returned[1:len(returned)-1]...), true)
-				cl.checkBoth(t, "SELECT n FROM "+table+" WHERE k = ?", kc.sent[mid:mid+1], []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(int64(mid)))}, true)
+				cl.checkBoth(t, "SELECT k FROM "+table+" WHERE k > $p1 ORDER BY k", kc.sent[mid:mid+1], columns, rows(returned[mid+1:]...), true)
+				cl.checkBoth(t, "SELECT k FROM "+table+" WHERE k >= $p1 AND k < $p2 ORDER BY k", []*osmiav1.Value{kc.sent[1], kc.sent[len(kc.sent)-1]}, columns, rows(returned[1:len(returned)-1]...), true)
+				cl.checkBoth(t, "SELECT n FROM "+table+" WHERE k = $p1", kc.sent[mid:mid+1], []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(int64(mid)))}, true)
 			}
 
 			// A bound of DECIMAL can have more digits than the column.
 			dec := []*osmiav1.Column{{Name: "k", Type: "DECIMAL(5, 2)"}}
-			cl.checkBoth(t, "SELECT k FROM k3 WHERE k > ? AND k <= ? ORDER BY k", []*osmiav1.Value{decimalValue("-1.501"), decimalValue("1.2499")}, dec,
+			cl.checkBoth(t, "SELECT k FROM k3 WHERE k > $p1 AND k <= $p2 ORDER BY k", []*osmiav1.Value{decimalValue("-1.501"), decimalValue("1.2499")}, dec,
 				[]*osmiav1.Row{values(decimalValue("-1.50")), values(decimalValue("0.00"))}, true)
-			cl.checkBoth(t, "SELECT k FROM k3 WHERE k > ? ORDER BY k", []*osmiav1.Value{decimalValue("1000")}, dec, nil, true)
-			cl.checkBoth(t, "SELECT k FROM k3 WHERE k = ?", []*osmiav1.Value{decimalValue("1.251")}, dec, nil, true)
+			cl.checkBoth(t, "SELECT k FROM k3 WHERE k > $p1 ORDER BY k", []*osmiav1.Value{decimalValue("1000")}, dec, nil, true)
+			cl.checkBoth(t, "SELECT k FROM k3 WHERE k = $p1", []*osmiav1.Value{decimalValue("1.251")}, dec, nil, true)
 			cl.fails(t, failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.k3", "constraint": "_pkey"}},
-				sqlStep("INSERT INTO k3 (k, n) VALUES (?, 9)", decimalValue("1.250")))
+				sqlStep("INSERT INTO k3 (k, n) VALUES ($p1, 9)", decimalValue("1.250")))
 		},
 	})
 }
@@ -402,7 +402,7 @@ func TestAParameterThatBreaksTheCheckOfItsTypeFails(t *testing.T) {
 
 // insertEvery inserts a row of the table every with a parameter for each
 // column.
-const insertEvery = "INSERT INTO every (id, b, u, f, d, s, by, uu, ts, tz, dt, iv, j, a, m, ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+const insertEvery = "INSERT INTO every (id, b, u, f, d, s, by, uu, ts, tz, dt, iv, j, a, m, ns) VALUES ($p1, $p2, $p3, $p4, $p5, $p6, $p7, $p8, $p9, $p10, $p11, $p12, $p13, $p14, $p15, $p16)"
 
 // validEvery returns the values of a row of the table every.
 func validEvery() []*osmiav1.Value {
@@ -424,7 +424,7 @@ func checkParameter(t *testing.T, cl *client, pos int, v *osmiav1.Value, reason,
 	if reason == "VALUE_OUT_OF_RANGE" {
 		code = connect.CodeOutOfRange
 	}
-	got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(insertEvery, validEvery()...), sqlStep(insertEvery, params...)}})
+	got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(insertEvery, validEvery()...), sqlStep(insertEvery, params...)}})
 	if got.code != code || got.reason != reason {
 		t.Errorf("%s: %v, want the code %v and the reason %s", what, got, code, reason)
 	}

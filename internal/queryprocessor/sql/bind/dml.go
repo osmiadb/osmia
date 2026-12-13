@@ -26,11 +26,14 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.InBackground {
-		if hasStandaloneUnnest(s.Query) {
-			return nil, dberr.New(reasons.InvalidRequest, "INSERT ... SELECT IN BACKGROUND cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
+	if b.job {
+		if s.Query == nil {
+			return nil, dberr.New(reasons.InvalidRequest, "START JOB takes INSERT ... SELECT, and no INSERT ... VALUES; send the INSERT with ExecuteTx")
 		}
-		return nil, notBuilt("this server does not run IN BACKGROUND")
+		if hasStandaloneUnnest(s.Query) {
+			return nil, dberr.New(reasons.InvalidRequest, "START JOB INSERT ... SELECT cannot read a standalone unnest in FROM; read a table in FROM, optionally with a second unnest after a comma")
+		}
+		return nil, notBuilt("this server does not run the job of START JOB INSERT")
 	}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
@@ -152,8 +155,8 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.InBackground {
-		return nil, notBuilt("this server does not run IN BACKGROUND")
+	if b.job {
+		return nil, notBuilt("this server does not run the job of START JOB UPDATE")
 	}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
@@ -220,8 +223,8 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.InBackground {
-		return nil, notBuilt("this server does not run IN BACKGROUND")
+	if b.job {
+		return nil, notBuilt("this server does not run the job of START JOB DELETE")
 	}
 	out := &Delete{Table: t}
 	if s.Where != nil {

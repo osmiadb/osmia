@@ -34,12 +34,12 @@ func TestSettleBindsItsParts(t *testing.T) {
 		subqueries    int
 	}{
 		{sql: "ACK 'r'", action: statements.Ack},
-		{sql: "ACK ?", params: []types.Type{types.Of(types.String)}, action: statements.Ack},
+		{sql: "ACK $p1", params: []types.Type{types.Of(types.String)}, action: statements.Ack},
 		{sql: "ACK NULL", action: statements.Ack},
 		{sql: "ACK (SELECT 'r')", action: statements.Ack, subqueries: 1},
 		{sql: "NAK 'r'", action: statements.Nak},
 		{sql: "NAK 'r' DELAY INTERVAL '10 minutes'", action: statements.Nak, delay: true},
-		{sql: "NAK 'r' DELAY ? REASON ?", params: []types.Type{types.Of(types.Interval), types.Of(types.String)}, action: statements.Nak, delay: true, reason: true},
+		{sql: "NAK 'r' DELAY $p1 REASON $p2", params: []types.Type{types.Of(types.Interval), types.Of(types.String)}, action: statements.Nak, delay: true, reason: true},
 		{sql: "NAK 'r' DELAY NULL REASON NULL", action: statements.Nak, delay: true, reason: true},
 		{sql: "TERM 'r' REASON 'invalid order'", action: statements.Term, reason: true},
 		{sql: "TERM 'r' REASON 'a' || 'b'", action: statements.Term, reason: true},
@@ -77,11 +77,11 @@ func TestSettleRefusesAPartOfAnotherType(t *testing.T) {
 		offset int
 	}{
 		{sql: "ACK 1", offset: 4},
-		{sql: "ACK CAST(? AS BYTES)", offset: 4},
+		{sql: "ACK CAST($p1 AS BYTES)", offset: 4},
 		{sql: "NAK X'00'", offset: 4},
 		{sql: "NAK 'r' DELAY 5", offset: 14},
 		{sql: "NAK 'r' DELAY '10 minutes'", offset: 14},
-		{sql: "NAK 'r' DELAY CAST(? AS INT64)", offset: 14},
+		{sql: "NAK 'r' DELAY CAST($p1 AS INT64)", offset: 14},
 		{sql: "NAK 'r' REASON 1", offset: 15},
 		{sql: "NAK 'r' DELAY INTERVAL '1 second' REASON TRUE", offset: 41},
 		{sql: "TERM 'r' REASON X'00'", offset: 16},
@@ -115,15 +115,15 @@ func TestSeekBindsItsConsumerAndItsPlace(t *testing.T) {
 	}{
 		"SEEK CONSUMER audit TO EARLIEST":                         {to: syntax.SeekEarliest},
 		"SEEK CONSUMER audit TO LATEST":                           {to: syntax.SeekLatest},
-		"SEEK CONSUMER audit TO TIMESTAMP ?":                      {to: syntax.SeekTimestamp, has: true, value: types.Timestamp},
+		"SEEK CONSUMER audit TO TIMESTAMP $p1":                    {to: syntax.SeekTimestamp, has: true, value: types.Timestamp},
 		"SEEK CONSUMER audit TO TIMESTAMP '2026-01-01T00:00:00Z'": {to: syntax.SeekTimestamp, has: true, value: types.Timestamp},
 		"SEEK CONSUMER audit TO SEQ 12345":                        {to: syntax.SeekSeq, has: true, value: types.Uint64},
-		"SEEK CONSUMER audit TO SEQ ?":                            {to: syntax.SeekSeq, has: true, value: types.Uint64},
-		"SEEK CONSUMER audit TO SEQ CAST(? AS INT64)":             {to: syntax.SeekSeq, has: true, value: types.Int64},
+		"SEEK CONSUMER audit TO SEQ $p1":                          {to: syntax.SeekSeq, has: true, value: types.Uint64},
+		"SEEK CONSUMER audit TO SEQ CAST($p1 AS INT64)":           {to: syntax.SeekSeq, has: true, value: types.Int64},
 		"SEEK CONSUMER audit TO SEQ NULL":                         {to: syntax.SeekSeq, has: true},
 		"SEEK CONSUMER audit TO SEQ 'x'":                          {reason: reasons.TypeMismatch},
 		"SEEK CONSUMER audit TO TIMESTAMP 1":                      {reason: reasons.TypeMismatch},
-		"SEEK CONSUMER audit TO TIMESTAMP CAST(? AS STRING)":      {reason: reasons.TypeMismatch},
+		"SEEK CONSUMER audit TO TIMESTAMP CAST($p1 AS STRING)":    {reason: reasons.TypeMismatch},
 		"SEEK CONSUMER mail TO EARLIEST":                          {reason: reasons.InvalidRequest},
 		"SEEK CONSUMER nothing TO EARLIEST":                       {reason: reasons.ObjectNotFound},
 	} {

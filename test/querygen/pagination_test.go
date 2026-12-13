@@ -359,7 +359,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 		if len(steps) == 0 {
 			return
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx %v: %v", sqls, err)
 		}
 	}
@@ -387,7 +387,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 			mustExec(inserts...)
 			for range 8 {
 				tw := g.Write()
-				res, err := p.ExecuteTx(t.Context(), tenant.ID{}, execBatch(tw.Indexed, tw.Plain), nil, nil)
+				res, err := executeTx(p, t.Context(), tenant.ID{}, execBatch(tw.Indexed, tw.Plain), nil, nil)
 				if err != nil {
 					t.Fatalf("Write %s / %s: %v", tw.Indexed, tw.Plain, err)
 				}
@@ -426,7 +426,7 @@ func TestPaginatedIndexEquivalence(t *testing.T) {
 					walkForwardAndBackward(t, p, tw.Plain, ps, refPlain)
 				}
 				if qIdx%10 == 0 {
-					res, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+					res, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 						{SQL: tw.Indexed, PageSize: ps1},
 					}, nil, nil)
 					if err != nil {
@@ -490,7 +490,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 				steps = append(steps, queryprocessor.Step{SQL: s})
 			}
 		}
-		if _, err := p.ExecuteTx(t.Context(), tn, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tn, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx(tenant=%v) %v: %v", tn, sqls, err)
 		}
 	}
@@ -505,7 +505,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 		"INSERT INTO i_upref (id, a, up_id) VALUES (1, 10, 1), (2, 20, 1)",
 		"INSERT INTO p_upref (id, a, up) VALUES (1, 10, 1), (2, 20, 1)",
 	)
-	upRes, err := p.ExecuteTx(t.Context(), tenant.ID{}, []queryprocessor.Step{
+	upRes, err := executeTx(p, t.Context(), tenant.ID{}, []queryprocessor.Step{
 		{SQL: "INSERT INTO i_upref (id, a, up_id) VALUES (1, 99, 1), (2, 30, 1) ON CONFLICT (id) DO UPDATE SET a = i_upref.up.a + excluded.a WHERE i_upref.up.a >= 0 RETURNING id, a, up.a"},
 		{SQL: "INSERT INTO p_upref (id, a, up) VALUES (1, 99, 1), (2, 30, 1) ON CONFLICT (id) DO UPDATE SET a = (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up) + excluded.a WHERE (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up) >= 0 RETURNING id, a, (SELECT z.a FROM p_upref AS z WHERE z.id = p_upref.up)"},
 	}, nil, nil)
@@ -555,7 +555,7 @@ func TestUncommittedTxIndexOverlayEquivalence(t *testing.T) {
 				addTwin(querygen.Twin{Indexed: pq.Indexed, Plain: pq.Plain}, uint32(1+pIdx%3), true)
 			}
 		}
-		res, err := p.ExecuteTx(t.Context(), tn, batchSteps, nil, nil)
+		res, err := executeTx(p, t.Context(), tn, batchSteps, nil, nil)
 		if err != nil {
 			t.Fatalf("ExecuteTx overlay batch: %v", err)
 		}
@@ -825,7 +825,7 @@ func TestRoaringMultiChunkIndexEquivalence(t *testing.T) {
 		for i, s := range sqls {
 			steps[i] = queryprocessor.Step{SQL: s}
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx: %v", err)
 		}
 	}
@@ -1323,7 +1323,7 @@ func TestAdaptiveCrossLinkCardinalityEquivalence(t *testing.T) {
 		for i, s := range sqls {
 			steps[i] = queryprocessor.Step{SQL: s}
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx: %v", err)
 		}
 	}
@@ -1674,7 +1674,7 @@ func TestAllNominalBaseTypesIndexEquivalence(t *testing.T) {
 		for i, s := range sqls {
 			steps[i] = queryprocessor.Step{SQL: s}
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx: %v", err)
 		}
 	}

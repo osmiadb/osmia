@@ -42,15 +42,16 @@ const (
 type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 
 // session runs the statements of one run of osmia sql. Outside a
-// transaction, it sends a query with Query and every other statement with
-// ExecuteTx, each as its own transaction.
+// transaction, it sends each statement with the RPC of its class: a query
+// with Query, DDL and authentication with ExecuteCatalogTx, START JOB with
+// StartJob, job control with ControlJob, operational control with Control,
+// and every other statement with ExecuteTx, each as its own transaction.
 //
 // BEGIN opens a transaction on the client, and its first statement decides
 // how the statements up to COMMIT go to the server. When the transaction
-// has no tenant ID and its first statement is one that only ExecuteTx
+// has no tenant ID and its first statement is one that ExecuteCatalogTx
 // sends (DDL, and authentication and privileges), the client holds it and
-// the next ones, and COMMIT sends them all in one ExecuteTx: the server
-// takes such statements in no other transaction. A statement of another
+// the next ones, and COMMIT sends them all in one ExecuteCatalogTx. A statement of another
 // class among them ends the transaction with an error at once. Any other
 // first statement opens a Transaction stream, and the statements up to
 // COMMIT or ROLLBACK go through it.
@@ -72,7 +73,7 @@ type session struct {
 
 // transaction is the open transaction of a session. At most one of stream
 // and ddl is set: stream once a statement opened a Transaction stream, and
-// ddl once the client holds statements for one ExecuteTx at COMMIT.
+// ddl once the client holds statements for one ExecuteCatalogTx at COMMIT.
 type transaction struct {
 	tenant string
 	stream *osmiav1connect.DatabaseServiceTransactionClientStream
@@ -161,7 +162,13 @@ func (s *session) run(ctx context.Context, sql string) error {
 	case s.inTx():
 		return s.runInTx(ctx, sql)
 	}
-	if parsed, err := syntax.Parse(sql); err == nil && parsed.Statement.Kind().Class().Sends(statements.RpcQuery) {
+	parsed, err := syntax.Parse(sql)
+	if err != nil {
+		pageSize, pageToken, _ := s.pageFor(sql)
+		return s.execute(ctx, sql, pageSize, pageToken)
+	}
+	switch c := parsed.Statement.Kind().Class(); {
+	case c.Sends(statements.RpcQuery):
 		if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
 			return s.runPaged(pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
 				return s.fetchQueryPage(ctx, sql, pageSize, tok, writeEmpty)
@@ -169,28 +176,48 @@ func (s *session) run(ctx context.Context, sql string) error {
 		}
 		_, err := s.fetchQueryPage(ctx, sql, 0, "", true)
 		return err
+	case c.Sends(statements.RpcExecuteCatalogTx):
+		if s.opts.tenant != "" {
+			return &statementError{err: errors.New("a DDL or authentication statement has no tenant ID; run it without --tenant")}
+		}
+		return s.commitCatalog(ctx, "", []*osmiav1.SqlStep{{Sql: sql}})
+	case c.Sends(statements.RpcStartJob):
+		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, Tag: s.opts.tag})
+		if err != nil {
+			return &statementError{err: rpcError("", err)}
+		}
+		return s.out.done("START JOB " + resp.GetJobId())
+	case c.Sends(statements.RpcControlJob):
+		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: s.opts.tenant}); err != nil {
+			return &statementError{err: rpcError("", err)}
+		}
+		return s.out.done(parsed.Statement.Kind().Name())
+	case c.Sends(statements.RpcControl):
+		if _, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql}); err != nil {
+			return &statementError{err: rpcError("", err)}
+		}
+		return s.out.done(parsed.Statement.Kind().Name())
 	}
 	pageSize, pageToken, _ := s.pageFor(sql)
 	return s.execute(ctx, sql, pageSize, pageToken)
 }
 
-// onlyExecuteTx reports whether sql is a statement that the server takes
-// only in ExecuteTx, and in no Transaction. parsed is false when sql does
-// not parse, so that its class is not known.
-func onlyExecuteTx(sql string) (only, parsed bool) {
+// catalogStatement reports whether sql is a statement that the server takes
+// in ExecuteCatalogTx. parsed is false when sql does not parse, so that its
+// class is not known.
+func catalogStatement(sql string) (catalog, parsed bool) {
 	p, err := syntax.Parse(sql)
 	if err != nil {
 		return false, false
 	}
-	c := p.Statement.Kind().Class()
-	return c.Sends(statements.RpcExecuteTx) && !c.Sends(statements.RpcTransaction), true
+	return p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx), true
 }
 
 // runInTx runs one statement in the open transaction.
 func (s *session) runInTx(ctx context.Context, sql string) error {
 	t := s.tx
 	if t.stream == nil && t.tenant == "" {
-		only, parsed := onlyExecuteTx(sql)
+		only, parsed := catalogStatement(sql)
 		switch {
 		// A statement that does not parse among held statements is held
 		// too: the server reports its error at COMMIT.
@@ -317,7 +344,7 @@ func (s *session) commit(ctx context.Context) error {
 	s.tx = nil
 	switch {
 	case t.ddl != nil:
-		return s.commitDDL(ctx, t.ddl)
+		return s.commitCatalog(ctx, "COMMIT", t.ddl)
 	case t.stream == nil:
 		return s.out.done("COMMIT")
 	}
@@ -339,22 +366,27 @@ func (s *session) commit(ctx context.Context) error {
 	return s.out.done("COMMIT")
 }
 
-// commitDDL sends the statements that a transaction held in one ExecuteTx,
-// and writes the result of each.
-func (s *session) commitDDL(ctx context.Context, steps []*osmiav1.SqlStep) error {
-	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Statements: steps, Tag: s.opts.tag})
+// commitCatalog sends the statements steps in one ExecuteCatalogTx, and
+// writes the result of each. word is COMMIT for the statements that a
+// transaction held, which it writes at the end, and empty for one statement
+// outside a transaction.
+func (s *session) commitCatalog(ctx context.Context, word string, steps []*osmiav1.SqlStep) error {
+	resp, err := s.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: steps, Tag: s.opts.tag})
 	if err != nil {
-		return &statementError{err: rpcError("COMMIT", err), aborted: true}
+		return &statementError{err: rpcError(word, err), aborted: word != ""}
 	}
 	if len(resp.GetResults()) != len(steps) {
-		return &statementError{err: fmt.Errorf("COMMIT: the server returned %d results for %d statements", len(resp.GetResults()), len(steps))}
+		return &statementError{err: fmt.Errorf("the server returned %d results for %d statements", len(resp.GetResults()), len(steps))}
 	}
 	for _, r := range resp.GetResults() {
 		if _, err := s.writeStep(r, true); err != nil {
 			return err
 		}
 	}
-	return s.out.done("COMMIT")
+	if word == "" {
+		return nil
+	}
+	return s.out.done(word)
 }
 
 func (s *session) rollback() error {
@@ -493,9 +525,9 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 
 func (s *session) execute(ctx context.Context, sql string, pageSize uint32, pageToken string) error {
 	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
-		Statements: []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
-		Tenant:     s.opts.tenant,
-		Tag:        s.opts.tag,
+		Steps:  []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
+		Tenant: s.opts.tenant,
+		Tag:    s.opts.tag,
 	})
 	if err != nil {
 		return &statementError{err: rpcError("", err)}

@@ -25,7 +25,7 @@ const (
 	// The table of the values at the ends of the ranges of UINT64 and
 	// DECIMAL(38, 0), which a literal does not write.
 	createExtremes = "CREATE TABLE extremes (id INT64, u UINT64, d DECIMAL(38, 0), PRIMARY KEY (id))"
-	insertExtremes = "INSERT INTO extremes (id, u, d) VALUES (1, ?, ?), (2, 1, 1)"
+	insertExtremes = "INSERT INTO extremes (id, u, d) VALUES (1, $p1, $p2), (2, 1, 1)"
 )
 
 // extremesTable creates the table extremes with its rows: the largest UINT64 and
@@ -106,7 +106,7 @@ func TestGroupByMakesOneRowForEachGroup(t *testing.T) {
 					ordered: true,
 				},
 				{
-					sql:     "SELECT sales.region FROM sales GROUP BY region HAVING count(*) > ? ORDER BY region",
+					sql:     "SELECT sales.region FROM sales GROUP BY region HAVING count(*) > $p1 ORDER BY region",
 					params:  []*osmiav1.Value{i(1)},
 					columns: cols("region", "STRING"),
 					want:    []*osmiav1.Row{values(str("east")), values(str("west"))},

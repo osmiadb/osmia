@@ -374,7 +374,7 @@ func (e *multiEnv) resetCounters() {
 
 func (e *multiEnv) ddl(steps ...Step) {
 	e.t.Helper()
-	if _, err := e.query.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.query, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("meta ExecuteTx DDL: %v", err)
 	}
 	metaLSN := logentry.LSN(len(e.router.meta.log.entries))
@@ -410,17 +410,17 @@ func (e *multiEnv) ddl(steps ...Step) {
 		<-s.machine.Views().Wait(ans.LSN)
 		s.adj.Release(ans.Ticket)
 	}
-	if _, err := e.ref.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.ref, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("ref ExecuteTx DDL: %v", err)
 	}
 }
 
 func (e *multiEnv) execShared(steps ...Step) {
 	e.t.Helper()
-	if _, err := e.router.global.proc.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.router.global.proc, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("shard_0 ExecuteTx: %v", err)
 	}
-	if _, err := e.ref.ExecuteTx(e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.ref, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("ref ExecuteTx: %v", err)
 	}
 }
@@ -436,10 +436,10 @@ func (e *multiEnv) execTenant(tnStr string, steps ...Step) {
 		e.t.Fatal(err)
 	}
 	inst := sh.(*instrumentedShard)
-	if _, err := inst.proc.ExecuteTx(e.t.Context(), tn, steps, nil, nil); err != nil {
+	if _, err := executeTx(inst.proc, e.t.Context(), tn, steps, nil, nil); err != nil {
 		e.t.Fatalf("shard %s ExecuteTx(%q): %v", inst.id, tnStr, err)
 	}
-	if _, err := e.ref.ExecuteTx(e.t.Context(), tn, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.ref, e.t.Context(), tn, steps, nil, nil); err != nil {
 		e.t.Fatalf("ref ExecuteTx(%q): %v", tnStr, err)
 	}
 }
@@ -463,7 +463,7 @@ func tenantsAcrossAllDataShards(placement shardmap.Map, countPerShard int) map[s
 
 func runQueryResult(ctx context.Context, p *Processor, tn tenant.ID, sql string, params ...types.Value) (exec.Result, error) {
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-	err := p.Query(ctx, tn, sql, params, res)
+	err := p.Query(ctx, tn, sql, paramsOf(params...), res)
 	return res.Result, err
 }
 
@@ -579,7 +579,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 	// targetTn (shard_2) performs the REF hops on ONLY shard_2, with zero extra
 	// REF hop scans on sibling Data Shards.
 	e.resetCounters()
-	gotPath := assertSameQuery(t, e, "SELECT u.id, u.mgr.name, u.mgr.mgr.name FROM users AS u WHERE u.id = ? AND u.tn = ?", i64(targetID), types.StringValue(targetTn))
+	gotPath := assertSameQuery(t, e, "SELECT u.id, u.mgr.name, u.mgr.mgr.name FROM users AS u WHERE u.id = $p1 AND u.tn = $p2", i64(targetID), types.StringValue(targetTn))
 	if len(gotPath.Rows) != 1 || gotPath.Rows[0][1].AsString() != "u_2_2" || gotPath.Rows[0][2].AsString() != "u_2_1" {
 		t.Fatalf("REF path result = %v, want [[33, 'u_2_2', 'u_2_1']]", gotPath.Rows)
 	}
@@ -628,14 +628,14 @@ func TestMultiViewEquivalence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start shard0TxProc: %v", err)
 	}
-	txRes, err := shard0TxProc.ExecuteTx(t.Context(), tenant.ID{}, []Step{
+	txRes, err := executeTx(shard0TxProc, t.Context(), tenant.ID{}, []Step{
 		step("INSERT INTO plans (id, name, tier) VALUES (4, 'uncommitted_check', 30)"),
 		step("SELECT schema_name, table_name, row_count, size_bytes FROM system.tables ORDER BY schema_name, table_name"),
 	}, nil, nil)
 	if err != nil {
 		t.Fatalf("single-shard ExecuteTx system.tables: %v", err)
 	}
-	refTxRes, err := e.ref.ExecuteTx(t.Context(), tenant.ID{}, []Step{
+	refTxRes, err := executeTx(e.ref, t.Context(), tenant.ID{}, []Step{
 		step("INSERT INTO plans (id, name, tier) VALUES (4, 'uncommitted_check', 30)"),
 		step("SELECT schema_name, table_name, row_count, size_bytes FROM system.tables ORDER BY schema_name, table_name"),
 	}, nil, nil)
@@ -729,7 +729,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 			if k > 1 {
 				b.WriteByte(',')
 			}
-			fmt.Fprintf(&b, "(%d, ?)", k)
+			fmt.Fprintf(&b, "(%d, $p%d)", k, k)
 			params = append(params, types.StringValue(pad))
 		}
 		e.execTenant(tn, step(b.String(), params...))
@@ -809,7 +809,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	// MultiView and ref.
 	chunk := strings.Repeat("m", (8<<10)-512)
 	for i := range 7 {
-		e.execTenant(byShard[sids[i]][0], step("INSERT INTO big (id, payload) VALUES (?, ?)", i64(int64(i+1)), types.StringValue(chunk)))
+		e.execTenant(byShard[sids[i]][0], step("INSERT INTO big (id, payload) VALUES ($p1, $p2)", i64(int64(i+1)), types.StringValue(chunk)))
 	}
 	probeTn := byShard[sids[7]][0]
 	e.execTenant(probeTn, step("INSERT INTO big (id, payload) VALUES (8, '')"))
@@ -834,13 +834,13 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 			types.StringValue(""),
 		})
 	payloadLen := budget - usedMem - row8Base
-	e.execTenant(probeTn, step("UPDATE big SET payload = ? WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen))))
+	e.execTenant(probeTn, step("UPDATE big SET payload = $p1 WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen))))
 
 	// ORDER BY at exactly the limit succeeds on both MultiView and ref.
 	assertSameQuery(t, e, "SELECT id FROM big ORDER BY id")
 
 	// Add 1 byte -> ORDER BY fails with SIZE_LIMIT_EXCEEDED (statement_memory) on both.
-	e.execTenant(probeTn, step("UPDATE big SET payload = ? WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen+1))))
+	e.execTenant(probeTn, step("UPDATE big SET payload = $p1 WHERE id = 8", types.StringValue(strings.Repeat("m", payloadLen+1))))
 	for _, pair := range []struct {
 		name string
 		p    *Processor
@@ -856,7 +856,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	e.ddl(step("CREATE TABLE vals (tn STRING, id INT64, v STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
 	valChunk := strings.Repeat("v", 9<<10)
 	for i := range 8 {
-		e.execTenant(byShard[sids[i]][0], step("INSERT INTO vals (id, v) VALUES (?, ?)", i64(int64(i+1)), types.StringValue(fmt.Sprintf("%d_%s", i, valChunk))))
+		e.execTenant(byShard[sids[i]][0], step("INSERT INTO vals (id, v) VALUES ($p1, $p2)", i64(int64(i+1)), types.StringValue(fmt.Sprintf("%d_%s", i, valChunk))))
 	}
 	for _, sql := range []string{
 		"SELECT v FROM vals GROUP BY v",
@@ -960,13 +960,13 @@ func (i *inspectInFlight) Row([]types.Value) error {
 	return nil
 }
 
-func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
+func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 	e := newMultiEnv(t)
-	_, meta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
+	_, meta, err := e.query.ExecuteCatalogTx(t.Context(), []Step{
 		step("CREATE TABLE t1 (id INT64, PRIMARY KEY (id))"),
 	}, nil, nil)
 	if err != nil {
-		t.Fatalf("ExecuteTxMeta DDL: %v", err)
+		t.Fatalf("ExecuteCatalogTx DDL: %v", err)
 	}
 	if !meta.DDL || meta.CatalogVersion == 0 {
 		t.Fatalf("DDL meta = %+v, want DDL=true and non-zero CatalogVersion", meta)
@@ -974,22 +974,22 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	v1 := uint64(meta.CatalogVersion)
 
 	// IF NOT EXISTS no-op DDL still returns DDL=true and current CatalogVersion.
-	_, noopMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
+	_, noopMeta, err := e.query.ExecuteCatalogTx(t.Context(), []Step{
 		step("CREATE TABLE IF NOT EXISTS t1 (id INT64, PRIMARY KEY (id))"),
 	}, nil, nil)
 	if err != nil {
-		t.Fatalf("ExecuteTxMeta no-op DDL: %v", err)
+		t.Fatalf("ExecuteCatalogTx no-op DDL: %v", err)
 	}
 	if !noopMeta.DDL || noopMeta.CatalogVersion != meta.CatalogVersion {
 		t.Fatalf("no-op DDL meta = %+v, want DDL=true CatalogVersion=%d", noopMeta, meta.CatalogVersion)
 	}
 
 	// Non-DDL ExecuteTx returns DDL=false.
-	_, dmlMeta, err := e.router.global.proc.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
+	_, dmlMeta, err := e.router.global.proc.ExecuteBatch(t.Context(), Batch{Steps: []Step{
 		step("SELECT * FROM system.schemas"),
-	}, nil, nil)
+	}})
 	if err != nil || dmlMeta.DDL {
-		t.Fatalf("non-DDL ExecuteTxMeta = (%+v, %v), want DDL=false", dmlMeta, err)
+		t.Fatalf("non-DDL ExecuteCatalogTx = (%+v, %v), want DDL=false", dmlMeta, err)
 	}
 
 	// CatchUpCatalog receives minCatalogVersion and only the shards accessed by Query.
@@ -1023,20 +1023,20 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	}
 	e.router.meta.stopped.Store(false)
 
-	// Verify ExecuteTxMeta idempotent replay still returns Meta's current catalog version.
+	// Verify ExecuteCatalogTx idempotent replay still returns Meta's current catalog version.
 	key := &Idempotency{
 		Key:      "ddl-replay-k1",
 		TTL:      time.Minute,
 		Response: func() ([]byte, error) { return []byte("ok"), nil },
 		Replay:   func([]byte) error { return nil },
 	}
-	_, firstMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
+	_, firstMeta, err := e.query.ExecuteCatalogTx(t.Context(), []Step{
 		step("CREATE TABLE t2 (id INT64, PRIMARY KEY (id))"),
 	}, nil, key)
 	if err != nil || !firstMeta.DDL || firstMeta.CatalogVersion <= meta.CatalogVersion {
 		t.Fatalf("first idempotent DDL = (%+v, %v), want newer CatalogVersion > %d", firstMeta, err, meta.CatalogVersion)
 	}
-	_, advanceMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
+	_, advanceMeta, err := e.query.ExecuteCatalogTx(t.Context(), []Step{
 		step("CREATE TABLE t3 (id INT64, PRIMARY KEY (id))"),
 	}, nil, nil)
 	if err != nil || advanceMeta.CatalogVersion <= firstMeta.CatalogVersion {
@@ -1044,7 +1044,7 @@ func TestCatalogCatchUpHookAndExecuteTxMeta(t *testing.T) {
 	}
 	var replayed bool
 	key.Replay = func([]byte) error { replayed = true; return nil }
-	_, replayMeta, err := e.query.ExecuteTxMeta(t.Context(), tenant.ID{}, []Step{
+	_, replayMeta, err := e.query.ExecuteCatalogTx(t.Context(), []Step{
 		step("CREATE TABLE t2 (id INT64, PRIMARY KEY (id))"),
 	}, nil, key)
 	if err != nil || !replayed || !replayMeta.DDL || replayMeta.CatalogVersion != advanceMeta.CatalogVersion {
@@ -1063,10 +1063,10 @@ func TestQueryScatterRetriesWhenTargetShardAdvancesCatalog(t *testing.T) {
 			return nil
 		}
 		dropped = true
-		if _, err := e.query.ExecuteTx(ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
+		if _, err := executeTx(e.query, ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
 			return err
 		}
-		if _, err := e.router.global.proc.ExecuteTx(ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
+		if _, err := executeTx(e.router.global.proc, ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
 			return err
 		}
 		return nil
@@ -1511,7 +1511,7 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 	assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY type")
 	for _, tn := range tenants {
 		e.resetCounters()
-		got := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant = ?", types.StringValue(tn))
+		got := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant = $p1", types.StringValue(tn))
 		if len(got.Rows) != 1 || got.Rows[0][0].AsString() != "later" {
 			t.Errorf("the scheduled events of the tenant %s are %v, want the event later", tn, got.Rows)
 		}
@@ -1526,9 +1526,9 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 		}
 	}
 
-	pinned := "SELECT type FROM scheduled_events(ev) WHERE tenant = ? ORDER BY visible_at"
+	pinned := "SELECT type FROM scheduled_events(ev) WHERE tenant = $p1 ORDER BY visible_at"
 	out := &queryRows{}
-	if _, err := e.query.QueryPage(t.Context(), tenant.ID{}, pinned, []types.Value{types.StringValue(tenants[3])}, 1, "", out); err != nil || len(out.Rows) != 1 {
+	if _, err := e.query.QueryPage(t.Context(), tenant.ID{}, pinned, paramsOf(types.StringValue(tenants[3])), 1, "", out); err != nil || len(out.Rows) != 1 {
 		t.Errorf("the page of the tenant %s = %v, %v, want its event", tenants[3], out.Rows, err)
 	}
 	_, err := e.query.QueryPage(t.Context(), tenant.ID{}, "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", &queryRows{})
@@ -1600,7 +1600,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 		for i := range count {
 			emitSteps = append(emitSteps, step(fmt.Sprintf("EMIT INTO %s TYPE 'dlq_%s_%d' PAYLOAD X'70%02x'", streamName, tnStr, i+1, i+1)))
 		}
-		if _, err := proc.ExecuteTx(e.t.Context(), tn, emitSteps, nil, nil); err != nil {
+		if _, err := executeTx(proc, e.t.Context(), tn, emitSteps, nil, nil); err != nil {
 			e.t.Fatalf("emit DLQ backing events on %q: %v", tnStr, err)
 		}
 
@@ -1868,7 +1868,7 @@ func newBlobsEnv(t *testing.T) *multiEnv {
 		tn := byShard[sid][0]
 		for r := range 2 {
 			payload := strings.Repeat(string(byte('a'+i)), blobBytes)
-			e.execTenant(tn, step("INSERT INTO blobs (id, body) VALUES (?, ?)", i64(int64(r+1)), types.StringValue(payload)))
+			e.execTenant(tn, step("INSERT INTO blobs (id, body) VALUES ($p1, $p2)", i64(int64(r+1)), types.StringValue(payload)))
 		}
 	}
 	for _, sh := range e.shards {

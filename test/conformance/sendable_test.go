@@ -7,13 +7,11 @@ import (
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 )
 
-// Query sends only queries. ExecuteTx sends queries, table DML, operations on
-// streams and consumers, DDL, and statements of authentication and
-// privileges, but no statement of operational control. Transaction sends
-// queries, table DML, and operations on streams and consumers, but no DDL,
-// statement of authentication and privileges, or statement of operational
-// control. A statement that the RPC cannot send fails with INVALID_REQUEST,
-// and changes nothing.
+// Query sends only queries. ExecuteTx and Transaction send queries, table
+// DML, and operations on streams and consumers, but no DDL, statement of
+// authentication and privileges, or statement of operational control, which
+// ExecuteCatalogTx and Control send. A statement that the RPC cannot send
+// fails with INVALID_REQUEST, and changes nothing.
 func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -24,15 +22,17 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			tx := func(sql string) outcome {
-				return cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: sql}}})
+				res, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: sql}}})
+				return record(t, "ExecuteTx", res, err)
 			}
 			query := func(sql string) outcome {
 				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 				return got
 			}
-			// ExecuteTx runs DDL, table DML, operations on streams, and
-			// queries; Query runs queries.
-			for _, sql := range []string{createAccounts, "CREATE STREAM orders", "INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", "SELECT * FROM accounts", "EMIT INTO orders TYPE 'created' PAYLOAD X''"} {
+			// ExecuteTx runs table DML, operations on streams, and queries;
+			// Query runs queries.
+			cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders"))
+			for _, sql := range []string{"INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", "SELECT * FROM accounts", "EMIT INTO orders TYPE 'created' PAYLOAD X''"} {
 				if got := tx(sql); got.code != 0 {
 					t.Errorf("ExecuteTx of %q = %v, want a response", sql, got)
 				}
@@ -40,14 +40,18 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			if got := query("SELECT * FROM accounts"); got.code != 0 {
 				t.Errorf("Query of SELECT = %v, want a response", got)
 			}
-			// ExecuteTx can send this statement, and the server does not run
-			// it. It does not fail as a statement that the RPC cannot send.
-			if got := tx("GRANT SELECT ON accounts TO clerk"); got.code == 0 || got.reason == "INVALID_REQUEST" {
-				t.Errorf("ExecuteTx of GRANT = %v, want a failure other than INVALID_REQUEST", got)
+			// ExecuteCatalogTx can send this statement, and the server does
+			// not run it. It does not fail as a statement that the RPC
+			// cannot send.
+			granted, err := cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: []*osmiav1.SqlStep{{Sql: "GRANT SELECT ON accounts TO clerk"}}})
+			if got := record(t, "ExecuteCatalogTx", granted, err); got.code == 0 || got.reason == "INVALID_REQUEST" {
+				t.Errorf("ExecuteCatalogTx of GRANT = %v, want a failure other than INVALID_REQUEST", got)
 			}
 			// Statements that the RPC cannot send fail with INVALID_REQUEST.
 			for _, got := range []outcome{
-				tx("PAUSE JOB j"),
+				tx("GRANT SELECT ON accounts TO clerk"),
+				tx("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
+				tx("PAUSE CONSUMER c"),
 				query("INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL)"),
 				query("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
 				query("EMIT INTO orders TYPE 'created' PAYLOAD X''"),
@@ -74,7 +78,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders"))
 		interactiveTx := func(steps ...*osmiav1.SqlStep) outcome {
-			res, err := cl.sendInteractive(t.Context(), &osmiav1.ExecuteTxRequest{Statements: steps})
+			res, err := cl.sendInteractive(t.Context(), &osmiav1.ExecuteTxRequest{Steps: steps})
 			return record(t, "Transaction", res, err)
 		}
 		if got := interactiveTx(sqlStep("INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)")); got.code != 0 {

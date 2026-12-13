@@ -42,12 +42,36 @@ func (d *recordingDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream
 }
 
 func (d *recordingDB) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
+	sqls := make([]string, len(req.GetSteps()))
+	for i, st := range req.GetSteps() {
+		sqls[i] = st.GetSql()
+	}
+	d.record("ExecuteTx:" + strings.Join(sqls, " | "))
+	return &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetSteps()))}, nil
+}
+
+func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCatalogTxRequest) (*osmiav1.ExecuteCatalogTxResponse, error) {
 	sqls := make([]string, len(req.GetStatements()))
 	for i, st := range req.GetStatements() {
 		sqls[i] = st.GetSql()
 	}
-	d.record("ExecuteTx:" + strings.Join(sqls, " | "))
-	return &osmiav1.ExecuteTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetStatements()))}, nil
+	d.record("ExecuteCatalogTx:" + strings.Join(sqls, " | "))
+	return &osmiav1.ExecuteCatalogTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetStatements()))}, nil
+}
+
+func (d *recordingDB) StartJob(_ context.Context, req *osmiav1.StartJobRequest) (*osmiav1.StartJobResponse, error) {
+	d.record("StartJob:" + req.GetSql())
+	return &osmiav1.StartJobResponse{JobId: "j"}, nil
+}
+
+func (d *recordingDB) ControlJob(_ context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
+	d.record("ControlJob:" + req.GetSql())
+	return &osmiav1.ControlJobResponse{}, nil
+}
+
+func (d *recordingDB) Control(_ context.Context, req *osmiav1.ControlRequest) (*osmiav1.ControlResponse, error) {
+	d.record("Control:" + req.GetSql())
+	return &osmiav1.ControlResponse{}, nil
 }
 
 func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.DatabaseServiceTransactionServerStream) error {
@@ -106,10 +130,12 @@ func startRecordingSession(t *testing.T) (*session, *recordingDB) {
 	return &session{db: db, out: newResultWriter(formatJSON, io.Discard)}, rec
 }
 
-// Standalone DDL and auth statements go through ExecuteTx, standalone queries
-// go through Query, and statements inside BEGIN ... COMMIT go through
+// Standalone DDL and auth statements go through ExecuteCatalogTx, START JOB
+// through StartJob, job control through ControlJob, operational control
+// through Control, standalone queries through Query, and other statements
+// through ExecuteTx. Statements inside BEGIN ... COMMIT go through
 // Transaction, where a server INVALID_REQUEST aborts the open transaction.
-func TestSessionRoutesDDLAndAuthThroughExecuteTxAndAbortsInTransaction(t *testing.T) {
+func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 	s, rec := startRecordingSession(t)
 	ctx := t.Context()
 
@@ -118,6 +144,10 @@ func TestSessionRoutesDDLAndAuthThroughExecuteTxAndAbortsInTransaction(t *testin
 		"GRANT SELECT ON t TO reader",
 		"SELECT * FROM t",
 		"EXPLAIN SELECT * FROM t",
+		"START JOB DELETE FROM t",
+		"PAUSE JOB 'j'",
+		"PAUSE CONSUMER c",
+		"DELETE FROM t",
 	} {
 		if err := s.run(ctx, sql); err != nil {
 			t.Fatalf("run %q: %v", sql, err)
@@ -125,10 +155,14 @@ func TestSessionRoutesDDLAndAuthThroughExecuteTxAndAbortsInTransaction(t *testin
 	}
 
 	want := []string{
-		"ExecuteTx:CREATE TABLE t (id INT64, PRIMARY KEY (id))",
-		"ExecuteTx:GRANT SELECT ON t TO reader",
+		"ExecuteCatalogTx:CREATE TABLE t (id INT64, PRIMARY KEY (id))",
+		"ExecuteCatalogTx:GRANT SELECT ON t TO reader",
 		"Query:SELECT * FROM t",
 		"Query:EXPLAIN SELECT * FROM t",
+		"StartJob:START JOB DELETE FROM t",
+		"ControlJob:PAUSE JOB 'j'",
+		"Control:PAUSE CONSUMER c",
+		"ExecuteTx:DELETE FROM t",
 	}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("standalone calls = %v, want %v", rec.calls, want)
@@ -166,11 +200,12 @@ func TestSessionRoutesDDLAndAuthThroughExecuteTxAndAbortsInTransaction(t *testin
 }
 
 // In a transaction without a tenant ID whose first statement is DDL or auth,
-// osmia sql holds the statements and sends them in one ExecuteTx at COMMIT.
+// osmia sql holds the statements and sends them in one ExecuteCatalogTx at
+// COMMIT.
 // A statement that does not parse among them is held too, for the server to
 // report. ROLLBACK sends nothing, and a statement of another class among them ends
 // the transaction at once, before COMMIT, and sends nothing.
-func TestSessionSendsADDLTransactionInOneExecuteTx(t *testing.T) {
+func TestSessionSendsADDLTransactionInOneExecuteCatalogTx(t *testing.T) {
 	s, rec := startRecordingSession(t)
 	t.Cleanup(func() {
 		if s.inTx() {
@@ -194,7 +229,7 @@ func TestSessionSendsADDLTransactionInOneExecuteTx(t *testing.T) {
 		t.Fatalf("before COMMIT, osmia sql sent %v", rec.calls)
 	}
 	run("COMMIT")
-	want := []string{"ExecuteTx:CREATE TABLE a (id INT64, PRIMARY KEY (id)) | GRANT SELECT ON a TO reader | CREATE TABLE b (id INT64, PRIMARY KEY (id))"}
+	want := []string{"ExecuteCatalogTx:CREATE TABLE a (id INT64, PRIMARY KEY (id)) | GRANT SELECT ON a TO reader | CREATE TABLE b (id INT64, PRIMARY KEY (id))"}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("calls = %v, want %v", rec.calls, want)
 	}
@@ -204,7 +239,7 @@ func TestSessionSendsADDLTransactionInOneExecuteTx(t *testing.T) {
 
 	rec.calls = nil
 	run("BEGIN", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "CREATE TABLE d (id INT64 PRIMARY", "COMMIT")
-	want = []string{"ExecuteTx:CREATE TABLE c (id INT64, PRIMARY KEY (id)) | CREATE TABLE d (id INT64 PRIMARY"}
+	want = []string{"ExecuteCatalogTx:CREATE TABLE c (id INT64, PRIMARY KEY (id)) | CREATE TABLE d (id INT64 PRIMARY"}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("with a statement that does not parse, calls = %v, want %v", rec.calls, want)
 	}

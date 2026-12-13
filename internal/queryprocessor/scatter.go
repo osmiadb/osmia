@@ -377,15 +377,15 @@ type MultiView struct {
 
 var _ exec.Txn = (*MultiView)(nil)
 
-func (p *Processor) queryMultiPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) queryMultiPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	return p.queryScatterPage(ctx, req, parsed, params, tenant.ID{}, page, out)
 }
 
-func (p *Processor) querySingleTenantPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, tn tenant.ID, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) querySingleTenantPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, tn tenant.ID, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	return p.queryScatterPage(ctx, req, parsed, params, tn, page, out)
 }
 
-func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, singleTenant tenant.ID, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, singleTenant tenant.ID, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	if minVer, set := minCatalogVersion(ctx); set {
 		committed, err := p.router.MetaCatalogVersion(ctx)
 		if err != nil {
@@ -428,7 +428,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		mv.acct = req.Transaction(mv.checkExpired)
 
 		bindTx := &metaBindView{mv: mv}
-		pl, err := preparePage(bindTx, parsed, params, true, page.Size > 0)
+		pl, values, err := prepare(bindTx, parsed, params, true, page.Size > 0)
 		if err != nil {
 			qcancel()
 			releaseMeta()
@@ -541,7 +541,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		st, err := p.statement(mv.acct)
 		var tokens exec.PageTokens
 		if err == nil {
-			tokens, err = exec.StreamPage(mv, st, pl, params, p.lead, page, out)
+			tokens, err = exec.StreamPage(mv, st, pl, values, p.lead, page, out)
 		}
 		if werr := mv.wrote(); err == nil {
 			err = werr

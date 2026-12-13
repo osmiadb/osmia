@@ -46,7 +46,7 @@ func items(first, n, size int) types.Value {
 // and holds each row until it writes them.
 func TestADirectInsertFromUnnestHoldsNoRowOfTheArray(t *testing.T) {
 	_, tx := memTable(t, []catalog.Column{{Name: "v", Type: types.Of(types.String)}}, nil)
-	const direct = "INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest(?) AS u(id INT64, v STRING)"
+	const direct = "INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest($p1) AS u(id INT64, v STRING)"
 	first := 1
 	peak := func(sql string, n int) int64 {
 		t.Helper()
@@ -75,7 +75,7 @@ func TestADirectInsertFromUnnestHoldsNoRowOfTheArray(t *testing.T) {
 // error of a row have no rowIndex.
 func TestAnErrorOfAnInputRowNamesTheRow(t *testing.T) {
 	_, tx := memTable(t, []catalog.Column{{Name: "v", Type: types.Of(types.String)}}, nil)
-	const direct = "INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest(?) AS u(id INT64, v STRING)"
+	const direct = "INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest($p1) AS u(id INT64, v STRING)"
 	for _, c := range []struct {
 		sql    string
 		params []types.Value
@@ -87,7 +87,7 @@ func TestAnErrorOfAnInputRowNamesTheRow(t *testing.T) {
 		{"INSERT INTO t (id, v) VALUES (12, NULL)", nil, reasons.NotNullViolation, -1},
 		{direct, []types.Value{types.ArrayValue([]types.Value{items(5, 1, 1).Elems()[0], items(6, 1, 1).Elems()[0], items(5, 1, 1).Elems()[0]})}, reasons.UniqueViolation, 2},
 		{direct + " WHERE u.id > 0", []types.Value{types.ArrayValue([]types.Value{items(5, 1, 1).Elems()[0], items(5, 1, 1).Elems()[0]})}, reasons.UniqueViolation, -1},
-		{"INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest(?) AS u(id INT64, v STRING) LIMIT 1", []types.Value{items(7, 1, 1)}, reasons.Error{}, -1},
+		{"INSERT INTO t (id, v) SELECT u.id, u.v FROM unnest($p1) AS u(id INT64, v STRING) LIMIT 1", []types.Value{items(7, 1, 1)}, reasons.Error{}, -1},
 	} {
 		_, err := Execute(tx, newMemAcct(t, nil), planSQL(t, tx, c.sql, nil, false), c.params, &pageTestLeader{})
 		if c.reason == (reasons.Error{}) {

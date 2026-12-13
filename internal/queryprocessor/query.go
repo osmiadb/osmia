@@ -34,7 +34,7 @@ import (
 // holds its snapshot more than snapshotHoldMax of leader time, it fails with
 // SNAPSHOT_EXPIRED. The rows that it passed to out before an error are the
 // first rows of the result.
-func (p *Processor) Query(ctx context.Context, tn tenant.ID, sql string, params []types.Value, out exec.Rows) error {
+func (p *Processor) Query(ctx context.Context, tn tenant.ID, sql string, params ParamMap, out exec.Rows) error {
 	_, err := p.QueryPage(ctx, tn, sql, params, 0, "", out)
 	return err
 }
@@ -42,8 +42,8 @@ func (p *Processor) Query(ctx context.Context, tn tenant.ID, sql string, params 
 // QueryPage runs the query sql with optional pagination (pageSize > 0 and
 // pageToken), streaming columns and rows to out and returning any
 // next_page_token and prev_page_token.
-func (p *Processor) QueryPage(ctx context.Context, tn tenant.ID, sql string, params []types.Value, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
-	parsed, err := parse(sql, len(params), statements.RpcQuery, tn)
+func (p *Processor) QueryPage(ctx context.Context, tn tenant.ID, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
+	parsed, err := parse(sql, statements.RpcQuery, tn)
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -83,7 +83,7 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.ID, sql string, par
 	return p.queryPage(ctx, req, parsed, params, page, out)
 }
 
-func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, page exec.PageRequest, targetShard string, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, targetShard string, out exec.Rows) (exec.PageTokens, error) {
 	if err := p.begin(kindQuery); err != nil {
 		return exec.PageTokens{}, err
 	}
@@ -108,7 +108,7 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, pa
 }
 
 // query runs the parsed query without pagination, delegating to queryPage.
-func (r *reader) query(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, out exec.Rows) error {
+func (r *reader) query(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, out exec.Rows) error {
 	_, err := r.queryPage(ctx, req, parsed, params, exec.PageRequest{}, out)
 	return err
 }
@@ -116,7 +116,7 @@ func (r *reader) query(ctx context.Context, req *account.Request, parsed *syntax
 // queryPage runs the parsed query of the request req with the values params of
 // its parameters and optional pagination on the state at the LSN that the
 // Journal committed, passing its result to out.
-func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params []types.Value, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	s, err := r.confirmedSnapshot(ctx, 0)
 	if err != nil {
 		return exec.PageTokens{}, err
@@ -124,7 +124,7 @@ func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *sy
 	return r.queryPageOn(s, nil, req, parsed, params, page, out)
 }
 
-func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *syntax.Parsed, params []types.Value, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	q := &queryRead{snapshot: s, sharedSnapshot: shared, view: s.View}
 	if shared != nil {
 		q.sharedView = shared.View
@@ -143,12 +143,12 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 	if shared != nil {
 		shared.snapshots.watch(shared.entry, holderQuery, q.expire)
 	}
-	p, err := preparePage(q, parsed, params, true, page.Size > 0)
+	p, values, err := prepare(q, parsed, params, true, page.Size > 0)
 	var tokens exec.PageTokens
 	if err == nil {
 		var st *account.Statement
 		if st, err = r.statement(q.acct); err == nil {
-			tokens, err = exec.StreamPage(q, st, p, params, r.lead, page, out)
+			tokens, err = exec.StreamPage(q, st, p, values, r.lead, page, out)
 		}
 	}
 	if werr := q.wrote(); err == nil {

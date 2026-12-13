@@ -263,9 +263,9 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 		}
 		var sql strings.Builder
 		params := []Value{StringValue(e.typ)}
-		sql.WriteString("EMIT INTO " + e.stream + " TYPE ?")
+		sql.WriteString("EMIT INTO " + e.stream + " TYPE $p1")
 		if e.orderingKey != "" {
-			sql.WriteString(" ORDERING KEY ?")
+			sql.WriteString(" ORDERING KEY " + mark(len(params)))
 			params = append(params, StringValue(e.orderingKey))
 		}
 		var headers []MapEntry
@@ -275,10 +275,10 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 			}
 		}
 		if len(headers) > 0 {
-			sql.WriteString(" HEADERS ?")
+			sql.WriteString(" HEADERS " + mark(len(params)))
 			params = append(params, Value{Map: &headers})
 		}
-		sql.WriteString(" PAYLOAD ?")
+		sql.WriteString(" PAYLOAD " + mark(len(params)))
 		params = append(params, BytesValue(e.payload))
 		if at, ok := e.vis.clause(&sql, &params); ok {
 			soon = append(soon, soonParam{place: paramPlace{step: len(steps), param: at}, after: e.vis.soon})
@@ -366,7 +366,7 @@ func (p *planner) addStreamOps(rng *rand.Rand, l *txLoad) {
 	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), burst)
 
 	tn = p.tenants[rng.IntN(len(p.tenants))]
-	purge := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tn)}}})}
+	purge := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tn)}}})}
 	w = &l.workers[rng.IntN(len(l.workers))]
 	w.ops = slices.Insert(w.ops, len(w.ops)/2+rng.IntN(len(w.ops)/2+1), purge)
 
@@ -413,7 +413,7 @@ func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
 	case 0:
 		step.SQL += " ORDER BY seq"
 	case 1:
-		step.SQL += " WHERE seq >= ? ORDER BY seq"
+		step.SQL += " WHERE seq >= $p1 ORDER BY seq"
 		step.Params = []Value{Uint64Value(uint64(1 + rng.IntN(20)))}
 	}
 	return txOp{method: MethodQuery, tenant: tn, steps: []Step{step}}

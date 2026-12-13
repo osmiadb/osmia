@@ -214,7 +214,7 @@ func TestTheDefinitionOfATableIsChecked(t *testing.T) {
 				{"CREATE TABLE bad (a INT64 REFERENCES notes (id), PRIMARY KEY (a))", "REFERENCES"},
 				{"CREATE TABLE bad (a INT64, PRIMARY KEY (a), FOREIGN KEY (a) REFERENCES notes (id))", "KEY (a) REFERENCES"},
 			} {
-				res, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(ref.sql)}})
+				res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(ref.sql)}})
 				got := record(t, "ExecuteTx", res, err)
 				if at := strings.Index(ref.sql, ref.at); !isSyntaxError(got, at) {
 					t.Errorf("ExecuteTx of %s = %v, want INVALID_ARGUMENT with SQL_SYNTAX and sqlOffset=%d", ref.sql, got, at)
@@ -322,15 +322,15 @@ func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 				sqlStep("CREATE TABLE pairs (k STRING, n INT64, PRIMARY KEY (k, n))"),
 			)
 			keyAtLen := probeMaxSize(t, "single-column primary key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
-				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
-					sqlStep("INSERT INTO keys (k) VALUES (?)", stringValue(strings.Repeat("p", n))),
+				_, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO keys (k) VALUES ($p1)", stringValue(strings.Repeat("p", n))),
 					sqlStep("DELETE FROM keys"),
 				}})
 				return err == nil
 			})
 			pairAtLen := probeMaxSize(t, "two-column primary key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
-				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
-					sqlStep("INSERT INTO pairs (k, n) VALUES (?, 7)", stringValue(strings.Repeat("p", n))),
+				_, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO pairs (k, n) VALUES ($p1, 7)", stringValue(strings.Repeat("p", n))),
 					sqlStep("DELETE FROM pairs"),
 				}})
 				return err == nil
@@ -340,14 +340,14 @@ func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 			pairAt := strings.Repeat("k", pairAtLen)
 			pairOver := pairAt + "k"
 
-			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES (?)", stringValue(at)))
-			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES ('a')"), sqlStep("UPDATE keys SET k = ? WHERE k = 'a'", stringValue(at[1:]+"b")))
-			cl.batch(t, sqlStep("INSERT INTO pairs (k, n) VALUES (?, 7)", stringValue(pairAt)))
+			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES ($p1)", stringValue(at)))
+			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES ('a')"), sqlStep("UPDATE keys SET k = $p1 WHERE k = 'a'", stringValue(at[1:]+"b")))
+			cl.batch(t, sqlStep("INSERT INTO pairs (k, n) VALUES ($p1, 7)", stringValue(pairAt)))
 
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			cl.fails(t, invalid, sqlStep("INSERT INTO keys (k) VALUES (?)", stringValue(over)))
-			cl.fails(t, invalid, sqlStep("INSERT INTO keys (k) VALUES ('z')"), sqlStep("UPDATE keys SET k = ? WHERE k = ?", stringValue(over), stringValue(at)))
-			cl.fails(t, invalid, sqlStep("INSERT INTO pairs (k, n) VALUES (?, 7)", stringValue(pairOver)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO keys (k) VALUES ($p1)", stringValue(over)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO keys (k) VALUES ('z')"), sqlStep("UPDATE keys SET k = $p1 WHERE k = $p2", stringValue(over), stringValue(at)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO pairs (k, n) VALUES ($p1, 7)", stringValue(pairOver)))
 			for _, table := range []string{"keys", "pairs"} {
 				r := cl.batch(t, sqlStep("SELECT * FROM "+table))[0]
 				if want := map[string]uint64{"keys": 2, "pairs": 1}[table]; r.GetCount() != want {

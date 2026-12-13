@@ -115,14 +115,14 @@ func TestKeySelectionPriorities(t *testing.T) {
 		{"SELECT * FROM t WHERE d BETWEEN 1 AND 3", nil, "TABLE public.t INDEX d (d)"},
 		// Multi-index AND: EXPLAIN sorted by key_name byte order (d < e < f), regardless of SQL or catalog order.
 		{"SELECT * FROM t WHERE f = 1 AND d = 2", nil, "TABLE public.t INDEX d (d); TABLE public.t INDEX f (f)"},
-		{"SELECT * FROM t WHERE f = 1 AND has(e, 'x') AND d = ?", []types.Value{types.Int64Value(2)}, "TABLE public.t INDEX d (d); TABLE public.t INDEX e (e); TABLE public.t INDEX f (f)"},
+		{"SELECT * FROM t WHERE f = 1 AND has(e, 'x') AND d = $p1", []types.Value{types.Int64Value(2)}, "TABLE public.t INDEX d (d); TABLE public.t INDEX e (e); TABLE public.t INDEX f (f)"},
 		// Priority 2 beats Priority 3a (non-full-equality UNIQUE range).
 		{"SELECT * FROM t WHERE c > 1 AND d = 2", nil, "TABLE public.t INDEX d (d)"},
 		// Multi-valued Array predicates.
 		{"SELECT * FROM t WHERE has(e, 'x')", nil, "TABLE public.t INDEX e (e)"},
 		{"SELECT * FROM t WHERE has_any(e, ARRAY['x', 'y'])", nil, "TABLE public.t INDEX e (e)"},
 		{"SELECT * FROM t WHERE has_any(ARRAY['x', 'y'], e)", nil, "TABLE public.t INDEX e (e)"},
-		{"SELECT * FROM t WHERE has_all(e, ?)", []types.Value{types.ArrayValue([]types.Value{types.StringValue("x")})}, "TABLE public.t INDEX e (e)"},
+		{"SELECT * FROM t WHERE has_all(e, $p1)", []types.Value{types.ArrayValue([]types.Value{types.StringValue("x")})}, "TABLE public.t INDEX e (e)"},
 		{"SELECT * FROM t WHERE has_all(ARRAY['x'], e)", nil, "TABLE public.t PRIMARY_KEY ()"},
 		{"SELECT * FROM t WHERE e = ARRAY['x']", nil, "TABLE public.t PRIMARY_KEY ()"},
 		{"SELECT * FROM t WHERE has(e, b)", nil, "TABLE public.t PRIMARY_KEY ()"},

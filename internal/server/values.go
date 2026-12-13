@@ -3,7 +3,9 @@ package server
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/bits"
+	"slices"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"google.golang.org/genproto/googleapis/type/date"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
@@ -22,8 +26,12 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
 
-// params returns the values of the parameters of a statement. where names
-// the statement in the messages, such as "the statement 2".
+// params returns the named parameters vs of a statement, in the order of
+// their names, as the leader takes them: a Value with null is NULL, and a
+// Value of another kind a value. A name that the map does not have leaves
+// its parameter out. where names the statement in the messages, such as
+// "the statement 2". A name that breaks the rule of the names of objects
+// fails with INVALID_VALUE.
 //
 // It checks each value as its type says, and fails with the reason of the
 // check: INVALID_VALUE for a text of a UUID, a DECIMAL, or a JSON that is
@@ -43,14 +51,29 @@ import (
 // bind, and the column that the parameter takes the place of gives the
 // rest. The checks that need the type, such as the digits of a DECIMAL and a
 // NULL in a field of a Struct, run when the statement writes the value.
-func params(vs []*osmiav1.Value, where string) ([]types.Value, error) {
-	out := make([]types.Value, len(vs))
-	for i, v := range vs {
-		x, err := fromProto(v, 0)
-		if err != nil {
-			return nil, inPlace(err, fmt.Sprintf("the parameter %d of %s", i+1, where))
+func params(vs map[string]*osmiav1.Value, where string) (queryprocessor.ParamMap, error) {
+	if len(vs) == 0 {
+		return nil, nil
+	}
+	out := make(queryprocessor.ParamMap, len(vs))
+	for _, name := range slices.Sorted(maps.Keys(vs)) {
+		if err := types.CheckName("parameter", name); err != nil {
+			return nil, err
 		}
-		out[i] = x
+		v := vs[name]
+		if _, ok := v.GetKind().(*osmiav1.Value_Null); ok {
+			out[name] = bind.ParamSlot{State: bind.ParamNull, Value: types.Null()}
+			continue
+		}
+		x, err := fromProto(v, 0)
+		if e, ok := errors.AsType[*dberr.Error](err); ok {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which the loop checked, and where names the statement by its position
+			return nil, e.Within(fmt.Sprintf("the parameter %s of %s", name, where))
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[name] = bind.ParamSlot{State: bind.ParamValue, Value: x}
 	}
 	return out, nil
 }

@@ -105,8 +105,8 @@ func TestOperatorsGiveTheirValues(t *testing.T) {
 			idColumn := []*osmiav1.Column{{Name: "id", Type: int64Type}}
 			cl.checkBoth(t, "SELECT id FROM logic WHERE a AND b", nil, idColumn, []*osmiav1.Row{values(int64Value(1))}, false)
 			cl.checkBoth(t, "SELECT id FROM logic WHERE NOT (a OR b)", nil, idColumn, []*osmiav1.Row{values(int64Value(5))}, false)
-			cl.checkBoth(t, "SELECT id FROM logic WHERE a = ? AND b != ?", []*osmiav1.Value{boolValue(false), boolValue(false)}, idColumn, []*osmiav1.Row{values(int64Value(4))}, false)
-			cl.checkBoth(t, "SELECT id + ? AS n FROM logic WHERE id - 1 > 7", []*osmiav1.Value{int64Value(-9)},
+			cl.checkBoth(t, "SELECT id FROM logic WHERE a = $p1 AND b != $p2", []*osmiav1.Value{boolValue(false), boolValue(false)}, idColumn, []*osmiav1.Row{values(int64Value(4))}, false)
+			cl.checkBoth(t, "SELECT id + $p1 AS n FROM logic WHERE id - 1 > 7", []*osmiav1.Value{int64Value(-9)},
 				[]*osmiav1.Column{{Name: "n", Type: "Nullable(INT64)"}}, []*osmiav1.Row{values(int64Value(0))}, false)
 		},
 	}, func(t *testing.T, admin *client) {
@@ -117,7 +117,7 @@ func TestOperatorsGiveTheirValues(t *testing.T) {
 		for _, a := range tri {
 			for _, b := range tri {
 				id++
-				steps = append(steps, sqlStep("INSERT INTO logic (id, a, b) VALUES (?, ?, ?)", int64Value(id), a, b))
+				steps = append(steps, sqlStep("INSERT INTO logic (id, a, b) VALUES ($p1, $p2, $p3)", int64Value(id), a, b))
 			}
 		}
 		admin.batch(t, steps...)
@@ -179,10 +179,10 @@ func TestAnIntegerOutOfRangeFails(t *testing.T) {
 				sqlStep("SELECT 9223372036854775807 + 1 AS n"),
 				sqlStep("SELECT -9223372036854775808 - 1 AS n"),
 				sqlStep("SELECT -(-9223372036854775808) AS n"),
-				sqlStep("SELECT -CAST(? AS INT64) AS n", int64Value(-9223372036854775808)),
+				sqlStep("SELECT -CAST($p1 AS INT64) AS n", int64Value(-9223372036854775808)),
 				sqlStep("SELECT qty + 1 AS n FROM items"),
-				sqlStep("UPDATE items SET qty = qty + ?", int64Value(1)),
-				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, 'c', ? - 1)", int64Value(-9223372036854775808)),
+				sqlStep("UPDATE items SET qty = qty + $p1", int64Value(1)),
+				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, 'c', $p1 - 1)", int64Value(-9223372036854775808)),
 			} {
 				cl.fails(t, want, sqlStep("UPDATE items SET name = 'changed'"), step)
 			}
@@ -223,10 +223,10 @@ func TestAValueOfAnotherTypeIsATypeMismatch(t *testing.T) {
 				{"SELECT NOT 1 AS n", "NOT", nil},
 				{"SELECT id FROM items WHERE name", "name", nil},
 				{"SELECT id FROM items WHERE TRUE AND qty", "qty", nil},
-				{"SELECT id FROM items WHERE name < ?", "?", []*osmiav1.Value{int64Value(1)}},
+				{"SELECT id FROM items WHERE name < $p1", "$p1", []*osmiav1.Value{int64Value(1)}},
 				{"SELECT id FROM items LIMIT 'a'", "'a'", nil},
 				{"INSERT INTO items (id, name, qty) VALUES ('1', 'a', NULL)", "'1'", nil},
-				{"INSERT INTO items (id, name, qty) VALUES (?, 'a', NULL)", "?", []*osmiav1.Value{stringValue(markerParameter)}},
+				{"INSERT INTO items (id, name, qty) VALUES ($p1, 'a', NULL)", "$p1", []*osmiav1.Value{stringValue(markerParameter)}},
 				{"UPDATE items SET name = 1", "1", nil},
 				{"DELETE FROM items WHERE qty = TRUE", "=", nil},
 			} {
@@ -257,7 +257,7 @@ func TestConstraintsRefuseTheirViolations(t *testing.T) {
 			for _, step := range []*osmiav1.SqlStep{
 				sqlStep("INSERT INTO items (id) VALUES (3)"),
 				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, NULL, NULL)"),
-				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, ?, NULL)", nullValue()),
+				sqlStep("INSERT INTO items (id, name, qty) VALUES (3, $p1, NULL)", nullValue()),
 				sqlStep("UPDATE items SET name = NULL WHERE id = 2"),
 			} {
 				cl.fails(t, notNull, sqlStep("INSERT INTO items (id, name, qty) VALUES (9, 'z', NULL)"), step)
@@ -293,12 +293,8 @@ func TestAnUnbuiltFormOfAStatementIsUnimplemented(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			want := failure{code: connect.CodeUnimplemented}
-			for _, sql := range []string{
-				"SELECT id FROM items ORDER BY 1",
-				"UPDATE items SET qty = 1 IN BACKGROUND",
-			} {
-				cl.fails(t, want, sqlStep(sql))
-			}
+			cl.fails(t, want, sqlStep("SELECT id FROM items ORDER BY 1"))
+			cl.startJobFails(t, want, "START JOB UPDATE items SET qty = 1")
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep(createItems))

@@ -31,6 +31,17 @@ const (
 	// The RPC Control, which runs one statement of operational control
 	// outside a transaction.
 	RpcControl Rpc = 4
+	// ExecuteCatalogTx
+	// The RPC ExecuteCatalogTx, which runs DDL and statements of
+	// authentication as one transaction of the catalog.
+	RpcExecuteCatalogTx Rpc = 5
+	// StartJob
+	// The RPC StartJob, which registers one background job.
+	RpcStartJob Rpc = 6
+	// ControlJob
+	// The RPC ControlJob, which changes the state of one job outside a
+	// transaction.
+	RpcControlJob Rpc = 7
 )
 
 // String returns the name of the value in lower case, or "" for a number
@@ -45,6 +56,12 @@ func (v Rpc) String() string {
 		return "transaction"
 	case RpcControl:
 		return "control"
+	case RpcExecuteCatalogTx:
+		return "execute_catalog_tx"
+	case RpcStartJob:
+		return "start_job"
+	case RpcControlJob:
+		return "control_job"
 	}
 	return ""
 }
@@ -61,6 +78,12 @@ func (v Rpc) Text() string {
 		return "Transaction"
 	case RpcControl:
 		return "Control"
+	case RpcExecuteCatalogTx:
+		return "ExecuteCatalogTx"
+	case RpcStartJob:
+		return "StartJob"
+	case RpcControlJob:
+		return "ControlJob"
 	}
 	return ""
 }
@@ -110,7 +133,7 @@ func (c Class) Explain() bool { return classTable[c.i].explain }
 
 // All returns every kind, in the order of the list.
 func All() []Kind {
-	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, Emit, Cancel, Ack, Nak, Term, RedriveConsumer, DeleteFromDeadLetters, SeekConsumer, TruncateStream, PurgeTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateConsumer, AlterConsumer, DropConsumer, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, KillQuery, AlterCluster, Begin, Commit, Rollback}
+	return []Kind{Select, Explain, Insert, Update, Delete, TruncateTable, Emit, Cancel, Ack, Nak, Term, RedriveConsumer, DeleteFromDeadLetters, SeekConsumer, TruncateStream, PurgeTenant, CreateSchema, DropSchema, CreateType, DropType, CreateTable, AlterTable, DropTable, CreateStream, AlterStream, DropStream, CreateConsumer, AlterConsumer, DropConsumer, CreateRole, DropRole, Grant, Revoke, CreateToken, DropToken, CreateTokenIssuer, AlterTokenIssuer, DropTokenIssuer, StartJob, PauseJob, ResumeJob, KillJob, PauseConsumer, ResumeConsumer, KillQuery, AlterCluster, Begin, Commit, Rollback}
 }
 
 // The kinds of the list, in the order of the list.
@@ -153,16 +176,17 @@ var (
 	CreateTokenIssuer     = Kind{36} // CREATE TOKEN ISSUER
 	AlterTokenIssuer      = Kind{37} // ALTER TOKEN ISSUER
 	DropTokenIssuer       = Kind{38} // DROP TOKEN ISSUER
-	PauseJob              = Kind{39} // PAUSE JOB
-	ResumeJob             = Kind{40} // RESUME JOB
-	KillJob               = Kind{41} // KILL JOB
-	PauseConsumer         = Kind{42} // PAUSE CONSUMER
-	ResumeConsumer        = Kind{43} // RESUME CONSUMER
-	KillQuery             = Kind{44} // KILL QUERY
-	AlterCluster          = Kind{45} // ALTER CLUSTER
-	Begin                 = Kind{46} // BEGIN
-	Commit                = Kind{47} // COMMIT
-	Rollback              = Kind{48} // ROLLBACK
+	StartJob              = Kind{39} // START JOB
+	PauseJob              = Kind{40} // PAUSE JOB
+	ResumeJob             = Kind{41} // RESUME JOB
+	KillJob               = Kind{42} // KILL JOB
+	PauseConsumer         = Kind{43} // PAUSE CONSUMER
+	ResumeConsumer        = Kind{44} // RESUME CONSUMER
+	KillQuery             = Kind{45} // KILL QUERY
+	AlterCluster          = Kind{46} // ALTER CLUSTER
+	Begin                 = Kind{47} // BEGIN
+	Commit                = Kind{48} // COMMIT
+	Rollback              = Kind{49} // ROLLBACK
 )
 
 // Handlers is the code that handles the statements. It has one method for
@@ -244,6 +268,8 @@ type Handlers[H any] interface {
 	AlterTokenIssuer(k Kind) H
 	// DropTokenIssuer returns what handles DROP TOKEN ISSUER.
 	DropTokenIssuer(k Kind) H
+	// StartJob returns what handles START JOB.
+	StartJob(k Kind) H
 	// PauseJob returns what handles PAUSE JOB.
 	PauseJob(k Kind) H
 	// ResumeJob returns what handles RESUME JOB.
@@ -307,16 +333,17 @@ func NewTable[H any](impl Handlers[H]) Table[H] {
 	t.h[36] = impl.CreateTokenIssuer(CreateTokenIssuer)
 	t.h[37] = impl.AlterTokenIssuer(AlterTokenIssuer)
 	t.h[38] = impl.DropTokenIssuer(DropTokenIssuer)
-	t.h[39] = impl.PauseJob(PauseJob)
-	t.h[40] = impl.ResumeJob(ResumeJob)
-	t.h[41] = impl.KillJob(KillJob)
-	t.h[42] = impl.PauseConsumer(PauseConsumer)
-	t.h[43] = impl.ResumeConsumer(ResumeConsumer)
-	t.h[44] = impl.KillQuery(KillQuery)
-	t.h[45] = impl.AlterCluster(AlterCluster)
-	t.h[46] = impl.Begin(Begin)
-	t.h[47] = impl.Commit(Commit)
-	t.h[48] = impl.Rollback(Rollback)
+	t.h[39] = impl.StartJob(StartJob)
+	t.h[40] = impl.PauseJob(PauseJob)
+	t.h[41] = impl.ResumeJob(ResumeJob)
+	t.h[42] = impl.KillJob(KillJob)
+	t.h[43] = impl.PauseConsumer(PauseConsumer)
+	t.h[44] = impl.ResumeConsumer(ResumeConsumer)
+	t.h[45] = impl.KillQuery(KillQuery)
+	t.h[46] = impl.AlterCluster(AlterCluster)
+	t.h[47] = impl.Begin(Begin)
+	t.h[48] = impl.Commit(Commit)
+	t.h[49] = impl.Rollback(Rollback)
 	return t
 }
 
@@ -381,16 +408,17 @@ var kindTable = [...]kindEntry{
 	{name: "CREATE TOKEN ISSUER", class: Class{5}, hasCount: false},
 	{name: "ALTER TOKEN ISSUER", class: Class{5}, hasCount: false},
 	{name: "DROP TOKEN ISSUER", class: Class{5}, hasCount: false},
-	{name: "PAUSE JOB", class: Class{6}, hasCount: false},
-	{name: "RESUME JOB", class: Class{6}, hasCount: false},
-	{name: "KILL JOB", class: Class{6}, hasCount: false},
-	{name: "PAUSE CONSUMER", class: Class{6}, hasCount: false},
-	{name: "RESUME CONSUMER", class: Class{6}, hasCount: false},
-	{name: "KILL QUERY", class: Class{6}, hasCount: false},
-	{name: "ALTER CLUSTER", class: Class{6}, hasCount: false},
-	{name: "BEGIN", class: Class{7}, hasCount: false},
-	{name: "COMMIT", class: Class{7}, hasCount: false},
-	{name: "ROLLBACK", class: Class{7}, hasCount: false},
+	{name: "START JOB", class: Class{6}, hasCount: false},
+	{name: "PAUSE JOB", class: Class{7}, hasCount: false},
+	{name: "RESUME JOB", class: Class{7}, hasCount: false},
+	{name: "KILL JOB", class: Class{7}, hasCount: false},
+	{name: "PAUSE CONSUMER", class: Class{8}, hasCount: false},
+	{name: "RESUME CONSUMER", class: Class{8}, hasCount: false},
+	{name: "KILL QUERY", class: Class{8}, hasCount: false},
+	{name: "ALTER CLUSTER", class: Class{8}, hasCount: false},
+	{name: "BEGIN", class: Class{9}, hasCount: false},
+	{name: "COMMIT", class: Class{9}, hasCount: false},
+	{name: "ROLLBACK", class: Class{9}, hasCount: false},
 }
 
 // classTable holds the classes. Its first entry is the zero value of Class.
@@ -399,8 +427,10 @@ var classTable = [...]classEntry{
 	{title: "Query", rpcs: []Rpc{RpcQuery, RpcExecuteTx, RpcTransaction}, tenantID: true, explain: true},                      // query
 	{title: "Table DML", rpcs: []Rpc{RpcExecuteTx, RpcTransaction}, tenantID: true, explain: true},                            // table_dml
 	{title: "Stream and consumer operations (DML)", rpcs: []Rpc{RpcExecuteTx, RpcTransaction}, tenantID: true, explain: true}, // stream_dml
-	{title: "DDL", rpcs: []Rpc{RpcExecuteTx}, tenantID: false, explain: false},                                                // ddl
-	{title: "Authentication and privileges", rpcs: []Rpc{RpcExecuteTx}, tenantID: false, explain: false},                      // auth
+	{title: "DDL", rpcs: []Rpc{RpcExecuteCatalogTx}, tenantID: false, explain: false},                                         // ddl
+	{title: "Authentication and privileges", rpcs: []Rpc{RpcExecuteCatalogTx}, tenantID: false, explain: false},               // auth
+	{title: "Job registration", rpcs: []Rpc{RpcStartJob}, tenantID: true, explain: true},                                      // job
+	{title: "Job control", rpcs: []Rpc{RpcControlJob}, tenantID: true, explain: false},                                        // job_control
 	{title: "Operational control", rpcs: []Rpc{RpcControl}, tenantID: false, explain: false},                                  // control
 	{title: "Transaction control", rpcs: []Rpc{}, tenantID: false, explain: false},                                            // tx_control
 }

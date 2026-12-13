@@ -194,7 +194,7 @@ func TestCommitsThatArriveTogetherShareOneSync(t *testing.T) {
 		fsys.shut()
 		done := make(chan error, n)
 		commit := func(id int) {
-			_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("INSERT INTO t (id) VALUES (?)", i64(int64(id)))}, nil, nil)
+			_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("INSERT INTO t (id) VALUES ($p1)", i64(int64(id)))}, nil, nil)
 			done <- err
 		}
 		go commit(0)

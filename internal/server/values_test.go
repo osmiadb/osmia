@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"math"
+	"strconv"
 	"testing"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -109,7 +110,7 @@ func TestAValueOfEachKindConvertsBothWays(t *testing.T) {
 		{"Nullable Nominal", pv(nil), typestest.Nullable(types.NominalOf(types.NominalTarget{ID: 1, Schema: "public", Name: "task_id"}, types.Of(types.UUID))), pv(nil)},
 		{"Array of Nominal", arrayPV(pv("a"), pv("b")), typestest.Must(types.ArrayOf(types.NominalOf(types.NominalTarget{ID: 3, Schema: "public", Name: "plan_id"}, types.Of(types.String)))), nil},
 	} {
-		vs, err := params([]*osmiav1.Value{c.sent}, "the test")
+		vs, err := params(paramsOf(c.sent), "the test")
 		if err != nil {
 			t.Errorf("%s: params: %v", c.name, err)
 			continue
@@ -118,7 +119,7 @@ func TestAValueOfEachKindConvertsBothWays(t *testing.T) {
 		if want == nil {
 			want = c.sent
 		}
-		if got := value(vs[0], c.typ); !proto.Equal(got, want) {
+		if got := value(vs["p1"].Value, c.typ); !proto.Equal(got, want) {
 			t.Errorf("%s: the value returns as %v, want %v", c.name, got, want)
 		}
 	}
@@ -143,9 +144,19 @@ func TestAnIntervalOutsideItsRangeOrFormFails(t *testing.T) {
 		{&durationpb.Duration{Nanos: 1000000000}, reasons.InvalidValue},
 		{&durationpb.Duration{Nanos: 1}, reasons.InvalidValue},
 	} {
-		_, err := params([]*osmiav1.Value{pv(c.d)}, "the test")
+		_, err := params(paramsOf(pv(c.d)), "the test")
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != c.want {
 			t.Errorf("the INTERVAL %v: %v, want the reason %v", c.d, err, c.want)
 		}
 	}
+}
+
+// paramsOf returns the named parameters of a request that sends the values
+// vs as $p1, $p2, and so on.
+func paramsOf(vs ...*osmiav1.Value) map[string]*osmiav1.Value {
+	m := make(map[string]*osmiav1.Value, len(vs))
+	for i, v := range vs {
+		m["p"+strconv.Itoa(i+1)] = v
+	}
+	return m
 }

@@ -2,11 +2,9 @@ package conformance
 
 import (
 	"testing"
-	"time"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
-	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // The tests in this file make a transaction conflict on a chosen read, and
@@ -113,7 +111,7 @@ func TestTxConflictNamesTheReadThatConflicted(t *testing.T) {
 			for _, sql := range tc.reads {
 				a.run(t, sqlStep(sql))
 			}
-			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
 			for _, sql := range tc.writes {
 				cl.batch(t, sqlStep(sql))
 			}
@@ -144,38 +142,33 @@ func TestTxConflictOfABatchNamesTheReadAndItsStatement(t *testing.T) {
 	})
 }
 
-// A long batch that conflicts in each of its runs on a read of a structured
-// Emit gets TX_CONFLICT. Its metadata has the index of the Emit in
-// emitIndex, in place of stepIndex, and names the read as for a statement.
-// Here the Emit read that no event has its name, and another batch emits an
-// event with the name in each run: the metadata names the read of the event
-// name.
-func TestTxConflictOfABatchNamesTheStructuredFieldOfTheRead(t *testing.T) {
+// A long batch that conflicts in each of its runs on the read of an EMIT of
+// a name gets TX_CONFLICT, with the index of the EMIT in stepIndex. Here the
+// EMIT read that no event has its name, and another batch emits an event
+// with the name in each run: the metadata names the read of the event name.
+func TestTxConflictOfABatchNamesTheEmitOfTheReadOfAName(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("structured fields are fields of ExecuteTx"),
+		send:   BatchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
 			r.cl.execDDL(t,
 				sqlStep("CREATE STREAM quiet"),
 				sqlStep("CREATE STREAM s"))
 			r.control(`{"op":"fault","kind":"clock","name":"` + faultShortBatchLimit + `","on":true}`)
-			after := &osmiav1.EmitMutation_VisibleAfter{VisibleAfter: durationpb.New(time.Hour)}
-			req := &osmiav1.ExecuteTxRequest{
-				Statements: []*osmiav1.SqlStep{sqlStep("SELECT n FROM w WHERE id = 1")},
-				Emits: []*osmiav1.EmitMutation{
-					{Stream: "quiet", Type: "a"},
-					{Stream: "s", Type: "b", Visibility: after, Name: "n", OnConflict: osmiav1.EmitMutation_ON_CONFLICT_IGNORE},
-				},
-			}
+			req := sqlBatch(
+				"SELECT n FROM w WHERE id = 1",
+				"EMIT INTO quiet TYPE 'a' PAYLOAD X''",
+				"EMIT INTO s TYPE 'b' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE",
+			)
 			got, _ := r.conflictEachRunWith(t, req, func(int) {
 				r.cl.batch(t, sqlStep("EMIT INTO s TYPE 'x' PAYLOAD CAST('' AS BYTES) VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"))
 				r.cl.batch(t, sqlStep("CANCEL (SELECT receipt FROM scheduled_events(s))"))
 			})
-			wantError(t, "the long batch whose Emit keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT",
-				map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_NAME", "emitIndex": "1"})
+			wantError(t, "the long batch whose EMIT keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT",
+				map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "EVENT_NAME", "stepIndex": "2"})
 		},
 	})
 }

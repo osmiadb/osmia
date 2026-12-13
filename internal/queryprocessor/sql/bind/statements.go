@@ -73,6 +73,7 @@ func (kindBinders) DropToken(statements.Kind) bindFunc         { return unbuilt 
 func (kindBinders) CreateTokenIssuer(statements.Kind) bindFunc { return unbuilt }
 func (kindBinders) AlterTokenIssuer(statements.Kind) bindFunc  { return unbuilt }
 func (kindBinders) DropTokenIssuer(statements.Kind) bindFunc   { return unbuilt }
+func (kindBinders) StartJob(statements.Kind) bindFunc          { return typed((*binder).bindStartJob) }
 func (kindBinders) PauseJob(statements.Kind) bindFunc          { return unbuilt }
 func (kindBinders) ResumeJob(statements.Kind) bindFunc         { return unbuilt }
 func (kindBinders) KillJob(statements.Kind) bindFunc           { return unbuilt }

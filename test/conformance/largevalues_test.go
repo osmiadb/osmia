@@ -159,13 +159,13 @@ func TestRunnerLargeMessagesNeedAPlace(t *testing.T) {
 	parallel(t)
 	if runsAsChild(t) {
 		large := stringValue(strings.Repeat("x", largeMessageBytes))
-		largeRequest := sqlBatch("SELECT CAST(? AS STRING)")
-		largeRequest.Statements[0].Params = []*osmiav1.Value{large}
+		largeRequest := sqlBatch("SELECT CAST($p1 AS STRING)")
+		largeRequest.Steps[0].Params = paramsOf(large)
 		largeResponse := &osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{Rows: &osmiav1.ResultSet{Rows: []*osmiav1.Row{values(large)}}}}}
 		send := func(t *testing.T, req *osmiav1.ExecuteTxRequest, res *osmiav1.ExecuteTxResponse) {
 			t.Helper()
 			db := osmiav1connect.NewDatabaseServiceClient(newConnectClient(t, answers{res}))
-			if _, err := db.ExecuteTx(t.Context(), req); err != nil {
+			if _, err := rawTx(db, t.Context(), req); err != nil {
 				t.Fatalf("ExecuteTx: %v", err)
 			}
 		}

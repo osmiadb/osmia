@@ -100,7 +100,7 @@ func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), seven, []Step{step("INSERT INTO n (id, s, e) VALUES (1, 'a', 'x')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), seven, []Step{step("INSERT INTO n (id, s, e) VALUES (1, 'a', 'x')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	padded, err := tenant.Parse("007", "the tenant of the test")
@@ -109,7 +109,7 @@ func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	}
 	for ten, want := range map[tenant.ID]int{seven: 1, padded: 0} {
 		for _, sql := range []string{"SELECT tn FROM n WHERE s = 'a'", "SELECT tn FROM n ORDER BY s", "SELECT tn FROM n WHERE e = 'x'"} {
-			res, err := l.ExecuteTx(t.Context(), ten, []Step{step(sql)}, nil, nil)
+			res, err := executeTx(l, t.Context(), ten, []Step{step(sql)}, nil, nil)
 			if err != nil || len(res[0].Rows) != want {
 				t.Errorf("%s in the tenant %v = %v, %v; want %d rows", sql, ten, res, err, want)
 			}

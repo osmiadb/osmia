@@ -123,12 +123,12 @@ func newBackpressureClient(ln *pipeListener) (osmiav1connect.DatabaseServiceClie
 	}
 }
 
-// incompressibleEmits returns count EmitMutations with incompressible 64 KiB
+// incompressibleEmits returns count EMIT steps with incompressible 64 KiB
 // payloads so Connect/gRPC compression cannot shrink them below the 64 KiB
 // HTTP/2 flow-control window.
-func incompressibleEmits(seed uint64, stream string, count int) []*osmiav1.EmitMutation {
+func incompressibleEmits(seed uint64, stream string, count int) []*osmiav1.SqlStep {
 	rng := rand.New(rand.NewPCG(seed, 0x9e3779b97f4a7c15))
-	emits := make([]*osmiav1.EmitMutation, count)
+	emits := make([]*osmiav1.SqlStep, count)
 	for i := range emits {
 		payload := make([]byte, 64<<10)
 		for j := 0; j < len(payload); j += 8 {
@@ -142,7 +142,10 @@ func incompressibleEmits(seed uint64, stream string, count int) []*osmiav1.EmitM
 			payload[j+6] = byte(v >> 48)
 			payload[j+7] = byte(v >> 56)
 		}
-		emits[i] = &osmiav1.EmitMutation{Stream: stream, Type: "ev", Payload: payload}
+		emits[i] = &osmiav1.SqlStep{
+			Sql:    "EMIT INTO " + stream + " TYPE 'ev' PAYLOAD $payload",
+			Params: map[string]*osmiav1.Value{"payload": {Kind: &osmiav1.Value_BytesValue{BytesValue: payload}}},
+		}
 	}
 	return emits
 }
@@ -160,14 +163,9 @@ func TestSIGTERMUnblocksBackpressuredConsumeAtOnce(t *testing.T) {
 			}
 		}()
 
-		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{
-				{Sql: "CREATE STREAM s"},
-				{Sql: "CREATE CONSUMER c ON s (filter = '#')"},
-			},
-		})
+		mustCatalogTx(t, env.client, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
 		// Emit 4 events of 64 KiB incompressible bytes (256 KiB >> 64 KiB HTTP/2 window).
-		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Emits: incompressibleEmits(1, "s", 4)})
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Steps: incompressibleEmits(1, "s", 4)})
 
 		bpClient, bpTr, getConn := newBackpressureClient(env.ln)
 		defer bpTr.CloseIdleConnections()
@@ -241,20 +239,13 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 			}
 		}()
 
-		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{
-				{Sql: "CREATE TABLE t (id INT64, PRIMARY KEY (id))"},
-				{Sql: "CREATE STREAM s"},
-				{Sql: "CREATE CONSUMER c ON s (filter = '#')"},
-			},
-		})
+		mustCatalogTx(t, env.client, "CREATE TABLE t (id INT64, PRIMARY KEY (id))", "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
 		// Seed an expired idempotency key, a scheduled event (for the transitions),
 		// and 4 x 64 KiB incompressible events (to saturate the 64 KiB Consume HTTP/2 window).
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
 			IdempotencyKey: "k-expire",
 			IdempotencyTtl: durationpb.New(time.Second),
-			Statements:     []*osmiav1.SqlStep{{Sql: "EMIT INTO s TYPE 'sched' PAYLOAD X'01' VISIBLE AFTER INTERVAL '2 seconds'"}},
-			Emits:          incompressibleEmits(2, "s", 4),
+			Steps:          append([]*osmiav1.SqlStep{{Sql: "EMIT INTO s TYPE 'sched' PAYLOAD X'01' VISIBLE AFTER INTERVAL '2 seconds'"}}, incompressibleEmits(2, "s", 4)...),
 		})
 
 		// 1. In-flight completing interactive tx (commits row 100 at T=+3s).
@@ -360,7 +351,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 
 		// New RPC after SIGTERM is refused immediately with LEADER_UNAVAILABLE.
 		_, refusedErr := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{{Sql: "SELECT 1"}},
+			Steps: []*osmiav1.SqlStep{{Sql: "SELECT 1"}},
 		})
 		if got := connectErrorReason(t, refusedErr); got != reasons.LeaderUnavailable.Reason() {
 			t.Fatalf("new RPC after SIGTERM reason = %q, want %q", got, reasons.LeaderUnavailable.Reason())
@@ -432,7 +423,7 @@ func TestSIGTERMFullDrainAndStopWaitingRace(t *testing.T) {
 			}
 		}()
 		res := mustExecTx(t, env2.client, &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{{Sql: "SELECT id FROM t ORDER BY id"}},
+			Steps: []*osmiav1.SqlStep{{Sql: "SELECT id FROM t ORDER BY id"}},
 		})
 		rows := res.GetResults()[0].GetRows().GetRows()
 		var gotIDs []int64
@@ -501,12 +492,7 @@ func TestSIGTERMEndsPreInitAndIdleConsumeWithLeaderUnavailable(t *testing.T) {
 			}
 		}()
 
-		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{
-				{Sql: "CREATE STREAM s"},
-				{Sql: "CREATE CONSUMER c ON s (filter = '#')"},
-			},
-		})
+		mustCatalogTx(t, env.client, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
 
 		// (a) Pre-SubscribeInit Consume stream: headers flushed, no message sent.
 		preInit, err := env.client.Consume(t.Context())

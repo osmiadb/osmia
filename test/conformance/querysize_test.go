@@ -15,7 +15,7 @@ import (
 func sizedQuery(t *testing.T, n int) *osmiav1.QueryRequest {
 	t.Helper()
 	pad := stringValue("")
-	req := &osmiav1.QueryRequest{Sql: "SELECT * FROM t WHERE s = ?", Params: []*osmiav1.Value{pad}}
+	req := &osmiav1.QueryRequest{Sql: "SELECT * FROM t WHERE s = $p1", Params: paramsOf(pad)}
 	for size := proto.Size(req); size != n; size = proto.Size(req) {
 		grow := len(pad.GetStringValue()) + n - size
 		if grow < 0 {

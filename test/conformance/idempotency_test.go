@@ -97,7 +97,7 @@ func TestAResendWithARecordedKeyGetsTheFirstResponse(t *testing.T) {
 			}
 
 			other := keyedAdd("order-1", 0)
-			other.Statements = append(other.Statements, sqlStep("SELECT 1"))
+			other.Steps = append(other.Steps, sqlStep("SELECT 1"))
 			wantError(t, "another request with the key", cl.executeTx(t, other), connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", nil)
 			longer := keyedAdd("order-1", 2*time.Hour)
 			wantError(t, "the request with another TTL", cl.executeTx(t, longer), connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", nil)
@@ -115,7 +115,7 @@ func TestAResendWithARecordedKeyGetsTheFirstResponse(t *testing.T) {
 
 			// A batch that fails records nothing.
 			failing := keyedAdd("order-2", 0)
-			failing.Statements = append(failing.Statements, sqlStep("INSERT INTO counter (id, n) VALUES (1, 0)"))
+			failing.Steps = append(failing.Steps, sqlStep("INSERT INTO counter (id, n) VALUES (1, 0)"))
 			want := failure{code: connect.CodeAlreadyExists, reason: "UNIQUE_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.counter", "constraint": "_pkey", "stepIndex": "2"}}
 			checkFailure(t, "a keyed batch that fails", cl.executeTx(t, failing), want)
 			checkFailure(t, "the resend of the batch that failed", cl.executeTx(t, failing), want)
@@ -308,13 +308,13 @@ func TestTheRecordOfTheKeyCountsTowardTheWriteLimit(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			big := strings.Repeat("b", bigValueBytes)
 			cl.execDDL(t, sqlStep(createBig), sqlStep(createSmall))
-			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO big (id, v) VALUES (1, ?)", Params: []*osmiav1.Value{stringValue(big)}})
+			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO big (id, v) VALUES (1, $p1)", Params: paramsOf(stringValue(big))})
 			req, _ := sizedResponse(t, big, responseMaxBytes)
 			req.IdempotencyKey = "k"
 			got := cl.executeTx(t, req)
 			wantError(t, "a keyed batch with a response of 64 MiB", got, connect.CodeResourceExhausted, "TX_TOO_LARGE", map[string]string{"limit": "writes"})
 			req.IdempotencyKey = ""
-			if _, err := cl.db.ExecuteTx(t.Context(), req); err != nil {
+			if _, err := cl.rawTx(t.Context(), req); err != nil {
 				t.Fatalf("the same batch without a key = %v, want the response", err)
 			}
 		},

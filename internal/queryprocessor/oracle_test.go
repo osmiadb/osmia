@@ -574,7 +574,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 				step("UPDATE kv_ba SET v = 200 WHERE id = 1"),
 				step("INSERT INTO kv_ba (id, v) VALUES (2, 300)"),
 			},
-			Fit: func(BatchResult) error {
+			Fit: func([]exec.Result) error {
 				if !injected {
 					injected = true
 					batch(t, p, step("ALTER TABLE kv_ba ADD COLUMN added_kv INT64 DEFAULT 77"))
@@ -599,7 +599,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			Steps: []Step{
 				step("UPDATE kv_ba SET drop_me = 99 WHERE id = 1"),
 			},
-			Fit: func(BatchResult) error {
+			Fit: func([]exec.Result) error {
 				if !injected {
 					injected = true
 					batch(t, p, step("ALTER TABLE kv_ba DROP COLUMN drop_me"))
@@ -632,7 +632,7 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 			Steps: []Step{
 				step("INSERT INTO kv_ba (id, v) VALUES (4, 11)"),
 			},
-			Fit: func(BatchResult) error {
+			Fit: func([]exec.Result) error {
 				if !injected {
 					injected = true
 					batch(t, p, step("ALTER TABLE kv_ba ALTER COLUMN def_col SET DEFAULT 555"))
@@ -718,7 +718,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 				for _, st := range sc.Steps {
 					idxSteps = append(idxSteps, step(st.Indexed))
 				}
-				_, err := p.ExecuteTx(t.Context(), tn, idxSteps, nil, nil)
+				_, err := executeTx(p, t.Context(), tn, idxSteps, nil, nil)
 				if err == nil || errorReason(err).Reason() != sc.ExpectErrorReason {
 					t.Fatalf("overlay %s (tenant=%q): Indexed err=%v, want %s", sc.Name, sc.Tenant, err, sc.ExpectErrorReason)
 				}
@@ -794,7 +794,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 				return
 			}
 
-			results, err := p.ExecuteTx(t.Context(), tn, steps, nil, nil)
+			results, err := executeTx(p, t.Context(), tn, steps, nil, nil)
 			if err != nil {
 				t.Fatalf("overlay %s (tenant=%q) failed: %v", sc.Name, sc.Tenant, err)
 			}
@@ -871,11 +871,11 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		}
 		for i, sql := range dmlSteps {
 			acct := tx.Statement(i)
-			parsed, err := parse(sql, 0, statements.RpcExecuteTx, tenant.ID{})
+			parsed, err := parse(sql, statements.RpcExecuteTx, tenant.ID{})
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
 			}
-			pl, err := prepare(tx, parsed, nil, false)
+			pl, _, err := prepare(tx, parsed, nil, false, false)
 			if err != nil {
 				t.Fatalf("prepare %q: %v", sql, err)
 			}

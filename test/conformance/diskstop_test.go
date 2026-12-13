@@ -76,7 +76,7 @@ func seedDiskWAL(t *testing.T, dir string, n int) {
 	cl := newClient(t, s, entryGRPC)
 	cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, body STRING, PRIMARY KEY (id))"))
 	for i := range n {
-		cl.batch(t, sqlStep("INSERT INTO t (id, body) VALUES (?, ?)", int64Value(int64(i)), stringValue("payload-"+strings.Repeat("x", 64))))
+		cl.batch(t, sqlStep("INSERT INTO t (id, body) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue("payload-"+strings.Repeat("x", 64))))
 	}
 	if err := s.p.proc.Kill(); err != nil {
 		t.Fatalf("kill osmia: %v", err)
@@ -214,7 +214,7 @@ func TestARequestInProgressEndsWithItsConnectionWhenTheServerStopsItself(t *test
 			ask(`{"op":"fault","kind":"disk","name":"` + faultBatchHold + `","on":true}`)
 			var err error
 			calls := testworkers.Start(1, func(int) error {
-				_, err = cl.db.ExecuteTx(t.Context(), sqlBatch("INSERT INTO t (id, body) VALUES (1, 'a')"))
+				_, err = cl.rawTx(t.Context(), sqlBatch("INSERT INTO t (id, body) VALUES (1, 'a')"))
 				return nil
 			})
 			ask(`{"op":"stalled","kind":"disk","name":"` + faultBatchHold + `"}`)
@@ -229,7 +229,7 @@ func TestARequestInProgressEndsWithItsConnectionWhenTheServerStopsItself(t *test
 				}
 			})
 			body := markerParameter + strings.Repeat("n", 8<<10)
-			big := &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id, body) VALUES (2, ?)", Params: []*osmiav1.Value{stringValue(body)}}}}
+			big := &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id, body) VALUES (2, $p1)", Params: paramsOf(stringValue(body))}}}
 			// The batch commits, and the server stops after the apply of its
 			// entry. So it gets its results, or the end of its connection.
 			if _, berr := newClient(t, s, c.entryPoint).send(t.Context(), big); berr != nil {

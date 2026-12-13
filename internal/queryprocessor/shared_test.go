@@ -100,9 +100,9 @@ func (e twoShardEntry) LeaderTime() time.Time          { return e.proc.adj.Leade
 func (e twoShardEntry) Processor() *Processor          { return e.proc }
 func (e twoShardEntry) BeginInFlight() (func(), error) { return e.proc.BeginSlot() }
 
-func (r *twoShardRouter) Meta() Shard                         { return r.global }
-func (r *twoShardRouter) Global() Shard                       { return r.global }
-func (r *twoShardRouter) DataShards() []Shard                 { return []Shard{r.tenant} }
+func (r *twoShardRouter) Meta() Shard                          { return r.global }
+func (r *twoShardRouter) Global() Shard                        { return r.global }
+func (r *twoShardRouter) DataShards() []Shard                  { return []Shard{r.tenant} }
 func (r *twoShardRouter) ShardForTenant(string) (Shard, error) { return r.tenant, nil }
 func (r *twoShardRouter) MetaCatalogVersion(context.Context) (logentry.LSN, error) {
 	v, err := r.global.proc.storage.View()
@@ -125,7 +125,7 @@ func execLocalDDL(t *testing.T, p *Processor, steps ...Step) {
 	prev := p.multiShard
 	p.multiShard = false
 	defer func() { p.multiShard = prev }()
-	if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		t.Fatalf("local DDL on %s: %v", p.shardID, err)
 	}
 }
@@ -219,7 +219,7 @@ func startTwoShards(t *testing.T, c twoShards) (*Processor, *Processor, *twoShar
 	}
 	execLocalDDL(t, gProc, ddl...)
 	execLocalDDL(t, tProc, ddl...)
-	if _, err := gProc.ExecuteTx(t.Context(), tenant.ID{}, []Step{
+	if _, err := executeTx(gProc, t.Context(), tenant.ID{}, []Step{
 		{SQL: "INSERT INTO plans (id, lim) VALUES (1, 42)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("INSERT plans: %v", err)
@@ -240,7 +240,7 @@ func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *te
 		wrapper.remaining.Store(concurrentRuns + 1)
 		return wrapper
 	})
-	res, err := tProc.ExecuteTx(t.Context(), tn, []Step{
+	res, err := executeTx(tProc, t.Context(), tn, []Step{
 		{SQL: "SELECT lim FROM plans WHERE id = 1"},
 		{SQL: "INSERT INTO items (id, v) VALUES (1, 10)"},
 	}, nil, nil)
@@ -258,7 +258,7 @@ func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *te
 	// proper TX_CONFLICT with read metadata (never leaks raw conflictError/INTERNAL).
 	wrapper.calls.Store(0)
 	wrapper.remaining.Store(concurrentRuns + aloneSharedRetries + 5)
-	_, err = tProc.ExecuteTx(t.Context(), tn, []Step{
+	_, err = executeTx(tProc, t.Context(), tn, []Step{
 		{SQL: "SELECT lim FROM plans WHERE id = 1"},
 		{SQL: "INSERT INTO items (id, v) VALUES (2, 20)"},
 	}, nil, nil)
@@ -274,7 +274,7 @@ func TestRunAloneBatchHandlesSharedConflictByRetryingOrReturningTxConflict(t *te
 	// Case 3: Persistent HistoryLimit during runAloneBatch -> TX_CONFLICT with NO read metadata.
 	wrapper.reason = commitrequest.HistoryLimit
 	wrapper.remaining.Store(concurrentRuns + aloneSharedRetries + 5)
-	_, err = tProc.ExecuteTx(t.Context(), tn, []Step{
+	_, err = executeTx(tProc, t.Context(), tn, []Step{
 		{SQL: "SELECT lim FROM plans WHERE id = 1"},
 		{SQL: "INSERT INTO items (id, v) VALUES (3, 30)"},
 	}, nil, nil)
@@ -296,7 +296,7 @@ func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
 
 	// Give shard_1 a data entry at LSN 3 so both shards produce identical
 	// catalog version LSN 4 when ALTER TABLE runs locally in this 2-shard harness.
-	if _, err := tProc.ExecuteTx(t.Context(), tn, []Step{
+	if _, err := executeTx(tProc, t.Context(), tn, []Step{
 		{SQL: "INSERT INTO items (id, v) VALUES (99, 1)"},
 	}, nil, nil); err != nil {
 		t.Fatalf("seed shard_1 LSN 3: %v", err)
@@ -326,7 +326,7 @@ func TestAlignSharedSnapshotRetriesOnCatalogVersionSkew(t *testing.T) {
 		return nil
 	}
 
-	res, err := tProc.ExecuteTx(t.Context(), tn, []Step{
+	res, err := executeTx(tProc, t.Context(), tn, []Step{
 		{SQL: "SELECT id, lim, extra FROM plans WHERE id = 1"},
 	}, nil, nil)
 	if err != nil {

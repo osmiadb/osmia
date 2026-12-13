@@ -106,6 +106,26 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"ts - ts", nil, `[{"interval":"0 seconds"}]`},
 		{"ts + INTERVAL '1 day'", nil, `[{"timestamp":"2026-01-16T09:00:00Z"}]`},
 		{"dt + INTERVAL '1 day'", nil, `[{"date":"2026-01-16"}]`},
+		// The calendar functions read the clock of their time zone.
+		{"date_trunc('day', ts, 'Asia/Tokyo')", nil, `[{"timestamp":"2026-01-14T15:00:00Z"}]`},
+		{"date_trunc('week', ts, 'America/New_York')", nil, `[{"timestamp":"2026-01-12T05:00:00Z"}]`},
+		{"date_trunc('month', dt)", nil, `[{"date":"2026-01-01"}]`},
+		{"date_trunc('week', TIMESTAMP '2026-03-01T12:00:00Z', 'UTC')", nil, `[{"timestamp":"2026-02-23T00:00:00Z"}]`},
+		{"date_trunc('minute', TIMESTAMP '1969-12-31T23:59:30.5Z', 'UTC')", nil, `[{"timestamp":"1969-12-31T23:59:00Z"}]`},
+		{"date_trunc('hour', TIMESTAMP '9999-12-31T23:59:59.999999Z', 'Asia/Tokyo')", nil, `[{"timestamp":"9999-12-31T23:00:00Z"}]`},
+		// The clock of Tokyo read 09:18:59 at the start of the range.
+		{"date_trunc('minute', TIMESTAMP '0001-01-01T00:00:00Z', 'Asia/Tokyo')", nil, "error VALUE_OUT_OF_RANGE"},
+		{"date_part('dow', dt)", nil, `[{"int64":4}]`},
+		{"date_part('hour', ts, 'Asia/Tokyo')", nil, `[{"int64":18}]`},
+		{"to_date(ts, 'Asia/Tokyo')", nil, `[{"date":"2026-01-15"}]`},
+		{"to_date(TIMESTAMP '2026-01-15T16:00:00Z', 'Asia/Tokyo')", nil, `[{"date":"2026-01-16"}]`},
+		{"to_date(TIMESTAMP '9999-12-31T23:59:59.999999Z', 'Asia/Tokyo')", nil, "error VALUE_OUT_OF_RANGE"},
+		{"to_timestamp(dt, 'Asia/Tokyo')", nil, `[{"timestamp":"2026-01-14T15:00:00Z"}]`},
+		{"to_timestamp(DATE '0001-01-01', 'Asia/Tokyo')", nil, "error VALUE_OUT_OF_RANGE"},
+		{"add_months(DATE '2024-01-31', 1)", nil, `[{"date":"2024-02-29"}]`},
+		{"add_months(dt, -24)", nil, `[{"date":"2024-01-15"}]`},
+		{"add_months(dt, 120000)", nil, "error VALUE_OUT_OF_RANGE"},
+		{"time_bucket(INTERVAL '1 day', ts)", nil, `[{"timestamp":"2026-01-15T00:00:00Z"}]`},
 		{"dt + INTERVAL '1 hour'", nil, "error INVALID_VALUE"},
 		{"dt - DATE '2026-01-01'", nil, `[{"int64":14}]`},
 		{"iv * 3", nil, `[{"interval":"3 days"}]`},
@@ -214,26 +234,19 @@ func TestTheModelReadsAStructFieldInATermOfTheKey(t *testing.T) {
 	}
 }
 
-// TestAStringWithoutAnOffsetIsATimeInTheZoneOfItsPlace checks the value of
-// a string without an offset in the place of a TIMESTAMP of a time zone: the
-// time on the clock of the zone, so that a change of the zone of a column
-// changes the instant that a write of the same string gives.
-func TestAStringWithoutAnOffsetIsATimeInTheZoneOfItsPlace(t *testing.T) {
-	for _, tc := range []struct{ zone, want string }{
-		{"Asia/Tokyo", "2026-01-15T00:00:00Z"},
-		{"America/New_York", "2026-01-15T14:00:00Z"},
-	} {
-		z, err := timeval.LoadZone(tc.zone)
-		if err != nil {
-			t.Fatal(err)
-		}
-		o, err := literal(&syntax.Literal{Kind: syntax.LiteralString, Text: "2026-01-15T09:00:00"}, types.TimestampIn(z), false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !o.ok || o.v.Timestamp == nil || *o.v.Timestamp != tc.want {
-			t.Errorf("the string in a place of TIMESTAMP('%s') gives %v, want %s", tc.zone, o.v, tc.want)
-		}
+// TestAStringInThePlaceOfATimestampNeedsItsOffset checks the value of a
+// string in the place of a TIMESTAMP: the instant that its offset gives. A
+// string without an offset is a form that the load does not send.
+func TestAStringInThePlaceOfATimestampNeedsItsOffset(t *testing.T) {
+	o, err := literal(&syntax.Literal{Kind: syntax.LiteralString, Text: "2026-01-15T09:00:00+09:00"}, types.Of(types.Timestamp), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "2026-01-15T00:00:00Z"; !o.ok || o.v.Timestamp == nil || *o.v.Timestamp != want {
+		t.Errorf("the string in a place of TIMESTAMP gives %v, want %s", o.v, want)
+	}
+	if _, err := literal(&syntax.Literal{Kind: syntax.LiteralString, Text: "2026-01-15T09:00:00"}, types.Of(types.Timestamp), false); err == nil {
+		t.Error("the model gives a value for a string without an offset in a place of TIMESTAMP")
 	}
 }
 

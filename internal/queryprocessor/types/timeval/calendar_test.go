@@ -1,6 +1,7 @@
 package timeval
 
 import (
+	"math"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -53,7 +54,7 @@ func TestDateTrunc(t *testing.T) {
 			continue
 		}
 		if got.Micros() != micros(t, tt.want) {
-			t.Errorf("DateTrunc(%s, %s, %q) = %s, want %s", tt.unit, tt.instant, tt.zone, got.Format(Zone{}), tt.want)
+			t.Errorf("DateTrunc(%s, %s, %q) = %s, want %s", tt.unit, tt.instant, tt.zone, got.Format(), tt.want)
 		}
 	}
 }
@@ -264,6 +265,108 @@ func TestTimeBucketIsTheFloorOfTheMultiples(t *testing.T) {
 		g := got.Micros()
 		if g > ts.Micros() || ts.Micros()-g >= w || (g-origin.Micros())%w != 0 {
 			t.Fatalf("TimeBucket(%d, %d, %d) = %d", w, ts.Micros(), origin.Micros(), g)
+		}
+	}
+}
+
+func TestDateTruncDate(t *testing.T) {
+	tests := []struct {
+		unit, date, want string
+	}{
+		{"year", "2026-08-15", "2026-01-01"},
+		{"quarter", "2026-08-15", "2026-07-01"},
+		{"month", "2026-08-15", "2026-08-01"},
+		// 2026-08-15 is a Saturday.
+		{"week", "2026-08-15", "2026-08-10"},
+		{"week", "2026-08-10", "2026-08-10"},
+		{"week", "2026-01-01", "2025-12-29"},
+		// 0001-01-01 is a Monday, so no unit starts before it.
+		{"week", "0001-01-07", "0001-01-01"},
+		{"year", "0001-12-31", "0001-01-01"},
+		{"month", "9999-12-31", "9999-12-01"},
+	}
+	for _, tt := range tests {
+		u, err := ParseDateTruncUnit(tt.unit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := DateTruncDate(u, date(t, tt.date)); got.Format() != tt.want {
+			t.Errorf("DateTruncDate(%s, %s) = %s, want %s", tt.unit, tt.date, got.Format(), tt.want)
+		}
+	}
+	for _, name := range []string{"day", "hour", "minute", "second", "dow", "Year", ""} {
+		if _, err := ParseDateTruncUnit(name); reason(err) != "INVALID_VALUE" {
+			t.Errorf("ParseDateTruncUnit(%q) = %v, want INVALID_VALUE", name, err)
+		}
+	}
+}
+
+func TestDatePartDate(t *testing.T) {
+	tests := []struct {
+		unit, date string
+		want       int64
+	}{
+		{"year", "2026-08-15", 2026},
+		{"quarter", "2026-08-15", 3},
+		{"month", "2026-08-15", 8},
+		{"day", "2026-08-15", 15},
+		{"dow", "2026-08-15", 6},
+		{"dow", "2026-08-16", 7},
+		{"dow", "2026-08-17", 1},
+		{"dow", "0001-01-01", 1},
+		{"year", "9999-12-31", 9999},
+	}
+	for _, tt := range tests {
+		u, err := ParseDatePartUnit(tt.unit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := DatePartDate(u, date(t, tt.date)); got != tt.want {
+			t.Errorf("DatePartDate(%s, %s) = %d, want %d", tt.unit, tt.date, got, tt.want)
+		}
+	}
+	for _, name := range []string{"week", "hour", "minute", "second", "DOW", ""} {
+		if _, err := ParseDatePartUnit(name); reason(err) != "INVALID_VALUE" {
+			t.Errorf("ParseDatePartUnit(%q) = %v, want INVALID_VALUE", name, err)
+		}
+	}
+}
+
+func TestAddMonths(t *testing.T) {
+	tests := []struct {
+		date   string
+		months int64
+		// want is the date, or the reason of the error.
+		want string
+	}{
+		{"2026-01-15", 1, "2026-02-15"},
+		{"2026-01-31", 1, "2026-02-28"},
+		{"2024-01-31", 1, "2024-02-29"},
+		{"2026-03-31", -1, "2026-02-28"},
+		{"2026-05-31", 1, "2026-06-30"},
+		{"2026-01-15", -13, "2024-12-15"},
+		{"2026-01-15", 0, "2026-01-15"},
+		{"2026-12-15", 1, "2027-01-15"},
+		{"9999-12-31", 0, "9999-12-31"},
+		{"9999-11-30", 1, "9999-12-30"},
+		{"9999-12-01", 1, "VALUE_OUT_OF_RANGE"},
+		{"0001-01-31", -1, "VALUE_OUT_OF_RANGE"},
+		{"0001-02-28", -1, "0001-01-28"},
+		{"0001-01-01", 9999*12 - 1, "9999-12-01"},
+		{"0001-01-01", 9999 * 12, "VALUE_OUT_OF_RANGE"},
+		{"2026-01-15", math.MaxInt64, "VALUE_OUT_OF_RANGE"},
+		{"2026-01-15", math.MinInt64, "VALUE_OUT_OF_RANGE"},
+	}
+	for _, tt := range tests {
+		got, err := AddMonths(date(t, tt.date), tt.months)
+		if isReason(tt.want) {
+			if reason(err) != tt.want {
+				t.Errorf("AddMonths(%s, %d) = %s, %v, want %s", tt.date, tt.months, got.Format(), err, tt.want)
+			}
+			continue
+		}
+		if err != nil || got.Format() != tt.want {
+			t.Errorf("AddMonths(%s, %d) = %s, %v, want %s", tt.date, tt.months, got.Format(), err, tt.want)
 		}
 	}
 }

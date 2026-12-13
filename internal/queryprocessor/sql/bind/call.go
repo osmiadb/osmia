@@ -133,31 +133,28 @@ func (scalars) NonNull(functions.Signature) scalarKernel {
 }
 
 // callForm returns the form of the function f with the * and the DISTINCT
-// of the call e, which takes the number of its arguments. A function has one
-// form with * and one without. It fails with SQL_SYNTAX at the call.
+// of the call e that takes the number of its arguments: the first of them,
+// in the order of the list. The forms of a function with the same * take
+// different numbers of arguments, such as date_trunc of a TIMESTAMP and of a
+// DATE. It fails with SQL_SYNTAX at the call.
 func callForm(f functions.Function, e *syntax.Call) (functions.Form, error) {
-	forms := f.Forms()
-	i := slices.IndexFunc(forms, func(form functions.Form) bool {
-		return form.Star() == e.Star && (form.Distinct() || !e.Distinct)
-	})
-	if i < 0 {
+	n, shaped := len(e.Args), false
+	var takes []string
+	for _, form := range f.Forms() {
+		if form.Star() != e.Star || e.Distinct && !form.Distinct() {
+			continue
+		}
+		shaped = true
+		t := arityOf(form).takes(n)
+		if t == "" {
+			return form, nil
+		}
+		takes = append(takes, t)
+	}
+	if !shaped {
 		return functions.Form{}, shapeError(f.Name(), e)
 	}
-	a, n, takes := arityOf(forms[i]), len(e.Args), ""
-	switch {
-	case a.group == 1 && n < a.fixed:
-		takes = fmt.Sprintf("%d or more", a.fixed)
-	case a.group > 1 && (n < a.fixed || (n-a.fixed)%a.group != 0):
-		takes = fmt.Sprintf("groups of %d", a.group)
-	case a.group == 0 && a.optional > 0 && (n < a.fixed || n > a.fixed+a.optional):
-		takes = fmt.Sprintf("%d to %d", a.fixed, a.fixed+a.optional)
-	case a.group == 0 && a.optional == 0 && n != a.fixed:
-		takes = fmt.Sprint(a.fixed)
-	}
-	if takes != "" {
-		return functions.Form{}, countError(f.Name(), n, takes, e.Pos())
-	}
-	return forms[i], nil
+	return functions.Form{}, countError(f.Name(), n, orList(takes), e.Pos())
 }
 
 // shapeError returns the SQL_SYNTAX error of the call e of the function
@@ -197,6 +194,22 @@ func arityOf(form functions.Form) arity {
 	return a
 }
 
+// takes returns "" when a call with n arguments fits a, and otherwise the
+// numbers of arguments that a takes.
+func (a arity) takes(n int) string {
+	switch {
+	case a.group == 1 && n < a.fixed:
+		return fmt.Sprintf("%d or more", a.fixed)
+	case a.group > 1 && (n < a.fixed || (n-a.fixed)%a.group != 0):
+		return fmt.Sprintf("groups of %d", a.group)
+	case a.group == 0 && a.optional > 0 && (n < a.fixed || n > a.fixed+a.optional):
+		return fmt.Sprintf("%d to %d", a.fixed, a.fixed+a.optional)
+	case a.group == 0 && a.optional == 0 && n != a.fixed:
+		return fmt.Sprint(a.fixed)
+	}
+	return ""
+}
+
 // param returns the index of the parameter of the argument i.
 func (a arity) param(i int) int {
 	if a.group == 0 || i < a.fixed {
@@ -209,9 +222,11 @@ func (a arity) param(i int) int {
 // holds the arguments as the statement writes them, and args as expressions:
 // nil for a name. typ is the type of the result that the signature gives.
 // inserted is the column that the argument names, for a function whose
-// result has the type of a column.
+// result has the type of a column. nominal is true when an argument of a
+// base type takes a nominal type over it (nominalArgs).
 type call struct {
 	name     string
+	nominal  bool
 	at       int
 	sig      functions.Signature
 	arity    arity
@@ -225,7 +240,7 @@ type call struct {
 // scope sc, against the signatures that the arguments before it left. Then
 // the first signature left gives the type of the result.
 func (b *binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call, error) {
-	c := &call{name: form.Function().Name(), at: e.Pos(), arity: arityOf(form), args: make([]*Expr, len(e.Args)), written: e.Args}
+	c := &call{name: form.Function().Name(), nominal: nominalArgs[form.Function()], at: e.Pos(), arity: arityOf(form), args: make([]*Expr, len(e.Args)), written: e.Args}
 	sigs := form.Signatures()
 	for i, arg := range e.Args {
 		t := c.param(sigs, i)
@@ -278,7 +293,7 @@ func (b *binder) bindCall(form functions.Form, e *syntax.Call, sc *scope) (*call
 // the signatures that take the argument, or err when none does.
 func (b *binder) retype(c *call, sigs []functions.Signature, i int, sc *scope, err error) ([]functions.Signature, error) {
 	for _, s := range sigs {
-		t := argTypeOf(s.Args()[c.arity.param(i)])
+		t := c.argType(s.Args()[c.arity.param(i)])
 		x, rerr := t.read(b, c.written[i], sc, t.expects(c.first()))
 		if rerr != nil || x == nil || t.check == nil || !t.check(x, c.first()) {
 			continue
@@ -295,7 +310,7 @@ func (c *call) param(sigs []functions.Signature, i int) argType {
 	if len(sigs) > 1 {
 		return argType{}
 	}
-	return argTypeOf(sigs[0].Args()[c.arity.param(i)])
+	return c.argType(sigs[0].Args()[c.arity.param(i)])
 }
 
 // compilePair reads the first two arguments of c, of the types t0 and t1,
@@ -340,7 +355,7 @@ func (c *call) check(sigs []functions.Signature, i int) ([]functions.Signature, 
 	var kept []functions.Signature
 	var texts []string
 	for _, s := range sigs {
-		switch t := argTypeOf(s.Args()[c.arity.param(i)]); {
+		switch t := c.argType(s.Args()[c.arity.param(i)]); {
 		case t.check == nil || t.check(x, c.first()):
 			kept = append(kept, s)
 		case !slices.Contains(texts, t.text):
@@ -391,7 +406,7 @@ func (c *call) expr(f valueFunc) (*Expr, error) {
 	typ, args := c.typ, c.args
 	var lenient [maxArgs]bool
 	for i, x := range args {
-		lenient[i] = argTypeOf(c.sig.Args()[c.arity.param(i)]).lenient
+		lenient[i] = c.argType(c.sig.Args()[c.arity.param(i)]).lenient
 		if !lenient[i] && isNullable(x.typ) && !isNull(typ) {
 			// The results of the scalar functions can be Nullable.
 			typ, _ = types.NullableOf(typ.NonNull())
@@ -471,23 +486,41 @@ func (t argType) expects(first types.Type) expect {
 	return t.want(first)
 }
 
+// nominalArgs holds the scalar functions whose arguments of a base scalar
+// type B take a nominal type over B as well, and whose parameters there
+// unify with a nominal type over B: the functions of strings and of times.
+// Their names say what they do, so a CAST would not make the intent clearer.
+// The numeric functions take no nominal type, as arithmetic takes none.
+var nominalArgs = map[functions.Function]bool{
+	functions.Lower: true, functions.Upper: true, functions.Trim: true, functions.Substring: true,
+	functions.CharLength: true, functions.ByteLength: true,
+	functions.ToDate: true, functions.ToTimestamp: true, functions.ParseTimestamp: true,
+	functions.DateTrunc: true, functions.DatePart: true, functions.AddMonths: true, functions.TimeBucket: true,
+}
+
+// argType returns what the type a of a parameter of c does to its argument.
+func (c *call) argType(a sqltypes.Arg) argType { return argTypeOf(a, c.nominal) }
+
 // argTypeOf returns what the type a of a parameter does to its argument. A
 // literal takes a type without arguments, and a number a DECIMAL of its own
-// digits.
-func argTypeOf(a sqltypes.Arg) argType {
+// digits. When nominal is true, an argument of a base type takes a nominal
+// type over it, and a parameter there unifies with one.
+func argTypeOf(a sqltypes.Arg, nominal bool) argType {
 	if t, ok := a.Type(); ok {
 		k := kindOf(t)
 		var want expect
 		switch {
 		case k == types.Decimal:
-			want = expect{t: decimalType(0), compare: true, baseArg: true}
+			want = expect{t: decimalType(0), compare: true, baseArg: nominal}
 		case !k.Composite():
-			want = expect{t: types.Of(k), baseArg: true}
+			want = expect{t: types.Of(k), baseArg: nominal}
 		}
 		return argType{
-			want:  func(types.Type) expect { return want },
-			check: func(x *Expr, _ types.Type) bool { return x.typ.Kind() == k },
-			text:  t.Name(),
+			want: func(types.Type) expect { return want },
+			check: func(x *Expr, _ types.Type) bool {
+				return x.typ.Kind() == k || nominal && overKind(x.typ, k)
+			},
+			text: t.Name(),
 		}
 	}
 	rule, _ := a.Rule()
@@ -618,6 +651,16 @@ func argTypeOf(a sqltypes.Arg) argType {
 	panic(fmt.Sprintf("bind: the parameter has the rule %d, which is no rule of the list", rule))
 }
 
+// overKind reports whether t is a nominal type over a base type of the kind
+// k.
+func overKind(t types.Type, k types.Kind) bool {
+	if t.Kind() != types.Nominal {
+		return false
+	}
+	base, ok := t.NonNull().BaseType()
+	return ok && base.Kind() == k
+}
+
 // numberOf returns the numeric literal that e is, with whether a sign -
 // comes before it, or nil when e is no numeric literal.
 func numberOf(e syntax.Expr) (l *syntax.Literal, negative bool) {
@@ -646,9 +689,11 @@ func resultType(r sqltypes.Result, ts []types.Type, c *call) (types.Type, error)
 	}
 	rule, _ := r.Rule()
 	switch rule {
-	case sqltypes.ResultRuleArgument, sqltypes.ResultRuleTimestampOfFirst:
-		// A TIMESTAMP keeps its time zone.
+	case sqltypes.ResultRuleArgument:
+		// A nominal type stays.
 		typ = ts[0]
+	case sqltypes.ResultRuleSecondArgument:
+		typ = ts[1]
 	case sqltypes.ResultRuleRound:
 		s, err := roundScale(c)
 		if err != nil {

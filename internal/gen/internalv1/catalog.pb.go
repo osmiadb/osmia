@@ -1775,11 +1775,6 @@ type ColumnType struct {
 	Precision uint32 `protobuf:"varint,3,opt,name=precision,proto3" json:"precision,omitempty"`
 	// Skip: as precision.
 	Scale uint32 `protobuf:"varint,4,opt,name=scale,proto3" json:"scale,omitempty"`
-	// The name of the time zone of TIMESTAMP('<tz>') in the IANA Time Zone
-	// Database. It is empty for TIMESTAMP without a time zone.
-	//
-	// Skip: as precision.
-	TimeZone string `protobuf:"bytes,5,opt,name=time_zone,json=timeZone,proto3" json:"time_zone,omitempty"`
 	// The type of the elements of an Array, and of the values of a Map.
 	//
 	// Skip: as precision.
@@ -1861,13 +1856,6 @@ func (x *ColumnType) GetScale() uint32 {
 		return x.Scale
 	}
 	return 0
-}
-
-func (x *ColumnType) GetTimeZone() string {
-	if x != nil {
-		return x.TimeZone
-	}
-	return ""
 }
 
 func (x *ColumnType) GetElement() *ColumnType {
@@ -2263,22 +2251,21 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x0fCheckDescriptor\x12#\n" +
 	"\rconstraint_id\x18\x01 \x01(\rR\fconstraintId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x125\n" +
-	"\tcondition\x18\x03 \x01(\v2\x17.internal.v1.ExpressionR\tcondition\"\xe2\x03\n" +
+	"\tcondition\x18\x03 \x01(\v2\x17.internal.v1.ExpressionR\tcondition\"\xd6\x03\n" +
 	"\n" +
 	"ColumnType\x12)\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x15.internal.v1.TypeKindR\x04kind\x12\x1a\n" +
 	"\bnullable\x18\x02 \x01(\bR\bnullable\x12\x1c\n" +
 	"\tprecision\x18\x03 \x01(\rR\tprecision\x12\x14\n" +
-	"\x05scale\x18\x04 \x01(\rR\x05scale\x12\x1b\n" +
-	"\ttime_zone\x18\x05 \x01(\tR\btimeZone\x121\n" +
+	"\x05scale\x18\x04 \x01(\rR\x05scale\x121\n" +
 	"\aelement\x18\x06 \x01(\v2\x17.internal.v1.ColumnTypeR\aelement\x12)\n" +
 	"\x03key\x18\a \x01(\v2\x17.internal.v1.ColumnTypeR\x03key\x120\n" +
 	"\x06fields\x18\b \x03(\v2\x18.internal.v1.StructFieldR\x06fields\x12&\n" +
 	"\x0fnominal_type_id\x18\v \x01(\x04R\rnominalTypeId\x12.\n" +
 	"\x13nominal_schema_name\x18\f \x01(\tR\x11nominalSchemaName\x12*\n" +
-	"\x11nominal_type_name\x18\r \x01(\tR\x0fnominalTypeNameJ\x04\b\t\x10\n" +
+	"\x11nominal_type_name\x18\r \x01(\tR\x0fnominalTypeNameJ\x04\b\x05\x10\x06J\x04\b\t\x10\n" +
 	"J\x04\b\n" +
-	"\x10\vR\fref_table_idR\x0eref_table_name\"^\n" +
+	"\x10\vR\ttime_zoneR\fref_table_idR\x0eref_table_name\"^\n" +
 	"\vStructField\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +

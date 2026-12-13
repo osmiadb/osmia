@@ -12,18 +12,19 @@ import (
 // TABLE that changes a part of the definition of a column that the
 // transaction used: the DEFAULT of a column that an INSERT leaves out, the
 // expression of a generated column of a row that it writes, and the type of
-// a column that it reads or writes, with the time zone of a TIMESTAMP and
-// the fields of a Struct. The order is forced as in
+// a column that it reads or writes, with a switch to a nominal type and the
+// fields of a Struct. The order is forced as in
 // alter_concurrent_test.go.
 
 // createParts is the table whose columns the tests change.
-const createParts = "CREATE TABLE parts (id INT64, v STRING DEFAULT 'x', g INT64 AS (id * 10) STORED, at Nullable(TIMESTAMP('Asia/Tokyo')), s Nullable(Struct(a INT64, b Nullable(STRING))), PRIMARY KEY (id))"
+const createParts = "CREATE TABLE parts (id INT64, v STRING DEFAULT 'x', g INT64 AS (id * 10) STORED, at Nullable(TIMESTAMP), s Nullable(Struct(a INT64, b Nullable(STRING))), PRIMARY KEY (id))"
 
-// partsSetUp creates the table parts with its row 1.
+// partsSetUp creates the table parts with its row 1, and the nominal type
+// parts_at over TIMESTAMP, which the column at can switch to.
 func partsSetUp(t *testing.T, cl *client) {
 	t.Helper()
-	cl.execDDL(t, sqlStep(createParts))
-	cl.batch(t, sqlStep("INSERT INTO parts (id, v, at, s) VALUES (1, 'a', '2026-01-15T09:00:00', STRUCT(1 AS a, 'a' AS b))"))
+	cl.execDDL(t, sqlStep("CREATE TYPE IF NOT EXISTS parts_at AS TIMESTAMP"), sqlStep(createParts))
+	cl.batch(t, sqlStep("INSERT INTO parts (id, v, at, s) VALUES (1, 'a', '2026-01-15T09:00:00+09:00', STRUCT(1 AS a, 'a' AS b))"))
 }
 
 // partsCase is a write that uses a part of the definition of a column of
@@ -49,8 +50,9 @@ var (
 
 // partsCases are the cases of the tests: SET DEFAULT and DROP DEFAULT of a
 // column that an INSERT leaves out, DROP EXPRESSION of a generated column,
-// a new time zone of a column that an INSERT writes with a time without an
-// offset, and DROP FIELD and RENAME FIELD of a field that an INSERT writes.
+// a switch to a nominal type of a column that an INSERT writes with a
+// literal, which takes the new type, and DROP FIELD and RENAME FIELD of a
+// field that an INSERT writes.
 var partsCases = []partsCase{
 	{"SET DEFAULT", "INSERT INTO parts (id) VALUES (2)", "ALTER TABLE parts ALTER COLUMN v SET DEFAULT 'y'", failure{},
 		"SELECT id, v FROM parts ORDER BY id", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}},
@@ -59,9 +61,9 @@ var partsCases = []partsCase{
 		"SELECT id FROM parts", idColumns, int64Rows(1)},
 	{"DROP EXPRESSION", "INSERT INTO parts (id, v) VALUES (2, 'b')", "ALTER TABLE parts ALTER COLUMN g DROP EXPRESSION", notNull,
 		"SELECT id FROM parts", idColumns, int64Rows(1)},
-	{"SET DATA TYPE", "INSERT INTO parts (id, v, at) VALUES (2, 'b', '2026-01-15T09:00:00')", "ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP('America/New_York'))", failure{},
-		"SELECT id, CAST(at AS STRING) AS at FROM parts ORDER BY id", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "at", Type: "Nullable(STRING)"}},
-		[]*osmiav1.Row{values(int64Value(1), stringValue("2026-01-14T19:00:00.000000-05:00")), values(int64Value(2), stringValue("2026-01-15T09:00:00.000000-05:00"))}},
+	{"SET DATA TYPE", "INSERT INTO parts (id, v, at) VALUES (2, 'b', '2026-01-15T10:00:00+09:00')", "ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(parts_at)", failure{},
+		"SELECT id, CAST(CAST(at AS TIMESTAMP) AS STRING) AS at FROM parts ORDER BY id", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "at", Type: "Nullable(STRING)"}},
+		[]*osmiav1.Row{values(int64Value(1), stringValue("2026-01-15T00:00:00.000000Z")), values(int64Value(2), stringValue("2026-01-15T01:00:00.000000Z"))}},
 	{"DROP FIELD", "INSERT INTO parts (id, v, s) VALUES (2, 'b', STRUCT(2 AS a, 'b' AS b))", "ALTER TABLE parts ALTER COLUMN s DROP FIELD b", mismatched,
 		"SELECT id FROM parts", idColumns, int64Rows(1)},
 	{"RENAME FIELD", "INSERT INTO parts (id, v, s) VALUES (2, 'b', STRUCT(2 AS a, 'b' AS b))", "ALTER TABLE parts ALTER COLUMN s RENAME FIELD b TO bb", mismatched,
@@ -83,9 +85,9 @@ func checkFailureAt(t *testing.T, what string, got outcome, want failure, step i
 // with the change. The server runs it again from a snapshot after the
 // change, so it gives what it gives in the order of the commits: an INSERT
 // takes the new DEFAULT, fails with NOT_NULL_VIOLATION without the DEFAULT
-// or the expression, reads a time without an offset in the new time zone,
-// and fails with TYPE_MISMATCH on a Struct whose fields changed. The server
-// counts each conflict.
+// or the expression, writes a literal of the new nominal type, and fails
+// with TYPE_MISMATCH on a Struct whose fields changed. The server counts
+// each conflict.
 func TestAChangeOfAPartOfAColumnThatABatchUsedRunsItAgain(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -120,7 +122,7 @@ func TestAChangeOfAPartOfAColumnThatABatchUsedRunsItAgain(t *testing.T) {
 var partsChanges = []*osmiav1.SqlStep{
 	sqlStep("ALTER TABLE parts ALTER COLUMN v SET DEFAULT 'y'"),
 	sqlStep("ALTER TABLE parts ALTER COLUMN g DROP EXPRESSION"),
-	sqlStep("ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP)"),
+	sqlStep("ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(parts_at)"),
 	sqlStep("ALTER TABLE parts ALTER COLUMN s DROP FIELD b"),
 }
 
@@ -140,9 +142,9 @@ func TestAChangeOfAPartLetsTheBatchesThatDidNotUseItCommit(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			read := "SELECT id, v, g, CAST(at AS STRING) AS at, s FROM parts"
+			read := "SELECT id, v, g, CAST(CAST(at AS TIMESTAMP) AS STRING) AS at, s FROM parts"
 			readColumns := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}, {Name: "g", Type: "INT64"}, {Name: "at", Type: "Nullable(STRING)"}, {Name: "s", Type: "Nullable(Struct(a INT64, b Nullable(STRING)))"}}
-			readRow := values(int64Value(1), stringValue("a"), int64Value(10), stringValue("2026-01-15T09:00:00.000000+09:00"), structValue(int64Value(1), stringValue("a")))
+			readRow := values(int64Value(1), stringValue("a"), int64Value(10), stringValue("2026-01-15T00:00:00.000000Z"), structValue(int64Value(1), stringValue("a")))
 			for _, key := range []string{"", "read-only"} {
 				partsSetUp(t, cl)
 				before := batchTxCounts(t, s)
@@ -162,12 +164,12 @@ func TestAChangeOfAPartLetsTheBatchesThatDidNotUseItCommit(t *testing.T) {
 			partsSetUp(t, cl)
 			before := batchTxCounts(t, s)
 			got, _ := heldBatch(t, cl, control, sqlBatch("INSERT INTO parts (id, v) VALUES (2, 'b')", "UPDATE parts SET v = 'c' WHERE id = 1"), func() {
-				cl.execDDL(t, sqlStep("ALTER TABLE parts ALTER COLUMN v SET DEFAULT 'y'"), sqlStep("ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP)"), sqlStep("ALTER TABLE parts ALTER COLUMN s DROP FIELD b"))
+				cl.execDDL(t, sqlStep("ALTER TABLE parts ALTER COLUMN v SET DEFAULT 'y'"), sqlStep("ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(parts_at)"), sqlStep("ALTER TABLE parts ALTER COLUMN s DROP FIELD b"))
 			})
 			if got.code != 0 {
 				t.Fatalf("a batch that used no part that the changes changed = %v, want its results", got)
 			}
-			cl.checkBoth(t, "SELECT id, v, g, CAST(at AS STRING) AS at, s FROM parts ORDER BY id", nil,
+			cl.checkBoth(t, "SELECT id, v, g, CAST(CAST(at AS TIMESTAMP) AS STRING) AS at, s FROM parts ORDER BY id", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "v", Type: "STRING"}, {Name: "g", Type: "INT64"}, {Name: "at", Type: "Nullable(STRING)"}, {Name: "s", Type: "Nullable(Struct(a INT64))"}},
 				[]*osmiav1.Row{
 					values(int64Value(1), stringValue("c"), int64Value(10), stringValue("2026-01-15T00:00:00.000000Z"), structValue(int64Value(1))),
@@ -212,7 +214,7 @@ func TestAChangeOfAPartDecidesTheCommitOfAnInteractiveTransaction(t *testing.T) 
 			for _, sql := range tc.steps {
 				tx.run(t, sqlStep(sql))
 			}
-			cl.execDDL(t, sqlStep("ALTER TABLE parts ALTER COLUMN v SET DEFAULT 'y'"), sqlStep("ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP)"), sqlStep("ALTER TABLE parts ALTER COLUMN s DROP FIELD b"))
+			cl.execDDL(t, sqlStep("ALTER TABLE parts ALTER COLUMN v SET DEFAULT 'y'"), sqlStep("ALTER TABLE parts ALTER COLUMN at SET DATA TYPE Nullable(parts_at)"), sqlStep("ALTER TABLE parts ALTER COLUMN s DROP FIELD b"))
 			checkFailure(t, "the commit of a transaction that "+tc.name, tx.commit(t), failure{})
 			cl.execDDL(t, sqlStep("DROP TABLE parts"))
 		}

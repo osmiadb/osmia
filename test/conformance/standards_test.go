@@ -395,18 +395,20 @@ const zoneChangesPerZone = 2
 // repeats.
 const zoneRefusals = 40
 
-// CAST follows the time zones of the IANA Time Zone Database, as a second
-// reading of the source files of its release computes them. For each zone,
-// and for changes of its offset that the seed picks, CAST writes the
-// instant of the change and the microsecond before it as STRING in the
-// time of the zone with its offset, cut to minutes. It gives the DATE of
-// the zone at those instants. It reads a time of the clock without an
-// offset as the one instant at which the clock of the zone reads it, and
-// refuses a time that the clock skips or repeats with INVALID_VALUE. The
-// start of a day is the instant of its 00:00:00, or the instant at which
-// the clock jumps over it. At the ends of the range of TIMESTAMP, the year
-// of a zone can be 0 or 10000, and the text reads back.
-func TestCastFollowsTheTimeZoneDatabase(t *testing.T) {
+// The calendar functions follow the time zones of the IANA Time Zone
+// Database, as a second reading of the source files of its release computes
+// them. For each zone, and for changes of its offset that the seed picks,
+// to_date gives the DATE of the zone at the instant of the change and at the
+// microsecond before it, and date_part the hour, the minute, and the second
+// of its clock, with the whole offset, also an offset with seconds.
+// parse_timestamp reads a time of the clock without an offset as the one
+// instant at which the clock of the zone reads it, and refuses a time that
+// the clock skips or repeats with INVALID_VALUE. to_timestamp gives the start
+// of a day: the instant of its 00:00:00, or the instant at which the clock
+// jumps over it. At the ends of the range of TIMESTAMP, a date of a zone
+// outside the range of DATE fails with VALUE_OUT_OF_RANGE, and CAST writes
+// each instant in UTC with a year of four digits.
+func TestTheCalendarFunctionsFollowTheTimeZoneDatabase(t *testing.T) {
 	parallel(t)
 	startReadOnlyIn(t, scenario{
 		entry:  AllEntryPoints(),
@@ -427,30 +429,29 @@ func TestCastFollowsTheTimeZoneDatabase(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				typ := "TIMESTAMP('" + name + "')"
+				tz := "'" + name + "'"
 				sel := &selection{what: name}
 				// instant adds the checks of the instant us, in microseconds.
 				instant := func(us int64) {
-					offset := z.OffsetAt(floorDiv(us, 1e6))
-					ts := timestampValue(floorDiv(us, 1e6), int32(floorMod(us, 1e6))*1000)
-					sel.add("CAST(CAST($p1 AS "+typ+") AS STRING)", "STRING", stringValue(zonedText(us, offset)), ts)
-					// The text cuts the offset to minutes, and the DATE takes
-					// the whole offset. The test checks the DATE where the two
-					// give the same day.
-					date := civil(floorDiv(us, 1e6) + offset)
-					if date == civil(floorDiv(us, 1e6)+offset/60*60) {
-						sel.add("CAST(CAST($p1 AS "+typ+") AS DATE)", "DATE", dateValue(date.y, date.m, date.d), ts)
-					}
+					sec := floorDiv(us, 1e6)
+					wall := sec + z.OffsetAt(sec)
+					ts := timestampValue(sec, int32(floorMod(us, 1e6))*1000)
+					date := civil(wall)
+					sel.add("to_date($p1, "+tz+")", "Nullable(DATE)", dateValue(date.y, date.m, date.d), ts)
+					sod := floorMod(wall, 86400)
+					sel.add("date_part('hour', $p1, "+tz+")", "Nullable(INT64)", int64Value(sod/3600), ts)
+					sel.add("date_part('minute', $p1, "+tz+")", "Nullable(INT64)", int64Value(sod/60%60), ts)
+					sel.add("date_part('second', $p1, "+tz+")", "Nullable(INT64)", int64Value(sod%60), ts)
 				}
 				// wall adds the check of the time w of the clock, in seconds.
 				wall := func(w int64) {
 					text := "'" + civilText(w) + "'"
 					switch at := z.Instants(w); len(at) {
 					case 1:
-						sel.add("CAST("+text+" AS "+typ+")", typ, timestampValue(at[0], 0))
+						sel.add("parse_timestamp("+text+", "+tz+")", "TIMESTAMP", timestampValue(at[0], 0))
 					default:
 						if len(refused) < zoneRefusals {
-							refused = append(refused, sqlStep("SELECT CAST("+text+" AS "+typ+") AS v"))
+							refused = append(refused, sqlStep("SELECT parse_timestamp("+text+", "+tz+") AS v"))
 						}
 					}
 				}
@@ -471,7 +472,7 @@ func TestCastFollowsTheTimeZoneDatabase(t *testing.T) {
 					default:
 						start = at[0]
 					}
-					sel.add(fmt.Sprintf("CAST(DATE '%04d-%02d-%02d' AS %s)", d.y, d.m, d.d, typ), typ, timestampValue(start, 0))
+					sel.add(fmt.Sprintf("to_timestamp(DATE '%04d-%02d-%02d', %s)", d.y, d.m, d.d, tz), "TIMESTAMP", timestampValue(start, 0))
 				}
 				changes := slices.Clone(z.Changes)
 				g.r.Shuffle(len(changes), func(i, j int) { changes[i], changes[j] = changes[j], changes[i] })
@@ -498,24 +499,31 @@ func TestCastFollowsTheTimeZoneDatabase(t *testing.T) {
 			}
 
 			// The ends of the range: the year 0 in a zone behind UTC, and
-			// the year 10000 in a zone ahead of it. The text reads back as
-			// the instant, also with its year of five digits.
+			// the year 10000 in a zone ahead of it, are outside the range of
+			// DATE. The text of each end is in UTC.
 			ends := &selection{}
-			for _, name := range []string{"America/New_York", "Etc/GMT+12", "Asia/Tokyo", "Pacific/Kiritimati", "Australia/Sydney"} {
-				z, err := src.Zone(name, 9999)
-				if err != nil {
-					t.Fatal(err)
-				}
-				typ := "TIMESTAMP('" + name + "')"
-				for _, us := range []int64{minTimestamp, maxTimestamp} {
-					ts := timestampValue(floorDiv(us, 1e6), int32(floorMod(us, 1e6))*1000)
-					text := zonedText(us, z.OffsetAt(floorDiv(us, 1e6)))
-					ends.add("CAST(CAST($p1 AS "+typ+") AS STRING)", "STRING", stringValue(text), ts)
-					ends.add("CAST('"+text+"' AS TIMESTAMP)", "TIMESTAMP", ts)
+			for _, us := range []int64{minTimestamp, maxTimestamp} {
+				ts := timestampValue(floorDiv(us, 1e6), int32(floorMod(us, 1e6))*1000)
+				text := time.UnixMicro(us).UTC().Format("2006-01-02T15:04:05.000000Z")
+				ends.add("CAST(CAST($p1 AS TIMESTAMP) AS STRING)", "STRING", stringValue(text), ts)
+				ends.add("CAST('"+text+"' AS TIMESTAMP)", "TIMESTAMP", ts)
+				for _, name := range []string{"America/New_York", "Etc/GMT+12", "Asia/Tokyo", "Pacific/Kiritimati", "Australia/Sydney"} {
+					z, err := src.Zone(name, 9999)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sec := floorDiv(us, 1e6)
+					date := civil(sec + z.OffsetAt(sec))
+					sql := "to_date($p1, '" + name + "')"
+					if date.y < 1 || date.y > 9999 {
+						cl.fails(t, outOfRange, sqlStep("SELECT "+sql+" AS v", ts))
+						continue
+					}
+					ends.add(sql, "Nullable(DATE)", dateValue(date.y, date.m, date.d), ts)
 				}
 			}
 			ends.check(t, cl)
-			cl.fails(t, outOfRange, sqlStep("SELECT CAST('10000-01-01T09:00:00.000000+09:00' AS TIMESTAMP) AS v"))
+			cl.fails(t, invalidValue, sqlStep("SELECT CAST('10000-01-01T08:59:59.999999+09:00' AS TIMESTAMP) AS v"))
 		},
 	}, nil)
 }
@@ -534,20 +542,4 @@ func civil(s int64) day {
 // TIMESTAMP without an offset.
 func civilText(s int64) string {
 	return time.Unix(s, 0).UTC().Format("2006-01-02T15:04:05")
-}
-
-// zonedText returns the text of the instant us, in microseconds, in a
-// time zone whose offset at us is offset seconds: the time of the zone,
-// with six digits after the point, and the offset, both with the offset
-// cut to minutes toward 0. A year after 9999 has five digits.
-func zonedText(us, offset int64) string {
-	cut := offset / 60
-	w := us + cut*60*1e6
-	tm := time.Unix(floorDiv(w, 1e6), 0).UTC()
-	sign := "+"
-	if cut < 0 {
-		sign, cut = "-", -cut
-	}
-	return fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d.%06d%s%02d:%02d",
-		tm.Year(), tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), tm.Second(), floorMod(w, 1e6), sign, cut/60, cut%60)
 }

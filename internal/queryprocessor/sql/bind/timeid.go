@@ -8,6 +8,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -30,22 +31,118 @@ func (scalars) Now(functions.Signature) scalarKernel {
 	}
 }
 
-// DateTrunc is the kernel of date_trunc(unit, ts [, tz]). The unit and the
-// time zone are string literals, which the check of the call reads: a
-// name that is no unit or no zone fails then, with INVALID_VALUE. Without
-// tz, the zone is the zone of the type of ts. The result is a TIMESTAMP
-// without a time zone, as for every zone of ts.
-func (scalars) DateTrunc(functions.Signature) scalarKernel {
+// The calendar functions take the time zone as a STRING argument tz: a name
+// of the IANA Time Zone Database that the embedded data has. zoneArg reads
+// a string literal when it checks the call, and any other expression at
+// each evaluation, so a name that the data does not have fails with
+// INVALID_VALUE then. Every argument that is NULL makes the call NULL
+// before its zone is read.
+
+// zoneOf returns the zone of the argument i of a call from the values of
+// its arguments.
+type zoneOf func(vs argValues) (timeval.Zone, error)
+
+// zoneArg returns the zone of the argument i of c.
+func zoneArg(c *call, i int) (zoneOf, error) {
+	if l, ok := c.written[i].(*syntax.Literal); ok && l.Kind == syntax.LiteralString {
+		z, err := timeval.LoadZone(l.Text)
+		if err != nil {
+			return nil, within(err, c, l.At)
+		}
+		return func(argValues) (timeval.Zone, error) { return z, nil }, nil
+	}
+	at := c.written[i].Pos()
+	return func(vs argValues) (timeval.Zone, error) {
+		z, err := timeval.LoadZone(vs[i].AsString())
+		if err != nil {
+			return timeval.Zone{}, within(err, c, at)
+		}
+		return z, nil
+	}, nil
+}
+
+// ToDate is the kernel of to_date(ts, tz).
+func (scalars) ToDate(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
-		z, err := callZone(c)
+		zone, err := zoneArg(c, 1)
 		if err != nil {
 			return nil, err
 		}
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			z, err := zone(vs)
+			if err != nil {
+				return types.Value{}, err
+			}
+			d, err := vs[0].AsTimestamp().Date(z)
+			if err != nil {
+				return types.Value{}, within(err, c, c.at)
+			}
+			return types.DateValue(d), nil
+		})
+	}
+}
+
+// ToTimestamp is the kernel of to_timestamp(d, tz).
+func (scalars) ToTimestamp(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		zone, err := zoneArg(c, 1)
+		if err != nil {
+			return nil, err
+		}
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			z, err := zone(vs)
+			if err != nil {
+				return types.Value{}, err
+			}
+			ts, err := vs[0].AsDate().Start(z)
+			if err != nil {
+				return types.Value{}, within(err, c, c.at)
+			}
+			return types.TimestampValue(ts), nil
+		})
+	}
+}
+
+// ParseTimestamp is the kernel of parse_timestamp(s, tz). It reads the zone
+// before the text, so a wrong zone fails even for a text with an offset.
+func (scalars) ParseTimestamp(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		zone, err := zoneArg(c, 1)
+		if err != nil {
+			return nil, err
+		}
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			z, err := zone(vs)
+			if err != nil {
+				return types.Value{}, err
+			}
+			ts, err := timeval.ParseLocal(vs[0].AsString(), z)
+			if err != nil {
+				return types.Value{}, within(err, c, c.at)
+			}
+			return types.TimestampValue(ts), nil
+		})
+	}
+}
+
+// DateTruncStringLiteralTimestampString is the kernel of date_trunc(unit,
+// ts, tz). The unit is a string literal, which the check of the call reads:
+// a name that is no unit fails then, with INVALID_VALUE.
+func (scalars) DateTruncStringLiteralTimestampString(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
 		u, err := timeval.ParseTruncUnit(literalText(c, 0))
 		if err != nil {
 			return nil, within(err, c, c.written[0].Pos())
 		}
+		zone, err := zoneArg(c, 2)
+		if err != nil {
+			return nil, err
+		}
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			z, err := zone(vs)
+			if err != nil {
+				return types.Value{}, err
+			}
 			ts, err := timeval.DateTrunc(u, vs[1].AsTimestamp(), z)
 			if err != nil {
 				return types.Value{}, within(err, c, c.at)
@@ -55,29 +152,79 @@ func (scalars) DateTrunc(functions.Signature) scalarKernel {
 	}
 }
 
-// DatePart is the kernel of date_part(unit, ts [, tz]). It reads its unit
-// and its zone as DateTrunc does.
-func (scalars) DatePart(functions.Signature) scalarKernel {
+// DateTruncStringLiteralDate is the kernel of date_trunc(unit, d).
+func (scalars) DateTruncStringLiteralDate(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
-		z, err := callZone(c)
-		if err != nil {
-			return nil, err
-		}
-		u, err := timeval.ParsePartUnit(literalText(c, 0))
+		u, err := timeval.ParseDateTruncUnit(literalText(c, 0))
 		if err != nil {
 			return nil, within(err, c, c.written[0].Pos())
 		}
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			return types.DateValue(timeval.DateTruncDate(u, vs[1].AsDate())), nil
+		})
+	}
+}
+
+// DatePartStringLiteralTimestampString is the kernel of date_part(unit, ts,
+// tz). It reads its unit as date_trunc does.
+func (scalars) DatePartStringLiteralTimestampString(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		u, err := timeval.ParsePartUnit(literalText(c, 0))
+		if err != nil {
+			return nil, within(err, c, c.written[0].Pos())
+		}
+		zone, err := zoneArg(c, 2)
+		if err != nil {
+			return nil, err
+		}
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			z, err := zone(vs)
+			if err != nil {
+				return types.Value{}, err
+			}
 			return types.Int64Value(timeval.DatePart(u, vs[1].AsTimestamp(), z)), nil
 		})
 	}
 }
 
+// DatePartStringLiteralDate is the kernel of date_part(unit, d).
+func (scalars) DatePartStringLiteralDate(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		u, err := timeval.ParseDatePartUnit(literalText(c, 0))
+		if err != nil {
+			return nil, within(err, c, c.written[0].Pos())
+		}
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			return types.Int64Value(timeval.DatePartDate(u, vs[1].AsDate())), nil
+		})
+	}
+}
+
+// AddMonths is the kernel of add_months(d, months).
+func (scalars) AddMonths(functions.Signature) scalarKernel {
+	return func(c *call) (*Expr, error) {
+		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
+			d, err := timeval.AddMonths(vs[0].AsDate(), vs[1].AsInt64())
+			if err != nil {
+				return types.Value{}, within(err, c, c.at)
+			}
+			return types.DateValue(d), nil
+		})
+	}
+}
+
 // TimeBucket is the kernel of time_bucket(width, ts [, origin]). The origin
-// is 1970-01-01T00:00:00Z when the call has none.
+// is 1970-01-01T00:00:00Z when the call has none. An origin of a nominal
+// type has the type of ts, as the result has the type of ts.
 func (scalars) TimeBucket(functions.Signature) scalarKernel {
 	return func(c *call) (*Expr, error) {
 		hasOrigin := len(c.args) == 3
+		if hasOrigin {
+			o, ts := c.args[2].typ.NonNull(), c.args[1].typ.NonNull()
+			if o.Kind() == types.Nominal && !o.Equal(ts) {
+				return nil, mismatch(c.written[2].Pos(), fmt.Sprintf("the function time_bucket takes an origin of the type of its argument 2 or TIMESTAMP, and the origin has the type %s and the argument 2 the type %s", o, ts))
+			}
+		}
 		return c.expr(func(vs argValues, _ *Env) (types.Value, error) {
 			var origin timeval.Timestamp
 			if hasOrigin {
@@ -90,20 +237,6 @@ func (scalars) TimeBucket(functions.Signature) scalarKernel {
 			return types.TimestampValue(ts), nil
 		})
 	}
-}
-
-// callZone returns the time zone of the call c of date_trunc or date_part:
-// the zone that its third argument names, or the zone of the type of its
-// second argument.
-func callZone(c *call) (timeval.Zone, error) {
-	if len(c.args) < 3 {
-		return c.args[1].typ.Zone(), nil
-	}
-	z, err := timeval.LoadZone(literalText(c, 2))
-	if err != nil {
-		return timeval.Zone{}, within(err, c, c.written[2].Pos())
-	}
-	return z, nil
 }
 
 // literalText returns the text of the string literal that is the argument

@@ -144,13 +144,13 @@ func failsWith(t *testing.T, what string, err error, want reasons.Error, meta ma
 }
 
 // SET DATA TYPE ends at once for each change that keeps the stored bytes:
-// NULL allowed, more digits of a DECIMAL with its scale, another time zone,
-// and a change of several of them. A change that allows NULL keeps the IDs of
+// NULL allowed, more digits of a DECIMAL with its scale, and a change of
+// both. A change that allows NULL keeps the IDs of
 // the fields. Each other change fails with INVALID_REQUEST, and so does IN
 // BACKGROUND.
 func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 	c := newDDL(t,
-		"CREATE TABLE t (id INT64, d DECIMAL(12, 2), at TIMESTAMP('Asia/Tokyo'), s STRUCT(a INT64, b STRING), PRIMARY KEY (id))")
+		"CREATE TABLE t (id INT64, d DECIMAL(12, 2), at TIMESTAMP, s STRUCT(a INT64, b STRING), PRIMARY KEY (id))")
 	for _, tc := range []struct {
 		sql, column, want string
 	}{
@@ -158,8 +158,7 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(18, 2)", "d", "DECIMAL(18, 2)"},
 		{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE Nullable(DECIMAL(38, 2))", "d", "Nullable(DECIMAL(38, 2))"},
 		{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)", "d", "DECIMAL(12, 2)"},
-		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP", "at", "TIMESTAMP"},
-		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP('Europe/Paris'))", "at", "Nullable(TIMESTAMP('Europe/Paris'))"},
+		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP)", "at", "Nullable(TIMESTAMP)"},
 		{"ALTER TABLE t ALTER COLUMN s SET DATA TYPE Nullable(STRUCT(a INT64, b STRING))", "s", "Nullable(Struct(a INT64, b STRING))"},
 	} {
 		a, err := c.alter(t, tc.sql)
@@ -184,6 +183,7 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 		"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(10, 2)",
 		"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(18, 3)",
 		"ALTER TABLE t ALTER COLUMN d SET DATA TYPE FLOAT64",
+		"ALTER TABLE t ALTER COLUMN at SET DATA TYPE DATE",
 		"ALTER TABLE t ALTER COLUMN id SET DATA TYPE UINT64",
 		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE STRUCT(a INT64, b STRING, c STRING)",
 		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE STRUCT(a INT64, b Nullable(STRING))",
@@ -217,7 +217,7 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 	meta := map[string]string{"objectType": "LINK", "objectName": "public.kids.parent"}
 	_, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(18, 2)")
 	failsWith(t, "a wider key", err, reasons.DependentsExist, meta)
-	if _, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN at SET DATA TYPE TIMESTAMP('Asia/Tokyo')"); err != nil {
+	if _, err := c.alter(t, "ALTER TABLE parents ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP)"); err != nil {
 		t.Errorf("another column of the table: %v", err)
 	}
 }
@@ -226,110 +226,16 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 // binds again: the first that does not fails with DEPENDENTS_EXIST that names it.
 func TestSetDataTypeFailsWhenADependentBreaks(t *testing.T) {
 	c := newDDL(t)
-	c.create(t, "CREATE TABLE t (id INT64, n Nullable(INT64) DEFAULT NULL, at TIMESTAMP('Asia/Tokyo'), PRIMARY KEY (id), CHECK (at > '2026-01-01T00:00:00'))")
+	c.create(t, "CREATE TABLE t (id INT64, n Nullable(INT64) DEFAULT NULL, m Nullable(INT64), PRIMARY KEY (id), CHECK (non_null(m) > 0))")
 	for _, tc := range []struct {
 		sql  string
 		meta map[string]string
 	}{
 		{"ALTER TABLE t ALTER COLUMN n SET DATA TYPE INT64", map[string]string{"objectType": "COLUMN", "objectName": "public.t.n"}},
-		{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP", map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t._at_check"}},
+		{"ALTER TABLE t ALTER COLUMN m SET DATA TYPE INT64", map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t._m_check"}},
 	} {
 		_, err := c.alter(t, tc.sql)
 		failsWith(t, tc.sql, err, reasons.DependentsExist, tc.meta)
-	}
-}
-
-// A change of the time zone of a column fails with DEPENDENTS_EXIST when a
-// generated column or a CHECK constraint reads the zone: a CAST to STRING
-// or DATE, a CAST to JSON of an Array, a Struct, or a Map that holds the
-// value, a function that turns the value into JSON, date_trunc and
-// date_part without a zone, and a text without an offset that takes the
-// type of the column: in a comparison, BETWEEN, IN, CASE, COALESCE,
-// NULLIF, the first argument of has(), and the value of the column
-// itself. The operations of instants pass: comparisons, INTERVAL, the
-// difference, a text with an offset or that takes another zone, the
-// functions with a zone, and a CAST to another zone first.
-func TestATimeZoneChangeFailsWhenAnExpressionReadsTheZone(t *testing.T) {
-	const columns = "id INT64, at TIMESTAMP('Asia/Tokyo'), other TIMESTAMP('Europe/Paris'), n INT64, PRIMARY KEY (id)"
-	for _, tc := range []struct {
-		check string
-		reads bool
-	}{
-		{"CAST(at AS STRING) <> ''", true},
-		{"CAST(at AS DATE) > DATE '2026-01-01'", true},
-		{"CAST(at + INTERVAL '1 hour' AS STRING) <> ''", true},
-		{"json_object('k', at) IS NOT NULL", true},
-		{"json_array(n, at) IS NOT NULL", true},
-		{"json_set(JSON '{}', '$.a', at) IS NOT NULL", true},
-		{"date_trunc('day', at) > other", true},
-		{"date_part('hour', at) < 20", true},
-		{"at > '2026-01-01T00:00:00'", true},
-		{"'2026-01-01T00:00:00' < at", true},
-		{"at > TIMESTAMP '2026-01-01T00:00:00'", true},
-		{"at BETWEEN '2026-01-01T00:00:00' AND '2027-01-01T00:00:00Z'", true},
-		{"at IN ('2026-01-01T00:00:00', '2027-01-01T00:00:00Z')", true},
-		{"CASE WHEN n > 0 THEN at ELSE '2026-01-01T00:00:00' END > other", true},
-		{"CASE at WHEN '2026-01-01T00:00:00' THEN 1 ELSE 0 END = 0", true},
-		{"COALESCE(at, '2026-01-01T00:00:00') > other", true},
-		{"NULLIF(at, '2026-01-01T00:00:00') IS NOT NULL", true},
-		{"has(ARRAY['2026-01-01T00:00:00'], at)", true},
-		{"at < '9999-12-31T13:00:00'", true},
-		{"CAST(ARRAY[at] AS Array(TIMESTAMP('UTC'))) IS NOT NULL", false},
-		{"CAST(ARRAY[at] AS JSON) IS NOT NULL", true},
-		{"CAST(STRUCT(n AS a, at AS b) AS JSON) IS NOT NULL", true},
-		{"CAST(MAP['k' => at] AS JSON) IS NOT NULL", true},
-		{"json_object('k', ARRAY[at]) IS NOT NULL", true},
-		{"has(ARRAY[at, '2026-01-01T00:00:00'], other)", false},
-		{"has(ARRAY[at], other)", false},
-		{"CAST(ARRAY[CAST(at AS TIMESTAMP('UTC'))] AS JSON) IS NOT NULL", false},
-		{"CAST(ARRAY[other] AS JSON) IS NOT NULL", false},
-		{"at = CAST('2026-01-01T00:00:00' AS TIMESTAMP)", false},
-		{"at < other", false},
-		{"at = other", false},
-		{"at + INTERVAL '1 day' > other", false},
-		{"at - other < INTERVAL '1 day'", false},
-		{"at > '2026-01-01T00:00:00+09:00'", false},
-		{"at > TIMESTAMP '2026-01-01T00:00:00Z'", false},
-		{"date_trunc('day', at, 'UTC') > other", false},
-		{"date_part('hour', at, 'Asia/Tokyo') < 20", false},
-		{"CAST(CAST(at AS TIMESTAMP('UTC')) AS STRING) <> ''", false},
-		{"CAST(other AS STRING) <> ''", false},
-		{"other > '2026-01-01T00:00:00'", false},
-		{"CAST(COALESCE(at, other) AS STRING) <> ''", false},
-		{"time_bucket(INTERVAL '1 hour', at) > other", false},
-		{"json_object('k', n) IS NOT NULL", false},
-	} {
-		c := newDDL(t, fmt.Sprintf("CREATE TABLE t (%s, CONSTRAINT c CHECK (%s))", columns, tc.check))
-		_, err := c.alter(t, "ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP('America/New_York')")
-		if !tc.reads {
-			if err != nil {
-				t.Errorf("CHECK (%s): %v, want the change", tc.check, err)
-			}
-			continue
-		}
-		failsWith(t, "CHECK ("+tc.check+")", err, reasons.DependentsExist, map[string]string{"objectType": "CONSTRAINT", "objectName": "public.t.c"})
-	}
-	for _, tc := range []struct {
-		column, alter string
-		reads         bool
-	}{
-		{"g STRING AS (CAST(at AS STRING)) STORED", "at", true},
-		{"g TIMESTAMP AS (at + INTERVAL '1 hour') STORED", "at", false},
-		{"g TIMESTAMP('Asia/Tokyo') AS ('2026-01-01T00:00:00') STORED", "g", true},
-		{"g TIMESTAMP('Asia/Tokyo') AS (other) STORED", "g", false},
-		{"g STRING AS (CAST(other AS STRING)) STORED", "other", true},
-		{"g JSON AS (CAST(ARRAY[at] AS JSON)) STORED", "at", true},
-		{"g Array(TIMESTAMP('Asia/Tokyo')) AS (ARRAY[at, '2026-01-01T00:00:00']) STORED", "at", false},
-	} {
-		c := newDDL(t, fmt.Sprintf("CREATE TABLE t (%s, %s)", columns, tc.column))
-		_, err := c.alter(t, fmt.Sprintf("ALTER TABLE t ALTER COLUMN %s SET DATA TYPE TIMESTAMP('America/New_York')", tc.alter))
-		if !tc.reads {
-			if err != nil {
-				t.Errorf("%s: %v, want the change", tc.column, err)
-			}
-			continue
-		}
-		failsWith(t, tc.column, err, reasons.DependentsExist, map[string]string{"objectType": "COLUMN", "objectName": "public.t.g"})
 	}
 }
 

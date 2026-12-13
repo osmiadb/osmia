@@ -13,7 +13,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // nominalTable builds a catalog table containing nominal columns for all 11
@@ -25,11 +24,6 @@ func nominalTable(t *testing.T) *catalog.Table {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zTokyo, err := timeval.LoadZone("Asia/Tokyo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tsTokyo := types.TimestampIn(zTokyo)
 	nom := func(id uint64, name string, base types.Type) types.Type {
 		return types.NominalOf(types.NominalTarget{ID: id, Schema: "public", Name: name}, base)
 	}
@@ -43,9 +37,12 @@ func nominalTable(t *testing.T) *catalog.Table {
 	nBytes := nom(108, "token", types.Of(types.Bytes))
 	nUUID := nom(109, "acct_id", types.Of(types.UUID))
 	nUUID2 := nom(110, "org_id", types.Of(types.UUID))
-	nTs := nom(111, "created_at", tsTokyo)
+	nTs := nom(111, "created_at", types.Of(types.Timestamp))
 	nDate := nom(112, "birth_date", types.Of(types.Date))
 	nIv := nom(113, "ttl", types.Of(types.Interval))
+	nTs2 := nom(114, "updated_at", types.Of(types.Timestamp))
+	nDate2 := nom(115, "due_date", types.Of(types.Date))
+	nZone := nom(116, "zone_name", types.Of(types.String))
 
 	nullInt, err := types.NullableOf(nInt)
 	if err != nil {
@@ -79,9 +76,13 @@ func nominalTable(t *testing.T) *catalog.Table {
 		{Name: "og", Type: nUUID2},
 		{Name: "raw_u", Type: types.Of(types.UUID)},
 		{Name: "ts", Type: nTs},
-		{Name: "raw_ts", Type: tsTokyo},
+		{Name: "raw_ts", Type: types.Of(types.Timestamp)},
 		{Name: "bd", Type: nDate},
 		{Name: "tl", Type: nIv},
+		{Name: "ts2", Type: nTs2},
+		{Name: "bd2", Type: nDate2},
+		{Name: "wtz", Type: nZone},
+		{Name: "raw_d", Type: types.Of(types.Date)},
 	} {
 		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatal(err)
@@ -116,8 +117,8 @@ func TestNominalExpressionRulesAccepted(t *testing.T) {
 		{"SELECT tk FROM t WHERE tk = X'deadbeef'", "public.token", ""},
 		{"SELECT ac FROM t WHERE ac = UUID '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "public.acct_id", ""},
 		{"SELECT ac FROM t WHERE ac = '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "public.acct_id", ""},
-		{"SELECT ts FROM t WHERE ts = TIMESTAMP '2026-01-15T09:00:00'", "public.created_at", ""},
-		{"SELECT ts FROM t WHERE ts = '2026-01-15T09:00:00'", "public.created_at", ""},
+		{"SELECT ts FROM t WHERE ts = TIMESTAMP '2026-01-15T09:00:00+09:00'", "public.created_at", ""},
+		{"SELECT ts FROM t WHERE ts = '2026-01-15T09:00:00Z'", "public.created_at", ""},
 		{"SELECT bd FROM t WHERE bd = DATE '2026-01-15'", "public.birth_date", ""},
 		{"SELECT bd FROM t WHERE bd = '2026-01-15'", "public.birth_date", ""},
 		{"SELECT tl FROM t WHERE tl = INTERVAL '1 hour'", "public.ttl", ""},
@@ -145,11 +146,51 @@ func TestNominalExpressionRulesAccepted(t *testing.T) {
 		{"SELECT MAX(em) AS v FROM t", "Nullable(public.email)", ""},
 		{"SELECT MIN(ts) AS v FROM t", "Nullable(public.created_at)", ""},
 
-		// TIMESTAMP nominal +/- INTERVAL returns the same TIMESTAMP nominal type.
+		// A nominal TIMESTAMP or DATE +/- an INTERVAL, of a nominal type or
+		// not, keeps its nominal type. The difference of two values of one
+		// nominal type has the type of the difference of its base type.
 		{"SELECT ts + INTERVAL '1 hour' AS v FROM t", "public.created_at", ""},
 		{"SELECT ts - INTERVAL '30 minutes' AS v FROM t", "public.created_at", ""},
 		{"SELECT ts + $p1 AS v FROM t", "Nullable(public.created_at)", "Nullable(INTERVAL)"},
-		{"SELECT ts - $p1 AS v FROM t", "Nullable(public.created_at)", "Nullable(INTERVAL)"},
+		{"SELECT ts + tl AS v FROM t", "public.created_at", ""},
+		{"SELECT raw_ts - tl AS v FROM t", "TIMESTAMP", ""},
+		{"SELECT ts - ts AS v FROM t", "INTERVAL", ""},
+		{"SELECT bd + INTERVAL '1 day' AS v FROM t", "public.birth_date", ""},
+		{"SELECT bd - tl AS v FROM t", "public.birth_date", ""},
+		{"SELECT bd + $p1 AS v FROM t", "Nullable(public.birth_date)", "Nullable(INTERVAL)"},
+		{"SELECT bd - bd AS v FROM t", "INT64", ""},
+
+		// The functions of strings and of times take a nominal type over the
+		// base type of a parameter. Those that round or move a TIMESTAMP or
+		// a DATE keep its nominal type. The others give their base type.
+		{"SELECT date_trunc('day', ts, 'Asia/Tokyo') AS v FROM t", "public.created_at", ""},
+		{"SELECT date_trunc('day', ts, wtz) AS v FROM t", "public.created_at", ""},
+		{"SELECT date_trunc('month', bd) AS v FROM t", "public.birth_date", ""},
+		{"SELECT date_trunc('month', raw_d) AS v FROM t", "DATE", ""},
+		{"SELECT add_months(bd, 1) AS v FROM t", "public.birth_date", ""},
+		{"SELECT add_months(raw_d, -1) AS v FROM t", "DATE", ""},
+		{"SELECT time_bucket(INTERVAL '1 hour', ts) AS v FROM t", "public.created_at", ""},
+		{"SELECT time_bucket(tl, ts, ts) AS v FROM t", "public.created_at", ""},
+		{"SELECT time_bucket(INTERVAL '1 hour', ts, TIMESTAMP '2026-01-01T00:00:00Z') AS v FROM t", "public.created_at", ""},
+		{"SELECT time_bucket(INTERVAL '1 hour', raw_ts) AS v FROM t", "TIMESTAMP", ""},
+		{"SELECT to_date(ts, wtz) AS v FROM t", "DATE", ""},
+		{"SELECT to_timestamp(bd, 'UTC') AS v FROM t", "TIMESTAMP", ""},
+		{"SELECT to_timestamp('2026-12-11', 'Asia/Tokyo') AS v", "TIMESTAMP", ""},
+		{"SELECT parse_timestamp(em, wtz) AS v FROM t", "TIMESTAMP", ""},
+		{"SELECT date_part('dow', ts, wtz) AS v FROM t", "INT64", ""},
+		{"SELECT date_part('day', bd) AS v FROM t", "INT64", ""},
+		{"SELECT lower(em) AS v FROM t", "STRING", ""},
+		{"SELECT upper(wtz) AS v FROM t", "STRING", ""},
+		{"SELECT trim(em) AS v FROM t", "STRING", ""},
+		{"SELECT substring(em, 1, 2) AS v FROM t", "STRING", ""},
+		{"SELECT char_length(em) AS v FROM t", "INT64", ""},
+		{"SELECT byte_length(tk) AS v FROM t", "INT64", ""},
+
+		// A parameter of such a function unifies with the nominal type of
+		// another place, in either order.
+		{"SELECT ts FROM t WHERE wtz = $p1 AND raw_ts >= to_timestamp($p2, $p1)", "public.created_at", "Nullable(public.zone_name)"},
+		{"SELECT ts FROM t WHERE raw_ts >= to_timestamp(bd, $p1) AND $p1 = wtz", "public.created_at", "Nullable(public.zone_name)"},
+		{"SELECT to_timestamp($p1, 'UTC') AS v", "Nullable(TIMESTAMP)", "Nullable(DATE)"},
 
 		// CASE, COALESCE, NULLIF, ARRAY[], IN with nominal values and base literals.
 		{"SELECT COALESCE(nid, 99) AS v FROM t", "public.order_id", ""},
@@ -225,20 +266,37 @@ func TestNominalExpressionRulesRejected(t *testing.T) {
 		"SELECT -id FROM t",
 		"SELECT sc * 2.0 FROM t",
 		"SELECT am + 1.00 FROM t",
-		"SELECT ts - ts FROM t",
-		"SELECT ts + tl FROM t",
-		"SELECT bd + INTERVAL '1 day' FROM t",
-		"SELECT bd - bd FROM t",
+		"SELECT ts - ts2 FROM t",
+		"SELECT ts - raw_ts FROM t",
+		"SELECT raw_ts - ts FROM t",
+		"SELECT bd - bd2 FROM t",
+		"SELECT bd - raw_d FROM t",
+		"SELECT ts + ts FROM t",
+		"SELECT ts - $p1 FROM t",
+		"SELECT bd - $p1 FROM t",
+		"SELECT ts * 2 FROM t",
 		"SELECT tl * 2 FROM t",
 		"SELECT tl + tl FROM t",
 		"SELECT em || 'x' FROM t",
 		"SELECT tk || X'00' FROM t",
 		"SELECT em LIKE 'a%' FROM t",
-		"SELECT lower(em) FROM t",
 		"SELECT abs(id) FROM t",
+		"SELECT round(am, 1) FROM t",
+		"SELECT round_half_even(sc, 1) FROM t",
+		"SELECT json_value(JSON '{}', em) FROM t",
 		"SELECT sum(id) FROM t",
 		"SELECT avg(id) FROM t",
 		"SELECT date_trunc('day', ts) FROM t",
+		"SELECT date_trunc('day', bd, 'UTC') FROM t",
+		"SELECT time_bucket(INTERVAL '1 hour', ts, ts2) FROM t",
+		"SELECT time_bucket(INTERVAL '1 hour', raw_ts, ts) FROM t",
+		"SELECT to_date(ts, id) FROM t",
+
+		// A parameter of a function that takes no nominal type does not
+		// unify with one.
+		"SELECT id FROM t WHERE em = $p1 AND json_value(JSON '{}', $p1) IS NULL",
+		"SELECT id FROM t WHERE json_value(JSON '{}', $p1) IS NULL AND em = $p1",
+		"SELECT id FROM t WHERE wtz = $p1 AND raw_s = $p1",
 		"SELECT NOT fl FROM t",
 		"SELECT id FROM t WHERE fl",
 	} {

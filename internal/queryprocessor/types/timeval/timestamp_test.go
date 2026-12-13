@@ -31,140 +31,101 @@ func TestTimestampRange(t *testing.T) {
 
 func TestFormatTimestamp(t *testing.T) {
 	tests := []struct {
-		instant, zone, want string
+		instant, want string
 	}{
-		{"2026-01-15T00:00:00Z", "", "2026-01-15T00:00:00.000000Z"},
-		{"2026-01-15T00:00:00Z", "Asia/Tokyo", "2026-01-15T09:00:00.000000+09:00"},
-		{"2026-01-15T00:00:00.123456Z", "America/New_York", "2026-01-14T19:00:00.123456-05:00"},
-		{"2026-07-15T00:00:00Z", "America/New_York", "2026-07-14T20:00:00.000000-04:00"},
-		{"2026-01-15T00:00:00Z", "Europe/London", "2026-01-15T00:00:00.000000+00:00"},
-		{"2026-01-15T00:00:00Z", "UTC", "2026-01-15T00:00:00.000000+00:00"},
-		{"2026-01-15T00:00:00Z", "Asia/Kathmandu", "2026-01-15T05:45:00.000000+05:45"},
-		{"1969-12-31T23:59:59.999999Z", "", "1969-12-31T23:59:59.999999Z"},
-		{"0001-01-01T00:00:00Z", "", "0001-01-01T00:00:00.000000Z"},
-		{"9999-12-31T23:59:59.999999Z", "", "9999-12-31T23:59:59.999999Z"},
-		// An offset with seconds is cut to whole minutes toward 0: Monrovia
-		// was -0:44:30, and Amsterdam was +0:19:32.
-		{"1950-06-01T12:00:00Z", "Africa/Monrovia", "1950-06-01T11:16:00.000000-00:44"},
-		{"1930-01-01T12:00:00Z", "Europe/Amsterdam", "1930-01-01T12:19:00.000000+00:19"},
-		// The local mean time of New York at the start of the range was
-		// -4:56:02. Its clock read a time of the year 0.
-		{"0001-01-01T00:00:00Z", "America/New_York", "0000-12-31T19:04:00.000000-04:56"},
-		// A clock ahead of UTC reads a time of the year 10000 at the end of
-		// the range.
-		{"9999-12-31T23:59:59.999999Z", "Asia/Tokyo", "10000-01-01T08:59:59.999999+09:00"},
-		{"9999-12-31T23:59:59.999999Z", "Pacific/Kiritimati", "10000-01-01T13:59:59.999999+14:00"},
-		{"9999-12-31T14:59:59.999999Z", "Asia/Tokyo", "9999-12-31T23:59:59.999999+09:00"},
-		{"9999-12-31T15:00:00Z", "Asia/Tokyo", "10000-01-01T00:00:00.000000+09:00"},
+		{"2026-01-15T00:00:00Z", "2026-01-15T00:00:00.000000Z"},
+		{"2026-01-15T09:00:00+09:00", "2026-01-15T00:00:00.000000Z"},
+		{"2026-01-15T00:00:00.123456Z", "2026-01-15T00:00:00.123456Z"},
+		{"1969-12-31T23:59:59.999999Z", "1969-12-31T23:59:59.999999Z"},
+		{"0001-01-01T00:00:00Z", "0001-01-01T00:00:00.000000Z"},
+		{"0099-03-01T00:00:00Z", "0099-03-01T00:00:00.000000Z"},
+		{"9999-12-31T23:59:59.999999Z", "9999-12-31T23:59:59.999999Z"},
 	}
 	for _, tt := range tests {
-		if got := timestamp(t, tt.instant).Format(zone(t, tt.zone)); got != tt.want {
-			t.Errorf("Format(%s, %q) = %s, want %s", tt.instant, tt.zone, got, tt.want)
+		if got := timestamp(t, tt.instant).Format(); got != tt.want {
+			t.Errorf("Format(%s) = %s, want %s", tt.instant, got, tt.want)
 		}
 	}
 }
 
 func TestParseTimestamp(t *testing.T) {
 	tests := []struct {
-		text, zone string
+		text string
 		// want is the instant, or the reason of the error.
 		want string
 	}{
-		{"2026-01-15T09:00:00+09:00", "", "2026-01-15T00:00:00Z"},
-		{"2026-01-15T00:00:00Z", "", "2026-01-15T00:00:00Z"},
-		{"2026-01-15 00:00:00Z", "", "2026-01-15T00:00:00Z"},
-		{"2026-01-15T00:00:00-00:00", "", "2026-01-15T00:00:00Z"},
-		{"2026-01-15T00:00:00+23:59", "", "2026-01-14T00:01:00Z"},
-		{"2026-01-15T00:00:00-23:59", "", "2026-01-15T23:59:00Z"},
-		{"2026-01-15T00:00:00.5Z", "", "2026-01-15T00:00:00.5Z"},
-		{"2026-01-15T00:00:00.123456Z", "", "2026-01-15T00:00:00.123456Z"},
+		{"2026-01-15T09:00:00+09:00", "2026-01-15T00:00:00Z"},
+		{"2026-01-15T00:00:00Z", "2026-01-15T00:00:00Z"},
+		{"2026-01-15 00:00:00Z", "2026-01-15T00:00:00Z"},
+		{"2026-01-15T00:00:00-00:00", "2026-01-15T00:00:00Z"},
+		{"2026-01-15T00:00:00+23:59", "2026-01-14T00:01:00Z"},
+		{"2026-01-15T00:00:00-23:59", "2026-01-15T23:59:00Z"},
+		{"2026-01-15T00:00:00.5Z", "2026-01-15T00:00:00.5Z"},
+		{"2026-01-15T00:00:00.123456Z", "2026-01-15T00:00:00.123456Z"},
 		// The digits after the 6th are cut, toward the past.
-		{"2026-01-15T00:00:00.123456789Z", "", "2026-01-15T00:00:00.123456Z"},
-		{"1969-12-31T23:59:59.9999999Z", "", "1969-12-31T23:59:59.999999Z"},
-		{"2026-01-15T00:00:00.000000000Z", "", "2026-01-15T00:00:00Z"},
-		// A zone reads a text without an offset on its clock. A text with
-		// an offset is the same instant in every zone.
-		{"2026-01-15T09:00:00", "Asia/Tokyo", "2026-01-15T00:00:00Z"},
-		{"2026-01-15T09:00:00Z", "Asia/Tokyo", "2026-01-15T09:00:00Z"},
-		{"2024-03-10T01:59:59.999999", "America/New_York", "2024-03-10T06:59:59.999999Z"},
-		{"2024-03-10T03:00:00", "America/New_York", "2024-03-10T07:00:00Z"},
-		{"2024-03-10T02:00:00", "America/New_York", "INVALID_VALUE"},
-		{"2024-03-10T02:59:59.999999", "America/New_York", "INVALID_VALUE"},
-		{"2024-11-03T01:00:00", "America/New_York", "INVALID_VALUE"},
-		{"2024-11-03T01:59:59", "America/New_York", "INVALID_VALUE"},
-		{"2024-11-03T01:00:00-04:00", "America/New_York", "2024-11-03T05:00:00Z"},
-		{"2024-11-03T01:00:00-05:00", "America/New_York", "2024-11-03T06:00:00Z"},
-		{"2024-11-03T00:59:59", "America/New_York", "2024-11-03T04:59:59Z"},
-		{"2024-11-03T02:00:00", "America/New_York", "2024-11-03T07:00:00Z"},
-		{"2011-12-30T12:00:00", "Pacific/Apia", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00", "", "INVALID_VALUE"},
-		// The ends of the range, and the year 10000 that a clock ahead of
-		// UTC reads.
-		{"0001-01-01T00:00:00Z", "", "0001-01-01T00:00:00Z"},
-		{"0000-12-31T23:59:59.999999Z", "", "VALUE_OUT_OF_RANGE"},
-		{"0000-12-31T23:00:00-01:00", "", "0001-01-01T00:00:00Z"},
-		{"0001-01-01T00:59:59+01:00", "", "VALUE_OUT_OF_RANGE"},
-		// A text without an offset is a time on the clock of the zone, whose
-		// offset was -4:56:02.
-		{"0000-12-31T19:03:58", "America/New_York", "0001-01-01T00:00:00Z"},
-		{"0000-12-31T19:03:57.999999", "America/New_York", "VALUE_OUT_OF_RANGE"},
-		{"0000-12-31T19:04:00-04:56", "America/New_York", "0001-01-01T00:00:00Z"},
-		{"9999-12-31T23:59:59.999999Z", "", "9999-12-31T23:59:59.999999Z"},
-		{"10000-01-01T00:00:00Z", "", "VALUE_OUT_OF_RANGE"},
-		{"10000-01-01T08:59:59.999999+09:00", "", "9999-12-31T23:59:59.999999Z"},
-		{"10000-01-01T09:00:00+09:00", "", "VALUE_OUT_OF_RANGE"},
-		{"10000-01-01T08:59:59.999999", "Asia/Tokyo", "9999-12-31T23:59:59.999999Z"},
-		{"10000-01-01T09:00:00", "Asia/Tokyo", "VALUE_OUT_OF_RANGE"},
-		{"10000-01-01T13:59:59.999999+14:00", "", "9999-12-31T23:59:59.999999Z"},
-		{"99999-12-31T23:59:59Z", "", "VALUE_OUT_OF_RANGE"},
-		{"09999-12-31T23:59:59Z", "", "INVALID_VALUE"},
-		{"100000-01-01T00:00:00Z", "", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00.123456789Z", "2026-01-15T00:00:00.123456Z"},
+		{"1969-12-31T23:59:59.9999999Z", "1969-12-31T23:59:59.999999Z"},
+		{"2026-01-15T00:00:00.000000000Z", "2026-01-15T00:00:00Z"},
+		// The text must have its offset.
+		{"2026-01-15T00:00:00", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00.5", "INVALID_VALUE"},
+		// The ends of the range.
+		{"0001-01-01T00:00:00Z", "0001-01-01T00:00:00Z"},
+		{"0000-12-31T23:59:59.999999Z", "VALUE_OUT_OF_RANGE"},
+		{"0000-12-31T23:00:00-01:00", "0001-01-01T00:00:00Z"},
+		{"0001-01-01T00:59:59+01:00", "VALUE_OUT_OF_RANGE"},
+		{"9999-12-31T23:59:59.999999Z", "9999-12-31T23:59:59.999999Z"},
+		{"9999-12-31T23:59:59.999999-00:01", "VALUE_OUT_OF_RANGE"},
+		// The year has 4 digits.
+		{"10000-01-01T08:59:59.999999+09:00", "INVALID_VALUE"},
+		{"99999-12-31T23:59:59Z", "INVALID_VALUE"},
+		{"09999-12-31T23:59:59Z", "INVALID_VALUE"},
 		// The form.
-		{"", "", "INVALID_VALUE"},
-		{"2026-01-15", "", "INVALID_VALUE"},
-		{"2026-01-15T", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00Z", "", "INVALID_VALUE"},
-		{"2026-01-15t00:00:00Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00z", "", "INVALID_VALUE"},
-		{"2026-01-15  00:00:00Z", "", "INVALID_VALUE"},
-		{" 2026-01-15T00:00:00Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00Z ", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00ZZ", "", "INVALID_VALUE"},
-		{"2026-1-15T00:00:00Z", "", "INVALID_VALUE"},
-		{"2026/01/15T00:00:00Z", "", "INVALID_VALUE"},
-		{"+2026-01-15T00:00:00Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00.Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00.1234567890Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00,5Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00+09", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00+0900", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00+09:00:00", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00+24:00", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00+09:60", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00 +09:00", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:00UTC", "", "INVALID_VALUE"},
-		{"2026-13-15T00:00:00Z", "", "INVALID_VALUE"},
-		{"2026-00-15T00:00:00Z", "", "INVALID_VALUE"},
-		{"2026-02-29T00:00:00Z", "", "INVALID_VALUE"},
-		{"2024-02-29T00:00:00Z", "", "2024-02-29T00:00:00Z"},
-		{"2026-04-31T00:00:00Z", "", "INVALID_VALUE"},
-		{"2026-01-00T00:00:00Z", "", "INVALID_VALUE"},
-		{"2026-01-15T24:00:00Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:60:00Z", "", "INVALID_VALUE"},
-		{"2026-01-15T23:59:60Z", "", "INVALID_VALUE"},
-		{"2026-01-15T00:00:61Z", "", "INVALID_VALUE"},
-		{"２０２６-01-15T00:00:00Z", "", "INVALID_VALUE"},
+		{"", "INVALID_VALUE"},
+		{"2026-01-15", "INVALID_VALUE"},
+		{"2026-01-15T", "INVALID_VALUE"},
+		{"2026-01-15T00:00Z", "INVALID_VALUE"},
+		{"2026-01-15t00:00:00Z", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00z", "INVALID_VALUE"},
+		{"2026-01-15  00:00:00Z", "INVALID_VALUE"},
+		{" 2026-01-15T00:00:00Z", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00Z ", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00ZZ", "INVALID_VALUE"},
+		{"2026-1-15T00:00:00Z", "INVALID_VALUE"},
+		{"2026/01/15T00:00:00Z", "INVALID_VALUE"},
+		{"+2026-01-15T00:00:00Z", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00.Z", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00.1234567890Z", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00,5Z", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00+09", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00+0900", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00+09:00:00", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00+24:00", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00+09:60", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00 +09:00", "INVALID_VALUE"},
+		{"2026-01-15T00:00:00UTC", "INVALID_VALUE"},
+		{"2026-13-15T00:00:00Z", "INVALID_VALUE"},
+		{"2026-00-15T00:00:00Z", "INVALID_VALUE"},
+		{"2026-02-29T00:00:00Z", "INVALID_VALUE"},
+		{"2024-02-29T00:00:00Z", "2024-02-29T00:00:00Z"},
+		{"2026-04-31T00:00:00Z", "INVALID_VALUE"},
+		{"2026-01-00T00:00:00Z", "INVALID_VALUE"},
+		{"2026-01-15T24:00:00Z", "INVALID_VALUE"},
+		{"2026-01-15T00:60:00Z", "INVALID_VALUE"},
+		{"2026-01-15T23:59:60Z", "INVALID_VALUE"},
+		{"2026-01-15T00:00:61Z", "INVALID_VALUE"},
+		{"２０２６-01-15T00:00:00Z", "INVALID_VALUE"},
 	}
 	for _, tt := range tests {
-		got, err := ParseTimestamp(tt.text, zone(t, tt.zone))
+		got, err := ParseTimestamp(tt.text)
 		if isReason(tt.want) {
 			if reason(err) != tt.want {
-				t.Errorf("ParseTimestamp(%q, %q) = %d, %v, want %s", tt.text, tt.zone, got.Micros(), err, tt.want)
+				t.Errorf("ParseTimestamp(%q) = %d, %v, want %s", tt.text, got.Micros(), err, tt.want)
 			}
 			continue
 		}
 		if err != nil || got.Micros() != micros(t, tt.want) {
-			t.Errorf("ParseTimestamp(%q, %q) = %d, %v, want %s", tt.text, tt.zone, got.Micros(), err, tt.want)
+			t.Errorf("ParseTimestamp(%q) = %d, %v, want %s", tt.text, got.Micros(), err, tt.want)
 		}
 	}
 }
@@ -187,14 +148,14 @@ func TestParseTimestampReadsTheExamplesOfRFC3339(t *testing.T) {
 			t.Fatalf("the line %q has no tab", line)
 		}
 		n++
-		got, err := ParseTimestamp(text, Zone{})
+		got, err := ParseTimestamp(text)
 		if err != nil {
 			if reason(err) != want {
 				t.Errorf("ParseTimestamp(%q) failed with %v, want %s", text, err, want)
 			}
 			continue
 		}
-		if s := got.Format(Zone{}); s != want {
+		if s := got.Format(); s != want {
 			t.Errorf("ParseTimestamp(%q) = %s, want %s", text, s, want)
 		}
 	}
@@ -203,36 +164,20 @@ func TestParseTimestampReadsTheExamplesOfRFC3339(t *testing.T) {
 	}
 }
 
-// roundTripZones are zones with offsets of every kind: none, ahead of and
-// behind UTC, daylight saving time, offsets of 30 and 45 minutes, offsets
-// with seconds, a skipped day, and the largest offsets.
-var roundTripZones = []string{
-	"", "UTC", "Asia/Tokyo", "America/New_York", "Europe/London",
-	"Australia/Lord_Howe", "Asia/Kathmandu", "Pacific/Chatham",
-	"Africa/Monrovia", "Europe/Amsterdam", "Pacific/Apia",
-	"Pacific/Kiritimati", "Pacific/Pago_Pago", "America/St_Johns",
-	"Asia/Manila",
-}
-
 // TestFormatThenParseTimestamp checks that the text of an instant names the
-// instant, in each zone, for random instants and the ends of the range.
+// instant, for random instants and the ends of the range.
 func TestFormatThenParseTimestamp(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	instants := []int64{minMicros, minMicros + 1, maxMicros - 1, maxMicros, -1, 0, 1}
 	for range 2000 {
 		instants = append(instants, minMicros+r.Int64N(maxMicros-minMicros+1))
-		// Instants near 1970, where the zones change often.
-		instants = append(instants, r.Int64N(4e18/1000)-2e18/1000)
 	}
-	for _, name := range roundTripZones {
-		z := zone(t, name)
-		for _, m := range instants {
-			ts, _ := TimestampFromMicros(m)
-			text := ts.Format(z)
-			got, err := ParseTimestamp(text, z)
-			if err != nil || got != ts {
-				t.Errorf("ParseTimestamp(%q, %q) = %d, %v, want %d", text, name, got.Micros(), err, m)
-			}
+	for _, m := range instants {
+		ts, _ := TimestampFromMicros(m)
+		text := ts.Format()
+		got, err := ParseTimestamp(text)
+		if err != nil || got != ts {
+			t.Errorf("ParseTimestamp(%q) = %d, %v, want %d", text, got.Micros(), err, m)
 		}
 	}
 }
@@ -310,18 +255,87 @@ func TestTimestampDate(t *testing.T) {
 
 func TestLoadZone(t *testing.T) {
 	z := zone(t, "Asia/Tokyo")
-	if name, ok := z.Name(); !ok || name != "Asia/Tokyo" {
-		t.Errorf("Name() = %q, %v, want Asia/Tokyo", name, ok)
-	}
 	if z != zone(t, "Asia/Tokyo") || z == zone(t, "Japan") || z == (Zone{}) {
 		t.Error("Zones are equal with == only when they have the same name")
-	}
-	if name, ok := (Zone{}).Name(); ok || name != "" {
-		t.Errorf("Name() of the zero Zone = %q, %v, want no name", name, ok)
 	}
 	for _, name := range []string{"", "Local", "asia/tokyo", "Asia/Tokyo ", "Mars/Olympus_Mons", "+09:00"} {
 		if _, err := LoadZone(name); reason(err) != "INVALID_VALUE" {
 			t.Errorf("LoadZone(%q) = %v, want INVALID_VALUE", name, err)
+		}
+	}
+}
+
+func TestParseLocal(t *testing.T) {
+	tests := []struct {
+		text, zone string
+		// want is the instant, or the reason of the error.
+		want string
+	}{
+		{"2026-12-11 12:00", "Asia/Tokyo", "2026-12-11T03:00:00Z"},
+		{" \t2026/1/5 9:00:00.5\r\n", "", "2026-01-05T09:00:00.5Z"},
+		{"2026-1-5", "Asia/Tokyo", "2026-01-04T15:00:00Z"},
+		{"2026-01-05t09:00Z", "Asia/Tokyo", "2026-01-05T09:00:00Z"},
+		{"2026-01-05   09:00 z", "Asia/Tokyo", "2026-01-05T09:00:00Z"},
+		{"2026-01-05T09:00+0900", "", "2026-01-05T00:00:00Z"},
+		{"2026-01-05T09:00+09", "", "2026-01-05T00:00:00Z"},
+		{"2026-01-05T09:00-09:30", "", "2026-01-05T18:30:00Z"},
+		{"2026-01-05 09:00:00.123456789", "", "2026-01-05T09:00:00.123456Z"},
+		// A text with an offset is the same instant in every zone.
+		{"2026-01-05T09:00:00+09:00", "America/New_York", "2026-01-05T00:00:00Z"},
+		// A time on the clock that it skips or reads twice.
+		{"2024-03-10 02:30", "America/New_York", "INVALID_VALUE"},
+		{"2024-11-03 01:30", "America/New_York", "INVALID_VALUE"},
+		{"2024-11-03 01:30-04:00", "America/New_York", "2024-11-03T05:30:00Z"},
+		{"2024-11-03 01:30-05:00", "America/New_York", "2024-11-03T06:30:00Z"},
+		// A date alone is the start of the day: the first instant of a day
+		// whose midnight the clock skips.
+		{"2018-11-04", "America/Sao_Paulo", "2018-11-04T03:00:00Z"},
+		{"2018-11-04 00:30", "America/Sao_Paulo", "INVALID_VALUE"},
+		{"2024-03-10", "America/Havana", "2024-03-10T05:00:00Z"},
+		// The local mean time of New York was -4:56:02.
+		{"0001-01-01 00:00", "America/New_York", "0001-01-01T04:56:02Z"},
+		// The ends of the range.
+		{"0001-01-01", "", "0001-01-01T00:00:00Z"},
+		{"0001-01-01", "Asia/Tokyo", "VALUE_OUT_OF_RANGE"},
+		{"0000-12-31 23:00-01:00", "", "0001-01-01T00:00:00Z"},
+		{"9999-12-31 23:59:59.999999", "Asia/Tokyo", "9999-12-31T14:59:59.999999Z"},
+		{"9999-12-31 23:59:59.999999", "America/New_York", "VALUE_OUT_OF_RANGE"},
+		{"2024-02-29", "", "2024-02-29T00:00:00Z"},
+		// The form.
+		{"", "", "INVALID_VALUE"},
+		{" \t", "", "INVALID_VALUE"},
+		{"2026/01-05", "", "INVALID_VALUE"},
+		{"2026-01-05+09:00", "", "INVALID_VALUE"},
+		{"2026-01-05 Z", "", "INVALID_VALUE"},
+		{"2026-01-05T", "", "INVALID_VALUE"},
+		{"26-01-05", "", "INVALID_VALUE"},
+		{"01/05/2026", "", "INVALID_VALUE"},
+		{"2026-01-05 09:00 PST", "", "INVALID_VALUE"},
+		{"2026-01-05 9:00:60", "", "INVALID_VALUE"},
+		{"2026-01-05 24:00", "", "INVALID_VALUE"},
+		{"2026-01-05 9:0", "", "INVALID_VALUE"},
+		{"2026-01-05 009:00", "", "INVALID_VALUE"},
+		{"2026-01-05 09:00:00.", "", "INVALID_VALUE"},
+		{"2026-01-05 09:00:00.1234567891", "", "INVALID_VALUE"},
+		{"2026-01-05 09:00+24:00", "", "INVALID_VALUE"},
+		{"2026-01-05 09:00+09:60", "", "INVALID_VALUE"},
+		{"2026-01-05 09:00+9", "", "INVALID_VALUE"},
+		{"2026-01-05 09:00Zx", "", "INVALID_VALUE"},
+		{"2026-001-05", "", "INVALID_VALUE"},
+		{"2026-13-05", "", "INVALID_VALUE"},
+		{"2026-02-29", "", "INVALID_VALUE"},
+		{"２０２６-01-05", "", "INVALID_VALUE"},
+	}
+	for _, tt := range tests {
+		got, err := ParseLocal(tt.text, zone(t, tt.zone))
+		if isReason(tt.want) {
+			if reason(err) != tt.want {
+				t.Errorf("ParseLocal(%q, %q) = %d, %v, want %s", tt.text, tt.zone, got.Micros(), err, tt.want)
+			}
+			continue
+		}
+		if err != nil || got.Micros() != micros(t, tt.want) {
+			t.Errorf("ParseLocal(%q, %q) = %d, %v, want %s", tt.text, tt.zone, got.Micros(), err, tt.want)
 		}
 	}
 }

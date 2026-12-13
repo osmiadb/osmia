@@ -138,7 +138,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		}
 		srcType := t.Columns[srcPos].Type.NonNull()
 		pkType := targetDef.Columns[pkPos].Type
-		if !sameType(srcType, pkType) {
+		if !srcType.Equal(pkType) {
 			return mismatch(ld.Columns[i].At, fmt.Sprintf("the column %s of the link %s of the table %s has the type %s, and the primary key column %s of %s has the type %s", t.Columns[srcPos].Name, name, full, srcType, targetDef.Columns[pkPos].Name, targetFull, pkType))
 		}
 	}

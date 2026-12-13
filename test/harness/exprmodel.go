@@ -345,9 +345,7 @@ func literal(e *syntax.Literal, want types.Type, neg bool) (outcome, error) {
 		//exhaustive:ignore
 		switch k := want.Kind(); k {
 		case types.Timestamp:
-			// In the place of a TIMESTAMP of a time zone, a time without an
-			// offset is a time on the clock of the zone.
-			t, err := timeval.ParseTimestamp(e.Text, want.Zone())
+			t, err := timeval.ParseTimestamp(e.Text)
 			if err != nil {
 				return outcome{}, notRunForm("the TIMESTAMP %q in the place of %s: %v", e.Text, want, err)
 			}
@@ -424,7 +422,7 @@ func typedLiteral(kind syntax.TypeKind, text string) (outcome, error) {
 		}
 		return give(UUIDValue(text), types.Of(types.UUID)), nil
 	case syntax.TypeTimestamp:
-		t, err := timeval.ParseTimestamp(text, timeval.Zone{})
+		t, err := timeval.ParseTimestamp(text)
 		if err != nil {
 			return outcome{}, notRunForm("the TIMESTAMP literal %q: %v", text, err)
 		}

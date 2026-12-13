@@ -60,7 +60,7 @@ func (d Date) Format() string { return string(d.AppendFormat(nil)) }
 // range of DATE.
 func ParseDate(s string) (Date, error) {
 	var c civil
-	_, f := scanDate(s, &c, false)
+	_, f := scanDate(s, &c)
 	if f == (fault{}) && len(s) > 10 {
 		f = fault{long, 10}
 	}

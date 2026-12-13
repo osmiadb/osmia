@@ -9,7 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/reservedwords"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // MaxDepth is the limit of the nesting of a type. Each Array, Map, and
@@ -49,8 +48,6 @@ type Type struct {
 	depth uint8
 	// precision and scale are the arguments of DECIMAL.
 	precision, scale uint8
-	// zone is the time zone of TIMESTAMP.
-	zone timeval.Zone
 	// elem is the type of the elements of an Array, and of the values of a
 	// Map. key is the type of the keys of a Map.
 	elem, key *Type
@@ -80,7 +77,7 @@ func (n NominalTarget) FullName() string {
 }
 
 // Of returns the type of the kind k: BOOL, INT64, UINT64, FLOAT64, STRING,
-// BYTES, UUID, TIMESTAMP without a time zone, DATE, INTERVAL, or JSON. It
+// BYTES, UUID, TIMESTAMP, DATE, INTERVAL, or JSON. It
 // panics for a kind that has arguments.
 func Of(k Kind) Type {
 	if !k.Valid() || k == Decimal || k == Nominal || k.Composite() {
@@ -101,10 +98,6 @@ func DecimalOf(precision, scale int) (Type, error) {
 	}
 	return Type{kind: Decimal, precision: uint8(precision), scale: uint8(scale)}, nil
 }
-
-// TimestampIn returns TIMESTAMP in the time zone z: TIMESTAMP('<z>'), or
-// TIMESTAMP for the zero Zone.
-func TimestampIn(z timeval.Zone) Type { return Type{kind: Timestamp, zone: z} }
 
 // CheckNullable returns nil when Nullable(inner) is a type. It returns
 // SQL_SYNTAX when inner is Nullable, an Array, or a Map: the DB has no such
@@ -278,10 +271,6 @@ func (t Type) NonNull() Type {
 func (t Type) Precision() int { return int(t.precision) }
 func (t Type) Scale() int     { return int(t.scale) }
 
-// Zone returns the time zone of TIMESTAMP: the zero Zone when the type has
-// no argument.
-func (t Type) Zone() timeval.Zone { return t.zone }
-
 // Elem returns the type of the elements of an Array. It panics when t is
 // not an Array.
 func (t Type) Elem() Type {
@@ -379,8 +368,7 @@ func (t Type) Complete() bool {
 // Equal reports whether t and u are the same type: the same kind, the same
 // Nullable, the same precision and scale of DECIMAL, the same nominal type,
 // and the same types in their parts, with the same names of the fields
-// in the same order. The time zone of TIMESTAMP and the IDs of the fields do
-// not count.
+// in the same order. The IDs of the fields do not count.
 func (t Type) Equal(u Type) bool {
 	if t.kind != u.kind || t.nullable != u.nullable || t.precision != u.precision || t.scale != u.scale {
 		return false
@@ -408,10 +396,9 @@ func (t Type) Equal(u Type) bool {
 }
 
 // Identical reports whether t and u are the same type, as Equal says, with
-// the same time zone in each TIMESTAMP and the same ID in each field of a
-// Struct: a value means the same in both.
+// the same ID in each field of a Struct: a value means the same in both.
 func (t Type) Identical(u Type) bool {
-	if t.kind != u.kind || t.nullable != u.nullable || t.precision != u.precision || t.scale != u.scale || t.zone != u.zone {
+	if t.kind != u.kind || t.nullable != u.nullable || t.precision != u.precision || t.scale != u.scale {
 		return false
 	}
 	// The other kinds have no part.
@@ -545,11 +532,6 @@ func (t Type) write(b *strings.Builder) {
 		b.WriteString("NULL")
 	case Decimal:
 		fmt.Fprintf(b, "DECIMAL(%d, %d)", t.precision, t.scale)
-	case Timestamp:
-		b.WriteString("TIMESTAMP")
-		if name, ok := t.zone.Name(); ok {
-			b.WriteString("('" + name + "')")
-		}
 	case Array:
 		b.WriteString("Array(")
 		t.elem.write(b)

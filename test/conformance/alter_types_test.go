@@ -39,13 +39,13 @@ func wantDependent(objectType, name string) failure {
 var unimplemented = failure{code: connect.CodeUnimplemented}
 
 // SET DATA TYPE ends at once for the changes that keep the stored values:
-// a column allows NULL, a DECIMAL gets more digits, a TIMESTAMP gets
-// another time zone, and a REF turns into the type of its key. The rows
-// keep their values, the index keeps finding them, the REF no longer checks
-// its values, and the target loses the link. A TIMESTAMP reads its instant
-// in the new zone. The changes stay after a restart. The other changes
-// fail with INVALID_REQUEST, and the changes that check the rows of a
-// table that exists need START JOB, which this server does not run.
+// a column allows NULL, and a DECIMAL gets more digits. The rows keep their
+// values, and the index keeps finding them. A link that the statement drops
+// no longer checks its values. The changes stay after a restart. The other
+// changes fail with INVALID_REQUEST, such as a TIMESTAMP that turns into a
+// DATE, and the changes that check the rows of a table that exists need
+// START JOB, which this server does not run. A TIMESTAMP has no time zone
+// to change: TIMESTAMP('<tz>') fails with SQL_SYNTAX.
 func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -56,23 +56,23 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE parents (id INT64, PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE t (id INT64, name STRING, d DECIMAL(5, 2), at TIMESTAMP('Asia/Tokyo'), p INT64, PRIMARY KEY (id), INDEX (name), LINK p_link (p) TO parents)"))
+				sqlStep("CREATE TABLE t (id INT64, name STRING, d DECIMAL(5, 2), at TIMESTAMP, p INT64, PRIMARY KEY (id), INDEX (name), LINK p_link (p) TO parents)"))
 			cl.batch(t, sqlStep("INSERT INTO parents (id) VALUES (1)"),
-				sqlStep("INSERT INTO t (id, name, d, at, p) VALUES (1, 'a', 123.45, '2026-01-15T09:00:00', 1)"))
+				sqlStep("INSERT INTO t (id, name, d, at, p) VALUES (1, 'a', 123.45, '2026-01-15T09:00:00+09:00', 1)"))
 			cl.fails(t, wantLinked("public.t.p_link"), sqlStep("DELETE FROM parents WHERE id = 1"))
 
 			cl.execDDL(t,
 				sqlStep("ALTER TABLE t ALTER COLUMN name SET DATA TYPE Nullable(STRING)"),
 				sqlStep("ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(10, 2)"),
-				sqlStep("ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP"),
+				sqlStep("ALTER TABLE t ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP)"),
 				sqlStep("ALTER TABLE t DROP LINK p_link"))
 			cl.batch(t, sqlStep("INSERT INTO t (id, name, d, at, p) VALUES (2, NULL, 12345678.12, '2026-01-15T00:00:00Z', 99)"),
 				sqlStep("DELETE FROM parents WHERE id = 1"))
 			check := func(cl *client) {
 				t.Helper()
-				cl.checkTypes(t, "t", "id", "INT64", "name", "Nullable(STRING)", "d", "DECIMAL(10, 2)", "at", "TIMESTAMP", "p", "INT64")
+				cl.checkTypes(t, "t", "id", "INT64", "name", "Nullable(STRING)", "d", "DECIMAL(10, 2)", "at", "Nullable(TIMESTAMP)", "p", "INT64")
 				cl.checkBoth(t, "SELECT id, name, d, CAST(at AS STRING) AS at, p FROM t", nil,
-					[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "Nullable(STRING)"}, {Name: "d", Type: "DECIMAL(10, 2)"}, {Name: "at", Type: "STRING"}, {Name: "p", Type: "INT64"}},
+					[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "Nullable(STRING)"}, {Name: "d", Type: "DECIMAL(10, 2)"}, {Name: "at", Type: "Nullable(STRING)"}, {Name: "p", Type: "INT64"}},
 					[]*osmiav1.Row{
 						values(int64Value(1), stringValue("a"), decimalValue("123.45"), stringValue("2026-01-15T00:00:00.000000Z"), int64Value(1)),
 						values(int64Value(2), nullValue(), decimalValue("12345678.12"), stringValue("2026-01-15T00:00:00.000000Z"), int64Value(99)),
@@ -94,6 +94,8 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(8, 2)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 3)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN p SET DATA TYPE STRING", invalidRequest},
+				{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE Nullable(DATE)", invalidRequest},
+				{"ALTER TABLE t ALTER COLUMN at SET DATA TYPE TIMESTAMP('Asia/Tokyo')", failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "53"}}},
 				{"START JOB ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)", invalidRequest},
 				{"ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", invalidRequest},
 				{"START JOB ALTER TABLE t ALTER COLUMN name SET DATA TYPE STRING", unimplemented},
@@ -109,7 +111,7 @@ func TestSetDataTypeChangesAColumnWithItsRows(t *testing.T) {
 				cl.execDDLFails(t, tc.want, sqlStep(tc.sql))
 			}
 			cl.execDDLFails(t, invalidRequest, sqlStep("ALTER TABLE t ALTER COLUMN d SET DATA TYPE DECIMAL(12, 2)"), sqlStep("ALTER TABLE t ALTER COLUMN id SET DATA TYPE Nullable(INT64)"))
-			cl.checkTypes(t, "t", "id", "INT64", "name", "Nullable(STRING)", "d", "DECIMAL(10, 2)", "at", "TIMESTAMP", "p", "INT64")
+			cl.checkTypes(t, "t", "id", "INT64", "name", "Nullable(STRING)", "d", "DECIMAL(10, 2)", "at", "Nullable(TIMESTAMP)", "p", "INT64")
 		},
 	})
 }
@@ -137,48 +139,6 @@ func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
 			cl.execDDL(t, sqlStep("ALTER TABLE kids DROP LINK parent_link"),
 				sqlStep("ALTER TABLE parents ALTER COLUMN id SET DATA TYPE DECIMAL(10, 2)"))
 			cl.checkTypes(t, "parents", "id", "DECIMAL(10, 2)")
-		},
-	})
-}
-
-// The time zone of a TIMESTAMP column stays while a generated column or a
-// CHECK constraint reads it: a CAST to STRING, or a text without an offset
-// in a comparison, fails the change with DEPENDENTS_EXIST that names it.
-// The operations of instants alone, such as a comparison of two columns and
-// INTERVAL, let it change, and so does a reader turned into a column that a
-// statement writes in the same transaction. The rows keep their instants,
-// and read them in the new zone.
-func TestATimeZoneChangeFailsWhileAnExpressionReadsTheZone(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entry:  AllEntryPoints(),
-		config: AllConfigs(),
-		send:   EachSendMode(),
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(`CREATE TABLE events (
-				id INT64,
-				at TIMESTAMP('Asia/Tokyo'),
-				ends TIMESTAMP('Asia/Tokyo'),
-				label STRING AS (CAST(at AS STRING)) STORED,
-				later TIMESTAMP AS (at + INTERVAL '1 hour') STORED,
-				PRIMARY KEY (id),
-				CONSTRAINT ordered CHECK (at <= ends),
-				CONSTRAINT recent CHECK (ends > '2026-01-01T00:00:00')
-			)`))
-			cl.batch(t, sqlStep("INSERT INTO events (id, at, ends) VALUES (1, '2026-01-15T09:00:00', '2026-01-15T10:00:00')"))
-			cl.execDDLFails(t, wantDependent("COLUMN", "public.events.label"), sqlStep("ALTER TABLE events ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/Paris')"))
-			cl.execDDLFails(t, wantDependent("CONSTRAINT", "public.events.recent"), sqlStep("ALTER TABLE events ALTER COLUMN ends SET DATA TYPE TIMESTAMP('Europe/Paris')"))
-			cl.execDDL(t, sqlStep("ALTER TABLE events ALTER COLUMN label DROP EXPRESSION"), sqlStep("ALTER TABLE events ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/Paris')"))
-			cl.batch(t, sqlStep("INSERT INTO events (id, at, ends, label) VALUES (2, '2026-01-15T01:00:00', '2026-01-15T10:00:00', 'b')"))
-			cl.checkBoth(t, "SELECT id, label, CAST(at AS STRING) AS at, CAST(later AS STRING) AS later FROM events", nil,
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "label", Type: "STRING"}, {Name: "at", Type: "STRING"}, {Name: "later", Type: "STRING"}},
-				[]*osmiav1.Row{
-					values(int64Value(1), stringValue("2026-01-15T09:00:00.000000+09:00"), stringValue("2026-01-15T01:00:00.000000+01:00"), stringValue("2026-01-15T01:00:00.000000Z")),
-					values(int64Value(2), stringValue("b"), stringValue("2026-01-15T01:00:00.000000+01:00"), stringValue("2026-01-15T01:00:00.000000Z")),
-				}, true)
-			cl.fails(t, wantCheckViolation("public.events", "ordered"), sqlStep("UPDATE events SET at = '2026-01-15T03:00:00' WHERE id = 2"))
 		},
 	})
 }
@@ -363,16 +323,16 @@ func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE p (id INT64, PRIMARY KEY (id))"),
-				sqlStep(`CREATE TABLE d (k DECIMAL(5, 2), u DECIMAL(5, 2), x DECIMAL(5, 2), at TIMESTAMP('Asia/Tokyo'), ua TIMESTAMP('Asia/Tokyo'),
+				sqlStep(`CREATE TABLE d (k DECIMAL(5, 2), u DECIMAL(5, 2), x DECIMAL(5, 2), at TIMESTAMP, ua TIMESTAMP,
 					s STRING, q INT64, r INT64, PRIMARY KEY (k), CONSTRAINT u_key UNIQUE (u), CONSTRAINT ua_key UNIQUE (ua), CONSTRAINT s_key UNIQUE (s), INDEX (x), INDEX (at), INDEX (q), LINK r_link (r) TO p)`))
 			cl.batch(t, sqlStep("INSERT INTO p (id) VALUES (1), (2)"),
-				sqlStep("INSERT INTO d (k, u, x, at, ua, s, q, r) VALUES (1.10, 2.20, 3.30, '2026-01-15T09:00:00', '2026-01-15T10:00:00', 'a', 7, 1), (-4.56, -7.89, -1.23, '2026-01-16T09:00:00', '2026-01-16T10:00:00', 'b', 8, 2)"))
+				sqlStep("INSERT INTO d (k, u, x, at, ua, s, q, r) VALUES (1.10, 2.20, 3.30, '2026-01-15T09:00:00+09:00', '2026-01-15T10:00:00+09:00', 'a', 7, 1), (-4.56, -7.89, -1.23, '2026-01-16T09:00:00+09:00', '2026-01-16T10:00:00+09:00', 'b', 8, 2)"))
 			cl.execDDL(t,
 				sqlStep("ALTER TABLE d ALTER COLUMN k SET DATA TYPE DECIMAL(10, 2)"),
 				sqlStep("ALTER TABLE d ALTER COLUMN u SET DATA TYPE Nullable(DECIMAL(10, 2))"),
 				sqlStep("ALTER TABLE d ALTER COLUMN x SET DATA TYPE DECIMAL(38, 2)"),
-				sqlStep("ALTER TABLE d ALTER COLUMN at SET DATA TYPE TIMESTAMP"),
-				sqlStep("ALTER TABLE d ALTER COLUMN ua SET DATA TYPE TIMESTAMP('America/New_York')"),
+				sqlStep("ALTER TABLE d ALTER COLUMN at SET DATA TYPE Nullable(TIMESTAMP)"),
+				sqlStep("ALTER TABLE d ALTER COLUMN ua SET DATA TYPE Nullable(TIMESTAMP)"),
 				sqlStep("ALTER TABLE d ALTER COLUMN s SET DATA TYPE Nullable(STRING)"),
 				sqlStep("ALTER TABLE d ALTER COLUMN q SET DATA TYPE Nullable(INT64)"),
 				sqlStep("ALTER TABLE d DROP LINK r_link"),
@@ -410,33 +370,6 @@ func TestTheImmediateTypeChangesKeepTheKeysOfTheRows(t *testing.T) {
 			cl.checkBoth(t, "SELECT k FROM d WHERE q IS NULL ORDER BY k", nil, decimalKey, []*osmiav1.Row{values(decimalValue("-12345678.12")), values(decimalValue("12345678.12"))}, true)
 			cl.checkBoth(t, "SELECT k FROM d ORDER BY x", nil, decimalKey, []*osmiav1.Row{values(decimalValue("-4.56")), values(decimalValue("-12345678.12")), values(decimalValue("1.10")), values(decimalValue("12345678.12"))}, true)
 			cl.checkBoth(t, "SELECT k FROM d ORDER BY k", nil, decimalKey, []*osmiav1.Row{values(decimalValue("-12345678.12")), values(decimalValue("-4.56")), values(decimalValue("1.10")), values(decimalValue("12345678.12"))}, true)
-		},
-	})
-}
-
-// The time zone of a column stays while has() reads a text without an
-// offset in it, which the first argument takes from the column, and while
-// a generated column holds the column in JSON through a CAST of an Array.
-// Each fails with DEPENDENTS_EXIST, and the rows keep meeting the CHECK
-// constraint and get the same JSON for the same instant.
-func TestATimeZoneChangeFailsWhileHasOrAJSONOfAnArrayReadsTheZone(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entry:  AllEntryPoints(),
-		config: AllConfigs(),
-		send:   EachSendMode(),
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE z (id INT64, n INT64, at TIMESTAMP('Asia/Tokyo'), PRIMARY KEY (id), CONSTRAINT c CHECK (has(ARRAY['2026-01-15T09:00:00'], at)))"),
-				sqlStep("CREATE TABLE j (id INT64, at TIMESTAMP('Asia/Tokyo'), g JSON AS (CAST(ARRAY[at] AS JSON)) STORED, PRIMARY KEY (id))"))
-			cl.batch(t, sqlStep("INSERT INTO z (id, n, at) VALUES (1, 0, '2026-01-15T00:00:00Z')"), sqlStep("INSERT INTO j (id, at) VALUES (1, '2026-01-15T00:00:00Z')"))
-			cl.execDDLFails(t, wantDependent("CONSTRAINT", "public.z.c"), sqlStep("ALTER TABLE z ALTER COLUMN at SET DATA TYPE TIMESTAMP('Europe/London')"))
-			cl.execDDLFails(t, wantDependent("COLUMN", "public.j.g"), sqlStep("ALTER TABLE j ALTER COLUMN at SET DATA TYPE TIMESTAMP"))
-			cl.batch(t, sqlStep("UPDATE z SET n = 1 WHERE id = 1"), sqlStep("INSERT INTO j (id, at) VALUES (2, '2026-01-15T00:00:00Z')"))
-			cl.checkBoth(t, "SELECT id, g FROM j ORDER BY id", nil,
-				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "g", Type: "JSON"}},
-				[]*osmiav1.Row{values(int64Value(1), jsonValue(`["2026-01-15T09:00:00.000000+09:00"]`)), values(int64Value(2), jsonValue(`["2026-01-15T09:00:00.000000+09:00"]`))}, true)
 		},
 	})
 }

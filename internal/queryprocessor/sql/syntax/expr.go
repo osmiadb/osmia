@@ -704,15 +704,6 @@ func (p *parser) typ() *Type {
 		typ.Scale = p.intLit()
 		p.leave()
 		p.expect(tRParen)
-	case TypeTimestamp:
-		if p.peek().kind == tLParen {
-			p.advance()
-			p.enter()
-			z := p.expect(tString)
-			typ.TimeZone = &Literal{At: z.pos, Kind: LiteralString, Text: z.text}
-			p.leave()
-			p.expect(tRParen)
-		}
 	case TypeArray, TypeNullable:
 		p.expect(tLParen)
 		p.enter()

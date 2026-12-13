@@ -56,7 +56,7 @@ func TestTableKeepsEachRowOnOneLine(t *testing.T) {
 // value of JSON of a composite value.
 func TestTableWritesTheTextOfEachType(t *testing.T) {
 	cols := []*osmiav1.Column{
-		{Name: "tz", Type: "TIMESTAMP('Asia/Tokyo')"},
+		{Name: "ts", Type: "TIMESTAMP"},
 		{Name: "iv", Type: "INTERVAL"},
 		{Name: "bt", Type: "Nullable(BYTES)"},
 		{Name: "r", Type: `Struct("order" DATE, x Nullable(INT64))`},
@@ -73,9 +73,9 @@ func TestTableWritesTheTextOfEachType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "tz                               | iv                | bt      | r                    | n\n" +
-		"---------------------------------+-------------------+---------+----------------------+-----\n" +
-		`2026-01-15T09:00:00.000000+09:00 | 1 hour 30 minutes | x'dead' | {"order":null,"x":7} | NULL` + "\n(1 row)\n"
+	want := "ts                          | iv                | bt      | r                    | n\n" +
+		"----------------------------+-------------------+---------+----------------------+-----\n" +
+		`2026-01-15T00:00:00.000000Z | 1 hour 30 minutes | x'dead' | {"order":null,"x":7} | NULL` + "\n(1 row)\n"
 	if got != want {
 		t.Errorf("the table is\n%s\nwant\n%s", got, want)
 	}

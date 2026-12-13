@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -89,8 +88,6 @@ type sqlType struct {
 	nullable bool
 	// precision and scale are the arguments of a DECIMAL.
 	precision, scale int
-	// zone is the time zone of a TIMESTAMP, or "" for UTC.
-	zone string
 	// elem is the type of the elements of an Array.
 	elem *sqlType
 	// key and value are the types of a Map.
@@ -111,10 +108,6 @@ func (t *sqlType) String() string {
 	switch t.kind {
 	case kindDecimal:
 		return fmt.Sprintf("DECIMAL(%d, %d)", t.precision, t.scale)
-	case kindTimestamp:
-		if t.zone != "" {
-			return "TIMESTAMP('" + t.zone + "')"
-		}
 	case kindArray:
 		return "Array(" + t.elem.String() + ")"
 	case kindMap:
@@ -211,23 +204,6 @@ func newGenerator(t *testing.T) *generator {
 	return &generator{r: rand.New(rand.NewPCG(seed, seed))}
 }
 
-// zones are the time zones of the TIMESTAMP types that the generator makes,
-// and "" for UTC. They have offsets ahead of UTC and behind it, offsets of
-// minutes and seconds, gaps and repeats of daylight saving time, and a day
-// that the clock skips.
-var zones = []string{
-	"",
-	"Asia/Tokyo",          // the year 10000 at the end of the range
-	"Pacific/Kiritimati",  // UTC+14, and a skipped day
-	"Etc/GMT+12",          // UTC-12, the year 0 at the start of the range
-	"America/New_York",    // gaps and repeats, and an offset with seconds before 1883
-	"Pacific/Apia",        // the day 2011-12-30 that the clock skips
-	"Africa/Monrovia",     // the offset -0:44:30 before 1972
-	"Australia/Lord_Howe", // daylight saving time of 30 minutes
-	"Europe/Dublin",       // daylight saving time below the standard offset
-	"Asia/Kathmandu",      // UTC+5:45
-}
-
 // The ends of the ranges of TIMESTAMP, in microseconds, of DATE, in days,
 // and of INTERVAL, in microseconds.
 const (
@@ -238,29 +214,8 @@ const (
 	maxInterval  = 315576000000 * 1e6
 )
 
-// zoneChanges returns the instants, in Unix seconds, at which the offsets
-// of each time zone of zones change up to the year 2100, from the source
-// files of the IANA release.
-var zoneChanges = sync.OnceValues(func() (map[string][]int64, error) {
-	src, err := loadTZRef()
-	if err != nil {
-		return nil, err
-	}
-	changes := map[string][]int64{}
-	for _, name := range zones[1:] {
-		z, err := src.Zone(name, 2100)
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range z.Changes {
-			changes[name] = append(changes[name], c.At)
-		}
-	}
-	return changes, nil
-})
-
-// keyType returns a type of the kind k: k itself, or for DECIMAL and
-// TIMESTAMP, with arguments from g.
+// keyType returns a type of the kind k: k itself, or for DECIMAL, with
+// arguments from g.
 func (g *generator) keyType(k kind) *sqlType {
 	t := &sqlType{kind: k}
 	// The other kinds have no argument.
@@ -269,8 +224,6 @@ func (g *generator) keyType(k kind) *sqlType {
 	case kindDecimal:
 		t.precision = 1 + g.r.IntN(38)
 		t.scale = g.r.IntN(t.precision + 1)
-	case kindTimestamp:
-		t.zone = zones[g.r.IntN(len(zones))]
 	}
 	return t
 }
@@ -280,7 +233,7 @@ func (g *generator) keyType(k kind) *sqlType {
 var edgeDecimals = [][2]int{{38, 0}, {38, 38}, {1, 0}, {1, 1}, {19, 4}}
 
 // scalarTypes returns a type of each scalar kind: DECIMAL with arguments at
-// their ends and from g, and TIMESTAMP in each zone of zones.
+// their ends and from g.
 func (g *generator) scalarTypes() []*sqlType {
 	var out []*sqlType
 	for _, k := range scalarKinds {
@@ -292,10 +245,6 @@ func (g *generator) scalarTypes() []*sqlType {
 				out = append(out, &sqlType{kind: k, precision: ps[0], scale: ps[1]})
 			}
 			out = append(out, g.keyType(k))
-		case kindTimestamp:
-			for _, z := range zones {
-				out = append(out, &sqlType{kind: k, zone: z})
-			}
 		default:
 			out = append(out, &sqlType{kind: k})
 		}
@@ -349,8 +298,8 @@ func (g *generator) compositeTypes(n int, text bool) []*sqlType {
 
 // value returns a value of the type t from g. It returns NULL for one of
 // four values of a type that allows NULL. Half of the scalar values are at
-// an edge: an end of a range, a change of the offset of a time zone, or a
-// form of the text that the server writes in another way.
+// an edge: an end of a range, or a form of the text that the server writes
+// in another way.
 func (g *generator) value(t *sqlType) genValue {
 	if t.nullable && g.r.IntN(4) == 0 {
 		return same(nullValue())
@@ -402,7 +351,7 @@ func (g *generator) value(t *sqlType) genValue {
 		}
 		return same(uuidValue(fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])))
 	case kindTimestamp:
-		return g.timestamp(t, edge)
+		return g.timestamp(edge)
 	case kindDate:
 		days := minDate + g.r.Int64N(maxDate-minDate+1)
 		if edge {
@@ -539,22 +488,13 @@ func (g *generator) decimal(t *sqlType, edge bool) genValue {
 	return genValue{decimalValue(sent), decimalValue(want)}
 }
 
-// timestamp returns a value of the TIMESTAMP type t from g: an end of the
-// range, a change of the offset of the zone of t or the microsecond before
-// it, or an instant from g. The sent value can have nanoseconds, which the
-// server cuts to microseconds.
-func (g *generator) timestamp(t *sqlType, edge bool) genValue {
+// timestamp returns a value of TIMESTAMP from g: an end of the range, an
+// instant next to 1970-01-01T00:00:00Z, or an instant from g. The sent value
+// can have nanoseconds, which the server cuts to microseconds.
+func (g *generator) timestamp(edge bool) genValue {
 	us := minTimestamp + g.r.Int64N(maxTimestamp-minTimestamp+1)
 	if edge {
-		changes, err := zoneChanges()
-		if err != nil {
-			panic(err)
-		}
-		if cs := changes[t.zone]; len(cs) > 0 && g.r.IntN(2) == 0 {
-			us = cs[g.r.IntN(len(cs))]*1e6 - int64(g.r.IntN(2))
-		} else {
-			us = []int64{minTimestamp, maxTimestamp, 0, -1}[g.r.IntN(4)]
-		}
+		us = []int64{minTimestamp, maxTimestamp, 0, -1}[g.r.IntN(4)]
 	}
 	sec, us6 := floorDiv(us, 1e6), floorMod(us, 1e6)
 	nanos := int32(us6) * 1000

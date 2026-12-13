@@ -7,20 +7,17 @@ import (
 	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
-	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // The actions of ALTER TABLE on the type of a column change the definition
 // alone: SET DATA TYPE, DROP EXPRESSION, and ADD, RENAME, and DROP FIELD.
 // A change of a type ends at once when the stored values keep their bytes:
-// the type allows NULL, a DECIMAL gets more digits with the same scale, a
-// TIMESTAMP gets another time zone, or a REF turns into the type of its key.
+// the type allows NULL, a DECIMAL gets more digits with the same scale, or
+// a column switches between a nominal type and its base type.
 // A change that needs the rows checked, a type that stops allowing NULL or
 // the type of a key that turns into a REF, runs in the background on a
 // table that exists, and at once on a table of the same transaction
@@ -29,10 +26,7 @@ import (
 // After a change, each expression that the table keeps binds again with the
 // new definition, or the statement fails with DEPENDENTS_EXIST that names
 // the first that does not. The changes keep the order of the values of a
-// type, so an index and a unique constraint keep taking their columns. A
-// change of the time zone also fails with DEPENDENTS_EXIST when a generated
-// column or a CHECK constraint reads the time zone of the column
-// (checkZoneUses).
+// type, so an index and a unique constraint keep taking their columns.
 
 // alterTypes binds the actions of ALTER TABLE on the types and the fields of
 // the columns, and the actions that add or rebuild an index or a
@@ -75,8 +69,6 @@ type typeChange struct {
 	// nominalSwitch is true when switching between a nominal type M and its
 	// exact base scalar type B without changing Nullable.
 	nominalSwitch bool
-	// zone is true when a TIMESTAMP gets another time zone.
-	zone bool
 }
 
 // class returns the class of the change: a change that needs the rows
@@ -98,22 +90,20 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 	c := typeChange{allowsNull: !from.Nullable() && to.Nullable(), refusesNull: from.Nullable() && !to.Nullable()}
 	base := f
 	switch {
-	case sameType(f, t):
+	case f.Equal(t):
 	case f.Kind() == types.Decimal && t.Kind() == types.Decimal:
 		if t.Scale() != f.Scale() || t.Precision() < f.Precision() {
 			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
 			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s has the type %s, and SET DATA TYPE %s gives it fewer digits or another scale; a DECIMAL gets more digits with the same scale", col.Name, full, from, to))
 		}
 		base = t
-	case f.Kind() == types.Timestamp && t.Kind() == types.Timestamp:
-		base, c.zone = t, true
-	case f.Kind() == types.Nominal && t.Kind() != types.Nominal && sameType(f.ValueType(), t):
+	case f.Kind() == types.Nominal && t.Kind() != types.Nominal && f.ValueType().Equal(t):
 		if from.Nullable() != to.Nullable() {
 			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
 			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", col.Name, full, from, to))
 		}
 		base, c.nominalSwitch = t, true
-	case t.Kind() == types.Nominal && f.Kind() != types.Nominal && sameType(f, t.ValueType()):
+	case t.Kind() == types.Nominal && f.Kind() != types.Nominal && f.Equal(t.ValueType()):
 		if from.Nullable() != to.Nullable() {
 			//msgcheck:allow the message holds the names of a column and a table, and types, which the rule allows
 			return typeChange{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("SET DATA TYPE changes both nullability and nominal type of the column %s of the table %s from %s to %s; switch between a nominal type and its base type without changing Nullable", col.Name, full, from, to))
@@ -131,41 +121,6 @@ func changeOf(col catalog.Column, to types.Type, full string) (typeChange, error
 		}
 	}
 	return c, nil
-}
-
-// sameType reports whether a and b are the same type, as types.Equal says,
-// with the same time zone in each TIMESTAMP.
-func sameType(a, b types.Type) bool { return a.Equal(b) && !zonesDiffer(a, b) }
-
-// zonesDiffer reports whether a TIMESTAMP in a has another time zone than
-// the TIMESTAMP at its place in b, or a part of a has another kind than its
-// place in b.
-func zonesDiffer(a, b types.Type) bool {
-	a, b = a.NonNull(), b.NonNull()
-	if a.Kind() != b.Kind() {
-		return true
-	}
-	// The other kinds have no time zone and no part.
-	//exhaustive:ignore
-	switch a.Kind() {
-	case types.Timestamp:
-		return a.Zone() != b.Zone()
-	case types.Array:
-		return zonesDiffer(a.Elem(), b.Elem())
-	case types.Map:
-		return zonesDiffer(a.Key(), b.Key()) || zonesDiffer(a.Value(), b.Value())
-	case types.Struct:
-		fa, fb := a.Fields(), b.Fields()
-		if len(fa) != len(fb) {
-			return true
-		}
-		for i := range fa {
-			if zonesDiffer(fa[i].Type, fb[i].Type) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // setDataType binds ALTER COLUMN <column> SET DATA TYPE <type>. The change
@@ -211,13 +166,7 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 			return err
 		}
 	}
-	if err := b.checkDependents(a, short, col.Name); err != nil {
-		return err
-	}
-	if c.zone {
-		return b.checkZoneUses(a.Def, a.Full, pos)
-	}
-	return nil
+	return b.checkDependents(a, short, col.Name)
 }
 
 // keepsNotNull fails with INVALID_REQUEST when col, a column of t, which
@@ -245,7 +194,7 @@ func keepsNotNull(t *catalog.Table, col catalog.Column, full string) error {
 // the end of the DDL ExecuteTx instead of immediately.
 func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.Type, nominalSwitch bool, full string) error {
 	isPK := slices.Contains(t.PrimaryKey.Columns, col.ID)
-	if nominalSwitch || sameType(col.Type.NonNull(), to.NonNull()) {
+	if nominalSwitch || col.Type.NonNull().Equal(to.NonNull()) {
 		return nil
 	}
 	if isPK && len(t.IncomingTableLinks) > 0 {
@@ -610,221 +559,4 @@ func eachExpr(e syntax.Expr, fn func(syntax.Expr)) {
 	for _, p := range parts {
 		eachExpr(p, fn)
 	}
-}
-
-// The time zone of a TIMESTAMP column decides the values of three kinds of
-// operations: the conversion to a string, to JSON, or to a DATE, and the
-// reading of a text without an offset. A generated column or a CHECK
-// constraint that applies one to the value of the column, or to a value
-// that takes its time zone from it, reads the time zone, and SET DATA TYPE
-// does not change it: the stored values and the checked rows depend on it.
-//
-// zoneProbe finds the readers by the types and the values that the binder
-// gives, with no rule of its own for each form of expression. It binds an
-// expression twice, with the column in two zones of fixed offsets, and
-// takes the expression that the binder checked in the place of each part.
-// A part reads the zone when it can have another value in the two binds:
-//
-//   - a constant whose value differs, such as a text without an offset that
-//     takes the type of the column in a comparison or as an element of the
-//     first argument of has(): the binder reads the text in the zone of
-//     its place;
-//   - a conversion whose operand has a TIMESTAMP with another zone in the
-//     two binds, to a value of another kind (zoneLost):
-//     a CAST, the argument of a function that turns a value into JSON,
-//     whose result has none, and the TIMESTAMP of date_trunc and date_part
-//     without the argument of the zone, which take the zone of their
-//     argument.
-//
-// The other operations, such as a comparison and INTERVAL, read the
-// instants alone, whatever the types of their operands.
-
-// zoneProbeNames are the zones of the two binds of zoneProbe: fixed offsets
-// as far apart as the database has, which no time skips, so that a time
-// without an offset is another instant in each.
-var zoneProbeNames = [2]string{"Etc/GMT-14", "Etc/GMT+12"}
-
-// zoneProbe binds the expressions of a table with the column at pos in each
-// of the zones of zoneProbeNames.
-type zoneProbe struct {
-	b      *binder
-	full   string
-	tables [2]*catalog.Table
-}
-
-// probeBind is an expression of a table bound in each of the two binds of
-// a zoneProbe: the expression that the binder checked in the place of each
-// part of it.
-type probeBind [2]map[syntax.Expr]*Expr
-
-// checkZoneUses fails with DEPENDENTS_EXIST when a generated column or a
-// CHECK constraint of t reads the time zone of the TIMESTAMP column at pos.
-// full is the name of t with its namespace.
-func (b *binder) checkZoneUses(t *catalog.Table, full string, pos int) error {
-	p := zoneProbe{b: b, full: full}
-	for i, name := range zoneProbeNames {
-		z, err := timeval.LoadZone(name)
-		if err != nil {
-			return dberr.Internal(fmt.Errorf("load the time zone %s of the probes of a time zone: %w", name, err))
-		}
-		p.tables[i] = t.Clone()
-		typ := types.TimestampIn(z)
-		if t.Columns[pos].Type.Nullable() {
-			typ, _ = types.NullableOf(typ)
-		}
-		p.tables[i].Columns[pos].Type = typ
-	}
-	col := t.Columns[pos]
-	use := func(x catalog.Expression, generated int, objectType, name, what string) error {
-		e, err := parseKept(t, x.SQL)
-		if err != nil {
-			return err
-		}
-		if !p.reads(e, generated) {
-			return nil
-		}
-		//msgcheck:allow the message and the metadata hold the names of objects, which the rule allows; what is built from constants and names
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s reads the time zone of the column %s of the table %s, and SET DATA TYPE changes it; drop it first, and add it again after the change", what, col.Name, full),
-			//msgcheck:allow the type of an object is a constant of the callers
-			dberr.Field(reasons.MetadataObjectType, objectType),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, name))
-	}
-	for i, c := range t.Columns {
-		if c.Generated != nil {
-			if err := use(*c.Generated, i, catalog.ObjectColumn, full+"."+c.Name, "the generated column "+c.Name); err != nil {
-				return err
-			}
-		}
-	}
-	for _, ck := range t.Checks {
-		if err := use(ck.Condition, -1, catalog.ObjectConstraint, full+"."+ck.Name, "the CHECK constraint "+ck.Name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// reads reports whether the expression e reads the time zone of the
-// column: the expression of the generated column at the position
-// generated, whose value takes the type of the column, or a condition for
-// -1. An expression that fails to bind in a zone of the probe reads the
-// zone too: a text without an offset near an end of the range of
-// TIMESTAMP is outside the range in one of them.
-func (p zoneProbe) reads(e syntax.Expr, generated int) bool {
-	var bound probeBind
-	for i, t := range p.tables {
-		seen := map[syntax.Expr]*Expr{}
-		b := &binder{catalog: p.b.catalog, tenant: p.b.tenant, observe: func(e syntax.Expr, x *Expr) { seen[e] = x }}
-		sc := rowScope(t, p.full, nil)
-		var err error
-		if generated >= 0 {
-			_, err = b.assigned(e, t.Columns[generated], sc)
-		} else {
-			_, err = b.compile(e, sc)
-		}
-		if err != nil {
-			return true
-		}
-		bound[i] = seen
-	}
-	found := false
-	eachExpr(e, func(n syntax.Expr) {
-		found = found || bound.readsAt(n)
-	})
-	return found
-}
-
-// readsAt reports whether the part n of the expression reads the time zone
-// of the column itself: as a constant with another value in the two binds,
-// or as a conversion of a value with a TIMESTAMP whose zone differs.
-func (pb probeBind) readsAt(n syntax.Expr) bool {
-	x0, x1 := pb[0][n], pb[1][n]
-	if x0 == nil || x1 == nil {
-		return false
-	}
-	if fixed(x0) && fixed(x1) {
-		return !sameConstant(x0, x1)
-	}
-	switch n := n.(type) {
-	case *syntax.Cast:
-		return pb.lost(n.X, x0.typ)
-	case *syntax.Call:
-		name := strings.ToLower(n.Name.Name)
-		if name == "date_trunc" || name == "date_part" {
-			return len(n.Args) == 2 && pb.zoned(n.Args[1])
-		}
-		if f, ok := functions.Lookup(name); ok && takesRule(f, sqltypes.ArgRuleJsonValue) {
-			return slices.ContainsFunc(n.Args, func(arg syntax.Expr) bool { return pb.lost(arg, x0.typ) })
-		}
-	}
-	return false
-}
-
-// lost reports whether the operand e of a conversion to the type to loses
-// the zone of the column, as zoneLost says.
-func (pb probeBind) lost(e syntax.Expr, to types.Type) bool {
-	x0, x1 := pb[0][e], pb[1][e]
-	return x0 != nil && x1 != nil && zoneLost(x0.typ, x1.typ, to)
-}
-
-// zoned reports whether the type of e has a TIMESTAMP whose zone differs in
-// the two binds: e takes the zone of the column.
-func (pb probeBind) zoned(e syntax.Expr) bool {
-	x0, x1 := pb[0][e], pb[1][e]
-	return x0 != nil && x1 != nil && zonesDiffer(x0.typ, x1.typ)
-}
-
-// fixed reports whether x has one value for a run of a statement: it
-// reads no column, calls no volatile function, and reads no row.
-func fixed(x *Expr) bool { return x.Deps.None() && !x.Volatile && !x.Queries }
-
-// sameConstant reports whether the constants x0 and x1 have the same
-// value, or fail with the same reason. A definition bounds the work of its
-// constants, so their evaluation counts none.
-func sameConstant(x0, x1 *Expr) bool {
-	env := &Env{Work: definitionWork{}}
-	v0, err0 := x0.Eval(nil, env)
-	v1, err1 := x1.Eval(nil, env)
-	if err0 != nil || err1 != nil {
-		e0, _ := errors.AsType[*dberr.Error](err0)
-		e1, _ := errors.AsType[*dberr.Error](err1)
-		return e0 != nil && e1 != nil && e0.Reason() == e1.Reason()
-	}
-	return types.Identical(v0, v1)
-}
-
-// definitionWork is the Work of an evaluation of a constant of a
-// definition, which counts nothing: the limit of the size of a definition
-// bounds it.
-type definitionWork struct{}
-
-// Pass counts nothing.
-func (definitionWork) Pass(int) error { return nil }
-
-// takesRule reports whether a signature of the function f has an argument
-// whose type the rule r gives.
-func takesRule(f functions.Function, r sqltypes.ArgRule) bool {
-	for _, form := range f.Forms() {
-		for _, s := range form.Signatures() {
-			for _, arg := range s.Args() {
-				if got, ok := arg.Rule(); ok && got == r {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// zoneLost reports whether a conversion of a value of the type from0 in
-// the first bind and from1 in the second to the type to reads the zone of
-// the column: the value holds a TIMESTAMP whose zone differs in the binds,
-// and the conversion gives a value of another kind, such as a STRING, a
-// DATE, or a JSON, which holds the text of the time in the zone. A
-// conversion to the same kind keeps each TIMESTAMP an instant: a CAST of a
-// TIMESTAMP to another zone, and a CAST of an Array, a Struct, or a Map,
-// which takes the same type alone.
-func zoneLost(from0, from1, to types.Type) bool {
-	return from0.NonNull().Kind() != to.NonNull().Kind() && zonesDiffer(from0, from1)
 }

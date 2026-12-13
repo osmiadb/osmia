@@ -10,21 +10,21 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // simpleKinds holds the kind of each type that has no argument.
 var simpleKinds = map[syntax.TypeKind]types.Kind{
-	syntax.TypeBool:     types.Bool,
-	syntax.TypeInt64:    types.Int64,
-	syntax.TypeUint64:   types.Uint64,
-	syntax.TypeFloat64:  types.Float64,
-	syntax.TypeString:   types.String,
-	syntax.TypeBytes:    types.Bytes,
-	syntax.TypeUUID:     types.UUID,
-	syntax.TypeDate:     types.Date,
-	syntax.TypeInterval: types.Interval,
-	syntax.TypeJSON:     types.JSON,
+	syntax.TypeBool:      types.Bool,
+	syntax.TypeInt64:     types.Int64,
+	syntax.TypeUint64:    types.Uint64,
+	syntax.TypeFloat64:   types.Float64,
+	syntax.TypeString:    types.String,
+	syntax.TypeBytes:     types.Bytes,
+	syntax.TypeUUID:      types.UUID,
+	syntax.TypeTimestamp: types.Timestamp,
+	syntax.TypeDate:      types.Date,
+	syntax.TypeInterval:  types.Interval,
+	syntax.TypeJSON:      types.JSON,
 }
 
 // ParseType returns the type that text writes as a statement writes a type,
@@ -106,15 +106,6 @@ func bindType(st *syntax.Type, named namedType) (types.Type, error) {
 		return types.DecimalOf(typeArgument(st.Precision), typeArgument(st.Scale))
 	case syntax.TypeNamed:
 		return named(st)
-	case syntax.TypeTimestamp:
-		if st.TimeZone == nil {
-			return types.Of(types.Timestamp), nil
-		}
-		z, err := timeval.LoadZone(st.TimeZone.Text)
-		if err != nil {
-			return types.Type{}, err
-		}
-		return types.TimestampIn(z), nil
 	}
 	kind, ok := simpleKinds[st.Kind]
 	if !ok {

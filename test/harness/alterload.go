@@ -41,13 +41,12 @@ import (
 //     the other, so that the definition of altParent no longer lists them,
 //     and a delete of a row of altParent that they named succeeds.
 //   - altGen is a standard table with a Struct that a generated column
-//     reads a field of, and a TIMESTAMP in the time zone Asia/Tokyo. The
-//     workers update rows, which computes the generated column, write the
-//     TIMESTAMP with a string without an offset, which the zone of the
-//     column reads, and insert rows with a Struct of a shape that the
-//     changes give it at some time. ALTER TABLE adds a field to the Struct,
-//     which changes the type of a column that the generated column reads,
-//     and moves the TIMESTAMP to the time zone America/New_York.
+//     reads a field of, and a TIMESTAMP. The workers update rows, which
+//     computes the generated column, write the TIMESTAMP with a string,
+//     and insert rows with a Struct of a shape that the changes give it at
+//     some time. ALTER TABLE adds a field to the Struct, which changes the
+//     type of a column that the generated column reads, and makes the
+//     TIMESTAMP allow NULL.
 //
 // One worker of the load, the worker of the changes, sends the changes in
 // an order that the seed decides little: each change follows the changes
@@ -108,16 +107,15 @@ const (
 	createAltB            = "CREATE TABLE " + altTypes + " (k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), g Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), PRIMARY KEY (k), CONSTRAINT alty_ck CHECK (k >= 0))"
 	createAltP            = "CREATE TABLE " + altParent + " (k INT64, w STRING, PRIMARY KEY (k))"
 	createAltR            = "CREATE TABLE " + altChild + " (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO " + altParent + ", LINK ql (q) TO " + altParent + ")"
-	createAltQ            = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t Nullable(TIMESTAMP('Asia/Tokyo')), u Nullable(STRING), PRIMARY KEY (k))"
+	createAltQ            = "CREATE TABLE " + altGen + " (k INT64, s Struct(a INT64, b Nullable(STRING)), j Nullable(STRING) AS (s.b) STORED, t TIMESTAMP, u Nullable(STRING), PRIMARY KEY (k))"
 	createAltTenantA      = "CREATE TABLE " + altTenantA + " (g STRING, k INT64, w STRING, n INT64, u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), INDEX (n), CONSTRAINT tn_alta_ck CHECK (n > -1000000000), CONSTRAINT tn_alta_u UNIQUE (u))"
 	createAltTenantTypes  = "CREATE TABLE " + altTenantTypes + " (g STRING, k INT64, w STRING, p DECIMAL(10, 2), s Struct(a INT64, b Nullable(STRING)), gen Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', u Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k), CONSTRAINT d_alty_ck CHECK (k >= 0))"
 	createAltTenantBitmap = "CREATE TABLE " + altTenantBitmap + " (g STRING, k INT64, w STRING, u Nullable(STRING), b1 INT64, b2 STRING, b3 INT64, b4 STRING, TENANT KEY (g), PRIMARY KEY (k), INDEX (b1), INDEX (b2), INDEX (b3), INDEX (b4))"
 )
 
-// altLocalTime is a time without an offset, which a write of the TIMESTAMP
-// t of altGen gives as a string: the time zone of the column at the write
-// decides the instant. Its day has no change of the clock in either zone.
-const altLocalTime = "'2026-01-15T09:00:00'"
+// altTime is the time that a write of the TIMESTAMP t of altGen gives as a
+// string, which takes the type of the column.
+const altTime = "'2026-01-15T09:00:00+09:00'"
 
 // The columns of altA that a change adds and renames: altAdded, which
 // RENAME COLUMN renames to altRenamed, and altDefault, which has a DEFAULT
@@ -318,12 +316,12 @@ func (p *planner) altTenantBitmapInsert(keys []int64, b1 int64, b2 string, b3 in
 
 // altGenInsert returns an INSERT of rows at the keys of altGen, with a
 // Struct of the shape shape, altStructStart or altStructAdded, and with
-// altLocalTime as t.
+// altTime as t.
 func (p *planner) altGenInsert(rng *rand.Rand, keys []int64, shape int) Step {
 	var tuples []string
 	var params []Value
 	for _, k := range keys {
-		tuples = append(tuples, "("+paramMarks(len(params), 2)+", "+altLocalTime+", "+mark(len(params)+2)+")")
+		tuples = append(tuples, "("+paramMarks(len(params), 2)+", "+altTime+", "+mark(len(params)+2)+")")
 		a, b := Int64Value(int64(rng.IntN(100))), StringValue(fmt.Sprintf("q%d", k))
 		s := StructValue(a, b)
 		if shape == altStructAdded {
@@ -461,9 +459,9 @@ func (p *planner) altChildOp(rng *rand.Rand) txOp {
 
 // altGenOp returns a request of a worker that writes altGen, which reads
 // its random numbers from rng: an update of u of a hot row, which computes
-// j from s; an update of t of a hot row with altLocalTime; or an insert of
+// j from s; an update of t of a hot row with altTime; or an insert of
 // a row at a key of the batch alone with a Struct of one of the shapes of
-// s, and with altLocalTime.
+// s, and with altTime.
 func (p *planner) altGenOp(rng *rand.Rand) txOp {
 	hot := Int64Value(int64(rng.IntN(altPartsHot)))
 	var steps []Step
@@ -471,7 +469,7 @@ func (p *planner) altGenOp(rng *rand.Rand) txOp {
 	case 0:
 		steps = []Step{{SQL: "UPDATE " + altGen + " SET u = $p1 WHERE k = $p2", Params: []Value{StringValue(fmt.Sprintf("u%d", rng.IntN(100))), hot}}}
 	case 1:
-		steps = []Step{{SQL: "UPDATE " + altGen + " SET t = " + altLocalTime + " WHERE k = $p1", Params: []Value{hot}}}
+		steps = []Step{{SQL: "UPDATE " + altGen + " SET t = " + altTime + " WHERE k = $p1", Params: []Value{hot}}}
 	default:
 		steps = []Step{p.altGenInsert(rng, []int64{uniqueKeys + (p.markers+1)*rowsPerBatch}, rng.IntN(2))}
 	}
@@ -562,12 +560,12 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	ddl("ALTER TABLE "+altChild+" DROP LINK ql", "ALTER TABLE "+altChild+" DROP COLUMN q")
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "DELETE FROM " + altParent + " WHERE k = 1"}})})
 	// altGen: the type of the Struct that the generated column reads, and the
-	// time zone of the TIMESTAMP.
+	// type of the TIMESTAMP.
 	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altGen + " ALTER COLUMN s ADD FIELD c Nullable(INT64)"},
 		[]Step{{SQL: "UPDATE " + altGen + " SET u = 'j' WHERE k = $p1", Params: []Value{used}}},
 		[]Step{{SQL: "SELECT k, u FROM " + altGen + " WHERE k = $p1", Params: []Value{unused}}}))
-	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altGen + " ALTER COLUMN t SET DATA TYPE Nullable(TIMESTAMP('America/New_York'))"},
-		[]Step{{SQL: "UPDATE " + altGen + " SET t = " + altLocalTime + " WHERE k = $p1", Params: []Value{used}}},
+	ops = append(ops, p.partStraddle([]string{"ALTER TABLE " + altGen + " ALTER COLUMN t SET DATA TYPE Nullable(TIMESTAMP)"},
+		[]Step{{SQL: "UPDATE " + altGen + " SET t = " + altTime + " WHERE k = $p1", Params: []Value{used}}},
 		[]Step{{SQL: "UPDATE " + altGen + " SET u = 'z' WHERE k = $p1", Params: []Value{unused}}}))
 	dml(txOp{method: MethodExecuteTx, steps: p.marked([]Step{p.altGenInsert(rng, []int64{2}, altStructAdded)})})
 	// altA: the renames, and the drops of the index, the constraint, and

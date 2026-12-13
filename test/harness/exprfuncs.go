@@ -50,6 +50,9 @@ func init() {
 		"date_trunc":      dateTruncFunc,
 		"date_part":       datePartFunc,
 		"time_bucket":     timeBucketFunc,
+		"to_date":         toDateFunc,
+		"to_timestamp":    toTimestampFunc,
+		"add_months":      addMonthsFunc,
 	}
 }
 

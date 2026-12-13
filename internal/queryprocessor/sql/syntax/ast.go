@@ -481,9 +481,6 @@ type Type struct {
 	// Precision and Scale are the integer literals of DECIMAL(p, s). The
 	// parser does not check their range.
 	Precision, Scale *Literal
-	// TimeZone is the string literal of TIMESTAMP('<tz>'), and nil when the
-	// type has no argument.
-	TimeZone *Literal
 	// Elem is the type in Array(T) and Nullable(T), and the type of the
 	// values V in Map(K, V). Key is the type of the keys K.
 	Elem, Key *Type

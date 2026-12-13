@@ -7,7 +7,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // Descriptor is the definition of one object: a *Namespace, a *NominalType, a
@@ -529,8 +528,6 @@ func typeMessage(t types.Type) *internalv1.ColumnType {
 	switch t.Kind() {
 	case types.Decimal:
 		msg.Precision, msg.Scale = uint32(t.Precision()), uint32(t.Scale())
-	case types.Timestamp:
-		msg.TimeZone, _ = t.Zone().Name()
 	case types.Array:
 		msg.Element = typeMessage(t.Elem())
 	case types.Map:
@@ -568,14 +565,6 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 	switch kind {
 	case types.Decimal:
 		t, err = types.DecimalOf(int(msg.GetPrecision()), int(msg.GetScale()))
-	case types.Timestamp:
-		var z timeval.Zone
-		if name := msg.GetTimeZone(); name != "" {
-			if z, err = timeval.LoadZone(name); err != nil {
-				return types.Type{}, fmt.Errorf("the type has the time zone %q: %w", name, err)
-			}
-		}
-		t = types.TimestampIn(z)
 	case types.Array:
 		var elem types.Type
 		if elem, err = part(msg.GetElement(), "the elements of an Array"); err == nil {

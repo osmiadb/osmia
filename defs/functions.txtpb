@@ -190,6 +190,54 @@ functions {
   }
 }
 functions {
+  name: "to_date"
+  kind: FUNCTION_KIND_SCALAR
+  group: FUNCTION_GROUP_TIME
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "ts" }
+    params { name: "tz" }
+    signatures {
+      args { type: "TIMESTAMP" }
+      args { type: "STRING" }
+      result { type: "DATE" }
+    }
+    description: "Returns the date of the calendar of the time zone `tz` of the IANA Time Zone Database that has the instant `ts`. A date outside the range of `DATE` fails with `VALUE_OUT_OF_RANGE`"
+  }
+}
+functions {
+  name: "to_timestamp"
+  kind: FUNCTION_KIND_SCALAR
+  group: FUNCTION_GROUP_TIME
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "d" }
+    params { name: "tz" }
+    signatures {
+      args { type: "DATE" }
+      args { type: "STRING" }
+      result { type: "TIMESTAMP" }
+    }
+    description: "Returns the instant at which the date `d` starts in the time zone `tz`: its `00:00:00`, or the first instant of the day when the clock skips `00:00:00`. An instant outside the range of `TIMESTAMP` fails with `VALUE_OUT_OF_RANGE`"
+  }
+}
+functions {
+  name: "parse_timestamp"
+  kind: FUNCTION_KIND_SCALAR
+  group: FUNCTION_GROUP_TIME
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "s" }
+    params { name: "tz" }
+    signatures {
+      args { type: "STRING" }
+      args { type: "STRING" }
+      result { type: "TIMESTAMP" }
+    }
+    description: "Reads the date and time `s` as an instant. A time without an offset is a time on the clock of the time zone `tz`, and a date without a time is the start of that date in `tz`. A malformed text, or a time that the clock skips or reads twice, fails with `INVALID_VALUE`"
+  }
+}
+functions {
   name: "date_trunc"
   kind: FUNCTION_KIND_SCALAR
   group: FUNCTION_GROUP_TIME
@@ -197,14 +245,24 @@ functions {
   forms {
     params { name: "unit" }
     params { name: "ts" }
-    params { name: "tz" optional: true }
+    params { name: "tz" }
     signatures {
       args { rule: ARG_RULE_STRING_LITERAL }
       args { type: "TIMESTAMP" }
-      args { rule: ARG_RULE_STRING_LITERAL }
-      result { type: "TIMESTAMP" }
+      args { type: "STRING" }
+      result { rule: RESULT_RULE_SECOND_ARGUMENT }
     }
-    description: "Truncates `ts` to the start of the calendar unit `unit`: `'year'`, `'quarter'`, `'month'`, `'week'`, `'day'`, `'hour'`, `'minute'`, or `'second'`. A `'week'` starts on Monday (ISO 8601). Without `tz`, uses the time zone of `ts` (UTC for a type with no time zone). With `tz`, uses the time zone `tz` of the IANA Time Zone Database"
+    description: "Truncates `ts` to the start of the calendar unit `unit` in the time zone `tz`: `'year'`, `'quarter'`, `'month'`, `'week'`, `'day'`, `'hour'`, `'minute'`, or `'second'`. A `'week'` starts on Monday (ISO 8601)"
+  }
+  forms {
+    params { name: "unit" }
+    params { name: "d" }
+    signatures {
+      args { rule: ARG_RULE_STRING_LITERAL }
+      args { type: "DATE" }
+      result { rule: RESULT_RULE_SECOND_ARGUMENT }
+    }
+    description: "Truncates `d` to the first day of the calendar unit `unit`: `'year'`, `'quarter'`, `'month'`, or `'week'`. A `'week'` starts on Monday (ISO 8601)"
   }
 }
 functions {
@@ -220,7 +278,7 @@ functions {
       args { type: "INTERVAL" }
       args { type: "TIMESTAMP" }
       args { type: "TIMESTAMP" }
-      result { type: "TIMESTAMP" }
+      result { rule: RESULT_RULE_SECOND_ARGUMENT }
     }
     description: "Rounds `ts` down to the start of its bucket of the fixed width `width` (a positive `INTERVAL`), counted from `origin` (`TIMESTAMP '1970-01-01T00:00:00Z'` when `origin` is left out)"
   }
@@ -233,14 +291,40 @@ functions {
   forms {
     params { name: "unit" }
     params { name: "ts" }
-    params { name: "tz" optional: true }
+    params { name: "tz" }
     signatures {
       args { rule: ARG_RULE_STRING_LITERAL }
       args { type: "TIMESTAMP" }
-      args { rule: ARG_RULE_STRING_LITERAL }
+      args { type: "STRING" }
       result { type: "INT64" }
     }
-    description: "Takes the calendar field `unit` of `ts`: `'year'`, `'quarter'`, `'month'`, `'day'`, `'hour'`, `'minute'`, `'second'`, or `'dow'` (the day of the week of ISO: `1` for Monday to `7` for Sunday). Uses the time zone as `date_trunc` does"
+    description: "Takes the calendar field `unit` of `ts` in the time zone `tz`: `'year'`, `'quarter'`, `'month'`, `'day'`, `'hour'`, `'minute'`, `'second'`, or `'dow'` (the day of the week of ISO: `1` for Monday to `7` for Sunday)"
+  }
+  forms {
+    params { name: "unit" }
+    params { name: "d" }
+    signatures {
+      args { rule: ARG_RULE_STRING_LITERAL }
+      args { type: "DATE" }
+      result { type: "INT64" }
+    }
+    description: "Takes the calendar field `unit` of `d`: `'year'`, `'quarter'`, `'month'`, `'day'`, or `'dow'`"
+  }
+}
+functions {
+  name: "add_months"
+  kind: FUNCTION_KIND_SCALAR
+  group: FUNCTION_GROUP_TIME
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "d" }
+    params { name: "months" }
+    signatures {
+      args { type: "DATE" }
+      args { type: "INT64" }
+      result { rule: RESULT_RULE_ARGUMENT }
+    }
+    description: "Moves the date `d` by `months` months, back for a negative number. A day that the month of the result does not have becomes the last day of that month. A date outside the range of `DATE` fails with `VALUE_OUT_OF_RANGE`"
   }
 }
 functions {

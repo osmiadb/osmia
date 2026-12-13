@@ -202,7 +202,7 @@ func (st *Setting) value(e syntax.Expr) (Value, error) {
 		if slices.Contains(st.Choices, lit.Text) {
 			return Value{Enum: lit.Text}, nil
 		}
-		ts, err := timeval.ParseTimestamp(lit.Text, timeval.Zone{})
+		ts, err := timeval.ParseTimestamp(lit.Text)
 		if err != nil {
 			return Value{}, st.within(err)
 		}

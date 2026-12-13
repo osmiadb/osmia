@@ -36,18 +36,17 @@ func createType(t *testing.T, typ string) (types.Type, error) {
 // the type is the name that the statement writes.
 func TestAColumnHasTheTypeThatTheStatementWrites(t *testing.T) {
 	for typ, want := range map[string]string{
-		"bool":                    "BOOL",
-		"UINT64":                  "UINT64",
-		"FLOAT64":                 "FLOAT64",
-		"decimal(12, 2)":          "DECIMAL(12, 2)",
-		"DECIMAL(38,38)":          "DECIMAL(38, 38)",
-		"BYTES":                   "BYTES",
-		"UUID":                    "UUID",
-		"TIMESTAMP":               "TIMESTAMP",
-		"TIMESTAMP('Asia/Tokyo')": "TIMESTAMP('Asia/Tokyo')",
-		"DATE":                    "DATE",
-		"INTERVAL":                "INTERVAL",
-		"Nullable(JSON)":          "Nullable(JSON)",
+		"bool":           "BOOL",
+		"UINT64":         "UINT64",
+		"FLOAT64":        "FLOAT64",
+		"decimal(12, 2)": "DECIMAL(12, 2)",
+		"DECIMAL(38,38)": "DECIMAL(38, 38)",
+		"BYTES":          "BYTES",
+		"UUID":           "UUID",
+		"TIMESTAMP":      "TIMESTAMP",
+		"DATE":           "DATE",
+		"INTERVAL":       "INTERVAL",
+		"Nullable(JSON)": "Nullable(JSON)",
 		"Array(Struct(x INT64, \"order\" Nullable(STRING)))":    `Array(Struct(x INT64, "order" Nullable(STRING)))`,
 		"map(STRING, Array(INT64))":                             "Map(STRING, Array(INT64))",
 		"Nullable(Struct(p DECIMAL(5, 1), q Map(DATE, BYTES)))": "Nullable(Struct(p DECIMAL(5, 1), q Map(DATE, BYTES)))",
@@ -100,7 +99,6 @@ func TestATypeThatBreaksARuleFailsWithItsReason(t *testing.T) {
 		{"DECIMAL(99999999999999999999, 0)", failure{reason: reasons.InvalidValue}},
 		{"DECIMAL(5, 6)", failure{reason: reasons.InvalidValue}},
 		{"DECIMAL(0, 0)", failure{reason: reasons.InvalidValue}},
-		{"TIMESTAMP('asia/tokyo')", failure{reason: reasons.InvalidValue}},
 	} {
 		_, err := createType(t, c.typ)
 		if got := failureOf(t, err); got != c.want {
@@ -155,15 +153,15 @@ func TestAPrimaryKeyHasAColumnOfATypeWithAnOrder(t *testing.T) {
 	var n int
 	cat := oneTable{t: items(t), reads: &n}
 	for typ, want := range map[string]reasons.Error{
-		"JSON":                      reasons.InvalidRequest,
-		"Array(INT64)":              reasons.InvalidRequest,
-		"Struct(a INT64)":           reasons.InvalidRequest,
-		"Map(STRING, INT64)":        reasons.InvalidRequest,
-		"FLOAT64":                   {},
-		"DECIMAL(10, 2)":            {},
-		"UUID":                      {},
-		"TIMESTAMP('Europe/Paris')": {},
-		"BYTES":                     {},
+		"JSON":               reasons.InvalidRequest,
+		"Array(INT64)":       reasons.InvalidRequest,
+		"Struct(a INT64)":    reasons.InvalidRequest,
+		"Map(STRING, INT64)": reasons.InvalidRequest,
+		"FLOAT64":            {},
+		"DECIMAL(10, 2)":     {},
+		"UUID":               {},
+		"TIMESTAMP":          {},
+		"BYTES":              {},
 	} {
 		_, err := bindIn(t, "CREATE TABLE u (k "+typ+", PRIMARY KEY (k))", cat, cat)
 		if got := reasonOf(err); got != want || (err == nil) != (want == reasons.Error{}) {

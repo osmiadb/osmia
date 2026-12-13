@@ -9,9 +9,9 @@ import (
 // in each column.
 const (
 	createEveryType = "CREATE TABLE every (id INT64, b BOOL, u UINT64, f FLOAT64, d DECIMAL(12, 2), s STRING, bt BYTES, " +
-		"uu UUID, ts TIMESTAMP, tz TIMESTAMP('Asia/Tokyo'), dt DATE, iv INTERVAL, j JSON, a Array(DECIMAL(5, 1)), " +
+		"uu UUID, ts TIMESTAMP, tz TIMESTAMP, dt DATE, iv INTERVAL, j JSON, a Array(DECIMAL(5, 1)), " +
 		"r Struct(x INT64, y Nullable(STRING), z Struct(w BYTES)), m Map(STRING, Array(UINT64)), mk Map(INT64, BYTES), " +
-		"mt Map(TIMESTAMP('Asia/Tokyo'), Array(TIMESTAMP('Asia/Tokyo'))), n Nullable(STRING), PRIMARY KEY (id))"
+		"mt Map(TIMESTAMP, Array(TIMESTAMP)), n Nullable(STRING), PRIMARY KEY (id))"
 	insertEveryType = "INSERT INTO every (id, b, u, f, d, s, bt, uu, ts, tz, dt, iv, j, a, r, m, mk, mt, n) VALUES " +
 		"(1, TRUE, 18446744073709551615, 1.5e2, 1234.5, 'a\"b', X'dead', '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', " +
 		"TIMESTAMP '2026-01-15T00:00:00.5Z', TIMESTAMP '2026-01-15T00:00:00Z', DATE '2026-01-15', '1 day 2 hours 0.25 seconds', " +
@@ -22,8 +22,8 @@ const (
 // --format json writes each value as json_object makes it a value of JSON:
 // a number for a numeric type, the text form of its type for UUID,
 // TIMESTAMP, DATE, and INTERVAL, Base64 for BYTES, and an object for a
-// Struct and a Map. A TIMESTAMP with a time zone has the offset of its zone,
-// also inside an Array and a Map, as CAST to STRING writes it. A Map whose
+// Struct and a Map. A TIMESTAMP is in UTC with the offset Z, also inside an
+// Array and a Map, as CAST to STRING writes it. A Map whose
 // keys are not STRING has the keys as strings of their values of JSON.
 func TestSQLWritesEveryTypeAsJSON(t *testing.T) {
 	parallel(t)
@@ -32,11 +32,11 @@ func TestSQLWritesEveryTypeAsJSON(t *testing.T) {
 	r := sqlCLI(t, s, "", "-c", "SELECT *, CAST(tz AS STRING) AS tz_text, CAST(iv AS STRING) AS iv_text, CAST(f AS STRING) AS f_text FROM every", "--format", "json")
 	r.wantExit(t, 0)
 	want := `{"id":1,"b":true,"u":18446744073709551615,"f":150,"d":1234.50,"s":"a\"b","bt":"3q0=",` +
-		`"uu":"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091","ts":"2026-01-15T00:00:00.500000Z","tz":"2026-01-15T09:00:00.000000+09:00",` +
+		`"uu":"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091","ts":"2026-01-15T00:00:00.500000Z","tz":"2026-01-15T00:00:00.000000Z",` +
 		`"dt":"2026-01-15","iv":"1 day 2 hours 0.25 seconds","j":{"a":null,"b":[1,2]},"a":[1.0,2.5],` +
 		`"r":{"x":1,"y":null,"z":{"w":"AA=="}},"m":{"e":[],"k":[1,2]},"mk":{"-1":"/w==","2":"AA=="},` +
-		`"mt":{"2026-01-15T09:00:00.000000+09:00":["2026-01-16T00:00:00.000000+09:00"]},"n":null,` +
-		`"tz_text":"2026-01-15T09:00:00.000000+09:00","iv_text":"1 day 2 hours 0.25 seconds","f_text":"150"}` + "\n"
+		`"mt":{"2026-01-15T00:00:00.000000Z":["2026-01-15T15:00:00.000000Z"]},"n":null,` +
+		`"tz_text":"2026-01-15T00:00:00.000000Z","iv_text":"1 day 2 hours 0.25 seconds","f_text":"150"}` + "\n"
 	if r.stdout != want {
 		t.Errorf("osmia sql wrote\n%s\nwant\n%s", r.stdout, want)
 	}
@@ -48,7 +48,7 @@ func TestSQLWritesEveryTypeAsJSON(t *testing.T) {
 func TestSQLWritesNullOfEveryTypeAsJSONNull(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
-	sqlCLI(t, s, "", "-c", "CREATE TABLE nulls (id INT64, d Nullable(DECIMAL(3, 1)), tz Nullable(TIMESTAMP('Asia/Tokyo')), "+
+	sqlCLI(t, s, "", "-c", "CREATE TABLE nulls (id INT64, d Nullable(DECIMAL(3, 1)), tz Nullable(TIMESTAMP), "+
 		"r Nullable(Struct(x Nullable(INT64))), m Map(STRING, INT64), PRIMARY KEY (id)); "+
 		"INSERT INTO nulls (id, d, tz, r, m) VALUES (1, NULL, NULL, NULL, MAP[]), (2, NULL, NULL, STRUCT(NULL), MAP[])").wantExit(t, 0)
 	r := sqlCLI(t, s, "", "-c", "SELECT * FROM nulls ORDER BY id", "--format", "json")

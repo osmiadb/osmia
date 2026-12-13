@@ -76,7 +76,7 @@ func mapValue(kv ...*osmiav1.Value) *osmiav1.Value {
 const createEvery = `CREATE TABLE every (
 	id INT64,
 	b BOOL, u UINT64, f FLOAT64, d DECIMAL(12, 2), s STRING, by BYTES, uu UUID,
-	ts TIMESTAMP, tz TIMESTAMP('Asia/Tokyo'), dt DATE, iv INTERVAL, j Nullable(JSON),
+	ts TIMESTAMP, tz TIMESTAMP, dt DATE, iv INTERVAL, j Nullable(JSON),
 	a Array(Struct(x INT64, y Nullable(STRING))),
 	m Map(STRING, Array(INT64)),
 	ns Nullable(Struct(p DECIMAL(5, 1), q Map(DATE, BYTES))),
@@ -87,7 +87,7 @@ var everyColumns = []*osmiav1.Column{
 	{Name: "id", Type: "INT64"},
 	{Name: "b", Type: "BOOL"}, {Name: "u", Type: "UINT64"}, {Name: "f", Type: "FLOAT64"}, {Name: "d", Type: "DECIMAL(12, 2)"},
 	{Name: "s", Type: "STRING"}, {Name: "by", Type: "BYTES"}, {Name: "uu", Type: "UUID"},
-	{Name: "ts", Type: "TIMESTAMP"}, {Name: "tz", Type: "TIMESTAMP('Asia/Tokyo')"}, {Name: "dt", Type: "DATE"}, {Name: "iv", Type: "INTERVAL"},
+	{Name: "ts", Type: "TIMESTAMP"}, {Name: "tz", Type: "TIMESTAMP"}, {Name: "dt", Type: "DATE"}, {Name: "iv", Type: "INTERVAL"},
 	{Name: "j", Type: "Nullable(JSON)"},
 	{Name: "a", Type: "Array(Struct(x INT64, y Nullable(STRING)))"},
 	{Name: "m", Type: "Map(STRING, Array(INT64))"},
@@ -197,7 +197,7 @@ var keyCases = []keyCase{
 	{typ: "STRING", sent: []*osmiav1.Value{stringValue(""), stringValue("\x00"), stringValue("a"), stringValue("a\x00"), stringValue("ab"), stringValue("é")}},
 	{typ: "BYTES", sent: []*osmiav1.Value{bytesValue(), bytesValue(0), bytesValue(0, 0), bytesValue(1), bytesValue(0xff)}},
 	{typ: "UUID", sent: []*osmiav1.Value{uuidValue("00000000-0000-0000-0000-000000000000"), uuidValue("0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), uuidValue("8193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091"), uuidValue("ffffffff-ffff-ffff-ffff-ffffffffffff")}},
-	{typ: "TIMESTAMP('Asia/Tokyo')", sent: []*osmiav1.Value{timestampValue(-62135596800, 0), timestampValue(-1, 999999000), timestampValue(0, 0), timestampValue(253402300799, 999999000)}},
+	{typ: "TIMESTAMP", sent: []*osmiav1.Value{timestampValue(-62135596800, 0), timestampValue(-1, 999999000), timestampValue(0, 0), timestampValue(253402300799, 999999000)}},
 	{typ: "DATE", sent: []*osmiav1.Value{dateValue(1, 1, 1), dateValue(1969, 12, 31), dateValue(1970, 1, 1), dateValue(9999, 12, 31)}},
 	{typ: "INTERVAL", sent: []*osmiav1.Value{intervalValue(-315576000000, 0), intervalValue(0, -1000), intervalValue(0, 0), intervalValue(0, 1000), intervalValue(315576000000, 0)}},
 }
@@ -309,7 +309,6 @@ func TestTheLimitsAndTheRulesOfTheTypes(t *testing.T) {
 				{typ: "DECIMAL(38, 38)", reason: ""},
 				{typ: "DECIMAL(39, 0)", reason: "INVALID_VALUE", code: connect.CodeInvalidArgument},
 				{typ: "DECIMAL(5, 6)", reason: "INVALID_VALUE", code: connect.CodeInvalidArgument},
-				{typ: "TIMESTAMP('Asia/Nowhere')", reason: "INVALID_VALUE", code: connect.CodeInvalidArgument},
 			} {
 				create := "CREATE TABLE limited (id INT64, c " + cs.typ + ", PRIMARY KEY (id))"
 				if cs.reason == "" {
@@ -321,6 +320,9 @@ func TestTheLimitsAndTheRulesOfTheTypes(t *testing.T) {
 			for _, typ := range []string{"JSON", "Array(INT64)", "Struct(a INT64)", "Map(STRING, INT64)"} {
 				cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("CREATE TABLE keyed (k "+typ+", PRIMARY KEY (k))"))
 			}
+			// TIMESTAMP has no argument of a time zone.
+			const zoned = "CREATE TABLE limited (id INT64, c TIMESTAMP"
+			cl.execDDLFails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": strconv.Itoa(len(zoned))}}, sqlStep(zoned+"('Asia/Tokyo'), PRIMARY KEY (id))"))
 		},
 	})
 }

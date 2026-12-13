@@ -390,7 +390,6 @@ func TestDecodeDescriptorRefusesATypeThatIsNoTypeOfTheDB(t *testing.T) {
 		"a field with an uppercase name": {Kind: internalv1.TypeKind_TYPE_KIND_STRUCT, Fields: []*internalv1.StructField{{Id: 1, Name: "A", Type: kind(internalv1.TypeKind_TYPE_KIND_INT64)}}},
 		"DECIMAL(0, 0)":                  kind(internalv1.TypeKind_TYPE_KIND_DECIMAL),
 		"DECIMAL(5, 6)":                  {Kind: internalv1.TypeKind_TYPE_KIND_DECIMAL, Precision: 5, Scale: 6},
-		"an unknown time zone":           {Kind: internalv1.TypeKind_TYPE_KIND_TIMESTAMP, TimeZone: "Mars/Olympus"},
 		"a kind that this build lacks":   kind(99),
 	} {
 		msg := tableMessage(accounts(t, 5))

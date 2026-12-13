@@ -78,7 +78,7 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			columns := []*osmiav1.Column{
 				{Name: "id", Type: "INT64"}, {Name: "u", Type: "UINT64"}, {Name: "d", Type: "DECIMAL(12, 2)"}, {Name: "f", Type: "FLOAT64"},
-				{Name: "uu", Type: "UUID"}, {Name: "tz", Type: "TIMESTAMP('Asia/Tokyo')"}, {Name: "dt", Type: "DATE"}, {Name: "iv", Type: "INTERVAL"},
+				{Name: "uu", Type: "UUID"}, {Name: "tz", Type: "TIMESTAMP"}, {Name: "dt", Type: "DATE"}, {Name: "iv", Type: "INTERVAL"},
 				{Name: "j", Type: "JSON"}, {Name: "a", Type: "Array(DECIMAL(12, 2))"}, {Name: "r", Type: "Nullable(Struct(x INT64, y Nullable(STRING)))"},
 				{Name: "m", Type: "Map(STRING, Array(UINT64))"},
 			}
@@ -97,7 +97,7 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 			one := []*osmiav1.Row{values(int64Value(1))}
 			for _, where := range []string{
 				"u = 18446744073709551615", "u > 0", "18446744073709551615 = u", "d = 0.50", "d = 0.5", "d < 0.501", "d < 1", "f = 0.1",
-				"uu = '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "dt = '2026-01-15'", "iv > '0 seconds'", "u = 18446744073709551615 AND tz = '2026-01-15T09:00:00'",
+				"uu = '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091'", "dt = '2026-01-15'", "iv > '0 seconds'", "u = 18446744073709551615 AND tz = '2026-01-15T09:00:00+09:00'",
 				"u > 0 AND tz = TIMESTAMP '2026-01-15T00:00:00Z'", "'2026-01-15' = DATE '2026-01-15' AND u > 0",
 			} {
 				cl.checkBoth(t, "SELECT id FROM placed WHERE "+where, nil, ids, one, false)
@@ -111,7 +111,7 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 			mismatch := func(at int) failure {
 				return failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": strconv.Itoa(at)}}
 			}
-			const insert = "INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (3, 3, 0, 0, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00', '2026-01-15', '1 day', '1', ARRAY[], NULL, MAP[])"
+			const insert = "INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (3, 3, 0, 0, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00+09:00', '2026-01-15', '1 day', '1', ARRAY[], NULL, MAP[])"
 			for _, cs := range []struct {
 				old, new string
 				want     failure
@@ -124,6 +124,8 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 				{"3, 0, 0,", "3, 0, 1e400,", outOfRange},
 				{"'0193a4b2", "'0193A4B2", invalid},
 				{"'2026-01-15'", "'2026-02-30'", invalid},
+				{"'2026-01-15T09:00:00+09:00'", "'2026-01-15T09:00:00'", invalid},
+				{"'2026-01-15T09:00:00+09:00'", "'0000-12-31T23:59:59Z'", outOfRange},
 				{"'1 day'", "'3652501 days'", outOfRange},
 				{"'1', ARRAY", "'{', ARRAY", invalid},
 				{"ARRAY[]", "ARRAY[1.234]", outOfRange},
@@ -160,11 +162,11 @@ func TestALiteralTakesTheTypeOfItsPlace(t *testing.T) {
 			}
 		},
 	}, func(t *testing.T, admin *client) {
-		admin.execDDL(t, sqlStep("CREATE TABLE placed (id INT64, u UINT64, d DECIMAL(12, 2), f FLOAT64, uu UUID, tz TIMESTAMP('Asia/Tokyo'), dt DATE, iv INTERVAL, j JSON, "+
+		admin.execDDL(t, sqlStep("CREATE TABLE placed (id INT64, u UINT64, d DECIMAL(12, 2), f FLOAT64, uu UUID, tz TIMESTAMP, dt DATE, iv INTERVAL, j JSON, "+
 			"a Array(DECIMAL(12, 2)), r Nullable(Struct(x INT64, y Nullable(STRING))), m Map(STRING, Array(UINT64)), PRIMARY KEY (u))"))
-		admin.batch(t, sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (1, 18446744073709551615, 0.5, 0.1, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00', '2026-01-15', '30 minutes', "+
+		admin.batch(t, sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (1, 18446744073709551615, 0.5, 0.1, '0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091', '2026-01-15T09:00:00+09:00', '2026-01-15', '30 minutes', "+
 			"'{\"a\": 1}', ARRAY[1, 2.5, 1e1], STRUCT(1, NULL), MAP['k' => ARRAY[1]])"),
-			sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (2, 0, 100, 1, '00000000-0000-0000-0000-000000000000', TIMESTAMP '2026-01-15T09:00:00', "+
+			sqlStep("INSERT INTO placed (id, u, d, f, uu, tz, dt, iv, j, a, r, m) VALUES (2, 0, 100, 1, '00000000-0000-0000-0000-000000000000', TIMESTAMP '2026-01-15T00:00:00Z', "+
 				"'0001-01-01', '0 seconds', 'null', ARRAY[], STRUCT(2 AS x, 'z' AS y), MAP[])"))
 	})
 }

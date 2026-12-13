@@ -301,8 +301,26 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 				return e(nomRecordType) + ".b", true
 			}
 		case nomTimeType.base():
-			if g.r.IntN(2) == 0 {
-				return e(t) + g.one(" + ", " - ") + e(intervalType), true
+			switch g.r.IntN(4) {
+			case 0:
+				return e(t) + g.one(" + ", " - ") + e(g.one2(intervalType, nomIntervalType)), true
+			case 1:
+				g.mark("query_calendar_function")
+				return "date_trunc(" + g.of(truncUnits) + ", " + g.expr(sc, t, depth) + ", " + g.of(timeZones) + ")", true
+			case 2:
+				g.mark("query_calendar_function")
+				return "time_bucket(" + g.of(bucketWidths) + ", " + g.expr(sc, t, depth) + ")", true
+			}
+		case nomDateType.base():
+			switch g.r.IntN(4) {
+			case 0:
+				return e(t) + g.one(" + ", " - ") + g.one("INTERVAL '1 day'", "INTERVAL '2 days'"), true
+			case 1:
+				g.mark("query_calendar_function")
+				return "add_months(" + g.expr(sc, t, depth) + ", " + g.one("1", "-1", "13") + ")", true
+			case 2:
+				g.mark("query_calendar_function")
+				return "date_trunc(" + g.of(dateTruncUnits) + ", " + g.expr(sc, t, depth) + ")", true
 			}
 		}
 		return "CAST(" + g.expr(sc, t.scalarType(), depth) + " AS " + t.nominal + ")", true
@@ -311,7 +329,15 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 	case boolType.base():
 		return g.pred(sc, depth), true
 	case int64Type.base():
-		switch g.r.IntN(14) {
+		switch g.r.IntN(17) {
+		case 14:
+			return e(nomDateType) + " - " + e(nomDateType), true
+		case 15:
+			g.mark("query_calendar_function")
+			return "date_part(" + g.of(partUnits) + ", " + g.expr(sc, g.one2(timeType, nomTimeType), depth) + ", " + g.of(timeZones) + ")", true
+		case 16:
+			g.mark("query_calendar_function")
+			return "date_part(" + g.of(datePartUnits) + ", " + g.expr(sc, g.one2(dateType, nomDateType), depth) + ")", true
 		case 0:
 			return e(t) + g.one(" + ", " - ", " * ") + e(t), true
 		case 1:
@@ -326,7 +352,7 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 		case 3:
 			return "abs" + e(t), true
 		case 4:
-			return "char_length" + e(stringType), true
+			return "char_length" + e(g.one2(stringType, nomStringType)), true
 		case 5:
 			return "byte_length" + e(g.one2(stringType, bytesType)), true
 		case 6:
@@ -394,7 +420,7 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 		case 0:
 			return e(t) + " || " + e(t), true
 		case 1:
-			return g.one("lower", "upper") + e(t), true
+			return g.one("lower", "upper", "trim") + e(g.one2(t, nomStringType)), true
 		case 2:
 			return e(recordType) + ".b", true
 		case 3:
@@ -422,25 +448,44 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 			return "CAST(" + g.expr(sc, nomBytesType, depth) + " AS BYTES)", true
 		}
 	case timeType.base():
-		switch g.r.IntN(3) {
+		switch g.r.IntN(6) {
 		case 0:
 			return e(t) + g.one(" + ", " - ") + e(intervalType), true
 		case 1:
-			return "CAST(" + g.expr(sc, dateType, depth) + " AS TIMESTAMP)", true
+			g.mark("query_calendar_function")
+			return "to_timestamp(" + g.expr(sc, g.one2(dateType, nomDateType), depth) + ", " + g.of(timeZones) + ")", true
 		case 2:
 			return "CAST(" + g.expr(sc, nomTimeType, depth) + " AS TIMESTAMP)", true
+		case 3:
+			g.mark("query_calendar_function")
+			return "date_trunc(" + g.of(truncUnits) + ", " + g.expr(sc, t, depth) + ", " + g.of(timeZones) + ")", true
+		case 4:
+			g.mark("query_calendar_function")
+			return "time_bucket(" + g.of(bucketWidths) + ", " + g.expr(sc, t, depth) + ")", true
+		case 5:
+			g.mark("query_calendar_function")
+			return "parse_timestamp(" + g.of(localTimes) + ", " + g.of(timeZones) + ")", true
 		}
 	case dateType.base():
-		switch g.r.IntN(3) {
+		switch g.r.IntN(5) {
 		case 0:
 			return e(t) + g.one(" + ", " - ") + g.one("INTERVAL '1 day'", "INTERVAL '2 days'", "INTERVAL '0 seconds'"), true
 		case 1:
-			return "CAST(" + g.expr(sc, timeType, depth) + " AS DATE)", true
+			g.mark("query_calendar_function")
+			return "to_date(" + g.expr(sc, g.one2(timeType, nomTimeType), depth) + ", " + g.of(timeZones) + ")", true
 		case 2:
 			return "CAST(" + g.expr(sc, nomDateType, depth) + " AS DATE)", true
+		case 3:
+			g.mark("query_calendar_function")
+			return "add_months(" + g.expr(sc, t, depth) + ", " + g.one("1", "-1", "13") + ")", true
+		case 4:
+			g.mark("query_calendar_function")
+			return "date_trunc(" + g.of(dateTruncUnits) + ", " + g.expr(sc, t, depth) + ")", true
 		}
 	case intervalType.base():
-		switch g.r.IntN(4) {
+		switch g.r.IntN(5) {
+		case 4:
+			return e(nomTimeType) + " - " + e(nomTimeType), true
 		case 0:
 			return e(timeType) + " - " + e(timeType), true
 		case 1:

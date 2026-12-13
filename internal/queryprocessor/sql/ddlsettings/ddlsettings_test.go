@@ -265,7 +265,7 @@ func TestIntegersAndTimestamps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start, _ := timeval.ParseTimestamp("2026-01-15T00:00:00Z", timeval.Zone{})
+	start, _ := timeval.ParseTimestamp("2026-01-15T00:00:00Z")
 	hour, _ := timeval.IntervalFromMicros(3_600_000_000)
 	if got["max_deliver"].Int != 1000 || got["floor"].Int != -5 || got["ack_wait"].Interval != hour || got["start_at"].Timestamp != start {
 		t.Errorf("the settings = %+v", got)

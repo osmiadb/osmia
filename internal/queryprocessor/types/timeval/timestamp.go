@@ -5,7 +5,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/tzdata"
 )
 
 // Timestamp is a TIMESTAMP: an instant from 0001-01-01T00:00:00Z to
@@ -55,21 +54,15 @@ func (t Timestamp) Unix() (sec int64, nsec int32) {
 	return sec, int32((t.micros - sec*microsPerSecond) * 1000)
 }
 
-// AppendFormat appends the text of t in the zone z. The text is RFC 3339
-// with 6 digits of the fraction of a second. For the zero Zone, it has the
-// time in UTC and the offset Z. For another zone, it has the time on the
-// clock of the zone and the offset ±hh:mm. An offset with seconds, such as a
-// local mean time, is cut to whole minutes toward 0, and the text has the
-// time that this offset gives, so that it names the same instant. When the
-// clock of the zone reads a time of the year 10000, the year has 5 digits.
-func (t Timestamp) AppendFormat(b []byte, z Zone) []byte {
-	offset := z.offset(floorDiv(t.micros, microsPerSecond))
-	offset -= offset % 60
-	local := t.micros + offset*microsPerSecond
-	days := floorDiv(local, microsPerDay)
+// AppendFormat appends the text of t: RFC 3339 in UTC with 6 digits of the
+// fraction of a second and the offset Z, such as
+// 2026-01-15T00:00:00.000000Z. The year has 4 digits in the range of
+// TIMESTAMP.
+func (t Timestamp) AppendFormat(b []byte) []byte {
+	days := floorDiv(t.micros, microsPerDay)
 	y, m, d := civilFromDays(days)
 	b = appendDate(b, y, m, d)
-	tod := local - days*microsPerDay
+	tod := t.micros - days*microsPerDay
 	b = append(b, 'T')
 	b = appendDigits(b, tod/(3600*microsPerSecond), 2)
 	b = append(b, ':')
@@ -78,21 +71,11 @@ func (t Timestamp) AppendFormat(b []byte, z Zone) []byte {
 	b = appendDigits(b, tod/microsPerSecond%60, 2)
 	b = append(b, '.')
 	b = appendDigits(b, tod%microsPerSecond, 6)
-	if z.loc == nil {
-		return append(b, 'Z')
-	}
-	sign := byte('+')
-	if offset < 0 {
-		sign, offset = '-', -offset
-	}
-	b = append(b, sign)
-	b = appendDigits(b, offset/3600, 2)
-	b = append(b, ':')
-	return appendDigits(b, offset/60%60, 2)
+	return append(b, 'Z')
 }
 
-// Format returns the text of t in the zone z, as AppendFormat writes it.
-func (t Timestamp) Format(z Zone) string { return string(t.AppendFormat(nil, z)) }
+// Format returns the text of t, as AppendFormat writes it.
+func (t Timestamp) Format() string { return string(t.AppendFormat(nil)) }
 
 // ParseTimestamp reads the text of an instant: RFC 3339 in the form
 // YYYY-MM-DDThh:mm:ss[.fraction](Z|±hh:mm), with these rules.
@@ -100,25 +83,23 @@ func (t Timestamp) Format(z Zone) string { return string(t.AppendFormat(nil, z))
 //   - 'T' and 'Z' are uppercase. A space can take the place of 'T'.
 //   - The fraction has 1 to 9 digits. The digits after the 6th are cut.
 //   - The second 60, a leap second, is not accepted.
-//   - The offset is from -23:59 to +23:59.
-//   - The year has 4 digits, or 5 digits that do not begin with 0, such as
-//     the year 10000 that AppendFormat writes in a zone ahead of UTC.
-//   - The text can lack the offset only when z is not the zero Zone. The
-//     time is then a time on the clock of z. It fails with INVALID_VALUE
-//     when the clock skips that time or reads it twice.
+//   - The offset is from -23:59 to +23:59, and the text must have it.
 //
 // It fails with INVALID_VALUE when s breaks the form, and with
 // VALUE_OUT_OF_RANGE when the instant is outside the range of TIMESTAMP.
-func ParseTimestamp(s string, z Zone) (Timestamp, error) {
+func ParseTimestamp(s string) (Timestamp, error) {
 	var c civil
 	var offset int64
 	hasOffset := false
-	n, f := scanDate(s, &c, true)
+	n, f := scanDate(s, &c)
 	if f == (fault{}) {
 		n, f = scanTime(s, n, &c)
 	}
 	if f == (fault{}) {
 		n, hasOffset, offset, f = scanOffset(s, n)
+	}
+	if f == (fault{}) && !hasOffset {
+		f = fault{needOffset, n}
 	}
 	if f == (fault{}) && n < len(s) {
 		f = fault{long, n}
@@ -126,22 +107,7 @@ func ParseTimestamp(s string, z Zone) (Timestamp, error) {
 	if f != (fault{}) {
 		return Timestamp{}, f.timestampError()
 	}
-	wall := daysFromCivil(c.year, c.month, c.day)*secondsPerDay + c.hour*3600 + c.minute*60 + c.second
-	sec := wall - offset
-	if !hasOffset {
-		if z.loc == nil {
-			return Timestamp{}, dberr.New(reasons.InvalidValue, "the TIMESTAMP text has no offset; write Z or ±hh:mm after the time")
-		}
-		r := tzdata.Resolve(z.loc, wall)
-		switch r.Occurrence {
-		case tzdata.Skipped:
-			return Timestamp{}, dberr.New(reasons.InvalidValue, "the TIMESTAMP text has no offset, and the clock of the time zone skips its time; write the offset")
-		case tzdata.Repeated:
-			return Timestamp{}, dberr.New(reasons.InvalidValue, "the TIMESTAMP text has no offset, and the clock of the time zone reads its time twice; write the offset to choose one")
-		case tzdata.Once:
-		}
-		sec = r.First
-	}
+	sec := daysFromCivil(c.year, c.month, c.day)*secondsPerDay + c.hour*3600 + c.minute*60 + c.second - offset
 	t, ok := TimestampFromMicros(sec*microsPerSecond + c.micros)
 	if !ok {
 		return Timestamp{}, outOfRangeTimestamp()
@@ -232,8 +198,6 @@ func (f fault) timestampError() error {
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the TIMESTAMP text needs an offset, Z or ±hh:mm, at the position %d", f.at))
 	case long:
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the TIMESTAMP text goes on at the position %d, after the end of the form YYYY-MM-DDThh:mm:ss[.fraction](Z|±hh:mm)", f.at))
-	case zeroYear:
-		return dberr.New(reasons.InvalidValue, "the year of the TIMESTAMP text has 5 digits and begins with 0; a year before 10000 has 4 digits")
 	case badMonth:
 		return dberr.New(reasons.InvalidValue, "the month of the TIMESTAMP text is not 01 to 12")
 	case badDay:

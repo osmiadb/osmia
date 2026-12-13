@@ -7,8 +7,33 @@ import "testing"
 func FuzzParseTimestamp(f *testing.F) {
 	for _, s := range []string{
 		"2026-01-15T09:00:00+09:00", "2026-01-15 00:00:00.123456789Z",
-		"2024-03-10T02:30:00", "2024-11-03T01:30:00", "10000-01-01T08:59:59.999999+09:00",
-		"0000-12-31T19:03:58", "1990-12-31T23:59:60Z", "",
+		"2024-03-10T02:30:00", "0000-12-31T23:00:00-01:00", "1990-12-31T23:59:60Z", "",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		ts, err := ParseTimestamp(s)
+		if err != nil {
+			if !isReason(reason(err)) {
+				t.Fatalf("ParseTimestamp(%q) failed with %v, not INVALID_VALUE or VALUE_OUT_OF_RANGE", s, err)
+			}
+			return
+		}
+		text := ts.Format()
+		if got, err := ParseTimestamp(text); err != nil || got != ts {
+			t.Fatalf("ParseTimestamp(%q) = %d, %v, want %d, the value of %q", text, got.Micros(), err, ts.Micros(), s)
+		}
+	})
+}
+
+// FuzzParseLocal checks that ParseLocal fails only with its reasons, that it
+// reads each text with an offset that ParseTimestamp reads as the same
+// instant in every zone, and that it reads the text of each instant as that
+// instant.
+func FuzzParseLocal(f *testing.F) {
+	for _, s := range []string{
+		"2026-01-15T09:00:00+09:00", " 2026/1/5 9:00 ", "2026-1-5", "2024-03-10T02:30:00",
+		"2024-11-03 01:30", "0001-01-01", "9999-12-31 23:59:59.9999999-0100", "2026-01-15 t", "",
 	} {
 		f.Add(s, false)
 		f.Add(s, true)
@@ -19,18 +44,16 @@ func FuzzParseTimestamp(f *testing.F) {
 		if zoned {
 			z = newYork
 		}
-		ts, err := ParseTimestamp(s, z)
+		ts, err := ParseLocal(s, z)
 		if err != nil {
 			if !isReason(reason(err)) {
-				t.Fatalf("ParseTimestamp(%q) failed with %v, not INVALID_VALUE or VALUE_OUT_OF_RANGE", s, err)
+				t.Fatalf("ParseLocal(%q) failed with %v, not INVALID_VALUE or VALUE_OUT_OF_RANGE", s, err)
 			}
-			return
+		} else if got, err := ParseLocal(ts.Format(), z); err != nil || got != ts {
+			t.Fatalf("ParseLocal(%q) = %d, %v, want %d, the value of %q", ts.Format(), got.Micros(), err, ts.Micros(), s)
 		}
-		for _, z := range []Zone{z, {}} {
-			text := ts.Format(z)
-			if got, err := ParseTimestamp(text, z); err != nil || got != ts {
-				t.Fatalf("ParseTimestamp(%q) = %d, %v, want %d, the value of %q", text, got.Micros(), err, ts.Micros(), s)
-			}
+		if strict, serr := ParseTimestamp(s); serr == nil && (err != nil || ts != strict) {
+			t.Fatalf("ParseLocal(%q) = %d, %v, and ParseTimestamp reads %d", s, ts.Micros(), err, strict.Micros())
 		}
 	})
 }

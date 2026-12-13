@@ -34,7 +34,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				"CREATE TYPE t_str AS STRING",
 				"CREATE TYPE t_bytes AS BYTES",
 				"CREATE TYPE t_uuid AS UUID",
-				"CREATE TYPE t_ts AS TIMESTAMP('Asia/Tokyo')",
+				"CREATE TYPE t_ts AS TIMESTAMP",
 				"CREATE TYPE t_date AS DATE",
 				"CREATE TYPE t_iv AS INTERVAL",
 				"CREATE TYPE IF NOT EXISTS t_i64 AS INT64",
@@ -56,7 +56,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 					values(stringValue("public"), stringValue("t_i64"), stringValue("INT64")),
 					values(stringValue("public"), stringValue("t_iv"), stringValue("INTERVAL")),
 					values(stringValue("public"), stringValue("t_str"), stringValue("STRING")),
-					values(stringValue("public"), stringValue("t_ts"), stringValue("TIMESTAMP('Asia/Tokyo')")),
+					values(stringValue("public"), stringValue("t_ts"), stringValue("TIMESTAMP")),
 					values(stringValue("public"), stringValue("t_u64"), stringValue("UINT64")),
 					values(stringValue("public"), stringValue("t_uuid"), stringValue("UUID")),
 				}, false)

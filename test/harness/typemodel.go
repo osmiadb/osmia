@@ -469,8 +469,9 @@ func tenantOf(v Value) (id string, ok bool) {
 var simpleKinds = map[syntax.TypeKind]types.Kind{
 	syntax.TypeBool: types.Bool, syntax.TypeInt64: types.Int64, syntax.TypeUint64: types.Uint64,
 	syntax.TypeFloat64: types.Float64, syntax.TypeString: types.String, syntax.TypeBytes: types.Bytes,
-	syntax.TypeUUID: types.UUID, syntax.TypeDate: types.Date, syntax.TypeInterval: types.Interval,
-	syntax.TypeJSON: types.JSON,
+	syntax.TypeUUID: types.UUID, syntax.TypeTimestamp: types.Timestamp, syntax.TypeDate: types.Date,
+	syntax.TypeInterval: types.Interval,
+	syntax.TypeJSON:     types.JSON,
 }
 
 // typeResolver resolves a nominal type name in the namespace public to its
@@ -529,15 +530,6 @@ func typeOfWith(st *syntax.Type, resolve typeResolver) (types.Type, error) {
 			return types.Type{}, fmt.Errorf("the scale of a DECIMAL: %w", err)
 		}
 		return types.DecimalOf(p, s)
-	case syntax.TypeTimestamp:
-		if st.TimeZone == nil {
-			return types.Of(types.Timestamp), nil
-		}
-		z, err := timeval.LoadZone(st.TimeZone.Text)
-		if err != nil {
-			return types.Type{}, err
-		}
-		return types.TimestampIn(z), nil
 	case syntax.TypeNamed:
 		if st.Name == nil || st.Name.Name == nil {
 			return types.Type{}, errors.New("a named type has no name")
@@ -562,6 +554,6 @@ func typeOfWith(st *syntax.Type, resolve typeResolver) (types.Type, error) {
 	return types.Of(k), nil
 }
 
-// sameType reports whether a and b are the same type, with the same time
-// zones and nominal type identity.
+// sameType reports whether a and b are the same type, with the same nominal
+// type identity.
 func sameType(a, b types.Type) bool { return a.Equal(b) && a.String() == b.String() }

@@ -13,7 +13,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
@@ -191,11 +190,11 @@ func TestACommitAfterTheDropOfAColumnThatItReadConflicts(t *testing.T) {
 
 // partsTable returns the definition of the table 7 with the columns c1
 // INT64, its key, c2 STRING DEFAULT 'x', c3 INT64 AS (c1 * 2) STORED, c4
-// TIMESTAMP('Asia/Tokyo'), c5 Struct(a INT64, b Nullable(STRING)), and c6
-// Nullable(TIMESTAMP('Asia/Tokyo')), as edit changes it.
+// DECIMAL(12, 2), c5 Struct(a INT64, b Nullable(STRING)), and c6
+// Nullable(DECIMAL(12, 2)), as edit changes it.
 func partsTable(t *testing.T, edit func(d *catalog.Table) error) *catalog.Table {
 	t.Helper()
-	tokyo, err := timeval.LoadZone("Asia/Tokyo")
+	amount, err := types.DecimalOf(12, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,12 +206,12 @@ func partsTable(t *testing.T, edit func(d *catalog.Table) error) *catalog.Table 
 	if err != nil {
 		t.Fatal(err)
 	}
-	nullTokyo, err := types.NullableOf(types.TimestampIn(tokyo))
+	nullAmount, err := types.NullableOf(amount)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := catalog.NewTable(7)
-	for i, typ := range []types.Type{types.Of(types.Int64), types.Of(types.String), types.Of(types.Int64), types.TimestampIn(tokyo), shape, nullTokyo} {
+	for i, typ := range []types.Type{types.Of(types.Int64), types.Of(types.String), types.Of(types.Int64), amount, shape, nullAmount} {
 		if _, err := d.AddColumn(fmt.Sprintf("c%d", i+1), typ); err != nil {
 			t.Fatal(err)
 		}
@@ -269,8 +268,8 @@ func usesParts(t *testing.T) (*Tx, commitrequest.Request) {
 // change after its snapshot changed a part of the definition of a column
 // that a statement used: the DEFAULT of a column that it left out, the
 // expression of a generated column of the rows that it wrote, and the type
-// of each column that it used, with the time zone and the fields of a
-// Struct. A change of a part that no statement used is no conflict, and so
+// of each column that it used, with the digits of a DECIMAL and the fields
+// of a Struct. A change of a part that no statement used is no conflict, and so
 // is a rename, which changes the text of a generated expression and keeps
 // what it computes, the drop of a column whose DEFAULT alone a statement
 // used, and a change of the type of a column with no DEFAULT that a
@@ -287,7 +286,7 @@ func TestACommitAfterAChangeOfAPartOfAColumnThatItUsedConflicts(t *testing.T) {
 		step int
 	}{
 		{"a new DEFAULT of a column that no statement left out", func(d *catalog.Table) error {
-			d.Columns[3].Default = &catalog.Expression{SQL: "'2026-01-15T09:00:00'"}
+			d.Columns[3].Default = &catalog.Expression{SQL: "0"}
 			return nil
 		}, -1},
 		{"a rename of the column that a generated expression reads", func(d *catalog.Table) error {
@@ -299,12 +298,12 @@ func TestACommitAfterAChangeOfAPartOfAColumnThatItUsedConflicts(t *testing.T) {
 			d.Columns = slices.Delete(d.Columns, 1, 2)
 			return nil
 		}, -1},
-		{"a time zone of a column with no DEFAULT that a statement left out", func(d *catalog.Table) error {
-			d.Columns[5].Type = typestest.Nullable(types.Of(types.Timestamp))
+		{"a type of a column with no DEFAULT that a statement left out", func(d *catalog.Table) error {
+			d.Columns[5].Type = typestest.Nullable(typestest.Must(types.DecimalOf(18, 2)))
 			return nil
 		}, -1},
 		{"a DEFAULT of a column with none that a statement left out", func(d *catalog.Table) error {
-			d.Columns[5].Default = &catalog.Expression{SQL: "'2026-01-15T09:00:00'"}
+			d.Columns[5].Default = &catalog.Expression{SQL: "1.5"}
 			return nil
 		}, 0},
 		{"SET DEFAULT", func(d *catalog.Table) error {
@@ -323,8 +322,8 @@ func TestACommitAfterAChangeOfAPartOfAColumnThatItUsedConflicts(t *testing.T) {
 			d.Columns[2].Generated = nil
 			return nil
 		}, 1},
-		{"a time zone of a column that a statement read", func(d *catalog.Table) error {
-			d.Columns[3].Type = types.Of(types.Timestamp)
+		{"a type of a column that a statement read", func(d *catalog.Table) error {
+			d.Columns[3].Type = typestest.Must(types.DecimalOf(18, 2))
 			return nil
 		}, 2},
 		{"a drop of a column that a statement read", func(d *catalog.Table) error {
@@ -372,7 +371,7 @@ func TestACommitOfATransactionThatWroteOnlyItsRecordFollowsNoChange(t *testing.T
 	def := partsTable(t, func(*catalog.Table) error { return nil })
 	for _, edit := range []func(d *catalog.Table) error{
 		func(d *catalog.Table) error {
-			d.Columns[3].Type = types.Of(types.Timestamp)
+			d.Columns[3].Type = typestest.Must(types.DecimalOf(18, 2))
 			return nil
 		},
 		func(d *catalog.Table) error {

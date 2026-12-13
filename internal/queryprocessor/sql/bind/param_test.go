@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
-	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // metadataOf returns the metadata of err, an error of the DB, or nil.
@@ -70,11 +69,6 @@ func paramCatalog(t *testing.T) oneTable {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zTokyo, err := timeval.LoadZone("Asia/Tokyo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tsTokyo := types.TimestampIn(zTokyo)
 	nullStr, err := types.NullableOf(types.Of(types.String))
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +81,7 @@ func paramCatalog(t *testing.T) oneTable {
 		{Name: "b", Type: types.Of(types.Bytes)},
 		{Name: "d", Type: dec10},
 		{Name: "f", Type: types.Of(types.Float64)},
-		{Name: "ts", Type: tsTokyo},
+		{Name: "ts", Type: types.Of(types.Timestamp)},
 		{Name: "dt", Type: types.Of(types.Date)},
 		{Name: "iv", Type: types.Of(types.Interval)},
 		{Name: "j", Type: types.Of(types.JSON)},
@@ -220,7 +214,7 @@ func paramCases() []paramCase {
 		{"SELECT CAST($p1 AS INT64) AS v", []wantParam{{typ: "INT64", exact: true}}},
 		{"SELECT CAST($p1 AS Nullable(INT64)) AS v", []wantParam{{typ: "Nullable(INT64)", exact: true}}},
 		{"SELECT CAST($p1 AS DECIMAL(10, 2)) AS v", []wantParam{{typ: "DECIMAL(10, 2)", exact: true, anyDecimal: false}}},
-		{"SELECT CAST($p1 AS TIMESTAMP('Asia/Tokyo')) AS v", []wantParam{{typ: "TIMESTAMP('Asia/Tokyo')", exact: true}}},
+		{"SELECT CAST($p1 AS TIMESTAMP) AS v", []wantParam{{typ: "TIMESTAMP", exact: true}}},
 		{"SELECT CAST($p1 AS Array(STRING)) AS v", []wantParam{{typ: "Array(STRING)", exact: true}}},
 		{"SELECT CAST(CAST($p1 AS STRING) AS BYTES) AS v", []wantParam{{typ: "STRING", exact: true}}},
 	}
@@ -363,6 +357,8 @@ func TestTheOccurrencesOfANamedParameterUnify(t *testing.T) {
 		{"SELECT id FROM t WHERE nname = $x AND upper($x) = 'A'", "Nullable(public.code)", false, false},
 		{"SELECT id FROM t WHERE upper($x) = 'A' AND nname = $x", "Nullable(public.code)", false, false},
 		{"SELECT id FROM t WHERE upper($x) = 'A' AND lower($x) = 'a'", "Nullable(STRING)", false, false},
+		{"SELECT id FROM t WHERE nname = $x AND to_date(ts, $x) = DATE '2026-01-15'", "Nullable(public.code)", false, false},
+		{"SELECT id FROM t WHERE json_value(j, $x) IS NULL AND s = $x", "Nullable(STRING)", false, false},
 		{"SELECT id FROM t WHERE ns = $x AND CAST($x AS STRING) <> ''", "STRING", true, false},
 		{"SELECT CAST($x AS Nullable(STRING)) AS a, CAST($x AS Nullable(STRING)) AS b", "Nullable(STRING)", true, false},
 	} {
@@ -389,6 +385,7 @@ func TestTheOccurrencesOfANamedParameterUnify(t *testing.T) {
 		{"SELECT id FROM t WHERE nid = $x OR nid2 = $x", 42},
 		{"SELECT id FROM t WHERE nid = $x OR id = $x", 40},
 		{"SELECT id FROM t WHERE id = $x OR s = $x", 38},
+		{"SELECT id FROM t WHERE nname = $x OR json_value(j, $x) IS NULL", 51},
 		{"SELECT CAST($x AS STRING) AS a, CAST($x AS Nullable(STRING)) AS b", 37},
 	} {
 		_, err := bindInBound(t, c.sql, cat, cat)

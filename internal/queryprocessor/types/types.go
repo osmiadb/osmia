@@ -2,9 +2,9 @@
 //
 // A Type is the type of a column, of an expression, or of a parameter. Its
 // Kind is one of the kinds below. DECIMAL has a precision and a scale,
-// TIMESTAMP a time zone, Array the type of its elements, Map the types of
-// its keys and its values, Struct its fields, and Nominal a nominal scalar
-// type over a built-in ordered scalar type. Nullable is a flag of a Type:
+// Array the type of its elements, Map the types of its keys and its values,
+// Struct its fields, and Nominal a nominal scalar type over a built-in
+// ordered scalar type. Nullable is a flag of a Type:
 // Nullable(T) is T with the flag.
 //
 // The functions that build a Type check the rules of the types: which type

@@ -68,7 +68,7 @@ func TestCreateAndDropTypeBind(t *testing.T) {
 		"CREATE TYPE t_dec AS DECIMAL(12, 2)",
 		"CREATE TYPE t_str AS STRING",
 		"CREATE TYPE t_bytes AS BYTES",
-		"CREATE TYPE t_ts AS TIMESTAMP('Asia/Tokyo')",
+		"CREATE TYPE t_ts AS TIMESTAMP",
 		"CREATE TYPE t_date AS DATE",
 		"CREATE TYPE t_iv AS INTERVAL",
 		"CREATE TYPE t_uuid AS UUID",

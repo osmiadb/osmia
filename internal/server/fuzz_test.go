@@ -6,10 +6,13 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,14 +42,24 @@ const fuzzSentinel = "osmia_fuzz_secret_sentinel_921"
 
 func assertNoSentinelInDBErr(t *testing.T, contextLabel string, err error) {
 	t.Helper()
+	if leak := sentinelLeak(t, err); leak != "" {
+		t.Fatalf("%s leaked sentinel into %s", contextLabel, leak)
+	}
+}
+
+// sentinelLeak returns where err holds fuzzSentinel, in its message or in
+// its metadata, or "" when it does not hold it.
+func sentinelLeak(t testing.TB, err error) string {
+	t.Helper()
 	if strings.Contains(err.Error(), fuzzSentinel) {
-		t.Fatalf("%s leaked sentinel into error message: %q", contextLabel, err.Error())
+		return fmt.Sprintf("error message: %q", err.Error())
 	}
 	for k, v := range dberrtest.Metadata(t, err) {
 		if strings.Contains(k, fuzzSentinel) || strings.Contains(v, fuzzSentinel) {
-			t.Fatalf("%s leaked sentinel into metadata %q=%q", contextLabel, k, v)
+			return fmt.Sprintf("metadata %q=%q", k, v)
 		}
 	}
+	return ""
 }
 
 func FuzzParseMinCatalogVersionHeader(f *testing.F) {
@@ -183,6 +196,14 @@ func checkDecodedValueErr(t *testing.T, label string, err error) {
 	if err == nil {
 		return
 	}
+	checkDecodeErr(t, label, err)
+	assertNoSentinelInDBErr(t, label, err)
+}
+
+// checkDecodeErr fails t unless err is an error of the DB other than
+// INTERNAL.
+func checkDecodeErr(t *testing.T, label string, err error) {
+	t.Helper()
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok {
 		t.Fatalf("%s returned non-dberr %T: %v", label, err, err)
@@ -190,7 +211,54 @@ func checkDecodedValueErr(t *testing.T, label string, err error) {
 	if e.Reason() == reasons.Internal {
 		t.Fatalf("%s returned INTERNAL: %v", label, err)
 	}
-	assertNoSentinelInDBErr(t, label, err)
+}
+
+// checkParamsErr checks the error err of params for the parameters ps as
+// checkDecodedValueErr does, with paramsLeak for the sentinel.
+func checkParamsErr(t *testing.T, label string, ps map[string]*osmiav1.Value, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	checkDecodeErr(t, label, err)
+	if leak := paramsLeak(t, ps, err); leak != "" {
+		t.Fatalf("%s leaked sentinel into %s", label, leak)
+	}
+}
+
+// paramsLeak returns where the error err of params for the parameters ps
+// holds fuzzSentinel, or "". The name of a parameter is a name, not a data
+// value, and an error may hold it: when a name of ps holds the sentinel, err
+// may hold it too. The values under clean names are checked on their own.
+func paramsLeak(t testing.TB, ps map[string]*osmiav1.Value, err error) string {
+	t.Helper()
+	if hasSentinelKey(ps) {
+		return ""
+	}
+	return sentinelLeak(t, err)
+}
+
+// hasSentinelKey reports whether a name of the parameters ps holds
+// fuzzSentinel.
+func hasSentinelKey(ps map[string]*osmiav1.Value) bool {
+	for name := range ps {
+		if strings.Contains(name, fuzzSentinel) {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanNames returns the values of the parameters ps under clean names, in
+// the order of the sorted names of ps. An error of params for the result may
+// not hold fuzzSentinel, so a leak of a value is caught even when a name of
+// ps holds the sentinel.
+func cleanNames(ps map[string]*osmiav1.Value) map[string]*osmiav1.Value {
+	vs := make([]*osmiav1.Value, 0, len(ps))
+	for _, name := range slices.Sorted(maps.Keys(ps)) {
+		vs = append(vs, ps[name])
+	}
+	return paramsOf(vs...)
 }
 
 func FuzzDecodeParams(f *testing.F) {
@@ -228,6 +296,13 @@ func FuzzDecodeParams(f *testing.F) {
 		}))
 		f.Add(marshalSeed(&osmiav1.ArrayValue{Values: vs}))
 	}
+	// The sentinel in the names of the parameters, which an error may hold.
+	f.Add(marshalSeed(&osmiav1.ExecuteTxRequest{
+		Steps: []*osmiav1.SqlStep{
+			{Sql: "SELECT $p1", Params: map[string]*osmiav1.Value{"00" + fuzzSentinel: pv(int64(1))}},
+			{Sql: "SELECT $p1", Params: map[string]*osmiav1.Value{fuzzSentinel: decimalPV("not a decimal")}},
+		},
+	}))
 	f.Add([]byte{})
 	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0xff})
 
@@ -236,7 +311,11 @@ func FuzzDecodeParams(f *testing.F) {
 		if proto.Unmarshal(data, &tx) == nil {
 			for _, st := range tx.GetSteps() {
 				_, err := params(st.GetParams(), "the statement 1")
-				checkDecodedValueErr(t, "params(ExecuteTxRequest)", err)
+				checkParamsErr(t, "params(ExecuteTxRequest)", st.GetParams(), err)
+				if hasSentinelKey(st.GetParams()) {
+					_, err := params(cleanNames(st.GetParams()), "the statement 1")
+					checkDecodedValueErr(t, "params(ExecuteTxRequest clean names)", err)
+				}
 			}
 		}
 
@@ -432,4 +511,48 @@ func FuzzConnectHTTPJSON(f *testing.F) {
 			t.Fatalf("POST %s (ct=%q ce=%q) halted server with codes %v", proc, contentType, contentEncoding, haltCodes)
 		}
 	})
+}
+
+// TestParamsLeakAllowsTheSentinelInAName checks the check of the errors of
+// params in FuzzDecodeParams. An error may hold the name of a parameter,
+// and the sentinel in a name is no leak. The sentinel in an error for clean
+// names is a leak.
+func TestParamsLeakAllowsTheSentinelInAName(t *testing.T) {
+	for _, ps := range []map[string]*osmiav1.Value{
+		{"00" + fuzzSentinel: pv(int64(1))},
+		{fuzzSentinel: decimalPV("not a decimal")},
+	} {
+		_, err := params(ps, "the statement 1")
+		if err == nil || !strings.Contains(err.Error(), fuzzSentinel) {
+			t.Fatalf("params(%v) returned %v, want an error that holds the name", slices.Collect(maps.Keys(ps)), err)
+		}
+		checkDecodeErr(t, "params", err)
+		if leak := paramsLeak(t, ps, err); leak != "" {
+			t.Errorf("params(%v): paramsLeak reported %s, want none", slices.Collect(maps.Keys(ps)), leak)
+		}
+	}
+	ps := map[string]*osmiav1.Value{"p1": decimalPV(fuzzSentinel)}
+	leaked := dberr.New(reasons.InvalidValue, "the decimal "+fuzzSentinel+" does not parse")
+	if paramsLeak(t, ps, leaked) == "" {
+		t.Errorf("paramsLeak reported no leak of %q for clean names", leaked.Error())
+	}
+
+	// A name with the sentinel hides a leak of the value under a clean name.
+	// The values under clean names catch it.
+	mixed := map[string]*osmiav1.Value{"a": decimalPV(fuzzSentinel), "z_" + fuzzSentinel: pv(int64(1))}
+	if leak := paramsLeak(t, mixed, leaked); leak != "" {
+		t.Errorf("paramsLeak reported %s for a name with the sentinel, want none", leak)
+	}
+	clean := cleanNames(mixed)
+	if hasSentinelKey(clean) {
+		t.Fatalf("cleanNames returned the names %v, want names without the sentinel", slices.Collect(maps.Keys(clean)))
+	}
+	if !proto.Equal(clean["p1"], mixed["a"]) || !proto.Equal(clean["p2"], mixed["z_"+fuzzSentinel]) {
+		t.Fatalf("cleanNames(%v) = %v, want the values in the order of the sorted names", mixed, clean)
+	}
+	if paramsLeak(t, clean, leaked) == "" {
+		t.Errorf("paramsLeak reported no leak of %q for the values of a under a clean name", leaked.Error())
+	}
+	_, err := params(clean, "the statement 1")
+	checkDecodedValueErr(t, "params(clean names)", err)
 }

@@ -249,8 +249,10 @@ func pinnedStreamPage(p plan.Plan) bool {
 // MultiView. Each shardSnap has its own mutex so scans across different shards
 // run concurrently without blocking one another.
 type shardSnap struct {
-	shard           Shard
-	view            View
+	shard Shard
+	view  View
+	// lsn is the LSN of view, which stays after an expiry closed view.
+	lsn             logentry.LSN
 	taken           time.Time
 	releaseInFlight func()
 
@@ -334,6 +336,7 @@ func openShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 	return &shardSnap{
 		shard:           sh,
 		view:            view,
+		lsn:             view.LSN(),
 		taken:           sh.LeaderTime(),
 		releaseInFlight: release,
 	}, nil
@@ -531,7 +534,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 			mv.tableTenant[path.Target.Def.ID] = path.Target.Def.HasTenant()
 		}
 
-		mv.snapEntry = p.snapshots.add(metaSnap.view.LSN(), metaSnap.taken)
+		mv.snapEntry = p.snapshots.add(metaSnap.lsn, metaSnap.taken)
 		p.snapshots.watch(mv.snapEntry, holderQuery, mv.expire)
 		mv.watchShards()
 
@@ -742,7 +745,7 @@ func (mv *MultiView) watchShards() {
 		if sub == nil || sub.snapshots == mv.snapshots {
 			continue
 		}
-		e := sub.snapshots.add(sn.view.LSN(), sn.taken)
+		e := sub.snapshots.add(sn.lsn, sn.taken)
 		mv.shardEntries = append(mv.shardEntries, shardEntry{sub.snapshots, e})
 		sub.snapshots.watch(e, holderQuery, mv.expire)
 	}

@@ -5,8 +5,10 @@ import (
 	"testing"
 	"testing/synctest"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // After Meta installed a snapshot, the CatalogSyncer keeps no catalog change
@@ -51,4 +53,31 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 			t.Errorf("the worker of a Consumer that the catalog does not have = %v, want OBJECT_NOT_FOUND", err)
 		}
 	})
+}
+
+// A query across the tenants whose snapshot of Meta ends as the query
+// registers it, because the Processor of Meta ended its requests, fails
+// with that error, also while it registers its snapshots of the other
+// shards, whose views the end closed.
+func TestAQueryAcrossTheTenantsThatEndsAsItStartsFails(t *testing.T) {
+	n, lead := openLead(t)
+	ta, tb, _, _ := distinctShardTenants(t)
+	if err := runSQL(t, lead, "CREATE TABLE kv (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tn := range []tenant.ID{ta, tb} {
+		if err := execOn(t.Context(), lead, tn, "INSERT INTO kv (id) VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n.meta.proc.EndInProgress(dberr.New(reasons.LeaderUnavailable, "the test ended the requests of Meta"))
+	var rows collectRows
+	err := lead.Query(t.Context(), tenant.ID{}, "SELECT id FROM kv", nil, &rows)
+	n.meta.proc.ResumeNew()
+	if reasonOf(err) != reasons.LeaderUnavailable {
+		t.Fatalf("a query across the tenants after Meta ended its requests = %v, want LEADER_UNAVAILABLE", err)
+	}
+	if err := lead.Query(t.Context(), tenant.ID{}, "SELECT id FROM kv", nil, &rows); err != nil {
+		t.Fatalf("a query across the tenants after Meta resumed = %v", err)
+	}
 }

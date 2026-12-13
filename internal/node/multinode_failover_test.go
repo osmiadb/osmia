@@ -264,10 +264,13 @@ func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) 
 		ctx, cancel := c.within(time.Minute)
 		defer cancel()
 		rows := &pausingRows{pause: func() {
+			term := sh.adj.Load()
 			if err := g.Transfer(2); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.sim.WaitUntil(ctx, func() bool { return sh.adj.Load() == nil }); err != nil {
+			// The term stops its waits after its Processor ended the
+			// requests in progress.
+			if err := c.sim.WaitUntil(ctx, func() bool { return isClosed(term.Stopped()) }); err != nil {
 				t.Fatalf("move the leadership of shard %q to node 2: %v", shardA, err)
 			}
 		}}

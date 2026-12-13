@@ -33,13 +33,14 @@ func sharedCatalog(t *testing.T) multiTable {
 	_, _ = sharedRef.AddLink("sec", []catalog.ColumnID{secCol}, secrets.ID, catalog.PublicName, "secrets")
 	sharedRef.Shared = true
 
-	// Tenant table: public.invoices (tn STRING, id INT64, plan_id INT64, TENANT KEY (tn))
+	// Tenant table: public.invoices (tn tk_string, id INT64, plan_id INT64) TENANT KEY (tn)
 	invoices := catalog.NewTable(23)
-	tnCol, _ := invoices.AddColumn("tn", types.Of(types.String))
+	tk := testTenantTypes["tk_string"]
+	tnCol, _ := invoices.AddColumn("tn", types.NominalOf(types.NominalTarget{ID: uint64(tk.ID), Schema: catalog.PublicName, Name: "tk_string", IsTenant: true}, tk.Base))
 	iid, _ := invoices.AddColumn("id", types.Of(types.Int64))
 	_, _ = invoices.AddColumn("plan_id", types.Of(types.Int64))
 	_ = invoices.SetPrimaryKey("_pkey", []catalog.ColumnID{iid})
-	invoices.TenantColumn = tnCol
+	invoices.TenantColumn, invoices.TenantType = tnCol, tk.ID
 
 	return multiTable{
 		byName: map[string]*catalog.Table{
@@ -81,26 +82,28 @@ func (m multiTable) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, e
 	return nil, false, nil
 }
 
-func TestBindCreateTableSharedValidation(t *testing.T) {
-	cat := sharedCatalog(t)
-
-	// Valid SHARED standard table.
-	st, err := bindIn(t, "CREATE TABLE flags (id INT64, enabled BOOL, SHARED, PRIMARY KEY (id))", cat, cat)
-	if err != nil {
-		t.Fatalf("CREATE TABLE ... SHARED: %v", err)
-	}
-	ct, ok := st.(*CreateTable)
-	if !ok || !ct.Def.Shared {
-		t.Fatalf("CREATE TABLE ... SHARED got %T (Shared=%v), want *CreateTable with Shared=true", st, ct != nil && ct.Def.Shared)
-	}
-
-	// Reject duplicate SHARED and SHARED + TENANT KEY.
-	for _, sql := range []string{
-		"CREATE TABLE dup_sh (id INT64, SHARED, SHARED, PRIMARY KEY (id))",
-		"CREATE TABLE both_sh (tn STRING, id INT64, TENANT KEY (tn), SHARED, PRIMARY KEY (id))",
+// The trailing scope clause gives the scope of the table: SHARED,
+// TENANT KEY (<column>), or neither.
+func TestBindCreateTableScope(t *testing.T) {
+	cat := tables{}
+	for _, c := range []struct {
+		sql  string
+		want catalog.TableScope
+	}{
+		{"CREATE TABLE flags (id INT64, enabled BOOL, PRIMARY KEY (id)) SHARED", catalog.ScopeShared},
+		{"CREATE TABLE ledger (id INT64, PRIMARY KEY (id))", catalog.ScopeGlobal},
+		{"CREATE TABLE orders (tn tk_uuid, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)", catalog.ScopeTenant},
 	} {
-		if _, err := bindIn(t, sql, cat, cat); reasonOf(err) != reasons.InvalidRequest {
-			t.Errorf("bind %q = %v, want INVALID_REQUEST", sql, err)
+		st, err := bindIn(t, c.sql, cat, cat)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		def := st.(*CreateTable).Def
+		if got := def.Scope(); got != c.want {
+			t.Errorf("%s: the scope %d, want %d", c.sql, got, c.want)
+		}
+		if c.want == catalog.ScopeTenant && def.TenantType != testTenantTypes["tk_uuid"].ID {
+			t.Errorf("%s: the tenant type %d, want %d", c.sql, def.TenantType, testTenantTypes["tk_uuid"].ID)
 		}
 	}
 }

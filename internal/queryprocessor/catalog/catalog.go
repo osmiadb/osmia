@@ -140,6 +140,12 @@ type Version struct {
 	hasShared   bool
 	sharedKnown bool
 
+	// tenantTypesMu guards tenantTypes and tenantTypesKnown, caching
+	// TenantTypes once per catalog version.
+	tenantTypesMu    sync.Mutex
+	tenantTypes      int
+	tenantTypesKnown bool
+
 	mu sync.RWMutex
 	// names holds the objects of the names that exist, and descriptors the
 	// definitions of the objects that exist, each decoded at its first use.
@@ -190,6 +196,24 @@ func (v *Version) HasSharedTables(scan Scan) (bool, error) {
 	}
 	v.hasShared, v.sharedKnown = has, true
 	return has, nil
+}
+
+// TenantTypes returns the number of the tenant types of the catalog of v.
+// scan reads a state whose catalog version is the version of v. The first
+// call reads every definition with scan, and the later calls give the same
+// number without a scan.
+func (v *Version) TenantTypes(scan Scan) (int, error) {
+	v.tenantTypesMu.Lock()
+	defer v.tenantTypesMu.Unlock()
+	if v.tenantTypesKnown {
+		return v.tenantTypes, nil
+	}
+	n, err := scan.TenantTypes()
+	if err != nil {
+		return 0, err
+	}
+	v.tenantTypes, v.tenantTypesKnown = n, true
+	return n, nil
 }
 
 // Reader returns the catalog of v as a statement reads it: get reads the

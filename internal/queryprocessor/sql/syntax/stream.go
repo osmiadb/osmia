@@ -23,8 +23,9 @@ type CreateStream struct {
 	Constraints []*Constraint
 	Indexes     []*IndexDef
 	Links       []*LinkDef
-	Shares      []int
-	TenantKeys  []*Ident
+	// TenantKey is the column of TENANT KEY (<column>) after the elements,
+	// or nil.
+	TenantKey   *Ident
 	InTupleTTLs []Expr
 	// WithSettings is true when settings were written after WITH (...).
 	WithSettings bool
@@ -36,8 +37,8 @@ type CreateStream struct {
 // column/constraint/table elements or WITH (...).
 func (n *CreateStream) HasSchemaOrWith() bool {
 	return n.WithSettings || len(n.Columns) > 0 || len(n.Constraints) > 0 ||
-		len(n.Indexes) > 0 || len(n.Links) > 0 || len(n.Shares) > 0 ||
-		len(n.TenantKeys) > 0 || len(n.InTupleTTLs) > 0
+		len(n.Indexes) > 0 || len(n.Links) > 0 || n.TenantKey != nil ||
+		len(n.InTupleTTLs) > 0
 }
 
 // AlterStream is ALTER STREAM ... SET (...) or ALTER STREAM ... <action>.
@@ -193,12 +194,8 @@ func (p *parser) createStream() *CreateStream {
 		c.Constraints = elems.Constraints
 		c.Indexes = elems.Indexes
 		c.Links = elems.Links
-		c.Shares = elems.Shares
-		c.TenantKeys = elems.TenantKeys
 		c.InTupleTTLs = elems.InTupleTTLs
-		if isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen {
-			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
-		}
+		_, _, c.TenantKey = p.parseTrailingScope(false)
 	}
 	if p.acceptKeyword("WITH") {
 		c.WithSettings = true
@@ -215,10 +212,7 @@ func (p *parser) startsStreamElements() bool {
 	if isKeyword(t1, "CONSTRAINT") || isKeyword(t1, "PRIMARY") || isKeyword(t1, "UNIQUE") || isKeyword(t1, "CHECK") {
 		return true
 	}
-	if (isWord(t1, "INDEX") && t2.kind == tLParen) || (isWord(t1, "TTL") && t2.kind == tLParen) || (isWord(t1, "SHARED") && (t2.kind == tComma || t2.kind == tRParen)) {
-		return true
-	}
-	if isWord(t1, "TENANT") && isWord(t2, "KEY") {
+	if (isWord(t1, "INDEX") && t2.kind == tLParen) || (isWord(t1, "TTL") && t2.kind == tLParen) {
 		return true
 	}
 	if isWord(t1, "LINK") && (isName(t2) || t2.kind == tKeyword) {

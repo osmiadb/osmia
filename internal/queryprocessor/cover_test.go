@@ -95,7 +95,7 @@ func TestAReadByAUniqueConstraintThatReadsItsColumnsRecordsItsEntriesAlone(t *te
 // by a unique constraint, also when it reads the tenant column alone.
 func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE TABLE n (tn INT64, id INT64, s STRING, e STRING, TENANT KEY (tn), PRIMARY KEY (id), INDEX (s), UNIQUE (e))"))
+	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_int64 AS INT64"), step("CREATE TABLE n (tn tk_int64, id INT64, s STRING, e STRING, PRIMARY KEY (id), INDEX (s), UNIQUE (e)) TENANT KEY (tn)"))
 	seven, err := tenant.ForBootstrap("7")
 	if err != nil {
 		t.Fatal(err)

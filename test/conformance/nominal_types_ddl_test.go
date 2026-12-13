@@ -31,7 +31,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				"CREATE TYPE t_u64 AS UINT64",
 				"CREATE TYPE t_dec AS DECIMAL(12, 2)",
 				"CREATE TYPE t_f64 AS FLOAT64",
-				"CREATE TYPE t_str AS STRING",
+				"CREATE TENANT TYPE t_str AS STRING",
 				"CREATE TYPE t_bytes AS BYTES",
 				"CREATE TYPE t_uuid AS UUID",
 				"CREATE TYPE t_ts AS TIMESTAMP",
@@ -109,7 +109,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 			// Tables using nominal types directly and inside Nullable, Array, Struct, Map,
 			// plus TENANT KEY, AUTO_INCREMENT, and INDEX.
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE nom_users (tid t_str, id t_i64 AUTO_INCREMENT, opt Nullable(t_u64), arr Array(t_uuid), st Struct(d t_dec), mp Map(t_date, t_bytes), TENANT KEY (tid), PRIMARY KEY (id))",
+				"CREATE TABLE nom_users (tid t_str, id t_i64 AUTO_INCREMENT, opt Nullable(t_u64), arr Array(t_uuid), st Struct(d t_dec), mp Map(t_date, t_bytes), PRIMARY KEY (id)) TENANT KEY (tid)",
 				"CREATE TABLE nom_events (at t_ts, k t_i64, PRIMARY KEY (k), INDEX (at))",
 			)...)
 

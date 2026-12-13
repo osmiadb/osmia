@@ -124,8 +124,12 @@ const (
 	tenantMarkerTable       = "tn_marker"
 	ddlMarkerPrefix         = "ddl-m-"
 	createMarkerTable       = "CREATE TABLE " + markerTable + " (id INT64, PRIMARY KEY (id))"
-	createTenantMarkerTable = "CREATE TABLE " + tenantMarkerTable + " (g STRING, id INT64, TENANT KEY (g), PRIMARY KEY (id))"
+	createTenantMarkerTable = "CREATE TABLE " + tenantMarkerTable + " (g h_tenant, id INT64, PRIMARY KEY (id)) TENANT KEY (g)"
 )
+
+// createTenantType creates h_tenant, the tenant type of the tenant column g
+// of each table of the loads with TENANT KEY.
+const createTenantType = "CREATE TENANT TYPE IF NOT EXISTS h_tenant AS STRING"
 
 // dataColumns are the columns of each unindexed table of the data of the load:
 // the key, the marker of the batch that wrote the row last, a value that can
@@ -134,8 +138,8 @@ const (
 const (
 	dataColumns              = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k))"
 	indexedDataColumns       = "(k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n))"
-	tenantDataColumns        = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, TENANT KEY (g), PRIMARY KEY (k))"
-	tenantIndexedDataColumns = "(g STRING, k INT64, w STRING, b Nullable(BOOL), n INT64, TENANT KEY (g), PRIMARY KEY (k), INDEX (b), INDEX (n))"
+	tenantDataColumns        = "(g h_tenant, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k)) TENANT KEY (g)"
+	tenantIndexedDataColumns = "(g h_tenant, k INT64, w STRING, b Nullable(BOOL), n INT64, PRIMARY KEY (k), INDEX (b), INDEX (n)) TENANT KEY (g)"
 )
 
 // tenantTablePrefix begins the names of the tables of the data with a tenant
@@ -394,7 +398,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	p.types = newTypeLoad(typeShape, p.hot)
 	p.rules = newRuleLoad(seed.Rand(streamRuleShape), p.contended)
 	l := txLoad{tables: p.tables, dropped: p.dropped, tenantTables: p.tenantTables, tenants: p.tenants, types: p.types}
-	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}}
+	ddlSteps := []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createFlipTable}, {SQL: createOptTable}}
 	for _, name := range slices.Concat(p.tables[:created], p.tenantTables[:setupTenantTables], p.dropped) {
 		ddlSteps = append(ddlSteps, Step{SQL: createDataForLoad(name, false)})
 	}

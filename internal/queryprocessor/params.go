@@ -178,13 +178,17 @@ func validateElems(v types.Value, elem types.Type, anyDecimal bool) (int, error)
 }
 
 // validateValue checks that non-NULL value v matches the type t, unwrapping
-// Nominal and Ref types to their wire scalar representations. When anyDecimal
+// Nominal and Ref types to their wire scalar representations. A value of a
+// tenant type over STRING follows the rule of tenant IDs. When anyDecimal
 // is true (comparison contexts), DECIMAL precision and scale are not enforced.
 func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 	vt := t.ValueType().NonNull()
 	if v.Kind() != vt.Kind() {
 		//msgcheck:allow v.Kind() and t are SQL type names, not data values
 		return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value has the type %s, and the parameter has the type %s", v.Kind(), t))
+	}
+	if err := types.CheckTenantValue(t, v); err != nil {
+		return err
 	}
 	// The other scalar kinds require no structural or range check beyond kind.
 	//exhaustive:ignore

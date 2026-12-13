@@ -395,12 +395,6 @@ func useTables(tx Txn, p plan.Plan) {
 				l := p.Table.Links.TableTargets[i].Link
 				tx.UseLink(def.ID, l.ID, p.Table.Name, l.Name)
 			}
-			if p.OnConflict != nil && p.OnConflict.Update != nil && setsKeyCols(def, p.OnConflict.Update.Targets) {
-				for i := range p.Table.Links.TableIncoming {
-					in := p.Table.Links.TableIncoming[i]
-					tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
-				}
-			}
 		}
 	case *plan.Update:
 		def := p.Scan.Table.Def
@@ -410,19 +404,10 @@ func useTables(tx Txn, p plan.Plan) {
 		useColumnNominalTypes(tx, def, written)
 		useColumnNominalTypes(tx, def, generated)
 		if p.Scan.Table.Links != nil {
-			setsTenant := def.HasTenant() && slices.ContainsFunc(p.Targets, func(pos int) bool {
-				return def.Columns[pos].ID == def.TenantColumn
-			})
 			for i := range p.Scan.Table.Links.TableTargets {
 				target := &p.Scan.Table.Links.TableTargets[i]
-				if setsTenant || slices.ContainsFunc(target.Columns, func(pos int) bool { return slices.Contains(p.Targets, pos) }) {
+				if slices.ContainsFunc(target.Columns, func(pos int) bool { return slices.Contains(p.Targets, pos) }) {
 					tx.UseLink(def.ID, target.Link.ID, p.Scan.Table.Name, target.Link.Name)
-				}
-			}
-			if setsKeyCols(def, p.Targets) {
-				for i := range p.Scan.Table.Links.TableIncoming {
-					in := p.Scan.Table.Links.TableIncoming[i]
-					tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 				}
 			}
 		}
@@ -442,13 +427,6 @@ func useTables(tx Txn, p plan.Plan) {
 	case *plan.AlterTable:
 		useTableNominalTypes(tx, p.Def)
 	}
-}
-
-func setsKeyCols(def *catalog.Table, targets []int) bool {
-	return slices.ContainsFunc(targets, func(pos int) bool {
-		id := def.Columns[pos].ID
-		return slices.Contains(def.PrimaryKey.Columns, id) || (def.HasTenant() && id == def.TenantColumn)
-	})
 }
 
 func useTableNominalTypes(tx Txn, def *catalog.Table) {

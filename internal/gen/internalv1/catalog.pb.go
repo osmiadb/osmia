@@ -1834,6 +1834,12 @@ type ColumnType struct {
 	NominalSchemaName string `protobuf:"bytes,12,opt,name=nominal_schema_name,json=nominalSchemaName,proto3" json:"nominal_schema_name,omitempty"`
 	// Skip: as precision.
 	NominalTypeName string `protobuf:"bytes,13,opt,name=nominal_type_name,json=nominalTypeName,proto3" json:"nominal_type_name,omitempty"`
+	// Whether the nominal scalar type is a tenant type. A type never changes
+	// between a tenant type and another nominal type, so each column type
+	// holds it as the type descriptor does.
+	//
+	// Skip: as precision.
+	NominalIsTenant bool `protobuf:"varint,14,opt,name=nominal_is_tenant,json=nominalIsTenant,proto3" json:"nominal_is_tenant,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1936,6 +1942,13 @@ func (x *ColumnType) GetNominalTypeName() string {
 		return x.NominalTypeName
 	}
 	return ""
+}
+
+func (x *ColumnType) GetNominalIsTenant() bool {
+	if x != nil {
+		return x.NominalIsTenant
+	}
+	return false
 }
 
 // StructField is a field of a Struct.
@@ -2292,7 +2305,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x0fCheckDescriptor\x12#\n" +
 	"\rconstraint_id\x18\x01 \x01(\rR\fconstraintId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x125\n" +
-	"\tcondition\x18\x03 \x01(\v2\x17.internal.v1.ExpressionR\tcondition\"\xd6\x03\n" +
+	"\tcondition\x18\x03 \x01(\v2\x17.internal.v1.ExpressionR\tcondition\"\x82\x04\n" +
 	"\n" +
 	"ColumnType\x12)\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x15.internal.v1.TypeKindR\x04kind\x12\x1a\n" +
@@ -2304,7 +2317,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x06fields\x18\b \x03(\v2\x18.internal.v1.StructFieldR\x06fields\x12&\n" +
 	"\x0fnominal_type_id\x18\v \x01(\x04R\rnominalTypeId\x12.\n" +
 	"\x13nominal_schema_name\x18\f \x01(\tR\x11nominalSchemaName\x12*\n" +
-	"\x11nominal_type_name\x18\r \x01(\tR\x0fnominalTypeNameJ\x04\b\x05\x10\x06J\x04\b\t\x10\n" +
+	"\x11nominal_type_name\x18\r \x01(\tR\x0fnominalTypeName\x12*\n" +
+	"\x11nominal_is_tenant\x18\x0e \x01(\bR\x0fnominalIsTenantJ\x04\b\x05\x10\x06J\x04\b\t\x10\n" +
 	"J\x04\b\n" +
 	"\x10\vR\ttime_zoneR\fref_table_idR\x0eref_table_name\"^\n" +
 	"\vStructField\x12\x0e\n" +

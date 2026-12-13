@@ -404,7 +404,7 @@ func omittedUpdateScript() ([]txOp, []Outcome) {
 		return Step{SQL: fmt.Sprintf(optionalUpdate, "t0"), Params: []Value{omit, omit, omit, Int64Value(1), NullValue()}, Assert: a}
 	}
 	return []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(1), StringValue("a"), NullValue(), Int64Value(startAmount)}}, markerStep(2)}},
 		{method: MethodExecuteTx, steps: []Step{update(&Assert{Kind: AssertEq, N: 1}), markerStep(3)}},
 		{method: MethodExecuteTx, steps: []Step{update(&Assert{Kind: AssertMax, N: 0}), markerStep(4)}},
@@ -486,7 +486,7 @@ func commitEmitScript() ([]txOp, []Outcome) {
 	steps, _, _ = p.emitStepsSoon("", keyed)
 	again := txOp{method: MethodTransaction, steps: p.marked(steps), commitSteps: 2, commitOnly: true, key: "key-commit-steps", ttlSeconds: longTTLSeconds}
 	return []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: "CREATE STREAM " + schedStream + " (" + spec.settings + ")"}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: "CREATE STREAM " + schedStream + " (" + spec.settings + ")"}}, key: ddlMarkerKey(1)},
 		first, rename, again, again,
 	}, []Outcome{OK, OK, OK, OK, OK}
 }
@@ -634,7 +634,7 @@ func TestRenameAfterCancelRenamesTheEmitsAfterACancel(t *testing.T) {
 // ORDER BY SWITCH that no branch has. The server refuses both Queries.
 func refusedReadScript() ([]txOp, []Outcome) {
 	return []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(1), StringValue("a"), NullValue(), Int64Value(startAmount)}}, markerStep(2)}},
 		{method: MethodQuery, steps: []Step{{SQL: fmt.Sprintf(optionalSearches[0], "t0"), Params: []Value{Int64Value(0), OmittedValue(), NullValue(), OmittedValue(), OmittedValue()}}}, probe: true},
 		{method: MethodQuery, steps: []Step{{SQL: "SELECT k, w, b, n FROM t0" + fmt.Sprintf(switchOrder, "by_key"), Params: []Value{StringValue("no_branch")}, PageSize: 2}}, probe: true},

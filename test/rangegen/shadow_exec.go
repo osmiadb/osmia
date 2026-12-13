@@ -2715,13 +2715,6 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 		return StepResult{}, nil, WriteFootprint{}, false, err
 	}
 	var totalWrites WriteFootprint
-	pkSrc := ReadSource{
-		Schema:       "public",
-		Object:       t.Name,
-		KeyType:      "PRIMARY_KEY",
-		RangeColumns: pkColNames(t),
-	}
-	var movedOld []ShadowRow
 	var newRows []ShadowRow
 	for _, old := range matched {
 		nextVals := slices.Clone(old.Values)
@@ -2734,20 +2727,8 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 			}
 		}
 		oldPK := ExtractPK(t, old.Values)
-		newPK := ExtractPK(t, nextVals)
-		moved := !TuplesEqual(oldPK, newPK)
-		if moved {
-			// apply reads newPK absence via keyOf(t, PrimaryKey).
-			rec.add(ReadSpan{Source: pkSrc, Tenant: ten, Table: t.Name, Kind: SpanTableRowPoint, PointPK: newPK})
-			movedOld = append(movedOld, old)
-		}
-		// Apply mutation to db.
-		kind := MutUpdateIndexedCol
-		if moved {
-			kind = MutUpdateMovePK
-		}
 		fp, err := db.ApplyMutation(Mutation{
-			Kind:      kind,
+			Kind:      MutUpdateIndexedCol,
 			Tenant:    ten,
 			Table:     t.Name,
 			OldPK:     oldPK,
@@ -2779,15 +2760,6 @@ func execUpdate(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 			}
 		}
 		newRows = append(newRows, ShadowRow{RowID: old.RowID, Values: nextVals})
-	}
-	// Finish: checkNoLink for any removed old PK.
-	for _, old := range movedOld {
-		oldPK := ExtractPK(t, old.Values)
-		// Checks.Finish re-checks removed key with keyOf(PrimaryKey) first!
-		rec.add(ReadSpan{Source: pkSrc, Tenant: ten, Table: t.Name, Kind: SpanTableRowPoint, PointPK: oldPK})
-		if idx, _ := db.FindByPK(ten, t.Name, oldPK); idx < 0 {
-			recordIncomingNoLinkReads(t, ten, old.Values[t.PK[0]], rec)
-		}
 	}
 	return StepResult{AffectedCount: uint64(len(newRows))}, rec.reads, totalWrites, len(newRows) > 0, nil
 }
@@ -2956,14 +2928,12 @@ func execUpsert(db *ShadowDB, ten string, ps *PlannedStmt, t *TableDef, rec *rea
 }
 
 func recordUniqueChecks(t *TableDef, ten string, old *ShadowRow, nextVals []Value, rec *readRecorder) {
-	newPK := ExtractPK(t, nextVals)
-	moved := old != nil && !TuplesEqual(ExtractPK(t, old.Values), newPK)
 	for _, u := range t.Uniques {
 		nVals := ExtractUnique(u, nextVals)
 		if hasAnyNull(nVals) {
 			continue
 		}
-		if old != nil && !moved && TuplesEqual(ExtractUnique(u, old.Values), nVals) {
+		if old != nil && TuplesEqual(ExtractUnique(u, old.Values), nVals) {
 			continue
 		}
 		rec.add(ReadSpan{

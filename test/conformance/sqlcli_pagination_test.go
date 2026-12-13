@@ -98,7 +98,7 @@ func TestSQLPaginationNonInteractiveQueryAndBeginCommit(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 
-	setup := createAccounts + "; " + createInvoices + "; " +
+	setup := createAccounts + "; " + createTKString + "; " + createInvoices + "; " +
 		"INSERT INTO accounts (id, owner) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');"
 	sqlCLI(t, s, "", "-c", setup).wantExit(t, 0)
 	sqlCLI(t, s, "", "--tenant", "t1", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 10), (2, 20), (3, 30);").wantExit(t, 0)
@@ -217,7 +217,7 @@ func TestSQLPaginationPageTokenResume(t *testing.T) {
 	s := startServer(t)
 	cl := newClient(t, s, entryGRPC)
 
-	cl.execDDL(t, sqlStep(createAccounts), sqlStep(createInvoices))
+	cl.execDDL(t, sqlStep(createAccounts), sqlStep(createTKString), sqlStep(createInvoices))
 	cl.batch(t, sqlStep("INSERT INTO accounts (id, owner) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')"))
 	sqlCLI(t, s, "", "--tenant", "t1", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 10), (2, 20), (3, 30)").wantExit(t, 0)
 

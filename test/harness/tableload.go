@@ -77,25 +77,25 @@ const (
 var createRuleTables = []string{
 	"CREATE TABLE " + npTable + " (id INT64, u Nullable(INT64), c INT64, w STRING, PRIMARY KEY (id), UNIQUE (u), INDEX (c))",
 	"CREATE TABLE " + ncTable + " (id INT64, p INT64, w STRING, PRIMARY KEY (id), LINK pl (p) TO " + npTable + ")",
-	"CREATE TABLE " + apTable + " (g STRING, id INT64 AUTO_INCREMENT, n INT64, d INT64 AS (n * 2) STORED, w STRING, " +
-		"TENANT KEY (g), PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d))",
-	"CREATE TABLE " + acTable + " (g STRING, p INT64, k INT64, w STRING, TENANT KEY (g), PRIMARY KEY (p, k), LINK pl (p) TO " + apTable + ")",
-	"CREATE TABLE " + emTable + " (g STRING, id INT64, m Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (id), LINK ml (m) TO " + emTable + ")",
+	"CREATE TABLE " + apTable + " (g h_tenant, id INT64 AUTO_INCREMENT, n INT64, d INT64 AS (n * 2) STORED, w STRING, " +
+		"PRIMARY KEY (id), CHECK (n >= 0), CHECK (d <= " + fmt.Sprint(2*apMaxAmount) + "), INDEX (d)) TENANT KEY (g)",
+	"CREATE TABLE " + acTable + " (g h_tenant, p INT64, k INT64, w STRING, PRIMARY KEY (p, k), LINK pl (p) TO " + apTable + ") TENANT KEY (g)",
+	"CREATE TABLE " + emTable + " (g h_tenant, id INT64, m Nullable(INT64), w STRING, PRIMARY KEY (id), LINK ml (m) TO " + emTable + ") TENANT KEY (g)",
 	"CREATE TABLE " + bmTable + " (id INT64, cat INT64, flag Nullable(BOOL), tags Array(STRING), p Nullable(INT64), w STRING, " +
 		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + npTable + ")",
-	"CREATE TABLE " + tbmTable + " (g STRING, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(INT64), w STRING, " +
-		"TENANT KEY (g), PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + apTable + ")",
+	"CREATE TABLE " + tbmTable + " (g h_tenant, id INT64, cat INT64, flag Nullable(BOOL), tags Array(INT64), p Nullable(INT64), w STRING, " +
+		"PRIMARY KEY (id), INDEX (cat), INDEX (flag), INDEX (tags), LINK pl (p) TO " + apTable + ") TENANT KEY (g)",
 	"CREATE TYPE " + nomIDType + " AS INT64",
 	"CREATE TYPE " + nomCodeType + " AS STRING",
 	"CREATE TYPE " + nomUIDType + " AS UUID",
 	"CREATE TABLE " + nomTable + " (id " + nomIDType + ", code " + nomCodeType + ", uid Nullable(" + nomUIDType + "), w STRING, PRIMARY KEY (id), INDEX (code))",
-	"CREATE TABLE " + cpTable + " (g STRING, a INT64, b INT64, rank Nullable(INT64), w STRING, TENANT KEY (g), PRIMARY KEY (a, b), INDEX (rank))",
-	"CREATE TABLE " + cp2Table + " (g STRING, a INT64, c INT64, label STRING, TENANT KEY (g), PRIMARY KEY (a, c))",
-	"CREATE TABLE " + ccTable + " (g STRING, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, " +
-		"TENANT KEY (g), PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO " + cpTable + ", LINK l2 (a, c) TO " + cp2Table + ")",
-	"CREATE TABLE " + ccPKTable + " (g STRING, a INT64, b INT64, seq INT64, w STRING, TENANT KEY (g), PRIMARY KEY (a, b, seq), LINK lp (a, b) TO " + cpTable + ")",
-	"CREATE TABLE " + shCfgTable + " (k INT64, v INT64, tag STRING, w STRING, SHARED, PRIMARY KEY (k), INDEX (v))",
-	"CREATE TABLE " + tnShOutTable + " (g STRING, k INT64, cfg_k INT64, seen_v INT64, w STRING, TENANT KEY (g), PRIMARY KEY (k))",
+	"CREATE TABLE " + cpTable + " (g h_tenant, a INT64, b INT64, rank Nullable(INT64), w STRING, PRIMARY KEY (a, b), INDEX (rank)) TENANT KEY (g)",
+	"CREATE TABLE " + cp2Table + " (g h_tenant, a INT64, c INT64, label STRING, PRIMARY KEY (a, c)) TENANT KEY (g)",
+	"CREATE TABLE " + ccTable + " (g h_tenant, id INT64, a Nullable(INT64), b Nullable(INT64), c Nullable(INT64), w STRING, " +
+		"PRIMARY KEY (id), INDEX (a), LINK l1 (a, b) TO " + cpTable + ", LINK l2 (a, c) TO " + cp2Table + ") TENANT KEY (g)",
+	"CREATE TABLE " + ccPKTable + " (g h_tenant, a INT64, b INT64, seq INT64, w STRING, PRIMARY KEY (a, b, seq), LINK lp (a, b) TO " + cpTable + ") TENANT KEY (g)",
+	"CREATE TABLE " + shCfgTable + " (k INT64, v INT64, tag STRING, w STRING, PRIMARY KEY (k), INDEX (v)) SHARED",
+	"CREATE TABLE " + tnShOutTable + " (g h_tenant, k INT64, cfg_k INT64, seen_v INT64, w STRING, PRIMARY KEY (k)) TENANT KEY (g)",
 }
 
 // ruleTables are the names of the tables of the load of the rules of the
@@ -159,10 +159,11 @@ func newRuleLoad(r *rand.Rand, contended bool) *ruleLoad {
 	return l
 }
 
-// ruleCreateSteps returns the DDL statements that create the tables and
-// indexes of the load of the rules.
+// ruleCreateSteps returns the DDL statements that create the tenant type and
+// the tables and indexes of the load of the rules.
 func ruleCreateSteps() []Step {
-	steps := make([]Step, 0, len(createRuleTables))
+	steps := make([]Step, 0, 1+len(createRuleTables))
+	steps = append(steps, Step{SQL: createTenantType})
 	for _, sql := range createRuleTables {
 		steps = append(steps, Step{SQL: sql})
 	}
@@ -541,12 +542,6 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 			SQL:    "UPDATE " + bmTable + " SET cat = $p1, flag = $p2, tags = $p3, w = $p4 WHERE id = $p5",
 			Params: []Value{Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmStrTags(rng), w, bmKey(rng)},
 		}}, 0
-	case k < 66:
-		// PK-moving UPDATE on bm preserving internal row_id.
-		return []Step{{
-			SQL:    "UPDATE " + bmTable + " SET id = $p1, cat = $p2, flag = $p3, tags = $p4, w = $p5 WHERE id = $p6",
-			Params: []Value{p.newKey(row), Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmStrTags(rng), w, bmKey(rng)},
-		}}, 1
 	case k < 72:
 		// DELETE hot non-sentinel row from bm.
 		return []Step{{SQL: "DELETE FROM " + bmTable + " WHERE id = $p1", Params: []Value{bmKey(rng)}}}, 0
@@ -631,12 +626,6 @@ func (p *planner) ruleWrite(rng *rand.Rand, tn string, row int) ([]Step, int) {
 			SQL:    "UPDATE " + tbmTable + " SET cat = $p1, flag = $p2, tags = $p3, w = $p4 WHERE id = $p5",
 			Params: []Value{Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
 		}}, 0
-	case k < 166:
-		// PK-moving UPDATE on tn_bm preserving internal row_id.
-		return []Step{{
-			SQL:    "UPDATE " + tbmTable + " SET id = $p1, cat = $p2, flag = $p3, tags = $p4, w = $p5 WHERE id = $p6",
-			Params: []Value{p.newKey(row), Int64Value(int64(rng.IntN(4))), bmFlag(rng), bmIntTags(rng), w, bmKey(rng)},
-		}}, 1
 	case k < 172:
 		// DELETE hot row from tn_bm.
 		return []Step{{SQL: "DELETE FROM " + tbmTable + " WHERE id = $p1", Params: []Value{bmKey(rng)}}}, 0

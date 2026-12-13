@@ -545,7 +545,7 @@ func typeOfWith(st *syntax.Type, resolve typeResolver) (types.Type, error) {
 		if !ok || nt == nil {
 			return types.Type{}, fmt.Errorf("no nominal type has the name %s", name)
 		}
-		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name}, nt.Base), nil
+		return types.NominalOf(types.NominalTarget{ID: uint64(nt.ID), Schema: catalog.PublicName, Name: name, IsTenant: nt.IsTenant}, nt.Base), nil
 	}
 	k, ok := simpleKinds[st.Kind]
 	if !ok {

@@ -283,13 +283,12 @@ func TestAddLinkClosesNoCycleOfLinksThatDoNotAllowNull(t *testing.T) {
 // DROP LINK removes the link, its auto-index, and the target's incoming entry.
 func TestDropColumnTakesItsIndexAndLinkAndKeepsWhatOthersRead(t *testing.T) {
 	s := newSchema(t,
-		"CREATE TABLE tags (id INT64, org STRING, TENANT KEY (org), PRIMARY KEY (id))",
+		"CREATE TABLE tags (id INT64, org tk_string, PRIMARY KEY (id)) TENANT KEY (org)",
 		`CREATE TABLE items (
-			id INT64, org STRING, name STRING, qty INT64, code STRING, total INT64 AS (qty * 2) STORED,
-			tag_id Nullable(INT64), note STRING, label STRING, parent_id Nullable(INT64),
-			TENANT KEY (org), PRIMARY KEY (id), INDEX (note),
+			id INT64, org tk_string, name STRING, qty INT64, code STRING, total INT64 AS (qty * 2) STORED,
+			tag_id Nullable(INT64), note STRING, label STRING, parent_id Nullable(INT64), PRIMARY KEY (id), INDEX (note),
 			LINK tag (tag_id) TO tags, LINK parent (parent_id) TO items,
-			CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (items.name <> ''))`)
+			CONSTRAINT code_key UNIQUE (code), CONSTRAINT name_ok CHECK (items.name <> '')) TENANT KEY (org)`)
 	items := s.tabs["items"]
 	for _, c := range []struct {
 		sql  string

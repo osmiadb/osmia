@@ -204,7 +204,11 @@ func textLiteral(at int, text string, kind types.Kind, want expect) (*Expr, erro
 		if nom.Kind() == types.Nominal && w.Kind() == types.String {
 			resType = nom
 		}
-		return constantOf(types.StringValue(text), resType), nil
+		v := types.StringValue(text)
+		if err := types.CheckTenantValue(resType, v); err != nil {
+			return nil, literalError(err, at)
+		}
+		return constantOf(v, resType), nil
 	}
 	v, err := cast.Parse(text, types.Of(kind))
 	if err != nil {

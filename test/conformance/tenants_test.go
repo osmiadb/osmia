@@ -78,15 +78,23 @@ func (c *client) checkQueryParamsIn(t *testing.T, tenant, sql string, params []*
 	checkRowSet(t, "Query of "+what, res.GetColumns(), res.GetRows(), columns, want, ordered)
 }
 
+// The tenant types of the tenant columns of the tables of the tests.
+const (
+	createTKString = "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"
+	createTKInt64  = "CREATE TENANT TYPE IF NOT EXISTS tk_int64 AS INT64"
+	createTKUint64 = "CREATE TENANT TYPE IF NOT EXISTS tk_uint64 AS UINT64"
+	createTKUUID   = "CREATE TENANT TYPE IF NOT EXISTS tk_uuid AS UUID"
+)
+
 // The table invoices has the tenant column tenant_id, and plans has none.
 const (
-	createInvoices = "CREATE TABLE invoices (tenant_id STRING, id INT64, amount INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"
+	createInvoices = "CREATE TABLE invoices (tenant_id tk_string, id INT64, amount INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)"
 	createPlans    = "CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id))"
 )
 
 // invoicesColumns are the columns of the table invoices.
 var invoicesColumns = []*osmiav1.Column{
-	{Name: "tenant_id", Type: "STRING"},
+	{Name: "tenant_id", Type: "public.tk_string"},
 	{Name: "id", Type: "INT64"},
 	{Name: "amount", Type: "INT64"},
 }
@@ -115,7 +123,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createInvoices), sqlStep(createPlans))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices), sqlStep(createPlans))
 			cl.batchIn(t, "a", sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20), (3, 30)"))
 			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"), sqlStep("INSERT INTO invoices (tenant_id, id, amount) VALUES ('b', 4, 40)"))
 
@@ -157,20 +165,20 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			cl.checkIn(t, "", "SELECT * FROM plans", plans, []*osmiav1.Row{values(int64Value(1), stringValue("pro"))}, false)
 
 			// An INT64 tenant column, which is also in the primary key.
-			cl.execDDL(t, sqlStep("CREATE TABLE members (org INT64, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"))
+			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_int64 AS INT64"), sqlStep("CREATE TABLE members (org tk_int64, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"))
 			cl.batchIn(t, "7", sqlStep("INSERT INTO members (id) VALUES (1)"))
 			cl.batchIn(t, "-7", sqlStep("INSERT INTO members (id) VALUES (1)"))
-			members := []*osmiav1.Column{{Name: "org", Type: "INT64"}, {Name: "id", Type: "INT64"}}
+			members := []*osmiav1.Column{{Name: "org", Type: "public.tk_int64"}, {Name: "id", Type: "INT64"}}
 			cl.checkIn(t, "7", "SELECT * FROM members", members, []*osmiav1.Row{values(int64Value(7), int64Value(1))}, false)
 			cl.checkIn(t, "007", "SELECT * FROM members", members, nil, false)
 			cl.checkQueryIn(t, "", "SELECT * FROM members", members, []*osmiav1.Row{values(int64Value(7), int64Value(1)), values(int64Value(-7), int64Value(1))}, false)
 
 			// A UINT64 tenant column: the tenant ID is its decimal without
 			// leading zeros, up to the largest UINT64.
-			cl.execDDL(t, sqlStep("CREATE TABLE devices (org UINT64, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"))
+			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_uint64 AS UINT64"), sqlStep("CREATE TABLE devices (org tk_uint64, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"))
 			cl.batchIn(t, "18446744073709551615", sqlStep("INSERT INTO devices (id) VALUES (1)"))
 			cl.batchIn(t, "7", sqlStep("INSERT INTO devices (org, id) VALUES ($p1, 2)", uint64Value(7)))
-			devices := []*osmiav1.Column{{Name: "org", Type: "UINT64"}, {Name: "id", Type: "INT64"}}
+			devices := []*osmiav1.Column{{Name: "org", Type: "public.tk_uint64"}, {Name: "id", Type: "INT64"}}
 			cl.checkIn(t, "18446744073709551615", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(math.MaxUint64), int64Value(1))}, false)
 			cl.checkIn(t, "7", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(7), int64Value(2))}, false)
 			cl.checkIn(t, "007", "SELECT * FROM devices", devices, nil, false)
@@ -210,12 +218,14 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 			mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
 
 			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.t.org"}},
-				sqlStep("CREATE TABLE t (id INT64, TENANT KEY (org), PRIMARY KEY (id))"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org BOOL, id INT64, TENANT KEY (org), PRIMARY KEY (id))"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org Nullable(STRING), id INT64, TENANT KEY (org), PRIMARY KEY (id))"))
-			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org STRING, team STRING, id INT64, TENANT KEY (org), TENANT KEY (team), PRIMARY KEY (id))"))
+				sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE TYPE plain_code AS STRING"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org BOOL, id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org STRING, id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org plain_code, id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
+			cl.execDDLFails(t, invalidRequest, sqlStep("CREATE TABLE t (org Nullable(tk_string), id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
 
-			cl.execDDL(t, sqlStep(createInvoices), sqlStep("CREATE TABLE members (org INT64, id INT64, TENANT KEY (org), PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep(createInvoices), sqlStep("CREATE TABLE members (org tk_int64, id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
 			cl.batchIn(t, "a", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"))
 			longest := strings.Repeat("x", 128)
 			cl.batchIn(t, longest, sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
@@ -235,7 +245,7 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 			}
 
 			cl.checkQueryIn(t, "", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 1, 10), invoice(longest, 2, 20)}, false)
-			cl.checkQueryIn(t, "", "SELECT * FROM members", []*osmiav1.Column{{Name: "org", Type: "INT64"}, {Name: "id", Type: "INT64"}}, nil, false)
+			cl.checkQueryIn(t, "", "SELECT * FROM members", []*osmiav1.Column{{Name: "org", Type: "public.tk_int64"}, {Name: "id", Type: "INT64"}}, nil, false)
 			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM plans"}); got.code != connect.CodeNotFound || got.reason != "OBJECT_NOT_FOUND" {
 				t.Errorf("Query of the table plans = %v, want OBJECT_NOT_FOUND", got)
 			}
@@ -255,7 +265,7 @@ func TestTheTenantOfARequestFollowsTheRuleOfTenantIDs(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createInvoices))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices))
 			longest := strings.Repeat("x", 128)
 			for _, tenant := range []string{longest, "AZaz09._:-"} {
 				cl.batchIn(t, tenant, sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 0)"))
@@ -292,7 +302,8 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE TABLE t (tenant_id STRING, id INT64, n INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"),
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE t (tenant_id tk_string, id INT64, n INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)"),
 				sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"),
 			)
 			cl.batchIn(t, "a", sqlStep("INSERT INTO t (id, n) VALUES (1, 0)"))
@@ -374,7 +385,7 @@ func TestTransactionsOfDifferentTenantsDoNotConflictOnATableWithTenantKey(t *tes
 				}
 			}
 			// The truncate for the tenant b ran before the retried insert of b=60 and c=70.
-			cl.checkQueryIn(t, "", "SELECT * FROM t", []*osmiav1.Column{{Name: "tenant_id", Type: "STRING"}, {Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}}, []*osmiav1.Row{
+			cl.checkQueryIn(t, "", "SELECT * FROM t", []*osmiav1.Column{{Name: "tenant_id", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "n", Type: "INT64"}}, []*osmiav1.Row{
 				values(stringValue("b"), int64Value(60), int64Value(0)),
 				values(stringValue("c"), int64Value(70), int64Value(0)),
 			}, false)
@@ -403,10 +414,10 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 			)
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE accounts (org UUID, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"))
+			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_uuid AS UUID"), sqlStep("CREATE TABLE accounts (org tk_uuid, id INT64, PRIMARY KEY (org, id)) TENANT KEY (org)"))
 			cl.batchIn(t, a, sqlStep("INSERT INTO accounts (id) VALUES (1), (2)"))
 			cl.batchIn(t, b, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 1)", uuidValue(b)))
-			accounts := []*osmiav1.Column{{Name: "org", Type: "UUID"}, {Name: "id", Type: "INT64"}}
+			accounts := []*osmiav1.Column{{Name: "org", Type: "public.tk_uuid"}, {Name: "id", Type: "INT64"}}
 			account := func(org string, id int64) *osmiav1.Row { return values(uuidValue(org), int64Value(id)) }
 
 			cl.checkIn(t, a, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 1), account(a, 2)}, false)
@@ -414,8 +425,8 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 			cl.checkIn(t, upperA, "SELECT * FROM accounts", accounts, nil, false)
 			cl.failsIn(t, upperA, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (id) VALUES (3)"))
 			cl.failsIn(t, a, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 3)", uuidValue(b)))
-			if res := cl.batchIn(t, a, sqlStep("UPDATE accounts SET id = id + 10")); res[0].GetCount() != 2 {
-				t.Errorf("the UPDATE of the tenant %s has the count %d, want 2", a, res[0].GetCount())
+			if res := cl.batchIn(t, a, sqlStep("DELETE FROM accounts"), sqlStep("INSERT INTO accounts (id) VALUES (11), (12)")); res[0].GetCount() != 2 {
+				t.Errorf("the DELETE of the tenant %s has the count %d, want 2", a, res[0].GetCount())
 			}
 
 			cl.batchIn(t, b, sqlStep("PURGE TENANT CAST($p1 AS UUID)", uuidValue(b)))
@@ -445,7 +456,7 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createInvoices), sqlStep(createPlans))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices), sqlStep(createPlans))
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"))
 			cl.batchIn(t, "a", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"))
 

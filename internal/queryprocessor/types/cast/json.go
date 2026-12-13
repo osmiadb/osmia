@@ -255,7 +255,11 @@ func fromJSON(dec *jsontext.Decoder, t types.Type) (types.Value, error) {
 		if vt.Kind() == 0 {
 			panic(fmt.Sprintf("cast: the unresolved nominal type %s has no value of JSON", t))
 		}
-		return fromJSON(dec, vt)
+		v, err := fromJSON(dec, vt)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return v, types.CheckTenantValue(t, v)
 	}
 	// The other kinds have no value of JSON: jsonable refuses them.
 	//exhaustive:ignore

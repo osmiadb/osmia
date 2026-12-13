@@ -27,7 +27,7 @@ func viewColumns(v systemviews.View) []*osmiav1.Column {
 // indexes, and plans has a primary key with a name and a unique
 // constraint.
 const (
-	createViewDocs  = "CREATE TABLE docs (tenant_id STRING, id INT64, total Nullable(DECIMAL(12, 2)), tags Array(STRING), TENANT KEY (tenant_id), PRIMARY KEY (id), INDEX (total), INDEX (tags))"
+	createViewDocs  = "CREATE TABLE docs (tenant_id tk_string, id INT64, total Nullable(DECIMAL(12, 2)), tags Array(STRING), PRIMARY KEY (id), INDEX (total), INDEX (tags)) TENANT KEY (tenant_id)"
 	createViewPlans = "CREATE TABLE plans (id INT64, name STRING, CONSTRAINT plans_key PRIMARY KEY (id), UNIQUE (name, id))"
 )
 
@@ -48,7 +48,7 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep(createViewDocs),
+				sqlStep(createTKString), sqlStep(createViewDocs),
 				sqlStep(createViewPlans),
 			)
 			cl.batchIn(t, "a", sqlStep("INSERT INTO docs (id, total, tags) VALUES (1, 2.50, ARRAY['x'])"))
@@ -59,7 +59,7 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 				values(str("system"), boolValue(true)),
 			}, false)
 			cl.checkView(t, "SELECT * FROM system.columns", nil, viewColumns(systemviews.Columns), []*osmiav1.Row{
-				values(str("public"), str("docs"), str("tenant_id"), u64(1), str("STRING"), null(), null(), boolValue(false)),
+				values(str("public"), str("docs"), str("tenant_id"), u64(1), str("public.tk_string"), null(), null(), boolValue(false)),
 				values(str("public"), str("docs"), str("id"), u64(2), str("INT64"), null(), null(), boolValue(false)),
 				values(str("public"), str("docs"), str("total"), u64(3), str("Nullable(DECIMAL(12, 2))"), null(), null(), boolValue(false)),
 				values(str("public"), str("docs"), str("tags"), u64(4), str("Array(STRING)"), null(), null(), boolValue(false)),
@@ -107,7 +107,7 @@ func TestSystemTableTenantsShowsTheTenantsOfTheQuery(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createViewDocs), sqlStep(createViewPlans))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createViewDocs), sqlStep(createViewPlans))
 			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'p')"))
 			cl.batchIn(t, "a", sqlStep("INSERT INTO docs (id, total, tags) VALUES (1, NULL, ARRAY[]), (2, 1, ARRAY['y'])"))
 			cl.batchIn(t, "b", sqlStep("INSERT INTO docs (id, total, tags) VALUES (3, NULL, ARRAY[])"))

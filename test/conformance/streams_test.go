@@ -997,7 +997,7 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM other"), sqlStep("CREATE TABLE items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM other"), sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), sqlStep("CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 			for _, tenant := range []string{"", "acme", "beta"} {
 				cl.emitIn(t, tenant, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"), sqlStep("EMIT INTO other TYPE 'e' PAYLOAD X'02'"))
 			}

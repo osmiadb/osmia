@@ -34,9 +34,54 @@ func TestParseTakesTheTenantIDsOfTheRule(t *testing.T) {
 func TestATenantIDAllowsTheBytesOfTheRule(t *testing.T) {
 	const rule = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-"
 	for c := range 256 {
-		if got, want := allowed(byte(c)), strings.IndexByte(rule, byte(c)) >= 0; got != want {
-			t.Errorf("allowed(%#x) = %t, want %t", c, got, want)
+		_, err := Parse(7, "public.org", string([]byte{byte(c)}), "the tenant")
+		if got, want := err == nil, strings.IndexByte(rule, byte(c)) >= 0; got != want {
+			t.Errorf("Parse(%#x) = %v, want success %t", c, err, want)
 		}
+	}
+}
+
+// ParseOfKind takes only the canonical string of a value of the base type
+// of the tenant type, and refuses every other string with INVALID_VALUE.
+func TestParseOfKindTakesOnlyCanonicalTenantIDs(t *testing.T) {
+	cases := []struct {
+		kind     types.Kind
+		take     []string
+		refuseOf []string
+	}{
+		{types.String, []string{"a", "007", "-0", "A.Z:a-z_0.9", strings.Repeat("x", MaxBytes)}, []string{"", "a b", "é", strings.Repeat("x", MaxBytes+1)}},
+		{types.UUID, []string{"0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", "00000000-0000-0000-0000-000000000000"}, []string{
+			"0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091", "0193a4b27c1e7d3f9a2b4c5d6e7f8091", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f809", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f80911",
+			"0193a4b2_7c1e-7d3f-9a2b-4c5d6e7f8091", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f809g", "{0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091}",
+		}},
+		{types.Int64, []string{"0", "7", "-7", "42", "9223372036854775807", "-9223372036854775808"}, []string{
+			"", "+42", "007", "00", "-0", "-07", " 1", "1 ", "9223372036854775808", "-9223372036854775809", "1.0", "1e3", "a",
+		}},
+		{types.Uint64, []string{"0", "7", "18446744073709551615"}, []string{"", "+7", "-7", "-0", "007", "00", "18446744073709551616", " 7", "a"}},
+	}
+	for _, c := range cases {
+		for _, s := range c.take {
+			id, err := ParseOfKind(7, "public.org", c.kind, s, "the tenant")
+			if got, ok := id.Get(); err != nil || !ok || got != s || id.TypeID() != 7 {
+				t.Errorf("ParseOfKind(%s, %q) = %q, %t, %v, want the tenant ID", c.kind, s, got, ok, err)
+			}
+			if v, ok := id.Value(c.kind); !ok {
+				t.Errorf("the tenant ID %q of the kind %s has no value", s, c.kind)
+			} else if back, err := Of(7, "public.org", v, "the value"); err != nil || back != id {
+				t.Errorf("the value of the tenant ID %q of the kind %s converts back to %+v, %v", s, c.kind, back, err)
+			}
+		}
+		for _, s := range c.refuseOf {
+			id, err := ParseOfKind(7, "public.org", c.kind, s, "the tenant")
+			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue || id != (Key{}) {
+				t.Errorf("ParseOfKind(%s, %q) = %+v, %v, want INVALID_VALUE", c.kind, s, id, err)
+			}
+		}
+	}
+	if _, err := ParseOfKind(7, "public.org", types.Bool, "true", "the tenant"); err == nil {
+		t.Errorf("ParseOfKind of a tenant type over BOOL succeeded, want an internal error")
+	} else if _, ok := errors.AsType[*dberr.Error](err); ok {
+		t.Errorf("ParseOfKind of a tenant type over BOOL = %v, want an internal error", err)
 	}
 }
 

@@ -43,8 +43,9 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l,
-		step("CREATE TABLE settings (id STRING, plan STRING, TENANT KEY (id), PRIMARY KEY (id))"),
-		step("CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, name))"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE settings (id tk_string, plan STRING, PRIMARY KEY (id)) TENANT KEY (id)"),
+		step("CREATE TABLE counters (tenant_id tk_string, name STRING, value INT64, PRIMARY KEY (tenant_id, name)) TENANT KEY (tenant_id)"),
 	)
 	tn, err := tenant.ForBootstrap("t1")
 	if err != nil {
@@ -85,12 +86,14 @@ func TestAnUpsertNumbersTheRowsThatItInserts(t *testing.T) {
 	wantRows(t, "the upsert that changes the row", res[1], [][]types.Value{{i64(1), i64(1)}})
 	wantRows(t, "last_insert_value() after rows that the statement inserted and changed", res[3], [][]types.Value{{i64(3)}})
 
+	batch(t, l, step("CREATE TABLE seqs (k STRING, n INT64 AUTO_INCREMENT, PRIMARY KEY (k))"))
 	res = batch(t, l,
-		step("INSERT INTO users (email) VALUES ('a') ON CONFLICT (email) DO UPDATE SET id = 100"),
-		step("INSERT INTO users (email) VALUES ('c') RETURNING id"),
+		step("INSERT INTO seqs (k) VALUES ('a')"),
+		step("INSERT INTO seqs (k) VALUES ('a') ON CONFLICT (k) DO UPDATE SET n = 100"),
+		step("INSERT INTO seqs (k) VALUES ('c') RETURNING n"),
 	)
-	wantRows(t, "an INSERT after DO UPDATE SET id = 100", res[1], [][]types.Value{{i64(101)}})
-	wantRows(t, "the rows", query(t, l, "SELECT email FROM users WHERE id = 100"), [][]types.Value{{str("a")}})
+	wantRows(t, "an INSERT after DO UPDATE SET n = 100", res[2], [][]types.Value{{i64(101)}})
+	wantRows(t, "the rows", query(t, l, "SELECT k FROM seqs WHERE n = 100"), [][]types.Value{{str("a")}})
 }
 
 // An INSERT ... ON CONFLICT DO UPDATE keeps the key of each row that it
@@ -143,8 +146,9 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
 	batch(t, l,
-		step("CREATE TABLE shelves (tenant_id STRING, id INT64, name STRING, TENANT KEY (tenant_id), PRIMARY KEY (id))"),
-		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf_id INT64, label Nullable(STRING), TENANT KEY (tenant_id), PRIMARY KEY (id), LINK shelf (shelf_id) TO shelves)"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE shelves (tenant_id tk_string, id INT64, name STRING, PRIMARY KEY (id)) TENANT KEY (tenant_id)"),
+		step("CREATE TABLE stock (tenant_id tk_string, id INT64, shelf_id INT64, label Nullable(STRING), PRIMARY KEY (id), LINK shelf (shelf_id) TO shelves) TENANT KEY (tenant_id)"),
 	)
 	for _, name := range []string{"a", "b"} {
 		tn, err := tenant.ForBootstrap(name)

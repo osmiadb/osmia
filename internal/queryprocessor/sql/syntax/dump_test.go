@@ -356,11 +356,12 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, l := range n.Links {
 			items = append(items, dumpLink(l))
 		}
-		for range n.Shares {
+		switch n.Scope {
+		case ScopeShared:
 			items = append(items, "shared")
-		}
-		for _, k := range n.TenantKeys {
-			items = append(items, "(tenant-key "+dump(k)+")")
+		case ScopeTenant:
+			items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
+		case ScopeDefault:
 		}
 		for _, ttl := range n.InTupleTTLs {
 			items = append(items, "(ttl "+dump(ttl)+")")
@@ -441,11 +442,8 @@ func dumpTo(b *strings.Builder, n any) {
 		for _, l := range n.Links {
 			items = append(items, dumpLink(l))
 		}
-		for range n.Shares {
-			items = append(items, "shared")
-		}
-		for _, k := range n.TenantKeys {
-			items = append(items, "(tenant-key "+dump(k)+")")
+		if n.TenantKey != nil {
+			items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
 		}
 		for _, ttl := range n.InTupleTTLs {
 			items = append(items, "(ttl "+dump(ttl)+")")

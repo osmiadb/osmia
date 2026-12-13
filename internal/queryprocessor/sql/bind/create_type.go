@@ -11,16 +11,21 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// bindCreateType binds CREATE TYPE [IF NOT EXISTS] <name> AS <base>. It reads
-// the namespace and the name through Reads so the transaction conflicts with a
-// concurrent creation of an object with the same name. Built-in type names
-// (case-insensitively, including Nullable) fail with INVALID_REQUEST, and the
-// base type must be one of the 11 built-in ordered scalar types.
+// bindCreateType binds CREATE [TENANT] TYPE [IF NOT EXISTS] <name> AS
+// <base>. It reads the namespace and the name through Reads so the
+// transaction conflicts with a concurrent creation of an object with the
+// same name. Built-in type names (case-insensitively, including Nullable)
+// fail with INVALID_REQUEST, and the base type must be one of the 11
+// built-in ordered scalar types, or of STRING, UUID, INT64, and UINT64 for
+// a tenant type. The executor checks the limit of the number of the tenant
+// types, after IF NOT EXISTS finds no type.
 func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
+	statement := "CREATE TYPE"
 	if s.Tenant {
-		return nil, notBuilt("this server does not build CREATE TENANT TYPE")
+		statement = "CREATE TENANT TYPE"
 	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
 	if err != nil {
@@ -30,7 +35,7 @@ func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	full := nsName + "." + name
 	if isBuiltInTypeName(name) {
 		//msgcheck:allow the name of a type is allowed in an error
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the type name %s is a built-in type name and cannot be used for CREATE TYPE", name))
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the type name %s is a built-in type name and cannot be used for %s", name, statement))
 	}
 	_, found, err := b.catalog.Reads.Name(ns, name)
 	if err != nil {
@@ -55,13 +60,17 @@ func (b *binder) bindCreateType(s *syntax.CreateType) (Statement, error) {
 	}
 	if base.Nullable() || base.Kind() == types.Nominal || !base.Kind().Ordered() {
 		//msgcheck:allow the message holds the name of a type and a type name, which the rule allows
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("CREATE TYPE %s cannot use %s as its base type; the base type must be one of the 11 built-in ordered scalar types", full, base))
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s %s cannot use %s as its base type; the base type must be one of the 11 built-in ordered scalar types", statement, full, base))
+	}
+	if s.Tenant && !tenant.ColumnKind(base.Kind()) {
+		//msgcheck:allow the message holds the name of a type and a type name, which the rule allows
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("CREATE TENANT TYPE %s cannot use %s as its base type; the base type of a tenant type is STRING, UUID, INT64, or UINT64", full, base))
 	}
 	return &CreateType{
 		Namespace: ns,
 		Name:      name,
 		Full:      full,
-		Def:       &catalog.NominalType{Base: base},
+		Def:       &catalog.NominalType{Base: base, IsTenant: s.Tenant},
 	}, nil
 }
 
@@ -140,9 +149,10 @@ func (b *binder) nominalType(c catalog.Reader) namedType {
 			return types.Type{}, err
 		}
 		target := types.NominalTarget{
-			ID:     uint64(nt.ID),
-			Schema: nsName,
-			Name:   st.Name.Name.Name,
+			ID:       uint64(nt.ID),
+			Schema:   nsName,
+			Name:     st.Name.Name.Name,
+			IsTenant: nt.IsTenant,
 		}
 		b.recordUsedType(nt.ID, nsName, st.Name.Name.Name)
 		return types.NominalOf(target, nt.Base), nil

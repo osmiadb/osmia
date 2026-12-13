@@ -491,7 +491,8 @@ func TestMultiViewEquivalence(t *testing.T) {
 	e.ddl(
 		step("CREATE TABLE plans (id INT64, name STRING, tier INT64, PRIMARY KEY (id))"),
 		step("CREATE TABLE plan_notes (id INT64, plan_id INT64, note STRING, PRIMARY KEY (id), LINK plan (plan_id) TO plans)"),
-		step("CREATE TABLE users (tn STRING, id INT64, name STRING, plan_id INT64, mgr_id Nullable(INT64), score INT64, TENANT KEY (tn), PRIMARY KEY (id), INDEX (score), LINK mgr (mgr_id) TO users)"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE users (tn tk_string, id INT64, name STRING, plan_id INT64, mgr_id Nullable(INT64), score INT64, PRIMARY KEY (id), INDEX (score), LINK mgr (mgr_id) TO users) TENANT KEY (tn)"),
 	)
 
 	e.execShared(
@@ -627,7 +628,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 func populateMultiItems(e *multiEnv, rowsPerShard int) map[string][]string {
 	e.t.Helper()
-	e.ddl(step("CREATE TABLE items (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE items (tn tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
@@ -687,7 +688,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 	}
 
 	// Byte-bounded chunk check (> 256 KiB per shard in < 1024 keys).
-	e.ddl(step("CREATE TABLE wide (tn STRING, id INT64, payload STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE wide (tn tk_string, id INT64, payload STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	pad := strings.Repeat("w", 32<<10)
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
@@ -768,7 +769,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	e := newMultiEnv(t)
 	e.query.held = account.MemoryMax - budget
 	e.ref.held = account.MemoryMax - budget
-	e.ddl(step("CREATE TABLE big (tn STRING, id INT64, payload STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE big (tn tk_string, id INT64, payload STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
 
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	sids := shardmap.DefaultDataShardIDs()
@@ -822,7 +823,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 	// statement_memory identically across both MultiView and single store when
 	// holding more than the budget of distinct/grouped/array values across the
 	// 8 shards.
-	e.ddl(step("CREATE TABLE vals (tn STRING, id INT64, v STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE vals (tn tk_string, id INT64, v STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	valChunk := strings.Repeat("v", 9<<10)
 	for i := range 8 {
 		e.execTenant(byShard[sids[i]][0], step("INSERT INTO vals (id, v) VALUES ($p1, $p2)", i64(int64(i+1)), types.StringValue(fmt.Sprintf("%d_%s", i, valChunk))))
@@ -847,7 +848,8 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE shared_m (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenant_m (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE tenant_m (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
 	e.execShared(step("INSERT INTO shared_m (id) VALUES (1)"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
@@ -1066,7 +1068,8 @@ func newRouting(t *testing.T) *routing {
 	e := newMultiEnv(t)
 	e.ddl(
 		step("CREATE TABLE shared_tbl (id INT64, PRIMARY KEY (id))"),
-		step("CREATE TABLE tenant_tbl (tid STRING, id INT64, TENANT KEY (tid), PRIMARY KEY (id))"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE tenant_tbl (tid tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tid)"),
 	)
 
 	// Look up the catalog table IDs from Meta.
@@ -1675,7 +1678,8 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	e.ddl(
 		step("CREATE STREAM ev"),
 		step("CREATE CONSUMER worker ON ev"),
-		step("CREATE TABLE items (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	sids := shardmap.DefaultDataShardIDs()
@@ -1831,7 +1835,7 @@ const midScanBound = 13 * blobBytes / 2
 // holds.
 func newBlobsEnv(t *testing.T) *multiEnv {
 	e := newMultiEnv(t)
-	e.ddl(step("CREATE TABLE blobs (tn STRING, id INT64, body STRING, TENANT KEY (tn), PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE blobs (tn tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
 	for i, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]

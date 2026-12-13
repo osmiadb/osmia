@@ -76,11 +76,45 @@ func TestNominalTypeDescriptorAndUsers(t *testing.T) {
 		{ID: 1, Base: int64Type, Users: []TypeUser{{Table: 1, Column: 1, TableName: ""}}},
 		{ID: 1, Base: int64Type, Users: []TypeUser{{Table: 2, Column: 1, TableName: "public.b"}, {Table: 1, Column: 1, TableName: "public.a"}}},
 		{ID: 1, Base: int64Type, Users: []TypeUser{{Table: 1, Column: 1, TableName: "public.a"}, {Table: 1, Column: 1, TableName: "public.a"}}},
+		{ID: 1, Base: boolType, IsTenant: true},
+		{ID: 1, Base: types.Of(types.Timestamp), IsTenant: true},
 	}
 	for i, b := range bad {
 		if _, err := EncodeDescriptor(b); err == nil {
 			t.Errorf("bad NominalType[%d] encoded without error", i)
 		}
+	}
+}
+
+// A tenant type over each base type that a tenant type takes decodes to
+// itself, and a column of it keeps IsTenant.
+func TestTenantTypeDescriptorKeepsIsTenant(t *testing.T) {
+	for _, k := range []types.Kind{types.String, types.UUID, types.Int64, types.Uint64} {
+		nt := &NominalType{ID: 42, Base: types.Of(k), IsTenant: true}
+		raw, err := EncodeDescriptor(nt)
+		if err != nil {
+			t.Fatalf("EncodeDescriptor of a tenant type over %s: %v", k, err)
+		}
+		dec, err := DecodeDescriptor(42, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := dec.(*NominalType); !got.IsTenant || !got.Base.Identical(types.Of(k)) {
+			t.Errorf("the tenant type over %s decodes to %+v", k, got)
+		}
+	}
+	tbl := withTenant(accounts(t, 6), 2, 40)
+	got := mustDecodeTable(t, 6, mustEncode(t, tbl))
+	if c := got.Columns[1].Type; c.Kind() != types.Nominal || !c.NominalTarget().IsTenant || got.TenantType != 40 || got.Scope() != ScopeTenant {
+		t.Errorf("the tenant column decodes to %s, tenant type %d, scope %d", c, got.TenantType, got.Scope())
+	}
+	if s := accounts(t, 5).Scope(); s != ScopeGlobal {
+		t.Errorf("the scope of a table without TENANT KEY and SHARED = %d, want ScopeGlobal", s)
+	}
+	shared := accounts(t, 5)
+	shared.Shared = true
+	if s := shared.Scope(); s != ScopeShared {
+		t.Errorf("the scope of a SHARED table = %d, want ScopeShared", s)
 	}
 }
 
@@ -236,8 +270,7 @@ func TestLegacyIndexDecodeDefaultsExplicitTrue(t *testing.T) {
 func TestTableValidationRejectsInvalidSharedLinksAndIndexes(t *testing.T) {
 	// Shared + TENANT KEY rejected.
 	tbl := accounts(t, 400)
-	tbl.Shared = true
-	tbl.TenantColumn = 2
+	withTenant(tbl, 2, 40).Shared = true
 	if _, err := EncodeDescriptor(tbl); err == nil {
 		t.Error("Shared + TenantColumn encoded without error")
 	}
@@ -361,4 +394,13 @@ func mustDecodeTable(t *testing.T, id ObjectID, raw []byte) *Table {
 		t.Fatalf("decoded %T, want *Table", d)
 	}
 	return tbl
+}
+
+func mustEncode(t *testing.T, d Descriptor) []byte {
+	t.Helper()
+	raw, err := EncodeDescriptor(d)
+	if err != nil {
+		t.Fatalf("EncodeDescriptor: %v", err)
+	}
+	return raw
 }

@@ -19,7 +19,7 @@ import (
 // parameters.
 func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.Real{})
-	batch(t, l, step("CREATE TABLE t (tn STRING, id INT64, s Nullable(STRING), TENANT KEY (tn), PRIMARY KEY (id))"))
+	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE t (tn tk_string, id INT64, s Nullable(STRING), PRIMARY KEY (id)) TENANT KEY (tn)"))
 	tn, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func TestTheRequestsOfJobsAndControlCheckTheirStatements(t *testing.T) {
 // statement, before the server reports that it does not build the job.
 func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 	l := newEnv(t, true).start(t, clock.Real{})
-	batch(t, l, step("CREATE TABLE t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
+	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE t (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	tn, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +125,7 @@ func TestExplainStartJobChecksTheTenantAndTheParametersFirst(t *testing.T) {
 // tenant, and one without to the Global Shard.
 func TestStartJobGoesToOneShardByItsFirstKeywordsAndTenant(t *testing.T) {
 	e := newMultiEnv(t)
-	e.ddl(step("CREATE TABLE jt (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"))
+	e.ddl(step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE jt (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 	e.ddl(step("CREATE TABLE g (id INT64, PRIMARY KEY (id))"))
 	tnStr := tenantsAcrossAllDataShards(e.router.placement, 1)["shard_2"][0]
 	tn, err := tenant.ForBootstrap(tnStr)

@@ -20,6 +20,9 @@ const (
 	// MaxBytes is the limit of the size of the catalog: the sum of the
 	// sizes of the encoded definitions of every object of every tenant.
 	MaxBytes = 64 << 20
+	// TenantTypesMax is the limit of the number of the tenant types of the
+	// instance.
+	TenantTypesMax = 64
 )
 
 // CheckDefinition checks the limits of one definition on d, the definition
@@ -50,6 +53,17 @@ func CheckGrowth(before, after int64) error {
 	if after > MaxBytes && after > before {
 		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the catalog would have %d bytes, more than the limit of %d bytes of the catalog", after, MaxBytes),
 			dberr.Field(reasons.MetadataLimit, "catalog"))
+	}
+	return nil
+}
+
+// CheckTenantTypes checks the limit of the number of the tenant types on a
+// change of the catalog from before tenant types to after tenant types. A
+// change that makes the number larger than TenantTypesMax gives
+// INVALID_VALUE. A change that does not make the number larger passes.
+func CheckTenantTypes(before, after int) error {
+	if after > TenantTypesMax && after > before {
+		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the instance would have %d tenant types, more than the limit of %d tenant types of an instance", after, TenantTypesMax))
 	}
 	return nil
 }

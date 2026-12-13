@@ -260,7 +260,7 @@ func TestNominalExpressionRulesRejected(t *testing.T) {
 		// Distinct nominal types with same base type.
 		"SELECT id FROM t WHERE id = uid",
 		"SELECT ac FROM t WHERE ac = og",
-		"UPDATE t SET id = uid",
+		"UPDATE t SET nid = uid",
 		"UPDATE t SET ac = og",
 		"SELECT id FROM t UNION SELECT uid FROM t",
 		"SELECT COALESCE(id, uid) FROM t",
@@ -271,7 +271,7 @@ func TestNominalExpressionRulesRejected(t *testing.T) {
 		"SELECT em FROM t WHERE em = raw_s",
 		"SELECT ac FROM t WHERE ac = raw_u",
 		"SELECT ts FROM t WHERE ts = raw_ts",
-		"UPDATE t SET id = raw_i",
+		"UPDATE t SET nid = raw_i",
 		"UPDATE t SET raw_i = id",
 		"SELECT id FROM t UNION SELECT raw_i FROM t",
 
@@ -279,7 +279,7 @@ func TestNominalExpressionRulesRejected(t *testing.T) {
 		"SELECT id FROM t WHERE id = uuidv7()",
 		"SELECT id FROM t WHERE id = NOW()",
 		"SELECT bd FROM t WHERE bd = NOW()",
-		"UPDATE t SET id = uuidv7()",
+		"UPDATE t SET nid = uuidv7()",
 
 		// Arithmetic, unary negation, string concat, LIKE, and base functions rejected on nominal.
 		"SELECT id + 1 FROM t",
@@ -415,7 +415,7 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 		{"uint64", types.Of(types.Uint64), "42", "-1", types.Uint64},
 		{"uuid", types.Of(types.UUID), "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091", "not-a-uuid", types.UUID},
 	} {
-		nomType := types.NominalOf(types.NominalTarget{ID: 200, Schema: "public", Name: "tenant_" + tc.name}, tc.base)
+		nomType := types.NominalOf(types.NominalTarget{ID: 200, Schema: "public", Name: "tenant_" + tc.name, IsTenant: true}, tc.base)
 		tbl := catalog.NewTable(30)
 		if _, err := tbl.AddColumn("tid", nomType); err != nil {
 			t.Fatal(err)
@@ -423,7 +423,7 @@ func TestNominalTenantKeyDMLBinding(t *testing.T) {
 		if _, err := tbl.AddColumn("id", types.Of(types.Int64)); err != nil {
 			t.Fatal(err)
 		}
-		tbl.TenantColumn = 1
+		tbl.TenantColumn, tbl.TenantType = 1, 200
 		if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 			t.Fatal(err)
 		}

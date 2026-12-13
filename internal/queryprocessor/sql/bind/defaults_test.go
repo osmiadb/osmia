@@ -5,6 +5,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // CREATE TABLE checks each expression that the table keeps, so a kept text
@@ -21,11 +22,14 @@ func TestAKeptExpressionThatDoesNotBindIsADefect(t *testing.T) {
 	}{
 		{"a DEFAULT that does not parse", setDefault, "'a' ||", []string{"INSERT INTO t (id) VALUES (1)"}},
 		{"a DEFAULT that does not bind", setDefault, "nope", []string{"INSERT INTO t (id) VALUES (1)"}},
-		{"a generated expression that does not parse", setGenerated, "'a' ||", []string{"INSERT INTO t (id) VALUES (1)", "UPDATE t SET id = 2"}},
-		{"a generated expression that does not bind", setGenerated, "id + 1", []string{"INSERT INTO t (id) VALUES (1)", "UPDATE t SET id = 2"}},
+		{"a generated expression that does not parse", setGenerated, "'a' ||", []string{"INSERT INTO t (id) VALUES (1)", "UPDATE t SET n = 2"}},
+		{"a generated expression that does not bind", setGenerated, "id + 1", []string{"INSERT INTO t (id) VALUES (1)", "UPDATE t SET n = 2"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tbl := items(t)
+			if _, err := tbl.AddColumn("n", types.Of(types.Int64)); err != nil {
+				t.Fatal(err)
+			}
 			c.keep(&tbl.Columns[1], &catalog.Expression{SQL: c.text})
 			var n int
 			cat := oneTable{t: tbl, reads: &n}

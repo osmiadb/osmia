@@ -193,9 +193,6 @@ func (t *TableDef) CreateSQL() string {
 		}
 		b.WriteString(c.Name + " " + c.SQLType())
 	}
-	if t.HasTenant {
-		b.WriteString(", TENANT KEY (" + t.Columns[t.TenantCol].Name + ")")
-	}
 	pkNames := make([]string, len(t.PK))
 	for i, c := range t.PK {
 		pkNames[i] = t.Columns[c].Name
@@ -219,6 +216,9 @@ func (t *TableDef) CreateSQL() string {
 		}
 	}
 	b.WriteString(")")
+	if t.HasTenant {
+		b.WriteString(" TENANT KEY (" + t.Columns[t.TenantCol].Name + ")")
+	}
 	return b.String()
 }
 
@@ -288,7 +288,7 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 		if !hasTenant {
 			return cols, -1
 		}
-		return append([]ColumnDef{{Name: "tn", Kind: String, IsTenant: true}}, cols...), 0
+		return append([]ColumnDef{{Name: "tn", Kind: String, IsTenant: true, NominalType: tenantType}}, cols...), 0
 	}
 
 	// 1. Parent + Self-LINK table p.
@@ -426,10 +426,13 @@ func NewCluster(seed uint64, mode Mode) *Cluster {
 	}
 }
 
+// tenantType is the tenant type of the tenant column tn.
+const tenantType = "rg_tenant"
+
 // CreateDDL returns the CREATE TYPE and CREATE TABLE statements in dependency order.
 func (c *Cluster) CreateDDL() []string {
-	out := make([]string, 0, len(c.TableOrder)+1)
-	out = append(out, "CREATE TYPE p_id AS INT64")
+	out := make([]string, 0, len(c.TableOrder)+2)
+	out = append(out, "CREATE TYPE p_id AS INT64", "CREATE TENANT TYPE IF NOT EXISTS "+tenantType+" AS STRING")
 	for _, name := range c.TableOrder {
 		out = append(out, c.Tables[name].CreateSQL())
 	}
@@ -443,7 +446,7 @@ func (c *Cluster) DropDDL() []string {
 	for i := len(c.TableOrder) - 1; i >= 0; i-- {
 		out = append(out, "DROP TABLE IF EXISTS "+c.TableOrder[i])
 	}
-	out = append(out, "DROP TYPE IF EXISTS p_id")
+	out = append(out, "DROP TYPE IF EXISTS p_id", "DROP TYPE IF EXISTS "+tenantType)
 	return out
 }
 

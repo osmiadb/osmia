@@ -1,0 +1,77 @@
+package types_test
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// Check takes each value of a tenant type over STRING that follows the rule
+// of tenant IDs, inside Nullable, Array, Struct, and Map too, and refuses
+// the others with INVALID_VALUE. A nominal type that is no tenant type, and
+// a tenant type over another base type, take each value of the base type.
+func TestCheckEnforcesTheTenantIDRuleOnTenantTypesOverString(t *testing.T) {
+	tenantType := types.NominalOf(types.NominalTarget{ID: 9, Schema: "public", Name: "org", IsTenant: true}, types.Of(types.String))
+	plain := types.NominalOf(types.NominalTarget{ID: 10, Schema: "public", Name: "label"}, types.Of(types.String))
+	nullable, _ := types.NullableOf(tenantType)
+	array, _ := types.ArrayOf(tenantType)
+	strct, _ := types.StructOf([]types.Field{{Name: "o", ID: 1, Type: tenantType}})
+	mp, _ := types.MapOf(tenantType, tenantType)
+	good, bad := types.StringValue("acme-01:x.y_z"), types.StringValue("acme corp")
+	wrap := map[string]func(types.Value) (types.Type, types.Value){
+		"scalar":   func(v types.Value) (types.Type, types.Value) { return tenantType, v },
+		"Nullable": func(v types.Value) (types.Type, types.Value) { return nullable, v },
+		"Array": func(v types.Value) (types.Type, types.Value) {
+			return array, types.ArrayValue([]types.Value{good, v})
+		},
+		"Struct": func(v types.Value) (types.Type, types.Value) { return strct, types.StructValue([]types.Value{v}) },
+		"Map key": func(v types.Value) (types.Type, types.Value) {
+			m, err := types.MapValue([]types.Value{v}, []types.Value{good})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return mp, m
+		},
+		"Map value": func(v types.Value) (types.Type, types.Value) {
+			m, err := types.MapValue([]types.Value{good}, []types.Value{v})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return mp, m
+		},
+	}
+	for name, w := range wrap {
+		if typ, v := w(good); typ.Check(v) != nil {
+			t.Errorf("%s: Check of a tenant ID = %v, want nil", name, typ.Check(v))
+		}
+		for _, b := range []types.Value{bad, types.StringValue(""), types.StringValue(strings.Repeat("x", types.TenantIDMaxBytes+1))} {
+			typ, v := w(b)
+			if e, ok := errors.AsType[*dberr.Error](typ.Check(v)); !ok || e.Reason() != reasons.InvalidValue {
+				t.Errorf("%s: Check of a value that breaks the rule = %v, want INVALID_VALUE", name, typ.Check(v))
+			}
+		}
+	}
+	if err := plain.Check(bad); err != nil {
+		t.Errorf("Check of a nominal type that is no tenant type = %v, want nil", err)
+	}
+	if err := nullable.Check(types.Null()); err != nil {
+		t.Errorf("Check of NULL of Nullable(tenant type) = %v, want nil", err)
+	}
+	overInt := types.NominalOf(types.NominalTarget{ID: 11, Schema: "public", Name: "n", IsTenant: true}, types.Of(types.Int64))
+	if err := overInt.Check(types.Int64Value(-7)); err != nil {
+		t.Errorf("Check of a tenant type over INT64 = %v, want nil", err)
+	}
+	if err := types.CheckTenantValue(tenantType, bad); err == nil {
+		t.Errorf("CheckTenantValue of a value that breaks the rule = nil, want INVALID_VALUE")
+	}
+	if err := types.CheckTenantValue(tenantType, types.Null()); err != nil {
+		t.Errorf("CheckTenantValue of NULL = %v, want nil", err)
+	}
+	if err := types.CheckTenantID(strings.Repeat("x", types.TenantIDMaxBytes), "the ID"); err != nil {
+		t.Errorf("CheckTenantID of %d bytes = %v, want nil", types.TenantIDMaxBytes, err)
+	}
+}

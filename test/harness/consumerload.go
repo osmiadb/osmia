@@ -180,8 +180,9 @@ func consumerCreateSteps() []Step {
 	}
 	return append(out,
 		Step{SQL: "CREATE TABLE " + cwTable + " (k STRING, PRIMARY KEY (k))"},
-		Step{SQL: "CREATE TABLE " + cwTenantTable + " (g STRING, k STRING, TENANT KEY (g), PRIMARY KEY (k))"},
-		Step{SQL: "CREATE TABLE " + cwPadTable + " (g STRING, id INT64, v BYTES, TENANT KEY (g), PRIMARY KEY (id))"},
+		Step{SQL: createTenantType},
+		Step{SQL: "CREATE TABLE " + cwTenantTable + " (g h_tenant, k STRING, PRIMARY KEY (k)) TENANT KEY (g)"},
+		Step{SQL: "CREATE TABLE " + cwPadTable + " (g h_tenant, id INT64, v BYTES, PRIMARY KEY (id)) TENANT KEY (g)"},
 	)
 }
 

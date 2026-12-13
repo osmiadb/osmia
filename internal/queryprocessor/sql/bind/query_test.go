@@ -10,15 +10,31 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// tables is a catalog with the namespace public and the tables of byName.
+// tables is a catalog with the namespace public, the tenant types of
+// testTenantTypes, and the tables of byName.
 type tables map[string]*catalog.Table
+
+// testTenantTypes are the tenant types of each catalog of tables, by their
+// names: tk_string, tk_uuid, tk_int64, and tk_uint64.
+var testTenantTypes = map[string]*catalog.NominalType{
+	"tk_string": {ID: 900, Base: types.Of(types.String), IsTenant: true},
+	"tk_uuid":   {ID: 901, Base: types.Of(types.UUID), IsTenant: true},
+	"tk_int64":  {ID: 902, Base: types.Of(types.Int64), IsTenant: true},
+	"tk_uint64": {ID: 903, Base: types.Of(types.Uint64), IsTenant: true},
+}
 
 func (c tables) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
 	if ns == catalog.NoNamespace && name == catalog.PublicName {
 		return catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}, true, nil
 	}
-	if t, ok := c[name]; ok && ns == catalog.PublicID {
+	if ns != catalog.PublicID {
+		return catalog.NameTarget{}, false, nil
+	}
+	if t, ok := c[name]; ok {
 		return t.Object(), true, nil
+	}
+	if nt, ok := testTenantTypes[name]; ok {
+		return nt.Object(), true, nil
 	}
 	return catalog.NameTarget{}, false, nil
 }
@@ -27,6 +43,11 @@ func (c tables) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error
 	for _, t := range c {
 		if t.ID == id {
 			return t, true, nil
+		}
+	}
+	for _, nt := range testTenantTypes {
+		if nt.ID == id {
+			return nt, true, nil
 		}
 	}
 	return nil, false, nil

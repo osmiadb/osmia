@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // The mark of a counter writes at the key of the counter of the column, of
@@ -24,7 +25,7 @@ func TestTheMarkOfACounterWritesTheValueOfTheCounter(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		typ  types.Type
-	}{{"tn", types.Of(types.String)}, {"id", types.Of(types.Int64)}} {
+	}{{"tn", typestest.Tenant(types.Of(types.String))}, {"id", types.Of(types.Int64)}} {
 		if _, err := def.AddColumn(c.name, c.typ); err != nil {
 			t.Fatal(err)
 		}
@@ -32,7 +33,7 @@ func TestTheMarkOfACounterWritesTheValueOfTheCounter(t *testing.T) {
 	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1, 2}); err != nil {
 		t.Fatal(err)
 	}
-	def.TenantColumn = 1
+	def.TenantColumn, def.TenantType = 1, typestest.TenantTypeID
 	def.Columns[1].AutoIncrement = true
 	ta, err := tenant.ForBootstrap("a")
 	if err != nil {

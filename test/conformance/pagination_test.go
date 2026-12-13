@@ -354,7 +354,8 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			t1, t2 := tenants[0], tenants[1]
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE shared (id INT64, v INT64, tags Array(INT64), PRIMARY KEY (id))"),
-				sqlStep("CREATE TABLE scoped (ten STRING, id INT64, v INT64, TENANT KEY (ten), PRIMARY KEY (ten, id))"),
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE scoped (ten tk_string, id INT64, v INT64, PRIMARY KEY (ten, id)) TENANT KEY (ten)"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO shared (id, v, tags) VALUES (1, 10, ARRAY[1]), (2, 20, ARRAY[2]), (3, 30, ARRAY[3])"))
 			cl.batchIn(t, t1, sqlStep("INSERT INTO scoped (ten, id, v) VALUES ($p1, 1, 100), ($p2, 2, 200), ($p3, 3, 300)", stringValue(t1), stringValue(t1), stringValue(t1)))

@@ -91,3 +91,28 @@ func (s Scan) SharedTables(fn func(id ObjectID) error) error {
 		return fn(ObjectID(id))
 	})
 }
+
+// TenantTypes returns the number of the tenant types of the state: the
+// definitions of nominal types with IsTenant.
+func (s Scan) TenantTypes() (int, error) {
+	span := keyspace.DescriptorSpan()
+	n := 0
+	err := s(span.Start, span.End, func(_, value []byte) error {
+		tenant, err := IsTenantTypeDescriptor(value)
+		if tenant {
+			n++
+		}
+		return err
+	})
+	return n, err
+}
+
+// IsTenantTypeDescriptor reports whether value, the value of a descriptor
+// key, is the definition of a tenant type.
+func IsTenantTypeDescriptor(value []byte) (bool, error) {
+	var msg internalv1.Descriptor
+	if err := unmarshal(value, &msg); err != nil {
+		return false, err
+	}
+	return msg.GetNominalType().GetIsTenant(), nil
+}

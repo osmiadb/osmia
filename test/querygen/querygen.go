@@ -121,7 +121,7 @@ type column struct {
 }
 
 // Schema returns the tables t0 to t3 and their rows:
-//   - t0: SHARED, PRIMARY KEY (id)
+//   - t0: PRIMARY KEY (id), SHARED
 //   - t1: PRIMARY KEY (p_id, id), LINK p (p_id) TO t0 (PK-prefix 0-auto-index)
 //   - t2: PRIMARY KEY (id), LINK l (l_id) TO t0, LINK ml (l_id, m_id) TO t1
 //     (column-sharing composite Nullable LINK with partial-NULL rows)
@@ -257,14 +257,15 @@ func (s *Schema) Create() []string {
 		for _, c := range tb.extra {
 			defs = append(defs, c.name+" "+c.t.String())
 		}
-		if tb.shared {
-			defs = append(defs, "SHARED")
-		}
 		defs = append(defs, "PRIMARY KEY ("+strings.Join(tb.pk, ", ")+")")
 		for _, l := range tb.links {
 			defs = append(defs, "LINK "+l.name+" ("+strings.Join(l.cols, ", ")+") TO "+l.target.name)
 		}
-		out = append(out, "CREATE TABLE "+tb.name+" ("+strings.Join(defs, ", ")+")")
+		scope := ""
+		if tb.shared {
+			scope = " SHARED"
+		}
+		out = append(out, "CREATE TABLE "+tb.name+" ("+strings.Join(defs, ", ")+")"+scope)
 	}
 	return out
 }

@@ -46,7 +46,7 @@ func ruleRequests() []txOp {
 		return txOp{method: MethodQuery, steps: []Step{step(sql, params...)}}
 	}
 	batch := func(tn string, steps ...Step) txOp { return txOp{method: MethodExecuteTx, tenant: tn, steps: steps} }
-	ddl := []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}
+	ddl := []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}}
 	for _, sql := range createRuleTables {
 		ddl = append(ddl, Step{SQL: sql})
 	}
@@ -386,7 +386,7 @@ func TestCheckTransactionsTransientTenantRowIDDoesNotCollideAcrossTenants(t *tes
 	step := func(sql string, params ...Value) Step { return Step{SQL: sql, Params: params} }
 	batch := func(tn string, steps ...Step) txOp { return txOp{method: MethodExecuteTx, tenant: tn, steps: steps} }
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(10)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(10)},
 		batch("tenant-0",
 			step("INSERT INTO ap (n, w) VALUES ($p1, $p2), ($p3, $p4)", i(100), s("t0-1"), i(100), s("t0-2")),
 			markerStepIn("tenant-0", 1)),

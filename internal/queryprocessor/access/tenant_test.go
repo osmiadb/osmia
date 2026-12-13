@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // tenanted returns a table with the ID id and the tenant column tenant_id of
@@ -27,7 +28,7 @@ import (
 func tenanted(t testing.TB, id catalog.ObjectID, kind types.Kind, inKey bool) Table {
 	t.Helper()
 	tbl := catalog.NewTable(id)
-	for _, c := range []catalog.Column{{Name: "tenant_id", Type: types.Of(kind)}, {Name: "id", Type: int64Type}, {Name: "note", Type: nullString}} {
+	for _, c := range []catalog.Column{{Name: "tenant_id", Type: typestest.Tenant(types.Of(kind))}, {Name: "id", Type: int64Type}, {Name: "note", Type: nullString}} {
 		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
 			t.Fatalf("AddColumn(%q): %v", c.Name, err)
 		}
@@ -39,7 +40,7 @@ func tenanted(t testing.TB, id catalog.ObjectID, kind types.Kind, inKey bool) Ta
 	if err := tbl.SetPrimaryKey("_pkey", pk); err != nil {
 		t.Fatalf("SetPrimaryKey: %v", err)
 	}
-	tbl.TenantColumn = 1
+	tbl.TenantColumn, tbl.TenantType = 1, typestest.TenantTypeID
 	if _, err := catalog.EncodeDescriptor(tbl); err != nil {
 		t.Fatalf("the definition of the table: %v", err)
 	}

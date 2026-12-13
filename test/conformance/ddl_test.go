@@ -341,16 +341,16 @@ func TestAPrimaryKeyOverItsLimitFails(t *testing.T) {
 			pairOver := pairAt + "k"
 
 			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES ($p1)", stringValue(at)))
-			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES ('a')"), sqlStep("UPDATE keys SET k = $p1 WHERE k = 'a'", stringValue(at[1:]+"b")))
+			cl.batch(t, sqlStep("INSERT INTO keys (k) VALUES ('a')"), sqlStep("INSERT INTO keys (k) VALUES ($p1)", stringValue(at[1:]+"b")))
 			cl.batch(t, sqlStep("INSERT INTO pairs (k, n) VALUES ($p1, 7)", stringValue(pairAt)))
 
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
 			cl.fails(t, invalid, sqlStep("INSERT INTO keys (k) VALUES ($p1)", stringValue(over)))
-			cl.fails(t, invalid, sqlStep("INSERT INTO keys (k) VALUES ('z')"), sqlStep("UPDATE keys SET k = $p1 WHERE k = $p2", stringValue(over), stringValue(at)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO keys (k) VALUES ('z')"), sqlStep("INSERT INTO keys (k) VALUES ($p1)", stringValue(over)))
 			cl.fails(t, invalid, sqlStep("INSERT INTO pairs (k, n) VALUES ($p1, 7)", stringValue(pairOver)))
 			for _, table := range []string{"keys", "pairs"} {
 				r := cl.batch(t, sqlStep("SELECT * FROM "+table))[0]
-				if want := map[string]uint64{"keys": 2, "pairs": 1}[table]; r.GetCount() != want {
+				if want := map[string]uint64{"keys": 3, "pairs": 1}[table]; r.GetCount() != want {
 					t.Errorf("SELECT of %s after the failed batches has the count %d, want %d", table, r.GetCount(), want)
 				}
 			}

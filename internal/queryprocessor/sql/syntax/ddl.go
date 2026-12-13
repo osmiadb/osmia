@@ -12,15 +12,28 @@ func (p *parser) createTable() *CreateTable {
 	}
 	c.Name = p.objectName("the name of a table")
 	p.tableElements(c)
-	switch {
-	case isWord(p.peek(), "SHARED"):
-		c.Shares = append(c.Shares, p.expectKeyword("SHARED"))
-		c.TrailingScope = true
-	case isWord(p.peek(), "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
-		c.TenantKeys = append(c.TenantKeys, p.tenantKey())
-		c.TrailingScope = true
-	}
+	c.Scope, c.ScopeAt, c.TenantKey = p.parseTrailingScope(true)
 	return c
+}
+
+// parseTrailingScope parses the scope clause after the closing parenthesis
+// of the elements of an object: TENANT KEY (<column>), or SHARED when
+// allowShared is true. It returns ScopeDefault, the offset 0, and nil when
+// the clause is absent. at is the offset of TENANT or of SHARED.
+func (p *parser) parseTrailingScope(allowShared bool) (scope ObjectScope, at int, key *Ident) {
+	t := p.peek()
+	switch {
+	case allowShared && isWord(t, "SHARED"):
+		return ScopeShared, p.advance().pos, nil
+	case isWord(t, "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
+		p.advance()
+		p.advance()
+		p.expect(tLParen)
+		col := p.ident("the name of a column")
+		p.expect(tRParen)
+		return ScopeTenant, t.pos, col
+	}
+	return ScopeDefault, 0, nil
 }
 
 // tableElements parses '(' <column or table element>, ... ')' into c.
@@ -37,12 +50,8 @@ func (p *parser) tableElements(c *CreateTable) {
 			c.Constraints = append(c.Constraints, p.constraint(t.pos, nil))
 		case isWord(t, "INDEX") && p.peekAt(1).kind == tLParen:
 			c.Indexes = append(c.Indexes, p.indexDef())
-		case isWord(t, "SHARED") && (p.peekAt(1).kind == tComma || p.peekAt(1).kind == tRParen):
-			c.Shares = append(c.Shares, p.advance().pos)
 		case p.startsLink():
 			c.Links = append(c.Links, p.linkDef())
-		case isWord(t, "TENANT") && isWord(p.peekAt(1), "KEY") && p.peekAt(2).kind == tLParen:
-			c.TenantKeys = append(c.TenantKeys, p.tenantKey())
 		case isWord(t, "TTL") && p.peekAt(1).kind == tLParen:
 			p.advance()
 			p.expect(tLParen)
@@ -183,16 +192,6 @@ func (p *parser) linkDef() *LinkDef {
 	target := p.objectName("the name of a table")
 	enforced := p.acceptKeyword("ENFORCED")
 	return &LinkDef{At: at, Name: name, Columns: cols, Target: target, Enforced: enforced}
-}
-
-// tenantKey parses TENANT KEY (<column>) and returns the column.
-func (p *parser) tenantKey() *Ident {
-	p.acceptKeyword("TENANT")
-	p.acceptKeyword("KEY")
-	p.expect(tLParen)
-	col := p.ident("the name of a column")
-	p.expect(tRParen)
-	return col
 }
 
 // dropTable parses DROP TABLE [IF EXISTS] <table> [CASCADE].

@@ -730,23 +730,37 @@ type Delete struct {
 
 // CreateTable is CREATE TABLE.
 type CreateTable struct {
-	At            int
-	IfNotExists   bool
-	TrailingScope bool
-	Name          *ObjectName
-	Columns       []*ColumnDef
-	Constraints   []*Constraint
-	Indexes       []*IndexDef
-	Links         []*LinkDef
-	// Shares holds the byte offsets of SHARED declarations in CREATE TABLE.
-	Shares []int
-	// TenantKeys are the columns of the TENANT KEY declarations, in their
-	// order.
-	TenantKeys []*Ident
+	At          int
+	IfNotExists bool
+	Name        *ObjectName
+	Columns     []*ColumnDef
+	Constraints []*Constraint
+	Indexes     []*IndexDef
+	Links       []*LinkDef
+	// Scope is the scope clause after the closing parenthesis, ScopeAt is
+	// its offset, and TenantKey is the column of TENANT KEY (<column>), or
+	// nil when Scope is not ScopeTenant.
+	Scope     ObjectScope
+	ScopeAt   int
+	TenantKey *Ident
 	// InTupleTTLs holds the expressions of TTL (<expression>) elements
 	// inside the parentheses of CREATE TABLE, in their order.
 	InTupleTTLs []Expr
 }
+
+// ObjectScope is the scope clause that follows the elements of CREATE
+// TABLE or CREATE STREAM.
+type ObjectScope uint8
+
+// The scope clauses.
+const (
+	// ScopeDefault is no scope clause.
+	ScopeDefault ObjectScope = iota
+	// ScopeTenant is TENANT KEY (<column>).
+	ScopeTenant
+	// ScopeShared is SHARED.
+	ScopeShared
+)
 
 // LinkDef defines a link: LINK <name> (<column>, ...) TO <table> [ENFORCED].
 type LinkDef struct {

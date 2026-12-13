@@ -285,7 +285,10 @@ func (t Type) Check(v Value) error {
 			}
 			return fmt.Errorf("the nominal type %s has no base type", t)
 		}
-		return t.ValueType().Check(v)
+		if err := t.ValueType().Check(v); err != nil {
+			return err
+		}
+		return CheckTenantValue(t, v)
 	}
 	if v.IsNull() {
 		if t.nullable {

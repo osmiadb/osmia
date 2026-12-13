@@ -27,7 +27,7 @@ func settleEnv(t *testing.T) (*Processor, uint64) {
 	t.Helper()
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"), step("CREATE CONSUMER w ON s"), step("CREATE TABLE rows (id INT64, PRIMARY KEY (id))"), step(createNotes))
+	batch(t, l, step("CREATE STREAM s"), step("CREATE CONSUMER w ON s"), step("CREATE TABLE rows (id INT64, PRIMARY KEY (id))"), step(createTenantType), step(createNotes))
 	return l, uint64(nameIn(t, lastState(t, e), catalog.PublicID, "w"))
 }
 

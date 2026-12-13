@@ -94,8 +94,12 @@ type Table struct {
 	MaxConstraintID ConstraintID
 	// TenantColumn is the ID of the tenant column: the column of TENANT KEY.
 	// It is 0 when the table has no TENANT KEY. The tenant column decides the
-	// tenant of each row, and the table never changes it.
+	// tenant of each row, and the table never changes it. TenantType is the
+	// tenant type of the tenant column, or 0 when the table has no TENANT
+	// KEY. The tenant column is of the tenant type, does not allow NULL, and
+	// has no DEFAULT, no AUTO_INCREMENT, and no generated expression.
 	TenantColumn ColumnID
+	TenantType   ObjectID
 	// Indexes are the secondary indexes, Uniques the unique constraints, and
 	// Checks the CHECK constraints of the table, each in the order of their
 	// IDs. The primary key is not among them.
@@ -103,7 +107,8 @@ type Table struct {
 	Uniques []Unique
 	Checks  []Check
 	// Shared is true for a SHARED standard table readable from tenanted
-	// requests on Shard 0. A table cannot declare both Shared and TenantColumn.
+	// requests. A table cannot declare both Shared and TenantColumn. Scope
+	// gives the scope of the table from the two.
 	Shared bool
 	// MaxLinkID is the highest ID that the table gave to a table-level LINK.
 	// It only grows. 0 is the value before the table gives the first ID.
@@ -197,18 +202,75 @@ func (t *Table) SetPrimaryKey(name string, columns []ColumnID) error {
 	return nil
 }
 
+// TableScope is the scope of a table: where its rows are, and which
+// requests read them.
+type TableScope uint8
+
+// The scopes of a table.
+const (
+	// ScopeGlobal is a table with neither TENANT KEY nor SHARED: only a
+	// request without a tenant reads and writes it.
+	ScopeGlobal TableScope = iota
+	// ScopeTenant is a table with TENANT KEY: each row is in the tenant of
+	// its tenant column.
+	ScopeTenant
+	// ScopeShared is a table with SHARED: a request without a tenant writes
+	// it, and every request reads it.
+	ScopeShared
+)
+
+// Scope returns the scope of t.
+func (t *Table) Scope() TableScope {
+	switch {
+	case t.TenantColumn != 0:
+		return ScopeTenant
+	case t.Shared:
+		return ScopeShared
+	}
+	return ScopeGlobal
+}
+
 // HasTenant reports whether t has a tenant column. The keys of the rows of
 // such a table have a tenant ID.
 func (t *Table) HasTenant() bool { return t.TenantColumn != 0 }
 
-// TenantTypeID returns the tenant type ID of the tenant column of t, which
-// the keys of its rows have, or 0 when t has no tenant column. A tenant
-// column is of the bootstrap tenant type.
+// TenantTypeID returns the tenant type ID that the keys of the rows of t
+// have, or 0 when t has no tenant column: the bootstrap tenant type,
+// whatever TenantType, the tenant type of the column, is.
 func (t *Table) TenantTypeID() uint64 {
 	if t.TenantColumn == 0 {
 		return 0
 	}
 	return tenant.BootstrapTypeID
+}
+
+// validateTenant checks the tenant column and the tenant type of t.
+func (t *Table) validateTenant() error {
+	if !t.HasTenant() {
+		if t.TenantType != 0 {
+			return fmt.Errorf("the table %d has the tenant type %d and no tenant column", t.ID, t.TenantType)
+		}
+		return nil
+	}
+	if t.Shared {
+		return fmt.Errorf("the table %d declares both TENANT KEY and SHARED", t.ID)
+	}
+	pos, found := t.ColumnIndex(t.TenantColumn)
+	if !found {
+		return fmt.Errorf("the table %d has the tenant column ID %d, which is no column of the table", t.ID, t.TenantColumn)
+	}
+	c := t.Columns[pos]
+	switch {
+	case c.Type.Kind() != types.Nominal || !c.Type.NominalTarget().IsTenant:
+		return fmt.Errorf("the tenant column %q of the table %d has the type %s, which is no tenant type", c.Name, t.ID, c.Type)
+	case ObjectID(c.Type.NominalTarget().ID) != t.TenantType:
+		return fmt.Errorf("the tenant column %q of the table %d has the type %s, and the table has the tenant type %d", c.Name, t.ID, c.Type, t.TenantType)
+	case c.Type.Nullable():
+		return fmt.Errorf("the tenant column %q of the table %d allows NULL", c.Name, t.ID)
+	case c.Default != nil || c.Generated != nil || c.AutoIncrement:
+		return fmt.Errorf("the tenant column %q of the table %d has DEFAULT, AUTO_INCREMENT, or a generated expression", c.Name, t.ID)
+	}
+	return nil
 }
 
 // ColumnIndex returns the position of the column id in t.Columns. found is
@@ -280,19 +342,8 @@ func (t *Table) validate() error {
 	if err := t.validatePrimaryKey(); err != nil {
 		return err
 	}
-	if t.HasTenant() {
-		if t.Shared {
-			return fmt.Errorf("the table %d declares both TENANT KEY and SHARED", t.ID)
-		}
-		c, found := t.ColumnIndex(t.TenantColumn)
-		switch {
-		case !found:
-			return fmt.Errorf("the table %d has the tenant column ID %d, which is no column of the table", t.ID, t.TenantColumn)
-		case !tenant.ColumnKind(t.Columns[c].Type.ValueType().Kind()):
-			return fmt.Errorf("the tenant column %q of the table %d has the type %s, which a tenant column does not have", t.Columns[c].Name, t.ID, t.Columns[c].Type)
-		case t.Columns[c].Type.Nullable():
-			return fmt.Errorf("the tenant column %q of the table %d allows NULL", t.Columns[c].Name, t.ID)
-		}
+	if err := t.validateTenant(); err != nil {
+		return err
 	}
 	if err := t.validateIndexes(); err != nil {
 		return err
@@ -413,6 +464,7 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 		MaxIndexId:      uint32(t.MaxIndexID),
 		MaxConstraintId: uint32(t.MaxConstraintID),
 		TenantColumnId:  uint32(t.TenantColumn),
+		TenantTypeId:    uint64(t.TenantType),
 		IsShared:        t.Shared,
 		MaxLinkId:       uint32(t.MaxLinkID),
 	}
@@ -560,6 +612,7 @@ func typeMessage(t types.Type) *internalv1.ColumnType {
 		msg.NominalTypeId = target.ID
 		msg.NominalSchemaName = target.Schema
 		msg.NominalTypeName = target.Name
+		msg.NominalIsTenant = target.IsTenant
 		msg.Element = typeMessage(base)
 	}
 	return msg
@@ -620,9 +673,10 @@ func columnType(msg *internalv1.ColumnType) (types.Type, error) {
 // the nominal type has no identity or an invalid base scalar type.
 func nominalColumnType(msg *internalv1.ColumnType) (types.Type, error) {
 	target := types.NominalTarget{
-		ID:     msg.GetNominalTypeId(),
-		Schema: msg.GetNominalSchemaName(),
-		Name:   msg.GetNominalTypeName(),
+		ID:       msg.GetNominalTypeId(),
+		Schema:   msg.GetNominalSchemaName(),
+		Name:     msg.GetNominalTypeName(),
+		IsTenant: msg.GetNominalIsTenant(),
 	}
 	if target.ID == 0 || target.Schema == "" || target.Name == "" {
 		return types.Type{}, fmt.Errorf("the nominal type has no ID, schema, or name")
@@ -693,6 +747,7 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 		MaxIndexID:      IndexID(msg.GetMaxIndexId()),
 		MaxConstraintID: ConstraintID(msg.GetMaxConstraintId()),
 		TenantColumn:    ColumnID(msg.GetTenantColumnId()),
+		TenantType:      ObjectID(msg.GetTenantTypeId()),
 		Shared:          msg.GetIsShared(),
 		MaxLinkID:       LinkID(msg.GetMaxLinkId()),
 	}

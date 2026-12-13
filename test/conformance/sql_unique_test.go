@@ -108,12 +108,12 @@ func TestAUniqueConstraintHoldsInEachTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE accounts (tenant_id STRING, id INT64, email STRING, TENANT KEY (tenant_id), PRIMARY KEY (id), UNIQUE (email))"))
+			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), sqlStep("CREATE TABLE accounts (tenant_id tk_string, id INT64, email STRING, PRIMARY KEY (id), UNIQUE (email)) TENANT KEY (tenant_id)"))
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 1, 'a')"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t2', 2, 'a')"))
 			cl.failsIn(t, "t1", wantUniqueViolation("public.accounts", "_email_key"), sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 3, 'a')"))
 			cl.batchIn(t, "t1", sqlStep("UPDATE accounts SET email = 'b'"), sqlStep("INSERT INTO accounts (tenant_id, id, email) VALUES ('t1', 3, 'a')"))
-			columns := []*osmiav1.Column{{Name: "tenant_id", Type: "STRING"}, {Name: "id", Type: "INT64"}, {Name: "email", Type: "STRING"}}
+			columns := []*osmiav1.Column{{Name: "tenant_id", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "email", Type: "STRING"}}
 			cl.checkQueryIn(t, "", "SELECT * FROM accounts", columns, []*osmiav1.Row{
 				values(stringValue("t1"), int64Value(1), stringValue("b")),
 				values(stringValue("t2"), int64Value(2), stringValue("a")),

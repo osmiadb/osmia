@@ -602,6 +602,7 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
 			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
 		}, key: ddlMarkerKey(1)},

@@ -294,7 +294,8 @@ func TestDropColumnTakesTheColumnAwayAndKeepsWhatOthersRead(t *testing.T) {
 			cl.execDDL(t, sqlStep(createTags), sqlStep(`CREATE TABLE docs (id INT64, title STRING, body Nullable(STRING), code STRING, total INT64,
 				twice INT64 AS (total * 2) STORED, tag Nullable(STRING), PRIMARY KEY (id), INDEX (body),
 				CONSTRAINT code_key UNIQUE (code), CONSTRAINT title_ok CHECK (docs.title <> ''), LINK tag_link (tag) TO tags)`),
-				sqlStep("CREATE TABLE notes (org STRING, id INT64, body STRING, TENANT KEY (org), PRIMARY KEY (id))"))
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE notes (org tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (org)"))
 			cl.batch(t, sqlStep("INSERT INTO tags (name) VALUES ('x')"), sqlStep("INSERT INTO docs (id, title, body, code, total, tag) VALUES (1, 'a', 'b', 'c', 2, 'x')"))
 			for _, f := range []struct {
 				sql  string
@@ -404,7 +405,8 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 			cl.execDDL(t, sqlStep(createItems),
 				sqlStep(`CREATE TABLE stock (id INT64, item INT64, amount INT64, twice INT64 AS (amount * 2) STORED,
 					PRIMARY KEY (id), CONSTRAINT amount_ok CHECK (stock.amount >= 0), LINK item_link (item) TO items)`),
-				sqlStep("CREATE TABLE notes (org STRING, id INT64, body STRING, TENANT KEY (org), PRIMARY KEY (id))"))
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE notes (org tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (org)"))
 			cl.batch(t, sqlStep("INSERT INTO items (id, name) VALUES (1, 'a')"), sqlStep("INSERT INTO stock (id, item, amount) VALUES (1, 1, 3)"))
 			for _, f := range []struct {
 				sql  string
@@ -429,7 +431,7 @@ func TestRenameColumnKeepsTheValuesAndTheRulesOfTheColumn(t *testing.T) {
 					values(int64Value(2), int64Value(2), int64Value(2), int64Value(5), int64Value(10)),
 				}, true)
 			checkResult(t, "SELECT of the renamed column of TENANT KEY", cl.batchIn(t, "a", sqlStep("SELECT team, id, body FROM notes"))[0],
-				[]*osmiav1.Column{{Name: "team", Type: "STRING"}, {Name: "id", Type: "INT64"}, {Name: "body", Type: "STRING"}},
+				[]*osmiav1.Column{{Name: "team", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "body", Type: "STRING"}},
 				[]*osmiav1.Row{values(stringValue("a"), int64Value(1), stringValue("x"))}, false)
 			cl.checkView(t, "SELECT tenant_column FROM system.tables WHERE table_name = 'notes'", nil,
 				[]*osmiav1.Column{{Name: "tenant_column", Type: "Nullable(STRING)"}}, []*osmiav1.Row{values(stringValue("team"))}, false)

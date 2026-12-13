@@ -316,7 +316,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 			}
 		}()
 
-		mustCatalogTx(t, env.client, "CREATE TABLE shared_t (id INT64, PRIMARY KEY (id))", "CREATE TABLE tenant_t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+		mustCatalogTx(t, env.client, "CREATE TABLE shared_t (id INT64, PRIMARY KEY (id))", "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE tenant_t (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 
 		const key = "shared-key"
 		ttl := durationpb.New(time.Hour)

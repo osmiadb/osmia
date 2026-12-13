@@ -147,12 +147,13 @@ func TestBidirectionalCrossLinkWhereAndMultiHop(t *testing.T) {
 				sqlStep("CREATE TABLE tasks_p (id INT64, project_id Nullable(INT64), p_id Nullable(INT64), m_id Nullable(INT64), priority INT64, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE proj_events_p (project_id INT64, seq INT64, note STRING, PRIMARY KEY (project_id, seq))"),
 				// TENANT KEY parent + child (tenant-scoped cross-link) and SHARED parent + child (Shard 0 cross-link).
-				sqlStep("CREATE TABLE t_plans (tenant_id STRING, id INT64, tier STRING, TENANT KEY (tenant_id), PRIMARY KEY (id), INDEX (tier))"),
-				sqlStep("CREATE TABLE subs (tenant_id STRING, id INT64, plan_id Nullable(INT64), active INT64, "+
-					"TENANT KEY (tenant_id), PRIMARY KEY (id), LINK plan (plan_id) TO t_plans, INDEX (active))"),
-				sqlStep("CREATE TABLE sh_plans (id INT64, tier STRING, SHARED, PRIMARY KEY (id), INDEX (tier))"),
-				sqlStep("CREATE TABLE sh_items (id INT64, plan_id Nullable(INT64), active INT64, SHARED, "+
-					"PRIMARY KEY (id), LINK plan (plan_id) TO sh_plans, INDEX (active))"),
+				sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+				sqlStep("CREATE TABLE t_plans (tenant_id tk_string, id INT64, tier STRING, PRIMARY KEY (id), INDEX (tier)) TENANT KEY (tenant_id)"),
+				sqlStep("CREATE TABLE subs (tenant_id tk_string, id INT64, plan_id Nullable(INT64), active INT64, "+
+					"PRIMARY KEY (id), LINK plan (plan_id) TO t_plans, INDEX (active)) TENANT KEY (tenant_id)"),
+				sqlStep("CREATE TABLE sh_plans (id INT64, tier STRING, PRIMARY KEY (id), INDEX (tier)) SHARED"),
+				sqlStep("CREATE TABLE sh_items (id INT64, plan_id Nullable(INT64), active INT64, "+
+					"PRIMARY KEY (id), LINK plan (plan_id) TO sh_plans, INDEX (active)) SHARED"),
 			)
 
 			const (

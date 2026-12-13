@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // docs returns a table with the ID id with unique constraints over a column
@@ -22,14 +23,14 @@ import (
 // true:
 //
 //	id INT64 (1), s Nullable(STRING) (2), n INT64 (3), tags Array(STRING) (4),
-//	[tn STRING (5), TENANT KEY (tn),] PRIMARY KEY (id),
+//	[tn tk_string (5),] PRIMARY KEY (id), [TENANT KEY (tn)]
 //	UNIQUE (n, s) (2), UNIQUE (s) (3)
 func docs(t testing.TB, id catalog.ObjectID, tenanted bool) Table {
 	t.Helper()
 	tbl := catalog.NewTable(id)
 	cols := []catalog.Column{{Name: "id", Type: int64Type}, {Name: "s", Type: nullString}, {Name: "n", Type: int64Type}, {Name: "tags", Type: arrayOf(stringType)}}
 	if tenanted {
-		cols = append(cols, catalog.Column{Name: "tn", Type: stringType})
+		cols = append(cols, catalog.Column{Name: "tn", Type: typestest.Tenant(stringType)})
 	}
 	for _, c := range cols {
 		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
@@ -40,7 +41,7 @@ func docs(t testing.TB, id catalog.ObjectID, tenanted bool) Table {
 		t.Fatal(err)
 	}
 	if tenanted {
-		tbl.TenantColumn = 5
+		tbl.TenantColumn, tbl.TenantType = 5, typestest.TenantTypeID
 	}
 	if _, err := tbl.AddUnique("_n_s_key", []catalog.ColumnID{3, 2}); err != nil {
 		t.Fatal(err)

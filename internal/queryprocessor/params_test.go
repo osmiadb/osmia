@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 func TestValidateParamsRules(t *testing.T) {
@@ -93,6 +94,41 @@ func TestValidateParamsRules(t *testing.T) {
 	}
 	if err := validateOne(types.DecimalValue(dOver), bind.ParamSpec{Type: nullDec52, Pos: 7}); !hasReason(err, reasons.ValueOutOfRange) {
 		t.Errorf("oversized DECIMAL for write: got %v, want VALUE_OUT_OF_RANGE", err)
+	}
+}
+
+// A parameter of a tenant type over STRING, also inside Nullable, Array,
+// Struct, and Map, takes the values that follow the rule of tenant IDs, and
+// fails with INVALID_VALUE for the others.
+func TestAParameterOfATenantTypeOverStringFollowsTheRule(t *testing.T) {
+	tk := typestest.Tenant(types.Of(types.String))
+	arr := typestest.Must(types.ArrayOf(tk))
+	str := typestest.Must(types.StructOf([]types.Field{{Name: "o", ID: 1, Type: tk}}))
+	mp := typestest.Must(types.MapOf(tk, types.Of(types.Int64)))
+	good, bad := types.StringValue("acme-1"), types.StringValue("acme 1")
+	mapOf := func(k types.Value) types.Value {
+		m, err := types.MapValue([]types.Value{k}, []types.Value{types.Int64Value(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	for _, c := range []struct {
+		typ       types.Type
+		good, bad types.Value
+	}{
+		{tk, good, bad},
+		{typestest.Nullable(tk), good, bad},
+		{arr, types.ArrayValue([]types.Value{good}), types.ArrayValue([]types.Value{good, bad})},
+		{str, types.StructValue([]types.Value{good}), types.StructValue([]types.Value{bad})},
+		{mp, mapOf(good), mapOf(bad)},
+	} {
+		if err := validateOne(c.good, bind.ParamSpec{Type: c.typ, Pos: 3}); err != nil {
+			t.Errorf("a value of %s that follows the rule: %v", c.typ, err)
+		}
+		if err := validateOne(c.bad, bind.ParamSpec{Type: c.typ, Pos: 3}); !hasReason(err, reasons.InvalidValue) {
+			t.Errorf("a value of %s that breaks the rule: got %v, want INVALID_VALUE", c.typ, err)
+		}
 	}
 }
 

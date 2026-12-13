@@ -161,9 +161,9 @@ func TestReturningGivesTheRowsThatTheStatementWrites(t *testing.T) {
 					want:    []*osmiav1.Row{values(i(2), i(20)), values(i(3), i(30))},
 				},
 				{
-					sql:     "UPDATE src SET id = id + 100 WHERE id = 3 RETURNING id, n",
+					sql:     "UPDATE src SET name = 'd' WHERE id = 3 RETURNING id, n",
 					columns: idN,
-					want:    []*osmiav1.Row{values(i(103), i(30))},
+					want:    []*osmiav1.Row{values(i(3), i(30))},
 				},
 				{sql: "UPDATE src SET n = 1 WHERE id = 99 RETURNING id, n", columns: idN},
 				{
@@ -175,7 +175,7 @@ func TestReturningGivesTheRowsThatTheStatementWrites(t *testing.T) {
 				{
 					sql:     "INSERT INTO src (id, name, n) SELECT id + 10, name, n FROM src RETURNING id, n",
 					columns: idN,
-					want:    []*osmiav1.Row{values(i(12), i(20)), values(i(113), i(30))},
+					want:    []*osmiav1.Row{values(i(12), i(20)), values(i(13), i(30))},
 				},
 			} {
 				r := cl.batch(t, sqlStep(q.sql, q.params...))[0]
@@ -201,7 +201,7 @@ func TestReturningGivesTheRowsThatTheStatementWrites(t *testing.T) {
 			}
 			cl.checkBoth(t, "SELECT * FROM src", nil, srcColumns, []*osmiav1.Row{
 				values(i(2), str("b"), i(20)), values(i(12), str("b"), i(20)),
-				values(i(103), str("c"), i(30)), values(i(113), str("c"), i(30)),
+				values(i(3), str("d"), i(30)), values(i(13), str("d"), i(30)),
 			}, false)
 		},
 	})
@@ -219,14 +219,14 @@ func TestInsertSelectWithATenantIDWritesTheRowsOfItsTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createInvoices))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices))
 			cl.batchIn(t, "acme", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 100)"))
 			cl.batchIn(t, "beta", sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 200)"))
 			r := cl.batchIn(t, "acme", sqlStep("INSERT INTO invoices (id, amount) SELECT id + 10, amount + 1 FROM invoices RETURNING tenant_id, id, amount"))[0]
 			i, str := int64Value, stringValue
-			checkResult(t, "INSERT ... SELECT with the tenant acme", r, cols("tenant_id", "STRING", "id", "INT64", "amount", "INT64"),
+			checkResult(t, "INSERT ... SELECT with the tenant acme", r, cols("tenant_id", "public.tk_string", "id", "INT64", "amount", "INT64"),
 				[]*osmiav1.Row{values(str("acme"), i(11), i(101))}, false)
-			cl.checkQueryIn(t, "", "SELECT * FROM invoices", cols("tenant_id", "STRING", "id", "INT64", "amount", "INT64"), []*osmiav1.Row{
+			cl.checkQueryIn(t, "", "SELECT * FROM invoices", cols("tenant_id", "public.tk_string", "id", "INT64", "amount", "INT64"), []*osmiav1.Row{
 				values(str("acme"), i(1), i(100)), values(str("beta"), i(2), i(200)), values(str("acme"), i(11), i(101)),
 			}, false)
 		},

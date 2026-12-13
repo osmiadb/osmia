@@ -389,7 +389,9 @@ func (b *binder) renameColumn(s *syntax.AlterTable, a *AlterTable) error {
 // keep the value that the definition keeps for them. A generated column
 // and an AUTO_INCREMENT column take their values from their expression and
 // their counter, and take no DEFAULT, so the statement fails with
-// INVALID_REQUEST. A new DEFAULT passes the checks of CREATE TABLE.
+// INVALID_REQUEST. The column of TENANT KEY decides the tenant of each row,
+// which a statement names, and takes no DEFAULT either. A new DEFAULT
+// passes the checks of CREATE TABLE.
 func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable) error {
 	def, full := a.Def, a.Full
 	pos, err := columnOf(def, s.Column.Name, full)
@@ -404,6 +406,9 @@ func (b *binder) alterDefault(s *syntax.AlterTable, a *AlterTable) error {
 	case col.AutoIncrement:
 		//msgcheck:allow the names of a column and a table are allowed in an error
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is an AUTO_INCREMENT column, whose value its counter gives, and takes no DEFAULT", col.Name, full))
+	case col.ID == def.TenantColumn && s.Action == syntax.AlterSetDefault:
+		//msgcheck:allow the names of a column and a table are allowed in an error
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the column %s of the table %s is the column of its TENANT KEY, which decides the tenant of each row and takes no DEFAULT", col.Name, full))
 	}
 	if s.Action == syntax.AlterDropDefault {
 		def.Columns[pos].Default = nil

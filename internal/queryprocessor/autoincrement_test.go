@@ -69,7 +69,7 @@ func TestAnAutoIncrementColumnNumbersTheRowsFromOne(t *testing.T) {
 func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
-	batch(t, l, step("CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"))
+	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE notes (tenant_id tk_string, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id)) TENANT KEY (tenant_id)"))
 	for _, name := range []string{"ta", "tb", "ta"} {
 		tn, err := tenant.ForBootstrap(name)
 		if err != nil {
@@ -240,7 +240,7 @@ func TestANewTermGivesNoNumberOfTheTermBefore(t *testing.T) {
 func TestPurgeTenantDeletesTheCountersOfTheTenantAndTruncateKeepsThem(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
-	batch(t, l, step("CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"))
+	batch(t, l, step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), step("CREATE TABLE notes (tenant_id tk_string, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id)) TENANT KEY (tenant_id)"))
 	in := func(name string, steps ...Step) []exec.Result {
 		t.Helper()
 		tn, err := tenant.ForBootstrap(name)
@@ -265,7 +265,10 @@ func TestPurgeTenantDeletesTheCountersOfTheTenantAndTruncateKeepsThem(t *testing
 
 // createNotes creates the table notes, whose counter is a counter of each
 // tenant.
-const createNotes = "CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"
+// createTenantType creates the tenant type of the tenant column of notes.
+const createTenantType = "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"
+
+const createNotes = "CREATE TABLE notes (tenant_id tk_string, id INT64 AUTO_INCREMENT, body STRING, PRIMARY KEY (tenant_id, id)) TENANT KEY (tenant_id)"
 
 // A PURGE TENANT that commits after the snapshot of a transaction deletes
 // the counter of the tenant, which gives its numbers from 1 again, while the
@@ -280,7 +283,7 @@ func TestATransactionThatTakesANumberAfterAPurgeOfTheCounterConflicts(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		batch(t, l, step(createNotes))
+		batch(t, l, step(createTenantType), step(createNotes))
 		if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -312,7 +315,7 @@ func TestABatchThatTakesANumberAfterAPurgeOfTheCounterRunsAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch(t, l, step(createNotes))
+	batch(t, l, step(createTenantType), step(createNotes))
 	if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}

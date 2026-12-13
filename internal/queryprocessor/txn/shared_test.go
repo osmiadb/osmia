@@ -16,6 +16,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 type testSource struct{ name catalog.ReadName }
@@ -38,10 +39,10 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	sharedTbl.Shared = true
 
 	tenantTbl := catalog.NewTable(31)
-	tc, _ := tenantTbl.AddColumn("tn", types.Of(types.String))
+	tc, _ := tenantTbl.AddColumn("tn", typestest.Tenant(types.Of(types.String)))
 	c2, _ := tenantTbl.AddColumn("id", types.Of(types.Int64))
 	_ = tenantTbl.SetPrimaryKey("_pkey", []catalog.ColumnID{c2})
-	tenantTbl.TenantColumn = tc
+	tenantTbl.TenantColumn, tenantTbl.TenantType = tc, typestest.TenantTypeID
 
 	shRow1, err := keyspace.TableRowKey(uint64(sharedTbl.ID), keyspace.NoTenant(), []keyspace.Value{keyspace.Int64(1)})
 	if err != nil {

@@ -35,8 +35,9 @@ func TestDropIndexWithConcurrentMatchingInsertPreventsPhantomRead(t *testing.T) 
 			sqlStep("CREATE TABLE t (id INT64, k INT64, PRIMARY KEY (id), INDEX (k))"),
 			sqlStep("CREATE TABLE u (id INT64, k INT64, PRIMARY KEY (id), CONSTRAINT u_k UNIQUE (k))"),
 			sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
-			sqlStep("CREATE TABLE tt (tenant_id STRING, id INT64, k INT64, TENANT KEY (tenant_id), PRIMARY KEY (id), INDEX (k))"),
-			sqlStep("CREATE TABLE tlog (tenant_id STRING, id INT64, TENANT KEY (tenant_id), PRIMARY KEY (id))"),
+			sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+			sqlStep("CREATE TABLE tt (tenant_id tk_string, id INT64, k INT64, PRIMARY KEY (id), INDEX (k)) TENANT KEY (tenant_id)"),
+			sqlStep("CREATE TABLE tlog (tenant_id tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tenant_id)"),
 		)
 		cl.batch(t,
 			sqlStep("INSERT INTO t (id, k) VALUES (1, 7)"),

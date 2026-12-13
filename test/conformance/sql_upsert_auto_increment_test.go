@@ -28,42 +28,46 @@ func TestAWrittenValueRaisesTheCounterOfAnAutoIncrementColumn(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createNumberedOrders), sqlStep(createNumberedNotes))
-			insert := "INSERT INTO orders (item) VALUES ('n') RETURNING id"
+			cl.execDDL(t, sqlStep(createNumberedOrders), sqlStep(createNumberedTickets), sqlStep(createTKString), sqlStep(createNumberedStubs))
+			insert := func(k string) *osmiav1.SqlStep {
+				return sqlStep("INSERT INTO tickets (k) VALUES ($p1) RETURNING n", stringValue(k))
+			}
 
 			r := cl.batch(t,
-				sqlStep(insert),
-				sqlStep("UPDATE orders SET id = 10 WHERE id = 1"),
-				sqlStep(insert),
+				insert("a"),
+				sqlStep("UPDATE tickets SET n = 10 WHERE k = 'a'"),
+				insert("b"),
 			)
-			checkResult(t, "the INSERT after UPDATE SET id = 10", r[2], idColumn, int64Rows(11), true)
+			checkResult(t, "the INSERT after UPDATE SET n = 10", r[2], nColumn, int64Rows(11), true)
 			r = cl.batch(t,
-				sqlStep("UPDATE orders SET id = 3 WHERE id = 11"),
-				sqlStep(insert),
+				sqlStep("UPDATE tickets SET n = 3 WHERE k = 'b'"),
+				insert("c"),
 			)
-			checkResult(t, "the INSERT after UPDATE SET id = 3", r[1], idColumn, int64Rows(12), true)
+			checkResult(t, "the INSERT after UPDATE SET n = 3", r[1], nColumn, int64Rows(12), true)
 			r = cl.batch(t,
-				sqlStep("INSERT INTO orders (id, item) VALUES (12, 'x') ON CONFLICT (id) DO UPDATE SET id = 20"),
-				sqlStep(insert),
+				sqlStep("INSERT INTO tickets (k, n) VALUES ('c', 12) ON CONFLICT (k) DO UPDATE SET n = 20"),
+				insert("d"),
 			)
-			checkResult(t, "the INSERT after DO UPDATE SET id = 20", r[1], idColumn, int64Rows(21), true)
-			cl.checkBoth(t, "SELECT id FROM orders", nil, idColumn, int64Rows(3, 10, 20, 21), false)
+			checkResult(t, "the INSERT after DO UPDATE SET n = 20", r[1], nColumn, int64Rows(21), true)
+			cl.checkBoth(t, "SELECT n FROM tickets", nil, nColumn, int64Rows(3, 10, 20, 21), false)
 
-			noteInsert := "INSERT INTO notes (body) VALUES ('n') RETURNING id"
+			stubInsert := func(k string) *osmiav1.SqlStep {
+				return sqlStep("INSERT INTO stubs (k) VALUES ($p1) RETURNING n", stringValue(k))
+			}
 			r = cl.batchIn(t, "t1",
-				sqlStep(noteInsert),
-				sqlStep("UPDATE notes SET id = 50"),
-				sqlStep(noteInsert),
+				stubInsert("a"),
+				sqlStep("UPDATE stubs SET n = 50"),
+				stubInsert("b"),
 			)
-			checkResult(t, "the INSERT of t1 after UPDATE SET id = 50", r[2], idColumn, int64Rows(51), true)
+			checkResult(t, "the INSERT of t1 after UPDATE SET n = 50", r[2], nColumn, int64Rows(51), true)
 			r = cl.batchIn(t, "t2",
-				sqlStep(noteInsert),
-				sqlStep("INSERT INTO notes (id, body) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET id = 30"),
-				sqlStep(noteInsert),
+				stubInsert("a"),
+				sqlStep("INSERT INTO stubs (k, n) VALUES ('a', 1) ON CONFLICT (k) DO UPDATE SET n = 30"),
+				stubInsert("b"),
 			)
-			checkResult(t, "the first INSERT of t2", r[0], idColumn, int64Rows(1), true)
-			checkResult(t, "the INSERT of t2 after DO UPDATE SET id = 30", r[2], idColumn, int64Rows(31), true)
-			checkResult(t, "the INSERT of t1 after the writes of t2", cl.batchIn(t, "t1", sqlStep(noteInsert))[0], idColumn, int64Rows(52), true)
+			checkResult(t, "the first INSERT of t2", r[0], nColumn, int64Rows(1), true)
+			checkResult(t, "the INSERT of t2 after DO UPDATE SET n = 30", r[2], nColumn, int64Rows(31), true)
+			checkResult(t, "the INSERT of t1 after the writes of t2", cl.batchIn(t, "t1", stubInsert("c"))[0], nColumn, int64Rows(52), true)
 
 			cl.fails(t, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.orders", "column": "id"}},
 				sqlStep("INSERT INTO orders (id, item) VALUES (NULL, 'null')"))
@@ -79,20 +83,33 @@ func TestAnInteractiveUpdateRaisesTheCounter(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep(createNumberedNotes))
-		insert := sqlStep("INSERT INTO notes (body) VALUES ('n') RETURNING id")
+		cl.execDDL(t, sqlStep(createTKString), sqlStep(createNumberedStubs))
+		insert := func(k string) *osmiav1.SqlStep {
+			return sqlStep("INSERT INTO stubs (k) VALUES ($p1) RETURNING n", stringValue(k))
+		}
 		tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("t1")})
-		checkResult(t, "the first INSERT", tx.run(t, insert), idColumn, int64Rows(1), true)
-		tx.run(t, sqlStep("UPDATE notes SET id = 40 WHERE id = 1"))
-		checkResult(t, "the INSERT after UPDATE SET id = 40", tx.run(t, insert), idColumn, int64Rows(41), true)
-		tx.run(t, sqlStep("INSERT INTO notes (id, body) VALUES (41, 'x') ON CONFLICT (id) DO UPDATE SET id = 60"))
+		checkResult(t, "the first INSERT", tx.run(t, insert("a")), nColumn, int64Rows(1), true)
+		tx.run(t, sqlStep("UPDATE stubs SET n = 40 WHERE k = 'a'"))
+		checkResult(t, "the INSERT after UPDATE SET n = 40", tx.run(t, insert("b")), nColumn, int64Rows(41), true)
+		tx.run(t, sqlStep("INSERT INTO stubs (k, n) VALUES ('b', 41) ON CONFLICT (k) DO UPDATE SET n = 60"))
 		if got := tx.commit(t); got.code != 0 {
 			t.Fatalf("CommitTx = %v, want committed", got)
 		}
-		checkResult(t, "the INSERT after the commit", cl.batchIn(t, "t1", insert)[0], idColumn, int64Rows(61), true)
-		cl.checkIn(t, "t1", "SELECT id FROM notes", idColumn, int64Rows(40, 60, 61), false)
+		checkResult(t, "the INSERT after the commit", cl.batchIn(t, "t1", insert("c"))[0], nColumn, int64Rows(61), true)
+		cl.checkIn(t, "t1", "SELECT n FROM stubs", nColumn, int64Rows(40, 60, 61), false)
 	}))
 }
+
+// The tables of the tests of this file: tickets numbers its rows in a
+// column outside its primary key, and stubs numbers the rows of each tenant
+// in such a column.
+const (
+	createNumberedTickets = "CREATE TABLE tickets (k STRING, n INT64 AUTO_INCREMENT, PRIMARY KEY (k))"
+	createNumberedStubs   = "CREATE TABLE stubs (tenant_id tk_string, k STRING, n INT64 AUTO_INCREMENT, PRIMARY KEY (k)) TENANT KEY (tenant_id)"
+)
+
+// nColumn is the column of the results that return n alone.
+var nColumn = []*osmiav1.Column{{Name: "n", Type: "INT64"}}
 
 // In a table whose primary key is its tenant column alone, ON CONFLICT
 // names that column, and an upsert inserts or changes the one row of the
@@ -106,7 +123,7 @@ func TestAnUpsertChangesTheRowOfATenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE profiles (id STRING, name STRING, TENANT KEY (id), PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), sqlStep("CREATE TABLE profiles (id tk_string, name STRING, PRIMARY KEY (id)) TENANT KEY (id)"))
 			const upsert = "INSERT INTO profiles (name) VALUES ($p1) ON CONFLICT (id) DO UPDATE SET name = excluded.name"
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("a")))
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("b")))

@@ -584,6 +584,12 @@ func (q *queryRead) CatalogBytes() (int64, error) {
 	return 0, q.wrote()
 }
 
+// TenantTypes gives no number, because a query writes no definition.
+func (q *queryRead) TenantTypes() (int, error) {
+	q.wroteOnce()
+	return 0, q.wrote()
+}
+
 // Wrote reports false, because a query writes no key.
 func (q *queryRead) Wrote([]byte) bool { return false }
 

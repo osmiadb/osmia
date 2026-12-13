@@ -200,7 +200,7 @@ func TestSetDataTypeChangesATypeThatKeepsItsBytes(t *testing.T) {
 // A column of the primary key, of TENANT KEY, or with AUTO_INCREMENT does not
 // come to allow NULL.
 func TestSetDataTypeKeepsTheColumnsThatHoldNoNull(t *testing.T) {
-	c := newDDL(t, "CREATE TABLE t (tenant STRING, id INT64, n INT64 AUTO_INCREMENT, TENANT KEY (tenant), PRIMARY KEY (id))")
+	c := newDDL(t, "CREATE TABLE t (tenant tk_string, id INT64, n INT64 AUTO_INCREMENT, PRIMARY KEY (id)) TENANT KEY (tenant)")
 	for _, column := range []string{"tenant", "id", "n"} {
 		sql := fmt.Sprintf("ALTER TABLE t ALTER COLUMN %s SET DATA TYPE Nullable(%s)", column, c.column(t, "t", column).Type)
 		_, err := c.alter(t, sql)
@@ -540,10 +540,10 @@ func TestALinkOfATableOfTheTransactionFollowsTheRulesOfTheLinks(t *testing.T) {
 	c := newDDL(t)
 	c.create(t, "CREATE TABLE a (id INT64, b_id Nullable(INT64), b_must INT64, PRIMARY KEY (id))")
 	c.create(t, "CREATE TABLE b (id INT64, a_id INT64, PRIMARY KEY (id), LINK a (a_id) TO a)")
-	c.create(t, "CREATE TABLE tenanted (tenant STRING, id INT64, x INT64, TENANT KEY (tenant), PRIMARY KEY (id))")
+	c.create(t, "CREATE TABLE tenanted (tenant tk_string, id INT64, x INT64, PRIMARY KEY (id)) TENANT KEY (tenant)")
 	c.create(t, "CREATE TABLE gen (id INT64, n INT64, g INT64 AS (n) STORED, PRIMARY KEY (id))")
-	c.create(t, "CREATE TABLE owners (tenant STRING, id STRING, TENANT KEY (tenant), PRIMARY KEY (id))")
-	c.create(t, "CREATE TABLE owned (tenant STRING, id INT64, TENANT KEY (tenant), PRIMARY KEY (id))")
+	c.create(t, "CREATE TABLE owners (tenant tk_string, id STRING, PRIMARY KEY (id)) TENANT KEY (tenant)")
+	c.create(t, "CREATE TABLE owned (tenant tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tenant)")
 	c.create(t, "CREATE TABLE counted (id INT64, n INT64 AUTO_INCREMENT, PRIMARY KEY (id))")
 	cols := make([]string, maxLinksTo)
 	lnks := make([]string, maxLinksTo)

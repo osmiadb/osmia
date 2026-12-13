@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // NominalType is the definition of a nominal scalar type.
@@ -17,6 +18,11 @@ type NominalType struct {
 	// Base is the underlying built-in ordered scalar type (never Nullable,
 	// never Nominal).
 	Base types.Type
+	// IsTenant is true for a tenant type, which CREATE TENANT TYPE defines.
+	// A tenant type is over STRING, UUID, INT64, or UINT64, and only a column
+	// of a tenant type can be the column of TENANT KEY. A type never changes
+	// between a tenant type and another nominal type.
+	IsTenant bool
 	// Users are the table columns that use this nominal type (including inside
 	// Nullable, Array, Struct, or Map), in the order of their tables and then
 	// columns.
@@ -72,6 +78,9 @@ func (n *NominalType) validate() error {
 	if !n.Base.Complete() || n.Base.Nullable() || n.Base.Kind() == types.Nominal || !n.Base.Kind().Ordered() {
 		return fmt.Errorf("the nominal type %d has the base type %s, which is not a built-in ordered scalar type", n.ID, n.Base)
 	}
+	if n.IsTenant && !tenant.ColumnKind(n.Base.Kind()) {
+		return fmt.Errorf("the tenant type %d has the base type %s, and a tenant type is over STRING, UUID, INT64, or UINT64", n.ID, n.Base)
+	}
 	for i, u := range n.Users {
 		switch {
 		case u.Table == 0 || u.Column == 0 || u.TableName == "":
@@ -86,6 +95,7 @@ func (n *NominalType) validate() error {
 func nominalTypeMessage(n *NominalType) *internalv1.TypeDescriptor {
 	msg := &internalv1.TypeDescriptor{
 		BaseType: typeMessage(n.Base),
+		IsTenant: n.IsTenant,
 	}
 	for _, u := range n.Users {
 		msg.Users = append(msg.Users, &internalv1.TypeUser{
@@ -105,7 +115,7 @@ func nominalType(id ObjectID, msg *internalv1.TypeDescriptor) (*NominalType, err
 	if err != nil {
 		return nil, fmt.Errorf("the nominal type %d: %s", id, err.Error())
 	}
-	n := &NominalType{ID: id, Base: base}
+	n := &NominalType{ID: id, Base: base, IsTenant: msg.GetIsTenant()}
 	for _, u := range msg.GetUsers() {
 		n.Users = append(n.Users, TypeUser{
 			Table:     ObjectID(u.GetTableId()),

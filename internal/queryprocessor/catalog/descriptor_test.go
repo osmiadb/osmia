@@ -19,10 +19,8 @@ import (
 // without a tenant column, with a STRING one, and with an INT64 one in the
 // primary key, and a table with indexes and constraints.
 func someDescriptors(t testing.TB) []Descriptor {
-	byOwner := accounts(t, 6)
-	byOwner.TenantColumn = 2
-	byN := composite(t, 7)
-	byN.TenantColumn = 3
+	byOwner := withTenant(accounts(t, 6), 2, 40)
+	byN := withTenant(composite(t, 7), 3, 41)
 	return []Descriptor{&Namespace{ID: PublicID}, &Namespace{ID: math.MaxUint64}, accounts(t, 5), composite(t, 0x1234), gaps(math.MaxUint64), byOwner, byN, articles(t, 9)}
 }
 
@@ -110,9 +108,24 @@ var invalidTables = []struct {
 	{"a primary key with a column that the table does not have", func(t *Table) { t.PrimaryKey.Columns = []ColumnID{6} }},
 	{"a primary key with a column that allows NULL", func(t *Table) { t.PrimaryKey.Columns = []ColumnID{5} }},
 	{"a primary key with a column twice", func(t *Table) { t.PrimaryKey.Columns = []ColumnID{1, 2, 1} }},
-	{"a tenant column that the table does not have", func(t *Table) { t.TenantColumn = 6 }},
-	{"a BOOL tenant column", func(t *Table) { t.TenantColumn = 4 }},
-	{"a tenant column that allows NULL", func(t *Table) { t.TenantColumn = 5 }},
+	{"a tenant column that the table does not have", func(t *Table) { t.TenantColumn, t.TenantType = 6, 40 }},
+	{"a BOOL tenant column", func(t *Table) { t.TenantColumn, t.TenantType = 4, 40 }},
+	{"a STRING tenant column of no tenant type", func(t *Table) { t.TenantColumn, t.TenantType = 2, 40 }},
+	{"a tenant column of a nominal type that is no tenant type", func(t *Table) {
+		t.Columns[1].Type = types.NominalOf(types.NominalTarget{ID: 40, Schema: "public", Name: "label"}, stringType)
+		t.TenantColumn, t.TenantType = 2, 40
+	}},
+	{"a tenant column of another tenant type", func(t *Table) { withTenant(t, 2, 40).TenantType = 41 }},
+	{"a tenant column without a tenant type", func(t *Table) { withTenant(t, 2, 40).TenantType = 0 }},
+	{"a tenant type without a tenant column", func(t *Table) { t.TenantType = 40 }},
+	{"a tenant column that allows NULL", func(t *Table) {
+		t.Columns[4].Type = typestest.Nullable(tenantType(40, stringType))
+		t.TenantColumn, t.TenantType = 5, 40
+	}},
+	{"a tenant column with AUTO_INCREMENT", func(t *Table) { withTenant(t, 3, 40).Columns[2].AutoIncrement = true }},
+	{"a tenant column with DEFAULT", func(t *Table) {
+		withTenant(t, 2, 40).Columns[1].Default = &Expression{SQL: "'a'"}
+	}},
 	{"a value of the rows before a column that ADD COLUMN did not add", func(t *Table) { t.Columns[3].OriginDefault = []byte{2, 1} }},
 	{"a value of the rows before a column with no payload after its header", func(t *Table) {
 		t.Columns[3].HasOriginDefault, t.Columns[3].OriginDefault = true, []byte{2}

@@ -87,7 +87,7 @@ func scriptRequests() []txOp {
 		return []Step{{SQL: "UPDATE t0 SET n = $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(n - 5), StringValue("g"), Int64Value(1)}}, marker(12)}, false
 	}
 	return []txOp{
-		opSetup:           {method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
+		opSetup:           {method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("t0", false)}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
 		opInsertA:         batch(insert("t0", row(1, "a", NullValue()), row(2, "a", BoolValue(true))), marker(2)),
 		opQueryAfterA:     query(selectAll("t0")),
 		opReadThenInsertB: batch(keys(2, 10), insert("t0", row(3, "b", BoolValue(false))), marker(3)),
@@ -640,7 +640,7 @@ func TestCheckTransactionsMultiCommitMatchesUnknownReplayPurgeAndFreshResend(t *
 		ttlSeconds: longTTLSeconds,
 	}
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(8), StringValue("p"), NullValue(), Int64Value(startAmount)}}, markerIn(2)}},
 		readKeyOp,
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}, markerIn(4)}, key: "key-p4"},
@@ -717,7 +717,7 @@ func TestCheckTransactionsMultiCommitPrefersCommittedOKOverUncommittedUnknown(t 
 		ttlSeconds: longTTLSeconds,
 	}
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(8), StringValue("p"), NullValue(), Int64Value(startAmount)}}, markerIn(2)}},
 		readKeyOp,
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}, markerIn(4)}, key: "key-p4"},
@@ -787,7 +787,7 @@ func TestCheckTransactionsMultiCommitUnknownPurgeUnknownReplay(t *testing.T) {
 		ttlSeconds: longTTLSeconds,
 	}
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO " + apTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4)", Params: []Value{Int64Value(100), StringValue("s1"), Int64Value(100), StringValue("s2")}}, markerStepIn("a", 2)}},
 		apKeyOp,
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}, markerStepIn("a", 4)}, key: "key-p4"},
@@ -859,7 +859,7 @@ func TestCheckTransactionsMultiCommitIgnoresUnknownEndForOrdering(t *testing.T) 
 		ttlSeconds: longTTLSeconds,
 	}
 	reqs := []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createRuleTables[2]}}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "INSERT INTO " + apTable + " (n, w) VALUES ($p1, $p2), ($p3, $p4)", Params: []Value{Int64Value(100), StringValue("s1"), Int64Value(100), StringValue("s2")}}, markerStepIn("a", 2)}},
 		apKeyOp,
 		{method: MethodExecuteTx, tenant: "a", steps: []Step{markerStepIn("a", 4)}, key: "key-side"},
@@ -938,7 +938,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	// Start from a real setup commit containing tn0 schema, then append
 	// 11 distinct versions per shard (> 10^4 > 4096 total combinations).
 	setupOps, setupCommits, _ := runScript(t, []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createMarkerTable}, {SQL: createTenantType}, {SQL: createTenantMarkerTable}, {SQL: createData("tn0", false)}}, key: ddlMarkerKey(1)},
 	}, []Outcome{OK})
 
 	setupShardOf := make(map[logentry.LSN]string, len(setupCommits))
@@ -1097,20 +1097,21 @@ func TestMergeShardLayersPendingDropVsOrphanRows(t *testing.T) {
 
 func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 	const (
-		mInsert1  = 2
-		mUpdate   = 3
-		mPKMove   = 4
-		mDelete   = 5
-		mInsert2  = 6
-		mTruncate = 7
-		mInsert3  = 8
-		mTnInsert = 9
-		mPurge    = 10
-		mDrop     = 11
+		mInsert1     = 2
+		mUpdate      = 3
+		mUpdateAgain = 4
+		mDelete      = 5
+		mInsert2     = 6
+		mTruncate    = 7
+		mInsert3     = 8
+		mTnInsert    = 9
+		mPurge       = 10
+		mDrop        = 11
 	)
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: createTenantType},
 			{SQL: createTenantMarkerTable},
 			{SQL: createRuleTables[0]}, // np
 			{SQL: createRuleTables[2]}, // ap
@@ -1129,8 +1130,8 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 			markerStep(mUpdate),
 		}},
 		{method: MethodExecuteTx, steps: []Step{
-			{SQL: "UPDATE " + bmTable + " SET id = $p1, cat = $p2 WHERE id = $p3", Params: []Value{Int64Value(11), Int64Value(40), Int64Value(1)}},
-			markerStep(mPKMove),
+			{SQL: "UPDATE " + bmTable + " SET cat = $p1 WHERE id = $p2", Params: []Value{Int64Value(40), Int64Value(1)}},
+			markerStep(mUpdateAgain),
 		}},
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: "DELETE FROM " + bmTable + " WHERE id = $p1", Params: []Value{Int64Value(2)}},
@@ -1205,7 +1206,7 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 
 	idxIns1 := commitOf(t, commits, mInsert1)
 	idxUpd := commitOf(t, commits, mUpdate)
-	idxPKMove := commitOf(t, commits, mPKMove)
+	idxUpdateAgain := commitOf(t, commits, mUpdateAgain)
 	idxIns2 := commitOf(t, commits, mInsert2)
 	idxTrunc := commitOf(t, commits, mTruncate)
 	idxIns3 := commitOf(t, commits, mInsert3)
@@ -1442,13 +1443,13 @@ func TestCheckTransactionsBitmapFalsification(t *testing.T) {
 		checkReports(t, ops, ed, "TX-2", "deletes the range")
 	})
 
-	t.Run("PK-moving UPDATE changes row_id", func(t *testing.T) {
-		rk11, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(11)})
+	t.Run("UPDATE changes row_id", func(t *testing.T) {
+		rk1, err := access.Table{TableRef: catalog.TableRef{Def: bmDef}}.RowKey([]types.Value{types.Int64Value(1)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ed := slices.Clone(commits)
-		ed[idxPKMove] = rewriteRowID(ed[idxPKMove], rk11, rid2+99)
+		ed[idxUpdateAgain] = rewriteRowID(ed[idxUpdateAgain], rk1, rid2+99)
 		checkReports(t, ops, ed, "TX-2", "row_id")
 	})
 

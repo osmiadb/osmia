@@ -77,10 +77,11 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 				sqlStep("DELETE FROM milestones WHERE org = 2 AND seq = 20"),
 			)
 
-			// Deleting or PK-updating referenced milestone fails with DEPENDENTS_EXIST (objectType=link).
+			// Deleting referenced milestone fails with DEPENDENTS_EXIST (objectType=link),
+			// and an UPDATE of its primary key fails with INVALID_REQUEST.
 			cl.fails(t, wantTableLinkDependents("public.tasks.primary_ms"),
 				sqlStep("DELETE FROM milestones WHERE org = 1 AND seq = 20"))
-			cl.fails(t, wantTableLinkDependents("public.tasks.primary_ms"),
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"},
 				sqlStep("UPDATE milestones SET seq = 21 WHERE org = 1 AND seq = 20"))
 			cl.fails(t, wantTableLinkDependents("public.tasks.backup_ms"),
 				sqlStep("DELETE FROM ms_items WHERE org = 1 AND seq = 10"),
@@ -92,8 +93,9 @@ func TestCompositeLinksWriteIntegrityAndPartialNull(t *testing.T) {
 
 			// Tenanted composite LINK: stays within tenant; PURGE TENANT bypasses links.
 			cl.execDDL(t, linkSteps(
-				"CREATE TABLE t_parents (tid STRING, a INT64, b INT64, TENANT KEY (tid), PRIMARY KEY (a, b))",
-				"CREATE TABLE t_children (tid STRING, id INT64, pa INT64, pb INT64, TENANT KEY (tid), PRIMARY KEY (id), LINK p (pa, pb) TO t_parents)",
+				"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+				"CREATE TABLE t_parents (tid tk_string, a INT64, b INT64, PRIMARY KEY (a, b)) TENANT KEY (tid)",
+				"CREATE TABLE t_children (tid tk_string, id INT64, pa INT64, pb INT64, PRIMARY KEY (id), LINK p (pa, pb) TO t_parents) TENANT KEY (tid)",
 			)...)
 			cl.batchIn(t, "t1", sqlStep("INSERT INTO t_parents (tid, a, b) VALUES ('t1', 1, 2)"))
 			cl.batchIn(t, "t2", sqlStep("INSERT INTO t_parents (tid, a, b) VALUES ('t2', 3, 4)"))
@@ -216,7 +218,7 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 				sqlStep("CREATE TABLE cyc_ok_b (id INT64, a_id INT64, PRIMARY KEY (id), LINK to_a (a_id) TO cyc_ok_a)"),
 				sqlStep("ALTER TABLE cyc_ok_a ADD LINK to_b (b_id) TO cyc_ok_b"),
 			)
-			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE bad_shard (tid STRING, id INT64, a INT64, b INT64, TENANT KEY (tid), PRIMARY KEY (id), LINK p (a, b) TO parents)"))
+			cl.execDDLFails(t, invalid, sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), sqlStep("CREATE TABLE bad_shard (tid tk_string, id INT64, a INT64, b INT64, PRIMARY KEY (id), LINK p (a, b) TO parents) TENANT KEY (tid)"))
 
 			// 65 links per table -> INVALID_VALUE; 65 incoming links to target -> INVALID_VALUE.
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}

@@ -53,7 +53,7 @@ func lagAndCatchUp(c *simCluster) lagged {
 	}
 
 	c.sim.Isolate(3)
-	c.mustDDL(p1, "CREATE TABLE later (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+	c.mustDDL(p1, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE later (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)")
 	c.mustExec(p1, tenant.Key{}, "UPDATE plans SET lim = 300 WHERE id = 1", "INSERT INTO plans (id, lim) VALUES (2, 50)")
 	c.mustExec(p1, ta, "INSERT INTO later (id) VALUES (1)")
 	c.mustDDL(p1, "DROP CONSUMER gone")
@@ -108,7 +108,7 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 	if err := c.agree(1, 3); err != nil {
 		return err
 	}
-	if err := ddlOn(ctx, p, "CREATE TABLE after (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"); err != nil {
+	if err := ddlOn(ctx, p, "CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING", "CREATE TABLE after (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"); err != nil {
 		return fmt.Errorf("a DDL: %w", err)
 	}
 	for _, tn := range []tenant.Key{l.ta, l.tb} {

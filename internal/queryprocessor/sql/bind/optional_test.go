@@ -37,7 +37,7 @@ func required(b Bound) []string {
 // of two items controls both.
 func TestOptionalItemsTakeTheParametersThatOnlyTheyHave(t *testing.T) {
 	var n int
-	c := oneTable{t: items(t), reads: &n}
+	c := oneTable{t: itemsWithNote(t), reads: &n}
 	for _, tc := range []struct {
 		sql      string
 		required []string
@@ -48,7 +48,7 @@ func TestOptionalItemsTakeTheParametersThatOnlyTheyHave(t *testing.T) {
 		{"SELECT id FROM t WHERE OPTIONAL (id IN (SELECT u.id FROM t AS u WHERE u.name = $n))", nil, [][]string{{"n"}}},
 		{"SELECT name FROM t GROUP BY name HAVING OPTIONAL (count(*) > $n)", nil, [][]string{{"n"}}},
 		{"UPDATE t SET OPTIONAL name = $n WHERE id = $id AND OPTIONAL (name != $n)", []string{"id"}, [][]string{{"n"}, {"n"}}},
-		{"UPDATE t SET name = $n, OPTIONAL id = $id + 1 WHERE id = $n2", []string{"n", "n2"}, [][]string{{"id"}}},
+		{"UPDATE t SET name = $n, OPTIONAL note = $note || 'x' WHERE id = $n2", []string{"n", "n2"}, [][]string{{"note"}}},
 		{"INSERT INTO t (id, name) VALUES ($id, 'x') ON CONFLICT (id) DO UPDATE SET OPTIONAL name = $name", []string{"id"}, [][]string{{"name"}}},
 		{"DELETE FROM t WHERE OPTIONAL (name = $n)", nil, [][]string{{"n"}}},
 	} {
@@ -69,15 +69,15 @@ func TestOptionalItemsTakeTheParametersThatOnlyTheyHave(t *testing.T) {
 // without OPTIONAL.
 func TestSetKeepsTheOptionalItemOfEachAssignment(t *testing.T) {
 	var n int
-	c := oneTable{t: items(t), reads: &n}
-	st, err := bindIn(t, "UPDATE t SET name = $n, OPTIONAL id = $id WHERE OPTIONAL (name = $x)", c, c)
+	c := oneTable{t: itemsWithNote(t), reads: &n}
+	st, err := bindIn(t, "UPDATE t SET name = $n, OPTIONAL note = $note WHERE OPTIONAL (name = $x)", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := st.(*Update).Optional; !slices.Equal(got, []int{0, 1}) {
 		t.Errorf("Update.Optional = %v, want [0 1]", got)
 	}
-	st, err = bindIn(t, "INSERT INTO t (id, name) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET OPTIONAL name = $a, id = 2", c, c)
+	st, err = bindIn(t, "INSERT INTO t (id, name) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET OPTIONAL name = $a, note = 'y'", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestSetKeepsTheOptionalItemOfEachAssignment(t *testing.T) {
 // never be omitted, and fails with INVALID_REQUEST.
 func TestAnOptionalItemThatCannotBeOmittedFails(t *testing.T) {
 	var n int
-	c := oneTable{t: items(t), reads: &n}
+	c := oneTable{t: itemsWithNote(t), reads: &n}
 	for _, sql := range []string{
 		"SELECT id FROM t WHERE OPTIONAL (name = 'a')",
 		"SELECT id FROM t WHERE id = $id AND OPTIONAL (id > $id)",
@@ -108,7 +108,7 @@ func TestAnOptionalItemThatCannotBeOmittedFails(t *testing.T) {
 // such a subquery, and one outside is not.
 func TestASubqueryKnowsWhetherItIsInsideAnOptionalItem(t *testing.T) {
 	var n int
-	c := oneTable{t: items(t), reads: &n}
+	c := oneTable{t: itemsWithNote(t), reads: &n}
 	st, err := bindIn(t, "SELECT (SELECT max(u.id) FROM t AS u) AS m FROM t WHERE OPTIONAL (EXISTS (SELECT 1 FROM t AS v WHERE v.id = $x AND v.name IN (SELECT w.name FROM t AS w)))", c, c)
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestMaskOfOmitsTheItemsWhoseParametersTheRequestOmits(t *testing.T) {
 // stays required inside an OPTIONAL item that reads the query.
 func TestAParameterOfAQueryOfWithKeepsTheItemOfItsText(t *testing.T) {
 	var n int
-	c := oneTable{t: items(t), reads: &n}
+	c := oneTable{t: itemsWithNote(t), reads: &n}
 	for _, tc := range []struct {
 		sql      string
 		required []string
@@ -220,7 +220,7 @@ func TestAParameterOfAQueryOfWithKeepsTheItemOfItsText(t *testing.T) {
 // inside an OPTIONAL item, and so are the subqueries inside it.
 func TestAQueryOfWithIsOptionalWhenOnlyOptionalItemsReadIt(t *testing.T) {
 	var n int
-	c := oneTable{t: items(t), reads: &n}
+	c := oneTable{t: itemsWithNote(t), reads: &n}
 	for _, tc := range []struct {
 		sql  string
 		want []bool
@@ -249,7 +249,7 @@ func TestAQueryOfWithIsOptionalWhenOnlyOptionalItemsReadIt(t *testing.T) {
 // outside every item carries none.
 func TestAnAggregateCarriesItsOptionalItem(t *testing.T) {
 	var n int
-	c := oneTable{t: items(t), reads: &n}
+	c := oneTable{t: itemsWithNote(t), reads: &n}
 	st, err := bindIn(t, "SELECT name, count(*) AS c FROM t GROUP BY name HAVING max(id) > 0 AND OPTIONAL (max(id) > $n)", c, c)
 	if err != nil {
 		t.Fatal(err)

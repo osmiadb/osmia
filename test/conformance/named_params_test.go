@@ -124,7 +124,10 @@ func TestEachPlaneSendsItsStatements(t *testing.T) {
 			control := func(sql string) outcome {
 				return cl.control(t, &osmiav1.ControlRequest{Sql: sql})
 			}
-			if got := catalogTx("CREATE TABLE t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"); got.code != 0 {
+			if got := catalogTx(createTKString); got.code != 0 {
+				t.Fatalf("ExecuteCatalogTx of CREATE TENANT TYPE = %v, want a response", got)
+			}
+			if got := catalogTx("CREATE TABLE t (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"); got.code != 0 {
 				t.Fatalf("ExecuteCatalogTx of CREATE TABLE = %v, want a response", got)
 			}
 			invalid := func(what string, got outcome) {

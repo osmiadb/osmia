@@ -124,6 +124,7 @@ func (m *pageTestTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value
 func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error { return nil }
 func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error      { return nil }
 func (m *pageTestTxn) CatalogBytes() (int64, error)                            { return 0, nil }
+func (m *pageTestTxn) TenantTypes() (int, error)                               { return 0, nil }
 func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)              {}
 func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)              { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {

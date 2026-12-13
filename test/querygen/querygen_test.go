@@ -42,7 +42,7 @@ func recordGenDDLFeatures(stmts []string, features map[string]int) {
 		if strings.Contains(s, "Map(qg_") {
 			features["ddl_nominal_map"]++
 		}
-		if strings.Contains(s, ", SHARED,") {
+		if strings.HasSuffix(s, ") SHARED") {
 			features["ddl_shared_table"]++
 		}
 		if strings.Contains(s, "PRIMARY KEY (p_id, id), LINK p (p_id)") {

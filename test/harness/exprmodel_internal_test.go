@@ -21,7 +21,7 @@ func exTestTable(t *testing.T) *catalog.Table {
 	ct := p.Statement.(*syntax.CreateTable)
 	tbl := &catalog.Table{ID: 1, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}}
 	for i, c := range ct.Columns {
-		typ, err := typeOf(c.Type)
+		typ, err := typeOfWith(c.Type, testTenantType)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -335,7 +335,7 @@ func TestTheModelNarrowsTheKeyAsTheServerBuildsTheRange(t *testing.T) {
 	tables := map[string]*catalog.Table{
 		"ex": exTestTable(t),
 		"cx": testTable(t, "CREATE TABLE cx (a INT64, b INT64, s Nullable(STRING), PRIMARY KEY (a, b))"),
-		"tx": testTable(t, "CREATE TABLE tx (g STRING, k INT64, s Nullable(STRING), TENANT KEY (g), PRIMARY KEY (k))"),
+		"tx": testTable(t, "CREATE TABLE tx (g h_tenant, k INT64, s Nullable(STRING), PRIMARY KEY (k)) TENANT KEY (g)"),
 	}
 	rows := map[string][]keyedRow{
 		"ex": {{key: "1", row: exTestRow()}},
@@ -383,7 +383,16 @@ func TestTheModelNarrowsTheKeyAsTheServerBuildsTheRange(t *testing.T) {
 
 // testTable returns the definition of the table that the statement create
 // creates, with its primary key and its tenant column, and without its
-// rules.
+// rules. Its columns can have the tenant type h_tenant.
+// testTenantType resolves h_tenant, the tenant type of the loads, as the
+// tenant type with the object ID 900.
+func testTenantType(name string) (*catalog.NominalType, bool) {
+	if name != "h_tenant" {
+		return nil, false
+	}
+	return &catalog.NominalType{ID: 900, Base: types.Of(types.String), IsTenant: true}, true
+}
+
 func testTable(t *testing.T, create string) *catalog.Table {
 	t.Helper()
 	p, perr := syntax.Parse(create)
@@ -393,18 +402,19 @@ func testTable(t *testing.T, create string) *catalog.Table {
 	ct := p.Statement.(*syntax.CreateTable)
 	tbl := &catalog.Table{ID: 2}
 	for i, c := range ct.Columns {
-		typ, err := typeOf(c.Type)
+		typ, err := typeOfWith(c.Type, testTenantType)
 		if err != nil {
 			t.Fatal(err)
 		}
 		tbl.Columns = append(tbl.Columns, catalog.Column{ID: catalog.ColumnID(i + 1), Name: c.Name.Name, Type: typ})
 	}
-	for _, g := range ct.TenantKeys {
+	if g := ct.TenantKey; g != nil {
 		i, ok := tbl.ColumnIndexByName(g.Name)
 		if !ok {
 			t.Fatalf("no column %s", g.Name)
 		}
 		tbl.TenantColumn = tbl.Columns[i].ID
+		tbl.TenantType = catalog.ObjectID(tbl.Columns[i].Type.NominalTarget().ID)
 	}
 	for _, c := range ct.Constraints {
 		if c.Kind != syntax.ConstraintPrimaryKey {

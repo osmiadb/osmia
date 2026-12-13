@@ -355,9 +355,13 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 	}
 }
 
-// Oracle 2: Dual-Representation & TLP Oracle (3-valued logic splits, vectorized
-// groupColumns vs row-by-row group, .cpart 63/64/65/96B ZoneMap boundaries, and
-// Roaring bitmap 65535->65536 and 131071->131072 container boundaries).
+// Oracle 2: Dual-Representation & TLP Oracle. Each query of a TLP quad gives
+// the same rows on a table with indexes and on the same table without them,
+// and the rows of the query are the rows of its TRUE, FALSE, and NULL
+// branches together, or for an aggregate the sums of their groups (3-valued
+// logic splits). The same holds for queries and
+// their pages whose bitmap index rows cross the Roaring container boundaries
+// 65535->65536 and 131071->131072.
 func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 	e := newMultiEnv(t)
 	byShard := tenantsAcrossAllDataShards(e.router.placement, 1)
@@ -375,7 +379,7 @@ func TestWorldRepresentationTLPAndBoundaryOracle(t *testing.T) {
 		e.execTenant(tn, twinStepsQP(w.SeedTenant(tn)...)...)
 	}
 
-	// Run all TLP quads (row-level + vectorized groupColumns vs row-by-row group).
+	// Run all TLP quads.
 	for _, quad := range w.GenerateTLPQuads() {
 		checkTLPQuad(t, e, quad)
 	}

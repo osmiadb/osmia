@@ -352,9 +352,10 @@ func counter(t *testing.T, cl *client) int64 {
 // A BeginTx with a key that a committed interactive transaction recorded
 // ends the stream with committed and replayed, and runs nothing, whatever
 // statements the client sends: an interactive transaction compares no
-// statement. A batch with that key fails with IDEMPOTENCY_KEY_REUSED. A
-// BeginTx with a key that a batch recorded gets the emits of the batch. A
-// transaction that rolls back records nothing.
+// statement. A batch with that key fails with IDEMPOTENCY_KEY_REUSED, and so
+// does a BeginTx with a key that a batch recorded: a record replays only to
+// the kind of RPC that wrote it. A transaction that rolls back records
+// nothing.
 func TestABeginWithARecordedKeyEndsWithTheFirstCommit(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
@@ -372,7 +373,8 @@ func TestABeginWithARecordedKeyEndsWithTheFirstCommit(t *testing.T) {
 
 		got, res := cl.executeTxResponse(t, keyedAdd("b", 0))
 		counterIs(t, "a keyed batch", got, res, 2, false)
-		replayedCommit(t, "the BeginTx with the key of the batch", cl, keyedBegin("b"))
+		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(keyedBegin("b")))
+		checkFailure(t, "the BeginTx with the key of the batch", got, failure{connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", map[string]string{}})
 
 		tx = cl.begin(t, keyedBegin("r"))
 		tx.run(t, sqlStep(addToCounter))
@@ -495,4 +497,48 @@ func TestDDLIdempotencyReplayReuseAndShard0Isolation(t *testing.T) {
 			}
 		},
 	})
+}
+
+// The record of a key of a Transaction holds its BeginTx: a BeginTx with
+// the same key and fingerprint replays the first commit, with the results
+// of the steps of its CommitTx, and a BeginTx with
+// another fingerprint or TTL fails with IDEMPOTENCY_KEY_REUSED. A
+// fingerprint over 64 bytes fails with INVALID_VALUE, and a fingerprint
+// with no key with INVALID_REQUEST.
+func TestTheFingerprintOfABeginIsPartOfItsRecord(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		cl := startCounter(t, startIn(t, c.configuration), c.entryPoint)
+		begin := &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("order")}
+		tx := cl.begin(t, begin)
+		got, first := tx.commitWithSteps(t, sqlStep(addToCounter), sqlStep(readCounter))
+		if got.code != 0 || len(first.GetResults()) != 2 || first.GetReplayed() {
+			t.Fatalf("the first commit = %v, want committed with 2 results", got)
+		}
+		tx = cl.transaction(t)
+		got, res := tx.call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("order")}))
+		replay := res.GetCommitted()
+		if !replay.GetReplayed() || rowList(t, replay.GetResults()[1].GetRows().GetRows())[0] != rowList(t, first.GetResults()[1].GetRows().GetRows())[0] {
+			t.Fatalf("the BeginTx with the recorded key = %v (%v), want the first commit with its results and replayed", got, replay)
+		}
+		if n := counter(t, cl); n != 1 {
+			t.Fatalf("after the replay, the counter is %d, want 1", n)
+		}
+		for _, b := range []*osmiav1.BeginTx{
+			{IdempotencyKey: "k", IdempotencyFingerprint: []byte("refund")},
+			{IdempotencyKey: "k"},
+			{IdempotencyKey: "k", IdempotencyFingerprint: []byte("order"), IdempotencyTtl: durationpb.New(2 * time.Hour)},
+		} {
+			got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(b))
+			checkFailure(t, "a BeginTx with the key and another begin", got, failure{connect.CodeFailedPrecondition, "IDEMPOTENCY_KEY_REUSED", map[string]string{}})
+		}
+		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "f", IdempotencyFingerprint: make([]byte, 65)}))
+		checkFailure(t, "a fingerprint of 65 bytes", got, failure{connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}})
+		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyFingerprint: []byte("order")}))
+		checkFailure(t, "a fingerprint with no key", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+		tx = cl.begin(t, &osmiav1.BeginTx{IdempotencyKey: "f", IdempotencyFingerprint: make([]byte, 64)})
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("the commit with a fingerprint of 64 bytes = %v, want committed", got)
+		}
+	}))
 }

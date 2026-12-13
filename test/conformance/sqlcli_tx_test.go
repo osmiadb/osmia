@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -73,9 +74,11 @@ func TestSQLBeginForTenant(t *testing.T) {
 	}
 }
 
-// In a BEGIN without a tenant ID, DDL and authentication statements commit
-// together at COMMIT: all of them, or none of them. A statement of another
-// class among them fails at once, before COMMIT.
+// In a BEGIN CATALOG, DDL and authentication statements commit together at
+// COMMIT: all of them, or none of them. A statement of another class among
+// them fails at once, before COMMIT. An empty BEGIN CATALOG fails at
+// COMMIT, and so does BEGIN CATALOG with --tenant. The error of COMMIT names
+// the statement that failed.
 func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
@@ -90,7 +93,7 @@ func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
 		return names
 	}
 
-	r := sqlCLI(t, s, "", "--format", "json", "-c", "BEGIN; CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_b (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO ddl_a); COMMIT;")
+	r := sqlCLI(t, s, "", "--format", "json", "-c", "BEGIN CATALOG; CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_b (id INT64, a INT64, PRIMARY KEY (id), LINK a_link (a) TO ddl_a); COMMIT;")
 	r.wantExit(t, 0)
 	if got := len(r.jsonRecords(t)); got != 2 {
 		t.Errorf("the transaction wrote %d records, want one for each statement\nstdout:\n%s", got, r.stdout)
@@ -103,16 +106,59 @@ func TestSQLCommitsDDLStatementsTogether(t *testing.T) {
 		script string
 		exit   int
 	}{
-		"a failure at COMMIT": {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
-		"a mixed statement":   {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); INSERT INTO ddl_a (id) VALUES (1); COMMIT;", 1},
-		"ROLLBACK":            {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); ROLLBACK;", 0},
+		"a failure at COMMIT":  {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); CREATE TABLE ddl_a (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
+		"a mixed statement":    {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); INSERT INTO ddl_a (id) VALUES (1); COMMIT;", 1},
+		"a nested BEGIN":       {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); BEGIN; COMMIT;", 1},
+		"an empty transaction": {"BEGIN CATALOG; COMMIT;", 1},
+		"ROLLBACK":             {"BEGIN CATALOG; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); ROLLBACK;", 0},
+		"DDL in BEGIN":         {"BEGIN; CREATE TABLE ddl_c (id INT64, PRIMARY KEY (id)); COMMIT;", 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := sqlCLI(t, s, "", "-c", tc.script)
 			r.wantExit(t, tc.exit)
+			if name == "a failure at COMMIT" && !strings.Contains(r.stderr, "statement 2 (CREATE TABLE ddl_a") {
+				t.Errorf("the error of COMMIT does not name the statement 2:\n%s", r.stderr)
+			}
 			if got, want := tables(t), []any{"ddl_a", "ddl_b"}; !slices.Equal(got, want) {
 				t.Errorf("the tables are %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// BEGIN CATALOG with --tenant fails before it sends anything.
+func TestSQLRefusesBeginCatalogWithATenant(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	r := sqlCLI(t, s, "", "--tenant", "tenant_1", "-c", "BEGIN CATALOG; CREATE TABLE ddl_t (id INT64, PRIMARY KEY (id)); COMMIT;")
+	r.wantExit(t, 1)
+	after := sqlCLI(t, s, "", "-c", "SELECT table_name FROM system.tables WHERE table_name = 'ddl_t'")
+	after.wantExit(t, 0)
+	if got := after.jsonRecords(t); len(got) != 0 {
+		t.Errorf("BEGIN CATALOG with --tenant created %v", got)
+	}
+}
+
+// BEGIN READ ONLY runs SELECT on one snapshot, and a statement that writes
+// fails in it.
+func TestSQLBeginReadOnly(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", createAccounts).wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", "INSERT INTO accounts (id, owner) VALUES (1, 'kept')").wantExit(t, 0)
+	r := sqlCLI(t, s, "", "-c", "BEGIN READ ONLY; SELECT id, owner FROM accounts; EXPLAIN SELECT id FROM accounts; COMMIT;")
+	r.wantExit(t, 0)
+	if got, want := ownerRecords(t, r), []any{"kept"}; !slices.Equal(got, want) {
+		t.Errorf("the SELECT in the read-only transaction returned the owners %v, want %v", got, want)
+	}
+	r = sqlCLI(t, s, "", "-c", "BEGIN READ ONLY; INSERT INTO accounts (id, owner) VALUES (2, 'x'); COMMIT;")
+	r.wantExit(t, 1)
+	if !strings.Contains(r.stderr, "INVALID_REQUEST") {
+		t.Errorf("the INSERT in the read-only transaction failed with:\n%s\nwant INVALID_REQUEST", r.stderr)
+	}
+	after := sqlCLI(t, s, "", "-c", cliSelectRows)
+	after.wantExit(t, 0)
+	if got, want := ownerRecords(t, after), []any{"kept"}; !slices.Equal(got, want) {
+		t.Errorf("after the read-only transactions, the owners are %v, want %v", got, want)
 	}
 }

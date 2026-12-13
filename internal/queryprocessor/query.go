@@ -104,7 +104,28 @@ func (p *Processor) queryLocalPage(ctx context.Context, req *account.Request, pa
 			return exec.PageTokens{}, err
 		}
 	}
+	reportCatalogVersion(ctx, s.Catalog().Version())
 	return p.queryPageOn(s, shared, req, parsed, params, page, out)
+}
+
+// catalogVersionReport is the key of the context value of
+// WithCatalogVersionReport.
+type catalogVersionReport struct{}
+
+// WithCatalogVersionReport returns ctx with report. A query with the
+// returned context calls report with the catalog version of its snapshot,
+// or of the snapshot of the Meta Shard for a query over shards, before it
+// passes its columns on.
+func WithCatalogVersionReport(ctx context.Context, report func(logentry.LSN)) context.Context {
+	return context.WithValue(ctx, catalogVersionReport{}, report)
+}
+
+// reportCatalogVersion passes the catalog version ver of the snapshot of a
+// query to the report of ctx, when ctx has one.
+func reportCatalogVersion(ctx context.Context, ver logentry.LSN) {
+	if report, ok := ctx.Value(catalogVersionReport{}).(func(logentry.LSN)); ok {
+		report(ver)
+	}
 }
 
 // query runs the parsed query without pagination, delegating to queryPage.
@@ -121,6 +142,7 @@ func (r *reader) queryPage(ctx context.Context, req *account.Request, parsed *sy
 	if err != nil {
 		return exec.PageTokens{}, err
 	}
+	reportCatalogVersion(ctx, s.Catalog().Version())
 	return r.queryPageOn(s, nil, req, parsed, params, page, out)
 }
 

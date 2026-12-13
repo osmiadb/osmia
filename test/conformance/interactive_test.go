@@ -645,3 +645,65 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 	sc.large = true
 	runScenario(t, sc)
 }
+
+// commitWithSteps sends CommitTx with the steps sts, and returns the outcome
+// and the result of the commit, or nil when the commit failed.
+func (s *txStream) commitWithSteps(t *testing.T, sts ...*osmiav1.SqlStep) (outcome, *osmiav1.CommitTxResult) {
+	t.Helper()
+	got, res := s.call(t, "CommitTx", &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{Steps: sts}}})
+	return got, res.GetCommitted()
+}
+
+// The steps of CommitTx run in the transaction before its commit, in their
+// order: they read the writes of the statements before them, and the
+// commit has their results, with the values that the commit gives the
+// events of an EMIT ... RETURNING. A statement before CommitTx cannot read
+// those values in its RETURNING, and fails with INVALID_REQUEST with no
+// stepIndex. A step of CommitTx that fails aborts the transaction with its
+// error and its index in the steps.
+func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s"))
+
+		tx := cl.begin(t, &osmiav1.BeginTx{})
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+		got, res := tx.commitWithSteps(t,
+			sqlStep("SELECT id FROM t"),
+			sqlStep("INSERT INTO t (id) VALUES (2)"),
+			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 2}}},
+			sqlStep("EMIT INTO s TYPE 'e' RETURNING seq, emitted_at"))
+		if got.code != 0 || len(res.GetResults()) != 4 {
+			t.Fatalf("CommitTx with 4 steps = %v, want committed with 4 results", got)
+		}
+		if rows := res.GetResults()[0].GetRows().GetRows(); len(rows) != 1 {
+			t.Errorf("the first step reads %d rows, want 1, the write before CommitTx", len(rows))
+		}
+		emitted := res.GetResults()[3].GetRows().GetRows()
+		if len(emitted) != 1 || emitted[0].GetValues()[0].GetUint64Value() == 0 || emitted[0].GetValues()[1].GetTimestampValue() == nil {
+			t.Errorf("the EMIT step returns %v, want the seq and the emitted_at that the commit gave", emitted)
+		}
+		if end, _ := tx.answer(t, "CommitTx"); end.response != endOfStream {
+			t.Errorf("after committed, the stream gives %v, want its end", end)
+		}
+		wantIDs(t, "after the commit with steps", cl, 1, 2)
+
+		tx = cl.begin(t, &osmiav1.BeginTx{})
+		got, _ = tx.execute(t, sqlStep("EMIT INTO s TYPE 'e' RETURNING seq"))
+		checkFailure(t, "EMIT ... RETURNING seq before CommitTx", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+
+		tx = cl.begin(t, &osmiav1.BeginTx{})
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (3)"))
+		got, _ = tx.commitWithSteps(t,
+			sqlStep("INSERT INTO t (id) VALUES (4)"),
+			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountMax{CountMax: 1}}})
+		checkFailure(t, "CommitTx with an assert that fails", got, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "1"}})
+
+		tx = cl.begin(t, &osmiav1.BeginTx{})
+		got, _ = tx.commitWithSteps(t, sqlStep("INSERT INTO t (id) VALUES (5)"), sqlStep("INSERT INTO t (id) VALUES (1)"))
+		checkFailure(t, "CommitTx with a duplicate key", got, failure{connect.CodeAlreadyExists, "UNIQUE_VIOLATION", map[string]string{"constraint": "_pkey", "objectName": "public.t", "objectType": "TABLE", "stepIndex": "1"}})
+		wantIDs(t, "after the commits that failed", cl, 1, 2)
+	}))
+}

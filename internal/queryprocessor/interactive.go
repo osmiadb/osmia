@@ -2,6 +2,7 @@ package queryprocessor
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
@@ -23,25 +25,34 @@ type Begin struct {
 	Tenant tenant.ID
 	// Key is the idempotency key of the transaction, or nil for none.
 	Key *InteractiveKey
+	// ReadOnly is true for a transaction that only reads its snapshot: each
+	// of its statements is SELECT or EXPLAIN of a SELECT, and its commit
+	// carries no statement. It records no read, and its end sends nothing
+	// to the Journal. It has no Key.
+	ReadOnly bool
 }
 
 // InteractiveKey is the idempotency key of an interactive transaction, and
-// what the record of the key holds of its response. The statements of the
-// transaction are not compared: a transaction with the same key and tenant
-// ID is the same operation.
+// what the record of the key holds of its begin and of its response. The
+// statements of the transaction are not compared, as a run again can send
+// other statements: a transaction with the same key and the same begin is
+// the same operation.
 type InteractiveKey struct {
 	// Key is the idempotency key, which the server checked.
 	Key string
 	// TTL is the time from the commit for which the record is valid.
 	TTL time.Duration
+	// Hash is the hash of the begin without its tag. A begin with the same
+	// key is the same begin when it has the same hash.
+	Hash [sha256.Size]byte
 	// Response returns the bytes of the response of the commit. The commit
 	// calls it before it sends its request, and records the bytes as the
-	// first response.
+	// first response. When the statements of the commit emit events, the
+	// commit calls it again after it completed their results.
 	Response func() ([]byte, error)
-	// Replay receives the first response of a valid record of the key.
-	// fromBatch is true when a batch wrote the record: the response is then
-	// the response of the batch. Transaction then runs nothing.
-	Replay func(fromBatch bool, response []byte) error
+	// Replay receives the first response of a valid record of the key with
+	// the same hash. Transaction then runs nothing.
+	Replay func(response []byte) error
 }
 
 // End is how the client ends an interactive transaction. The zero End is
@@ -131,7 +142,10 @@ func (p *Processor) transactionLocal(ctx context.Context, b Begin, targetShard s
 			return err
 		}
 	}
-	it := &Interactive{p: p, ctx: ctx, tx: p.newTxWithShared(s, shared, newRequest(ctx, b.Tenant)), key: key}
+	it := &Interactive{p: p, ctx: ctx, tx: p.newTxWithShared(s, shared, newRequest(ctx, b.Tenant)), key: key, readOnly: b.ReadOnly, catalog: s.Catalog().Version()}
+	if b.ReadOnly {
+		it.tx.ReadOnly()
+	}
 	if key != nil {
 		if done, err := it.recorded(); done || err != nil {
 			return err
@@ -175,7 +189,15 @@ type Interactive struct {
 	steps int
 	// key is the idempotency key of the transaction, or nil.
 	key *keyOfInteractive
+	// readOnly is the ReadOnly of the Begin of the transaction.
+	readOnly bool
+	// catalog is the catalog version of the snapshot.
+	catalog logentry.LSN
 }
+
+// CatalogVersion returns the catalog version of the snapshot of the
+// transaction.
+func (it *Interactive) CatalogVersion() logentry.LSN { return it.catalog }
 
 // errEnded is the reason of the end of a transaction that committed or
 // rolled back.
@@ -198,17 +220,7 @@ func (it *Interactive) Execute(s Step) (exec.Result, error) {
 	if it.tx == nil {
 		return exec.Result{}, it.err
 	}
-	i := it.steps
-	it.steps++
-	var res exec.Result
-	var page exec.PageRequest
-	parsed, err := parse(s.SQL, statements.RpcTransaction, it.tx.Tenant(), s.Params)
-	if err == nil {
-		page, err = buildPageRequest(s.SQL, parsed, s.Params, it.tx.Tenant(), s.PageSize, s.PageToken)
-	}
-	if err == nil {
-		res, err = execute(it.tx, i, parsed, s, page, it.p.lead, true)
-	}
+	res, err := it.run(s, errInteractiveDeferred)
 	if saves := it.tx.Unsaved(); err == nil && len(saves) > 0 {
 		err = it.p.adj.SaveNumbers(it.ctx, saves)
 	}
@@ -217,6 +229,69 @@ func (it *Interactive) Execute(s Step) (exec.Result, error) {
 		return exec.Result{}, it.err
 	}
 	return res, nil
+}
+
+// run runs the statement of the step s in the transaction, as the next
+// statement of the transaction, and returns its result. deferred is as
+// execute takes it. The caller holds mu.
+func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
+	i := it.steps
+	it.steps++
+	parsed, err := parse(s.SQL, statements.RpcTransaction, it.tx.Tenant(), s.Params)
+	if err == nil && it.readOnly {
+		err = readOnlyStatement(parsed)
+	}
+	var page exec.PageRequest
+	if err == nil {
+		page, err = buildPageRequest(s.SQL, parsed, s.Params, it.tx.Tenant(), s.PageSize, s.PageToken)
+	}
+	if err != nil {
+		return exec.Result{}, err
+	}
+	return execute(it.tx, i, parsed, s, page, it.p.lead, deferred)
+}
+
+// CommitSteps runs steps, the statements that the commit of the transaction
+// carries, in their order, after the statements that ran. Their results go
+// to the client with the commit, so a RETURNING can read the values that
+// the commit gives the events of an EMIT. CommitSteps checks the results
+// with fit, when fit is not nil, and the commit completes them and calls
+// fit again, as the commit of a batch does. The caller then ends the
+// transaction with Commit.
+//
+// When a statement fails, the transaction aborts, and CommitSteps returns
+// the error with the index of the statement in steps. A read-only
+// transaction carries no statement in its commit: CommitSteps then fails
+// with INVALID_REQUEST, and the transaction aborts.
+func (it *Interactive) CommitSteps(steps []Step, fit func([]exec.Result) error) error {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.tx == nil {
+		return it.err
+	}
+	if it.readOnly {
+		it.end(dberr.New(reasons.InvalidRequest, "the commit of a read-only transaction carries a statement; a read-only transaction runs SELECT before its commit, and its commit carries no statement"))
+		return it.err
+	}
+	results := make([]exec.Result, len(steps))
+	for j, s := range steps {
+		res, err := it.run(s, nil)
+		if err != nil {
+			it.end(AtStep(j, err))
+			return it.err
+		}
+		results[j] = res
+	}
+	err := it.tx.Failed()
+	if err == nil && fit != nil {
+		err = fit(results)
+	}
+	if err != nil {
+		it.end(err)
+		return it.err
+	}
+	it.tx.Finish(func(f commitrequest.Finalized) error { return complete(results, f, fit) })
+	return nil
 }
 
 // commit commits the transaction, and ends it. It counts the commit, or the

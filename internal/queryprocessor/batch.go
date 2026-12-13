@@ -59,11 +59,13 @@ type Step struct {
 // the record holds the same request, fails with IDEMPOTENCY_KEY_REUSED when
 // it holds another one, and returns no result either way. Otherwise the
 // commit of the run writes the record, with the response of key.Response.
-// TxMeta describes metadata about a committed or replayed ExecuteTx batch.
+// TxMeta describes metadata about a batch that ran.
 type TxMeta struct {
 	// DDL is true when the batch ran DDL or auth statements.
 	DDL bool
-	// CatalogVersion is Meta's current committed catalog version when DDL is true.
+	// CatalogVersion is the catalog version that the batch made final when
+	// it changed the catalog, and otherwise the catalog version of the
+	// snapshot of the run that ended the batch.
 	CatalogVersion logentry.LSN
 }
 
@@ -97,7 +99,18 @@ type Batch struct {
 	// authentication, and it runs on the Meta Shard. Otherwise the batch is
 	// a transaction of the data, which ExecuteTx sends.
 	Catalog bool
+	// ReadOnly is true for a batch that only reads one snapshot: each of
+	// its statements is SELECT or EXPLAIN of a SELECT. It records no read,
+	// so it never conflicts, and it sends nothing to the Journal.
+	ReadOnly bool
+	// DryRun is true for a batch that runs every statement on the last
+	// committed state, with all their checks, and then drops its writes:
+	// it sends nothing to the Journal.
+	DryRun bool
 }
+
+// A batch with ReadOnly or DryRun has no Key: the server refuses a key on
+// it, as such a batch commits nothing that a record could replay.
 
 // ExecuteBatch runs the batch b as one transaction, as ExecuteTx runs its
 // statements, and returns its results.
@@ -111,6 +124,9 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	pages := make([]exec.PageRequest, len(steps))
 	for i, s := range steps {
 		ps, err := parse(s.SQL, rpc, tn, s.Params)
+		if err == nil && b.ReadOnly {
+			err = readOnlyStatement(ps)
+		}
 		if err == nil {
 			pages[i], err = buildPageRequest(s.SQL, ps, s.Params, tn, s.PageSize, s.PageToken)
 		}
@@ -137,7 +153,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	} else if p.multiShard {
 		target = p.router.Global()
 	}
-	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit}
+	br := &batchRun{parsed: parsed, pages: pages, steps: steps, fit: fit, readOnly: b.ReadOnly, dryRun: b.DryRun}
 	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
 		return sp.Processor().executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 	}
@@ -153,6 +169,13 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, b *batchRu
 		return nil, TxMeta{}, err
 	}
 	b.req = newRequest(ctx, tn)
+	if b.readOnly || b.dryRun {
+		results, ver, err := p.runUncommitted(ctx, b)
+		if err != nil {
+			return nil, TxMeta{}, err
+		}
+		return results, TxMeta{DDL: hasDDL, CatalogVersion: ver}, nil
+	}
 	if key != nil {
 		k, err := recordKey(tn, key.Key)
 		if err != nil {
@@ -163,16 +186,17 @@ func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, b *batchRu
 			return nil, TxMeta{}, err
 		}
 		defer release()
-		b.key = &keyOfBatch{Idempotency: *key, record: k}
+		kind := recordOfExecuteTx
+		if hasDDL {
+			kind = recordOfExecuteCatalogTx
+		}
+		b.key = &keyOfBatch{Idempotency: *key, record: k, kind: kind}
 	}
 	results, err := p.runBatch(ctx, b)
 	if err != nil {
 		return nil, TxMeta{}, err
 	}
-	var meta TxMeta
-	if hasDDL {
-		meta = TxMeta{DDL: true, CatalogVersion: b.catalogVersion}
-	}
+	meta := TxMeta{DDL: hasDDL, CatalogVersion: b.catalogVersion}
 	if b.key != nil && b.key.replayed {
 		return nil, meta, nil
 	}
@@ -223,6 +247,65 @@ type batchRun struct {
 	// usesShared is true when a run detected that a statement in the batch
 	// references a SHARED table.
 	usesShared bool
+	// readOnly and dryRun are the ReadOnly and DryRun of the Batch.
+	readOnly, dryRun bool
+}
+
+// runUncommitted runs the batch b of a read-only batch or of a dry run once,
+// on the last committed state, and commits nothing: it closes its
+// transaction, which drops its writes, and sends nothing to the Journal. It
+// returns the results of the steps and the catalog version of the
+// snapshot. A read-only batch records no read. A dry run runs every check
+// of the statements, and the checks of the end of a transaction of the
+// catalog, as a commit would.
+func (p *Processor) runUncommitted(ctx context.Context, b *batchRun) ([]exec.Result, logentry.LSN, error) {
+	s, err := p.confirmedSnapshot(ctx, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	var shared *snapshot
+	if p.isTenantShard() {
+		s, shared, err = p.alignSharedSnapshot(ctx, s, 0, func(sn *snapshot) (bool, error) {
+			return batchReferencesShared(b, sn)
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	ver := s.Catalog().Version()
+	tx := p.newTxWithShared(s, shared, b.req)
+	if b.readOnly {
+		tx.ReadOnly()
+	}
+	results, err := runSteps(tx, b, p.lead, errDryRunDeferred)
+	if err = abort(tx, err); err != nil {
+		return nil, 0, err
+	}
+	return results, ver, nil
+}
+
+// errDryRunDeferred is the failure of a statement of a dry run whose
+// RETURNING reads a value that only the commit gives. A dry run does not
+// commit, so it has no such value to return.
+var errDryRunDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT in a dry run cannot read seq, emitted_at, or visible_at, whose values the commit gives, and a dry run does not commit; leave them out of RETURNING")
+
+// errInteractiveDeferred is the failure of a statement of an interactive
+// transaction before its commit whose RETURNING reads a value that only the
+// commit gives. Its result goes to the client before the commit.
+var errInteractiveDeferred = dberr.New(reasons.InvalidRequest, "RETURNING of EMIT in an interactive transaction before its commit cannot read seq, emitted_at, or visible_at, whose values the commit gives; send the statement in the steps of CommitTx to read them")
+
+// readOnlyStatement returns INVALID_REQUEST when parsed is not a statement
+// that a read-only transaction runs: SELECT, or EXPLAIN of a SELECT.
+func readOnlyStatement(parsed *syntax.Parsed) error {
+	stmt := parsed.Statement
+	if ex, ok := stmt.(*syntax.Explain); ok {
+		stmt = ex.Statement
+	}
+	if stmt.Kind() == statements.Select {
+		return nil
+	}
+	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as INSERT
+	return dberr.New(reasons.InvalidRequest, "a read-only transaction cannot run "+parsed.Statement.Kind().Name()+"; it runs only SELECT and EXPLAIN of a SELECT")
 }
 
 // runConcurrent runs the batch b on the last committed state, at the same
@@ -408,18 +491,46 @@ func (p *Processor) runAloneBatch(ctx context.Context, b *batchRun) ([]exec.Resu
 }
 
 // run runs the steps of the batch b in tx, with the leader lead, and
-// returns the result of each step. Then it checks the results with the fit
-// of b. When a step fails, run returns its error with the index of the
-// step. When the batch emits events, the commit of tx completes the
-// results, as complete does.
+// returns the result of each step, as runSteps does. When the batch emits
+// events, the commit of tx completes the results, as complete does.
 func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
+	results, err := runSteps(tx, b, lead, nil)
+	if err != nil {
+		return nil, err
+	}
+	tx.Finish(func(f commitrequest.Finalized) error { return complete(results, f, b.fit) })
+	if b.key != nil {
+		response, err := b.key.Response()
+		if err != nil {
+			return nil, err
+		}
+		txAcct := tx.Statement(-1).Transaction()
+		accounted := len(response)
+		completed := func() ([]byte, error) {
+			return finalizeRecordResponse(txAcct, b.key.record, &accounted, &b.key.size, b.key.Response)
+		}
+		if err := tx.Record(recordMark(b.key.record, b.key.kind, b.key.Hash, b.key.TTL, response), completed); err != nil {
+			return nil, err
+		}
+		b.key.size = recordSize(b.key.record, response)
+	}
+	return results, nil
+}
+
+// runSteps runs the steps of the batch b in tx, with the leader lead, and
+// returns the result of each step. Then it runs the checks of the end of a
+// transaction of the catalog, and checks the results with the fit of b.
+// When a step fails, runSteps returns its error with the index of the step.
+// deferred is the failure of a RETURNING that reads a value that only the
+// commit gives, or nil when the commit completes the results.
+func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error) ([]exec.Result, error) {
 	results := make([]exec.Result, len(b.steps))
 	for i, s := range b.steps {
 		var page exec.PageRequest
 		if i < len(b.pages) {
 			page = b.pages[i]
 		}
-		res, err := execute(tx, i, b.parsed[i], s, page, lead, false)
+		res, err := execute(tx, i, b.parsed[i], s, page, lead, deferred)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -435,22 +546,6 @@ func run(tx *txn.Tx, b *batchRun, lead exec.Leader) ([]exec.Result, error) {
 		if err := b.fit(results); err != nil {
 			return nil, err
 		}
-	}
-	tx.Finish(func(f commitrequest.Finalized) error { return complete(results, f, b.fit) })
-	if b.key != nil {
-		response, err := b.key.Response()
-		if err != nil {
-			return nil, err
-		}
-		txAcct := tx.Statement(-1).Transaction()
-		accounted := len(response)
-		completed := func() ([]byte, error) {
-			return finalizeRecordResponse(txAcct, b.key.record, &accounted, &b.key.size, b.key.Response)
-		}
-		if err := tx.Record(recordMark(b.key.record, recordOfBatch, b.key.Hash, b.key.TTL, response), completed); err != nil {
-			return nil, err
-		}
-		b.key.size = recordSize(b.key.record, response)
 	}
 	return results, nil
 }
@@ -478,18 +573,17 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // Then it checks that tx has not failed, and checks the
 // assertion of s. It returns the result of the statement. When it fails, tx
 // can hold a part of the writes of the statement, and must not commit.
-// interactive is true for a statement of an interactive transaction, whose
-// result goes to the client before the commit: its RETURNING cannot read
-// the values that the commit gives the events of an EMIT, and fails with
-// INVALID_REQUEST.
-func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, interactive bool) (exec.Result, error) {
+// deferred is nil when the commit completes the result. Otherwise the
+// result goes to the client without the values that the commit gives the
+// events of an EMIT, and a RETURNING that reads them fails with deferred.
+func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, deferred error) (exec.Result, error) {
 	acct := tx.Statement(i)
 	p, values, err := prepare(tx, parsed, s.Params, false, page.Size > 0)
 	if err != nil {
 		return exec.Result{}, err
 	}
-	if e, ok := p.(*plan.Emit); ok && interactive && slices.Contains(e.Deferred, true) {
-		return exec.Result{}, dberr.New(reasons.InvalidRequest, "RETURNING of EMIT in an interactive transaction cannot read seq, emitted_at, or visible_at, whose values the commit gives; read them in the response of CommitTx")
+	if e, ok := p.(*plan.Emit); ok && deferred != nil && slices.Contains(e.Deferred, true) {
+		return exec.Result{}, deferred
 	}
 	res, err := exec.ExecutePage(tx, acct, p, values, lead, page)
 	if err == nil {

@@ -47,7 +47,6 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-		insert := []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id) VALUES (1)")}
 		check := func(what string, got outcome) {
 			t.Helper()
 			if got.code != connect.CodeUnimplemented || got.reason != "" {
@@ -55,20 +54,10 @@ func TestAFieldThatTheServerDoesNotBuildFailsWithUnimplemented(t *testing.T) {
 			}
 		}
 
-		check("ExecuteTxRequest.read_only", cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: insert, ReadOnly: true}))
-		check("ExecuteTxRequest.dry_run", cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: insert, DryRun: true}))
-		res, err := cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))")}, DryRun: true})
-		check("ExecuteCatalogTxRequest.dry_run", record(t, "ExecuteCatalogTx", res, err))
 		job, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM t", DryRun: true})
 		check("StartJobRequest.dry_run", record(t, "StartJob", job, err))
-		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{ReadOnly: true}))
-		check("BeginTx.read_only", got)
-		got, _ = cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("f")}))
-		check("BeginTx.idempotency_fingerprint", got)
-		tx := cl.begin(t, &osmiav1.BeginTx{})
-		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (2)"))
-		got, _ = tx.call(t, "CommitTx", &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{Steps: insert}}})
-		check("CommitTx.steps", got)
+		got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{Tag: "t"}))
+		check("BeginTx.tag", got)
 
 		wantIDs(t, "after the requests that failed", cl)
 		cl.execDDL(t, sqlStep("CREATE TABLE u (id INT64, PRIMARY KEY (id))"))

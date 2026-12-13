@@ -134,6 +134,10 @@ type readSet struct {
 	first     uint64
 	// hasShared is true when reads contains at least one SHARED-table read.
 	hasShared bool
+	// off is true for a transaction that only reads its snapshot: it
+	// records no read, and its reads take nothing of the budget of the
+	// record.
+	off bool
 }
 
 // sourced is a source of the reads of a statement, and the index of its name
@@ -206,7 +210,7 @@ func (s *readSet) keyShared(step int, src catalog.ReadSource, key []byte) error 
 }
 
 func (s *readSet) addKey(step int, src catalog.ReadSource, key []byte, shared bool) error {
-	if s.laterTable(step, key) {
+	if s.off || s.laterTable(step, key) {
 		return nil
 	}
 	if err := s.acct.ReadKey(key); err != nil {
@@ -236,7 +240,7 @@ func (s *readSet) spanShared(step int, src catalog.ReadSource, lower, upper []by
 }
 
 func (s *readSet) addSpan(step int, src catalog.ReadSource, lower, upper []byte, shared bool) error {
-	if s.laterTable(step, lower) {
+	if s.off || s.laterTable(step, lower) {
 		return nil
 	}
 	if s.spans == nil || s.step != step {

@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -57,14 +58,18 @@ func TestParseTxControl(t *testing.T) {
 	}{
 		{"BEGIN", TxControl{Kind: statements.Begin}},
 		{"begin;", TxControl{Kind: statements.Begin}},
-		{"BEGIN FOR TENANT 'tenant_42'", TxControl{Kind: statements.Begin, Tenant: "tenant_42", HasTenant: true}},
-		{"Begin for tenant 'it''s' ;", TxControl{Kind: statements.Begin, Tenant: "it's", HasTenant: true}},
+		{"BEGIN FOR TENANT 'tenant_42'", TxControl{Kind: statements.Begin, Tenant: &ForTenant{ID: "tenant_42"}}},
+		{"Begin for tenant 'it''s' ;", TxControl{Kind: statements.Begin, Tenant: &ForTenant{ID: "it's"}}},
+		{"BEGIN CATALOG", TxControl{Kind: statements.Begin, Catalog: true}},
+		{"begin catalog;", TxControl{Kind: statements.Begin, Catalog: true}},
+		{"BEGIN READ ONLY", TxControl{Kind: statements.Begin, ReadOnly: true}},
+		{"BEGIN read only FOR TENANT 'a'", TxControl{Kind: statements.Begin, ReadOnly: true, Tenant: &ForTenant{ID: "a"}}},
 		{"COMMIT", TxControl{Kind: statements.Commit}},
 		{" -- c\nrollback", TxControl{Kind: statements.Rollback}},
 	}
 	for _, tt := range tests {
 		got, ok, err := ParseTxControl(tt.sql)
-		if !ok || err != nil || got != tt.want {
+		if !ok || err != nil || !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("ParseTxControl(%q) = %+v, %t, %v; want %+v", tt.sql, got, ok, err, tt.want)
 		}
 	}
@@ -74,13 +79,19 @@ func TestParseTxControl(t *testing.T) {
 		}
 	}
 	for sql, want := range map[string]int{
-		"BEGIN FOR":                 9,
-		"BEGIN FOR TENANT":          16,
-		"BEGIN FOR TENANT tenant_1": 17,
-		"BEGIN TRANSACTION":         6,
-		"COMMIT WORK":               7,
-		"ROLLBACK; SELECT 1":        10,
-		"BEGIN FOR TENANT 'a":       17,
+		"BEGIN FOR":                      9,
+		"BEGIN FOR TENANT":               16,
+		"BEGIN FOR TENANT tenant_1":      17,
+		"BEGIN TRANSACTION":              6,
+		"COMMIT WORK":                    7,
+		"ROLLBACK; SELECT 1":             10,
+		"BEGIN FOR TENANT 'a":            17,
+		"BEGIN READ":                     10,
+		"BEGIN READ WRITE":               11,
+		"BEGIN ONLY":                     6,
+		"BEGIN CATALOG READ ONLY":        14,
+		"BEGIN CATALOG FOR TENANT 'a'":   14,
+		"BEGIN FOR TENANT 'a' READ ONLY": 21,
 	} {
 		_, ok, err := ParseTxControl(sql)
 		if !ok || err == nil {

@@ -17,10 +17,11 @@ import (
 const sqlName = "osmia sql"
 
 // Prompts of the interactive mode. The prompt shows whether a transaction is
-// open, and whether the statement goes on.
+// open or aborted, and whether the statement goes on.
 const (
 	promptReady    = "osmia> "
 	promptInTx     = "osmia*> "
+	promptAborted  = "osmia!> "
 	promptContinue = "     -> "
 )
 
@@ -175,8 +176,9 @@ func rolledBack(s *session) error {
 }
 
 // runInteractive reads statements from the terminal, and runs each one when
-// its ';' arrives. A failed statement does not end the run. At the end of the
-// input, it rolls back the open transaction.
+// its ';' arrives. A failed statement does not end the run: in a
+// transaction, it leaves the transaction aborted. At the end of the input,
+// it rolls back the open transaction.
 func runInteractive(ctx context.Context, s *session, in *bufio.Reader, sys IO) clidefs.ExitCode {
 	var pending string
 	for {
@@ -184,6 +186,8 @@ func runInteractive(ctx context.Context, s *session, in *bufio.Reader, sys IO) c
 		switch {
 		case !syntax.Blank(pending):
 			prompt = promptContinue
+		case s.aborted():
+			prompt = promptAborted
 		case s.inTx():
 			prompt = promptInTx
 		}
@@ -200,7 +204,11 @@ func runInteractive(ctx context.Context, s *session, in *bufio.Reader, sys IO) c
 					return endInteractive(s, sys, err)
 				}
 				if e, _ := errors.AsType[*statementError](err); e.aborted {
-					err = errors.Join(err, errors.New("the transaction was rolled back"))
+					if s.aborted() {
+						err = errors.Join(err, errors.New("the transaction is aborted, and the session sends no statement until ROLLBACK or COMMIT"))
+					} else {
+						err = errors.Join(err, errors.New("the transaction was rolled back"))
+					}
 				}
 				if _, werr := fmt.Fprintf(sys.Stderr, "%s: %v\n", sqlName, err); werr != nil {
 					return endInteractive(s, sys, werr)

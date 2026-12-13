@@ -169,7 +169,7 @@ func TestTheRecordHoldsTheLeaderTimeOfItsEntry(t *testing.T) {
 		t.Fatal("the state has no record of the key")
 	}
 	at := lastEntry(t, e).LeaderTime
-	if r.kind != recordOfBatch || r.hash != [sha256.Size]byte{7} || !r.committed.Equal(at) || !r.expires.Equal(at.Add(90*time.Minute)) || string(r.response) != "response" {
+	if r.kind != recordOfExecuteTx || r.hash != [sha256.Size]byte{7} || !r.committed.Equal(at) || !r.expires.Equal(at.Add(90*time.Minute)) || string(r.response) != "response" {
 		t.Fatalf("the record is %+v, want a batch with the hash 7, the commit time %v, the expiry %v, and the response \"response\"", r, at, at.Add(90*time.Minute))
 	}
 }
@@ -479,7 +479,7 @@ func TestARecordThatDoesNotDecodeFails(t *testing.T) {
 			t.Fatal(err)
 		}
 		tx := begin(t, l)
-		tx.Put(key, []byte{recordOfBatch})
+		tx.Put(key, []byte{recordOfExecuteTx})
 		if err := l.commit(t.Context(), tx, l.adj.Commit); err != nil {
 			t.Fatal(err)
 		}
@@ -531,16 +531,18 @@ func TestAWaitForAKeyEndsWithItsContext(t *testing.T) {
 }
 
 // interactiveKey returns the idempotency key key of an interactive
-// transaction, with a TTL of one hour and the response response. Its Replay
-// keeps the first response that it got, and whether a batch recorded it.
+// transaction, with a TTL of one hour, the hash of a begin with the first
+// byte 1, and the response response. Its Replay keeps the first response
+// that it got.
 func interactiveKey(key, response string) (*InteractiveKey, *replayed) {
 	r := &replayed{}
 	return &InteractiveKey{
 		Key:      key,
 		TTL:      time.Hour,
+		Hash:     [sha256.Size]byte{1},
 		Response: func() ([]byte, error) { return []byte(response), nil },
-		Replay: func(fromBatch bool, response []byte) error {
-			r.got, r.fromBatch, r.response = true, fromBatch, string(response)
+		Replay: func(response []byte) error {
+			r.got, r.response = true, string(response)
 			return nil
 		},
 	}, r
@@ -548,8 +550,8 @@ func interactiveKey(key, response string) (*InteractiveKey, *replayed) {
 
 // replayed is what Replay of an interactive key got.
 type replayed struct {
-	got, fromBatch bool
-	response       string
+	got      bool
+	response string
 }
 
 // commitWith runs the steps in an interactive transaction with the key k,
@@ -566,10 +568,12 @@ func commitWith(t *testing.T, l *Processor, k *InteractiveKey, steps ...Step) er
 	})
 }
 
-// An interactive transaction with a recorded key runs nothing, and gets the
-// first response of the commit or of the batch that recorded the key. Its
-// statements are not compared. A batch with a key that an interactive
-// transaction recorded gets IDEMPOTENCY_KEY_REUSED.
+// An interactive transaction with a recorded key and the same begin runs
+// nothing, and gets the first response of the commit. Its statements are
+// not compared. A begin with another hash, a batch with a key that an
+// interactive transaction recorded, and an interactive transaction with a
+// key that a batch recorded get IDEMPOTENCY_KEY_REUSED: a record replays
+// only to the kind of RPC that wrote it.
 func TestAnInteractiveTransactionWithARecordedKeyReplays(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
@@ -579,8 +583,8 @@ func TestAnInteractiveTransactionWithARecordedKeyReplays(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, ok := readRecord(t, e, "k")
-	if !ok || r.kind != recordOfInteractive || r.hash != ([sha256.Size]byte{}) || string(r.response) != "commit" {
-		t.Fatalf("the record is %+v, %v, want an interactive record with no hash and the response \"commit\"", r, ok)
+	if !ok || r.kind != recordOfTransaction || r.hash != ([sha256.Size]byte{1}) || string(r.response) != "commit" {
+		t.Fatalf("the record is %+v, %v, want an interactive record with the hash of its begin and the response \"commit\"", r, ok)
 	}
 	again, got := interactiveKey("k", "x")
 	ran := false
@@ -588,16 +592,25 @@ func TestAnInteractiveTransactionWithARecordedKeyReplays(t *testing.T) {
 		ran = true
 		return Commit, nil
 	})
-	if err != nil || ran || !got.got || got.fromBatch || got.response != "commit" {
+	if err != nil || ran || !got.got || got.response != "commit" {
 		t.Fatalf("the transaction with the recorded key = %v, ran %v, replayed %+v, want the first response of the commit and no run", err, ran, got)
+	}
+	other, got := interactiveKey("k", "x")
+	other.Hash = [sha256.Size]byte{2}
+	err = commitWith(t, l, other, step(insert2))
+	wantReason(t, "a begin with another hash and a recorded key", err, reasons.IdempotencyKeyReused)
+	if got.got {
+		t.Fatalf("the begin with another hash replayed %+v, want no replay", got)
 	}
 	_, err = (&keyedRun{key: "k", hash: 1}).send(t, l, step(insert2))
 	wantReason(t, "a batch with the key of an interactive transaction", err, reasons.IdempotencyKeyReused)
 
 	(&keyedRun{key: "b", hash: 1, response: "batch"}).ran(t, l, step(insert2))
 	fromBatch, got := interactiveKey("b", "x")
-	if err := commitWith(t, l, fromBatch, step("INSERT INTO t (id) VALUES (3)")); err != nil || !got.fromBatch || got.response != "batch" {
-		t.Fatalf("the transaction with the key of a batch = %v, replayed %+v, want the response of the batch", err, got)
+	err = commitWith(t, l, fromBatch, step("INSERT INTO t (id) VALUES (3)"))
+	wantReason(t, "an interactive transaction with the key of a batch", err, reasons.IdempotencyKeyReused)
+	if got.got {
+		t.Fatalf("the transaction with the key of a batch replayed %+v, want no replay", got)
 	}
 	if n := count(t, l); n != 2 {
 		t.Fatalf("t has %d rows, want 2", n)

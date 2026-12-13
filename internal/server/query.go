@@ -7,6 +7,8 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -22,6 +24,8 @@ const queryPartBytes = 1 << 20
 // A send waits while the client does not read, by the flow control of the
 // protocol, and the query reads no more meanwhile. When the query fails
 // after some parts, the client has those parts, and then gets the error.
+// The response has the catalog version of the snapshot of the query in its
+// header.
 func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, stream osmiav1connect.DatabaseServiceQueryServerStream) error {
 	if req.GetTag() != "" {
 		return unbuilt("tag", "QueryRequest")
@@ -42,6 +46,7 @@ func (s *databaseService) Query(ctx context.Context, req *osmiav1.QueryRequest, 
 	if err != nil {
 		return err
 	}
+	ctx = queryprocessor.WithCatalogVersionReport(ctx, func(ver logentry.LSN) { setCatalogVersionHeader(ctx, uint64(ver)) })
 	out := &queryParts{stream: stream}
 	tokens, err := l.QueryPage(ctx, tn, req.GetSql(), ps, req.GetPageSize(), req.GetPageToken(), out)
 	if err != nil {

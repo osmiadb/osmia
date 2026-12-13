@@ -786,9 +786,9 @@ func TestSQLInteractivePagerEOFAndZeroRowCutoffAndTxAbort(t *testing.T) {
 	}
 	addr := startMockPagedServer(t, db)
 
-	// 1. Inside BEGIN, page 2 hits SNAPSHOT_EXPIRED -> tx aborts cleanly, session continues.
+	// 1. Inside BEGIN, page 2 hits SNAPSHOT_EXPIRED -> tx aborts, and ROLLBACK ends it; session continues.
 	// 2. Outside BEGIN, 0-row cutoff page displays (0 rows) and prompts; 'n' shows row 42; EOF leaves pager cleanly.
-	input := "BEGIN;\nSELECT id FROM t ORDER BY id;\nn\nSELECT id FROM t ORDER BY id;\nn\n"
+	input := "BEGIN;\nSELECT id FROM t ORDER BY id;\nn\nROLLBACK;\nSELECT id FROM t ORDER BY id;\nn\n"
 	var stdout, stderr bytes.Buffer
 	code := Run(t.Context(), []string{"sql", "--addr", addr, "--format", "table", "--page-size", "2"}, IO{
 		Stdin:         strings.NewReader(input),
@@ -800,7 +800,7 @@ func TestSQLInteractivePagerEOFAndZeroRowCutoffAndTxAbort(t *testing.T) {
 	if code != clidefs.ExitCode0 {
 		t.Fatalf("exited with %d, want 0 (stderr=%q)", code.Code(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "SNAPSHOT_EXPIRED") || !strings.Contains(stderr.String(), "the transaction was rolled back") {
+	if !strings.Contains(stderr.String(), "SNAPSHOT_EXPIRED") || !strings.Contains(stderr.String(), "the transaction is aborted") || !strings.Contains(stderr.String(), promptAborted) {
 		t.Errorf("stderr missing SNAPSHOT_EXPIRED rollback message:\n%s", stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "(0 rows)") || !strings.Contains(stdout.String(), "42") {

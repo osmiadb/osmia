@@ -406,6 +406,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 			return exec.PageTokens{}, err
 		}
 		metaCatVer := metaSnap.view.CatalogVersion()
+		reportCatalogVersion(ctx, metaCatVer)
 		catVer := p.catalogs.Take(metaCatVer)
 		releaseMeta := func() {
 			p.catalogs.Release(catVer)

@@ -261,30 +261,43 @@ func appendField(b []byte, number protoreflect.FieldNumber, fd protoreflect.Fiel
 	panic(fmt.Sprintf("the field %s has the kind %s, which the Protobuf wire format does not have", fd.FullName(), fd.Kind()))
 }
 
+// fingerprintMaxBytes is the limit of the size of the field
+// idempotency_fingerprint of BeginTx.
+const fingerprintMaxBytes = 64
+
 // interactiveIdempotency returns the idempotency key of the interactive
-// transaction that b begins, with the functions that record its response
-// and replay the first response to replayed. It returns nil when b has no
-// key, and fails as idempotencyKey does.
-//
-// A record that a batch wrote replays as an answer to CommitTx with no
-// result.
-func interactiveIdempotency(b *osmiav1.BeginTx, replayed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
+// transaction that b begins, with the hash of b without its tag, and with
+// the functions that record its response, committed, and replay the first
+// response to replayed. It returns nil when b has no key, and fails as
+// idempotencyKey does. A fingerprint over fingerprintMaxBytes fails with
+// INVALID_VALUE, and a fingerprint with no key with INVALID_REQUEST. The
+// messages name the size of the fingerprint alone, as its bytes can be a
+// value of the data of the client.
+func interactiveIdempotency(b *osmiav1.BeginTx, replayed, committed **osmiav1.CommitTxResult) (*queryprocessor.InteractiveKey, error) {
 	key, ttl, ok, err := idempotencyKey(b.GetIdempotencyKey(), b.GetIdempotencyTtl(), "BeginTx")
-	if err != nil || !ok {
+	if err != nil {
 		return nil, err
 	}
+	switch fp := len(b.GetIdempotencyFingerprint()); {
+	case fp > fingerprintMaxBytes:
+		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the field idempotency_fingerprint of BeginTx has %d bytes, more than the limit of %d bytes", fp, fingerprintMaxBytes))
+	case fp > 0 && !ok:
+		return nil, dberr.New(reasons.InvalidRequest, "the field idempotency_fingerprint of BeginTx has a value, and the field idempotency_key is empty; a fingerprint needs a key")
+	}
+	if !ok {
+		return nil, nil
+	}
 	return &queryprocessor.InteractiveKey{
-		Key: key,
-		TTL: ttl,
+		Key:  key,
+		TTL:  ttl,
+		Hash: requestHash(b.ProtoReflect(), "tag"),
 		Response: func() ([]byte, error) {
-			return proto.Marshal(&osmiav1.CommitTxResult{})
+			return proto.Marshal(*committed)
 		},
-		Replay: func(fromBatch bool, response []byte) error {
+		Replay: func(response []byte) error {
 			r := &osmiav1.CommitTxResult{}
-			if !fromBatch {
-				if err := proto.Unmarshal(response, r); err != nil {
-					return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)
-				}
+			if err := proto.Unmarshal(response, r); err != nil {
+				return fmt.Errorf("decode the first response of the record of an idempotency key: %w", err)
 			}
 			r.Replayed = true
 			*replayed = r

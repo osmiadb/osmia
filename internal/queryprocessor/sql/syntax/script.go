@@ -58,15 +58,23 @@ func Blank(text string) bool {
 }
 
 // TxControl is a statement that begins or ends an interactive transaction
-// in the CLI: BEGIN [FOR TENANT '<tenant ID>'], COMMIT, or ROLLBACK. The CLI
-// does not send it to the server as SQL.
+// in the CLI: BEGIN [CATALOG | [READ ONLY] [FOR TENANT '<tenant ID>']],
+// COMMIT, or ROLLBACK. The CLI does not send it to the server as SQL.
 type TxControl struct {
 	// Kind is statements.Begin, statements.Commit, or statements.Rollback.
 	Kind statements.Kind
-	// Tenant is the tenant ID of BEGIN FOR TENANT.
-	Tenant string
-	// HasTenant says whether the statement is BEGIN FOR TENANT.
-	HasTenant bool
+	// Catalog says whether the statement is BEGIN CATALOG.
+	Catalog bool
+	// ReadOnly says whether the statement is BEGIN READ ONLY.
+	ReadOnly bool
+	// Tenant is the tenant of BEGIN FOR TENANT, or nil.
+	Tenant *ForTenant
+}
+
+// ForTenant is the tenant that FOR TENANT of BEGIN names.
+type ForTenant struct {
+	// ID is the tenant ID.
+	ID string
 }
 
 // ParseTxControl reads a statement that begins with BEGIN, COMMIT, or
@@ -95,11 +103,22 @@ func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 		return TxControl{}, false, nil
 	}
 	p.advance()
-	if tc.Kind == statements.Begin && p.acceptKeyword("FOR") {
-		if !p.acceptKeyword("TENANT") {
-			p.unexpected("TENANT")
+	if tc.Kind == statements.Begin {
+		switch {
+		case p.acceptKeyword("CATALOG"):
+			tc.Catalog = true
+		case p.acceptKeyword("READ"):
+			if !p.acceptKeyword("ONLY") {
+				p.unexpected("ONLY")
+			}
+			tc.ReadOnly = true
 		}
-		tc.Tenant, tc.HasTenant = p.expect(tString).text, true
+		if !tc.Catalog && p.acceptKeyword("FOR") {
+			if !p.acceptKeyword("TENANT") {
+				p.unexpected("TENANT")
+			}
+			tc.Tenant = &ForTenant{ID: p.expect(tString).text}
+		}
 	}
 	if p.peek().kind == tSemicolon {
 		p.advance()

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -54,6 +55,17 @@ func (d *recordingDB) ExecuteCatalogTx(_ context.Context, req *osmiav1.ExecuteCa
 	sqls := make([]string, len(req.GetStatements()))
 	for i, st := range req.GetStatements() {
 		sqls[i] = st.GetSql()
+		if strings.Contains(sqls[i], "FAIL") {
+			ce := connect.NewError(connect.CodeInvalidArgument, "the statement fails")
+			info := &errdetails.ErrorInfo{Reason: reasons.InvalidRequest.Reason(), Metadata: map[string]string{
+				reasons.MetadataStepIndex.Name(): strconv.Itoa(i),
+				reasons.MetadataSqlOffset.Name(): strconv.Itoa(strings.Index(sqls[i], "FAIL")),
+			}}
+			if det, derr := connectproto.NewErrorDetail(info); derr == nil {
+				ce = ce.WithDetail(det)
+			}
+			return nil, ce
+		}
 	}
 	d.record("ExecuteCatalogTx:" + strings.Join(sqls, " | "))
 	return &osmiav1.ExecuteCatalogTxResponse{Results: make([]*osmiav1.StepResult, len(req.GetStatements()))}, nil
@@ -85,7 +97,14 @@ func (d *recordingDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 		}
 		switch a := msg.GetAction().(type) {
 		case *osmiav1.TransactionRequest_Begin:
-			d.record("Transaction:BEGIN")
+			begin := "Transaction:BEGIN"
+			if a.Begin.GetReadOnly() {
+				begin += " READ ONLY"
+			}
+			if tn := a.Begin.GetTenant(); tn != "" {
+				begin += " FOR TENANT " + tn
+			}
+			d.record(begin)
 			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}); err != nil {
 				return err
 			}
@@ -168,14 +187,14 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 		t.Fatalf("standalone calls = %v, want %v", rec.calls, want)
 	}
 
-	// After a data statement, and in a transaction with a tenant ID, a DDL or
-	// auth statement goes through the Transaction stream, where the server
-	// rejects it.
+	// BEGIN opens the Transaction stream at once. A DDL or auth statement in
+	// it goes through the stream, where the server rejects it, and the
+	// transaction is then aborted.
 	for _, begin := range []string{"BEGIN", "BEGIN FOR TENANT 'tenant_1'"} {
 		for _, script := range [][]string{
 			{begin, "INSERT INTO t (id) VALUES (1)", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
 			{begin, "SELECT * FROM t", "GRANT SELECT ON t TO reader"},
-			{"BEGIN FOR TENANT 'tenant_1'", "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
+			{begin, "CREATE TABLE u (id INT64, PRIMARY KEY (id))"},
 		} {
 			rec.calls = nil
 			last := len(script) - 1
@@ -184,36 +203,36 @@ func TestSessionRoutesEachClassToItsRPCAndAbortsInTransaction(t *testing.T) {
 					t.Fatalf("run %q: %v", sql, err)
 				}
 			}
+			if !strings.HasPrefix(rec.calls[0], "Transaction:BEGIN") {
+				t.Fatalf("script %q: the first call = %q, want the begin of the stream at BEGIN", script, rec.calls[0])
+			}
 			err := s.run(ctx, script[last])
 			se, ok := errors.AsType[*statementError](err)
 			if !ok || !se.aborted {
 				t.Fatalf("script %q: the last statement = %v, want an aborted statementError", script, err)
 			}
-			if s.inTx() {
-				t.Fatalf("script %q: session still inTx after the server rejected its last statement", script)
+			if !s.aborted() {
+				t.Fatalf("script %q: the session is in the state %d after the server rejected its last statement, want txAborted", script, s.tx.state)
 			}
 			if got := rec.calls[len(rec.calls)-1]; got != "Transaction:"+script[last] {
 				t.Fatalf("script %q: the last call = %q, want the statement on the Transaction stream", script, got)
+			}
+			if err := s.run(ctx, "ROLLBACK"); err != nil || s.inTx() {
+				t.Fatalf("script %q: ROLLBACK of the aborted transaction = %v, in a transaction %v", script, err, s.inTx())
 			}
 		}
 	}
 }
 
-// In a transaction without a tenant ID whose first statement is DDL or auth,
-// osmia sql holds the statements and sends them in one ExecuteCatalogTx at
-// COMMIT.
-// A statement that does not parse among them is held too, for the server to
-// report. ROLLBACK sends nothing, and a statement of another class among them ends
-// the transaction at once, before COMMIT, and sends nothing.
-func TestSessionSendsADDLTransactionInOneExecuteCatalogTx(t *testing.T) {
+// BEGIN CATALOG holds the statements, checks each one when it arrives, and
+// sends them in one ExecuteCatalogTx at COMMIT. ROLLBACK sends nothing. A
+// statement that does not parse, a statement of another class, and a nested
+// BEGIN abort the transaction at once, and send nothing. An empty BEGIN
+// CATALOG fails at COMMIT, and --tenant rejects BEGIN CATALOG. The error of
+// COMMIT names the statement at its stepIndex, and the position of its
+// sqlOffset.
+func TestSessionSendsABeginCatalogInOneExecuteCatalogTx(t *testing.T) {
 	s, rec := startRecordingSession(t)
-	t.Cleanup(func() {
-		if s.inTx() {
-			if err := s.abandon(); err != nil {
-				t.Errorf("roll back the open transaction: %v", err)
-			}
-		}
-	})
 	ctx := t.Context()
 	run := func(sqls ...string) {
 		t.Helper()
@@ -224,7 +243,7 @@ func TestSessionSendsADDLTransactionInOneExecuteCatalogTx(t *testing.T) {
 		}
 	}
 
-	run("BEGIN", "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "GRANT SELECT ON a TO reader", "CREATE TABLE b (id INT64, PRIMARY KEY (id))")
+	run("BEGIN CATALOG", "CREATE TABLE a (id INT64, PRIMARY KEY (id))", "GRANT SELECT ON a TO reader", "CREATE TABLE b (id INT64, PRIMARY KEY (id))")
 	if len(rec.calls) != 0 {
 		t.Fatalf("before COMMIT, osmia sql sent %v", rec.calls)
 	}
@@ -238,35 +257,104 @@ func TestSessionSendsADDLTransactionInOneExecuteCatalogTx(t *testing.T) {
 	}
 
 	rec.calls = nil
-	run("BEGIN", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "CREATE TABLE d (id INT64 PRIMARY", "COMMIT")
-	want = []string{"ExecuteCatalogTx:CREATE TABLE c (id INT64, PRIMARY KEY (id)) | CREATE TABLE d (id INT64 PRIMARY"}
-	if !slices.Equal(rec.calls, want) {
-		t.Fatalf("with a statement that does not parse, calls = %v, want %v", rec.calls, want)
+	run("BEGIN CATALOG", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "ROLLBACK")
+	if len(rec.calls) != 0 || s.inTx() {
+		t.Fatalf("ROLLBACK sent %v, in a transaction %v", rec.calls, s.inTx())
 	}
 
-	rec.calls = nil
-	run("BEGIN", "CREATE TABLE c (id INT64, PRIMARY KEY (id))", "ROLLBACK", "BEGIN", "COMMIT")
-	if len(rec.calls) != 0 {
-		t.Fatalf("ROLLBACK and an empty COMMIT sent %v", rec.calls)
+	run("BEGIN CATALOG")
+	err := s.run(ctx, "COMMIT")
+	if _, ok := errors.AsType[*statementError](err); !ok || !strings.Contains(err.Error(), "INVALID_REQUEST") || s.inTx() {
+		t.Fatalf("an empty COMMIT = %v, in a transaction %v, want INVALID_REQUEST and no transaction", err, s.inTx())
 	}
 
 	for _, other := range []string{
 		"INSERT INTO a (id) VALUES (1)",
 		"SELECT * FROM a",
 		"PAUSE CONSUMER c",
+		"START JOB DELETE FROM a",
+		"EXPLAIN SELECT * FROM a",
+		"CREATE TABLE d (id INT64 PRIMARY",
+		"BEGIN",
+		"BEGIN CATALOG",
 	} {
 		rec.calls = nil
-		run("BEGIN", "CREATE TABLE d (id INT64, PRIMARY KEY (id))")
+		run("BEGIN CATALOG", "CREATE TABLE d (id INT64, PRIMARY KEY (id))")
 		err := s.run(ctx, other)
 		se, ok := errors.AsType[*statementError](err)
-		if !ok || !se.aborted {
-			t.Fatalf("run %q after DDL in BEGIN = %v, want an aborted statementError", other, err)
+		if !ok || !se.aborted || !s.aborted() {
+			t.Fatalf("run %q in BEGIN CATALOG = %v, state %d, want an aborted statementError and txAborted", other, err, s.tx.state)
 		}
-		if s.inTx() {
-			t.Fatalf("session still inTx after %q", other)
+		if err := s.run(ctx, "CREATE TABLE e (id INT64, PRIMARY KEY (id))"); err == nil {
+			t.Fatalf("after %q, the aborted transaction took a statement", other)
+		}
+		err = s.run(ctx, "COMMIT")
+		if _, ok := errors.AsType[*statementError](err); !ok || s.inTx() {
+			t.Fatalf("COMMIT of the aborted transaction = %v, in a transaction %v, want an error and no transaction", err, s.inTx())
 		}
 		if len(rec.calls) != 0 {
-			t.Fatalf("the mixed transaction sent %v", rec.calls)
+			t.Fatalf("the aborted transaction after %q sent %v", other, rec.calls)
+		}
+	}
+
+	run("BEGIN CATALOG", "CREATE TABLE f (id INT64, PRIMARY KEY (id))", "CREATE TABLE g (id FAIL, PRIMARY KEY (id))")
+	err = s.run(ctx, "COMMIT")
+	if err == nil || !strings.Contains(err.Error(), "statement 2 (CREATE TABLE g (id FAIL, PRIMARY KEY (id))) at line 1, column 20") || s.inTx() {
+		t.Fatalf("the failed COMMIT = %v, in a transaction %v, want the position of the statement 2", err, s.inTx())
+	}
+
+	s.opts.tenant = "acme:tenant_1"
+	err = s.run(ctx, "BEGIN CATALOG")
+	if _, ok := errors.AsType[*statementError](err); !ok || s.inTx() {
+		t.Fatalf("BEGIN CATALOG with --tenant = %v, in a transaction %v, want an error and no transaction", err, s.inTx())
+	}
+}
+
+// BEGIN [READ ONLY] [FOR TENANT] opens its Transaction stream at once. A
+// statement that fails in it, on the server or on the client, aborts the
+// transaction: the client rolls the stream back at once, and sends no later
+// statement until ROLLBACK or COMMIT ends the transaction.
+func TestSessionBlocksAnAbortedTransaction(t *testing.T) {
+	s, rec := startRecordingSession(t)
+	ctx := t.Context()
+	for _, tc := range []struct{ begin, call string }{
+		{"BEGIN READ ONLY", "Transaction:BEGIN READ ONLY"},
+		{"BEGIN READ ONLY FOR TENANT 'tenant_1'", "Transaction:BEGIN READ ONLY FOR TENANT tenant_1"},
+		{"BEGIN", "Transaction:BEGIN"},
+	} {
+		for _, failing := range []string{"CREATE TABLE u (id INT64, PRIMARY KEY (id))", "COMMIT WORK"} {
+			for _, end := range []string{"ROLLBACK", "COMMIT"} {
+				rec.calls = nil
+				if err := s.run(ctx, tc.begin); err != nil {
+					t.Fatal(err)
+				}
+				if rec.calls[0] != tc.call {
+					t.Fatalf("%s: the first call = %q, want %q", tc.begin, rec.calls[0], tc.call)
+				}
+				if err := s.run(ctx, "SELECT * FROM t"); err != nil {
+					t.Fatal(err)
+				}
+				err := s.run(ctx, failing)
+				if se, ok := errors.AsType[*statementError](err); !ok || !se.aborted || !s.aborted() {
+					t.Fatalf("%s: %q = %v, state %d, want an aborted transaction", tc.begin, failing, err, s.tx.state)
+				}
+				calls := len(rec.calls)
+				if failing == "COMMIT WORK" && rec.calls[calls-1] != "Transaction:ROLLBACK" {
+					t.Fatalf("%s: after a statement that failed on the client, calls = %v, want the rollback of the stream", tc.begin, rec.calls)
+				}
+				for _, sql := range []string{"SELECT * FROM t", "INSERT INTO t (id) VALUES (1)", "BEGIN"} {
+					if err := s.run(ctx, sql); err == nil || !s.aborted() {
+						t.Fatalf("%s: %q in the aborted transaction = %v, want an error", tc.begin, sql, err)
+					}
+				}
+				if len(rec.calls) != calls {
+					t.Fatalf("%s: the aborted transaction sent %v", tc.begin, rec.calls[calls:])
+				}
+				err = s.run(ctx, end)
+				if (end == "ROLLBACK") != (err == nil) || s.inTx() {
+					t.Fatalf("%s: %s of the aborted transaction = %v, in a transaction %v", tc.begin, end, err, s.inTx())
+				}
+			}
 		}
 	}
 }

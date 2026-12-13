@@ -132,17 +132,17 @@ const (
 // key, so the second send runs again and updates no row.
 func purgedKeyRequests() []txOp {
 	key := txOp{method: MethodExecuteTx, tenant: "a", key: "key-p", steps: []Step{
-		{SQL: "UPDATE tn0 SET n = n + ?, w = ? WHERE k = ? RETURNING k, n", Params: []Value{Int64Value(1), StringValue("p"), Int64Value(1)}},
+		{SQL: "UPDATE tn0 SET n = n + $p1, w = $p2 WHERE k = $p3 RETURNING k, n", Params: []Value{Int64Value(1), StringValue("p"), Int64Value(1)}},
 		markerStepIn("a", 3),
 	}}
 	return []txOp{
 		opPurgedKeySetup: scriptRequests()[opSetup],
 		opPurgedKeyRow: {method: MethodExecuteTx, tenant: "a", steps: []Step{
-			{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(1), StringValue("r"), NullValue(), Int64Value(startAmount)}},
+			{SQL: "INSERT INTO tn0 " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(1), StringValue("r"), NullValue(), Int64Value(startAmount)}},
 			markerStepIn("a", 2),
 		}},
 		opPurgedKeyFirst:  key,
-		opPurgedKeyPurge:  {method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("a")}}, markerStepIn("a", 4)}},
+		opPurgedKeyPurge:  {method: MethodExecuteTx, tenant: "a", steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("a")}}, markerStepIn("a", 4)}},
 		opPurgedKeySecond: key,
 	}
 }
@@ -228,8 +228,8 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
 		}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{
-			{SQL: "EMIT INTO " + keepStream + " TYPE ? PAYLOAD ?", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
-			{SQL: "INSERT INTO " + markerTable + " (id) VALUES (?)", Params: []Value{Int64Value(2)}},
+			{SQL: "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(2)}},
 		}},
 	}
 	ops, commits, state := runScript(t, reqs, []Outcome{OK, OK})

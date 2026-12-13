@@ -35,10 +35,10 @@ func alterScriptRequests() []txOp {
 	return []txOp{
 		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, n INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))", "CREATE TABLE x (k INT64, n INT64, PRIMARY KEY (k), INDEX (n))",
 			"CREATE TABLE y (k INT64, p Nullable(INT64), q Nullable(INT64), PRIMARY KEY (k), LINK pl (p) TO x, LINK ql (q) TO x)"),
-		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (1, 10, ?)", Params: []Value{StructValue(Int64Value(1), StringValue("x"))}}, {SQL: "INSERT INTO x (k, n) VALUES (1, 10)"}, {SQL: "INSERT INTO y (k, p, q) VALUES (1, 1, 1)"}, markerStep(2)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (1, 10, $p1)", Params: []Value{StructValue(Int64Value(1), StringValue("x"))}}, {SQL: "INSERT INTO x (k, n) VALUES (1, 10)"}, {SQL: "INSERT INTO y (k, p, q) VALUES (1, 1, 1)"}, markerStep(2)}},
 		ddl(3, "ALTER TABLE t ADD COLUMN c INT64 DEFAULT 5"),
 		ddl(4, "ALTER TABLE t ALTER COLUMN s DROP FIELD a", "ALTER TABLE t ALTER COLUMN s ADD FIELD a Nullable(INT64)"),
-		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (2, 20, ?)", Params: []Value{StructValue(StringValue("y"), Int64Value(7))}}, markerStep(5)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, n, s) VALUES (2, 20, $p1)", Params: []Value{StructValue(StringValue("y"), Int64Value(7))}}, markerStep(5)}},
 		{method: MethodTransaction, steps: []Step{{SQL: "UPDATE t SET n = n + 1 WHERE k = 1"}}, between: &renames, decide: func([]StepResult) ([]Step, bool) {
 			return []Step{markerStep(6)}, false
 		}},
@@ -294,12 +294,12 @@ func partsScriptRequests() []txOp {
 	setDefault := ddl(3, "ALTER TABLE t ALTER COLUMN v SET DEFAULT 'y'")
 	return []txOp{
 		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, v Nullable(STRING) DEFAULT 'x', s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
-		{method: MethodTransaction, steps: []Step{{SQL: "INSERT INTO t (k, v, s) VALUES (1, 'x', ?)", Params: []Value{StructValue(Int64Value(1), StringValue("a"))}}}, between: &setDefault, decide: func([]StepResult) ([]Step, bool) {
+		{method: MethodTransaction, steps: []Step{{SQL: "INSERT INTO t (k, v, s) VALUES (1, 'x', $p1)", Params: []Value{StructValue(Int64Value(1), StringValue("a"))}}}, between: &setDefault, decide: func([]StepResult) ([]Step, bool) {
 			return []Step{markerStep(2)}, false
 		}},
 		ddl(4, "ALTER TABLE t ALTER COLUMN s ADD FIELD c Nullable(INT64)"),
-		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (2, ?)", Params: []Value{StructValue(Int64Value(2), StringValue("b"))}}, markerStep(5)}},
-		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (3, ?)", Params: []Value{StructValue(Int64Value(3), StringValue("c"), NullValue())}}, markerStep(6)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (2, $p1)", Params: []Value{StructValue(Int64Value(2), StringValue("b"))}}, markerStep(5)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (3, $p1)", Params: []Value{StructValue(Int64Value(3), StringValue("c"), NullValue())}}, markerStep(6)}},
 	}
 }
 
@@ -350,7 +350,7 @@ func TestCheckTransactionsFollowsTheChangesOfTheParts(t *testing.T) {
 // changes too.
 func TestCheckTransactionsReportsAWriteWithTheOldDefaultAcrossSetDefault(t *testing.T) {
 	ops, commits, _ := runScript(t, partsScriptRequests(), partsScriptOutcomes)
-	edited := withStep(ops, partsOpAcross, 0, Step{SQL: "INSERT INTO t (k, s) VALUES (1, ?)", Params: ops[partsOpAcross].Request.Steps[0].Params})
+	edited := withStep(ops, partsOpAcross, 0, Step{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: ops[partsOpAcross].Request.Steps[0].Params})
 	checkReports(t, edited, commits, "TX-3", "operation 1", `{"string":"x"}`, `{"string":"y"}`, "and its statements write")
 	edited[partsOpAcross].Request.Straddle = StraddleUsedPartWrite
 	onlineReports(t, CheckOnlineChanges(nil, edited), "TX-3", "operation 1, a Transaction of the kind used_part_write across the change of operation 2, committed")
@@ -365,7 +365,7 @@ func TestCheckTransactionsReportsAWriteWithTheOldDefaultAcrossSetDefault(t *test
 // TYPE_MISMATCH the same way.
 func TestCheckTransactionsReportsATypeMismatchThatNoStateGives(t *testing.T) {
 	ops, commits, _ := runScript(t, partsScriptRequests(), partsScriptOutcomes)
-	fits := Step{SQL: "INSERT INTO t (k, s) VALUES (2, ?)", Params: []Value{StructValue(Int64Value(2), StringValue("b"), NullValue())}}
+	fits := Step{SQL: "INSERT INTO t (k, s) VALUES (2, $p1)", Params: []Value{StructValue(Int64Value(2), StringValue("b"), NullValue())}}
 	edited := withStep(ops, partsOpMismatch, 0, fits)
 	checkReports(t, edited, commits, "TX-4", "operation 4 failed with TYPE_MISMATCH", "on no committed state")
 	edited[partsOpMismatch].Request.Straddle = StraddleUnusedPartWrite
@@ -385,9 +385,9 @@ func lateScriptRequests() []txOp {
 	}
 	return []txOp{
 		ddl(1, createMarkerTable, "CREATE TABLE t (k INT64, s Struct(a INT64, b Nullable(STRING)), PRIMARY KEY (k))"),
-		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, ?)", Params: []Value{StructValue(Int64Value(1), StringValue("a"))}}, markerStep(2)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: []Value{StructValue(Int64Value(1), StringValue("a"))}}, markerStep(2)}},
 		ddl(3, "ALTER TABLE t ALTER COLUMN s ADD FIELD c Nullable(INT64)"),
-		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, ?)", Params: []Value{StructValue(Int64Value(1), StringValue("b"), NullValue())}}, markerStep(4)}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)", Params: []Value{StructValue(Int64Value(1), StringValue("b"), NullValue())}}, markerStep(4)}},
 		ddl(5, "ALTER TABLE t ALTER COLUMN s DROP FIELD a"),
 	}
 }
@@ -542,13 +542,13 @@ func TestCrashTxLoadCoversRowsAndEventsAndOnlineDDL(t *testing.T) {
 func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
 	l := newTxLoad(Seed(1))
 	var (
-		hasCreateDAlty         bool
-		hasBitmapPageStraddle  bool
-		hasDisjointIndexTx     bool
-		hasScannedIndexTx      bool
-		hasTenantUsedPartTx    bool
-		hasTenantUnusedPartTx  bool
-		hasStraddleKeyReplay   bool
+		hasCreateDAlty        bool
+		hasBitmapPageStraddle bool
+		hasDisjointIndexTx    bool
+		hasScannedIndexTx     bool
+		hasTenantUsedPartTx   bool
+		hasTenantUnusedPartTx bool
+		hasStraddleKeyReplay  bool
 	)
 	for _, op := range l.setup {
 		for _, st := range op.steps {
@@ -594,13 +594,13 @@ func TestAlterPlanCoversDataShardPartAndBitmapIndexStraddles(t *testing.T) {
 		}
 	}
 	for name, ok := range map[string]bool{
-		"CREATE TABLE d_alty":             hasCreateDAlty,
-		"bitmapIndexPageStraddle":         hasBitmapPageStraddle,
-		"bitmapIndexDisjointTxStraddle":   hasDisjointIndexTx,
-		"bitmapIndexScannedTxStraddle":    hasScannedIndexTx,
-		"tenantPartStraddle used":         hasTenantUsedPartTx,
-		"tenantPartStraddle unused":       hasTenantUnusedPartTx,
-		"idempotency replay on straddle":  hasStraddleKeyReplay,
+		"CREATE TABLE d_alty":            hasCreateDAlty,
+		"bitmapIndexPageStraddle":        hasBitmapPageStraddle,
+		"bitmapIndexDisjointTxStraddle":  hasDisjointIndexTx,
+		"bitmapIndexScannedTxStraddle":   hasScannedIndexTx,
+		"tenantPartStraddle used":        hasTenantUsedPartTx,
+		"tenantPartStraddle unused":      hasTenantUnusedPartTx,
+		"idempotency replay on straddle": hasStraddleKeyReplay,
 	} {
 		if !ok {
 			t.Errorf("newTxLoad(Seed(1)) missing %s coverage", name)

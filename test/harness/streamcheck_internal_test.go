@@ -78,7 +78,7 @@ func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEve
 
 // emitOfEvent returns the EMIT of the event e to the Stream name.
 func emitOfEvent(name string, e logentry.StreamEvent) Step {
-	return Step{SQL: "EMIT INTO " + name + " TYPE ? PAYLOAD ?", Params: []Value{StringValue(e.Type), BytesValue(e.Payload)}}
+	return Step{SQL: "EMIT INTO " + name + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue(e.Type), BytesValue(e.Payload)}}
 }
 
 // readRow returns the row of the event e in a read of SELECT *.
@@ -282,7 +282,7 @@ func goodStreamHistory(t *testing.T) *streamHistory {
 	read := Step{SQL: "SELECT * FROM ev_keep ORDER BY seq"}
 	h.addOp(MethodQuery, tenantA, OK, &Response{Results: []StepResult{readResult(eventA1, eventA2)}}, read)
 	h.addOp(MethodQuery, "", OK, &Response{Results: []StepResult{readResult(eventA1, event0, eventA2)}}, read)
-	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tenantA)}})
+	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tenantA)}})
 	h.addOp(MethodQuery, "", OK, &Response{Results: []StepResult{readResult(event0)}}, read)
 	h.addOp(MethodExecuteTx, tenantB, OK, &Response{}, emitOfEvent("ev_keep", eventB))
 	h.commits = []streamCommit{

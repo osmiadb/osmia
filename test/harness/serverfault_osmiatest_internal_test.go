@@ -156,7 +156,7 @@ func TestTheLifeOfAClockRunThatHoldsTheStepsServesAfterItsOwnEntries(t *testing.
 	}
 	ops := []txOp{{method: MethodExecuteTx, steps: []Step{{SQL: "CREATE TABLE wide (k INT64, w STRING, PRIMARY KEY (k))"}}}}
 	for k := range rows {
-		ops = append(ops, txOp{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO wide (k, w) VALUES (?, ?)", Params: []Value{Int64Value(int64(k)), StringValue(strings.Repeat("w", 4<<10))}}}})
+		ops = append(ops, txOp{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO wide (k, w) VALUES ($p1, $p2)", Params: []Value{Int64Value(int64(k)), StringValue(strings.Repeat("w", 4<<10))}}}})
 	}
 	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT k FROM wide"}}})
 	rec := &recorder{}

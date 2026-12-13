@@ -177,18 +177,18 @@ func TestNominalTypesAndRetiredRefSyntax(t *testing.T) {
 			} {
 				cl.checkBoth(t, sql, nil, ids, int64Rows(10, 12), false)
 			}
-			cl.checkBoth(t, "SELECT id FROM invoices WHERE customer = ?", []*osmiav1.Value{int64Value(2)}, ids, int64Rows(11), false)
+			cl.checkBoth(t, "SELECT id FROM invoices WHERE customer = $p1", []*osmiav1.Value{int64Value(2)}, ids, int64Rows(11), false)
 			cl.checkBoth(t, "SELECT i.customer_link.id AS c FROM invoices AS i WHERE i.id = 10", nil, []*osmiav1.Column{{Name: "c", Type: "public.customer_id"}}, int64Rows(1), false)
 			cl.checkBoth(t, "SELECT CAST(1 AS customer_id) AS c", nil, []*osmiav1.Column{{Name: "c", Type: "public.customer_id"}}, int64Rows(1), false)
-			cl.checkBoth(t, "SELECT CAST(? AS customer_id) AS c", []*osmiav1.Value{int64Value(2)}, []*osmiav1.Column{{Name: "c", Type: "public.customer_id"}}, int64Rows(2), false)
-			cl.checkBoth(t, "SELECT CAST(? AS Nullable(customer_id)) AS c", []*osmiav1.Value{nullValue()}, []*osmiav1.Column{{Name: "c", Type: "Nullable(public.customer_id)"}}, []*osmiav1.Row{values(nullValue())}, false)
-			cl.checkBoth(t, "SELECT u.cid FROM unnest(?) AS u(cid customer_id)", []*osmiav1.Value{arrayValue(int64Value(1), int64Value(2))}, []*osmiav1.Column{{Name: "cid", Type: "public.customer_id"}}, int64Rows(1, 2), true)
+			cl.checkBoth(t, "SELECT CAST($p1 AS customer_id) AS c", []*osmiav1.Value{int64Value(2)}, []*osmiav1.Column{{Name: "c", Type: "public.customer_id"}}, int64Rows(2), false)
+			cl.checkBoth(t, "SELECT CAST($p1 AS Nullable(customer_id)) AS c", []*osmiav1.Value{nullValue()}, []*osmiav1.Column{{Name: "c", Type: "Nullable(public.customer_id)"}}, []*osmiav1.Row{values(nullValue())}, false)
+			cl.checkBoth(t, "SELECT u.cid FROM unnest($p1) AS u(cid customer_id)", []*osmiav1.Value{arrayValue(int64Value(1), int64Value(2))}, []*osmiav1.Column{{Name: "cid", Type: "public.customer_id"}}, int64Rows(1, 2), true)
 			cl.checkBoth(t, "SELECT customer, count(*) AS n FROM invoices GROUP BY customer", nil,
 				[]*osmiav1.Column{{Name: "customer", Type: "public.customer_id"}, {Name: "n", Type: "INT64"}},
 				[]*osmiav1.Row{values(int64Value(1), int64Value(2)), values(int64Value(2), int64Value(1))}, false)
 			cl.checkBoth(t, "SELECT DISTINCT customer FROM invoices", nil, []*osmiav1.Column{{Name: "customer", Type: "public.customer_id"}}, int64Rows(1, 2), false)
 			cl.batch(t,
-				sqlStep("UPDATE invoices SET customer = ? WHERE id = 10", int64Value(2)),
+				sqlStep("UPDATE invoices SET customer = $p1 WHERE id = 10", int64Value(2)),
 				sqlStep("INSERT INTO invoices (id, customer, note) SELECT CAST(CAST(c.id AS INT64) + 100 AS invoice_id), c.id, NULL FROM customers AS c"),
 				sqlStep("UPDATE invoices SET customer = (SELECT c.id FROM customers AS c WHERE c.name = 'b') WHERE id = 12"),
 			)

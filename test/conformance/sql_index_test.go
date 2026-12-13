@@ -164,15 +164,15 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 				sqlStep("CREATE TABLE arrs (id INT64, tags Array(STRING), PRIMARY KEY (id), INDEX (tags))"),
 			)
 			atLen := probeMaxSize(t, "string index entry key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
-				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
-					sqlStep("INSERT INTO strs (id, s) VALUES (99, ?)", stringValue(strings.Repeat("p", n))),
+				_, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO strs (id, s) VALUES (99, $p1)", stringValue(strings.Repeat("p", n))),
 					sqlStep("DELETE FROM strs WHERE id = 99"),
 				}})
 				return err == nil
 			})
 			arrAtLen := probeMaxSize(t, "array index entry key", keyMaxBytes-128, keyMaxBytes, func(n int) bool {
-				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
-					sqlStep("INSERT INTO arrs (id, tags) VALUES (99, ARRAY[?])", stringValue(strings.Repeat("p", n))),
+				_, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
+					sqlStep("INSERT INTO arrs (id, tags) VALUES (99, ARRAY[$p1])", stringValue(strings.Repeat("p", n))),
 					sqlStep("DELETE FROM arrs WHERE id = 99"),
 				}})
 				return err == nil
@@ -182,12 +182,12 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 			arrAt := strings.Repeat("m", arrAtLen)
 			arrOver := arrAt + "m"
 
-			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (1, ?)", stringValue(at)))
-			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (2, 'b')"), sqlStep("UPDATE strs SET s = ? WHERE id = 2", stringValue(at[1:]+"c")))
+			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (1, $p1)", stringValue(at)))
+			cl.batch(t, sqlStep("INSERT INTO strs (id, s) VALUES (2, 'b')"), sqlStep("UPDATE strs SET s = $p1 WHERE id = 2", stringValue(at[1:]+"c")))
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			cl.fails(t, invalid, sqlStep("INSERT INTO strs (id, s) VALUES (4, ?)", stringValue(over)))
-			cl.fails(t, invalid, sqlStep("INSERT INTO strs (id, s) VALUES (3, 'z')"), sqlStep("UPDATE strs SET s = ? WHERE id = 1", stringValue(over)))
-			cl.fails(t, invalid, sqlStep("INSERT INTO late (id, s) VALUES (1, ?)", stringValue(over)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO strs (id, s) VALUES (4, $p1)", stringValue(over)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO strs (id, s) VALUES (3, 'z')"), sqlStep("UPDATE strs SET s = $p1 WHERE id = 1", stringValue(over)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO late (id, s) VALUES (1, $p1)", stringValue(over)))
 			if r := cl.batch(t, sqlStep("SELECT id FROM strs"))[0]; r.GetCount() != 2 {
 				t.Errorf("SELECT after the failed batches has the count %d, want 2", r.GetCount())
 			}
@@ -195,10 +195,10 @@ func TestAnIndexEntryOverTheLimitOfAKeyFails(t *testing.T) {
 				t.Errorf("SELECT of late after failed INSERT has the count %d, want 0", r.GetCount())
 			}
 			// Array(STRING) multi-valued index key boundary: 4096 B accepted, 4097 B rejected.
-			cl.batch(t, sqlStep("INSERT INTO arrs (id, tags) VALUES (1, ARRAY[?])", stringValue(arrAt)))
-			cl.fails(t, invalid, sqlStep("INSERT INTO arrs (id, tags) VALUES (2, ARRAY[?])", stringValue(arrOver)))
-			cl.fails(t, invalid, sqlStep("UPDATE arrs SET tags = ARRAY[?] WHERE id = 1", stringValue(arrOver)))
-			cl.checkBoth(t, "SELECT id FROM arrs WHERE has(tags, ?)", []*osmiav1.Value{stringValue(arrAt)}, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(1))}, true)
+			cl.batch(t, sqlStep("INSERT INTO arrs (id, tags) VALUES (1, ARRAY[$p1])", stringValue(arrAt)))
+			cl.fails(t, invalid, sqlStep("INSERT INTO arrs (id, tags) VALUES (2, ARRAY[$p1])", stringValue(arrOver)))
+			cl.fails(t, invalid, sqlStep("UPDATE arrs SET tags = ARRAY[$p1] WHERE id = 1", stringValue(arrOver)))
+			cl.checkBoth(t, "SELECT id FROM arrs WHERE has(tags, $p1)", []*osmiav1.Value{stringValue(arrAt)}, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(1))}, true)
 		},
 	})
 }
@@ -215,8 +215,7 @@ func TestTheWritesOfIndexesCountInTheLimitOfATransaction(t *testing.T) {
 		req := &osmiav1.ExecuteTxRequest{}
 		for off := 0; off < count; off += rowsPerStep {
 			n := min(rowsPerStep, count-off)
-			sql := fmt.Sprintf("INSERT INTO %s (id, s0, s1, s2, s3) VALUES (?, ?, ?, ?, ?)", table) +
-				strings.Repeat(", (?, ?, ?, ?, ?)", n-1)
+			sql := fmt.Sprintf("INSERT INTO %s (id, s0, s1, s2, s3) VALUES ", table) + tuples(n, 5)
 			params := make([]*osmiav1.Value, 0, n*5)
 			for i := range n {
 				idx := off + i
@@ -226,7 +225,7 @@ func TestTheWritesOfIndexesCountInTheLimitOfATransaction(t *testing.T) {
 					stringValue(v+"0"), stringValue(v+"1"), stringValue(v+"2"), stringValue(v+"3"),
 				)
 			}
-			req.Statements = append(req.Statements, sqlStep(sql, params...))
+			req.Steps = append(req.Steps, sqlStep(sql, params...))
 		}
 		return req
 	}

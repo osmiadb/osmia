@@ -14,29 +14,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// checkParamCount fails with INVALID_REQUEST when the request does not provide
-// one value for each '?' placeholder in the statement.
-func checkParamCount(got, want int) error {
-	if got != want {
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement has %d parameters, and the request sends %d values", want, got))
-	}
-	return nil
-}
-
-// validateParams validates the runtime parameter values params against the
-// statically inferred parameter specifications specs.
-func validateParams(params []types.Value, specs []bind.ParamSpec) error {
-	if err := checkParamCount(len(params), len(specs)); err != nil {
-		return err
-	}
-	for i, v := range params {
-		if err := validateParam(v, specs[i]); err != nil {
-			return ofParameter(err, i)
-		}
-	}
-	return nil
-}
-
 // ParamMap holds the named parameters of a request: the slot of each
 // '$<name>' that the request sends, by its name.
 type ParamMap map[string]bind.ParamSlot
@@ -52,22 +29,12 @@ type ParamMap map[string]bind.ParamSlot
 // depend on the order of the map, and the values in the order of t. The
 // errors name the parameters, and never hold their values.
 func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
-	ids := make(map[string]int, len(t))
-	for id, e := range t {
-		ids[e.Name] = id
+	ids := make(map[string]struct{}, len(t))
+	for _, e := range t {
+		ids[e.Name] = struct{}{}
 	}
-	for _, name := range slices.Sorted(maps.Keys(m)) {
-		if err := types.CheckName("parameter", name); err != nil {
-			return nil, err
-		}
-		if _, ok := ids[name]; !ok {
-			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s, and the statement has no parameter $%s", name, name))
-		}
-		if slot := m[name]; slot.State == bind.ParamValue && slot.Value.IsNull() {
-			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
-			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s with no value; send null_value for NULL, or leave the parameter out", name))
-		}
+	if err := checkParamKeys(m, ids); err != nil {
+		return nil, err
 	}
 	values := make([]types.Value, len(t))
 	for id, e := range t {
@@ -89,6 +56,55 @@ func namedParams(m ParamMap, t bind.ParamTable) ([]types.Value, error) {
 		}
 	}
 	return values, nil
+}
+
+// checkParamKeys checks the names of the named parameters m of a request
+// against the names of the parameters of its statement, in the UTF-8 byte
+// order of the names of m. A name that breaks the rule of the names of
+// objects fails with INVALID_VALUE. A name that the statement does not have,
+// and a slot with the state ParamValue and no value, fail with
+// INVALID_REQUEST.
+func checkParamKeys(m ParamMap, names map[string]struct{}) error {
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		if err := types.CheckName("parameter", name); err != nil {
+			return err
+		}
+		if _, ok := names[name]; !ok {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s, and the statement has no parameter $%s", name, name))
+		}
+		if slot := m[name]; slot.State == bind.ParamValue && slot.Value.IsNull() {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request sends the parameter %s with no value; send null_value for NULL, or leave the parameter out", name))
+		}
+	}
+	return nil
+}
+
+// checkParamNames checks the named parameters m of a request against the
+// names of the parameters of its statement, as namedParams does, without
+// their types, for a statement that this server does not bind. A name of
+// the statement that breaks the rule of the names of objects fails with
+// INVALID_VALUE, as bind fails. Each parameter of such a statement is
+// required.
+func checkParamNames(m ParamMap, names []string) error {
+	set := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		if err := types.CheckName("parameter", n); err != nil {
+			return err
+		}
+		set[n] = struct{}{}
+	}
+	if err := checkParamKeys(m, set); err != nil {
+		return err
+	}
+	for _, n := range names {
+		if m[n].State == bind.ParamOmitted {
+			//msgcheck:allow the name of a parameter follows the rule of the names of objects, which an error can hold
+			return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the request does not send the parameter %s, which the statement requires", n))
+		}
+	}
+	return nil
 }
 
 // withinParameter returns err, an error of the value of the parameter
@@ -233,15 +249,4 @@ func withinPart(err error, place string) error {
 	}
 	//msgcheck:allow place names a part of a composite value by position or field name
 	return e.Within(place)
-}
-
-// ofParameter returns err, an error of the value of the parameter at the
-// index i, with the number of the parameter in front of its message. It
-// keeps the reason and the metadata of err.
-func ofParameter(err error, i int) error {
-	var e *dberr.Error
-	if !errors.As(err, &e) {
-		return err
-	}
-	return e.Within(fmt.Sprintf("the parameter %d", i+1))
 }

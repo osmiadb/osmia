@@ -491,7 +491,7 @@ func TestCrossLinkExplainOrderingAndConflictParity(t *testing.T) {
 				sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"),
 			)
 
-			const qSQL = "SELECT t.id, t.project.tier FROM tasks AS t WHERE t.bucket = ? AND t.project.status = ?"
+			const qSQL = "SELECT t.id, t.project.tier FROM tasks AS t WHERE t.bucket = $p1 AND t.project.status = $p2"
 			wantExplain := []*osmiav1.Row{
 				// Base table tasks: INDEX bucket (bucket), INDEX project_id (project_id) in UTF-8 byte order.
 				keyReadAs("t", "tasks", "INDEX", "bucket", "bucket"),

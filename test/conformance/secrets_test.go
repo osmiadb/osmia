@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"testing"
-	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -13,7 +12,6 @@ import (
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // The tests in this file give the server secrets and data values, as marker
@@ -152,33 +150,31 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 				{Kind: &osmiav1.Value_StringValue{StringValue: markerParameter}},
 				{Kind: &osmiav1.Value_BytesValue{BytesValue: []byte(markerPayload)}},
 			}
-			ack := &osmiav1.Settlement_Ack{Ack: &osmiav1.Ack{}}
 
 			if o := cl.getServerInfo(t); o.code != 0 {
 				t.Errorf("GetServerInfo with an Authorization header = %v, want a response", o)
 			}
-			txRes, txErr := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
+			txRes, txErr := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: markerIdempotencyKey,
-				Statements:     []*osmiav1.SqlStep{{Sql: sql, Params: params}},
-				Emits: []*osmiav1.EmitMutation{{
-					Stream:      "orders",
-					Type:        "order_created",
-					Headers:     map[string]string{"source": markerHeaderValue},
-					Payload:     []byte(markerPayload),
-					Visibility:  &osmiav1.EmitMutation_VisibleAfter{VisibleAfter: durationpb.New(time.Minute)},
-					Name:        markerEventName,
-					OrderingKey: markerOrderingKey,
-				}},
-				Settlements: []*osmiav1.Settlement{{Receipt: markerReceipt, Action: ack}},
+				Steps: []*osmiav1.SqlStep{
+					{Sql: sql, Params: paramsOf(params...)},
+					sqlStep("EMIT INTO orders TYPE 'order_created' ORDERING KEY $p1 HEADERS MAP['source' => $p2] PAYLOAD $p3 VISIBLE AFTER INTERVAL '1 minute' NAMED $p4",
+						stringValue(markerOrderingKey), stringValue(markerHeaderValue), bytesValue([]byte(markerPayload)...), stringValue(markerEventName)),
+					sqlStep("ACK $p1", stringValue(markerReceipt)),
+				},
 			})
+			jobRes, jobErr := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM public.users WHERE email = $p1", Params: paramsOf(params[0])})
+			jobControlRes, jobControlErr := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB $p1", Params: paramsOf(params[0])})
 			settleRes, settleErr := cl.db.Settle(t.Context(), &osmiav1.SettleRequest{
 				Actions: []*osmiav1.SettleAction{{Receipt: markerReceipt, Action: &osmiav1.SettleAction_Ack{Ack: &osmiav1.Ack{}}}},
 			})
-			controlRes, controlErr := cl.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: sql, Params: params})
+			controlRes, controlErr := cl.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: sql, Params: paramsOf(params...)})
 			bad := secretsClient(t, s, c.entryPoint, header, secretsMalformedBodies[c.entryPoint])
 			infoRes, infoErr := bad.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
 			for _, o := range []outcome{
 				secretsCall(t, "ExecuteTx", txRes, txErr),
+				secretsCall(t, "StartJob", jobRes, jobErr),
+				secretsCall(t, "ControlJob", jobControlRes, jobControlErr),
 				secretsCall(t, "Control", controlRes, controlErr),
 				secretsCall(t, "GetServerInfo", infoRes, infoErr),
 			} {

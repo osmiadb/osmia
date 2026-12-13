@@ -317,26 +317,25 @@ func (l *typeLoad) insertSteps(r *rand.Rand) []Step {
 // value for each column of t.
 func insertStep(t typeTable, rows [][]Value) Step {
 	names := make([]string, len(t.columns))
-	marks := make([]string, len(t.columns))
 	for i, c := range t.columns {
-		names[i], marks[i] = c.name, "?"
+		names[i] = c.name
 	}
-	tuple := "(" + strings.Join(marks, ", ") + ")"
 	tuples := make([]string, len(rows))
 	var params []Value
 	for i, row := range rows {
-		tuples[i] = tuple
+		tuples[i] = "(" + paramMarks(len(params), len(t.columns)) + ")"
 		params = append(params, row...)
 	}
 	return Step{SQL: "INSERT INTO " + t.name + " (" + strings.Join(names, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
 }
 
 // keyCondition returns the condition that names the row of t with the key
-// key, with its parameters.
-func keyCondition(t typeTable, key []Value) (string, []Value) {
+// key, with its parameters, which are at the index from on of the Params of
+// its statement.
+func keyCondition(t typeTable, key []Value, from int) (string, []Value) {
 	terms := make([]string, len(t.key))
 	for i, pos := range t.key {
-		terms[i] = t.columns[pos].name + " = ?"
+		terms[i] = t.columns[pos].name + " = " + mark(from+i)
 	}
 	return strings.Join(terms, " AND "), key
 }
@@ -408,20 +407,21 @@ func (p *planner) typeWrite(rng *rand.Rand) Step {
 	case k < 50:
 		return p.typeInsert(rng, t)
 	case k < 90:
-		cond, params := keyCondition(t, g.sameKey(t, key))
 		if t.name == tyTable {
 			var sets []string
 			var values []Value
 			for _, i := range rng.Perm(len(t.columns) - 1)[:1+rng.IntN(4)] {
 				c := t.columns[i+1]
-				sets = append(sets, c.name+" = ?")
+				sets = append(sets, c.name+" = "+mark(len(values)))
 				values = append(values, g.value(c.typ, 0))
 			}
+			cond, params := keyCondition(t, g.sameKey(t, key), len(values))
 			return Step{SQL: "UPDATE " + t.name + " SET " + strings.Join(sets, ", ") + " WHERE " + cond, Params: append(values, params...)}
 		}
-		return Step{SQL: "UPDATE " + t.name + " SET v = v + ? WHERE " + cond, Params: append([]Value{Int64Value(int64(rng.IntN(21) - 10))}, params...)}
+		cond, params := keyCondition(t, g.sameKey(t, key), 1)
+		return Step{SQL: "UPDATE " + t.name + " SET v = v + $p1 WHERE " + cond, Params: append([]Value{Int64Value(int64(rng.IntN(21) - 10))}, params...)}
 	}
-	cond, params := keyCondition(t, g.sameKey(t, key))
+	cond, params := keyCondition(t, g.sameKey(t, key), 0)
 	return Step{SQL: "DELETE FROM " + t.name + " WHERE " + cond, Params: params}
 }
 
@@ -484,7 +484,7 @@ func (p *planner) typeRead(rng *rand.Rand) Step {
 		return Step{SQL: "SELECT * FROM " + t.name + order}
 	case k < 40:
 		hot := l.hot[t.name]
-		cond, params := keyCondition(t, g.sameKey(t, hot[rng.IntN(len(hot))]))
+		cond, params := keyCondition(t, g.sameKey(t, hot[rng.IntN(len(hot))]), 0)
 		return Step{SQL: "SELECT * FROM " + t.name + " WHERE " + cond + order, Params: params}
 	}
 	lo, hi := g.bound(first.typ), g.bound(first.typ)
@@ -497,7 +497,7 @@ func (p *planner) typeRead(rng *rand.Rand) Step {
 		}
 	}
 	ops := [][2]string{{">=", "<"}, {">", "<="}, {">=", "<="}}[rng.IntN(3)]
-	return Step{SQL: "SELECT * FROM " + t.name + " WHERE " + first.name + " " + ops[0] + " ? AND " + first.name + " " + ops[1] + " ?" + order, Params: []Value{lo, hi}}
+	return Step{SQL: "SELECT * FROM " + t.name + " WHERE " + first.name + " " + ops[0] + " $p1 AND " + first.name + " " + ops[1] + " $p2" + order, Params: []Value{lo, hi}}
 }
 
 // finalReads returns the requests that read every table of the types after

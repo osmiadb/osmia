@@ -37,39 +37,36 @@ func actionClass(a syntax.AlterAction) (alterClass, bool) {
 	return immediate, true
 }
 
-// checkAlterClass checks the action of s, of the class class, against IN
-// BACKGROUND and the table of a. Only an action that processes the rows of
-// a table that existed before the transaction runs in a job, and has IN
-// BACKGROUND; IN BACKGROUND anywhere else fails with INVALID_REQUEST. A
-// table that the transaction created has no rows, so each action on it
-// applies at once. This server runs no job, so an action in a
-// job fails with UNIMPLEMENTED.
+// checkAlterClass checks the action of s, of the class class, against
+// START JOB and the table of a. Only an action that processes the rows of a
+// table that existed before the transaction runs in a job, which START JOB
+// registers; START JOB of any other action fails with INVALID_REQUEST, and
+// so does such an action without START JOB. A table that the transaction
+// created has no rows, so each action on it applies at once. This server
+// runs no job, so an action in a job fails with UNIMPLEMENTED.
 //
 // It reads whether the table existed from the snapshot of the transaction,
-// which the transaction does not read, only when the class or IN
-// BACKGROUND needs it.
+// which the transaction does not read, only when the class or START JOB
+// needs it.
 func (b *binder) checkAlterClass(s *syntax.AlterTable, a *AlterTable, class alterClass) error {
 	what := "ALTER TABLE ... " + s.Action.String()
-	if class == immediate && !s.InBackground {
+	if class == immediate && !b.job {
 		return nil
 	}
 	if class == immediate {
 		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s changes the definition alone and takes no IN BACKGROUND; remove IN BACKGROUND", what, a.Full))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s changes the definition alone and runs in no job; send it without START JOB with ExecuteCatalogTx", what, a.Full))
 	}
 	_, existed, err := b.catalog.Snapshot.Descriptor(a.Old.ID)
 	if err != nil {
 		return err
 	}
 	switch {
-	case !existed && s.InBackground:
-		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s, which this transaction created, applies at once and takes no IN BACKGROUND; remove IN BACKGROUND", what, a.Full))
 	case !existed:
 		return nil
-	case !s.InBackground:
+	case !b.job:
 		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
-		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s processes the rows of the table in a job; add IN BACKGROUND", what, a.Full))
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s processes the rows of the table in a job; send it as START JOB ALTER TABLE with StartJob", what, a.Full))
 	}
-	return notBuilt("this server does not run the job of " + what + " IN BACKGROUND")
+	return notBuilt("this server does not run the job of START JOB " + what)
 }

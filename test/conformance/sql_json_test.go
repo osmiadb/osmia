@@ -129,7 +129,7 @@ func TestJSONReadsTheValueAtAPath(t *testing.T) {
 				{"json_exists(doc, p)", nBool, null},
 			})
 			checkJSONItems(t, cl, "", []*osmiav1.Value{jsonValue(`{"k":[1]}`), stringValue("$.k[0]")}, []jsonItem{
-				{"json_value(?, ?)", nString, stringValue("1")},
+				{"json_value($p1, $p2)", nString, stringValue("1")},
 				{`json_exists(JSON '{"k":1}', '$.k')`, "BOOL", yes},
 				{`json_exists('{"k":1}', '$.j')`, "BOOL", no},
 				{"json_value(NULL, '$')", nString, null},
@@ -143,7 +143,7 @@ func TestJSONReadsTheValueAtAPath(t *testing.T) {
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep(createJSONDocs))
-		admin.batch(t, sqlStep("INSERT INTO jdocs (id, doc, p) VALUES (1, ?, '$.a.b[1].c'), (2, NULL, NULL)", jsonValue(jsonDoc)))
+		admin.batch(t, sqlStep("INSERT INTO jdocs (id, doc, p) VALUES (1, $p1, '$.a.b[1].c'), (2, NULL, NULL)", jsonValue(jsonDoc)))
 	})
 }
 
@@ -161,7 +161,7 @@ func TestJSONBuildsAndChangesDocuments(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createJSONDocs))
-			cl.batch(t, sqlStep("INSERT INTO jdocs (id, doc, p) VALUES (1, ?, NULL), (2, NULL, NULL)", jsonValue(`{"items":[{"n":1,"sku":"x"},{"sku":"y"}]}`)))
+			cl.batch(t, sqlStep("INSERT INTO jdocs (id, doc, p) VALUES (1, $p1, NULL), (2, NULL, NULL)", jsonValue(`{"items":[{"n":1,"sku":"x"},{"sku":"y"}]}`)))
 			yes, no, null := boolValue(true), boolValue(false), nullValue()
 			checkJSONItems(t, cl, "", nil, []jsonItem{
 				// json_object puts the keys in their order, and a NULL value
@@ -253,7 +253,7 @@ func TestJSONErrors(t *testing.T) {
 				"$.1a", "$.é", "$.a-b", "$.", "$[", "$[]", "$[-1]", "$[1", "$[1.0]",
 				`$."a`, `$."\x"`, `$."\ud800"`,
 			} {
-				for _, call := range []string{"json_value(doc, ?)", "json_query(doc, ?)", "json_exists(doc, ?)", "json_set(doc, ?, 1)", "json_remove(doc, ?)"} {
+				for _, call := range []string{"json_value(doc, $p1)", "json_query(doc, $p1)", "json_exists(doc, $p1)", "json_set(doc, $p1, 1)", "json_remove(doc, $p1)"} {
 					cl.fails(t, invalid, update, sqlStep("SELECT "+call+" AS v FROM jdocs", stringValue(path)))
 				}
 			}
@@ -275,13 +275,13 @@ func TestJSONErrors(t *testing.T) {
 				// json_remove of $ alone.
 				"SELECT json_remove(doc, '$') AS v FROM jdocs",
 				// The nesting of a built value.
-				"SELECT json_array(CAST(? AS JSON)) AS v",
-				"SELECT json_object('k', CAST(? AS JSON)) AS v",
-				"SELECT json_set(JSON '{}', '$.a.b', CAST(? AS JSON)) AS v",
+				"SELECT json_array(CAST($p1 AS JSON)) AS v",
+				"SELECT json_object('k', CAST($p1 AS JSON)) AS v",
+				"SELECT json_set(JSON '{}', '$.a.b', CAST($p1 AS JSON)) AS v",
 			} {
 				deep := jsonValue(strings.Repeat("[", 100) + strings.Repeat("]", 100))
 				var params []*osmiav1.Value
-				if strings.Contains(sql, "?") {
+				if strings.Contains(sql, "$p1") {
 					params = append(params, deep)
 				}
 				cl.fails(t, invalid, update, sqlStep(sql, params...))
@@ -290,9 +290,9 @@ func TestJSONErrors(t *testing.T) {
 			big := stringValue(strings.Repeat("x", 11<<20))
 			sizeLimit := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "computed_value"}}
 			for _, sql := range []string{
-				"SELECT json_array(CAST(? AS STRING), CAST(? AS STRING), CAST(? AS STRING)) AS v",
-				"SELECT json_object('a', CAST(? AS STRING), 'b', CAST(? AS STRING), 'c', CAST(? AS STRING)) AS v",
-				"SELECT json_set(json_object('a', CAST(? AS STRING), 'b', CAST(? AS STRING)), '$.c', CAST(? AS STRING)) AS v",
+				"SELECT json_array(CAST($p1 AS STRING), CAST($p2 AS STRING), CAST($p3 AS STRING)) AS v",
+				"SELECT json_object('a', CAST($p1 AS STRING), 'b', CAST($p2 AS STRING), 'c', CAST($p3 AS STRING)) AS v",
+				"SELECT json_set(json_object('a', CAST($p1 AS STRING), 'b', CAST($p2 AS STRING)), '$.c', CAST($p3 AS STRING)) AS v",
 			} {
 				cl.fails(t, sizeLimit, update, sqlStep(sql, big, big, big))
 			}

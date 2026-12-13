@@ -94,9 +94,9 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 		}{
 			{sqlStep("SEEK CONSUMER w TO EARLIEST"), []string{"e1", "e2", "e3"}},
 			{sqlStep("SEEK CONSUMER w TO LATEST"), nil},
-			{sqlStep("SEEK CONSUMER w TO TIMESTAMP ?", e2[0]), []string{"e2", "e3"}},
+			{sqlStep("SEEK CONSUMER w TO TIMESTAMP $p1", e2[0]), []string{"e2", "e3"}},
 			{sqlStep("SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '1 hour'"), []string{"e1", "e2", "e3"}},
-			{sqlStep("SEEK CONSUMER w TO SEQ ?", e2[1]), []string{"e2", "e3"}},
+			{sqlStep("SEEK CONSUMER w TO SEQ $p1", e2[1]), []string{"e2", "e3"}},
 			{sqlStep("SEEK CONSUMER public.w TO SEQ 0"), []string{"e1", "e2", "e3"}},
 		} {
 			cl.emitIn(t, "", s.step)
@@ -113,11 +113,11 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 			return timestampValue(ts.Unix(), int32(ts.Nanosecond()))
 		}
 		cl.emitIn(t, "",
-			sqlStep("EMIT INTO jobs TYPE 's1' PAYLOAD X'' VISIBLE AT ?", at(-30*time.Minute)),
-			sqlStep("SEEK CONSUMER w TO TIMESTAMP ?", at(0)),
+			sqlStep("EMIT INTO jobs TYPE 's1' PAYLOAD X'' VISIBLE AT $p1", at(-30*time.Minute)),
+			sqlStep("SEEK CONSUMER w TO TIMESTAMP $p1", at(0)),
 			emitStep("n1"),
 		)
-		cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'f1' PAYLOAD X'' VISIBLE AT ?", at(0)))
+		cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'f1' PAYLOAD X'' VISIBLE AT $p1", at(0)))
 		w.take(t)
 		advance(2 * time.Hour)
 		cl.emitIn(t, "", emitStep("n2"))
@@ -163,7 +163,7 @@ func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 			ackAction(a1), nakAction(a1, nil, "x"), termAction(a1, "x"), extendAction(a1),
 		), "RECEIPT_INVALID")
 		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
-		for _, sql := range []string{"ACK ?", "NAK ?", "TERM ?"} {
+		for _, sql := range []string{"ACK $p1", "NAK $p1", "TERM $p1"} {
 			checkFailure(t, sql+" in a transaction of a receipt from before the SEEK", cl.executeTx(t, inTenant("acme", sqlStep(sql, stringValue(a1)))), stale)
 		}
 		again := w.take(t, "a1")[0]
@@ -258,8 +258,8 @@ func TestASeekAndTheResetOfATableCommitTogether(t *testing.T) {
 			t.Helper()
 			for _, m := range w.take(t, "book", "pen", "book") {
 				cl.emitIn(t, "",
-					sqlStep("INSERT INTO totals (kind, n) VALUES (?, 1) ON CONFLICT (kind) DO UPDATE SET n = totals.n + 1", stringValue(m.GetType())),
-					sqlStep("ACK ?", stringValue(m.GetReceipt())),
+					sqlStep("INSERT INTO totals (kind, n) VALUES ($p1, 1) ON CONFLICT (kind) DO UPDATE SET n = totals.n + 1", stringValue(m.GetType())),
+					sqlStep("ACK $p1", stringValue(m.GetReceipt())),
 				)
 			}
 		}
@@ -312,8 +312,8 @@ func TestTheStatementOfASeekChecksItsParts(t *testing.T) {
 		cl.fails(t, mismatch("29"), sqlStep("SEEK CONSUMER w TO TIMESTAMP 1"))
 		cl.fails(t, mismatch("23"), sqlStep("SEEK CONSUMER w TO SEQ 'x'"))
 		nullPlace := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-		cl.fails(t, nullPlace, sqlStep("SEEK CONSUMER w TO TIMESTAMP ?", nullValue()))
+		cl.fails(t, nullPlace, sqlStep("SEEK CONSUMER w TO TIMESTAMP $p1", nullValue()))
 		cl.fails(t, nullPlace, sqlStep("SEEK CONSUMER w TO SEQ NULL"))
-		cl.fails(t, failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}, sqlStep("SEEK CONSUMER w TO SEQ CAST(? AS INT64)", int64Value(-1)))
+		cl.fails(t, failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}, sqlStep("SEEK CONSUMER w TO SEQ CAST($p1 AS INT64)", int64Value(-1)))
 	}))
 }

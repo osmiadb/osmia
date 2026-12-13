@@ -120,7 +120,7 @@ func TestCountTxScenesCountsTheScenesOfTenants(t *testing.T) {
 	)
 	// purge returns a batch without a tenant ID that purges the tenant tn.
 	purge := func(w, invoked, ended int, tn string) Op {
-		op := txOpOf(w, 0, invoked, ended, OK, "", "PURGE TENANT ?", marker)
+		op := txOpOf(w, 0, invoked, ended, OK, "", "PURGE TENANT $p1", marker)
 		op.Request.Steps[0].Params = []Value{StringValue(tn)}
 		return op
 	}

@@ -1,0 +1,33 @@
+package bind
+
+import (
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+)
+
+// START JOB binds the DML statement that it registers with the rules of a
+// statement of a job, and fails where the statement fails to bind. A
+// statement that binds fails with UNIMPLEMENTED, as this server runs no
+// job. EXPLAIN takes START JOB of a DML statement, and not of ALTER TABLE.
+func TestStartJobBindsItsStatement(t *testing.T) {
+	cat := paramCatalog(t)
+	for _, c := range []struct {
+		sql  string
+		want reasons.Error
+	}{
+		{"START JOB UPDATE t SET s = $s WHERE id = $id", reasons.Unimplemented},
+		{"START JOB CROSS TENANT UPDATE t SET s = 'x'", reasons.Unimplemented},
+		{"START JOB DELETE FROM t WHERE id < $id", reasons.Unimplemented},
+		{"START JOB INSERT INTO t (id) SELECT id + 100 FROM t", reasons.Unimplemented},
+		{"START JOB INSERT INTO t (id) VALUES (1)", reasons.InvalidRequest},
+		{"START JOB INSERT INTO t (id) SELECT u.id FROM unnest($ids) AS u(id)", reasons.InvalidRequest},
+		{"START JOB UPDATE missing SET s = 'x'", reasons.ObjectNotFound},
+		{"EXPLAIN START JOB DELETE FROM t WHERE id < $id", reasons.Unimplemented},
+		{"EXPLAIN START JOB ALTER TABLE t ADD INDEX (s)", reasons.InvalidRequest},
+	} {
+		if _, err := bindInBound(t, c.sql, cat, cat); reasonOf(err) != c.want {
+			t.Errorf("bind %q = %v, want %v", c.sql, err, c.want.Reason())
+		}
+	}
+}

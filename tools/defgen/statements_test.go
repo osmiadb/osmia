@@ -18,9 +18,9 @@ func TestGeneratesAHandlerForEachStatement(t *testing.T) {
 	src := string(want["internal/gen/defs/statements/zz_generated.go"])
 	for _, line := range []string{
 		"\t// KillSession returns what handles KILL SESSION.\n\tKillSession(k Kind) H\n",
-		"\tt.h[46] = impl.KillSession(KillSession)\n\tt.h[47] = impl.Begin(Begin)\n",
-		"= Kind{46} // KILL SESSION\n",
-		"\t{name: \"KILL SESSION\", class: Class{6}, hasCount: false},\n",
+		"\tt.h[47] = impl.KillSession(KillSession)\n\tt.h[48] = impl.Begin(Begin)\n",
+		"= Kind{47} // KILL SESSION\n",
+		"\t{name: \"KILL SESSION\", class: Class{8}, hasCount: false},\n",
 		"\t{name: \"INSERT\", class: Class{2}, hasCount: true},\n",
 		"\t{title: \"Query\", rpcs: []Rpc{RpcQuery, RpcExecuteTx, RpcTransaction}, tenantID: true, explain: true},",
 		"\t{title: \"Transaction control\", rpcs: []Rpc{}, tenantID: false, explain: false},",
@@ -57,12 +57,12 @@ func TestRejectsABrokenListOfStatements(t *testing.T) {
 		{
 			name: "an RPC with the zero value",
 			edit: edit(statementsPath, "  rpcs: RPC_CONTROL\n", "  rpcs: RPC_UNSPECIFIED\n"),
-			want: "defs/statements.txtpb: class 6: control: RPC 1 is not set, or has the zero value of the enum osmia.defs.v1.Rpc",
+			want: "defs/statements.txtpb: class 8: control: RPC 1 is not set, or has the zero value of the enum osmia.defs.v1.Rpc",
 		},
 		{
 			name: "an RPC that is not unique",
 			edit: edit(statementsPath, "  rpcs: RPC_CONTROL\n", "  rpcs: RPC_CONTROL\n  rpcs: RPC_CONTROL\n"),
-			want: "defs/statements.txtpb: class 6: control: the RPC RPC_CONTROL is not unique",
+			want: "defs/statements.txtpb: class 8: control: the RPC RPC_CONTROL is not unique",
 		},
 		{
 			name: "a class with no statement",
@@ -72,27 +72,27 @@ func TestRejectsABrokenListOfStatements(t *testing.T) {
 		{
 			name: "a statement whose name is in lower case",
 			edit: edit(statementsPath, `name: "PAUSE JOB"`, `name: "pause job"`),
-			want: `defs/statements.txtpb: statement 39: the name "pause job" must be keywords in upper case`,
+			want: `defs/statements.txtpb: statement 40: the name "pause job" must be keywords in upper case`,
 		},
 		{
 			name: "a statement whose name has two spaces",
 			edit: edit(statementsPath, `name: "PAUSE JOB"`, `name: "PAUSE  JOB"`),
-			want: `defs/statements.txtpb: statement 39: the name "PAUSE  JOB" must be keywords in upper case`,
+			want: `defs/statements.txtpb: statement 40: the name "PAUSE  JOB" must be keywords in upper case`,
 		},
 		{
 			name: "a statement whose name is not unique",
 			edit: edit(statementsPath, `name: "RESUME JOB"`, `name: "PAUSE JOB"`),
-			want: `defs/statements.txtpb: statement 40: the name "PAUSE JOB" is not unique`,
+			want: `defs/statements.txtpb: statement 41: the name "PAUSE JOB" is not unique`,
 		},
 		{
 			name: "a statement of a class that is not in the list",
-			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"control\"", "  name: \"PAUSE JOB\"\n  class: \"jobs\""),
-			want: `defs/statements.txtpb: statement 39: PAUSE JOB has the class "jobs", which is not a class of the list`,
+			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"", "  name: \"PAUSE JOB\"\n  class: \"jobs\""),
+			want: `defs/statements.txtpb: statement 40: PAUSE JOB has the class "jobs", which is not a class of the list`,
 		},
 		{
 			name: "a statement with no result",
-			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"control\"\n"),
-			want: `defs/statements.txtpb: statement 39: PAUSE JOB has no result; give what it returns, or "result {}"`,
+			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n"),
+			want: `defs/statements.txtpb: statement 40: PAUSE JOB has no result; give what it returns, or "result {}"`,
 		},
 		{
 			name: "a count with a link",

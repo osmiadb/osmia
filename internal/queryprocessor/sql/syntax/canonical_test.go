@@ -33,8 +33,8 @@ func TestWriteCanonicalQueryNormalization(t *testing.T) {
 		{"SELECT a FROM t WHERE s LIKE 'a%' ESCAPE '!' ORDER BY a NULLS LAST", "select a from t where s like 'a%' escape '!' order by a nulls last"},
 		{"SELECT lower(s), CAST(a AS INT64), STRUCT(a AS x), DATE '2026-01-01', X'0a1B' FROM t WHERE EXISTS (SELECT 1 FROM t) ORDER BY id",
 			"select LOWER(s), cast(a as int64), struct(a as x), date '2026-01-01', x'0A1b' from t where exists (select 1 from t) order by id"},
-		{"SELECT t.project.(id, name AS label) FROM unnest(?) AS u(a INT64, b task_id) ORDER BY a",
-			"select t.project.(id, name as label) from UNNEST(?) as u(a int64, b task_id) order by a"},
+		{"SELECT t.project.(id, name AS label) FROM unnest($p1) AS u(a INT64, b task_id) ORDER BY a",
+			"select t.project.(id, name as label) from UNNEST($p1) as u(a int64, b task_id) order by a"},
 		{"SELECT a FROM t WHERE a != 1 ORDER BY id", "SELECT a FROM t WHERE a <> 1 ORDER BY id"},
 		{"CROSS TENANT EXCLUDING FENCED SELECT a FROM t ORDER BY id", "cross tenant excluding fenced select a from t order by id"},
 	}
@@ -54,7 +54,7 @@ func TestWriteCanonicalQueryNormalization(t *testing.T) {
 		{"SELECT a FROM t WHERE s = 'a' ORDER BY id", "SELECT a FROM t WHERE s = 'A' ORDER BY id"},
 		{"SELECT a FROM t ORDER BY id ASC", "SELECT a FROM t ORDER BY id DESC"},
 		{"SELECT CAST(a AS task_id) FROM t ORDER BY id", "SELECT CAST(a AS TASK_ID) FROM t ORDER BY id"},
-		{"SELECT a FROM unnest(?) AS u(a task_id) ORDER BY a", "SELECT a FROM unnest(?) AS u(a TASK_ID) ORDER BY a"},
+		{"SELECT a FROM unnest($p1) AS u(a task_id) ORDER BY a", "SELECT a FROM unnest($p1) AS u(a TASK_ID) ORDER BY a"},
 		{"CROSS TENANT SELECT a FROM t ORDER BY id", "CROSS TENANT EXCLUDING FENCED SELECT a FROM t ORDER BY id"},
 	}
 	for _, pair := range diff {

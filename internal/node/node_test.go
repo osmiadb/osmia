@@ -15,14 +15,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/logging"
 	"github.com/osmiadb/osmia/internal/process/halt"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
@@ -605,4 +613,31 @@ func TestPendingBytesTracksUncheckpointedWALAndResetsAtCheckpoint(t *testing.T) 
 			}
 		})
 	}
+}
+
+// paramsOf returns the named parameters of a request that sends the values
+// vs as $p1, $p2, and so on: NULL for a NULL value.
+func paramsOf(vs ...types.Value) queryprocessor.ParamMap {
+	m := make(queryprocessor.ParamMap, len(vs))
+	for i, v := range vs {
+		slot := bind.ParamSlot{State: bind.ParamValue, Value: v}
+		if v.IsNull() {
+			slot.State = bind.ParamNull
+		}
+		m["p"+strconv.Itoa(i+1)] = slot
+	}
+	return m
+}
+
+// executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
+// when tn is the zero ID and the first step is a statement that
+// ExecuteCatalogTx sends, such as DDL.
+func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.ID, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
+	if _, ok := tn.Get(); !ok && len(steps) > 0 {
+		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
+			return res, err
+		}
+	}
+	return l.ExecuteTx(ctx, tn, steps, fit, key)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -276,6 +277,24 @@ func protoValues(vs []Value) ([]*osmiav1.Value, error) {
 		if out[i], err = v.proto(); err != nil {
 			return nil, err
 		}
+	}
+	return out, nil
+}
+
+// protoParams returns the values vs of the parameters of a statement as the
+// named parameters of a request: the value of $p1, $p2, and so on, in the
+// order of vs.
+func protoParams(vs []Value) (map[string]*osmiav1.Value, error) {
+	if len(vs) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]*osmiav1.Value, len(vs))
+	for i, v := range vs {
+		p, err := v.proto()
+		if err != nil {
+			return nil, err
+		}
+		out["p"+strconv.Itoa(i+1)] = p
 	}
 	return out, nil
 }

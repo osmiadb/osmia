@@ -82,7 +82,7 @@ func exprInsertSteps(r *rand.Rand) []Step {
 	var tuples []string
 	var params []Value
 	for k := range exHot {
-		tuples = append(tuples, "(?"+strings.Repeat(", ?", len(exColumns))+")")
+		tuples = append(tuples, "("+paramMarks(len(params), len(exColumns)+1)+")")
 		params = append(params, Int64Value(int64(k)))
 		params = append(params, g.row()...)
 	}
@@ -154,16 +154,17 @@ func exprRead(rng *rand.Rand) Step {
 	switch rng.IntN(4) {
 	case 0:
 		lo := rng.IntN(exHot)
+		where = " WHERE k >= " + mark(len(g.params)) + " AND k < " + mark(len(g.params)+1)
 		g.params = append(g.params, Int64Value(int64(lo)), Int64Value(int64(lo+1+rng.IntN(exHot))))
-		where = " WHERE k >= ? AND k < ?"
 		if rng.IntN(2) == 0 {
 			where += " AND " + g.boolean(2)
 		}
 	case 1:
 		where = " WHERE " + g.boolean(2)
 	case 2:
+		where = " WHERE k = " + mark(len(g.params)) + " AND "
 		g.params = append(g.params, Int64Value(int64(rng.IntN(exHot))))
-		where = " WHERE k = ? AND " + g.boolean(1)
+		where += g.boolean(1)
 	}
 	return Step{SQL: "SELECT " + strings.Join(items, ", ") + " FROM " + from + where + " ORDER BY k", Params: g.params}
 }
@@ -176,7 +177,7 @@ func exprUpdate(rng *rand.Rand) Step {
 	for _, i := range rng.Perm(len(exColumns))[:1+rng.IntN(3)] {
 		sets = append(sets, exColumns[i]+" = "+g.column(exColumns[i], 2))
 	}
-	cond := "k = ?"
+	cond := "k = " + mark(len(g.params))
 	g.params = append(g.params, Int64Value(int64(rng.IntN(exHot))))
 	if rng.IntN(3) == 0 {
 		cond += " AND " + g.boolean(1)
@@ -195,13 +196,13 @@ func (p *planner) exprInsert(rng *rand.Rand) Step {
 		if rng.IntN(10) == 0 {
 			k = Int64Value(int64(rng.IntN(exHot)))
 		}
+		values := []string{mark(len(g.params))}
 		g.params = append(g.params, k)
-		values := []string{"?"}
 		ev := exValues{r: rng}
 		for _, c := range exColumns {
 			if rng.IntN(2) == 0 {
+				values = append(values, mark(len(g.params)))
 				g.params = append(g.params, ev.of(c))
-				values = append(values, "?")
 				continue
 			}
 			values = append(values, g.column(c, 1))
@@ -230,7 +231,7 @@ func (p *planner) idInsert(rng *rand.Rand, first int64) Step {
 	var tuples []string
 	var params []Value
 	for i := range 1 + rng.IntN(3) {
-		tuples = append(tuples, "(uuidv7(), ?, ?, NOW())")
+		tuples = append(tuples, "(uuidv7(), "+paramMarks(len(params), 2)+", NOW())")
 		params = append(params, Int64Value(p.markers+1), Int64Value(first+int64(i)))
 	}
 	return Step{SQL: "INSERT INTO " + genTable + " (u, m, i, t) VALUES " + strings.Join(tuples, ", "), Params: params}

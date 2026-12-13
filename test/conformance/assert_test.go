@@ -42,14 +42,14 @@ func TestAssertChecksTheCountOfItsStatement(t *testing.T) {
 			// insert returns the step that inserts the row of accounts with
 			// the id id and the condition a.
 			insert := func(id int64, a *osmiav1.Assertion) *osmiav1.SqlStep {
-				return &osmiav1.SqlStep{Sql: "INSERT INTO accounts (id, owner, active) VALUES (?, '" + markerSQLLiteral + "', NULL)", Params: []*osmiav1.Value{int64Value(id)}, Assert: a}
+				return &osmiav1.SqlStep{Sql: "INSERT INTO accounts (id, owner, active) VALUES ($p1, '" + markerSQLLiteral + "', NULL)", Params: paramsOf(int64Value(id)), Assert: a}
 			}
 			selectAll := func(a *osmiav1.Assertion) *osmiav1.SqlStep {
 				return &osmiav1.SqlStep{Sql: "SELECT * FROM accounts", Assert: a}
 			}
 			// The table is empty. The SELECT before the INSERT counts no
 			// row, and the SELECT after it counts one.
-			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
 				selectAll(countEq(0)), selectAll(countMax(0)),
 				insert(1, countEq(1)),
 				selectAll(countEq(1)), selectAll(countMin(1)), selectAll(countMax(1)), selectAll(countMin(0)), selectAll(countMax(2)),
@@ -65,7 +65,7 @@ func TestAssertChecksTheCountOfItsStatement(t *testing.T) {
 			}{{0, countEq(2)}, {0, countMax(0)}, {1, countEq(0)}, {1, countMax(1)}, {2, countMin(3)}} {
 				steps := []*osmiav1.SqlStep{insert(10, nil), selectAll(nil), selectAll(nil)}
 				steps[f.step].Assert = f.a
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: steps})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 				wantError(t, fmt.Sprintf("ExecuteTx with %v on the statement %d", f.a, f.step), got, connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": fmt.Sprint(f.step)})
 			}
 			got, rows := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM accounts"})
@@ -101,10 +101,10 @@ func TestAssertOnAStatementWithNoCountIsAnInvalidRequest(t *testing.T) {
 			} {
 				var got outcome
 				if tc.ddl {
-					res, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: tc.steps})
+					res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: tc.steps})
 					got = record(t, "ExecuteTx", res, err)
 				} else {
-					got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: tc.steps})
+					got = cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: tc.steps})
 				}
 				wantError(t, "ExecuteTx with "+tc.name, got, connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": fmt.Sprint(len(tc.steps) - 1)})
 			}

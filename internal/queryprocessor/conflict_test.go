@@ -44,12 +44,20 @@ func begin(t testing.TB, l *Processor) *txn.Tx {
 	return tx
 }
 
-// parseSteps parses the statements of steps for ExecuteTx.
+// parseSteps parses the statements of steps for ExecuteTx, or for
+// ExecuteCatalogTx when the first one is a statement that ExecuteCatalogTx
+// sends, as executeTx sends them.
 func parseSteps(t testing.TB, steps []Step) []*syntax.Parsed {
 	t.Helper()
+	rpc := statements.RpcExecuteTx
+	if len(steps) > 0 {
+		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+			rpc = statements.RpcExecuteCatalogTx
+		}
+	}
 	parsed := make([]*syntax.Parsed, len(steps))
 	for i, s := range steps {
-		p, err := parse(s.SQL, len(s.Params), statements.RpcExecuteTx, tenant.ID{})
+		p, err := parse(s.SQL, rpc, tenant.ID{}, s.Params)
 		if err != nil {
 			t.Fatalf("parse %q: %v", s.SQL, err)
 		}
@@ -401,7 +409,7 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 	batch(t, l, step(createT))
 	batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
 	r := newReader(e.log, stateViews{e.machine.Views()}, (&fixedClock{t0}).Now, nil)
-	parsed, err := parse("SELECT * FROM t", 0, statements.RpcQuery, tenant.ID{})
+	parsed, err := parse("SELECT * FROM t", statements.RpcQuery, tenant.ID{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

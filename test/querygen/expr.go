@@ -514,7 +514,7 @@ func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 		return "NOT (" + r.text + " = " + paren(g.expr(sc, &baseT, depth)) + ")", true
 	default:
 		if depth > 0 {
-			return paren(r.text + " = " + paren(g.expr(sc, &baseT, depth-1))) + g.one(" AND ", " OR ") + paren(g.pred(sc, depth-1)), true
+			return paren(r.text+" = "+paren(g.expr(sc, &baseT, depth-1))) + g.one(" AND ", " OR ") + paren(g.pred(sc, depth-1)), true
 		}
 		return r.text + " = " + paren(g.value(&baseT)), true
 	}

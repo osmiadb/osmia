@@ -237,9 +237,9 @@ func (m *purgeCostRun) fill() error {
 				for i := range v {
 					v[i] = byte('a' + r.IntN(26))
 				}
-				steps = append(steps, queryprocessor.Step{SQL: "INSERT INTO t (k, v) VALUES (?, ?)", Params: []types.Value{types.Int64Value(int64(k)), types.StringValue(string(v))}})
+				steps = append(steps, queryprocessor.Step{SQL: "INSERT INTO t (k, v) VALUES ($p1, $p2)", Params: paramsOf(types.Int64Value(int64(k)), types.StringValue(string(v)))})
 			}
-			if _, err := m.p.ExecuteTx(m.ctx, tn, steps, nil, nil); err != nil {
+			if _, err := executeTx(m.p, m.ctx, tn, steps, nil, nil); err != nil {
 				return fmt.Errorf("insert the rows of tenant %s: %w", g, err)
 			}
 		}
@@ -273,7 +273,7 @@ func (m *purgeCostRun) fill() error {
 
 // run runs the statement sql in a batch with no tenant ID.
 func (m *purgeCostRun) run(sql string, params ...types.Value) error {
-	if _, err := m.p.ExecuteTx(m.ctx, tenant.ID{}, []queryprocessor.Step{{SQL: sql, Params: params}}, nil, nil); err != nil {
+	if _, err := executeTx(m.p, m.ctx, tenant.ID{}, []queryprocessor.Step{{SQL: sql, Params: paramsOf(params...)}}, nil, nil); err != nil {
 		return fmt.Errorf("%s: %w", sql, err)
 	}
 	return nil
@@ -285,7 +285,7 @@ func (m *purgeCostRun) runIn(name, sql string, params ...types.Value) error {
 	if err != nil {
 		return err
 	}
-	if _, err := m.p.ExecuteTx(m.ctx, tn, []queryprocessor.Step{{SQL: sql, Params: params}}, nil, nil); err != nil {
+	if _, err := executeTx(m.p, m.ctx, tn, []queryprocessor.Step{{SQL: sql, Params: paramsOf(params...)}}, nil, nil); err != nil {
 		return fmt.Errorf("%s: %w", sql, err)
 	}
 	return nil
@@ -325,7 +325,7 @@ func (m *purgeCostRun) purge(name string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := m.p.ExecuteTx(m.ctx, tn, []queryprocessor.Step{{SQL: "PURGE TENANT ?", Params: []types.Value{types.StringValue(name)}}}, nil, nil); err != nil {
+	if _, err := executeTx(m.p, m.ctx, tn, []queryprocessor.Step{{SQL: "PURGE TENANT $p1", Params: paramsOf(types.StringValue(name))}}, nil, nil); err != nil {
 		return fmt.Errorf("PURGE TENANT %s: %w", name, err)
 	}
 	return m.flush()
@@ -388,7 +388,7 @@ func (c *countRows) Row([]types.Value) error     { c.n++; return nil }
 // tenant that the measure times.
 func (m *purgeCostRun) timeGets() (time.Duration, error) {
 	return m.time(purgeCostGets, func(i int) (string, []types.Value, int) {
-		return "SELECT v FROM t WHERE k = ?", []types.Value{types.Int64Value(int64(i % purgeCostSmallRows))}, 1
+		return "SELECT v FROM t WHERE k = $p1", []types.Value{types.Int64Value(int64(i % purgeCostSmallRows))}, 1
 	})
 }
 
@@ -412,7 +412,7 @@ func (m *purgeCostRun) time(n int, query func(i int) (string, []types.Value, int
 	for i := range n {
 		sql, params, want := query(i)
 		var rows countRows
-		if err := m.p.Query(m.ctx, tn, sql, params, &rows); err != nil {
+		if err := m.p.Query(m.ctx, tn, sql, paramsOf(params...), &rows); err != nil {
 			return 0, fmt.Errorf("%s in the tenant %s: %w", sql, measuredTenant, err)
 		}
 		if rows.n != want {

@@ -158,7 +158,7 @@ func TestScaleKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 				for i := 1; i <= totalRows; i += 20 {
 					var steps []*osmiav1.SqlStep
 					for j := i; j < i+20 && j <= totalRows; j++ {
-						steps = append(steps, sqlStep("INSERT INTO pscale (id, pad) VALUES (?, ?)", int64Value(int64(j)), stringValue(pad)))
+						steps = append(steps, sqlStep("INSERT INTO pscale (id, pad) VALUES ($p1, $p2)", int64Value(int64(j)), stringValue(pad)))
 					}
 					cl.batch(t, steps...)
 				}
@@ -268,7 +268,7 @@ func TestScaleNonKeyOrderPaginationWorkingMemoryStaysBounded(t *testing.T) {
 				for i := 1; i <= totalRows; i += 20 {
 					var steps []*osmiav1.SqlStep
 					for j := i; j < i+20 && j <= totalRows; j++ {
-						steps = append(steps, sqlStep("INSERT INTO hscale (id, rank, pad) VALUES (?, ?, ?)",
+						steps = append(steps, sqlStep("INSERT INTO hscale (id, rank, pad) VALUES ($p1, $p2, $p3)",
 							int64Value(int64(j)), int64Value(int64(j*10)), stringValue(pad)))
 					}
 					cl.batch(t, steps...)
@@ -348,7 +348,7 @@ func TestScaleBitmapKeyOrderPaginationDoesNotScanPrefix(t *testing.T) {
 					var steps []*osmiav1.SqlStep
 					for j := i; j < i+20 && j <= totalRows; j++ {
 						steps = append(steps, sqlStep(
-							"INSERT INTO bmscale (id, grp, tag, ord, pad) VALUES (?, 1, 'hot', ?, ?)",
+							"INSERT INTO bmscale (id, grp, tag, ord, pad) VALUES ($p1, 1, 'hot', $p2, $p3)",
 							int64Value(int64(j)), int64Value(int64(j*10)), stringValue(pad),
 						))
 					}

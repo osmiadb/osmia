@@ -347,7 +347,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 		runPurged := func(deadZone, stale bool) []Violation {
 			ops := []Op{
 				{Worker: 0, Invoked: 0, Ended: 1, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []Step{markerStepIn("t1", 1)}}, Response: &Response{Results: []StepResult{{Count: 1}}}},
-				{Worker: 0, Invoked: 2, Ended: 3, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("t1")}}, markerStepIn("t1", 2)}}, Response: &Response{}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("t1")}}, markerStepIn("t1", 2)}}, Response: &Response{}},
 				{Worker: 0, Invoked: 6, Ended: 7, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []Step{markerStepIn("t1", 1)}}, Response: &Response{Results: []StepResult{{Count: 2}}}},
 				{Worker: 0, Invoked: 8, Ended: 9, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Key: "kp", Steps: []Step{markerStepIn("t1", 1)}}, Response: &Response{Replayed: true, Results: []StepResult{{Count: 2}}}},
 			}
@@ -549,7 +549,7 @@ func TestKeyCheckMultiEpochAndDeadZones(t *testing.T) {
 			}
 			ops := []Op{
 				{Worker: 0, Invoked: 0, Ended: 1, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Key: "ke", Steps: []Step{markerStepIn("t1", 1)}, Emits: emitMut}, Response: &Response{Emits: []EmitResult{{EventID: eventIDText(ev1ID), Seq: 1}}}},
-				{Worker: 0, Invoked: 2, Ended: 3, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Steps: []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue("t1")}}, markerStepIn("t1", 2)}}, Response: &Response{}},
+				{Worker: 0, Invoked: 2, Ended: 3, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Steps: []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue("t1")}}, markerStepIn("t1", 2)}}, Response: &Response{}},
 				{Worker: 0, Invoked: 4, Ended: 5, Outcome: OK, Request: &Request{Method: MethodExecuteTx, Tenant: "t1", Key: "ke", Steps: []Step{markerStepIn("t1", 1)}, Emits: emitMut}, Response: &Response{Emits: []EmitResult{{EventID: eventIDText(ev2ID), Seq: e2Seq}}}},
 			}
 			c := makeSyntheticChecker(ops,

@@ -240,7 +240,7 @@ func TestExplainShowsEachPath(t *testing.T) {
 					want: rows(readAs("e", "employees", "id"), readAs("e.manager", "employees", "id"), readAs("e.manager.manager", "employees", "id")),
 				},
 				{
-					sql:    "EXPLAIN SELECT e.name, e.manager.name AS manager_name, ARRAY(SELECT r.name FROM employees AS r WHERE r.manager_id = e.id) AS reports FROM employees AS e WHERE e.id = ?",
+					sql:    "EXPLAIN SELECT e.name, e.manager.name AS manager_name, ARRAY(SELECT r.name FROM employees AS r WHERE r.manager_id = e.id) AS reports FROM employees AS e WHERE e.id = $p1",
 					params: []*osmiav1.Value{int64Value(2)},
 					want:   rows(keyReadAs("r", "employees", "INDEX", "manager_id", "manager_id"), readAs("e", "employees", "id"), readAs("e.manager", "employees", "id")),
 				},
@@ -304,7 +304,7 @@ func TestThePathsAndTheQueriesOfAStatementReadWhatItShows(t *testing.T) {
 			log++
 			a := cl.begin(t, &osmiav1.BeginTx{})
 			a.run(t, sqlStep(tc.read))
-			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(log)))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(log)))
 			cl.batch(t, sqlStep(tc.write))
 			got := a.commit(t)
 			conflict := got.reason == "TX_CONFLICT"
@@ -456,7 +456,7 @@ func TestAnArrayOfAQueryCountsInTheLimitsOfItsStatement(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createBlobs))
 			for k, body := range []string{strings.Repeat("a", 30<<20), strings.Repeat("b", 30<<20)} {
-				cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (?, ?)", int64Value(int64(k+1)), stringValue(body)))
+				cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES ($p1, $p2)", int64Value(int64(k+1)), stringValue(body)))
 			}
 			computed := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "computed_value"}}
 			memory := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
@@ -567,7 +567,7 @@ func TestALinkNamesARowOfTheTenantOfItsRow(t *testing.T) {
 					want:    []*osmiav1.Row{values(s1("t1"), s1("a1"), i(1)), values(s1("t2"), s1("a2"), i(1)), values(s1("t2"), s1("b2"), i(1))},
 				},
 				{
-					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer_id = ?",
+					sql:     "SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.customer_id = $p1",
 					params:  []*osmiav1.Value{i(1)},
 					columns: cols("tenant_id", "STRING", "id", "INT64"),
 					want:    []*osmiav1.Row{values(s1("t1"), i(10)), values(s1("t2"), i(11))},
@@ -753,7 +753,7 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 
 		// In-flight DROP TYPE conflicts with an interactive tx that used CAST(? AS cast_id) and wrote.
 		txCast := cl.begin(t, &osmiav1.BeginTx{})
-		txCast.run(t, sqlStep("SELECT CAST(? AS cast_id) AS c", int64Value(7)))
+		txCast.run(t, sqlStep("SELECT CAST($p1 AS cast_id) AS c", int64Value(7)))
 		txCast.run(t, sqlStep("INSERT INTO log (id) VALUES (2)"))
 		cl.execDDL(t, sqlStep("DROP TYPE cast_id"))
 		wantError(t, "interactive tx across DROP TYPE (CAST)", txCast.commit(t),
@@ -761,7 +761,7 @@ func TestSharedTableLinkTraversalAndDropLinkDropTypeConflicts(t *testing.T) {
 
 		// In-flight DROP TYPE conflicts with an interactive tx that used FROM unnest(?) AS u(id unnest_id) and wrote.
 		txUnnest := cl.begin(t, &osmiav1.BeginTx{})
-		txUnnest.run(t, sqlStep("SELECT u.id FROM unnest(?) AS u(id unnest_id)", arrayValue(int64Value(1))))
+		txUnnest.run(t, sqlStep("SELECT u.id FROM unnest($p1) AS u(id unnest_id)", arrayValue(int64Value(1))))
 		txUnnest.run(t, sqlStep("INSERT INTO log (id) VALUES (3)"))
 		cl.execDDL(t, sqlStep("DROP TYPE unnest_id"))
 		wantError(t, "interactive tx across DROP TYPE (unnest)", txUnnest.commit(t),

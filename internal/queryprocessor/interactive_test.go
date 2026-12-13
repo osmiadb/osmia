@@ -39,7 +39,7 @@ func newWaiting(id int64, end End) *waitingTx {
 
 // run is the function of the server of w, which Transaction calls.
 func (w *waitingTx) run(tx *Interactive) (End, error) {
-	if _, err := tx.Execute(step("INSERT INTO t (id, name, ok) VALUES (?, 'w', NULL)", i64(w.id))); err != nil {
+	if _, err := tx.Execute(step("INSERT INTO t (id, name, ok) VALUES ($p1, 'w', NULL)", i64(w.id))); err != nil {
 		return Rollback, err
 	}
 	close(w.waiting)

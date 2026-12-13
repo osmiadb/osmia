@@ -33,11 +33,11 @@ func callError(t *testing.T, cl *client, method string, step *osmiav1.SqlStep) w
 	switch method {
 	case "ExecuteDDL":
 		var res *osmiav1.ExecuteTxResponse
-		res, err = cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{step}})
+		res, err = cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{step}})
 		record(t, "ExecuteTx", res, err)
 	case "ExecuteTx":
 		var res *osmiav1.ExecuteTxResponse
-		res, err = cl.send(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{step}})
+		res, err = cl.send(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{step}})
 		record(t, method, res, err)
 	case "Query":
 		err = queryError(t, cl, &osmiav1.QueryRequest{
@@ -113,8 +113,8 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 				sqlStep("CREATE TABLE marked_idx (k STRING, n INT64, note Nullable(STRING), tags Array(STRING), PRIMARY KEY (k), INDEX (n), INDEX (note), INDEX (tags))"),
 			)
 			cl.batch(t,
-				sqlStep("INSERT INTO marked (k, n, note) VALUES ("+lit+", "+markerIntegerSQL+", "+lit+"), (?, ?, ?)", str, num, str),
-				sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ("+lit+", "+markerIntegerSQL+", "+lit+", ARRAY["+lit+"]), (?, ?, ?, ARRAY[?])", str, num, str, str),
+				sqlStep("INSERT INTO marked (k, n, note) VALUES ("+lit+", "+markerIntegerSQL+", "+lit+"), ($p1, $p2, $p3)", str, num, str),
+				sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ("+lit+", "+markerIntegerSQL+", "+lit+", ARRAY["+lit+"]), ($p1, $p2, $p3, ARRAY[$p4])", str, num, str, str),
 			)
 
 			both := []string{"ExecuteTx", "Query"}
@@ -140,22 +140,22 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 				methods []string
 			}{
 				{"a key of a literal that a row has", sqlStep("INSERT INTO marked (k, n, note) VALUES (" + lit + ", 1, NULL)"), "UNIQUE_VIOLATION", execOnly},
-				{"a key of a parameter that a row has", sqlStep("INSERT INTO marked (k, n, note) VALUES (?, ?, NULL)", str, num), "UNIQUE_VIOLATION", execOnly},
+				{"a key of a parameter that a row has", sqlStep("INSERT INTO marked (k, n, note) VALUES ($p1, $p2, NULL)", str, num), "UNIQUE_VIOLATION", execOnly},
 				{"a key that an update gives two rows", sqlStep("UPDATE marked SET k = " + lit), "UNIQUE_VIOLATION", execOnly},
-				{"NULL in a column that does not allow NULL", sqlStep("INSERT INTO marked (k, note) VALUES (?, "+lit+")", stringValue(markerParameter+"x")), "NOT_NULL_VIOLATION", execOnly},
-				{"a parameter of another type", sqlStep("INSERT INTO marked (k, n, note) VALUES (?, 1, NULL)", num), "TYPE_MISMATCH", execOnly},
+				{"NULL in a column that does not allow NULL", sqlStep("INSERT INTO marked (k, note) VALUES ($p1, "+lit+")", stringValue(markerParameter+"x")), "NOT_NULL_VIOLATION", execOnly},
+				{"a parameter of another type", sqlStep("INSERT INTO marked (k, n, note) VALUES ($p1, 1, NULL)", num), "TYPE_MISMATCH", execOnly},
 				{"a literal of another type", sqlStep("SELECT k FROM marked WHERE n = " + lit), "TYPE_MISMATCH", both},
-				{"a parameter of another type in WHERE", sqlStep("SELECT k FROM marked WHERE k = ?", num), "TYPE_MISMATCH", both},
+				{"a parameter of another type in WHERE", sqlStep("SELECT k FROM marked WHERE k = $p1", num), "TYPE_MISMATCH", both},
 				{"an integer literal out of range", sqlStep("SELECT " + markerIntegerSQL + "000000000 AS n"), "VALUE_OUT_OF_RANGE", both},
-				{"a parameter that leaves the range", sqlStep("SELECT ? + 9223372036854775807 AS n", num), "VALUE_OUT_OF_RANGE", both},
+				{"a parameter that leaves the range", sqlStep("SELECT $p1 + 9223372036854775807 AS n", num), "VALUE_OUT_OF_RANGE", both},
 				{"a value of a row that leaves the range", sqlStep("SELECT n + 9223372036854775807 AS s FROM marked"), "VALUE_OUT_OF_RANGE", both},
-				{"a negative LIMIT", sqlStep("SELECT k FROM marked ORDER BY k LIMIT ?", int64Value(-markerInteger)), "INVALID_VALUE", both},
+				{"a negative LIMIT", sqlStep("SELECT k FROM marked ORDER BY k LIMIT $p1", int64Value(-markerInteger)), "INVALID_VALUE", both},
 				{"two literals in a row", sqlStep("SELECT " + lit + " " + lit + " AS v"), "SQL_SYNTAX", both},
 				{"a literal that does not end", sqlStep("SELECT k FROM marked WHERE k = " + lit[:len(lit)-1]), "SQL_SYNTAX", both},
 				{"two integers in a row", sqlStep("SELECT " + markerIntegerSQL + " " + markerIntegerSQL + " AS v"), "SQL_SYNTAX", both},
-				{"more values than parameters", sqlStep("SELECT k FROM marked WHERE k = ?", str, num), "INVALID_REQUEST", both},
+				{"more values than parameters", sqlStep("SELECT k FROM marked WHERE k = $p1", str, num), "INVALID_REQUEST", both},
 				{"a missing column", sqlStep("SELECT k FROM marked WHERE nope = " + lit), "OBJECT_NOT_FOUND", both},
-				{"a subquery of one value with two rows", sqlStep("SELECT k FROM marked WHERE n = (SELECT n FROM marked WHERE k = "+lit+" OR k = ?)", str), "VALUE_OUT_OF_RANGE", both},
+				{"a subquery of one value with two rows", sqlStep("SELECT k FROM marked WHERE n = (SELECT n FROM marked WHERE k = "+lit+" OR k = $p1)", str), "VALUE_OUT_OF_RANGE", both},
 				{"a malformed page_token", &osmiav1.SqlStep{Sql: "SELECT k FROM marked ORDER BY k", PageSize: 1, PageToken: markerPageToken}, "INVALID_VALUE", both},
 				{"a page_token without page_size", &osmiav1.SqlStep{Sql: "SELECT k FROM marked ORDER BY k", PageToken: markerPageToken}, "INVALID_REQUEST", both},
 				// Inline INDEX (<column>) validation failure paths with marker literals/defaults.
@@ -167,12 +167,12 @@ func TestMarkedDataValuesStayOutOfSQLErrorsAndLogs(t *testing.T) {
 				{"retired CREATE INDEX statement", sqlStep("CREATE INDEX bad_i ON marked_idx (n) -- " + markerSQLLiteral), "SQL_SYNTAX", ddlOnly},
 				// Bitmap index entry key size limit (4 KiB) with marker values in scalar and Array(STRING) columns.
 				{"scalar bitmap index key over 4 KiB literal", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over1', 1, '" + overKeyLit + "', ARRAY[])"), "INVALID_VALUE", execOnly},
-				{"scalar bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over2', 1, ?, ARRAY[])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
-				{"array bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over3', 1, NULL, ARRAY[?])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
+				{"scalar bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over2', 1, $p1, ARRAY[])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
+				{"array bitmap index key over 4 KiB parameter", sqlStep("INSERT INTO marked_idx (k, n, note, tags) VALUES ('over3', 1, NULL, ARRAY[$p1])", stringValue(overKeyParam)), "INVALID_VALUE", execOnly},
 				// Multi-index bitmap query failure paths with marker values.
-				{"bitmap WHERE type mismatch", sqlStep("SELECT k FROM marked_idx WHERE n = "+lit+" AND note = ?", str), "TYPE_MISMATCH", both},
-				{"bitmap Array has type mismatch", sqlStep("SELECT k FROM marked_idx WHERE has(tags, ?) AND note = "+lit, num), "TYPE_MISMATCH", both},
-				{"bitmap scan value overflow", sqlStep("SELECT n + 9223372036854775807 AS s FROM marked_idx WHERE note = ? AND has(tags, ?)", str, str), "VALUE_OUT_OF_RANGE", both},
+				{"bitmap WHERE type mismatch", sqlStep("SELECT k FROM marked_idx WHERE n = "+lit+" AND note = $p1", str), "TYPE_MISMATCH", both},
+				{"bitmap Array has type mismatch", sqlStep("SELECT k FROM marked_idx WHERE has(tags, $p1) AND note = "+lit, num), "TYPE_MISMATCH", both},
+				{"bitmap scan value overflow", sqlStep("SELECT n + 9223372036854775807 AS s FROM marked_idx WHERE note = $p1 AND has(tags, $p2)", str, str), "VALUE_OUT_OF_RANGE", both},
 			} {
 				for _, method := range cs.methods {
 					w := callError(t, cl, method, cs.step)

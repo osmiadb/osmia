@@ -719,25 +719,17 @@ func finalizeRecordResponse(txAcct *account.Transaction, key []byte, accounted *
 }
 
 // writeRecord makes the commit of it write the record of its key, with the
-// response of Response, when it has a key. When the transaction emits
-// events, the record holds the response with the values that the commit
-// gives them. The caller holds mu.
+// response of Response, when it has a key. The caller holds mu.
 func (it *Interactive) writeRecord() error {
 	k := it.key
 	if k == nil {
 		return nil
 	}
-	response, err := k.Response(nil)
+	response, err := k.Response()
 	if err != nil {
 		return err
 	}
-	txAcct := it.tx.Statement(-1).Transaction()
-	accounted := len(response)
-	completed := func() ([]byte, error) {
-		return finalizeRecordResponse(txAcct, k.record, &accounted, &k.size, func() ([]byte, error) {
-			return k.Response(it.emitted)
-		})
-	}
+	completed := func() ([]byte, error) { return response, nil }
 	if err := it.tx.Record(recordMark(k.record, recordOfInteractive, [sha256.Size]byte{}, k.TTL, response), completed); err != nil {
 		return err
 	}

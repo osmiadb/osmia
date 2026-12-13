@@ -34,7 +34,7 @@ func TestARequestOfANodeThatCannotConfirmItsLeadershipReadsNothing(t *testing.T)
 	}
 	_, err := l.QueryPage(t.Context(), tenant.ID{}, "SELECT id FROM t", nil, 10, "", &queryRows{})
 	wantReason(t, "a query of a page", err, reasons.LeaderUnavailable)
-	_, err = l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(insert2)}, nil, nil)
+	_, err = executeTx(l, t.Context(), tenant.ID{}, []Step{step(insert2)}, nil, nil)
 	wantReason(t, "a batch", err, reasons.LeaderUnavailable)
 	ran := false
 	err = l.Transaction(t.Context(), Begin{}, func(tx *Interactive) (End, error) {
@@ -66,7 +66,7 @@ func TestAScatterReadFailsWhenOneShardCannotConfirmItsLeadership(t *testing.T) {
 	for _, tns := range byShard {
 		for _, tn := range tns {
 			id++
-			e.execTenant(tn, step("INSERT INTO users (id) VALUES (?)", types.Int64Value(id)))
+			e.execTenant(tn, step("INSERT INTO users (id) VALUES ($p1)", types.Int64Value(id)))
 		}
 	}
 	cut := e.router.dataShards[len(e.router.dataShards)-1]
@@ -114,7 +114,7 @@ func TestABatchTellsALostEntryFromAnUnknownOne(t *testing.T) {
 	batch(t, l, step(createIDs))
 
 	e.log.lose = true
-	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(insert1)}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(insert1)}, nil, nil)
 	wantReason(t, "a batch whose entry is lost", err, reasons.LeaderUnavailable)
 	e.log.lose = false
 	// A new term starts a new leader on the committed state.
@@ -129,7 +129,7 @@ func TestABatchTellsALostEntryFromAnUnknownOne(t *testing.T) {
 
 	entries := len(e.log.entries)
 	e.log.waitErr = fmt.Errorf("the node lost the leadership: %w", journal.ErrCommitUnknown)
-	_, err = l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(insert2)}, nil, nil)
+	_, err = executeTx(l, t.Context(), tenant.ID{}, []Step{step(insert2)}, nil, nil)
 	wantReason(t, "a batch whose entry the journal cannot tell about", err, reasons.CommitResultUnknown)
 	if n := len(e.log.entries) - entries; n != 1 {
 		t.Fatalf("the batch whose entry the journal cannot tell about appended %d entries, want 1", n)

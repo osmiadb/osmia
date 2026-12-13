@@ -186,7 +186,7 @@ func TestAnInteractiveTransactionReadsItsOwnWritesAndCommits(t *testing.T) {
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		checkResult(t, "the first SELECT", tx.run(t, sqlStep("SELECT * FROM t")), columns, []*osmiav1.Row{values(int64Value(1), stringValue("a"))}, true)
-		if res := tx.run(t, sqlStep("INSERT INTO t (id, name) VALUES (?, ?)", int64Value(2), stringValue("b"))); res.GetCount() != 1 {
+		if res := tx.run(t, sqlStep("INSERT INTO t (id, name) VALUES ($p1, $p2)", int64Value(2), stringValue("b"))); res.GetCount() != 1 {
 			t.Errorf("INSERT has the count %d, want 1", res.GetCount())
 		}
 		if res := tx.run(t, &osmiav1.SqlStep{Sql: "UPDATE t SET name = 'c' WHERE id = 1", Assert: countEq(1)}); res.GetCount() != 1 {
@@ -238,7 +238,7 @@ func TestAFailedStatementAbortsTheInteractiveTransaction(t *testing.T) {
 			{&osmiav1.SqlStep{Sql: "INSERT INTO t (id) VALUES (2)", Assert: countEq(2)}, failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", nil}},
 			{sqlStep("SELEC id FROM t"), failure{connect.CodeInvalidArgument, "SQL_SYNTAX", map[string]string{"sqlOffset": "0"}}},
 			{sqlStep("COMMIT"), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", nil}},
-			{sqlStep("SELECT id FROM t WHERE id = ?", &osmiav1.Value{}), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", nil}},
+			{sqlStep("SELECT id FROM t WHERE id = $p1", &osmiav1.Value{}), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", nil}},
 			{sqlStep("SELECT * FROM missing"), missingTable("missing")},
 		} {
 			tx := cl.begin(t, &osmiav1.BeginTx{})
@@ -625,9 +625,9 @@ func TestTheSizeLimitHoldsForEachResponseOfTheStream(t *testing.T) {
 		}
 		var each []*osmiav1.SqlStep
 		for id := int64(1); id <= 4; id++ {
-			each = append(each, sqlStep("SELECT v AS "+aliases[id-1]+" FROM t WHERE id = ?", int64Value(id)))
+			each = append(each, sqlStep("SELECT v AS "+aliases[id-1]+" FROM t WHERE id = $p1", int64Value(id)))
 		}
-		got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: each})
+		got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: each})
 		wantError(t, "ExecuteTx of the four statements", got, connect.CodeResourceExhausted, "SIZE_LIMIT_EXCEEDED", map[string]string{"limit": "response"})
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})

@@ -181,7 +181,7 @@ func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 			[]*osmiav1.Row{values(uint64Value(0), uint64Value(1))}, true)
 
 		half := bytesValue(make([]byte, 600<<10)...)
-		cl.emitIn(t, "", sqlStep("EMIT INTO small TYPE 's1' PAYLOAD ?", half), sqlStep("EMIT INTO small TYPE 's2' PAYLOAD ?", half))
+		cl.emitIn(t, "", sqlStep("EMIT INTO small TYPE 's1' PAYLOAD $p1", half), sqlStep("EMIT INTO small TYPE 's2' PAYLOAD $p1", half))
 		terminate(t, g, g.consume(t, "s"), advance, 2, "")
 		// A pass deletes the oldest event of the DLQ after the TERM that
 		// passed dead_letter_max_size, and no move of the clock comes after
@@ -239,7 +239,7 @@ func queryPageNotRecorded(t *testing.T, cl *client, req *osmiav1.QueryRequest) *
 func dlqWalkTx(t *testing.T, cl *client, tenant, sql string, size uint32) pageWalk {
 	t.Helper()
 	return walk(t, sql, func(tok string) ([]*osmiav1.Row, string, string) {
-		res, err := cl.db.ExecuteTx(t.Context(), inTenant(tenant, pageStep(sql, size, tok)))
+		res, err := cl.rawTx(t.Context(), inTenant(tenant, pageStep(sql, size, tok)))
 		if err != nil {
 			t.Fatalf("ExecuteTx of %s with the page_token %q: %v", sql, tok, err)
 		}
@@ -537,7 +537,7 @@ func TestDeadLettersConflictsOnlyInTheRangeThatItRead(t *testing.T) {
 					}
 				}
 			}
-			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
 			if tc.evict {
 				advance(time.Minute - 3*time.Second)
 				checkAfterAdvance(t, c.configuration, cl, "", "SELECT seq FROM dead_letters("+consumer+") WHERE tenant IS NULL ORDER BY seq", []*osmiav1.Row{values(uint64Value(2)), values(uint64Value(3)), values(uint64Value(4))})

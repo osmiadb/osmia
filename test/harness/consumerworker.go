@@ -692,18 +692,18 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 	structured := method == MethodExecuteTx && cw.rng.IntN(3) == 0
 	switch action {
 	case SettleAck:
-		sql := "INSERT INTO " + cwTable + " (k) VALUES (?)"
+		sql := "INSERT INTO " + cwTable + " (k) VALUES ($p1)"
 		if tn != "" {
-			sql = "INSERT INTO " + cwTenantTable + " (k) VALUES (?)"
+			sql = "INSERT INTO " + cwTenantTable + " (k) VALUES ($p1)"
 		}
 		steps = append(steps,
 			Step{SQL: sql, Params: []Value{StringValue(effectKey(cw.consumer, msg.GetEventId(), msg.GetDeliverCount()))}},
-			Step{SQL: "EMIT INTO " + cwOutStream + " TYPE ? PAYLOAD ?", Params: []Value{StringValue("cw.done"), BytesValue([]byte(eventTag(m, 0)))}},
+			Step{SQL: "EMIT INTO " + cwOutStream + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue("cw.done"), BytesValue([]byte(eventTag(m, 0)))}},
 		)
 		if structured {
 			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleAck})
 		} else {
-			steps = append(steps, Step{SQL: "ACK ?", Params: []Value{receipt}})
+			steps = append(steps, Step{SQL: "ACK $p1", Params: []Value{receipt}})
 		}
 	case SettleNak:
 		s := cw.nak(msg.GetReceipt())
@@ -712,15 +712,15 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 			settlements = append(settlements, s)
 		case s.DelayMicros != nil:
 			iv, _ := timeval.IntervalFromMicros(*s.DelayMicros)
-			steps = append(steps, Step{SQL: "NAK ? DELAY ?", Params: []Value{receipt, IntervalValue(iv)}})
+			steps = append(steps, Step{SQL: "NAK $p1 DELAY $p2", Params: []Value{receipt, IntervalValue(iv)}})
 		default:
-			steps = append(steps, Step{SQL: "NAK ? REASON ?", Params: []Value{receipt, StringValue("retry later")}})
+			steps = append(steps, Step{SQL: "NAK $p1 REASON $p2", Params: []Value{receipt, StringValue("retry later")}})
 		}
 	case SettleTerm:
 		if structured {
 			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleTerm})
 		} else {
-			steps = append(steps, Step{SQL: "TERM ? REASON ?", Params: []Value{receipt, StringValue("poison")}})
+			steps = append(steps, Step{SQL: "TERM $p1 REASON $p2", Params: []Value{receipt, StringValue("poison")}})
 		}
 	}
 	steps = append(steps, markerStepIn(tn, m))
@@ -849,13 +849,13 @@ func (cw *consumerWorker) redriveProbeOp(tn string) txOp {
 			n := values[j]
 			if j < padBuiltRows {
 				n /= padRepeat
-				built = append(built, Step{SQL: "UPDATE " + cwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = ?", Params: []Value{Int64Value(int64(j))}})
+				built = append(built, Step{SQL: "UPDATE " + cwPadTable + " SET v = v" + strings.Repeat(" || v", padRepeat-1) + " WHERE id = $p1", Params: []Value{Int64Value(int64(j))}})
 			}
-			tuples = append(tuples, "(?, ?)")
+			tuples = append(tuples, "("+paramMarks(len(params), 2)+")")
 			params = append(params, Int64Value(int64(j)), BytesValue(make([]byte, n)))
 		}
 		steps = append(steps, Step{SQL: "INSERT INTO " + cwPadTable + " (id, v) VALUES " + strings.Join(tuples, ", "), Params: params})
-		deletes = append(deletes, Step{SQL: "DELETE FROM " + cwPadTable + " WHERE id >= ? AND id < ?", Params: []Value{Int64Value(int64(i)), Int64Value(int64(i + padRowsPerInsert))}})
+		deletes = append(deletes, Step{SQL: "DELETE FROM " + cwPadTable + " WHERE id >= $p1 AND id < $p2", Params: []Value{Int64Value(int64(i)), Int64Value(int64(i + padRowsPerInsert))}})
 	}
 	cw.markers++
 	steps = append(append(steps, built...), Step{SQL: "REDRIVE CONSUMER " + cwFanName})

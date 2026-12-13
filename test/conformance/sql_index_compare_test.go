@@ -184,7 +184,7 @@ func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
 						}
 					}
 
-					got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: tn, Statements: steps})
+					got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: tn, Steps: steps})
 					if got.code != 0 {
 						t.Fatalf("tx overlay round %d (tenant=%q) = %v, want commit", round, tn, got)
 					}

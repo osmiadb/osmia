@@ -190,15 +190,15 @@ func TestCreateTableChecksTheConditionOfACheckConstraint(t *testing.T) {
 				{"EXISTS (SELECT 1 FROM other)", invalid},
 				{"id IN (SELECT id FROM other)", invalid},
 				{"count(*) > 0", invalid},
-				{"id > ?", invalid},
+				{"id > $p1", invalid},
 				{"NOW() IS NOT NULL", invalid},
 				{"CAST(uuidv7() AS STRING) <> ''", invalid},
 				{"id > 0 OR uuidv4() IS NULL", invalid},
 				{"last_insert_value(other.id) > 0", invalid},
 			} {
 				step := sqlStep(head + tc.cond + "))")
-				if strings.Contains(tc.cond, "$1") || strings.Contains(tc.cond, "?") {
-					step.Params = []*osmiav1.Value{int64Value(1)}
+				if strings.Contains(tc.cond, "$") {
+					step.Params = paramsOf(int64Value(1))
 				}
 				cl.execDDLFails(t, tc.want, step)
 			}
@@ -255,9 +255,9 @@ func TestACheckConditionOverTheComputedValueLimitFails(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE doubled (id INT64, body STRING, PRIMARY KEY (id), CHECK (byte_length(body || body) > 0))"))
 			over := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "computed_value"}}
-			cl.fails(t, over, sqlStep("INSERT INTO doubled (id, body) VALUES (1, ?)", stringValue(body)))
+			cl.fails(t, over, sqlStep("INSERT INTO doubled (id, body) VALUES (1, $p1)", stringValue(body)))
 			cl.batch(t, sqlStep("INSERT INTO doubled (id, body) VALUES (1, 'a')"))
-			cl.fails(t, over, sqlStep("UPDATE doubled SET body = ?", stringValue(body)))
+			cl.fails(t, over, sqlStep("UPDATE doubled SET body = $p1", stringValue(body)))
 			columns := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "body", Type: "STRING"}}
 			cl.checkBoth(t, "SELECT * FROM doubled", nil, columns, []*osmiav1.Row{values(int64Value(1), stringValue("a"))}, false)
 		},

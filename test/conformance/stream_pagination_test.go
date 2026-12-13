@@ -28,7 +28,7 @@ type pageWalk struct {
 func walkQuery(t *testing.T, cl *client, tenant, sql string, size uint32, params ...*osmiav1.Value) pageWalk {
 	t.Helper()
 	page := func(tok string) *osmiav1.QueryResponse {
-		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: params, Tenant: tenant, PageSize: size, PageToken: tok})
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenant, PageSize: size, PageToken: tok})
 		if out.code != 0 {
 			t.Fatalf("Query of %s with the tenant %q and the page_token %q = %v", sql, tenant, tok, out)
 		}
@@ -142,10 +142,10 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 				{"acme", "SELECT type FROM ev ORDER BY seq", nil, acme},
 				{"acme", "SELECT type FROM ev WHERE seq > 0 AND emitted_at <= NOW() ORDER BY seq DESC", nil, []string{"a5", "a4", "a3", "a2", "a1"}},
 				{"acme", "SELECT type FROM ev WHERE type <> 'a3' ORDER BY tenant", nil, []string{"a1", "a2", "a4", "a5"}},
-				{"", "SELECT type FROM ev WHERE tenant = ? ORDER BY seq", []*osmiav1.Value{stringValue("acme")}, acme},
+				{"", "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq", []*osmiav1.Value{stringValue("acme")}, acme},
 				{"", "SELECT type FROM ev WHERE emitted_at <= NOW() AND tenant = 'beta' ORDER BY seq", nil, []string{"b1", "b2"}},
 				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY seq DESC", nil, reversed},
-				{"", "SELECT type FROM ev WHERE tenant = ? ORDER BY seq", []*osmiav1.Value{stringValue("nobody")}, nil},
+				{"", "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq", []*osmiav1.Value{stringValue("nobody")}, nil},
 				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY ordering_key", nil, []string{"n2", "n4", "n6", "n1", "n3", "n5", "n7"}},
 				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY ordering_key DESC", nil, []string{"n7", "n5", "n3", "n1", "n6", "n4", "n2"}},
 			} {
@@ -181,16 +181,16 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 				t.Errorf("Query of %s with page_size = %v, want its read and no page_token", explain, out)
 			}
 
-			sql := "SELECT type FROM ev WHERE tenant = ? ORDER BY seq"
-			_, first := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: []*osmiav1.Value{stringValue("acme")}, PageSize: 2})
+			sql := "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq"
+			_, first := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("acme")), PageSize: 2})
 			_, own := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "SELECT type FROM ev ORDER BY seq", Tenant: "acme", PageSize: 2})
 			for _, bad := range []struct {
 				what string
 				req  *osmiav1.QueryRequest
 			}{
-				{"a page_token that is not one", &osmiav1.QueryRequest{Sql: sql, Params: []*osmiav1.Value{stringValue("acme")}, PageSize: 2, PageToken: "not-a-token"}},
-				{"the page_token of other parameters", &osmiav1.QueryRequest{Sql: sql, Params: []*osmiav1.Value{stringValue("beta")}, PageSize: 2, PageToken: first.GetNextPageToken()}},
-				{"the page_token of another query", &osmiav1.QueryRequest{Sql: "SELECT type FROM ev WHERE tenant = ? ORDER BY seq DESC", Params: []*osmiav1.Value{stringValue("acme")}, PageSize: 2, PageToken: first.GetNextPageToken()}},
+				{"a page_token that is not one", &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("acme")), PageSize: 2, PageToken: "not-a-token"}},
+				{"the page_token of other parameters", &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(stringValue("beta")), PageSize: 2, PageToken: first.GetNextPageToken()}},
+				{"the page_token of another query", &osmiav1.QueryRequest{Sql: "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq DESC", Params: paramsOf(stringValue("acme")), PageSize: 2, PageToken: first.GetNextPageToken()}},
 				{"the page_token of another tenant", &osmiav1.QueryRequest{Sql: "SELECT type FROM ev ORDER BY seq", Tenant: "beta", PageSize: 2, PageToken: own.GetNextPageToken()}},
 			} {
 				if out, _ := queryPage(t, cl, bad.req); out.reason != "INVALID_VALUE" {
@@ -298,7 +298,7 @@ func TestStreamPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 			for i, order := range []string{"seq", "emitted_at"} {
 				ring := "ring" + strconv.Itoa(i)
 				cl.execDDL(t, sqlStep("CREATE STREAM "+ring+" (max_size = '1 MiB', on_full = 'DROP_OLDEST')"))
-				emit := func(typ string) { cl.emitIn(t, "", sqlStep("EMIT INTO "+ring+" TYPE '"+typ+"' PAYLOAD ?", payload)) }
+				emit := func(typ string) { cl.emitIn(t, "", sqlStep("EMIT INTO "+ring+" TYPE '"+typ+"' PAYLOAD $p1", payload)) }
 				emit("e1")
 				emit("e2")
 				sql := "SELECT type FROM " + ring + " ORDER BY " + order
@@ -365,7 +365,7 @@ func TestStreamPaginationConflictsOnlyInItsPage(t *testing.T) {
 					tok = a.run(t, pageStep(sql, 2, tok)).GetNextPageToken()
 				}
 			}
-			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
 			cl.emitIn(t, "", sqlStep(tc.write))
 			got := a.commit(t)
 			if tc.want == nil {

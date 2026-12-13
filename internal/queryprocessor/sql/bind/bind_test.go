@@ -87,15 +87,15 @@ func reasonOf(err error) reasons.Error {
 func TestBindInfersParameterTypesStatically(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
-	b, err := bindInBound(t, "SELECT id FROM t WHERE name = ?", c, c)
+	b, err := bindInBound(t, "SELECT id FROM t WHERE name = $p1", c, c)
 	if err != nil {
-		t.Fatalf("bind WHERE name = ?: %v", err)
+		t.Fatalf("bind WHERE name = $p1: %v", err)
 	}
 	if len(b.Params) != 1 || b.Params[0].Type.String() != "Nullable(STRING)" || b.Params[0].Exact {
 		t.Errorf("inferred params = %+v, want [Nullable(STRING) exact=false]", b.Params)
 	}
-	if _, err := bindIn(t, "SELECT ?", c, c); reasonOf(err) != reasons.TypeMismatch {
-		t.Errorf("bind SELECT ?: %v, want TYPE_MISMATCH", err)
+	if _, err := bindIn(t, "SELECT $p1", c, c); reasonOf(err) != reasons.TypeMismatch {
+		t.Errorf("bind SELECT $p1: %v, want TYPE_MISMATCH", err)
 	}
 }
 
@@ -184,7 +184,7 @@ func TestTheTenantIDOfPurgeIsAStringOrAnInt64(t *testing.T) {
 	}{
 		{sql: "PURGE TENANT 'tenant_42'", table: items(t), tn: tn},
 		{sql: "PURGE TENANT 7", table: items(t), tn: tn},
-		{sql: "PURGE TENANT ?", table: items(t), tn: tn},
+		{sql: "PURGE TENANT $p1", table: items(t), tn: tn},
 		{sql: "PURGE TENANT FALSE", table: items(t), tn: tn, want: reasons.TypeMismatch},
 		{sql: "PURGE TENANT 'tenant_42'", table: items(t), want: reasons.InvalidRequest},
 	} {
@@ -363,8 +363,8 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"EMIT INTO s (id) VALUES (1)",
 		"EMIT INTO s",
 		"SELECT count(*) FILTER (WHERE id > 0) FROM t",
-		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM ? TO ? STEP '1 day'",
-		"SELECT id FROM t WHERE OPTIONAL (id = ?)",
+		"SELECT date_trunc('day', created_at) AS d, count(*) FROM t GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day'",
+		"SELECT id FROM t WHERE OPTIONAL (id = $p1)",
 		"UPDATE t SET OPTIONAL id = 1 WHERE id = 1",
 		"SELECT id FROM t ORDER BY SWITCH $sort WHEN 'a' THEN id ASC END",
 		"CREATE TENANT TYPE tenant_id AS STRING",

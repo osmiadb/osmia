@@ -84,12 +84,7 @@ func (p *parser) clauses() *Query {
 // <order_item>, ... END after ORDER BY.
 func (p *parser) orderSwitch() *OrderSwitch {
 	sw := &OrderSwitch{At: p.expectKeyword("SWITCH")}
-	pt := p.expect(tParam)
-	if pt.text == "" {
-		fail(pt.pos, "ORDER BY SWITCH requires a named parameter")
-	}
-	p.params++
-	sw.Param = &Param{At: pt.pos, Index: p.params - 1, Name: pt.text}
+	sw.Param = p.param(p.expect(tParam))
 	if p.acceptKeyword("DEFAULT") {
 		dt := p.expect(tString)
 		sw.Default = &Literal{At: dt.pos, Kind: LiteralString, Text: dt.text}

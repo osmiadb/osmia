@@ -383,7 +383,7 @@ func TestTheQuantileOfPercentileIsALiteral(t *testing.T) {
 		"0": {}, "1": {}, "0.5": {}, "5e-1": {}, "-0": {}, "1.000": {},
 		"1.5": reasons.ValueOutOfRange, "-0.1": reasons.ValueOutOfRange, "2": reasons.ValueOutOfRange, "-1": reasons.ValueOutOfRange,
 		"1.0000000000000001e0": {}, "1e400": reasons.ValueOutOfRange,
-		"c": reasons.TypeMismatch, "?": reasons.TypeMismatch, "'0.5'": reasons.TypeMismatch, "NULL": reasons.TypeMismatch,
+		"c": reasons.TypeMismatch, "$p1": reasons.TypeMismatch, "'0.5'": reasons.TypeMismatch, "NULL": reasons.TypeMismatch,
 		"0.5 + 0": reasons.TypeMismatch, "CAST(0.5 AS FLOAT64)": reasons.TypeMismatch,
 	} {
 		_, err := bindIn(t, "SELECT percentile(c, "+p+") AS v FROM t", cat, cat)

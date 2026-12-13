@@ -55,7 +55,7 @@ func violation(reason string) failure {
 // columns of the error.
 func (c *client) failsAs(t *testing.T, want failure, sql string) {
 	t.Helper()
-	got := c.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(sql)}})
+	got := c.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(sql)}})
 	if got.code != want.code || got.reason != want.reason {
 		t.Errorf("ExecuteTx of %s = %v, want the code %s and the reason %s", sql, got, want.code, want.reason)
 	}
@@ -141,9 +141,9 @@ func TestAddColumnGivesTheRowsThatAreThereTheValueOfItsDefault(t *testing.T) {
 // a table without rows. A column whose values the DB computes for each
 // row, such as a generated column, an AUTO_INCREMENT column, a link, or a
 // DEFAULT that changes at each call, runs in a job on a table that exists:
-// without IN BACKGROUND it fails with INVALID_REQUEST, and this server runs
-// no such job. The other actions take no IN BACKGROUND. A failed statement
-// changes nothing.
+// without START JOB it fails with INVALID_REQUEST, and this server runs no
+// such job. The other actions take no START JOB. A failed statement changes
+// nothing.
 func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -163,18 +163,22 @@ func TestAddColumnKeepsTheRulesOfTheColumnsAndOfTheJobs(t *testing.T) {
 				{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", existsAlready("COLUMN", "public.items.name")},
 				{"ALTER TABLE items ADD COLUMN _note Nullable(STRING)", invalidValue},
 				{"ALTER TABLE items ADD COLUMN note Nullable(STRING) TTL now() SET NULL", unbuilt},
-				{"ALTER TABLE items ADD COLUMN note Nullable(STRING) IN BACKGROUND", invalidRequest},
-				{"ALTER TABLE items DROP COLUMN qty IN BACKGROUND", invalidRequest},
+				{"START JOB ALTER TABLE items ADD COLUMN note Nullable(STRING)", invalidRequest},
+				{"START JOB ALTER TABLE items DROP COLUMN qty", invalidRequest},
 				{"ALTER TABLE items ADD COLUMN twice INT64 AS (id * 2) STORED", invalidRequest},
-				{"ALTER TABLE items ADD COLUMN twice INT64 AS (id * 2) STORED IN BACKGROUND", unbuilt},
+				{"START JOB ALTER TABLE items ADD COLUMN twice INT64 AS (id * 2) STORED", unbuilt},
 				{"ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT", invalidRequest},
-				{"ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT IN BACKGROUND", unbuilt},
+				{"START JOB ALTER TABLE items ADD COLUMN n INT64 AUTO_INCREMENT", unbuilt},
 				{"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()", invalidRequest},
-				{"ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7() IN BACKGROUND", unbuilt},
+				{"START JOB ALTER TABLE items ADD COLUMN u UUID DEFAULT uuidv7()", unbuilt},
 				{"ALTER TABLE items ADD LINK tag_link (name) TO tags", invalidRequest},
-				{"ALTER TABLE items ADD LINK tag_link (name) TO tags IN BACKGROUND", unbuilt},
+				{"START JOB ALTER TABLE items ADD LINK tag_link (name) TO tags", unbuilt},
 				{"ALTER TABLE nowhere ADD COLUMN note Nullable(STRING)", notFoundOf("TABLE", "public.nowhere")},
 			} {
+				if strings.HasPrefix(f.sql, "START JOB ") {
+					cl.startJobFails(t, f.want, f.sql)
+					continue
+				}
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
 			cl.execDDLFails(t, existsAlready("COLUMN", "public.items.qty"), sqlStep("ALTER TABLE items ADD COLUMN note Nullable(STRING)"), sqlStep("ALTER TABLE items ADD COLUMN qty INT64 DEFAULT 1"))
@@ -238,8 +242,8 @@ func TestAlterTableRunsInNoInteractiveTransaction(t *testing.T) {
 
 // On a table that the same DDL transaction created, which has no rows, ADD
 // COLUMN of a generated column, an AUTO_INCREMENT column, a column whose
-// DEFAULT changes at each call, and a link applies at once, and takes no
-// IN BACKGROUND. The columns then work as the columns of CREATE TABLE.
+// DEFAULT changes at each call, and a link applies at once, with no job.
+// The columns then work as the columns of CREATE TABLE.
 func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -252,7 +256,6 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 			cl.execDDL(t, sqlStep(createTags))
 			cl.batch(t, sqlStep("INSERT INTO tags (name) VALUES ('x')"))
 			const create = "CREATE TABLE logs (id INT64, a INT64, PRIMARY KEY (id))"
-			cl.execDDLFails(t, invalidRequest, sqlStep(create), sqlStep("ALTER TABLE logs ADD COLUMN twice INT64 AS (a * 2) STORED IN BACKGROUND"))
 			cl.execDDLFails(t, invalidRequest, sqlStep(create), sqlStep("ALTER TABLE logs ADD COLUMN b STRING"))
 			cl.execDDL(t, sqlStep(create),
 				sqlStep("ALTER TABLE logs ADD COLUMN twice INT64 AS (a * 2) STORED"),
@@ -537,7 +540,7 @@ func TestAddColumnKeepsTheLimitsOfADefinition(t *testing.T) {
 				}
 				before := gauge(t, s, catalogBytes)
 				add := sqlStep(fmt.Sprintf("ALTER TABLE big ADD COLUMN c%d Nullable(%s)", i, structFields))
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{add}})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{add}})
 				if got.code == 0 {
 					continue
 				}
@@ -587,7 +590,7 @@ func TestAlterTableKeepsTheLimitOfTheCatalog(t *testing.T) {
 					t.Fatalf("ADD COLUMN of Struct columns did not reach the limit of the catalog at %v bytes", gauge(t, s, catalogBytes))
 				}
 				add := sqlStep(fmt.Sprintf("ALTER TABLE grow ADD COLUMN c%d Nullable(%s)", i, structFields))
-				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{add}})
+				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{add}})
 				if got.code == 0 {
 					continue
 				}
@@ -660,7 +663,7 @@ func TestScaleAlterTableTakesTheSameTimeWhateverTheRows(t *testing.T) {
 			for id := first; id < first+scaleAlterPerBatch && id <= rows; id++ {
 				ids = append(ids, strconv.Itoa(id))
 			}
-			cl.batch(t, sqlStep("INSERT INTO big (id, grp, num, tag, pad) SELECT x, x % 4, x, CAST(x AS STRING), ? FROM unnest(ARRAY["+strings.Join(ids, ", ")+"]) AS x", pad))
+			cl.batch(t, sqlStep("INSERT INTO big (id, grp, num, tag, pad) SELECT x, x % 4, x, CAST(x AS STRING), $p1 FROM unnest(ARRAY["+strings.Join(ids, ", ")+"]) AS x", pad))
 		}
 		total := 0.0
 		for _, sql := range scaleAlterActions {
@@ -668,7 +671,7 @@ func TestScaleAlterTableTakesTheSameTimeWhateverTheRows(t *testing.T) {
 			cl.execDDL(t, sqlStep(sql))
 			total += executeTxSeconds(t, s) - before
 		}
-		r := cl.batch(t, sqlStep("SELECT count(*) AS n FROM huge WHERE pad = ?", pad))[0]
+		r := cl.batch(t, sqlStep("SELECT count(*) AS n FROM huge WHERE pad = $p1", pad))[0]
 		if got := r.GetRows().GetRows()[0].GetValues()[0].GetInt64Value(); got != int64(rows) {
 			t.Errorf("after the actions, the table has %d rows with their values, want %d", got, rows)
 		}

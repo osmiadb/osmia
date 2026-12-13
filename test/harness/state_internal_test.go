@@ -606,8 +606,8 @@ func TestCheckStateStreamFalsification(t *testing.T) {
 			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
 		}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{
-			{SQL: "EMIT INTO " + keepStream + " TYPE ? PAYLOAD ?", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
-			{SQL: "INSERT INTO " + markerTable + " (id) VALUES (?)", Params: []Value{Int64Value(1)}},
+			{SQL: "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(1)}},
 		}},
 	}
 	_, _, base := runScript(t, reqs, []Outcome{OK, OK})

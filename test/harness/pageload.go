@@ -147,29 +147,29 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 			case 0:
 				return pageQuerySpec{
 					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat ASC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat DESC",
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat ASC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat DESC",
 					params: []Value{Int64Value(0), StringValue([]string{"a", "b"}[rng.IntN(2)])},
 				}
 			case 1:
 				return pageQuerySpec{
 					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id DESC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id ASC",
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id DESC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id ASC",
 					params: []Value{StringValue("a"), StringValue("b")},
 				}
 			case 2:
 				return pageQuerySpec{
 					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
 					params: []Value{Int64Value(0), Int64Value(1)},
 				}
 			default:
 				return pageQuerySpec{
 					table:  bmTable,
-					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND has_any(tags, ARRAY[?, ?]) ORDER BY cat ASC",
-					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= ? AND has_any(tags, ARRAY[?, ?]) ORDER BY cat DESC",
+					sql:    "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND has_any(tags, ARRAY[$p2, $p3]) ORDER BY cat ASC",
+					altSQL: "SELECT id, cat, flag, tags, w FROM " + bmTable + " WHERE cat >= $p1 AND has_any(tags, ARRAY[$p2, $p3]) ORDER BY cat DESC",
 					params: []Value{Int64Value(0), StringValue("a"), StringValue("c")},
 				}
 			}
@@ -223,8 +223,8 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		case 2:
 			return pageQuerySpec{
 				table:  tbl,
-				sql:    "SELECT k, n, b, w FROM " + tbl + " WHERE n >= ? ORDER BY k ASC",
-				altSQL: "SELECT k, n, b, w FROM " + tbl + " WHERE n >= ? ORDER BY k DESC",
+				sql:    "SELECT k, n, b, w FROM " + tbl + " WHERE n >= $p1 ORDER BY k ASC",
+				altSQL: "SELECT k, n, b, w FROM " + tbl + " WHERE n >= $p1 ORDER BY k DESC",
 				params: []Value{Int64Value(startAmount - 5)},
 			}
 		case 3:
@@ -237,8 +237,8 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		case 4:
 			return pageQuerySpec{
 				table:  tbl,
-				sql:    "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n ASC",
-				altSQL: "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n DESC",
+				sql:    "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n ASC",
+				altSQL: "SELECT k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n DESC",
 				params: []Value{Int64Value(startAmount - 5)},
 			}
 		default:
@@ -260,32 +260,32 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		case 0:
 			return pageQuerySpec{
 				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat ASC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND (flag = true OR has(tags, ?)) ORDER BY cat DESC",
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat ASC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND (flag = true OR has(tags, $p2)) ORDER BY cat DESC",
 				params:     []Value{Int64Value(0), Int64Value(int64(1 + rng.IntN(2)))},
 				tenantOnly: true,
 			}
 		case 1:
 			return pageQuerySpec{
 				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id DESC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[?, ?]) ORDER BY id ASC",
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id DESC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE NOT (flag = false) AND has_any(tags, ARRAY[$p1, $p2]) ORDER BY id ASC",
 				params:     []Value{Int64Value(1), Int64Value(2)},
 				tenantOnly: true,
 			}
 		case 2:
 			return pageQuerySpec{
 				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = ? OR cat = ?) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat DESC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE (cat = $p1 OR cat = $p2) AND (flag IS NULL OR flag = true) ORDER BY cat ASC",
 				params:     []Value{Int64Value(0), Int64Value(1)},
 				tenantOnly: true,
 			}
 		default:
 			return pageQuerySpec{
 				table:      tbmTable,
-				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND has_all(tags, ARRAY[?]) ORDER BY cat ASC",
-				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= ? AND has_all(tags, ARRAY[?]) ORDER BY cat DESC",
+				sql:        "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND has_all(tags, ARRAY[$p2]) ORDER BY cat ASC",
+				altSQL:     "SELECT g, id, cat, flag, tags, w FROM " + tbmTable + " WHERE cat >= $p1 AND has_all(tags, ARRAY[$p2]) ORDER BY cat DESC",
 				params:     []Value{Int64Value(0), Int64Value(1)},
 				tenantOnly: true,
 			}
@@ -347,8 +347,8 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		default:
 			return pageQuerySpec{
 				table:      ccTable,
-				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= ? ORDER BY s.l1.rank ASC NULLS LAST",
-				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= ? ORDER BY s.l1.rank DESC NULLS FIRST",
+				sql:        "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= $p1 ORDER BY s.l1.rank ASC NULLS LAST",
+				altSQL:     "SELECT s.id, s.l1.rank, s.w FROM " + ccTable + " AS s WHERE s.l1.rank >= $p1 ORDER BY s.l1.rank DESC NULLS FIRST",
 				params:     []Value{Int64Value(10)},
 				tenantOnly: true,
 			}
@@ -386,8 +386,8 @@ func (p *planner) pageQuery(rng *rand.Rand, tn string) pageQuerySpec {
 		case 3:
 			return pageQuerySpec{
 				table:      tbl,
-				sql:        "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n ASC",
-				altSQL:     "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= ?) AND NOT (b = false) ORDER BY n DESC",
+				sql:        "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n ASC",
+				altSQL:     "SELECT g, k, n, b, w FROM " + tbl + " WHERE (b = true OR n >= $p1) AND NOT (b = false) ORDER BY n DESC",
 				params:     []Value{Int64Value(startAmount - 5)},
 				tenantOnly: true,
 			}

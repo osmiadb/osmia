@@ -88,7 +88,7 @@ func (p *planner) ownTable(rng *rand.Rand, tn string) string {
 // pointRead returns the statement that reads the row at the key k of the
 // table name.
 func pointRead(name string, k int64) Step {
-	return Step{SQL: "SELECT * FROM " + name + " WHERE k >= ? AND k < ?", Params: []Value{Int64Value(k), Int64Value(k + 1)}}
+	return Step{SQL: "SELECT * FROM " + name + " WHERE k >= $p1 AND k < $p2", Params: []Value{Int64Value(k), Int64Value(k + 1)}}
 }
 
 // readThenWrite returns a Transaction with the tenant ID tn, or with none
@@ -118,7 +118,7 @@ func (p *planner) readThenWrite(rng *rand.Rand, tn string) txOp {
 		reads = append(reads, pointRead(name, k))
 	}
 	set := func(k, n int64) Step {
-		return Step{SQL: "UPDATE " + name + " SET n = ?, w = ? WHERE k = ?", Params: []Value{Int64Value(n), writerValue(m), Int64Value(k)}}
+		return Step{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = $p3", Params: []Value{Int64Value(n), writerValue(m), Int64Value(k)}}
 	}
 	decide := func(results []StepResult) ([]Step, bool) {
 		var writes []Step
@@ -126,7 +126,7 @@ func (p *planner) readThenWrite(rng *rand.Rand, tn string) txOp {
 			n, state := amountOf(results[0])
 			switch {
 			case state == rowMissing:
-				writes = []Step{{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(keys[0]), writerValue(m), NullValue(), Int64Value(startAmount)}}}
+				writes = []Step{{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(keys[0]), writerValue(m), NullValue(), Int64Value(startAmount)}}}
 			case state == rowNullAmount:
 				writes = []Step{set(keys[0], startAmount)}
 			case state == rowAmount && n+amount >= 0:
@@ -281,9 +281,6 @@ type txRun struct {
 	// replayed says that the server answered BeginTx with the committed
 	// answer of the idempotency key, in place of begun.
 	replayed bool
-	// emits are what the answer committed gave the events of the
-	// transaction.
-	emits []EmitResult
 	// err is the error that ended the transaction: of the server, of the
 	// connection, or errClientCut.
 	err error
@@ -323,7 +320,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 		return run, nil
 	case !end && p.key != "" && res.GetCommitted().GetReplayed():
 		// The key has a valid record: the stream ends after committed.
-		run.replayed, run.emits = true, emitResults(res.GetCommitted().GetEmits())
+		run.replayed = true
 		res, end, err = t.answer()
 		if err == nil && !end {
 			return run, outOfOrder("BeginTx", "the end of the stream after committed", res)
@@ -375,7 +372,7 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 			}
 		}
 		at := p.cut != nil && !p.cut.afterCommit && p.cut.step == i+1
-		params, err := protoValues(steps[i].Params)
+		params, err := protoParams(steps[i].Params)
 		if err != nil {
 			return run, err
 		}
@@ -473,7 +470,6 @@ func (c *serverClient) transact(ctx context.Context, p txOp, sent func(Step) err
 	case end || res.GetCommitted() == nil:
 		return run, outOfOrder("CommitTx", "committed", res)
 	}
-	run.emits = emitResults(res.GetCommitted().GetEmits())
 	// The answer committed says that the transaction committed. An error of
 	// the stream after it, as when a kill ends the server, does not change
 	// that.
@@ -553,7 +549,7 @@ func (c *serverClient) sendTransaction(ctx context.Context, op, w int, p txOp, r
 	if err != nil {
 		return Event{}, err
 	}
-	end := Event{Type: string(o), Response: &Response{Results: run.results, Replayed: run.replayed, Emits: run.emits}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut}
+	end := Event{Type: string(o), Response: &Response{Results: run.results, Replayed: run.replayed}, Code: code, Reason: reason, Finish: run.finish, Cut: run.cut}
 	if run.err != nil {
 		end.Error = run.err.Error()
 	}

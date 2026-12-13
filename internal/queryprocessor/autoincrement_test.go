@@ -75,7 +75,7 @@ func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := l.ExecuteTx(t.Context(), tn, []Step{step("INSERT INTO notes (body) VALUES ('n')")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tn, []Step{step("INSERT INTO notes (body) VALUES ('n')")}, nil, nil); err != nil {
 			t.Fatalf("INSERT of the tenant %s: %v", name, err)
 		}
 	}
@@ -90,13 +90,13 @@ func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = l.ExecuteTx(t.Context(), ta, []Step{step("INSERT INTO notes (tenant_id, body) VALUES ('tb', 'n')")}, nil, nil)
+	_, err = executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (tenant_id, body) VALUES ('tb', 'n')")}, nil, nil)
 	wantReason(t, "an INSERT of a row of another tenant", err, reasons.TenantMismatch)
 	tb, err := tenant.Parse("tb", "the tenant of the test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := l.ExecuteTx(t.Context(), tb, []Step{step("INSERT INTO notes (body) VALUES ('n') RETURNING id")}, nil, nil)
+	res, err := executeTx(l, t.Context(), tb, []Step{step("INSERT INTO notes (body) VALUES ('n') RETURNING id")}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestLastInsertValueGivesTheLastRowOfTheTransaction(t *testing.T) {
 		step("SELECT last_insert_value(counted.id) AS c, last_insert_value(lines.id) AS l, last_insert_value(lines.parent) AS p"),
 	)
 	wantRows(t, "the last rows", res[2], [][]types.Value{{i64(2), i64(1), i64(2)}})
-	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("SELECT last_insert_value(counted.id) AS c")}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("SELECT last_insert_value(counted.id) AS c")}, nil, nil)
 	wantReason(t, "last_insert_value() in a batch that added no row", err, reasons.InvalidRequest)
 }
 
@@ -137,7 +137,7 @@ func TestABatchThatRunsAgainTakesNewNumbers(t *testing.T) {
 		return nil
 	}
 	steps := []Step{step("SELECT * FROM counted"), step("INSERT INTO counted (name) VALUES ('again')")}
-	if _, err := l.ExecuteTx(t.Context(), tenant.ID{}, steps, fit, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.ID{}, steps, fit, nil); err != nil {
 		t.Fatalf("the batch that conflicts once: %v", err)
 	}
 	if runs != 2 {
@@ -159,7 +159,7 @@ func TestABatchThatRunsAloneTakesItsNumbersThroughTheRun(t *testing.T) {
 	}
 	c := &contender{t: t, l: l, clock: clock, others: everyRun, took: time.Millisecond}
 	steps := []Step{addOne, step("INSERT INTO counted (name) VALUES ('alone') RETURNING id")}
-	res, err := l.ExecuteTx(t.Context(), tenant.ID{}, steps, c.fit, nil)
+	res, err := executeTx(l, t.Context(), tenant.ID{}, steps, c.fit, nil)
 	if err != nil {
 		t.Fatalf("the batch that runs alone: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestANewTermGivesNoNumberOfTheTermBefore(t *testing.T) {
 		e := newEnv(t, true)
 		l := startLeader(t, e)
 		batch(t, l, step(createCounted))
-	batch(t, l, step("INSERT INTO counted (name) VALUES ('a'), ('b')"))
+		batch(t, l, step("INSERT INTO counted (name) VALUES ('a'), ('b')"))
 		next := startLeader(t, e)
 		batch(t, next, step("INSERT INTO counted (name) VALUES ('c')"))
 		wantIDs(t, "after the commits of two terms", next, 1, 2, 3)
@@ -247,7 +247,7 @@ func TestPurgeTenantDeletesTheCountersOfTheTenantAndTruncateKeepsThem(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, err := l.ExecuteTx(t.Context(), tn, steps, nil, nil)
+		res, err := executeTx(l, t.Context(), tn, steps, nil, nil)
 		if err != nil {
 			t.Fatalf("the batch of the tenant %s: %v", name, err)
 		}
@@ -281,18 +281,18 @@ func TestATransactionThatTakesANumberAfterAPurgeOfTheCounterConflicts(t *testing
 			t.Fatal(err)
 		}
 		batch(t, l, step(createNotes))
-		if _, err := l.ExecuteTx(t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		old := openInteractiveIn(t, l, ta)
 		wantRows(t, "the rows of the snapshot", old.execute(t, "SELECT count(*) FROM notes"), [][]types.Value{{i64(2)}})
-		if _, err := l.ExecuteTx(t.Context(), ta, []Step{step("PURGE TENANT 'a'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), ta, []Step{step("PURGE TENANT 'a'")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		old.in <- openStep{sql: "INSERT INTO notes (body) VALUES ('z')"}
 		wantReason(t, "the INSERT after the purge of the counter", (<-old.out).err, reasons.TxConflict)
 		wantReason(t, "the end of the transaction", old.end(Rollback), reasons.TxConflict)
-		res, err := l.ExecuteTx(t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('z') RETURNING id")}, nil, nil)
+		res, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('z') RETURNING id")}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -313,15 +313,15 @@ func TestABatchThatTakesANumberAfterAPurgeOfTheCounterRunsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch(t, l, step(createNotes))
-	if _, err := l.ExecuteTx(t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('x'), ('y')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	l.adj.(*testAdjudicator).beforeTake = func() {
-		if _, err := l.ExecuteTx(t.Context(), ta, []Step{step("PURGE TENANT 'a'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), ta, []Step{step("PURGE TENANT 'a'")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	res, err := l.ExecuteTx(t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('z') RETURNING id")}, nil, nil)
+	res, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (body) VALUES ('z') RETURNING id")}, nil, nil)
 	if err != nil {
 		t.Fatalf("the batch that takes a number after the purge of the counter: %v", err)
 	}

@@ -35,20 +35,20 @@ func probeBlobRowValueOverhead(t *testing.T, s *osmiaServer, cl *client) int {
 		}
 		fmt.Fprintf(&bulk, "(%d, '')", 500000+i)
 	}
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(bulk.String())); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch(bulk.String())); err != nil {
 		t.Fatalf("seed shard_0 history: %v", err)
 	}
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch("DELETE FROM blobs")); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch("DELETE FROM blobs")); err != nil {
 		t.Fatalf("clean seed rows: %v", err)
 	}
 	const sampleLen = 2 << 20 // 2 MiB shares the 4-byte varint length prefix with 32 MiB.
 	hBefore, _ := historyCounts(t, s)
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch(sqlRepeatInsert("blobs", "id", "body", 999999, 'p', sampleLen))); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch(sqlRepeatInsert("blobs", "id", "body", 999999, 'p', sampleLen))); err != nil {
 		t.Fatalf("insert probe row: %v", err)
 	}
 	hAfter, _ := historyCounts(t, s)
 	total := tableSizeBytes(t, cl, "blobs")
-	if _, err := cl.db.ExecuteTx(t.Context(), sqlBatch("DELETE FROM blobs WHERE id = 999999")); err != nil {
+	if _, err := cl.rawTx(t.Context(), sqlBatch("DELETE FROM blobs WHERE id = 999999")); err != nil {
 		t.Fatalf("delete probe row: %v", err)
 	}
 	keyLen := int(hAfter - hBefore)
@@ -76,12 +76,12 @@ func TestARowOverTheSizeLimitFails(t *testing.T) {
 			overhead := probeBlobRowValueOverhead(t, s, cl)
 			at := strings.Repeat("a", rowMaxBytes-overhead)
 			over := at + "a"
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, ?)", stringValue(at)))
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (2, '')"), sqlStep("UPDATE blobs SET body = ? WHERE id = 2", stringValue(at)))
+			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(at)))
+			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (2, '')"), sqlStep("UPDATE blobs SET body = $p1 WHERE id = 2", stringValue(at)))
 
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "row"}}
-			cl.fails(t, want, sqlStep("INSERT INTO blobs (id, body) VALUES (3, ?)", stringValue(over)))
-			cl.fails(t, want, sqlStep("DELETE FROM blobs WHERE id = 2"), sqlStep("UPDATE blobs SET body = ? WHERE id = 1", stringValue(over)))
+			cl.fails(t, want, sqlStep("INSERT INTO blobs (id, body) VALUES (3, $p1)", stringValue(over)))
+			cl.fails(t, want, sqlStep("DELETE FROM blobs WHERE id = 2"), sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(over)))
 			r := cl.batch(t, sqlStep("SELECT id FROM blobs"))[0]
 			if r.GetCount() != 2 {
 				t.Errorf("SELECT after the failed batches has the count %d, want 2", r.GetCount())
@@ -176,12 +176,12 @@ func TestTheRowsThatAStatementCollectsCountInTheWorkingMemory(t *testing.T) {
 			cl.batch(t, sqlStep("DELETE FROM blobs"))
 			overhead := probeBlobRowValueOverhead(t, s, cl)
 			fullRow := strings.Repeat("a", rowMaxBytes-overhead)
-			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, ?)", stringValue(fullRow)))
-			cl.fails(t, want, sqlStep("UPDATE blobs SET body = ? WHERE id = 1", stringValue(fullRow)))
-			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = ? WHERE id = 1", stringValue(strings.Repeat("u", 31<<20))))[0]; r.GetCount() != 1 {
+			cl.batch(t, sqlStep("INSERT INTO blobs (id, body) VALUES (1, $p1)", stringValue(fullRow)))
+			cl.fails(t, want, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(fullRow)))
+			if r := cl.batch(t, sqlStep("UPDATE blobs SET body = $p1 WHERE id = 1", stringValue(strings.Repeat("u", 31<<20))))[0]; r.GetCount() != 1 {
 				t.Errorf("UPDATE of the row 1 has the count %d, want 1", r.GetCount())
 			}
-			cl.checkBoth(t, "SELECT id FROM blobs WHERE byte_length(body) = ?", []*osmiav1.Value{int64Value(31 << 20)}, idColumn, []*osmiav1.Row{values(int64Value(1))}, true)
+			cl.checkBoth(t, "SELECT id FROM blobs WHERE byte_length(body) = $p1", []*osmiav1.Value{int64Value(31 << 20)}, idColumn, []*osmiav1.Row{values(int64Value(1))}, true)
 		},
 	})
 }
@@ -231,8 +231,8 @@ func TestBitmapCombinationOverWorkingMemoryLimitFails(t *testing.T) {
 			cl.batch(t, sqlStep(vals.String()))
 
 			const (
-				emptySQL = "SELECT b.id, EXISTS (SELECT 1 FROM bm AS x WHERE x.a = ? AND x.b = ?) AS ok FROM blobs AS b ORDER BY b.body"
-				hitSQL   = "SELECT b.id, EXISTS (SELECT 1 FROM bm AS x WHERE x.a = ? AND x.b = ?) AS ok FROM blobs AS b ORDER BY b.body"
+				emptySQL = "SELECT b.id, EXISTS (SELECT 1 FROM bm AS x WHERE x.a = $p1 AND x.b = $p2) AS ok FROM blobs AS b ORDER BY b.body"
+				hitSQL   = "SELECT b.id, EXISTS (SELECT 1 FROM bm AS x WHERE x.a = $p1 AND x.b = $p2) AS ok FROM blobs AS b ORDER BY b.body"
 			)
 			hitParams := []*osmiav1.Value{stringValue(markerSQLLiteral), stringValue(markerParameter)}
 			emptyParams := []*osmiav1.Value{stringValue("no-match-a"), stringValue("no-match-b")}
@@ -240,7 +240,7 @@ func TestBitmapCombinationOverWorkingMemoryLimitFails(t *testing.T) {
 			// Probe exact remaining headroom for row 3 under emptySQL so we leave
 			// 128 B below 64 MiB for the tight case and 8 KiB for the roomy case.
 			maxRow3 := probeMaxSize(t, "bitmap sort headroom", 1<<20, 3<<20, func(n int) bool {
-				_, err := cl.db.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{
+				_, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{
 					sqlStep("UPDATE blobs SET body = (" + sqlRepeatQuery('c', n) + ") WHERE id = 3"),
 					sqlStep(emptySQL, emptyParams...),
 				}})
@@ -267,7 +267,7 @@ func TestBitmapCombinationOverWorkingMemoryLimitFails(t *testing.T) {
 			// combination crosses 64 MiB and fails with SIZE_LIMIT_EXCEEDED(statement_memory).
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}
 			cl.fails(t, want, sqlStep(hitSQL, hitParams...))
-			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: hitSQL, Params: hitParams})
+			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: hitSQL, Params: paramsOf(hitParams...)})
 			checkFailure(t, "Query of multi-index bitmap over statement_memory", got, want)
 
 			// 3. Freeing 8 KiB headroom lets the exact same multi-index bitmap query succeed.

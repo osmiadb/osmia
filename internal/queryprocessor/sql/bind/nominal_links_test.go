@@ -283,13 +283,13 @@ func TestAlterTableLinkAndNominalSwitchBind(t *testing.T) {
 		t.Errorf("nominal -> Nullable(base): got %v, want INVALID_REQUEST", err)
 	}
 
-	// ADD LINK on existing table requires IN BACKGROUND (INVALID_REQUEST without, UNIMPLEMENTED with),
-	// while same-DDL-tx table allows immediate ADD LINK without IN BACKGROUND.
+	// ADD LINK on existing table requires START JOB (INVALID_REQUEST without, UNIMPLEMENTED with),
+	// while same-DDL-tx table allows immediate ADD LINK without START JOB.
 	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); reasonOf(err) != reasons.InvalidRequest {
-		t.Errorf("ADD LINK on existing table without IN BACKGROUND: got %v, want INVALID_REQUEST", err)
+		t.Errorf("ADD LINK on existing table without START JOB: got %v, want INVALID_REQUEST", err)
 	}
-	if _, err := bindAlter(t, "ALTER TABLE child ADD LINK p2 (parent_id) TO parent IN BACKGROUND", cat, cat, cat); reasonOf(err) != reasons.Unimplemented {
-		t.Errorf("ADD LINK on existing table with IN BACKGROUND: got %v, want UNIMPLEMENTED", err)
+	if _, err := bindAlter(t, "START JOB ALTER TABLE child ADD LINK p2 (parent_id) TO parent", cat, cat, cat); reasonOf(err) != reasons.Unimplemented {
+		t.Errorf("ADD LINK on existing table with START JOB: got %v, want UNIMPLEMENTED", err)
 	}
 	emptySnap := newMemCatalog()
 	emptySnap.addTable(catalog.PublicID, "parent", parent)

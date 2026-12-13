@@ -24,7 +24,7 @@ func (c *client) execTxWithHeaders(t *testing.T, req *osmiav1.ExecuteTxRequest, 
 	for _, v := range minVersions {
 		info.RequestHeader().Add(minCatalogVersionHeader, v)
 	}
-	res, err := c.db.ExecuteTx(ctx, req)
+	res, err := c.rawTx(ctx, req)
 	return record(t, "ExecuteTx", res, err), res, info.ResponseHeader().Values(catalogVersionHeader)
 }
 

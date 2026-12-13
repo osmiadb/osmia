@@ -85,7 +85,7 @@ func (g *queryGen) w(texts ...string) {
 
 // v writes a parameter with the value v.
 func (g *queryGen) v(v Value) {
-	g.sql.WriteString("?")
+	g.sql.WriteString(mark(len(g.params)))
 	g.params = append(g.params, v)
 }
 

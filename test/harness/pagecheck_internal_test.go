@@ -99,7 +99,7 @@ func paginationScript(t *testing.T) ([]Op, []Commit, Model, []LogLine) {
 		// Single-snapshot multi-page interactive Transaction with residual WHERE (key-order lookahead -> empty trailing page).
 		{
 			method: MethodTransaction,
-			steps:  []Step{{SQL: "SELECT k, n, b, w FROM t0 WHERE n >= ? ORDER BY k ASC", Params: []Value{Int64Value(100)}, PageSize: 2, PageDir: PageForward}},
+			steps:  []Step{{SQL: "SELECT k, n, b, w FROM t0 WHERE n >= $p1 ORDER BY k ASC", Params: []Value{Int64Value(100)}, PageSize: 2, PageDir: PageForward}},
 			pageWalk: &pageWalk{
 				backward: true,
 				maxPages: 10,
@@ -238,7 +238,7 @@ func TestPaginatedScannedBoundsConflictRules(t *testing.T) {
 						},
 					}, rec)
 					return []Step{
-						{SQL: "INSERT INTO " + table + " (k, w, b, n) VALUES (?, 'tx1', NULL, 999)", Params: []Value{Int64Value(100 + markerBase)}},
+						{SQL: "INSERT INTO " + table + " (k, w, b, n) VALUES ($p1, 'tx1', NULL, 999)", Params: []Value{Int64Value(100 + markerBase)}},
 						markerStepIn(tn, markerBase+1),
 					}, false
 				},

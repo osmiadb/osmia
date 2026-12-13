@@ -2,7 +2,6 @@ package harness
 
 import (
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -45,7 +44,7 @@ func queryRequests() []txOp {
 		return []Value{Int64Value(k), StringValue(w), b, Int64Value(n)}
 	}
 	insert := func(table string, rows ...[]Value) Step {
-		s := Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + strings.TrimSuffix(strings.Repeat("(?, ?, ?, ?), ", len(rows)), ", ")}
+		s := Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES " + paramTuples(len(rows), 4)}
 		for _, r := range rows {
 			s.Params = append(s.Params, r...)
 		}
@@ -74,36 +73,36 @@ func queryRequests() []txOp {
 			insert("t1", row(1, "x", BoolValue(true), 100), row(2, "y", NullValue(), 120), row(4, "z", BoolValue(false), 100)),
 			markerStep(1)),
 		qPaired: query("SELECT x.k AS xk, x.n, (SELECT y.k FROM t1 AS y WHERE y.k = x.k) AS yk, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x "+
-			"WHERE x.k >= ? AND x.k < ? AND EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k)", ints(1, 10)...),
+			"WHERE x.k >= $p1 AND x.k < $p2 AND EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k)", ints(1, 10)...),
 		qMissing: query("SELECT x.k, x.w, (SELECT y.w FROM t1 AS y WHERE y.k = x.k AND y.b IS NOT NULL) AS yw, (SELECT y.b FROM t1 AS y WHERE y.k = x.k AND y.b IS NOT NULL) AS b FROM t0 AS x"),
 		qReads: {method: MethodExecuteTx, steps: []Step{
 			qReadExists: step("SELECT x.k, x.n FROM t0 AS x WHERE EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k AND y.n >= x.n)"),
 			qReadIn:     step("SELECT x.k, x.b FROM t0 AS x WHERE x.b IN (SELECT y.b FROM t1 AS y)"),
 			qReadScalar: step("SELECT x.k, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x"),
-			qReadWith:   step("WITH c AS (SELECT x.k, x.n, x.b FROM t0 AS x WHERE x.n >= ?) SELECT c.k, c.n, (SELECT y.w FROM t1 AS y WHERE y.k = c.k) AS w FROM c WHERE c.k IN (SELECT y.k FROM t1 AS y)", Int64Value(100)),
-			qReadUnion:  step("SELECT x.b FROM t0 AS x UNION SELECT x.b FROM t1 AS x UNION ALL SELECT x.b FROM t0 AS x WHERE x.k = ?", Int64Value(1)),
-			qReadOther:  step("SELECT x.k, (SELECT y.k FROM t1 AS y WHERE y.k = ?) AS yk, x.n - (SELECT y.n FROM t1 AS y WHERE y.k = ?) FROM t0 AS x WHERE x.k IN (?, ?)", ints(4, 4, 1, 3)...),
-			qReadLimit:  step("SELECT x.k, x.n FROM t0 AS x LIMIT ?", Int64Value(2)),
-			qReadGroup: step("SELECT x.n > 95 AS high, count(*), sum(x.n), min(x.n), max(x.n), avg(x.n) FROM t0 AS x WHERE x.k IN (SELECT y.k FROM t1 AS y WHERE y.n >= ?) OR x.k = 3 GROUP BY x.n > 95 HAVING min(x.n) < ?",
+			qReadWith:   step("WITH c AS (SELECT x.k, x.n, x.b FROM t0 AS x WHERE x.n >= $p1) SELECT c.k, c.n, (SELECT y.w FROM t1 AS y WHERE y.k = c.k) AS w FROM c WHERE c.k IN (SELECT y.k FROM t1 AS y)", Int64Value(100)),
+			qReadUnion:  step("SELECT x.b FROM t0 AS x UNION SELECT x.b FROM t1 AS x UNION ALL SELECT x.b FROM t0 AS x WHERE x.k = $p1", Int64Value(1)),
+			qReadOther:  step("SELECT x.k, (SELECT y.k FROM t1 AS y WHERE y.k = $p1) AS yk, x.n - (SELECT y.n FROM t1 AS y WHERE y.k = $p2) FROM t0 AS x WHERE x.k IN ($p3, $p4)", ints(4, 4, 1, 3)...),
+			qReadLimit:  step("SELECT x.k, x.n FROM t0 AS x LIMIT $p1", Int64Value(2)),
+			qReadGroup: step("SELECT x.n > 95 AS high, count(*), sum(x.n), min(x.n), max(x.n), avg(x.n) FROM t0 AS x WHERE x.k IN (SELECT y.k FROM t1 AS y WHERE y.n >= $p1) OR x.k = 3 GROUP BY x.n > 95 HAVING min(x.n) < $p2",
 				Int64Value(100), Int64Value(95)),
 			qReadAggregates: step("SELECT count(*), count((SELECT y.k FROM t1 AS y WHERE y.k = x.k)), count(DISTINCT x.b), sum(x.n + (SELECT y.n FROM t1 AS y WHERE y.k = x.k)) FROM t0 AS x"),
-			qReadEmptyGroup: step("SELECT count(*), sum(x.n), avg(x.n) FROM t0 AS x WHERE x.k > ?", Int64Value(10)),
+			qReadEmptyGroup: step("SELECT count(*), sum(x.n), avg(x.n) FROM t0 AS x WHERE x.k > $p1", Int64Value(10)),
 			qReadDistinct:   step("SELECT DISTINCT x.n FROM t0 AS x"),
 			qReadMaxOf:      step("SELECT x.k, (SELECT max(y.n) FROM t1 AS y WHERE y.k >= x.k) AS m FROM t0 AS x"),
 		}},
-		qLimit: query("SELECT x.k, x.n FROM t0 AS x LIMIT ?", Int64Value(2)),
-		qOrder: query("SELECT x.k AS xk, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x ORDER BY xk DESC LIMIT ?", Int64Value(2)),
+		qLimit: query("SELECT x.k, x.n FROM t0 AS x LIMIT $p1", Int64Value(2)),
+		qOrder: query("SELECT x.k AS xk, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x ORDER BY xk DESC LIMIT $p1", Int64Value(2)),
 		qReadWrite: batch(
 			step("SELECT x.k, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x WHERE EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = x.k)"),
-			step("UPDATE t0 SET n = n + ?, w = ? WHERE k = ? AND EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = t0.k AND y.n >= ?) RETURNING k, n, w", Int64Value(5), StringValue("m2"), Int64Value(2), Int64Value(100)),
+			step("UPDATE t0 SET n = n + $p1, w = $p2 WHERE k = $p3 AND EXISTS (SELECT 1 FROM t1 AS y WHERE y.k = t0.k AND y.n >= $p4) RETURNING k, n, w", Int64Value(5), StringValue("m2"), Int64Value(2), Int64Value(100)),
 			markerStep(2)),
 		qInsertSelect: batch(
-			step("INSERT INTO t1 (k, w, b, n) SELECT ? + x.k, ?, x.b, x.n FROM t0 AS x WHERE x.k >= ? AND x.k < ? RETURNING *", Int64Value(10), StringValue("m3"), Int64Value(1), Int64Value(3)),
+			step("INSERT INTO t1 (k, w, b, n) SELECT $p1 + x.k, $p2, x.b, x.n FROM t0 AS x WHERE x.k >= $p3 AND x.k < $p4 RETURNING *", Int64Value(10), StringValue("m3"), Int64Value(1), Int64Value(3)),
 			markerStep(3)),
 		qTransaction: {method: MethodTransaction, steps: []Step{
-			step("SELECT x.*, (SELECT y.w FROM t1 AS y WHERE y.k = x.k) AS yw FROM t0 AS x WHERE x.k = ?", Int64Value(1)),
-			step("UPDATE t0 SET n = coalesce((SELECT y.n FROM t1 AS y WHERE y.k = ?), n), w = ? WHERE k = ? RETURNING *", Int64Value(12), StringValue("m4"), Int64Value(3)),
-			step("DELETE FROM t1 WHERE k IN (SELECT y.k FROM t0 AS y WHERE y.k >= ? AND y.k < ? AND y.b IS NULL) RETURNING *", ints(1, 3)...),
+			step("SELECT x.*, (SELECT y.w FROM t1 AS y WHERE y.k = x.k) AS yw FROM t0 AS x WHERE x.k = $p1", Int64Value(1)),
+			step("UPDATE t0 SET n = coalesce((SELECT y.n FROM t1 AS y WHERE y.k = $p1), n), w = $p2 WHERE k = $p3 RETURNING *", Int64Value(12), StringValue("m4"), Int64Value(3)),
+			step("DELETE FROM t1 WHERE k IN (SELECT y.k FROM t0 AS y WHERE y.k >= $p1 AND y.k < $p2 AND y.b IS NULL) RETURNING *", ints(1, 3)...),
 			markerStep(4),
 		}},
 		qAfter: query("SELECT x.*, (SELECT y.w FROM t1 AS y WHERE y.k = x.k) AS yw, (SELECT y.n FROM t1 AS y WHERE y.k = x.k) AS yn FROM t0 AS x"),

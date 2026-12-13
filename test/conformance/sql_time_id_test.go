@@ -42,7 +42,7 @@ func setClock(control func(string), at time.Time) {
 // the results of its statements, or the error of the transaction. It does
 // not record the call.
 func (c *client) generate(ctx context.Context, steps ...*osmiav1.SqlStep) ([]*osmiav1.StepResult, error) {
-	res, err := c.send(ctx, &osmiav1.ExecuteTxRequest{Statements: steps})
+	res, err := c.send(ctx, &osmiav1.ExecuteTxRequest{Steps: steps})
 	if err != nil {
 		return nil, fmt.Errorf("the transaction of %q: %w", steps[0].GetSql(), err)
 	}
@@ -383,7 +383,7 @@ func generateWhileTheClockGoesBack(t *testing.T, cl *client, control func(string
 				tx.begin = returned.Load()
 				res, err := cl.generate(t.Context(),
 					sqlStep("SELECT uuidv7() AS a, uuidv7() AS b"),
-					sqlStep("INSERT INTO ids (id, worker, seq) VALUES (uuidv7(), ?, ?)", int64Value(int64(tx.worker)), int64Value(int64(tx.seq))))
+					sqlStep("INSERT INTO ids (id, worker, seq) VALUES (uuidv7(), $p1, $p2)", int64Value(int64(tx.worker)), int64Value(int64(tx.seq))))
 				tx.end = returned.Add(1)
 				if err != nil {
 					return err

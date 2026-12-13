@@ -41,7 +41,7 @@ func straddle(p *planner, read Step, between []Step) []txOp {
 func TestRunFaultsReportsACommitWithoutAConflictCheck(t *testing.T) {
 	checkDefect(t, "commit_without_conflict_check", ofInvariant("TX-3"), serverScript(func(l txLoad, p *planner) []txOp {
 		name := l.tables[0]
-		return straddle(p, pointRead(name, 0), []Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = ? WHERE k = 0", Params: []Value{p.writer()}}})
+		return straddle(p, pointRead(name, 0), []Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []Value{p.writer()}}})
 	}))
 }
 
@@ -56,7 +56,7 @@ func TestRunFaultsReportsACommitWithoutAConflictCheck(t *testing.T) {
 func TestRunFaultsReportsAStatementThatRecordsItsFirstTableOnly(t *testing.T) {
 	checkDefect(t, "statement_records_first_table_only", ofInvariant("TX-3"), serverScript(func(_ txLoad, p *planner) []txOp {
 		read := Step{SQL: "SELECT c.id, c.w FROM " + ncTable + " AS c WHERE c.p IN (SELECT x.id FROM " + npTable + " AS x WHERE x.c = 0)"}
-		return straddle(p, read, []Step{{SQL: "UPDATE " + ncTable + " SET w = ? WHERE id = 0", Params: []Value{p.writer()}}})
+		return straddle(p, read, []Step{{SQL: "UPDATE " + ncTable + " SET w = $p1 WHERE id = 0", Params: []Value{p.writer()}}})
 	}))
 }
 
@@ -71,7 +71,7 @@ func TestRunFaultsReportsASnapshotThatMissesTheLastCommit(t *testing.T) {
 	checkDefect(t, "snapshot_misses_last_commit", ofInvariant("TX-4"), serverScript(func(l txLoad, p *planner) []txOp {
 		tn, name := l.tenants[0], l.tenantTables[0]
 		return []txOp{
-			{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = ? WHERE k = 0", Params: []Value{p.writer()}}})},
+			{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []Value{p.writer()}}})},
 			{method: MethodQuery, tenant: tn, steps: []Step{pointRead(name, 0)}},
 		}
 	}))
@@ -85,7 +85,7 @@ func TestRunFaultsReportsASnapshotThatMissesTheLastCommit(t *testing.T) {
 func TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 	checkDefect(t, "null_in_not_null_column", ofInvariant("TX-5"), serverScript(func(l txLoad, p *planner) []txOp {
 		name := l.tables[0]
-		return []txOp{{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + name + " SET n = ?, w = ? WHERE k = 0", Params: []Value{NullValue(), p.writer()}}})}}
+		return []txOp{{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + name + " SET n = $p1, w = $p2 WHERE k = 0", Params: []Value{NullValue(), p.writer()}}})}}
 	}))
 }
 
@@ -96,7 +96,7 @@ func TestRunFaultsReportsANullInAColumnThatDoesNotAllowNull(t *testing.T) {
 // check reports TX-5 for an entry that no row gives.
 func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
 	checkDefect(t, "entry_kept_on_update", ofInvariant("TX-5"), serverScript(func(_ txLoad, p *planner) []txOp {
-		return []txOp{{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + npTable + " SET c = 1, w = ? WHERE id = 0", Params: []Value{p.writer()}}})}}
+		return []txOp{{method: MethodExecuteTx, steps: p.marked([]Step{{SQL: "UPDATE " + npTable + " SET c = 1, w = $p1 WHERE id = 0", Params: []Value{p.writer()}}})}}
 	}))
 }
 
@@ -110,7 +110,7 @@ func TestRunFaultsReportsAnEntryThatAnUpdateKeeps(t *testing.T) {
 func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 	checkDefect(t, "statement_ignores_tenant", ofInvariant("TN-1"), serverScript(func(l txLoad, p *planner) []txOp {
 		name, other := l.tenantTables[0], tenantOnShardOf(l.tenants[0], "other-tenant")
-		insert := Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES (?, ?, NULL, ?)", Params: []Value{Int64Value(uniqueKeys), p.writer(), Int64Value(startAmount)}}
+		insert := Step{SQL: "INSERT INTO " + name + " " + insertColumns + " VALUES ($p1, $p2, NULL, $p3)", Params: []Value{Int64Value(uniqueKeys), p.writer(), Int64Value(startAmount)}}
 		return []txOp{
 			{method: MethodExecuteTx, tenant: other, steps: p.markedIn(other, []Step{insert})},
 			{method: MethodQuery, tenant: l.tenants[0], steps: []Step{selectAll(name)}},
@@ -122,7 +122,7 @@ func TestRunFaultsReportsAStatementThatIgnoresItsTenant(t *testing.T) {
 // the load, with its tenant ID, whose rows and events the setup wrote.
 func purgeFirstTenant(l txLoad, p *planner) []txOp {
 	tn := l.tenants[0]
-	return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT ?", Params: []Value{StringValue(tn)}}})}}
+	return []txOp{{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "PURGE TENANT $p1", Params: []Value{StringValue(tn)}}})}}
 }
 
 // TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables runs a PURGE TENANT
@@ -143,7 +143,7 @@ func TestRunFaultsReportsAPurgeThatKeepsRowsOfLaterTables(t *testing.T) {
 func TestRunFaultsReportsARecordOfAKeyThatTheLeaderIgnores(t *testing.T) {
 	checkDefect(t, "idempotency_record_ignored", ofInvariant("TX-6"), serverScript(func(l txLoad, p *planner) []txOp {
 		name := l.tables[0]
-		steps := p.marked([]Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = ? WHERE k = 0", Params: []Value{p.writer()}}})
+		steps := p.marked([]Step{{SQL: "UPDATE " + name + " SET n = n + 1, w = $p1 WHERE k = 0", Params: []Value{p.writer()}}})
 		op := txOp{method: MethodExecuteTx, steps: steps, key: "key-defect", ttlSeconds: longTTLSeconds}
 		return []txOp{op, op}
 	}))

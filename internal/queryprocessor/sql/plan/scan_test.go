@@ -158,17 +158,17 @@ func TestTheRangeOfAScanFollowsTheConditionsOnThePrimaryKey(t *testing.T) {
 		{where: "a = 1 AND b >= 'x' AND b < 'z'", want: cols(eq(is(i(1))), column{lower: []bound{from(s("x"))}, upper: []bound{after(s("z"))}}), columns: []string{"a", "b"}},
 		{where: "a > 1 AND a <= 5", want: cols(column{lower: []bound{after(i(1))}, upper: []bound{from(i(5))}}), columns: []string{"a"}},
 		{where: "5 >= a AND 1 < a", want: cols(column{lower: []bound{after(i(1))}, upper: []bound{from(i(5))}}), columns: []string{"a"}},
-		{where: "a > 1 AND a > ?", params: []types.Value{i(3)}, want: cols(column{lower: []bound{after(i(1)), after(i(3))}}), columns: []string{"a"}},
+		{where: "a > 1 AND a > $p1", params: []types.Value{i(3)}, want: cols(column{lower: []bound{after(i(1)), after(i(3))}}), columns: []string{"a"}},
 		{where: "a > 1 AND b = 'x'", want: cols(column{lower: []bound{after(i(1))}}), columns: []string{"a"}},
 		{where: "a = 1 AND a = 2", want: cols(eq(is(i(1)), is(i(2)))), columns: []string{"a"}},
 		{where: "a = 1 AND a > 0 AND b = 'x'", want: cols(column{equal: [][]types.Value{is(i(1))}, lower: []bound{after(i(0))}}, eq(is(s("x")))), columns: []string{"a", "b"}},
 		{where: "a > 5 AND a < 3", want: cols(column{lower: []bound{after(i(5))}, upper: []bound{after(i(3))}}), columns: []string{"a"}},
-		{where: "a = ?", params: []types.Value{null}, want: cols(eq(is(null))), columns: []string{"a"}},
-		{where: "a = 1 AND b < ?", params: []types.Value{null}, want: cols(eq(is(i(1))), column{upper: []bound{after(null)}}), columns: []string{"a", "b"}},
+		{where: "a = $p1", params: []types.Value{null}, want: cols(eq(is(null))), columns: []string{"a"}},
+		{where: "a = 1 AND b < $p1", params: []types.Value{null}, want: cols(eq(is(i(1))), column{upper: []bound{after(null)}}), columns: []string{"a", "b"}},
 		{where: "a BETWEEN 1 AND 5", want: cols(column{lower: []bound{from(i(1))}, upper: []bound{from(i(5))}}), columns: []string{"a"}},
-		{where: "a = 1 AND b BETWEEN 'x' AND ?", params: []types.Value{s("z")}, want: cols(eq(is(i(1))), column{lower: []bound{from(s("x"))}, upper: []bound{from(s("z"))}}), columns: []string{"a", "b"}},
+		{where: "a = 1 AND b BETWEEN 'x' AND $p1", params: []types.Value{s("z")}, want: cols(eq(is(i(1))), column{lower: []bound{from(s("x"))}, upper: []bound{from(s("z"))}}), columns: []string{"a", "b"}},
 		{where: "a BETWEEN 1 AND 5 AND a > 2", want: cols(column{lower: []bound{from(i(1)), after(i(2))}, upper: []bound{from(i(5))}}), columns: []string{"a"}},
-		{where: "a IN (3, ?, 1)", params: []types.Value{i(2)}, want: cols(eq(is(i(3), i(2), i(1)))), columns: []string{"a"}},
+		{where: "a IN (3, $p1, 1)", params: []types.Value{i(2)}, want: cols(eq(is(i(3), i(2), i(1)))), columns: []string{"a"}},
 		{where: "a IN (1) AND b IN ('y', 'x')", want: cols(eq(is(i(1))), eq(is(s("y"), s("x")))), columns: []string{"a", "b"}},
 		{where: "a IN (1, 2) AND a = 2 AND b < 'x'", want: cols(eq(is(i(1), i(2)), is(i(2))), column{upper: []bound{after(s("x"))}}), columns: []string{"a", "b"}},
 		{where: "a IN (1, 2) AND (a = 2 AND b < 'x')", want: cols(eq(is(i(1), i(2)), is(i(2))), column{upper: []bound{after(s("x"))}}), columns: []string{"a", "b"}},
@@ -259,7 +259,7 @@ func boundValues(bs []Bound) []*bind.Expr {
 // its ends with the values.
 func TestAPlanHoldsNoValueOfAParameter(t *testing.T) {
 	tbl := pairs(t)
-	const sql = "UPDATE t SET c = ? WHERE a = ? AND b >= ?"
+	const sql = "UPDATE t SET c = $p1 WHERE a = $p2 AND b >= $p3"
 	first := []types.Value{types.Int64Value(1), types.Int64Value(2), types.StringValue("x")}
 	second := []types.Value{types.Int64Value(9), types.Int64Value(8), types.StringValue("y")}
 	p := planOf(t, tbl, sql, first)

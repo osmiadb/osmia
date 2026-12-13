@@ -193,13 +193,11 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 				[]*osmiav1.Row{}, false)
 
-			// ADD LINK on existing table requires IN BACKGROUND (INVALID_REQUEST without, UNIMPLEMENTED with);
-			// same-DDL-tx table allows immediate ADD LINK without IN BACKGROUND.
+			// ADD LINK on existing table requires START JOB (INVALID_REQUEST without, UNIMPLEMENTED with);
+			// same-DDL-tx table allows immediate ADD LINK without START JOB.
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			cl.execDDLFails(t, invalid, sqlStep("ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents"))
-			if got := cl.executeTx(t, sqlBatch("ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents IN BACKGROUND")); got.code != connect.CodeUnimplemented {
-				t.Errorf("ADD LINK IN BACKGROUND on existing table = %v, want UNIMPLEMENTED", got)
-			}
+			cl.startJobFails(t, failure{code: connect.CodeUnimplemented}, "START JOB ALTER TABLE idx_child ADD LINK l1 (a, b1) TO parents")
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE fresh (id INT64, a INT64, b INT64, PRIMARY KEY (id))"),
 				sqlStep("ALTER TABLE fresh ADD LINK p (a, b) TO parents"),

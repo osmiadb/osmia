@@ -206,7 +206,7 @@ func TestACallOfAVolatileFunctionIsVolatile(t *testing.T) {
 		{"now()", false, true},
 		{"lower(name)", false, false},
 		{"1 + 1", false, true},
-		{"id = ?", false, false},
+		{"id = $p1", false, false},
 	} {
 		s, err := bindIn(t, "SELECT "+c.expr+" AS v FROM t", cat, cat)
 		if err != nil {
@@ -223,7 +223,7 @@ func TestACallOfAVolatileFunctionIsVolatile(t *testing.T) {
 // The evaluation of a call allocates nothing, as an evaluation runs once for
 // each row.
 func TestTheEvaluationOfACallAllocatesNothing(t *testing.T) {
-	s, err := bindIn(t, "SELECT abs(id) AS a, round(CAST(? AS DECIMAL(10, 2)), 1) AS r, length(tags) AS l, has(tags, 'y') AS h FROM u", twoTables(t), twoTables(t))
+	s, err := bindIn(t, "SELECT abs(id) AS a, round(CAST($p1 AS DECIMAL(10, 2)), 1) AS r, length(tags) AS l, has(tags, 'y') AS h FROM u", twoTables(t), twoTables(t))
 	if err != nil {
 		t.Fatal(err)
 	}

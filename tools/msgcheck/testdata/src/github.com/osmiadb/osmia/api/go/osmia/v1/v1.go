@@ -28,15 +28,15 @@ func (x *Value) GetInt64Value() int64     { return 0 }
 func (x *Value) GetBoolValue() bool       { return false }
 func (x *Value) GetFloat64Value() float64 { return 0 }
 
-type EmitMutation struct {
+type DeliveredMessage struct {
 	Payload     []byte
 	OrderingKey string
 }
 
-func (x *EmitMutation) GetPayload() []byte { return x.Payload }
+func (x *DeliveredMessage) GetPayload() []byte { return x.Payload }
 
-type Settlement struct {
+type SettleAction struct {
 	Receipt string
 }
 
-func (x *Settlement) GetReceipt() string { return x.Receipt }
+func (x *SettleAction) GetReceipt() string { return x.Receipt }

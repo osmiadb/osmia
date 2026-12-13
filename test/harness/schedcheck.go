@@ -266,10 +266,14 @@ func (c *txChecker) checkEmitted(lsn logentry.LSN, i int, ce *committedEvent, v 
 // or false for a receipt that is not a parameter of a string.
 func cancelOf(s *syntax.Cancel, params []Value) (string, bool) {
 	p, ok := s.Receipt.(*syntax.Param)
-	if !ok || p.Index >= len(params) || params[p.Index].String == nil {
+	if !ok {
 		return "", false
 	}
-	return *params[p.Index].String, true
+	v, ok := paramOf(params, p)
+	if !ok || v.String == nil {
+		return "", false
+	}
+	return *v.String, true
 }
 
 // checkCancels checks EV-5 on the CANCEL statements of the batch of

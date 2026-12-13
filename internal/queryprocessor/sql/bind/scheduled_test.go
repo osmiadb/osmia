@@ -102,7 +102,7 @@ func TestTheArgumentOfScheduledEventsIsTheNameOfAStream(t *testing.T) {
 		want reasons.Error
 	}{
 		{"SELECT 1 FROM scheduled_events('ev')", reasons.TypeMismatch},
-		{"SELECT 1 FROM scheduled_events(?)", reasons.TypeMismatch},
+		{"SELECT 1 FROM scheduled_events($p1)", reasons.TypeMismatch},
 		{"SELECT 1 FROM scheduled_events(a.b.ev)", reasons.TypeMismatch},
 		{"SELECT 1 FROM scheduled_events(nope)", reasons.ObjectNotFound},
 		{"SELECT 1 FROM scheduled_events(t)", reasons.ObjectNotFound},

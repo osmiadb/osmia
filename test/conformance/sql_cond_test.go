@@ -31,9 +31,12 @@ func (c *client) checkItems(t *testing.T, from string, params []*osmiav1.Value, 
 	var items []string
 	var columns []*osmiav1.Column
 	var rows []*osmiav1.Row
+	next := 0
 	for i, cs := range cases {
 		name := "v" + strconv.Itoa(i)
-		items = append(items, cs.expr+" AS "+name)
+		expr, n := numbered(cs.expr, next)
+		next += n
+		items = append(items, expr+" AS "+name)
 		columns = append(columns, &osmiav1.Column{Name: name, Type: cs.typ})
 		for r, v := range cs.want {
 			if r == len(rows) {
@@ -150,10 +153,10 @@ func TestPredicatesAndConcatenationGiveTheirValues(t *testing.T) {
 			// The same operators on the values of columns and parameters.
 			b := boolValue
 			cl.checkItems(t, " FROM preds ORDER BY id", []*osmiav1.Value{int64Value(3), stringValue("x"), stringValue("\\")}, []selectCase{
-				{"n BETWEEN 1 AND ?", nullableBool, []*osmiav1.Value{b(true), nullValue(), b(true)}},
+				{"n BETWEEN 1 AND $p1", nullableBool, []*osmiav1.Value{b(true), nullValue(), b(true)}},
 				{"n IN (2, 3)", nullableBool, []*osmiav1.Value{b(false), nullValue(), b(true)}},
-				{"s LIKE ? || '%'", nullableBool, []*osmiav1.Value{b(true), b(false), b(true)}},
-				{"s LIKE '_\\%_' ESCAPE ?", nullableBool, []*osmiav1.Value{b(false), b(true), b(true)}},
+				{"s LIKE $p1 || '%'", nullableBool, []*osmiav1.Value{b(true), b(false), b(true)}},
+				{"s LIKE '_\\%_' ESCAPE $p1", nullableBool, []*osmiav1.Value{b(false), b(true), b(true)}},
 				{"s || '!'", "STRING", []*osmiav1.Value{stringValue("x_1!"), stringValue("y%2!"), stringValue("x%3!")}},
 			})
 			idColumn := []*osmiav1.Column{{Name: "id", Type: "INT64"}}
@@ -354,7 +357,7 @@ func TestAConcatenationOverTheComputedValueLimitFails(t *testing.T) {
 		admin.execDDL(t, sqlStep(createBlobs), sqlStep("CREATE TABLE blobs_meta (id INT64, extra STRING, PRIMARY KEY (id))"))
 		admin.batch(t,
 			sqlStep(sqlRepeatInsert("blobs", "id", "body", 1, 'a', half)),
-			sqlStep("INSERT INTO blobs_meta (id, extra) VALUES (1, ?)", stringValue(extra)),
+			sqlStep("INSERT INTO blobs_meta (id, extra) VALUES (1, $p1)", stringValue(extra)),
 		)
 	})
 }

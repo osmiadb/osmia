@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -20,11 +21,14 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/journal"
 	"github.com/osmiadb/osmia/internal/journal/journaltest"
 	"github.com/osmiadb/osmia/internal/journal/mem"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
@@ -268,12 +272,42 @@ func (r *testAlone) End() {
 }
 
 // step returns the step of the statement sql with the values params.
-func step(sql string, params ...types.Value) Step { return Step{SQL: sql, Params: params} }
+func step(sql string, params ...types.Value) Step { return Step{SQL: sql, Params: paramsOf(params...)} }
+
+// paramsOf returns the named parameters of a request that sends the values
+// vs as $p1, $p2, and so on: NULL for a NULL value.
+func paramsOf(vs ...types.Value) ParamMap {
+	if len(vs) == 0 {
+		return nil
+	}
+	m := make(ParamMap, len(vs))
+	for i, v := range vs {
+		slot := bind.ParamSlot{State: bind.ParamValue, Value: v}
+		if v.IsNull() {
+			slot.State = bind.ParamNull
+		}
+		m["p"+strconv.Itoa(i+1)] = slot
+	}
+	return m
+}
+
+// executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
+// when tn is the zero ID and the first step is a statement that
+// ExecuteCatalogTx sends, such as DDL.
+func executeTx(l *Processor, ctx context.Context, tn tenant.ID, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
+	if _, ok := tn.Get(); !ok && len(steps) > 0 {
+		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
+			return res, err
+		}
+	}
+	return l.ExecuteTx(ctx, tn, steps, fit, key)
+}
 
 // batch runs the steps as one batch, and fails the test on an error.
 func batch(t testing.TB, l *Processor, steps ...Step) []exec.Result {
 	t.Helper()
-	res, err := l.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil)
+	res, err := executeTx(l, t.Context(), tenant.ID{}, steps, nil, nil)
 	if err != nil {
 		t.Fatalf("ExecuteTx: %v", err)
 	}
@@ -349,7 +383,7 @@ func TestABatchReadsItsOwnWritesAndLaterReadersReadTheCommit(t *testing.T) {
 		t.Errorf("the result of CREATE TABLE = %+v, want no count and no rows", r)
 	}
 	res := batch(t, l,
-		step("INSERT INTO t (id, name, ok) VALUES (?, ?, ?), (1, 'a', NULL)", i64(2), str("b"), types.BoolValue(true)),
+		step("INSERT INTO t (id, name, ok) VALUES ($p1, $p2, $p3), (1, 'a', NULL)", i64(2), str("b"), types.BoolValue(true)),
 		step("SELECT * FROM t"))
 	want := [][]types.Value{row(i64(1), str("a"), types.Null()), row(i64(2), str("b"), types.BoolValue(true))}
 	if r := res[0]; r.Count != 2 || r.Columns != nil {
@@ -564,7 +598,8 @@ func TestARefusedOrFailedStatementCommitsNothing(t *testing.T) {
 		{"a statement of operational control", []Step{step("PAUSE JOB j")}, reasons.InvalidRequest},
 		{"BEGIN", []Step{step("BEGIN")}, reasons.InvalidRequest},
 		{"an upsert that changes its row twice", []Step{step("INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL), (2, 'c', NULL) ON CONFLICT (id) DO UPDATE SET name = excluded.name")}, reasons.InvalidRequest},
-		{"UPDATE IN BACKGROUND", []Step{step("UPDATE t SET name = 'b' IN BACKGROUND")}, reasons.Unimplemented},
+		{"UPDATE IN BACKGROUND", []Step{step("UPDATE t SET name = 'b' IN BACKGROUND")}, reasons.SqlSyntax},
+		{"START JOB", []Step{step("START JOB UPDATE t SET name = 'b'")}, reasons.InvalidRequest},
 		{"a RETURNING that fails", []Step{step("DELETE FROM t RETURNING 1 / (id - 1)")}, reasons.DivisionByZero},
 		{"a read of a table that the batch dropped", []Step{step("DROP TABLE t"), step("SELECT * FROM t")}, reasons.InvalidRequest},
 		{"ADD COLUMN without a value for the rows", []Step{step("ALTER TABLE t ADD COLUMN c INT64")}, reasons.InvalidRequest},
@@ -585,7 +620,7 @@ func TestARefusedOrFailedStatementCommitsNothing(t *testing.T) {
 		{"a missing column", []Step{step("INSERT INTO t (id, nope) VALUES (2, 1)")}, reasons.ObjectNotFound},
 		{"a column without a value", []Step{step("INSERT INTO t (id) VALUES (2)")}, reasons.NotNullViolation},
 		{"a literal of another type", []Step{step("INSERT INTO t (id, name, ok) VALUES (TRUE, 'a', NULL)")}, reasons.TypeMismatch},
-		{"a parameter of another type", []Step{step("INSERT INTO t (id, name, ok) VALUES (?, 'a', NULL)", str("2"))}, reasons.TypeMismatch},
+		{"a parameter of another type", []Step{step("INSERT INTO t (id, name, ok) VALUES ($p1, 'a', NULL)", str("2"))}, reasons.TypeMismatch},
 		{"an integer out of range", []Step{step("INSERT INTO t (id, name, ok) VALUES (99999999999999999999, 'a', NULL)")}, reasons.ValueOutOfRange},
 		{"a row with too few values", []Step{step("INSERT INTO t (id, name, ok) VALUES (2, 'a')")}, reasons.InvalidRequest},
 		{"a primary key that exists", []Step{step("INSERT INTO t (id, name, ok) VALUES (2, 'a', NULL)"), step("INSERT INTO t (id, name, ok) VALUES (1, 'b', NULL)")}, reasons.UniqueViolation},
@@ -594,7 +629,7 @@ func TestARefusedOrFailedStatementCommitsNothing(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			before := e.log.CommittedLSN()
-			_, err := l.ExecuteTx(t.Context(), tenant.ID{}, c.steps, nil, nil)
+			_, err := executeTx(l, t.Context(), tenant.ID{}, c.steps, nil, nil)
 			wantReason(t, "ExecuteTx", err, c.want)
 			if after := e.log.CommittedLSN(); after != before {
 				t.Errorf("the batch committed the entries from LSN %d up to LSN %d, want none", before+1, after)
@@ -674,7 +709,7 @@ func TestADrainedLeaderRefusesBatchesAndQueries(t *testing.T) {
 	if err := l.Drain(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("SELECT * FROM t")}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("SELECT * FROM t")}, nil, nil)
 	wantReason(t, "ExecuteTx after Drain", err, reasons.LeaderUnavailable)
 	err = l.Query(t.Context(), tenant.ID{}, "SELECT * FROM t", nil, &queryRows{})
 	wantReason(t, "Query after Drain", err, reasons.LeaderUnavailable)

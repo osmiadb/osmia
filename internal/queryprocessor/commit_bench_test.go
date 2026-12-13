@@ -36,6 +36,6 @@ func BenchmarkACommitOfAnInsertWithAUniqueConstraint(b *testing.B) {
 	id := int64(0)
 	for b.Loop() {
 		id++
-		batch(b, l, step("INSERT INTO u (id, email) VALUES (?, ?)", i64(id), str(fmt.Sprintf("user%d@example.com", id))))
+		batch(b, l, step("INSERT INTO u (id, email) VALUES ($p1, $p2)", i64(id), str(fmt.Sprintf("user%d@example.com", id))))
 	}
 }

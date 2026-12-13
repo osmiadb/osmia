@@ -25,23 +25,23 @@ type statementTx interface {
 }
 
 // prepare binds the parsed statement in the catalog of tx using only static
-// SQL and schema context, validates params against the inferred parameter
-// specifications, and returns its plan. query is true when running via Query
-// RPC, false for ExecuteTx and Transaction.
-func prepare(tx statementTx, parsed *syntax.Parsed, params []types.Value, query bool) (plan.Plan, error) {
-	if err := checkParamCount(len(params), parsed.Params); err != nil {
-		return nil, err
-	}
+// SQL and schema context, with pagination eligibility when paginated is true.
+// It checks the named parameters params of the request against the
+// parameters of the statement, and returns its plan and the values of its
+// parameters by their ParamIDs. query is true when running via Query RPC,
+// false for ExecuteTx and Transaction.
+func prepare(tx statementTx, parsed *syntax.Parsed, params ParamMap, query, paginated bool) (plan.Plan, []types.Value, error) {
 	// The statements that change the definitions read the catalog through
 	// the transaction, and those reads have no source.
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-	bound, err := bind.Bind(parsed, c, bind.Request{Tenant: tx.Tenant(), Query: query})
+	bound, err := bind.Bind(parsed, c, bind.Request{Tenant: tx.Tenant(), Query: query, Paginated: paginated})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := validateParams(params, bound.Params); err != nil {
-		return nil, err
+	values, err := namedParams(params, bound.Params)
+	if err != nil {
+		return nil, nil, err
 	}
-	return plan.Build(bound.Statement), nil
+	return plan.Build(bound.Statement), values, nil
 }

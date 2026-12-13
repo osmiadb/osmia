@@ -39,7 +39,7 @@ func TestAQueryOfWithIsReadAsATable(t *testing.T) {
 				ordered bool
 			}{
 				{
-					sql:     "WITH big AS (SELECT id, customer AS who FROM orders WHERE id >= ?) SELECT who FROM big",
+					sql:     "WITH big AS (SELECT id, customer AS who FROM orders WHERE id >= $p1) SELECT who FROM big",
 					params:  []*osmiav1.Value{i(2)},
 					columns: cols("who", "STRING"),
 					want:    []*osmiav1.Row{values(str("bob")), values(str("cat"))},
@@ -192,7 +192,7 @@ func TestAWithConflictsOnTheRangesThatItReads(t *testing.T) {
 				// Batch A writes a row of its own, so that its commit checks
 				// its reads.
 				log++
-				cc.a.Statements = append(cc.a.Statements, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(log)))
+				cc.a.Steps = append(cc.a.Steps, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(log)))
 				got, res := heldBatch(t, cl, control, cc.a, func() {
 					if got := cl.executeTx(t, cc.b); got.code != 0 {
 						t.Fatalf("%s: batch B = %v, want its results", cc.name, got)
@@ -249,7 +249,7 @@ func TestUnionJoinsTheRowsOfItsSelects(t *testing.T) {
 				{sql: "SELECT order_id FROM lines UNION ALL SELECT 2 UNION SELECT 9", columns: cols("order_id", "INT64"), want: []*osmiav1.Row{values(i(1)), values(i(2)), values(i(9))}},
 				{sql: "SELECT id AS k, customer FROM orders UNION SELECT order_id, sku FROM lines ORDER BY k DESC, customer LIMIT 3", columns: cols("k", "INT64", "customer", "STRING"), want: []*osmiav1.Row{values(i(9), str("cap")), values(i(3), str("cat")), values(i(2), str("bob"))}, ordered: true},
 				{sql: "SELECT id FROM orders UNION ALL SELECT order_id FROM lines ORDER BY id LIMIT 4", columns: id, want: []*osmiav1.Row{values(i(1)), values(i(1)), values(i(1)), values(i(2))}, ordered: true},
-				{sql: "SELECT id FROM orders UNION SELECT ? ORDER BY id DESC LIMIT 1", params: []*osmiav1.Value{i(5)}, columns: cols("id", "Nullable(INT64)"), want: []*osmiav1.Row{values(i(5))}, ordered: true},
+				{sql: "SELECT id FROM orders UNION SELECT $p1 ORDER BY id DESC LIMIT 1", params: []*osmiav1.Value{i(5)}, columns: cols("id", "Nullable(INT64)"), want: []*osmiav1.Row{values(i(5))}, ordered: true},
 				// NULLs are equal, and the column is Nullable.
 				{sql: "SELECT n FROM vals UNION SELECT 7", columns: cols("n", "Nullable(INT64)"), want: []*osmiav1.Row{values(null), values(i(7))}},
 				{sql: "SELECT 7 AS n UNION SELECT n FROM vals ORDER BY n NULLS FIRST", columns: cols("n", "Nullable(INT64)"), want: []*osmiav1.Row{values(null), values(i(7))}, ordered: true},
@@ -398,7 +398,7 @@ func TestUnnestGivesARowForEachElement(t *testing.T) {
 			}{
 				{sql: "SELECT x FROM unnest(ARRAY[3, 1, 2]) AS x", columns: cols("x", "INT64"), want: []*osmiav1.Row{values(i(3)), values(i(1)), values(i(2))}, ordered: true},
 				{sql: "SELECT * FROM UNNEST(ARRAY['b', 'a', 'b'])", columns: cols("unnest", "STRING"), want: []*osmiav1.Row{values(str("b")), values(str("a")), values(str("b"))}, ordered: true},
-				{sql: "SELECT unnest FROM unnest(CAST(? AS Array(INT64)))", params: []*osmiav1.Value{arrayValue(i(5), i(5))}, columns: cols("unnest", "INT64"), want: []*osmiav1.Row{values(i(5)), values(i(5))}},
+				{sql: "SELECT unnest FROM unnest(CAST($p1 AS Array(INT64)))", params: []*osmiav1.Value{arrayValue(i(5), i(5))}, columns: cols("unnest", "INT64"), want: []*osmiav1.Row{values(i(5)), values(i(5))}},
 				{sql: "SELECT x FROM unnest(CAST(ARRAY[] AS Array(INT64))) AS x", columns: cols("x", "INT64"), want: nil},
 				{sql: "SELECT x FROM unnest(ARRAY[1, 2, 3]) AS x WHERE x > 1 ORDER BY x DESC", columns: cols("x", "INT64"), want: []*osmiav1.Row{values(i(3)), values(i(2))}, ordered: true},
 				{
@@ -408,7 +408,7 @@ func TestUnnestGivesARowForEachElement(t *testing.T) {
 					ordered: true,
 				},
 				{
-					sql:     "SELECT o.customer FROM orders AS o WHERE o.id IN (SELECT want FROM unnest(?) AS u(want INT64))",
+					sql:     "SELECT o.customer FROM orders AS o WHERE o.id IN (SELECT want FROM unnest($p1) AS u(want INT64))",
 					params:  []*osmiav1.Value{arrayValue(i(3), i(1), i(7))},
 					columns: cols("customer", "STRING"),
 					want:    []*osmiav1.Row{values(str("cat")), values(str("ann"))},

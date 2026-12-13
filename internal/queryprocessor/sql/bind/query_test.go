@@ -437,7 +437,7 @@ func TestTheStepOfAClauseThatThisServerDoesNotRunFails(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT id FROM t ORDER BY 1",
 		"SELECT name FROM t GROUP BY 1",
-		"INSERT INTO t (id) SELECT id, name FROM t IN BACKGROUND",
+		"START JOB INSERT INTO t (id) SELECT id, name FROM t",
 	} {
 		p, perr := syntax.Parse(sql)
 		if perr != nil {
@@ -501,7 +501,7 @@ func TestCheckPageShapeRejectsStandaloneUnnest(t *testing.T) {
 	for _, sql := range []string{
 		"SELECT x FROM unnest(ARRAY[1]) AS x ORDER BY x",
 		"SELECT x FROM UNNEST(ARRAY[1]) AS x ORDER BY x",
-		"SELECT u.id FROM unnest(?) AS u(id INT64) ORDER BY u.id",
+		"SELECT u.id FROM unnest($p1) AS u(id INT64) ORDER BY u.id",
 	} {
 		p, perr := syntax.Parse(sql)
 		if perr != nil {

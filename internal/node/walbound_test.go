@@ -67,7 +67,7 @@ func closeBound(t *testing.T, n *Node, codes *[]int) {
 // runBatch runs the statements as one batch on lead.
 func runBatch(t *testing.T, lead *queryprocessor.Processor, steps ...queryprocessor.Step) {
 	t.Helper()
-	if _, err := lead.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(lead, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 		t.Fatalf("run the batch %v: %v", steps, err)
 	}
 }
@@ -88,8 +88,8 @@ func fillGone(t *testing.T, lead *queryprocessor.Processor) []string {
 			kept, gone := letters(rnd, bodyBytes), letters(rnd, bodyBytes)
 			bodies = append(bodies, gone)
 			steps = append(steps,
-				queryprocessor.Step{SQL: "INSERT INTO kept (id, body) VALUES (?, ?)", Params: []types.Value{id, types.StringValue(kept)}},
-				queryprocessor.Step{SQL: "INSERT INTO gone (id, body) VALUES (?, ?)", Params: []types.Value{id, types.StringValue(gone)}})
+				queryprocessor.Step{SQL: "INSERT INTO kept (id, body) VALUES ($p1, $p2)", Params: paramsOf(id, types.StringValue(kept))},
+				queryprocessor.Step{SQL: "INSERT INTO gone (id, body) VALUES ($p1, $p2)", Params: paramsOf(id, types.StringValue(gone))})
 		}
 		runBatch(t, lead, steps...)
 	}

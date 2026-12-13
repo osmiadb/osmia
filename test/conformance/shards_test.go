@@ -37,7 +37,7 @@ func TestImmediateDDLToInsertVisibilityAcrossShards(t *testing.T) {
 				t.Fatalf("INSERT INTO sh_plans = %v", got)
 			}
 			for i, tn := range tenants {
-				req := inTenant(tn, sqlStep("INSERT INTO sh_items (id, val) VALUES (?, ?)", int64Value(int64(i+1)), int64Value(int64((i+1)*10))))
+				req := inTenant(tn, sqlStep("INSERT INTO sh_items (id, val) VALUES ($p1, $p2)", int64Value(int64(i+1)), int64Value(int64((i+1)*10))))
 				if got := cl.executeTx(t, req); got.code != 0 {
 					t.Fatalf("INSERT INTO sh_items for %q = %v", tn, got)
 				}
@@ -136,7 +136,7 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 			var heldRes *osmiav1.ExecuteTxResponse
 			var heldErr error
 			calls := testworkers.Start(1, func(int) error {
-				heldRes, heldErr = heldClient.db.ExecuteTx(t.Context(), inTenant(tenants[0],
+				heldRes, heldErr = heldClient.rawTx(t.Context(), inTenant(tenants[0],
 					sqlStep("INSERT INTO sh_conc (id, val) VALUES (1, 10)"),
 				))
 				return nil
@@ -194,7 +194,7 @@ func TestMultiShardCrossTenantQueries(t *testing.T) {
 				tierID := int64((i % 2) + 1)
 				units := int64((i + 1) * 100)
 				if got := cl.executeTx(t, inTenant(tn,
-					sqlStep("INSERT INTO ct_usage (id, tier_id, units) VALUES (?, ?, ?)",
+					sqlStep("INSERT INTO ct_usage (id, tier_id, units) VALUES ($p1, $p2, $p3)",
 						int64Value(int64(i+1)), int64Value(tierID), int64Value(units)),
 				)); got.code != 0 {
 					t.Fatalf("insert ct_usage for %q = %v", tn, got)
@@ -262,11 +262,11 @@ func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
 			before := walSegments(t, s.dataDir)
 			payload := strings.Repeat("r", 900)
 			for i := range 6 {
-				if got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO rec_global (id, body) VALUES (?, ?)", int64Value(int64(i)), stringValue(payload)))); got.code != 0 {
+				if got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO rec_global (id, body) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue(payload)))); got.code != 0 {
 					t.Fatalf("insert rec_global #%d = %v", i, got)
 				}
 				for _, tn := range tenants {
-					if got := cl.executeTx(t, inTenant(tn, sqlStep("INSERT INTO rec_items (id, body) VALUES (?, ?)", int64Value(int64(i)), stringValue(payload)))); got.code != 0 {
+					if got := cl.executeTx(t, inTenant(tn, sqlStep("INSERT INTO rec_items (id, body) VALUES ($p1, $p2)", int64Value(int64(i)), stringValue(payload)))); got.code != 0 {
 						t.Fatalf("insert rec_items %q #%d = %v", tn, i, got)
 					}
 				}

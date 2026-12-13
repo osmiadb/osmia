@@ -1,6 +1,7 @@
 package querygen_test
 
 import (
+	"context"
 	"errors"
 	"math/rand/v2"
 	"os"
@@ -9,8 +10,10 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -232,7 +235,7 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 		if len(steps) == 0 {
 			return
 		}
-		if _, err := p.ExecuteTx(t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+		if _, err := executeTx(p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
 			t.Fatalf("ExecuteTx %v: %v", sqls, err)
 		}
 	}
@@ -330,4 +333,17 @@ func TestGeneratedMetamorphicEquivalence(t *testing.T) {
 			t.Errorf("verified Gen queries did not exercise required feature %q (counts=%v)", req, features)
 		}
 	}
+}
+
+// executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
+// when tn is the zero ID and the first step is a statement that
+// ExecuteCatalogTx sends, such as DDL.
+func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.ID, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
+	if _, ok := tn.Get(); !ok && len(steps) > 0 {
+		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
+			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
+			return res, err
+		}
+	}
+	return l.ExecuteTx(ctx, tn, steps, fit, key)
 }

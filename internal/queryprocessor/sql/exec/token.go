@@ -74,32 +74,16 @@ type decodedPageToken struct {
 	values    []types.Value
 }
 
-// QueryFingerprint computes the 32-byte SHA-256 fingerprint of a parsed SELECT
-// (or EXPLAIN <SELECT>, stripping the leading EXPLAIN), its typed parameter
-// values, and its tenant scope (hasTenant, tenant).
-func QueryFingerprint(sql string, parsed *syntax.Parsed, params []types.Value, tn tenant.ID) [sha256.Size]byte {
-	buf := []byte{0xff}
-	buf = binary.AppendUvarint(buf, uint64(len(params)))
-	for _, v := range params {
-		buf = appendTypedValue(buf, v)
-	}
-	return fingerprint(sql, parsed, buf, tn)
-}
-
-// NamedQueryFingerprint computes the fingerprint of a parsed SELECT, as
-// QueryFingerprint does, with the named parameters params of the request:
-// each parameter of the statement, of its parameters table, with its state
-// and value in params, in the UTF-8 byte order of the names, so the order of
-// the map does not count. A parameter that params does not have is
-// omitted, as a parameter with the state ParamOmitted is, so the two give
-// the same bytes. An omitted parameter, NULL, and the empty STRING each give
-// other bytes.
-func NamedQueryFingerprint(sql string, parsed *syntax.Parsed, table bind.ParamTable, params map[string]bind.ParamSlot, tn tenant.ID) [sha256.Size]byte {
-	names := make([]string, len(table))
-	for i, e := range table {
-		names[i] = e.Name
-	}
-	slices.Sort(names)
+// QueryFingerprint computes the 32-byte SHA-256 fingerprint of a parsed
+// SELECT (or EXPLAIN <SELECT>, stripping the leading EXPLAIN), the named
+// parameters params of the request, and its tenant scope tn. It takes each
+// parameter of the statement with its state and value in params, in the
+// UTF-8 byte order of the names, so the order of the map does not count. A
+// parameter that params does not have is omitted, as a parameter with the
+// state ParamOmitted is, so the two give the same bytes. An omitted
+// parameter, NULL, and the empty STRING each give other bytes.
+func QueryFingerprint(sql string, parsed *syntax.Parsed, params map[string]bind.ParamSlot, tn tenant.ID) [sha256.Size]byte {
+	names := slices.Sorted(slices.Values(parsed.ParamNames))
 	buf := []byte{0xfe}
 	buf = binary.AppendUvarint(buf, uint64(len(names)))
 	for _, name := range names {

@@ -27,22 +27,22 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 			i, str, null := int64Value, stringValue, nullValue()
 
 			// Bidirectional comparisons, UNION both directions, collections, JSON postfix, IN subquery.
-			cl.checkBoth(t, "SELECT id FROM sp_items WHERE ? = id", []*osmiav1.Value{i(2)},
+			cl.checkBoth(t, "SELECT id FROM sp_items WHERE $p1 = id", []*osmiav1.Value{i(2)},
 				cols("id", "INT64"), []*osmiav1.Row{values(i(2))}, true)
-			cl.checkBoth(t, "SELECT id FROM sp_items UNION SELECT ? ORDER BY id", []*osmiav1.Value{i(9)},
+			cl.checkBoth(t, "SELECT id FROM sp_items UNION SELECT $p1 ORDER BY id", []*osmiav1.Value{i(9)},
 				cols("id", "Nullable(INT64)"), []*osmiav1.Row{values(i(1)), values(i(2)), values(i(9))}, true)
-			cl.checkBoth(t, "SELECT ? AS id UNION SELECT id FROM sp_items ORDER BY id", []*osmiav1.Value{i(0)},
+			cl.checkBoth(t, "SELECT $p1 AS id UNION SELECT id FROM sp_items ORDER BY id", []*osmiav1.Value{i(0)},
 				cols("id", "Nullable(INT64)"), []*osmiav1.Row{values(i(0)), values(i(1)), values(i(2))}, true)
-			cl.checkBoth(t, "SELECT has(?, 'b') AS h, ?->'k' AS j, COALESCE(?, 'fallback') AS c",
+			cl.checkBoth(t, "SELECT has($p1, 'b') AS h, $p2->'k' AS j, COALESCE($p3, 'fallback') AS c",
 				[]*osmiav1.Value{arrayValue(str("a"), str("b")), jsonValue(`{"k":1}`), null},
 				cols("h", "BOOL", "j", "Nullable(JSON)", "c", "STRING"),
 				[]*osmiav1.Row{values(boolValue(true), jsonValue("1"), str("fallback"))}, true)
-			cl.checkBoth(t, "SELECT id FROM sp_items WHERE id IN (SELECT ?)", []*osmiav1.Value{i(1)},
+			cl.checkBoth(t, "SELECT id FROM sp_items WHERE id IN (SELECT $p1)", []*osmiav1.Value{i(1)},
 				cols("id", "INT64"), []*osmiav1.Row{values(i(1))}, true)
 
 			// CAST(? AS T) fixes static type directly (including non-Nullable vs Nullable) and
 			// requires inner CAST for wire-to-SQL conversions.
-			cl.checkBoth(t, "SELECT CAST(? AS INT64) AS a, CAST(? AS Nullable(INT64)) AS b, CAST(CAST(? AS STRING) AS BYTES) AS c",
+			cl.checkBoth(t, "SELECT CAST($p1 AS INT64) AS a, CAST($p2 AS Nullable(INT64)) AS b, CAST(CAST($p3 AS STRING) AS BYTES) AS c",
 				[]*osmiav1.Value{i(7), null, str("hi")},
 				cols("a", "INT64", "b", "Nullable(INT64)", "c", "BYTES"),
 				[]*osmiav1.Row{values(i(7), null, bytesValue('h', 'i'))}, true)
@@ -54,22 +54,22 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 				params []*osmiav1.Value
 				off    int
 			}{
-				{"SELECT ?", []*osmiav1.Value{nonEmpty}, 7},
-				{"SELECT ? = ?", []*osmiav1.Value{i(1), i(1)}, 7},
-				{"SELECT ARRAY[?]", []*osmiav1.Value{i(1)}, 13},
-				{"SELECT ? UNION SELECT ?", []*osmiav1.Value{i(1), i(2)}, 7},
-				{"SELECT id * ? FROM sp_items", []*osmiav1.Value{i(2)}, 12},
-				{"SELECT d + ? FROM sp_items", []*osmiav1.Value{decimalValue("1.00")}, 11},
-				{"SELECT * FROM unnest(?) AS u", []*osmiav1.Value{nonEmpty}, 21},
+				{"SELECT $p1", []*osmiav1.Value{nonEmpty}, 7},
+				{"SELECT $p1 = $p2", []*osmiav1.Value{i(1), i(1)}, 7},
+				{"SELECT ARRAY[$p1]", []*osmiav1.Value{i(1)}, 13},
+				{"SELECT $p1 UNION SELECT $p2", []*osmiav1.Value{i(1), i(2)}, 7},
+				{"SELECT id * $p1 FROM sp_items", []*osmiav1.Value{i(2)}, 12},
+				{"SELECT d + $p1 FROM sp_items", []*osmiav1.Value{decimalValue("1.00")}, 11},
+				{"SELECT * FROM unnest($p1) AS u", []*osmiav1.Value{nonEmpty}, 21},
 			} {
 				want := failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": strconv.Itoa(cs.off)}}
 				cl.fails(t, want, sqlStep(cs.sql, cs.params...))
-				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: cs.sql, Params: cs.params})
+				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: cs.sql, Params: paramsOf(cs.params...)})
 				checkFailure(t, "Query of "+cs.sql, got, want)
 			}
 
-			// Parameter count mismatch fails with INVALID_REQUEST even on unresolved SQL.
-			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("SELECT ?"))
+			// A required parameter that the request leaves out fails with INVALID_REQUEST.
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("SELECT id FROM sp_items WHERE id = $p1"))
 
 			// Non-Nullable CAST(? AS T), wire mismatch on CAST(? AS BYTES), and NULL for Array/Map
 			// all fail with TYPE_MISMATCH and sqlOffset at '?'.
@@ -77,12 +77,12 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 				sql   string
 				param *osmiav1.Value
 			}{
-				{"SELECT CAST(? AS INT64) AS v", null},
-				{"SELECT CAST(? AS BYTES) AS v", str("hi")},
-				{"SELECT has(?, 'a') AS v", null},
-				{"SELECT id FROM sp_items WHERE tags = ?", null},
+				{"SELECT CAST($p1 AS INT64) AS v", null},
+				{"SELECT CAST($p1 AS BYTES) AS v", str("hi")},
+				{"SELECT has($p1, 'a') AS v", null},
+				{"SELECT id FROM sp_items WHERE tags = $p1", null},
 			} {
-				off := strconv.Itoa(strings.Index(cs.sql, "?"))
+				off := strconv.Itoa(strings.Index(cs.sql, "$p1"))
 				cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": off}},
 					sqlStep(cs.sql, cs.param))
 			}
@@ -92,7 +92,7 @@ func TestStaticParameterInferenceAndCastRules(t *testing.T) {
 				code:     connect.CodeFailedPrecondition,
 				reason:   "NOT_NULL_VIOLATION",
 				metadata: map[string]string{"objectType": "TABLE", "objectName": "public.sp_items", "column": "name"},
-			}, sqlStep("INSERT INTO sp_items (id, name, d, tags) VALUES (99, ?, 1.00, ARRAY[])", null))
+			}, sqlStep("INSERT INTO sp_items (id, name, d, tags) VALUES (99, $p1, 1.00, ARRAY[])", null))
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t, sqlStep("CREATE TABLE sp_items (id INT64, name STRING, d DECIMAL(8, 2), tags Array(STRING), PRIMARY KEY (id))"))
@@ -203,12 +203,12 @@ func TestMultiColumnScalarSubqueries(t *testing.T) {
 				sqlStep("SELECT (SELECT "+strings.Join(cols257, ", ")+") AS v"))
 			deep16 := strings.Repeat("Struct(x ", 16) + "INT64" + strings.Repeat(")", 16)
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"},
-				sqlStep(fmt.Sprintf("SELECT (SELECT CAST(? AS %s) AS a, 1 AS b) AS v", deep16), null))
+				sqlStep(fmt.Sprintf("SELECT (SELECT CAST($p1 AS %s) AS a, 1 AS b) AS v", deep16), null))
 
 			// 32 MiB computed_value limit -> SIZE_LIMIT_EXCEEDED(limit=computed_value).
 			big17 := str(strings.Repeat("a", 17<<20))
 			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "computed_value"}},
-				sqlStep("SELECT (SELECT CAST(? AS STRING) AS a, CAST(? AS STRING) AS b) AS v", big17, big17))
+				sqlStep("SELECT (SELECT CAST($p1 AS STRING) AS a, CAST($p2 AS STRING) AS b) AS v", big17, big17))
 		},
 	}, func(t *testing.T, admin *client) {
 		admin.execDDL(t,
@@ -225,7 +225,7 @@ func TestMultiColumnScalarSubqueries(t *testing.T) {
 // Standalone FROM unnest(?) AS u(...) supports 1-column scalar arrays, 1-field
 // struct arrays, 2+-column struct arrays, empty arrays, and top-level batch
 // INSERT ... SELECT with omitted column types, while rejecting pagination,
-// IN BACKGROUND, uninferred omitted types, and MaxFields/MaxDepth violations.
+// START JOB, uninferred omitted types, and MaxFields/MaxDepth violations.
 func TestStandaloneFromUnnest(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -239,10 +239,10 @@ func TestStandaloneFromUnnest(t *testing.T) {
 			i, str, null := int64Value, stringValue, nullValue()
 
 			// 1-col flat scalar array (non-empty and empty).
-			cl.checkBoth(t, "SELECT u.x FROM unnest(?) AS u(x INT64) ORDER BY u.x",
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x INT64) ORDER BY u.x",
 				[]*osmiav1.Value{arrayValue(i(3), i(1), i(2))},
 				cols("x", "INT64"), []*osmiav1.Row{values(i(1)), values(i(2)), values(i(3))}, true)
-			cl.checkBoth(t, "SELECT u.x FROM unnest(?) AS u(x INT64)",
+			cl.checkBoth(t, "SELECT u.x FROM unnest($p1) AS u(x INT64)",
 				[]*osmiav1.Value{arrayValue()}, cols("x", "INT64"), nil, true)
 
 			// 1-field Array(Struct) unpacks its single field.
@@ -255,19 +255,19 @@ func TestStandaloneFromUnnest(t *testing.T) {
 				structValue(i(2), str("a"), null),
 				structValue(i(3), str("b"), str("third")),
 			)
-			cl.checkBoth(t, "SELECT u.id, u.code, u.note FROM unnest(?) AS u(id INT64, code STRING, note Nullable(STRING)) WHERE u.id >= 2 ORDER BY u.id DESC LIMIT 2",
+			cl.checkBoth(t, "SELECT u.id, u.code, u.note FROM unnest($p1) AS u(id INT64, code STRING, note Nullable(STRING)) WHERE u.id >= 2 ORDER BY u.id DESC LIMIT 2",
 				[]*osmiav1.Value{rowsParam},
 				cols("id", "INT64", "code", "STRING", "note", "Nullable(STRING)"),
 				[]*osmiav1.Row{values(i(3), str("b"), str("third")), values(i(2), str("a"), null)}, true)
-			cl.checkBoth(t, "SELECT u.code, count(*) AS n FROM unnest(?) AS u(id INT64, code STRING, note Nullable(STRING)) GROUP BY u.code ORDER BY u.code",
+			cl.checkBoth(t, "SELECT u.code, count(*) AS n FROM unnest($p1) AS u(id INT64, code STRING, note Nullable(STRING)) GROUP BY u.code ORDER BY u.code",
 				[]*osmiav1.Value{rowsParam},
 				cols("code", "STRING", "n", "INT64"),
 				[]*osmiav1.Row{values(str("a"), i(2)), values(str("b"), i(1))}, true)
-			cl.checkBoth(t, "SELECT u.id, u.code FROM unnest(?) AS u(id INT64, code STRING)",
+			cl.checkBoth(t, "SELECT u.id, u.code FROM unnest($p1) AS u(id INT64, code STRING)",
 				[]*osmiav1.Value{arrayValue()}, cols("id", "INT64", "code", "STRING"), nil, true)
 
 			// Batch INSERT ... SELECT ... FROM unnest(?) AS u(...) with omitted types: empty then non-empty, plus ON CONFLICT & RETURNING.
-			const insertBatch = "INSERT INTO unnest_rows (id, code, note) SELECT u.id, u.code, u.note FROM unnest(?) AS u(id, code, note)"
+			const insertBatch = "INSERT INTO unnest_rows (id, code, note) SELECT u.id, u.code, u.note FROM unnest($p1) AS u(id, code, note)"
 			res := cl.batch(t, sqlStep(insertBatch, arrayValue()))
 			if res[0].GetCount() != 0 {
 				t.Fatalf("empty unnest INSERT count = %d, want 0", res[0].GetCount())
@@ -282,36 +282,39 @@ func TestStandaloneFromUnnest(t *testing.T) {
 
 			// Upsert with reordered target columns.
 			cl.batch(t, sqlStep(
-				"INSERT INTO unnest_rows (code, id, note) SELECT u.c, u.i, u.n FROM unnest(?) AS u(c, i, n) ON CONFLICT (id) DO UPDATE SET code = excluded.code, note = excluded.note",
+				"INSERT INTO unnest_rows (code, id, note) SELECT u.c, u.i, u.n FROM unnest($p1) AS u(c, i, n) ON CONFLICT (id) DO UPDATE SET code = excluded.code, note = excluded.note",
 				arrayValue(structValue(str("a2"), i(1), str("updated")), structValue(str("d"), i(4), null)),
 			))
 			cl.checkBoth(t, "SELECT id, code, note FROM unnest_rows WHERE id IN (1, 4) ORDER BY id", nil,
 				cols("id", "INT64", "code", "STRING", "note", "Nullable(STRING)"),
 				[]*osmiav1.Row{values(i(1), str("a2"), str("updated")), values(i(4), str("d"), null)}, true)
 
-			// Rejections: pagination (INVALID_REQUEST), IN BACKGROUND (INVALID_REQUEST),
+			// Rejections: pagination (INVALID_REQUEST), START JOB (INVALID_REQUEST),
 			// omitted types outside INSERT ... SELECT (TYPE_MISMATCH), MaxFields/MaxDepth (INVALID_VALUE).
 			gotPage, _ := cl.query(t, &osmiav1.QueryRequest{
-				Sql:      "SELECT u.x FROM unnest(?) AS u(x INT64) ORDER BY u.x",
-				Params:   []*osmiav1.Value{arrayValue(i(1), i(2))},
+				Sql:      "SELECT u.x FROM unnest($p1) AS u(x INT64) ORDER BY u.x",
+				Params:   paramsOf(arrayValue(i(1), i(2))),
 				PageSize: 1,
 			})
 			checkFailure(t, "paginated standalone unnest", gotPage, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"})
 
-			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"},
-				sqlStep("INSERT INTO unnest_rows (id, code, note) SELECT u.id, u.code, u.note FROM unnest(?) AS u(id, code, note) IN BACKGROUND", rowsParam))
+			jobRes, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{
+				Sql:    "START JOB INSERT INTO unnest_rows (id, code, note) SELECT u.id, u.code, u.note FROM unnest($p1) AS u(id, code, note)",
+				Params: paramsOf(rowsParam),
+			})
+			checkFailure(t, "START JOB of a standalone unnest", record(t, "StartJob", jobRes, err), failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"})
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "28"}},
-				sqlStep("SELECT u.a, u.b FROM unnest(?) AS u(a, b)", arrayValue(structValue(i(1), i(2)))))
+				sqlStep("SELECT u.a, u.b FROM unnest($p1) AS u(a, b)", arrayValue(structValue(i(1), i(2)))))
 
 			var cols257 []string
 			for k := range 257 {
 				cols257 = append(cols257, fmt.Sprintf("c%d INT64", k))
 			}
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"},
-				sqlStep("SELECT * FROM unnest(?) AS u("+strings.Join(cols257, ", ")+")", arrayValue()))
+				sqlStep("SELECT * FROM unnest($p1) AS u("+strings.Join(cols257, ", ")+")", arrayValue()))
 			deep15 := strings.Repeat("Struct(x ", 15) + "INT64" + strings.Repeat(")", 15)
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"},
-				sqlStep(fmt.Sprintf("SELECT u.a, u.b FROM unnest(?) AS u(a %s, b INT64)", deep15), arrayValue()))
+				sqlStep(fmt.Sprintf("SELECT u.a, u.b FROM unnest($p1) AS u(a %s, b INT64)", deep15), arrayValue()))
 		},
 	})
 }

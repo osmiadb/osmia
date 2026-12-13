@@ -46,7 +46,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 		t.Helper()
 		v := receiptIn(t, l, "EMIT INTO s TYPE 'c' PAYLOAD X'' "+later+" RETURNING receipt")
 		next++
-		batch(t, l, step("CANCEL ?", v))
+		batch(t, l, step("CANCEL $p1", v))
 	}
 	id := 0
 	for _, tc := range []struct {
@@ -61,12 +61,14 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 		// transaction, or nil for a commit.
 		want map[string]string
 	}{
-		{"below the new event", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < ?", types.Uint64Value(next)) }, emit("s", later), nil},
-		{"at the new event", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq >= ?", types.Uint64Value(next)) }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "seq", "path": "scheduled_events"}},
+		{"below the new event", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < $p1", types.Uint64Value(next)) }, emit("s", later), nil},
+		{"at the new event", nil, func() Step {
+			return step("SELECT * FROM scheduled_events(s) WHERE seq >= $p1", types.Uint64Value(next))
+		}, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "seq", "path": "scheduled_events"}},
 		{"the whole index", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", later), map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
 		{"an event that is visible at its commit", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("s", ""), nil},
 		{"an event of another stream", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, emit("other", later), nil},
-		{"a cancel before the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < ?", types.Uint64Value(next)) }, cancelOne, nil},
+		{"a cancel before the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s) WHERE seq < $p1", types.Uint64Value(next)) }, cancelOne, nil},
 		{"a cancel in the read", nil, func() Step { return step("SELECT * FROM scheduled_events(s)") }, cancelOne, map[string]string{"objectType": "STREAM", "objectName": "public.s", "keyType": "VISIBLE_AT", "rangeColumns": "", "path": "scheduled_events"}},
 		{"the move to the visible events", emit("s", "VISIBLE AFTER INTERVAL '1 minute'"), func() Step { return step("SELECT * FROM scheduled_events(s)") }, func() {
 			c.now = c.now.Add(2 * time.Minute)
@@ -80,7 +82,7 @@ func TestAReadOfTheScheduledEventsConflictsOnlyWithTheScheduledEventsOfItsRange(
 			}
 			tx := begin(t, l)
 			id++
-			runInTenant(t, l, tx, tenant.ID{}, tc.read(), step("INSERT INTO w (id) VALUES (?)", types.Int64Value(int64(id))))
+			runInTenant(t, l, tx, tenant.ID{}, tc.read(), step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			tc.between()
 			err := l.commit(t.Context(), tx, l.adj.Commit)
 			if tc.want == nil {
@@ -129,7 +131,7 @@ func TestAPageOfTheScheduledEventsIsBoundedByItsScanAndItsMemory(t *testing.T) {
 	payload := types.BytesValue(strings.Repeat("p", 1<<20))
 	const events = 66
 	for range events {
-		batch(t, l, step("EMIT INTO s TYPE 'e' PAYLOAD ? VISIBLE AT ?", payload, types.TimestampValue(timestampOf(t, t0.Add(time.Hour)))))
+		batch(t, l, step("EMIT INTO s TYPE 'e' PAYLOAD $p1 VISIBLE AT $p2", payload, types.TimestampValue(timestampOf(t, t0.Add(time.Hour)))))
 	}
 	seqs := func(rows *queryRows) []uint64 {
 		var out []uint64

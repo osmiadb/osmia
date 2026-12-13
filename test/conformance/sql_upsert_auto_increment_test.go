@@ -107,7 +107,7 @@ func TestAnUpsertChangesTheRowOfATenant(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE profiles (id STRING, name STRING, TENANT KEY (id), PRIMARY KEY (id))"))
-			const upsert = "INSERT INTO profiles (name) VALUES (?) ON CONFLICT (id) DO UPDATE SET name = excluded.name"
+			const upsert = "INSERT INTO profiles (name) VALUES ($p1) ON CONFLICT (id) DO UPDATE SET name = excluded.name"
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("a")))
 			cl.batchIn(t, "t1", sqlStep(upsert, stringValue("b")))
 			cl.batchIn(t, "t2", sqlStep(upsert, stringValue("c")))
@@ -132,7 +132,7 @@ func TestTheRowThatAnUpsertWouldInsertIsValid(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE users (id INT64 AUTO_INCREMENT, email STRING, name STRING, logins INT64, PRIMARY KEY (id), UNIQUE (email), CONSTRAINT logins_min CHECK (logins >= 1))"))
-			const login = "INSERT INTO users (email, name, logins) VALUES (?, 'N', 1) ON CONFLICT (email) DO UPDATE SET logins = users.logins + 1 RETURNING id"
+			const login = "INSERT INTO users (email, name, logins) VALUES ($p1, 'N', 1) ON CONFLICT (email) DO UPDATE SET logins = users.logins + 1 RETURNING id"
 			r := cl.batch(t,
 				sqlStep(login, stringValue("a")),
 				sqlStep(login, stringValue("a")),

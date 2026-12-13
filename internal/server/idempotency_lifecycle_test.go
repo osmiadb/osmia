@@ -284,6 +284,29 @@ func mustExecTx(t *testing.T, client osmiav1connect.DatabaseServiceClient, req *
 	return res
 }
 
+// mustCatalogTx runs the statements sqls in one ExecuteCatalogTx, and fails
+// the test on an error.
+func mustCatalogTx(t *testing.T, client osmiav1connect.DatabaseServiceClient, sqls ...string) {
+	t.Helper()
+	req := &osmiav1.ExecuteCatalogTxRequest{}
+	for _, sql := range sqls {
+		req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: sql})
+	}
+	if _, err := client.ExecuteCatalogTx(t.Context(), req); err != nil {
+		t.Fatalf("ExecuteCatalogTx(%v): %v", req, err)
+	}
+}
+
+// emittedSeq returns the seq of the event that the first step of res, an
+// EMIT ... RETURNING seq of one event, emitted, or 0 when it returned none.
+func emittedSeq(res *osmiav1.ExecuteTxResponse) uint64 {
+	rows := res.GetResults()[0].GetRows().GetRows()
+	if len(rows) != 1 {
+		return 0
+	}
+	return rows[0].GetValues()[0].GetUint64Value()
+}
+
 func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := startTestServer(t, nil)
@@ -293,24 +316,26 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 			}
 		}()
 
-		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{
-				{Sql: "CREATE TABLE shared_t (id INT64, PRIMARY KEY (id))"},
-				{Sql: "CREATE TABLE tenant_t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"},
-			},
-		})
+		mustCatalogTx(t, env.client, "CREATE TABLE shared_t (id INT64, PRIMARY KEY (id))", "CREATE TABLE tenant_t (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
 
 		const key = "shared-key"
 		ttl := durationpb.New(time.Hour)
 
 		// Scope 1: Meta DDL (tenant="").
-		ddlReq := &osmiav1.ExecuteTxRequest{
+		ddlReq := &osmiav1.ExecuteCatalogTxRequest{
 			IdempotencyKey: key,
 			IdempotencyTtl: ttl,
 			Statements:     []*osmiav1.SqlStep{{Sql: "CREATE TABLE ddl_scoped (id INT64, PRIMARY KEY (id))"}},
 		}
-		ddlRes := mustExecTx(t, env.client, ddlReq)
-		if ddlRes.GetReplayed() {
+		ddlReplayed := func() bool {
+			t.Helper()
+			res, err := env.client.ExecuteCatalogTx(t.Context(), ddlReq)
+			if err != nil {
+				t.Fatalf("ExecuteCatalogTx(%v): %v", ddlReq, err)
+			}
+			return res.GetReplayed()
+		}
+		if ddlReplayed() {
 			t.Fatal("first Meta DDL request unexpectedly replayed")
 		}
 
@@ -318,7 +343,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 		sharedReq := &osmiav1.ExecuteTxRequest{
 			IdempotencyKey: key,
 			IdempotencyTtl: ttl,
-			Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO shared_t (id) VALUES (1)"}},
+			Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO shared_t (id) VALUES (1)"}},
 		}
 		sharedRes := mustExecTx(t, env.client, sharedReq)
 		if sharedRes.GetReplayed() {
@@ -330,7 +355,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 			Tenant:         "a",
 			IdempotencyKey: key,
 			IdempotencyTtl: ttl,
-			Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
+			Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
 		}
 		tenantARes := mustExecTx(t, env.client, tenantAReq)
 		if tenantARes.GetReplayed() {
@@ -342,7 +367,7 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 			Tenant:         "b",
 			IdempotencyKey: key,
 			IdempotencyTtl: ttl,
-			Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
+			Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO tenant_t (id) VALUES (1)"}},
 		}
 		tenantBRes := mustExecTx(t, env.client, tenantBReq)
 		if tenantBRes.GetReplayed() {
@@ -350,11 +375,13 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 		}
 
 		// Resending the identical key in every scope replays its own record.
+		if !ddlReplayed() {
+			t.Fatal("Meta DDL resend did not replay")
+		}
 		for _, tc := range []struct {
 			name string
 			req  *osmiav1.ExecuteTxRequest
 		}{
-			{"Meta DDL", ddlReq},
 			{"Shard 0 shared DML", sharedReq},
 			{"Tenant A", tenantAReq},
 			{"Tenant B", tenantBReq},
@@ -367,8 +394,8 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 
 		// PURGE TENANT 'a' clears Tenant A's data and idempotency record only.
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Tenant:     "a",
-			Statements: []*osmiav1.SqlStep{{Sql: "PURGE TENANT 'a'"}},
+			Tenant: "a",
+			Steps:  []*osmiav1.SqlStep{{Sql: "PURGE TENANT 'a'"}},
 		})
 
 		// Tenant A now executes freshly (re-inserts row 1 without replay).
@@ -377,11 +404,13 @@ func TestIdempotencyFourScopesAndPurgeTenant(t *testing.T) {
 			t.Fatal("Tenant A request after PURGE TENANT unexpectedly replayed")
 		}
 		// Meta DDL, Shard 0 shared DML, and Tenant B still replay untouched.
+		if !ddlReplayed() {
+			t.Fatal("Meta DDL resend after PURGE TENANT 'a' lost its replay record")
+		}
 		for _, tc := range []struct {
 			name string
 			req  *osmiav1.ExecuteTxRequest
 		}{
-			{"Meta DDL", ddlReq},
 			{"Shard 0 shared DML", sharedReq},
 			{"Tenant B", tenantBReq},
 		} {
@@ -402,15 +431,10 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			}
 		}()
 
-		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{
-				{Sql: "CREATE TABLE t (id INT64, PRIMARY KEY (id))"},
-				{Sql: "CREATE STREAM s"},
-			},
-		})
+		mustCatalogTx(t, env.client, "CREATE TABLE t (id INT64, PRIMARY KEY (id))", "CREATE STREAM s")
 		// Sync shard_0 catalog before arming WAL Sync gate.
 		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{{Sql: "SELECT id FROM t"}},
+			Steps: []*osmiav1.SqlStep{{Sql: "SELECT id FROM t"}},
 		})
 
 		// Outcome 1: Batch commit holds key in WAL Sync; concurrent ExecuteTx
@@ -420,7 +444,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			entered, release := env.fs.arm()
 			batchReq := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "k-batch",
-				Emits:          []*osmiav1.EmitMutation{{Stream: "s", Type: "ev.batch", Payload: []byte("p1")}},
+				Steps:          []*osmiav1.SqlStep{{Sql: "EMIT INTO s TYPE 'ev.batch' PAYLOAD X'7031' RETURNING seq"}},
 			}
 			type batchRes struct {
 				res *osmiav1.ExecuteTxResponse
@@ -446,7 +470,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			go func() {
 				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 					IdempotencyKey: "k-batch",
-					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (99)"}},
+					Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (99)"}},
 				})
 				diffCh <- batchRes{res, err}
 			}()
@@ -474,11 +498,11 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 
 			close(release)
 			leader := <-leaderCh
-			if leader.err != nil || leader.res.GetReplayed() || len(leader.res.GetEmits()) != 1 {
+			if leader.err != nil || leader.res.GetReplayed() || emittedSeq(leader.res) == 0 {
 				t.Fatalf("outcome 1: leader = %+v, %v", leader.res, leader.err)
 			}
 			same := <-sameCh
-			if same.err != nil || !same.res.GetReplayed() || len(same.res.GetEmits()) != 1 || same.res.GetEmits()[0].GetSeq() != leader.res.GetEmits()[0].GetSeq() {
+			if same.err != nil || !same.res.GetReplayed() || emittedSeq(same.res) != emittedSeq(leader.res) {
 				t.Fatalf("outcome 1: same-hash waiter = %+v, %v", same.res, same.err)
 			}
 			diff := <-diffCh
@@ -486,8 +510,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 				t.Fatalf("outcome 1: different-hash waiter reason = %q, want %q", got, reasons.IdempotencyKeyReused.Reason())
 			}
 			inter := <-interCh
-			if inter.err != nil || !inter.msg.GetCommitted().GetReplayed() || len(inter.msg.GetCommitted().GetEmits()) != 1 ||
-				inter.msg.GetCommitted().GetEmits()[0].GetSeq() != leader.res.GetEmits()[0].GetSeq() {
+			if inter.err != nil || !inter.msg.GetCommitted().GetReplayed() {
 				t.Fatalf("outcome 1: interactive waiter = %+v, %v", inter.msg, inter.err)
 			}
 		}
@@ -539,7 +562,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			go func() {
 				_, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 					IdempotencyKey: "k-inter",
-					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (10)"}},
+					Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (10)"}},
 				})
 				waitBatchErr <- err
 			}()
@@ -554,7 +577,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 				t.Fatal(err)
 			}
 			committed, err := holder.Receive()
-			if err != nil || committed.GetCommitted() == nil || committed.GetCommitted().GetReplayed() || len(committed.GetCommitted().GetEmits()) != 1 {
+			if err != nil || committed.GetCommitted() == nil || committed.GetCommitted().GetReplayed() {
 				t.Fatalf("outcome 2: holder commit = %v, %v", committed, err)
 			}
 			_ = holder.Close()
@@ -563,9 +586,8 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 				t.Fatalf("outcome 2: waiting Transaction err = %v", err)
 			}
 			replayed := <-waitTxCh
-			if !replayed.GetCommitted().GetReplayed() || len(replayed.GetCommitted().GetEmits()) != 1 ||
-				replayed.GetCommitted().GetEmits()[0].GetSeq() != committed.GetCommitted().GetEmits()[0].GetSeq() {
-				t.Fatalf("outcome 2: waiting Transaction = %v, want replayed emit", replayed)
+			if !replayed.GetCommitted().GetReplayed() {
+				t.Fatalf("outcome 2: waiting Transaction = %v, want replayed", replayed)
 			}
 			if got := connectErrorReason(t, <-waitBatchErr); got != reasons.IdempotencyKeyReused.Reason() {
 				t.Fatalf("outcome 2: waiting ExecuteTx reason = %q, want %q", got, reasons.IdempotencyKeyReused.Reason())
@@ -591,7 +613,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			go func() {
 				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 					IdempotencyKey: "k-rollback",
-					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (31)"}},
+					Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (31)"}},
 				})
 				waitCh <- res
 				waitErr <- err
@@ -634,7 +656,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			go func() {
 				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 					IdempotencyKey: "k-sqlerr",
-					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (32)"}},
+					Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (32)"}},
 				})
 				waitCh <- res
 				waitErr <- err
@@ -682,7 +704,7 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 			go func() {
 				res, err := env.client.ExecuteTx(t.Context(), &osmiav1.ExecuteTxRequest{
 					IdempotencyKey: "k-disconnect",
-					Statements:     []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (41)"}},
+					Steps:          []*osmiav1.SqlStep{{Sql: "INSERT INTO t (id) VALUES (41)"}},
 				})
 				waitCh <- res
 				waitErr <- err

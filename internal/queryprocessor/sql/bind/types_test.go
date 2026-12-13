@@ -208,20 +208,20 @@ func TestAParameterTakesTheTypeOfTheColumnThatItTakesThePlaceOf(t *testing.T) {
 		wantType string
 		wantErr  reasons.Error
 	}{
-		{"INSERT INTO t (id, d) VALUES (1, ?)", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
-		{"INSERT INTO t (id, d) VALUES (1, CAST(? AS FLOAT64))", "", reasons.TypeMismatch},
-		{"INSERT INTO t (id, a) VALUES (1, ?)", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
-		{"UPDATE t SET m = ? WHERE id = 1", "Map(STRING, INT64)", reasons.Error{}},
-		{"SELECT id FROM t WHERE d > ?", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
-		{"SELECT id FROM t WHERE d > CAST(? AS INT64)", "", reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE a = ?", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
-		{"SELECT id FROM t WHERE a != ?", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
-		{"SELECT id FROM t WHERE m IS NOT DISTINCT FROM ?", "Map(STRING, INT64)", reasons.Error{}},
-		{"SELECT id FROM t WHERE j < ?", "", reasons.TypeMismatch},
+		{"INSERT INTO t (id, d) VALUES (1, $p1)", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
+		{"INSERT INTO t (id, d) VALUES (1, CAST($p1 AS FLOAT64))", "", reasons.TypeMismatch},
+		{"INSERT INTO t (id, a) VALUES (1, $p1)", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
+		{"UPDATE t SET m = $p1 WHERE id = 1", "Map(STRING, INT64)", reasons.Error{}},
+		{"SELECT id FROM t WHERE d > $p1", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
+		{"SELECT id FROM t WHERE d > CAST($p1 AS INT64)", "", reasons.TypeMismatch},
+		{"SELECT id FROM t WHERE a = $p1", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
+		{"SELECT id FROM t WHERE a != $p1", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
+		{"SELECT id FROM t WHERE m IS NOT DISTINCT FROM $p1", "Map(STRING, INT64)", reasons.Error{}},
+		{"SELECT id FROM t WHERE j < $p1", "", reasons.TypeMismatch},
 		{"SELECT id FROM t ORDER BY m", "", reasons.TypeMismatch},
 		{"SELECT id FROM t ORDER BY d DESC", "", reasons.Error{}},
-		{"SELECT ?", "", reasons.TypeMismatch},
-		{"SELECT CAST(? AS DECIMAL(5, 2))", "DECIMAL(5, 2)", reasons.Error{}},
+		{"SELECT $p1", "", reasons.TypeMismatch},
+		{"SELECT CAST($p1 AS DECIMAL(5, 2))", "DECIMAL(5, 2)", reasons.Error{}},
 		{"SELECT a, m, j FROM t", "", reasons.Error{}},
 	} {
 		b, err := bindInBound(t, c.sql, cat, cat)

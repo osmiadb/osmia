@@ -142,7 +142,7 @@ func emitResetEvents(ctx context.Context, t *testing.T, c *serverClient, tn stri
 	t.Helper()
 	var steps []Step
 	for k := range resetEvents {
-		steps = append(steps, Step{SQL: "EMIT INTO " + resetStream + " TYPE 'job' PAYLOAD ?", Params: []Value{BytesValue([]byte(fmt.Sprintf("%s-%d", tn, k)))}})
+		steps = append(steps, Step{SQL: "EMIT INTO " + resetStream + " TYPE 'job' PAYLOAD $p1", Params: []Value{BytesValue([]byte(fmt.Sprintf("%s-%d", tn, k)))}})
 	}
 	mustExec(ctx, t, c, tn, steps...)
 }
@@ -180,8 +180,8 @@ func runResetWorker(ctx context.Context, c *serverClient, w int, stop *atomic.Bo
 // projection, as the application app, and ACK it.
 func applySteps(msg *osmiav1.DeliveredMessage, app string) []Step {
 	return []Step{
-		{SQL: "INSERT INTO " + resetTable + " (k) VALUES (?)", Params: []Value{StringValue(string(msg.GetPayload()) + "/" + app)}},
-		{SQL: "ACK ?", Params: []Value{StringValue(msg.GetReceipt())}},
+		{SQL: "INSERT INTO " + resetTable + " (k) VALUES ($p1)", Params: []Value{StringValue(string(msg.GetPayload()) + "/" + app)}},
+		{SQL: "ACK $p1", Params: []Value{StringValue(msg.GetReceipt())}},
 	}
 }
 

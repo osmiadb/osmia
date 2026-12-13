@@ -471,7 +471,7 @@ func TestErrorsNameTheObjectAndTheInputRow(t *testing.T) {
 			item := func(id int64, name string, qty int64) *osmiav1.Value {
 				return structValue(int64Value(id), stringValue(name), int64Value(qty))
 			}
-			const unnest = "INSERT INTO app.items (id, name, qty) SELECT u.id, u.name, u.qty FROM unnest(?) AS u(id INT64, name STRING, qty INT64)"
+			const unnest = "INSERT INTO app.items (id, name, qty) SELECT u.id, u.name, u.qty FROM unnest($p1) AS u(id INT64, name STRING, qty INT64)"
 			for _, tc := range []struct {
 				sql    string
 				params []*osmiav1.Value
@@ -493,7 +493,7 @@ func TestErrorsNameTheObjectAndTheInputRow(t *testing.T) {
 				{"WITH w AS (SELECT id FROM app.items) SELECT w.nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "46"}}},
 				{"WITH w AS (SELECT id FROM app.items) SELECT nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "44"}}},
 				{"SELECT missing.* FROM app.items", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.missing"}}},
-				{"EMIT INTO app.ev TYPE u.t PAYLOAD X'' FROM unnest(?) AS u(t Nullable(STRING), n INT64)", rows(structValue(stringValue("a"), int64Value(1)), structValue(nullValue(), int64Value(2))), failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "1"}}},
+				{"EMIT INTO app.ev TYPE u.t PAYLOAD X'' FROM unnest($p1) AS u(t Nullable(STRING), n INT64)", rows(structValue(stringValue("a"), int64Value(1)), structValue(nullValue(), int64Value(2))), failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "1"}}},
 			} {
 				cl.fails(t, tc.want, sqlStep(tc.sql, tc.params...))
 			}

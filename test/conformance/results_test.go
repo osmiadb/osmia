@@ -63,13 +63,13 @@ func TestEachStatementOfABatchReturnsItsCountAndRows(t *testing.T) {
 			cl.execDDL(t, sqlStep(createAccounts))
 			steps := sqlSteps(
 				"SELECT * FROM accounts",
-				"INSERT INTO accounts (id, owner, active) VALUES (?, ?, ?), (1, '"+markerSQLLiteral+"', ?)",
+				"INSERT INTO accounts (id, owner, active) VALUES ($p1, $p2, $p3), (1, '"+markerSQLLiteral+"', $p4)",
 				"SELECT * FROM accounts",
 				"INSERT INTO accounts (id, owner, active) VALUES (3, '"+markerSQLLiteral+"', FALSE)",
 				"SELECT * FROM accounts",
 			)
-			steps[1].Params = []*osmiav1.Value{int64Value(2), stringValue(markerParameter), boolValue(true), nullValue()}
-			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: steps})
+			steps[1].Params = paramsOf(int64Value(2), stringValue(markerParameter), boolValue(true), nullValue())
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 			if got.code != 0 || len(res.GetResults()) != len(steps) {
 				t.Fatalf("ExecuteTx = %v, want %d results", got, len(steps))
 			}
@@ -114,7 +114,7 @@ func TestUpdateAndDeleteCountTheirRows(t *testing.T) {
 				"DELETE FROM accounts",
 			)
 			steps[3].Assert = countEq(0)
-			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: steps})
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 			if got.code != 0 || len(res.GetResults()) != len(steps) {
 				t.Fatalf("ExecuteTx = %v, want %d results", got, len(steps))
 			}
@@ -157,12 +157,12 @@ func TestABatchOfManyStatementsReturnsEachResult(t *testing.T) {
 			var steps []*osmiav1.SqlStep
 			for i := range manyStatements {
 				steps = append(steps, &osmiav1.SqlStep{
-					Sql:    "INSERT INTO accounts (id, owner, active) VALUES (?, '" + markerSQLLiteral + "', NULL)",
-					Params: []*osmiav1.Value{int64Value(int64(i))},
+					Sql:    "INSERT INTO accounts (id, owner, active) VALUES ($p1, '" + markerSQLLiteral + "', NULL)",
+					Params: paramsOf(int64Value(int64(i))),
 				})
 			}
 			steps = append(steps, &osmiav1.SqlStep{Sql: "SELECT * FROM accounts", Assert: countEq(manyStatements)})
-			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: steps})
+			got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: steps})
 			if got.code != 0 || len(res.GetResults()) != len(steps) {
 				t.Fatalf("ExecuteTx of %d statements = %d results, %v, want %d results", len(steps), len(res.GetResults()), got.code, len(steps))
 			}
@@ -191,11 +191,11 @@ func TestAFailedBatchReturnsTheErrorAloneAndAppliesNothing(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createAccounts))
-			setup := sqlSteps("INSERT INTO accounts (id, owner, active) VALUES (?, ?, ?), (1, '" + markerSQLLiteral + "', ?)")
-			setup[0].Params = []*osmiav1.Value{int64Value(2), stringValue(markerParameter), boolValue(true), nullValue()}
+			setup := sqlSteps("INSERT INTO accounts (id, owner, active) VALUES ($p1, $p2, $p3), (1, '" + markerSQLLiteral + "', $p4)")
+			setup[0].Params = paramsOf(int64Value(2), stringValue(markerParameter), boolValue(true), nullValue())
 			cl.batch(t, setup...)
-			badValue := sqlSteps("SELECT * FROM accounts", "SELECT * FROM accounts", "INSERT INTO accounts (id, owner, active) VALUES (?, ?, ?)")
-			badValue[2].Params = []*osmiav1.Value{int64Value(4), {}, nullValue()}
+			badValue := sqlSteps("SELECT * FROM accounts", "SELECT * FROM accounts", "INSERT INTO accounts (id, owner, active) VALUES ($p1, $p2, $p3)")
+			badValue[2].Params = paramsOf(int64Value(4), &osmiav1.Value{}, nullValue())
 			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.accounts"}},
 				sqlStep("CREATE TABLE others (id INT64, PRIMARY KEY (id))"), sqlStep(createAccounts))
 			for _, c := range []struct {
@@ -219,7 +219,7 @@ func TestAFailedBatchReturnsTheErrorAloneAndAppliesNothing(t *testing.T) {
 				{"a missing table", sqlSteps("INSERT INTO accounts (id, owner, active) VALUES (3, '"+markerSQLLiteral+"', FALSE)", "SELECT * FROM missing"), connect.CodeNotFound, "OBJECT_NOT_FOUND", "1"},
 				{"a parameter with no value", badValue, connect.CodeInvalidArgument, "INVALID_REQUEST", "2"},
 			} {
-				got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Statements: c.steps})
+				got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Steps: c.steps})
 				wantStepError(t, "ExecuteTx with "+c.name, got, c.code, c.reason, c.step)
 				if res != nil {
 					t.Errorf("ExecuteTx with %s returned the response %v, want the error alone", c.name, res)
@@ -275,12 +275,12 @@ func sizedResponse(t *testing.T, big string, n int) (*osmiav1.ExecuteTxRequest, 
 		}
 		small.Rows.Rows[0].Values[1] = stringValue(strings.Repeat("s", pad))
 	}
-	steps := []*osmiav1.SqlStep{{Sql: "INSERT INTO small (id, v) VALUES (1, ?)", Params: []*osmiav1.Value{small.Rows.Rows[0].Values[1]}}}
+	steps := []*osmiav1.SqlStep{{Sql: "INSERT INTO small (id, v) VALUES (1, $p1)", Params: paramsOf(small.Rows.Rows[0].Values[1])}}
 	for range bigCopies {
 		steps = append(steps, &osmiav1.SqlStep{Sql: "SELECT * FROM big"})
 	}
 	steps = append(steps, &osmiav1.SqlStep{Sql: "SELECT * FROM small"})
-	return &osmiav1.ExecuteTxRequest{Statements: steps}, res
+	return &osmiav1.ExecuteTxRequest{Steps: steps}, res
 }
 
 // A response of ExecuteTx whose Protobuf encoding has exactly 64 MiB comes
@@ -299,7 +299,7 @@ func TestAResponseOverTheSizeLimitFails(t *testing.T) {
 			cl := newClient(t, s, c.entryPoint)
 			big := strings.Repeat("b", bigValueBytes)
 			cl.execDDL(t, sqlStep(createBig), sqlStep(createSmall))
-			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO big (id, v) VALUES (1, ?)", Params: []*osmiav1.Value{stringValue(big)}})
+			cl.batch(t, &osmiav1.SqlStep{Sql: "INSERT INTO big (id, v) VALUES (1, $p1)", Params: paramsOf(stringValue(big))})
 
 			over, _ := sizedResponse(t, big, responseMaxBytes+1)
 			got := cl.executeTx(t, over)
@@ -312,7 +312,7 @@ func TestAResponseOverTheSizeLimitFails(t *testing.T) {
 			// The response of 64 MiB is not recorded: the comparison of the
 			// entry points would hold its JSON for each combination.
 			at, want := sizedResponse(t, big, responseMaxBytes)
-			res, err := cl.db.ExecuteTx(t.Context(), at)
+			res, err := cl.rawTx(t.Context(), at)
 			if err != nil {
 				t.Fatalf("ExecuteTx with a response of %d bytes = %v, want the response", responseMaxBytes, err)
 			}

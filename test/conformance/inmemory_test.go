@@ -330,7 +330,7 @@ func TestAFrozenClockReachesTheVisibleAtOfAnEventExactly(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
 			at := freezeClock(t, cl)
 			due := at.Truncate(time.Second).Add(time.Hour)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'due' PAYLOAD X'01' VISIBLE AT ?", timestampValue(due.Unix(), 0)))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'due' PAYLOAD X'01' VISIBLE AT $p1", timestampValue(due.Unix(), 0)))
 			const sql = "SELECT type FROM ev"
 			advance(t, cl, due.Sub(at)-time.Nanosecond)
 			cl.checkQueryIn(t, "", sql, typeColumn, nil, true)

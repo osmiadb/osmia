@@ -126,7 +126,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 
 	// 1. OneRow -> Project -> UNION ALL doubling (8 x 10 MiB = 80 MiB > 64 MiB) -> ORDER BY.
 	const oneRowOver = "WITH " +
-		"a AS (SELECT CAST(? AS STRING) AS s), " +
+		"a AS (SELECT CAST($p1 AS STRING) AS s), " +
 		"b AS (SELECT s FROM a UNION ALL SELECT s FROM a), " +
 		"c AS (SELECT s FROM b UNION ALL SELECT s FROM b), " +
 		"d AS (SELECT s FROM c UNION ALL SELECT s FROM c) " +
@@ -137,7 +137,7 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 
 	// 4 x 10 MiB = 40 MiB <= 64 MiB succeeds and charges >= 40 MiB.
 	const oneRowUnder = "WITH " +
-		"a AS (SELECT CAST(? AS STRING) AS s), " +
+		"a AS (SELECT CAST($p1 AS STRING) AS s), " +
 		"b AS (SELECT s FROM a UNION ALL SELECT s FROM a), " +
 		"c AS (SELECT s FROM b UNION ALL SELECT s FROM b) " +
 		"SELECT s FROM c ORDER BY s"
@@ -151,14 +151,14 @@ func TestSyntheticAndExpandedProjectionsChargeWorkingMemory(t *testing.T) {
 	}
 
 	// 2. CTE projecting a 10 MiB computed string over 8 tiny 1-col table rows -> ORDER BY.
-	const cteOver = "WITH c AS (SELECT id, ? || CAST(id AS STRING) AS big FROM t) SELECT id, big FROM c ORDER BY big"
+	const cteOver = "WITH c AS (SELECT id, $p1 || CAST(id AS STRING) AS big FROM t) SELECT id, big FROM c ORDER BY big"
 	acct = newMemAcct(t, nil)
 	err = Stream(tx, acct, planSQL(t, tx, cteOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "CTE expanded projection Sort 80 MiB", err)
 
 	// 3. IN (<query>) over OneRow/UNION ALL producing 8 distinct 10 MiB values.
 	const inOver = "WITH " +
-		"a AS (SELECT CAST(? AS STRING) AS s), " +
+		"a AS (SELECT CAST($p1 AS STRING) AS s), " +
 		"b AS (SELECT s || '1' AS s FROM a UNION ALL SELECT s || '2' AS s FROM a), " +
 		"c AS (SELECT s || '3' AS s FROM b UNION ALL SELECT s || '4' AS s FROM b), " +
 		"d AS (SELECT s || '5' AS s FROM c UNION ALL SELECT s || '6' AS s FROM c) " +
@@ -180,13 +180,13 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 	_, tx := memTable(t, nil, rows)
 
 	// 1. Sort with computed ORDER BY expression: 8 x 10 MiB > 64 MiB fails.
-	const sortOver = "SELECT id FROM t ORDER BY (? || CAST(id AS STRING))"
+	const sortOver = "SELECT id FROM t ORDER BY ($p1 || CAST(id AS STRING))"
 	acct := newMemAcct(t, nil)
 	err := Stream(tx, acct, planSQL(t, tx, sortOver, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, &sinkRows{})
 	wantStatementMemoryLimit(t, "Sort computed ORDER BY key 80 MiB", err)
 
 	// 4 x 10 MiB <= 64 MiB succeeds and charges >= 40 MiB.
-	const sortUnder = "SELECT id FROM t WHERE id <= 4 ORDER BY (? || CAST(id AS STRING))"
+	const sortUnder = "SELECT id FROM t WHERE id <= 4 ORDER BY ($p1 || CAST(id AS STRING))"
 	acct = newMemAcct(t, nil)
 	sink := &sinkRows{}
 	if err := Stream(tx, acct, planSQL(t, tx, sortUnder, []types.Value{chunk}, false), []types.Value{chunk}, &pageTestLeader{}, sink); err != nil {
@@ -198,7 +198,7 @@ func TestComputedOrderByKeysChargeWorkingMemory(t *testing.T) {
 
 	// 2. runHeapPage with computed ORDER BY expression:
 	// page_size=7 (maxHeap=8 -> 8 x 10 MiB > 64 MiB) fails.
-	const pageSQL = "SELECT id FROM t ORDER BY (? || CAST(id AS STRING)), id"
+	const pageSQL = "SELECT id FROM t ORDER BY ($p1 || CAST(id AS STRING)), id"
 	p := planSQL(t, tx, pageSQL, []types.Value{chunk}, true)
 	acct = newMemAcct(t, nil)
 	_, err = StreamPage(tx, acct, p, []types.Value{chunk}, &pageTestLeader{}, PageRequest{Size: 7}, &sinkRows{})
@@ -819,7 +819,7 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 		}
 		fmt.Fprintf(&fieldDefs, "f%d Nullable(INT64)", i)
 	}
-	castStructSQL := fmt.Sprintf("SELECT length(CAST(CAST(? AS JSON) AS Array(Struct(%s)))) AS n", fieldDefs.String())
+	castStructSQL := fmt.Sprintf("SELECT length(CAST(CAST($p1 AS JSON) AS Array(Struct(%s)))) AS n", fieldDefs.String())
 
 	makeEmptyObjJSON := func(n int) types.Value {
 		var b strings.Builder
@@ -849,7 +849,7 @@ func TestCastAndMapKeysEnforceComputedValueLimit(t *testing.T) {
 	wantComputedValueLimit(t, "CAST JSON to 256-NULL Structs over 32 MiB", err)
 
 	// 2. CAST(ARRAY[STRING] AS JSON) expanding '\x00' -> '\u0000' (6x expansion).
-	const castJSONSQL = "SELECT CAST(ARRAY[CAST(? AS STRING)] AS JSON) IS NOT NULL AS ok"
+	const castJSONSQL = "SELECT CAST(ARRAY[CAST($p1 AS STRING)] AS JSON) IS NOT NULL AS ok"
 	atNul := []types.Value{types.StringValue(strings.Repeat("\x00", 5<<20))}
 	sink = &sinkRows{}
 	if err := Stream(emptyTx, newMemAcct(t, nil), planSQL(t, emptyTx, castJSONSQL, atNul, false), atNul, &pageTestLeader{}, sink); err != nil {

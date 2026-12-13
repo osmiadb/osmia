@@ -3,6 +3,7 @@ package harness
 import (
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -68,12 +69,12 @@ type Request struct {
 	// of a Transaction in the history has no statements, and Ops puts them in
 	// from their own events.
 	Steps []Step `json:"steps,omitempty"`
-	// Emits are the structured EmitMutations of a batch, which the batch
-	// emits after the events of its statements.
+	// Emits are the events of a batch that the harness emits with an EMIT
+	// statement of each, after the statements of Steps.
 	Emits []Emit `json:"emits,omitempty"`
-	// Settlements are the structured Settlements of a batch, which settle
-	// deliveries of the Consumers with the writes of the batch
-	// (consumerload.go).
+	// Settlements settle deliveries of the Consumers with the writes of a
+	// batch, with an ACK, NAK, or TERM statement of each after the EMIT
+	// statements of Emits (consumerload.go).
 	Settlements []Settlement `json:"settlements,omitempty"`
 	// Straddle is the kind of a Transaction of the load that runs across a
 	// change of a definition, which its client sends after its first
@@ -88,7 +89,8 @@ type Request struct {
 	FailsWith string `json:"fails_with,omitempty"`
 }
 
-// Emit is a structured EmitMutation: an event to the Stream Stream. Tenant
+// Emit is an event to the Stream Stream, which a batch emits with an EMIT
+// statement. Tenant
 // is "" for an event that names no tenant, and OrderingKey is "" for an
 // event without an ordering key. VisibleAt and VisibleAfter, a period in
 // microseconds, at most one of which is not nil, are its visibility. Name is "" for an event without a
@@ -105,8 +107,8 @@ type Emit struct {
 	IgnoreConflict bool              `json:"ignore_conflict,omitempty"`
 }
 
-// The actions of a settlement of a delivery, of a structured Settlement and
-// of an action of Settle.
+// The actions of a settlement of a delivery, of a settlement statement of a
+// batch and of an action of Settle.
 const (
 	SettleAck    = "ack"
 	SettleNak    = "nak"
@@ -114,7 +116,7 @@ const (
 	SettleExtend = "extend"
 )
 
-// Settlement is a structured Settlement of a batch, or an action of Settle:
+// Settlement is a settlement statement of a batch, or an action of Settle:
 // the action Action on the delivery of the receipt Receipt. DelayMicros is
 // the DELAY of a NAK in microseconds, or nil for none.
 type Settlement struct {
@@ -123,23 +125,28 @@ type Settlement struct {
 	DelayMicros *int64 `json:"delay_micros,omitempty"`
 }
 
-// protoSettlements returns the structured Settlements of settlements. Only
-// an ACK, a NAK, and a TERM go in a batch.
-func protoSettlements(settlements []Settlement) ([]*osmiav1.Settlement, error) {
-	out := make([]*osmiav1.Settlement, len(settlements))
+// settlementSteps returns the statements that settle the deliveries of
+// settlements in a batch: ACK, NAK, and TERM. Only these go in a batch.
+func settlementSteps(settlements []Settlement) ([]*osmiav1.SqlStep, error) {
+	out := make([]*osmiav1.SqlStep, len(settlements))
 	for i, s := range settlements {
-		m := &osmiav1.Settlement{Receipt: s.Receipt}
+		receipt := &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s.Receipt}}
+		step := &osmiav1.SqlStep{Params: map[string]*osmiav1.Value{"receipt": receipt}}
 		switch s.Action {
 		case SettleAck:
-			m.Action = &osmiav1.Settlement_Ack{Ack: &osmiav1.Ack{}}
+			step.Sql = "ACK $receipt"
 		case SettleNak:
-			m.Action = &osmiav1.Settlement_Nak{Nak: &osmiav1.Nak{Delay: protoDelay(s.DelayMicros)}}
+			step.Sql = "NAK $receipt"
+			if d := protoDelay(s.DelayMicros); d != nil {
+				step.Sql += " DELAY $delay"
+				step.Params["delay"] = &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: d}}
+			}
 		case SettleTerm:
-			m.Action = &osmiav1.Settlement_Term{Term: &osmiav1.Term{}}
+			step.Sql = "TERM $receipt"
 		default:
-			return nil, fmt.Errorf("a structured Settlement has the action %q, which a batch does not take", s.Action)
+			return nil, fmt.Errorf("a settlement of a batch has the action %q, which a batch does not take", s.Action)
 		}
-		out[i] = m
+		out[i] = step
 	}
 	return out, nil
 }
@@ -187,32 +194,61 @@ type EmitResult struct {
 	Receipt string `json:"receipt,omitempty"`
 }
 
-// protoEmits returns the EmitMutations of emits.
-func protoEmits(emits []Emit) []*osmiav1.EmitMutation {
-	out := make([]*osmiav1.EmitMutation, len(emits))
+// emitReturning is the RETURNING of the statement of an Emit, which gives
+// its EmitResult.
+const emitReturning = " RETURNING event_id, seq, receipt"
+
+// emitSteps returns the EMIT statement of each of emits, which returns the
+// values of its EmitResult. A headers map with no entry gives no header, and
+// an ordering key of NULL none, as an empty field of the Emit does.
+func emitSteps(emits []Emit) []*osmiav1.SqlStep {
+	str := func(v string) *osmiav1.Value { return &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: v}} }
+	out := make([]*osmiav1.SqlStep, len(emits))
 	for i, e := range emits {
-		m := &osmiav1.EmitMutation{Stream: e.Stream, Type: e.Type, OrderingKey: e.OrderingKey, Headers: e.Headers, Payload: e.Payload, Name: e.Name}
+		headers := &osmiav1.MapValue{}
+		for _, k := range slices.Sorted(maps.Keys(e.Headers)) {
+			headers.Entries = append(headers.Entries, &osmiav1.MapEntry{Key: str(k), Value: str(e.Headers[k])})
+		}
+		orderingKey := &osmiav1.Value{Kind: &osmiav1.Value_Null{}}
+		if e.OrderingKey != "" {
+			orderingKey = str(e.OrderingKey)
+		}
+		params := map[string]*osmiav1.Value{
+			"type":         str(e.Type),
+			"ordering_key": orderingKey,
+			"headers":      {Kind: &osmiav1.Value_MapValue{MapValue: headers}},
+			"payload":      {Kind: &osmiav1.Value_BytesValue{BytesValue: e.Payload}},
+		}
+		sql := "EMIT INTO " + e.Stream + " TYPE $type ORDERING KEY $ordering_key HEADERS $headers PAYLOAD $payload"
 		switch {
 		case e.VisibleAt != nil:
-			m.Visibility = &osmiav1.EmitMutation_VisibleAt{VisibleAt: timestamppb.New(*e.VisibleAt)}
+			sql += " VISIBLE AT $visible_at"
+			params["visible_at"] = &osmiav1.Value{Kind: &osmiav1.Value_TimestampValue{TimestampValue: timestamppb.New(*e.VisibleAt)}}
 		case e.VisibleAfter != nil:
-			m.Visibility = &osmiav1.EmitMutation_VisibleAfter{VisibleAfter: durationpb.New(time.Duration(*e.VisibleAfter) * time.Microsecond)}
+			sql += " VISIBLE AFTER $visible_after"
+			params["visible_after"] = &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: durationpb.New(time.Duration(*e.VisibleAfter) * time.Microsecond)}}
 		}
-		if e.IgnoreConflict {
-			m.OnConflict = osmiav1.EmitMutation_ON_CONFLICT_IGNORE
+		if e.Name != "" {
+			sql += " NAMED $name"
+			params["name"] = str(e.Name)
+			if e.IgnoreConflict {
+				sql += " ON CONFLICT IGNORE"
+			}
 		}
-		out[i] = m
+		out[i] = &osmiav1.SqlStep{Sql: sql + emitReturning, Params: params}
 	}
 	return out
 }
 
-// emitResults returns what the server gave each event of results.
-func emitResults(results []*osmiav1.EmitResult) []EmitResult {
-	var out []EmitResult
-	for _, r := range results {
-		out = append(out, EmitResult{EventID: r.GetEventId(), Seq: r.GetSeq(), Ignored: r.GetIgnored(), Receipt: r.GetReceipt()})
+// emitResultOf returns what the server gave the event of an Emit, in r, the
+// result of its statement.
+func emitResultOf(r *osmiav1.StepResult) EmitResult {
+	rows := r.GetRows().GetRows()
+	if len(rows) == 0 {
+		return EmitResult{Ignored: true}
 	}
-	return out
+	v := rows[0].GetValues()
+	return EmitResult{EventID: v[0].GetUuidValue(), Seq: v[1].GetUint64Value(), Receipt: v[2].GetStringValue()}
 }
 
 // Page directions for paginated steps.
@@ -244,9 +280,8 @@ type Response struct {
 	// CatalogVersion holds the x-osmia-catalog-version response header
 	// returned by a committed DDL request, or "".
 	CatalogVersion string `json:"catalog_version,omitempty"`
-	// Emits holds what the server gave the structured EmitMutations of a
-	// batch, in their order, or each event of a Transaction that committed,
-	// in the order of its statements.
+	// Emits holds what the server gave the Emits of a batch, in their
+	// order.
 	Emits []EmitResult `json:"emits,omitempty"`
 }
 

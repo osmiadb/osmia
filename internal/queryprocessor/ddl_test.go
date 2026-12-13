@@ -16,9 +16,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -324,12 +324,12 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 	}()
 	runIn := func(sql string) {
 		t.Helper()
-		parsed, err := parse(sql, 0, statements.RpcExecuteTx, tenant.ID{})
-		if err != nil {
-			t.Fatal(err)
+		parsed, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatal(perr)
 		}
 		acct := tx.Statement(0)
-		p, err := prepare(tx, parsed, nil, false)
+		p, _, err := prepare(tx, parsed, nil, false, false)
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}
@@ -445,7 +445,7 @@ func TestAReaderOfADroppedTableThatWroteConflicts(t *testing.T) {
 		batch(t, l, step(createT))
 		batch(t, l, step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)"))
 		id := uint64(tableOf(t, l, "t").ID)
-		steps := []Step{step(c.read), step("INSERT INTO u (id) VALUES (?)", i64(int64(i)))}
+		steps := []Step{step(c.read), step("INSERT INTO u (id) VALUES ($p1)", i64(int64(i)))}
 		a := begin(t, l)
 		runIn(t, a, steps...)
 		readKeys := slices.ContainsFunc(a.Reads(), func(r txn.Read) bool { return r.Kind == keys.TableRow && r.Object == id })
@@ -484,7 +484,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), ta, []Step{step("INSERT INTO tenanted (id, name) VALUES (1, 'a1')")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), ta, []Step{step("INSERT INTO tenanted (id, name) VALUES (1, 'a1')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	batch(t, l, step("INSERT INTO shared (id, name) VALUES (1, 's1')"))
@@ -532,7 +532,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		{"DDL then EXPLAIN", []Step{step("CREATE TABLE m4 (id INT64, PRIMARY KEY (id))"), step("EXPLAIN SELECT * FROM shared")}, "1"},
 		{"INSERT then GRANT", []Step{step("INSERT INTO shared (id, name) VALUES (2, 'x')"), step("GRANT SELECT ON shared TO r")}, "1"},
 	} {
-		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, c.steps, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.ID{}, c.steps, nil, nil)
 		wantInvalid("mix "+c.name, err, c.wantStep)
 	}
 
@@ -546,7 +546,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 	}
 
 	// 4. DDL with non-empty tenant is rejected with INVALID_REQUEST.
-	_, err = l.ExecuteTx(t.Context(), ta, []Step{step("CREATE TABLE td (id INT64, PRIMARY KEY (id))")}, nil, nil)
+	_, err = executeTx(l, t.Context(), ta, []Step{step("CREATE TABLE td (id INT64, PRIMARY KEY (id))")}, nil, nil)
 	wantInvalid("DDL with tenant", err, "0")
 
 	// 5. Tenant ExecuteTx / Transaction / Query reject shared tables.
@@ -558,7 +558,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		"TRUNCATE TABLE shared",
 		"EXPLAIN SELECT * FROM shared",
 	} {
-		_, err := l.ExecuteTx(t.Context(), ta, []Step{step(sql)}, nil, nil)
+		_, err := executeTx(l, t.Context(), ta, []Step{step(sql)}, nil, nil)
 		wantInvalid("tenant ExecuteTx "+sql, err, "0")
 	}
 	err = l.Query(t.Context(), ta, "SELECT * FROM shared", nil, &queryRows{})
@@ -575,7 +575,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		"SELECT * FROM system.table_tenants",
 		"EXPLAIN SELECT * FROM tenanted",
 	} {
-		_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step(sql)}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(sql)}, nil, nil)
 		wantInvalid("no-tenant ExecuteTx "+sql, err, "0")
 	}
 

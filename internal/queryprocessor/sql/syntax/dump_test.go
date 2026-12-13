@@ -54,11 +54,7 @@ func dumpTo(b *strings.Builder, n any) {
 	case *TypedLiteral:
 		w("(%s '%s')", typeName(n.Type), n.Text)
 	case *Param:
-		if n.Name != "" {
-			w("$%s", n.Name)
-		} else {
-			w("?%d", n.Index)
-		}
+		w("$%s", n.Name)
 	case *ColumnRef:
 		for i, part := range n.Parts {
 			if i > 0 {
@@ -315,14 +311,14 @@ func dumpTo(b *strings.Builder, n any) {
 			}
 			items = append(items, s+")")
 		}
-		items = appendTail(items, n.Returning, n.InBackground)
+		items = appendTail(items, n.Returning)
 		list("insert", items...)
 	case *Update:
 		items := []any{n.Table, assignments(n.Set)}
 		if n.Where != nil {
 			items = append(items, "(where "+dump(n.Where)+")")
 		}
-		items = appendTail(items, n.Returning, n.InBackground)
+		items = appendTail(items, n.Returning)
 		list("update", items...)
 	case *Delete:
 		items := []any{}
@@ -341,7 +337,7 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Limit != nil {
 			items = append(items, "(limit "+dump(n.Limit)+")")
 		}
-		items = appendTail(items, n.Returning, n.InBackground)
+		items = appendTail(items, n.Returning)
 		list("delete", items...)
 	case *AlterTable:
 		list("alter-table", n.Name, dumpAlter(n))
@@ -564,7 +560,7 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.OrderBy != nil {
 			items = append(items, "(order-by "+orderItems(n.OrderBy)+")")
 		}
-		items = appendTail(items, n.Returning, false)
+		items = appendTail(items, n.Returning)
 		list("emit", items...)
 	case *Cancel:
 		switch {
@@ -607,7 +603,7 @@ func dumpTo(b *strings.Builder, n any) {
 		if n.Limit != nil {
 			items = append(items, "(limit "+dump(n.Limit)+")")
 		}
-		items = appendTail(items, n.Returning, false)
+		items = appendTail(items, n.Returning)
 		if n.DeadLetters != nil {
 			list("redrive", items...)
 		} else {
@@ -628,6 +624,12 @@ func dumpTo(b *strings.Builder, n any) {
 		list("seek-consumer", n.Consumer, to)
 	case *Explain:
 		list("explain", n.Statement)
+	case *StartJob:
+		if n.CrossTenant {
+			list("start-job-cross-tenant", n.Statement)
+		} else {
+			list("start-job", n.Statement)
+		}
 	case *Unparsed:
 		w("(unparsed %s)", n.Kind())
 	default:
@@ -666,8 +668,7 @@ func dumpConstraint(c *Constraint) string {
 	return s + ")"
 }
 
-// dumpAlter returns the dump of the action of an ALTER TABLE, with
-// in-background after it when the statement has IN BACKGROUND.
+// dumpAlter returns the dump of the action of an ALTER TABLE.
 func dumpAlter(n *AlterTable) string {
 	path := func() string {
 		names := make([]string, len(n.Field))
@@ -726,9 +727,6 @@ func dumpAlter(n *AlterTable) string {
 		s = "(drop-link " + dump(n.LinkName) + ")"
 	default:
 		panic(fmt.Sprintf("dump: unknown action %d of ALTER TABLE", n.Action))
-	}
-	if n.InBackground {
-		s += " in-background"
 	}
 	return s
 }
@@ -836,12 +834,9 @@ func assignments(list []*Assignment) string {
 	return "(set " + strings.Join(s, ", ") + ")"
 }
 
-func appendTail(items []any, returning []*SelectItem, background bool) []any {
+func appendTail(items []any, returning []*SelectItem) []any {
 	if returning != nil {
 		items = append(items, "(returning "+selectItems(returning)+")")
-	}
-	if background {
-		items = append(items, "in-background")
 	}
 	return items
 }

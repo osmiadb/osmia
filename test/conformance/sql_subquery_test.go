@@ -77,7 +77,7 @@ func TestASubqueryGivesTheValuesOfItsQueryForEachRow(t *testing.T) {
 				{sql: "SELECT id FROM orders WHERE id = (SELECT order_id FROM lines WHERE sku = 'ink')", columns: id, want: ids(1)},
 				{sql: "SELECT (SELECT price FROM skus WHERE sku = 'pen') + 1 AS v", columns: cols("v", "Nullable(INT64)"), want: []*osmiav1.Row{values(i(4))}},
 				{
-					sql:     "SELECT (SELECT STRUCT(s.sku AS sku, s.price AS price) FROM skus AS s WHERE s.sku = ?) AS v",
+					sql:     "SELECT (SELECT STRUCT(s.sku AS sku, s.price AS price) FROM skus AS s WHERE s.sku = $p1) AS v",
 					params:  []*osmiav1.Value{str("ink")},
 					columns: cols("v", "Nullable(Struct(sku STRING, price INT64))"),
 					want:    []*osmiav1.Row{values(structValue(str("ink"), i(5)))},
@@ -91,7 +91,7 @@ func TestASubqueryGivesTheValuesOfItsQueryForEachRow(t *testing.T) {
 				// IN and NOT IN.
 				{sql: "SELECT id FROM orders WHERE id IN (SELECT order_id FROM lines)", columns: id, want: ids(1, 2)},
 				{sql: "SELECT id FROM orders WHERE id NOT IN (SELECT order_id FROM lines)", columns: id, want: ids(3)},
-				{sql: "SELECT id FROM orders WHERE id IN (SELECT order_id FROM lines WHERE sku = ?)", params: []*osmiav1.Value{str("ink")}, columns: id, want: ids(1)},
+				{sql: "SELECT id FROM orders WHERE id IN (SELECT order_id FROM lines WHERE sku = $p1)", params: []*osmiav1.Value{str("ink")}, columns: id, want: ids(1)},
 				{sql: "SELECT o.id FROM orders AS o WHERE 'pen' IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id)", columns: id, want: ids(1, 2)},
 				{sql: "SELECT o.id FROM orders AS o WHERE 'ink' NOT IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id)", columns: id, want: ids(2, 3)},
 				{
@@ -117,20 +117,20 @@ func TestASubqueryGivesTheValuesOfItsQueryForEachRow(t *testing.T) {
 					want:    []*osmiav1.Row{values(i(1), b(true)), values(i(2), null), values(i(3), b(false))},
 				},
 				{
-					sql:     "SELECT o.id, ? IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id) AS v, ? NOT IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id) AS w FROM orders AS o",
+					sql:     "SELECT o.id, $p1 IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id) AS v, $p2 NOT IN (SELECT l.sku FROM lines AS l WHERE l.order_id = o.id) AS w FROM orders AS o",
 					params:  []*osmiav1.Value{null, null},
 					columns: cols("id", "INT64", "v", "Nullable(BOOL)", "w", "Nullable(BOOL)"),
 					want:    []*osmiav1.Row{values(i(1), null, null), values(i(2), null, null), values(i(3), b(false), b(true))},
 				},
 				{
-					sql:     "SELECT ? IN (SELECT order_id FROM lines) AS v, ? IN (SELECT order_id FROM lines WHERE n > 5) AS w",
+					sql:     "SELECT $p1 IN (SELECT order_id FROM lines) AS v, $p2 IN (SELECT order_id FROM lines WHERE n > 5) AS w",
 					params:  []*osmiav1.Value{null, null},
 					columns: cols("v", "Nullable(BOOL)", "w", "Nullable(BOOL)"),
 					want:    []*osmiav1.Row{values(null, b(false))},
 				},
 				{
-					sql: `SELECT STRUCT(? AS s, 'x' AS t) IN (SELECT STRUCT(l.sku AS s, l.note AS t) FROM lines AS l) AS v,
-						STRUCT(? AS s, ? AS t) IN (SELECT STRUCT(l.sku AS s, l.note AS t) FROM lines AS l) AS w`,
+					sql: `SELECT STRUCT($p1 AS s, 'x' AS t) IN (SELECT STRUCT(l.sku AS s, l.note AS t) FROM lines AS l) AS v,
+						STRUCT($p2 AS s, $p3 AS t) IN (SELECT STRUCT(l.sku AS s, l.note AS t) FROM lines AS l) AS w`,
 					params:  []*osmiav1.Value{str("ink"), str("pen"), null},
 					columns: cols("v", "Nullable(BOOL)", "w", "Nullable(BOOL)"),
 					want:    []*osmiav1.Row{values(b(true), null)},
@@ -338,7 +338,7 @@ func TestASubqueryConflictsOnTheRangesThatTheRowsAroundItNarrow(t *testing.T) {
 				// Batch A writes a row of its own, so that its commit checks
 				// its reads.
 				log++
-				cc.a.Statements = append(cc.a.Statements, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(log)))
+				cc.a.Steps = append(cc.a.Steps, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(log)))
 				got, res := heldBatch(t, cl, control, cc.a, func() {
 					if got := cl.executeTx(t, cc.b); got.code != 0 {
 						t.Fatalf("%s: batch B = %v, want its results", cc.name, got)

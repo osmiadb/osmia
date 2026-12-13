@@ -91,10 +91,10 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 			}{
 				{sql: "EXPLAIN SELECT * FROM orders", want: rows(readOf("orders"))},
 				{sql: "explain select * from public.orders", want: rows(readOf("orders"))},
-				{sql: "EXPLAIN SELECT * FROM orders WHERE id = ?", params: []*osmiav1.Value{i(1)}, want: rows(readOf("orders", "id"))},
-				{sql: "EXPLAIN SELECT * FROM orders WHERE id = ?", params: []*osmiav1.Value{nullValue()}, want: rows(readOf("orders", "id"))},
+				{sql: "EXPLAIN SELECT * FROM orders WHERE id = $p1", params: []*osmiav1.Value{i(1)}, want: rows(readOf("orders", "id"))},
+				{sql: "EXPLAIN SELECT * FROM orders WHERE id = $p1", params: []*osmiav1.Value{nullValue()}, want: rows(readOf("orders", "id"))},
 				{sql: "EXPLAIN SELECT * FROM orders WHERE 2 >= id", want: rows(readOf("orders", "id"))},
-				{sql: "EXPLAIN SELECT * FROM orders WHERE id IN (3, ?)", params: []*osmiav1.Value{i(1)}, want: rows(readOf("orders", "id"))},
+				{sql: "EXPLAIN SELECT * FROM orders WHERE id IN (3, $p1)", params: []*osmiav1.Value{i(1)}, want: rows(readOf("orders", "id"))},
 				{sql: "EXPLAIN SELECT * FROM orders WHERE id IS NULL", want: rows(readOf("orders", "id"))},
 				{sql: "EXPLAIN SELECT * FROM orders WHERE customer = 'ann'", want: rows(readOf("orders"))},
 				{sql: "EXPLAIN SELECT * FROM orders WHERE id NOT IN (1, 2) AND id IS NOT NULL AND id != 3", want: rows(readOf("orders"))},
@@ -102,7 +102,7 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id = 1 AND n > 1", want: rows(readOf("lines", "order_id", "n"))},
 				{sql: "EXPLAIN SELECT * FROM lines WHERE n = 1", want: rows(readOf("lines"))},
 				{sql: "EXPLAIN SELECT * FROM lines WHERE n = 1 AND order_id > 1", want: rows(readOf("lines", "order_id"))},
-				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id IN (1, 2) AND n BETWEEN 1 AND ? AND sku = 'pen'", params: []*osmiav1.Value{i(2)}, want: rows(readOf("lines", "order_id", "n"))},
+				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id IN (1, 2) AND n BETWEEN 1 AND $p1 AND sku = 'pen'", params: []*osmiav1.Value{i(2)}, want: rows(readOf("lines", "order_id", "n"))},
 				{sql: "EXPLAIN SELECT * FROM lines WHERE order_id IS NULL AND n IN (1)", want: rows(readOf("lines", "order_id", "n"))},
 				// A statement reads its tables in the order of the text, and
 				// the range of a subquery reads the row of the query around
@@ -123,7 +123,7 @@ func TestExplainShowsEachReadOfAStatement(t *testing.T) {
 					sql:  "EXPLAIN SELECT o.id FROM orders AS o WHERE o.id = 2 AND EXISTS (SELECT 1 FROM orders AS p WHERE p.id > o.id)",
 					want: rows(readAs("o", "orders", "id"), readAs("p", "orders", "id")),
 				},
-				{sql: "EXPLAIN UPDATE lines SET sku = ? WHERE order_id = 1 AND n IN (1, 2)", params: []*osmiav1.Value{str("cap")}, want: rows(readOf("lines", "order_id", "n"))},
+				{sql: "EXPLAIN UPDATE lines SET sku = $p1 WHERE order_id = 1 AND n IN (1, 2)", params: []*osmiav1.Value{str("cap")}, want: rows(readOf("lines", "order_id", "n"))},
 				{sql: "EXPLAIN DELETE FROM orders WHERE id >= 2", want: rows(readOf("orders", "id"))},
 				{sql: "EXPLAIN DELETE FROM orders", want: rows(readOf("orders"))},
 				{sql: "EXPLAIN INSERT INTO orders (id, customer) VALUES (9, 'dan')", want: rows()},
@@ -212,9 +212,9 @@ func TestExplainOfAStatementThatItDoesNotTakeFails(t *testing.T) {
 				{sqlStep("EXPLAIN BEGIN"), invalid},
 				{sqlStep("EXPLAIN COMMIT"), invalid},
 				{sqlStep("EXPLAIN EXPLAIN SELECT * FROM orders"), invalid},
-				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = ?"), invalid},
+				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = $p1"), invalid},
 				{sqlStep("EXPLAIN SELECT * FROM nothing"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.nothing"}}},
-				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = ?", stringValue("1")), failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "40"}}},
+				{sqlStep("EXPLAIN SELECT * FROM orders WHERE id = $p1", stringValue("1")), failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "40"}}},
 				{sqlStep("EXPLAIN REDRIVE CONSUMER c"), failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.c"}}},
 			} {
 				cl.fails(t, q.want, q.step)
@@ -284,7 +284,7 @@ func TestInAndIsNullNarrowTheRangesOfAConflict(t *testing.T) {
 				// Batch A writes a row of its own, so that its commit checks
 				// its reads.
 				log++
-				cc.a.Statements = append(cc.a.Statements, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(log)))
+				cc.a.Steps = append(cc.a.Steps, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(log)))
 				got, res := heldBatch(t, cl, control, cc.a, func() {
 					if got := cl.executeTx(t, cc.b); got.code != 0 {
 						t.Fatalf("%s: batch B = %v, want its results", cc.name, got)
@@ -472,7 +472,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 					}
 					targetRes := a.run(t, &osmiav1.SqlStep{
 						Sql:       stmt.SQL,
-						Params:    params,
+						Params:    paramsOf(params...),
 						PageSize:  sc.PageSize,
 						PageToken: realToken,
 					})
@@ -481,7 +481,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 						gotTargetRows = decodeProtoRows(t, targetRes.GetRows())
 					}
 					if !txARes.WroteAny {
-						a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(logSeq)))
+						a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(logSeq)))
 					}
 
 					// Start concurrent read-only transaction when Tx A is a conflicting SELECT.
@@ -550,7 +550,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 						if roGot := roTx.commit(t); roGot.code != 0 {
 							t.Errorf("%s/%s: read-only transaction after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, roGot)
 						}
-						if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: sc.Tenant, Sql: stmt.SQL, Params: params}); qGot.code != 0 {
+						if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: sc.Tenant, Sql: stmt.SQL, Params: paramsOf(params...)}); qGot.code != 0 {
 							t.Errorf("%s/%s: read-only Query after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, qGot)
 						}
 						checkedReadOnly++
@@ -621,7 +621,7 @@ func explainRowsFor(t *testing.T, cl *client, ten, sql string, params []*osmiav1
 	got, res := cl.query(t, &osmiav1.QueryRequest{
 		Tenant:   ten,
 		Sql:      "EXPLAIN " + sql,
-		Params:   params,
+		Params:   paramsOf(params...),
 		PageSize: pageSize,
 	})
 	if got.code != 0 {
@@ -671,7 +671,7 @@ func prepareConformancePage(t *testing.T, cl *client, s0 *rangegen.ShadowDB, sc 
 		got, res := queryPage(t, cl, &osmiav1.QueryRequest{
 			Tenant:    sc.Tenant,
 			Sql:       stmt.SQL,
-			Params:    params,
+			Params:    paramsOf(params...),
 			PageSize:  sc.PageSize,
 			PageToken: tok,
 		})
@@ -852,7 +852,7 @@ func TestExplainNamesTheReadsOfAStreamAsTheirConflictsDo(t *testing.T) {
 				t.Fatalf("EXPLAIN %s has the rows %v, want one", read, rows)
 			}
 			a.run(t, sqlStep(read))
-			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
 			cl.emitIn(t, "", sqlStep(strings.Replace(tc.write, "%s", stream, 1)))
 			wantError(t, "the commit after a conflict on "+read, a.commit(t), connect.CodeAborted, "TX_CONFLICT", explainedRead(rows[0]))
 		}

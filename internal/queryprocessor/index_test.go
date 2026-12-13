@@ -36,7 +36,7 @@ func seedDocs(t *testing.T, l *Processor) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := l.ExecuteTx(t.Context(), tn, []Step{step(c.sql)}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tn, []Step{step(c.sql)}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -195,7 +195,7 @@ func TestTheIndexesOfATableFollowItsRows(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := l.ExecuteTx(t.Context(), tn, []Step{step(c.sql)}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tn, []Step{step(c.sql)}, nil, nil); err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
 		checkDocEntries(t, "after "+c.sql, lastState(t, e))
@@ -229,7 +229,7 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), t1, []Step{step("TRUNCATE TABLE docs")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), t1, []Step{step("TRUNCATE TABLE docs")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	left := keysIn(t, lastState(t, e), span.Start, span.End)
@@ -237,7 +237,7 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 		t.Errorf("after TRUNCATE TABLE in the tenant t1, the index entries are %x, want the entries of t2 alone", left)
 	}
 	checkDocEntries(t, "after TRUNCATE TABLE in the tenant t1", lastState(t, e))
-	if _, err := l.ExecuteTx(t.Context(), t2, []Step{step("PURGE TENANT 't2'")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), t2, []Step{step("PURGE TENANT 't2'")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if left := keysIn(t, lastState(t, e), span.Start, span.End); len(left) != 0 {
@@ -250,10 +250,10 @@ func TestTheDeletesOfRowsRemoveTheirIndexEntries(t *testing.T) {
 	if left := keysIn(t, lastState(t, e), span.Start, span.End); len(left) == 0 {
 		t.Fatal("before TRUNCATE TABLE, the table has no index entry")
 	}
-	if _, err := l.ExecuteTx(t.Context(), t1, []Step{step("TRUNCATE TABLE docs")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), t1, []Step{step("TRUNCATE TABLE docs")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), t2, []Step{step("TRUNCATE TABLE docs")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), t2, []Step{step("TRUNCATE TABLE docs")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if left := keysIn(t, lastState(t, e), span.Start, span.End); len(left) != 0 {
@@ -290,10 +290,10 @@ func TestTheIndexesSurviveACheckpointAndAReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), t1, []Step{step("UPDATE docs SET tags = ARRAY['q'] WHERE id = 1")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), t1, []Step{step("UPDATE docs SET tags = ARRAY['q'] WHERE id = 1")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := l.ExecuteTx(t.Context(), t2, []Step{step("DELETE FROM docs WHERE id = 4")}, nil, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), t2, []Step{step("DELETE FROM docs WHERE id = 4")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	want, err := e.machine.Digest()

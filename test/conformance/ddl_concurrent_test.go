@@ -238,11 +238,13 @@ func TestADropDoesNotCountTheRowsThatItDeletes(t *testing.T) {
 	for b := range batches {
 		req := &osmiav1.ExecuteTxRequest{}
 		for first := 0; first < keysPerBatch; first += rowsPerStep {
-			step := &osmiav1.SqlStep{Sql: "INSERT INTO keys (k) VALUES (?)" + strings.Repeat(", (?)", rowsPerStep-1)}
+			tuples := make([]string, rowsPerStep)
+			vs := make([]*osmiav1.Value, rowsPerStep)
 			for i := range rowsPerStep {
-				step.Params = append(step.Params, stringValue(fmt.Sprintf("%03d%04d", b, first+i)+strings.Repeat("k", 3993)))
+				tuples[i] = fmt.Sprintf("($p%d)", i+1)
+				vs[i] = stringValue(fmt.Sprintf("%03d%04d", b, first+i) + strings.Repeat("k", 3993))
 			}
-			req.Statements = append(req.Statements, step)
+			req.Steps = append(req.Steps, sqlStep("INSERT INTO keys (k) VALUES "+strings.Join(tuples, ", "), vs...))
 		}
 		requests = append(requests, req)
 	}

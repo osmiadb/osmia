@@ -80,7 +80,7 @@ func TestTheTransactionsAndQueriesInProgressHaveALimit(t *testing.T) {
 	if !maps.Equal(m.inProgress, want) {
 		t.Errorf("the metrics have %v in progress at the limit, want %v", m.inProgress, want)
 	}
-	_, err := l.ExecuteTx(t.Context(), tenant.ID{}, []Step{step("INSERT INTO n (id) VALUES (1)")}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("INSERT INTO n (id) VALUES (1)")}, nil, nil)
 	wantLimit(t, "ExecuteTx at the limit", err, reasons.ServerBusy, "transactions_in_progress")
 	err = l.Query(t.Context(), tenant.ID{}, "SELECT * FROM n", nil, &queryRows{})
 	wantLimit(t, "Query at the limit", err, reasons.ServerBusy, "transactions_in_progress")

@@ -107,12 +107,12 @@ func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
 							if i > 0 {
 								sql.WriteString(", ")
 							}
-							sql.WriteString("(?)")
+							sql.WriteString("(" + marks(i, 1) + ")")
 							params[i] = stringValue(id)
 						}
 						// A failure here must not end the test: batch A
 						// still waits at the hold point.
-						if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep(sql.String(), params...)}}); got.code != 0 {
+						if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep(sql.String(), params...)}}); got.code != 0 {
 							t.Errorf("the batch of the rows %d to %d of y = %v, want its results", start, start+len(chunk)-1, got)
 							return
 						}

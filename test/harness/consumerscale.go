@@ -263,7 +263,7 @@ func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 			return err
 		}
 	}
-	if _, err := s.p.ExecuteTx(s.ctx, id, steps, nil, nil); err != nil {
+	if _, err := executeTx(s.p, s.ctx, id, steps, nil, nil); err != nil {
 		return fmt.Errorf("%s: %w", steps[0].SQL, err)
 	}
 	return nil
@@ -273,15 +273,15 @@ func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 // with the tenant ID tn, or with none, each with the ordering key key, or
 // with none for "".
 func (s *scaleNode) emit(tn, stream string, n, payload int, key string) error {
-	sql := "EMIT INTO " + stream + " TYPE 'scale' PAYLOAD ?"
+	sql := "EMIT INTO " + stream + " TYPE 'scale' PAYLOAD $p1"
 	params := []types.Value{types.BytesValue(string(make([]byte, payload)))}
 	if key != "" {
-		sql = "EMIT INTO " + stream + " TYPE 'scale' ORDERING KEY ? PAYLOAD ?"
+		sql = "EMIT INTO " + stream + " TYPE 'scale' ORDERING KEY $p1 PAYLOAD $p2"
 		params = append([]types.Value{types.StringValue(key)}, params...)
 	}
 	steps := make([]queryprocessor.Step, n)
 	for i := range steps {
-		steps[i] = queryprocessor.Step{SQL: sql, Params: params}
+		steps[i] = queryprocessor.Step{SQL: sql, Params: paramsOf(params...)}
 	}
 	return s.run(tn, steps...)
 }

@@ -212,14 +212,14 @@ func TestPercentileInterpolatesBetweenTheValues(t *testing.T) {
 				d Nullable(DECIMAL(10, 2)), f Nullable(FLOAT64), PRIMARY KEY (id))`))
 			cl.batch(t, sqlStep(`INSERT INTO metrics (id, g, i, u, d, f) VALUES
 				(1, 'a', 40, 4, 4.25, 0.25),
-				(2, 'a', 10, ?, 1.50, -1.5),
+				(2, 'a', 10, $p1, 1.50, -1.5),
 				(3, 'a', 30, 3, NULL, 2.0),
 				(4, 'a', NULL, 1, 2.75, 1e300),
 				(5, 'a', 50, 2, 3.00, -1e300),
 				(6, 'a', 20, NULL, 0.10, NULL),
 				(7, 'b', NULL, NULL, NULL, NULL),
-				(8, 'c', -9223372036854775808, 0, -99999999.99, ?),
-				(9, 'c', 9223372036854775807, 1, 99999999.99, ?)`,
+				(8, 'c', -9223372036854775808, 0, -99999999.99, $p2),
+				(9, 'c', 9223372036854775807, 1, 99999999.99, $p3)`,
 				uint64Value(math.MaxUint64), float64Value(-math.MaxFloat64), float64Value(math.MaxFloat64)))
 			for _, col := range []struct {
 				name string
@@ -279,12 +279,12 @@ func TestTheFunctionsOfTimeSeriesRejectBadArguments(t *testing.T) {
 				want   func(sql string) failure
 			}{
 				{"SELECT date_trunc(unit, at) FROM samples", nil, func(q string) failure { return mismatch(q, "unit,") }},
-				{"SELECT date_trunc(?, at) FROM samples", []*osmiav1.Value{stringValue("day")}, func(q string) failure { return mismatch(q, "?") }},
+				{"SELECT date_trunc($p1, at) FROM samples", []*osmiav1.Value{stringValue("day")}, func(q string) failure { return mismatch(q, "$p1") }},
 				{"SELECT date_trunc('da' || 'y', at) FROM samples", nil, func(q string) failure { return mismatch(q, "'da'") }},
 				{"SELECT date_part('day', at, unit) FROM samples", nil, func(q string) failure { return mismatch(q, "unit)") }},
 				{"SELECT date_part(NULL, at) FROM samples", nil, func(q string) failure { return mismatch(q, "NULL") }},
 				{"SELECT percentile(ms, ms) FROM samples", nil, func(q string) failure { return mismatch(q, "ms)") }},
-				{"SELECT percentile(ms, ?) FROM samples", []*osmiav1.Value{float64Value(0.5)}, func(q string) failure { return mismatch(q, "?") }},
+				{"SELECT percentile(ms, $p1) FROM samples", []*osmiav1.Value{float64Value(0.5)}, func(q string) failure { return mismatch(q, "$p1") }},
 				{"SELECT percentile(ms, '0.5') FROM samples", nil, func(q string) failure { return mismatch(q, "'0.5'") }},
 				{"SELECT date_trunc('days', at) FROM samples", nil, func(string) failure { return invalid }},
 				{"SELECT date_trunc('dow', at) FROM samples", nil, func(string) failure { return invalid }},
@@ -305,7 +305,7 @@ func TestTheFunctionsOfTimeSeriesRejectBadArguments(t *testing.T) {
 			} {
 				want := q.want(q.sql)
 				cl.fails(t, want, sqlStep(q.sql, q.params...))
-				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: q.sql, Params: q.params})
+				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: q.sql, Params: paramsOf(q.params...)})
 				checkFailure(t, "Query of "+q.sql, got, want)
 			}
 		},
@@ -336,7 +336,7 @@ func TestAPercentileOverTheWorkingMemoryLimitFails(t *testing.T) {
 				for i := range xs {
 					xs[i] = int64Value(k*perRow + int64(i))
 				}
-				cl.batch(t, sqlStep("INSERT INTO series (id, xs) VALUES (?, ?)", int64Value(k+1), arrayValue(xs...)))
+				cl.batch(t, sqlStep("INSERT INTO series (id, xs) VALUES ($p1, $p2)", int64Value(k+1), arrayValue(xs...)))
 			}
 			const median = "SELECT percentile(x, 0.5) AS v FROM series AS s, unnest(s.xs) AS x"
 			want := failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "statement_memory"}}

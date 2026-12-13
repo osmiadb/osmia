@@ -29,12 +29,25 @@ classes {
 classes {
   name: "ddl"
   title: "DDL"
-  rpcs: RPC_EXECUTE_TX
+  rpcs: RPC_EXECUTE_CATALOG_TX
 }
 classes {
   name: "auth"
   title: "Authentication and privileges"
-  rpcs: RPC_EXECUTE_TX
+  rpcs: RPC_EXECUTE_CATALOG_TX
+}
+classes {
+  name: "job"
+  title: "Job registration"
+  rpcs: RPC_START_JOB
+  tenant_id: true
+  explain: true
+}
+classes {
+  name: "job_control"
+  title: "Job control"
+  rpcs: RPC_CONTROL_JOB
+  tenant_id: true
 }
 classes {
   name: "control"
@@ -263,18 +276,23 @@ statements {
   result {}
 }
 statements {
+  name: "START JOB"
+  class: "job"
+  result {}
+}
+statements {
   name: "PAUSE JOB"
-  class: "control"
+  class: "job_control"
   result {}
 }
 statements {
   name: "RESUME JOB"
-  class: "control"
+  class: "job_control"
   result {}
 }
 statements {
   name: "KILL JOB"
-  class: "control"
+  class: "job_control"
   result {}
 }
 statements {

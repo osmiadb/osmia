@@ -86,7 +86,7 @@ func TestScheduledEventsReadsTheEventsThatAreNotVisibleYet(t *testing.T) {
 			if len(read) != 2 || read[0].GetValues()[0].GetStringValue() != emitted[0].GetStringValue() || read[1].GetValues()[0].GetStringValue() != emitted[1].GetStringValue() {
 				t.Fatalf("scheduled_events() gives the receipts %v, want the receipts %v of the EMITs", read, emitted)
 			}
-			cl.emitIn(t, "", sqlStep("CANCEL ?", read[0].GetValues()[0]))
+			cl.emitIn(t, "", sqlStep("CANCEL $p1", read[0].GetValues()[0]))
 			cl.checkTx(t, "", "SELECT type FROM scheduled_events(ev)", typeColumn, typeRows("soon"), true)
 
 			advance(time.Hour)
@@ -225,9 +225,9 @@ func TestScheduledEventsReadsTheSnapshotOfItsTransaction(t *testing.T) {
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		checkResult(t, "the first read", tx.run(t, read), typeColumn, want, true)
 		tx.run(t, sqlStep("EMIT INTO ev TYPE 'own' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"))
-		tx.run(t, sqlStep("CANCEL ?", kept))
+		tx.run(t, sqlStep("CANCEL $p1", kept))
 		checkResult(t, "the read after the EMIT and the CANCEL of the transaction", tx.run(t, read), typeColumn, want, true)
-		cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'other' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"), sqlStep("CANCEL ?", canceled))
+		cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'other' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"), sqlStep("CANCEL $p1", canceled))
 		advance(time.Minute)
 		checkVisible(t, c, cl, "SELECT type FROM ev", typeColumn, typeRows("soon"))
 		checkResult(t, "the read after the commits of others", tx.run(t, read), typeColumn, want, true)
@@ -395,9 +395,9 @@ func TestScheduledEventsPaginationConflictsOnlyInItsPage(t *testing.T) {
 			want map[string]string
 		}{
 			{"an EMIT after the first page", 1, "EMIT INTO %s TYPE 'e' PAYLOAD X''" + visibleAtFar(9), 0, nil},
-			{"a CANCEL after the first page", 1, "CANCEL ?", 5, nil},
+			{"a CANCEL after the first page", 1, "CANCEL $p1", 5, nil},
 			{"an EMIT in the first page", 1, "EMIT INTO %s TYPE 'e' PAYLOAD X''" + visibleAtFar(0), 0, scheduledConflict()},
-			{"a CANCEL in the first page", 1, "CANCEL ?", 2, scheduledConflict()},
+			{"a CANCEL in the first page", 1, "CANCEL $p1", 2, scheduledConflict()},
 			{"an EMIT after the last page", 0, "EMIT INTO %s TYPE 'e' PAYLOAD X''" + visibleAtFar(9), 0, scheduledConflict()},
 			{"an EMIT of a visible event after the last page", 0, "EMIT INTO %s TYPE 'e' PAYLOAD X''", 0, nil},
 			{"a DROP STREAM", 1, "DROP STREAM %s", 0, map[string]string{"objectType": "STREAM"}},
@@ -430,7 +430,7 @@ func TestScheduledEventsPaginationConflictsOnlyInItsPage(t *testing.T) {
 					}
 				}
 			}
-			a.run(t, sqlStep("INSERT INTO log (id) VALUES (?)", int64Value(int64(i+1))))
+			a.run(t, sqlStep("INSERT INTO log (id) VALUES ($p1)", int64Value(int64(i+1))))
 			if tc.want != nil {
 				tc.want["objectName"] = "public." + stream
 			}

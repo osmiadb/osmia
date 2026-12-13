@@ -110,18 +110,18 @@ func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bo
 		return 0, false
 	case visAfter:
 		iv, _ := timeval.IntervalFromMicros(v.after.Microseconds())
-		sql.WriteString(" VISIBLE AFTER ?")
+		sql.WriteString(" VISIBLE AFTER " + mark(len(*params)))
 		*params = append(*params, IntervalValue(iv))
 	case visAt:
-		sql.WriteString(" VISIBLE AT ?")
+		sql.WriteString(" VISIBLE AT " + mark(len(*params)))
 		*params = append(*params, TimestampValue(v.at.Unix(), int32(v.at.Nanosecond())))
 	case visSoon:
-		sql.WriteString(" VISIBLE AT ?")
+		sql.WriteString(" VISIBLE AT " + mark(len(*params)))
 		at, ok = len(*params), true
 		*params = append(*params, NullValue())
 	}
 	if v.name != "" {
-		sql.WriteString(" NAMED ?")
+		sql.WriteString(" NAMED " + mark(len(*params)))
 		*params = append(*params, StringValue(v.name))
 		switch v.conflict {
 		case syntax.ConflictReject:
@@ -371,7 +371,7 @@ func (p *planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 // cancelKeptOp returns a batch with the tenant ID tn, or with none, that
 // cancels the event of a receipt that the client kept.
 func (p *planner) cancelKeptOp(tn string) txOp {
-	steps := p.markedIn(tn, []Step{{SQL: "CANCEL ?", Params: []Value{NullValue()}}})
+	steps := p.markedIn(tn, []Step{{SQL: "CANCEL $p1", Params: []Value{NullValue()}}})
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: steps, sched: &schedFill{cancel: &paramPlace{}}}
 }
 
@@ -392,7 +392,7 @@ func (p *planner) emitCancelOp(rng *rand.Rand, tn string, vis visibility) txOp {
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL ?", Params: []Value{StringValue(r)}}, marker}, false
+		return []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(r)}}, marker}, false
 	}}
 }
 
@@ -413,7 +413,7 @@ func (p *planner) readCancelOp(tn string) txOp {
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL ?", Params: []Value{StringValue(r)}}, marker}, false
+		return []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(r)}}, marker}, false
 	}}
 }
 

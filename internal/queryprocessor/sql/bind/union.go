@@ -220,7 +220,7 @@ func (b *binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type)
 		case kerr != nil:
 			return kerr
 		case !ok:
-			return mismatch(dp.param.Pos(), "the parameter ? has no type from its static context; write CAST(? AS <type>)")
+			return mismatch(dp.param.Pos(), "the parameter $"+dp.param.Name+" has no type from its static context; write CAST($"+dp.param.Name+" AS <type>)")
 		}
 		x, err = b.bindParam(dp.param, spec)
 	}

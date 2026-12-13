@@ -228,7 +228,7 @@ const stopWait = 2 * time.Second
 // fillerOp returns batch number i that a life sends after the workers: an
 // insert of its marker, and nothing else.
 func fillerOp(i int) txOp {
-	return txOp{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO " + markerTable + " (id) VALUES (?)", Params: []Value{Int64Value(fillerMarkers + int64(i))}}}}
+	return txOp{method: MethodExecuteTx, steps: []Step{{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(fillerMarkers + int64(i))}}}}
 }
 
 // events returns the least number of the events of the history of the
@@ -930,7 +930,7 @@ func (l *serverLives) fillerOpFor(life serverLife, i int) txOp {
 				method: MethodExecuteTx,
 				steps: []Step{
 					{
-						SQL:    "EMIT INTO " + keepStream + " TYPE ? PAYLOAD ?",
+						SQL:    "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2",
 						Params: []Value{StringValue(eventTypes[0]), BytesValue([]byte(eventTag(m, 0) + strings.Repeat("s", 1600)))},
 					},
 					markerStep(m),

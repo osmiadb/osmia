@@ -225,7 +225,7 @@ func (p *parser) startsStreamElements() bool {
 }
 
 // alterStream parses ALTER STREAM <stream> SET (<setting>, ...) or
-// ALTER STREAM <stream> <action> [IN BACKGROUND].
+// ALTER STREAM <stream> <action>.
 func (p *parser) alterStream() *AlterStream {
 	a := &AlterStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")

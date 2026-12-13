@@ -14,7 +14,7 @@ import (
 // 1 column as flat Array(T) (unless the input is already 1-field Array(Struct)),
 // infers omitted column types from top-level INSERT ... SELECT target columns
 // (including nominal columns), and enforces MaxFields, MaxDepth, Paginated,
-// and IN BACKGROUND restrictions.
+// and START JOB restrictions.
 func TestStandaloneUnnestBindingAndInference(t *testing.T) {
 	tbl := nominalTable(t)
 	var reads int
@@ -28,13 +28,13 @@ func TestStandaloneUnnestBindingAndInference(t *testing.T) {
 		wantUnpack bool
 	}{
 		{
-			sql:        "SELECT u.x FROM unnest(?) AS u(x INT64)",
+			sql:        "SELECT u.x FROM unnest($p1) AS u(x INT64)",
 			wantParam:  "Array(INT64)",
 			wantCols:   []string{"INT64"},
 			wantUnpack: false,
 		},
 		{
-			sql:        "SELECT u.a, u.b FROM unnest(?) AS u(a INT64, b Nullable(STRING))",
+			sql:        "SELECT u.a, u.b FROM unnest($p1) AS u(a INT64, b Nullable(STRING))",
 			wantParam:  "Array(Struct(a INT64, b Nullable(STRING)))",
 			wantCols:   []string{"INT64", "Nullable(STRING)"},
 			wantUnpack: true,
@@ -88,27 +88,27 @@ func TestStandaloneUnnestBindingAndInference(t *testing.T) {
 		wantParam string
 	}{
 		{
-			sql:       "INSERT INTO t (id, em, nid) SELECT u.id, u.em, u.nid FROM unnest(?) AS u(id, em, nid)",
+			sql:       "INSERT INTO t (id, em, nid) SELECT u.id, u.em, u.nid FROM unnest($p1) AS u(id, em, nid)",
 			wantParam: "Array(Struct(id public.order_id, em public.email, nid Nullable(public.order_id)))",
 		},
 		{
-			sql:       "INSERT INTO t (em, id) SELECT u.b, u.a FROM unnest(?) AS u(a, b)",
+			sql:       "INSERT INTO t (em, id) SELECT u.b, u.a FROM unnest($p1) AS u(a, b)",
 			wantParam: "Array(Struct(a public.order_id, b public.email))",
 		},
 		{
-			sql:       "INSERT INTO t (id, em) SELECT * FROM unnest(?) AS u(id, em)",
+			sql:       "INSERT INTO t (id, em) SELECT * FROM unnest($p1) AS u(id, em)",
 			wantParam: "Array(Struct(id public.order_id, em public.email))",
 		},
 		{
-			sql:       "INSERT INTO t (id) SELECT u.id FROM unnest(?) AS u(id)",
+			sql:       "INSERT INTO t (id) SELECT u.id FROM unnest($p1) AS u(id)",
 			wantParam: "Array(public.order_id)",
 		},
 		{
-			sql:       "INSERT INTO t (id, em) SELECT u.id, 'fixed@example.com' FROM unnest(?) AS u(id)",
+			sql:       "INSERT INTO t (id, em) SELECT u.id, 'fixed@example.com' FROM unnest($p1) AS u(id)",
 			wantParam: "Array(public.order_id)",
 		},
 		{
-			sql:       "INSERT INTO t (id, em) SELECT u.a, u.b FROM unnest(?) AS u(a, b) UNION ALL SELECT 1, 'x'",
+			sql:       "INSERT INTO t (id, em) SELECT u.a, u.b FROM unnest($p1) AS u(a, b) UNION ALL SELECT 1, 'x'",
 			wantParam: "Array(Struct(a public.order_id, b public.email))",
 		},
 	} {
@@ -124,12 +124,12 @@ func TestStandaloneUnnestBindingAndInference(t *testing.T) {
 
 	// 3. Rejections when omitted types cannot be uniquely inferred.
 	for _, sql := range []string{
-		"SELECT u.a, u.b FROM unnest(?) AS u(a, b)",
-		"INSERT INTO t (id, em) SELECT u.a, u.a FROM unnest(?) AS u(a)",                         // conflicting target types (order_id vs email)
-		"INSERT INTO t (id) SELECT u.a FROM unnest(?) AS u(a, b)",                               // b unused in target list
-		"INSERT INTO t (raw_i) SELECT u.a + 1 FROM unnest(?) AS u(a)",                           // expression, not direct col ref
-		"INSERT INTO t (id) SELECT (SELECT u.id FROM unnest(?) AS u(id))",                       // non-top-level scalar subquery
-		"INSERT INTO t (id) WITH c AS (SELECT u.id FROM unnest(?) AS u(id)) SELECT id FROM c", // CTE, not top-level INSERT SELECT
+		"SELECT u.a, u.b FROM unnest($p1) AS u(a, b)",
+		"INSERT INTO t (id, em) SELECT u.a, u.a FROM unnest($p1) AS u(a)",                       // conflicting target types (order_id vs email)
+		"INSERT INTO t (id) SELECT u.a FROM unnest($p1) AS u(a, b)",                             // b unused in target list
+		"INSERT INTO t (raw_i) SELECT u.a + 1 FROM unnest($p1) AS u(a)",                         // expression, not direct col ref
+		"INSERT INTO t (id) SELECT (SELECT u.id FROM unnest($p1) AS u(id))",                     // non-top-level scalar subquery
+		"INSERT INTO t (id) WITH c AS (SELECT u.id FROM unnest($p1) AS u(id)) SELECT id FROM c", // CTE, not top-level INSERT SELECT
 	} {
 		if _, err := bindInBound(t, sql, cat, cat); reasonOf(err) != reasons.TypeMismatch {
 			t.Errorf("bind %q: got %v, want TYPE_MISMATCH", sql, err)
@@ -137,7 +137,7 @@ func TestStandaloneUnnestBindingAndInference(t *testing.T) {
 	}
 
 	// 4. Paginated standalone unnest fails with INVALID_REQUEST.
-	parsed, perr := syntax.Parse("SELECT u.x FROM unnest(?) AS u(x INT64) ORDER BY u.x")
+	parsed, perr := syntax.Parse("SELECT u.x FROM unnest($p1) AS u(x INT64) ORDER BY u.x")
 	if perr != nil {
 		t.Fatal(perr)
 	}
@@ -145,9 +145,9 @@ func TestStandaloneUnnestBindingAndInference(t *testing.T) {
 		t.Errorf("paginated standalone unnest: got %v, want INVALID_REQUEST", err)
 	}
 
-	// 5. INSERT ... SELECT IN BACKGROUND rejects standalone unnest with INVALID_REQUEST.
-	if _, err := bindInBound(t, "INSERT INTO t (id) SELECT u.id FROM unnest(?) AS u(id) IN BACKGROUND", cat, cat); reasonOf(err) != reasons.InvalidRequest {
-		t.Errorf("IN BACKGROUND standalone unnest: got %v, want INVALID_REQUEST", err)
+	// 5. START JOB INSERT ... SELECT rejects standalone unnest with INVALID_REQUEST.
+	if _, err := bindInBound(t, "START JOB INSERT INTO t (id) SELECT u.id FROM unnest($p1) AS u(id)", cat, cat); reasonOf(err) != reasons.InvalidRequest {
+		t.Errorf("START JOB standalone unnest: got %v, want INVALID_REQUEST", err)
 	}
 
 	// 6. MaxFields (256) and MaxDepth (16) enforced with INVALID_VALUE.
@@ -155,19 +155,19 @@ func TestStandaloneUnnestBindingAndInference(t *testing.T) {
 	for i := range types.MaxFields + 1 {
 		cols257 = append(cols257, fmt.Sprintf("c%d INT64", i))
 	}
-	sql257 := "SELECT * FROM unnest(?) AS u(" + strings.Join(cols257, ", ") + ")"
+	sql257 := "SELECT * FROM unnest($p1) AS u(" + strings.Join(cols257, ", ") + ")"
 	if _, err := bindInBound(t, sql257, cat, cat); reasonOf(err) != reasons.InvalidValue {
 		t.Errorf("unnest with 257 cols: got %v, want INVALID_VALUE", err)
 	}
 	// Array(Struct(a <15-deep Struct>, b INT64)) = depth 17 > MaxDepth (16).
 	deep15 := strings.Repeat("Struct(x ", 15) + "INT64" + strings.Repeat(")", 15)
-	sqlDeep := fmt.Sprintf("SELECT u.a, u.b FROM unnest(?) AS u(a %s, b INT64)", deep15)
+	sqlDeep := fmt.Sprintf("SELECT u.a, u.b FROM unnest($p1) AS u(a %s, b INT64)", deep15)
 	if _, err := bindInBound(t, sqlDeep, cat, cat); reasonOf(err) != reasons.InvalidValue {
 		t.Errorf("unnest with depth 17: got %v, want INVALID_VALUE", err)
 	}
 	// Depth 16 (Array(Struct(a <14-deep Struct>, b INT64))) succeeds.
 	deep14 := strings.Repeat("Struct(x ", 14) + "INT64" + strings.Repeat(")", 14)
-	if _, err := bindInBound(t, fmt.Sprintf("SELECT u.a, u.b FROM unnest(?) AS u(a %s, b INT64)", deep14), cat, cat); err != nil {
+	if _, err := bindInBound(t, fmt.Sprintf("SELECT u.a, u.b FROM unnest($p1) AS u(a %s, b INT64)", deep14), cat, cat); err != nil {
 		t.Errorf("unnest with depth 16: got %v, want nil", err)
 	}
 }
@@ -216,13 +216,13 @@ func TestMultiColumnScalarSubqueryBinding(t *testing.T) {
 
 	// MaxDepth (16) enforced with INVALID_VALUE: Struct wrapping 16-deep Struct is depth 17.
 	deep16 := strings.Repeat("Struct(x ", 16) + "INT64" + strings.Repeat(")", 16)
-	sqlDeep := fmt.Sprintf("SELECT (SELECT CAST(? AS %s) AS a, 1 AS b) AS v", deep16)
+	sqlDeep := fmt.Sprintf("SELECT (SELECT CAST($p1 AS %s) AS a, 1 AS b) AS v", deep16)
 	if _, err := bindInBound(t, sqlDeep, cat, cat); reasonOf(err) != reasons.InvalidValue {
 		t.Errorf("depth-17 scalar subquery: got %v, want INVALID_VALUE", err)
 	}
 	// Depth 16 (Struct wrapping 15-deep Struct) succeeds.
 	deep15 := strings.Repeat("Struct(x ", 15) + "INT64" + strings.Repeat(")", 15)
-	if _, err := bindInBound(t, fmt.Sprintf("SELECT (SELECT CAST(? AS %s) AS a, 1 AS b) AS v", deep15), cat, cat); err != nil {
+	if _, err := bindInBound(t, fmt.Sprintf("SELECT (SELECT CAST($p1 AS %s) AS a, 1 AS b) AS v", deep15), cat, cat); err != nil {
 		t.Errorf("depth-16 scalar subquery: got %v, want nil", err)
 	}
 }

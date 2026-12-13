@@ -53,24 +53,23 @@ func TestTheRulesOfAnIdempotencyKeyAndItsTTL(t *testing.T) {
 }
 
 // hashedRequest is a request with each kind of field: strings, a duration,
-// repeated messages, a oneof, bytes, an enum, and a map.
+// repeated messages, a oneof, bytes, a bool, and a map.
 func hashedRequest() *osmiav1.ExecuteTxRequest {
 	return &osmiav1.ExecuteTxRequest{
 		IdempotencyKey: "order-1",
 		IdempotencyTtl: durationpb.New(90 * time.Minute),
-		Statements: []*osmiav1.SqlStep{{
-			Sql:    "INSERT INTO t VALUES (?, ?)",
-			Params: []*osmiav1.Value{{Kind: &osmiav1.Value_Int64Value{Int64Value: -7}}, {Kind: &osmiav1.Value_StringValue{StringValue: "a"}}},
+		Steps: []*osmiav1.SqlStep{{
+			Sql: "INSERT INTO t (a, b, c) VALUES ($a, $b, $c)",
+			Params: map[string]*osmiav1.Value{
+				"b": {Kind: &osmiav1.Value_StringValue{StringValue: "2"}},
+				"a": {Kind: &osmiav1.Value_Int64Value{Int64Value: -7}},
+				"c": {Kind: &osmiav1.Value_BytesValue{BytesValue: []byte{0, 1, 2}}},
+			},
 			Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 1}},
 		}},
-		Emits: []*osmiav1.EmitMutation{{
-			Stream:     "orders",
-			Headers:    map[string]string{"b": "2", "a": "1", "c": "3"},
-			Payload:    []byte{0, 1, 2},
-			OnConflict: osmiav1.EmitMutation_ON_CONFLICT_IGNORE,
-		}},
-		Tenant: "acme",
-		Tag:    "checkout",
+		Tenant:   "acme",
+		Tag:      "checkout",
+		ReadOnly: true,
 	}
 }
 
@@ -80,10 +79,10 @@ func hashedRequest() *osmiav1.ExecuteTxRequest {
 // Protobuf library. A change to the canonical bytes changes this hash, and
 // a record that an earlier version wrote would then not match its resend.
 // The hash below is of the bytes written out by hand from the field numbers
-// of the schema: the fields 1, 2, 3, 4, and 6 of the request, each message
+// of the schema: the fields 1, 2, 6, 9, and 10 of the request, each message
 // as its canonical bytes, and the entries of the map in the order a, b, c.
 func TestTheHashOfARequestIsStable(t *testing.T) {
-	const want = "db7273bf789b549a7bbc7241b9eb7c1c0ae2be0605a431476876a852aae90a8e"
+	const want = "fcb8580854ef8a74b3b3aafba250755414f0fee72dc606090bd326bebfd9cfa4"
 	got := requestHash(hashedRequest().ProtoReflect(), "tag")
 	if hex.EncodeToString(got[:]) != want {
 		t.Fatalf("the hash of the request is %x, want %s", got, want)
@@ -103,24 +102,31 @@ func TestTheHashComparesEveryFieldButTheTag(t *testing.T) {
 		{"another tag", func(r *osmiav1.ExecuteTxRequest) { r.Tag = "other" }, true},
 		{"no tag", func(r *osmiav1.ExecuteTxRequest) { r.Tag = "" }, true},
 		{"the map built in another order", func(r *osmiav1.ExecuteTxRequest) {
-			h := map[string]string{}
+			p := map[string]*osmiav1.Value{}
 			for _, k := range []string{"c", "a", "b"} {
-				h[k] = r.Emits[0].Headers[k]
+				p[k] = r.Steps[0].Params[k]
 			}
-			r.Emits[0].Headers = h
+			r.Steps[0].Params = p
 		}, true},
-		{"another SQL", func(r *osmiav1.ExecuteTxRequest) { r.Statements[0].Sql += " " }, false},
+		{"another SQL", func(r *osmiav1.ExecuteTxRequest) { r.Steps[0].Sql += " " }, false},
 		{"another parameter", func(r *osmiav1.ExecuteTxRequest) {
-			r.Statements[0].Params[0] = &osmiav1.Value{Kind: &osmiav1.Value_Int64Value{Int64Value: 7}}
+			r.Steps[0].Params["a"] = &osmiav1.Value{Kind: &osmiav1.Value_Int64Value{Int64Value: 7}}
+		}, false},
+		{"a parameter of another name", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[0].Params["d"] = r.Steps[0].Params["c"]
+			delete(r.Steps[0].Params, "c")
+		}, false},
+		{"a parameter left out", func(r *osmiav1.ExecuteTxRequest) { delete(r.Steps[0].Params, "b") }, false},
+		{"a NULL parameter", func(r *osmiav1.ExecuteTxRequest) {
+			r.Steps[0].Params["b"] = &osmiav1.Value{Kind: &osmiav1.Value_Null{}}
 		}, false},
 		{"another tenant ID", func(r *osmiav1.ExecuteTxRequest) { r.Tenant = "other" }, false},
 		{"another TTL", func(r *osmiav1.ExecuteTxRequest) { r.IdempotencyTtl = durationpb.New(time.Hour) }, false},
 		{"no TTL", func(r *osmiav1.ExecuteTxRequest) { r.IdempotencyTtl = nil }, false},
-		{"another header", func(r *osmiav1.ExecuteTxRequest) { r.Emits[0].Headers["a"] = "x" }, false},
 		{"one more statement", func(r *osmiav1.ExecuteTxRequest) {
-			r.Statements = append(r.Statements, &osmiav1.SqlStep{Sql: "SELECT 1"})
+			r.Steps = append(r.Steps, &osmiav1.SqlStep{Sql: "SELECT 1"})
 		}, false},
-		{"the default enum", func(r *osmiav1.ExecuteTxRequest) { r.Emits[0].OnConflict = osmiav1.EmitMutation_ON_CONFLICT_REJECT }, false},
+		{"the default bool", func(r *osmiav1.ExecuteTxRequest) { r.ReadOnly = false }, false},
 	} {
 		r := proto.CloneOf(hashedRequest())
 		tc.change(r)
@@ -155,34 +161,31 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 	}
 }
 
-// A BeginTx with a recorded key gets the first response of the commit, or
-// the emits of the batch that recorded the key, with replayed. A first
-// response that does not decode fails the begin.
+// A BeginTx with a recorded key gets the first response of the commit with
+// replayed, or an answer with no result when a batch recorded the key. A
+// first response of a commit that does not decode fails the begin.
 func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	var replayed *osmiav1.CommitTxResult
 	key, err := interactiveIdempotency(&osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := key.Response(nil)
+	first, err := key.Response()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := key.Replay(false, first); err != nil || !replayed.GetReplayed() || len(replayed.GetEmits()) != 0 {
+	if err := key.Replay(false, first); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 0 {
 		t.Fatalf("the replay of the first commit = %v, %v, want an empty CommitTxResult with replayed", replayed, err)
 	}
-	emits := []*osmiav1.EmitResult{{EventId: "e1"}}
-	batch, err := proto.Marshal(&osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{Count: 1}}, Emits: emits})
+	batch, err := proto.Marshal(&osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{Count: 1}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	replayed = nil
-	if err := key.Replay(true, batch); err != nil || !replayed.GetReplayed() || !proto.Equal(replayed.GetEmits()[0], emits[0]) {
-		t.Fatalf("the replay of a batch = %v, %v, want its emits with replayed", replayed, err)
+	if err := key.Replay(true, batch); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 0 {
+		t.Fatalf("the replay of a batch = %v, %v, want an empty CommitTxResult with replayed", replayed, err)
 	}
-	for _, fromBatch := range []bool{false, true} {
-		if err := key.Replay(fromBatch, []byte{0xff}); err == nil {
-			t.Errorf("the replay of bytes that are no response, from a batch %v, succeeded", fromBatch)
-		}
+	if err := key.Replay(false, []byte{0xff}); err == nil {
+		t.Error("the replay of bytes that are no response succeeded")
 	}
 }

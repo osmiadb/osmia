@@ -169,8 +169,8 @@ func (b *ruleBatch) read(tn string, step Step) {
 		if !ok {
 			return Value{}, false
 		}
-		v := step.Params[x.Index]
-		return v, !v.isNull()
+		v, ok := paramOf(step.Params, x)
+		return v, ok && !v.isNull()
 	}
 	switch s := p.Statement.(type) {
 	case *syntax.Insert:

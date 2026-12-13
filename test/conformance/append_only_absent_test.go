@@ -83,28 +83,3 @@ func TestTheViewsHaveNoColumnsOfAppendOnlyTables(t *testing.T) {
 		},
 	})
 }
-
-// A request of ExecuteTx with a structured AppendBatch fails with
-// INVALID_REQUEST and the index 0 in appendIndex, and commits none of its
-// statements.
-func TestAnAppendBatchFailsTheBatch(t *testing.T) {
-	parallel(t)
-	runScenario(t, scenario{
-		entry:  AllEntryPoints(),
-		config: AllConfigs(),
-		send:   BatchOnly("an AppendBatch is a field of ExecuteTx"),
-		run: func(t *testing.T, c combination) {
-			s := startIn(t, c.configuration)
-			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-			batch := &osmiav1.AppendBatch{Table: "t", Columns: []string{"id"}, Rows: []*osmiav1.Row{values(int64Value(2))}}
-			for _, req := range []*osmiav1.ExecuteTxRequest{
-				{Statements: []*osmiav1.SqlStep{sqlStep("INSERT INTO t (id) VALUES (1)")}, Appends: []*osmiav1.AppendBatch{batch}},
-				{Appends: []*osmiav1.AppendBatch{batch, batch}},
-			} {
-				wantError(t, "ExecuteTx with an AppendBatch", cl.executeTx(t, req), connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"appendIndex": "0"})
-			}
-			cl.checkBoth(t, "SELECT id FROM t", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}}, nil, false)
-		},
-	})
-}

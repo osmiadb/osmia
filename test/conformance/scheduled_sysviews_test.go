@@ -53,7 +53,7 @@ func TestTheStreamViewsCountTheScheduledEvents(t *testing.T) {
 			// scheduled emits an event of the payload payload that becomes
 			// visible hours after the start of the clock.
 			scheduled := func(payload string, hours float64, returning string) *osmiav1.SqlStep {
-				return sqlStep("EMIT INTO ev TYPE 's' PAYLOAD X'"+payload+"' VISIBLE AT ?"+returning, at(hours))
+				return sqlStep("EMIT INTO ev TYPE 's' PAYLOAD X'"+payload+"' VISIBLE AT $p1"+returning, at(hours))
 			}
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'v' PAYLOAD X'01'"), scheduled("02", 1, ""))
 			res := cl.sendNotRecorded(t, inTenant("acme", scheduled("0304", 2, " RETURNING receipt"), scheduled("", 3, "")))
@@ -88,7 +88,7 @@ func TestTheStreamViewsCountTheScheduledEvents(t *testing.T) {
 			check(stream(7, 5, 2, 5, at(1)), row(nullValue(), noTenant), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 			cl.checkIn(t, "gamma", tenantSQL, tenantCols, []*osmiav1.Row{row(stringValue("gamma"), gamma)}, true)
 
-			cl.emitIn(t, "acme", sqlStep("CANCEL ?", receipt))
+			cl.emitIn(t, "acme", sqlStep("CANCEL $p1", receipt))
 			acme = tenantRow{1, 0, 0, 1, at(3)}
 			check(stream(6, 3, 2, 4, at(1)), row(nullValue(), noTenant), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 

@@ -190,7 +190,7 @@ func fillBig(t *testing.T, cl *client) {
 	for first := int64(1); first <= bigRows; first += bigRowsBatch {
 		var steps []*osmiav1.SqlStep
 		for id := first; id < first+bigRowsBatch && id <= bigRows; id++ {
-			steps = append(steps, sqlStep("INSERT INTO t (id, s) VALUES (?, ?)", int64Value(id), stringValue(bigRow(id))))
+			steps = append(steps, sqlStep("INSERT INTO t (id, s) VALUES ($p1, $p2)", int64Value(id), stringValue(bigRow(id))))
 		}
 		cl.batch(t, steps...)
 	}
@@ -337,7 +337,7 @@ func TestAQueryThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpiredAfterItsRows(t
 			slow := newSmallBufferClient(t, s, c.entryPoint)
 
 			q := startBigQuery(t, slow, "SELECT * FROM t")
-			cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES (?, 'during')", int64Value(bigRows+1)))
+			cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES ($p1, 'during')", int64Value(bigRows+1)))
 			advance(snapshotHoldMax)
 			if got := q.rest(t); got.code != 0 || q.rows != bigRows {
 				t.Fatalf("a Query that held its snapshot for the limit = %v after %d rows, want all %d rows", got, q.rows, bigRows)
@@ -359,8 +359,8 @@ func TestAQueryThatHoldsItsSnapshotPastTheLimitGetsSnapshotExpiredAfterItsRows(t
 				t.Errorf("the Query past the limit sent %d rows before its error, want the first part of %d rows and fewer than all %d", q.rows, first, bigRows)
 			}
 
-			cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES (?, 'after')", int64Value(bigRows+2)))
-			stream, err := cl.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT id FROM t WHERE id > ?", Params: []*osmiav1.Value{int64Value(int64(q.rows))}})
+			cl.batch(t, sqlStep("INSERT INTO t (id, s) VALUES ($p1, 'after')", int64Value(bigRows+2)))
+			stream, err := cl.db.Query(t.Context(), &osmiav1.QueryRequest{Sql: "SELECT id FROM t WHERE id > $p1", Params: paramsOf(int64Value(int64(q.rows)))})
 			if err != nil {
 				t.Fatalf("the Query after the last row that arrived: %v", err)
 			}

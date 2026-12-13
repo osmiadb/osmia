@@ -41,7 +41,7 @@ func lagAndCatchUp(c *simCluster) lagged {
 	p1 := c.lead(1)
 	ta, tb, shardA, _ := distinctShardTenants(t)
 	c.createTables(p1, ta)
-	c.mustExec(p1, tenant.ID{},
+	c.mustDDL(p1,
 		"CREATE STREAM s",
 		"CREATE CONSUMER c ON s (filter = 'a.*')",
 		"CREATE CONSUMER gone ON s (filter = '#')")
@@ -53,14 +53,14 @@ func lagAndCatchUp(c *simCluster) lagged {
 	}
 
 	c.sim.Isolate(3)
-	c.mustExec(p1, tenant.ID{}, "CREATE TABLE later (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
+	c.mustDDL(p1, "CREATE TABLE later (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
 	c.mustExec(p1, tenant.ID{}, "UPDATE plans SET lim = 300 WHERE id = 1", "INSERT INTO plans (id, lim) VALUES (2, 50)")
 	c.mustExec(p1, ta, "INSERT INTO later (id) VALUES (1)")
-	c.mustExec(p1, tenant.ID{}, "DROP CONSUMER gone")
+	c.mustDDL(p1, "DROP CONSUMER gone")
 	c.mustExec(p1, ta, "EMIT INTO s TYPE 'a.two' PAYLOAD X'02'")
 	c.mustExec(p1, tb, "EMIT INTO s TYPE 'a.three' PAYLOAD X'03'")
 	ctx, cancel := c.within(time.Minute)
-	_, meta, err := p1.ExecuteTxMeta(ctx, tenant.ID{}, []queryprocessor.Step{{SQL: "CREATE TABLE last (id INT64, PRIMARY KEY (id))"}}, nil, nil)
+	_, meta, err := p1.ExecuteCatalogTx(ctx, []queryprocessor.Step{{SQL: "CREATE TABLE last (id INT64, PRIMARY KEY (id))"}}, nil, nil)
 	cancel()
 	if err != nil || !meta.DDL {
 		t.Fatalf("the last DDL = %+v, %v", meta, err)
@@ -108,7 +108,7 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 	if err := c.agree(1, 3); err != nil {
 		return err
 	}
-	if err := execOn(ctx, p, tenant.ID{}, "CREATE TABLE after (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"); err != nil {
+	if err := ddlOn(ctx, p, "CREATE TABLE after (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"); err != nil {
 		return fmt.Errorf("a DDL: %w", err)
 	}
 	for _, tn := range []tenant.ID{l.ta, l.tb} {
@@ -255,7 +255,7 @@ func TestANewNodeCatchesUpByASnapshotAndLeads(t *testing.T) {
 			t.Fatalf("the new node reads the SHARED rows %v, want [100]", got)
 		}
 		c.mustExec(p4, ta, "INSERT INTO kv (id, v) VALUES (3, 30)")
-		c.mustExec(p4, tenant.ID{}, "CREATE TABLE more (id INT64, PRIMARY KEY (id))")
+		c.mustDDL(p4, "CREATE TABLE more (id INT64, PRIMARY KEY (id))")
 		c.mustExec(p4, tenant.ID{}, "INSERT INTO more (id) VALUES (1)")
 		c.caughtUp(1, added)
 		if err := c.agree(1, added); err != nil {

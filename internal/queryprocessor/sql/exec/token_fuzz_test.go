@@ -432,9 +432,9 @@ func checkNoTokenLeak(t *testing.T, e *dberr.Error, tok, secret string) {
 // each name: two parameters of two names never give the fingerprint of other
 // values of the two, or of one parameter whose name joins the two names. A
 // parameter that the request does not send gives the fingerprint of one
-// that it sends as omitted. The order of the map does not count, and named
-// parameters never give the fingerprint of positional ones.
-func FuzzNamedQueryFingerprintSeparatesEachParameter(f *testing.F) {
+// that it sends as omitted. The order of the map and the order of the names
+// in the statement do not count.
+func FuzzQueryFingerprintSeparatesEachParameter(f *testing.F) {
 	f.Add("a", "b", "")
 	f.Add("ab", "a", "x")
 	f.Add("a_1", "a", "\x00")
@@ -447,8 +447,12 @@ func FuzzNamedQueryFingerprintSeparatesEachParameter(f *testing.F) {
 		if n1 == "" || n2 == "" || n1 == n2 {
 			return
 		}
-		two := bind.ParamTable{{Name: n1}, {Name: n2}}
-		joined := bind.ParamTable{{Name: n1 + n2}}
+		named := func(names ...string) *syntax.Parsed {
+			p := *parsed
+			p.ParamNames = names
+			return &p
+		}
+		two, swapped, joined := named(n1, n2), named(n2, n1), named(n1+n2)
 		omitted := bind.ParamSlot{State: bind.ParamOmitted}
 		slots := []bind.ParamSlot{
 			omitted,
@@ -458,25 +462,24 @@ func FuzzNamedQueryFingerprintSeparatesEachParameter(f *testing.F) {
 			{State: bind.ParamValue, Value: types.BytesValue(s)},
 		}
 		seen := map[[sha256.Size]byte]string{
-			QueryFingerprint(sql, parsed, nil, tenant.ID{}):                                                       "no positional parameter",
-			NamedQueryFingerprint(sql, parsed, joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.ID{}): "one parameter of the joined names",
-			NamedQueryFingerprint(sql, parsed, nil, nil, tenant.ID{}):                                             "no named parameter",
+			QueryFingerprint(sql, joined, map[string]bind.ParamSlot{n1 + n2: slots[2]}, tenant.ID{}): "one parameter of the joined names",
+			QueryFingerprint(sql, parsed, nil, tenant.ID{}):                                          "no parameter",
 		}
-		if len(seen) != 3 {
-			t.Fatalf("names %q and %q: two of the fingerprints of one parameter, none, and a positional query are the same", n1, n2)
+		if len(seen) != 2 {
+			t.Fatalf("names %q and %q: the fingerprints of one parameter and of none are the same", n1, n2)
 		}
 		for i, a := range slots {
 			for j, b := range slots {
-				fp := NamedQueryFingerprint(sql, parsed, two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.ID{})
+				fp := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.ID{})
 				what := fmt.Sprintf("slots %d and %d", i, j)
 				if prev, ok := seen[fp]; ok {
 					t.Fatalf("names %q and %q: %s give the fingerprint of %s", n1, n2, what, prev)
 				}
 				seen[fp] = what
-				if again := NamedQueryFingerprint(sql, parsed, slices.Clone(two), map[string]bind.ParamSlot{n2: b, n1: a}, tenant.ID{}); again != fp {
+				if again := QueryFingerprint(sql, two, map[string]bind.ParamSlot{n2: b, n1: a}, tenant.ID{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the map", n1, n2, what)
 				}
-				if again := NamedQueryFingerprint(sql, parsed, bind.ParamTable{two[1], two[0]}, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.ID{}); again != fp {
+				if again := QueryFingerprint(sql, swapped, map[string]bind.ParamSlot{n1: a, n2: b}, tenant.ID{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint in another order of the parameters", n1, n2, what)
 				}
 				sent := map[string]bind.ParamSlot{}
@@ -486,7 +489,7 @@ func FuzzNamedQueryFingerprintSeparatesEachParameter(f *testing.F) {
 				if b.State != bind.ParamOmitted {
 					sent[n2] = b
 				}
-				if again := NamedQueryFingerprint(sql, parsed, two, sent, tenant.ID{}); again != fp {
+				if again := QueryFingerprint(sql, two, sent, tenant.ID{}); again != fp {
 					t.Fatalf("names %q and %q: %s give another fingerprint when the request leaves out the omitted parameters", n1, n2, what)
 				}
 			}

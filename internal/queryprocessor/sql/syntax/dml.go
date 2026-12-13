@@ -10,7 +10,7 @@ func (p *parser) insert() *Insert {
 	ins := &Insert{At: p.advance().pos}
 	p.expectKeyword("INTO")
 	target := "the name of the table"
-	if p.startsDeadLettersInsert() {
+	if p.startsDeadLettersInsert(0) {
 		p.markFold(p.peek().pos)
 		p.advance()
 		p.advance()
@@ -48,23 +48,20 @@ func (p *parser) insert() *Insert {
 		ins.OnConflict = p.onConflict()
 	}
 	ins.Returning = p.returning()
-	if ins.Table != nil {
-		ins.InBackground = p.inBackground()
-	}
 	return ins
 }
 
-// startsDeadLettersInsert reports whether the next tokens after INSERT INTO
-// begin dead_letters(<target>) rather than a table named dead_letters followed
-// by its column list.
-func (p *parser) startsDeadLettersInsert() bool {
-	if !isWord(p.peek(), "DEAD_LETTERS") || p.peekAt(1).kind != tLParen {
+// startsDeadLettersInsert reports whether the tokens from the token at the
+// index at after INSERT INTO begin dead_letters(<target>) rather than a table
+// named dead_letters followed by its column list.
+func (p *parser) startsDeadLettersInsert(at int) bool {
+	if !p.startsDeadLetters(at) {
 		return false
 	}
-	if !isName(p.peekAt(2)) {
+	if !isName(p.peekAt(at + 2)) {
 		return true
 	}
-	i := 3
+	i := at + 3
 	for p.peekAt(i).kind == tComma {
 		if !isName(p.peekAt(i + 1)) {
 			return true
@@ -75,6 +72,12 @@ func (p *parser) startsDeadLettersInsert() bool {
 		return true
 	}
 	return p.peekAt(i+1).kind == tLParen && !p.startsQuery(i+2)
+}
+
+// startsDeadLetters reports whether the tokens from the token at the index at
+// begin dead_letters(, rather than the name of a table named dead_letters.
+func (p *parser) startsDeadLetters(at int) bool {
+	return isWord(p.peekAt(at), "DEAD_LETTERS") && p.peekAt(at+1).kind == tLParen
 }
 
 // onConflict parses ON CONFLICT [(<column>, ...)] DO NOTHING, or ON
@@ -131,18 +134,16 @@ func (p *parser) update() *Update {
 		u.Where = p.topCondition()
 	}
 	u.Returning = p.returning()
-	u.InBackground = p.inBackground()
 	return u
 }
 
 // delete parses DELETE, from a table or from dead_letters(<target>) [AS
-// <alias>]. Only a delete from dead_letters() takes AS <alias> or LIMIT, and
-// only a delete from a table takes IN BACKGROUND.
+// <alias>]. Only a delete from dead_letters() takes AS <alias> or LIMIT.
 func (p *parser) delete() *Delete {
 	d := &Delete{At: p.advance().pos}
 	p.expectKeyword("FROM")
-	if t := p.peek(); isWord(t, "DEAD_LETTERS") && p.peekAt(1).kind == tLParen {
-		p.markFold(t.pos)
+	if p.startsDeadLetters(0) {
+		p.markFold(p.peek().pos)
 		p.advance()
 		p.advance()
 		p.enter()
@@ -160,9 +161,6 @@ func (p *parser) delete() *Delete {
 		d.Limit = p.expr()
 	}
 	d.Returning = p.returning()
-	if d.Table != nil {
-		d.InBackground = p.inBackground()
-	}
 	return d
 }
 
@@ -197,13 +195,34 @@ func (p *parser) returning() []*SelectItem {
 	return p.selectItems()
 }
 
-// inBackground parses IN BACKGROUND and returns true, or returns false when
-// the next tokens are not IN BACKGROUND.
-func (p *parser) inBackground() bool {
-	if !p.isKeyword("IN") || !isWord(p.peekAt(1), "BACKGROUND") {
-		return false
+// startJob parses START JOB ALTER TABLE <table> <action>, and START JOB
+// [CROSS TENANT] followed by UPDATE, DELETE from a table, or INSERT into a
+// table.
+func (p *parser) startJob() *StartJob {
+	j := &StartJob{At: p.advance().pos}
+	p.expectKeyword("JOB")
+	t := p.peek()
+	if isWord(t, "ALTER") && isWord(p.peekAt(1), "TABLE") {
+		j.Statement = p.alterTable()
+		return j
 	}
-	p.advance()
-	p.advance()
-	return true
+	if isKeyword(t, "CROSS") {
+		p.advance()
+		p.expectKeyword("TENANT")
+		j.CrossTenant = true
+		t = p.peek()
+	}
+	switch {
+	case isWord(t, "UPDATE"):
+		j.Statement = p.update()
+	case isWord(t, "DELETE") && !p.startsDeadLetters(2):
+		j.Statement = p.delete()
+	case isWord(t, "INSERT") && !p.startsDeadLettersInsert(2):
+		j.Statement = p.insert()
+	case j.CrossTenant:
+		p.unexpected("UPDATE, DELETE FROM <table>, or INSERT INTO <table>")
+	default:
+		p.unexpected("ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>")
+	}
+	return j
 }

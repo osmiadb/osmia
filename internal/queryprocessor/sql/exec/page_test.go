@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -289,7 +290,7 @@ func compilePaginated(t *testing.T, tbl *catalog.Table, sql string, params []typ
 		t.Fatalf("bind %q: %v", sql, err)
 	}
 	p := plan.Build(bound.Statement)
-	fp := QueryFingerprint(sql, parsed, params, tenant.ID{})
+	fp := QueryFingerprint(sql, parsed, paramSlots(params), tenant.ID{})
 	return p, fp
 }
 
@@ -486,13 +487,13 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return QueryFingerprint(sql, parsed, params, tn)
+		return QueryFingerprint(sql, parsed, paramSlots(params), tn)
 	}
 
-	base := fpOf("SELECT id FROM t WHERE id > ? ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, true, "t1")
+	base := fpOf("SELECT id FROM t WHERE id > $p1 ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, true, "t1")
 	same := []string{
-		"/* c */ select id from t where id > ? -- trailing\n order by id asc nulls last ;",
-		"EXPLAIN SELECT id FROM t WHERE id > ? ORDER BY id ASC NULLS LAST",
+		"/* c */ select id from t where id > $p1 -- trailing\n order by id asc nulls last ;",
+		"EXPLAIN SELECT id FROM t WHERE id > $p1 ORDER BY id ASC NULLS LAST",
 	}
 	for _, s := range same {
 		if got := fpOf(s, []types.Value{types.Int64Value(1)}, true, "t1"); got != base {
@@ -501,16 +502,16 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 	}
 
 	// Parameter value / type, tenant presence / value, and literal type must differ.
-	if got := fpOf("SELECT id FROM t WHERE id > ? ORDER BY id", []types.Value{types.Int64Value(2)}, true, "t1"); got == base {
+	if got := fpOf("SELECT id FROM t WHERE id > $p1 ORDER BY id", []types.Value{types.Int64Value(2)}, true, "t1"); got == base {
 		t.Errorf("different param value produced identical fingerprint")
 	}
-	if got := fpOf("SELECT id FROM t WHERE id > ? ORDER BY id", []types.Value{types.Uint64Value(1)}, true, "t1"); got == base {
+	if got := fpOf("SELECT id FROM t WHERE id > $p1 ORDER BY id", []types.Value{types.Uint64Value(1)}, true, "t1"); got == base {
 		t.Errorf("different param type produced identical fingerprint")
 	}
-	if got := fpOf("SELECT id FROM t WHERE id > ? ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, true, "t2"); got == base {
+	if got := fpOf("SELECT id FROM t WHERE id > $p1 ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, true, "t2"); got == base {
 		t.Errorf("different tenant produced identical fingerprint")
 	}
-	if got := fpOf("SELECT id FROM t WHERE id > ? ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, false, ""); got == base {
+	if got := fpOf("SELECT id FROM t WHERE id > $p1 ORDER BY id ASC NULLS LAST", []types.Value{types.Int64Value(1)}, false, ""); got == base {
 		t.Errorf("missing tenant produced identical fingerprint")
 	}
 	lit1 := fpOf("SELECT 1 FROM t ORDER BY id", nil, false, "")
@@ -927,4 +928,18 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 			tok = res.NextPageToken
 		}
 	})
+}
+
+// paramSlots returns the named parameters of a request that sends the
+// values vs as $p1, $p2, and so on: NULL for a NULL value.
+func paramSlots(vs []types.Value) map[string]bind.ParamSlot {
+	m := make(map[string]bind.ParamSlot, len(vs))
+	for i, v := range vs {
+		slot := bind.ParamSlot{State: bind.ParamValue, Value: v}
+		if v.IsNull() {
+			slot.State = bind.ParamNull
+		}
+		m["p"+strconv.Itoa(i+1)] = slot
+	}
+	return m
 }

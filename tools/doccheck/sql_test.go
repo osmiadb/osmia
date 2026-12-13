@@ -20,13 +20,13 @@ CREATE TABLE invoices (
 );
 INSERT INTO invoices (id, status) VALUES (1, '{"x": ";"}');
 UPDATE invoices SET status = 'PAID' WHERE id = 7;
-SELECT * FROM invoices WHERE id <> 0 AND id < ? ORDER BY id;
+SELECT * FROM invoices WHERE id <> 0 AND id < $p1 ORDER BY id;
 WITH t AS (SELECT id FROM invoices) SELECT id FROM t;
 DELETE FROM invoices WHERE id = 1 /* a ';' here */;
-CANCEL ?;
-ACK ?;
-NAK ? DELAY INTERVAL '10 minutes' REASON 'timeout';
-TERM ? REASON 'invalid order';
+CANCEL $p2;
+ACK $p3;
+NAK $p4 DELAY INTERVAL '10 minutes' REASON 'timeout';
+TERM $p5 REASON 'invalid order';
 SEEK CONSUMER w TO TIMESTAMP NOW() - INTERVAL '2 hours';
 DROP TABLE invoices
 ` + "```\n\n" + "```sql\n" + `-- The syntax of a statement is not an example.
@@ -122,6 +122,7 @@ func TestParsedInFull(t *testing.T) {
 		statements.AlterTable:            true,
 		statements.DropTable:             true,
 		statements.Explain:               true,
+		statements.StartJob:              true,
 		statements.Emit:                  true,
 		statements.Cancel:                true,
 		statements.Ack:                   true,

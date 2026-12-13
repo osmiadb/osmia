@@ -237,7 +237,7 @@ func TestTheStatementsOfTheDLQCheckTheirParts(t *testing.T) {
 		cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "28"}}, sqlStep("DELETE FROM dead_letters(w) IN BACKGROUND"))
 		negative := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
 		cl.fails(t, negative, sqlStep("REDRIVE CONSUMER w LIMIT -1"))
-		cl.fails(t, negative, sqlStep("DELETE FROM dead_letters(w) LIMIT ?", nullValue()))
+		cl.fails(t, negative, sqlStep("DELETE FROM dead_letters(w) LIMIT $p1", nullValue()))
 	}))
 }
 
@@ -282,8 +282,8 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 			big := bytesValue(make([]byte, 600<<10)...)
 			cl.emitIn(t, "",
 				sqlStep("EMIT INTO aged TYPE 'a2' PAYLOAD X''"),
-				sqlStep("EMIT INTO ring TYPE 'r2' PAYLOAD ?", big),
-				sqlStep("EMIT INTO ring TYPE 'r3' PAYLOAD ?", big),
+				sqlStep("EMIT INTO ring TYPE 'r2' PAYLOAD $p1", big),
+				sqlStep("EMIT INTO ring TYPE 'r3' PAYLOAD $p1", big),
 			)
 			cl.checkTx(t, "", "SELECT type FROM aged", typeColumn, typeRows("a2"), true)
 			cl.checkTx(t, "", "SELECT type FROM ring", typeColumn, typeRows("r3"), true)
@@ -414,7 +414,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 				if i == 63 {
 					size = (64 << 20) - 300<<10 - 63*rowBytes
 				}
-				steps = append(steps, sqlStep("INSERT INTO pad (id, v) VALUES (?, ?)", int64Value(int64(i)), bytesValue(make([]byte, size)...)))
+				steps = append(steps, sqlStep("INSERT INTO pad (id, v) VALUES ($p1, $p2)", int64Value(int64(i)), bytesValue(make([]byte, size)...)))
 			}
 			res, err := cl.send(t.Context(), inTenant("", append(steps, sqlStep("REDRIVE CONSUMER w"))...))
 			got := record(t, "ExecuteTx", res, err)

@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Each action of ALTER TABLE parses, with and without IN BACKGROUND, and
+// Each action of ALTER TABLE parses, with and without START JOB, and
 // keywords spell in any case.
 func TestAlterTable(t *testing.T) {
 	tests := []struct {
@@ -13,14 +13,14 @@ func TestAlterTable(t *testing.T) {
 	}{
 		{"ALTER TABLE t ADD COLUMN c INT64", "(alter-table t (add-column (column c INT64)))"},
 		{"alter table s.t add column c Nullable(STRING) default 'x'", "(alter-table s.t (add-column (column c (NULLABLE STRING) (default 'x'))))"},
-		{"ALTER TABLE accounts ADD COLUMN balance_sen INT64 AS (balance * 100) STORED IN BACKGROUND", "(alter-table accounts (add-column (column balance_sen INT64 (stored (* balance 100)))) in-background)"},
-		{"ALTER TABLE t ADD COLUMN at TIMESTAMP DEFAULT NOW() IN BACKGROUND", "(alter-table t (add-column (column at TIMESTAMP (default (call NOW)))) in-background)"},
+		{"START JOB ALTER TABLE accounts ADD COLUMN balance_sen INT64 AS (balance * 100) STORED", "(start-job (alter-table accounts (add-column (column balance_sen INT64 (stored (* balance 100))))))"},
+		{"START JOB ALTER TABLE t ADD COLUMN at TIMESTAMP DEFAULT NOW()", "(start-job (alter-table t (add-column (column at TIMESTAMP (default (call NOW))))))"},
 		{"ALTER TABLE t ADD COLUMN memo STRING TTL at + INTERVAL '1 day' SET ''", "(alter-table t (add-column (column memo STRING (ttl (+ at (INTERVAL '1 day')) ''))))"},
 		{"ALTER TABLE t DROP COLUMN c", "(alter-table t (drop-column c))"},
 		{"ALTER TABLE notes_new RENAME TO notes", "(alter-table notes_new (rename-to notes))"},
 		{"ALTER TABLE t RENAME COLUMN a TO b", "(alter-table t (rename-column a b))"},
 		{"ALTER TABLE t ALTER COLUMN c SET DEFAULT 1 + 2", "(alter-table t (set-default c (+ 1 2)))"},
-		{"ALTER TABLE t ALTER COLUMN c SET DEFAULT x IN BACKGROUND", "(alter-table t (set-default c x) in-background)"},
+		{"START JOB ALTER TABLE t ALTER COLUMN c SET DEFAULT x", "(start-job (alter-table t (set-default c x)))"},
 		{"ALTER TABLE t ALTER COLUMN c SET DEFAULT x IN (1)", "(alter-table t (set-default c (in x 1)))"},
 		{"ALTER TABLE t ALTER COLUMN c DROP DEFAULT", "(alter-table t (drop-default c))"},
 		{"ALTER TABLE t ALTER COLUMN c SET DATA TYPE Nullable(DECIMAL(18, 2))", "(alter-table t (set-data-type c (NULLABLE (DECIMAL 18 2))))"},
@@ -30,17 +30,17 @@ func TestAlterTable(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN c DROP FIELD city", "(alter-table t (drop-field c city))"},
 		{"ALTER TABLE t ALTER COLUMN memo SET TTL at + INTERVAL '30 days' SET ''", "(alter-table t (set-column-ttl memo (+ at (INTERVAL '30 days')) ''))"},
 		{"ALTER TABLE t ALTER COLUMN memo DROP TTL", "(alter-table t (drop-column-ttl memo))"},
-		{"ALTER TABLE t ADD INDEX (status) IN BACKGROUND", "(alter-table t (add-index status) in-background)"},
+		{"START JOB ALTER TABLE t ADD INDEX (status)", "(start-job (alter-table t (add-index status)))"},
 		{"ALTER TABLE t DROP INDEX (status)", "(alter-table t (drop-index status))"},
-		{"ALTER TABLE t REBUILD INDEX (status) IN BACKGROUND", "(alter-table t (rebuild-index status) in-background)"},
-		{"ALTER TABLE t ADD LINK milestone (project_id, milestone_no) TO s.milestones IN BACKGROUND", "(alter-table t (add (link milestone (project_id milestone_no) s.milestones)) in-background)"},
+		{"START JOB ALTER TABLE t REBUILD INDEX (status)", "(start-job (alter-table t (rebuild-index status)))"},
+		{"START JOB ALTER TABLE t ADD LINK milestone (project_id, milestone_no) TO s.milestones", "(start-job (alter-table t (add (link milestone (project_id milestone_no) s.milestones))))"},
 		{"ALTER TABLE t DROP LINK milestone", "(alter-table t (drop-link milestone))"},
-		{"ALTER TABLE t ADD CONSTRAINT u UNIQUE (a, b) IN BACKGROUND", "(alter-table t (add (unique u (a b))) in-background)"},
+		{"START JOB ALTER TABLE t ADD CONSTRAINT u UNIQUE (a, b)", "(start-job (alter-table t (add (unique u (a b)))))"},
 		{"ALTER TABLE t ADD UNIQUE (a)", "(alter-table t (add (unique (a))))"},
 		{"ALTER TABLE t ADD CHECK (a > 0)", "(alter-table t (add (check (> a 0))))"},
-		{"ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0) IN BACKGROUND", "(alter-table t (add (check positive (> a 0))) in-background)"},
+		{"START JOB ALTER TABLE t ADD CONSTRAINT positive CHECK (a > 0)", "(start-job (alter-table t (add (check positive (> a 0)))))"},
 		{"ALTER TABLE t DROP CONSTRAINT positive", "(alter-table t (drop-constraint positive))"},
-		{"ALTER TABLE t REBUILD CONSTRAINT u IN BACKGROUND", "(alter-table t (rebuild-constraint u) in-background)"},
+		{"START JOB ALTER TABLE t REBUILD CONSTRAINT u", "(start-job (alter-table t (rebuild-constraint u)))"},
 		{"ALTER TABLE t SET TTL (at + INTERVAL '30 days')", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t SET TTL at + INTERVAL '30 days'", "(alter-table t (set-ttl (+ at (INTERVAL '30 days'))))"},
 		{"ALTER TABLE t DROP TTL", "(alter-table t (drop-ttl))"},

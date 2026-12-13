@@ -65,7 +65,7 @@ func TestInsertSelectWritesTheRowsOfItsQuery(t *testing.T) {
 			}{
 				{sqlStep("INSERT INTO dst (id, name, qty) SELECT id, name, 0 FROM src WHERE id < 3"), 2},
 				{sqlStep("INSERT INTO dst (id, name, qty, ref) SELECT id + 10, NULL, 7, '" + ref + "' FROM src WHERE id = 3"), 1},
-				{sqlStep("INSERT INTO dst (qty, id) SELECT ?, s.id + 20 FROM src AS s WHERE EXISTS (SELECT 1 FROM src AS u WHERE u.id = s.id) ORDER BY s.id DESC LIMIT 1", uint64Value(9)), 1},
+				{sqlStep("INSERT INTO dst (qty, id) SELECT $p1, s.id + 20 FROM src AS s WHERE EXISTS (SELECT 1 FROM src AS u WHERE u.id = s.id) ORDER BY s.id DESC LIMIT 1", uint64Value(9)), 1},
 				{sqlStep("INSERT INTO dst (id, qty) SELECT id, 1 FROM src WHERE id > 100"), 0},
 				{sqlStep("INSERT INTO dst (id, qty) SELECT 40, 4"), 1},
 			} {
@@ -150,7 +150,7 @@ func TestReturningGivesTheRowsThatTheStatementWrites(t *testing.T) {
 					want:    []*osmiav1.Row{values(i(1), str("a"), i(5)), values(i(2), str("b"), null)},
 				},
 				{
-					sql:     "INSERT INTO src (id, name) VALUES (3, ?) RETURNING id, n, id * 2, name AS label, src.name",
+					sql:     "INSERT INTO src (id, name) VALUES (3, $p1) RETURNING id, n, id * 2, name AS label, src.name",
 					params:  []*osmiav1.Value{str("c")},
 					columns: cols("id", "INT64", "n", "Nullable(INT64)", "", "INT64", "label", "STRING", "name", "STRING"),
 					want:    []*osmiav1.Row{values(i(3), null, i(6), str("c"), str("c"))},
@@ -240,7 +240,7 @@ func TestInsertSelectWithATenantIDWritesTheRowsOfItsTenant(t *testing.T) {
 // that breaks a rule of the table fails as a row of VALUES does, and so
 // does an error of the query or of RETURNING, and two rows of the query
 // that DO UPDATE would write to one row. A failed statement writes no row.
-// IN BACKGROUND fails with UNIMPLEMENTED.
+// START JOB of INSERT ... SELECT fails with UNIMPLEMENTED.
 func TestAnInsertSelectOrAReturningThatBreaksARuleFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -283,10 +283,10 @@ func TestAnInsertSelectOrAReturningThatBreaksARuleFails(t *testing.T) {
 				{"UPDATE src SET n = 0 RETURNING 1 / n", failure{code: connect.CodeOutOfRange, reason: "DIVISION_BY_ZERO"}},
 				{"DELETE FROM src RETURNING missing", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.src.missing"}}},
 				{"INSERT INTO dst (id, qty) SELECT 1, 2 FROM src ON CONFLICT (id) DO UPDATE SET qty = excluded.qty", invalid},
-				{"INSERT INTO dst (id, qty) SELECT id + 10, 1 FROM src IN BACKGROUND", unimplemented},
 			} {
 				cl.fails(t, q.want, sqlStep("DELETE FROM src WHERE id = 3"), sqlStep(q.sql))
 			}
+			cl.startJobFails(t, unimplemented, "START JOB INSERT INTO dst (id, qty) SELECT id + 10, 1 FROM src")
 			i, str, u, null := int64Value, stringValue, uint64Value, nullValue()
 			cl.checkBoth(t, "SELECT * FROM src", nil, srcColumns, []*osmiav1.Row{values(i(1), str("a"), i(10)), values(i(2), str("b"), null), values(i(3), str("c"), i(30))}, false)
 			cl.checkBoth(t, "SELECT id, qty FROM dst", nil, cols("id", "INT64", "qty", "UINT64"), []*osmiav1.Row{values(i(1), u(1))}, false)

@@ -5,8 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"reflect"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -429,10 +429,13 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	}
 	text := func(e syntax.Expr, what string) (string, bool, error) {
 		p, ok := e.(*syntax.Param)
-		if !ok || p.Index >= len(params) {
+		var v Value
+		if ok {
+			v, ok = paramOf(params, p)
+		}
+		if !ok {
 			return "", false, notRunForm("the %s of an EMIT that is not a parameter", what)
 		}
-		v := params[p.Index]
 		switch {
 		case v.isNull():
 			return "", false, nil
@@ -459,10 +462,14 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 	}
 	if s.Headers != nil {
 		p, ok := s.Headers.(*syntax.Param)
-		if !ok || p.Index >= len(params) || params[p.Index].Map == nil {
+		var h Value
+		if ok {
+			h, ok = paramOf(params, p)
+		}
+		if !ok || h.Map == nil {
 			return wantEvent{}, notRunForm("the HEADERS of an EMIT that is not a parameter of a Map")
 		}
-		if w.headers, err = mapHeaders(*params[p.Index].Map); err != nil {
+		if w.headers, err = mapHeaders(*h.Map); err != nil {
 			return wantEvent{}, err
 		}
 	}
@@ -481,10 +488,14 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 		return w, nil
 	}
 	p, ok := v.Time.(*syntax.Param)
-	if !ok || p.Index >= len(params) {
+	var t Value
+	if ok {
+		t, ok = paramOf(params, p)
+	}
+	if !ok {
 		return wantEvent{}, notRunForm("the time of VISIBLE that is not a parameter")
 	}
-	switch t := params[p.Index]; {
+	switch {
 	case v.After && t.Interval != nil:
 		iv, err := timeval.ParseInterval(*t.Interval)
 		if err != nil {

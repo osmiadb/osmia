@@ -37,14 +37,14 @@ const (
 // again, followed by an insert into t0; and a Query of the new t0.
 func dropRequests() []txOp {
 	marked := func(m int64, steps ...Step) txOp {
-		marker := Step{SQL: "INSERT INTO " + markerTable + " (id) VALUES (?)", Params: []Value{Int64Value(m)}}
+		marker := Step{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(m)}}
 		return txOp{method: MethodExecuteTx, steps: append(steps, marker)}
 	}
 	ddl := func(m int64, steps ...Step) txOp {
 		return txOp{method: MethodExecuteTx, steps: steps, key: ddlMarkerKey(m)}
 	}
 	insert := func(table string, k int64) Step {
-		return Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES (?, ?, ?, ?)", Params: []Value{Int64Value(k), StringValue("g"), NullValue(), Int64Value(startAmount)}}
+		return Step{SQL: "INSERT INTO " + table + " " + insertColumns + " VALUES ($p1, $p2, $p3, $p4)", Params: []Value{Int64Value(k), StringValue("g"), NullValue(), Int64Value(startAmount)}}
 	}
 	return append(scriptRequests(),
 		marked(markerInsertC, insert("t1", 1)),

@@ -9,9 +9,8 @@ import (
 // lexer splits a statement into tokens. It reads one token at a time, so
 // that the memory of a long statement does not hold all its tokens at once.
 type lexer struct {
-	src         string
-	off         int
-	namedParams bool
+	src string
+	off int
 }
 
 // next returns the next token, with the offset after its last byte. At the
@@ -229,7 +228,6 @@ func (l *lexer) namedParam() token {
 		}
 		l.off += size
 	}
-	l.namedParams = true
 	return token{kind: tParam, pos: start, text: l.src[start+1 : l.off]}
 }
 
@@ -300,7 +298,7 @@ func (l *lexer) operator() token {
 			kind, size = tConcat, 2
 		}
 	case '?':
-		kind = tParam
+		fail(start, "a parameter has a name: write $<name>, not ?")
 	}
 	if kind == tEOF {
 		fail(start, "a character that begins no token")

@@ -17,7 +17,7 @@ import (
 // inTenant returns the request of a batch of the statements steps with the
 // tenant ID tenant. The empty tenant is a batch with no tenant ID.
 func inTenant(tenant string, steps ...*osmiav1.SqlStep) *osmiav1.ExecuteTxRequest {
-	return &osmiav1.ExecuteTxRequest{Tenant: tenant, Statements: steps}
+	return &osmiav1.ExecuteTxRequest{Tenant: tenant, Steps: steps}
 }
 
 // batchIn runs the statements steps in one batch with the tenant ID tenant,
@@ -71,7 +71,7 @@ func (c *client) checkQueryIn(t *testing.T, tenant, sql string, columns []*osmia
 func (c *client) checkQueryParamsIn(t *testing.T, tenant, sql string, params []*osmiav1.Value, columns []*osmiav1.Column, want []*osmiav1.Row, ordered bool) {
 	t.Helper()
 	what := sql + " with the tenant " + strconv.Quote(tenant)
-	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: params, Tenant: tenant})
+	got, res := c.query(t, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(params...), Tenant: tenant})
 	if got.code != 0 {
 		t.Fatalf("Query of %s = %v, want the rows", what, got)
 	}
@@ -169,7 +169,7 @@ func TestATransactionWithATenantIDReadsAndWritesTheRowsOfItsTenant(t *testing.T)
 			// leading zeros, up to the largest UINT64.
 			cl.execDDL(t, sqlStep("CREATE TABLE devices (org UINT64, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"))
 			cl.batchIn(t, "18446744073709551615", sqlStep("INSERT INTO devices (id) VALUES (1)"))
-			cl.batchIn(t, "7", sqlStep("INSERT INTO devices (org, id) VALUES (?, 2)", uint64Value(7)))
+			cl.batchIn(t, "7", sqlStep("INSERT INTO devices (org, id) VALUES ($p1, 2)", uint64Value(7)))
 			devices := []*osmiav1.Column{{Name: "org", Type: "UINT64"}, {Name: "id", Type: "INT64"}}
 			cl.checkIn(t, "18446744073709551615", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(math.MaxUint64), int64Value(1))}, false)
 			cl.checkIn(t, "7", "SELECT * FROM devices", devices, []*osmiav1.Row{values(uint64Value(7), int64Value(2))}, false)
@@ -221,7 +221,7 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 			cl.batchIn(t, longest, sqlStep("INSERT INTO invoices (id, amount) VALUES (2, 20)"))
 
 			cl.failsIn(t, "a", mismatch, sqlStep("INSERT INTO invoices (tenant_id, id, amount) VALUES ('b', 3, 30)"))
-			cl.failsIn(t, "a", mismatch, sqlStep("INSERT INTO invoices (tenant_id, id, amount) VALUES (?, 3, 30)", stringValue("ab")))
+			cl.failsIn(t, "a", mismatch, sqlStep("INSERT INTO invoices (tenant_id, id, amount) VALUES ($p1, 3, 30)", stringValue("ab")))
 			cl.failsIn(t, "007", mismatch, sqlStep("INSERT INTO members (id) VALUES (1)"))
 			cl.failsIn(t, "7", mismatch, sqlStep("INSERT INTO members (org, id) VALUES (8, 1)"))
 
@@ -229,7 +229,7 @@ func TestAStatementThatBreaksARuleOfTenantsFails(t *testing.T) {
 			cl.failsIn(t, "a", invalidRequest, sqlStep("UPDATE invoices SET amount = 0, tenant_id = tenant_id"))
 
 			for _, ddl := range []string{createPlans, "DROP TABLE invoices", "DROP TABLE IF EXISTS plans", "CREATE TABLE IF NOT EXISTS invoices (id INT64, PRIMARY KEY (id))"} {
-				res, err := cl.db.ExecuteTx(t.Context(), inTenant("a", sqlStep(ddl)))
+				res, err := cl.rawTx(t.Context(), inTenant("a", sqlStep(ddl)))
 				got := record(t, "ExecuteTx", res, err)
 				checkFailure(t, "ExecuteTx of "+ddl+" with tenant a", got, stepFailure(invalidRequest, 1))
 			}
@@ -405,7 +405,7 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE accounts (org UUID, id INT64, TENANT KEY (org), PRIMARY KEY (org, id))"))
 			cl.batchIn(t, a, sqlStep("INSERT INTO accounts (id) VALUES (1), (2)"))
-			cl.batchIn(t, b, sqlStep("INSERT INTO accounts (org, id) VALUES (?, 1)", uuidValue(b)))
+			cl.batchIn(t, b, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 1)", uuidValue(b)))
 			accounts := []*osmiav1.Column{{Name: "org", Type: "UUID"}, {Name: "id", Type: "INT64"}}
 			account := func(org string, id int64) *osmiav1.Row { return values(uuidValue(org), int64Value(id)) }
 
@@ -413,12 +413,12 @@ func TestAUUIDTenantColumnHasTheTenantIDOfItsLowercaseStandardForm(t *testing.T)
 			cl.checkIn(t, b, "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(b, 1)}, false)
 			cl.checkIn(t, upperA, "SELECT * FROM accounts", accounts, nil, false)
 			cl.failsIn(t, upperA, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (id) VALUES (3)"))
-			cl.failsIn(t, a, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES (?, 3)", uuidValue(b)))
+			cl.failsIn(t, a, failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}, sqlStep("INSERT INTO accounts (org, id) VALUES ($p1, 3)", uuidValue(b)))
 			if res := cl.batchIn(t, a, sqlStep("UPDATE accounts SET id = id + 10")); res[0].GetCount() != 2 {
 				t.Errorf("the UPDATE of the tenant %s has the count %d, want 2", a, res[0].GetCount())
 			}
 
-			cl.batchIn(t, b, sqlStep("PURGE TENANT CAST(? AS UUID)", uuidValue(b)))
+			cl.batchIn(t, b, sqlStep("PURGE TENANT CAST($p1 AS UUID)", uuidValue(b)))
 			cl.checkQueryIn(t, "", "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
 			cl.batchIn(t, upperA, sqlStep("PURGE TENANT '"+upperA+"'"))
 			cl.checkQueryIn(t, "", "SELECT * FROM accounts", accounts, []*osmiav1.Row{account(a, 11), account(a, 12)}, false)
@@ -451,7 +451,8 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 
-			// 1. ExecuteTx rejects mixing DDL/auth with query/DML in both orders.
+			// 1. A transaction of the catalog or of the data rejects a statement
+			// of the other kind, in both orders.
 			for _, pair := range [][2]string{
 				{"CREATE TABLE mixed_a (id INT64, PRIMARY KEY (id))", "INSERT INTO plans (id, name) VALUES (2, 'pro')"},
 				{"CREATE TABLE mixed_a (id INT64, PRIMARY KEY (id))", "SELECT * FROM plans"},
@@ -461,7 +462,8 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				{"EXPLAIN SELECT * FROM plans", "DROP TABLE plans"},
 				{"GRANT SELECT ON plans TO clerk", "SELECT * FROM plans"},
 			} {
-				cl.execDDLFails(t, invalid, sqlStep(pair[0]), sqlStep(pair[1]))
+				res, err := cl.rawTx(t.Context(), sqlBatch(pair[0], pair[1]))
+				checkFailure(t, "a transaction of "+pair[0]+" and "+pair[1], record(t, "ExecuteTx", res, err), stepFailure(invalid, 2))
 			}
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM mixed_a"})
 			checkFailure(t, "Query of mixed_a after rejected ExecuteTx", got, missingTable("mixed_a"))
@@ -472,7 +474,7 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				"DROP TABLE plans",
 				"GRANT SELECT ON plans TO clerk",
 			} {
-				res, err := cl.db.ExecuteTx(t.Context(), inTenant("a", sqlStep(sql)))
+				res, err := cl.rawTx(t.Context(), inTenant("a", sqlStep(sql)))
 				checkFailure(t, "ExecuteTx with tenant of "+sql, record(t, "ExecuteTx", res, err), stepFailure(invalid, 1))
 			}
 

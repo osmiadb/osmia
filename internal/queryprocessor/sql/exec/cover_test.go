@@ -219,29 +219,29 @@ func TestACoveringScanGivesTheResultOfAScanOfWholeRows(t *testing.T) {
 		// in any order, and 0 when the order of the rows is fixed.
 		keyed int
 	}{
-		{"SELECT count(*) FROM t WHERE s = ?", []func() types.Value{str}, true, false, 0},
-		{"SELECT id FROM t WHERE s = ?", []func() types.Value{str}, true, true, 0},
-		{"SELECT tn, s, n FROM t WHERE n IN (?, ?)", []func() types.Value{num, num}, true, false, 0},
-		{"SELECT id, n, d FROM t WHERE n > ? AND s IS NULL", []func() types.Value{num}, true, true, 0},
-		{"SELECT count(*), max(n) FROM t WHERE NOT (s = ?) OR n = ?", []func() types.Value{str, num}, true, false, 0},
-		{"SELECT d, s FROM t WHERE d = ?", []func() types.Value{dec}, true, false, 0},
-		{"SELECT id, d FROM t WHERE d >= ? AND n = ?", []func() types.Value{dec, num}, true, true, 0},
-		{"SELECT id, s FROM t WHERE n = ? ORDER BY s", []func() types.Value{num}, true, true, 0},
-		{"SELECT id, s, n FROM t WHERE n >= ? ORDER BY s DESC NULLS FIRST, n", []func() types.Value{num}, true, true, 0},
+		{"SELECT count(*) FROM t WHERE s = $p1", []func() types.Value{str}, true, false, 0},
+		{"SELECT id FROM t WHERE s = $p1", []func() types.Value{str}, true, true, 0},
+		{"SELECT tn, s, n FROM t WHERE n IN ($p1, $p2)", []func() types.Value{num, num}, true, false, 0},
+		{"SELECT id, n, d FROM t WHERE n > $p1 AND s IS NULL", []func() types.Value{num}, true, true, 0},
+		{"SELECT count(*), max(n) FROM t WHERE NOT (s = $p1) OR n = $p2", []func() types.Value{str, num}, true, false, 0},
+		{"SELECT d, s FROM t WHERE d = $p1", []func() types.Value{dec}, true, false, 0},
+		{"SELECT id, d FROM t WHERE d >= $p1 AND n = $p2", []func() types.Value{dec, num}, true, true, 0},
+		{"SELECT id, s FROM t WHERE n = $p1 ORDER BY s", []func() types.Value{num}, true, true, 0},
+		{"SELECT id, s, n FROM t WHERE n >= $p1 ORDER BY s DESC NULLS FIRST, n", []func() types.Value{num}, true, true, 0},
 		{"SELECT id, s FROM t ORDER BY s", nil, true, true, 0},
 		{"SELECT n, s FROM t ORDER BY n DESC", nil, true, false, 1},
 		{"SELECT s FROM t ORDER BY s", nil, true, false, 1},
-		{"SELECT s, count(*) FROM t WHERE n >= ? GROUP BY s ORDER BY s", []func() types.Value{num}, true, false, 0},
-		{"SELECT EXISTS (SELECT 1 FROM t WHERE s = ? AND n = ?)", []func() types.Value{str, num}, true, false, 0},
-		{"SELECT id FROM t WHERE n = ? AND EXISTS (SELECT 1 FROM t AS b WHERE b.s = t.s AND b.n = ?)", []func() types.Value{num, num}, true, true, 0},
-		{"SELECT id FROM t WHERE e = ?", []func() types.Value{entry}, true, false, 0},
-		{"SELECT k1, k2, id, tn FROM t WHERE k1 = ?", []func() types.Value{num}, true, false, 0},
-		{"SELECT count(*) FROM t WHERE k1 = ? AND k2 > ?", []func() types.Value{num, key2}, true, false, 0},
+		{"SELECT s, count(*) FROM t WHERE n >= $p1 GROUP BY s ORDER BY s", []func() types.Value{num}, true, false, 0},
+		{"SELECT EXISTS (SELECT 1 FROM t WHERE s = $p1 AND n = $p2)", []func() types.Value{str, num}, true, false, 0},
+		{"SELECT id FROM t WHERE n = $p1 AND EXISTS (SELECT 1 FROM t AS b WHERE b.s = t.s AND b.n = $p2)", []func() types.Value{num, num}, true, true, 0},
+		{"SELECT id FROM t WHERE e = $p1", []func() types.Value{entry}, true, false, 0},
+		{"SELECT k1, k2, id, tn FROM t WHERE k1 = $p1", []func() types.Value{num}, true, false, 0},
+		{"SELECT count(*) FROM t WHERE k1 = $p1 AND k2 > $p2", []func() types.Value{num, key2}, true, false, 0},
 		{"SELECT tn, e FROM t WHERE e IS NULL", nil, true, false, 0},
-		{"SELECT e FROM t WHERE e > ? ORDER BY e", []func() types.Value{entry}, true, false, 0},
-		{"SELECT id FROM t WHERE has(tags, ?)", []func() types.Value{str}, false, false, 0},
-		{"SELECT e, u FROM t WHERE e = ?", []func() types.Value{entry}, false, false, 0},
-		{"SELECT id, s FROM t WHERE s = ? ORDER BY id + 0 DESC", []func() types.Value{str}, false, false, 0},
+		{"SELECT e FROM t WHERE e > $p1 ORDER BY e", []func() types.Value{entry}, true, false, 0},
+		{"SELECT id FROM t WHERE has(tags, $p1)", []func() types.Value{str}, false, false, 0},
+		{"SELECT e, u FROM t WHERE e = $p1", []func() types.Value{entry}, false, false, 0},
+		{"SELECT id, s FROM t WHERE s = $p1 ORDER BY id + 0 DESC", []func() types.Value{str}, false, false, 0},
 	} {
 		fetched := 0
 		for range 8 {
@@ -352,8 +352,8 @@ func TestARowThatAStatementHoldsCountsItsSizeAsTheTableStoresIt(t *testing.T) {
 			}
 			return n
 		}},
-		{"SELECT (SELECT id FROM t WHERE e = ?)", []types.Value{e}, func(Result) int { return account.ValueMemorySize(id) }},
-		{"SELECT ? IN (SELECT id FROM t WHERE e = ?)", []types.Value{types.Int64Value(0), e}, func(Result) int { return account.HashEntryOverhead + account.ValueMemorySize(id) }},
+		{"SELECT (SELECT id FROM t WHERE e = $p1)", []types.Value{e}, func(Result) int { return account.ValueMemorySize(id) }},
+		{"SELECT $p1 IN (SELECT id FROM t WHERE e = $p2)", []types.Value{types.Int64Value(0), e}, func(Result) int { return account.HashEntryOverhead + account.ValueMemorySize(id) }},
 	} {
 		p := c.plan(q.sql, q.params)
 		res, _ := c.run(p, q.params, q.sql)

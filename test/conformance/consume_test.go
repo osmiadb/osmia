@@ -737,9 +737,9 @@ func TestSettleExtendsAndCancelsScheduledEvents(t *testing.T) {
 			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
 			res := cl.sendNotRecorded(t, inTenant("",
 				sqlStep("EMIT INTO ev TYPE 'after' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 seconds' RETURNING receipt"),
-				sqlStep("EMIT INTO ev TYPE 'at' PAYLOAD X'' VISIBLE AT ? RETURNING receipt", timestampValue(now.Add(time.Hour).Unix(), 0)),
+				sqlStep("EMIT INTO ev TYPE 'at' PAYLOAD X'' VISIBLE AT $p1 RETURNING receipt", timestampValue(now.Add(time.Hour).Unix(), 0)),
 				sqlStep("EMIT INTO ev TYPE 'cancel' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 seconds' RETURNING receipt"),
-				sqlStep("EMIT INTO ev TYPE 'far' PAYLOAD X'' VISIBLE AFTER ? RETURNING receipt", intervalValue(253402300799-now.Unix()-2*24*3600, 0)),
+				sqlStep("EMIT INTO ev TYPE 'far' PAYLOAD X'' VISIBLE AFTER $p1 RETURNING receipt", intervalValue(253402300799-now.Unix()-2*24*3600, 0)),
 			)).GetResults()
 			after, at, cancel, far := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue(), receiptOf(t, res[2]).GetStringValue(), receiptOf(t, res[3]).GetStringValue()
 			adv(5 * time.Second)
@@ -808,7 +808,7 @@ func TestTheDeletionOfAnEventEndsItsDelivery(t *testing.T) {
 			t.Fatalf("the stream got %q, want one event of each tenant", eventTypes(got))
 		}
 		cl.batchIn(t, ts[0], sqlStep("TRUNCATE STREAM jobs"))
-		cl.batchIn(t, ts[1], sqlStep("PURGE TENANT ?", stringValue(ts[1])))
+		cl.batchIn(t, ts[1], sqlStep("PURGE TENANT $p1", stringValue(ts[1])))
 		if r := cl.settleReasons(t, ackAction(byType["truncated"]), ackAction(byType["purged"])); !slices.Equal(r, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
 			t.Errorf("ACK after TRUNCATE STREAM and PURGE TENANT = %q, want RECEIPT_INVALID", r)
 		}
@@ -971,7 +971,7 @@ func TestSIGTERMEndsAStreamOfConsumeBeforeItsSubscribeInit(t *testing.T) {
 func TestConsumeTakesTheMinimumCatalogVersion(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		_, _, versions := cl.execTxWithHeaders(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs")}})
+		_, _, versions := cl.execTxWithHeaders(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs")}})
 		if len(versions) != 1 {
 			t.Fatalf("the DDL returned the catalog versions %q, want one", versions)
 		}

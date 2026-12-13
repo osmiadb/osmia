@@ -19,7 +19,7 @@ service DatabaseService {
   // Read-only query. It reads a snapshot.
   rpc Query(QueryRequest) returns (stream QueryResponse);   // The result comes back in parts.
 
-  // Batch transaction. It commits SQL, EMIT, and transactional ACK atomically.
+  // Batch transaction. It commits its SQL steps atomically on one data shard.
   rpc ExecuteTx(ExecuteTxRequest) returns (ExecuteTxResponse);
 
   // Interactive transaction. It reads a snapshot and checks for conflicts at commit.
@@ -33,6 +33,15 @@ service DatabaseService {
 
   // Statement for operational control. It is not a transaction. It sends exactly one statement.
   rpc Control(ControlRequest) returns (ControlResponse);
+
+  // Catalog transaction. It commits DDL and statements of authentication atomically on the Meta Shard.
+  rpc ExecuteCatalogTx(ExecuteCatalogTxRequest) returns (ExecuteCatalogTxResponse);
+
+  // Registration of a background job. It sends exactly one START JOB statement.
+  rpc StartJob(StartJobRequest) returns (StartJobResponse);
+
+  // Change of the state of a job. It is not a transaction. It sends exactly one statement.
+  rpc ControlJob(ControlJobRequest) returns (ControlJobResponse);
 
   // The version of the server, and the level of the features that clients can use.
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
@@ -87,16 +96,22 @@ message MapEntry {
   Value value = 2;
 }
 
-// A parameter is a pair of a type and a value. If the type does not match the column or the
-// expression, the request fails with TYPE_MISMATCH. There is no implicit type conversion.
+// The params of a request hold the named parameters of its statement. The key
+// is the name of the parameter without the leading $. A key that the map does
+// not have leaves the parameter out, a Value with null holds NULL, and a Value
+// with another kind holds a value. If the type of a value does not match the
+// column or the expression, the request fails with TYPE_MISMATCH. There is no
+// implicit type conversion.
 
 message QueryRequest {
   string sql = 1;
-  repeated Value params = 2;
+  map<string, Value> params = 7;
   string tenant = 3;          // If omitted, the read does not specify a tenant ID.
   string tag = 4;             // Optional. A name that identifies the operation.
   uint32 page_size = 5;       // Optional. The maximum number of rows in one page. 0 disables pagination.
   string page_token = 6;      // Optional. An opaque token from a previous page response.
+
+  reserved 2;
 }
 
 message QueryResponse {
@@ -109,7 +124,7 @@ message QueryResponse {
 message TransactionRequest {
   oneof action {
     BeginTx begin = 1;         // Send it once, at the start of the stream.
-    SqlStep execute = 2;       // An SQL statement. It can be EMIT, ACK, CANCEL, or another statement.
+    SqlStep execute = 2;       // An SQL statement of the data plane.
     CommitTx commit = 3;
     RollbackTx rollback = 4;
   }
@@ -120,9 +135,13 @@ message BeginTx {
   string idempotency_key = 2;  // If the key is recorded, the stream ends with committed (with replayed set) instead of begun.
   google.protobuf.Duration idempotency_ttl = 3;   // If omitted, 1 hour. The maximum is 7 days.
   string tag = 4;              // Optional. A name that identifies the operation.
+  bool read_only = 5;          // The transaction only reads its snapshot.
+  bytes idempotency_fingerprint = 6;  // Optional. 0 to 64 bytes that the record of idempotency_key compares.
 }
 
-message CommitTx {}
+message CommitTx {
+  repeated SqlStep steps = 1;  // Steps that run before the commit, in order.
+}
 
 message RollbackTx {}
 
@@ -137,8 +156,10 @@ message TransactionResponse {
 message BeginTxResult {}
 
 message CommitTxResult {
-  repeated EmitResult emits = 1; // The events that this transaction emitted, in the order they were emitted.
-  bool replayed = 2;             // The server returned the first response because of idempotency_key.
+  repeated StepResult results = 3; // One for each element of CommitTx.steps, in the same order.
+  bool replayed = 2;               // The server returned the first response because of idempotency_key.
+
+  reserved 1;
 }
 
 message ExecuteTxRequest {
@@ -146,14 +167,7 @@ message ExecuteTxRequest {
   google.protobuf.Duration idempotency_ttl = 2;   // If omitted, 1 hour. The maximum is 7 days.
 
   // SQL steps that run in order. Each step can have a conditional guard.
-  repeated SqlStep statements = 3;
-
-  // Structured EMIT. It commits atomically with the SQL updates.
-  repeated EmitMutation emits = 4;
-
-  // Transactional ACK, NAK, TERM, and CANCEL. They commit with the database updates.
-  // If a receipt is not valid, the whole transaction aborts.
-  repeated Settlement settlements = 5;
+  repeated SqlStep steps = 9;
 
   // The tenant ID. If omitted, the transaction does not specify a tenant ID.
   string tenant = 6;
@@ -161,18 +175,24 @@ message ExecuteTxRequest {
   // Optional. A name that identifies the operation.
   string tag = 7;
 
-  // No table takes structured appends: a request with any element of appends
-  // fails with INVALID_REQUEST and appendIndex "0", and commits nothing.
-  repeated AppendBatch appends = 8;
+  // The transaction only reads its snapshot.
+  bool read_only = 10;
+
+  // The server checks the steps and commits nothing.
+  bool dry_run = 11;
+
+  reserved 3, 4, 5, 8;
 }
 
 message SqlStep {
   string sql = 1;
-  repeated Value params = 2;
+  map<string, Value> params = 6;
   // If the count of the statement does not meet the condition, the whole transaction aborts.
   Assertion assert = 3;
   uint32 page_size = 4;       // Optional. The maximum number of rows in one page. 0 disables pagination.
   string page_token = 5;      // Optional. An opaque token from a previous page response.
+
+  reserved 2;
 }
 
 // A condition on the count of a statement.
@@ -185,10 +205,10 @@ message Assertion {
 }
 
 message ExecuteTxResponse {
-  repeated StepResult results = 1;   // One for each element of statements, in the same order.
-  repeated EmitResult emits = 2;     // One for each element of emits, in the same order. An element that was not emitted has ignored set.
+  repeated StepResult results = 1;   // One for each element of steps, in the same order.
   bool replayed = 3;                 // The server returned the first response because of idempotency_key.
-  repeated AppendResult appends = 4; // One for each element of appends, in the same order.
+
+  reserved 2, 4;
 }
 
 message StepResult {
@@ -212,47 +232,6 @@ message Row {
   repeated Value values = 1;
 }
 
-// Rows of a structured append, which no table takes: a request that holds one
-// fails with INVALID_REQUEST.
-message AppendBatch {
-  string table = 1;            // Table name, with or without namespace.
-  repeated string columns = 2; // Column names in the order of values in each row.
-  repeated Row rows = 3;       // Rows to append. Each row has the same number of values as columns.
-}
-
-message AppendResult {
-  uint64 count = 1;            // Number of rows appended.
-}
-
-message EmitResult {
-  string event_id = 1;
-  uint64 seq = 2;
-  google.protobuf.Timestamp emitted_at = 3;
-  google.protobuf.Timestamp visible_at = 4;
-  bool ignored = 5;              // The event was not emitted because of ON_CONFLICT_IGNORE. The other fields are empty.
-  string receipt = 6;            // Set when visibility was specified; valid while the event is not visible yet.
-}
-
-message EmitMutation {
-  enum OnConflict {
-    ON_CONFLICT_REJECT = 0;      // The default.
-    ON_CONFLICT_IGNORE = 1;
-  }
-
-  string stream = 1;
-  string type = 2;
-  map<string, string> headers = 4;
-  bytes payload = 5;             // Opaque bytes. The database does not parse them.
-
-  oneof visibility {             // Optional. The time when the event becomes visible.
-    google.protobuf.Timestamp visible_at = 6;
-    google.protobuf.Duration visible_after = 7;
-  }
-  string name = 8;               // Allowed only when visibility is set.
-  OnConflict on_conflict = 9;    // It has an effect only when name is set.
-  string ordering_key = 10;      // Optional. The ordering key.
-}
-
 message Ack {}
 
 message Nak {
@@ -267,16 +246,6 @@ message Term {
 message Cancel {}
 
 message Extend {}
-
-message Settlement {
-  string receipt = 1;
-  oneof action {
-    Ack ack = 2;
-    Nak nak = 3;
-    Term term = 4;
-    Cancel cancel = 5;
-  }
-}
 
 message SettleAction {
   string receipt = 1;
@@ -304,10 +273,51 @@ message SettleResult {
 
 message ControlRequest {
   string sql = 1;
-  repeated Value params = 2;
+  map<string, Value> params = 3;
+
+  reserved 2;
 }
 
 message ControlResponse {}
+
+message ExecuteCatalogTxRequest {
+  repeated SqlStep statements = 1;  // DDL and statements of authentication, in order.
+  string idempotency_key = 2;
+  google.protobuf.Duration idempotency_ttl = 3;   // If omitted, 1 hour. The maximum is 7 days.
+  string tag = 4;                   // Optional. A name that identifies the operation.
+  bool dry_run = 5;                 // The server checks the statements and commits nothing.
+}
+
+message ExecuteCatalogTxResponse {
+  repeated StepResult results = 1;  // One for each element of statements, in the same order.
+  bool replayed = 2;                // The server returned the first response because of idempotency_key.
+}
+
+message StartJobRequest {
+  string tenant = 1;                // If omitted, the job does not specify a tenant ID.
+  string sql = 2;                   // One statement that begins with START JOB.
+  map<string, Value> params = 3;
+  string idempotency_key = 4;
+  google.protobuf.Duration idempotency_ttl = 5;   // If omitted, 1 hour. The maximum is 7 days.
+  string tag = 6;                   // Optional. A name that identifies the operation.
+  bool dry_run = 7;                 // The server checks the statement and registers no job.
+}
+
+message StartJobResponse {
+  string job_id = 1;                // The ID of the job. Empty when dry_run is set.
+  bool replayed = 2;                // The server returned the first response because of idempotency_key.
+}
+
+message ControlJobRequest {
+  string tenant = 1;                // The tenant of a job of one tenant. Omit it for any other job.
+  string sql = 2;                   // One statement of the class job_control.
+  map<string, Value> params = 3;
+}
+
+message ControlJobResponse {
+  string state = 1;                 // The state of the job after the statement.
+  bool changed = 2;                 // The statement changed the state of the job.
+}
 
 message ConsumeRequest {
   oneof action {

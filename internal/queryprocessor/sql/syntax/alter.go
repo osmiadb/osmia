@@ -89,7 +89,7 @@ var alterActionNames = [...]string{
 // COLUMN ... SET DEFAULT".
 func (a AlterAction) String() string { return alterActionNames[a] }
 
-// AlterTable is ALTER TABLE <table> <action> [IN BACKGROUND]. The action
+// AlterTable is ALTER TABLE <table> <action>. The action
 // fills the fields that its comment names, and leaves the others nil.
 type AlterTable struct {
 	At   int
@@ -125,8 +125,6 @@ type AlterTable struct {
 	// TTL is the expression of SET TTL of the table or of a column, and
 	// TTLSet the expression after SET of the TTL of a column.
 	TTL, TTLSet Expr
-	// InBackground is true when the statement ends with IN BACKGROUND.
-	InBackground bool
 }
 
 // Pos returns the offset of ALTER.
@@ -135,7 +133,7 @@ func (n *AlterTable) Pos() int { return n.At }
 // Kind returns statements.AlterTable.
 func (*AlterTable) Kind() statements.Kind { return statements.AlterTable }
 
-// alterTable parses ALTER TABLE <name> <action> [IN BACKGROUND].
+// alterTable parses ALTER TABLE <name> <action>.
 func (p *parser) alterTable() *AlterTable {
 	a := &AlterTable{At: p.advance().pos}
 	p.expectKeyword("TABLE")
@@ -144,7 +142,7 @@ func (p *parser) alterTable() *AlterTable {
 	return a
 }
 
-// alterAction parses <action> [IN BACKGROUND] into a. renameWant describes
+// alterAction parses <action> into a. renameWant describes
 // the object name expected after RENAME TO.
 func (p *parser) alterAction(a *AlterTable, renameWant string) {
 	a.ActionAt = p.peek().pos
@@ -181,7 +179,6 @@ func (p *parser) alterAction(a *AlterTable, renameWant string) {
 	default:
 		p.unexpected("ADD, DROP, RENAME, ALTER, REBUILD, or SET")
 	}
-	a.InBackground = p.inBackground()
 }
 
 // alterAdd parses the action after ADD: COLUMN <column definition>, INDEX

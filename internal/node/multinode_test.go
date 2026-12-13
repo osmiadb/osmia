@@ -217,6 +217,16 @@ func execOn(ctx context.Context, p *queryprocessor.Processor, tn tenant.ID, sql 
 	return err
 }
 
+// ddlOn runs the statements sql in one catalog transaction on p.
+func ddlOn(ctx context.Context, p *queryprocessor.Processor, sql ...string) error {
+	steps := make([]queryprocessor.Step, len(sql))
+	for i, s := range sql {
+		steps[i] = queryprocessor.Step{SQL: s}
+	}
+	_, _, err := p.ExecuteCatalogTx(ctx, steps, nil, nil)
+	return err
+}
+
 // queryInts runs sql as a query of tn on p, and returns the first column of
 // each row, as INT64.
 func queryInts(ctx context.Context, p *queryprocessor.Processor, tn tenant.ID, sql string) ([]int64, error) {
@@ -249,6 +259,17 @@ func (c *simCluster) mustExec(p *queryprocessor.Processor, tn tenant.ID, sql ...
 	ctx, cancel := c.within(time.Minute)
 	defer cancel()
 	if err := execOn(ctx, p, tn, sql...); err != nil {
+		c.t.Fatalf("run %q: %v", sql, err)
+	}
+}
+
+// mustDDL runs the statements sql in one catalog transaction on p, and fails
+// the test on an error.
+func (c *simCluster) mustDDL(p *queryprocessor.Processor, sql ...string) {
+	c.t.Helper()
+	ctx, cancel := c.within(time.Minute)
+	defer cancel()
+	if err := ddlOn(ctx, p, sql...); err != nil {
 		c.t.Fatalf("run %q: %v", sql, err)
 	}
 }

@@ -71,7 +71,7 @@ func heldBatchRun(t *testing.T, cl *client, control func(string), a *osmiav1.Exe
 		err error
 	)
 	calls := testworkers.Start(1, func(int) error {
-		res, err = cl.db.ExecuteTx(t.Context(), a)
+		res, err = cl.rawTx(t.Context(), a)
 		return nil
 	})
 	control(`{"op":"stalled","kind":"disk","name":"` + faultBatchHold + `"}`)
@@ -151,7 +151,7 @@ func batchTxCounts(t *testing.T, s *osmiaServer) txCounts {
 func sqlBatch(sqls ...string) *osmiav1.ExecuteTxRequest {
 	req := &osmiav1.ExecuteTxRequest{}
 	for _, s := range sqls {
-		req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: s})
+		req.Steps = append(req.Steps, &osmiav1.SqlStep{Sql: s})
 	}
 	return req
 }

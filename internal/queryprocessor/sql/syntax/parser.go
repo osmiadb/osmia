@@ -52,11 +52,13 @@ const MaxDepth = 1000
 // Parsed is a parsed statement.
 type Parsed struct {
 	Statement Statement
-	// Params is the number of parameter placeholders ('?' or '$<name>') in
-	// the statement.
+	// Params is the number of the occurrences of the parameters '$<name>'
+	// in the statement.
 	Params int
-	// NamedParams reports whether the statement uses any '$<name>' parameter.
-	NamedParams bool
+	// ParamNames holds the name of each parameter of the statement once, in
+	// the order of their first occurrences in the text. A statement that the
+	// parser does not parse further has the names of its parameters too.
+	ParamNames []string
 }
 
 // Error is an error in a statement.
@@ -124,7 +126,7 @@ func Parse(sql string) (parsed *Parsed, err *Error) {
 	if p.peek().kind != tEOF {
 		p.unexpected("the end of the statement")
 	}
-	return &Parsed{Statement: s, Params: p.params, NamedParams: p.lex.namedParams}, nil
+	return &Parsed{Statement: s, Params: p.params, ParamNames: p.paramNames}, nil
 }
 
 // ParseType parses a type as a statement writes it, such as
@@ -216,8 +218,12 @@ type parser struct {
 	lex lexer
 	// ahead holds the tokens that peek read and advance did not consume.
 	ahead []token
-	// params counts the parameters.
-	params int
+	// params counts the occurrences of the parameters, and paramNames holds
+	// the name of each parameter once, in the order of their first
+	// occurrences.
+	params     int
+	paramNames []string
+	paramSeen  map[string]struct{}
 	// depth is the level of nesting at the current place, without the items
 	// of the FROM of the queries around it.
 	depth int
@@ -412,6 +418,8 @@ func (p *parser) statement() Statement {
 		p.enter()
 		defer p.leave()
 		return &Explain{At: t.pos, Statement: p.statement()}
+	case isWord(t, "START") && isWord(p.peekAt(1), "JOB"):
+		return p.startJob()
 	case isWord(t, "INSERT"):
 		return p.insert()
 	case isWord(t, "UPDATE"):
@@ -469,7 +477,9 @@ func (p *parser) statement() Statement {
 		// The rest of the statement is not parsed, only split into tokens
 		// up to its end.
 		for k := p.peek().kind; k != tEOF && k != tSemicolon; k = p.peek().kind {
-			p.advance()
+			if t := p.advance(); k == tParam {
+				p.param(t)
+			}
 		}
 		return &Unparsed{At: t.pos, kind: k}
 	}
@@ -515,4 +525,18 @@ func equalFold(s, w string) bool {
 		}
 	}
 	return true
+}
+
+// param returns the occurrence of the parameter of the token t, and records
+// it.
+func (p *parser) param(t token) *Param {
+	if _, ok := p.paramSeen[t.text]; !ok {
+		if p.paramSeen == nil {
+			p.paramSeen = map[string]struct{}{}
+		}
+		p.paramSeen[t.text] = struct{}{}
+		p.paramNames = append(p.paramNames, t.text)
+	}
+	p.params++
+	return &Param{At: t.pos, Index: p.params - 1, Name: t.text}
 }

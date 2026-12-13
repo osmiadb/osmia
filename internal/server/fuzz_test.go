@@ -224,7 +224,7 @@ func FuzzDecodeParams(f *testing.F) {
 	}
 	for _, vs := range seedValues {
 		f.Add(marshalSeed(&osmiav1.ExecuteTxRequest{
-			Statements: []*osmiav1.SqlStep{{Sql: "SELECT $1", Params: vs}},
+			Steps: []*osmiav1.SqlStep{{Sql: "SELECT $p1", Params: paramsOf(vs...)}},
 		}))
 		f.Add(marshalSeed(&osmiav1.ArrayValue{Values: vs}))
 	}
@@ -234,7 +234,7 @@ func FuzzDecodeParams(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		var tx osmiav1.ExecuteTxRequest
 		if proto.Unmarshal(data, &tx) == nil {
-			for _, st := range tx.GetStatements() {
+			for _, st := range tx.GetSteps() {
 				_, err := params(st.GetParams(), "the statement 1")
 				checkDecodedValueErr(t, "params(ExecuteTxRequest)", err)
 			}
@@ -243,14 +243,14 @@ func FuzzDecodeParams(f *testing.F) {
 		var arr osmiav1.ArrayValue
 		if proto.Unmarshal(data, &arr) == nil {
 			vs := arr.GetValues()
-			_, err := params(vs, "the statement 1")
+			_, err := params(paramsOf(vs...), "the statement 1")
 			checkDecodedValueErr(t, "params(ArrayValue)", err)
 
 			tainted := make([]*osmiav1.Value, len(vs))
 			for i, v := range vs {
 				tainted[i] = cloneWithSentinel(v, 0)
 			}
-			_, err = params(tainted, "the statement 1")
+			_, err = params(paramsOf(tainted...), "the statement 1")
 			checkDecodedValueErr(t, "params(ArrayValue tainted)", err)
 		}
 
@@ -265,7 +265,7 @@ func FuzzDecodeParams(f *testing.F) {
 			mapPV(pv(rawBytes), pv(int64(1)), pv(rawBytes), pv(int64(2))),
 			mapPV(pv(raw), pv(int64(1)), pv(int64(1)), pv(int64(2))),
 		} {
-			_, err := params([]*osmiav1.Value{v}, "the statement 1")
+			_, err := params(paramsOf(v), "the statement 1")
 			checkDecodedValueErr(t, "params(sentinel leaf)", err)
 		}
 	})

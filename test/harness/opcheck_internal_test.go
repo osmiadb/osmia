@@ -170,7 +170,7 @@ func TestCheckOnlineChangesReportsAWriteAcrossAChangeOfAPartThatItUsed(t *testin
 // TYPE_MISMATCH of a request of another worker is for checkErrors.
 func TestCheckOnlineChangesReportsARequestOnAnOldDefinition(t *testing.T) {
 	planned := func(id int, outcome Outcome, reason string) Op {
-		return Op{ID: id, Request: &Request{Method: MethodExecuteTx, Planned: true, MinCatalogVersion: "9", Steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, ?)"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
+		return Op{ID: id, Request: &Request{Method: MethodExecuteTx, Planned: true, MinCatalogVersion: "9", Steps: []Step{{SQL: "INSERT INTO t (k, s) VALUES (1, $p1)"}}}, Outcome: outcome, Reason: reason, Invoked: 2 * id, Ended: 2*id + 1}
 	}
 	mismatch := reasons.TypeMismatch.Reason()
 	if vs := CheckOnlineChanges(nil, []Op{planned(0, OK, ""), planned(1, OK, "")}); len(vs) > 0 {

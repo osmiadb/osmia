@@ -152,7 +152,7 @@ func TestIsNullAndIsDistinctFromSeeNullAsAValue(t *testing.T) {
 			} {
 				cl.checkBoth(t, "SELECT id FROM pairs WHERE "+cs.where, nil, ids, rows(cs.want...), false)
 			}
-			cl.checkBoth(t, "SELECT p IS NULL AS n, p IS DISTINCT FROM ? AS d, p = ? AS e FROM pairs ORDER BY id",
+			cl.checkBoth(t, "SELECT p IS NULL AS n, p IS DISTINCT FROM $p1 AS d, p = $p2 AS e FROM pairs ORDER BY id",
 				[]*osmiav1.Value{structValue(nullValue(), stringValue("x")), structValue(nullValue(), stringValue("x"))},
 				[]*osmiav1.Column{{Name: "n", Type: "BOOL"}, {Name: "d", Type: "BOOL"}, {Name: "e", Type: "Nullable(BOOL)"}},
 				[]*osmiav1.Row{
@@ -227,12 +227,12 @@ func TestOrderByOfEachTypeIsTheOrderOfAPrimaryKey(t *testing.T) {
 				sqlStep("CREATE TABLE " + sorted + " (id INT64, v Nullable(" + kc.typ + "), PRIMARY KEY (id))"),
 			}
 			dmlSteps := []*osmiav1.SqlStep{
-				sqlStep("INSERT INTO "+sorted+" (id, v) VALUES (?, NULL)", int64Value(int64(len(kc.sent)))),
+				sqlStep("INSERT INTO "+sorted+" (id, v) VALUES ($p1, NULL)", int64Value(int64(len(kc.sent)))),
 			}
 			for n, j := range outOfOrder(len(kc.sent)) {
 				dmlSteps = append(dmlSteps,
-					sqlStep("INSERT INTO "+keyed+" (k) VALUES (?)", kc.sent[j]),
-					sqlStep("INSERT INTO "+sorted+" (id, v) VALUES (?, ?)", int64Value(int64(n)), kc.sent[j]))
+					sqlStep("INSERT INTO "+keyed+" (k) VALUES ($p1)", kc.sent[j]),
+					sqlStep("INSERT INTO "+sorted+" (id, v) VALUES ($p1, $p2)", int64Value(int64(n)), kc.sent[j]))
 			}
 			admin.execDDL(t, ddlSteps...)
 			admin.batch(t, dmlSteps...)

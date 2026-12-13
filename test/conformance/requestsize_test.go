@@ -31,9 +31,9 @@ func sizedRequest(t *testing.T, n int) *osmiav1.ExecuteTxRequest {
 	const sql = "SELECT * FROM accounts"
 	req := &osmiav1.ExecuteTxRequest{}
 	for proto.Size(req) < n {
-		req.Statements = append(req.Statements, &osmiav1.SqlStep{Sql: sql + strings.Repeat(" ", statementPadBytes)})
+		req.Steps = append(req.Steps, &osmiav1.SqlStep{Sql: sql + strings.Repeat(" ", statementPadBytes)})
 	}
-	last := req.Statements[len(req.Statements)-1]
+	last := req.Steps[len(req.Steps)-1]
 	for size := proto.Size(req); size != n; size = proto.Size(req) {
 		pad := len(last.Sql) - len(sql) - (size - n)
 		if pad < 0 {
@@ -58,13 +58,13 @@ func TestARequestOverTheSizeLimitFails(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Statements: []*osmiav1.SqlStep{{Sql: createAccounts}}}); got.code != 0 {
+			if got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: createAccounts}}}); got.code != 0 {
 				t.Fatalf("ExecuteTx of CREATE TABLE = %v, want a response", got)
 			}
 			at := sizedRequest(t, requestMaxBytes)
 			got, res := cl.executeTxResponse(t, at)
-			if got.code != 0 || len(res.GetResults()) != len(at.GetStatements()) {
-				t.Errorf("ExecuteTx of %d bytes = %v, want a result for each of its %d statements", requestMaxBytes, got, len(at.GetStatements()))
+			if got.code != 0 || len(res.GetResults()) != len(at.GetSteps()) {
+				t.Errorf("ExecuteTx of %d bytes = %v, want a result for each of its %d statements", requestMaxBytes, got, len(at.GetSteps()))
 			}
 			got = cl.executeTx(t, sizedRequest(t, requestMaxBytes+1))
 			if got.code != connect.CodeResourceExhausted || got.reason != "SIZE_LIMIT_EXCEEDED" || !maps.Equal(got.metadata, map[string]string{"limit": "request"}) {

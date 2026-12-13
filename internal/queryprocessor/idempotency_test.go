@@ -66,7 +66,7 @@ func (k *keyedRun) send(t testing.TB, l *Processor, steps ...Step) ([]byte, erro
 			return nil
 		}
 	}
-	_, err := l.ExecuteTx(t.Context(), k.tn, steps, fit, key)
+	_, err := executeTx(l, t.Context(), k.tn, steps, fit, key)
 	return replay, err
 }
 
@@ -538,7 +538,7 @@ func interactiveKey(key, response string) (*InteractiveKey, *replayed) {
 	return &InteractiveKey{
 		Key:      key,
 		TTL:      time.Hour,
-		Response: func([]EmitResult) ([]byte, error) { return []byte(response), nil },
+		Response: func() ([]byte, error) { return []byte(response), nil },
 		Replay: func(fromBatch bool, response []byte) error {
 			r.got, r.fromBatch, r.response = true, fromBatch, string(response)
 			return nil
@@ -742,53 +742,12 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"))
 
-	// Interactive + EMIT at exact WritesMax and WritesMax+1.
-	keyBytes, err := recordKey(tenant.ID{}, "it-emit")
-	if err != nil {
-		t.Fatal(err)
-	}
-	runInteractive := func(over int) error {
-		var emitWrites int64
-		k := &InteractiveKey{
-			Key: "it-emit",
-			TTL: time.Hour,
-			Response: func(emits []EmitResult) ([]byte, error) {
-				if len(emits) == 0 {
-					return nil, nil
-				}
-				fits := account.WritesMax - int(emitWrites) - len(keyBytes) - recordHeader
-				return bytes.Repeat([]byte("a"), fits+over), nil
-			},
-			Replay: func(bool, []byte) error { return nil },
-		}
-		return l.Transaction(t.Context(), Begin{Key: k}, func(it *Interactive) (End, error) {
-			if _, err := it.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")); err != nil {
-				return Rollback, err
-			}
-			emitWrites = it.tx.Statement(-1).Transaction().Writes()
-			return Commit, nil
-		})
-	}
-	wantLimit(t, "interactive EMIT with finalized record 1 byte over WritesMax", runInteractive(1), reasons.TxTooLarge, "writes")
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 0 {
-		t.Fatalf("stream has %d events after TX_TOO_LARGE interactive commit, want 0", n)
-	}
-	if _, ok := readRecord(t, e, "it-emit"); ok {
-		t.Fatal("failed interactive commit wrote an idempotency record")
-	}
-	if err := runInteractive(0); err != nil {
-		t.Fatalf("interactive EMIT at exact WritesMax failed: %v", err)
-	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
-		t.Fatalf("stream has %d events after exact-limit interactive commit, want 1", n)
-	}
-
-	// Batch + structured Emit at exact WritesMax and WritesMax+1.
+	// Batch + EMIT at exact WritesMax and WritesMax+1.
 	batchKeyBytes, err := recordKey(tenant.ID{}, "batch-emit")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Measure the exact write charge of the structured Emit once.
+	// Measure the exact write charge of the EMIT once.
 	var batchEmitWrites int64
 	if err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(step("EMIT INTO s TYPE 'e' PAYLOAD X'00'")); err != nil {
@@ -802,9 +761,9 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	runBatch := func(over int) error {
 		var finalized bool
 		_, _, err := l.ExecuteBatch(t.Context(), Batch{
-			Emits: []Emit{{Stream: "s", Type: "e", Payload: []byte{0}}},
-			Fit: func(r BatchResult) error {
-				if len(r.Emits) == 1 && r.Emits[0].Seq > 0 {
+			Steps: []Step{step("EMIT INTO s TYPE 'e' PAYLOAD X'00' RETURNING seq")},
+			Fit: func(r []exec.Result) error {
+				if len(r[0].Rows) == 1 && !r[0].Rows[0][0].IsNull() {
 					finalized = true
 				}
 				return nil
@@ -826,8 +785,8 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 		return err
 	}
 	wantLimit(t, "batch EMIT with finalized record 1 byte over WritesMax", runBatch(1), reasons.TxTooLarge, "writes")
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
-		t.Fatalf("stream has %d events after TX_TOO_LARGE batch commit, want 1", n)
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 0 {
+		t.Fatalf("stream has %d events after TX_TOO_LARGE batch commit, want 0", n)
 	}
 	if _, ok := readRecord(t, e, "batch-emit"); ok {
 		t.Fatal("failed batch commit wrote an idempotency record")
@@ -835,8 +794,8 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	if err := runBatch(0); err != nil {
 		t.Fatalf("batch EMIT at exact WritesMax failed: %v", err)
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 2 {
-		t.Fatalf("stream has %d events after exact-limit batch commit, want 2", n)
+	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
+		t.Fatalf("stream has %d events after exact-limit batch commit, want 1", n)
 	}
 }
 
@@ -867,30 +826,21 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 		return int64(len(key) + len(val))
 	}
 
-	// 1. Interactive + EMIT where pre-commit response is empty and post-emit is 256 bytes.
-	itKey := &InteractiveKey{
-		Key: "it-metric",
-		TTL: time.Second,
-		Response: func(emits []EmitResult) ([]byte, error) {
-			if len(emits) == 0 {
-				return nil, nil
-			}
-			return bytes.Repeat([]byte("i"), 256), nil
-		},
-		Replay: func(bool, []byte) error { return nil },
-	}
+	// 1. Interactive + EMIT with a response of 256 bytes.
+	itKey, _ := interactiveKey("it-metric", strings.Repeat("i", 256))
+	itKey.TTL = time.Second
 	if err := commitWith(t, l, itKey, step("EMIT INTO s TYPE 'e' PAYLOAD X'01'")); err != nil {
 		t.Fatal(err)
 	}
 	itKV := kvRecordBytes("it-metric")
 	wantRecords(t, metrics, 1, itKV)
 
-	// 2. Batch + Emit where pre-commit response is 8 bytes and post-emit is 384 bytes.
+	// 2. Batch + EMIT where pre-commit response is 8 bytes and post-emit is 384 bytes.
 	var batchFinalized bool
 	if _, _, err := l.ExecuteBatch(t.Context(), Batch{
-		Emits: []Emit{{Stream: "s", Type: "e", Payload: []byte{2}}},
-		Fit: func(r BatchResult) error {
-			if len(r.Emits) == 1 && r.Emits[0].Seq > 0 {
+		Steps: []Step{step("EMIT INTO s TYPE 'e' PAYLOAD X'02' RETURNING seq")},
+		Fit: func(r []exec.Result) error {
+			if len(r[0].Rows) == 1 && !r[0].Rows[0][0].IsNull() {
 				batchFinalized = true
 			}
 			return nil

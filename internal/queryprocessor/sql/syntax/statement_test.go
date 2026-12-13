@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,38 +19,38 @@ func TestStatements(t *testing.T) {
 		{"SELECT a AS x, t.*, s.t.*, b FROM s.t AS u", "(query (select [a as x, t.*, s.t.*, b] (from (s.t as u))))"},
 		{"SELECT DISTINCT a FROM t WHERE a > 1 GROUP BY a, b HAVING count(*) > 1", "(query (select distinct [a] (from t) (where (> a 1)) (group-by a b) (having (> (call count *) 1))))"},
 		{"SELECT * FROM t ORDER BY a DESC, b ASC, c LIMIT 10", "(query (select [*] (from t)) (order-by a desc, b, c) (limit 10))"},
-		{"SELECT a FROM t LIMIT ?", "(query (select [a] (from t)) (limit ?0))"},
+		{"SELECT a FROM t LIMIT $p1", "(query (select [a] (from t)) (limit $p1))"},
 		{"SELECT * FROM t ORDER BY a NULLS FIRST, b DESC nulls last, c ASC NULLS LAST", "(query (select [*] (from t)) (order-by a nulls-first, b desc nulls-last, c nulls-last))"},
 		{"SELECT a FROM t UNION SELECT b FROM u UNION ALL SELECT c FROM v ORDER BY a", "(query (select [a] (from t)) union (select [b] (from u)) union-all (select [c] (from v)) (order-by a))"},
 		{"WITH x AS (SELECT 1), y AS (SELECT a FROM x) SELECT * FROM y", "(query (with x (query (select [1]))) (with y (query (select [a] (from x)))) (select [*] (from y)))"},
 		{"SELECT * FROM unnest(tags) AS tag", "(query (select [*] (from (func unnest tags as tag))))"},
-		{"SELECT * FROM unnest(?) AS u(a, b)", "(query (select [*] (from (func unnest ?0 as u (a b)))))"},
-		{"SELECT * FROM unnest(?) AS u(a workspace_id, b INT64)", "(query (select [*] (from (func unnest ?0 as u ((a (named workspace_id)) (b INT64))))))"},
+		{"SELECT * FROM unnest($p1) AS u(a, b)", "(query (select [*] (from (func unnest $p1 as u (a b)))))"},
+		{"SELECT * FROM unnest($p1) AS u(a workspace_id, b INT64)", "(query (select [*] (from (func unnest $p1 as u ((a (named workspace_id)) (b INT64))))))"},
 		{"SELECT * FROM t, UNNEST(t.tags) AS tag", "(query (select [*] (from t (func UNNEST t.tags as tag))))"},
 		{"SELECT * FROM dead_letters(email_worker)", "(query (select [*] (from (func dead_letters email_worker))))"},
 		{`SELECT "select" FROM "from"`, `(query (select ["select"] (from "from")))`},
 
 		// INSERT.
 		{"INSERT INTO t (a, n) VALUES (1, 'a')", "(insert t (columns a n) (values 1 'a'))"},
-		{"INSERT INTO t (a, b) VALUES (1, 2), (?, ?)", "(insert t (columns a b) (values 1 2) (values ?0 ?1))"},
+		{"INSERT INTO t (a, b) VALUES (1, 2), ($p1, $p2)", "(insert t (columns a b) (values 1 2) (values $p1 $p2))"},
 		{"INSERT INTO s.t (a) SELECT a FROM u", "(insert s.t (columns a) (query (select [a] (from u))))"},
 		{"INSERT INTO t (a, n) SELECT * FROM u", "(insert t (columns a n) (query (select [*] (from u))))"},
 		{"INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING", "(insert t (columns a) (values 1) (on-conflict nothing))"},
 		{"INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = excluded.b, c = 1 WHERE t.c < 5 RETURNING b, *", "(insert t (columns a) (values 1) (on-conflict (a) (set b = excluded.b, c = 1) (where (< t.c 5))) (returning [b, *]))"},
-		{"INSERT INTO t (a) SELECT a FROM u ON CONFLICT (a) DO NOTHING IN BACKGROUND", "(insert t (columns a) (query (select [a] (from u))) (on-conflict (a) nothing) in-background)"},
+		{"START JOB INSERT INTO t (a) SELECT a FROM u ON CONFLICT (a) DO NOTHING", "(start-job (insert t (columns a) (query (select [a] (from u))) (on-conflict (a) nothing)))"},
 
 		// UPDATE.
 		{"UPDATE t SET a = 1", "(update t (set a = 1))"},
-		{"update t set a = a + 1, b = ? where id = ? returning a", "(update t (set a = (+ a 1), b = ?0) (where (= id ?1)) (returning [a]))"},
-		{"UPDATE t SET a = 1 WHERE b IS NULL IN BACKGROUND", "(update t (set a = 1) (where (is-null b)) in-background)"},
-		{"UPDATE t SET a = 1 WHERE b IN (1) IN BACKGROUND", "(update t (set a = 1) (where (in b 1)) in-background)"},
+		{"update t set a = a + 1, b = $p1 where id = $p2 returning a", "(update t (set a = (+ a 1), b = $p1) (where (= id $p2)) (returning [a]))"},
+		{"START JOB UPDATE t SET a = 1 WHERE b IS NULL", "(start-job (update t (set a = 1) (where (is-null b))))"},
+		{"START JOB UPDATE t SET a = 1 WHERE b IN (1)", "(start-job (update t (set a = 1) (where (in b 1))))"},
 
 		// DELETE.
 		{"DELETE FROM t", "(delete t)"},
 		{"DELETE FROM s.t WHERE a = 1 RETURNING *", "(delete s.t (where (= a 1)) (returning [*]))"},
-		{"DELETE FROM t WHERE a < NOW() - INTERVAL '90 days' IN BACKGROUND", "(delete t (where (< a (- (call NOW) (INTERVAL '90 days')))) in-background)"},
+		{"START JOB DELETE FROM t WHERE a < NOW() - INTERVAL '90 days'", "(start-job (delete t (where (< a (- (call NOW) (INTERVAL '90 days'))))))"},
 		{"DELETE FROM dead_letters(w) WHERE type = 'x' RETURNING id", "(delete (dead-letters w) (where (= type 'x')) (returning [id]))"},
-		{"DELETE FROM dead_letters(w) WHERE type = 'x' LIMIT ? RETURNING id", "(delete (dead-letters w) (where (= type 'x')) (limit ?0) (returning [id]))"},
+		{"DELETE FROM dead_letters(w) WHERE type = 'x' LIMIT $p1 RETURNING id", "(delete (dead-letters w) (where (= type 'x')) (limit $p1) (returning [id]))"},
 		{"delete from dead_letters(w) limit 100", "(delete (dead-letters w) (limit 100))"},
 
 		// TRUNCATE TABLE.
@@ -60,7 +61,7 @@ func TestStatements(t *testing.T) {
 		{"PURGE TENANT", "(purge-tenant)"},
 		{"purge tenant force;", "(purge-tenant force)"},
 		{"PURGE TENANT 'tenant_42'", "(purge-tenant 'tenant_42')"},
-		{"purge tenant ?;", "(purge-tenant ?0)"},
+		{"purge tenant $p1;", "(purge-tenant $p1)"},
 
 		// CREATE TABLE.
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id))", "(create-table t (column id INT64) (primary-key (id)))"},
@@ -85,7 +86,7 @@ func TestStatements(t *testing.T) {
 		{"CREATE TABLE t (id INT64, status STRING, index INT64, PRIMARY KEY (id), INDEX (status), index (index))", "(create-table t (column id INT64) (column status STRING) (column index INT64) (primary-key (id)) (index status) (index index))"},
 		{"CREATE TABLE plans (id plan_id, shared BOOL, SHARED, PRIMARY KEY (id))", "(create-table plans (column id (named plan_id)) (column shared BOOL) (primary-key (id)) shared)"},
 		{"CREATE TABLE tasks (id task_id, project_id app.project_id, milestone_no Nullable(INT64), link Nullable(STRING), PRIMARY KEY (id), LINK project (project_id) TO app.projects, LINK milestone (project_id, milestone_no) TO milestones)", "(create-table tasks (column id (named task_id)) (column project_id (named app.project_id)) (column milestone_no (NULLABLE INT64)) (column link (NULLABLE STRING)) (primary-key (id)) (link project (project_id) app.projects) (link milestone (project_id milestone_no) milestones))"},
-		{"SELECT date_trunc('day', at, 'Asia/Tokyo') AS d, count(*) FILTER (WHERE n > 0) FROM f GROUP BY d FILL FROM ? TO ? STEP '1 day' TIME ZONE 'Asia/Tokyo' ORDER BY d", "(query (select [(call date_trunc 'day' at 'Asia/Tokyo') as d, (call count * (filter (> n 0)))] (from f) (group-by d) (fill ?0 ?1 '1 day' (time-zone 'Asia/Tokyo'))) (order-by d))"},
+		{"SELECT date_trunc('day', at, 'Asia/Tokyo') AS d, count(*) FILTER (WHERE n > 0) FROM f GROUP BY d FILL FROM $p1 TO $p2 STEP '1 day' TIME ZONE 'Asia/Tokyo' ORDER BY d", "(query (select [(call date_trunc 'day' at 'Asia/Tokyo') as d, (call count * (filter (> n 0)))] (from f) (group-by d) (fill $p1 $p2 '1 day' (time-zone 'Asia/Tokyo'))) (order-by d))"},
 		{"SELECT id, title FROM tasks WHERE project_id = $project_id AND OPTIONAL (status = $status) AND OPTIONAL (assignee_id IS NOT DISTINCT FROM $assignee_id) ORDER BY SWITCH $sort DEFAULT 'newest' WHEN 'newest' THEN created_at DESC WHEN 'due_soon' THEN due_date ASC NULLS LAST, priority DESC END", "(query (select [id, title] (from tasks) (where (and (= project_id $project_id) (optional (= status $status)) (optional (not-distinct-from assignee_id $assignee_id))))) (order-by-switch $sort (default 'newest') (when 'newest' created_at desc) (when 'due_soon' due_date nulls-last, priority desc)))"},
 		{"UPDATE tasks SET OPTIONAL title = $title, OPTIONAL assignee_id = $assignee_id, updated_at = NOW() WHERE id = $id RETURNING id", "(update tasks (set (optional title = $title), (optional assignee_id = $assignee_id), updated_at = (call NOW)) (where (= id $id)) (returning [id]))"},
 		{"UPDATE t SET optional = 1 WHERE optional = 2", "(update t (set optional = 1) (where (= optional 2)))"},
@@ -104,7 +105,7 @@ func TestStatements(t *testing.T) {
 		{"DROP SCHEMA if", "(drop-schema if)"},
 
 		// EXPLAIN.
-		{"EXPLAIN SELECT * FROM t WHERE a = ?", "(explain (query (select [*] (from t) (where (= a ?0)))))"},
+		{"EXPLAIN SELECT * FROM t WHERE a = $p1", "(explain (query (select [*] (from t) (where (= a $p1)))))"},
 		{"EXPLAIN ALTER TABLE t DROP COLUMN a", "(explain (alter-table t (drop-column a)))"},
 
 		// Comments and white space.
@@ -124,20 +125,28 @@ func TestStatements(t *testing.T) {
 }
 
 func TestParams(t *testing.T) {
-	parsed, err := Parse("UPDATE t SET a = ? WHERE b = ? AND c IN (?, ?)")
+	parsed, err := Parse("UPDATE t SET a = $p1 WHERE b = $p2 AND c IN ($p3, $p4)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parsed.Params != 4 || parsed.NamedParams {
-		t.Errorf("Params = %d NamedParams = %v, want 4 false", parsed.Params, parsed.NamedParams)
+	if parsed.Params != 4 || !slices.Equal(parsed.ParamNames, []string{"p1", "p2", "p3", "p4"}) {
+		t.Errorf("Params = %d ParamNames = %v, want 4 [p1 p2 p3 p4]", parsed.Params, parsed.ParamNames)
 	}
 
-	named, err := Parse("SELECT * FROM t WHERE a = $a AND OPTIONAL (b = $b)")
+	named, err := Parse("SELECT * FROM t WHERE a = $b AND OPTIONAL (b = $a) AND c = $b")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if named.Params != 2 || !named.NamedParams {
-		t.Errorf("Params = %d NamedParams = %v, want 2 true", named.Params, named.NamedParams)
+	if named.Params != 3 || !slices.Equal(named.ParamNames, []string{"b", "a"}) {
+		t.Errorf("Params = %d ParamNames = %v, want 3 [b a]", named.Params, named.ParamNames)
+	}
+
+	unparsed, err := Parse("PAUSE JOB $id || $suffix || $id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(unparsed.ParamNames, []string{"id", "suffix"}) {
+		t.Errorf("ParamNames of PAUSE JOB = %v, want [id suffix]", unparsed.ParamNames)
 	}
 
 	for _, bad := range []string{
@@ -148,6 +157,9 @@ func TestParams(t *testing.T) {
 		"SELECT * FROM t WHERE OPTIONAL (OPTIONAL (a = $a))",
 		"SELECT * FROM t ORDER BY SWITCH ? WHEN 'a' THEN id END",
 		"SELECT * FROM t ORDER BY SWITCH $s WHEN 'a' THEN id ELSE id DESC END",
+		"SELECT * FROM t WHERE a = ?",
+		"UPDATE t SET a = ? WHERE b = $b",
+		"PAUSE JOB ?",
 	} {
 		if _, err := Parse(bad); err == nil || err.Reason().Reason() != "SQL_SYNTAX" {
 			t.Errorf("Parse(%q) = %v, want SQL_SYNTAX", bad, err)
@@ -156,7 +168,7 @@ func TestParams(t *testing.T) {
 }
 
 func TestPositions(t *testing.T) {
-	const sql = "SELECT a + ? FROM s.t WHERE \"b\" = 'x'"
+	const sql = "SELECT a + $p1 FROM s.t WHERE \"b\" = 'x'"
 	parsed, err := Parse(sql)
 	if err != nil {
 		t.Fatal(err)
@@ -170,8 +182,8 @@ func TestPositions(t *testing.T) {
 		want string
 	}{
 		{q, "SELECT"},
-		{add, "a + ?"},
-		{add.Steps[0].Y, "?"},
+		{add, "a + $p1"},
+		{add.Steps[0].Y, "$p1"},
 		{s.From.First, "s.t"},
 		{where.L, `"b"`},
 		{where.R, "'x'"},
@@ -255,7 +267,7 @@ func TestStatementErrors(t *testing.T) {
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id), LINK array (id) TO t)", 49, "expected the name of a link, found a reserved word"},
 		{"CREATE TABLE t (id INT64, PRIMARY KEY (id), LINK parent (offset) TO t)", 57, "expected the name of a column, found a reserved word"},
 		{"SELECT * FROM unnest(a) AS u(x INT64, y)", 39, "the columns of unnest have types, all of them or none"},
-		{"SELECT * FROM unnest(?) AS u(a INT64), unnest(a)", 37, "expected the end of the statement, found ','"},
+		{"SELECT * FROM unnest($p1) AS u(a INT64), unnest(a)", 39, "expected the end of the statement, found ','"},
 		{"SELECT * FROM t, unnest(t.a) AS u(x)", 33, "expected the end of the statement, found '('"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a)) TENANT KEY (a) SHARED", 57, "expected the end of the statement, found a name"},
 		{"CREATE TABLE t (a INT64, PRIMARY KEY (a)) WITH (max_age = '7 days')", 42, "expected the end of the statement, found a reserved word"},
@@ -320,11 +332,11 @@ func TestStatementKinds(t *testing.T) {
 		{"UPDATE t SET a = 1", statements.Update},
 		{"DELETE FROM t", statements.Delete},
 		{"TRUNCATE TABLE t", statements.TruncateTable},
-		{"EMIT INTO s TYPE 'a' PAYLOAD ?", statements.Emit},
-		{"CANCEL ?", statements.Cancel},
-		{"ACK ?", statements.Ack},
-		{"NAK ? DELAY INTERVAL '10 minutes'", statements.Nak},
-		{"TERM ? REASON 'invalid order'", statements.Term},
+		{"EMIT INTO s TYPE 'a' PAYLOAD $p1", statements.Emit},
+		{"CANCEL $p1", statements.Cancel},
+		{"ACK $p1", statements.Ack},
+		{"NAK $p1 DELAY INTERVAL '10 minutes'", statements.Nak},
+		{"TERM $p1 REASON 'invalid order'", statements.Term},
 		{"REDRIVE CONSUMER w", statements.RedriveConsumer},
 		{"DELETE FROM dead_letters(w)", statements.DeleteFromDeadLetters},
 		{"DELETE FROM DEAD_LETTERS(w)", statements.DeleteFromDeadLetters},
@@ -360,12 +372,13 @@ func TestStatementKinds(t *testing.T) {
 		{"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (jwks_url = 'x')", statements.CreateTokenIssuer},
 		{"ALTER TOKEN ISSUER company_auth SET (audience = 'x')", statements.AlterTokenIssuer},
 		{"DROP TOKEN ISSUER IF EXISTS company_auth", statements.DropTokenIssuer},
-		{"PAUSE JOB ?", statements.PauseJob},
-		{"RESUME JOB ?", statements.ResumeJob},
-		{"KILL JOB ?", statements.KillJob},
+		{"START JOB UPDATE t SET a = 1", statements.StartJob},
+		{"PAUSE JOB $p1", statements.PauseJob},
+		{"RESUME JOB $p1", statements.ResumeJob},
+		{"KILL JOB $p1", statements.KillJob},
 		{"PAUSE CONSUMER c", statements.PauseConsumer},
 		{"RESUME CONSUMER c", statements.ResumeConsumer},
-		{"KILL QUERY ?", statements.KillQuery},
+		{"KILL QUERY $p1", statements.KillQuery},
 		{"ALTER CLUSTER FINALIZE UPGRADE", statements.AlterCluster},
 		{"BEGIN FOR TENANT 'tenant_42'", statements.Begin},
 		{"commit", statements.Commit},
@@ -395,7 +408,7 @@ func TestStatementKinds(t *testing.T) {
 // begins at the offset that Pos returns.
 func TestNodePositions(t *testing.T) {
 	for _, sql := range []string{
-		"1", "DATE '2026-01-15'", "?", "a.b", "-a", "NOT a", "a + b", "a AND b", "a IS NULL",
+		"1", "DATE '2026-01-15'", "$p1", "a.b", "-a", "NOT a", "a + b", "a AND b", "a IS NULL",
 		"a BETWEEN 1 AND 2", "a IN (1)", "a LIKE 'x'", "CASE WHEN a THEN b END", "CAST(a AS INT64)",
 		"f(a)", "EXISTS (SELECT 1)", "(SELECT 1)", "ARRAY[1]", "a[1]", "STRUCT(1)", "MAP[1 => 2]",
 	} {

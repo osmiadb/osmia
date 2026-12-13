@@ -65,7 +65,7 @@ const (
 
 // flipSetupStep returns the insert of the row of flipTable.
 func flipSetupStep() Step {
-	return Step{SQL: "INSERT INTO " + flipTable + " (id, v) VALUES (1, ?)", Params: []Value{StringValue(flipValue)}}
+	return Step{SQL: "INSERT INTO " + flipTable + " (id, v) VALUES (1, $p1)", Params: []Value{StringValue(flipValue)}}
 }
 
 // flipFinalRead returns the Query of the row of flipTable.

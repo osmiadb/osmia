@@ -1,0 +1,155 @@
+package queryprocessor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+)
+
+// StartJob registers the job of the statement sql, START JOB [CROSS TENANT]
+// <statement>, with the named parameters params and the tenant ID tn, or
+// with none for the zero ID.
+//
+// The first keywords of the statement and tn alone decide the shard that
+// registers the job, with no read of the catalog: the Meta Shard for START
+// JOB ALTER TABLE and START JOB CROSS TENANT, which a request with a tenant
+// ID cannot send, the shard of the tenant for another statement with a
+// tenant ID, and the Global Shard for one without. That shard checks the
+// statement and its parameters on its last committed state, as a statement
+// of a transaction binds. This server runs no job, so a statement that
+// passes the checks fails with UNIMPLEMENTED.
+func (p *Processor) StartJob(ctx context.Context, tn tenant.ID, sql string, params ParamMap) error {
+	parsed, err := parse(sql, statements.RpcStartJob, tn, params)
+	if err != nil {
+		return err
+	}
+	j, ok := parsed.Statement.(*syntax.StartJob)
+	if !ok {
+		return fmt.Errorf("the statement of the class of START JOB is a %s", parsed.Statement.Kind().Name())
+	}
+	meta := metaJob(j)
+	var target Shard
+	targetShard := shardmap.GlobalID
+	switch id, ok := tn.Get(); {
+	case meta:
+		targetShard = shardmap.MetaID
+		if p.multiShard {
+			target = p.router.Meta()
+		}
+	case ok:
+		sh, err := p.router.ShardForTenant(id)
+		if err != nil {
+			return err
+		}
+		target, targetShard = sh, sh.ID()
+	case p.multiShard:
+		target = p.router.Global()
+	}
+	req := newRequest(ctx, tn)
+	if sp, ok := target.(ShardProcessor); ok && sp.Processor() != p {
+		return sp.Processor().checkJob(ctx, req, parsed, params, targetShard)
+	}
+	return p.checkJob(ctx, req, parsed, params, targetShard)
+}
+
+// metaJob reports whether the Meta Shard registers the job of j.
+func metaJob(j *syntax.StartJob) bool {
+	return j.CrossTenant || j.Statement.Kind() == statements.AlterTable
+}
+
+// startJobOf returns the START JOB of s, which is START JOB or EXPLAIN START
+// JOB, or nil for another statement.
+func startJobOf(s syntax.Statement) *syntax.StartJob {
+	if e, ok := s.(*syntax.Explain); ok {
+		s = e.Statement
+	}
+	j, _ := s.(*syntax.StartJob)
+	return j
+}
+
+// checkJobRequest checks the request of START JOB j, whose parameters have
+// the names names, with the tenant ID tn and the named parameters params.
+// A request with a tenant ID cannot send a job that the Meta Shard
+// registers.
+func checkJobRequest(j *syntax.StartJob, names []string, tn tenant.ID, params ParamMap) error {
+	if _, ok := tn.Get(); ok && metaJob(j) {
+		return dberr.New(reasons.InvalidRequest, "a request with a tenant ID cannot send START JOB ALTER TABLE or START JOB CROSS TENANT, whose job the Meta Shard registers; send it without a tenant ID")
+	}
+	return checkParamNames(params, names)
+}
+
+// checkJob binds the parsed statement of START JOB with the named
+// parameters params on the last committed state of the shard targetShard,
+// whose processor p is. It fails with the error of the bind, or with
+// UNIMPLEMENTED when the statement binds.
+func (p *Processor) checkJob(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, targetShard string) error {
+	if err := p.begin(kindQuery); err != nil {
+		return err
+	}
+	defer p.end(kindQuery)
+	if err := p.catchUpCatalog(ctx, targetShard); err != nil {
+		return err
+	}
+	s, err := p.confirmedSnapshot(ctx, 0)
+	if err != nil {
+		return err
+	}
+	q := &queryRead{snapshot: s, view: s.View}
+	q.acct = req.Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
+	_, _, err = prepare(q, parsed, params, false, false)
+	if err == nil {
+		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
+	}
+	if cerr := q.close(); cerr != nil {
+		return errors.Join(err, cerr)
+	}
+	return err
+}
+
+// ControlJob changes the state of a job with the statement sql of the class
+// of job control, such as PAUSE JOB, with the named parameters params and
+// the tenant ID tn, or with none for the zero ID. tn alone decides the shard
+// of the job, with no read of the catalog: the shard of the tenant for a
+// job of one tenant, and the Meta Shard and the Global Shard for any other
+// job. This server runs no job, so a statement whose parameters pass the
+// checks fails with UNIMPLEMENTED.
+func (p *Processor) ControlJob(tn tenant.ID, sql string, params ParamMap) error {
+	parsed, err := parse(sql, statements.RpcControlJob, tn, params)
+	if err != nil {
+		return err
+	}
+	if err := checkParamNames(params, parsed.ParamNames); err != nil {
+		return err
+	}
+	if id, ok := tn.Get(); ok {
+		if _, err := p.router.ShardForTenant(id); err != nil {
+			return err
+		}
+	}
+	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as PAUSE JOB
+	return dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
+}
+
+// Control runs the statement sql of operational control, such as PAUSE
+// CONSUMER, with the named parameters params. A request of Control has no
+// tenant ID. This server runs no statement of operational control, so a
+// statement whose parameters pass the checks fails with UNIMPLEMENTED.
+func (p *Processor) Control(sql string, params ParamMap) error {
+	parsed, err := parse(sql, statements.RpcControl, tenant.ID{}, params)
+	if err != nil {
+		return err
+	}
+	if err := checkParamNames(params, parsed.ParamNames); err != nil {
+		return err
+	}
+	//msgcheck:allow the name of the kind is a constant of the list of the statements, such as PAUSE CONSUMER
+	return dberr.New(reasons.Unimplemented, "this server does not run "+parsed.Statement.Kind().Name())
+}

@@ -18,7 +18,7 @@ const createCounters = "CREATE TABLE counters (tenant_id STRING, name STRING, va
 
 // upsertCounter adds excluded.value to the counter of its name, or inserts
 // the counter, and returns its value.
-const upsertCounter = "INSERT INTO counters (tenant_id, name, value) VALUES (?, ?, 1) ON CONFLICT (name) DO UPDATE SET value = counters.value + excluded.value RETURNING value"
+const upsertCounter = "INSERT INTO counters (tenant_id, name, value) VALUES ($p1, $p2, 1) ON CONFLICT (name) DO UPDATE SET value = counters.value + excluded.value RETURNING value"
 
 var (
 	valueColumn   = []*osmiav1.Column{{Name: "value", Type: "INT64"}}
@@ -108,7 +108,7 @@ func TestAnUpsertFindsTheRowOfAUniqueConstraint(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep("CREATE TABLE users (id INT64 AUTO_INCREMENT, email Nullable(STRING), name STRING, logins INT64, PRIMARY KEY (id), UNIQUE (email))"))
-			const login = "INSERT INTO users (email, name, logins) VALUES (?, ?, 1) ON CONFLICT (email) DO UPDATE SET logins = users.logins + 1, name = excluded.name RETURNING id, name, logins"
+			const login = "INSERT INTO users (email, name, logins) VALUES ($p1, $p2, 1) ON CONFLICT (email) DO UPDATE SET logins = users.logins + 1, name = excluded.name RETURNING id, name, logins"
 			columns := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}, {Name: "logins", Type: "INT64"}}
 			user := func(id int64, name string, logins int64) *osmiav1.Row {
 				return values(int64Value(id), stringValue(name), int64Value(logins))

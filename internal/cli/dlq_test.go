@@ -31,7 +31,7 @@ type dlqCall struct {
 	sql    string
 	tenant string
 	tag    string
-	params []*osmiav1.Value
+	params map[string]*osmiav1.Value
 }
 
 // fakeDLQ is a server that answers the summary Query with rows, and each
@@ -58,7 +58,7 @@ func (f *fakeDLQ) Query(_ context.Context, req *osmiav1.QueryRequest, stream osm
 }
 
 func (f *fakeDLQ) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
-	st := req.GetStatements()[0]
+	st := req.GetSteps()[0]
 	f.mu.Lock()
 	f.calls = append(f.calls, dlqCall{rpc: "ExecuteTx", sql: st.GetSql(), tenant: req.GetTenant(), tag: req.GetTag(), params: st.GetParams()})
 	f.execs++
@@ -176,7 +176,7 @@ func TestDLQRefusesWrongArgumentsBeforeItSends(t *testing.T) {
 		{"dlq", "redrive", "w", "--yes", "--where", "type = 'a') OR (true"},
 		{"dlq", "redrive", "w", "--yes", "--where", ""},
 		{"dlq", "redrive", "w", "--yes", "--where", "type = ?"},
-		{"dlq", "delete", "w", "--dry-run", "--where", "type IN (SELECT ?)"},
+		{"dlq", "delete", "w", "--dry-run", "--where", "type IN (SELECT $p1)"},
 		{"dlq", "delete", "w", "--yes", "--limit", "0"},
 		{"dlq", "delete", "w", "--yes", "--limit", "-1"},
 		{"dlq", "delete", "w", "--yes", "--limit", "x"},
@@ -288,12 +288,12 @@ func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 		t.Fatalf("the chunks are %v, want %v", got, want)
 	}
 	for _, c := range f.calls[1:] {
-		wantSQL := "DELETE FROM dead_letters(w\n) WHERE dead_lettered_at <= ? AND (type = 'x'\n) LIMIT "
+		wantSQL := "DELETE FROM dead_letters(w\n) WHERE dead_lettered_at <= $cutoff AND (type = 'x'\n) LIMIT "
 		if !strings.HasPrefix(c.sql, wantSQL) || c.tag != "ops" || len(c.params) != 1 {
 			t.Fatalf("the chunk %+v is not %q with the tag and one parameter", c, wantSQL)
 		}
 		want := map[string]int64{"": 15, "acme": 20, "beta": 30}[c.tenant]
-		if got := c.params[0].GetTimestampValue().GetSeconds(); got != want {
+		if got := c.params["cutoff"].GetTimestampValue().GetSeconds(); got != want {
 			t.Errorf("the chunk of the tenant %q has the cutoff %d, want %d", c.tenant, got, want)
 		}
 	}
@@ -307,7 +307,7 @@ func TestDLQRunSendsBoundedChunksForEachTenant(t *testing.T) {
 	if got, want := f.execCalls(t), []string{":1000", ":1000", ":500", "acme:3", "beta:97"}; !slices.Equal(got, want) {
 		t.Fatalf("with --limit 2600, the chunks are %v, want %v", got, want)
 	}
-	if c := f.calls[1]; c.sql != "REDRIVE CONSUMER w\nWHERE dead_lettered_at <= ? LIMIT 1000" {
+	if c := f.calls[1]; c.sql != "REDRIVE CONSUMER w\nWHERE dead_lettered_at <= $cutoff LIMIT 1000" {
 		t.Errorf("the REDRIVE chunk is %q", c.sql)
 	}
 }

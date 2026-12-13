@@ -104,8 +104,8 @@ func TestOpsRefusesAHistoryThatTheHarnessDoesNotRecord(t *testing.T) {
 // transactionHistory has a Transaction of worker 0 that sends two
 // statements and commits, while a batch of worker 1 runs.
 func transactionHistory() []harness.Event {
-	read := harness.Step{SQL: "SELECT * FROM t0 WHERE k >= ? AND k < ?", Params: []harness.Value{harness.Int64Value(1), harness.Int64Value(2)}}
-	insert := harness.Step{SQL: "INSERT INTO marker (id) VALUES (?)", Params: []harness.Value{harness.Int64Value(7)}}
+	read := harness.Step{SQL: "SELECT * FROM t0 WHERE k >= $p1 AND k < $p2", Params: []harness.Value{harness.Int64Value(1), harness.Int64Value(2)}}
+	insert := harness.Step{SQL: "INSERT INTO marker (id) VALUES ($p1)", Params: []harness.Value{harness.Int64Value(7)}}
 	result := harness.StepResult{Columns: []harness.Column{{Name: "k", Type: "INT64"}}, Rows: [][]harness.Value{{harness.Int64Value(1)}}}
 	return []harness.Event{
 		{Index: 0, Op: 0, Worker: 0, Type: "invoke", Request: &harness.Request{Method: harness.MethodTransaction, EntryPoint: harness.EntryGRPC, Tenant: "a"}},

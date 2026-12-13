@@ -42,6 +42,17 @@ const (
 	// The RPC Control, which runs one statement of operational control
 	// outside a transaction.
 	Rpc_RPC_CONTROL Rpc = 4
+	// ExecuteCatalogTx
+	// The RPC ExecuteCatalogTx, which runs DDL and statements of
+	// authentication as one transaction of the catalog.
+	Rpc_RPC_EXECUTE_CATALOG_TX Rpc = 5
+	// StartJob
+	// The RPC StartJob, which registers one background job.
+	Rpc_RPC_START_JOB Rpc = 6
+	// ControlJob
+	// The RPC ControlJob, which changes the state of one job outside a
+	// transaction.
+	Rpc_RPC_CONTROL_JOB Rpc = 7
 )
 
 // Enum value maps for Rpc.
@@ -52,13 +63,19 @@ var (
 		2: "RPC_EXECUTE_TX",
 		3: "RPC_TRANSACTION",
 		4: "RPC_CONTROL",
+		5: "RPC_EXECUTE_CATALOG_TX",
+		6: "RPC_START_JOB",
+		7: "RPC_CONTROL_JOB",
 	}
 	Rpc_value = map[string]int32{
-		"RPC_UNSPECIFIED": 0,
-		"RPC_QUERY":       1,
-		"RPC_EXECUTE_TX":  2,
-		"RPC_TRANSACTION": 3,
-		"RPC_CONTROL":     4,
+		"RPC_UNSPECIFIED":        0,
+		"RPC_QUERY":              1,
+		"RPC_EXECUTE_TX":         2,
+		"RPC_TRANSACTION":        3,
+		"RPC_CONTROL":            4,
+		"RPC_EXECUTE_CATALOG_TX": 5,
+		"RPC_START_JOB":          6,
+		"RPC_CONTROL_JOB":        7,
 	}
 )
 
@@ -390,13 +407,16 @@ const file_osmia_defs_v1_statements_proto_rawDesc = "" +
 	"\x06result\x18\x03 \x01(\v2\x1e.osmia.defs.v1.StatementResultR\x06result\";\n" +
 	"\x0fStatementResult\x12\x14\n" +
 	"\x05count\x18\x01 \x01(\tR\x05count\x12\x12\n" +
-	"\x04rows\x18\x02 \x01(\tR\x04rows*c\n" +
+	"\x04rows\x18\x02 \x01(\tR\x04rows*\xa7\x01\n" +
 	"\x03Rpc\x12\x13\n" +
 	"\x0fRPC_UNSPECIFIED\x10\x00\x12\r\n" +
 	"\tRPC_QUERY\x10\x01\x12\x12\n" +
 	"\x0eRPC_EXECUTE_TX\x10\x02\x12\x13\n" +
 	"\x0fRPC_TRANSACTION\x10\x03\x12\x0f\n" +
-	"\vRPC_CONTROL\x10\x04B\xb6\x01\n" +
+	"\vRPC_CONTROL\x10\x04\x12\x1a\n" +
+	"\x16RPC_EXECUTE_CATALOG_TX\x10\x05\x12\x11\n" +
+	"\rRPC_START_JOB\x10\x06\x12\x13\n" +
+	"\x0fRPC_CONTROL_JOB\x10\aB\xb6\x01\n" +
 	"\x11com.osmia.defs.v1B\x0fStatementsProtoP\x01Z:github.com/osmiadb/osmia/internal/gen/osmia/defs/v1;defsv1\xa2\x02\x03ODX\xaa\x02\rOsmia.Defs.V1\xca\x02\rOsmia\\Defs\\V1\xe2\x02\x19Osmia\\Defs\\V1\\GPBMetadata\xea\x02\x0fOsmia::Defs::V1b\x06proto3"
 
 var (

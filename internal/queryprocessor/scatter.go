@@ -219,7 +219,9 @@ func planNeeds(p plan.Plan) shardNeeds {
 		}
 	}
 	if sel, ok := p.(*plan.Select); ok {
-		walk(sel.Root)
+		for _, r := range sel.Runs() {
+			walk(r.Root)
+		}
 	}
 	for _, sub := range plan.Subqueries(p) {
 		walk(sub)
@@ -233,14 +235,19 @@ func planNeeds(p plan.Plan) shardNeeds {
 // every shard that a read of every tenant opens, and the scan reads one.
 func pinnedStreamPage(p plan.Plan) bool {
 	sel, ok := p.(*plan.Select)
-	if !ok || sel.Page == nil {
+	if !ok {
 		return false
 	}
+	// The branches of ORDER BY SWITCH share FROM and WHERE, so the page of
+	// the first tells whether the read of each is pinned.
+	page := sel.Runs()[0].Page
 	switch {
-	case sel.Page.Stream != nil:
-		return sel.Page.Stream.Scan.Pinned
-	case sel.Page.DeadLetters != nil:
-		return sel.Page.DeadLetters.Scan.Pinned
+	case page == nil:
+		return false
+	case page.Stream != nil:
+		return page.Stream.Scan.Pinned
+	case page.DeadLetters != nil:
+		return page.DeadLetters.Scan.Pinned
 	}
 	return false
 }

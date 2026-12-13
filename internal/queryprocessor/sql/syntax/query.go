@@ -66,18 +66,24 @@ func (p *parser) clauses() *Query {
 		q.Unions = append(q.Unions, Union{At: at, All: p.acceptKeyword("ALL")})
 		q.Selects = append(q.Selects, p.selectCore())
 	}
-	if p.acceptKeyword("ORDER") {
-		p.expectKeyword("BY")
-		if isWord(p.peek(), "SWITCH") && (p.peekAt(1).kind == tParam || isWord(p.peekAt(2), "WHEN") || isWord(p.peekAt(2), "DEFAULT")) {
-			q.OrderSwitch = p.orderSwitch()
-		} else {
-			q.OrderBy = p.orderItems()
-		}
-	}
+	q.OrderBy, q.OrderSwitch = p.orderBy()
 	if p.acceptKeyword("LIMIT") {
 		q.Limit = p.expr()
 	}
 	return q
+}
+
+// orderBy parses [ORDER BY { <order_item>, ... | SWITCH ... }]: the items
+// of ORDER BY, or ORDER BY SWITCH. Both are nil without ORDER BY.
+func (p *parser) orderBy() ([]*OrderItem, *OrderSwitch) {
+	if !p.acceptKeyword("ORDER") {
+		return nil, nil
+	}
+	p.expectKeyword("BY")
+	if isWord(p.peek(), "SWITCH") && (p.peekAt(1).kind == tParam || isWord(p.peekAt(2), "WHEN") || isWord(p.peekAt(2), "DEFAULT")) {
+		return nil, p.orderSwitch()
+	}
+	return p.orderItems(), nil
 }
 
 // orderSwitch parses SWITCH $<param> [DEFAULT '<label>'] WHEN '<label>' THEN

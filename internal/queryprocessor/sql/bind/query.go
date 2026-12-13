@@ -138,38 +138,33 @@ func (s *OrderSwitch) Branch(env *Env) (int, error) {
 	return 0, dberr.New(reasons.InvalidValue, "the value of the parameter $"+s.Name+" of ORDER BY SWITCH is not the label of any of its WHEN branches; send one of the labels")
 }
 
-// bindSwitch binds ORDER BY SWITCH sw of the top-level query whose ORDER BY
-// reads sel. complete, when it is not nil, completes the order of each
-// branch. A switch with more than MaxSwitchBranches branches, a label that
-// breaks the rule of the names of objects, and a label of two branches fail
-// with INVALID_VALUE. A DEFAULT that names no branch fails with
-// INVALID_REQUEST. The parameter takes the type STRING. With DEFAULT, the
-// parameter controls an item of the omission mask, so a request can omit
-// it unless the statement also requires it elsewhere.
-func (b *binder) bindSwitch(sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) []SortKey) (*OrderSwitch, error) {
+// switchParam checks the branches of ORDER BY SWITCH sw and binds its
+// parameter. The query binds the order of each branch later, with
+// switchOrders: the parameter takes its type before the bare parameters of
+// the items of the query, which can be the same parameter, and the order of
+// a branch reads the items. A switch with more than MaxSwitchBranches
+// branches, a label that breaks the rule of the names of objects, and a
+// label of two branches fail with INVALID_VALUE. A DEFAULT that names no
+// branch fails with INVALID_REQUEST. The errors name a label by its offset:
+// a label is a literal of the statement. The parameter takes the type
+// STRING. With DEFAULT, the parameter controls an item of the omission mask,
+// so a request can omit it unless the statement also requires it elsewhere.
+func (b *binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 	if len(sw.Branches) > MaxSwitchBranches {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY SWITCH has %d WHEN branches, more than the limit of %d", len(sw.Branches), MaxSwitchBranches))
 	}
-	out := &OrderSwitch{Name: sw.Param.Name}
+	out := &OrderSwitch{Name: sw.Param.Name, Branches: make([]SwitchBranch, len(sw.Branches))}
 	labels := make(map[string]int, len(sw.Branches))
 	for i, w := range sw.Branches {
 		label := w.Label.Text
-		if err := types.CheckName("ORDER BY SWITCH label", label); err != nil {
-			return nil, err
+		if types.CheckName("ORDER BY SWITCH label", label) != nil {
+			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the label of the WHEN branch at offset %d of ORDER BY SWITCH is not 1 to %d bytes of lowercase letters, digits, and _ that begin with a letter or _", w.Label.At, types.NameMaxBytes))
 		}
-		if _, dup := labels[label]; dup {
-			//msgcheck:allow the label follows the rule of the names of objects, which an error can hold
-			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the label %q of ORDER BY SWITCH is the label of two WHEN branches; give each branch its own label", label))
+		if j, dup := labels[label]; dup {
+			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the WHEN branches at offsets %d and %d of ORDER BY SWITCH have the same label; give each branch its own label", sw.Branches[j].Label.At, w.Label.At))
 		}
 		labels[label] = i
-		order, err := b.orderBy(w.OrderBy, sel)
-		if err != nil {
-			return nil, err
-		}
-		if complete != nil {
-			order = complete(order)
-		}
-		out.Branches = append(out.Branches, SwitchBranch{Label: label, Order: order})
+		out.Branches[i].Label = label
 	}
 	bindParam := func() (err error) {
 		out.Param, err = b.compileParam(sw.Param, expect{t: types.Of(types.String)})
@@ -183,13 +178,29 @@ func (b *binder) bindSwitch(sw *syntax.OrderSwitch, sel selectPart, complete fun
 	}
 	d, ok := labels[sw.Default.Text]
 	if !ok {
-		//msgcheck:allow the label is a literal of the statement that follows the rule of the names of objects
-		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT label %q of ORDER BY SWITCH is the label of no WHEN branch; name one of its labels", sw.Default.Text))
+		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT label at offset %d of ORDER BY SWITCH is the label of no WHEN branch; name one of its labels", sw.Default.At))
 	}
 	out.Default = d
 	var err error
 	out.Item, err = b.inOptional(sw.At, bindParam)
 	return out, err
+}
+
+// switchOrders binds the order of each branch of ORDER BY SWITCH sw into
+// out, which switchParam gave, for the top-level query whose ORDER BY reads
+// sel. complete, when it is not nil, completes the order of each branch.
+func (b *binder) switchOrders(out *OrderSwitch, sw *syntax.OrderSwitch, sel selectPart, complete func([]SortKey) []SortKey) error {
+	for i, w := range sw.Branches {
+		order, err := b.orderBy(w.OrderBy, sel)
+		if err != nil {
+			return err
+		}
+		if complete != nil {
+			order = complete(order)
+		}
+		out.Branches[i].Order = order
+	}
+	return nil
 }
 
 // topOnlySwitch returns the error of ORDER BY SWITCH outside the top-level
@@ -219,6 +230,11 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		return nil, err
 	}
 	out := sel.query
+	if q.OrderSwitch != nil {
+		if out.Switch, err = b.switchParam(q.OrderSwitch); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.resolveOwnDeferred(sc.level, out); err != nil {
 		return nil, err
 	}
@@ -259,7 +275,7 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 	baseRel := sel.sc.relations[0]
 	complete := func(order []SortKey) []SortKey { return completeOrder(order, unique, baseRel) }
 	if q.OrderSwitch != nil {
-		if out.Switch, err = b.bindSwitch(q.OrderSwitch, sel, complete); err != nil {
+		if err := b.switchOrders(out.Switch, q.OrderSwitch, sel, complete); err != nil {
 			return nil, err
 		}
 		return &Select{Query: *out, Paginated: true}, nil
@@ -439,12 +455,16 @@ func (b *binder) bindQueryAt(q *syntax.Query, sc *scope, top bool) (*Query, erro
 	if out.Limit, err = b.count(q.Limit); err != nil {
 		return nil, err
 	}
+	if q.OrderSwitch != nil {
+		if out.Switch, err = b.switchParam(q.OrderSwitch); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.resolveOwnDeferred(sc.level, out); err != nil {
 		return nil, err
 	}
 	if q.OrderSwitch != nil {
-		out.Switch, err = b.bindSwitch(q.OrderSwitch, sel, nil)
-		return out, err
+		return out, b.switchOrders(out.Switch, q.OrderSwitch, sel, nil)
 	}
 	if out.Order, err = b.orderBy(q.OrderBy, sel); err != nil {
 		return nil, err

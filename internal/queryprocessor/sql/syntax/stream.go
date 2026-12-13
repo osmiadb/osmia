@@ -84,11 +84,13 @@ type Emit struct {
 	// Visibility is nil when the statement has neither VISIBLE AT nor
 	// VISIBLE AFTER.
 	Visibility *Visibility
-	// From is nil when the statement has no FROM. Where and OrderBy are
-	// nil when the statement does not have them; they come only with From.
-	From    *From
-	Where   Expr
-	OrderBy []*OrderItem
+	// From is nil when the statement has no FROM. Where, OrderBy, and
+	// OrderSwitch are nil when the statement does not have them; they come
+	// only with From.
+	From        *From
+	Where       Expr
+	OrderBy     []*OrderItem
+	OrderSwitch *OrderSwitch
 	// Returning is nil when the statement has no RETURNING.
 	Returning []*SelectItem
 }
@@ -365,10 +367,7 @@ func (p *parser) emit() *Emit {
 		if p.acceptKeyword("WHERE") {
 			e.Where = p.topCondition()
 		}
-		if p.acceptKeyword("ORDER") {
-			p.expectKeyword("BY")
-			e.OrderBy = p.orderItems()
-		}
+		e.OrderBy, e.OrderSwitch = p.orderBy()
 	}
 	e.Returning = p.returning()
 	items := 0

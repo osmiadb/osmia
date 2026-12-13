@@ -155,3 +155,52 @@ func TestAPaginatedSwitchCompletesEachBranch(t *testing.T) {
 		}
 	}
 }
+
+// The parameter of ORDER BY SWITCH takes the type STRING before the bare
+// parameters of the items of the query, so an item can be the same bare
+// parameter, and a branch can sort by the alias of that item. The errors of
+// the labels name each label by its offset, and do not hold it.
+func TestTheParameterOfASwitchTypesABareItem(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, sql := range []string{
+		"SELECT $s AS x FROM t ORDER BY SWITCH $s WHEN 'a' THEN id END",
+		"SELECT $s AS x FROM t ORDER BY SWITCH $s WHEN 'a' THEN x END",
+		"SELECT id, $s AS x FROM t ORDER BY SWITCH $s DEFAULT 'a' WHEN 'a' THEN x, id WHEN 'b' THEN id DESC END",
+	} {
+		for _, paginated := range []bool{false, true} {
+			p, perr := syntax.Parse(sql)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			b, err := Bind(p, Catalog{Uses: c, Reads: c}, Request{Paginated: paginated})
+			if err != nil {
+				t.Errorf("bind %s with Paginated %v: %v", sql, paginated, err)
+				continue
+			}
+			sel := b.Statement.(*Select)
+			if col := sel.Columns[len(sel.Columns)-1]; col.Type.Kind() != types.String {
+				t.Errorf("bind %s with Paginated %v: the item $s has the type %s, want STRING", sql, paginated, col.Type)
+			}
+		}
+	}
+	for _, tc := range []struct{ sql, secret string }{
+		{"SELECT id FROM t ORDER BY SWITCH $s WHEN 'Secret_x' THEN id END", "Secret_x"},
+		{"SELECT id FROM t ORDER BY SWITCH $s WHEN 'secret_x' THEN id WHEN 'secret_x' THEN name END", "secret_x"},
+		{"SELECT id FROM t ORDER BY SWITCH $s DEFAULT 'secret_x' WHEN 'a' THEN id END", "secret_x"},
+	} {
+		if _, err := bindIn(t, tc.sql, c, c); err == nil || strings.Contains(err.Error(), tc.secret) {
+			t.Errorf("bind %s: %v, want an error without the label", tc.sql, err)
+		}
+	}
+}
+
+// An EMIT ... FROM with ORDER BY SWITCH parses, and fails with
+// INVALID_REQUEST in bind: the switch is only in the top-level query of a
+// SELECT.
+func TestAnEmitRejectsASwitch(t *testing.T) {
+	const sql = "EMIT INTO ev TYPE u.t PAYLOAD X'' FROM unnest($p1) AS u(t STRING) ORDER BY SWITCH $s WHEN 'a' THEN u.t END"
+	if _, err := bindEmit(t, sql); reasonOf(err) != reasons.InvalidRequest {
+		t.Errorf("bind %s: %v, want INVALID_REQUEST", sql, err)
+	}
+}

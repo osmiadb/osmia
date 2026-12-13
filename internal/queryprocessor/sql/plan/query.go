@@ -144,14 +144,6 @@ type SwitchBranchPlan struct {
 	Page  *PagePlan
 }
 
-// branches returns the branches of s, or nil for a nil s.
-func (s *SwitchPlan) branches() []SwitchBranchPlan {
-	if s == nil {
-		return nil
-	}
-	return s.Branches
-}
-
 // switchSelect builds the plan of a SELECT with ORDER BY SWITCH: the plan of
 // the query with the order of each branch.
 func switchSelect(s *bind.Select) *Select {

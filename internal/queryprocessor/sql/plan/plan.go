@@ -73,6 +73,20 @@ func (s *Select) Branch(i int) *Select {
 	return &Select{Subplans: s.Subplans, Columns: s.Columns, Root: br.Root, Page: br.Page}
 }
 
+// Runs returns the plans that a run of the SELECT s can take: s itself, or
+// the plan of each branch for a SELECT with ORDER BY SWITCH. Each has a Root,
+// and a Page when the SELECT is paginated.
+func (s *Select) Runs() []*Select {
+	if s.Switch == nil {
+		return []*Select{s}
+	}
+	out := make([]*Select, len(s.Switch.Branches))
+	for i := range out {
+		out[i] = s.Branch(i)
+	}
+	return out
+}
+
 // Subplans holds the plans of the subqueries of a statement, its paths, and
 // the nominal types and LINKs referenced directly by the statement.
 type Subplans struct {
@@ -343,6 +357,9 @@ type Read struct {
 	// top is true for the top-level read of the statement: the read whose
 	// order gives the rows of the base scan of its top-level query.
 	top bool
+	// path is true for a read of a path: a read of the rows of the target
+	// of a link that a path follows.
+	path bool
 }
 
 // PageOrder tells how the read of a paginated SELECT gives the rows of a
@@ -422,7 +439,7 @@ func Reads(p Plan) []Read {
 					// The first read of a hop reads the rows of the path,
 					// which an expression outside OPTIONAL can read too.
 					opt := sr.Optional && (i > 0 || hg.Path.Optional)
-					reads[i] = Read{ReadName: sr.ReadName(), Optional: opt || optional[s]}
+					reads[i] = Read{ReadName: sr.ReadName(), Optional: opt || optional[s], path: true}
 				}
 				hopByPath[hg.Path.Index] = reads
 			}
@@ -450,7 +467,7 @@ func Reads(p Plan) []Read {
 			continue
 		}
 		r := pathRead(path)
-		r.Optional = path.Optional
+		r.Optional, r.path = path.Optional, true
 		all = append(all, placed{read: r, at: path.At, path: path.First, hop: path.Hops})
 	}
 	slices.SortStableFunc(all, func(a, b placed) int {
@@ -536,11 +553,8 @@ func walkPlan(p Plan) *walk {
 	var w walk
 	switch p := p.(type) {
 	case *Select:
-		if p.Switch == nil {
-			w.node(p.Root)
-		}
-		for _, br := range p.Switch.branches() {
-			w.node(br.Root)
+		for _, r := range p.Runs() {
+			w.node(r.Root)
 		}
 	case *Insert:
 		if p.Source != nil {

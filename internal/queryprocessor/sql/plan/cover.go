@@ -25,12 +25,9 @@ func cover(p Plan) {
 	var roots []Node
 	switch p := p.(type) {
 	case *Select:
-		if p.Switch == nil && p.Page == nil {
-			roots = append(roots, p.Root)
-		}
-		for _, br := range p.Switch.branches() {
-			if br.Page == nil {
-				roots = append(roots, br.Root)
+		for _, r := range p.Runs() {
+			if r.Page == nil {
+				roots = append(roots, r.Root)
 			}
 		}
 	case *Insert:

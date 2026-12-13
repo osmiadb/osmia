@@ -102,7 +102,8 @@ func (w pageWalk) check(t *testing.T, what string, want []string) {
 // ORDER BY with seq after it, in the direction of its last item, forward
 // and backward. ORDER BY seq reads the events in the order of their keys,
 // and another ORDER BY reads them all for each page: the pages are the same.
-// A Query without a tenant ID that reads every tenant fails with
+// ORDER BY SWITCH pages in the order of the branch that it takes. A Query
+// without a tenant ID that reads every tenant fails with
 // INVALID_REQUEST, and so does its EXPLAIN. A page_token that is not one, or
 // that another query, other parameters, or another tenant gave, fails with
 // INVALID_VALUE.
@@ -148,6 +149,8 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 				{"", "SELECT type FROM ev WHERE tenant = $p1 ORDER BY seq", []*osmiav1.Value{stringValue("nobody")}, nil},
 				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY ordering_key", nil, []string{"n2", "n4", "n6", "n1", "n3", "n5", "n7"}},
 				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY ordering_key DESC", nil, []string{"n7", "n5", "n3", "n1", "n6", "n4", "n2"}},
+				{"", "SELECT type FROM ev WHERE tenant = 'acme' ORDER BY SWITCH $p1 WHEN 'up' THEN seq WHEN 'down' THEN seq DESC END", []*osmiav1.Value{stringValue("down")}, []string{"a5", "a4", "a3", "a2", "a1"}},
+				{"", "SELECT type FROM ev WHERE tenant IS NULL ORDER BY SWITCH $p1 WHEN 'seq' THEN seq WHEN 'key' THEN ordering_key END", []*osmiav1.Value{stringValue("key")}, []string{"n2", "n4", "n6", "n1", "n3", "n5", "n7"}},
 			} {
 				walkQuery(t, cl, q.tenant, q.sql, 2, q.params...).check(t, "Query of "+q.sql, q.want)
 			}

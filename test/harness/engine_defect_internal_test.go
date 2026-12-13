@@ -6,11 +6,15 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/events"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // The defects of the storage engine of the Table / State layer. Each breaks
@@ -63,6 +67,50 @@ func TestRunFaultsReportsAFlushThatDropsAnItem(t *testing.T) {
 // harness reports SE-2 when a view reads them.
 func TestRunFaultsReportsASnapshotThatReadsLaterBatches(t *testing.T) {
 	checkDefect(t, "snapshot_reads_later_batches", ofInvariant("SE-2"), processLoad)
+}
+
+// TestLiveMachineReportsSE2WhenCheckpointMatchesView checks that a view opened
+// at the same LSN as a checkpoint still observes later batches in its active
+// memtable, so CheckViews catches snapshot_reads_later_batches even when
+// checkpointEvery equals viewEvery.
+func TestLiveMachineReportsSE2WhenCheckpointMatchesView(t *testing.T) {
+	lm, err := openMachine(vfs.NewMem(), "state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := lm.Close(); err != nil {
+			t.Errorf("close the state machine: %v", err)
+		}
+	}()
+	testport.SetDefect("snapshot_reads_later_batches", true)
+	t.Cleanup(func() { testport.SetDefect("snapshot_reads_later_batches", false) })
+
+	live := &liveMachine{m: lm.Machine, every: viewEvery, hold: true}
+	var commits []Commit
+	for i := 1; i <= viewEvery+1; i++ {
+		lsn := logentry.LSN(i)
+		data, err := logentry.EncodeEntry(logentry.Entry{
+			LSN:        lsn,
+			LeaderTime: time.Unix(int64(i), 0),
+			Mutations:  []logentry.Mutation{logentry.TablePut{Key: []byte("k00"), Value: fmt.Appendf(nil, "v%d", i)}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := live.Apply(lsn, data); err != nil {
+			t.Fatalf("apply LSN %d: %v", lsn, err)
+		}
+		commits = append(commits, Commit{LSN: lsn, Data: data})
+	}
+	views, err := live.readViews()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vs := CheckViews(commits, views)
+	if !slices.ContainsFunc(vs, ofInvariant("SE-2").is) {
+		t.Fatalf("with every=%d and snapshot_reads_later_batches, CheckViews reported %v, want an SE-2 violation", viewEvery, vs)
+	}
 }
 
 // TestRunFaultsReportsAMergeThatKeepsAnOlderItem runs the setup of the load

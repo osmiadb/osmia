@@ -406,6 +406,18 @@ func (s *liveMachine) Apply(lsn logentry.LSN, data []byte) error {
 	if err := s.m.Apply(lsn, data); err != nil {
 		return err
 	}
+	// Run the checkpoint or flush before opening a view at the same LSN so that
+	// the new view pins the active memtable that later batches write to, rather
+	// than a memtable that the same-LSN flush freezes immediately.
+	if s.every > 0 && uint64(lsn)%uint64(s.every) == 0 {
+		if err := s.m.Checkpoint(); err != nil {
+			return err
+		}
+	} else if s.kvFlush != nil && uint64(lsn)%kvFlushEvery == 0 {
+		if err := s.kvFlush.Flush(); err != nil {
+			return err
+		}
+	}
 	if s.hold && uint64(lsn)%viewEvery == 0 {
 		v, err := s.m.Views().View()
 		if err != nil {
@@ -436,15 +448,6 @@ func (s *liveMachine) Apply(lsn logentry.LSN, data []byte) error {
 				s.anchor = s.views[0]
 				s.views = s.views[1:]
 			}
-		}
-	}
-	if s.every > 0 && uint64(lsn)%uint64(s.every) == 0 {
-		if err := s.m.Checkpoint(); err != nil {
-			return err
-		}
-	} else if s.kvFlush != nil && uint64(lsn)%kvFlushEvery == 0 {
-		if err := s.kvFlush.Flush(); err != nil {
-			return err
 		}
 	}
 	return nil

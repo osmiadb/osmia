@@ -21,25 +21,25 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 	if !bytes.Equal(sharedCtr, wantSharedCtr) {
 		t.Fatalf("shared RowIdCounterKey = %x, want %x", sharedCtr, wantSharedCtr)
 	}
-	tableID, kt, err := keyspace.DecodeRowIdCounterKey(sharedCtr, false)
+	tableID, kt, err := keyspace.DecodeRowIdCounterKey(sharedCtr, 0)
 	if err != nil || tableID != 7 || kt.HasTenant() {
 		t.Fatalf("DecodeRowIdCounterKey(shared) = %d, %v, %v", tableID, kt, err)
 	}
 
 	// TENANT KEY table row_id_counter.
-	tenantCtr := key(keyspace.RowIdCounterKey(7, keyspace.ForTenant("t1")))
+	tenantCtr := key(keyspace.RowIdCounterKey(7, keyspace.ForTenant(testTenantType, "t1")))
 	wantTenantCtr := bucketedTenantID(t, []byte{0x18, 0x07}, "t1")
 	if !bytes.Equal(tenantCtr, wantTenantCtr) {
 		t.Fatalf("tenant RowIdCounterKey = %x, want %x", tenantCtr, wantTenantCtr)
 	}
-	tableID, kt, err = keyspace.DecodeRowIdCounterKey(tenantCtr, true)
+	tableID, kt, err = keyspace.DecodeRowIdCounterKey(tenantCtr, testTenantType)
 	if id, ok := kt.ID(); err != nil || tableID != 7 || !ok || id != "t1" {
 		t.Fatalf("DecodeRowIdCounterKey(tenant) = %d, %q (%v), %v", tableID, id, ok, err)
 	}
-	if !span(keyspace.RowIdCounterSpan(7, keyspace.ForTenant("t1").Scope())).Contains(tenantCtr) {
+	if !span(keyspace.RowIdCounterSpan(7, keyspace.ForTenant(testTenantType, "t1").Scope())).Contains(tenantCtr) {
 		t.Fatalf("RowIdCounterSpan(t1) does not contain tenantCtr")
 	}
-	if span(keyspace.RowIdCounterSpan(7, keyspace.ForTenant("t2").Scope())).Contains(tenantCtr) {
+	if span(keyspace.RowIdCounterSpan(7, keyspace.ForTenant(testTenantType, "t2").Scope())).Contains(tenantCtr) {
 		t.Fatalf("RowIdCounterSpan(t2) contains t1 counter")
 	}
 	if !keyspace.RowIdCounterGroupSpan(7).Contains(tenantCtr) || keyspace.RowIdCounterGroupSpan(8).Contains(tenantCtr) {
@@ -54,14 +54,14 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 		hasTenant bool
 	}{
 		{"shared", keyspace.NoTenant(), false},
-		{"tenant", keyspace.ForTenant("acme"), true},
+		{"tenant", keyspace.ForTenant(testTenantType, "acme"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var prev []byte
 			s := span(keyspace.RowIdMapSpan(11, tc.tenant.Scope()))
 			g := keyspace.RowIdMapGroupSpan(11)
 			// DecodeRowIdMapPrefix must accept both the span start (no row ID) and full keys.
-			pTable, pTenant, pRest, err := keyspace.DecodeRowIdMapPrefix(s.Start, tc.hasTenant)
+			pTable, pTenant, pRest, err := keyspace.DecodeRowIdMapPrefix(s.Start, tc.tenant.TypeID())
 			if err != nil || pTable != 11 || pTenant != tc.tenant || len(pRest) != 0 {
 				t.Fatalf("DecodeRowIdMapPrefix(span.Start) = %d, %v, %x, %v", pTable, pTenant, pRest, err)
 			}
@@ -74,11 +74,11 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 					t.Fatalf("RowIdMapKey(%d) did not sort after previous key", rid)
 				}
 				prev = k
-				gotTable, gotTenant, gotRowID, err := keyspace.DecodeRowIdMapKey(k, tc.hasTenant)
+				gotTable, gotTenant, gotRowID, err := keyspace.DecodeRowIdMapKey(k, tc.tenant.TypeID())
 				if err != nil || gotTable != 11 || gotTenant != tc.tenant || gotRowID != rid {
 					t.Fatalf("DecodeRowIdMapKey(%d) = %d, %v, %d, %v", rid, gotTable, gotTenant, gotRowID, err)
 				}
-				pTable, pTenant, pRest, err = keyspace.DecodeRowIdMapPrefix(k, tc.hasTenant)
+				pTable, pTenant, pRest, err = keyspace.DecodeRowIdMapPrefix(k, tc.tenant.TypeID())
 				if err != nil || pTable != 11 || pTenant != tc.tenant || len(pRest) == 0 {
 					t.Fatalf("DecodeRowIdMapPrefix(full) = %d, %v, %x, %v", pTable, pTenant, pRest, err)
 				}
@@ -87,17 +87,17 @@ func TestRowIDCounterAndMapKeyRoundTrips(t *testing.T) {
 	}
 
 	// Corrupt row_id_counter and row_id_map keys are rejected.
-	if _, _, err := keyspace.DecodeRowIdCounterKey(append(sharedCtr, 0x00), false); err == nil {
+	if _, _, err := keyspace.DecodeRowIdCounterKey(append(sharedCtr, 0x00), 0); err == nil {
 		t.Fatal("DecodeRowIdCounterKey accepted trailing byte")
 	}
-	if _, _, _, err := keyspace.DecodeRowIdMapKey(span(keyspace.RowIdMapSpan(11, keyspace.NoTenant().Scope())).Start, false); err == nil {
+	if _, _, _, err := keyspace.DecodeRowIdMapKey(span(keyspace.RowIdMapSpan(11, keyspace.NoTenant().Scope())).Start, 0); err == nil {
 		t.Fatal("DecodeRowIdMapKey accepted key without row ID")
 	}
 	fullMap := key(keyspace.RowIdMapKey(11, keyspace.NoTenant(), 5))
-	if _, _, _, err := keyspace.DecodeRowIdMapKey(append(fullMap, 0x01), false); err == nil {
+	if _, _, _, err := keyspace.DecodeRowIdMapKey(append(fullMap, 0x01), 0); err == nil {
 		t.Fatal("DecodeRowIdMapKey accepted trailing byte")
 	}
-	if _, _, _, err := keyspace.DecodeRowIdMapPrefix(keys.TableRow.Tag(), false); err == nil {
+	if _, _, _, err := keyspace.DecodeRowIdMapPrefix(keys.TableRow.Tag(), 0); err == nil {
 		t.Fatal("DecodeRowIdMapPrefix accepted wrong tag")
 	}
 }
@@ -153,7 +153,7 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 		hasTenant bool
 	}{
 		{"shared", keyspace.NoTenant(), false},
-		{"tenant", keyspace.ForTenant("t1"), true},
+		{"tenant", keyspace.ForTenant(testTenantType, "t1"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fwdSpan := span(keyspace.BitmapForwardSpan(9, 3, tc.tenant))
@@ -178,7 +178,7 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 						t.Fatalf("forward key order violated: %x >= %x", prev, k)
 					}
 					prev = k
-					gotTable, gotIdx, gotTenant, gotVal, gotCID, err := keyspace.DecodeBitmapForwardKey(k, tc.hasTenant, keyspace.StringKind)
+					gotTable, gotIdx, gotTenant, gotVal, gotCID, err := keyspace.DecodeBitmapForwardKey(k, tc.tenant.TypeID(), keyspace.StringKind)
 					if err != nil || gotTable != 9 || gotIdx != 3 || gotTenant != tc.tenant || gotVal != v || gotCID != cid {
 						t.Fatalf("DecodeBitmapForwardKey = %d, %d, %v, %v, %d, %v", gotTable, gotIdx, gotTenant, gotVal, gotCID, err)
 					}
@@ -197,7 +197,7 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 					t.Fatalf("reverse key did not sort after forward keys")
 				}
 				prev = rk
-				gotTable, gotIdx, gotTenant, gotRID, err := keyspace.DecodeBitmapReverseKey(rk, tc.hasTenant)
+				gotTable, gotIdx, gotTenant, gotRID, err := keyspace.DecodeBitmapReverseKey(rk, tc.tenant.TypeID())
 				if err != nil || gotTable != 9 || gotIdx != 3 || gotTenant != tc.tenant || gotRID != rid {
 					t.Fatalf("DecodeBitmapReverseKey = %d, %d, %v, %d, %v", gotTable, gotIdx, gotTenant, gotRID, err)
 				}
@@ -206,14 +206,14 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 	}
 
 	// Range span checks: excludes NULL and reverse keys, obeys inclusive/exclusive bounds.
-	allNonNull := span(keyspace.BitmapForwardRangeSpan(9, 3, keyspace.ForTenant("t1"), nil, nil))
-	if !allNonNull.Contains(key(keyspace.BitmapForwardKey(9, 3, keyspace.ForTenant("t1"), keyspace.BitmapOf(keyspace.Int64(0)), 0))) {
+	allNonNull := span(keyspace.BitmapForwardRangeSpan(9, 3, keyspace.ForTenant(testTenantType, "t1"), nil, nil))
+	if !allNonNull.Contains(key(keyspace.BitmapForwardKey(9, 3, keyspace.ForTenant(testTenantType, "t1"), keyspace.BitmapOf(keyspace.Int64(0)), 0))) {
 		t.Fatal("BitmapForwardRangeSpan(nil, nil) missed non-NULL key")
 	}
-	if allNonNull.Contains(key(keyspace.BitmapForwardKey(9, 3, keyspace.ForTenant("t1"), keyspace.BitmapNull(), 0))) {
+	if allNonNull.Contains(key(keyspace.BitmapForwardKey(9, 3, keyspace.ForTenant(testTenantType, "t1"), keyspace.BitmapNull(), 0))) {
 		t.Fatal("BitmapForwardRangeSpan(nil, nil) included NULL key")
 	}
-	if allNonNull.Contains(key(keyspace.BitmapReverseKey(9, 3, keyspace.ForTenant("t1"), 1))) {
+	if allNonNull.Contains(key(keyspace.BitmapReverseKey(9, 3, keyspace.ForTenant(testTenantType, "t1"), 1))) {
 		t.Fatal("BitmapForwardRangeSpan(nil, nil) included reverse key")
 	}
 
@@ -239,16 +239,16 @@ func TestBitmapForwardAndReverseKeyRoundTrips(t *testing.T) {
 	}
 
 	// Cross-direction and malformed keys are rejected.
-	if _, _, _, _, _, err := keyspace.DecodeBitmapForwardKey(revKey, false, keyspace.Int64Kind); err == nil {
+	if _, _, _, _, _, err := keyspace.DecodeBitmapForwardKey(revKey, 0, keyspace.Int64Kind); err == nil {
 		t.Fatal("DecodeBitmapForwardKey accepted reverse key")
 	}
-	if _, _, _, _, err := keyspace.DecodeBitmapReverseKey(fwdInt, false); err == nil {
+	if _, _, _, _, err := keyspace.DecodeBitmapReverseKey(fwdInt, 0); err == nil {
 		t.Fatal("DecodeBitmapReverseKey accepted forward key")
 	}
-	if _, _, _, _, _, err := keyspace.DecodeBitmapForwardKey(append(fwdInt, 0x00), false, keyspace.Int64Kind); err == nil {
+	if _, _, _, _, _, err := keyspace.DecodeBitmapForwardKey(append(fwdInt, 0x00), 0, keyspace.Int64Kind); err == nil {
 		t.Fatal("DecodeBitmapForwardKey accepted trailing byte")
 	}
-	if _, _, _, _, err := keyspace.DecodeBitmapReverseKey(append(revKey, 0x00), false); err == nil {
+	if _, _, _, _, err := keyspace.DecodeBitmapReverseKey(append(revKey, 0x00), 0); err == nil {
 		t.Fatal("DecodeBitmapReverseKey accepted trailing byte")
 	}
 	if _, err := keyspace.BitmapForwardKeyEncoded(7, 2, keyspace.NoTenant(), nil, 0); err == nil {

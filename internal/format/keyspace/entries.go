@@ -186,11 +186,11 @@ func IndexEntryValuesSpan(tableID, indexID uint64, tenant Tenant, values []Entry
 }
 
 // DecodeIndexEntryKey reads a key of an entry of an index: the table ID,
-// the index ID, the tenant ID when hasTenant is true, a value for each of
+// the index ID, the tenant ID when tenantTypeID is not 0, a value for each of
 // columns, and the values of the primary key, one for each kind of pk. It
 // fails when the key does not have these parts, or has bytes after them.
-func DecodeIndexEntryKey(key []byte, hasTenant bool, columns []EntryColumn, pk []ValueKind) (tableID, indexID uint64, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
-	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, hasTenant)
+func DecodeIndexEntryKey(key []byte, tenantTypeID uint64, columns []EntryColumn, pk []ValueKind) (tableID, indexID uint64, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
+	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, 0, Tenant{}, nil, nil, err
 	}
@@ -225,8 +225,8 @@ func UniqueEntryValuesSpan(tableID, constraintID uint64, tenant Tenant, values [
 
 // DecodeUniqueEntryKey reads a key of an entry of a unique constraint, as
 // DecodeIndexEntryKey does for an index.
-func DecodeUniqueEntryKey(key []byte, hasTenant bool, columns []EntryColumn, pk []ValueKind) (tableID, constraintID uint64, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
-	tableID, constraintID, tenant, rest, err := DecodeUniqueEntryPrefix(key, hasTenant)
+func DecodeUniqueEntryKey(key []byte, tenantTypeID uint64, columns []EntryColumn, pk []ValueKind) (tableID, constraintID uint64, tenant Tenant, values []EntryValue, pkValues []Value, err error) {
+	tableID, constraintID, tenant, rest, err := DecodeUniqueEntryPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, 0, Tenant{}, nil, nil, err
 	}

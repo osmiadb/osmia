@@ -52,10 +52,10 @@ func TableSize(look catalog.Scan, acct *account.Statement, t *catalog.Table) (Si
 // rows of a tenant are next to each other. TenantSizes measures the entries
 // and the counters of a tenant when it reaches the end of its rows, and
 // holds nothing for the tenants before it.
-func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, id tenant.ID, fn func(id string, s Size) error) error {
+func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, id tenant.Key, fn func(id string, s Size) error) error {
 	scope := keyspace.AllTenants()
 	if s, ok := id.Get(); ok {
-		scope = keyspace.ForTenant(s).Scope()
+		scope = keyspace.ForTenant(id.TypeID(), s).Scope()
 	}
 	rows, err := keyspace.TableRowSpan(uint64(t.ID), scope)
 	if err != nil {
@@ -80,7 +80,7 @@ func TenantSizes(look catalog.Scan, acct *account.Statement, t *catalog.Table, i
 		return fn(s, size)
 	}
 	err = look(rows.Start, rows.End, func(key, value []byte) error {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, true)
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, tenant.BootstrapTypeID)
 		if err != nil {
 			return err
 		}

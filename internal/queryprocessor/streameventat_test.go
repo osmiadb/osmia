@@ -6,6 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // StreamEventAt of a MultiView reads the event on the shard of the tenant of
@@ -19,7 +20,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
 			Snapshot: sh.log.CommittedLSN(), Catalog: r.catalog,
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: stream, Event: logentry.StreamEvent{
-				Type: "e", HasTenant: tenant != "", Tenant: tenant, Payload: []byte(payload),
+				Type: "e", HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte(payload),
 			}}},
 		})
 		if err != nil || ans.Kind != commitrequest.Committed {
@@ -39,7 +40,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		}
 		return k
 	}
-	eventKey, err := keyspace.StreamBySeqKey(stream, keyspace.ForTenant(r.tA), 1)
+	eventKey, err := keyspace.StreamBySeqKey(stream, keyspace.ForTenant(tenant.BootstrapTypeID, r.tA), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +49,7 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 		key  []byte
 		want string
 	}{
-		{"a key of the state of a Consumer for a tenant", consumerKey(keyspace.ForTenant(r.tA)), "of a"},
+		{"a key of the state of a Consumer for a tenant", consumerKey(keyspace.ForTenant(tenant.BootstrapTypeID, r.tA)), "of a"},
 		{"a key of the state of a Consumer for no tenant", consumerKey(keyspace.NoTenant()), "of none"},
 		{"a key of the events of a tenant", eventKey, "of a"},
 	} {
@@ -61,7 +62,10 @@ func TestMultiViewReadsAnEventOnTheShardOfTheKey(t *testing.T) {
 			t.Fatalf("StreamEventAt with %s = %q, %v, want %q", tc.name, ev.Payload, err, tc.want)
 		}
 	}
-	if _, err := mv.StreamEventAt(stream, consumerKey(keyspace.ForTenant(r.tB)), 0); err == nil {
+	if _, err := mv.StreamEventAt(stream, consumerKey(keyspace.ForTenant(tenant.BootstrapTypeID, r.tB)), 0); err == nil {
 		t.Fatal("StreamEventAt on a shard with no such event returned no error")
 	}
 }
+
+// testTenantType is the tenant type of the tenants of the tests.
+const testTenantType = tenant.BootstrapTypeID

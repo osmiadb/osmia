@@ -44,7 +44,7 @@ func receiptOfKind(t *testing.T, kind keyspace.ReceiptKind, object uint64, tn st
 	t.Helper()
 	r := keyspace.Receipt{Kind: kind, ObjectID: object, EventID: [16]byte{1}, SeekEpoch: 1, Token: 7}
 	if tn != "" {
-		r.Tenant = keyspace.ForTenant(tn)
+		r.Tenant = keyspace.ForTenant(tenant.BootstrapTypeID, tn)
 	}
 	s, err := keyspace.EncodeReceipt(r)
 	if err != nil {
@@ -81,7 +81,7 @@ func rowCount(t *testing.T, l *Processor) uint64 {
 // index, and writes no row.
 func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 	l, w := settleEnv(t)
-	acme, err := tenant.Of(types.StringValue("acme"), "")
+	acme, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,35 +97,35 @@ func TestASettlementChecksItsPartsAndItsReceiptAtTheCommit(t *testing.T) {
 	const day = 24 * 60 * 60 * 1_000_000
 	for _, c := range []struct {
 		name string
-		tn   tenant.ID
+		tn   tenant.Key
 		st   Step
 		// want is the reason of the failure, at the statement when
 		// atStep, and at the commit otherwise.
 		want   reasons.Error
 		atStep bool
 	}{
-		{"an ACK of NULL", tenant.ID{}, step("ACK NULL"), reasons.InvalidValue, true},
-		{"a NAK of a NULL parameter", tenant.ID{}, step("NAK $p1", types.Null()), reasons.InvalidValue, true},
-		{"an ACK of a string that is no receipt", tenant.ID{}, step("ACK 'r'"), reasons.ReceiptInvalid, true},
-		{"an ACK of an empty string", tenant.ID{}, step("ACK ''"), reasons.ReceiptInvalid, true},
-		{"an ACK of the receipt of a scheduled event", tenant.ID{}, step("ACK $p1", str(scheduled)), reasons.ReceiptInvalid, true},
-		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.ID{}, step("ACK $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, w, ""))), reasons.ReceiptInvalid, true},
-		{"a CANCEL of the receipt of a delivery", tenant.ID{}, step("CANCEL $p1", str(none)), reasons.ReceiptInvalid, true},
-		{"an ACK of a delivery of a Consumer that does not exist", tenant.ID{}, step("ACK $p1", str(ofNoConsumer)), reasons.ReceiptInvalid, true},
-		{"an ACK of an event of a tenant with no tenant ID", tenant.ID{}, step("ACK $p1", str(ofAcme)), reasons.TenantMismatch, true},
+		{"an ACK of NULL", tenant.Key{}, step("ACK NULL"), reasons.InvalidValue, true},
+		{"a NAK of a NULL parameter", tenant.Key{}, step("NAK $p1", types.Null()), reasons.InvalidValue, true},
+		{"an ACK of a string that is no receipt", tenant.Key{}, step("ACK 'r'"), reasons.ReceiptInvalid, true},
+		{"an ACK of an empty string", tenant.Key{}, step("ACK ''"), reasons.ReceiptInvalid, true},
+		{"an ACK of the receipt of a scheduled event", tenant.Key{}, step("ACK $p1", str(scheduled)), reasons.ReceiptInvalid, true},
+		{"an ACK of a receipt of a scheduled event that names the Consumer", tenant.Key{}, step("ACK $p1", str(receiptOfKind(t, keyspace.ReceiptScheduled, w, ""))), reasons.ReceiptInvalid, true},
+		{"a CANCEL of the receipt of a delivery", tenant.Key{}, step("CANCEL $p1", str(none)), reasons.ReceiptInvalid, true},
+		{"an ACK of a delivery of a Consumer that does not exist", tenant.Key{}, step("ACK $p1", str(ofNoConsumer)), reasons.ReceiptInvalid, true},
+		{"an ACK of an event of a tenant with no tenant ID", tenant.Key{}, step("ACK $p1", str(ofAcme)), reasons.TenantMismatch, true},
 		{"an ACK of an event with no tenant with a tenant ID", acme, step("ACK $p1", str(none)), reasons.TenantMismatch, true},
 		{"an ACK of an event of another tenant", acme, step("ACK $p1", str(ofOther)), reasons.TenantMismatch, true},
-		{"a NAK with a DELAY of -1 microsecond", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, true},
-		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, true},
-		{"a TERM with a REASON of 1025 bytes", tenant.ID{}, step("TERM $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
-		{"a NAK with a REASON of 1025 bytes", tenant.ID{}, step("NAK $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
-		{"an ACK", tenant.ID{}, step("ACK $p1", str(none)), reasons.ReceiptInvalid, false},
+		{"a NAK with a DELAY of -1 microsecond", tenant.Key{}, step("NAK $p1 DELAY $p2", str(none), iv(-1)), reasons.InvalidValue, true},
+		{"a NAK with a DELAY of 24 hours and 1 microsecond", tenant.Key{}, step("NAK $p1 DELAY $p2", str(none), iv(day+1)), reasons.InvalidValue, true},
+		{"a TERM with a REASON of 1025 bytes", tenant.Key{}, step("TERM $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
+		{"a NAK with a REASON of 1025 bytes", tenant.Key{}, step("NAK $p1 REASON $p2", str(none), str(strings.Repeat("r", 1025))), reasons.InvalidValue, true},
+		{"an ACK", tenant.Key{}, step("ACK $p1", str(none)), reasons.ReceiptInvalid, false},
 		{"an ACK with the tenant of the receipt", acme, step("ACK $p1", str(ofAcme)), reasons.ReceiptInvalid, false},
-		{"a NAK with a DELAY of 0", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(0)), reasons.ReceiptInvalid, false},
-		{"a NAK with a DELAY of 24 hours", tenant.ID{}, step("NAK $p1 DELAY $p2", str(none), iv(day)), reasons.ReceiptInvalid, false},
-		{"a NAK with a NULL DELAY and REASON", tenant.ID{}, step("NAK $p1 DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, false},
-		{"a TERM with a REASON of 1024 bytes", tenant.ID{}, step("TERM $p1 REASON $p2", str(none), str(strings.Repeat("r", 1024))), reasons.ReceiptInvalid, false},
-		{"an ACK of a subquery", tenant.ID{}, step("ACK (SELECT CAST($p1 AS STRING))", str(none)), reasons.ReceiptInvalid, false},
+		{"a NAK with a DELAY of 0", tenant.Key{}, step("NAK $p1 DELAY $p2", str(none), iv(0)), reasons.ReceiptInvalid, false},
+		{"a NAK with a DELAY of 24 hours", tenant.Key{}, step("NAK $p1 DELAY $p2", str(none), iv(day)), reasons.ReceiptInvalid, false},
+		{"a NAK with a NULL DELAY and REASON", tenant.Key{}, step("NAK $p1 DELAY NULL REASON NULL", str(none)), reasons.ReceiptInvalid, false},
+		{"a TERM with a REASON of 1024 bytes", tenant.Key{}, step("TERM $p1 REASON $p2", str(none), str(strings.Repeat("r", 1024))), reasons.ReceiptInvalid, false},
+		{"an ACK of a subquery", tenant.Key{}, step("ACK (SELECT CAST($p1 AS STRING))", str(none)), reasons.ReceiptInvalid, false},
 	} {
 		write := step("INSERT INTO rows (id) VALUES (1)")
 		if _, ok := c.tn.Get(); ok {

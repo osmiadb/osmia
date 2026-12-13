@@ -91,7 +91,7 @@ func (m *mockPagedDB) Query(_ context.Context, req *osmiav1.QueryRequest, stream
 	m.mu.Lock()
 	m.queryCalls = append(m.queryCalls, queryCall{
 		sql:       strings.TrimSpace(req.GetSql()),
-		tenant:    req.GetTenant(),
+		tenant:    req.GetTenant().GetId(),
 		tag:       req.GetTag(),
 		pageSize:  req.GetPageSize(),
 		pageToken: req.GetPageToken(),
@@ -165,7 +165,7 @@ func (m *mockPagedDB) Transaction(_ context.Context, stream osmiav1connect.Datab
 		switch a := msg.GetAction().(type) {
 		case *osmiav1.TransactionRequest_Begin:
 			m.mu.Lock()
-			m.txBeginTenant = append(m.txBeginTenant, a.Begin.GetTenant())
+			m.txBeginTenant = append(m.txBeginTenant, a.Begin.GetTenant().GetId())
 			m.mu.Unlock()
 			if err := stream.Send(&osmiav1.TransactionResponse{Result: &osmiav1.TransactionResponse_Begun{Begun: &osmiav1.BeginTxResult{}}}); err != nil {
 				return err

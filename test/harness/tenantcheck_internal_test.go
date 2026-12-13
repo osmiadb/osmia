@@ -113,7 +113,7 @@ func tenantScript(t *testing.T) ([]Op, []Commit, State, Model) {
 // tableIDOf returns the ID of the table name after the commits.
 func tableIDOf(t *testing.T, commits []Commit, name string) catalog.ObjectID {
 	t.Helper()
-	id, _, _, err := keyspace.DecodeTableRowPrefix(rowSpanOf(t, commits, name).Start, false)
+	id, _, _, err := keyspace.DecodeTableRowPrefix(rowSpanOf(t, commits, name).Start, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func tableIDOf(t *testing.T, commits []Commit, name string) catalog.ObjectID {
 // the table name, after the commits.
 func tenantRowKey(t *testing.T, commits []Commit, name, tn string, k int64) []byte {
 	t.Helper()
-	key, err := keyspace.TableRowKey(uint64(tableIDOf(t, commits, name)), keyspace.ForTenant(tn), []keyspace.Value{keyspace.Int64(k)})
+	key, err := keyspace.TableRowKey(uint64(tableIDOf(t, commits, name)), keyspace.ForTenant(tenantType, tn), []keyspace.Value{keyspace.Int64(k)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestCheckTransactionsReportsNothingForAReadThatCanPrecedeThePurge(t *testin
 
 func TestCheckTransactionsReportsAPurgeThatTheEntryDoesNotDo(t *testing.T) {
 	ops, commits, _, _ := tenantScript(t)
-	span, err := keyspace.TableRowSpan(uint64(tableIDOf(t, commits, "tn0")), keyspace.ForTenant(tenantA).Scope())
+	span, err := keyspace.TableRowSpan(uint64(tableIDOf(t, commits, "tn0")), keyspace.ForTenant(tenantType, tenantA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,7 +407,7 @@ func TestCheckRemovedKeysReportsRowIDKeysLeftByPurge(t *testing.T) {
 	ins := commits[commitOf(t, commits, 2)]
 	purgeLSN := commits[commitOf(t, commits, 3)].LSN
 	tid := uint64(tableIDOf(t, commits, tbmTable))
-	kt := keyspace.ForTenant(tenantA)
+	kt := keyspace.ForTenant(tenantType, tenantA)
 	mapSpan, err := keyspace.RowIdMapSpan(tid, kt.Scope())
 	if err != nil {
 		t.Fatal(err)

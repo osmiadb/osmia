@@ -22,7 +22,7 @@ type TableRef struct {
 	// with the zero ID the rows of every tenant. A table without a tenant
 	// column has no tenants, so the statement reads and writes each of its
 	// rows.
-	Tenant tenant.ID
+	Tenant tenant.Key
 	// Links holds what the checks of the links of a write to the table
 	// read, or nil for a statement that only reads the table, or whose
 	// table has no link and is the target of none.
@@ -34,7 +34,7 @@ type TableRef struct {
 // of a row has the tenant ID before the primary key, so these rows are not in
 // the order of the primary key, and a range of the primary key is no range
 // of their keys.
-func (t TableRef) EveryTenant() bool { return t.Def.HasTenant() && t.Tenant == tenant.ID{} }
+func (t TableRef) EveryTenant() bool { return t.Def.HasTenant() && t.Tenant == tenant.Key{} }
 
 // TableDefinition is the definition of a table that a statement writes, with the
 // name of the table and its namespace.
@@ -151,7 +151,7 @@ type StreamRef struct {
 	// statement reads and writes the events of that tenant alone. Without
 	// one, it reads and writes the events with no tenant, unless Every is
 	// true.
-	Tenant tenant.ID
+	Tenant tenant.Key
 	// Every is true when the statement reads the events of every tenant: a
 	// Query without a tenant ID.
 	Every bool

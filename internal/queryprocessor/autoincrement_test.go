@@ -71,7 +71,7 @@ func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 	l := startLeader(t, e)
 	batch(t, l, step("CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"))
 	for _, name := range []string{"ta", "tb", "ta"} {
-		tn, err := tenant.Parse(name, "the tenant of the test")
+		tn, err := tenant.ForBootstrap(name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,13 +86,13 @@ func TestEachTenantNumbersItsRowsFromOne(t *testing.T) {
 
 	// A row of another tenant fails before it takes a number of the
 	// counter of that tenant.
-	ta, err := tenant.Parse("ta", "the tenant of the test")
+	ta, err := tenant.ForBootstrap("ta")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = executeTx(l, t.Context(), ta, []Step{step("INSERT INTO notes (tenant_id, body) VALUES ('tb', 'n')")}, nil, nil)
 	wantReason(t, "an INSERT of a row of another tenant", err, reasons.TenantMismatch)
-	tb, err := tenant.Parse("tb", "the tenant of the test")
+	tb, err := tenant.ForBootstrap("tb")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestLastInsertValueGivesTheLastRowOfTheTransaction(t *testing.T) {
 		step("SELECT last_insert_value(counted.id) AS c, last_insert_value(lines.id) AS l, last_insert_value(lines.parent) AS p"),
 	)
 	wantRows(t, "the last rows", res[2], [][]types.Value{{i64(2), i64(1), i64(2)}})
-	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("SELECT last_insert_value(counted.id) AS c")}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("SELECT last_insert_value(counted.id) AS c")}, nil, nil)
 	wantReason(t, "last_insert_value() in a batch that added no row", err, reasons.InvalidRequest)
 }
 
@@ -137,7 +137,7 @@ func TestABatchThatRunsAgainTakesNewNumbers(t *testing.T) {
 		return nil
 	}
 	steps := []Step{step("SELECT * FROM counted"), step("INSERT INTO counted (name) VALUES ('again')")}
-	if _, err := executeTx(l, t.Context(), tenant.ID{}, steps, fit, nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, steps, fit, nil); err != nil {
 		t.Fatalf("the batch that conflicts once: %v", err)
 	}
 	if runs != 2 {
@@ -159,7 +159,7 @@ func TestABatchThatRunsAloneTakesItsNumbersThroughTheRun(t *testing.T) {
 	}
 	c := &contender{t: t, l: l, clock: clock, others: everyRun, took: time.Millisecond}
 	steps := []Step{addOne, step("INSERT INTO counted (name) VALUES ('alone') RETURNING id")}
-	res, err := executeTx(l, t.Context(), tenant.ID{}, steps, c.fit, nil)
+	res, err := executeTx(l, t.Context(), tenant.Key{}, steps, c.fit, nil)
 	if err != nil {
 		t.Fatalf("the batch that runs alone: %v", err)
 	}
@@ -243,7 +243,7 @@ func TestPurgeTenantDeletesTheCountersOfTheTenantAndTruncateKeepsThem(t *testing
 	batch(t, l, step("CREATE TABLE notes (tenant_id STRING, id INT64 AUTO_INCREMENT, body STRING, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, id))"))
 	in := func(name string, steps ...Step) []exec.Result {
 		t.Helper()
-		tn, err := tenant.Parse(name, "the tenant of the test")
+		tn, err := tenant.ForBootstrap(name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +276,7 @@ func TestATransactionThatTakesANumberAfterAPurgeOfTheCounterConflicts(t *testing
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t, true)
 		l := startLeader(t, e)
-		ta, err := tenant.Parse("a", "the tenant of the test")
+		ta, err := tenant.ForBootstrap("a")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -308,7 +308,7 @@ func TestATransactionThatTakesANumberAfterAPurgeOfTheCounterConflicts(t *testing
 func TestABatchThatTakesANumberAfterAPurgeOfTheCounterRunsAgain(t *testing.T) {
 	e := newEnv(t, true)
 	l := startLeader(t, e)
-	ta, err := tenant.Parse("a", "the tenant of the test")
+	ta, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,10 +361,10 @@ type openResult struct {
 // openInteractive begins an interactive transaction on l, which waits for
 // the statements of the test. The test calls it in a bubble of synctest.
 func openInteractive(t *testing.T, l *Processor) *openTx {
-	return openInteractiveIn(t, l, tenant.ID{})
+	return openInteractiveIn(t, l, tenant.Key{})
 }
 
-func openInteractiveIn(t *testing.T, l *Processor, tn tenant.ID) *openTx {
+func openInteractiveIn(t *testing.T, l *Processor, tn tenant.Key) *openTx {
 	o := &openTx{in: make(chan openStep), out: make(chan openResult), done: make(chan error, 1)}
 	//testcheck:allow each caller runs in a bubble of testing/synctest, which waits for the goroutine
 	go func() {

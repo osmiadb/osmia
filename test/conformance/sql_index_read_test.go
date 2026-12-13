@@ -570,15 +570,15 @@ func TestBitmapIndexesOnTenantedAndSharedTables(t *testing.T) {
 			cl.checkBoth(t, shSQL, nil, cols("id", "INT64"), []*osmiav1.Row{values(int64Value(2)), values(int64Value(1))}, true)
 
 			// Paginated bitmap read in tenant t1 walks forward and backward.
-			out1, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t1, Sql: tenSQL, PageSize: 1})
+			out1, p1 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: tenantKey(t1), Sql: tenSQL, PageSize: 1})
 			if out1.code != 0 || !slices.Equal(rowInt64s(p1.GetRows(), 0), []int64{2}) || p1.GetNextPageToken() == "" {
 				t.Fatalf("tenant t1 page 1 = out:%v rows:%v next:%q", out1, p1.GetRows(), p1.GetNextPageToken())
 			}
-			out2, p2 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t1, Sql: tenSQL, PageSize: 1, PageToken: p1.GetNextPageToken()})
+			out2, p2 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: tenantKey(t1), Sql: tenSQL, PageSize: 1, PageToken: p1.GetNextPageToken()})
 			if out2.code != 0 || !slices.Equal(rowInt64s(p2.GetRows(), 0), []int64{1}) || p2.GetNextPageToken() != "" || p2.GetPrevPageToken() == "" {
 				t.Fatalf("tenant t1 page 2 = out:%v rows:%v next:%q prev:%q", out2, p2.GetRows(), p2.GetNextPageToken(), p2.GetPrevPageToken())
 			}
-			outPrev, pPrev := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t1, Sql: tenSQL, PageSize: 1, PageToken: p2.GetPrevPageToken()})
+			outPrev, pPrev := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: tenantKey(t1), Sql: tenSQL, PageSize: 1, PageToken: p2.GetPrevPageToken()})
 			if outPrev.code != 0 || !slices.Equal(rowInt64s(pPrev.GetRows(), 0), []int64{2}) {
 				t.Fatalf("tenant t1 prev page = out:%v rows:%v", outPrev, pPrev.GetRows())
 			}
@@ -611,7 +611,7 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 			sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (10, 1, 'a', ARRAY['x'], 5)"),
 		)
 
-		txOK := cl.begin(t, &osmiav1.BeginTx{Tenant: t1})
+		txOK := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(t1)})
 		txOK.run(t, sqlStep("SELECT id FROM tc WHERE s = 'a' AND parent = 1 AND has(tags, 'x') ORDER BY ord ASC"))
 		txOK.run(t, sqlStep("INSERT INTO tlog (id) VALUES (1)"))
 		cl.batchIn(t, t2, sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (20, 1, 'a', ARRAY['x'], 1)"))
@@ -619,7 +619,7 @@ func TestBitmapIndexesTenantConflictIsolation(t *testing.T) {
 			t.Fatalf("t1 commit after t2 write failed: %v", got)
 		}
 
-		txConf := cl.begin(t, &osmiav1.BeginTx{Tenant: t1})
+		txConf := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(t1)})
 		txConf.run(t, sqlStep("SELECT id FROM tc WHERE s = 'a' AND has(tags, 'x')"))
 		txConf.run(t, sqlStep("INSERT INTO tlog (id) VALUES (2)"))
 		cl.batchIn(t, t1, sqlStep("INSERT INTO tc (id, parent, s, tags, ord) VALUES (21, 2, 'a', ARRAY['z'], 99)"))

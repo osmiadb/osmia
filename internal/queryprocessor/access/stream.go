@@ -45,12 +45,12 @@ import (
 // EventTenant returns the tenant of an event that the transaction of the
 // Stream s emits: the tenant ID of the transaction, or none when the
 // transaction has no tenant ID.
-func EventTenant(s catalog.StreamRef) (hasTenant bool, tenantID string) {
+func EventTenant(s catalog.StreamRef) (hasTenant bool, typeID uint64, tenantID string) {
 	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
-		return false, ""
+		return false, 0, ""
 	}
 	tenantID, hasTenant = s.Tenant.Get()
-	return hasTenant, tenantID
+	return hasTenant, s.Tenant.TypeID(), tenantID
 }
 
 // defectStreamIgnoresTenant is the defect of the test-only build that gives
@@ -111,6 +111,7 @@ const (
 type Event struct {
 	Type           string
 	HasTenant      bool
+	TenantTypeID   uint64
 	Tenant         string
 	HasOrderingKey bool
 	OrderingKey    string
@@ -149,6 +150,7 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 		EventID:        id,
 		Type:           e.Type,
 		HasTenant:      e.HasTenant,
+		TenantTypeID:   e.TenantTypeID,
 		Tenant:         e.Tenant,
 		HasOrderingKey: e.HasOrderingKey,
 		OrderingKey:    e.OrderingKey,
@@ -602,9 +604,9 @@ type TenantStreamStats struct {
 // read grows with the tenants and not with the events. The keys of the
 // lowest positions that a Consumer holds name no tenant with live events,
 // so the read skips them. It passes each key through acct.
-func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, tn tenant.ID, fn func(TenantStreamStats) error) error {
+func ReadTenantStreamStats(look Look, acct *account.Statement, id catalog.ObjectID, tn tenant.Key, fn func(TenantStreamStats) error) error {
 	if s, ok := tn.Get(); ok {
-		return tenantStats(look, acct, id, keyspace.ForTenant(s), fn)
+		return tenantStats(look, acct, id, keyspace.ForTenant(tn.TypeID(), s), fn)
 	}
 	owners := keyspace.StreamShardMinPosSpan(uint64(id))
 	return look(owners.Start, owners.End, func(k, v []byte) error {

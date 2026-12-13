@@ -100,7 +100,7 @@ func newStreamEnv(cacheBytes int64) *streamEnv {
 func (e *streamEnv) emit(stream logentry.StreamID, tenant string, size int, lim commitrequest.StreamLimits) commitrequest.StreamEmit {
 	e.ids++
 	return commitrequest.StreamEmit{Stream: stream, Limits: lim, Event: logentry.StreamEvent{
-		EventID: emitID(e.ids), Type: "test.event", HasTenant: tenant != "", Tenant: tenant,
+		EventID: emitID(e.ids), Type: "test.event", HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant,
 		Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}},
 		Payload: bytes.Repeat([]byte{'p'}, size-2),
 	}}
@@ -140,7 +140,7 @@ func named(e commitrequest.StreamEmit, name string, ignore bool) commitrequest.S
 
 // cancelOf returns a CANCEL of the event of the scheduled EMIT e.
 func cancelOf(e commitrequest.StreamEmit) commitrequest.StreamCancel {
-	return commitrequest.StreamCancel{Stream: e.Stream, HasTenant: e.Event.HasTenant, Tenant: e.Event.Tenant, EventID: e.Event.EventID, Token: e.Schedule.Token}
+	return commitrequest.StreamCancel{Stream: e.Stream, HasTenant: e.Event.HasTenant, TenantTypeID: e.Event.TenantTypeID, Tenant: e.Event.Tenant, EventID: e.Event.EventID, Token: e.Schedule.Token}
 }
 
 // commitOps commits the operations as one request.
@@ -404,7 +404,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 }
 
 // tenantKey returns the Tenant of a tenant of the model.
-func tenantKey(tenant string) keyspace.Tenant { return tenantOf(tenant != "", tenant) }
+func tenantKey(tenant string) keyspace.Tenant { return tenantOf(tenant != "", testTenantType, tenant) }
 
 // keysOf returns the keys of the kinds stream_event and stream_meta that the
 // state of m has, and their values.
@@ -643,13 +643,13 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 						}
 						ops = append(ops, c)
 					case r < 25:
-						ops = append(ops, commitrequest.StreamTruncate{Stream: stream, HasTenant: tenant != "", Tenant: tenant})
+						ops = append(ops, commitrequest.StreamTruncate{Stream: stream, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant})
 					case r < 26:
 						ops = append(ops, commitrequest.StreamExpire{Stream: stream, MaxAgeMicros: 3_000_000})
 					case r < 27:
 						ops = append(ops, commitrequest.StreamPromote{Stream: stream})
 					case tenant != "":
-						ops = append(ops, commitrequest.StreamPurgeTenant{Stream: stream, Tenant: tenant})
+						ops = append(ops, commitrequest.StreamPurgeTenant{Stream: stream, TenantTypeID: testTenantType, Tenant: tenant})
 					}
 				}
 				if len(ops) == 0 {
@@ -760,14 +760,14 @@ func TestConcurrentEmitsGetIncreasingSequenceNumbers(t *testing.T) {
 // tenant before them conflicts.
 func TestTheWritesOfTheStreamsConflictWithTheirReaders(t *testing.T) {
 	e := newStreamEnv(0)
-	bySeq, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant("a"))
+	bySeq, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	read := []Range{{Lower: bySeq.Start, Upper: bySeq.End}}
 	for name, op := range map[string]commitrequest.StreamOp{
 		"an EMIT":    e.emit(3, "a", 10, commitrequest.StreamLimits{}),
-		"a TRUNCATE": commitrequest.StreamTruncate{Stream: 3, HasTenant: true, Tenant: "a"},
+		"a TRUNCATE": commitrequest.StreamTruncate{Stream: 3, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"},
 	} {
 		snapshot := e.j.last
 		e.mustCommit(t, op)
@@ -921,8 +921,8 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 	e := newStreamEnv(0)
 	none := commitrequest.StreamLimits{}
 	e.mustCommit(t, e.emit(1, "a", 10, none), e.emit(1, "b", 10, none))
-	e.mustCommit(t, e.emit(1, "a", 10, none), commitrequest.StreamTruncate{Stream: 1, HasTenant: true, Tenant: "a"})
-	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, Tenant: "b"}, e.emit(1, "b", 12, none))
+	e.mustCommit(t, e.emit(1, "a", 10, none), commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
+	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "b"}, e.emit(1, "b", 12, none))
 	if ans.Emits[0].Seq != 4 {
 		t.Fatalf("the event after the TRUNCATE got the sequence number %d, want 4", ans.Emits[0].Seq)
 	}
@@ -930,14 +930,14 @@ func TestTruncateAndPurgeKeepTheOrderOfTheRequest(t *testing.T) {
 	e.check(t, streamModel{1: {nextSeq: 5, end: 4, emitted: true, events: []modelEvent{visibleEvent(4, "b", 4, at, 3, 12)}}})
 
 	e.mustCommit(t, e.emit(1, "a", 10, none), e.emit(2, "a", 10, none))
-	e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, Tenant: "a"}, commitrequest.StreamPurgeTenant{Stream: 2, Tenant: "a"})
+	e.mustCommit(t, commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: "a"}, commitrequest.StreamPurgeTenant{Stream: 2, TenantTypeID: testTenantType, Tenant: "a"})
 	for k := range e.streamKeys() {
 		if kind, _ := keys.KindOf([]byte(k)); kind == keys.StreamEvent {
-			if _, tenant, _, err := keyspace.DecodeStreamEventPrefix([]byte(k)); err == nil && tenant == keyspace.ForTenant("a") {
+			if _, tenant, _, err := keyspace.DecodeStreamEventPrefix([]byte(k)); err == nil && tenant == keyspace.ForTenant(testTenantType, "a") {
 				t.Errorf("the purged tenant has the key %x", k)
 			}
 		} else if _, _, _, err := keyspace.DecodeStreamShardAgeKey([]byte(k)); err == nil {
-			if tenant, _ := keyspace.DecodeStreamTenantPart(e.streamKeys()[k]); tenant == keyspace.ForTenant("a") {
+			if tenant, _ := keyspace.DecodeStreamTenantPart(e.streamKeys()[k]); tenant == keyspace.ForTenant(testTenantType, "a") {
 				t.Errorf("the purged tenant is in the oldest event %x", k)
 			}
 		}
@@ -1074,6 +1074,8 @@ func TestCommitRefusesStreamOperationsThatItCannotDecide(t *testing.T) {
 		{"a limit of 0", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Limits.HasMaxSize = true })}}, "not more than 0"},
 		{"an empty tenant ID", Request{StreamOps: []commitrequest.StreamOp{commitrequest.StreamPurgeTenant{Stream: 1}}}, "empty tenant ID"},
 		{"a tenant ID with the byte 00", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.Tenant = "a\x00" })}}, "tenant ID"},
+		{"a tenant with the tenant type ID 0", Request{StreamOps: []commitrequest.StreamOp{bad(func(o *commitrequest.StreamEmit) { o.Event.TenantTypeID = 0 })}}, "tenant type ID"},
+		{"a PURGE TENANT with the tenant type ID 0", Request{StreamOps: []commitrequest.StreamOp{commitrequest.StreamPurgeTenant{Stream: 1, Tenant: "a"}}}, "tenant type ID"},
 		{"two limits of one stream", Request{StreamOps: []commitrequest.StreamOp{ok, bad(func(o *commitrequest.StreamEmit) { o.Limits.DropOldest = true })}}, "differ"},
 		{"a mutation of the state of the streams", Request{StreamOps: []commitrequest.StreamOp{ok}, Mutations: []logentry.Mutation{logentry.TableDelete{Key: keyspace.StreamShardStatsKey(1)}}}, "writes the state of the streams"},
 		{"no operation", Request{StreamOps: []commitrequest.StreamOp{nil}}, "the operations are the types"},
@@ -1365,7 +1367,7 @@ func TestAPromotionBeforeARequestConflictsWithItsReads(t *testing.T) {
 	e.mustCommit(t, at(e.emit(3, "a", 10, none), micros(time.Second), 1), e.emit(3, "b", 10, none))
 	snapshot := e.j.last
 	span := func(tenant string) []Range {
-		s, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant(tenant))
+		s, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, tenant))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1413,7 +1415,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 	first, second := at(e.emit(3, "a", 10, none), micros(time.Second), 1), at(e.emit(3, "a", 10, none), micros(time.Second), 2)
 	e.mustCommit(t, first, second)
 	m := replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), []commitrequest.StreamOp{first, second})
-	bySeq, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant("a"))
+	bySeq, err := keyspace.StreamBySeqSpan(3, keyspace.ForTenant(testTenantType, "a"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1599,8 +1601,8 @@ func TestTheVisibleAtOfAnEventFollowsItsSchedule(t *testing.T) {
 // of the stream holds the tenant.
 func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 	for _, op := range []commitrequest.StreamOp{
-		commitrequest.StreamTruncate{Stream: 1, HasTenant: true, Tenant: "a"},
-		commitrequest.StreamPurgeTenant{Stream: 1, Tenant: "a"},
+		commitrequest.StreamTruncate{Stream: 1, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"},
+		commitrequest.StreamPurgeTenant{Stream: 1, TenantTypeID: testTenantType, Tenant: "a"},
 	} {
 		e := newStreamEnv(0)
 		none := commitrequest.StreamLimits{}
@@ -1622,7 +1624,7 @@ func TestTruncateAndPurgeDeleteEveryKeyOfTheTenant(t *testing.T) {
 		e.check(t, replayModel(t, streamModel{}, e.clk.Now().UnixMicro(), ops, []commitrequest.StreamOp{op}))
 		for k, v := range e.streamKeys() {
 			if kind, _ := keys.KindOf([]byte(k)); kind == keys.StreamMeta {
-				if tenant, err := keyspace.DecodeStreamTenantPart(v); err == nil && tenant == keyspace.ForTenant("a") {
+				if tenant, err := keyspace.DecodeStreamTenantPart(v); err == nil && tenant == keyspace.ForTenant(testTenantType, "a") {
 					t.Errorf("%T left the key %x that holds the tenant", op, k)
 				}
 			}
@@ -1661,3 +1663,6 @@ func TestAStreamTransitionGivesTheTimeOfTheNextOne(t *testing.T) {
 	next("a StreamExpire of the last event", e.mustCommit(t, expire), false, 0)
 	next("an EMIT", e.mustCommit(t, e.emit(1, "c", 10, commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: time.Second.Microseconds()})), false, 0)
 }
+
+// testTenantType is the tenant type ID of the tenants of the tests.
+const testTenantType uint64 = 1

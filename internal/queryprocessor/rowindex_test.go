@@ -94,7 +94,7 @@ func TestAnErrorOfAnInputRowNamesItsRow(t *testing.T) {
 			batch(t, l, step("INSERT INTO t (id, v) VALUES (1, 0)"))
 			c.row = 2
 		}
-		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(c.sql, c.params...)}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(c.sql, c.params...)}, nil, nil)
 		wantReason(t, c.sql, err, c.reason)
 		want := ""
 		if c.row >= 0 {

@@ -386,7 +386,7 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 		}
 		tenant = tc.Tenant.ID
 	}
-	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tenant, Tag: s.opts.tag, ReadOnly: tc.ReadOnly})
+	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tenantKey(tenant), Tag: s.opts.tag, ReadOnly: tc.ReadOnly})
 	if err != nil {
 		return &statementError{err: rpcError("BEGIN", err)}
 	}
@@ -569,7 +569,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
 	stream, err := s.db.Query(ctx, &osmiav1.QueryRequest{
 		Sql:       sql,
-		Tenant:    s.opts.tenant,
+		Tenant:    tenantKey(s.opts.tenant),
 		Tag:       s.opts.tag,
 		PageSize:  pageSize,
 		PageToken: pageToken,
@@ -623,7 +623,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 func (s *session) execute(ctx context.Context, sql string, pageSize uint32, pageToken string) error {
 	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 		Steps:  []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
-		Tenant: s.opts.tenant,
+		Tenant: tenantKey(s.opts.tenant),
 		Tag:    s.opts.tag,
 	})
 	if err != nil {

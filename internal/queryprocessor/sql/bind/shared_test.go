@@ -107,7 +107,7 @@ func TestBindCreateTableSharedValidation(t *testing.T) {
 
 func TestBindSharedTableTenantedAccessRules(t *testing.T) {
 	cat := sharedCatalog(t)
-	tn, err := tenant.Parse("acme", "test")
+	tn, err := tenant.ForBootstrap("acme")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}

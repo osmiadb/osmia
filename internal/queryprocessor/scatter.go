@@ -45,7 +45,7 @@ func minCatalogVersion(ctx context.Context) (logentry.LSN, bool) {
 // Shard is a single shard (Meta, Shard 0, or a tenant Data Shard) as the
 // Query Processor reads snapshots from it and accounts in-flight slots on it.
 type Shard interface {
-	// ID returns the canonical shard ID ("meta", "shard_0", or "shard_1"..).
+	// ID returns the canonical shard ID ("meta", "global", or "shard_1"..).
 	ID() string
 	// Storage returns the State Machine view source of this shard.
 	Storage() Storage
@@ -71,12 +71,13 @@ type ShardProcessor interface {
 type ShardRouter interface {
 	// Meta returns the Meta shard holding the catalog, auth, and ShardMap.
 	Meta() Shard
-	// Global returns Shard 0 ("shard_0") holding shared untenantable tables.
+	// Global returns the Global Shard ("global") holding shared untenantable tables.
 	Global() Shard
 	// DataShards returns all tenant Data Shards ("shard_1".."shard_8").
 	DataShards() []Shard
-	// ShardForTenant returns the Data Shard that owns tenantID.
-	ShardForTenant(tenantID string) (Shard, error)
+	// ShardForTenant returns the Data Shard that owns the tenant ID tenantID
+	// of the tenant type typeID.
+	ShardForTenant(typeID uint64, tenantID string) (Shard, error)
 	// MetaCatalogVersion returns Meta's current committed catalog version.
 	MetaCatalogVersion(ctx context.Context) (logentry.LSN, error)
 	// CatchUpCatalog validates minVersion against Meta's committed catalog
@@ -101,10 +102,10 @@ type singleShardRouter struct {
 	shard singleShard
 }
 
-func (r singleShardRouter) Meta() Shard                          { return r.shard }
-func (r singleShardRouter) Global() Shard                        { return r.shard }
-func (r singleShardRouter) DataShards() []Shard                  { return []Shard{r.shard} }
-func (r singleShardRouter) ShardForTenant(string) (Shard, error) { return r.shard, nil }
+func (r singleShardRouter) Meta() Shard                                  { return r.shard }
+func (r singleShardRouter) Global() Shard                                { return r.shard }
+func (r singleShardRouter) DataShards() []Shard                          { return []Shard{r.shard} }
+func (r singleShardRouter) ShardForTenant(uint64, string) (Shard, error) { return r.shard, nil }
 
 func (r singleShardRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
 	lsn, err := r.shard.reader.readLSN(ctx)
@@ -385,14 +386,14 @@ type MultiView struct {
 var _ exec.Txn = (*MultiView)(nil)
 
 func (p *Processor) queryMultiPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
-	return p.queryScatterPage(ctx, req, parsed, params, tenant.ID{}, page, out)
+	return p.queryScatterPage(ctx, req, parsed, params, tenant.Key{}, page, out)
 }
 
-func (p *Processor) querySingleTenantPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, tn tenant.ID, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) querySingleTenantPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, tn tenant.Key, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	return p.queryScatterPage(ctx, req, parsed, params, tn, page, out)
 }
 
-func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, singleTenant tenant.ID, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, parsed *syntax.Parsed, params ParamMap, singleTenant tenant.Key, page exec.PageRequest, out exec.Rows) (exec.PageTokens, error) {
 	if minVer, set := minCatalogVersion(ctx); set {
 		committed, err := p.router.MetaCatalogVersion(ctx)
 		if err != nil {
@@ -448,7 +449,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		if id, ok := singleTenant.Get(); ok {
 			needs := planNeeds(pl)
 			if needs.dataShards {
-				sh, serr := p.router.ShardForTenant(id)
+				sh, serr := p.router.ShardForTenant(singleTenant.TypeID(), id)
 				if serr != nil {
 					qcancel()
 					releaseMeta()
@@ -618,7 +619,7 @@ func (b *metaBindView) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, erro
 func (b *metaBindView) Lookup(key []byte) ([]byte, bool, error) { return b.mv.metaGet(key) }
 func (b *metaBindView) Catalog() catalog.Reader                 { return b.mv.Catalog() }
 func (b *metaBindView) SnapshotCatalog() catalog.Reader         { return b.mv.Catalog() }
-func (b *metaBindView) Tenant() tenant.ID                       { return b.mv.Tenant() }
+func (b *metaBindView) Tenant() tenant.Key                      { return b.mv.Tenant() }
 func (b *metaBindView) Time() time.Time                         { return b.mv.Time() }
 func (b *metaBindView) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return b.mv.scanSingle(b.mv.meta, lower, upper, fn)
@@ -643,8 +644,8 @@ func (b *metaBindView) DeleteRange([]byte, []byte)                              
 func (b *metaBindView) DeleteRanges(txn.Ranges) error                            { b.mv.wroteOnce(); return b.mv.wrote() }
 func (b *metaBindView) Wrote([]byte) bool                                        { return false }
 func (b *metaBindView) Require(txn.Precondition)                                 { b.mv.wroteOnce() }
-func (b *metaBindView) Truncated(*catalog.Table, tenant.ID)                      { b.mv.wroteOnce() }
-func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.ID) bool            { return false }
+func (b *metaBindView) Truncated(*catalog.Table, tenant.Key)                     { b.mv.wroteOnce() }
+func (b *metaBindView) HasTruncated(catalog.ObjectID, tenant.Key) bool           { return false }
 func (b *metaBindView) CatalogBytes() (int64, error)                             { b.mv.wroteOnce(); return 0, b.mv.wrote() }
 func (b *metaBindView) NewObjectID() (catalog.ObjectID, error) {
 	b.mv.wroteOnce()
@@ -699,9 +700,9 @@ func (b *metaBindView) Seek(commitrequest.ConsumerSeek, string) error {
 	b.mv.wroteOnce()
 	return b.mv.wrote()
 }
-func (b *metaBindView) Emits() int                                            { return 0 }
-func (b *metaBindView) TruncateStream(catalog.ObjectID, string, bool, string) { b.mv.wroteOnce() }
-func (b *metaBindView) PurgeStreams(string)                                   { b.mv.wroteOnce() }
+func (b *metaBindView) Emits() int                                          { return 0 }
+func (b *metaBindView) TruncateStream(catalog.ObjectID, string, tenant.Key) { b.mv.wroteOnce() }
+func (b *metaBindView) PurgeStreams(tenant.Key)                             { b.mv.wroteOnce() }
 func (mv *MultiView) checkExpired() error {
 	mv.expMu.Lock()
 	err := mv.expiredErr
@@ -845,9 +846,9 @@ func isStreamKind(k keys.Kind) bool {
 // singleTenantRange checks whether [lower, upper) falls strictly within one
 // tenant's span of a TENANT KEY table or of a Stream, returning that tenant
 // ID in O(1).
-func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
+func singleTenantRange(k keys.Kind, lower, upper []byte) (keyspace.Tenant, bool) {
 	if upper == nil {
-		return "", false
+		return keyspace.Tenant{}, false
 	}
 	var (
 		kt   keyspace.Tenant
@@ -857,37 +858,37 @@ func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 	switch k {
 	case keys.TableRow:
 		var tableID uint64
-		tableID, kt, _, err = keyspace.DecodeTableRowPrefix(lower, true)
+		tableID, kt, _, err = keyspace.DecodeTableRowPrefix(lower, tenant.BootstrapTypeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.TableRowSpan(tableID, kt.Scope())
 		}
 	case keys.IndexEntry:
 		var tableID, indexID uint64
-		tableID, indexID, kt, _, err = keyspace.DecodeIndexEntryPrefix(lower, true)
+		tableID, indexID, kt, _, err = keyspace.DecodeIndexEntryPrefix(lower, tenant.BootstrapTypeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.IndexEntrySpan(tableID, indexID, kt.Scope())
 		}
 	case keys.UniqueEntry:
 		var tableID, constraintID uint64
-		tableID, constraintID, kt, _, err = keyspace.DecodeUniqueEntryPrefix(lower, true)
+		tableID, constraintID, kt, _, err = keyspace.DecodeUniqueEntryPrefix(lower, tenant.BootstrapTypeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.UniqueEntrySpan(tableID, constraintID, kt.Scope())
 		}
 	case keys.AutoIncrement:
 		var tableID, colID uint64
-		tableID, colID, kt, err = keyspace.DecodeAutoIncrementKey(lower, true)
+		tableID, colID, kt, err = keyspace.DecodeAutoIncrementKey(lower, tenant.BootstrapTypeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.AutoIncrementSpan(tableID, colID, kt.Scope())
 		}
 	case keys.RowIdCounter:
 		var tableID uint64
-		tableID, kt, err = keyspace.DecodeRowIdCounterKey(lower, true)
+		tableID, kt, err = keyspace.DecodeRowIdCounterKey(lower, tenant.BootstrapTypeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.RowIdCounterSpan(tableID, kt.Scope())
 		}
 	case keys.RowIdMap:
 		var tableID uint64
-		tableID, kt, _, err = keyspace.DecodeRowIdMapPrefix(lower, true)
+		tableID, kt, _, err = keyspace.DecodeRowIdMapPrefix(lower, tenant.BootstrapTypeID)
 		if err == nil && kt.HasTenant() {
 			span, err = keyspace.RowIdMapSpan(tableID, kt.Scope())
 		}
@@ -904,16 +905,15 @@ func singleTenantRange(k keys.Kind, lower, upper []byte) (string, bool) {
 			span, err = keyspace.ConsumerStateSpan(consumerID, kt.Scope())
 		}
 	default:
-		return "", false
+		return keyspace.Tenant{}, false
 	}
 	if err != nil || !kt.HasTenant() {
-		return "", false
+		return keyspace.Tenant{}, false
 	}
 	if bytes.Compare(lower, span.Start) >= 0 && bytes.Compare(upper, span.End) <= 0 {
-		id, _ := kt.ID()
-		return id, true
+		return kt, true
 	}
-	return "", false
+	return keyspace.Tenant{}, false
 }
 
 // noTenantStreamRange reports whether [lower, upper) falls within the span
@@ -954,8 +954,8 @@ func noTenantConsumerRange(lower, upper []byte) bool {
 // state of the shard of a Consumer). Each shard is once in the result.
 func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSnap, error) {
 	if k == keys.StreamEvent || k == keys.ConsumerState {
-		if tid, single := singleTenantRange(k, lower, upper); single {
-			sn, err := mv.tenantShard(tid)
+		if kt, single := singleTenantRange(k, lower, upper); single {
+			sn, err := mv.tenantShard(kt)
 			if err != nil {
 				return nil, err
 			}
@@ -980,15 +980,16 @@ func (mv *MultiView) streamShards(k keys.Kind, lower, upper []byte) ([]*shardSna
 	return shards, nil
 }
 
-// tenantShard returns the snapshot of the Data Shard of the tenant tid.
-func (mv *MultiView) tenantShard(tid string) (*shardSnap, error) {
-	sh, err := mv.router.ShardForTenant(tid)
+// tenantShard returns the snapshot of the Data Shard of the tenant kt.
+func (mv *MultiView) tenantShard(kt keyspace.Tenant) (*shardSnap, error) {
+	id, _ := kt.ID()
+	sh, err := mv.router.ShardForTenant(kt.TypeID(), id)
 	if err != nil {
 		return nil, err
 	}
 	sn, ok := mv.byID[sh.ID()]
 	if !ok {
-		return nil, fmt.Errorf("shard %q snapshot was not opened for tenant %q", sh.ID(), tid)
+		return nil, fmt.Errorf("shard %q snapshot was not opened for tenant %q", sh.ID(), id)
 	}
 	return sn, nil
 }
@@ -1013,8 +1014,8 @@ func (mv *MultiView) streamShardForKey(k keys.Kind, key []byte) (*shardSnap, err
 	if err != nil {
 		return nil, err
 	}
-	if id, ok := kt.ID(); ok {
-		return mv.tenantShard(id)
+	if kt.HasTenant() {
+		return mv.tenantShard(kt)
 	}
 	if mv.global == nil {
 		return nil, fmt.Errorf("shard %q snapshot was not opened for the events with no tenant", mv.router.Global().ID())
@@ -1053,17 +1054,17 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	var kt keyspace.Tenant
 	switch kind {
 	case keys.TableRow:
-		_, kt, _, err = keyspace.DecodeTableRowPrefix(key, true)
+		_, kt, _, err = keyspace.DecodeTableRowPrefix(key, tenant.BootstrapTypeID)
 	case keys.IndexEntry:
-		_, _, kt, _, err = keyspace.DecodeIndexEntryPrefix(key, true)
+		_, _, kt, _, err = keyspace.DecodeIndexEntryPrefix(key, tenant.BootstrapTypeID)
 	case keys.UniqueEntry:
-		_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix(key, true)
+		_, _, kt, _, err = keyspace.DecodeUniqueEntryPrefix(key, tenant.BootstrapTypeID)
 	case keys.AutoIncrement:
-		_, _, kt, err = keyspace.DecodeAutoIncrementKey(key, true)
+		_, _, kt, err = keyspace.DecodeAutoIncrementKey(key, tenant.BootstrapTypeID)
 	case keys.RowIdCounter:
-		_, kt, err = keyspace.DecodeRowIdCounterKey(key, true)
+		_, kt, err = keyspace.DecodeRowIdCounterKey(key, tenant.BootstrapTypeID)
 	case keys.RowIdMap:
-		_, kt, _, err = keyspace.DecodeRowIdMapKey(key, true)
+		_, kt, _, err = keyspace.DecodeRowIdMapKey(key, tenant.BootstrapTypeID)
 	}
 	if err != nil {
 		return nil, err
@@ -1072,7 +1073,7 @@ func (mv *MultiView) shardForKey(key []byte) (*shardSnap, error) {
 	if !ok {
 		return nil, fmt.Errorf("table %d key has no tenant ID", tableID)
 	}
-	sh, err := mv.router.ShardForTenant(id)
+	sh, err := mv.router.ShardForTenant(kt.TypeID(), id)
 	if err != nil {
 		return nil, err
 	}
@@ -1168,8 +1169,9 @@ func (mv *MultiView) scanWith(lower, upper []byte, fn func(key, value []byte) er
 		}
 		return mv.scanSingleWith(mv.global, lower, upper, fn, getScanner)
 	}
-	if tid, single := singleTenantRange(kind, lower, upper); single {
-		sh, err := mv.router.ShardForTenant(tid)
+	if kt, single := singleTenantRange(kind, lower, upper); single {
+		tid, _ := kt.ID()
+		sh, err := mv.router.ShardForTenant(kt.TypeID(), tid)
 		if err != nil {
 			return err
 		}
@@ -1232,8 +1234,9 @@ func (mv *MultiView) scanReverseWith(lower, upper []byte, fn func(key, value []b
 		}
 		return mv.scanSingleReverseWith(mv.global, lower, upper, fn, getScanner)
 	}
-	if tid, single := singleTenantRange(kind, lower, upper); single {
-		sh, err := mv.router.ShardForTenant(tid)
+	if kt, single := singleTenantRange(kind, lower, upper); single {
+		tid, _ := kt.ID()
+		sh, err := mv.router.ShardForTenant(kt.TypeID(), tid)
 		if err != nil {
 			return err
 		}
@@ -1623,7 +1626,7 @@ func (mc *multiCursor) Close() error {
 	return errors.Join(errs...)
 }
 
-// SystemLookup scans the data keys of t across the owning shards ("shard_0"
+// SystemLookup scans the data keys of t across the owning shards ("global"
 // for shared tables, "shard_1".."shard_8" for TENANT KEY tables) without
 // recording conflict reads.
 func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
@@ -1719,10 +1722,10 @@ func openTempShardSnapshot(ctx context.Context, sh Shard) (*shardSnap, error) {
 // systemLookup returns a sysview.LookupFunc for single-shard transactions and
 // queries so system.tables aggregates table sizes across all relevant shards
 // without recording conflict reads.
-func (p *Processor) systemLookup(ctx context.Context, tn tenant.ID, localLook catalog.Scan) sysview.LookupFunc {
+func (p *Processor) systemLookup(ctx context.Context, tn tenant.Key, localLook catalog.Scan) sysview.LookupFunc {
 	localID := p.router.Global().ID()
 	if id, ok := tn.Get(); ok {
-		if sh, err := p.router.ShardForTenant(id); err == nil {
+		if sh, err := p.router.ShardForTenant(tn.TypeID(), id); err == nil {
 			localID = sh.ID()
 		}
 	}
@@ -1777,12 +1780,12 @@ func (mv *MultiView) Inserted(*catalog.Table, []types.Value) { mv.wroteOnce() }
 func (mv *MultiView) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }
-func (mv *MultiView) Require(txn.Precondition)            { mv.wroteOnce() }
-func (mv *MultiView) Truncated(*catalog.Table, tenant.ID) { mv.wroteOnce() }
-func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.ID) bool {
+func (mv *MultiView) Require(txn.Precondition)             { mv.wroteOnce() }
+func (mv *MultiView) Truncated(*catalog.Table, tenant.Key) { mv.wroteOnce() }
+func (mv *MultiView) HasTruncated(catalog.ObjectID, tenant.Key) bool {
 	return false
 }
-func (mv *MultiView) Tenant() tenant.ID                                        { return mv.acct.Request().Tenant() }
+func (mv *MultiView) Tenant() tenant.Key                                       { return mv.acct.Request().Tenant() }
 func (mv *MultiView) Time() time.Time                                          { return mv.meta.taken }
 func (mv *MultiView) UseTable(catalog.ObjectID, string, string)                {}
 func (mv *MultiView) UseType(catalog.ObjectID, string, string)                 {}
@@ -1817,9 +1820,9 @@ func (mv *MultiView) Seek(commitrequest.ConsumerSeek, string) error {
 	mv.wroteOnce()
 	return mv.wrote()
 }
-func (mv *MultiView) Emits() int                                            { return 0 }
-func (mv *MultiView) TruncateStream(catalog.ObjectID, string, bool, string) { mv.wroteOnce() }
-func (mv *MultiView) PurgeStreams(string)                                   { mv.wroteOnce() }
+func (mv *MultiView) Emits() int                                          { return 0 }
+func (mv *MultiView) TruncateStream(catalog.ObjectID, string, tenant.Key) { mv.wroteOnce() }
+func (mv *MultiView) PurgeStreams(tenant.Key)                             { mv.wroteOnce() }
 
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, from the snapshot of the
@@ -1866,8 +1869,8 @@ func (mv *MultiView) StreamEventAt(streamID logentry.StreamID, key []byte, pos u
 		return nil, err
 	}
 	sn := mv.global
-	if id, ok := kt.ID(); ok {
-		if sn, err = mv.tenantShard(id); err != nil {
+	if kt.HasTenant() {
+		if sn, err = mv.tenantShard(kt); err != nil {
 			return nil, err
 		}
 	}

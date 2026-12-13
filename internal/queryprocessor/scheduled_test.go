@@ -40,14 +40,14 @@ func TestARunAloneDecidesTheNamesOnItsSnapshot(t *testing.T) {
 		step("EMIT INTO s TYPE 'second' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE"),
 		step("EMIT INTO s TYPE 'other' PAYLOAD X''"),
 	}
-	res, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.ID{}), parsed: parseSteps(t, steps), steps: steps})
+	res, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
 	if err != nil || res[0].Count != 0 || res[1].Count != 1 {
 		t.Fatalf("the batch that ran alone = %v, %v, want the counts 0 and 1", res, err)
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s WHERE type = 'first'"); n != 1 {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s WHERE type = 'first'"); n != 1 {
 		t.Errorf("the stream has %d visible events of the type first, want the 1 that became visible", n)
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 2 {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 2 {
 		t.Errorf("the stream has %d visible events, want the 2 of the types first and other", n)
 	}
 	if res := batch(t, l, steps[0]); res[0].Count != 1 {
@@ -76,7 +76,7 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tx := begin(t, l)
 			id++
-			runInTenant(t, l, tx, tenant.ID{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
+			runInTenant(t, l, tx, tenant.Key{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			between()
 			err := l.commit(t.Context(), tx, l.adj.Commit)
 			if _, ok := errors.AsType[conflictError](err); ok != conflict || !ok && err != nil {
@@ -114,7 +114,7 @@ func TestADropOfTheStreamMakesTheReceiptOfACancelInvalid(t *testing.T) {
 			if _, err := it.Execute(c.statement); err != nil {
 				return Rollback, err
 			}
-			if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(c.drop)}, nil, nil); err != nil {
+			if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(c.drop)}, nil, nil); err != nil {
 				return Rollback, err
 			}
 			return Commit, nil
@@ -143,7 +143,7 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tx := begin(t, l)
 			id++
-			res := runInTenant(t, l, tx, tenant.ID{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
+			res := runInTenant(t, l, tx, tenant.Key{}, read, step("INSERT INTO w (id) VALUES ($p1)", types.Int64Value(int64(id))))
 			if res[0].Count != count {
 				t.Fatalf("%s has the count %d, want %d", read.SQL, res[0].Count, count)
 			}
@@ -171,7 +171,7 @@ func TestACancelByNameChecksTheName(t *testing.T) {
 	l := e.start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE STREAM s"))
 	for _, name := range []string{"", strings.Repeat("n", 256), "a\nb"} {
-		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("CANCEL FROM s NAMED $p1", types.StringValue(name))}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CANCEL FROM s NAMED $p1", types.StringValue(name))}, nil, nil)
 		wantReason(t, "a CANCEL by the name "+strconv.Quote(name), err, reasons.InvalidValue)
 	}
 }
@@ -215,7 +215,7 @@ func TestAnEventOfTheTransactionThatIsVisibleAtTheCommitHoldsNoName(t *testing.T
 	for i, visibility := range []string{"VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z'", "VISIBLE AT NOW()", "VISIBLE AFTER INTERVAL '0 seconds'", "VISIBLE AFTER INTERVAL '-1 hour'"} {
 		steps = append(steps, step("EMIT INTO s TYPE 'visible' PAYLOAD X'' "+visibility+" NAMED $p1", types.StringValue(names[i])), scheduled(names[i]))
 	}
-	res, err := executeTx(l, t.Context(), tenant.ID{}, steps, nil, nil)
+	res, err := executeTx(l, t.Context(), tenant.Key{}, steps, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,11 +224,11 @@ func TestAnEventOfTheTransactionThatIsVisibleAtTheCommitHoldsNoName(t *testing.T
 			t.Errorf("%s has the count %d, want 1", steps[i].SQL, r.Count)
 		}
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s WHERE type = 'visible'"); n != len(names) {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s WHERE type = 'visible'"); n != len(names) {
 		t.Errorf("the stream has %d visible events of the type visible, want %d", n, len(names))
 	}
 	for _, name := range names {
-		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{scheduled(name)}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{scheduled(name)}, nil, nil)
 		wantReason(t, "an EMIT of the name "+name+" of the scheduled event", err, reasons.NamedEventExists)
 	}
 }
@@ -269,10 +269,10 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the commit after the time of the first event = %v, want nil", err)
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM scheduled_events(s)"); n != 0 {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM scheduled_events(s)"); n != 0 {
 		t.Errorf("the stream has %d scheduled events, want none: the commit makes the first one visible", n)
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 1 {
 		t.Errorf("the stream has %d visible events, want the first one", n)
 	}
 }

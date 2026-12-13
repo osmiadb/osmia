@@ -71,7 +71,7 @@ func newMemAcct(t *testing.T, expired func() error) *account.Statement {
 	if expired == nil {
 		expired = func() error { return nil }
 	}
-	return account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(expired).Statement()
+	return account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(expired).Statement()
 }
 
 func wantStatementMemoryLimit(t *testing.T, label string, err error) {

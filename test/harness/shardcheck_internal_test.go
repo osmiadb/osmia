@@ -196,7 +196,7 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	tenantDesc := merged.Tables[string(catalog.DescriptorKey(tenantTbl.ID))]
 
 	const tn = "tenant-a"
-	rightTenantShard := sm.ShardForTenant(tn)
+	rightTenantShard := sm.ShardForTenant(tenantType, tn)
 	wrongTenantShard := shardmap.GlobalID
 	if wrongTenantShard == rightTenantShard {
 		wrongTenantShard = "shard_1"
@@ -215,7 +215,7 @@ func TestCheckShardPlacementReportsMisplacedBitmapKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kt := keyspace.ForTenant(tn)
+	kt := keyspace.ForTenant(tenantType, tn)
 	tenantFwd, err := keyspace.BitmapForwardKey(uint64(tenantTbl.ID), uint64(tenantTbl.Indexes[0].ID), kt, keyspace.BitmapOf(keyspace.Int64(1)), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -343,23 +343,23 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	keepID := logentry.StreamID(keepTarget.ID)
 
 	const tn = "tenant-a"
-	rightTenantShard := sm.ShardForTenant(tn)
+	rightTenantShard := sm.ShardForTenant(tenantType, tn)
 	wrongTenantShard := shardmap.GlobalID
 	if wrongTenantShard == rightTenantShard {
 		wrongTenantShard = "shard_1"
 	}
 	wrongSharedShard := "shard_1"
 
-	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(tn))
+	tenantConsKey, err := keyspace.ConsumerTenantStatsKey(99, keyspace.ForTenant(tenantType, tn))
 	if err != nil {
 		t.Fatal(err)
 	}
 	consShardMetaKey := keyspace.ConsumerShardMetaKey(99)
-	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(tn))
+	consDLQAgeKey, err := keyspace.ConsumerDLQAgeKey(99, 1000, keyspace.ForTenant(tenantType, tn))
 	if err != nil {
 		t.Fatal(err)
 	}
-	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(tn))
+	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(tenantType, tn))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", HasTenant: true, Tenant: tn, Payload: []byte("b")})
+	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", HasTenant: true, TenantTypeID: tenantType, Tenant: tn, Payload: []byte("b")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,6 +463,53 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 		l2 := baseLayers()
 		l2[wrongTenantShard].Streams[keepID] = []StreamEvent{{Pos: 0, Data: string(tenantEvBytes)}}
 		assertSH1(t, CheckShardPlacement(l2, nil), "stream")
+	})
+
+	t.Run("the keys of another tenant type", func(t *testing.T) {
+		const otherType = tenantType + 1
+		var otherTn string
+		for i := 0; otherTn == ""; i++ {
+			if id := fmt.Sprintf("tenant-%d", i); sm.ShardForTenant(otherType, id) != sm.ShardForTenant(tenantType, id) {
+				otherTn = id
+			}
+		}
+		right, wrong := sm.ShardForTenant(otherType, otherTn), sm.ShardForTenant(tenantType, otherTn)
+		kt := keyspace.ForTenant(otherType, otherTn)
+		var tableKeys [][]byte
+		for _, f := range []func() ([]byte, error){
+			func() ([]byte, error) { return keyspace.IdempotencyKeyPrefix(kt) },
+			func() ([]byte, error) { return keyspace.StreamEventPrefix(uint64(keepID), kt) },
+			func() ([]byte, error) { return keyspace.ConsumerStatePrefix(99, kt) },
+			func() ([]byte, error) { return keyspace.ConsumerSeekKey(99, kt) },
+		} {
+			k, err := f()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tableKeys = append(tableKeys, k)
+		}
+		evBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", HasTenant: true, TenantTypeID: otherType, Tenant: otherTn, Payload: []byte("c")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		place := func(shard string) map[string]Model {
+			l := baseLayers()
+			if _, ok := l[shard]; !ok {
+				l[shard] = Model{Tables: map[string]string{}, Streams: map[logentry.StreamID][]StreamEvent{}}
+			}
+			for _, k := range tableKeys {
+				l[shard].Tables[string(k)] = ""
+			}
+			l[shard].Streams[keepID] = []StreamEvent{{Pos: 0, Data: string(evBytes)}}
+			return l
+		}
+		if vs := CheckShardPlacement(place(right), nil); len(vs) > 0 {
+			t.Fatalf("CheckShardPlacement reported %v for the keys of the tenant type %d on its shard %q, want none", vs, otherType, right)
+		}
+		vs := CheckShardPlacement(place(wrong), nil)
+		for _, word := range []string{"idempotency key", "stream_event key", "consumer_state key", "consumer_state SEEK backfill", "stream"} {
+			assertSH1(t, vs, word)
+		}
 	})
 
 	t.Run("misplaced stream commit mutations", func(t *testing.T) {

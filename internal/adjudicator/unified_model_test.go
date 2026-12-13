@@ -757,7 +757,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				op := commitrequest.StreamEmit{
 					Stream: sid,
 					Event: logentry.StreamEvent{
-						EventID: evID, HasTenant: tn != "", Tenant: tn,
+						EventID: evID, HasTenant: tn != "", TenantTypeID: testTenantType, Tenant: tn,
 						Type: "ev.x", HasOrderingKey: okey != "", OrderingKey: okey,
 						Payload: []byte("data"),
 					},
@@ -787,7 +787,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					extAns, err := m.a.Commit(t.Context(), Request{
 						Snapshot: m.j.last,
 						StreamOps: []commitrequest.StreamOp{commitrequest.StreamExtend{
-							Stream: sid, HasTenant: tn != "", Tenant: tn, EventID: evID, Token: r.Token, LatestMicros: latestMicros,
+							Stream: sid, HasTenant: tn != "", TenantTypeID: testTenantType, Tenant: tn, EventID: evID, Token: r.Token, LatestMicros: latestMicros,
 						}},
 						Catalog: m.a.catalog,
 					})
@@ -857,7 +857,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 						action = commitrequest.SettleTerm
 					}
 					op := commitrequest.ConsumerSettle{
-						Stream: mc.def.Stream, Consumer: cid, HasTenant: target.ev.hasTenant, Tenant: target.ev.tenant,
+						Stream: mc.def.Stream, Consumer: cid, HasTenant: target.ev.hasTenant, TenantTypeID: testTenantType, Tenant: target.ev.tenant,
 						EventID: target.ev.eventID, SeekEpoch: target.seekEpoch, Token: target.token,
 						Action: action, HasDelay: action == commitrequest.SettleNak, DelayMicros: 1_000_000,
 					}
@@ -962,7 +962,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: workQueueStream,
-				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, Tenant: "wq-t", Type: "wq.item", Payload: []byte("wq")},
+				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "wq-t", Type: "wq.item", Payload: []byte("wq")},
 			}},
 			Catalog: m.a.catalog,
 		})
@@ -1094,7 +1094,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 			evID := m.nextEventID()
 			ops = append(ops, commitrequest.StreamEmit{
 				Stream: sid,
-				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, Tenant: tn, Type: typ, Payload: []byte("x")},
+				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Type: typ, Payload: []byte("x")},
 			})
 		}
 		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, Catalog: m.a.catalog})
@@ -1137,7 +1137,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 				ackAns, err := m.a.Commit(t.Context(), Request{
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
-						Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant,
+						Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
 						EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
 					}},
 					Catalog: m.a.catalog,
@@ -1233,7 +1233,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			evID := m.nextEventID()
 			ops = append(ops, commitrequest.StreamEmit{
 				Stream: sid,
-				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, Tenant: tn, Type: "ev", Payload: []byte("cold")},
+				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Type: "ev", Payload: []byte("cold")},
 			})
 		}
 		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, Catalog: m.a.catalog})
@@ -1278,7 +1278,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		nakAns, err := m.a.Commit(t.Context(), Request{
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
-				Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant,
+				Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
 				EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
 				Action: commitrequest.SettleNak, HasDelay: true, DelayMicros: 2_000_000,
 			}},
@@ -1347,7 +1347,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 				Snapshot: m.j.last,
 				StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 					Stream: sid,
-					Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, Tenant: tn, Type: "ev", Payload: []byte("live")},
+					Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Type: "ev", Payload: []byte("live")},
 				}},
 				Catalog: m.a.catalog,
 			})
@@ -1367,7 +1367,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 				sAns, err := m.a.Commit(t.Context(), Request{
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
-						Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant,
+						Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
 						EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
 					}},
 					Catalog: m.a.catalog,
@@ -1436,7 +1436,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			}
 			r, _ := keyspace.DecodeReceipt(d.Receipt)
 			ackOps = append(ackOps, commitrequest.ConsumerSettle{
-				Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, Tenant: d.Tenant,
+				Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
 				EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
 			})
 			delete(m.consumers[c.ID].inflight, d.EventID)
@@ -1719,7 +1719,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: workQueueStream,
-				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, Tenant: "w2b-t", Type: "wq", Payload: []byte("w2b")},
+				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Type: "wq", Payload: []byte("w2b")},
 			}},
 			Catalog: m.a.catalog,
 		})
@@ -1791,7 +1791,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm2, Set: []uint16{50}}},
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: workQueueStream,
-				Event:  logentry.StreamEvent{EventID: m.nextEventID(), HasTenant: true, Tenant: "w2b-t", Type: "wq2", Payload: []byte("mid")},
+				Event:  logentry.StreamEvent{EventID: m.nextEventID(), HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Type: "wq2", Payload: []byte("mid")},
 			}},
 			Catalog: m.a.catalog,
 		})

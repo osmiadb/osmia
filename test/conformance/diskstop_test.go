@@ -115,7 +115,7 @@ func TestStopsWithWriteFailedWhenTheCheckpointAtTheStopCannotBeWritten(t *testin
 	dir := t.TempDir()
 	const n = 10
 	seedDiskWAL(t, dir, n)
-	state := filepath.Join(dir, "shards", "shard_0", "kv")
+	state := filepath.Join(dir, "shards", "global", "kv")
 
 	s := startDiskServer(t, []string{"--data-dir", dir}, nil)
 	if err := os.Chmod(state, 0o500); err != nil {
@@ -219,7 +219,7 @@ func TestARequestInProgressEndsWithItsConnectionWhenTheServerStopsItself(t *test
 			})
 			ask(`{"op":"stalled","kind":"disk","name":"` + faultBatchHold + `"}`)
 
-			state := filepath.Join(dir, shardsDir, "shard_0", "kv")
+			state := filepath.Join(dir, shardsDir, "global", "kv")
 			if err := os.Chmod(state, 0o500); err != nil {
 				t.Fatal(err)
 			}

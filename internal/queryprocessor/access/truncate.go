@@ -22,7 +22,7 @@ func TruncateTable(tx Txn, t Table) error {
 	if _, ok := t.Tenant.Get(); ok && t.Def.HasTenant() {
 		return TruncateTenant(tx, t, t.Tenant)
 	}
-	if err := checkTruncate(tx, t.Def, t.Name, tenant.ID{}); err != nil {
+	if err := checkTruncate(tx, t.Def, t.Name, tenant.Key{}); err != nil {
 		return err
 	}
 	deleteSpans(tx, catalog.TruncateSpans(t.Def.ID))
@@ -37,7 +37,7 @@ func TruncateTable(tx Txn, t Table) error {
 // another table points to the table, unless the transaction truncated the
 // rows of that table that the link can hold before, and wrote no row of it
 // since.
-func TruncateTenant(tx Txn, t Table, id tenant.ID) error {
+func TruncateTenant(tx Txn, t Table, id tenant.Key) error {
 	if err := checkTruncate(tx, t.Def, t.Name, id); err != nil {
 		return err
 	}
@@ -55,17 +55,17 @@ func TruncateTenant(tx Txn, t Table, id tenant.ID) error {
 // tenant of the AUTO_INCREMENT columns of those tables, and the idempotency
 // keys of the tenant. The span of the idempotency keys depends on no table,
 // so the delete has a range in every catalog.
-func PurgeTenant(id tenant.ID) txn.Ranges { return purge{id: id} }
+func PurgeTenant(id tenant.Key) txn.Ranges { return purge{id: id} }
 
 // purge is the delete of PURGE TENANT of one tenant.
-type purge struct{ id tenant.ID }
+type purge struct{ id tenant.Key }
 
 // TruncateTenantSpans returns the key spans deleted by TRUNCATE TABLE in a
 // transaction with the tenant ID id in table t: table_row, index_entry,
 // unique_entry, ref_key, and row_id_map. It preserves auto_increment and
 // row_id_counter so post-TRUNCATE inserts never reuse prior numbers or row
 // IDs.
-func TruncateTenantSpans(t *catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
+func TruncateTenantSpans(t *catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	return tenantSpans(t, id)
 }
 
@@ -73,12 +73,12 @@ func TruncateTenantSpans(t *catalog.Table, id tenant.ID) ([]keyspace.Span, error
 // across tables: idempotency keys plus, for every tenanted table, table_row,
 // index_entry, unique_entry, ref_key, row_id_map, auto_increment, and
 // row_id_counter.
-func PurgeTenantSpans(tables []*catalog.Table, id tenant.ID) ([]keyspace.Span, error) {
+func PurgeTenantSpans(tables []*catalog.Table, id tenant.Key) ([]keyspace.Span, error) {
 	s, ok := id.Get()
 	if !ok {
 		return nil, errors.New("PURGE TENANT has no tenant ID")
 	}
-	scope := keyspace.ForTenant(s).Scope()
+	scope := keyspace.ForTenant(id.TypeID(), s).Scope()
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err
@@ -141,7 +141,7 @@ func deleteSpans(tx Txn, spans []keyspace.Span) {
 // that the link can hold, and wrote no row of it since. Then it records the
 // truncation in the transaction. The answer depends only on the schema, and
 // on what the transaction truncated before, not on the rows.
-func checkTruncate(tx Txn, t *catalog.Table, name string, ten tenant.ID) error {
+func checkTruncate(tx Txn, t *catalog.Table, name string, ten tenant.Key) error {
 	for _, l := range t.IncomingTableLinks {
 		if l.Table != t.ID && !tx.HasTruncated(l.Table, ten) {
 			//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows

@@ -58,10 +58,10 @@ func openMemNode(t *testing.T, mem vfs.FS) (*Node, *queryprocessor.Processor, *[
 
 func execSQLTenant(t *testing.T, lead *queryprocessor.Processor, tn string, sql ...string) {
 	t.Helper()
-	var tid tenant.ID
+	var tid tenant.Key
 	if tn != "" {
 		var err error
-		tid, err = tenant.Parse(tn, "test tenant")
+		tid, err = tenant.ForBootstrap(tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +96,7 @@ func wantObjectNotFound(t *testing.T, what string, err error, wantType, wantName
 }
 
 // pickDistinctShardTenants returns n tenant names that map to distinct
-// Data Shards (excluding shard_0).
+// Data Shards (excluding the Global Shard).
 func pickDistinctShardTenants(n *Node, count int) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -132,7 +132,7 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 			"CREATE CONSUMER c ON s (filter = 'v1.*')",
 		)
 
-		// Emit 2 events on shard_0 (no tenant) and 2 events on each of 3 distinct tenant shards = 8 events.
+		// Emit 2 events on the Global Shard (no tenant) and 2 events on each of 3 distinct tenant shards = 8 events.
 		tenants := append([]string{""}, pickDistinctShardTenants(n, 3)...)
 		for _, tn := range tenants {
 			execSQLTenant(t, lead, tn,
@@ -692,7 +692,7 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		}()
 		synctest.Wait()
 
-		// Corrupt ConsumerShardMetaKey in shard_0 KV so delivery and transitions fail to decode metadata.
+		// Corrupt ConsumerShardMetaKey in the Global Shard KV so delivery and transitions fail to decode metadata.
 		corruptKey := keyspace.ConsumerShardMetaKey(cid)
 		ans, err := n.global.adj.Load().Commit(t.Context(), commitrequest.Request{
 			Snapshot:  n.global.log.CommittedLSN(),

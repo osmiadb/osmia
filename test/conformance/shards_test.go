@@ -31,7 +31,7 @@ func TestImmediateDDLToInsertVisibilityAcrossShards(t *testing.T) {
 				sqlStep("CREATE TABLE sh_items (tn STRING, id INT64, val INT64, TENANT KEY (tn), PRIMARY KEY (id))"),
 			)
 
-			// Immediately insert into shard_0 (shared table) and two distinct
+			// Immediately insert into the Global Shard (shared table) and two distinct
 			// tenant Data Shards without any intermediate wait.
 			if got := cl.executeTx(t, sqlBatch("INSERT INTO sh_plans (id, name) VALUES (1, 'starter')")); got.code != 0 {
 				t.Fatalf("INSERT INTO sh_plans = %v", got)
@@ -49,7 +49,7 @@ func TestImmediateDDLToInsertVisibilityAcrossShards(t *testing.T) {
 			}
 			for i, tn := range tenants {
 				got, rows := cl.query(t, &osmiav1.QueryRequest{
-					Tenant: tn,
+					Tenant: tenantKey(tn),
 					Sql:    "SELECT id, val FROM sh_items",
 				})
 				if got.code != 0 || len(rows.GetRows()) != 1 {
@@ -91,7 +91,7 @@ func TestMinCatalogVersionCatchUpAcrossShards(t *testing.T) {
 			}
 
 			got, res := cl.queryWithHeaders(t, &osmiav1.QueryRequest{
-				Tenant: tenants[1],
+				Tenant: tenantKey(tenants[1]),
 				Sql:    "SELECT id, v FROM sh_mv_items",
 			}, vStr)
 			if got.code != 0 || len(res.GetRows()) != 0 {
@@ -100,7 +100,7 @@ func TestMinCatalogVersionCatchUpAcrossShards(t *testing.T) {
 
 			tooHigh := strconv.FormatUint(v1+100, 10)
 			got, _ = cl.queryWithHeaders(t, &osmiav1.QueryRequest{
-				Tenant: tenants[0],
+				Tenant: tenantKey(tenants[0]),
 				Sql:    "SELECT id FROM sh_mv_items",
 			}, tooHigh)
 			wantError(t, "Query with too-high min catalog version", got, connect.CodeInvalidArgument, "INVALID_VALUE", nil)
@@ -168,7 +168,7 @@ func TestDistinctTenantShardsCommitConcurrentlyWhileSiblingShardIsHeld(t *testin
 }
 
 // TestMultiShardCrossTenantQueries exercises CROSS TENANT queries reading a
-// shared table (shard_0) and TENANT KEY tables populated across multiple Data
+// shared table (the Global Shard) and TENANT KEY tables populated across multiple Data
 // Shards, including joins, aggregates, ORDER BY / LIMIT, and system.table_tenants.
 func TestMultiShardCrossTenantQueries(t *testing.T) {
 	parallel(t)
@@ -209,7 +209,7 @@ func TestMultiShardCrossTenantQueries(t *testing.T) {
 					{Values: []*osmiav1.Value{int64Value(2), int64Value(200)}},
 				}, true)
 
-			// 2. Cross-shard subquery correlating TENANT KEY table across shards with shared table (shard_0).
+			// 2. Cross-shard subquery correlating TENANT KEY table across shards with shared table (the Global Shard).
 			c.checkQuery(t, cl, "SELECT t.name, (SELECT SUM(u.units) FROM ct_usage AS u WHERE u.tier_id = t.id) AS total FROM ct_tiers AS t ORDER BY t.name",
 				[]*osmiav1.Column{{Name: "name", Type: "STRING"}, {Name: "total", Type: "Nullable(INT64)"}},
 				[]*osmiav1.Row{
@@ -242,7 +242,7 @@ func (c combination) checkQuery(t *testing.T, cl *client, sql string, cols []*os
 	cl.checkQueryIn(t, "", sql, cols, want, ordered)
 }
 
-// TestMultiShardCheckpointAndDiskRecovery writes across meta (DDL), shard_0
+// TestMultiShardCheckpointAndDiskRecovery writes across meta (DDL), the Global Shard
 // (shared table), and multiple tenant shards, verifies checkpoint triggers
 // reclaim WAL segments, and confirms recovery on disk restart.
 func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
@@ -292,7 +292,7 @@ func TestMultiShardCheckpointAndDiskRecovery(t *testing.T) {
 				t.Fatalf("rec_global count after restart = %v %v, want 6", got, rows.GetRows())
 			}
 			for _, tn := range tenants {
-				got, rows := rcl.query(t, &osmiav1.QueryRequest{Tenant: tn, Sql: "SELECT COUNT(*) FROM rec_items"})
+				got, rows := rcl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(tn), Sql: "SELECT COUNT(*) FROM rec_items"})
 				if got.code != 0 || rows.GetRows()[0].GetValues()[0].GetInt64Value() != 6 {
 					t.Fatalf("rec_items count for %q after restart = %v %v, want 6", tn, got, rows.GetRows())
 				}

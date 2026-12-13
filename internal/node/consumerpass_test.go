@@ -21,7 +21,7 @@ import (
 // The tests in this file run the pass of the transitions on a stepped
 // executor and a clock that stands, as the clock of the operating system
 // that a test of the test-only build stops. A hook on the clock moves it
-// right after the step of the pass on shard_0 read the state of a Consumer,
+// right after the step of the pass on the Global Shard read the state of a Consumer,
 // so that a deadline passes after the step decided that nothing was due.
 
 // T0 is the time at which the clock of the tests in this file starts.
@@ -44,20 +44,20 @@ func TestADeadlineThatPassesAfterTheReadOfAStepExpiresInThePass(t *testing.T) {
 		hooked.afterRead(func() { advance(t, clk, 600*time.Millisecond) })
 		stepTo(t, ex, &n.transitions)
 		if hooked.armed() || deadLetters(t, n, id) != 0 {
-			t.Fatalf("after the step on shard_0, the hook is armed: %t, and the DLQ has %d events, want the clock moved after the read and no event", hooked.armed(), deadLetters(t, n, id))
+			t.Fatalf("after the step on the Global Shard, the hook is armed: %t, and the DLQ has %d events, want the clock moved after the read and no event", hooked.armed(), deadLetters(t, n, id))
 		}
 		ex.RunUntilQuiet()
 		n.wakeTransitions(n.global)
 		ex.RunUntilQuiet()
 		if got := deadLetters(t, n, id); got != 1 {
-			t.Errorf("the deadline passed after the read of the step on shard_0, and the DLQ has %d events, want 1", got)
+			t.Errorf("the deadline passed after the read of the step on the Global Shard, and the DLQ has %d events, want 1", got)
 		}
 	})
 }
 
 // Two deliveries of one Consumer, with deadlines at T0+1.1s and T0+1.5s,
 // both expire when their deadlines pass during a pass that starts at
-// T0+1s. The clock moves after the read of the step on shard_0, more steps
+// T0+1s. The clock moves after the read of the step on the Global Shard, more steps
 // run, and then the clock moves again. The expiry of the first delivery
 // does not hide the deadline of the second, and a deadline that passed
 // after a read is not lost: also when the read was in the step that
@@ -91,7 +91,7 @@ func TestTwoDeadlinesOfAConsumerThatPassDuringThePassBothExpire(t *testing.T) {
 				hooked.afterRead(func() { advance(t, clk, c.afterRead) })
 				stepTo(t, ex, &n.transitions)
 				if hooked.armed() {
-					t.Fatal("the step on shard_0 did not read the state of the Consumer")
+					t.Fatal("the step on the Global Shard did not read the state of the Consumer")
 				}
 				if c.first {
 					stepUntil(t, ex, func() bool { return deadLetters(t, n, id) > 0 })
@@ -166,7 +166,7 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 				t.Errorf("a pass after the drop of the Consumer took %d steps, want %d: no work", got, len(n.dataShards))
 			}
 			if got := n.global.nextTransition.Load(); got != noTransition {
-				t.Errorf("after the drop of the Consumer, the next transition of shard_0 is %d, want none", got)
+				t.Errorf("after the drop of the Consumer, the next transition of the Global Shard is %d, want none", got)
 			}
 		})
 	})
@@ -258,7 +258,7 @@ func advance(t *testing.T, clk *clock.Virtual, d time.Duration) {
 
 // steppedNode opens a node on a disk in memory on clk, with an executor in
 // the stepped mode, and leads it. The test runs the steps. The first shard
-// of a pass is shard_0.
+// of a pass is the Global Shard.
 func steppedNode(t *testing.T, clk clock.Clock) (*Node, *background.Executor) {
 	t.Helper()
 	ex := background.New(background.Options{Clock: clk, Stepped: true})
@@ -327,7 +327,7 @@ func boundedQuiet(t *testing.T, ex *background.Executor) int {
 
 // deliveryConsumer creates the Stream "jobs", and the Consumer "w" on it
 // with the ack_wait and the max_deliver, and emits the events to the
-// Stream on shard_0. It returns the IDs of the Stream and the Consumer.
+// Stream on the Global Shard. It returns the IDs of the Stream and the Consumer.
 func deliveryConsumer(t *testing.T, n *Node, ackWaitMicros int64, maxDeliver uint64, events int) (catalog.ObjectID, uint64) {
 	t.Helper()
 	def := catalog.NewStream(0)
@@ -340,7 +340,7 @@ func deliveryConsumer(t *testing.T, n *Node, ackWaitMicros int64, maxDeliver uin
 }
 
 // deliverOne commits a delivery of one event of the Consumer id of the
-// stream on shard_0, and waits for its apply.
+// stream on the Global Shard, and waits for its apply.
 func deliverOne(t *testing.T, n *Node, stream catalog.ObjectID, id uint64) {
 	t.Helper()
 	deliverOn(t, n, n.global, stream, id, 1)
@@ -369,7 +369,7 @@ func deliverOn(t *testing.T, n *Node, sh *shardUnit, stream catalog.ObjectID, id
 }
 
 // deadLetters returns the number of the events in the DLQ of the Consumer
-// id on shard_0.
+// id on the Global Shard.
 func deadLetters(t *testing.T, n *Node, id uint64) uint64 {
 	t.Helper()
 	return deadLettersOn(t, n.global, id)

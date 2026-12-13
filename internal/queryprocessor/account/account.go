@@ -100,20 +100,20 @@ const (
 // class of the request, and the context whose end cancels it.
 type Request struct {
 	ctx    context.Context
-	tenant tenant.ID
+	tenant tenant.Key
 	class  Class
 }
 
 // NewRequest returns the account of a request with the tenant ID tenant, or
 // the zero ID for a request with none, and of the class class, which ctx
 // cancels.
-func NewRequest(ctx context.Context, tenant tenant.ID, class Class) *Request {
+func NewRequest(ctx context.Context, tenant tenant.Key, class Class) *Request {
 	return &Request{ctx: ctx, tenant: tenant, class: class}
 }
 
 // Tenant returns the tenant ID of the request, or the zero ID when it has
 // none.
-func (r *Request) Tenant() tenant.ID { return r.tenant }
+func (r *Request) Tenant() tenant.Key { return r.tenant }
 
 // Context returns the context whose end cancels the request.
 func (r *Request) Context() context.Context { return r.ctx }

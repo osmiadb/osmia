@@ -96,18 +96,18 @@ func TestAReadByAUniqueConstraintThatReadsItsColumnsRecordsItsEntriesAlone(t *te
 func TestACoveringReadOfATenantIDThatNoValueHasReadsNoRow(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	batch(t, l, step("CREATE TABLE n (tn INT64, id INT64, s STRING, e STRING, TENANT KEY (tn), PRIMARY KEY (id), INDEX (s), UNIQUE (e))"))
-	seven, err := tenant.Parse("7", "the tenant of the test")
+	seven, err := tenant.ForBootstrap("7")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := executeTx(l, t.Context(), seven, []Step{step("INSERT INTO n (id, s, e) VALUES (1, 'a', 'x')")}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	padded, err := tenant.Parse("007", "the tenant of the test")
+	padded, err := tenant.ForBootstrap("007")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for ten, want := range map[tenant.ID]int{seven: 1, padded: 0} {
+	for ten, want := range map[tenant.Key]int{seven: 1, padded: 0} {
 		for _, sql := range []string{"SELECT tn FROM n WHERE s = 'a'", "SELECT tn FROM n ORDER BY s", "SELECT tn FROM n WHERE e = 'x'"} {
 			res, err := executeTx(l, t.Context(), ten, []Step{step(sql)}, nil, nil)
 			if err != nil || len(res[0].Rows) != want {

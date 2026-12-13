@@ -74,13 +74,13 @@ func FuzzStreamEvent(f *testing.F) {
 	f.Fuzz(func(t *testing.T, payload []byte, typ, n1, v1, n2, v2 string, hasTenant bool, tenant string, at int64, seq uint64) {
 		e := logentry.StreamEvent{
 			EventID: [16]byte{0x01, 0x93, 15: byte(seq)}, Seq: seq, EmittedAt: at, VisibleAt: at + 1,
-			Type: typ, HasTenant: hasTenant, Tenant: tenant, HasOrderingKey: len(typ)%2 == 0, OrderingKey: n1,
+			Type: typ, HasTenant: hasTenant, TenantTypeID: testTenantType, Tenant: tenant, HasOrderingKey: len(typ)%2 == 0, OrderingKey: n1,
 			HasName: hasTenant && len(payload)%2 == 1, Name: v2,
 			Headers: []logentry.StreamHeader{{Name: n1, Value: v1}, {Name: n2, Value: v2}},
 			Payload: payload,
 		}
 		if !e.HasTenant {
-			e.Tenant = ""
+			e.TenantTypeID, e.Tenant = 0, ""
 		}
 		if !e.HasOrderingKey {
 			e.OrderingKey = ""
@@ -153,5 +153,38 @@ func TestDecodeStreamEventRefusesBytesThatAreNotAnEvent(t *testing.T) {
 	}
 	if _, err := logentry.DecodeStreamEvent([]byte{0xff, 0xff}); err == nil {
 		t.Error("DecodeStreamEvent decoded bytes that are not Protobuf")
+	}
+}
+
+// testTenantType is the tenant type ID of the tenants of the tests.
+const testTenantType uint64 = 1
+
+// The tenant type ID of an event goes with its tenant ID: an event with a
+// tenant has a tenant type ID that is not 0, and an event with no tenant has
+// none.
+func TestAnEventHasATenantTypeIDWithItsTenant(t *testing.T) {
+	e := logentry.StreamEvent{EventID: [16]byte{1}, Seq: 1, Type: "t", HasTenant: true, TenantTypeID: 7, Tenant: "acme"}
+	data, err := logentry.EncodeStreamEvent(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := logentry.DecodeStreamEvent(data); err != nil || got.TenantTypeID != 7 || got.Tenant != "acme" || !got.HasTenant {
+		t.Fatalf("DecodeStreamEvent = %+v, %v, want the tenant 7:acme", got, err)
+	}
+	zero := e
+	zero.TenantTypeID = 0
+	if _, err := logentry.EncodeStreamEvent(zero); err == nil {
+		t.Error("EncodeStreamEvent took a tenant with the tenant type ID 0")
+	}
+	typeID, id := uint64(7), "acme"
+	var zeroID uint64
+	for name, msg := range map[string]*internalv1.StreamEventRecord{
+		"a tenant ID and no tenant type ID": {EventId: make([]byte, 16), Tenant: &id},
+		"a tenant type ID and no tenant ID": {EventId: make([]byte, 16), TenantTypeId: &typeID},
+		"the tenant type ID 0":              {EventId: make([]byte, 16), Tenant: &id, TenantTypeId: &zeroID},
+	} {
+		if _, err := logentry.DecodeStreamEvent(marshal(t, msg)); err == nil || !strings.Contains(err.Error(), "tenant type ID") {
+			t.Errorf("%s: DecodeStreamEvent error = %v, want one about the tenant type ID", name, err)
+		}
 	}
 }

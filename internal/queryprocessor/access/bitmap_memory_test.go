@@ -52,7 +52,7 @@ func bitmapMemoryTestTable(t *testing.T) (*catalog.Table, catalog.IndexID, catal
 
 func newBitmapAcct(t *testing.T) *account.Statement {
 	t.Helper()
-	return account.NewRequest(t.Context(), tenant.ID{}, account.User).
+	return account.NewRequest(t.Context(), tenant.Key{}, account.User).
 		Transaction(func() error { return nil }).
 		Statement()
 }

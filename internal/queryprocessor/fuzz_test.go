@@ -119,17 +119,17 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		step("CREATE STREAM alerts"),
 		step("CREATE CONSUMER alerts_worker ON alerts"),
 	}
-	if _, err := executeTx(proc, ctx, tenant.ID{}, ddl, nil, nil); err != nil {
+	if _, err := executeTx(proc, ctx, tenant.Key{}, ddl, nil, nil); err != nil {
 		h.close(tb)
 		tb.Fatalf("seed DDL failed: %v", err)
 	}
 
-	t1, err := tenant.Parse("t1", "tenant")
+	t1, err := tenant.ForBootstrap("t1")
 	if err != nil {
 		h.close(tb)
 		tb.Fatal(err)
 	}
-	t2, err := tenant.Parse("t2", "tenant")
+	t2, err := tenant.ForBootstrap("t2")
 	if err != nil {
 		h.close(tb)
 		tb.Fatal(err)
@@ -166,7 +166,7 @@ func newFuzzHarness(tb testing.TB, clk clock.Clock, ex *background.Executor) *fu
 		tb.Fatalf("seed t2 data failed: %v", err)
 	}
 
-	if _, err := executeTx(proc, ctx, tenant.ID{}, []Step{
+	if _, err := executeTx(proc, ctx, tenant.Key{}, []Step{
 		step("INSERT INTO shared_kv (k, v) VALUES ('alpha', 10), ('beta', NULL)"),
 	}, nil, nil); err != nil {
 		h.close(tb)
@@ -591,7 +591,7 @@ const maxFuzzPageSteps = 64
 func verifyPaginationWalk(
 	t *testing.T,
 	h *fuzzHarness,
-	tn tenant.ID,
+	tn tenant.Key,
 	sql string,
 	params []types.Value,
 	pageSize uint32,
@@ -822,14 +822,14 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 	})
 
 	f.Fuzz(func(t *testing.T, sql, tenantStr string, paramBytes []byte, pageSize uint32, pageToken string) {
-		var tn tenant.ID
+		var tn tenant.Key
 		if tenantStr != "" {
-			parsed, err := tenant.Parse(tenantStr, "the field tenant of the request")
+			parsed, err := tenant.ForBootstrap(tenantStr)
 			if err != nil {
 				assertNoInternalError(t, "tenant.Parse", sql, err)
 				// Still exercise SQL execution under a valid tenant when tenantStr is malformed.
 				if len(tenantStr)%2 == 0 {
-					tn, _ = tenant.Parse("t1", "tenant")
+					tn, _ = tenant.ForBootstrap("t1")
 				}
 			} else {
 				tn = parsed
@@ -1272,9 +1272,9 @@ func (c *cowMultiFuzzCluster) close(tb testing.TB) {
 
 func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 	tb.Helper()
-	_, mErr := executeTx(c.query, context.Background(), tenant.ID{}, steps, nil, nil)
+	_, mErr := executeTx(c.query, context.Background(), tenant.Key{}, steps, nil, nil)
 	assertNoInternalError(tb, "multi DDL", steps[0].SQL, mErr)
-	_, rErr := executeTx(c.ref.inst.proc, context.Background(), tenant.ID{}, steps, nil, nil)
+	_, rErr := executeTx(c.ref.inst.proc, context.Background(), tenant.Key{}, steps, nil, nil)
 	assertNoInternalError(tb, "ref DDL", steps[0].SQL, rErr)
 	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
 		tb.Fatalf("DDL %q parity mismatch: multi=%v ref=%v", steps[0].SQL, mErr, rErr)
@@ -1323,9 +1323,9 @@ func (c *cowMultiFuzzCluster) ddl(tb testing.TB, steps ...Step) error {
 
 func (c *cowMultiFuzzCluster) execShared(tb testing.TB, steps ...Step) error {
 	tb.Helper()
-	mRes, mErr := executeTx(c.router.global.proc, context.Background(), tenant.ID{}, steps, nil, nil)
+	mRes, mErr := executeTx(c.router.global.proc, context.Background(), tenant.Key{}, steps, nil, nil)
 	assertNoInternalError(tb, "multi shared ExecuteTx", steps[0].SQL, mErr)
-	rRes, rErr := executeTx(c.ref.inst.proc, context.Background(), tenant.ID{}, steps, nil, nil)
+	rRes, rErr := executeTx(c.ref.inst.proc, context.Background(), tenant.Key{}, steps, nil, nil)
 	assertNoInternalError(tb, "ref shared ExecuteTx", steps[0].SQL, rErr)
 	if (mErr == nil) != (rErr == nil) || errorReason(mErr) != errorReason(rErr) {
 		tb.Fatalf("shared ExecuteTx %q parity mismatch: multi=%v ref=%v", steps[0].SQL, mErr, rErr)
@@ -1347,11 +1347,11 @@ func (c *cowMultiFuzzCluster) execShared(tb testing.TB, steps ...Step) error {
 
 func (c *cowMultiFuzzCluster) execTenant(tb testing.TB, tnStr string, steps ...Step) error {
 	tb.Helper()
-	tn, err := tenant.Parse(tnStr, "fuzz tenant")
+	tn, err := tenant.ForBootstrap(tnStr)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	sh, err := c.router.ShardForTenant(tnStr)
+	sh, err := c.router.ShardForTenant(tenant.BootstrapTypeID, tnStr)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -1380,10 +1380,10 @@ func (c *cowMultiFuzzCluster) execTenant(tb testing.TB, tnStr string, steps ...S
 
 func (c *cowMultiFuzzCluster) checkQuery(t *testing.T, tnStr, sql string, pageSize uint32) {
 	t.Helper()
-	var tn tenant.ID
+	var tn tenant.Key
 	if tnStr != "" {
 		var err error
-		tn, err = tenant.Parse(tnStr, "fuzz query tenant")
+		tn, err = tenant.ForBootstrap(tnStr)
 		if err != nil {
 			t.Fatal(err)
 		}

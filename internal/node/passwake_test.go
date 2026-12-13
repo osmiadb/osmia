@@ -99,7 +99,7 @@ func TestASeekWakesItsBackfill(t *testing.T) {
 		emitEvents(t, n, def.ID, *def, "tenant-a", commitrequest.MaxSeekEvents+1)
 		sh := shardOf(n, "tenant-a")
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-			commitrequest.ConsumerSeek{Stream: logentry.StreamID(def.ID), Consumer: uint64(id), HasTenant: true, Tenant: "tenant-a", To: commitrequest.SeekEarliest},
+			commitrequest.ConsumerSeek{Stream: logentry.StreamID(def.ID), Consumer: uint64(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: "tenant-a", To: commitrequest.SeekEarliest},
 		}})
 		n.o.Executor.RunUntilQuiet()
 		seeking := readState(t, sh, func(v *statemachine.View) (bool, error) {
@@ -120,10 +120,10 @@ func TestATruncateAndAPurgeWakeTheRetirement(t *testing.T) {
 		op   func(id catalog.ObjectID, tenant string) commitrequest.StreamOp
 	}{
 		{"truncate", func(id catalog.ObjectID, tenant string) commitrequest.StreamOp {
-			return commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: tenant}
+			return commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant}
 		}},
 		{"purge", func(id catalog.ObjectID, tenant string) commitrequest.StreamOp {
-			return commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(id), Tenant: tenant}
+			return commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(id), TenantTypeID: testTenantType, Tenant: tenant}
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -172,7 +172,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		var eid [16]byte
 		eid[0] = 0x03
 		ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Type: "test.held", HasTenant: true, Tenant: b, Payload: []byte("held")}},
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Type: "test.held", HasTenant: true, TenantTypeID: testTenantType, Tenant: b, Payload: []byte("held")}},
 		}})
 		if err != nil || ans.Kind != commitrequest.Committed || ans.LSN != held {
 			t.Fatalf("the commit of the held entry = %+v, %v, want committed at LSN %d", ans, err, held)
@@ -180,7 +180,7 @@ func TestAWokenPassReadsTheEntryThatWokeIt(t *testing.T) {
 		sh.adj.Load().Release(ans.Ticket)
 		<-paused
 		commitAsProcessor(t, n, sh, commitrequest.Request{Snapshot: held, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: a},
+			commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: a},
 		}})
 		quiet := make(chan struct{})
 		go func() {

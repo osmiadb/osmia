@@ -158,8 +158,8 @@ func checkEncodedBitmapValue(encodedVal []byte) error {
 
 // DecodeBitmapForwardKey decodes a forward bitmap chunk key (0x00) into its
 // table ID, index ID, tenant, indexed value, and chunk ID.
-func DecodeBitmapForwardKey(key []byte, hasTenant bool, kind ValueKind) (tableID, indexID uint64, tenant Tenant, val BitmapValue, chunkID uint64, err error) {
-	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, hasTenant)
+func DecodeBitmapForwardKey(key []byte, tenantTypeID uint64, kind ValueKind) (tableID, indexID uint64, tenant Tenant, val BitmapValue, chunkID uint64, err error) {
+	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, 0, Tenant{}, BitmapValue{}, 0, err
 	}
@@ -276,8 +276,8 @@ func BitmapReverseKey(tableID, indexID uint64, tenant Tenant, rowID uint64) ([]b
 
 // DecodeBitmapReverseKey decodes a reverse row-value key (0x01) into its table
 // ID, index ID, tenant, and row ID.
-func DecodeBitmapReverseKey(key []byte, hasTenant bool) (tableID, indexID uint64, tenant Tenant, rowID uint64, err error) {
-	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, hasTenant)
+func DecodeBitmapReverseKey(key []byte, tenantTypeID uint64) (tableID, indexID uint64, tenant Tenant, rowID uint64, err error) {
+	tableID, indexID, tenant, rest, err := DecodeIndexEntryPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, 0, Tenant{}, 0, err
 	}
@@ -410,7 +410,7 @@ func DecodeBitmapReverseArrayValues(data []byte, kind ValueKind) ([]Value, error
 // DecodeRowIdMapPrefix decodes the table ID and optional tenant ID of a
 // row_id_map key or span start, returning any trailing bytes (such as the
 // encoded row ID).
-func DecodeRowIdMapPrefix(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, rest []byte, err error) {
+func DecodeRowIdMapPrefix(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rest []byte, err error) {
 	rest, err = cutTag(key, keys.RowIdMap)
 	if err != nil {
 		return 0, Tenant{}, nil, err
@@ -419,11 +419,9 @@ func DecodeRowIdMapPrefix(key []byte, hasTenant bool) (tableID uint64, tenant Te
 	if err != nil {
 		return 0, Tenant{}, nil, fmt.Errorf("decode a row_id_map key: %w", err)
 	}
-	if hasTenant {
-		tenant, rest, err = decodeBucketedTenant(rest)
-		if err != nil {
-			return 0, Tenant{}, nil, fmt.Errorf("decode a row_id_map key: %w", err)
-		}
+	tenant, rest, err = decodeTableTenant(rest, tenantTypeID)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a row_id_map key: %w", err)
 	}
 	return tableID, tenant, rest, nil
 }

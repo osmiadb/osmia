@@ -335,7 +335,7 @@ func newWrites(t *testing.T, tbl Table, r *rand.Rand, ids ...int64) *run {
 // begin begins the transaction of the run on the state of the run.
 func (w *run) begin(t *testing.T) {
 	snap := &accessTestSnap{values: maps.Clone(w.base), lsn: 1, taken: time.Unix(0, 0)}
-	w.tx = txn.New(snap, w.lead, account.NewRequest(t.Context(), tenant.ID{}, account.User))
+	w.tx = txn.New(snap, w.lead, account.NewRequest(t.Context(), tenant.Key{}, account.User))
 	w.ids = map[int64]bool{}
 	for k, v := range w.base {
 		if bytes.HasPrefix([]byte(k), keyspace.TableRowGroupSpan(uint64(w.tbl.Def.ID)).Start) {

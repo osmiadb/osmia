@@ -103,10 +103,20 @@ message MapEntry {
 // column or the expression, the request fails with TYPE_MISMATCH. There is no
 // implicit type conversion.
 
+// TenantKey names one tenant: the name of its tenant type, and its tenant
+// ID. type is "<namespace>.<type>", or "<type>" for a type in the namespace
+// public. id is the tenant ID in the canonical text form of the base type of
+// the tenant type. A request that omits the message does not specify a
+// tenant.
+message TenantKey {
+  string type = 1;
+  string id = 2;
+}
+
 message QueryRequest {
   string sql = 1;
   map<string, Value> params = 7;
-  string tenant = 3;          // If omitted, the read does not specify a tenant ID.
+  TenantKey tenant = 3;       // If omitted, the read does not specify a tenant.
   string tag = 4;             // Optional. A name that identifies the operation.
   uint32 page_size = 5;       // Optional. The maximum number of rows in one page. 0 disables pagination.
   string page_token = 6;      // Optional. An opaque token from a previous page response.
@@ -131,7 +141,7 @@ message TransactionRequest {
 }
 
 message BeginTx {
-  string tenant = 1;           // If omitted, the transaction does not specify a tenant ID.
+  TenantKey tenant = 1;        // If omitted, the transaction does not specify a tenant.
   string idempotency_key = 2;  // If the key is recorded, the stream ends with committed (with replayed set) instead of begun.
   google.protobuf.Duration idempotency_ttl = 3;   // If omitted, 1 hour. The maximum is 7 days.
   string tag = 4;              // Optional. A name that identifies the operation.
@@ -169,8 +179,8 @@ message ExecuteTxRequest {
   // SQL steps that run in order. Each step can have a conditional guard.
   repeated SqlStep steps = 9;
 
-  // The tenant ID. If omitted, the transaction does not specify a tenant ID.
-  string tenant = 6;
+  // The tenant. If omitted, the transaction does not specify a tenant.
+  TenantKey tenant = 6;
 
   // Optional. A name that identifies the operation.
   string tag = 7;
@@ -344,7 +354,7 @@ message DeliveredMessage {
   uint64 seq = 3;
   google.protobuf.Timestamp emitted_at = 4;
   string type = 5;
-  string tenant = 6;
+  TenantKey tenant = 6;          // The tenant of the event. Omitted for an event with no tenant.
   uint64 deliver_count = 7;
   map<string, string> headers = 8;
   bytes payload = 9;

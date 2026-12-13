@@ -235,7 +235,7 @@ func (s *CatalogSyncer) prune() {
 	}
 }
 
-// SyncAllTo ensures every Data Shard (shard_0 and shard_1..shard_8) has applied
+// SyncAllTo ensures every Data Shard ("global" and shard_1..shard_8) has applied
 // at least catalog version target.
 func (s *CatalogSyncer) SyncAllTo(ctx context.Context, target logentry.LSN) error {
 	if target == 0 {

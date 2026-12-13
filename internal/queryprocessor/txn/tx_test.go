@@ -175,7 +175,7 @@ func wantReason(t *testing.T, what string, err error, want reasons.Error) {
 // request returns the account of a request of a client with no tenant,
 // which the end of the test cancels.
 func request(t *testing.T) *account.Request {
-	return account.NewRequest(t.Context(), tenant.ID{}, account.User)
+	return account.NewRequest(t.Context(), tenant.Key{}, account.User)
 }
 
 // recount fails the test when the account of tx counts other sizes than the

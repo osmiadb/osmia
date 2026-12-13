@@ -589,7 +589,7 @@ func scanBitmapPageWithProbes(tx ReverseTxn, acct *account.Statement, t Table, o
 	fwdPrefixLen := len(fwdPrefix) + 1 // +1 for bitmapForwardMark (0x00)
 
 	parseChunkKey := func(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
-		_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.HasTenant(), valKind)
+		_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.TenantTypeID(), valKind)
 		if err != nil {
 			return nil, types.Value{}, 0, err
 		}
@@ -1307,7 +1307,7 @@ func buildBitmapPagePhases(t Table, tableID uint64, spec bitmapIndexSpec, kt key
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}
-			_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, t.Def.HasTenant())
+			_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, t.Def.TenantTypeID())
 			if err != nil {
 				return nil, nil, nil, invalidPageBoundary()
 			}
@@ -1520,7 +1520,7 @@ func streamLazyLinkOrigin(
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			_, _, _, bv, chunkID, err := keyspace.DecodeBitmapForwardKey(key, t.Def.HasTenant(), valKind)
+			_, _, _, bv, chunkID, err := keyspace.DecodeBitmapForwardKey(key, t.Def.TenantTypeID(), valKind)
 			if err != nil {
 				return err
 			}
@@ -1813,14 +1813,14 @@ func streamLazyMultiOrderBy(
 			var encVal []byte
 			var chunkID uint64
 			if ph.isNull {
-				_, _, _, _, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.HasTenant(), valKind)
+				_, _, _, _, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.TenantTypeID(), valKind)
 				if err != nil {
 					return err
 				}
 				encVal = bitmapNullEncoded
 				chunkID = cid
 			} else {
-				_, _, _, _, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.HasTenant(), valKind)
+				_, _, _, _, cid, err := keyspace.DecodeBitmapForwardKey(key, t.Def.TenantTypeID(), valKind)
 				if err != nil {
 					return err
 				}
@@ -2375,7 +2375,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 	fwdPrefixLen := len(fwdPrefix) + 1
 
 	parseTargetChunkKey := func(key []byte) (encVal []byte, orderVal types.Value, chunkID uint64, err error) {
-		_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, target.Def.HasTenant(), valKind)
+		_, _, _, bv, cid, err := keyspace.DecodeBitmapForwardKey(key, target.Def.TenantTypeID(), valKind)
 		if err != nil {
 			return nil, types.Value{}, 0, err
 		}
@@ -2497,7 +2497,7 @@ func ScanCrossLinkPage(tx ReverseTxn, acct *account.Statement, t Table, opts Cro
 						if err := acct.Pass(n); err != nil {
 							return err
 						}
-						_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(key, t.Def.HasTenant())
+						_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(key, t.Def.TenantTypeID())
 						if err != nil {
 							return err
 						}
@@ -3041,7 +3041,7 @@ func buildCrossLinkPagePhases(
 		if err != nil {
 			return nil, nil, nil, invalidPageBoundary()
 		}
-		_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, origin.Def.HasTenant())
+		_, _, pkBytes, err := keyspace.DecodeTableRowPrefix(rk, origin.Def.TenantTypeID())
 		if err != nil {
 			return nil, nil, nil, invalidPageBoundary()
 		}

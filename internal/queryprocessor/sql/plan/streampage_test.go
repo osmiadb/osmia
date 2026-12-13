@@ -35,7 +35,7 @@ func (c oneStream) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, er
 
 // streamPageOf binds the paginated SELECT sql of the events of ev, as a
 // Query with the tenant ID tn, and returns its plan.
-func streamPageOf(t *testing.T, tn tenant.ID, sql string) (*PagePlan, error) {
+func streamPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
@@ -55,7 +55,7 @@ func streamPageOf(t *testing.T, tn tenant.ID, sql string) (*PagePlan, error) {
 // BY reads every event. A read by seq keeps the bounds of emitted_at, which
 // narrow it too.
 func TestAPaginatedSelectOfAStreamReadsByKeyOnlyInTheOrderOfSeq(t *testing.T) {
-	tn, err := tenant.Of(types.StringValue("acme"), "")
+	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestAPaginatedQueryOfAStreamWithoutATenantPinsOne(t *testing.T) {
 		{"SELECT type FROM ev WHERE tenant = CAST(uuidv7() AS STRING) ORDER BY seq", false},
 		{"SELECT type FROM ev WHERE tenant IS NOT NULL ORDER BY seq", false},
 	} {
-		p, err := streamPageOf(t, tenant.ID{}, c.sql)
+		p, err := streamPageOf(t, tenant.Key{}, c.sql)
 		if !c.pinned {
 			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 				t.Errorf("%s: %v, want INVALID_REQUEST", c.sql, err)
@@ -121,7 +121,7 @@ func TestAPaginatedQueryOfAStreamWithoutATenantPinsOne(t *testing.T) {
 // BY seq. Bounds of emitted_at do not narrow the read in the order of
 // visible_at.
 func TestAPaginatedSelectOfScheduledEventsReadsByKeyOnlyInTheOrderOfVisibleAt(t *testing.T) {
-	tn, err := tenant.Of(types.StringValue("acme"), "")
+	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestAPaginatedQueryOfScheduledEventsWithoutATenantPinsOne(t *testing.T) {
 		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at", false},
 		{"SELECT type FROM scheduled_events(ev) WHERE tenant = type ORDER BY visible_at", false},
 	} {
-		p, err := streamPageOf(t, tenant.ID{}, c.sql)
+		p, err := streamPageOf(t, tenant.Key{}, c.sql)
 		if !c.pinned {
 			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 				t.Errorf("%s: %v, want INVALID_REQUEST", c.sql, err)

@@ -151,16 +151,15 @@ type Txn interface {
 	// Seek moves the Consumer of s, whose name with its namespace is name,
 	// for the tenant of the transaction, as s says, at the commit.
 	Seek(s commitrequest.ConsumerSeek, name string) error
-	// TruncateStream deletes the events of the tenant tenant of the Stream
-	// id at the commit, or its events with no tenant when hasTenant is
-	// false.
-	TruncateStream(id catalog.ObjectID, name string, hasTenant bool, tenant string)
-	// PurgeStreams deletes the events of the tenant tenant in each Stream of
-	// the catalog of the commit.
-	PurgeStreams(tenant string)
-	// Tenant returns the tenant ID of the transaction, or the zero ID when
-	// it has none.
-	Tenant() tenant.ID
+	// TruncateStream deletes the events of the tenant tn of the Stream id
+	// at the commit, or its events with no tenant when tn is the zero Key.
+	TruncateStream(id catalog.ObjectID, name string, tn tenant.Key)
+	// PurgeStreams deletes the events of the tenant tn in each Stream of the
+	// catalog of the commit.
+	PurgeStreams(tn tenant.Key)
+	// Tenant returns the tenant of the transaction, or the zero Key when it
+	// has none.
+	Tenant() tenant.Key
 	// Time returns the transaction time: the leader time at which the
 	// leader took the snapshot of the transaction.
 	Time() time.Time
@@ -219,7 +218,7 @@ type Column = bind.Column
 // or a request with the tenant ID tn. It returns INVALID_REQUEST when it
 // cannot. The class of the kind of the statement decides the RPCs that can
 // send it, and whether a request with a tenant ID can.
-func Check(p *syntax.Parsed, rpc statements.Rpc, tn tenant.ID) error {
+func Check(p *syntax.Parsed, rpc statements.Rpc, tn tenant.Key) error {
 	kind := p.Statement.Kind()
 	class := kind.Class()
 	if !class.Sends(rpc) {

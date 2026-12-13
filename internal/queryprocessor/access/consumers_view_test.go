@@ -70,7 +70,7 @@ func (s *consumerViewState) stats(id uint64, kt keyspace.Tenant, st keyspace.Con
 func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 	s := &consumerViewState{t: t, keys: map[string][]byte{}}
 	const id, other = 5, 6
-	live, held, both, done, others := keyspace.ForTenant("live"), keyspace.ForTenant("held"), keyspace.ForTenant("both"), keyspace.ForTenant("done"), keyspace.ForTenant("others")
+	live, held, both, done, others := keyspace.ForTenant(tenant.BootstrapTypeID, "live"), keyspace.ForTenant(tenant.BootstrapTypeID, "held"), keyspace.ForTenant(tenant.BootstrapTypeID, "both"), keyspace.ForTenant(tenant.BootstrapTypeID, "done"), keyspace.ForTenant(tenant.BootstrapTypeID, "others")
 	s.live(live, 10)
 	s.stats(id, live, keyspace.ConsumerTenantStats{LagCount: 2})
 	s.owner(held, 3, keyspace.StreamOwnerConsumer(id))
@@ -84,7 +84,7 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 	s.stats(other, others, keyspace.ConsumerTenantStats{DLQCount: 1})
 	c := &catalog.Consumer{ID: id, Stream: pageStreamID}
 
-	read := func(tn tenant.ID) map[string]keyspace.ConsumerTenantStats {
+	read := func(tn tenant.Key) map[string]keyspace.ConsumerTenantStats {
 		t.Helper()
 		got := map[string]keyspace.ConsumerTenantStats{}
 		err := ReadConsumerTenants(s.look, pageStatement(t), c, tn, func(ct ConsumerTenant) error {
@@ -100,11 +100,11 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 		}
 		return got
 	}
-	all := read(tenant.ID{})
+	all := read(tenant.Key{})
 	if len(all) != 3 || all["live"].LagCount != 2 || all["held"].DLQBytes != 7 || all["both"].InflightCount != 1 {
 		t.Errorf("the tenants of the Consumer = %+v, want live, held, and both with their counts", all)
 	}
-	held1, err := tenant.Parse("held", "the tenant")
+	held1, err := tenant.ForBootstrap("held")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,13 +31,13 @@ func (c *simCluster) groupOf(id string) *journaltest.Group {
 
 // createTables creates a tenant table kv and a SHARED table plans on p, and
 // writes a row of each.
-func (c *simCluster) createTables(p *queryprocessor.Processor, ta tenant.ID) {
+func (c *simCluster) createTables(p *queryprocessor.Processor, ta tenant.Key) {
 	c.t.Helper()
 	c.mustDDL(p,
 		"CREATE TABLE kv (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))",
 		"CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
 	c.mustExec(p, ta, "INSERT INTO kv (id, v) VALUES (1, 10)")
-	c.mustExec(p, tenant.ID{}, "INSERT INTO plans (id, lim) VALUES (1, 100)")
+	c.mustExec(p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (1, 100)")
 }
 
 // A transaction of the leader whose commit appends its entry after a
@@ -75,9 +75,9 @@ func TestANewLeaderReplacesTheEntryThatTheOldLeaderDidNotCommit(t *testing.T) {
 			t.Fatalf("the new leader reads the rows %v, want [1]", got)
 		}
 		c.mustExec(p2, ta, "INSERT INTO kv (id, v) VALUES (3, 30)")
-		c.mustExec(p2, tenant.ID{}, "UPDATE plans SET lim = 200 WHERE id = 1")
+		c.mustExec(p2, tenant.Key{}, "UPDATE plans SET lim = 200 WHERE id = 1")
 		c.mustDDL(p2, "CREATE TABLE second (id INT64, PRIMARY KEY (id))")
-		c.mustExec(p2, tenant.ID{}, "INSERT INTO second (id) VALUES (2)")
+		c.mustExec(p2, tenant.Key{}, "INSERT INTO second (id) VALUES (2)")
 		if got := g.Info(2).CommittedLSN; got < lost {
 			t.Fatalf("the new leader committed up to LSN %d, want at least the LSN %d of the lost entry", got, lost)
 		}
@@ -88,15 +88,15 @@ func TestANewLeaderReplacesTheEntryThatTheOldLeaderDidNotCommit(t *testing.T) {
 		if got := c.mustInts(p1, ta, "SELECT id FROM kv ORDER BY id"); !slices.Equal(got, []int64{1, 3}) {
 			t.Fatalf("the old leader in its new term reads the rows %v, want [1 3]", got)
 		}
-		if got := c.mustInts(p1, tenant.ID{}, "SELECT lim FROM plans"); !slices.Equal(got, []int64{200}) {
+		if got := c.mustInts(p1, tenant.Key{}, "SELECT lim FROM plans"); !slices.Equal(got, []int64{200}) {
 			t.Fatalf("the old leader in its new term reads the SHARED rows %v, want [200]", got)
 		}
 		c.mustDDL(p1, "CREATE TABLE third (id INT64, PRIMARY KEY (id))")
-		c.mustExec(p1, tenant.ID{}, "INSERT INTO third (id) VALUES (3)")
-		if got := c.mustInts(p1, tenant.ID{}, "SELECT id FROM second"); !slices.Equal(got, []int64{2}) {
+		c.mustExec(p1, tenant.Key{}, "INSERT INTO third (id) VALUES (3)")
+		if got := c.mustInts(p1, tenant.Key{}, "SELECT id FROM second"); !slices.Equal(got, []int64{2}) {
 			t.Fatalf("after a DDL of the new term, the table of the other leader has the rows %v, want [2]", got)
 		}
-		if got := c.mustInts(p1, tenant.ID{}, "SELECT id FROM third"); !slices.Equal(got, []int64{3}) {
+		if got := c.mustInts(p1, tenant.Key{}, "SELECT id FROM third"); !slices.Equal(got, []int64{3}) {
 			t.Fatalf("the table of the DDL of the new term has the rows %v, want [3]", got)
 		}
 		c.mustExec(p1, ta, "INSERT INTO kv (id, v) VALUES (4, 40)")
@@ -125,12 +125,12 @@ func TestALeaderThatAPartitionCutOffReadsNothing(t *testing.T) {
 
 		c.sim.Isolate(1)
 		p2 := c.lead(2)
-		c.mustExec(p2, tenant.ID{}, "UPDATE plans SET lim = 200 WHERE id = 1")
+		c.mustExec(p2, tenant.Key{}, "UPDATE plans SET lim = 200 WHERE id = 1")
 		c.mustExec(p2, ta, "UPDATE kv SET v = 11 WHERE id = 1")
 
 		ctx, cancel := c.within(time.Minute)
 		defer cancel()
-		_, err := queryInts(ctx, p1, tenant.ID{}, "SELECT lim FROM plans")
+		_, err := queryInts(ctx, p1, tenant.Key{}, "SELECT lim FROM plans")
 		wantLeaderUnavailable(t, "a query of a SHARED table on the cut off leader", err)
 		_, err = queryInts(ctx, p1, ta, "SELECT v FROM kv")
 		wantLeaderUnavailable(t, "a query of a tenant table on the cut off leader", err)
@@ -274,7 +274,7 @@ func TestTheEndOfATermEndsAQueryAcrossTheTenantsThatReadsTheShard(t *testing.T) 
 				t.Fatalf("move the leadership of shard %q to node 2: %v", shardA, err)
 			}
 		}}
-		err := p1.Query(ctx, tenant.ID{}, "SELECT id FROM kv", nil, rows)
+		err := p1.Query(ctx, tenant.Key{}, "SELECT id FROM kv", nil, rows)
 		wantLeaderUnavailable(t, "a query across the tenants after one of its shards stopped leading", err)
 		if n1.meta.adj.Load() == nil {
 			t.Fatal("node 1 stopped leading Meta")

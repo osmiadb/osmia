@@ -2340,7 +2340,7 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 	if c == nil || c.sched.dropping || !c.metaHas {
 		return receiptInvalid()
 	}
-	t, ok := r.ctenant(c, tenantOf(op.HasTenant, op.Tenant))
+	t, ok := r.ctenant(c, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant))
 	if !ok {
 		return nil
 	}
@@ -2418,11 +2418,11 @@ func (r *streamRun) settle(op commitrequest.ConsumerSettle) error {
 }
 
 // opTenant returns the Consumer id of the Stream stream, with its state for
-// the tenant of has and tenant, for an operation of a transaction on its
+// the tenant of has, typeID, and tenant, for an operation of a transaction on its
 // DLQ or its place. The request was built in the catalog of the run, where
 // the Consumer is. ok is false when the run does not have what it needs, or
 // the Consumer is not there.
-func (r *streamRun) opTenant(id uint64, stream logentry.StreamID, has bool, tenant string) (*runConsumer, *runCTenant, bool) {
+func (r *streamRun) opTenant(id uint64, stream logentry.StreamID, has bool, typeID uint64, tenant string) (*runConsumer, *runCTenant, bool) {
 	c, ok := r.consumerOf(id, stream)
 	if !ok {
 		return nil, nil, false
@@ -2431,7 +2431,7 @@ func (r *streamRun) opTenant(id uint64, stream logentry.StreamID, has bool, tena
 		r.err = fmt.Errorf("an operation on the consumer %d of the stream %d, which the catalog of the request does not have", id, stream)
 		return nil, nil, false
 	}
-	t, ok := r.ctenant(c, tenantOf(has, tenant))
+	t, ok := r.ctenant(c, tenantOf(has, typeID, tenant))
 	return c, t, ok
 }
 
@@ -2470,7 +2470,7 @@ func (r *streamRun) deadLetters(c *runConsumer, t *runCTenant, items []commitreq
 // an event that came back from the DLQ, and the last reason of a NAK or a
 // TERM, and its deliveries start again from 0.
 func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
-	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
 	if !ok {
 		return
 	}
@@ -2511,7 +2511,7 @@ func (r *streamRun) redrive(op commitrequest.ConsumerRedrive) {
 // dead_letters() does, with the position of each event in the Stream layer
 // that nothing holds any longer.
 func (r *streamRun) deleteDLQ(op commitrequest.ConsumerDeleteDLQ) {
-	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
 	if !ok {
 		return
 	}
@@ -2622,7 +2622,7 @@ func (c *runConsumer) takesVisible(t *runCTenant, ev keyspace.ConsumerEvent) boo
 // takesVisible). The key of the tenant among the tenants whose SEEK goes on
 // stays while the backfill does.
 func (r *streamRun) seek(op commitrequest.ConsumerSeek) error {
-	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.Tenant)
+	c, t, ok := r.opTenant(op.Consumer, op.Stream, op.HasTenant, op.TenantTypeID, op.Tenant)
 	if !ok {
 		return nil
 	}
@@ -3073,7 +3073,7 @@ func (r *streamRun) delivered(c *runConsumer, t *runCTenant, id [16]byte, f keys
 	tn, has := t.tenant.ID()
 	ev := f.Event
 	r.deliveries = append(r.deliveries, commitrequest.Delivery{
-		Stream: c.s.id, Pos: ev.Pos, EventID: id, HasTenant: has, Tenant: tn, Seq: ev.Seq, EmittedAt: ev.EmittedAt,
+		Stream: c.s.id, Pos: ev.Pos, EventID: id, HasTenant: has, TenantTypeID: t.tenant.TypeID(), Tenant: tn, Seq: ev.Seq, EmittedAt: ev.EmittedAt,
 		Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 		DeliverCount: f.DeliverCount, RedriveCount: f.RedriveCount, AckWaitMicros: f.AckWaitMicros, Receipt: receipt,
 	})

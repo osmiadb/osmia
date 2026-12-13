@@ -37,7 +37,7 @@ func (c oneConsumer) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, 
 
 // deadLetterPageOf binds the paginated SELECT sql of the DLQ of w, as a
 // Query with the tenant ID tn, and returns its plan.
-func deadLetterPageOf(t *testing.T, tn tenant.ID, sql string) (*PagePlan, error) {
+func deadLetterPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
@@ -57,7 +57,7 @@ func deadLetterPageOf(t *testing.T, tn tenant.ID, sql string) (*PagePlan, error)
 // has one value in the read, anywhere. Each other ORDER BY reads every
 // event.
 func TestAPaginatedSelectOfDeadLettersReadsByKeyOnlyInTheOrderOfDeadLetteredAt(t *testing.T) {
-	tn, err := tenant.Of(types.StringValue("acme"), "")
+	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestAQueryOfDeadLettersWithoutATenantPinsOne(t *testing.T) {
 		{"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at", false},
 		{"SELECT type FROM dead_letters(w) WHERE tenant = type ORDER BY dead_lettered_at", false},
 	} {
-		p, err := deadLetterPageOf(t, tenant.ID{}, c.sql)
+		p, err := deadLetterPageOf(t, tenant.Key{}, c.sql)
 		if !c.pinned {
 			if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 				t.Errorf("%s: %v, want INVALID_REQUEST", c.sql, err)
@@ -127,7 +127,7 @@ func TestAQueryOfDeadLettersWithoutATenantPinsOne(t *testing.T) {
 
 // dlqWriteOf binds the statement sql of a transaction with the tenant ID tn
 // on the DLQ of w, and returns its plan.
-func dlqWriteOf(t *testing.T, tn tenant.ID, sql string) (Plan, error) {
+func dlqWriteOf(t *testing.T, tn tenant.Key, sql string) (Plan, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
@@ -147,7 +147,7 @@ func dlqWriteOf(t *testing.T, tn tenant.ID, sql string) (Plan, error) {
 // shows the read of the DLQ first, as a read of the Consumer with the key
 // DEAD_LETTERED_AT and no path, and then the reads of their subqueries.
 func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
-	tn, err := tenant.Of(types.StringValue("acme"), "")
+	tn, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, types.StringValue("acme"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,12 +215,12 @@ func TestAWriteOfTheDLQRefusesPartsOfAnotherKind(t *testing.T) {
 		{"REDRIVE CONSUMER ev", reasons.ObjectNotFound},
 		{"DELETE FROM dead_letters(other.w)", reasons.ObjectNotFound},
 	} {
-		_, err := dlqWriteOf(t, tenant.ID{}, c.sql)
+		_, err := dlqWriteOf(t, tenant.Key{}, c.sql)
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != c.reason {
 			t.Errorf("%s: %v, want %s", c.sql, err, c.reason.Reason())
 		}
 	}
-	p, err := dlqWriteOf(t, tenant.ID{}, "DELETE FROM dead_letters(w) RETURNING type, dead_lettered_at AS at, redrive_count + 1 AS n")
+	p, err := dlqWriteOf(t, tenant.Key{}, "DELETE FROM dead_letters(w) RETURNING type, dead_lettered_at AS at, redrive_count + 1 AS n")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -161,7 +161,7 @@ func TestAStatementThatFailsClosesItsCursors(t *testing.T) {
 	ordersAndLines(t, l)
 	count := countCursors(l)
 	sql := "SELECT o.id, ARRAY(SELECT l.n FROM l WHERE l.oid = o.id) AS ns, 1 / o.x AS y FROM o"
-	err := l.Query(t.Context(), tenant.ID{}, sql, nil, &queryRows{})
+	err := l.Query(t.Context(), tenant.Key{}, sql, nil, &queryRows{})
 	wantReason(t, "the query that divides by zero", err, reasons.DivisionByZero)
 	if opened, closed, _ := count.counts(); opened != 2 || closed != 2 {
 		t.Errorf("the query that failed opened %d cursors and closed %d, want 2 and 2", opened, closed)
@@ -195,7 +195,7 @@ func TestAStatementFailsWithTheErrorOfACursor(t *testing.T) {
 		if c.atClose {
 			count.fail, count.failClose = nil, c.err
 		}
-		if err := l.Query(t.Context(), tenant.ID{}, lines, nil, &queryRows{}); !errors.Is(err, c.err) {
+		if err := l.Query(t.Context(), tenant.Key{}, lines, nil, &queryRows{}); !errors.Is(err, c.err) {
 			t.Errorf("the query whose cursor %s = %v, want %v", c.what, err, c.err)
 		}
 		tx := begin(t, l)
@@ -225,7 +225,7 @@ func TestTheEndOfTheSnapshotOfAQueryClosesItsCursorsFirst(t *testing.T) {
 			})
 		}}
 		done := make(chan error, 1)
-		go func() { done <- l.Query(t.Context(), tenant.ID{}, lines, nil, rows) }()
+		go func() { done <- l.Query(t.Context(), tenant.Key{}, lines, nil, rows) }()
 		<-reached
 		c.set(t0.Add(snapshotHoldMax + time.Nanosecond))
 		batch(t, l, step("INSERT INTO log (id) VALUES (1)"))

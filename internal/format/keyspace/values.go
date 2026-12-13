@@ -199,11 +199,11 @@ func TableRowValuesSpan(tableID uint64, tenant Tenant, pk []Value) (Span, error)
 }
 
 // DecodeTableRowKey reads a key of a row: the table ID, the tenant ID when
-// hasTenant is true, and the values of the primary key, one for each kind of
+// tenantTypeID is not 0, and the values of the primary key, one for each kind of
 // kinds. It fails when the key does not have these parts, or has bytes after
 // them.
-func DecodeTableRowKey(key []byte, hasTenant bool, kinds []ValueKind) (tableID uint64, tenant Tenant, pk []Value, err error) {
-	tableID, tenant, rest, err := DecodeTableRowPrefix(key, hasTenant)
+func DecodeTableRowKey(key []byte, tenantTypeID uint64, kinds []ValueKind) (tableID uint64, tenant Tenant, pk []Value, err error) {
+	tableID, tenant, rest, err := DecodeTableRowPrefix(key, tenantTypeID)
 	if err != nil {
 		return 0, Tenant{}, nil, err
 	}

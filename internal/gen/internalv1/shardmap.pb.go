@@ -31,7 +31,8 @@ type ShardMap struct {
 	// Sorted, contiguous, non-overlapping half-open bucket ranges covering
 	// [0, 1024).
 	Ranges []*BucketRange `protobuf:"bytes,2,rep,name=ranges,proto3" json:"ranges,omitempty"`
-	// Explicit tenant-to-shard pins, sorted by tenant_id when marshaled.
+	// Explicit tenant-to-shard pins, sorted by tenant_type_id and then
+	// tenant_id when marshaled.
 	Pins          []*TenantPin `protobuf:"bytes,3,rep,name=pins,proto3" json:"pins,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -150,11 +151,16 @@ func (x *BucketRange) GetShardId() string {
 	return ""
 }
 
-// TenantPin pins one tenant ID to a dedicated Data Shard.
+// TenantPin pins one tenant to a dedicated Data Shard.
 type TenantPin struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	ShardId       string                 `protobuf:"bytes,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	TenantId string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	ShardId  string                 `protobuf:"bytes,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	// The tenant type ID of the tenant.
+	//
+	// Skip: an old binary that skips this field routes the pin by its tenant
+	// ID alone, as it routes the pins that it wrote.
+	TenantTypeId  uint64 `protobuf:"varint,3,opt,name=tenant_type_id,json=tenantTypeId,proto3" json:"tenant_type_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -203,6 +209,13 @@ func (x *TenantPin) GetShardId() string {
 	return ""
 }
 
+func (x *TenantPin) GetTenantTypeId() uint64 {
+	if x != nil {
+		return x.TenantTypeId
+	}
+	return 0
+}
+
 var File_internal_v1_shardmap_proto protoreflect.FileDescriptor
 
 const file_internal_v1_shardmap_proto_rawDesc = "" +
@@ -215,10 +228,11 @@ const file_internal_v1_shardmap_proto_rawDesc = "" +
 	"\vBucketRange\x12\x14\n" +
 	"\x05start\x18\x01 \x01(\rR\x05start\x12\x10\n" +
 	"\x03end\x18\x02 \x01(\rR\x03end\x12\x19\n" +
-	"\bshard_id\x18\x03 \x01(\tR\ashardId\"C\n" +
+	"\bshard_id\x18\x03 \x01(\tR\ashardId\"i\n" +
 	"\tTenantPin\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x19\n" +
-	"\bshard_id\x18\x02 \x01(\tR\ashardIdB\x9f\x01\n" +
+	"\bshard_id\x18\x02 \x01(\tR\ashardId\x12$\n" +
+	"\x0etenant_type_id\x18\x03 \x01(\x04R\ftenantTypeIdB\x9f\x01\n" +
 	"\x0fcom.internal.v1B\rShardmapProtoP\x01Z0github.com/osmiadb/osmia/internal/gen/internalv1\xa2\x02\x03IXX\xaa\x02\vInternal.V1\xca\x02\vInternal\\V1\xe2\x02\x17Internal\\V1\\GPBMetadata\xea\x02\fInternal::V1b\x06proto3"
 
 var (

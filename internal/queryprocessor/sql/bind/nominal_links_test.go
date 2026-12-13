@@ -304,5 +304,5 @@ func TestAlterTableLinkAndNominalSwitchBind(t *testing.T) {
 	if _, err := bindAlter(t, "ALTER TABLE parent ADD LINK back (id) TO child", cat, cat, emptySnap2); reasonOf(err) != reasons.InvalidRequest {
 		t.Errorf("mandatory cycle via ADD LINK: got %v, want INVALID_REQUEST", err)
 	}
-	_ = tenant.ID{}
+	_ = tenant.Key{}
 }

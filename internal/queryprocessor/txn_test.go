@@ -294,7 +294,7 @@ func paramsOf(vs ...types.Value) ParamMap {
 // executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
 // when tn is the zero ID and the first step is a statement that
 // ExecuteCatalogTx sends, such as DDL.
-func executeTx(l *Processor, ctx context.Context, tn tenant.ID, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
+func executeTx(l *Processor, ctx context.Context, tn tenant.Key, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
 	if _, ok := tn.Get(); !ok && len(steps) > 0 {
 		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
 			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
@@ -307,7 +307,7 @@ func executeTx(l *Processor, ctx context.Context, tn tenant.ID, steps []Step, fi
 // batch runs the steps as one batch, and fails the test on an error.
 func batch(t testing.TB, l *Processor, steps ...Step) []exec.Result {
 	t.Helper()
-	res, err := executeTx(l, t.Context(), tenant.ID{}, steps, nil, nil)
+	res, err := executeTx(l, t.Context(), tenant.Key{}, steps, nil, nil)
 	if err != nil {
 		t.Fatalf("ExecuteTx: %v", err)
 	}
@@ -319,7 +319,7 @@ func batch(t testing.TB, l *Processor, steps ...Step) []exec.Result {
 func query(t *testing.T, l *Processor, sql string) exec.Result {
 	t.Helper()
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
-	if err := l.Query(t.Context(), tenant.ID{}, sql, nil, res); err != nil {
+	if err := l.Query(t.Context(), tenant.Key{}, sql, nil, res); err != nil {
 		t.Fatalf("Query %q: %v", sql, err)
 	}
 	res.Count = uint64(len(res.Rows))
@@ -433,7 +433,7 @@ func TestAScanReadsTheWritesOfTheTransactionInTheOrderOfTheKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tenant.ID{}))
+	tx := l.newTx(s, newRequest(t.Context(), tenant.Key{}))
 	defer func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -629,7 +629,7 @@ func TestARefusedOrFailedStatementCommitsNothing(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			before := e.log.CommittedLSN()
-			_, err := executeTx(l, t.Context(), tenant.ID{}, c.steps, nil, nil)
+			_, err := executeTx(l, t.Context(), tenant.Key{}, c.steps, nil, nil)
 			wantReason(t, "ExecuteTx", err, c.want)
 			if after := e.log.CommittedLSN(); after != before {
 				t.Errorf("the batch committed the entries from LSN %d up to LSN %d, want none", before+1, after)
@@ -645,7 +645,7 @@ func TestARefusedOrFailedStatementCommitsNothing(t *testing.T) {
 		{"EXPLAIN of CREATE TABLE", "EXPLAIN CREATE TABLE u (id INT64, PRIMARY KEY (id))", reasons.InvalidRequest},
 	} {
 		t.Run("Query of "+c.name, func(t *testing.T) {
-			err := l.Query(t.Context(), tenant.ID{}, c.sql, nil, &queryRows{})
+			err := l.Query(t.Context(), tenant.Key{}, c.sql, nil, &queryRows{})
 			wantReason(t, "Query", err, c.want)
 		})
 	}
@@ -709,8 +709,8 @@ func TestADrainedLeaderRefusesBatchesAndQueries(t *testing.T) {
 	if err := l.Drain(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("SELECT * FROM t")}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("SELECT * FROM t")}, nil, nil)
 	wantReason(t, "ExecuteTx after Drain", err, reasons.LeaderUnavailable)
-	err = l.Query(t.Context(), tenant.ID{}, "SELECT * FROM t", nil, &queryRows{})
+	err = l.Query(t.Context(), tenant.Key{}, "SELECT * FROM t", nil, &queryRows{})
 	wantReason(t, "Query after Drain", err, reasons.LeaderUnavailable)
 }

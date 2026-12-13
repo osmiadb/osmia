@@ -34,7 +34,7 @@ import (
 // holds its snapshot more than snapshotHoldMax of leader time, it fails with
 // SNAPSHOT_EXPIRED. The rows that it passed to out before an error are the
 // first rows of the result.
-func (p *Processor) Query(ctx context.Context, tn tenant.ID, sql string, params ParamMap, out exec.Rows) error {
+func (p *Processor) Query(ctx context.Context, tn tenant.Key, sql string, params ParamMap, out exec.Rows) error {
 	_, err := p.QueryPage(ctx, tn, sql, params, 0, "", out)
 	return err
 }
@@ -42,7 +42,7 @@ func (p *Processor) Query(ctx context.Context, tn tenant.ID, sql string, params 
 // QueryPage runs the query sql with optional pagination (pageSize > 0 and
 // pageToken), streaming columns and rows to out and returning any
 // next_page_token and prev_page_token.
-func (p *Processor) QueryPage(ctx context.Context, tn tenant.ID, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
+func (p *Processor) QueryPage(ctx context.Context, tn tenant.Key, sql string, params ParamMap, pageSize uint32, pageToken string, out exec.Rows) (exec.PageTokens, error) {
 	parsed, err := parse(sql, statements.RpcQuery, tn, params)
 	if err != nil {
 		return exec.PageTokens{}, err
@@ -54,7 +54,7 @@ func (p *Processor) QueryPage(ctx context.Context, tn tenant.ID, sql string, par
 	req := newRequest(ctx, tn)
 	if p.multiShard {
 		if id, ok := tn.Get(); ok {
-			target, err := p.router.ShardForTenant(id)
+			target, err := p.router.ShardForTenant(tn.TypeID(), id)
 			if err != nil {
 				return exec.PageTokens{}, err
 			}
@@ -617,13 +617,13 @@ func (q *queryRead) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Valu
 func (q *queryRead) Require(txn.Precondition) { q.wroteOnce() }
 
 // Truncated records nothing, because a query truncates no table.
-func (q *queryRead) Truncated(*catalog.Table, tenant.ID) { q.wroteOnce() }
+func (q *queryRead) Truncated(*catalog.Table, tenant.Key) { q.wroteOnce() }
 
 // HasTruncated reports false, because a query truncates no table.
-func (q *queryRead) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
+func (q *queryRead) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
 
 // Tenant returns the tenant ID of the request of the query.
-func (q *queryRead) Tenant() tenant.ID { return q.acct.Request().Tenant() }
+func (q *queryRead) Tenant() tenant.Key { return q.acct.Request().Tenant() }
 
 // Time returns the leader time at which the leader took the snapshot of the
 // query.
@@ -717,10 +717,10 @@ func (q *queryRead) Seek(commitrequest.ConsumerSeek, string) error {
 func (q *queryRead) Emits() int { return 0 }
 
 // TruncateStream deletes no event, because a query writes nothing.
-func (q *queryRead) TruncateStream(catalog.ObjectID, string, bool, string) { q.wroteOnce() }
+func (q *queryRead) TruncateStream(catalog.ObjectID, string, tenant.Key) { q.wroteOnce() }
 
 // PurgeStreams deletes no event, because a query writes nothing.
-func (q *queryRead) PurgeStreams(string) { q.wroteOnce() }
+func (q *queryRead) PurgeStreams(tenant.Key) { q.wroteOnce() }
 
 // wroteOnce keeps the error of a write of the executor in the query.
 func (q *queryRead) wroteOnce() {

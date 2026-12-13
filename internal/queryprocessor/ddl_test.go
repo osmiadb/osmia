@@ -266,7 +266,7 @@ func TestReadsAfterADeleteOfARangeSeeOnlyTheLaterWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tenant.ID{}))
+	tx := l.newTx(s, newRequest(t.Context(), tenant.Key{}))
 	defer func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -316,7 +316,7 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := l.newTx(s, newRequest(t.Context(), tenant.ID{}))
+	tx := l.newTx(s, newRequest(t.Context(), tenant.Key{}))
 	defer func() {
 		if err := tx.Close(); err != nil {
 			t.Error(err)
@@ -396,7 +396,7 @@ func TestAWriterOfADroppedTableFailsAndDoesNotRunAgain(t *testing.T) {
 	if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
 		t.Fatalf("the commit of A = %v, want a conflict", err)
 	}
-	_, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.ID{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+	_, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 	wantReason(t, "the run of A alone", err, reasons.ObjectNotFound)
 	if got := query(t, l, "SELECT * FROM t"); len(got.Rows) != 0 {
 		t.Errorf("the table t created again has the rows %v, want none", got.Rows)
@@ -456,7 +456,7 @@ func TestAReaderOfADroppedTableThatWroteConflicts(t *testing.T) {
 		if err := l.commit(t.Context(), a, l.adj.Commit); !errors.Is(err, errConflict) {
 			t.Fatalf("%s: the commit of A = %v, want a conflict", c.read, err)
 		}
-		_, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.ID{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
+		_, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps, conflicted: a.Preconditions()})
 		wantReason(t, c.read+": the run of A alone", err, reasons.ObjectNotFound)
 		if de, ok := errors.AsType[*dberr.Error](err); ok {
 			if got := stepIndex(t, de); got != "0" {
@@ -480,7 +480,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		step("CREATE TABLE shared (id INT64, name STRING, PRIMARY KEY (id))"),
 		step("CREATE TABLE tenanted (tn STRING, id INT64, name STRING, TENANT KEY (tn), PRIMARY KEY (id))"),
 	)
-	ta, err := tenant.Parse("a", "the tenant of the test")
+	ta, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +532,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		{"DDL then EXPLAIN", []Step{step("CREATE TABLE m4 (id INT64, PRIMARY KEY (id))"), step("EXPLAIN SELECT * FROM shared")}, "1"},
 		{"INSERT then GRANT", []Step{step("INSERT INTO shared (id, name) VALUES (2, 'x')"), step("GRANT SELECT ON shared TO r")}, "1"},
 	} {
-		_, err := executeTx(l, t.Context(), tenant.ID{}, c.steps, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, c.steps, nil, nil)
 		wantInvalid("mix "+c.name, err, c.wantStep)
 	}
 
@@ -575,7 +575,7 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 		"SELECT * FROM system.table_tenants",
 		"EXPLAIN SELECT * FROM tenanted",
 	} {
-		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(sql)}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(sql)}, nil, nil)
 		wantInvalid("no-tenant ExecuteTx "+sql, err, "0")
 	}
 
@@ -586,6 +586,6 @@ func TestSingleShardAndDDLSeparationBoundaries(t *testing.T) {
 	if got := query(t, l, "EXPLAIN SELECT * FROM tenanted"); len(got.Rows) != 1 {
 		t.Errorf("CROSS TENANT EXPLAIN SELECT returned %d rows, want 1", len(got.Rows))
 	}
-	err = l.Query(t.Context(), tenant.ID{}, "EXPLAIN INSERT INTO tenanted (tn, id, name) VALUES ('a', 2, 'x')", nil, &queryRows{})
+	err = l.Query(t.Context(), tenant.Key{}, "EXPLAIN INSERT INTO tenanted (tn, id, name) VALUES ('a', 2, 'x')", nil, &queryRows{})
 	wantInvalid("no-tenant Query EXPLAIN INSERT tenanted", err, "")
 }

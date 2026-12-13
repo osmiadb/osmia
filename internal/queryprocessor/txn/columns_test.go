@@ -464,13 +464,13 @@ func TestACommitAfterANewLinkOnATruncatedTableConflicts(t *testing.T) {
 		tx := New(newSnapshot(3, definition(t, 7, 2)...), &counter{}, request(t))
 		tx.Statement(0)
 		tx.UseTable(7, "public", "t")
-		tx.Truncated(def, tenant.ID{})
+		tx.Truncated(def, tenant.Key{})
 		rows := keyspace.TableRowGroupSpan(7)
 		tx.DeleteRange(rows.Start, rows.End)
 		if again {
 			tx.Statement(1)
 			tx.PutRow(append(slices.Clone(rows.Start), 1), []byte("v"), fromRows{def: def})
-			if tx.HasTruncated(7, tenant.ID{}) {
+			if tx.HasTruncated(7, tenant.Key{}) {
 				t.Fatal("HasTruncated after a write of a row of the table: true")
 			}
 		}

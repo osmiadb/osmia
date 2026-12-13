@@ -28,13 +28,13 @@ func TestARequestOfANodeThatCannotConfirmItsLeadershipReadsNothing(t *testing.T)
 
 	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
 	res := &queryRows{}
-	wantReason(t, "a query", l.Query(t.Context(), tenant.ID{}, "SELECT id FROM t", nil, res), reasons.LeaderUnavailable)
+	wantReason(t, "a query", l.Query(t.Context(), tenant.Key{}, "SELECT id FROM t", nil, res), reasons.LeaderUnavailable)
 	if len(res.Rows) != 0 {
 		t.Fatalf("a query of a node that cannot confirm its leadership read %d rows, want none", len(res.Rows))
 	}
-	_, err := l.QueryPage(t.Context(), tenant.ID{}, "SELECT id FROM t", nil, 10, "", &queryRows{})
+	_, err := l.QueryPage(t.Context(), tenant.Key{}, "SELECT id FROM t", nil, 10, "", &queryRows{})
 	wantReason(t, "a query of a page", err, reasons.LeaderUnavailable)
-	_, err = executeTx(l, t.Context(), tenant.ID{}, []Step{step(insert2)}, nil, nil)
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{step(insert2)}, nil, nil)
 	wantReason(t, "a batch", err, reasons.LeaderUnavailable)
 	ran := false
 	err = l.Transaction(t.Context(), Begin{}, func(tx *Interactive) (End, error) {
@@ -71,11 +71,11 @@ func TestAScatterReadFailsWhenOneShardCannotConfirmItsLeadership(t *testing.T) {
 	}
 	cut := e.router.dataShards[len(e.router.dataShards)-1]
 	cut.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
-	_, err := runQueryResult(t.Context(), e.query, tenant.ID{}, "SELECT id FROM users")
+	_, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT id FROM users")
 	wantReason(t, "a query across the tenants", err, reasons.LeaderUnavailable)
 
 	cut.log.readErr = nil
-	got, err := runQueryResult(t.Context(), e.query, tenant.ID{}, "SELECT id FROM users")
+	got, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT id FROM users")
 	if err != nil || int64(len(got.Rows)) != id {
 		t.Fatalf("a query across the tenants after the leadership is confirmed got %d rows, %v, want %d rows", len(got.Rows), err, id)
 	}
@@ -114,7 +114,7 @@ func TestABatchTellsALostEntryFromAnUnknownOne(t *testing.T) {
 	batch(t, l, step(createIDs))
 
 	e.log.lose = true
-	_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(insert1)}, nil, nil)
+	_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(insert1)}, nil, nil)
 	wantReason(t, "a batch whose entry is lost", err, reasons.LeaderUnavailable)
 	e.log.lose = false
 	// A new term starts a new leader on the committed state.
@@ -129,7 +129,7 @@ func TestABatchTellsALostEntryFromAnUnknownOne(t *testing.T) {
 
 	entries := len(e.log.entries)
 	e.log.waitErr = fmt.Errorf("the node lost the leadership: %w", journal.ErrCommitUnknown)
-	_, err = executeTx(l, t.Context(), tenant.ID{}, []Step{step(insert2)}, nil, nil)
+	_, err = executeTx(l, t.Context(), tenant.Key{}, []Step{step(insert2)}, nil, nil)
 	wantReason(t, "a batch whose entry the journal cannot tell about", err, reasons.CommitResultUnknown)
 	if n := len(e.log.entries) - entries; n != 1 {
 		t.Fatalf("the batch whose entry the journal cannot tell about appended %d entries, want 1", n)
@@ -195,7 +195,7 @@ func TestTheReadsAfterAConflictConfirmTheLeadership(t *testing.T) {
 	l.storage = views
 	e.log.readErr = fmt.Errorf("a partition cut the node off: %w", journal.ErrNotLeader)
 
-	b := &batchRun{req: newRequest(t.Context(), tenant.ID{}), seen: seen}
+	b := &batchRun{req: newRequest(t.Context(), tenant.Key{}), seen: seen}
 	_, err := l.runAloneBatch(t.Context(), b)
 	wantReason(t, "a run alone", err, reasons.LeaderUnavailable)
 	wantReason(t, "the failure of a long batch", l.failLong(t.Context(), b, shortBatch), reasons.LeaderUnavailable)
@@ -222,7 +222,7 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err := commitWith(t, l, k, step(insert1)); err != nil {
 		t.Fatal(err)
 	}
-	key1, err := recordKey(tenant.ID{}, "k1")
+	key1, err := recordKey(tenant.Key{}, "k1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestARemovalThatFailsKeepsTheCountOfTheRecords(t *testing.T) {
 	if err := commitWith(t, l, k, step(insert2)); err != nil {
 		t.Fatal(err)
 	}
-	key2, err := recordKey(tenant.ID{}, "k2")
+	key2, err := recordKey(tenant.Key{}, "k2")
 	if err != nil {
 		t.Fatal(err)
 	}

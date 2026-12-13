@@ -174,7 +174,7 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 	for _, line := range []string{
 		// A kind whose table can have a tenant column takes a Tenant.
 		"func TableRowPrefix(tableID uint64, tenant Tenant) ([]byte, error) {",
-		"func DecodeTableRowPrefix(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, rest []byte, err error) {",
+		"func DecodeTableRowPrefix(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rest []byte, err error) {",
 		"func TableRowSpan(tableID uint64, scope Scope) (Span, error) {",
 		"func TableRowGroupSpan(tableID uint64) Span {",
 		// A kind that the list describes in full gives the whole key.
@@ -191,12 +191,18 @@ func TestGeneratesTheCodecsOfEachKind(t *testing.T) {
 		"func DecodeStreamMetaPrefix(key []byte) (streamID uint64, rest []byte, err error) {",
 		"func StreamEventPrefix(streamID uint64, tenant Tenant) ([]byte, error) {",
 		"func RowIdCounterKey(tableID uint64, tenant Tenant) ([]byte, error) {",
-		"func DecodeRowIdCounterKey(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, err error) {",
+		"func DecodeRowIdCounterKey(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, err error) {",
 		"func RowIdCounterGroupSpan(tableID uint64) Span {",
 		"func RowIdMapKey(tableID uint64, tenant Tenant, rowID uint64) ([]byte, error) {",
-		"func DecodeRowIdMapKey(key []byte, hasTenant bool) (tableID uint64, tenant Tenant, rowID uint64, err error) {",
+		"func DecodeRowIdMapKey(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rowID uint64, err error) {",
 		"func Group(key []byte) int {",
 		"\tcase keys.IdempotencyKey:\n\t\t_, rest, err = decodeTenant(key[tag:])",
+		// A bucket range of a kind that always has a tenant part is in one
+		// tenant type, and one of a kind of a table is in the type of the
+		// table, which the key does not hold.
+		"\t\tspan, err := typeBucketSpan(key, scope.typeID, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind idempotency_key: %w\", err)",
+		"\t\tspan, err := bucketSpan(key, scope.typeID, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind table_row: %w\", err)",
+		"\ttenant, rest, err = decodeTableTenant(rest, tenantTypeID)\n",
 	} {
 		if !strings.Contains(src, line) {
 			t.Errorf("the generated Go code does not contain %q", line)

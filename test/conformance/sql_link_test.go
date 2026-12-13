@@ -474,17 +474,17 @@ func TestAParentAndItsChildDoNotChangeTogether(t *testing.T) {
 					cols = func(names string) string { return " (tenant_id, " + names + ")" }
 				}
 				customers, invoices := prefix+"customers", prefix+"invoices"
-				tenantKey := ""
+				tenantClause := ""
 				if tc.tenant != "" {
-					tenantKey = "TENANT KEY (tenant_id), "
+					tenantClause = "TENANT KEY (tenant_id), "
 				}
 				cl.execDDL(t,
-					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, "+tenantKey+"PRIMARY KEY (id))"),
-					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer INT64, "+tenantKey+"PRIMARY KEY (id), LINK customer_link (customer) TO "+customers+")"),
+					sqlStep("CREATE TABLE "+customers+" ("+tc.create+"id INT64, "+tenantClause+"PRIMARY KEY (id))"),
+					sqlStep("CREATE TABLE "+invoices+" ("+tc.create+"id INT64, customer INT64, "+tenantClause+"PRIMARY KEY (id), LINK customer_link (customer) TO "+customers+")"),
 				)
 				in := func(sqls ...string) *osmiav1.ExecuteTxRequest {
 					req := sqlBatch(sqls...)
-					req.Tenant = tc.tenant
+					req.Tenant = tenantKey(tc.tenant)
 					return req
 				}
 				run := func(sqls ...string) {

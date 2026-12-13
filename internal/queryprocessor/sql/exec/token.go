@@ -82,7 +82,7 @@ type decodedPageToken struct {
 // parameter that params does not have is omitted, as a parameter with the
 // state ParamOmitted is, so the two give the same bytes. An omitted
 // parameter, NULL, and the empty STRING each give other bytes.
-func QueryFingerprint(sql string, parsed *syntax.Parsed, params map[string]bind.ParamSlot, tn tenant.ID) [sha256.Size]byte {
+func QueryFingerprint(sql string, parsed *syntax.Parsed, params map[string]bind.ParamSlot, tn tenant.Key) [sha256.Size]byte {
 	names := slices.Sorted(slices.Values(parsed.ParamNames))
 	buf := []byte{0xfe}
 	buf = binary.AppendUvarint(buf, uint64(len(names)))
@@ -103,7 +103,7 @@ func QueryFingerprint(sql string, parsed *syntax.Parsed, params map[string]bind.
 
 // fingerprint returns the SHA-256 of the canonical text of the query of
 // parsed, the encoded parameters params, and the tenant scope tn.
-func fingerprint(sql string, parsed *syntax.Parsed, params []byte, tn tenant.ID) [sha256.Size]byte {
+func fingerprint(sql string, parsed *syntax.Parsed, params []byte, tn tenant.Key) [sha256.Size]byte {
 	stmt := parsed.Statement
 	if ex, ok := stmt.(*syntax.Explain); ok {
 		stmt = ex.Statement
@@ -118,6 +118,7 @@ func fingerprint(sql string, parsed *syntax.Parsed, params []byte, tn tenant.ID)
 	buf := params
 	if id, ok := tn.Get(); ok {
 		buf = append(buf, 1)
+		buf = binary.BigEndian.AppendUint64(buf, tn.TypeID())
 		buf = binary.AppendUvarint(buf, uint64(len(id)))
 		buf = append(buf, id...)
 	} else {

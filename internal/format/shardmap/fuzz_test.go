@@ -44,10 +44,10 @@ func FuzzDecodeShardMap(f *testing.F) {
 			{Start: 257, End: 700, ShardID: "shard_3"},
 			{Start: 700, End: keyspace.BucketCount, ShardID: "shard_4"},
 		},
-		Pins: map[string]string{
-			"alpha":  "shard_9",
-			"middle": "shard_1",
-			"zebra":  "shard_10",
+		Pins: map[shardmap.Tenant]string{
+			{TypeID: testTenantType, ID: "alpha"}:  "shard_9",
+			{TypeID: testTenantType, ID: "middle"}: "shard_1",
+			{TypeID: testTenantType, ID: "zebra"}:  "shard_10",
 		},
 	})
 
@@ -70,7 +70,7 @@ func FuzzDecodeShardMap(f *testing.F) {
 			{Start: 512, End: keyspace.BucketCount, ShardId: "shard_2"},
 		},
 		Pins: []*internalv1.TenantPin{
-			{TenantId: "pinned-tenant", ShardId: "shard_3"},
+			{TenantTypeId: testTenantType, TenantId: "pinned-tenant", ShardId: "shard_3"},
 		},
 	}
 	var extra []byte
@@ -117,8 +117,8 @@ func FuzzDecodeShardMap(f *testing.F) {
 		Epoch:  1,
 		Ranges: []*internalv1.BucketRange{{Start: 0, End: keyspace.BucketCount, ShardId: "shard_1"}},
 		Pins: []*internalv1.TenantPin{
-			{TenantId: "t1", ShardId: "shard_2"},
-			{TenantId: "t1", ShardId: "shard_3"},
+			{TenantTypeId: testTenantType, TenantId: "t1", ShardId: "shard_2"},
+			{TenantTypeId: testTenantType, TenantId: "t1", ShardId: "shard_3"},
 		},
 	})
 	addRawProto(&internalv1.ShardMap{
@@ -128,7 +128,7 @@ func FuzzDecodeShardMap(f *testing.F) {
 	addRawProto(&internalv1.ShardMap{
 		Epoch:  1,
 		Ranges: []*internalv1.BucketRange{{Start: 0, End: keyspace.BucketCount, ShardId: "shard_1"}},
-		Pins:   []*internalv1.TenantPin{{TenantId: "a\x00b", ShardId: "shard_2"}},
+		Pins:   []*internalv1.TenantPin{{TenantTypeId: testTenantType, TenantId: "a\x00b", ShardId: "shard_2"}},
 	})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -189,15 +189,15 @@ func FuzzDecodeShardMap(f *testing.F) {
 			t.Fatalf("ShardForBucket(%d) = %q, want empty", keyspace.BucketCount, got)
 		}
 
-		for tid, sid := range m.Pins {
-			if tid == "" || strings.IndexByte(tid, 0) >= 0 {
-				t.Fatalf("accepted pin has invalid tenant ID %q", tid)
+		for tn, sid := range m.Pins {
+			if tn.TypeID == 0 || tn.TypeID >= keyspace.MaxTenantTypeID || tn.ID == "" || strings.IndexByte(tn.ID, 0) >= 0 {
+				t.Fatalf("accepted pin has invalid tenant %d:%q", tn.TypeID, tn.ID)
 			}
 			if !shardmap.IsValidDataShardID(sid) {
 				t.Fatalf("accepted pin has invalid shard ID %q", sid)
 			}
-			if got := m.ShardForTenant(tid); got != sid {
-				t.Fatalf("ShardForTenant(%q) = %q, want pinned %q", tid, got, sid)
+			if got := m.ShardForTenant(tn.TypeID, tn.ID); got != sid {
+				t.Fatalf("ShardForTenant(%d, %q) = %q, want pinned %q", tn.TypeID, tn.ID, got, sid)
 			}
 		}
 

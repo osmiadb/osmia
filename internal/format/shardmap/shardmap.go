@@ -10,6 +10,7 @@
 package shardmap
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -26,9 +27,9 @@ import (
 const (
 	// MetaID is the canonical ID of the Meta shard (catalog, auth, ShardMap).
 	MetaID = "meta"
-	// GlobalID is the canonical ID of Shard 0 (shared untenantable tables and
-	// tenantless events).
-	GlobalID = "shard_0"
+	// GlobalID is the canonical ID of the Global Shard (shared untenantable
+	// tables and tenantless events).
+	GlobalID = "global"
 	// DefaultDataShards is the default number of tenant Data Shards (shard_1..shard_8).
 	DefaultDataShards = 8
 
@@ -52,7 +53,7 @@ func DefaultDataShardIDs() []string {
 }
 
 // IsValidShardID reports whether id is a canonical shard ID: "meta",
-// "shard_0", or a valid tenant Data Shard ID ("shard_1", "shard_2", ...).
+// "global", or a valid tenant Data Shard ID ("shard_1", "shard_2", ...).
 func IsValidShardID(id string) bool {
 	return id == MetaID || id == GlobalID || IsValidDataShardID(id)
 }
@@ -86,8 +87,22 @@ type Map struct {
 	// Ranges are sorted, contiguous, non-overlapping half-open bucket ranges
 	// covering [0, keyspace.BucketCount).
 	Ranges []BucketRange
-	// Pins maps explicitly pinned tenant IDs to their dedicated Data Shard IDs.
-	Pins map[string]string
+	// Pins maps explicitly pinned tenants to their dedicated Data Shard IDs.
+	Pins map[Tenant]string
+}
+
+// Tenant names one tenant of a pin: its tenant type ID and its tenant ID.
+type Tenant struct {
+	TypeID uint64
+	ID     string
+}
+
+// compareTenants orders the pins: by tenant type ID, then by tenant ID.
+func compareTenants(a, b Tenant) int {
+	if c := cmp.Compare(a.TypeID, b.TypeID); c != 0 {
+		return c
+	}
+	return strings.Compare(a.ID, b.ID)
 }
 
 // Default returns the initial ShardMap: epoch 1 with 8 contiguous ranges of
@@ -141,12 +156,15 @@ func (m Map) Validate() error {
 	if next != keyspace.BucketCount {
 		return fmt.Errorf("validate shard map: gap covering buckets [%d, %d) after last range", next, keyspace.BucketCount)
 	}
-	for _, tenantID := range slices.Sorted(maps.Keys(m.Pins)) {
-		shardID := m.Pins[tenantID]
-		if tenantID == "" {
+	for _, tn := range slices.SortedFunc(maps.Keys(m.Pins), compareTenants) {
+		shardID := m.Pins[tn]
+		if tn.TypeID == 0 || tn.TypeID >= keyspace.MaxTenantTypeID {
+			return fmt.Errorf("validate shard map: pin has the tenant type ID %d outside 1..%d", tn.TypeID, keyspace.MaxTenantTypeID-1)
+		}
+		if tn.ID == "" {
 			return fmt.Errorf("validate shard map: pin has an empty tenant ID")
 		}
-		if strings.IndexByte(tenantID, 0) >= 0 {
+		if strings.IndexByte(tn.ID, 0) >= 0 {
 			return fmt.Errorf("validate shard map: pin tenant ID contains the byte 00")
 		}
 		if !IsValidDataShardID(shardID) {
@@ -175,14 +193,15 @@ func (m Map) ShardForBucket(b uint16) string {
 	return m.Ranges[i].ShardID
 }
 
-// ShardForTenant returns the Data Shard ID owning tenantID. Explicit pins take
-// precedence in O(1) time; unpinned tenants route through BucketOf(tenantID)
-// and binary search over m.Ranges in O(log R) time.
-func (m Map) ShardForTenant(tenantID string) string {
-	if shardID, ok := m.Pins[tenantID]; ok {
+// ShardForTenant returns the Data Shard ID owning the tenant ID tenantID of
+// the tenant type typeID. Explicit pins take precedence in O(1) time;
+// unpinned tenants route through BucketOf(typeID, tenantID) and binary
+// search over m.Ranges in O(log R) time.
+func (m Map) ShardForTenant(typeID uint64, tenantID string) string {
+	if shardID, ok := m.Pins[Tenant{TypeID: typeID, ID: tenantID}]; ok {
 		return shardID
 	}
-	return m.ShardForBucket(keyspace.BucketOf(tenantID))
+	return m.ShardForBucket(keyspace.BucketOf(typeID, tenantID))
 }
 
 // Marshal validates m and encodes it into deterministic Protobuf bytes.
@@ -203,10 +222,11 @@ func Marshal(m Map) ([]byte, error) {
 	}
 	if len(m.Pins) > 0 {
 		msg.Pins = make([]*internalv1.TenantPin, 0, len(m.Pins))
-		for _, tenantID := range slices.Sorted(maps.Keys(m.Pins)) {
+		for _, tn := range slices.SortedFunc(maps.Keys(m.Pins), compareTenants) {
 			msg.Pins = append(msg.Pins, &internalv1.TenantPin{
-				TenantId: tenantID,
-				ShardId:  m.Pins[tenantID],
+				TenantTypeId: tn.TypeID,
+				TenantId:     tn.ID,
+				ShardId:      m.Pins[tn],
 			})
 		}
 	}
@@ -241,13 +261,13 @@ func Unmarshal(data []byte) (Map, error) {
 		}
 	}
 	if pins := msg.GetPins(); len(pins) > 0 {
-		m.Pins = make(map[string]string, len(pins))
+		m.Pins = make(map[Tenant]string, len(pins))
 		for i, p := range pins {
-			tid := p.GetTenantId()
-			if _, dup := m.Pins[tid]; dup {
+			tn := Tenant{TypeID: p.GetTenantTypeId(), ID: p.GetTenantId()}
+			if _, dup := m.Pins[tn]; dup {
 				return Map{}, fmt.Errorf("unmarshal shard map: duplicate tenant pin at index %d", i)
 			}
-			m.Pins[tid] = p.GetShardId()
+			m.Pins[tn] = p.GetShardId()
 		}
 	}
 	if err := m.Validate(); err != nil {

@@ -187,7 +187,7 @@ func TestIndexesMatchPlainInsideTransactions(t *testing.T) {
 						}
 					}
 
-					got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: tn, Steps: steps})
+					got, res := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{Tenant: tenantKey(tn), Steps: steps})
 					if got.code != 0 {
 						t.Fatalf("tx overlay round %d (tenant=%q) = %v, want commit", round, tn, got)
 					}
@@ -253,7 +253,7 @@ func TestIndexesMatchPlainInInteractiveTransactions(t *testing.T) {
 
 			for _, doCommit := range []bool{false, true} {
 				snap := g.Snapshot()
-				tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+				tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 
 				runTwin := func(tw querygen.Twin, ordered bool) {
 					ri := tx.run(t, named(tw.Indexed, twinParams(tw.Params)))
@@ -376,8 +376,8 @@ func checkTwinQuery(t *testing.T, cl *client, tn string, tw querygen.Twin) {
 	what := func() string {
 		return fmt.Sprintf("the query %s and the query %s (tenant=%q)", tw.Indexed, tw.Plain, tn)
 	}
-	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Indexed, Params: twinParams(tw.Params), Tenant: tn})
-	want, wantRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Plain, Tenant: tn})
+	got, res := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Indexed, Params: twinParams(tw.Params), Tenant: tenantKey(tn)})
+	want, wantRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.Plain, Tenant: tenantKey(tn)})
 	if got.code != 0 || want.code != 0 {
 		t.Errorf("%s: %v and %v, want their rows", what(), got, want)
 		return
@@ -405,12 +405,12 @@ func checkTwinRows(t *testing.T, what func() string, ordered bool, got, want []*
 // each other directly whenever tw.SameOrder holds.
 func checkTwinPaginatedQuery(t *testing.T, cl *client, tn string, tw querygen.PaginatedTwin, pageSize uint32) {
 	t.Helper()
-	gotRefIdx, refIdxRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefIndexed, Tenant: tn})
+	gotRefIdx, refIdxRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefIndexed, Tenant: tenantKey(tn)})
 	if gotRefIdx.code != 0 {
 		t.Errorf("unpaginated reference %s = %v, want its rows", tw.RefIndexed, gotRefIdx)
 		return
 	}
-	gotRefPlain, refPlainRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefPlain, Tenant: tn})
+	gotRefPlain, refPlainRes := cl.query(t, &osmiav1.QueryRequest{Sql: tw.RefPlain, Tenant: tenantKey(tn)})
 	if gotRefPlain.code != 0 {
 		t.Errorf("unpaginated plain reference %s = %v, want its rows", tw.RefPlain, gotRefPlain)
 		return
@@ -438,7 +438,7 @@ func walkQueryPages(t *testing.T, cl *client, sql, tn string, pageSize uint32, w
 	var tok, lastPrev string
 	var lastPage []*osmiav1.Row
 	for pages := 0; ; pages++ {
-		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tn, PageSize: pageSize, PageToken: tok})
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tenantKey(tn), PageSize: pageSize, PageToken: tok})
 		if out.code != 0 {
 			t.Errorf("forward page %d of %s = %v, want rows", pages, sql, out)
 			return nil, nil, false
@@ -474,7 +474,7 @@ func walkQueryPages(t *testing.T, cl *client, sql, tn string, pageSize uint32, w
 	}
 	revPages := [][]*osmiav1.Row{lastPage}
 	for bPages, tok := 0, lastPrev; tok != ""; bPages++ {
-		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tn, PageSize: pageSize, PageToken: tok})
+		out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tenantKey(tn), PageSize: pageSize, PageToken: tok})
 		if out.code != 0 {
 			t.Errorf("backward page %d of %s = %v, want rows", bPages, sql, out)
 			return nil, nil, false

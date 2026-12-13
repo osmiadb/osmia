@@ -76,13 +76,14 @@ func (b *writeBound) add(key []byte, err error) {
 	b.n += len(key)
 }
 
-// tenantPart returns the tenant of an operation, with no tenant when has is
-// false, and the bytes of the tenant in a key, which some values hold. It
-// fails when a key cannot hold the tenant.
-func tenantPart(has bool, id string) (keyspace.Tenant, int, error) {
+// tenantPart returns the tenant of an operation, the tenant ID id of the
+// tenant type typeID, with no tenant when has is false, and the bytes of the
+// tenant in a key, which some values hold. It fails when a key cannot hold
+// the tenant.
+func tenantPart(has bool, typeID uint64, id string) (keyspace.Tenant, int, error) {
 	tenant := keyspace.NoTenant()
 	if has {
-		tenant = keyspace.ForTenant(id)
+		tenant = keyspace.ForTenant(typeID, id)
 	}
 	part, err := keyspace.EncodeStreamTenantPart(tenant)
 	return tenant, len(part), err
@@ -117,7 +118,7 @@ func tenantPart(has bool, id string) (keyspace.Tenant, int, error) {
 // deletions of events for an EMIT, and one move to the DLQ makes at most
 // 1000 of them.
 func (s ConsumerSettle) MaxWrites(workQueue bool) (int, error) {
-	tenant, part, err := tenantPart(s.HasTenant, s.Tenant)
+	tenant, part, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
 	if err != nil {
 		return 0, err
 	}
@@ -198,7 +199,7 @@ func (s ConsumerSettle) MaxWrites(workQueue bool) (int, error) {
 // events and the lowest positions of the Stream, writes the counts of the
 // tenant and of the shard, and deletes the position of the event.
 func (c StreamCancel) MaxWrites() (int, error) {
-	tenant, part, err := tenantPart(c.HasTenant, c.Tenant)
+	tenant, part, err := tenantPart(c.HasTenant, c.TenantTypeID, c.Tenant)
 	if err != nil {
 		return 0, err
 	}
@@ -227,7 +228,8 @@ func (c StreamCancel) MaxWrites() (int, error) {
 
 // dlqBound returns the bound of what the entry of a request writes for the
 // removal of the events items from the DLQ of the Consumer c, of the tenant
-// with the ID id, or with no tenant when has is false, for the caller to add
+// with the ID id of the tenant type typeID, or with no tenant when has is
+// false, for the caller to add
 // to: for each event, the deletion of its key, of its key by event ID, and
 // of the key of the oldest event of the DLQ of the tenant, which the next
 // event replaces, the count of the position that the DLQ holds, and the key
@@ -235,8 +237,8 @@ func (c StreamCancel) MaxWrites() (int, error) {
 // the key of the oldest event that remains, the counts of the tenant, and
 // the state of the Consumer on the shard. It returns the tenant too, and
 // part, the size of the tenant in a key.
-func dlqBound(c uint64, has bool, id string, items []DeadLetter) (b writeBound, tenant keyspace.Tenant, part int) {
-	tenant, part, err := tenantPart(has, id)
+func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) (b writeBound, tenant keyspace.Tenant, part int) {
+	tenant, part, err := tenantPart(has, typeID, id)
 	if err != nil {
 		return writeBound{err: err}, tenant, 0
 	}
@@ -265,7 +267,7 @@ func dlqBound(c uint64, has bool, id string, items []DeadLetter) (b writeBound, 
 // the DLQ: the entry puts the count of the position for it, and the lowest
 // held position does not move.
 func (r ConsumerRedrive) MaxWrites() (int, error) {
-	b, tenant, _ := dlqBound(r.Consumer, r.HasTenant, r.Tenant, r.Items)
+	b, tenant, _ := dlqBound(r.Consumer, r.HasTenant, r.TenantTypeID, r.Tenant, r.Items)
 	for _, it := range r.Items {
 		b.add(keyspace.ConsumerPendingKey(r.Consumer, tenant, keyspace.ConsumerQueuePos{}, it.EventID))
 		b.n += maxPendingBytes
@@ -284,7 +286,7 @@ func (r ConsumerRedrive) MaxWrites() (int, error) {
 // The Stream layer deletes the position when nothing else holds it, and the
 // positions of the events count as one range each.
 func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
-	b, _, part := dlqBound(d.Consumer, d.HasTenant, d.Tenant, d.Items)
+	b, _, part := dlqBound(d.Consumer, d.HasTenant, d.TenantTypeID, d.Tenant, d.Items)
 	held := keyspace.StreamShardMinPosKey(uint64(d.Stream), 0, keyspace.StreamOwnerConsumer(d.Consumer))
 	for range d.Items {
 		b.add(held, nil)
@@ -306,7 +308,7 @@ func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
 // largest event: a SEEK gives an event that is in the Stream, with no
 // reason of an earlier NAK or TERM.
 func (s ConsumerSeek) MaxWrites() (int, error) {
-	tenant, part, err := tenantPart(s.HasTenant, s.Tenant)
+	tenant, part, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
 	if err != nil {
 		return 0, err
 	}

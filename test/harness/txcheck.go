@@ -1607,7 +1607,7 @@ func rowKey(t *catalog.Table, row []Value) (string, error) {
 // tenantValue returns the value of the tenant column c whose tenant ID is
 // tn.
 func tenantValue(c catalog.Column, tn string) (Value, error) {
-	id, err := tenant.Parse(tn, "the tenant ID of a batch")
+	id, err := tenant.ForBootstrap(tn)
 	if err != nil {
 		return Value{}, err
 	}
@@ -2357,7 +2357,7 @@ func isEntryKey(key []byte) bool {
 
 // rowTable returns the ID of the table of the row whose key is key.
 func rowTable(key []byte) (catalog.ObjectID, error) {
-	id, _, _, err := keyspace.DecodeTableRowPrefix(key, false)
+	id, _, _, err := keyspace.DecodeTableRowPrefix(key, 0)
 	if err != nil {
 		return 0, fmt.Errorf("decode the key of a row: %w", err)
 	}
@@ -2794,7 +2794,7 @@ func (c *txChecker) dedupeShardCandidates(sid string, touched []string, cands []
 			}
 			var owned []string
 			for _, row := range v.rows {
-				if tn, ok := rowTenantString(v.table, row); ok && sm.ShardForTenant(tn) == sid {
+				if tn, ok := rowTenantString(v.table, row); ok && sm.ShardForTenant(tenantType, tn) == sid {
 					owned = append(owned, rowText(row))
 				}
 			}
@@ -3122,7 +3122,7 @@ func (m *txModel) compositeSource(snapByShard map[string]logentry.LSN, sm shardm
 			}
 			for _, row := range sv.rows {
 				tn, ok := rowTenantString(sv.table, row)
-				if !ok || sm.ShardForTenant(tn) != sid {
+				if !ok || sm.ShardForTenant(tenantType, tn) != sid {
 					continue
 				}
 				key, err := rowKey(sv.table, row)

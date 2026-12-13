@@ -117,6 +117,7 @@ func FuzzDecodeStreamEvent(f *testing.F) {
 		VisibleAt:      200,
 		Type:           "invoice.paid",
 		HasTenant:      true,
+		TenantTypeID:   testTenantType,
 		Tenant:         "tenant-a",
 		HasOrderingKey: true,
 		OrderingKey:    "order-1",

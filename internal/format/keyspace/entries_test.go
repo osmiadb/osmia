@@ -38,7 +38,7 @@ func TestTheEntriesHaveTheBytesOfTheirParts(t *testing.T) {
 		t.Errorf("the key of the entry of an index is %x, want %x", got, index)
 	}
 	unique := append(append(bucketedTenantID(t, keyenc.AppendUint(keyenc.AppendUint(keys.UniqueEntry.Tag(), 7), 3), "t1"), columns...), primary...)
-	if got := key(keyspace.UniqueEntryKey(7, 3, keyspace.ForTenant("t1"), values, pk)); !bytes.Equal(got, unique) {
+	if got := key(keyspace.UniqueEntryKey(7, 3, keyspace.ForTenant(testTenantType, "t1"), values, pk)); !bytes.Equal(got, unique) {
 		t.Errorf("the key of the entry of a unique constraint is %x, want %x", got, unique)
 	}
 }
@@ -142,13 +142,13 @@ func TestTheOrderOfTheEntriesIsTheOrderOfTheirValues(t *testing.T) {
 			var got []keyed
 			for _, e := range tuples {
 				vs := values(e, descN, descS)
-				key, err := keyspace.IndexEntryKey(7, 2, keyspace.ForTenant("t"), vs, []keyspace.Value{keyspace.Int64(e.pk)})
+				key, err := keyspace.IndexEntryKey(7, 2, keyspace.ForTenant(testTenantType, "t"), vs, []keyspace.Value{keyspace.Int64(e.pk)})
 				if err != nil {
 					t.Fatal(err)
 				}
 				got = append(got, keyed{key, e})
-				table, index, tenant, dv, dpk, err := keyspace.DecodeIndexEntryKey(key, true, columns(descN, descS), []keyspace.ValueKind{keyspace.Int64Kind})
-				if err != nil || table != 7 || index != 2 || tenant != keyspace.ForTenant("t") || !reflect.DeepEqual(dv, vs) || !reflect.DeepEqual(dpk, []keyspace.Value{keyspace.Int64(e.pk)}) {
+				table, index, tenant, dv, dpk, err := keyspace.DecodeIndexEntryKey(key, testTenantType, columns(descN, descS), []keyspace.ValueKind{keyspace.Int64Kind})
+				if err != nil || table != 7 || index != 2 || tenant != keyspace.ForTenant(testTenantType, "t") || !reflect.DeepEqual(dv, vs) || !reflect.DeepEqual(dpk, []keyspace.Value{keyspace.Int64(e.pk)}) {
 					t.Errorf("DecodeIndexEntryKey of the key %x of %v = %d, %d, %v, %v, %v, %v", key, e, table, index, tenant, dv, dpk, err)
 				}
 			}
@@ -188,9 +188,9 @@ func TestTheRangeOfValuesHoldsOnlyTheEntriesWithThem(t *testing.T) {
 			},
 			{
 				name:  "NULL",
-				span:  span(keyspace.UniqueEntryValuesSpan(7, 2, keyspace.ForTenant("t"), []keyspace.EntryValue{null})),
-				in:    [][]byte{key(keyspace.UniqueEntryKey(7, 2, keyspace.ForTenant("t"), []keyspace.EntryValue{null, two}, pk))},
-				notIn: [][]byte{key(keyspace.UniqueEntryKey(7, 2, keyspace.ForTenant("t"), []keyspace.EntryValue{a, two}, pk)), key(keyspace.UniqueEntryKey(7, 2, keyspace.ForTenant("t2"), []keyspace.EntryValue{null, two}, pk)), key(keyspace.IndexEntryKey(7, 2, keyspace.ForTenant("t"), []keyspace.EntryValue{null, two}, pk))},
+				span:  span(keyspace.UniqueEntryValuesSpan(7, 2, keyspace.ForTenant(testTenantType, "t"), []keyspace.EntryValue{null})),
+				in:    [][]byte{key(keyspace.UniqueEntryKey(7, 2, keyspace.ForTenant(testTenantType, "t"), []keyspace.EntryValue{null, two}, pk))},
+				notIn: [][]byte{key(keyspace.UniqueEntryKey(7, 2, keyspace.ForTenant(testTenantType, "t"), []keyspace.EntryValue{a, two}, pk)), key(keyspace.UniqueEntryKey(7, 2, keyspace.ForTenant(testTenantType, "t2"), []keyspace.EntryValue{null, two}, pk)), key(keyspace.IndexEntryKey(7, 2, keyspace.ForTenant(testTenantType, "t"), []keyspace.EntryValue{null, two}, pk))},
 			},
 			{
 				name: "two values",
@@ -233,11 +233,11 @@ func TestDecodeRefusesAKeyThatIsNoEntry(t *testing.T) {
 		"a key with a mark of no value":           badMark,
 		"the key of a unique entry":               key(keyspace.UniqueEntryKey(7, 2, keyspace.NoTenant(), values, pk)),
 	} {
-		if _, _, _, _, _, err := keyspace.DecodeIndexEntryKey(k, false, cols, pkKinds); err == nil {
+		if _, _, _, _, _, err := keyspace.DecodeIndexEntryKey(k, 0, cols, pkKinds); err == nil {
 			t.Errorf("DecodeIndexEntryKey of %s: no error", name)
 		}
 	}
-	if _, _, _, _, _, err := keyspace.DecodeUniqueEntryKey(good, false, cols, pkKinds); err == nil {
+	if _, _, _, _, _, err := keyspace.DecodeUniqueEntryKey(good, 0, cols, pkKinds); err == nil {
 		t.Error("DecodeUniqueEntryKey of the key of an index entry: no error")
 	}
 	if _, err := keyspace.IndexEntryKey(7, 2, keyspace.NoTenant(), []keyspace.EntryValue{keyspace.EntryOf(keyspace.Value{}, false)}, pk); err == nil {

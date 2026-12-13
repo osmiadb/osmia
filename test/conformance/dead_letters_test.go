@@ -202,7 +202,7 @@ func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 func dlqWalk(t *testing.T, cl *client, tenant, sql string, size uint32) pageWalk {
 	t.Helper()
 	return walk(t, sql, func(tok string) ([]*osmiav1.Row, string, string) {
-		res := queryPageNotRecorded(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tenant, PageSize: size, PageToken: tok})
+		res := queryPageNotRecorded(t, cl, &osmiav1.QueryRequest{Sql: sql, Tenant: tenantKey(tenant), PageSize: size, PageToken: tok})
 		return res.GetRows(), res.GetNextPageToken(), res.GetPrevPageToken()
 	})
 }

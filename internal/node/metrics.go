@@ -400,7 +400,7 @@ func (n *Node) consumerMetrics() ([]metrics.Consumer, error) {
 			c.DroppedUnconsumed += t.DroppedUnconsumedCount
 			c.DeadLetterDropped += t.DLQDroppedCount
 			c.Redriven += t.RedrivenCount
-			err = access.ReadConsumerTenants(look, nil, d.def, tenant.ID{}, func(ct access.ConsumerTenant) error {
+			err = access.ReadConsumerTenants(look, nil, d.def, tenant.Key{}, func(ct access.ConsumerTenant) error {
 				c.LagEvents += ct.Stats.LagCount
 				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount
 				if ct.Stats.LagCount > 0 {

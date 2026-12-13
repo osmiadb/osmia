@@ -47,9 +47,9 @@ func tenanted(t testing.TB, id catalog.ObjectID, kind types.Kind, inKey bool) Ta
 }
 
 // tenantID returns the tenant ID s.
-func tenantID(t testing.TB, s string) tenant.ID {
+func tenantID(t testing.TB, s string) tenant.Key {
 	t.Helper()
-	id, err := tenant.Parse(s, "the tenant ID of the test")
+	id, err := tenant.ForBootstrap(s)
 	if err != nil {
 		t.Fatalf("parse the tenant ID %q: %v", s, err)
 	}
@@ -86,19 +86,19 @@ func TestTheKeyOfARowHasTheTenantIDOfItsTenantColumn(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: EncodeRow(%#v): %v", name, row, err)
 				}
-				id, err := tenant.Of(row[0], "the tenant column")
+				id, err := tenant.Of(tenant.BootstrapTypeID, tenant.BootstrapTypeName, row[0], "the tenant column")
 				if err != nil {
 					t.Fatal(err)
 				}
 				s, _ := id.Get()
-				span, err := keyspace.TableRowSpan(11, keyspace.ForTenant(s).Scope())
+				span, err := keyspace.TableRowSpan(11, keyspace.ForTenant(tenant.BootstrapTypeID, s).Scope())
 				if err != nil || !span.Contains(key) {
 					t.Errorf("%s: the key %x of the row %#v is not in the range of the tenant %q", name, key, row, s)
 				}
 				if want := appendField(nil, tbl.Def.Columns[2], row[2]); !bytes.Equal(value, want) {
 					t.Errorf("%s: the value of the row %#v is %x, want %x", name, row, value, want)
 				}
-				for _, scope := range []tenant.ID{{}, id} {
+				for _, scope := range []tenant.Key{{}, id} {
 					got, err := Table{TableRef: catalog.TableRef{Def: tbl.Def, Tenant: scope}}.DecodeRow(key, value)
 					if err != nil || !slices.EqualFunc(got, row, types.Equal) {
 						t.Errorf("%s: DecodeRow(EncodeRow(%#v)) = %#v, %v", name, row, got, err)
@@ -188,16 +188,16 @@ func (m *memTxn) scan(lower, upper []byte, fn func(key, value []byte) error) err
 	return nil
 }
 
-func (m *memTxn) Put(key, value []byte)                         { m.keys[string(key)] = value }
-func (m *memTxn) Delete(key []byte)                             { delete(m.keys, string(key)) }
-func (m *memTxn) PutRow(key, value []byte, _ txn.Rows)          { m.Put(key, value) }
-func (m *memTxn) DeleteRow(key []byte, _ txn.Rows)              { m.Delete(key) }
-func (m *memTxn) DeleteRange(_, _ []byte)                       {}
-func (m *memTxn) Wrote([]byte) bool                             { return false }
-func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)       { return m.get(key) }
-func (m *memTxn) Require(_ txn.Precondition)                    {}
-func (m *memTxn) Truncated(*catalog.Table, tenant.ID)           {}
-func (m *memTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
+func (m *memTxn) Put(key, value []byte)                          { m.keys[string(key)] = value }
+func (m *memTxn) Delete(key []byte)                              { delete(m.keys, string(key)) }
+func (m *memTxn) PutRow(key, value []byte, _ txn.Rows)           { m.Put(key, value) }
+func (m *memTxn) DeleteRow(key []byte, _ txn.Rows)               { m.Delete(key) }
+func (m *memTxn) DeleteRange(_, _ []byte)                        {}
+func (m *memTxn) Wrote([]byte) bool                              { return false }
+func (m *memTxn) Lookup(key []byte) ([]byte, bool, error)        { return m.get(key) }
+func (m *memTxn) Require(_ txn.Precondition)                     {}
+func (m *memTxn) Truncated(*catalog.Table, tenant.Key)           {}
+func (m *memTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
 func (m *memTxn) put(t *testing.T, tbl Table, row []types.Value) {
 	t.Helper()
 	key, value, err := tbl.EncodeRow(row)
@@ -264,7 +264,7 @@ func TestAScanReadsTheRowsOfTheTenantOfTheTransaction(t *testing.T) {
 func TestAKeyWithATenantIDThatNoRowHasDoesNotDecode(t *testing.T) {
 	str, num, inKey := tenanted(t, 11, types.String, false), tenanted(t, 11, types.Int64, false), tenanted(t, 11, types.String, true)
 	key := func(tn string, pk ...keyspace.Value) []byte {
-		k, err := keyspace.TableRowKey(11, keyspace.ForTenant(tn), pk)
+		k, err := keyspace.TableRowKey(11, keyspace.ForTenant(tenant.BootstrapTypeID, tn), pk)
 		if err != nil {
 			t.Fatalf("TableRowKey: %v", err)
 		}

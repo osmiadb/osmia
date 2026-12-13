@@ -58,7 +58,7 @@ func setupBitmapBenchStore(b *testing.B, rows uint64) (*kv.EngineStore, bitmapBe
 	if err != nil {
 		b.Fatalf("Open: %v", err)
 	}
-	tenant := keyspace.ForTenant("bench-tenant")
+	tenant := keyspace.ForTenant(testTenantType, "bench-tenant")
 	numChunks := (rows + bitmap.ChunkBits - 1) / bitmap.ChunkBits
 
 	var stats bitmapBenchStats
@@ -249,7 +249,7 @@ func scanBitmapValue(r kv.Reader, indexID uint64, tenant keyspace.Tenant, val in
 	chunks := 0
 	var scannedBytes int64
 	err = r.Scan(span.Start, span.End, func(k, v []byte) error {
-		_, _, _, _, cid, derr := keyspace.DecodeBitmapForwardKey(k, true, keyspace.Int64Kind)
+		_, _, _, _, cid, derr := keyspace.DecodeBitmapForwardKey(k, testTenantType, keyspace.Int64Kind)
 		if derr != nil {
 			return derr
 		}
@@ -275,7 +275,7 @@ func scanBitmapValue(r kv.Reader, indexID uint64, tenant keyspace.Tenant, val in
 //   - write: single-row insert updating 3 forward chunks, 3 reverse keys,
 //     row_id_map, and row_id_counter in one KV batch.
 func BenchmarkBitmapIndex(b *testing.B) {
-	tenant := keyspace.ForTenant("bench-tenant")
+	tenant := keyspace.ForTenant(testTenantType, "bench-tenant")
 	for _, sc := range benchScales {
 		b.Run("rows="+sc.name, func(b *testing.B) {
 			store, stats := setupBitmapBenchStore(b, sc.rows)
@@ -349,7 +349,7 @@ func BenchmarkBitmapIndex(b *testing.B) {
 					collected := make([]uint64, 0, benchOrderLimit)
 					orderChunks := 0
 					err = snap.Scan(orderSpan.Start, orderSpan.End, func(k, v []byte) error {
-						_, _, _, _, cid, derr := keyspace.DecodeBitmapForwardKey(k, true, keyspace.Int64Kind)
+						_, _, _, _, cid, derr := keyspace.DecodeBitmapForwardKey(k, testTenantType, keyspace.Int64Kind)
 						if derr != nil {
 							return derr
 						}
@@ -473,3 +473,6 @@ func BenchmarkBitmapIndex(b *testing.B) {
 		})
 	}
 }
+
+// testTenantType is the tenant type ID of the tenants of the tests.
+const testTenantType uint64 = 1

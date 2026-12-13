@@ -26,7 +26,7 @@ import (
 // ID, its key, its TTL, the byte of its hash, and the response that it
 // records. The zero TTL is one hour.
 type keyedRun struct {
-	tn       tenant.ID
+	tn       tenant.Key
 	key      string
 	ttl      time.Duration
 	hash     byte
@@ -99,7 +99,7 @@ func count(t *testing.T, l *Processor) int {
 // state of e, and false when the state has none.
 func readRecord(t *testing.T, e *env, name string) (record, bool) {
 	t.Helper()
-	key, err := recordKey(tenant.ID{}, name)
+	key, err := recordKey(tenant.Key{}, name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestARecordedKeyReplaysTheFirstResponseOfTheSameRequest(t *testing.T) {
 	_, err := other.send(t, l, step(insert2))
 	wantReason(t, "a batch with the recorded key and another hash", err, reasons.IdempotencyKeyReused)
 
-	tenantA, err := tenant.Parse("a", "the tenant of the test")
+	tenantA, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestBatchesWithOneKeyAtTheSameTimeRunOnce(t *testing.T) {
 // commits, and one byte more fails with TX_TOO_LARGE.
 func TestTheRecordCountsTowardTheWriteLimit(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
-	key, err := recordKey(tenant.ID{}, "k")
+	key, err := recordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +324,7 @@ func TestARemovalRemovesTheExpiredRecords(t *testing.T) {
 	}
 	(&keyedRun{key: "short", ttl: time.Second, hash: 1, response: "s"}).ran(t, l, step("SELECT 1"))
 	(&keyedRun{key: "long", ttl: time.Hour, hash: 1, response: "long"}).ran(t, l, step("SELECT 1"))
-	longKey, err := recordKey(tenant.ID{}, "long")
+	longKey, err := recordKey(tenant.Key{}, "long")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestARemovalLeavesTheKeyOfATransactionInProgress(t *testing.T) {
 	l := e.start(t, c)
 	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "r"}).ran(t, l, step("SELECT 1"))
 	c.set(t0.Add(time.Hour))
-	key, err := recordKey(tenant.ID{}, "k")
+	key, err := recordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +389,7 @@ func TestARemovalKeepsTheNewRecordOfAnExpiredKey(t *testing.T) {
 	l := e.start(t, c)
 	(&keyedRun{key: "k", ttl: time.Second, hash: 1, response: "old"}).ran(t, l, step("SELECT 1"))
 	c.set(t0.Add(time.Hour))
-	key, err := recordKey(tenant.ID{}, "k")
+	key, err := recordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +475,7 @@ func TestTheRemovalRunsEveryInterval(t *testing.T) {
 func TestARecordThatDoesNotDecodeFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newEnv(t, true).start(t, &fixedClock{t0})
-		key, err := recordKey(tenant.ID{}, "k")
+		key, err := recordKey(tenant.Key{}, "k")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -630,7 +630,7 @@ func TestABeginWaitsForAKeyInProgressUpToTheLimitOfASnapshot(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		key, err := recordKey(tenant.ID{}, "k")
+		key, err := recordKey(tenant.Key{}, "k")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -679,7 +679,7 @@ func TestAKeyedInteractiveTransactionCountsItsRecord(t *testing.T) {
 	if err := commitWith(t, l, k, step(insert1)); err != nil {
 		t.Fatal(err)
 	}
-	key, err := recordKey(tenant.ID{}, "k")
+	key, err := recordKey(tenant.Key{}, "k")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -757,7 +757,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	batch(t, l, step("CREATE STREAM s"))
 
 	// Batch + EMIT at exact WritesMax and WritesMax+1.
-	batchKeyBytes, err := recordKey(tenant.ID{}, "batch-emit")
+	batchKeyBytes, err := recordKey(tenant.Key{}, "batch-emit")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -799,7 +799,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 		return err
 	}
 	wantLimit(t, "batch EMIT with finalized record 1 byte over WritesMax", runBatch(1), reasons.TxTooLarge, "writes")
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 0 {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 0 {
 		t.Fatalf("stream has %d events after TX_TOO_LARGE batch commit, want 0", n)
 	}
 	if _, ok := readRecord(t, e, "batch-emit"); ok {
@@ -808,7 +808,7 @@ func TestFinalizedIdempotencyRecordEnforcesWritesMaxOnEmit(t *testing.T) {
 	if err := runBatch(0); err != nil {
 		t.Fatalf("batch EMIT at exact WritesMax failed: %v", err)
 	}
-	if n := eventCount(t, l, tenant.ID{}, "SELECT * FROM s"); n != 1 {
+	if n := eventCount(t, l, tenant.Key{}, "SELECT * FROM s"); n != 1 {
 		t.Fatalf("stream has %d events after exact-limit batch commit, want 1", n)
 	}
 }
@@ -829,7 +829,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 
 	kvRecordBytes := func(name string) int64 {
 		t.Helper()
-		key, err := recordKey(tenant.ID{}, name)
+		key, err := recordKey(tenant.Key{}, name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -890,7 +890,7 @@ func TestFinalizedIdempotencyRecordBytesMetricHasZeroDrift(t *testing.T) {
 	wantRecords(t, metrics, 2, replacedKV+batchKV)
 
 	// Delete the expired batch-metric via removeRecords (tests delta path directly).
-	batchKey, err := recordKey(tenant.ID{}, "batch-metric")
+	batchKey, err := recordKey(tenant.Key{}, "batch-metric")
 	if err != nil {
 		t.Fatal(err)
 	}

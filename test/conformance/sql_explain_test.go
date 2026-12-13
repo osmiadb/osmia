@@ -466,7 +466,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 					}
 
 					logSeq++
-					a := cl.begin(t, &osmiav1.BeginTx{Tenant: sc.Tenant})
+					a := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(sc.Tenant)})
 					for _, ov := range sc.OverlaySteps {
 						a.run(t, sqlStep(ov.Spec.SQL, rangeParams(ov.Spec.Params)...))
 					}
@@ -487,7 +487,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 					// Start concurrent read-only transaction when Tx A is a conflicting SELECT.
 					var roTx *txStream
 					if sc.IsReadOnly && pred.Verdict == rangegen.MustConflict && sc.PageMode == rangegen.PageNone {
-						roTx = cl.begin(t, &osmiav1.BeginTx{Tenant: sc.Tenant})
+						roTx = cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(sc.Tenant)})
 						roTx.run(t, sqlStep(stmt.SQL, params...))
 					}
 
@@ -550,7 +550,7 @@ func TestExplainAgreesWithTheConflictsOfGeneratedStatements(t *testing.T) {
 						if roGot := roTx.commit(t); roGot.code != 0 {
 							t.Errorf("%s/%s: read-only transaction after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, roGot)
 						}
-						if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: sc.Tenant, Sql: stmt.SQL, Params: paramsOf(params...)}); qGot.code != 0 {
+						if qGot, _ := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(sc.Tenant), Sql: stmt.SQL, Params: paramsOf(params...)}); qGot.code != 0 {
 							t.Errorf("%s/%s: read-only Query after %v failed: %v", mode, sc.Name, probe.Mutation.SQLs, qGot)
 						}
 						checkedReadOnly++
@@ -619,7 +619,7 @@ func rangeParam(v rangegen.Value) *osmiav1.Value {
 func explainRowsFor(t *testing.T, cl *client, ten, sql string, params []*osmiav1.Value, pageSize uint32) []rangegen.ExplainRow {
 	t.Helper()
 	got, res := cl.query(t, &osmiav1.QueryRequest{
-		Tenant:   ten,
+		Tenant:   tenantKey(ten),
 		Sql:      "EXPLAIN " + sql,
 		Params:   paramsOf(params...),
 		PageSize: pageSize,
@@ -669,7 +669,7 @@ func prepareConformancePage(t *testing.T, cl *client, s0 *rangegen.ShadowDB, sc 
 	var bound, prevBound *rangegen.ShadowPageBoundary
 	for pIdx := 0; pIdx < sc.PrimePages; pIdx++ {
 		got, res := queryPage(t, cl, &osmiav1.QueryRequest{
-			Tenant:    sc.Tenant,
+			Tenant:    tenantKey(sc.Tenant),
 			Sql:       stmt.SQL,
 			Params:    paramsOf(params...),
 			PageSize:  sc.PageSize,
@@ -703,7 +703,7 @@ func loadConformanceShadowDB(t *testing.T, cl *client, cluster *rangegen.Cluster
 				continue
 			}
 			tbl := cluster.Tables[name]
-			got, res := cl.query(t, &osmiav1.QueryRequest{Tenant: ten, Sql: tbl.SelectAllSQL()})
+			got, res := cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(ten), Sql: tbl.SelectAllSQL()})
 			if got.code != 0 {
 				t.Fatalf("Query %s (tenant=%q) = %v, want OK", tbl.SelectAllSQL(), ten, got)
 			}

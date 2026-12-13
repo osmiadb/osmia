@@ -71,7 +71,7 @@ type TxMeta struct {
 	CatalogVersion logentry.LSN
 }
 
-func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.ID, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
+func (p *Processor) ExecuteTx(ctx context.Context, tn tenant.Key, steps []Step, fit func([]exec.Result) error, key *Idempotency) ([]exec.Result, error) {
 	results, _, err := p.ExecuteBatch(ctx, Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key})
 	return results, err
 }
@@ -87,7 +87,7 @@ func (p *Processor) ExecuteCatalogTx(ctx context.Context, steps []Step, fit func
 // Batch is a batch transaction: its statements, which run in their order.
 type Batch struct {
 	// Tenant is the tenant ID of the batch, or the zero ID for none.
-	Tenant tenant.ID
+	Tenant tenant.Key
 	Steps  []Step
 	// Fit, when it is not nil, checks the results after the last statement
 	// and before the commit. When the batch emits events, the commit
@@ -146,7 +146,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 			target = p.router.Meta()
 		}
 	} else if id, ok := tn.Get(); ok {
-		sh, err := p.router.ShardForTenant(id)
+		sh, err := p.router.ShardForTenant(tn.TypeID(), id)
 		if err != nil {
 			return nil, TxMeta{}, err
 		}
@@ -162,7 +162,7 @@ func (p *Processor) ExecuteBatch(ctx context.Context, b Batch) ([]exec.Result, T
 	return p.executeTxLocal(ctx, tn, br, hasDDL, targetShard, key)
 }
 
-func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.ID, b *batchRun, hasDDL bool, targetShard string, key *Idempotency) ([]exec.Result, TxMeta, error) {
+func (p *Processor) executeTxLocal(ctx context.Context, tn tenant.Key, b *batchRun, hasDDL bool, targetShard string, key *Idempotency) ([]exec.Result, TxMeta, error) {
 	if err := p.begin(kindBatch); err != nil {
 		return nil, TxMeta{}, err
 	}
@@ -663,7 +663,7 @@ func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageReq
 // with the tenant ID tn. For START JOB and EXPLAIN START JOB, whose bind
 // fails with UNIMPLEMENTED, it also checks the tenant ID and the named
 // parameters params of the request, so that those errors come first.
-func parse(sql string, rpc statements.Rpc, tn tenant.ID, params ParamMap) (*syntax.Parsed, error) {
+func parse(sql string, rpc statements.Rpc, tn tenant.Key, params ParamMap) (*syntax.Parsed, error) {
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		return nil, perr.DBError()

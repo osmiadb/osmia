@@ -294,7 +294,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x for unindexed table %d", lsn, ctrKey, id)
 			continue
 		}
-		if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(ctrKey), t.HasTenant()); err != nil {
+		if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(ctrKey), t.TenantTypeID()); err != nil {
 			c.add("TX-2", "the committed entry at LSN %d writes malformed row_id_counter key %x for table %d: %v", lsn, ctrKey, id, err)
 			continue
 		}
@@ -311,7 +311,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	}
 
 	rowCtrKey := func(t *catalog.Table, rawKey []byte) (string, bool) {
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(rawKey, t.HasTenant())
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(rawKey, t.TenantTypeID())
 		if err != nil {
 			return "", false
 		}
@@ -378,7 +378,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-5", "the committed entry at LSN %d writes row %x of bitmap-indexed table %d without an internal row_id", lsn, rawKey, t.ID)
 			continue
 		}
-		_, kt, _, kerr := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.HasTenant())
+		_, kt, _, kerr := keyspace.DecodeTableRowPrefix([]byte(rawKey), t.TenantTypeID())
 		if kerr != nil {
 			continue
 		}
@@ -436,7 +436,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 		if ch.entries[key] || !bytes.HasPrefix([]byte(key), keys.RowIdMap.Tag()) {
 			continue
 		}
-		tid, _, _, err := keyspace.DecodeRowIdMapPrefix([]byte(key), false)
+		tid, _, _, err := keyspace.DecodeRowIdMapPrefix([]byte(key), 0)
 		if err != nil {
 			continue
 		}
@@ -444,7 +444,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 		if t == nil || !catalog.HasBitmapIndexes(t) {
 			continue
 		}
-		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), t.HasTenant())
+		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), t.TenantTypeID())
 		if err != nil || rid == 0 {
 			continue
 		}

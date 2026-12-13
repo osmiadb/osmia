@@ -65,16 +65,16 @@ func (s *state) scan(lower, upper []byte, fn func(key, value []byte) error) erro
 	return nil
 }
 
-func (s *state) Put(key, value []byte)                         { s.keys[string(key)] = value }
-func (s *state) Delete(key []byte)                             { delete(s.keys, string(key)) }
-func (s *state) PutRow(key, value []byte, _ txn.Rows)          { s.Put(key, value) }
-func (s *state) DeleteRow(key []byte, _ txn.Rows)              { s.Delete(key) }
-func (s *state) DeleteRange(_, _ []byte)                       {}
-func (s *state) Wrote([]byte) bool                             { return false }
-func (s *state) Lookup(key []byte) ([]byte, bool, error)       { return s.get(key) }
-func (s *state) Require(txn.Precondition)                      {}
-func (s *state) Truncated(*catalog.Table, tenant.ID)           {}
-func (s *state) HasTruncated(catalog.ObjectID, tenant.ID) bool { return false }
+func (s *state) Put(key, value []byte)                          { s.keys[string(key)] = value }
+func (s *state) Delete(key []byte)                              { delete(s.keys, string(key)) }
+func (s *state) PutRow(key, value []byte, _ txn.Rows)           { s.Put(key, value) }
+func (s *state) DeleteRow(key []byte, _ txn.Rows)               { s.Delete(key) }
+func (s *state) DeleteRange(_, _ []byte)                        {}
+func (s *state) Wrote([]byte) bool                              { return false }
+func (s *state) Lookup(key []byte) ([]byte, bool, error)        { return s.get(key) }
+func (s *state) Require(txn.Precondition)                       {}
+func (s *state) Truncated(*catalog.Table, tenant.Key)           {}
+func (s *state) HasTruncated(catalog.ObjectID, tenant.Key) bool { return false }
 
 func (s *state) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	var in []string
@@ -176,17 +176,17 @@ func (s *state) rows(t *testing.T, def *catalog.Table, rows ...[]types.Value) {
 // statementOf returns the account of a statement of a transaction whose
 // check returns expired, or nil when expired is nil.
 func statementOf(t *testing.T, expired error) *account.Statement {
-	return account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return expired }).Statement()
+	return account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return expired }).Statement()
 }
 
 // context returns the context of a read of s by a transaction with the
 // tenant ID tn, or none for "".
 func (s *state) context(t *testing.T, tn string) *Context {
 	t.Helper()
-	var id tenant.ID
+	var id tenant.Key
 	if tn != "" {
 		var err error
-		if id, err = tenant.Parse(tn, "the tenant ID of the test"); err != nil {
+		if id, err = tenant.ForBootstrap(tn); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -468,7 +468,7 @@ func TestTheTenantsOfATableAddUpToTheTable(t *testing.T) {
 // reader passes. A transaction without one, and a view of another rule,
 // see each row.
 func TestATransactionWithATenantIDSeesTheRowsOfItsTenant(t *testing.T) {
-	a, err := tenant.Parse("a", "the tenant ID of the test")
+	a, err := tenant.ForBootstrap("a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,7 +478,7 @@ func TestATransactionWithATenantIDSeesTheRowsOfItsTenant(t *testing.T) {
 		{types.StringValue("s"), types.StringValue("x"), types.Null()},
 		{types.StringValue("s"), types.StringValue("y"), types.StringValue("a")},
 	}
-	pass := func(v systemviews.View, tn tenant.ID) int {
+	pass := func(v systemviews.View, tn tenant.Key) int {
 		t.Helper()
 		n := 0
 		yield, err := visible(v, tn, func([]types.Value) error { n++; return nil })
@@ -496,7 +496,7 @@ func TestATransactionWithATenantIDSeesTheRowsOfItsTenant(t *testing.T) {
 	if got := pass(systemviews.StreamTenants, a); got != 2 {
 		t.Errorf("the tenant a sees %d rows of a view per tenant, want its 2 rows", got)
 	}
-	if got := pass(systemviews.StreamTenants, tenant.ID{}); got != len(rows) {
+	if got := pass(systemviews.StreamTenants, tenant.Key{}); got != len(rows) {
 		t.Errorf("a transaction without a tenant ID sees %d rows of a view per tenant, want %d", got, len(rows))
 	}
 	if got := pass(systemviews.Tables, a); got != len(rows) {

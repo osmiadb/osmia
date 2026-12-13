@@ -29,7 +29,7 @@ func TestTheRowThatAnUpsertWouldInsertMeetsTheRulesOfTheTable(t *testing.T) {
 		{"INSERT INTO items (id, name, qty) VALUES (1, 'a', -1) ON CONFLICT (id) DO UPDATE SET qty = 2", reasons.CheckViolation},
 		{"INSERT INTO items (id, qty) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET qty = items.qty + excluded.qty", reasons.NotNullViolation},
 	} {
-		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(c.sql)}, nil, nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(c.sql)}, nil, nil)
 		wantReason(t, c.sql, err, c.want)
 	}
 	wantRows(t, "the rows after the failures", query(t, l, "SELECT * FROM items"), [][]types.Value{{i64(1), str("a"), i64(1)}})
@@ -46,7 +46,7 @@ func TestAnUpsertCanNameTheTenantColumn(t *testing.T) {
 		step("CREATE TABLE settings (id STRING, plan STRING, TENANT KEY (id), PRIMARY KEY (id))"),
 		step("CREATE TABLE counters (tenant_id STRING, name STRING, value INT64, TENANT KEY (tenant_id), PRIMARY KEY (tenant_id, name))"),
 	)
-	tn, err := tenant.Parse("t1", "the tenant of the test")
+	tn, err := tenant.ForBootstrap("t1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestAnUpsertCountsTheKeysOfItsRows(t *testing.T) {
 		{"INSERT INTO kv (k, v) VALUES ('a', 2), ('bb', 3) ON CONFLICT (k) DO UPDATE SET v = excluded.v", keys},
 		{"INSERT INTO kv (k, v) SELECT k, v FROM kv ON CONFLICT (k) DO NOTHING", 0},
 	} {
-		parsed, err := parse(c.sql, statements.RpcExecuteTx, tenant.ID{}, nil)
+		parsed, err := parse(c.sql, statements.RpcExecuteTx, tenant.Key{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -147,7 +147,7 @@ func TestAnUpsertFollowsTheLinksOfBothRows(t *testing.T) {
 		step("CREATE TABLE stock (tenant_id STRING, id INT64, shelf_id INT64, label Nullable(STRING), TENANT KEY (tenant_id), PRIMARY KEY (id), LINK shelf (shelf_id) TO shelves)"),
 	)
 	for _, name := range []string{"a", "b"} {
-		tn, err := tenant.Parse(name, "the tenant of the test")
+		tn, err := tenant.ForBootstrap(name)
 		if err != nil {
 			t.Fatal(err)
 		}

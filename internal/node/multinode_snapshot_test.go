@@ -20,7 +20,7 @@ import (
 // lagged is what a node missed while a partition cut it off, and caught up
 // by snapshots.
 type lagged struct {
-	ta, tb tenant.ID
+	ta, tb tenant.Key
 	shardA string
 	// catalog is the catalog version of the last DDL that the node missed.
 	catalog logentry.LSN
@@ -54,7 +54,7 @@ func lagAndCatchUp(c *simCluster) lagged {
 
 	c.sim.Isolate(3)
 	c.mustDDL(p1, "CREATE TABLE later (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))")
-	c.mustExec(p1, tenant.ID{}, "UPDATE plans SET lim = 300 WHERE id = 1", "INSERT INTO plans (id, lim) VALUES (2, 50)")
+	c.mustExec(p1, tenant.Key{}, "UPDATE plans SET lim = 300 WHERE id = 1", "INSERT INTO plans (id, lim) VALUES (2, 50)")
 	c.mustExec(p1, ta, "INSERT INTO later (id) VALUES (1)")
 	c.mustDDL(p1, "DROP CONSUMER gone")
 	c.mustExec(p1, ta, "EMIT INTO s TYPE 'a.two' PAYLOAD X'02'")
@@ -99,10 +99,10 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 	if got, err := queryInts(ctx, p, l.ta, "SELECT id FROM later ORDER BY id"); err != nil || !slices.Equal(got, []int64{1, 2}) {
 		return fmt.Errorf("the rows of the table of the DDL that the node missed = %v, want [1 2]: %w", got, err)
 	}
-	if err := execOn(ctx, p, tenant.ID{}, "INSERT INTO plans (id, lim) VALUES (3, 70)"); err != nil {
+	if err := execOn(ctx, p, tenant.Key{}, "INSERT INTO plans (id, lim) VALUES (3, 70)"); err != nil {
 		return fmt.Errorf("a write of a SHARED table: %w", err)
 	}
-	if got, err := queryInts(ctx, p, tenant.ID{}, "SELECT lim FROM plans ORDER BY id"); err != nil || !slices.Equal(got, []int64{300, 50, 70}) {
+	if got, err := queryInts(ctx, p, tenant.Key{}, "SELECT lim FROM plans ORDER BY id"); err != nil || !slices.Equal(got, []int64{300, 50, 70}) {
 		return fmt.Errorf("the SHARED rows = %v, want [300 50 70]: %w", got, err)
 	}
 	if err := c.agree(1, 3); err != nil {
@@ -111,7 +111,7 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 	if err := ddlOn(ctx, p, "CREATE TABLE after (tn STRING, id INT64, TENANT KEY (tn), PRIMARY KEY (id))"); err != nil {
 		return fmt.Errorf("a DDL: %w", err)
 	}
-	for _, tn := range []tenant.ID{l.ta, l.tb} {
+	for _, tn := range []tenant.Key{l.ta, l.tb} {
 		if err := execOn(ctx, p, tn, "INSERT INTO after (id) VALUES (1)"); err != nil {
 			return fmt.Errorf("a write of the new table: %w", err)
 		}
@@ -251,12 +251,12 @@ func TestANewNodeCatchesUpByASnapshotAndLeads(t *testing.T) {
 		if got := c.mustInts(p4, tb, "SELECT v FROM kv"); !slices.Equal(got, []int64{20}) {
 			t.Fatalf("the new node reads %v of tenant B, want [20]", got)
 		}
-		if got := c.mustInts(p4, tenant.ID{}, "SELECT lim FROM plans"); !slices.Equal(got, []int64{100}) {
+		if got := c.mustInts(p4, tenant.Key{}, "SELECT lim FROM plans"); !slices.Equal(got, []int64{100}) {
 			t.Fatalf("the new node reads the SHARED rows %v, want [100]", got)
 		}
 		c.mustExec(p4, ta, "INSERT INTO kv (id, v) VALUES (3, 30)")
 		c.mustDDL(p4, "CREATE TABLE more (id INT64, PRIMARY KEY (id))")
-		c.mustExec(p4, tenant.ID{}, "INSERT INTO more (id) VALUES (1)")
+		c.mustExec(p4, tenant.Key{}, "INSERT INTO more (id) VALUES (1)")
 		c.caughtUp(1, added)
 		if err := c.agree(1, added); err != nil {
 			t.Fatal(err)

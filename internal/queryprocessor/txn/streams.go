@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // A transaction keeps its operations on the Streams until its commit, in the
@@ -112,10 +113,9 @@ type streamOp struct {
 	redrive   commitrequest.ConsumerRedrive
 	deleteDLQ commitrequest.ConsumerDeleteDLQ
 	seek      commitrequest.ConsumerSeek
-	// hasTenant and tenant are the tenant of a TRUNCATE STREAM, and tenant
-	// the tenant of a PURGE TENANT.
-	hasTenant bool
-	tenant    string
+	// tenant is the tenant of a TRUNCATE STREAM, the zero Key for its
+	// events with no tenant, and the tenant of a PURGE TENANT.
+	tenant tenant.Key
 }
 
 // streamNames is what the EMITs and the CANCELs of a transaction did to the
@@ -164,7 +164,7 @@ type Emitted struct {
 // holds its name for the later EMITs of t when sch can leave it scheduled at
 // the commit.
 func (t *Tx) Emit(id catalog.ObjectID, name string, e logentry.StreamEvent, sch commitrequest.Schedule, size int) (Emitted, error) {
-	tn := eventTenant(e.HasTenant, e.Tenant)
+	tn := eventTenant(e.HasTenant, e.TenantTypeID, e.Tenant)
 	var nameKey, idKey []byte
 	if e.HasName {
 		var err error
@@ -277,7 +277,7 @@ func (t *Tx) Cancel(r keyspace.Receipt) error {
 		return err
 	}
 	tenant, has := r.Tenant.ID()
-	op := commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, Tenant: tenant, EventID: r.EventID, Token: r.Token}
+	op := commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tenant, EventID: r.EventID, Token: r.Token}
 	size, err := op.MaxWrites()
 	if err != nil {
 		return err
@@ -354,34 +354,41 @@ func (r eventNameRead) ReadName() catalog.ReadName {
 	return catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: r.schema, Object: r.object, KeyType: KeyTypeEventName}
 }
 
-// eventTenant returns the tenant of an event with the tenant ID tenant, or
-// with no tenant when has is false.
-func eventTenant(has bool, tenant string) keyspace.Tenant {
+// eventTenant returns the tenant of an event with the tenant ID tenant of
+// the tenant type typeID, or with no tenant when has is false.
+func eventTenant(has bool, typeID uint64, tenant string) keyspace.Tenant {
 	if has {
-		return keyspace.ForTenant(tenant)
+		return keyspace.ForTenant(typeID, tenant)
 	}
 	return keyspace.NoTenant()
 }
 
-// TruncateStream deletes the events of the tenant tenant of the Stream id at
-// the commit of t, or its events with no tenant when hasTenant is false.
-func (t *Tx) TruncateStream(id catalog.ObjectID, name string, hasTenant bool, tenant string) {
-	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, hasTenant: hasTenant, tenant: tenant})
+// keyTenant returns the tenant of the keys of the tenant tn, or NoTenant for
+// the zero Key.
+func keyTenant(tn tenant.Key) keyspace.Tenant {
+	id, has := tn.Get()
+	return eventTenant(has, tn.TypeID(), id)
+}
+
+// TruncateStream deletes the events of the tenant tn of the Stream id at the
+// commit of t, or its events with no tenant when tn is the zero Key.
+func (t *Tx) TruncateStream(id catalog.ObjectID, name string, tn tenant.Key) {
+	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, tenant: tn})
 	if t.dlq.truncated == nil {
 		t.dlq.truncated = map[streamTenant]struct{}{}
 	}
-	t.dlq.truncated[streamTenant{stream: id, tenant: eventTenant(hasTenant, tenant)}] = struct{}{}
+	t.dlq.truncated[streamTenant{stream: id, tenant: keyTenant(tn)}] = struct{}{}
 }
 
-// PurgeStreams deletes the events of the tenant tenant, and every key of each
+// PurgeStreams deletes the events of the tenant tn, and every key of each
 // Stream that holds the tenant, in each Stream of the catalog of the commit
 // of t.
-func (t *Tx) PurgeStreams(tenant string) {
-	t.streamOps = append(t.streamOps, streamOp{kind: opPurge, tenant: tenant})
+func (t *Tx) PurgeStreams(tn tenant.Key) {
+	t.streamOps = append(t.streamOps, streamOp{kind: opPurge, tenant: tn})
 	if t.dlq.purged == nil {
 		t.dlq.purged = map[keyspace.Tenant]struct{}{}
 	}
-	t.dlq.purged[keyspace.ForTenant(tenant)] = struct{}{}
+	t.dlq.purged[keyTenant(tn)] = struct{}{}
 }
 
 // UseStream records that a statement of t used the definition of the Stream
@@ -470,7 +477,8 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 			if _, err := streamDef(c, op.stream, op.name); err != nil {
 				return nil, err
 			}
-			ops = append(ops, commitrequest.StreamTruncate{Stream: logentry.StreamID(op.stream), HasTenant: op.hasTenant, Tenant: op.tenant})
+			id, has := op.tenant.Get()
+			ops = append(ops, commitrequest.StreamTruncate{Stream: logentry.StreamID(op.stream), HasTenant: has, TenantTypeID: op.tenant.TypeID(), Tenant: id})
 		case opPurge:
 			if !listed {
 				var err error
@@ -480,7 +488,8 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 				listed = true
 			}
 			for _, s := range all {
-				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(s.ID), Tenant: op.tenant})
+				id, _ := op.tenant.Get()
+				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(s.ID), TenantTypeID: op.tenant.TypeID(), Tenant: id})
 			}
 		}
 	}

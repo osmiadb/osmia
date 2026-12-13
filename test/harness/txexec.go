@@ -7,12 +7,14 @@ import (
 	"slices"
 	"strings"
 
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // The checks run the statements of the load on the state that the
@@ -700,7 +702,7 @@ func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // t, which has a tenant column, and of their entries: of the indexes, of the
 // unique constraints, of the keys of the links, and of the row ID map.
 func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	scope := keyspace.ForTenant(tn).Scope()
+	scope := keyspace.ForTenant(tenant.BootstrapTypeID, tn).Scope()
 	rows, err := keyspace.TableRowSpan(uint64(t.ID), scope)
 	if err != nil {
 		return nil, err
@@ -734,7 +736,7 @@ func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // the tables, the rows of the tenant with their entries, and the counters of
 // the tenant of its AUTO_INCREMENT columns.
 func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
-	scope := keyspace.ForTenant(tn).Scope()
+	scope := keyspace.ForTenant(tenant.BootstrapTypeID, tn).Scope()
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err
@@ -1234,4 +1236,17 @@ func resultValue(v Value) Value {
 		return Float64Value(0)
 	}
 	return v
+}
+
+// tenantType is the tenant type of every tenant of the loads: the bootstrap
+// tenant type, which every table with a tenant column has.
+const tenantType = tenant.BootstrapTypeID
+
+// requestTenant returns the tenant of a request with the tenant ID id, or nil
+// for an empty id: the request then has no tenant.
+func requestTenant(id string) *osmiav1.TenantKey {
+	if id == "" {
+		return nil
+	}
+	return &osmiav1.TenantKey{Type: tenant.BootstrapTypeName, Id: id}
 }

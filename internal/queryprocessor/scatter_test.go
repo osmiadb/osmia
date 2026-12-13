@@ -185,8 +185,8 @@ func (r *multiRouter) DataShards() []Shard {
 	return out
 }
 
-func (r *multiRouter) ShardForTenant(tenantID string) (Shard, error) {
-	id := r.placement.ShardForTenant(tenantID)
+func (r *multiRouter) ShardForTenant(typeID uint64, tenantID string) (Shard, error) {
+	id := r.placement.ShardForTenant(typeID, tenantID)
 	sh, ok := r.byID[id]
 	if !ok {
 		return nil, fmt.Errorf("unknown shard %q for tenant %q", id, tenantID)
@@ -374,7 +374,7 @@ func (e *multiEnv) resetCounters() {
 
 func (e *multiEnv) ddl(steps ...Step) {
 	e.t.Helper()
-	if _, err := executeTx(e.query, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.query, e.t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("meta ExecuteTx DDL: %v", err)
 	}
 	metaLSN := logentry.LSN(len(e.router.meta.log.entries))
@@ -410,28 +410,28 @@ func (e *multiEnv) ddl(steps ...Step) {
 		<-s.machine.Views().Wait(ans.LSN)
 		s.adj.Release(ans.Ticket)
 	}
-	if _, err := executeTx(e.ref, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.ref, e.t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("ref ExecuteTx DDL: %v", err)
 	}
 }
 
 func (e *multiEnv) execShared(steps ...Step) {
 	e.t.Helper()
-	if _, err := executeTx(e.router.global.proc, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.router.global.proc, e.t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("shard_0 ExecuteTx: %v", err)
 	}
-	if _, err := executeTx(e.ref, e.t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.ref, e.t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 		e.t.Fatalf("ref ExecuteTx: %v", err)
 	}
 }
 
 func (e *multiEnv) execTenant(tnStr string, steps ...Step) {
 	e.t.Helper()
-	tn, err := tenant.Parse(tnStr, "test tenant")
+	tn, err := tenant.ForBootstrap(tnStr)
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	sh, err := e.router.ShardForTenant(tnStr)
+	sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tnStr)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -452,7 +452,7 @@ func tenantsAcrossAllDataShards(placement shardmap.Map, countPerShard int) map[s
 	have := 0
 	for i := 0; have < need; i++ {
 		id := fmt.Sprintf("tn_%04d", i)
-		sid := placement.ShardForTenant(id)
+		sid := placement.ShardForTenant(tenant.BootstrapTypeID, id)
 		if len(got[sid]) < countPerShard {
 			got[sid] = append(got[sid], id)
 			have++
@@ -461,7 +461,7 @@ func tenantsAcrossAllDataShards(placement shardmap.Map, countPerShard int) map[s
 	return got
 }
 
-func runQueryResult(ctx context.Context, p *Processor, tn tenant.ID, sql string, params ...types.Value) (exec.Result, error) {
+func runQueryResult(ctx context.Context, p *Processor, tn tenant.Key, sql string, params ...types.Value) (exec.Result, error) {
 	res := &queryRows{Result: exec.Result{Rows: [][]types.Value{}}}
 	err := p.Query(ctx, tn, sql, paramsOf(params...), res)
 	return res.Result, err
@@ -469,11 +469,11 @@ func runQueryResult(ctx context.Context, p *Processor, tn tenant.ID, sql string,
 
 func assertSameQuery(t *testing.T, e *multiEnv, sql string, params ...types.Value) exec.Result {
 	t.Helper()
-	got, err := runQueryResult(t.Context(), e.query, tenant.ID{}, sql, params...)
+	got, err := runQueryResult(t.Context(), e.query, tenant.Key{}, sql, params...)
 	if err != nil {
 		t.Fatalf("multi query %q failed: %v", sql, err)
 	}
-	want, err := runQueryResult(t.Context(), e.ref, tenant.ID{}, sql, params...)
+	want, err := runQueryResult(t.Context(), e.ref, tenant.Key{}, sql, params...)
 	if err != nil {
 		t.Fatalf("ref query %q failed: %v", sql, err)
 	}
@@ -506,7 +506,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 	}
 	// Pin one tenant explicitly to shard_3 to verify pinned ShardMap routing.
 	pinnedTenant := "pinned_vip"
-	e.router.placement.Pins = map[string]string{pinnedTenant: "shard_3"}
+	e.router.placement.Pins = map[shardmap.Tenant]string{{TypeID: tenant.BootstrapTypeID, ID: pinnedTenant}: "shard_3"}
 	allTenants = append(allTenants, pinnedTenant)
 
 	for i, tn := range allTenants {
@@ -594,7 +594,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 	// 5. Single-tenant Query routes in O(1) to ONLY ShardForTenant(pinnedTenant).
 	e.resetCounters()
-	ptn, _ := tenant.Parse(pinnedTenant, "pinned")
+	ptn, _ := tenant.ForBootstrap(pinnedTenant)
 	gotPinned, err := runQueryResult(t.Context(), e.query, ptn, "SELECT id, name FROM users ORDER BY id")
 	if err != nil {
 		t.Fatalf("single-tenant Query(%q): %v", pinnedTenant, err)
@@ -617,7 +617,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 
 	// 6. system.cluster and system.shards remain UNIMPLEMENTED.
 	for _, view := range []string{"system.cluster", "system.shards"} {
-		_, err := runQueryResult(t.Context(), e.query, tenant.ID{}, "SELECT * FROM "+view)
+		_, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT * FROM "+view)
 		de, ok := errors.AsType[*dberr.Error](err)
 		if !ok || de.Reason() != reasons.Unimplemented {
 			t.Errorf("SELECT * FROM %s = %v, want UNIMPLEMENTED", view, err)
@@ -678,7 +678,7 @@ func TestMultiViewLimitAndCancelStopsSiblingScans(t *testing.T) {
 	qctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	stoppedOut := &cancelAfterRows{limit: 3, cancel: cancel}
-	err := e.query.Query(qctx, tenant.ID{}, "SELECT tn, id FROM items", nil, stoppedOut)
+	err := e.query.Query(qctx, tenant.Key{}, "SELECT tn, id FROM items", nil, stoppedOut)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled mid-stream Query = %v, want context.Canceled", err)
 	}
@@ -723,7 +723,7 @@ func TestMultiViewLimitStopsSiblingScansAtChunkBound(t *testing.T) {
 				}
 			},
 		}
-		if err := e.query.Query(t.Context(), tenant.ID{}, "SELECT tn, id FROM items LIMIT 5", nil, out); err != nil {
+		if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT tn, id FROM items LIMIT 5", nil, out); err != nil {
 			t.Fatalf("LIMIT 5 query failed: %v", err)
 		}
 		if len(out.Rows) != 5 {
@@ -814,7 +814,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 		name string
 		p    *Processor
 	}{{"multi", e.query}, {"ref", e.ref}} {
-		_, err := runQueryResult(t.Context(), pair.p, tenant.ID{}, "SELECT id FROM big ORDER BY id")
+		_, err := runQueryResult(t.Context(), pair.p, tenant.Key{}, "SELECT id FROM big ORDER BY id")
 		wantLimit(t, pair.name+" ORDER BY limit+1", err, reasons.SizeLimitExceeded, "statement_memory")
 	}
 
@@ -837,7 +837,7 @@ func TestMultiViewStatementMemoryParity(t *testing.T) {
 			name string
 			p    *Processor
 		}{{"multi", e.query}, {"ref", e.ref}} {
-			_, err := runQueryResult(t.Context(), pair.p, tenant.ID{}, sql)
+			_, err := runQueryResult(t.Context(), pair.p, tenant.Key{}, sql)
 			wantLimit(t, pair.name+" "+sql, err, reasons.SizeLimitExceeded, "statement_memory")
 		}
 	}
@@ -858,7 +858,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	// Check active count == 1 in osmia_queries_active{kind="QUERY"} and per-shard
 	// inFlight == 1 on accessed shards (0 on unaccessed shard_0) mid-query.
 	obs := &inspectInFlight{e: e}
-	if err := e.query.Query(t.Context(), tenant.ID{}, "SELECT tn, id FROM tenant_m", nil, obs); err != nil {
+	if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT tn, id FROM tenant_m", nil, obs); err != nil {
 		t.Fatalf("Query tenant_m: %v", err)
 	}
 	if obs.seenActive != 1 {
@@ -889,7 +889,7 @@ func TestMultiViewMetricsAndInFlightSlots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = runQueryResult(t.Context(), e.query, tenant.ID{}, "SELECT tn, id FROM tenant_m")
+	_, err = runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT tn, id FROM tenant_m")
 	wantLimit(t, "Query when shard_4 busy", err, reasons.ServerBusy, "transactions_in_progress")
 	for _, sh := range e.shards {
 		want := int64(0)
@@ -964,7 +964,7 @@ func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 	// CatchUpCatalog receives minCatalogVersion and only the shards accessed by Query.
 	e.router.catchUpCalls = nil
 	ctx := WithMinCatalogVersion(t.Context(), v1)
-	if _, err := runQueryResult(ctx, e.query, tenant.ID{}, "SELECT id FROM t1"); err != nil {
+	if _, err := runQueryResult(ctx, e.query, tenant.Key{}, "SELECT id FROM t1"); err != nil {
 		t.Fatalf("Query with minCatalogVersion: %v", err)
 	}
 	if len(e.router.catchUpCalls) != 1 || e.router.catchUpCalls[0].minVersion != logentry.LSN(v1) || !slices.Equal(e.router.catchUpCalls[0].shardIDs, []string{shardmap.GlobalID}) {
@@ -974,7 +974,7 @@ func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 	// Future version is rejected with INVALID_VALUE before snapshot open.
 	e.resetCounters()
 	futureCtx := WithMinCatalogVersion(t.Context(), v1+100)
-	_, err = runQueryResult(futureCtx, e.query, tenant.ID{}, "SELECT id FROM t1")
+	_, err = runQueryResult(futureCtx, e.query, tenant.Key{}, "SELECT id FROM t1")
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.InvalidValue {
 		t.Errorf("future minCatalogVersion Query = %v, want INVALID_VALUE", err)
@@ -985,7 +985,7 @@ func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 
 	// Unreachable Meta returns LEADER_UNAVAILABLE.
 	e.router.meta.stopped.Store(true)
-	_, err = runQueryResult(ctx, e.query, tenant.ID{}, "SELECT id FROM t1")
+	_, err = runQueryResult(ctx, e.query, tenant.Key{}, "SELECT id FROM t1")
 	de, ok = errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.LeaderUnavailable {
 		t.Errorf("stopped Meta Query = %v, want LEADER_UNAVAILABLE", err)
@@ -1032,16 +1032,16 @@ func TestQueryScatterRetriesWhenTargetShardAdvancesCatalog(t *testing.T) {
 			return nil
 		}
 		dropped = true
-		if _, err := executeTx(e.query, ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
+		if _, err := executeTx(e.query, ctx, tenant.Key{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
 			return err
 		}
-		if _, err := executeTx(e.router.global.proc, ctx, tenant.ID{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
+		if _, err := executeTx(e.router.global.proc, ctx, tenant.Key{}, []Step{step("DROP TABLE d0")}, nil, nil); err != nil {
 			return err
 		}
 		return nil
 	}
 
-	got, err := runQueryResult(t.Context(), e.query, tenant.ID{}, "SELECT * FROM d0 WHERE k >= 2 AND k < 5")
+	got, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "SELECT * FROM d0 WHERE k >= 2 AND k < 5")
 	de, ok := errors.AsType[*dberr.Error](err)
 	if !ok || de.Reason() != reasons.ObjectNotFound {
 		t.Fatalf("Query after concurrent DROP TABLE = (rows=%v, err=%v), want OBJECT_NOT_FOUND", got.Rows, err)
@@ -1097,14 +1097,14 @@ func newRouting(t *testing.T) *routing {
 
 	// Pick two tenants that land on distinct Data Shards.
 	r.tA = "tenant-a"
-	shA, err := e.router.ShardForTenant(r.tA)
+	shA, err := e.router.ShardForTenant(tenant.BootstrapTypeID, r.tA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.shA = shA.(*instrumentedShard)
 	for i := range 100 {
 		cand := fmt.Sprintf("tenant-b-%d", i)
-		sh, err := e.router.ShardForTenant(cand)
+		sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, cand)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1173,7 +1173,7 @@ func (r *routing) multiView(t *testing.T) *MultiView {
 		mv.byID[ds.ID()] = sn
 		mv.all = append(mv.all, sn)
 	}
-	req := newRequest(t.Context(), tenant.ID{})
+	req := newRequest(t.Context(), tenant.Key{})
 	mv.acct = req.Transaction(mv.checkExpired)
 	t.Cleanup(func() {
 		if err := mv.close(); err != nil {
@@ -1200,15 +1200,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, e.router.global, sharedMapKey, []byte("pk-shared-1"))
 
 	// Seed tenant_tbl RowIdCounter and RowIdMap on each tenant's owning Data Shard.
-	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tA))
+	tACtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 1)
+	tAMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 2)
+	tAMap2, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1216,11 +1216,11 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	r.put(t, shA, tAMap1, []byte("pk-a-1"))
 	r.put(t, shA, tAMap2, []byte("pk-a-2"))
 
-	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tB))
+	tBCtrKey, err := keyspace.RowIdCounterKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tB))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tB), 1)
+	tBMap1, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tB), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1273,15 +1273,15 @@ func TestMultiViewRoutesRowIdCounterAndRowIdMap(t *testing.T) {
 	}
 
 	// 3. Tenant-scoped RowIdCounterSpan, RowIdMapSpan, and RowIdMap sub-range route in O(1) to shA only.
-	tACtrSpan, err := keyspace.RowIdCounterSpan(tenantID, keyspace.ForTenant(tA).Scope())
+	tACtrSpan, err := keyspace.RowIdCounterSpan(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMapSpan, err := keyspace.RowIdMapSpan(tenantID, keyspace.ForTenant(tA).Scope())
+	tAMapSpan, err := keyspace.RowIdMapSpan(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA).Scope())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tAMap3, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tA), 3)
+	tAMap3, err := keyspace.RowIdMapKey(tenantID, keyspace.ForTenant(tenant.BootstrapTypeID, tA), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1355,7 +1355,7 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 		return s
 	}
 	const stream = 40
-	a, b, none := keyspace.ForTenant(r.tA), keyspace.ForTenant(r.tB), keyspace.NoTenant()
+	a, b, none := keyspace.ForTenant(tenant.BootstrapTypeID, r.tA), keyspace.ForTenant(tenant.BootstrapTypeID, r.tB), keyspace.NoTenant()
 	global := r.e.router.global
 	seqA, timeA, statsA := key(keyspace.StreamBySeqKey(stream, a, 1)), key(keyspace.StreamByEmittedAtKey(stream, a, 5, 1)), key(keyspace.StreamTenantStatsKey(stream, a))
 	seqB := key(keyspace.StreamBySeqKey(stream, b, 2))
@@ -1484,7 +1484,7 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 		if len(got.Rows) != 1 || got.Rows[0][0].AsString() != "later" {
 			t.Errorf("the scheduled events of the tenant %s are %v, want the event later", tn, got.Rows)
 		}
-		own, err := e.router.ShardForTenant(tn)
+		own, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tn)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1497,10 +1497,10 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 
 	pinned := "SELECT type FROM scheduled_events(ev) WHERE tenant = $p1 ORDER BY visible_at"
 	out := &queryRows{}
-	if _, err := e.query.QueryPage(t.Context(), tenant.ID{}, pinned, paramsOf(types.StringValue(tenants[3])), 1, "", out); err != nil || len(out.Rows) != 1 {
+	if _, err := e.query.QueryPage(t.Context(), tenant.Key{}, pinned, paramsOf(types.StringValue(tenants[3])), 1, "", out); err != nil || len(out.Rows) != 1 {
 		t.Errorf("the page of the tenant %s = %v, %v, want its event", tenants[3], out.Rows, err)
 	}
-	_, err := e.query.QueryPage(t.Context(), tenant.ID{}, "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", &queryRows{})
+	_, err := e.query.QueryPage(t.Context(), tenant.Key{}, "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", &queryRows{})
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("the page of every tenant = %v, want INVALID_REQUEST", err)
 	}
@@ -1547,8 +1547,8 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 	kt := keyspace.NoTenant()
 	targetShard := e.router.global
 	if tnStr != "" {
-		kt = keyspace.ForTenant(tnStr)
-		sh, err := e.router.ShardForTenant(tnStr)
+		kt = keyspace.ForTenant(tenant.BootstrapTypeID, tnStr)
+		sh, err := e.router.ShardForTenant(tenant.BootstrapTypeID, tnStr)
 		if err != nil {
 			e.t.Fatal(err)
 		}
@@ -1556,10 +1556,10 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 	}
 
 	commitDLQ := func(proc *Processor, log *recordingLog, m *statemachine.Machine, sID, cID catalog.ObjectID) {
-		var tn tenant.ID
+		var tn tenant.Key
 		if tnStr != "" {
 			var err error
-			tn, err = tenant.Parse(tnStr, "dlq tenant")
+			tn, err = tenant.ForBootstrap(tnStr)
 			if err != nil {
 				e.t.Fatal(err)
 			}
@@ -1689,13 +1689,13 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	//    EXISTS over a Stream (pinnedStreamPage=true opens shard_0 and shard_1..8).
 	const descSQL = "SELECT type, dead_lettered_at FROM dead_letters(worker) WHERE tenant IS NULL AND EXISTS (SELECT 1 FROM ev) ORDER BY dead_lettered_at DESC"
 	descRef := &queryRows{}
-	refTok1, err := e.ref.QueryPage(t.Context(), tenant.ID{}, descSQL, nil, 2, "", descRef)
+	refTok1, err := e.ref.QueryPage(t.Context(), tenant.Key{}, descSQL, nil, 2, "", descRef)
 	if err != nil {
 		t.Fatalf("ref QueryPage DESC failed: %v", err)
 	}
 	e.resetCounters()
 	descGot := &queryRows{}
-	gotTok1, err := e.query.QueryPage(t.Context(), tenant.ID{}, descSQL, nil, 2, "", descGot)
+	gotTok1, err := e.query.QueryPage(t.Context(), tenant.Key{}, descSQL, nil, 2, "", descGot)
 	if err != nil {
 		t.Fatalf("multi QueryPage DESC (NoTenant dead_letters with dataShards open) failed: %v", err)
 	}
@@ -1710,12 +1710,12 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	//    ScanReverse on ConsumerDLQSpan(NoTenant)) with dataShards open.
 	const ascSQL = "SELECT type, dead_lettered_at FROM dead_letters(worker) WHERE tenant IS NULL AND EXISTS (SELECT 1 FROM ev) ORDER BY dead_lettered_at ASC"
 	p1 := &queryRows{}
-	tok1, err := e.query.QueryPage(t.Context(), tenant.ID{}, ascSQL, nil, 2, "", p1)
+	tok1, err := e.query.QueryPage(t.Context(), tenant.Key{}, ascSQL, nil, 2, "", p1)
 	if err != nil {
 		t.Fatalf("multi QueryPage ASC page 1 failed: %v", err)
 	}
 	p2 := &queryRows{}
-	tok2, err := e.query.QueryPage(t.Context(), tenant.ID{}, ascSQL, nil, 2, tok1.Next, p2)
+	tok2, err := e.query.QueryPage(t.Context(), tenant.Key{}, ascSQL, nil, 2, tok1.Next, p2)
 	if err != nil {
 		t.Fatalf("multi QueryPage ASC page 2 failed: %v", err)
 	}
@@ -1723,7 +1723,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 		t.Fatal("ASC page 2 returned empty prev_page_token")
 	}
 	pBack := &queryRows{}
-	if _, err := e.query.QueryPage(t.Context(), tenant.ID{}, ascSQL, nil, 2, tok2.Prev, pBack); err != nil {
+	if _, err := e.query.QueryPage(t.Context(), tenant.Key{}, ascSQL, nil, 2, tok2.Prev, pBack); err != nil {
 		t.Fatalf("multi QueryPage prev_page_token (NoTenant dead_letters reverse scan) failed: %v", err)
 	}
 	if !reflect.DeepEqual(pBack.Rows, p1.Rows) {
@@ -1931,7 +1931,7 @@ func probeMergedScan(t *testing.T, e *multiEnv, onRow func(row []types.Value)) (
 			return nil
 		},
 	}
-	if err := e.query.Query(t.Context(), tenant.ID{}, "SELECT tn, id, body FROM blobs", nil, probe); err != nil {
+	if err := e.query.Query(t.Context(), tenant.Key{}, "SELECT tn, id, body FROM blobs", nil, probe); err != nil {
 		t.Fatalf("streaming Query over the blobs of 8 shards failed: %v", err)
 	}
 	if want := 2 * len(shardmap.DefaultDataShardIDs()); rows != want {

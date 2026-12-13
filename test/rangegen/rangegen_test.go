@@ -55,29 +55,29 @@ func TestMain(m *testing.M) {
 func TestTenantClusterInvariants(t *testing.T) {
 	for seed := range uint64(16) {
 		tc := rangegen.SynthesizeTenantCluster(seed)
-		b := keyspace.BucketOf(tc.Target)
+		b := keyspace.BucketOf(tenant.BootstrapTypeID, tc.Target)
 		if b != tc.Bucket || b < 1 || b > keyspace.BucketCount-2 {
 			t.Fatalf("seed %d: Target %q bucket=%d (want %d in [1..1022])", seed, tc.Target, b, tc.Bucket)
 		}
-		if got := keyspace.BucketOf(tc.PrevBucket); got != b-1 {
+		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.PrevBucket); got != b-1 {
 			t.Fatalf("seed %d: PrevBucket %q bucket=%d, want %d", seed, tc.PrevBucket, got, b-1)
 		}
-		if got := keyspace.BucketOf(tc.SameBucketPrev); got != b || tc.SameBucketPrev >= tc.Target {
+		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.SameBucketPrev); got != b || tc.SameBucketPrev >= tc.Target {
 			t.Fatalf("seed %d: SameBucketPrev %q bucket=%d vs Target %q", seed, tc.SameBucketPrev, got, tc.Target)
 		}
-		if got := keyspace.BucketOf(tc.SameBucketPrefixExt); got != b || !strings.HasPrefix(tc.SameBucketPrefixExt, tc.Target) || len(tc.SameBucketPrefixExt) <= len(tc.Target) {
+		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.SameBucketPrefixExt); got != b || !strings.HasPrefix(tc.SameBucketPrefixExt, tc.Target) || len(tc.SameBucketPrefixExt) <= len(tc.Target) {
 			t.Fatalf("seed %d: SameBucketPrefixExt %q invalid for Target %q", seed, tc.SameBucketPrefixExt, tc.Target)
 		}
-		if got := keyspace.BucketOf(tc.SameBucketNext); got != b || tc.SameBucketNext <= tc.SameBucketPrefixExt {
+		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.SameBucketNext); got != b || tc.SameBucketNext <= tc.SameBucketPrefixExt {
 			t.Fatalf("seed %d: SameBucketNext %q not > PrefixExt %q", seed, tc.SameBucketNext, tc.SameBucketPrefixExt)
 		}
-		if got := keyspace.BucketOf(tc.NextBucket); got != b+1 {
+		if got := keyspace.BucketOf(tenant.BootstrapTypeID, tc.NextBucket); got != b+1 {
 			t.Fatalf("seed %d: NextBucket %q bucket=%d, want %d", seed, tc.NextBucket, got, b+1)
 		}
 		ordered := []string{tc.PrevBucket, tc.SameBucketPrev, tc.Target, tc.SameBucketPrefixExt, tc.SameBucketNext, tc.NextBucket}
 		var prev []byte
 		for i, id := range ordered {
-			pref, err := keyspace.TableRowPrefix(10, keyspace.ForTenant(id))
+			pref, err := keyspace.TableRowPrefix(10, keyspace.ForTenant(tenant.BootstrapTypeID, id))
 			if err != nil {
 				t.Fatalf("TableRowPrefix(%q): %v", id, err)
 			}
@@ -426,7 +426,7 @@ func (e *testNodeEnv) execDDL(t *testing.T, sqls ...string) {
 	for i, s := range sqls {
 		steps[i] = queryprocessor.Step{SQL: s}
 	}
-	if _, err := executeTx(e.p, t.Context(), tenant.ID{}, steps, nil, nil); err != nil {
+	if _, err := executeTx(e.p, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
 		t.Fatalf("DDL %v: %v", sqls, err)
 	}
 }
@@ -529,7 +529,7 @@ func (e *testNodeEnv) shardMachine(ten string) *statemachine.Machine {
 	if ten == "" {
 		return e.n.Machine()
 	}
-	shardID := shardmap.Default().ShardForTenant(ten)
+	shardID := shardmap.Default().ShardForTenant(tenant.BootstrapTypeID, ten)
 	return e.n.ShardMachine(shardID)
 }
 
@@ -806,12 +806,12 @@ func (s *sink) Row(v []types.Value) error {
 	return nil
 }
 
-func parseTenant(t *testing.T, id string) tenant.ID {
+func parseTenant(t *testing.T, id string) tenant.Key {
 	t.Helper()
 	if id == "" {
-		return tenant.ID{}
+		return tenant.Key{}
 	}
-	tid, err := tenant.Parse(id, "test tenant")
+	tid, err := tenant.ForBootstrap(id)
 	if err != nil {
 		t.Fatalf("tenant.Parse(%q): %v", id, err)
 	}
@@ -951,7 +951,7 @@ func errorMetadata(t *testing.T, e *dberr.Error) map[string]string {
 // executeTx runs steps in l as ExecuteTx does, and as ExecuteCatalogTx does
 // when tn is the zero ID and the first step is a statement that
 // ExecuteCatalogTx sends, such as DDL.
-func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.ID, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
+func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.Key, steps []queryprocessor.Step, fit func([]exec.Result) error, key *queryprocessor.Idempotency) ([]exec.Result, error) {
 	if _, ok := tn.Get(); !ok && len(steps) > 0 {
 		if p, err := syntax.Parse(steps[0].SQL); err == nil && p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx) {
 			res, _, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
@@ -959,4 +959,21 @@ func executeTx(l *queryprocessor.Processor, ctx context.Context, tn tenant.ID, s
 		}
 	}
 	return l.ExecuteTx(ctx, tn, steps, fit, key)
+}
+
+// TenantBucket gives the bucket of keyspace.BucketOf on both sides of the
+// length that its stack buffer holds, and allocates nothing up to that length.
+func TestTenantBucketAgreesWithTheKeyspaceAndDoesNotAllocate(t *testing.T) {
+	for _, n := range []int{1, 64, 1015, 1016, 1017, 4096} {
+		id := strings.Repeat("a", n)
+		for _, typeID := range []uint64{1, 2, keyspace.MaxTenantTypeID - 1} {
+			if got, want := rangegen.TenantBucket(typeID, id), keyspace.BucketOf(typeID, id); got != want {
+				t.Errorf("TenantBucket(%d, %d bytes) = %d, want %d", typeID, n, got, want)
+			}
+		}
+	}
+	id := strings.Repeat("a", 1016)
+	if allocs := testing.AllocsPerRun(100, func() { rangegen.TenantBucket(1, id) }); allocs != 0 {
+		t.Errorf("TenantBucket of a 1016-byte tenant ID allocates %v times, want 0", allocs)
+	}
 }

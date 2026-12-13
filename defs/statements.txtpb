@@ -27,6 +27,13 @@ classes {
   explain: true
 }
 classes {
+  name: "tenant"
+  title: "Tenant operations"
+  rpcs: RPC_EXECUTE_TX
+  rpcs: RPC_TRANSACTION
+  tenant_id: true
+}
+classes {
   name: "ddl"
   title: "DDL"
   rpcs: RPC_EXECUTE_CATALOG_TX
@@ -160,7 +167,7 @@ statements {
 }
 statements {
   name: "PURGE TENANT"
-  class: "stream_dml"
+  class: "tenant"
   result {}
 }
 statements {

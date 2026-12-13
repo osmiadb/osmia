@@ -8,7 +8,9 @@ import (
 	"strconv"
 	"strings"
 
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // usageError is an error in the command line or the settings. The command
@@ -258,4 +260,14 @@ func writeCommonOptions(b *strings.Builder, cmd clidefs.Command) {
 		}
 		b.WriteByte('\n')
 	}
+}
+
+// tenantKey returns the tenant of a request with the tenant ID id of the
+// bootstrap tenant type, or nil for an empty id: the request then has no
+// tenant.
+func tenantKey(id string) *osmiav1.TenantKey {
+	if id == "" {
+		return nil
+	}
+	return &osmiav1.TenantKey{Type: tenant.BootstrapTypeName, Id: id}
 }

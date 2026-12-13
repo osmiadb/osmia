@@ -128,10 +128,10 @@ const defectRecordIgnored = "idempotency_record_ignored"
 
 // recordKey returns the key of the record of the idempotency key name of the
 // transactions with the tenant ID tn.
-func recordKey(tn tenant.ID, name string) ([]byte, error) {
+func recordKey(tn tenant.Key, name string) ([]byte, error) {
 	kt := keyspace.NoTenant()
 	if s, ok := tn.Get(); ok {
-		kt = keyspace.ForTenant(s)
+		kt = keyspace.ForTenant(tn.TypeID(), s)
 	}
 	prefix, err := keyspace.IdempotencyKeyPrefix(kt)
 	if err != nil {
@@ -665,7 +665,7 @@ type keyOfInteractive struct {
 // progress succeeded or failed, and that commit ends within the limit of
 // its snapshot. When the wait passes its limit, holdKey fails with
 // TX_CONFLICT, and the client begins again.
-func (p *Processor) holdKey(ctx context.Context, tn tenant.ID, k *InteractiveKey) (*keyOfInteractive, error) {
+func (p *Processor) holdKey(ctx context.Context, tn tenant.Key, k *InteractiveKey) (*keyOfInteractive, error) {
 	key, err := recordKey(tn, k.Key)
 	if err != nil {
 		return nil, err

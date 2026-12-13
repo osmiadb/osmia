@@ -130,7 +130,7 @@ func TestSharedTablesReadAfterWriteAndAccessControl(t *testing.T) {
 			}
 
 			// Tenanted Query and ExecuteTx reject non-SHARED non-tenant table with INVALID_REQUEST.
-			got, _ = cl.query(t, &osmiav1.QueryRequest{Tenant: tenants[0], Sql: "SELECT id, secret FROM sh_private"})
+			got, _ = cl.query(t, &osmiav1.QueryRequest{Tenant: tenantKey(tenants[0]), Sql: "SELECT id, secret FROM sh_private"})
 			wantError(t, "tenanted Query non-SHARED", got, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
 			for _, sql := range []string{
 				"SELECT id, secret FROM sh_private",
@@ -177,7 +177,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			// 1. TX-3: Multi-statement read-only interactive transaction sees a
 			// stable pinned Shard 0 snapshot across concurrent Shard 0 mutations
 			// and commits without conflict.
-			ro := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			ro := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			r1 := ro.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
 			if rows := r1.GetRows().GetRows(); len(rows) != 1 || rows[0].GetValues()[0].GetInt64Value() != 10 {
 				t.Fatalf("ro first read = %v, want 10", rows)
@@ -197,7 +197,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			}
 
 			// 2. Non-overlapping Shard 0 write does NOT conflict with tenanted write commit.
-			noConf := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			noConf := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = noConf.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
 			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 110 WHERE id = 2")); got.code != 0 {
 				t.Fatalf("disjoint Shard 0 UPDATE = %v", got)
@@ -208,7 +208,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			}
 
 			// 3. Concurrent Shard 0 UPDATE on PK read -> TX_CONFLICT with PK metadata.
-			pkTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			pkTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = pkTx.run(t, sqlStep("SELECT lim FROM sh_plans AS p WHERE p.id = 1"))
 			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 25 WHERE id = 1")); got.code != 0 {
 				t.Fatalf("Shard 0 UPDATE id=1 = %v", got)
@@ -224,7 +224,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			})
 
 			// 4. Concurrent Shard 0 INSERT matching secondary INDEX read -> TX_CONFLICT with INDEX metadata.
-			idxTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			idxTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = idxTx.run(t, sqlStep("SELECT id FROM sh_plans WHERE tier = 'paid'"))
 			if got := cl.executeTx(t, sqlBatch("INSERT INTO sh_plans (id, code, tier, lim) VALUES (4, 'biz', 'paid', 300)")); got.code != 0 {
 				t.Fatalf("Shard 0 INSERT tier=paid = %v", got)
@@ -241,7 +241,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			})
 
 			// 5. Concurrent Shard 0 DELETE matching UNIQUE constraint read -> TX_CONFLICT with UNIQUE metadata.
-			uqTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			uqTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = uqTx.run(t, sqlStep("SELECT lim FROM sh_plans WHERE code = 'biz'"))
 			if got := cl.executeTx(t, sqlBatch("DELETE FROM sh_plans WHERE id = 4")); got.code != 0 {
 				t.Fatalf("Shard 0 DELETE id=4 = %v", got)
@@ -259,7 +259,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 
 			// 6. Unified statement-order attribution: Shard 0 read BEFORE Data Shard read
 			// when both conflict -> attributes Shard 0 read; and vice versa.
-			sharedFirst := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			sharedFirst := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = sharedFirst.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
 			_ = sharedFirst.run(t, sqlStep("SELECT lim FROM sh_orders WHERE id = 1"))
 			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 30 WHERE id = 1")); got.code != 0 {
@@ -276,7 +276,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 				"path":         "sh_plans",
 			})
 
-			localFirst := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			localFirst := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = localFirst.run(t, sqlStep("SELECT lim FROM sh_orders WHERE id = 1"))
 			_ = localFirst.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
 			if got := cl.executeTx(t, sqlBatch("UPDATE sh_plans SET lim = 35 WHERE id = 1")); got.code != 0 {
@@ -294,7 +294,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 			})
 
 			// 7. Concurrent Shard 0 TRUNCATE TABLE conflicts with tenanted write commit.
-			truncTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			truncTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = truncTx.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
 			if got := cl.executeTx(t, sqlBatch("TRUNCATE TABLE sh_plans")); got.code != 0 {
 				t.Fatalf("Shard 0 TRUNCATE = %v", got)
@@ -311,7 +311,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 
 			// 8. Concurrent ALTER TABLE DROP COLUMN and DROP TABLE on a read SHARED
 			// table conflict on tenanted write commits.
-			dropColTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			dropColTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = dropColTx.run(t, sqlStep("SELECT lim FROM sh_plans WHERE id = 1"))
 			cl.execDDL(t, sqlStep("ALTER TABLE sh_plans DROP COLUMN lim"))
 			_ = dropColTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (9, 35)"))
@@ -321,7 +321,7 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 				"objectName": "public.sh_plans",
 			})
 
-			dropTblTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tn})
+			dropTblTx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey(tn)})
 			_ = dropTblTx.run(t, sqlStep("SELECT id FROM sh_plans WHERE id = 1"))
 			cl.execDDL(t, sqlStep("DROP TABLE sh_plans"))
 			_ = dropTblTx.run(t, sqlStep("INSERT INTO sh_orders (id, lim) VALUES (10, 35)"))
@@ -423,7 +423,7 @@ func TestSharedTablesPagination(t *testing.T) {
 			tok := ""
 			for {
 				out, res := queryPage(t, cl, &osmiav1.QueryRequest{
-					Tenant:    tn,
+					Tenant:    tenantKey(tn),
 					Sql:       "SELECT id FROM sh_cat ORDER BY id",
 					PageSize:  2,
 					PageToken: tok,
@@ -447,7 +447,7 @@ func TestSharedTablesPagination(t *testing.T) {
 				t.Fatal("expected non-empty prev_page_token on last page")
 			}
 			out, prevRes := queryPage(t, cl, &osmiav1.QueryRequest{
-				Tenant:    tn,
+				Tenant:    tenantKey(tn),
 				Sql:       "SELECT id FROM sh_cat ORDER BY id",
 				PageSize:  2,
 				PageToken: prevTok,
@@ -468,7 +468,7 @@ func TestSharedTablesPagination(t *testing.T) {
 			tok = ""
 			for {
 				out, res := queryPage(t, cl, &osmiav1.QueryRequest{
-					Tenant:    tn,
+					Tenant:    tenantKey(tn),
 					Sql:       "SELECT id FROM sh_cat WHERE grp = 'a' ORDER BY id",
 					PageSize:  2,
 					PageToken: tok,

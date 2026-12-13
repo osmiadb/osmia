@@ -75,7 +75,7 @@ func emitFor(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 		var eid [16]byte
 		eid[0], eid[15] = 0x04, byte(i)
 		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{
-			EventID: eid, Type: "test.dead", HasTenant: true, Tenant: tenant, Payload: []byte("dead"),
+			EventID: eid, Type: "test.dead", HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte("dead"),
 		}})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})

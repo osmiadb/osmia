@@ -167,7 +167,7 @@ func runResetWorker(ctx context.Context, c *serverClient, w int, stop *atomic.Bo
 			continue
 		}
 		n++
-		_, err := c.send(ctx, &Request{Method: MethodExecuteTx, Tenant: msg.GetTenant(), Steps: applySteps(msg, fmt.Sprintf("w%d-%d", w, n))})
+		_, err := c.send(ctx, &Request{Method: MethodExecuteTx, Tenant: msg.GetTenant().GetId(), Steps: applySteps(msg, fmt.Sprintf("w%d-%d", w, n))})
 		if err != nil && !isRemoteReason(err, reasons.ReceiptInvalid.Reason()) {
 			return fmt.Errorf("worker %d: apply a delivery: %w", w, err)
 		}

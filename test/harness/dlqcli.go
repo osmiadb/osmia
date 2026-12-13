@@ -162,7 +162,7 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 		steps = append(steps, Step{SQL: sql, Params: params})
 	}
 	f.markers++
-	op := txOp{method: MethodExecuteTx, tenant: req.GetTenant(), steps: append(steps, markerStepIn(req.GetTenant(), f.markers))}
+	op := txOp{method: MethodExecuteTx, tenant: req.GetTenant().GetId(), steps: append(steps, markerStepIn(req.GetTenant().GetId(), f.markers))}
 	o, _, res, err := f.client.sendOp(f.ctx, f.life, dlqCLIWorker, op, f.rec)
 	if err != nil {
 		f.err = errors.Join(f.err, err)

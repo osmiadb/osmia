@@ -17,6 +17,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -128,7 +129,7 @@ func shardOf(n *Node, tenant string) *shardUnit {
 	if tenant == "" {
 		return n.global
 	}
-	return n.byID[shardmap.Default().ShardForTenant(tenant)]
+	return n.byID[shardmap.Default().ShardForTenant(testTenantType, tenant)]
 }
 
 // emitEvents commits count events of the tenant to the stream id, in one
@@ -141,7 +142,7 @@ func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, 
 		var eid [16]byte
 		eid[0], eid[14], eid[15] = 0x01, byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{
-			EventID: eid, Type: "test.event", HasTenant: tenant != "", Tenant: tenant, Payload: []byte(fmt.Sprintf("event %d", i)),
+			EventID: eid, Type: "test.event", HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte(fmt.Sprintf("event %d", i)),
 		}})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
@@ -159,7 +160,7 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 		eid[0], eid[1], eid[14], eid[15] = 0x02, byte(at.Unix()), byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
 			Stream: logentry.StreamID(id), Limits: limitsOf(def),
-			Event:    logentry.StreamEvent{EventID: eid, Type: "test.later", HasTenant: tenant != "", Tenant: tenant, Payload: []byte(fmt.Sprintf("later %d", i))},
+			Event:    logentry.StreamEvent{EventID: eid, Type: "test.later", HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte(fmt.Sprintf("later %d", i))},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: at.UnixMicro(), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
 	}
@@ -279,13 +280,13 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 		}
 		global := readStream(t, n.global, id)
 		if global.stats.VisibleCount != 1 || len(global.live) != 1 || global.live[0] != 2*commitrequest.MaxExpiredEvents+500 {
-			t.Errorf("shard_0 has %d events at %v, want the last one", global.stats.VisibleCount, global.live)
+			t.Errorf("the Global Shard has %d events at %v, want the last one", global.stats.VisibleCount, global.live)
 		}
 		if global.runs != 1 {
-			t.Errorf("shard_0 has %d runs of deleted positions, want 1", global.runs)
+			t.Errorf("the Global Shard has %d runs of deleted positions, want 1", global.runs)
 		}
 		if got, want := n.global.log.CommittedLSN()-before[0], logentry.LSN(3); got != want {
-			t.Errorf("the expiry of shard_0 wrote %d entries, want %d of at most %d events", got, want, commitrequest.MaxExpiredEvents)
+			t.Errorf("the expiry of the Global Shard wrote %d entries, want %d of at most %d events", got, want, commitrequest.MaxExpiredEvents)
 		}
 		tenant := readStream(t, shardOf(n, "tenant-a"), id)
 		if tenant.stats.VisibleCount != 0 || len(tenant.live) != 0 {
@@ -312,7 +313,7 @@ func TestThePassDeletesTheExpiredEventsAtTheirTime(t *testing.T) {
 		emitEvents(t, n, id, def, "", 3)
 		backgroundtest.RunFor(t, n.o.Executor, clk, 2*transitionInterval+time.Duration(def.MaxAgeMicros)*time.Microsecond)
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 || len(got.live) != 0 {
-			t.Errorf("after max_age, shard_0 has %d events at %v, want none", got.stats.VisibleCount, got.live)
+			t.Errorf("after max_age, the Global Shard has %d events at %v, want none", got.stats.VisibleCount, got.live)
 		}
 	})
 }
@@ -343,7 +344,7 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 		}
 		synctest.Wait()
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 3 {
-			t.Fatalf("before a snapshot, shard_0 has %d events, want 3: the pass ran before the test woke it", got.stats.VisibleCount)
+			t.Fatalf("before a snapshot, the Global Shard has %d events, want 3: the pass ran before the test woke it", got.stats.VisibleCount)
 		}
 		v, err := expiringViews{stateViews: stateViews{n.global.machine.Views()}, n: n, sh: n.global}.View()
 		if err != nil {
@@ -354,7 +355,7 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 		}
 		synctest.Wait()
 		if got := readStream(t, n.global, id); got.stats.VisibleCount != 0 {
-			t.Errorf("after the snapshot, shard_0 has %d events, want none", got.stats.VisibleCount)
+			t.Errorf("after the snapshot, the Global Shard has %d events, want none", got.stats.VisibleCount)
 		}
 	})
 }
@@ -376,7 +377,7 @@ func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
 		truncate := func(tenant string) {
 			t.Helper()
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: tenant},
+				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant},
 			}})
 		}
 		pass := func() {
@@ -426,7 +427,7 @@ func sameShardTenants(t *testing.T) (string, string) {
 	seen := map[string]string{}
 	for i := range 200 {
 		tenant := fmt.Sprintf("tenant-%03d", i)
-		sid := sm.ShardForTenant(tenant)
+		sid := sm.ShardForTenant(testTenantType, tenant)
 		if other, ok := seen[sid]; ok {
 			return other, tenant
 		}
@@ -636,7 +637,7 @@ func visibleOn(t *testing.T, n *Node, id catalog.ObjectID, tenant string, seq ui
 			t.Error(err)
 		}
 	}()
-	key, err := keyspace.StreamBySeqKey(uint64(id), keyspace.ForTenant(tenant), seq)
+	key, err := keyspace.StreamBySeqKey(uint64(id), keyspace.ForTenant(testTenantType, tenant), seq)
 	if tenant == "" {
 		key, err = keyspace.StreamBySeqKey(uint64(id), keyspace.NoTenant(), seq)
 	}
@@ -670,7 +671,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got, want := n.global.nextTransition.Load(), due.UnixMicro(); got != want {
-			t.Fatalf("the next transition of shard_0 is at %d, want the visible_at %d", got, want)
+			t.Fatalf("the next transition of the Global Shard is at %d, want the visible_at %d", got, want)
 		}
 		before := committed(n)
 		// As in TestASnapshotAfterTheNextExpiryWakesThePass, the goroutine
@@ -722,7 +723,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 			t.Errorf("a pass with no due event wrote entries: the shards are at %v, and were at %v", got, after)
 		}
 		if got := n.global.nextTransition.Load(); got != noTransition {
-			t.Errorf("the next transition of shard_0 is at %d, want none", got)
+			t.Errorf("the next transition of the Global Shard is at %d, want none", got)
 		}
 	})
 }
@@ -748,7 +749,7 @@ func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
 		truncate := func(tenant string) {
 			t.Helper()
 			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, Tenant: tenant},
+				commitrequest.StreamTruncate{Stream: logentry.StreamID(id), HasTenant: true, TenantTypeID: testTenantType, Tenant: tenant},
 			}})
 		}
 		// The scheduled event of a is at the position 0.
@@ -840,3 +841,6 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 		}
 	})
 }
+
+// testTenantType is the tenant type of the tenants of the tests.
+const testTenantType = tenant.BootstrapTypeID

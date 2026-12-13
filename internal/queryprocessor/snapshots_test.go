@@ -88,12 +88,12 @@ func TestABatchThatHoldsItsSnapshotPastTheLimitFails(t *testing.T) {
 			return nil
 		}
 	}
-	if _, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)")}, hold(snapshotHoldMax), nil); err != nil {
+	if _, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("INSERT INTO t (id, name, ok) VALUES (1, 'a', NULL)")}, hold(snapshotHoldMax), nil); err != nil {
 		t.Fatalf("a batch that held its snapshot for the limit = %v, want its commit", err)
 	}
 	committed := e.log.CommittedLSN()
 	for _, sql := range []string{"INSERT INTO t (id, name, ok) VALUES (2, 'b', NULL)", "SELECT * FROM t"} {
-		_, err := executeTx(l, t.Context(), tenant.ID{}, []Step{step(sql)}, hold(snapshotHoldMax+time.Nanosecond), nil)
+		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step(sql)}, hold(snapshotHoldMax+time.Nanosecond), nil)
 		wantReason(t, "a batch of "+sql+" that held its snapshot past the limit", err, reasons.SnapshotExpired)
 	}
 	if after := e.log.CommittedLSN(); after != committed {
@@ -138,11 +138,11 @@ func TestAQueryFailsAfterItsRowsWhenItHoldsItsSnapshotPastTheLimit(t *testing.T)
 	const n = 3 * queryChunkKeys
 	fill(t, l, n)
 	rows := &queryRows{wait: c.advance(snapshotHoldMax)}
-	if err := l.Query(t.Context(), tenant.ID{}, "SELECT * FROM t", nil, rows); err != nil || !reflect.DeepEqual(rows.Rows, filled(n)) {
+	if err := l.Query(t.Context(), tenant.Key{}, "SELECT * FROM t", nil, rows); err != nil || !reflect.DeepEqual(rows.Rows, filled(n)) {
 		t.Errorf("a query that held its snapshot for the limit = %v with %d rows, want every row of the %d", err, len(rows.Rows), n)
 	}
 	rows = &queryRows{wait: c.advance(snapshotHoldMax + time.Nanosecond)}
-	err := l.Query(t.Context(), tenant.ID{}, "SELECT * FROM t", nil, rows)
+	err := l.Query(t.Context(), tenant.Key{}, "SELECT * FROM t", nil, rows)
 	wantReason(t, "a query that held its snapshot past the limit", err, reasons.SnapshotExpired)
 	if !reflect.DeepEqual(rows.Rows, filled(queryChunkKeys)) {
 		t.Errorf("the query past the limit passed %d rows, want the first %d rows of the result", len(rows.Rows), queryChunkKeys)
@@ -171,7 +171,7 @@ func TestACommitEndsTheSnapshotOfAQueryThatWaitsPastTheLimit(t *testing.T) {
 			})
 		}}
 		done := make(chan error, 1)
-		go func() { done <- l.Query(t.Context(), tenant.ID{}, "SELECT * FROM t", nil, rows) }()
+		go func() { done <- l.Query(t.Context(), tenant.Key{}, "SELECT * FROM t", nil, rows) }()
 		<-reached
 		batch(t, l, step("INSERT INTO t (id, s) VALUES (-1, 'before')"))
 		if n := l.Snapshots().Len(); n != 1 {
@@ -232,7 +232,7 @@ func TestAQueryFailsWhenTheEvaluationOfOneRowPassesTheLimit(t *testing.T) {
 	array := func(elems []string) types.Value { return types.JSONValue("[" + strings.Join(elems, ",") + "]") }
 	batch(t, l, step("INSERT INTO t (id, doc) VALUES (1, $p1), (2, $p2)", types.JSONValue("[]"), array(doc)))
 	rows := &queryRows{wait: func() { c.start(time.Minute) }}
-	err := l.Query(t.Context(), tenant.ID{}, "SELECT id, json_contains(doc, $p1) FROM t", paramsOf(array(candidate)), rows)
+	err := l.Query(t.Context(), tenant.Key{}, "SELECT id, json_contains(doc, $p1) FROM t", paramsOf(array(candidate)), rows)
 	wantReason(t, "a query whose evaluation of one row passed the limit", err, reasons.SnapshotExpired)
 	if want := [][]types.Value{row(i64(1), types.BoolValue(false))}; !reflect.DeepEqual(rows.Rows, want) {
 		t.Errorf("the query passed %d rows, want the first row alone, with FALSE", len(rows.Rows))

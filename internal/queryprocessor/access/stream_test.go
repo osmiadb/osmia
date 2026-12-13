@@ -64,7 +64,7 @@ func lookShards(shards ...shardKeys) Look {
 // with the counts of both.
 func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 	const id = 7
-	a, b, c := keyspace.ForTenant("a"), keyspace.ForTenant("b"), keyspace.ForTenant("c")
+	a, b, c := keyspace.ForTenant(tenant.BootstrapTypeID, "a"), keyspace.ForTenant(tenant.BootstrapTypeID, "b"), keyspace.ForTenant(tenant.BootstrapTypeID, "c")
 	shardA, shardB := shardKeys{}, shardKeys{}
 	stA := keyspace.StreamTenantStats{VisibleCount: 2, VisibleBytes: 20, OldestVisibleAt: 100, OldestVisibleSeq: 1, ScheduledCount: 1, ScheduledBytes: 5, NextScheduledAt: 500, NextScheduledSeq: 3}
 	stB := keyspace.StreamTenantStats{ScheduledCount: 2, ScheduledBytes: 8, NextScheduledAt: 300, NextScheduledSeq: 4, MinLivePos: 3}
@@ -82,7 +82,7 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 		t.Errorf("ReadStreamTotals = %+v, %v, want %+v", got, err, want)
 	}
 
-	read := func(tn tenant.ID) string {
+	read := func(tn tenant.Key) string {
 		t.Helper()
 		var out []string
 		err := ReadTenantStreamStats(look, pageStatement(t), catalog.ObjectID(id), tn, func(s TenantStreamStats) error {
@@ -100,10 +100,10 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 	}
 	all := []string{of("a", 3, 25, 1, 100, 500), of("b", 2, 8, 2, 0, 300), of("c", 1, 7, 0, 50, 0)}
 	slices.Sort(all)
-	if got, want := read(tenant.ID{}), fmt.Sprint(all); got != want {
+	if got, want := read(tenant.Key{}), fmt.Sprint(all); got != want {
 		t.Errorf("the tenants are %s, want %s", got, want)
 	}
-	pinned, err := tenant.Parse("b", "tenant")
+	pinned, err := tenant.ForBootstrap("b")
 	if err != nil {
 		t.Fatal(err)
 	}

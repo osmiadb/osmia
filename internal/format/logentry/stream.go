@@ -81,10 +81,12 @@ type StreamEvent struct {
 	EmittedAt int64
 	VisibleAt int64
 	Type      string
-	// HasTenant says whether the event has a tenant, and Tenant is its
-	// tenant ID when it has one. HasOrderingKey and HasName say the same of
-	// the ordering key and of the name.
+	// HasTenant says whether the event has a tenant, and TenantTypeID and
+	// Tenant are its tenant type ID and its tenant ID when it has one.
+	// HasOrderingKey and HasName say the same of the ordering key and of the
+	// name.
 	HasTenant      bool
+	TenantTypeID   uint64
 	Tenant         string
 	HasOrderingKey bool
 	OrderingKey    string
@@ -115,7 +117,8 @@ func (e StreamEvent) Size() uint64 {
 // EncodeStreamEvent returns the bytes of e in a segment. The bytes of one
 // event are the same on every build: the headers are in increasing order
 // of the bytes of their names, and the encoding is deterministic. It fails
-// when two headers have the same name.
+// when two headers have the same name, or when the event has a tenant with
+// the tenant type ID 0.
 func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 	headers := slices.Clone(e.Headers)
 	slices.SortStableFunc(headers, func(a, b StreamHeader) int { return strings.Compare(a.Name, b.Name) })
@@ -129,7 +132,11 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 		Payload:         e.Payload,
 	}
 	if e.HasTenant {
+		if e.TenantTypeID == 0 {
+			return nil, fmt.Errorf("encode the event %d: it has a tenant with the tenant type ID 0", e.Seq)
+		}
 		msg.Tenant = &e.Tenant
+		msg.TenantTypeId = &e.TenantTypeID
 	}
 	if e.HasOrderingKey {
 		msg.OrderingKey = &e.OrderingKey
@@ -152,7 +159,8 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 
 // DecodeStreamEvent decodes the bytes of an event that EncodeStreamEvent
 // made. It fails when data is not such bytes: the event ID does not have 16
-// bytes, or the headers are not in increasing order of their names.
+// bytes, the tenant ID and the tenant type ID are not both there or both
+// absent, or the headers are not in increasing order of their names.
 func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 	var msg internalv1.StreamEventRecord
 	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, &msg); err != nil {
@@ -161,12 +169,16 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 	if len(msg.GetEventId()) != 16 {
 		return StreamEvent{}, fmt.Errorf("decode the event %d: its event ID has %d bytes, want 16", msg.GetSeq(), len(msg.GetEventId()))
 	}
+	if (msg.Tenant != nil) != (msg.TenantTypeId != nil) || msg.TenantTypeId != nil && msg.GetTenantTypeId() == 0 {
+		return StreamEvent{}, fmt.Errorf("decode the event %d: its tenant ID and its tenant type ID do not agree", msg.GetSeq())
+	}
 	e := StreamEvent{
 		Seq:            msg.GetSeq(),
 		EmittedAt:      msg.GetEmittedAtMicros(),
 		VisibleAt:      msg.GetVisibleAtMicros(),
 		Type:           msg.GetType(),
 		HasTenant:      msg.Tenant != nil,
+		TenantTypeID:   msg.GetTenantTypeId(),
 		Tenant:         msg.GetTenant(),
 		HasOrderingKey: msg.OrderingKey != nil,
 		OrderingKey:    msg.GetOrderingKey(),

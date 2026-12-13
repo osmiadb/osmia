@@ -290,7 +290,7 @@ func TestConsumeDeliversTheEventsAndAckCompletesThem(t *testing.T) {
 			t.Errorf("the second delivery = %v, want the event of the TYPE c", second)
 		}
 		for _, m := range got {
-			if m.GetDeliverCount() != 1 || m.GetReceipt() == "" || m.GetAckWait().AsDuration() != 10*time.Second || m.GetTenant() != "" || m.GetEventId() == "" {
+			if m.GetDeliverCount() != 1 || m.GetReceipt() == "" || m.GetAckWait().AsDuration() != 10*time.Second || m.GetTenant().GetId() != "" || m.GetEventId() == "" {
 				t.Errorf("a delivery = %v, want the first delivery with a receipt and the ack_wait of 10 seconds", m)
 			}
 		}
@@ -513,11 +513,11 @@ func TestTheTenantsOfAShardGetTheirEventsInTurn(t *testing.T) {
 		for range 21 {
 			cs.credit(t, 1)
 			m := cs.next(t)
-			count[m.GetTenant()]++
-			if m.GetSeq() <= last[m.GetTenant()] {
-				t.Errorf("the tenant %s got seq %d after %d", m.GetTenant(), m.GetSeq(), last[m.GetTenant()])
+			count[m.GetTenant().GetId()]++
+			if m.GetSeq() <= last[m.GetTenant().GetId()] {
+				t.Errorf("the tenant %s got seq %d after %d", m.GetTenant(), m.GetSeq(), last[m.GetTenant().GetId()])
 			}
-			last[m.GetTenant()] = m.GetSeq()
+			last[m.GetTenant().GetId()] = m.GetSeq()
 			var open []int
 			for i, tn := range ts {
 				if count[tn] < []int{12, 6, 3}[i] {
@@ -550,7 +550,7 @@ func TestMaxInflightPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
 		cs.quiet(t)
 		var tenant []*osmiav1.DeliveredMessage
 		for _, m := range got {
-			if m.GetTenant() == tn {
+			if m.GetTenant().GetId() == tn {
 				tenant = append(tenant, m)
 			}
 		}
@@ -560,7 +560,7 @@ func TestMaxInflightPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
 		cl.settleOK(t, nakAction(tenant[0].GetReceipt(), durationpb.New(time.Hour), ""))
 		cs.quiet(t)
 		cl.settleOK(t, ackAction(tenant[1].GetReceipt()))
-		if m := cs.next(t); m.GetTenant() != tn || m.GetDeliverCount() != 1 {
+		if m := cs.next(t); m.GetTenant().GetId() != tn || m.GetDeliverCount() != 1 {
 			t.Errorf("after an ACK, the stream got %v, want the third event of the tenant", m)
 		}
 	}))

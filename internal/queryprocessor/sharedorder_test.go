@@ -151,7 +151,7 @@ func (s waitHook) Wait(lsn logentry.LSN) <-chan struct{} {
 // other, as an entry that waits for the sync of the Journal; the commit
 // comes while the request waits for the entry.
 func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing.T) {
-	tn, err := tenant.Parse("acme", "test")
+	tn, err := tenant.ForBootstrap("acme")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 					} else if err := tenantWrite(ctx); err != nil {
 						return fmt.Errorf("the tenant write: %w", err)
 					}
-					if _, err := executeTx(gProc, ctx, tenant.ID{}, []Step{{SQL: "UPDATE plans SET lim = 43 WHERE id = 1"}}, nil, nil); err != nil {
+					if _, err := executeTx(gProc, ctx, tenant.Key{}, []Step{{SQL: "UPDATE plans SET lim = 43 WHERE id = 1"}}, nil, nil); err != nil {
 						return fmt.Errorf("the write of Shard 0: %w", err)
 					}
 					return nil
@@ -271,7 +271,7 @@ func TestASharedReadSeesEachTenantWriteBeforeTheShard0WriteThatItSees(t *testing
 // Data Shard after the first snapshot, and on Shard 0 at its catch-up, at the
 // same LSN, so both have the same catalog version.
 func TestAlignSharedSnapshotPinsBothAgainWhenTheDataShardMovesToANewCatalog(t *testing.T) {
-	tn, err := tenant.Parse("acme", "test")
+	tn, err := tenant.ForBootstrap("acme")
 	if err != nil {
 		t.Fatalf("tenant.Parse: %v", err)
 	}

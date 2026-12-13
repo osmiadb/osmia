@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -167,7 +168,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 	case req.GetDryRun():
 		return nil, unbuilt("dry_run", "StartJobRequest")
 	}
-	tn, err := requestTenant(req.GetTenant(), "StartJobRequest")
+	tn, err := requestTenantID(req.GetTenant(), "StartJobRequest")
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +195,7 @@ func (s *databaseService) StartJob(ctx context.Context, req *osmiav1.StartJobReq
 // This server runs no job, so a statement that passes the checks fails with
 // UNIMPLEMENTED.
 func (s *databaseService) ControlJob(_ context.Context, req *osmiav1.ControlJobRequest) (*osmiav1.ControlJobResponse, error) {
-	tn, err := requestTenant(req.GetTenant(), "ControlJobRequest")
+	tn, err := requestTenantID(req.GetTenant(), "ControlJobRequest")
 	if err != nil {
 		return nil, err
 	}
@@ -316,16 +317,50 @@ func unbuilt(field, message string) error {
 	return dberr.New(reasons.Unimplemented, "this server does not build the field "+field+" of "+message)
 }
 
-// requestTenant returns the tenant ID in the field tenant of a request of
-// the message message, such as ExecuteTxRequest: the zero ID when the
-// request omits it. It fails with INVALID_VALUE when the value breaks the
-// rule of tenant IDs. The server checks the tenant ID of a request here
-// alone, and passes it on as a tenant.ID.
-func requestTenant(s, message string) (tenant.ID, error) {
-	if s == "" {
-		return tenant.ID{}, nil
+// requestTenant returns the tenant in the field tenant of a request of the
+// message message, such as ExecuteTxRequest: the zero Key when the request
+// omits it, or sets neither its type nor its id. It fails with
+// INVALID_REQUEST when the request sets one of them alone, with
+// OBJECT_NOT_FOUND when no tenant type has the name of its type, and with
+// INVALID_VALUE when its id breaks the rule of tenant IDs. The server checks
+// the tenant of a request here alone, and passes it on as a tenant.Key.
+//
+// A type without a namespace is in the namespace public. The bootstrap
+// tenant type is the only tenant type.
+func requestTenant(k *osmiav1.TenantKey, message string) (tenant.Key, error) {
+	typ, id := k.GetType(), k.GetId()
+	switch {
+	case typ == "" && id == "":
+		return tenant.Key{}, nil
+	case typ == "":
+		//msgcheck:allow the message holds the names of fields and of a message of the schema of osmia.v1
+		return tenant.Key{}, dberr.New(reasons.InvalidRequest, "the field tenant of "+message+" has an id and no type; a tenant has both")
+	case id == "":
+		//msgcheck:allow the message holds the names of fields and of a message of the schema of osmia.v1
+		return tenant.Key{}, dberr.New(reasons.InvalidRequest, "the field tenant of "+message+" has a type and no id; a tenant has both")
 	}
-	return tenant.Parse(s, "the field tenant of "+message)
+	if !strings.Contains(typ, ".") {
+		typ = "public." + typ
+	}
+	if typ != tenant.BootstrapTypeName {
+		//msgcheck:allow the message and the metadata hold the name of a type, which the rule allows
+		return tenant.Key{}, dberr.New(reasons.ObjectNotFound, "the tenant type "+typ+" does not exist",
+			dberr.Field(reasons.MetadataObjectType, "TYPE"),
+			//msgcheck:allow the name of an object is allowed in an error
+			dberr.Field(reasons.MetadataObjectName, typ))
+	}
+	return tenant.Parse(tenant.BootstrapTypeID, tenant.BootstrapTypeName, id, "the field tenant of "+message)
+}
+
+// requestTenantID returns the tenant of the tenant ID s of the bootstrap
+// tenant type, in the field tenant of a request of the message message that
+// gives a tenant as a string: the zero Key when s is empty. It fails with
+// INVALID_VALUE when s breaks the rule of tenant IDs.
+func requestTenantID(s, message string) (tenant.Key, error) {
+	if s == "" {
+		return tenant.Key{}, nil
+	}
+	return tenant.Parse(tenant.BootstrapTypeID, tenant.BootstrapTypeName, s, "the field tenant of "+message)
 }
 
 // running returns the leader. It fails with LEADER_UNAVAILABLE before the

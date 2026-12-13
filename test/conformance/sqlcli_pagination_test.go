@@ -255,7 +255,7 @@ func TestSQLPaginationPageTokenResume(t *testing.T) {
 
 	// Tenant-scoped token resume succeeds for matching tenant and fails for another tenant.
 	invSQL := "SELECT id, amount FROM invoices ORDER BY id"
-	outInv, p1Inv := queryPage(t, cl, &osmiav1.QueryRequest{Sql: invSQL, Tenant: "t1", PageSize: 1})
+	outInv, p1Inv := queryPage(t, cl, &osmiav1.QueryRequest{Sql: invSQL, Tenant: tenantKey("t1"), PageSize: 1})
 	if outInv.code != 0 || p1Inv.GetNextPageToken() == "" {
 		t.Fatalf("initial tenant QueryPage failed: out=%+v", outInv)
 	}

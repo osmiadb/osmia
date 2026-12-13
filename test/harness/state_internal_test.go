@@ -236,7 +236,7 @@ func putRow(t *testing.T, m Model, def *catalog.Table, values ...types.Value) {
 		for _, rv := range be.Reverse {
 			m.Tables[string(rv.Key)] = string(rv.Value)
 		}
-		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, def.HasTenant())
+		_, kt, _, err := keyspace.DecodeTableRowPrefix(key, def.TenantTypeID())
 		if err != nil {
 			t.Fatal(err)
 		}

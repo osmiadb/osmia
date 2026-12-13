@@ -433,11 +433,11 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			}
 
 			// Tenant-scoped pagination succeeds on distinct data shards and rejects cross-tenant token reuse.
-			outT1, pT1 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t1, Sql: "SELECT id FROM scoped ORDER BY id", PageSize: 1})
+			outT1, pT1 := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: tenantKey(t1), Sql: "SELECT id FROM scoped ORDER BY id", PageSize: 1})
 			if outT1.code != 0 || !slices.Equal(rowInt64s(pT1.GetRows(), 0), []int64{1}) || pT1.GetNextPageToken() == "" {
 				t.Fatalf("tenant %s page 1 failed: %+v", t1, outT1)
 			}
-			outT2Bad, _ := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: t2, Sql: "SELECT id FROM scoped ORDER BY id", PageSize: 1, PageToken: pT1.GetNextPageToken()})
+			outT2Bad, _ := queryPage(t, cl, &osmiav1.QueryRequest{Tenant: tenantKey(t2), Sql: "SELECT id FROM scoped ORDER BY id", PageSize: 1, PageToken: pT1.GetNextPageToken()})
 			if outT2Bad.reason != "INVALID_VALUE" {
 				t.Errorf("cross-tenant token reuse: got %+v, want INVALID_VALUE", outT2Bad)
 			}
@@ -466,7 +466,7 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 			}
 			for _, tc := range ineligible {
 				outTx, _ := cl.executeTxResponse(t, &osmiav1.ExecuteTxRequest{
-					Tenant: tc.tenant,
+					Tenant: tenantKey(tc.tenant),
 					Steps:  []*osmiav1.SqlStep{tc.step},
 				})
 				if outTx.reason != "INVALID_REQUEST" {
@@ -474,7 +474,7 @@ func TestPaginationErrorsFingerprintingTenantsAndIdempotency(t *testing.T) {
 				}
 				if !tc.txOnly {
 					outQ, _ := queryPage(t, cl, &osmiav1.QueryRequest{
-						Tenant:    tc.tenant,
+						Tenant:    tenantKey(tc.tenant),
 						Sql:       tc.step.GetSql(),
 						Params:    tc.step.GetParams(),
 						PageSize:  tc.step.GetPageSize(),

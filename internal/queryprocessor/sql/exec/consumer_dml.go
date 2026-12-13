@@ -114,7 +114,7 @@ func settleReceipt(tx Txn, s settlement) error {
 	}
 	tenant, has := rc.Tenant.ID()
 	op := commitrequest.ConsumerSettle{
-		Stream: logentry.StreamID(c.Stream), Consumer: rc.ObjectID, HasTenant: has, Tenant: tenant,
+		Stream: logentry.StreamID(c.Stream), Consumer: rc.ObjectID, HasTenant: has, TenantTypeID: rc.Tenant.TypeID(), Tenant: tenant,
 		EventID: rc.EventID, SeekEpoch: rc.SeekEpoch, Token: rc.Token,
 		HasDelay: s.HasDelay, DelayMicros: s.Delay.Micros(), HasReason: s.HasReason, Reason: s.Reason,
 	}
@@ -164,7 +164,7 @@ func (r *run) takeDeadLetters(m *plan.DeadLetterMatch, redrive, keep bool, env *
 	}
 	kt := keyspace.NoTenant()
 	if id, has := src.Tenant.Get(); has {
-		kt = keyspace.ForTenant(id)
+		kt = keyspace.ForTenant(src.Tenant.TypeID(), id)
 	}
 	var n uint64
 	var rows []access.Row
@@ -228,7 +228,7 @@ func deadLetterRange(m *plan.DeadLetterMatch, env *bind.Env) (rng access.DeadLet
 // negative SEQ with VALUE_OUT_OF_RANGE.
 func (r *run) seek(p *plan.SeekConsumer, env *bind.Env) error {
 	tn, has := r.tx.Tenant().Get()
-	op := commitrequest.ConsumerSeek{Stream: logentry.StreamID(p.Consumer.Stream), Consumer: uint64(p.Consumer.ID), HasTenant: has, Tenant: tn}
+	op := commitrequest.ConsumerSeek{Stream: logentry.StreamID(p.Consumer.Stream), Consumer: uint64(p.Consumer.ID), HasTenant: has, TenantTypeID: r.tx.Tenant().TypeID(), Tenant: tn}
 	switch p.To {
 	case syntax.SeekEarliest:
 		op.To = commitrequest.SeekEarliest

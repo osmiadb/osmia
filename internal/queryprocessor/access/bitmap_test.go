@@ -152,10 +152,10 @@ func (m *bitmapMemTxn) DeleteRange(lower, upper []byte) {
 	}
 }
 
-func (m *bitmapMemTxn) Wrote(key []byte) bool               { return m.puts[string(key)] > 0 }
-func (m *bitmapMemTxn) Require(txn.Precondition)            {}
-func (m *bitmapMemTxn) Truncated(*catalog.Table, tenant.ID) {}
-func (m *bitmapMemTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
+func (m *bitmapMemTxn) Wrote(key []byte) bool                { return m.puts[string(key)] > 0 }
+func (m *bitmapMemTxn) Require(txn.Precondition)             {}
+func (m *bitmapMemTxn) Truncated(*catalog.Table, tenant.Key) {}
+func (m *bitmapMemTxn) HasTruncated(catalog.ObjectID, tenant.Key) bool {
 	return false
 }
 
@@ -387,7 +387,7 @@ func TestBitmapRowIDPrefixAnd32MiBLimit(t *testing.T) {
 func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	tbl := bitmapItemsTable(t, 22, true)
 	m := newBitmapMemTxn()
-	kt := keyspace.ForTenant("t1")
+	kt := keyspace.ForTenant(tenant.BootstrapTypeID, "t1")
 
 	// 1. INSERT with duplicate array elements and ARRAY[] row.
 	r1 := encoded(t, tbl, makeItemValues(true, "t1", 10, types.StringValue("open"), types.Int64Value(100), strArray("b", "a", "b"), types.Int64Value(500), types.StringValue("n1")))
@@ -468,7 +468,7 @@ func TestBitmapWriteLifecycleUpdatePKMoveArrayDiffAndLimits(t *testing.T) {
 	if m.puts[string(map1Key)] != 1 {
 		t.Fatalf("PK-moving UPDATE puts on row_id_map = %d, want 1", m.puts[string(map1Key)])
 	}
-	_, _, wantPK, _ := keyspace.DecodeTableRowPrefix(r1Moved.key, true)
+	_, _, wantPK, _ := keyspace.DecodeTableRowPrefix(r1Moved.key, tenant.BootstrapTypeID)
 	if !bytes.Equal(m.keys[string(map1Key)], wantPK) {
 		t.Fatalf("row_id_map = %x, want %x", m.keys[string(map1Key)], wantPK)
 	}
@@ -1351,7 +1351,7 @@ func TestBitmapAccessWithRealTxnTx(t *testing.T) {
 	tbl := bitmapItemsTable(t, 27, false)
 	snap := &accessTestSnap{values: map[string][]byte{}, lsn: 1, taken: time.Unix(0, 0)}
 	lead := &accessTestLeader{counters: map[string]uint64{}}
-	req := account.NewRequest(t.Context(), tenant.ID{}, account.User)
+	req := account.NewRequest(t.Context(), tenant.Key{}, account.User)
 	tx := txn.New(snap, lead, req)
 	defer func() { _ = tx.Close() }()
 	acct := tx.Statement(0)

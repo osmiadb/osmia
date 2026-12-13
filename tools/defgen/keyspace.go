@@ -144,7 +144,7 @@ func (k *keyList) kindCodec(b *bytes.Buffer, kk keyKind) {
 		b.WriteString("// The key has a tenant ID only when tenant has one: NoTenant is for a table\n// without a tenant column.\n")
 	}
 	if tenant >= 0 {
-		b.WriteString("// It fails when the tenant ID has the byte that ends a tenant ID in a key.\n")
+		b.WriteString("// It fails when the tenant type ID is not valid, or when the tenant ID has\n// the byte that ends a tenant ID in a key.\n")
 	}
 	fmt.Fprintf(b, "func %s%s(%s) %s {\n\tkey := keys.%s.Tag()\n", name, suffix, params(typed), ret, name)
 	for _, p := range typed {
@@ -164,12 +164,16 @@ func (k *keyList) kindCodec(b *bytes.Buffer, kk keyKind) {
 		if args != "" {
 			args += ", "
 		}
-		fmt.Fprintf(b, "// %sSpan returns the range of the keys of the kind %s in the\n// scope: the keys of one tenant, the keys with no tenant ID, a half-open\n// bucket range, or, for AllTenants, the keys of every tenant. It fails when\n// the tenant ID has the byte that ends a tenant ID in a key, or when a\n// bucket range is not valid.\n", name, kk.name)
+		fmt.Fprintf(b, "// %sSpan returns the range of the keys of the kind %s in the\n// scope: the keys of one tenant, the keys with no tenant ID, the keys of a\n// tenant type in a half-open bucket range, or, for AllTenants, the keys of every tenant. It fails when\n// the tenant ID has the byte that ends a tenant ID in a key, or when a\n// bucket range is not valid.\n", name, kk.name)
 		fmt.Fprintf(b, "func %sSpan(%sscope Scope) (Span, error) {\n\tkey := keys.%s.Tag()\n", name, args, name)
 		for _, p := range before {
 			appendPart(b, kk.name, p, "Span{}")
 		}
-		fmt.Fprintf(b, "\tswitch scope.kind {\n\tcase scopeAll:\n\t\treturn prefixSpan(key), nil\n\tcase scopeBuckets:\n\t\tspan, err := bucketSpan(key, scope.start, scope.end)\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t\t}\n\t\treturn span, nil\n\t}\n\ttenant := scope.tenant\n", kk.name)
+		bucket := "bucketSpan(key, scope.typeID, scope.start, scope.end)"
+		if typed[tenant].encoding == encTenant {
+			bucket = "typeBucketSpan(key, scope.typeID, scope.start, scope.end)"
+		}
+		fmt.Fprintf(b, "\tswitch scope.kind {\n\tcase scopeAll:\n\t\treturn prefixSpan(key), nil\n\tcase scopeBuckets:\n\t\tspan, err := %s\n\t\tif err != nil {\n\t\t\treturn Span{}, fmt.Errorf(\"encode a key of the kind %s: %%w\", err)\n\t\t}\n\t\treturn span, nil\n\t}\n\ttenant := scope.tenant\n", bucket, kk.name)
 		appendPart(b, kk.name, typed[tenant], "Span{}")
 		b.WriteString("\treturn prefixSpan(key), nil\n}\n\n")
 	}
@@ -216,8 +220,8 @@ func (k *keyList) decoder(b *bytes.Buffer, kk keyKind, suffix string) {
 		b.WriteString(" It fails when the\n// key has bytes after them.")
 	}
 	if tenant >= 0 && typed[tenant].encoding == encTableTenant {
-		arg += ", hasTenant bool"
-		b.WriteString(" hasTenant says whether the table of the key\n// has a tenant column, and so whether the key has a tenant ID.")
+		arg += ", tenantTypeID uint64"
+		b.WriteString(" tenantTypeID is the tenant type ID of the table\n// of the key, or 0 when the table has no tenant column and the key no\n// tenant ID.")
 	}
 	fmt.Fprintf(b, "\nfunc Decode%s%s(%s) (%s) {\n", name, suffix, arg, strings.Join(results, ", "))
 	if kk.whole() {
@@ -235,7 +239,7 @@ func (k *keyList) decoder(b *bytes.Buffer, kk keyKind, suffix string) {
 		case encTenant:
 			fmt.Fprintf(b, "\ttenant, rest, err = decodeTenant(rest)\n%s", wrap)
 		case encTableTenant:
-			fmt.Fprintf(b, "\tif hasTenant {\n\t\ttenant, rest, err = decodeBucketedTenant(rest)\n\t%s\t}\n", strings.ReplaceAll(wrap, "\n\t", "\n\t\t"))
+			fmt.Fprintf(b, "\ttenant, rest, err = decodeTableTenant(rest, tenantTypeID)\n%s", wrap)
 		}
 	}
 	names := make([]string, len(typed))

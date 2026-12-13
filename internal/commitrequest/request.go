@@ -197,17 +197,20 @@ type StreamLimits struct {
 // sequence numbers of the Stream: the next event gets a higher number than
 // the events that it deleted.
 type StreamTruncate struct {
-	Stream    logentry.StreamID
-	HasTenant bool
-	Tenant    string
+	Stream       logentry.StreamID
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
 }
 
-// StreamPurgeTenant deletes the events of the tenant Tenant of a Stream, and
-// every key of the Stream that holds the tenant. It keeps the sequence
-// numbers of the Stream, as StreamTruncate does.
+// StreamPurgeTenant deletes the events of the tenant Tenant of the tenant
+// type TenantTypeID of a Stream, and every key of the Stream that holds the
+// tenant. It keeps the sequence numbers of the Stream, as StreamTruncate
+// does.
 type StreamPurgeTenant struct {
-	Stream logentry.StreamID
-	Tenant string
+	Stream       logentry.StreamID
+	TenantTypeID uint64
+	Tenant       string
 }
 
 // StreamExpire deletes the events of a Stream on the shard that have been
@@ -246,11 +249,12 @@ const MaxPromotedEvents = 1000
 // When the shard has no such event that is still scheduled, or its receipt
 // has another token than Token, the request fails with RECEIPT_INVALID.
 type StreamCancel struct {
-	Stream    logentry.StreamID
-	HasTenant bool
-	Tenant    string
-	EventID   [16]byte
-	Token     uint64
+	Stream       logentry.StreamID
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
+	EventID      [16]byte
+	Token        uint64
 }
 
 // StreamExtend moves the visible_at of the scheduled event of a Stream with
@@ -264,6 +268,7 @@ type StreamCancel struct {
 type StreamExtend struct {
 	Stream       logentry.StreamID
 	HasTenant    bool
+	TenantTypeID uint64
 	Tenant       string
 	EventID      [16]byte
 	Token        uint64
@@ -310,14 +315,15 @@ const (
 // progress at the leader time of the entry, the request fails with
 // RECEIPT_INVALID.
 type ConsumerSettle struct {
-	Stream    logentry.StreamID
-	Consumer  uint64
-	HasTenant bool
-	Tenant    string
-	EventID   [16]byte
-	SeekEpoch uint64
-	Token     uint64
-	Action    SettleAction
+	Stream       logentry.StreamID
+	Consumer     uint64
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
+	EventID      [16]byte
+	SeekEpoch    uint64
+	Token        uint64
+	Action       SettleAction
 	// HasDelay and DelayMicros are the delay of a NAK, from 0 up to
 	// MaxNakDelayMicros. A NAK with no delay waits for the backoff of the
 	// Consumer.
@@ -385,11 +391,12 @@ type DeadLetter struct {
 // ConsumerRedrive: a move to the DLQ whose dead_letter_max_size deletes the
 // oldest events. The ConsumerRedrive skips such an event.
 type ConsumerRedrive struct {
-	Stream    logentry.StreamID
-	Consumer  uint64
-	HasTenant bool
-	Tenant    string
-	Items     []DeadLetter
+	Stream       logentry.StreamID
+	Consumer     uint64
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
+	Items        []DeadLetter
 }
 
 // ConsumerDeleteDLQ deletes the events Items from the DLQ of the Consumer
@@ -399,11 +406,12 @@ type ConsumerRedrive struct {
 // holds it. It skips an event that is no longer in the DLQ, as
 // ConsumerRedrive does.
 type ConsumerDeleteDLQ struct {
-	Stream    logentry.StreamID
-	Consumer  uint64
-	HasTenant bool
-	Tenant    string
-	Items     []DeadLetter
+	Stream       logentry.StreamID
+	Consumer     uint64
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
+	Items        []DeadLetter
 }
 
 // SeekTo is where a ConsumerSeek moves a Consumer.
@@ -435,11 +443,12 @@ const (
 // entry of the commit gives at most MaxSeekEvents events, and the
 // ConsumerBackfills of the Consumer give the rest. The DLQ does not change.
 type ConsumerSeek struct {
-	Stream    logentry.StreamID
-	Consumer  uint64
-	HasTenant bool
-	Tenant    string
-	To        SeekTo
+	Stream       logentry.StreamID
+	Consumer     uint64
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
+	To           SeekTo
 	// TimeMicros is the visible_at of SeekTime, in microseconds since the
 	// Unix epoch, and Seq the sequence number of SeekSeq.
 	TimeMicros int64
@@ -467,11 +476,12 @@ type Delivery struct {
 	Stream logentry.StreamID
 	// Pos is the position of the event in the Stream layer, which holds its
 	// bytes.
-	Pos       uint64
-	EventID   [16]byte
-	HasTenant bool
-	Tenant    string
-	Seq       uint64
+	Pos          uint64
+	EventID      [16]byte
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
+	Seq          uint64
 	// EmittedAt is the commit time of the event, in microseconds since the
 	// Unix epoch.
 	EmittedAt      int64

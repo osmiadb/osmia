@@ -20,8 +20,9 @@ func TestGeneratesAHandlerForEachStatement(t *testing.T) {
 		"\t// KillSession returns what handles KILL SESSION.\n\tKillSession(k Kind) H\n",
 		"\tt.h[47] = impl.KillSession(KillSession)\n\tt.h[48] = impl.Begin(Begin)\n",
 		"= Kind{47} // KILL SESSION\n",
-		"\t{name: \"KILL SESSION\", class: Class{8}, hasCount: false},\n",
+		"\t{name: \"KILL SESSION\", class: Class{9}, hasCount: false},\n",
 		"\t{name: \"INSERT\", class: Class{2}, hasCount: true},\n",
+		"\t{name: \"PURGE TENANT\", class: Class{4}, hasCount: false},\n",
 		"\t{title: \"Query\", rpcs: []Rpc{RpcQuery, RpcExecuteTx, RpcTransaction}, tenantID: true, explain: true},",
 		"\t{title: \"Transaction control\", rpcs: []Rpc{}, tenantID: false, explain: false},",
 	} {
@@ -37,32 +38,32 @@ func TestRejectsABrokenListOfStatements(t *testing.T) {
 		{
 			name: "a class whose name is in upper case",
 			edit: edit(statementsPath, `name: "ddl"`, `name: "Ddl"`),
-			want: `defs/statements.txtpb: class 4: the name "Ddl" must be lower case letters and digits`,
+			want: `defs/statements.txtpb: class 5: the name "Ddl" must be lower case letters and digits`,
 		},
 		{
 			name: "a class whose name is not unique",
 			edit: edit(statementsPath, `name: "auth"`, `name: "ddl"`),
-			want: `defs/statements.txtpb: class 5: the name "ddl" is not unique`,
+			want: `defs/statements.txtpb: class 6: the name "ddl" is not unique`,
 		},
 		{
 			name: "a class with no title",
 			edit: edit(statementsPath, "  title: \"DDL\"\n", ""),
-			want: "defs/statements.txtpb: class 4: ddl has no title",
+			want: "defs/statements.txtpb: class 5: ddl has no title",
 		},
 		{
 			name: "a title with a link",
 			edit: edit(statementsPath, `title: "DDL"`, `title: "[DDL](a.md)"`),
-			want: "defs/statements.txtpb: class 4: a text of ddl has a Markdown link",
+			want: "defs/statements.txtpb: class 5: a text of ddl has a Markdown link",
 		},
 		{
 			name: "an RPC with the zero value",
 			edit: edit(statementsPath, "  rpcs: RPC_CONTROL\n", "  rpcs: RPC_UNSPECIFIED\n"),
-			want: "defs/statements.txtpb: class 8: control: RPC 1 is not set, or has the zero value of the enum osmia.defs.v1.Rpc",
+			want: "defs/statements.txtpb: class 9: control: RPC 1 is not set, or has the zero value of the enum osmia.defs.v1.Rpc",
 		},
 		{
 			name: "an RPC that is not unique",
 			edit: edit(statementsPath, "  rpcs: RPC_CONTROL\n", "  rpcs: RPC_CONTROL\n  rpcs: RPC_CONTROL\n"),
-			want: "defs/statements.txtpb: class 8: control: the RPC RPC_CONTROL is not unique",
+			want: "defs/statements.txtpb: class 9: control: the RPC RPC_CONTROL is not unique",
 		},
 		{
 			name: "a class with no statement",

@@ -75,7 +75,7 @@ func (e *RowError) Unwrap() error { return e.Err }
 type removedKey struct {
 	t      Table
 	key    []byte
-	id     tenant.ID
+	id     tenant.Key
 	values []types.Value
 }
 
@@ -112,7 +112,7 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 		if err != nil {
 			return err
 		}
-		var oldID tenant.ID
+		var oldID tenant.Key
 		if ch.Old != nil {
 			if oldID, err = rowTenant(t.Def, t.Name, ch.Old.Values); err != nil {
 				return err
@@ -177,7 +177,7 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 
 // tableTargetKey returns the key of the target row of a table-level LINK whose
 // constituent columns have the non-NULL values vals, in tenant id.
-func tableTargetKey(target catalog.TableTarget, id tenant.ID, vals []types.Value) ([]byte, error) {
+func tableTargetKey(target catalog.TableTarget, id tenant.Key, vals []types.Value) ([]byte, error) {
 	kt := keyspace.NoTenant()
 	if target.Def.HasTenant() {
 		var err error
@@ -365,7 +365,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
 			}
-			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, def.HasTenant(), valKind)
+			_, _, _, _, chunkID, err := keyspace.DecodeBitmapForwardKey(key, def.TenantTypeID(), valKind)
 			if err != nil {
 				return err
 			}

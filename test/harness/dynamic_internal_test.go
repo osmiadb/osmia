@@ -105,6 +105,7 @@ func TestResolveDynamicRefusesWhatTheServerRefuses(t *testing.T) {
 	}{
 		{"some control parameters", "SELECT k FROM t WHERE OPTIONAL (k >= $p1 AND k < $p2)", []Value{Int64Value(1), omit}, reasons.InvalidRequest},
 		{"no control parameter", "SELECT k FROM t WHERE k = $p1 AND OPTIONAL (k >= $p1)", []Value{Int64Value(1)}, reasons.InvalidRequest},
+		{"no parameter in the statement", "SELECT k FROM t WHERE OPTIONAL (k = 1)", nil, reasons.InvalidRequest},
 		{"an unknown label", sw, []Value{StringValue(switchLabelMarker)}, reasons.InvalidValue},
 		{"a NULL label", sw, []Value{NullValue()}, reasons.InvalidValue},
 		{"a left out label without DEFAULT", sw, []Value{omit}, reasons.InvalidRequest},

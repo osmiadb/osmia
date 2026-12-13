@@ -311,7 +311,11 @@ CREATE TYPE        plan_id      AS STRING;
   * 主キー、`UNIQUE` 制約、単一列索引（`INDEX`）、テーブル・Stream・Queue の列、`Nullable(T)`、`Array(T)`（multi-valued index を含む）、`Struct` のフィールド、`Map(K, V)` のキーと値に使える。
   * `CREATE TENANT TYPE` で定義した**テナント型**だけが `TENANT KEY` に使える（[テナント型](#テナント型)、[宣言](tenants.ja.md#宣言)）。通常の `CREATE TYPE` で定義した名目型と組み込み型は `TENANT KEY` に使えない。
   * 基底型が `INT64` または `UINT64` の名目型は `AUTO_INCREMENT` と `last_insert_value()` に使える（[自動採番](tables.ja.md#自動採番)）。
-  * `TIMESTAMP` を基底とする名目型と `INTERVAL` の加減算（`<名目型> + <INTERVAL>`、`<名目型> - <INTERVAL>`）は、同じ名目型を返す。それ以外の算術演算・文字列結合・パターン一致（`+`、`-`、`*`、`/`、`%`、`||`、`LIKE`）や基底型固有の組み込み関数には直接渡せない（`TYPE_MISMATCH`）。演算が必要な場合は `CAST(<式> AS <基底スカラー型>)` で明示的に剥がす。
+  * **組み込みスカラー関数の引数：** 基底スカラー型 `B` を受け取る組み込みスカラー関数の引数（`to_date`、`to_timestamp`、`parse_timestamp`、`date_trunc`、`date_part`、`add_months`、`time_bucket`、`lower`、`upper`、`trim`、`substring`、`char_length`、`byte_length`）には、`B` を基底とする名目型 `M`（テナント型を含む）の式を `CAST` なしでそのまま渡せる。関数の名前が行う操作を明示しているため、`CAST` を書かせても意図は明確にならないからである。
+    * 暦の上で丸める関数とずらす関数は、入力の名目型 `M` を保つ：`date_trunc(unit, <TIMESTAMP 基底の M>, tz)`、`date_trunc(unit, <DATE 基底の M>)`、`add_months(<DATE 基底の M>, months)`、`time_bucket(width, <TIMESTAMP 基底の M> [, origin])` は `M` を返す。`time_bucket` の `origin` には `M` または `TIMESTAMP` の式を書け、別の名目型の式は `TYPE_MISMATCH` とする。
+    * 型を変える関数と要素を取り出す関数（`to_date`、`to_timestamp`、`parse_timestamp`、`date_part`、`lower`、`upper`、`trim`、`substring`、`char_length`、`byte_length`）は、基底型の結果（`DATE`、`TIMESTAMP`、`INT64`、`STRING`）を返す。`lower` などが `M` を返さないのは、`STRING` 基底のテナント型の文字種と長さの制約を、結果の値が満たすとは限らないためである。
+  * **日時の加減算：** `TIMESTAMP` または `DATE` を基底とする名目型 `M` と、`INTERVAL`（または `INTERVAL` を基底とする名目型）の加減算（`<M> + <INTERVAL>`、`<M> - <INTERVAL>`）は、`M` を返す。同じ名目型どうしの差 `<M> - <M>` は、基底型どうしの差と同じ型（`TIMESTAMP` 基底では `INTERVAL`、`DATE` 基底では `INT64`）を返す。異なる名目型どうしの差と、名目型と基底型の列や式の差は、`TYPE_MISMATCH` とする。
+  * **その他の演算：** 上記以外の算術演算・文字列結合・パターン一致（`+`、`-`、`*`、`/`、`%`、単項の `-`、`||`、`LIKE`）、数値の関数（`abs`、`round`、`round_half_even`）、および数値の集計関数（`sum`、`avg`、`percentile`、`approx_percentile`）には、名目型を直接渡せない（`TYPE_MISMATCH`）。演算が必要な場合は `CAST(<式> AS <基底スカラー型>)` で明示的に剥がす。
 * **型の区別と代入・比較の規則：**
   * 異なる名目型どうし（例：`project_id` と `task_id`、または `plan_id` と `project_id`）は別の型であり、比較・代入はエラー（`TYPE_MISMATCH`）とする（[誤用できない構造にする](../principles.ja.md#誤用できない構造にする)）。
   * 名目型 `M` の列や式と、その基底スカラー型 `B` の列や式も別の型であり、そのままの比較・代入はエラー（`TYPE_MISMATCH`）とする。

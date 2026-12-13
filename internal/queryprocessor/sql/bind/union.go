@@ -48,8 +48,10 @@ func (b *binder) takeDeferred(lv *level) []deferredParam {
 func (b *binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
 	firstDeferred := b.takeDeferred(sc.level)
 	if len(q.Selects) == 1 {
-		if len(firstDeferred) > 0 {
-			return mismatch(firstDeferred[0].param.Pos(), "the parameter ? has no type from its static context; write CAST(? AS <type>)")
+		for _, dp := range firstDeferred {
+			if err := b.resolveDeferred(sel.query, dp, types.Type{}); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -85,15 +87,9 @@ func (b *binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
 				if dp.col != j {
 					continue
 				}
-				if isNull(colType) {
-					return mismatch(dp.param.Pos(), "the parameter ? has no type from its static context; write CAST(? AS <type>)")
-				}
-				x, err := b.compileParam(dp.param, expect{t: colType})
-				if err != nil {
+				if err := b.resolveDeferred(parts[k].query, dp, colType); err != nil {
 					return err
 				}
-				parts[k].query.Items[j] = x
-				parts[k].query.Columns[j].Type = x.typ
 			}
 		}
 	}
@@ -212,4 +208,31 @@ func isLiteral(e syntax.Expr) bool {
 		return ok
 	}
 	return false
+}
+
+// resolveDeferred binds the bare parameter of the deferred item dp of the
+// query q. It takes the type colType of the column of another part of a
+// UNION, or else the type of the other occurrences of its name that the
+// binder met. Without either, it fails with TYPE_MISMATCH.
+func (b *binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type) error {
+	var x *Expr
+	var err error
+	if !isNull(colType) {
+		x, err = b.compileParam(dp.param, expect{t: colType})
+	} else {
+		spec, ok, kerr := b.knownParam(dp.param)
+		switch {
+		case kerr != nil:
+			return kerr
+		case !ok:
+			return mismatch(dp.param.Pos(), "the parameter ? has no type from its static context; write CAST(? AS <type>)")
+		}
+		x, err = b.bindParam(dp.param, spec)
+	}
+	if err != nil {
+		return err
+	}
+	q.Items[dp.col] = x
+	q.Columns[dp.col].Type = x.typ
+	return nil
 }

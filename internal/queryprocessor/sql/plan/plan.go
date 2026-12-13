@@ -373,8 +373,8 @@ func Reads(p Plan) []Read {
 	page := pageOf(p)
 	hopByPath := map[int][]Read{}
 	for _, s := range Scans(p) {
-		for _, r := range s.reads() {
-			if page != nil && page.Scan == s {
+		for i, r := range s.reads() {
+			if page != nil && page.Scan == s && i == s.topRead() {
 				r.Order = page.order()
 			}
 			all = append(all, placed{read: r, at: s.At, path: -1})

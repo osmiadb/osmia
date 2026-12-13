@@ -105,10 +105,10 @@ type Emit struct {
 	// emitted_at, or visible_at, whose values the commit gives: the
 	// statement evaluates it when the transaction commits.
 	Deferred []bool
-	// DirectUnnest says that Query gives one event for each element of the
+	// RowIndexed says that Query gives one event for each element of the
 	// array of a standalone FROM unnest(<parameter>), in the order of the
 	// array: an error of an event names its element by rowIndex.
-	DirectUnnest bool
+	RowIndexed bool
 }
 
 // Visible is when the events of an EMIT become visible.
@@ -439,7 +439,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy}
 	sc := newScope(nil)
 	sc.level.targets = targets
-	if out.Query, out.DirectUnnest, err = b.bindRowQuery(q, sc); err != nil {
+	if out.Query, out.RowIndexed, _, err = b.bindRowQuery(q, sc); err != nil {
 		return nil, err
 	}
 	if err := checkEmitTypes(s, out, items); err != nil {

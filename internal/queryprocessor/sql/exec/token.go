@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
-	"maps"
 	"math"
 	"slices"
 	"unicode/utf8"
@@ -89,13 +88,21 @@ func QueryFingerprint(sql string, parsed *syntax.Parsed, params []types.Value, t
 
 // NamedQueryFingerprint computes the fingerprint of a parsed SELECT, as
 // QueryFingerprint does, with the named parameters params of the request:
-// each name with its state and value, in the UTF-8 byte order of the names,
-// so the order of the map does not count. An omitted parameter, NULL, and
-// the empty STRING each give other bytes.
-func NamedQueryFingerprint(sql string, parsed *syntax.Parsed, params map[string]bind.ParamSlot, tn tenant.ID) [sha256.Size]byte {
+// each parameter of the statement, of its parameters table, with its state
+// and value in params, in the UTF-8 byte order of the names, so the order of
+// the map does not count. A parameter that params does not have is
+// omitted, as a parameter with the state ParamOmitted is, so the two give
+// the same bytes. An omitted parameter, NULL, and the empty STRING each give
+// other bytes.
+func NamedQueryFingerprint(sql string, parsed *syntax.Parsed, table bind.ParamTable, params map[string]bind.ParamSlot, tn tenant.ID) [sha256.Size]byte {
+	names := make([]string, len(table))
+	for i, e := range table {
+		names[i] = e.Name
+	}
+	slices.Sort(names)
 	buf := []byte{0xfe}
-	buf = binary.AppendUvarint(buf, uint64(len(params)))
-	for _, name := range slices.Sorted(maps.Keys(params)) {
+	buf = binary.AppendUvarint(buf, uint64(len(names)))
+	for _, name := range names {
 		buf = binary.AppendUvarint(buf, uint64(len(name)))
 		buf = append(buf, name...)
 		switch slot := params[name]; slot.State {

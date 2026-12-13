@@ -2,6 +2,7 @@ package bind
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -462,6 +463,66 @@ func TestANamedParameterReadsTheValueOfItsParamID(t *testing.T) {
 	}
 }
 
+// The ParamIDs of the '$<name>' parameters follow the first occurrences of
+// the names in the text, also when the binder checks a later clause first,
+// as it checks WHERE before the items of the SELECT.
+func TestTheParamIDsFollowTheText(t *testing.T) {
+	cat := paramCatalog(t)
+	b, err := bindInBound(t, "SELECT CAST($x AS INT64) AS v FROM t WHERE id = $id", cat, cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Named) != 2 || b.Named[0].Name != "x" || b.Named[1].Name != "id" {
+		t.Fatalf("the named parameters are %+v, want $x and then $id", b.Named)
+	}
+	q := b.Statement.(*Select)
+	v, err := q.Items[0].Eval(nil, &Env{Params: []types.Value{types.Int64Value(7), types.Int64Value(1)}, Work: unlimited{}})
+	if err != nil || v.AsInt64() != 7 {
+		t.Errorf("$x with $x = 7 and $id = 1 = %v, %v, want 7", v, err)
+	}
+}
+
+// A bare '$<name>' item of a SELECT takes the type of the other occurrences
+// of its name that the statement checked before the items or in an item
+// before it. Without one, it fails with TYPE_MISMATCH at the occurrence.
+func TestABareNamedItemTakesTheTypeOfItsName(t *testing.T) {
+	cat := paramCatalog(t)
+	for _, c := range []struct {
+		sql  string
+		typ  string
+		cols []string
+	}{
+		{"SELECT CAST($x AS INT64) AS a, $x AS b", "INT64", []string{"INT64", "INT64"}},
+		{"SELECT $x AS a FROM t WHERE id = $x", "Nullable(INT64)", []string{"Nullable(INT64)"}},
+	} {
+		b, err := bindInBound(t, c.sql, cat, cat)
+		if err != nil {
+			t.Errorf("bind %q: %v", c.sql, err)
+			continue
+		}
+		q := b.Statement.(*Select)
+		var cols []string
+		for _, col := range q.Columns {
+			cols = append(cols, col.Type.String())
+		}
+		if len(b.Named) != 1 || b.Named[0].Type.String() != c.typ || !slices.Equal(cols, c.cols) {
+			t.Errorf("bind %q: $x is %+v and the columns %v, want %s and %v", c.sql, b.Named, cols, c.typ, c.cols)
+		}
+	}
+	for _, c := range []struct {
+		sql string
+		at  int
+	}{
+		{"SELECT $x AS a", 7},
+		{"SELECT $x AS a, $y AS b FROM t WHERE id = $y", 7},
+	} {
+		_, err := bindInBound(t, c.sql, cat, cat)
+		if off, ok := sqlOffsetOf(t, err); reasonOf(err) != reasons.TypeMismatch || !ok || off != c.at {
+			t.Errorf("bind %q = %v, want TYPE_MISMATCH at the offset %d", c.sql, err, c.at)
+		}
+	}
+}
+
 // A statement writes all its parameters as '?' or all as '$<name>': a '?'
 // in a statement with a '$<name>' fails with INVALID_REQUEST. The name of a
 // '$<name>' follows the rule of the names of objects, or the statement
@@ -502,8 +563,9 @@ func bindEmit(t *testing.T, sql string) (Bound, error) {
 // they give, as the columns of an INSERT ... SELECT take the types of the
 // target columns: the parameter is then an Array of a Struct of those types.
 // A column that gives no clause has no type, and the EMIT fails with
-// TYPE_MISMATCH. The EMIT is direct, and names the element of an error by
-// rowIndex, only without WHERE and ORDER BY.
+// TYPE_MISMATCH. The EMIT names the element of an error by rowIndex, and
+// marks its parameter RowIndexed, only without WHERE, ORDER BY, and
+// aggregate functions.
 func TestTheColumnsOfAnUnnestOfAnEmitTakeTheTypesOfItsClauses(t *testing.T) {
 	for _, c := range []struct {
 		sql    string
@@ -516,6 +578,7 @@ func TestTheColumnsOfAnUnnestOfAnEmitTakeTheTypesOfItsClauses(t *testing.T) {
 		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest(?) AS u(t, p) WHERE u.t <> 'x'", "Array(Struct(t STRING, p BYTES))", false},
 		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest(?) AS u(t, p) ORDER BY u.t", "Array(Struct(t STRING, p BYTES))", false},
 		{"EMIT INTO ev TYPE u.t PAYLOAD X'' FROM unnest(?) AS u(t STRING)", "Array(STRING)", true},
+		{"EMIT INTO ev TYPE max(u.t) PAYLOAD X'' FROM unnest(?) AS u(t STRING)", "Array(STRING)", false},
 	} {
 		b, err := bindEmit(t, c.sql)
 		if err != nil {
@@ -527,8 +590,8 @@ func TestTheColumnsOfAnUnnestOfAnEmitTakeTheTypesOfItsClauses(t *testing.T) {
 			specs = []ParamSpec{b.Named[0].ParamSpec}
 		}
 		e, ok := b.Statement.(*Emit)
-		if len(specs) != 1 || specs[0].Type.String() != c.typ || !ok || e.DirectUnnest != c.direct {
-			t.Errorf("bind %q: the parameters %+v, direct %v, want %s and direct %v", c.sql, specs, ok && e.DirectUnnest, c.typ, c.direct)
+		if len(specs) != 1 || specs[0].Type.String() != c.typ || !ok || e.RowIndexed != c.direct || specs[0].RowIndexed != c.direct {
+			t.Errorf("bind %q: the parameters %+v, row-indexed %v, want %s and row-indexed %v", c.sql, specs, ok && e.RowIndexed, c.typ, c.direct)
 		}
 	}
 	for _, sql := range []string{

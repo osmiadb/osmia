@@ -209,8 +209,9 @@ func (r *run) truncateStream(p *plan.TruncateStream) (Result, error) {
 // emits: an event whose name conflicts, with ON CONFLICT IGNORE, does not
 // count.
 //
-// An error of the event of an element of a direct FROM unnest(<parameter>)
-// names the element by rowIndex.
+// An error of the event of an element of the array of a query that gives
+// one event for each element (plan.Emit.RowIndexed) names the element by
+// rowIndex.
 //
 // RETURNING gives one row for each event that the transaction emits. An
 // item that reads seq, emitted_at, or visible_at gets its value from the
@@ -250,8 +251,8 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 		return true, nil
 	})
 	if err != nil {
-		if p.DirectUnnest {
-			return Result{}, atRow(err, at)
+		if p.RowIndexed {
+			return Result{}, atRow(&access.RowError{Row: at, Err: err})
 		}
 		return Result{}, err
 	}

@@ -861,9 +861,9 @@ func TestExplainNamesTheReadsOfAStreamAsTheirConflictsDo(t *testing.T) {
 
 // EXPLAIN <SELECT> with page_size > 0 shows in key_ordered whether the read
 // of the top level of the SELECT gives the rows in the order of its key,
-// and stops at the end of a page, or reads every row that matches. A path
-// that the SELECT reads has NULL, and so has each read of EXPLAIN without
-// page_size.
+// and stops at the end of a page, or reads every row that matches. A read of
+// an index that only filters the rows by WHERE has NULL, and so have a path
+// that the SELECT reads and each read of EXPLAIN without page_size.
 func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -876,6 +876,7 @@ func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE owners (id INT64, name STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE pets (id INT64, owner INT64, name STRING, PRIMARY KEY (id), LINK owner_link (owner) TO owners)"),
+				sqlStep("CREATE TABLE tags (id INT64, v INT64, w INT64, PRIMARY KEY (id), INDEX (v), INDEX (w))"),
 			)
 			for _, tc := range []struct {
 				sql  string
@@ -885,6 +886,8 @@ func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 				{"SELECT id FROM pets ORDER BY id DESC", []*osmiav1.Row{paged(readOf("pets"), true)}},
 				{"SELECT id FROM pets ORDER BY name", []*osmiav1.Row{paged(readOf("pets"), false)}},
 				{"SELECT p.id, p.owner_link.name AS o FROM pets AS p ORDER BY p.id", []*osmiav1.Row{paged(readAs("p", "pets"), true), readAs("p.owner_link", "owners", "id")}},
+				{"SELECT id FROM tags WHERE v > 1 ORDER BY id", []*osmiav1.Row{paged(readOf("tags"), true), keyRead("tags", "INDEX", "v", "v")}},
+				{"SELECT id FROM tags WHERE v > 1 ORDER BY w", []*osmiav1.Row{keyRead("tags", "INDEX", "v", "v"), paged(keyRead("tags", "INDEX", "w"), true)}},
 			} {
 				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, PageSize: 1})
 				if out.code != 0 {
@@ -898,6 +901,64 @@ func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 				}
 				cl.checkQueryIn(t, "", "EXPLAIN "+tc.sql, explainColumns, unpaged, true)
 			}
+		},
+	})
+}
+
+// A batch whose read of the events of a Stream, of its scheduled events, or
+// of the DLQ of a Consumer conflicts in each of its runs gets TX_CONFLICT on
+// each entry point, and the metadata names the read as its row of EXPLAIN
+// does, with the index of the statement of the read.
+func TestExplainNamesTheReadsOfABatchAsItsConflictsDo(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the server runs a batch again after a conflict, and an interactive transaction gets TX_CONFLICT"),
+		run: func(t *testing.T, c combination) {
+			r := startRetryServer(t, c)
+			g := newClient(t, r.s, entryGRPC)
+			r.cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER dlq ON ev"))
+			var steps []*osmiav1.SqlStep
+			for range concurrentRuns {
+				steps = append(steps, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
+			}
+			r.cl.emitIn(t, "", steps...)
+			cs := g.consume(t, "dlq")
+			cs.credit(t, concurrentRuns)
+			for _, m := range cs.take(t, concurrentRuns) {
+				g.settleOK(t, termAction(m.GetReceipt(), ""))
+			}
+			r.control(`{"op":"fault","kind":"clock","name":"` + faultShortBatchLimit + `","on":true}`)
+			for _, tc := range []struct {
+				read  string
+				write func(i int) *osmiav1.ExecuteTxRequest
+			}{
+				{"SELECT seq FROM ev", func(int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("EMIT INTO ev TYPE 'e' PAYLOAD X''")
+				}},
+				{"SELECT seq FROM scheduled_events(ev)", func(int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("EMIT INTO ev TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'")
+				}},
+				{"SELECT seq FROM dead_letters(dlq)", func(i int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("DELETE FROM dead_letters(dlq) WHERE seq = " + strconv.Itoa(i+1))
+				}},
+			} {
+				out, res := r.cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.read})
+				rows := res.GetRows()
+				if out.code != 0 || len(rows) != 1 {
+					t.Fatalf("EXPLAIN %s = %v with the rows %v, want one row", tc.read, out, rows)
+				}
+				want := explainedRead(rows[0])
+				want["stepIndex"] = "0"
+				got, _ := r.conflictEachRunWith(t, sqlBatch(tc.read, "UPDATE w SET n = n + 1 WHERE id = 1"), func(i int) {
+					if got := r.cl.executeTx(t, tc.write(i)); got.code != 0 {
+						t.Fatalf("the write in the run %d of the batch of %s = %v, want its results", i, tc.read, got)
+					}
+				})
+				wantError(t, "the batch of "+tc.read+" that keeps conflicting", got, connect.CodeAborted, "TX_CONFLICT", want)
+			}
+			r.wantN(t, 0)
 		},
 	})
 }

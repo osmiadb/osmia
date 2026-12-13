@@ -134,7 +134,7 @@ func TestAWithThatIsNoStatementFails(t *testing.T) {
 				{"WITH a AS (SELECT 1 AS n), a AS (SELECT 2 AS n) SELECT n FROM a", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
 				{"WITH a AS (SELECT n FROM a) SELECT n FROM a", missing("TABLE", "public.a")},
 				{"WITH a AS (SELECT n FROM b), b AS (SELECT 1 AS n) SELECT n FROM a", missing("TABLE", "public.b")},
-				{"WITH a AS (SELECT id FROM orders) SELECT a.customer FROM a", missing("COLUMN", "")},
+				{"WITH a AS (SELECT id FROM orders) SELECT a.customer FROM a", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "43"}}},
 				{"WITH a AS (SELECT id FROM nothing) SELECT id FROM orders", missing("TABLE", "public.nothing")},
 				{"WITH a AS (SELECT id FROM orders) SELECT id FROM public.a", missing("TABLE", "public.a")},
 				{"WITH a AS (SELECT id FROM orders) SELECT a.id FROM a, unnest(ARRAY[1]) AS a", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
@@ -317,7 +317,7 @@ func TestAUnionThatIsNoStatementFails(t *testing.T) {
 				{uintLit, mismatch(uintLit, "CAST")},
 				{textLit, mismatch(textLit, "'a'")},
 				{"SELECT d FROM vals UNION SELECT 1.234", failure{code: connect.CodeOutOfRange, reason: "VALUE_OUT_OF_RANGE"}},
-				{"SELECT id FROM orders UNION SELECT order_id FROM lines ORDER BY customer", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN"}}},
+				{"SELECT id FROM orders UNION SELECT order_id FROM lines ORDER BY customer", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "64"}}},
 				{"SELECT id FROM orders UNION SELECT nothing FROM lines", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.lines.nothing"}}},
 			} {
 				cl.fails(t, q.want, sqlStep(q.sql))
@@ -457,7 +457,7 @@ func TestAnUnnestThatIsNoStatementFails(t *testing.T) {
 				{twoArgs, at("SQL_SYNTAX", twoArgs, "unnest")},
 				{noArgs, at("SQL_SYNTAX", noArgs, "unnest")},
 				{unknown, at("SQL_SYNTAX", unknown, "explode")},
-				{"SELECT tag FROM unnest(l.tags) AS tag", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN"}}},
+				{"SELECT tag FROM unnest(l.tags) AS tag", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "23"}}},
 				{dlqName, at("TYPE_MISMATCH", dlqName, "'c'")},
 			} {
 				cl.fails(t, q.want, sqlStep(q.sql))

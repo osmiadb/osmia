@@ -212,11 +212,13 @@ type Insert struct {
 	// Query is the query of INSERT ... SELECT, or nil. Each row of its
 	// result has one value for each target, as a row of Rows does.
 	Query *Query
-	// DirectUnnest says that Query gives one row for each element of the
+	// RowIndexed says that Query gives one row for each element of the
 	// array of a standalone FROM unnest(<parameter>), in the order of the
-	// array, and reads no table: the statement writes each row as Query
-	// gives it, and an error of a row names its element by rowIndex.
-	DirectUnnest bool
+	// array: an error of a row names its element by rowIndex.
+	RowIndexed bool
+	// StreamDirect says that Query is RowIndexed and reads no table: the
+	// statement writes each row as Query gives it.
+	StreamDirect bool
 	// Tenant is the value of the last target, the tenant column, which the
 	// statement fills with the tenant ID of the transaction, or nil.
 	Tenant *Expr
@@ -355,12 +357,17 @@ type binder struct {
 	volatile int
 	// named is true for a statement with a '$<name>' parameter.
 	named bool
-	// paramIDs holds the ParamID of each '$<name>' by its name, paramNames
-	// the names by their ParamIDs, and occurrences the indexes of the
-	// occurrences of each name in params, by ParamID.
+	// paramIDs holds the number of each '$<name>' by its name, in the order
+	// in which the binder meets the names, paramNames the names by their
+	// numbers, and occurrences the indexes of the occurrences of each name
+	// in params, by its number. ids holds the ParamID of each occurrence by
+	// its index: its index for '?', and for '$<name>' the index of the name
+	// in the order of the first occurrences in the text, which paramTable
+	// gives it after the binder met every occurrence.
 	paramIDs    map[string]int
 	paramNames  []string
 	occurrences [][]int
+	ids         []int
 	// rule is the rule of the expression that the definition of a table
 	// keeps, while the binder checks one, and nil otherwise.
 	rule *exprRule
@@ -383,9 +390,14 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 			return Bound{}, dberr.New(reasons.InvalidRequest, "pagination is only supported for SELECT and EXPLAIN SELECT statements")
 		}
 	}
+	ids := make([]int, p.Params)
+	for i := range ids {
+		ids[i] = i
+	}
 	b := &binder{
 		catalog:   c,
 		params:    make([]ParamSpec, p.Params),
+		ids:       ids,
 		named:     p.NamedParams,
 		tenant:    req.Tenant,
 		query:     req.Query,

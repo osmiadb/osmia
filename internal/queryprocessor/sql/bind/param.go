@@ -32,6 +32,11 @@ type ParamSpec struct {
 	// baseArg is true when the parameter is an argument of a scalar function
 	// that takes its base type, or a nominal type over that base type.
 	baseArg bool
+	// RowIndexed is true when the parameter is the array of a standalone
+	// FROM unnest(<parameter>) of an INSERT or an EMIT whose query gives
+	// one row for each element: an error of an element of the value names
+	// the element by rowIndex.
+	RowIndexed bool
 }
 
 // AnyDecimal reports whether DECIMAL precision and scale are unconstrained at
@@ -121,8 +126,9 @@ func (b *binder) compileExactParam(p *syntax.Param, to types.Type) (*Expr, error
 // bindParam records spec for the occurrence p of a parameter and returns its
 // bound expression, which reads the value of the parameter by its ParamID:
 // the index of the '?', or the index of the '$<name>' in the order of the
-// first occurrences of the names. An occurrence that the binder checks
-// again replaces its spec.
+// first occurrences of the names in the text, which the binder knows after
+// it met every occurrence. An occurrence that the binder checks again
+// replaces its spec.
 func (b *binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 	if p.Index < 0 || p.Index >= len(b.params) {
 		return nil, fmt.Errorf("bind: parameter index %d out of range (%d)", p.Index, len(b.params))
@@ -132,29 +138,27 @@ func (b *binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 	}
 	spec.Pos = p.Pos()
 	b.params[p.Index] = spec
-	id := p.Index
 	if p.Name != "" {
-		var err error
-		if id, err = b.paramID(p); err != nil {
+		if err := b.paramOccurrence(p); err != nil {
 			return nil, err
 		}
 	}
+	ids, i := b.ids, p.Index
 	return newExpr(spec.Type, func(_ []types.Value, env *Env) (types.Value, error) {
-		return env.Params[id], nil
+		return env.Params[ids[i]], nil
 	}), nil
 }
 
-// paramID returns the ParamID of the named parameter p: the index of its
-// name in the order of the first occurrences of the names. The name follows
-// the rule of the names of objects, or the statement fails with
+// paramOccurrence records the occurrence p of a named parameter. The name
+// follows the rule of the names of objects, or the statement fails with
 // INVALID_VALUE.
-func (b *binder) paramID(p *syntax.Param) (int, error) {
+func (b *binder) paramOccurrence(p *syntax.Param) error {
 	if id, ok := b.paramIDs[p.Name]; ok {
 		b.occurrences[id] = append(b.occurrences[id], p.Index)
-		return id, nil
+		return nil
 	}
 	if err := types.CheckName("parameter", p.Name); err != nil {
-		return 0, err
+		return err
 	}
 	if b.paramIDs == nil {
 		b.paramIDs = map[string]int{}
@@ -163,28 +167,65 @@ func (b *binder) paramID(p *syntax.Param) (int, error) {
 	b.paramIDs[p.Name] = id
 	b.paramNames = append(b.paramNames, p.Name)
 	b.occurrences = append(b.occurrences, []int{p.Index})
-	return id, nil
+	return nil
 }
 
 // paramTable returns the named parameters of the statement: for each name,
 // the unification of the specs of its occurrences, in the order of the
-// text. Each parameter is required: the request sends it.
+// first occurrences of the names in the text. It gives each occurrence the
+// ParamID of its name, its index in the table. Each parameter is required:
+// the request sends it.
 func (b *binder) paramTable() (ParamTable, error) {
-	t := make(ParamTable, len(b.paramNames))
-	for id, name := range b.paramNames {
-		occ := slices.Clone(b.occurrences[id])
+	occs := make([][]int, len(b.paramNames))
+	for n := range b.paramNames {
+		occ := slices.Clone(b.occurrences[n])
 		slices.Sort(occ)
-		occ = slices.Compact(occ)
-		spec := b.params[occ[0]]
-		for _, i := range occ[1:] {
-			var err error
-			if spec, err = unifyParam(name, spec, b.params[i]); err != nil {
-				return nil, err
-			}
+		occs[n] = slices.Compact(occ)
+	}
+	order := make([]int, len(b.paramNames))
+	for n := range order {
+		order[n] = n
+	}
+	slices.SortFunc(order, func(x, y int) int { return occs[x][0] - occs[y][0] })
+	t := make(ParamTable, len(order))
+	for id, n := range order {
+		spec, err := b.unified(n, occs[n])
+		if err != nil {
+			return nil, err
 		}
-		t[id] = ParamEntry{Name: name, ParamSpec: spec, Required: true}
+		for _, i := range occs[n] {
+			b.ids[i] = id
+		}
+		t[id] = ParamEntry{Name: b.paramNames[n], ParamSpec: spec, Required: true}
 	}
 	return t, nil
+}
+
+// unified returns the unification of the specs of the occurrences occ, in
+// the order of the text, of the named parameter of the number n.
+func (b *binder) unified(n int, occ []int) (ParamSpec, error) {
+	spec := b.params[occ[0]]
+	for _, i := range occ[1:] {
+		var err error
+		if spec, err = unifyParam(b.paramNames[n], spec, b.params[i]); err != nil {
+			return ParamSpec{}, err
+		}
+	}
+	return spec, nil
+}
+
+// knownParam returns the unification of the specs of the occurrences of
+// the named parameter p that the binder met so far, and false when it met
+// none.
+func (b *binder) knownParam(p *syntax.Param) (ParamSpec, bool, error) {
+	n, ok := b.paramIDs[p.Name]
+	if p.Name == "" || !ok {
+		return ParamSpec{}, false, nil
+	}
+	occ := slices.Clone(b.occurrences[n])
+	slices.Sort(occ)
+	spec, err := b.unified(n, slices.Compact(occ))
+	return spec, err == nil, err
 }
 
 // unifyParam returns the spec of the parameter $name that both the spec a of
@@ -220,6 +261,7 @@ func unifyParam(name string, a, b ParamSpec) (ParamSpec, error) {
 	case a.Exact:
 		out.Type = withNull(out.Type, a.Type.Nullable())
 	}
+	out.RowIndexed = a.RowIndexed || b.RowIndexed
 	return out, nil
 }
 

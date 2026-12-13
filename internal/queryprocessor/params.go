@@ -104,7 +104,8 @@ func withinParameter(err error, name string) error {
 }
 
 // validateParam checks one runtime value v against its statically inferred
-// specification spec.
+// specification spec. An error of an element of the array of a RowIndexed
+// parameter names the element by rowIndex.
 func validateParam(v types.Value, spec bind.ParamSpec) error {
 	if v.IsNull() {
 		if spec.Type.Nullable() {
@@ -113,12 +114,36 @@ func validateParam(v types.Value, spec bind.ParamSpec) error {
 		//msgcheck:allow spec.Type is a SQL type name, and spec.Pos is an integer byte offset
 		return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value is NULL, and the parameter has the type %s", spec.Type)).With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
 	}
-	err := validateValue(v, spec.Type, spec.AnyDecimal())
+	var err error
+	row := -1
+	if vt := spec.Type.ValueType().NonNull(); spec.RowIndexed && vt.Kind() == types.Array && v.Kind() == types.Array {
+		row, err = validateElems(v, vt.Elem(), spec.AnyDecimal())
+	} else {
+		err = validateValue(v, spec.Type, spec.AnyDecimal())
+	}
 	if e, ok := errors.AsType[*dberr.Error](err); ok && e.Reason() == reasons.TypeMismatch {
 		//msgcheck:allow spec.Pos is an integer byte offset
-		return e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+		err = e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+	}
+	if err != nil && row >= 0 {
+		return bind.AtRow(err, row)
 	}
 	return err
+}
+
+// validateElems checks each element of the non-NULL Array value v against
+// the type elem of the elements, as validateValue does, and returns the
+// index of the element that fails, counted from 0, with its error.
+func validateElems(v types.Value, elem types.Type, anyDecimal bool) (int, error) {
+	for j, e := range v.Elems() {
+		if e.IsNull() {
+			return j, dberr.New(reasons.InvalidValue, fmt.Sprintf("the element %d of the Array is NULL; an Array has no NULL element", j+1))
+		}
+		if err := validateValue(e, elem, anyDecimal); err != nil {
+			return j, withinPart(err, fmt.Sprintf("the element %d of the Array", j+1))
+		}
+	}
+	return -1, nil
 }
 
 // validateValue checks that non-NULL value v matches the type t, unwrapping
@@ -143,14 +168,8 @@ func validateValue(v types.Value, t types.Type, anyDecimal bool) error {
 			return dberr.New(reasons.InvalidValue, "the STRING value is not valid UTF-8")
 		}
 	case types.Array:
-		for j, e := range v.Elems() {
-			if e.IsNull() {
-				return dberr.New(reasons.InvalidValue, fmt.Sprintf("the element %d of the Array is NULL; an Array has no NULL element", j+1))
-			}
-			if err := validateValue(e, vt.Elem(), anyDecimal); err != nil {
-				return withinPart(err, fmt.Sprintf("the element %d of the Array", j+1))
-			}
-		}
+		_, err := validateElems(v, vt.Elem(), anyDecimal)
+		return err
 	case types.Map:
 		for j := range v.Entries() {
 			k, val := v.Entry(j)

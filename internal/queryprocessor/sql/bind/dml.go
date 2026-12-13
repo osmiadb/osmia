@@ -1,8 +1,10 @@
 package bind
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -39,7 +41,7 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 	}
 	out := &Insert{Table: t}
 	if s.Query != nil {
-		if out.Query, out.DirectUnnest, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
+		if out.Query, out.RowIndexed, out.StreamDirect, err = b.bindInsertQuery(s.Query, t, targets); err != nil {
 			return nil, err
 		}
 	} else if out.Rows, err = b.insertValues(s.Values, t, targets); err != nil {
@@ -67,7 +69,8 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 }
 
 // insertValues binds the rows of VALUES of an INSERT into the columns
-// targets of the table t, positions in the columns of t.
+// targets of the table t, positions in the columns of t. With two or more
+// rows, an error of a row names it by rowIndex.
 func (b *binder) insertValues(values [][]syntax.Expr, t Table, targets []int) ([][]*Expr, error) {
 	rows := make([][]*Expr, len(values))
 	for i, row := range values {
@@ -78,6 +81,9 @@ func (b *binder) insertValues(values [][]syntax.Expr, t Table, targets []int) ([
 		for j, e := range row {
 			x, err := b.assigned(e, t.Def.Columns[targets[j]], &scope{})
 			if err != nil {
+				if len(values) > 1 {
+					return nil, AtRow(err, i)
+				}
 				return nil, err
 			}
 			rows[i][j] = x
@@ -263,8 +269,6 @@ func (b *binder) tenantID(e syntax.Expr, clause string) (*Expr, error) {
 	return x, nil
 }
 
-// hasStandaloneUnnest reports whether any SELECT part of q reads a standalone
-// 1-item FROM unnest(...).
 // paramUnnest reports whether the query q gives one row for each element of
 // the array of a parameter, in the order of the array: q is one SELECT whose
 // FROM is a standalone unnest(<parameter>), with no WITH, WHERE, GROUP BY,
@@ -286,22 +290,30 @@ func paramUnnest(q *syntax.Query) bool {
 }
 
 // bindRowQuery binds the query q of an INSERT ... SELECT or of an EMIT in
-// the scope sc, whose level has the types of the targets, and reports
-// whether the query is direct: paramUnnest holds for it, and its items read
-// no subquery and no path. A direct query reads no row of a table, so the
-// statement can write each of its rows as the query gives it, and an error
-// of a row names the element of the array by rowIndex.
-func (b *binder) bindRowQuery(q *syntax.Query, sc *scope) (*Query, bool, error) {
+// the scope sc, whose level has the types of the targets. It reports
+// whether the query is row-indexed: paramUnnest holds for it, and it calls
+// no aggregate function, so it gives one row for each element of the array,
+// and an error of a row names the element by rowIndex. It also reports
+// whether the query is direct: it is row-indexed, and its items read no
+// subquery and no path, so it reads no row of a table, and the statement
+// can write each of its rows as the query gives it.
+func (b *binder) bindRowQuery(q *syntax.Query, sc *scope) (out *Query, indexed, direct bool, err error) {
 	prevLevel, prevSelects := b.insertLevel, b.insertSelects
 	b.insertLevel, b.insertSelects = sc.level, q.Selects
 	defer func() { b.insertLevel, b.insertSelects = prevLevel, prevSelects }()
 	subqueries, paths := len(b.subqueries), len(b.paths)
-	out, err := b.bindQuery(q, sc)
-	if err != nil {
-		return nil, false, err
+	if out, err = b.bindQuery(q, sc); err != nil {
+		return nil, false, false, err
 	}
-	return out, paramUnnest(q) && len(b.subqueries) == subqueries && len(b.paths) == paths, nil
+	indexed = paramUnnest(q) && !out.Grouped()
+	if indexed {
+		b.rowIndexed(q)
+	}
+	return out, indexed, indexed && len(b.subqueries) == subqueries && len(b.paths) == paths, nil
 }
+
+// hasStandaloneUnnest reports whether any SELECT part of q reads a standalone
+// 1-item FROM unnest(...).
 
 func hasStandaloneUnnest(q *syntax.Query) bool {
 	if q == nil {
@@ -316,4 +328,33 @@ func hasStandaloneUnnest(q *syntax.Query) bool {
 		}
 	}
 	return false
+}
+
+// RowReasons are the reasons of the errors of the check or the write of one
+// input row of a statement.
+var RowReasons = []reasons.Error{
+	reasons.TypeMismatch, reasons.InvalidValue, reasons.ValueOutOfRange, reasons.SizeLimitExceeded,
+	reasons.NotNullViolation, reasons.CheckViolation, reasons.UniqueViolation, reasons.TenantMismatch,
+	reasons.ReferenceViolation, reasons.NamedEventExists,
+}
+
+// AtRow returns err, an error of the input row row of a statement, counted
+// from 0, with rowIndex when its reason is one of RowReasons.
+func AtRow(err error, row int) error {
+	e, ok := errors.AsType[*dberr.Error](err)
+	if !ok || !slices.Contains(RowReasons, e.Reason()) {
+		return err
+	}
+	//msgcheck:allow the value is the decimal digits of the position of the row in the statement
+	return e.With(dberr.Field(reasons.MetadataRowIndex, strconv.Itoa(row)))
+}
+
+// rowIndexed marks the parameter of the standalone FROM unnest(<parameter>)
+// of the query q, for which paramUnnest holds, as RowIndexed: an error of
+// an element of its value names the element by rowIndex.
+func (b *binder) rowIndexed(q *syntax.Query) {
+	p := q.Selects[0].From.First.(*syntax.TableFunc).Args[0].(*syntax.Param)
+	if p.Index >= 0 && p.Index < len(b.params) {
+		b.params[p.Index].RowIndexed = true
+	}
 }

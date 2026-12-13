@@ -405,6 +405,25 @@ func (s *Scan) reads() []Read {
 	return out
 }
 
+// topRead returns the index in the reads of the scan s of its top-level
+// read: the read whose order gives the rows of s in the order of ORDER BY,
+// or else the read of the primary key, or else the first read. The other
+// reads of a bitmap scan only filter the rows by WHERE.
+func (s *Scan) topRead() int {
+	b := s.Bitmap
+	if b == nil || b.OrderByPK || len(b.OrderBy) == 0 {
+		return 0
+	}
+	i := slices.Index(b.Reads, b.OrderBy[0].Source)
+	if i < 0 {
+		return 0
+	}
+	if b.PKSource != nil {
+		i++
+	}
+	return i
+}
+
 // ReadName returns the name of the read of a non-bitmap scan s, as EXPLAIN
 // shows it. A scan is the source of its reads.
 func (s *Scan) ReadName() catalog.ReadName {

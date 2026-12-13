@@ -337,7 +337,7 @@ func TestAGroupedQueryThatBreaksItsRulesFails(t *testing.T) {
 				{havingInt, at("TYPE_MISMATCH", havingInt, "count(*)")},
 				{minDistinct, at("SQL_SYNTAX", minDistinct, "min")},
 				{sumOfStar, at("SQL_SYNTAX", sumOfStar, "sum")},
-				{"SELECT DISTINCT region FROM sales ORDER BY qty", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN"}}},
+				{"SELECT DISTINCT region FROM sales ORDER BY qty", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "43"}}},
 				{"SELECT CASE WHEN min(qty) > 100 THEN avg(10 / (qty - 1)) END AS v FROM sales", failure{code: connect.CodeOutOfRange, reason: "DIVISION_BY_ZERO"}},
 				{"SELECT sum(x) AS s FROM unnest(ARRAY[9223372036854775807, 1]) AS x", outOfRange},
 				{"SELECT sum(x) AS s FROM unnest(ARRAY[-9223372036854775807, -2]) AS x", outOfRange},

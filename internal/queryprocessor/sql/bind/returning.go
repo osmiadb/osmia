@@ -49,26 +49,27 @@ func (b *binder) returningIn(items []*syntax.SelectItem, sc *scope) (Returning, 
 // SELECT takes the type of the column that it is written to, as a value of
 // VALUES does. The query gives one column for each target, and the type of
 // each column is one that the target takes: no value changes its type. It
-// also reports whether the query is direct, as bindRowQuery does.
-func (b *binder) bindInsertQuery(q *syntax.Query, t Table, targets []int) (*Query, bool, error) {
+// also reports whether the query is row-indexed and direct, as bindRowQuery
+// does.
+func (b *binder) bindInsertQuery(q *syntax.Query, t Table, targets []int) (*Query, bool, bool, error) {
 	sc := newScope(nil)
 	sc.level.targets = make([]types.Type, len(targets))
 	for i, pos := range targets {
 		sc.level.targets[i] = t.Def.Columns[pos].Type
 	}
-	out, direct, err := b.bindRowQuery(q, sc)
+	out, indexed, direct, err := b.bindRowQuery(q, sc)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if len(out.Columns) != len(targets) {
-		return nil, false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the SELECT of the statement gives %d columns, and the statement inserts %d columns", len(out.Columns), len(targets)))
+		return nil, false, false, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the SELECT of the statement gives %d columns, and the statement inserts %d columns", len(out.Columns), len(targets)))
 	}
 	for i, pos := range targets {
 		if col := t.Def.Columns[pos]; !col.Type.Accepts(out.Columns[i].Type) {
-			return nil, false, mismatch(itemAt(q.Selects[0].Items, i), fmt.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, out.Columns[i].Type, col.Name, col.Type))
+			return nil, false, false, mismatch(itemAt(q.Selects[0].Items, i), fmt.Sprintf("the column %d of the SELECT has the type %s, and the column %s has the type %s", i+1, out.Columns[i].Type, col.Name, col.Type))
 		}
 	}
-	return out, direct, nil
+	return out, indexed, direct, nil
 }
 
 // itemAt returns the offset in the statement of the item of the SELECT

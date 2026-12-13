@@ -485,9 +485,14 @@ func TestErrorsNameTheObjectAndTheInputRow(t *testing.T) {
 				{unnest, rows(item(1, "a", 1), item(2, "b", 1), item(3, "c", 0)), atRow(check, 2)},
 				{unnest, rows(item(1, "a", 1), item(1, "b", 1)), atRow(unique, 1)},
 				{unnest + " WHERE u.id > 0", rows(item(1, "a", 1), item(2, "b", 0)), check},
+				{unnest + " ON CONFLICT (id) DO NOTHING", rows(item(1, "a", 1), item(2, "b", 1), item(3, "c", 0)), atRow(check, 2)},
+				{"INSERT INTO app.items (id, name, qty) VALUES (1, 'a', 1), (2, 'b', 0) ON CONFLICT (id) DO NOTHING", nil, atRow(check, 1)},
+				{unnest, rows(item(1, "a", 1), structValue(int64Value(2), int64Value(2), int64Value(1))), atRow(failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": "77"}}, 1)},
 				{"SELECT non_null(CAST(NULL AS Nullable(INT64))) AS v", nil, failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{}}},
 				{"SELECT nope FROM app.items", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "objectName": "app.items.nope"}}},
-				{"WITH w AS (SELECT id FROM app.items) SELECT w.nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN"}}},
+				{"WITH w AS (SELECT id FROM app.items) SELECT w.nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "46"}}},
+				{"WITH w AS (SELECT id FROM app.items) SELECT nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "44"}}},
+				{"SELECT missing.* FROM app.items", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.missing"}}},
 				{"EMIT INTO app.ev TYPE u.t PAYLOAD X'' FROM unnest(?) AS u(t Nullable(STRING), n INT64)", rows(structValue(stringValue("a"), int64Value(1)), structValue(nullValue(), int64Value(2))), failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "1"}}},
 			} {
 				cl.fails(t, tc.want, sqlStep(tc.sql, tc.params...))

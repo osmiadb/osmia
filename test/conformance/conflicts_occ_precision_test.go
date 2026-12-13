@@ -428,7 +428,7 @@ func TestMultiBitmapAndOrderByPKPaginatedOCCPrecision(t *testing.T) {
 		}
 		checkRowSet(t, "EXPLAIN of paginated WHERE a = 1 ORDER BY id ASC", resExp.GetColumns(), resExp.GetRows(), explainColumns, []*osmiav1.Row{
 			paged(readOf("mbpk"), true),
-			paged(keyRead("mbpk", "INDEX", "a", "a"), true),
+			keyRead("mbpk", "INDEX", "a", "a"),
 		}, true)
 
 		// Page 1 returns [1] with PK lookahead at id=3 -> PK window covers [start, 3].

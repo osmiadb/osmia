@@ -39,7 +39,7 @@ names {
 names {
   name: "promotion_hold"
   port: PORT_CLOCK_FAULT
-  description: "While the fault is on, the pass of the transitions over time makes no scheduled event visible, so a scheduled event whose time came stays scheduled until a request that references its Stream, such as a batch that reads its events, makes it visible"
+  description: "While the fault is on, the pass of the transitions over time sends no request whose work is to make the scheduled events of a Stream visible. The leader still makes a scheduled event whose time came visible before it decides any request that references the Stream of the event, such as a batch that reads its events, or a request that the pass sends to delete the events of the Stream whose `max_age` passed"
 }
 names {
   name: "stall"

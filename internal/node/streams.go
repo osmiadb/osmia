@@ -38,10 +38,11 @@ const noTransition = math.MaxInt64
 // the pass of the transitions back from the scheduled events: while it is
 // on, the pass sends no StreamPromote. A scheduled event whose time came
 // then stays scheduled until a request that references its Stream makes it
-// visible, as the Adjudicator does before it decides such a request. So a
-// batch that comes after the time of the event makes it visible, and not
-// the pass, which runs at the start of the leader and at the time of the
-// event.
+// visible, as the Adjudicator does before it decides such a request: a
+// batch, or a StreamExpire of the Stream that the pass sends. So on a
+// Stream without max_age, a batch that comes after the time of the event
+// makes it visible, and not the pass, which runs at the start of the leader
+// and at the time of the event.
 const faultPromotionHold = "promotion_hold"
 
 // promotionHeld reports whether faultPromotionHold is on.

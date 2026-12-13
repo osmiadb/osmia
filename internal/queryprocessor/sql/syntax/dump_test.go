@@ -305,6 +305,9 @@ func dumpTo(b *strings.Builder, n any) {
 			}
 			items = append(items, s+")")
 		}
+		if n.OnRowErrorSkip {
+			items = append(items, "on-row-error-skip")
+		}
 		items = appendTail(items, n.Returning)
 		list("insert", items...)
 	case *Update:
@@ -553,6 +556,9 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		if n.OrderBy != nil {
 			items = append(items, "(order-by "+orderItems(n.OrderBy)+")")
+		}
+		if n.OnRowErrorSkip {
+			items = append(items, "on-row-error-skip")
 		}
 		items = appendTail(items, n.Returning)
 		list("emit", items...)

@@ -399,6 +399,9 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 	if s.Async {
 		return nil, notBuilt("this server does not build EMIT ASYNC INTO")
 	}
+	if s.OnRowErrorSkip {
+		return nil, notBuilt("this server does not build ON ROW ERROR SKIP")
+	}
 	if s.Type == nil {
 		return nil, notBuilt("this server does not build typed EMIT")
 	}

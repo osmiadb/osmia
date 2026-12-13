@@ -37,6 +37,10 @@ func TestStatements(t *testing.T) {
 		{"INSERT INTO t (a, n) SELECT * FROM u", "(insert t (columns a n) (query (select [*] (from u))))"},
 		{"INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING", "(insert t (columns a) (values 1) (on-conflict nothing))"},
 		{"INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET b = excluded.b, c = 1 WHERE t.c < 5 RETURNING b, *", "(insert t (columns a) (values 1) (on-conflict (a) (set b = excluded.b, c = 1) (where (< t.c 5))) (returning [b, *]))"},
+		{"INSERT INTO t (a) VALUES (1), (2) ON ROW ERROR SKIP RETURNING a", "(insert t (columns a) (values 1) (values 2) on-row-error-skip (returning [a]))"},
+		{"INSERT INTO t (a) SELECT u.a FROM unnest($rows) AS u(a INT64) ON CONFLICT (a) DO UPDATE SET a = excluded.a ON ROW ERROR SKIP RETURNING a", "(insert t (columns a) (query (select [u.a] (from (func unnest $rows as u ((a INT64)))))) (on-conflict (a) (set a = excluded.a)) on-row-error-skip (returning [a]))"},
+		{"INSERT INTO dead_letters(w) (a) VALUES (1) ON ROW ERROR SKIP RETURNING _event_id", "(insert (dead-letters w) (columns a) (values 1) on-row-error-skip (returning [_event_id]))"},
+		{"INSERT INTO row (error, skip) VALUES ($row, $error) ON ROW ERROR SKIP RETURNING skip", "(insert row (columns error skip) (values $row $error) on-row-error-skip (returning [skip]))"},
 		{"START JOB INSERT INTO t (a) SELECT a FROM u ON CONFLICT (a) DO NOTHING", "(start-job (insert t (columns a) (query (select [a] (from u))) (on-conflict (a) nothing)))"},
 
 		// UPDATE.
@@ -254,6 +258,9 @@ func TestStatementErrors(t *testing.T) {
 		{"INSERT INTO t (a)", 17, "expected VALUES or a query, found the end of the statement"},
 		{"INSERT INTO t (a) VALUES (1) ON CONFLICT DO SOMETHING", 44, "expected NOTHING or UPDATE, found a name"},
 		{"INSERT INTO t (a) VALUES (1) ON DUPLICATE", 32, "expected CONFLICT, found a name"},
+		{"INSERT INTO t (a) VALUES (1) ON ROW SKIP", 36, "expected ERROR, found a name"},
+		{"INSERT INTO t (a) VALUES (1) ON ROW ERROR", 41, "expected SKIP, found the end of the statement"},
+		{"INSERT INTO t (a) VALUES (1) ON ROW ERROR SKIP ON CONFLICT DO NOTHING", 47, "expected the end of the statement, found a reserved word"},
 		{"UPDATE t a = 1", 9, "expected SET, found a name"},
 		{"UPDATE t SET a == 1", 16, "expected an expression, found '='"},
 		{"DELETE t", 7, "expected FROM, found a name"},

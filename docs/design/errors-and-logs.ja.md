@@ -13,6 +13,7 @@
 | 知らせたいこと | 相手 | 手段 |
 | --- | --- | --- |
 | リクエストが失敗した理由 | 呼び出し側 | エラー |
+| [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) でスキップした行の理由 | 呼び出し側 | `StepResult.row_errors` |
 | サーバーで起きた出来事 | 運用者 | ログ |
 | どの文が、何回、どれだけ遅く、どう失敗したか | 運用者と開発者 | [文の統計](system-views.ja.md#文の統計) |
 | どのテナントが、どれだけ負荷をかけ、利用したか | 運用者 | [テナントの統計](system-views.ja.md#テナントの統計) |
@@ -23,7 +24,7 @@
 
 * **原則の例外（[やり方はひとつだけ](../principles.ja.md#やり方はひとつだけ)）：** 資源と稼働量を、`/metrics` と `system.node_metrics` の両方で返す。`/metrics` は外部の監視・アラート基盤が標準の Prometheus 形式で収集するために要り、`system.node_metrics` は外部の時系列データベースを立てない環境で再起動や障害の前の推移を DB 単体でさかのぼるために要るためである。
 
-* 呼び出し側に返したエラーは、`info` 以上のログに出さない。件数を、`/metrics` でエラーの種類ごとに数える。呼び出し側は理由をすでに受け取っており、運用者に要るのは件数の推移だからである。
+* 呼び出し側に返したエラー（`StepResult.row_errors` で返した行単位エラーを含む）は、`info` 以上のログに出さない。リクエスト失敗の件数は `/metrics` でエラーの種類ごとに数え、スキップした行エラーの件数は[文の統計](system-views.ja.md#文の統計)の `row_error_count` で数える。呼び出し側は理由をすでに受け取っており、運用者に要るのは件数の推移だからである。
 * `INTERNAL` は例外で、`error` のログにも出す。DB の不具合であり、運用者と開発者が調べるものだからである。
 * ログには、状態が変わった時点と、その理由を残す。今の状態と量は、システムビューと `/metrics` で見る。
 * ログは、DB が動いていないときにも読めなければならない。そのため、`stdout` に出し、テーブルには入れない。
@@ -100,6 +101,7 @@
 
 * 成功の応答に、警告を付けない。受け付けられないものは、エラーで断る。
 * 値を変えて受け付けたうえで、警告で知らせることはしない（[明示的であり、驚かせない](../principles.ja.md#明示的であり驚かせない)）。警告は、読まれないまま本番まで進むためである。
+* 明示的に [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を付けた文の `StepResult.row_errors` は、受理した行に添える警告ではなく、書き込まずにスキップした行の失敗結果である（値を変えて書き込むことはしない）。
 
 ### `message`
 
@@ -118,13 +120,13 @@ message:  unique constraint "users_email_key" on table "public.users" is violate
 
 ### 大きさ
 
-* エラー 1 つの `message` と `metadata` の合計には、上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
+* エラー 1 つ（`StepResult.row_errors` の各 `RowError` を含む）の `message` と `metadata` の合計には、上限がある（[大きさと時間の上限](limits.ja.md#大きさと時間の上限)）。
 * リクエストから取った名前が長い場合は、切り詰めて書く。
 
 ### どの入り口でも同じに見せる
 
-* 同じ失敗は、gRPC と HTTP/JSON のどちらから見ても、同じ `reason` で見える。
-* 同じ失敗は、公式 SDK から見ても、同じ `reason` で見える。公式 SDK は、`reason`、`metadata`、`message` を、その言語の標準のエラーの形で、欠かさずに渡す。`reason` を別の分類に置き換えない。
+* 同じ失敗（`StepResult.row_errors` の各 `RowError` を含む）は、gRPC と HTTP/JSON のどちらから見ても、同じ `reason` で見える。
+* 同じ失敗は、公式 SDK から見ても、同じ `reason` で見える。公式 SDK は、`reason`、`metadata`、`message` を、その言語の標準のエラーの形（行単位スキップでは `RowError`）で、欠かさずに渡す。`reason` を別の分類に置き換えない。
 * 同じ失敗は、CLI から見ても、同じ `reason` で見える。CLI は、`reason` と `message` を表示する。
 
 ## ログ

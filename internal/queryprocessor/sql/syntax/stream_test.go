@@ -92,6 +92,14 @@ func TestStreamStatements(t *testing.T) {
 			"EMIT INTO billing.daily_report_ticks VISIBLE AFTER INTERVAL '10 minutes'",
 			"(emit billing.daily_report_ticks (visible-after (INTERVAL '10 minutes')))",
 		},
+		{
+			"EMIT INTO billing.invoice_notices (invoice_id, send_delay) VALUES (u.invoice_id, u.send_delay) VISIBLE AFTER u.send_delay NAMED u.name FROM unnest($notices) AS u(invoice_id UUID, send_delay INTERVAL, name STRING) ON ROW ERROR SKIP RETURNING _event_id, _receipt",
+			"(emit billing.invoice_notices (columns invoice_id send_delay) (values u.invoice_id u.send_delay) (visible-after u.send_delay (named u.name)) (from (func unnest $notices as u ((invoice_id UUID) (send_delay INTERVAL) (name STRING)))) on-row-error-skip (returning [_event_id, _receipt]))",
+		},
+		{
+			"EMIT INTO row (error) VALUES (skip) VISIBLE AT t NAMED row ON ROW ERROR SKIP",
+			"(emit row (columns error) (values skip) (visible-at t (named row)) on-row-error-skip)",
+		},
 
 		// CANCEL.
 		{"CANCEL $p1", "(cancel $p1)"},
@@ -187,6 +195,8 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t, u", ",", "expected the end of the statement, found ','"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p FROM t, unnest((SELECT 1))", "unnest", "unnest after a comma in FROM takes no subquery"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p RETURNING", "", "expected an expression, found the end of the statement"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p ON ROW SKIP", "SKIP", "expected ERROR, found a name"},
+		{"EMIT INTO s TYPE 'a' PAYLOAD p ON ROW ERROR", "", "expected SKIP, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p IN BACKGROUND", "IN B", "expected the end of the statement, found a reserved word"},
 		{"CANCEL", "", "expected an expression, found the end of the statement"},
 		{"CANCEL FROM s", "", "expected NAMED, found the end of the statement"},

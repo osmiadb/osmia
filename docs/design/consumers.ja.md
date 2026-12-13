@@ -245,6 +245,7 @@ ORDER BY w._seq ASC;
 ```sql
 INSERT INTO dead_letters(<consumer|queue>) (<列>, ...)
   { VALUES (<式>, ...), ... | <SELECT クエリ> }
+  [ON ROW ERROR SKIP]
   [RETURNING <列>, ...];
 ```
 
@@ -270,7 +271,7 @@ FROM unnest($dlq_events) AS u(
 );
 ```
 
-* **目的と配信非経由（`EV-3`）：** 他の Consumer やワーカーへ一切配信することなく、指定した Consumer または Queue の DLQ へイベントを直接格納する。対象が存在しない（または Consumer でも Queue でもない）場合は `OBJECT_NOT_FOUND` とする。`ON CONFLICT` と `START JOB` は指定できない（`INVALID_REQUEST`）。
+* **目的と配信非経由（`EV-3`）：** 他の Consumer やワーカーへ一切配信することなく、指定した Consumer または Queue の DLQ へイベントを直接格納する。対象が存在しない（または Consumer でも Queue でもない）場合は `OBJECT_NOT_FOUND` とする。`ON CONFLICT` と `START JOB` は指定できない（`INVALID_REQUEST`）。入力要素と 1 対 1 に対応する形では [`ON ROW ERROR SKIP`](sql.ja.md#行単位エラーの捕捉とスキップon-row-error-skip) を指定できる。
 * **パーティション軸と必要な権限：** `TENANT KEY` 付き対象（`TENANT KEY` Stream 上の Consumer、または `TENANT KEY` Queue）では同じテナント型をリクエストの `tenant` に指定したトランザクションからのみ実行でき、グローバル対象ではテナント未指定（Global Shard）のトランザクションからのみ実行できる（合わない場合は `INVALID_REQUEST`）。必要な権限は対象 Consumer または Queue の `INSERT` 権限（[権限](security.ja.md#権限)、[トランザクションとテナント](tenants.ja.md#トランザクションとテナント)）である。
 * **書き込める列と既定値・検査：** `(<列>, ...)` は必須とし（省略は `SQL_SYNTAX`）、購読先 Stream または対象 Queue の非生成列（`TENANT KEY` 列の省略時自動補完と不一致時の `TENANT_MISMATCH`、省略した通常列への `DEFAULT` 適用、生成列の自動計算、`NOT NULL`・`CHECK` 制約の検証、および定義列と `_headers` の大きさの上限は同期 [`EMIT INTO`](streams.ja.md#emit) と同じ）に加えて、次の 8 個のシステム列を指定できる（それ以外の読み取り専用システム列 `_event_id`・`_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_caused_by`、生成列、または重複した列名を書いた場合は `INVALID_REQUEST`、存在しない列名は `OBJECT_NOT_FOUND`）。単独の `FROM unnest($<名前>) AS <別名>(<列>, ...)` ではテーブルへの `INSERT` と同じく `<別名>` の列型を省略できる（[配列を行に展開する](expressions.ja.md#配列を行に展開する)）。
   * `_ordering_key`（`Nullable(STRING)`、省略時 `NULL`）
@@ -281,7 +282,7 @@ FROM unnest($dlq_events) AS u(
   * `_deliver_count`（`UINT64`、省略時 `1`。`0` または `NULL` は `INVALID_VALUE`）
   * `_redrive_count`（`UINT64`、省略時 `0`。`NULL` は `INVALID_VALUE`）
   * `_defer_count`（`UINT64`、省略時 `0`。`NULL`、または `_dead_letter_reason = 'MAX_DEFER'` のときの `0` は `INVALID_VALUE`）
-* **コミット時の確定値・容量上限・`RETURNING`：** コミット時にリーダーが各行へ新しい `_event_id`、購読先 Stream または対象 Queue 上の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_caused_by` は[完了したイベントの記録と因果リンク](#完了したイベントの記録と因果リンク)に従う。直接投入は配信の決着ではないため `completed_events()` には記録しない）、`dead_letter_max_size` の上限（古い DLQ イベントからの削除）を適用する。格納した件数を返し、`RETURNING` には `dead_letters()` の全列（システム列 14 列および定義列、`RETURNING *` はその順）を書ける。コミットのときに決まる `_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_caused_by`（およびそれらを含む `RETURNING *`）は一括トランザクション `ExecuteTx` と `CommitTx.steps` で書け、対話型トランザクションの途中ステップ `TransactionRequest.execute` では書けない（`INVALID_REQUEST`）。
+* **コミット時の確定値・容量上限・`RETURNING`：** コミット時にリーダーが各行へ新しい `_event_id`、購読先 Stream または対象 Queue 上の単調増加 `_seq`、およびコミット時刻の `_emitted_at`・`_visible_at`・`_dead_lettered_at` を与え（`_caused_by` は[完了したイベントの記録と因果リンク](#完了したイベントの記録と因果リンク)に従う。直接投入は配信の決着ではないため `completed_events()` には記録しない）、`dead_letter_max_size` の上限（古い DLQ イベントからの削除）を適用する。格納した件数を返し、`RETURNING` には `dead_letters()` の全列（システム列 14 列および定義列、`RETURNING *` はその順）を書ける（`ON ROW ERROR SKIP` でスキップしたイベントは含めず、返した各行と元の入力位置の対応は `StepResult.returned_row_indices` で返す。[文の結果](sql.ja.md#文の結果)）。コミットのときに決まる `_seq`・`_emitted_at`・`_visible_at`・`_dead_lettered_at`・`_caused_by`（およびそれらを含む `RETURNING *`）は一括トランザクション `ExecuteTx` と `CommitTx.steps` で書け、対話型トランザクションの途中ステップ `TransactionRequest.execute` では書けない（`INVALID_REQUEST`）。
 
 ### 再投入
 

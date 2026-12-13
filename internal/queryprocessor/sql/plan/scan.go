@@ -542,7 +542,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 	}
 
 	// Priority 2: single-column bitmap indexes, BitmapPK, and cross-link WHERE.
-	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere)) {
+	if bmWhere != nil && (hasNonPKBitmapLeaf(bmWhere) || hasOrderBM || isCompoundBitmapPK(bmWhere) || pkOnlyInBitmap(bmWhere, false)) {
 		scan.Bitmap = buildBitmapPlan(&t, bmWhere, order, paginated, at, bmCols)
 		return scan
 	}
@@ -1091,6 +1091,21 @@ func hasNonPKBitmapLeaf(e *BitmapExpr) bool {
 		return true
 	}
 	return false
+}
+
+// pkOnlyInBitmap reports whether e has a BitmapPK leaf that the range of
+// the conditions of the top-level AND cannot hold: a leaf of has(<array>,
+// <column>), or a leaf of an OPTIONAL term, which optional tells for the
+// subtree e.
+func pkOnlyInBitmap(e *BitmapExpr, optional bool) bool {
+	if e == nil {
+		return false
+	}
+	optional = optional || e.Optional > 0
+	if e.Kind == BitmapPK {
+		return optional || slices.ContainsFunc(e.PKRange.Columns, func(c Column) bool { return len(c.Arrays) > 0 })
+	}
+	return slices.ContainsFunc(e.Children, func(ch *BitmapExpr) bool { return pkOnlyInBitmap(ch, optional) })
 }
 
 func isCompoundBitmapPK(e *BitmapExpr) bool {
@@ -1909,9 +1924,15 @@ func foldCompositePK(children []*BitmapExpr, args []*bind.Expr, t *bind.Table, a
 		}
 		return false
 	}
+	r.Columns = slices.Clone(r.Columns)
 	filtered := make([]*BitmapExpr, 0, len(children)+1)
 	for _, ch := range children {
 		if ch.Kind == BitmapPK {
+			// The conditions of the AND give no has(<array>, <column>),
+			// so the folded range keeps the arrays of the leaf.
+			for i, col := range ch.PKRange.Columns[:min(len(ch.PKRange.Columns), len(r.Columns))] {
+				r.Columns[i].Arrays = append(slices.Clip(r.Columns[i].Arrays), col.Arrays...)
+			}
 			continue
 		}
 		if len(r.Columns) > 1 && inPKPrefix(ch.Pos) && (ch.Kind == BitmapEq || ch.Kind == BitmapRange || ch.Kind == BitmapIn || ch.Kind == BitmapInQuery || ch.Kind == BitmapIsNull) {

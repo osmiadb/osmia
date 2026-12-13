@@ -408,14 +408,14 @@ func Reads(p Plan) []Read {
 		}
 	}
 	for _, s := range StreamScans(p) {
-		r := Read{ReadName: s.ReadName()}
+		r := Read{ReadName: s.ReadName(), Optional: optional[s]}
 		if page != nil && page.Stream != nil && page.Stream.Scan == s {
 			r.Order = page.order()
 		}
 		all = append(all, placed{read: r, at: s.At, path: -1})
 	}
 	for _, s := range DeadLetterScans(p) {
-		r := Read{ReadName: s.ReadName()}
+		r := Read{ReadName: s.ReadName(), Optional: optional[s]}
 		if page != nil && page.DeadLetters != nil && page.DeadLetters.Scan == s {
 			r.Order = page.order()
 		}
@@ -533,9 +533,9 @@ func walkPlan(p Plan) *walk {
 	return &w
 }
 
-// optionalScans returns the scans of the subqueries of the plan p that are
-// inside OPTIONAL items.
-func optionalScans(p Plan) map[*Scan]bool {
+// optionalScans returns the nodes of the subqueries of the plan p that are
+// inside OPTIONAL items: their scans, scans of Streams, and scans of DLQs.
+func optionalScans(p Plan) map[Node]bool {
 	s, ok := p.(interface{ subplans() *Subplans })
 	if !ok {
 		return nil
@@ -547,11 +547,7 @@ func optionalScans(p Plan) map[*Scan]bool {
 			w.node(n)
 		}
 	}
-	out := make(map[*Scan]bool, len(w.scans))
-	for _, sc := range w.scans {
-		out[sc] = true
-	}
-	return out
+	return w.seen
 }
 
 // walk collects the scans of the nodes of a plan.

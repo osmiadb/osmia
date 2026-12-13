@@ -375,10 +375,16 @@ type binder struct {
 	// the order in which the binder meets them, and optional is 1 + the
 	// index of the item that the binder checks, or 0 outside every item.
 	// itemOf holds the value of optional at each occurrence of a parameter,
-	// by the index of the occurrence.
-	optionals []int
-	optional  int
-	itemOf    []int
+	// by the index of the occurrence. optionalAt holds 1 + the index of
+	// each item by its offset: an item that the binder checks again stays
+	// one item.
+	optionals  []int
+	optional   int
+	itemOf     []int
+	optionalAt map[int]int
+	// in is the subquery whose query the binder checks, or nil outside
+	// every subquery.
+	in *Subquery
 	// valueRow is the row of a multi-row VALUES, counted from 1, while the
 	// binder checks it, and 0 otherwise.
 	valueRow int
@@ -435,6 +441,7 @@ func (b *binder) statement(s syntax.Statement) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
+	b.resolveOptional()
 	if n, ok := st.(interface {
 		nest([]*Subquery, []*Path, []UsedType, []UsedLink)
 	}); ok {

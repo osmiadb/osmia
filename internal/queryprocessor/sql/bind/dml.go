@@ -155,9 +155,6 @@ func (b *binder) bindUpdate(s *syntax.Update) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	if b.job {
-		return nil, notBuilt("this server does not run the job of START JOB UPDATE")
-	}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
 	}
@@ -230,9 +227,6 @@ func (b *binder) bindDelete(s *syntax.Delete) (Statement, error) {
 	t, err := b.writtenTable(s.Table)
 	if err != nil {
 		return nil, err
-	}
-	if b.job {
-		return nil, notBuilt("this server does not run the job of START JOB DELETE")
 	}
 	out := &Delete{Table: t}
 	if s.Where != nil {

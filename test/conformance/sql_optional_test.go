@@ -227,6 +227,7 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 				sqlStep("CREATE TABLE owners (id INT64, name Nullable(STRING), PRIMARY KEY (id), INDEX (name))"),
 				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners, INDEX (kind))"),
 				sqlStep("CREATE TABLE notes (id INT64, owner_id INT64, PRIMARY KEY (id), LINK owner (owner_id) TO owners)"),
+				sqlStep("CREATE STREAM ev"),
 			)
 			for _, tc := range []struct {
 				sql    string
@@ -271,6 +272,31 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (due IN (SELECT l.id FROM log AS l WHERE l.id > $x))", nil, []*osmiav1.Row{
 					readOf("tasks"),
 					optionalRead(readAs("l", "log", "id")),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (EXISTS (SELECT 1 FROM ev WHERE type = $s))", nil, []*osmiav1.Row{
+					readOf("tasks"),
+					optionalRead(streamRead("ev", "ev")),
+				}},
+				{"EXPLAIN WITH x AS (SELECT id FROM log) SELECT id FROM tasks WHERE OPTIONAL (id IN (SELECT id FROM x WHERE id = $n))", nil, []*osmiav1.Row{
+					optionalRead(readOf("log")),
+					readOf("tasks", "id"),
+				}},
+				{"EXPLAIN WITH x AS (SELECT id FROM log) SELECT id FROM tasks WHERE OPTIONAL (id IN (SELECT id FROM x WHERE id = $n)) AND EXISTS (SELECT 1 FROM x)", nil, []*osmiav1.Row{
+					readOf("log"),
+					readOf("tasks", "id"),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE OPTIONAL (id = $id)", nil, []*osmiav1.Row{
+					readOf("tasks", "id"),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, []*osmiav1.Row{
+					readOf("tasks", "id"),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE has(NULL, id)", nil, []*osmiav1.Row{
+					readOf("tasks", "id"),
+				}},
+				{"EXPLAIN SELECT id FROM tasks WHERE has(ARRAY[1, 3], id) AND id > 0 AND status = 'open'", nil, []*osmiav1.Row{
+					readOf("tasks", "id"),
+					keyRead("tasks", "INDEX", "status", "status"),
 				}},
 			} {
 				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: tc.sql, Params: tc.params})
@@ -368,4 +394,115 @@ func TestOptionalTermsOfEmitAndOfAReadOfAStream(t *testing.T) {
 			}
 		},
 	})
+}
+
+// A parameter of a query of WITH belongs to the OPTIONAL item of its place
+// in the text: an OPTIONAL term of the query takes part as in a SELECT, and
+// a parameter outside every OPTIONAL item of the query is required, also
+// when an OPTIONAL term reads the query. An aggregate of an OPTIONAL term of
+// HAVING that the request leaves out evaluates nothing. OPTIONAL is not
+// allowed inside an OPTIONAL item, also in a subquery, and START JOB fails
+// on an OPTIONAL item that a request can never leave out.
+func TestOptionalItemsInsideQueriesOfWithAndAggregates(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("it compares Query with a batch, and both read committed rows"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createTasks))
+			cl.batch(t, sqlStep(insertTasks))
+			type params = map[string]*osmiav1.Value
+			const required = "WITH x AS (SELECT id FROM tasks WHERE id = $id) SELECT id FROM tasks WHERE OPTIONAL (id IN (SELECT id FROM x))"
+			for _, p := range []params{nil, {"id": int64Value(1)}} {
+				got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: required, Params: p})
+				if got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" {
+					t.Errorf("Query of %s with %v = %v, want INVALID_REQUEST", required, p, got)
+				}
+			}
+			const having = "SELECT status FROM tasks GROUP BY status HAVING OPTIONAL (max(due / 0) > $n) ORDER BY status"
+			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: having})
+			if got.code != 0 {
+				t.Errorf("Query of %s with no parameter = %v, want the rows", having, got)
+			} else {
+				checkRowSet(t, "Query of "+having, res.GetColumns(), res.GetRows(), []*osmiav1.Column{{Name: "status", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("done")), values(stringValue("open"))}, true)
+			}
+			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: having, Params: params{"n": int64Value(1)}}); got.code != connect.CodeOutOfRange || got.reason != "DIVISION_BY_ZERO" {
+				t.Errorf("Query of %s with $n = %v, want DIVISION_BY_ZERO", having, got)
+			}
+
+			for _, sql := range []string{
+				"SELECT id FROM tasks WHERE OPTIONAL (id = $x AND EXISTS (SELECT 1 FROM tasks AS l WHERE OPTIONAL (l.id = $y)))",
+				"UPDATE tasks SET OPTIONAL title = (SELECT max(l.title) FROM tasks AS l WHERE OPTIONAL (l.id = $y)) WHERE id = 1",
+			} {
+				if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql}); got.code != connect.CodeInvalidArgument || got.reason != "SQL_SYNTAX" {
+					t.Errorf("Query of %s = %v, want SQL_SYNTAX", sql, got)
+				}
+			}
+			const job = "EXPLAIN START JOB DELETE FROM tasks WHERE OPTIONAL (id = 1)"
+			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: job}); got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" {
+				t.Errorf("Query of %s = %v, want INVALID_REQUEST", job, got)
+			}
+
+			const with = "WITH x AS (SELECT id FROM tasks WHERE OPTIONAL (status = $s)) SELECT id FROM x ORDER BY id"
+			for _, tc := range []struct {
+				params params
+				want   []int64
+			}{
+				{nil, []int64{1, 2, 3, 4, 5}},
+				{params{"s": stringValue("done")}, []int64{3, 4}},
+			} {
+				if got := cl.queryIDs(t, with, tc.params); !slices.Equal(got, tc.want) {
+					t.Errorf("%s with %v = %v, want %v", with, tc.params, got, tc.want)
+				}
+			}
+		},
+	})
+}
+
+// The reads of the primary key by has(<array>, <column>), and by an
+// OPTIONAL term that the request sends, cover the keys of the term alone: a
+// write of another row does not conflict with them. A read of an aggregate
+// of an OPTIONAL term of HAVING that the request leaves out is no read of
+// the transaction. An UPDATE whose request leaves out each assignment still
+// reads the rows of its WHERE, and conflicts with a write of them.
+func TestOptionalAndArrayReadsOfThePrimaryKeyConflictOnlyOnTheirRows(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep(createTasks), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE sink (id INT64, PRIMARY KEY (id))"))
+		cl.batch(t, sqlStep(insertTasks))
+		type params = map[string]*osmiav1.Value
+		const having = "SELECT status FROM tasks GROUP BY status HAVING OPTIONAL (max((SELECT max(id) FROM log)) > $n)"
+		const update = "UPDATE tasks SET OPTIONAL title = $title WHERE id = $id"
+		for i, tc := range []struct {
+			sql      string
+			params   params
+			write    string
+			conflict bool
+		}{
+			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
+			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id)", nil, "UPDATE tasks SET title = 'z' WHERE id = 3", true},
+			{"SELECT id FROM tasks WHERE has(NULL, id)", nil, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
+			{"SELECT id FROM tasks WHERE OPTIONAL (id = $id)", params{"id": int64Value(1)}, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
+			{"SELECT id FROM tasks WHERE OPTIONAL (id = $id)", params{"id": int64Value(1)}, "UPDATE tasks SET title = 'z' WHERE id = 1", true},
+			{"SELECT id FROM tasks WHERE has(ARRAY[1, 3], id) AND id > 0 AND status = 'open'", nil, "UPDATE tasks SET title = 'z' WHERE id = 5", false},
+			{having, nil, "INSERT INTO log (id) VALUES (1)", false},
+			{having, params{"n": int64Value(0)}, "INSERT INTO log (id) VALUES (2)", true},
+			{update, params{"id": int64Value(3)}, "UPDATE tasks SET title = 'z' WHERE id = 3", true},
+			{update, params{"id": int64Value(3)}, "UPDATE tasks SET title = 'z' WHERE id = 4", false},
+		} {
+			tx := cl.begin(t, &osmiav1.BeginTx{})
+			tx.run(t, named(tc.sql, tc.params))
+			tx.run(t, sqlStep("INSERT INTO sink (id) VALUES ($p1)", int64Value(int64(i+1))))
+			cl.batch(t, sqlStep(tc.write))
+			got := tx.commit(t)
+			if conflicted := got.reason == "TX_CONFLICT"; conflicted != tc.conflict || got.code != 0 && !conflicted {
+				t.Errorf("commit of %s with %v after %s = %v, want a conflict: %v", tc.sql, tc.params, tc.write, got, tc.conflict)
+			}
+		}
+	}))
 }

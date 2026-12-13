@@ -181,3 +181,85 @@ func TestMaskOfOmitsTheItemsWhoseParametersTheRequestOmits(t *testing.T) {
 		t.Error("the zero OptionalMask omits an item")
 	}
 }
+
+// A parameter of a query of WITH belongs to the OPTIONAL item of its place
+// in the text, wherever an item of FROM names the query: an OPTIONAL item
+// of the query is one item, and a parameter outside every item of the query
+// stays required inside an OPTIONAL item that reads the query.
+func TestAParameterOfAQueryOfWithKeepsTheItemOfItsText(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, tc := range []struct {
+		sql      string
+		required []string
+		controls [][]string
+	}{
+		{"WITH x AS (SELECT id FROM t WHERE OPTIONAL (name = $s)) SELECT id FROM x", nil, [][]string{{"s"}}},
+		{"WITH x AS (SELECT id FROM t WHERE OPTIONAL (name = $s)) SELECT id FROM t", nil, [][]string{{"s"}}},
+		{"WITH x AS (SELECT id FROM t WHERE OPTIONAL (name = $s)) SELECT id FROM x WHERE EXISTS (SELECT 1 FROM x AS y) AND OPTIONAL (id = $n)", nil, [][]string{{"s"}, {"n"}}},
+		{"WITH x AS (SELECT id FROM t WHERE id = $id) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT id FROM x) AND name = $n)", []string{"id"}, [][]string{{"n"}}},
+	} {
+		b, err := bindInBound(t, tc.sql, c, c)
+		if err != nil {
+			t.Fatalf("bind %s: %v", tc.sql, err)
+		}
+		if got := required(b); !slices.Equal(got, tc.required) {
+			t.Errorf("%s has the required parameters %v, want %v", tc.sql, got, tc.required)
+		}
+		if got := controls(b); !slices.EqualFunc(got, tc.controls, slices.Equal) {
+			t.Errorf("%s has the OPTIONAL items controlled by %v, want %v", tc.sql, got, tc.controls)
+		}
+	}
+	const sql = "WITH x AS (SELECT id FROM t WHERE id = $id) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT id FROM x))"
+	if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.InvalidRequest {
+		t.Errorf("bind %s: %v, want INVALID_REQUEST", sql, err)
+	}
+}
+
+// A query of WITH is Optional when each item of FROM that names it is
+// inside an OPTIONAL item, and so are the subqueries inside it.
+func TestAQueryOfWithIsOptionalWhenOnlyOptionalItemsReadIt(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	for _, tc := range []struct {
+		sql  string
+		want []bool
+	}{
+		{"WITH x AS (SELECT u.id FROM t AS u) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n)) AND EXISTS (SELECT 1 FROM x)", []bool{false, false, true}},
+		{"WITH x AS (SELECT u.id FROM t AS u) SELECT id FROM t WHERE EXISTS (SELECT 1 FROM x) AND OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n))", []bool{false, false, true}},
+		{"WITH x AS (SELECT u.id FROM t AS u WHERE u.id IN (SELECT v.id FROM t AS v)) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n))", []bool{true, true, true}},
+		{"WITH x AS (SELECT u.id FROM t AS u WHERE u.id IN (SELECT v.id FROM t AS v)) SELECT id FROM t WHERE OPTIONAL (id IN (SELECT x.id FROM x WHERE x.id = $n)) AND EXISTS (SELECT 1 FROM x)", []bool{false, false, false, true}},
+	} {
+		st, err := bindIn(t, tc.sql, c, c)
+		if err != nil {
+			t.Fatalf("bind %s: %v", tc.sql, err)
+		}
+		var got []bool
+		for _, q := range st.(*Select).Subqueries {
+			got = append(got, q.Optional)
+		}
+		slices.SortFunc(got, func(a, b bool) int { return boolOrder(a) - boolOrder(b) })
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("the subqueries of %s are Optional %v, want %v", tc.sql, got, tc.want)
+		}
+	}
+}
+
+// An aggregate inside an OPTIONAL item of HAVING carries the item, and one
+// outside every item carries none.
+func TestAnAggregateCarriesItsOptionalItem(t *testing.T) {
+	var n int
+	c := oneTable{t: items(t), reads: &n}
+	st, err := bindIn(t, "SELECT name, count(*) AS c FROM t GROUP BY name HAVING max(id) > 0 AND OPTIONAL (max(id) > $n)", c, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for _, a := range st.(*Select).Aggregates {
+		got = append(got, a.Optional)
+	}
+	slices.Sort(got)
+	if want := []int{0, 0, 1}; !slices.Equal(got, want) {
+		t.Errorf("the aggregates carry the items %v, want %v", got, want)
+	}
+}

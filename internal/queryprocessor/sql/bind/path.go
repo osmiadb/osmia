@@ -38,6 +38,8 @@ type Path struct {
 	// Optional is true when every step that reads the path is inside an
 	// OPTIONAL item: a run that omits the items does not read it.
 	Optional bool
+	// gates holds the places that read the path.
+	gates []gate
 }
 
 // LinkHop describes one LINK traversal step from an origin table to a target
@@ -1166,7 +1168,7 @@ func (b *binder) path(h *linkHandle, at int) *Path {
 	for _, p := range b.paths {
 		if p.At == h.rel.at && p.Name == h.pathName {
 			p.First = min(p.First, at)
-			p.Optional = p.Optional && b.optional > 0
+			p.gates = append(p.gates, b.gate())
 			return p
 		}
 	}
@@ -1179,7 +1181,7 @@ func (b *binder) path(h *linkHandle, at int) *Path {
 		Target:      b.pathTable(h.targetDef, h.targetSchema, h.targetObject),
 		OriginTable: h.originTable,
 		LinkName:    h.link.Name,
-		Optional:    b.optional > 0,
+		gates:       []gate{b.gate()},
 	}
 	b.paths = append(b.paths, p)
 	return p

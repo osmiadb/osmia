@@ -568,12 +568,20 @@ func (b *binder) compileConcat(e *syntax.Chain, sc *scope, want expect) (*Expr, 
 	}, terms...), nil
 }
 
-// inOptional calls check with the binder inside a new OPTIONAL item at the
+// inOptional calls check with the binder inside the OPTIONAL item at the
 // offset at of the text, and returns 1 + the index of the item. A parameter
-// that check meets belongs to the item.
+// that check meets belongs to the item. The first call for an offset adds
+// the item, and a later call checks the same item again.
 func (b *binder) inOptional(at int, check func() error) (int, error) {
-	b.optionals = append(b.optionals, at)
-	item := len(b.optionals)
+	item, ok := b.optionalAt[at]
+	if !ok {
+		b.optionals = append(b.optionals, at)
+		item = len(b.optionals)
+		if b.optionalAt == nil {
+			b.optionalAt = map[int]int{}
+		}
+		b.optionalAt[at] = item
+	}
 	saved := b.optional
 	b.optional = item
 	defer func() { b.optional = saved }()

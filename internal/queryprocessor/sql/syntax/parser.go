@@ -239,6 +239,9 @@ type parser struct {
 	// allowOptional is true while parsing the top-level AND terms of WHERE
 	// or HAVING, where OPTIONAL (<condition>) is permitted.
 	allowOptional bool
+	// inOptional is true while parsing the inside of an OPTIONAL item, where
+	// no WHERE or HAVING of a subquery permits OPTIONAL again.
+	inOptional bool
 	// folded, when non-nil, records the byte offsets of unquoted identifier
 	// tokens that the grammar interprets case-insensitively (contextual
 	// keywords, built-in type names, and built-in function names).

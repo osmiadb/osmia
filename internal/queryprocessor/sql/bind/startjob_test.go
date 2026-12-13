@@ -10,6 +10,8 @@ import (
 // statement of a job, and fails where the statement fails to bind. A
 // statement that binds fails with UNIMPLEMENTED, as this server runs no
 // job. EXPLAIN takes START JOB of a DML statement, and not of ALTER TABLE.
+// An OPTIONAL item that a request can never omit fails with INVALID_REQUEST
+// there too.
 func TestStartJobBindsItsStatement(t *testing.T) {
 	cat := paramCatalog(t)
 	for _, c := range []struct {
@@ -25,6 +27,10 @@ func TestStartJobBindsItsStatement(t *testing.T) {
 		{"START JOB UPDATE missing SET s = 'x'", reasons.ObjectNotFound},
 		{"EXPLAIN START JOB DELETE FROM t WHERE id < $id", reasons.Unimplemented},
 		{"EXPLAIN START JOB ALTER TABLE t ADD INDEX (s)", reasons.InvalidRequest},
+		{"START JOB DELETE FROM t WHERE OPTIONAL (id = 1)", reasons.InvalidRequest},
+		{"START JOB UPDATE t SET OPTIONAL s = 'x' WHERE id = $id", reasons.InvalidRequest},
+		{"EXPLAIN START JOB DELETE FROM t WHERE OPTIONAL (id = 1)", reasons.InvalidRequest},
+		{"START JOB DELETE FROM t WHERE OPTIONAL (id = $id)", reasons.Unimplemented},
 	} {
 		if _, err := bindInBound(t, c.sql, cat, cat); reasonOf(err) != c.want {
 			t.Errorf("bind %q = %v, want %v", c.sql, err, c.want.Reason())

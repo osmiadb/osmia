@@ -17,7 +17,11 @@ type Case struct {
 	Query string
 	// Features lists the structured AST features emitted inside Query.
 	Features []string
-	Forms    []Form
+	// Params holds the named parameters of type BOOL that the request of
+	// Query sends, by their values. The request leaves out each other
+	// parameter of Query. A form has no parameter.
+	Params map[string]bool
+	Forms  []Form
 }
 
 // Form is a form of the query of a case: statements whose rows, put
@@ -61,6 +65,7 @@ var transformations = []struct {
 	make func(*Gen) Case
 }{
 	{"where", (*Gen).where},
+	{"optional", (*Gen).optional},
 	{"in", (*Gen).in},
 	{"with", (*Gen).with},
 	{"union", (*Gen).union},
@@ -140,6 +145,41 @@ func (g *Gen) where() Case {
 		parts = append(parts, part)
 	}
 	return Case{Query: q.String(), Forms: split(q, parts), Features: q.featureList()}
+}
+
+// optional returns a query whose WHERE has the term OPTIONAL (p OR $off),
+// and its form without OPTIONAL: the request of the query leaves out $off,
+// and the form has no term of p; or it sends FALSE, and the form has the
+// term p; or it sends TRUE, and the form has no term of p. A query whose
+// request leaves out the term does not evaluate p, as the form does not.
+func (g *Gen) optional() Case {
+	q := g.top(shape{items: [2]int{1, 3}})
+	s := q.parts[0]
+	g.inWith = true
+	p := g.pred(s.sc, 2)
+	g.inWith = false
+	form := s.clone()
+	term := "OPTIONAL (" + paren(p) + " OR $off)"
+	if s.where == "" {
+		s.where = term
+	} else {
+		s.where = paren(s.where) + " AND " + term
+	}
+	c := Case{Query: q.String(), Features: q.featureList()}
+	f := Form{Name: "without the term"}
+	switch g.r.IntN(3) {
+	case 0:
+	case 1:
+		c.Params = map[string]bool{"off": false}
+		form.where = and(form.where, p)
+		f = Form{Name: "with the term p", Wider: true, Narrower: true}
+	default:
+		c.Params = map[string]bool{"off": true}
+		f.Narrower = true
+	}
+	f.Statements = []string{(&query{with: q.with, parts: []*selectCore{form}}).String()}
+	c.Forms = []Form{f}
+	return c
 }
 
 // in returns a query whose WHERE has x IN (S) in its outermost AND, and

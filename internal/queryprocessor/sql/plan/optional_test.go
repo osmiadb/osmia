@@ -99,3 +99,36 @@ func TestIsNotDistinctFromAndHasOfAnArrayNarrowTheirColumn(t *testing.T) {
 		}
 	}
 }
+
+// A primary key leaf that the range of the top-level AND cannot hold, of
+// has(<array>, <column>) or of an OPTIONAL term, narrows the read of the
+// primary key through the bitmap plan. A folded range of the primary key
+// keeps the arrays of has(<array>, <column>).
+func TestAPrimaryKeyLeafOutsideTheRangeNarrowsTheRead(t *testing.T) {
+	tbl := keyed(t)
+	for _, sql := range []string{
+		"SELECT * FROM t WHERE has(ARRAY[1, 3], a)",
+		"SELECT * FROM t WHERE has(NULL, a)",
+		"SELECT * FROM t WHERE OPTIONAL (a = $x)",
+	} {
+		p := planOf(t, tbl, sql, nil)
+		if got := formatReads(Reads(p)); got != "TABLE public.t PRIMARY_KEY (a)" {
+			t.Errorf("Reads(%s) = %q, want the primary key by a", sql, got)
+		}
+		if bm := Scans(p)[0].Bitmap; bm == nil || bm.Where == nil || bm.Where.Kind != BitmapPK {
+			t.Errorf("the bitmap of %s = %+v, want a BitmapPK leaf", sql, bm)
+		}
+	}
+	const sql = "SELECT * FROM t WHERE has(ARRAY[1, 3], a) AND a > 0 AND f = 1"
+	bm := Scans(planOf(t, tbl, sql, nil))[0].Bitmap
+	if bm == nil || bm.Where == nil || bm.Where.Kind != BitmapAnd {
+		t.Fatalf("the bitmap of %s = %+v, want an AND", sql, bm)
+	}
+	i := slices.IndexFunc(bm.Where.Children, func(ch *BitmapExpr) bool { return ch.Kind == BitmapPK })
+	if i < 0 {
+		t.Fatalf("the AND of %s has no BitmapPK", sql)
+	}
+	if col := bm.Where.Children[i].PKRange.Columns[0]; len(col.Arrays) != 1 || len(col.Lower) != 1 {
+		t.Errorf("the BitmapPK of %s has %d arrays and %d lower bounds, want 1 and 1", sql, len(col.Arrays), len(col.Lower))
+	}
+}

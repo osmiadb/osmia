@@ -895,7 +895,7 @@ func typedRow(t *catalog.Table, row []Value) ([]types.Value, error) {
 // columns of the tables with entries of the load.
 func typedValue(v Value, t types.Type) (types.Value, error) {
 	if v.isNull() {
-		return types.NullOf(t), nil
+		return types.Null(), nil
 	}
 	//exhaustive:ignore
 	switch v.kind() {

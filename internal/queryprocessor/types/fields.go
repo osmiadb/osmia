@@ -25,8 +25,9 @@ import (
 // that. It also returns the highest ID after them. A value that was written
 // before has no value of the new field, and reads NULL in it.
 //
-// It fails with INVALID_REQUEST when typ does not allow NULL, when path
-// names no Struct, and when the Struct has a field with the name. It fails
+// It fails with INVALID_REQUEST when typ does not allow NULL, when a
+// column cannot have typ, as CheckStoredColumnType says, when path names no
+// Struct, and when the Struct has a field with the name. It fails
 // with INVALID_VALUE when the name breaks the rule of the names of objects,
 // the Struct would have more than MaxFields fields, or the type would nest
 // more than MaxDepth levels, and when the IDs run out.
@@ -37,6 +38,9 @@ func (t Type) AddStructField(path []string, typ Type, last FieldID) (Type, Field
 	if !typ.Nullable() {
 		//msgcheck:allow the message holds a path of names of fields and a type, which the rule allows
 		return Type{}, 0, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the field %s has the type %s, which does not allow NULL; a field that a Struct gets after its values were written allows NULL", strings.Join(path, "."), typ))
+	}
+	if err := CheckStoredColumnType(typ); err != nil {
+		return Type{}, 0, err
 	}
 	name := path[len(path)-1]
 	out, err := t.editStruct(path[:len(path)-1], func(fields []Field) ([]Field, error) {

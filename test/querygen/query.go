@@ -458,7 +458,7 @@ func (g *Gen) fromItem(sc *scope, i int, tables, with bool) fromItem {
 	case i > 0:
 		arr := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType)
 		g.noSub = true
-		f = fromItem{source: "unnest(" + g.expr(sc, arr, 1) + ")", alias: g.alias("u")}
+		f = fromItem{source: g.unnest(sc, arr), alias: g.alias("u")}
 		g.noSub = false
 		f.cols = []ref{{text: f.alias, t: arr.elem}}
 	case tables || n < 6 || n < 8 && (len(g.withs) == 0 || !with):
@@ -484,7 +484,7 @@ func (g *Gen) fromItem(sc *scope, i int, tables, with bool) fromItem {
 			}
 			for _, c := range target.cols {
 				t := c.t
-				if null && t.holdsNull() {
+				if null {
 					t = nullable(t)
 				}
 				f.cols = append(f.cols, ref{text: prefix + "." + c.name, t: t, isLink: true, linkKind: lk})
@@ -511,11 +511,18 @@ func (g *Gen) fromItem(sc *scope, i int, tables, with bool) fromItem {
 		}
 	default:
 		arr := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType)
-		f = fromItem{source: "unnest(" + g.expr(sc, arr, 1) + ")", alias: g.alias("u")}
+		f = fromItem{source: g.unnest(sc, arr), alias: g.alias("u")}
 		f.cols = []ref{{text: f.alias, t: arr.elem}}
 	}
 	sc.cols = append(sc.cols, f.cols...)
 	return f
+}
+
+// unnest returns unnest of an Array of the type arr in sc. unnest takes no
+// Nullable Array, and an Array expression can be NULL, so the argument is
+// COALESCE of the expression and an Array value, which is not NULL.
+func (g *Gen) unnest(sc *scope, arr *typ) string {
+	return "unnest(COALESCE(" + g.expr(sc, arr, 1) + ", " + g.value(arr) + "))"
 }
 
 // subquery returns a SELECT of the shape sh in sc. When lifting, it

@@ -492,7 +492,7 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 		t := cols[at].Type
 		e := items[at].Expr
 		at++
-		if !isNull(t) && !t.Equal(want) {
+		if !isNull(t) && !t.NonNull().Equal(want) {
 			return mismatch(e.Pos(), fmt.Sprintf("HEADERS takes %s, and the expression has the type %s", want, t))
 		}
 	}

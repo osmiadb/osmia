@@ -9,9 +9,13 @@ import "github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 // limits of the catalog, as putDefinition checks them: a definition that
 // grows over its limit, or a catalog that grows over its limit, fails with
 // SIZE_LIMIT_EXCEEDED, and a change that does not make the catalog larger
-// passes. Then AlterTable removes the keys that the change takes away, as
+// passes. A column of def of a type that no column can have fails with
+// INVALID_REQUEST. Then AlterTable removes the keys that the change takes away, as
 // DroppedSpans gives them.
 func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []catalog.TableDefinition) error {
+	if err := checkColumnTypes(def); err != nil {
+		return err
+	}
 	if err := putDefinition(tx, def, full); err != nil {
 		return err
 	}

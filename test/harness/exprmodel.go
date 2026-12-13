@@ -521,7 +521,7 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 				if err != nil {
 					return outcome{}, err
 				}
-				return give(nullOf(t), t), nil
+				return give(NullValue(), t), nil
 			}
 			tn, _ := rowTenant(cur.t, cur.row)
 			key, err := refKey(target.t, tn, vals)
@@ -550,7 +550,7 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 			t = orNull(t)
 		}
 		if anyNull {
-			o = give(nullOf(t), t)
+			o = give(NullValue(), t)
 			lnk = nil
 			continue
 		}
@@ -1108,7 +1108,8 @@ func (ev *evaluator) like(e *syntax.Like) (outcome, error) {
 }
 
 // caseOf returns the outcome of CASE: of the first branch whose condition is
-// TRUE, or whose value is equal to the operand, or of ELSE, or NULL. It
+// TRUE, or whose value is equal to the operand, or of ELSE, or NULL. CASE
+// without ELSE has the Nullable type of its branches. It
 // evaluates the conditions in order up to the one that it chooses, and then
 // only the value of that branch.
 func (ev *evaluator) caseOf(e *syntax.Case) (outcome, error) {
@@ -1123,7 +1124,11 @@ func (ev *evaluator) caseOf(e *syntax.Case) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
-	out := outcome{t: t}
+	rt := t
+	if e.Else == nil {
+		rt = orNull(t)
+	}
+	out := outcome{t: rt}
 	var operand outcome
 	if e.Operand != nil {
 		whens := make([]syntax.Expr, len(e.Whens))
@@ -1171,14 +1176,14 @@ func (ev *evaluator) caseOf(e *syntax.Case) (outcome, error) {
 		}
 	}
 	if chosen == nil {
-		out.v, out.ok = nullOf(t), true
+		out.v, out.ok = NullValue(), true
 		return out, nil
 	}
 	v, err := ev.eval(chosen, t)
 	if err != nil {
 		return outcome{}, err
 	}
-	return conform(outcome{v: v.v, ok: v.ok, fails: out.fails | v.fails}, t)
+	return conform(outcome{v: v.v, ok: v.ok, fails: out.fails | v.fails}, rt)
 }
 
 // conform returns the outcome o of a member of CASE, COALESCE, or NULLIF as
@@ -1240,19 +1245,6 @@ func (ev *evaluator) arrayLit(e *syntax.ArrayLit, want types.Type) (outcome, err
 	return out, nil
 }
 
-// nullOf returns the value of the type t that has nothing: the empty Array,
-// the empty Map, and NULL for the other types.
-func nullOf(t types.Type) Value {
-	//exhaustive:ignore
-	switch t.Kind() {
-	case types.Array:
-		return ArrayValue()
-	case types.Map:
-		return MapValue()
-	}
-	return NullValue()
-}
-
 // orNull returns the type of a value of the type t that can be NULL:
 // Nullable(t), or t when Nullable does not take t.
 func orNull(t types.Type) types.Type {
@@ -1290,7 +1282,7 @@ func field(o outcome, name string) (outcome, error) {
 		return withType(o, ft), nil
 	}
 	if o.v.isNull() {
-		return o.then(give(nullOf(ft), ft)), nil
+		return o.then(give(NullValue(), ft)), nil
 	}
 	return o.then(give((*o.v.Struct)[i], ft)), nil
 }
@@ -1374,7 +1366,7 @@ func (ev *evaluator) projectLinkPath(r *rowScope, lnk *catalog.Link, names []str
 			t = orNull(t)
 		}
 		if anyNull {
-			o = give(nullOf(t), t)
+			o = give(NullValue(), t)
 			lnk = nil
 			continue
 		}
@@ -1707,10 +1699,9 @@ func projectItemName(item *syntax.ProjectItem) string {
 }
 
 // index returns the outcome of x[y]: the element y of an Array, from 1, or
-// the value of the key y of a Map. A NULL Array or Map gives NULL, a NULL
-// element number or key gives the value that has nothing, and so does a
-// key that the Map does not have. An element number outside the Array is
-// an error.
+// the value of the key y of a Map. A NULL Array or Map, a NULL element
+// number or key, and a key that the Map does not have give NULL. An element
+// number outside the Array is an error.
 func index(x, y outcome) (outcome, error) {
 	//exhaustive:ignore
 	switch x.t.Kind() {
@@ -1722,7 +1713,7 @@ func index(x, y outcome) (outcome, error) {
 		if x.ok && x.v.isNull() {
 			return x.then(y.then(give(NullValue(), et))), nil
 		}
-		return strict(et, nullOf(et), []outcome{x, y}, func(vs []Value) outcome {
+		return strict(et, NullValue(), []outcome{x, y}, func(vs []Value) outcome {
 			elems, i := *vs[0].Array, *vs[1].Int64
 			if i < 1 || i > int64(len(elems)) {
 				return fail(et, failRange)
@@ -1735,7 +1726,7 @@ func index(x, y outcome) (outcome, error) {
 			return x.then(y.then(give(NullValue(), vt))), nil
 		}
 		var cerr error
-		o := strict(vt, nullOf(vt), []outcome{x, y}, func(vs []Value) outcome {
+		o := strict(vt, NullValue(), []outcome{x, y}, func(vs []Value) outcome {
 			for _, en := range *vs[0].Map {
 				c, err := compareValues(en.Key, vs[1])
 				if err != nil {
@@ -1745,7 +1736,7 @@ func index(x, y outcome) (outcome, error) {
 					return give(en.Value, vt)
 				}
 			}
-			return give(nullOf(vt), vt)
+			return give(NullValue(), vt)
 		})
 		return o, cerr
 	}

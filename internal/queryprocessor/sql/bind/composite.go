@@ -19,16 +19,15 @@ import (
 // [i] of an Array and [k] of a Map, the fields of a Struct, and the
 // functions of the arrays and of the Maps.
 //
-// An Array and a Map have no NULL. Where a part has no value, such as a
-// missing key, the part is NULL, or the empty value when it is an Array or
-// a Map: types.NullOf gives it. NULL alone has NULL parts.
+// Where a part has no value, such as a missing key or a field of a NULL
+// Struct, the part is NULL, also when it is an Array or a Map. NULL alone
+// has NULL parts.
 
-// orNone returns the type of a value of the type t, or of the value of t
-// that has nothing: Nullable(t) for a type that Nullable can hold, and t
-// for a Nullable type, an Array, and a Map. A type with a part without a
-// type, of a parameter, stays t, as Nullable takes only whole types.
+// orNone returns the type of a value of the type t, or of NULL: Nullable(t),
+// and t for a Nullable type. A type with a part without a type, of a
+// parameter, stays t, as Nullable takes only whole types.
 func orNone(t types.Type) types.Type {
-	if t.Complete() && types.CheckNullable(t) == nil {
+	if t.Complete() && !t.Nullable() {
 		t, _ = types.NullableOf(t)
 	}
 	return t
@@ -58,7 +57,8 @@ func index(b *binder, t types.Type, s syntax.Step, sc *scope) (foldStep, types.T
 }
 
 // element checks the subscript [i] of an Array of the type t. i is an
-// INT64, and counts from 1. A NULL i gives the element that has nothing.
+// INT64, and counts from 1. A NULL Array and a NULL i give NULL, before the
+// check of the range of i.
 func (b *binder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	i, err := b.compileAs(s.Y, sc, expect{t: types.Of(types.Int64)})
 	if err != nil {
@@ -68,13 +68,13 @@ func (b *binder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, type
 		return foldStep{}, types.Type{}, mismatch(s.Y.Pos(), fmt.Sprintf("the subscript of an Array has the type %s, and this subscript has the type %s", types.Int64, i.typ))
 	}
 	typ := t.Elem()
-	if i.typ.Nullable() || isNull(i.typ) {
+	if t.Nullable() || i.typ.Nullable() || isNull(i.typ) {
 		typ = orNone(typ)
 	}
 	at := s.At
 	return foldStep{y: i, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
-		if w.IsNull() {
-			return types.NullOf(typ), nil
+		if v.IsNull() || w.IsNull() {
+			return types.Null(), nil
 		}
 		elems := v.Elems()
 		if n := w.AsInt64(); n >= 1 && n <= int64(len(elems)) {
@@ -85,7 +85,7 @@ func (b *binder) element(t types.Type, s syntax.Step, sc *scope) (foldStep, type
 }
 
 // entry checks the key [k] of a Map of the type t. k has the type of the
-// keys. A missing key, and a NULL k, give the value that has nothing.
+// keys. A missing key, a NULL Map, and a NULL k give NULL.
 func (b *binder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.Type, error) {
 	// k is compared with the keys and is not stored, so a number keeps its
 	// own digits, as in a comparison.
@@ -98,13 +98,13 @@ func (b *binder) entry(t types.Type, s syntax.Step, sc *scope) (foldStep, types.
 	}
 	typ := orNone(t.Value())
 	return foldStep{y: k, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
-		if !w.IsNull() {
+		if !v.IsNull() && !w.IsNull() {
 			if i, ok := findKey(v, w); ok {
 				_, value := v.Entry(i)
 				return value, nil
 			}
 		}
-		return types.NullOf(typ), nil
+		return types.Null(), nil
 	}}, typ, nil
 }
 
@@ -136,8 +136,8 @@ func fieldRule(_ *binder, t types.Type, s syntax.Step, _ *scope) (foldStep, type
 
 // field returns the function that reads the field name from a value of the
 // type t, a Struct, and the type of the field. A field of a Nullable Struct
-// has the type that orNone gives, and a NULL Struct gives the field that
-// has nothing. The field of NULL alone is NULL alone. A name that the type
+// has the type that orNone gives, and a NULL Struct gives NULL. The field
+// of NULL alone is NULL alone. A name that the type
 // does not have fails with TYPE_MISMATCH: a field is a part of the type,
 // not an object of the catalog.
 func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, types.Type, error) {
@@ -160,7 +160,7 @@ func field(t types.Type, name *syntax.Ident) (func(types.Value) types.Value, typ
 		}
 		return func(v types.Value) types.Value {
 			if v.IsNull() {
-				return types.NullOf(typ)
+				return types.Null()
 			}
 			return v.Fields()[i]
 		}, typ, nil
@@ -221,11 +221,12 @@ func (scalars) MapKeys(functions.Signature) scalarKernel {
 	}
 }
 
-// The functions has, has_any, and has_all find a value in an Array as
-// IS NOT DISTINCT FROM does: a Struct whose field is NULL is the same as a
-// Struct with NULL in that field. So they give TRUE or FALSE, and never
-// UNKNOWN for the NULL fields of the elements. They return NULL only for a
-// NULL argument. Their arguments are checked as the operands of a
+// The functions has, has_any, and has_all find a value in an Array as the
+// operator = does: an element matches when = gives TRUE, and not when it
+// gives FALSE or UNKNOWN, such as for a Struct with a NULL field. So they
+// give TRUE or FALSE for two arrays and a value that are not NULL, and NOT
+// has(...) keeps the elements that a match leaves out. They return NULL
+// only for a NULL argument. Their arguments are checked as the operands of a
 // comparison: the argument of the lower rank first.
 
 // Has is the kernel of has(arr, x): whether the Array arr has the value x.
@@ -238,7 +239,7 @@ func (scalars) Has(functions.Signature) scalarKernel {
 			if err := env.Step(a.Len() + y.Len()); err != nil {
 				return types.Value{}, err
 			}
-			return types.BoolValue(slices.ContainsFunc(a.Elems(), func(v types.Value) bool { return types.Equal(v, y) })), nil
+			return types.BoolValue(slices.ContainsFunc(a.Elems(), func(v types.Value) bool { return types.Eq(v, y) == types.True })), nil
 		})
 	}
 }
@@ -323,8 +324,9 @@ func indexValues(vs []types.Value) valueIndex {
 	return valueIndex{values: vs, hashes: hashes}
 }
 
-// has reports whether the index has a value that types.Equal finds equal
-// to y. It counts each comparison in the account of env, and stops with its
+// has reports whether the index has a value that the operator = finds
+// equal to y: types.Eq gives TRUE. A value that Eq finds TRUE is also one
+// that types.Equal finds equal, so it has the hash of y. It counts each comparison in the account of env, and stops with its
 // error: values that have one hash, such as Structs that differ only in a
 // JSON field, which writes no hash of its content, make a long loop.
 func (ix valueIndex) has(y types.Value, env *Env) (bool, error) {
@@ -334,7 +336,7 @@ func (ix valueIndex) has(y types.Value, env *Env) (bool, error) {
 		if err := env.Work.Pass(y.Len()); err != nil {
 			return false, err
 		}
-		if types.Equal(ix.values[ix.hashes[i].at], y) {
+		if types.Eq(ix.values[ix.hashes[i].at], y) == types.True {
 			return true, nil
 		}
 	}

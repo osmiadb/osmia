@@ -89,6 +89,14 @@ var invalidTables = []struct {
 	{"the object ID 0", func(t *Table) { t.ID = 0 }},
 	{"a key version that this build does not know", func(t *Table) { t.KeyVersion = 2 }},
 	{"no key version", func(t *Table) { t.KeyVersion = 0 }},
+	{"a column of Nullable(Array(INT64))", func(t *Table) {
+		t.Columns[4].Type = typestest.Nullable(typestest.Must(types.ArrayOf(int64Type)))
+	}},
+	{"a field of Nullable(Map(STRING, INT64)) in a column", func(t *Table) {
+		m := typestest.Nullable(typestest.Must(types.MapOf(stringType, int64Type)))
+		t.Columns[4].Type = typestest.Must(types.StructOf([]types.Field{{Name: "m", ID: 1, Type: m}}))
+		t.Columns[4].MaxFieldID = 1
+	}},
 	{"a column with the ID 0", func(t *Table) { t.Columns[1].ID = 0 }},
 	{"a column ID above the highest column ID", func(t *Table) { t.MaxColumnID = 4 }},
 	{"two columns with one ID", func(t *Table) { t.Columns[2].ID = t.Columns[1].ID }},
@@ -311,7 +319,7 @@ func typed(t testing.TB, id ObjectID, columns ...types.Type) *Table {
 func TestEveryTypeDecodesToTheTypeThatWasEncoded(t *testing.T) {
 	r := rand.New(rand.NewPCG(0x63617467, 1))
 	for i := range 300 {
-		tbl := typed(t, ObjectID(5+i), typestest.Type(r, 4), typestest.Type(r, 4), typestest.Type(r, 1))
+		tbl := typed(t, ObjectID(5+i), typestest.ColumnType(r, 4), typestest.ColumnType(r, 4), typestest.ColumnType(r, 1))
 		value, err := EncodeDescriptor(tbl)
 		if err != nil {
 			t.Fatalf("EncodeDescriptor of the types %s, %s, %s: %v", tbl.Columns[1].Type, tbl.Columns[2].Type, tbl.Columns[3].Type, err)
@@ -380,17 +388,18 @@ func TestTheCatalogRefusesTheFieldIDsThatBreakTheRules(t *testing.T) {
 func TestDecodeDescriptorRefusesATypeThatIsNoTypeOfTheDB(t *testing.T) {
 	kind := func(k internalv1.TypeKind) *internalv1.ColumnType { return &internalv1.ColumnType{Kind: k} }
 	for name, typ := range map[string]*internalv1.ColumnType{
-		"an Array of no type":            kind(internalv1.TypeKind_TYPE_KIND_ARRAY),
-		"a Map with no key":              {Kind: internalv1.TypeKind_TYPE_KIND_MAP, Element: kind(internalv1.TypeKind_TYPE_KIND_INT64)},
-		"a Map of JSON keys":             {Kind: internalv1.TypeKind_TYPE_KIND_MAP, Key: kind(internalv1.TypeKind_TYPE_KIND_JSON), Element: kind(internalv1.TypeKind_TYPE_KIND_INT64)},
-		"an Array of Nullable(INT64)":    {Kind: internalv1.TypeKind_TYPE_KIND_ARRAY, Element: &internalv1.ColumnType{Kind: internalv1.TypeKind_TYPE_KIND_INT64, Nullable: true}},
-		"Nullable(Array(INT64))":         {Kind: internalv1.TypeKind_TYPE_KIND_ARRAY, Nullable: true, Element: kind(internalv1.TypeKind_TYPE_KIND_INT64)},
-		"a Struct of no field":           kind(internalv1.TypeKind_TYPE_KIND_STRUCT),
-		"a field of no type":             {Kind: internalv1.TypeKind_TYPE_KIND_STRUCT, Fields: []*internalv1.StructField{{Id: 1, Name: "a"}}},
-		"a field with an uppercase name": {Kind: internalv1.TypeKind_TYPE_KIND_STRUCT, Fields: []*internalv1.StructField{{Id: 1, Name: "A", Type: kind(internalv1.TypeKind_TYPE_KIND_INT64)}}},
-		"DECIMAL(0, 0)":                  kind(internalv1.TypeKind_TYPE_KIND_DECIMAL),
-		"DECIMAL(5, 6)":                  {Kind: internalv1.TypeKind_TYPE_KIND_DECIMAL, Precision: 5, Scale: 6},
-		"a kind that this build lacks":   kind(99),
+		"an Array of no type":                     kind(internalv1.TypeKind_TYPE_KIND_ARRAY),
+		"a Map with no key":                       {Kind: internalv1.TypeKind_TYPE_KIND_MAP, Element: kind(internalv1.TypeKind_TYPE_KIND_INT64)},
+		"a Map of JSON keys":                      {Kind: internalv1.TypeKind_TYPE_KIND_MAP, Key: kind(internalv1.TypeKind_TYPE_KIND_JSON), Element: kind(internalv1.TypeKind_TYPE_KIND_INT64)},
+		"an Array of Nullable(INT64)":             {Kind: internalv1.TypeKind_TYPE_KIND_ARRAY, Element: &internalv1.ColumnType{Kind: internalv1.TypeKind_TYPE_KIND_INT64, Nullable: true}},
+		"Nullable(Array(INT64))":                  {Kind: internalv1.TypeKind_TYPE_KIND_ARRAY, Nullable: true, Element: kind(internalv1.TypeKind_TYPE_KIND_INT64)},
+		"a field of Nullable(Map(STRING, INT64))": {Kind: internalv1.TypeKind_TYPE_KIND_STRUCT, Fields: []*internalv1.StructField{{Id: 1, Name: "m", Type: &internalv1.ColumnType{Kind: internalv1.TypeKind_TYPE_KIND_MAP, Nullable: true, Key: kind(internalv1.TypeKind_TYPE_KIND_STRING), Element: kind(internalv1.TypeKind_TYPE_KIND_INT64)}}}},
+		"a Struct of no field":                    kind(internalv1.TypeKind_TYPE_KIND_STRUCT),
+		"a field of no type":                      {Kind: internalv1.TypeKind_TYPE_KIND_STRUCT, Fields: []*internalv1.StructField{{Id: 1, Name: "a"}}},
+		"a field with an uppercase name":          {Kind: internalv1.TypeKind_TYPE_KIND_STRUCT, Fields: []*internalv1.StructField{{Id: 1, Name: "A", Type: kind(internalv1.TypeKind_TYPE_KIND_INT64)}}},
+		"DECIMAL(0, 0)":                           kind(internalv1.TypeKind_TYPE_KIND_DECIMAL),
+		"DECIMAL(5, 6)":                           {Kind: internalv1.TypeKind_TYPE_KIND_DECIMAL, Precision: 5, Scale: 6},
+		"a kind that this build lacks":            kind(99),
 	} {
 		msg := tableMessage(accounts(t, 5))
 		msg.Columns[1].Type = typ

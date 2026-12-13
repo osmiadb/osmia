@@ -100,15 +100,41 @@ func DecimalOf(precision, scale int) (Type, error) {
 }
 
 // CheckNullable returns nil when Nullable(inner) is a type. It returns
-// SQL_SYNTAX when inner is Nullable, an Array, or a Map: the DB has no such
-// type. An Array and a Map have no NULL: an empty one is the value that has
-// nothing.
+// SQL_SYNTAX when inner is Nullable: the DB has no such type.
+// Nullable(Array(T)) and Nullable(Map(K, V)) are types of expressions and
+// parameters; CheckStoredColumnType keeps them out of stored columns.
 func CheckNullable(inner Type) error {
-	switch {
-	case inner.nullable:
+	if inner.nullable {
 		return syntaxError("a Nullable type cannot hold a Nullable type")
-	case inner.kind == Array || inner.kind == Map:
-		return syntaxError("a Nullable type cannot hold an Array or a Map type; an empty Array or Map is the value that has nothing")
+	}
+	return nil
+}
+
+// CheckStoredColumnType returns nil when a column of a table can have the
+// type t. It returns INVALID_REQUEST when t, or the type of a field of a
+// Struct in t, is Nullable(Array(T)) or Nullable(Map(K, V)): a stored row
+// has one way to hold no elements, the empty Array or Map. It visits each
+// part of t once, and a type has at most MaxDepth levels.
+func CheckStoredColumnType(t Type) error {
+	// The other kinds have no part that holds a Struct.
+	//exhaustive:ignore
+	switch t.kind {
+	case Array:
+		if t.nullable {
+			return dberr.New(reasons.InvalidRequest, "a column and a field of a Struct in a column cannot be of the type Nullable(Array(T)); a stored Array holds no elements as the empty Array, and not as NULL")
+		}
+		return CheckStoredColumnType(*t.elem)
+	case Map:
+		if t.nullable {
+			return dberr.New(reasons.InvalidRequest, "a column and a field of a Struct in a column cannot be of the type Nullable(Map(K, V)); a stored Map holds no elements as the empty Map, and not as NULL")
+		}
+		return CheckStoredColumnType(*t.elem)
+	case Struct:
+		for _, f := range t.fields {
+			if err := CheckStoredColumnType(f.Type); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

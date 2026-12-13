@@ -33,22 +33,30 @@ func KeyType(r *rand.Rand, k types.Kind) types.Type {
 
 // Type returns a type from r with at most depth levels of Array, Map, and
 // Struct. About one of three types allows NULL, where the type can.
-func Type(r *rand.Rand, depth int) types.Type {
+func Type(r *rand.Rand, depth int) types.Type { return randomType(r, depth, false) }
+
+// ColumnType returns a type from r, as Type does, that a column can have:
+// no part of it is Nullable(Array(T)) or Nullable(Map(K, V)).
+func ColumnType(r *rand.Rand, depth int) types.Type { return randomType(r, depth, true) }
+
+// randomType returns a type from r, as Type does, and as ColumnType does
+// when column is true.
+func randomType(r *rand.Rand, depth int, column bool) types.Type {
 	var t types.Type
 	switch n := r.IntN(10); {
 	case depth > 0 && n == 0:
-		elem := Type(r, depth-1).NonNull()
+		elem := randomType(r, depth-1, column).NonNull()
 		for types.CheckElement(elem) != nil {
-			elem = Type(r, depth-1).NonNull()
+			elem = randomType(r, depth-1, column).NonNull()
 		}
 		t = Must(types.ArrayOf(elem))
 	case depth > 0 && n == 1:
 		key := KeyType(r, KeyKinds[r.IntN(len(KeyKinds))])
-		t = Must(types.MapOf(key, Type(r, depth-1).NonNull()))
+		t = Must(types.MapOf(key, randomType(r, depth-1, column).NonNull()))
 	case depth > 0 && n == 2:
 		fields := make([]types.Field, 1+r.IntN(3))
 		for i := range fields {
-			fields[i] = types.Field{Name: fmt.Sprintf("f%d", i), Type: Type(r, depth-1)}
+			fields[i] = types.Field{Name: fmt.Sprintf("f%d", i), Type: randomType(r, depth-1, column)}
 		}
 		t = Must(types.StructOf(fields))
 	default:
@@ -59,7 +67,7 @@ func Type(r *rand.Rand, depth int) types.Type {
 			t = KeyType(r, k)
 		}
 	}
-	if r.IntN(3) == 0 && types.CheckNullable(t) == nil {
+	if r.IntN(3) == 0 && types.CheckNullable(t) == nil && (!column || t.Kind() != types.Array && t.Kind() != types.Map) {
 		return Nullable(t)
 	}
 	return t

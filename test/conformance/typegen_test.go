@@ -134,8 +134,8 @@ func (t *sqlType) composite() bool {
 	return t.kind == kindArray || t.kind == kindMap || t.kind == kindStruct
 }
 
-// canBeNullable reports whether Nullable(t) is a type: Array and Map have
-// no NULL.
+// canBeNullable reports whether a column can be of Nullable(t): a column
+// of an Array or a Map holds no NULL.
 func (t *sqlType) canBeNullable() bool {
 	return !t.nullable && t.kind != kindArray && t.kind != kindMap
 }

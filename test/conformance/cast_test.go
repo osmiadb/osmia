@@ -129,9 +129,9 @@ var conversions = map[[2]string]conversion{
 	{"JSON", "INTERVAL"}:       {from: `JSON '"1 day 2 hours"'`, want: intervalValue(93600, 0), typ: "Nullable(INTERVAL)"},
 	// JSON to an Array, a Struct, and a Map with STRING keys, and an Array, a
 	// Struct, and a Map with STRING keys to JSON.
-	{"JSON", "Array(INT64)"}:       {from: `JSON '[1, 2.0, 3e0]'`, want: arrayValue(int64Value(1), int64Value(2), int64Value(3))},
+	{"JSON", "Array(INT64)"}:       {from: `JSON '[1, 2.0, 3e0]'`, want: arrayValue(int64Value(1), int64Value(2), int64Value(3)), typ: "Nullable(Array(INT64))"},
 	{"JSON", "Struct(a INT64)"}:    {want: structValue(int64Value(1))},
-	{"JSON", "Map(STRING, INT64)"}: {from: `JSON '{"b": 2, "a": 1}'`, want: mapValue(stringValue("a"), int64Value(1), stringValue("b"), int64Value(2))},
+	{"JSON", "Map(STRING, INT64)"}: {from: `JSON '{"b": 2, "a": 1}'`, want: mapValue(stringValue("a"), int64Value(1), stringValue("b"), int64Value(2)), typ: "Nullable(Map(STRING, INT64))"},
 	{"Array(INT64)", "JSON"}:       {from: "ARRAY[1, -2]", want: jsonValue(`[1,-2]`)},
 	{"Struct(a INT64)", "JSON"}:    {want: jsonValue(`{"a":1}`)},
 	{"Map(STRING, INT64)", "JSON"}: {from: "MAP['b' => 2, 'a' => 1]", want: jsonValue(`{"a":1,"b":2}`)},
@@ -197,9 +197,9 @@ func TestCastOfEveryPairOfTypes(t *testing.T) {
 // A CAST of a value that its rule does not convert fails with the reason
 // of the rule: VALUE_OUT_OF_RANGE for a value that the type does not hold,
 // and INVALID_VALUE for a text or a value of JSON that is not of the type.
-// A CAST of NULL is the NULL of its type, and the empty value of an Array
-// and a Map, and so is a CAST of the null of JSON to a type other than
-// STRING, BYTES, JSON, and a Struct. A CAST to a TIMESTAMP with a time zone
+// A CAST of NULL is the NULL of its type, also of an Array and a Map, and
+// so is a CAST of the null of JSON to a type other than STRING, BYTES, JSON,
+// and a Struct. A CAST to a TIMESTAMP with a time zone
 // gives the value that time zone.
 func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 	parallel(t)
@@ -282,20 +282,20 @@ func TestCastOfAValueFollowsTheRuleOfItsPair(t *testing.T) {
 				"CAST(JSON '{\"a\": 1}'->'b' AS Array(STRING)) AS jma, CAST(JSON '{\"a\": 1}'->'b' AS DATE) AS jmd, CAST(JSON 'null' AS STRING) AS jns",
 				nil,
 				[]*osmiav1.Column{
-					{Name: "i", Type: "Nullable(INT64)"}, {Name: "s", Type: "Nullable(Struct(a INT64))"}, {Name: "a", Type: "Array(STRING)"}, {Name: "m", Type: "Map(STRING, INT64)"},
+					{Name: "i", Type: "Nullable(INT64)"}, {Name: "s", Type: "Nullable(Struct(a INT64))"}, {Name: "a", Type: "Nullable(Array(STRING))"}, {Name: "m", Type: "Nullable(Map(STRING, INT64))"},
 					{Name: "e", Type: "Array(DATE)"}, {Name: "em", Type: "Map(UUID, JSON)"}, {Name: "p", Type: "Struct(a UINT64, b STRING)"},
 					{Name: "z", Type: "TIMESTAMP"}, {Name: "zt", Type: "TIMESTAMP"}, {Name: "sz", Type: "STRING"}, {Name: "sf", Type: "STRING"},
 					{Name: "js", Type: "Struct(t TIMESTAMP, b BYTES, n Nullable(STRING), j Nullable(JSON))"}, {Name: "ja", Type: "JSON"},
-					{Name: "jn", Type: "Nullable(INT64)"}, {Name: "jna", Type: "Array(STRING)"}, {Name: "jnm", Type: "Map(STRING, INT64)"},
-					{Name: "jma", Type: "Array(STRING)"}, {Name: "jmd", Type: "Nullable(DATE)"}, {Name: "jns", Type: "STRING"},
+					{Name: "jn", Type: "Nullable(INT64)"}, {Name: "jna", Type: "Nullable(Array(STRING))"}, {Name: "jnm", Type: "Nullable(Map(STRING, INT64))"},
+					{Name: "jma", Type: "Nullable(Array(STRING))"}, {Name: "jmd", Type: "Nullable(DATE)"}, {Name: "jns", Type: "STRING"},
 				},
 				[]*osmiav1.Row{values(
-					nullValue(), nullValue(), arrayValue(), mapValue(),
+					nullValue(), nullValue(), nullValue(), nullValue(),
 					arrayValue(), mapValue(), structValue(uint64Value(1), stringValue("x")),
 					timestampValue(castInstant, 0), timestampValue(castInstant-9*3600, 0), stringValue("2026-01-15T00:00:00.000000Z"), stringValue("0001-01-01T00:00:00.000000Z"),
 					structValue(timestampValue(castInstant, 0), bytesValue(0x00, 0xff), nullValue(), nullValue()),
 					jsonValue(`[{"b":"AP8=","t":"2026-01-15T00:00:00.000000Z"}]`),
-					nullValue(), arrayValue(), mapValue(), arrayValue(), nullValue(), stringValue("null"),
+					nullValue(), nullValue(), nullValue(), nullValue(), nullValue(), stringValue("null"),
 				)},
 				true)
 		},

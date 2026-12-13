@@ -173,7 +173,7 @@ func (ev *evaluator) aggregate(e *syntax.Call) (outcome, error) {
 		}
 		out = percentileOf(vs, p)
 	case "min", "max":
-		out = give(nullOf(t), orNull(t))
+		out = give(NullValue(), orNull(t))
 		for _, v := range vs {
 			if out.v.isNull() {
 				out.v = v

@@ -82,6 +82,9 @@ func (b *binder) addColumn(s *syntax.AlterTable, a *AlterTable) error {
 	if err != nil {
 		return err
 	}
+	if err := types.CheckStoredColumnType(typ); err != nil {
+		return err
+	}
 	if _, err := def.AddColumn(name, typ); err != nil {
 		return err
 	}

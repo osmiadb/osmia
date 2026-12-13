@@ -179,6 +179,19 @@ func TestTheModelGivesWhatTheRulesOfTheExpressionsSay(t *testing.T) {
 		{"has_any(a, ARRAY[9])", nil, `[{"bool":false}]`},
 		{"has_all(a, ARRAY[1, 3])", nil, `[{"bool":true}]`},
 		{"length(a)", nil, `[{"int64":3}]`},
+		// An Array that an expression gives can be NULL: CASE without ELSE,
+		// NULLIF, and the field of a NULL Struct. A subscript, has, and
+		// length of it give NULL, and a subscript gives it before the
+		// check of the range.
+		{"CASE WHEN i = 0 THEN a END", nil, `[{"null":true}]`},
+		{"NULLIF(a, ARRAY[1, 2, 3])", nil, `[{"null":true}]`},
+		{"(CASE WHEN i = 0 THEN a END)[9]", nil, `[{"null":true}]`},
+		{"has(CASE WHEN i = 0 THEN a END, 2)", nil, `[{"null":true}]`},
+		{"NOT has(NULLIF(a, ARRAY[1, 2, 3]), 2)", nil, `[{"null":true}]`},
+		{"has_any(CASE WHEN i = 0 THEN a END, ARRAY[1])", nil, `[{"null":true}]`},
+		{"length(CASE WHEN i = 0 THEN a END)", nil, `[{"null":true}]`},
+		{"NULLIF(a, ARRAY[1])", nil, `[{"array":[{"int64":1},{"int64":2},{"int64":3}]}]`},
+		{"COALESCE(CASE WHEN i = 0 THEN a END, ARRAY[5])", nil, `[{"array":[{"int64":5}]}]`},
 		// Strings.
 		{"substring('abc', 2)", nil, `[{"string":"bc"}]`},
 		{"substring('abc', 0)", nil, "error INVALID_VALUE"},
@@ -406,4 +419,39 @@ func testTable(t *testing.T, create string) *catalog.Table {
 		}
 	}
 	return tbl
+}
+
+// CASE without ELSE and NULLIF give NULL, so their type is Nullable, also
+// for an Array, which the column of the operand does not allow to be NULL.
+// CASE with ELSE keeps the type of its branches.
+func TestCaseWithoutElseAndNullifHaveANullableType(t *testing.T) {
+	tbl := exTestTable(t)
+	for _, tc := range []struct {
+		expr     string
+		nullable bool
+	}{
+		{"CASE WHEN i = 0 THEN a END", true},
+		{"CASE WHEN i = 7 THEN a END", true},
+		{"CASE i WHEN 0 THEN a END", true},
+		{"NULLIF(a, ARRAY[1, 2, 3])", true},
+		{"NULLIF(a, ARRAY[1])", true},
+		{"NULLIF(k, 7)", true},
+		{"CASE WHEN i = 0 THEN k END", true},
+		{"CASE WHEN i = 0 THEN a ELSE ARRAY[5] END", false},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			p, perr := syntax.Parse("SELECT " + tc.expr + " FROM ex")
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			ev := evaluator{frame: (*frame)(nil).one(tbl, exTable, exTestRow()), ids: anyVolatile{}}
+			o, err := ev.eval(p.Statement.(*syntax.Query).Selects[0].Items[0].Expr, types.Type{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.t.Nullable() != tc.nullable {
+				t.Errorf("the model gives the type %s, want one that allows NULL: %v", o.t, tc.nullable)
+			}
+		})
+	}
 }

@@ -23,6 +23,7 @@ package ddl
 import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // Txn is the transaction through which a statement reads and writes the
@@ -102,6 +103,9 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 	if err != nil {
 		return err
 	}
+	if err := checkColumnTypes(t); err != nil {
+		return err
+	}
 	if err := putDefinition(tx, t, full); err != nil {
 		return err
 	}
@@ -110,6 +114,19 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 		return err
 	}
 	return addTableTypeUsers(tx, t, full)
+}
+
+// checkColumnTypes fails with INVALID_REQUEST when a column of t has a type
+// that no column can have, as types.CheckStoredColumnType says. The
+// encoding of a descriptor refuses such a type too, but without the reason,
+// because a stored descriptor with it is broken data.
+func checkColumnTypes(t *catalog.Table) error {
+	for _, c := range t.Columns {
+		if err := types.CheckStoredColumnType(c.Type); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // putDefinition writes d, the definition of the object name, which a

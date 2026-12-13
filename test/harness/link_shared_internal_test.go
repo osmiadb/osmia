@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
@@ -17,6 +18,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -2123,5 +2125,35 @@ func TestSharedFloorOfACommitAcrossARename(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// ADD COLUMN and SET DATA TYPE of a type that no column can have,
+// Nullable(Array) or Nullable(Map) or a Struct with a field of such a type,
+// fail with INVALID_REQUEST in the model of the shape of a table.
+func TestTableShapeRefusesATypeThatNoColumnCanHave(t *testing.T) {
+	for _, sql := range []string{
+		"ALTER TABLE t ADD COLUMN c Nullable(Array(INT64))",
+		"ALTER TABLE t ADD COLUMN c Nullable(Map(STRING, INT64))",
+		"ALTER TABLE t ADD COLUMN c Struct(x Nullable(Array(INT64)))",
+		"ALTER TABLE t ALTER COLUMN a SET DATA TYPE Nullable(Array(INT64))",
+		"ALTER TABLE t ALTER COLUMN a SET DATA TYPE Nullable(Map(STRING, INT64))",
+	} {
+		sh := &tableShape{
+			columns: []shapeColumn{
+				{id: 1, name: "id", typ: sigOf(types.Of(types.Int64))},
+				{id: 2, name: "a", typ: sigOf(typestest.Must(types.ArrayOf(types.Of(types.Int64))))},
+			},
+			pk:        []catalog.ColumnID{1},
+			maxColumn: 2,
+		}
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		err := sh.alter(p.Statement.(*syntax.AlterTable), alterOrigin, nil, nil)
+		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
+			t.Errorf("%s: the model gives %v, want INVALID_REQUEST", sql, err)
+		}
 	}
 }

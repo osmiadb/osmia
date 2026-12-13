@@ -208,6 +208,21 @@ func TestSetDataTypeKeepsTheColumnsThatHoldNoNull(t *testing.T) {
 	}
 }
 
+// A column and a field of a Struct in a column do not come to be of
+// Nullable(Array(T)) or Nullable(Map(K, V)): SET DATA TYPE fails with
+// INVALID_REQUEST.
+func TestSetDataTypeKeepsTheCollectionsOfAColumnWithoutNull(t *testing.T) {
+	c := newDDL(t, "CREATE TABLE t (id INT64, xs Array(INT64), m Map(STRING, INT64), s Nullable(Struct(a Array(INT64))), PRIMARY KEY (id))")
+	for _, sql := range []string{
+		"ALTER TABLE t ALTER COLUMN xs SET DATA TYPE Nullable(Array(INT64))",
+		"ALTER TABLE t ALTER COLUMN m SET DATA TYPE Nullable(Map(STRING, INT64))",
+		"ALTER TABLE t ALTER COLUMN s SET DATA TYPE Nullable(Struct(a Nullable(Array(INT64))))",
+	} {
+		_, err := c.alter(t, sql)
+		failsWith(t, sql, err, reasons.InvalidRequest, nil)
+	}
+}
+
 // The column of the primary key that a LINK points to keeps its type: a
 // change fails with DEPENDENTS_EXIST that names the LINK.
 func TestSetDataTypeKeepsTheKeyThatALinkPointsTo(t *testing.T) {
@@ -331,6 +346,8 @@ func TestTheFieldActionsKeepTheRulesOfTheFields(t *testing.T) {
 		{"ALTER TABLE t ALTER COLUMN full RENAME FIELD f0 TO f1", reasons.InvalidRequest},
 		{"ALTER TABLE t ALTER COLUMN s RENAME FIELD a TO \"A\"", reasons.InvalidValue},
 		{"START JOB ALTER TABLE t ALTER COLUMN s ADD FIELD b Nullable(INT64)", reasons.InvalidRequest},
+		{"ALTER TABLE t ALTER COLUMN s ADD FIELD arr Nullable(Array(INT64))", reasons.InvalidRequest},
+		{"ALTER TABLE t ALTER COLUMN s ADD FIELD st Nullable(Struct(m Nullable(Map(STRING, INT64))))", reasons.InvalidRequest},
 	} {
 		_, err := c.alter(t, tc.sql)
 		failsWith(t, tc.sql, err, tc.want, nil)

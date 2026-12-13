@@ -56,7 +56,7 @@ func (g *Gen) nullableColumn(sc *scope, t *typ) (ref, bool) {
 	var levels []int
 	for s := sc; s != nil; s = s.outer {
 		for _, c := range s.cols {
-			if !c.t.null || !c.t.holdsNull() {
+			if !c.t.null {
 				continue
 			}
 			if t != nil && c.t.base() != t.base() {
@@ -206,9 +206,9 @@ func (g *Gen) multiColScalarSubquery(sc *scope, st *typ) (string, bool) {
 	for _, f := range st.fields {
 		itFeats := g.captureFeatures(func() {
 			e := g.expr(sub.sc, f.t, 1)
-			if f.t.null && f.t.holdsNull() {
+			if f.t.null {
 				e = "CASE WHEN TRUE THEN " + e + " ELSE CAST(NULL AS " + f.t.base() + ") END"
-			} else if f.t.holdsNull() {
+			} else {
 				e = "COALESCE(" + e + ", " + g.value(f.t) + ")"
 			}
 			sub.items = append(sub.items, item{text: e, alias: f.name, t: f.t})
@@ -235,7 +235,7 @@ func (g *Gen) general(sc *scope, t *typ, depth int) (string, bool) {
 		if g.r.IntN(3) == 0 {
 			s += " WHEN " + g.pred(sc, depth) + " THEN " + g.expr(sc, t, depth)
 		}
-		if !t.holdsNull() || g.r.IntN(3) > 0 {
+		if g.r.IntN(3) > 0 {
 			s += " ELSE " + g.expr(sc, t, depth)
 		}
 		return s + " END", true
@@ -245,16 +245,13 @@ func (g *Gen) general(sc *scope, t *typ, depth int) (string, bool) {
 		for range 1 + g.r.IntN(2) {
 			s += " WHEN " + paren(g.expr(sc, u, depth)) + " THEN " + paren(g.expr(sc, t, depth))
 		}
-		if !t.holdsNull() || g.r.IntN(3) > 0 {
+		if g.r.IntN(3) > 0 {
 			s += " ELSE " + paren(g.expr(sc, t, depth))
 		}
 		return s + " END", true
 	case 2:
 		return "COALESCE(" + g.expr(sc, t, depth) + ", " + g.expr(sc, t, depth) + ")", true
 	case 3:
-		if !t.holdsNull() {
-			return "", false
-		}
 		return "NULLIF(" + g.expr(sc, t, depth) + ", " + g.expr(sc, t, depth) + ")", true
 	case 4:
 		// Guarded non_null(c) inside CASE short-circuit.
@@ -511,18 +508,46 @@ func (g *Gen) derived(sc *scope, t *typ, depth int) (string, bool) {
 // one2 returns one of the types ts.
 func (g *Gen) one2(ts ...*typ) *typ { return ts[g.r.IntN(len(ts))] }
 
+// hasArrayType returns the type of an Array of has, has_any, or has_all:
+// of scalars, or of Structs whose field b is NULL at times, so that = of
+// two elements is UNKNOWN and the element does not match.
+func (g *Gen) hasArrayType() *typ {
+	a := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType, recordsType)
+	if a == recordsType {
+		g.mark("has_struct_elem")
+	}
+	return a
+}
+
 // linkPred returns a cross-link predicate over a LINK path in sc, exercising
-// equality, range, IS NULL, and NOT over single-hop, multi-hop, and composite
-// partial-NULL links.
+// equality, range, IS NULL, NOT, and NOT has of an Array over single-hop,
+// multi-hop, and composite partial-NULL links.
 func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
-	var linkRefs []ref
+	byKind := map[linkPathKind][]ref{}
+	var kinds []linkPathKind
 	for _, c := range sc.cols {
-		if c.isLink && c.t.holdsNull() {
-			linkRefs = append(linkRefs, c)
+		if c.isLink {
+			if _, ok := byKind[c.linkKind]; !ok {
+				kinds = append(kinds, c.linkKind)
+			}
+			byKind[c.linkKind] = append(byKind[c.linkKind], c)
 		}
 	}
-	if len(linkRefs) == 0 {
+	if len(kinds) == 0 {
 		return "", false
+	}
+	// The multi-hop paths and the Arrays are few among the paths, so the
+	// choice takes the kind of the path first, and a Nullable Array more
+	// often than its share.
+	linkRefs := byKind[pick(g, kinds)]
+	var nullArrays []ref
+	for _, c := range linkRefs {
+		if c.t.kind == kindArray && c.t.null {
+			nullArrays = append(nullArrays, c)
+		}
+	}
+	if len(nullArrays) > 0 && g.r.IntN(4) == 0 {
+		linkRefs = nullArrays
 	}
 	r := pick(g, linkRefs)
 	g.hasLink = true
@@ -538,6 +563,14 @@ func (g *Gen) linkPred(sc *scope, depth int) (string, bool) {
 		case linkPathMultiHop:
 			g.mark("cross_link_where_multihop")
 		}
+	}
+	if r.t.kind == kindArray && r.t.null && g.r.IntN(2) == 0 {
+		// A Nullable link gives a NULL Array, and has of it is NULL, so
+		// NOT has passes no row whose link has no target.
+		if g.inWhere {
+			g.mark("not_has_nullable_link_array")
+		}
+		return "NOT has(" + r.text + ", " + paren(g.value(r.t.elem)) + ")", true
 	}
 	switch g.r.IntN(4) {
 	case 0:
@@ -657,10 +690,10 @@ func (g *Gen) pred(sc *scope, depth int) string {
 		case n < 22:
 			switch g.r.IntN(5) {
 			case 0:
-				a := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType)
+				a := g.hasArrayType()
 				return "has(" + g.expr(sc, a, depth) + ", " + g.expr(sc, a.elem, depth) + ")"
 			case 1:
-				a := g.one2(int64sType, stringsType, nomInt64sType, nomStringsType)
+				a := g.hasArrayType()
 				return g.one("has_any(", "has_all(") + g.expr(sc, a, depth) + ", " + g.expr(sc, a, depth) + ")"
 			case 2:
 				return "json_exists(" + g.expr(sc, jsonType, depth) + ", " + g.of(jsonPaths) + ")"

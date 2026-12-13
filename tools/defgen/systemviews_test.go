@@ -168,7 +168,10 @@ func TestRejectsABrokenListOfSystemViews(t *testing.T) {
 		},
 		{
 			name: "a Nullable column of a type that Nullable cannot hold",
-			edit: edit(systemViewsPath, memberOf, memberOf+` nullable: true`),
+			edit: func(t *testing.T, dir string) {
+				replace(t, dir, sqlTypesPath, "  index_note: \"multi-valued\"\n  nullable: true\n", "  index_note: \"multi-valued\"\n")
+				replace(t, dir, systemViewsPath, memberOf, memberOf+` nullable: true`)
+			},
 			want: "defs/systemviews.txtpb: view 23: system.roles: column 3: member_of is a Nullable Array, but Nullable cannot hold Array",
 		},
 		{

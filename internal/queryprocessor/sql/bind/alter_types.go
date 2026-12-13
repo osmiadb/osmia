@@ -141,6 +141,9 @@ func (b *binder) setDataType(s *syntax.AlterTable, a *AlterTable) error {
 	if err != nil {
 		return err
 	}
+	if err := types.CheckStoredColumnType(to); err != nil {
+		return err
+	}
 	c, err := changeOf(col, to, a.Full)
 	if err != nil {
 		return err
@@ -350,6 +353,9 @@ func (b *binder) alterField(s *syntax.AlterTable, a *AlterTable) error {
 	case syntax.AlterAddField:
 		typ, err := b.bindColumnType(s.Type)
 		if err != nil {
+			return err
+		}
+		if err := types.CheckStoredColumnType(typ); err != nil {
 			return err
 		}
 		to, last, err := col.Type.AddStructField(path, typ, col.MaxFieldID)

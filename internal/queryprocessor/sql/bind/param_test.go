@@ -164,10 +164,10 @@ func paramCases() []paramCase {
 		{"SELECT ARRAY[$p1, 1] AS v", []wantParam{{typ: "Nullable(INT64)"}}},
 		{"SELECT MAP[$p1 => 1, 'a' => $p2] AS v", []wantParam{{typ: "Nullable(STRING)"}, {typ: "Nullable(INT64)"}}},
 		{"SELECT has(tags, $p1) AS v FROM t", []wantParam{{typ: "Nullable(STRING)"}}},
-		{"SELECT has($p1, 'a') AS v", []wantParam{{typ: "Array(STRING)"}}},
-		{"SELECT has_any(tags, $p1) AS v FROM t", []wantParam{{typ: "Array(STRING)"}}},
-		{"SELECT has_any($p1, tags) AS v FROM t", []wantParam{{typ: "Array(STRING)"}}},
-		{"SELECT has_all($p1, ARRAY[1]) AS v", []wantParam{{typ: "Array(INT64)"}}},
+		{"SELECT has($p1, 'a') AS v", []wantParam{{typ: "Nullable(Array(STRING))"}}},
+		{"SELECT has_any(tags, $p1) AS v FROM t", []wantParam{{typ: "Nullable(Array(STRING))"}}},
+		{"SELECT has_any($p1, tags) AS v FROM t", []wantParam{{typ: "Nullable(Array(STRING))"}}},
+		{"SELECT has_all($p1, ARRAY[1]) AS v", []wantParam{{typ: "Nullable(Array(INT64))"}}},
 		{"SELECT map_contains_key(m, $p1) AS v FROM t", []wantParam{{typ: "Nullable(STRING)"}}},
 		{"SELECT m[$p1] AS v FROM t", []wantParam{{typ: "Nullable(STRING)"}}},
 		{"SELECT tags[$p1] AS v FROM t", []wantParam{{typ: "Nullable(INT64)"}}},
@@ -195,8 +195,8 @@ func paramCases() []paramCase {
 		{"INSERT INTO t (id, d, tags, m) VALUES ($p1, $p2, $p3, $p4)", []wantParam{
 			{typ: "Nullable(INT64)"},
 			{typ: "Nullable(DECIMAL(10, 2))", anyDecimal: false},
-			{typ: "Array(STRING)"},
-			{typ: "Map(STRING, INT64)"},
+			{typ: "Nullable(Array(STRING))"},
+			{typ: "Nullable(Map(STRING, INT64))"},
 		}},
 		{"INSERT INTO t (id, s) SELECT $p1, $p2", []wantParam{{typ: "Nullable(INT64)"}, {typ: "Nullable(STRING)"}}},
 		{"UPDATE t SET d = $p1, s = $p2 WHERE id = $p3", []wantParam{
@@ -222,8 +222,7 @@ func paramCases() []paramCase {
 
 // Static parameter inference resolves parameters bidirectionally from
 // columns, literals, operators, functions, UNION branches, subqueries, and
-// statement clauses, giving Nullable(T) for non-Array/Map types and T for
-// Array/Map types.
+// statement clauses, giving Nullable(T) for every type T.
 func TestStaticParameterInferenceContexts(t *testing.T) {
 	cat := paramCatalog(t)
 

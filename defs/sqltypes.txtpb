@@ -156,6 +156,7 @@ types {
   equality: true
   index: true
   index_note: "multi-valued"
+  nullable: true
   literals: "ARRAY['a', 'b']"
   value_field: "array_value"
   value_note: "`repeated Value`"
@@ -175,6 +176,7 @@ types {
   forms: "Map(K, V)"
   description: "A mapping from keys to values, in the order of the keys"
   equality: true
+  nullable: true
   literals: "MAP['color' => 'red']"
   value_field: "map_value"
   value_note: "`repeated MapEntry`. A `MapEntry` has the `Value`s `key` and `value`"

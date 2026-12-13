@@ -247,6 +247,11 @@ func (t *Table) validate() error {
 		case !c.Type.Complete():
 			return fmt.Errorf("the column %q of the table %d has no type", c.Name, t.ID)
 		}
+		if err := types.CheckStoredColumnType(c.Type); err != nil {
+			// A descriptor with such a column is broken data, a defect, so
+			// the error keeps the message and drops the reason.
+			return fmt.Errorf("the column %q of the table %d: %s", c.Name, t.ID, err.Error())
+		}
 		if err := checkFieldIDs(c.Type, c.MaxFieldID, map[types.FieldID]bool{}); err != nil {
 			return fmt.Errorf("the column %q of the table %d: %w", c.Name, t.ID, err)
 		}

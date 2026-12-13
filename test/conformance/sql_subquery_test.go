@@ -61,11 +61,13 @@ func TestASubqueryGivesTheValuesOfItsQueryForEachRow(t *testing.T) {
 					sql: `SELECT o.id, (SELECT l.tags FROM lines AS l WHERE l.order_id = o.id AND l.n = 1) AS tags,
 						(SELECT l.attrs FROM lines AS l WHERE l.order_id = o.id AND l.n = 1) AS attrs,
 						(SELECT l.note FROM lines AS l WHERE l.order_id = o.id AND l.n = 2) AS note FROM orders AS o ORDER BY o.id`,
-					columns: cols("id", "INT64", "tags", "Array(STRING)", "attrs", "Map(STRING, INT64)", "note", "Nullable(STRING)"),
+					columns: cols("id", "INT64", "tags", "Nullable(Array(STRING))", "attrs", "Nullable(Map(STRING, INT64))", "note", "Nullable(STRING)"),
+					// A subquery of no row gives NULL, also for an Array and a
+					// Map, and a row with an empty Map gives the empty Map.
 					want: []*osmiav1.Row{
 						values(i(1), arrayValue(str("a")), mapValue(str("k"), i(1)), str("x")),
 						values(i(2), arrayValue(str("b"), str("c")), mapValue(), null),
-						values(i(3), arrayValue(), mapValue(), null),
+						values(i(3), null, null, null),
 					},
 					ordered: true,
 				},

@@ -1129,7 +1129,7 @@ func (ev *evaluator) scalar(q *syntax.Query) (outcome, error) {
 		switch {
 		case !r.ok:
 		case len(r.rows) == 0:
-			out.v, out.ok = nullOf(t), true
+			out.v, out.ok = NullValue(), true
 		case len(r.rows) == 1:
 			out.v, out.ok = r.rows[0][0], true
 		default:

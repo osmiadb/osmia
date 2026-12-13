@@ -136,6 +136,10 @@ func init() {
 		plain(func(g *exprGen, d int) string { return "(" + g.expr(gDate, d-1) + " - " + g.expr(gDate, d-1) + ")" }),
 		plain(func(g *exprGen, d int) string { return g.expr(gArr, d-1) + "[" + g.expr(gInt, 0) + "]" }),
 	}, conditional(gInt, intLit)...)
+	// CASE without ELSE, NULLIF, and the fields of the Nullable Struct st
+	// give a NULL Array. The model has no CASE <Array> WHEN, the form at 2.
+	arrLit := func(g *exprGen) string { return []string{"ARRAY[1, 2]", "ARRAY[-1]", "ARRAY[0, 0, 3]"}[g.r.IntN(3)] }
+	exprForms[gArr] = slices.Delete(conditional(gArr, arrLit), 2, 3)
 	exprForms[gUint] = append([]exprForm{
 		binop(gUint, "+"), binop(gUint, "*"), binop(gUint, "/"), binop(gUint, "%"),
 		litop(gUint, "-", uintLit), litop(gUint, "+", uintLit), call("abs", gUint),

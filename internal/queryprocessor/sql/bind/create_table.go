@@ -107,6 +107,9 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		if err != nil {
 			return nil, err
 		}
+		if err := types.CheckStoredColumnType(typ); err != nil {
+			return nil, err
+		}
 		if _, dup := t.ColumnIndexByName(c.Name.Name); dup {
 			column := full + "." + c.Name.Name
 			//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows

@@ -3,6 +3,7 @@ package harness
 import (
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"unicode"
 
@@ -172,8 +173,9 @@ func coalesceFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, err
 	return out, nil
 }
 
-// nullifFunc is NULLIF(a, b): NULL when a = b is TRUE, and a otherwise. A
-// NULL a decides the result, so b is not needed then.
+// nullifFunc is NULLIF(a, b): NULL when a = b is TRUE, and a otherwise, of
+// the Nullable type of a and b. A NULL a decides the result, so b is not
+// needed then.
 func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) != 2 {
 		return outcome{}, notRunForm("NULLIF with %d arguments", len(args))
@@ -182,28 +184,38 @@ func nullifFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error
 	if err != nil {
 		return outcome{}, err
 	}
-	if !t.Kind().Ordered() && t.Kind() != 0 {
+	array := t.Kind() == types.Array && t.Elem().Kind().Ordered()
+	if !t.Kind().Ordered() && t.Kind() != 0 && !array {
 		return outcome{}, notRunForm("NULLIF of %s", t)
 	}
+	rt := orNull(t)
 	a, b := xs[0], xs[1]
 	switch {
 	case !a.ok:
-		return outcome{t: t, fails: a.fails}, nil
+		return outcome{t: rt, fails: a.fails}, nil
 	case a.v.isNull():
-		return a.then(b.then(give(NullValue(), t))), nil
+		return a.then(b.then(give(NullValue(), rt))), nil
 	case !b.ok:
-		return outcome{t: t, fails: a.fails | b.fails}, nil
+		return outcome{t: rt, fails: a.fails | b.fails}, nil
 	case b.v.isNull():
-		return conform(a.then(b.then(give(a.v, t))), t)
+		return conform(a.then(b.then(give(a.v, rt))), rt)
+	}
+	if array {
+		// The elements of an Array are not NULL, so = is TRUE when the
+		// Arrays are the same.
+		if sameValue(a.v, b.v) {
+			return a.then(b.then(give(NullValue(), rt))), nil
+		}
+		return a.then(b.then(give(a.v, rt))), nil
 	}
 	c, err := compareValues(a.v, b.v)
 	if err != nil {
 		return outcome{}, err
 	}
 	if c == 0 {
-		return a.then(b.then(give(NullValue(), t))), nil
+		return a.then(b.then(give(NullValue(), rt))), nil
 	}
-	return conform(a.then(b.then(give(a.v, t))), t)
+	return conform(a.then(b.then(give(a.v, rt))), rt)
 }
 
 // nonNullFunc is non_null(x): removes Nullable from x, failing with
@@ -224,8 +236,8 @@ func nonNullFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, erro
 	return x.then(give(x.v, nt)), nil
 }
 
-// hasFunc is has(arr, x): whether an element of arr is x, as IS NOT
-// DISTINCT FROM compares them. A literal x takes the type of the elements.
+// hasFunc is has(arr, x): whether an element of arr is x, as = compares
+// them: an element matches when = is TRUE. A literal x takes the type of the elements.
 func hasFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	if len(args) != 2 {
 		return outcome{}, notRunForm("has with %d arguments", len(args))
@@ -243,7 +255,7 @@ func hasFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 	}
 	return strict(boolType, NullValue(), []outcome{arr, x}, func(vs []Value) outcome {
 		for _, e := range *vs[0].Array {
-			if sameValue(e, vs[1]) {
+			if eqTrue(e, vs[1]) {
 				return give(BoolValue(true), boolType)
 			}
 		}
@@ -252,8 +264,7 @@ func hasFunc(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
 }
 
 // hasSetFunc returns the model of has_any(a, b), or of has_all(a, b) with
-// all: whether a has an element of b, or each of them, as IS NOT DISTINCT
-// FROM compares them. has_any of an empty b is FALSE, and has_all of an
+// all: whether a has an element of b, or each of them, as = compares them. has_any of an empty b is FALSE, and has_all of an
 // empty b is TRUE. A literal Array takes the type of the other.
 func hasSetFunc(all bool) exprFunc {
 	return func(ev *evaluator, args []syntax.Expr, _ types.Type) (outcome, error) {
@@ -281,7 +292,7 @@ func hasSetFunc(all bool) exprFunc {
 			for _, x := range *vs[1].Array {
 				found := false
 				for _, e := range *vs[0].Array {
-					found = found || sameValue(e, x)
+					found = found || eqTrue(e, x)
 				}
 				if found != all {
 					return give(BoolValue(found), boolType)
@@ -320,4 +331,28 @@ func volatileFunc(kind types.Kind) exprFunc {
 		}
 		return give(ids.next(kind), types.Of(kind)), nil
 	}
+}
+
+// eqTrue reports whether a = b is TRUE: the values are the same, and no
+// part of them is NULL, which makes = UNKNOWN or FALSE.
+func eqTrue(a, b Value) bool { return sameValue(a, b) && !holdsNull(a) }
+
+// holdsNull reports whether v is NULL, or has NULL in a field of a Struct,
+// an element of an Array, or a key or a value of a Map.
+func holdsNull(v Value) bool {
+	switch {
+	case v.isNull():
+		return true
+	case v.Array != nil:
+		return slices.ContainsFunc(*v.Array, holdsNull)
+	case v.Struct != nil:
+		return slices.ContainsFunc(*v.Struct, holdsNull)
+	case v.Map != nil:
+		for _, e := range *v.Map {
+			if holdsNull(e.Key) || holdsNull(e.Value) {
+				return true
+			}
+		}
+	}
+	return false
 }

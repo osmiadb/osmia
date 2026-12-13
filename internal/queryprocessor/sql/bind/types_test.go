@@ -63,7 +63,9 @@ func TestAColumnHasTheTypeThatTheStatementWrites(t *testing.T) {
 
 // A type that breaks a rule of the types fails with the reason of the
 // rule. A type that the DB does not have fails with SQL_SYNTAX, and
-// sqlOffset is the offset of the type inside that breaks the rule.
+// sqlOffset is the offset of the type inside that breaks the rule. A column,
+// and a field of a Struct in a column, of Nullable(Array(T)) or
+// Nullable(Map(K, V)) fail with INVALID_REQUEST.
 func TestATypeThatBreaksARuleFailsWithItsReason(t *testing.T) {
 	syntaxAt := func(typ, inner string) failure {
 		return failure{reasons.SqlSyntax, strconv.Itoa(len("CREATE TABLE u (id INT64, c ") + strings.Index(typ, inner))}
@@ -81,8 +83,14 @@ func TestATypeThatBreaksARuleFailsWithItsReason(t *testing.T) {
 		want failure
 	}{
 		{"Nullable(Nullable(INT64))", syntaxAt("Nullable(Nullable(INT64))", "Nullable(INT64)")},
-		{"Nullable(Array(INT64))", syntaxAt("Nullable(Array(INT64))", "Array")},
-		{"Nullable(Map(STRING, INT64))", syntaxAt("Nullable(Map(STRING, INT64))", "Map")},
+		{"Nullable(Array(INT64))", failure{reason: reasons.InvalidRequest}},
+		{"Nullable(Map(STRING, INT64))", failure{reason: reasons.InvalidRequest}},
+		{"Struct(a Nullable(Array(INT64)))", failure{reason: reasons.InvalidRequest}},
+		{"Nullable(Struct(a Struct(b Nullable(Map(STRING, INT64)))))", failure{reason: reasons.InvalidRequest}},
+		{"Array(Struct(a Nullable(Array(INT64))))", failure{reason: reasons.InvalidRequest}},
+		{"Map(STRING, Struct(a Nullable(Map(STRING, INT64))))", failure{reason: reasons.InvalidRequest}},
+		{"Nullable(Array(Nullable(INT64)))", syntaxAt("Nullable(Array(Nullable(INT64)))", "Nullable(INT64)")},
+		{"Struct(a Array(INT64), b Map(STRING, INT64), c Nullable(Struct(d Array(INT64))))", failure{}},
 		{"Array(Nullable(INT64))", syntaxAt("Array(Nullable(INT64))", "Nullable")},
 		{"Array(Array(INT64))", syntaxAt("Array(Array(INT64))", "Array(INT64)")},
 		{"Array(JSON)", syntaxAt("Array(JSON)", "JSON")},
@@ -142,8 +150,8 @@ func TestTheTypeOfACastFollowsTheRules(t *testing.T) {
 		t.Errorf("a CAST to Array(Nullable(INT64)): %v (%+v), want %+v", err, got, want)
 	}
 	s, err := bindIn(t, "SELECT CAST(NULL AS Array(INT64))", cat, cat)
-	if err != nil || s.(*Select).Columns[0].Type.String() != "Array(INT64)" {
-		t.Errorf("a CAST to Array(INT64): %v, want the type Array(INT64)", err)
+	if err != nil || s.(*Select).Columns[0].Type.String() != "Nullable(Array(INT64))" {
+		t.Errorf("a CAST to Array(INT64): %v, want the type Nullable(Array(INT64))", err)
 	}
 }
 
@@ -208,13 +216,14 @@ func TestAParameterTakesTheTypeOfTheColumnThatItTakesThePlaceOf(t *testing.T) {
 	}{
 		{"INSERT INTO t (id, d) VALUES (1, $p1)", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
 		{"INSERT INTO t (id, d) VALUES (1, CAST($p1 AS FLOAT64))", "", reasons.TypeMismatch},
-		{"INSERT INTO t (id, a) VALUES (1, $p1)", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
-		{"UPDATE t SET m = $p1 WHERE id = 1", "Map(STRING, INT64)", reasons.Error{}},
+		{"INSERT INTO t (id, a) VALUES (1, $p1)", "Nullable(Array(Struct(x INT64, y Nullable(STRING))))", reasons.Error{}},
+		{"UPDATE t SET m = $p1 WHERE id = 1", "Nullable(Map(STRING, INT64))", reasons.Error{}},
 		{"SELECT id FROM t WHERE d > $p1", "Nullable(DECIMAL(5, 2))", reasons.Error{}},
 		{"SELECT id FROM t WHERE d > CAST($p1 AS INT64)", "", reasons.TypeMismatch},
-		{"SELECT id FROM t WHERE a = $p1", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
-		{"SELECT id FROM t WHERE a != $p1", "Array(Struct(x INT64, y Nullable(STRING)))", reasons.Error{}},
-		{"SELECT id FROM t WHERE m IS NOT DISTINCT FROM $p1", "Map(STRING, INT64)", reasons.Error{}},
+		{"SELECT id FROM t WHERE a = $p1", "Nullable(Array(Struct(x INT64, y Nullable(STRING))))", reasons.Error{}},
+		{"SELECT id FROM t WHERE a != $p1", "Nullable(Array(Struct(x INT64, y Nullable(STRING))))", reasons.Error{}},
+		{"SELECT id FROM t WHERE m IS NOT DISTINCT FROM $p1", "Nullable(Map(STRING, INT64))", reasons.Error{}},
+		{"SELECT u FROM unnest($p1) AS u(u INT64)", "Array(INT64)", reasons.Error{}},
 		{"SELECT id FROM t WHERE j < $p1", "", reasons.TypeMismatch},
 		{"SELECT id FROM t ORDER BY m", "", reasons.TypeMismatch},
 		{"SELECT id FROM t ORDER BY d DESC", "", reasons.Error{}},

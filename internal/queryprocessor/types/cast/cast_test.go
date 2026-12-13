@@ -196,8 +196,7 @@ func TestCastRefusesThePairsWithoutAConversion(t *testing.T) {
 	}
 }
 
-// NULL converts to the NULL of the target, from a type or alone. An Array
-// and a Map have no NULL: NULL converts to the empty value.
+// NULL converts to NULL, from a type or alone, also to an Array and a Map.
 func TestCastOfNullIsTheNullOfTheTarget(t *testing.T) {
 	for _, c := range []struct {
 		from, to types.Type
@@ -205,9 +204,10 @@ func TestCastOfNullIsTheNullOfTheTarget(t *testing.T) {
 	}{
 		{types.Type{}, int64T, types.Null()},
 		{typestest.Nullable(int64T), stringT, types.Null()},
-		{types.Type{}, arrayT(stringT), types.ArrayValue(nil)},
-		{typestest.Nullable(jsonT), arrayT(stringT), types.ArrayValue(nil)},
-		{typestest.Nullable(jsonT), mapT(stringT, int64T), must(types.MapValue(nil, nil))},
+		{types.Type{}, arrayT(stringT), types.Null()},
+		{typestest.Nullable(jsonT), arrayT(stringT), types.Null()},
+		{typestest.Nullable(jsonT), mapT(stringT, int64T), types.Null()},
+		{arrayT(int64T), arrayT(int64T), types.Null()},
 		{types.Type{}, structT(types.Field{Name: "a", Type: int64T}), types.Null()},
 	} {
 		f, _, err := cast.Compile(c.from, c.to)
@@ -222,9 +222,8 @@ func TestCastOfNullIsTheNullOfTheTarget(t *testing.T) {
 }
 
 // The result of a CAST is Nullable where the conversion can give NULL and
-// Nullable holds the target: from a Nullable type, from NULL alone, and from
-// JSON to a type without parts other than STRING and BYTES, whose null is
-// NULL.
+// from a Nullable type, from NULL alone, and from JSON to a type other than
+// STRING, BYTES, JSON, and Struct, whose null is NULL.
 func TestCastGivesANullableTypeWhereItCanGiveNull(t *testing.T) {
 	nullable := typestest.Nullable
 	for _, c := range []struct{ from, to, want types.Type }{
@@ -237,8 +236,12 @@ func TestCastGivesANullableTypeWhereItCanGiveNull(t *testing.T) {
 		{jsonT, stringT, stringT},
 		{jsonT, bytesT, bytesT},
 		{jsonT, jsonT, jsonT},
-		{jsonT, arrayT(int64T), arrayT(int64T)},
-		{nullable(jsonT), arrayT(int64T), arrayT(int64T)},
+		{jsonT, arrayT(int64T), nullable(arrayT(int64T))},
+		{nullable(jsonT), arrayT(int64T), nullable(arrayT(int64T))},
+		{jsonT, mapT(stringT, int64T), nullable(mapT(stringT, int64T))},
+		{nullable(arrayT(int64T)), arrayT(int64T), nullable(arrayT(int64T))},
+		{types.Type{}, mapT(stringT, int64T), nullable(mapT(stringT, int64T))},
+		{arrayT(int64T), arrayT(int64T), arrayT(int64T)},
 		{jsonT, structT(types.Field{Name: "a", Type: int64T}), structT(types.Field{Name: "a", Type: int64T})},
 	} {
 		_, got, err := cast.Compile(c.from, c.to)
@@ -404,9 +407,13 @@ func TestCastOfJSONToAType(t *testing.T) {
 		{`{"j": null}`, structT(types.Field{Name: "j", Type: typestest.Nullable(jsonT)}), types.StructValue([]types.Value{types.Null()}), ok},
 		{`{"j": null}`, structT(types.Field{Name: "j", Type: jsonT}), types.StructValue([]types.Value{types.JSONValue(`null`)}), ok},
 		{`[{"id": 1}, {"id": "x"}]`, arrayT(row), types.Value{}, invalid},
-		// The null of JSON at the top is the empty Array and the empty Map.
-		{`null`, arrayT(int64T), types.ArrayValue(nil), ok},
-		{`null`, mapT(stringT, int64T), must(types.MapValue(nil, nil)), ok},
+		// The null of JSON at the top is NULL, also for an Array and a Map.
+		// A field of a Struct takes null only where its type is Nullable.
+		{`null`, arrayT(int64T), types.Null(), ok},
+		{`null`, mapT(stringT, int64T), types.Null(), ok},
+		{`{"a": null}`, structT(types.Field{Name: "a", Type: typestest.Nullable(arrayT(int64T))}), types.StructValue([]types.Value{types.Null()}), ok},
+		{`{}`, structT(types.Field{Name: "a", Type: typestest.Nullable(mapT(stringT, int64T))}), types.StructValue([]types.Value{types.Null()}), ok},
+		{`{"a": null}`, structT(types.Field{Name: "a", Type: arrayT(int64T)}), types.Value{}, invalid},
 		// A type without parts takes the value of JSON of its kind, as an
 		// element of an Array does, and the null of JSON is NULL.
 		{`true`, boolT, types.BoolValue(true), ok},
@@ -707,18 +714,18 @@ func TestNominalCastRules(t *testing.T) {
 
 	// Disallowed casts must fail with TYPE_MISMATCH.
 	disallowed := [][2]types.Type{
-		{idInt, otherInt},                // M1 -> M2 (same base)
-		{idInt, planStr},                 // M1 -> M2 (different base)
-		{idInt, stringT},                 // M(INT64) -> STRING
-		{stringT, idInt},                 // STRING -> M(INT64)
-		{taskUUID, stringT},              // M(UUID) -> STRING
-		{stringT, taskUUID},              // STRING -> M(UUID)
-		{planStr, int64T},                // M(STRING) -> INT64
-		{int64T, planStr},                // INT64 -> M(STRING)
-		{idInt, float64T},                // M(INT64) -> FLOAT64
-		{float64T, idInt},                // FLOAT64 -> M(INT64)
-		{mapT(idInt, stringT), jsonT},    // Map with non-STRING nominal key -> JSON
-		{jsonT, mapT(idInt, stringT)},    // JSON -> Map with non-STRING nominal key
+		{idInt, otherInt},             // M1 -> M2 (same base)
+		{idInt, planStr},              // M1 -> M2 (different base)
+		{idInt, stringT},              // M(INT64) -> STRING
+		{stringT, idInt},              // STRING -> M(INT64)
+		{taskUUID, stringT},           // M(UUID) -> STRING
+		{stringT, taskUUID},           // STRING -> M(UUID)
+		{planStr, int64T},             // M(STRING) -> INT64
+		{int64T, planStr},             // INT64 -> M(STRING)
+		{idInt, float64T},             // M(INT64) -> FLOAT64
+		{float64T, idInt},             // FLOAT64 -> M(INT64)
+		{mapT(idInt, stringT), jsonT}, // Map with non-STRING nominal key -> JSON
+		{jsonT, mapT(idInt, stringT)}, // JSON -> Map with non-STRING nominal key
 	}
 	for _, pair := range disallowed {
 		if _, _, err := cast.Compile(pair[0], pair[1]); reasonOf(err) != reasons.TypeMismatch {

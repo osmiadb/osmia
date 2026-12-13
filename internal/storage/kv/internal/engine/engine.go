@@ -61,8 +61,9 @@ type Options struct {
 	BeforeFlush func() error
 	// AfterFlush is called by each flush after its manifest is durable,
 	// with the number of the last batch that the durable state holds, and
-	// with no lock of the engine held but the lock of the steps. It must not
-	// call the engine. It can be nil.
+	// with no lock of the engine held but the lock of the steps. A Flush
+	// that waits for the batches of the flush returns after the call. It
+	// must not call the engine. It can be nil.
 	AfterFlush func(durable uint64)
 	// Pool, when non-nil, shares block cache, open-file LRU, and pinned
 	// memtable memory limits across multiple engines. When nil, Open allocates
@@ -131,6 +132,9 @@ type Engine struct {
 	// durable is the number of the last batch that the current manifest
 	// holds, or 0 when it holds no batch of this open.
 	durable uint64
+	// reported is the number of the last batch of the last flush that
+	// returned from AfterFlush, or 0 before the first.
+	reported uint64
 	// applied is the applied record of the last batch that has one, or the
 	// record of the manifest when no batch of this open has one. It is nil
 	// when there is none.
@@ -280,6 +284,7 @@ func (e *Engine) wait() {
 	case <-ch:
 	case <-e.broken:
 	}
+	woken()
 	e.mu.Lock()
 }
 
@@ -463,9 +468,12 @@ func (e *Engine) Freeze() error {
 }
 
 // Flush freezes the active memtable as Freeze does, and waits until the
-// flush makes durable each batch that a Write finished before. It returns at
-// once when those batches are durable. Its wait ends with the first error
-// when the engine breaks, and with ErrClosed when the engine closes.
+// flush makes durable each batch that a Write finished before, and its call
+// of AfterFlush returned. So the owner removed what only the durable state
+// before the flush named when Flush returns. It returns at once when those
+// batches are durable and reported. It returns the first error when the
+// engine breaks before it returns, also when the flush ended before it saw
+// the end. Its wait ends with ErrClosed when the engine closes.
 func (e *Engine) Flush() error {
 	e.mu.Lock()
 	if err := e.usable(); err != nil {
@@ -473,7 +481,7 @@ func (e *Engine) Flush() error {
 		return err
 	}
 	target := e.seq
-	if e.durable >= target {
+	if e.reported >= target {
 		e.mu.Unlock()
 		return nil
 	}
@@ -485,13 +493,13 @@ func (e *Engine) Flush() error {
 	e.tell()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for e.durable < target {
+	for e.reported < target {
 		if err := e.usable(); err != nil {
 			return err
 		}
 		e.wait()
 	}
-	return nil
+	return e.fs.Err()
 }
 
 // Applied returns the applied record of the last batch that has one, also

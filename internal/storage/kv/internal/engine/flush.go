@@ -61,6 +61,10 @@ func (e *Engine) flush(f *mem, applied []byte, times []rangeTime, cur *manifest.
 	if e.afterFlush != nil {
 		e.afterFlush(f.m.Last())
 	}
+	e.mu.Lock()
+	e.reported = f.m.Last()
+	e.signal()
+	e.mu.Unlock()
 	return e.movePinned()
 }
 

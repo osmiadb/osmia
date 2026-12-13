@@ -68,7 +68,7 @@ func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
 // from the DLQ of a Consumer: the events of the tenant of the transaction,
 // or the events with no tenant, for which Where holds, in the order of
 // dead_lettered_at and then of event_id, and at most Limit of them. Where
-// reads the columns of access.DeadLetterColumns.
+// reads the columns of catalog.DeadLetterColumns.
 type DeadLetterMatch struct {
 	Source DeadLetters
 	// Where is the condition of WHERE, and Limit the expression of LIMIT,

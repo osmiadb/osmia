@@ -79,7 +79,7 @@ type changeWriter struct {
 // the account acct, or nil. w edits the bitmaps when t has bitmap indexes.
 func newChangeWriter(w rowWriter, acct *account.Statement, t *Table, sets []entrySet) (*changeWriter, error) {
 	cw := &changeWriter{w: w, t: t, sets: sets, acct: acct, keepOnUpdate: testport.Enabled && testport.Defect(defectEntryKeptOnUpdate)}
-	if !HasBitmapIndexes(t.Def) {
+	if !catalog.HasBitmapIndexes(t.Def) {
 		return cw, nil
 	}
 	bm, ok := w.(bitmapWriter)
@@ -364,7 +364,7 @@ func apply(tx Txn, acct *account.Statement, t *Table, of string, sets []entrySet
 		}
 		which := rowName(c.N, of)
 		if free {
-			_, found, err := tx.Get(keyOf(*t, Key{Kind: PrimaryKey}), put.key)
+			_, found, err := tx.Get(keyOf(*t, catalog.Key{Kind: catalog.PrimaryKeyKind}), put.key)
 			if err != nil {
 				return err
 			}

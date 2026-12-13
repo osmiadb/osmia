@@ -39,7 +39,7 @@ func accounts(t testing.TB, id catalog.ObjectID) Table {
 	if err := tbl.SetPrimaryKey("accounts_pk", []catalog.ColumnID{1}); err != nil {
 		t.Fatalf("SetPrimaryKey: %v", err)
 	}
-	return Table{Def: tbl, Name: "public.accounts"}
+	return Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.accounts"}}
 }
 
 // composite returns a table with the ID id, with a primary key of three
@@ -58,7 +58,7 @@ func composite(t testing.TB, id catalog.ObjectID) Table {
 	if err := tbl.SetPrimaryKey("composite_pk", []catalog.ColumnID{1, 2, 3}); err != nil {
 		t.Fatalf("SetPrimaryKey: %v", err)
 	}
-	return Table{Def: tbl, Name: "public.composite"}
+	return Table{TableRef: catalog.TableRef{Def: tbl, Name: "public.composite"}}
 }
 
 // gaps returns a table whose columns are not in the order of their IDs, and
@@ -66,7 +66,7 @@ func composite(t testing.TB, id catalog.ObjectID) Table {
 // after columns and constraints were dropped. Its primary key is not in the
 // order of the columns either.
 func gaps(id catalog.ObjectID) Table {
-	return Table{Name: "public.gaps", Def: &catalog.Table{
+	return Table{TableRef: catalog.TableRef{Name: "public.gaps", Def: &catalog.Table{
 		ID: id,
 		Columns: []catalog.Column{
 			{ID: 7, Name: "c7", Type: nullInt64},
@@ -79,7 +79,7 @@ func gaps(id catalog.ObjectID) Table {
 		MaxColumnID:     11,
 		MaxIndexID:      3,
 		MaxConstraintID: 5,
-	}}
+	}}}
 }
 
 // randomValue returns a value of the type typ from r. It returns NULL for

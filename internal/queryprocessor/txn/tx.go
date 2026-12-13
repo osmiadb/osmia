@@ -361,7 +361,7 @@ func (t *Tx) Failed() error { return t.acct.Check() }
 
 // Get returns the value at key, and records the read of key through the
 // source src, or with no source for nil.
-func (t *Tx) Get(src Source, key []byte) ([]byte, bool, error) {
+func (t *Tx) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	shared, err := t.isSharedKey(key)
 	if err != nil {
 		return nil, false, err
@@ -481,7 +481,7 @@ func (o writesOver) Get(key []byte) ([]byte, bool, error) {
 // with no source for nil. It fails at once when t failed before, or held its
 // snapshot past the limit. The statement passes each key through its
 // account, which stops the scan when t fails.
-func (t *Tx) Scan(src Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (t *Tx) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
@@ -504,7 +504,7 @@ func (t *Tx) Scan(src Source, lower, upper []byte, fn func(key, value []byte) er
 // ScanReverse calls fn with each key from lower up to upper and its value,
 // in the reverse order of the keys, as t reads them, and records the read of
 // the range through the source src, or with no source for nil.
-func (t *Tx) ScanReverse(src Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (t *Tx) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
@@ -526,7 +526,7 @@ func (t *Tx) ScanReverse(src Source, lower, upper []byte, fn func(key, value []b
 
 // RecordReadRange records the read of the half-open range [lower, upper)
 // through the source src, or with no source for nil, without scanning.
-func (t *Tx) RecordReadRange(src Source, lower, upper []byte) error {
+func (t *Tx) RecordReadRange(src catalog.ReadSource, lower, upper []byte) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
@@ -542,7 +542,7 @@ func (t *Tx) RecordReadRange(src Source, lower, upper []byte) error {
 
 // RecordReadKey records the point read of key through the source src, or
 // with no source for nil, without reading its value.
-func (t *Tx) RecordReadKey(src Source, key []byte) error {
+func (t *Tx) RecordReadKey(src catalog.ReadSource, key []byte) error {
 	if err := t.Failed(); err != nil {
 		return err
 	}
@@ -560,8 +560,8 @@ func (t *Tx) RecordReadKey(src Source, key []byte) error {
 // transaction reads it, through one Cursor of the state. The statement that
 // opened it closes it before it ends.
 type ReadCursor interface {
-	Scan(src Source, lower, upper []byte, fn func(key, value []byte) error) error
-	ScanReverse(src Source, lower, upper []byte, fn func(key, value []byte) error) error
+	Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
+	ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error
 	Close() error
 }
 
@@ -596,7 +596,7 @@ func (c *txCursor) sharedCursor() (Cursor, error) {
 	return c.shared, nil
 }
 
-func (c *txCursor) Scan(src Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *txCursor) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
 	if err := t.Failed(); err != nil {
 		return err
@@ -621,7 +621,7 @@ func (c *txCursor) Scan(src Source, lower, upper []byte, fn func(key, value []by
 	return writesOver{t: t, state: c.state}.Scan(lower, upper, fn)
 }
 
-func (c *txCursor) ScanReverse(src Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *txCursor) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	t := c.t
 	if err := t.Failed(); err != nil {
 		return err
@@ -1015,7 +1015,7 @@ func (t *Tx) Require(p Precondition) {
 // the table, or changed its definition, and t wrote. The conflict names the
 // table.
 func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
-	t.use(id, ReadName{Schema: schema, Object: object})
+	t.use(id, catalog.ReadName{Schema: schema, Object: object})
 }
 
 // UseType records that a statement of t used the nominal type id, whose
@@ -1024,7 +1024,7 @@ func (t *Tx) UseTable(id catalog.ObjectID, schema, object string) {
 // wrote. The conflict names the type (objectType="type",
 // objectName="<schema>.<object>").
 func (t *Tx) UseType(id catalog.ObjectID, schema, object string) {
-	t.use(id, ReadName{ObjectType: "type", Schema: schema, Object: object})
+	t.use(id, catalog.ReadName{ObjectType: "type", Schema: schema, Object: object})
 }
 
 // UseLink records that a statement of t traversed or checked the table-level
@@ -1081,7 +1081,7 @@ func (t *Tx) RunDDLChecks() (int, error) {
 
 // use records that a statement of t used the definition of the object id,
 // which has the name name.
-func (t *Tx) use(id catalog.ObjectID, name ReadName) {
+func (t *Tx) use(id catalog.ObjectID, name catalog.ReadName) {
 	if _, ok := t.used[id]; ok {
 		return
 	}

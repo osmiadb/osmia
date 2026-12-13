@@ -4,11 +4,9 @@ import (
 	"cmp"
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -84,7 +82,7 @@ func init() {
 // EXPLAIN output and OCC conflict attribution.
 type ScanRead struct {
 	Table bind.Table
-	Key   access.Key
+	Key   catalog.Key
 	// Path overrides Table.As when non-empty (used for cross-link hop reads).
 	Path string
 	// RangeCols is the number of leading key columns narrowed by WHERE (0 for
@@ -92,14 +90,14 @@ type ScanRead struct {
 	RangeCols int
 }
 
-// ReadName returns the txn.ReadName of r, as EXPLAIN and TX_CONFLICT show it.
-func (r *ScanRead) ReadName() txn.ReadName {
+// ReadName returns the catalog.ReadName of r, as EXPLAIN and TX_CONFLICT show it.
+func (r *ScanRead) ReadName() catalog.ReadName {
 	path := r.Path
 	if path == "" {
 		path = r.Table.As
 	}
-	n := txn.ReadName{Schema: r.Table.Schema, Object: r.Table.Object, Path: path}
-	n.KeyType, n.KeyName, n.RangeColumns = access.KeyName(r.Table.Def, r.Key, r.RangeCols)
+	n := catalog.ReadName{Schema: r.Table.Schema, Object: r.Table.Object, Path: path}
+	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(r.Table.Def, r.Key, r.RangeCols)
 	return n
 }
 
@@ -114,7 +112,7 @@ type HopReadGroup struct {
 // PlannedLinkCol describes one constituent column of a LINK on a table.
 type PlannedLinkCol struct {
 	ColPos   int
-	Key      access.Key
+	Key      catalog.Key
 	IsSolePK bool
 	Nullable bool
 	Source   *ScanRead
@@ -154,7 +152,7 @@ type PlannedLinkExpr struct {
 // driven by a scalar single-column bitmap index on Hop.Target.
 type CrossLinkOrderBy struct {
 	Hop         PlannedLinkHop
-	OrderKey    access.Key
+	OrderKey    catalog.Key
 	OrderPos    int
 	Desc        bool
 	NullsFirst  bool
@@ -200,7 +198,7 @@ type BitmapPlan struct {
 
 // BitmapOrderCol is one scalar single-column bitmap index used for ORDER BY.
 type BitmapOrderCol struct {
-	Key        access.Key
+	Key        catalog.Key
 	Pos        int
 	Desc       bool
 	NullsFirst bool
@@ -230,7 +228,7 @@ const (
 // expressions evaluated by the executor at scan start.
 type BitmapExpr struct {
 	Kind        BitmapExprKind
-	Key         access.Key
+	Key         catalog.Key
 	Pos         int
 	Source      *ScanRead
 	Value       *bind.Expr
@@ -248,7 +246,7 @@ type BitmapExpr struct {
 // the conditions of their element of Columns. Each element but the last has a
 // condition of equality. Each expression is fixed for the scan.
 type Range struct {
-	Key     access.Key
+	Key     catalog.Key
 	Columns []Column
 }
 
@@ -281,7 +279,7 @@ type Bound struct {
 // the key, its kind and its name as EXPLAIN shows them, and the positions of
 // its columns in the table, in the order of the key.
 type keyDef struct {
-	key     access.Key
+	key     catalog.Key
 	kind    string
 	name    string
 	columns []keyColumn
@@ -305,15 +303,15 @@ func pkAndUniqueKeyDefs(def *catalog.Table) []keyDef {
 		return out
 	}
 	keys := []keyDef{{
-		key:     access.Key{Kind: access.PrimaryKey},
-		kind:    access.KeyTypePrimaryKey,
+		key:     catalog.Key{Kind: catalog.PrimaryKeyKind},
+		kind:    catalog.KeyTypePrimaryKey,
 		columns: columns(def.PrimaryKey.Columns...),
 	}}
 	var uniques []keyDef
 	for _, u := range def.Uniques {
 		uniques = append(uniques, keyDef{
-			key:     access.Key{Kind: access.UniqueKey, ID: uint32(u.ID)},
-			kind:    access.KeyTypeUnique,
+			key:     catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(u.ID)},
+			kind:    catalog.KeyTypeUnique,
 			name:    u.Name,
 			columns: columns(u.Columns...),
 		})
@@ -324,7 +322,7 @@ func pkAndUniqueKeyDefs(def *catalog.Table) []keyDef {
 
 // bitmapCol describes a single-column bitmap index on a table column.
 type bitmapCol struct {
-	key     access.Key
+	key     catalog.Key
 	pos     int
 	name    string
 	isArray bool
@@ -344,7 +342,7 @@ func bitmapColumns(def *catalog.Table) map[int]bitmapCol {
 		}
 		c := def.Columns[pos]
 		cols[pos] = bitmapCol{
-			key:     access.Key{Kind: access.IndexKey, ID: uint32(ix.ID)},
+			key:     catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(ix.ID)},
 			pos:     pos,
 			name:    c.Name,
 			isArray: c.Type.Kind() == types.Array,
@@ -382,7 +380,7 @@ func (s *Scan) keyOrder() (cols []keyColumn, one []bool) {
 		cols = append(cols, c)
 		seen[c.pos] = true
 	}
-	if k.key.Kind != access.PrimaryKey {
+	if k.key.Kind != catalog.PrimaryKeyKind {
 		for _, c := range keys[0].columns {
 			if !seen[c.pos] {
 				cols = append(cols, c)
@@ -409,9 +407,9 @@ func (s *Scan) reads() []Read {
 
 // ReadName returns the name of the read of a non-bitmap scan s, as EXPLAIN
 // shows it. A scan is the source of its reads.
-func (s *Scan) ReadName() txn.ReadName {
-	n := txn.ReadName{Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
-	n.KeyType, n.KeyName, n.RangeColumns = access.KeyName(s.Table.Def, s.Range.Key, len(s.Range.Columns))
+func (s *Scan) ReadName() catalog.ReadName {
+	n := catalog.ReadName{Schema: s.Table.Schema, Object: s.Table.Object, Path: s.Table.As}
+	n.KeyType, n.KeyName, n.RangeColumns = catalog.KeyName(s.Table.Def, s.Range.Key, len(s.Range.Columns))
 	return n
 }
 
@@ -453,7 +451,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 	}
 
 	bmCols := bitmapColumns(t.Def)
-	hasBM := access.HasBitmapIndexes(t.Def)
+	hasBM := catalog.HasBitmapIndexes(t.Def)
 	var bmWhere *BitmapExpr
 	if where != nil {
 		bmWhere = extractBitmapExpr(where, &t, at, bmCols, hasBM, pkKey, false)
@@ -596,7 +594,7 @@ func attachBitmapOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, pagi
 	}
 	// Subcase D (non-key-order or multi-col 0x01 pre-sort): collect maximal
 	// leading prefix of ORDER BY columns with scalar bitmap indexes.
-	if access.HasBitmapIndexes(t.Def) {
+	if catalog.HasBitmapIndexes(t.Def) {
 		for _, k := range order {
 			pos, ok := directColPos(k.Value, t, at)
 			if !ok {
@@ -724,16 +722,16 @@ func attachCrossLinkOrder(t *bind.Table, bp *BitmapPlan, order []bind.SortKey, p
 // UNIQUE and INDEX rows in key_name UTF-8 byte order for both base table and
 // each link hop.
 func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
-	baseByKey := map[access.Key]*ScanRead{}
+	baseByKey := map[catalog.Key]*ScanRead{}
 	getBasePK := func(rangeCols int) *ScanRead {
 		if bp.PKSource == nil {
-			bp.PKSource = &ScanRead{Table: *t, Key: access.Key{Kind: access.PrimaryKey}, RangeCols: rangeCols}
+			bp.PKSource = &ScanRead{Table: *t, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, RangeCols: rangeCols}
 		} else if rangeCols > bp.PKSource.RangeCols {
 			bp.PKSource.RangeCols = rangeCols
 		}
 		return bp.PKSource
 	}
-	getBaseIdx := func(k access.Key, rangeCols int) *ScanRead {
+	getBaseIdx := func(k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := baseByKey[k]
 		if !ok {
 			r = &ScanRead{Table: *t, Key: k, RangeCols: rangeCols}
@@ -745,11 +743,11 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 	}
 
 	type hopCollector struct {
-		path   *bind.Path
-		target bind.Table
-		pk     *ScanRead
-		uniques map[access.Key]*ScanRead
-		indexes map[access.Key]*ScanRead
+		path    *bind.Path
+		target  bind.Table
+		pk      *ScanRead
+		uniques map[catalog.Key]*ScanRead
+		indexes map[catalog.Key]*ScanRead
 	}
 	hopsByPath := map[int]*hopCollector{}
 	var hopOrder []int
@@ -760,15 +758,15 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		hc := &hopCollector{
 			path:    p,
 			target:  target,
-			pk:      &ScanRead{Table: target, Key: access.Key{Kind: access.PrimaryKey}, Path: p.Name, RangeCols: len(target.Def.PrimaryKey.Columns)},
-			uniques: map[access.Key]*ScanRead{},
-			indexes: map[access.Key]*ScanRead{},
+			pk:      &ScanRead{Table: target, Key: catalog.Key{Kind: catalog.PrimaryKeyKind}, Path: p.Name, RangeCols: len(target.Def.PrimaryKey.Columns)},
+			uniques: map[catalog.Key]*ScanRead{},
+			indexes: map[catalog.Key]*ScanRead{},
 		}
 		hopsByPath[p.Index] = hc
 		hopOrder = append(hopOrder, p.Index)
 		return hc
 	}
-	getHopUnique := func(hc *hopCollector, k access.Key, rangeCols int) *ScanRead {
+	getHopUnique := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := hc.uniques[k]
 		if !ok {
 			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, RangeCols: rangeCols}
@@ -778,7 +776,7 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		}
 		return r
 	}
-	getHopIdx := func(hc *hopCollector, k access.Key, rangeCols int) *ScanRead {
+	getHopIdx := func(hc *hopCollector, k catalog.Key, rangeCols int) *ScanRead {
 		r, ok := hc.indexes[k]
 		if !ok {
 			r = &ScanRead{Table: hc.target, Key: k, Path: hc.path.Name, RangeCols: rangeCols}
@@ -891,8 +889,8 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 		reads = append(reads, r)
 	}
 	slices.SortFunc(reads, func(a, b *ScanRead) int {
-		_, aName, _ := access.KeyName(t.Def, a.Key, 0)
-		_, bName, _ := access.KeyName(t.Def, b.Key, 0)
+		_, aName, _ := catalog.KeyName(t.Def, a.Key, 0)
+		_, bName, _ := catalog.KeyName(t.Def, b.Key, 0)
 		return cmp.Compare(aName, bName)
 	})
 	bp.Reads = reads
@@ -909,8 +907,8 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 					us = append(us, r)
 				}
 				slices.SortFunc(us, func(a, b *ScanRead) int {
-					_, aName, _ := access.KeyName(hc.target.Def, a.Key, 0)
-					_, bName, _ := access.KeyName(hc.target.Def, b.Key, 0)
+					_, aName, _ := catalog.KeyName(hc.target.Def, a.Key, 0)
+					_, bName, _ := catalog.KeyName(hc.target.Def, b.Key, 0)
 					return cmp.Compare(aName, bName)
 				})
 				grp = append(grp, us...)
@@ -921,8 +919,8 @@ func finalizeBitmapReads(t *bind.Table, bp *BitmapPlan) {
 					is = append(is, r)
 				}
 				slices.SortFunc(is, func(a, b *ScanRead) int {
-					_, aName, _ := access.KeyName(hc.target.Def, a.Key, 0)
-					_, bName, _ := access.KeyName(hc.target.Def, b.Key, 0)
+					_, aName, _ := catalog.KeyName(hc.target.Def, a.Key, 0)
+					_, bName, _ := catalog.KeyName(hc.target.Def, b.Key, 0)
 					return cmp.Compare(aName, bName)
 				})
 				grp = append(grp, is...)
@@ -1033,13 +1031,13 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 		for i, pos := range hop.ColPos {
 			out.Cols[i] = PlannedLinkCol{
 				ColPos:   pos,
-				Key:      access.Key{Kind: access.PrimaryKey},
+				Key:      catalog.Key{Kind: catalog.PrimaryKeyKind},
 				Nullable: origin.Def.Columns[pos].Type.Nullable(),
 			}
 		}
 		return out, true
 	}
-	if !access.HasBitmapIndexes(origin.Def) {
+	if !catalog.HasBitmapIndexes(origin.Def) {
 		return PlannedLinkHop{}, false
 	}
 	solePK := catalog.ColumnID(0)
@@ -1052,7 +1050,7 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 		if col.ID == solePK {
 			out.Cols[i] = PlannedLinkCol{
 				ColPos:   pos,
-				Key:      access.Key{Kind: access.PrimaryKey},
+				Key:      catalog.Key{Kind: catalog.PrimaryKeyKind},
 				IsSolePK: true,
 				Nullable: col.Type.Nullable(),
 			}
@@ -1064,7 +1062,7 @@ func buildPlannedLinkHop(origin bind.Table, hop bind.LinkHop) (PlannedLinkHop, b
 		}
 		out.Cols[i] = PlannedLinkCol{
 			ColPos:   pos,
-			Key:      access.Key{Kind: access.IndexKey, ID: uint32(ix.ID)},
+			Key:      catalog.Key{Kind: catalog.IndexKeyKind, ID: uint32(ix.ID)},
 			Nullable: col.Type.Nullable(),
 		}
 	}
@@ -1522,7 +1520,7 @@ func extractLinkCompare(lc *bind.LinkColumn, colOp syntax.BinaryOp, val *bind.Ex
 	if multiShortcutNullable && exact {
 		return nil
 	}
-	tHasBM := access.HasBitmapIndexes(target.Def)
+	tHasBM := catalog.HasBitmapIndexes(target.Def)
 	if tHasBM {
 		tBMCols := bitmapColumns(target.Def)
 		tPKKey := pkAndUniqueKeyDefs(target.Def)[0]
@@ -1562,7 +1560,7 @@ func extractLinkBetween(lc *bind.LinkColumn, loVal, hiVal *bind.Expr, t *bind.Ta
 	if multiShortcutNullable && exact {
 		return nil
 	}
-	tHasBM := access.HasBitmapIndexes(target.Def)
+	tHasBM := catalog.HasBitmapIndexes(target.Def)
 	if tHasBM {
 		tBMCols := bitmapColumns(target.Def)
 		tPKKey := pkAndUniqueKeyDefs(target.Def)[0]
@@ -1597,7 +1595,7 @@ func extractLinkIn(lc *bind.LinkColumn, vals []*bind.Expr, t *bind.Table, bmCols
 	if multiShortcutNullable && exact {
 		return nil
 	}
-	tHasBM := access.HasBitmapIndexes(target.Def)
+	tHasBM := catalog.HasBitmapIndexes(target.Def)
 	if tHasBM {
 		tBMCols := bitmapColumns(target.Def)
 		tPKKey := pkAndUniqueKeyDefs(target.Def)[0]
@@ -1629,7 +1627,7 @@ func extractLinkInQuery(lc *bind.LinkColumn, queryExpr *bind.Expr, t *bind.Table
 	if multiShortcutNullable && exact {
 		return nil
 	}
-	tHasBM := access.HasBitmapIndexes(target.Def)
+	tHasBM := catalog.HasBitmapIndexes(target.Def)
 	if tHasBM {
 		tBMCols := bitmapColumns(target.Def)
 		tPKKey := pkAndUniqueKeyDefs(target.Def)[0]
@@ -1655,7 +1653,7 @@ func extractLinkIsNull(lc *bind.LinkColumn, t *bind.Table, bmCols map[int]bitmap
 	if localShortcut {
 		return buildNullableCompositeShortcutNull(t.Def, localHop, bmCols)
 	}
-	tHasBM := access.HasBitmapIndexes(target.Def)
+	tHasBM := catalog.HasBitmapIndexes(target.Def)
 	if tHasBM {
 		tBMCols := bitmapColumns(target.Def)
 		tPKKey := pkAndUniqueKeyDefs(target.Def)[0]
@@ -1686,7 +1684,7 @@ func extractLinkHas(kind BitmapExprKind, lc *bind.LinkColumn, val *bind.Expr, t 
 	if !ok || localShortcut {
 		return nil
 	}
-	if !access.HasBitmapIndexes(target.Def) {
+	if !catalog.HasBitmapIndexes(target.Def) {
 		return nil
 	}
 	tBMCols := bitmapColumns(target.Def)
@@ -1761,7 +1759,7 @@ func sameLinkPath(a, b []PlannedLinkHop) bool {
 // single tight [10, 20] span.
 func mergeRangeChildren(children []*BitmapExpr) []*BitmapExpr {
 	var out []*BitmapExpr
-	byKey := map[access.Key]*BitmapExpr{}
+	byKey := map[catalog.Key]*BitmapExpr{}
 	var links []*BitmapExpr
 	for _, ch := range children {
 		switch ch.Kind {

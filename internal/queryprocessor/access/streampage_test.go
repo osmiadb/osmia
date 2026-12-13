@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -45,7 +44,7 @@ const pageStreamID = 77
 // whose payload has payloadBytes bytes and whose one header has two bytes.
 // emitted_at of an event is 100 microseconds for each sequence number,
 // except that the events 3 and 4 have one emitted_at.
-func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*streamMemTxn, Stream) {
+func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*streamMemTxn, catalog.StreamRef) {
 	t.Helper()
 	tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
 	for seq := uint64(1); seq <= uint64(n); seq++ {
@@ -71,7 +70,7 @@ func pageStream(t *testing.T, kt keyspace.Tenant, n int, payloadBytes int) (*str
 		}
 		tx.keys[string(byTime)] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: at})
 	}
-	return tx, Stream{Def: &catalog.Stream{ID: pageStreamID}, Name: "public.s"}
+	return tx, catalog.StreamRef{Def: &catalog.Stream{ID: pageStreamID}, Name: "public.s"}
 }
 
 func pageStatement(t *testing.T) *account.Statement {
@@ -80,11 +79,11 @@ func pageStatement(t *testing.T) *account.Statement {
 
 // pageOf reads a page with ScanStreamPage, ending it with a lookahead after
 // size events, and returns the sequence numbers of the events that fn got.
-func pageOf(t *testing.T, tx *streamMemTxn, s Stream, seq, time StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
+func pageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
 	res, err := ScanStreamPage(tx, nil, pageStatement(t), s, seq, time, opts, func(values []types.Value, _ int) (PageAction, error) {
-		got = append(got, values[SeqColumn].AsUint64())
+		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
 		}
@@ -118,7 +117,7 @@ func TestScanStreamPageCountsPayloadAndHeaderBytes(t *testing.T) {
 			if !res.HasMore || !res.CutOff || res.ScannedBytes != int64(12*len(c.want)) {
 				t.Errorf("the result = %+v, want a cut off after %d bytes", res, 12*len(c.want))
 			}
-			if last := res.LastScannedRow[SeqColumn].AsUint64(); last != c.want[len(c.want)-1] {
+			if last := res.LastScannedRow[catalog.SeqColumn].AsUint64(); last != c.want[len(c.want)-1] {
 				t.Errorf("the last scanned event = %d, want %d", last, c.want[len(c.want)-1])
 			}
 			if !slices.Equal(tx.fetched, c.want) {
@@ -230,7 +229,7 @@ var scheduledOrder = []uint64{2, 4, 3, 6, 1, 5}
 // reads.
 type schedMemTxn struct{ *streamMemTxn }
 
-func (m schedMemTxn) Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (m schedMemTxn) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	if err := m.RecordReadRange(src, lower, upper); err != nil {
 		return err
 	}
@@ -294,23 +293,23 @@ func scheduledEventID(seq uint64) [16]byte { return [16]byte{15: byte(seq)} }
 // newScheduledTxn returns a transaction with the scheduled events of
 // scheduledStream for each tenant of kts, the first at the positions from
 // 100, and the Stream.
-func newScheduledTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (*streamMemTxn, Stream) {
+func newScheduledTxn(t *testing.T, payloadBytes int, kts ...keyspace.Tenant) (*streamMemTxn, catalog.StreamRef) {
 	t.Helper()
 	tx := &streamMemTxn{pageMemTxn: newPageMemTxn(), events: map[uint64][]byte{}}
 	for i, kt := range kts {
 		scheduledStream(t, tx, kt, 100*uint64(i+1), payloadBytes)
 	}
-	return tx, Stream{Def: &catalog.Stream{ID: pageStreamID}, Name: "public.s"}
+	return tx, catalog.StreamRef{Def: &catalog.Stream{ID: pageStreamID}, Name: "public.s"}
 }
 
 // scheduledPageOf reads a page of the scheduled events of kt with
 // ScanScheduledPage, ending it with a lookahead after size events, and
 // returns the sequence numbers of the events that fn got.
-func scheduledPageOf(t *testing.T, tx *streamMemTxn, s Stream, kt keyspace.Tenant, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
+func scheduledPageOf(t *testing.T, tx *streamMemTxn, s catalog.StreamRef, kt keyspace.Tenant, opts StreamPageOptions, size int) ([]uint64, PageScanResult) {
 	t.Helper()
 	var got []uint64
 	res, err := ScanScheduledPage(tx, nil, pageStatement(t), s, kt, opts, func(values []types.Value, _ int) (PageAction, error) {
-		got = append(got, values[SeqColumn].AsUint64())
+		got = append(got, values[catalog.SeqColumn].AsUint64())
 		if len(got) == size {
 			return PageLookahead, nil
 		}
@@ -346,7 +345,7 @@ func TestScanScheduledPageCountsTheSizeOfEachEvent(t *testing.T) {
 			if !res.HasMore || !res.CutOff || res.ScannedBytes != int64(12*len(c.want)) {
 				t.Errorf("the result = %+v, want a cut off after %d bytes", res, 12*len(c.want))
 			}
-			if last := res.LastScannedRow[SeqColumn].AsUint64(); last != c.want[len(c.want)-1] {
+			if last := res.LastScannedRow[catalog.SeqColumn].AsUint64(); last != c.want[len(c.want)-1] {
 				t.Errorf("the last scanned event = %d, want %d", last, c.want[len(c.want)-1])
 			}
 			var fetched []uint64
@@ -377,12 +376,12 @@ func TestAScheduledEventHasTheTimesAndTheReceiptOfItsKey(t *testing.T) {
 		t.Fatalf("the read gave %d events, want 6", len(rows))
 	}
 	for _, values := range rows {
-		seq := values[SeqColumn].AsUint64()
-		if len(values) != ReceiptColumn+1 || values[EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || values[VisibleAtColumn].AsTimestamp().Micros() != scheduledVisibleAt[seq] || values[TenantColumn].AsString() != "acme" {
+		seq := values[catalog.SeqColumn].AsUint64()
+		if len(values) != catalog.ReceiptColumn+1 || values[catalog.EmittedAtColumn].AsTimestamp().Micros() != int64(seq)*100 || values[catalog.VisibleAtColumn].AsTimestamp().Micros() != scheduledVisibleAt[seq] || values[catalog.TenantColumn].AsString() != "acme" {
 			t.Errorf("the event %d = %v, want the times of its key by event ID and the tenant acme", seq, values)
 			continue
 		}
-		r, err := keyspace.DecodeReceipt(values[ReceiptColumn].AsString())
+		r, err := keyspace.DecodeReceipt(values[catalog.ReceiptColumn].AsString())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -484,7 +483,7 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 			tx, s := newScheduledTxn(t, 1, a, none)
 			var got []uint64
 			err := ScanScheduled(schedMemTxn{tx}, nil, pageStatement(t), s, c.r, func(values []types.Value) error {
-				got = append(got, values[SeqColumn].AsUint64())
+				got = append(got, values[catalog.SeqColumn].AsUint64())
 				return nil
 			})
 			if err != nil {
@@ -506,10 +505,10 @@ func TestScanScheduledReadsTheIndexOfItsBounds(t *testing.T) {
 	got := map[string][]uint64{}
 	err := ScanScheduled(tx, nil, pageStatement(t), s, StreamRange{Every: true}, func(values []types.Value) error {
 		tenant := "none"
-		if v := values[TenantColumn]; !v.IsNull() {
+		if v := values[catalog.TenantColumn]; !v.IsNull() {
 			tenant = v.AsString()
 		}
-		got[tenant] = append(got[tenant], values[SeqColumn].AsUint64())
+		got[tenant] = append(got[tenant], values[catalog.SeqColumn].AsUint64())
 		return nil
 	})
 	if err != nil {

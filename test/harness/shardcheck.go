@@ -15,7 +15,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/node"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/storage/columnar"
@@ -142,7 +141,7 @@ func mergeShardLayers(byShard map[string]Model) (Model, []Violation) {
 				}
 				onMeta, ok := meta.Tables[k]
 				if !ok {
-					pendingDropSpans = append(pendingDropSpans, access.TableSpans(id)...)
+					pendingDropSpans = append(pendingDropSpans, catalog.TableSpans(id)...)
 					pendingDropSpans = append(pendingDropSpans,
 						keyspace.ColumnarSeqGroupSpan(uint64(id)),
 						keyspace.StreamEventGroupSpan(uint64(id)),
@@ -223,7 +222,7 @@ func pendingAlterSpans(id catalog.ObjectID, shard, meta []byte) []keyspace.Span 
 	if !ok || !isTable {
 		return nil
 	}
-	spans, err := access.DroppedSpans(old, def)
+	spans, err := catalog.DroppedSpans(old, def)
 	if err != nil {
 		return nil
 	}

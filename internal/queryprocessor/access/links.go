@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -38,34 +36,6 @@ import (
 // Both reads are reads of the transaction, so concurrent conflicting writes
 // abort and retry.
 
-// Links holds what the checks of the links of a write to a table read: the
-// targets of the links of the table, and the links that point to the
-// table. bind fills it for a statement that writes the table.
-type Links struct {
-	// TableTargets holds the target of each table-level LINK of the table.
-	TableTargets []TableTarget
-	// TableIncoming holds each table-level LINK that points to the table.
-	TableIncoming []TableIncoming
-}
-
-// TableTarget is the target of a table-level LINK of a table: the target table
-// whose primary key the constituent columns at positions Columns match.
-type TableTarget struct {
-	Link    catalog.Link
-	Columns []int
-	Def     *catalog.Table
-	Name    string
-}
-
-// TableIncoming is a table-level LINK of child table Def (qualified Name) that
-// points to a parent table.
-type TableIncoming struct {
-	Def     *catalog.Table
-	Name    string
-	Link    catalog.Link
-	Columns []int
-}
-
 // Checks holds the checks of the links that the changes of one statement
 // owe, from the calls of its Apply up to its Finish. The zero Checks owes
 // nothing.
@@ -80,7 +50,7 @@ type Checks struct {
 // LINK of t when all constituent columns are non-NULL.
 type tableTargetCheck struct {
 	t      Table
-	target *TableTarget
+	target *catalog.TableTarget
 	key    []byte
 }
 
@@ -191,7 +161,7 @@ func (c *Checks) add(acct *account.Statement, t Table, ch Change) error {
 
 // tableTargetKey returns the key of the target row of a table-level LINK whose
 // constituent columns have the non-NULL values vals, in tenant id.
-func tableTargetKey(target TableTarget, id tenant.ID, vals []types.Value) ([]byte, error) {
+func tableTargetKey(target catalog.TableTarget, id tenant.ID, vals []types.Value) ([]byte, error) {
 	kt := keyspace.NoTenant()
 	if target.Def.HasTenant() {
 		var err error
@@ -223,7 +193,7 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 		}
 	}
 	for _, r := range c.removed {
-		_, found, err := tx.Get(keyOf(r.t, Key{Kind: PrimaryKey}), r.key)
+		_, found, err := tx.Get(keyOf(r.t, catalog.Key{Kind: catalog.PrimaryKeyKind}), r.key)
 		if err != nil {
 			return err
 		}
@@ -250,7 +220,7 @@ func (c *Checks) Finish(tx Txn, acct *account.Statement) error {
 // is the child's sole primary-key column, it point-probes that single row;
 // else it intersects forward 0x00 bitmap chunks across constituent columns in
 // key_name order.
-func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *TableIncoming) error {
+func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *catalog.TableIncoming) error {
 	def := in.Def
 	kt := keyspace.NoTenant()
 	if def.HasTenant() {
@@ -272,7 +242,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *TableIn
 		if err != nil {
 			return err
 		}
-		src := &tableIncomingSource{name: in.pkPrefixReadName()}
+		src := &tableIncomingSource{name: in.PKPrefixReadName()}
 		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
 			if err := acct.Pass(len(key)); err != nil {
 				return err
@@ -293,7 +263,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *TableIn
 			if err != nil {
 				return err
 			}
-			src := &tableIncomingSource{name: in.columnReadName(in.Columns[idx], true)}
+			src := &tableIncomingSource{name: in.ColumnReadName(in.Columns[idx], true)}
 			val, found, err := tx.Get(src, pkKey)
 			if err != nil {
 				return err
@@ -304,7 +274,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *TableIn
 			if !found {
 				return nil
 			}
-			row, err := (Table{Def: def, Name: in.Name}).DecodeRow(pkKey, val)
+			row, err := (Table{TableRef: catalog.TableRef{Def: def, Name: in.Name}}).DecodeRow(pkKey, val)
 			if err != nil {
 				return err
 			}
@@ -342,7 +312,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *TableIn
 		if err != nil {
 			return err
 		}
-		src := &tableIncomingSource{name: in.columnReadName(c.colPos, false)}
+		src := &tableIncomingSource{name: in.ColumnReadName(c.colPos, false)}
 		err = tx.Scan(src, span.Start, span.End, func(key, _ []byte) error {
 			if err := acct.Pass(len(key)); err != nil {
 				return err
@@ -373,7 +343,7 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *TableIn
 			return err
 		}
 		cur := newTrackedBitmap(scope)
-		src := &tableIncomingSource{name: in.columnReadName(c.colPos, false)}
+		src := &tableIncomingSource{name: in.ColumnReadName(c.colPos, false)}
 		err = tx.Scan(src, span.Start, span.End, func(key, value []byte) error {
 			if err := acct.Pass(len(key) + len(value)); err != nil {
 				return err
@@ -410,13 +380,13 @@ func checkNoTableLink(tx Txn, acct *account.Statement, r removedKey, in *TableIn
 	return nil
 }
 
-// tableIncomingSource is a comparable txn.Source for an incoming table LINK
+// tableIncomingSource is a comparable catalog.ReadSource for an incoming table LINK
 // check read.
 type tableIncomingSource struct {
-	name txn.ReadName
+	name catalog.ReadName
 }
 
-func (s *tableIncomingSource) ReadName() txn.ReadName { return s.name }
+func (s *tableIncomingSource) ReadName() catalog.ReadName { return s.name }
 
 // tableReferenceViolation returns the REFERENCE_VIOLATION error of ch: all
 // constituent columns of a table-level LINK are non-NULL and match no row of
@@ -436,8 +406,8 @@ func tableReferenceViolation(ch tableTargetCheck) error {
 
 // tableLinkedRow returns the DEPENDENTS_EXIST error when removing a parent row
 // or changing its primary key while a child row still references it via in.
-func tableLinkedRow(name string, in TableIncoming) error {
-	link := LinkName(in.Name, in.Link.Name)
+func tableLinkedRow(name string, in catalog.TableIncoming) error {
+	link := catalog.LinkName(in.Name, in.Link.Name)
 	//msgcheck:allow the message and the metadata hold the names of tables and of a link, which the rule allows
 	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the statement removes a row of the table %s, or changes its primary key, and the link %s of the table %s still points to the row; remove the rows that point to it first", name, in.Link.Name, in.Name),
 		dberr.Field(reasons.MetadataObjectType, "link"),
@@ -448,13 +418,3 @@ func tableLinkedRow(name string, in TableIncoming) error {
 // errLinked stops the scan of checkNoTableLink at the first row that points to
 // the key.
 var errLinked = errors.New("a row points to the key")
-
-// LinkName returns the name of the link or column of the table table, whose
-// name has its namespace, as the errors give it: the name of the table
-// without its namespace, ".", and the name.
-func LinkName(table, name string) string {
-	if i := strings.LastIndexByte(table, '.'); i >= 0 {
-		table = table[i+1:]
-	}
-	return table + "." + name
-}

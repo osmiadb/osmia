@@ -149,10 +149,10 @@ func TestCheckTransactionsReportsAnEntryThatWritesAnotherDecimal(t *testing.T) {
 	commits[u] = editEntry(t, commits[u], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for i, eff := range mutations {
 			p, ok := eff.(logentry.TablePut)
-			if !ok || !access.RowSpan(tv.ID).Contains(p.Key) {
+			if !ok || !catalog.RowSpan(tv.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := access.Table{Def: tv}.DecodeRow(p.Key, p.Value)
+			row, err := access.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,7 +161,7 @@ func TestCheckTransactionsReportsAnEntryThatWritesAnotherDecimal(t *testing.T) {
 				t.Fatal(err)
 			}
 			row[1] = types.DecimalValue(d)
-			if _, p.Value, err = (access.Table{Def: tv}).EncodeRow(row); err != nil {
+			if _, p.Value, err = (access.Table{TableRef: catalog.TableRef{Def: tv}}).EncodeRow(row); err != nil {
 				t.Fatal(err)
 			}
 			mutations[i] = p
@@ -186,15 +186,15 @@ func TestCheckStateReportsANullInAFieldOfAStructThatDoesNotAllowNull(t *testing.
 		t.Fatal(err)
 	}
 	for key, value := range state.Tables {
-		if !access.RowSpan(tv.ID).Contains([]byte(key)) {
+		if !catalog.RowSpan(tv.ID).Contains([]byte(key)) {
 			continue
 		}
-		row, err := access.Table{Def: tv}.DecodeRow([]byte(key), []byte(value))
+		row, err := access.Table{TableRef: catalog.TableRef{Def: tv}}.DecodeRow([]byte(key), []byte(value))
 		if err != nil {
 			t.Fatal(err)
 		}
 		row[2] = types.StructValue([]types.Value{types.Null(), types.Null()})
-		_, out, err := access.Table{Def: &loose}.EncodeRow(row)
+		_, out, err := access.Table{TableRef: catalog.TableRef{Def: &loose}}.EncodeRow(row)
 		if err != nil {
 			t.Fatal(err)
 		}

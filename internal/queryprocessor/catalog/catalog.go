@@ -19,6 +19,17 @@
 // The package internal/format/keyspace builds and reads the keys. Its code is
 // generated from the definition file of the kinds of keys.
 //
+// # What a statement resolves
+//
+// The package also holds what the compiler of a statement resolves from the
+// catalog, which reads no key: a table, a Stream, or a DLQ as one statement
+// reads it (TableRef, StreamRef, DeadLetters), the links that the checks of a
+// write read (Links), the keys of a table that a read uses (Key), the names
+// of the reads that EXPLAIN shows and that a conflict gives (ReadName,
+// ReadSource), the spans of the keys of a table (TableSpans, DroppedSpans),
+// the columns of the events of a Stream and of a DLQ, and the system views
+// that the server builds (SystemViewBuilt).
+//
 // # Catalog versions
 //
 // A snapshot gives its catalog version with its data and its LSN: the LSN of

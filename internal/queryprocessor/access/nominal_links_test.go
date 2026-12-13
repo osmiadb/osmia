@@ -105,30 +105,30 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 	_, _ = childDef.AddLinkAutoIndex(3)
 	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{Table: 20, Link: linkID, TableName: "public.children", LinkName: "p"})
 
-	parent := Table{
+	parent := Prepare(catalog.TableRef{
 		Def:  parentDef,
 		Name: "public.parents",
-		Links: &Links{
-			TableIncoming: []TableIncoming{{
+		Links: &catalog.Links{
+			TableIncoming: []catalog.TableIncoming{{
 				Def:     childDef,
 				Name:    "public.children",
 				Link:    childDef.Links[0],
 				Columns: []int{1, 2},
 			}},
 		},
-	}.Prepare()
-	child := Table{
+	})
+	child := Prepare(catalog.TableRef{
 		Def:  childDef,
 		Name: "public.children",
-		Links: &Links{
-			TableTargets: []TableTarget{{
+		Links: &catalog.Links{
+			TableTargets: []catalog.TableTarget{{
 				Def:     parentDef,
 				Name:    "public.parents",
 				Link:    childDef.Links[0],
 				Columns: []int{1, 2},
 			}},
 		},
-	}.Prepare()
+	})
 
 	// Insert parent (1, 2) and (1, 3) and (4, 2).
 	for _, vals := range [][]types.Value{

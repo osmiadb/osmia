@@ -3,7 +3,6 @@ package harness
 import (
 	"bytes"
 	"fmt"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"maps"
 	"slices"
 
@@ -120,7 +119,7 @@ func CheckRemovedKeys(commits []Commit, state State, layers Model) []Violation {
 	reported := map[string]bool{}
 	for _, id := range slices.Sorted(maps.Keys(dropped)) {
 		lsn := dropped[id]
-		tableSpans := append(access.TableSpans(id), keyspace.ColumnarSeqGroupSpan(uint64(id)))
+		tableSpans := append(catalog.TableSpans(id), keyspace.ColumnarSeqGroupSpan(uint64(id)))
 		for _, span := range tableSpans {
 			i, _ := slices.BinarySearch(sorted, string(span.Start))
 			for ; i < len(sorted) && span.Contains([]byte(sorted[i])); i++ {

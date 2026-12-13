@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -35,14 +36,14 @@ func TestConflictFindsTheRowWithTheValuesOfAKey(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pk := Key{Kind: PrimaryKey}
-	unique := Key{Kind: UniqueKey, ID: uint32(plain.Def.Uniques[0].ID)}
+	pk := catalog.Key{Kind: catalog.PrimaryKeyKind}
+	unique := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(plain.Def.Uniques[0].ID)}
 	t1 := tenanted
 	t1.Tenant = tenantID(t, "t1")
 	for _, c := range []struct {
 		name string
 		tbl  Table
-		key  Key
+		key  catalog.Key
 		new  []types.Value
 		// want is the id of the row that the new row conflicts with, or 0.
 		want int64

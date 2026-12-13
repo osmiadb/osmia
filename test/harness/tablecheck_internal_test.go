@@ -239,15 +239,15 @@ func TestCheckTransactionsReportsAGeneratedColumnOfAnotherValue(t *testing.T) {
 	commits[k] = editEntry(t, commits[k], func(ms []logentry.Mutation) []logentry.Mutation {
 		for j, eff := range ms {
 			p, ok := eff.(logentry.TablePut)
-			if !ok || !access.RowSpan(ap.ID).Contains(p.Key) {
+			if !ok || !catalog.RowSpan(ap.ID).Contains(p.Key) {
 				continue
 			}
-			row, rowID, err := access.Table{Def: ap}.DecodeRowWithID(p.Key, p.Value)
+			row, rowID, err := access.Table{TableRef: catalog.TableRef{Def: ap}}.DecodeRowWithID(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
 			row[d] = types.Int64Value(row[d].AsInt64() + 1)
-			_, value, err := access.Table{Def: ap}.EncodeRowWithID(row, rowID)
+			_, value, err := access.Table{TableRef: catalog.TableRef{Def: ap}}.EncodeRowWithID(row, rowID)
 			if err != nil {
 				t.Fatal(err)
 			}

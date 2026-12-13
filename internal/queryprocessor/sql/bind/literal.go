@@ -9,7 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/cast"
@@ -586,7 +586,7 @@ func checked(v types.Value, typ types.Type, check bool, what string, at int) (ty
 			return types.Value{}, inLiteral(err, what, at)
 		}
 	}
-	if err := checkComputed(access.ValueMemorySize(v), what, at); err != nil {
+	if err := checkComputed(account.ValueMemorySize(v), what, at); err != nil {
 		return types.Value{}, err
 	}
 	return v, nil
@@ -783,7 +783,7 @@ func (b *binder) compileCast(e *syntax.Cast, sc *scope) (*Expr, error) {
 			return types.Value{}, inLiteral(err, "CAST", e.At)
 		}
 		if !v.IsNull() {
-			if err := checkComputed(access.ValueMemorySize(v), "CAST", e.At); err != nil {
+			if err := checkComputed(account.ValueMemorySize(v), "CAST", e.At); err != nil {
 				return types.Value{}, err
 			}
 		}

@@ -131,7 +131,7 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 	for _, d := range tables {
 		tx.Delete(catalog.NameKey(d.ns, d.name))
 		tx.Delete(catalog.DescriptorKey(d.def.ID))
-		deleteSpans(tx, TableSpans(d.def.ID))
+		deleteSpans(tx, catalog.TableSpans(d.def.ID))
 	}
 	return nil
 }
@@ -163,7 +163,7 @@ func tableLinkedTable(name string, l catalog.IncomingTableLink, what string) err
 	return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the table %s, which the link %s of the table %s points to; %s", what, name, l.LinkName, l.TableName, hint),
 		dberr.Field(reasons.MetadataObjectType, "link"),
 		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, LinkName(l.TableName, l.LinkName)))
+		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
 }
 
 // truncateTable is the name of the statement TRUNCATE TABLE in the errors.
@@ -211,7 +211,7 @@ func dropType(tx Txn, dt droppedType, what string) error {
 		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the type %s, which the column %s of the table %s uses; drop or alter that column first", what, dt.full, column, u.TableName),
 			dberr.Field(reasons.MetadataObjectType, "column"),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, LinkName(u.TableName, column)))
+			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(u.TableName, column)))
 	}
 	tx.Delete(catalog.NameKey(dt.ns, dt.name))
 	tx.Delete(catalog.DescriptorKey(dt.id))
@@ -464,5 +464,5 @@ func linkTypeMismatch(childFull string, l catalog.Link) error {
 	return dberr.New(reasons.DependentsExist, fmt.Sprintf("the link %s of the table %s no longer matches the primary key column types of %s.%s; update the linked columns and target primary key together in the same DDL transaction", l.Name, childFull, l.TargetSchema, l.TargetName),
 		dberr.Field(reasons.MetadataObjectType, "link"),
 		//msgcheck:allow the name of an object is allowed in an error
-		dberr.Field(reasons.MetadataObjectName, LinkName(childFull, l.Name)))
+		dberr.Field(reasons.MetadataObjectName, catalog.LinkName(childFull, l.Name)))
 }

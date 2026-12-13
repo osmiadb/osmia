@@ -1,7 +1,6 @@
 package exec
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -10,7 +9,7 @@ import (
 
 // collected is the Rows that keeps the columns and every row. It counts
 // each row that it keeps in the working memory of the statement acct, with
-// access.CollectedRowSize.
+// account.CollectedRowSize.
 type collected struct {
 	acct    *account.Statement
 	columns []Column
@@ -23,7 +22,7 @@ func (c *collected) Columns(cols []Column) error {
 }
 
 func (c *collected) Row(values []types.Value) error {
-	if err := c.acct.Hold(access.CollectedRowSize(values)); err != nil {
+	if err := c.acct.Hold(account.CollectedRowSize(values)); err != nil {
 		return err
 	}
 	c.rows = append(c.rows, values)

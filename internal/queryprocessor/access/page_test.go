@@ -8,7 +8,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
@@ -25,7 +24,7 @@ func newPageMemTxn() *pageMemTxn {
 	return &pageMemTxn{memTxn: memTxn{keys: map[string][]byte{}}}
 }
 
-func (m *pageMemTxn) Get(src txn.Source, key []byte) ([]byte, bool, error) {
+func (m *pageMemTxn) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	m.getCount++
 	m.recordedKeys = append(m.recordedKeys, bytes.Clone(key))
 	return m.memTxn.Get(src, key)
@@ -36,7 +35,7 @@ func (m *pageMemTxn) Lookup(key []byte) ([]byte, bool, error) {
 	return m.memTxn.Lookup(key)
 }
 
-func (m *pageMemTxn) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (m *pageMemTxn) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	m.recordedRanges = append(m.recordedRanges, [2][]byte{bytes.Clone(lower), bytes.Clone(upper)})
 	return m.LookupRangeReverse(lower, upper, fn)
 }
@@ -62,12 +61,12 @@ func (m *pageMemTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value 
 	return nil
 }
 
-func (m *pageMemTxn) RecordReadRange(_ txn.Source, lower, upper []byte) error {
+func (m *pageMemTxn) RecordReadRange(_ catalog.ReadSource, lower, upper []byte) error {
 	m.recordedRanges = append(m.recordedRanges, [2][]byte{bytes.Clone(lower), bytes.Clone(upper)})
 	return nil
 }
 
-func (m *pageMemTxn) RecordReadKey(_ txn.Source, key []byte) error {
+func (m *pageMemTxn) RecordReadKey(_ catalog.ReadSource, key []byte) error {
 	m.recordedKeys = append(m.recordedKeys, bytes.Clone(key))
 	return nil
 }
@@ -90,7 +89,7 @@ func pageTestTable(t *testing.T) Table {
 	if _, err := def.AddUnique("_k_key", []catalog.ColumnID{2}); err != nil {
 		t.Fatal(err)
 	}
-	return Table{Def: def, Name: "public.t"}.Prepare()
+	return Prepare(catalog.TableRef{Def: def, Name: "public.t"})
 }
 
 func TestScanReversePrimaryAndUnique(t *testing.T) {
@@ -125,7 +124,7 @@ func TestScanReversePrimaryAndUnique(t *testing.T) {
 	}
 
 	var uniqIDs []int64
-	uniqKey := Key{Kind: UniqueKey, ID: uint32(tbl.Def.Uniques[0].ID)}
+	uniqKey := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)}
 	if err := ScanReverse(tx, acct, tbl, Range{Key: uniqKey}, nil, func(row Row, _ int) (bool, error) {
 		uniqIDs = append(uniqIDs, row.Values[0].AsInt64())
 		return true, nil
@@ -176,7 +175,7 @@ func TestScanPageCutoffLookaheadAndOCCBounds(t *testing.T) {
 	tx.recordedRanges = nil
 	tx.recordedKeys = nil
 	tx.lookupCount = 0
-	uniqKey := Key{Kind: UniqueKey, ID: uint32(tbl.Def.Uniques[0].ID)}
+	uniqKey := catalog.Key{Kind: catalog.UniqueKeyKind, ID: uint32(tbl.Def.Uniques[0].ID)}
 	got = nil
 	res, err = ScanPage(tx, acct, tbl, Range{Key: uniqKey}, nil, PageScanOptions{ScanLimit: 50}, func(row Row, _ int) (PageAction, error) {
 		got = append(got, row.Values[0].AsInt64())

@@ -51,7 +51,7 @@ func newPageTestTxn(cat catalog.Reader) *pageTestTxn {
 	}
 }
 
-func (m *pageTestTxn) Get(_ txn.Source, key []byte) ([]byte, bool, error) {
+func (m *pageTestTxn) Get(_ catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return m.Lookup(key)
 }
 func (m *pageTestTxn) Lookup(key []byte) ([]byte, bool, error) {
@@ -68,11 +68,11 @@ func (m *pageTestTxn) Put(key, value []byte) {
 func (m *pageTestTxn) Delete(key []byte) {
 	delete(m.keys, string(key))
 }
-func (m *pageTestTxn) PutRow(key, value []byte, _ txn.Rows)  { m.Put(key, value) }
-func (m *pageTestTxn) DeleteRow(key []byte, _ txn.Rows)      { m.Delete(key) }
-func (m *pageTestTxn) Wrote(_ []byte) bool                   { return false }
-func (m *pageTestTxn) Require(_ txn.Precondition)            {}
-func (m *pageTestTxn) Truncated(*catalog.Table, tenant.ID) {}
+func (m *pageTestTxn) PutRow(key, value []byte, _ txn.Rows) { m.Put(key, value) }
+func (m *pageTestTxn) DeleteRow(key []byte, _ txn.Rows)     { m.Delete(key) }
+func (m *pageTestTxn) Wrote(_ []byte) bool                  { return false }
+func (m *pageTestTxn) Require(_ txn.Precondition)           {}
+func (m *pageTestTxn) Truncated(*catalog.Table, tenant.ID)  {}
 func (m *pageTestTxn) HasTruncated(catalog.ObjectID, tenant.ID) bool {
 	return false
 }
@@ -83,10 +83,10 @@ func (m *pageTestTxn) DeleteRange(lower, upper []byte) {
 		}
 	}
 }
-func (m *pageTestTxn) Scan(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (m *pageTestTxn) Scan(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return m.LookupRange(lower, upper, fn)
 }
-func (m *pageTestTxn) ScanReverse(_ txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (m *pageTestTxn) ScanReverse(_ catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return m.LookupRangeReverse(lower, upper, fn)
 }
 func (m *pageTestTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
@@ -120,11 +120,11 @@ func (m *pageTestTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value
 	}
 	return nil
 }
-func (m *pageTestTxn) RecordReadRange(_ txn.Source, _, _ []byte) error { return nil }
-func (m *pageTestTxn) RecordReadKey(_ txn.Source, _ []byte) error      { return nil }
-func (m *pageTestTxn) CatalogBytes() (int64, error)                    { return 0, nil }
-func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)                          {}
-func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)                         { return nil, nil }
+func (m *pageTestTxn) RecordReadRange(_ catalog.ReadSource, _, _ []byte) error { return nil }
+func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error      { return nil }
+func (m *pageTestTxn) CatalogBytes() (int64, error)                            { return 0, nil }
+func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)              {}
+func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)              { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
 }
@@ -142,10 +142,10 @@ func (m *pageTestTxn) TakeDeadLetters(catalog.ObjectID, catalog.ObjectID, string
 func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string) error {
 	return errors.New("the transaction of the test moves no consumer")
 }
-func (m *pageTestTxn) Emits() int                                                         { return 0 }
-func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string)              {}
-func (m *pageTestTxn) PurgeStreams(string)                                                {}
-func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)          { return 100, nil }
+func (m *pageTestTxn) Emits() int                                            { return 0 }
+func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, bool, string) {}
+func (m *pageTestTxn) PurgeStreams(string)                                   {}
+func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)                { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {
 	m.nextNum++
 	return m.nextNum, nil
@@ -188,29 +188,29 @@ func (m *pageTestTxn) Inserted(*catalog.Table, []types.Value)                {}
 func (m *pageTestTxn) LastInserted(catalog.ObjectID) (*catalog.Table, []types.Value, bool) {
 	return nil, nil, false
 }
-func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)                         {}
-func (m *pageTestTxn) UseType(catalog.ObjectID, string, string)                          {}
-func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string)          {}
-func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                          {}
+func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)                {}
+func (m *pageTestTxn) UseType(catalog.ObjectID, string, string)                 {}
+func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
+func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                 {}
 func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
-func (m *pageTestTxn) DeleteRanges(txn.Ranges) error                         { return nil }
-func (m *pageTestTxn) Tenant() tenant.ID                                     { return m.tenant }
-func (m *pageTestTxn) Time() time.Time                                       { return m.now }
-func (m *pageTestTxn) Catalog() catalog.Reader                               { return m.cat }
+func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }
+func (m *pageTestTxn) Tenant() tenant.ID               { return m.tenant }
+func (m *pageTestTxn) Time() time.Time                 { return m.now }
+func (m *pageTestTxn) Catalog() catalog.Reader         { return m.cat }
 func (m *pageTestTxn) Cursor() (txn.ReadCursor, error) { return &pageTestCursor{m: m}, nil }
 
 type pageTestCursor struct {
 	m *pageTestTxn
 }
 
-func (c *pageTestCursor) Get(src txn.Source, key []byte) ([]byte, bool, error) {
+func (c *pageTestCursor) Get(src catalog.ReadSource, key []byte) ([]byte, bool, error) {
 	return c.m.Get(src, key)
 }
-func (c *pageTestCursor) Scan(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *pageTestCursor) Scan(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.m.Scan(src, lower, upper, fn)
 }
-func (c *pageTestCursor) ScanReverse(src txn.Source, lower, upper []byte, fn func(key, value []byte) error) error {
+func (c *pageTestCursor) ScanReverse(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error {
 	return c.m.ScanReverse(src, lower, upper, fn)
 }
 func (c *pageTestCursor) Lookup(key []byte) ([]byte, bool, error) {
@@ -524,7 +524,7 @@ func TestQueryFingerprintNormalization(t *testing.T) {
 
 func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 	tbl := makePageTestTable(t)
-	atbl := access.Table{Def: tbl, Name: "public.t"}.Prepare()
+	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acctSetup := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
 
@@ -580,7 +580,7 @@ func TestHeapPageReleasesEvictedRowMemory(t *testing.T) {
 
 func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 	tbl := makePageTestTable(t)
-	atbl := access.Table{Def: tbl, Name: "public.t"}.Prepare()
+	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acctSetup := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
 
@@ -643,7 +643,7 @@ func TestDeferredSelectEvaluationSkipsUnreturnedRows(t *testing.T) {
 
 func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	tbl := makePageTestTable(t)
-	atbl := access.Table{Def: tbl, Name: "public.t"}.Prepare()
+	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acctSetup := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
 
@@ -694,7 +694,7 @@ func TestPrevPageReversalAccountingNoDoubleCount(t *testing.T) {
 	// Now test prev_page_token exceeding 64 MiB statement_memory during reversal
 	// (35 MiB scanned < 64 MiB scan cutoff, but projected pad || pad is 70 MiB > 64 MiB).
 	tbl2 := makePageTestTable(t)
-	atbl2 := access.Table{Def: tbl2, Name: "public.t"}.Prepare()
+	atbl2 := access.Prepare(catalog.TableRef{Def: tbl2, Name: "public.t"})
 	tx2 := newPageTestTxn(oneTable{t: tbl2})
 	half := strings.Repeat("b", 7<<20)
 	for i := int64(1); i <= 6; i++ {
@@ -763,7 +763,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 	setupStale := func(t *testing.T, oldC, newC, oldU, newU int64) (*catalog.Table, *pageTestTxn) {
 		t.Helper()
 		tbl := makeIndexedTable(t)
-		atbl := access.Table{Def: tbl, Name: "public.t"}.Prepare()
+		atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 		tx := newPageTestTxn(oneTable{t: tbl})
 		acct := account.NewRequest(t.Context(), tenant.ID{}, account.User).Transaction(func() error { return nil }).Statement()
 		insert := func(id, c, u int64) access.Row {
@@ -788,7 +788,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 
 		// Re-fetch oldRow with its assigned rowID for update.
 		var cur access.Row
-		var src txn.Source
+		var src catalog.ReadSource
 		if err := access.Scan(tx, acct, atbl, access.Range{}, nil, src, func(r access.Row, _ int) (bool, error) {
 			if r.Values[0].AsInt64() == 1 {
 				cur = r
@@ -874,7 +874,7 @@ func TestKeyOrderPaginationAdvancesPastStaleIndexEntries(t *testing.T) {
 	t.Run("unique_forward", func(t *testing.T) {
 		tbl, tx := setupStale(t, 20, 5, 20, 5)
 		p, fp := compilePaginated(t, tbl, "SELECT id, u FROM t WHERE u >= 0 ORDER BY u ASC", nil)
-		if p.(*plan.Select).Page.KeyOrder != plan.ForwardKeyOrder || p.(*plan.Select).Page.Scan.Range.Key.Kind != access.UniqueKey {
+		if p.(*plan.Select).Page.KeyOrder != plan.ForwardKeyOrder || p.(*plan.Select).Page.Scan.Range.Key.Kind != catalog.UniqueKeyKind {
 			t.Fatalf("expected forward UniqueKey key-order page plan, got %+v", p.(*plan.Select).Page)
 		}
 		seen := map[string]bool{}

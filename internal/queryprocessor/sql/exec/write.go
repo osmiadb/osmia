@@ -7,6 +7,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -30,7 +31,7 @@ import (
 // row: an INSERT ... VALUES gives each row as it writes it, and an
 // INSERT ... SELECT gives its last row after it wrote them all.
 func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
-	t := p.Table.Table
+	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
 	if p.OnConflict != nil {
 		return r.upsert(p, env)
@@ -57,7 +58,7 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 			r.forget()
 			r.tx.Inserted(t.Def, next.Values)
 			if p.Items != nil {
-				if err := r.acct.Hold(access.RowMemorySize(next.Size(), next.Values)); err != nil {
+				if err := r.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
 					return Result{}, err
 				}
 				written = append(written, next)
@@ -73,7 +74,7 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 			if err != nil {
 				return false, err
 			}
-			if err := r.acct.Hold(access.RowMemorySize(next.Size(), next.Values)); err != nil {
+			if err := r.acct.Hold(account.RowMemorySize(next.Size(), next.Values)); err != nil {
 				return false, err
 			}
 			changes = append(changes, access.Change{New: &next, N: len(changes)})
@@ -110,7 +111,7 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 // then gets the value of its expression for the row. It fails with
 // CHECK_VIOLATION when the row breaks a CHECK constraint of the table.
 func (r *run) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (access.Row, error) {
-	t := p.Table.Table
+	t := r.table(p.Table.TableRef)
 	row, err := r.filledRow(p, values, env)
 	if err != nil {
 		return access.Row{}, err
@@ -129,7 +130,7 @@ func (r *run) insertRow(p *plan.Insert, values []types.Value, env *bind.Env) (ac
 // row, and the next number of each AUTO_INCREMENT column that it does not
 // write.
 func (r *run) filledRow(p *plan.Insert, values []types.Value, env *bind.Env) ([]types.Value, error) {
-	t := p.Table.Table
+	t := r.table(p.Table.TableRef)
 	row := make([]types.Value, len(t.Def.Columns))
 	for j, v := range values {
 		row[p.Targets[j]] = v
@@ -219,7 +220,7 @@ func encodeRow(t access.Table, row []types.Value, generated []bind.ColumnExpr, e
 // its expression for the row after SET. A value that SET writes to an
 // AUTO_INCREMENT column raises its counter.
 func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
-	t := p.Scan.Table.Table
+	t := r.table(p.Scan.Table.TableRef)
 	var changes []access.Change
 	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
 		row := slices.Clone(old.Values)
@@ -240,7 +241,7 @@ func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
 		if err := checkRow(p.Scan.Table, next.Values, env); err != nil {
 			return false, err
 		}
-		if err := r.acct.Hold(access.RowMemorySize(size, old.Values) + access.RowMemorySize(next.Size(), next.Values)); err != nil {
+		if err := r.acct.Hold(account.RowMemorySize(size, old.Values) + account.RowMemorySize(next.Size(), next.Values)); err != nil {
 			return false, err
 		}
 		changes = append(changes, access.Change{Old: &old, New: &next, N: len(changes)})
@@ -268,10 +269,10 @@ func (r *run) update(p *plan.Update, env *bind.Env) (Result, error) {
 // of the rows that it removes. The statement holds each row that it removes
 // until it writes them, and counts it in its working memory.
 func (r *run) delete(p *plan.Delete, env *bind.Env) (Result, error) {
-	t := p.Scan.Table.Table
+	t := r.table(p.Scan.Table.TableRef)
 	var removed []access.Change
 	err := r.scanWhere(&p.Scan, p.Where, env, func(old access.Row, size int) (bool, error) {
-		if err := r.acct.Hold(access.RowMemorySize(size, old.Values)); err != nil {
+		if err := r.acct.Hold(account.RowMemorySize(size, old.Values)); err != nil {
 			return false, err
 		}
 		removed = append(removed, access.Change{Old: &old, N: len(removed)})
@@ -329,7 +330,7 @@ func (r *run) returned(ret bind.Returning, n uint64, rows []access.Row, env *bin
 // none. The rows that the transaction writes after it stay. The statement
 // has no count.
 func (r *run) truncateTable(p *plan.TruncateTable) (Result, error) {
-	t := p.Table.Table
+	t := r.table(p.Table.TableRef)
 	r.tx.UseTable(t.Def.ID, p.Table.Schema, p.Table.Object)
 	if err := access.TruncateTable(r.tx, t); err != nil {
 		return Result{}, err

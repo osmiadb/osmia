@@ -1,10 +1,9 @@
 package plan
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 )
 
 // A statement reads the events of a Stream by one of its two indexes: by
@@ -32,7 +31,7 @@ const (
 )
 
 // StreamScan gives the events of a Stream, each with the columns of
-// access.StreamColumns, and then receipt for the scheduled events.
+// catalog.StreamColumns, and then receipt for the scheduled events.
 type StreamScan struct {
 	Stream bind.Stream
 	// Scheduled is true for a read of the scheduled events of the Stream,
@@ -59,9 +58,9 @@ func (*StreamScan) Inputs() []Node { return nil }
 // Width returns the number of the columns of the events.
 func (s *StreamScan) Width() int {
 	if s.Scheduled {
-		return access.ReceiptColumn + 1
+		return catalog.ReceiptColumn + 1
 	}
-	return len(access.StreamColumns())
+	return len(catalog.StreamColumns())
 }
 
 func init() {
@@ -87,12 +86,12 @@ func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *Stre
 			return scan
 		}
 	}
-	seqLower, seqUpper := streamBounds(conds, place, access.SeqColumn)
+	seqLower, seqUpper := streamBounds(conds, place, catalog.SeqColumn)
 	if len(seqLower)+len(seqUpper) > 0 {
 		scan.Lower, scan.Upper = seqLower, seqUpper
 		return scan
 	}
-	timeLower, timeUpper := streamBounds(conds, place, access.EmittedAtColumn)
+	timeLower, timeUpper := streamBounds(conds, place, catalog.EmittedAtColumn)
 	if len(timeLower)+len(timeUpper) > 0 {
 		scan.ByTime, scan.Lower, scan.Upper = true, timeLower, timeUpper
 	}
@@ -106,10 +105,10 @@ func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *Stre
 func pinnedTenant(conds []*bind.Expr, place Place) (pinned, null bool, tenant *bind.Expr) {
 	for _, x := range conds {
 		switch {
-		case x.Form == bind.FormIsNull && streamColumn(x.Args[0], place, access.TenantColumn):
+		case x.Form == bind.FormIsNull && streamColumn(x.Args[0], place, catalog.TenantColumn):
 			return true, true, nil
 		case x.Form == bind.FormCompare && x.Op == syntax.OpEq:
-			if v, ok := compared(x, place, access.TenantColumn); ok {
+			if v, ok := compared(x, place, catalog.TenantColumn); ok {
 				return true, false, v
 			}
 		}
@@ -209,13 +208,13 @@ type StreamPage struct {
 func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPage {
 	p := &StreamPage{Scan: s, SeqKey: -1, VisibleKey: -1}
 	if !s.ByTime && !s.Scheduled {
-		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, access.EmittedAtColumn)
+		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, catalog.EmittedAtColumn)
 	}
 	for k, key := range order {
 		switch slot := key.Value.Slot; {
-		case slot == access.SeqColumn && p.SeqKey < 0:
+		case slot == catalog.SeqColumn && p.SeqKey < 0:
 			p.SeqKey = k
-		case slot == access.VisibleAtColumn && s.Scheduled && p.VisibleKey < 0:
+		case slot == catalog.VisibleAtColumn && s.Scheduled && p.VisibleKey < 0:
 			p.VisibleKey = k
 		}
 	}
@@ -231,13 +230,13 @@ func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPa
 func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 	var keys []bind.SortKey
 	for _, k := range order {
-		if k.Value.Slot != access.TenantColumn {
+		if k.Value.Slot != catalog.TenantColumn {
 			keys = append(keys, k)
 		}
 	}
-	index := []int{access.SeqColumn}
+	index := []int{catalog.SeqColumn}
 	if p.Scan.Scheduled {
-		index = []int{access.VisibleAtColumn, access.SeqColumn}
+		index = []int{catalog.VisibleAtColumn, catalog.SeqColumn}
 	}
 	if len(keys) != len(index) {
 		return NoKeyOrder
@@ -255,8 +254,8 @@ func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
-func (s *StreamScan) ReadName() txn.ReadName {
-	n := txn.ReadName{Stream: true, Schema: s.Stream.Schema, Object: s.Stream.Object, Path: s.Stream.As}
+func (s *StreamScan) ReadName() catalog.ReadName {
+	n := catalog.ReadName{Stream: true, Schema: s.Stream.Schema, Object: s.Stream.Object, Path: s.Stream.As}
 	switch {
 	case len(s.Lower)+len(s.Upper) > 0 && s.ByTime:
 		n.RangeColumns = append(n.RangeColumns, emittedAtName)

@@ -6,7 +6,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -31,7 +31,7 @@ func (*Unnest) source() {}
 
 // ScheduledEvents is the source of the item scheduled_events(<stream>) of
 // FROM: the scheduled events of the Stream, which are committed and not
-// visible yet. The row of an event has the columns of access.StreamColumns,
+// visible yet. The row of an event has the columns of catalog.StreamColumns,
 // and then the receipt of the event.
 type ScheduledEvents struct {
 	Stream Stream
@@ -41,9 +41,9 @@ func (*ScheduledEvents) source() {}
 
 // DeadLetters is the source of the item dead_letters(<consumer>) of FROM:
 // the events in the DLQ of the Consumer. The row of an event has the
-// columns of access.DeadLetterColumns.
+// columns of catalog.DeadLetterColumns.
 type DeadLetters struct {
-	access.DeadLetters
+	catalog.DeadLetters
 	// Schema is the name of the namespace of the Consumer, and Object its
 	// name.
 	Schema, Object string
@@ -555,7 +555,7 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 	}
 	_, tenanted := b.tenant.Get()
 	return &DeadLetters{
-		DeadLetters: access.DeadLetters{Consumer: def},
+		DeadLetters: catalog.DeadLetters{Consumer: def},
 		Schema:      schema,
 		Object:      name.Name.Name,
 		Tenant:      b.tenant,
@@ -564,9 +564,9 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 }
 
 // deadLetterRelation returns the relation of the events of a DLQ, with the
-// columns of access.DeadLetterColumns, by the name name at the offset at.
+// columns of catalog.DeadLetterColumns, by the name name at the offset at.
 func deadLetterRelation(name string, at int) *relation {
-	cols := access.DeadLetterColumns()
+	cols := catalog.DeadLetterColumns()
 	columns := make([]Column, len(cols))
 	for i, col := range cols {
 		columns[i] = Column{Name: col.Name, Type: col.Type}

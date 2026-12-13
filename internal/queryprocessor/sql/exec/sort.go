@@ -3,7 +3,7 @@ package exec
 import (
 	"slices"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -83,16 +83,16 @@ func (r *run) sort(n *plan.Sort, env *bind.Env, left []types.Value, out emit) er
 				return false, err
 			}
 			if k.Value.Slot < 0 {
-				s := access.ValueMemorySize(v)
+				s := account.ValueMemorySize(v)
 				keySize += s
 				computedKeySize += s
 			} else {
-				keySize += access.ValueSlotBytes
+				keySize += account.ValueSlotBytes
 			}
 			b.keys = append(b.keys, v)
 		}
-		rowSize := access.RowMemorySize(size, row)
-		heldSize := access.SortRowOverhead + rowSize + keySize
+		rowSize := account.RowMemorySize(size, row)
+		heldSize := account.SortRowOverhead + rowSize + keySize
 		if err := r.acct.Hold(heldSize); err != nil {
 			clear(b.keys[at:])
 			b.keys = b.keys[:at]

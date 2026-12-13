@@ -6,7 +6,6 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -80,7 +79,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 	self := s != nil && sameName(ld.Target, s.Name)
 	if self {
 		targetDef = t
-		targetSchema, targetName = access.SplitName(full)
+		targetSchema, targetName = catalog.SplitName(full)
 		targetFull = full
 	} else {
 		var err error
@@ -211,7 +210,7 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 		return Table{}, err
 	}
 	def := t.Def
-	links := &access.Links{}
+	links := &catalog.Links{}
 	for _, l := range def.Links {
 		tdef, err := b.usedTable(l.TargetTable, def)
 		if err != nil {
@@ -225,7 +224,7 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			}
 			cols[i] = pos
 		}
-		links.TableTargets = append(links.TableTargets, access.TableTarget{
+		links.TableTargets = append(links.TableTargets, catalog.TableTarget{
 			Link:    l,
 			Columns: cols,
 			Def:     tdef,
@@ -249,7 +248,7 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 			}
 			cols[i] = pos
 		}
-		links.TableIncoming = append(links.TableIncoming, access.TableIncoming{
+		links.TableIncoming = append(links.TableIncoming, catalog.TableIncoming{
 			Def:     cdef,
 			Name:    in.TableName,
 			Link:    l,

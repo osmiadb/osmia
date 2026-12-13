@@ -575,7 +575,7 @@ func (b *batchRun) dropped(t *catalog.Table) bool {
 // entries, row_id_map entries, and 0x00 forward bitmap deltas for changes of
 // rows of t.
 func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
-	hasBitmap := access.HasBitmapIndexes(t)
+	hasBitmap := catalog.HasBitmapIndexes(t)
 	tbl := access.Table{Def: t}
 	// Pre-resolve old row IDs before updating b.rowIDs so multi-row PK swaps
 	// read each row's pre-statement row ID.

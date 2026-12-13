@@ -18,9 +18,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-type testSource struct{ name ReadName }
+type testSource struct{ name catalog.ReadName }
 
-func (s *testSource) ReadName() ReadName { return s.name }
+func (s *testSource) ReadName() catalog.ReadName { return s.name }
 
 func encodeTableDesc(t *testing.T, tbl *catalog.Table) []byte {
 	t.Helper()
@@ -76,8 +76,8 @@ func TestTxSharedSnapshotRoutingBudgetAndUnifiedOrder(t *testing.T) {
 	tx.Put(shRow1, []byte("buffered-write"))
 	tx.Put(tnRow1, []byte("tenant-v2"))
 
-	srcShared := &testSource{name: ReadName{Schema: "public", Object: "plans", KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}}
-	srcTenant := &testSource{name: ReadName{Schema: "public", Object: "invoices", KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}}
+	srcShared := &testSource{name: catalog.ReadName{Schema: "public", Object: "plans", KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}}
+	srcTenant := &testSource{name: catalog.ReadName{Schema: "public", Object: "invoices", KeyType: "PRIMARY KEY", RangeColumns: []string{"id"}}}
 
 	// Step 0: read SHARED row via Get and Lookup.
 	tx.Statement(0)

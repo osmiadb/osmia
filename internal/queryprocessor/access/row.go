@@ -390,11 +390,10 @@ func newRowDecoder(t *catalog.Table) *rowDecoder {
 	return d
 }
 
-// Prepare returns t with the decoder of its rows, which each read of t
-// then uses.
-func (t Table) Prepare() Table {
-	t.decoder = newRowDecoder(t.Def)
-	return t
+// Prepare returns the Table of t with the decoder of its rows, which each
+// read of the Table then uses.
+func Prepare(t catalog.TableRef) Table {
+	return Table{TableRef: t, decoder: newRowDecoder(t.Def)}
 }
 
 // rowDecoder returns the decoder of the rows of t: the one that t keeps, or

@@ -113,7 +113,7 @@ func TruncateTable(tx Txn, t Table) error {
 	if err := checkTruncate(tx, t.Def, t.Name, tenant.ID{}); err != nil {
 		return err
 	}
-	deleteSpans(tx, rowSpans(t.Def.ID))
+	deleteSpans(tx, catalog.TruncateSpans(t.Def.ID))
 	return nil
 }
 
@@ -219,32 +219,5 @@ const defectPurgeKeepsLaterTables = "purge_keeps_later_tables"
 func deleteSpans(tx Txn, spans []keyspace.Span) {
 	for _, span := range spans {
 		tx.DeleteRange(span.Start, span.End)
-	}
-}
-
-// RowSpan returns the span of the keys of the rows of the table id, of every
-// tenant.
-func RowSpan(id catalog.ObjectID) keyspace.Span { return keyspace.TableRowGroupSpan(uint64(id)) }
-
-// TableSpans returns the spans that hold every key of the table id: the
-// rows, the index entries, the unique entries, the row ID map, the counters of
-// the AUTO_INCREMENT columns, and the row ID counter, in that order. They hold
-// no key of another table, and the keys of every tenant.
-func TableSpans(id catalog.ObjectID) []keyspace.Span {
-	return append(rowSpans(id),
-		keyspace.AutoIncrementGroupSpan(uint64(id)),
-		keyspace.RowIdCounterGroupSpan(uint64(id)),
-	)
-}
-
-// rowSpans returns the spans of the rows, the index entries, the unique
-// entries, and the row ID map of the table id, of every tenant, in that order.
-// It excludes auto_increment and row_id_counter so TRUNCATE preserves counters.
-func rowSpans(id catalog.ObjectID) []keyspace.Span {
-	return []keyspace.Span{
-		keyspace.TableRowGroupSpan(uint64(id)),
-		keyspace.IndexEntryGroupSpan(uint64(id)),
-		keyspace.UniqueEntryGroupSpan(uint64(id)),
-		keyspace.RowIdMapGroupSpan(uint64(id)),
 	}
 }

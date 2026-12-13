@@ -10,7 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -93,8 +93,8 @@ func invalidPageBoundary() error {
 
 // boundarySpan computes the KV span [Start, End) covering the exact key (or
 // key prefix when all PK columns precede trailing index columns) for b.
-func boundarySpan(t Table, k Key, b *PageBoundary) (keyspace.Span, error) {
-	if k.Kind == PrimaryKey {
+func boundarySpan(t Table, k catalog.Key, b *PageBoundary) (keyspace.Span, error) {
+	if k.Kind == catalog.PrimaryKeyKind {
 		pk := make([]types.Value, len(t.Def.PrimaryKey.Columns))
 		for i, id := range t.Def.PrimaryKey.Columns {
 			pos, found := t.Def.ColumnIndex(id)
@@ -196,7 +196,7 @@ func boundarySpan(t Table, k Key, b *PageBoundary) (keyspace.Span, error) {
 // (reading the first entry unconditionally), supports 1-entry raw lookahead
 // excluded from the byte cutoff, and records only the touched half-open KV
 // range and fetched base row point reads in tx under src.
-func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.Source, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
+func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, opts PageScanOptions, fn func(row Row, size int) (PageAction, error)) (PageScanResult, error) {
 	scanLimit := opts.ScanLimit
 	if scanLimit == 0 {
 		scanLimit = PageScanMaxBytes
@@ -223,7 +223,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 	}
 
 	var entries *entryKeys
-	if r.Key.Kind != PrimaryKey {
+	if r.Key.Kind != catalog.PrimaryKeyKind {
 		var err error
 		entries, err = t.entryKeysOf(r.Key)
 		if err != nil {
@@ -242,7 +242,7 @@ func ScanPage(tx ReverseTxn, acct *account.Statement, t Table, r Range, src txn.
 	if opts.Where != nil || len(opts.LazyLinks) > 0 {
 		adaptScope := acct.Scope()
 		defer adaptScope.Release()
-		if !HasBitmapIndexes(t.Def) {
+		if !catalog.HasBitmapIndexes(t.Def) {
 			probes, empty, err := prepareNoBitmapLazyProbes(tx, acct, adaptScope, opts.LazyLinks, &res.ScannedBytes)
 			if err != nil {
 				return PageScanResult{}, err

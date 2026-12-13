@@ -183,7 +183,7 @@ func TestACommitAfterTheDropOfAColumnThatItReadConflicts(t *testing.T) {
 	if !ok {
 		t.Fatalf("BuildAgain after the drop of a read column = %v, want DefinitionChanged", err)
 	}
-	want := Conflicted{Step: 1, InStep: true, Name: ReadName{Definition: true, Schema: "public", Object: "t"}, Named: true}
+	want := Conflicted{Step: 1, InStep: true, Name: catalog.ReadName{Definition: true, Schema: "public", Object: "t"}, Named: true}
 	if d.Read.Step != want.Step || !d.Read.InStep || d.Read.Name.Schema != "public" || d.Read.Name.Object != "t" || !d.Read.Name.Definition || !d.Read.Named {
 		t.Errorf("the conflict names %+v, want %+v", d.Read, want)
 	}

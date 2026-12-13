@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -164,7 +163,7 @@ func (c *txChecker) checkAlters(lsn logentry.LSN, b *batchRun, ch *entryChanges,
 			add("TX-2", "writes a definition of the table %d that its ALTER TABLE statements do not give: %s", id, d)
 			continue
 		}
-		spans, err := access.DroppedSpans(a.before, def)
+		spans, err := catalog.DroppedSpans(a.before, def)
 		if err != nil {
 			add("TX-2", "writes a definition of the table %d whose dropped keys have no ranges: %v", id, err)
 			continue

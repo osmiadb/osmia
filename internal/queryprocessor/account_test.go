@@ -5,6 +5,8 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
@@ -22,15 +24,15 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 	tbl := tableOf(t, l, "t")
 	tx := begin(t, l)
 	var held, sorted, values, ids int64
-	span := access.RowSpan(tbl.ID)
+	span := catalog.RowSpan(tbl.ID)
 	err := tx.Scan(nil, span.Start, span.End, func(key, value []byte) error {
-		row, err := access.Table{Def: tbl}.DecodeRow(key, value)
+		row, err := access.Table{TableRef: catalog.TableRef{Def: tbl}}.DecodeRow(key, value)
 		if err == nil && row[0].AsInt64() <= 25 {
-			r := int64(access.RowMemorySize(len(key)+len(value), row))
+			r := int64(account.RowMemorySize(len(key)+len(value), row))
 			held += r
-			sorted += int64(access.SortRowOverhead) + r + int64(access.ValueSlotBytes)
-			values += int64(access.CollectedRowSize(row))
-			ids += int64(access.CollectedRowSize(row[:1]))
+			sorted += int64(account.SortRowOverhead) + r + int64(account.ValueSlotBytes)
+			values += int64(account.CollectedRowSize(row))
+			ids += int64(account.CollectedRowSize(row[:1]))
 		}
 		return err
 	})
@@ -45,7 +47,7 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 		{"SELECT * FROM t WHERE id <= 25 ORDER BY id", values},
 		{"SELECT id FROM t WHERE id <= 25", ids},
 		{"SELECT id FROM t WHERE id <= 25 ORDER BY s", sorted + ids},
-		{"SELECT 1", int64(access.CollectedRowSize([]types.Value{types.Int64Value(1)}))},
+		{"SELECT 1", int64(account.CollectedRowSize([]types.Value{types.Int64Value(1)}))},
 		{"UPDATE t SET s = s WHERE id <= 25", 2 * held},
 		{"DELETE FROM t WHERE id <= 25", held},
 	} {

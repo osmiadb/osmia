@@ -423,7 +423,7 @@ func TestTheRequestHoldsTheReadsTheWritesAndTheMarks(t *testing.T) {
 			}
 			for i, want := range []Conflicted{
 				{Step: 0, InStep: true},
-				{Step: 1, InStep: true, Name: ReadName{Definition: true, Schema: "public", Object: "t"}, Named: true},
+				{Step: 1, InStep: true, Name: catalog.ReadName{Definition: true, Schema: "public", Object: "t"}, Named: true},
 				{Step: 1, InStep: true},
 				{},
 			} {
@@ -669,7 +669,7 @@ func TestACursorReadsAsScan(t *testing.T) {
 	src := &namedSource{table: "t"}
 	ranges := [][2]string{{"a", "c"}, {"c", "e"}, {"a", "b"}, {"bb", ""}}
 	for _, r := range ranges {
-		read := func(scan func(src Source, lower, upper []byte, fn func(key, value []byte) error) error) []string {
+		read := func(scan func(src catalog.ReadSource, lower, upper []byte, fn func(key, value []byte) error) error) []string {
 			t.Helper()
 			var upper []byte
 			if r[1] != "" {
@@ -710,9 +710,9 @@ type namedSource struct {
 	calls int
 }
 
-func (s *namedSource) ReadName() ReadName {
+func (s *namedSource) ReadName() catalog.ReadName {
 	s.calls++
-	return ReadName{Schema: "public", Object: s.table, KeyType: "PRIMARY_KEY", RangeColumns: []string{"id"}}
+	return catalog.ReadName{Schema: "public", Object: s.table, KeyType: "PRIMARY_KEY", RangeColumns: []string{"id"}}
 }
 
 // The record of the reads names each read by its source, and asks a source
@@ -724,7 +724,7 @@ func (s *namedSource) ReadName() ReadName {
 func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 	tx := New(newSnapshot(3, "a", "1", "b", "2"), &counter{}, request(t))
 	first, second := &namedSource{table: "first"}, &namedSource{table: "second"}
-	scan := func(src Source, lower, upper string) {
+	scan := func(src catalog.ReadSource, lower, upper string) {
 		t.Helper()
 		if err := tx.Scan(src, []byte(lower), []byte(upper), func(_, _ []byte) error { return nil }); err != nil {
 			t.Fatal(err)
@@ -750,8 +750,8 @@ func TestTheRecordNamesEachReadByItsSource(t *testing.T) {
 	if _, _, err := tx.Request(); err != nil {
 		t.Fatal(err)
 	}
-	named := func(table string) ReadName {
-		return ReadName{Schema: "public", Object: table, KeyType: "PRIMARY_KEY", RangeColumns: []string{"id"}}
+	named := func(table string) catalog.ReadName {
+		return catalog.ReadName{Schema: "public", Object: table, KeyType: "PRIMARY_KEY", RangeColumns: []string{"id"}}
 	}
 	for i, want := range []Conflicted{
 		{Step: 0, InStep: true, Name: named("first"), Named: true},

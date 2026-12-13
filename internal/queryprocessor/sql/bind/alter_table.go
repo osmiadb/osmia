@@ -3,7 +3,6 @@ package bind
 import (
 	"time"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -20,7 +19,7 @@ type AlterTable struct {
 	Old, Def *catalog.Table
 	// Peers are the definitions of the other tables that the statement
 	// changes, such as the target of a link that the statement removes.
-	Peers []access.Definition
+	Peers []catalog.TableDefinition
 	// Origin is the DEFAULT of the column that ADD COLUMN adds, when the
 	// rows that are there take it: the statement evaluates it once, at the
 	// transaction time, into the OriginDefault of the column in Def. It is
@@ -101,7 +100,7 @@ func ColumnDefault(t *catalog.Table, col catalog.Column, now time.Time, ids IDs)
 		return types.Null(), nil
 	}
 	b := &binder{}
-	x, err := b.keptExpr(Table{Table: access.Table{Def: t}}, col, col.Default, b.columnDefault)
+	x, err := b.keptExpr(Table{TableRef: catalog.TableRef{Def: t}}, col, col.Default, b.columnDefault)
 	if err != nil {
 		return types.Value{}, err
 	}

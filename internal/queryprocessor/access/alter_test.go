@@ -88,7 +88,7 @@ func TestDroppedSpansHoldTheKeysThatTheChangeTakesAway(t *testing.T) {
 		{"a column that is no longer AUTO_INCREMENT", without(func(d *catalog.Table) { d.Columns[3].AutoIncrement = false }), []keyspace.Span{counter}},
 		{"nothing but the key", without(func(d *catalog.Table) { d.Indexes, d.Uniques, d.Columns = nil, nil, d.Columns[:3] }), append([]keyspace.Span{index, unique, counter}, rowIDs...)},
 	} {
-		got, err := DroppedSpans(old, c.def)
+		got, err := catalog.DroppedSpans(old, c.def)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -130,7 +130,7 @@ func TestAlterTableChecksTheLimitsOfEachDefinitionThatItWrites(t *testing.T) {
 	m := full()
 	err := AlterTable(m, old, grown, "public.indexed", nil)
 	wantLimit(t, "a larger table on a full catalog", err, "catalog")
-	err = AlterTable(m, old, old.Clone(), "public.indexed", []Definition{{Def: grownPeer, Name: "public.peer"}})
+	err = AlterTable(m, old, old.Clone(), "public.indexed", []catalog.TableDefinition{{Def: grownPeer, Name: "public.peer"}})
 	wantLimit(t, "a larger peer on a full catalog", err, "catalog")
 
 	smaller := old.Clone()
@@ -193,7 +193,7 @@ func encodedDefinition(t *testing.T, d catalog.Descriptor) []byte {
 // with NOT_NULL_VIOLATION, as a write of the row does.
 func TestOriginDefaultIsTheValueOfARowWithoutTheColumn(t *testing.T) {
 	old := indexed(t, 9)
-	tbl := Table{Def: old, Name: "public.items"}
+	tbl := Table{TableRef: catalog.TableRef{Def: old, Name: "public.items"}}
 	key, value, err := tbl.EncodeRow([]types.Value{types.Int64Value(1), types.StringValue("a"), types.StringValue("b"), types.Int64Value(2)})
 	if err != nil {
 		t.Fatal(err)
@@ -213,10 +213,10 @@ func TestOriginDefaultIsTheValueOfARowWithoutTheColumn(t *testing.T) {
 		}
 		col := &def.Columns[len(def.Columns)-1]
 		col.HasOriginDefault = true
-		if col.OriginDefault, err = OriginDefault(Table{Def: def, Name: "public.items"}, *col, c.v); err != nil {
+		if col.OriginDefault, err = OriginDefault(Table{TableRef: catalog.TableRef{Def: def, Name: "public.items"}}, *col, c.v); err != nil {
 			t.Fatalf("OriginDefault of %v: %v", c.v, err)
 		}
-		row, err := Table{Def: def}.Prepare().DecodeRow(key, value)
+		row, err := Prepare(catalog.TableRef{Def: def}).DecodeRow(key, value)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,7 +228,7 @@ func TestOriginDefaultIsTheValueOfARowWithoutTheColumn(t *testing.T) {
 	if _, err := def.AddColumn("extra", int64Type); err != nil {
 		t.Fatal(err)
 	}
-	_, err = OriginDefault(Table{Def: def, Name: "public.items"}, def.Columns[len(def.Columns)-1], types.Null())
+	_, err = OriginDefault(Table{TableRef: catalog.TableRef{Def: def, Name: "public.items"}}, def.Columns[len(def.Columns)-1], types.Null())
 	wantReason(t, "OriginDefault of NULL in a column without NULL", err, reasons.NotNullViolation)
 }
 

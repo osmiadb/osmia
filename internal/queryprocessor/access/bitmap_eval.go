@@ -11,7 +11,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
-	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
@@ -60,7 +59,7 @@ const (
 type LinkColumnAccess struct {
 	ColPos   int
 	IndexID  uint32
-	Source   txn.Source
+	Source   catalog.ReadSource
 	IsSolePK bool
 	Nullable bool
 }
@@ -72,9 +71,9 @@ type BitmapLinkHop struct {
 	Origin         Table
 	Target         Table
 	PKPrefix       bool
-	PKSource       txn.Source
+	PKSource       catalog.ReadSource
 	Cols           []LinkColumnAccess
-	TargetPKSource txn.Source
+	TargetPKSource catalog.ReadSource
 	Nullable       bool
 }
 
@@ -82,7 +81,7 @@ type BitmapLinkHop struct {
 // a UNIQUE constraint, yielding exact matching target PK tuples directly.
 type UniqueTargetPred struct {
 	Range   Range
-	Source  txn.Source
+	Source  catalog.ReadSource
 	Empty   bool
 	Unknown bool
 	IsNull  bool
@@ -111,7 +110,7 @@ type BitmapExpr struct {
 	// IndexID is the catalog IndexID for leaf predicates.
 	IndexID uint32
 	// Source names the read for OCC conflict attribution.
-	Source txn.Source
+	Source catalog.ReadSource
 	// Value is the single operand for BitmapEq and BitmapHas.
 	Value types.Value
 	// Values is the operand list for BitmapIn, BitmapHasAny, and BitmapHasAll.
@@ -304,7 +303,7 @@ func (ev *bitmapEvaluator) valueKind(spec bitmapIndexSpec) (keyspace.ValueKind, 
 	return kind, nil
 }
 
-func (ev *bitmapEvaluator) getLiveRows(src txn.Source) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) getLiveRows(src catalog.ReadSource) (*trackedBitmap, error) {
 	span, err := keyspace.RowIdMapSpan(uint64(ev.t.Def.ID), ev.kt.Scope())
 	if err != nil {
 		return nil, err
@@ -338,7 +337,7 @@ func (ev *bitmapEvaluator) getLiveRows(src txn.Source) (*trackedBitmap, error) {
 	return tb, nil
 }
 
-func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src txn.Source) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src catalog.ReadSource) (*trackedBitmap, error) {
 	span, err := keyspace.BitmapForwardValueSpan(uint64(ev.t.Def.ID), spec.id, ev.kt, keyspace.BitmapNull())
 	if err != nil {
 		return nil, err
@@ -358,7 +357,7 @@ func (ev *bitmapEvaluator) getNullRows(spec bitmapIndexSpec, src txn.Source) (*t
 	return tb, nil
 }
 
-func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src txn.Source, span keyspace.Span, dst *trackedBitmap) error {
+func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src catalog.ReadSource, span keyspace.Span, dst *trackedBitmap) error {
 	valKind, err := ev.valueKind(spec)
 	if err != nil {
 		return err
@@ -383,7 +382,7 @@ func (ev *bitmapEvaluator) scanForwardSpanInto(spec bitmapIndexSpec, src txn.Sou
 // recordComplementaryNonNullSpans records the complementary 0x00 value spans
 // within [nonNull.Start, nonNull.End) not covered by covered (which must be
 // sorted and non-overlapping sub-spans of nonNull).
-func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec bitmapIndexSpec, src txn.Source, covered []keyspace.Span) error {
+func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec bitmapIndexSpec, src catalog.ReadSource, covered []keyspace.Span) error {
 	nonNull, err := keyspace.BitmapForwardRangeSpan(uint64(ev.t.Def.ID), spec.id, ev.kt, nil, nil)
 	if err != nil {
 		return err
@@ -408,7 +407,7 @@ func (ev *bitmapEvaluator) recordComplementaryNonNullSpans(spec bitmapIndexSpec,
 }
 
 // nonNullRows returns (LiveRows \ NullRows) as a fresh trackedBitmap in scope.
-func (ev *bitmapEvaluator) nonNullRows(spec bitmapIndexSpec, src txn.Source) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) nonNullRows(spec bitmapIndexSpec, src catalog.ReadSource) (*trackedBitmap, error) {
 	live, err := ev.getLiveRows(src)
 	if err != nil {
 		return nil, err
@@ -431,7 +430,7 @@ func (ev *bitmapEvaluator) nonNullRows(spec bitmapIndexSpec, src txn.Source) (*t
 
 // deriveFalseFromTrue computes FalseBitmap = (LiveRows \ NullRows) \ trueBM
 // and records complementary 0x00 value spans in OCC Reads.
-func (ev *bitmapEvaluator) deriveFalseFromTrue(spec bitmapIndexSpec, src txn.Source, trueBM *trackedBitmap, covered []keyspace.Span) (*trackedBitmap, error) {
+func (ev *bitmapEvaluator) deriveFalseFromTrue(spec bitmapIndexSpec, src catalog.ReadSource, trueBM *trackedBitmap, covered []keyspace.Span) (*trackedBitmap, error) {
 	if err := ev.recordComplementaryNonNullSpans(spec, src, covered); err != nil {
 		return nil, err
 	}
@@ -1181,7 +1180,7 @@ func (ev *bitmapEvaluator) evalPK(e *BitmapExpr, needTrue, needFalse bool) (bitm
 	return bitmapEvalPair{trueBM: trueBM, falseBM: falseBM}, nil
 }
 
-func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src txn.Source, covered []keyspace.Span) error {
+func (ev *bitmapEvaluator) recordComplementaryTableRowSpans(src catalog.ReadSource, covered []keyspace.Span) error {
 	full, err := keyspace.TableRowSpan(uint64(ev.t.Def.ID), ev.kt.Scope())
 	if err != nil {
 		return err
@@ -1287,7 +1286,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 	// Pull back hop by hop from len(Hops)-1 down to 0.
 	for i := len(le.Hops) - 1; i >= 0; i-- {
 		hop := le.Hops[i]
-		if i > 0 && !HasBitmapIndexes(hop.Origin.Def) {
+		if i > 0 && !catalog.HasBitmapIndexes(hop.Origin.Def) {
 			var nextTrue, nextFalse [][]types.Value
 			if needTrue {
 				nextTrue, err = pullBackHopToPKs(ev.tx, ev.acct, ev.scope, hop, truePKs, &ev.scannedBytes)
@@ -1366,7 +1365,7 @@ func (ev *bitmapEvaluator) evalLink(le *BitmapLinkExpr, needTrue, needFalse bool
 
 // extractPKsFromBitmap converts each row_id in bm on table t into its decoded
 // primary-key value tuple via row_id_map, charging held tuples against scope.
-func extractPKsFromBitmap(tx ReverseTxn, acct, scope *account.Statement, t Table, pkSrc txn.Source, bm *bitmap.RoaringBitmap, scannedBytes *int64) ([][]types.Value, error) {
+func extractPKsFromBitmap(tx ReverseTxn, acct, scope *account.Statement, t Table, pkSrc catalog.ReadSource, bm *bitmap.RoaringBitmap, scannedBytes *int64) ([][]types.Value, error) {
 	if bm == nil || bm.IsEmpty() {
 		return nil, nil
 	}
@@ -1426,7 +1425,7 @@ func extractPKsFromBitmap(tx ReverseTxn, acct, scope *account.Statement, t Table
 		for i, pos := range pkPositions {
 			pkVals[i] = fullRow[pos]
 		}
-		if err := scope.Hold(ValuesMemorySize(pkVals)); err != nil {
+		if err := scope.Hold(account.ValuesMemorySize(pkVals)); err != nil {
 			loopErr = err
 			return false
 		}
@@ -1479,7 +1478,7 @@ func evalUniqueTargetPKs(tx ReverseTxn, acct, scope *account.Statement, target T
 			for i, pos := range pkPositions {
 				pkVals[i] = fullRow[pos]
 			}
-			if err := scope.Hold(HashEntryOverhead + len(rowKey) + ValuesMemorySize(pkVals)); err != nil {
+			if err := scope.Hold(account.HashEntryOverhead + len(rowKey) + account.ValuesMemorySize(pkVals)); err != nil {
 				return err
 			}
 			seen[string(rowKey)] = struct{}{}
@@ -1669,7 +1668,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 			}
 			tk := encodeLinkTupleKey(enc)
 			if _, exists := targetSet[tk]; !exists {
-				if err := tupleScope.Hold(HashEntryOverhead + len(tk)); err != nil {
+				if err := tupleScope.Hold(account.HashEntryOverhead + len(tk)); err != nil {
 					out.release()
 					return nil, err
 				}
@@ -1832,7 +1831,7 @@ func pullBackHop(tx ReverseTxn, acct, scope *account.Statement, hop BitmapLinkHo
 			}
 			tk := encodeLinkTupleKey(enc)
 			if _, exists := targetSet[tk]; !exists {
-				if err := workScope.Hold(HashEntryOverhead + len(tk)); err != nil {
+				if err := workScope.Hold(account.HashEntryOverhead + len(tk)); err != nil {
 					out.release()
 					return nil, err
 				}
@@ -1979,7 +1978,7 @@ func newLazyLinkUniqueProbe(scope *account.Statement, hops []BitmapLinkHop, uniq
 		}
 		ks := string(tKey)
 		if _, exists := set[ks]; !exists {
-			if err := scope.Hold(HashEntryOverhead + len(ks)); err != nil {
+			if err := scope.Hold(account.HashEntryOverhead + len(ks)); err != nil {
 				return nil, err
 			}
 			set[ks] = struct{}{}
@@ -1997,7 +1996,7 @@ func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop BitmapL
 		return nil, nil
 	}
 	origin := hop.Origin
-	lay, err := origin.layout(Key{Kind: PrimaryKey})
+	lay, err := origin.layout(catalog.Key{Kind: catalog.PrimaryKeyKind})
 	if err != nil {
 		return nil, err
 	}
@@ -2042,7 +2041,7 @@ func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop BitmapL
 			for i, pos := range pkColPos {
 				pkTuple[i] = fullRow[pos]
 			}
-			if err := scope.Hold(ValuesMemorySize(pkTuple)); err != nil {
+			if err := scope.Hold(account.ValuesMemorySize(pkTuple)); err != nil {
 				return err
 			}
 			out = append(out, pkTuple)
@@ -2275,7 +2274,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement
 			for j, col := range nextHop.Cols {
 				nextVals[j] = decoded[col.ColPos]
 			}
-			if err := p.scope.Hold(HashEntryOverhead + len(tKey) + ValuesMemorySize(nextVals)); err != nil {
+			if err := p.scope.Hold(account.HashEntryOverhead + len(tKey) + account.ValuesMemorySize(nextVals)); err != nil {
 				return false, err
 			}
 			p.midMemo[i][string(tKey)] = nextVals
@@ -2321,7 +2320,7 @@ func (p *lazyLinkProbe) probeFirstHopVals(tx ReverseTxn, acct *account.Statement
 		}
 		hit = p.targetBM.bm.Contains(rowID)
 	}
-	if err := p.scope.Hold(HashEntryOverhead + len(tKey) + 1); err != nil {
+	if err := p.scope.Hold(account.HashEntryOverhead + len(tKey) + 1); err != nil {
 		return false, err
 	}
 	p.finalMemo[string(tKey)] = hit
@@ -2525,7 +2524,7 @@ func pullBackChainFromTarget(tx ReverseTxn, acct, scope *account.Statement, hops
 	}
 	for i := len(hops) - 1; i >= 0; i-- {
 		hop := hops[i]
-		if i > 0 && !HasBitmapIndexes(hop.Origin.Def) {
+		if i > 0 && !catalog.HasBitmapIndexes(hop.Origin.Def) {
 			pks, err = pullBackHopToPKs(tx, acct, scope, hop, pks, scannedBytes)
 			if err != nil {
 				return nil, err

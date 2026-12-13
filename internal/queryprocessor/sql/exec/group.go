@@ -3,7 +3,6 @@ package exec
 import (
 	"hash/maphash"
 
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
@@ -115,7 +114,7 @@ func (r *run) passGroups(n *plan.Group, all *groups, out emit) error {
 			}
 			row = append(row, v)
 		}
-		more, err := out(row, access.ValuesMemorySize(row))
+		more, err := out(row, account.ValuesMemorySize(row))
 		if err != nil || !more {
 			return err
 		}
@@ -181,7 +180,7 @@ func (s *groups) find(r *run, keys []types.Value, aggs []*bind.Aggregate) (*grou
 			distinctAggs++
 		}
 	}
-	if err := s.acct.Hold(access.GroupMemorySize(keys, len(aggs), distinctAggs)); err != nil {
+	if err := s.acct.Hold(account.GroupMemorySize(keys, len(aggs), distinctAggs)); err != nil {
 		return nil, err
 	}
 	g := newGroup(keys, aggs)

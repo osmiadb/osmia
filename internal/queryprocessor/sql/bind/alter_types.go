@@ -10,7 +10,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/functions"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/sqltypes"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -255,7 +254,7 @@ func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.T
 		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the link %s of the table %s points to its rows; drop that link first", col.Name, l.LinkName, l.TableName),
 			dberr.Field(reasons.MetadataObjectType, "link"),
 			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, access.LinkName(l.TableName, l.LinkName)))
+			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))
 	}
 	for _, l := range t.Links {
 		if slices.Contains(l.Columns, col.ID) {
@@ -318,7 +317,7 @@ func (b *binder) checkDependents(a *AlterTable, short, column string) error {
 			}
 		}
 	}
-	tbl := Table{Table: access.Table{Def: t, Name: a.Full}, Schema: strings.TrimSuffix(a.Full, "."+short), Object: short, As: short}
+	tbl := Table{TableRef: catalog.TableRef{Def: t, Name: a.Full}, Schema: strings.TrimSuffix(a.Full, "."+short), Object: short, As: short}
 	for _, ck := range t.Checks {
 		e, err := parseKept(t, ck.Condition.SQL)
 		if err != nil {

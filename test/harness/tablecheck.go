@@ -290,7 +290,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x of table %d, which has no descriptor", lsn, ctrKey, id)
 			continue
 		}
-		if !access.HasBitmapIndexes(t) {
+		if !catalog.HasBitmapIndexes(t) {
 			c.add("TX-2", "the committed entry at LSN %d writes row_id_counter %x for unindexed table %d", lsn, ctrKey, id)
 			continue
 		}
@@ -338,7 +338,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	preLive := map[preservedKey]bool{}
 	for tid, rows := range c.model.rows {
 		t := tableByID(tid)
-		if t == nil || !access.HasBitmapIndexes(t) {
+		if t == nil || !catalog.HasBitmapIndexes(t) {
 			continue
 		}
 		for rawKey, sr := range rows {
@@ -355,7 +355,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	storedRowIDs := map[preservedKey]int{}
 	for rawKey, r := range ch.stored {
 		t := ch.rowTables[rawKey]
-		if !access.HasBitmapIndexes(t) || r.rowID == 0 {
+		if !catalog.HasBitmapIndexes(t) || r.rowID == 0 {
 			continue
 		}
 		if ck, ok := rowCtrKey(t, []byte(rawKey)); ok {
@@ -368,7 +368,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 	for _, rawKey := range slices.Sorted(maps.Keys(ch.stored)) {
 		r := ch.stored[rawKey]
 		t := ch.rowTables[rawKey]
-		if !access.HasBitmapIndexes(t) {
+		if !catalog.HasBitmapIndexes(t) {
 			if r.rowID != 0 {
 				c.add("TX-5", "the committed entry at LSN %d writes row %x of unindexed table %d with non-zero row_id %d", lsn, rawKey, t.ID, r.rowID)
 			}
@@ -441,7 +441,7 @@ func (c *txChecker) checkRowIDs(lsn logentry.LSN, ch *entryChanges) {
 			continue
 		}
 		t := tableByID(catalog.ObjectID(tid))
-		if t == nil || !access.HasBitmapIndexes(t) {
+		if t == nil || !catalog.HasBitmapIndexes(t) {
 			continue
 		}
 		_, kt, rid, err := keyspace.DecodeRowIdMapKey([]byte(key), t.HasTenant())

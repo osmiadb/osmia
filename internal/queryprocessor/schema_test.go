@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 )
@@ -41,13 +40,13 @@ func TestTheEntryOfADropOfANamespaceDeletesTheRangesOfItsTables(t *testing.T) {
 			t.Errorf("the entry of DROP SCHEMA has the mutation %v, want only deletes", m)
 		}
 	}
-	if want := len(tables) * len(access.TableSpans(1)); ranges != want || deletes != 2*len(tables)+2 {
+	if want := len(tables) * len(catalog.TableSpans(1)); ranges != want || deletes != 2*len(tables)+2 {
 		t.Errorf("the entry of DROP SCHEMA has %d range deletes and %d deletes, want %d and %d", ranges, deletes, want, 2*len(tables)+2)
 	}
 	state = lastState(t, e)
 	keys := [][]byte{catalog.NameKey(catalog.NoNamespace, "s"), catalog.DescriptorKey(ns)}
 	for i, id := range tables {
-		for _, s := range access.TableSpans(id) {
+		for _, s := range catalog.TableSpans(id) {
 			if got := keysIn(t, state, s.Start, s.End); len(got) != 0 {
 				t.Errorf("the range [%x, %x) of the dropped table %d has the keys %x after the drop", s.Start, s.End, id, got)
 			}

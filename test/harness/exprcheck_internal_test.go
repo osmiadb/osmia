@@ -6,6 +6,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
@@ -134,15 +135,15 @@ func TestCheckTransactionsReportsAnEntryWithAnotherComputedValue(t *testing.T) {
 	commits[u] = editEntry(t, commits[u], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for k, eff := range mutations {
 			p, ok := eff.(logentry.TablePut)
-			if !ok || !access.RowSpan(ex.ID).Contains(p.Key) {
+			if !ok || !catalog.RowSpan(ex.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := access.Table{Def: ex}.DecodeRow(p.Key, p.Value)
+			row, err := access.Table{TableRef: catalog.TableRef{Def: ex}}.DecodeRow(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
 			row[1] = types.Int64Value(9)
-			if _, p.Value, err = (access.Table{Def: ex}).EncodeRow(row); err != nil {
+			if _, p.Value, err = (access.Table{TableRef: catalog.TableRef{Def: ex}}).EncodeRow(row); err != nil {
 				t.Fatal(err)
 			}
 			mutations[k] = p
@@ -222,10 +223,10 @@ func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {
 	commits[c] = editEntry(t, commits[c], func(mutations []logentry.Mutation) []logentry.Mutation {
 		for k, eff := range mutations {
 			p, ok := eff.(logentry.TablePut)
-			if !ok || !access.RowSpan(gen.ID).Contains(p.Key) {
+			if !ok || !catalog.RowSpan(gen.ID).Contains(p.Key) {
 				continue
 			}
-			row, err := access.Table{Def: gen}.DecodeRow(p.Key, p.Value)
+			row, err := access.Table{TableRef: catalog.TableRef{Def: gen}}.DecodeRow(p.Key, p.Value)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -237,7 +238,7 @@ func TestCheckTransactionsReportsAnotherNowInOneTransaction(t *testing.T) {
 				t.Fatal("a minute after NOW() is outside the range of TIMESTAMP")
 			}
 			row[3] = types.TimestampValue(later)
-			if _, p.Value, err = (access.Table{Def: gen}).EncodeRow(row); err != nil {
+			if _, p.Value, err = (access.Table{TableRef: catalog.TableRef{Def: gen}}).EncodeRow(row); err != nil {
 				t.Fatal(err)
 			}
 			mutations[k] = p

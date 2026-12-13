@@ -42,77 +42,10 @@ import (
 // tenants are apart, so no condition on seq or emitted_at narrows it, and it
 // takes the keys of the index by sequence number alone.
 
-// StreamColumn is a column of the events of a Stream as a statement reads
-// them.
-type StreamColumn struct {
-	Name string
-	Type types.Type
-}
-
-// The positions of the columns of an event in the values of its row.
-const (
-	EventIDColumn = iota
-	SeqColumn
-	EmittedAtColumn
-	VisibleAtColumn
-	TypeColumn
-	TenantColumn
-	OrderingKeyColumn
-	NameColumn
-	HeadersColumn
-	PayloadColumn
-)
-
-// streamColumns holds the columns of the events, in their order.
-var streamColumns = func() []StreamColumn {
-	nullableString, err := types.NullableOf(types.Of(types.String))
-	if err != nil {
-		panic("access: a STRING cannot be Nullable: " + err.Error())
-	}
-	headers, err := types.MapOf(types.Of(types.String), types.Of(types.String))
-	if err != nil {
-		panic("access: a Map cannot have STRING keys and values: " + err.Error())
-	}
-	return []StreamColumn{
-		{Name: "event_id", Type: types.Of(types.UUID)},
-		{Name: "seq", Type: types.Of(types.Uint64)},
-		{Name: "emitted_at", Type: types.Of(types.Timestamp)},
-		{Name: "visible_at", Type: types.Of(types.Timestamp)},
-		{Name: "type", Type: types.Of(types.String)},
-		{Name: "tenant", Type: nullableString},
-		{Name: "ordering_key", Type: nullableString},
-		{Name: "name", Type: nullableString},
-		{Name: "headers", Type: headers},
-		{Name: "payload", Type: types.Of(types.Bytes)},
-	}
-}()
-
-// StreamColumns returns the columns of the events of a Stream, in their
-// order. The caller does not change them.
-func StreamColumns() []StreamColumn { return streamColumns }
-
-// Stream is a Stream as one statement reads or writes it.
-type Stream struct {
-	// Def is the definition of the Stream. It can be shared, so the package
-	// does not change it.
-	Def *catalog.Stream
-	// Name is the name of the Stream with its namespace, for the errors.
-	Name string
-	// Tenant is the tenant ID of the transaction of the statement, or the
-	// zero ID when the transaction has none. With a tenant ID, the
-	// statement reads and writes the events of that tenant alone. Without
-	// one, it reads and writes the events with no tenant, unless Every is
-	// true.
-	Tenant tenant.ID
-	// Every is true when the statement reads the events of every tenant: a
-	// Query without a tenant ID.
-	Every bool
-}
-
 // EventTenant returns the tenant of an event that the transaction of the
 // Stream s emits: the tenant ID of the transaction, or none when the
 // transaction has no tenant ID.
-func EventTenant(s Stream) (hasTenant bool, tenantID string) {
+func EventTenant(s catalog.StreamRef) (hasTenant bool, tenantID string) {
 	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
 		return false, ""
 	}
@@ -174,7 +107,7 @@ func DropStream(tx Txn, ns catalog.ObjectID, name, full string, id catalog.Objec
 // transaction an operation on the events of s. A transaction that emitted
 // events to a Stream, which another transaction dropped after its snapshot,
 // fails with OBJECT_NOT_FOUND.
-func WroteStream(tx Txn, s Stream) {
+func WroteStream(tx Txn, s catalog.StreamRef) {
 	tx.Require(streamExists{id: s.Def.ID, name: s.Name})
 }
 
@@ -236,7 +169,7 @@ type Event struct {
 // its rule, and with SIZE_LIMIT_EXCEEDED when the payload and the headers
 // are larger than an event takes. The headers of the result are in the
 // order of the bytes of their names.
-func NewEvent(s Stream, e Event, id [16]byte) (logentry.StreamEvent, error) {
+func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, error) {
 	if err := checkEventType(e.Type); err != nil {
 		return logentry.StreamEvent{}, err
 	}
@@ -447,7 +380,7 @@ func (r StreamRange) span(id uint64) (lower, upper []byte, ok bool, err error) {
 // read of the range, and passes each event through acct. The events are
 // those at the snapshot of the transaction: no write of the transaction is
 // in them.
-func ScanStream(tx StreamReader, src txn.Source, acct *account.Statement, s Stream, r StreamRange, fn func(values []types.Value) error) error {
+func ScanStream(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
 	id := uint64(s.Def.ID)
 	if testport.Enabled && testport.Defect(defectStreamIgnoresTenant) {
 		r = StreamRange{Every: true}
@@ -534,17 +467,17 @@ func EventValues(e logentry.StreamEvent) ([]types.Value, error) {
 	if !ok {
 		return nil, fmt.Errorf("the event %d has the visible_at %d, outside the range of TIMESTAMP", e.Seq, e.VisibleAt)
 	}
-	values := make([]types.Value, len(streamColumns))
-	values[EventIDColumn] = types.UUIDValue(uuid.UUID(e.EventID))
-	values[SeqColumn] = types.Uint64Value(e.Seq)
-	values[EmittedAtColumn] = types.TimestampValue(emitted)
-	values[VisibleAtColumn] = types.TimestampValue(visible)
-	values[TypeColumn] = types.StringValue(e.Type)
-	values[TenantColumn] = optionalString(e.HasTenant, e.Tenant)
-	values[OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey)
-	values[NameColumn] = optionalString(e.HasName, e.Name)
-	values[HeadersColumn] = headers
-	values[PayloadColumn] = types.BytesValue(string(e.Payload))
+	values := make([]types.Value, len(catalog.StreamColumns()))
+	values[catalog.EventIDColumn] = types.UUIDValue(uuid.UUID(e.EventID))
+	values[catalog.SeqColumn] = types.Uint64Value(e.Seq)
+	values[catalog.EmittedAtColumn] = types.TimestampValue(emitted)
+	values[catalog.VisibleAtColumn] = types.TimestampValue(visible)
+	values[catalog.TypeColumn] = types.StringValue(e.Type)
+	values[catalog.TenantColumn] = optionalString(e.HasTenant, e.Tenant)
+	values[catalog.OrderingKeyColumn] = optionalString(e.HasOrderingKey, e.OrderingKey)
+	values[catalog.NameColumn] = optionalString(e.HasName, e.Name)
+	values[catalog.HeadersColumn] = headers
+	values[catalog.PayloadColumn] = types.BytesValue(string(e.Payload))
 	return values, nil
 }
 

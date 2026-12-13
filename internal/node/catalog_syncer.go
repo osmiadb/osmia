@@ -18,7 +18,6 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -565,7 +564,7 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 				if err == nil {
 					if d, derr := catalog.DecodeDescriptor(id, sv); derr == nil {
 						if _, ok := d.(*catalog.Table); ok {
-							for _, span := range access.TableSpans(id) {
+							for _, span := range catalog.TableSpans(id) {
 								mutations = append(mutations, logentry.TableDeleteRange{
 									Lower: span.Start,
 									Upper: span.End,
@@ -584,7 +583,7 @@ func (s *CatalogSyncer) syncFromDiff(ctx context.Context, sh *shardUnit, target 
 
 // changedTableSpans returns the deletes of the ranges of the keys that the
 // change of the definition of a table at the descriptor key key, from the
-// value before to the value after, takes away, as access.DroppedSpans gives
+// value before to the value after, takes away, as catalog.DroppedSpans gives
 // them, or none when key is not the descriptor key of a table. A Data Shard
 // that catches up by the difference of two catalogs so removes the keys that
 // the entries of the DDL between them removed.
@@ -609,7 +608,7 @@ func changedTableSpans(key, before, after []byte) ([]logentry.Mutation, error) {
 	if !ok || !isTable {
 		return nil, nil
 	}
-	spans, err := access.DroppedSpans(oldTable, newTable)
+	spans, err := catalog.DroppedSpans(oldTable, newTable)
 	if err != nil {
 		return nil, err
 	}

@@ -9,7 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 )
 
 // caseGrowth bounds the bytes of the case mapping of every character, so
@@ -34,11 +34,11 @@ func TestCaseGrowthBoundsTheMappingOfEveryCharacter(t *testing.T) {
 // its lower case U+2C65 has three.
 func TestACaseMappingThatGrowsOverTheLimitFails(t *testing.T) {
 	// The result of k characters has 3k bytes, and a STRING of n bytes
-	// takes access.BytesMemorySize(n).
-	k := (computedMax - access.ValueSlotBytes) / 3
-	pad := computedMax - access.ValueSlotBytes - 3*k
-	if access.BytesMemorySize(3*k+pad) != computedMax {
-		t.Fatalf("access.BytesMemorySize(%d) = %d, want %d", 3*k+pad, access.BytesMemorySize(3*k+pad), computedMax)
+	// takes account.BytesMemorySize(n).
+	k := (computedMax - account.ValueSlotBytes) / 3
+	pad := computedMax - account.ValueSlotBytes - 3*k
+	if account.BytesMemorySize(3*k+pad) != computedMax {
+		t.Fatalf("account.BytesMemorySize(%d) = %d, want %d", 3*k+pad, account.BytesMemorySize(3*k+pad), computedMax)
 	}
 	s := strings.Repeat("Ⱥ", k) + strings.Repeat("a", pad)
 	got, err := mapCase(s, unicode.ToLower, "the function lower", 7)

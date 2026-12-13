@@ -1,7 +1,7 @@
 package exec
 
 import (
-	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -15,7 +15,7 @@ import (
 // statement until it ends, and then releases them: a subquery runs once for
 // each evaluation of its expression, and the rows of one run are not held
 // in the next. A run of a subquery that Holds counts each row that it gives
-// too, by the size of its values, access.ValuesMemorySize: the expression keeps
+// too, by the size of its values, account.ValuesMemorySize: the expression keeps
 // the values of the row until the run ends, and not the rows of the tables
 // that they come from.
 func (r *run) Run(q *bind.Subquery, row []types.Value, env *bind.Env, fn func(row []types.Value, size int) (bool, error)) error {
@@ -73,10 +73,10 @@ func (s *subRun) exit() {
 	s.busy = false
 }
 
-// holdRow holds the row in the account of s, by access.ValuesMemorySize,
+// holdRow holds the row in the account of s, by account.ValuesMemorySize,
 // and passes it to the fn of s.
 func (s *subRun) holdRow(row []types.Value, size int) (bool, error) {
-	if err := s.run.acct.Hold(access.ValuesMemorySize(row)); err != nil {
+	if err := s.run.acct.Hold(account.ValuesMemorySize(row)); err != nil {
 		return false, err
 	}
 	return s.fn(row, size)

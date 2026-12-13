@@ -157,7 +157,7 @@ func TestBuilderBuildsEachRowWithTheDefinitionOfTheCommit(t *testing.T) {
 		txn.RowChange{Key: removed.key, Deleted: true, Origin: removed.key},
 		txn.RowChange{Key: gone.key, Deleted: true},
 	)
-	next := Table{Def: def, Name: tbl.Name}
+	next := Table{TableRef: catalog.TableRef{Def: def, Name: tbl.Name}}
 	want := map[string][]byte{
 		string(updated.key):  encoded(t, next, append(row(1, "updated")[:4], types.Int64Value(7))).value,
 		string(inserted.key): encoded(t, next, append(row(2, "inserted")[:4], types.Int64Value(8))).value,
@@ -196,7 +196,7 @@ func TestARowWithoutAFieldOfAnAddedColumnReadsTheValueOfTheRowsBeforeIt(t *testi
 		{"NULL", nullInt64, types.Null()},
 		{"an empty STRING", nullString, types.StringValue("")},
 	} {
-		next := Table{Def: withAdded(tbl, c.typ, c.origin), Name: tbl.Name}.Prepare()
+		next := Prepare(catalog.TableRef{Def: withAdded(tbl, c.typ, c.origin), Name: tbl.Name})
 		got, err := next.DecodeRow(row.key, row.value)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -205,14 +205,14 @@ func TestARowWithoutAFieldOfAnAddedColumnReadsTheValueOfTheRowsBeforeIt(t *testi
 			t.Errorf("%s: the added column reads %v, want %v", c.name, got[4], c.origin)
 		}
 	}
-	next := Table{Def: withAdded(tbl, nullInt64, types.Int64Value(7)), Name: tbl.Name}
+	next := Table{TableRef: catalog.TableRef{Def: withAdded(tbl, nullInt64, types.Int64Value(7)), Name: tbl.Name}}
 	explicit := encoded(t, next, append(values[:4:4], types.Null()))
 	if got, err := next.DecodeRow(explicit.key, explicit.value); err != nil || !got[4].IsNull() {
 		t.Errorf("a row with an explicit NULL reads %v, %v, want NULL", got, err)
 	}
 	broken := withAdded(tbl, int64Type, types.Int64Value(7))
 	broken.Columns[4].OriginDefault = []byte{3, 1}
-	if _, err := (Table{Def: broken}).DecodeRow(row.key, row.value); err == nil {
+	if _, err := (Table{TableRef: catalog.TableRef{Def: broken}}).DecodeRow(row.key, row.value); err == nil {
 		t.Error("DecodeRow with broken bytes of the rows before a column: no error")
 	}
 }
@@ -235,7 +235,7 @@ func TestBuilderProjectsAStructByTheIDsOfItsFields(t *testing.T) {
 	if err := def.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
 		t.Fatal(err)
 	}
-	tbl := Table{Def: def, Name: "public.places"}
+	tbl := Table{TableRef: catalog.TableRef{Def: def, Name: "public.places"}}
 	place := func(fields ...types.Value) types.Value {
 		return types.ArrayValue([]types.Value{types.StructValue(fields)})
 	}
@@ -254,7 +254,7 @@ func TestBuilderProjectsAStructByTheIDsOfItsFields(t *testing.T) {
 	}
 	evolved.Columns[1].Type, evolved.Columns[1].MaxFieldID = next, last
 	got := buildRows(t, tbl, evolved, map[string][]byte{string(row.key): row.value}, txn.RowChange{Key: row.key, Value: row.value, Origin: row.key})
-	want := encoded(t, Table{Def: evolved, Name: tbl.Name}, []types.Value{types.Int64Value(1), place(types.StringValue("Kyoto"), types.Null())})
+	want := encoded(t, Table{TableRef: catalog.TableRef{Def: evolved, Name: tbl.Name}}, []types.Value{types.Int64Value(1), place(types.StringValue("Kyoto"), types.Null())})
 	if v := got.puts[string(row.key)]; !bytes.Equal(v, want.value) {
 		t.Errorf("the row builds %x, want %x: the city by its ID, and no value of the dropped zip in the new zip", v, want.value)
 	}
@@ -285,7 +285,7 @@ func items(t *testing.T) Table {
 	if _, err := def.AddUnique("code_key", []catalog.ColumnID{4}); err != nil {
 		t.Fatal(err)
 	}
-	return Table{Def: def, Name: "public.items"}.Prepare()
+	return Prepare(catalog.TableRef{Def: def, Name: "public.items"})
 }
 
 // itemRow returns a row of items with the ID id and values from r.
@@ -669,7 +669,7 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next := Table{Def: def, Name: tbl.Name}.Prepare()
+	next := Prepare(catalog.TableRef{Def: def, Name: tbl.Name})
 	state := w.after(again)
 	for id, want := range map[int64]types.Value{11: types.Int64Value(7), 2: types.Int64Value(7), 3: types.Int64Value(8)} {
 		key, err := next.RowKey([]types.Value{types.Int64Value(id)})

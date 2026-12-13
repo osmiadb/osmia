@@ -40,7 +40,7 @@ func execTableWithNullable(t *testing.T, rows [][]types.Value) (*catalog.Table, 
 	}
 	tx := newPageTestTxn(oneTable{t: tbl})
 	acct := newMemAcct(t, nil)
-	atbl := access.Table{Def: tbl, Name: "public.t"}.Prepare()
+	atbl := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
 	for _, vals := range rows {
 		row, err := access.Encode(atbl, vals)
 		if err != nil {

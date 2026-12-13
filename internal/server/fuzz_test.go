@@ -232,12 +232,33 @@ func checkParamsErr(t *testing.T, label string, ps map[string]*osmiav1.Value, er
 // may hold it too. The values under clean names are checked on their own.
 func paramsLeak(t testing.TB, ps map[string]*osmiav1.Value, err error) string {
 	t.Helper()
-	for name := range ps {
-		if strings.Contains(name, fuzzSentinel) {
-			return ""
-		}
+	if hasSentinelKey(ps) {
+		return ""
 	}
 	return sentinelLeak(t, err)
+}
+
+// hasSentinelKey reports whether a name of the parameters ps holds
+// fuzzSentinel.
+func hasSentinelKey(ps map[string]*osmiav1.Value) bool {
+	for name := range ps {
+		if strings.Contains(name, fuzzSentinel) {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanNames returns the values of the parameters ps under clean names, in
+// the order of the sorted names of ps. An error of params for the result may
+// not hold fuzzSentinel, so a leak of a value is caught even when a name of
+// ps holds the sentinel.
+func cleanNames(ps map[string]*osmiav1.Value) map[string]*osmiav1.Value {
+	vs := make([]*osmiav1.Value, 0, len(ps))
+	for _, name := range slices.Sorted(maps.Keys(ps)) {
+		vs = append(vs, ps[name])
+	}
+	return paramsOf(vs...)
 }
 
 func FuzzDecodeParams(f *testing.F) {
@@ -291,6 +312,10 @@ func FuzzDecodeParams(f *testing.F) {
 			for _, st := range tx.GetSteps() {
 				_, err := params(st.GetParams(), "the statement 1")
 				checkParamsErr(t, "params(ExecuteTxRequest)", st.GetParams(), err)
+				if hasSentinelKey(st.GetParams()) {
+					_, err := params(cleanNames(st.GetParams()), "the statement 1")
+					checkDecodedValueErr(t, "params(ExecuteTxRequest clean names)", err)
+				}
 			}
 		}
 
@@ -511,4 +536,23 @@ func TestParamsLeakAllowsTheSentinelInAName(t *testing.T) {
 	if paramsLeak(t, ps, leaked) == "" {
 		t.Errorf("paramsLeak reported no leak of %q for clean names", leaked.Error())
 	}
+
+	// A name with the sentinel hides a leak of the value under a clean name.
+	// The values under clean names catch it.
+	mixed := map[string]*osmiav1.Value{"a": decimalPV(fuzzSentinel), "z_" + fuzzSentinel: pv(int64(1))}
+	if leak := paramsLeak(t, mixed, leaked); leak != "" {
+		t.Errorf("paramsLeak reported %s for a name with the sentinel, want none", leak)
+	}
+	clean := cleanNames(mixed)
+	if hasSentinelKey(clean) {
+		t.Fatalf("cleanNames returned the names %v, want names without the sentinel", slices.Collect(maps.Keys(clean)))
+	}
+	if !proto.Equal(clean["p1"], mixed["a"]) || !proto.Equal(clean["p2"], mixed["z_"+fuzzSentinel]) {
+		t.Fatalf("cleanNames(%v) = %v, want the values in the order of the sorted names", mixed, clean)
+	}
+	if paramsLeak(t, clean, leaked) == "" {
+		t.Errorf("paramsLeak reported no leak of %q for the values of a under a clean name", leaked.Error())
+	}
+	_, err := params(clean, "the statement 1")
+	checkDecodedValueErr(t, "params(clean names)", err)
 }

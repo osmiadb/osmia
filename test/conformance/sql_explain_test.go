@@ -877,6 +877,8 @@ func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 				sqlStep("CREATE TABLE owners (id INT64, name STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE pets (id INT64, owner INT64, name STRING, PRIMARY KEY (id), LINK owner_link (owner) TO owners)"),
 				sqlStep("CREATE TABLE tags (id INT64, v INT64, w INT64, PRIMARY KEY (id), INDEX (v), INDEX (w))"),
+				sqlStep("CREATE TABLE people (id INT64, name STRING, PRIMARY KEY (id), INDEX (name))"),
+				sqlStep("CREATE TABLE projects (id INT64, owner INT64, name STRING, PRIMARY KEY (id), INDEX (name), INDEX (owner), LINK owner_link (owner) TO people)"),
 			)
 			for _, tc := range []struct {
 				sql  string
@@ -888,6 +890,7 @@ func TestExplainShowsWhetherAPageReadsInTheOrderOfAKey(t *testing.T) {
 				{"SELECT p.id, p.owner_link.name AS o FROM pets AS p ORDER BY p.id", []*osmiav1.Row{paged(readAs("p", "pets"), true), readAs("p.owner_link", "owners", "id")}},
 				{"SELECT id FROM tags WHERE v > 1 ORDER BY id", []*osmiav1.Row{paged(readOf("tags"), true), keyRead("tags", "INDEX", "v", "v")}},
 				{"SELECT id FROM tags WHERE v > 1 ORDER BY w", []*osmiav1.Row{keyRead("tags", "INDEX", "v", "v"), paged(keyRead("tags", "INDEX", "w"), true)}},
+				{"SELECT p.id FROM projects AS p WHERE p.name = 'test' ORDER BY p.owner_link.name", []*osmiav1.Row{keyReadAs("p", "projects", "INDEX", "name", "name"), paged(keyReadAs("p", "projects", "INDEX", "owner", "owner"), true), readAs("p.owner_link", "people", "id"), keyReadAs("p.owner_link", "people", "INDEX", "name")}},
 			} {
 				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, PageSize: 1})
 				if out.code != 0 {

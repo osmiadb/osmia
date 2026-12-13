@@ -368,6 +368,9 @@ type binder struct {
 	paramNames  []string
 	occurrences [][]int
 	ids         []int
+	// valueRow is the row of a multi-row VALUES, counted from 1, while the
+	// binder checks it, and 0 otherwise.
+	valueRow int
 	// rule is the rule of the expression that the definition of a table
 	// keeps, while the binder checks one, and nil otherwise.
 	rule *exprRule

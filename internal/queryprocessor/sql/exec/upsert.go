@@ -90,9 +90,7 @@ func (r *run) upsert(p *plan.Insert, env *bind.Env) (Result, error) {
 			}
 		}
 	case p.StreamDirect:
-		err = r.rows(p.Source, env, nil, func(values []types.Value, _ int) (bool, error) {
-			return true, decide(values)
-		})
+		err = r.streamedRows(p.Source, env, decide)
 	default:
 		err = r.heldRows(p.Source, env, decide)
 	}

@@ -2,6 +2,7 @@ package queryprocessor
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -221,7 +222,17 @@ func TestNamedParamsCheckTheMapOfARequest(t *testing.T) {
 		}
 	}
 	_, err = namedParams(ParamMap{"x": value(types.StringValue(secret)), "y": value(types.StringValue("a"))}, table)
-	if !strings.HasPrefix(err.Error(), "the parameter $x: ") || errMeta(t, err)["sqlOffset"] != "7" {
-		t.Errorf("the error of the value of $x = %q (%v), want the name $x first and the offset 7", err.Error(), errMeta(t, err))
+	if !strings.HasPrefix(err.Error(), "the parameter $x: ") || errMeta(t, err)["sqlOffset"] != "7" || errMeta(t, err)["rowIndex"] != "" {
+		t.Errorf("the error of the value of $x = %q (%v), want the name $x first, the offset 7, and no rowIndex", err.Error(), errMeta(t, err))
+	}
+	inRow := slices.Clone(table)
+	inRow[0].ValueRow = 2
+	_, err = namedParams(ParamMap{"x": value(types.StringValue(secret)), "y": value(types.StringValue("a"))}, inRow)
+	if errMeta(t, err)["rowIndex"] != "1" {
+		t.Errorf("the error of the value of $x in the row 2 of VALUES = %v (%v), want rowIndex 1", err, errMeta(t, err))
+	}
+	_, err = namedParams(ParamMap{"x": value(types.Int64Value(1)), "y": null}, inRow)
+	if !hasReason(err, reasons.TypeMismatch) || errMeta(t, err)["rowIndex"] != "" {
+		t.Errorf("the error of NULL for $y in no row of VALUES = %v (%v), want TYPE_MISMATCH and no rowIndex", err, errMeta(t, err))
 	}
 }

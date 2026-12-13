@@ -46,15 +46,10 @@ func (b *binder) takeDeferred(lv *level) []deferredParam {
 }
 
 func (b *binder) bindUnion(q *syntax.Query, sc *scope, sel *selectPart) error {
-	firstDeferred := b.takeDeferred(sc.level)
 	if len(q.Selects) == 1 {
-		for _, dp := range firstDeferred {
-			if err := b.resolveDeferred(sel.query, dp, types.Type{}); err != nil {
-				return err
-			}
-		}
 		return nil
 	}
+	firstDeferred := b.takeDeferred(sc.level)
 	first := sel.query
 	cols := first.Columns
 	parts := make([]selectPart, len(q.Selects))
@@ -232,7 +227,20 @@ func (b *binder) resolveDeferred(q *Query, dp deferredParam, colType types.Type)
 	if err != nil {
 		return err
 	}
-	q.Items[dp.col] = x
+	// The alias of the item points at the placeholder: fill it in place.
+	*q.Items[dp.col] = *x
 	q.Columns[dp.col].Type = x.typ
+	return nil
+}
+
+// resolveOwnDeferred binds the deferred items of the single SELECT part q
+// at the level lv from the other occurrences of their names. A query of a
+// UNION has resolved them already, and has none left.
+func (b *binder) resolveOwnDeferred(lv *level, q *Query) error {
+	for _, dp := range b.takeDeferred(lv) {
+		if err := b.resolveDeferred(q, dp, types.Type{}); err != nil {
+			return err
+		}
+	}
 	return nil
 }

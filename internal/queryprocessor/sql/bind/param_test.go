@@ -18,21 +18,27 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-func sqlOffsetOf(t *testing.T, err error) (int, bool) {
+// metadataOf returns the metadata of err, an error of the DB, or nil.
+func metadataOf(t *testing.T, err error) map[string]string {
 	t.Helper()
 	e, ok := errors.AsType[*dberr.Error](err)
 	if !ok {
-		return 0, false
+		return nil
 	}
 	details := e.Wire("t").Details()
 	if len(details) == 0 {
-		return 0, false
+		return nil
 	}
 	d, uerr := connectproto.UnmarshalErrorDetail(details[0])
 	if uerr != nil {
 		t.Fatal(uerr)
 	}
-	raw, ok := d.(*errdetails.ErrorInfo).GetMetadata()["sqlOffset"]
+	return d.(*errdetails.ErrorInfo).GetMetadata()
+}
+
+func sqlOffsetOf(t *testing.T, err error) (int, bool) {
+	t.Helper()
+	raw, ok := metadataOf(t, err)["sqlOffset"]
 	if !ok {
 		return 0, false
 	}
@@ -483,21 +489,32 @@ func TestTheParamIDsFollowTheText(t *testing.T) {
 }
 
 // A bare '$<name>' item of a SELECT takes the type of the other occurrences
-// of its name that the statement checked before the items or in an item
-// before it. Without one, it fails with TYPE_MISMATCH at the occurrence.
+// of its name that the statement checked before the items, in an item
+// before it, or in LIMIT, also in a paginated SELECT. ORDER BY that names
+// the item by its alias sorts by the bound item. Without one, it fails with
+// TYPE_MISMATCH at the occurrence.
 func TestABareNamedItemTakesTheTypeOfItsName(t *testing.T) {
 	cat := paramCatalog(t)
 	for _, c := range []struct {
-		sql  string
-		typ  string
-		cols []string
+		sql       string
+		paginated bool
+		typ       string
+		cols      []string
 	}{
-		{"SELECT CAST($x AS INT64) AS a, $x AS b", "INT64", []string{"INT64", "INT64"}},
-		{"SELECT $x AS a FROM t WHERE id = $x", "Nullable(INT64)", []string{"Nullable(INT64)"}},
+		{"SELECT CAST($x AS INT64) AS a, $x AS b", false, "INT64", []string{"INT64", "INT64"}},
+		{"SELECT $x AS a FROM t WHERE id = $x", false, "Nullable(INT64)", []string{"Nullable(INT64)"}},
+		{"SELECT $x AS a FROM t WHERE id = $x ORDER BY a", false, "Nullable(INT64)", []string{"Nullable(INT64)"}},
+		{"SELECT $x AS a FROM t LIMIT $x", false, "Nullable(INT64)", []string{"Nullable(INT64)"}},
+		{"SELECT $x AS a FROM t WHERE id = $x ORDER BY id", true, "Nullable(INT64)", []string{"Nullable(INT64)"}},
+		{"SELECT $x AS a FROM t WHERE id = $x ORDER BY a", true, "Nullable(INT64)", []string{"Nullable(INT64)"}},
 	} {
-		b, err := bindInBound(t, c.sql, cat, cat)
+		parsed, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		b, err := Bind(parsed, Catalog{Uses: cat, Reads: cat}, Request{Paginated: c.paginated})
 		if err != nil {
-			t.Errorf("bind %q: %v", c.sql, err)
+			t.Errorf("bind %q (paginated %t): %v", c.sql, c.paginated, err)
 			continue
 		}
 		q := b.Statement.(*Select)
@@ -506,7 +523,12 @@ func TestABareNamedItemTakesTheTypeOfItsName(t *testing.T) {
 			cols = append(cols, col.Type.String())
 		}
 		if len(b.Named) != 1 || b.Named[0].Type.String() != c.typ || !slices.Equal(cols, c.cols) {
-			t.Errorf("bind %q: $x is %+v and the columns %v, want %s and %v", c.sql, b.Named, cols, c.typ, c.cols)
+			t.Errorf("bind %q (paginated %t): $x is %+v and the columns %v, want %s and %v", c.sql, c.paginated, b.Named, cols, c.typ, c.cols)
+		}
+		for i, k := range q.Order {
+			if k.Value.eval == nil && isNull(k.Value.typ) {
+				t.Errorf("bind %q (paginated %t): the key %d of ORDER BY is the unbound item %+v", c.sql, c.paginated, i, k.Value)
+			}
 		}
 	}
 	for _, c := range []struct {
@@ -600,6 +622,54 @@ func TestTheColumnsOfAnUnnestOfAnEmitTakeTheTypesOfItsClauses(t *testing.T) {
 	} {
 		if _, err := bindEmit(t, sql); reasonOf(err) != reasons.TypeMismatch {
 			t.Errorf("bind %q = %v, want TYPE_MISMATCH", sql, err)
+		}
+	}
+}
+
+// A parameter that only one row of a multi-row VALUES holds has the row,
+// counted from 1, in ValueRow, so an error of its value names the row. A
+// named parameter in two rows, in a VALUES of one row, or out of VALUES has
+// none. A later occurrence of a named parameter in a row of a multi-row
+// VALUES whose type the earlier occurrences break names its row.
+func TestAParameterOfOneRowOfVALUESKnowsTheRow(t *testing.T) {
+	cat := paramCatalog(t)
+	for _, c := range []struct {
+		sql  string
+		rows []int
+	}{
+		{"INSERT INTO t (id, s) VALUES (1, 'a'), (?, ?)", []int{2, 2}},
+		{"INSERT INTO t (id, s) VALUES (?, 'a')", []int{0}},
+		{"INSERT INTO t (id, s) VALUES (1, 'a'), ($x, 'b')", []int{2}},
+		{"INSERT INTO t (id, s) VALUES ($x, 'a'), ($x, 'b')", []int{0}},
+		{"INSERT INTO t (id, s) VALUES ($x, 'a')", []int{0}},
+		{"INSERT INTO t (id, s) VALUES (1, 'a'), ($x, 'b') ON CONFLICT (id) DO UPDATE SET id = $x", []int{0}},
+	} {
+		b, err := bindInBound(t, c.sql, cat, cat)
+		if err != nil {
+			t.Errorf("bind %q: %v", c.sql, err)
+			continue
+		}
+		var rows []int
+		for _, p := range b.Params {
+			rows = append(rows, p.ValueRow)
+		}
+		for _, e := range b.Named {
+			rows = append(rows, e.ValueRow)
+		}
+		if !slices.Equal(rows, c.rows) {
+			t.Errorf("bind %q: the parameters are in the rows %v, want %v", c.sql, rows, c.rows)
+		}
+	}
+	for _, c := range []struct {
+		sql string
+		row string
+	}{
+		{"INSERT INTO t (id, s) VALUES (1, $x), ($x, 'b')", "1"},
+		{"INSERT INTO t (id, s) VALUES ($x, $x)", ""},
+	} {
+		_, err := bindInBound(t, c.sql, cat, cat)
+		if reasonOf(err) != reasons.TypeMismatch || metadataOf(t, err)["rowIndex"] != c.row {
+			t.Errorf("bind %q = %v with %v, want TYPE_MISMATCH with rowIndex %q", c.sql, err, metadataOf(t, err), c.row)
 		}
 	}
 }

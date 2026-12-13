@@ -37,6 +37,11 @@ type ParamSpec struct {
 	// one row for each element: an error of an element of the value names
 	// the element by rowIndex.
 	RowIndexed bool
+	// ValueRow is the row of a multi-row VALUES of an INSERT that holds
+	// every occurrence of the parameter, counted from 1, and 0 when the
+	// parameter is in no such row or in two rows: an error of its value
+	// names the row by rowIndex.
+	ValueRow int
 }
 
 // AnyDecimal reports whether DECIMAL precision and scale are unconstrained at
@@ -137,6 +142,7 @@ func (b *binder) bindParam(p *syntax.Param, spec ParamSpec) (*Expr, error) {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the statement has the parameter ? at the offset %d and a $<name> parameter; write all its parameters as $<name>", p.Pos()))
 	}
 	spec.Pos = p.Pos()
+	spec.ValueRow = b.valueRow
 	b.params[p.Index] = spec
 	if p.Name != "" {
 		if err := b.paramOccurrence(p); err != nil {
@@ -235,8 +241,20 @@ func (b *binder) knownParam(p *syntax.Param) (ParamSpec, bool, error) {
 // the other. An argument of a scalar function that takes the base type B
 // takes the nominal type M over B of the other. Every other pair of types
 // unifies only when the types are the same. A type that CAST fixes keeps its
-// Nullable: a NULL of the parameter breaks it unless it is Nullable.
+// Nullable: a NULL of the parameter breaks it unless it is Nullable. The
+// TYPE_MISMATCH of a later occurrence in a row of a multi-row VALUES names
+// the row by rowIndex.
 func unifyParam(name string, a, b ParamSpec) (ParamSpec, error) {
+	out, err := unifySpecs(name, a, b)
+	if err != nil && b.ValueRow > 0 {
+		return ParamSpec{}, AtRow(err, b.ValueRow-1)
+	}
+	return out, err
+}
+
+// unifySpecs returns the spec that unifyParam returns, or its error without
+// rowIndex.
+func unifySpecs(name string, a, b ParamSpec) (ParamSpec, error) {
 	at, bt := a.Type.NonNull(), b.Type.NonNull()
 	out := a
 	switch {
@@ -262,6 +280,9 @@ func unifyParam(name string, a, b ParamSpec) (ParamSpec, error) {
 		out.Type = withNull(out.Type, a.Type.Nullable())
 	}
 	out.RowIndexed = a.RowIndexed || b.RowIndexed
+	if a.ValueRow != b.ValueRow {
+		out.ValueRow = 0
+	}
 	return out, nil
 }
 

@@ -1,6 +1,7 @@
 package queryprocessor
 
 import (
+	"math"
 	"strconv"
 	"testing"
 
@@ -70,6 +71,9 @@ func TestAnErrorOfAnInputRowNamesItsRow(t *testing.T) {
 	}{
 		{"INSERT INTO t (id, v) VALUES (1, 0), ('x', 0)", nil, reasons.TypeMismatch, 1},
 		{"INSERT INTO t (id, v) VALUES ('x', 0)", nil, reasons.TypeMismatch, -1},
+		{"INSERT INTO t (id, v) VALUES (1, 0), (?, 0)", []types.Value{types.StringValue("x")}, reasons.TypeMismatch, 1},
+		{"INSERT INTO t (id, v) VALUES (?, 0), (?, 0) ON CONFLICT (id) DO NOTHING", []types.Value{types.Int64Value(1), types.StringValue("x")}, reasons.TypeMismatch, 1},
+		{"INSERT INTO t (id, v) VALUES (?, 0)", []types.Value{types.StringValue("x")}, reasons.TypeMismatch, -1},
 		{"INSERT INTO t (id, v) VALUES (1, 0), (2, 0), (3, -1) ON CONFLICT (id) DO NOTHING", nil, reasons.CheckViolation, 2},
 		{"INSERT INTO t (id, v) VALUES (20, 0), (50, 1) ON CONFLICT (id) DO UPDATE SET v = -1", nil, reasons.CheckViolation, 1},
 		{direct + " ON CONFLICT (id) DO NOTHING", []types.Value{pairs(pair(5, types.Int64Value(0)), pair(6, types.Int64Value(-1)))}, reasons.CheckViolation, 1},
@@ -78,6 +82,8 @@ func TestAnErrorOfAnInputRowNamesItsRow(t *testing.T) {
 		{"INSERT INTO c (id, p) SELECT u.id, u.p FROM unnest(?) AS u(id INT64, p INT64) ON CONFLICT (id) DO NOTHING", []types.Value{pairs(pair(1, types.Int64Value(1)), pair(2, types.Int64Value(1)), pair(3, types.Int64Value(9)))}, reasons.ReferenceViolation, 2},
 		{direct, []types.Value{pairs(pair(7, types.Int64Value(0)), pair(8, types.StringValue("x")))}, reasons.TypeMismatch, 1},
 		{direct, []types.Value{pairs(pair(7, types.Int64Value(0)), pair(8, types.Int64Value(0)), types.Null())}, reasons.InvalidValue, 2},
+		{"INSERT INTO t (id, v) SELECT u.id + 1, 0 FROM unnest(?) AS u(id INT64)", []types.Value{int64Array(30, math.MaxInt64)}, reasons.ValueOutOfRange, 1},
+		{"INSERT INTO t (id, v) SELECT u.id + 1, 0 FROM unnest(?) AS u(id INT64) ON CONFLICT (id) DO NOTHING", []types.Value{int64Array(30, math.MaxInt64)}, reasons.ValueOutOfRange, 1},
 		{direct + " WHERE u.id > 0", []types.Value{pairs(pair(7, types.Int64Value(0)), pair(8, types.StringValue("x")))}, reasons.TypeMismatch, -1},
 		{"INSERT INTO t (id, v) SELECT count(*), -1 FROM unnest(?) AS u(id INT64)", []types.Value{int64Array()}, reasons.CheckViolation, -1},
 		{"INSERT INTO t (id, v) SELECT count(*), 0 FROM unnest(?) AS u(id INT64)", []types.Value{types.ArrayValue([]types.Value{types.Int64Value(1), types.Null()})}, reasons.InvalidValue, -1},

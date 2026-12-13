@@ -85,9 +85,7 @@ func (r *run) insert(p *plan.Insert, env *bind.Env) (Result, error) {
 			}
 		}
 	case p.StreamDirect:
-		err = r.rows(p.Source, env, nil, func(values []types.Value, _ int) (bool, error) {
-			return true, write(values)
-		})
+		err = r.streamedRows(p.Source, env, write)
 	default:
 		err = r.heldRows(p.Source, env, write)
 	}
@@ -133,6 +131,23 @@ func (r *run) heldRows(q plan.Node, env *bind.Env, write func([]types.Value) err
 		}
 	}
 	return nil
+}
+
+// streamedRows gives each row of the query q to write as q gives it. An
+// error of a row of q is an access.RowError of the row.
+func (r *run) streamedRows(q plan.Node, env *bind.Env, write func([]types.Value) error) error {
+	n := 0
+	err := r.rows(q, env, nil, func(values []types.Value, _ int) (bool, error) {
+		if err := write(values); err != nil {
+			return false, err
+		}
+		n++
+		return true, nil
+	})
+	if _, ok := errors.AsType[*access.RowError](err); err != nil && !ok {
+		return &access.RowError{Row: n, Err: err}
+	}
+	return err
 }
 
 // insertValues evaluates the expressions exprs of a row of VALUES, and

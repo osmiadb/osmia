@@ -105,14 +105,32 @@ func withinParameter(err error, name string) error {
 
 // validateParam checks one runtime value v against its statically inferred
 // specification spec. An error of an element of the array of a RowIndexed
-// parameter names the element by rowIndex.
+// parameter names the element by rowIndex, and an error of a parameter that
+// one row of a multi-row VALUES holds names that row.
 func validateParam(v types.Value, spec bind.ParamSpec) error {
+	row, err := checkParam(v, spec)
+	if err == nil {
+		return nil
+	}
+	if row < 0 {
+		row = spec.ValueRow - 1
+	}
+	if row >= 0 {
+		return bind.AtRow(err, row)
+	}
+	return err
+}
+
+// checkParam checks v against spec as validateParam does, and returns the
+// index of the element of the array of a RowIndexed parameter that fails,
+// or -1.
+func checkParam(v types.Value, spec bind.ParamSpec) (int, error) {
 	if v.IsNull() {
 		if spec.Type.Nullable() {
-			return nil
+			return -1, nil
 		}
 		//msgcheck:allow spec.Type is a SQL type name, and spec.Pos is an integer byte offset
-		return dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value is NULL, and the parameter has the type %s", spec.Type)).With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
+		return -1, dberr.New(reasons.TypeMismatch, fmt.Sprintf("the value is NULL, and the parameter has the type %s", spec.Type)).With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
 	}
 	var err error
 	row := -1
@@ -125,10 +143,7 @@ func validateParam(v types.Value, spec bind.ParamSpec) error {
 		//msgcheck:allow spec.Pos is an integer byte offset
 		err = e.With(dberr.Field(reasons.MetadataSqlOffset, strconv.Itoa(spec.Pos)))
 	}
-	if err != nil && row >= 0 {
-		return bind.AtRow(err, row)
-	}
-	return err
+	return row, err
 }
 
 // validateElems checks each element of the non-NULL Array value v against

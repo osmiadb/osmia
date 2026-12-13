@@ -70,12 +70,17 @@ func (b *binder) bindInsert(s *syntax.Insert) (Statement, error) {
 
 // insertValues binds the rows of VALUES of an INSERT into the columns
 // targets of the table t, positions in the columns of t. With two or more
-// rows, an error of a row names it by rowIndex.
+// rows, an error of a row names it by rowIndex, and so does an error of
+// the value of a parameter that only one row holds.
 func (b *binder) insertValues(values [][]syntax.Expr, t Table, targets []int) ([][]*Expr, error) {
+	defer func() { b.valueRow = 0 }()
 	rows := make([][]*Expr, len(values))
 	for i, row := range values {
 		if len(row) != len(targets) {
 			return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the row %d of VALUES has %d values, and the statement inserts %d columns", i+1, len(row), len(targets)))
+		}
+		if len(values) > 1 {
+			b.valueRow = i + 1
 		}
 		rows[i] = make([]*Expr, len(row))
 		for j, e := range row {

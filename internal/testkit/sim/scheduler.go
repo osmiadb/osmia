@@ -1,0 +1,499 @@
+package sim
+
+import (
+	"container/heap"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Mode is how a Scheduler picks the actor of the next step.
+type Mode uint8
+
+const (
+	// Uniform picks one of the runnable actors at random, each with the
+	// same chance.
+	Uniform Mode = iota + 1
+	// PCT picks the runnable actor of the highest priority. Each actor gets
+	// a random priority from the seed and its name, and the priority of the
+	// picked actor drops to the lowest at a few steps chosen at random. Such
+	// runs find a race that needs one actor to stop at a certain step, which
+	// a Uniform run almost never makes.
+	PCT
+)
+
+func (m Mode) String() string {
+	switch m {
+	case Uniform:
+		return "uniform"
+	case PCT:
+		return "pct"
+	}
+	return fmt.Sprintf("Mode(%d)", uint8(m))
+}
+
+// StarvationLimit is the number of steps in a row after which a PCT
+// Scheduler drops the priority of an actor that it picked each time while
+// other actors were runnable. An actor that polls, such as a loop that waits
+// for another actor, would run alone forever without it.
+const StarvationLimit = 100
+
+// NodeID names a node of a simulation.
+type NodeID int
+
+// ActorID names an actor: a source of events that run in their order. A
+// PCT Scheduler gives each actor its own priority, so the actors are small:
+// one direction of a link, the disk of a node, the ticks of a node, or one
+// client.
+type ActorID string
+
+// LinkActor is the actor of the messages from one node to another.
+func LinkActor(from, to NodeID) ActorID { return ActorID(fmt.Sprintf("link/%d->%d", from, to)) }
+
+// DiskActor is the actor of the disk of a node.
+func DiskActor(n NodeID) ActorID { return ActorID(fmt.Sprintf("disk/%d", n)) }
+
+// TickActor is the actor of the ticks and timers of a node.
+func TickActor(n NodeID) ActorID { return ActorID(fmt.Sprintf("tick/%d", n)) }
+
+// ClientActor is the actor of one client.
+func ClientActor(i int) ActorID { return ActorID(fmt.Sprintf("client/%d", i)) }
+
+// SchedulerConfig configures a Scheduler.
+type SchedulerConfig struct {
+	Seed uint64
+	// Budget is the number of steps that the run expects to take. A PCT
+	// Scheduler chooses the steps at which priorities drop from 1 to
+	// Budget. It must be positive. A run may take more steps.
+	Budget int
+	// Mode is the mode of the Scheduler. When it is zero, the seed chooses
+	// Uniform or PCT, each with the chance of one half.
+	Mode Mode
+	// Depth is the number of steps at which a PCT Scheduler drops a
+	// priority: 1 or 2. When it is zero, the seed chooses it.
+	Depth int
+}
+
+// Scheduler runs events on virtual time, one step at a time. Virtual time
+// starts at 0. A step runs the first event of one actor whose events are
+// due: their time is not after the current time. When no event is due,
+// the step first moves the time to the earliest event. The runs of the
+// same config and the same calls are the same.
+//
+// The methods are safe for concurrent use. Step runs the event on its own
+// goroutine, without a lock held, so the event may call the Scheduler.
+type Scheduler struct {
+	mu sync.Mutex
+
+	mode  Mode
+	depth int
+	// drops are the steps after which a PCT Scheduler drops the priority of
+	// the picked actor.
+	drops []uint64
+	seed  uint64
+	// pick draws the actors of Uniform steps.
+	pick *rand.Rand
+
+	now   time.Duration
+	steps uint64
+
+	// future holds the events that are not due, with the earliest first.
+	future eventHeap
+	actors map[ActorID]*actor
+	// runnable holds the actors that have a due event: in the order of
+	// their names for Uniform, and as a heap of the highest priority first
+	// for PCT.
+	runnable []*actor
+
+	// last is the actor of the last step, and streak the number of steps
+	// in a row that picked it while other actors were runnable.
+	last   *actor
+	streak int
+	// floor is the priority that the next dropped actor gets: below every
+	// priority given before.
+	floor int64
+}
+
+type actor struct {
+	id ActorID
+	// ready holds the due events of the actor in their order, from head.
+	// A canceled event stays until a step passes it.
+	ready []*Event
+	head  int
+	// live is the number of the due events that are not canceled.
+	live int
+	// prio is the PCT priority. It starts at a number drawn from the seed
+	// and the name of the actor.
+	prio int64
+	// seq is the number of the events scheduled on the actor.
+	seq uint64
+	// index is the place of the actor in runnable, or -1.
+	index int
+}
+
+type eventState uint8
+
+const (
+	pending eventState = iota
+	due
+	done
+)
+
+// Event is an event that a Scheduler runs once.
+type Event struct {
+	s     *Scheduler
+	at    time.Duration
+	seq   uint64
+	actor *actor
+	fn    func()
+	state eventState
+	// index is the place of the event in future while it is pending.
+	index int
+}
+
+// At returns the virtual time of the event.
+func (e *Event) At() time.Duration { return e.at }
+
+// Cancel keeps the event from running, and reports whether it did: it
+// reports false when the event ran or was canceled.
+func (e *Event) Cancel() bool {
+	s := e.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch e.state {
+	case pending:
+		heap.Remove(&s.future, e.index)
+	case due:
+		a := e.actor
+		a.live--
+		if a.live == 0 {
+			s.idleLocked(a)
+		}
+	case done:
+		return false
+	}
+	e.state = done
+	return true
+}
+
+// NewScheduler returns a Scheduler for cfg. It panics when the budget is
+// not positive, or the mode or the depth is not valid.
+func NewScheduler(cfg SchedulerConfig) *Scheduler {
+	if cfg.Budget <= 0 {
+		panic(fmt.Sprintf("sim: the scheduler budget is %d; it must be positive", cfg.Budget))
+	}
+	s := &Scheduler{
+		mode:   cfg.Mode,
+		depth:  cfg.Depth,
+		seed:   cfg.Seed,
+		pick:   Stream(cfg.Seed, "sched/pick"),
+		actors: map[ActorID]*actor{},
+	}
+	setup := Stream(cfg.Seed, "sched/setup")
+	modeDraw, depthDraw := setup.IntN(2), setup.IntN(2)
+	switch s.mode {
+	case 0:
+		s.mode = Uniform + Mode(modeDraw)
+	case Uniform, PCT:
+	default:
+		panic(fmt.Sprintf("sim: the scheduler mode is %d; it must be uniform or pct", cfg.Mode))
+	}
+	switch s.depth {
+	case 0:
+		s.depth = 1 + depthDraw
+	case 1, 2:
+	default:
+		panic(fmt.Sprintf("sim: the scheduler depth is %d; it must be 1 or 2", cfg.Depth))
+	}
+	// The drop steps are distinct, drawn without replacement: the k-th draw
+	// counts only the steps not drawn yet.
+	for len(s.drops) < min(s.depth, cfg.Budget) {
+		step := 1 + setup.Uint64N(uint64(cfg.Budget-len(s.drops)))
+		for _, d := range s.drops {
+			if d <= step {
+				step++
+			}
+		}
+		s.drops = append(s.drops, step)
+		slices.Sort(s.drops)
+	}
+	return s
+}
+
+// Mode returns the mode of s.
+func (s *Scheduler) Mode() Mode { return s.mode }
+
+// Depth returns the number of steps at which a PCT Scheduler drops a
+// priority.
+func (s *Scheduler) Depth() int { return s.depth }
+
+// Now returns the virtual time of s.
+func (s *Scheduler) Now() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.now
+}
+
+// Steps returns the number of steps that s ran.
+func (s *Scheduler) Steps() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.steps
+}
+
+// Pending reports whether s has an event to run.
+func (s *Scheduler) Pending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.runnable) > 0 || len(s.future) > 0
+}
+
+// At schedules fn on actor at the virtual time at, and returns the event.
+// An event whose time passed is due at once.
+func (s *Scheduler) At(at time.Duration, actor ActorID, fn func()) *Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.actorLocked(actor)
+	a.seq++
+	e := &Event{s: s, at: max(at, s.now), seq: a.seq, actor: a, fn: fn}
+	if e.at <= s.now {
+		s.dueLocked(e)
+	} else {
+		heap.Push(&s.future, e)
+	}
+	return e
+}
+
+// After schedules fn on actor after d of virtual time, and returns the
+// event.
+func (s *Scheduler) After(d time.Duration, actor ActorID, fn func()) *Event {
+	s.mu.Lock()
+	now := s.now
+	s.mu.Unlock()
+	return s.At(now+max(d, 0), actor, fn)
+}
+
+// Step runs one event, and reports false when s has no event to run.
+func (s *Scheduler) Step() bool {
+	s.mu.Lock()
+	e := s.nextLocked()
+	s.mu.Unlock()
+	if e == nil {
+		return false
+	}
+	e.fn()
+	return true
+}
+
+// Run runs steps until s has no event or ran limit steps, and returns the
+// number of steps that it ran.
+func (s *Scheduler) Run(limit int) int {
+	n := 0
+	for n < limit && s.Step() {
+		n++
+	}
+	return n
+}
+
+func (s *Scheduler) actorLocked(id ActorID) *actor {
+	a := s.actors[id]
+	if a == nil {
+		a = &actor{id: id, index: -1, prio: 1 + Stream(s.seed, "sched/prio/"+string(id)).Int64N(1<<62)}
+		s.actors[id] = a
+	}
+	return a
+}
+
+func (s *Scheduler) dueLocked(e *Event) {
+	e.state = due
+	a := e.actor
+	a.ready = append(a.ready, e)
+	a.live++
+	if a.index < 0 {
+		s.run(a)
+	}
+}
+
+// nextLocked takes the event of the next step, or returns nil.
+func (s *Scheduler) nextLocked() *Event {
+	if len(s.runnable) == 0 {
+		if len(s.future) == 0 {
+			return nil
+		}
+		s.now = s.future[0].at
+		for len(s.future) > 0 && s.future[0].at <= s.now {
+			s.dueLocked(heap.Pop(&s.future).(*Event))
+		}
+	}
+	a := s.pickLocked()
+	s.steps++
+	if s.mode == PCT {
+		s.prioritizeLocked(a)
+	}
+	var e *Event
+	for e == nil {
+		if c := a.ready[a.head]; c.state == due {
+			e = c
+		}
+		a.ready[a.head] = nil
+		a.head++
+	}
+	e.state = done
+	a.live--
+	switch {
+	case a.live == 0:
+		s.idleLocked(a)
+	case a.head >= 64 && 2*a.head >= len(a.ready):
+		n := copy(a.ready, a.ready[a.head:])
+		clear(a.ready[n:])
+		a.ready, a.head = a.ready[:n], 0
+	}
+	return e
+}
+
+// idleLocked removes a, which has no due event left, from the runnable
+// actors.
+func (s *Scheduler) idleLocked(a *actor) {
+	clear(a.ready[a.head:])
+	a.ready, a.head = a.ready[:0], 0
+	s.unrun(a)
+}
+
+func (s *Scheduler) pickLocked() *actor {
+	if s.mode == Uniform {
+		return s.runnable[s.pick.IntN(len(s.runnable))]
+	}
+	return s.runnable[0]
+}
+
+// prioritizeLocked drops the priority of a, the actor of this step, at a
+// drop step, and when it ran StarvationLimit steps in a row while other
+// actors were runnable.
+func (s *Scheduler) prioritizeLocked(a *actor) {
+	switch {
+	case len(s.runnable) == 1:
+		s.streak = 0
+	case a == s.last:
+		s.streak++
+	default:
+		s.streak = 1
+	}
+	s.last = a
+	drop := s.streak >= StarvationLimit
+	for len(s.drops) > 0 && s.drops[0] == s.steps {
+		s.drops = s.drops[1:]
+		drop = true
+	}
+	if drop {
+		s.streak = 0
+		a.prio = s.floor
+		s.floor--
+		heap.Fix(actorHeap{s}, a.index)
+	}
+}
+
+// run adds a to the runnable actors.
+func (s *Scheduler) run(a *actor) {
+	if s.mode == Uniform {
+		i, _ := slices.BinarySearchFunc(s.runnable, a.id, func(b *actor, id ActorID) int { return strings.Compare(string(b.id), string(id)) })
+		s.runnable = slices.Insert(s.runnable, i, a)
+		s.renumber(i)
+		return
+	}
+	heap.Push(actorHeap{s}, a)
+}
+
+// unrun removes a from the runnable actors.
+func (s *Scheduler) unrun(a *actor) {
+	if s.mode == Uniform {
+		i := a.index
+		s.runnable = slices.Delete(s.runnable, i, i+1)
+		a.index = -1
+		s.renumber(i)
+		return
+	}
+	heap.Remove(actorHeap{s}, a.index)
+}
+
+// renumber sets the index of each Uniform runnable actor from place i on.
+func (s *Scheduler) renumber(i int) {
+	for ; i < len(s.runnable); i++ {
+		s.runnable[i].index = i
+	}
+}
+
+// actorHeap is the heap of the runnable actors of a PCT Scheduler, with the
+// highest priority first. Actors of the same priority come in the order of
+// their names.
+type actorHeap struct{ s *Scheduler }
+
+func (h actorHeap) Len() int { return len(h.s.runnable) }
+
+func (h actorHeap) Less(i, j int) bool {
+	a, b := h.s.runnable[i], h.s.runnable[j]
+	if a.prio != b.prio {
+		return a.prio > b.prio
+	}
+	return a.id < b.id
+}
+
+func (h actorHeap) Swap(i, j int) {
+	r := h.s.runnable
+	r[i], r[j] = r[j], r[i]
+	r[i].index, r[j].index = i, j
+}
+
+func (h actorHeap) Push(x any) {
+	a := x.(*actor)
+	a.index = len(h.s.runnable)
+	h.s.runnable = append(h.s.runnable, a)
+}
+
+func (h actorHeap) Pop() any {
+	r := h.s.runnable
+	a := r[len(r)-1]
+	r[len(r)-1] = nil
+	h.s.runnable = r[:len(r)-1]
+	a.index = -1
+	return a
+}
+
+// eventHeap is a heap of pending events, with the earliest first. Events of
+// the same time come in the order of the names of their actors, and of their
+// scheduling on one actor, so the order does not depend on which goroutine
+// scheduled first.
+type eventHeap []*Event
+
+func (h eventHeap) Len() int { return len(h) }
+
+func (h eventHeap) Less(i, j int) bool {
+	if h[i].at != h[j].at {
+		return h[i].at < h[j].at
+	}
+	if h[i].actor != h[j].actor {
+		return h[i].actor.id < h[j].actor.id
+	}
+	return h[i].seq < h[j].seq
+}
+
+func (h eventHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+
+func (h *eventHeap) Push(x any) {
+	e := x.(*Event)
+	e.index = len(*h)
+	*h = append(*h, e)
+}
+
+func (h *eventHeap) Pop() any {
+	old := *h
+	e := old[len(old)-1]
+	old[len(old)-1] = nil
+	*h = old[:len(old)-1]
+	return e
+}

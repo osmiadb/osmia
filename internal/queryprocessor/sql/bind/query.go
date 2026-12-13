@@ -154,16 +154,25 @@ func (b *binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 		return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("ORDER BY SWITCH has %d WHEN branches, more than the limit of %d", len(sw.Branches), MaxSwitchBranches))
 	}
 	out := &OrderSwitch{Name: sw.Param.Name, Branches: make([]SwitchBranch, len(sw.Branches))}
-	labels := make(map[string]int, len(sw.Branches))
+	// The checks compare the labels one by one: a switch has at most
+	// MaxSwitchBranches branches, and an index that a map of the labels gave
+	// would make the errors derive from the literals.
+	branchOf := func(label string, n int) int {
+		for j, w := range sw.Branches[:n] {
+			if w.Label.Text == label {
+				return j
+			}
+		}
+		return -1
+	}
 	for i, w := range sw.Branches {
 		label := w.Label.Text
 		if types.CheckName("ORDER BY SWITCH label", label) != nil {
 			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the label of the WHEN branch at offset %d of ORDER BY SWITCH is not 1 to %d bytes of lowercase letters, digits, and _ that begin with a letter or _", w.Label.At, types.NameMaxBytes))
 		}
-		if j, dup := labels[label]; dup {
-			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the WHEN branches at offsets %d and %d of ORDER BY SWITCH have the same label; give each branch its own label", sw.Branches[j].Label.At, w.Label.At))
+		if branchOf(label, i) >= 0 {
+			return nil, dberr.New(reasons.InvalidValue, fmt.Sprintf("the WHEN branch at offset %d of ORDER BY SWITCH has the label of an earlier branch; give each branch its own label", w.Label.At))
 		}
-		labels[label] = i
 		out.Branches[i].Label = label
 	}
 	bindParam := func() (err error) {
@@ -176,8 +185,8 @@ func (b *binder) switchParam(sw *syntax.OrderSwitch) (*OrderSwitch, error) {
 	if sw.Default == nil {
 		return out, bindParam()
 	}
-	d, ok := labels[sw.Default.Text]
-	if !ok {
+	d := branchOf(sw.Default.Text, len(sw.Branches))
+	if d < 0 {
 		return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the DEFAULT label at offset %d of ORDER BY SWITCH is the label of no WHEN branch; name one of its labels", sw.Default.At))
 	}
 	out.Default = d

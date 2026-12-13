@@ -191,7 +191,9 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 			cb = tablesOnBroken
 		}
 		return func(err error) {
-			m.broken.CompareAndSwap(nil, &err)
+			if m.broken.CompareAndSwap(nil, &err) {
+				m.views.stop(fmt.Errorf("the state machine stopped after a broken layer: %w", err))
+			}
 			if cb != nil {
 				brokenOnce.Do(func() { cb(err) })
 			}
@@ -345,13 +347,19 @@ func (m *Machine) fail(err error) {
 }
 
 // failure returns the error of a failed write of m, or the error with which
-// a layer broke, or nil.
+// a layer broke, or nil. A layer that broke stops the Views.
 func (m *Machine) failure() error {
 	if m.failed != nil {
 		return m.failed
 	}
 	if err := m.broken.Load(); err != nil {
 		return *err
+	}
+	// The Table / State layer breaks before it calls OnBroken, from a task
+	// that can run later.
+	if err := m.tables.Broken(); err != nil {
+		m.onBroken(err)
+		return err
 	}
 	return nil
 }

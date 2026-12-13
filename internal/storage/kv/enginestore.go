@@ -284,6 +284,16 @@ func (s *EngineStore) brokenBy(err error) {
 	})
 }
 
+// Broken returns the error that broke the Store, or nil. The Store breaks
+// at once when a write, a step, or a read fails, also before it calls
+// OnBroken.
+func (s *EngineStore) Broken() error {
+	if err := s.err.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
 // isBroken reports whether the storage engine broke.
 func (s *EngineStore) isBroken() bool {
 	//detcheck:allow non-blocking check for closed broken channel

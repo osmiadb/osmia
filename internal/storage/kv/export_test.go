@@ -63,9 +63,6 @@ func (s *EngineStore) Executor() *background.Executor { return s.executor }
 // Fixed returns the fixed values of the Store.
 func (s *EngineStore) Fixed() base.Fixed { return s.fixed }
 
-// Broken reports whether the storage engine of the Store broke.
-func (s *EngineStore) Broken() bool { return s.isBroken() }
-
 // TestClock is a clock that a test moves. It moves only when the test moves
 // it. It is safe for concurrent use.
 type TestClock struct {

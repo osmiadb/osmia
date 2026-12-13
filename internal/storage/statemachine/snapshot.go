@@ -297,6 +297,10 @@ func (m *Machine) takeSnapshot() (_ *Snapshot, err error) {
 			// The file is a part of the durable state, which the layers
 			// hold, so the layers do not hold what they made durable.
 			err = fmt.Errorf("read the file %s of the snapshot: %w", f.Path, diskerr.Corrupted(err))
+			// The close releases the hold of the files, which can remove
+			// files, so it runs before the Machine stops and calls
+			// OnBroken.
+			err = errors.Join(err, s.Close())
 			m.fail(err)
 			m.onBroken(err)
 			return nil, err

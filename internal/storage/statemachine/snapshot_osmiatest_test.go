@@ -426,3 +426,102 @@ func TestInstallSnapshotWhileTheSourceGoesOn(t *testing.T) {
 		t.Errorf("after the entries after the snapshot, the digest is %s, want the digest %s of the source", got, want)
 	}
 }
+
+// TestAMachineWritesNothingAfterAViewBrokeTheTables breaks the Table / State
+// layer with a read of a View that fails. The layer calls OnBroken from its
+// task, which runs only when the test runs the executor. The small
+// thresholds put a large value in a value file, which the read of the View
+// reads from the disk. Before the task runs, a
+// later install and Apply fail, and write nothing to the disk, and the
+// channels of Wait close.
+func TestAMachineWritesNothingAfterAViewBrokeTheTables(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	src, _ := buildSource(t, vfs.NewMem())
+	snap := takeSnapshot(t, src)
+	disk := newFaultDisk(vfs.ClassRead, "state/kv/")
+	var calls atomic.Int32
+	m := openOnBroken(t, disk, &calls)
+	defer func() { _ = m.Close() }()
+	// The large value is in a value file, which the Get reads.
+	applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{put("a", bigValue)}})
+	if err := m.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	wait := m.Views().Wait(2)
+	v := view(t, m)
+	disk.failing.Store(true)
+	if _, _, err := v.Get([]byte("a")); !errors.Is(err, errDisk) {
+		t.Fatalf("Get = %v, want %v", err, errDisk)
+	}
+	_ = v.Close()
+	disk.failing.Store(false)
+	tables, _ := m.Layers()
+	if tables.Broken() == nil {
+		t.Fatal("the Table / State layer is not broken after the failed read")
+	}
+	disk.counting.Store(true)
+	if err := m.InstallSnapshot(snap); !errors.Is(err, errDisk) {
+		t.Errorf("InstallSnapshot after the broken layer returned %v, want %v", err, errDisk)
+	}
+	if err := m.Apply(2, mustEncode(t, logentry.Entry{LeaderTime: t0, Mutations: []logentry.Mutation{emit(1, 0, "e0")}})); !errors.Is(err, errDisk) {
+		t.Errorf("Apply after the broken layer returned %v, want %v", err, errDisk)
+	}
+	if n := disk.writes.Load(); n != 0 {
+		t.Errorf("the Machine wrote %d times to the disk after the layer broke, want 0", n)
+	}
+	if !isClosed(wait) {
+		t.Error("the channel of Wait(2) is open after the layer broke")
+	}
+	if calls.Load() != 1 {
+		t.Errorf("OnBroken was called %d times, want 1", calls.Load())
+	}
+}
+
+// TestAFailedSnapshotRemovesNoFileAfterOnBroken makes TakeSnapshot fail on
+// its first read of a file of the Table / State layer, after the background
+// work merged the runs that the snapshot holds, so that the release of the
+// hold removes their files. The release runs before OnBroken: after
+// OnBroken, the Machine changes nothing on the disk.
+func TestAFailedSnapshotRemovesNoFileAfterOnBroken(t *testing.T) {
+	testport.SetSmallThresholds(true)
+	t.Cleanup(func() { testport.SetSmallThresholds(false) })
+	var armed, after atomic.Bool
+	var writes atomic.Int64
+	var ex *background.Executor
+	disk := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, path string) error {
+		if after.Load() && class == vfs.ClassWrite {
+			writes.Add(1)
+		}
+		if class == vfs.ClassRead && strings.HasPrefix(path, "state/kv/") && strings.HasSuffix(path, ".data") && armed.CompareAndSwap(true, false) {
+			ex.RunUntilQuiet()
+			return errDisk
+		}
+		return nil
+	})
+	ex = backgroundtest.New(t, clock.Real{})
+	m, err := statemachine.Open(disk, "state", statemachine.Options{
+		Tables:            kv.Options{Clock: clock.Real{}, Executor: ex, OnBroken: func(error) { after.Store(true) }},
+		StreamSegmentSize: smallSegments,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+	for i := range 12 {
+		applyAll(t, m, entry{at: t0, mutations: []logentry.Mutation{put(fmt.Sprintf("k%02d", i), "v"), put("k", fmt.Sprint(i))}})
+		if err := m.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+	}
+	armed.Store(true)
+	if _, err := m.TakeSnapshot(); !errors.Is(err, errDisk) {
+		t.Fatalf("TakeSnapshot = %v, want %v", err, errDisk)
+	}
+	if !after.Load() {
+		t.Fatal("OnBroken was not called after the failed snapshot")
+	}
+	if n := writes.Load(); n != 0 {
+		t.Errorf("the Machine changed the disk %d times after OnBroken, want 0", n)
+	}
+}

@@ -454,10 +454,11 @@ const (
 // number, which it has none of, and inserts its marker. A batch that writes
 // makes the scheduled events of the Streams that it reads on its shard
 // visible when their time came, in entries before its own, so these
-// batches make visible the events that a kill left scheduled, also before
-// the first pass of the server over the times of the events after its
-// start. The range of the read has no key that those entries write, so the
-// batch does not conflict with them, and its entry has their leader time.
+// batches make visible the events that a kill left scheduled: the life
+// holds the pass of the transitions back from them with the clock fault
+// promotion_hold. The range of the read has no key that those entries
+// write, so the batch does not conflict with them, and its entry has their
+// leader time.
 func promoteOps(life int, tenants []string) []txOp {
 	var ops []txOp
 	for k, tn := range append([]string{""}, tenants...) {

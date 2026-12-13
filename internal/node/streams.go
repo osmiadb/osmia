@@ -19,6 +19,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
 // transitionInterval is the longest time on the clock of the node between
@@ -32,6 +33,20 @@ const maxRetiredRanges = 1000
 // noTransition is the nextTransition of a shard with no event that can
 // expire or become visible.
 const noTransition = math.MaxInt64
+
+// faultPromotionHold is the clock fault of the test-only build that holds
+// the pass of the transitions back from the scheduled events: while it is
+// on, the pass sends no StreamPromote. A scheduled event whose time came
+// then stays scheduled until a request that references its Stream makes it
+// visible, as the Adjudicator does before it decides such a request: a
+// batch, or a StreamExpire of the Stream that the pass sends. So on a
+// Stream without max_age, a batch that comes after the time of the event
+// makes it visible, and not the pass, which runs at the start of the leader
+// and at the time of the event.
+const faultPromotionHold = "promotion_hold"
+
+// promotionHeld reports whether faultPromotionHold is on.
+func promotionHeld() bool { return testport.Enabled && testport.Fault(testport.Clock, faultPromotionHold) }
 
 // readRange returns the reader of ranges of the state of views for the
 // Adjudicator: it waits until views applied from, takes a View, and reads
@@ -291,7 +306,7 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 		if err != nil {
 			return false, err
 		}
-		if w := (passWork{promoteWork, id}); st.hasNext && st.next <= now && !p.finished(w) {
+		if w := (passWork{promoteWork, id}); st.hasNext && st.next <= now && !p.finished(w) && !promotionHeld() {
 			return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
 		}
 		if at, ok := st.nextExpiry(d.def); ok && at <= now {

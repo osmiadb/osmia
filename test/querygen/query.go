@@ -1,7 +1,9 @@
 package querygen
 
 import (
+	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -577,4 +579,113 @@ func (g *Gen) top(sh shape) *query {
 	q.parts = []*selectCore{g.core(nil, sh)}
 	g.lifting = false
 	return q
+}
+
+// SwitchCase is a SELECT with ORDER BY SWITCH $sort on one of the twin
+// tables of SwitchTables, with the reference query of each branch.
+type SwitchCase struct {
+	// Indexed reads the table with indexes, and Plain the table without.
+	Indexed, Plain string
+	// Labels holds the labels of the branches, in the order of the text,
+	// and Default the label of DEFAULT, or "" when the switch has none.
+	Labels  []string
+	Default string
+	// Refs holds, by label, a query of the table without indexes that gives
+	// the rows of the branch in their whole order: the order of the branch
+	// with the primary key after it, in the direction of its last item.
+	Refs map[string]string
+}
+
+// SwitchTables returns the twin tables of SwitchCase: sw_indexed, with an
+// index on a and on b, and sw_plain, without index. Each has the columns id
+// (the primary key), a Nullable(INT64), b STRING, and c Nullable(INT64).
+func SwitchTables() []string {
+	const cols = "id INT64, a Nullable(INT64), b STRING, c Nullable(INT64), PRIMARY KEY (id)"
+	return []string{
+		"CREATE TABLE sw_indexed (" + cols + ", INDEX (a), INDEX (b))",
+		"CREATE TABLE sw_plain (" + cols + ")",
+	}
+}
+
+// SwitchRows returns the statements that insert n rows with the ids from
+// first into each of the tables of SwitchTables. The values come from small
+// ranges, with NULL, so the orders have ties.
+func SwitchRows(r *rand.Rand, first, n int) []string {
+	var rows []string
+	nullable := func() string {
+		if r.IntN(4) == 0 {
+			return "NULL"
+		}
+		return strconv.Itoa(r.IntN(4))
+	}
+	for i := range n {
+		rows = append(rows, fmt.Sprintf("(%d, %s, '%c', %s)", first+i, nullable(), 'p'+rune(r.IntN(3)), nullable()))
+	}
+	values := strings.Join(rows, ", ")
+	return []string{
+		"INSERT INTO sw_indexed (id, a, b, c) VALUES " + values,
+		"INSERT INTO sw_plain (id, a, b, c) VALUES " + values,
+	}
+}
+
+// NewSwitchCase returns a SwitchCase of 1 to 5 branches. Each branch sorts
+// by one or two of the columns, in either direction, with or without NULLS
+// FIRST or NULLS LAST, so some branches read in the order of a key or an
+// index and others sort the rows. The query can have WHERE on an indexed
+// column.
+func NewSwitchCase(r *rand.Rand) SwitchCase {
+	cols := []string{"a", "b", "c", "id"}
+	var where string
+	switch r.IntN(3) {
+	case 1:
+		where = " WHERE a >= 1"
+	case 2:
+		where = " WHERE b <> 'q'"
+	}
+	out := SwitchCase{Refs: map[string]string{}}
+	var branches []string
+	for i := range 1 + r.IntN(5) {
+		label := fmt.Sprintf("by_%d", i)
+		perm := r.Perm(len(cols))
+		var items []string
+		desc := false
+		hasID := false
+		for _, j := range perm[:1+r.IntN(2)] {
+			item := cols[j]
+			hasID = hasID || item == "id"
+			desc = r.IntN(2) == 0
+			if desc {
+				item += " DESC"
+			} else if r.IntN(2) == 0 {
+				item += " ASC"
+			}
+			switch r.IntN(3) {
+			case 1:
+				item += " NULLS FIRST"
+			case 2:
+				item += " NULLS LAST"
+			}
+			items = append(items, item)
+		}
+		order := strings.Join(items, ", ")
+		branches = append(branches, "WHEN '"+label+"' THEN "+order)
+		ref := order
+		if !hasID {
+			ref += ", id"
+			if desc {
+				ref += " DESC"
+			}
+		}
+		out.Labels = append(out.Labels, label)
+		out.Refs[label] = "SELECT id, a, b, c FROM sw_plain" + where + " ORDER BY " + ref
+	}
+	sw := " ORDER BY SWITCH $sort"
+	if r.IntN(2) == 0 {
+		out.Default = out.Labels[r.IntN(len(out.Labels))]
+		sw += " DEFAULT '" + out.Default + "'"
+	}
+	sw += " " + strings.Join(branches, " ") + " END"
+	out.Indexed = "SELECT id, a, b, c FROM sw_indexed" + where + sw
+	out.Plain = "SELECT id, a, b, c FROM sw_plain" + where + sw
+	return out
 }

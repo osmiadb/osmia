@@ -50,7 +50,7 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 			RangeColumns: types.ArrayValue(cols),
 			Path:         orNull(r.Path),
 			Optional:     types.BoolValue(r.Optional),
-			SortBranch:   types.Null(),
+			SortBranch:   orNull(r.SortBranch),
 			KeyOrdered:   keyOrdered(r.Order),
 		}.Values())
 		if err != nil {

@@ -244,7 +244,7 @@ func TestScheduledEventsReadsTheSnapshotOfItsTransaction(t *testing.T) {
 // item, forward and backward. ORDER BY visible_at reads the events in the
 // order of their keys, which orders the events of one visible_at by seq,
 // and another ORDER BY reads them all for each page: the pages are the
-// same.
+// same. ORDER BY SWITCH pages in the order of the branch that it takes.
 func TestScheduledEventsPagination(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -280,6 +280,8 @@ func TestScheduledEventsPagination(t *testing.T) {
 				{"acme", "SELECT type FROM scheduled_events(ev) ORDER BY visible_at DESC", []string{"a1", "a3", "a2"}},
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at, seq DESC", []string{"e6", "e2", "e5", "e3", "e1", "e4"}},
 				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL AND type <> 'e3' ORDER BY type DESC", []string{"e6", "e5", "e4", "e2", "e1"}},
+				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY SWITCH $s DEFAULT 'time' WHEN 'time' THEN visible_at WHEN 'type' THEN type DESC END", byTime},
+				{"", "SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY SWITCH $s DEFAULT 'type' WHEN 'time' THEN visible_at WHEN 'type' THEN type DESC END", []string{"a3", "a2", "a1"}},
 			} {
 				walkQuery(t, cl, q.tenant, q.sql, 2).check(t, "Query of "+q.sql, q.want)
 			}

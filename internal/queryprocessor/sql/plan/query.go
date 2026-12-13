@@ -111,19 +111,66 @@ func (p *PagePlan) order() PageOrder {
 	return KeyOrderedPage
 }
 
-// paginatedSelect builds the plan of a paginated SELECT statement.
-func paginatedSelect(s *bind.Select) *Select {
-	rows := fromOpts(&s.Query, true)
+// selectRoot returns the node of the rows of the result of the top-level
+// query q of a SELECT, and the plan of its page when paginated is true.
+func selectRoot(q *bind.Query, paginated bool) (Node, *PagePlan) {
+	if paginated {
+		return pagedRoot(q)
+	}
+	root := query(q)
+	if q.Limit != nil {
+		if proj, ok := root.(*Project); ok {
+			proj.Batch = true
+		}
+	}
+	return root, nil
+}
+
+// SwitchPlan is the plan of ORDER BY SWITCH of a SELECT: the plan of each
+// branch, in the order of the text. Each branch chooses its reads for its
+// own order, so one branch can read in the order of a key while another
+// sorts every row.
+type SwitchPlan struct {
+	Of       *bind.OrderSwitch
+	Branches []SwitchBranchPlan
+}
+
+// SwitchBranchPlan is the plan of one branch of ORDER BY SWITCH: the node
+// of the rows of the result in the order of the branch, and the plan of its
+// page for a paginated SELECT.
+type SwitchBranchPlan struct {
+	Label string
+	Root  Node
+	Page  *PagePlan
+}
+
+// switchSelect builds the plan of a SELECT with ORDER BY SWITCH: the plan of
+// the query with the order of each branch.
+func switchSelect(s *bind.Select) *Select {
+	sw := &SwitchPlan{Of: s.Switch, Branches: make([]SwitchBranchPlan, len(s.Switch.Branches))}
+	for i, br := range s.Switch.Branches {
+		q := s.Query
+		q.Order, q.Switch = br.Order, nil
+		root, page := selectRoot(&q, s.Paginated)
+		sw.Branches[i] = SwitchBranchPlan{Label: br.Label, Root: root, Page: page}
+	}
+	return &Select{Subplans: nested(s.Nested), Columns: s.Columns, Switch: sw}
+}
+
+// pagedRoot returns the node of the rows of the paginated top-level query q
+// of a SELECT, and the plan of its page.
+func pagedRoot(q *bind.Query) (Node, *PagePlan) {
+	rows := fromOpts(q, true)
 	var where *bind.Expr
 	scanNode := rows
 	if f, ok := rows.(*Filter); ok {
 		where = f.Cond
 		scanNode = f.Input
 	}
-	stored := make([]int, len(s.Items))
-	for j, x := range s.Items {
+	stored := make([]int, len(q.Items))
+	for j, x := range q.Items {
 		stored[j] = -1
-		for k, key := range s.Order {
+		for k, key := range q.Order {
 			if key.Value == x {
 				stored[j] = k
 				break
@@ -132,28 +179,23 @@ func paginatedSelect(s *bind.Select) *Select {
 	}
 	page := &PagePlan{
 		Where:      where,
-		Order:      s.Order,
-		Items:      s.Items,
+		Order:      q.Order,
+		Items:      q.Items,
 		StoredItem: stored,
 	}
 	switch n := scanNode.(type) {
 	case *StreamScan:
-		page.Stream = streamPage(n, where, s.Order)
-		page.KeyOrder = page.Stream.keyOrder(s.Order)
+		page.Stream = streamPage(n, where, q.Order)
+		page.KeyOrder = page.Stream.keyOrder(q.Order)
 	case *DeadLetterScan:
-		page.DeadLetters = deadLetterPage(n, s.Order)
-		page.KeyOrder = page.DeadLetters.keyOrder(s.Order)
+		page.DeadLetters = deadLetterPage(n, q.Order)
+		page.KeyOrder = page.DeadLetters.keyOrder(q.Order)
 	default:
 		page.Scan = scanNode.(*Scan)
-		page.KeyOrder = keyOrderMatch(s.Order, rows, true)
+		page.KeyOrder = keyOrderMatch(q.Order, rows, true)
 		_, page.OneCol = page.Scan.keyOrder()
 	}
-	return &Select{
-		Subplans: nested(s.Nested),
-		Columns:  s.Columns,
-		Root:     &Project{Input: rows, Items: s.Items},
-		Page:     page,
-	}
+	return &Project{Input: rows, Items: q.Items}, page
 }
 
 // inKeyOrder reports whether the rows of the node rows are in the forward order

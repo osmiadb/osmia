@@ -865,3 +865,90 @@ func TestPaginationBitmapMultiIndexScanCutoff(t *testing.T) {
 		},
 	})
 }
+
+// pageThrough reads every page of the query req forward from the first page,
+// and then backward from the prev_page_token of the last page. It returns
+// the rows of the forward pages, the rows of the backward pages in the order
+// of the result, the token of the second page, and the rows of the last
+// page.
+func pageThrough(t *testing.T, cl *client, req *osmiav1.QueryRequest) (forward, backward []int64, second string, last int) {
+	t.Helper()
+	req = &osmiav1.QueryRequest{Sql: req.GetSql(), Params: req.GetParams(), PageSize: req.GetPageSize()}
+	var prev string
+	for i := 0; ; i++ {
+		out, res := queryPage(t, cl, req)
+		if out.code != 0 {
+			t.Fatalf("Query of %s with %v and page_token %q = %+v", req.GetSql(), req.GetParams(), req.GetPageToken(), out)
+		}
+		rows := rowInt64s(res.GetRows(), 0)
+		forward = append(forward, rows...)
+		last, prev = len(rows), res.GetPrevPageToken()
+		if i == 0 {
+			second = res.GetNextPageToken()
+		}
+		if res.GetNextPageToken() == "" {
+			break
+		}
+		req.PageToken = res.GetNextPageToken()
+	}
+	for req.PageToken = prev; req.PageToken != ""; {
+		out, res := queryPage(t, cl, req)
+		if out.code != 0 {
+			t.Fatalf("Query of %s with %v and prev page_token = %+v", req.GetSql(), req.GetParams(), out)
+		}
+		backward = append(rowInt64s(res.GetRows(), 0), backward...)
+		req.PageToken = res.GetPrevPageToken()
+	}
+	return forward, backward, second, last
+}
+
+// Each branch of ORDER BY SWITCH pages through the rows in its own order,
+// with the primary key after it in the direction of its last item, forward
+// and backward, whether the branch reads in the order of a key or sorts the
+// rows. A page_token of one branch, or of an omitted parameter, does not
+// continue another branch, or the same branch named by its label: the
+// request fails with INVALID_VALUE.
+func TestPaginationFollowsTheBranchOfOrderBySwitch(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("one batch writes the rows, and the test pages by Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createRanked))
+			cl.batch(t, sqlStep(insertRanked))
+			tokens := map[string]string{}
+			for _, label := range []string{"newest", "oldest", "score", "name", ""} {
+				want := rankedOrder[label]
+				if label == "" {
+					want = rankedOrder["newest"]
+				}
+				for _, size := range []uint32{1, 2, 4} {
+					forward, backward, second, last := pageThrough(t, cl, &osmiav1.QueryRequest{Sql: switchRanked, Params: sortParams(label), PageSize: size})
+					if !slices.Equal(forward, want) {
+						t.Errorf("the pages of $sort %q of size %d forward = %v, want %v", label, size, forward, want)
+					}
+					if wantBack := want[:len(want)-last]; !slices.Equal(backward, wantBack) {
+						t.Errorf("the pages of $sort %q of size %d backward = %v, want %v", label, size, backward, wantBack)
+					}
+					if size == 2 {
+						tokens[label] = second
+					}
+				}
+			}
+			for _, tc := range []struct{ from, to string }{
+				{"score", "name"},
+				{"name", "score"},
+				{"", "newest"},
+				{"newest", ""},
+			} {
+				out, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: switchRanked, Params: sortParams(tc.to), PageSize: 2, PageToken: tokens[tc.from]})
+				if out.code != connect.CodeInvalidArgument || out.reason != "INVALID_VALUE" {
+					t.Errorf("the page_token of $sort %q with $sort %q = %+v, want INVALID_VALUE", tc.from, tc.to, out)
+				}
+			}
+		},
+	})
+}

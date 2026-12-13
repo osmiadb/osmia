@@ -965,3 +965,122 @@ func TestExplainNamesTheReadsOfABatchAsItsConflictsDo(t *testing.T) {
 		},
 	})
 }
+
+// branch returns the row r of EXPLAIN of the top-level read of the branch
+// label of ORDER BY SWITCH: sort_branch is label.
+func branch(r *osmiav1.Row, label string) *osmiav1.Row {
+	vs := slices.Clone(r.GetValues())
+	vs[len(vs)-2] = stringValue(label)
+	return values(vs...)
+}
+
+// EXPLAIN of a SELECT with ORDER BY SWITCH gives the top-level read of each
+// branch, in the order of the branches, with the label of the branch in
+// sort_branch: the read of the index by whose order the branch reads, or
+// the base read of the branch when it sorts the rows. A read of an index of
+// WHERE that the branches share comes once, with NULL in sort_branch and in
+// key_ordered. With page_size > 0, key_ordered of each branch tells whether
+// the branch reads in the order of a key; without it, key_ordered is NULL.
+func TestExplainShowsTheReadOfEachBranchOfOrderBySwitch(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the test sends EXPLAIN with page_size by Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE boards (id INT64, v INT64, w INT64, PRIMARY KEY (id), INDEX (v), INDEX (w))"))
+			const sql = "SELECT id FROM boards WHERE v > $min ORDER BY SWITCH $s DEFAULT 'by_w' WHEN 'by_w' THEN w WHEN 'by_id' THEN id DESC WHEN 'by_sum' THEN v + w END"
+			want := []*osmiav1.Row{
+				keyRead("boards", "INDEX", "v", "v"),
+				paged(branch(keyRead("boards", "INDEX", "w"), "by_w"), true),
+				paged(branch(readOf("boards"), "by_id"), true),
+				paged(branch(keyRead("boards", "INDEX", "v", "v"), "by_sum"), false),
+			}
+			params := map[string]*osmiav1.Value{"min": int64Value(1)}
+			out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + sql, Params: params, PageSize: 1})
+			if out.code != 0 {
+				t.Fatalf("EXPLAIN %s with page_size = 1 = %+v", sql, out)
+			}
+			checkRowSet(t, "EXPLAIN "+sql+" with page_size = 1", res.GetColumns(), res.GetRows(), explainColumns, want, true)
+			unpaged := make([]*osmiav1.Row, len(want))
+			for i, r := range want {
+				unpaged[i] = values(slices.Clone(r.GetValues())...)
+				unpaged[i].Values[len(r.GetValues())-1] = nullValue()
+			}
+			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + sql, Params: params})
+			if got.code != 0 {
+				t.Fatalf("EXPLAIN %s = %+v", sql, got)
+			}
+			checkRowSet(t, "EXPLAIN "+sql, res.GetColumns(), res.GetRows(), explainColumns, unpaged, true)
+		},
+	})
+}
+
+// EXPLAIN of ORDER BY SWITCH gives a row with sort_branch for each branch
+// also when the first part of a UNION reads no table: the read of the part
+// that reads one. A branch that sorts the rows, and reads them by an index
+// that WHERE narrows, gives that read with its label, and the read of the
+// filter of WHERE comes once more without a label. Two subqueries that read
+// alike give two rows, as without the switch. The reads of a path keep the
+// order of the keys of its target whatever branch reads each: the primary
+// key, and then the indexes in the order of their names.
+func TestExplainOfOrderBySwitchKeepsTheRowsOfEachRead(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the test sends EXPLAIN with page_size by Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep("CREATE TABLE sw (id INT64, x INT64, y INT64, PRIMARY KEY (id), INDEX (x))"),
+				sqlStep("CREATE TABLE sw_other (id INT64, x INT64, PRIMARY KEY (id), INDEX (x))"),
+				sqlStep("CREATE TABLE sw_parent (id INT64, x INT64, tag STRING, PRIMARY KEY (id), INDEX (x), INDEX (tag))"),
+				sqlStep("CREATE TABLE sw_child (id INT64, pid INT64, PRIMARY KEY (id), LINK p (pid) TO sw_parent)"))
+			filterX := keyRead("sw", "INDEX", "x", "x")
+			parentRead := func(keyType, name string, cols ...string) *osmiav1.Row {
+				return keyReadAs("sw_child.p", "sw_parent", keyType, name, cols...)
+			}
+			for _, tc := range []struct {
+				sql   string
+				paged bool
+				want  []*osmiav1.Row
+			}{
+				{"SELECT 1 AS id UNION ALL SELECT id FROM sw ORDER BY SWITCH $s WHEN 'a' THEN id ASC WHEN 'b' THEN id DESC END", false,
+					[]*osmiav1.Row{branch(readOf("sw"), "a"), branch(readOf("sw"), "b")}},
+				{"SELECT id FROM sw WHERE x > 0 ORDER BY SWITCH $s WHEN 'a' THEN y ASC WHEN 'b' THEN y DESC END", true,
+					[]*osmiav1.Row{filterX, paged(branch(filterX, "a"), false), paged(branch(filterX, "b"), false)}},
+				{"SELECT id FROM sw WHERE id IN (SELECT id FROM sw_other WHERE x = 1) AND id IN (SELECT id FROM sw_other WHERE x = 2) ORDER BY SWITCH $s WHEN 'a' THEN id WHEN 'b' THEN y END", true,
+					[]*osmiav1.Row{paged(branch(readOf("sw", "id"), "a"), true), paged(branch(readOf("sw", "id"), "b"), false), keyRead("sw_other", "INDEX", "x", "x"), keyRead("sw_other", "INDEX", "x", "x")}},
+				{"SELECT id FROM sw_child ORDER BY SWITCH $s WHEN 'a' THEN p.x WHEN 'b' THEN p.tag END", true,
+					[]*osmiav1.Row{
+						paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "a"), true), paged(branch(keyRead("sw_child", "INDEX", "pid", "pid"), "b"), true),
+						parentRead("PRIMARY_KEY", "", "id"), parentRead("INDEX", "tag"), parentRead("INDEX", "x"),
+					}},
+			} {
+				params := map[string]*osmiav1.Value{"s": stringValue("a")}
+				unpaged := make([]*osmiav1.Row, len(tc.want))
+				for i, r := range tc.want {
+					unpaged[i] = values(slices.Clone(r.GetValues())...)
+					unpaged[i].Values[len(r.GetValues())-1] = nullValue()
+				}
+				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, Params: params})
+				if got.code != 0 {
+					t.Fatalf("EXPLAIN %s = %+v", tc.sql, got)
+				}
+				checkRowSet(t, "EXPLAIN "+tc.sql, res.GetColumns(), res.GetRows(), explainColumns, unpaged, true)
+				if !tc.paged {
+					continue
+				}
+				out, res := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.sql, Params: params, PageSize: 1})
+				if out.code != 0 {
+					t.Fatalf("EXPLAIN %s with page_size = 1 = %+v", tc.sql, out)
+				}
+				checkRowSet(t, "EXPLAIN "+tc.sql+" with page_size = 1", res.GetColumns(), res.GetRows(), explainColumns, tc.want, true)
+			}
+		},
+	})
+}

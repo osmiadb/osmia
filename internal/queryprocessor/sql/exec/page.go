@@ -43,7 +43,7 @@ func (r *run) executePage(p plan.Plan, env *bind.Env, page PageRequest) (Result,
 			PrevPageToken: tokens.Prev,
 		}, nil
 	case *plan.Explain:
-		if err := validateExplainPageToken(p, page); err != nil {
+		if err := validateExplainPageToken(p, env, page); err != nil {
 			return Result{}, err
 		}
 		return explain(r.tx, r.acct, p)
@@ -77,19 +77,33 @@ func StreamPage(tx Txn, acct *account.Statement, p plan.Plan, params *bind.Param
 	return PageTokens{Next: res.NextPageToken, Prev: res.PrevPageToken}, nil
 }
 
-func validateExplainPageToken(p *plan.Explain, page PageRequest) error {
+// validateExplainPageToken checks the page token of the request page of the
+// EXPLAIN p in env against the page of its SELECT: the page of the branch
+// that the run takes, for a SELECT with ORDER BY SWITCH.
+func validateExplainPageToken(p *plan.Explain, env *bind.Env, page PageRequest) error {
 	if page.Token == "" {
 		return nil
 	}
 	sel, ok := p.Of.(*plan.Select)
-	if !ok || sel.Page == nil {
+	if !ok {
 		return invalidPageToken()
 	}
-	_, err := decodePageToken(page.Token, page.Fingerprint, sel.Page.Order)
+	sel, err := selectBranch(sel, env)
+	if err != nil {
+		return err
+	}
+	if sel.Page == nil {
+		return invalidPageToken()
+	}
+	_, err = decodePageToken(page.Token, page.Fingerprint, sel.Page.Order)
 	return err
 }
 
 func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Rows) (uint64, PageTokens, error) {
+	p, err := selectBranch(p, env)
+	if err != nil {
+		return 0, PageTokens{}, err
+	}
 	pp := p.Page
 	var (
 		tok    decodedPageToken

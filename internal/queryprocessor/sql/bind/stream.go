@@ -436,7 +436,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 			targets = append(targets, str)
 		}
 	}
-	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy}
+	q := &syntax.Query{At: s.At, Selects: []*syntax.Select{{At: s.At, Items: items, From: s.From, Where: s.Where}}, OrderBy: s.OrderBy, OrderSwitch: s.OrderSwitch}
 	sc := newScope(nil)
 	sc.level.targets = targets
 	if out.Query, out.RowIndexed, _, err = b.bindRowQuery(q, sc); err != nil {

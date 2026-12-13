@@ -29,8 +29,9 @@ import (
 //     one request of deliveries each, as consumers.go says.
 //
 // startNode registers the checkpoint by time, Lead the tasks that need the
-// leader, and the attach of the first
-// worker of a Consumer its dispatcher. A step that fails with an error of
+// leader and a stage for each shard that watches its leadership, and the
+// attach of the first worker of a Consumer its dispatcher. The passes skip a
+// shard that the node does not lead, and the start of a term wakes them. A step that fails with an error of
 // the DB tries again: the next pass, or a retry after a time. A step that
 // fails with any other error stops the process through Stop of the options,
 // and its task runs no more steps. Close closes the tasks of the leader and

@@ -1,0 +1,187 @@
+package node
+
+import (
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/journal/journaltest"
+	"github.com/osmiadb/osmia/internal/queryprocessor"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/testkit/sim"
+)
+
+// groupOf returns the group of the shard id.
+func (c *simCluster) groupOf(id string) *journaltest.Group {
+	for i, sid := range AllShardIDs() {
+		if sid == id {
+			return c.groups[i]
+		}
+	}
+	c.t.Fatalf("no shard %q", id)
+	return nil
+}
+
+// createTables creates a tenant table kv and a SHARED table plans on p, and
+// writes a row of each.
+func (c *simCluster) createTables(p *queryprocessor.Processor, ta tenant.ID) {
+	c.t.Helper()
+	c.mustExec(p, tenant.ID{},
+		"CREATE TABLE kv (tn STRING, id INT64, v INT64, TENANT KEY (tn), PRIMARY KEY (id))",
+		"CREATE TABLE plans (id INT64, lim INT64, SHARED, PRIMARY KEY (id))")
+	c.mustExec(p, ta, "INSERT INTO kv (id, v) VALUES (1, 10)")
+	c.mustExec(p, tenant.ID{}, "INSERT INTO plans (id, lim) VALUES (1, 100)")
+}
+
+// A transaction of the leader whose commit appends its entry after a
+// partition cut the leader off does not commit. The new leader
+// writes another entry at the same LSN in a later term, and the old leader,
+// which comes back, drops its entry for that one. When it leads again, in
+// a new term on the Query Processor that it had, it reads the writes of the
+// new leader, and not its own lost write, and it writes again, also DDL that
+// takes an object ID after the ones of the other leader. Then every node has
+// the same state.
+func TestANewLeaderReplacesTheEntryThatTheOldLeaderDidNotCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSimCluster(t, 2, 3, 3)
+		defer c.close()
+		p1 := c.lead(1)
+		ta, _, shardA, _ := distinctShardTenants(t)
+		c.createTables(p1, ta)
+		g := c.groupOf(shardA)
+
+		isolate := func() { c.sim.Isolate(1) }
+		c.nodes[1].hooks[shardA].beforeAppend.Store(&isolate)
+		ctx, cancel := c.within(time.Minute)
+		err := execOn(ctx, p1, ta, "INSERT INTO kv (id, v) VALUES (2, 20)")
+		cancel()
+		if r := reasonOf(err); r != reasons.CommitResultUnknown && r != reasons.LeaderUnavailable {
+			t.Fatalf("the commit of the cut off leader = %v, want COMMIT_RESULT_UNKNOWN or LEADER_UNAVAILABLE", err)
+		}
+		lost := g.Info(1).LastLSN
+		if lost <= g.Info(1).CommittedLSN {
+			t.Fatalf("the cut off leader committed its entry at LSN %d", lost)
+		}
+
+		p2 := c.lead(2)
+		if got := c.mustInts(p2, ta, "SELECT id FROM kv ORDER BY id"); !slices.Equal(got, []int64{1}) {
+			t.Fatalf("the new leader reads the rows %v, want [1]", got)
+		}
+		c.mustExec(p2, ta, "INSERT INTO kv (id, v) VALUES (3, 30)")
+		c.mustExec(p2, tenant.ID{}, "UPDATE plans SET lim = 200 WHERE id = 1")
+		c.mustExec(p2, tenant.ID{}, "CREATE TABLE second (id INT64, PRIMARY KEY (id))")
+		c.mustExec(p2, tenant.ID{}, "INSERT INTO second (id) VALUES (2)")
+		if got := g.Info(2).CommittedLSN; got < lost {
+			t.Fatalf("the new leader committed up to LSN %d, want at least the LSN %d of the lost entry", got, lost)
+		}
+
+		c.sim.Heal(1)
+		c.caughtUp(1, 2)
+		p1 = c.lead(1)
+		if got := c.mustInts(p1, ta, "SELECT id FROM kv ORDER BY id"); !slices.Equal(got, []int64{1, 3}) {
+			t.Fatalf("the old leader in its new term reads the rows %v, want [1 3]", got)
+		}
+		if got := c.mustInts(p1, tenant.ID{}, "SELECT lim FROM plans"); !slices.Equal(got, []int64{200}) {
+			t.Fatalf("the old leader in its new term reads the SHARED rows %v, want [200]", got)
+		}
+		c.mustExec(p1, tenant.ID{}, "CREATE TABLE third (id INT64, PRIMARY KEY (id))")
+		c.mustExec(p1, tenant.ID{}, "INSERT INTO third (id) VALUES (3)")
+		if got := c.mustInts(p1, tenant.ID{}, "SELECT id FROM second"); !slices.Equal(got, []int64{2}) {
+			t.Fatalf("after a DDL of the new term, the table of the other leader has the rows %v, want [2]", got)
+		}
+		if got := c.mustInts(p1, tenant.ID{}, "SELECT id FROM third"); !slices.Equal(got, []int64{3}) {
+			t.Fatalf("the table of the DDL of the new term has the rows %v, want [3]", got)
+		}
+		c.mustExec(p1, ta, "INSERT INTO kv (id, v) VALUES (4, 40)")
+		if got := c.mustInts(p1, ta, "SELECT id FROM kv ORDER BY id"); !slices.Equal(got, []int64{1, 3, 4}) {
+			t.Fatalf("the old leader after its write reads the rows %v, want [1 3 4]", got)
+		}
+		for _, other := range []sim.NodeID{2, 3} {
+			c.caughtUp(other, 1)
+			if err := c.agree(1, other); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+// A leader that a partition cut off reads nothing: after the new leader
+// changed a row, a query and a transaction on the old leader fail with
+// LEADER_UNAVAILABLE, and none reads the old value.
+func TestALeaderThatAPartitionCutOffReadsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSimCluster(t, 3, 3, 3)
+		defer c.close()
+		p1 := c.lead(1)
+		ta, _, _, _ := distinctShardTenants(t)
+		c.createTables(p1, ta)
+
+		c.sim.Isolate(1)
+		p2 := c.lead(2)
+		c.mustExec(p2, tenant.ID{}, "UPDATE plans SET lim = 200 WHERE id = 1")
+		c.mustExec(p2, ta, "UPDATE kv SET v = 11 WHERE id = 1")
+
+		ctx, cancel := c.within(time.Minute)
+		defer cancel()
+		_, err := queryInts(ctx, p1, tenant.ID{}, "SELECT lim FROM plans")
+		wantLeaderUnavailable(t, "a query of a SHARED table on the cut off leader", err)
+		_, err = queryInts(ctx, p1, ta, "SELECT v FROM kv")
+		wantLeaderUnavailable(t, "a query of a tenant table on the cut off leader", err)
+		err = execOn(ctx, p1, ta, "UPDATE kv SET v = 12 WHERE id = 1")
+		wantLeaderUnavailable(t, "a transaction on the cut off leader", err)
+		if got := c.mustInts(p2, ta, "SELECT v FROM kv"); !slices.Equal(got, []int64{11}) {
+			t.Fatalf("the new leader reads %v, want [11]", got)
+		}
+		c.sim.Heal(1)
+	})
+}
+
+// A leader that stops leading ends what it serves at once: an interactive
+// transaction that waits for its client fails at its next statement with
+// LEADER_UNAVAILABLE, and its snapshot is released; a worker of a Consumer
+// is detached with LEADER_UNAVAILABLE; and a new transaction fails.
+func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newSimCluster(t, 6, 3, 3)
+		defer c.close()
+		p1 := c.lead(1)
+		ta, _, shardA, _ := distinctShardTenants(t)
+		c.createTables(p1, ta)
+		c.mustExec(p1, tenant.ID{}, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
+		n1 := c.nodes[1].n
+		ctx, cancel := c.within(time.Minute)
+		defer cancel()
+		w, err := n1.Subscribe(ctx, "c", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		sh := n1.byID[shardA]
+		err = p1.Transaction(ctx, queryprocessor.Begin{Tenant: ta}, func(it *queryprocessor.Interactive) (queryprocessor.End, error) {
+			if _, err := it.Execute(queryprocessor.Step{SQL: "SELECT v FROM kv"}); err != nil {
+				return queryprocessor.Rollback, err
+			}
+			c.sim.Isolate(1)
+			// The end of the term releases the snapshot of the transaction.
+			if err := c.sim.WaitUntil(ctx, func() bool { return sh.adj.Load() == nil && sh.proc.Snapshots().Len() == 0 }); err != nil {
+				t.Fatalf("wait until node 1 stops leading shard %q and releases the snapshots of its Processor: %v", shardA, err)
+			}
+			_, err := it.Execute(queryprocessor.Step{SQL: "SELECT v FROM kv"})
+			wantLeaderUnavailable(t, "a statement after the end of the term", err)
+			return queryprocessor.Rollback, nil
+		})
+		wantLeaderUnavailable(t, "the transaction after the end of the term", err)
+		_, err = w.Next(ctx)
+		wantLeaderUnavailable(t, "the next delivery after the end of the term", err)
+		err = execOn(ctx, p1, ta, "INSERT INTO kv (id, v) VALUES (7, 70)")
+		wantLeaderUnavailable(t, "a transaction after the end of the term", err)
+		_, err = n1.Subscribe(ctx, "c", 0)
+		wantLeaderUnavailable(t, "Subscribe after the end of the term", err)
+		c.sim.Heal(1)
+	})
+}

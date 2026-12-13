@@ -181,15 +181,3 @@ func TestStopOnFailurePassesTheErrorsAfterWhichTheProcessKeepsRunning(t *testing
 		})
 	}
 }
-
-// The node takes and installs no snapshot of a shard. A Journal of one node
-// never asks for one, and never passes one.
-func TestTheNodeTakesAndInstallsNoSnapshot(t *testing.T) {
-	var a shardApplier
-	if _, err := a.TakeSnapshot(); !errors.Is(err, errNoSnapshots) {
-		t.Errorf("TakeSnapshot = %v, want errNoSnapshots", err)
-	}
-	if err := a.InstallSnapshot(nil); !errors.Is(err, errNoSnapshots) {
-		t.Errorf("InstallSnapshot = %v, want errNoSnapshots", err)
-	}
-}

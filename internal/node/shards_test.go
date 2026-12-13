@@ -340,7 +340,7 @@ func TestDistinctShardsCommitConcurrentlyWithoutBlockingEachOther(t *testing.T) 
 		if err := n.router.CatchUpCatalog(t.Context(), 0, shardA, shardB); err != nil {
 			t.Fatalf("catch up shards: %v", err)
 		}
-		alone, err := n.byID[shardA].adj.Alone(t.Context())
+		alone, err := n.byID[shardA].adj.Load().Alone(t.Context())
 		if err != nil {
 			t.Fatalf("acquire Alone on %s: %v", shardA, err)
 		}
@@ -710,7 +710,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	lagBefore := n.syncer.LagVersions(n.byID["shard_0"].catalogVersion(), n.meta.catalogVersion())
 	snap := n.meta.log.CommittedLSN()
 	smKey := keyspace.ShardMapKey()
-	ans, err := n.meta.adj.Commit(t.Context(), commitrequest.Request{
+	ans, err := n.meta.adj.Load().Commit(t.Context(), commitrequest.Request{
 		Snapshot:  snap,
 		Writes:    []commitrequest.Range{commitrequest.Point(smKey)},
 		Mutations: []logentry.Mutation{logentry.TablePut{Key: bytes.Clone(smKey), Value: mustMarshalDefaultMap(t)}},
@@ -722,7 +722,7 @@ func TestShardMetricsAndAggregationAcrossTenShards(t *testing.T) {
 	if ans.Kind != commitrequest.Committed {
 		t.Fatalf("commit non-catalog meta entry kind = %d, want Committed", ans.Kind)
 	}
-	n.meta.adj.Release(ans.Ticket)
+	n.meta.adj.Load().Release(ans.Ticket)
 	if err := waitShardApplied(t.Context(), n.meta); err != nil {
 		t.Fatalf("wait meta apply: %v", err)
 	}
@@ -801,7 +801,7 @@ func TestCatalogSyncerDoesNotCommitDuplicateCatalogVersionAfterCanceledWait(t *t
 			writes = append(writes, commitrequest.Point(p.Key))
 		}
 	}
-	ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{
+	ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
 		Snapshot:       sh.log.CommittedLSN(),
 		Writes:         writes,
 		Mutations:      muts,

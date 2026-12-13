@@ -131,7 +131,7 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			boundedQuiet(t, ex)
 			advance(t, clk, time.Duration(def.RetryDelayMaxMicros)*time.Microsecond)
 			boundedQuiet(t, ex)
-			st, err := n.global.adj.ConsumerState(t.Context(), id)
+			st, err := n.global.adj.Load().ConsumerState(t.Context(), id)
 			if err != nil || !st.Due {
 				t.Fatalf("the state of the deliveries is %+v, %v, want a redelivery that is due", st, err)
 			}

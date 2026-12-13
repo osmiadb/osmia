@@ -28,7 +28,9 @@ var _ queryprocessor.ShardProcessor = nodeShard{}
 func (s nodeShard) ID() string                     { return s.unit.id }
 func (s nodeShard) Storage() queryprocessor.Storage { return stateViews{s.unit.machine.Views()} }
 func (s nodeShard) Journal() queryprocessor.Journal { return s.unit.log }
-func (s nodeShard) LeaderTime() time.Time          { return s.unit.adj.LeaderTime() }
+func (s nodeShard) LeaderTime() time.Time {
+	return termAdjudicator{n: s.unit.node, sh: s.unit}.LeaderTime()
+}
 func (s nodeShard) Processor() *queryprocessor.Processor { return s.unit.proc }
 
 func (s nodeShard) BeginInFlight() (func(), error) {
@@ -110,7 +112,11 @@ func (r *nodeRouter) ShardForTenant(tenantID string) (queryprocessor.Shard, erro
 }
 
 func (r *nodeRouter) MetaCatalogVersion(ctx context.Context) (logentry.LSN, error) {
-	if err := waitShardApplied(ctx, r.node.meta); err != nil {
+	lsn, err := r.node.meta.log.ReadLSN(ctx)
+	if err != nil {
+		return 0, readLSNError(ctx, r.node.meta, err)
+	}
+	if err := waitShardAppliedLSN(ctx, r.node.meta, lsn); err != nil {
 		return 0, err
 	}
 	v, err := r.node.meta.machine.Views().View()

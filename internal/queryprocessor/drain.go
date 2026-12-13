@@ -153,3 +153,15 @@ func (p *Processor) StopWaiting() []context.Context {
 	}
 	return all
 }
+
+// EndInProgress ends each transaction and each query in progress on p, the
+// Processor of one shard, with err: a transaction or a query that waits for
+// its client ends at once and closes its views, and one that runs a
+// statement fails at its next check of its snapshot. Each snapshot that p
+// takes until ResumeNew fails in the same way. The node calls it when the
+// shard stops leading, so that no request of the term reads its views.
+func (p *Processor) EndInProgress(err error) { p.snapshots.endAll(err) }
+
+// ResumeNew makes the snapshots that p takes after it live again, after
+// EndInProgress.
+func (p *Processor) ResumeNew() { p.snapshots.resume() }

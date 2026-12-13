@@ -120,6 +120,13 @@ func (c *streamCatalog) of(v *statemachine.View) ([]streamDef, error) {
 	return defs, nil
 }
 
+// reset drops the Streams that c keeps.
+func (c *streamCatalog) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.read, c.defs = false, nil
+}
+
 // listStreams returns the Streams of the catalog of v, by namespace and then
 // by name.
 func listStreams(v *statemachine.View) ([]streamDef, error) {
@@ -270,7 +277,11 @@ func (n *Node) transitionStep(ctx context.Context) (background.Next, error) {
 // shardTransition runs the next transition that is due on sh at the leader
 // time and that the pass did not finish, and reports true. When sh has
 // none, it sets the time of the next transition of sh, and reports false.
+// It skips sh, and reports false, while the node does not lead sh.
 func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error) {
+	if sh.adj.Load() == nil {
+		return false, nil
+	}
 	if err := waitShardApplied(ctx, sh); err != nil {
 		return false, err
 	}
@@ -278,7 +289,11 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 	if err != nil {
 		return false, dberr.New(reasons.LeaderUnavailable, "the state machine stopped, so the server runs no transition of the streams")
 	}
-	now := sh.adj.LeaderTime().UnixMicro()
+	adj, err := sh.leading()
+	if err != nil {
+		return false, errors.Join(err, v.Close())
+	}
+	now := adj.LeaderTime().UnixMicro()
 	defs, err := n.streamDefs.of(v)
 	ran := false
 	if err == nil {
@@ -326,7 +341,11 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 // nothing. The pass finishes the work w when the request changes no event
 // and writes no entry, or does not commit.
 func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion logentry.LSN, op commitrequest.StreamOp, w passWork) error {
-	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
+	adj, err := sh.leading()
+	if err != nil {
+		return err
+	}
+	ans, err := adj.Commit(ctx, commitrequest.Request{
 		Snapshot:  sh.log.CommittedLSN(),
 		StreamOps: []commitrequest.StreamOp{op},
 		Catalog:   catalogVersion,
@@ -340,7 +359,7 @@ func (n *Node) transition(ctx context.Context, sh *shardUnit, catalogVersion log
 	switch ans.Kind {
 	case commitrequest.Committed:
 		if ans.LSN != 0 {
-			sh.adj.Release(ans.Ticket)
+			adj.Release(ans.Ticket)
 			return nil
 		}
 	case commitrequest.Unknown:
@@ -378,8 +397,12 @@ func (n *Node) retireStep(ctx context.Context) (background.Next, error) {
 
 // shardRetire deletes the dead positions of the first stream of sh that has
 // dead positions, as the state shows them, and that the pass did not
-// finish, and reports true. It reports false when there is none.
+// finish, and reports true. It reports false when there is none, and while
+// the node does not lead sh.
 func (n *Node) shardRetire(ctx context.Context, sh *shardUnit) (bool, error) {
+	if sh.adj.Load() == nil {
+		return false, nil
+	}
 	if err := waitShardApplied(ctx, sh); err != nil {
 		return false, err
 	}
@@ -477,7 +500,11 @@ func (n *Node) wakeForWork(req commitrequest.Request, ans commitrequest.Answer, 
 // dead position of the stream. When the entry does not commit, the pass
 // tries again later.
 func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, d logentry.StreamDelete, w passWork) error {
-	ans, err := sh.adj.Commit(ctx, commitrequest.Request{
+	adj, err := sh.leading()
+	if err != nil {
+		return err
+	}
+	ans, err := adj.Commit(ctx, commitrequest.Request{
 		Snapshot:  v.LSN(),
 		Writes:    []commitrequest.Range{commitrequest.Point(keyspace.StreamEndKey(uint64(d.Stream)))},
 		Mutations: []logentry.Mutation{d},
@@ -488,7 +515,7 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 	}
 	switch ans.Kind {
 	case commitrequest.Committed:
-		sh.adj.Release(ans.Ticket)
+		adj.Release(ans.Ticket)
 		if len(d.Ranges) == maxRetiredRanges {
 			return nil
 		}

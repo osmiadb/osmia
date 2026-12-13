@@ -13,7 +13,15 @@
 // (global shared tables and tenantless events), and "shard_1".."shard_8"
 // (tenant Data Shards). All 10 shards share one CommitLog, one kv.Pool, and
 // one catalog.Versions cache, while each shard owns an independent State
-// Machine, ShardLog, Adjudicator, and Query Processor.
+// Machine, ShardLog, Adjudicator, and Query Processor. Options.Journals can
+// give the Journal of each shard in place of the CommitLog, such as the
+// Journals of a simulated cluster of several nodes.
+//
+// # Leadership
+//
+// The node leads each shard while the Journal of the shard says so, one term
+// after another, as leader.go says. A snapshot that the Journal of a shard
+// takes or installs goes to the State Machine, as snapshot.go says.
 //
 // # Checkpoints
 //
@@ -190,6 +198,10 @@ type Options struct {
 	// CommitLog, and of its KV Stores. When it is nil, Open makes one of
 	// its own in the free mode, and Close closes it.
 	Executor *background.Executor
+	// Journals, when it is not nil, holds the Journal of each shard, by the
+	// ID of the shard, in place of the shards of a CommitLog that Open
+	// opens. It must hold a Journal for each shard. The node closes them.
+	Journals map[string]journal.Log
 }
 
 type shardUnit struct {
@@ -201,16 +213,25 @@ type shardUnit struct {
 	saved    logentry.LSN
 	syncGate chan struct{}
 	node     *Node
-	adj      *adjudicator.Adjudicator
-	proc     *queryprocessor.Processor
+	// adj holds the Adjudicator of the term that the node leads on the
+	// shard, or nil while the node does not lead the shard or is not
+	// ready.
+	adj atomic.Pointer[adjudicator.Adjudicator]
+	// term is the term of adj. Only Lead and the watch of the leadership
+	// use it.
+	term logentry.Term
+	// watch is the stage that watches the leadership of the shard, after
+	// Lead.
+	watch *background.Stage
+	proc  *queryprocessor.Processor
 	// nextTransition is the time, in microseconds since the Unix epoch, at
 	// which the next scheduled event of a Stream on the shard becomes
 	// visible, or its next event expires, as the last pass of the
 	// transitions saw it, or noTransition.
 	nextTransition atomic.Int64
 	// leadEnds holds the end of each stream of the Stream layer when the
-	// node began to lead.
-	leadEnds map[uint64]uint64
+	// node began to lead, or when the shard installed a snapshot after it.
+	leadEnds atomic.Pointer[map[uint64]uint64]
 	// consumers keeps the Consumers of the catalog of the shard.
 	consumers shardConsumers
 }
@@ -235,6 +256,10 @@ type Node struct {
 	metaAdj       *metaAdjudicator
 	shard0History *adjudicator.CommitHistory
 	metricsAgg    *nodeMetricsAgg
+	// clock is the LeaderClock of the terms of the shards, as termClock
+	// gives it.
+	clockMu sync.Mutex
+	clock   *adjudicator.LeaderClock
 	// consumers holds the workers of the Consumers.
 	consumers *consumerEngine
 
@@ -309,10 +334,14 @@ func open(o Options) (*Node, error) {
 	}
 
 	ids := AllShardIDs()
+	for _, id := range ids {
+		if o.Journals != nil && o.Journals[id] == nil {
+			_ = pool.Close()
+			return nil, fmt.Errorf("open the node: the options give no journal of shard %q", id)
+		}
+	}
 	var cl *commitlog.CommitLog
-	if o.InMemory {
-		cl = commitlog.OpenMem()
-	} else {
+	if !o.InMemory {
 		if err := makeDataDir(o.FS, o.Dir); err != nil {
 			_ = pool.Close()
 			return nil, err
@@ -325,6 +354,12 @@ func open(o Options) (*Node, error) {
 			_ = pool.Close()
 			return nil, err
 		}
+	}
+	switch {
+	case o.Journals != nil:
+	case o.InMemory:
+		cl = commitlog.OpenMem()
+	default:
 		var err error
 		cl, err = commitlog.Open(o.FS, filepath.Join(o.Dir, WALDir), commitlog.Options{
 			SegmentSize: o.SegmentSize,
@@ -347,8 +382,10 @@ func open(o Options) (*Node, error) {
 				}
 			}
 		}
-		if cerr := cl.Close(); cerr != nil {
-			cause = errors.Join(cause, fmt.Errorf("close the CommitLog: %w", cerr))
+		if cl != nil {
+			if cerr := cl.Close(); cerr != nil {
+				cause = errors.Join(cause, fmt.Errorf("close the CommitLog: %w", cerr))
+			}
 		}
 		for _, sh := range shards {
 			if sh.machine != nil {
@@ -363,11 +400,16 @@ func open(o Options) (*Node, error) {
 		return cause
 	}
 
-	logs := make([]*commitlog.ShardLog, 0, len(ids))
+	logs := make([]journal.Log, 0, len(ids))
+	var walLogs []*commitlog.ShardLog
 	for _, id := range ids {
+		if cl == nil {
+			logs = append(logs, o.Journals[id])
+			continue
+		}
 		sl, err := cl.Shard(id)
 		if err != nil {
-			for _, opened := range logs {
+			for _, opened := range walLogs {
 				_ = opened.Close()
 			}
 			_ = cl.Close()
@@ -378,6 +420,7 @@ func open(o Options) (*Node, error) {
 			return nil, err
 		}
 		logs = append(logs, sl)
+		walLogs = append(walLogs, sl)
 	}
 
 	machines := make([]*statemachine.Machine, len(ids))
@@ -392,8 +435,8 @@ func open(o Options) (*Node, error) {
 
 	var firstErr error
 	for i, id := range ids {
-		if openErrs[i] == nil && machines[i] != nil {
-			openErrs[i] = checkWALEnd(id, machines[i], logs[i])
+		if openErrs[i] == nil && machines[i] != nil && walLogs != nil {
+			openErrs[i] = checkWALEnd(id, machines[i], walLogs[i])
 		}
 		if openErrs[i] != nil && firstErr == nil {
 			firstErr = openErrs[i]
@@ -422,7 +465,7 @@ func open(o Options) (*Node, error) {
 }
 
 // checkWALEnd reports a state of the shard id that holds an entry after the
-// last committed entry of its WAL, as data that the disk did not keep: the
+// last committed entry of its WAL in the CommitLog, as data that the disk did not keep: the
 // State Machine applies only committed entries, so the WAL lost the entries
 // that the state holds, and can never give them again. The Run of the WAL
 // refuses a Machine past its end.
@@ -535,18 +578,24 @@ func (n *Node) checkpointDue() time.Time {
 // Failed receives the error of a stop triggered by a shard Journal before Close.
 func (n *Node) Failed() <-chan error { return n.failed }
 
-// Lead waits until every shard's State Machine has applied its committed
-// entries, initializes or validates ShardMap, catches up any lagging
-// Data Shard catalogs, starts per-shard Adjudicators and Query Processors, and
-// returns the node's entry-point Processor.
+// Lead waits until the node leads every shard and is ready, and the State
+// Machine of each shard has applied the entries up to the ReadyLSN of its
+// term. Then it starts the Adjudicator of the term of each shard,
+// initializes or validates ShardMap, catches up any lagging Data Shard
+// catalogs, starts the Query Processors, starts the watch of the leadership
+// of each shard, and returns the node's entry-point Processor. On a node
+// with one replica of each shard, the node leads every shard from Open.
 func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	if n.leader != nil {
 		return nil, errors.New("the node leads already")
 	}
-	for _, sh := range n.shards {
-		if err := waitShardApplied(ctx, sh); err != nil {
+	states := make([]journal.LeaderState, len(n.shards))
+	for i, sh := range n.shards {
+		st, err := n.waitLeading(ctx, sh)
+		if err != nil {
 			return nil, err
 		}
+		states[i] = st
 	}
 
 	var maxLeaderTime time.Time
@@ -555,79 +604,31 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 			maxLeaderTime = lt
 		}
 	}
-	sharedClock := adjudicator.NewLeaderClock(n.o.Clock, maxLeaderTime)
-	n.recordLeadEnds()
+	n.termClock(maxLeaderTime)
 
-	// Start Data Shard Adjudicators first so CatalogSyncer can replicate
+	// Start the Data Shard Adjudicators first so CatalogSyncer can replicate
 	// Meta's catalog (including initial bootstrap) to Data Shards.
-	for _, sh := range n.dataShards {
-		views := sh.machine.Views()
-		state := stateViews{views}
-		highest, err := queryprocessor.HighestObjectID(state)
-		if err != nil {
-			return nil, err
+	for i, sh := range n.shards {
+		if sh != n.meta {
+			if err := n.startTerm(sh, states[i]); err != nil {
+				return nil, err
+			}
 		}
-		var adjM adjudicator.Metrics
-		if sm := n.metricsAgg.forShard(sh.id); sm != nil {
-			adjM = sm
-		}
-		var sharedHist *adjudicator.CommitHistory
-		if sh.id != shardmap.GlobalID {
-			sharedHist = n.shard0History
-		}
-		sh.adj = adjudicator.Start(adjudicator.Config{
-			Journal:        sh.log,
-			Closed:         journal.ErrClosed,
-			NotLeader:      journal.ErrNotLeader,
-			EntryLost:      journal.ErrEntryLost,
-			Clock:          n.o.Clock,
-			LeaderClock:    sharedClock,
-			LeaderTime:     views.LeaderTime(),
-			Floor:          sh.log.CommittedLSN(),
-			CatalogVersion: sh.catalogVersion(),
-			ObjectIDs:      highest,
-			Metrics:        adjM,
-			ReadChunk:      queryprocessor.ReadChunk(state),
-			ReadRange:      readRange(views),
-			Consumers:      n.consumerSource(sh),
-			ConsumersReady: n.consumersReady(sh),
-			SharedHistory:  sharedHist,
-		})
 	}
-
-	metaViews := n.meta.machine.Views()
-	metaState := stateViews{metaViews}
-	metaHighest, err := queryprocessor.HighestObjectID(metaState)
-	if err != nil {
+	if err := n.startTerm(n.meta, states[0]); err != nil {
 		return nil, err
 	}
-	var metaAdjM adjudicator.Metrics
 	var metaQPM queryprocessor.Metrics
 	if sm := n.metricsAgg.forShard(n.meta.id); sm != nil {
-		metaAdjM, metaQPM = sm, sm
+		metaQPM = sm
 	}
-	rawMetaAdj := adjudicator.Start(adjudicator.Config{
-		Journal:        n.meta.log,
-		Closed:         journal.ErrClosed,
-		NotLeader:      journal.ErrNotLeader,
-		EntryLost:      journal.ErrEntryLost,
-		Clock:          n.o.Clock,
-		LeaderClock:    sharedClock,
-		LeaderTime:     metaViews.LeaderTime(),
-		Floor:          n.meta.log.CommittedLSN(),
-		CatalogVersion: n.meta.catalogVersion(),
-		ObjectIDs:      metaHighest,
-		Metrics:        metaAdjM,
-		ReadChunk:      queryprocessor.ReadChunk(metaState),
-		ReadRange:      readRange(metaViews),
-	})
-	n.meta.adj = rawMetaAdj
 	n.metaAdj = &metaAdjudicator{
-		adj:     rawMetaAdj,
-		syncer:  n.syncer,
-		meta:    n.meta,
-		ddlGate: make(chan struct{}, 1),
+		termAdjudicator: termAdjudicator{n: n, sh: n.meta},
+		syncer:          n.syncer,
+		meta:            n.meta,
+		ddlGate:         make(chan struct{}, 1),
 	}
+	metaViews := n.meta.machine.Views()
 
 	metaProc, err := queryprocessor.Start(ctx, queryprocessor.Config{
 		Storage:     stateViews{metaViews},
@@ -668,7 +669,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 		proc, err := queryprocessor.Start(ctx, queryprocessor.Config{
 			Storage:       expiringViews{stateViews: stateViews{sh.machine.Views()}, n: n, sh: sh},
 			Journal:       sh.log,
-			Adjudicator:   shardAdjudicator{Adjudicator: sh.adj, n: n, sh: sh},
+			Adjudicator:   shardAdjudicator{termAdjudicator{n: n, sh: sh}},
 			Clock:         n.o.Clock,
 			Metrics:       qpM,
 			Server:        n.server(),
@@ -696,6 +697,7 @@ func (n *Node) Lead(ctx context.Context) (*queryprocessor.Processor, error) {
 	n.removal.Wake()
 	n.transitions.register(n, background.Autonomous, n.transitionStep)
 	n.retirement.register(n, background.Maintenance, n.retireStep)
+	n.watchLeaderships()
 	return metaProc, nil
 }
 
@@ -732,7 +734,11 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 	if err := n.validateShardMapOwnership(sm); err != nil {
 		return shardmap.Map{}, err
 	}
-	ans, err := n.meta.adj.Commit(ctx, commitrequest.Request{
+	adj, err := n.meta.leading()
+	if err != nil {
+		return shardmap.Map{}, err
+	}
+	ans, err := adj.Commit(ctx, commitrequest.Request{
 		Snapshot:  lsn,
 		Reads:     []commitrequest.Range{commitrequest.Point(key)},
 		Writes:    []commitrequest.Range{commitrequest.Point(key)},
@@ -748,7 +754,7 @@ func (n *Node) initOrLoadShardMap(ctx context.Context) (shardmap.Map, error) {
 		}
 		return shardmap.Map{}, fmt.Errorf("persist initial shard map got answer %d", ans.Kind)
 	}
-	defer n.meta.adj.Release(ans.Ticket)
+	defer adj.Release(ans.Ticket)
 	select {
 	case <-n.meta.machine.Views().Wait(ans.LSN):
 		return sm, nil
@@ -786,24 +792,33 @@ func (s stateViews) View() (queryprocessor.View, error) {
 	return v, nil
 }
 
-// Close closes the tasks of the leader and the dispatchers of the
-// Consumers, drains all shard processors, optionally syncs pending catalog
+// Close stops the watch of the leadership of each shard, closes the tasks of
+// the leader and the dispatchers of the Consumers, drains all shard
+// processors, optionally syncs pending catalog
 // changes, stops shard Run loops, closes the checkpoint by time, optionally
 // checkpoints all dirty shards, and
 // closes ShardLogs, CommitLog, State Machines, and kv.Pool.
 func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 	var err error
+	for _, sh := range n.shards {
+		if sh.watch == nil {
+			continue
+		}
+		if werr := sh.watch.Stop(); !errors.Is(werr, context.Canceled) {
+			err = errors.Join(err, fmt.Errorf("watch the leadership of shard %q: %w", sh.id, werr))
+		}
+	}
 	if n.leader != nil {
-		err = errors.Join(closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.consumers.stop())
+		err = errors.Join(err, closeTask("idempotency removal", n.removal), n.transitions.close(), n.retirement.close(), n.consumers.stop())
 		if derr := n.leader.Drain(ctx); derr != nil {
 			err = errors.Join(err, fmt.Errorf("wait for the transactions and the queries of the leader: %w", derr))
 		}
-		syncStopped := false
-		if n.meta.adj != nil {
+		syncStopped := true
+		if adj := n.meta.adj.Load(); adj != nil {
 			select {
-			case <-n.meta.adj.Stopped():
-				syncStopped = true
+			case <-adj.Stopped():
 			default:
+				syncStopped = false
 			}
 		}
 		if err == nil && checkpoint && n.durable && !syncStopped && (!testport.Enabled || !testport.Defect(defectIgnoreMinCatalogVer)) {
@@ -871,15 +886,6 @@ func (a shardApplier) AppliedLSN() logentry.LSN {
 	defer a.sh.applyMu.Unlock()
 	return a.sh.machine.AppliedLSN()
 }
-
-// errNoSnapshots is the error of the snapshot methods of shardApplier.
-var errNoSnapshots = errors.New("the node takes and installs no snapshot of the state of a shard")
-
-// TakeSnapshot fails: the node takes no snapshot of a shard.
-func (a shardApplier) TakeSnapshot() (journal.Snapshot, error) { return nil, errNoSnapshots }
-
-// InstallSnapshot fails: the node installs no snapshot of a shard.
-func (a shardApplier) InstallSnapshot(journal.Snapshot) error { return errNoSnapshots }
 
 func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	sh := a.sh
@@ -1065,7 +1071,14 @@ func (u *untilApplied) Apply(lsn logentry.LSN, data []byte) error {
 	return err
 }
 
-func (n *Node) pending() int64 { return n.commitLog.PendingBytes() }
+// pending returns the bytes of the CommitLog that wait for a checkpoint, or
+// 0 when the Journals of the options replace the CommitLog.
+func (n *Node) pending() int64 {
+	if n.commitLog == nil {
+		return 0
+	}
+	return n.commitLog.PendingBytes()
+}
 
 // Machine returns Shard 0's State Machine for tests and diagnostics.
 func (n *Node) Machine() *statemachine.Machine { return n.global.machine }
@@ -1189,9 +1202,7 @@ func (n *Node) server() sysview.Server {
 // applied its entries first, and a commit that leaves work for the pass of
 // the transitions wakes it.
 type shardAdjudicator struct {
-	*adjudicator.Adjudicator
-	n  *Node
-	sh *shardUnit
+	termAdjudicator
 }
 
 // waitShard0Applied waits until Shard 0 has applied every entry committed or
@@ -1199,8 +1210,8 @@ type shardAdjudicator struct {
 // writes before a Data Shard write commit validates SharedReads.
 func (n *Node) waitShard0Applied(ctx context.Context) error {
 	target := n.global.log.CommittedLSN()
-	if n.global.adj != nil {
-		target = max(target, n.global.adj.AppendedLSN())
+	if adj := n.global.adj.Load(); adj != nil {
+		target = max(target, adj.AppendedLSN())
 	}
 	return waitShardAppliedLSN(ctx, n.global, target)
 }
@@ -1211,13 +1222,17 @@ func (a shardAdjudicator) Commit(ctx context.Context, req commitrequest.Request)
 			return commitrequest.Answer{}, err
 		}
 	}
-	ans, err := a.Adjudicator.Commit(ctx, req)
+	ans, err := a.termAdjudicator.Commit(ctx, req)
 	a.n.wakeForWork(req, ans, err)
 	return ans, err
 }
 
 func (a shardAdjudicator) Alone(ctx context.Context) (queryprocessor.Alone, error) {
-	r, err := a.Adjudicator.Alone(ctx)
+	adj, err := a.sh.leading()
+	if err != nil {
+		return nil, err
+	}
+	r, err := adj.Alone(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -88,7 +88,7 @@ func TestAnEventThatExpiresAfterAnExpiryThatAnotherRequestRanLeaves(t *testing.T
 // the transitions. The caller runs in a bubble of testing/synctest.
 func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardUnit, req func(lsn logentry.LSN) commitrequest.Request) {
 	t.Helper()
-	alone, err := sh.adj.Alone(t.Context())
+	alone, err := sh.adj.Load().Alone(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func stepBehindClient(t *testing.T, n *Node, ex *background.Executor, sh *shardU
 	if err != nil || ans.Kind != commitrequest.Committed {
 		t.Fatalf("the request of the client = %+v, %v", ans, err)
 	}
-	sh.adj.Release(ans.Ticket)
+	sh.adj.Load().Release(ans.Ticket)
 	if name := <-ran; name != n.transitions.name {
 		t.Fatalf("the step that ran is of %q, want %q", name, n.transitions.name)
 	}

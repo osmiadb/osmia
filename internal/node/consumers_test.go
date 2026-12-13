@@ -274,7 +274,7 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if again.DeliverCount != 2 || again.Receipt == first.Receipt {
 			t.Fatalf("after ack_wait the worker got %+v, want a second delivery", again)
 		}
-		st, err := sh.adj.ConsumerState(t.Context(), uint64(id))
+		st, err := sh.adj.Load().ConsumerState(t.Context(), uint64(id))
 		if err != nil || !st.Loaded || !st.HasNextDue {
 			t.Fatalf("the state of the deliveries is %+v, %v, want loaded with a next deadline", st, err)
 		}
@@ -299,9 +299,9 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 			}
 			emitted = true
 			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Type: "late", Payload: []byte("late")}}
-			ans, err := sh.adj.Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, Catalog: sh.catalogVersion()})
+			ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, Catalog: sh.catalogVersion()})
 			if err == nil && ans.Kind == commitrequest.Committed {
-				sh.adj.Release(ans.Ticket)
+				sh.adj.Load().Release(ans.Ticket)
 			} else {
 				hookErr = fmt.Errorf("emit in the hook = %+v: %w", ans, err)
 			}
@@ -365,13 +365,12 @@ func TestSettleOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 		}
 		w.Close()
 		sh := shardOf(n, "tenant-a")
-		live := sh.adj
 		views := sh.machine.Views()
-		sh.adj = adjudicator.Start(adjudicator.Config{
+		live := sh.adj.Swap(adjudicator.Start(adjudicator.Config{
 			Journal: closedJournal{}, Closed: journal.ErrClosed, Clock: clk, Floor: sh.log.CommittedLSN(), CatalogVersion: sh.catalogVersion(),
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadRange: readRange(views), Consumers: n.consumerSource(sh),
-		})
-		t.Cleanup(func() { sh.adj = live })
+		}))
+		t.Cleanup(func() { sh.adj.Store(live) })
 		errs := n.Settle(t.Context(), []SettleAction{
 			{Receipt: byTenant["tenant-a"].Receipt, Kind: SettleAck},
 			{Receipt: byTenant[""].Receipt, Kind: SettleAck},

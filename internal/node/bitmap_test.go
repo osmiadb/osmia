@@ -34,7 +34,7 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 	}
 
 	// Commit bit 10 on global shard (cold cache -> ReadChunk returns nil).
-	ans1, err := n1.global.adj.Commit(t.Context(), commitrequest.Request{
+	ans1, err := n1.global.adj.Load().Commit(t.Context(), commitrequest.Request{
 		Snapshot:    n1.global.log.CommittedLSN(),
 		Catalog:     n1.global.catalogVersion(),
 		BitmapEdits: []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{10}}},
@@ -59,7 +59,7 @@ func TestAdjudicatorReadChunkWiredToStorageView(t *testing.T) {
 	}
 
 	// Commit bit 25 on the same chunk key -> Adjudicator must load bit 10 via ReadChunk!
-	ans2, err := n2.global.adj.Commit(t.Context(), commitrequest.Request{
+	ans2, err := n2.global.adj.Load().Commit(t.Context(), commitrequest.Request{
 		Snapshot:    n2.global.log.CommittedLSN(),
 		Catalog:     n2.global.catalogVersion(),
 		BitmapEdits: []commitrequest.BitmapEdit{{Key: chunkKey, Set: []uint16{25}}},

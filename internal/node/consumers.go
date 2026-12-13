@@ -222,6 +222,13 @@ func (c *shardConsumers) at(v *statemachine.View) (*consumerSet, error) {
 	return set, nil
 }
 
+// reset drops the consumerSet that c keeps.
+func (c *shardConsumers) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.last = nil
+}
+
 // consumerSource returns the source of the Consumers of the Adjudicator of
 // sh: it waits until the state of sh applied the last change of the catalog
 // that the Adjudicator appended, and reads the Consumers of that catalog.
@@ -278,6 +285,43 @@ func (e *consumerEngine) stop() error {
 		err = errors.Join(err, sub.end(nil))
 	}
 	return err
+}
+
+// detachAll detaches each worker with closeErr, and closes the dispatchers
+// of their subscriptions. A worker that attaches later gets a new
+// subscription.
+func (e *consumerEngine) detachAll(closeErr error) error {
+	e.mu.Lock()
+	subs := make([]*subscription, 0, len(e.subs))
+	for _, id := range slices.Sorted(maps.Keys(e.subs)) {
+		subs = append(subs, e.subs[id])
+	}
+	e.mu.Unlock()
+	var err error
+	for _, sub := range subs {
+		err = errors.Join(err, sub.end(closeErr))
+	}
+	return err
+}
+
+// dropMissing drops the subscription of each Consumer that exists reports
+// missing from the catalog.
+func (e *consumerEngine) dropMissing(exists func(id uint64) (bool, error)) error {
+	e.mu.Lock()
+	ids := slices.Sorted(maps.Keys(e.subs))
+	e.mu.Unlock()
+	for _, id := range ids {
+		ok, err := exists(id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			if err := e.drop(id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // subscription is a Consumer with workers. Its dispatcher asks the shards
@@ -379,7 +423,8 @@ type Delivered struct {
 // namespace, or a name in the namespace public. Every Data Shard first
 // catches up with the catalog of Meta, and at least with the catalog
 // version minCatalog. It fails with OBJECT_NOT_FOUND when the Consumer does
-// not exist.
+// not exist, and with LEADER_UNAVAILABLE when the node does not lead every
+// shard.
 func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.LSN) (*Worker, error) {
 	if n.leader == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
@@ -396,6 +441,13 @@ func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.L
 		return nil, err
 	}
 	w := n.consumers.attach(uint64(def.ID), logentry.StreamID(def.Stream), qualifiedName)
+	// A term that ended before the attach did not detach the worker.
+	for _, sh := range n.shards {
+		if _, err := sh.leading(); err != nil {
+			w.Close()
+			return nil, err
+		}
+	}
 	if n.meta.catalogVersion() > metaVer {
 		exists, err := n.consumerExists(def.ID)
 		if err != nil {
@@ -769,8 +821,12 @@ func (n *Node) consumerCommit(ctx context.Context, sh *shardUnit, op commitreque
 	if err := n.router.CatchUpCatalog(ctx, 0, sh.id); err != nil {
 		return commitrequest.Answer{}, err
 	}
+	adj, err := sh.leading()
+	if err != nil {
+		return commitrequest.Answer{}, err
+	}
 	for {
-		ans, err := sh.adj.Commit(ctx, commitrequest.Request{
+		ans, err := adj.Commit(ctx, commitrequest.Request{
 			Snapshot:  sh.log.CommittedLSN(),
 			StreamOps: []commitrequest.StreamOp{op},
 			Catalog:   sh.catalogVersion(),
@@ -781,7 +837,7 @@ func (n *Node) consumerCommit(ctx context.Context, sh *shardUnit, op commitreque
 		switch ans.Kind {
 		case commitrequest.Committed:
 			if ans.LSN != 0 {
-				sh.adj.Release(ans.Ticket)
+				adj.Release(ans.Ticket)
 			}
 			return ans, nil
 		case commitrequest.BuildAgain:
@@ -1005,7 +1061,11 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		if !found {
 			continue
 		}
-		st, err := sh.adj.ConsumerState(ctx, id)
+		adj, err := sh.leading()
+		if err != nil {
+			return false, err
+		}
+		st, err := adj.ConsumerState(ctx, id)
 		if err != nil {
 			return false, err
 		}

@@ -46,9 +46,15 @@ func (*databaseService) GetServerInfo(context.Context, *osmiav1.GetServerInfoReq
 // ExecuteTx runs the steps of the request as one batch transaction, with
 // the tenant ID of the request. A request with an idempotency key gets the
 // first response of the key, with replayed, when the key has a valid record
-// of the same request.
+// of the same request. A request with read_only reads one snapshot, and a
+// request with dry_run runs its steps and drops their writes: neither
+// commits. The response has the catalog version that the batch read or
+// made final in its header.
 func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxRequest) (*osmiav1.ExecuteTxResponse, error) {
-	if err := refuseUnbuiltTxFields(req); err != nil {
+	if req.GetTag() != "" {
+		return nil, unbuilt("tag", "ExecuteTxRequest")
+	}
+	if err := refuseUncommitted(req.GetReadOnly(), req.GetDryRun(), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteTxRequest"); err != nil {
 		return nil, err
 	}
 	tn, err := requestTenant(req.GetTenant(), "ExecuteTxRequest")
@@ -76,24 +82,50 @@ func (s *databaseService) ExecuteTx(ctx context.Context, req *osmiav1.ExecuteTxR
 		res = &osmiav1.ExecuteTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	if _, _, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key}); err != nil {
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Tenant: tn, Steps: steps, Fit: fit, Key: key, ReadOnly: req.GetReadOnly(), DryRun: req.GetDryRun()})
+	if err != nil {
 		return nil, s.failed(ctx, err)
 	}
+	setCatalogVersionHeader(ctx, uint64(meta.CatalogVersion))
 	return res, nil
+}
+
+// refuseUncommitted returns INVALID_REQUEST when a request of the message
+// message, such as ExecuteTxRequest, combines fields that do not go
+// together: read_only with dry_run, and read_only or dry_run with an
+// idempotency key or TTL, which keyed says. A request with read_only or
+// dry_run commits nothing, so a record of a key would replay nothing.
+func refuseUncommitted(readOnly, dryRun, keyed bool, message string) error {
+	switch {
+	case readOnly && dryRun:
+		//msgcheck:allow message is the name of a message of the schema of osmia.v1
+		return dberr.New(reasons.InvalidRequest, "the fields read_only and dry_run of "+message+" are both set; a read-only transaction commits nothing already, so set one of them")
+	case (readOnly || dryRun) && keyed:
+		field := "dry_run"
+		if readOnly {
+			field = "read_only"
+		}
+		//msgcheck:allow field and message are names of a field and of a message of the schema of osmia.v1
+		return dberr.New(reasons.InvalidRequest, "the field "+field+" of "+message+" is set with an idempotency key or TTL; a transaction that commits nothing has no record to replay, so leave out idempotency_key and idempotency_ttl")
+	}
+	return nil
 }
 
 // ExecuteCatalogTx runs the statements of the request, which are DDL and
 // statements of authentication, as one transaction of the catalog on the
 // Meta Shard. A request with an idempotency key gets the first response of
 // the key, with replayed, when the key has a valid record of the same
-// request. The response has the catalog version that the transaction made
-// final in its header.
+// request. A request with dry_run runs its statements on the catalog of the
+// last committed state, with all their checks, and commits nothing. The
+// response has in its header the catalog version that the transaction made
+// final, or, for a dry run or a transaction that changed nothing, the
+// catalog version of its snapshot.
 func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.ExecuteCatalogTxRequest) (*osmiav1.ExecuteCatalogTxResponse, error) {
-	switch {
-	case req.GetTag() != "":
+	if req.GetTag() != "" {
 		return nil, unbuilt("tag", "ExecuteCatalogTxRequest")
-	case req.GetDryRun():
-		return nil, unbuilt("dry_run", "ExecuteCatalogTxRequest")
+	}
+	if err := refuseUncommitted(false, req.GetDryRun(), req.GetIdempotencyKey() != "" || req.GetIdempotencyTtl() != nil, "ExecuteCatalogTxRequest"); err != nil {
+		return nil, err
 	}
 	var res *osmiav1.ExecuteCatalogTxResponse
 	key, err := catalogIdempotency(req, &res)
@@ -116,7 +148,7 @@ func (s *databaseService) ExecuteCatalogTx(ctx context.Context, req *osmiav1.Exe
 		res = &osmiav1.ExecuteCatalogTxResponse{Results: stepResults(rs)}
 		return fitResponse(res)
 	}
-	_, meta, err := l.ExecuteCatalogTx(ctx, steps, fit, key)
+	_, meta, err := l.ExecuteBatch(ctx, queryprocessor.Batch{Steps: steps, Fit: fit, Key: key, Catalog: true, DryRun: req.GetDryRun()})
 	if err != nil {
 		return nil, s.failed(ctx, err)
 	}
@@ -273,20 +305,6 @@ func fitResponse(res proto.Message) error {
 	if n := proto.Size(res); n > responseMaxBytes {
 		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("the response message has %d bytes in Protobuf, more than the limit of %d bytes; read many rows with Query", n, responseMaxBytes),
 			dberr.Field(reasons.MetadataLimit, "response"))
-	}
-	return nil
-}
-
-// refuseUnbuiltTxFields returns UNIMPLEMENTED when the request sets a field
-// whose feature the server does not build.
-func refuseUnbuiltTxFields(req *osmiav1.ExecuteTxRequest) error {
-	switch {
-	case req.GetTag() != "":
-		return unbuilt("tag", "ExecuteTxRequest")
-	case req.GetReadOnly():
-		return unbuilt("read_only", "ExecuteTxRequest")
-	case req.GetDryRun():
-		return unbuilt("dry_run", "ExecuteTxRequest")
 	}
 	return nil
 }

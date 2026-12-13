@@ -47,25 +47,41 @@ type Idempotency struct {
 // idempotency_key with the tenant ID of the transaction and the key that the
 // client sent. Its bytes are, in order:
 //
-//   - 1 byte, the kind of the transaction that wrote it: recordOfBatch or
-//     recordOfInteractive.
-//   - 32 bytes, the SHA-256 hash of the request without its tag. A record of
-//     an interactive transaction has 32 zero bytes, because its statements
-//     are not compared.
+//   - 1 byte, the kind of the RPC whose request wrote it:
+//     recordOfExecuteTx, recordOfTransaction, or recordOfExecuteCatalogTx.
+//   - 32 bytes, the SHA-256 hash of the request without its tag. For an
+//     interactive transaction, it is the hash of its BeginTx without its
+//     tag, because its statements are not compared.
 //   - 8 bytes, the commit time, in nanoseconds since the Unix epoch, in
 //     big-endian order. It is the leader time of the entry of the commit.
 //   - 8 bytes, the expiry time: the commit time plus the TTL, in the same
 //     encoding.
-//   - the rest, the first response in Protobuf: an ExecuteTxResponse or a
-//     CommitTxResult, without replayed.
+//   - the rest, the first response in Protobuf: an ExecuteTxResponse, a
+//     CommitTxResult, or an ExecuteCatalogTxResponse, without replayed.
 //
 // The commit of the transaction writes the record with a mark, in the same
 // entry as its other writes, so the Adjudicator fills the two times. A
 // record is valid while the leader time is before its expiry time.
+//
+// A request with a key whose valid record another kind of RPC wrote fails
+// with IDEMPOTENCY_KEY_REUSED: a record replays only to the kind of RPC
+// that wrote it.
 const (
-	recordOfBatch       byte = 1
-	recordOfInteractive byte = 2
+	recordOfExecuteTx        byte = 1
+	recordOfTransaction      byte = 2
+	recordOfExecuteCatalogTx byte = 3
 )
+
+// recordRPC returns the name of the RPC of the record kind kind.
+func recordRPC(kind byte) string {
+	switch kind {
+	case recordOfTransaction:
+		return "Transaction"
+	case recordOfExecuteCatalogTx:
+		return "ExecuteCatalogTx"
+	}
+	return "ExecuteTx"
+}
 
 // recordHeader is the size of a record before its response.
 const recordHeader = 1 + sha256.Size + 2*commitrequest.LeaderTimeBytes
@@ -86,7 +102,7 @@ func decodeRecord(value []byte) (record, error) {
 		return record{}, fmt.Errorf("decode the record of an idempotency key: the value has %d bytes, fewer than the %d bytes before the response", len(value), recordHeader)
 	}
 	r := record{kind: value[0], response: value[recordHeader:]}
-	if r.kind != recordOfBatch && r.kind != recordOfInteractive {
+	if r.kind != recordOfExecuteTx && r.kind != recordOfTransaction && r.kind != recordOfExecuteCatalogTx {
 		return record{}, fmt.Errorf("decode the record of an idempotency key: the record has the kind %d, which no transaction writes", r.kind)
 	}
 	copy(r.hash[:], value[1:])
@@ -144,6 +160,8 @@ type keyOfBatch struct {
 	Idempotency
 	// record is the key of the record.
 	record []byte
+	// kind is the record kind of the RPC of the batch.
+	kind byte
 	// replaced is the size of the expired record that the last run read at
 	// the key, or 0 when it read none.
 	replaced int64
@@ -188,21 +206,21 @@ func (p *Processor) lookup(tx *txn.Tx, k *keyOfBatch) (bool, error) {
 		k.replaced = int64(len(k.record) + len(value))
 		return false, nil
 	}
-	if r.kind != recordOfBatch || r.hash != k.Hash {
-		return true, keyReused(r)
+	if r.kind != k.kind || r.hash != k.Hash {
+		return true, keyReused(r, k.kind)
 	}
 	k.replayed = true
 	return true, k.Replay(r.response)
 }
 
-// keyReused returns the IDEMPOTENCY_KEY_REUSED error of a request whose key
-// has the valid record r of another request.
-func keyReused(r record) error {
-	of := "a batch with other content"
-	if r.kind == recordOfInteractive {
-		of = "an interactive transaction"
+// keyReused returns the IDEMPOTENCY_KEY_REUSED error of a request of the
+// record kind kind whose key has the valid record r of another request.
+func keyReused(r record, kind byte) error {
+	of := "a request of " + recordRPC(r.kind)
+	if r.kind == kind {
+		of += " with other content"
 	}
-	//msgcheck:allow of is one of two constant descriptions, and the time is the expiry of the record
+	//msgcheck:allow of names one of three RPCs with a constant text, and the time is the expiry of the record
 	return dberr.New(reasons.IdempotencyKeyReused, fmt.Sprintf("the idempotency key has the record of %s, which is valid until %s; a different request needs a new key", of, r.expires.UTC().Format(time.RFC3339Nano)))
 }
 
@@ -666,9 +684,12 @@ func (p *Processor) holdKey(ctx context.Context, tn tenant.ID, k *InteractiveKey
 
 // recorded reads the record of the key of it on its snapshot, as a read of
 // the transaction, so that its commit conflicts with a commit of the key
-// after its snapshot. When the record is valid, recorded gives the first
+// after its snapshot. When the record is valid, and an interactive
+// transaction with the same begin wrote it, recorded gives the first
 // response to Replay, ends the transaction with no effect, and reports true.
-// When the read fails, it ends the transaction with the failure. Otherwise
+// When another request wrote the valid record, it ends the transaction with
+// IDEMPOTENCY_KEY_REUSED. When the read fails, it ends the transaction with
+// the failure. Otherwise
 // it reports false, and the transaction runs.
 func (it *Interactive) recorded() (bool, error) {
 	it.mu.Lock()
@@ -678,13 +699,15 @@ func (it *Interactive) recorded() (bool, error) {
 	if err == nil && found {
 		var r record
 		if r, err = decodeRecord(value); err == nil {
-			if r.valid(it.p.adj.LeaderTime()) {
-				err = k.Replay(r.kind == recordOfBatch, r.response)
-				if err == nil {
+			switch {
+			case !r.valid(it.p.adj.LeaderTime()):
+				k.replaced = int64(len(k.record) + len(value))
+			case r.kind != recordOfTransaction || r.hash != k.Hash:
+				err = keyReused(r, recordOfTransaction)
+			default:
+				if err = k.Replay(r.response, it.catalog); err == nil {
 					err = errEnded
 				}
-			} else {
-				k.replaced = int64(len(k.record) + len(value))
 			}
 		}
 	}
@@ -729,8 +752,12 @@ func (it *Interactive) writeRecord() error {
 	if err != nil {
 		return err
 	}
-	completed := func() ([]byte, error) { return response, nil }
-	if err := it.tx.Record(recordMark(k.record, recordOfInteractive, [sha256.Size]byte{}, k.TTL, response), completed); err != nil {
+	txAcct := it.tx.Statement(-1).Transaction()
+	accounted := len(response)
+	completed := func() ([]byte, error) {
+		return finalizeRecordResponse(txAcct, k.record, &accounted, &k.size, k.Response)
+	}
+	if err := it.tx.Record(recordMark(k.record, recordOfTransaction, k.Hash, k.TTL, response), completed); err != nil {
 		return err
 	}
 	k.size = recordSize(k.record, response)

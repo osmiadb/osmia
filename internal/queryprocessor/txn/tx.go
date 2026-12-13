@@ -231,6 +231,12 @@ func NewWithShared(s, shared Snapshot, lead Leader, req *account.Request) *Tx {
 	return &Tx{snapshot: s, sharedSnapshot: shared, acct: acct, writes: newBuffer(acct), reads: readSet{acct: acct}, lead: lead, step: -1}
 }
 
+// ReadOnly makes t a transaction that only reads its snapshot: from then
+// on, t records no read, so its reads have no limit of the record, and its
+// commit conflicts with no commit. The caller lets t run only statements
+// that write nothing.
+func (t *Tx) ReadOnly() { t.reads.off = true }
+
 // Tenant returns the tenant ID of the request of t, or the zero ID when it
 // has none.
 func (t *Tx) Tenant() tenant.ID { return t.acct.Request().Tenant() }

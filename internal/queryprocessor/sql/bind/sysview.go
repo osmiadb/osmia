@@ -21,7 +21,9 @@ func (*SystemView) source() {}
 // the relation are the columns of the view in the list of the views. A name
 // that no view has fails with OBJECT_NOT_FOUND, as a table that does not
 // exist does, and a view that this server does not build fails with
-// UNIMPLEMENTED.
+// UNIMPLEMENTED. A view in a statement of a transaction, and not of Query,
+// fails with INVALID_REQUEST: no view records the commits that change its
+// rows, so a transaction cannot check that its read stays true.
 func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	object := name.Name.Name.Name
 	v, ok := systemviews.Lookup(object)
@@ -31,11 +33,9 @@ func (b *binder) systemView(name *syntax.TableName, sc *scope) (Source, error) {
 	if !catalog.SystemViewBuilt(v) {
 		return nil, notBuilt("this server does not build the view " + v.String())
 	}
-	if v.Access() == systemviews.AccessTenant {
-		if _, ok := b.tenant.Get(); !ok && !b.query {
-			//msgcheck:allow the name of a view is a constant of the list of the views
-			return nil, dberr.New(reasons.InvalidRequest, "a transaction without a tenant ID cannot read "+v.String()+"; specify a tenant ID on the request or read it with Query")
-		}
+	if !b.query {
+		//msgcheck:allow the name of a view is a constant of the list of the views
+		return nil, dberr.New(reasons.InvalidRequest, "a transaction cannot read the view "+v.String()+", which has no history of conflicts; read it with Query")
 	}
 	r := &relation{name: object, columns: ListColumns(v.Columns())}
 	if name.Alias != nil {

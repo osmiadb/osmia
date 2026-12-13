@@ -77,7 +77,8 @@ func parseCatalogVersionHeader(t *testing.T, what string, vals []string) uint64 
 
 // TestCatalogVersionHeaderOnDDLAndReplays verifies x-osmia-catalog-version
 // emission across gRPC and HTTP/JSON for normal DDL, IF NOT EXISTS / IF EXISTS
-// no-op DDL, idempotent DDL replays, and its absence on non-DDL and failed DDL.
+// no-op DDL, idempotent DDL replays, and non-DDL batches, and its absence on
+// failed DDL.
 func TestCatalogVersionHeaderOnDDLAndReplays(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -95,13 +96,13 @@ func TestCatalogVersionHeaderOnDDLAndReplays(t *testing.T) {
 			}
 			v1 := parseCatalogVersionHeader(t, "CREATE TABLE h_t1", hdrs)
 
-			// 2. Non-DDL ExecuteTx emits no x-osmia-catalog-version header.
+			// 2. Non-DDL ExecuteTx emits the catalog version that it read.
 			got, _, hdrs = cl.execTxWithHeaders(t, sqlBatch("INSERT INTO h_t1 (id) VALUES (1)", "SELECT id FROM h_t1"))
 			if got.code != 0 {
 				t.Fatalf("non-DDL ExecuteTx = %v", got)
 			}
-			if len(hdrs) != 0 {
-				t.Errorf("non-DDL ExecuteTx emitted %s = %v, want none", catalogVersionHeader, hdrs)
+			if v := parseCatalogVersionHeader(t, "non-DDL ExecuteTx", hdrs); v != v1 {
+				t.Errorf("non-DDL ExecuteTx catalog version = %d, want %d", v, v1)
 			}
 
 			// 3. Failed DDL emits no x-osmia-catalog-version header.
@@ -301,4 +302,106 @@ func TestMinCatalogVersionOnInteractiveTransaction(t *testing.T) {
 			}
 		},
 	})
+}
+
+// Query returns the catalog version of its snapshot in
+// x-osmia-catalog-version, which a later DDL raises.
+func TestCatalogVersionHeaderOnQuery(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   NoTransactions("the test calls Query"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			got, _, hdrs := cl.catalogTxWithHeaders(t, &osmiav1.ExecuteCatalogTxRequest{Statements: sqlSteps("CREATE TABLE q (id INT64, PRIMARY KEY (id))")})
+			if got.code != 0 {
+				t.Fatalf("CREATE TABLE q = %v", got)
+			}
+			v1 := parseCatalogVersionHeader(t, "CREATE TABLE q", hdrs)
+			query := func(what string) uint64 {
+				t.Helper()
+				ctx, info := connect.NewClientContext(t.Context())
+				stream, err := cl.db.Query(ctx, &osmiav1.QueryRequest{Sql: "SELECT id FROM q"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for {
+					if _, err := stream.Receive(); err != nil {
+						if !errors.Is(err, io.EOF) {
+							t.Fatalf("%s: %v", what, err)
+						}
+						break
+					}
+				}
+				if err := stream.Close(); err != nil {
+					t.Fatal(err)
+				}
+				return parseCatalogVersionHeader(t, what, info.ResponseHeader().Values(catalogVersionHeader))
+			}
+			if v := query("Query after CREATE TABLE q"); v != v1 {
+				t.Errorf("Query has the catalog version %d, want %d", v, v1)
+			}
+			got, _, hdrs = cl.catalogTxWithHeaders(t, &osmiav1.ExecuteCatalogTxRequest{Statements: sqlSteps("CREATE TABLE r (id INT64, PRIMARY KEY (id))")})
+			if got.code != 0 {
+				t.Fatalf("CREATE TABLE r = %v", got)
+			}
+			v2 := parseCatalogVersionHeader(t, "CREATE TABLE r", hdrs)
+			if v := query("Query after CREATE TABLE r"); v != v2 || v2 <= v1 {
+				t.Errorf("Query has the catalog version %d, want %d, more than %d", v, v2, v1)
+			}
+		},
+	})
+}
+
+// A BeginTx returns the catalog version of its snapshot in
+// x-osmia-catalog-version, also when its idempotency key replays the first
+// commit.
+func TestCatalogVersionHeaderOnAReplayedBeginTx(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		begin := func(what string) (*txStream, *osmiav1.TransactionResponse, uint64) {
+			t.Helper()
+			ctx, info := connect.NewClientContext(t.Context())
+			stream, err := cl.db.Transaction(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := stream.Close(); err != nil {
+					t.Errorf("close the stream of Transaction: %v", err)
+				}
+			})
+			tx := &txStream{stream: stream}
+			got, res := tx.call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{IdempotencyKey: "k"}))
+			if got.code != 0 {
+				t.Fatalf("%s = %v", what, got)
+			}
+			return tx, res, parseCatalogVersionHeader(t, what, info.ResponseHeader().Values(catalogVersionHeader))
+		}
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+		tx, res, v1 := begin("the first BeginTx")
+		if res.GetBegun() == nil {
+			t.Fatalf("the first BeginTx = %v, want begun", res)
+		}
+		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("the first commit = %v", got)
+		}
+		got, _, hdrs := cl.catalogTxWithHeaders(t, &osmiav1.ExecuteCatalogTxRequest{Statements: sqlSteps("CREATE TABLE u (id INT64, PRIMARY KEY (id))")})
+		if got.code != 0 {
+			t.Fatalf("CREATE TABLE u = %v", got)
+		}
+		v2 := parseCatalogVersionHeader(t, "CREATE TABLE u", hdrs)
+		_, res, v := begin("the BeginTx that replays")
+		if !res.GetCommitted().GetReplayed() {
+			t.Fatalf("the second BeginTx with the key = %v, want the replay of the first commit", res)
+		}
+		if v != v2 || v2 <= v1 {
+			t.Errorf("the replayed BeginTx has the catalog version %d, want %d of its snapshot, more than %d", v, v2, v1)
+		}
+	}))
 }

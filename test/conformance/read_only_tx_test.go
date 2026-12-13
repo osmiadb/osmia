@@ -1,0 +1,232 @@
+package conformance
+
+import (
+	"fmt"
+	"maps"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect/v2"
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// pointReadKeys is the number of the keys that pointReads reads, and
+// pointReadKeyBytes the size of each. Together they need a record of the
+// reads larger than maxTxReadBytes.
+const (
+	pointReadKeys     = 1300
+	pointReadKeyBytes = 3500
+)
+
+// pointReads returns one SELECT step for each of pointReadKeys absent keys
+// of the table keys, each a read of one key.
+func pointReads() []*osmiav1.SqlStep {
+	steps := make([]*osmiav1.SqlStep, pointReadKeys)
+	for i := range steps {
+		id := fmt.Sprintf("%07d", i) + strings.Repeat("k", pointReadKeyBytes)
+		steps[i] = &osmiav1.SqlStep{Sql: "SELECT id FROM keys WHERE id = $p1", Params: paramsOf(stringValue(id))}
+	}
+	return steps
+}
+
+// A read-only batch runs SELECT, EXPLAIN of a SELECT, an assert, and a
+// page on one snapshot, and keeps no record of its reads: reads that would
+// pass the 4 MiB limit of the record of a batch that writes do not fail
+// it. It returns the catalog version of its snapshot in its header. Any
+// other statement fails with INVALID_REQUEST at its step, and read_only
+// with dry_run or with an idempotency key or TTL fails with
+// INVALID_REQUEST.
+func TestAReadOnlyBatchReadsOneSnapshotWithNoRecordOfReads(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("read_only is a field of ExecuteTxRequest; the interactive form has its own test"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE keys (id STRING, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s"))
+			cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (1), (2), (3)"))
+
+			req := sqlBatch("SELECT id FROM t ORDER BY id", "EXPLAIN SELECT id FROM t")
+			req.Steps = append(req.Steps,
+				&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 3}}},
+				&osmiav1.SqlStep{Sql: "SELECT id FROM t ORDER BY id", PageSize: 2})
+			req.ReadOnly = true
+			got, res, hdrs := cl.execTxWithHeaders(t, req)
+			if got.code != 0 || len(res.GetResults()) != 4 {
+				t.Fatalf("the read-only batch = %v, want 4 results", got)
+			}
+			if rows := res.GetResults()[0].GetRows().GetRows(); len(rows) != 3 {
+				t.Errorf("SELECT of the read-only batch has %d rows, want 3", len(rows))
+			}
+			if page := res.GetResults()[3]; len(page.GetRows().GetRows()) != 2 || page.GetNextPageToken() == "" {
+				t.Errorf("the page of the read-only batch = %v, want 2 rows and a next page", page)
+			}
+			parseCatalogVersionHeader(t, "the read-only batch", hdrs)
+
+			req.Steps[2].Assert = &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 4}}
+			checkFailure(t, "a read-only batch with an assert that fails", cl.executeTx(t, req), failure{connect.CodeFailedPrecondition, "ASSERTION_FAILED", map[string]string{"stepIndex": "2"}})
+
+			many := &osmiav1.ExecuteTxRequest{Steps: pointReads()}
+			got = cl.executeTx(t, many)
+			if got.reason != "TX_TOO_LARGE" || got.metadata["limit"] != "read_record" {
+				t.Fatalf("the batch of %d point reads that may write = %v, want TX_TOO_LARGE with limit=read_record", pointReadKeys, got)
+			}
+			many.ReadOnly = true
+			if got, res := cl.executeTxResponse(t, many); got.code != 0 || len(res.GetResults()) != pointReadKeys {
+				t.Fatalf("the read-only batch of %d point reads = %v, want a result for each", pointReadKeys, got)
+			}
+
+			for _, sql := range []string{
+				"INSERT INTO t (id) VALUES (9)",
+				"EXPLAIN INSERT INTO t (id) VALUES (9)",
+				"UPDATE t SET id = 9 WHERE id = 1",
+				"EMIT INTO s TYPE 'e'",
+			} {
+				req := sqlBatch("SELECT id FROM t", sql)
+				req.ReadOnly = true
+				checkFailure(t, fmt.Sprintf("a read-only batch with %s", sql), cl.executeTx(t, req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
+			}
+			wantIDs(t, "after the read-only batches", cl, 1, 2, 3)
+
+			for _, tc := range []struct {
+				what string
+				req  *osmiav1.ExecuteTxRequest
+			}{
+				{"read_only with dry_run", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t"), ReadOnly: true, DryRun: true}},
+				{"read_only with an idempotency key", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t"), ReadOnly: true, IdempotencyKey: "k"}},
+				{"read_only with an idempotency TTL", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t"), ReadOnly: true, IdempotencyKey: "k", IdempotencyTtl: durationpb.New(time.Hour)}},
+			} {
+				checkFailure(t, tc.what, cl.executeTx(t, tc.req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+			}
+		},
+	})
+}
+
+// A read-only interactive transaction reads the snapshot of its begin: a
+// commit of another client after the begin does not show, and does not
+// make its commit fail with TX_CONFLICT. It keeps no record of its reads,
+// so reads past the 4 MiB limit of the record do not fail it. The response
+// has the catalog version of its snapshot in its header. A statement other
+// than SELECT and EXPLAIN of a SELECT, and a step in CommitTx, fail with
+// INVALID_REQUEST and abort it. BeginTx with read_only and an idempotency
+// key, TTL, or fingerprint fails with INVALID_REQUEST.
+func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE TABLE keys (id STRING, PRIMARY KEY (id))"))
+		cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
+
+		ctx, info := connect.NewClientContext(t.Context())
+		stream, err := cl.db.Transaction(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := stream.Close(); err != nil {
+				t.Errorf("close the stream of Transaction: %v", err)
+			}
+		})
+		tx := &txStream{stream: stream}
+		if got, res := tx.call(t, "BeginTx", beginMessage(&osmiav1.BeginTx{ReadOnly: true})); res.GetBegun() == nil {
+			t.Fatalf("BeginTx with read_only = %v, want begun", got)
+		}
+		parseCatalogVersionHeader(t, "the read-only Transaction", info.ResponseHeader().Values(catalogVersionHeader))
+		if rows := tx.run(t, sqlStep("SELECT id FROM t")).GetRows().GetRows(); len(rows) != 1 {
+			t.Fatalf("the first SELECT has %d rows, want 1", len(rows))
+		}
+		cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (2)"))
+		if rows := tx.run(t, sqlStep("SELECT id FROM t")).GetRows().GetRows(); len(rows) != 1 {
+			t.Fatalf("after the commit of another client, the SELECT has %d rows, want 1 of the snapshot", len(rows))
+		}
+		tx.run(t, sqlStep("EXPLAIN SELECT id FROM t"))
+		for _, st := range pointReads() {
+			tx.run(t, st)
+		}
+		if got := tx.commit(t); got.code != 0 {
+			t.Fatalf("the commit of the read-only transaction = %v, want committed", got)
+		}
+
+		for _, sql := range []string{"INSERT INTO t (id) VALUES (3)", "EXPLAIN DELETE FROM t"} {
+			tx := cl.begin(t, &osmiav1.BeginTx{ReadOnly: true})
+			got, _ := tx.execute(t, sqlStep(sql))
+			checkFailure(t, "a read-only transaction with "+sql, got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+		}
+		tx = cl.begin(t, &osmiav1.BeginTx{ReadOnly: true})
+		tx.run(t, sqlStep("SELECT id FROM t"))
+		got, _ := tx.call(t, "CommitTx", &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{Steps: sqlSteps("SELECT id FROM t")}}})
+		checkFailure(t, "the commit of a read-only transaction with a step", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+		wantIDs(t, "after the read-only transactions", cl, 1, 2)
+
+		for _, b := range []*osmiav1.BeginTx{
+			{ReadOnly: true, IdempotencyKey: "k"},
+			{ReadOnly: true, IdempotencyTtl: durationpb.New(time.Hour)},
+			{ReadOnly: true, IdempotencyKey: "k", IdempotencyFingerprint: []byte("f")},
+		} {
+			got, _ := cl.transaction(t).call(t, "BeginTx", beginMessage(b))
+			if got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" || !maps.Equal(got.metadata, map[string]string{}) {
+				t.Errorf("BeginTx %v = %v, want INVALID_REQUEST", b, got)
+			}
+		}
+	}))
+}
+
+// A view of the namespace system is for Query alone. A statement that reads
+// one in a transaction fails with INVALID_REQUEST: in a batch that writes,
+// in a dry run, and in a read-only batch, in the FROM of the statement, of
+// a subquery, or of a WITH, and in EXPLAIN of such a SELECT. Query reads
+// the view.
+func TestATransactionCannotReadASystemView(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("read_only and dry_run are fields of ExecuteTxRequest; the interactive form has its own test"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT count(*) FROM system.tables"}); got.code != 0 {
+				t.Fatalf("Query of system.tables = %v", got)
+			}
+			for _, sql := range []string{
+				"SELECT count(*) FROM system.tables",
+				"SELECT id FROM t WHERE id IN (SELECT 1 FROM system.tables)",
+				"WITH v AS (SELECT name FROM system.tables) SELECT count(*) FROM v",
+				"EXPLAIN SELECT count(*) FROM system.tables",
+			} {
+				for _, tc := range []struct {
+					what string
+					req  *osmiav1.ExecuteTxRequest
+				}{
+					{"a batch", sqlBatch("SELECT id FROM t", sql)},
+					{"a dry run", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t", sql), DryRun: true}},
+					{"a read-only batch", &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t", sql), ReadOnly: true}},
+				} {
+					checkFailure(t, tc.what+" with "+sql, cl.executeTx(t, tc.req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
+				}
+			}
+		},
+	})
+}
+
+// A statement of an interactive transaction that reads a view of the
+// namespace system fails with INVALID_REQUEST, in a transaction that may
+// write and in a read-only one.
+func TestAnInteractiveTransactionCannotReadASystemView(t *testing.T) {
+	parallel(t)
+	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
+		s := startIn(t, c.configuration)
+		cl := newClient(t, s, c.entryPoint)
+		for _, b := range []*osmiav1.BeginTx{{}, {ReadOnly: true}} {
+			tx := cl.begin(t, b)
+			got, _ := tx.execute(t, sqlStep("SELECT count(*) FROM system.tables"))
+			checkFailure(t, fmt.Sprintf("SELECT of system.tables in the transaction of %v", b), got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+		}
+	}))
+}

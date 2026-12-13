@@ -469,6 +469,7 @@ func rowsMultisetEqual(a, b [][]types.Value) bool {
 type fuzzSQLMeta struct {
 	hasVolatileCall       bool
 	mayReadStream         bool
+	readsSysView          bool
 	readsLiveSysView      bool
 	readsUnorderedSysView bool
 }
@@ -575,6 +576,7 @@ func recordFuzzIdent(meta *fuzzSQLMeta, ident, prevIdent string, prevDot, isCall
 		meta.mayReadStream = true
 	}
 	if prevDot && prevIdent == "system" {
+		meta.readsSysView = true
 		switch ident {
 		case "queries", "statement_stats", "jobs", "inflight", "transactions", "query_stats", "metrics_history", "node_metrics":
 			meta.readsLiveSysView = true
@@ -883,8 +885,13 @@ func FuzzExecuteAndQuerySQL(f *testing.F) {
 
 		mutated := h.log.CommittedLSN() != h.seededLSN
 
+		// A transaction reads no system view, which Query alone reads.
+		if meta.readsSysView && txErr == nil {
+			t.Fatalf("ExecuteTx(%q) read a system view, want INVALID_REQUEST", sql)
+		}
+
 		// 3. Differential oracle on read-only deterministic queries.
-		if !mutated && isQueryClass && !meta.hasVolatileCall {
+		if !mutated && isQueryClass && !meta.hasVolatileCall && !meta.readsSysView {
 			// 3a. Query/QueryPage vs ExecuteTx parity (same pageSize and pageToken).
 			// Without a tenant ID, Query reads streams across all tenants while
 			// ExecuteTx reads Shard 0 only, so skip stream comparisons when untenant.

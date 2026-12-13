@@ -439,7 +439,8 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 
 		// Outcome 1: Batch commit holds key in WAL Sync; concurrent ExecuteTx
 		// (same hash + different hash) and Transaction wait and observe the
-		// committed record.
+		// committed record. The Transaction gets IDEMPOTENCY_KEY_REUSED, as
+		// a record replays only to the kind of RPC that wrote it.
 		{
 			entered, release := env.fs.arm()
 			batchReq := &osmiav1.ExecuteTxRequest{
@@ -510,8 +511,8 @@ func TestIdempotencyConcurrentHeterogeneousRPCsAllFiveOutcomes(t *testing.T) {
 				t.Fatalf("outcome 1: different-hash waiter reason = %q, want %q", got, reasons.IdempotencyKeyReused.Reason())
 			}
 			inter := <-interCh
-			if inter.err != nil || !inter.msg.GetCommitted().GetReplayed() {
-				t.Fatalf("outcome 1: interactive waiter = %+v, %v", inter.msg, inter.err)
+			if got := connectErrorReason(t, inter.err); got != reasons.IdempotencyKeyReused.Reason() {
+				t.Fatalf("outcome 1: interactive waiter = %+v, %v, want %q: a record of ExecuteTx replays to no Transaction", inter.msg, inter.err, reasons.IdempotencyKeyReused.Reason())
 			}
 		}
 

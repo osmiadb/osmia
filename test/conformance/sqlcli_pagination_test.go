@@ -359,7 +359,8 @@ func TestSQLPaginationContinuousExtractionPastSnapshotHoldLimit(t *testing.T) {
 
 // Without --page-token, --page-size runs a SELECT whose shape takes no
 // pagination with any ORDER BY without pagination, outside and inside
-// BEGIN, instead of failing.
+// BEGIN, instead of failing. A query of a system view runs outside BEGIN
+// alone, as a transaction cannot read a view.
 func TestSQLPageSizeRunsAnUnpageableShapeWithoutPagination(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
@@ -373,7 +374,11 @@ func TestSQLPageSizeRunsAnUnpageableShapeWithoutPagination(t *testing.T) {
 		"no FROM":     "SELECT 1 AS n",
 		"system view": "SELECT table_name AS n FROM system.tables ORDER BY n",
 	} {
-		for _, script := range []string{sql, "BEGIN; " + sql + "; COMMIT"} {
+		scripts := []string{sql, "BEGIN; " + sql + "; COMMIT"}
+		if name == "system view" {
+			scripts = scripts[:1]
+		}
+		for _, script := range scripts {
 			t.Run(name+"/"+script, func(t *testing.T) {
 				r := sqlCLI(t, s, "", "--page-size", "1", "--format", "json", "-c", script)
 				r.wantExit(t, 0)

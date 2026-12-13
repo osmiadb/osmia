@@ -136,7 +136,7 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 			)...)
 
 			// PK-prefix child has 0 indexes; idx_child has 3 physical indexes with accurate is_explicit / is_link_auto.
-			cl.checkBoth(t, "SELECT table_name, column_name, is_explicit, is_link_auto FROM system.indexes WHERE table_name IN ('pk_child', 'idx_child') ORDER BY table_name, column_name", nil,
+			cl.checkView(t, "SELECT table_name, column_name, is_explicit, is_link_auto FROM system.indexes WHERE table_name IN ('pk_child', 'idx_child') ORDER BY table_name, column_name", nil,
 				[]*osmiav1.Column{
 					{Name: "table_name", Type: "STRING"},
 					{Name: "column_name", Type: "STRING"},
@@ -150,7 +150,7 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 				}, false)
 
 			// system.links reports every declared link.
-			cl.checkBoth(t, "SELECT table_name, link_name, column_names, target_schema, target_name FROM system.links ORDER BY table_name, link_name", nil,
+			cl.checkView(t, "SELECT table_name, link_name, column_names, target_schema, target_name FROM system.links ORDER BY table_name, link_name", nil,
 				[]*osmiav1.Column{
 					{Name: "table_name", Type: "STRING"},
 					{Name: "link_name", Type: "STRING"},
@@ -185,11 +185,11 @@ func TestCompositeLinksAutoIndexesSystemViewsAndExplain(t *testing.T) {
 
 			// DROP LINK l2 drops b2 auto-index while keeping shared a and b1; DROP LINK l1 drops a and b1 too.
 			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP LINK l2"))
-			cl.checkBoth(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child' ORDER BY column_name", nil,
+			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child' ORDER BY column_name", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 				[]*osmiav1.Row{values(stringValue("a")), values(stringValue("b1"))}, false)
 			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP LINK l1"))
-			cl.checkBoth(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child'", nil,
+			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child'", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 				[]*osmiav1.Row{}, false)
 
@@ -360,12 +360,12 @@ func TestCompositeLinksDropLinkReclaimsAutoIndexSpace(t *testing.T) {
 		r.cl.batch(t, sqlStep(pb.String()), sqlStep(cb.String()))
 	}
 	// Verify auto-index exists, drop link, confirm auto-index is gone and server stops cleanly.
-	r.cl.checkBoth(t, "SELECT column_name, is_explicit, is_link_auto FROM system.indexes WHERE table_name = 'children'", nil,
+	r.cl.checkView(t, "SELECT column_name, is_explicit, is_link_auto FROM system.indexes WHERE table_name = 'children'", nil,
 		[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}, {Name: "is_explicit", Type: "BOOL"}, {Name: "is_link_auto", Type: "BOOL"}},
 		[]*osmiav1.Row{values(stringValue("pk"), boolValue(false), boolValue(true))}, false)
 
 	r.cl.execDDL(t, sqlStep("ALTER TABLE children DROP LINK p"))
-	r.cl.checkBoth(t, "SELECT column_name FROM system.indexes WHERE table_name = 'children'", nil,
+	r.cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'children'", nil,
 		[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 		[]*osmiav1.Row{}, false)
 

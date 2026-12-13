@@ -6,13 +6,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
+	"connectrpc.com/connect/v2/connectproto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
@@ -47,14 +51,17 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 // StartJob, job control with ControlJob, operational control with Control,
 // and every other statement with ExecuteTx, each as its own transaction.
 //
-// BEGIN opens a transaction on the client, and its first statement decides
-// how the statements up to COMMIT go to the server. When the transaction
-// has no tenant ID and its first statement is one that ExecuteCatalogTx
-// sends (DDL, and authentication and privileges), the client holds it and
-// the next ones, and COMMIT sends them all in one ExecuteCatalogTx. A statement of another
-// class among them ends the transaction with an error at once. Any other
-// first statement opens a Transaction stream, and the statements up to
-// COMMIT or ROLLBACK go through it.
+// BEGIN [READ ONLY] [FOR TENANT '<id>'] opens a Transaction stream at once,
+// and the statements up to COMMIT or ROLLBACK go through it. BEGIN CATALOG
+// opens a transaction on the client: the client checks each statement when
+// it arrives, holds it, and COMMIT sends them all in one ExecuteCatalogTx.
+//
+// A statement that fails in a transaction aborts it: the client closes the
+// Transaction stream at once, which releases the snapshot, or drops the
+// statements that it holds. The session then rejects each statement, and
+// sends nothing, until ROLLBACK or COMMIT ends the aborted transaction. So
+// the statements after a failed one never run on their own outside the
+// transaction.
 //
 // When pageSize is greater than 0, SELECT and EXPLAIN SELECT statements
 // paginate across separate Query RPCs outside a transaction or repeated
@@ -68,16 +75,36 @@ type session struct {
 	hasPageToken bool
 	pager        pagerFunc
 	out          resultWriter
-	tx           *transaction
+	tx           transaction
 }
 
-// transaction is the open transaction of a session. At most one of stream
-// and ddl is set: stream once a statement opened a Transaction stream, and
-// ddl once the client holds statements for one ExecuteCatalogTx at COMMIT.
+// txState is the state of the transaction of a session.
+type txState uint8
+
+const (
+	// txNone is no transaction: each statement is its own transaction.
+	txNone txState = iota
+	// txDataOpen is a transaction of BEGIN [FOR TENANT] on a Transaction
+	// stream.
+	txDataOpen
+	// txReadOnlyOpen is a transaction of BEGIN READ ONLY [FOR TENANT] on a
+	// Transaction stream.
+	txReadOnlyOpen
+	// txCatalogBuffered is a transaction of BEGIN CATALOG, whose statements
+	// the client holds for one ExecuteCatalogTx at COMMIT.
+	txCatalogBuffered
+	// txAborted is a transaction in which a statement failed. The client
+	// holds no stream and no statement for it.
+	txAborted
+)
+
+// transaction is the transaction of a session. stream is set in
+// txDataOpen and txReadOnlyOpen, and catalog holds the statements of
+// txCatalogBuffered.
 type transaction struct {
-	tenant string
-	stream *osmiav1connect.DatabaseServiceTransactionClientStream
-	ddl    []*osmiav1.SqlStep
+	state   txState
+	stream  *osmiav1connect.DatabaseServiceTransactionClientStream
+	catalog []string
 }
 
 // pageResult holds the metadata of one fetched page.
@@ -99,8 +126,32 @@ type statementError struct {
 func (e *statementError) Error() string { return e.err.Error() }
 func (e *statementError) Unwrap() error { return e.err }
 
-// inTx says whether a transaction is open.
-func (s *session) inTx() bool { return s.tx != nil }
+// inTx says whether a transaction is open, aborted or not.
+func (s *session) inTx() bool { return s.tx.state != txNone }
+
+// aborted says whether the transaction of the session is aborted.
+func (s *session) aborted() bool { return s.tx.state == txAborted }
+
+// fail returns err, the failure of a statement. In an open transaction, it
+// aborts the transaction first.
+func (s *session) fail(err error) error {
+	if s.tx.state == txNone || s.tx.state == txAborted {
+		return &statementError{err: err}
+	}
+	if cerr := s.abort(); cerr != nil {
+		err = errors.Join(err, fmt.Errorf("the close of the transaction failed: %w", rpcError("", cerr)))
+	}
+	return &statementError{err: err, aborted: true}
+}
+
+// abort ends the open transaction, and leaves the session in txAborted. It
+// rolls back the Transaction stream, which releases the snapshot at once,
+// or drops the held statements.
+func (s *session) abort() error {
+	err := s.abandon()
+	s.tx = transaction{state: txAborted}
+	return err
+}
 
 // pagedQuery returns the query of sql when sql is a SELECT or EXPLAIN
 // <SELECT> statement, which are the statements to which --page-size
@@ -146,19 +197,27 @@ func (s *session) pageFor(sql string) (uint32, string, bool) {
 // run runs one statement.
 func (s *session) run(ctx context.Context, sql string) error {
 	tc, ok, perr := syntax.ParseTxControl(sql)
+	if s.aborted() {
+		return s.runAborted(tc, ok && perr == nil)
+	}
 	switch {
 	case ok && perr != nil:
-		return &statementError{err: fmt.Errorf("%s: %w", strings.ToUpper(strings.Fields(sql)[0]), perr)}
+		return s.fail(fmt.Errorf("%s: %w", strings.ToUpper(strings.Fields(sql)[0]), perr))
 	case ok && s.hasPageToken:
 		s.pageToken = ""
 		s.hasPageToken = false
-		return &statementError{err: errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT")}
+		return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
 	case ok && tc.Kind == statements.Begin:
+		if s.inTx() {
+			return s.fail(errors.New("BEGIN: INVALID_REQUEST: a transaction is already open, and a transaction has no nested BEGIN; end it with COMMIT or ROLLBACK first"))
+		}
 		return s.begin(ctx, tc)
 	case ok && tc.Kind == statements.Commit:
 		return s.commit(ctx)
 	case ok:
 		return s.rollback()
+	case s.tx.state == txCatalogBuffered:
+		return s.hold(sql)
 	case s.inTx():
 		return s.runInTx(ctx, sql)
 	}
@@ -180,7 +239,7 @@ func (s *session) run(ctx context.Context, sql string) error {
 		if s.opts.tenant != "" {
 			return &statementError{err: errors.New("a DDL or authentication statement has no tenant ID; run it without --tenant")}
 		}
-		return s.commitCatalog(ctx, "", []*osmiav1.SqlStep{{Sql: sql}})
+		return s.commitCatalog(ctx, "", []string{sql})
 	case c.Sends(statements.RpcStartJob):
 		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, Tag: s.opts.tag})
 		if err != nil {
@@ -205,38 +264,48 @@ func (s *session) run(ctx context.Context, sql string) error {
 	return s.execute(ctx, sql, pageSize, pageToken)
 }
 
-// catalogStatement reports whether sql is a statement that the server takes
-// in ExecuteCatalogTx. parsed is false when sql does not parse, so that its
-// class is not known.
-func catalogStatement(sql string) (catalog, parsed bool) {
-	p, err := syntax.Parse(sql)
-	if err != nil {
-		return false, false
+// runAborted runs the statement tc, of which ok says whether it is BEGIN,
+// COMMIT, or ROLLBACK, in an aborted transaction. ROLLBACK ends the
+// transaction, and COMMIT ends it with an error, as the abort rolled it
+// back. The session rejects any other statement, and sends nothing.
+func (s *session) runAborted(tc syntax.TxControl, ok bool) error {
+	switch {
+	case ok && tc.Kind == statements.Rollback:
+		s.tx = transaction{}
+		return s.out.done("ROLLBACK")
+	case ok && tc.Kind == statements.Commit:
+		s.tx = transaction{}
+		return errAbortedCommit()
 	}
-	return p.Statement.Kind().Class().Sends(statements.RpcExecuteCatalogTx), true
+	return &statementError{err: errors.New("the transaction is aborted, and the statement was not sent; end the transaction with ROLLBACK")}
 }
 
-// runInTx runs one statement in the open transaction.
+// errAbortedCommit returns the failure of COMMIT of an aborted transaction.
+func errAbortedCommit() error {
+	return &statementError{err: errors.New("COMMIT: the transaction was aborted, so it committed nothing, and it is rolled back")}
+}
+
+// hold checks the statement sql of a transaction of BEGIN CATALOG, and holds
+// it for COMMIT. The statement must parse, be a statement that
+// ExecuteCatalogTx sends: DDL, or a statement of authentication, and pass
+// checkStatic. Otherwise the transaction aborts.
+func (s *session) hold(sql string) error {
+	parsed, perr := syntax.Parse(sql)
+	if perr != nil {
+		return s.fail(perr)
+	}
+	if kind := parsed.Statement.Kind(); !kind.Class().Sends(statements.RpcExecuteCatalogTx) {
+		return s.fail(fmt.Errorf("INVALID_REQUEST: a transaction of BEGIN CATALOG cannot hold %s, which is a statement of the class %s; it holds DDL and statements of authentication alone", kind.Name(), kind.Class().Title()))
+	}
+	if err := checkStatic(sql, parsed); err != nil {
+		return s.fail(err)
+	}
+	s.tx.catalog = append(s.tx.catalog, sql)
+	return nil
+}
+
+// runInTx runs one statement in the open Transaction stream.
 func (s *session) runInTx(ctx context.Context, sql string) error {
-	t := s.tx
-	if t.stream == nil && t.tenant == "" {
-		only, parsed := catalogStatement(sql)
-		switch {
-		// A statement that does not parse among held statements is held
-		// too: the server reports its error at COMMIT.
-		case only || (t.ddl != nil && !parsed):
-			t.ddl = append(t.ddl, &osmiav1.SqlStep{Sql: sql})
-			return nil
-		case t.ddl != nil:
-			s.tx = nil
-			return &statementError{err: errors.New("a transaction of DDL and authentication statements cannot have a statement of another class; run it in a separate transaction"), aborted: true}
-		}
-	}
-	if t.stream == nil {
-		if err := s.openStream(ctx); err != nil {
-			return err
-		}
-	}
 	if pageSize, pageToken, paginate := s.pageFor(sql); paginate {
 		return s.runPaged(pageToken, func(tok string, writeEmpty bool) (pageResult, error) {
 			return s.fetchStepPage(sql, pageSize, tok, writeEmpty)
@@ -299,57 +368,72 @@ func (s *session) runPaged(initialToken string, fetch func(token string, writeEm
 	}
 }
 
+// begin runs the statement tc, a BEGIN, outside a transaction. BEGIN
+// CATALOG opens a transaction on the client. Any other BEGIN opens a
+// Transaction stream at once. A failure leaves no transaction open.
 func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
-	if s.inTx() {
-		return &statementError{err: errors.New("BEGIN: a transaction is already open; end it with COMMIT or ROLLBACK first")}
+	if tc.Catalog {
+		if s.opts.tenant != "" {
+			return &statementError{err: errors.New("BEGIN CATALOG: a transaction of DDL and authentication statements has no tenant ID; run it without --tenant")}
+		}
+		s.tx = transaction{state: txCatalogBuffered}
+		return s.out.done("BEGIN")
 	}
 	tenant := s.opts.tenant
-	if tc.HasTenant {
-		if tenant != "" && tenant != tc.Tenant {
+	if tc.Tenant != nil {
+		if tenant != "" && tenant != tc.Tenant.ID {
 			return &statementError{err: errors.New("BEGIN: the tenant ID of FOR TENANT is not the tenant ID of --tenant; give one of them")}
 		}
-		tenant = tc.Tenant
+		tenant = tc.Tenant.ID
 	}
-	s.tx = &transaction{tenant: tenant}
+	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tenant, Tag: s.opts.tag, ReadOnly: tc.ReadOnly})
+	if err != nil {
+		return &statementError{err: rpcError("BEGIN", err)}
+	}
+	state := txDataOpen
+	if tc.ReadOnly {
+		state = txReadOnlyOpen
+	}
+	s.tx = transaction{state: state, stream: stream}
 	return s.out.done("BEGIN")
 }
 
-// openStream opens the Transaction stream of the open transaction. A
-// failure ends the transaction.
-func (s *session) openStream(ctx context.Context) error {
+// openStream opens a Transaction stream, and begins it with b.
+func (s *session) openStream(ctx context.Context, b *osmiav1.BeginTx) (*osmiav1connect.DatabaseServiceTransactionClientStream, error) {
 	stream, err := s.db.Transaction(ctx)
 	if err != nil {
-		s.tx = nil
-		return &statementError{err: rpcError("BEGIN", err), aborted: true}
+		return nil, err
 	}
-	begin := &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: &osmiav1.BeginTx{Tenant: s.tx.tenant, Tag: s.opts.tag}}}
+	begin := &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Begin{Begin: b}}
 	if err := stream.Send(begin); err != nil && !errors.Is(err, io.EOF) {
-		s.tx = nil
-		return &statementError{err: rpcError("BEGIN", closeStream(stream, err)), aborted: true}
+		return nil, closeStream(stream, err)
 	}
 	resp, err := stream.Receive()
 	if err == nil && resp.GetBegun() == nil {
 		err = errors.New("the server answered BEGIN with another response than begun")
 	}
 	if err != nil {
-		s.tx = nil
-		return &statementError{err: rpcError("BEGIN", closeStream(stream, err)), aborted: true}
+		return nil, closeStream(stream, err)
 	}
-	s.tx.stream = &stream
-	return nil
+	return &stream, nil
 }
 
+// commit runs COMMIT. It ends the transaction, whether the commit succeeds
+// or not.
 func (s *session) commit(ctx context.Context) error {
-	if !s.inTx() {
-		return &statementError{err: errors.New("COMMIT: no transaction is open")}
-	}
 	t := s.tx
-	s.tx = nil
-	switch {
-	case t.ddl != nil:
-		return s.commitCatalog(ctx, "COMMIT", t.ddl)
-	case t.stream == nil:
-		return s.out.done("COMMIT")
+	s.tx = transaction{}
+	switch t.state {
+	case txNone:
+		return &statementError{err: errors.New("COMMIT: no transaction is open")}
+	case txCatalogBuffered:
+		if len(t.catalog) == 0 {
+			return &statementError{err: errors.New("COMMIT: INVALID_REQUEST: the transaction of BEGIN CATALOG holds no statement; a transaction of the catalog has at least one")}
+		}
+		return s.commitCatalog(ctx, "COMMIT", t.catalog)
+	case txAborted:
+		return errAbortedCommit()
+	case txDataOpen, txReadOnlyOpen:
 	}
 	stream := *t.stream
 	commit := &osmiav1.TransactionRequest{Action: &osmiav1.TransactionRequest_Commit{Commit: &osmiav1.CommitTx{}}}
@@ -369,14 +453,24 @@ func (s *session) commit(ctx context.Context) error {
 	return s.out.done("COMMIT")
 }
 
-// commitCatalog sends the statements steps in one ExecuteCatalogTx, and
+// commitCatalog sends the statements sqls in one ExecuteCatalogTx, and
 // writes the result of each. word is COMMIT for the statements that a
 // transaction held, which it writes at the end, and empty for one statement
-// outside a transaction.
-func (s *session) commitCatalog(ctx context.Context, word string, steps []*osmiav1.SqlStep) error {
+// outside a transaction. The error of a statement of a transaction names
+// the statement, and the position in it.
+func (s *session) commitCatalog(ctx context.Context, word string, sqls []string) error {
+	steps := make([]*osmiav1.SqlStep, len(sqls))
+	for i, sql := range sqls {
+		steps[i] = &osmiav1.SqlStep{Sql: sql}
+	}
 	resp, err := s.db.ExecuteCatalogTx(ctx, &osmiav1.ExecuteCatalogTxRequest{Statements: steps, Tag: s.opts.tag})
 	if err != nil {
-		return &statementError{err: rpcError(word, err), aborted: word != ""}
+		if word != "" {
+			err = fmt.Errorf("%s: %s%w", word, stepPosition(err, sqls), rpcError("", err))
+		} else {
+			err = rpcError("", err)
+		}
+		return &statementError{err: err, aborted: word != ""}
 	}
 	if len(resp.GetResults()) != len(steps) {
 		return &statementError{err: fmt.Errorf("the server returned %d results for %d statements", len(resp.GetResults()), len(steps))}
@@ -402,11 +496,11 @@ func (s *session) rollback() error {
 	return s.out.done("ROLLBACK")
 }
 
-// abandon rolls back the open transaction. A transaction without a
-// Transaction stream has sent nothing to the server.
+// abandon rolls back the transaction, and leaves the session with none. A
+// transaction without a Transaction stream has sent nothing to the server.
 func (s *session) abandon() error {
 	t := s.tx
-	s.tx = nil
+	s.tx = transaction{}
 	if t.stream == nil {
 		return nil
 	}
@@ -459,7 +553,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 		err = errors.New("the server answered a statement with another response than step")
 	}
 	if err != nil {
-		s.tx = nil
+		s.tx = transaction{state: txAborted}
 		return pageResult{}, &statementError{err: rpcError("", closeStream(stream, err)), aborted: true}
 	}
 	step := resp.GetStep()
@@ -565,6 +659,42 @@ func (s *session) writeStep(r *osmiav1.StepResult, writeEmpty bool) (pageResult,
 		}
 	}
 	return res, nil
+}
+
+// stepPosition returns the words that name the statement of sqls at the
+// stepIndex of the metadata of err, and the line and the column of its
+// sqlOffset, such as "statement 2 (CREATE TABLE ...) at line 1, column 8: ",
+// or "" when err has no stepIndex of sqls.
+func stepPosition(err error, sqls []string) string {
+	md := errorMetadata(err)
+	i, aerr := strconv.Atoi(md[reasons.MetadataStepIndex.Name()])
+	if aerr != nil || i < 0 || i >= len(sqls) {
+		return ""
+	}
+	sql := sqls[i]
+	where := fmt.Sprintf("statement %d (%s)", i+1, strings.Join(strings.Fields(sql), " "))
+	if off, oerr := strconv.Atoi(md[reasons.MetadataSqlOffset.Name()]); oerr == nil && off >= 0 && off <= len(sql) {
+		line := strings.Count(sql[:off], "\n") + 1
+		col := off - strings.LastIndexByte(sql[:off], '\n')
+		where += fmt.Sprintf(" at line %d, column %d", line, col)
+	}
+	return where + ": "
+}
+
+// errorMetadata returns the metadata of the error of a call, or nil.
+func errorMetadata(err error) map[string]string {
+	ce, ok := errors.AsType[*connect.Error](err)
+	if !ok {
+		return nil
+	}
+	for _, d := range ce.Details() {
+		if m, derr := connectproto.UnmarshalErrorDetail(d); derr == nil {
+			if info, ok := m.(*errdetails.ErrorInfo); ok {
+				return info.GetMetadata()
+			}
+		}
+	}
+	return nil
 }
 
 // rpcError returns the error of a call for a person: the reason, the code,

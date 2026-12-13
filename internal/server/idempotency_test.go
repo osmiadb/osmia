@@ -161,31 +161,67 @@ func TestTheReplayOfTheFirstResponse(t *testing.T) {
 	}
 }
 
-// A BeginTx with a recorded key gets the first response of the commit with
-// replayed, or an answer with no result when a batch recorded the key. A
-// first response of a commit that does not decode fails the begin.
+// A BeginTx with a recorded key gets the first response of the commit,
+// with the results of the steps of CommitTx, and replayed. A first response
+// of a commit that does not decode fails the begin.
 func TestTheReplayOfTheFirstCommit(t *testing.T) {
 	var replayed *osmiav1.CommitTxResult
-	key, err := interactiveIdempotency(&osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed)
+	committed := &osmiav1.CommitTxResult{}
+	key, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k"}, &replayed, &committed)
 	if err != nil {
 		t.Fatal(err)
 	}
+	committed = &osmiav1.CommitTxResult{Results: []*osmiav1.StepResult{{Count: 2}}}
 	first, err := key.Response()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := key.Replay(false, first); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 0 {
-		t.Fatalf("the replay of the first commit = %v, %v, want an empty CommitTxResult with replayed", replayed, err)
+	if err := key.Replay(first, 0); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 1 || replayed.GetResults()[0].GetCount() != 2 {
+		t.Fatalf("the replay of the first commit = %v, %v, want the CommitTxResult with its result and replayed", replayed, err)
 	}
-	batch, err := proto.Marshal(&osmiav1.ExecuteTxResponse{Results: []*osmiav1.StepResult{{Count: 1}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	replayed = nil
-	if err := key.Replay(true, batch); err != nil || !replayed.GetReplayed() || len(replayed.GetResults()) != 0 {
-		t.Fatalf("the replay of a batch = %v, %v, want an empty CommitTxResult with replayed", replayed, err)
-	}
-	if err := key.Replay(false, []byte{0xff}); err == nil {
+	if err := key.Replay([]byte{0xff}, 0); err == nil {
 		t.Error("the replay of bytes that are no response succeeded")
+	}
+}
+
+// The hash of a BeginTx covers every field but tag: the fingerprint, the
+// TTL, and the tenant change it, and the tag does not. A fingerprint over
+// 64 bytes fails with INVALID_VALUE, and a fingerprint with no key with
+// INVALID_REQUEST.
+func TestTheHashOfABeginAndItsFingerprint(t *testing.T) {
+	hash := func(b *osmiav1.BeginTx) [32]byte {
+		t.Helper()
+		var replayed, committed *osmiav1.CommitTxResult
+		key, err := interactiveIdempotency(t.Context(), b, &replayed, &committed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key.Hash
+	}
+	base := hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a")})
+	if hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), Tag: "t"}) != base {
+		t.Error("the tag changed the hash of the begin")
+	}
+	for _, b := range []*osmiav1.BeginTx{
+		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("b")},
+		{IdempotencyKey: "k"},
+		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), Tenant: "x"},
+		{IdempotencyKey: "k", IdempotencyFingerprint: []byte("a"), IdempotencyTtl: durationpb.New(2 * time.Hour)},
+	} {
+		if hash(b) == base {
+			t.Errorf("the begin %v has the hash of another begin", b)
+		}
+	}
+	if hash(&osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 64)}) == base {
+		t.Error("a fingerprint of 64 bytes has the hash of another begin")
+	}
+	var replayed, committed *osmiav1.CommitTxResult
+	_, err := interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyKey: "k", IdempotencyFingerprint: make([]byte, 65)}, &replayed, &committed)
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidValue {
+		t.Errorf("a fingerprint of 65 bytes = %v, want INVALID_VALUE", err)
+	}
+	_, err = interactiveIdempotency(t.Context(), &osmiav1.BeginTx{IdempotencyFingerprint: []byte("a")}, &replayed, &committed)
+	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
+		t.Errorf("a fingerprint with no key = %v, want INVALID_REQUEST", err)
 	}
 }

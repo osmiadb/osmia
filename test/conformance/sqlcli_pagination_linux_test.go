@@ -108,7 +108,7 @@ func readUntil(t *testing.T, r *bufio.Reader, marker string, diag func(kill bool
 		if strings.Contains(got, marker) {
 			return got
 		}
-		if isPagerMarker && (strings.Contains(got, "osmia> ") || strings.Contains(got, "osmia*> ")) {
+		if isPagerMarker && (strings.Contains(got, "osmia> ") || strings.Contains(got, "osmia*> ") || strings.Contains(got, "osmia!> ")) {
 			t.Fatalf("received SQL prompt %q while waiting for pager prompt %q\n%s", got, marker, diag(true))
 		}
 	}
@@ -249,8 +249,8 @@ func TestSQLInteractivePaginationReleasesSnapshotWhileIdlePastLimit(t *testing.T
 	readUntil(t, errR, "osmia> ", diag)
 
 	// 2. Inside BEGIN: Transaction holds one snapshot across pages.
-	// Advancing clock past 5 minutes before pressing 'n' triggers SNAPSHOT_EXPIRED
-	// and cleanly aborts back to the osmia> prompt.
+	// Advancing clock past 5 minutes before pressing 'n' triggers SNAPSHOT_EXPIRED,
+	// which leaves the transaction aborted until ROLLBACK.
 	typeInput("BEGIN;\n")
 	readUntil(t, errR, "osmia*> ", diag)
 	typeInput("SELECT id, owner FROM accounts ORDER BY id;\n")
@@ -261,10 +261,12 @@ func TestSQLInteractivePaginationReleasesSnapshotWhileIdlePastLimit(t *testing.T
 
 	advance(snapshotHoldMax + time.Minute)
 	typeInput("n\n")
-	gotErr := readUntil(t, errR, "osmia> ", diag)
+	gotErr := readUntil(t, errR, "osmia!> ", diag)
 	if !strings.Contains(gotErr, "SNAPSHOT_EXPIRED") {
 		t.Fatalf("expected SNAPSHOT_EXPIRED inside BEGIN after clock advance, got stderr:\n%s", gotErr)
 	}
+	typeInput("ROLLBACK;\n")
+	readUntil(t, errR, "osmia> ", diag)
 
 	// Exit interactive session cleanly with EOF.
 	typeInput(endOfInput)

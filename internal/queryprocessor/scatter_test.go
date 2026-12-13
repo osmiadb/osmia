@@ -615,38 +615,7 @@ func TestMultiViewEquivalence(t *testing.T) {
 		}
 	}
 
-	// 6. system.tables inside a single-shard ExecuteTx on shard_0 aggregates
-	// sizes across shard_0 (including uncommitted local writes) and shard_1..shard_8.
-	shard0TxProc, err := Start(t.Context(), Config{
-		Storage:     instrumentedStorage{e.router.global},
-		Journal:     e.router.global.log,
-		Adjudicator: &testAdjudicator{Adjudicator: e.router.global.adj},
-		Clock:       e.clock,
-		Router:      e.router,
-		Catalogs:    e.catalogs,
-	})
-	if err != nil {
-		t.Fatalf("start shard0TxProc: %v", err)
-	}
-	txRes, err := executeTx(shard0TxProc, t.Context(), tenant.ID{}, []Step{
-		step("INSERT INTO plans (id, name, tier) VALUES (4, 'uncommitted_check', 30)"),
-		step("SELECT schema_name, table_name, row_count, size_bytes FROM system.tables ORDER BY schema_name, table_name"),
-	}, nil, nil)
-	if err != nil {
-		t.Fatalf("single-shard ExecuteTx system.tables: %v", err)
-	}
-	refTxRes, err := executeTx(e.ref, t.Context(), tenant.ID{}, []Step{
-		step("INSERT INTO plans (id, name, tier) VALUES (4, 'uncommitted_check', 30)"),
-		step("SELECT schema_name, table_name, row_count, size_bytes FROM system.tables ORDER BY schema_name, table_name"),
-	}, nil, nil)
-	if err != nil {
-		t.Fatalf("ref ExecuteTx system.tables: %v", err)
-	}
-	if !reflect.DeepEqual(txRes[1].Rows, refTxRes[1].Rows) {
-		t.Errorf("single-shard ExecuteTx system.tables = %v, want %v", txRes[1].Rows, refTxRes[1].Rows)
-	}
-
-	// 7. system.cluster and system.shards remain UNIMPLEMENTED.
+	// 6. system.cluster and system.shards remain UNIMPLEMENTED.
 	for _, view := range []string{"system.cluster", "system.shards"} {
 		_, err := runQueryResult(t.Context(), e.query, tenant.ID{}, "SELECT * FROM "+view)
 		de, ok := errors.AsType[*dberr.Error](err)
@@ -986,7 +955,7 @@ func TestCatalogCatchUpHookAndExecuteCatalogTxMeta(t *testing.T) {
 
 	// Non-DDL ExecuteTx returns DDL=false.
 	_, dmlMeta, err := e.router.global.proc.ExecuteBatch(t.Context(), Batch{Steps: []Step{
-		step("SELECT * FROM system.schemas"),
+		step("SELECT 1"),
 	}})
 	if err != nil || dmlMeta.DDL {
 		t.Fatalf("non-DDL ExecuteCatalogTx = (%+v, %v), want DDL=false", dmlMeta, err)

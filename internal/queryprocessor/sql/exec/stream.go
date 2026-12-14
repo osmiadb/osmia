@@ -369,7 +369,8 @@ func (r *run) emit(p *plan.Emit, env *bind.Env) (Result, error) {
 // constraints. A NULL HEADERS, VISIBLE AT, or VISIBLE AFTER fails with
 // INVALID_VALUE, and so does a VISIBLE AFTER of more than 365 days or a
 // VISIBLE AT more than 365 days after the transaction time. A NULL ORDERING
-// KEY or NAMED leaves the event without an ordering key or a name.
+// KEY or NAMED leaves the event without an ordering key or a name, and
+// ON CONFLICT does nothing for an event without a name.
 func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.StreamEvent, Visibility, error) {
 	s := p.Stream
 	values := make([]types.Value, len(s.Events.Columns))
@@ -424,7 +425,7 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 			e.Headers = append(e.Headers, logentry.StreamHeader{Name: name.AsString(), Value: value.AsString()})
 		}
 	}
-	vis := Visibility{Kind: p.Visible, IgnoreConflict: p.IgnoreConflict}
+	vis := Visibility{Kind: p.Visible}
 	switch p.Visible {
 	case bind.VisibleAtCommit:
 	case bind.VisibleAt:
@@ -459,6 +460,7 @@ func (r *run) event(p *plan.Emit, row []types.Value, env *bind.Env) (logentry.St
 	}
 	if p.Named && !name.IsNull() {
 		ev.HasName, ev.Name = true, name.AsString()
+		vis.IgnoreConflict = p.IgnoreConflict
 	}
 	return ev, vis, nil
 }

@@ -141,3 +141,22 @@ func TestARewriteOfACorruptedFileStopsTheProcess(t *testing.T) {
 		t.Fatalf("with the defect the process stopped with %v and the shard has the files %v, want no stop and no file", codes, ps)
 	}
 }
+
+// TestTheSmallThresholdsShortenThePassOfTheSteps opens a node without and
+// with the small thresholds: a pass of the steps of the projection after a
+// pass with no work starts after columnarPassInterval, and after
+// smallPassInterval with the small thresholds.
+func TestTheSmallThresholdsShortenThePassOfTheSteps(t *testing.T) {
+	for _, small := range []bool{false, true} {
+		testport.SetSmallThresholds(small)
+		c := openColNode(t)
+		testport.SetSmallThresholds(false)
+		want := columnarPassInterval
+		if small {
+			want = smallPassInterval
+		}
+		if got := c.n.columnar.passInterval; got != want {
+			t.Errorf("with the small thresholds %v the time between two passes is %s, want %s", small, got, want)
+		}
+	}
+}

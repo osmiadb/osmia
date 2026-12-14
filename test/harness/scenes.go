@@ -7,6 +7,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/gen/defs/testports"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
@@ -336,12 +337,23 @@ func engineScenes() Scenes {
 	return s
 }
 
+// ColumnarSceneNames are the scenes of the steps of the columnar
+// projection that a server process of the test-only build counts: a seal
+// that installed its files, a rewrite that installed its files, a purge or a
+// truncate of a tenant that retired a file of that tenant alone, and a step
+// that retired a file while a view of the state was open. The load of the
+// projection (columnar_load.go) reaches each of them in each run on a
+// server.
+var ColumnarSceneNames = []string{
+	testports.CpartSealed.Name(), testports.CpartRewritten.Name(), testports.CpartSingleTenantUnlinked.Name(), testports.CpartStepWithOpenView.Name(),
+}
+
 // batchScenes are the scenes of the test-only build that a server process
 // counts, and writes when it ends without a kill.
 var batchScenes = slices.Concat([]string{
 	SceneRetried, SceneSerialized, SceneMergeWithOlderSnapshot, SceneReadAfterFailure,
 	SceneStreamFull, SceneStreamDropOldest, SceneStreamMaxAge, SceneStreamTenantQuota, SceneStreamSegment, SceneStreamSegmentCompacted,
-}, AlterPortScenes)
+}, AlterPortScenes, ColumnarSceneNames)
 
 // TxSceneNames are the names of the scenes of the load of batches and
 // interactive transactions on a server, with the scenes of the dynamic SQL.

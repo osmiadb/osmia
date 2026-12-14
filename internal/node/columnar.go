@@ -42,7 +42,8 @@ import (
 //
 // A step that finds no work on a shard moves to the next shard. The apply of
 // an entry to a Data Shard wakes the task, and a pass over the shards starts
-// at most once in columnarPassInterval, unless the pass before it did work.
+// at most once in columnarPassInterval (smallPassInterval with the small
+// thresholds of the test-only build), unless the pass before it did work.
 // After a pass with no work, the task waits for the next wake, or for the
 // time at which the oldest mark of a file becomes due.
 
@@ -56,8 +57,13 @@ const markRewriteAge = 72 * time.Hour
 // margin for the writes that go on while the disk is full.
 const sealRoomBytes = 64<<20 + 256<<20 + columnar.DefaultTargetFileBytes
 
-// columnarPassInterval is the time between two passes with no work.
-const columnarPassInterval = 10 * time.Second
+// columnarPassInterval is the time between two passes with no work, and
+// smallPassInterval that time with the small thresholds, with which a test
+// that runs for seconds sees the steps.
+const (
+	columnarPassInterval = 10 * time.Second
+	smallPassInterval    = 100 * time.Millisecond
+)
 
 // columnarChunkRows is the number of rows that a seal reads from a View at a
 // time.
@@ -103,12 +109,15 @@ type columnarSteps struct {
 	// sealRows is the number of unsealed live rows of a table on a shard
 	// from which a seal copies them: one Row Group.
 	sealRows int64
+	// passInterval is the time between two passes with no work.
+	passInterval time.Duration
 }
 
 // startColumnar registers the task of the steps of the Columnar Store.
 func (n *Node) startColumnar() {
 	c := &n.columnar
 	c.sealRows = testport.Threshold(colpart.RowGroupRows, 64)
+	c.passInterval = time.Duration(testport.Threshold(int64(columnarPassInterval), int64(smallPassInterval)))
 	c.turn = n.pool.Turn(func() {
 		if t := c.task; t != nil {
 			t.Wake()
@@ -141,7 +150,7 @@ func (n *Node) closeColumnar() error {
 func (n *Node) columnarStep(ctx context.Context) (background.Next, error) {
 	c := &n.columnar
 	if !c.inPass {
-		if next := c.lastPass.Add(columnarPassInterval); !c.lastPass.IsZero() && n.o.Clock.Now().Before(next) {
+		if next := c.lastPass.Add(c.passInterval); !c.lastPass.IsZero() && n.o.Clock.Now().Before(next) {
 			return background.Next{At: next}, nil
 		}
 		c.inPass, c.due = true, time.Time{}
@@ -175,7 +184,7 @@ func (n *Node) columnarStep(ctx context.Context) (background.Next, error) {
 		// An apply during the pass found the task awake, and did not
 		// wake it: the next pass sees its writes.
 		c.armed.Store(true)
-		return background.Next{At: c.lastPass.Add(columnarPassInterval)}, nil
+		return background.Next{At: c.lastPass.Add(c.passInterval)}, nil
 	}
 	switch {
 	case c.due.IsZero():

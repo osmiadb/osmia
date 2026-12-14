@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -144,6 +146,12 @@ type serverLife struct {
 	// checksum verification. Both need restore.
 	streamFlip     *Flip
 	streamReadFlip *Flip
+	// cpartFlip changes one bit of a .cpart file of the Columnar Store of a
+	// shard before the life starts, in a chunk of its rows. The life then
+	// sends cpartTrigger, after which the shard rewrites the file of
+	// clGlob, which reads each of its chunks, and waits for a stop before
+	// it reads every table. It needs restore.
+	cpartFlip *Flip
 	// compactLoad uses newCrashTxLoad instead of the full txLoad so store
 	// fault lives stay fast and deterministic. compactStream drives the c_work
 	// consumer to ACK 2 of 3 deliveries on segment 0 and trigger <50%
@@ -273,7 +281,7 @@ func runServerFault(ctx context.Context, root string, run serverRun) (*Result, i
 		return nil, 0, fmt.Errorf("run the seed %s on a server, kept in %s: %w", run.seed, dir, err)
 	}
 	injected := res.Killed + jumps
-	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneStreamByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
+	for _, name := range []string{SceneStopOnFailedSync, SceneStopOnWriteError, SceneStopOnChecksum, SceneStopOnReadError, SceneEngineByteChanged, SceneStreamByteChanged, SceneCpartByteChanged, SceneCutInRequest, SceneCutAfterCommit} {
 		injected += int(res.Scenes[name])
 	}
 	if len(res.Violations) == 0 {
@@ -408,6 +416,14 @@ func runServerRun(ctx context.Context, run serverRun, dir string, res *Result) (
 			}
 			changed, flipped = &c, &c.change
 			res.Scenes[SceneStreamByteChanged]++
+		}
+		if life.cpartFlip != nil {
+			c, err := flipCpart(filepath.Join(l.dataDir, serverShardsDir), *life.cpartFlip)
+			if err != nil {
+				return 0, fmt.Errorf("change a bit of a .cpart file before life %d: %w", i, err)
+			}
+			changed, flipped = &c, &c.change
+			res.Scenes[SceneCpartByteChanged]++
 		}
 		l.liveChanged = nil
 		stop, trace, made, err := l.life(ctx, i, life)
@@ -597,10 +613,21 @@ func (l *serverLives) life(ctx context.Context, i int, life serverLife) (_ Stop,
 				l.liveChanged = &c
 			}
 		}
-		if loadErr == nil {
-			loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), l.reads(i), l.rec)
+		reads := l.reads(i)
+		if loadErr == nil && life.cpartFlip != nil {
+			// The trigger writes the marker table, so the life does not read
+			// it: the check of the changed file compares the reads of the
+			// life with those of the life before it.
+			loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), []txOp{cpartTrigger(i)}, l.rec)
+			reads = slices.DeleteFunc(reads, func(op txOp) bool { return op.steps[0].SQL == selectAll(markerTable).SQL })
+			if loadErr == nil && p.waitExit(cpartStopWait) {
+				reads = nil
+			}
 		}
-		if loadErr == nil && (life.engineFlip != nil || life.streamFlip != nil || life.streamReadFlip != nil) {
+		if loadErr == nil && len(reads) > 0 {
+			loadErr = sendAll(ctx, p.addr, EntryHTTPJSON, i, l.driver(), reads, l.rec)
+		}
+		if loadErr == nil && (life.engineFlip != nil || life.streamFlip != nil || life.streamReadFlip != nil || life.cpartFlip != nil) {
 			// A changed bit that no request of the life read can land in the
 			// stop that SIGTERM begins: the checkpoint of that stop writes
 			// each shard that an entry of the life changed, and a step after
@@ -1233,5 +1260,66 @@ func planServerClock(s Seed) []serverLife {
 	return []serverLife{
 		{load: true, small: true, clock: serverClockPlan(s, newTxLoad(s))},
 		{holdSteps: true, sqlCLIPagination: true, sqlCLIClockAdvance: true, dlqCLI: true},
+	}
+}
+
+// SceneCpartByteChanged is a change of a bit of a .cpart file of the
+// Columnar Store, after which the server rewrites the file of clGlob and
+// reads every table.
+const SceneCpartByteChanged = "cpart_byte_changed"
+
+// cpartStopWait is the longest time for which a life with a changed .cpart
+// file waits for the stop of the server after cpartTrigger, before it reads
+// every table.
+const cpartStopWait = 5 * time.Second
+
+// cpartTrigger returns the batch of the life life with a changed .cpart file:
+// an UPDATE of a quarter of the rows of clGlob that changes no value, which
+// marks them, so that the shard rewrites their file. Its marker is below
+// the markers of fillerOp, and above those of the load.
+func cpartTrigger(life int) txOp {
+	m := fillerMarkers - 1 - int64(life)
+	return txOp{method: MethodExecuteTx, steps: []Step{
+		{SQL: "UPDATE " + clGlob + " SET n = n WHERE id % 4 = 0"},
+		markerStep(m),
+	}}
+}
+
+// flipCpart changes one bit of a .cpart file of a shard under shardsDir, as
+// f picks it, in the middle half of the file, where the chunks of its rows
+// are, and returns the change.
+func flipCpart(shardsDir string, f Flip) (engineChange, error) {
+	paths, err := filepath.Glob(filepath.Join(shardsDir, "*", columnarStoreDir, "*"+cpartSuffix))
+	if err != nil {
+		return engineChange{}, err
+	}
+	if len(paths) == 0 {
+		return engineChange{}, fmt.Errorf("the shards in %s have no .cpart file", shardsDir)
+	}
+	sort.Strings(paths)
+	r := rand.New(rand.NewPCG(f.Seed, 2))
+	path := paths[r.IntN(len(paths))]
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return engineChange{}, err
+	}
+	if len(data) < 4 {
+		return engineChange{}, fmt.Errorf("the .cpart file %s has %d bytes", path, len(data))
+	}
+	return writeEngineChange(path, data, int64(len(data)/4)+r.Int64N(int64(len(data)/2)), 1<<r.IntN(8))
+}
+
+// planServerCpartFlip returns the lives of a run with a changed bit of a
+// .cpart file of a server: the life with the load, a life that reads every
+// table, a life whose server starts with the changed bit, marks a quarter
+// of the rows of clGlob, and reads every table, and a life with the bit
+// changed back that reads every table.
+func planServerCpartFlip(s Seed) []serverLife {
+	r := s.Rand(StreamFaults)
+	return []serverLife{
+		{load: true, small: true},
+		{small: true},
+		{small: true, cpartFlip: &Flip{Seed: r.Uint64()}, restore: true},
+		{small: true},
 	}
 }

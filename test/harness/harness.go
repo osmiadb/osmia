@@ -112,7 +112,19 @@
 //     Data Shard, rewrite no row, and a transaction that ran across a DROP
 //     COLUMN and touched no dropped column does not fail with a conflict.
 //   - CheckReplay checks that a replay of the committed entries builds the
-//     state of the run, from the empty state and from a checkpoint.
+//     state of the run, from the empty state and from a checkpoint. The
+//     digest of a state leaves out the keys of the columnar projection, so
+//     the replay from the empty state, with no .cpart file, has the digest
+//     of a state with its files (CL-2).
+//   - CheckAnalytics checks the queries of FILL, of the sketches, and of the
+//     links that the server folds for each tenant (TX-3, TX-4, TX-5).
+//   - checkColumnarShard checks the columnar projection of the state that a
+//     server kept for each shard at its stop, with the .cpart files of its
+//     Columnar Store: a reader of the files and of the KV Store reads the
+//     rows of the KV Store (CL-1), the name of each file is the digest of
+//     its bytes, and a new encode of its rows gives its bytes (CL-3), and no
+//     file leaks, nor holds rows that a purge, a truncate, or a drop deleted
+//     without the time of the deletion (CL-4).
 //   - CheckLeaderTime checks TX-7 on the committed entries.
 //   - CheckStop checks EL-3 on a recorded stop. A stop after the storage
 //     engine of the test-only build found a violation of one of its
@@ -305,6 +317,19 @@ const streamRedriveProbe uint64 = 1 << 53
 // requests leave the random numbers of the other requests as they are
 // (txload.go).
 const streamDynamic uint64 = 1 << 54
+
+// The streams of the loads of the analytic queries and of the columnar
+// projection of a run on a server (analytics_load.go, columnar_load.go).
+// streamAnalyticsShape decides the rows that the setup inserts into the
+// tables of the analytic queries, and streamColumnarPlan the requests of the
+// worker of the projection. streamAnalytics is the stream of the analytic
+// requests of worker 0: worker w reads streamAnalytics + w, so that these
+// requests leave the other streams of the worker as they are.
+const (
+	streamAnalyticsShape uint64 = 1 << 56
+	streamColumnarPlan   uint64 = 1<<56 + 1
+	streamAnalytics      uint64 = 1 << 57
+)
 
 // Rand returns the stream of random numbers with the number stream.
 func (s Seed) Rand(stream uint64) *rand.Rand {

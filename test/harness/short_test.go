@@ -158,6 +158,9 @@ func checkShortRunScenes(t *testing.T, servers, all harness.Scenes) {
 	if missing := all.Missing(harness.DynamicSceneNames); len(missing) > 0 {
 		t.Errorf("the scenes %v of the dynamic SQL and of CommitTx.steps did not happen in the runs of the fixed seeds", missing)
 	}
+	if missing := servers.Missing(harness.ColumnarSceneNames); len(missing) > 0 {
+		t.Errorf("the scenes %v of the columnar projection did not happen in the runs of the fixed seeds on a server", missing)
+	}
 }
 
 // reportViolations fails the test on each violation that the run res found.

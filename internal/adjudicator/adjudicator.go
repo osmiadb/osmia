@@ -381,6 +381,11 @@ type Metrics interface {
 	// ConsumerCounted records what an appended entry did to the events of
 	// the Consumer consumerID.
 	ConsumerCounted(consumerID uint64, n ConsumerCounts)
+	// StreamEmitted records that an appended entry emitted n events into
+	// the Stream or the Queue streamID. An event that an INSERT INTO
+	// dead_letters() puts in a DLQ is not emitted, though it takes a
+	// position of the stream.
+	StreamEmitted(streamID uint64, n uint64)
 }
 
 // ConsumerCounts is what entries did to the events of one Consumer.
@@ -614,6 +619,7 @@ type noMetrics struct{}
 
 func (noMetrics) TxHistorySize(int64)                    {}
 func (noMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
+func (noMetrics) StreamEmitted(uint64, uint64)           {}
 
 // LeaderTime returns the leader time now. It does not go back: the leader
 // time of an entry that the Adjudicator appends later is at it or after it.

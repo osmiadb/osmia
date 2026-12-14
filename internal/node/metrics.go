@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
-	"github.com/osmiadb/osmia/internal/storage/stream"
 )
 
 // nodeMetricsAgg aggregates per-shard Adjudicator, QueryProcessor, Storage,
@@ -33,6 +32,9 @@ type nodeMetricsAgg struct {
 	// consumerCounts holds the counters of each Consumer, by its ID, since
 	// the node began to lead.
 	consumerCounts map[uint64]adjudicator.ConsumerCounts
+	// emitted holds the number of the events emitted into each Stream or
+	// Queue, by its ID, since the node began to lead.
+	emitted map[uint64]uint64
 }
 
 func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
@@ -43,6 +45,7 @@ func newNodeMetricsAgg(reg *metrics.Registry) *nodeMetricsAgg {
 		idemRecords:    make(map[string]int64),
 		idemRecordByte: make(map[string]int64),
 		consumerCounts: make(map[uint64]adjudicator.ConsumerCounts),
+		emitted:        make(map[uint64]uint64),
 	}
 }
 
@@ -198,6 +201,12 @@ func (n *Node) shardMetrics() metrics.Shards {
 // Streams and the Queues keep, summed over the Data Shards. A Queue keeps its
 // events as a Stream of its own ID.
 func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
+	// The highest object ID before the catalog: a Stream or a Queue at or
+	// below it that the catalog does not have was dropped.
+	highest, err := queryprocessor.HighestObjectID(stateViews{n.meta.machine.Views()})
+	if err != nil {
+		return nil, err
+	}
 	meta, err := n.meta.machine.Views().View()
 	if err != nil {
 		return nil, err
@@ -223,12 +232,15 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 		out = append(out, metrics.Buffer{ObjectType: metrics.ObjectQueue, SchemaName: q.schema, ObjectName: q.name, HasMaxSize: q.def.HasMaxSize, MaxSizeBytes: q.def.MaxSizeBytes})
 		ids = append(ids, uint64(q.def.ID))
 	}
+	n.metricsAgg.forgetDroppedStreams(ids, highest)
+	for i, id := range ids {
+		out[i].EmittedEvents = n.metricsAgg.emittedInto(id)
+	}
 	for _, sh := range n.dataShards {
 		v, err := sh.machine.Views().View()
 		if err != nil {
 			return nil, err
 		}
-		_, layer := sh.machine.Layers()
 		for i, id := range ids {
 			stats, err := shardStats(v, id)
 			if err != nil {
@@ -237,7 +249,6 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 			count, size := stats.Events()
 			out[i].Events += count
 			out[i].SizeBytes += size
-			out[i].EmittedEvents += n.emittedSinceLead(sh, layer, id)
 		}
 		if err := v.Close(); err != nil {
 			return nil, err
@@ -246,31 +257,35 @@ func (n *Node) bufferMetrics() ([]metrics.Buffer, error) {
 	return out, nil
 }
 
-// emittedSinceLead returns the number of the events that the stream id of
-// the Stream layer streams of sh got since the node began to lead: the end
-// of the stream now less its end then.
-func (n *Node) emittedSinceLead(sh *shardUnit, streams *stream.Store, id uint64) uint64 {
-	end := streams.Len(id)
-	var base uint64
-	if ends := sh.leadEnds.Load(); ends != nil {
-		base = (*ends)[id]
-	}
-	if end < base {
-		return 0
-	}
-	return end - base
+// StreamEmitted adds the events that an entry of the shard emitted into the
+// Stream or the Queue id to the counters of the node.
+func (m *shardMetrics) StreamEmitted(id uint64, n uint64) {
+	a := m.agg
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.emitted[id] += n
 }
 
-// recordLeadEnds records the end of each stream of the Data Shard sh when
-// the node begins to lead it, or when sh installed a snapshot, from which
-// the counters of the emitted events count.
-func (n *Node) recordLeadEnds(sh *shardUnit) {
-	_, streams := sh.machine.Layers()
-	ends := map[uint64]uint64{}
-	for _, id := range streams.Streams() {
-		ends[id] = streams.Len(id)
+// emittedInto returns the number of the events that the entries since the
+// node began to lead emitted into the Stream or the Queue id.
+func (a *nodeMetricsAgg) emittedInto(id uint64) uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.emitted[id]
+}
+
+// forgetDroppedStreams deletes the counters of each Stream or Queue whose
+// ID is at or below highest and that is not among ids, the Streams and the
+// Queues of the catalog: the ones that were dropped. So the counters grow
+// with the Streams and the Queues that exist.
+func (a *nodeMetricsAgg) forgetDroppedStreams(ids []uint64, highest uint64) {
+	live := make(map[uint64]bool, len(ids))
+	for _, id := range ids {
+		live[id] = true
 	}
-	sh.leadEnds.Store(&ends)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	forgetDropped(a.emitted, live, highest)
 }
 
 // ConsumerCounted adds what an entry of the shard did to the events of the
@@ -300,21 +315,27 @@ func (a *nodeMetricsAgg) counted(id catalog.ObjectID) adjudicator.ConsumerCounts
 	return a.consumerCounts[uint64(id)]
 }
 
-// forgetDropped deletes the counters of each Consumer or Queue whose ID is
-// at or below highest and that defs, the Consumers and the Queues of the
-// catalog, do not have: the ones that were dropped. So the counters grow
-// with the Consumers and the Queues that exist, and not with every one that
-// the node counted.
-func (a *nodeMetricsAgg) forgetDropped(defs []deliveryTarget, highest uint64) {
+// forgetDroppedConsumers deletes the counters of each Consumer or Queue
+// whose ID is at or below highest and that defs, the Consumers and the
+// Queues of the catalog, do not have: the ones that were dropped. So the
+// counters grow with the Consumers and the Queues that exist, and not with
+// every one that the node counted.
+func (a *nodeMetricsAgg) forgetDroppedConsumers(defs []deliveryTarget, highest uint64) {
 	live := make(map[uint64]bool, len(defs))
 	for _, d := range defs {
 		live[uint64(d.id)] = true
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for id := range a.consumerCounts {
+	forgetDropped(a.consumerCounts, live, highest)
+}
+
+// forgetDropped deletes from counters each object whose ID is at or below
+// highest and that live does not have.
+func forgetDropped[V any](counters map[uint64]V, live map[uint64]bool, highest uint64) {
+	for id := range counters {
 		if id <= highest && !live[id] {
-			delete(a.consumerCounts, id)
+			delete(counters, id)
 		}
 	}
 }
@@ -388,7 +409,7 @@ func (n *Node) deliveryMetrics() ([]metrics.Delivery, error) {
 	if err != nil {
 		return nil, err
 	}
-	n.metricsAgg.forgetDropped(defs, highest)
+	n.metricsAgg.forgetDroppedConsumers(defs, highest)
 	out := make([]metrics.Delivery, len(defs))
 	oldest := make([]int64, len(defs))
 	for i, d := range defs {

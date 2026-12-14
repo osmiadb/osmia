@@ -271,9 +271,6 @@ type shardUnit struct {
 	// visible, or its next event expires, as the last pass of the
 	// transitions saw it, or noTransition.
 	nextTransition atomic.Int64
-	// leadEnds holds the end of each stream of the Stream layer when the
-	// node began to lead, or when the shard installed a snapshot after it.
-	leadEnds atomic.Pointer[map[uint64]uint64]
 	// consumers keeps the Consumers of the catalog of the shard.
 	consumers shardConsumers
 }

@@ -69,6 +69,7 @@ type historyMetrics struct{ size int64 }
 
 func (m *historyMetrics) TxHistorySize(bytes int64)              { m.size = bytes }
 func (m *historyMetrics) ConsumerCounted(uint64, ConsumerCounts) {}
+func (m *historyMetrics) StreamEmitted(uint64, uint64)           {}
 
 // The history keeps its size within its budget: after each entry, it drops
 // the oldest entries while the size is over the budget, and reports the size

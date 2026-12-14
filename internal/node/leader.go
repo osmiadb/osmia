@@ -193,7 +193,6 @@ func (n *Node) startTerm(sh *shardUnit, st journal.LeaderState) error {
 	if sh != n.meta {
 		c.Consumers = n.consumerSource(sh)
 		c.ConsumersReady = n.consumersReady(sh)
-		n.recordLeadEnds(sh)
 	}
 	if sh == n.global {
 		c.MaxSharedDataBytes = n.o.MaxSharedDataBytes

@@ -843,8 +843,10 @@ type runStream struct {
 	endLoaded   bool
 	firstPos    uint64
 	events      [][]byte
-	deleted     []uint64
-	expiryDone  bool
+	// emitted counts the events of events that an emit added.
+	emitted    uint64
+	deleted    []uint64
+	expiryDone bool
 	// ages are the oldest visible events of the tenants, and scheds their
 	// next scheduled events.
 	ages    *runWindow
@@ -1977,6 +1979,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	pos := s.end
 	s.end++
 	s.events = append(s.events, record)
+	s.emitted++
 	s.shard.NextSeq = seq + 1
 	s.shardDirty = true
 	wasLive := t.live()
@@ -2487,6 +2490,11 @@ func (c *streamCache) commit(lsn logentry.LSN, mutations []logentry.Mutation, r 
 	}
 	if r.expired {
 		testport.Scene(sceneMaxAgeExpired)
+	}
+	for _, s := range r.streams {
+		if s.emitted > 0 {
+			c.cons.metrics.StreamEmitted(uint64(s.id), s.emitted)
+		}
 	}
 	if len(r.streams) == 0 && !slices.ContainsFunc(mutations, touchesStreams) {
 		c.applyConsumers(r)

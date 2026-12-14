@@ -227,7 +227,7 @@ func TestAReadByAnIndexConflictsOnlyWithAWriteIntoItsRanges(t *testing.T) {
 				{name: "a read by a unique constraint, and a row that comes into its range", a: sqlBatch("SELECT id FROM d WHERE v = 9"), b: sqlBatch("UPDATE d SET v = 9 WHERE id = 3"), conflict: true, check: wantSelect(3)},
 				{name: "an insert of a row out of the range", a: sqlBatch(byS), b: sqlBatch("INSERT INTO d (id, s, v, tags) VALUES (4, 'b', 0, ARRAY['x'])"), check: wantSelect(1)},
 				{name: "a change of a row out of the range", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET v = 1 WHERE id = 2"), check: wantSelect(1)},
-				{name: "a read of the whole table, and a change of a row", a: sqlBatch("SELECT id FROM d WHERE v + 0 = 5"), b: sqlBatch("UPDATE d SET v = 2 WHERE id = 2"), conflict: true, check: wantSelect()},
+				{name: "a read of the whole table, and a change of a row", a: sqlBatch("SELECT id FROM d WHERE v * 1 = 5"), b: sqlBatch("UPDATE d SET v = 2 WHERE id = 2"), conflict: true, check: wantSelect()},
 				{name: "a change of the entries of another index", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET tags = ARRAY['x', 'y'] WHERE id = 2"), check: wantSelect(1)},
 				{name: "a change of a value that the read read of a row", a: sqlBatch("SELECT id FROM d WHERE s = 'a' AND v = 0"), b: sqlBatch("UPDATE d SET v = 3 WHERE id = 1"), conflict: true, check: wantSelect()},
 				{name: "a row that comes into the range", a: sqlBatch(byS), b: sqlBatch("UPDATE d SET s = 'a' WHERE id = 2"), conflict: true, check: wantSelect(1, 2)},

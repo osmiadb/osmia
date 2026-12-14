@@ -127,9 +127,18 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 		return r.deadLetterSelectPage(pp, hasTok, tok, page, env, out)
 	}
 	if pp.KeyOrder != plan.NoKeyOrder {
+		// left is the row on which the bounds of the scan read the tenant
+		// column of the table, and the paths that start at it.
+		left, skip, err := r.foldRow(pp.Scan, nil, env)
+		if err != nil {
+			return 0, PageTokens{}, err
+		}
+		if skip {
+			return 0, emptyPageTokens(hasTok, tok, page.Fingerprint), nil
+		}
 		if bp := pp.Scan.Bitmap; bp != nil {
 			if bp.CrossLinkOrder != nil {
-				return r.runCrossLinkKeyOrderPage(pp, hasTok, tok, page, env, out)
+				return r.runCrossLinkKeyOrderPage(pp, left, hasTok, tok, page, env, out)
 			}
 			if bp.OrderByPK {
 				if !hasTok || !tok.skipValue {
@@ -148,7 +157,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 					var whereExpr *access.BitmapExpr
 					if where := usedWhere(bp.Where, env); where != nil {
 						var err error
-						if whereExpr, err = r.evalBitmapExpr(where, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def)); err != nil {
+						if whereExpr, err = r.evalBitmapExpr(where, left, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def)); err != nil {
 							return 0, PageTokens{}, err
 						}
 					}
@@ -171,7 +180,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 					}
 				}
 			} else if len(bp.OrderBy) == 1 {
-				return r.runBitmapKeyOrderPage(pp, hasTok, tok, page, env, out)
+				return r.runBitmapKeyOrderPage(pp, left, hasTok, tok, page, env, out)
 			}
 		} else if !hasTok || !tok.skipValue {
 			var scope *account.Statement
@@ -181,7 +190,7 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 				}
 			}()
 			var rbuf rangeBuffer
-			rng, ok, err := values(pp.Scan.Range, nil, env, func() *account.Statement {
+			rng, ok, err := values(pp.Scan.Range, left, env, func() *account.Statement {
 				if scope == nil {
 					scope = r.acct.Scope()
 				}
@@ -629,7 +638,7 @@ func buildBitmapPageBoundary(pp *plan.PagePlan, tok decodedPageToken) *access.Bi
 // runBitmapKeyOrderPage executes key-order pagination over a single-column
 // scalar bitmap index via access.ScanBitmapPage, extracting direct WHERE
 // bounds on the ORDER BY column so OCC spans stay page-scoped.
-func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, left []types.Value, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	bp := pp.Scan.Bitmap
 	oc := bp.OrderBy[0]
 
@@ -660,13 +669,13 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 		// oc.Key in remWhere so rows with (p_id = X, m_id IS NULL) are still
 		// visited in the merged NULL phase.
 		if where := usedWhere(bp.Where, env); where != nil {
-			remExpr, err = r.evalBitmapExpr(where, nil, env, getAcct, rowSource, baseHasBM)
+			remExpr, err = r.evalBitmapExpr(where, left, env, getAcct, rowSource, baseHasBM)
 			if err != nil {
 				return 0, PageTokens{}, err
 			}
 		}
 	} else {
-		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remExpr, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.Key, nil, env, getAcct, rowSource, baseHasBM)
+		orderLower, orderUpper, orderNullOnly, orderExcludeNull, remExpr, empty, err = r.splitOrderWhere(usedWhere(bp.Where, env), oc.Key, left, env, getAcct, rowSource, baseHasBM)
 		if err != nil {
 			return 0, PageTokens{}, err
 		}
@@ -677,7 +686,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 	remWhere, lazyLinks := splitTopLevelAdaptiveLinks(remExpr)
 	var extraNull *access.BitmapExpr
 	if bp.ExtraNullWhere != nil {
-		extraNull, err = r.evalBitmapExpr(bp.ExtraNullWhere, nil, env, getAcct, rowSource, baseHasBM)
+		extraNull, err = r.evalBitmapExpr(bp.ExtraNullWhere, left, env, getAcct, rowSource, baseHasBM)
 		if err != nil {
 			return 0, PageTokens{}, err
 		}
@@ -718,7 +727,7 @@ func (r *run) runBitmapKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedP
 // runCrossLinkKeyOrderPage executes key-order pagination over a 1-hop link
 // target column s.<link>.<col> via access.ScanCrossLinkPage, merging unset-link
 // rows and target NULL rows into one NULL group tie-broken by S's primary key.
-func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
+func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, left []types.Value, hasTok bool, tok decodedPageToken, page PageRequest, env *bind.Env, out Rows) (uint64, PageTokens, error) {
 	bp := pp.Scan.Bitmap
 	clo := bp.CrossLinkOrder
 
@@ -735,7 +744,7 @@ func (r *run) runCrossLinkKeyOrderPage(pp *plan.PagePlan, hasTok bool, tok decod
 		return scope
 	}
 
-	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(usedWhere(bp.Where, env), clo, nil, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
+	orderLower, orderUpper, orderNullOnly, orderExcludeNull, remWhere, lazyLinks, empty, err := r.splitCrossLinkOrderWhere(usedWhere(bp.Where, env), clo, left, env, getAcct, bitmapRowSource(bp), catalog.HasBitmapIndexes(pp.Scan.Table.Def))
 	if err != nil {
 		return 0, PageTokens{}, err
 	}
@@ -1081,6 +1090,22 @@ func (r *run) splitOrderWhere(where *plan.BitmapExpr, orderKey catalog.Key, left
 		if ch.Key != orderKey {
 			rem = append(rem, ch)
 			continue
+		}
+		if len(ch.Arith) > 0 {
+			within, none := arithWithin(ch.Arith, left, env)
+			if none {
+				return nil, nil, false, false, nil, true, nil
+			}
+			if len(within) != 1 {
+				// The order of the index reads one range: the leaf keeps
+				// the union of the intervals in the bitmap of its rows, or
+				// each row when the comparisons narrow nothing.
+				rem = append(rem, ch)
+				continue
+			}
+			lower = append(lower, access.Bound{Value: within[0].Lo, Inclusive: true})
+			upper = append(upper, access.Bound{Value: within[0].Hi, Inclusive: true})
+			excludeNull = true
 		}
 		switch ch.Kind {
 		case plan.BitmapEq:

@@ -21,6 +21,8 @@ type foldStep struct {
 	apply func(v, w types.Value, env *Env) (types.Value, error)
 	// queries is true for a step that reads a row through Env.Queries.
 	queries bool
+	// op is the operator of an arithmetic step, and 0 for another step.
+	op syntax.BinaryOp
 }
 
 // compileFold checks the Fold e: a chain of postfix operators, or of
@@ -64,6 +66,9 @@ func folded(typ types.Type, first *Expr, steps []foldStep) *Expr {
 	}, operands...)
 	for _, s := range steps {
 		x.Queries = x.Queries || s.queries
+	}
+	if len(steps) == 1 && steps[0].y != nil && (steps[0].op == syntax.OpAdd || steps[0].op == syntax.OpSub) {
+		x.additive = &additive{op: steps[0].op, x: first, y: steps[0].y}
 	}
 	return x
 }

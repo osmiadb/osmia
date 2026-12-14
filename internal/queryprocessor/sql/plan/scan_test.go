@@ -8,6 +8,8 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // pairs returns the table with the object ID 7:
@@ -190,7 +192,8 @@ func TestTheRangeOfAScanFollowsTheConditionsOnThePrimaryKey(t *testing.T) {
 		{where: "a = 1 OR (a = 2 AND b = 'x')"},
 		{where: "a = c"},
 		{where: "c = 1"},
-		{where: "a + 0 = 1"},
+		{where: "a * 1 = 1"},
+		{where: "a + c = 1"},
 		{where: "NOT a = 1"},
 		{where: "a != 1"},
 	} {
@@ -299,6 +302,103 @@ func TestTheReadsOfAPlanAreItsScans(t *testing.T) {
 		}
 		if !slices.Equal(got, want) {
 			t.Errorf("the reads of %q = %q, want %q", sql, got, want)
+		}
+	}
+}
+
+// tenantTable returns the table public.t with the tenant column tn, and the
+// columns a, its primary key, and c, INT64.
+func tenantTable(t *testing.T) *catalog.Table {
+	t.Helper()
+	tbl := catalog.NewTable(7)
+	for _, c := range []catalog.Column{{Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {Name: "a", Type: types.Of(types.Int64)}, {Name: "c", Type: types.Of(types.Int64)}} {
+		if _, err := tbl.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tbl.TenantColumn, tbl.TenantType = 1, typestest.TenantTypeID
+	if err := tbl.SetPrimaryKey("_pkey", []catalog.ColumnID{2}); err != nil {
+		t.Fatal(err)
+	}
+	return tbl
+}
+
+// A required term of WHERE that reads the table only through its tenant
+// column is settled once for each tenant, in a statement with a tenant and
+// in a CROSS TENANT query. A term that reads another column, runs a
+// subquery that reads the table, or is Volatile is not. In a statement with
+// a tenant, such a term also bounds a range of the primary key; a CROSS
+// TENANT query takes the conditions on the tenant column instead.
+func TestATermThatReadsTheTenantColumnAloneIsSettledForEachTenant(t *testing.T) {
+	tbl := tenantTable(t)
+	ten, err := tenant.Parse(typestest.TenantTypeID, "x", "the tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanOf := func(where string, req bind.Request) *Scan {
+		t.Helper()
+		sql := "SELECT * FROM t WHERE " + where
+		if req.Query {
+			sql = "CROSS TENANT " + sql
+		}
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		c := oneTable{t: tbl}
+		s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, req)
+		if err != nil {
+			t.Fatalf("bind %q: %v", where, err)
+		}
+		return Scans(Build(s.Statement))[0]
+	}
+	for _, c := range []struct {
+		where   string
+		filter  int
+		bounded bool
+	}{
+		{where: "tn = 'x'", filter: 1},
+		{where: "char_length(CAST(tn AS STRING)) > 3 AND c = 1", filter: 1},
+		{where: "a < char_length(CAST(tn AS STRING))", filter: 0, bounded: true},
+		{where: "a + char_length(CAST(tn AS STRING)) < 10", filter: 0, bounded: true},
+		{where: "CAST(tn AS STRING) || CAST(c AS STRING) = 'x1'"},
+		{where: "a < c + char_length(CAST(tn AS STRING))"},
+		{where: "EXISTS (SELECT 1 FROM t AS u WHERE u.tn = t.tn)"},
+		{where: "tn IN (SELECT u.tn FROM t AS u WHERE u.c = t.c)"},
+		{where: "OPTIONAL (tn = $p1)"},
+		{where: "char_length(CAST(tn AS STRING)) > 3 OR c = 1"},
+	} {
+		s := scanOf(c.where, bind.Request{Tenant: ten})
+		var filter int
+		if s.Fold != nil {
+			filter = len(s.Fold.Filter)
+		}
+		if filter != c.filter {
+			t.Errorf("%s: %d terms to settle for the tenant, want %d", c.where, filter, c.filter)
+		}
+		if bounded := len(s.Range.Columns) > 0; bounded != c.bounded {
+			t.Errorf("%s: the range is %+v, bounded %v, want %v", c.where, s.Range, bounded, c.bounded)
+		}
+	}
+	for _, c := range []struct {
+		where  string
+		tenant bool
+	}{
+		{where: "tn = 'x'", tenant: true},
+		{where: "tn IN ('x', 'y') AND tn > $p1", tenant: true},
+		{where: "tn BETWEEN 'a' AND 'b'", tenant: true},
+		{where: "char_length(CAST(tn AS STRING)) > 3"},
+		{where: "c = 1"},
+	} {
+		s := scanOf(c.where, bind.Request{Query: true})
+		if !s.Table.EveryTenant() {
+			t.Fatalf("%s: the scan reads one tenant", c.where)
+		}
+		if got := s.Fold != nil && s.Fold.Tenant != nil; got != c.tenant {
+			t.Errorf("%s: conditions on the tenant column %v, want %v", c.where, got, c.tenant)
+		}
+		if len(s.Range.Columns) > 0 {
+			t.Errorf("%s: a CROSS TENANT scan has the range %+v, want none", c.where, s.Range)
 		}
 	}
 }

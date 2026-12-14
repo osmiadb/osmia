@@ -590,7 +590,7 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 	op := arithOperators[s.Op]
 	name := op.Syntax()[0]
 	if isNull(x) && isNull(y.typ) {
-		return foldStep{y: y, apply: func(types.Value, types.Value, *Env) (types.Value, error) { return types.Null(), nil }}, types.Type{}, nil
+		return foldStep{y: y, op: s.Op, apply: func(types.Value, types.Value, *Env) (types.Value, error) { return types.Null(), nil }}, types.Type{}, nil
 	}
 	nullable := isNull(x) || isNull(y.typ) || x.Nullable() || y.typ.Nullable()
 	bx, by, err := nominalOperands(s, name, x, y.typ)
@@ -622,7 +622,7 @@ func arithStep(s syntax.Step, x types.Type, y *Expr) (foldStep, types.Type, erro
 		t, _ = types.NullableOf(t)
 	}
 	kernel := formKernels.Of(form)
-	return foldStep{y: y, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
+	return foldStep{y: y, op: s.Op, apply: func(v, w types.Value, _ *Env) (types.Value, error) {
 		if v.IsNull() || w.IsNull() {
 			return types.Null(), nil
 		}

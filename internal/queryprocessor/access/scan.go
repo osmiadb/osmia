@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // Range is a set of ranges of the rows of a table by the values of one of
@@ -20,9 +21,32 @@ import (
 // column. Each column but the last has a condition of equality, so the set
 // holds a range for each combination of the values of those columns that
 // meet their conditions. A Range with no column holds every row.
+//
+// Tenants selects the tenants whose rows the set holds, when the statement
+// reads the rows of every tenant of the table. Its zero value selects every
+// tenant.
 type Range struct {
 	Key     catalog.Key
 	Columns []Column
+	Tenants Tenants
+}
+
+// Tenants selects the tenants whose rows a scan of every tenant of a table
+// reads. When Listed is true, the scan reads only the tenants of Keys, which
+// can repeat a tenant: a tenant out of Keys holds no row of the set. Keep,
+// when it is not nil, reports whether the scan reads the rows of a tenant:
+// the scan calls it before it reads a row of the tenant, and reads no row of
+// a tenant for which it returns false. A scan in the reverse order of the
+// keys calls Keep only for the tenants of Keys.
+type Tenants struct {
+	Listed bool
+	Keys   []tenant.Key
+	Keep   func(tenant.Key) (bool, error)
+}
+
+// Interval is the values of a column from Lo up to Hi, both in it.
+type Interval struct {
+	Lo, Hi types.Value
 }
 
 // Column holds the conditions on one column of a key. A value meets them
@@ -33,10 +57,15 @@ type Range struct {
 // multi-valued index meets the conditions of its Array column when one of
 // the elements of its Array meets them: Equal holds elements, and no bound
 // is on that column.
+//
+// Within, when it is not nil, holds intervals of the column in the order of
+// their values, and a value meets the conditions only in one of them. It
+// narrows only a column without a condition of equality.
 type Column struct {
 	// Equal holds the values of each condition of equality on the column.
 	Equal        [][]types.Value
 	Lower, Upper []Bound
+	Within       []Interval
 }
 
 // Bound is one end of a range on a column of a key. Inclusive is true when
@@ -131,7 +160,9 @@ func (k rowKeys) between(vs []types.Value, lower, upper []Bound) (keyspace.Span,
 // ranges calls fn with the keys of each range of r that can hold a row, in
 // the order of the keys. No two ranges hold one key. When the statement
 // reads the rows of every tenant of t, r is no range of their keys, so
-// ranges gives the keys of every row of t: r then reads by the primary key.
+// ranges gives the keys of every row of each listed tenant of r.Tenants
+// that its Keep keeps, or of every row of t when r.Tenants lists none: r
+// then reads by the primary key.
 // It stops at the first error of fn, and returns it.
 //
 // The values of each column of the key that meet the conditions of the
@@ -152,6 +183,9 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 	if t.EveryTenant() {
 		if r.Key.Kind != catalog.PrimaryKeyKind {
 			return fmt.Errorf("a read of the rows of every tenant of the table %d reads by the key %+v, and such a read reads by the primary key", t.Def.ID, r.Key)
+		}
+		if r.Tenants.Listed {
+			return r.Tenants.spans(t, acct, reverse, fn)
 		}
 		all, err := keyspace.TableRowSpan(uint64(t.Def.ID), keyspace.AllTenants())
 		if err != nil {
@@ -215,21 +249,27 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 		for i, list := range lists {
 			vs[i] = list[at[i]]
 		}
-		s, err := lay.span(vs)
-		empty := false
-		if err == nil && bounds >= 0 {
-			c := r.Columns[bounds]
-			var typ types.Type
-			if typ, err = lay.column(bounds); err == nil {
-				s, empty, err = bounded(lay, vs, typ, c.Lower, c.Upper)
-			}
-		}
-		if err != nil {
-			return err
-		}
-		if !empty {
-			if err := fn(s); err != nil {
+		if bounds >= 0 && r.Columns[bounds].Within != nil {
+			if err := r.Columns[bounds].within(lay, vs, bounds, reverse, fn); err != nil {
 				return err
+			}
+		} else {
+			s, err := lay.span(vs)
+			empty := false
+			if err == nil && bounds >= 0 {
+				c := r.Columns[bounds]
+				var typ types.Type
+				if typ, err = lay.column(bounds); err == nil {
+					s, empty, err = bounded(lay, vs, typ, c.Lower, c.Upper)
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if !empty {
+				if err := fn(s); err != nil {
+					return err
+				}
 			}
 		}
 		if reverse {
@@ -256,6 +296,80 @@ func (r Range) rangesOrder(t Table, acct *account.Statement, reverse bool, fn fu
 			}
 		}
 	}
+}
+
+// within calls fn with the keys of lay whose first columns have the values
+// vs, and whose column i, the column of c, meets the bounds of c in one of
+// the intervals of c, interval by interval, in the order of the keys or its
+// reverse.
+func (c Column) within(lay keyLayout, vs []types.Value, i int, reverse bool, fn func(keyspace.Span) error) error {
+	typ, err := lay.column(i)
+	if err != nil {
+		return err
+	}
+	for j := range c.Within {
+		iv := c.Within[j]
+		if reverse {
+			iv = c.Within[len(c.Within)-1-j]
+		}
+		lower := append(c.Lower[:len(c.Lower):len(c.Lower)], Bound{Value: iv.Lo, Inclusive: true})
+		upper := append(c.Upper[:len(c.Upper):len(c.Upper)], Bound{Value: iv.Hi, Inclusive: true})
+		s, empty, err := bounded(lay, vs, typ, lower, upper)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			if err := fn(s); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// spans calls fn with the keys of the rows of each tenant of ts.Keys in t
+// that ts.Keep keeps, each tenant once, in the order of the keys or its
+// reverse. It passes each tenant through acct.
+func (ts Tenants) spans(t Table, acct *account.Statement, reverse bool, fn func(keyspace.Span) error) error {
+	type keyed struct {
+		span keyspace.Span
+		id   tenant.Key
+	}
+	list := make([]keyed, 0, len(ts.Keys))
+	for _, id := range ts.Keys {
+		kt, err := keyTenant(t.Def, id)
+		if err != nil {
+			return err
+		}
+		s, err := keyspace.TableRowSpan(uint64(t.Def.ID), kt.Scope())
+		if err != nil {
+			return err
+		}
+		if err := acct.Pass(len(s.Start)); err != nil {
+			return err
+		}
+		list = append(list, keyed{s, id})
+	}
+	slices.SortFunc(list, func(a, b keyed) int { return bytes.Compare(a.span.Start, b.span.Start) })
+	list = slices.CompactFunc(list, func(a, b keyed) bool { return bytes.Equal(a.span.Start, b.span.Start) })
+	if reverse {
+		slices.Reverse(list)
+	}
+	for _, k := range list {
+		if ts.Keep != nil {
+			keep, err := ts.Keep(k.id)
+			if err != nil {
+				return err
+			}
+			if !keep {
+				continue
+			}
+		}
+		if err := fn(k.span); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // meeting returns the values of the column of the type typ after the values
@@ -432,7 +546,8 @@ var errRecorded = errors.New("the range is recorded")
 // stores them. When r reads by the primary key, the rows are in the order
 // of the primary key, or, when the statement reads the rows of every tenant
 // of t, of the tenant ID and then the primary key. When it reads the rows of
-// every tenant, it reads every row of t, also the rows out of r. When r
+// every tenant, it reads every row of the tenants of r.Tenants, also the
+// rows out of the ranges of its columns. When r
 // reads by a unique constraint or an index, Scan reads the entries in the
 // ranges, and each row of an entry by its primary key, in the order of the
 // entries: a read of a multi-valued index passes each row once. The row has
@@ -469,6 +584,9 @@ func Scan(tx Txn, acct *account.Statement, t Table, r Range, cols []int, src cat
 // to stop the scan, which still adds each range of r to the reads of tx,
 // with the source src.
 func scanKeys(tx Txn, acct *account.Statement, t Table, r Range, src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
+	if t.EveryTenant() && !r.Tenants.Listed && r.Tenants.Keep != nil {
+		return scanKept(tx, acct, t, r.Tenants.Keep, src, fn)
+	}
 	more, n := true, 0
 	return r.ranges(t, acct, func(s keyspace.Span) error {
 		if n++; n > 1 {
@@ -494,6 +612,91 @@ func scanKeys(tx Txn, acct *account.Statement, t Table, r Range, src catalog.Rea
 		}
 		return err
 	})
+}
+
+// tenantBatch is the number of the tenants that scanKept takes from the
+// counters of row IDs at a time.
+const tenantBatch = 128
+
+// scanKept reads the keys of the rows of every tenant of t that keep keeps
+// through tx, and calls fn with each key and its value, as scanKeys does,
+// in the order of the keys. A table with a tenant column has a counter of
+// row IDs for each tenant that wrote a row in it, so the counters name the
+// tenants that can have rows: scanKept reads them, a batch at a time, and
+// calls keep with each tenant. It reads the rows of a tenant that keep
+// keeps, and nothing more of another, so that a tenant that it does not read
+// costs the key of its counter, whatever the number of its rows. Each read
+// adds its range to the reads of tx.
+func scanKept(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
+	if !catalog.HasRowIDs(t.Def) {
+		return fmt.Errorf("a read of the rows of some tenants of the table %d reads the counters of its row IDs, and the table has none", t.Def.ID)
+	}
+	counters, err := keyspace.RowIdCounterSpan(uint64(t.Def.ID), keyspace.AllTenants())
+	if err != nil {
+		return err
+	}
+	typeID := t.Def.TenantTypeID()
+	pos, _ := t.Def.ColumnIndex(t.Def.TenantColumn)
+	base := t.Def.Columns[pos].Type.ValueType().Kind()
+	lower := counters.Start
+	batch := make([]keyspace.Tenant, 0, tenantBatch)
+	for {
+		batch = batch[:0]
+		var last []byte
+		err := tx.Scan(src, lower, counters.End, func(key, _ []byte) error {
+			_, kt, err := keyspace.DecodeRowIdCounterKey(key, typeID)
+			if err != nil {
+				return err
+			}
+			batch, last = append(batch, kt), key
+			if len(batch) == tenantBatch {
+				return errRecorded
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errRecorded) {
+			return err
+		}
+		for _, kt := range batch {
+			raw, _ := kt.ID()
+			id, err := tenant.ParseOfKind(typeID, base, raw, "the tenant ID of a key of a row ID counter")
+			if err != nil {
+				return err
+			}
+			ok, err := keep(id)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			rows, err := keyspace.TableRowSpan(uint64(t.Def.ID), kt.Scope())
+			if err != nil {
+				return err
+			}
+			if err := acct.Pass(len(rows.Start) + len(rows.End)); err != nil {
+				return err
+			}
+			more := true
+			err = tx.Scan(src, rows.Start, rows.End, func(key, value []byte) error {
+				var err error
+				if more, err = fn(key, value); err == nil && !more {
+					return errRecorded
+				}
+				return err
+			})
+			if errors.Is(err, errRecorded) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if len(batch) < tenantBatch {
+			return nil
+		}
+		lower = append(bytes.Clone(last), 0)
+	}
 }
 
 // ScanReverse reads the rows of t in the ranges of r through tx in reverse key

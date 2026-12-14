@@ -112,6 +112,23 @@ func TestTheKeysOfARangeFollowItsValuesAndBounds(t *testing.T) {
 			want: keys(pair(span(i(1), s("x"))[1], span(i(1))[1]), pair(span(i(2), s("x"))[1], span(i(2))[1])),
 		},
 		{name: "a IN (2, 1), b = NULL", r: Range{Columns: []Column{eq(is(i(2), i(1))), eq(is(null))}}},
+		{
+			name: "a in [1, 3] or [7, 9]",
+			r:    Range{Columns: []Column{{Within: []Interval{{Lo: i(1), Hi: i(3)}, {Lo: i(7), Hi: i(9)}}}}},
+			want: keys(pair(span(i(1))[0], span(i(3))[1]), pair(span(i(7))[0], span(i(9))[1])),
+		},
+		{
+			name: "a > 2 and a in [1, 3] or [7, 9]",
+			r:    Range{Columns: []Column{{Lower: []Bound{after(i(2))}, Within: []Interval{{Lo: i(1), Hi: i(3)}, {Lo: i(7), Hi: i(9)}}}}},
+			want: keys(pair(span(i(2))[1], span(i(3))[1]), pair(span(i(7))[0], span(i(9))[1])),
+		},
+		{name: "a > 3 and a in [1, 3]", r: Range{Columns: []Column{{Lower: []Bound{after(i(3))}, Within: []Interval{{Lo: i(1), Hi: i(3)}}}}}},
+		{
+			name: "a = 1, b in ['a', 'b']",
+			r:    Range{Columns: []Column{eq(is(i(1))), {Within: []Interval{{Lo: s("a"), Hi: s("b")}}}}},
+			want: keys(pair(span(i(1), s("a"))[0], span(i(1), s("b"))[1])),
+		},
+		{name: "a = 1 within [5, 6]: the values of equality alone", r: Range{Columns: []Column{{Equal: [][]types.Value{is(i(1))}, Within: []Interval{{Lo: i(5), Hi: i(6)}}}}}, want: keys(span(i(1)))},
 	} {
 		if got, err := spansOf(tbl, c.r); err != nil || !sameSpans(got, c.want) {
 			t.Errorf("the keys of %s = %x, %v; want %x", c.name, got, err, c.want)

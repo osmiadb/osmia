@@ -97,7 +97,13 @@ func values(pr plan.Range, left []types.Value, env *bind.Env, acct func() *accou
 		if col.Upper, ok = bounds(c.Upper); !ok {
 			return access.Range{}, false, nil
 		}
-		if len(col.Equal)+len(col.Lower)+len(col.Upper) == 0 {
+		if len(c.Arith) > 0 && len(col.Equal) == 0 {
+			var empty bool
+			if col.Within, empty = arithWithin(c.Arith, left, env); empty {
+				return access.Range{}, false, nil
+			}
+		}
+		if len(col.Equal)+len(col.Lower)+len(col.Upper)+len(col.Within) == 0 {
 			break
 		}
 		buf.columns = append(buf.columns, col)
@@ -228,6 +234,9 @@ func (r *run) evalBitmapExpr(e *plan.BitmapExpr, left []types.Value, env *bind.E
 				return fallback(e)
 			}
 			hi = append(hi, access.Bound{Value: v, Inclusive: b.Inclusive})
+		}
+		if len(e.Arith) > 0 {
+			return arithLeaf(e, lo, hi, left, env), nil
 		}
 		return &access.BitmapExpr{Kind: access.BitmapRange, IndexID: e.Key.ID, Source: e.Source, Lower: lo, Upper: hi}, nil
 
@@ -479,6 +488,12 @@ func (r *run) evalRange3VL(pr plan.Range, left []types.Value, env *bind.Env, acc
 			}
 			col.Upper = append(col.Upper, access.Bound{Value: v, Inclusive: b.Inclusive})
 		}
+		if len(c.Arith) > 0 && len(col.Equal) == 0 {
+			var none bool
+			if col.Within, none = arithWithin(c.Arith, left, env); none {
+				empty = true
+			}
+		}
 		cols = append(cols, col)
 	}
 	rng.Columns = cols
@@ -646,6 +661,22 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 		}
 		return scope
 	}
+	var tenants access.Tenants
+	if s.Fold != nil {
+		if s.Table.EveryTenant() {
+			ts, ok, err := r.foldTenants(s, left, env, getAcct)
+			if err != nil || !ok {
+				return err
+			}
+			tenants = ts
+		} else {
+			row, skip, err := r.foldRow(s, left, env)
+			if err != nil || skip {
+				return err
+			}
+			left = row
+		}
+	}
 	if s.Bitmap != nil {
 		return r.scanBitmap(s, c, env, left, getAcct, fn)
 	}
@@ -657,6 +688,7 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 	if err != nil || !ok {
 		return err
 	}
+	rng.Tenants = tenants
 	tx, err := r.reader(c)
 	if err != nil {
 		return err

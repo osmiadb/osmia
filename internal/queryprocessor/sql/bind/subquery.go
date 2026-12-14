@@ -185,9 +185,11 @@ func (b *binder) subqueryWithInTarget(q *syntax.Query, sc *scope, inTarget types
 // expr returns the expression of the type typ that eval evaluates from the
 // subquery q and the operands xs, as newExpr does. It reads the rows that q
 // reads outside itself too, and is Volatile when q is. Every expression
-// that runs a subquery comes from expr.
+// that runs a subquery comes from expr. It has no Operands: its evaluation
+// reads the row of its query level through q too, beyond its operands.
 func (q *Subquery) expr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
 	x := newExpr(typ, eval, xs...)
+	x.operands = nil
 	x.Deps = x.Deps.and(q.Deps)
 	x.Volatile = x.Volatile || q.Volatile
 	x.Queries = true

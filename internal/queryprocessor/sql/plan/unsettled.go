@@ -36,18 +36,10 @@ import (
 // alone. Its row of EXPLAIN names the Consumer or the Queue, with the key of
 // its index.
 
-// The positions of the columns of the state of a delivery in a read of the
-// unsettled events, after the columns of catalog.EventSystemColumns.
-const (
-	UnsettledStateColumn = catalog.EventSystemColumnCount + iota
-	UnsettledDeliveredAtColumn
-	UnsettledDueAtColumn
-)
-
 // The names of the columns of the unsettled events that narrow a read.
 var (
-	stateName = catalog.UnsettledSystemColumns()[UnsettledStateColumn].Name
-	dueAtName = catalog.UnsettledSystemColumns()[UnsettledDueAtColumn].Name
+	stateName = catalog.UnsettledSystemColumns()[catalog.UnsettledStateColumn].Name
+	dueAtName = catalog.UnsettledSystemColumns()[catalog.UnsettledDueAtColumn].Name
 )
 
 // statePending is the value of _state of an event that waits for a
@@ -102,9 +94,9 @@ func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) Unse
 		k.KeyType, k.OrderingKeys = catalog.KeyTypeOrderingKey, sets[0]
 		return k
 	}
-	k.States = keySets(conds, place, UnsettledStateColumn)
+	k.States = keySets(conds, place, catalog.UnsettledStateColumn)
 	k.NotPending = notPending(conds, place)
-	k.DueLower, k.DueUpper = streamBounds(conds, place, UnsettledDueAtColumn)
+	k.DueLower, k.DueUpper = streamBounds(conds, place, catalog.UnsettledDueAtColumn)
 	byDue := len(k.DueLower)+len(k.DueUpper) > 0
 	if len(k.States) == 0 && !k.NotPending && !byDue {
 		k.KeyType = catalog.KeyTypeEventSeq
@@ -157,10 +149,10 @@ func notPending(conds []*bind.Expr, place Place) bool {
 			continue
 		}
 		l, r := x.Args[0], x.Args[1]
-		if streamColumn(r, place, UnsettledStateColumn) {
+		if streamColumn(r, place, catalog.UnsettledStateColumn) {
 			l, r = r, l
 		}
-		if streamColumn(l, place, UnsettledStateColumn) && isConstant(r, statePending) {
+		if streamColumn(l, place, catalog.UnsettledStateColumn) && isConstant(r, statePending) {
 			return true
 		}
 	}
@@ -275,7 +267,7 @@ func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
 		switch slot := key.Value.Slot; {
 		case slot == catalog.SeqColumn && p.SeqKey < 0:
 			p.SeqKey = k
-		case slot == UnsettledDueAtColumn && p.DueKey < 0:
+		case slot == catalog.UnsettledDueAtColumn && p.DueKey < 0:
 			p.DueKey = k
 		}
 	}
@@ -304,7 +296,7 @@ func (p *UnsettledPage) keyOrder(order []bind.SortKey) KeyOrder {
 	case len(keys) == 1 && (k.KeyType != catalog.KeyTypeOrderingKey || len(k.OrderingKeys.Values) == 1):
 		index = []int{catalog.SeqColumn}
 	case len(keys) == 2 && k.KeyType == catalog.KeyTypeDeliveryState && k.InProcess:
-		index = []int{UnsettledDueAtColumn, catalog.SeqColumn}
+		index = []int{catalog.UnsettledDueAtColumn, catalog.SeqColumn}
 		p.ByDue = true
 	default:
 		return NoKeyOrder

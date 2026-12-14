@@ -295,26 +295,40 @@ func (p *unsettledPage) tenant(tx StreamReader, acct *account.Statement, o Unset
 // visit gives the event of the entry e to fn, unless the range of r does
 // not take it or the read stops before it. It returns errPageStop when the
 // read stops.
+//
+// A lookahead stops at the entry, before it reads the state of its event.
+// The scan bound counts each entry: the size of the event that it gives to
+// fn, or else the bytes of the keys and the values that it read for the
+// entry. The bound stops the read before an entry that the range does not
+// take, too, so the last row that the read scanned may be the values of the
+// order of such an entry.
 func (p *unsettledPage) visit(r *unsettledReader, e *unsettledEntry, fn func(values []types.Value, size int) (PageAction, error)) error {
-	ev, ok, err := r.event(e)
-	if err != nil || !ok {
-		return err
-	}
 	if p.mode == PageLookahead {
 		p.res.HasMore = true
 		return errPageStop
 	}
-	size := int64(ev.event.Size)
+	ev, ok, read, err := r.event(e)
+	if err != nil {
+		return err
+	}
+	size := int64(e.size + read)
+	if ok {
+		size = int64(ev.event.Size)
+	}
 	if p.limit >= 0 && p.scanned > 0 && p.res.ScannedBytes+size > p.limit {
 		p.res.HasMore, p.res.CutOff = true, true
 		return errPageStop
+	}
+	p.scanned++
+	p.res.ScannedBytes += size
+	if !ok {
+		p.res.LastScannedRow, err = r.orderValues(e)
+		return err
 	}
 	values, err := r.values(e, ev)
 	if err != nil {
 		return err
 	}
-	p.scanned++
-	p.res.ScannedBytes += size
 	p.res.LastScannedRow = values
 	if p.mode, err = fn(values, int(size)); err != nil {
 		return err
@@ -487,13 +501,15 @@ func (r *unsettledReader) stateKeys(b keyspace.ConsumerBand, state keyspace.Cons
 // unsettledEntry is a key of an index of the unsettled events: the band of
 // the key, the sequence number of its event, and the time of its next
 // change for a key of an event in process by state. u is what finds the
-// state of the event: its event ID, its position, and its place.
+// state of the event: its event ID, its position, and its place. size is
+// the bytes of the keys and the values that the read of the entry read.
 type unsettledEntry struct {
 	band keyspace.ConsumerBand
 	seq  uint64
 	due  int64
 	key  []byte
 	u    keyspace.ConsumerUnsettled
+	size int
 }
 
 // decodeBySeq reads the key of an event that is not settled by sequence
@@ -537,7 +553,7 @@ func (r *unsettledReader) decodeByOrd(b keyspace.ConsumerBand, key, value []byte
 	if err != nil {
 		return unsettledEntry{}, err
 	}
-	v, err := r.lookup(bySeq)
+	v, read, err := r.lookup(bySeq)
 	if err != nil {
 		return unsettledEntry{}, err
 	}
@@ -551,24 +567,22 @@ func (r *unsettledReader) decodeByOrd(b keyspace.ConsumerBand, key, value []byte
 	if !bytes.Equal(u.EventID[:], value) {
 		return unsettledEntry{}, fmt.Errorf("the index of the unsettled events of the consumer %d by ordering key names the event %d with another event ID", r.o.ID, seq)
 	}
-	return unsettledEntry{band: b, seq: seq, u: u}, nil
+	return unsettledEntry{band: b, seq: seq, u: u, size: read}, nil
 }
 
 // lookup returns the value of the key key, or nil when there is no such key,
-// without a read of the transaction.
-func (r *unsettledReader) lookup(key []byte) ([]byte, error) {
-	var value []byte
-	err := r.tx.LookupRange(key, keyAfter(key), func(_, v []byte) error {
+// without a read of the transaction, and the bytes of the key and the value
+// that it read.
+func (r *unsettledReader) lookup(key []byte) (value []byte, read int, err error) {
+	err = r.tx.LookupRange(key, keyAfter(key), func(_, v []byte) error {
 		value = bytes.Clone(v)
 		return nil
 	})
-	if err != nil {
-		return nil, err
+	if err != nil || value == nil {
+		return nil, 0, err
 	}
-	if value != nil {
-		err = r.acct.Pass(len(key) + len(value))
-	}
-	return value, err
+	read = len(key) + len(value)
+	return value, read, r.acct.Pass(read)
 }
 
 // unsettledEvent is the state of an unsettled event: the event, and its
@@ -582,48 +596,67 @@ type unsettledEvent struct {
 	flight    keyspace.ConsumerInflight
 }
 
-// event returns the state of the event of the entry e, and whether the
-// range of r takes it. An index that names an event that the other keys of
-// the state do not have is a defect of the state.
-func (r *unsettledReader) event(e *unsettledEntry) (unsettledEvent, bool, error) {
+// event returns the state of the event of the entry e, whether the range of
+// r takes it, and the bytes of the keys and the values that it read. An
+// index that names an event that the other keys of the state do not have is
+// a defect of the state.
+func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, read int, err error) {
 	id, kt := uint64(r.o.ID), r.kt
 	if !r.rng.seqIn(e.seq) {
-		return unsettledEvent{}, false, nil
+		return unsettledEvent{}, false, 0, nil
 	}
 	active, err := keyspace.ConsumerActiveKey(id, kt, e.band, e.u.EventID)
 	if err != nil {
-		return unsettledEvent{}, false, err
+		return unsettledEvent{}, false, 0, err
 	}
-	v, err := r.lookup(active)
+	v, read, err := r.lookup(active)
 	if err != nil {
-		return unsettledEvent{}, false, err
+		return unsettledEvent{}, false, 0, err
 	}
 	if v != nil {
 		f, err := keyspace.DecodeConsumerInflight(v)
 		if err != nil {
-			return unsettledEvent{}, false, err
+			return unsettledEvent{}, false, 0, err
 		}
 		ok := r.rng.takes(true, f.State) && r.rng.dueIn(f.DueAt)
-		return unsettledEvent{event: f.Event, inProcess: true, flight: f}, ok, nil
+		return unsettledEvent{event: f.Event, inProcess: true, flight: f}, ok, read, nil
 	}
 	if !r.rng.takes(false, 0) {
-		return unsettledEvent{}, false, nil
+		return unsettledEvent{}, false, read, nil
 	}
 	key, err := keyspace.ConsumerPendingKey(id, kt, e.band, e.u.Place, e.u.EventID)
 	if err != nil {
-		return unsettledEvent{}, false, err
+		return unsettledEvent{}, false, 0, err
 	}
-	if v, err = r.lookup(key); err != nil {
-		return unsettledEvent{}, false, err
+	v, read, err = r.lookup(key)
+	if err != nil {
+		return unsettledEvent{}, false, 0, err
 	}
 	if v == nil {
-		return unsettledEvent{}, false, fmt.Errorf("an index of the unsettled events of the consumer %d names the event %d, which is neither in process nor waiting for a delivery", r.o.ID, e.seq)
+		return unsettledEvent{}, false, 0, fmt.Errorf("an index of the unsettled events of the consumer %d names the event %d, which is neither in process nor waiting for a delivery", r.o.ID, e.seq)
 	}
 	p, err := keyspace.DecodeConsumerPending(v)
 	if err != nil {
-		return unsettledEvent{}, false, err
+		return unsettledEvent{}, false, 0, err
 	}
-	return unsettledEvent{event: p.Event, pending: p}, true, nil
+	return unsettledEvent{event: p.Event, pending: p}, true, read, nil
+}
+
+// orderValues returns the values of a row of the entry e that hold the
+// order of the read of r alone: _seq, and _due_at for a read by state. The
+// other values are NULL. A page token after a row of an event that the
+// range does not take is built from them.
+func (r *unsettledReader) orderValues(e *unsettledEntry) ([]types.Value, error) {
+	values := make([]types.Value, len(catalog.UnsettledSystemColumns())+len(r.o.Cols))
+	values[catalog.SeqColumn] = types.Uint64Value(e.seq)
+	if r.rng.Index == UnsettledByState {
+		due, ok := timeval.TimestampFromMicros(e.due)
+		if !ok {
+			return nil, fmt.Errorf("the event %d is due at %d microseconds, outside the range of TIMESTAMP", e.seq, e.due)
+		}
+		values[catalog.UnsettledDueAtColumn] = types.TimestampValue(due)
+	}
+	return values, nil
 }
 
 // values reads the bytes of the event ev of the entry e, and returns its
@@ -722,6 +755,7 @@ func (c *unsettledCursor) fill() error {
 		if err != nil {
 			return err
 		}
+		e.size += len(key) + len(value)
 		e.key = bytes.Clone(key)
 		last = e.key
 		c.buf = append(c.buf, e)

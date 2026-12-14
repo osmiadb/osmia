@@ -378,3 +378,146 @@ func TestScanUnsettledOfEveryTenantReadsEachTenant(t *testing.T) {
 		t.Errorf("the read of every tenant of a Queue = %v, want %v", got, want)
 	}
 }
+
+// lookupCountTxn counts the reads of keys of the transaction of a read of
+// the unsettled events.
+type lookupCountTxn struct {
+	noReadTxn
+	lookups *int
+}
+
+func (m lookupCountTxn) LookupRange(lower, upper []byte, fn func(key, value []byte) error) error {
+	*m.lookups++
+	return m.noReadTxn.LookupRange(lower, upper, fn)
+}
+
+func (m lookupCountTxn) LookupRangeReverse(lower, upper []byte, fn func(key, value []byte) error) error {
+	*m.lookups++
+	return m.noReadTxn.LookupRangeReverse(lower, upper, fn)
+}
+
+// filteredModel returns n events, each in the state of state(seq) and due
+// at due(seq).
+func filteredModel(n uint64, state func(seq uint64) keyspace.ConsumerDeliveryState, due func(seq uint64) int64) []modelEvent {
+	var es []modelEvent
+	for seq := uint64(1); seq <= n; seq++ {
+		e := modelEvent{seq: seq, state: state(seq)}
+		if e.state != 0 {
+			e.due = due(seq)
+		}
+		es = append(es, e)
+	}
+	return es
+}
+
+// The scan bound of a page counts the entries of the index that the range
+// does not take, too, so a long run of them ends a page that is cut off,
+// with no row. The last scanned row of the page holds the order of the
+// entry that the page read last, and the next page goes on after it. The
+// pages give the events of the range once each, in order, forward and
+// backward: in process among events that wait for a delivery by seq, and
+// before a lower bound of seq by due_at.
+func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	inflight := map[uint64]bool{1: true, 2: true, 150: true, 299: true, 300: true}
+	for _, c := range []struct {
+		what string
+		es   []modelEvent
+		rng  UnsettledRange
+	}{
+		{"by seq", filteredModel(300, func(seq uint64) keyspace.ConsumerDeliveryState {
+			if inflight[seq] {
+				return keyspace.StateDelivering
+			}
+			return 0
+		}, func(seq uint64) int64 { return 1000 + int64(seq%7) }), UnsettledRange{States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering}}},
+		{"by due_at", filteredModel(300, func(uint64) keyspace.ConsumerDeliveryState { return keyspace.StateDeferred }, func(seq uint64) int64 { return 1000 + int64(seq%5) }),
+			UnsettledRange{Index: UnsettledByState, States: []keyspace.ConsumerDeliveryState{keyspace.StateDeferred}, HasSeqLower: true, SeqLower: 290}},
+	} {
+		tx, o := newUnsettledTxn(t, c.es, kt)
+		// The limits end the pages at many places of the runs.
+		for limit := int64(400); limit < 1400; limit += 37 {
+			for _, reverse := range []bool{false, true} {
+				var want []uint64
+				for _, e := range c.rng.want(c.es, reverse) {
+					want = append(want, e.seq)
+				}
+				var got []uint64
+				emptyCutOff := 0
+				opts := UnsettledPageOptions{Paged: true, Reverse: reverse, ScanLimit: limit}
+				for pages := 0; ; pages++ {
+					if pages > len(c.es) {
+						t.Fatalf("%s, the limit %d, reverse %v: the pages do not end", c.what, limit, reverse)
+					}
+					var last []types.Value
+					n := 0
+					res, err := ScanUnsettled(tx, pageStatement(t), o, false, kt, c.rng, opts, func(v []types.Value, _ int) (PageAction, error) {
+						got = append(got, v[catalog.SeqColumn].AsUint64())
+						last, n = v, n+1
+						if n == 2 {
+							return PageLookahead, nil
+						}
+						return PageContinue, nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if res.ScannedBytes > limit {
+						t.Fatalf("%s, the limit %d, reverse %v: a page scanned %d bytes", c.what, limit, reverse, res.ScannedBytes)
+					}
+					if !res.HasMore {
+						break
+					}
+					if res.CutOff {
+						last = res.LastScannedRow
+						if n == 0 {
+							emptyCutOff++
+						}
+					}
+					opts.HasBoundary, opts.BoundarySeq = true, last[catalog.SeqColumn].AsUint64()
+					if c.rng.Index == UnsettledByState {
+						opts.BoundaryDue = last[catalog.UnsettledDueAtColumn].AsTimestamp().Micros()
+					}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s, the limit %d, reverse %v: the pages gave %v, want %v", c.what, limit, reverse, got, want)
+				}
+				if emptyCutOff == 0 {
+					t.Errorf("%s, the limit %d, reverse %v: no page was cut off in a run of the entries that the range does not take", c.what, limit, reverse)
+				}
+			}
+		}
+	}
+}
+
+// After fn asks for a lookahead, the read stops at the next entry of the
+// index, before it reads the state of its event, and says that the read has
+// more: also when the range does not take the events of the entries that
+// follow.
+func TestScanUnsettledLooksAheadOneEntry(t *testing.T) {
+	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	es := filteredModel(300, func(seq uint64) keyspace.ConsumerDeliveryState {
+		if seq <= 3 {
+			return keyspace.StateDelivering
+		}
+		return 0
+	}, func(uint64) int64 { return 1000 })
+	tx, o := newUnsettledTxn(t, es, kt)
+	lookups := 0
+	ctx := lookupCountTxn{noReadTxn: tx, lookups: &lookups}
+	n := 0
+	res, err := ScanUnsettled(ctx, pageStatement(t), o, false, kt, UnsettledRange{States: []keyspace.ConsumerDeliveryState{keyspace.StateDelivering}}, UnsettledPageOptions{Paged: true}, func([]types.Value, int) (PageAction, error) {
+		if n++; n == 3 {
+			return PageLookahead, nil
+		}
+		return PageContinue, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The read reads a chunk of keys of each band, and the state of each of
+	// the three events.
+	if n != 3 || !res.HasMore || res.CutOff || lookups > 2+3 {
+		t.Errorf("the page of 3 events = %d events, %d reads of keys, and %+v, want 3 events, at most 5 reads, and more", n, lookups, res)
+	}
+}

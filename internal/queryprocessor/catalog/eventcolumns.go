@@ -33,6 +33,14 @@ const (
 // events, after the columns of EventSystemColumns.
 const ReceiptColumn = EventSystemColumnCount
 
+// The positions of the columns of the state of a delivery in a read of the
+// unsettled events, after the columns of EventSystemColumns.
+const (
+	UnsettledStateColumn = EventSystemColumnCount + iota
+	UnsettledDeliveredAtColumn
+	UnsettledDueAtColumn
+)
+
 // The positions of the columns of a DLQ in a read of a DLQ, after the
 // columns of EventSystemColumns.
 const (

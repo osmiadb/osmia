@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -507,6 +508,48 @@ func TestUnsettledEventsPagination(t *testing.T) {
 		unsettledWalk(t, cl, "acme", "SELECT type FROM unsettled_events(w) ORDER BY _seq", 1).check(t, "the page of acme", []string{"a1"})
 		if out, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT type FROM unsettled_events(w) ORDER BY _seq", PageSize: 2}); out.reason != "INVALID_REQUEST" {
 			t.Errorf("a paginated CROSS TENANT query = %v, want INVALID_REQUEST", out)
+		}
+	}))
+}
+
+// The pages of a paginated SELECT of unsettled_events() go on past a long
+// run of events that its WHERE drops, forward and backward: events that
+// wait for a delivery after and between the events in process in the order
+// of _seq, and an event in process before a lower bound of _seq in the
+// order of _due_at.
+func TestUnsettledEventsPagesGoOnPastTheEventsThatWhereDrops(t *testing.T) {
+	parallel(t)
+	runScenario(t, unsettledScenario(BatchOnly("the pages of a read-only batch and of a Query read the same events"), func(t *testing.T, c combination) {
+		cl, g, advance := dlqServer(t, c)
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 hour')"))
+		for i := 0; i < 150; i += 50 {
+			var steps []*osmiav1.SqlStep
+			for j := i + 1; j <= i+50; j++ {
+				steps = append(steps, emitStep(fmt.Sprintf("e%03d", j)))
+			}
+			cl.emitIn(t, "", steps...)
+		}
+		cs := g.consume(t, "w")
+		cs.credit(t, 3)
+		ms := byType(t, cs.take(t, 3))
+		advance(time.Second)
+		cl.batchIn(t, "", deferStep("w", ms["e002"].GetReceipt(), 10, ""))
+		// e001 and e003 are in process until 1 hour, e002 is deferred for 10
+		// seconds, and e004 to e150 wait.
+		for _, q := range []struct {
+			sql  string
+			want []string
+		}{
+			{"SELECT type FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq", []string{"e001", "e003"}},
+			{"SELECT type FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq DESC", []string{"e003", "e001"}},
+			{"SELECT type FROM unsettled_events(w) WHERE _state = 'INFLIGHT' AND type <> 'e001' ORDER BY _seq", []string{"e003"}},
+			{"SELECT type FROM unsettled_events(w) WHERE _state != 'PENDING' AND _seq >= 2 ORDER BY _due_at", []string{"e002", "e003"}},
+			{"SELECT type FROM unsettled_events(w) WHERE _state != 'PENDING' AND _seq >= 2 ORDER BY _due_at DESC", []string{"e003", "e002"}},
+		} {
+			for _, size := range []uint32{1, 2} {
+				unsettledWalk(t, cl, "", q.sql, size).check(t, fmt.Sprintf("Query of %s with page_size = %d", q.sql, size), q.want)
+				unsettledWalkTx(t, cl, "", q.sql, size).check(t, fmt.Sprintf("a read-only batch of %s with page_size = %d", q.sql, size), q.want)
+			}
 		}
 	}))
 }

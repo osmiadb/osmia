@@ -53,9 +53,10 @@ import (
 // narrows as <col> IN the elements of the Array.
 //
 // A statement that reads the rows of every tenant of a table with a tenant
-// column reads the whole table by its primary key with no narrowing condition:
-// keys are partitioned by tenant ID, so a range is not contiguous across
-// tenants.
+// column reads the table by its primary key, tenant by tenant, with no
+// narrowing condition on the columns of the key: keys are partitioned by
+// tenant ID, so a range is not contiguous across tenants. Conditions on the
+// tenant column narrow the tenants that it reads instead (tenant_fold.go).
 
 // Scan gives the rows of a table. When Bitmap is nil, it reads Range on the
 // primary key or a UNIQUE constraint; when Bitmap is non-nil, it reads the
@@ -76,6 +77,9 @@ type Scan struct {
 	// rows with their values alone, and NULL in each other column, without
 	// reading the rows (cover.go).
 	Columns []int
+	// Fold holds what the scan settles once for each tenant whose rows it
+	// reads, or is nil when the scan settles nothing.
+	Fold *TenantFold
 }
 
 // Inputs returns no node.
@@ -262,14 +266,17 @@ type BitmapExpr struct {
 	// that omits the item skips the subtree as TRUE under the top-level AND.
 	Optional int
 	// Exact is true for a BitmapNotDistinct under NOT.
-	Exact       bool
-	Key         catalog.Key
-	Pos         int
-	Source      *ScanRead
-	Value       *bind.Expr
-	Values      []*bind.Expr
-	Lower       []Bound
-	Upper       []Bound
+	Exact  bool
+	Key    catalog.Key
+	Pos    int
+	Source *ScanRead
+	Value  *bind.Expr
+	Values []*bind.Expr
+	Lower  []Bound
+	Upper  []Bound
+	// Arith holds the comparisons of arithmetic that bound a BitmapRange,
+	// besides Lower and Upper.
+	Arith       []*ArithBound
 	PKRange     Range
 	PKRangeCols int
 	Link        *PlannedLinkExpr
@@ -301,6 +308,8 @@ type Column struct {
 	Queries      []*bind.Expr
 	Arrays       []*bind.Expr
 	Lower, Upper []Bound
+	// Arith holds the comparisons of arithmetic that bound the column.
+	Arith []*ArithBound
 	// SingleEq is true when at least one top-level '=' comparison narrows this
 	// column.
 	SingleEq bool
@@ -504,6 +513,15 @@ var lowerOps = map[syntax.BinaryOp]bool{syntax.OpGt: false, syntax.OpGe: true}
 // the SQL text, given the query's WHERE expression, optional ORDER BY keys,
 // pagination flag, and FROM place at.
 func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
+	scan := chooseScan(t, tableAt, where, order, paginated, at)
+	if f := tenantFold(&t, at, terms(where)); scan.usesFold(f, at) {
+		scan.Fold = f
+	}
+	return scan
+}
+
+// chooseScan chooses the key or the indexes of buildScan.
+func chooseScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey, paginated bool, at Place) Scan {
 	scan := Scan{Table: t, At: tableAt}
 	if t.EveryTenant() {
 		return scan
@@ -1374,11 +1392,14 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 			return nil
 		}
 		l, rt := x.Args[0], x.Args[1]
-		if pos, ok := directColPos(l, t, at); ok && fixedExprs(at, rt) {
+		if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
 			return extractCompareLeaf(pos, x.Op, rt, bmCols, hasBM, pkKey)
 		}
-		if pos, ok := directColPos(rt, t, at); ok && fixedExprs(at, l) {
+		if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
 			return extractCompareLeaf(pos, op, l, bmCols, hasBM, pkKey)
+		}
+		if pos, ab, ok := arithBound(x, t, at); ok && !exact {
+			return extractArithLeaf(pos, ab, bmCols, hasBM, pkKey)
 		}
 		if l.LinkCol != nil && l.LinkCol.RelOffset == at.Offset && fixedExprs(at, rt) {
 			return extractLinkCompare(l.LinkCol, x.Op, rt, t, bmCols, hasBM, pkKey, exact)
@@ -1389,11 +1410,11 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		return nil
 
 	case bind.FormBetween:
+		if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
+			return extractBetweenLeaf(pos, x.Args[1], x.Args[2], bmCols, hasBM, pkKey, exact)
+		}
 		if !fixedExprs(at, x.Args[1:]...) {
 			return nil
-		}
-		if pos, ok := directColPos(x.Args[0], t, at); ok {
-			return extractBetweenLeaf(pos, x.Args[1], x.Args[2], bmCols, hasBM, pkKey, exact)
 		}
 		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
 			return extractLinkBetween(lc, x.Args[1], x.Args[2], t, bmCols, hasBM, pkKey, exact)
@@ -1401,11 +1422,11 @@ func extractBitmapExpr(x *bind.Expr, t *bind.Table, at Place, bmCols map[int]bit
 		return nil
 
 	case bind.FormIn:
+		if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
+			return extractInLeaf(pos, x.Args[1:], bmCols, hasBM, pkKey)
+		}
 		if !fixedExprs(at, x.Args[1:]...) {
 			return nil
-		}
-		if pos, ok := directColPos(x.Args[0], t, at); ok {
-			return extractInLeaf(pos, x.Args[1:], bmCols, hasBM, pkKey)
 		}
 		if lc := x.Args[0].LinkCol; lc != nil && lc.RelOffset == at.Offset {
 			return extractLinkIn(lc, x.Args[1:], t, bmCols, hasBM, pkKey, exact)
@@ -1510,6 +1531,23 @@ func extractCompareLeaf(pos int, colOp syntax.BinaryOp, val *bind.Expr, bmCols m
 		return &BitmapExpr{
 			Kind:        BitmapPK,
 			PKRange:     Range{Key: pkKey.key, Columns: []Column{col}},
+			PKRangeCols: 1,
+		}
+	}
+	return nil
+}
+
+// extractArithLeaf returns the leaf of the comparison of arithmetic ab on
+// the column pos: a BitmapRange of its index, or a BitmapPK when it is the
+// first column of the primary key of a table with bitmap indexes.
+func extractArithLeaf(pos int, ab *ArithBound, bmCols map[int]bitmapCol, hasBM bool, pkKey keyDef) *BitmapExpr {
+	if bm, ok := bmCols[pos]; ok && !bm.isArray {
+		return &BitmapExpr{Kind: BitmapRange, Key: bm.key, Pos: pos, Arith: []*ArithBound{ab}}
+	}
+	if hasBM && len(pkKey.columns) > 0 && pos == pkKey.columns[0].pos {
+		return &BitmapExpr{
+			Kind:        BitmapPK,
+			PKRange:     Range{Key: pkKey.key, Columns: []Column{{Arith: []*ArithBound{ab}}}},
 			PKRangeCols: 1,
 		}
 	}
@@ -2005,11 +2043,13 @@ func mergeRangeChildren(children []*BitmapExpr) []*BitmapExpr {
 			if prev, ok := byKey[ch.Key]; ok {
 				prev.Lower = append(prev.Lower, ch.Lower...)
 				prev.Upper = append(prev.Upper, ch.Upper...)
+				prev.Arith = append(prev.Arith, ch.Arith...)
 				continue
 			}
 			cp := *ch
 			cp.Lower = slices.Clone(ch.Lower)
 			cp.Upper = slices.Clone(ch.Upper)
+			cp.Arith = slices.Clone(ch.Arith)
 			byKey[ch.Key] = &cp
 			out = append(out, &cp)
 		case BitmapLink:
@@ -2089,12 +2129,12 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 	for _, x := range conds {
 		switch x.Form {
 		case bind.FormBetween:
-			if pos, ok := directColPos(x.Args[0], t, at); ok && fixedExprs(at, x.Args[1:]...) {
+			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
 				compare(pos, syntax.OpGe, x.Args[1])
 				compare(pos, syntax.OpLe, x.Args[2])
 			}
 		case bind.FormIn:
-			if pos, ok := directColPos(x.Args[0], t, at); ok && fixedExprs(at, x.Args[1:]...) {
+			if pos, ok := directColPos(x.Args[0], t, at); ok && boundExprs(t, at, x.Args[1:]...) {
 				col := on(pos)
 				col.Equal = append(col.Equal, x.Args[1:])
 			}
@@ -2114,10 +2154,13 @@ func conditionsOf(conds []*bind.Expr, t *bind.Table, at Place) conditions {
 				continue
 			}
 			l, rt := x.Args[0], x.Args[1]
-			if pos, ok := directColPos(l, t, at); ok && fixedExprs(at, rt) {
+			if pos, ok := directColPos(l, t, at); ok && boundExprs(t, at, rt) {
 				compare(pos, x.Op, rt)
-			} else if pos, ok := directColPos(rt, t, at); ok && fixedExprs(at, l) {
+			} else if pos, ok := directColPos(rt, t, at); ok && boundExprs(t, at, l) {
 				compare(pos, op, l)
+			} else if pos, ab, ok := arithBound(x, t, at); ok {
+				col := on(pos)
+				col.Arith = append(col.Arith, ab)
 			}
 		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot,
 			bind.FormHas, bind.FormHasAny, bind.FormHasAll, bind.FormOptional:

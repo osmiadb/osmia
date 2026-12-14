@@ -595,8 +595,8 @@ func TestMultiViewEquivalence(t *testing.T) {
 		t.Errorf("shard_2 scansCalled = %d, want 3 (1 table scan + 2 O(1) REF hops)", got)
 	}
 	for _, sid := range []string{"shard_1", "shard_3", "shard_4", "shard_5", "shard_6", "shard_7", "shard_8"} {
-		if got := e.router.byID[sid].scansCalled.Load(); got != 1 {
-			t.Errorf("%s scansCalled = %d, want 1 (table scan only, 0 REF hop scans)", sid, got)
+		if got := e.router.byID[sid].scansCalled.Load(); got != 0 {
+			t.Errorf("%s scansCalled = %d, want 0: u.tn = $p2 reads the rows of targetTn alone, and the REF hops read its shard", sid, got)
 		}
 	}
 

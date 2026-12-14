@@ -125,6 +125,32 @@ type Expr struct {
 	// negates the condition whose negation it is, or nil.
 	call    *callApply
 	negates *negation
+	// operands holds the operands that newExpr took, and additive the
+	// operator and the operands of a one-step chain of + or -.
+	operands []*Expr
+	additive *additive
+}
+
+// additive is a chain of one + or one -: x op y.
+type additive struct {
+	op   syntax.BinaryOp
+	x, y *Expr
+}
+
+// Operands returns the operands of x: the expressions whose values the
+// evaluation of x takes, when the evaluation reads the row of its query
+// level only through them. A column alone has none, and neither has an
+// expression that runs a subquery, which reads the row through the
+// subquery too.
+func (x *Expr) Operands() []*Expr { return x.operands }
+
+// Additive returns the operator and the operands of x when x is a chain of
+// one arithmetic step, a + b or a - b. ok is false for another expression.
+func (x *Expr) Additive() (op syntax.BinaryOp, a, b *Expr, ok bool) {
+	if x.additive == nil {
+		return 0, nil, nil, false
+	}
+	return x.additive.op, x.additive.x, x.additive.y, true
 }
 
 // callApply is the call of a scalar function: its arguments, and the
@@ -213,7 +239,7 @@ func (x *Expr) Stored(slot int) *Expr {
 // Volatile when an operand is. Every expression that is not a column alone
 // comes from newExpr, so that it has the properties of its operands.
 func newExpr(typ types.Type, eval evalFunc, xs ...*Expr) *Expr {
-	x := &Expr{typ: typ, eval: eval, Slot: -1, OuterSlot: -1}
+	x := &Expr{typ: typ, eval: eval, Slot: -1, OuterSlot: -1, operands: xs}
 	for _, y := range xs {
 		x.Deps = x.Deps.and(y.Deps)
 		x.Volatile = x.Volatile || y.Volatile

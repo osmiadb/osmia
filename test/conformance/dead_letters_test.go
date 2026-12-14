@@ -347,6 +347,7 @@ func TestDeadLettersPaginationGoesOnAfterItsBoundaryEventIsGone(t *testing.T) {
 		if got := rowStrings(next.GetRows(), 0); !slices.Equal(got, []string{"e3", "e4"}) {
 			t.Errorf("the page after the boundary that left the DLQ = %v, want e3 and e4", got)
 		}
+		dlqWalk(t, cl, "", "SELECT type FROM dead_letters(w) ORDER BY lower(type) DESC, _dead_lettered_at", 1).check(t, "Query in the order of an expression", []string{"e4", "e3"})
 	}))
 }
 

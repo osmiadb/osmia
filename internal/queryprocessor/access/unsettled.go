@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
@@ -88,8 +89,8 @@ type UnsettledOwner struct {
 	Stream catalog.ObjectID
 	// Queue is true for a Queue, which has only the band in the Stream.
 	Queue bool
-	// Cols are the columns of the EventSchema of the events.
-	Cols []catalog.Column
+	// Events is the EventSchema of the events.
+	Events *catalog.EventSchema
 }
 
 // bands returns the bands of the events of o.
@@ -270,6 +271,9 @@ func (p *unsettledPage) tenant(tx StreamReader, acct *account.Statement, o Unset
 		return nil
 	}
 	r := &unsettledReader{tx: tx, acct: acct, o: o, kt: kt, keys: keys, rng: rng}
+	if r.tenantPos, r.tenantValue, err = o.tenantColumn(kt); err != nil {
+		return err
+	}
 	groups, err := r.groups(opts)
 	if err != nil {
 		return err
@@ -347,6 +351,11 @@ type unsettledReader struct {
 	kt   keyspace.Tenant
 	keys keyspace.ConsumerTenantKeys
 	rng  UnsettledRange
+	// tenantPos is the position of the column of TENANT KEY in the columns
+	// of the events, and tenantValue its value in the events of kt. It is
+	// -1 when the events have no TENANT KEY or kt is no tenant.
+	tenantPos   int
+	tenantValue types.Value
 }
 
 // groups returns the cursors of the read of r, in groups: the read takes
@@ -643,12 +652,17 @@ func (r *unsettledReader) event(e *unsettledEntry) (ev unsettledEvent, ok bool, 
 }
 
 // orderValues returns the values of a row of the entry e that hold the
-// order of the read of r alone: _seq, and _due_at for a read by state. The
+// order of the read of r alone: _seq, _due_at for a read by state, and the
+// column of TENANT KEY, which has one value in the events of the read. The
 // other values are NULL. A page token after a row of an event that the
 // range does not take is built from them.
 func (r *unsettledReader) orderValues(e *unsettledEntry) ([]types.Value, error) {
-	values := make([]types.Value, len(catalog.UnsettledSystemColumns())+len(r.o.Cols))
+	base := len(catalog.UnsettledSystemColumns())
+	values := make([]types.Value, base+len(r.o.Events.Columns))
 	values[catalog.SeqColumn] = types.Uint64Value(e.seq)
+	if r.tenantPos >= 0 {
+		values[base+r.tenantPos] = r.tenantValue
+	}
 	if r.rng.Index == UnsettledByState {
 		due, ok := timeval.TimestampFromMicros(e.due)
 		if !ok {
@@ -657,6 +671,28 @@ func (r *unsettledReader) orderValues(e *unsettledEntry) ([]types.Value, error) 
 		values[catalog.UnsettledDueAtColumn] = types.TimestampValue(due)
 	}
 	return values, nil
+}
+
+// tenantColumn returns the position in the columns of the events of o of
+// the column of TENANT KEY, and its value in the events of the tenant kt.
+// The position is -1 when the events have no TENANT KEY, or kt is no
+// tenant.
+func (o UnsettledOwner) tenantColumn(kt keyspace.Tenant) (int, types.Value, error) {
+	id, ok := kt.ID()
+	if !ok || !o.Events.HasTenant() {
+		return -1, types.Value{}, nil
+	}
+	pos, found := o.Events.ColumnIndex(o.Events.TenantColumn)
+	if !found {
+		return 0, types.Value{}, fmt.Errorf("the events of the consumer %d have the tenant column ID %d, which is no column of the events", o.ID, o.Events.TenantColumn)
+	}
+	c := o.Events.Columns[pos]
+	k, err := tenant.Parse(kt.TypeID(), id, "the tenant of a key of the unsettled events")
+	v, ok := k.Value(c.Type.ValueType().Kind())
+	if err != nil || !ok {
+		return 0, types.Value{}, fmt.Errorf("the tenant of a key of the unsettled events of the consumer %d is no value of the tenant column %q of the type %s", o.ID, c.Name, c.Type)
+	}
+	return pos, v, nil
 }
 
 // values reads the bytes of the event ev of the entry e, and returns its
@@ -677,7 +713,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	se.Seq, se.EmittedAt, se.VisibleAt = ev.event.Seq, ev.event.EmittedAt, ev.event.VisibleAt
 	if !ev.inProcess {
 		p := ev.pending
-		return EventValues(se, r.o.Cols,
+		return EventValues(se, r.o.Events.Columns,
 			types.StringValue(StatePending),
 			types.Null(),
 			types.Null(),
@@ -700,7 +736,7 @@ func (r *unsettledReader) values(e *unsettledEntry, ev unsettledEvent) ([]types.
 	if !ok {
 		return nil, fmt.Errorf("the event %d is due at %d microseconds, outside the range of TIMESTAMP", e.seq, f.DueAt)
 	}
-	return EventValues(se, r.o.Cols,
+	return EventValues(se, r.o.Events.Columns,
 		types.StringValue(name),
 		types.TimestampValue(delivered),
 		types.TimestampValue(due),

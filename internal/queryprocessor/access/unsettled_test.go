@@ -139,7 +139,7 @@ func newUnsettledTxn(t *testing.T, es []modelEvent, kts ...keyspace.Tenant) (noR
 	for i, kt := range kts {
 		putUnsettled(t, tx, kt, i, 1000*uint64(i+1), es)
 	}
-	return noReadTxn{streamMemTxn: tx, t: t}, UnsettledOwner{ID: unsettledConsumerID, Stream: pageStreamID, Cols: testEvents.Columns}
+	return noReadTxn{streamMemTxn: tx, t: t}, UnsettledOwner{ID: unsettledConsumerID, Stream: pageStreamID, Events: testEvents}
 }
 
 // want returns the events of es that the range rng takes, in the order of
@@ -346,7 +346,7 @@ func TestScanUnsettledOfEveryTenantReadsEachTenant(t *testing.T) {
 	putUnsettled(t, tx, beta, 1, 2000, es)
 	putUnsettled(t, tx, keyspace.NoTenant(), 2, 3000, es)
 	putUnsettled(t, tx, acme, 0, 1000, es)
-	o := UnsettledOwner{ID: unsettledConsumerID, Stream: pageStreamID, Cols: testEvents.Columns}
+	o := UnsettledOwner{ID: unsettledConsumerID, Stream: pageStreamID, Events: testEvents}
 	read := func(o UnsettledOwner) []string {
 		var got []string
 		if _, err := ScanUnsettled(noReadTxn{streamMemTxn: tx, t: t}, pageStatement(t), o, true, keyspace.Tenant{}, UnsettledRange{AllStates: true}, UnsettledPageOptions{}, func(v []types.Value, _ int) (PageAction, error) {
@@ -413,12 +413,15 @@ func filteredModel(n uint64, state func(seq uint64) keyspace.ConsumerDeliverySta
 // The scan bound of a page counts the entries of the index that the range
 // does not take, too, so a long run of them ends a page that is cut off,
 // with no row. The last scanned row of the page holds the order of the
-// entry that the page read last, and the next page goes on after it. The
-// pages give the events of the range once each, in order, forward and
-// backward: in process among events that wait for a delivery by seq, and
-// before a lower bound of seq by due_at.
+// entry that the page read last, and the value of the column of TENANT
+// KEY, and the next page goes on after it. The pages give the events of the
+// range once each, in order, forward and backward: in process among events
+// that wait for a delivery by seq, and before a lower bound of seq by
+// due_at.
 func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 	kt := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	tenantEvents := *testEvents
+	tenantEvents.TenantColumn, tenantEvents.TenantType = testEvents.Columns[0].ID, typestest.TenantTypeID
 	inflight := map[uint64]bool{1: true, 2: true, 150: true, 299: true, 300: true}
 	for _, c := range []struct {
 		what string
@@ -435,6 +438,7 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 			UnsettledRange{Index: UnsettledByState, States: []keyspace.ConsumerDeliveryState{keyspace.StateDeferred}, HasSeqLower: true, SeqLower: 290}},
 	} {
 		tx, o := newUnsettledTxn(t, c.es, kt)
+		o.Events = &tenantEvents
 		// The limits end the pages at many places of the runs.
 		for limit := int64(400); limit < 1400; limit += 37 {
 			for _, reverse := range []bool{false, true} {
@@ -472,6 +476,9 @@ func TestScanUnsettledCountsTheEntriesThatTheRangeDoesNotTake(t *testing.T) {
 						last = res.LastScannedRow
 						if n == 0 {
 							emptyCutOff++
+							if v := last[len(catalog.UnsettledSystemColumns())]; v.Kind() != types.String || v.AsString() != "acme" {
+								t.Fatalf("%s, the limit %d, reverse %v: the last scanned row of a page with no row has the tenant %v, want acme", c.what, limit, reverse, v)
+							}
 						}
 					}
 					opts.HasBoundary, opts.BoundarySeq = true, last[catalog.SeqColumn].AsUint64()

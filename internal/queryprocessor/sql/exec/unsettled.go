@@ -39,7 +39,7 @@ func (r *run) unsettledScan(n *plan.UnsettledScan, env *bind.Env, left []types.V
 // the scan n reads.
 func unsettledOwner(n *plan.UnsettledScan) access.UnsettledOwner {
 	s := n.Source
-	return access.UnsettledOwner{ID: s.ID, Stream: s.Stream, Queue: s.Kind == catalog.KindQueue, Cols: s.Events.Columns}
+	return access.UnsettledOwner{ID: s.ID, Stream: s.Stream, Queue: s.Kind == catalog.KindQueue, Events: s.Events}
 }
 
 // unsettledStates are the values of _state of the unsettled events.

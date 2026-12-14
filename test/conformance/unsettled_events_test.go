@@ -398,6 +398,8 @@ func TestExplainShowsTheReadOfUnsettledEvents(t *testing.T) {
 			{"SELECT type FROM unsettled_events(w) ORDER BY _seq", "EVENT_SEQ", nil, true},
 			{"SELECT type FROM unsettled_events(w) ORDER BY _seq DESC", "EVENT_SEQ", nil, true},
 			{"SELECT type FROM unsettled_events(w) ORDER BY type", "EVENT_SEQ", nil, false},
+			{"SELECT type FROM unsettled_events(w) ORDER BY lower(type), _seq", "EVENT_SEQ", nil, false},
+			{"SELECT type FROM unsettled_events(w) ORDER BY -CAST(_deliver_count AS INT64), _seq DESC", "EVENT_SEQ", nil, false},
 			{"SELECT type FROM unsettled_events(w) ORDER BY _due_at", "EVENT_SEQ", nil, false},
 			{"SELECT type FROM unsettled_events(w) WHERE _ordering_key = 'k' ORDER BY _seq DESC", "ORDERING_KEY", []string{"_ordering_key"}, true},
 			{"SELECT type FROM unsettled_events(w) WHERE _ordering_key IN ('k', 'j') ORDER BY _seq", "ORDERING_KEY", []string{"_ordering_key"}, false},
@@ -543,6 +545,8 @@ func TestUnsettledEventsPagesGoOnPastTheEventsThatWhereDrops(t *testing.T) {
 			{"SELECT type FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq", []string{"e001", "e003"}},
 			{"SELECT type FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq DESC", []string{"e003", "e001"}},
 			{"SELECT type FROM unsettled_events(w) WHERE _state = 'INFLIGHT' AND type <> 'e001' ORDER BY _seq", []string{"e003"}},
+			{"SELECT type FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY lower(type) DESC, _seq", []string{"e003", "e001"}},
+			{"SELECT type FROM unsettled_events(w) WHERE _state != 'PENDING' ORDER BY type || '' DESC, _due_at", []string{"e003", "e002", "e001"}},
 			{"SELECT type FROM unsettled_events(w) WHERE _state != 'PENDING' AND _seq >= 2 ORDER BY _due_at", []string{"e002", "e003"}},
 			{"SELECT type FROM unsettled_events(w) WHERE _state != 'PENDING' AND _seq >= 2 ORDER BY _due_at DESC", []string{"e003", "e002"}},
 		} {

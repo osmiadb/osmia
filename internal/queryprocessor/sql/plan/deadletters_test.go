@@ -311,3 +311,43 @@ func TestAReadOfTheDLQNarrowsByItsKeys(t *testing.T) {
 		}
 	}
 }
+
+// An item of ORDER BY that is an expression has no slot, and neither has
+// the column of TENANT KEY of events with no TENANT KEY. A paginated SELECT
+// of the events of a Stream, of scheduled_events(), of dead_letters(), and
+// of unsettled_events() keeps such an item in its order: over events with
+// no TENANT KEY, the item orders the rows, so the read takes every event
+// and does not read in the order of its keys. Without the item, the same
+// ORDER BY reads in the order of the keys.
+func TestAnExpressionInOrderByOfEventsWithNoTenantOrdersTheRows(t *testing.T) {
+	for _, c := range []struct {
+		sql   string
+		order KeyOrder
+	}{
+		{"SELECT typ FROM gev ORDER BY _seq", ForwardKeyOrder},
+		{"SELECT typ FROM gev ORDER BY lower(typ), _seq", NoKeyOrder},
+		{"SELECT typ FROM gev ORDER BY lower(typ) DESC", NoKeyOrder},
+		{"SELECT typ FROM scheduled_events(gev) ORDER BY _visible_at", ForwardKeyOrder},
+		{"SELECT typ FROM scheduled_events(gev) ORDER BY lower(typ), _visible_at", NoKeyOrder},
+		{"SELECT typ FROM dead_letters(gw) ORDER BY _dead_lettered_at DESC", ReverseKeyOrder},
+		{"SELECT typ FROM dead_letters(gw) ORDER BY lower(typ) DESC, _dead_lettered_at DESC", NoKeyOrder},
+		{"SELECT typ FROM unsettled_events(gw) ORDER BY _seq", ForwardKeyOrder},
+		{"SELECT typ FROM unsettled_events(gw) ORDER BY lower(typ), _seq", NoKeyOrder},
+		{"SELECT typ FROM unsettled_events(gw) ORDER BY typ || 'x' DESC, _seq DESC", NoKeyOrder},
+		{"SELECT typ FROM unsettled_events(gw) WHERE _state != 'PENDING' ORDER BY _due_at", ForwardKeyOrder},
+		{"SELECT typ FROM unsettled_events(gw) WHERE _state != 'PENDING' ORDER BY lower(typ), _due_at", NoKeyOrder},
+	} {
+		p, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", c.sql, perr)
+		}
+		cat := newOneConsumer()
+		s, err := bind.Bind(p, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Query: true, ReadOnly: true, Paginated: true})
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		if got := Build(s.Statement).(*Select).Page.KeyOrder; got != c.order {
+			t.Errorf("%s: the page reads in the order %d, want %d", c.sql, got, c.order)
+		}
+	}
+}

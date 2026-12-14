@@ -256,13 +256,7 @@ func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPa
 // only when the other items are the items of the key of the index, in one
 // direction.
 func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
-	tenant := tenantSlot(p.Scan.Stream.Events, p.Scan.base())
-	var keys []bind.SortKey
-	for _, k := range order {
-		if k.Value.Slot != tenant {
-			keys = append(keys, k)
-		}
-	}
+	keys := orderBesideTenant(order, p.Scan.Stream.Events, p.Scan.base())
 	index := []int{catalog.SeqColumn}
 	if p.Scan.Scheduled {
 		index = []int{catalog.VisibleAtColumn, catalog.SeqColumn}

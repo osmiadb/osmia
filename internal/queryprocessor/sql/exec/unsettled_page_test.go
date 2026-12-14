@@ -14,6 +14,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // unsettledPageTxn is a pageTestTxn with the state of the Consumer public.w
@@ -27,11 +28,23 @@ func (m *unsettledPageTxn) StreamEventAt(_ logentry.StreamID, _ []byte, pos uint
 	return m.events[pos], nil
 }
 
+// newTenantEventsCatalog returns the eventsCatalog of a Stream whose
+// events have the column tn of TENANT KEY after their other columns.
+func newTenantEventsCatalog(t *testing.T) eventsCatalog {
+	t.Helper()
+	c := newEventsCatalog(t, catalog.KindStream)
+	e := &c.events.(*catalog.Stream).Schema
+	e.MaxColumnID++
+	e.Columns = append(slices.Clip(e.Columns), catalog.Column{ID: e.MaxColumnID, Name: "tn", Type: typestest.Tenant(types.Of(types.String))})
+	e.TenantColumn, e.TenantType = e.MaxColumnID, typestest.TenantTypeID
+	return c
+}
+
 // newUnsettledPageTxn returns a transaction with the events 1 to n of the
-// Consumer public.w of c, each in process in the state state(seq) due at
-// due(seq), or waiting for a delivery when state(seq) is 0. The column k of
-// each event is its seq.
-func newUnsettledPageTxn(t *testing.T, c eventsCatalog, n uint64, state func(seq uint64) keyspace.ConsumerDeliveryState, due func(seq uint64) int64) *unsettledPageTxn {
+// Consumer public.w of c of the tenant kt, each in process in the state
+// state(seq) due at due(seq), or waiting for a delivery when state(seq) is
+// 0. The column k of each event is its seq.
+func newUnsettledPageTxn(t *testing.T, c eventsCatalog, kt keyspace.Tenant, n uint64, state func(seq uint64) keyspace.ConsumerDeliveryState, due func(seq uint64) int64) *unsettledPageTxn {
 	t.Helper()
 	tx := &unsettledPageTxn{pageTestTxn: newPageTestTxn(c), events: map[uint64][]byte{}}
 	put := func(key []byte, err error, value []byte) {
@@ -41,15 +54,20 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, n uint64, state func(seq
 		}
 		tx.Put(key, value)
 	}
-	id, kt, b := uint64(c.consumer.ID), keyspace.NoTenant(), keyspace.BandInStream
-	cols := c.events.(*catalog.Stream).Schema.Columns
+	id, b := uint64(c.consumer.ID), keyspace.BandInStream
+	e := c.events.(*catalog.Stream).Schema
+	tid, hasTenant := kt.ID()
 	for seq := uint64(1); seq <= n; seq++ {
-		payload, err := access.EncodeEventColumns(cols, []types.Value{types.Int64Value(int64(seq)), types.StringValue("x"), types.Null(), types.Int64Value(int64(seq) * 10), types.Null()})
+		values := []types.Value{types.Int64Value(int64(seq)), types.StringValue("x"), types.Null(), types.Int64Value(int64(seq) * 10), types.Null()}
+		if e.HasTenant() {
+			values = append(values, types.StringValue(tid))
+		}
+		payload, err := access.EncodeEventColumns(e.Columns, values)
 		if err != nil {
 			t.Fatal(err)
 		}
 		eventID := [16]byte{14: byte(seq >> 8), 15: byte(seq)}
-		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, Payload: payload})
+		data, err := logentry.EncodeStreamEvent(logentry.StreamEvent{EventID: eventID, Seq: seq, EmittedAt: 1, VisibleAt: 1, HasTenant: hasTenant, TenantTypeID: kt.TypeID(), Tenant: tid, Payload: payload})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -73,14 +91,15 @@ func newUnsettledPageTxn(t *testing.T, c eventsCatalog, n uint64, state func(seq
 	return tx
 }
 
-// compileUnsettledPage builds the paginated SELECT sql of a Query on c.
-func compileUnsettledPage(t *testing.T, c eventsCatalog, sql string) (plan.Plan, [32]byte) {
+// compileUnsettledPage builds the paginated SELECT sql of a Query on c with
+// the tenant ID tn.
+func compileUnsettledPage(t *testing.T, c eventsCatalog, tn tenant.Key, sql string) (plan.Plan, [32]byte) {
 	t.Helper()
 	parsed, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	bound, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Query: true, Paginated: true, ReadOnly: true})
+	bound, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn, Query: true, Paginated: true, ReadOnly: true})
 	if err != nil {
 		t.Fatalf("bind %q: %v", sql, err)
 	}
@@ -88,7 +107,7 @@ func compileUnsettledPage(t *testing.T, c eventsCatalog, sql string) (plan.Plan,
 	if s, ok := p.(*plan.Select); !ok || s.Page == nil || s.Page.Unsettled == nil || s.Page.KeyOrder == plan.NoKeyOrder {
 		t.Fatalf("the plan of %q reads no page of the unsettled events in the order of the keys", sql)
 	}
-	return p, QueryFingerprint(sql, parsed, nil, tenant.Key{})
+	return p, QueryFingerprint(sql, parsed, nil, tn)
 }
 
 // A page of unsettled_events() in the order of the keys ends at its scan
@@ -97,17 +116,19 @@ func compileUnsettledPage(t *testing.T, c eventsCatalog, sql string) (plan.Plan,
 // there forward with next_page_token, and back with prev_page_token, and
 // give the rows once each, in order: in the order of _seq over events that
 // wait for a delivery, and in the order of _due_at over events before a
-// lower bound of _seq.
+// lower bound of _seq. So do the pages of the events of a tenant whose
+// ORDER BY has the column of TENANT KEY, whose page token holds its value.
 func TestUnsettledPagesGoOnFromTheLastEventThatTheyRead(t *testing.T) {
-	c := newEventsCatalog(t, catalog.KindStream)
 	inflight := map[uint64]bool{1: true, 2: true, 150: true, 299: true, 300: true}
-	bySeq := newUnsettledPageTxn(t, c, 300, func(seq uint64) keyspace.ConsumerDeliveryState {
+	byState := func(seq uint64) keyspace.ConsumerDeliveryState {
 		if inflight[seq] {
 			return keyspace.StateDelivering
 		}
 		return 0
-	}, func(seq uint64) int64 { return 1000 + int64(seq%7) })
-	byDue := newUnsettledPageTxn(t, c, 300, func(uint64) keyspace.ConsumerDeliveryState { return keyspace.StateDeferred }, func(seq uint64) int64 { return 1000 + int64(seq%5) })
+	}
+	deferred := func(uint64) keyspace.ConsumerDeliveryState { return keyspace.StateDeferred }
+	bySeqDue := func(seq uint64) int64 { return 1000 + int64(seq%7) }
+	byDueDue := func(seq uint64) int64 { return 1000 + int64(seq%5) }
 	var dueWant, dueBack []int64
 	for d := int64(0); d < 5; d++ {
 		for seq := int64(290); seq <= 300; seq++ {
@@ -118,33 +139,59 @@ func TestUnsettledPagesGoOnFromTheLastEventThatTheyRead(t *testing.T) {
 	}
 	dueBack = slices.Clone(dueWant)
 	slices.Reverse(dueBack)
-	for _, q := range []struct {
-		tx   *unsettledPageTxn
-		sql  string
-		want []int64
+	tn, err := tenant.Parse(typestest.TenantTypeID, "acme", "the tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	global, tenanted := newEventsCatalog(t, catalog.KindStream), newTenantEventsCatalog(t)
+	acme := keyspace.ForTenant(typestest.TenantTypeID, "acme")
+	for _, s := range []struct {
+		c            eventsCatalog
+		tn           tenant.Key
+		bySeq, byDue *unsettledPageTxn
+		queries      []string
 	}{
-		{bySeq, "SELECT k FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq", []int64{1, 2, 150, 299, 300}},
-		{bySeq, "SELECT k FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq DESC", []int64{300, 299, 150, 2, 1}},
-		{byDue, "SELECT k FROM unsettled_events(w) WHERE _state = 'DEFERRED' AND _seq >= 290 ORDER BY _due_at", dueWant},
-		{byDue, "SELECT k FROM unsettled_events(w) WHERE _state = 'DEFERRED' AND _seq >= 290 ORDER BY _due_at DESC", dueBack},
+		{global, tenant.Key{}, newUnsettledPageTxn(t, global, keyspace.NoTenant(), 300, byState, bySeqDue), newUnsettledPageTxn(t, global, keyspace.NoTenant(), 300, deferred, byDueDue), []string{
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq",
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY _seq DESC",
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'DEFERRED' AND _seq >= 290 ORDER BY _due_at",
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'DEFERRED' AND _seq >= 290 ORDER BY _due_at DESC",
+		}},
+		{tenanted, tn, newUnsettledPageTxn(t, tenanted, acme, 300, byState, bySeqDue), newUnsettledPageTxn(t, tenanted, acme, 300, deferred, byDueDue), []string{
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY tn, _seq",
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'INFLIGHT' ORDER BY tn DESC, _seq DESC",
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'DEFERRED' AND _seq >= 290 ORDER BY tn, _due_at",
+			"SELECT k FROM unsettled_events(w) WHERE _state = 'DEFERRED' AND _seq >= 290 ORDER BY _due_at DESC, tn DESC",
+		}},
 	} {
-		p, fp := compileUnsettledPage(t, c, q.sql)
-		// The limits end the pages at many places of the runs.
-		for limit := int64(300); limit < 1300; limit += 37 {
-			checkUnsettledPages(t, q.tx, p, fp, q.sql, limit, q.want)
+		for i, sql := range s.queries {
+			tx, want := s.bySeq, []int64{1, 2, 150, 299, 300}
+			switch i {
+			case 1:
+				want = []int64{300, 299, 150, 2, 1}
+			case 2:
+				tx, want = s.byDue, dueWant
+			case 3:
+				tx, want = s.byDue, dueBack
+			}
+			p, fp := compileUnsettledPage(t, s.c, s.tn, sql)
+			// The limits end the pages at many places of the runs.
+			for limit := int64(300); limit < 1300; limit += 37 {
+				checkUnsettledPages(t, tx, p, fp, s.tn, sql, limit, want)
+			}
 		}
 	}
 }
 
-// checkUnsettledPages walks the pages of the plan p of sql on tx with the
-// scan bound limit, forward and then back, and fails the test unless they
+// checkUnsettledPages walks the pages of the plan p of sql with the tenant
+// ID tn on tx with the scan bound limit, forward and then back, and fails the test unless they
 // give want, and one of them ends at the bound with no row.
-func checkUnsettledPages(t *testing.T, tx *unsettledPageTxn, p plan.Plan, fp [32]byte, sql string, limit int64, want []int64) {
+func checkUnsettledPages(t *testing.T, tx *unsettledPageTxn, p plan.Plan, fp [32]byte, tn tenant.Key, sql string, limit int64, want []int64) {
 	t.Helper()
 	empty := 0
 	page := func(tok string) Result {
 		t.Helper()
-		acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+		acct := account.NewRequest(t.Context(), tn, account.User).Transaction(func() error { return nil }).Statement()
 		res, err := ExecutePage(tx, acct, p, nil, &pageTestLeader{}, PageRequest{Size: 2, Token: tok, Fingerprint: fp, ScanLimit: limit})
 		if err != nil {
 			t.Fatalf("a page of %s: %v", sql, err)

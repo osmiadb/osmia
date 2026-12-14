@@ -284,13 +284,7 @@ func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
 // _due_at and then _seq, in one direction.
 func (p *UnsettledPage) keyOrder(order []bind.SortKey) KeyOrder {
 	k := p.Scan.Keys
-	tenant := tenantSlot(p.Scan.Source.Events, len(catalog.UnsettledSystemColumns()))
-	var keys []bind.SortKey
-	for _, o := range order {
-		if o.Value.Slot != tenant {
-			keys = append(keys, o)
-		}
-	}
+	keys := orderBesideTenant(order, p.Scan.Source.Events, len(catalog.UnsettledSystemColumns()))
 	var index []int
 	switch {
 	case len(keys) == 1 && (k.KeyType != catalog.KeyTypeOrderingKey || len(k.OrderingKeys.Values) == 1):

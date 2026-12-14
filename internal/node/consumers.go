@@ -533,9 +533,9 @@ type Delivered struct {
 // tenant; with the zero Key, the events of every shard. The shards first
 // catch up with the catalog of Meta, and at least with the catalog version
 // minCatalog. It fails with OBJECT_NOT_FOUND when no Consumer or Queue has
-// the name, with INVALID_REQUEST when the tenant is not in the partition of
-// its events, and with LEADER_UNAVAILABLE when the node does not lead every
-// shard.
+// the name, with INVALID_REQUEST when tn is a tenant that is not in the
+// partition of its events, and with LEADER_UNAVAILABLE when the node does not
+// lead every shard.
 func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog logentry.LSN) (*Worker, error) {
 	if n.leader == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
@@ -547,8 +547,10 @@ func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCat
 	if err != nil {
 		return nil, err
 	}
-	if err := t.checkPartition(tn, "SubscribeInit"); err != nil {
-		return nil, err
+	if _, has := tn.Get(); has {
+		if err := t.checkPartition(tn, "SubscribeInit"); err != nil {
+			return nil, err
+		}
 	}
 	shards, err := n.tenantShards(tn)
 	if err != nil {

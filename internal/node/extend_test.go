@@ -1,6 +1,7 @@
 package node
 
 import (
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/clock"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -199,6 +201,71 @@ func TestAWorkerOfOneTenantGetsTheEventsOfItsTenant(t *testing.T) {
 		all := deliverAll(t, n, "w", tenant.Key{}, 2)
 		if _, ok := all[second]; !ok {
 			t.Fatalf("the worker of every tenant got %v, want the events that the worker of %s left", all, first)
+		}
+	})
+}
+
+// tenantSchema returns the definition of the events of a target with
+// TENANT KEY of the tenant type testTenantType.
+func tenantSchema() catalog.EventSchema {
+	ws := types.NominalOf(types.NominalTarget{ID: testTenantType, Schema: catalog.PublicName, Name: "tk", IsTenant: true}, types.Of(types.String))
+	return catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "ws", Type: ws}}, MaxColumnID: 1, TenantColumn: 1, TenantType: testTenantType}
+}
+
+// otherShardTenants returns two tenants of testTenantType on two Data
+// Shards.
+func otherShardTenants(t *testing.T) (string, string) {
+	t.Helper()
+	sm := shardmap.Default()
+	first := "tenant-000"
+	for i := 1; i < 200; i++ {
+		tenant := fmt.Sprintf("tenant-%03d", i)
+		if sm.ShardForTenant(testTenantType, tenant) != sm.ShardForTenant(testTenantType, first) {
+			return first, tenant
+		}
+	}
+	t.Fatal("all the tenants are on one shard")
+	return "", ""
+}
+
+// A worker with no tenant on a Consumer of a Stream with TENANT KEY, and on
+// a Queue with TENANT KEY, gets the events of every tenant from every Data
+// Shard. A tenant of another tenant type fails with INVALID_REQUEST.
+func TestAWorkerWithNoTenantGetsTheEventsOfEveryTenant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		def := catalog.NewStream(0)
+		def.Schema = tenantSchema()
+		def.ID = createStream(t, n, "jobs", *def)
+		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		q := testQueueDef()
+		q.Schema = tenantSchema()
+		q.MaxInflight, q.MaxInflightPerTenant = 0, 16
+		q.ID = createQueue(t, n, "q", q)
+		first, second := otherShardTenants(t)
+		for i, tn := range []string{first, second} {
+			emitEvents(t, n, def.ID, *def, tn, 1)
+			sh := shardOf(n, tn)
+			commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
+				Stream: logentry.StreamID(q.ID), Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
+				Event: logentry.StreamEvent{EventID: [16]byte{0x0a, 15: byte(i)}, Type: "job", HasTenant: true, TenantTypeID: testTenantType, Tenant: tn},
+			}}})
+		}
+		other, err := tenant.Parse(testTenantType+1, first, "the tenant of the test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, target := range []string{"w", "q"} {
+			got := deliverAll(t, n, target, tenant.Key{}, 2)
+			if _, ok := got[first]; !ok {
+				t.Errorf("the worker of %s with no tenant got %v, want the events of %s and %s", target, got, first, second)
+			}
+			if _, ok := got[second]; !ok {
+				t.Errorf("the worker of %s with no tenant got %v, want the events of %s and %s", target, got, first, second)
+			}
+			if _, err := n.Subscribe(t.Context(), target, other, 0); !hasReasonOf(err, reasons.InvalidRequest) {
+				t.Errorf("a worker of %s for a tenant of another tenant type = %v, want INVALID_REQUEST", target, err)
+			}
 		}
 	})
 }

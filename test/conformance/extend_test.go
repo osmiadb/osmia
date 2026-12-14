@@ -99,15 +99,20 @@ func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 }
 
 // A stream of Consume with a tenant in SubscribeInit takes the events of
-// that tenant alone. The target of SubscribeInit is a Consumer or a Queue:
-// another name fails with OBJECT_NOT_FOUND. A tenant that is not in the
-// partition of the target fails with INVALID_REQUEST: a Queue with TENANT
-// KEY takes a tenant of its tenant type, and a global typed Queue none.
+// that tenant alone, and one with no tenant the events of every tenant. A
+// stream with no tenant opens also on a Consumer of a Stream with TENANT KEY
+// and on a Queue with TENANT KEY.
+// The target of SubscribeInit is a Consumer or a Queue: another name fails
+// with OBJECT_NOT_FOUND. A tenant that is not in the partition of the
+// target fails with INVALID_REQUEST: a target with TENANT KEY takes a
+// tenant of its tenant type, and a global typed target none.
 func TestASubscriptionOfOneTenantTakesTheEventsOfItsTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"),
-			sqlStep("CREATE QUEUE tq (ws tk_string, a INT64) TENANT KEY (ws)"), sqlStep("CREATE QUEUE gq (a INT64)"))
+			sqlStep("CREATE QUEUE tq (ws tk_string, a INT64) TENANT KEY (ws)"), sqlStep("CREATE QUEUE gq (a INT64)"),
+			sqlStep("CREATE STREAM ts (ws tk_string, a INT64) TENANT KEY (ws)"), sqlStep("CREATE CONSUMER tw ON ts"),
+			sqlStep("CREATE STREAM gs (a INT64)"), sqlStep("CREATE CONSUMER gw ON gs"))
 		cl.emitIn(t, "", emitStep("none"))
 		cl.emitIn(t, "beta", emitStep("beta"))
 		cl.emitIn(t, "acme", emitStep("acme1"), emitStep("acme2"))
@@ -129,13 +134,25 @@ func TestASubscriptionOfOneTenantTakesTheEventsOfItsTenant(t *testing.T) {
 		}{
 			{"jobs", "", "OBJECT_NOT_FOUND"},
 			{"missing", "acme", "OBJECT_NOT_FOUND"},
-			{"tq", "", "INVALID_REQUEST"},
 			{"tq", ofType("tk_int64", "1"), "INVALID_REQUEST"},
+			{"tw", ofType("tk_int64", "1"), "INVALID_REQUEST"},
 			{"gq", "acme", "INVALID_REQUEST"},
+			{"gw", "acme", "INVALID_REQUEST"},
 		} {
 			err := cl.consumeFor(t, tc.target, tc.tenant).end(t)
 			if got := outcomeOf(t, "Consume", nil, err); got.reason != tc.reason {
 				t.Errorf("Consume of %s with the tenant %q = %v, want %s", tc.target, tc.tenant, got, tc.reason)
+			}
+		}
+		for _, target := range []string{"tq", "tw"} {
+			every := cl.consume(t, target)
+			every.credit(t, 1)
+			every.quiet(t)
+			every.mu.Lock()
+			ended, err := every.ended, every.err
+			every.mu.Unlock()
+			if ended {
+				t.Errorf("Consume of %s with no tenant ended with %v, want the stream of every tenant", target, err)
 			}
 		}
 	}))

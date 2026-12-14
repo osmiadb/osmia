@@ -4,6 +4,10 @@ package statemachine_test
 
 import (
 	"errors"
+	"path"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -65,6 +69,47 @@ func TestTheDefectOfAViewThatHoldsNoFileIsSeen(t *testing.T) {
 	}
 	if fileExists(t, fsys, h) {
 		t.Error("with the defect, the file of the View stays after the durable drop")
+	}
+}
+
+// TestAPurgeKeepsTheFileOfItsTenantUntilThePurgeIsDurable purges the tenant
+// of a file of one tenant while the writes of the Table / State layer wait:
+// the file stays on the disk until the purge is durable. The delete of a
+// range of the purge freezes the memtable, so the stage of the flushes
+// starts a flush at once, and the wait holds that flush before it writes.
+func TestAPurgeKeepsTheFileOfItsTenantUntilThePurgeIsDurable(t *testing.T) {
+	var held atomic.Bool
+	gate := make(chan struct{})
+	fsys := vfs.NewFault(vfs.NewMem(), func(class vfs.Class, name string) error {
+		if held.Load() && class == vfs.ClassWrite && strings.HasPrefix(name, path.Join("state", "kv")+"/") {
+			<-gate
+		}
+		return nil
+	})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	c := newColModel(t, fsys)
+	// The cleanup lets the flush go before the Machine closes, as it runs
+	// before the cleanup of newColModel.
+	t.Cleanup(release)
+	c.put("b", 1, pks("r", 20)...)
+	c.seal("b")
+	h := c.parts()[0].Hash
+	held.Store(true)
+	c.purge("b")
+	if got := c.m.ColumnarParts(); len(got) != 0 {
+		t.Fatalf("after the purge the table has the files %v", got)
+	}
+	if !fileExists(t, fsys, h) {
+		t.Fatal("the file of b is gone before the batch that retired it is durable")
+	}
+	held.Store(false)
+	release()
+	if err := c.m.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(t, fsys, h) {
+		t.Error("the file of b stays after the purge is durable")
 	}
 }
 

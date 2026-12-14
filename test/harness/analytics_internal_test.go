@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"math"
 	"math/rand/v2"
 	"path/filepath"
@@ -515,6 +516,17 @@ func anGlobTable(t *testing.T) *catalog.Table {
 // at the times ats.
 func anModelRead(t *testing.T, sql string, params []Value, ns []int64, ats []int64) relation {
 	t.Helper()
+	rel, err := anModelRun(t, sql, params, ns, ats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rel
+}
+
+// anModelRun returns the rows that the model gives for the query sql, as
+// anModelRead does, and the error of the model.
+func anModelRun(t *testing.T, sql string, params []Value, ns []int64, ats []int64) (relation, error) {
+	t.Helper()
 	tbl := anGlobTable(t)
 	var rows []keyedRow
 	for i, n := range ns {
@@ -534,11 +546,23 @@ func anModelRead(t *testing.T, sql string, params []Value, ns []int64, ats []int
 	if err != nil {
 		t.Fatal(err)
 	}
-	rel, err := spec.run(newQueryRun(src, evaluator{params: params, ids: anyVolatile{}}))
-	if err != nil {
-		t.Fatal(err)
+	return spec.run(newQueryRun(src, evaluator{params: params, ids: anyVolatile{}}))
+}
+
+// A column that a statement names through the name of its table can be
+// missing at a state, as a column without that name can: ALTER TABLE adds and
+// drops it while the load reads it.
+func TestAnalyticsMissingQualifiedColumnIsAMissingName(t *testing.T) {
+	at := micros(t, "2026-01-01T00:00:00Z")
+	for _, sql := range []string{
+		"SELECT count(*) AS c, sum(e.cx) AS s FROM an_g AS e",
+		"SELECT count(*) AS c, sum(cx) AS s FROM an_g AS e",
+	} {
+		_, err := anModelRun(t, sql, nil, []int64{1, 2}, []int64{at, at})
+		if !missingName(err) || errors.Is(err, errNotRun) {
+			t.Errorf("%s on a table without cx: the model gives the error %v, want a missing name", sql, err)
+		}
 	}
-	return rel
 }
 
 // FILTER evaluates its condition first, and the argument only on the rows

@@ -1271,7 +1271,7 @@ const SceneCpartByteChanged = "cpart_byte_changed"
 // cpartStopWait is the longest time for which a life with a changed .cpart
 // file waits for the stop of the server after cpartTrigger, before it reads
 // every table.
-const cpartStopWait = 5 * time.Second
+const cpartStopWait = 2 * time.Second
 
 // cpartTrigger returns the batch of the life life with a changed .cpart file:
 // an UPDATE of a quarter of the rows of clGlob that changes no value, which

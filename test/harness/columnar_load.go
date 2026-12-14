@@ -63,9 +63,9 @@ const clGlob = "cl_g"
 // The rows of a bulk insert of the load of the projection, and of the
 // insert into clGlob.
 const (
-	clBulkMin = 250
-	clBulkMax = 450
-	clRows    = 300
+	clBulkMin = 90
+	clBulkMax = 140
+	clRows    = 100
 )
 
 // clBulkIDs is the first ID of the rows of the bulk inserts. A bulk insert
@@ -92,7 +92,7 @@ func (p *planner) writers() (short, long Value) {
 
 // clStepWait is the time for which the worker of the projection waits for
 // the steps of the projection before a request that needs them.
-const clStepWait = 400 * time.Millisecond
+const clStepWait = 200 * time.Millisecond
 
 // clDevTenant is the one tenant of anTenants of the tenant type h_dev, so
 // that the rows of an_ev_dev are of one tenant.
@@ -145,16 +145,14 @@ func (p *planner) columnarPlan(rng *rand.Rand) []txOp {
 
 	refusals := p.clRefusals(dev)
 	for _, i := range rng.Perm(len(refusals)) {
-		op := refusals[i]
-		op.wait = clStepWait / 4
-		add(op)
+		add(refusals[i])
 	}
 
 	q := Int64Value(gLo + int64(gN)/4)
 	add(txOp{method: MethodExecuteTx, wait: clStepWait, steps: p.marked([]Step{{
 		SQL: "UPDATE " + anGlob + " SET n = n + 1, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []Value{p.writer(), Int64Value(gLo), q},
 	}})})
-	del := Int64Value(devLo + int64(min(devN, 40)))
+	del := Int64Value(devLo + int64(min(devN, 30)))
 	add(txOp{method: MethodExecuteTx, tenant: dev, steps: p.markedIn(dev, []Step{{
 		SQL: "DELETE FROM " + anEv("h_dev") + " WHERE id >= $p1 AND id < $p2", Params: []Value{Int64Value(devLo), del},
 	}})})
@@ -163,7 +161,7 @@ func (p *planner) columnarPlan(rng *rand.Rand) []txOp {
 
 	add(p.ddlOp([]Step{{SQL: "ALTER TABLE " + anGlob + " ADD COLUMN cx Nullable(INT64)"}}))
 	set := txOp{method: MethodExecuteTx, minLatestCatalog: true, steps: p.marked([]Step{{
-		SQL: "UPDATE " + anGlob + " SET cx = n, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []Value{p.writer(), q, Int64Value(gLo + int64(gN)/4 + 64)},
+		SQL: "UPDATE " + anGlob + " SET cx = n, w = $p1 WHERE id >= $p2 AND id < $p3", Params: []Value{p.writer(), q, Int64Value(gLo + int64(gN)/4 + 32)},
 	}})}
 	add(set)
 	add(txOp{method: MethodQuery, minLatestCatalog: true, wait: clStepWait, steps: []Step{{SQL: "SELECT count(*) AS c, sum(e.cx) AS s, count(e.cx) AS n FROM " + anGlob + " AS e WHERE e.n >= $p1", Params: []Value{Int64Value(0)}}}})

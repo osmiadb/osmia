@@ -255,6 +255,70 @@ func TestANamedEventIsUniqueAmongTheScheduledEvents(t *testing.T) {
 	})
 }
 
+// A NULL name, from NAMED NULL, a parameter, or a row of EMIT ... FROM,
+// gives an event without a name, and ON CONFLICT does not act on it: an
+// EMIT with ON CONFLICT IGNORE emits the event as a scheduled event without
+// a name, in a Stream and in a Queue, and RETURNING returns it with a NULL
+// _name. In one EMIT ... FROM, a row with a name that a scheduled event has
+// emits no event, and the rows with a NULL name emit their events. An empty
+// name fails with INVALID_VALUE, also with ON CONFLICT IGNORE.
+func TestANullNameEmitsAnEventWithoutANameWithOnConflict(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep("CREATE STREAM sev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE QUEUE qev (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE TABLE keys (id INT64, type STRING, name Nullable(STRING), PRIMARY KEY (id))"))
+			cl.emitIn(t, "", sqlStep("INSERT INTO keys (id, type, name) VALUES (1, 'from-null-1', NULL), (2, 'from-taken', 'taken'), (3, 'from-null-3', NULL)"))
+			nameColumns := []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}, {Name: "_name", Type: "Nullable(STRING)"}}
+			unnamed := func(types ...string) []*osmiav1.Row {
+				out := make([]*osmiav1.Row, len(types))
+				for i, typ := range types {
+					out[i] = values(stringValue(typ), nullValue())
+				}
+				return out
+			}
+			for _, target := range []string{"sev", "qev"} {
+				emit := func(typ, clauses string) string {
+					return "EMIT INTO " + target + " (type, payload) VALUES ('" + typ + "', X'') " + clauses
+				}
+				cl.emitIn(t, "", sqlStep(emit("taken", "VISIBLE AFTER INTERVAL '1 hour' NAMED 'taken'")))
+				results := cl.emitIn(t, "",
+					sqlStep(emit("literal", "VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE")),
+					sqlStep(emit("param", "VISIBLE AFTER $p1 NAMED $p2 ON CONFLICT IGNORE"), intervalValue(3600, 0), nullValue()),
+					sqlStep(emit("at", "VISIBLE AT NOW() + INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE")),
+					sqlStep(emit("reject", "VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT REJECT")),
+					sqlStep("EMIT INTO "+target+" (type, payload) VALUES ('rows', X''), ('rows', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE"),
+				)
+				for i, want := range []uint64{1, 1, 1, 1, 2} {
+					checkCount(t, target+": the EMIT "+strconv.Itoa(i)+" with a NULL name", results[i], want)
+				}
+				returned := cl.emitIn(t, "", sqlStep(emit("returned", "VISIBLE AFTER INTERVAL '1 hour' NAMED NULL ON CONFLICT IGNORE RETURNING type, _name")))
+				checkResult(t, target+": RETURNING of an EMIT with a NULL name", returned[0], nameColumns, unnamed("returned"), true)
+				from := cl.emitIn(t, "", sqlStep("EMIT INTO "+target+" (type, payload) VALUES (type, X'') VISIBLE AFTER INTERVAL '1 hour' NAMED name ON CONFLICT IGNORE FROM keys ORDER BY id RETURNING type, _name"))
+				checkResult(t, target+": an EMIT ... FROM with a NULL name and a name that is taken", from[0], nameColumns, unnamed("from-null-1", "from-null-3"), true)
+				unnest := cl.emitIn(t, "", sqlStep("EMIT INTO "+target+" (type, payload) VALUES (u.t, X'') VISIBLE AFTER INTERVAL '1 hour' NAMED u.n ON CONFLICT IGNORE FROM unnest($p1) AS u(t STRING, n Nullable(STRING)) RETURNING type, _name",
+					arrayValue(structValue(stringValue("unnest-taken"), stringValue("taken")), structValue(stringValue("unnest-null"), nullValue()))))
+				checkResult(t, target+": an EMIT ... FROM unnest() with a name that is taken and a NULL name", unnest[0], nameColumns, unnamed("unnest-null"), true)
+				for _, step := range []*osmiav1.SqlStep{
+					sqlStep(emit("empty", "VISIBLE AFTER INTERVAL '1 hour' NAMED '' ON CONFLICT IGNORE")),
+					sqlStep(emit("empty", "VISIBLE AFTER INTERVAL '1 hour' NAMED $p1 ON CONFLICT IGNORE"), stringValue("")),
+				} {
+					cl.failsIn(t, "", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, step)
+				}
+				cl.checkQueryIn(t, "", "SELECT type, _name FROM scheduled_events("+target+") WHERE _name IS NULL ORDER BY type", nameColumns,
+					unnamed("at", "from-null-1", "from-null-3", "literal", "param", "reject", "returned", "rows", "rows", "unnest-null"), true)
+				cl.checkQueryIn(t, "", "SELECT type, _name FROM scheduled_events("+target+") WHERE _name IS NOT NULL", nameColumns,
+					[]*osmiav1.Row{values(stringValue("taken"), stringValue("taken"))}, true)
+			}
+		},
+	})
+}
+
 // CANCEL ON <stream> RECEIPT deletes a scheduled event at the commit: the
 // event never becomes visible. Its count is 1. A receipt is valid while its event is scheduled. A CANCEL of an
 // event that became visible, also at its commit, that was canceled, or that

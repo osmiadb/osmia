@@ -81,35 +81,15 @@ func TestStreamDefaults(t *testing.T) {
 	if len(got) != 4 {
 		t.Errorf("CREATE STREAM s has %d settings, want 4", len(got))
 	}
-	got, err = check(t, &UntypedStream, "CREATE STREAM s")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]Value{
-		"retention":           {Enum: "LIMITS"},
-		"max_age":             {Null: true},
-		"max_size":            {Null: true},
-		"max_size_per_tenant": {Null: true},
-		"on_full":             {Enum: "REJECT"},
-	}
-	if len(got) != len(want) {
-		t.Errorf("CREATE STREAM s has %d settings, want %d", len(got), len(want))
-	}
-	for name, v := range want {
-		if got[name] != v {
-			t.Errorf("%s = %+v, want %+v", name, got[name], v)
-		}
-	}
 }
 
 func TestStreamSettings(t *testing.T) {
 	sevenDays, _ := timeval.IntervalFromMicros(7 * 86_400_000_000)
-	got, err := check(t, &UntypedStream, `CREATE STREAM s (retention = 'WORKQUEUE', MAX_AGE = '7 days', "max_size" = '10 GiB', max_size_per_tenant = '1.5 MiB', on_full = 'DROP_OLDEST')`)
+	got, err := check(t, &Stream, `CREATE STREAM s WITH (MAX_AGE = '7 days', "max_size" = '10 GiB', max_size_per_tenant = '1.5 MiB', on_full = 'DROP_OLDEST')`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]Value{
-		"retention":           {Enum: "WORKQUEUE"},
 		"max_age":             {Interval: sevenDays},
 		"max_size":            {Size: 10 << 30},
 		"max_size_per_tenant": {Size: 3 << 19},
@@ -201,74 +181,69 @@ func TestTypedStreamSettings(t *testing.T) {
 }
 
 func TestStreamSettingErrors(t *testing.T) {
-	checkFailures(t, &UntypedStream, []failure{
+	checkFailures(t, &Stream, []failure{
 		// The settings of the statement.
-		{"CREATE STREAM s (max_ages = '7 days')", "INVALID_REQUEST", ""},
-		{`CREATE STREAM s ("MAX_AGE" = '7 days')`, "INVALID_REQUEST", ""},
-		{"CREATE STREAM s (max_age = '7 days', max_age = '8 days')", "INVALID_REQUEST", ""},
-		{"CREATE STREAM s (max_age = '7 days', Max_Age = NULL)", "INVALID_REQUEST", ""},
-		{"ALTER STREAM s SET (retention = 'LIMITS')", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_ages = '7 days')", "INVALID_REQUEST", ""},
+		{`CREATE STREAM s WITH ("MAX_AGE" = '7 days')`, "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_age = '7 days', max_age = '8 days')", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_age = '7 days', Max_Age = NULL)", "INVALID_REQUEST", ""},
 		{"ALTER STREAM s SET (max_size = NULL, max_size = NULL)", "INVALID_REQUEST", ""},
 
 		// A value that is not a literal.
-		{"CREATE STREAM s (max_age = $p1)", "INVALID_REQUEST", ""},
-		{"CREATE STREAM s (max_age = '7 ' || 'days')", "INVALID_REQUEST", ""},
-		{"CREATE STREAM s (max_age = secret)", "INVALID_REQUEST", ""},
-		{"CREATE STREAM s (max_age = lower('7 DAYS'))", "INVALID_REQUEST", ""},
-		{"CREATE STREAM s (max_age = -NULL)", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_age = $p1)", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_age = '7 ' || 'days')", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_age = secret)", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_age = lower('7 DAYS'))", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (max_age = -NULL)", "INVALID_REQUEST", ""},
 
 		// NULL for a setting that does not take it.
-		{"CREATE STREAM s (retention = NULL)", "INVALID_REQUEST", ""},
 		{"ALTER STREAM s SET (on_full = NULL)", "INVALID_REQUEST", ""},
 
 		// A literal of the wrong kind.
-		{"CREATE STREAM s (max_age = 5)", "TYPE_MISMATCH", "5"},
-		{"CREATE STREAM s (max_age = INTERVAL '7 days')", "TYPE_MISMATCH", "INTERVAL"},
-		{"CREATE STREAM s (max_age = -'7 days')", "TYPE_MISMATCH", "-"},
-		{"CREATE STREAM s (max_size = 1048576)", "TYPE_MISMATCH", "1048576"},
-		{"CREATE STREAM s (max_size = X'00')", "TYPE_MISMATCH", "X'00'"},
-		{"CREATE STREAM s (retention = TRUE)", "TYPE_MISMATCH", "TRUE"},
-		{"CREATE STREAM s (on_full = 1.5)", "TYPE_MISMATCH", "1.5"},
+		{"CREATE STREAM s WITH (max_age = 5)", "TYPE_MISMATCH", "5"},
+		{"CREATE STREAM s WITH (max_age = INTERVAL '7 days')", "TYPE_MISMATCH", "INTERVAL"},
+		{"CREATE STREAM s WITH (max_age = -'7 days')", "TYPE_MISMATCH", "-"},
+		{"CREATE STREAM s WITH (max_size = 1048576)", "TYPE_MISMATCH", "1048576"},
+		{"CREATE STREAM s WITH (max_size = X'00')", "TYPE_MISMATCH", "X'00'"},
+		{"CREATE STREAM s WITH (on_full = 1.5)", "TYPE_MISMATCH", "1.5"},
 
 		// Enums.
-		{"CREATE STREAM s (retention = 'limits')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (retention = 'secret')", "INVALID_VALUE", ""},
 		{"ALTER STREAM s SET (on_full = 'DROP')", "INVALID_VALUE", ""},
 
 		// Intervals.
-		{"CREATE STREAM s (max_age = '999 milliseconds')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_age = '0 seconds')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_age = '-1 day')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_age = '7 Days')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_age = 'secret')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_age = '')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_age = '99999999999 days')", "VALUE_OUT_OF_RANGE", ""},
+		{"CREATE STREAM s WITH (max_age = '999 milliseconds')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_age = '0 seconds')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_age = '-1 day')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_age = '7 Days')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_age = 'secret')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_age = '')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_age = '99999999999 days')", "VALUE_OUT_OF_RANGE", ""},
 
 		// Sizes.
-		{"CREATE STREAM s (max_size = '1023 KiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '0.5 MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '0 B')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size_per_tenant = '1048575 B')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '-1 MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1 mib')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1 MIB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1 MB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1  MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = ' 1 MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1 MiB ')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1. MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '.5 GiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1e3 MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '+1 MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1,5 MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1048576.5 B')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '1.0000001 MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '16777216 TiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '18446744073709551616 B')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '999999999999999999999999 GiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = 'secret MiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_size = '')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1023 KiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '0.5 MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '0 B')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size_per_tenant = '1048575 B')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '-1 MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1 mib')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1 MIB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1 MB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1  MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = ' 1 MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1 MiB ')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1. MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '.5 GiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1e3 MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '+1 MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1,5 MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1048576.5 B')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '1.0000001 MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '16777216 TiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '18446744073709551616 B')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '999999999999999999999999 GiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = 'secret MiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_size = '')", "INVALID_VALUE", ""},
 	})
 }
 
@@ -294,17 +269,17 @@ func TestSizes(t *testing.T) {
 		"0000000000000000000000000000001 TiB": 1 << 40,
 		"17179869183.999999999068677425384521484375 GiB": 1<<64 - 1,
 	} {
-		got, err := check(t, &sizes, "CREATE STREAM s (size = '"+text+"')")
+		got, err := check(t, &sizes, "CREATE STREAM s WITH (size = '"+text+"')")
 		if err != nil || got["size"] != (Value{Size: want}) {
 			t.Errorf("'%s' = %+v, %v; want %d bytes", text, got["size"], err, want)
 		}
 	}
 	checkFailures(t, &sizes, []failure{
-		{"CREATE STREAM s (size = '1.5 B')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (size = '0.1 KiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (size = '0.00000000000045474735088646411895751953125 TiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (size = '17179869184 GiB')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (size = '16777215.9999999999999 TiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (size = '1.5 B')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (size = '0.1 KiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (size = '0.00000000000045474735088646411895751953125 TiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (size = '17179869184 GiB')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (size = '16777215.9999999999999 TiB')", "INVALID_VALUE", ""},
 	})
 }
 
@@ -315,7 +290,7 @@ func TestIntegersAndTimestamps(t *testing.T) {
 		{Name: "ack_wait", Kind: Interval, Mutable: true, Min: 1_000_000, Max: 3_600_000_000, Default: Value{Null: true}},
 		{Name: "start_at", Kind: Timestamp, Nullable: true, Mutable: true, Default: Value{Null: true}},
 	}}
-	got, err := check(t, &schema, "CREATE STREAM s (max_deliver = 1000, floor = -5, ack_wait = '1 hour', start_at = '2026-01-15T09:00:00+09:00')")
+	got, err := check(t, &schema, "CREATE STREAM s WITH (max_deliver = 1000, floor = -5, ack_wait = '1 hour', start_at = '2026-01-15T09:00:00+09:00')")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,25 +299,25 @@ func TestIntegersAndTimestamps(t *testing.T) {
 	if got["max_deliver"].Int != 1000 || got["floor"].Int != -5 || got["ack_wait"].Interval != hour || got["start_at"].Timestamp != start {
 		t.Errorf("the settings = %+v", got)
 	}
-	got, err = check(t, &schema, "CREATE STREAM s (max_deliver = 1, floor = 9223372036854775807)")
+	got, err = check(t, &schema, "CREATE STREAM s WITH (max_deliver = 1, floor = 9223372036854775807)")
 	if err != nil || got["max_deliver"].Int != 1 || got["floor"].Int != 1<<63-1 {
 		t.Errorf("the settings = %+v, %v", got, err)
 	}
 	checkFailures(t, &schema, []failure{
-		{"CREATE STREAM s (max_deliver = 0)", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_deliver = 1001)", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_deliver = -1)", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (floor = -6)", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (floor = 9223372036854775808)", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (floor = 99999999999999999999)", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (max_deliver = '5')", "TYPE_MISMATCH", "'5'"},
-		{"CREATE STREAM s (max_deliver = 5.0)", "TYPE_MISMATCH", "5.0"},
-		{"CREATE STREAM s (max_deliver = 5e0)", "TYPE_MISMATCH", "5e0"},
-		{"CREATE STREAM s (max_deliver = NULL)", "INVALID_REQUEST", ""},
-		{"CREATE STREAM s (ack_wait = '999 milliseconds')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (ack_wait = '61 minutes')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (start_at = '2026-01-15T09:00:00')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (start_at = 'secret')", "INVALID_VALUE", ""},
-		{"CREATE STREAM s (start_at = TIMESTAMP '2026-01-15T09:00:00Z')", "TYPE_MISMATCH", "TIMESTAMP"},
+		{"CREATE STREAM s WITH (max_deliver = 0)", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_deliver = 1001)", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_deliver = -1)", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (floor = -6)", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (floor = 9223372036854775808)", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (floor = 99999999999999999999)", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (max_deliver = '5')", "TYPE_MISMATCH", "'5'"},
+		{"CREATE STREAM s WITH (max_deliver = 5.0)", "TYPE_MISMATCH", "5.0"},
+		{"CREATE STREAM s WITH (max_deliver = 5e0)", "TYPE_MISMATCH", "5e0"},
+		{"CREATE STREAM s WITH (max_deliver = NULL)", "INVALID_REQUEST", ""},
+		{"CREATE STREAM s WITH (ack_wait = '999 milliseconds')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (ack_wait = '61 minutes')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (start_at = '2026-01-15T09:00:00')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (start_at = 'secret')", "INVALID_VALUE", ""},
+		{"CREATE STREAM s WITH (start_at = TIMESTAMP '2026-01-15T09:00:00Z')", "TYPE_MISMATCH", "TIMESTAMP"},
 	})
 }

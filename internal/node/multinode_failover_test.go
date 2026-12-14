@@ -156,7 +156,7 @@ func TestALeaderThatStopsLeadingEndsItsRequests(t *testing.T) {
 		p1 := c.lead(1)
 		ta, _, shardA, _ := distinctShardTenants(t, p1)
 		c.createTables(p1, ta)
-		c.mustDDL(p1, "CREATE STREAM s", "CREATE CONSUMER c ON s (filter = '#')")
+		c.mustDDL(p1, "CREATE STREAM s", "CREATE CONSUMER c ON s")
 		n1 := c.nodes[1].n
 		ctx, cancel := c.within(time.Minute)
 		defer cancel()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,7 +17,10 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/metrics"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -131,6 +135,67 @@ func shardOf(n *Node, tenant string) *shardUnit {
 	return n.byID[shardmap.Default().ShardForTenant(testTenantType, tenant)]
 }
 
+// payloadColumn is the column p of the events of the Streams and the Queues
+// of the tests, which holds the payload of an event.
+var payloadColumn = catalog.Column{ID: 9, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))}
+
+// withPayload returns the events e with the column p after their columns.
+func withPayload(e catalog.EventSchema) catalog.EventSchema {
+	e.Columns = append(slices.Clone(e.Columns), payloadColumn)
+	e.MaxColumnID = max(e.MaxColumnID, payloadColumn.ID)
+	return e
+}
+
+// testStream returns the definition of a new Stream without TENANT KEY
+// whose events have the column p.
+func testStream() *catalog.Stream {
+	def := catalog.NewStream(0)
+	def.Schema = withPayload(catalog.EventSchema{})
+	return def
+}
+
+// tenantStream returns the definition of a new Stream with TENANT KEY of
+// the tenant type testTenantType whose events have the column p.
+func tenantStream() *catalog.Stream {
+	def := catalog.NewStream(0)
+	def.Schema = withPayload(tenantSchema())
+	return def
+}
+
+// eventPayload returns the bytes of the columns of an event of the events
+// e of the tenant tenant, or of no tenant for "", whose column p holds p:
+// the column of TENANT KEY holds the tenant, and the other columns NULL.
+func eventPayload(t *testing.T, e catalog.EventSchema, tenant string, p []byte) []byte {
+	t.Helper()
+	values := make([]types.Value, len(e.Columns))
+	for i, c := range e.Columns {
+		switch {
+		case c.ID == payloadColumn.ID:
+			values[i] = types.BytesValue(string(p))
+		case e.HasTenant() && c.ID == e.TenantColumn:
+			values[i] = types.StringValue(tenant)
+		default:
+			values[i] = types.Null()
+		}
+	}
+	data, err := access.EncodeEventColumns(e.Columns, values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// payloadOf returns the value of the column p of the delivered event d, or
+// nil when d has no such column or NULL in it.
+func payloadOf(d Delivered) []byte {
+	for i, c := range d.Columns {
+		if c.Name == payloadColumn.Name && !d.Values[i].IsNull() {
+			return []byte(d.Values[i].AsBytes())
+		}
+	}
+	return nil
+}
+
 // emitEvents commits count events of the tenant to the stream id, in one
 // request, and waits until the shard applied it.
 func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, tenant string, count int) {
@@ -141,7 +206,7 @@ func emitEvents(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Stream, 
 		var eid [16]byte
 		eid[0], eid[14], eid[15] = 0x01, byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{
-			EventID: eid, Type: "test.event", HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte(fmt.Sprintf("event %d", i)),
+			EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("event %d", i))),
 		}})
 	}
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: ops, Catalog: sh.catalogVersion()})
@@ -159,7 +224,7 @@ func emitScheduled(t *testing.T, n *Node, id catalog.ObjectID, def catalog.Strea
 		eid[0], eid[1], eid[14], eid[15] = 0x02, byte(at.Unix()), byte(i>>8), byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
 			Stream: logentry.StreamID(id), Limits: limitsOf(def),
-			Event:    logentry.StreamEvent{EventID: eid, Type: "test.later", HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: []byte(fmt.Sprintf("later %d", i))},
+			Event:    logentry.StreamEvent{EventID: eid, HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant, Payload: eventPayload(t, def.Schema, tenant, []byte(fmt.Sprintf("later %d", i)))},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: at.UnixMicro(), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
 	}
@@ -254,7 +319,7 @@ func TestAdvanceTransitionsDeletesTheExpiredEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
 		// A stream with no event comes first in the catalog.
 		createStream(t, n, "empty", def)
 		id := createStream(t, n, "s", def)
@@ -307,7 +372,7 @@ func TestThePassDeletesTheExpiredEventsAtTheirTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
 		backgroundtest.RunFor(t, n.o.Executor, clk, 2*transitionInterval+time.Duration(def.MaxAgeMicros)*time.Microsecond)
@@ -328,7 +393,7 @@ func TestASnapshotAfterTheNextExpiryWakesThePass(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
 		id := createStream(t, n, "s", def)
 		emitEvents(t, n, id, def, "", 3)
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
@@ -367,7 +432,7 @@ func TestThePassRetiresThePositionsThatTruncateLeft(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		def := catalog.Stream{OnFull: catalog.OnFullReject}
 		// A stream with no event comes first in the catalog.
 		createStream(t, n, "empty", def)
 		id := createStream(t, n, "s", def)
@@ -444,7 +509,7 @@ func TestTheDropOfAStreamDeletesItsStateOnEveryDataShard(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n := streamNode(t, clock.Real{}, nil)
-				def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+				def := catalog.Stream{OnFull: catalog.OnFullReject}
 				id := createStream(t, n, "s", def)
 				other := createStream(t, n, "kept", def)
 				for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
@@ -560,8 +625,7 @@ func TestReadRangeReadsTheFirstKeysOfARange(t *testing.T) {
 
 // /metrics has a series of each metric of the Streams for each Stream,
 // summed over the Data Shards, except the series that the rules omit: the
-// max_size of a Stream with none, and the age of the oldest unmatched event
-// when there is none.
+// max_size of a Stream with none.
 func TestTheMetricsOfTheStreams(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg, err := metrics.NewRegistry(func() uint64 { return 0 }, 0)
@@ -570,55 +634,42 @@ func TestTheMetricsOfTheStreams(t *testing.T) {
 		}
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, reg)
-		limits := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxSize: true, MaxSizeBytes: 4 << 20}
-		queue := catalog.Stream{Retention: catalog.RetentionWorkQueue, OnFull: catalog.OnFullReject}
+		limits := catalog.Stream{Schema: withPayload(tenantSchema()), OnFull: catalog.OnFullReject, HasMaxSize: true, MaxSizeBytes: 4 << 20}
+		plain := catalog.Stream{Schema: withPayload(catalog.EventSchema{}), OnFull: catalog.OnFullReject}
 		limitsID := createStream(t, n, "limited", limits)
-		queueID := createStream(t, n, "queue", queue)
-		for _, tenant := range []string{"", "tenant-a", "tenant-b"} {
-			emitEvents(t, n, limitsID, limits, tenant, 2)
+		plainID := createStream(t, n, "plain", plain)
+		a, b := otherShardTenants(t)
+		for _, tenant := range []string{a, b} {
+			emitEvents(t, n, limitsID, limits, tenant, 3)
 		}
-		emitEvents(t, n, queueID, queue, "tenant-a", 3)
-		// The scheduled events count in the events and their size, and not
-		// in the unmatched events, until they become visible.
-		emitScheduled(t, n, queueID, queue, "tenant-a", 2, clk.Now().Add(time.Hour))
-		if _, err := clk.Advance(90 * time.Second); err != nil {
-			t.Fatal(err)
-		}
+		emitEvents(t, n, plainID, plain, "", 3)
+		// The scheduled events count in the events and their size.
+		emitScheduled(t, n, plainID, plain, "", 2, clk.Now().Add(time.Hour))
 		lines := scrapeMetricLines(t, reg)
 		series := func(name, stream string) string {
 			return fmt.Sprintf(`%s{schema_name="public",stream_name=%q}`, name, stream)
 		}
-		// Each payload, "event N", has 7 bytes.
+		// Each payload, "event N" or "later N", has 7 bytes.
+		limitsSize := 6 * len(eventPayload(t, limits.Schema, a, []byte("event 0")))
+		plainSize := 5 * len(eventPayload(t, plain.Schema, "", []byte("event 0")))
 		for _, c := range []struct {
 			name, stream, value string
 		}{
 			{"osmia_stream_events", "limited", "6"},
-			{"osmia_stream_events", "queue", "5"},
-			{"osmia_stream_size_bytes", "queue", "35"},
-			{"osmia_stream_size_bytes", "limited", "42"},
+			{"osmia_stream_events", "plain", "5"},
+			{"osmia_stream_size_bytes", "limited", fmt.Sprint(limitsSize)},
+			{"osmia_stream_size_bytes", "plain", fmt.Sprint(plainSize)},
 			{"osmia_stream_max_size_bytes", "limited", "4.194304e+06"},
-			{"osmia_stream_unmatched_events", "limited", "0"},
-			{"osmia_stream_unmatched_events", "queue", "3"},
 			{"osmia_stream_emitted_events_total", "limited", "6"},
-			{"osmia_stream_emitted_events_total", "queue", "5"},
+			{"osmia_stream_emitted_events_total", "plain", "5"},
 		} {
 			key := series(c.name, c.stream)
 			if got, want := lines[key], key+" "+c.value; got != want {
 				t.Errorf("/metrics has %q, want %q", got, want)
 			}
 		}
-		key := series("osmia_stream_oldest_unmatched_age_seconds", "queue")
-		var age float64
-		if _, err := fmt.Sscanf(lines[key], key+" %g", &age); err != nil || age < 90 || age > 95 {
-			t.Errorf("/metrics has %q, want an age of 90 seconds or a little more", lines[key])
-		}
-		for _, absent := range []string{
-			series("osmia_stream_max_size_bytes", "queue"),
-			series("osmia_stream_oldest_unmatched_age_seconds", "limited"),
-		} {
-			if got, ok := lines[absent]; ok {
-				t.Errorf("/metrics has %q, want no series", got)
-			}
+		if got, ok := lines[series("osmia_stream_max_size_bytes", "plain")]; ok {
+			t.Errorf("/metrics has %q, want no series", got)
 		}
 	})
 }
@@ -661,7 +712,7 @@ func TestThePassMakesTheDueScheduledEventsVisible(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := leadNode(t, Options{InMemory: true, Clock: struct{ clock.Clock }{clk}})
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		def := catalog.Stream{OnFull: catalog.OnFullReject}
 		id := createStream(t, n, "s", def)
 		due := clk.Now().Add(5 * time.Second)
 		emitScheduled(t, n, id, def, "", 3, due)
@@ -735,7 +786,7 @@ func TestTheRetirementKeepsAScheduledEventAtALowPosition(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 10_000_000}
 		id := createStream(t, n, "s", def)
 		a, b := sameShardTenants(t)
 		sh := shardOf(n, a)
@@ -808,7 +859,7 @@ func TestAScheduledEventBecomesVisibleAfterARestart(t *testing.T) {
 			return n
 		}
 		n := open()
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject}
+		def := catalog.Stream{OnFull: catalog.OnFullReject}
 		id := createStream(t, n, "s", def)
 		emitScheduled(t, n, id, def, "tenant-a", 2, clk.Now().Add(time.Minute))
 		if err := n.Close(t.Context(), false); err != nil {

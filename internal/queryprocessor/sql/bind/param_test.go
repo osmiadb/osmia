@@ -15,6 +15,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // metadataOf returns the metadata of err, an error of the DB, or nil.
@@ -520,7 +521,12 @@ func bindEmit(t *testing.T, sql string) (Bound, error) {
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	c := streamAndTable{s: catalog.NewStream(40), t: items(t)}
+	ev := catalog.NewStream(40)
+	ev.Schema = catalog.EventSchema{
+		Columns:     []catalog.Column{{ID: 1, Name: "t", Type: typestest.Nullable(types.Of(types.String))}, {ID: 2, Name: "p", Type: typestest.Nullable(types.Of(types.Bytes))}},
+		MaxColumnID: 2,
+	}
+	c := streamAndTable{s: ev, g: catalog.NewStream(41), t: items(t)}
 	return Bind(p, Catalog{Uses: c, Reads: c}, Request{})
 }
 
@@ -538,13 +544,13 @@ func TestTheColumnsOfAnUnnestOfAnEmitTakeTheTypesOfItsClauses(t *testing.T) {
 		typ    string
 		direct bool
 	}{
-		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest($p1) AS u(t, p)", "Array(Struct(t STRING, p BYTES))", true},
-		{"EMIT INTO ev TYPE u.t ORDERING KEY u.k HEADERS u.h PAYLOAD X'' FROM unnest($e) AS u(t, k, h)", "Array(Struct(t STRING, k STRING, h Map(STRING, STRING)))", true},
-		{"EMIT INTO ev TYPE t PAYLOAD p VISIBLE AT at FROM unnest($p1) AS u(t, p, at)", "Array(Struct(t STRING, p BYTES, at TIMESTAMP))", true},
-		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest($p1) AS u(t, p) WHERE u.t <> 'x'", "Array(Struct(t STRING, p BYTES))", false},
-		{"EMIT INTO ev TYPE u.t PAYLOAD u.p FROM unnest($p1) AS u(t, p) ORDER BY u.t", "Array(Struct(t STRING, p BYTES))", false},
-		{"EMIT INTO ev TYPE u.t PAYLOAD X'' FROM unnest($p1) AS u(t STRING)", "Array(STRING)", true},
-		{"EMIT INTO ev TYPE max(u.t) PAYLOAD X'' FROM unnest($p1) AS u(t STRING)", "Array(STRING)", false},
+		{"EMIT INTO ev (t, p) VALUES (u.t, u.p) FROM unnest($p1) AS u(t, p)", "Array(Struct(t Nullable(STRING), p Nullable(BYTES)))", true},
+		{"EMIT INTO ev (t) VALUES (u.t) ORDERING KEY u.k HEADERS u.h FROM unnest($e) AS u(t, k, h)", "Array(Struct(t Nullable(STRING), k STRING, h Map(STRING, STRING)))", true},
+		{"EMIT INTO ev (t, p) VALUES (t, p) VISIBLE AT at FROM unnest($p1) AS u(t, p, at)", "Array(Struct(t Nullable(STRING), p Nullable(BYTES), at TIMESTAMP))", true},
+		{"EMIT INTO ev (t, p) VALUES (u.t, u.p) FROM unnest($p1) AS u(t, p) WHERE u.t <> 'x'", "Array(Struct(t Nullable(STRING), p Nullable(BYTES)))", false},
+		{"EMIT INTO ev (t, p) VALUES (u.t, u.p) FROM unnest($p1) AS u(t, p) ORDER BY u.t", "Array(Struct(t Nullable(STRING), p Nullable(BYTES)))", false},
+		{"EMIT INTO ev (t) VALUES (u.t) FROM unnest($p1) AS u(t STRING)", "Array(STRING)", true},
+		{"EMIT INTO ev (t) VALUES (max(u.t)) FROM unnest($p1) AS u(t STRING)", "Array(STRING)", false},
 	} {
 		b, err := bindEmit(t, c.sql)
 		if err != nil {
@@ -561,8 +567,8 @@ func TestTheColumnsOfAnUnnestOfAnEmitTakeTheTypesOfItsClauses(t *testing.T) {
 		}
 	}
 	for _, sql := range []string{
-		"EMIT INTO ev TYPE 'x' PAYLOAD u.p FROM unnest($p1) AS u(t, p)",
-		"EMIT INTO ev TYPE u.t || 'x' PAYLOAD u.p FROM unnest($p1) AS u(t, p)",
+		"EMIT INTO ev (t, p) VALUES ('x', u.p) FROM unnest($p1) AS u(t, p)",
+		"EMIT INTO ev (t, p) VALUES (u.t || 'x', u.p) FROM unnest($p1) AS u(t, p)",
 	} {
 		if _, err := bindEmit(t, sql); reasonOf(err) != reasons.TypeMismatch {
 			t.Errorf("bind %q = %v, want TYPE_MISMATCH", sql, err)

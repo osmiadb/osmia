@@ -29,7 +29,7 @@ func TestAScheduledEventAfterAPromoteThatAnotherRequestRanBecomesVisible(t *test
 	synctest.Test(t, func(t *testing.T) {
 		clk, hooked := hookedClock()
 		n, ex := steppedNode(t, hooked)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		sh := n.global
 		emitAt(t, sh, def.ID, *def, t0.Add(1100*time.Millisecond), t0.Add(1500*time.Millisecond))
@@ -58,7 +58,7 @@ func TestAnEventThatExpiresAfterAnExpiryThatAnotherRequestRanLeaves(t *testing.T
 	synctest.Test(t, func(t *testing.T) {
 		clk, hooked := hookedClock()
 		n, ex := steppedNode(t, hooked)
-		def := catalog.Stream{Retention: catalog.RetentionLimits, OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
+		def := catalog.Stream{OnFull: catalog.OnFullReject, HasMaxAge: true, MaxAgeMicros: 1_000_000}
 		def.ID = createStream(t, n, "jobs", def)
 		sh := n.global
 		emitOne(t, sh, def.ID, def, 0)
@@ -120,7 +120,7 @@ func clientEmit(sh *shardUnit, id catalog.ObjectID, def catalog.Stream) func(lsn
 		var eid [16]byte
 		eid[0] = 0x05
 		return commitrequest.Request{Snapshot: lsn, Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Type: "test.client", Payload: []byte("client")}},
+			commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("client")}},
 		}}
 	}
 }
@@ -132,7 +132,7 @@ func emitOne(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Strea
 	var eid [16]byte
 	eid[0], eid[15] = 0x07, i
 	commitOn(t, sh, commitrequest.Request{Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(), StreamOps: []commitrequest.StreamOp{
-		commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Type: "test.event", Payload: []byte("event")}},
+		commitrequest.StreamEmit{Stream: logentry.StreamID(id), Limits: limitsOf(def), Event: logentry.StreamEvent{EventID: eid, Payload: []byte("event")}},
 	}})
 }
 
@@ -147,7 +147,7 @@ func emitAt(t *testing.T, sh *shardUnit, id catalog.ObjectID, def catalog.Stream
 		eid[0], eid[15] = 0x06, byte(i)
 		ops = append(ops, commitrequest.StreamEmit{
 			Stream: logentry.StreamID(id), Limits: limitsOf(def),
-			Event:    logentry.StreamEvent{EventID: eid, Type: "test.later", Payload: []byte("later")},
+			Event:    logentry.StreamEvent{EventID: eid, Payload: []byte("later")},
 			Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAt, AtMicros: at.UnixMicro(), LatestMicros: math.MaxInt64, Token: uint64(i)},
 		})
 	}

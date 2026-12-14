@@ -119,7 +119,7 @@ func (d *consumerDrive) takeTag(tag string) error {
 		if err != nil {
 			return err
 		}
-		if payloadTag(got[0].GetPayload()) == tag {
+		if payloadTag(deliveredPayload(got[0])) == tag {
 			return nil
 		}
 	}
@@ -350,7 +350,7 @@ func TestRunFaultsReportsATenantThatStarvesTheOthers(t *testing.T) {
 // and the check of the Consumers reports EV-9.
 func TestRunFaultsReportsADLQOverItsMaxSize(t *testing.T) {
 	checkDefect(t, "consumer_ignores_dlq_max_size", ofInvariant("EV-9"), consumerRun(func(ctx context.Context, d *consumerDrive) error {
-		if err := d.send(ctx, d.events("", cwBigType, bigEvents, bigPayload, "")); err != nil {
+		if err := d.send(ctx, d.events(d.l.tenants[0], cwBigType, bigEvents, bigPayload, "")); err != nil {
 			return err
 		}
 		if err := d.open(ctx); err != nil {

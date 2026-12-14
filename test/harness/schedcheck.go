@@ -87,8 +87,8 @@ func (c *txChecker) putSchedKey(lsn logentry.LSN, i int, shard string, m logentr
 		c.add("TX-2", "the committed entry at LSN %d schedules the event %s, which the entry at LSN %d already scheduled", lsn, ce.tag(), ce.schedAt)
 		return
 	case v.Pos != ce.pos || v.Seq != ce.event.Seq || v.EmittedAt != ce.event.EmittedAt || v.VisibleAt != ce.event.VisibleAt ||
-		v.HasName != ce.event.HasName || v.Name != ce.event.Name || v.Type != ce.event.Type:
-		c.add("TX-2", "the committed entry at LSN %d schedules the event %s with another position, sequence number, time, name, or type than the event has", lsn, ce.tag())
+		v.HasName != ce.event.HasName || v.Name != ce.event.Name:
+		c.add("TX-2", "the committed entry at LSN %d schedules the event %s with another position, sequence number, time, or name than the event has", lsn, ce.tag())
 	case ce.event.VisibleAt <= ce.event.EmittedAt:
 		c.add("TX-2", "the committed entry at LSN %d schedules the event %s, whose visible_at %d is not after its commit time %d", lsn, ce.tag(), ce.event.VisibleAt, ce.event.EmittedAt)
 	}
@@ -398,7 +398,7 @@ func (c *txChecker) checkScheduledRead(i, j int, e readEvent, ce *committedEvent
 // the receipts of its tenant (TN-1).
 func (c *txChecker) checkReadReceipts(i, j int, name string, res StepResult, lower logentry.LSN) {
 	op := c.ops[i]
-	col := slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == "receipt" })
+	col := slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == "_receipt" })
 	if col < 0 {
 		return
 	}

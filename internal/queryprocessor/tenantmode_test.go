@@ -78,7 +78,8 @@ func twoTypeTenants(t *testing.T, l *Processor, id string) (tenant.Key, tenant.K
 
 // modeTables creates the tenant types ta_t and tb_t over STRING, the table
 // ta of ta_t, the table tb of tb_t, the SHARED table s, the GLOBAL table g,
-// and the Stream ev.
+// the Stream ev without TENANT KEY, and the Streams eva of ta_t and evb of
+// tb_t.
 func modeTables(t *testing.T, l *Processor) {
 	t.Helper()
 	batch(t, l,
@@ -87,7 +88,9 @@ func modeTables(t *testing.T, l *Processor) {
 		step("CREATE TABLE tb (tn tb_t, k INT64 AUTO_INCREMENT, v INT64, PRIMARY KEY (k)) TENANT KEY (tn)"),
 		step("CREATE TABLE s (k INT64, v INT64, PRIMARY KEY (k)) SHARED"),
 		step("CREATE TABLE g (k INT64, PRIMARY KEY (k))"),
-		step("CREATE STREAM ev"))
+		step("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"),
+		step("CREATE STREAM eva (tn ta_t, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)"),
+		step("CREATE STREAM evb (tn tb_t, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)"))
 }
 
 // sameBucketID returns a tenant ID whose virtual bucket is the same for the
@@ -107,7 +110,7 @@ func sameBucketID(t *testing.T, a, b uint64) string {
 
 // Two tenant types with the same tenant ID are two tenants: the rows of
 // one are no rows of the other, the AUTO_INCREMENT counters, the
-// idempotency keys, and the events of a Stream of each are apart, and
+// idempotency keys, and the events of the Stream of each are apart, and
 // PURGE TENANT of one keeps all of the other, also when the tenant ID has
 // the same bucket in both types.
 func TestTwoTenantTypesWithTheSameTenantIDAreTwoTenants(t *testing.T) {
@@ -119,7 +122,7 @@ func TestTwoTenantTypesWithTheSameTenantIDAreTwoTenants(t *testing.T) {
 	a, b := twoTypeTenants(t, l, id)
 	insert := func(tn tenant.Key, table string, v int64) {
 		t.Helper()
-		if _, err := executeTx(l, t.Context(), tn, []Step{step("INSERT INTO "+table+" (v) VALUES ($p1)", i64(v)), step("EMIT INTO ev TYPE 'e' PAYLOAD X'00'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tn, []Step{step("INSERT INTO "+table+" (v) VALUES ($p1)", i64(v)), step("EMIT INTO ev" + table[1:] + " (type, payload) VALUES ('e', X'00')")}, nil, nil); err != nil {
 			t.Fatalf("INSERT INTO %s: %v", table, err)
 		}
 	}
@@ -131,10 +134,10 @@ func TestTwoTenantTypesWithTheSameTenantIDAreTwoTenants(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRows(t, "the rows of tb of the tenant of tb_t", res[0], [][]types.Value{{i64(1), i64(10)}})
-	if n := eventCount(t, l, a, "SELECT * FROM ev"); n != 2 {
+	if n := eventCount(t, l, a, "SELECT * FROM eva"); n != 2 {
 		t.Errorf("the events of the tenant of ta_t = %d, want 2", n)
 	}
-	if n := eventCount(t, l, b, "SELECT * FROM ev"); n != 1 {
+	if n := eventCount(t, l, b, "SELECT * FROM evb"); n != 1 {
 		t.Errorf("the events of the tenant of tb_t = %d, want 1", n)
 	}
 
@@ -156,10 +159,10 @@ func TestTwoTenantTypesWithTheSameTenantIDAreTwoTenants(t *testing.T) {
 	if got := query(t, l, "CROSS TENANT SELECT v FROM ta"); len(got.Rows) != 0 {
 		t.Errorf("the rows of ta after the purge = %v, want none", got.Rows)
 	}
-	if n := eventCount(t, l, a, "SELECT * FROM ev"); n != 0 {
+	if n := eventCount(t, l, a, "SELECT * FROM eva"); n != 0 {
 		t.Errorf("the events of the tenant of ta_t after its purge = %d, want 0", n)
 	}
-	if n := eventCount(t, l, b, "SELECT * FROM ev"); n != 1 {
+	if n := eventCount(t, l, b, "SELECT * FROM evb"); n != 1 {
 		t.Errorf("the events of the tenant of tb_t after the purge of the other = %d, want 1", n)
 	}
 	res, err = executeTx(l, t.Context(), b, []Step{step("INSERT INTO tb (v) VALUES (12) RETURNING k")}, nil, nil)
@@ -198,24 +201,28 @@ func TestPurgeTenantNeedsAWriteTransactionWithATenant(t *testing.T) {
 func TestTheModeOfAQueryDecidesWhatItReads(t *testing.T) {
 	l := newEnv(t, true).start(t, &fixedClock{t0})
 	modeTables(t, l)
-	batch(t, l, step("INSERT INTO s (k, v) VALUES (1, 100)"), step("INSERT INTO g (k) VALUES (1)"), step("EMIT INTO ev TYPE 'none' PAYLOAD X'00'"))
+	batch(t, l, step("INSERT INTO s (k, v) VALUES (1, 100)"), step("INSERT INTO g (k) VALUES (1)"), step("EMIT INTO ev (type, payload) VALUES ('none', X'00')"))
 	a, b := twoTypeTenants(t, l, "x")
 	for _, tn := range []tenant.Key{a, b} {
 		table := map[tenant.Key]string{a: "ta", b: "tb"}[tn]
-		if _, err := executeTx(l, t.Context(), tn, []Step{step("INSERT INTO "+table+" (v) VALUES (1)"), step("EMIT INTO ev TYPE 'tenant' PAYLOAD X'00'")}, nil, nil); err != nil {
+		if _, err := executeTx(l, t.Context(), tn, []Step{step("INSERT INTO " + table + " (v) VALUES (1)"), step("EMIT INTO ev" + table[1:] + " (type, payload) VALUES ('tenant', X'00')")}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	wantRows(t, "a SHARED table with a tenant", query1(t, l, a, "SELECT v FROM s"), [][]types.Value{{i64(100)}})
 	wantRows(t, "a SHARED table without a tenant", query(t, l, "SELECT v FROM s"), [][]types.Value{{i64(100)}})
 	wantRows(t, "the events without a tenant", query(t, l, "SELECT type FROM ev"), [][]types.Value{{types.StringValue("none")}})
-	wantRows(t, "the events of every tenant", query(t, l, "CROSS TENANT SELECT type FROM ev"), [][]types.Value{{types.StringValue("tenant")}, {types.StringValue("tenant")}})
+	wantRows(t, "the events of every tenant", query(t, l, "CROSS TENANT SELECT type FROM eva"), [][]types.Value{{types.StringValue("tenant")}})
 	wantRows(t, "the rows of every tenant with a SHARED table", query(t, l, "CROSS TENANT SELECT a.v, (SELECT s.v FROM s WHERE s.k = a.v) FROM ta AS a"), [][]types.Value{{i64(1), i64(100)}})
 	for sql, tn := range map[string]tenant.Key{
 		"SELECT * FROM tb":              a,
 		"SELECT * FROM g":               a,
 		"CROSS TENANT SELECT * FROM ta": a,
 		"SELECT * FROM ta":              {},
+		"SELECT * FROM ev":              a,
+		"SELECT * FROM evb":             a,
+		"SELECT * FROM eva":             {},
+		"CROSS TENANT SELECT * FROM ev": {},
 	} {
 		err := l.Query(t.Context(), tn, sql, nil, &queryRows{})
 		wantReason(t, fmt.Sprintf("Query %q with the tenant %+v", sql, tn), err, reasons.InvalidRequest)
@@ -238,4 +245,3 @@ func query1(t *testing.T, l *Processor, tn tenant.Key, sql string) exec.Result {
 	}
 	return res.Result
 }
-

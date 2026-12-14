@@ -116,6 +116,21 @@ func wantObjectNotFound(t *testing.T, what string, err error, wantType, wantName
 	}
 }
 
+// typeOf returns the value of the column type of the delivered event d, or
+// "" when d has no such column or NULL in it.
+func typeOf(d Delivered) string {
+	for i, c := range d.Columns {
+		if c.Name == "type" && !d.Values[i].IsNull() {
+			return d.Values[i].AsString()
+		}
+	}
+	return ""
+}
+
+// typedStream is the definition of the Stream s of the tests: its events
+// have a type and a payload, and no tenant.
+const typedStream = "CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"
+
 // pickDistinctShardTenants returns n tenant names that map to distinct
 // Data Shards (excluding the Global Shard).
 func pickDistinctShardTenants(n *Node, count int) []string {
@@ -135,7 +150,7 @@ func pickDistinctShardTenants(n *Node, count int) []string {
 // C1: Multi-worker x multi-Data-Shard credit round-robin, followed by
 // DROP CONSUMER and DROP STREAM CASCADE waking idle waiting workers
 // immediately with OBJECT_NOT_FOUND, followed by recreating a Consumer of the
-// same name with a new filter and delivering under its new ObjectID.
+// same name and delivering under its new ObjectID.
 func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, lead, codes, _ := openMemNode(t, vfs.NewMem())
@@ -149,16 +164,17 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		}()
 
 		execSQLTenant(t, lead, "",
-			"CREATE STREAM s",
-			"CREATE CONSUMER c ON s (filter = 'v1.*')",
+			"CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+			"CREATE STREAM s (tn tk_string, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)",
+			"CREATE CONSUMER c ON s",
 		)
 
-		// Emit 2 events on the Global Shard (no tenant) and 2 events on each of 3 distinct tenant shards = 8 events.
-		tenants := append([]string{""}, pickDistinctShardTenants(n, 3)...)
+		// Emit 2 events on each of 4 distinct tenant shards = 8 events.
+		tenants := pickDistinctShardTenants(n, 4)
 		for _, tn := range tenants {
 			execSQLTenant(t, lead, tn,
-				"EMIT INTO s TYPE 'v1.a' PAYLOAD X'01'",
-				"EMIT INTO s TYPE 'v1.b' PAYLOAD X'02'",
+				"EMIT INTO s (type, payload) VALUES ('v1.a', X'01')",
+				"EMIT INTO s (type, payload) VALUES ('v1.b', X'02')",
 			)
 		}
 
@@ -247,8 +263,9 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 			t.Fatalf("consumerEngine still holds %d subscriptions after DROP CONSUMER", remainingSubs)
 		}
 
-		// Recreate Consumer of the same name with filter = 'v2.*' (new ObjectID).
-		execSQLTenant(t, lead, "", "CREATE CONSUMER c ON s (filter = 'v2.*')")
+		// Recreate Consumer of the same name (new ObjectID), which starts at
+		// the latest event.
+		execSQLTenant(t, lead, "", "CREATE CONSUMER c ON s")
 		w3, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatalf("Subscribe recreated consumer: %v", err)
@@ -257,16 +274,15 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 		if err := w3.AddCredits(2); err != nil {
 			t.Fatal(err)
 		}
-		execSQLTenant(t, lead, "",
-			"EMIT INTO s TYPE 'v1.skip' PAYLOAD X'11'",
-			"EMIT INTO s TYPE 'v2.hit' PAYLOAD X'22'",
+		execSQLTenant(t, lead, tenants[0],
+			"EMIT INTO s (type, payload) VALUES ('v2.hit', X'22')",
 		)
 		n.o.Executor.RunUntilQuiet()
 		d, err := w3.Next(t.Context())
 		if err != nil {
 			t.Fatalf("recreated consumer Next: %v", err)
 		}
-		if d.Type != "v2.hit" || !bytes.Equal(d.Payload, []byte{0x22}) {
+		if typeOf(d) != "v2.hit" || d.Tenant != tenants[0] {
 			t.Fatalf("recreated consumer delivered %+v, want v2.hit", d)
 		}
 
@@ -312,8 +328,8 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 
 		const ackWait = 10 * time.Second
 		execSQLTenant(t, lead, "",
-			"CREATE STREAM s",
-			"CREATE CONSUMER c ON s (filter = '#', ack_wait = '10 seconds', max_deliver = 3)",
+			typedStream,
+			"CREATE CONSUMER c ON s WITH (ack_wait = '10 seconds', max_deliver = 3)",
 		)
 		target, err := n.eventTarget("c", catalog.ObjectConsumer, catalog.KindConsumer)
 		if err != nil {
@@ -324,7 +340,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		// Emit 2 events:
 		//  - Event 1 disconnects in the dispatcher hook (after ConsumerDeliver commits, before sub.give).
 		//  - Event 2 disconnects after sub.give queues it, before client reads Next, giving us a real stale receipt.
-		execSQLTenant(t, lead, "", "EMIT INTO s TYPE 'e1' PAYLOAD X'01'")
+		execSQLTenant(t, lead, "", "EMIT INTO s (type, payload) VALUES ('e1', X'01')")
 
 		w1, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
@@ -374,7 +390,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		}
 
 		// Also create an orphan after give / before client read, capturing its stale receipt.
-		execSQLTenant(t, lead, "", "EMIT INTO s TYPE 'e2' PAYLOAD X'02'")
+		execSQLTenant(t, lead, "", "EMIT INTO s (type, payload) VALUES ('e2', X'02')")
 		w2, err := n.Subscribe(t.Context(), "c", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -449,10 +465,10 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		d1, d2 := <-deliveredCh, <-deliveredCh
 		for _, d := range []Delivered{d1, d2} {
 			if d.DeliverCount != 2 {
-				t.Fatalf("redelivered %s has DeliverCount=%d, want 2", d.Type, d.DeliverCount)
+				t.Fatalf("redelivered %s has DeliverCount=%d, want 2", typeOf(d), d.DeliverCount)
 			}
 			if d.Receipt == staleReceipt {
-				t.Fatalf("redelivered %s reused stale receipt", d.Type)
+				t.Fatalf("redelivered %s reused stale receipt", typeOf(d))
 			}
 		}
 
@@ -462,7 +478,7 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		}
 		for _, d := range []Delivered{d1, d2} {
 			if err := settleSQL(t, n, "ACK ON c $p1", d.Receipt, deliveredTenant(t, d)); err != nil {
-				t.Fatalf("ACK of the fresh receipt of %s = %v, want nil", d.Type, err)
+				t.Fatalf("ACK of the fresh receipt of %s = %v, want nil", typeOf(d), err)
 			}
 		}
 	})
@@ -494,9 +510,10 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				}
 			}()
 			execSQLTenant(t, lead1, "",
-				"CREATE STREAM s",
-				"CREATE CONSUMER c1 ON s (filter = 'a.*', ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_age = '30 seconds')",
-				"CREATE CONSUMER c2 ON s (filter = 'b.*', ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_size = '2 MiB')",
+				"CREATE STREAM sa (type Nullable(STRING), payload Nullable(BYTES))",
+				"CREATE STREAM sb (type Nullable(STRING), payload Nullable(BYTES))",
+				"CREATE CONSUMER c1 ON sa WITH (ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_age = '30 seconds')",
+				"CREATE CONSUMER c2 ON sb WITH (ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_size = '2 MiB')",
 			)
 			d1t, err := n1.eventTarget("c1", catalog.ObjectConsumer, catalog.KindConsumer)
 			if err != nil {
@@ -509,7 +526,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			cid1, cid2 = uint64(d1t.id), uint64(d2t.id)
 
 			emit := func(typ string, payload []byte) queryprocessor.Step {
-				return queryprocessor.Step{SQL: "EMIT INTO s TYPE '" + typ + "' PAYLOAD $p1", Params: paramsOf(types.BytesValue(string(payload)))}
+				return queryprocessor.Step{SQL: "EMIT INTO s" + typ[:1] + " (type, payload) VALUES ('" + typ + "', $p1)", Params: paramsOf(types.BytesValue(string(payload)))}
 			}
 			if _, _, err := lead1.ExecuteBatch(t.Context(), queryprocessor.Batch{
 				Steps: []queryprocessor.Step{
@@ -536,7 +553,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				byType[d.Type] = d
+				byType[typeOf(d)] = d
 			}
 			w1.Close()
 			if err := settleSQL(t, n1, "TERM ON c1 $p1", byType["a.dlq"].Receipt, deliveredTenant(t, byType["a.dlq"])); err != nil {
@@ -675,7 +692,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		}
 		synctest.Wait()
 		d := <-delCh
-		if d.Type != "a.inflight" || d.DeliverCount != 2 {
+		if typeOf(d) != "a.inflight" || d.DeliverCount != 2 {
 			t.Fatalf("c1 cold-restart redelivery = %+v, want a.inflight DeliverCount=2", d)
 		}
 		if err := settleSQL(t, n2, "ACK ON c1 $p1", d.Receipt, deliveredTenant(t, d)); err != nil {
@@ -703,8 +720,8 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 		}()
 
 		execSQLTenant(t, lead, "",
-			"CREATE STREAM s",
-			"CREATE CONSUMER c ON s (filter = '#')",
+			typedStream,
+			"CREATE CONSUMER c ON s",
 		)
 		target, err := n.eventTarget("c", catalog.ObjectConsumer, catalog.KindConsumer)
 		if err != nil {

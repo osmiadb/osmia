@@ -314,7 +314,7 @@ names {
 names {
   name: "stream_full_rejected"
   port: PORT_SCENE
-  description: "The Adjudicator rejects an event of `EMIT` with `STREAM_FULL`, because the stream on the shard has no room for it within `max_size`"
+  description: "The Adjudicator rejects an event of `EMIT` with `BUFFER_FULL`, because the Stream or the Queue on the shard has no room for it within `max_size`"
 }
 names {
   name: "stream_drop_oldest"

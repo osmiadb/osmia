@@ -277,7 +277,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 
 	e.ddl(twinStepsQP(w.CreateDDL()...)...)
 	e.execShared(twinStepsQP(w.SeedShared()...)...)
-	e.seedDLQEvents(w.StreamName(), w.ConsumerName(), "", 3)
+	e.seedDLQEvents(w.StreamName(""), w.ConsumerName(""), "", 3)
 
 	// Phase 1: Empty-shard edge — populate 14 tenants across shard_1..7, leaving shard_8 empty.
 	for _, sid := range sids[:len(sids)-1] {
@@ -285,7 +285,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 			e.execTenant(tn, twinStepsQP(w.SeedTenant(tn)...)...)
 		}
 	}
-	e.seedDLQEvents(w.StreamName(), w.ConsumerName(), tenants[0], 3)
+	e.seedDLQEvents(w.StreamName(tenants[0]), w.ConsumerName(tenants[0]), tenants[0], 3)
 
 	for _, q := range w.GenerateCrossStoreQueries() {
 		checkCrossStoreQueryAST(t, e, q)
@@ -359,7 +359,7 @@ func TestWorldTopologyAndRoutingOracle(t *testing.T) {
 
 	// 3. NoTenant dead_letters() touches ONLY shard_0 (B1 routing invariant).
 	e.resetCounters()
-	if _, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT type FROM dead_letters(%s) WHERE tenant IS NULL ORDER BY dead_lettered_at", w.ConsumerName())); err != nil {
+	if _, err := execMultiAndRefQuery(t, e, "", fmt.Sprintf("SELECT type FROM dead_letters(%s) ORDER BY _dead_lettered_at", w.ConsumerName(""))); err != nil {
 		t.Fatal(err)
 	}
 	if e.router.global.scansCalled.Load() == 0 {
@@ -505,11 +505,11 @@ func TestWorldSchemaEvolutionAndBuildAgainOracle(t *testing.T) {
 
 		e.ddl(twinStepsQP(w.CreateDDL()...)...)
 		e.execShared(twinStepsQP(w.SeedShared()...)...)
-		e.seedDLQEvents(w.StreamName(), w.ConsumerName(), "", 2)
+		e.seedDLQEvents(w.StreamName(""), w.ConsumerName(""), "", 2)
 		for _, tn := range tenants {
 			e.execTenant(tn, twinStepsQP(w.SeedTenant(tn)...)...)
 		}
-		e.seedDLQEvents(w.StreamName(), w.ConsumerName(), tenants[0], 2)
+		e.seedDLQEvents(w.StreamName(tenants[0]), w.ConsumerName(tenants[0]), tenants[0], 2)
 
 		for {
 			ev, ok := w.NextEvolution()
@@ -867,7 +867,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 		p := e.start(t, &fixedClock{t0})
 		batch(t, p,
 			step("CREATE TABLE rc_t (id INT64, code STRING, v INT64, PRIMARY KEY (id), UNIQUE (code), INDEX (v))"),
-			step("CREATE STREAM rc_s"),
+			step("CREATE STREAM rc_s (type Nullable(STRING), payload Nullable(BYTES))"),
 		)
 		batch(t, p, step("INSERT INTO rc_t (id, code, v) VALUES (1, 'a', 10), (2, 'b', 20)"))
 
@@ -883,7 +883,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			"UPDATE rc_t SET v = 300 WHERE id = 3",
 			"INSERT INTO rc_t (id, code, v) VALUES (4, 'c', 40) ON CONFLICT (code) DO UPDATE SET v = excluded.v",
 			"DELETE FROM rc_t WHERE id = 2",
-			"EMIT INTO rc_s TYPE 'e1' PAYLOAD X'01' VISIBLE AFTER INTERVAL '1 hour' NAMED 'rc_n1'",
+			"EMIT INTO rc_s (type, payload) VALUES ('e1', X'01') VISIBLE AFTER INTERVAL '1 hour' NAMED 'rc_n1'",
 			"CANCEL ON rc_s NAMED 'rc_n1'",
 		}
 		for i, sql := range dmlSteps {

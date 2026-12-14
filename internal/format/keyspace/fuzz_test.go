@@ -88,7 +88,6 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	addErr(0, func() ([]byte, error) { return keyspace.StreamBySeqKey(3, tenant, 1) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamByEmittedAtKey(3, tenant, -1, 1) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamByVisibleAtKey(3, tenant, 10, 2) })
-	addErr(0, func() ([]byte, error) { return keyspace.StreamUnmatchedKey(3, tenant, 10, 2) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamSchedByIDKey(3, tenant, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamSchedByTimeKey(3, tenant, 10, 2) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamSchedByNameKey(3, tenant, "n") })
@@ -98,7 +97,6 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	f.Add(byte(0), keyspace.StreamShardSchedKey(3, 10, 2))
 	f.Add(byte(0), keyspace.StreamShardMinPosKey(3, 10, keyspace.StreamOwnerTenant))
 	f.Add(byte(0), keyspace.StreamShardMinPosKey(3, 10, keyspace.StreamOwnerConsumer(7)))
-	f.Add(byte(0), keyspace.StreamShardUnmatchedKey(3, 10, 2))
 	f.Add(byte(0), keyspace.ConsumerShardMetaKey(4))
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQAgeKey(4, 10, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerTenantStatsKey(4, tenant) })
@@ -112,7 +110,9 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	})
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerOrderingKey(4, tenant, keyspace.BandInStream, "ord") })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerUnsettledKey(4, tenant, keyspace.BandInStream, 2) })
-	addErr(0, func() ([]byte, error) { return keyspace.ConsumerUnsettledByOrdKey(4, tenant, keyspace.BandOutOfStream, "ord", 2) })
+	addErr(0, func() ([]byte, error) {
+		return keyspace.ConsumerUnsettledByOrdKey(4, tenant, keyspace.BandOutOfStream, "ord", 2)
+	})
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQKey(4, tenant, 10, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQByIDKey(4, tenant, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQByOrdKey(4, tenant, "ord", 10, id) })
@@ -542,25 +542,6 @@ func fuzzStreamKeyDecoders(t *testing.T, data []byte) {
 			fuzzcheck.SameBytes(t, "stream shard min pos key", data, keyspace.StreamShardMinPosKey(sid, pos, owner))
 		}
 	}
-	{
-		var sid, seq uint64
-		var at int64
-		var tn keyspace.Tenant
-		var err error
-		fuzzcheck.Alloc(t, n, func() { sid, tn, at, seq, err = keyspace.DecodeStreamUnmatchedKey(data) })
-		if err == nil {
-			checkCanonicalKey(t, "stream unmatched key", data, func() ([]byte, error) { return keyspace.StreamUnmatchedKey(sid, tn, at, seq) })
-		}
-	}
-	{
-		var sid, seq uint64
-		var at int64
-		var err error
-		fuzzcheck.Alloc(t, n, func() { sid, at, seq, err = keyspace.DecodeStreamShardUnmatchedKey(data) })
-		if err == nil {
-			fuzzcheck.SameBytes(t, "stream shard unmatched key", data, keyspace.StreamShardUnmatchedKey(sid, at, seq))
-		}
-	}
 }
 
 func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
@@ -749,7 +730,7 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 func FuzzDecodeKeyspaceValues(f *testing.F) {
 	ref := keyspace.StreamEventRef{Pos: 7, Size: 128}
 	id := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	ev := keyspace.ConsumerEvent{StreamEventRef: ref, Seq: 9, EmittedAt: -5, VisibleAt: 10, Type: "ev", HasOrderingKey: true, OrderingKey: "ord"}
+	ev := keyspace.ConsumerEvent{StreamEventRef: ref, Seq: 9, EmittedAt: -5, VisibleAt: 10, HasOrderingKey: true, OrderingKey: "ord"}
 
 	if b, err := keyspace.EncodeBitmapValue(keyspace.BitmapNull()); err == nil {
 		f.Add(byte(0), b)
@@ -765,8 +746,8 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 	}
 	f.Add(byte(0), keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: 1, VisibleAt: 2}))
 	f.Add(byte(0), keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: 2}))
-	f.Add(byte(0), keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: 1, EventID: id, Type: "t", HasOrderingKey: true, OrderingKey: "k"}))
-	f.Add(byte(0), keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{StreamEventRef: ref, Seq: 1, EmittedAt: 1, VisibleAt: 2, AfterMicros: 3, Token: 4, HasName: true, Name: "n", Type: "t", HasOrderingKey: true, OrderingKey: "k"}))
+	f.Add(byte(0), keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: 1, EventID: id, HasOrderingKey: true, OrderingKey: "k"}))
+	f.Add(byte(0), keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{StreamEventRef: ref, Seq: 1, EmittedAt: 1, VisibleAt: 2, AfterMicros: 3, Token: 4, HasName: true, Name: "n", HasOrderingKey: true, OrderingKey: "k"}))
 	f.Add(byte(0), keyspace.EncodeStreamEventIDValue(id))
 	f.Add(byte(0), keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{VisibleCount: 1, MinLivePos: 2}))
 	f.Add(byte(0), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 1}))

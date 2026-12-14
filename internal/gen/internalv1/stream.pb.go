@@ -36,8 +36,6 @@ type StreamEventRecord struct {
 	// which the event is visible, in microseconds since the Unix epoch.
 	EmittedAtMicros int64 `protobuf:"fixed64,3,opt,name=emitted_at_micros,json=emittedAtMicros,proto3" json:"emitted_at_micros,omitempty"`
 	VisibleAtMicros int64 `protobuf:"fixed64,4,opt,name=visible_at_micros,json=visibleAtMicros,proto3" json:"visible_at_micros,omitempty"`
-	// The TYPE of the event.
-	Type string `protobuf:"bytes,5,opt,name=type,proto3" json:"type,omitempty"`
 	// The tenant ID of the event. An event with no tenant does not have it.
 	Tenant *string `protobuf:"bytes,6,opt,name=tenant,proto3,oneof" json:"tenant,omitempty"`
 	// The ORDERING KEY of the event, when it has one.
@@ -47,7 +45,9 @@ type StreamEventRecord struct {
 	// The headers of the event, in increasing order of the bytes of their
 	// names. No two headers have the same name.
 	Headers []*StreamEventHeader `protobuf:"bytes,9,rep,name=headers,proto3" json:"headers,omitempty"`
-	Payload []byte               `protobuf:"bytes,10,opt,name=payload,proto3" json:"payload,omitempty"`
+	// The typed columns of the event, in the encoding of the value of a row
+	// of a table: a field for each column, in the order of the column IDs.
+	Payload []byte `protobuf:"bytes,10,opt,name=payload,proto3" json:"payload,omitempty"`
 	// The tenant type ID of the event. An event with no tenant does not have
 	// it.
 	//
@@ -121,13 +121,6 @@ func (x *StreamEventRecord) GetVisibleAtMicros() int64 {
 		return x.VisibleAtMicros
 	}
 	return 0
-}
-
-func (x *StreamEventRecord) GetType() string {
-	if x != nil {
-		return x.Type
-	}
-	return ""
 }
 
 func (x *StreamEventRecord) GetTenant() string {
@@ -236,13 +229,12 @@ var File_internal_v1_stream_proto protoreflect.FileDescriptor
 
 const file_internal_v1_stream_proto_rawDesc = "" +
 	"\n" +
-	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\xde\x03\n" +
+	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\xd6\x03\n" +
 	"\x11StreamEventRecord\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\fR\aeventId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12*\n" +
 	"\x11emitted_at_micros\x18\x03 \x01(\x10R\x0femittedAtMicros\x12*\n" +
-	"\x11visible_at_micros\x18\x04 \x01(\x10R\x0fvisibleAtMicros\x12\x12\n" +
-	"\x04type\x18\x05 \x01(\tR\x04type\x12\x1b\n" +
+	"\x11visible_at_micros\x18\x04 \x01(\x10R\x0fvisibleAtMicros\x12\x1b\n" +
 	"\x06tenant\x18\x06 \x01(\tH\x00R\x06tenant\x88\x01\x01\x12&\n" +
 	"\fordering_key\x18\a \x01(\tH\x01R\vorderingKey\x88\x01\x01\x12\x17\n" +
 	"\x04name\x18\b \x01(\tH\x02R\x04name\x88\x01\x01\x128\n" +
@@ -254,7 +246,7 @@ const file_internal_v1_stream_proto_rawDesc = "" +
 	"\a_tenantB\x0f\n" +
 	"\r_ordering_keyB\a\n" +
 	"\x05_nameB\x11\n" +
-	"\x0f_tenant_type_id\"=\n" +
+	"\x0f_tenant_type_idJ\x04\b\x05\x10\x06R\x04type\"=\n" +
 	"\x11StreamEventHeader\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05valueB\x9d\x01\n" +

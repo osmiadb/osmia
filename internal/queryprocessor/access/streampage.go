@@ -80,7 +80,7 @@ func (o StreamPageOptions) limit() int64 {
 // event. It records the read of the keys that it touched, and of the keys of
 // the index by emitted_at that bound the range.
 func ScanStreamPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, seq, time StreamRange, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
-	id := uint64(s.Def.ID)
+	id := uint64(s.ID)
 	r := StreamRange{Tenant: seq.Tenant, HasLower: seq.HasLower, HasUpper: seq.HasUpper, SeqLower: seq.SeqLower, SeqUpper: seq.SeqUpper}
 	lowerAt := func(v uint64) {
 		if !r.HasLower || v > r.SeqLower {
@@ -127,7 +127,7 @@ func ScanStreamPage(tx StreamReader, src catalog.ReadSource, acct *account.State
 	if err != nil || !ok {
 		return PageScanResult{}, err
 	}
-	return scanEventPage(tx, src, lower, upper, opts, &visibleReader{tx: tx, acct: acct}, fn)
+	return scanEventPage(tx, src, lower, upper, opts, &visibleReader{tx: tx, acct: acct, cols: s.Events.Columns}, fn)
 }
 
 // ScanScheduledPage reads a page of the scheduled events of the tenant kt
@@ -137,7 +137,7 @@ func ScanStreamPage(tx StreamReader, src catalog.ReadSource, acct *account.State
 // StreamColumns and then receipt. It records the read of the keys of the
 // index by visible_at that it touched.
 func ScanScheduledPage(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, kt keyspace.Tenant, opts StreamPageOptions, fn func(values []types.Value, size int) (PageAction, error)) (PageScanResult, error) {
-	id := uint64(s.Def.ID)
+	id := uint64(s.ID)
 	whole, err := keyspace.StreamSchedByTimeSpan(id, kt)
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
@@ -166,7 +166,7 @@ func ScanScheduledPage(tx StreamReader, src catalog.ReadSource, acct *account.St
 	if bytes.Compare(lower, upper) >= 0 {
 		return PageScanResult{}, nil
 	}
-	return scanEventPage(tx, src, lower, upper, opts, &scheduledReader{tx: tx, acct: acct, id: id, kt: kt}, fn)
+	return scanEventPage(tx, src, lower, upper, opts, &scheduledReader{tx: tx, acct: acct, id: id, kt: kt, cols: s.Events.Columns}, fn)
 }
 
 // eventReader reads the event of each key of an index of the events of a
@@ -254,8 +254,10 @@ func scanEventPage(tx StreamReader, src catalog.ReadSource, lower, upper []byte,
 // visibleReader reads the visible events of the keys of the index by
 // sequence number.
 type visibleReader struct {
-	tx         StreamReader
-	acct       *account.Statement
+	tx   StreamReader
+	acct *account.Statement
+	// cols are the columns of the EventSchema of the events.
+	cols       []catalog.Column
 	key, value []byte
 	ref        keyspace.StreamBySeqValue
 }
@@ -281,7 +283,7 @@ func (r *visibleReader) values() ([]types.Value, error) {
 	if err != nil {
 		return nil, err
 	}
-	return EventValues(e)
+	return EventValues(e, r.cols)
 }
 
 // scheduledReader reads the scheduled events of the tenant kt of the Stream
@@ -292,6 +294,8 @@ type scheduledReader struct {
 	acct *account.Statement
 	id   uint64
 	kt   keyspace.Tenant
+	// cols are the columns of the EventSchema of the events.
+	cols []catalog.Column
 	// byID, sched, and event are the key by event ID, its value, and the
 	// event ID of the event of the last call of size.
 	byID  []byte
@@ -338,31 +342,26 @@ func (r *scheduledReader) values() ([]types.Value, error) {
 		return nil, err
 	}
 	e.Seq, e.EmittedAt, e.VisibleAt = r.sched.Seq, r.sched.EmittedAt, r.sched.VisibleAt
-	values, err := EventValues(e)
-	if err != nil {
-		return nil, err
-	}
 	receipt, err := keyspace.EncodeReceipt(keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: r.id, EventID: r.event, Token: r.sched.Token, Tenant: r.kt})
 	if err != nil {
 		return nil, err
 	}
-	return append(values, types.StringValue(receipt)), nil
+	return EventValues(e, r.cols, types.StringValue(receipt))
 }
 
 // ScanScheduled calls fn with the values of each scheduled event of the
-// Stream s in the range r, through the source src, in the order of the keys
-// of the index that r reads: by sequence number when r bounds seq, by
-// emitted_at when r reads by time with a bound, and else by visible_at. The
-// values are in the order of StreamColumns, and then receipt. It records
+// Stream or the Queue s in the range r, through the source src, in the order
+// of the keys of the index that r reads. The values are in the order of
+// ScheduledSystemColumns, and then the columns of the events. It records
 // the read of the range, and passes each event through acct. The events
 // are those at the snapshot of the transaction: no EMIT and no CANCEL of
 // the transaction is in them. A read of every tenant reads the index by
 // visible_at of each tenant with scheduled events, and reads no event with
 // no tenant.
 func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, s catalog.StreamRef, r StreamRange, fn func(values []types.Value) error) error {
-	id := uint64(s.Def.ID)
+	id := uint64(s.ID)
 	if !r.Every {
-		return scanScheduled(tx, src, acct, id, r, fn)
+		return scanScheduled(tx, src, acct, id, s.Events.Columns, r, fn)
 	}
 	owners := keyspace.StreamShardSchedSpan(id)
 	return tx.Scan(src, owners.Start, owners.End, func(key, value []byte) error {
@@ -373,19 +372,16 @@ func ScanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 		if err != nil || !kt.HasTenant() {
 			return err
 		}
-		return scanScheduled(tx, src, acct, id, StreamRange{Tenant: kt}, fn)
+		return scanScheduled(tx, src, acct, id, s.Events.Columns, StreamRange{Tenant: kt, Index: catalog.IndexVisibleAt}, fn)
 	})
 }
 
 // scanScheduled calls fn with the values of each scheduled event of the
-// Stream id in the range r of one tenant, as ScanScheduled does.
-func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id uint64, r StreamRange, fn func(values []types.Value) error) error {
-	lower, upper, ok, err := r.scheduledSpan(id)
-	if err != nil || !ok {
-		return err
-	}
-	er := &scheduledReader{tx: tx, acct: acct, id: id, kt: r.Tenant}
-	return tx.Scan(src, lower, upper, func(key, value []byte) error {
+// Stream or the Queue id, whose events have the columns cols, in the range r
+// of one tenant, as ScanScheduled does.
+func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statement, id uint64, cols []catalog.Column, r StreamRange, fn func(values []types.Value) error) error {
+	er := &scheduledReader{tx: tx, acct: acct, id: id, kt: r.Tenant, cols: cols}
+	visit := func(key, value []byte) error {
 		if _, err := er.size(key, value); err != nil {
 			return err
 		}
@@ -394,47 +390,62 @@ func scanScheduled(tx StreamReader, src catalog.ReadSource, acct *account.Statem
 			return err
 		}
 		return fn(values)
-	})
+	}
+	switch r.Index {
+	case catalog.IndexEventName:
+		key, err := keyspace.StreamSchedByNameKey(id, r.Tenant, r.Name)
+		if err != nil {
+			// A name or a tenant ID that a key cannot hold has no event.
+			return nil
+		}
+		return tx.Scan(src, key, keyAfter(key), visit)
+	case catalog.IndexEventID:
+		key, err := keyspace.StreamSchedByIDKey(id, r.Tenant, r.EventID)
+		if err != nil {
+			return nil
+		}
+		return tx.Scan(src, key, keyAfter(key), func(key, _ []byte) error {
+			return visit(key, keyspace.EncodeStreamEventIDValue(r.EventID))
+		})
+	case catalog.IndexEventSeq, catalog.IndexEmittedAt, catalog.IndexVisibleAt:
+	}
+	lower, upper, ok, err := r.scheduledSpan(id)
+	if err != nil || !ok {
+		return err
+	}
+	return tx.Scan(src, lower, upper, visit)
 }
 
 // scheduledSpan returns the keys of the index of the scheduled events of
-// the Stream id that the range r of one tenant reads: the index by sequence
-// number between the bounds of seq, the index by emitted_at between the
-// bounds of emitted_at, and the whole index by visible_at when r has no
-// bound. ok is false when r holds no key: its tenant is no tenant ID that a
-// key holds, or its bounds leave nothing.
+// the Stream or the Queue id that the range r of one tenant reads: the
+// index by sequence number between the bounds of seq, the index by
+// emitted_at or by visible_at between the bounds of the time. ok is false
+// when r holds no key: its tenant is no tenant ID that a key holds, or its
+// bounds leave nothing.
 func (r StreamRange) scheduledSpan(id uint64) (lower, upper []byte, ok bool, err error) {
 	var (
 		whole keyspace.Span
-		bound func(v uint64, t int64) ([]byte, error)
+		key   func(seq uint64, at int64) ([]byte, error)
 	)
-	switch {
-	case !r.HasLower && !r.HasUpper:
-		whole, err = keyspace.StreamSchedByTimeSpan(id, r.Tenant)
-	case r.ByTime:
+	switch r.Index {
+	case catalog.IndexEmittedAt:
 		whole, err = keyspace.StreamSchedByEmittedAtSpan(id, r.Tenant)
-		bound = func(_ uint64, t int64) ([]byte, error) { return keyspace.StreamSchedByEmittedAtKey(id, r.Tenant, t, 0) }
-	default:
+		key = func(_ uint64, at int64) ([]byte, error) {
+			return keyspace.StreamSchedByEmittedAtKey(id, r.Tenant, at, 0)
+		}
+	case catalog.IndexEventSeq:
 		whole, err = keyspace.StreamSchedBySeqSpan(id, r.Tenant)
-		bound = func(v uint64, _ int64) ([]byte, error) { return keyspace.StreamSchedBySeqKey(id, r.Tenant, v) }
+		key = func(seq uint64, _ int64) ([]byte, error) { return keyspace.StreamSchedBySeqKey(id, r.Tenant, seq) }
+	case catalog.IndexVisibleAt, catalog.IndexEventName, catalog.IndexEventID:
+		whole, err = keyspace.StreamSchedByTimeSpan(id, r.Tenant)
+		key = func(_ uint64, at int64) ([]byte, error) { return keyspace.StreamSchedByTimeKey(id, r.Tenant, at, 0) }
 	}
 	if err != nil {
 		// A tenant ID with the byte that ends a tenant ID in a key has no
 		// event.
 		return nil, nil, false, nil
 	}
-	lower, upper = whole.Start, whole.End
-	if r.HasLower {
-		if lower, err = bound(r.SeqLower, r.TimeLower); err != nil {
-			return nil, nil, false, err
-		}
-	}
-	if r.HasUpper {
-		if upper, err = bound(r.SeqUpper, r.TimeUpper); err != nil {
-			return nil, nil, false, err
-		}
-	}
-	return lower, upper, bytes.Compare(lower, upper) < 0, nil
+	return r.bounded(whole, key)
 }
 
 // firstSeqFrom returns the sequence number of the first event of the tenant

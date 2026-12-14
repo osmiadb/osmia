@@ -152,15 +152,15 @@ errors {
   retry: RETRY_NEVER
 }
 errors {
-  name: "STREAM_FULL"
+  name: "BUFFER_FULL"
   code: RESOURCE_EXHAUSTED
-  situation: "The stream reached its `max_size`"
+  situation: "The Stream or the Queue reached its `max_size`"
   retry: RETRY_NEVER
 }
 errors {
   name: "TENANT_QUOTA_EXCEEDED"
   code: RESOURCE_EXHAUSTED
-  situation: "The tenant reached the `max_size_per_tenant` of the stream"
+  situation: "The tenant reached the `max_size_per_tenant` of the Stream or the Queue"
   retry: RETRY_NEVER
 }
 errors {
@@ -244,6 +244,9 @@ metadata_fields {
   reasons: "CHECK_VIOLATION"
   reasons: "NOT_NULL_VIOLATION"
   reasons: "REFERENCE_VIOLATION"
+  reasons: "NAMED_EVENT_EXISTS"
+  reasons: "BUFFER_FULL"
+  reasons: "TENANT_QUOTA_EXCEEDED"
   values: "SCHEMA"
   values: "TYPE"
   values: "TABLE"
@@ -274,6 +277,9 @@ metadata_fields {
   reasons: "CHECK_VIOLATION"
   reasons: "NOT_NULL_VIOLATION"
   reasons: "REFERENCE_VIOLATION"
+  reasons: "NAMED_EVENT_EXISTS"
+  reasons: "BUFFER_FULL"
+  reasons: "TENANT_QUOTA_EXCEEDED"
 }
 metadata_fields {
   name: "constraint"
@@ -354,3 +360,4 @@ retired: "table"
 retired: "appendIndex"
 retired: "emitIndex"
 retired: "settlementIndex"
+retired: "STREAM_FULL"

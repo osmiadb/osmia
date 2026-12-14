@@ -438,11 +438,10 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	sharedSteps = append(sharedSteps, p.ktSharedSetup()...)
 	anShape := seed.Rand(streamAnalyticsShape)
 	sharedSteps = append(sharedSteps, p.analyticsSharedSetup(anShape)...)
-	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
 		p.ddlOp(ddlSteps),
-		{method: MethodExecuteTx, steps: p.marked(sharedSteps), emits: sharedEmits, minLatestCatalog: true},
+		{method: MethodExecuteTx, steps: p.marked(sharedSteps), minLatestCatalog: true},
 	}
 	for _, tn := range p.tenants {
 		var tenantSteps []Step
@@ -616,7 +615,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 // newCrashTxLoad builds a compact multi-worker load for server VFS crash-point
 // sweeps and store-fault runs. It covers regular worker DML, atomic writes of
 // the rows of a table and of an event of a Stream, arithmetic-minimal
-// WORKQUEUE stream segment rotation (3 events filling seg 0 + 4th starting
+// stream segment rotation (3 events filling seg 0 + 4th starting
 // seg 1 under smallSegmentSize) and a surviving scheduled event, PURGE
 // TENANT, CREATE/EMIT/DROP STREAM, and online ALTER TABLE (tenanted and DROP
 // COLUMN straddle).
@@ -661,17 +660,20 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 		return out
 	}
 
-	// Regular worker 0: first 2 ops + Shard 0 atomic table and Stream op + 4 WORKQUEUE
+	// Regular worker 0: first 2 ops + an atomic table and Stream op + 4
 	// events rotating ev_cw seg 0 -> seg 1 (3 in seg 0, 1 in seg 1) + 1
-	// scheduled event on ev_sched.
+	// scheduled event on ev_sched. The first two events of seg 0 are of
+	// compactTruncatedTenant, which streamCompactTruncateOp truncates, and the
+	// others, and a fifth event, of compactTenant, on the same shard, so
+	// that the drive of the compaction acks two and leaves one in process.
 	var w0 txWorker
 	if len(l.workers) > 0 {
 		w0 = l.workers[0]
 		w0.ops = keepNonWorkQueue(w0.ops, 2)
 	}
 	wqMarker := p.markers + 1
-	wqEvents := make([]loadEvent, 0, 5)
-	for k := range 4 {
+	wqEvents := make([]loadEvent, 0, 6)
+	for k := range 5 {
 		tag := eventTag(wqMarker, k)
 		pad := max(0, 230-len(tag))
 		payload := append([]byte(tag), slices.Repeat([]byte{byte('a' + k)}, pad)...)
@@ -684,23 +686,26 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	wqEvents = append(wqEvents, loadEvent{
 		stream:  schedStream,
 		typ:     eventTypes[0],
-		payload: []byte(eventTag(wqMarker, 4) + "crash-sched"),
+		payload: []byte(eventTag(wqMarker, 5) + "crash-sched"),
 		vis:     visibility{kind: visAfter, after: 5 * time.Second},
 	})
-	wqSteps, _ := p.emitSteps("", wqEvents)
+	w0Tenant, truncated := compactTenant, compactTruncatedTenant()
+	truncatedSteps, _ := p.emitSteps(truncated, wqEvents[:2])
+	wqSteps, _ := p.emitSteps(w0Tenant, wqEvents[2:])
 	w0.ops = append(w0.ops,
-		p.rowsAndEventOp(rng, modes, ""),
+		p.rowsAndEventOp(rng, modes, w0Tenant),
 		txOp{method: MethodExecuteTx, steps: p.marked([]Step{
 			{SQL: "UPDATE " + shCfgTable + " SET v = v + 1, tag = $p1, w = $p2 WHERE k = $p3", Params: []Value{StringValue("crash"), p.writer(), Int64Value(0)}},
 			{SQL: "INSERT INTO " + nomTable + " (id, code, uid, w) VALUES ($p1, $p2, $p3, $p4)", Params: []Value{p.newKey(0), StringValue("crash"), UUIDValue("01900000-0000-7000-8000-00000000c0de"), p.writer()}},
 		})},
-		txOp{method: MethodExecuteTx, steps: p.marked(wqSteps)},
-		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
+		txOp{method: MethodExecuteTx, tenant: truncated, steps: p.markedIn(truncated, truncatedSteps)},
+		txOp{method: MethodExecuteTx, tenant: w0Tenant, steps: p.markedIn(w0Tenant, wqSteps)},
+		p.ddlOp([]Step{{SQL: crashStreamSpec.create()}}),
 		txOp{
 			method:           MethodExecuteTx,
 			minLatestCatalog: true,
 			steps: p.marked([]Step{{
-				SQL:    "EMIT INTO " + crashStream + " TYPE $p1 PAYLOAD $p2",
+				SQL:    "EMIT INTO " + crashStream + " (type, payload) VALUES ($p1, $p2)",
 				Params: []Value{StringValue("order.created"), BytesValue([]byte(eventTag(p.markers+1, 0)))},
 			}}),
 		},
@@ -739,12 +744,12 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	// synchronous checkpoint before SIGTERM runs Close's SyncAllTo.
 	tailTable := p.tenantTables[0]
 	tailOps := []txOp{
-		p.ddlOp([]Step{{SQL: "CREATE STREAM " + crashStream + " (" + crashStreamSpec.settings + ")"}}),
+		p.ddlOp([]Step{{SQL: crashStreamSpec.create()}}),
 		{
 			method:           MethodExecuteTx,
 			minLatestCatalog: true,
 			steps: p.marked([]Step{{
-				SQL:    "EMIT INTO " + crashStream + " TYPE $p1 PAYLOAD $p2",
+				SQL:    "EMIT INTO " + crashStream + " (type, payload) VALUES ($p1, $p2)",
 				Params: []Value{StringValue("order.created"), BytesValue([]byte(eventTag(p.markers+1, 0)))},
 			}}),
 		},
@@ -1533,7 +1538,7 @@ var notRun = map[string]bool{
 	reasons.IdempotencyKeyReused.Reason(): true,
 	// The limits of the Streams, which reject an EMIT and abort its
 	// transaction.
-	reasons.StreamFull.Reason():          true,
+	reasons.BufferFull.Reason():          true,
 	reasons.TenantQuotaExceeded.Reason(): true,
 	// The scheduled events: a name that a scheduled event holds, and a
 	// receipt that names no scheduled event. A CANCEL of a receipt of an

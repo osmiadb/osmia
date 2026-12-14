@@ -15,7 +15,6 @@ import (
 // the default one, one with every limit, and one at the lowest limits.
 func someStreams() []*Stream {
 	full := NewStream(7)
-	full.Retention = RetentionWorkQueue
 	full.HasMaxAge, full.MaxAgeMicros = true, 7*24*3600*1_000_000
 	full.HasMaxSize, full.MaxSizeBytes = true, 10<<30
 	full.HasMaxSizePerTenant, full.MaxSizePerTenantBytes = true, math.MaxUint64
@@ -53,8 +52,6 @@ var invalidStreams = []struct {
 	change func(*Stream)
 }{
 	{"no object ID", func(s *Stream) { s.ID = 0 }},
-	{"no retention", func(s *Stream) { s.Retention = 0 }},
-	{"an unknown retention", func(s *Stream) { s.Retention = 9 }},
 	{"no on_full", func(s *Stream) { s.OnFull = 0 }},
 	{"a max_age under one second", func(s *Stream) { s.HasMaxAge, s.MaxAgeMicros = true, StreamMaxAgeMinMicros-1 }},
 	{"a max_age with no max_age", func(s *Stream) { s.MaxAgeMicros = StreamMaxAgeMinMicros }},
@@ -76,9 +73,6 @@ func TestTheCatalogRefusesAStreamThatABuildCannotUse(t *testing.T) {
 			continue
 		}
 		msg := streamMessage(s)
-		if s.Retention != RetentionLimits && s.Retention != RetentionWorkQueue {
-			msg.Retention = internalv1.StreamRetention(s.Retention)
-		}
 		if s.OnFull == 0 {
 			msg.OnFull = internalv1.StreamOnFull_STREAM_ON_FULL_UNSPECIFIED
 		}
@@ -98,7 +92,7 @@ func TestACloneOfAStreamChangesAlone(t *testing.T) {
 	if !reflect.DeepEqual(*s, want) {
 		t.Errorf("a change of the clone changed the stream to %+v, want %+v", *s, want)
 	}
-	if c.ID != s.ID || c.Retention != s.Retention {
+	if c.ID != s.ID || c.OnFull == s.OnFull {
 		t.Errorf("the clone is %+v, want a copy of %+v", c, s)
 	}
 }

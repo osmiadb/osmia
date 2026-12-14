@@ -25,13 +25,17 @@ import (
 // the mode 1, the events with no tenant in the mode 2, and the events of
 // every shard in the mode 3. The number of the workers is the state of the
 // node, which the Server of the context gives. No Consumer is paused: the
-// views show each as 'ACTIVE'.
+// views show each as 'ACTIVE'. A Consumer receives every event of its
+// Stream: the column filter of system.consumers is '#', the pattern that
+// matches every event.
 
 // The values of the column state of the views of the Consumers.
 const (
 	consumerActive       = "ACTIVE"
 	inflightDelivered    = "INFLIGHT"
 	inflightRetryWaiting = "RETRY_WAITING"
+	// filterEveryEvent is the value of the column filter.
+	filterEveryEvent = "#"
 )
 
 // eachConsumer calls fn with the name of the namespace, the name, and the
@@ -77,7 +81,7 @@ func readConsumers(c *Context, yield func(row systemviews.ConsumersRow[types.Val
 			ConsumerName:           types.StringValue(name),
 			StreamSchema:           types.StringValue(d.StreamSchema),
 			StreamName:             types.StringValue(d.StreamName),
-			Filter:                 types.StringValue(d.Filter),
+			Filter:                 types.StringValue(filterEveryEvent),
 			MaxInflightPerTenant:   types.Uint64Value(d.MaxInflightPerTenant),
 			AckWait:                ackWait,
 			MaxDeliver:             types.Uint64Value(d.MaxDeliver),

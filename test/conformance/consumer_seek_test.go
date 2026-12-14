@@ -71,8 +71,8 @@ func valuesOf(t *testing.T, cl *client, sql string) []*osmiav1.Value {
 // SEEK CONSUMER TO EARLIEST gives again every event that the Stream keeps,
 // in the order in which the events became visible, also the events that the
 // Consumer completed. TO LATEST skips the visible events. TO TIMESTAMP gives
-// again the events whose visible_at is the time or after it, and TO SEQ the
-// events whose seq is the number or more, from the exact bound. A place
+// again the events whose _visible_at is the time or after it, and TO SEQ the
+// events whose _seq is the number or more, from the exact bound. A place
 // after the visible events skips the events before it that become visible
 // later, a scheduled event among them, and takes the events at the place
 // and after it.
@@ -80,14 +80,14 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 		for _, typ := range []string{"e1", "e2", "e3"} {
 			cl.emitIn(t, "", emitStep(typ))
 			advance(time.Second)
 		}
 		w := newSeekWorker(t, g, "w")
 		w.ack(t, "e1", "e2", "e3")
-		e2 := valuesOf(t, cl, "SELECT visible_at, seq FROM jobs WHERE type = 'e2'")
+		e2 := valuesOf(t, cl, "SELECT _visible_at, _seq FROM jobs WHERE type = 'e2'")
 		for _, s := range []struct {
 			step *osmiav1.SqlStep
 			want []string
@@ -106,18 +106,18 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 		// A time after the visible events: an event of the commit and a
 		// scheduled event before it are skipped, and the events at the time
 		// and after it are taken.
-		last := valuesOf(t, cl, "SELECT visible_at FROM jobs WHERE type = 'e3'")[0].GetTimestampValue().AsTime()
+		last := valuesOf(t, cl, "SELECT _visible_at FROM jobs WHERE type = 'e3'")[0].GetTimestampValue().AsTime()
 		place := last.Add(time.Hour)
 		at := func(d time.Duration) *osmiav1.Value {
 			ts := place.Add(d)
 			return timestampValue(ts.Unix(), int32(ts.Nanosecond()))
 		}
 		cl.emitIn(t, "",
-			sqlStep("EMIT INTO jobs TYPE 's1' PAYLOAD X'' VISIBLE AT $p1", at(-30*time.Minute)),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('s1', X'') VISIBLE AT $p1", at(-30*time.Minute)),
 			sqlStep("SEEK CONSUMER w TO TIMESTAMP $p1", at(0)),
 			emitStep("n1"),
 		)
-		cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'f1' PAYLOAD X'' VISIBLE AT $p1", at(0)))
+		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('f1', X'') VISIBLE AT $p1", at(0)))
 		w.take(t)
 		advance(2 * time.Hour)
 		cl.emitIn(t, "", emitStep("n2"))
@@ -125,9 +125,9 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 
 		// A sequence number after the visible events: the scheduled event
 		// emitted before the SEEK is below it.
-		cl.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 's2' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 minutes'"), emitStep("n3"))
+		cl.emitIn(t, "", sqlStep("EMIT INTO jobs (type, payload) VALUES ('s2', X'') VISIBLE AFTER INTERVAL '10 minutes'"), emitStep("n3"))
 		w.ack(t, "n3")
-		cl.emitIn(t, "", sqlStep("SEEK CONSUMER w TO SEQ (SELECT max(seq) FROM jobs WHERE type = 'n3') + 1"))
+		cl.emitIn(t, "", sqlStep("SEEK CONSUMER w TO SEQ (SELECT max(_seq) FROM jobs WHERE type = 'n3') + 1"))
 		cl.emitIn(t, "", emitStep("n4"))
 		w.ack(t, "n4")
 		advance(20 * time.Minute)
@@ -141,22 +141,20 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 // once: ACK, NAK, and TERM in a transaction, and Extend, fail with
 // RECEIPT_INVALID. Its events in process leave
 // max_inflight_per_tenant at once, so the tenant takes a delivery again
-// before their ack_wait passes. The deliveries of the other tenants, and of
-// the events with no tenant, stay valid. A SEEK with no tenant ID moves the
-// events with no tenant alone.
+// before their ack_wait passes. The deliveries of the other tenants stay
+// valid.
 func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, _ := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 1, ack_wait = '1 hour')"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 1, ack_wait = '1 hour')"))
 		cl.emitIn(t, "acme", emitStep("a1"), emitStep("a2"))
-		cl.emitIn(t, "beta", emitStep("b1"))
-		cl.emitIn(t, "", emitStep("n1"))
+		cl.emitIn(t, "beta", emitStep("b1"), emitStep("b2"))
 		w := newSeekWorker(t, g, "w")
-		w.cs.credit(t, 3)
-		got := byType(t, w.cs.take(t, 3))
+		w.cs.credit(t, 2)
+		got := byType(t, w.cs.take(t, 2))
 		w.cs.quiet(t)
-		a1, b1, n1 := got["a1"].GetReceipt(), got["b1"].GetReceipt(), got["n1"].GetReceipt()
+		a1, b1 := got["a1"].GetReceipt(), got["b1"].GetReceipt()
 
 		cl.emitIn(t, "acme", sqlStep("SEEK CONSUMER w TO EARLIEST"))
 		wantAll(t, "Settle of a receipt from before the SEEK", g.settleReasons(t,
@@ -170,11 +168,11 @@ func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 		if again.GetDeliverCount() != 1 {
 			t.Errorf("the delivery after the SEEK has %d deliveries, want 1", again.GetDeliverCount())
 		}
-		g.settleOK(t, extendAction(b1), extendAction(n1))
+		g.settleOK(t, extendAction(b1))
 
-		cl.emitIn(t, "", sqlStep("SEEK CONSUMER w TO LATEST"))
-		wantAll(t, "Settle of a receipt of an event with no tenant from before the SEEK", g.settleReasons(t, ackAction(n1)), "RECEIPT_INVALID")
-		g.settleOK(t, ackAction(b1), ackAction(again.GetReceipt()))
+		cl.emitIn(t, "beta", sqlStep("SEEK CONSUMER w TO LATEST"))
+		wantAll(t, "Settle of a receipt of the other tenant from before its SEEK", g.settleReasons(t, ackAction(b1)), "RECEIPT_INVALID")
+		g.settleOK(t, ackAction(again.GetReceipt()))
 		w.ack(t, "a2")
 	}))
 }
@@ -188,7 +186,7 @@ func TestASeekKeepsTheDLQ(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 		cl.emitIn(t, "", emitStep("d1"), emitStep("d2"), emitStep("d3"), emitStep("d4"))
 		w := newSeekWorker(t, g, "w")
 		got := byType(t, w.take(t, "d1", "d2", "d3", "d4"))
@@ -202,7 +200,7 @@ func TestASeekKeepsTheDLQ(t *testing.T) {
 		ms := w.take(t, "d1", "d3", "d4")
 		for _, m := range ms {
 			if m.GetRedriveCount() != 0 || m.GetDeliverCount() != 1 {
-				t.Errorf("the delivery of %s after the SEEK has %d deliveries and %d redrives, want 1 and 0", m.GetType(), m.GetDeliverCount(), m.GetRedriveCount())
+				t.Errorf("the delivery of %s after the SEEK has %d deliveries and %d redrives, want 1 and 0", typeOf(m), m.GetDeliverCount(), m.GetRedriveCount())
 			}
 			g.settleOK(t, ackAction(m.GetReceipt()))
 		}
@@ -217,7 +215,7 @@ func TestASeekOfManyEventsGivesEachEventOnce(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, advance := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 1000)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight = 1000)"))
 		const events = 600
 		var types []string
 		for i := 0; i < events; i += 200 {
@@ -246,19 +244,19 @@ func TestASeekAndTheResetOfATableCommitTogether(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
 		_, cl, g, _ := dlqOpsServer(t, c)
-		cl.execDDL(t, sqlStep("CREATE STREAM sales"), sqlStep("CREATE CONSUMER projector ON sales"),
+		cl.execDDL(t, sqlStep("CREATE STREAM sales (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER projector ON sales"),
 			sqlStep("CREATE TABLE totals (kind STRING, n INT64, PRIMARY KEY (kind))"))
 		cl.emitIn(t, "",
-			sqlStep("EMIT INTO sales TYPE 'book' PAYLOAD X''"),
-			sqlStep("EMIT INTO sales TYPE 'pen' PAYLOAD X''"),
-			sqlStep("EMIT INTO sales TYPE 'book' PAYLOAD X''"),
+			sqlStep("EMIT INTO sales (type, payload) VALUES ('book', X'')"),
+			sqlStep("EMIT INTO sales (type, payload) VALUES ('pen', X'')"),
+			sqlStep("EMIT INTO sales (type, payload) VALUES ('book', X'')"),
 		)
 		w := newSeekWorker(t, g, "projector")
 		project := func() {
 			t.Helper()
 			for _, m := range w.take(t, "book", "pen", "book") {
 				cl.emitIn(t, "",
-					sqlStep("INSERT INTO totals (kind, n) VALUES ($p1, 1) ON CONFLICT (kind) DO UPDATE SET n = totals.n + 1", stringValue(m.GetType())),
+					sqlStep("INSERT INTO totals (kind, n) VALUES ($p1, 1) ON CONFLICT (kind) DO UPDATE SET n = totals.n + 1", stringValue(typeOf(m))),
 					sqlStep("ACK ON projector $p1", stringValue(m.GetReceipt())),
 				)
 			}
@@ -281,10 +279,10 @@ func TestASeekAndTheResetOfATableCommitTogether(t *testing.T) {
 }
 
 // SEEK CONSUMER checks its statement as the other statements on Consumers
-// do: a Consumer of a 'WORKQUEUE' Stream fails with INVALID_REQUEST, assert
-// with INVALID_REQUEST because a SEEK has no count, a Query cannot send it,
-// EXPLAIN shows the reads of its subqueries and nothing else, a name that is
-// not a Consumer fails with OBJECT_NOT_FOUND, a place of another type with
+// do: assert fails with INVALID_REQUEST because a SEEK has no count, a
+// Query cannot send it, EXPLAIN shows the reads of its subqueries and
+// nothing else, a name that is not a Consumer, also the name of a Queue,
+// fails with OBJECT_NOT_FOUND, a place of another type with
 // TYPE_MISMATCH, a NULL place with INVALID_VALUE, and a negative sequence
 // number with VALUE_OUT_OF_RANGE.
 func TestTheStatementOfASeekChecksItsParts(t *testing.T) {
@@ -292,14 +290,13 @@ func TestTheStatementOfASeekChecksItsParts(t *testing.T) {
 	runScenario(t, dlqScenario(BatchOnly("the test checks the statements, which fail before the commit, so the send mode does not change them"), func(t *testing.T, c combination) {
 		_, cl, _, _ := dlqOpsServer(t, c)
 		cl.execDDL(t,
-			sqlStep("CREATE STREAM jobs"),
+			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER w ON jobs"),
-			sqlStep("CREATE STREAM queue (retention = 'WORKQUEUE')"),
-			sqlStep("CREATE CONSUMER q ON queue"),
+			sqlStep("CREATE QUEUE q (a INT64)"),
 			sqlStep("CREATE TABLE marks (k INT64, PRIMARY KEY (k))"),
 		)
 		invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
-		cl.fails(t, invalid, sqlStep("SEEK CONSUMER q TO EARLIEST"))
+		cl.fails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "CONSUMER", "objectName": "public.q"}}, sqlStep("SEEK CONSUMER q TO EARLIEST"))
 		cl.fails(t, invalid, &osmiav1.SqlStep{Sql: "SEEK CONSUMER w TO LATEST", Assert: countEq(0)})
 		got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SEEK CONSUMER w TO LATEST"})
 		checkFailure(t, "Query of SEEK CONSUMER", got, invalid)

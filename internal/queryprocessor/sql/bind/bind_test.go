@@ -368,13 +368,11 @@ func TestBindProjectionsCastAndUnnestForms(t *testing.T) {
 }
 
 // The statements and the forms that this server does not build, such as
-// typed EMIT, return UNIMPLEMENTED.
+// EMIT ASYNC INTO, return UNIMPLEMENTED.
 func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
 	for _, sql := range []string{
-		"EMIT INTO s (id) VALUES (1)",
-		"EMIT INTO s",
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT FORCE",
 		"SELECT * FROM unsettled_events(w)",
@@ -384,7 +382,7 @@ func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 		"DELETE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
 		"INSERT INTO dead_letters(w) (id) VALUES (1)",
 		"INSERT INTO t (id) VALUES (1) ON ROW ERROR SKIP",
-		"EMIT INTO s TYPE 'a' PAYLOAD X'00' FROM unnest($events) ON ROW ERROR SKIP",
+		"EMIT INTO s (id) VALUES (e) FROM unnest($events) AS e ON ROW ERROR SKIP",
 		"CREATE TOKEN ISSUER company_auth FOR 'https://auth.example.com' WITH (roles = ARRAY['app'])",
 	} {
 		if _, err := bindIn(t, sql, c, c); reasonOf(err) != reasons.Unimplemented {

@@ -227,7 +227,7 @@ func TestExplainShowsTheReadsOfOptionalTerms(t *testing.T) {
 				sqlStep("CREATE TABLE owners (id INT64, name Nullable(STRING), PRIMARY KEY (id), INDEX (name))"),
 				sqlStep("CREATE TABLE pets (id INT64, owner_id Nullable(INT64), kind STRING, PRIMARY KEY (id), LINK owner (owner_id) TO owners ENFORCED, INDEX (kind), INDEX (owner_id))"),
 				sqlStep("CREATE TABLE notes (id INT64, owner_id INT64, PRIMARY KEY (id), LINK owner (owner_id) TO owners ENFORCED, INDEX (owner_id))"),
-				sqlStep("CREATE STREAM ev"),
+				sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"),
 			)
 			for _, tc := range []struct {
 				sql    string
@@ -356,9 +356,9 @@ func TestOptionalTermsOfEmitAndOfAReadOfAStream(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTasks), sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTasks), sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.batch(t, sqlStep(insertTasks))
-			const emit = "EMIT INTO ev TYPE status PAYLOAD X'' FROM tasks WHERE OPTIONAL (status = $status) AND OPTIONAL (due > $due) ORDER BY id"
+			const emit = "EMIT INTO ev (type, payload) VALUES (status, X'') FROM tasks WHERE OPTIONAL (status = $status) AND OPTIONAL (due > $due) ORDER BY id"
 			for _, tc := range []struct {
 				params map[string]*osmiav1.Value
 				count  uint64
@@ -371,7 +371,7 @@ func TestOptionalTermsOfEmitAndOfAReadOfAStream(t *testing.T) {
 					t.Errorf("%s with %v has the count %d, want %d", emit, tc.params, got, tc.count)
 				}
 			}
-			const read = "SELECT seq FROM ev WHERE seq > $after AND OPTIONAL (type = $type) ORDER BY seq"
+			const read = "SELECT _seq FROM ev WHERE _seq > $after AND OPTIONAL (type = $type) ORDER BY _seq"
 			for _, tc := range []struct {
 				params map[string]*osmiav1.Value
 				want   []uint64

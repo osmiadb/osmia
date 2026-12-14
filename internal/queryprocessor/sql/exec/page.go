@@ -276,12 +276,12 @@ func (r *run) streamSelectPage(pp *plan.PagePlan, hasTok bool, tok decodedPageTo
 	if sp.Scan.Scheduled {
 		return r.scheduledKeyOrderPage(pp, rng.Tenant, hasTok, tok, page, env, out)
 	}
-	seqRng, timeRng := rng, access.StreamRange{Tenant: rng.Tenant, ByTime: true}
-	if rng.ByTime {
+	seqRng, timeRng := rng, access.StreamRange{Tenant: rng.Tenant, Index: catalog.IndexEmittedAt}
+	if rng.Index == catalog.IndexEmittedAt {
 		seqRng, timeRng = access.StreamRange{Tenant: rng.Tenant}, rng
 	} else if len(sp.TimeLower)+len(sp.TimeUpper) > 0 {
 		byTime := *sp.Scan
-		byTime.ByTime, byTime.Lower, byTime.Upper = true, sp.TimeLower, sp.TimeUpper
+		byTime.Index, byTime.Lower, byTime.Upper = catalog.IndexEmittedAt, sp.TimeLower, sp.TimeUpper
 		if timeRng, ok, err = streamRange(&byTime, nil, env); err != nil {
 			return 0, PageTokens{}, err
 		} else if !ok {

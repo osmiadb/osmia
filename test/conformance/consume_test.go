@@ -347,21 +347,21 @@ func consumeClockScenario(run func(t *testing.T, cl *client, advance func(time.D
 func TestConsumeDeliversTheEventsAndAckCompletesThem(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"))
-		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'before' PAYLOAD X'00'"))
-		cl.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds')"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"))
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('before', X'00')"))
+		cl.execDDL(t, sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds')"))
 		cl.batch(t,
-			sqlStep("EMIT INTO jobs TYPE 'a.b' ORDERING KEY 'k' HEADERS MAP['h' => 'v'] PAYLOAD X'01'"),
-			sqlStep("EMIT INTO jobs TYPE 'c' PAYLOAD X'02'"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('a.b', X'01') ORDERING KEY 'k' HEADERS MAP['h' => 'v']"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('c', X'02')"),
 		)
 		cs := cl.consume(t, "w")
 		cs.credit(t, 2)
 		got := cs.take(t, 2)
 		first, second := got[0], got[1]
-		if first.GetType() != "a.b" || string(first.GetPayload()) != "\x01" || first.GetHeaders()["h"] != "v" || first.GetOrderingKey() != "k" {
+		if typeOf(first) != "a.b" || string(payloadOf(first)) != "\x01" || first.GetHeaders()["h"] != "v" || first.GetOrderingKey() != "k" {
 			t.Errorf("the first delivery = %v, want the event of the TYPE a.b", first)
 		}
-		if second.GetType() != "c" || second.GetOrderingKey() != "" {
+		if typeOf(second) != "c" || second.GetOrderingKey() != "" {
 			t.Errorf("the second delivery = %v, want the event of the TYPE c", second)
 		}
 		for _, m := range got {
@@ -387,16 +387,37 @@ func (c *client) emitN(t *testing.T, tenant, stream, typ string, n int) {
 	t.Helper()
 	steps := make([]*osmiav1.SqlStep, n)
 	for i := range steps {
-		steps[i] = sqlStep(fmt.Sprintf("EMIT INTO %s TYPE '%s' PAYLOAD X'%02x'", stream, typ, i%256))
+		steps[i] = sqlStep(fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('%s', X'%02x')", stream, typ, i%256))
 	}
 	c.batchIn(t, tenant, steps...)
 }
 
-// eventTypes returns the TYPE of each delivery.
+// deliveredValue returns the value of the column name of the delivery m,
+// or nil when m has no such column.
+func deliveredValue(m *osmiav1.DeliveredMessage, name string) *osmiav1.Value {
+	for i, c := range m.GetColumns() {
+		if c.GetName() == name {
+			return m.GetValues()[i]
+		}
+	}
+	return nil
+}
+
+// typeOf returns the value of the column type of the delivery m.
+func typeOf(m *osmiav1.DeliveredMessage) string {
+	return deliveredValue(m, "type").GetStringValue()
+}
+
+// payloadOf returns the value of the column payload of the delivery m.
+func payloadOf(m *osmiav1.DeliveredMessage) []byte {
+	return deliveredValue(m, "payload").GetBytesValue()
+}
+
+// eventTypes returns the column type of each delivery.
 func eventTypes(ms []*osmiav1.DeliveredMessage) []string {
 	out := make([]string, len(ms))
 	for i, m := range ms {
-		out[i] = m.GetType()
+		out[i] = typeOf(m)
 	}
 	return out
 }
@@ -422,7 +443,7 @@ func failsWith(t *testing.T, what string, err error, code connect.Code, reason s
 func TestConsumeRefusesAStreamThatBreaksItsForm(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 		credit := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Credit{Credit: &osmiav1.PullCredit{Count: 1}}}
 		first := cl.openConsume(t)
 		first.send(t, credit)
@@ -447,29 +468,27 @@ func TestConsumeRefusesAStreamThatBreaksItsForm(t *testing.T) {
 	}))
 }
 
-// A Consumer with start_at 'LATEST' takes the events that become visible
-// after it is created, one with 'EARLIEST' every event that the Stream keeps,
-// and one with a time the events whose visible_at is at that time or after
-// it. A Consumer takes the events whose TYPE its filter matches.
-func TestAConsumerTakesTheEventsFromItsStartAndItsFilter(t *testing.T) {
+// A Consumer with START AT LATEST takes the events that become visible
+// after it is created, one with EARLIEST every event that the Stream keeps,
+// and one with a time the events whose _visible_at is at that time or after
+// it. A Consumer takes every event of its Stream.
+func TestAConsumerTakesTheEventsFromItsStart(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM ev"))
-		cl.batch(t, sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X'00'"))
+		cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
+		cl.batch(t, sqlStep("EMIT INTO ev (type, payload) VALUES ('old', X'00')"))
 		mid := adv(time.Hour)
-		cl.batch(t, sqlStep("EMIT INTO ev TYPE 'mid' PAYLOAD X'00'"))
+		cl.batch(t, sqlStep("EMIT INTO ev (type, payload) VALUES ('mid', X'00')"))
 		cl.execDDL(t,
 			sqlStep("CREATE CONSUMER latest ON ev"),
-			sqlStep("CREATE CONSUMER earliest ON ev (start_at = 'EARLIEST')"),
-			sqlStep("CREATE CONSUMER since ON ev (start_at = '"+mid.UTC().Truncate(time.Second).Format(time.RFC3339)+"')"),
-			sqlStep("CREATE CONSUMER emails ON ev (start_at = 'EARLIEST', filter = 'email.*')"),
-			sqlStep("CREATE CONSUMER anything ON ev (start_at = 'EARLIEST', filter = 'email.#')"),
+			sqlStep("CREATE CONSUMER earliest ON ev START AT EARLIEST"),
+			sqlStep("CREATE CONSUMER since ON ev START AT TIMESTAMP '"+mid.UTC().Truncate(time.Second).Format(time.RFC3339)+"'"),
 		)
 		cl.batch(t,
-			sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X'00'"),
-			sqlStep("EMIT INTO ev TYPE 'email' PAYLOAD X'00'"),
-			sqlStep("EMIT INTO ev TYPE 'email.send' PAYLOAD X'00'"),
-			sqlStep("EMIT INTO ev TYPE 'email.send.welcome' PAYLOAD X'00'"),
+			sqlStep("EMIT INTO ev (type, payload) VALUES ('new', X'00')"),
+			sqlStep("EMIT INTO ev (type, payload) VALUES ('email', X'00')"),
+			sqlStep("EMIT INTO ev (type, payload) VALUES ('email.send', X'00')"),
+			sqlStep("EMIT INTO ev (type, payload) VALUES ('email.send.welcome', X'00')"),
 		)
 		for _, c := range []struct {
 			name string
@@ -478,8 +497,6 @@ func TestAConsumerTakesTheEventsFromItsStartAndItsFilter(t *testing.T) {
 			{"latest", []string{"new", "email", "email.send", "email.send.welcome"}},
 			{"earliest", []string{"old", "mid", "new", "email", "email.send", "email.send.welcome"}},
 			{"since", []string{"mid", "new", "email", "email.send", "email.send.welcome"}},
-			{"emails", []string{"email.send"}},
-			{"anything", []string{"email", "email.send", "email.send.welcome"}},
 		} {
 			cs := cl.consume(t, c.name)
 			cs.credit(t, uint32(len(c.want)+1))
@@ -491,59 +508,14 @@ func TestAConsumerTakesTheEventsFromItsStartAndItsFilter(t *testing.T) {
 	}))
 }
 
-// On a 'WORKQUEUE' Stream, an event that no Consumer takes stays in the
-// Stream, and a Consumer created later takes it. An ACK and a TERM take the
-// event out of the Stream. When a Consumer is dropped, the events that it
-// did not finish stay, and a Consumer created again takes them.
-func TestAWorkQueueConsumerTakesTheEventsThatNoConsumerTook(t *testing.T) {
-	parallel(t)
-	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM q (retention = 'WORKQUEUE')"))
-		cl.batch(t,
-			sqlStep("EMIT INTO q TYPE 'a.one' PAYLOAD X'01'"),
-			sqlStep("EMIT INTO q TYPE 'b.one' PAYLOAD X'02'"),
-			sqlStep("EMIT INTO q TYPE 'a.two' PAYLOAD X'03'"),
-		)
-		cl.execDDL(t, sqlStep("CREATE CONSUMER a ON q (filter = 'a.*')"))
-		cs := cl.consume(t, "a")
-		cs.credit(t, 3)
-		got := cs.take(t, 2)
-		if !slices.Equal(eventTypes(got), []string{"a.one", "a.two"}) {
-			t.Fatalf("the late Consumer got %q, want the events of a.* from before it", eventTypes(got))
-		}
-		cs.quiet(t)
-		cl.settleOK(t, ackAction(got[0].GetReceipt()), termAction(got[1].GetReceipt(), "bad"))
-		cl.checkTx(t, "", "SELECT type FROM q ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, typeRows("b.one"), true)
-
-		cl.batch(t, sqlStep("EMIT INTO q TYPE 'a.three' PAYLOAD X'04'"), sqlStep("EMIT INTO q TYPE 'a.four' PAYLOAD X'05'"))
-		three := cs.next(t)
-		if three.GetType() != "a.three" {
-			t.Fatalf("the Consumer got %q, want a.three", three.GetType())
-		}
-		cl.execDDL(t, sqlStep("DROP CONSUMER a"))
-		if got := cl.settleReasons(t, ackAction(three.GetReceipt())); got[0] != "OBJECT_NOT_FOUND" {
-			t.Errorf("an ACK on the dropped Consumer = %s, want OBJECT_NOT_FOUND", got[0])
-		}
-		cl.execDDL(t, sqlStep("CREATE CONSUMER again ON q (filter = 'a.#')"))
-		again := cl.consume(t, "again")
-		again.credit(t, 3)
-		if got := eventTypes(again.take(t, 2)); !slices.Equal(got, []string{"a.three", "a.four"}) {
-			t.Errorf("the Consumer created again got %q, want the events that the dropped Consumer left", got)
-		}
-		again.quiet(t)
-		cl.checkTx(t, "", "SELECT type FROM q ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, typeRows("b.one", "a.three", "a.four"), true)
-	}))
-}
-
 // The workers of one Consumer share its events by their credits: each gets
 // as many events as it gave credits. A credit of one gets an event from any
 // shard that has one.
 func TestTheWorkersOfAConsumerShareItsEventsByTheirCredits(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
-		tenants := probeDistinctTenants(t, cl.srv, cl, 3)
-		cl.emitN(t, "", "jobs", "none", 2)
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs"))
+		tenants := probeDistinctTenants(t, cl.srv, cl, 4)
 		for _, tn := range tenants {
 			cl.emitN(t, tn, "jobs", "of."+tn, 2)
 		}
@@ -555,9 +527,9 @@ func TestTheWorkersOfAConsumerShareItsEventsByTheirCredits(t *testing.T) {
 		two.quiet(t)
 		count := map[string]int{}
 		for _, m := range got {
-			count[m.GetType()]++
+			count[typeOf(m)]++
 		}
-		if count["none"] != 2 || len(count) != 4 {
+		if len(count) != 4 {
 			t.Errorf("the workers got the events %v, want the 8 events of the shards", count)
 		}
 		for i := range 2 {
@@ -577,7 +549,7 @@ func TestTheWorkersOfAConsumerShareItsEventsByTheirCredits(t *testing.T) {
 func TestTheTenantsOfAShardGetTheirEventsInTurn(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 100)"))
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 100)"))
 		ts := probeSameShardTenants(t, cl.srv, cl, 3)
 		cl.emitN(t, ts[0], "jobs", ts[0], 12)
 		cl.emitN(t, ts[1], "jobs", ts[1], 6)
@@ -610,18 +582,19 @@ func TestTheTenantsOfAShardGetTheirEventsInTurn(t *testing.T) {
 }
 
 // max_inflight_per_tenant bounds the events of a tenant in delivery or
-// waiting for a redelivery: a further event waits until one settles. It does
-// not bound the events with no tenant.
+// waiting for a redelivery: a further event waits until one settles. It
+// does not bound the events of the other tenants.
 func TestMaxInflightPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (max_inflight_per_tenant = 2)"))
-		tn := probeDistinctTenants(t, cl.srv, cl, 1)[0]
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs WITH (max_inflight_per_tenant = 2)"))
+		ts := probeDistinctTenants(t, cl.srv, cl, 2)
+		tn := ts[0]
 		cl.emitN(t, tn, "jobs", "t", 3)
-		cl.emitN(t, "", "jobs", "none", 4)
+		cl.emitN(t, ts[1], "jobs", "other", 2)
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
-		got := cs.take(t, 6)
+		got := cs.take(t, 4)
 		cs.quiet(t)
 		var tenant []*osmiav1.DeliveredMessage
 		for _, m := range got {
@@ -647,12 +620,12 @@ func TestMaxInflightPerTenantBoundsTheEventsOfATenantInProcess(t *testing.T) {
 func TestTheEventsOfAnOrderingKeyAreInProcessOneAtATime(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 		cl.batch(t,
-			sqlStep("EMIT INTO jobs TYPE 'k1.a' ORDERING KEY 'k1' PAYLOAD X''"),
-			sqlStep("EMIT INTO jobs TYPE 'k1.b' ORDERING KEY 'k1' PAYLOAD X''"),
-			sqlStep("EMIT INTO jobs TYPE 'k2.a' ORDERING KEY 'k2' PAYLOAD X''"),
-			sqlStep("EMIT INTO jobs TYPE 'none' PAYLOAD X''"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('k1.a', X'') ORDERING KEY 'k1'"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('k1.b', X'') ORDERING KEY 'k1'"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('k2.a', X'') ORDERING KEY 'k2'"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('none', X'')"),
 		)
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
@@ -663,13 +636,13 @@ func TestTheEventsOfAnOrderingKeyAreInProcessOneAtATime(t *testing.T) {
 		cs.quiet(t)
 		cl.settleOK(t, nakAction(got[0].GetReceipt(), durationpb.New(0), "again"))
 		again := cs.next(t)
-		if again.GetType() != "k1.a" || again.GetDeliverCount() != 2 {
+		if typeOf(again) != "k1.a" || again.GetDeliverCount() != 2 {
 			t.Fatalf("after a NAK, the stream got %v, want k1.a again", again)
 		}
 		cs.quiet(t)
 		cl.settleOK(t, termAction(again.GetReceipt(), "give up"))
-		if m := cs.next(t); m.GetType() != "k1.b" {
-			t.Errorf("after a TERM, the stream got %q, want k1.b", m.GetType())
+		if m := cs.next(t); typeOf(m) != "k1.b" {
+			t.Errorf("after a TERM, the stream got %q, want k1.b", typeOf(m))
 		}
 	}))
 }
@@ -682,8 +655,8 @@ func TestTheEventsOfAnOrderingKeyAreInProcessOneAtATime(t *testing.T) {
 func TestAnExpiredDeliveryComesAgainAndItsReceiptIsInvalid(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds', max_deliver = 3)"))
-		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 3)"))
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
 		gone := cl.consume(t, "w")
 		gone.credit(t, 1)
 		first := gone.next(t)
@@ -721,8 +694,8 @@ func TestAnExpiredDeliveryComesAgainAndItsReceiptIsInvalid(t *testing.T) {
 func TestANakDelaysTheRedelivery(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (retry_delay_min = '4 seconds', retry_delay_max = '8 seconds', max_deliver = 10)"))
-		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (retry_delay_min = '4 seconds', retry_delay_max = '8 seconds', max_deliver = 10)"))
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
 		m := cs.next(t)
@@ -752,8 +725,8 @@ func TestANakDelaysTheRedelivery(t *testing.T) {
 func TestTheAckWaitOfADeliveryIsTheOneOfItsDelivery(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds')"))
-		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds')"))
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
 		first := cs.next(t)
@@ -779,12 +752,12 @@ func TestTheAckWaitOfADeliveryIsTheOneOfItsDelivery(t *testing.T) {
 func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds', max_deliver = 2)"))
-		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'nak' PAYLOAD X''"), sqlStep("EMIT INTO jobs TYPE 'expire' PAYLOAD X''"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '10 seconds', max_deliver = 2)"))
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('nak', X'')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('expire', X'')"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 10)
 		for _, m := range cs.take(t, 2) {
-			if m.GetType() == "nak" {
+			if typeOf(m) == "nak" {
 				cl.settleOK(t, nakAction(m.GetReceipt(), durationpb.New(0), ""))
 			}
 		}
@@ -796,7 +769,7 @@ func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
 		// second, with a jitter of a quarter of it.
 		adv(1250 * time.Millisecond)
 		last := cs.next(t)
-		if last.GetType() != "expire" || last.GetDeliverCount() != 2 {
+		if typeOf(last) != "expire" || last.GetDeliverCount() != 2 {
 			t.Fatalf("after ack_wait, the stream got %v, want the second delivery of expire", last)
 		}
 		adv(10 * time.Second)
@@ -806,9 +779,8 @@ func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
 
 // Extend of the receipt of a scheduled event of VISIBLE AFTER moves its
 // visible_at to the time of the Extend plus its period. An event of VISIBLE
-// AT has no period, so Extend of its receipt fails with RECEIPT_INVALID, and
-// an Extend whose visible_at would pass the last TIMESTAMP fails with
-// VALUE_OUT_OF_RANGE. CANCEL ON the Stream with the receipt deletes the
+// AT has no period, so Extend of its receipt fails with RECEIPT_INVALID.
+// CANCEL ON the Stream with the receipt deletes the
 // event. A receipt of a scheduled event does not settle, and the extension
 // of a delivery does not take it.
 func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
@@ -820,14 +792,13 @@ func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, now, adv := startClockControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER w ON ev"))
+			cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON ev"))
 			res := cl.sendNotRecorded(t, inTenant("",
-				sqlStep("EMIT INTO ev TYPE 'after' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 seconds' RETURNING receipt"),
-				sqlStep("EMIT INTO ev TYPE 'at' PAYLOAD X'' VISIBLE AT $p1 RETURNING receipt", timestampValue(now.Add(time.Hour).Unix(), 0)),
-				sqlStep("EMIT INTO ev TYPE 'cancel' PAYLOAD X'' VISIBLE AFTER INTERVAL '10 seconds' RETURNING receipt"),
-				sqlStep("EMIT INTO ev TYPE 'far' PAYLOAD X'' VISIBLE AFTER $p1 RETURNING receipt", intervalValue(253402300799-now.Unix()-2*24*3600, 0)),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('after', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('at', X'') VISIBLE AT $p1 RETURNING _receipt", timestampValue(now.Add(time.Hour).Unix(), 0)),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('cancel', X'') VISIBLE AFTER INTERVAL '10 seconds' RETURNING _receipt"),
 			)).GetResults()
-			after, at, cancel, far := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue(), receiptOf(t, res[2]).GetStringValue(), receiptOf(t, res[3]).GetStringValue()
+			after, at, cancel := receiptOf(t, res[0]).GetStringValue(), receiptOf(t, res[1]).GetStringValue(), receiptOf(t, res[2]).GetStringValue()
 			adv(5 * time.Second)
 			got := cl.settleReasons(t, extendScheduled(after, "ev", ""), extendScheduled(at, "ev", ""), cancelAction(cancel, "ev", ""),
 				ackAction(after).onLease("w", ""), nakAction(at, nil, "").onLease("w", ""), extendAction(after).onLease("w", ""))
@@ -835,15 +806,11 @@ func TestExtendAndCancelOfScheduledEvents(t *testing.T) {
 				t.Errorf("the leases of the scheduled events = %q, want %q", got, want)
 			}
 			adv(6 * time.Second)
-			cl.checkTx(t, "", "SELECT type FROM ev ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, nil, true)
+			cl.checkTx(t, "", "SELECT type FROM ev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, nil, true)
 			adv(5 * time.Second)
-			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY seq", []*osmiav1.Column{{Name: "type", Type: "STRING"}}, typeRows("after"))
+			checkVisible(t, c, cl, "SELECT type FROM ev ORDER BY _seq", []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}, typeRows("after"))
 			if got := cl.settleReasons(t, extendScheduled(after, "ev", ""), cancelAction(cancel, "ev", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
 				t.Errorf("Extend and CANCEL of an event that is visible or canceled = %q, want RECEIPT_INVALID", got)
-			}
-			adv(3 * 24 * time.Hour)
-			if got := cl.settleReasons(t, extendScheduled(far, "ev", "")); got[0] != "VALUE_OUT_OF_RANGE" {
-				t.Errorf("an Extend past the last TIMESTAMP = %s, want VALUE_OUT_OF_RANGE", got[0])
 			}
 		},
 	})
@@ -865,7 +832,7 @@ func TestExtendRefusesARequestThatBreaksItsForm(t *testing.T) {
 		send:   BatchOnly("the scenario sends DDL alone"),
 		run: func(t *testing.T, c combination) {
 			cl := newClient(t, startIn(t, c.configuration), c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE STREAM s"), sqlStep("CREATE CONSUMER w ON s"),
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON s"),
 				sqlStep("CREATE QUEUE tq (ws tk_string, a INT64) TENANT KEY (ws)"), sqlStep("CREATE QUEUE gq (a INT64)"), sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
 			delivery := func(target string) *osmiav1.ExtendRequest_Delivery {
 				return &osmiav1.ExtendRequest_Delivery{Delivery: target}
@@ -910,9 +877,9 @@ func TestExtendRefusesARequestThatBreaksItsForm(t *testing.T) {
 func TestTheDeletionOfAnEventEndsItsDelivery(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
-		ts := probeDistinctTenants(t, cl.srv, cl, 2)
-		cl.emitN(t, "", "jobs", "none", 2)
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs"))
+		ts := probeDistinctTenants(t, cl.srv, cl, 3)
+		cl.emitN(t, ts[2], "jobs", "kept", 2)
 		cl.emitN(t, ts[0], "jobs", "truncated", 2)
 		cl.emitN(t, ts[1], "jobs", "purged", 2)
 		cs := cl.consume(t, "w")
@@ -920,7 +887,7 @@ func TestTheDeletionOfAnEventEndsItsDelivery(t *testing.T) {
 		got := cs.take(t, 3)
 		byType := map[string]string{}
 		for _, m := range got {
-			byType[m.GetType()] = m.GetReceipt()
+			byType[typeOf(m)] = m.GetReceipt()
 		}
 		if len(byType) != 3 {
 			t.Fatalf("the stream got %q, want one event of each tenant", eventTypes(got))
@@ -931,12 +898,12 @@ func TestTheDeletionOfAnEventEndsItsDelivery(t *testing.T) {
 			t.Errorf("ACK after TRUNCATE STREAM and PURGE TENANT = %q, want RECEIPT_INVALID", r)
 		}
 		cs.credit(t, 10)
-		if m := cs.next(t); m.GetType() != "none" {
-			t.Errorf("after the deletions, the stream got %q, want only the events with no tenant", m.GetType())
+		if m := cs.next(t); typeOf(m) != "kept" {
+			t.Errorf("after the deletions, the stream got %q, want only the events of the tenant that kept them", typeOf(m))
 		}
 		cs.quiet(t)
 		cl.execDDL(t, sqlStep("DROP CONSUMER w"), sqlStep("CREATE CONSUMER w ON jobs"))
-		if r := cl.settleReasons(t, ackAction(byType["none"])); r[0] != "RECEIPT_INVALID" {
+		if r := cl.settleReasons(t, ackAction(byType["kept"])); r[0] != "RECEIPT_INVALID" {
 			t.Errorf("ACK after DROP CONSUMER on a new Consumer of its name = %s, want RECEIPT_INVALID", r[0])
 		}
 	}))
@@ -948,7 +915,7 @@ func TestSIGTERMEndsTheStreamsOfConsume(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 	cl := newClient(t, s, entryGRPC)
-	cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+	cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 	cs := cl.consume(t, "w")
 	cs.credit(t, 1)
 	cs.quiet(t)
@@ -966,7 +933,7 @@ func TestSIGTERMEndsTheStreamsOfConsume(t *testing.T) {
 }
 
 // A Consumer has at most 10,000 events of one shard in delivery or waiting
-// for a redelivery, also events with no tenant: a further event waits
+// for a redelivery, also with a max_inflight of 10,000: a further event waits
 // without an error until one settles. A redelivery takes no new place, so a
 // NAK at the limit still comes again. The Consumer has the longest
 // ack_wait, so no delivery of the test goes back to waiting while the
@@ -975,7 +942,7 @@ func TestAConsumerHasAtMostTenThousandEventsInProcessOnAShard(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
 		const limit = 10_000
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '1 hour')"), sqlStep("CREATE TABLE ids (id INT64, PRIMARY KEY (id))"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (ack_wait = '1 hour', max_inflight = 10000)"), sqlStep("CREATE TABLE ids (id INT64, PRIMARY KEY (id))"))
 		var sql strings.Builder
 		sql.WriteString("INSERT INTO ids (id) VALUES ")
 		for i := range limit + 1 {
@@ -985,7 +952,7 @@ func TestAConsumerHasAtMostTenThousandEventsInProcessOnAShard(t *testing.T) {
 			fmt.Fprintf(&sql, "(%d)", i)
 		}
 		cl.batch(t, sqlStep(sql.String()))
-		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X'' FROM ids ORDER BY id"))
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'') FROM ids ORDER BY id"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, limit+1)
 		got := cs.take(t, limit)
@@ -1034,8 +1001,8 @@ func TestAForgedReceiptFailsWithReceiptInvalid(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl, worker := newClient(t, s, c.entryPoint), newClient(t, s, entryGRPC)
-			cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
-			cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"), sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
+			cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
+			cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"), sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
 			cs := worker.consume(t, "w")
 			cs.credit(t, 2)
 			ms := cs.take(t, 2)
@@ -1089,7 +1056,7 @@ func TestSIGTERMEndsAStreamOfConsumeBeforeItsSubscribeInit(t *testing.T) {
 func TestConsumeTakesTheMinimumCatalogVersion(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		_, _, versions := cl.execTxWithHeaders(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs")}})
+		_, _, versions := cl.execTxWithHeaders(t, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs")}})
 		if len(versions) != 1 {
 			t.Fatalf("the DDL returned the catalog versions %q, want one", versions)
 		}
@@ -1101,8 +1068,8 @@ func TestConsumeTakesTheMinimumCatalogVersion(t *testing.T) {
 		cs := cl.openConsumeIn(t, withVersion(versions[0]))
 		cs.send(t, &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: "w"}}})
 		cs.credit(t, 1)
-		cl.batch(t, sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X''"))
-		if m := cs.next(t); m.GetType() != "e" {
+		cl.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e', X'')"))
+		if m := cs.next(t); typeOf(m) != "e" {
 			t.Errorf("the stream with the catalog version of the DDL got %v, want the event", m)
 		}
 		for _, v := range []string{"abc", "18446744073709551615"} {
@@ -1129,12 +1096,12 @@ func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
 			worker := newClient(t, s, c.entryPoint)
 
 			// 1. DROP CONSUMER ends an active waiting Consume stream with OBJECT_NOT_FOUND.
-			admin.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+			admin.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 			cs1 := worker.consume(t, "w")
 			cs1.credit(t, 2)
-			admin.batch(t, sqlStep("EMIT INTO jobs TYPE 'e1' PAYLOAD X'01'"))
+			admin.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e1', X'01')"))
 			m1 := cs1.next(t)
-			if m1.GetType() != "e1" || string(m1.GetPayload()) != "\x01" {
+			if typeOf(m1) != "e1" || string(payloadOf(m1)) != "\x01" {
 				t.Fatalf("first delivery = %v, want e1", m1)
 			}
 			worker.settleOK(t, ackAction(m1.GetReceipt()))
@@ -1149,10 +1116,10 @@ func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
 			cs2.credit(t, 2)
 			cs3 := worker.consume(t, "w2")
 			cs3.credit(t, 2)
-			admin.batch(t, sqlStep("EMIT INTO jobs TYPE 'e2' PAYLOAD X'02'"))
+			admin.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e2', X'02')"))
 			m2 := cs2.next(t)
 			m2b := cs3.next(t)
-			if m2.GetType() != "e2" || m2b.GetType() != "e2" {
+			if typeOf(m2) != "e2" || typeOf(m2b) != "e2" {
 				t.Fatalf("deliveries after recreate = %v, %v, want e2", m2, m2b)
 			}
 			worker.settleOK(t, ackAction(m2.GetReceipt()), ackAction(m2b.GetReceipt()))
@@ -1165,12 +1132,12 @@ func TestDropConsumerAndDropStreamCascadeEndActiveConsumeStreams(t *testing.T) {
 				connect.CodeNotFound, "OBJECT_NOT_FOUND", map[string]string{"objectType": "CONSUMER", "objectName": "public.w2"})
 
 			// Recreate Stream and Consumer with the same names and verify clean delivery.
-			admin.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+			admin.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs"))
 			cs4 := worker.consume(t, "w")
 			cs4.credit(t, 1)
-			admin.batch(t, sqlStep("EMIT INTO jobs TYPE 'e3' PAYLOAD X'03'"))
+			admin.batch(t, sqlStep("EMIT INTO jobs (type, payload) VALUES ('e3', X'03')"))
 			m3 := cs4.next(t)
-			if m3.GetType() != "e3" || string(m3.GetPayload()) != "\x03" {
+			if typeOf(m3) != "e3" || string(payloadOf(m3)) != "\x03" {
 				t.Fatalf("delivery after DROP STREAM CASCADE recreate = %v, want e3", m3)
 			}
 			worker.settleOK(t, ackAction(m3.GetReceipt()))

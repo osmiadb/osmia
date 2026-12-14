@@ -645,7 +645,7 @@ func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
 	e.ddl(
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
 		step("CREATE TABLE users (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
-		step("CREATE STREAM events"),
+		step("CREATE STREAM events (type Nullable(STRING), payload Nullable(BYTES))"),
 		step("CREATE CONSUMER w ON events"),
 	)
 	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
@@ -1572,33 +1572,34 @@ func TestMultiViewRoutesStreamKeys(t *testing.T) {
 	}
 }
 
-// A CROSS TENANT query reads the scheduled events of every Data Shard, as
-// one server that holds them all reads them, and none with no tenant. A
-// Query without a tenant reads the scheduled events with no tenant on the
-// Global Shard alone, whatever its WHERE says of the tenant, also when it
-// is paginated. A Query with a tenant reads the shard of that tenant alone.
+// A CROSS TENANT query reads the scheduled events of a Stream with TENANT
+// KEY on every Data Shard, as one server that holds them all reads them. A
+// Query without a tenant reads the scheduled events of a Stream without
+// TENANT KEY on the Global Shard alone, also when it is paginated. A Query
+// with a tenant reads the shard of that tenant alone.
 func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 	e := newMultiEnv(t)
-	e.ddl(step("CREATE STREAM ev"), step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"))
+	e.ddl(step("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE STREAM tev (tn tk_string, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)"))
 	later := " VISIBLE AFTER INTERVAL '1 hour'"
 	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	var tenants []string
 	for _, sid := range shardmap.DefaultDataShardIDs() {
 		tn := byShard[sid][0]
 		tenants = append(tenants, tn)
-		e.execTenant(tn, step("EMIT INTO ev TYPE 'later' PAYLOAD X''"+later), step("EMIT INTO ev TYPE 'now' PAYLOAD X''"))
+		e.execTenant(tn, step("EMIT INTO tev (type, payload) VALUES ('later', X'')"+later), step("EMIT INTO tev (type, payload) VALUES ('now', X'')"))
 	}
-	e.execShared(step("EMIT INTO ev TYPE 'none' PAYLOAD X''"+later), step("EMIT INTO ev TYPE 'n2' PAYLOAD X''"+later))
+	e.execShared(step("EMIT INTO ev (type, payload) VALUES ('none', X'')"+later), step("EMIT INTO ev (type, payload) VALUES ('n2', X'')"+later))
 
-	all := assertSameQuery(t, e, "CROSS TENANT SELECT tenant, type FROM scheduled_events(ev) ORDER BY tenant, type")
+	all := assertSameQuery(t, e, "CROSS TENANT SELECT tn, type FROM scheduled_events(tev) ORDER BY tn, type")
 	if len(all.Rows) != len(tenants) {
 		t.Errorf("the scheduled events of every tenant are %d rows, want %d", len(all.Rows), len(tenants))
 	}
-	e.resetCounters()
-	none := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) WHERE tenant = $p1 ORDER BY type", types.StringValue(tenants[0]))
-	if len(none.Rows) != 0 {
-		t.Errorf("the scheduled events with no tenant whose tenant is %s are %v, want none", tenants[0], none.Rows)
+	one := assertSameQuery(t, e, "CROSS TENANT SELECT tn, type FROM scheduled_events(tev) WHERE tn = $p1", types.StringValue(tenants[0]))
+	if len(one.Rows) != 1 {
+		t.Errorf("the scheduled events of the tenant %s are %v, want 1", tenants[0], one.Rows)
 	}
+	e.resetCounters()
 	if got := assertSameQuery(t, e, "SELECT type FROM scheduled_events(ev) ORDER BY type"); len(got.Rows) != 2 {
 		t.Errorf("the scheduled events with no tenant are %v, want 2", got.Rows)
 	}
@@ -1613,7 +1614,7 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := runQueryResult(t.Context(), e.query, tn, "SELECT type FROM scheduled_events(ev)")
+		got, err := runQueryResult(t.Context(), e.query, tn, "SELECT type FROM scheduled_events(tev)")
 		if err != nil || len(got.Rows) != 1 || got.Rows[0][0].AsString() != "later" {
 			t.Errorf("the scheduled events of the tenant %s are %v, %v, want the event later", tnStr, got.Rows, err)
 		}
@@ -1629,10 +1630,10 @@ func TestMultiViewReadsTheScheduledEventsOfEveryShard(t *testing.T) {
 	}
 
 	out := &queryRows{}
-	if _, err := e.query.QueryPage(t.Context(), tenant.Key{}, "SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", out); err != nil || len(out.Rows) != 1 {
+	if _, err := e.query.QueryPage(t.Context(), tenant.Key{}, "SELECT type FROM scheduled_events(ev) ORDER BY _visible_at", nil, 1, "", out); err != nil || len(out.Rows) != 1 {
 		t.Errorf("the page of the events with no tenant = %v, %v, want one event", out.Rows, err)
 	}
-	_, err := e.query.QueryPage(t.Context(), tenant.Key{}, "CROSS TENANT SELECT type FROM scheduled_events(ev) ORDER BY visible_at", nil, 1, "", &queryRows{})
+	_, err := e.query.QueryPage(t.Context(), tenant.Key{}, "CROSS TENANT SELECT type FROM scheduled_events(tev) ORDER BY _visible_at", nil, 1, "", &queryRows{})
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.InvalidRequest {
 		t.Errorf("the page of every tenant = %v, want INVALID_REQUEST", err)
 	}
@@ -1705,7 +1706,7 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 		// Emit real events via ExecuteTx so Adjudicator and State Machine stay in sync.
 		var emitSteps []Step
 		for i := range count {
-			emitSteps = append(emitSteps, step(fmt.Sprintf("EMIT INTO %s TYPE 'dlq_%s_%d' PAYLOAD X'70%02x'", streamName, tnStr, i+1, i+1)))
+			emitSteps = append(emitSteps, step(fmt.Sprintf("EMIT INTO %s (type, payload) VALUES ('dlq_%s_%d', X'70%02x')", streamName, tnStr, i+1, i+1)))
 		}
 		if _, err := executeTx(proc, e.t.Context(), tn, emitSteps, nil, nil); err != nil {
 			e.t.Fatalf("emit DLQ backing events on %q: %v", tnStr, err)
@@ -1767,7 +1768,6 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 					Seq:            seq,
 					EmittedAt:      at - 500,
 					VisibleAt:      at - 500,
-					Type:           fmt.Sprintf("dlq_%s_%d", tnStr, i+1),
 				},
 				Reason:       keyspace.DeadLetterTerm,
 				DeliverCount: 1,
@@ -1811,22 +1811,24 @@ func (e *multiEnv) seedDLQEvents(streamName, consumerName string, tnStr string, 
 func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 	e := newMultiEnv(t)
 	e.ddl(
-		step("CREATE STREAM ev"),
+		step("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"),
 		step("CREATE CONSUMER worker ON ev"),
 		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE STREAM tev (tn tk_string, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (tn)"),
+		step("CREATE CONSUMER tworker ON tev"),
 		step("CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
 	)
 	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
 	sids := shardmap.DefaultDataShardIDs()
 	t1 := byShard[sids[0]][0]
 	e.execTenant(t1, step("INSERT INTO items (id) VALUES (1)"))
-	e.execShared(step("EMIT INTO ev TYPE 'ping' PAYLOAD X''"))
+	e.execShared(step("EMIT INTO ev (type, payload) VALUES ('ping', X'')"))
 	e.seedDLQEvents("ev", "worker", "", 4)
-	e.seedDLQEvents("ev", "worker", t1, 2)
+	e.seedDLQEvents("tev", "tworker", t1, 2)
 
 	// 1. Reverse ORDER BY dead_lettered_at DESC with dataShards open via
 	//    EXISTS over a Stream (pinnedStreamPage=true opens shard_0 and shard_1..8).
-	const descSQL = "SELECT type, dead_lettered_at FROM dead_letters(worker) WHERE tenant IS NULL AND EXISTS (SELECT 1 FROM ev) ORDER BY dead_lettered_at DESC"
+	const descSQL = "SELECT type, _dead_lettered_at FROM dead_letters(worker) WHERE EXISTS (SELECT 1 FROM ev) ORDER BY _dead_lettered_at DESC"
 	descRef := &queryRows{}
 	refTok1, err := e.ref.QueryPage(t.Context(), tenant.Key{}, descSQL, nil, 2, "", descRef)
 	if err != nil {
@@ -1847,7 +1849,7 @@ func TestMultiViewRoutesNoTenantConsumerStateToGlobalOnly(t *testing.T) {
 
 	// 2. Forward paginated walk + prev_page_token backward walk (which triggers
 	//    ScanReverse on ConsumerDLQSpan(NoTenant)) with dataShards open.
-	const ascSQL = "SELECT type, dead_lettered_at FROM dead_letters(worker) WHERE tenant IS NULL AND EXISTS (SELECT 1 FROM ev) ORDER BY dead_lettered_at ASC"
+	const ascSQL = "SELECT type, _dead_lettered_at FROM dead_letters(worker) WHERE EXISTS (SELECT 1 FROM ev) ORDER BY _dead_lettered_at ASC"
 	p1 := &queryRows{}
 	tok1, err := e.query.QueryPage(t.Context(), tenant.Key{}, ascSQL, nil, 2, "", p1)
 	if err != nil {

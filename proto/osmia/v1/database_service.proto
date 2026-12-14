@@ -326,12 +326,19 @@ message DeliveredMessage {
   string event_id = 2;
   uint64 seq = 3;
   google.protobuf.Timestamp emitted_at = 4;
-  string type = 5;
   TenantKey tenant = 6;          // The tenant of the event. Omitted for an event with no tenant.
-  uint64 deliver_count = 7;
+  uint64 deliver_count = 7;      // The number of deliveries of the event, without the deliveries after a DEFER.
   map<string, string> headers = 8;
-  bytes payload = 9;
   string ordering_key = 10;      // The ordering key. Empty if the event has none.
   uint64 redrive_count = 11;     // The number of times the event was redriven. A SEEK that makes the event wait again resets it to 0.
   google.protobuf.Duration ack_wait = 12;  // The time until the processing deadline of this delivery.
+  uint64 defer_count = 13;       // The number of times the event was deferred.
+  repeated Column columns = 14;  // The names and types of the columns of the event, in the order of their definition.
+  repeated Value values = 15;    // The values of the columns, in the order of columns.
+  repeated string caused_by = 16;  // The event IDs of the deliveries that the transaction of the event settled, in the order of their settlements.
+  optional google.protobuf.Timestamp scheduled_at = 17;  // Set only for a tick of a Schedule.
+  optional string trigger = 18;  // Set only for a tick of a Schedule.
+
+  reserved 5, 9;
+  reserved "type", "payload";
 }

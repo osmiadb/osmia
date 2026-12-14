@@ -81,7 +81,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 			// Namespace collisions across {type, table, stream, consumer}.
 			cl.execDDL(t, linkSteps(
 				"CREATE TABLE existing_tbl (id INT64, PRIMARY KEY (id))",
-				"CREATE STREAM existing_stream",
+				"CREATE STREAM existing_stream (type Nullable(STRING), payload Nullable(BYTES))",
 				"CREATE CONSUMER existing_consumer ON existing_stream",
 			)...)
 			for _, name := range []string{"t_i64", "existing_tbl", "existing_stream", "existing_consumer"} {
@@ -100,7 +100,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				code:     connect.CodeAlreadyExists,
 				reason:   "OBJECT_ALREADY_EXISTS",
 				metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t_i64"},
-			}, sqlStep("CREATE STREAM t_i64"))
+			}, sqlStep("CREATE STREAM t_i64 (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.execDDLFails(t, failure{
 				code:     connect.CodeAlreadyExists,
 				reason:   "OBJECT_ALREADY_EXISTS",

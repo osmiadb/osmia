@@ -26,16 +26,6 @@ var Stream = Schema{
 	},
 }
 
-// UntypedStream is the settings of the untyped form CREATE STREAM <stream>
-// (<setting> = <value>, ...): the settings of Stream and retention, which
-// does not change after CREATE STREAM.
-var UntypedStream = Schema{
-	Object: "stream",
-	Settings: append([]Setting{
-		{Name: "retention", Kind: Enum, Choices: []string{"LIMITS", "WORKQUEUE"}, Default: Value{Enum: "LIMITS"}},
-	}, Stream.Settings...),
-}
-
 // CheckPerTenant fails with INVALID_REQUEST when values, the settings of a
 // Stream or of a Queue that the object, such as "stream", names, give
 // max_size_per_tenant a value that is not NULL and the object has no TENANT

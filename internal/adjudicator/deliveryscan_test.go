@@ -16,7 +16,7 @@ import (
 // and returns its delivery.
 func redrivenInDelivery(t *testing.T, e *consumerEnv, c Consumer) commitrequest.Delivery {
 	t.Helper()
-	e.mustCommit(t, e.event(1, "a", "e", ""))
+	e.mustCommit(t, e.event(1, "a", ""))
 	ds := e.deliver(t, c, 1)
 	e.settleAll(t, c, commitrequest.SettleTerm, ds...)
 	e.mustCommit(t, e.redriveOf(t, c, ds...))
@@ -51,7 +51,7 @@ func (s *consumerState) stateOf(t *testing.T, id [16]byte) (keyspace.ConsumerInf
 func TestARedrivenDeliveryMovedOutOfTheStreamEndsAtItsAckWait(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = (2 * time.Hour).Microseconds()
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnv(newTestSet().add(c))
 	d := redrivenInDelivery(t, e, c)
 	e.clk.add(time.Hour)
 	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
@@ -74,7 +74,7 @@ func TestARedrivenDeliveryMovedOutOfTheStreamEndsAtItsAckWait(t *testing.T) {
 func TestATruncateAfterAMoveOutOfTheStreamLeavesNoDeadline(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = (2 * time.Hour).Microseconds()
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnv(newTestSet().add(c))
 	redrivenInDelivery(t, e, c)
 	e.clk.add(time.Hour)
 	e.mustCommit(t,
@@ -97,7 +97,7 @@ func TestATruncateAfterAMoveOutOfTheStreamLeavesNoDeadline(t *testing.T) {
 // events of a Stream: the Queue has none.
 func TestATruncateOfAQueueDeletesNoKeyOfTheOldestEvents(t *testing.T) {
 	q := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1 << 20})
-	e := newConsumerEnv(newTestSet().add(q, "#"))
+	e := newConsumerEnv(newTestSet().add(q))
 	e.mustCommit(t, e.queueEvent(q, "a"), e.queueEvent(q, "a"))
 	ans := e.mustCommit(t, commitrequest.StreamTruncate{Stream: q.Stream, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a"})
 	ages := keyspace.StreamShardAgeSpan(uint64(q.Stream))
@@ -117,9 +117,9 @@ func heldOutOfTheStream(t *testing.T, e *consumerEnv, c Consumer, n int) commitr
 	t.Helper()
 	var ops []commitrequest.StreamOp
 	for range n + 1 {
-		ops = append(ops, e.event(1, "a", "e", "k"))
+		ops = append(ops, e.event(1, "a", "k"))
 	}
-	free := e.event(1, "a", "e", "k2")
+	free := e.event(1, "a", "k2")
 	e.mustCommit(t, append(ops, free)...)
 	var dlq []commitrequest.Delivery
 	for range 2 * (n + 2) {
@@ -178,7 +178,7 @@ func TestAScanOutOfTheStreamGoesOnPastTheKeysOfADecision(t *testing.T) {
 		t.Run(fmt.Sprintf("walking=%t", walking), func(t *testing.T) {
 			c := testConsumer(10, 1)
 			c.AckWaitMicros, c.MaxInflightPerTenant, c.MaxInflight = (2 * time.Hour).Microseconds(), 100, 100
-			e := newConsumerEnv(newTestSet().add(c, "#"))
+			e := newConsumerEnv(newTestSet().add(c))
 			free := heldOutOfTheStream(t, e, c, 10)
 			cs := &e.a.streams.cons
 			if walking {
@@ -213,7 +213,7 @@ func nakInReverse(t *testing.T, e *consumerEnv, c Consumer, tenant string, n int
 	t.Helper()
 	var ops []commitrequest.StreamOp
 	for range n {
-		ops = append(ops, e.event(1, tenant, "e", ""))
+		ops = append(ops, e.event(1, tenant, ""))
 	}
 	e.mustCommit(t, ops...)
 	ds := e.deliverAll(t, c, 2, n)
@@ -253,7 +253,7 @@ func TestManyDueWaitingEventsOfATenantComeBackInTheOrderOfTheirPlaces(t *testing
 			const n = 20
 			c := testConsumer(10, 1)
 			c.AckWaitMicros, c.MaxInflightPerTenant, c.MaxInflight = time.Hour.Microseconds(), 100, 100
-			e := newConsumerEnv(newTestSet().add(c, "#"))
+			e := newConsumerEnv(newTestSet().add(c))
 			want := nakInReverse(t, e, c, x.tenant, n)
 			e.a.streams.cons.maxScan = 8
 			var got []commitrequest.Delivery
@@ -281,8 +281,8 @@ func TestDueWaitingEventsPastTheKeysOfADecisionBehindAHeldEventComeBack(t *testi
 	const n = 20
 	c := testConsumer(10, 1)
 	c.AckWaitMicros, c.MaxInflightPerTenant, c.MaxInflight = time.Hour.Microseconds(), 100, 100
-	e := newConsumerEnv(newTestSet().add(c, "#"))
-	e.mustCommit(t, e.event(1, "a", "e", "k"), e.event(1, "a", "e", "k"))
+	e := newConsumerEnv(newTestSet().add(c))
+	e.mustCommit(t, e.event(1, "a", "k"), e.event(1, "a", "k"))
 	if held := e.deliver(t, c, 2); len(held) != 1 {
 		t.Fatalf("the deliveries of k are %+v, want the first event alone", held)
 	}
@@ -313,10 +313,10 @@ func TestAWalkAtTheKeysOfADecisionDoesNotPassADueTenant(t *testing.T) {
 	const tenants = 5
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = time.Hour.Microseconds()
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
 	for i := range tenants {
-		ops = append(ops, e.event(1, fmt.Sprintf("t%d", i), "e", ""))
+		ops = append(ops, e.event(1, fmt.Sprintf("t%d", i), ""))
 	}
 	e.mustCommit(t, ops...)
 	ds := e.deliverAll(t, c, 2, tenants)
@@ -350,11 +350,11 @@ func TestManyTenantsWithTwoDueWaitingEventsTakeTurns(t *testing.T) {
 	const tenants = walkWindow + 44
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = time.Hour.Microseconds()
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnv(newTestSet().add(c))
 	var ops []commitrequest.StreamOp
 	for i := range tenants {
 		for range 2 {
-			ops = append(ops, e.event(1, fmt.Sprintf("t%04d", i), "e", ""))
+			ops = append(ops, e.event(1, fmt.Sprintf("t%04d", i), ""))
 		}
 	}
 	e.commitMany(t, ops)
@@ -425,65 +425,6 @@ func redrivenAfterASeek(t *testing.T, e *consumerEnv, c Consumer, keyed, rest []
 	return dlq
 }
 
-// While the SEEK of a tenant gives events in later entries, an event that a
-// REDRIVE after the SEEK moves back out of the Stream waits for them, as an
-// event that becomes visible after the SEEK does: the tenant delivers in the
-// order of the places across both bands, and the redriven event does not
-// make the scan pass the newer event. A decision after the deliveries of the
-// SEEK settle finds nothing to deliver before the end of the backfill. A
-// last step of the backfill that gives no event, because the filter of the
-// Consumer no longer matches the rest of the events, ends the backfill, and
-// the tenant delivers the newer event and then the redriven one, in ring
-// mode and when the scheduler walks the tenants.
-func TestARedriveOutOfTheStreamWaitsForTheBackfillOfASeek(t *testing.T) {
-	for _, walking := range []bool{false, true} {
-		t.Run(fmt.Sprintf("walking=%t", walking), func(t *testing.T) {
-			c := testConsumer(10, 1)
-			c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
-			c.AckWaitMicros = (2 * time.Hour).Microseconds()
-			e := newConsumerEnv(newTestSet().add(c, "#"))
-			var rest []commitrequest.StreamOp
-			for i := range commitrequest.MaxSeekEvents + 5 {
-				typ := "e"
-				if i >= commitrequest.MaxSeekEvents {
-					typ = "x"
-				}
-				rest = append(rest, e.event(1, "a", typ, ""))
-			}
-			dlq := redrivenAfterASeek(t, e, c, []commitrequest.StreamOp{e.event(1, "a", "e", "")}, rest)
-			set := newTestSet().add(c, "e")
-			set.catalog = e.set.catalog
-			e.changeCatalog(t, set)
-			e.clk.add(time.Second)
-			newer := e.event(1, "a", "e", "")
-			e.mustCommit(t, newer)
-			e.clk.add(time.Second)
-			e.mustCommit(t, e.redriveOf(t, c, dlq...))
-			if walking {
-				cs := &e.a.streams.cons
-				cs.overflowed(cs.scheds[c.ID])
-			}
-			first := e.deliverAll(t, c, commitrequest.MaxSeekEvents+2, commitrequest.MaxDeliveredEvents)
-			if want := emitIDs(rest[:commitrequest.MaxSeekEvents]...); !slices.Equal(ids(first), want) {
-				t.Fatalf("before the end of the backfill the tenant gave %x, want the %d events of the entry of the SEEK", ids(first), len(want))
-			}
-			e.settleAll(t, c, commitrequest.SettleAck, first...)
-			if ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10}); len(ans.Deliveries) != 0 || ans.More {
-				t.Fatalf("at the place of the backfill the tenant gave %+v with More %t, want nothing and no more", ans.Deliveries, ans.More)
-			}
-			e.backfillAll(t, c)
-			if st := e.checkConsumer(t, c); len(st.seeking) != 0 {
-				t.Fatal("the backfill of the SEEK did not end")
-			}
-			got := e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents)
-			if want := [][16]byte{newer.Event.EventID, dlq[0].EventID}; !slices.Equal(ids(got), want) {
-				t.Fatalf("after the end of the backfill the tenant gave %x, want the newer event and then the redriven one %x", ids(got), want)
-			}
-			e.checkConsumer(t, c)
-		})
-	}
-}
-
 // While the SEEK of a tenant gives events in later entries, more events out
 // of the Stream after the cursor of its backfill than the keys of a
 // decision, behind an ordering key that an event in delivery holds, do not
@@ -496,14 +437,14 @@ func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.
 			c := testConsumer(10, 1)
 			c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
 			c.AckWaitMicros = (2 * time.Hour).Microseconds()
-			e := newConsumerEnv(newTestSet().add(c, "#"))
+			e := newConsumerEnv(newTestSet().add(c))
 			var keyed []commitrequest.StreamOp
 			for range 10 {
-				keyed = append(keyed, e.event(1, "a", "e", "k"))
+				keyed = append(keyed, e.event(1, "a", "k"))
 			}
-			rest := []commitrequest.StreamOp{e.event(1, "a", "e", "k")}
+			rest := []commitrequest.StreamOp{e.event(1, "a", "k")}
 			for range commitrequest.MaxSeekEvents + 10 {
-				rest = append(rest, e.event(1, "a", "e", ""))
+				rest = append(rest, e.event(1, "a", ""))
 			}
 			dlq := redrivenAfterASeek(t, e, c, keyed, rest)
 			e.clk.add(time.Second)
@@ -542,13 +483,13 @@ func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.
 func TestASeekThatFreesAKeyDeliversTheHeldEventOutOfTheStream(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.AckWaitMicros = (2 * time.Hour).Microseconds()
-	e := newConsumerEnv(newTestSet().add(c, "#"))
-	e.mustCommit(t, e.event(1, "a", "e", "k"))
+	e := newConsumerEnv(newTestSet().add(c))
+	e.mustCommit(t, e.event(1, "a", "k"))
 	dlq := e.deliver(t, c, 1)
 	e.settleAll(t, c, commitrequest.SettleTerm, dlq...)
 	e.clk.add(time.Hour)
 	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
-	e.mustCommit(t, e.event(1, "a", "e", "k"))
+	e.mustCommit(t, e.event(1, "a", "k"))
 	if held := e.deliver(t, c, 1); len(held) != 1 || held[0].OrderingKey != "k" {
 		t.Fatalf("the delivery in the Stream is %+v, want an event of k", held)
 	}

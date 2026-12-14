@@ -102,8 +102,14 @@ func (b *binder) fromItem(ref syntax.TableRef, sc *scope) (Source, error) {
 	if s := name.Name.Schema; s != nil && s.Name == catalog.SystemName {
 		return b.systemView(name, sc)
 	}
-	if target, _, found, err := lookupObject(name.Name, b.catalog.Uses); err == nil && found && target.Kind == catalog.KindStream {
-		return b.streamSource(name, sc)
+	if target, _, found, err := lookupObject(name.Name, b.catalog.Uses); err == nil && found {
+		switch target.Kind {
+		case catalog.KindStream:
+			return b.streamSource(name, sc)
+		case catalog.KindQueue, catalog.KindConsumer:
+			return nil, bareEvents(name, target.Kind, b.catalog.Uses)
+		case catalog.KindNamespace, catalog.KindTable, catalog.KindType:
+		}
 	}
 	t, err := b.useTable(name.Name)
 	if err != nil {

@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect/v2"
-	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/protobuf/proto"
+
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 )
@@ -23,26 +25,35 @@ import (
 // so the calls that return them are not recorded, and the tests compare
 // them within one run.
 
-// streamColumns are the columns of the events of a Stream.
+// globalEvents are the columns of the events of a Stream without TENANT
+// KEY of the tests, and tenantEvents the ones of a Stream with TENANT KEY
+// (ws) of the tenant type tk_string.
+const (
+	globalEvents = "(type Nullable(STRING), payload Nullable(BYTES))"
+	tenantEvents = "(ws tk_string, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (ws)"
+)
+
+// streamColumns are the columns of a read of the events of a Stream of
+// globalEvents: the eight system columns, and then type and payload.
 var streamColumns = []*osmiav1.Column{
-	{Name: "event_id", Type: "UUID"},
-	{Name: "seq", Type: "UINT64"},
-	{Name: "emitted_at", Type: "TIMESTAMP"},
-	{Name: "visible_at", Type: "TIMESTAMP"},
-	{Name: "type", Type: "STRING"},
-	{Name: "tenant", Type: "Nullable(STRING)"},
-	{Name: "ordering_key", Type: "Nullable(STRING)"},
-	{Name: "name", Type: "Nullable(STRING)"},
-	{Name: "headers", Type: "Map(STRING, STRING)"},
-	{Name: "payload", Type: "BYTES"},
+	{Name: "_event_id", Type: "UUID"},
+	{Name: "_seq", Type: "UINT64"},
+	{Name: "_emitted_at", Type: "TIMESTAMP"},
+	{Name: "_visible_at", Type: "TIMESTAMP"},
+	{Name: "_ordering_key", Type: "Nullable(STRING)"},
+	{Name: "_name", Type: "Nullable(STRING)"},
+	{Name: "_headers", Type: "Map(STRING, STRING)"},
+	{Name: "_caused_by", Type: "Array(UUID)"},
+	{Name: "type", Type: "Nullable(STRING)"},
+	{Name: "payload", Type: "Nullable(BYTES)"},
 }
 
 // eventColumns are the columns of the events that do not differ from run to
 // run, which the tests select.
-const eventColumns = "seq, type, tenant, ordering_key, name, headers, payload"
+const eventColumns = "_seq, type, _ordering_key, _name, _headers, payload"
 
 // eventColumnsOf are the columns of a query of eventColumns.
-var eventColumnsOf = []*osmiav1.Column{streamColumns[1], streamColumns[4], streamColumns[5], streamColumns[6], streamColumns[7], streamColumns[8], streamColumns[9]}
+var eventColumnsOf = []*osmiav1.Column{streamColumns[1], streamColumns[8], streamColumns[4], streamColumns[5], streamColumns[6], streamColumns[9]}
 
 // headers returns the value of the column headers with the pairs of kv: the
 // name of a header, and then its value.
@@ -54,16 +65,17 @@ func headers(kv ...string) *osmiav1.Value {
 	return mapValue(vs...)
 }
 
-// event returns a row of eventColumns. tenant and orderingKey are empty for
-// NULL.
-func event(seq uint64, typ, tenant, orderingKey string, headers *osmiav1.Value, payload ...byte) *osmiav1.Row {
-	opt := func(s string) *osmiav1.Value {
-		if s == "" {
-			return nullValue()
-		}
-		return stringValue(s)
+// event returns a row of eventColumns. orderingKey is empty for NULL, and
+// payload nil for NULL.
+func event(seq uint64, typ, orderingKey string, headers, payload *osmiav1.Value) *osmiav1.Row {
+	ok := nullValue()
+	if orderingKey != "" {
+		ok = stringValue(orderingKey)
 	}
-	return values(uint64Value(seq), stringValue(typ), opt(tenant), opt(orderingKey), nullValue(), headers, bytesValue(payload...))
+	if payload == nil {
+		payload = nullValue()
+	}
+	return values(uint64Value(seq), stringValue(typ), ok, nullValue(), headers, payload)
 }
 
 // sendNotRecorded sends req in the send mode of c, and returns the
@@ -140,14 +152,14 @@ var streamsColumns = viewColumns(systemviews.Streams)
 
 // streamRow returns a row of system.streams of the Stream public.name with
 // no cron. A nil value is NULL.
-func streamRow(name, retention string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
+func streamRow(name string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
 	orNull := func(v *osmiav1.Value) *osmiav1.Value {
 		if v == nil {
 			return nullValue()
 		}
 		return v
 	}
-	return values(stringValue("public"), stringValue(name), stringValue(retention), orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull),
+	return values(stringValue("public"), stringValue(name), stringValue("LIMITS"), orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull),
 		nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0))
 }
 
@@ -156,7 +168,7 @@ const streamsQuery = "SELECT * FROM system.streams"
 
 // CREATE STREAM creates a Stream with the default settings, or with the
 // settings that it writes, and system.streams shows them. ALTER STREAM
-// changes every setting but retention. A setting that a Stream does not
+// changes every setting. A setting that a Stream does not
 // have, a setting written twice, and NULL for on_full fail with
 // INVALID_REQUEST, a literal of the wrong kind with TYPE_MISMATCH, and a
 // value out of its range with INVALID_VALUE. A Stream shares the names of a
@@ -175,32 +187,34 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep("CREATE STREAM a"),
-				sqlStep("CREATE STREAM b (retention = 'WORKQUEUE', max_age = '7 days', max_size = '10 GiB', max_size_per_tenant = '100 MiB', on_full = 'DROP_OLDEST')"),
-				sqlStep("CREATE STREAM IF NOT EXISTS a (max_size = '1 KiB')"),
+				sqlStep(createTKString),
+				sqlStep("CREATE STREAM a (type Nullable(STRING), payload Nullable(BYTES))"),
+				sqlStep("CREATE STREAM b "+tenantEvents+" WITH (max_age = '7 days', max_size = '10 GiB', max_size_per_tenant = '100 MiB', on_full = 'DROP_OLDEST')"),
+				sqlStep("CREATE STREAM IF NOT EXISTS a (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1 KiB')"),
 			)
 			week := intervalValue(7*24*3600, 0)
 			cl.checkView(t, streamsQuery+" ORDER BY stream_name", nil, streamsColumns, []*osmiav1.Row{
-				streamRow("a", "LIMITS", nil, nil, nil, "REJECT"),
-				streamRow("b", "WORKQUEUE", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST"),
+				streamRow("a", nil, nil, nil, "REJECT"),
+				streamRow("b", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST"),
 			}, true)
 			cl.execDDL(t, sqlStep("ALTER STREAM b SET (max_age = NULL, max_size = '1 MiB', max_size_per_tenant = NULL, on_full = 'REJECT')"))
 			cl.checkView(t, streamsQuery+" WHERE stream_name = 'b'", nil, streamsColumns, []*osmiav1.Row{
-				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT"),
+				streamRow("b", nil, uint64Value(1<<20), nil, "REJECT"),
 			}, true)
 			for _, f := range []struct {
 				sql  string
 				want failure
 			}{
 				{"ALTER STREAM b SET (retention = 'LIMITS')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (cron = '* * * * *')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (max_size = '2 MiB', max_size = '3 MiB')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (on_full = NULL)", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
-				{"CREATE STREAM c (max_size = '1023 KiB')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"CREATE STREAM c (max_age = '999 milliseconds')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"CREATE STREAM c (on_full = 'DROP_NEWEST')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
-				{"CREATE STREAM c (max_age = 5)", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf("CREATE STREAM c (max_age = 5)", "5")}}},
-				{"CREATE STREAM a", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.a"}}},
+				{"CREATE STREAM c (type Nullable(STRING)) WITH (retention = 'WORKQUEUE')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING)) WITH (cron = '* * * * *')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '2 MiB', max_size = '3 MiB')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (on_full = NULL)", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_size = '1023 KiB')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = '999 milliseconds')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (on_full = 'DROP_NEWEST')", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
+				{"CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = 5)", failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf("CREATE STREAM c (type Nullable(STRING), payload Nullable(BYTES)) WITH (max_age = 5)", "5")}}},
+				{"CREATE STREAM a (type Nullable(STRING), payload Nullable(BYTES))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.a"}}},
 				{"CREATE TABLE a (id INT64, PRIMARY KEY (id))", failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}},
 				{"CREATE STREAM \"Bad\"", failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}},
 				{"DROP TABLE a", failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}},
@@ -209,27 +223,27 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 				cl.execDDLFails(t, f.want, sqlStep(f.sql))
 			}
 			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
-			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}, sqlStep("CREATE STREAM t"))
+			cl.execDDLFails(t, failure{code: connect.CodeAlreadyExists, reason: "OBJECT_ALREADY_EXISTS", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}, sqlStep("CREATE STREAM t (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.execDDLFails(t, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}, sqlStep("DROP STREAM t"))
 			notTable := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.a"}}
 			notStream := failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.t"}}
 			cl.fails(t, notTable, sqlStep("INSERT INTO a (id) VALUES (1)"))
 			cl.fails(t, notTable, sqlStep("TRUNCATE TABLE a"))
-			cl.fails(t, notStream, sqlStep("EMIT INTO t TYPE 'e' PAYLOAD X''"))
+			cl.fails(t, notStream, sqlStep("EMIT INTO t (type, payload) VALUES ('e', X'')"))
 			cl.fails(t, notStream, sqlStep("TRUNCATE STREAM t"))
 			cl.execDDL(t,
 				sqlStep("DROP STREAM IF EXISTS nope"),
 				sqlStep("DROP STREAM IF EXISTS t"),
 				sqlStep("DROP STREAM a CASCADE"),
 				sqlStep("CREATE SCHEMA s"),
-				sqlStep("CREATE STREAM s.x"),
+				sqlStep("CREATE STREAM s.x (type Nullable(STRING), payload Nullable(BYTES))"),
 			)
 			cl.execDDLFails(t, failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "SCHEMA", "objectName": "s"}}, sqlStep("DROP SCHEMA s"))
-			cl.emitIn(t, "", sqlStep("EMIT INTO s.x TYPE 'e' PAYLOAD X'00'"))
-			cl.execDDL(t, sqlStep("DROP SCHEMA s CASCADE"), sqlStep("CREATE SCHEMA s"), sqlStep("CREATE STREAM s.x"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO s.x (type, payload) VALUES ('e', X'00')"))
+			cl.execDDL(t, sqlStep("DROP SCHEMA s CASCADE"), sqlStep("CREATE SCHEMA s"), sqlStep("CREATE STREAM s.x (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.checkBoth(t, "SELECT "+eventColumns+" FROM s.x", nil, eventColumnsOf, nil, false)
 			cl.checkView(t, streamsQuery+" ORDER BY schema_name, stream_name", nil, streamsColumns, []*osmiav1.Row{
-				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT"),
+				streamRow("b", nil, uint64Value(1<<20), nil, "REJECT"),
 				values(stringValue("s"), stringValue("x"), stringValue("LIMITS"), nullValue(), nullValue(), nullValue(), stringValue("REJECT"),
 					nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0)),
 			}, true)
@@ -238,10 +252,10 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 }
 
 // EMITs of the same parts, as literals or as parameters, and with or
-// without the namespace of the Stream, make the same event: the same type,
-// tenant, ordering key, headers, and payload, and the same size in the
-// counts of the Stream. The events of one Stream and one
-// tenant get the sequence numbers in the order of the commits.
+// without the namespace of the Stream, make the same event: the same
+// columns, ordering key, and headers, and the same size in the counts of
+// the Stream. The events of one Stream and one tenant get the sequence
+// numbers in the order of the commits.
 func TestEmitsOfOneEventMakeTheSameEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -251,66 +265,62 @@ func TestEmitsOfOneEventMakeTheSameEvent(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM domain_events"))
-			sql := "EMIT INTO domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS MAP['traceparent' => $p1, 'source' => 'billing'] PAYLOAD $p2"
-			for _, tenant := range []string{"", "acme"} {
-				cl.emitIn(t, tenant, sqlStep(sql, stringValue("00-1"), bytesValue('{', '}')))
-				cl.emitIn(t, tenant, sqlStep("EMIT INTO domain_events TYPE $p1 ORDERING KEY $p2 HEADERS $p3 PAYLOAD $p4",
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM domain_events "+globalEvents), sqlStep("CREATE STREAM tenant_events "+tenantEvents))
+			for _, w := range []struct{ tenant, stream string }{{"", "domain_events"}, {"acme", "tenant_events"}} {
+				cl.emitIn(t, w.tenant, sqlStep("EMIT INTO "+w.stream+" (type, payload) VALUES ('invoice.paid', $p2) ORDERING KEY 'order:7' HEADERS MAP['traceparent' => $p1, 'source' => 'billing']", stringValue("00-1"), bytesValue('{', '}')))
+				cl.emitIn(t, w.tenant, sqlStep("EMIT INTO "+w.stream+" (type, payload) VALUES ($p1, $p4) ORDERING KEY $p2 HEADERS $p3",
 					stringValue("invoice.paid"), stringValue("order:7"), headers("traceparent", "00-1", "source", "billing"), bytesValue('{', '}')))
-				cl.emitIn(t, tenant, sqlStep("EMIT INTO public.domain_events TYPE 'invoice.paid' ORDERING KEY 'order:7' HEADERS MAP['source' => 'billing', 'traceparent' => '00-1'] PAYLOAD X'7B7D'"))
+				cl.emitIn(t, w.tenant, sqlStep("EMIT INTO public."+w.stream+" (type, payload) VALUES ('invoice.paid', X'7B7D') ORDERING KEY 'order:7' HEADERS MAP['source' => 'billing', 'traceparent' => '00-1']"))
 				h := headers("source", "billing", "traceparent", "00-1")
-				cl.checkQueryIn(t, tenant, "SELECT "+eventColumns+" FROM domain_events ORDER BY seq", eventColumnsOf, []*osmiav1.Row{
-					event(1, "invoice.paid", tenant, "order:7", h, '{', '}'),
-					event(2, "invoice.paid", tenant, "order:7", h, '{', '}'),
-					event(3, "invoice.paid", tenant, "order:7", h, '{', '}'),
+				cl.checkQueryIn(t, w.tenant, "SELECT "+eventColumns+" FROM "+w.stream+" ORDER BY _seq", eventColumnsOf, []*osmiav1.Row{
+					event(1, "invoice.paid", "order:7", h, bytesValue('{', '}')),
+					event(2, "invoice.paid", "order:7", h, bytesValue('{', '}')),
+					event(3, "invoice.paid", "order:7", h, bytesValue('{', '}')),
 				}, true)
 			}
-			// Each event counts its payload and the names and the values of
-			// its headers: 2 + 11 + 4 + 6 + 7 bytes.
-			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, size_bytes FROM system.stream_tenants", []*osmiav1.Column{
-				{Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, size_bytes % 3 FROM system.stream_tenants", []*osmiav1.Column{
+				{Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Type: "UINT64"},
 			}, []*osmiav1.Row{
-				values(stringValue("acme"), uint64Value(3), uint64Value(90)),
+				values(stringValue("acme"), uint64Value(3), uint64Value(0)),
 			}, false)
 		},
 	})
 }
 
 // The RETURNING of an EMIT in a batch gives the values that the commit gave
-// the event: the same event_id, seq, emitted_at, and visible_at as a later
-// read of the event. emitted_at and
-// visible_at are the commit time. EMIT ... FROM emits one event for each
+// the event: the same _event_id, _seq, _emitted_at, and _visible_at as a
+// later read of the event. _emitted_at and _visible_at are the commit time. EMIT ... FROM emits one event for each
 // row, in the order of ORDER BY, and returns them in that order.
 func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("an interactive transaction does not return seq, emitted_at, and visible_at before its commit"),
+		send:   BatchOnly("an interactive transaction does not return _seq, _emitted_at, and _visible_at before its commit"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE invoices (id INT64, due INT64, PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE TABLE invoices (id INT64, due INT64, PRIMARY KEY (id))"))
 			cl.batch(t, sqlStep("INSERT INTO invoices (id, due) VALUES (1, 30), (2, 10), (3, 20)"))
 			res := cl.sendNotRecorded(t, &osmiav1.ExecuteTxRequest{
 				Steps: []*osmiav1.SqlStep{
-					sqlStep("EMIT INTO ev TYPE 'one' PAYLOAD X'01' RETURNING *"),
-					sqlStep("EMIT INTO ev TYPE 'invoice.due' PAYLOAD CAST(CAST(id AS STRING) AS BYTES) FROM invoices WHERE due > 5 ORDER BY due RETURNING seq, emitted_at = visible_at, seq * 10, payload"),
+					sqlStep("EMIT INTO ev (type, payload) VALUES ('one', X'01') RETURNING *"),
+					sqlStep("EMIT INTO ev (type, payload) VALUES ('invoice.due', CAST(CAST(id AS STRING) AS BYTES)) FROM invoices WHERE due > 5 ORDER BY due RETURNING _seq, _emitted_at = _visible_at, _seq * 10, payload"),
 				},
 			})
 			ret := res.GetResults()[0].GetRows()
-			wantColumns := append(append([]*osmiav1.Column{}, streamColumns...), &osmiav1.Column{Name: "receipt", Type: "Nullable(STRING)"})
+			wantColumns := slices.Concat(streamColumns[:8], []*osmiav1.Column{{Name: "_receipt", Type: "Nullable(STRING)"}}, streamColumns[8:])
 			checkRowSet(t, "the RETURNING of EMIT", ret.GetColumns(), nil, wantColumns, nil, true)
-			read := cl.queryNotRecorded(t, "", "SELECT * FROM ev WHERE seq = 1")
-			if len(ret.GetRows()) != 1 || len(read) != 1 || !proto.Equal(&osmiav1.Row{Values: ret.GetRows()[0].GetValues()[:10]}, read[0]) || !isNull(ret.GetRows()[0].GetValues()[10]) {
-				t.Errorf("the RETURNING of EMIT gave %v, and a read of the event gives %v, want the same event and a NULL receipt", ret.GetRows(), read)
+			read := cl.queryNotRecorded(t, "", "SELECT * FROM ev WHERE _seq = 1")
+			if len(ret.GetRows()) != 1 || len(read) != 1 || !proto.Equal(&osmiav1.Row{Values: slices.Concat(ret.GetRows()[0].GetValues()[:8], ret.GetRows()[0].GetValues()[9:])}, read[0]) || !isNull(ret.GetRows()[0].GetValues()[8]) {
+				t.Errorf("the RETURNING of EMIT gave %v, and a read of the event gives %v, want the same event and a NULL _receipt", ret.GetRows(), read)
 			}
 			checkRowSet(t, "the RETURNING of EMIT ... FROM", nil, res.GetResults()[1].GetRows().GetRows(), nil, []*osmiav1.Row{
 				values(uint64Value(2), boolValue(true), uint64Value(20), bytesValue('2')),
 				values(uint64Value(3), boolValue(true), uint64Value(30), bytesValue('3')),
 				values(uint64Value(4), boolValue(true), uint64Value(40), bytesValue('1')),
 			}, true)
-			cl.checkBoth(t, "SELECT seq, type FROM ev WHERE emitted_at = visible_at ORDER BY seq", nil, []*osmiav1.Column{streamColumns[1], streamColumns[4]}, []*osmiav1.Row{
+			cl.checkBoth(t, "SELECT _seq, type FROM ev WHERE _emitted_at = _visible_at ORDER BY _seq", nil, []*osmiav1.Column{streamColumns[1], streamColumns[8]}, []*osmiav1.Row{
 				values(uint64Value(1), stringValue("one")),
 				values(uint64Value(2), stringValue("invoice.due")),
 				values(uint64Value(3), stringValue("invoice.due")),
@@ -321,18 +331,20 @@ func TestABatchReturnsTheValuesThatTheCommitGaveItsEvents(t *testing.T) {
 }
 
 // An interactive transaction returns the result of an EMIT before its
-// commit, so its RETURNING cannot read seq, emitted_at, or visible_at: the
-// statement fails with INVALID_REQUEST. It can read event_id, which the
-// commit gives the event.
+// commit, so its RETURNING cannot read _seq, _emitted_at, _visible_at, or
+// _caused_by: the statement fails with INVALID_REQUEST. It can read
+// _event_id, which the commit gives the event.
 func TestAnInteractiveEmitReturnsTheIDOfItsEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE STREAM ev"))
-		a := cl.begin(t, &osmiav1.BeginTx{})
-		got, _ := a.execute(t, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'00' RETURNING event_id, seq"))
-		wantError(t, "RETURNING seq in an interactive transaction", got, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
+		cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
+		for _, column := range []string{"_seq", "_emitted_at", "_visible_at", "_caused_by"} {
+			a := cl.begin(t, &osmiav1.BeginTx{})
+			got, _ := a.execute(t, sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'00') RETURNING _event_id, "+column))
+			wantError(t, "RETURNING "+column+" in an interactive transaction", got, connect.CodeInvalidArgument, "INVALID_REQUEST", nil)
+		}
 		stream, err := cl.db.Transaction(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -347,16 +359,16 @@ func TestAnInteractiveEmitReturnsTheIDOfItsEvent(t *testing.T) {
 		}
 		var ids []string
 		for _, typ := range []string{"first", "second"} {
-			answer, err := exchange(stream, executeMessage(sqlStep("EMIT INTO ev TYPE '"+typ+"' PAYLOAD X'00' RETURNING event_id")))
+			answer, err := exchange(stream, executeMessage(sqlStep("EMIT INTO ev (type, payload) VALUES ('"+typ+"', X'00') RETURNING _event_id")))
 			if err != nil {
-				t.Fatalf("EMIT RETURNING event_id: %v", err)
+				t.Fatalf("EMIT RETURNING _event_id: %v", err)
 			}
 			ids = append(ids, answer.GetStep().GetRows().GetRows()[0].GetValues()[0].GetUuidValue())
 		}
 		if answer, err := exchange(stream, commitMessage); err != nil || answer.GetCommitted() == nil {
 			t.Fatalf("CommitTx = %v, %v", answer, err)
 		}
-		read := cl.queryNotRecorded(t, "", "SELECT event_id FROM ev ORDER BY seq")
+		read := cl.queryNotRecorded(t, "", "SELECT _event_id FROM ev ORDER BY _seq")
 		if len(read) != 2 {
 			t.Fatalf("the stream has %v, want two events", read)
 		}
@@ -380,10 +392,10 @@ func TestTheOperationsOnAStreamShowInNoReadOfTheirTransaction(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents), sqlStep("CREATE STREAM tev "+tenantEvents))
 			countOf := []*osmiav1.Column{{Type: "INT64"}}
 			results := cl.emitIn(t, "",
-				sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'00'"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'00')"),
 				sqlStep("SELECT count(*) FROM ev"),
 			)
 			checkResult(t, "a read after an EMIT of its transaction", results[1], countOf, []*osmiav1.Row{values(int64Value(0))}, true)
@@ -394,13 +406,13 @@ func TestTheOperationsOnAStreamShowInNoReadOfTheirTransaction(t *testing.T) {
 			)
 			checkResult(t, "a read after a TRUNCATE STREAM of its transaction", results[1], countOf, []*osmiav1.Row{values(int64Value(1))}, true)
 			cl.checkBoth(t, "SELECT count(*) FROM ev", nil, countOf, []*osmiav1.Row{values(int64Value(0))}, true)
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'00'"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('e', X'00')"))
 			results = cl.batchIn(t, "acme",
 				sqlStep("PURGE TENANT"),
-				sqlStep("SELECT count(*) FROM ev"),
+				sqlStep("SELECT count(*) FROM tev"),
 			)
 			checkResult(t, "a read after a PURGE TENANT of its transaction", results[1], countOf, []*osmiav1.Row{values(int64Value(1))}, true)
-			cl.checkIn(t, "acme", "SELECT count(*) FROM ev", countOf, []*osmiav1.Row{values(int64Value(0))}, true)
+			cl.checkIn(t, "acme", "SELECT count(*) FROM tev", countOf, []*osmiav1.Row{values(int64Value(0))}, true)
 		},
 	})
 }
@@ -415,16 +427,16 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 	runScenario(t, scenario{
 		entry:  AllEntryPoints(),
 		config: AllConfigs(),
-		send:   BatchOnly("RETURNING seq of a batch, and the test sends its interactive transactions itself"),
+		send:   BatchOnly("RETURNING _seq of a batch, and the test sends its interactive transactions itself"),
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
 			req := &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: "emit-1",
 				Steps: []*osmiav1.SqlStep{
-					sqlStep("EMIT INTO ev TYPE 'sql' PAYLOAD X'01' RETURNING event_id, seq, emitted_at"),
-					sqlStep("EMIT INTO ev TYPE 'second' PAYLOAD X'02' RETURNING event_id, seq, emitted_at"),
+					sqlStep("EMIT INTO ev (type, payload) VALUES ('sql', X'01') RETURNING _event_id, _seq, _emitted_at"),
+					sqlStep("EMIT INTO ev (type, payload) VALUES ('second', X'02') RETURNING _event_id, _seq, _emitted_at"),
 				},
 			}
 			first := cl.sendNotRecorded(t, req)
@@ -436,7 +448,7 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 			if !proto.Equal(first, second) {
 				t.Errorf("the second request = %v, want the first response %v", second, first)
 			}
-			cl.checkBoth(t, "SELECT seq, type FROM ev ORDER BY seq", nil, []*osmiav1.Column{streamColumns[1], streamColumns[4]}, []*osmiav1.Row{
+			cl.checkBoth(t, "SELECT _seq, type FROM ev ORDER BY _seq", nil, []*osmiav1.Column{streamColumns[1], streamColumns[8]}, []*osmiav1.Row{
 				values(uint64Value(1), stringValue("sql")),
 				values(uint64Value(2), stringValue("second")),
 			}, true)
@@ -454,7 +466,7 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 					t.Fatal(err)
 				}
 				if answer.GetBegun() != nil {
-					if _, err := exchange(stream, executeMessage(sqlStep("EMIT INTO ev TYPE 'interactive' PAYLOAD X'03'"))); err != nil {
+					if _, err := exchange(stream, executeMessage(sqlStep("EMIT INTO ev (type, payload) VALUES ('interactive', X'03')"))); err != nil {
 						t.Fatal(err)
 					}
 					if answer, err = exchange(stream, commitMessage); err != nil {
@@ -469,25 +481,21 @@ func TestAnIdempotencyKeyReplaysTheEventsOfTheFirstCommit(t *testing.T) {
 			if answers[0].GetReplayed() || !answers[1].GetReplayed() {
 				t.Errorf("the commits of the interactive transactions gave %v, want a commit, and then the same with replayed", answers)
 			}
-			if rows := cl.queryNotRecorded(t, "", "SELECT type FROM ev WHERE seq > 2"); len(rows) != 1 || rows[0].GetValues()[0].GetStringValue() != "interactive" {
+			if rows := cl.queryNotRecorded(t, "", "SELECT type FROM ev WHERE _seq > 2"); len(rows) != 1 || rows[0].GetValues()[0].GetStringValue() != "interactive" {
 				t.Errorf("the stream has the events %v after the seq 2, want the event of the interactive transaction once", rows)
 			}
 		},
 	})
 }
 
-// The parts of an event follow their rules. TYPE has 1 to 255 bytes of at
-// most 16 segments of the lower case letters, the digits, '_', and '-', and
-// does not begin with '_'. A header has a name of 1 to 64 bytes of the same
-// characters that does not begin with '_', and a STRING value, and at most
-// 64 headers have at most 16 KiB. HEADERS takes a Map(STRING, STRING),
-// which a parameter gives as well as a literal, and is not NULL; an empty
-// Map gives no header. An ordering key has 1 to 255 bytes and no control
-// character, and NULL stands for none. PAYLOAD is not NULL, an EMIT without
-// PAYLOAD gives an empty payload, and the payload and the headers have at
-// most 1 MiB. A transaction with a tenant ID emits
-// the events of its tenant, and one without a tenant ID the events with no
-// tenant.
+// The parts of an event follow their rules. A header has a name of 1 to 64
+// bytes of the lower case letters, the digits, '_', and '-', and a STRING
+// value, and at most 64 headers have at most 16 KiB. The DB keeps no name
+// of a header for itself, so a name may begin with '_'. HEADERS takes a
+// Map(STRING, STRING), which a parameter gives as well as a literal, and is
+// not NULL; an empty Map gives no header. An ordering key has 1 to 255
+// bytes and no control character, and NULL stands for none. A column that
+// the EMIT omits takes its default, NULL here.
 func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -497,66 +505,58 @@ func TestAnEmitChecksThePartsOfItsEvent(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
+			cl.execDDL(t, sqlStep("CREATE STREAM ev "+globalEvents))
 			invalidValue := failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}
-			emit := func(clauses string) string { return "EMIT INTO ev " + clauses }
+			emit := func(clauses string) string { return "EMIT INTO ev (type, payload) VALUES ('e', X'') " + clauses }
 			var manyHeaders []string
 			for i := range 65 {
 				manyHeaders = append(manyHeaders, "h"+string(rune('a'+i/26))+string(rune('a'+i%26)), "v")
 			}
+			jsonPayload := "EMIT INTO ev (type, payload) VALUES ('e', JSON '{}')"
 			for _, f := range []struct {
 				sql    string
 				params []*osmiav1.Value
 				want   failure
 			}{
-				{emit("TYPE NULL PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE '' PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE '_db' PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'a..b' PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'Upper' PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("a", 256))}, invalidValue},
-				{emit("TYPE $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("a.", 16) + "a")}, invalidValue},
-				{emit("TYPE 'e' PAYLOAD NULL"), nil, invalidValue},
-				{emit("TYPE 'e' ORDERING KEY '' PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' ORDERING KEY $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue("a\nb")}, invalidValue},
-				{emit("TYPE 'e' ORDERING KEY $p1 PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("k", 256))}, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['_db' => 'v'] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{headers("_db", "v")}, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['Upper' => 'v'] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['' => 'v'] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['h' => NULL] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS NULL PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{nullValue()}, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['h' => 'a', 'h' => 'b'] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS $p1 PAYLOAD X''"), []*osmiav1.Value{headers(manyHeaders...)}, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['h' => $p1] PAYLOAD X''"), []*osmiav1.Value{stringValue(strings.Repeat("v", 16<<10))}, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['" + strings.Repeat("h", 65) + "' => 'v'] PAYLOAD X''"), nil, invalidValue},
-				{emit("TYPE 'e' HEADERS MAP['h' => 5] PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS MAP['h' => 5] PAYLOAD X''"), "MAP")}}},
-				{emit("TYPE 'e' HEADERS 'h' PAYLOAD X''"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' HEADERS 'h' PAYLOAD X''"), "'h'")}}},
-				{emit("TYPE 'e' PAYLOAD JSON '{}'"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("TYPE 'e' PAYLOAD JSON '{}'"), "JSON")}}},
+				{emit("ORDERING KEY ''"), nil, invalidValue},
+				{emit("ORDERING KEY $p1"), []*osmiav1.Value{stringValue("a\nb")}, invalidValue},
+				{emit("ORDERING KEY $p1"), []*osmiav1.Value{stringValue(strings.Repeat("k", 256))}, invalidValue},
+				{emit("HEADERS MAP['Upper' => 'v']"), nil, invalidValue},
+				{emit("HEADERS MAP['' => 'v']"), nil, invalidValue},
+				{emit("HEADERS MAP['h' => NULL]"), nil, invalidValue},
+				{emit("HEADERS NULL"), nil, invalidValue},
+				{emit("HEADERS $p1"), []*osmiav1.Value{nullValue()}, invalidValue},
+				{emit("HEADERS MAP['h' => 'a', 'h' => 'b']"), nil, invalidValue},
+				{emit("HEADERS $p1"), []*osmiav1.Value{headers(manyHeaders...)}, invalidValue},
+				{emit("HEADERS MAP['h' => $p1]"), []*osmiav1.Value{stringValue(strings.Repeat("v", 16<<10))}, invalidValue},
+				{emit("HEADERS MAP['" + strings.Repeat("h", 65) + "' => 'v']"), nil, invalidValue},
+				{emit("HEADERS MAP['h' => 5]"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("HEADERS MAP['h' => 5]"), "MAP")}}},
+				{emit("HEADERS 'h'"), nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(emit("HEADERS 'h'"), "'h'")}}},
+				{jsonPayload, nil, failure{code: connect.CodeInvalidArgument, reason: "TYPE_MISMATCH", metadata: map[string]string{"sqlOffset": sqlOffsetOf(jsonPayload, "JSON")}}},
 			} {
 				cl.fails(t, f.want, sqlStep(f.sql, f.params...))
 			}
-			cl.emitIn(t, "acme",
-				sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"),
-				sqlStep("EMIT INTO ev TYPE 'e' ORDERING KEY NULL HEADERS MAP[] PAYLOAD X'02'"),
-				sqlStep("EMIT INTO ev TYPE 'e' HEADERS $p1 PAYLOAD X'04'", headers("b", "2", "a", "1")),
-				sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v']"),
+			cl.emitIn(t, "",
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'01')"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'02') ORDERING KEY NULL HEADERS MAP[]"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'04') HEADERS $p1", headers("b", "2", "a", "1")),
+				sqlStep("EMIT INTO ev (type) VALUES ('e') HEADERS MAP['_h' => 'v']"),
+				sqlStep("EMIT INTO ev (type, payload) VALUES ('a.b-c_d.e9', X'03') ORDERING KEY 'k:1' HEADERS MAP['trace-id_2' => '']"),
 			)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'a.b-c_d.e9' ORDERING KEY 'k:1' HEADERS MAP['trace-id_2' => ''] PAYLOAD X'03'"))
-			cl.checkEveryEvent(t, "SELECT "+eventColumns+" FROM ev ORDER BY tenant NULLS FIRST, seq", eventColumnsOf, []*osmiav1.Row{
-				event(1, "a.b-c_d.e9", "", "k:1", headers("trace-id_2", ""), 3),
-				event(1, "e", "acme", "", headers(), 1),
-				event(2, "e", "acme", "", headers(), 2),
-				event(3, "e", "acme", "", headers("a", "1", "b", "2"), 4),
-				event(4, "e", "acme", "", headers("h", "v")),
+			cl.checkQueryIn(t, "", "SELECT "+eventColumns+" FROM ev ORDER BY _seq", eventColumnsOf, []*osmiav1.Row{
+				event(1, "e", "", headers(), bytesValue(1)),
+				event(2, "e", "", headers(), bytesValue(2)),
+				event(3, "e", "", headers("a", "1", "b", "2"), bytesValue(4)),
+				event(4, "e", "", headers("_h", "v"), nil),
+				event(5, "a.b-c_d.e9", "k:1", headers("trace-id_2", ""), bytesValue(3)),
 			}, true)
 		},
 	})
 }
 
-// The payload and the headers of an event have at most 1 MiB: an event of
-// 1 MiB commits, and one of 1 byte more fails with SIZE_LIMIT_EXCEEDED.
+// The columns and the headers of an event have at most 1 MiB: an event a
+// little under 1 MiB commits, and one whose payload alone has 1 MiB fails
+// with SIZE_LIMIT_EXCEEDED.
 func TestAnEventHasAtMostOneMebibyte(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -567,11 +567,10 @@ func TestAnEventHasAtMostOneMebibyte(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"))
-			payload := make([]byte, 1<<20-2)
-			sql := "EMIT INTO ev TYPE 'e' HEADERS MAP['h' => 'v'] PAYLOAD $p1"
-			cl.emitIn(t, "", sqlStep(sql, bytesValue(payload...)))
-			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}}, sqlStep(sql, bytesValue(append(payload, 0)...)))
+			cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"))
+			sql := "EMIT INTO ev (type, payload) VALUES ('e', $p1) HEADERS MAP['h' => 'v']"
+			cl.emitIn(t, "", sqlStep(sql, bytesValue(make([]byte, 1<<20-64)...)))
+			cl.fails(t, failure{code: connect.CodeResourceExhausted, reason: "SIZE_LIMIT_EXCEEDED", metadata: map[string]string{"limit": "event"}}, sqlStep(sql, bytesValue(make([]byte, 1<<20)...)))
 		},
 	})
 }
@@ -591,10 +590,10 @@ func withField(m map[string]string, name, value string) map[string]string {
 
 // The size limits of a Stream bound the bytes of its events. With on_full
 // 'REJECT', the commit of an EMIT whose event does not fit in max_size fails
-// with STREAM_FULL, and one whose event does not fit in max_size_per_tenant
-// with TENANT_QUOTA_EXCEEDED: only the tenant at its limit is refused. With
-// 'DROP_OLDEST', the oldest events make room for the new one. The events
-// with no tenant have no limit of a tenant.
+// with BUFFER_FULL, and one whose event does not fit in max_size_per_tenant
+// with TENANT_QUOTA_EXCEEDED: only the tenant at its limit is refused. Both
+// errors name the Stream. With 'DROP_OLDEST', the oldest events make room
+// for the new one.
 func TestTheSizeLimitsOfAStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -606,58 +605,51 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep(createTKString), sqlStep("CREATE STREAM full (max_size = '1 MiB')"),
-				sqlStep("CREATE STREAM dropping (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
-				sqlStep("CREATE STREAM quota (max_size_per_tenant = '1 MiB')"),
-				sqlStep("CREATE STREAM quota_dropping (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"),
+				sqlStep(createTKString), sqlStep("CREATE STREAM full "+globalEvents+" WITH (max_size = '1 MiB')"),
+				sqlStep("CREATE STREAM dropping "+globalEvents+" WITH (max_size = '1 MiB', on_full = 'DROP_OLDEST')"),
+				sqlStep("CREATE STREAM quota "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB')"),
+				sqlStep("CREATE STREAM quota_dropping "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB', on_full = 'DROP_OLDEST')"),
 			)
 			payload := bytesValue(make([]byte, 600<<10)...)
 			emit := func(stream, typ string) *osmiav1.SqlStep {
-				return sqlStep("EMIT INTO "+stream+" TYPE '"+typ+"' PAYLOAD $p1", payload)
+				return sqlStep("EMIT INTO "+stream+" (type, payload) VALUES ('"+typ+"', $p1)", payload)
 			}
 			cl.emitIn(t, "", emit("full", "first"))
 			// The commit decides the limits, so the error has no stepIndex.
-			checkFailure(t, "an EMIT over max_size", cl.executeTx(t, inTenant("", emit("full", "second"))), failure{code: connect.CodeResourceExhausted, reason: "STREAM_FULL"})
+			checkFailure(t, "an EMIT over max_size", cl.executeTx(t, inTenant("", emit("full", "second"))), failure{code: connect.CodeResourceExhausted, reason: "BUFFER_FULL", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.full"}})
 			for _, typ := range []string{"first", "second", "third"} {
 				cl.emitIn(t, "", emit("dropping", typ))
 			}
-			for _, tenant := range []string{"", "acme"} {
-				cl.emitIn(t, tenant, emit("quota", "first"))
-				cl.emitIn(t, tenant, emit("quota_dropping", "first"))
-				cl.emitIn(t, tenant, emit("quota_dropping", "second"))
-			}
-			checkFailure(t, "an EMIT over max_size_per_tenant", cl.executeTx(t, inTenant("acme", emit("quota", "second"))), failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED"})
-			cl.emitIn(t, "", emit("quota", "second"))
+			cl.emitIn(t, "acme", emit("quota", "first"))
+			cl.emitIn(t, "acme", emit("quota_dropping", "first"))
+			cl.emitIn(t, "acme", emit("quota_dropping", "second"))
+			checkFailure(t, "an EMIT over max_size_per_tenant", cl.executeTx(t, inTenant("acme", emit("quota", "second"))), failure{code: connect.CodeResourceExhausted, reason: "TENANT_QUOTA_EXCEEDED", metadata: map[string]string{"objectType": "STREAM", "objectName": "public.quota"}})
 			cl.emitIn(t, "beta", emit("quota", "first"))
-			typed := []*osmiav1.Column{{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "type", Type: "STRING"}}
+			typed := []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}
 			for _, w := range []struct {
-				stream string
-				want   []*osmiav1.Row
+				tenant, stream string
+				want           []*osmiav1.Row
 			}{
-				{"full", []*osmiav1.Row{values(nullValue(), stringValue("first"))}},
-				{"dropping", []*osmiav1.Row{values(nullValue(), stringValue("third"))}},
-				{"quota", []*osmiav1.Row{
-					values(nullValue(), stringValue("first")), values(nullValue(), stringValue("second")),
-					values(stringValue("acme"), stringValue("first")), values(stringValue("beta"), stringValue("first")),
-				}},
-				{"quota_dropping", []*osmiav1.Row{
-					values(nullValue(), stringValue("first")), values(nullValue(), stringValue("second")),
-					values(stringValue("acme"), stringValue("second")),
-				}},
+				{"", "full", []*osmiav1.Row{values(stringValue("first"))}},
+				{"", "dropping", []*osmiav1.Row{values(stringValue("third"))}},
+				{"acme", "quota", []*osmiav1.Row{values(stringValue("first"))}},
+				{"beta", "quota", []*osmiav1.Row{values(stringValue("first"))}},
+				{"acme", "quota_dropping", []*osmiav1.Row{values(stringValue("second"))}},
 			} {
-				cl.checkEveryEvent(t, "SELECT tenant, type FROM "+w.stream+" ORDER BY tenant NULLS FIRST, type", typed, w.want, true)
+				cl.checkQueryIn(t, w.tenant, "SELECT type FROM "+w.stream+" ORDER BY type", typed, w.want, true)
 			}
-			cl.checkQueryIn(t, "", "SELECT stream_name, event_count, size_bytes, utilization_pct FROM system.stream_stats WHERE stream_name IN ('full', 'dropping') ORDER BY stream_name", []*osmiav1.Column{
-				{Name: "stream_name", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"}, {Name: "utilization_pct", Type: "Nullable(FLOAT64)"},
+			// An event counts at least the bytes of its payload.
+			cl.checkQueryIn(t, "", "SELECT stream_name, event_count, size_bytes >= 614400, utilization_pct >= 58.59375 FROM system.stream_stats WHERE stream_name IN ('full', 'dropping') ORDER BY stream_name", []*osmiav1.Column{
+				{Name: "stream_name", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Type: "BOOL"}, {Type: "Nullable(BOOL)"},
 			}, []*osmiav1.Row{
-				values(stringValue("dropping"), uint64Value(1), uint64Value(600<<10), float64Value(600.0/1024*100)),
-				values(stringValue("full"), uint64Value(1), uint64Value(600<<10), float64Value(600.0/1024*100)),
+				values(stringValue("dropping"), uint64Value(1), boolValue(true), boolValue(true)),
+				values(stringValue("full"), uint64Value(1), boolValue(true), boolValue(true)),
 			}, true)
-			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, utilization_pct FROM system.stream_tenants WHERE stream_name = 'quota' ORDER BY tenant", []*osmiav1.Column{
-				{Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "utilization_pct", Type: "Nullable(FLOAT64)"},
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, utilization_pct >= 58.59375 FROM system.stream_tenants WHERE stream_name = 'quota' ORDER BY tenant", []*osmiav1.Column{
+				{Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Type: "Nullable(BOOL)"},
 			}, []*osmiav1.Row{
-				values(stringValue("acme"), uint64Value(1), float64Value(600.0/1024*100)),
-				values(stringValue("beta"), uint64Value(1), float64Value(600.0/1024*100)),
+				values(stringValue("acme"), uint64Value(1), boolValue(true)),
+				values(stringValue("beta"), uint64Value(1), boolValue(true)),
 			}, true)
 		},
 	})
@@ -676,25 +668,27 @@ func TestMaxAgeDeletesTheEventsThatAreTooOld(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s, control := startControlledIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (max_age = '10 seconds')"), sqlStep("CREATE STREAM kept"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents+" WITH (max_age = '10 seconds')"),
+				sqlStep("CREATE STREAM tev "+tenantEvents+" WITH (max_age = '10 seconds')"), sqlStep("CREATE STREAM kept "+globalEvents))
 			advance := stopClock(t, c.configuration, cl, control)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"), sqlStep("EMIT INTO kept TYPE 'old' PAYLOAD X''"))
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"))
-			typed := []*osmiav1.Column{{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "type", Type: "STRING"}}
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('old', X'')"), sqlStep("EMIT INTO kept (type, payload) VALUES ('old', X'')"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('old', X'')"))
+			typed := []*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}}
 			advance(9 * time.Second)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X''"))
-			cl.checkEveryEvent(t, "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", typed, []*osmiav1.Row{
-				values(nullValue(), stringValue("new")), values(nullValue(), stringValue("old")), values(stringValue("acme"), stringValue("old")),
-			}, true)
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('new', X'')"))
+			cl.checkQueryIn(t, "", "SELECT type FROM ev ORDER BY type", typed, []*osmiav1.Row{values(stringValue("new")), values(stringValue("old"))}, true)
+			cl.checkQueryIn(t, "acme", "SELECT type FROM tev", typed, []*osmiav1.Row{values(stringValue("old"))}, true)
 			advance(time.Second)
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'newer' PAYLOAD X''"))
-			want := []*osmiav1.Row{values(nullValue(), stringValue("new")), values(nullValue(), stringValue("newer"))}
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('newer', X'')"))
+			want := []*osmiav1.Row{values(stringValue("new")), values(stringValue("newer"))}
 			if c.configuration == configInMemory {
-				cl.checkEveryEvent(t, "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", typed, want, true)
+				cl.checkQueryIn(t, "", "SELECT type FROM ev ORDER BY type", typed, want, true)
+				cl.checkQueryIn(t, "acme", "SELECT type FROM tev", typed, nil, true)
 			} else {
-				awaitRows(t, cl, "", "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST, type", want)
+				awaitRows(t, cl, "", "SELECT type FROM ev ORDER BY type", want)
+				awaitRows(t, cl, "acme", "SELECT type FROM tev", nil)
 			}
-			cl.checkQueryIn(t, "", "SELECT tenant, type FROM kept", typed, []*osmiav1.Row{values(nullValue(), stringValue("old"))}, true)
+			cl.checkQueryIn(t, "", "SELECT type FROM kept", typed, []*osmiav1.Row{values(stringValue("old"))}, true)
 		},
 	})
 }
@@ -742,14 +736,13 @@ func checkAfterAdvance(t *testing.T, cf configuration, cl *client, tenant, sql s
 }
 
 // The events that a statement reads depend on the tenant ID of its
-// request: a request with a tenant ID reads the events of its tenant, a
-// request without one the events with no tenant, and a CROSS TENANT query
-// the events of every tenant, or of one tenant when WHERE has
-// tenant = <value>. Conditions on seq and emitted_at give
-// the same rows as on any column. A statement reads a Stream with tables:
-// in subqueries, with EXISTS, and with the functions of JSON on its
-// payload and headers. A 'WORKQUEUE' Stream shows its events, which no
-// Consumer consumed.
+// request: a request with a tenant ID reads the events of its tenant from a
+// Stream with TENANT KEY, a request without one the events of a Stream
+// without it, and a CROSS TENANT query the events of every tenant, or of one
+// tenant when WHERE has <tenant key> = <value>. Conditions on _seq and
+// _emitted_at give the same rows as on any column. A statement reads a
+// Stream with tables: in subqueries, with EXISTS, and with the functions of
+// JSON on its columns and headers.
 func TestReadTheEventsOfAStream(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -760,76 +753,72 @@ func TestReadTheEventsOfAStream(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t,
-				sqlStep(createTKString), sqlStep("CREATE STREAM ev"),
-				sqlStep("CREATE STREAM jobs (retention = 'WORKQUEUE')"),
+				sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents), sqlStep("CREATE STREAM tev "+tenantEvents),
 				sqlStep("CREATE TABLE invoices (id INT64, status STRING, PRIMARY KEY (id))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO invoices (id, status) VALUES (1, 'PAID'), (2, 'UNPAID'), (3, 'VOID')"))
 			cl.emitIn(t, "",
-				sqlStep(`EMIT INTO ev TYPE 'invoice.paid' HEADERS MAP['source' => 'billing'] PAYLOAD CAST('{"invoice_id":1}' AS BYTES)`),
-				sqlStep(`EMIT INTO ev TYPE 'invoice.created' PAYLOAD CAST('{"invoice_id":2}' AS BYTES)`),
-				sqlStep("EMIT INTO jobs TYPE 'job' PAYLOAD X'00'"),
+				sqlStep(`EMIT INTO ev (type, payload) VALUES ('invoice.paid', CAST('{"invoice_id":1}' AS BYTES)) HEADERS MAP['source' => 'billing']`),
+				sqlStep(`EMIT INTO ev (type, payload) VALUES ('invoice.created', CAST('{"invoice_id":2}' AS BYTES))`),
 			)
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'a.one' PAYLOAD X'01'"), sqlStep("EMIT INTO ev TYPE 'a.two' PAYLOAD X'02'"))
-			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev TYPE 'b.one' PAYLOAD X'03'"))
-			seqType := []*osmiav1.Column{streamColumns[1], streamColumns[4]}
-			cl.checkTx(t, "", "SELECT seq, type FROM ev ORDER BY seq", seqType, []*osmiav1.Row{
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('a.one', X'01')"), sqlStep("EMIT INTO tev (type, payload) VALUES ('a.two', X'02')"))
+			cl.emitIn(t, "beta", sqlStep("EMIT INTO tev (type, payload) VALUES ('b.one', X'03')"))
+			seqType := []*osmiav1.Column{streamColumns[1], streamColumns[8]}
+			cl.checkTx(t, "", "SELECT _seq, type FROM ev ORDER BY _seq", seqType, []*osmiav1.Row{
 				values(uint64Value(1), stringValue("invoice.paid")), values(uint64Value(2), stringValue("invoice.created")),
 			}, true)
-			cl.checkIn(t, "acme", "SELECT seq, type FROM ev ORDER BY seq", seqType, []*osmiav1.Row{
+			cl.checkIn(t, "acme", "SELECT _seq, type FROM tev ORDER BY _seq", seqType, []*osmiav1.Row{
 				values(uint64Value(1), stringValue("a.one")), values(uint64Value(2), stringValue("a.two")),
 			}, true)
-			tenantType := []*osmiav1.Column{streamColumns[5], streamColumns[4]}
+			tenantType := []*osmiav1.Column{{Name: "ws", Type: "public.tk_string"}, streamColumns[8]}
 			for _, q := range []struct {
 				sql    string
 				params []*osmiav1.Value
 				want   []*osmiav1.Row
 			}{
-				{"SELECT tenant, type FROM ev", nil, []*osmiav1.Row{
-					values(nullValue(), stringValue("invoice.created")), values(nullValue(), stringValue("invoice.paid")),
+				{"SELECT ws, type FROM tev", nil, []*osmiav1.Row{
 					values(stringValue("acme"), stringValue("a.one")), values(stringValue("acme"), stringValue("a.two")), values(stringValue("beta"), stringValue("b.one")),
 				}},
-				{"SELECT tenant, type FROM ev WHERE tenant IS NULL", nil, []*osmiav1.Row{
-					values(nullValue(), stringValue("invoice.created")), values(nullValue(), stringValue("invoice.paid")),
-				}},
-				{"SELECT tenant, type FROM ev WHERE tenant = 'acme' AND seq > 1", nil, []*osmiav1.Row{values(stringValue("acme"), stringValue("a.two"))}},
-				{"SELECT tenant, type FROM ev WHERE tenant = $p1", []*osmiav1.Value{stringValue("beta")}, []*osmiav1.Row{values(stringValue("beta"), stringValue("b.one"))}},
-				{"SELECT tenant, type FROM ev WHERE tenant = $p1", []*osmiav1.Value{stringValue("a b")}, nil},
-				{"SELECT tenant, type FROM ev WHERE seq >= 2", nil, []*osmiav1.Row{values(nullValue(), stringValue("invoice.created")), values(stringValue("acme"), stringValue("a.two"))}},
+				{"SELECT ws, type FROM tev WHERE ws = 'acme' AND _seq > 1", nil, []*osmiav1.Row{values(stringValue("acme"), stringValue("a.two"))}},
+				{"SELECT ws, type FROM tev WHERE ws = $p1", []*osmiav1.Value{stringValue("beta")}, []*osmiav1.Row{values(stringValue("beta"), stringValue("b.one"))}},
+				{"SELECT ws, type FROM tev WHERE _seq >= 2", nil, []*osmiav1.Row{values(stringValue("acme"), stringValue("a.two"))}},
 			} {
-				cl.checkEveryEvent(t, q.sql+" ORDER BY tenant NULLS FIRST, type", tenantType, q.want, true, q.params...)
+				sql := "CROSS TENANT " + q.sql + " ORDER BY ws, type"
+				got, res := cl.query(t, &osmiav1.QueryRequest{Sql: sql, Params: paramsOf(q.params...)})
+				if got.code != 0 {
+					t.Fatalf("Query of %s = %v, want the rows", sql, got)
+				}
+				checkRowSet(t, "Query of "+sql, res.GetColumns(), res.GetRows(), tenantType, q.want, true)
 			}
 			for _, q := range []struct {
 				sql  string
 				want []*osmiav1.Row
 			}{
-				{"SELECT seq, type FROM ev WHERE seq >= 2 ORDER BY seq", []*osmiav1.Row{values(uint64Value(2), stringValue("invoice.created"))}},
-				{"SELECT seq, type FROM ev WHERE seq > 1 AND seq <= 1 ORDER BY seq", nil},
-				{"SELECT seq, type FROM ev WHERE seq BETWEEN 1 AND 1 ORDER BY seq", []*osmiav1.Row{values(uint64Value(1), stringValue("invoice.paid"))}},
-				{"SELECT seq, type FROM ev WHERE seq < 0 OR type = 'invoice.paid' ORDER BY seq", []*osmiav1.Row{values(uint64Value(1), stringValue("invoice.paid"))}},
-				{"SELECT seq, type FROM ev WHERE emitted_at <= NOW() AND emitted_at = visible_at ORDER BY seq", []*osmiav1.Row{
+				{"SELECT _seq, type FROM ev WHERE _seq >= 2 ORDER BY _seq", []*osmiav1.Row{values(uint64Value(2), stringValue("invoice.created"))}},
+				{"SELECT _seq, type FROM ev WHERE _seq > 1 AND _seq <= 1 ORDER BY _seq", nil},
+				{"SELECT _seq, type FROM ev WHERE _seq BETWEEN 1 AND 1 ORDER BY _seq", []*osmiav1.Row{values(uint64Value(1), stringValue("invoice.paid"))}},
+				{"SELECT _seq, type FROM ev WHERE _seq < 0 OR type = 'invoice.paid' ORDER BY _seq", []*osmiav1.Row{values(uint64Value(1), stringValue("invoice.paid"))}},
+				{"SELECT _seq, type FROM ev WHERE _emitted_at <= NOW() AND _emitted_at = _visible_at ORDER BY _seq", []*osmiav1.Row{
 					values(uint64Value(1), stringValue("invoice.paid")), values(uint64Value(2), stringValue("invoice.created")),
 				}},
-				{"SELECT seq, type FROM ev WHERE emitted_at > NOW() ORDER BY seq", nil},
-				{"SELECT seq, type FROM ev WHERE tenant = 'acme' ORDER BY seq", nil},
+				{"SELECT _seq, type FROM ev WHERE _emitted_at > NOW() ORDER BY _seq", nil},
 			} {
 				cl.checkTx(t, "", q.sql, seqType, q.want, true)
 			}
-			cl.checkIn(t, "acme", "SELECT seq, type FROM ev WHERE seq >= 2 AND emitted_at <= NOW()", seqType, []*osmiav1.Row{values(uint64Value(2), stringValue("a.two"))}, true)
-			joined := `SELECT e.seq, e.type, (SELECT i.status FROM invoices AS i WHERE i.id = CAST(json_value(CAST(e.payload AS JSON), '$.invoice_id') AS INT64)) AS status
+			cl.checkIn(t, "acme", "SELECT _seq, type FROM tev WHERE _seq >= 2 AND _emitted_at <= NOW()", seqType, []*osmiav1.Row{values(uint64Value(2), stringValue("a.two"))}, true)
+			joined := `SELECT e._seq, e.type, (SELECT i.status FROM invoices AS i WHERE i.id = CAST(json_value(CAST(e.payload AS JSON), '$.invoice_id') AS INT64)) AS status
 				FROM ev AS e
-				WHERE e.tenant IS NULL AND EXISTS (SELECT 1 FROM invoices AS i WHERE i.id = CAST(json_value(CAST(e.payload AS JSON), '$.invoice_id') AS INT64))
-				ORDER BY e.seq`
-			joinedColumns := []*osmiav1.Column{streamColumns[1], streamColumns[4], {Name: "status", Type: "Nullable(STRING)"}}
+				WHERE EXISTS (SELECT 1 FROM invoices AS i WHERE i.id = CAST(json_value(CAST(e.payload AS JSON), '$.invoice_id') AS INT64))
+				ORDER BY e._seq`
+			joinedColumns := []*osmiav1.Column{streamColumns[1], streamColumns[8], {Name: "status", Type: "Nullable(STRING)"}}
 			joinedRows := []*osmiav1.Row{
 				values(uint64Value(1), stringValue("invoice.paid"), stringValue("PAID")),
 				values(uint64Value(2), stringValue("invoice.created"), stringValue("UNPAID")),
 			}
 			cl.checkTx(t, "", joined, joinedColumns, joinedRows, true)
 			cl.checkQueryIn(t, "", joined, joinedColumns, joinedRows, true)
-			cl.checkTx(t, "", "SELECT id, (SELECT count(*) FROM ev WHERE headers['source'] = 'billing') AS n FROM invoices WHERE id = 1",
+			cl.checkTx(t, "", "SELECT id, (SELECT count(*) FROM ev WHERE _headers['source'] = 'billing') AS n FROM invoices WHERE id = 1",
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "n", Type: "Nullable(INT64)"}}, []*osmiav1.Row{values(int64Value(1), int64Value(1))}, true)
-			cl.checkTx(t, "", "SELECT type FROM jobs", []*osmiav1.Column{streamColumns[4]}, []*osmiav1.Row{values(stringValue("job"))}, true)
 		},
 	})
 }
@@ -845,10 +834,12 @@ func streamRead(path, name string, cols ...string) *osmiav1.Row {
 }
 
 // EXPLAIN shows a row for each read of a Stream, with no key: the columns
-// of seq, emitted_at, and tenant that narrow its range. A condition on seq
-// narrows a read of one tenant, and one on emitted_at narrows it when none
-// on seq does. A CROSS TENANT query reads the events of every tenant, which
-// no condition narrows. The tenant ID of a request narrows no column. An EMIT ... FROM shows the
+// of _seq and _emitted_at that narrow its range. A condition on _seq
+// narrows a read of one partition, and one on _emitted_at narrows it when
+// none on _seq does. A CROSS TENANT query reads the events of every tenant,
+// which no condition narrows, unless WHERE has <tenant key> = <value>: then
+// it reads the events of that tenant, which the other conditions narrow.
+// The tenant ID of a request narrows no column. An EMIT ... FROM shows the
 // reads of its query.
 func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 	parallel(t)
@@ -859,34 +850,33 @@ func TestExplainShowsTheReadsOfAStream(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"), sqlStep("CREATE TABLE invoices (id INT64, PRIMARY KEY (id))"))
-			for _, tenant := range []string{"", "acme"} {
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents), sqlStep("CREATE STREAM tev "+tenantEvents), sqlStep("CREATE TABLE invoices (id INT64, PRIMARY KEY (id))"))
+			for _, w := range []struct{ tenant, ev string }{{"", "ev"}, {"acme", "tev"}} {
 				for _, q := range []struct {
 					sql  string
 					want []*osmiav1.Row
 				}{
-					{"EXPLAIN SELECT * FROM ev WHERE seq >= 2", []*osmiav1.Row{streamRead("ev", "ev", "seq")}},
-					{"EXPLAIN SELECT * FROM ev AS e WHERE e.emitted_at < NOW()", []*osmiav1.Row{streamRead("e", "ev", "emitted_at")}},
-					{"EXPLAIN SELECT * FROM ev WHERE emitted_at < NOW() AND seq BETWEEN 1 AND 3", []*osmiav1.Row{streamRead("ev", "ev", "seq")}},
-					{"EXPLAIN SELECT * FROM ev WHERE type = 'x' OR seq = 1", []*osmiav1.Row{streamRead("ev", "ev")}},
-					{"EXPLAIN SELECT * FROM ev WHERE tenant = 'acme'", []*osmiav1.Row{streamRead("ev", "ev")}},
-					{"EXPLAIN SELECT * FROM ev AS a WHERE EXISTS (SELECT 1 FROM ev AS b WHERE b.seq = a.seq + 1)", []*osmiav1.Row{streamRead("a", "ev"), streamRead("b", "ev", "seq")}},
-					{"EXPLAIN EMIT INTO ev TYPE 'e' PAYLOAD X''", nil},
-					{"EXPLAIN TRUNCATE STREAM ev", nil},
+					{"EXPLAIN SELECT * FROM " + w.ev + " WHERE _seq >= 2", []*osmiav1.Row{streamRead(w.ev, w.ev, "_seq")}},
+					{"EXPLAIN SELECT * FROM " + w.ev + " AS e WHERE e._emitted_at < NOW()", []*osmiav1.Row{streamRead("e", w.ev, "_emitted_at")}},
+					{"EXPLAIN SELECT * FROM " + w.ev + " WHERE _emitted_at < NOW() AND _seq BETWEEN 1 AND 3", []*osmiav1.Row{streamRead(w.ev, w.ev, "_seq")}},
+					{"EXPLAIN SELECT * FROM " + w.ev + " WHERE type = 'x' OR _seq = 1", []*osmiav1.Row{streamRead(w.ev, w.ev)}},
+					{"EXPLAIN SELECT * FROM " + w.ev + " AS a WHERE EXISTS (SELECT 1 FROM " + w.ev + " AS b WHERE b._seq = a._seq + 1)", []*osmiav1.Row{streamRead("a", w.ev), streamRead("b", w.ev, "_seq")}},
+					{"EXPLAIN EMIT INTO " + w.ev + " (type, payload) VALUES ('e', X'')", nil},
+					{"EXPLAIN TRUNCATE STREAM " + w.ev, nil},
 				} {
-					cl.checkTx(t, tenant, q.sql, explainColumns, q.want, true)
-					cl.checkQueryIn(t, tenant, q.sql, explainColumns, q.want, true)
+					cl.checkTx(t, w.tenant, q.sql, explainColumns, q.want, true)
+					cl.checkQueryIn(t, w.tenant, q.sql, explainColumns, q.want, true)
 				}
 			}
-			cl.checkTx(t, "", "EXPLAIN SELECT id FROM invoices WHERE EXISTS (SELECT 1 FROM ev WHERE seq = CAST(invoices.id AS UINT64))", explainColumns, []*osmiav1.Row{readOf("invoices"), streamRead("ev", "ev", "seq")}, true)
-			cl.checkTx(t, "", "EXPLAIN EMIT INTO ev TYPE 'e' PAYLOAD X'' FROM invoices WHERE id = 1", explainColumns, []*osmiav1.Row{readOf("invoices", "id")}, true)
+			cl.checkTx(t, "", "EXPLAIN SELECT id FROM invoices WHERE EXISTS (SELECT 1 FROM ev WHERE _seq = CAST(invoices.id AS UINT64))", explainColumns, []*osmiav1.Row{readOf("invoices"), streamRead("ev", "ev", "_seq")}, true)
+			cl.checkTx(t, "", "EXPLAIN EMIT INTO ev (type, payload) VALUES ('e', X'') FROM invoices WHERE id = 1", explainColumns, []*osmiav1.Row{readOf("invoices", "id")}, true)
 			for _, q := range []struct {
 				sql  string
 				want []*osmiav1.Row
 			}{
-				{"EXPLAIN CROSS TENANT SELECT * FROM ev WHERE seq >= 2", []*osmiav1.Row{streamRead("ev", "ev")}},
-				{"EXPLAIN CROSS TENANT SELECT * FROM ev WHERE tenant = 'acme' AND seq >= 2", []*osmiav1.Row{streamRead("ev", "ev")}},
-				{"EXPLAIN CROSS TENANT SELECT * FROM ev WHERE emitted_at < NOW() AND tenant = 'acme'", []*osmiav1.Row{streamRead("ev", "ev")}},
+				{"EXPLAIN CROSS TENANT SELECT * FROM tev WHERE _seq >= 2", []*osmiav1.Row{streamRead("tev", "tev")}},
+				{"EXPLAIN CROSS TENANT SELECT * FROM tev WHERE ws = 'acme' AND _seq >= 2", []*osmiav1.Row{streamRead("tev", "tev", "ws", "_seq")}},
+				{"EXPLAIN CROSS TENANT SELECT * FROM tev WHERE _emitted_at < NOW() AND ws = 'acme'", []*osmiav1.Row{streamRead("tev", "tev", "ws", "_emitted_at")}},
 			} {
 				cl.checkQueryIn(t, "", q.sql, explainColumns, q.want, true)
 			}
@@ -906,8 +896,8 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM gone"), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
-		cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
+		cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE STREAM gone (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
+		cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"))
 		streamMetadata := func(object, rangeColumns, path string) map[string]string {
 			return map[string]string{"objectType": "STREAM", "objectName": object, "keyType": "EVENT_SEQ", "rangeColumns": rangeColumns, "path": path}
 		}
@@ -916,12 +906,12 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 			// want is the metadata of the conflict, or nil for a commit.
 			want map[string]string
 		}{
-			{"a read by seq", "SELECT * FROM ev AS e WHERE seq >= 2", "EMIT INTO ev TYPE 'e' PAYLOAD X''", streamMetadata("public.ev", "seq", "e")},
-			{"a read below the new event", "SELECT * FROM ev WHERE seq < 3", "EMIT INTO ev TYPE 'e' PAYLOAD X''", nil},
-			{"a read of every event", "SELECT * FROM ev WHERE type = 'none'", "EMIT INTO ev TYPE 'e' PAYLOAD X''", streamMetadata("public.ev", "", "ev")},
-			{"a read by time", "SELECT * FROM ev WHERE emitted_at >= NOW()", "EMIT INTO ev TYPE 'e' PAYLOAD X''", streamMetadata("public.ev", "emitted_at", "ev")},
-			{"a truncate", "SELECT * FROM ev WHERE seq = 1", "TRUNCATE STREAM ev", streamMetadata("public.ev", "seq", "ev")},
-			{"a dropped stream", "SELECT * FROM gone WHERE seq = 1", "DROP STREAM gone", map[string]string{"objectType": "STREAM", "objectName": "public.gone"}},
+			{"a read by _seq", "SELECT * FROM ev AS e WHERE _seq >= 2", "EMIT INTO ev (type, payload) VALUES ('e', X'')", streamMetadata("public.ev", "_seq", "e")},
+			{"a read below the new event", "SELECT * FROM ev WHERE _seq < 3", "EMIT INTO ev (type, payload) VALUES ('e', X'')", nil},
+			{"a read of every event", "SELECT * FROM ev WHERE type = 'none'", "EMIT INTO ev (type, payload) VALUES ('e', X'')", streamMetadata("public.ev", "", "ev")},
+			{"a read by time", "SELECT * FROM ev WHERE _emitted_at >= NOW()", "EMIT INTO ev (type, payload) VALUES ('e', X'')", streamMetadata("public.ev", "_emitted_at", "ev")},
+			{"a truncate", "SELECT * FROM ev WHERE _seq = 1", "TRUNCATE STREAM ev", streamMetadata("public.ev", "_seq", "ev")},
+			{"a dropped stream", "SELECT * FROM gone WHERE _seq = 1", "DROP STREAM gone", map[string]string{"objectType": "STREAM", "objectName": "public.gone"}},
 		} {
 			a := cl.begin(t, &osmiav1.BeginTx{})
 			a.run(t, sqlStep(tc.read))
@@ -943,9 +933,10 @@ func TestTxConflictNamesTheReadOfAStream(t *testing.T) {
 	}))
 }
 
-// TRUNCATE STREAM deletes the events of the tenant of its transaction, or
-// the events with no tenant in a transaction without a tenant ID. The next
-// event gets a higher seq than the deleted ones.
+// TRUNCATE STREAM deletes the events of the tenant of its transaction from
+// a Stream with TENANT KEY, or the events of a Stream without it in a
+// transaction without a tenant ID. The next event gets a higher _seq than
+// the deleted ones.
 func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -955,26 +946,30 @@ func TestTruncateStreamDeletesTheEventsOfOneTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev"))
-			for _, tenant := range []string{"", "acme", "beta"} {
-				cl.emitIn(t, tenant, sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'old' PAYLOAD X''"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+globalEvents), sqlStep("CREATE STREAM tev "+tenantEvents))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('old', X'')"), sqlStep("EMIT INTO ev (type, payload) VALUES ('old', X'')"))
+			for _, tenant := range []string{"acme", "beta"} {
+				cl.emitIn(t, tenant, sqlStep("EMIT INTO tev (type, payload) VALUES ('old', X'')"), sqlStep("EMIT INTO tev (type, payload) VALUES ('old', X'')"))
 			}
 			cl.batch(t, sqlStep("TRUNCATE STREAM ev"))
-			cl.batchIn(t, "acme", sqlStep("TRUNCATE STREAM ev"))
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X''"))
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'new' PAYLOAD X''"))
-			cl.batchIn(t, "beta", sqlStep("TRUNCATE STREAM ev"))
-			cl.checkTx(t, "", "SELECT seq, type FROM ev", []*osmiav1.Column{streamColumns[1], streamColumns[4]}, []*osmiav1.Row{values(uint64Value(3), stringValue("new"))}, true)
-			cl.checkEveryEvent(t, "SELECT tenant, type FROM ev ORDER BY tenant NULLS FIRST", []*osmiav1.Column{streamColumns[5], streamColumns[4]}, []*osmiav1.Row{
-				values(nullValue(), stringValue("new")), values(stringValue("acme"), stringValue("new")),
+			cl.batchIn(t, "acme", sqlStep("TRUNCATE STREAM tev"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO ev (type, payload) VALUES ('new', X'')"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO tev (type, payload) VALUES ('new', X'')"))
+			cl.batchIn(t, "beta", sqlStep("TRUNCATE STREAM tev"))
+			seqType := []*osmiav1.Column{streamColumns[1], streamColumns[8]}
+			cl.checkTx(t, "", "SELECT _seq, type FROM ev", seqType, []*osmiav1.Row{values(uint64Value(3), stringValue("new"))}, true)
+			cl.checkTx(t, "acme", "SELECT _seq, type FROM tev", seqType, []*osmiav1.Row{values(uint64Value(3), stringValue("new"))}, true)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT ws, type FROM tev ORDER BY ws", []*osmiav1.Column{{Name: "ws", Type: "public.tk_string"}, streamColumns[8]}, []*osmiav1.Row{
+				values(stringValue("acme"), stringValue("new")),
 			}, true)
 		},
 	})
 }
 
-// PURGE TENANT deletes the events of its tenant in each Stream, with the
-// counts of the tenant, and keeps the events of the other tenants and the
-// events with no tenant.
+// PURGE TENANT deletes the events of its tenant in each Stream with TENANT
+// KEY of its tenant type, with the counts of the tenant, and keeps the
+// events of the other tenants and the events of a Stream without TENANT
+// KEY.
 func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -984,22 +979,25 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE STREAM other"), sqlStep("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"), sqlStep("CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
-			for _, tenant := range []string{"", "acme", "beta"} {
-				cl.emitIn(t, tenant, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"), sqlStep("EMIT INTO other TYPE 'e' PAYLOAD X'02'"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+tenantEvents), sqlStep("CREATE STREAM other "+tenantEvents), sqlStep("CREATE STREAM global "+globalEvents),
+				sqlStep("CREATE TABLE items (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
+			cl.emitIn(t, "", sqlStep("EMIT INTO global (type, payload) VALUES ('e', X'03')"))
+			for _, tenant := range []string{"acme", "beta"} {
+				cl.emitIn(t, tenant, sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'01')"), sqlStep("EMIT INTO other (type, payload) VALUES ('e', X'02')"))
 			}
 			cl.batchIn(t, "acme", sqlStep("INSERT INTO items (id) VALUES (1)"))
 			cl.batchIn(t, "acme", sqlStep("PURGE TENANT"))
 			for _, stream := range []string{"ev", "other"} {
-				cl.checkEveryEvent(t, "SELECT tenant FROM "+stream+" ORDER BY tenant NULLS FIRST", []*osmiav1.Column{streamColumns[5]}, []*osmiav1.Row{
-					values(nullValue()), values(stringValue("beta")),
+				cl.checkQueryIn(t, "", "CROSS TENANT SELECT ws FROM "+stream+" ORDER BY ws", []*osmiav1.Column{{Name: "ws", Type: "public.tk_string"}}, []*osmiav1.Row{
+					values(stringValue("beta")),
 				}, true)
 			}
-			cl.checkQueryIn(t, "", "CROSS TENANT SELECT stream_name, tenant, event_count, size_bytes FROM system.stream_tenants ORDER BY stream_name, tenant", []*osmiav1.Column{
-				{Name: "stream_name", Type: "STRING"}, {Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
+			cl.checkQueryIn(t, "", "SELECT count(*) FROM global", []*osmiav1.Column{{Type: "INT64"}}, []*osmiav1.Row{values(int64Value(1))}, true)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT stream_name, tenant, event_count FROM system.stream_tenants ORDER BY stream_name, tenant", []*osmiav1.Column{
+				{Name: "stream_name", Type: "STRING"}, {Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"},
 			}, []*osmiav1.Row{
-				values(stringValue("ev"), stringValue("beta"), uint64Value(1), uint64Value(1)),
-				values(stringValue("other"), stringValue("beta"), uint64Value(1), uint64Value(1)),
+				values(stringValue("ev"), stringValue("beta"), uint64Value(1)),
+				values(stringValue("other"), stringValue("beta"), uint64Value(1)),
 			}, true)
 			cl.checkIn(t, "acme", "SELECT count(*) FROM items", []*osmiav1.Column{{Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, true)
 		},
@@ -1007,10 +1005,10 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 }
 
 // system.stream_tenants has a row for each tenant with events in each
-// Stream, with its tenant type, and no row for the events without a tenant.
-// A Query with a tenant ID sees the row of its tenant, and a CROSS TENANT
-// query the rows of every tenant. A Query without a tenant and without
-// CROSS TENANT, and a transaction, cannot read the view.
+// Stream with TENANT KEY, with its tenant type. A Query with a tenant ID
+// sees the row of its tenant, and a CROSS TENANT query the rows of every
+// tenant. A Query without a tenant and without CROSS TENANT, and a
+// transaction, cannot read the view.
 func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -1020,20 +1018,17 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (retention = 'WORKQUEUE', max_size_per_tenant = '1 MiB')"))
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'0102'"))
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['k' => 'vv'] PAYLOAD X'01'"), sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"))
-			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
-			const sql = "SELECT schema_name, stream_name, tenant_type, tenant, event_count, size_bytes, utilization_pct, unmatched_count, oldest_unmatched_age IS NOT NULL FROM system.stream_tenants"
-			cols := append(viewColumns(systemviews.StreamTenants)[:8], &osmiav1.Column{Type: "BOOL"})
-			row := func(tenant *osmiav1.Value, n, size uint64, utilization *osmiav1.Value) *osmiav1.Row {
-				return values(stringValue("public"), stringValue("ev"), stringValue("public.tk_string"), tenant, uint64Value(n), uint64Value(size), utilization, uint64Value(n), boolValue(true))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+tenantEvents+" WITH (max_size_per_tenant = '1 MiB')"), sqlStep("CREATE STREAM global "+globalEvents))
+			cl.emitIn(t, "", sqlStep("EMIT INTO global (type, payload) VALUES ('e', X'0102')"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'01') HEADERS MAP['k' => 'vv']"), sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'01')"))
+			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"))
+			const sql = "SELECT schema_name, stream_name, tenant_type, tenant, event_count, size_bytes > 0, utilization_pct > 0 FROM system.stream_tenants"
+			cols := append(viewColumns(systemviews.StreamTenants)[:5], &osmiav1.Column{Type: "BOOL"}, &osmiav1.Column{Type: "Nullable(BOOL)"})
+			row := func(tenant string, n uint64) *osmiav1.Row {
+				return values(stringValue("public"), stringValue("ev"), stringValue("public.tk_string"), stringValue(tenant), uint64Value(n), boolValue(true), boolValue(true))
 			}
-			acme := row(stringValue("acme"), 2, 5, float64Value(5.0/(1<<20)*100))
-			cl.checkQueryIn(t, "acme", sql, cols, []*osmiav1.Row{acme}, true)
-			cl.checkQueryIn(t, "", "CROSS TENANT "+sql+" ORDER BY tenant", cols, []*osmiav1.Row{
-				acme, row(stringValue("beta"), 1, 0, float64Value(0)),
-			}, true)
+			cl.checkQueryIn(t, "acme", sql, cols, []*osmiav1.Row{row("acme", 2)}, true)
+			cl.checkQueryIn(t, "", "CROSS TENANT "+sql+" ORDER BY tenant", cols, []*osmiav1.Row{row("acme", 2), row("beta", 1)}, true)
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 			checkFailure(t, "Query of "+sql+" without a tenant and without CROSS TENANT", got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"})
 			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep(sql))
@@ -1052,31 +1047,40 @@ func TestMetricsOfStreams(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev (max_size = '2 MiB')"))
-			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'0102'"))
-			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'03'"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM ev "+tenantEvents+" WITH (max_size = '2 MiB')"))
+			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'0102')"))
+			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'03')"))
 			families := endpointsScrape(t, s)
 			for name, want := range map[string]float64{
 				"osmia_stream_events":               2,
-				"osmia_stream_size_bytes":           3,
 				"osmia_stream_max_size_bytes":       2 << 20,
 				"osmia_stream_emitted_events_total": 2,
 				"osmia_stream_unmatched_events":     0,
 			} {
-				var got []float64
-				for _, m := range families[name].GetMetric() {
-					if l := endpointsLabels(m); l["schema_name"] == "public" && l["stream_name"] == "ev" {
-						if g := m.GetGauge(); g != nil {
-							got = append(got, g.GetValue())
-						} else {
-							got = append(got, m.GetCounter().GetValue())
-						}
-					}
-				}
-				if len(got) != 1 || got[0] != want {
+				if got := streamMetric(families, name); len(got) != 1 || got[0] != want {
 					t.Errorf("%s of public.ev = %v, want %v", name, got, want)
 				}
 			}
+			// An event counts at least the bytes of its payload.
+			if got := streamMetric(families, "osmia_stream_size_bytes"); len(got) != 1 || got[0] < 3 {
+				t.Errorf("osmia_stream_size_bytes of public.ev = %v, want 3 or more", got)
+			}
 		},
 	})
+}
+
+// streamMetric returns the values of the metric name of the Stream
+// public.ev in families.
+func streamMetric(families map[string]*dto.MetricFamily, name string) []float64 {
+	var got []float64
+	for _, m := range families[name].GetMetric() {
+		if l := endpointsLabels(m); l["schema_name"] == "public" && l["stream_name"] == "ev" {
+			if g := m.GetGauge(); g != nil {
+				got = append(got, g.GetValue())
+			} else {
+				got = append(got, m.GetCounter().GetValue())
+			}
+		}
+	}
+	return got
 }

@@ -847,13 +847,13 @@ func TestExplainNamesTheReadsOfAStreamAsTheirConflictsDo(t *testing.T) {
 		cl := newClient(t, s, c.entryPoint)
 		cl.execDDL(t, sqlStep("CREATE TABLE log (id INT64, PRIMARY KEY (id))"))
 		for i, tc := range []struct{ read, write string }{
-			{"SELECT seq FROM %s AS e WHERE seq >= 1", "EMIT INTO %s TYPE 'e' PAYLOAD X''"},
-			{"SELECT seq FROM %s WHERE emitted_at >= NOW()", "EMIT INTO %s TYPE 'e' PAYLOAD X''"},
-			{"SELECT seq FROM scheduled_events(%s) AS s", "EMIT INTO %s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"},
-			{"SELECT seq FROM scheduled_events(%s)", "EMIT INTO %s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'"},
+			{"SELECT _seq FROM %s AS e WHERE _seq >= 1", "EMIT INTO %s (type, payload) VALUES ('e', X'')"},
+			{"SELECT _seq FROM %s WHERE _emitted_at >= NOW()", "EMIT INTO %s (type, payload) VALUES ('e', X'')"},
+			{"SELECT _seq FROM scheduled_events(%s) AS s", "EMIT INTO %s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'"},
+			{"SELECT _seq FROM scheduled_events(%s)", "EMIT INTO %s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'"},
 		} {
 			stream := "ev" + strconv.Itoa(i)
-			cl.execDDL(t, sqlStep("CREATE STREAM "+stream))
+			cl.execDDL(t, sqlStep("CREATE STREAM "+stream+" "+globalEvents))
 			read := strings.Replace(tc.read, "%s", stream, 1)
 			a := cl.begin(t, &osmiav1.BeginTx{})
 			rows := a.run(t, sqlStep("EXPLAIN "+read)).GetRows().GetRows()
@@ -930,10 +930,10 @@ func TestExplainNamesTheReadsOfABatchAsItsConflictsDo(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			r := startRetryServer(t, c)
 			g := newClient(t, r.s, entryGRPC)
-			r.cl.execDDL(t, sqlStep("CREATE STREAM ev"), sqlStep("CREATE CONSUMER dlq ON ev"))
+			r.cl.execDDL(t, sqlStep("CREATE STREAM ev (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER dlq ON ev"))
 			var steps []*osmiav1.SqlStep
 			for range concurrentRuns {
-				steps = append(steps, sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
+				steps = append(steps, sqlStep("EMIT INTO ev (type, payload) VALUES ('e', X'')"))
 			}
 			r.cl.emitIn(t, "", steps...)
 			cs := g.consume(t, "dlq")
@@ -946,14 +946,14 @@ func TestExplainNamesTheReadsOfABatchAsItsConflictsDo(t *testing.T) {
 				read  string
 				write func(i int) *osmiav1.ExecuteTxRequest
 			}{
-				{"SELECT seq FROM ev", func(int) *osmiav1.ExecuteTxRequest {
-					return sqlBatch("EMIT INTO ev TYPE 'e' PAYLOAD X''")
+				{"SELECT _seq FROM ev", func(int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'')")
 				}},
-				{"SELECT seq FROM scheduled_events(ev)", func(int) *osmiav1.ExecuteTxRequest {
-					return sqlBatch("EMIT INTO ev TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour'")
+				{"SELECT _seq FROM scheduled_events(ev)", func(int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("EMIT INTO ev (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour'")
 				}},
-				{"SELECT seq FROM dead_letters(dlq)", func(i int) *osmiav1.ExecuteTxRequest {
-					return sqlBatch("DELETE FROM dead_letters(dlq) WHERE seq = " + strconv.Itoa(i+1))
+				{"SELECT _seq FROM dead_letters(dlq)", func(i int) *osmiav1.ExecuteTxRequest {
+					return sqlBatch("DELETE FROM dead_letters(dlq) WHERE _seq = " + strconv.Itoa(i+1))
 				}},
 			} {
 				out, res := r.cl.query(t, &osmiav1.QueryRequest{Sql: "EXPLAIN " + tc.read})

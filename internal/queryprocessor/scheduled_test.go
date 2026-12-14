@@ -33,12 +33,12 @@ func TestARunAloneDecidesTheNamesOnItsSnapshot(t *testing.T) {
 	e := newEnv(t, true)
 	c := &fixedClock{t0}
 	l := e.start(t, c)
-	batch(t, l, step("CREATE STREAM s"))
-	batch(t, l, step("EMIT INTO s TYPE 'first' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED 'n'"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
+	batch(t, l, step("EMIT INTO s (type, payload) VALUES ('first', X'') VISIBLE AFTER INTERVAL '1 minute' NAMED 'n'"))
 	c.now = t0.Add(time.Hour)
 	steps := []Step{
-		step("EMIT INTO s TYPE 'second' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE"),
-		step("EMIT INTO s TYPE 'other' PAYLOAD X''"),
+		step("EMIT INTO s (type, payload) VALUES ('second', X'') VISIBLE AFTER INTERVAL '1 minute' NAMED 'n' ON CONFLICT IGNORE"),
+		step("EMIT INTO s (type, payload) VALUES ('other', X'')"),
 	}
 	res, err := l.runAlone(t.Context(), batchRun{req: newRequest(t.Context(), tenant.Key{}), parsed: parseSteps(t, steps), steps: steps})
 	if err != nil || res[0].Count != 0 || res[1].Count != 1 {
@@ -65,9 +65,9 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 	e := newEnv(t, true)
 	c := &fixedClock{t0}
 	l := e.start(t, c)
-	batch(t, l, step("CREATE STREAM s"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
 	named := func(name, extra string) Step {
-		return step("EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED $p1 "+extra, types.StringValue(name))
+		return step("EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 minute' NAMED $p1 "+extra, types.StringValue(name))
 	}
 	id := 0
 	// check runs read in a transaction that also writes a row, then
@@ -86,7 +86,7 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 	}
 	check("an EMIT of the name", named("free", ""), func() { batch(t, l, named("free", "")) }, true)
 	check("an EMIT of another name", named("mine", ""), func() { batch(t, l, named("yours", "")) }, false)
-	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING receipt")
+	receipt := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING _receipt")
 	check("a CANCEL of the event with the name", named("held", "ON CONFLICT IGNORE"), func() { batch(t, l, step("CANCEL ON s RECEIPT $p1", receipt)) }, true)
 	batch(t, l, named("due", ""))
 	check("the commit makes the event with the name visible", named("due", "ON CONFLICT IGNORE"), func() { c.now = c.now.Add(2 * time.Minute) }, true)
@@ -99,15 +99,15 @@ func TestANamedEmitConflictsWithTheCommitsOnItsName(t *testing.T) {
 func TestADropOfTheStreamIsAConflictOfACancel(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"), step("CREATE STREAM t"))
-	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt")
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE STREAM t (type Nullable(STRING), payload Nullable(BYTES))"))
+	receipt := receiptIn(t, l, "EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt")
 	for _, c := range []struct {
 		statement Step
 		drop      string
 		want      reasons.Error
 	}{
 		{step("CANCEL ON s RECEIPT $p1", receipt), "DROP STREAM s", reasons.TxConflict},
-		{step("EMIT INTO t TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"), "DROP STREAM t", reasons.ObjectNotFound},
+		{step("EMIT INTO t (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n'"), "DROP STREAM t", reasons.ObjectNotFound},
 	} {
 		err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
 			if _, err := it.Execute(c.statement); err != nil {
@@ -132,10 +132,10 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 	e := newEnv(t, true)
 	c := &fixedClock{t0}
 	l := e.start(t, c)
-	batch(t, l, step("CREATE STREAM s"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
 	id := 0
 	named := func(name string) Step {
-		return step("EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED $p1", types.StringValue(name))
+		return step("EMIT INTO s (type) VALUES ('e') VISIBLE AFTER INTERVAL '1 minute' NAMED $p1", types.StringValue(name))
 	}
 	cancel := func(name string) Step { return step("CANCEL ON s NAMED $p1", types.StringValue(name)) }
 	check := func(name string, read Step, count uint64, between func(), conflict bool) {
@@ -155,8 +155,8 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 	}
 	check("an EMIT of the name", cancel("free"), 0, func() { batch(t, l, named("free")) }, true)
 	batch(t, l, named("mine"), named("yours"))
-	check("a CANCEL of another name", cancel("mine"), 1, func() { batch(t, l, cancel("yours")) }, false)
-	receipt := receiptIn(t, l, "EMIT INTO s TYPE 'e' VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING receipt")
+	check("a CANCEL of another _name", cancel("mine"), 1, func() { batch(t, l, cancel("yours")) }, false)
+	receipt := receiptIn(t, l, "EMIT INTO s (type) VALUES ('e') VISIBLE AFTER INTERVAL '1 minute' NAMED 'held' RETURNING _receipt")
 	check("a CANCEL of the event with the name", cancel("held"), 1, func() { batch(t, l, step("CANCEL ON s RECEIPT $p1", receipt)) }, true)
 	batch(t, l, named("due"))
 	check("the commit makes the event with the name visible", cancel("due"), 1, func() { c.now = c.now.Add(2 * time.Minute) }, true)
@@ -168,7 +168,7 @@ func TestACancelByNameConflictsWithTheCommitsOnItsName(t *testing.T) {
 func TestACancelByNameChecksTheName(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 	for _, name := range []string{"", strings.Repeat("n", 256), "a\nb"} {
 		_, err := executeTx(l, t.Context(), tenant.Key{}, []Step{step("CANCEL ON s NAMED $p1", types.StringValue(name))}, nil, nil)
 		wantReason(t, "a CANCEL by the name "+strconv.Quote(name), err, reasons.InvalidValue)
@@ -181,15 +181,15 @@ func TestACancelByNameChecksTheName(t *testing.T) {
 func TestExplainOfAScheduledEmitAndOfACancel(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"), step("CREATE TABLE w (id INT64, PRIMARY KEY (id))"))
 	for _, c := range []struct {
 		sql  string
 		rows int
 	}{
-		{"EXPLAIN EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING receipt", 0},
+		{"EXPLAIN EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'n' ON CONFLICT IGNORE RETURNING _receipt", 0},
 		{"EXPLAIN CANCEL ON s RECEIPT 'not a receipt'", 0},
 		{"EXPLAIN CANCEL ON s NAMED 'n'", 0},
-		{"EXPLAIN EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AT NOW() NAMED CAST(id AS STRING) FROM w", 1},
+		{"EXPLAIN EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AT NOW() NAMED CAST(id AS STRING) FROM w", 1},
 	} {
 		if res := batch(t, l, step(c.sql)); len(res[0].Rows) != c.rows {
 			t.Errorf("%s gave %v, want %d rows", c.sql, res[0].Rows, c.rows)
@@ -205,14 +205,14 @@ func TestExplainOfAScheduledEmitAndOfACancel(t *testing.T) {
 func TestAnEventOfTheTransactionThatIsVisibleAtTheCommitHoldsNoName(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 	scheduled := func(name string) Step {
-		return step("EMIT INTO s TYPE 'scheduled' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED $p1", types.StringValue(name))
+		return step("EMIT INTO s (type, payload) VALUES ('scheduled', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED $p1", types.StringValue(name))
 	}
 	var steps []Step
 	names := []string{"past", "now", "zero", "negative"}
 	for i, visibility := range []string{"VISIBLE AT TIMESTAMP '2000-01-01T00:00:00Z'", "VISIBLE AT NOW()", "VISIBLE AFTER INTERVAL '0 seconds'", "VISIBLE AFTER INTERVAL '-1 hour'"} {
-		steps = append(steps, step("EMIT INTO s TYPE 'visible' PAYLOAD X'' "+visibility+" NAMED $p1", types.StringValue(names[i])), scheduled(names[i]))
+		steps = append(steps, step("EMIT INTO s (type, payload) VALUES ('visible', X'')"+visibility+" NAMED $p1", types.StringValue(names[i])), scheduled(names[i]))
 	}
 	res, err := executeTx(l, t.Context(), tenant.Key{}, steps, nil, nil)
 	if err != nil {
@@ -243,9 +243,9 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 	e := newEnv(t, true)
 	c := &fixedClock{t0}
 	l := e.start(t, c)
-	batch(t, l, step("CREATE STREAM s"))
-	first := step("EMIT INTO s TYPE 'first' PAYLOAD X'' VISIBLE AT NOW() + INTERVAL '1 minute' NAMED 'p'")
-	second := "EMIT INTO s TYPE 'second' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' NAMED 'p'"
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
+	first := step("EMIT INTO s (type, payload) VALUES ('first', X'') VISIBLE AT NOW() + INTERVAL '1 minute' NAMED 'p'")
+	second := "EMIT INTO s (type, payload) VALUES ('second', X'') VISIBLE AFTER INTERVAL '1 hour' NAMED 'p'"
 	err := l.Transaction(t.Context(), Begin{}, func(it *Interactive) (End, error) {
 		if _, err := it.Execute(first); err != nil {
 			return Rollback, err
@@ -282,12 +282,12 @@ func TestAnEventOfTheTransactionWithALaterTimeHoldsItsName(t *testing.T) {
 func TestTheReceiptOfAnInteractiveEmitIsTheReceiptOfTheCommit(t *testing.T) {
 	e := newEnv(t, true)
 	l := e.start(t, &fixedClock{t0})
-	batch(t, l, step("CREATE STREAM s"))
+	batch(t, l, step("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 	var got []types.Value
 	err := l.Transaction(t.Context(), Begin{}, func(i *Interactive) (End, error) {
 		for _, sql := range []string{
-			"EMIT INTO s TYPE 'e' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt",
-			"EMIT INTO s TYPE 'e' PAYLOAD X'' RETURNING receipt",
+			"EMIT INTO s (type, payload) VALUES ('e', X'') VISIBLE AFTER INTERVAL '1 hour' RETURNING _receipt",
+			"EMIT INTO s (type, payload) VALUES ('e', X'') RETURNING _receipt",
 		} {
 			res, err := i.Execute(step(sql))
 			if err != nil {

@@ -718,6 +718,9 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 		}
 		return walkSelectItemsForShared(s.Returning, cat)
 	case *syntax.Emit:
+		if ok, err := isSharedTableName(s.Stream, cat); err != nil || ok {
+			return ok, err
+		}
 		for _, row := range s.Values {
 			for _, e := range row {
 				if ok, err := walkExprForShared(e, cat); err != nil || ok {
@@ -725,7 +728,7 @@ func walkStmtForShared(stmt syntax.Statement, cat catalog.Reader) (bool, error) 
 				}
 			}
 		}
-		for _, e := range []syntax.Expr{s.Type, s.OrderingKey, s.Headers, s.Payload, s.Where} {
+		for _, e := range []syntax.Expr{s.OrderingKey, s.Headers, s.Where} {
 			if ok, err := walkExprForShared(e, cat); err != nil || ok {
 				return ok, err
 			}
@@ -835,6 +838,17 @@ func walkFromForShared(f *syntax.From, cat catalog.Reader) (bool, error) {
 		for _, a := range ref.Args {
 			if ok, err := walkExprForShared(a, cat); err != nil || ok {
 				return ok, err
+			}
+			// The argument of scheduled_events() and dead_letters() names
+			// an object whose events have LINKs.
+			if c, ok := a.(*syntax.ColumnRef); ok && len(c.Parts) <= 2 {
+				name := &syntax.ObjectName{Name: c.Parts[len(c.Parts)-1]}
+				if len(c.Parts) == 2 {
+					name.Schema = c.Parts[0]
+				}
+				if ok, err := isSharedTableName(name, cat); err != nil || ok {
+					return ok, err
+				}
 			}
 		}
 	}
@@ -956,8 +970,9 @@ func walkExprForShared(expr syntax.Expr, cat catalog.Reader) (bool, error) {
 	return false, nil
 }
 
-// isSharedTableName reports whether name names a table that reachesShared
-// says reads a SHARED table.
+// isSharedTableName reports whether name names a table, a Stream, a Queue,
+// or a Consumer whose rows or events reachesShared says read a SHARED
+// table: a Consumer reads the events of its Stream.
 func isSharedTableName(name *syntax.ObjectName, cat catalog.Reader) (bool, error) {
 	if name == nil || name.Name == nil {
 		return false, nil
@@ -974,15 +989,29 @@ func isSharedTableName(name *syntax.ObjectName, cat catalog.Reader) (bool, error
 		return false, err
 	}
 	target, found, err := cat.Name(ns.ID, name.Name.Name)
-	if err != nil || !found || target.Kind != catalog.KindTable {
+	if err != nil || !found {
 		return false, err
 	}
-	return reachesShared(target.ID, cat)
+	switch target.Kind {
+	case catalog.KindTable, catalog.KindStream, catalog.KindQueue:
+		return reachesShared(target.ID, cat)
+	case catalog.KindConsumer:
+		desc, found, err := cat.Descriptor(target.ID)
+		if err != nil || !found {
+			return false, err
+		}
+		if c, ok := desc.(*catalog.Consumer); ok {
+			return reachesShared(c.Stream, cat)
+		}
+	case catalog.KindNamespace, catalog.KindType:
+	}
+	return false, nil
 }
 
-// reachesShared reports whether the table id is SHARED, or its LINKs lead to
-// a SHARED table: a statement that names the table can follow them and read
-// the SHARED table without naming it. It reads each table once.
+// reachesShared reports whether the table id is SHARED, or the LINKs of the
+// table, the Stream, or the Queue id lead to a SHARED table: a statement
+// that names the object can follow them and read the SHARED table without
+// naming it. It reads each object once.
 func reachesShared(id catalog.ObjectID, cat catalog.Reader) (bool, error) {
 	seen := map[catalog.ObjectID]bool{}
 	for next := []catalog.ObjectID{id}; len(next) > 0; {
@@ -996,14 +1025,19 @@ func reachesShared(id catalog.ObjectID, cat catalog.Reader) (bool, error) {
 		if err != nil || !found {
 			return false, err
 		}
-		t, ok := desc.(*catalog.Table)
-		if !ok {
-			continue
+		var links []catalog.Link
+		switch d := desc.(type) {
+		case *catalog.Table:
+			if d.Shared {
+				return true, nil
+			}
+			links = d.Links
+		case *catalog.Stream:
+			links = d.Schema.Links
+		case *catalog.Queue:
+			links = d.Schema.Links
 		}
-		if t.Shared {
-			return true, nil
-		}
-		for _, l := range t.Links {
+		for _, l := range links {
 			next = append(next, l.TargetTable)
 		}
 	}

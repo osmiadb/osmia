@@ -235,7 +235,7 @@ type EmitResult struct {
 
 // emitReturning is the RETURNING of the statement of an Emit, which gives
 // its EmitResult.
-const emitReturning = " RETURNING event_id, seq, receipt"
+const emitReturning = " RETURNING _event_id, _seq, _receipt"
 
 // emitSteps returns the EMIT statement of each of emits, which returns the
 // values of its EmitResult. A headers map with no entry gives no header, and
@@ -258,7 +258,7 @@ func emitSteps(emits []Emit) []*osmiav1.SqlStep {
 			"headers":      {Kind: &osmiav1.Value_MapValue{MapValue: headers}},
 			"payload":      {Kind: &osmiav1.Value_BytesValue{BytesValue: e.Payload}},
 		}
-		sql := "EMIT INTO " + e.Stream + " TYPE $type ORDERING KEY $ordering_key HEADERS $headers PAYLOAD $payload"
+		sql := "EMIT INTO " + e.Stream + " (type, payload) VALUES ($type, $payload) ORDERING KEY $ordering_key HEADERS $headers"
 		switch {
 		case e.VisibleAt != nil:
 			sql += " VISIBLE AT $visible_at"

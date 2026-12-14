@@ -315,7 +315,11 @@ func build(s bind.Statement) Plan {
 	case *bind.TruncateQueue:
 		return &TruncateQueue{*s}
 	case *bind.Emit:
-		return &Emit{Subplans: nested(s.Nested), Emit: *s, Source: query(s.Query)}
+		e := &Emit{Subplans: nested(s.Nested), Emit: *s}
+		if s.Query != nil {
+			e.Source = query(s.Query)
+		}
+		return e
 	case *bind.Cancel:
 		return &Cancel{Subplans: nested(s.Nested), Cancel: *s}
 	case *bind.Settle:
@@ -565,7 +569,9 @@ func walkPlan(p Plan) *walk {
 			w.node(p.Source)
 		}
 	case *Emit:
-		w.node(p.Source)
+		if p.Source != nil {
+			w.node(p.Source)
+		}
 	case *Update:
 		w.scans = append(w.scans, &p.Scan)
 	case *Delete:

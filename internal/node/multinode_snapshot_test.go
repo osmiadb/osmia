@@ -42,10 +42,10 @@ func lagAndCatchUp(c *simCluster) lagged {
 	ta, tb, shardA, _ := distinctShardTenants(t, p1)
 	c.createTables(p1, ta)
 	c.mustDDL(p1,
-		"CREATE STREAM s",
-		"CREATE CONSUMER c ON s (filter = 'a.*')",
-		"CREATE CONSUMER gone ON s (filter = '#')")
-	c.mustExec(p1, ta, "EMIT INTO s TYPE 'a.one' PAYLOAD X'01'")
+		"CREATE STREAM s (tn tk_string, kind STRING) TENANT KEY (tn)",
+		"CREATE CONSUMER c ON s",
+		"CREATE CONSUMER gone ON s")
+	c.mustExec(p1, ta, "EMIT INTO s (kind) VALUES ('a.one')")
 	c.caughtUp(3, 1)
 	shared, err := c.nodes[3].n.global.machine.Views().Applied()
 	if err != nil {
@@ -57,8 +57,8 @@ func lagAndCatchUp(c *simCluster) lagged {
 	c.mustExec(p1, tenant.Key{}, "UPDATE plans SET lim = 300 WHERE id = 1", "INSERT INTO plans (id, lim) VALUES (2, 50)")
 	c.mustExec(p1, ta, "INSERT INTO later (id) VALUES (1)")
 	c.mustDDL(p1, "DROP CONSUMER gone")
-	c.mustExec(p1, ta, "EMIT INTO s TYPE 'a.two' PAYLOAD X'02'")
-	c.mustExec(p1, tb, "EMIT INTO s TYPE 'a.three' PAYLOAD X'03'")
+	c.mustExec(p1, ta, "EMIT INTO s (kind) VALUES ('a.two')")
+	c.mustExec(p1, tb, "EMIT INTO s (kind) VALUES ('a.three')")
 	ctx, cancel := c.within(time.Minute)
 	_, meta, err := p1.ExecuteCatalogTx(ctx, []queryprocessor.Step{{SQL: "CREATE TABLE last (id INT64, PRIMARY KEY (id))"}}, nil, nil)
 	cancel()
@@ -147,7 +147,7 @@ func checkLeads(c *simCluster, n *Node, p *queryprocessor.Processor, l lagged) e
 		if err != nil {
 			return fmt.Errorf("the next delivery: %w", err)
 		}
-		types = append(types, d.Type)
+		types = append(types, d.Values[1].AsString())
 	}
 	slices.Sort(types)
 	if !slices.Equal(types, []string{"a.one", "a.three", "a.two"}) {

@@ -6,21 +6,19 @@ import (
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
-// checkConsumer checks the settings of the statement sql, the untyped form
-// of CREATE CONSUMER, or an ALTER CONSUMER of a Consumer that takes
-// max_inflight_per_tenant, on a Stream that is a 'WORKQUEUE' Stream when
-// workQueue is true.
-func checkConsumer(t *testing.T, sql string, workQueue bool) (map[string]Value, error) {
+// checkConsumer checks the settings of the statement sql, a CREATE
+// CONSUMER or an ALTER CONSUMER, of a Consumer that takes
+// max_inflight_per_tenant when perTenant is true, and max_inflight
+// otherwise.
+func checkConsumer(t *testing.T, sql string, perTenant bool) (map[string]Value, error) {
 	t.Helper()
 	op, list := settingsOf(t, sql)
-	if op == Alter {
-		return CheckConsumer(op, list, true)
-	}
-	return CheckUntypedConsumer(list, workQueue)
+	return CheckConsumer(op, list, perTenant)
 }
 
 // wantReason fails the test when err does not have the reason want.
@@ -54,77 +52,52 @@ func second(t *testing.T) timeval.Timestamp {
 	return ts
 }
 
+// A CREATE CONSUMER without WITH takes the defaults: a Consumer of a
+// Stream without TENANT KEY takes max_inflight, and one of a Stream with
+// TENANT KEY max_inflight_per_tenant, each 16.
 func TestConsumerDefaults(t *testing.T) {
-	got, err := checkConsumer(t, "CREATE CONSUMER c ON s", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]Value{
-		"filter":                  {Text: "#"},
-		"start_at":                {Enum: "LATEST"},
-		"max_inflight_per_tenant": {Int: 16},
-		"ack_wait":                {Interval: interval(t, 30_000_000)},
-		"max_deliver":             {Int: 20},
-		"retry_delay_min":         {Interval: interval(t, 1_000_000)},
-		"retry_delay_max":         {Interval: interval(t, 300_000_000)},
-		"dead_letter_max_age":     {Null: true},
-		"dead_letter_max_size":    {Null: true},
-	}
-	if len(got) != len(want) {
-		t.Errorf("CREATE CONSUMER c ON s has %d settings, want %d", len(got), len(want))
-	}
-	for name, v := range want {
-		if got[name] != v {
-			t.Errorf("%s = %+v, want %+v", name, got[name], v)
+	for _, perTenant := range []bool{false, true} {
+		got, err := checkConsumer(t, "CREATE CONSUMER c ON s", perTenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]Value{
+			"ack_wait":             {Interval: interval(t, 30_000_000)},
+			"max_deliver":          {Int: 20},
+			"max_defer":            {Int: catalog.ConsumerMaxDeferDefault},
+			"retry_delay_min":      {Interval: interval(t, 1_000_000)},
+			"retry_delay_max":      {Interval: interval(t, 300_000_000)},
+			"dead_letter_max_age":  {Null: true},
+			"dead_letter_max_size": {Null: true},
+		}
+		if perTenant {
+			want["max_inflight_per_tenant"] = Value{Int: 16}
+		} else {
+			want["max_inflight"] = Value{Int: 16}
+		}
+		if len(got) != len(want) {
+			t.Errorf("CREATE CONSUMER c ON s with TENANT KEY %t has %d settings, want %d: %+v", perTenant, len(got), len(want), got)
+		}
+		for name, v := range want {
+			if got[name] != v {
+				t.Errorf("with TENANT KEY %t: %s = %+v, want %+v", perTenant, name, got[name], v)
+			}
 		}
 	}
 }
 
-// start_at takes 'EARLIEST', 'LATEST', or a time with its offset, and a
-// Consumer of a 'WORKQUEUE' Stream takes no start_at.
-func TestConsumerStartAt(t *testing.T) {
-	for _, c := range []struct {
-		value string
-		want  Value
-	}{
-		{"'EARLIEST'", Value{Enum: "EARLIEST"}},
-		{"'LATEST'", Value{Enum: "LATEST"}},
-		{"'1970-01-01T00:00:01+00:00'", Value{Timestamp: second(t)}},
+// WITH (...) of CREATE CONSUMER takes neither start_at, which START AT
+// writes, nor filter: a Consumer receives every event of its Stream.
+func TestConsumerTakesNoStartAtAndNoFilter(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE CONSUMER c ON s WITH (start_at = 'EARLIEST')",
+		"CREATE CONSUMER c ON s WITH (filter = '#')",
+		"ALTER CONSUMER c SET (start_at = 'EARLIEST')",
+		"ALTER CONSUMER c SET (filter = '#')",
 	} {
-		got, err := checkConsumer(t, "CREATE CONSUMER c ON s (start_at = "+c.value+")", false)
-		if err != nil || got["start_at"] != c.want {
-			t.Errorf("start_at = %s gives %+v, %v, want %+v", c.value, got["start_at"], err, c.want)
-		}
-		_, err = checkConsumer(t, "CREATE CONSUMER c ON s (filter = 'a', start_at = "+c.value+")", true)
-		wantReason(t, "start_at = "+c.value+" on a 'WORKQUEUE' stream", err, reasons.InvalidRequest)
+		_, err := checkConsumer(t, sql, false)
+		wantReason(t, sql, err, reasons.InvalidRequest)
 	}
-	for _, v := range []string{"'earliest'", "'NOW'", "'2026-01-15 09:00:00'"} {
-		_, err := checkConsumer(t, "CREATE CONSUMER c ON s (start_at = "+v+")", false)
-		wantReason(t, "start_at = "+v, err, reasons.InvalidValue)
-	}
-	_, err := checkConsumer(t, "CREATE CONSUMER c ON s (start_at = 5)", false)
-	wantReason(t, "start_at = 5", err, reasons.TypeMismatch)
-	if _, err := checkConsumer(t, "CREATE CONSUMER c ON s (filter = 'a')", true); err != nil {
-		t.Errorf("a Consumer of a 'WORKQUEUE' stream without start_at: %v", err)
-	}
-	_, err = checkConsumer(t, "ALTER CONSUMER c SET (start_at = 'EARLIEST')", false)
-	wantReason(t, "ALTER of start_at", err, reasons.InvalidRequest)
-}
-
-// filter takes a valid pattern of TYPEs, and does not change.
-func TestConsumerFilter(t *testing.T) {
-	got, err := checkConsumer(t, "CREATE CONSUMER c ON s (filter = 'email.*.#')", false)
-	if err != nil || got["filter"] != (Value{Text: "email.*.#"}) {
-		t.Errorf("filter = 'email.*.#' gives %+v, %v", got["filter"], err)
-	}
-	_, err = checkConsumer(t, "CREATE CONSUMER c ON s (filter = 'a..b')", false)
-	wantReason(t, "filter = 'a..b'", err, reasons.InvalidValue)
-	_, err = checkConsumer(t, "CREATE CONSUMER c ON s (filter = 1)", false)
-	wantReason(t, "filter = 1", err, reasons.TypeMismatch)
-	_, err = checkConsumer(t, "CREATE CONSUMER c ON s (filter = NULL)", false)
-	wantReason(t, "filter = NULL", err, reasons.InvalidRequest)
-	_, err = checkConsumer(t, "ALTER CONSUMER c SET (filter = '#')", false)
-	wantReason(t, "ALTER of filter", err, reasons.InvalidRequest)
 }
 
 // retry_delay_min is at most retry_delay_max, which the caller checks on

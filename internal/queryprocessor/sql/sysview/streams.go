@@ -28,18 +28,16 @@ import (
 // unmatched_count and oldest_unmatched_age count the visible events alone,
 // and scheduled_event_count and next_scheduled_at the scheduled ones.
 //
-// The counts of a 'WORKQUEUE' Stream also count its visible events that no
-// Consumer took, and keep the oldest of them for each tenant. A 'LIMITS'
-// Stream keeps each event for its limits, so no event counts as unmatched.
-// No Schedule exists: the columns of cron have the values of a Stream with
+// A Stream keeps each event for its limits, and every Consumer of the
+// Stream receives every event, so the column retention is 'LIMITS', and no
+// event counts as unmatched. No Schedule exists: the columns of cron have the values of a Stream with
 // no cron.
 
 // The values of the columns of the views of the Streams.
 const (
-	retentionLimits    = "LIMITS"
-	retentionWorkQueue = "WORKQUEUE"
-	onFullReject       = "REJECT"
-	onFullDropOldest   = "DROP_OLDEST"
+	retentionLimits  = "LIMITS"
+	onFullReject     = "REJECT"
+	onFullDropOldest = "DROP_OLDEST"
 	// noCronTimeZone is the cron_time_zone of a Stream with no cron.
 	noCronTimeZone = "UTC"
 )
@@ -85,7 +83,7 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 		row := systemviews.StreamsRow[types.Value]{
 			SchemaName:            types.StringValue(schema),
 			StreamName:            types.StringValue(name),
-			Retention:             types.StringValue(retention(s)),
+			Retention:             types.StringValue(retentionLimits),
 			MaxAge:                types.Null(),
 			MaxSizeBytes:          types.Null(),
 			MaxSizePerTenantBytes: types.Null(),
@@ -142,9 +140,6 @@ func readStreamStats(c *Context, yield func(row systemviews.StreamStatsRow[types
 		if s.HasMaxSize {
 			row.UtilizationPct = utilization(t.MaxShardBytes, s.MaxSizeBytes)
 		}
-		if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, t.UnmatchedCount, t.HasOldestUnmatched, t.OldestUnmatchedAt); err != nil {
-			return err
-		}
 		return yield(row)
 	})
 }
@@ -187,20 +182,9 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 			if s.HasMaxSizePerTenant {
 				row.UtilizationPct = utilization(st.SizeBytes, s.MaxSizePerTenantBytes)
 			}
-			if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, st.UnmatchedCount, st.UnmatchedCount > 0, st.OldestUnmatchedAt); err != nil {
-				return err
-			}
 			return yield(row)
 		})
 	})
-}
-
-// retention returns the retention of s as the views show it.
-func retention(s *catalog.Stream) string {
-	if s.Retention == catalog.RetentionWorkQueue {
-		return retentionWorkQueue
-	}
-	return retentionLimits
 }
 
 // onFull returns the on_full of s as the views show it.
@@ -224,19 +208,4 @@ func nextScheduledAt(s *catalog.Stream, at int64) (types.Value, error) {
 		return types.Value{}, fmt.Errorf("the next scheduled event of the stream %d becomes visible at %d microseconds, outside the range of TIMESTAMP", s.ID, at)
 	}
 	return types.TimestampValue(ts), nil
-}
-
-// unmatched returns n, the number of the visible events of the Stream s
-// that no Consumer took, and the age at the time of the statement of the
-// oldest of them, whose visible_at is oldest when has is true. No event of
-// a 'LIMITS' Stream counts.
-func unmatched(c *Context, s *catalog.Stream, n uint64, has bool, oldest int64) (types.Value, types.Value, error) {
-	if s.Retention != catalog.RetentionWorkQueue || n == 0 || !has {
-		return types.Uint64Value(0), types.Null(), nil
-	}
-	age, ok := timeval.IntervalFromMicros(max(0, c.Now.UnixMicro()-oldest))
-	if !ok {
-		return types.Value{}, types.Value{}, fmt.Errorf("the oldest event of the stream %d is %d microseconds old, outside the range of INTERVAL", s.ID, c.Now.UnixMicro()-oldest)
-	}
-	return types.Uint64Value(n), types.IntervalValue(age), nil
 }

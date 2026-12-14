@@ -351,7 +351,7 @@ func TestStatementKinds(t *testing.T) {
 		{"UPDATE t SET a = 1", statements.Update},
 		{"DELETE FROM t", statements.Delete},
 		{"TRUNCATE TABLE t", statements.TruncateTable},
-		{"EMIT INTO s TYPE 'a' PAYLOAD $p1", statements.Emit},
+		{"EMIT INTO s (p) VALUES ($p1)", statements.Emit},
 		{"CANCEL ON s RECEIPT $p1", statements.Cancel},
 		{"ACK ON w $p1", statements.Ack},
 		{"NAK ON w $p1 DELAY INTERVAL '10 minutes'", statements.Nak},

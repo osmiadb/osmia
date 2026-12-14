@@ -100,7 +100,7 @@ func newStreamEnv(cacheBytes int64) *streamEnv {
 func (e *streamEnv) emit(stream logentry.StreamID, tenant string, size int, lim commitrequest.StreamLimits) commitrequest.StreamEmit {
 	e.ids++
 	return commitrequest.StreamEmit{Stream: stream, Limits: lim, Event: logentry.StreamEvent{
-		EventID: emitID(e.ids), Type: "test.event", HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant,
+		EventID: emitID(e.ids), HasTenant: tenant != "", TenantTypeID: testTenantType, Tenant: tenant,
 		Headers: []logentry.StreamHeader{{Name: "h", Value: "v"}},
 		Payload: bytes.Repeat([]byte{'p'}, size-2),
 	}}
@@ -361,7 +361,7 @@ func (m streamModel) apply(ops []commitrequest.StreamOp, now int64) modelEffect 
 				for lim.DropOldest && s.size(all)+size > lim.MaxSize && s.removeOldest(all) {
 				}
 				if s.size(all)+size > lim.MaxSize {
-					return reject(reasons.StreamFull)
+					return reject(reasons.BufferFull)
 				}
 			}
 			ev := modelEvent{
@@ -435,7 +435,7 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 			if ev.scheduled {
 				out[must(keyspace.StreamSchedByIDKey(sid, tn, ev.id))] = keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
 					StreamEventRef: ref, Seq: ev.seq, EmittedAt: ev.emitted, VisibleAt: ev.visible, AfterMicros: ev.after, Token: ev.token,
-					HasName: ev.hasName, Name: ev.name, Type: "test.event",
+					HasName: ev.hasName, Name: ev.name,
 				})
 				out[must(keyspace.StreamSchedByTimeKey(sid, tn, ev.visible, ev.seq))] = idValue
 				if ev.hasName {
@@ -454,7 +454,7 @@ func (m streamModel) keysOf(t *testing.T) map[string][]byte {
 			}
 			out[must(keyspace.StreamBySeqKey(sid, tn, ev.seq))] = keyspace.EncodeStreamBySeqValue(keyspace.StreamBySeqValue{StreamEventRef: ref, EmittedAt: ev.emitted, VisibleAt: ev.visible})
 			out[must(keyspace.StreamByEmittedAtKey(sid, tn, ev.emitted, ev.seq))] = keyspace.EncodeStreamByEmittedAtValue(keyspace.StreamByEmittedAtValue{StreamEventRef: ref, VisibleAt: ev.visible})
-			out[must(keyspace.StreamByVisibleAtKey(sid, tn, ev.visible, ev.seq))] = keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ev.emitted, EventID: ev.id, Type: "test.event"})
+			out[must(keyspace.StreamByVisibleAtKey(sid, tn, ev.visible, ev.seq))] = keyspace.EncodeStreamByVisibleAtValue(keyspace.StreamByVisibleAtValue{StreamEventRef: ref, EmittedAt: ev.emitted, EventID: ev.id})
 			if st.VisibleCount == 0 || ev.visible < st.OldestVisibleAt || (ev.visible == st.OldestVisibleAt && ev.seq < st.OldestVisibleSeq) {
 				st.OldestVisibleAt, st.OldestVisibleSeq = ev.visible, ev.seq
 			}
@@ -688,7 +688,7 @@ func TestStreamOperationsKeepTheModelOfTheStreams(t *testing.T) {
 			if e.a.streams.bytes > e.a.streams.maxBytes {
 				t.Fatalf("the cache holds %d bytes, more than its budget of %d", e.a.streams.bytes, e.a.streams.maxBytes)
 			}
-			for _, what := range []string{"promotions", "cancel", "ignored", "RECEIPT_INVALID", "NAMED_EVENT_EXISTS", "STREAM_FULL", "TENANT_QUOTA_EXCEEDED"} {
+			for _, what := range []string{"promotions", "cancel", "ignored", "RECEIPT_INVALID", "NAMED_EVENT_EXISTS", "BUFFER_FULL", "TENANT_QUOTA_EXCEEDED"} {
 				if seen[what] == 0 {
 					t.Errorf("the requests had no %s: %v", what, seen)
 				}
@@ -796,8 +796,8 @@ func TestRejectRefusesTheEventBeforeTheEntry(t *testing.T) {
 		reason reasons.Error
 	}{
 		{"past both limits", e.emit(1, "a", 20, lim), reasons.TenantQuotaExceeded},
-		{"past the limit of the stream", e.emit(1, "b", 20, lim), reasons.StreamFull},
-		{"no tenant past the limit of the stream", e.emit(1, "", 20, lim), reasons.StreamFull},
+		{"past the limit of the stream", e.emit(1, "b", 20, lim), reasons.BufferFull},
+		{"no tenant past the limit of the stream", e.emit(1, "", 20, lim), reasons.BufferFull},
 	} {
 		if ans, err := e.commitOps(t, c.op); !hasReason(err, c.reason) {
 			t.Errorf("%s: the request = %+v, %v, want %s", c.name, ans, err, c.reason.Reason())
@@ -831,8 +831,8 @@ func TestMaxAgeDeletesTheOldEventsBeforeTheLimits(t *testing.T) {
 	e.mustCommit(t, e.emit(1, "a", 60, lim))
 	e.clk.add(5 * time.Second)
 	e.mustCommit(t, e.emit(1, "b", 30, lim))
-	if _, err := e.commitOps(t, e.emit(1, "c", 30, lim)); !hasReason(err, reasons.StreamFull) {
-		t.Fatalf("an EMIT to the full stream = %v, want STREAM_FULL", err)
+	if _, err := e.commitOps(t, e.emit(1, "c", 30, lim)); !hasReason(err, reasons.BufferFull) {
+		t.Fatalf("an EMIT to the full stream = %v, want BUFFER_FULL", err)
 	}
 	e.clk.add(5 * time.Second)
 	e.mustCommit(t, e.emit(1, "c", 30, lim))
@@ -1471,7 +1471,7 @@ func TestARunAloneMakesTheDueEventsVisibleBeforeItsEntry(t *testing.T) {
 // The limits count the scheduled events, and no limit deletes them: max_age
 // and DROP_OLDEST delete the visible events alone, and an EMIT that the
 // scheduled events alone leave no room for fails with TENANT_QUOTA_EXCEEDED
-// or STREAM_FULL.
+// or BUFFER_FULL.
 func TestTheLimitsKeepTheScheduledEvents(t *testing.T) {
 	e := newStreamEnv(0)
 	lim := commitrequest.StreamLimits{HasMaxAge: true, MaxAgeMicros: 1_000_000, HasMaxSize: true, MaxSize: 150, HasMaxSizePerTenant: true, MaxSizePerTenant: 100, DropOldest: true}
@@ -1503,8 +1503,8 @@ func TestTheLimitsKeepTheScheduledEvents(t *testing.T) {
 		t.Fatalf("an EMIT that the scheduled event leaves no room for = %v, want TENANT_QUOTA_EXCEEDED", err)
 	}
 	step(at(e.emit(1, "c", 60, lim), micros(time.Hour), 2))
-	if _, err := e.commitOps(t, e.emit(1, "d", 40, lim)); !hasReason(err, reasons.StreamFull) {
-		t.Fatalf("an EMIT that the scheduled events leave no room for on the shard = %v, want STREAM_FULL", err)
+	if _, err := e.commitOps(t, e.emit(1, "d", 40, lim)); !hasReason(err, reasons.BufferFull) {
+		t.Fatalf("an EMIT that the scheduled events leave no room for on the shard = %v, want BUFFER_FULL", err)
 	}
 	for _, ev := range m[1].events {
 		if ev.scheduled && slices.Contains(m[1].deleted, ev.pos) {

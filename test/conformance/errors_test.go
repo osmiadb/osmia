@@ -452,7 +452,7 @@ func TestErrorsNameTheObjectAndTheInputRow(t *testing.T) {
 				sqlStep("CREATE SCHEMA app"),
 				sqlStep("CREATE TABLE app.parents (id INT64, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE app.items (id INT64, name STRING, qty INT64, parent Nullable(INT64), PRIMARY KEY (id), CHECK (qty > 0), LINK parent_link (parent) TO app.parents ENFORCED, INDEX (parent))"),
-				sqlStep("CREATE STREAM app.ev"),
+				sqlStep("CREATE STREAM app.ev (type STRING, payload Nullable(BYTES))"),
 			)
 			cl.batch(t, sqlStep("INSERT INTO app.parents (id) VALUES (1)"))
 			table := map[string]string{"objectType": "TABLE", "objectName": "app.items"}
@@ -493,7 +493,7 @@ func TestErrorsNameTheObjectAndTheInputRow(t *testing.T) {
 				{"WITH w AS (SELECT id FROM app.items) SELECT w.nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "46"}}},
 				{"WITH w AS (SELECT id FROM app.items) SELECT nope FROM w", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "COLUMN", "sqlOffset": "44"}}},
 				{"SELECT missing.* FROM app.items", nil, failure{code: connect.CodeNotFound, reason: "OBJECT_NOT_FOUND", metadata: map[string]string{"objectType": "TABLE", "objectName": "public.missing"}}},
-				{"EMIT INTO app.ev TYPE u.t PAYLOAD X'' FROM unnest($p1) AS u(t Nullable(STRING), n INT64)", rows(structValue(stringValue("a"), int64Value(1)), structValue(nullValue(), int64Value(2))), failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE", metadata: map[string]string{"rowIndex": "1"}}},
+				{"EMIT INTO app.ev (type, payload) VALUES (u.t, X'') FROM unnest($p1) AS u(t Nullable(STRING), n INT64)", rows(structValue(stringValue("a"), int64Value(1)), structValue(nullValue(), int64Value(2))), failure{code: connect.CodeFailedPrecondition, reason: "NOT_NULL_VIOLATION", metadata: map[string]string{"objectType": "STREAM", "objectName": "app.ev", "column": "type", "rowIndex": "1"}}},
 			} {
 				cl.fails(t, tc.want, sqlStep(tc.sql, tc.params...))
 			}

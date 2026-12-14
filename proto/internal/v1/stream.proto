@@ -16,8 +16,8 @@ message StreamEventRecord {
   // which the event is visible, in microseconds since the Unix epoch.
   sfixed64 emitted_at_micros = 3;
   sfixed64 visible_at_micros = 4;
-  // The TYPE of the event.
-  string type = 5;
+  reserved 5;
+  reserved "type";
   // The tenant ID of the event. An event with no tenant does not have it.
   optional string tenant = 6;
   // The ORDERING KEY of the event, when it has one.
@@ -27,6 +27,8 @@ message StreamEventRecord {
   // The headers of the event, in increasing order of the bytes of their
   // names. No two headers have the same name.
   repeated StreamEventHeader headers = 9;
+  // The typed columns of the event, in the encoding of the value of a row
+  // of a table: a field for each column, in the order of the column IDs.
   bytes payload = 10;
   // The tenant type ID of the event. An event with no tenant does not have
   // it.

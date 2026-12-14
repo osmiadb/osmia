@@ -80,7 +80,6 @@ type StreamEvent struct {
 	// from which it is visible, in microseconds since the Unix epoch.
 	EmittedAt int64
 	VisibleAt int64
-	Type      string
 	// HasTenant says whether the event has a tenant, and TenantTypeID and
 	// Tenant are its tenant type ID and its tenant ID when it has one.
 	// HasOrderingKey and HasName say the same of the ordering key and of the
@@ -96,6 +95,8 @@ type StreamEvent struct {
 	// increasing order of the bytes of their names, and DecodeStreamEvent
 	// gives them in that order.
 	Headers []StreamHeader
+	// Payload is the bytes of the typed columns of the event, in the
+	// encoding of the value of a row of a table.
 	Payload []byte
 	// CausedBy are the event IDs of the deliveries that the transaction of
 	// the event settled, without duplicates, in the order of their
@@ -131,7 +132,6 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 		Seq:             e.Seq,
 		EmittedAtMicros: e.EmittedAt,
 		VisibleAtMicros: e.VisibleAt,
-		Type:            e.Type,
 		Headers:         make([]*internalv1.StreamEventHeader, len(headers)),
 		Payload:         e.Payload,
 	}
@@ -192,7 +192,6 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		Seq:            msg.GetSeq(),
 		EmittedAt:      msg.GetEmittedAtMicros(),
 		VisibleAt:      msg.GetVisibleAtMicros(),
-		Type:           msg.GetType(),
 		HasTenant:      msg.Tenant != nil,
 		TenantTypeID:   msg.GetTenantTypeId(),
 		Tenant:         msg.GetTenant(),

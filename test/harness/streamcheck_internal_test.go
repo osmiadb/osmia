@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -9,7 +10,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The tests of the checks of the Streams give the checks a history and
@@ -70,15 +73,33 @@ func (h *streamHistory) addOp(method, tenant string, o Outcome, res *Response, s
 // sequence number seq, whose payload begins with the tag of the marker m and
 // the place k.
 func eventOf(tn string, seq uint64, m int64, k int, size int) logentry.StreamEvent {
-	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, Type: "order.created", HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn}
+	e := logentry.StreamEvent{Seq: seq, EmittedAt: int64(seq) * 1000, VisibleAt: int64(seq) * 1000, HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn}
 	e.EventID[0], e.EventID[1], e.EventID[15] = byte(m), byte(k), byte(seq)
-	e.Payload = append([]byte(eventTag(m, k)), strings.Repeat("x", size)...)
+	e.Payload = loadEventBytes("order.created", eventTag(m, k)+strings.Repeat("x", size))
+	return e
+}
+
+// loadEventBytes returns the bytes of the columns of an event of the load
+// of the type typ and the payload payload.
+func loadEventBytes(typ, payload string) []byte {
+	data, err := access.EncodeEventColumns(eventDecodeColumns, []types.Value{types.StringValue(typ), types.BytesValue(payload)})
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
+// withEventType returns e with the type typ.
+func withEventType(e logentry.StreamEvent, typ string) logentry.StreamEvent {
+	_, payload := eventText(e)
+	e.Payload = loadEventBytes(typ, payload)
 	return e
 }
 
 // emitOfEvent returns the EMIT of the event e to the Stream name.
 func emitOfEvent(name string, e logentry.StreamEvent) Step {
-	return Step{SQL: "EMIT INTO " + name + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue(e.Type), BytesValue(e.Payload)}}
+	typ, payload := eventText(e)
+	return Step{SQL: "EMIT INTO " + name + " (type, payload) VALUES ($p1, $p2)", Params: []Value{StringValue(typ), BytesValue([]byte(payload))}}
 }
 
 // readRow returns the row of the event e in a read of SELECT *.
@@ -87,9 +108,10 @@ func readRow(e logentry.StreamEvent) []Value {
 	if e.HasTenant {
 		tn = StringValue(e.Tenant)
 	}
+	typ, payload := eventText(e)
 	return []Value{
 		UUIDValue(eventIDText(e.EventID)), Uint64Value(e.Seq), microsValue(e.EmittedAt), microsValue(e.VisibleAt),
-		StringValue(e.Type), tn, NullValue(), NullValue(), Value{Map: &[]MapEntry{}}, BytesValue(e.Payload),
+		NullValue(), NullValue(), Value{Map: &[]MapEntry{}}, tn, StringValue(typ), BytesValue([]byte(payload)),
 	}
 }
 
@@ -101,7 +123,7 @@ func microsValue(us int64) Value { return TimestampValue(us/1e6, int32(us%1e6*10
 // events.
 func readResult(events ...logentry.StreamEvent) StepResult {
 	res := StepResult{}
-	for _, name := range []string{"event_id", "seq", "emitted_at", "visible_at", "type", "tenant", "ordering_key", "name", "headers", "payload"} {
+	for _, name := range []string{"_event_id", "_seq", "_emitted_at", "_visible_at", "_ordering_key", "_name", "_headers", "g", "type", "payload"} {
 		res.Columns = append(res.Columns, Column{Name: name})
 	}
 	for _, e := range events {
@@ -218,7 +240,7 @@ func scheduledPut(t *testing.T, e streamEventOf, pos uint64) logentry.TablePut {
 	ev := e.event
 	value := keyspace.EncodeStreamScheduled(keyspace.StreamScheduled{
 		StreamEventRef: keyspace.StreamEventRef{Pos: pos, Size: uint32(eventSize(ev))}, Seq: ev.Seq, EmittedAt: ev.EmittedAt, VisibleAt: ev.VisibleAt,
-		Token: tokenOf(ev), HasName: ev.HasName, Name: ev.Name, Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+		Token: tokenOf(ev), HasName: ev.HasName, Name: ev.Name, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 	})
 	return logentry.TablePut{Key: scheduledKey(t, e), Value: value}
 }
@@ -279,7 +301,7 @@ func goodStreamHistory(t *testing.T) *streamHistory {
 	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitOfEvent("ev_keep", eventA1))
 	h.addOp(MethodTransaction, tenantA, OK, &Response{Emits: []EmitResult{{EventID: eventIDText(eventA2.EventID), Seq: eventA2.Seq}}}, emitOfEvent("ev_keep", eventA2))
 	h.addOp(MethodExecuteTx, "", OK, &Response{}, emitOfEvent("ev_keep", event0))
-	read := Step{SQL: "SELECT * FROM ev_keep ORDER BY seq"}
+	read := Step{SQL: "SELECT * FROM ev_keep ORDER BY _seq"}
 	h.addOp(MethodQuery, tenantA, OK, &Response{Results: []StepResult{readResult(eventA1, eventA2)}}, read)
 	h.addOp(MethodQuery, "", OK, &Response{Results: []StepResult{readResult(eventA1, event0, eventA2)}}, read)
 	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "PURGE TENANT"})
@@ -315,7 +337,7 @@ func TestStreamChecksPassAHistoryThatKeepsTheirRules(t *testing.T) {
 func TestStreamChecksReportAnEntryThatAppendsOtherEvents(t *testing.T) {
 	h := goodStreamHistory(t)
 	other := eventA1
-	other.Payload = []byte(eventTag(9, 0))
+	other.Payload = loadEventBytes("order.created", eventTag(9, 0))
 	h.commits[0].events[0].event = other
 	vs := h.check()
 	wantStreamViolation(t, vs, "TX-2", "does not append the event e1.0")
@@ -386,8 +408,7 @@ func TestStreamChecksReportTheIdentifiersOfEvents(t *testing.T) {
 	wantStreamViolation(t, h.check(), "EV-1", "has the sequence number 1, and an event of the same Stream and tenant of the committed entry at LSN 1 has 1")
 
 	h = goodStreamHistory(t)
-	changed := eventA2
-	changed.Type = "order.paid"
+	changed := withEventType(eventA2, "order.paid")
 	h.ops[opStreamReadA].Response = &Response{Results: []StepResult{readResult(eventA1, changed)}}
 	wantStreamViolation(t, h.check(), "EV-1", "statement 0 of operation 3 reads the event e2.0 of the committed entry at LSN 2 with another type")
 
@@ -413,8 +434,9 @@ func TestStreamChecksReportAStreamOverItsLimits(t *testing.T) {
 		h.commits = append(h.commits, streamCommit{op: i, shard: shard, events: []streamEventOf{{limitID, e}}})
 	}
 	vs := h.check()
-	wantStreamViolation(t, vs, "EV-9", "the Stream ev_drop holds 1048586 bytes of events on the shard \"global\", more than its max_size of 1048576 bytes")
-	wantStreamViolation(t, vs, "EV-9", "the Stream ev_drop holds 1048586 bytes of events of the tenant tenant-a, more than its max_size_per_tenant of 1048576 bytes")
+	held := 2 * eventSize(big("", 1, 1))
+	wantStreamViolation(t, vs, "EV-9", fmt.Sprintf("the Stream ev_drop holds %d bytes of events on the shard \"global\", more than its max_size of 1048576 bytes", held))
+	wantStreamViolation(t, vs, "EV-9", fmt.Sprintf("the Stream ev_drop holds %d bytes of events of the tenant tenant-a, more than its max_size_per_tenant of 1048576 bytes", held))
 }
 
 // TN-1: the events of a batch with a tenant ID have its tenant, and a read

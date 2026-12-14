@@ -436,7 +436,7 @@ func (cw *consumerWorker) end(ctx context.Context) error {
 // wake sends a Query, whose snapshot makes the server run the changes of its
 // Consumers that the time made due.
 func (cw *consumerWorker) wake(ctx context.Context) error {
-	op := txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT seq FROM " + cwOutStream + " WHERE seq < 1"}}}
+	op := txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT _seq FROM " + cwOutStream + " WHERE _seq < 1"}}}
 	_, _, _, err := cw.client.sendOp(ctx, cw.life, cw.w, op, cw.rec)
 	return err
 }
@@ -490,12 +490,35 @@ func deadlineOf(msg *osmiav1.DeliveredMessage) time.Time {
 	return clock.Real{}.Now().Add(msg.GetAckWait().AsDuration())
 }
 
+// deliveredValue returns the value of the column name of the delivery msg,
+// or nil when it has no such column.
+func deliveredValue(msg *osmiav1.DeliveredMessage, name string) *osmiav1.Value {
+	for i, c := range msg.GetColumns() {
+		if c.GetName() == name && i < len(msg.GetValues()) {
+			return msg.GetValues()[i]
+		}
+	}
+	return nil
+}
+
+// deliveredType returns the column type of the delivery msg of an event of
+// the load.
+func deliveredType(msg *osmiav1.DeliveredMessage) string {
+	return deliveredValue(msg, "type").GetStringValue()
+}
+
+// deliveredPayload returns the column payload of the delivery msg of an
+// event of the load.
+func deliveredPayload(msg *osmiav1.DeliveredMessage) []byte {
+	return deliveredValue(msg, "payload").GetBytesValue()
+}
+
 // record records the delivery msg.
 func (cw *consumerWorker) record(msg *osmiav1.DeliveredMessage) {
 	d := &DeliveryRecord{
-		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: msg.GetType(), Tenant: msg.GetTenant().GetId(),
+		Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: msg.GetTenant().GetId(),
 		OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), RedriveCount: msg.GetRedriveCount(),
-		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: payloadTag(msg.GetPayload()),
+		AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(), Tag: payloadTag(deliveredPayload(msg)),
 	}
 	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeDelivery, Consumer: cw.consumer, Conn: cw.conn.n, Delivery: d})
 }
@@ -512,7 +535,7 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		return nil
 	}
 	receipt := msg.GetReceipt()
-	typ := msg.GetType()
+	typ := deliveredType(msg)
 	if msg.GetRedriveCount() > 0 {
 		typ = cwJobType
 	}
@@ -733,7 +756,7 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 		}
 		steps = append(steps,
 			Step{SQL: sql, Params: []Value{StringValue(effectKey(cw.consumer, msg.GetEventId(), msg.GetDeliverCount()))}},
-			Step{SQL: "EMIT INTO " + cwOutStream + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue("cw.done"), BytesValue([]byte(eventTag(m, 0)))}},
+			Step{SQL: "EMIT INTO " + cwOutStream + " (type, payload) VALUES ($p1, $p2)", Params: []Value{StringValue("cw.done"), BytesValue([]byte(eventTag(m, 0)))}},
 		)
 		if structured {
 			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleAck, Target: cw.consumer})

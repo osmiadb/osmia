@@ -60,10 +60,8 @@ type uCounter struct {
 
 type uStream struct {
 	id        logentry.StreamID
-	workQueue bool
 	scheduled map[[16]byte]*uScheduled
 	visible   map[[16]byte]*uVisibleEvent
-	unclaimed map[[16]byte]bool // WORKQUEUE events not owned by any consumer
 }
 
 type uScheduled struct {
@@ -92,7 +90,6 @@ type uVisibleEvent struct {
 
 type uConsumer struct {
 	def      Consumer
-	filter   string
 	pending  map[[16]byte]*uConsEvent
 	inflight map[[16]byte]*uInflight
 	retry    map[[16]byte]*uRetry
@@ -192,23 +189,20 @@ func (m *unifiedAdjModel) nextEventID() [16]byte {
 	return id
 }
 
-func (m *unifiedAdjModel) addStream(id logentry.StreamID, workQueue bool) {
-	m.set.workQueue[id] = workQueue
+func (m *unifiedAdjModel) addStream(id logentry.StreamID) {
 	if _, ok := m.set.byStream[id]; !ok {
 		m.set.byStream[id] = nil
 	}
 	m.streams[id] = &uStream{
 		id:        id,
-		workQueue: workQueue,
 		scheduled: map[[16]byte]*uScheduled{},
 		visible:   map[[16]byte]*uVisibleEvent{},
-		unclaimed: map[[16]byte]bool{},
 	}
 }
 
-func (m *unifiedAdjModel) addConsumer(c Consumer, filter string) {
+func (m *unifiedAdjModel) addConsumer(c Consumer) {
 	m.t.Helper()
-	next := m.set.add(c, filter)
+	next := m.set.add(c)
 	version := m.a.catalog + 1
 	next.catalog = version
 	ans, err := m.a.Commit(m.t.Context(), Request{
@@ -226,7 +220,6 @@ func (m *unifiedAdjModel) addConsumer(c Consumer, filter string) {
 	m.recordHistory(ans.LSN, nil)
 	m.consumers[c.ID] = &uConsumer{
 		def:      c,
-		filter:   filter,
 		pending:  map[[16]byte]*uConsEvent{},
 		inflight: map[[16]byte]*uInflight{},
 		retry:    map[[16]byte]*uRetry{},
@@ -333,14 +326,7 @@ func (m *unifiedAdjModel) promoteModelDue(streamID logentry.StreamID, now int64)
 }
 
 func (m *unifiedAdjModel) routeVisibleToConsumers(st *uStream, ve *uVisibleEvent) {
-	matched := m.set.Match(st.id, ve.typ)
-	if len(matched) == 0 {
-		if st.workQueue {
-			st.unclaimed[ve.eventID] = true
-		}
-		return
-	}
-	for _, cid := range matched {
+	for _, cid := range m.set.byStream[st.id] {
 		mc := m.consumers[cid]
 		if mc == nil {
 			continue
@@ -528,12 +514,13 @@ func (m *unifiedAdjModel) recordDeliveries(cid uint64, ds []commitrequest.Delive
 // TestUnifiedAdjudicator4CacheModel exercises all 4 Adjudicator caches and
 // multi-Consumer state together under tight per-cache Config budgets, verifying
 // J-1, C-1, and D-1 across multiple PRNG seeds, including StreamExtend,
-// SettleExtend, same-batch counter delete+restore, and WORKQUEUE detachDropped.
+// SettleExtend, same-batch counter delete+restore, and the drop of a
+// Consumer with state.
 func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 	const (
-		limitsStream    logentry.StreamID = 10
-		workQueueStream logentry.StreamID = 20
-		latestMicros    int64             = 253402300799999999
+		limitsStream logentry.StreamID = 10
+		dropStream   logentry.StreamID = 20
+		latestMicros int64             = 253402300799999999
 	)
 	var seenHistoryLimit, seenConflict, seenBitmapEvict, seenCounterFlush, seenCounterDeleted, seenStreamExtend, seenSettleExtend, seenDetachDropped int
 
@@ -548,8 +535,8 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			MaxStreamCacheBytes:   2048,
 			MaxConsumerSchedBytes: 2048,
 		})
-		m.addStream(limitsStream, false)
-		m.addStream(workQueueStream, true)
+		m.addStream(limitsStream)
+		m.addStream(dropStream)
 
 		c1 := Consumer{
 			ID: 1, Stream: limitsStream, Start: ConsumerStartLatest,
@@ -557,17 +544,17 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
 		c2 := Consumer{
-			ID: 2, Stream: workQueueStream, Start: ConsumerStartLatest,
+			ID: 2, Stream: dropStream, Start: ConsumerStartLatest,
 			MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
-		m.addConsumer(c1, "#")
-		m.addConsumer(c2, "#")
-		// WORKQUEUE consumers require ConsumerBackfill to mark BackfillDone=true before delivering.
+		m.addConsumer(c1)
+		m.addConsumer(c2)
+		// The backfill of c2 marks BackfillDone before it delivers.
 		for {
 			bfAns, err := m.a.Commit(t.Context(), Request{
 				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: workQueueStream, Consumer: c2.ID}},
+				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: dropStream, Consumer: c2.ID}},
 				Catalog:   m.a.catalog,
 			})
 			if err != nil || bfAns.Kind != Committed {
@@ -770,7 +757,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 				// StreamEmit (immediate or VISIBLE AFTER scheduled) + StreamExtend on scheduled.
 				sid := limitsStream
 				if rng.IntN(2) == 0 {
-					sid = workQueueStream
+					sid = dropStream
 				}
 				tn := tenants[rng.IntN(len(tenants))]
 				evID := m.nextEventID()
@@ -786,7 +773,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					Stream: sid,
 					Event: logentry.StreamEvent{
 						EventID: evID, HasTenant: tn != "", TenantTypeID: testTenantType, Tenant: tn,
-						Type: "ev.x", HasOrderingKey: okey != "", OrderingKey: okey,
+						HasOrderingKey: okey != "", OrderingKey: okey,
 						Payload: []byte("data"),
 					},
 					Schedule: sch,
@@ -983,21 +970,21 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			m.verifyC1()
 		}
 
-		// WORKQUEUE detachDropped: emit an event for c2, drop c2 via catalog
-		// change deleting its ConsumerStateGroupSpan, verify detachDropped
-		// appends preceding WAL entries returning the event to unclaimed, then
-		// attach c3 and ConsumerBackfill to receive it.
+		// The drop of c2: emit an event for c2, drop c2 via catalog change
+		// deleting its ConsumerStateGroupSpan, verify detachDropped appends
+		// preceding WAL entries that delete its state, then attach c3, which
+		// starts at the earliest event, and ConsumerBackfill to receive it.
 		wqEvID := m.nextEventID()
 		emitAns, err := m.a.Commit(t.Context(), Request{
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: workQueueStream,
-				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "wq-t", Type: "wq.item", Payload: []byte("wq")},
+				Stream: dropStream,
+				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "wq-t", Payload: []byte("wq")},
 			}},
 			Catalog: m.a.catalog,
 		})
 		if err != nil || emitAns.Kind != Committed {
-			t.Fatalf("seed %d WORKQUEUE emit: %+v %v", seed, emitAns, err)
+			t.Fatalf("seed %d drop stream emit: %+v %v", seed, emitAns, err)
 		}
 		m.a.Release(emitAns.Ticket)
 
@@ -1013,7 +1000,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			CatalogVersion: ver,
 		})
 		if err != nil || dropAns.Kind != Committed {
-			t.Fatalf("seed %d WORKQUEUE drop c2: %+v %v", seed, dropAns, err)
+			t.Fatalf("seed %d drop stream drop c2: %+v %v", seed, dropAns, err)
 		}
 		m.a.Release(dropAns.Ticket)
 		if dropAns.LSN > beforeDropLSN+1 {
@@ -1022,28 +1009,26 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		// Remove c2 from testSet and add replacement c3.
 		nextSet := newTestSet()
 		nextSet.catalog = ver
-		nextSet.workQueue = maps.Clone(m.set.workQueue)
 		nextSet.byStream[limitsStream] = slices.Clone(m.set.byStream[limitsStream])
 		nextSet.consumers[c1.ID] = c1
-		nextSet.filters[c1.ID] = "#"
-		nextSet.byStream[workQueueStream] = nil
+		nextSet.byStream[dropStream] = nil
 		m.set = nextSet
 		delete(m.consumers, c2.ID)
 
 		c3 := Consumer{
-			ID: 3, Stream: workQueueStream, Start: ConsumerStartLatest,
+			ID: 3, Stream: dropStream, Start: ConsumerStartEarliest,
 			MaxInflightPerTenant: 4, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
-		m.addConsumer(c3, "#")
+		m.addConsumer(c3)
 		for {
 			bfAns, err := m.a.Commit(t.Context(), Request{
 				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: workQueueStream, Consumer: c3.ID}},
+				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerBackfill{Stream: dropStream, Consumer: c3.ID}},
 				Catalog:   m.a.catalog,
 			})
 			if err != nil || bfAns.Kind != Committed {
-				t.Fatalf("seed %d WORKQUEUE backfill c3: %+v %v", seed, bfAns, err)
+				t.Fatalf("seed %d drop stream backfill c3: %+v %v", seed, bfAns, err)
 			}
 			if bfAns.LSN != 0 {
 				m.a.Release(bfAns.Ticket)
@@ -1057,11 +1042,11 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 		for range 10 {
 			delAns, err := m.a.Commit(t.Context(), Request{
 				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: workQueueStream, Consumer: c3.ID, Max: 16}},
+				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: dropStream, Consumer: c3.ID, Max: 16}},
 				Catalog:   m.a.catalog,
 			})
 			if err != nil || delAns.Kind != Committed {
-				t.Fatalf("seed %d WORKQUEUE deliver c3: %+v %v", seed, delAns, err)
+				t.Fatalf("seed %d drop stream deliver c3: %+v %v", seed, delAns, err)
 			}
 			if delAns.LSN != 0 {
 				m.a.Release(delAns.Ticket)
@@ -1076,7 +1061,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 			}
 		}
 		if !foundWQ {
-			t.Fatalf("seed %d: replacement WORKQUEUE consumer c3 did not receive event %x detached from dropped c2", seed, wqEvID)
+			t.Fatalf("seed %d: the replacement consumer c3 did not receive the event %x of the stream of the dropped c2", seed, wqEvID)
 		}
 
 		m.verifyC1()
@@ -1102,41 +1087,44 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 		MaxConsumerSchedBytes: 1200,
 		MaxStreamCacheBytes:   4096,
 	})
-	m.addStream(sid, false)
-	mkCons := func(id uint64, filter string) Consumer {
+	sids := []logentry.StreamID{sid, sid + 1, sid + 2}
+	for _, id := range sids {
+		m.addStream(id)
+	}
+	mkCons := func(id uint64, stream logentry.StreamID) Consumer {
 		return Consumer{
-			ID: id, Stream: sid, Start: ConsumerStartLatest,
+			ID: id, Stream: stream, Start: ConsumerStartLatest,
 			MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 			RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 		}
 	}
-	c1 := mkCons(101, "a.")
-	c2 := mkCons(102, "b.")
-	c3 := mkCons(103, "c.")
-	m.addConsumer(c1, "a.")
-	m.addConsumer(c2, "b.")
-	m.addConsumer(c3, "c.")
+	c1 := mkCons(101, sids[0])
+	c2 := mkCons(102, sids[1])
+	c3 := mkCons(103, sids[2])
+	m.addConsumer(c1)
+	m.addConsumer(c2)
+	m.addConsumer(c3)
 
-	emitFor := func(typ string, nTenants int) {
+	emitFor := func(stream logentry.StreamID, nTenants int) {
 		var ops []commitrequest.StreamOp
 		for i := range nTenants {
 			tn := fmt.Sprintf("tn-%03d", i)
 			evID := m.nextEventID()
 			ops = append(ops, commitrequest.StreamEmit{
-				Stream: sid,
-				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Type: typ, Payload: []byte("x")},
+				Stream: stream,
+				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: []byte("x")},
 			})
 		}
 		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, Catalog: m.a.catalog})
 		if err != nil || ans.Kind != Committed {
-			t.Fatalf("emitFor(%q, %d): %+v %v", typ, nTenants, ans, err)
+			t.Fatalf("emitFor(%d, %d): %+v %v", stream, nTenants, ans, err)
 		}
 		m.a.Release(ans.Ticket)
 		for i, em := range ans.Emits {
 			tn := fmt.Sprintf("tn-%03d", i)
-			ve := &uVisibleEvent{eventID: em.EventID, hasTenant: true, tenant: tn, typ: typ, visibleAt: em.VisibleAt.UnixMicro(), seq: em.Seq}
-			m.streams[sid].visible[em.EventID] = ve
-			m.routeVisibleToConsumers(m.streams[sid], ve)
+			ve := &uVisibleEvent{eventID: em.EventID, hasTenant: true, tenant: tn, visibleAt: em.VisibleAt.UnixMicro(), seq: em.Seq}
+			m.streams[stream].visible[em.EventID] = ve
+			m.routeVisibleToConsumers(m.streams[stream], ve)
 		}
 		m.verifyC1()
 	}
@@ -1146,7 +1134,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 		for {
 			ans, err := m.a.Commit(t.Context(), Request{
 				Snapshot:  m.j.last,
-				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: sid, Consumer: c.ID, Max: 8}},
+				StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerDeliver{Stream: c.Stream, Consumer: c.ID, Max: 8}},
 				Catalog:   m.a.catalog,
 			})
 			if err != nil || ans.Kind != Committed {
@@ -1167,7 +1155,7 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 				ackAns, err := m.a.Commit(t.Context(), Request{
 					Snapshot: m.j.last,
 					StreamOps: []commitrequest.StreamOp{commitrequest.ConsumerSettle{
-						Stream: sid, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
+						Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant,
 						EventID: d.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token, Action: commitrequest.SettleAck,
 					}},
 					Catalog: m.a.catalog,
@@ -1187,13 +1175,13 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 	}
 
 	// Phase 1: Small emission on c1 stays in ring mode (!overflow).
-	emitFor("a.1", 3)
+	emitFor(sids[0], 3)
 	if s1 := m.a.streams.cons.scheds[c1.ID]; s1 == nil || s1.overflow {
 		t.Fatalf("Phase 1: c1 should start in ring mode, got %+v", s1)
 	}
 
 	// Phase 2: Burst across c1 and c2 forces shared budget overflow -> walking mode!
-	emitFor("b.1", 30)
+	emitFor(sids[1], 30)
 	overflowedCount := 0
 	for _, id := range []uint64{c1.ID, c2.ID} {
 		if s := m.a.streams.cons.scheds[id]; s != nil && s.overflow {
@@ -1215,12 +1203,12 @@ func TestMultiConsumerSchedulerBudgetPingPong(t *testing.T) {
 
 	// Phase 3: Budget freed; c3 (fresh scheduler) runs in ring mode (!overflow),
 	// then a second burst pushes it back into walking mode (ping-pong!).
-	emitFor("c.1", 3)
+	emitFor(sids[2], 3)
 	s3 := m.a.streams.cons.scheds[c3.ID]
 	if s3 == nil || s3.overflow {
 		t.Fatalf("Phase 3: c3 should start in ring mode after budget freed, got %+v", s3)
 	}
-	emitFor("c.2", 30)
+	emitFor(sids[2], 30)
 	if !s3.overflow {
 		t.Fatalf("Phase 3: c3 should transition to walking mode on second burst (bytes=%d/%d)",
 			m.a.streams.cons.bytes, m.a.streams.cons.maxBytes)
@@ -1243,13 +1231,13 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 		MaxStreamCacheBytes:   4096,
 		MaxConsumerSchedBytes: 4096,
 	})
-	m.addStream(sid, false)
+	m.addStream(sid)
 	c := Consumer{
 		ID: 201, Stream: sid, Start: ConsumerStartLatest,
 		MaxInflightPerTenant: 2, AckWaitMicros: 5_000_000, MaxDeliver: 4,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 	}
-	m.addConsumer(c, "#")
+	m.addConsumer(c)
 
 	// Session 1: emit 1,100 events across 1,100 tenants (> walkReads*walkWindow = 2,048 KV keys
 	// so cold-start walkConsumer spans at least 2 incremental steps with Loaded==false),
@@ -1263,7 +1251,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 			evID := m.nextEventID()
 			ops = append(ops, commitrequest.StreamEmit{
 				Stream: sid,
-				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Type: "ev", Payload: []byte("cold")},
+				Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: []byte("cold")},
 			})
 		}
 		ans, err := m.a.Commit(t.Context(), Request{Snapshot: m.j.last, StreamOps: ops, Catalog: m.a.catalog})
@@ -1377,7 +1365,7 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 				Snapshot: m.j.last,
 				StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 					Stream: sid,
-					Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Type: "ev", Payload: []byte("live")},
+					Event:  logentry.StreamEvent{EventID: evID, HasTenant: true, TenantTypeID: testTenantType, Tenant: tn, Payload: []byte("live")},
 				}},
 				Catalog: m.a.catalog,
 			})
@@ -1511,9 +1499,9 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 // advance all 4 cache floors before resuming.
 func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 	const (
-		limitsStream    logentry.StreamID = 50
-		workQueueStream logentry.StreamID = 60
-		latestMicros    int64             = 253402300799999999
+		limitsStream logentry.StreamID = 50
+		dropStream   logentry.StreamID = 60
+		latestMicros int64             = 253402300799999999
 	)
 	m := newUnifiedAdjModel(t, Config{
 		MaxHistoryBytes:       2048,
@@ -1528,14 +1516,14 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 	m.a.afterPreload = ctrl.AfterPreload
 	m.a.afterRetry = ctrl.AfterRetry
 
-	m.addStream(limitsStream, false)
-	m.addStream(workQueueStream, true)
+	m.addStream(limitsStream)
+	m.addStream(dropStream)
 	cWQ := Consumer{
-		ID: 301, Stream: workQueueStream, Start: ConsumerStartLatest,
+		ID: 301, Stream: dropStream, Start: ConsumerStartLatest,
 		MaxInflightPerTenant: 4, AckWaitMicros: 5_000_000, MaxDeliver: 3,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 5_000_000,
 	}
-	m.addConsumer(cWQ, "#")
+	m.addConsumer(cWQ)
 
 	bm0 := []byte("\x02bm-w-0")
 	bm1 := []byte("\x02bm-w-1")
@@ -1611,7 +1599,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 				BitmapEdits: []commitrequest.BitmapEdit{{Key: k, Set: []uint16{10}}},
 				StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 					Stream: limitsStream,
-					Event:  logentry.StreamEvent{EventID: m.nextEventID(), Type: "ev", Payload: []byte("push")},
+					Event:  logentry.StreamEvent{EventID: m.nextEventID(), Payload: []byte("push")},
 				}},
 				Catalog: m.a.catalog,
 			})
@@ -1652,7 +1640,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream:   limitsStream,
-				Event:    logentry.StreamEvent{EventID: schedID, Type: "due", Payload: []byte("due")},
+				Event:    logentry.StreamEvent{EventID: schedID, Payload: []byte("due")},
 				Schedule: commitrequest.Schedule{Kind: commitrequest.ScheduleAfter, AfterMicros: 1_000_000, LatestMicros: latestMicros},
 			}},
 			Catalog: m.a.catalog,
@@ -1673,7 +1661,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm1, Set: []uint16{5}}},
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
 				Stream: limitsStream,
-				Event:  logentry.StreamEvent{EventID: m.nextEventID(), Type: "after-due", Payload: []byte("ok")},
+				Event:  logentry.StreamEvent{EventID: m.nextEventID(), Payload: []byte("ok")},
 			}},
 			Catalog: m.a.catalog,
 		}
@@ -1755,8 +1743,8 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 		eAns, err := m.a.Commit(t.Context(), Request{
 			Snapshot: m.j.last,
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: workQueueStream,
-				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Type: "wq", Payload: []byte("w2b")},
+				Stream: dropStream,
+				Event:  logentry.StreamEvent{EventID: wqEvID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Payload: []byte("w2b")},
 			}},
 			Catalog: m.a.catalog,
 		})
@@ -1827,8 +1815,8 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			Snapshot:    m.j.last,
 			BitmapEdits: []commitrequest.BitmapEdit{{Key: bm2, Set: []uint16{50}}},
 			StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
-				Stream: workQueueStream,
-				Event:  logentry.StreamEvent{EventID: m.nextEventID(), HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Type: "wq2", Payload: []byte("mid")},
+				Stream: dropStream,
+				Event:  logentry.StreamEvent{EventID: m.nextEventID(), HasTenant: true, TenantTypeID: testTenantType, Tenant: "w2b-t", Payload: []byte("mid")},
 			}},
 			Catalog: m.a.catalog,
 		})

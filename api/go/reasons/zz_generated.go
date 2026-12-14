@@ -124,7 +124,7 @@ var (
 	InvalidValue          = Error{23} // INVALID_VALUE
 	ValueOutOfRange       = Error{24} // VALUE_OUT_OF_RANGE
 	DivisionByZero        = Error{25} // DIVISION_BY_ZERO
-	StreamFull            = Error{26} // STREAM_FULL
+	BufferFull            = Error{26} // BUFFER_FULL
 	TenantQuotaExceeded   = Error{27} // TENANT_QUOTA_EXCEEDED
 	DiskFull              = Error{28} // DISK_FULL
 	TxTooLarge            = Error{29} // TX_TOO_LARGE
@@ -250,9 +250,10 @@ var errorTable = [...]errorEntry{
 		metadata: []MetadataField{MetadataObjectType, MetadataObjectName, MetadataConstraint},
 	},
 	{
-		reason: "NAMED_EVENT_EXISTS",
-		code:   6, // ALREADY_EXISTS
-		retry:  RetryNever,
+		reason:   "NAMED_EVENT_EXISTS",
+		code:     6, // ALREADY_EXISTS
+		retry:    RetryNever,
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		reason:   "OBJECT_ALREADY_EXISTS",
@@ -304,14 +305,16 @@ var errorTable = [...]errorEntry{
 		retry:  RetryNever,
 	},
 	{
-		reason: "STREAM_FULL",
-		code:   8, // RESOURCE_EXHAUSTED
-		retry:  RetryNever,
+		reason:   "BUFFER_FULL",
+		code:     8, // RESOURCE_EXHAUSTED
+		retry:    RetryNever,
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
-		reason: "TENANT_QUOTA_EXCEEDED",
-		code:   8, // RESOURCE_EXHAUSTED
-		retry:  RetryNever,
+		reason:   "TENANT_QUOTA_EXCEEDED",
+		code:     8, // RESOURCE_EXHAUSTED
+		retry:    RetryNever,
+		metadata: []MetadataField{MetadataObjectType, MetadataObjectName},
 	},
 	{
 		reason: "DISK_FULL",

@@ -374,9 +374,9 @@ func TestCountDynamicScenesCountsTheRequests(t *testing.T) {
 	}
 	emit := StepResult{Count: 1, Rows: [][]Value{{Uint64Value(1), StringValue("x"), StringValue("x"), NullValue()}}}
 	rename := []Step{
-		{SQL: "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING receipt"},
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING _receipt"},
 		{SQL: "CANCEL ON s RECEIPT $p1"},
-		{SQL: "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + committedReturning},
+		{SQL: "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE RETURNING " + committedReturning},
 	}
 	ops = append(ops,
 		// An UPDATE of left out items whose count is 0 is not the scene.
@@ -474,19 +474,20 @@ func commitEmitScript() ([]txOp, []Outcome) {
 	spec, _ := streamSpecOf(schedStream)
 	p := &planner{markers: 1}
 	rng := rand.New(rand.NewPCG(1, 2))
-	events := p.events(rng, "", 1, false)
+	const tn = "tenant-a"
+	events := p.events(rng, tn, 1, false)
 	events[0].stream, events[0].structured = schedStream, false
 	events[0].vis = visibility{kind: visAfter, after: time.Hour, committed: true}
-	steps, _, _ := p.emitStepsSoon("", events)
-	first := txOp{method: MethodTransaction, steps: p.marked(steps), commitSteps: 2, commitOnly: true}
-	rename := p.renameOp(rng, "")
-	keyed := p.events(rng, "", 1, false)
+	steps, _, _ := p.emitStepsSoon(tn, events)
+	first := txOp{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), commitSteps: 2, commitOnly: true}
+	rename := p.renameOp(rng, tn)
+	keyed := p.events(rng, tn, 1, false)
 	keyed[0].stream, keyed[0].structured = schedStream, false
 	keyed[0].vis = visibility{committed: true}
-	steps, _, _ = p.emitStepsSoon("", keyed)
-	again := txOp{method: MethodTransaction, steps: p.marked(steps), commitSteps: 2, commitOnly: true, key: "key-commit-steps", ttlSeconds: longTTLSeconds}
+	steps, _, _ = p.emitStepsSoon(tn, keyed)
+	again := txOp{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), commitSteps: 2, commitOnly: true, key: "key-commit-steps", ttlSeconds: longTTLSeconds}
 	return []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: "CREATE STREAM " + schedStream + " (" + spec.settings + ")"}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: spec.create()}}, key: ddlMarkerKey(1)},
 		first, rename, again, again,
 	}, []Outcome{OK, OK, OK, OK, OK}
 }
@@ -574,7 +575,11 @@ func TestCheckTransactionsJudgesTheEmitsOfCommitSteps(t *testing.T) {
 				}
 				a.Events = slices.DeleteFunc(slices.Clone(a.Events), func(data []byte) bool {
 					ev, err := logentry.DecodeStreamEvent(data)
-					return err == nil && string(ev.Payload) == string(raw)
+					if err != nil {
+						return false
+					}
+					_, payload := eventText(ev)
+					return payload == string(raw)
 				})
 				mutations[m] = a
 			}
@@ -616,7 +621,7 @@ func TestWithCutsCutsBeforeTheStatementsOfCommitOnly(t *testing.T) {
 // emits another with its name: the EMIT after the CANCEL takes another name,
 // and the EMIT before it and the request of the run stay.
 func TestRenameAfterCancelRenamesTheEmitsAfterACancel(t *testing.T) {
-	emit := "EMIT INTO s TYPE $p1 PAYLOAD $p2 VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE"
+	emit := "EMIT INTO s (type, payload) VALUES ($p1, $p2) VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE"
 	params := []Value{StringValue("t"), BytesValue([]byte("x")), NullValue(), StringValue("n")}
 	steps := []Step{{SQL: emit, Params: params}, {SQL: "CANCEL ON s RECEIPT $p1", Params: []Value{StringValue("r")}}, {SQL: emit, Params: params}}
 	got := renameAfterCancel(steps)

@@ -1,11 +1,16 @@
 package harness
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The load of the Streams of a run on a server. The setup creates the
@@ -29,11 +34,9 @@ import (
 //     batch or as a Transaction, as the other batches do, unless it has a
 //     structured EmitMutation, which only a batch has,
 //   - a batch that only emits events,
-//   - a batch that truncates the events of a Stream, of its tenant, or of no
-//     tenant without a tenant ID, sometimes with an EMIT before or after the
-//     truncate, in the same transaction,
-//   - a Query that reads the events of a Stream: of its tenant, or of every
-//     tenant without a tenant ID.
+//   - a batch that truncates the events of a Stream of its tenant, sometimes
+//     with an EMIT before or after the truncate, in the same transaction,
+//   - a Query that reads the events of a Stream of its tenant.
 //
 // The last life reads every event of each Stream, the events of each tenant
 // of the Stream that keeps them, and the scheduled events of the Stream of
@@ -47,12 +50,13 @@ import (
 // the latest when it takes the second. The runs of the faults do not wait:
 // their clock jumps make the events old.
 //
-// An event of a batch with a tenant ID has the tenant of the batch: its EMIT
-// leaves out TENANT, or names the tenant of the batch. An event of a batch
-// without one has no tenant. The payload of each event begins with a tag of
-// the marker of its batch and of its place in the batch (eventTag), so that
-// no two events of the load are the same, and the checks find the batch of
-// an event from its payload.
+// Each Stream of the load has TENANT KEY (g) of the tenant type h_tenant,
+// and the columns type and payload (loadEventColumns), so each request on
+// the Streams has a tenant ID, and an event has the tenant of its batch: its
+// EMIT leaves out the column g. The payload of each event begins with a tag
+// of the marker of its batch and of its place in the batch (eventTag), so
+// that no two events of the load are the same, and the checks find the
+// batch of an event from its payload.
 
 // streamSpec is a Stream of the load: its name, the settings of its CREATE
 // STREAM, and the limits that the settings give.
@@ -63,7 +67,52 @@ type streamSpec struct {
 	// and maxAge the time that the Stream keeps an event, or 0 for no limit.
 	maxSize, maxSizePerTenant uint64
 	maxAge                    time.Duration
-	dropOldest, workQueue     bool
+	dropOldest                bool
+	// global says that the Stream has no TENANT KEY: its events have the
+	// columns of globalEventColumns, and no tenant.
+	global bool
+}
+
+// loadEventColumns are the columns of the events of each Stream of the load:
+// the column g of TENANT KEY, then type and payload, which the checks read
+// (eventColumns).
+const loadEventColumns = "(g h_tenant, type STRING, payload BYTES) TENANT KEY (g)"
+
+// globalEventColumns are the columns of the events of a Stream of the load
+// without TENANT KEY, with the column IDs of loadEventColumns.
+const globalEventColumns = "(g Nullable(STRING), type STRING, payload BYTES)"
+
+// create returns the CREATE STREAM of s.
+func (s streamSpec) create() string {
+	cols := loadEventColumns
+	if s.global {
+		cols = globalEventColumns
+	}
+	sql := "CREATE STREAM " + s.name + " " + cols
+	if s.settings != "" {
+		sql += " WITH (" + s.settings + ")"
+	}
+	return sql
+}
+
+// eventDecodeColumns are the columns type and payload of loadEventColumns,
+// with the column IDs that CREATE STREAM gives them.
+var eventDecodeColumns = []catalog.Column{
+	{ID: 2, Name: "type", Type: types.Of(types.String)},
+	{ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
+}
+
+// eventColumns returns the type and the payload of an event of the load,
+// from the bytes of its columns.
+func eventColumns(data []byte) (typ, payload string, err error) {
+	vals := make([]types.Value, len(eventDecodeColumns))
+	if err := access.DecodeEventColumnsInto(eventDecodeColumns, nil, data, vals); err != nil {
+		return "", "", err
+	}
+	if vals[0].IsNull() || vals[1].IsNull() {
+		return "", "", errors.New("the event has no type or no payload")
+	}
+	return vals[0].AsString(), vals[1].AsBytes(), nil
 }
 
 // loadStreams are the Streams of the load. A name of a Stream of the load,
@@ -71,15 +120,14 @@ type streamSpec struct {
 var loadStreams = []streamSpec{
 	{
 		name:     "ev_reject",
-		settings: "retention = 'LIMITS', max_size = '1 MiB', on_full = 'REJECT'",
+		settings: "max_size = '1 MiB', on_full = 'REJECT'",
 		maxSize:  1 << 20,
 	},
 	{
 		name:             "ev_quota",
-		settings:         "retention = 'WORKQUEUE', max_size = '4 MiB', max_size_per_tenant = '1 MiB'",
+		settings:         "max_size = '4 MiB', max_size_per_tenant = '1 MiB'",
 		maxSize:          4 << 20,
 		maxSizePerTenant: 1 << 20,
-		workQueue:        true,
 	},
 	{
 		name:             "ev_drop",
@@ -91,10 +139,9 @@ var loadStreams = []streamSpec{
 	},
 	{
 		name:       "ev_keep",
-		settings:   "retention = 'WORKQUEUE', max_size = '64 MiB', on_full = 'DROP_OLDEST'",
+		settings:   "max_size = '64 MiB', on_full = 'DROP_OLDEST'",
 		maxSize:    64 << 20,
 		dropOldest: true,
-		workQueue:  true,
 	},
 	{
 		name:             schedStream,
@@ -104,6 +151,19 @@ var loadStreams = []streamSpec{
 	},
 }
 
+// globalKeepStream is the Stream of the load without TENANT KEY: the
+// requests without a tenant ID that seed and fill the segments of the
+// Global Shard emit to it, and it keeps their events.
+const globalKeepStream = "ev_gkeep"
+
+var globalKeepSpec = streamSpec{
+	name:       globalKeepStream,
+	settings:   "max_size = '64 MiB', on_full = 'DROP_OLDEST'",
+	maxSize:    64 << 20,
+	dropOldest: true,
+	global:     true,
+}
+
 // crashStream is a Stream created, emitted to, and dropped in crashTxLoad.
 const crashStream = "ev_crash"
 
@@ -111,6 +171,7 @@ var crashStreamSpec = streamSpec{
 	name:     crashStream,
 	settings: "max_size = '1 MiB'",
 	maxSize:  1 << 20,
+	global:   true,
 }
 
 // streamPrefix begins the name of each Stream of the load.
@@ -124,7 +185,7 @@ func streamSpecOf(name string) (streamSpec, bool) {
 	if name == crashStream {
 		return crashStreamSpec, true
 	}
-	all := slices.Concat(loadStreams, consumerStreams)
+	all := slices.Concat(loadStreams, consumerStreams, []streamSpec{globalKeepSpec})
 	i := slices.IndexFunc(all, func(s streamSpec) bool { return s.name == name })
 	if i < 0 {
 		return streamSpec{}, false
@@ -137,9 +198,9 @@ func streamSpecOf(name string) (streamSpec, bool) {
 func createStreamSteps() []Step {
 	var out []Step
 	for _, s := range loadStreams {
-		out = append(out, Step{SQL: "CREATE STREAM " + s.name + " (" + s.settings + ")"})
+		out = append(out, Step{SQL: s.create()})
 	}
-	return out
+	return append(out, Step{SQL: globalKeepSpec.create()})
 }
 
 // streamOpOneIn says how often a worker sends a request on the Streams:
@@ -183,10 +244,7 @@ func eventTag(m int64, k int) string { return fmt.Sprintf("e%d.%d;", m, k) }
 
 // streamOp returns a request on the Streams, with the random numbers of rng.
 func (p *planner) streamOp(rng *rand.Rand) txOp {
-	tn := ""
-	if rng.IntN(2) == 0 {
-		tn = p.tenants[rng.IntN(len(p.tenants))]
-	}
+	tn := p.tenants[rng.IntN(len(p.tenants))]
 	batch := func(steps []Step, emits []Emit) txOp {
 		op := txOp{method: MethodExecuteTx, tenant: tn, steps: steps, emits: emits}
 		if len(emits) == 0 && rng.IntN(100) < sameStatementsPercent {
@@ -209,8 +267,8 @@ func (p *planner) streamOp(rng *rand.Rand) txOp {
 	return p.streamRead(rng, tn)
 }
 
-// events returns n events of the next batch, with the tenant ID tn or with
-// none, to any Stream. With burst, they are large events, more than 1 MiB in
+// events returns n events of the next batch, with the tenant ID tn, to any
+// Stream. With burst, they are large events, more than 1 MiB in
 // all.
 func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEvent {
 	m := p.markers + 1
@@ -241,7 +299,7 @@ func (p *planner) events(rng *rand.Rand, tn string, n int, burst bool) []loadEve
 }
 
 // emitSteps returns the EMIT statements of the events of a batch with the
-// tenant ID tn, or with none, that do not go structured, in their order,
+// tenant ID tn that do not go structured, in their order,
 // and the structured EmitMutations of the others.
 func (p *planner) emitSteps(tn string, events []loadEvent) ([]Step, []Emit) {
 	steps, emits, _ := p.emitStepsSoon(tn, events)
@@ -262,8 +320,8 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 			continue
 		}
 		var sql strings.Builder
-		params := []Value{StringValue(e.typ)}
-		sql.WriteString("EMIT INTO " + e.stream + " TYPE $p1")
+		params := []Value{StringValue(e.typ), BytesValue(e.payload)}
+		sql.WriteString("EMIT INTO " + e.stream + " (type, payload) VALUES ($p1, $p2)")
 		if e.orderingKey != "" {
 			sql.WriteString(" ORDERING KEY " + mark(len(params)))
 			params = append(params, StringValue(e.orderingKey))
@@ -278,8 +336,6 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 			sql.WriteString(" HEADERS " + mark(len(params)))
 			params = append(params, Value{Map: &headers})
 		}
-		sql.WriteString(" PAYLOAD " + mark(len(params)))
-		params = append(params, BytesValue(e.payload))
 		if at, ok := e.vis.clause(&sql, &params); ok {
 			soon = append(soon, soonParam{place: paramPlace{step: len(steps), param: at}, after: e.vis.soon})
 		}
@@ -288,10 +344,9 @@ func (p *planner) emitStepsSoon(tn string, events []loadEvent) ([]Step, []Emit, 
 	return steps, emits, soon
 }
 
-// truncateStream returns the statements of a batch with the tenant ID tn, or
-// with none, that truncate a Stream: the events of the tenant, or of no
-// tenant, and sometimes with an EMIT to the Stream before or after the
-// truncate.
+// truncateStream returns the statements of a batch with the tenant ID tn
+// that truncate a Stream: the events of the tenant, sometimes with an EMIT
+// to the Stream before or after the truncate.
 func (p *planner) truncateStream(rng *rand.Rand, tn string) []Step {
 	s := loadStreams[rng.IntN(len(loadStreams))].name
 	steps := []Step{{SQL: "TRUNCATE STREAM " + s}}
@@ -314,7 +369,7 @@ func (p *planner) truncateStream(rng *rand.Rand, tn string) []Step {
 const agedOneIn = 4
 
 // setupEvents returns steps, the statements of a batch of the setup with
-// the tenant ID tn, or with none, with an EMIT of an event to the Stream that
+// the tenant ID tn, with an EMIT of an event to the Stream that
 // keeps its events, the structured EmitMutation of another, and an EMIT of
 // an event to the Stream of the scheduled events that becomes visible after
 // an hour, with the first name of the load.
@@ -345,16 +400,10 @@ func (p *planner) addStreamOps(rng *rand.Rand, l *txLoad) {
 	switch rng.IntN(3) {
 	case 0:
 		stream = "ev_reject"
-		if rng.IntN(2) == 0 {
-			tn = ""
-		}
 	case 1:
 		stream = "ev_quota"
 	default:
 		stream = "ev_drop"
-		if rng.IntN(2) == 0 {
-			tn = ""
-		}
 	}
 	events := p.events(rng, tn, burstEvents, true)
 	for k := range events {
@@ -387,55 +436,55 @@ func (l txLoad) withAged() txLoad {
 	return l
 }
 
-// agedEvents returns two batches without a tenant ID that emit an event to
-// the Stream of the load with max_age, the second after a wait for longer
-// than the max_age.
+// agedEvents returns two batches with the first tenant of the load that
+// emit an event to the Stream of the load with max_age, the second after a
+// wait for longer than the max_age.
 func (p *planner) agedEvents() []txOp {
 	i := slices.IndexFunc(loadStreams, func(s streamSpec) bool { return s.maxAge > 0 })
 	spec := loadStreams[i]
+	tn := p.tenants[0]
 	ops := make([]txOp, 2)
 	for k := range ops {
 		events := []loadEvent{{stream: spec.name, typ: eventTypes[0], payload: []byte(eventTag(p.markers+1, 0))}}
-		steps, _ := p.emitSteps("", events)
-		ops[k] = txOp{method: MethodExecuteTx, steps: p.marked(steps)}
+		steps, _ := p.emitSteps(tn, events)
+		ops[k] = txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)}
 	}
 	ops[1].wait = spec.maxAge + 200*time.Millisecond
 	return ops
 }
 
-// streamRead returns a Query with the tenant ID tn, or with none, that reads
-// the events of a Stream: all of them, in the order of seq or in no order,
-// or those from a seq.
+// streamRead returns a Query with the tenant ID tn that reads the events of
+// a Stream: all of them, in the order of _seq or in no order, or those from
+// a _seq.
 func (p *planner) streamRead(rng *rand.Rand, tn string) txOp {
 	s := loadStreams[rng.IntN(len(loadStreams))].name
 	step := Step{SQL: "SELECT * FROM " + s}
 	switch rng.IntN(3) {
 	case 0:
-		step.SQL += " ORDER BY seq"
+		step.SQL += " ORDER BY _seq"
 	case 1:
-		step.SQL += " WHERE seq >= $p1 ORDER BY seq"
+		step.SQL += " WHERE _seq >= $p1 ORDER BY _seq"
 		step.Params = []Value{Uint64Value(uint64(1 + rng.IntN(20)))}
 	}
 	return txOp{method: MethodQuery, tenant: tn, steps: []Step{step}}
 }
 
 // streamFinalReads returns the Queries that read every event of each Stream
-// of the load after the load, without a tenant ID and with CROSS TENANT,
-// and the events of the Stream that keeps them with each tenant ID of
-// tenants, and then the scheduled events of the Stream of the scheduled
-// events, with CROSS TENANT, without a tenant ID, and with each tenant ID.
+// of the load after the load with CROSS TENANT, and the events of the
+// Stream that keeps them with each tenant ID of tenants, and then the
+// scheduled events of the Stream of the scheduled events, with CROSS TENANT
+// and with each tenant ID.
 func streamFinalReads(tenants []string) []txOp {
 	var ops []txOp
 	for _, s := range loadStreams {
-		ops = append(ops,
-			txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + s.name}}},
-			txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM " + s.name}}})
 	}
+	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + globalKeepStream}}})
 	for _, tn := range tenants {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + keepStream}}})
 	}
 	ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + scheduledRead}}})
-	for _, tn := range append([]string{""}, tenants...) {
+	for _, tn := range tenants {
 		ops = append(ops, txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: scheduledRead}}})
 	}
 	return ops
@@ -452,9 +501,10 @@ const (
 
 // promoteOps returns the batches that end the reads of the life life after
 // the load: one without a tenant ID, and one with each tenant ID of tenants,
-// each on its own shard. Each reads the events of its tenant, or of no
-// tenant, of the Stream of the scheduled events below the first sequence
-// number, which it has none of, and inserts its marker. A batch that writes
+// each on its own shard. Each reads the events of its tenant of the Stream
+// of the scheduled events, or the events of the Stream without TENANT KEY
+// without a tenant ID, below the first sequence number, which it has none
+// of, and inserts its marker. A batch that writes
 // makes the scheduled events of the Streams that it reads on its shard
 // visible when their time came, in entries before its own, so these
 // batches make visible the events that a kill left scheduled: the life
@@ -465,9 +515,9 @@ const (
 func promoteOps(life int, tenants []string) []txOp {
 	var ops []txOp
 	for k, tn := range append([]string{""}, tenants...) {
-		read := Step{SQL: "SELECT seq FROM " + schedStream + " WHERE seq < 1"}
+		read := Step{SQL: "SELECT _seq FROM " + schedStream + " WHERE _seq < 1"}
 		if tn == "" {
-			read.SQL += " AND tenant IS NULL"
+			read.SQL = "SELECT _seq FROM " + globalKeepStream + " WHERE _seq < 1"
 		}
 		m := finalMarkers + int64(life)*promoteMarkers + int64(k)
 		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{read, markerStepIn(tn, m)}})

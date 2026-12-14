@@ -79,15 +79,13 @@ func consumer(name *syntax.ObjectName, c catalog.Reader) (*catalog.Consumer, cat
 
 // bindCreateConsumer binds CREATE CONSUMER [IF NOT EXISTS] <consumer> ON
 // <stream> [START AT { LATEST | EARLIEST | TIMESTAMP <literal> }] [WITH
-// (<setting> = <value>, ...)], and the untyped form CREATE CONSUMER
-// <consumer> ON <stream> (<setting> = <value>, ...), with filter and
-// start_at among the settings. A statement that writes neither START AT nor
-// WITH has the form of either, which bindUntypedConsumer binds. It reads the
-// names of the namespace and of the Consumer, and the names and the
-// definition of the Stream, through Reads: the statement writes the
-// definition of the Stream with the new Consumer. With IF NOT EXISTS, a name
-// that an object already has binds to Nothing, and the statement checks
-// neither the Stream nor the settings.
+// (<setting> = <value>, ...)]. The Consumer receives every event of the
+// Stream from where START AT says, LATEST without it. It reads the names of
+// the namespace and of the Consumer, and the names and the definition of
+// the Stream, through Reads: the statement writes the definition of the
+// Stream with the new Consumer. With IF NOT EXISTS, a name that an object
+// already has binds to Nothing, and the statement checks neither the Stream
+// nor the settings.
 //
 // A Consumer of a Stream with TENANT KEY takes max_inflight_per_tenant, and
 // a Consumer of a Stream without it takes max_inflight.
@@ -100,16 +98,13 @@ func (b *binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	if s.StartAt == syntax.ConsumerStartNone && !s.WithSettings {
-		return b.bindUntypedConsumer(s, n, st, streamSchema)
-	}
 	perTenant := st.Schema.HasTenant()
 	values, err := ddlsettings.CheckConsumer(ddlsettings.Create, s.Settings, perTenant)
 	if err != nil {
 		return nil, err
 	}
 	def := catalog.NewConsumer(st.ID, streamSchema, s.Stream.Name.Name)
-	def.Filter, def.StartAt = "#", catalog.StartLatest
+	def.StartAt = catalog.StartLatest
 	switch s.StartAt {
 	case syntax.ConsumerStartNone, syntax.ConsumerStartLatest:
 	case syntax.ConsumerStartEarliest:
@@ -127,39 +122,11 @@ func (b *binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error)
 	return &CreateConsumer{Namespace: n.ns, Schema: n.schema, Name: n.name, Full: n.full, Def: def}, nil
 }
 
-// bindUntypedConsumer binds the untyped form of CREATE CONSUMER s of the
-// Consumer n on the Stream st, whose namespace has the name streamSchema.
-// The Consumer takes max_inflight_per_tenant. On a 'WORKQUEUE' Stream, a
-// filter that overlaps the filter of another Consumer of the Stream fails
-// with INVALID_REQUEST: the filters split the events of the Stream among
-// its Consumers.
-func (b *binder) bindUntypedConsumer(s *syntax.CreateConsumer, n *newName, st *catalog.Stream, streamSchema string) (Statement, error) {
-	workQueue := st.Retention == catalog.RetentionWorkQueue
-	values, err := ddlsettings.CheckUntypedConsumer(s.Settings, workQueue)
-	if err != nil {
-		return nil, err
-	}
-	def := catalog.NewConsumer(st.ID, streamSchema, s.Stream.Name.Name)
-	if err := setConsumer(def, values); err != nil {
-		return nil, err
-	}
-	if workQueue {
-		def.StartAt = catalog.StartEarliest
-		for _, other := range st.Consumers {
-			if catalog.FiltersOverlap(def.Filter, other.Filter) {
-				//msgcheck:allow the message holds the names of a stream and a consumer, which the rule allows
-				return nil, dberr.New(reasons.InvalidRequest, fmt.Sprintf("the filter of the consumer %s overlaps the filter of the consumer %s of the 'WORKQUEUE' stream %s; a TYPE goes to at most one consumer of such a stream", n.full, other.Full(), def.StreamFull()))
-			}
-		}
-	}
-	return &CreateConsumer{Namespace: n.ns, Schema: n.schema, Name: n.name, Full: n.full, Def: def}, nil
-}
-
 // bindAlterConsumer binds ALTER CONSUMER <consumer> SET (<setting> = <value>,
 // ...). It reads the names and the definition of the Consumer through
 // Reads, so the transaction reads the definition that it changes. The
 // Consumer takes the one of max_inflight_per_tenant and max_inflight that
-// it has. filter and start_at do not change after CREATE CONSUMER.
+// it has. START AT does not change after CREATE CONSUMER.
 func (b *binder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
 	old, _, nsName, err := consumer(s.Name, b.catalog.Reads)
 	if err != nil {
@@ -180,28 +147,14 @@ func (b *binder) bindAlterConsumer(s *syntax.AlterConsumer) (Statement, error) {
 // CONSUMER in the definition def, by their names, and checks the retry
 // delays of the result.
 func setConsumer(def *catalog.Consumer, values map[string]ddlsettings.Value) error {
+	fields := deliveryFields{
+		maxInflightPerTenant: &def.MaxInflightPerTenant, maxInflight: &def.MaxInflight, ackWait: &def.AckWaitMicros,
+		maxDeliver: &def.MaxDeliver, maxDefer: &def.MaxDefer, retryMin: &def.RetryDelayMinMicros, retryMax: &def.RetryDelayMaxMicros,
+		hasDLQAge: &def.HasDeadLetterMaxAge, dlqAge: &def.DeadLetterMaxAge, hasDLQSize: &def.HasDeadLetterMaxSize, dlqSize: &def.DeadLetterMaxSize,
+	}
 	for name, v := range values {
-		switch name {
-		case "filter":
-			def.Filter = v.Text
-		case "start_at":
-			def.StartAtMicros = 0
-			switch v.Enum {
-			case "EARLIEST":
-				def.StartAt = catalog.StartEarliest
-			case "LATEST":
-				def.StartAt = catalog.StartLatest
-			default:
-				def.StartAt, def.StartAtMicros = catalog.StartTime, v.Timestamp.Micros()
-			}
-		default:
-			if !(deliveryFields{
-				maxInflightPerTenant: &def.MaxInflightPerTenant, maxInflight: &def.MaxInflight, ackWait: &def.AckWaitMicros,
-				maxDeliver: &def.MaxDeliver, maxDefer: &def.MaxDefer, retryMin: &def.RetryDelayMinMicros, retryMax: &def.RetryDelayMaxMicros,
-				hasDLQAge: &def.HasDeadLetterMaxAge, dlqAge: &def.DeadLetterMaxAge, hasDLQSize: &def.HasDeadLetterMaxSize, dlqSize: &def.DeadLetterMaxSize,
-			}).set(name, v) {
-				return fmt.Errorf("the settings of a consumer have the setting %q, which a consumer does not have", name)
-			}
+		if !fields.set(name, v) {
+			return fmt.Errorf("the settings of a consumer have the setting %q, which a consumer does not have", name)
 		}
 	}
 	return ddlsettings.CheckRetryDelays(def.RetryDelayMinMicros, def.RetryDelayMaxMicros)

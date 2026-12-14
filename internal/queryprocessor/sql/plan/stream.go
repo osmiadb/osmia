@@ -6,41 +6,56 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
-// A statement reads the events of a Stream by one of its two indexes: by
-// sequence number, or by time. The terms of the outermost AND of WHERE that
-// compare seq with a value that is fixed for the scan narrow a read by
-// sequence number, and those that compare emitted_at narrow a read by time.
-// The scan reads by sequence number unless only emitted_at narrows it. A
-// read of every tenant, which a CROSS TENANT query makes, reads the events
-// of each tenant whole. The choice never inspects the events or the values
-// of the parameters.
+// A statement reads the visible events of a Stream by one of its two
+// indexes: by sequence number, or by emitted_at. The terms of the outermost
+// AND of WHERE that compare _seq with a value that is fixed for the scan
+// narrow a read by sequence number, and those that compare _emitted_at
+// narrow a read by emitted_at. The scan reads by sequence number unless only
+// _emitted_at narrows it. A read of every tenant, which a CROSS TENANT query
+// makes, reads the events of each tenant whole, unless a term compares the
+// column of TENANT KEY with a value that is fixed for the scan: then it
+// reads the events of that tenant, which the other terms narrow as in a
+// read of one tenant. The choice never inspects the events or the values of
+// the parameters.
 //
-// scheduled_events(<stream>) reads the scheduled events of a Stream by the
-// same rules, with the indexes of the scheduled events: by sequence number,
-// by emitted_at, and by visible_at when nothing narrows the read. Its row of
-// EXPLAIN has the key VISIBLE_AT, and the row of a read of the visible
+// scheduled_events(<stream|queue>) reads the scheduled events by the same
+// rules, with the indexes of the scheduled events: by event ID for a term
+// _event_id = <value>, by name for a term _name = <value>, by sequence
+// number, by visible_at, and by emitted_at, in that order of preference,
+// and the whole index by visible_at when nothing narrows the read. Its row
+// of EXPLAIN has the key VISIBLE_AT, and the row of a read of the visible
 // events the key EVENT_SEQ.
 
-// The names of the columns of the events that narrow the read of a Stream.
-const (
-	seqName       = "seq"
-	emittedAtName = "emitted_at"
+// The names of the system columns of the events that narrow a read.
+var (
+	seqName       = catalog.EventSystemColumns()[catalog.SeqColumn].Name
+	emittedAtName = catalog.EventSystemColumns()[catalog.EmittedAtColumn].Name
+	visibleAtName = catalog.EventSystemColumns()[catalog.VisibleAtColumn].Name
+	nameName      = catalog.EventSystemColumns()[catalog.NameColumn].Name
+	eventIDName   = catalog.EventSystemColumns()[catalog.EventIDColumn].Name
 )
 
-// StreamScan gives the events of a Stream, each with the columns of
-// catalog.StreamColumns, and then receipt for the scheduled events.
+// StreamScan gives the events of a Stream or a Queue, each with the system
+// columns of the read and then the columns of the events: the columns of
+// catalog.EventSystemColumns, and then _receipt for the scheduled events.
 type StreamScan struct {
 	Stream bind.Stream
-	// Scheduled is true for a read of the scheduled events of the Stream,
-	// and false for a read of its visible events.
+	// Scheduled is true for a read of the scheduled events, and false for a
+	// read of the visible events.
 	Scheduled bool
-	// At is the offset of the Stream in the text of the statement.
+	// At is the offset of the object in the text of the statement.
 	At int
-	// ByTime is true for a read of the index by time, which Lower and Upper
-	// bound by emitted_at, and false for a read by sequence number, which
-	// they bound by seq. Each bound is fixed for the scan.
-	ByTime       bool
+	// Index is the index that the scan reads. Lower and Upper bound the
+	// _seq of a read by sequence number, the _emitted_at of a read by
+	// emitted_at, and the _visible_at of a read by visible_at. Key is the
+	// value of the one key of a read by name or by event ID. Each is fixed
+	// for the scan.
+	Index        catalog.EventIndex
 	Lower, Upper []Bound
+	Key          *bind.Expr
+	// Tenant is the value of the column of TENANT KEY that narrows a read of
+	// every tenant to the events of one tenant, or nil.
+	Tenant *bind.Expr
 }
 
 // Inputs returns no node.
@@ -48,41 +63,74 @@ func (*StreamScan) Inputs() []Node { return nil }
 
 // Width returns the number of the columns of the events.
 func (s *StreamScan) Width() int {
+	return s.base() + len(s.Stream.Events.Columns)
+}
+
+// base returns the number of the system columns of the read of s, which the
+// columns of the events follow.
+func (s *StreamScan) base() int {
 	if s.Scheduled {
-		return catalog.ReceiptColumn + 1
+		return len(catalog.ScheduledSystemColumns())
 	}
-	return len(catalog.StreamColumns())
+	return len(catalog.EventSystemColumns())
 }
 
 func init() {
 	registerSource(func(s *bind.Stream, item bind.FromItem, at Place, ctx fromContext) Node {
-		return buildStreamScan(*s, item.At, ctx.where, at)
+		return buildStreamScan(*s, false, item.At, ctx.where, at)
 	})
 	registerSource(func(s *bind.ScheduledEvents, item bind.FromItem, at Place, ctx fromContext) Node {
-		scan := buildStreamScan(s.Stream, item.At, ctx.where, at)
-		scan.Scheduled = true
+		scan := buildStreamScan(s.Stream, true, item.At, ctx.where, at)
 		scan.Stream.As = s.As
 		return scan
 	})
 }
 
-// buildStreamScan returns the scan of the Stream s at the offset at of the
-// text, which the terms of where narrow, for the item of FROM at the place
-// place.
-func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *StreamScan {
-	scan := &StreamScan{Stream: s, At: at}
-	if s.Every {
-		return scan
+// buildStreamScan returns the scan of the Stream or the Queue s at the
+// offset at of the text, of its scheduled events when scheduled is true,
+// which the terms of where narrow, for the item of FROM at the place place.
+func buildStreamScan(s bind.Stream, scheduled bool, at int, where *bind.Expr, place Place) *StreamScan {
+	scan := &StreamScan{Stream: s, Scheduled: scheduled, At: at}
+	if scheduled {
+		scan.Index = catalog.IndexVisibleAt
 	}
 	conds := terms(where)
-	seqLower, seqUpper := streamBounds(conds, place, catalog.SeqColumn)
-	if len(seqLower)+len(seqUpper) > 0 {
-		scan.Lower, scan.Upper = seqLower, seqUpper
-		return scan
+	if s.Every {
+		slot := tenantSlot(s.Events, scan.base())
+		if slot < 0 {
+			return scan
+		}
+		if scan.Tenant = streamKey(conds, place, slot); scan.Tenant == nil {
+			return scan
+		}
 	}
-	timeLower, timeUpper := streamBounds(conds, place, catalog.EmittedAtColumn)
-	if len(timeLower)+len(timeUpper) > 0 {
-		scan.ByTime, scan.Lower, scan.Upper = true, timeLower, timeUpper
+	if scheduled {
+		for _, k := range []struct {
+			pos   int
+			index catalog.EventIndex
+		}{{catalog.EventIDColumn, catalog.IndexEventID}, {catalog.NameColumn, catalog.IndexEventName}} {
+			if scan.Key = streamKey(conds, place, k.pos); scan.Key != nil {
+				scan.Index = k.index
+				return scan
+			}
+		}
+	}
+	ranges := []struct {
+		pos   int
+		index catalog.EventIndex
+	}{{catalog.SeqColumn, catalog.IndexEventSeq}, {catalog.EmittedAtColumn, catalog.IndexEmittedAt}}
+	if scheduled {
+		ranges = []struct {
+			pos   int
+			index catalog.EventIndex
+		}{{catalog.SeqColumn, catalog.IndexEventSeq}, {catalog.VisibleAtColumn, catalog.IndexVisibleAt}, {catalog.EmittedAtColumn, catalog.IndexEmittedAt}}
+	}
+	for _, r := range ranges {
+		lower, upper := streamBounds(conds, place, r.pos)
+		if len(lower)+len(upper) > 0 {
+			scan.Index, scan.Lower, scan.Upper = r.index, lower, upper
+			return scan
+		}
 	}
 	return scan
 }
@@ -91,6 +139,23 @@ func buildStreamScan(s bind.Stream, at int, where *bind.Expr, place Place) *Stre
 // item of FROM at place.
 func streamColumn(x *bind.Expr, place Place, pos int) bool {
 	return x.Slot >= 0 && x.Slot-place.Offset == pos
+}
+
+// streamKey returns the value of the first term of conds that compares the
+// column pos of the events at place with = to a value that is fixed for the
+// scan, or nil.
+func streamKey(conds []*bind.Expr, place Place, pos int) *bind.Expr {
+	for _, x := range conds {
+		if x.Form != bind.FormCompare || x.Op != syntax.OpEq {
+			continue
+		}
+		if l, r := x.Args[0], x.Args[1]; streamColumn(l, place, pos) && fixedExprs(place, r) {
+			return r
+		} else if streamColumn(r, place, pos) && fixedExprs(place, l) {
+			return l
+		}
+	}
+	return nil
 }
 
 // streamBounds returns the bounds that the terms conds give the column pos
@@ -164,7 +229,7 @@ type StreamPage struct {
 // order.
 func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPage {
 	p := &StreamPage{Scan: s, SeqKey: -1, VisibleKey: -1}
-	if !s.ByTime && !s.Scheduled {
+	if s.Index == catalog.IndexEventSeq && !s.Scheduled {
 		p.TimeLower, p.TimeUpper = streamBounds(terms(where), Place{}, catalog.EmittedAtColumn)
 	}
 	for k, key := range order {
@@ -181,13 +246,15 @@ func streamPage(s *StreamScan, where *bind.Expr, order []bind.SortKey) *StreamPa
 // keyOrder returns how the order of the index that the read takes relates
 // to order: the index by sequence number of the visible events, or the
 // index by visible_at of the scheduled events, whose keys hold visible_at
-// and then seq. The read has one tenant, so an item tenant has one value and
-// orders nothing. The order is the order of the index only when the other
-// items are the items of the key of the index, in one direction.
+// and then seq. The read has one tenant, so an item of the column of TENANT
+// KEY has one value and orders nothing. The order is the order of the index
+// only when the other items are the items of the key of the index, in one
+// direction.
 func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
+	tenant := tenantSlot(p.Scan.Stream.Events, p.Scan.base())
 	var keys []bind.SortKey
 	for _, k := range order {
-		if k.Value.Slot != catalog.TenantColumn {
+		if k.Value.Slot != tenant {
 			keys = append(keys, k)
 		}
 	}
@@ -212,14 +279,26 @@ func (p *StreamPage) keyOrder(order []bind.SortKey) KeyOrder {
 // ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
 // A scan is the source of its reads.
 func (s *StreamScan) ReadName() catalog.ReadName {
-	n := catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: s.Stream.Schema, Object: s.Stream.Object, KeyType: catalog.KeyTypeEventSeq, Path: s.Stream.As}
+	n := catalog.ReadName{ObjectType: s.Stream.ObjectType(), Schema: s.Stream.Schema, Object: s.Stream.Object, KeyType: catalog.KeyTypeEventSeq, Path: s.Stream.As}
 	if s.Scheduled {
 		n.KeyType = catalog.KeyTypeVisibleAt
 	}
+	if s.Tenant != nil {
+		e := s.Stream.Events
+		pos, _ := e.ColumnIndex(e.TenantColumn)
+		n.RangeColumns = append(n.RangeColumns, e.Columns[pos].Name)
+	}
 	switch {
-	case len(s.Lower)+len(s.Upper) > 0 && s.ByTime:
+	case s.Index == catalog.IndexEventID:
+		n.RangeColumns = append(n.RangeColumns, eventIDName)
+	case s.Index == catalog.IndexEventName:
+		n.RangeColumns = append(n.RangeColumns, nameName)
+	case len(s.Lower)+len(s.Upper) == 0:
+	case s.Index == catalog.IndexEmittedAt:
 		n.RangeColumns = append(n.RangeColumns, emittedAtName)
-	case len(s.Lower)+len(s.Upper) > 0:
+	case s.Index == catalog.IndexVisibleAt:
+		n.RangeColumns = append(n.RangeColumns, visibleAtName)
+	default:
 		n.RangeColumns = append(n.RangeColumns, seqName)
 	}
 	return n
@@ -245,8 +324,9 @@ type TruncateStream struct{ bind.TruncateStream }
 // range.
 type TruncateQueue struct{ bind.TruncateQueue }
 
-// Emit is the plan of an EMIT. Source gives the parts of each event, and
-// reads the ranges of its scans.
+// Emit is the plan of an EMIT. Source gives the parts of each event of a
+// statement with FROM, and reads the ranges of its scans. It is nil for a
+// statement without FROM, whose Rows give the parts.
 type Emit struct {
 	Subplans
 	bind.Emit

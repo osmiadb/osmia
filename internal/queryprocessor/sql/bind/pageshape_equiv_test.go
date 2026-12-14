@@ -57,7 +57,7 @@ func newPageShapeCatalog(t testing.TB) pageShapeCatalog {
 	ev := catalog.NewStream(10)
 	worker := &catalog.Consumer{
 		ID: 11, Stream: 10, StreamSchema: "public", StreamName: "ev",
-		Filter: "#", StartAt: catalog.StartEarliest,
+		StartAt:              catalog.StartEarliest,
 		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}

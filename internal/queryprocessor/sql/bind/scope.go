@@ -48,6 +48,12 @@ type relation struct {
 	schema string
 	object string
 	links  map[string]*catalog.Link
+	// events holds the definition of the events of the relation when it is
+	// a read of the events of a Stream or a Queue, and eventBase the
+	// position of the first column of events among the columns, after the
+	// system columns. The LINKs of links are the LINKs of events.
+	events    *catalog.EventSchema
+	eventBase int
 	// tenant is the position of the tenant column plus 1, in a table whose
 	// rows the statement reads of every tenant, and 0 otherwise.
 	tenant int
@@ -187,12 +193,9 @@ func (s *scope) put(r *relation) {
 			s.members[c.Name] = append(s.members[c.Name], memberRef{rel: r, pos: pos})
 		}
 	}
-	if r.table != nil && len(r.links) > 0 {
-		for i := range r.table.Links {
-			lnk := &r.table.Links[i]
-			if len(s.members[lnk.Name]) < 2 {
-				s.members[lnk.Name] = append(s.members[lnk.Name], memberRef{rel: r, pos: -1, link: lnk})
-			}
+	for _, lnk := range r.linkList() {
+		if len(s.members[lnk.Name]) < 2 {
+			s.members[lnk.Name] = append(s.members[lnk.Name], memberRef{rel: r, pos: -1, link: lnk})
 		}
 	}
 }
@@ -233,7 +236,7 @@ func (s *scope) resolveMember(ref *syntax.ColumnRef) (*scope, int, memberRef, []
 // such as a query of WITH, is no object of the catalog, and the error names
 // no object.
 func (r *relation) missingColumn(name string, at int) error {
-	if r.table == nil {
+	if r.table == nil && r.events == nil {
 		return columnNotFound(r.name+"."+name, at)
 	}
 	return notFound(catalog.ObjectColumn, r.schema+"."+r.object+"."+name)
@@ -444,4 +447,34 @@ func (b *binder) compileColumnRef(ref *syntax.ColumnRef, sc *scope) (*Expr, erro
 		return nil, bareLinkError(h)
 	}
 	return x, nil
+}
+
+// linkList returns the LINKs of the table or of the events of r, in the
+// order of their IDs, or nil for another relation.
+func (r *relation) linkList() []*catalog.Link {
+	if len(r.links) == 0 {
+		return nil
+	}
+	var list []catalog.Link
+	switch {
+	case r.table != nil:
+		list = r.table.Links
+	case r.events != nil:
+		list = r.events.Links
+	}
+	out := make([]*catalog.Link, len(list))
+	for i := range list {
+		out[i] = &list[i]
+	}
+	return out
+}
+
+// linkColumn returns the position among the columns of r of the column id
+// of a LINK of r. found is false when r has no such column.
+func (r *relation) linkColumn(id catalog.ColumnID) (pos int, found bool) {
+	if r.events != nil {
+		pos, found = r.events.ColumnIndex(id)
+		return r.eventBase + pos, found
+	}
+	return r.table.ColumnIndex(id)
 }

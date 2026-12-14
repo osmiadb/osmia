@@ -89,10 +89,10 @@ func TestADryRunOfABatchCommitsNothing(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s"))
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 			cl.batch(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
 
-			req := sqlBatch("INSERT INTO t (id) VALUES (2)", "SELECT id FROM t", "EMIT INTO s TYPE 'e' RETURNING type")
+			req := sqlBatch("INSERT INTO t (id) VALUES (2)", "SELECT id FROM t", "EMIT INTO s (type) VALUES ('e') RETURNING type")
 			req.DryRun = true
 			got, res, hdrs := cl.execTxWithHeaders(t, req)
 			if got.code != 0 || len(res.GetResults()) != 3 || len(res.GetResults()[1].GetRows().GetRows()) != 2 {

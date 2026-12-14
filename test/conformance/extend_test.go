@@ -25,34 +25,43 @@ func (c *client) extendWith(t *testing.T, req *osmiav1.ExtendRequest, minVersion
 // Extend of a delivery moves its deadline to ack_wait after the Extend, on
 // every entry point: the receipt stays valid past its first deadline, while
 // a delivery that no Extend moved passes its deadline. A delivery of a tenant
-// takes the tenant on the request: Extend in another partition fails with
-// TENANT_MISMATCH. Extend takes x-osmia-min-catalog-version, and a version
-// that the catalog has not reached fails with INVALID_VALUE.
+// takes the tenant on the request: Extend with another tenant fails with
+// TENANT_MISMATCH, and a request whose tenant is not in the partition of the
+// Consumer with INVALID_REQUEST. Extend takes x-osmia-min-catalog-version,
+// and a version that the catalog has not reached fails with INVALID_VALUE.
 func TestExtendMovesTheDeadlineOfADelivery(t *testing.T) {
 	parallel(t)
 	runScenario(t, settleClockScenario(BatchOnly("Extend is no transaction"), func(t *testing.T, cl, worker *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs (ack_wait = '10 seconds', max_deliver = 5, retry_delay_min = '1 hour', retry_delay_max = '1 hour')"))
+		const settings = " WITH (ack_wait = '10 seconds', max_deliver = 5, retry_delay_min = '1 hour', retry_delay_max = '1 hour')"
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE STREAM jobs "+globalEvents), sqlStep("CREATE CONSUMER w ON jobs"+settings),
+			sqlStep("CREATE STREAM tjobs "+tenantEvents), sqlStep("CREATE CONSUMER tw ON tjobs"+settings))
 		cl.emitIn(t, "", emitStep("a"), emitStep("b"))
-		cl.emitIn(t, "acme", emitStep("t"))
+		cl.emitIn(t, "acme", sqlStep("EMIT INTO tjobs (type, payload) VALUES ('t', X'')"))
 		cs := worker.consume(t, "w")
-		cs.credit(t, 3)
-		got := byType(t, cs.take(t, 3))
+		cs.credit(t, 2)
+		got := byType(t, cs.take(t, 2))
+		ts := worker.consume(t, "tw")
+		ts.credit(t, 1)
+		got["t"] = ts.next(t)
 		a, b, tn := got["a"].GetReceipt(), got["b"].GetReceipt(), got["t"].GetReceipt()
 		delivery := &osmiav1.ExtendRequest_Delivery{Delivery: "w"}
+		tenantDelivery := &osmiav1.ExtendRequest_Delivery{Delivery: "tw"}
 		adv(6 * time.Second)
 		mismatch := failure{connect.CodeInvalidArgument, "TENANT_MISMATCH", map[string]string{}}
-		checkFailure(t, "Extend of a delivery of a tenant without the tenant", cl.extend(t, &osmiav1.ExtendRequest{Receipt: tn, Target: delivery}), mismatch)
-		checkFailure(t, "Extend of a delivery with no tenant with a tenant", cl.extend(t, &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: a, Target: delivery}), mismatch)
+		partition := failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}}
+		checkFailure(t, "Extend of a delivery of a tenant with another tenant", cl.extend(t, &osmiav1.ExtendRequest{Tenant: tenantKey("beta"), Receipt: tn, Target: tenantDelivery}), mismatch)
+		checkFailure(t, "Extend of a delivery of a tenant without the tenant", cl.extend(t, &osmiav1.ExtendRequest{Receipt: tn, Target: tenantDelivery}), partition)
+		checkFailure(t, "Extend of a delivery with no tenant with a tenant", cl.extend(t, &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: a, Target: delivery}), partition)
 		checkFailure(t, "Extend with a catalog version that the catalog has not reached",
 			cl.extendWith(t, &osmiav1.ExtendRequest{Receipt: a, Target: delivery}, strconv.FormatUint(1<<62, 10)), failure{connect.CodeInvalidArgument, "INVALID_VALUE", map[string]string{}})
 		if got := cl.extendWith(t, &osmiav1.ExtendRequest{Receipt: a, Target: delivery}, "1"); got.code != 0 {
 			t.Fatalf("Extend of the delivery with no tenant = %v, want a response", got)
 		}
-		if got := cl.extend(t, &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: tn, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "public.w"}}); got.code != 0 {
+		if got := cl.extend(t, &osmiav1.ExtendRequest{Tenant: tenantKey("acme"), Receipt: tn, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "public.tw"}}); got.code != 0 {
 			t.Fatalf("Extend of the delivery of the tenant = %v, want a response", got)
 		}
 		adv(6 * time.Second)
-		if r := cl.settleReasons(t, ackAction(a).onLease("w", ""), ackAction(tn).onLease("w", "acme"), ackAction(b).onLease("w", "")); r[0] != "" || r[1] != "" || r[2] != "RECEIPT_INVALID" {
+		if r := cl.settleReasons(t, ackAction(a).onLease("w", ""), ackAction(tn).onLease("tw", "acme"), ackAction(b).onLease("w", "")); r[0] != "" || r[1] != "" || r[2] != "RECEIPT_INVALID" {
 			t.Errorf("the ACKs after the first deadline = %q, want the extended deliveries in progress and the other expired", r)
 		}
 	}))
@@ -66,7 +75,7 @@ func TestExtendMovesTheDeadlineOfADelivery(t *testing.T) {
 func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeClockScenario(func(t *testing.T, cl *client, adv func(time.Duration) time.Time) {
-		cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs WITH (max_defer = 2)"))
+		cl.execDDL(t, sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"), sqlStep("CREATE CONSUMER w ON jobs WITH (max_defer = 2)"))
 		cl.emitIn(t, "", emitStep("d"))
 		cs := cl.consume(t, "w")
 		cs.credit(t, 1)
@@ -77,7 +86,7 @@ func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 		cs.quiet(t)
 		adv(5 * time.Second)
 		second := cs.next(t)
-		if second.GetType() != "d" || second.GetDeliverCount() != first.GetDeliverCount() {
+		if typeOf(second) != "d" || second.GetDeliverCount() != first.GetDeliverCount() {
 			t.Fatalf("after DEFER, the stream got %v, want the event again with the deliver_count %d", second, first.GetDeliverCount())
 		}
 		tx := cl.begin(t, &osmiav1.BeginTx{})
@@ -92,8 +101,8 @@ func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 		cl.batch(t, sqlStep("DEFER ON w $p1 DELAY INTERVAL '0 seconds'", stringValue(third.GetReceipt())))
 		cs.credit(t, 1)
 		cs.quiet(t)
-		cl.checkTx(t, "", "SELECT type, dead_letter_reason, last_error FROM dead_letters(w)",
-			[]*osmiav1.Column{{Name: "type", Type: "STRING"}, {Name: "dead_letter_reason", Type: "STRING"}, {Name: "last_error", Type: "Nullable(STRING)"}},
+		cl.checkTx(t, "", "SELECT type, _dead_letter_reason, _last_error FROM dead_letters(w)",
+			[]*osmiav1.Column{{Name: "type", Type: "Nullable(STRING)"}, {Name: "_dead_letter_reason", Type: "STRING"}, {Name: "_last_error", Type: "Nullable(STRING)"}},
 			[]*osmiav1.Row{{Values: []*osmiav1.Value{stringValue("d"), stringValue("MAX_DEFER"), stringValue("rate limited")}}}, true)
 	}))
 }
@@ -109,12 +118,11 @@ func TestDeferDeliversTheEventAgainWithItsDeliverCount(t *testing.T) {
 func TestASubscriptionOfOneTenantTakesTheEventsOfItsTenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, consumeScenario(AllConfigs(), func(t *testing.T, cl *client) {
-		cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"),
+		cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE STREAM jobs "+tenantEvents), sqlStep("CREATE CONSUMER w ON jobs"),
 			sqlStep("CREATE QUEUE tq (ws tk_string, a INT64) TENANT KEY (ws)"), sqlStep("CREATE QUEUE gq (a INT64)"),
 			sqlStep("CREATE STREAM ts (ws tk_string, a INT64) TENANT KEY (ws)"), sqlStep("CREATE CONSUMER tw ON ts"),
 			sqlStep("CREATE STREAM gs (a INT64)"), sqlStep("CREATE CONSUMER gw ON gs"))
-		cl.emitIn(t, "", emitStep("none"))
-		cl.emitIn(t, "beta", emitStep("beta"))
+		cl.emitIn(t, "beta", emitStep("beta1"), emitStep("beta2"))
 		cl.emitIn(t, "acme", emitStep("acme1"), emitStep("acme2"))
 		cs := cl.consumeFor(t, "w", "acme")
 		cs.credit(t, 4)

@@ -331,7 +331,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
-			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
+			{SQL: globalKeepSpec.create()},
 		}, key: ddlMarkerKey(1)},
 	}
 	_, _, merged := runScript(t, reqs, []Outcome{OK})
@@ -340,7 +340,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keepTarget, err := catalog.DecodeNameTarget([]byte(merged.Tables[string(catalog.NameKey(catalog.PublicID, keepStream))]))
+	keepTarget, err := catalog.DecodeNameTarget([]byte(merged.Tables[string(catalog.NameKey(catalog.PublicID, globalKeepStream))]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,11 +374,11 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	streamEndKey := keyspace.StreamEndKey(uint64(keepID))
 	streamMetaKey := keyspace.StreamShardStatsKey(uint64(keepID))
 
-	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", Payload: []byte("a")})
+	sharedEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Payload: []byte("a")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", HasTenant: true, TenantTypeID: tenantType, Tenant: tn, Payload: []byte("b")})
+	tenantEvBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, HasTenant: true, TenantTypeID: tenantType, Tenant: tn, Payload: []byte("b")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +501,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 			}
 			tableKeys = append(tableKeys, k)
 		}
-		evBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, Type: "t", HasTenant: true, TenantTypeID: otherType, Tenant: otherTn, Payload: []byte("c")})
+		evBytes, err := logentry.EncodeStreamEvent(logentry.StreamEvent{Seq: 1, HasTenant: true, TenantTypeID: otherType, Tenant: otherTn, Payload: []byte("c")})
 		if err != nil {
 			t.Fatal(err)
 		}

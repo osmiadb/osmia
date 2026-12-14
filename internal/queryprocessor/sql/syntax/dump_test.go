@@ -475,10 +475,8 @@ func dumpTo(b *strings.Builder, n any) {
 		case ConsumerStartTimestamp:
 			items = append(items, "(start-at (timestamp "+dump(n.StartValue)+"))")
 		}
-		if n.WithSettings {
+		if n.Settings != nil {
 			items = append(items, "(with "+settings(n.Settings)+")")
-		} else if n.Settings != nil {
-			items = append(items, settings(n.Settings))
 		}
 		list("create-consumer", items...)
 	case *AlterConsumer:
@@ -501,9 +499,6 @@ func dumpTo(b *strings.Builder, n any) {
 			items = append(items, "async")
 		}
 		items = append(items, n.Stream)
-		if n.Type != nil {
-			items = append(items, "(type "+dump(n.Type)+")")
-		}
 		if n.Columns != nil {
 			items = append(items, "(columns "+dumpList(idents(n.Columns))+")")
 		}
@@ -515,9 +510,6 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		if n.Headers != nil {
 			items = append(items, "(headers "+dump(n.Headers)+")")
-		}
-		if n.Payload != nil {
-			items = append(items, "(payload "+dump(n.Payload)+")")
 		}
 		if v := n.Visibility; v != nil {
 			s := "(visible-" + map[bool]string{false: "at", true: "after"}[v.After] + " " + dump(v.Time)
@@ -878,10 +870,8 @@ func eventItems(ifNotExists bool, name *ObjectName, n *EventDef) []any {
 	for _, ttl := range n.InTupleTTLs {
 		items = append(items, "(ttl "+dump(ttl)+")")
 	}
-	if n.WithSettings {
+	if n.Settings != nil {
 		items = append(items, "(with "+settings(n.Settings)+")")
-	} else if n.Settings != nil {
-		items = append(items, settings(n.Settings))
 	}
 	return items
 }

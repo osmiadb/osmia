@@ -53,7 +53,7 @@ import (
 //
 // MeasureConsumerMemory runs the same work on two nodes: the same number of
 // batches, each of which emits one event, the deliveries of the events to
-// the Consumer of a 'WORKQUEUE' Stream, and their ACKs. The events of the
+// the Consumer of a Stream, and their ACKs. The events of the
 // first node have scaleIdleTenants tenants, and those of the second
 // ConsumerScaleFactor times as many, which then have no event that waits or
 // is in process. It measures the live heap of the process with each node
@@ -71,8 +71,9 @@ import (
 // scaleRounds times, a round of the four after another, and a measure is the
 // median of its rounds, which no single node decides.
 //
-// MeasureConsumerDisk emits events to a 'WORKQUEUE' Stream and to a 'LIMITS'
-// Stream with max_age round after round, ACKs them in a random order, and
+// MeasureConsumerDisk emits events to two Streams with max_age round after
+// round, to one Consumer that starts at the latest event and one that starts
+// at the earliest, ACKs them in a random order, and
 // TERMs some of them into DLQs with dead_letter_max_age. After the
 // settlements of each round, it moves the clock past both ages through each
 // deadline of the background work, so that each step that comes due in that
@@ -270,14 +271,14 @@ func (s *scaleNode) run(tn string, steps ...queryprocessor.Step) error {
 }
 
 // emit emits n events of payload bytes each to the Stream stream in a batch
-// with the tenant ID tn, or with none, each with the ordering key key, or
-// with none for "".
+// with the tenant ID tn, each with the ordering key key, or with none for
+// "".
 func (s *scaleNode) emit(tn, stream string, n, payload int, key string) error {
-	sql := "EMIT INTO " + stream + " TYPE 'scale' PAYLOAD $p1"
+	sql := "EMIT INTO " + stream + " (type, payload) VALUES ('scale', $p1)"
 	params := []types.Value{types.BytesValue(string(make([]byte, payload)))}
 	if key != "" {
-		sql = "EMIT INTO " + stream + " TYPE 'scale' ORDERING KEY $p1 PAYLOAD $p2"
-		params = append([]types.Value{types.StringValue(key)}, params...)
+		sql += " ORDERING KEY $p2"
+		params = append(params, types.StringValue(key))
 	}
 	steps := make([]queryprocessor.Step, n)
 	for i := range steps {
@@ -416,9 +417,10 @@ func MeasureConsumerMemory(ctx context.Context, dir string) (ConsumerMemory, err
 // that waits for its pace runs.
 func measureNodeMemory(ctx context.Context, dir string, idle, active int) (heap int64, err error) {
 	setup := []string{
-		"CREATE STREAM idle_s (retention = 'WORKQUEUE')",
-		"CREATE CONSUMER idle_c ON idle_s (max_inflight_per_tenant = 1000)",
-		"CREATE STREAM active_s",
+		createTenantType,
+		"CREATE STREAM idle_s " + loadEventColumns,
+		"CREATE CONSUMER idle_c ON idle_s WITH (max_inflight_per_tenant = 1000)",
+		"CREATE STREAM active_s " + loadEventColumns,
 		"CREATE CONSUMER active_c ON active_s",
 	}
 	if err := scaleWork(ctx, dir, setup, idle, active); err != nil {
@@ -491,17 +493,18 @@ func MeasureConsumerDisk(ctx context.Context, dir string) (ConsumerDisk, error) 
 // does. A nil flushAt flushes in no round.
 func MeasureConsumerDiskWithFlushes(ctx context.Context, dir string, flushAt func(round int) bool) (_ ConsumerDisk, err error) {
 	s, closeNode, err := openScaleNode(ctx, dir, 1,
-		"CREATE STREAM disk_w (retention = 'WORKQUEUE')",
-		"CREATE CONSUMER disk_wc ON disk_w (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
-		"CREATE STREAM disk_l (max_age = '1 second')",
-		"CREATE CONSUMER disk_lc ON disk_l (start_at = 'EARLIEST', max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
+		createTenantType,
+		"CREATE STREAM disk_w "+loadEventColumns+" WITH (max_age = '1 second')",
+		"CREATE CONSUMER disk_wc ON disk_w WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
+		"CREATE STREAM disk_l "+loadEventColumns+" WITH (max_age = '1 second')",
+		"CREATE CONSUMER disk_lc ON disk_l START AT EARLIEST WITH (max_inflight_per_tenant = 1000, dead_letter_max_age = '1 second')",
 	)
 	if err != nil {
 		return ConsumerDisk{}, err
 	}
 	defer func() { err = errors.Join(err, closeNode()) }()
 	compacted := testport.SceneCount(SceneStreamSegmentCompacted)
-	tenants := []string{"", scaleTenant("disk", 0)}
+	tenants := []string{scaleTenant("disk", 0), scaleTenant("disk", 1)}
 	var d ConsumerDisk
 	for round := range diskRounds {
 		for _, stream := range []string{"disk_w", "disk_l"} {

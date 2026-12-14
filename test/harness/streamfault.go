@@ -38,7 +38,7 @@ const (
 )
 
 // streamFlipValue is a unique ASCII marker embedded in an event emitted to
-// ev_keep when a server life sets streamSeed, so flipStreamValue can locate
+// ev_gkeep when a server life sets streamSeed, so flipStreamValue can locate
 // and flip one payload bit in-place after startup without corrupting framing.
 const streamFlipValue = "the payload of the event that a changed bit of a segment of the stream store reaches"
 
@@ -50,15 +50,39 @@ const streamSeedMarker = finalMarkers - 1024
 // trigger batch after driveCompactStreamConsumer.
 const streamCompactCheckpointMarker = finalMarkers - 1023
 
+// The tenants of the events of the first segment of cwWorkStream in the
+// load of the compaction (newCrashTxLoad): compactTenant has one of its
+// three events, and compactTruncatedTenant, on the same shard, two, which
+// streamCompactTruncateOp deletes before the drive of the compaction, so
+// that the segment drops below 50% live.
+const compactTenant = "compact-a"
+
+// compactTruncatedTenant returns the tenant of the events of the first
+// segment of cwWorkStream that streamCompactTruncateOp deletes.
+func compactTruncatedTenant() string { return tenantOnShardOf(compactTenant, "compact-b") }
+
+// streamCompactTruncateMarker is a reserved marker used by
+// streamCompactTruncateOp.
+const streamCompactTruncateMarker = finalMarkers - 2048
+
+// streamCompactTruncateOp returns the batch of compactTruncatedTenant that
+// truncates cwWorkStream, so that the first segment of the Stream on the
+// shard of compactTenant keeps one live record of three.
+func streamCompactTruncateOp() txOp {
+	tn := compactTruncatedTenant()
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: []Step{{SQL: "TRUNCATE STREAM " + cwWorkStream}, markerStepIn(tn, streamCompactTruncateMarker)}}
+}
+
 // streamSeedOp returns a batch that emits one event carrying streamFlipValue
-// to keepStream so that a segment file holding it exists after workers finish.
+// to globalKeepStream so that a segment file holding it exists after workers
+// finish.
 func streamSeedOp() txOp {
 	payload := append([]byte(eventTag(streamSeedMarker, 0)), []byte(streamFlipValue)...)
 	return txOp{
 		method: MethodExecuteTx,
 		steps: []Step{
 			{
-				SQL:    "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2",
+				SQL:    "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)",
 				Params: []Value{StringValue(eventTypes[0]), BytesValue(payload)},
 			},
 			markerStep(streamSeedMarker),
@@ -202,16 +226,16 @@ type consumeMark struct {
 	done   int
 }
 
-// compactAcks is the number of the events of the first segment of
-// cwWorkStream that the drive of a compaction acknowledges. The segment holds
-// three events, and a segment fewer than half of whose records are live is
-// compactable.
+// compactAcks is the number of the deliveries of c_work that the drive of a
+// compaction acknowledges before it leaves one in process. A segment fewer
+// than half of whose records are live is compactable: the truncate of
+// streamCompactTruncateOp, which comes before the drive, makes the first
+// segment of cwWorkStream so.
 const compactAcks = 2
 
 // driveCompactStreamConsumer attaches to c_work via Consume, takes its
 // deliveries one credit at a time, and ACKs them until compactAcks ACKs
-// succeeded, so that segment 0 drops below 50% live (records=3, live=1). Then
-// it leaves the next delivery unacked in-flight. An ACK that the server
+// succeeded. Then it leaves the next delivery unacked in-flight. An ACK that the server
 // refuses, as it refuses the ACK of a delivery whose ack_wait passed, deletes
 // no event, and the event comes again. Every delivery and settlement is
 // recorded in rec. If the server disconnects or stops mid-way (e.g. under a
@@ -383,9 +407,9 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		done := markNow()
 		msg := res.GetMessage()
 		d := &DeliveryRecord{
-			Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: msg.GetType(), Tenant: msg.GetTenant().GetId(),
+			Receipt: msg.GetReceipt(), EventID: msg.GetEventId(), Seq: msg.GetSeq(), Type: deliveredType(msg), Tenant: msg.GetTenant().GetId(),
 			OrderingKey: msg.GetOrderingKey(), DeliverCount: msg.GetDeliverCount(), AckWaitMicros: msg.GetAckWait().AsDuration().Microseconds(),
-			Tag: payloadTag(msg.GetPayload()),
+			Tag: payloadTag(deliveredPayload(msg)),
 		}
 		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeDelivery, Consumer: cwWorkName, Conn: 1, Delivery: d})
 		marks = append(marks, consumeMark{invoke: inv, done: done})
@@ -480,7 +504,7 @@ func planServerStreamFlip(s Seed) []serverLife {
 }
 
 // planServerStreamReadFlip returns the lives of a run that flips one ASCII bit
-// inside a live event payload in ev_keep's .seg file after startup, verifying
+// inside a live event payload in ev_gkeep's .seg file after startup, verifying
 // ReadPosition checksum enforcement (data_corrupted) and clean restore.
 func planServerStreamReadFlip(s Seed) []serverLife {
 	r := s.Rand(StreamFaults)

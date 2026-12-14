@@ -250,7 +250,7 @@ func TestAlterAndRenameOfEventsKeepTheirUsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := catalog.NewConsumer(30, "public", "ev")
-	c.ID, c.Filter, c.StartAt, c.MaxInflightPerTenant = 40, "#", catalog.StartLatest, 16
+	c.ID, c.StartAt, c.MaxInflightPerTenant = 40, catalog.StartLatest, 16
 	c.AckWaitMicros, c.MaxDeliver, c.RetryDelayMinMicros, c.RetryDelayMaxMicros = 30_000_000, 20, 1_000_000, 300_000_000
 	if err := CreateConsumer(tx, catalog.PublicID, "public", "w", c); err != nil {
 		t.Fatal(err)

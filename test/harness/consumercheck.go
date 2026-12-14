@@ -430,7 +430,7 @@ func dlqSelectionOf(where, limit syntax.Expr) dlqSel {
 			return dlqSel{}
 		}
 		sel.field, sel.value = col.Parts[0].Name, lit.Text
-		if sel.field != "type" && sel.field != "dead_letter_reason" {
+		if sel.field != "type" && sel.field != "_dead_letter_reason" {
 			return dlqSel{}
 		}
 	}
@@ -448,13 +448,13 @@ func dlqSelectionOf(where, limit syntax.Expr) dlqSel {
 	return sel
 }
 
-// matches reports whether the event d of a DLQ matches the condition of the
-// selection.
-func (sel dlqSel) matches(d keyspace.ConsumerDeadLetter) bool {
+// matches reports whether the event d of a DLQ, of the type typ, matches the
+// condition of the selection.
+func (sel dlqSel) matches(d keyspace.ConsumerDeadLetter, typ string) bool {
 	switch sel.field {
 	case "type":
-		return d.Event.Type == sel.value
-	case "dead_letter_reason":
+		return typ == sel.value
+	case "_dead_letter_reason":
 		return deadLetterReasonName(d.Reason) == sel.value
 	}
 	return true
@@ -1289,7 +1289,7 @@ func (c *txChecker) seekGives(lsn logentry.LSN, g cgroup, k seekAt, inDLQ func(c
 		if uint64(ce.stream) != uint64(d.Stream) || e.HasTenant != has || e.Tenant != tn || !ce.heldIn(lsn, lsn) {
 			continue
 		}
-		if !catalog.MatchTopic(d.Filter, e.Type) || !k.takes(keyspace.ConsumerEvent{VisibleAt: e.VisibleAt, Seq: e.Seq}, ce.heldAt) || inDLQ(g, id) {
+		if !k.takes(keyspace.ConsumerEvent{VisibleAt: e.VisibleAt, Seq: e.Seq}, ce.heldAt) || inDLQ(g, id) {
 			continue
 		}
 		owed.ids[id] = true
@@ -1545,6 +1545,17 @@ func (c *txChecker) checkRedrivePlaces(s *cshard, g cgroup, moved []cval, at str
 	}
 }
 
+// eventTypeOf returns the type of the event id that a committed entry
+// appended to a Stream, or "" for an event that no entry appended.
+func (c *txChecker) eventTypeOf(id [16]byte) string {
+	ce := c.streams.byID[id]
+	if ce == nil {
+		return ""
+	}
+	typ, _ := eventText(ce.event)
+	return typ
+}
+
 // checkDLQSelection checks that the REDRIVE or the delete d, which at
 // describes, took the events moved from the DLQ of its tenant on the shard
 // s that its selection selects: each moved event matches its condition, no
@@ -1558,7 +1569,7 @@ func (c *txChecker) checkDLQSelection(s *cshard, d dlqStmt, moved []cval, at str
 	var last *cval
 	for k := range moved {
 		v := &moved[k]
-		if !d.sel.matches(v.dlq) {
+		if !d.sel.matches(v.dlq, c.eventTypeOf(v.id)) {
 			c.add("TX-3", "%s takes the event %s, which its WHERE does not select", at, c.eventTagOf(v.id))
 		}
 		if last == nil || compareDeadLetters(v, last) > 0 {
@@ -1572,7 +1583,7 @@ func (c *txChecker) checkDLQSelection(s *cshard, d dlqStmt, moved []cval, at str
 	full := d.sel.limit > 0 && uint64(len(moved)) >= d.sel.limit
 	for _, id := range slices.SortedFunc(maps.Keys(st.dlq), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) }) {
 		v := st.dlq[id]
-		if !d.sel.matches(v.dlq) || full && compareDeadLetters(v, last) > 0 {
+		if !d.sel.matches(v.dlq, c.eventTypeOf(v.id)) || full && compareDeadLetters(v, last) > 0 {
 			continue
 		}
 		c.add("TX-3", "%s leaves the event %s in the DLQ, which it selects", at, c.eventTagOf(id))
@@ -2047,7 +2058,8 @@ func (c *txChecker) checkDeliveries() {
 			}
 		}
 		differs("sequence number", d.Seq, e.Seq)
-		differs("type", d.Type, e.Type)
+		typ, _ := eventText(e)
+		differs("type", d.Type, typ)
 		differs("tenant", d.Tenant, e.Tenant)
 		differs("ordering key", d.OrderingKey, e.OrderingKey)
 		differs("tag of the payload", d.Tag, ce.tag())
@@ -2161,9 +2173,14 @@ func (c *txChecker) checkConsumerReads() {
 // Consumer by its name.
 func readConsumerEvents(res StepResult, name string, ids map[string]uint64) (map[cevent]int, error) {
 	col := func(n string) int { return slices.IndexFunc(res.Columns, func(c Column) bool { return c.Name == n }) }
-	idCol, nameCol := col("event_id"), col("consumer_name")
+	// A read of a DLQ has the system column _event_id, and system.inflight
+	// the column event_id.
+	idCol, nameCol := col("_event_id"), col("consumer_name")
+	if name == "" {
+		idCol = col("event_id")
+	}
 	if idCol < 0 || name == "" && nameCol < 0 {
-		return nil, fmt.Errorf("the result has no column event_id or consumer_name")
+		return nil, fmt.Errorf("the result has no column of the event ID or consumer_name")
 	}
 	out := map[cevent]int{}
 	for _, row := range res.Rows {

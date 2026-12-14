@@ -76,8 +76,8 @@ func TestExtendServesGRPCAndHTTP(t *testing.T) {
 				t.Errorf("stop server: %v", err)
 			}
 		}()
-		mustCatalogTx(t, env.client, "CREATE STREAM s", "CREATE CONSUMER c ON s")
-		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "EMIT INTO s TYPE 'e' PAYLOAD X'01'"}}})
+		mustCatalogTx(t, env.client, "CREATE STREAM s (kind STRING, payload BYTES)", "CREATE CONSUMER c ON s")
+		mustExecTx(t, env.client, &osmiav1.ExecuteTxRequest{Steps: []*osmiav1.SqlStep{{Sql: "EMIT INTO s (kind, payload) VALUES ('e', X'01')"}}})
 		msg, stream := consumeOne(t, env, "c", nil)
 		defer func() { _ = stream.Close() }()
 

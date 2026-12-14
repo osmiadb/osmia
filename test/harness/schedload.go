@@ -40,7 +40,7 @@ import (
 //   - a batch that emits an event with a name, with ON CONFLICT REJECT or
 //     IGNORE, or without ON CONFLICT,
 //   - a Query that reads the scheduled events with scheduled_events(), on
-//     one page, or a page at a time of its tenant or of no tenant, or that
+//     one page, or a page at a time of its tenant, or that
 //     reads the visible events.
 //
 // A name is one of eventNames, or a name of its own of a Transaction that
@@ -57,7 +57,7 @@ import (
 // result of an EMIT with RETURNING.
 //
 // The setup emits an event with the first name to the Stream of the
-// scheduled events, for no tenant and for each tenant (setupEvents). Before
+// scheduled events, for each tenant (setupEvents). Before
 // its other requests, worker 0 sends the requests of schedSetupOps, which
 // meet the defects of the scheduled events. In about one load in
 // dropOneIn, in the second half of the requests of a worker, the load drops
@@ -109,13 +109,13 @@ type visibility struct {
 	// name, or 0 for none.
 	name     string
 	conflict syntax.EmitConflict
-	// receipt says RETURNING receipt, and committed RETURNING seq,
-	// emitted_at, visible_at, receipt: the columns that the commit gives,
+	// receipt says RETURNING _receipt, and committed RETURNING _seq,
+	// _emitted_at, _visible_at, _receipt: the columns that the commit gives,
 	// which only a batch and CommitTx.steps return.
 	receipt, committed bool
 }
 
-// clause writes the clauses of the visibility of an EMIT after its PAYLOAD,
+// clause writes the clauses of the visibility of an EMIT after its HEADERS,
 // and their parameters. at is the index of the parameter that the client
 // sets at the send, and ok says that there is one.
 func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bool) {
@@ -147,7 +147,7 @@ func (v visibility) clause(sql *strings.Builder, params *[]Value) (at int, ok bo
 	case v.committed:
 		sql.WriteString(" RETURNING " + committedReturning)
 	case v.receipt:
-		sql.WriteString(" RETURNING receipt")
+		sql.WriteString(" RETURNING _receipt")
 	}
 	return at, ok
 }
@@ -169,7 +169,7 @@ func (v visibility) structured(em *Emit) {
 
 // committedReturning is the RETURNING of an EMIT of the columns that the
 // commit gives the event, and of its receipt.
-const committedReturning = "seq, emitted_at, visible_at, receipt"
+const committedReturning = "_seq, _emitted_at, _visible_at, _receipt"
 
 // paramPlace is a parameter of a statement of a request.
 type paramPlace struct{ step, param int }
@@ -239,7 +239,7 @@ func (k receiptKeeper) keep(p txOp, res *Response) {
 		}
 	}
 	for _, r := range res.Results {
-		col := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "receipt" })
+		col := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "_receipt" })
 		if col < 0 {
 			continue
 		}
@@ -266,12 +266,12 @@ const (
 	soonAfter  = 5 * time.Millisecond
 )
 
-// pastTime and futureTime are the times of VISIBLE AT far in the past and far
-// in the future.
-var (
-	pastTime   = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
-	futureTime = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-)
+// pastTime is the time of VISIBLE AT far in the past, and farAfter the
+// period of VISIBLE AFTER far in the future, within the 365 days that
+// VISIBLE AFTER takes.
+var pastTime = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+const farAfter = 300 * 24 * time.Hour
 
 // schedVisibility returns the visibility of an event without a name, with
 // the random numbers of rng.
@@ -284,7 +284,7 @@ func schedVisibility(rng *rand.Rand) visibility {
 	case k < 60:
 		return visibility{kind: visAfter, after: -time.Duration(rng.IntN(2)) * time.Second}
 	case k < 70:
-		return visibility{kind: visAt, at: futureTime.Add(time.Duration(rng.IntN(1000)) * time.Second)}
+		return visibility{kind: visAfter, after: farAfter + time.Duration(rng.IntN(1000))*time.Second}
 	case k < 75:
 		return visibility{kind: visAt, at: pastTime}
 	}
@@ -304,7 +304,7 @@ func namedVisibility(rng *rand.Rand) visibility {
 	v := visibility{kind: visAfter, after: time.Hour}
 	switch k := rng.IntN(100); {
 	case k < 30:
-		v = visibility{kind: visAt, at: futureTime.Add(time.Duration(rng.IntN(1000)) * time.Second)}
+		v = visibility{kind: visAfter, after: farAfter + time.Duration(rng.IntN(1000))*time.Second}
 	case k < 40:
 		v = visibility{kind: visAt, at: pastTime}
 	}
@@ -332,10 +332,7 @@ func (p *planner) schedEvents(rng *rand.Rand, tn string, n int, batch bool, vis 
 // schedOp returns requests on the scheduled events, with the random numbers
 // of rng.
 func (p *planner) schedOp(rng *rand.Rand) []txOp {
-	tn := ""
-	if rng.IntN(2) == 0 {
-		tn = p.tenants[rng.IntN(len(p.tenants))]
-	}
+	tn := p.tenants[rng.IntN(len(p.tenants))]
 	switch k := rng.IntN(100); {
 	case k < 30:
 		return []txOp{p.schedEmitOp(rng, tn, rng.IntN(3) == 0, schedVisibility)}
@@ -362,10 +359,10 @@ func (p *planner) schedOp(rng *rand.Rand) []txOp {
 	case k < 92:
 		return []txOp{p.scheduledReadOp(rng, tn)}
 	}
-	return []txOp{{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + schedStream + " ORDER BY seq"}}}}
+	return []txOp{{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + schedStream + " ORDER BY _seq"}}}}
 }
 
-// schedEmitOp returns a batch with the tenant ID tn, or with none, that emits
+// schedEmitOp returns a batch with the tenant ID tn, that emits
 // scheduled events with the visibilities that vis gives, sometimes with rows
 // of a table. It goes as a batch or as a Transaction, unless it has a
 // structured EmitMutation, which only a batch has. With keep, the client
@@ -392,14 +389,14 @@ func (p *planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 	return op
 }
 
-// cancelKeptOp returns a batch with the tenant ID tn, or with none, that
+// cancelKeptOp returns a batch with the tenant ID tn, that
 // cancels the event of a receipt that the client kept.
 func (p *planner) cancelKeptOp(tn string) txOp {
 	steps := p.markedIn(tn, []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{NullValue()}}})
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: steps, sched: &schedFill{cancel: &paramPlace{}}}
 }
 
-// emitCancelOp returns a Transaction with the tenant ID tn, or with none,
+// emitCancelOp returns a Transaction with the tenant ID tn,
 // that emits an event with the visibility vis and RETURNING receipt, and
 // then cancels it with the receipt, in the same transaction. An event that
 // is visible at the commit has a receipt that is not valid then, so the
@@ -420,7 +417,7 @@ func (p *planner) emitCancelOp(rng *rand.Rand, tn string, vis visibility) txOp {
 	}}
 }
 
-// emitCommitOp returns a Transaction with the tenant ID tn, or with none,
+// emitCommitOp returns a Transaction with the tenant ID tn,
 // that sometimes writes rows of a table, and emits an event with a
 // visibility of schedVisibility and RETURNING seq, emitted_at, visible_at,
 // and receipt, in CommitTx.steps with its marker: an interactive statement
@@ -439,7 +436,7 @@ func (p *planner) emitCommitOp(rng *rand.Rand, tn string) txOp {
 	return txOp{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), sched: &schedFill{soon: soon}, commitSteps: 2, commitOnly: true}
 }
 
-// renameOp returns a Transaction with the tenant ID tn, or with none, that
+// renameOp returns a Transaction with the tenant ID tn, that
 // emits an event with a name of its own that stays scheduled, with ON
 // CONFLICT IGNORE and RETURNING receipt, and then in CommitTx.steps cancels
 // it with the receipt and emits another event with the same name, with ON
@@ -453,7 +450,7 @@ func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
 	for k := range events {
 		vis := visibility{kind: visAfter, after: time.Hour}
 		if rng.IntN(2) == 0 {
-			vis = visibility{kind: visAt, at: futureTime.Add(time.Duration(rng.IntN(1000)) * time.Second)}
+			vis = visibility{kind: visAfter, after: farAfter + time.Duration(rng.IntN(1000))*time.Second}
 		}
 		vis.name, vis.conflict = name, syntax.ConflictIgnore
 		vis.receipt, vis.committed = k == 0, k == 1
@@ -469,18 +466,13 @@ func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
 	}}
 }
 
-// readCancelOp returns a Transaction with the tenant ID tn, or with none,
-// that reads the receipt of the next scheduled event without a name of its
-// tenant, or of no tenant, and cancels it. It ends with RollbackTx when it
-// reads none.
+// readCancelOp returns a Transaction with the tenant ID tn that reads the
+// receipt of the next scheduled event without a name of its tenant, and
+// cancels it. It ends with RollbackTx when it reads none.
 func (p *planner) readCancelOp(tn string) txOp {
 	p.markers++
 	marker := markerStepIn(tn, p.markers)
-	where := " WHERE name IS NULL"
-	if tn == "" {
-		where += " AND tenant IS NULL"
-	}
-	read := Step{SQL: "SELECT receipt FROM scheduled_events(" + schedStream + ")" + where + " ORDER BY visible_at LIMIT 1"}
+	read := Step{SQL: "SELECT _receipt FROM scheduled_events(" + schedStream + ") WHERE _name IS NULL ORDER BY _visible_at LIMIT 1"}
 	return txOp{method: MethodTransaction, tenant: tn, steps: []Step{read}, decide: func(res []StepResult) ([]Step, bool) {
 		r, ok := firstReceipt(res)
 		if !ok {
@@ -496,28 +488,24 @@ func firstReceipt(res []StepResult) (string, bool) {
 		return "", false
 	}
 	r := res[len(res)-1]
-	col := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "receipt" })
+	col := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "_receipt" })
 	if col < 0 || len(r.Rows) == 0 || r.Rows[0][col].String == nil {
 		return "", false
 	}
 	return *r.Rows[0][col].String, true
 }
 
-// scheduledReadOp returns a Query with the tenant ID tn, or with none, of
-// the scheduled events of the Stream of the scheduled events: all of them,
-// in the order of visible_at or in no order, or a page at a time.
+// scheduledReadOp returns a Query with the tenant ID tn of the scheduled
+// events of the Stream of the scheduled events: all of them, in the order of
+// _visible_at or in no order, or a page at a time.
 func (p *planner) scheduledReadOp(rng *rand.Rand, tn string) txOp {
 	step := Step{SQL: scheduledRead}
 	op := txOp{method: MethodQuery, tenant: tn, steps: []Step{step}}
 	switch rng.IntN(3) {
 	case 0:
-		op.steps[0].SQL += " ORDER BY visible_at"
+		op.steps[0].SQL += " ORDER BY _visible_at"
 	case 1:
-		// A page of the events of every tenant would read every shard.
-		if tn == "" {
-			op.steps[0].SQL += " WHERE tenant IS NULL"
-		}
-		op.steps[0].SQL += " ORDER BY visible_at"
+		op.steps[0].SQL += " ORDER BY _visible_at"
 		op.steps[0].PageSize = uint32(1 + rng.IntN(3))
 		op.pageWalk = &pageWalk{maxPages: 4}
 	}
@@ -525,7 +513,8 @@ func (p *planner) scheduledReadOp(rng *rand.Rand, tn string) txOp {
 }
 
 // schedSetupOps returns the requests on the scheduled events that worker 0
-// sends before its other requests, without a tenant ID. They meet each
+// sends before its other requests, with the first tenant of the load. They
+// meet each
 // defect of the scheduled events in each run on a server:
 //
 //   - an EMIT with the first name, with ON CONFLICT IGNORE, while the event
@@ -541,16 +530,17 @@ func (p *planner) scheduledReadOp(rng *rand.Rand, tn string) txOp {
 //     of the columns that the commit gives, and one that cancels an event
 //     with a name and emits another with the same name in CommitTx.steps.
 func (p *planner) schedSetupOps(rng *rand.Rand) []txOp {
-	events := p.events(rng, "", 1, false)
+	tn := p.tenants[0]
+	events := p.events(rng, tn, 1, false)
 	events[0].stream, events[0].structured = schedStream, false
 	events[0].vis = visibility{kind: visAfter, after: time.Hour, name: eventNames[0], conflict: syntax.ConflictIgnore}
-	steps, _ := p.emitSteps("", events)
+	steps, _ := p.emitSteps(tn, events)
 	return []txOp{
-		{method: MethodExecuteTx, steps: p.marked(steps)},
-		p.emitCancelOp(rng, "", visibility{kind: visAfter, after: time.Hour}),
-		p.emitCancelOp(rng, "", visibility{kind: visAt, at: pastTime}),
-		p.emitCommitOp(rng, ""),
-		p.renameOp(rng, ""),
+		{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps)},
+		p.emitCancelOp(rng, tn, visibility{kind: visAfter, after: time.Hour}),
+		p.emitCancelOp(rng, tn, visibility{kind: visAt, at: pastTime}),
+		p.emitCommitOp(rng, tn),
+		p.renameOp(rng, tn),
 	}
 }
 
@@ -572,7 +562,7 @@ func (p *planner) addSchedOps(rng *rand.Rand, l *txLoad) {
 		return
 	}
 	spec, _ := streamSpecOf(schedStream)
-	create := "CREATE STREAM " + schedStream + " (" + spec.settings + ")"
+	create := spec.create()
 	half := func(w *txWorker) int { return len(w.ops)/2 + rng.IntN(len(w.ops)/2+1) }
 	w = &l.workers[rng.IntN(len(l.workers))]
 	if rng.IntN(2) == 0 {

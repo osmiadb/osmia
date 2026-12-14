@@ -181,7 +181,8 @@ message IncomingTableLink {
 // StreamDescriptor is the definition of a Stream. A limit that the Stream
 // does not have has its has_ field false and its value 0.
 message StreamDescriptor {
-  StreamRetention retention = 1;
+  reserved 1;
+  reserved "retention";
   // The longest time that the Stream keeps an event after it became
   // visible, in microseconds. It is at least 1 second.
   bool has_max_age = 2;
@@ -263,8 +264,7 @@ message QueueDescriptor {
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
 // Stream: a DROP of the Stream finds its Consumers by it, also those in
-// another namespace, and a CREATE CONSUMER on a 'WORKQUEUE' Stream compares
-// the filter of the new Consumer with their filters.
+// another namespace.
 message AttachedConsumer {
   uint64 consumer_id = 1;
   // The namespace of the Consumer, by its ID and by its name, and the name
@@ -272,8 +272,9 @@ message AttachedConsumer {
   uint64 namespace_id = 2;
   string schema_name = 3;
   string consumer_name = 4;
-  // The filter of the Consumer. It does not change after CREATE CONSUMER.
-  string filter = 5;
+
+  reserved 5;
+  reserved "filter";
 }
 
 // ConsumerDescriptor is the definition of a Consumer. A limit that the
@@ -284,8 +285,8 @@ message ConsumerDescriptor {
   uint64 stream_id = 1;
   string stream_schema = 2;
   string stream_name = 3;
-  // The pattern of the TYPEs of the events that the Consumer receives.
-  string filter = 4;
+  reserved 4;
+  reserved "filter";
   // Where the Consumer starts to receive the events. start_at_micros is the
   // time of CONSUMER_START_AT_TIME, in microseconds since the Unix epoch,
   // and 0 for another kind.
@@ -325,16 +326,6 @@ enum ConsumerStartAt {
   CONSUMER_START_AT_LATEST = 2;
   // The first event whose visible_at is at the time or after it.
   CONSUMER_START_AT_TIME = 3;
-}
-
-// StreamRetention is how a Stream keeps its events. A build that finds a
-// value that it does not know refuses the descriptor.
-enum StreamRetention {
-  STREAM_RETENTION_UNSPECIFIED = 0;
-  // The Stream keeps its events within its limits of time and size.
-  STREAM_RETENTION_LIMITS = 1;
-  // The Stream drops an event when it is consumed.
-  STREAM_RETENTION_WORKQUEUE = 2;
 }
 
 // StreamOnFull is what an EMIT does when a size limit of its Stream has no

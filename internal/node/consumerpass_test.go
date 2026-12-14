@@ -124,7 +124,7 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			clk, hooked := hookedClock()
 			n, ex := steppedNode(t, hooked)
-			def := consumerDef("#")
+			def := consumerDef()
 			stream, id := deliveryConsumer(t, n, def.AckWaitMicros, def.MaxDeliver, 1)
 			deliverOne(t, n, stream, id)
 			advance(t, clk, time.Duration(def.AckWaitMicros)*time.Microsecond)
@@ -180,11 +180,11 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			clk, hooked := hookedClock()
 			n, ex := steppedNode(t, hooked)
 			const consumers = 20
-			def := catalog.NewStream(0)
+			def := testStream()
 			def.ID = createStream(t, n, "jobs", *def)
 			var ids []uint64
 			for i := range consumers {
-				c := consumerDef("#")
+				c := consumerDef()
 				c.AckWaitMicros, c.MaxDeliver = 1_000_000+int64(i)*50_000, 1
 				ids = append(ids, uint64(createConsumer(t, n, "w"+string(rune('a'+i)), def, "jobs", c)))
 			}
@@ -335,9 +335,9 @@ func boundedQuiet(t *testing.T, ex *background.Executor) int {
 // Stream on the Global Shard. It returns the IDs of the Stream and the Consumer.
 func deliveryConsumer(t *testing.T, n *Node, ackWaitMicros int64, maxDeliver uint64, events int) (catalog.ObjectID, uint64) {
 	t.Helper()
-	def := catalog.NewStream(0)
+	def := testStream()
 	def.ID = createStream(t, n, "jobs", *def)
-	c := consumerDef("#")
+	c := consumerDef()
 	c.AckWaitMicros, c.MaxDeliver = ackWaitMicros, maxDeliver
 	id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 	emitEvents(t, n, def.ID, *def, "", events)

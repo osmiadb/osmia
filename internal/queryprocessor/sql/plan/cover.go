@@ -50,7 +50,9 @@ func cover(p Plan) {
 			roots = append(roots, p.Source)
 		}
 	case *Emit:
-		roots = append(roots, p.Source)
+		if p.Source != nil {
+			roots = append(roots, p.Source)
+		}
 	}
 	roots = append(roots, subqueries...)
 

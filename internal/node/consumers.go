@@ -20,7 +20,9 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -68,97 +70,30 @@ type consumerSet struct {
 	tenantTypes map[catalog.ObjectID]string
 }
 
-// setStream is a Stream of a consumerSet: its retention, its Consumers in
-// increasing order of their IDs, and the tree of their filters. The Stream
-// of a Queue has the Queue as its one Consumer, which takes every event.
+// setStream is a Stream of a consumerSet: its Consumers in increasing order
+// of their IDs, each of which takes every event of the Stream, and the
+// columns of its events. The Stream of a Queue has the Queue as its one
+// Consumer.
 type setStream struct {
-	workQueue bool
-	queue     bool
-	ids       []uint64
-	topics    topicTree
+	ids     []uint64
+	columns []catalog.Column
 }
 
 var _ adjudicator.ConsumerSet = (*consumerSet)(nil)
 
 func (s *consumerSet) Catalog() logentry.LSN { return s.catalog }
 
-func (s *consumerSet) Stream(id logentry.StreamID) (bool, []uint64, bool) {
+func (s *consumerSet) Stream(id logentry.StreamID) ([]uint64, bool) {
 	st, ok := s.streams[id]
 	if !ok {
-		return false, nil, false
+		return nil, false
 	}
-	return st.workQueue, st.ids, true
+	return st.ids, true
 }
 
 func (s *consumerSet) Consumer(id uint64) (adjudicator.Consumer, bool) {
 	c, ok := s.consumers[id]
 	return c, ok
-}
-
-func (s *consumerSet) Match(stream logentry.StreamID, typ string) []uint64 {
-	st, ok := s.streams[stream]
-	if !ok {
-		return nil
-	}
-	if st.queue {
-		return st.ids
-	}
-	return st.topics.match(typ)
-}
-
-// topicTree finds the filters that match a TYPE. A node of the tree is a
-// word of a TYPE, and a filter hangs at the node of its first segments that
-// are words, before its first '*' or '#'. The filters that can match a
-// TYPE hang on the path of its first segments, so match visits that path
-// alone, and checks each filter there with catalog.MatchTopic, the one rule
-// of the matching.
-type topicTree struct {
-	filters []topicFilter
-	next    map[string]*topicTree
-}
-
-type topicFilter struct {
-	id     uint64
-	filter string
-}
-
-func (t *topicTree) add(id uint64, filter string) {
-	node := t
-	for _, seg := range strings.Split(filter, ".") {
-		if seg == "*" || seg == "#" {
-			break
-		}
-		if node.next == nil {
-			node.next = map[string]*topicTree{}
-		}
-		child, ok := node.next[seg]
-		if !ok {
-			child = &topicTree{}
-			node.next[seg] = child
-		}
-		node = child
-	}
-	node.filters = append(node.filters, topicFilter{id: id, filter: filter})
-}
-
-// match returns the IDs of the filters that match typ, in increasing order.
-func (t *topicTree) match(typ string) []uint64 {
-	var out []uint64
-	node := t
-	segs := strings.Split(typ, ".")
-	for i := 0; node != nil; i++ {
-		for _, f := range node.filters {
-			if catalog.MatchTopic(f.filter, typ) {
-				out = append(out, f.id)
-			}
-		}
-		if i == len(segs) {
-			break
-		}
-		node = node.next[segs[i]]
-	}
-	slices.Sort(out)
-	return out
 }
 
 // buildConsumerSet returns the Consumers of the catalog of the state v.
@@ -174,7 +109,7 @@ func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
 	}
 	set := &consumerSet{catalog: v.CatalogVersion(), streams: map[logentry.StreamID]*setStream{}, consumers: map[uint64]adjudicator.Consumer{}, tenantTypes: tenantTypes}
 	for _, d := range defs {
-		st := &setStream{workQueue: d.def.Retention == catalog.RetentionWorkQueue}
+		st := &setStream{columns: d.def.Schema.Columns}
 		for _, a := range d.def.Consumers {
 			desc, found, err := get.Descriptor(a.ID)
 			if err != nil {
@@ -186,7 +121,6 @@ func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
 			}
 			set.consumers[uint64(a.ID)] = adjudicatorConsumer(c)
 			st.ids = append(st.ids, uint64(a.ID))
-			st.topics.add(uint64(a.ID), a.Filter)
 		}
 		set.streams[logentry.StreamID(d.def.ID)] = st
 	}
@@ -197,7 +131,7 @@ func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
 	for _, q := range queues {
 		id := uint64(q.def.ID)
 		set.consumers[id] = adjudicatorQueue(q.def, q.schema+"."+q.name)
-		set.streams[logentry.StreamID(id)] = &setStream{queue: true, ids: []uint64{id}}
+		set.streams[logentry.StreamID(id)] = &setStream{ids: []uint64{id}, columns: q.def.Schema.Columns}
 	}
 	return set, nil
 }
@@ -508,7 +442,6 @@ type Delivered struct {
 	EventID   [16]byte
 	Seq       uint64
 	EmittedAt time.Time
-	Type      string
 	// HasTenant is true for an event of a tenant: of the tenant type
 	// TenantTypeID, whose name with its namespace is TenantType, and the
 	// tenant ID Tenant. TenantType is empty when the catalog no longer has
@@ -517,10 +450,23 @@ type Delivered struct {
 	TenantTypeID uint64
 	TenantType   string
 	Tenant       string
+	// DeliverCount counts the deliveries of the event without the
+	// deliveries after a DEFER, DeferCount its DEFERs, and RedriveCount the
+	// times that the event came back from the DLQ.
 	DeliverCount uint64
+	DeferCount   uint64
 	RedriveCount uint64
 	Headers      []logentry.StreamHeader
-	Payload      []byte
+	// Columns are the columns of the events of the Stream or the Queue at
+	// the catalog version of the delivery, in the order of their
+	// definition, and Values the values of the event in them. A column that
+	// ALTER added after the event was written has the value that ADD
+	// COLUMN gave to the events before it.
+	Columns []catalog.Column
+	Values  []types.Value
+	// CausedBy are the event IDs of the deliveries that the transaction of
+	// the event settled.
+	CausedBy [][16]byte
 	// OrderingKey is the ordering key of the event, or empty when it has
 	// none.
 	OrderingKey string
@@ -1019,10 +965,20 @@ func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) 
 		if err != nil {
 			return false, errors.Join(err, v.Close())
 		}
+		var cols []catalog.Column
+		if st, ok := set.streams[d.Stream]; ok {
+			cols = st.columns
+		}
+		values := make([]types.Value, len(cols))
+		if err := access.DecodeEventColumnsInto(cols, nil, ev.Payload, values); err != nil {
+			return false, errors.Join(fmt.Errorf("the event %d of the stream %d: %w", d.Seq, d.Stream, err), v.Close())
+		}
 		out = append(out, Delivered{
-			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: time.UnixMicro(d.EmittedAt).UTC(), Type: d.Type,
-			HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, TenantType: typeName, Tenant: d.Tenant, DeliverCount: d.DeliverCount, RedriveCount: d.RedriveCount,
-			Headers: ev.Headers, Payload: ev.Payload, OrderingKey: d.OrderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
+			Receipt: d.Receipt, EventID: d.EventID, Seq: d.Seq, EmittedAt: time.UnixMicro(d.EmittedAt).UTC(),
+			HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, TenantType: typeName, Tenant: d.Tenant,
+			DeliverCount: d.DeliverCount, DeferCount: d.DeferCount, RedriveCount: d.RedriveCount,
+			Headers: ev.Headers, Columns: cols, Values: values, CausedBy: ev.CausedBy,
+			OrderingKey: d.OrderingKey, AckWait: time.Duration(d.AckWaitMicros) * time.Microsecond,
 		})
 	}
 	if err := v.Close(); err != nil {
@@ -1270,7 +1226,6 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 	}
 	for _, id := range slices.Sorted(maps.Keys(set.consumers)) {
 		c := set.consumers[id]
-		workQueue, _, _ := set.Stream(c.Stream)
 		meta, found, err := consumerMeta(v, id)
 		if err != nil {
 			return false, err
@@ -1279,7 +1234,7 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		if err != nil {
 			return false, err
 		}
-		if w := (passWork{backfillWork, id}); !p.finished(w) && (seeking || ((workQueue || c.Start != adjudicator.ConsumerStartLatest) && (!found || !meta.BackfillDone))) {
+		if w := (passWork{backfillWork, id}); !p.finished(w) && (seeking || (c.Start != adjudicator.ConsumerStartLatest && (!found || !meta.BackfillDone))) {
 			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerBackfill{Stream: c.Stream, Consumer: id}, w)
 		}
 		if !found {

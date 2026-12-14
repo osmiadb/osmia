@@ -1280,9 +1280,9 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		if slices.Contains(slices.Collect(maps.Values(ch.typeNames)), id) {
 			continue
 		}
-		// Creating, altering, or dropping a table that references a nominal
-		// type updates that nominal type's Users list.
-		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 {
+		// Creating, altering, or dropping a table or a Stream that
+		// references a nominal type updates that nominal type's Users list.
+		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 && len(b.createdStreams) == 0 && len(b.droppedStreams) == 0 {
 			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
 			continue
 		}

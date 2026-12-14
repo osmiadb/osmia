@@ -78,59 +78,6 @@ func (ConsumerStartAt) EnumDescriptor() ([]byte, []int) {
 	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{0}
 }
 
-// StreamRetention is how a Stream keeps its events. A build that finds a
-// value that it does not know refuses the descriptor.
-type StreamRetention int32
-
-const (
-	StreamRetention_STREAM_RETENTION_UNSPECIFIED StreamRetention = 0
-	// The Stream keeps its events within its limits of time and size.
-	StreamRetention_STREAM_RETENTION_LIMITS StreamRetention = 1
-	// The Stream drops an event when it is consumed.
-	StreamRetention_STREAM_RETENTION_WORKQUEUE StreamRetention = 2
-)
-
-// Enum value maps for StreamRetention.
-var (
-	StreamRetention_name = map[int32]string{
-		0: "STREAM_RETENTION_UNSPECIFIED",
-		1: "STREAM_RETENTION_LIMITS",
-		2: "STREAM_RETENTION_WORKQUEUE",
-	}
-	StreamRetention_value = map[string]int32{
-		"STREAM_RETENTION_UNSPECIFIED": 0,
-		"STREAM_RETENTION_LIMITS":      1,
-		"STREAM_RETENTION_WORKQUEUE":   2,
-	}
-)
-
-func (x StreamRetention) Enum() *StreamRetention {
-	p := new(StreamRetention)
-	*p = x
-	return p
-}
-
-func (x StreamRetention) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (StreamRetention) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[1].Descriptor()
-}
-
-func (StreamRetention) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[1]
-}
-
-func (x StreamRetention) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use StreamRetention.Descriptor instead.
-func (StreamRetention) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{1}
-}
-
 // StreamOnFull is what an EMIT does when a size limit of its Stream has no
 // room for its event. A build that finds a value that it does not know
 // refuses the descriptor.
@@ -169,11 +116,11 @@ func (x StreamOnFull) String() string {
 }
 
 func (StreamOnFull) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[2].Descriptor()
+	return file_internal_v1_catalog_proto_enumTypes[1].Descriptor()
 }
 
 func (StreamOnFull) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[2]
+	return &file_internal_v1_catalog_proto_enumTypes[1]
 }
 
 func (x StreamOnFull) Number() protoreflect.EnumNumber {
@@ -182,7 +129,7 @@ func (x StreamOnFull) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use StreamOnFull.Descriptor instead.
 func (StreamOnFull) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{2}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{1}
 }
 
 // TypeKind is a type without its arguments and without Nullable. A build
@@ -262,11 +209,11 @@ func (x TypeKind) String() string {
 }
 
 func (TypeKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[3].Descriptor()
+	return file_internal_v1_catalog_proto_enumTypes[2].Descriptor()
 }
 
 func (TypeKind) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[3]
+	return &file_internal_v1_catalog_proto_enumTypes[2]
 }
 
 func (x TypeKind) Number() protoreflect.EnumNumber {
@@ -275,7 +222,7 @@ func (x TypeKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TypeKind.Descriptor instead.
 func (TypeKind) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{3}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{2}
 }
 
 // ObjectKind is the kind of an object that has a name. A build that finds a
@@ -325,11 +272,11 @@ func (x ObjectKind) String() string {
 }
 
 func (ObjectKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_internal_v1_catalog_proto_enumTypes[4].Descriptor()
+	return file_internal_v1_catalog_proto_enumTypes[3].Descriptor()
 }
 
 func (ObjectKind) Type() protoreflect.EnumType {
-	return &file_internal_v1_catalog_proto_enumTypes[4]
+	return &file_internal_v1_catalog_proto_enumTypes[3]
 }
 
 func (x ObjectKind) Number() protoreflect.EnumNumber {
@@ -338,7 +285,7 @@ func (x ObjectKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ObjectKind.Descriptor instead.
 func (ObjectKind) EnumDescriptor() ([]byte, []int) {
-	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{4}
+	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{3}
 }
 
 // Descriptor is the value of a descriptor key: the definition of one object.
@@ -1092,8 +1039,7 @@ func (x *IncomingTableLink) GetEnforced() bool {
 // StreamDescriptor is the definition of a Stream. A limit that the Stream
 // does not have has its has_ field false and its value 0.
 type StreamDescriptor struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	Retention StreamRetention        `protobuf:"varint,1,opt,name=retention,proto3,enum=internal.v1.StreamRetention" json:"retention,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
 	// The longest time that the Stream keeps an event after it became
 	// visible, in microseconds. It is at least 1 second.
 	HasMaxAge    bool  `protobuf:"varint,2,opt,name=has_max_age,json=hasMaxAge,proto3" json:"has_max_age,omitempty"`
@@ -1150,13 +1096,6 @@ func (x *StreamDescriptor) ProtoReflect() protoreflect.Message {
 // Deprecated: Use StreamDescriptor.ProtoReflect.Descriptor instead.
 func (*StreamDescriptor) Descriptor() ([]byte, []int) {
 	return file_internal_v1_catalog_proto_rawDescGZIP(), []int{7}
-}
-
-func (x *StreamDescriptor) GetRetention() StreamRetention {
-	if x != nil {
-		return x.Retention
-	}
-	return StreamRetention_STREAM_RETENTION_UNSPECIFIED
 }
 
 func (x *StreamDescriptor) GetHasMaxAge() bool {
@@ -1511,18 +1450,15 @@ func (x *QueueDescriptor) GetDeadLetterMaxSizeBytes() uint64 {
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
 // Stream: a DROP of the Stream finds its Consumers by it, also those in
-// another namespace, and a CREATE CONSUMER on a 'WORKQUEUE' Stream compares
-// the filter of the new Consumer with their filters.
+// another namespace.
 type AttachedConsumer struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	ConsumerId uint64                 `protobuf:"varint,1,opt,name=consumer_id,json=consumerId,proto3" json:"consumer_id,omitempty"`
 	// The namespace of the Consumer, by its ID and by its name, and the name
 	// of the Consumer in it.
-	NamespaceId  uint64 `protobuf:"varint,2,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
-	SchemaName   string `protobuf:"bytes,3,opt,name=schema_name,json=schemaName,proto3" json:"schema_name,omitempty"`
-	ConsumerName string `protobuf:"bytes,4,opt,name=consumer_name,json=consumerName,proto3" json:"consumer_name,omitempty"`
-	// The filter of the Consumer. It does not change after CREATE CONSUMER.
-	Filter        string `protobuf:"bytes,5,opt,name=filter,proto3" json:"filter,omitempty"`
+	NamespaceId   uint64 `protobuf:"varint,2,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	SchemaName    string `protobuf:"bytes,3,opt,name=schema_name,json=schemaName,proto3" json:"schema_name,omitempty"`
+	ConsumerName  string `protobuf:"bytes,4,opt,name=consumer_name,json=consumerName,proto3" json:"consumer_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1585,13 +1521,6 @@ func (x *AttachedConsumer) GetConsumerName() string {
 	return ""
 }
 
-func (x *AttachedConsumer) GetFilter() string {
-	if x != nil {
-		return x.Filter
-	}
-	return ""
-}
-
 // ConsumerDescriptor is the definition of a Consumer. A limit that the
 // Consumer does not have has its has_ field false and its value 0.
 type ConsumerDescriptor struct {
@@ -1601,8 +1530,6 @@ type ConsumerDescriptor struct {
 	StreamId     uint64 `protobuf:"varint,1,opt,name=stream_id,json=streamId,proto3" json:"stream_id,omitempty"`
 	StreamSchema string `protobuf:"bytes,2,opt,name=stream_schema,json=streamSchema,proto3" json:"stream_schema,omitempty"`
 	StreamName   string `protobuf:"bytes,3,opt,name=stream_name,json=streamName,proto3" json:"stream_name,omitempty"`
-	// The pattern of the TYPEs of the events that the Consumer receives.
-	Filter string `protobuf:"bytes,4,opt,name=filter,proto3" json:"filter,omitempty"`
 	// Where the Consumer starts to receive the events. start_at_micros is the
 	// time of CONSUMER_START_AT_TIME, in microseconds since the Unix epoch,
 	// and 0 for another kind.
@@ -1681,13 +1608,6 @@ func (x *ConsumerDescriptor) GetStreamSchema() string {
 func (x *ConsumerDescriptor) GetStreamName() string {
 	if x != nil {
 		return x.StreamName
-	}
-	return ""
-}
-
-func (x *ConsumerDescriptor) GetFilter() string {
-	if x != nil {
-		return x.Filter
 	}
 	return ""
 }
@@ -2626,9 +2546,8 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\tlink_name\x18\x04 \x01(\tR\blinkName\x126\n" +
 	"\n" +
 	"child_kind\x18\x05 \x01(\x0e2\x17.internal.v1.ObjectKindR\tchildKind\x12\x1a\n" +
-	"\benforced\x18\x06 \x01(\bR\benforced\"\xf9\x03\n" +
-	"\x10StreamDescriptor\x12:\n" +
-	"\tretention\x18\x01 \x01(\x0e2\x1c.internal.v1.StreamRetentionR\tretention\x12\x1e\n" +
+	"\benforced\x18\x06 \x01(\bR\benforced\"\xce\x03\n" +
+	"\x10StreamDescriptor\x12\x1e\n" +
 	"\vhas_max_age\x18\x02 \x01(\bR\thasMaxAge\x12$\n" +
 	"\x0emax_age_micros\x18\x03 \x01(\x03R\fmaxAgeMicros\x12 \n" +
 	"\fhas_max_size\x18\x04 \x01(\bR\n" +
@@ -2639,7 +2558,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\aon_full\x18\b \x01(\x0e2\x19.internal.v1.StreamOnFullR\x06onFull\x12;\n" +
 	"\tconsumers\x18\t \x03(\v2\x1d.internal.v1.AttachedConsumerR\tconsumers\x12:\n" +
 	"\x06schema\x18\n" +
-	" \x01(\v2\".internal.v1.EventSchemaDescriptorR\x06schema\"\xf9\x02\n" +
+	" \x01(\v2\".internal.v1.EventSchemaDescriptorR\x06schemaJ\x04\b\x01\x10\x02R\tretention\"\xf9\x02\n" +
 	"\x15EventSchemaDescriptor\x127\n" +
 	"\acolumns\x18\x01 \x03(\v2\x1d.internal.v1.ColumnDescriptorR\acolumns\x12\"\n" +
 	"\rmax_column_id\x18\x02 \x01(\rR\vmaxColumnId\x12*\n" +
@@ -2668,21 +2587,19 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x17has_dead_letter_max_age\x18\r \x01(\bR\x13hasDeadLetterMaxAge\x12:\n" +
 	"\x1adead_letter_max_age_micros\x18\x0e \x01(\x03R\x16deadLetterMaxAgeMicros\x126\n" +
 	"\x18has_dead_letter_max_size\x18\x0f \x01(\bR\x14hasDeadLetterMaxSize\x12:\n" +
-	"\x1adead_letter_max_size_bytes\x18\x10 \x01(\x04R\x16deadLetterMaxSizeBytes\"\xb4\x01\n" +
+	"\x1adead_letter_max_size_bytes\x18\x10 \x01(\x04R\x16deadLetterMaxSizeBytes\"\xaa\x01\n" +
 	"\x10AttachedConsumer\x12\x1f\n" +
 	"\vconsumer_id\x18\x01 \x01(\x04R\n" +
 	"consumerId\x12!\n" +
 	"\fnamespace_id\x18\x02 \x01(\x04R\vnamespaceId\x12\x1f\n" +
 	"\vschema_name\x18\x03 \x01(\tR\n" +
 	"schemaName\x12#\n" +
-	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerName\x12\x16\n" +
-	"\x06filter\x18\x05 \x01(\tR\x06filter\"\x89\x06\n" +
+	"\rconsumer_name\x18\x04 \x01(\tR\fconsumerNameJ\x04\b\x05\x10\x06R\x06filter\"\xff\x05\n" +
 	"\x12ConsumerDescriptor\x12\x1b\n" +
 	"\tstream_id\x18\x01 \x01(\x04R\bstreamId\x12#\n" +
 	"\rstream_schema\x18\x02 \x01(\tR\fstreamSchema\x12\x1f\n" +
 	"\vstream_name\x18\x03 \x01(\tR\n" +
-	"streamName\x12\x16\n" +
-	"\x06filter\x18\x04 \x01(\tR\x06filter\x12@\n" +
+	"streamName\x12@\n" +
 	"\rstart_at_kind\x18\x05 \x01(\x0e2\x1c.internal.v1.ConsumerStartAtR\vstartAtKind\x12&\n" +
 	"\x0fstart_at_micros\x18\x06 \x01(\x03R\rstartAtMicros\x125\n" +
 	"\x17max_inflight_per_tenant\x18\a \x01(\x04R\x14maxInflightPerTenant\x12&\n" +
@@ -2697,7 +2614,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x18has_dead_letter_max_size\x18\x0e \x01(\bR\x14hasDeadLetterMaxSize\x12:\n" +
 	"\x1adead_letter_max_size_bytes\x18\x0f \x01(\x04R\x16deadLetterMaxSizeBytes\x12!\n" +
 	"\fmax_inflight\x18\x10 \x01(\x04R\vmaxInflight\x12\x1b\n" +
-	"\tmax_defer\x18\x11 \x01(\x04R\bmaxDefer\"\x85\x03\n" +
+	"\tmax_defer\x18\x11 \x01(\x04R\bmaxDeferJ\x04\b\x04\x10\x05R\x06filter\"\x85\x03\n" +
 	"\x10ColumnDescriptor\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\rR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12+\n" +
@@ -2765,11 +2682,7 @@ const file_internal_v1_catalog_proto_rawDesc = "" +
 	"\x1dCONSUMER_START_AT_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aCONSUMER_START_AT_EARLIEST\x10\x01\x12\x1c\n" +
 	"\x18CONSUMER_START_AT_LATEST\x10\x02\x12\x1a\n" +
-	"\x16CONSUMER_START_AT_TIME\x10\x03*p\n" +
-	"\x0fStreamRetention\x12 \n" +
-	"\x1cSTREAM_RETENTION_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17STREAM_RETENTION_LIMITS\x10\x01\x12\x1e\n" +
-	"\x1aSTREAM_RETENTION_WORKQUEUE\x10\x02*i\n" +
+	"\x16CONSUMER_START_AT_TIME\x10\x03*i\n" +
 	"\fStreamOnFull\x12\x1e\n" +
 	"\x1aSTREAM_ON_FULL_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15STREAM_ON_FULL_REJECT\x10\x01\x12\x1e\n" +
@@ -2816,79 +2729,77 @@ func file_internal_v1_catalog_proto_rawDescGZIP() []byte {
 	return file_internal_v1_catalog_proto_rawDescData
 }
 
-var file_internal_v1_catalog_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_internal_v1_catalog_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
 var file_internal_v1_catalog_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_internal_v1_catalog_proto_goTypes = []any{
 	(ConsumerStartAt)(0),          // 0: internal.v1.ConsumerStartAt
-	(StreamRetention)(0),          // 1: internal.v1.StreamRetention
-	(StreamOnFull)(0),             // 2: internal.v1.StreamOnFull
-	(TypeKind)(0),                 // 3: internal.v1.TypeKind
-	(ObjectKind)(0),               // 4: internal.v1.ObjectKind
-	(*Descriptor)(nil),            // 5: internal.v1.Descriptor
-	(*TypeDescriptor)(nil),        // 6: internal.v1.TypeDescriptor
-	(*TypeUser)(nil),              // 7: internal.v1.TypeUser
-	(*NamespaceDescriptor)(nil),   // 8: internal.v1.NamespaceDescriptor
-	(*TableDescriptor)(nil),       // 9: internal.v1.TableDescriptor
-	(*LinkDescriptor)(nil),        // 10: internal.v1.LinkDescriptor
-	(*IncomingTableLink)(nil),     // 11: internal.v1.IncomingTableLink
-	(*StreamDescriptor)(nil),      // 12: internal.v1.StreamDescriptor
-	(*EventSchemaDescriptor)(nil), // 13: internal.v1.EventSchemaDescriptor
-	(*QueueDescriptor)(nil),       // 14: internal.v1.QueueDescriptor
-	(*AttachedConsumer)(nil),      // 15: internal.v1.AttachedConsumer
-	(*ConsumerDescriptor)(nil),    // 16: internal.v1.ConsumerDescriptor
-	(*ColumnDescriptor)(nil),      // 17: internal.v1.ColumnDescriptor
-	(*Expression)(nil),            // 18: internal.v1.Expression
-	(*IndexDescriptor)(nil),       // 19: internal.v1.IndexDescriptor
-	(*UniqueDescriptor)(nil),      // 20: internal.v1.UniqueDescriptor
-	(*CheckDescriptor)(nil),       // 21: internal.v1.CheckDescriptor
-	(*ColumnType)(nil),            // 22: internal.v1.ColumnType
-	(*StructField)(nil),           // 23: internal.v1.StructField
-	(*PrimaryKeyDescriptor)(nil),  // 24: internal.v1.PrimaryKeyDescriptor
-	(*NameTarget)(nil),            // 25: internal.v1.NameTarget
-	(*IdCounter)(nil),             // 26: internal.v1.IdCounter
+	(StreamOnFull)(0),             // 1: internal.v1.StreamOnFull
+	(TypeKind)(0),                 // 2: internal.v1.TypeKind
+	(ObjectKind)(0),               // 3: internal.v1.ObjectKind
+	(*Descriptor)(nil),            // 4: internal.v1.Descriptor
+	(*TypeDescriptor)(nil),        // 5: internal.v1.TypeDescriptor
+	(*TypeUser)(nil),              // 6: internal.v1.TypeUser
+	(*NamespaceDescriptor)(nil),   // 7: internal.v1.NamespaceDescriptor
+	(*TableDescriptor)(nil),       // 8: internal.v1.TableDescriptor
+	(*LinkDescriptor)(nil),        // 9: internal.v1.LinkDescriptor
+	(*IncomingTableLink)(nil),     // 10: internal.v1.IncomingTableLink
+	(*StreamDescriptor)(nil),      // 11: internal.v1.StreamDescriptor
+	(*EventSchemaDescriptor)(nil), // 12: internal.v1.EventSchemaDescriptor
+	(*QueueDescriptor)(nil),       // 13: internal.v1.QueueDescriptor
+	(*AttachedConsumer)(nil),      // 14: internal.v1.AttachedConsumer
+	(*ConsumerDescriptor)(nil),    // 15: internal.v1.ConsumerDescriptor
+	(*ColumnDescriptor)(nil),      // 16: internal.v1.ColumnDescriptor
+	(*Expression)(nil),            // 17: internal.v1.Expression
+	(*IndexDescriptor)(nil),       // 18: internal.v1.IndexDescriptor
+	(*UniqueDescriptor)(nil),      // 19: internal.v1.UniqueDescriptor
+	(*CheckDescriptor)(nil),       // 20: internal.v1.CheckDescriptor
+	(*ColumnType)(nil),            // 21: internal.v1.ColumnType
+	(*StructField)(nil),           // 22: internal.v1.StructField
+	(*PrimaryKeyDescriptor)(nil),  // 23: internal.v1.PrimaryKeyDescriptor
+	(*NameTarget)(nil),            // 24: internal.v1.NameTarget
+	(*IdCounter)(nil),             // 25: internal.v1.IdCounter
 }
 var file_internal_v1_catalog_proto_depIdxs = []int32{
-	8,  // 0: internal.v1.Descriptor.namespace:type_name -> internal.v1.NamespaceDescriptor
-	9,  // 1: internal.v1.Descriptor.table:type_name -> internal.v1.TableDescriptor
-	12, // 2: internal.v1.Descriptor.stream:type_name -> internal.v1.StreamDescriptor
-	16, // 3: internal.v1.Descriptor.consumer:type_name -> internal.v1.ConsumerDescriptor
-	6,  // 4: internal.v1.Descriptor.nominal_type:type_name -> internal.v1.TypeDescriptor
-	14, // 5: internal.v1.Descriptor.queue:type_name -> internal.v1.QueueDescriptor
-	22, // 6: internal.v1.TypeDescriptor.base_type:type_name -> internal.v1.ColumnType
-	7,  // 7: internal.v1.TypeDescriptor.users:type_name -> internal.v1.TypeUser
-	4,  // 8: internal.v1.TypeUser.user_kind:type_name -> internal.v1.ObjectKind
-	17, // 9: internal.v1.TableDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
-	24, // 10: internal.v1.TableDescriptor.primary_key:type_name -> internal.v1.PrimaryKeyDescriptor
-	19, // 11: internal.v1.TableDescriptor.indexes:type_name -> internal.v1.IndexDescriptor
-	20, // 12: internal.v1.TableDescriptor.uniques:type_name -> internal.v1.UniqueDescriptor
-	21, // 13: internal.v1.TableDescriptor.checks:type_name -> internal.v1.CheckDescriptor
-	10, // 14: internal.v1.TableDescriptor.links:type_name -> internal.v1.LinkDescriptor
-	11, // 15: internal.v1.TableDescriptor.incoming_table_links:type_name -> internal.v1.IncomingTableLink
-	4,  // 16: internal.v1.IncomingTableLink.child_kind:type_name -> internal.v1.ObjectKind
-	1,  // 17: internal.v1.StreamDescriptor.retention:type_name -> internal.v1.StreamRetention
-	2,  // 18: internal.v1.StreamDescriptor.on_full:type_name -> internal.v1.StreamOnFull
-	15, // 19: internal.v1.StreamDescriptor.consumers:type_name -> internal.v1.AttachedConsumer
-	13, // 20: internal.v1.StreamDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
-	17, // 21: internal.v1.EventSchemaDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
-	21, // 22: internal.v1.EventSchemaDescriptor.checks:type_name -> internal.v1.CheckDescriptor
-	10, // 23: internal.v1.EventSchemaDescriptor.links:type_name -> internal.v1.LinkDescriptor
-	13, // 24: internal.v1.QueueDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
-	0,  // 25: internal.v1.ConsumerDescriptor.start_at_kind:type_name -> internal.v1.ConsumerStartAt
-	22, // 26: internal.v1.ColumnDescriptor.type:type_name -> internal.v1.ColumnType
-	18, // 27: internal.v1.ColumnDescriptor.default_value:type_name -> internal.v1.Expression
-	18, // 28: internal.v1.ColumnDescriptor.generated:type_name -> internal.v1.Expression
-	18, // 29: internal.v1.CheckDescriptor.condition:type_name -> internal.v1.Expression
-	3,  // 30: internal.v1.ColumnType.kind:type_name -> internal.v1.TypeKind
-	22, // 31: internal.v1.ColumnType.element:type_name -> internal.v1.ColumnType
-	22, // 32: internal.v1.ColumnType.key:type_name -> internal.v1.ColumnType
-	23, // 33: internal.v1.ColumnType.fields:type_name -> internal.v1.StructField
-	22, // 34: internal.v1.StructField.type:type_name -> internal.v1.ColumnType
-	4,  // 35: internal.v1.NameTarget.kind:type_name -> internal.v1.ObjectKind
-	36, // [36:36] is the sub-list for method output_type
-	36, // [36:36] is the sub-list for method input_type
-	36, // [36:36] is the sub-list for extension type_name
-	36, // [36:36] is the sub-list for extension extendee
-	0,  // [0:36] is the sub-list for field type_name
+	7,  // 0: internal.v1.Descriptor.namespace:type_name -> internal.v1.NamespaceDescriptor
+	8,  // 1: internal.v1.Descriptor.table:type_name -> internal.v1.TableDescriptor
+	11, // 2: internal.v1.Descriptor.stream:type_name -> internal.v1.StreamDescriptor
+	15, // 3: internal.v1.Descriptor.consumer:type_name -> internal.v1.ConsumerDescriptor
+	5,  // 4: internal.v1.Descriptor.nominal_type:type_name -> internal.v1.TypeDescriptor
+	13, // 5: internal.v1.Descriptor.queue:type_name -> internal.v1.QueueDescriptor
+	21, // 6: internal.v1.TypeDescriptor.base_type:type_name -> internal.v1.ColumnType
+	6,  // 7: internal.v1.TypeDescriptor.users:type_name -> internal.v1.TypeUser
+	3,  // 8: internal.v1.TypeUser.user_kind:type_name -> internal.v1.ObjectKind
+	16, // 9: internal.v1.TableDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
+	23, // 10: internal.v1.TableDescriptor.primary_key:type_name -> internal.v1.PrimaryKeyDescriptor
+	18, // 11: internal.v1.TableDescriptor.indexes:type_name -> internal.v1.IndexDescriptor
+	19, // 12: internal.v1.TableDescriptor.uniques:type_name -> internal.v1.UniqueDescriptor
+	20, // 13: internal.v1.TableDescriptor.checks:type_name -> internal.v1.CheckDescriptor
+	9,  // 14: internal.v1.TableDescriptor.links:type_name -> internal.v1.LinkDescriptor
+	10, // 15: internal.v1.TableDescriptor.incoming_table_links:type_name -> internal.v1.IncomingTableLink
+	3,  // 16: internal.v1.IncomingTableLink.child_kind:type_name -> internal.v1.ObjectKind
+	1,  // 17: internal.v1.StreamDescriptor.on_full:type_name -> internal.v1.StreamOnFull
+	14, // 18: internal.v1.StreamDescriptor.consumers:type_name -> internal.v1.AttachedConsumer
+	12, // 19: internal.v1.StreamDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
+	16, // 20: internal.v1.EventSchemaDescriptor.columns:type_name -> internal.v1.ColumnDescriptor
+	20, // 21: internal.v1.EventSchemaDescriptor.checks:type_name -> internal.v1.CheckDescriptor
+	9,  // 22: internal.v1.EventSchemaDescriptor.links:type_name -> internal.v1.LinkDescriptor
+	12, // 23: internal.v1.QueueDescriptor.schema:type_name -> internal.v1.EventSchemaDescriptor
+	0,  // 24: internal.v1.ConsumerDescriptor.start_at_kind:type_name -> internal.v1.ConsumerStartAt
+	21, // 25: internal.v1.ColumnDescriptor.type:type_name -> internal.v1.ColumnType
+	17, // 26: internal.v1.ColumnDescriptor.default_value:type_name -> internal.v1.Expression
+	17, // 27: internal.v1.ColumnDescriptor.generated:type_name -> internal.v1.Expression
+	17, // 28: internal.v1.CheckDescriptor.condition:type_name -> internal.v1.Expression
+	2,  // 29: internal.v1.ColumnType.kind:type_name -> internal.v1.TypeKind
+	21, // 30: internal.v1.ColumnType.element:type_name -> internal.v1.ColumnType
+	21, // 31: internal.v1.ColumnType.key:type_name -> internal.v1.ColumnType
+	22, // 32: internal.v1.ColumnType.fields:type_name -> internal.v1.StructField
+	21, // 33: internal.v1.StructField.type:type_name -> internal.v1.ColumnType
+	3,  // 34: internal.v1.NameTarget.kind:type_name -> internal.v1.ObjectKind
+	35, // [35:35] is the sub-list for method output_type
+	35, // [35:35] is the sub-list for method input_type
+	35, // [35:35] is the sub-list for extension type_name
+	35, // [35:35] is the sub-list for extension extendee
+	0,  // [0:35] is the sub-list for field type_name
 }
 
 func init() { file_internal_v1_catalog_proto_init() }
@@ -2909,7 +2820,7 @@ func file_internal_v1_catalog_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_v1_catalog_proto_rawDesc), len(file_internal_v1_catalog_proto_rawDesc)),
-			NumEnums:      5,
+			NumEnums:      4,
 			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   0,

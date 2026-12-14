@@ -272,9 +272,13 @@ func TestTheConsumerKeysAreInTheOrderOfTheirParts(t *testing.T) {
 	}
 	names := []string{"", "\x00", "\x00\x01", "a", "a\x00b", "ab", "\xff"}
 	for name, key := range map[string]func(string) []byte{
-		"ordering":              func(o string) []byte { return k(keyspace.ConsumerOrderingKey(4, tenant, keyspace.BandInStream, o)) },
-		"unsettled by ordering": func(o string) []byte { return k(keyspace.ConsumerUnsettledByOrdKey(4, tenant, keyspace.BandOutOfStream, o, math.MaxUint64)) },
-		"dlq by ordering":       func(o string) []byte { return k(keyspace.ConsumerDLQByOrdKey(4, tenant, o, math.MaxInt64, ident(0xff))) },
+		"ordering": func(o string) []byte { return k(keyspace.ConsumerOrderingKey(4, tenant, keyspace.BandInStream, o)) },
+		"unsettled by ordering": func(o string) []byte {
+			return k(keyspace.ConsumerUnsettledByOrdKey(4, tenant, keyspace.BandOutOfStream, o, math.MaxUint64))
+		},
+		"dlq by ordering": func(o string) []byte {
+			return k(keyspace.ConsumerDLQByOrdKey(4, tenant, o, math.MaxInt64, ident(0xff)))
+		},
 	} {
 		gotNames := slices.Clone(names)
 		slices.Reverse(gotNames)
@@ -377,7 +381,7 @@ func TestTheConsumerValuesKeepTheirFields(t *testing.T) {
 		has bool
 		key string
 	}{{false, ""}, {true, ""}, {true, strings.Repeat("k\x00", 200)}} {
-		ev := keyspace.ConsumerEvent{StreamEventRef: ref, Seq: math.MaxUint64, EmittedAt: math.MinInt64, VisibleAt: math.MaxInt64, Type: "invoice.paid", HasOrderingKey: ok.has, OrderingKey: ok.key}
+		ev := keyspace.ConsumerEvent{StreamEventRef: ref, Seq: math.MaxUint64, EmittedAt: math.MinInt64, VisibleAt: math.MaxInt64, HasOrderingKey: ok.has, OrderingKey: ok.key}
 		for _, redrive := range []bool{false, true} {
 			for _, lastErr := range []struct {
 				has bool
@@ -458,7 +462,7 @@ func TestTheCountsOfATenantAddItsBands(t *testing.T) {
 // field, a flag, a state, a reason, or a bound of a SEEK with no meaning, and
 // a held count of 0 do not decode.
 func TestTheConsumerValuesRefuseBrokenBytes(t *testing.T) {
-	ev := keyspace.ConsumerEvent{Type: "t", HasOrderingKey: true, OrderingKey: "k"}
+	ev := keyspace.ConsumerEvent{HasOrderingKey: true, OrderingKey: "k"}
 	inflight := keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDeferred, HasLastError: true, LastError: "e"})
 	variable := map[string]struct {
 		good   []byte
@@ -557,20 +561,24 @@ func TestTheConsumerKeysRefuseATenantIDWithTheEndByte(t *testing.T) {
 		"pending": func() ([]byte, error) {
 			return keyspace.ConsumerPendingKey(1, bad, keyspace.BandOutOfStream, keyspace.ConsumerQueuePos{EnqueueSeq: 1}, id)
 		},
-		"inflight":     func() ([]byte, error) { return keyspace.ConsumerInflightKey(1, bad, id) },
-		"state due":    func() ([]byte, error) { return keyspace.ConsumerStateDueKey(1, bad, keyspace.BandInStream, keyspace.StateDelivering, 0, 1) },
-		"ordering":     func() ([]byte, error) { return keyspace.ConsumerOrderingKey(1, bad, keyspace.BandInStream, "o") },
-		"unsettled":    func() ([]byte, error) { return keyspace.ConsumerUnsettledKey(1, bad, keyspace.BandInStream, 1) },
-		"unsettled by": func() ([]byte, error) { return keyspace.ConsumerUnsettledByOrdKey(1, bad, keyspace.BandInStream, "o", 1) },
-		"dlq by ord":   func() ([]byte, error) { return keyspace.ConsumerDLQByOrdKey(1, bad, "o", 0, id) },
-		"redrive pos":  func() ([]byte, error) { return keyspace.ConsumerRedrivePosKey(1, bad, 1) },
-		"dlq":       func() ([]byte, error) { return keyspace.ConsumerDLQKey(1, bad, 0, id) },
-		"dlq by id": func() ([]byte, error) { return keyspace.ConsumerDLQByIDKey(1, bad, id) },
-		"held pos":  func() ([]byte, error) { return keyspace.ConsumerHeldPosKey(1, bad, keyspace.HeldByOutOfStream, 1) },
-		"seek skip": func() ([]byte, error) { return keyspace.ConsumerSeekSkipKey(1, bad, 0, 1) },
-		"seek":      func() ([]byte, error) { return keyspace.ConsumerSeekKey(1, bad) },
-		"dlq age":   func() ([]byte, error) { return keyspace.ConsumerDLQAgeKey(1, 0, bad) },
-		"wait due":  func() ([]byte, error) { return keyspace.ConsumerWaitDueKey(1, 0, bad) },
+		"inflight": func() ([]byte, error) { return keyspace.ConsumerInflightKey(1, bad, id) },
+		"state due": func() ([]byte, error) {
+			return keyspace.ConsumerStateDueKey(1, bad, keyspace.BandInStream, keyspace.StateDelivering, 0, 1)
+		},
+		"ordering":  func() ([]byte, error) { return keyspace.ConsumerOrderingKey(1, bad, keyspace.BandInStream, "o") },
+		"unsettled": func() ([]byte, error) { return keyspace.ConsumerUnsettledKey(1, bad, keyspace.BandInStream, 1) },
+		"unsettled by": func() ([]byte, error) {
+			return keyspace.ConsumerUnsettledByOrdKey(1, bad, keyspace.BandInStream, "o", 1)
+		},
+		"dlq by ord":  func() ([]byte, error) { return keyspace.ConsumerDLQByOrdKey(1, bad, "o", 0, id) },
+		"redrive pos": func() ([]byte, error) { return keyspace.ConsumerRedrivePosKey(1, bad, 1) },
+		"dlq":         func() ([]byte, error) { return keyspace.ConsumerDLQKey(1, bad, 0, id) },
+		"dlq by id":   func() ([]byte, error) { return keyspace.ConsumerDLQByIDKey(1, bad, id) },
+		"held pos":    func() ([]byte, error) { return keyspace.ConsumerHeldPosKey(1, bad, keyspace.HeldByOutOfStream, 1) },
+		"seek skip":   func() ([]byte, error) { return keyspace.ConsumerSeekSkipKey(1, bad, 0, 1) },
+		"seek":        func() ([]byte, error) { return keyspace.ConsumerSeekKey(1, bad) },
+		"dlq age":     func() ([]byte, error) { return keyspace.ConsumerDLQAgeKey(1, 0, bad) },
+		"wait due":    func() ([]byte, error) { return keyspace.ConsumerWaitDueKey(1, 0, bad) },
 		"span": func() ([]byte, error) {
 			s, err := keyspace.ConsumerTenantStateSpan(1, bad)
 			return s.Start, err

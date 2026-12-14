@@ -33,8 +33,8 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			}
 			// ExecuteTx runs table DML, operations on streams, and queries;
 			// Query runs queries.
-			cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders"))
-			for _, sql := range []string{"INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", "SELECT * FROM accounts", "EMIT INTO orders TYPE 'created' PAYLOAD X''"} {
+			cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders (type Nullable(STRING), payload Nullable(BYTES))"))
+			for _, sql := range []string{"INSERT INTO accounts (id, owner, active) VALUES (1, 'a', NULL)", "SELECT * FROM accounts", "EMIT INTO orders (type, payload) VALUES ('created', X'')"} {
 				if got := tx(sql); got.code != 0 {
 					t.Errorf("ExecuteTx of %q = %v, want a response", sql, got)
 				}
@@ -78,7 +78,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 				tx("PAUSE CONSUMER c"),
 				query("INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL)"),
 				query("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
-				query("EMIT INTO orders TYPE 'created' PAYLOAD X''"),
+				query("EMIT INTO orders (type, payload) VALUES ('created', X'')"),
 				query("CANCEL ON orders RECEIPT '" + markerReceipt + "'"),
 				query("GRANT SELECT ON accounts TO clerk"),
 				query("PAUSE JOB j"),
@@ -106,7 +106,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders"))
+		cl.execDDL(t, sqlStep(createAccounts), sqlStep("CREATE STREAM orders (type Nullable(STRING), payload Nullable(BYTES))"))
 		interactiveTx := func(steps ...*osmiav1.SqlStep) outcome {
 			res, err := cl.sendInteractive(t.Context(), &osmiav1.ExecuteTxRequest{Steps: steps})
 			return record(t, "Transaction", res, err)

@@ -15,23 +15,33 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
-// oneConsumer is a catalog with the namespace public, the Stream ev, and
-// its Consumer w.
+// oneConsumer is a catalog with the namespace public, the Streams of
+// oneStream, the Consumer w of ev, and the Consumer gw of gev.
 type oneConsumer struct {
 	oneStream
-	c *catalog.Consumer
+	c, g *catalog.Consumer
+}
+
+// newOneConsumer returns the catalog of oneConsumer.
+func newOneConsumer() oneConsumer {
+	return oneConsumer{newOneStream(), &catalog.Consumer{ID: 42, Stream: 40}, &catalog.Consumer{ID: 43, Stream: 41}}
 }
 
 func (c oneConsumer) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
 	if ns == catalog.PublicID && name == "w" {
 		return c.c.Object(), true, nil
 	}
+	if ns == catalog.PublicID && name == "gw" {
+		return c.g.Object(), true, nil
+	}
 	return c.oneStream.Name(ns, name)
 }
 
 func (c oneConsumer) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	if id == c.c.ID {
-		return c.c, true, nil
+	for _, d := range []catalog.Descriptor{c.c, c.g} {
+		if d.Object().ID == id {
+			return d, true, nil
+		}
 	}
 	return c.oneStream.Descriptor(id)
 }
@@ -44,7 +54,7 @@ func deadLetterPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	c := oneConsumer{oneStream{catalog.NewStream(40)}, &catalog.Consumer{ID: 41, Stream: 40, Filter: "#"}}
+	c := newOneConsumer()
 	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn, Query: true, Paginated: true})
 	if err != nil {
 		return nil, err
@@ -67,14 +77,14 @@ func TestAPaginatedSelectOfDeadLettersReadsByKeyOnlyInTheOrderOfDeadLetteredAt(t
 		order        KeyOrder
 		atKey, idKey int
 	}{
-		{"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at", ForwardKeyOrder, 0, 1},
-		{"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at DESC", ReverseKeyOrder, 0, 1},
-		{"SELECT type FROM dead_letters(w) ORDER BY tenant, dead_lettered_at", ForwardKeyOrder, 1, 2},
-		{"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at, event_id", ForwardKeyOrder, 0, 1},
-		{"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at, event_id DESC", NoKeyOrder, 0, 1},
-		{"SELECT type FROM dead_letters(w) ORDER BY seq", NoKeyOrder, -1, 1},
-		{"SELECT type FROM dead_letters(w) ORDER BY event_id", NoKeyOrder, -1, 0},
-		{"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at, type", NoKeyOrder, 0, 2},
+		{"SELECT typ FROM dead_letters(w) ORDER BY _dead_lettered_at", ForwardKeyOrder, 0, 1},
+		{"SELECT typ FROM dead_letters(w) ORDER BY _dead_lettered_at DESC", ReverseKeyOrder, 0, 1},
+		{"SELECT typ FROM dead_letters(w) ORDER BY tn, _dead_lettered_at", ForwardKeyOrder, 1, 2},
+		{"SELECT typ FROM dead_letters(w) ORDER BY _dead_lettered_at, _event_id", ForwardKeyOrder, 0, 1},
+		{"SELECT typ FROM dead_letters(w) ORDER BY _dead_lettered_at, _event_id DESC", NoKeyOrder, 0, 1},
+		{"SELECT typ FROM dead_letters(w) ORDER BY _seq", NoKeyOrder, -1, 1},
+		{"SELECT typ FROM dead_letters(w) ORDER BY _event_id", NoKeyOrder, -1, 0},
+		{"SELECT typ FROM dead_letters(w) ORDER BY _dead_lettered_at, typ", NoKeyOrder, 0, 2},
 	} {
 		p, err := deadLetterPageOf(t, tn, c.sql)
 		if err != nil {
@@ -93,19 +103,19 @@ func TestAPaginatedSelectOfDeadLettersReadsByKeyOnlyInTheOrderOfDeadLetteredAt(t
 // the DLQ of every tenant, and its read has no range either.
 func TestAQueryOfDeadLettersWithoutATenantReadsTheEventsWithNoTenant(t *testing.T) {
 	for _, sql := range []string{
-		"SELECT type FROM dead_letters(w) WHERE tenant IS NULL ORDER BY dead_lettered_at",
-		"SELECT type FROM dead_letters(public.w) AS d WHERE d.tenant = 'acme' ORDER BY type",
-		"SELECT type FROM dead_letters(w) ORDER BY dead_lettered_at",
+		"SELECT typ FROM dead_letters(gw) WHERE typ IS NULL ORDER BY _dead_lettered_at",
+		"SELECT typ FROM dead_letters(public.gw) AS d WHERE d.typ = 'acme' ORDER BY typ",
+		"SELECT typ FROM dead_letters(gw) ORDER BY _dead_lettered_at",
 	} {
 		p, err := deadLetterPageOf(t, tenant.Key{}, sql)
 		if err != nil || p.DeadLetters.Scan.Source.Every || p.DeadLetters.Scan.Source.Tenant != (tenant.Key{}) {
 			t.Errorf("%s: %+v, %v, want a read of the events with no tenant", sql, p, err)
 		}
 	}
-	c := oneConsumer{oneStream{catalog.NewStream(40)}, &catalog.Consumer{ID: 41, Stream: 40, Filter: "#"}}
+	c := newOneConsumer()
 	for sql, every := range map[string]bool{
-		"SELECT * FROM dead_letters(w) WHERE tenant IS NULL":                 false,
-		"CROSS TENANT SELECT * FROM dead_letters(w) WHERE tenant = 'acme'": true,
+		"SELECT * FROM dead_letters(gw) WHERE typ IS NULL":             false,
+		"CROSS TENANT SELECT * FROM dead_letters(w) WHERE tn = 'acme'": true,
 	} {
 		parsed, perr := syntax.Parse(sql)
 		if perr != nil {
@@ -116,7 +126,11 @@ func TestAQueryOfDeadLettersWithoutATenantReadsTheEventsWithNoTenant(t *testing.
 			t.Fatal(err)
 		}
 		pl := Build(s.Statement)
-		if got, want := formatReads(Reads(pl)), "CONSUMER public.w DEAD_LETTERED_AT ()"; got != want {
+		want := "CONSUMER public.gw DEAD_LETTERED_AT ()"
+		if every {
+			want = "CONSUMER public.w DEAD_LETTERED_AT ()"
+		}
+		if got := formatReads(Reads(pl)); got != want {
 			t.Errorf("%s has the reads %q, want %q", sql, got, want)
 		}
 		if scan := pl.(*Select).Runs()[0].Root; !hasEveryDLQ(scan, every) {
@@ -147,7 +161,7 @@ func dlqWriteOf(t *testing.T, tn tenant.Key, sql string) (Plan, error) {
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	c := oneConsumer{oneStream{catalog.NewStream(40)}, &catalog.Consumer{ID: 41, Stream: 40, Filter: "#"}}
+	c := newOneConsumer()
 	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn})
 	if err != nil {
 		return nil, err
@@ -174,13 +188,13 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		reads           string
 	}{
 		{sql: "REDRIVE CONSUMER w", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
-		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at >= $p1 AND dead_lettered_at < $p2 LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER public.w WHERE dead_lettered_at BETWEEN $p1 AND $p2 AND type = 'x'", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER w WHERE $p1 = dead_lettered_at", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
-		{sql: "REDRIVE CONSUMER w WHERE dead_lettered_at > emitted_at OR dead_lettered_at < $p1", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
-		{sql: "REDRIVE CONSUMER w WHERE type IN (SELECT type FROM ev WHERE seq = 1)", subqueries: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (seq)"},
-		{sql: "DELETE FROM dead_letters(w) WHERE dead_lettered_at <= $p1 LIMIT $p2 RETURNING type", upper: 1, limit: true, returned: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (dead_lettered_at)"},
-		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev.seq = dead_letters.seq)", subqueries: 1, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (seq)"},
+		{sql: "REDRIVE CONSUMER w WHERE _dead_lettered_at >= $p1 AND _dead_lettered_at < $p2 LIMIT 5", lower: 1, upper: 1, redrive: true, limit: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER public.w WHERE _dead_lettered_at BETWEEN $p1 AND $p2 AND typ = 'x'", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER w WHERE $p1 = _dead_lettered_at", lower: 1, upper: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "REDRIVE CONSUMER w WHERE _dead_lettered_at > _emitted_at OR _dead_lettered_at < $p1", redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT ()"},
+		{sql: "REDRIVE CONSUMER w WHERE typ IN (SELECT typ FROM ev WHERE _seq = 1)", subqueries: 1, redrive: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
+		{sql: "DELETE FROM dead_letters(w) WHERE _dead_lettered_at <= $p1 LIMIT $p2 RETURNING typ", upper: 1, limit: true, returned: true, reads: "CONSUMER public.w DEAD_LETTERED_AT (_dead_lettered_at)"},
+		{sql: "DELETE FROM dead_letters(w) WHERE EXISTS (SELECT 1 FROM ev WHERE ev._seq = dead_letters._seq)", subqueries: 1, reads: "CONSUMER public.w DEAD_LETTERED_AT (); STREAM public.ev EVENT_SEQ (_seq)"},
 	} {
 		p, err := dlqWriteOf(t, tn, c.sql)
 		if err != nil {
@@ -199,7 +213,7 @@ func TestAWriteOfTheDLQNarrowsByDeadLetteredAt(t *testing.T) {
 		if redrive != c.redrive || len(m.Lower) != c.lower || len(m.Upper) != c.upper || (m.Limit != nil) != c.limit || returned != c.returned {
 			t.Errorf("%s: the plan %T has %d lower and %d upper bounds, the LIMIT %v, and RETURNING %v", c.sql, p, len(m.Lower), len(m.Upper), m.Limit, returned)
 		}
-		if id, has := m.Source.Tenant.Get(); !has || id != "acme" || m.Source.Every || m.Source.Consumer.ID != 41 {
+		if id, has := m.Source.Tenant.Get(); !has || id != "acme" || m.Source.Every || m.Source.ID != 42 {
 			t.Errorf("%s: the plan reads the DLQ %+v, want the DLQ of w for the tenant acme", c.sql, m.Source)
 		}
 		if got := len(Subqueries(p)); got != c.subqueries {
@@ -223,18 +237,18 @@ func TestAWriteOfTheDLQRefusesPartsOfAnotherKind(t *testing.T) {
 		{"DELETE FROM dead_letters(1)", reasons.TypeMismatch},
 		{"DELETE FROM dead_letters(a.b.c)", reasons.TypeMismatch},
 		{"DELETE FROM dead_letters(lower('w'))", reasons.TypeMismatch},
-		{"REDRIVE CONSUMER w WHERE type", reasons.TypeMismatch},
-		{"REDRIVE CONSUMER w LIMIT 'x'", reasons.TypeMismatch},
-		{"DELETE FROM dead_letters(w) LIMIT TRUE", reasons.TypeMismatch},
+		{"REDRIVE CONSUMER gw WHERE typ", reasons.TypeMismatch},
+		{"REDRIVE CONSUMER gw LIMIT 'x'", reasons.TypeMismatch},
+		{"DELETE FROM dead_letters(gw) LIMIT TRUE", reasons.TypeMismatch},
 		{"REDRIVE CONSUMER ev", reasons.ObjectNotFound},
-		{"DELETE FROM dead_letters(other.w)", reasons.ObjectNotFound},
+		{"DELETE FROM dead_letters(other.gw)", reasons.ObjectNotFound},
 	} {
 		_, err := dlqWriteOf(t, tenant.Key{}, c.sql)
 		if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != c.reason {
 			t.Errorf("%s: %v, want %s", c.sql, err, c.reason.Reason())
 		}
 	}
-	p, err := dlqWriteOf(t, tenant.Key{}, "DELETE FROM dead_letters(w) RETURNING type, dead_lettered_at AS at, redrive_count + 1 AS n")
+	p, err := dlqWriteOf(t, tenant.Key{}, "DELETE FROM dead_letters(gw) RETURNING typ, _dead_lettered_at AS at, _redrive_count + 1 AS n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +256,7 @@ func TestAWriteOfTheDLQRefusesPartsOfAnotherKind(t *testing.T) {
 	for _, col := range p.(*DeleteDeadLetters).Columns {
 		names = append(names, col.Name+" "+col.Type.String())
 	}
-	if want := []string{"type STRING", "at TIMESTAMP", "n UINT64"}; !slices.Equal(names, want) {
+	if want := []string{"typ STRING", "at TIMESTAMP", "n UINT64"}; !slices.Equal(names, want) {
 		t.Errorf("the columns of RETURNING are %q, want %q", names, want)
 	}
 }

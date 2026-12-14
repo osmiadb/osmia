@@ -225,10 +225,10 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
-			{SQL: "CREATE STREAM " + keepStream + " (" + loadStreams[3].settings + ")"},
+			{SQL: globalKeepSpec.create()},
 		}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{
-			{SQL: "EMIT INTO " + keepStream + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
+			{SQL: "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ($p1, $p2)", Params: []Value{StringValue("order.created"), BytesValue([]byte("e1.0;ok"))}},
 			{SQL: "INSERT INTO " + markerTable + " (id) VALUES ($p1)", Params: []Value{Int64Value(2)}},
 		}},
 	}
@@ -236,7 +236,7 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 	if vs := runSerialCheck(t, ops, commits, state); len(vs) > 0 {
 		t.Fatalf("runSerialCheck on a clean script reported %v, want none", vs)
 	}
-	keepTarget, err := catalog.DecodeNameTarget([]byte(state.Tables[string(catalog.NameKey(catalog.PublicID, keepStream))]))
+	keepTarget, err := catalog.DecodeNameTarget([]byte(state.Tables[string(catalog.NameKey(catalog.PublicID, globalKeepStream))]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 			Tables:  maps.Clone(state.Tables),
 			Streams: map[logentry.StreamID][]StreamEvent{keepID: nil},
 		}
-		serialReports(t, ops, commits, m, "the Stream "+keepStream+" has other events")
+		serialReports(t, ops, commits, m, "the Stream "+globalKeepStream+" has other events")
 	})
 }
 

@@ -28,7 +28,7 @@ func TestTheSchedulerOverItsBudgetWalksTheTenantsInTurn(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnv(newTestSet().add(c))
 	if e.a.streams.cons.maxBytes != smallSchedBytes {
 		t.Fatalf("the budget of the schedulers is %d bytes, want %d", e.a.streams.cons.maxBytes, smallSchedBytes)
 	}
@@ -37,7 +37,7 @@ func TestTheSchedulerOverItsBudgetWalksTheTenantsInTurn(t *testing.T) {
 		var ops []commitrequest.StreamOp
 		for j := i; j < min(tenants, i+250); j++ {
 			for range each {
-				ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", j), "e", ""))
+				ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", j), ""))
 			}
 		}
 		e.mustCommit(t, ops...)
@@ -80,8 +80,8 @@ func TestTheDefectCapBlocksRedeliveryHoldsBackARedelivery(t *testing.T) {
 	t.Cleanup(func() { testport.SetDefect("cap_blocks_redelivery", false) })
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 1, 1
-	e := newConsumerEnv(newTestSet().add(c, "#"))
-	e.mustCommit(t, e.event(1, "a", "e", ""))
+	e := newConsumerEnv(newTestSet().add(c))
+	e.mustCommit(t, e.event(1, "a", ""))
 	first := e.deliver(t, c, 1)
 	if err := e.settle(t, c, first[0], commitrequest.SettleNak, 0, true); err != nil {
 		t.Fatal(err)
@@ -97,8 +97,8 @@ func TestTheDefectAckAfterExpiryTakesAStaleReceipt(t *testing.T) {
 	testport.SetDefect("ack_after_expiry", true)
 	t.Cleanup(func() { testport.SetDefect("ack_after_expiry", false) })
 	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c, "#"))
-	e.mustCommit(t, e.event(1, "a", "e", ""))
+	e := newConsumerEnv(newTestSet().add(c))
+	e.mustCommit(t, e.event(1, "a", ""))
 	d := e.deliver(t, c, 1)[0]
 	e.clk.add(time.Minute)
 	if err := e.settle(t, c, d, commitrequest.SettleAck, 0, false); hasReason(err, reasons.ReceiptInvalid) || err != nil {
@@ -114,10 +114,10 @@ func TestTheFaultDeliveryExpiryHoldKeepsAnExpiredDeliveryInProcess(t *testing.T)
 	testport.SetFault(testport.Clock, "delivery_expiry_hold", true)
 	t.Cleanup(func() { testport.SetFault(testport.Clock, "delivery_expiry_hold", false) })
 	c := testConsumer(10, 1)
-	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e := newConsumerEnv(newTestSet().add(c))
 	m := &countMetrics{counts: map[uint64]ConsumerCounts{}}
 	e.a.streams.cons.metrics = m
-	e.mustCommit(t, e.event(1, "a", "e1", ""), e.event(1, "b", "e2", ""))
+	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "b", ""))
 	if ds := e.deliver(t, c, 1); len(ds) != 1 {
 		t.Fatalf("the Consumer delivered %d events, want 1", len(ds))
 	}
@@ -146,15 +146,15 @@ func TestAWalkingSchedulerGoesOnPastHeldEvents(t *testing.T) {
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 100, 100
-	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
+	e := newConsumerEnvWithBudget(newTestSet().add(c), 4096)
 	var ops []commitrequest.StreamOp
 	for i := range 150 {
-		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), ""))
 	}
 	for range maxScan + 500 {
-		ops = append(ops, e.event(1, "a", "e", "k"))
+		ops = append(ops, e.event(1, "a", "k"))
 	}
-	free := e.event(1, "a", "e", "k2")
+	free := e.event(1, "a", "k2")
 	e.commitMany(t, append(ops, free))
 	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100)
 	e.checkWalksCross(t, c, walkWindow)
@@ -176,11 +176,11 @@ func TestAWalkingSchedulerHasMoreAfterItsDeliveries(t *testing.T) {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			c := testConsumer(10, 1)
 			c.MaxInflightPerTenant, c.MaxInflight = 100, 100
-			e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
+			e := newConsumerEnvWithBudget(newTestSet().add(c), 4096)
 			var ops []commitrequest.StreamOp
 			for i := range 150 {
 				for range 2 {
-					ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+					ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), ""))
 				}
 			}
 			e.commitMany(t, ops)
@@ -205,10 +205,10 @@ func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	const tenants = 720
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 100, 100
-	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
+	e := newConsumerEnvWithBudget(newTestSet().add(c), 4096)
 	var ops []commitrequest.StreamOp
 	for i := range tenants {
-		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), ""))
 	}
 	e.commitMany(t, ops)
 	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != tenants {
@@ -241,7 +241,7 @@ func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	if passed == "" {
 		t.Fatal("the walk passed no tenant")
 	}
-	late := e.event(1, passed, "e", "")
+	late := e.event(1, passed, "")
 	e.mustCommit(t, late)
 	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100)
 	if len(got) != 1 || !got[late.Event.EventID] {
@@ -284,10 +284,10 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	const tenants = 720
 	c := testConsumer(10, 1)
-	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
+	e := newConsumerEnvWithBudget(newTestSet().add(c), 4096)
 	var ops []commitrequest.StreamOp
 	for i := range tenants {
-		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), ""))
 	}
 	e.commitMany(t, ops)
 	var all []commitrequest.Delivery
@@ -355,13 +355,13 @@ func TestAWalkingSchedulerDeliversDueRedeliveriesPastAHeldRunWithinItsBudget(t *
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	const tenants = 800
 	c := testConsumer(10, 1)
-	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
+	e := newConsumerEnvWithBudget(newTestSet().add(c), 4096)
 	var ops []commitrequest.StreamOp
 	for range maxScan + 500 {
-		ops = append(ops, e.event(1, "a", "e", "k"))
+		ops = append(ops, e.event(1, "a", "k"))
 	}
 	for i := range tenants {
-		ops = append(ops, e.event(1, fmt.Sprintf("t-%04d", i), "e", ""))
+		ops = append(ops, e.event(1, fmt.Sprintf("t-%04d", i), ""))
 	}
 	e.commitMany(t, ops)
 	var all []commitrequest.Delivery
@@ -409,7 +409,7 @@ func TestAWalkingSchedulerDeliversDueRedeliveriesPastAHeldRunWithinItsBudget(t *
 	if decisions < 2 {
 		t.Fatalf("the redeliveries took %d decision, want more than one", decisions)
 	}
-	free := e.event(1, "a", "e", "k2")
+	free := e.event(1, "a", "k2")
 	e.mustCommit(t, free)
 	after := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 50)
 	if len(after) != 1 || !after[free.Event.EventID] {
@@ -429,7 +429,7 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	const tenants = 150
 	c := testConsumer(10, 1)
 	c.MaxInflightPerTenant, c.MaxInflight = 100, 100
-	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
+	e := newConsumerEnvWithBudget(newTestSet().add(c), 4096)
 
 	var early, late string
 	var earlyStart, lateStart []byte
@@ -453,13 +453,13 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 		if name == early || name == late {
 			continue
 		}
-		ops = append(ops, e.event(1, name, "e", ""))
+		ops = append(ops, e.event(1, name, ""))
 	}
 	for range 10 {
-		ops = append(ops, e.event(1, late, "e", "k"))
+		ops = append(ops, e.event(1, late, "k"))
 	}
 	for range maxScan + 200 {
-		ops = append(ops, e.event(1, early, "e", "k"))
+		ops = append(ops, e.event(1, early, "k"))
 	}
 	e.commitMany(t, ops)
 	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 100); len(got) != tenants {
@@ -471,7 +471,7 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	e.a.streams.cons.setBytes(s, &s.cursor, lateStart)
 	e.a.streams.cons.wakeWalk(s)
 
-	free := e.event(1, early, "e", "k2")
+	free := e.event(1, early, "k2")
 	e.mustCommit(t, free)
 	got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 20)
 	if len(got) != 1 || !got[free.Event.EventID] {
@@ -524,7 +524,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	c := testConsumer(10, 1)
-	set := newTestSet().add(c, "#")
+	set := newTestSet().add(c)
 	j := newJournal(0)
 	clk := &streamClock{now: t0}
 	applied := logentry.LSN(0)
@@ -585,7 +585,7 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	})
 	var ops []commitrequest.StreamOp
 	for i := range 150 {
-		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), "e", ""))
+		ops = append(ops, e.event(1, fmt.Sprintf("tenant-%04d", i), ""))
 	}
 	e.commitMany(t, ops)
 	if got := e.deliverWhileMore(t, c, commitrequest.MaxDeliveredEvents, 50); len(got) != 150 {
@@ -596,10 +596,10 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 	}
 	var other []commitrequest.StreamOp
 	for i := range 400 {
-		other = append(other, e.event(2, fmt.Sprintf("other-%04d", i), "e", ""))
+		other = append(other, e.event(2, fmt.Sprintf("other-%04d", i), ""))
 	}
 	e.mustCommit(t, other...)
-	late := e.event(1, "tenant-9999", "e", "k1")
+	late := e.event(1, "tenant-9999", "k1")
 	e.mustCommit(t, late)
 	ds := e.deliver(t, c, 10)
 	if len(ds) != 1 || ds[0].EventID != late.Event.EventID {
@@ -667,9 +667,9 @@ func TestAWalkingSchedulerWaitsForTheStateMachineToApplyWrites(t *testing.T) {
 		Consumers: func(context.Context, logentry.LSN) (ConsumerSet, error) { return e2.set, nil },
 	})
 	for i := range 5 {
-		e2.mustCommit(t, e2.event(1, fmt.Sprintf("early-%d", i), "e", ""))
+		e2.mustCommit(t, e2.event(1, fmt.Sprintf("early-%d", i), ""))
 	}
-	e2.changeCatalog(t, newTestSet().add(c2, "#"))
+	e2.changeCatalog(t, newTestSet().add(c2))
 	e2.run(t, commitrequest.ConsumerBackfill{Stream: c2.Stream, Consumer: c2.ID})
 	if got2 := e2.deliver(t, c2, 10); len(got2) != 5 {
 		t.Fatalf("backfill deliveries with lazy State Machine = %d, want 5", len(got2))

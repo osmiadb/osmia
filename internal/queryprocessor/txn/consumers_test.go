@@ -45,10 +45,10 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	tx := New(newSnapshot(7), &counter{}, request(t))
 	ack := commitrequest.ConsumerSettle{Stream: 3, Consumer: 9, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, SeekEpoch: 2, Token: 5, Action: commitrequest.SettleAck}
 	cancel := keyspace.Receipt{Kind: keyspace.ReceiptScheduled, ObjectID: 3, EventID: [16]byte{1}, Token: 5, Tenant: keyspace.ForTenant(typestest.TenantTypeID, "acme")}
-	if _, err := tx.Emit(3, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, 10); err != nil {
+	if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, 10); err != nil {
 		t.Fatal(err)
 	}
-	if err := tx.Settle(ack, false); err != nil {
+	if err := tx.Settle(ack); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Cancel(cancel); err != nil {
@@ -57,12 +57,12 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 	term := ack
 	term.Token++
 	term.Action, term.HasReason, term.Reason = commitrequest.SettleTerm, true, strings.Repeat("r", commitrequest.MaxReasonBytes)
-	if err := tx.Settle(term, true); err != nil {
+	if err := tx.Settle(term); err != nil {
 		t.Fatal(err)
 	}
 	epoch := ack
 	epoch.SeekEpoch++
-	if err := tx.Settle(epoch, false); err != nil {
+	if err := tx.Settle(epoch); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Recount(); err != nil {
@@ -73,7 +73,7 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []commitrequest.StreamOp{
-		commitrequest.StreamEmit{Stream: 3, Event: logentry.StreamEvent{Type: "e"}},
+		commitrequest.StreamEmit{Stream: 3, Name: "public.s", Event: logentry.StreamEvent{}},
 		ack,
 		commitrequest.StreamCancel{Stream: 3, HasTenant: true, TenantTypeID: typestest.TenantTypeID, Tenant: "acme", EventID: [16]byte{1}, Token: 5},
 		term,
@@ -85,8 +85,8 @@ func TestTheSettlementsOfATransaction(t *testing.T) {
 }
 
 // A settlement counts in the writes of its transaction the most that the
-// entry of the commit writes for it, which depends on its action and on the
-// retention of its Stream. A settlement that takes the writes over their
+// entry of the commit writes for it, which depends on its action. A
+// settlement that takes the writes over their
 // limit fails with TX_TOO_LARGE, and the transaction keeps no operation of
 // it.
 func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
@@ -94,24 +94,22 @@ func TestASettlementCountsInTheWritesOfItsTransaction(t *testing.T) {
 	term := ack
 	term.Action = commitrequest.SettleTerm
 	for _, c := range []struct {
-		name      string
-		s         commitrequest.ConsumerSettle
-		workQueue bool
+		name string
+		s    commitrequest.ConsumerSettle
 	}{
-		{"an ACK", ack, false},
-		{"an ACK on a 'WORKQUEUE' Stream", ack, true},
-		{"a TERM", term, false},
+		{"an ACK", ack},
+		{"a TERM", term},
 	} {
-		size, err := c.s.MaxWrites(c.workQueue)
+		size, err := c.s.MaxWrites()
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, room := range []int{size, size - 1} {
 			tx := New(newSnapshot(7), &counter{}, request(t))
-			if _, err := tx.Emit(3, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
+			if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
 				t.Fatal(err)
 			}
-			err := tx.Settle(c.s, c.workQueue)
+			err := tx.Settle(c.s)
 			switch {
 			case room == size && (err != nil || len(tx.streamOps) != 2 || tx.acct.Writes() != account.WritesMax):
 				t.Errorf("%s with %d bytes of room = %v with %d operations and %d bytes of writes, want no error, 2 operations, and %d bytes", c.name, room, err, len(tx.streamOps), tx.acct.Writes(), account.WritesMax)
@@ -156,7 +154,7 @@ func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
 	}
 	for _, room := range []int{size, size - 1} {
 		tx := New(newSnapshot(7), &counter{}, request(t))
-		if _, err := tx.Emit(3, "public.s", logentry.StreamEvent{Type: "e"}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
+		if _, err := tx.Emit(3, catalog.ObjectStream, "public.s", logentry.StreamEvent{}, commitrequest.Schedule{}, account.WritesMax-room); err != nil {
 			t.Fatal(err)
 		}
 		err := tx.Seek(seek, "public.c")
@@ -178,7 +176,7 @@ func TestASeekCountsInTheWritesOfItsTransaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: 3, Event: logentry.StreamEvent{Type: "e"}}, seek}; !reflect.DeepEqual(ops, want) {
+		if want := []commitrequest.StreamOp{commitrequest.StreamEmit{Stream: 3, Name: "public.s", Event: logentry.StreamEvent{}}, seek}; !reflect.DeepEqual(ops, want) {
 			t.Errorf("the operations are %+v, want %+v", ops, want)
 		}
 		_, err = tx.buildStreamOps(tx.snapshot, singleStream{catalog.NewStream(3)})

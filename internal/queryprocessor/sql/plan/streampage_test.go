@@ -11,8 +11,22 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
-// oneStream is a catalog with the namespace public and the Stream ev.
-type oneStream struct{ s *catalog.Stream }
+// oneStream is a catalog with the namespace public, the Stream ev with
+// TENANT KEY (tn) and the column typ, and the Stream gev without TENANT KEY
+// with the column typ.
+type oneStream struct{ s, g *catalog.Stream }
+
+// newOneStream returns the catalog of oneStream.
+func newOneStream() oneStream {
+	ev := catalog.NewStream(40)
+	ev.Schema = catalog.EventSchema{
+		Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}, {ID: 2, Name: "typ", Type: types.Of(types.String)}},
+		MaxColumnID: 2, TenantColumn: 1, TenantType: typestest.TenantTypeID,
+	}
+	gev := catalog.NewStream(41)
+	gev.Schema = catalog.EventSchema{Columns: []catalog.Column{{ID: 1, Name: "typ", Type: types.Of(types.String)}}, MaxColumnID: 1}
+	return oneStream{s: ev, g: gev}
+}
 
 func (c oneStream) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
 	switch {
@@ -20,13 +34,17 @@ func (c oneStream) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, b
 		return catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}, true, nil
 	case ns == catalog.PublicID && name == "ev":
 		return c.s.Object(), true, nil
+	case ns == catalog.PublicID && name == "gev":
+		return c.g.Object(), true, nil
 	}
 	return catalog.NameTarget{}, false, nil
 }
 
 func (c oneStream) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
-	if id == c.s.ID {
-		return c.s, true, nil
+	for _, d := range []catalog.Descriptor{c.s, c.g} {
+		if d.Object().ID == id {
+			return d, true, nil
+		}
 	}
 	return nil, false, nil
 }
@@ -39,7 +57,7 @@ func streamPageOf(t *testing.T, tn tenant.Key, sql string) (*PagePlan, error) {
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	c := oneStream{catalog.NewStream(40)}
+	c := newOneStream()
 	s, err := bind.Bind(p, bind.Catalog{Uses: c, Reads: c}, bind.Request{Tenant: tn, Query: true, Paginated: true})
 	if err != nil {
 		return nil, err
@@ -63,14 +81,14 @@ func TestAPaginatedSelectOfAStreamReadsByKeyOnlyInTheOrderOfSeq(t *testing.T) {
 		seqKey     int
 		timeBounds int
 	}{
-		{"SELECT type FROM ev ORDER BY seq", ForwardKeyOrder, 0, 0},
-		{"SELECT type FROM ev ORDER BY seq DESC", ReverseKeyOrder, 0, 0},
-		{"SELECT type FROM ev ORDER BY tenant DESC", ReverseKeyOrder, 1, 0},
-		{"SELECT type FROM ev ORDER BY tenant, seq DESC", ReverseKeyOrder, 1, 0},
-		{"SELECT type FROM ev ORDER BY emitted_at", NoKeyOrder, 1, 0},
-		{"SELECT type FROM ev ORDER BY seq, type", NoKeyOrder, 0, 0},
-		{"SELECT type FROM ev WHERE seq > 1 AND emitted_at < NOW() AND emitted_at >= NOW() ORDER BY seq", ForwardKeyOrder, 0, 2},
-		{"SELECT type FROM ev WHERE emitted_at < NOW() ORDER BY seq", ForwardKeyOrder, 0, 0},
+		{"SELECT typ FROM ev ORDER BY _seq", ForwardKeyOrder, 0, 0},
+		{"SELECT typ FROM ev ORDER BY _seq DESC", ReverseKeyOrder, 0, 0},
+		{"SELECT typ FROM ev ORDER BY tn DESC", ReverseKeyOrder, 1, 0},
+		{"SELECT typ FROM ev ORDER BY tn, _seq DESC", ReverseKeyOrder, 1, 0},
+		{"SELECT typ FROM ev ORDER BY _emitted_at", NoKeyOrder, 1, 0},
+		{"SELECT typ FROM ev ORDER BY _seq, typ", NoKeyOrder, 0, 0},
+		{"SELECT typ FROM ev WHERE _seq > 1 AND _emitted_at < NOW() AND _emitted_at >= NOW() ORDER BY _seq", ForwardKeyOrder, 0, 2},
+		{"SELECT typ FROM ev WHERE _emitted_at < NOW() ORDER BY _seq", ForwardKeyOrder, 0, 0},
 	} {
 		p, err := streamPageOf(t, tn, c.sql)
 		if err != nil {
@@ -82,15 +100,13 @@ func TestAPaginatedSelectOfAStreamReadsByKeyOnlyInTheOrderOfSeq(t *testing.T) {
 	}
 }
 
-// A paginated Query without a tenant reads the events with no tenant,
-// whatever its WHERE says of the tenant: no term narrows the read to the
-// events of one tenant.
+// A paginated Query without a tenant of a Stream without TENANT KEY reads
+// the events with no tenant.
 func TestAPaginatedQueryOfAStreamWithoutATenantReadsTheEventsWithNoTenant(t *testing.T) {
 	for _, sql := range []string{
-		"SELECT type FROM ev WHERE tenant IS NULL ORDER BY seq",
-		"SELECT type FROM ev WHERE seq > 1 AND tenant = 'acme' ORDER BY seq",
-		"SELECT type FROM ev ORDER BY seq",
-		"SELECT type FROM ev WHERE tenant = type ORDER BY seq",
+		"SELECT typ FROM gev WHERE typ IS NULL ORDER BY _seq",
+		"SELECT typ FROM gev WHERE _seq > 1 AND typ = 'acme' ORDER BY _seq",
+		"SELECT typ FROM gev ORDER BY _seq",
 	} {
 		p, err := streamPageOf(t, tenant.Key{}, sql)
 		if err != nil || p.Stream.Scan.Stream.Every || p.Stream.Scan.Stream.Tenant != (tenant.Key{}) {
@@ -115,17 +131,17 @@ func TestAPaginatedSelectOfScheduledEventsReadsByKeyOnlyInTheOrderOfVisibleAt(t 
 		order              KeyOrder
 		visibleKey, seqKey int
 	}{
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at", ForwardKeyOrder, 0, 1},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at DESC", ReverseKeyOrder, 0, 1},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY tenant, visible_at", ForwardKeyOrder, 1, 2},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at DESC, tenant DESC", ReverseKeyOrder, 0, 2},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at DESC, tenant", NoKeyOrder, 0, 2},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at, seq", ForwardKeyOrder, 0, 1},
-		{"SELECT type FROM scheduled_events(ev) WHERE emitted_at < NOW() AND seq > 1 ORDER BY visible_at", ForwardKeyOrder, 0, 1},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at, seq DESC", NoKeyOrder, 0, 1},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY seq", NoKeyOrder, -1, 0},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY visible_at, type", NoKeyOrder, 0, 2},
-		{"SELECT type FROM scheduled_events(ev) ORDER BY emitted_at", NoKeyOrder, -1, 1},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at", ForwardKeyOrder, 0, 1},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC", ReverseKeyOrder, 0, 1},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY tn, _visible_at", ForwardKeyOrder, 1, 2},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC, tn DESC", ReverseKeyOrder, 0, 2},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at DESC, tn", NoKeyOrder, 0, 2},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, _seq", ForwardKeyOrder, 0, 1},
+		{"SELECT typ FROM scheduled_events(ev) WHERE _emitted_at < NOW() AND _seq > 1 ORDER BY _visible_at", ForwardKeyOrder, 0, 1},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, _seq DESC", NoKeyOrder, 0, 1},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _seq", NoKeyOrder, -1, 0},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _visible_at, typ", NoKeyOrder, 0, 2},
+		{"SELECT typ FROM scheduled_events(ev) ORDER BY _emitted_at", NoKeyOrder, -1, 1},
 	} {
 		p, err := streamPageOf(t, tn, c.sql)
 		if err != nil {
@@ -142,9 +158,9 @@ func TestAPaginatedSelectOfScheduledEventsReadsByKeyOnlyInTheOrderOfVisibleAt(t 
 // scheduled events with no tenant, as a read of the visible events does.
 func TestAPaginatedQueryOfScheduledEventsWithoutATenantReadsTheEventsWithNoTenant(t *testing.T) {
 	for _, sql := range []string{
-		"SELECT type FROM scheduled_events(ev) WHERE tenant IS NULL ORDER BY visible_at",
-		"SELECT type FROM scheduled_events(ev) WHERE tenant = 'acme' ORDER BY name",
-		"SELECT type FROM scheduled_events(ev) ORDER BY visible_at",
+		"SELECT typ FROM scheduled_events(gev) WHERE typ IS NULL ORDER BY _visible_at",
+		"SELECT typ FROM scheduled_events(gev) WHERE typ = 'acme' ORDER BY _name",
+		"SELECT typ FROM scheduled_events(gev) ORDER BY _visible_at",
 	} {
 		p, err := streamPageOf(t, tenant.Key{}, sql)
 		if err != nil || p.Stream.Scan.Stream.Every || p.Stream.Scan.Stream.Tenant != (tenant.Key{}) {
@@ -153,32 +169,41 @@ func TestAPaginatedQueryOfScheduledEventsWithoutATenantReadsTheEventsWithNoTenan
 	}
 }
 
-// A read of scheduled_events() narrows by seq and by emitted_at as a read
-// of the Stream does: a Query without a tenant reads the events with no
-// tenant, which seq and emitted_at narrow, and a CROSS TENANT query reads
-// every tenant, which nothing narrows. EXPLAIN shows it as a read of the
+// A read of scheduled_events() narrows by _event_id and by _name with =, and
+// by _seq, by _visible_at, and by _emitted_at with bounds, in that order of
+// preference: a Query without a tenant reads the events with no tenant of a
+// Stream without TENANT KEY, which those narrow, and a CROSS TENANT query
+// reads every tenant of a Stream with TENANT KEY, which nothing narrows but
+// a term that gives the column of TENANT KEY: then the read takes that
+// tenant, which the other terms narrow. EXPLAIN shows it as a read of the
 // Stream with the key VISIBLE_AT, apart from a read of the visible events,
-// whose key is EVENT_SEQ. Its rows have the column receipt after the
-// columns of the events.
+// whose key is EVENT_SEQ. Its rows have the column _receipt after the
+// system columns of the events.
 func TestAReadOfScheduledEventsIsARowOfExplainWithItsOwnKey(t *testing.T) {
 	for _, c := range []struct {
 		sql       string
-		byTime    bool
+		index     catalog.EventIndex
 		bounds    int
+		key       bool
+		tenant    bool
+		width     int
 		wantReads string
 	}{
-		{"SELECT * FROM scheduled_events(ev)", false, 0, "STREAM public.ev VISIBLE_AT ()"},
-		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW()", false, 1, "STREAM public.ev VISIBLE_AT (seq)"},
-		{"SELECT * FROM scheduled_events(public.ev) AS s WHERE s.seq > 1 AND s.emitted_at < NOW() AND s.tenant = 'a'", false, 1, "STREAM public.ev VISIBLE_AT (seq)"},
-		{"SELECT * FROM scheduled_events(ev) WHERE emitted_at < NOW() AND tenant IS NULL", true, 1, "STREAM public.ev VISIBLE_AT (emitted_at)"},
-		{"CROSS TENANT SELECT * FROM scheduled_events(ev) WHERE seq > 1 AND tenant = 'a'", false, 0, "STREAM public.ev VISIBLE_AT ()"},
-		{"SELECT * FROM ev WHERE seq IN (SELECT seq FROM scheduled_events(ev))", false, 0, "STREAM public.ev EVENT_SEQ (); STREAM public.ev VISIBLE_AT ()"},
+		{"SELECT * FROM scheduled_events(gev)", catalog.IndexVisibleAt, 0, false, false, 10, "STREAM public.gev VISIBLE_AT ()"},
+		{"SELECT * FROM scheduled_events(public.gev) AS s WHERE s._seq > 1 AND s._emitted_at < NOW()", catalog.IndexEventSeq, 1, false, false, 10, "STREAM public.gev VISIBLE_AT (_seq)"},
+		{"SELECT * FROM scheduled_events(gev) WHERE _emitted_at < NOW() AND typ IS NULL", catalog.IndexEmittedAt, 1, false, false, 10, "STREAM public.gev VISIBLE_AT (_emitted_at)"},
+		{"SELECT * FROM scheduled_events(gev) WHERE _visible_at BETWEEN $p1 AND $p2 AND _emitted_at < NOW()", catalog.IndexVisibleAt, 2, false, false, 10, "STREAM public.gev VISIBLE_AT (_visible_at)"},
+		{"SELECT * FROM scheduled_events(gev) WHERE _name = $p1 AND _seq > 1", catalog.IndexEventName, 0, true, false, 10, "STREAM public.gev VISIBLE_AT (_name)"},
+		{"SELECT * FROM scheduled_events(gev) WHERE _event_id = $p1 AND _name = 'n'", catalog.IndexEventID, 0, true, false, 10, "STREAM public.gev VISIBLE_AT (_event_id)"},
+		{"CROSS TENANT SELECT * FROM scheduled_events(ev) WHERE _seq > 1", catalog.IndexVisibleAt, 0, false, false, 11, "STREAM public.ev VISIBLE_AT ()"},
+		{"CROSS TENANT SELECT * FROM scheduled_events(ev) WHERE _seq > 1 AND tn = 'a'", catalog.IndexEventSeq, 1, false, true, 11, "STREAM public.ev VISIBLE_AT (tn, _seq)"},
+		{"SELECT * FROM gev WHERE _seq IN (SELECT _seq FROM scheduled_events(gev))", catalog.IndexVisibleAt, 0, false, false, 10, "STREAM public.gev EVENT_SEQ (); STREAM public.gev VISIBLE_AT ()"},
 	} {
 		p, perr := syntax.Parse(c.sql)
 		if perr != nil {
 			t.Fatalf("parse %q: %v", c.sql, perr)
 		}
-		cat := oneStream{catalog.NewStream(40)}
+		cat := newOneStream()
 		s, err := bind.Bind(p, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Query: true})
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
@@ -190,8 +215,46 @@ func TestAReadOfScheduledEventsIsARowOfExplainWithItsOwnKey(t *testing.T) {
 				scheduled = scan
 			}
 		}
-		if scheduled == nil || scheduled.ByTime != c.byTime || len(scheduled.Lower)+len(scheduled.Upper) != c.bounds || scheduled.Width() != 11 {
-			t.Errorf("%s: the scan of the scheduled events is %+v, want by time %v, %d bounds, and 11 columns", c.sql, scheduled, c.byTime, c.bounds)
+		if scheduled == nil || scheduled.Index != c.index || len(scheduled.Lower)+len(scheduled.Upper) != c.bounds || (scheduled.Key != nil) != c.key || (scheduled.Tenant != nil) != c.tenant || scheduled.Width() != c.width {
+			t.Errorf("%s: the scan of the scheduled events is %+v, want the index %d, %d bounds, a key %t, a tenant %t, and %d columns", c.sql, scheduled, c.index, c.bounds, c.key, c.tenant, c.width)
+		}
+		if got := formatReads(Reads(pl)); got != c.wantReads {
+			t.Errorf("Reads(%q) = %q, want %q", c.sql, got, c.wantReads)
+		}
+	}
+}
+
+// A read of the visible events of a Stream narrows by _seq, or else by
+// _emitted_at, and a CROSS TENANT read of a Stream with TENANT KEY narrows
+// to one tenant by a term that gives the column of TENANT KEY.
+func TestAReadOfAStreamNarrowsByItsKeys(t *testing.T) {
+	for _, c := range []struct {
+		sql       string
+		query     bool
+		index     catalog.EventIndex
+		bounds    int
+		tenant    bool
+		wantReads string
+	}{
+		{"SELECT * FROM gev WHERE _seq >= 2 AND _emitted_at < NOW()", false, catalog.IndexEventSeq, 1, false, "STREAM public.gev EVENT_SEQ (_seq)"},
+		{"SELECT * FROM gev WHERE _emitted_at < NOW()", false, catalog.IndexEmittedAt, 1, false, "STREAM public.gev EVENT_SEQ (_emitted_at)"},
+		{"SELECT * FROM gev WHERE typ = 'x'", false, catalog.IndexEventSeq, 0, false, "STREAM public.gev EVENT_SEQ ()"},
+		{"CROSS TENANT SELECT * FROM ev WHERE _seq >= 2", true, catalog.IndexEventSeq, 0, false, "STREAM public.ev EVENT_SEQ ()"},
+		{"CROSS TENANT SELECT * FROM ev WHERE tn = $p1 AND _seq >= 2", true, catalog.IndexEventSeq, 1, true, "STREAM public.ev EVENT_SEQ (tn, _seq)"},
+	} {
+		p, perr := syntax.Parse(c.sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", c.sql, perr)
+		}
+		cat := newOneStream()
+		s, err := bind.Bind(p, bind.Catalog{Uses: cat, Reads: cat}, bind.Request{Query: c.query})
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		pl := Build(s.Statement)
+		scans := StreamScans(pl)
+		if len(scans) != 1 || scans[0].Index != c.index || len(scans[0].Lower)+len(scans[0].Upper) != c.bounds || (scans[0].Tenant != nil) != c.tenant {
+			t.Errorf("%s: the scans are %+v, want the index %d, %d bounds, and a tenant %t", c.sql, scans, c.index, c.bounds, c.tenant)
 		}
 		if got := formatReads(Reads(pl)); got != c.wantReads {
 			t.Errorf("Reads(%q) = %q, want %q", c.sql, got, c.wantReads)

@@ -76,13 +76,13 @@ var nestings = map[string]func(n int) string{
 		return "CREATE TABLE t (a INT64, CHECK (" + strings.Repeat("(", n-1) + "a" + strings.Repeat(")", n-1) + "))"
 	},
 	"settings": func(n int) string {
-		return "CREATE STREAM s (a = " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + ")"
+		return "CREATE STREAM s WITH (a = " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + ")"
 	},
 	"HEADERS": func(n int) string {
-		return "EMIT INTO s TYPE 1 HEADERS MAP['a' => " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + "] PAYLOAD 1"
+		return "EMIT INTO s HEADERS MAP['a' => " + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + "]"
 	},
 	"EMIT": func(n int) string {
-		return "EMIT INTO s TYPE 1 PAYLOAD " + strings.Repeat("(", n) + "1" + strings.Repeat(")", n)
+		return "EMIT INTO s (a) VALUES (" + strings.Repeat("(", n-1) + "1" + strings.Repeat(")", n-1) + ")"
 	},
 	"mixed": func(n int) string {
 		var b, e strings.Builder
@@ -172,24 +172,24 @@ var joins = map[string]func(n int) string{
 	"EXPLAIN":           func(n int) string { return "EXPLAIN SELECT " + nest(n-3, "1") + items },
 	// Each expression of an EMIT runs for each row that its FROM reads.
 	"the clauses of EMIT before FROM": func(n int) string {
-		return "EMIT INTO s TYPE 1 ORDERING KEY 1 HEADERS MAP['h' => ((1))] PAYLOAD " + nest(n-2, "1") + " VISIBLE AT ((1)) NAMED ((1))" + items
+		return "EMIT INTO s (a) VALUES (" + nest(n-3, "1") + ") ORDERING KEY 1 HEADERS MAP['h' => ((1))] VISIBLE AT ((1)) NAMED ((1))" + items
 	},
 	"the HEADERS of EMIT": func(n int) string {
-		return "EMIT INTO s TYPE 1 HEADERS MAP['h' => " + nest(n-3, "1") + "] PAYLOAD 1" + items
+		return "EMIT INTO s HEADERS MAP['h' => " + nest(n-3, "1") + "]" + items
 	},
 	"the WHERE of EMIT": func(n int) string {
-		return "EMIT INTO s TYPE 1 PAYLOAD 1" + items + " WHERE " + nest(n-2, "TRUE")
+		return "EMIT INTO s" + items + " WHERE " + nest(n-2, "TRUE")
 	},
 	"the ORDER BY of EMIT": func(n int) string {
-		return "EMIT INTO s TYPE 1 PAYLOAD 1" + items + " ORDER BY " + nest(n-2, "a")
+		return "EMIT INTO s" + items + " ORDER BY " + nest(n-2, "a")
 	},
 	"the RETURNING of EMIT": func(n int) string {
-		return "EMIT INTO s TYPE 1 PAYLOAD 1" + items + " RETURNING " + nest(n-2, "a")
+		return "EMIT INTO s" + items + " RETURNING " + nest(n-2, "a")
 	},
 	"a subquery of EMIT": func(n int) string {
-		return "EMIT INTO s TYPE (SELECT " + nest(n-5, "1") + items + ") PAYLOAD 1" + items
+		return "EMIT INTO s ORDERING KEY (SELECT " + nest(n-5, "1") + items + ")" + items
 	},
-	"EXPLAIN EMIT": func(n int) string { return "EXPLAIN EMIT INTO s TYPE 1 PAYLOAD " + nest(n-3, "1") + items },
+	"EXPLAIN EMIT": func(n int) string { return "EXPLAIN EMIT INTO s (a) VALUES (" + nest(n-4, "1") + ")" + items },
 	// The table of a DELETE and of an UPDATE is no item of the FROM of a
 	// query.
 	"a subquery of DELETE": func(n int) string {

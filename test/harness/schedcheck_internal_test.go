@@ -39,9 +39,10 @@ func receiptOf(t *testing.T, e logentry.StreamEvent) string {
 }
 
 // emitStep returns the EMIT of the event e to the Stream of the scheduled
-// events with the clauses after its PAYLOAD and their parameters.
+// events with the clauses after its VALUES and their parameters.
 func emitStep(e logentry.StreamEvent, clauses string, params ...Value) Step {
-	return Step{SQL: "EMIT INTO " + schedStream + " TYPE $p1 PAYLOAD $p2" + clauses, Params: append([]Value{StringValue(e.Type), BytesValue(e.Payload)}, params...)}
+	typ, payload := eventText(e)
+	return Step{SQL: "EMIT INTO " + schedStream + " (type, payload) VALUES ($p1, $p2)" + clauses, Params: append([]Value{StringValue(typ), BytesValue([]byte(payload))}, params...)}
 }
 
 // afterValue returns the INTERVAL of the period d.
@@ -55,10 +56,10 @@ func afterValue(d time.Duration) Value {
 func scheduledResult(t *testing.T, events ...logentry.StreamEvent) StepResult {
 	t.Helper()
 	res := readResult(events...)
-	res.Columns = append(res.Columns, Column{Name: "receipt"})
+	res.Columns = append(res.Columns, Column{Name: "_receipt"})
 	for k, e := range events {
 		if e.HasName {
-			res.Rows[k][7] = StringValue(e.Name)
+			res.Rows[k][5] = StringValue(e.Name)
 		}
 		res.Rows[k] = append(res.Rows[k], StringValue(receiptOf(t, e)))
 	}

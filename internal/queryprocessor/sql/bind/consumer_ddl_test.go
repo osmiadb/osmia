@@ -5,22 +5,30 @@ import (
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
-// streamsCatalog is a catalog with the namespace public, the 'WORKQUEUE'
-// Stream jobs (ID 2) with the Consumer mail (ID 4) of the filter email.#,
-// and the 'LIMITS' Stream log (ID 3).
-type streamsCatalog struct{ objects map[catalog.ObjectID]catalog.Descriptor }
+// streamsCatalog is a catalog with the namespace public, the Stream jobs
+// (ID 2) without TENANT KEY with the Consumer mail (ID 4), the Stream log
+// (ID 3) without TENANT KEY, and the Stream orders (ID 6) with TENANT KEY.
+type streamsCatalog struct {
+	objects map[catalog.ObjectID]catalog.Descriptor
+}
 
 func newStreamsCatalog() streamsCatalog {
 	jobs := catalog.NewStream(2)
-	jobs.Retention = catalog.RetentionWorkQueue
-	jobs.Consumers = []catalog.AttachedConsumer{{ID: 4, Namespace: catalog.PublicID, Schema: "public", Name: "mail", Filter: "email.#"}}
+	jobs.Consumers = []catalog.AttachedConsumer{{ID: 4, Namespace: catalog.PublicID, Schema: "public", Name: "mail"}}
 	mail := &catalog.Consumer{
-		ID: 4, Stream: 2, StreamSchema: "public", StreamName: "jobs", Filter: "email.#", StartAt: catalog.StartEarliest,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		ID: 4, Stream: 2, StreamSchema: "public", StreamName: "jobs", StartAt: catalog.StartEarliest,
+		MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
-	return streamsCatalog{objects: map[catalog.ObjectID]catalog.Descriptor{2: jobs, 3: catalog.NewStream(3), 4: mail}}
+	orders := catalog.NewStream(6)
+	orders.Schema = catalog.EventSchema{
+		Columns:     []catalog.Column{{ID: 1, Name: "tn", Type: typestest.Tenant(types.Of(types.String))}},
+		MaxColumnID: 1, TenantColumn: 1, TenantType: typestest.TenantTypeID,
+	}
+	return streamsCatalog{objects: map[catalog.ObjectID]catalog.Descriptor{2: jobs, 3: catalog.NewStream(3), 4: mail, 6: orders}}
 }
 
 func (c streamsCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
@@ -30,7 +38,7 @@ func (c streamsCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarg
 	if ns != catalog.PublicID {
 		return catalog.NameTarget{}, false, nil
 	}
-	id, ok := map[string]catalog.ObjectID{"jobs": 2, "log": 3, "mail": 4}[name]
+	id, ok := map[string]catalog.ObjectID{"jobs": 2, "log": 3, "mail": 4, "orders": 6}[name]
 	if !ok {
 		return catalog.NameTarget{}, false, nil
 	}
@@ -42,34 +50,36 @@ func (c streamsCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, boo
 	return d, ok, nil
 }
 
-// On a 'WORKQUEUE' Stream, a filter that overlaps the filter of another
-// Consumer fails with INVALID_REQUEST: the request names a Consumer that
-// the Stream cannot have, and no value of the setting alone is wrong. Its
-// Consumers start at the first event that it keeps.
-func TestAnOverlappingFilterOnAWorkQueueStreamIsAnInvalidRequest(t *testing.T) {
+// A CREATE CONSUMER without START AT and WITH starts at the latest event,
+// and takes max_inflight of 16 on a Stream without TENANT KEY, and
+// max_inflight_per_tenant of 16 on a Stream with it. The untyped form with
+// the settings in (...) after the name of the Stream is no statement.
+func TestABareConsumerTakesTheInflightOfItsStream(t *testing.T) {
 	c := newStreamsCatalog()
-	for sql, want := range map[string]reasons.Error{
-		"CREATE CONSUMER c ON jobs (filter = 'email.send')": reasons.InvalidRequest,
-		"CREATE CONSUMER c ON jobs":                         reasons.InvalidRequest,
-		"CREATE CONSUMER c ON jobs (filter = '*')":          reasons.InvalidRequest,
-		"CREATE CONSUMER c ON jobs (filter = 'sms.#')":      {},
-		"CREATE CONSUMER c ON log (filter = 'email.send')":  {},
+	for _, x := range []struct {
+		sql                    string
+		maxInflight, perTenant uint64
+	}{
+		{"CREATE CONSUMER c ON log", 16, 0},
+		{"CREATE CONSUMER c ON orders", 0, 16},
 	} {
-		s, err := bindIn(t, sql, c, c)
-		if got := reasonOf(err); got != want {
-			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
-			continue
-		}
+		s, err := bindIn(t, x.sql, c, c)
 		if err != nil {
-			continue
+			t.Fatalf("bind %q: %v", x.sql, err)
 		}
-		cc := s.(*CreateConsumer)
-		wantStart := catalog.StartLatest
-		if cc.Def.Stream == 2 {
-			wantStart = catalog.StartEarliest
+		def := s.(*CreateConsumer).Def
+		if def.StartAt != catalog.StartLatest || def.MaxInflight != x.maxInflight || def.MaxInflightPerTenant != x.perTenant {
+			t.Errorf("bind %q = %+v, want LATEST, max_inflight %d, and max_inflight_per_tenant %d", x.sql, def, x.maxInflight, x.perTenant)
 		}
-		if cc.Def.StartAt != wantStart || cc.Full != "public.c" || cc.Def.StreamFull() != "public."+map[catalog.ObjectID]string{2: "jobs", 3: "log"}[cc.Def.Stream] {
-			t.Errorf("bind %q = %+v, want the start %d", sql, cc.Def, wantStart)
+	}
+	for sql, want := range map[string]reasons.Error{
+		"CREATE CONSUMER c ON log WITH (filter = '#')":                reasons.InvalidRequest,
+		"CREATE CONSUMER c ON log WITH (start_at = 'EARLIEST')":       reasons.InvalidRequest,
+		"CREATE CONSUMER c ON log WITH (max_inflight_per_tenant = 4)": reasons.InvalidRequest,
+		"CREATE CONSUMER c ON orders WITH (max_inflight = 4)":         reasons.InvalidRequest,
+	} {
+		if _, err := bindIn(t, sql, c, c); reasonOf(err) != want {
+			t.Errorf("bind %q: %v, want the reason %v", sql, err, want)
 		}
 	}
 }
@@ -79,13 +89,13 @@ func TestAnOverlappingFilterOnAWorkQueueStreamIsAnInvalidRequest(t *testing.T) {
 // checks the retry delays of the result.
 func TestTheDefinitionOfAConsumer(t *testing.T) {
 	c := newStreamsCatalog()
-	s, err := bindIn(t, "CREATE CONSUMER c ON log (start_at = '1970-01-01T00:00:02+00:00', dead_letter_max_size = NULL)", c, c)
+	s, err := bindIn(t, "CREATE CONSUMER c ON log START AT TIMESTAMP '1970-01-01T00:00:02+00:00' WITH (dead_letter_max_size = NULL)", c, c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := catalog.Consumer{
-		Stream: 3, StreamSchema: "public", StreamName: "log", Filter: "#", StartAt: catalog.StartTime, StartAtMicros: 2_000_000,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		Stream: 3, StreamSchema: "public", StreamName: "log", StartAt: catalog.StartTime, StartAtMicros: 2_000_000,
+		MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
 	if got := *s.(*CreateConsumer).Def; got != want {
 		t.Errorf("CREATE CONSUMER binds to %+v, want %+v", got, want)
@@ -115,12 +125,12 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 func TestConsumerDDLWithIf(t *testing.T) {
 	c := newStreamsCatalog()
 	for sql, want := range map[string]reasons.Error{
-		"CREATE CONSUMER IF NOT EXISTS mail ON nope (filter = '')": {},
-		"CREATE CONSUMER IF NOT EXISTS log ON jobs":                {},
-		"DROP CONSUMER IF EXISTS nope":                             {},
-		"DROP CONSUMER IF EXISTS log":                              {},
-		"CREATE CONSUMER mail ON log":                              reasons.ObjectAlreadyExists,
-		"DROP CONSUMER log":                                        reasons.ObjectNotFound,
+		"CREATE CONSUMER IF NOT EXISTS mail ON nope WITH (ack_wait = '1 nanosecond')": {},
+		"CREATE CONSUMER IF NOT EXISTS log ON jobs":                                   {},
+		"DROP CONSUMER IF EXISTS nope":                                                {},
+		"DROP CONSUMER IF EXISTS log":                                                 {},
+		"CREATE CONSUMER mail ON log":                                                 reasons.ObjectAlreadyExists,
+		"DROP CONSUMER log":                                                           reasons.ObjectNotFound,
 	} {
 		s, err := bindIn(t, sql, c, c)
 		if got := reasonOf(err); got != want {

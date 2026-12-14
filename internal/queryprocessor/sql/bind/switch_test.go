@@ -199,7 +199,7 @@ func TestTheParameterOfASwitchTypesABareItem(t *testing.T) {
 // INVALID_REQUEST in bind: the switch is only in the top-level query of a
 // SELECT.
 func TestAnEmitRejectsASwitch(t *testing.T) {
-	const sql = "EMIT INTO ev TYPE u.t PAYLOAD X'' FROM unnest($p1) AS u(t STRING) ORDER BY SWITCH $s WHEN 'a' THEN u.t END"
+	const sql = "EMIT INTO ev (t) VALUES (u.t) FROM unnest($p1) AS u(t STRING) ORDER BY SWITCH $s WHEN 'a' THEN u.t END"
 	if _, err := bindEmit(t, sql); reasonOf(err) != reasons.InvalidRequest {
 		t.Errorf("bind %s: %v, want INVALID_REQUEST", sql, err)
 	}

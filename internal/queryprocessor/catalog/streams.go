@@ -9,18 +9,6 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// StreamRetention is how a Stream keeps its events.
-type StreamRetention uint8
-
-// The ways that a Stream keeps its events.
-const (
-	// RetentionLimits keeps the events within the limits of time and size
-	// of the Stream.
-	RetentionLimits StreamRetention = iota + 1
-	// RetentionWorkQueue drops an event when it is consumed.
-	RetentionWorkQueue
-)
-
 // StreamOnFull is what an EMIT does when a size limit of its Stream has no
 // room for its event.
 type StreamOnFull uint8
@@ -49,8 +37,7 @@ const (
 type Stream struct {
 	// ID is the object ID of the Stream. It is the part of the descriptor
 	// key, and not a part of the value.
-	ID        ObjectID
-	Retention StreamRetention
+	ID ObjectID
 	// MaxAgeMicros is the longest time that the Stream keeps an event after
 	// it became visible, at least StreamMaxAgeMinMicros.
 	HasMaxAge    bool
@@ -70,10 +57,10 @@ type Stream struct {
 }
 
 // NewStream returns the definition of a new Stream with the object ID id and
-// the default settings: it keeps its events within its limits, has no limit,
-// and rejects an EMIT when a limit has no room.
+// the default settings: it has no limit, and rejects an EMIT when a limit
+// has no room.
 func NewStream(id ObjectID) *Stream {
-	return &Stream{ID: id, Retention: RetentionLimits, OnFull: OnFullReject}
+	return &Stream{ID: id, OnFull: OnFullReject}
 }
 
 // Object returns the kind and the ID of the Stream.
@@ -88,15 +75,13 @@ func (s *Stream) Clone() *Stream {
 }
 
 // validate checks that s is a definition that a build can read and write:
-// it has an object ID, a known retention and a known on_full, and each limit
+// it has an object ID and a known on_full, and each limit
 // that it has is at least its lowest value, and each that it does not have
 // is 0, its Consumers are valid, and its events have a valid EventSchema.
 func (s *Stream) validate() error {
 	switch {
 	case s.ID == 0:
 		return fmt.Errorf("the stream has the object ID 0")
-	case s.Retention != RetentionLimits && s.Retention != RetentionWorkQueue:
-		return fmt.Errorf("the stream %d has a retention that this build does not know", s.ID)
 	case s.OnFull != OnFullReject && s.OnFull != OnFullDropOldest:
 		return fmt.Errorf("the stream %d has an on_full that this build does not know", s.ID)
 	case s.HasMaxAge && s.MaxAgeMicros < StreamMaxAgeMinMicros:
@@ -125,7 +110,6 @@ func (s *Stream) validate() error {
 // streamMessage returns the message of the definition s, which is valid.
 func streamMessage(s *Stream) *internalv1.StreamDescriptor {
 	msg := &internalv1.StreamDescriptor{
-		Retention:             internalv1.StreamRetention_STREAM_RETENTION_LIMITS,
 		HasMaxAge:             s.HasMaxAge,
 		MaxAgeMicros:          s.MaxAgeMicros,
 		HasMaxSize:            s.HasMaxSize,
@@ -136,17 +120,14 @@ func streamMessage(s *Stream) *internalv1.StreamDescriptor {
 		Consumers:             attachedMessages(s.Consumers),
 		Schema:                eventSchemaMessage(s.Schema),
 	}
-	if s.Retention == RetentionWorkQueue {
-		msg.Retention = internalv1.StreamRetention_STREAM_RETENTION_WORKQUEUE
-	}
 	if s.OnFull == OnFullDropOldest {
 		msg.OnFull = internalv1.StreamOnFull_STREAM_ON_FULL_DROP_OLDEST
 	}
 	return msg
 }
 
-// stream returns the definition of the Stream id in msg. A retention or an
-// on_full that this build does not know stays 0, which validate refuses. It
+// stream returns the definition of the Stream id in msg. An on_full that
+// this build does not know stays 0, which validate refuses. It
 // fails when a column of its events has a type that this build does not
 // know.
 func stream(id ObjectID, msg *internalv1.StreamDescriptor) (*Stream, error) {
@@ -164,13 +145,6 @@ func stream(id ObjectID, msg *internalv1.StreamDescriptor) (*Stream, error) {
 		MaxSizePerTenantBytes: msg.GetMaxSizePerTenantBytes(),
 		Consumers:             attached(msg.GetConsumers()),
 		Schema:                schema,
-	}
-	switch msg.GetRetention() {
-	case internalv1.StreamRetention_STREAM_RETENTION_LIMITS:
-		s.Retention = RetentionLimits
-	case internalv1.StreamRetention_STREAM_RETENTION_WORKQUEUE:
-		s.Retention = RetentionWorkQueue
-	case internalv1.StreamRetention_STREAM_RETENTION_UNSPECIFIED:
 	}
 	switch msg.GetOnFull() {
 	case internalv1.StreamOnFull_STREAM_ON_FULL_REJECT:
@@ -218,18 +192,13 @@ func (e *EventSchema) HasTenant() bool { return e.TenantColumn != 0 }
 
 // TakesTenant reports whether a request in the tenant of the tenant type
 // typeID, or in no tenant when has is false, is in the partition of the
-// events of e: a tenant of the tenant type of e with TENANT KEY, no tenant
-// for events with columns and no TENANT KEY, and any tenant or none for
-// events with no column, which take the tenant of the transaction that
-// emits them.
+// events of e: a tenant of the tenant type of e with TENANT KEY, and no
+// tenant without TENANT KEY.
 func (e *EventSchema) TakesTenant(has bool, typeID ObjectID) bool {
-	switch {
-	case e.HasTenant():
+	if e.HasTenant() {
 		return has && typeID == e.TenantType
-	case len(e.Columns) > 0:
-		return !has
 	}
-	return true
+	return !has
 }
 
 // ColumnIndex returns the position of the column id in e.Columns. found is

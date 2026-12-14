@@ -666,7 +666,7 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 	runScenario(t, interactive(AllConfigs(), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s"))
+		cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM s (type Nullable(STRING), payload Nullable(BYTES))"))
 
 		tx := cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (1)"))
@@ -674,7 +674,7 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 			sqlStep("SELECT id FROM t"),
 			sqlStep("INSERT INTO t (id) VALUES (2)"),
 			&osmiav1.SqlStep{Sql: "SELECT id FROM t", Assert: &osmiav1.Assertion{Condition: &osmiav1.Assertion_CountEq{CountEq: 2}}},
-			sqlStep("EMIT INTO s TYPE 'e' RETURNING seq, emitted_at"))
+			sqlStep("EMIT INTO s (type) VALUES ('e') RETURNING _seq, _emitted_at"))
 		if got.code != 0 || len(res.GetResults()) != 4 {
 			t.Fatalf("CommitTx with 4 steps = %v, want committed with 4 results", got)
 		}
@@ -691,8 +691,8 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 		wantIDs(t, "after the commit with steps", cl, 1, 2)
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
-		got, _ = tx.execute(t, sqlStep("EMIT INTO s TYPE 'e' RETURNING seq"))
-		checkFailure(t, "EMIT ... RETURNING seq before CommitTx", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
+		got, _ = tx.execute(t, sqlStep("EMIT INTO s (type) VALUES ('e') RETURNING _seq"))
+		checkFailure(t, "EMIT ... RETURNING _seq before CommitTx", got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{}})
 
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		tx.run(t, sqlStep("INSERT INTO t (id) VALUES (3)"))
@@ -705,7 +705,7 @@ func TestTheStepsOfCommitTxRunBeforeTheCommit(t *testing.T) {
 		got, _ = tx.commitWithSteps(t, sqlStep("INSERT INTO t (id) VALUES (5)"), sqlStep("INSERT INTO t (id) VALUES (1)"))
 		checkFailure(t, "CommitTx with a duplicate key", got, failure{connect.CodeAlreadyExists, "UNIQUE_VIOLATION", map[string]string{"constraint": "_pkey", "objectName": "public.t", "objectType": "TABLE", "stepIndex": "1"}})
 
-		divide := "EMIT INTO s TYPE 'e' RETURNING seq / (seq - seq)"
+		divide := "EMIT INTO s (type) VALUES ('e') RETURNING _seq / (_seq - _seq)"
 		tx = cl.begin(t, &osmiav1.BeginTx{})
 		got, _ = tx.commitWithSteps(t, sqlStep("SELECT id FROM t"), sqlStep(divide))
 		checkFailure(t, "CommitTx with a RETURNING that divides by 0", got, failure{connect.CodeOutOfRange, "DIVISION_BY_ZERO", map[string]string{"stepIndex": "1"}})

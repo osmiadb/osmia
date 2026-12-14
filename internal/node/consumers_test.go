@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand/v2"
-	"slices"
-	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -44,7 +41,7 @@ func createConsumer(t *testing.T, n *Node, name string, stream *catalog.Stream, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream.Consumers = append(stream.Consumers, catalog.AttachedConsumer{ID: def.ID, Namespace: catalog.PublicID, Schema: catalog.PublicName, Name: name, Filter: def.Filter})
+	stream.Consumers = append(stream.Consumers, catalog.AttachedConsumer{ID: def.ID, Namespace: catalog.PublicID, Schema: catalog.PublicName, Name: name})
 	sdesc, err := catalog.EncodeDescriptor(stream)
 	if err != nil {
 		t.Fatal(err)
@@ -57,10 +54,10 @@ func createConsumer(t *testing.T, n *Node, name string, stream *catalog.Stream, 
 	return def.ID
 }
 
-// consumerDef returns a Consumer with the default settings and the filter.
-func consumerDef(filter string) catalog.Consumer {
+// consumerDef returns a Consumer with the default settings.
+func consumerDef() catalog.Consumer {
 	return catalog.Consumer{
-		Filter: filter, StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
+		StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
 }
@@ -71,10 +68,10 @@ func TestAWorkerGetsTheEventsOfItsConsumer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		sid := createStream(t, n, "jobs", *def)
 		def.ID = sid
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, sid, *def, "", 3)
 		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
@@ -90,51 +87,11 @@ func TestAWorkerGetsTheEventsOfItsConsumer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(d.Payload) != fmt.Sprintf("event %d", i) || d.DeliverCount != 1 {
+			if string(payloadOf(d)) != fmt.Sprintf("event %d", i) || d.DeliverCount != 1 {
 				t.Errorf("delivery %d = %+v", i, d)
 			}
 		}
 	})
-}
-
-// The tree of the filters of a Stream finds the same Consumers as
-// catalog.MatchTopic, the rule of the matching, for random filters and
-// TYPEs.
-func TestTheTopicTreeMatchesAsMatchTopic(t *testing.T) {
-	rnd := rand.New(rand.NewPCG(1, 2))
-	words := []string{"a", "b", "c", "*", "#"}
-	gen := func(wild bool) string {
-		n := 1 + rnd.IntN(4)
-		segs := make([]string, n)
-		for i := range segs {
-			w := words[rnd.IntN(len(words))]
-			if !wild && (w == "*" || w == "#") {
-				w = "x"
-			}
-			segs[i] = w
-		}
-		return strings.Join(segs, ".")
-	}
-	for range 200 {
-		var tree topicTree
-		filters := map[uint64]string{}
-		for id := uint64(1); id <= 8; id++ {
-			filters[id] = gen(true)
-			tree.add(id, filters[id])
-		}
-		for range 50 {
-			typ := gen(false)
-			var want []uint64
-			for id := uint64(1); id <= 8; id++ {
-				if catalog.MatchTopic(filters[id], typ) {
-					want = append(want, id)
-				}
-			}
-			if got := tree.match(typ); !slices.Equal(got, want) {
-				t.Fatalf("the tree of %v matches %q with %v, and MatchTopic with %v", filters, typ, got, want)
-			}
-		}
-	}
 }
 
 // The credits of a worker add up to the largest uint64, and a credit past it
@@ -142,9 +99,9 @@ func TestTheTopicTreeMatchesAsMatchTopic(t *testing.T) {
 func TestTheCreditsOfAWorkerDoNotOverflow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		w, err := n.Subscribe(t.Context(), "public.w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -175,10 +132,10 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
 		emitEvents(t, n, def.ID, *def, "tenant-a", 2)
-		c := consumerDef("#")
+		c := consumerDef()
 		c.StartAt = catalog.StartEarliest
 		id := createConsumer(t, n, "w", def, "jobs", c)
 		sh := shardOf(n, "tenant-a")
@@ -250,9 +207,9 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		var hookErr error
 		emitted := false
 		n.consumers.asked = func(sh *shardUnit, _ commitrequest.Answer) {
@@ -260,7 +217,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 				return
 			}
 			emitted = true
-			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Type: "late", Payload: []byte("late")}}
+			op := commitrequest.StreamEmit{Stream: logentry.StreamID(def.ID), Event: logentry.StreamEvent{EventID: [16]byte{9}, Payload: eventPayload(t, def.Schema, "", []byte("late"))}}
 			ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{Snapshot: sh.log.CommittedLSN(), StreamOps: []commitrequest.StreamOp{op}, Catalog: sh.catalogVersion()})
 			if err == nil && ans.Kind == commitrequest.Committed {
 				sh.adj.Load().Release(ans.Ticket)
@@ -283,7 +240,7 @@ func TestASignalDuringARequestKeepsTheShardReady(t *testing.T) {
 		if queued != 1 || hookErr != nil {
 			t.Fatalf("when the node is idle, the worker has %d deliveries, %v, want the event of the hook", queued, hookErr)
 		}
-		if d, err := w.Next(t.Context()); err != nil || d.Type != "late" {
+		if d, err := w.Next(t.Context()); err != nil || string(payloadOf(d)) != "late" {
 			t.Fatalf("the worker got %+v, %v, want the event of the hook", d, err)
 		}
 	})
@@ -305,12 +262,16 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := clock.NewVirtual(clock.Real{})
 		n := streamNode(t, clk, nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
+		tdef := tenantStream()
+		tdef.ID = createStream(t, n, "tjobs", *tdef)
+		createConsumer(t, n, "tw", tdef, "tjobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "", 1)
-		emitEvents(t, n, def.ID, *def, "tenant-a", 1)
-		byTenant := deliverAll(t, n, "w", tenant.Key{}, 2)
+		emitEvents(t, n, tdef.ID, *tdef, "tenant-a", 1)
+		global := deliverAll(t, n, "w", tenant.Key{}, 1)[""]
+		a := deliverAll(t, n, "tw", tenant.Key{}, 1)["tenant-a"]
 		sh := shardOf(n, "tenant-a")
 		views := sh.machine.Views()
 		live := sh.adj.Swap(adjudicator.Start(adjudicator.Config{
@@ -318,11 +279,10 @@ func TestExtendOfAShardThatIsNotAvailableFailsAlone(t *testing.T) {
 			ReadChunk: queryprocessor.ReadChunk(stateViews{views}), ReadRange: readRange(views), Consumers: n.consumerSource(sh),
 		}))
 		t.Cleanup(func() { sh.adj.Store(live) })
-		a := byTenant["tenant-a"]
-		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
+		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "tw", Tenant: deliveredTenant(t, a), Receipt: a.Receipt}, 0); !hasReasonOf(err, reasons.LeaderUnavailable) {
 			t.Fatalf("Extend on the shard that takes no entry = %v, want LEADER_UNAVAILABLE", err)
 		}
-		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Receipt: byTenant[""].Receipt}, 0); err != nil {
+		if err := n.Extend(t.Context(), Lease{Kind: LeaseDelivery, Target: "w", Receipt: global.Receipt}, 0); err != nil {
 			t.Fatalf("Extend on the Global Shard = %v, want nil", err)
 		}
 	})
@@ -339,9 +299,9 @@ func TestTheCountersOfADroppedConsumerGo(t *testing.T) {
 			t.Fatal(err)
 		}
 		n := streamNode(t, clk, reg)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		id := createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		id := createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "", 1)
 		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {

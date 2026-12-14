@@ -76,7 +76,7 @@ func checkOutputLeaks(ops []Op, consumes []ConsumeRecord, lines []LogLine) []Vio
 		for _, sr := range op.Response.Results {
 			keep(sr.NextPageToken, "a page_token")
 			keep(sr.PrevPageToken, "a page_token")
-			col := slices.IndexFunc(sr.Columns, func(c Column) bool { return c.Name == "receipt" })
+			col := slices.IndexFunc(sr.Columns, func(c Column) bool { return c.Name == "_receipt" })
 			for _, row := range sr.Rows {
 				if col >= 0 && row[col].String != nil {
 					keep(*row[col].String, "a receipt")

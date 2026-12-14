@@ -22,7 +22,7 @@ const testConsumer uint64 = 77
 
 func testConsumerDef() *catalog.Consumer {
 	return &catalog.Consumer{
-		ID: catalog.ObjectID(testConsumer), Filter: "#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2,
+		ID: catalog.ObjectID(testConsumer), StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2,
 		AckWaitMicros: 1e6, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 	}
 }
@@ -105,7 +105,7 @@ func consumerEventID(n byte) [16]byte { return [16]byte{0: 1, 15: n} }
 // testEvent is the event n of the tenant tn of a test, with the ordering
 // key key, or none for "", visible at the time n.
 func testEvent(n byte, key string) keyspace.ConsumerEvent {
-	return keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: int64(n), Type: "t", HasOrderingKey: key != "", OrderingKey: key}
+	return keyspace.ConsumerEvent{StreamEventRef: keyspace.StreamEventRef{Pos: uint64(n), Size: 100}, Seq: uint64(n), VisibleAt: int64(n), HasOrderingKey: key != "", OrderingKey: key}
 }
 
 func tenantOfTest(tn string) keyspace.Tenant {
@@ -126,8 +126,8 @@ func (h *consumerHistory) streamEvent(tn string, n byte, key string) {
 	ev := testEvent(n, key)
 	h.c.streams.byID[id] = &committedEvent{
 		event: logentry.StreamEvent{
-			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, Type: ev.Type, HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn,
-			HasOrderingKey: key != "", OrderingKey: key, Payload: []byte(fmt.Sprintf("e%d.0;", n)),
+			EventID: id, Seq: ev.Seq, VisibleAt: ev.VisibleAt, HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn,
+			HasOrderingKey: key != "", OrderingKey: key, Payload: loadEventBytes("t", fmt.Sprintf("e%d.0;", n)),
 		},
 		lsn: 1, heldAt: 1,
 	}
@@ -804,7 +804,7 @@ func TestTheChecksOfTheConsumersReportAnEventThatAReadOfTheDLQReturnsTwice(t *te
 	id := eventIDText(consumerEventID(1))
 	read := Op{
 		ID: 0, Request: &Request{Method: MethodQuery, Life: 1, Steps: []Step{{SQL: "SELECT * FROM dead_letters(c_test)"}}}, Outcome: OK, Ended: 2,
-		Response: &Response{Results: []StepResult{{Columns: []Column{{Name: "event_id"}}, Rows: [][]Value{{{UUID: &id}}, {{UUID: &id}}}}}},
+		Response: &Response{Results: []StepResult{{Columns: []Column{{Name: "_event_id"}}, Rows: [][]Value{{{UUID: &id}}, {{UUID: &id}}}}}},
 	}
 	h := newConsumerHistory(t, read)
 	h.entry(-1, h.dlq("a", 1, 100, keyspace.DeadLetterTerm))

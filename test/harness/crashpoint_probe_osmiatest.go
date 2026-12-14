@@ -536,24 +536,24 @@ func probeMonotonicityAndCounters(
 		}
 	}
 
-	// 4. Stream seq counter non-reuse on ev_keep (shared, shard_0).
-	if evID, ok := metaNames["ev_keep"]; ok {
+	// 4. Stream seq counter non-reuse on ev_gkeep (shared, shard_0).
+	if evID, ok := metaNames[globalKeepStream]; ok {
 		preMaxSeq := preCrashStreamSeq(liveLayers[shardmap.GlobalID], uint64(evID))
 		evRes, eerr := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{
-				SQL:    "EMIT INTO ev_keep TYPE 'probe.check' PAYLOAD $p1 RETURNING seq",
+				SQL:    "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ('probe.check', $p1) RETURNING _seq",
 				Params: paramsOf(types.BytesValue("probe3")),
 			},
 		}, nil, nil)
 		if eerr != nil {
-			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-1", Message: fmt.Sprintf("post-restart EMIT into ev_keep failed: %v", eerr)})
+			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-1", Message: fmt.Sprintf("post-restart EMIT into ev_gkeep failed: %v", eerr)})
 		} else if len(evRes) == 1 && len(evRes[0].Rows) == 1 && len(evRes[0].Rows[0]) == 1 {
 			gotSeq := evRes[0].Rows[0][0].AsUint64()
 			if gotSeq <= preMaxSeq {
 				vs = append(vs, Violation{
 					Check:     CheckNameHistory,
 					Invariant: "EV-1",
-					Message:   fmt.Sprintf("post-restart Stream seq on ev_keep reused %d <= pre-crash max %d", gotSeq, preMaxSeq),
+					Message:   fmt.Sprintf("post-restart Stream seq on ev_gkeep reused %d <= pre-crash max %d", gotSeq, preMaxSeq),
 				})
 			}
 		}
@@ -669,7 +669,9 @@ func preCrashStreamSeq(m Model, streamID uint64) uint64 {
 // probeScheduledAndConsumer verifies Probe 4: advancing probeClock promotes
 // surviving scheduled events on ev_sched and expires/redelivers pre-crash
 // unacked in-flight deliveries on c_work (cold-start !st.Loaded &&
-// ShardInflightCount > 0) with DeliverCount >= 2.
+// ShardInflightCount > 0) with DeliverCount >= 2. The Streams of the load
+// have TENANT KEY: the probe reads the shard of compactTenant, whose events
+// the crash load schedules and leaves in process.
 func probeScheduledAndConsumer(
 	ctx context.Context,
 	n *node.Node,
@@ -691,9 +693,10 @@ func probeScheduledAndConsumer(
 
 	var hasDueSched bool
 	var activeInflightBefore int
-	v, err := n.ShardMachine(shardmap.GlobalID).Views().View()
+	shard := shardmap.Default().ShardForTenant(tenantType, compactTenant)
+	v, err := n.ShardMachine(shard).Views().View()
 	if err != nil {
-		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open shard_0 view before Probe 4: %v", err)}), false, false
+		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s before Probe 4: %v", shard, err)}), false, false
 	}
 	if hasSchedStream {
 		sp := keyspace.StreamShardSchedSpan(uint64(schedID))
@@ -717,7 +720,7 @@ func probeScheduledAndConsumer(
 	}
 	err = errors.Join(err, v.Close())
 	if err != nil {
-		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("inspect shard_0 before Probe 4: %v", err)}), false, false
+		return CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("inspect %s before Probe 4: %v", shard, err)}), false, false
 	}
 	if !hasDueSched && activeInflightBefore == 0 {
 		return nil, false, false
@@ -728,9 +731,9 @@ func probeScheduledAndConsumer(
 		return append(vs, Violation{Check: CheckNameHistory, Invariant: "EV-5", Message: fmt.Sprintf("AdvanceTransitions after clock advance failed: %v", err)}), false, false
 	}
 
-	v2, err := n.ShardMachine(shardmap.GlobalID).Views().View()
+	v2, err := n.ShardMachine(shard).Views().View()
 	if err != nil {
-		return append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open shard_0 view after AdvanceTransitions: %v", err)})...), false, false
+		return append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("open the view of %s after AdvanceTransitions: %v", shard, err)})...), false, false
 	}
 	if hasDueSched {
 		remainingDue := false
@@ -767,7 +770,7 @@ func probeScheduledAndConsumer(
 		}
 	}
 	if cerr := v2.Close(); cerr != nil {
-		vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("close shard_0 view after Probe 4: %v", cerr)})...)
+		vs = append(vs, CheckStop(Stop{Stopped: true, Cause: fmt.Sprintf("close the view of %s after Probe 4: %v", shard, cerr)})...)
 	}
 
 	if activeInflightBefore > 0 {
@@ -822,7 +825,7 @@ func probeScheduledAndConsumer(
 }
 
 func countActiveConsumerInflight(v *statemachine.View, consumerID uint64) (int, error) {
-	sp, err := keyspace.ConsumerInflightSpan(consumerID, keyspace.NoTenant(), keyspace.BandInStream)
+	sp, err := keyspace.ConsumerInflightSpan(consumerID, keyspace.ForTenant(tenantType, compactTenant), keyspace.BandInStream)
 	if err != nil {
 		return 0, err
 	}
@@ -858,11 +861,11 @@ func probeAtomicWriteAndRecheckpoint(
 	var vs []Violation
 	didAtomicWrite := false
 	_, hasT0 := metaNames["t0"]
-	_, hasKeep := metaNames["ev_keep"]
+	_, hasKeep := metaNames[globalKeepStream]
 	if hasT0 && hasKeep {
 		if _, err := executeTx(lead, ctx, tenant.Key{}, []queryprocessor.Step{
 			{SQL: "INSERT INTO t0 (k, w, b, n) VALUES (900005, 'probe5', false, 5)"},
-			{SQL: "EMIT INTO ev_keep TYPE 'probe.tx5' PAYLOAD $p1", Params: paramsOf(types.BytesValue("probe5"))},
+			{SQL: "EMIT INTO " + globalKeepStream + " (type, payload) VALUES ('probe.tx5', $p1)", Params: paramsOf(types.BytesValue("probe5"))},
 		}, nil, nil); err != nil {
 			vs = append(vs, Violation{Check: CheckNameHistory, Invariant: "TX-1", Message: fmt.Sprintf("post-restart atomic ExecuteTx of a row and an event failed: %v", err)})
 		} else {

@@ -76,9 +76,9 @@ func failingNode(t *testing.T, fsys vfs.FS) (*Node, *stopCalls) {
 func TestAFailedStepOfTheTasksOfTheStreamsStopsTheProcess(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, calls := failingNode(t, nil)
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		w, err := n.Subscribe(t.Context(), "w", tenant.Key{}, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -124,9 +124,9 @@ func TestCloseWaitsForADispatcherThatTheCloseOfAWorkerCloses(t *testing.T) {
 		if _, err := n.Lead(t.Context()); err != nil {
 			t.Fatalf("lead: %v", err)
 		}
-		def := catalog.NewStream(0)
+		def := testStream()
 		def.ID = createStream(t, n, "jobs", *def)
-		createConsumer(t, n, "w", def, "jobs", consumerDef("#"))
+		createConsumer(t, n, "w", def, "jobs", consumerDef())
 		emitEvents(t, n, def.ID, *def, "", 1)
 		entered, release := make(chan struct{}), make(chan struct{})
 		held := false
@@ -200,9 +200,9 @@ func TestAPassThatTheClockPassedRunsAgain(t *testing.T) {
 			pass: func(n *Node) *shardPass { return &n.transitions },
 			move: 2 * time.Second,
 			work: func(t *testing.T, n *Node) (func(), func() bool) {
-				def := catalog.NewStream(0)
+				def := testStream()
 				def.ID = createStream(t, n, "jobs", *def)
-				c := consumerDef("#")
+				c := consumerDef()
 				c.AckWaitMicros, c.MaxDeliver = 1_000_000, 1
 				id := uint64(createConsumer(t, n, "w", def, "jobs", c))
 				emitEvents(t, n, def.ID, *def, "", 1)

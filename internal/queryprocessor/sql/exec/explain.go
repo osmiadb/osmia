@@ -27,11 +27,11 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 	case *plan.TruncateTable:
 		tx.UseTable(of.Table.Def.ID, of.Table.Schema, of.Table.Object)
 	case *plan.Emit:
-		tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
+		useEvents(tx, of.Stream)
 	case *plan.Cancel:
 		useTarget(tx, of.Target)
 	case *plan.TruncateStream:
-		tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
+		useEvents(tx, of.Stream)
 	case *plan.TruncateQueue:
 		tx.UseQueue(of.ID, of.Schema, of.Object)
 	}

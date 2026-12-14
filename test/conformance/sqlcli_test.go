@@ -226,23 +226,27 @@ func TestSQLRefusesAnErrorInTheArguments(t *testing.T) {
 		args []string
 		env  []string
 	}{
-		"--token":                {args: []string{"--token", "t"}},
-		"OSMIA_TOKEN":            {env: []string{"OSMIA_TOKEN=t"}},
-		"--tls-ca":               {args: []string{"--tls-ca", "ca.pem"}},
-		"OSMIA_TLS_CA":           {env: []string{"OSMIA_TLS_CA=ca.pem"}},
-		"--insecure":             {args: []string{"--insecure"}},
-		"--insecure=false":       {args: []string{"--insecure=false"}},
-		"OSMIA_INSECURE":         {env: []string{"OSMIA_INSECURE=false"}},
-		"an unknown flag":        {args: []string{"--verbose"}},
-		"an argument":            {args: []string{"extra"}},
-		"a format":               {args: []string{"--format", "csv"}},
-		"OSMIA_FORMAT":           {env: []string{"OSMIA_FORMAT=csv"}},
-		"a flag twice":           {args: []string{"--tenant", "a", "--tenant", "b"}},
-		"a tenant with no type":  {args: []string{"--tenant", "acme"}},
-		"a tenant with no ID":    {args: []string{"--tenant", "tk_string:"}},
-		"an address with a host": {args: []string{"--addr", "10.0.0.1:7600"}},
-		"an address":             {args: []string{"--addr", "nowhere"}},
-		"-c with no value":       {args: []string{"-c"}},
+		"--token":                       {args: []string{"--token", "t"}},
+		"OSMIA_TOKEN":                   {env: []string{"OSMIA_TOKEN=t"}},
+		"--tls-ca":                      {args: []string{"--tls-ca", "ca.pem"}},
+		"OSMIA_TLS_CA":                  {env: []string{"OSMIA_TLS_CA=ca.pem"}},
+		"--insecure":                    {args: []string{"--insecure"}},
+		"--insecure=false":              {args: []string{"--insecure=false"}},
+		"OSMIA_INSECURE":                {env: []string{"OSMIA_INSECURE=false"}},
+		"an unknown flag":               {args: []string{"--verbose"}},
+		"an argument":                   {args: []string{"extra"}},
+		"a format":                      {args: []string{"--format", "csv"}},
+		"OSMIA_FORMAT":                  {env: []string{"OSMIA_FORMAT=csv"}},
+		"a flag twice":                  {args: []string{"--tenant", "a", "--tenant", "b"}},
+		"a tenant with no type":         {args: []string{"--tenant", "acme"}},
+		"a tenant with no ID":           {args: []string{"--tenant", "tk_string:"}},
+		"a tenant with an empty type":   {args: []string{"--tenant", ":acme"}},
+		"a tenant type of three parts":  {args: []string{"--tenant", "a.b.c:acme"}},
+		"a tenant type that is no name": {args: []string{"--tenant", "tk string:acme"}},
+		"OSMIA_TENANT with no type":     {env: []string{"OSMIA_TENANT=acme"}},
+		"an address with a host":        {args: []string{"--addr", "10.0.0.1:7600"}},
+		"an address":                    {args: []string{"--addr", "nowhere"}},
+		"-c with no value":              {args: []string{"-c"}},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -284,12 +288,14 @@ func TestSQLRefusesATransactionStatementThatDoesNotFit(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 	for name, args := range map[string][]string{
-		"COMMIT with no transaction":   {"-c", "COMMIT"},
-		"ROLLBACK with no transaction": {"-c", "ROLLBACK"},
-		"BEGIN FOR with no tenant":     {"-c", "BEGIN FOR"},
-		"BEGIN with another word":      {"-c", "BEGIN TRANSACTION"},
-		"two tenant IDs":               {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT 'tenant_2'"},
-		"a file that does not exist":   {"-f", "missing.sql"},
+		"COMMIT with no transaction":    {"-c", "COMMIT"},
+		"ROLLBACK with no transaction":  {"-c", "ROLLBACK"},
+		"BEGIN FOR with no tenant":      {"-c", "BEGIN FOR"},
+		"BEGIN with another word":       {"-c", "BEGIN TRANSACTION"},
+		"BEGIN FOR TENANT with no type": {"-c", "BEGIN FOR TENANT 'tenant_1'"},
+		"two tenant IDs":                {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_string 'tenant_2'"},
+		"two tenant types":              {"--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT tk_int64 'tenant_1'"},
+		"a file that does not exist":    {"-f", "missing.sql"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := sqlCLI(t, s, "", args...)

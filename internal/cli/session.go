@@ -51,10 +51,16 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 // StartJob, job control with ControlJob, operational control with Control,
 // and every other statement with ExecuteTx, each as its own transaction.
 //
-// BEGIN [READ ONLY] [FOR TENANT '<id>'] opens a Transaction stream at once,
-// and the statements up to COMMIT or ROLLBACK go through it. BEGIN CATALOG
-// opens a transaction on the client: the client checks each statement when
-// it arrives, holds it, and COMMIT sends them all in one ExecuteCatalogTx.
+// BEGIN [READ ONLY] [FOR TENANT <type> '<id>'] opens a Transaction stream at
+// once, and the statements up to COMMIT or ROLLBACK go through it. Its
+// tenant is the one of FOR TENANT, or of --tenant, or none: then the
+// transaction runs on the Global Shard. BEGIN CATALOG opens a transaction
+// on the client: the client checks each statement when it arrives, holds
+// it, and COMMIT sends them all in one ExecuteCatalogTx.
+//
+// With --tenant, the session runs only that tenant. It refuses a CROSS
+// TENANT query, operational control, DDL and authentication, BEGIN CATALOG,
+// and BEGIN FOR TENANT with another tenant, and sends nothing for them.
 //
 // A statement that fails in a transaction aborts it: the client closes the
 // Transaction stream at once, which releases the snapshot, or drops the
@@ -98,12 +104,14 @@ const (
 	txAborted
 )
 
-// transaction is the transaction of a session. stream is set in
+// transaction is the transaction of a session. stream and tenant are set in
 // txDataOpen and txReadOnlyOpen, and catalog holds the statements of
-// txCatalogBuffered.
+// txCatalogBuffered. tenant is nil for a transaction on the Global Shard,
+// and an aborted transaction keeps it.
 type transaction struct {
 	state   txState
 	stream  *osmiav1connect.DatabaseServiceTransactionClientStream
+	tenant  *osmiav1.TenantKey
 	catalog []string
 }
 
@@ -148,9 +156,28 @@ func (s *session) fail(err error) error {
 // rolls back the Transaction stream, which releases the snapshot at once,
 // or drops the held statements.
 func (s *session) abort() error {
+	tenant := s.tx.tenant
 	err := s.abandon()
-	s.tx = transaction{state: txAborted}
+	s.tx = transaction{state: txAborted, tenant: tenant}
 	return err
+}
+
+// tenant returns the tenant of the statements of the session: the tenant of
+// its transaction, or of --tenant outside one, or nil for none.
+func (s *session) tenant() *osmiav1.TenantKey {
+	if s.inTx() {
+		return s.tx.tenant
+	}
+	return s.opts.tenant
+}
+
+// crossTenant says whether stmt is a CROSS TENANT query, or EXPLAIN of one.
+func crossTenant(stmt syntax.Statement) bool {
+	if ex, ok := stmt.(*syntax.Explain); ok {
+		stmt = ex.Statement
+	}
+	q, ok := stmt.(*syntax.Query)
+	return ok && q.CrossTenant
 }
 
 // pagedQuery returns the query of sql when sql is a SELECT or EXPLAIN
@@ -218,10 +245,14 @@ func (s *session) run(ctx context.Context, sql string) error {
 		return s.rollback()
 	case s.tx.state == txCatalogBuffered:
 		return s.hold(sql)
-	case s.inTx():
-		return s.runInTx(ctx, sql)
 	}
 	parsed, err := syntax.Parse(sql)
+	if err == nil && s.opts.tenant != nil && crossTenant(parsed.Statement) {
+		return s.fail(errors.New("a CROSS TENANT query reads every tenant; run it without --tenant"))
+	}
+	if s.inTx() {
+		return s.runInTx(ctx, sql)
+	}
 	if err != nil {
 		pageSize, pageToken, _ := s.pageFor(sql)
 		return s.execute(ctx, sql, pageSize, pageToken)
@@ -236,23 +267,23 @@ func (s *session) run(ctx context.Context, sql string) error {
 		_, err := s.fetchQueryPage(ctx, sql, 0, "", true)
 		return err
 	case c.Sends(statements.RpcExecuteCatalogTx):
-		if s.opts.tenant != "" {
+		if s.opts.tenant != nil {
 			return &statementError{err: errors.New("a DDL or authentication statement has no tenant ID; run it without --tenant")}
 		}
 		return s.commitCatalog(ctx, "", []string{sql})
 	case c.Sends(statements.RpcStartJob):
-		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: tenantKey(s.opts.tenant), Tag: s.opts.tag})
+		resp, err := s.db.StartJob(ctx, &osmiav1.StartJobRequest{Sql: sql, Tenant: s.opts.tenant, Tag: s.opts.tag})
 		if err != nil {
 			return &statementError{err: rpcError("", err)}
 		}
 		return s.out.done("START JOB " + resp.GetJobId())
 	case c.Sends(statements.RpcControlJob):
-		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: tenantKey(s.opts.tenant)}); err != nil {
+		if _, err := s.db.ControlJob(ctx, &osmiav1.ControlJobRequest{Sql: sql, Tenant: s.opts.tenant}); err != nil {
 			return &statementError{err: rpcError("", err)}
 		}
 		return s.out.done(parsed.Statement.Kind().Name())
 	case c.Sends(statements.RpcControl):
-		if s.opts.tenant != "" {
+		if s.opts.tenant != nil {
 			return &statementError{err: errors.New("an operational control statement acts on the whole instance; run it without --tenant")}
 		}
 		if _, err := s.db.Control(ctx, &osmiav1.ControlRequest{Sql: sql}); err != nil {
@@ -373,20 +404,19 @@ func (s *session) runPaged(initialToken string, fetch func(token string, writeEm
 // Transaction stream at once. A failure leaves no transaction open.
 func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 	if tc.Catalog {
-		if s.opts.tenant != "" {
+		if s.opts.tenant != nil {
 			return &statementError{err: errors.New("BEGIN CATALOG: a transaction of DDL and authentication statements has no tenant ID; run it without --tenant")}
 		}
 		s.tx = transaction{state: txCatalogBuffered}
 		return s.out.done("BEGIN")
 	}
-	tn := tenantKey(s.opts.tenant)
+	tn := s.opts.tenant
 	if tc.Tenant != nil {
-		if tn != nil && tn.GetId() != tc.Tenant.ID {
-			return &statementError{err: errors.New("BEGIN: the tenant ID of FOR TENANT is not the tenant ID of --tenant; give one of them")}
+		named := &osmiav1.TenantKey{Type: fullName(tc.Tenant.Type), Id: tc.Tenant.ID}
+		if tn != nil && (named.GetType() != tn.GetType() || named.GetId() != tn.GetId()) {
+			return &statementError{err: errors.New("BEGIN: FOR TENANT names another tenant than --tenant, and a session with --tenant runs only that tenant")}
 		}
-		// FOR TENANT names no tenant type: the type is the one of --tenant,
-		// and without it the server refuses the tenant, which has no type.
-		tn = &osmiav1.TenantKey{Type: tn.GetType(), Id: tc.Tenant.ID}
+		tn = named
 	}
 	stream, err := s.openStream(ctx, &osmiav1.BeginTx{Tenant: tn, Tag: s.opts.tag, ReadOnly: tc.ReadOnly})
 	if err != nil {
@@ -396,7 +426,7 @@ func (s *session) begin(ctx context.Context, tc syntax.TxControl) error {
 	if tc.ReadOnly {
 		state = txReadOnlyOpen
 	}
-	s.tx = transaction{state: state, stream: stream}
+	s.tx = transaction{state: state, stream: stream, tenant: tn}
 	return s.out.done("BEGIN")
 }
 
@@ -555,7 +585,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 		err = errors.New("the server answered a statement with another response than step")
 	}
 	if err != nil {
-		s.tx = transaction{state: txAborted}
+		s.tx = transaction{state: txAborted, tenant: s.tx.tenant}
 		return pageResult{}, &statementError{err: rpcError("", closeStream(stream, err)), aborted: true}
 	}
 	step := resp.GetStep()
@@ -571,7 +601,7 @@ func (s *session) fetchStepPage(sql string, pageSize uint32, pageToken string, w
 func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint32, pageToken string, writeEmpty bool) (pageResult, error) {
 	stream, err := s.db.Query(ctx, &osmiav1.QueryRequest{
 		Sql:       sql,
-		Tenant:    tenantKey(s.opts.tenant),
+		Tenant:    s.opts.tenant,
 		Tag:       s.opts.tag,
 		PageSize:  pageSize,
 		PageToken: pageToken,
@@ -625,7 +655,7 @@ func (s *session) fetchQueryPage(ctx context.Context, sql string, pageSize uint3
 func (s *session) execute(ctx context.Context, sql string, pageSize uint32, pageToken string) error {
 	resp, err := s.db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{
 		Steps:  []*osmiav1.SqlStep{{Sql: sql, PageSize: pageSize, PageToken: pageToken}},
-		Tenant: tenantKey(s.opts.tenant),
+		Tenant: s.opts.tenant,
 		Tag:    s.opts.tag,
 	})
 	if err != nil {

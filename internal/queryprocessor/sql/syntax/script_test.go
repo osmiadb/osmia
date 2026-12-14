@@ -58,12 +58,21 @@ func TestParseTxControl(t *testing.T) {
 	}{
 		{"BEGIN", TxControl{Kind: statements.Begin}},
 		{"begin;", TxControl{Kind: statements.Begin}},
-		{"BEGIN FOR TENANT 'tenant_42'", TxControl{Kind: statements.Begin, Tenant: &ForTenant{ID: "tenant_42"}}},
-		{"Begin for tenant 'it''s' ;", TxControl{Kind: statements.Begin, Tenant: &ForTenant{ID: "it's"}}},
+		{"BEGIN FOR TENANT workspace_id 'tenant_42'", TxControl{Kind: statements.Begin, Tenant: &ForTenant{
+			Type: &ObjectName{Name: &Ident{At: 17, Name: "workspace_id"}}, ID: "tenant_42",
+		}}},
+		{"Begin for tenant billing.\"ws\" 'it''s' ;", TxControl{Kind: statements.Begin, Tenant: &ForTenant{
+			Type: &ObjectName{Schema: &Ident{At: 17, Name: "billing"}, Name: &Ident{At: 25, Name: "ws", Quoted: true}}, ID: "it's",
+		}}},
+		{"BEGIN FOR TENANT tenant 'a:b'", TxControl{Kind: statements.Begin, Tenant: &ForTenant{
+			Type: &ObjectName{Name: &Ident{At: 17, Name: "tenant"}}, ID: "a:b",
+		}}},
 		{"BEGIN CATALOG", TxControl{Kind: statements.Begin, Catalog: true}},
 		{"begin catalog;", TxControl{Kind: statements.Begin, Catalog: true}},
 		{"BEGIN READ ONLY", TxControl{Kind: statements.Begin, ReadOnly: true}},
-		{"BEGIN read only FOR TENANT 'a'", TxControl{Kind: statements.Begin, ReadOnly: true, Tenant: &ForTenant{ID: "a"}}},
+		{"BEGIN read only FOR TENANT t 'a'", TxControl{Kind: statements.Begin, ReadOnly: true, Tenant: &ForTenant{
+			Type: &ObjectName{Name: &Ident{At: 27, Name: "t"}}, ID: "a",
+		}}},
 		{"COMMIT", TxControl{Kind: statements.Commit}},
 		{" -- c\nrollback", TxControl{Kind: statements.Rollback}},
 	}
@@ -79,19 +88,23 @@ func TestParseTxControl(t *testing.T) {
 		}
 	}
 	for sql, want := range map[string]int{
-		"BEGIN FOR":                      9,
-		"BEGIN FOR TENANT":               16,
-		"BEGIN FOR TENANT tenant_1":      17,
-		"BEGIN TRANSACTION":              6,
-		"COMMIT WORK":                    7,
-		"ROLLBACK; SELECT 1":             10,
-		"BEGIN FOR TENANT 'a":            17,
-		"BEGIN READ":                     10,
-		"BEGIN READ WRITE":               11,
-		"BEGIN ONLY":                     6,
-		"BEGIN CATALOG READ ONLY":        14,
-		"BEGIN CATALOG FOR TENANT 'a'":   14,
-		"BEGIN FOR TENANT 'a' READ ONLY": 21,
+		"BEGIN FOR":                        9,
+		"BEGIN FOR TENANT":                 16,
+		"BEGIN FOR TENANT 'tenant_1'":      17,
+		"BEGIN FOR TENANT tenant_1":        25,
+		"BEGIN FOR TENANT a.b.c 'x'":       20,
+		"BEGIN FOR TENANT a. 'x'":          20,
+		"BEGIN FOR TENANT t tenant_1":      19,
+		"BEGIN TRANSACTION":                6,
+		"COMMIT WORK":                      7,
+		"ROLLBACK; SELECT 1":               10,
+		"BEGIN FOR TENANT t 'a":            19,
+		"BEGIN READ":                       10,
+		"BEGIN READ WRITE":                 11,
+		"BEGIN ONLY":                       6,
+		"BEGIN CATALOG READ ONLY":          14,
+		"BEGIN CATALOG FOR TENANT t 'a'":   14,
+		"BEGIN FOR TENANT t 'a' READ ONLY": 23,
 	} {
 		_, ok, err := ParseTxControl(sql)
 		if !ok || err == nil {
@@ -100,6 +113,24 @@ func TestParseTxControl(t *testing.T) {
 		}
 		if at, _ := err.Offset(); at != want {
 			t.Errorf("ParseTxControl(%q) error at %d, want %d: %v", sql, at, want, err)
+		}
+	}
+}
+
+func TestParseObjectName(t *testing.T) {
+	for text, want := range map[string]*ObjectName{
+		"w":             {Name: &Ident{At: 0, Name: "w"}},
+		"billing.ws":    {Schema: &Ident{At: 0, Name: "billing"}, Name: &Ident{At: 8, Name: "ws"}},
+		` "a b" . "c" `: {Schema: &Ident{At: 1, Name: "a b", Quoted: true}, Name: &Ident{At: 9, Name: "c", Quoted: true}},
+	} {
+		got, err := ParseObjectName(text)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("ParseObjectName(%q) = %+v, %v; want %+v", text, got, err, want)
+		}
+	}
+	for _, text := range []string{"", "a.b.c", "a.", ".a", "a b", "'a'", "a;", "SELECT", "a:b", `""`} {
+		if got, err := ParseObjectName(text); err == nil {
+			t.Errorf("ParseObjectName(%q) = %+v, want an error", text, got)
 		}
 	}
 }

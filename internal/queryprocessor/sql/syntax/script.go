@@ -58,7 +58,7 @@ func Blank(text string) bool {
 }
 
 // TxControl is a statement that begins or ends an interactive transaction
-// in the CLI: BEGIN [CATALOG | [READ ONLY] [FOR TENANT '<tenant ID>']],
+// in the CLI: BEGIN [CATALOG | [READ ONLY] [FOR TENANT <type> '<tenant ID>']],
 // COMMIT, or ROLLBACK. The CLI does not send it to the server as SQL.
 type TxControl struct {
 	// Kind is statements.Begin, statements.Commit, or statements.Rollback.
@@ -71,8 +71,11 @@ type TxControl struct {
 	Tenant *ForTenant
 }
 
-// ForTenant is the tenant that FOR TENANT of BEGIN names.
+// ForTenant is the tenant that FOR TENANT of BEGIN names: the name of a
+// tenant type and a tenant ID.
 type ForTenant struct {
+	// Type is the name of the tenant type, with or without its namespace.
+	Type *ObjectName
 	// ID is the tenant ID.
 	ID string
 }
@@ -117,7 +120,8 @@ func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 			if !p.acceptKeyword("TENANT") {
 				p.unexpected("TENANT")
 			}
-			tc.Tenant = &ForTenant{ID: p.expect(tString).text}
+			typ := p.objectName("the name of a tenant type")
+			tc.Tenant = &ForTenant{Type: typ, ID: p.expect(tString).text}
 		}
 	}
 	if p.peek().kind == tSemicolon {
@@ -127,4 +131,24 @@ func ParseTxControl(sql string) (tc TxControl, ok bool, err *Error) {
 		p.unexpected("the end of the statement")
 	}
 	return tc, true, nil
+}
+
+// ParseObjectName reads text as the name of an object, with or without its
+// namespace, and nothing else.
+func ParseObjectName(text string) (name *ObjectName, err *Error) {
+	p := &parser{lex: lexer{src: text}}
+	defer func() {
+		if r := recover(); r != nil {
+			e, isErr := r.(*Error)
+			if !isErr {
+				panic(r)
+			}
+			name, err = nil, e
+		}
+	}()
+	name = p.objectName("the name of an object")
+	if p.peek().kind != tEOF {
+		p.unexpected("the end of the name")
+	}
+	return name, nil
 }

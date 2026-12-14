@@ -10,6 +10,7 @@ import (
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	clidefs "github.com/osmiadb/osmia/internal/gen/defs/cli"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
 // usageError is an error in the command line or the settings. The command
@@ -35,8 +36,10 @@ const (
 
 // remoteOptions are the values of the common options of a remote command.
 type remoteOptions struct {
-	addr   string
-	tenant string
+	addr string
+	// tenant is the tenant of --tenant, with the full name of its type, or
+	// nil without --tenant.
+	tenant *osmiav1.TenantKey
 	tag    string
 	format string
 }
@@ -146,14 +149,15 @@ func parseRemote(cmd clidefs.Command, args []string, own []commandFlag, lookupEn
 	}
 	opts := remoteOptions{
 		addr:   valueOr(values, clidefs.OptionAddr),
-		tenant: values[clidefs.OptionTenant.Name()],
 		tag:    values[clidefs.OptionTag.Name()],
 		format: values[clidefs.OptionFormat.Name()],
 	}
-	if opts.tenant != "" {
-		if typ, id, ok := strings.Cut(opts.tenant, ":"); !ok || typ == "" || id == "" {
-			return remoteOptions{}, nil, usagef("%s takes <type>:<id>, the name of a tenant type and a tenant ID, but got %q", clidefs.OptionTenant.Name(), opts.tenant)
+	if v, ok := values[clidefs.OptionTenant.Name()]; ok && v != "" {
+		tn, err := parseTenant(v)
+		if err != nil {
+			return remoteOptions{}, nil, err
 		}
+		opts.tenant = tn
 	}
 	if _, ok := values[clidefs.OptionFormat.Name()]; !ok {
 		opts.format = formatJSON
@@ -266,13 +270,36 @@ func writeCommonOptions(b *strings.Builder, cmd clidefs.Command) {
 	}
 }
 
-// tenantKey returns the tenant of a request from the value <type>:<id> of
-// --tenant, which the options checked, or nil for an empty value: the
-// request then has no tenant.
-func tenantKey(s string) *osmiav1.TenantKey {
-	if s == "" {
-		return nil
+// parseTenant reads the value <type>:<id> of --tenant. The first ':' ends
+// the name of the tenant type, so the tenant ID can hold ':'.
+func parseTenant(v string) (*osmiav1.TenantKey, error) {
+	typ, id, ok := strings.Cut(v, ":")
+	if !ok || typ == "" || id == "" {
+		return nil, usagef("%s takes <type>:<id>, the name of a tenant type and a tenant ID, but got %q", clidefs.OptionTenant.Name(), v)
 	}
-	typ, id, _ := strings.Cut(s, ":")
-	return &osmiav1.TenantKey{Type: typ, Id: id}
+	name, perr := syntax.ParseObjectName(typ)
+	if perr != nil {
+		return nil, usagef("%s takes <type>:<id>, and %q is not the name of a tenant type, [<namespace>.]<type>: %v", clidefs.OptionTenant.Name(), typ, perr)
+	}
+	return &osmiav1.TenantKey{Type: fullName(name), Id: id}, nil
+}
+
+// fullName returns the name <namespace>.<name> of an object, with the
+// namespace public when name has none.
+func fullName(name *syntax.ObjectName) string {
+	return namespaceOf(name) + "." + name.Name.Name
+}
+
+// namespaceOf returns the namespace of the name of an object: public when
+// name has none.
+func namespaceOf(name *syntax.ObjectName) string {
+	if name.Schema != nil {
+		return name.Schema.Name
+	}
+	return "public"
+}
+
+// tenantText returns the text <type>:<id> of the tenant tn.
+func tenantText(tn *osmiav1.TenantKey) string {
+	return tn.GetType() + ":" + tn.GetId()
 }

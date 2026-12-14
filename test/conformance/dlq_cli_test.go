@@ -51,11 +51,14 @@ func checkDLQ(t *testing.T, g *client, types ...string) {
 }
 
 // osmia dlq redrive and osmia dlq delete take the events of the DLQ for
-// which --where holds: the events with no tenant, or the events of the
-// tenant of --tenant. --limit takes the oldest first. A second run takes the
-// events that the first one left. --dry-run and a run on a standard input
-// that is not a terminal without --yes change nothing, and the second fails
-// with the exit code 3. Redriven events are delivered again.
+// which --where holds: with --tenant, the events of that tenant; without it,
+// the events with no tenant and the events of every tenant. The summary
+// names a tenant by the full name of its type and its tenant ID. --limit
+// takes the events with no tenant first, then the tenants in order, and the
+// oldest first in each. A second run takes the events that the first one
+// left. --dry-run and a run on a standard input that is not a terminal
+// without --yes change nothing, and the second fails with the exit code 3.
+// Redriven events are delivered again.
 func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
@@ -64,17 +67,25 @@ func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 
 		for _, cmd := range []string{"redrive", "delete"} {
 			for _, tc := range []struct {
-				args  []string
-				total float64
+				args    []string
+				total   float64
+				tenants []any
 			}{
-				{nil, 2},
-				{[]string{"--tenant", "tk_string:beta"}, 1},
+				{nil, 5, []any{nil, "public.tk_string:acme", "public.tk_string:beta"}},
+				{[]string{"--tenant", "tk_string:beta"}, 1, []any{"public.tk_string:beta"}},
 			} {
 				r := dlqCLI(t, s, append([]string{cmd, "w", "--dry-run"}, tc.args...)...)
 				r.wantExit(t, 0)
 				recs := r.jsonRecords(t)
 				if len(recs) != 1 || recs[0]["total"] != tc.total {
-					t.Errorf("osmia dlq %s --dry-run %v shows %v, want a total of %v", cmd, tc.args, recs, tc.total)
+					t.Fatalf("osmia dlq %s --dry-run %v shows %v, want a total of %v", cmd, tc.args, recs, tc.total)
+				}
+				var tenants []any
+				for _, b := range recs[0]["breakdown"].([]any) {
+					tenants = append(tenants, b.(map[string]any)["tenant"])
+				}
+				if !slices.Equal(tenants, tc.tenants) {
+					t.Errorf("osmia dlq %s --dry-run %v shows the tenants %v, want %v", cmd, tc.args, tenants, tc.tenants)
 				}
 			}
 			dlqCLI(t, s, cmd, "w").wantExit(t, 3)
@@ -88,18 +99,20 @@ func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 			t.Errorf("the deliveries after the redrive are %v, want a1", redriven)
 		}
 
-		dlqCLI(t, s, "redrive", "public.w", "--yes", "--where", "type <> 'e2'").wantExit(t, 0)
-		checkDLQ(t, g, "a2", "b1", "e2")
-		cs.credit(t, 1)
-		if redriven := eventTypes(cs.take(t, 1)); !slices.Equal(redriven, []string{"e1"}) {
-			t.Errorf("the deliveries after the redrive are %v, want e1", redriven)
+		dlqCLI(t, s, "redrive", "public.w", "--yes", "--where", "type <> 'e2'", "--limit", "2").wantExit(t, 0)
+		checkDLQ(t, g, "b1", "e2")
+		cs.credit(t, 2)
+		redriven := eventTypes(cs.take(t, 2))
+		slices.Sort(redriven)
+		if !slices.Equal(redriven, []string{"a2", "e1"}) {
+			t.Errorf("the deliveries after the redrive are %v, want a2 and e1", redriven)
 		}
 
-		dlqCLI(t, s, "delete", "w", "--yes").wantExit(t, 0)
-		checkDLQ(t, g, "a2", "b1")
-		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "tk_string:acme").wantExit(t, 0)
-		checkDLQ(t, g, "b1")
 		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "tk_string:beta", "--format", "table").wantExit(t, 0)
+		checkDLQ(t, g, "e2")
+		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "tk_string:acme").wantExit(t, 0)
+		checkDLQ(t, g, "e2")
+		dlqCLI(t, s, "delete", "w", "--yes").wantExit(t, 0)
 		checkDLQ(t, g)
 	}))
 }

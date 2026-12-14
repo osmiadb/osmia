@@ -53,16 +53,17 @@ func TestSQLScriptRollsBackAnOpenTransaction(t *testing.T) {
 	}
 }
 
-// BEGIN FOR TENANT runs the transaction with the tenant ID, which is the
-// tenant ID of --tenant, and --tenant gives the tenant of a BEGIN without
-// one.
+// BEGIN [READ ONLY] FOR TENANT <type> '<id>' runs the transaction with that
+// tenant, with or without --tenant of the same tenant, and --tenant gives
+// the tenant of a BEGIN without one.
 func TestSQLBeginForTenant(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
 	sqlCLI(t, s, "", "-c", createTKString).wantExit(t, 0)
 	sqlCLI(t, s, "", "-c", createInvoices).wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT 'tenant_1'; INSERT INTO invoices (id, amount) VALUES (1, 10); COMMIT;").wantExit(t, 0)
-	sqlCLI(t, s, "", "--tenant", "tk_string:tenant_2", "-c", "BEGIN; INSERT INTO invoices (id, amount) VALUES (2, 20); COMMIT;").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:tenant_1", "-c", "BEGIN FOR TENANT public.tk_string 'tenant_1'; INSERT INTO invoices (id, amount) VALUES (1, 10); COMMIT;").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "public.tk_string:tenant_2", "-c", "BEGIN; INSERT INTO invoices (id, amount) VALUES (2, 20); COMMIT;").wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", "BEGIN READ ONLY FOR TENANT tk_string 'tenant_3'; COMMIT; BEGIN FOR TENANT tk_string 'tenant_3'; INSERT INTO invoices (id, amount) VALUES (3, 30); COMMIT;").wantExit(t, 0)
 	r := sqlCLI(t, s, "", "-c", "CROSS TENANT SELECT tenant_id, id FROM invoices ORDER BY id")
 	r.wantExit(t, 0)
 	var tenants []any
@@ -71,8 +72,30 @@ func TestSQLBeginForTenant(t *testing.T) {
 			tenants = append(tenants, v)
 		}
 	}
-	if want := []any{"tenant_1", "tenant_2"}; !slices.Equal(tenants, want) {
+	if want := []any{"tenant_1", "tenant_2", "tenant_3"}; !slices.Equal(tenants, want) {
 		t.Errorf("the tenant IDs of the rows are %v, want %v", tenants, want)
+	}
+}
+
+// A session with --tenant runs only that tenant: a CROSS TENANT query fails,
+// in and out of a transaction, and writes no rows. Without --tenant, the
+// same query reads every tenant.
+func TestSQLRefusesACrossTenantQueryWithATenant(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", createTKString).wantExit(t, 0)
+	sqlCLI(t, s, "", "-c", createInvoices).wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:tenant_1", "-c", "INSERT INTO invoices (id, amount) VALUES (1, 10)").wantExit(t, 0)
+	const cross = "CROSS TENANT SELECT tenant_id, id FROM invoices"
+	if r := sqlCLI(t, s, "", "-c", cross); r.code != 0 || len(r.jsonRecords(t)) != 1 {
+		t.Fatalf("without --tenant, %s exited with %d and wrote %v, want the row", cross, r.code, r.jsonRecords(t))
+	}
+	for _, script := range []string{cross, "BEGIN READ ONLY; " + cross + "; COMMIT;"} {
+		r := sqlCLI(t, s, "", "--tenant", "tk_string:tenant_1", "-c", script)
+		r.wantExit(t, 1)
+		if strings.Contains(r.stdout, "tenant_id") || r.stderr == "" {
+			t.Errorf("with --tenant, %q wrote %q and the error %q, want only an error", script, r.stdout, r.stderr)
+		}
 	}
 }
 

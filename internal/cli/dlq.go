@@ -67,39 +67,39 @@ type dlqRun struct {
 	opts   remoteOptions
 	// consumer and where are the text of the arguments. Each is followed by
 	// a line break in a statement, so that a comment at its end does not
-	// hide the text after it.
-	consumer string
-	where    string
-	hasWhere bool
-	limit    uint64
-	hasLimit bool
-	dryRun   bool
+	// hide the text after it. consumerName is the name of the consumer.
+	consumer     string
+	consumerName *syntax.ObjectName
+	where        string
+	hasWhere     bool
+	limit        uint64
+	hasLimit     bool
+	dryRun       bool
 }
 
 // dlqGroup is the events of the DLQ that the run takes with one tenant and
-// one dead_letter_reason.
+// one dead_letter_reason. tenant is nil for the events with no tenant.
 type dlqGroup struct {
-	tenant    string
-	hasTenant bool
-	reason    string
-	count     uint64
+	tenant *osmiav1.TenantKey
+	reason string
+	count  uint64
 }
 
 // dlqTenant is the events of the DLQ that the run takes with one tenant, or
-// with no tenant: the count that match, the count that the run takes, and
-// the latest dead_lettered_at of the matching events. An event that enters
-// the DLQ after the summary has a later dead_lettered_at, so the run does
-// not take it, also when a worker fails a redriven event again at once.
+// with no tenant (nil): the count that match, the count that the run takes,
+// and the latest dead_lettered_at of the matching events. An event that
+// enters the DLQ after the summary has a later dead_lettered_at, so the run
+// does not take it, also when a worker fails a redriven event again at once.
 type dlqTenant struct {
-	tenant    string
-	hasTenant bool
-	matched   uint64
-	planned   uint64
-	cutoff    *timestamppb.Timestamp
+	tenant  *osmiav1.TenantKey
+	matched uint64
+	planned uint64
+	cutoff  *timestamppb.Timestamp
 }
 
 // dlqPlan is the summary of the events that a run takes, in the order of
-// the tenants, with no tenant first.
+// the tenants: with --tenant, its tenant; without it, no tenant first, and
+// then the tenants in the order of their types and their tenant IDs.
 type dlqPlan struct {
 	groups  []dlqGroup
 	tenants []dlqTenant
@@ -108,7 +108,7 @@ type dlqPlan struct {
 }
 
 // runDLQ runs osmia dlq redrive or osmia dlq delete. It reads the summary of
-// the matching events with one Query, shows it, and asks for a confirmation
+// the matching events of each tenant, shows it, and asks for a confirmation
 // unless --yes or --dry-run is given. Then it sends the statement of the
 // action in chunks, one ExecuteTx for each chunk, with the tenant of the
 // events of the chunk. It takes at most the events of the summary.
@@ -200,7 +200,7 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 		},
 		yes: hasYes && yes == "true",
 	}
-	if err := checkConsumerName(r.consumer); err != nil {
+	if r.consumerName, err = parseConsumerName(r.consumer); err != nil {
 		return dlqArgs{}, err
 	}
 	if hasWhere {
@@ -224,14 +224,14 @@ func parseDLQ(action dlqAction, args []string, sys IO) (dlqArgs, error) {
 	return r, nil
 }
 
-// checkConsumerName checks that name is the name of an object, with or
-// without its namespace.
-func checkConsumerName(name string) error {
-	e, perr := syntax.ParseExpression(name)
-	if ref, ok := e.(*syntax.ColumnRef); perr == nil && ok && len(ref.Parts) <= 2 {
-		return nil
+// parseConsumerName reads name, the name of an object, with or without its
+// namespace.
+func parseConsumerName(name string) (*syntax.ObjectName, error) {
+	n, perr := syntax.ParseObjectName(name)
+	if perr != nil {
+		return nil, usagef("the argument <consumer> %q is not the name of a consumer", name)
 	}
-	return usagef("the argument <consumer> %q is not the name of a consumer", name)
+	return n, nil
 }
 
 // cond returns the condition of the statements of the run on the events of
@@ -248,57 +248,27 @@ func (r *dlqRun) cond(cutoff bool) string {
 	return strings.Join(parts, " AND ")
 }
 
-// tenantOf returns the tenant of the chunks of tn: the tenant ID of tn of the
-// tenant type of --tenant, or nil for the events with no tenant.
-func (r *dlqRun) tenantOf(tn dlqTenant) *osmiav1.TenantKey {
-	if !tn.hasTenant {
-		return nil
-	}
-	typ, _, _ := strings.Cut(r.opts.tenant, ":")
-	return &osmiav1.TenantKey{Type: typ, Id: tn.tenant}
-}
-
 // summary reads the count of the matching events of each tenant and
-// dead_letter_reason with one Query, with the tenant of --tenant, or of the
-// events with no tenant without it. The CLI holds one entry for each of them.
+// dead_letter_reason, with one Query for each tenant. With --tenant, it reads
+// the events of that tenant. Without it, it reads the events with no tenant
+// on the Global Shard, then lists the tenants with events in the DLQ with a
+// CROSS TENANT Query, and reads the events of each of them. The CLI holds
+// one entry for each tenant and dead_letter_reason.
 func (r *dlqRun) summary(ctx context.Context) (dlqPlan, error) {
-	stream, err := r.db.Query(ctx, &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tenantKey(r.opts.tenant), Tag: r.opts.tag})
-	if err != nil {
-		return dlqPlan{}, fmt.Errorf("read the summary of the DLQ: %w", rpcError("", err))
-	}
-	return r.readSummary(stream)
-}
-
-// summarySQL returns the Query of the summary of the run.
-func (r *dlqRun) summarySQL() string {
-	sql := "SELECT tenant, dead_letter_reason, count(*), max(dead_lettered_at) FROM dead_letters(" + r.consumer + "\n)"
-	if r.hasWhere {
-		sql += " WHERE " + r.cond(false)
-	}
-	return sql + " GROUP BY tenant, dead_letter_reason ORDER BY tenant IS NOT NULL, tenant, dead_letter_reason"
-}
-
-// readSummary reads the rows of the summary from stream, and plans the
-// count of the events of each tenant.
-func (r *dlqRun) readSummary(stream osmiav1connect.DatabaseServiceQueryClientStream) (dlqPlan, error) {
 	var plan dlqPlan
-	for {
-		resp, rerr := stream.Receive()
-		if errors.Is(rerr, io.EOF) {
-			break
+	if err := r.summaryOf(ctx, r.opts.tenant, &plan); err != nil {
+		return dlqPlan{}, err
+	}
+	if r.opts.tenant == nil {
+		tenants, err := r.tenants(ctx)
+		if err != nil {
+			return dlqPlan{}, err
 		}
-		if rerr != nil {
-			_ = stream.Close() // the error of the stream is the failure
-			return dlqPlan{}, fmt.Errorf("read the summary of the DLQ: %w", rpcError("", rerr))
-		}
-		for _, row := range resp.GetRows() {
-			if err := plan.add(row.GetValues()); err != nil {
-				return dlqPlan{}, errors.Join(err, stream.Close())
+		for _, tn := range tenants {
+			if err := r.summaryOf(ctx, tn, &plan); err != nil {
+				return dlqPlan{}, err
 			}
 		}
-	}
-	if err := stream.Close(); err != nil {
-		return dlqPlan{}, fmt.Errorf("read the summary of the DLQ: %w", rpcError("", err))
 	}
 	remaining := uint64(math.MaxUint64)
 	if r.hasLimit {
@@ -313,39 +283,104 @@ func (r *dlqRun) readSummary(stream osmiav1connect.DatabaseServiceQueryClientStr
 	return plan, nil
 }
 
-// add adds a row of the summary: the tenant, the dead_letter_reason, the
-// count, and the latest dead_lettered_at.
-func (p *dlqPlan) add(values []*osmiav1.Value) error {
-	bad := errors.New("the server returned a row of the summary of the DLQ that is not a tenant, a reason, a count, and a time")
-	if len(values) != 4 {
+// tenantsSQL lists the tenants with events in the DLQ of a consumer.
+const tenantsSQL = "CROSS TENANT SELECT tenant_type, tenant FROM system.consumer_tenants WHERE schema_name = $schema AND consumer_name = $name AND dead_letter_count > 0 ORDER BY tenant_type, tenant"
+
+// tenants returns the tenants with events in the DLQ of the consumer, in
+// the order of their types and their tenant IDs.
+func (r *dlqRun) tenants(ctx context.Context) ([]*osmiav1.TenantKey, error) {
+	params := map[string]*osmiav1.Value{
+		"schema": {Kind: &osmiav1.Value_StringValue{StringValue: namespaceOf(r.consumerName)}},
+		"name":   {Kind: &osmiav1.Value_StringValue{StringValue: r.consumerName.Name.Name}},
+	}
+	var tenants []*osmiav1.TenantKey
+	err := r.query(ctx, &osmiav1.QueryRequest{Sql: tenantsSQL, Params: params, Tag: r.opts.tag}, "read the tenants of the DLQ", func(values []*osmiav1.Value) error {
+		bad := errors.New("the server returned a row of the tenants of the DLQ that is not a tenant type and a tenant ID")
+		if len(values) != 2 {
+			return bad
+		}
+		typ, ok := values[0].GetKind().(*osmiav1.Value_StringValue)
+		id, ok2 := values[1].GetKind().(*osmiav1.Value_StringValue)
+		if !ok || !ok2 {
+			return bad
+		}
+		tenants = append(tenants, &osmiav1.TenantKey{Type: typ.StringValue, Id: id.StringValue})
+		return nil
+	})
+	return tenants, err
+}
+
+// summaryOf reads the count of the matching events of the tenant tn, or of
+// the events with no tenant for nil, for each dead_letter_reason, and adds
+// them to the plan.
+func (r *dlqRun) summaryOf(ctx context.Context, tn *osmiav1.TenantKey, plan *dlqPlan) error {
+	return r.query(ctx, &osmiav1.QueryRequest{Sql: r.summarySQL(), Tenant: tn, Tag: r.opts.tag}, "read the summary of the DLQ", func(values []*osmiav1.Value) error {
+		return plan.add(tn, values)
+	})
+}
+
+// summarySQL returns the Query of the summary of one tenant.
+func (r *dlqRun) summarySQL() string {
+	sql := "SELECT dead_letter_reason, count(*), max(dead_lettered_at) FROM dead_letters(" + r.consumer + "\n)"
+	if r.hasWhere {
+		sql += " WHERE " + r.cond(false)
+	}
+	return sql + " GROUP BY dead_letter_reason ORDER BY dead_letter_reason"
+}
+
+// query runs req, and calls row with the values of each row. what names the
+// query in an error.
+func (r *dlqRun) query(ctx context.Context, req *osmiav1.QueryRequest, what string, row func([]*osmiav1.Value) error) error {
+	stream, err := r.db.Query(ctx, req)
+	if err != nil {
+		return fmt.Errorf("%s: %w", what, rpcError("", err))
+	}
+	for {
+		resp, rerr := stream.Receive()
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			_ = stream.Close() // the error of the stream is the failure
+			return fmt.Errorf("%s: %w", what, rpcError("", rerr))
+		}
+		for _, rw := range resp.GetRows() {
+			if err := row(rw.GetValues()); err != nil {
+				return errors.Join(err, stream.Close())
+			}
+		}
+	}
+	if err := stream.Close(); err != nil {
+		return fmt.Errorf("%s: %w", what, rpcError("", err))
+	}
+	return nil
+}
+
+// add adds a row of the summary of the tenant tn: the dead_letter_reason,
+// the count, and the latest dead_lettered_at.
+func (p *dlqPlan) add(tn *osmiav1.TenantKey, values []*osmiav1.Value) error {
+	bad := errors.New("the server returned a row of the summary of the DLQ that is not a reason, a count, and a time")
+	if len(values) != 3 {
 		return bad
 	}
-	var g dlqGroup
-	switch k := values[0].GetKind().(type) {
-	case *osmiav1.Value_Null:
-	case *osmiav1.Value_StringValue:
-		g.tenant, g.hasTenant = k.StringValue, true
-	default:
-		return bad
-	}
-	reason, ok := values[1].GetKind().(*osmiav1.Value_StringValue)
-	count, ok2 := values[2].GetKind().(*osmiav1.Value_Int64Value)
-	last, ok3 := values[3].GetKind().(*osmiav1.Value_TimestampValue)
+	reason, ok := values[0].GetKind().(*osmiav1.Value_StringValue)
+	count, ok2 := values[1].GetKind().(*osmiav1.Value_Int64Value)
+	last, ok3 := values[2].GetKind().(*osmiav1.Value_TimestampValue)
 	if !ok || !ok2 || !ok3 || count.Int64Value < 1 {
 		return bad
 	}
-	g.reason, g.count = reason.StringValue, uint64(count.Int64Value)
+	g := dlqGroup{tenant: tn, reason: reason.StringValue, count: uint64(count.Int64Value)}
 	p.groups = append(p.groups, g)
 	p.matched += g.count
 	n := len(p.tenants)
-	if n == 0 || p.tenants[n-1].hasTenant != g.hasTenant || p.tenants[n-1].tenant != g.tenant {
-		p.tenants = append(p.tenants, dlqTenant{tenant: g.tenant, hasTenant: g.hasTenant})
+	if n == 0 || p.tenants[n-1].tenant != tn {
+		p.tenants = append(p.tenants, dlqTenant{tenant: tn})
 		n++
 	}
-	tn := &p.tenants[n-1]
-	tn.matched += g.count
-	if t := last.TimestampValue; tn.cutoff == nil || later(t, tn.cutoff) {
-		tn.cutoff = t
+	t := &p.tenants[n-1]
+	t.matched += g.count
+	if ts := last.TimestampValue; t.cutoff == nil || later(ts, t.cutoff) {
+		t.cutoff = ts
 	}
 	return nil
 }
@@ -395,7 +430,7 @@ func (r *dlqRun) execute(ctx context.Context, plan dlqPlan) (uint64, error) {
 					Sql:    r.action.statement(r.consumer, r.cond(true), n),
 					Params: map[string]*osmiav1.Value{"cutoff": {Kind: &osmiav1.Value_TimestampValue{TimestampValue: tn.cutoff}}},
 				}},
-				Tenant: r.tenantOf(tn),
+				Tenant: tn.tenant,
 				Tag:    r.opts.tag,
 			})
 			if err != nil {
@@ -451,8 +486,8 @@ func (r *dlqRun) write(w io.Writer, plan dlqPlan, processed *uint64) error {
 	}
 	for _, g := range plan.groups {
 		tenant := &osmiav1.Value{Kind: &osmiav1.Value_Null{}}
-		if g.hasTenant {
-			tenant = &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: g.tenant}}
+		if g.tenant != nil {
+			tenant = &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: tenantText(g.tenant)}}
 		}
 		if err := t.row([]*osmiav1.Value{tenant, {Kind: &osmiav1.Value_StringValue{StringValue: g.reason}}, {Kind: &osmiav1.Value_Uint64Value{Uint64Value: g.count}}}); err != nil {
 			return err
@@ -478,8 +513,8 @@ func (r *dlqRun) writeJSON(w io.Writer, plan dlqPlan, processed *uint64) error {
 			b = append(b, ',')
 		}
 		b = append(b, `{"tenant":`...)
-		if g.hasTenant {
-			if b, err = jsontext.AppendQuote(b, g.tenant); err != nil {
+		if g.tenant != nil {
+			if b, err = jsontext.AppendQuote(b, tenantText(g.tenant)); err != nil {
 				return errors.New("the server returned a tenant ID that is not valid UTF-8")
 			}
 		} else {
@@ -501,7 +536,7 @@ func writeDLQHelp(w io.Writer, action dlqAction) error {
 	fmt.Fprintf(&b, "Usage: osmia %s <consumer> [flags]\n\n%s.\n%s, at most %d in one transaction.\n\nFlags:\n",
 		action.cmd.Name(), action.cmd.Description(), action.help, dlqChunk)
 	b.WriteString("  --where <expr>        Take only the events of the DLQ for which the SQL expression holds\n")
-	b.WriteString("  --limit <n>           Take at most n events: no tenant first, then the tenants in order, and in each the oldest dead_lettered_at first\n")
+	b.WriteString("  --limit <n>           Take at most n events: no tenant first, then the tenants in the order of their types and IDs, and in each the oldest dead_lettered_at first\n")
 	b.WriteString("  --dry-run             Show the count of the target events and change nothing\n")
 	b.WriteString("  --yes                 Run without a confirmation\n")
 	b.WriteString("  --help, -h            Show this help message\n")

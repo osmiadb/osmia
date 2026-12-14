@@ -88,6 +88,45 @@ type Scan struct {
 	// scan reads for the rows that it keeps, and that the scan can leave out
 	// when the projection does not hold their values.
 	Late []int
+	// Uses holds the expressions of the nodes above the scan that read its
+	// rows, or is nil when the plan does not know them all. A columnar scan
+	// reads the columns that they read, other than in the OPTIONAL items
+	// that a run omits, and leaves the other columns out (query.go).
+	Uses []*bind.Expr
+	// SizedColumns is true when a node above the scan holds its rows of
+	// Columns by their size, which is the size of the row in the table: a
+	// Project that evaluates its items in batches, with no Group and no Sort
+	// between them (cover.go).
+	SizedColumns bool
+	// TermBounds holds, for each term of the top-level AND of the WHERE of
+	// the scan, the comparison of arithmetic of the term that bounds a
+	// column of the table, or nil. It is nil when no term has one.
+	TermBounds []*ArithBound
+	// at is the place of the table in the FROM of its query.
+	at Place
+}
+
+// Folded reports whether x has one value for each row of the tenant of
+// the scan, which names its tenant, and reads the table: through its
+// tenant column alone. A run evaluates it on the row of the tenant, as it
+// evaluates the bounds of the ranges of the scan (tenant_fold.go).
+func (s *Scan) Folded(x *bind.Expr) bool {
+	return !s.Table.EveryTenant() && !fixedExprs(s.at, x) && tenantConstant(x, &s.Table, s.at)
+}
+
+// termBounds returns the TermBounds of a scan of t at at with the WHERE
+// where.
+func termBounds(t *bind.Table, at Place, where *bind.Expr) []*ArithBound {
+	var out []*ArithBound
+	for i, x := range terms(where) {
+		if _, ab, ok := arithBound(x, t, at); ok {
+			if out == nil {
+				out = make([]*ArithBound, len(terms(where)))
+			}
+			out[i] = ab
+		}
+	}
+	return out
 }
 
 // Inputs returns no node.
@@ -526,6 +565,7 @@ func buildScan(t bind.Table, tableAt int, where *bind.Expr, order []bind.SortKey
 	if scan.usesFold(f, at) {
 		scan.Fold = f
 	}
+	scan.at, scan.TermBounds = at, termBounds(&scan.Table, at, where)
 	return scan
 }
 

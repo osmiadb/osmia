@@ -385,6 +385,20 @@ type scanned struct {
 
 func rowText(values []types.Value) string { return fmt.Sprint(values) }
 
+// colsText returns the values of the columns cols of a row as text, or the
+// whole row for nil cols: a scan of the KV Store gives the other columns
+// too, and a scan of the files NULL in them.
+func colsText(values []types.Value, cols []int) string {
+	if cols == nil {
+		return rowText(values)
+	}
+	out := make([]types.Value, len(cols))
+	for i, pos := range cols {
+		out[i] = values[pos]
+	}
+	return fmt.Sprint(out)
+}
+
 func sortedRows(rows []scanned) []scanned {
 	return slices.SortedFunc(slices.Values(rows), func(a, b scanned) int {
 		return cmp.Or(strings.Compare(a.row, b.row), cmp.Compare(a.size, b.size))
@@ -491,33 +505,48 @@ func TestABitmapScanReadsTheSealedRowsFromTheFiles(t *testing.T) {
 		}
 		var out []scanned
 		if err := access.ScanBitmap(tx, tx.Statement(1), tbl, opts, func(row access.Row, size int) (bool, error) {
-			out = append(out, scanned{rowText(row.Values), size})
+			if cols != nil {
+				// A row of the files has the size of the whole row, which
+				// a caller of some columns does not count.
+				size = 0
+			}
+			out = append(out, scanned{colsText(row.Values, cols), size})
 			return true, nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 		return out
 	}
-	for seed := range uint64(3) {
-		w := build(t, seed)
-		for _, ten := range w.tenants {
-			tbl := w.tbl
-			tbl.Tenant = ten
-			kvTx, colTx, wideTx := w.tx(false, nil), w.tx(true, nil), w.tx(true, nil)
-			w.pending(seed, kvTx, colTx, wideTx)
-			want := scan(kvTx, tbl, false, false)
-			if got := scan(colTx, tbl, true, false); !slices.Equal(got, want) {
-				t.Errorf("seed %d, tenant %v: the bitmap scan of the files gives %d rows, and of the KV Store %d other rows", seed, ten, len(got), len(want))
+	// With the columns of the files alone, the scan reads the sealed rows
+	// from the files, with marks, a hot tail, and uncommitted writes.
+	for _, cols = range [][]int{nil, {colTenant, colID, colStatus, colScore, colRatio}} {
+		batches := 0
+		for seed := range uint64(3) {
+			w := build(t, seed)
+			for _, ten := range w.tenants {
+				tbl := w.tbl
+				tbl.Tenant = ten
+				kvTx, colTx, wideTx := w.tx(false, nil), w.tx(true, nil), w.tx(true, nil)
+				w.pending(seed, kvTx, colTx, wideTx)
+				want := scan(kvTx, tbl, false, false)
+				before := w.proj.Batches
+				if got := scan(colTx, tbl, true, false); !slices.Equal(got, want) {
+					t.Errorf("columns %v, seed %d, tenant %v: the bitmap scan of the files gives %d rows, and of the KV Store %d other rows", cols, seed, ten, len(got), len(want))
+				}
+				batches += w.proj.Batches - before
+				if !slices.Equal(reads(colTx), reads(kvTx)) {
+					t.Errorf("columns %v, seed %d, tenant %v: the bitmap scan of the files reads %d ranges, and of the KV Store %d other ranges", cols, seed, ten, len(colTx.Reads()), len(kvTx.Reads()))
+				}
+				if got := scan(wideTx, tbl, true, true); !slices.Equal(sortedRows(got), sortedRows(want)) {
+					t.Errorf("columns %v, seed %d, tenant %v: the unordered bitmap scan gives %d rows, and the scan of the KV Store %d other rows", cols, seed, ten, len(got), len(want))
+				}
+				if !slices.Equal(sortedReads(wideTx), sortedReads(kvTx)) {
+					t.Errorf("columns %v, seed %d, tenant %v: the unordered bitmap scan reads other ranges than the scan of the KV Store", cols, seed, ten)
+				}
 			}
-			if !slices.Equal(reads(colTx), reads(kvTx)) {
-				t.Errorf("seed %d, tenant %v: the bitmap scan of the files reads %d ranges, and of the KV Store %d other ranges", seed, ten, len(colTx.Reads()), len(kvTx.Reads()))
-			}
-			if got := scan(wideTx, tbl, true, true); !slices.Equal(sortedRows(got), sortedRows(want)) {
-				t.Errorf("seed %d, tenant %v: the unordered bitmap scan gives %d rows, and the scan of the KV Store %d other rows", seed, ten, len(got), len(want))
-			}
-			if !slices.Equal(sortedReads(wideTx), sortedReads(kvTx)) {
-				t.Errorf("seed %d, tenant %v: the unordered bitmap scan reads other ranges than the scan of the KV Store", seed, ten)
-			}
+		}
+		if cols != nil && batches == 0 {
+			t.Errorf("the bitmap scans of the columns %v read no batch of the files", cols)
 		}
 	}
 
@@ -659,5 +688,203 @@ func TestAColumnarScanFailsWithTheErrorOfAFile(t *testing.T) {
 	})
 	if !errors.Is(err, corrupt) {
 		t.Errorf("a columnar scan of a corrupt file fails with %v, want %v", err, corrupt)
+	}
+}
+
+// An unordered scan of many candidates of the hot tail reads them in one
+// pass over the rows of the tenant, and gives a sealed row that the
+// transaction changed once, with the reads of a scan of the KV Store.
+func TestAWideBitmapScanGivesAChangedSealedRowOnce(t *testing.T) {
+	w := newWorld(t, 12)
+	w.insert(500)
+	a := w.tenants[0]
+	w.seal(a, true, 100)
+	tbl := w.tbl
+	tbl.Tenant = a
+	cols := []int{colTenant, colID, colStatus, colScore, colRatio}
+	where := &access.BitmapExpr{Kind: access.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []access.Bound{{Value: types.Int64Value(100), Inclusive: true}}, Upper: []access.Bound{{Value: types.Int64Value(700)}}}
+	sealed := w.proj.Sealed(uint64(w.tbl.Def.ID), w.kt(a))
+	// update sets the score of the first sealed row of a whose score is in
+	// the range to 500.
+	update := func(tx *txn.Tx) {
+		t.Helper()
+		acct := tx.Statement(0)
+		var old *access.Row
+		if err := access.Scan(tx, acct, tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
+			v := row.Values[colScore]
+			if row.RowID() <= sealed && !v.IsNull() && v.AsInt64() >= 100 && v.AsInt64() < 700 {
+				old = &row
+				return false, nil
+			}
+			return true, nil
+		}); err != nil || old == nil {
+			t.Fatalf("find a sealed row: %v, %v", old, err)
+		}
+		next := slices.Clone(old.Values)
+		next[colScore] = types.Int64Value(500)
+		w.apply(tx, acct, access.Change{Old: old, New: w.encode(next)})
+	}
+	scan := func(tx *txn.Tx, col bool) []scanned {
+		t.Helper()
+		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Unordered: true, Columns: cols}
+		if col {
+			opts.Columnar = &access.ColumnarScan{Columnar: tx, Columns: cols}
+		}
+		var out []scanned
+		if err := access.ScanBitmap(tx, tx.Statement(1), tbl, opts, func(row access.Row, _ int) (bool, error) {
+			out = append(out, scanned{row: colsText(row.Values, cols)})
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	kvTx, colTx := w.tx(false, nil), w.tx(true, nil)
+	update(kvTx)
+	update(colTx)
+	want := scan(kvTx, false)
+	before := w.proj.Batches
+	got := scan(colTx, true)
+	if w.proj.Batches == before {
+		t.Fatal("the unordered bitmap scan reads no batch of the files")
+	}
+	if !slices.Equal(sortedRows(got), sortedRows(want)) {
+		t.Errorf("the unordered bitmap scan gives %d rows, and the scan of the KV Store %d rows", len(got), len(want))
+	}
+	if !slices.Equal(sortedReads(colTx), sortedReads(kvTx)) {
+		t.Errorf("the unordered bitmap scan records %d reads, and the scan of the KV Store %d", len(colTx.Reads()), len(kvTx.Reads()))
+	}
+}
+
+// A file that holds the rows of two tenants comes before the file of the
+// earlier rows of the second tenant, in the order of the Columnar Store. A
+// scan of the candidates of a bitmap of the second tenant still reads each
+// sealed row from the files, with no read of the row_id_map or of a row.
+func TestABitmapScanReadsTheFilesOfATenantInTheOrderOfItsRowIDs(t *testing.T) {
+	w := newWorld(t, 13)
+	w.insert(400)
+	// a is the tenant whose keys come first, and b the other.
+	a, b := w.tenants[0], w.tenants[1]
+	prefix := func(tn tenant.Key) []byte {
+		p, err := keyspace.TableRowPrefix(uint64(w.tbl.Def.ID), w.kt(tn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if bytes.Compare(prefix(a), prefix(b)) > 0 {
+		a, b = b, a
+	}
+	w.seal(b, true, 150)
+	if err := w.proj.SealTenants(w.tbl, []keyspace.Tenant{w.kt(a), w.kt(b)}, []uint64{200, 400}, 150, w.snapshot(false, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if ps := w.proj.TableProjection(uint64(w.tbl.Def.ID)).Parts(); len(ps) != 2 || ps[0].RowGroups() != 3 || len(ps[0].Tenants(1)) != 2 || ps[0].Tenants(1)[1].MinRowID != 201 {
+		t.Fatalf("the files are not a file of a and b, and then a file of b: %d files", len(ps))
+	}
+	tbl := w.tbl
+	tbl.Tenant = b
+	cols := []int{colTenant, colID, colStatus, colScore, colRatio}
+	where := &access.BitmapExpr{Kind: access.BitmapRange, IndexID: 2, Source: colSource("score"), Lower: []access.Bound{{Value: types.Int64Value(0), Inclusive: true}}}
+	scan := func(tx *txn.Tx, col bool) []scanned {
+		t.Helper()
+		opts := access.BitmapScanOptions{Where: where, RowSource: colSource("rows"), Columns: cols}
+		if col {
+			opts.Columnar = &access.ColumnarScan{Columnar: tx, Columns: cols}
+		}
+		var out []scanned
+		if err := access.ScanBitmap(tx, tx.Statement(1), tbl, opts, func(row access.Row, _ int) (bool, error) {
+			out = append(out, scanned{row: colsText(row.Values, cols)})
+			return true, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	kvTx := w.tx(false, nil)
+	want := scan(kvTx, false)
+	points := map[keys.Kind]int{}
+	colTx := w.tx(true, points)
+	got := scan(colTx, true)
+	if len(want) < 300 || !slices.Equal(got, want) || !slices.Equal(reads(colTx), reads(kvTx)) {
+		t.Errorf("the bitmap scan of the files gives %d rows, and of the KV Store %d rows", len(got), len(want))
+	}
+	if points[keys.RowIdMap] != 0 || points[keys.TableRow] != 0 {
+		t.Errorf("a bitmap scan of %d sealed rows reads %d keys of the row_id_map and %d rows", len(got), points[keys.RowIdMap], points[keys.TableRow])
+	}
+}
+
+// failingView is a Columnar whose ColumnarView fails.
+type failingView struct {
+	*txn.Tx
+	err error
+}
+
+func (f failingView) ColumnarView(uint64, keyspace.Tenant) (txn.ColumnarView, error) {
+	return nil, f.err
+}
+
+// A columnar scan fails with the error of the read of the projection, and
+// does not read the KV Store in its place.
+func TestAColumnarScanFailsWithTheErrorOfTheProjection(t *testing.T) {
+	w := newWorld(t, 14)
+	w.insert(300)
+	w.seal(w.tenants[0], false, 100)
+	failure := errors.New("the projection of the state cannot be read")
+	tx := w.tx(true, nil)
+	tbl := w.tbl
+	tbl.Tenant = w.tenants[0]
+	opts := &access.ColumnarScan{Columnar: failingView{tx, failure}, Columns: []int{colTenant, colID}}
+	err := access.ScanColumnar(tx, tx.Statement(0), tbl, access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}, colSource("rows"), opts, func(access.Row, int) (bool, error) {
+		return true, nil
+	})
+	if !errors.Is(err, failure) {
+		t.Errorf("a columnar scan whose projection fails gives %v, want %v", err, failure)
+	}
+}
+
+// A columnar scan of every tenant after a delete of a range of the
+// transaction gives the rows that the transaction inserted for a tenant
+// that has no row in the state, as a scan of the KV Store does.
+func TestAColumnarScanAfterADeleteOfARangeGivesTheNewTenants(t *testing.T) {
+	w := newWorld(t, 15)
+	w.insert(300)
+	for _, tn := range w.tenants {
+		w.seal(tn, false, 100)
+	}
+	d, err := tenant.Parse(typestest.TenantTypeID, "d", "the tenant ID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dRow := w.row(d, 10_000)
+	write := func(tx *txn.Tx) {
+		span, err := keyspace.TableRowSpan(uint64(w.tbl.Def.ID), w.kt(w.tenants[0]).Scope())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.DeleteRange(span.Start, span.End)
+		w.apply(tx, tx.Statement(0), access.Change{New: w.encode(dRow)})
+	}
+	rng := access.Range{Key: catalog.Key{Kind: catalog.PrimaryKeyKind}}
+	kvTx, colTx := w.tx(false, nil), w.tx(true, nil)
+	write(kvTx)
+	write(colTx)
+	var want, got []scanned
+	cols := []int{colTenant, colID, colScore}
+	if err := access.Scan(kvTx, kvTx.Statement(1), w.tbl, rng, nil, colSource("rows"), func(row access.Row, _ int) (bool, error) {
+		want = append(want, scanned{row: colsText(row.Values, cols)})
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opts := &access.ColumnarScan{Columnar: colTx, Columns: cols}
+	if err := access.ScanColumnar(colTx, colTx.Statement(1), w.tbl, rng, colSource("rows"), opts, func(row access.Row, _ int) (bool, error) {
+		got = append(got, scanned{row: colsText(row.Values, cols)})
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(want) != 601 || !slices.Equal(sortedRows(got), sortedRows(want)) {
+		t.Errorf("the columnar scan gives %d rows, and the scan of the KV Store %d rows, of which one of d", len(got), len(want))
 	}
 }

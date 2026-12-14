@@ -13,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/statements"
+	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -275,6 +276,46 @@ func (q *queryRead) isSharedKey(key []byte) (bool, error) {
 	}
 	q.sharedTables[tid] = shared
 	return shared, nil
+}
+
+var _ access.Columnar = (*queryRead)(nil)
+
+// ColumnarView returns the columnar projection of the view of the query,
+// which holds the rows of the tenant kt of the table tableID, or nil when
+// the view has none, or when the query reads the table from its snapshot
+// of the SHARED tables.
+func (q *queryRead) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.ColumnarView, error) {
+	prefix, err := keyspace.TableRowPrefix(tableID, kt)
+	if err != nil {
+		return nil, err
+	}
+	if shared, err := q.isSharedKey(prefix); err != nil || shared {
+		return nil, err
+	}
+	var has bool
+	if err := q.read(func(v View) error {
+		_, has = v.(txn.ColumnarView)
+		return nil
+	}); err != nil || !has {
+		return nil, err
+	}
+	return viewColumnar{read: q.read}, nil
+}
+
+// Projected reports whether the projection of the view of the query holds a
+// file of the table tableID.
+func (q *queryRead) Projected(tableID uint64) (bool, error) {
+	cv, err := q.ColumnarView(tableID, keyspace.NoTenant())
+	if err != nil || cv == nil {
+		return false, err
+	}
+	proj := cv.TableProjection(tableID)
+	return proj != nil && len(proj.Parts()) > 0, nil
+}
+
+// Written calls fn with no key: a query writes nothing.
+func (q *queryRead) Written([]byte, []byte, func([]byte, bool) error) (bool, error) {
+	return false, nil
 }
 
 // read calls fn with the Data Shard view, after its account checked that the

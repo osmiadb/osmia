@@ -23,6 +23,12 @@ import (
 // condition on it when the condition has terms after the batch terms. A row
 // for which they are UNKNOWN fails a condition of no other term.
 //
+// The values of the first term can also read the row through its tenant
+// column alone, in a scan of one tenant: they have one value for each row
+// of the tenant, which the scan gives as fold. The scan evaluates them only
+// when the tenant has a row, which reaches the first term, so that they
+// read what the evaluation of the condition on its rows reads.
+//
 // A batch term cannot evaluate a row whose value the file does not hold:
 // a STRING value over the limit of the projection, or a column that the
 // file does not have. Such a row goes on as UNKNOWN does, and the scan
@@ -61,15 +67,20 @@ type batchTerm interface {
 // projected reports whether a .cpart file can hold the values of the column
 // at a slot of the row. It returns nil when the first term of cond is no
 // batch term. The values of the terms are evaluated once, here: they read
-// no row, and are not Volatile.
-func CompileBatchFilter(cond *Expr, env *Env, projected func(slot int) bool) *BatchFilter {
+// no row, and are not Volatile, or, in the first term, fold gives them, and
+// false for an expression that it does not give. fold can be nil.
+func CompileBatchFilter(cond *Expr, env *Env, projected func(slot int) bool, fold func(x *Expr) (types.Value, bool)) *BatchFilter {
 	terms := []*Expr{cond}
 	if cond.Form == FormAnd {
 		terms = cond.Args
 	}
 	f := &BatchFilter{}
-	for _, x := range terms {
-		bt, ok := compileBatchTerm(x, env, projected)
+	for i, x := range terms {
+		c := batchCompiler{env: env, projected: projected}
+		if i == 0 {
+			c.fold = fold
+		}
+		bt, ok := c.term(x)
 		if !ok {
 			f.Rest = true
 			break
@@ -81,6 +92,10 @@ func CompileBatchFilter(cond *Expr, env *Env, projected func(slot int) bool) *Ba
 	}
 	return f
 }
+
+// Terms returns the number of the batch terms of f: the first terms of the
+// top-level AND of its condition.
+func (f *BatchFilter) Terms() int { return len(f.terms) }
 
 // Apply narrows the Sel of a batch to the rows for which no batch term of f
 // is FALSE, and returns, for each row that stays, whether the scan must
@@ -156,12 +171,19 @@ func setTruth(a *batchTruth, i int, t, f, skip bool) {
 	}
 }
 
-// compileBatchTerm returns the batch term of x, and false when x is no
-// batch term.
-func compileBatchTerm(x *Expr, env *Env, projected func(slot int) bool) (batchTerm, bool) {
+// batchCompiler compiles the batch terms of a term of a condition.
+type batchCompiler struct {
+	env       *Env
+	projected func(slot int) bool
+	fold      func(x *Expr) (types.Value, bool)
+}
+
+// term returns the batch term of x, and false when x is no batch term.
+func (c batchCompiler) term(x *Expr) (batchTerm, bool) {
+	env, projected := c.env, c.projected
 	if form, args, ok := x.Negates(); ok {
 		inner := &Expr{Form: form, Args: args}
-		bt, ok := compileBatchTerm(inner, env, projected)
+		bt, ok := c.term(inner)
 		return notTerm{bt}, ok
 	}
 	//exhaustive:ignore
@@ -170,11 +192,11 @@ func compileBatchTerm(x *Expr, env *Env, projected func(slot int) bool) (batchTe
 		if env.Omitted.Omitted(x.Optional - 1) {
 			return constTerm{true}, true
 		}
-		return compileBatchTerm(x.Args[0], env, projected)
+		return c.term(x.Args[0])
 	case FormAnd, FormOr:
 		terms := make([]batchTerm, len(x.Args))
 		for i, a := range x.Args {
-			bt, ok := compileBatchTerm(a, env, projected)
+			bt, ok := c.term(a)
 			if !ok {
 				return nil, false
 			}
@@ -182,7 +204,7 @@ func compileBatchTerm(x *Expr, env *Env, projected func(slot int) bool) (batchTe
 		}
 		return logicTerm{or: x.Form == FormOr, terms: terms}, true
 	case FormNot:
-		bt, ok := compileBatchTerm(x.Args[0], env, projected)
+		bt, ok := c.term(x.Args[0])
 		return notTerm{bt}, ok
 	case FormIsNull:
 		slot, ok := batchColumn(x.Args[0], projected)
@@ -200,7 +222,7 @@ func compileBatchTerm(x *Expr, env *Env, projected func(slot int) bool) (batchTe
 		if !ok {
 			return nil, false
 		}
-		v, ok := batchValue(val, col, env)
+		v, ok := c.value(val, col)
 		if !ok {
 			return nil, false
 		}
@@ -210,8 +232,8 @@ func compileBatchTerm(x *Expr, env *Env, projected func(slot int) bool) (batchTe
 		if !ok {
 			return nil, false
 		}
-		lo, ok1 := batchValue(x.Args[1], x.Args[0], env)
-		hi, ok2 := batchValue(x.Args[2], x.Args[0], env)
+		lo, ok1 := c.value(x.Args[1], x.Args[0])
+		hi, ok2 := c.value(x.Args[2], x.Args[0])
 		if !ok1 || !ok2 {
 			return nil, false
 		}
@@ -226,7 +248,7 @@ func compileBatchTerm(x *Expr, env *Env, projected func(slot int) bool) (batchTe
 		}
 		terms := make([]batchTerm, 0, len(x.Args)-1)
 		for _, a := range x.Args[1:] {
-			v, ok := batchValue(a, x.Args[0], env)
+			v, ok := c.value(a, x.Args[0])
 			if !ok {
 				return nil, false
 			}
@@ -246,15 +268,27 @@ func batchColumn(x *Expr, projected func(slot int) bool) (int, bool) {
 	return x.Slot, true
 }
 
-// batchValue returns the value of x, which reads no row, for a comparison
-// with the column col: NULL, or a value of the kind of the values of col.
-// It returns false when x reads the row, is Volatile, or fails.
-func batchValue(x, col *Expr, env *Env) (types.Value, bool) {
-	if !x.Deps.None() || x.Volatile || x.Queries {
+// value returns the value of x for a comparison with the column col: NULL,
+// or a value of the kind of the values of col. x reads no row, or fold
+// gives its value. It returns false when x reads the row otherwise, is
+// Volatile, or fails.
+func (c batchCompiler) value(x, col *Expr) (types.Value, bool) {
+	var v types.Value
+	switch {
+	case x.Deps.None() && !x.Volatile && !x.Queries:
+		var err error
+		if v, err = x.Eval(nil, c.env); err != nil {
+			return types.Value{}, false
+		}
+	case c.fold != nil:
+		var ok bool
+		if v, ok = c.fold(x); !ok {
+			return types.Value{}, false
+		}
+	default:
 		return types.Value{}, false
 	}
-	v, err := x.Eval(nil, env)
-	if err != nil || !v.IsNull() && v.Kind() != col.typ.ValueType().Kind() {
+	if !v.IsNull() && v.Kind() != col.typ.ValueType().Kind() {
 		return types.Value{}, false
 	}
 	return v, true

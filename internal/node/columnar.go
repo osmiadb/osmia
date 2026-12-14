@@ -569,7 +569,7 @@ func (n *Node) buildSeal(step *statemachine.ColumnarStep, def *catalog.Table, te
 				return false, err
 			}
 			r.EncTenant, r.RowID, r.PK = p.enc, p.rowID, p.key[p.pkStart:]
-			r.KVBytes = uint32(len(p.key) + len(value))
+			r.KVBytes = uint32(access.RowMemorySize(len(p.key)+len(value), row))
 			if testport.Enabled && testport.Defect(defectNonDeterministicBytes) {
 				r.KVBytes = seq
 			}
@@ -668,7 +668,7 @@ func (n *Node) rewrite(m *statemachine.Machine, tableID uint64, hash [sha256.Siz
 		if rowID != r.RowID {
 			return false, nil
 		}
-		r.KVBytes = uint32(len(key) + len(value))
+		r.KVBytes = uint32(access.RowMemorySize(len(key)+len(value), row))
 		return true, fill(r, cols, pos, row)
 	}
 	parts, err := step.Rewrite(cols, keep)

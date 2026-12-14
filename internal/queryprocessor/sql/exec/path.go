@@ -143,7 +143,7 @@ func needsItemsBatch(items []*bind.Expr, storedItem []int) bool {
 		if storedItem != nil && storedItem[j] >= 0 {
 			continue
 		}
-		if len(x.Prefetches) > 0 || isBatchableCorrelatedSubquery(x) {
+		if x.Batched() {
 			return true
 		}
 	}

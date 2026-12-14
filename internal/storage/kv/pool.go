@@ -34,6 +34,10 @@ type PoolStats struct {
 	// PinnedMemoryBytes is the memory of in-memory pinned memtables held by
 	// snapshots across all stores on the Pool.
 	PinnedMemoryBytes int64
+	// BlockHits counts the reads of a block that found it in the shared
+	// block cache, BlockMisses the reads that read it from its file, and
+	// BlockDrops the blocks that the cache dropped, since NewPool.
+	BlockHits, BlockMisses, BlockDrops uint64
 }
 
 // Pool shares node-wide storage engine resource limits across multiple
@@ -74,10 +78,14 @@ func (p *Pool) PinnedMemoryBytes() int64 { return p.ep.PinnedMemoryBytes() }
 
 // Stats returns the shared resource gauges of the Pool.
 func (p *Pool) Stats() PoolStats {
+	hits, misses, drops := p.ep.BlockCounts()
 	return PoolStats{
 		CacheBytes:        p.ep.CacheBytes(),
 		OpenFiles:         p.ep.OpenFiles(),
 		PinnedMemoryBytes: p.ep.PinnedMemoryBytes(),
+		BlockHits:         hits,
+		BlockMisses:       misses,
+		BlockDrops:        drops,
 	}
 }
 

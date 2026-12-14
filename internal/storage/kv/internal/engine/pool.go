@@ -32,6 +32,10 @@ func (p *Pool) nextStoreID() uint32 { return p.nextStore.Add(1) }
 // CacheBytes returns the total bytes currently held in the shared block cache.
 func (p *Pool) CacheBytes() int64 { return p.blocks.Bytes() }
 
+// BlockCounts returns the hits, the misses, and the drops of the shared
+// block cache, as cache.Cache.Counts counts them.
+func (p *Pool) BlockCounts() (hits, misses, drops uint64) { return p.blocks.Counts() }
+
 // OpenFiles returns the total number of open data and value files across all
 // stores attached to the Pool.
 func (p *Pool) OpenFiles() int { return p.files.Count() }

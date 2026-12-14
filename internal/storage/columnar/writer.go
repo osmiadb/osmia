@@ -33,8 +33,9 @@ type Row struct {
 	// PK is the encoded primary key of the row: the bytes of its key after
 	// the tenant part.
 	PK []byte
-	// KVBytes is the size of the key and the value of the row in the KV
-	// Store.
+	// KVBytes is the size of the row in the working memory of a statement
+	// that holds it: the larger of the bytes of its key and its value in the
+	// KV Store and the sizes of all its values.
 	KVBytes uint32
 	// Values holds the value of each column of the build, in its order.
 	Values []Value

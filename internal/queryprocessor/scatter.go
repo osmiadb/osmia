@@ -1335,7 +1335,7 @@ func (mv *MultiView) ColumnarView(tableID uint64, kt keyspace.Tenant) (txn.Colum
 	}); err != nil || !has {
 		return nil, err
 	}
-	return shardColumnar{sn}, nil
+	return viewColumnar{read: sn.read}, nil
 }
 
 // Projected reports whether the projection of a snapshot of mv that holds
@@ -1371,15 +1371,17 @@ func (mv *MultiView) Written([]byte, []byte, func([]byte, bool) error) (bool, er
 	return false, nil
 }
 
-// shardColumnar is the columnar projection of the snapshot of a shard of a
-// MultiView. Each of its reads runs under the lock of the snapshot, as the
-// reads of the keys do, so the end of the snapshot does not release the
-// files during a read.
-type shardColumnar struct{ sn *shardSnap }
+// viewColumnar is the columnar projection of a view that read reads: the
+// snapshot of a shard of a MultiView, or the view of a Query. Each of its
+// reads runs under the lock of the view, as the reads of the keys do, so
+// the end of the view does not release the files during a read.
+type viewColumnar struct {
+	read func(fn func(v View) error) error
+}
 
-func (s shardColumnar) TableProjection(tableID uint64) colpart.TableProjection {
+func (s viewColumnar) TableProjection(tableID uint64) colpart.TableProjection {
 	var p colpart.TableProjection
-	if err := s.sn.read(func(v View) error {
+	if err := s.read(func(v View) error {
 		p = v.(txn.ColumnarView).TableProjection(tableID)
 		return nil
 	}); err != nil || p == nil {
@@ -1388,58 +1390,58 @@ func (s shardColumnar) TableProjection(tableID uint64) colpart.TableProjection {
 	parts := p.Parts()
 	out := make(shardProjection, len(parts))
 	for i, pv := range parts {
-		out[i] = shardPart{PartView: pv, sn: s.sn}
+		out[i] = shardPart{PartView: pv, read: s.read}
 	}
 	return out
 }
 
-func (s shardColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm *internalv1.ColumnarWatermark, err error) {
-	err = s.sn.read(func(v View) error {
+func (s viewColumnar) ColumnarWatermark(tableID uint64, tn keyspace.Tenant) (wm *internalv1.ColumnarWatermark, err error) {
+	err = s.read(func(v View) error {
 		wm, err = v.(txn.ColumnarView).ColumnarWatermark(tableID, tn)
 		return err
 	})
 	return wm, err
 }
 
-func (s shardColumnar) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (marks *bitmap.RoaringBitmap, err error) {
-	err = s.sn.read(func(v View) error {
+func (s viewColumnar) ColumnarMarks(tableID uint64, tn keyspace.Tenant) (marks *bitmap.RoaringBitmap, err error) {
+	err = s.read(func(v View) error {
 		marks, err = v.(txn.ColumnarView).ColumnarMarks(tableID, tn)
 		return err
 	})
 	return marks, err
 }
 
-// shardProjection is the files of a table in the snapshot of a shard.
+// shardProjection is the files of a table of a viewColumnar.
 type shardProjection []colpart.PartView
 
 func (p shardProjection) Parts() []colpart.PartView { return p }
 
-// shardPart is a file in the snapshot of a shard, whose reads run under
-// the lock of the snapshot.
+// shardPart is a file of a viewColumnar, whose reads run under the lock of
+// the view.
 type shardPart struct {
 	colpart.PartView
-	sn *shardSnap
+	read func(fn func(v View) error) error
 }
 
 func (p shardPart) RowGroup(rg int) (r colpart.RowGroupReader, err error) {
-	err = p.sn.read(func(View) error {
+	err = p.read(func(View) error {
 		r, err = p.PartView.RowGroup(rg)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return shardRowGroup{RowGroupReader: r, sn: p.sn}, nil
+	return shardRowGroup{RowGroupReader: r, read: p.read}, nil
 }
 
-// shardRowGroup is a Row Group of a file in the snapshot of a shard.
+// shardRowGroup is a Row Group of a file of a viewColumnar.
 type shardRowGroup struct {
 	colpart.RowGroupReader
-	sn *shardSnap
+	read func(fn func(v View) error) error
 }
 
 func (r shardRowGroup) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
-	return r.sn.read(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols) })
+	return r.read(func(View) error { return r.RowGroupReader.Read(dst, start, n, cols) })
 }
 
 // Get returns the value at key, routing in O(1) to the single owning shard.

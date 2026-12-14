@@ -1,5 +1,11 @@
 package plan
 
+import (
+	"slices"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+)
+
 // A Sort holds the rows of its input, and counts each row in the working
 // memory of the statement by the size of the rows of the tables that it comes
 // from, as the tables store them. So does the statement for the rows of a
@@ -13,6 +19,11 @@ package plan
 // can hold them all, and the scan then reads no row. The scan of the table of
 // an UPDATE or a DELETE, and the scan of a paginated SELECT, hold their rows
 // by that size too, so they are no scan of a query here.
+//
+// A Project that evaluates its items in batches holds the rows of its input
+// too, by their size, until it evaluates them. A scan whose rows reach it
+// through no Group and no Sort is SizedColumns: its rows of Columns count
+// the size of the row in the table, which a .cpart file does not store.
 
 // cover sets the Columns of each scan of the queries of the plan p whose rows
 // nothing holds by their size.
@@ -65,6 +76,27 @@ func cover(p Plan) {
 			hold(n, map[Node]bool{})
 		}
 	}
+	sized := map[*Scan]bool{}
+	var size func(n Node, seen map[Node]bool)
+	size = func(n Node, seen map[Node]bool) {
+		if seen[n] {
+			return
+		}
+		seen[n] = true
+		switch n := n.(type) {
+		case *Scan:
+			sized[n] = true
+			return
+		case *Group, *Sort:
+			return
+		case *WithScan:
+			size(subqueries[n.Query], seen)
+			return
+		}
+		for _, in := range n.Inputs() {
+			size(in, seen)
+		}
+	}
 	var scans []*Scan
 	seen := map[Node]bool{}
 	var visit func(n Node)
@@ -78,6 +110,10 @@ func cover(p Plan) {
 			scans = append(scans, n)
 		case *Sort:
 			hold(n.Input, map[Node]bool{})
+		case *Project:
+			if n.Batch && slices.ContainsFunc(n.Items, (*bind.Expr).Batched) {
+				size(n.Input, map[Node]bool{})
+			}
 		}
 		for _, in := range n.Inputs() {
 			visit(in)
@@ -89,6 +125,7 @@ func cover(p Plan) {
 	for _, s := range scans {
 		if !held[s] {
 			s.Columns = s.Table.Reads.Positions()
+			s.SizedColumns = sized[s]
 		}
 	}
 }

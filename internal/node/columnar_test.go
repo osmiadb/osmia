@@ -51,6 +51,17 @@ type colNode struct {
 // whose seals copy the rows of a table from 64 unsealed rows, and leads it.
 func openColNode(t *testing.T) *colNode {
 	t.Helper()
+	c := openColNodeWith(t, nil, 64)
+	c.ddl("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
+		"CREATE TABLE facts (tn tk_string, id INT64, v INT64, s STRING, d DECIMAL(10, 2), ts TIMESTAMP, b Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)")
+	return c
+}
+
+// openColNodeWith opens a node as openColNode does, with no table, on the
+// disk that wrap makes of the disk in memory when wrap is not nil, whose
+// seals copy the rows of a table from sealRows unsealed rows.
+func openColNodeWith(t *testing.T, wrap func(vfs.FS) vfs.FS, sealRows int64) *colNode {
+	t.Helper()
 	h, _, codes := testHalter()
 	disk := &limitedDisk{FS: vfs.NewMem()}
 	disk.avail.Store(1 << 40)
@@ -59,11 +70,15 @@ func openColNode(t *testing.T) *colNode {
 		t.Fatal(err)
 	}
 	vc := clock.NewVirtual(clock.Real{})
-	n, err := Open(withExecutor(t, Options{FS: disk, Dir: "data", Clock: vc, Stop: h.Stop, Metrics: reg}))
+	var fsys vfs.FS = disk
+	if wrap != nil {
+		fsys = wrap(disk)
+	}
+	n, err := Open(withExecutor(t, Options{FS: fsys, Dir: "data", Clock: vc, Stop: h.Stop, Metrics: reg}))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	n.columnar.sealRows = 64
+	n.columnar.sealRows = sealRows
 	p, err := n.Lead(t.Context())
 	if err != nil {
 		_ = n.Close(context.Background(), false)
@@ -78,8 +93,6 @@ func openColNode(t *testing.T) *colNode {
 			t.Errorf("the process stopped with the exit codes %v", *codes)
 		}
 	})
-	c.ddl("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING",
-		"CREATE TABLE facts (tn tk_string, id INT64, v INT64, s STRING, d DECIMAL(10, 2), ts TIMESTAMP, b Nullable(BYTES), PRIMARY KEY (id)) TENANT KEY (tn)")
 	return c
 }
 

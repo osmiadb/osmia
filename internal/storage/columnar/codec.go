@@ -33,7 +33,8 @@ const (
 	codecRowID codec = 8
 	// codecPK is the encoded primary keys of the rows: plain strings.
 	codecPK codec = 9
-	// codecKVBytes is the sizes of the rows in the KV Store:
+	// codecKVBytes is the sizes of the rows in the working memory of a
+	// statement (Row.KVBytes):
 	// Frame-of-Reference integers of at most 32 bits.
 	codecKVBytes codec = 10
 )

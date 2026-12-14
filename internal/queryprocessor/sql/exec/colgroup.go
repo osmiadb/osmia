@@ -1,6 +1,8 @@
 package exec
 
 import (
+	"slices"
+
 	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -20,6 +22,11 @@ import (
 // keys and of the arguments that are columns from the values of the batch,
 // without a row. A row for which a term needs the whole row, or whose
 // value the file does not hold, goes through the row as feed does.
+//
+// WHERE can read the targets of links through the tenant column of the
+// table alone (plan.Scan.Folded): such a path has one row for each row of
+// the tenant, so its reads, its working memory, and its failure are the
+// same in any order of the rows.
 
 // orderFree reports whether the run of the Group n, whose input reads the
 // rows of one table, gives the same groups and holds the same working
@@ -47,7 +54,7 @@ func (r *run) orderFree(n *plan.Group) bool {
 // Group depends on the order of its rows, its input is another node, or
 // the transaction has no projection.
 func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *groups) (done bool, err error) {
-	if len(left) > 0 || r.columnar() == nil {
+	if len(left) > 0 {
 		return false, nil
 	}
 	var s *plan.Scan
@@ -59,13 +66,15 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		s, _ = in.Input.(*plan.Scan)
 		cond = in.Cond
 	}
-	if s == nil || s.Table.Def.Shared || !plain(cond) || !r.orderFree(n) {
+	if s == nil || !r.columnarScan(s) || !foldedPlain(s, cond) || !r.orderFree(n) {
 		return false, nil
 	}
 	hook := &colHook{unordered: true}
 	var where *bind.BatchFilter
-	if cond != nil {
-		where, hook.zones = batchFilter(s, cond, env)
+	if cond != nil && s.Bitmap == nil {
+		if where, hook.zones, err = r.batchFilter(s, cond, env); err != nil {
+			return true, err
+		}
 	}
 	fd := newColFeeder(r, n, env, all, s)
 	var eval colpart.Bitset
@@ -93,6 +102,23 @@ func (r *run) colFeed(n *plan.Group, env *bind.Env, left []types.Value, all *gro
 		}
 		return true, r.feedRow(n, env, all, row.Values)
 	})
+}
+
+// foldedPlain reports whether x runs no subquery and is not Volatile, and
+// reads the targets of links only through the tenant column of the table
+// of s, in a scan of one tenant.
+func foldedPlain(s *plan.Scan, x *bind.Expr) bool {
+	if x == nil || plain(x) {
+		return true
+	}
+	if x.Volatile {
+		return false
+	}
+	if s.Folded(x) {
+		return true
+	}
+	ops := x.Operands()
+	return len(ops) > 0 && !slices.ContainsFunc(ops, func(op *bind.Expr) bool { return !foldedPlain(s, op) })
 }
 
 // colFeeder adds the rows of the batches of a columnar scan to the groups
@@ -131,11 +157,14 @@ func newColFeeder(r *run, n *plan.Group, env *bind.Env, all *groups, s *plan.Sca
 	fd.keep = make([]colpart.Bitset, len(n.Aggregates))
 	fd.need = make([]colpart.Bitset, len(n.Aggregates))
 	for i, a := range n.Aggregates {
-		fd.fast = fd.fast && (a.Arg == nil || column(a.Arg))
-		if a.Filter == nil || a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
+		if a.Optional > 0 && env.Omitted.Omitted(a.Optional-1) {
 			continue
 		}
-		f := bind.CompileBatchFilter(a.Filter, env, func(slot int) bool { return slot < len(fd.def) && access.Projected(fd.def[slot]) })
+		fd.fast = fd.fast && (a.Arg == nil || column(a.Arg))
+		if a.Filter == nil {
+			continue
+		}
+		f := bind.CompileBatchFilter(a.Filter, env, func(slot int) bool { return slot < len(fd.def) && access.Projected(fd.def[slot]) }, nil)
 		if f == nil || f.Rest {
 			fd.fast = false
 			continue
@@ -214,6 +243,9 @@ func (fd *colFeeder) vecs(b *access.ColBatch) ([]*colpart.Vec, bool) {
 		}
 	}
 	for _, a := range fd.n.Aggregates {
+		if a.Optional > 0 && fd.env.Omitted.Omitted(a.Optional-1) {
+			continue
+		}
 		if !add(a.Arg) {
 			return nil, false
 		}

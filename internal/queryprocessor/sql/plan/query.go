@@ -280,7 +280,10 @@ func keyOrderMatch(order []bind.SortKey, rows Node, paginated bool) KeyOrder {
 // collection types, and of the long STRING values. When the items of the
 // SELECT read such a column, and neither WHERE nor ORDER BY reads it, a
 // Materialize above the filter, the sort, and LIMIT reads its values for
-// the rows of the result alone.
+// the rows of the result alone. The scan keeps the items, the keys of
+// ORDER BY, and WHERE in Uses, so that a run reads only the columns that
+// they read: not a column that only an OPTIONAL item that the run omits
+// reads.
 
 // Materialize gives the rows of Input, a part of the rows of the table of
 // Scan, each with the values of the columns at the positions Late, which a
@@ -300,8 +303,8 @@ func (n *Materialize) Width() int { return n.Input.Width() }
 
 // columnar marks the scan of root, the node of the rows of the result of
 // the top-level query q of a SELECT, as Unordered when nothing above it
-// needs the order of its rows, and adds the Materialize of its late
-// columns. It returns the root.
+// needs the order of its rows, sets its Uses, and adds the Materialize of
+// its late columns. It returns the root.
 func columnar(root Node, q *bind.Query) Node {
 	proj, ok := root.(*Project)
 	if !ok {
@@ -328,14 +331,21 @@ func columnar(root Node, q *bind.Query) Node {
 		return root
 	}
 	s.Unordered = true
-	if lim == nil && where == nil {
-		return root
-	}
 	var keys []*bind.Expr
 	if srt != nil {
 		for _, k := range srt.Keys {
 			keys = append(keys, k.Value)
 		}
+	}
+	uses := slices.Concat(proj.Items, keys)
+	if where != nil {
+		uses = append(uses, where)
+	}
+	if _, ok := readColumns(s, uses, nil); ok {
+		s.Uses = uses
+	}
+	if lim == nil && where == nil {
+		return root
 	}
 	late := lateColumns(s, proj.Items, append(keys, where))
 	if len(late) == 0 {
@@ -347,6 +357,37 @@ func columnar(root Node, q *bind.Query) Node {
 	return root
 }
 
+// Needed returns the positions of the columns of the table that the
+// expressions of Uses read in a run in env, in their order: not in the
+// OPTIONAL items that the run omits. ok is false when the scan has no Uses.
+func (s *Scan) Needed(env *bind.Env) (pos []int, ok bool) {
+	if s.Uses == nil {
+		return nil, false
+	}
+	return readColumns(s, s.Uses, func(item int) bool { return env.Omitted.Omitted(item) })
+}
+
+// readColumns returns the positions of the columns of the table of s that
+// the expressions xs read, in their order, and false when it cannot tell
+// the columns that one of them reads. An OPTIONAL item for which omitted
+// holds reads no column.
+func readColumns(s *Scan, xs []*bind.Expr, omitted func(item int) bool) ([]int, bool) {
+	width := len(s.Table.Def.Columns)
+	read := make([]bool, width)
+	for _, x := range xs {
+		if x != nil && !readSlots(x, width, read, omitted) {
+			return nil, false
+		}
+	}
+	pos := []int{}
+	for i, r := range read {
+		if r {
+			pos = append(pos, i)
+		}
+	}
+	return pos, true
+}
+
 // lateColumns returns the positions of the columns of the table of s that
 // the expressions items read, and the expressions eager do not, whose
 // values a columnar scan can leave out: the columns of a type of variable
@@ -356,13 +397,13 @@ func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
 	width := len(s.Table.Def.Columns)
 	read := make([]bool, width)
 	for _, x := range items {
-		if !readColumns(x, width, read) {
+		if !readSlots(x, width, read, nil) {
 			return nil
 		}
 	}
 	early := make([]bool, width)
 	for _, x := range eager {
-		if x != nil && !readColumns(x, width, early) {
+		if x != nil && !readSlots(x, width, early, nil) {
 			return nil
 		}
 	}
@@ -375,11 +416,14 @@ func lateColumns(s *Scan, items, eager []*bind.Expr) []int {
 	return late
 }
 
-// readColumns sets in read the positions of the columns of the row of
-// width columns that x reads, and returns false when x reads the row
-// other than through its operands: a subquery or a path.
-func readColumns(x *bind.Expr, width int, read []bool) bool {
+// readSlots sets in read the positions of the columns of the row of width
+// columns that x reads, and returns false when x reads the row other than
+// through its operands: a subquery or a path. An OPTIONAL item for which
+// omitted holds reads no column.
+func readSlots(x *bind.Expr, width int, read []bool, omitted func(item int) bool) bool {
 	switch {
+	case x.Form == bind.FormOptional && omitted != nil && omitted(x.Optional-1):
+		return true
 	case x.Slot >= 0:
 		if x.Slot < width {
 			read[x.Slot] = true
@@ -394,7 +438,7 @@ func readColumns(x *bind.Expr, width int, read []bool) bool {
 	if len(ops) == 0 {
 		return false
 	}
-	return !slices.ContainsFunc(ops, func(op *bind.Expr) bool { return !readColumns(op, width, read) })
+	return !slices.ContainsFunc(ops, func(op *bind.Expr) bool { return !readSlots(op, width, read, omitted) })
 }
 
 // variableSize reports whether the values of the type t can be too large

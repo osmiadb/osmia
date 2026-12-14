@@ -257,6 +257,10 @@ func TestDropsFollowTheQueues(t *testing.T) {
 			if err := checkCache(c); err != nil {
 				t.Fatal(err)
 			}
+			hits, misses, dropped := c.Counts()
+			if want := uint64(len(tt.reads)); hits+misses != want || dropped != uint64(len(drops)) {
+				t.Errorf("the counts are %d hits, %d misses, and %d drops, want %d reads and %d drops", hits, misses, dropped, want, len(drops))
+			}
 			if !slices.Equal(drops, tt.drops) {
 				t.Errorf("drops %v, want %v", drops, tt.drops)
 			}

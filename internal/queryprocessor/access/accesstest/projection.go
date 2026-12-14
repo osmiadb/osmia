@@ -8,6 +8,7 @@ package accesstest
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -107,23 +108,82 @@ func (p *Projection) Purge(tableID uint64, tn keyspace.Tenant) {
 // watermark, up to upTo, from state into a new file of Row Groups of rgRows
 // rows, and moves the watermark to upTo.
 func (p *Projection) Seal(t access.Table, tn keyspace.Tenant, upTo uint64, rgRows int, state State) error {
+	return p.SealTenants(t, []keyspace.Tenant{tn}, []uint64{upTo}, rgRows, state)
+}
+
+// SealTenants copies the rows of each tenant tns[i] of t whose Row IDs are
+// above its watermark, up to upTo[i], from state into one new file of Row
+// Groups of rgRows rows, in the order of the tenant parts and the Row IDs,
+// and moves the watermarks. A Row Group can hold the rows of several
+// tenants. The files of the table are in the order of the Columnar Store:
+// of the tenant part and the Row ID of their first rows.
+func (p *Projection) SealTenants(t access.Table, tns []keyspace.Tenant, upTo []uint64, rgRows int, state State) error {
+	def := t.Def
+	id := uint64(def.ID)
+	cols := projected(t)
+	var rows []row
+	for i, tn := range tns {
+		tenantRows, err := p.copyRows(t, tn, upTo[i], cols, state)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, tenantRows...)
+	}
+	slices.SortStableFunc(rows, func(a, b row) int {
+		if c := bytes.Compare(a.enc, b.enc); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.rowID, b.rowID)
+	})
+	if len(rows) > 0 {
+		part := &Part{p: p, cols: cols}
+		h := sha256.New()
+		for start := 0; start < len(rows); start += rgRows {
+			rg := newRowGroup(cols, rows[start:min(start+rgRows, len(rows))])
+			part.rgs = append(part.rgs, rg)
+			for _, sp := range rg.spans {
+				h.Write(sp.EncTenant)
+				h.Write(binary.BigEndian.AppendUint64(nil, sp.MinRowID))
+			}
+		}
+		copy(part.hash[:], h.Sum(nil))
+		p.parts[id] = append(p.parts[id], part)
+		slices.SortStableFunc(p.parts[id], func(a, b colpart.PartView) int {
+			x, y := a.(*Part), b.(*Part)
+			if c := bytes.Compare(x.rgs[0].spans[0].EncTenant, y.rgs[0].spans[0].EncTenant); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(x.rgs[0].spans[0].MinRowID, y.rgs[0].spans[0].MinRowID); c != 0 {
+				return c
+			}
+			return bytes.Compare(x.hash[:], y.hash[:])
+		})
+	}
+	for i, tn := range tns {
+		p.wms[tenantKey(id, tn)] = &internalv1.ColumnarWatermark{SealedRowId: upTo[i]}
+	}
+	return nil
+}
+
+// copyRows returns the rows of the tenant tn of t whose Row IDs are above
+// its watermark, up to upTo, from state.
+func (p *Projection) copyRows(t access.Table, tn keyspace.Tenant, upTo uint64, cols []column, state State) ([]row, error) {
 	def := t.Def
 	id := uint64(def.ID)
 	prefix, err := keyspace.TableRowPrefix(id, tn)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	enc := prefix[len(keyspace.TableRowGroupSpan(id).Start):]
 	from := p.Sealed(id, tn)
 	lower, err := keyspace.RowIdMapKey(id, tn, from+1)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	upper, err := keyspace.RowIdMapKey(id, tn, upTo+1)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	cols := projected(t)
 	var rows []row
 	err = state.Scan(lower, upper, func(key, pk []byte) error {
 		_, _, r, err := keyspace.DecodeRowIdMapKey(key, def.TenantTypeID())
@@ -139,30 +199,14 @@ func (p *Projection) Seal(t access.Table, tn keyspace.Tenant, upTo uint64, rgRow
 		if err != nil {
 			return err
 		}
-		out := row{rowID: r, pk: bytes.Clone(pk), value: bytes.Clone(value), kvBytes: uint32(len(rowKey) + len(value)), values: make([]types.Value, len(cols))}
+		out := row{enc: bytes.Clone(enc), rowID: r, pk: bytes.Clone(pk), value: bytes.Clone(value), kvBytes: uint32(access.RowMemorySize(len(rowKey)+len(value), values)), values: make([]types.Value, len(cols))}
 		for i, c := range cols {
 			out.values[i] = values[c.pos]
 		}
 		rows = append(rows, out)
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if len(rows) > 0 {
-		part := &Part{p: p, cols: cols}
-		for start := 0; start < len(rows); start += rgRows {
-			part.rgs = append(part.rgs, newRowGroup(cols, enc, rows[start:min(start+rgRows, len(rows))]))
-		}
-		h := sha256.New()
-		h.Write(enc)
-		h.Write(binary.BigEndian.AppendUint64(nil, rows[0].rowID))
-		copy(part.hash[:], h.Sum(nil))
-		p.parts[id] = append(p.parts[id], part)
-	}
-	k := tenantKey(id, tn)
-	p.wms[k] = &internalv1.ColumnarWatermark{SealedRowId: upTo}
-	return nil
+	return rows, err
 }
 
 // MarkChanged marks each sealed row of the tenant tn of t whose row in
@@ -180,11 +224,8 @@ func (p *Projection) MarkChanged(t access.Table, tn keyspace.Tenant, state State
 	for _, pv := range p.parts[id] {
 		part := pv.(*Part)
 		for _, rg := range part.rgs {
-			if !bytes.Equal(rg.spans[0].EncTenant, enc) {
-				continue
-			}
 			for _, r := range rg.rows {
-				if r.rowID <= wm.GetPurgedUpToRowId() || r.rowID > wm.GetSealedRowId() {
+				if !bytes.Equal(r.enc, enc) || r.rowID <= wm.GetPurgedUpToRowId() || r.rowID > wm.GetSealedRowId() {
 					continue
 				}
 				mapKey, err := keyspace.RowIdMapKey(id, tn, r.rowID)
@@ -254,8 +295,10 @@ func projected(t access.Table) []column {
 	return out
 }
 
-// row is a row of a file: the values of the columns of the file.
+// row is a row of a file: the tenant part of its key, and the values of the
+// columns of the file.
 type row struct {
+	enc     []byte
 	rowID   uint64
 	pk      []byte
 	value   []byte
@@ -283,9 +326,16 @@ type rowGroup struct {
 	zones map[uint64]colpart.ZoneMap
 }
 
-func newRowGroup(cols []column, enc []byte, rows []row) *rowGroup {
+func newRowGroup(cols []column, rows []row) *rowGroup {
 	rg := &rowGroup{rows: rows, zones: map[uint64]colpart.ZoneMap{}}
-	rg.spans = []colpart.TenantSpan{{EncTenant: bytes.Clone(enc), StartRow: 0, RowCount: uint32(len(rows)), MinRowID: rows[0].rowID, MaxRowID: rows[len(rows)-1].rowID}}
+	for i, r := range rows {
+		if n := len(rg.spans); n > 0 && bytes.Equal(rg.spans[n-1].EncTenant, r.enc) {
+			rg.spans[n-1].RowCount++
+			rg.spans[n-1].MaxRowID = r.rowID
+			continue
+		}
+		rg.spans = append(rg.spans, colpart.TenantSpan{EncTenant: bytes.Clone(r.enc), StartRow: uint32(i), RowCount: 1, MinRowID: r.rowID, MaxRowID: r.rowID})
+	}
 	for i, c := range cols {
 		zm := colpart.ZoneMap{}
 		for _, r := range rows {

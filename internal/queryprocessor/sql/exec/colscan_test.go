@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access/accesstest"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
@@ -209,8 +210,8 @@ func runCol(t *testing.T, tx Txn, sql string, ordered bool) colRun {
 }
 
 // A query over the columnar projection gives the result of the query over
-// the KV Store alone: the same rows, the same error, and, for a grouped
-// query, the same peak of working memory. The batch terms of WHERE and of
+// the KV Store alone: the same rows, the same error, and the same peak of
+// working memory. The batch terms of WHERE and of
 // FILTER keep the order of the evaluation of the terms, so a term that
 // fails does not fail for a row that an earlier term drops, and does for a
 // row that it keeps. A scan of the candidates of a bitmap reads the files
@@ -252,7 +253,7 @@ func TestAQueryOverTheProjectionGivesTheResultOfTheKVStore(t *testing.T) {
 			if !slices.Equal(got.rows, want.rows) || got.reason != want.reason {
 				t.Errorf("seed %d: %s gives %d rows and the error %q over the projection, and %d rows and the error %q over the KV Store", seed, q.sql, len(got.rows), got.reason, len(want.rows), want.reason)
 			}
-			if strings.Contains(q.sql, "GROUP BY") && got.peak != want.peak {
+			if got.peak != want.peak {
 				t.Errorf("seed %d: %s holds %d bytes over the projection, and %d over the KV Store", seed, q.sql, got.peak, want.peak)
 			}
 		}
@@ -291,5 +292,281 @@ func TestATopQueryReadsTheLateColumnsOfItsRowsAlone(t *testing.T) {
 	}
 	if n := col.points[keys.TableRow]; n > 5 {
 		t.Errorf("%s reads %d rows of the KV Store, more than 5", sql, n)
+	}
+}
+
+// runColParams runs sql as runCol does, with the parameters params.
+func runColParams(t *testing.T, tx Txn, sql string, params *bind.ParamValues) colRun {
+	t.Helper()
+	var m *pageTestTxn
+	switch tx := tx.(type) {
+	case *pageTestTxn:
+		m = tx
+	case *colTestTxn:
+		m = tx.pageTestTxn
+	}
+	parsed := planSQL(t, m, sql, nil, false)
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	res, err := Execute(tx, acct, parsed, params, &pageTestLeader{})
+	out := colRun{peak: acct.PeakMemory()}
+	if err != nil {
+		var e *dberr.Error
+		if !errors.As(err, &e) {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		out.reason = fmt.Sprint(e.Reason())
+		return out
+	}
+	for _, row := range res.Rows {
+		out.rows = append(out.rows, fmt.Sprint(row))
+	}
+	slices.Sort(out.rows)
+	return out
+}
+
+// kvRows returns the rows of the KV Store that col read since its counters
+// were reset.
+func (c *colTestTxn) kvRows() int { return c.points[keys.TableRow] + c.rows }
+
+// A sort of sealed rows with a large JSON column counts the size of the
+// whole row of each row that it holds, as the sort of the rows of the KV
+// Store does, and reads the JSON values of the rows of LIMIT alone.
+func TestASortOfSealedRowsHoldsTheSizeOfTheWholeRows(t *testing.T) {
+	kv, col := colWorld(t, 2000, 4, 16<<10, 0)
+	for _, q := range []struct {
+		sql   string
+		limit bool
+	}{
+		{"SELECT id, j FROM t WHERE v > 10 ORDER BY v DESC, id LIMIT 5", true},
+		{"SELECT id FROM t WHERE v > 10 ORDER BY v DESC, id LIMIT 5", true},
+		{"SELECT id, j FROM t ORDER BY f, id", false},
+	} {
+		want := runCol(t, kv, q.sql, true)
+		col.points, col.rows = map[keys.Kind]int{}, 0
+		got := runCol(t, col, q.sql, true)
+		if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+			t.Errorf("%s holds %d bytes and gives %d rows over the projection, and %d bytes and %d rows over the KV Store", q.sql, got.peak, len(got.rows), want.peak, len(want.rows))
+		}
+		if n := col.kvRows(); q.limit && n > 5 {
+			t.Errorf("%s reads %d rows of the KV Store, more than 5", q.sql, n)
+		}
+	}
+}
+
+// arrWorld returns the KV state of n sealed rows of the table t (id INT64,
+// v INT64, arr Nullable(Array(INT64)), PRIMARY KEY (id)), each with an
+// Array of elems elements, and its Txn with the projection.
+func arrWorld(t *testing.T, n, elems int) (*pageTestTxn, *colTestTxn) {
+	t.Helper()
+	tbl := catalog.NewTable(43)
+	arr := typestest.Must(types.ArrayOf(types.Of(types.Int64)))
+	var ids []catalog.ColumnID
+	for _, c := range []catalog.Column{
+		{Name: "id", Type: types.Of(types.Int64)},
+		{Name: "v", Type: types.Of(types.Int64)},
+		{Name: "arr", Type: typestest.Nullable(arr)},
+	} {
+		id, err := tbl.AddColumn(c.Name, c.Type)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := tbl.SetPrimaryKey("t_pkey", ids[:1]); err != nil {
+		t.Fatal(err)
+	}
+	kv := newPageTestTxn(oneTable{t: tbl})
+	at := access.Prepare(catalog.TableRef{Def: tbl, Name: "public.t"})
+	acct := account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return nil }).Statement()
+	es := make([]types.Value, elems)
+	for i := range es {
+		es[i] = types.Int64Value(int64(i))
+	}
+	for id := range int64(n) {
+		row, err := access.Encode(at, []types.Value{types.Int64Value(id), types.Int64Value(id % 97), types.ArrayValue(es)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := access.ApplyBitmap(kv, acct, &at, "VALUES", access.Change{New: &row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proj := accesstest.New()
+	if err := proj.Seal(at, keyspace.NoTenant(), kv.nextNum, 700, colState{kv}); err != nil {
+		t.Fatal(err)
+	}
+	return kv, &colTestTxn{pageTestTxn: kv, proj: proj}
+}
+
+// The size of a row of an Array counts each element, which its encoding in
+// the KV Store does not: a sort of sealed rows over the limit of the
+// working memory fails at the same size as the sort of the KV Store.
+func TestASortOfSealedArraysFailsAtTheLimitOfTheKVStore(t *testing.T) {
+	kv, col := arrWorld(t, 2500, 500)
+	for _, sql := range []string{
+		"SELECT id, arr FROM t WHERE v >= 0 ORDER BY v DESC, id LIMIT 5",
+		"SELECT id FROM t WHERE v >= 0 ORDER BY v DESC, id LIMIT 5",
+	} {
+		want := runCol(t, kv, sql, true)
+		batches := col.proj.Batches
+		got := runCol(t, col, sql, true)
+		if col.proj.Batches == batches {
+			t.Errorf("%s reads no batch of the files", sql)
+		}
+		if want.reason != fmt.Sprint(reasons.SizeLimitExceeded) || got.reason != want.reason || got.peak != want.peak {
+			t.Errorf("%s fails with %q at %d bytes over the projection, and with %q at %d bytes over the KV Store", sql, got.reason, got.peak, want.reason, want.peak)
+		}
+	}
+}
+
+// After a column is added to the table or dropped from it, the rows of the
+// files have the values of the seal: a sort reads the rows that it holds
+// from the KV Store, and holds the size that the sort of the KV Store
+// holds.
+func TestASortAfterAChangeOfTheColumnsHoldsTheSizeOfTheKVStore(t *testing.T) {
+	for _, change := range []string{"add", "drop"} {
+		kv, col := colWorld(t, 3000, 6, 16, 300)
+		def := *kv.cat.(oneTable).t
+		def.Columns = slices.Clone(def.Columns)
+		switch change {
+		case "add":
+			def.MaxColumnID++
+			def.Columns = append(def.Columns, catalog.Column{ID: def.MaxColumnID, Name: "x", Type: typestest.Nullable(types.Of(types.Int64)), HasOriginDefault: true})
+		case "drop":
+			// The column f.
+			def.Columns = slices.Delete(def.Columns, 3, 4)
+		}
+		kv.cat = oneTable{t: &def}
+		for _, sql := range []string{
+			"SELECT id, j FROM t WHERE v > 10 ORDER BY v DESC, id LIMIT 5",
+			"SELECT id, s FROM t ORDER BY v, id",
+			"SELECT id FROM t WHERE k = 3 ORDER BY v DESC, id",
+		} {
+			want := runCol(t, kv, sql, true)
+			got := runCol(t, col, sql, true)
+			if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+				t.Errorf("%s column: %s holds %d bytes and gives %d rows over the projection, and %d bytes and %d rows over the KV Store", change, sql, got.peak, len(got.rows), want.peak, len(want.rows))
+			}
+		}
+	}
+}
+
+// A scan of sealed rows reads no row of the KV Store for a column that no
+// node reads, under ORDER BY too, and for a column that only an OPTIONAL
+// item that the run omits reads: by a scan of every row and through the
+// candidates of a bitmap.
+func TestAScanOfSealedRowsLeavesOutTheColumnsThatTheRunDoesNotRead(t *testing.T) {
+	kv, col := colWorld(t, 5000, 7, 64, 0)
+	omitted := &bind.ParamValues{Values: []types.Value{types.Null()}, Omitted: bind.OptionalMask{1}}
+	sent := bind.Values(types.StringValue("x"))
+	for _, q := range []struct {
+		sql    string
+		params *bind.ParamValues
+		reads  bool
+	}{
+		{"SELECT id FROM t WHERE v > 99 ORDER BY v DESC, id LIMIT 5", nil, false},
+		{"SELECT id FROM t WHERE k = 5 ORDER BY v DESC, id LIMIT 5", nil, false},
+		{"SELECT id FROM t WHERE k = 5 ORDER BY v DESC, id", nil, false},
+		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", omitted, false},
+		{"SELECT id FROM t WHERE k = 5 AND OPTIONAL (j->>'k' = $k)", omitted, false},
+		{"SELECT id FROM t WHERE v > 99 AND OPTIONAL (j->>'k' = $k)", sent, true},
+	} {
+		params := q.params
+		if params == nil {
+			params = bind.Values()
+		}
+		want := runColParams(t, kv, q.sql, params)
+		col.points, col.rows = map[keys.Kind]int{}, 0
+		batches := col.proj.Batches
+		got := runColParams(t, col, q.sql, params)
+		if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+			t.Errorf("%s gives %d rows and holds %d bytes over the projection, and %d rows and %d bytes over the KV Store", q.sql, len(got.rows), got.peak, len(want.rows), want.peak)
+		}
+		if col.proj.Batches == batches {
+			t.Errorf("%s reads no batch of the files", q.sql)
+		}
+		if n := col.kvRows() + col.points[keys.RowIdMap]; (n > 0) != q.reads {
+			t.Errorf("%s reads %d keys of the rows and the row_id_map of the KV Store, want reads %v", q.sql, n, q.reads)
+		}
+	}
+}
+
+// A comparison of arithmetic of a column skips the Row Groups whose
+// ZoneMaps hold no value for which it is TRUE or fails: the Row Groups of
+// the values that overflow stay, so the query fails as the query of the KV
+// Store does.
+func TestAComparisonOfArithmeticSkipsRowGroups(t *testing.T) {
+	kv, col := colWorld(t, 3000, 8, 16, 0)
+	for _, q := range []struct {
+		sql  string
+		none bool
+	}{
+		{"SELECT count(*) AS c FROM t WHERE v + 10 < -90", true},
+		{"SELECT id FROM t WHERE 10 + v < -90", true},
+		// A NULL of v reaches the term after it.
+		{"SELECT count(*) AS c FROM t WHERE v + 10 < -90 AND 100 / (v - v) > 1", false},
+		{"SELECT count(*) AS c FROM t WHERE v + 10 < -90 AND v IS NOT NULL AND 100 / (v - v) > 1", false},
+		{"SELECT count(*) AS c FROM t WHERE v - 10 > 980", false},
+		{"SELECT count(*) AS c FROM t WHERE v + 9223372036854775000 < 0", false},
+		{"SELECT id FROM t WHERE v + 9223372036854775000 < 0", false},
+		{"SELECT k, count(*) AS c FROM t WHERE f >= 0 AND v + 10 < -90 GROUP BY k", true},
+		{"SELECT k, count(*) AS c FROM t WHERE 100 / (v - v) > 1 AND v + 10 < -90 GROUP BY k", false},
+	} {
+		want := runCol(t, kv, q.sql, false)
+		col.proj.RowGroups = 0
+		batches := col.proj.Batches
+		got := runCol(t, col, q.sql, false)
+		if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+			t.Errorf("%s gives %v and the error %q over the projection, and %v and the error %q over the KV Store", q.sql, got.rows, got.reason, want.rows, want.reason)
+		}
+		if opened := col.proj.RowGroups; (opened == 0) != q.none {
+			t.Errorf("%s opens %d Row Groups, want none: %v", q.sql, opened, q.none)
+		}
+		if !q.none && col.proj.Batches == batches {
+			t.Errorf("%s reads no batch of the files", q.sql)
+		}
+	}
+}
+
+// An aggregate of an OPTIONAL item that the run omits takes no part in the
+// batches of a Group: its argument, which the files do not hold, reads no
+// row of the KV Store.
+func TestAnOmittedOptionalAggregateReadsNoRow(t *testing.T) {
+	kv, col := colWorld(t, 3000, 9, 64, 0)
+	sql := "SELECT k, count(*) AS c FROM t GROUP BY k HAVING OPTIONAL (count(j->>'k') > $p)"
+	omitted := &bind.ParamValues{Values: []types.Value{types.Null()}, Omitted: bind.OptionalMask{1}}
+	want := runColParams(t, kv, sql, omitted)
+	col.points, col.rows = map[keys.Kind]int{}, 0
+	batches := col.proj.Batches
+	got := runColParams(t, col, sql, omitted)
+	if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+		t.Errorf("%s gives %d rows and the error %q over the projection, and %d rows and the error %q over the KV Store", sql, len(got.rows), got.reason, len(want.rows), want.reason)
+	}
+	if n := col.kvRows(); n != 0 || col.proj.Batches == batches {
+		t.Errorf("%s reads %d rows of the KV Store, and %d batches of the files", sql, n, col.proj.Batches-batches)
+	}
+	sent := bind.Values(types.Int64Value(100))
+	want = runColParams(t, kv, sql, sent)
+	got = runColParams(t, col, sql, sent)
+	if !slices.Equal(got.rows, want.rows) || got.reason != want.reason || got.peak != want.peak {
+		t.Errorf("%s with the item gives %d rows over the projection, and %d rows over the KV Store", sql, len(got.rows), len(want.rows))
+	}
+}
+
+// A Project that evaluates its items in batches holds the rows of its
+// input by the size of the row in the table, which the files do not store
+// for a row of some columns: its scan reads the KV Store, and holds what
+// the query over the KV Store holds.
+func TestABatchOfItemsHoldsTheSizeOfTheRowsOfTheKVStore(t *testing.T) {
+	kv, col := colWorld(t, 3000, 10, 64, 300)
+	for _, sql := range []string{
+		"SELECT id, (SELECT count(*) FROM t AS u WHERE u.id = t.id) AS c FROM t WHERE v > 500 LIMIT 50",
+		"SELECT id, (SELECT count(*) FROM t AS u WHERE u.id = t.id) AS c FROM t WHERE k = 3 LIMIT 50",
+	} {
+		want := runCol(t, kv, sql, false)
+		got := runCol(t, col, sql, false)
+		if got.reason != want.reason || got.peak != want.peak || len(got.rows) != len(want.rows) {
+			t.Errorf("%s holds %d bytes and gives %d rows over the projection, and %d bytes and %d rows over the KV Store", sql, got.peak, len(got.rows), want.peak, len(want.rows))
+		}
 	}
 }

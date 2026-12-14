@@ -144,6 +144,14 @@ type additive struct {
 // subquery too.
 func (x *Expr) Operands() []*Expr { return x.operands }
 
+// Batched reports whether a Project that evaluates its items in batches
+// evaluates x for a batch of rows at once: x reads the targets of links,
+// which the batch reads for all its rows, or is a subquery that reads the
+// row and is not Volatile.
+func (x *Expr) Batched() bool {
+	return x != nil && (len(x.Prefetches) > 0 || x.Query != nil && !x.Query.Fixed() && !x.Volatile)
+}
+
 // Additive returns the operator and the operands of x when x is a chain of
 // one arithmetic step, a + b or a - b. ok is false for another expression.
 func (x *Expr) Additive() (op syntax.BinaryOp, a, b *Expr, ok bool) {

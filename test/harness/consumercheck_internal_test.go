@@ -391,6 +391,78 @@ func TestTheChecksOfTheConsumersReportAPurgeThatKeepsTheStateOfItsTenant(t *test
 	expectOnly(t, h.violations(), "TN-2", "still has events of the tenant a")
 }
 
+// purgeWrites returns the writes of the state of the Consumer id that the
+// entry of a PURGE TENANT of the tenant tn makes with the keys of waits
+// earliest waiting events of the tenant: the range of the tenant, the state
+// of the Consumer on the shard, and the keys of the tenant among the oldest
+// events of the DLQs, the earliest waiting events, and the tenants whose
+// SEEK goes on.
+func purgeWrites(t *testing.T, id uint64, tn keyspace.Tenant, waits int) []logentry.Mutation {
+	t.Helper()
+	span, err := keyspace.ConsumerTenantStateSpan(id, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	age, err := keyspace.ConsumerDLQAgeKey(id, 5, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seek, err := keyspace.ConsumerSeekKey(id, tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	muts := []logentry.Mutation{
+		logentry.TableDeleteRange{Lower: span.Start, Upper: span.End},
+		logentry.TablePut{Key: keyspace.ConsumerShardMetaKey(id), Value: []byte{}},
+		logentry.TableDelete{Key: age},
+		logentry.TableDelete{Key: seek},
+	}
+	for n := range waits {
+		wait, err := keyspace.ConsumerWaitDueKey(id, int64(n+1), tn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		muts = append(muts, logentry.TableDelete{Key: wait})
+	}
+	return muts
+}
+
+// purgeOfConsumers makes a history of the Consumers ids whose entry of the
+// PURGE TENANT of the tenant a makes the writes that purgeWrites gives, with
+// waits[i] earliest waiting events for ids[i]. Before it, each Consumer has a
+// key of the tenant in the range of the tenant.
+func purgeOfConsumers(t *testing.T, ids []uint64, waits []int) *consumerHistory {
+	t.Helper()
+	purge := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{{SQL: "PURGE TENANT"}}}, Outcome: OK}
+	h := newConsumerHistory(t, purge)
+	tn := tenantOfTest("a")
+	var before, muts []logentry.Mutation
+	for i, id := range ids {
+		h.c.consumers.names[id] = fmt.Sprintf("c%d", id)
+		held, err := keyspace.ConsumerHeldPosKey(id, tn, keyspace.HeldByDLQ, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before = append(before, logentry.TablePut{Key: held, Value: []byte{}})
+		muts = append(muts, purgeWrites(t, id, tn, waits[i])...)
+	}
+	h.entry(-1, before...)
+	h.entry(0, muts...)
+	return h
+}
+
+func TestTheChecksOfTheConsumersCountThePurgeWritesOfEachConsumerApart(t *testing.T) {
+	h := purgeOfConsumers(t, []uint64{1, 2, 3, 4}, []int{1, 1, 1, 1})
+	if vs := h.violations(); len(vs) > 0 {
+		t.Fatalf("the checks of the Consumers found violations in a PURGE TENANT that writes 5 keys of each of 4 Consumers: %v", vs)
+	}
+}
+
+func TestTheChecksOfTheConsumersReportAPurgeThatWritesTooManyKeysOfAConsumer(t *testing.T) {
+	h := purgeOfConsumers(t, []uint64{1, 2, 3}, []int{1, 3, 1})
+	expectOnly(t, h.violations(), "TN-2", "writes 7 keys of the state of the Consumer c2")
+}
+
 func TestTheScenesOfTheConsumersCountTheMovesOfTheOrderingKeys(t *testing.T) {
 	h := newConsumerHistory(t)
 	h.settled(h.receiptOf("a", 1, 11), SettleNak)

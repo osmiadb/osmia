@@ -125,10 +125,11 @@ func isConsumerRange(r logentry.TableDeleteRange) bool {
 	return bytes.Compare(r.Lower, k.End()) < 0 && bytes.Compare(k.Tag(), r.Upper) < 0
 }
 
-// purgeConsumerWrites is the most writes of the state of one Consumer that
-// the entry of a PURGE TENANT makes: the range of the tenant, the key of the
-// oldest event of its DLQ, the state of the Consumer on the shard, and the
-// keys of the positions of the Stream layer that the tenant held.
+// purgeConsumerWrites bounds the writes of the state of one Consumer that
+// the entry of a PURGE TENANT makes: the range of the tenant, the state of
+// the Consumer on the shard, and the keys of the tenant among the oldest
+// events of the DLQs, the earliest waiting events, and the tenants whose
+// SEEK goes on.
 const purgeConsumerWrites = 6
 
 // cevent is an event of a Consumer.
@@ -632,7 +633,11 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	return cval{kind: ckOther}, nil
+	c, tn, _, err := keyspace.DecodeConsumerStatePrefix(key)
+	if err != nil {
+		return cval{}, err
+	}
+	return cval{kind: ckOther, group: cgroup{consumer: c, tenant: tn}}, nil
 }
 
 // deliveryOf returns the delivery that a receipt names.

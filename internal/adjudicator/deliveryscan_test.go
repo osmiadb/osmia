@@ -429,11 +429,12 @@ func redrivenAfterASeek(t *testing.T, e *consumerEnv, c Consumer, keyed, rest []
 // REDRIVE after the SEEK moves back out of the Stream waits for them, as an
 // event that becomes visible after the SEEK does: the tenant delivers in the
 // order of the places across both bands, and the redriven event does not
-// make the scan pass the newer event. A last step of the backfill that gives
-// no event, because the filter of the Consumer no longer matches the rest of
-// the events, ends the backfill, and the tenant delivers the newer event and
-// then the redriven one, in ring mode and when the scheduler walks the
-// tenants.
+// make the scan pass the newer event. A decision after the deliveries of the
+// SEEK settle finds nothing to deliver before the end of the backfill. A
+// last step of the backfill that gives no event, because the filter of the
+// Consumer no longer matches the rest of the events, ends the backfill, and
+// the tenant delivers the newer event and then the redriven one, in ring
+// mode and when the scheduler walks the tenants.
 func TestARedriveOutOfTheStreamWaitsForTheBackfillOfASeek(t *testing.T) {
 	for _, walking := range []bool{false, true} {
 		t.Run(fmt.Sprintf("walking=%t", walking), func(t *testing.T) {
@@ -467,6 +468,9 @@ func TestARedriveOutOfTheStreamWaitsForTheBackfillOfASeek(t *testing.T) {
 				t.Fatalf("before the end of the backfill the tenant gave %x, want the %d events of the entry of the SEEK", ids(first), len(want))
 			}
 			e.settleAll(t, c, commitrequest.SettleAck, first...)
+			if ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10}); len(ans.Deliveries) != 0 || ans.More {
+				t.Fatalf("at the place of the backfill the tenant gave %+v with More %t, want nothing and no more", ans.Deliveries, ans.More)
+			}
 			e.backfillAll(t, c)
 			if st := e.checkConsumer(t, c); len(st.seeking) != 0 {
 				t.Fatal("the backfill of the SEEK did not end")
@@ -527,4 +531,42 @@ func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.
 			e.checkConsumer(t, c)
 		})
 	}
+}
+
+// An event out of the Stream that waits behind an ordering key, which an
+// event in process in the Stream holds, is delivered after a SEEK TO LATEST
+// of its tenant: the SEEK forgets the event in process and frees the key,
+// and the scan of the tenant goes back to the event that it passed while
+// the key was held. A walk over the tenants keeps no such scan, so the test
+// runs in ring mode.
+func TestASeekThatFreesAKeyDeliversTheHeldEventOutOfTheStream(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.AckWaitMicros = (2 * time.Hour).Microseconds()
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", "k"))
+	dlq := e.deliver(t, c, 1)
+	e.settleAll(t, c, commitrequest.SettleTerm, dlq...)
+	e.clk.add(time.Hour)
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, e.event(1, "a", "e", "k"))
+	if held := e.deliver(t, c, 1); len(held) != 1 || held[0].OrderingKey != "k" {
+		t.Fatalf("the delivery in the Stream is %+v, want an event of k", held)
+	}
+	e.mustCommit(t, e.redriveOf(t, c, dlq...))
+	if ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10}); len(ans.Deliveries) != 0 {
+		t.Fatalf("while k is held the tenant gave %+v, want nothing", ans.Deliveries)
+	}
+	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := e.checkConsumer(t, c).tenants[string(part)].stats.OutOfStream; out.PendingCount != 1 {
+		t.Fatalf("out of the Stream the counts are %+v, want one event waiting behind k", out)
+	}
+	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekLatest, 0, 0))
+	ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10})
+	if len(ans.Deliveries) != 1 || ans.Deliveries[0].EventID != dlq[0].EventID {
+		t.Fatalf("after the SEEK the tenant gave %+v, want the redriven event", ans.Deliveries)
+	}
+	e.checkConsumer(t, c)
 }

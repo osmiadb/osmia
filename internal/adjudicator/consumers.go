@@ -5333,6 +5333,7 @@ func (c *streamCache) applyConsumers(r *streamRun) {
 		for _, part := range slices.Sorted(maps.Keys(rc.forgotten)) {
 			cs.removeTenantTimers(s, part, true)
 			cs.truncateCursor(s, part)
+			cs.resetSkip(s, part, nil)
 		}
 		for _, part := range slices.Sorted(maps.Keys(rc.released)) {
 			cs.resetSkip(s, part, nil)

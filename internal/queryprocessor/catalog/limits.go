@@ -11,8 +11,13 @@ import (
 // definition checks them on the definition and on the catalog after it
 // applies.
 const (
-	// ColumnsMax is the limit of the number of the columns of a table.
+	// ColumnsMax is the limit of the number of the columns of a table, of a
+	// Stream, and of a Queue.
 	ColumnsMax = 1000
+	// EventChecksMax and EventLinksMax are the limits of the number of the
+	// CHECK constraints and of the LINKs of a Stream and of a Queue.
+	EventChecksMax = 64
+	EventLinksMax  = 64
 	// DefinitionMaxBytes is the limit of the size of one definition, counted
 	// in the bytes of its encoded definition, the value of its descriptor
 	// key.
@@ -27,14 +32,34 @@ const (
 
 // CheckDefinition checks the limits of one definition on d, the definition
 // of the object name, which a statement creates or changes, and value, its
-// encoded definition. A table with more than ColumnsMax columns gives
-// INVALID_VALUE, and a value larger than DefinitionMaxBytes gives
-// SIZE_LIMIT_EXCEEDED with the limit definition.
+// encoded definition. A table, a Stream, or a Queue with more than
+// ColumnsMax columns, and a Stream or a Queue with more than EventChecksMax
+// CHECK constraints or more than EventLinksMax LINKs, give INVALID_VALUE. A
+// value larger than DefinitionMaxBytes gives SIZE_LIMIT_EXCEEDED with the
+// limit definition.
 func CheckDefinition(d Descriptor, name string, value []byte) error {
 	kind := d.Object().Kind
 	if t, ok := d.(*Table); ok && len(t.Columns) > ColumnsMax {
 		//msgcheck:allow the message holds the name of a table and counts, which the rule allows
 		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the table %s would have %d columns, more than the limit of %d columns of a table", name, len(t.Columns), ColumnsMax))
+	}
+	var events *EventSchema
+	switch d := d.(type) {
+	case *Stream:
+		events = &d.Schema
+	case *Queue:
+		events = &d.Schema
+	}
+	if events != nil {
+		for _, l := range []struct {
+			what     string
+			n, limit int
+		}{{"columns", len(events.Columns), ColumnsMax}, {"CHECK constraints", len(events.Checks), EventChecksMax}, {"links", len(events.Links), EventLinksMax}} {
+			if l.n > l.limit {
+				//msgcheck:allow the message holds the kind and the name of an object and counts, which the rule allows
+				return dberr.New(reasons.InvalidValue, fmt.Sprintf("the %s %s would have %d %s, more than the limit of %d %s of a %s", kind, name, l.n, l.what, l.limit, l.what, kind))
+			}
+		}
 	}
 	if len(value) > DefinitionMaxBytes {
 		//msgcheck:allow the message holds the kind and the name of an object and sizes, which the rule allows

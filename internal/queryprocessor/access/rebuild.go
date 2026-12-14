@@ -42,9 +42,9 @@ const rebuiltRow = "a row that the transaction wrote"
 // row that it changed, also after it moved it to another key, and keeps its
 // row ID. A row before the transaction that no write took is removed, and
 // a row that the transaction inserted is added. It fails with
-// txn.ErrNewRule when def has a link that points to the table that the
-// definition of r does not have, and a change takes the key of a row away:
-// the commit checks the link only with a read.
+// txn.ErrNewRule when def has an ENFORCED link that points to the table that
+// the definition of r does not have, and a change takes the key of a row
+// away: the commit checks the link only with a read.
 func (b Builder) Rows(r txn.Rows, def *catalog.Table, changes []txn.RowChange, before func([]byte) ([]byte, bool, error), w txn.RowWriter) error {
 	rw, ok := r.(*rows)
 	if !ok {
@@ -168,9 +168,9 @@ func (b Builder) defaults(def, old *catalog.Table, values []types.Value) error {
 	return nil
 }
 
-// Truncation fails with txn.ErrNewRule when def has a link that points to
-// the table that old, the definition whose links a TRUNCATE TABLE checked,
-// does not have: the commit checks the link only with a read.
+// Truncation fails with txn.ErrNewRule when def has an ENFORCED link that
+// points to the table that old, the definition whose links a TRUNCATE TABLE
+// checked, does not have: the commit checks the link only with a read.
 func (Builder) Truncation(old, def *catalog.Table) error {
 	if addsLink(old, def) {
 		return txn.ErrNewRule
@@ -178,11 +178,12 @@ func (Builder) Truncation(old, def *catalog.Table) error {
 	return nil
 }
 
-// addsLink reports whether def has a link that points to the table that old
-// does not have.
+// addsLink reports whether def has an ENFORCED link that points to the table
+// that old does not have. A link that is not ENFORCED puts no rule on the
+// rows of the table that it points to.
 func addsLink(old, def *catalog.Table) bool {
 	for _, l := range def.IncomingTableLinks {
-		if !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool { return o.Table == l.Table && o.Link == l.Link }) {
+		if l.Enforced && !slices.ContainsFunc(old.IncomingTableLinks, func(o catalog.IncomingTableLink) bool { return o.Table == l.Table && o.Link == l.Link }) {
 			return true
 		}
 	}

@@ -59,7 +59,7 @@ func createConsumer(t *testing.T, n *Node, name string, stream *catalog.Stream, 
 // consumerDef returns a Consumer with the default settings and the filter.
 func consumerDef(filter string) catalog.Consumer {
 	return catalog.Consumer{
-		Filter: filter, StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20,
+		Filter: filter, StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
 }

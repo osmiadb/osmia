@@ -248,7 +248,9 @@ metadata_fields {
   values: "TYPE"
   values: "TABLE"
   values: "STREAM"
+  values: "QUEUE"
   values: "CONSUMER"
+  values: "SCHEDULE"
   values: "COLUMN"
   values: "LINK"
   values: "INDEX"
@@ -308,6 +310,7 @@ metadata_fields {
   values: "writes"
   values: "read_record"
   values: "transactions_in_progress"
+  values: "consume_streams_in_progress"
 }
 metadata_fields {
   name: "jobId"

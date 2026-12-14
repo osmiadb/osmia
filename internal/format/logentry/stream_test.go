@@ -79,6 +79,9 @@ func FuzzStreamEvent(f *testing.F) {
 			Headers: []logentry.StreamHeader{{Name: n1, Value: v1}, {Name: n2, Value: v2}},
 			Payload: payload,
 		}
+		if seq%3 != 0 {
+			e.CausedBy = [][16]byte{{0x02, 15: byte(seq)}, {0x03}}
+		}
 		if !e.HasTenant {
 			e.TenantTypeID, e.Tenant = 0, ""
 		}
@@ -146,6 +149,8 @@ func TestDecodeStreamEventRefusesBytesThatAreNotAnEvent(t *testing.T) {
 		{"a short event ID", &internalv1.StreamEventRecord{EventId: id[:15]}, "event ID has 15 bytes"},
 		{"headers out of order", &internalv1.StreamEventRecord{EventId: id, Headers: []*internalv1.StreamEventHeader{{Name: "b"}, {Name: "a"}}}, "header 1 is not after"},
 		{"two headers with one name", &internalv1.StreamEventRecord{EventId: id, Headers: []*internalv1.StreamEventHeader{{Name: "a"}, {Name: "a"}}}, "header 1 is not after"},
+		{"a short causing event ID", &internalv1.StreamEventRecord{EventId: id, CausedBy: [][]byte{id, id[:15]}}, "causing event 1 has an ID of 15 bytes"},
+		{"a causing event ID twice", &internalv1.StreamEventRecord{EventId: id, CausedBy: [][]byte{id, append(make([]byte, 15), 1), id}}, "causing event 2 is there twice"},
 	} {
 		if _, err := logentry.DecodeStreamEvent(marshal(t, c.msg)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: DecodeStreamEvent error = %v, want one that says %q", c.name, err, c.want)
@@ -186,5 +191,23 @@ func TestAnEventHasATenantTypeIDWithItsTenant(t *testing.T) {
 		if _, err := logentry.DecodeStreamEvent(marshal(t, msg)); err == nil || !strings.Contains(err.Error(), "tenant type ID") {
 			t.Errorf("%s: DecodeStreamEvent error = %v, want one about the tenant type ID", name, err)
 		}
+	}
+}
+
+// The causing event IDs of an event keep their order through the encoding,
+// and the encoding refuses one that is there twice.
+func TestAnEventKeepsItsCausingEventsInTheirOrder(t *testing.T) {
+	e := logentry.StreamEvent{EventID: [16]byte{1}, Seq: 1, Type: "t", CausedBy: [][16]byte{{9}, {3}, {5}}}
+	data, err := logentry.EncodeStreamEvent(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := logentry.DecodeStreamEvent(data); err != nil || !reflect.DeepEqual(got.CausedBy, e.CausedBy) {
+		t.Fatalf("DecodeStreamEvent = %+v, %v, want the causing events %v", got, err, e.CausedBy)
+	}
+	twice := e
+	twice.CausedBy = [][16]byte{{9}, {3}, {9}}
+	if _, err := logentry.EncodeStreamEvent(twice); err == nil || !strings.Contains(err.Error(), "causing event 2 is there twice") {
+		t.Errorf("EncodeStreamEvent error = %v, want one about the causing event 2", err)
 	}
 }

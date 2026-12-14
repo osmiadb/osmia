@@ -23,7 +23,7 @@ const testConsumer uint64 = 77
 func testConsumerDef() *catalog.Consumer {
 	return &catalog.Consumer{
 		ID: catalog.ObjectID(testConsumer), Filter: "#", StartAt: catalog.StartEarliest, MaxInflightPerTenant: 2,
-		AckWaitMicros: 1e6, MaxDeliver: 3, HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+		AckWaitMicros: 1e6, MaxDeliver: 3, MaxDefer: catalog.ConsumerMaxDeferDefault, HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 	}
 }
 

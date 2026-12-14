@@ -35,6 +35,12 @@ message StreamEventRecord {
   // encoded them, and an old binary that skips this field reads the tenant
   // ID of the event alone, as it reads the events that it wrote.
   optional uint64 tenant_type_id = 11;
+  // The event IDs, each 16 bytes, of the deliveries that the transaction
+  // of the event settled, without duplicates, in the order of their
+  // settlements.
+  //
+  // Skip: as tenant_type_id.
+  repeated bytes caused_by = 12;
 }
 
 // StreamEventHeader is one header of an event.

@@ -30,10 +30,22 @@ const (
 	FilterMaxSegments = 16
 )
 
-// The bounds of the settings of a Consumer, in their units: microseconds
-// for a time, and bytes for a size.
+// The bounds of the settings of a Consumer and of a Queue, in their units:
+// microseconds for a time, and bytes for a size.
 const (
-	ConsumerMaxInflightMin   = 1
+	// ConsumerMaxInflightMin is the lowest max_inflight_per_tenant and
+	// max_inflight. ConsumerMaxInflightPerTenantMax is the highest
+	// max_inflight_per_tenant, and ConsumerMaxInflightMax the highest
+	// max_inflight.
+	ConsumerMaxInflightMin          = 1
+	ConsumerMaxInflightPerTenantMax = 1_000
+	ConsumerMaxInflightMax          = 10_000
+	// ConsumerMaxDeferMin and ConsumerMaxDeferMax bound max_defer, and
+	// ConsumerMaxDeferDefault is its value when a statement does not write
+	// it.
+	ConsumerMaxDeferMin      = 1
+	ConsumerMaxDeferMax      = 1_000
+	ConsumerMaxDeferDefault  = 100
 	ConsumerAckWaitMinMicros = 1_000_000
 	ConsumerAckWaitMaxMicros = 60 * 60 * 1_000_000
 	ConsumerMaxDeliverMin    = 1
@@ -82,10 +94,17 @@ type Consumer struct {
 	StartAt      ConsumerStartAt
 	// StartAtMicros is the time of StartTime, in microseconds since the
 	// Unix epoch, and 0 for another StartAt.
-	StartAtMicros        int64
+	StartAtMicros int64
+	// MaxInflightPerTenant is the most events in process for one tenant,
+	// and MaxInflight the most for the whole Consumer. A Consumer has one
+	// of them, and the other is 0.
 	MaxInflightPerTenant uint64
+	MaxInflight          uint64
 	AckWaitMicros        int64
 	MaxDeliver           uint64
+	// MaxDefer is the most DEFERs of one event: the next DEFER moves it to
+	// the DLQ.
+	MaxDefer             uint64
 	RetryDelayMinMicros  int64
 	RetryDelayMaxMicros  int64
 	HasDeadLetterMaxAge  bool
@@ -108,6 +127,13 @@ type AttachedConsumer struct {
 
 // Full returns the name of the Consumer with its namespace.
 func (a AttachedConsumer) Full() string { return a.Schema + "." + a.Name }
+
+// NewConsumer returns the definition of a new Consumer of the Stream stream,
+// which has the name name in the namespace schema, with the object ID 0 and
+// MaxDefer ConsumerMaxDeferDefault. A statement sets the other settings.
+func NewConsumer(stream ObjectID, schema, name string) *Consumer {
+	return &Consumer{Stream: stream, StreamSchema: schema, StreamName: name, MaxDefer: ConsumerMaxDeferDefault}
+}
 
 // Object returns the kind and the ID of the Consumer.
 func (c *Consumer) Object() NameTarget { return NameTarget{Kind: KindConsumer, ID: c.ID} }
@@ -136,18 +162,52 @@ func (c *Consumer) validate() error {
 		return fmt.Errorf("the consumer %d has a start_at that this build does not know", c.ID)
 	case c.StartAt != StartTime && c.StartAtMicros != 0:
 		return fmt.Errorf("the consumer %d starts at no time and has the time %d", c.ID, c.StartAtMicros)
-	case c.MaxInflightPerTenant < ConsumerMaxInflightMin:
-		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d", c.ID, c.MaxInflightPerTenant)
-	case c.AckWaitMicros < ConsumerAckWaitMinMicros || c.AckWaitMicros > ConsumerAckWaitMaxMicros:
-		return fmt.Errorf("the consumer %d has an ack_wait of %d microseconds", c.ID, c.AckWaitMicros)
-	case c.MaxDeliver < ConsumerMaxDeliverMin || c.MaxDeliver > ConsumerMaxDeliverMax:
-		return fmt.Errorf("the consumer %d has a max_deliver of %d", c.ID, c.MaxDeliver)
-	case c.RetryDelayMinMicros < ConsumerRetryDelayMinMicros || c.RetryDelayMaxMicros > ConsumerRetryDelayMaxMicros || c.RetryDelayMinMicros > c.RetryDelayMaxMicros:
-		return fmt.Errorf("the consumer %d has the retry delays from %d to %d microseconds", c.ID, c.RetryDelayMinMicros, c.RetryDelayMaxMicros)
-	case c.HasDeadLetterMaxAge && c.DeadLetterMaxAge < DeadLetterMaxAgeMinMicros || !c.HasDeadLetterMaxAge && c.DeadLetterMaxAge != 0:
-		return fmt.Errorf("the consumer %d has a dead_letter_max_age of %d microseconds", c.ID, c.DeadLetterMaxAge)
-	case c.HasDeadLetterMaxSize && c.DeadLetterMaxSize < DeadLetterMaxSizeMinBytes || !c.HasDeadLetterMaxSize && c.DeadLetterMaxSize != 0:
-		return fmt.Errorf("the consumer %d has a dead_letter_max_size of %d bytes", c.ID, c.DeadLetterMaxSize)
+	case (c.MaxInflightPerTenant == 0) == (c.MaxInflight == 0):
+		return fmt.Errorf("the consumer %d has a max_inflight_per_tenant of %d and a max_inflight of %d, and has one of them", c.ID, c.MaxInflightPerTenant, c.MaxInflight)
+	}
+	return delivery{
+		maxInflightPerTenant: c.MaxInflightPerTenant, maxInflight: c.MaxInflight,
+		ackWaitMicros: c.AckWaitMicros, maxDeliver: c.MaxDeliver, maxDefer: c.MaxDefer,
+		retryDelayMinMicros: c.RetryDelayMinMicros, retryDelayMaxMicros: c.RetryDelayMaxMicros,
+		hasDeadLetterMaxAge: c.HasDeadLetterMaxAge, deadLetterMaxAge: c.DeadLetterMaxAge,
+		hasDeadLetterMaxSize: c.HasDeadLetterMaxSize, deadLetterMaxSize: c.DeadLetterMaxSize,
+	}.validate(fmt.Sprintf("the consumer %d", c.ID))
+}
+
+// delivery is the settings of the deliveries of a Consumer or of a Queue,
+// which share their bounds.
+type delivery struct {
+	maxInflightPerTenant, maxInflight        uint64
+	ackWaitMicros                            int64
+	maxDeliver, maxDefer                     uint64
+	retryDelayMinMicros, retryDelayMaxMicros int64
+	hasDeadLetterMaxAge                      bool
+	deadLetterMaxAge                         int64
+	hasDeadLetterMaxSize                     bool
+	deadLetterMaxSize                        uint64
+}
+
+// validate checks that each setting of d, the settings of the object that
+// owner names, is within its bounds. A max_inflight_per_tenant or a
+// max_inflight of 0 is one that the object does not have.
+func (d delivery) validate(owner string) error {
+	switch {
+	case d.maxInflightPerTenant != 0 && (d.maxInflightPerTenant < ConsumerMaxInflightMin || d.maxInflightPerTenant > ConsumerMaxInflightPerTenantMax):
+		return fmt.Errorf("%s has a max_inflight_per_tenant of %d", owner, d.maxInflightPerTenant)
+	case d.maxInflight != 0 && (d.maxInflight < ConsumerMaxInflightMin || d.maxInflight > ConsumerMaxInflightMax):
+		return fmt.Errorf("%s has a max_inflight of %d", owner, d.maxInflight)
+	case d.ackWaitMicros < ConsumerAckWaitMinMicros || d.ackWaitMicros > ConsumerAckWaitMaxMicros:
+		return fmt.Errorf("%s has an ack_wait of %d microseconds", owner, d.ackWaitMicros)
+	case d.maxDeliver < ConsumerMaxDeliverMin || d.maxDeliver > ConsumerMaxDeliverMax:
+		return fmt.Errorf("%s has a max_deliver of %d", owner, d.maxDeliver)
+	case d.maxDefer < ConsumerMaxDeferMin || d.maxDefer > ConsumerMaxDeferMax:
+		return fmt.Errorf("%s has a max_defer of %d", owner, d.maxDefer)
+	case d.retryDelayMinMicros < ConsumerRetryDelayMinMicros || d.retryDelayMaxMicros > ConsumerRetryDelayMaxMicros || d.retryDelayMinMicros > d.retryDelayMaxMicros:
+		return fmt.Errorf("%s has the retry delays from %d to %d microseconds", owner, d.retryDelayMinMicros, d.retryDelayMaxMicros)
+	case d.hasDeadLetterMaxAge && d.deadLetterMaxAge < DeadLetterMaxAgeMinMicros || !d.hasDeadLetterMaxAge && d.deadLetterMaxAge != 0:
+		return fmt.Errorf("%s has a dead_letter_max_age of %d microseconds", owner, d.deadLetterMaxAge)
+	case d.hasDeadLetterMaxSize && d.deadLetterMaxSize < DeadLetterMaxSizeMinBytes || !d.hasDeadLetterMaxSize && d.deadLetterMaxSize != 0:
+		return fmt.Errorf("%s has a dead_letter_max_size of %d bytes", owner, d.deadLetterMaxSize)
 	}
 	return nil
 }
@@ -179,8 +239,10 @@ func consumerMessage(c *Consumer) *internalv1.ConsumerDescriptor {
 		Filter:                 c.Filter,
 		StartAtMicros:          c.StartAtMicros,
 		MaxInflightPerTenant:   c.MaxInflightPerTenant,
+		MaxInflight:            c.MaxInflight,
 		AckWaitMicros:          c.AckWaitMicros,
 		MaxDeliver:             c.MaxDeliver,
+		MaxDefer:               c.MaxDefer,
 		RetryDelayMinMicros:    c.RetryDelayMinMicros,
 		RetryDelayMaxMicros:    c.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge:    c.HasDeadLetterMaxAge,
@@ -210,8 +272,10 @@ func consumer(id ObjectID, msg *internalv1.ConsumerDescriptor) *Consumer {
 		Filter:               msg.GetFilter(),
 		StartAtMicros:        msg.GetStartAtMicros(),
 		MaxInflightPerTenant: msg.GetMaxInflightPerTenant(),
+		MaxInflight:          msg.GetMaxInflight(),
 		AckWaitMicros:        msg.GetAckWaitMicros(),
 		MaxDeliver:           msg.GetMaxDeliver(),
+		MaxDefer:             msg.GetMaxDefer(),
 		RetryDelayMinMicros:  msg.GetRetryDelayMinMicros(),
 		RetryDelayMaxMicros:  msg.GetRetryDelayMaxMicros(),
 		HasDeadLetterMaxAge:  msg.GetHasDeadLetterMaxAge(),

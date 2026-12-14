@@ -54,7 +54,13 @@ type StreamEventRecord struct {
 	// Skip: the State Machine keeps the bytes of the event as the leader
 	// encoded them, and an old binary that skips this field reads the tenant
 	// ID of the event alone, as it reads the events that it wrote.
-	TenantTypeId  *uint64 `protobuf:"varint,11,opt,name=tenant_type_id,json=tenantTypeId,proto3,oneof" json:"tenant_type_id,omitempty"`
+	TenantTypeId *uint64 `protobuf:"varint,11,opt,name=tenant_type_id,json=tenantTypeId,proto3,oneof" json:"tenant_type_id,omitempty"`
+	// The event IDs, each 16 bytes, of the deliveries that the transaction
+	// of the event settled, without duplicates, in the order of their
+	// settlements.
+	//
+	// Skip: as tenant_type_id.
+	CausedBy      [][]byte `protobuf:"bytes,12,rep,name=caused_by,json=causedBy,proto3" json:"caused_by,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -166,6 +172,13 @@ func (x *StreamEventRecord) GetTenantTypeId() uint64 {
 	return 0
 }
 
+func (x *StreamEventRecord) GetCausedBy() [][]byte {
+	if x != nil {
+		return x.CausedBy
+	}
+	return nil
+}
+
 // StreamEventHeader is one header of an event.
 type StreamEventHeader struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -223,7 +236,7 @@ var File_internal_v1_stream_proto protoreflect.FileDescriptor
 
 const file_internal_v1_stream_proto_rawDesc = "" +
 	"\n" +
-	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\xc1\x03\n" +
+	"\x18internal/v1/stream.proto\x12\vinternal.v1\"\xde\x03\n" +
 	"\x11StreamEventRecord\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\fR\aeventId\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x04R\x03seq\x12*\n" +
@@ -236,7 +249,8 @@ const file_internal_v1_stream_proto_rawDesc = "" +
 	"\aheaders\x18\t \x03(\v2\x1e.internal.v1.StreamEventHeaderR\aheaders\x12\x18\n" +
 	"\apayload\x18\n" +
 	" \x01(\fR\apayload\x12)\n" +
-	"\x0etenant_type_id\x18\v \x01(\x04H\x03R\ftenantTypeId\x88\x01\x01B\t\n" +
+	"\x0etenant_type_id\x18\v \x01(\x04H\x03R\ftenantTypeId\x88\x01\x01\x12\x1b\n" +
+	"\tcaused_by\x18\f \x03(\fR\bcausedByB\t\n" +
 	"\a_tenantB\x0f\n" +
 	"\r_ordering_keyB\a\n" +
 	"\x05_nameB\x11\n" +

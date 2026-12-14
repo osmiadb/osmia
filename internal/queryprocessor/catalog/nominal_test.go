@@ -10,14 +10,14 @@ import (
 
 func TestNominalTypeDescriptorAndUsers(t *testing.T) {
 	nt := &NominalType{ID: 42, Base: types.Of(types.UUID)}
-	nt.AddUser(TypeUser{Table: 20, Column: 3, TableName: "public.b"})
-	nt.AddUser(TypeUser{Table: 10, Column: 2, TableName: "public.a"})
-	nt.AddUser(TypeUser{Table: 10, Column: 1, TableName: "public.a"})
-	nt.AddUser(TypeUser{Table: 10, Column: 2, TableName: "public.a_renamed"}) // updates name in place
+	nt.AddUser(TypeUser{UserKind: KindTable, Table: 20, Column: 3, TableName: "public.b"})
+	nt.AddUser(TypeUser{UserKind: KindTable, Table: 10, Column: 2, TableName: "public.a"})
+	nt.AddUser(TypeUser{UserKind: KindTable, Table: 10, Column: 1, TableName: "public.a"})
+	nt.AddUser(TypeUser{UserKind: KindTable, Table: 10, Column: 2, TableName: "public.a_renamed"}) // updates name in place
 	wantUsers := []TypeUser{
-		{Table: 10, Column: 1, TableName: "public.a"},
-		{Table: 10, Column: 2, TableName: "public.a_renamed"},
-		{Table: 20, Column: 3, TableName: "public.b"},
+		{UserKind: KindTable, Table: 10, Column: 1, TableName: "public.a"},
+		{UserKind: KindTable, Table: 10, Column: 2, TableName: "public.a_renamed"},
+		{UserKind: KindTable, Table: 20, Column: 3, TableName: "public.b"},
 	}
 	if !slices.Equal(nt.Users, wantUsers) {
 		t.Fatalf("Users = %+v, want %+v", nt.Users, wantUsers)
@@ -42,7 +42,7 @@ func TestNominalTypeDescriptorAndUsers(t *testing.T) {
 	// Clone does not alias Users.
 	cl := nt.Clone()
 	cl.RemoveTableUsers(10)
-	if len(cl.Users) != 1 || cl.Users[0] != (TypeUser{Table: 20, Column: 3, TableName: "public.b"}) {
+	if len(cl.Users) != 1 || cl.Users[0] != (TypeUser{UserKind: KindTable, Table: 20, Column: 3, TableName: "public.b"}) {
 		t.Errorf("after RemoveTableUsers(10): %+v", cl.Users)
 	}
 	if len(nt.Users) != 3 {
@@ -69,10 +69,10 @@ func TestNominalTypeDescriptorAndUsers(t *testing.T) {
 		{ID: 1, Base: types.Of(types.JSON)},
 		{ID: 1, Base: nullInt64},
 		{ID: 1, Base: types.NominalOf(types.NominalTarget{ID: 9, Schema: "public", Name: "x"}, int64Type)},
-		{ID: 1, Base: int64Type, Users: []TypeUser{{Table: 0, Column: 1, TableName: "public.a"}}},
-		{ID: 1, Base: int64Type, Users: []TypeUser{{Table: 1, Column: 1, TableName: ""}}},
-		{ID: 1, Base: int64Type, Users: []TypeUser{{Table: 2, Column: 1, TableName: "public.b"}, {Table: 1, Column: 1, TableName: "public.a"}}},
-		{ID: 1, Base: int64Type, Users: []TypeUser{{Table: 1, Column: 1, TableName: "public.a"}, {Table: 1, Column: 1, TableName: "public.a"}}},
+		{ID: 1, Base: int64Type, Users: []TypeUser{{UserKind: KindTable, Table: 0, Column: 1, TableName: "public.a"}}},
+		{ID: 1, Base: int64Type, Users: []TypeUser{{UserKind: KindTable, Table: 1, Column: 1, TableName: ""}}},
+		{ID: 1, Base: int64Type, Users: []TypeUser{{UserKind: KindTable, Table: 2, Column: 1, TableName: "public.b"}, {UserKind: KindTable, Table: 1, Column: 1, TableName: "public.a"}}},
+		{ID: 1, Base: int64Type, Users: []TypeUser{{UserKind: KindTable, Table: 1, Column: 1, TableName: "public.a"}, {UserKind: KindTable, Table: 1, Column: 1, TableName: "public.a"}}},
 		{ID: 1, Base: boolType, IsTenant: true},
 		{ID: 1, Base: types.Of(types.Timestamp), IsTenant: true},
 	}
@@ -190,7 +190,7 @@ func TestTableNominalColumnsSharedLinksAndIndexes(t *testing.T) {
 	if _, err := child.AddIndex(2); err != nil {
 		t.Fatal(err)
 	}
-	child.AddIncomingTableLink(IncomingTableLink{Table: 201, Link: 1, TableName: "public.child", LinkName: "pk_link"})
+	child.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 201, Link: 1, TableName: "public.child", LinkName: "pk_link"})
 
 	rawChild, err := EncodeDescriptor(child)
 	if err != nil {
@@ -344,4 +344,46 @@ func mustEncode(t *testing.T, d Descriptor) []byte {
 		t.Fatalf("EncodeDescriptor: %v", err)
 	}
 	return raw
+}
+
+// The users of a nominal type are columns of tables, Streams, and Queues, in
+// the order of their kinds, then of their objects, and then of their
+// columns, and keep their kinds through the encoding.
+func TestTheUsersOfANominalTypeKeepTheKindsOfTheirObjects(t *testing.T) {
+	nt := &NominalType{ID: 42, Base: types.Of(types.UUID), IsTenant: true}
+	nt.AddUser(TypeUser{UserKind: KindQueue, Table: 5, Column: 1, TableName: "public.jobs"})
+	nt.AddUser(TypeUser{UserKind: KindStream, Table: 30, Column: 2, TableName: "public.paid"})
+	nt.AddUser(TypeUser{UserKind: KindTable, Table: 50, Column: 1, TableName: "public.t"})
+	nt.AddUser(TypeUser{UserKind: KindStream, Table: 30, Column: 1, TableName: "public.paid"})
+	want := []TypeUser{
+		{UserKind: KindTable, Table: 50, Column: 1, TableName: "public.t"},
+		{UserKind: KindStream, Table: 30, Column: 1, TableName: "public.paid"},
+		{UserKind: KindStream, Table: 30, Column: 2, TableName: "public.paid"},
+		{UserKind: KindQueue, Table: 5, Column: 1, TableName: "public.jobs"},
+	}
+	if !slices.Equal(nt.Users, want) {
+		t.Fatalf("Users = %+v, want %+v", nt.Users, want)
+	}
+	value, err := EncodeDescriptor(nt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeDescriptor(42, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.(*NominalType).Users, want) {
+		t.Errorf("the decoded users = %+v, want %+v", got.(*NominalType).Users, want)
+	}
+	nt.RemoveTableUsers(30)
+	if want := []TypeUser{want[0], want[3]}; !slices.Equal(nt.Users, want) {
+		t.Errorf("after RemoveTableUsers(30): %+v, want %+v", nt.Users, want)
+	}
+	for _, kind := range []ObjectKind{0, KindConsumer, KindNamespace} {
+		bad := nt.Clone()
+		bad.Users = []TypeUser{{UserKind: kind, Table: 5, Column: 1, TableName: "public.x"}}
+		if _, err := EncodeDescriptor(bad); err == nil {
+			t.Errorf("EncodeDescriptor took a user of the kind %s", kind)
+		}
+	}
 }

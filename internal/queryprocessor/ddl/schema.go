@@ -96,7 +96,7 @@ func DropNamespace(tx Txn, acct *account.Statement, id catalog.ObjectID, name st
 		case catalog.KindType:
 			types = append(types, droppedType{ns: id, name: o.name, full: name + "." + o.name, id: o.target.ID})
 			continue
-		case catalog.KindNamespace:
+		case catalog.KindNamespace, catalog.KindQueue:
 			return fmt.Errorf("drop the namespace %d: the name %q in it names a %s, and DROP SCHEMA drops only types, tables, streams, and consumers", id, o.name, o.target.Kind)
 		}
 		d, found, err := catalog.Get(unnamed(tx)).Descriptor(o.target.ID)

@@ -172,12 +172,31 @@ func (t *Table) Clone() *Table {
 }
 
 // validateColumn checks the rules of the column c of t that do not depend
-// on the other columns: it has at most one of a DEFAULT, a generated
-// expression, and AUTO_INCREMENT, each expression has a text, an
-// AUTO_INCREMENT column is INT64 or UINT64 and does not allow NULL, and the
-// value of the rows before a column, which only a column that ADD COLUMN
-// added has, is empty or a header with a payload of its size.
+// on the other columns: the rules of checkColumnParts, an AUTO_INCREMENT
+// column is INT64 or UINT64 and does not allow NULL, and a generated column
+// is neither in the primary key nor the tenant column.
 func (t *Table) validateColumn(c Column) error {
+	what := fmt.Sprintf("the column %q of the table %d", c.Name, t.ID)
+	if err := checkColumnParts(what, c); err != nil {
+		return err
+	}
+	if c.AutoIncrement {
+		if k := c.Type.ValueType().Kind(); (k != types.Int64 && k != types.Uint64) || c.Type.Nullable() {
+			return fmt.Errorf("the AUTO_INCREMENT column %q of the table %d has the type %s, and an AUTO_INCREMENT column is INT64 or UINT64 without NULL", c.Name, t.ID, c.Type)
+		}
+	}
+	if c.Generated != nil && inKeyOf(t, c.ID) {
+		return fmt.Errorf("the generated column %q of the table %d is in the primary key or is the tenant column", c.Name, t.ID)
+	}
+	return nil
+}
+
+// checkColumnParts checks the parts of the column c, which what names, of a
+// table, a Stream, or a Queue: it has at most one of a DEFAULT, a generated
+// expression, and AUTO_INCREMENT, each expression has a text, and the value
+// of the rows before a column, which only a column that ADD COLUMN added
+// has, is empty or a header with a payload of its size.
+func checkColumnParts(what string, c Column) error {
 	n := 0
 	for _, x := range []*Expression{c.Default, c.Generated} {
 		if x == nil {
@@ -185,28 +204,22 @@ func (t *Table) validateColumn(c Column) error {
 		}
 		n++
 		if x.SQL == "" {
-			return fmt.Errorf("the column %q of the table %d has an expression with no text", c.Name, t.ID)
+			return fmt.Errorf("%s has an expression with no text", what)
 		}
 	}
 	if c.AutoIncrement {
 		n++
-		if k := c.Type.ValueType().Kind(); (k != types.Int64 && k != types.Uint64) || c.Type.Nullable() {
-			return fmt.Errorf("the AUTO_INCREMENT column %q of the table %d has the type %s, and an AUTO_INCREMENT column is INT64 or UINT64 without NULL", c.Name, t.ID, c.Type)
-		}
 	}
 	if n > 1 {
-		return fmt.Errorf("the column %q of the table %d has more than one of DEFAULT, AS (...) STORED, and AUTO_INCREMENT", c.Name, t.ID)
-	}
-	if c.Generated != nil && inKeyOf(t, c.ID) {
-		return fmt.Errorf("the generated column %q of the table %d is in the primary key or is the tenant column", c.Name, t.ID)
+		return fmt.Errorf("%s has more than one of DEFAULT, AS (...) STORED, and AUTO_INCREMENT", what)
 	}
 	if !c.HasOriginDefault && len(c.OriginDefault) > 0 {
-		return fmt.Errorf("the column %q of the table %d has the value of the rows before it, and was not added by ADD COLUMN", c.Name, t.ID)
+		return fmt.Errorf("%s has the value of the rows before it, and was not added by ADD COLUMN", what)
 	}
 	if b := c.OriginDefault; len(b) > 0 {
 		header, n := binary.Uvarint(b)
 		if n <= 0 || header == 0 || header-1 != uint64(len(b)-n) {
-			return fmt.Errorf("the value of the rows before the column %q of the table %d is not the header and the payload of a field", c.Name, t.ID)
+			return fmt.Errorf("the value of the rows before %s is not the header and the payload of a field", what)
 		}
 	}
 	return nil

@@ -936,29 +936,15 @@ func (tbl Table) DecodeRowWithID(key, value []byte) ([]types.Value, uint64, erro
 	next := 0
 	for len(rest) > 0 {
 		at := len(value) - len(rest)
-		id, n := uvarint(rest)
-		switch {
-		case n == 0:
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the column ID of the field at the position %d is not a varint in its shortest form", t.ID, at)
-		case id == 0 || id > uint64(t.MaxColumnID):
+		f, after, err := cutField(value, rest, last)
+		if err != nil {
+			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: %w", t.ID, err)
+		}
+		id, header, payload := f.id, f.header, f.payload
+		if id > uint64(t.MaxColumnID) {
 			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d, which is not from 1 to the highest column ID %d", t.ID, at, id, t.MaxColumnID)
-		case id <= last:
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the field at the position %d has the column ID %d after the column ID %d", t.ID, at, id, last)
 		}
-		last = id
-		rest = rest[n:]
-		header, n := uvarint(rest)
-		if n == 0 {
-			return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the header of the field of the column ID %d is not a varint in its shortest form", t.ID, id)
-		}
-		rest = rest[n:]
-		var payload []byte
-		if header > 0 {
-			if header-1 > uint64(len(rest)) {
-				return nil, 0, fmt.Errorf("decode the value of a row of the table %d: the field of the column ID %d has %d bytes, and the value has %d bytes after its header", t.ID, id, header-1, len(rest))
-			}
-			payload, rest = rest[:header-1], rest[header-1:]
-		}
+		last, rest = id, after
 		for next < len(d.byID) && uint64(d.byID[next].id) < id {
 			next++
 		}
@@ -1002,6 +988,47 @@ func originDefault(c catalog.Column) (types.Value, error) {
 		return types.Value{}, fmt.Errorf("the bytes are not the header and the payload of a field")
 	}
 	return decodeField(c, false, b[n:])
+}
+
+// rowField is one field of the value of a row, or of the columns of an event:
+// the column ID, the header, and the payload. The header is 0 for NULL, and
+// otherwise 1 more than the number of the bytes of the payload.
+type rowField struct {
+	id      uint64
+	header  uint64
+	payload []byte
+}
+
+// cutField reads the field at the start of rest, the bytes of value after
+// the fields before it, whose column ID is last, or 0 for the first. It
+// returns the field and the bytes after it. It fails when the column ID or
+// the header is not a varint in its shortest form, when the column ID is 0
+// or not after last, and when the payload has more bytes than rest.
+func cutField(value, rest []byte, last uint64) (rowField, []byte, error) {
+	at := len(value) - len(rest)
+	id, n := uvarint(rest)
+	switch {
+	case n == 0:
+		return rowField{}, nil, fmt.Errorf("the column ID of the field at the position %d is not a varint in its shortest form", at)
+	case id == 0:
+		return rowField{}, nil, fmt.Errorf("the field at the position %d has the column ID 0", at)
+	case id <= last:
+		return rowField{}, nil, fmt.Errorf("the field at the position %d has the column ID %d after the column ID %d", at, id, last)
+	}
+	rest = rest[n:]
+	header, n := uvarint(rest)
+	if n == 0 {
+		return rowField{}, nil, fmt.Errorf("the header of the field of the column ID %d is not a varint in its shortest form", id)
+	}
+	rest = rest[n:]
+	var payload []byte
+	if header > 0 {
+		if header-1 > uint64(len(rest)) {
+			return rowField{}, nil, fmt.Errorf("the field of the column ID %d has %d bytes, and the value has %d bytes after its header", id, header-1, len(rest))
+		}
+		payload, rest = rest[:header-1], rest[header-1:]
+	}
+	return rowField{id: id, header: header, payload: payload}, rest, nil
 }
 
 // decodeField returns the value of the column c in a field: NULL when null

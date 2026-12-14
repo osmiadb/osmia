@@ -253,7 +253,7 @@ func TestAlterTableLinkAndNominalSwitchBind(t *testing.T) {
 	_ = child.SetPrimaryKey("_pk", []catalog.ColumnID{1})
 	linkID, _ := child.AddLink("parent", []catalog.ColumnID{2}, 10, "public", "parent", true)
 	_, _ = child.AddIndex(2)
-	parent.AddIncomingTableLink(catalog.IncomingTableLink{Table: 20, Link: linkID, TableName: "public.child", LinkName: "parent"})
+	parent.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 20, Link: linkID, TableName: "public.child", LinkName: "parent", Enforced: true})
 
 	cat.addTable(catalog.PublicID, "parent", parent)
 	cat.addTable(catalog.PublicID, "child", child)

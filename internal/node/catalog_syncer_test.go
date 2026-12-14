@@ -304,7 +304,7 @@ func TestTheSyncOfAChangedTableDeletesWhatTheChangeTookAway(t *testing.T) {
 func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
 	return &catalog.Consumer{
 		ID: id, Stream: stream, StreamSchema: "public", StreamName: "s", Filter: "#", StartAt: catalog.StartLatest,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
 }
 

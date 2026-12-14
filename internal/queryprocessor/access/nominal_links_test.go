@@ -46,7 +46,7 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 	linkID, _ := childDef.AddLink("p", []catalog.ColumnID{2, 3}, 10, "public", "parents", true)
 	_, _ = childDef.AddIndex(2)
 	_, _ = childDef.AddIndex(3)
-	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{Table: 20, Link: linkID, TableName: "public.children", LinkName: "p"})
+	parentDef.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 20, Link: linkID, TableName: "public.children", LinkName: "p", Enforced: true})
 
 	parent := Prepare(catalog.TableRef{
 		Def:  parentDef,
@@ -141,5 +141,30 @@ func TestCompositeLinkWriteChecksAndBitmapIntersection(t *testing.T) {
 	noLinks.IncomingTableLinks = nil
 	if err := (Builder{}).Truncation(noLinks, parentDef); !errors.Is(err, txn.ErrNewRule) {
 		t.Errorf("Builder.Truncation with new IncomingTableLinks = %v, want ErrNewRule", err)
+	}
+}
+
+// A new default LINK to a table puts no rule on its rows, whether a table, a
+// Stream, or a Queue has it, so a TRUNCATE TABLE that checked the links at
+// an earlier definition needs no new check. A new ENFORCED link needs one.
+func TestOnlyANewEnforcedLinkIsANewRuleOnTheTruncationOfItsTarget(t *testing.T) {
+	parent := catalog.NewTable(10)
+	_, _ = parent.AddColumn("id", int64Type)
+	_ = parent.SetPrimaryKey("_pk", []catalog.ColumnID{1})
+	for _, c := range []struct {
+		kind     catalog.ObjectKind
+		enforced bool
+		want     error
+	}{
+		{catalog.KindTable, false, nil},
+		{catalog.KindStream, false, nil},
+		{catalog.KindQueue, false, nil},
+		{catalog.KindTable, true, txn.ErrNewRule},
+	} {
+		def := parent.Clone()
+		def.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: c.kind, Table: 20, Link: 1, TableName: "public.child", LinkName: "p", Enforced: c.enforced})
+		if err := (Builder{}).Truncation(parent, def); !errors.Is(err, c.want) || (err == nil) != (c.want == nil) {
+			t.Errorf("Truncation after a new link of a %s, ENFORCED %t = %v, want %v", c.kind, c.enforced, err, c.want)
+		}
 	}
 }

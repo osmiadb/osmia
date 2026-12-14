@@ -716,19 +716,21 @@ func TestBuildAgainFillsAnAddedColumnByWhetherTheRowWasInserted(t *testing.T) {
 	}
 }
 
-// links returns a definition of items with a link of the table 16 that
-// points to it.
-func linked(def *catalog.Table) *catalog.Table {
+// linked returns a definition of items with a link of the table 16 that
+// points to it, ENFORCED when enforced is true.
+func linked(def *catalog.Table, enforced bool) *catalog.Table {
 	d := def.Clone()
-	d.AddIncomingTableLink(catalog.IncomingTableLink{Table: 16, Link: 1, TableName: "public.orders", LinkName: "item"})
+	d.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 16, Link: 1, TableName: "public.orders", LinkName: "item", Enforced: enforced})
 	return d
 }
 
-// A link that the definition of the commit adds to a table is a rule on the
-// rows of the table that a delete and a change of the primary key check
-// with a read. A commit of a transaction that removed a key of the table
-// conflicts on the definition, with the first statement that used the
-// table. A transaction that only inserted and updated rows commits.
+// An ENFORCED link that the definition of the commit adds to a table is a
+// rule on the rows of the table that a delete and a change of the primary
+// key check with a read. A commit of a transaction that removed a key of
+// the table conflicts on the definition, with the first statement that used
+// the table. A transaction that only inserted and updated rows commits, and
+// so does one that removed a key when the new link is a default LINK, which
+// puts no rule on the rows that it points to.
 func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 0x726562))
 	tbl := items(t)
@@ -736,28 +738,36 @@ func TestANewLinkConflictsWithTheRemovalOfAKey(t *testing.T) {
 	w.tx.Statement(0)
 	w.tx.UseTable(tbl.Def.ID, "public", "items")
 	w.apply(t, Change{Old: w.current(t, 1)})
-	_, _, err := w.commit(t, linked(tbl.Def))
+	_, _, err := w.commit(t, linked(tbl.Def, true))
 	d, ok := errors.AsType[txn.DefinitionChanged](err)
 	if !ok || !d.Read.Named || !d.Read.Name.Definition || d.Read.Name.Object != "items" || d.Read.Step != 0 {
 		t.Errorf("BuildAgain after a delete = %v, want DefinitionChanged on the definition of items at the statement 0", err)
 	}
 
 	w = newWrites(t, tbl, r, 1, 2)
+	w.tx.Statement(0)
+	w.tx.UseTable(tbl.Def.ID, "public", "items")
+	w.apply(t, Change{Old: w.current(t, 1)})
+	if _, _, err := w.commit(t, linked(tbl.Def, false)); err != nil {
+		t.Errorf("BuildAgain after a delete and a new default link: %v", err)
+	}
+
+	w = newWrites(t, tbl, r, 1, 2)
 	old := w.current(t, 1)
 	w.apply(t, Change{Old: old, New: encoded(t, tbl, old.Values)})
 	w.apply(t, Change{New: encoded(t, tbl, itemRow(r, 9))})
-	if _, _, err := w.commit(t, linked(tbl.Def)); err != nil {
+	if _, _, err := w.commit(t, linked(tbl.Def, true)); err != nil {
 		t.Errorf("BuildAgain after an INSERT and an UPDATE of the key: %v", err)
 	}
 }
 
 // A truncation checked the links that point to its table in the definition
 // at its snapshot. Truncation fails with txn.ErrNewRule for a definition
-// with a link that that definition does not have, and passes a definition
-// with the same links or fewer.
+// with an ENFORCED link that that definition does not have, and passes a
+// definition with the same links, fewer, or a new default LINK.
 func TestTruncationFailsOnALinkThatTheTruncationDidNotCheck(t *testing.T) {
 	def := items(t).Def
-	fewer := linked(def)
+	fewer := linked(def, true)
 	fewer.IncomingTableLinks = nil
 	for _, c := range []struct {
 		name     string
@@ -765,8 +775,9 @@ func TestTruncationFailsOnALinkThatTheTruncationDidNotCheck(t *testing.T) {
 		want     error
 	}{
 		{"the same links", def, renamed(def), nil},
-		{"a new link", def, linked(def), txn.ErrNewRule},
-		{"a dropped link", linked(def), fewer, nil},
+		{"a new link", def, linked(def, true), txn.ErrNewRule},
+		{"a new default link", def, linked(def, false), nil},
+		{"a dropped link", linked(def, true), fewer, nil},
 	} {
 		if err := (Builder{}).Truncation(c.old, c.def); !errors.Is(err, c.want) || (err == nil) != (c.want == nil) {
 			t.Errorf("%s: Truncation = %v, want %v", c.name, err, c.want)

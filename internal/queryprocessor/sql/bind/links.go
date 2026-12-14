@@ -242,13 +242,13 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		return err
 	}
 	if self {
-		t.AddIncomingTableLink(catalog.IncomingTableLink{Table: t.ID, Link: linkID, TableName: full, LinkName: name})
+		t.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced})
 	} else if a != nil {
 		peer, err := b.peer(a, targetDef.ID, targetFull)
 		if err != nil {
 			return err
 		}
-		peer.AddIncomingTableLink(catalog.IncomingTableLink{Table: t.ID, Link: linkID, TableName: full, LinkName: name})
+		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced})
 	}
 	if a != nil {
 		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)
@@ -292,16 +292,16 @@ func (b *binder) writtenTable(name *syntax.ObjectName) (Table, error) {
 		})
 	}
 	for _, in := range def.IncomingTableLinks {
+		if !in.Enforced {
+			continue
+		}
 		cdef, err := b.usedTable(in.Table, def)
 		if err != nil {
 			return Table{}, err
 		}
 		l, found := cdef.LinkByID(in.Link)
-		if !found {
-			return Table{}, fmt.Errorf("the link %d of the table %d, which points to the table %d, is no link of the table", in.Link, in.Table, def.ID)
-		}
-		if !l.Enforced {
-			continue
+		if !found || !l.Enforced {
+			return Table{}, fmt.Errorf("the ENFORCED link %d of the table %d, which points to the table %d, is no ENFORCED link of the table", in.Link, in.Table, def.ID)
 		}
 		cols := make([]int, len(l.Columns))
 		for i, cid := range l.Columns {

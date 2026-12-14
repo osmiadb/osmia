@@ -14,9 +14,9 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
 )
 
-// ObjectID is the ID of a namespace, table, Stream, Consumer, or token. The
-// instance gives the IDs from 1 up, and never gives an ID twice, also after
-// the object is dropped. 0 is no object.
+// ObjectID is the ID of a namespace, nominal type, table, Stream, Queue,
+// Consumer, or token. The instance gives the IDs from 1 up, and never gives
+// an ID twice, also after the object is dropped. 0 is no object.
 type ObjectID uint64
 
 // NoNamespace is the namespace ID in the name key of a namespace. A namespace
@@ -40,6 +40,7 @@ const (
 	KindStream
 	KindConsumer
 	KindType
+	KindQueue
 )
 
 // String returns the name of the kind, such as "table".
@@ -55,6 +56,8 @@ func (k ObjectKind) String() string {
 		return "consumer"
 	case KindType:
 		return "type"
+	case KindQueue:
+		return "queue"
 	}
 	return fmt.Sprintf("ObjectKind(%d)", uint8(k))
 }
@@ -101,20 +104,63 @@ func EncodeNameTarget(t NameTarget) ([]byte, error) {
 	if err := t.validate(); err != nil {
 		return nil, fmt.Errorf("encode the value of a name key: %w", err)
 	}
-	var kind internalv1.ObjectKind
-	switch t.Kind {
+	return marshal(&internalv1.NameTarget{Kind: objectKindMessage(t.Kind), Id: uint64(t.ID)})
+}
+
+// objectKindMessage returns the kind k in a message, or
+// OBJECT_KIND_UNSPECIFIED for a kind that is not on the list.
+func objectKindMessage(k ObjectKind) internalv1.ObjectKind {
+	switch k {
 	case KindNamespace:
-		kind = internalv1.ObjectKind_OBJECT_KIND_NAMESPACE
+		return internalv1.ObjectKind_OBJECT_KIND_NAMESPACE
 	case KindTable:
-		kind = internalv1.ObjectKind_OBJECT_KIND_TABLE
+		return internalv1.ObjectKind_OBJECT_KIND_TABLE
 	case KindStream:
-		kind = internalv1.ObjectKind_OBJECT_KIND_STREAM
+		return internalv1.ObjectKind_OBJECT_KIND_STREAM
 	case KindConsumer:
-		kind = internalv1.ObjectKind_OBJECT_KIND_CONSUMER
+		return internalv1.ObjectKind_OBJECT_KIND_CONSUMER
 	case KindType:
-		kind = internalv1.ObjectKind_OBJECT_KIND_TYPE
+		return internalv1.ObjectKind_OBJECT_KIND_TYPE
+	case KindQueue:
+		return internalv1.ObjectKind_OBJECT_KIND_QUEUE
 	}
-	return marshal(&internalv1.NameTarget{Kind: kind, Id: uint64(t.ID)})
+	return internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED
+}
+
+// objectKind returns the kind of the message msg, or 0 for a kind that this
+// build does not know.
+func objectKind(msg internalv1.ObjectKind) ObjectKind {
+	switch msg {
+	case internalv1.ObjectKind_OBJECT_KIND_NAMESPACE:
+		return KindNamespace
+	case internalv1.ObjectKind_OBJECT_KIND_TABLE:
+		return KindTable
+	case internalv1.ObjectKind_OBJECT_KIND_STREAM:
+		return KindStream
+	case internalv1.ObjectKind_OBJECT_KIND_CONSUMER:
+		return KindConsumer
+	case internalv1.ObjectKind_OBJECT_KIND_TYPE:
+		return KindType
+	case internalv1.ObjectKind_OBJECT_KIND_QUEUE:
+		return KindQueue
+	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED:
+	}
+	return 0
+}
+
+// childKind returns the kind of the object of a TypeUser or of an
+// IncomingTableLink in the message msg. OBJECT_KIND_UNSPECIFIED is a table.
+func childKind(msg internalv1.ObjectKind) ObjectKind {
+	if msg == internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED {
+		return KindTable
+	}
+	return objectKind(msg)
+}
+
+// eventOrTableKind reports whether k is the kind of an object that has
+// columns: a table, a Stream, or a Queue.
+func eventOrTableKind(k ObjectKind) bool {
+	return k == KindTable || k == KindStream || k == KindQueue
 }
 
 // DecodeNameTarget decodes the value of a name key.
@@ -123,20 +169,7 @@ func DecodeNameTarget(value []byte) (NameTarget, error) {
 	if err := unmarshal(value, &msg); err != nil {
 		return NameTarget{}, fmt.Errorf("decode the value of a name key: %w", err)
 	}
-	t := NameTarget{ID: ObjectID(msg.GetId())}
-	switch msg.GetKind() {
-	case internalv1.ObjectKind_OBJECT_KIND_NAMESPACE:
-		t.Kind = KindNamespace
-	case internalv1.ObjectKind_OBJECT_KIND_TABLE:
-		t.Kind = KindTable
-	case internalv1.ObjectKind_OBJECT_KIND_STREAM:
-		t.Kind = KindStream
-	case internalv1.ObjectKind_OBJECT_KIND_CONSUMER:
-		t.Kind = KindConsumer
-	case internalv1.ObjectKind_OBJECT_KIND_TYPE:
-		t.Kind = KindType
-	case internalv1.ObjectKind_OBJECT_KIND_UNSPECIFIED:
-	}
+	t := NameTarget{Kind: objectKind(msg.GetKind()), ID: ObjectID(msg.GetId())}
 	if err := t.validate(); err != nil {
 		return NameTarget{}, fmt.Errorf("decode the value of a name key: %w", err)
 	}
@@ -145,7 +178,7 @@ func DecodeNameTarget(value []byte) (NameTarget, error) {
 
 func (t NameTarget) validate() error {
 	switch {
-	case t.Kind < KindNamespace || t.Kind > KindType:
+	case t.Kind < KindNamespace || t.Kind > KindQueue:
 		return fmt.Errorf("the object has a kind that this build does not know")
 	case t.ID == 0:
 		return fmt.Errorf("the %s has the object ID 0", t.Kind)

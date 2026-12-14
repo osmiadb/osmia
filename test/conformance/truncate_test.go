@@ -148,9 +148,11 @@ func TestTruncateTableInATenantRemovesTheRowsOfThatTenant(t *testing.T) {
 // tenant type. It keeps the tables without TENANT KEY. A row that the batch
 // writes after it stays, and a row of the tenant that the batch wrote
 // before it is gone. The statement has the count 0 and no rows, and names no
-// tenant: an operand fails with SQL_SYNTAX, and a request without a tenant
-// fails with INVALID_REQUEST. After the commit, no read sees a row of the
-// tenant from before it, also after the server starts again.
+// tenant: an operand fails with SQL_SYNTAX. It runs only in a transaction
+// with a tenant that may write: a request without a tenant, a Query, a
+// read-only batch or interactive transaction, and EXPLAIN PURGE TENANT fail
+// with INVALID_REQUEST. After the commit, no read sees a row of the tenant
+// from before it, also after the server starts again.
 func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -190,7 +192,18 @@ func TestPurgeTenantRemovesTheRowsOfTheTenantInEveryTable(t *testing.T) {
 			syntaxErr := failure{code: connect.CodeInvalidArgument, reason: "SQL_SYNTAX", metadata: map[string]string{"sqlOffset": "13"}}
 			cl.failsIn(t, "b", syntaxErr, sqlStep("PURGE TENANT 'b'"))
 			cl.failsIn(t, "b", syntaxErr, sqlStep("PURGE TENANT $p1", nullValue()))
-			cl.failsIn(t, "", failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}, sqlStep("PURGE TENANT"))
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			cl.failsIn(t, "", invalid, sqlStep("PURGE TENANT"))
+			cl.failsIn(t, "b", invalid, sqlStep("EXPLAIN PURGE TENANT"))
+			g := newClient(t, s, entryGRPC)
+			for _, sql := range []string{"PURGE TENANT", "EXPLAIN PURGE TENANT"} {
+				cl.queryFailsIn(t, "b", sql, invalid)
+				res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey("b"), ReadOnly: true, Steps: []*osmiav1.SqlStep{sqlStep(sql)}})
+				checkFailure(t, "a read-only batch of "+sql, record(t, "ExecuteTx", res, err), stepFailure(invalid, 1))
+				tx := g.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("b"), ReadOnly: true})
+				got, _ := tx.execute(t, sqlStep(sql))
+				checkFailure(t, "a read-only transaction of "+sql, got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}})
+			}
 
 			check := func(cl *client) {
 				t.Helper()

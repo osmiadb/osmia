@@ -1,6 +1,7 @@
 package conformance
 
 import (
+	"fmt"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -211,6 +212,68 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			}
 			cl.checkView(t, "SELECT schema_name FROM system.schemas WHERE schema_name = 'system'", nil,
 				viewColumns(systemviews.Schemas)[:1], []*osmiav1.Row{values(stringValue("system"))}, false)
+		},
+	})
+}
+
+// Each view answers a Query in the modes that its kind takes, and fails
+// with INVALID_REQUEST in the others. A view of the definitions or of the
+// whole server answers a Query without a tenant alone: a Query with a
+// tenant and a CROSS TENANT query fail, also when the CROSS TENANT query
+// reads a table with TENANT KEY too. A view of the tenants answers a Query
+// with a tenant and a CROSS TENANT query, and a Query without a tenant
+// fails. No transaction reads a view of either kind, also with a tenant and
+// read-only.
+func TestEachSystemViewAnswersInTheModesOfItsKind(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("read_only is a field of ExecuteTxRequest; the test sends its interactive transactions on gRPC itself"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			g := newClient(t, s, entryGRPC)
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createViewDocs))
+			cl.batchIn(t, "a", sqlStep("INSERT INTO docs (id, total, tags) VALUES (1, NULL, ARRAY[])"))
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			inTx := func(v systemviews.View) {
+				t.Helper()
+				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
+				for _, tenant := range []string{"", "a"} {
+					for _, readOnly := range []bool{false, true} {
+						res, err := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{Tenant: tenantKey(tenant), ReadOnly: readOnly, Steps: []*osmiav1.SqlStep{sqlStep(sql)}})
+						checkFailure(t, fmt.Sprintf("a batch with the tenant %q and read_only %v of %s", tenant, readOnly, sql), record(t, "ExecuteTx", res, err), stepFailure(invalid, 1))
+					}
+				}
+				tx := g.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), ReadOnly: true})
+				got, _ := tx.execute(t, sqlStep(sql))
+				checkFailure(t, "a read-only transaction of the tenant a of "+sql, got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}})
+			}
+			perTenant := map[systemviews.View]bool{systemviews.TableTenants: true, systemviews.StreamTenants: true, systemviews.ConsumerTenants: true}
+			for _, v := range []systemviews.View{
+				systemviews.Schemas, systemviews.Types, systemviews.Tables, systemviews.TableStats, systemviews.Columns,
+				systemviews.Constraints, systemviews.Links, systemviews.Indexes, systemviews.Streams, systemviews.StreamStats,
+				systemviews.Consumers, systemviews.ConsumerStats, systemviews.Server,
+				systemviews.TableTenants, systemviews.StreamTenants, systemviews.ConsumerTenants,
+			} {
+				sql := "SELECT * FROM " + v.String() + " LIMIT 0"
+				cross := "CROSS TENANT " + sql
+				// Each pair is a tenant and a query.
+				answers := [][2]string{{"", sql}}
+				fails := [][2]string{{"a", sql}, {"", cross}, {"", "CROSS TENANT SELECT id FROM docs WHERE EXISTS (SELECT 1 FROM " + v.String() + ")"}}
+				if perTenant[v] {
+					answers = [][2]string{{"a", sql}, {"", cross}}
+					fails = [][2]string{{"", sql}}
+				}
+				for _, a := range answers {
+					cl.checkQueryIn(t, a[0], a[1], viewColumns(v), nil, false)
+				}
+				for _, f := range fails {
+					cl.queryFailsIn(t, f[0], f[1], invalid)
+				}
+				inTx(v)
+			}
 		},
 	})
 }

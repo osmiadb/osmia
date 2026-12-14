@@ -55,7 +55,9 @@ func TestSQLScriptRollsBackAnOpenTransaction(t *testing.T) {
 
 // BEGIN [READ ONLY] FOR TENANT <type> '<id>' runs the transaction with that
 // tenant, with or without --tenant of the same tenant, and --tenant gives
-// the tenant of a BEGIN without one.
+// the tenant of a BEGIN without one. The tenant type tells two tenants with
+// one tenant ID apart, and a tenant ID that is not in the canonical form of
+// its tenant type fails the transaction with INVALID_VALUE.
 func TestSQLBeginForTenant(t *testing.T) {
 	parallel(t)
 	s := startServer(t)
@@ -74,6 +76,25 @@ func TestSQLBeginForTenant(t *testing.T) {
 	}
 	if want := []any{"tenant_1", "tenant_2", "tenant_3"}; !slices.Equal(tenants, want) {
 		t.Errorf("the tenant IDs of the rows are %v, want %v", tenants, want)
+	}
+
+	sqlCLI(t, s, "", "-c", createTKInt64+"; "+createMembers).wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_int64:7", "-c", "INSERT INTO members (id) VALUES (1)").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:7", "-c", "INSERT INTO invoices (id, amount) VALUES (7, 70)").wantExit(t, 0)
+	for _, tc := range []struct{ script, want string }{
+		{"BEGIN READ ONLY FOR TENANT tk_int64 '7'; SELECT org, id FROM members; COMMIT;", `{"org":7,"id":1}`},
+		{"BEGIN READ ONLY FOR TENANT tk_string '7'; SELECT tenant_id, id FROM invoices; COMMIT;", `{"tenant_id":"7","id":7}`},
+	} {
+		r := sqlCLI(t, s, "", "-c", tc.script)
+		r.wantExit(t, 0)
+		if got := strings.TrimSpace(r.stdout); !strings.Contains(got, tc.want) || strings.Count(got, "\n") != 0 {
+			t.Errorf("%s wrote %q, want the one row %s", tc.script, got, tc.want)
+		}
+	}
+	r = sqlCLI(t, s, "", "-c", "BEGIN READ ONLY FOR TENANT tk_int64 '007'; SELECT org, id FROM members; COMMIT;")
+	r.wantExit(t, 1)
+	if !strings.Contains(r.stderr, "INVALID_VALUE") {
+		t.Errorf("BEGIN FOR TENANT tk_int64 '007' failed with:\n%s\nwant INVALID_VALUE", r.stderr)
 	}
 }
 

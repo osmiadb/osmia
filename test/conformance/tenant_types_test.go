@@ -99,10 +99,11 @@ func TestTheScopeOfATableFollowsItsElements(t *testing.T) {
 
 // ALTER TABLE does not drop the column of TENANT KEY, change its type, or
 // give it a DEFAULT, and fails with INVALID_REQUEST; it renames the column.
-// SET DATA TYPE of another column from STRING to a tenant type over STRING
-// fails with INVALID_REQUEST on a table that exists, and applies on a table
-// that the same ExecuteCatalogTx creates. A tenant type changes to its base
-// type at once.
+// SET DATA TYPE of another column from STRING or Nullable(STRING) to a
+// tenant type over STRING fails with INVALID_REQUEST on a table that exists,
+// and applies on a table that the same ExecuteCatalogTx creates. A tenant
+// type changes to its base type at once, and a tenant type over INT64 and
+// INT64 change into each other at once and keep the rows.
 func TestAlterTableKeepsTheTenantOfEachRow(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -112,13 +113,14 @@ func TestAlterTableKeepsTheTenantOfEachRow(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE TABLE notes (tn tk_string, id INT64, s STRING, k tk_string, PRIMARY KEY (id)) TENANT KEY (tn)"))
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createTKInt64), sqlStep("CREATE TABLE notes (tn tk_string, id INT64, s STRING, ns Nullable(STRING), k tk_string, n INT64, PRIMARY KEY (id)) TENANT KEY (tn)"))
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
 			for _, sql := range []string{
 				"ALTER TABLE notes DROP COLUMN tn",
 				"ALTER TABLE notes ALTER COLUMN tn SET DATA TYPE STRING",
 				"ALTER TABLE notes ALTER COLUMN tn SET DEFAULT 'a'",
 				"ALTER TABLE notes ALTER COLUMN s SET DATA TYPE tk_string",
+				"ALTER TABLE notes ALTER COLUMN ns SET DATA TYPE Nullable(tk_string)",
 			} {
 				cl.execDDLFails(t, invalid, sqlStep(sql))
 			}
@@ -127,9 +129,13 @@ func TestAlterTableKeepsTheTenantOfEachRow(t *testing.T) {
 				sqlStep("CREATE TABLE fresh (id INT64, s STRING, PRIMARY KEY (id))"),
 				sqlStep("ALTER TABLE fresh ALTER COLUMN s SET DATA TYPE tk_string"),
 			)
-			cl.batchIn(t, "a", sqlStep("INSERT INTO notes (id, s, k) VALUES (1, 'x', 'y')"))
+			cl.batchIn(t, "a", sqlStep("INSERT INTO notes (id, s, ns, k, n) VALUES (1, 'x', NULL, 'y', 7)"))
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT org, id FROM notes", []*osmiav1.Column{{Name: "org", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}},
 				[]*osmiav1.Row{values(stringValue("a"), int64Value(1))}, false)
+			cl.execDDL(t, sqlStep("ALTER TABLE notes ALTER COLUMN n SET DATA TYPE tk_int64"))
+			cl.checkIn(t, "a", "SELECT n FROM notes", []*osmiav1.Column{{Name: "n", Type: "public.tk_int64"}}, []*osmiav1.Row{values(int64Value(7))}, false)
+			cl.execDDL(t, sqlStep("ALTER TABLE notes ALTER COLUMN n SET DATA TYPE INT64"))
+			cl.checkIn(t, "a", "SELECT n FROM notes", []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(7))}, false)
 		},
 	})
 }
@@ -171,10 +177,13 @@ func TestAValueOfATenantTypeOverStringFollowsTheRuleOfTenantIDs(t *testing.T) {
 }
 
 // SET of UPDATE and of DO UPDATE does not name a column of the primary key,
-// and the statement fails with INVALID_REQUEST before it reads a row. A row
-// that a link names is removed only by DELETE, which fails with
-// DEPENDENTS_EXIST. DROP TYPE of a tenant type that a column uses, also
-// inside Array, fails with DEPENDENTS_EXIST.
+// also with OPTIONAL, also one column of a primary key of two columns, and
+// the statement fails with INVALID_REQUEST before it reads a row: also when
+// its WHERE holds for no row. Of the writes of a row that an ENFORCED link
+// names, DELETE alone checks the link, and fails with DEPENDENTS_EXIST: an
+// UPDATE and a DO UPDATE commit, and their EXPLAIN reads no row of the
+// table of the link. DROP TYPE of a tenant type that a column uses, also
+// inside Array, Struct, and Map, fails with DEPENDENTS_EXIST.
 func TestThePrimaryKeyOfARowDoesNotChange(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -187,23 +196,48 @@ func TestThePrimaryKeyOfARowDoesNotChange(t *testing.T) {
 			cl.execDDL(t,
 				sqlStep("CREATE TABLE parents (id INT64, name STRING, PRIMARY KEY (id))"),
 				sqlStep("CREATE TABLE kids (id INT64, parent Nullable(INT64), PRIMARY KEY (id), LINK p (parent) TO parents ENFORCED, INDEX (parent))"),
+				sqlStep("CREATE TABLE lines (doc INT64, no INT64, qty INT64, PRIMARY KEY (doc, no))"),
 			)
-			cl.batch(t, sqlStep("INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b')"), sqlStep("INSERT INTO kids (id, parent) VALUES (1, 1)"))
+			cl.batch(t, sqlStep("INSERT INTO parents (id, name) VALUES (1, 'a'), (2, 'b')"), sqlStep("INSERT INTO kids (id, parent) VALUES (1, 1)"),
+				sqlStep("INSERT INTO lines (doc, no, qty) VALUES (1, 1, 0)"))
 			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
-			for _, sql := range []string{
-				"UPDATE parents SET id = 3 WHERE id = 2",
-				"UPDATE parents SET name = 'c', id = id WHERE id = 99",
-				"INSERT INTO parents (id, name) VALUES (2, 'b') ON CONFLICT (id) DO UPDATE SET id = 4",
+			for _, step := range []*osmiav1.SqlStep{
+				sqlStep("UPDATE parents SET id = 3 WHERE id = 2"),
+				sqlStep("UPDATE parents SET name = 'c', id = id WHERE id = 99"),
+				sqlStep("UPDATE parents SET id = 3 WHERE FALSE"),
+				sqlStep("UPDATE parents SET OPTIONAL id = $p1 WHERE id = 2", int64Value(2)),
+				sqlStep("UPDATE parents SET OPTIONAL name = $p1, OPTIONAL id = $p2 WHERE id = 2", stringValue("c")),
+				sqlStep("UPDATE lines SET no = 2 WHERE doc = 1 AND no = 1"),
+				sqlStep("INSERT INTO parents (id, name) VALUES (2, 'b') ON CONFLICT (id) DO UPDATE SET id = 4"),
+				sqlStep("INSERT INTO parents (id, name) VALUES (2, 'b') ON CONFLICT (id) DO UPDATE SET OPTIONAL id = $p1", int64Value(2)),
+				sqlStep("INSERT INTO lines (doc, no, qty) VALUES (1, 1, 5) ON CONFLICT (doc, no) DO UPDATE SET qty = 5, doc = 1"),
 			} {
-				cl.fails(t, invalid, sqlStep(sql))
+				cl.fails(t, invalid, step)
 			}
 			cl.fails(t, wantLinked("public.kids.p"), sqlStep("DELETE FROM parents WHERE id = 1"))
-			cl.batch(t, sqlStep("UPDATE parents SET name = 'z' WHERE id = 1"), sqlStep("DELETE FROM parents WHERE id = 2"))
+			cl.batch(t, sqlStep("UPDATE parents SET name = 'z' WHERE id = 1"), sqlStep("DELETE FROM parents WHERE id = 2"),
+				sqlStep("INSERT INTO parents (id, name) VALUES (1, 'q') ON CONFLICT (id) DO UPDATE SET name = 'y'"))
 			cl.checkBoth(t, "SELECT id, name FROM parents", nil, []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "name", Type: "STRING"}},
-				[]*osmiav1.Row{values(int64Value(1), stringValue("z"))}, false)
+				[]*osmiav1.Row{values(int64Value(1), stringValue("y"))}, false)
+			for _, sql := range []string{
+				"EXPLAIN UPDATE parents SET name = 'x' WHERE id = 1",
+				"EXPLAIN INSERT INTO parents (id, name) VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET name = 'x'",
+				"EXPLAIN DELETE FROM parents WHERE id = 1",
+			} {
+				res := cl.batch(t, sqlStep(sql))[0]
+				reads := false
+				for _, r := range res.GetRows().GetRows() {
+					reads = reads || r.GetValues()[2].GetStringValue() == "kids"
+				}
+				if want := strings.HasPrefix(sql, "EXPLAIN DELETE"); reads != want {
+					t.Errorf("%s = %v: it reads the table kids is %v, want %v", sql, res.GetRows().GetRows(), reads, want)
+				}
+			}
 
 			cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE TABLE holders (id INT64, owners Array(tk_string), PRIMARY KEY (id))"))
 			cl.execDDLFails(t, failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.holders.owners"}}, sqlStep("DROP TYPE tk_string"))
+			cl.execDDL(t, sqlStep("DROP TABLE holders"), sqlStep("CREATE TABLE holders (id INT64, owner Struct(name STRING, keys Map(STRING, tk_string)), PRIMARY KEY (id))"))
+			cl.execDDLFails(t, failure{code: connect.CodeFailedPrecondition, reason: "DEPENDENTS_EXIST", metadata: map[string]string{"objectType": "COLUMN", "objectName": "public.holders.owner"}}, sqlStep("DROP TYPE tk_string"))
 			cl.execDDL(t, sqlStep("DROP TABLE holders"), sqlStep("DROP TYPE tk_string"))
 		},
 	})

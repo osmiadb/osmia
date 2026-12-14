@@ -6,13 +6,16 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
 )
 
 // TestSharedTablesReadAfterWriteAndAccessControl verifies SHARED table DDL
 // rules, system.tables.scope, immediate TX-4 read-after-write visibility
 // from Shard 0 to tenanted Query/ExecuteTx/Transaction across distinct Data
-// Shards, tenanted DML reading SHARED tables via subqueries, and INVALID_REQUEST
+// Shards, atomic writes of SHARED and GLOBAL tables in one transaction
+// without a tenant, tenanted DML reading SHARED tables via subqueries, and INVALID_REQUEST
 // rejections for tenanted writes to SHARED tables and tenanted access to
 // non-SHARED non-tenant tables.
 func TestSharedTablesReadAfterWriteAndAccessControl(t *testing.T) {
@@ -69,6 +72,14 @@ func TestSharedTablesReadAfterWriteAndAccessControl(t *testing.T) {
 			)); got.code != 0 {
 				t.Fatalf("Shard 0 INSERT = %v", got)
 			}
+			// A transaction without a tenant writes a SHARED table and a
+			// GLOBAL table together, or neither.
+			got = cl.executeTx(t, sqlBatch(
+				"INSERT INTO sh_plans (id, name, max_tasks) VALUES (3, 'ent', 1000)",
+				"INSERT INTO sh_private (id, secret) VALUES (1, 'again')",
+			))
+			wantError(t, "a batch whose GLOBAL write fails after its SHARED write", got, connect.CodeAlreadyExists, "UNIQUE_VIOLATION",
+				map[string]string{"stepIndex": "1", "objectType": "TABLE", "objectName": "public.sh_private", "constraint": "_pkey"})
 
 			planCols := []*osmiav1.Column{
 				{Name: "id", Type: "INT64"},
@@ -339,6 +350,82 @@ func TestSharedTablesSnapshotStabilityAndConflictMetadata(t *testing.T) {
 	})
 }
 
+// An interactive transaction of a tenant reads each SHARED table as it was
+// at its begin, which a read-only one does too. A SHARED table that a commit
+// of the Global Shard changed after the begin fails the first read of it in
+// the transaction with TX_CONFLICT, also after the transaction read another
+// SHARED table, and a transaction that runs again from its begin reads the
+// change. A change of a SHARED table that the transaction does not read,
+// and a change before its begin, fail nothing.
+func TestAnInteractiveTransactionReadsTheSharedTablesOfItsBegin(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  GRPCOnly("interactive transactions use the gRPC bidirectional stream"),
+		config: AllConfigs(),
+		send:   InteractiveOnly("the test checks when a statement of an interactive transaction reads a SHARED table"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep(createTKString),
+				sqlStep("CREATE TABLE rates (id INT64, rate INT64, PRIMARY KEY (id)) SHARED"),
+				sqlStep("CREATE TABLE fees (id INT64, fee INT64, PRIMARY KEY (id)) SHARED"),
+				sqlStep("CREATE TABLE bills (tn tk_string, id INT64, amount INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+			)
+			cl.batch(t, sqlStep("INSERT INTO rates (id, rate) VALUES (1, 10)"), sqlStep("INSERT INTO fees (id, fee) VALUES (1, 1)"))
+			conflict := failure{code: connect.CodeAborted, reason: "TX_CONFLICT", metadata: map[string]string{}}
+			rate := []*osmiav1.Column{{Name: "rate", Type: "INT64"}}
+			bump := func(table, col string) {
+				t.Helper()
+				cl.batch(t, sqlStep("UPDATE "+table+" SET "+col+" = "+col+" + 1 WHERE id = 1"))
+			}
+			for _, readOnly := range []bool{false, true} {
+				// A change before the begin.
+				bump("rates", "rate")
+				tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), ReadOnly: readOnly})
+				want := int64(11)
+				if readOnly {
+					want = 13
+				}
+				checkResult(t, "the read of rates after a change before the begin", tx.run(t, sqlStep("SELECT rate FROM rates WHERE id = 1")), rate, int64Rows(want), false)
+				if got := tx.commit(t); got.code != 0 {
+					t.Fatalf("the commit after a change before the begin = %v", got)
+				}
+
+				// A change after the begin of the table that the transaction reads.
+				tx = cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), ReadOnly: readOnly})
+				bump("rates", "rate")
+				got, _ := tx.execute(t, sqlStep("SELECT rate FROM rates WHERE id = 1"))
+				checkFailure(t, "the first read of rates after a change after the begin", got, conflict)
+
+				// A change after the begin of a table that the transaction reads
+				// second.
+				tx = cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a"), ReadOnly: readOnly})
+				bump("fees", "fee")
+				checkResult(t, "the read of rates before the read of fees", tx.run(t, sqlStep("SELECT rate FROM rates WHERE id = 1")), rate, int64Rows(want+1), false)
+				got, _ = tx.execute(t, sqlStep("SELECT fee FROM fees WHERE id = 1"))
+				checkFailure(t, "the first read of fees after a change after the begin", got, conflict)
+			}
+
+			// A change of a table that the transaction does not read.
+			tx := cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a")})
+			bump("fees", "fee")
+			tx.run(t, sqlStep("INSERT INTO bills (id, amount) SELECT 1, rate FROM rates WHERE id = 1"))
+			if got := tx.commit(t); got.code != 0 {
+				t.Fatalf("the commit after a change of a table that it does not read = %v", got)
+			}
+			tx = cl.begin(t, &osmiav1.BeginTx{Tenant: tenantKey("a")})
+			tx.run(t, sqlStep("INSERT INTO bills (id, amount) VALUES (2, 0)"))
+			bump("rates", "rate")
+			if got := tx.commit(t); got.code != 0 {
+				t.Fatalf("the commit that read no SHARED table = %v", got)
+			}
+			cl.checkIn(t, "a", "SELECT id, amount FROM bills ORDER BY id", []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "amount", Type: "INT64"}},
+				[]*osmiav1.Row{values(int64Value(1), int64Value(14)), values(int64Value(2), int64Value(0))}, true)
+		},
+	})
+}
+
 // TestSharedTablesBatchAutoRetryOnConcurrentShard0Write verifies that a
 // tenanted ExecuteTx batch that reads a SHARED table and writes a TENANT KEY
 // table automatically retries on concurrent Shard 0 writes and commits the
@@ -511,6 +598,79 @@ func TestSharedTablesPagination(t *testing.T) {
 			if !slices.Equal(txIDs, []int64{1, 2, 3, 4, 5}) {
 				t.Fatalf("paginated tx = %v, want [1 2 3 4 5]", txIDs)
 			}
+		},
+	})
+}
+
+// A server that keeps its data on the disk keeps the tenant types, the
+// SHARED tables, the links, and the effect of PURGE TENANT when it starts
+// again. After the start, a Query and a transaction of a tenant, and a
+// CROSS TENANT query, read the SHARED rows that the Global Shard committed
+// before it, also across a default LINK, with NULL for a target row that
+// does not exist. An ENFORCED link still stops the DELETE of a row that it
+// names and the DROP INDEX that it reads. A write of a SHARED table after
+// the start shows at once in the reads of each tenant and of CROSS TENANT.
+func TestTenantTypesSharedTablesAndLinksStayAfterARestart(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: DiskOnly("the test starts the server again on its data directory"),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t,
+				sqlStep(createWorkspaceID), sqlStep(createTKInt64),
+				sqlStep("CREATE TABLE plans (id INT64, tier STRING, PRIMARY KEY (id), INDEX (tier)) SHARED"),
+				sqlStep("CREATE TABLE projects (ws workspace_id, id INT64, plan_id INT64, PRIMARY KEY (ws, id), LINK plan (plan_id) TO plans) TENANT KEY (ws)"),
+				sqlStep("CREATE TABLE tasks (ws workspace_id, id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK project (ws, pid) TO projects ENFORCED) TENANT KEY (ws)"),
+				sqlStep("CREATE TABLE members (org tk_int64, id INT64, PRIMARY KEY (id)) TENANT KEY (org)"),
+			)
+			w1, w2, org := ofType("workspace_id", "w1"), ofType("workspace_id", "w2"), ofType("tk_int64", "7")
+			cl.batch(t, sqlStep("INSERT INTO plans (id, tier) VALUES (1, 'gold'), (2, 'free')"))
+			for _, ws := range []string{w1, w2} {
+				cl.batchIn(t, ws, sqlStep("INSERT INTO projects (id, plan_id) VALUES (1, 1), (2, 9)"), sqlStep("INSERT INTO tasks (id, pid) VALUES (1, 1)"))
+			}
+			cl.batchIn(t, org, sqlStep("INSERT INTO members (id) VALUES (1)"))
+			cl.batchIn(t, w2, sqlStep("PURGE TENANT"))
+			cl.batch(t, sqlStep("UPDATE plans SET tier = 'platinum' WHERE id = 1"))
+
+			s = s.restart(t)
+			cl = newClient(t, s, c.entryPoint)
+			cl.checkView(t, "SELECT type_name, is_tenant FROM system.types WHERE type_name IN ('workspace_id', 'tk_int64') ORDER BY type_name", nil,
+				columnsOf(t, systemviews.Types, "type_name", "is_tenant"), []*osmiav1.Row{
+					values(stringValue("tk_int64"), boolValue(true)), values(stringValue("workspace_id"), boolValue(true)),
+				}, true)
+			cl.checkView(t, "SELECT object_name, link_name, is_enforced FROM system.links ORDER BY object_name", nil,
+				columnsOf(t, systemviews.Links, "object_name", "link_name", "is_enforced"), []*osmiav1.Row{
+					values(stringValue("projects"), stringValue("plan"), boolValue(false)), values(stringValue("tasks"), stringValue("project"), boolValue(true)),
+				}, true)
+			plans := func(tier string) []*osmiav1.Row {
+				return []*osmiav1.Row{values(int64Value(1), stringValue(tier)), values(int64Value(2), stringValue("free"))}
+			}
+			planCols := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "tier", Type: "STRING"}}
+			paths := "SELECT p.ws, p.id, p.plan.tier AS tier FROM projects AS p ORDER BY p.ws, p.id"
+			pathCols := []*osmiav1.Column{{Name: "ws", Type: "public.workspace_id"}, {Name: "id", Type: "INT64"}, {Name: "tier", Type: "Nullable(STRING)"}}
+			pathRows := func(tier string) []*osmiav1.Row {
+				return []*osmiav1.Row{values(stringValue("w1"), int64Value(1), stringValue(tier)), values(stringValue("w1"), int64Value(2), nullValue())}
+			}
+			check := func(tier string) {
+				t.Helper()
+				cl.checkIn(t, w1, "SELECT id, tier FROM plans ORDER BY id", planCols, plans(tier), true)
+				cl.checkIn(t, w1, "SELECT id FROM plans WHERE tier = '"+tier+"'", planCols[:1], int64Rows(1), false)
+				cl.checkIn(t, w1, paths, pathCols, pathRows(tier), true)
+				cl.checkQueryIn(t, "", "CROSS TENANT "+paths, pathCols, pathRows(tier), true)
+				cl.checkQueryIn(t, "", "CROSS TENANT SELECT p.ws, p.id FROM projects AS p WHERE p.plan_id IN (SELECT id FROM plans WHERE tier = '"+tier+"')",
+					pathCols[:2], []*osmiav1.Row{values(stringValue("w1"), int64Value(1))}, false)
+			}
+			check("platinum")
+			cl.checkIn(t, w2, "SELECT id FROM projects", planCols[:1], nil, false)
+			cl.checkIn(t, org, "SELECT id FROM members", planCols[:1], int64Rows(1), false)
+			cl.failsIn(t, w1, wantLinked("public.tasks.project"), sqlStep("DELETE FROM projects WHERE id = 1"))
+			cl.execDDLFails(t, dependents("LINK", "public.tasks.project"), sqlStep("ALTER TABLE tasks DROP INDEX (pid)"))
+
+			cl.batch(t, sqlStep("UPDATE plans SET tier = 'silver' WHERE id = 1"))
+			check("silver")
 		},
 	})
 }

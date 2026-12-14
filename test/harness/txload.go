@@ -257,6 +257,14 @@ type txOp struct {
 	// bitmapMemProbe says that the request intentionally exercises bitmap
 	// combination over the 64 MiB statement_memory limit.
 	bitmapMemProbe bool
+	// awaitParts, when it is not 0, is the number of the live .cpart files
+	// of the server that the client waits for before it sends the request
+	// (awaitColumnarParts).
+	awaitParts int
+	// limitProbe, when it is not "", is the limit of the error
+	// SIZE_LIMIT_EXCEEDED with which a Query of the load of the projection
+	// fails by its plan (columnar_load.go).
+	limitProbe string
 	// pageChain identifies a multi-request Query pagination walk, or 0.
 	pageChain int
 	// pageWalk, when non-nil, executes a multi-page forward/backward walk.
@@ -414,6 +422,8 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	ddlSteps = append(ddlSteps, consumerCreateSteps()...)
 	ddlSteps = append(ddlSteps, alterCreateSteps()...)
 	ddlSteps = append(ddlSteps, ktCreateSteps()...)
+	ddlSteps = append(ddlSteps, analyticsCreateSteps()...)
+	ddlSteps = append(ddlSteps, columnarCreateSteps()...)
 
 	var sharedSteps []Step
 	for _, name := range p.tables[:created] {
@@ -426,6 +436,8 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 	alterShape := seed.Rand(streamAlterShape)
 	sharedSteps = append(sharedSteps, p.alterSetupSteps(alterShape)...)
 	sharedSteps = append(sharedSteps, p.ktSharedSetup()...)
+	anShape := seed.Rand(streamAnalyticsShape)
+	sharedSteps = append(sharedSteps, p.analyticsSharedSetup(anShape)...)
 	sharedSteps, sharedEmits := p.setupEvents("", sharedSteps)
 
 	l.setup = []txOp{
@@ -443,6 +455,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		l.setup = append(l.setup, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, tenantSteps), emits: tenantEmits, minLatestCatalog: true})
 	}
 	l.setup = append(l.setup, p.ktTenantSetup()...)
+	l.setup = append(l.setup, p.analyticsTenantSetup(anShape)...)
 	for w := range workers {
 		rng := seed.Rand(streamWorker + uint64(w))
 		modes := seed.Rand(streamSendModes + uint64(w))
@@ -457,6 +470,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		cons := seed.Rand(streamConsumers + uint64(w))
 		dyn := seed.Rand(streamDynamic + uint64(w))
 		kt := seed.Rand(streamTenantTypes + uint64(w))
+		an := seed.Rand(streamAnalytics + uint64(w))
 		tw := txWorker{entry: EntryGRPC}
 		if rng.IntN(2) == 1 {
 			tw.entry = EntryHTTPJSON
@@ -513,6 +527,9 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 			}
 			if kt.IntN(tenantTypeOpOneIn) == 0 {
 				tw.ops = append(tw.ops, p.tenantTypeOp(kt)...)
+			}
+			if an.IntN(analyticsOpOneIn) == 0 {
+				tw.ops = append(tw.ops, p.analyticsOp(an)...)
 			}
 			op := p.next(rng, created)
 			if rng.IntN(100) < 3 {
@@ -582,6 +599,7 @@ func newTxLoadWithPlanner(seed Seed) (txLoad, *planner) {
 		l.workers[1].ops = slices.Insert(l.workers[1].ops, at1, makeInsCC(1), makeUpdCP(15), makeInsCC(0), makeUpdCP(25), makeInsCC(1))
 	}
 	l.workers = append(l.workers, txWorker{entry: EntryGRPC, ops: p.alterPlan(seed.Rand(streamAlterPlan))})
+	l.workers = append(l.workers, txWorker{entry: EntryGRPC, ops: p.columnarPlan(seed.Rand(streamColumnarPlan))})
 	p.addStreamOps(seed.Rand(streamStreamShape), &l)
 	p.addSchedOps(seed.Rand(streamScheduledShape), &l)
 	p.addConsumerOps(seed.Rand(streamConsumerShape), &l)
@@ -752,6 +770,10 @@ func newCrashTxLoadWithTail(seed Seed) (txLoad, []txOp) {
 	l.workers = []txWorker{w0, w1, w2}
 	return l, tailOps
 }
+
+// analyticsOpOneIn says how often a step of a worker sends requests of the
+// load of the analytic queries (analyticsOp).
+const analyticsOpOneIn = 3
 
 // bitmapMemProbeOneIn says how often a seed schedules a bitmap working-memory
 // limit probe alongside concurrent worker requests.
@@ -1243,7 +1265,7 @@ func (l txLoad) finalReads() []txOp {
 	for _, name := range slices.Concat([]string{tenantMarkerTable}, l.tenantTables) {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
 	}
-	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)), ktFinalReads())
+	return slices.Concat(ops, []txOp{flipFinalRead()}, l.types.finalReads(), exprFinalReads(), ruleFinalReads(), streamFinalReads(l.tenants), altFinalReads(), consumerFinalReads(consumerTenants(l.tenants)), ktFinalReads(), columnarFinalReads())
 }
 
 // serverClient sends the requests of the load to a server through one entry
@@ -1633,6 +1655,11 @@ func sendAll(ctx context.Context, addr, entry string, life, w int, ops []txOp, r
 		if p.wait > 0 {
 			<-clock.NewTimer(clock.Real{}, p.wait).C()
 		}
+		if p.awaitParts > 0 {
+			if err := awaitColumnarParts(ctx, addr, p.awaitParts); err != nil {
+				return fmt.Errorf("worker %d: %w", w, err)
+			}
+		}
 		if p.minLatestCatalog && lastCatalogVersion != "" {
 			p.minCatalogVersion = lastCatalogVersion
 		}
@@ -1718,6 +1745,9 @@ func (c *serverClient) sendOp(ctx context.Context, life, w int, p txOp, rec *rec
 				for _, b := range seq {
 					if b.minLatestCatalog {
 						b.minCatalogVersion = p.minCatalogVersion
+					}
+					if b.wait > 0 {
+						<-clock.NewTimer(clock.Real{}, b.wait).C()
 					}
 					var err error
 					_, ver, _, err = c.sendOp(ctx, life, w, b, rec)
@@ -1967,7 +1997,7 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 		if end, ok, err := expectedFailureEnd(sendErr, false, req); ok || err != nil {
 			return end, err
 		}
-		return requestEnd(res, sendErr, false, p.probe, p.refusal, p.pageProbe, p.bitmapMemProbe, tenantPaged)
+		return requestEnd(res, sendErr, false, p.probe, p.refusal, p.pageProbe, p.sizeLimit(), tenantPaged)
 	}
 	//testcheck:allow the client cuts its connection at a time in the middle of the request, as a client that goes away does
 	at, stopAt := context.WithTimeout(context.Background(), p.cut.delay)
@@ -1984,16 +2014,27 @@ func (c *serverClient) sendRequest(ctx context.Context, req *Request, p txOp) (E
 	if end, ok, err := expectedFailureEnd(sendErr, cut, req); ok || err != nil {
 		return end, err
 	}
-	return requestEnd(res, sendErr, cut, p.probe, p.refusal, p.pageProbe, p.bitmapMemProbe, tenantPaged)
+	return requestEnd(res, sendErr, cut, p.probe, p.refusal, p.pageProbe, p.sizeLimit(), tenantPaged)
+}
+
+// sizeLimit returns the limit of the error SIZE_LIMIT_EXCEEDED with which
+// the request p can fail by its plan, or "" for none.
+func (p txOp) sizeLimit() string {
+	if p.bitmapMemProbe {
+		return "statement_memory"
+	}
+	return p.limitProbe
 }
 
 // requestEnd returns the end of the operation of a batch or a Query that
 // ended with the response res or the error sendErr. cut says that the client
-// cut its connection while the request ran.
-func requestEnd(res *Response, sendErr error, cut, probe, refusal, pageProbe, bitmapMemProbe, tenantPaged bool) (Event, error) {
-	if bitmapMemProbe {
+// cut its connection while the request ran. sizeLimit, when it is not "",
+// is the limit of the error SIZE_LIMIT_EXCEEDED with which the request can
+// fail by its plan.
+func requestEnd(res *Response, sendErr error, cut, probe, refusal, pageProbe bool, sizeLimit string, tenantPaged bool) (Event, error) {
+	if sizeLimit != "" {
 		if ce, ok := errors.AsType[*connect.Error](sendErr); ok && ce.IsRemote() {
-			if r, lim, rerr := reasonAndLimitOf(ce); rerr == nil && r == reasons.SizeLimitExceeded.Reason() && lim == "statement_memory" {
+			if r, lim, rerr := reasonAndLimitOf(ce); rerr == nil && r == reasons.SizeLimitExceeded.Reason() && lim == sizeLimit {
 				return Event{Type: string(Fail), Code: ce.Code().String(), Reason: r, ErrorLimit: lim, Cut: cut, Error: sendErr.Error()}, nil
 			}
 		}

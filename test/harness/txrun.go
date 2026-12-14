@@ -43,7 +43,9 @@ import (
 // committed entries with CheckModel, that state with CheckState and
 // CheckRemovedKeys, the leader times of the entries with CheckLeaderTime, and
 // the online changes of the definitions of the tables with
-// CheckOnlineChanges. Then a serial run sends the batches again, one at a
+// CheckOnlineChanges, the analytic queries with CheckAnalytics, and the
+// columnar projection of each shard, with the .cpart files of the state, with
+// checkColumnarShard. Then a serial run sends the batches again, one at a
 // time, to a new server, and CheckSerial and CheckSerialState check it.
 
 // ServerLogLayer is the name of the Journal of a run on a server: the WAL
@@ -161,6 +163,7 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 		return fmt.Errorf("check the history: %w", err)
 	}
 	res.Violations = append(res.Violations, tc.violations...)
+	res.Violations = append(res.Violations, CheckAnalytics(ops)...)
 	res.Violations = append(res.Violations, CheckCatalogSync(mr.frames, ops)...)
 	res.Violations = append(res.Violations, CheckOnlineChanges(mr.frames, ops)...)
 
@@ -171,7 +174,8 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 	}
 	res.Replays = []Replay{replay}
 	if clean {
-		liveStates, liveLayers, err := openStopAll(dataDir, mr.byShard)
+		liveStates, liveLayers, colVs, err := openStopAllChecked(dataDir, mr.byShard, true)
+		res.Violations = append(res.Violations, colVs...)
 		if v, ok := engineFailure(err); ok {
 			res.Violations = append(res.Violations, v)
 			return nil
@@ -233,12 +237,31 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 // its key-value store still held, because a process that the harness forks
 // at that moment shares the locked file until it starts its program.
 func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]State, map[string]Model, error) {
+	states, layers, _, err := openStopAllChecked(dataDir, byShard, false)
+	return states, layers, err
+}
+
+// openStopAllChecked opens the state of every shard as openStopAll does.
+// With columnar, it also checks the columnar projection of each shard
+// (checkColumnarShard), with the files of its Columnar Store before the
+// open, and returns the violations.
+func openStopAllChecked(dataDir string, byShard map[string]*shardReadBack, columnar bool) (map[string]State, map[string]Model, []Violation, error) {
 	states := make(map[string]State, len(node.AllShardIDs()))
 	layers := make(map[string]Model, len(node.AllShardIDs()))
+	var vs []Violation
 	for _, sid := range node.AllShardIDs() {
+		var files columnarFiles
+		if columnar {
+			var fvs []Violation
+			var err error
+			if files, fvs, err = readColumnarFiles(sid, node.ShardDir(dataDir, sid)); err != nil {
+				return nil, nil, nil, err
+			}
+			vs = append(vs, fvs...)
+		}
 		m, err := openMachine(vfs.OS{}, node.ShardDir(dataDir, sid), nil)
 		if err != nil {
-			return nil, nil, fmt.Errorf("shard %q: %w", sid, err)
+			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}
 		if byShard != nil {
 			if sb := byShard[sid]; sb != nil {
@@ -247,21 +270,27 @@ func openStopAll(dataDir string, byShard map[string]*shardReadBack) (map[string]
 						continue
 					}
 					if err := m.Apply(c.LSN, c.Data); err != nil {
-						return nil, nil, errors.Join(fmt.Errorf("shard %q apply committed entry at LSN %d: %w", sid, c.LSN, err), m.Close())
+						return nil, nil, nil, errors.Join(fmt.Errorf("shard %q apply committed entry at LSN %d: %w", sid, c.LSN, err), m.Close())
 					}
 				}
 			}
 		}
+		var colErr error
+		if columnar {
+			var cvs []Violation
+			cvs, colErr = checkColumnarShard(sid, m.Machine, files)
+			vs = append(vs, cvs...)
+		}
 		st, serr := stateOf(m.Machine)
 		ly, lerr := m.layers()
 		cerr := m.Close()
-		if err := errors.Join(serr, lerr, cerr); err != nil {
-			return nil, nil, fmt.Errorf("shard %q: %w", sid, err)
+		if err := errors.Join(colErr, serr, lerr, cerr); err != nil {
+			return nil, nil, nil, fmt.Errorf("shard %q: %w", sid, err)
 		}
 		states[sid] = st
 		layers[sid] = ly
 	}
-	return states, layers, nil
+	return states, layers, vs, nil
 }
 
 // serverArgs returns the settings of a server on the data directory dataDir,

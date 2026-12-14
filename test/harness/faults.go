@@ -195,6 +195,7 @@ func faultVariants(fault string) []faultVariant {
 				faultVariant{"a read with an I/O error of a data file of the storage engine of a server", []string{SceneStopOnReadError}, serverFaultRun(planServerEngineRead)},
 				faultVariant{"a changed bit of a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamFlip)},
 				faultVariant{"a changed bit of an event payload in a segment of the Stream Store of a server", []string{SceneStreamByteChanged}, serverFaultRun(planServerStreamReadFlip)},
+				faultVariant{"a changed bit of a .cpart file of the Columnar Store of a server", []string{SceneCpartByteChanged}, serverFaultRun(planServerCpartFlip)},
 			)
 		}
 	case FaultClock:

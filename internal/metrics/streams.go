@@ -22,8 +22,9 @@ type Buffer struct {
 	// MaxSizeBytes is the setting max_size, when HasMaxSize is true.
 	HasMaxSize   bool
 	MaxSizeBytes uint64
-	// EmittedEvents is the number of the events that commits added since
-	// the node began to lead.
+	// EmittedEvents is the number of the events that entries emitted since
+	// the node began to lead. An event that an INSERT INTO dead_letters()
+	// puts in a DLQ is not emitted.
 	EmittedEvents uint64
 }
 

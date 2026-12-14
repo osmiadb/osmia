@@ -6,14 +6,29 @@ import (
 	"time"
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 )
 
 // countMetrics records the counts of the Consumers that the Adjudicator
 // reports.
 type countMetrics struct {
-	mu     sync.Mutex
-	counts map[uint64]ConsumerCounts
+	mu      sync.Mutex
+	counts  map[uint64]ConsumerCounts
+	emitted map[uint64]uint64
+}
+
+func (m *countMetrics) StreamEmitted(id uint64, n uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.emitted[id] += n
+}
+
+func (m *countMetrics) emittedInto(id uint64) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.emitted[id]
 }
 
 func (m *countMetrics) TxHistorySize(int64) {}
@@ -57,7 +72,7 @@ func TestTheCountsOfAConsumerAreTheWorkOfItsEntries(t *testing.T) {
 	c := testConsumer(10, 1)
 	c.MaxDeliver = 2
 	e := newConsumerEnv(newTestSet().add(c))
-	m := &countMetrics{counts: map[uint64]ConsumerCounts{}}
+	m := &countMetrics{counts: map[uint64]ConsumerCounts{}, emitted: map[uint64]uint64{}}
 	e.a.streams.cons.metrics = m
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""), e.event(1, "b", ""))
 	e.dropStreamCache()
@@ -95,5 +110,42 @@ func TestTheCountsOfAConsumerAreTheWorkOfItsEntries(t *testing.T) {
 	want = ConsumerCounts{Delivered: 4, Acked: 1, Naked: 1, Termed: 1, Expired: 1, DeadLetteredMaxDeliver: 1, DeadLetteredTerm: 1}
 	if got := m.of(c.ID); got != want {
 		t.Fatalf("after the expiry the counts are %+v, want %+v", got, want)
+	}
+}
+
+// The Adjudicator counts the events that each appended entry emits into a
+// Stream. An event that INSERT INTO dead_letters() puts in a DLQ takes a
+// position of the Stream, and a REDRIVE gives it back to its Consumer, but
+// neither emits it, so neither counts.
+func TestTheEmittedCountIsTheEventsThatEntriesEmit(t *testing.T) {
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c))
+	m := &countMetrics{counts: map[uint64]ConsumerCounts{}, emitted: map[uint64]uint64{}}
+	e.a.streams.cons.metrics = m
+	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "a", ""), e.event(1, "b", ""))
+	if got := m.emittedInto(1); got != 3 {
+		t.Fatalf("after an entry that emits 3 events the count is %d, want 3", got)
+	}
+	op := commitrequest.ConsumerInsertDLQ{
+		Stream: 1, Consumer: c.ID, Event: logentry.StreamEvent{EventID: [16]byte{0x09, 15: 1}, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a", Payload: []byte("x")},
+		Reason: keyspace.DeadLetterMaxDeliver,
+	}
+	e.mustCommit(t, op)
+	if got := m.emittedInto(1); got != 3 {
+		t.Fatalf("after an insertion into the DLQ the count is %d, want 3", got)
+	}
+	part, _ := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	ts := e.checkConsumer(t, c).tenants[string(part)]
+	e.mustCommit(t, commitrequest.ConsumerRedrive{Stream: 1, Consumer: c.ID, HasTenant: true, TenantTypeID: testTenantType, Tenant: "a",
+		Items: []commitrequest.DeadLetter{{DeadLetteredAt: ts.dlqAt[op.Event.EventID], EventID: op.Event.EventID}}})
+	if got := e.deliver(t, c, 10); len(got) != 4 {
+		t.Fatalf("after the REDRIVE the Consumer delivered %d events, want 4", len(got))
+	}
+	e.mustCommit(t, e.event(1, "b", ""))
+	if got := m.emittedInto(1); got != 4 {
+		t.Fatalf("after the REDRIVE and one more event the count is %d, want 4", got)
+	}
+	if len(m.emitted) != 1 {
+		t.Fatalf("the Adjudicator counted the emitted events of %v, want the Stream 1 alone", m.emitted)
 	}
 }

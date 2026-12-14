@@ -612,3 +612,48 @@ func TestAReadOfTheDLQByOrderingKeyConflictsWithItsKeyAlone(t *testing.T) {
 		}
 	}))
 }
+
+// osmia_emitted_events_total counts the events that EMIT INTO adds to a
+// Stream or a Queue. INSERT INTO dead_letters() puts an event in a DLQ,
+// and REDRIVE FROM dead_letters() moves it back to its Consumer or its
+// Queue. Neither emits the event, so neither counts.
+func TestTheStatementsOfTheDLQEmitNoEvents(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
+		s, cl, _, _ := dlqOpsServer(t, c)
+		cl.execDDL(t,
+			sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+			sqlStep("CREATE CONSUMER w ON jobs"),
+			sqlStep("CREATE QUEUE q (type Nullable(STRING), payload Nullable(BYTES))"),
+		)
+		emitted := func(what string) {
+			t.Helper()
+			families := endpointsScrape(t, s)
+			for _, x := range []struct {
+				objectType, name string
+				want             float64
+			}{{"STREAM", "jobs", 2}, {"QUEUE", "q", 1}} {
+				got := consumerSeries(families, "osmia_emitted_events_total", map[string]string{"object_type": x.objectType, "schema_name": "public", "object_name": x.name})
+				if !mapsEqual(got, map[string]float64{"": x.want}) {
+					t.Errorf("%s: osmia_emitted_events_total of public.%s = %v, want %v", what, x.name, got, x.want)
+				}
+			}
+		}
+		cl.emitIn(t, "",
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('e1', X'01')"),
+			sqlStep("EMIT INTO jobs (type, payload) VALUES ('e2', X'02')"),
+			sqlStep("EMIT INTO q (type, payload) VALUES ('e3', X'03')"),
+		)
+		emitted("after the EMITs")
+		cl.emitIn(t, "",
+			sqlStep("INSERT INTO dead_letters(w) (type, payload) VALUES ('d1', X'04')"),
+			sqlStep("INSERT INTO dead_letters(q) (type, payload) VALUES ('d2', X'05')"),
+		)
+		emitted("after the insertions into the DLQs")
+		counted(t, "the REDRIVEs", cl.emitIn(t, "",
+			sqlStep("REDRIVE FROM dead_letters(w)"),
+			sqlStep("REDRIVE FROM dead_letters(q)"),
+		), 1, 1)
+		emitted("after the REDRIVEs")
+	}))
+}

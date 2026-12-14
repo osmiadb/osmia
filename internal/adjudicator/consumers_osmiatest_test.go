@@ -115,7 +115,7 @@ func TestTheFaultDeliveryExpiryHoldKeepsAnExpiredDeliveryInProcess(t *testing.T)
 	t.Cleanup(func() { testport.SetFault(testport.Clock, "delivery_expiry_hold", false) })
 	c := testConsumer(10, 1)
 	e := newConsumerEnv(newTestSet().add(c))
-	m := &countMetrics{counts: map[uint64]ConsumerCounts{}}
+	m := &countMetrics{counts: map[uint64]ConsumerCounts{}, emitted: map[uint64]uint64{}}
 	e.a.streams.cons.metrics = m
 	e.mustCommit(t, e.event(1, "a", ""), e.event(1, "b", ""))
 	if ds := e.deliver(t, c, 1); len(ds) != 1 {

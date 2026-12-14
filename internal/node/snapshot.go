@@ -150,9 +150,6 @@ func (n *Node) installed(sh *shardUnit, v *statemachine.View) ([]*subscription, 
 	sh.nextTransition.Store(noTransition)
 	sh.consumers.reset()
 	n.streamDefs.reset()
-	if sh != n.meta {
-		n.recordLeadEnds(sh)
-	}
 	if sh.proc != nil {
 		sh.proc.RecountIdempotencyRecords()
 	}

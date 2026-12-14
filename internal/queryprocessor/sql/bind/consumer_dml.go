@@ -12,32 +12,50 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
-// Settle is an ACK, a NAK, or a TERM, which settles at the commit the
-// delivery that the receipt names. The statement names no Consumer: the
-// receipt names it when the statement runs.
+// EventTarget is the object that a settlement or a CANCEL names: a Consumer
+// or a Queue for a settlement, and a Stream or a Queue for a CANCEL.
+type EventTarget struct {
+	Kind catalog.ObjectKind
+	// ID is the object ID of the target, and Stream the object ID of its
+	// Stream: the Stream of a Consumer, and the target itself otherwise.
+	ID, Stream catalog.ObjectID
+	// Schema and Object are the name of the target with its namespace, and
+	// Name the two joined by a dot.
+	Schema, Object, Name string
+	// WorkQueue is true for a Consumer of a 'WORKQUEUE' Stream.
+	WorkQueue bool
+}
+
+// Settle is an ACK, a NAK, a DEFER, or a TERM, which settles at the commit
+// the delivery of the Consumer or the Queue Target that the receipt names.
 type Settle struct {
 	Nested
-	// Action is statements.Ack, statements.Nak, or statements.Term.
+	// Action is statements.Ack, statements.Nak, statements.Defer, or
+	// statements.Term.
 	Action statements.Kind
+	Target EventTarget
 	// Receipt is the expression of the receipt, of the type STRING.
 	Receipt *Expr
-	// Delay is the expression of the DELAY of a NAK, of the type INTERVAL,
-	// and Reason the expression of the REASON of a NAK or a TERM, of the
-	// type STRING. Each is nil when the statement does not have it.
+	// Delay is the expression of the DELAY of a NAK or a DEFER, of the type
+	// INTERVAL, and Reason the expression of the REASON of a NAK, a DEFER,
+	// or a TERM, of the type STRING. Each is nil when the statement does not
+	// have it.
 	Delay  *Expr
 	Reason *Expr
 }
 
 func (*Settle) bound() {}
 
-// bindSettle binds ACK, NAK, and TERM. The receipt and REASON take STRING,
-// and DELAY takes INTERVAL. Each also takes NULL, which the statement
-// checks when it runs.
+// bindSettle binds ACK, NAK, DEFER, and TERM. The target is a Consumer or a
+// Queue whose events are in the partition of the transaction. The receipt
+// and REASON take STRING, and DELAY takes INTERVAL. Each also takes NULL,
+// which the statement checks when it runs.
 func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
-	if s.Consumer != nil {
-		return nil, notBuilt("this server does not build ON <consumer> settlements")
+	target, err := b.eventTarget(s.Target, s.Action.Name(), catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue)
+	if err != nil {
+		return nil, err
 	}
-	out := &Settle{Action: s.Action}
+	out := &Settle{Action: s.Action, Target: target}
 	parts := []struct {
 		name string
 		expr syntax.Expr
@@ -60,6 +78,60 @@ func (b *binder) bindSettle(s *syntax.Settle) (Statement, error) {
 			return nil, mismatch(p.expr.Pos(), fmt.Sprintf("%s takes %s of the type %s, and the expression has the type %s", s.Action.Name(), p.name, types.Of(p.kind), x.typ))
 		}
 		*p.into = x
+	}
+	return out, nil
+}
+
+// eventTarget binds the target name of the statement stmt, an object of one
+// of the kinds kinds. A name that no object of those kinds has fails with
+// OBJECT_NOT_FOUND of the object type notFound. A target whose events are
+// not in the partition of the transaction fails with INVALID_REQUEST: a
+// target with TENANT KEY takes a transaction of a tenant of its tenant
+// type, and a target whose events have columns and no tenant a transaction
+// without a tenant.
+func (b *binder) eventTarget(name *syntax.ObjectName, stmt, notFoundType string, kinds ...catalog.ObjectKind) (EventTarget, error) {
+	c := b.catalog.Uses
+	target, nsName, found, err := lookupObject(name, c)
+	if err != nil {
+		return EventTarget{}, at(err, name.Pos())
+	}
+	out := EventTarget{Kind: target.Kind, ID: target.ID, Stream: target.ID, Schema: nsName, Object: name.Name.Name, Name: nsName + "." + name.Name.Name}
+	if !found || !slices.Contains(kinds, target.Kind) {
+		return EventTarget{}, at(notFound(notFoundType, out.Name), name.Pos())
+	}
+	d, found, err := c.Descriptor(target.ID)
+	if err != nil {
+		return EventTarget{}, err
+	}
+	var schema *catalog.EventSchema
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		st, ok, err := c.Descriptor(d.Stream)
+		if err != nil {
+			return EventTarget{}, err
+		}
+		if s, isStream := st.(*catalog.Stream); ok && isStream {
+			out.Stream, out.WorkQueue, schema = d.Stream, s.Retention == catalog.RetentionWorkQueue, &s.Schema
+		}
+	case *catalog.Queue:
+		schema = &d.Schema
+	case *catalog.Stream:
+		schema = &d.Schema
+	}
+	if !found || schema == nil {
+		return EventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a stream", target.ID)
+	}
+	_, has := b.tenant.Get()
+	if !schema.TakesTenant(has, catalog.ObjectID(b.tenant.TypeID())) {
+		what := "of a tenant type other than the one of the transaction"
+		switch {
+		case schema.HasTenant() && !has:
+			what = "of a tenant; send the statement with a tenant of its tenant type"
+		case !schema.HasTenant():
+			what = "with no tenant; send the statement without a tenant"
+		}
+		//msgcheck:allow the message holds the name of a consumer, a queue, or a stream, which the rule allows
+		return EventTarget{}, dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s ON %s names a target whose events are %s", stmt, out.Name, what))
 	}
 	return out, nil
 }

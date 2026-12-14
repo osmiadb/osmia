@@ -126,13 +126,15 @@ func (d *consumerDrive) takeTag(tag string) error {
 	return fmt.Errorf("the stream of Consume of %s did not deliver the event %s", cwFanName, tag)
 }
 
-// settle settles the deliveries msgs with the action action, with Settle.
+// settle settles the deliveries msgs with the action action, each on its
+// own, as a worker does.
 func (d *consumerDrive) settle(ctx context.Context, action string, msgs ...*osmiav1.DeliveredMessage) error {
-	var acts []Settlement
 	for _, m := range msgs {
-		acts = append(acts, Settlement{Receipt: m.GetReceipt(), Action: action})
+		if err := d.cw.settle(ctx, m, Settlement{Receipt: m.GetReceipt(), Action: action}); err != nil {
+			return err
+		}
 	}
-	return d.cw.settle(ctx, acts...)
+	return nil
 }
 
 // advance moves the clock of the server forward by by.

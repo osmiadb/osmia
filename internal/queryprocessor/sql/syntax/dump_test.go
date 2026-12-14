@@ -2,6 +2,7 @@ package syntax
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -550,22 +551,19 @@ func dumpTo(b *strings.Builder, n any) {
 		items = appendTail(items, n.Returning)
 		list("emit", items...)
 	case *Cancel:
-		switch {
-		case n.On && n.Name != nil:
-			list("cancel", "(on "+dump(n.Stream)+")", "(named "+dump(n.Name)+")")
-		case n.On:
-			list("cancel", "(on "+dump(n.Stream)+")", "(receipt "+dump(n.Receipt)+")")
-		case n.Stream != nil && n.Name != nil:
-			list("cancel", n.Stream, "(named "+dump(n.Name)+")")
-		default:
-			list("cancel", n.Receipt)
+		if n.Name != nil {
+			list("cancel", "(on "+dump(n.Target)+")", "(named "+dump(n.Name)+")")
+		} else {
+			list("cancel", "(on "+dump(n.Target)+")", "(receipt "+dump(n.Receipt)+")")
 		}
+	case *ExtendOn:
+		lease := "delivery"
+		if n.Scheduled {
+			lease = "scheduled"
+		}
+		list("extend", "(on "+dump(n.Target)+")", "("+lease+" "+strconv.Quote(n.Receipt)+")")
 	case *Settle:
-		items := []any{}
-		if n.Consumer != nil {
-			items = append(items, "(on "+dump(n.Consumer)+")")
-		}
-		items = append(items, n.Receipt)
+		items := []any{"(on " + dump(n.Target) + ")", n.Receipt}
 		if n.Delay != nil {
 			items = append(items, "(delay "+dump(n.Delay)+")")
 		}

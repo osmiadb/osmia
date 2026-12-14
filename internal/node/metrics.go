@@ -342,10 +342,11 @@ func (n *Node) consumerWorkers(id catalog.ObjectID) uint64 {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if sub, ok := e.subs[uint64(id)]; ok {
-		return uint64(len(sub.workers))
+	var workers uint64
+	for _, sub := range e.subs[uint64(id)] {
+		workers += uint64(len(sub.workers))
 	}
-	return 0
+	return workers
 }
 
 // consumerMetrics returns the numbers of the metrics of the Consumers,
@@ -459,12 +460,4 @@ func listConsumers(v *statemachine.View) ([]namedConsumer, error) {
 		})
 	})
 	return defs, err
-}
-
-// SettleFailed counts an action of Settle, of the action action, that failed
-// with the reason reason.
-func (n *Node) SettleFailed(action, reason string) {
-	if n.o.Metrics != nil {
-		n.o.Metrics.SettleFailed(action, reason)
-	}
 }

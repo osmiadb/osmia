@@ -395,7 +395,7 @@ func (p *planner) schedEmitOp(rng *rand.Rand, tn string, keep bool, vis func(*ra
 // cancelKeptOp returns a batch with the tenant ID tn, or with none, that
 // cancels the event of a receipt that the client kept.
 func (p *planner) cancelKeptOp(tn string) txOp {
-	steps := p.markedIn(tn, []Step{{SQL: "CANCEL $p1", Params: []Value{NullValue()}}})
+	steps := p.markedIn(tn, []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{NullValue()}}})
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: steps, sched: &schedFill{cancel: &paramPlace{}}}
 }
 
@@ -416,7 +416,7 @@ func (p *planner) emitCancelOp(rng *rand.Rand, tn string, vis visibility) txOp {
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(r)}}, marker}, false
+		return []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(r)}}, marker}, false
 	}}
 }
 
@@ -465,7 +465,7 @@ func (p *planner) renameOp(rng *rand.Rand, tn string) txOp {
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(r)}}, steps[1], marker}, false
+		return []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(r)}}, steps[1], marker}, false
 	}}
 }
 
@@ -486,7 +486,7 @@ func (p *planner) readCancelOp(tn string) txOp {
 		if !ok {
 			return nil, true
 		}
-		return []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(r)}}, marker}, false
+		return []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(r)}}, marker}, false
 	}}
 }
 

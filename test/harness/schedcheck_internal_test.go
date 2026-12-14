@@ -98,7 +98,7 @@ func goodScheduledHistory(t *testing.T) *streamHistory {
 	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitStep(evNamed, " VISIBLE AFTER $p3 NAMED $p4", afterValue(time.Hour), StringValue(schedName)))
 	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitStep(evShort, " VISIBLE AFTER $p3", afterValue(50*time.Millisecond)))
 	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitStep(evCanceled, " VISIBLE AFTER $p3", afterValue(time.Hour)))
-	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "CANCEL $p1", Params: []Value{StringValue(receiptOf(t, evCanceled))}})
+	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(receiptOf(t, evCanceled))}})
 	ignored := schedEventOf(tenantA, 9, 14, 0, 0, schedName)
 	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitStep(ignored, " VISIBLE AFTER $p3 NAMED $p4 ON CONFLICT IGNORE", afterValue(time.Hour), StringValue(schedName)))
 	h.addOp(MethodQuery, tenantA, OK, &Response{Results: []StepResult{scheduledResult(t, evNamed)}}, Step{SQL: scheduledRead})
@@ -169,20 +169,20 @@ func TestScheduledChecksReportACancelOfAnInvalidReceipt(t *testing.T) {
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e12.0, which became visible at LSN 3")
 
 	h = goodScheduledHistory(t)
-	again := h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "CANCEL $p1", Params: []Value{StringValue(receiptOf(t, evCanceled))}})
+	again := h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(receiptOf(t, evCanceled))}})
 	h.commits = append(h.commits, streamCommit{op: again, shard: shardA, leader: 90000})
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e13.0, which the CANCEL of operation 3 canceled at LSN 5")
 
 	h = goodScheduledHistory(t)
 	h.commits[4].more = []logentry.Mutation{purgeRange(t, schedID, tenantA)}
 	h.ops[opSchedCancel].Request.Steps = []Step{{SQL: "PURGE TENANT"}}
-	h.ops[opSchedIgnored].Request.Steps = []Step{{SQL: "CANCEL $p1", Params: []Value{StringValue(receiptOf(t, evNamed))}}}
+	h.ops[opSchedIgnored].Request.Steps = []Step{{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(receiptOf(t, evNamed))}}}
 	h.ops[opSchedReadScheduled].Response = &Response{Results: []StepResult{scheduledResult(t)}}
 	h.ops[opSchedReadVisible].Response = &Response{Results: []StepResult{readResult()}}
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 0 of the event e11.0, which the committed entry at LSN 5 deleted")
 
 	h = goodScheduledHistory(t)
-	h.ops[opSchedPast].Request.Steps = append(h.ops[opSchedPast].Request.Steps, Step{SQL: "CANCEL $p1", Params: []Value{StringValue(receiptOf(t, evPast))}})
+	h.ops[opSchedPast].Request.Steps = append(h.ops[opSchedPast].Request.Steps, Step{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(receiptOf(t, evPast))}})
 	wantStreamViolation(t, h.check(), "EV-5", "has the CANCEL 1 of the event e18.0, which is visible at its commit")
 }
 
@@ -234,7 +234,7 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 	// A CANCEL of the short event starts after its commit, at LSN 2, and
 	// fails: the event became visible at LSN 3, before the commit of the
 	// CANCEL.
-	lost := h.addOp(MethodExecuteTx, tenantA, Fail, nil, Step{SQL: "CANCEL $p1", Params: []Value{StringValue(receiptOf(t, evShort))}})
+	lost := h.addOp(MethodExecuteTx, tenantA, Fail, nil, Step{SQL: "CANCEL ON " + schedStream + " RECEIPT $p1", Params: []Value{StringValue(receiptOf(t, evShort))}})
 	h.ops[lost].Reason, h.ops[lost].Invoked, h.ops[lost].Ended = "RECEIPT_INVALID", 3, 4
 	// An EMIT of the name of the first EMIT of another worker overlaps it,
 	// and fails.

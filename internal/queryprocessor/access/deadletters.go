@@ -30,11 +30,13 @@ import (
 // an event that moves to the DLQ in that range, or leaves it, conflicts with
 // the read, and a change outside the range does not.
 
-// The values of the column dead_letter_reason.
-const (
-	deadLetterMaxDeliver = "MAX_DELIVER"
-	deadLetterTerm       = "TERM"
-)
+// deadLetterReasons holds the value of the column dead_letter_reason of each
+// reason of a move to the DLQ.
+var deadLetterReasons = map[keyspace.DeadLetterReason]string{
+	keyspace.DeadLetterMaxDeliver: "MAX_DELIVER",
+	keyspace.DeadLetterTerm:       "TERM",
+	keyspace.DeadLetterMaxDefer:   "MAX_DEFER",
+}
 
 // ScanDeadLetters calls fn with the values of each event in the DLQ of the
 // Consumer d, through the source src: of the tenant kt, or of every tenant,
@@ -268,9 +270,9 @@ func (r *deadLetterReader) values() ([]types.Value, error) {
 	if !ok {
 		return nil, fmt.Errorf("the event %d moved to the DLQ at %d microseconds, outside the range of TIMESTAMP", e.Seq, r.at)
 	}
-	reason := deadLetterTerm
-	if r.d.Reason == keyspace.DeadLetterMaxDeliver {
-		reason = deadLetterMaxDeliver
+	reason, ok := deadLetterReasons[r.d.Reason]
+	if !ok {
+		return nil, fmt.Errorf("the event %d moved to the DLQ with the reason %d, which has no name", e.Seq, r.d.Reason)
 	}
 	return append(values,
 		types.TimestampValue(at),

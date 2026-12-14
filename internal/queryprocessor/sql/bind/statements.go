@@ -39,6 +39,7 @@ func (kindBinders) Emit(statements.Kind) bindFunc            { return typed((*bi
 func (kindBinders) Cancel(statements.Kind) bindFunc          { return typed((*binder).bindCancel) }
 func (kindBinders) Ack(statements.Kind) bindFunc             { return typed((*binder).bindSettle) }
 func (kindBinders) Nak(statements.Kind) bindFunc             { return typed((*binder).bindSettle) }
+func (kindBinders) Defer(statements.Kind) bindFunc           { return typed((*binder).bindSettle) }
 func (kindBinders) Term(statements.Kind) bindFunc            { return typed((*binder).bindSettle) }
 func (kindBinders) RedriveConsumer(statements.Kind) bindFunc { return typed((*binder).bindRedrive) }
 func (kindBinders) DeleteFromDeadLetters(statements.Kind) bindFunc {
@@ -90,3 +91,4 @@ func (kindBinders) AlterCluster(statements.Kind) bindFunc      { return unbuilt 
 func (kindBinders) Begin(statements.Kind) bindFunc             { return unbuilt }
 func (kindBinders) Commit(statements.Kind) bindFunc            { return unbuilt }
 func (kindBinders) Rollback(statements.Kind) bindFunc          { return unbuilt }
+func (kindBinders) ExtendOn(statements.Kind) bindFunc          { return unbuilt }

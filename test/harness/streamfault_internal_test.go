@@ -68,24 +68,18 @@ func (s *compactServer) receive() (*osmiav1.ConsumeResponse, error) {
 	return &osmiav1.ConsumeResponse{Message: &osmiav1.DeliveredMessage{Receipt: receipt, EventId: ev}}, nil
 }
 
-func (s *compactServer) settle(_ context.Context, req *osmiav1.SettleRequest) (*osmiav1.SettleResponse, error) {
-	out := &osmiav1.SettleResponse{}
-	for _, a := range req.GetActions() {
-		d, ok := s.inProcess[a.GetReceipt()]
-		delete(s.inProcess, a.GetReceipt())
-		reason := ""
-		switch {
-		case !ok:
-			reason = reasons.ReceiptInvalid.Reason()
-		case s.late[d.n]:
-			reason = reasons.ReceiptInvalid.Reason()
-			s.pending = append([]string{d.event}, s.pending...)
-		default:
-			s.acked = append(s.acked, d.event)
-		}
-		out.Results = append(out.Results, &osmiav1.SettleResult{Receipt: a.GetReceipt(), ErrorReason: reason})
+func (s *compactServer) settle(_ context.Context, a Settlement) (settleAnswer, error) {
+	d, ok := s.inProcess[a.Receipt]
+	delete(s.inProcess, a.Receipt)
+	switch {
+	case !ok:
+		return settleAnswer{outcome: OK, reason: reasons.ReceiptInvalid.Reason()}, nil
+	case s.late[d.n]:
+		s.pending = append([]string{d.event}, s.pending...)
+		return settleAnswer{outcome: OK, reason: reasons.ReceiptInvalid.Reason()}, nil
 	}
-	return out, nil
+	s.acked = append(s.acked, d.event)
+	return settleAnswer{outcome: OK}, nil
 }
 
 func (s *compactServer) close() { s.closed = true }

@@ -251,6 +251,9 @@ func notSendable(kind statements.Kind, rpc statements.Rpc) error {
 		can = append(can, r.Text())
 	}
 	why := "; the server runs no statement of the class: the statements of one " + statements.RpcExecuteTx.Text() + " or " + statements.RpcTransaction.Text() + " are one transaction"
+	if class == statements.ExtendOn.Class() {
+		why = "; the server runs no statement of the class: send the extension of one lease with the RPC Extend, outside a transaction"
+	}
 	if len(can) > 0 {
 		why = "; send it with " + strings.Join(can, ", or ")
 	}

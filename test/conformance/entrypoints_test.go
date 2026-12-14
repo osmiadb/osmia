@@ -31,7 +31,7 @@ func TestSameFailureOnEveryEntryPoint(t *testing.T) {
 			// outcomes over the entry points.
 			got := []outcome{
 				cl.executeTx(t, &osmiav1.ExecuteTxRequest{}),
-				cl.settle(t, &osmiav1.SettleRequest{}),
+				cl.extend(t, &osmiav1.ExtendRequest{}),
 				cl.control(t, &osmiav1.ControlRequest{}),
 			}
 			for _, o := range got {

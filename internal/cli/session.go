@@ -49,7 +49,8 @@ type pagerFunc func(hasNext, hasPrev bool) (pagerAction, error)
 // transaction, it sends each statement with the RPC of its class: a query
 // with Query, DDL and authentication with ExecuteCatalogTx, START JOB with
 // StartJob, job control with ControlJob, operational control with Control,
-// and every other statement with ExecuteTx, each as its own transaction.
+// EXTEND ON with Extend, and every other statement with ExecuteTx, each as
+// its own transaction. A transaction does not take EXTEND ON.
 //
 // BEGIN [READ ONLY] [FOR TENANT <type> '<id>'] opens a Transaction stream at
 // once, and the statements up to COMMIT or ROLLBACK go through it. Its
@@ -250,8 +251,19 @@ func (s *session) run(ctx context.Context, sql string) error {
 	if err == nil && s.opts.tenant != nil && crossTenant(parsed.Statement) {
 		return s.fail(errors.New("a CROSS TENANT query reads every tenant; run it without --tenant"))
 	}
+	var x *syntax.ExtendOn
+	extend := false
+	if err == nil {
+		x, extend = parsed.Statement.(*syntax.ExtendOn)
+	}
 	if s.inTx() {
+		if extend {
+			return s.fail(errors.New("EXTEND ON: INVALID_REQUEST: a transaction does not take EXTEND ON, which extends one lease with the RPC Extend; run it outside the transaction"))
+		}
 		return s.runInTx(ctx, sql)
+	}
+	if extend {
+		return s.extend(ctx, x)
 	}
 	if err != nil {
 		pageSize, pageToken, _ := s.pageFor(sql)
@@ -293,6 +305,30 @@ func (s *session) run(ctx context.Context, sql string) error {
 	}
 	pageSize, pageToken, _ := s.pageFor(sql)
 	return s.execute(ctx, sql, pageSize, pageToken)
+}
+
+// extend sends EXTEND ON x with Extend, with the tenant of --tenant. It takes
+// no page token.
+func (s *session) extend(ctx context.Context, x *syntax.ExtendOn) error {
+	if s.hasPageToken {
+		s.pageToken = ""
+		s.hasPageToken = false
+		return s.fail(errors.New("--page-token can be used only with SELECT or EXPLAIN SELECT"))
+	}
+	target := x.Target.Name.Name
+	if x.Target.Schema != nil {
+		target = x.Target.Schema.Name + "." + target
+	}
+	req := &osmiav1.ExtendRequest{Tenant: s.opts.tenant, Receipt: x.Receipt}
+	if x.Scheduled {
+		req.Target = &osmiav1.ExtendRequest_Scheduled{Scheduled: target}
+	} else {
+		req.Target = &osmiav1.ExtendRequest_Delivery{Delivery: target}
+	}
+	if _, err := s.db.Extend(ctx, req); err != nil {
+		return &statementError{err: rpcError("", err)}
+	}
+	return s.out.done("EXTEND")
 }
 
 // runAborted runs the statement tc, of which ok says whether it is BEGIN,

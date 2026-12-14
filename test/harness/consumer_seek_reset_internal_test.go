@@ -121,8 +121,8 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 	if reason := reasonOfErr(t, err); reason != reasons.ReceiptInvalid.Reason() {
 		t.Errorf("the transaction that applies the delivery from before the SEEK ended with %v, want RECEIPT_INVALID", err)
 	}
-	if reason := settleOne(ctx, t, c, held.GetReceipt()); reason != reasons.ReceiptInvalid.Reason() {
-		t.Errorf("the Settle of the ACK of the delivery from before the SEEK answered the reason %q, want RECEIPT_INVALID", reason)
+	if reason := settleOne(ctx, t, c, resetConsumer, held); reason != reasons.ReceiptInvalid.Reason() {
+		t.Errorf("the lone ACK of the delivery from before the SEEK answered the reason %q, want RECEIPT_INVALID", reason)
 	}
 
 	for _, tn := range []string{resetTenant, resetOther} {
@@ -182,7 +182,7 @@ func runResetWorker(ctx context.Context, c *serverClient, w int, stop *atomic.Bo
 func applySteps(msg *osmiav1.DeliveredMessage, app string) []Step {
 	return []Step{
 		{SQL: "INSERT INTO " + resetTable + " (k) VALUES ($p1)", Params: []Value{StringValue(string(msg.GetPayload()) + "/" + app)}},
-		{SQL: "ACK $p1", Params: []Value{StringValue(msg.GetReceipt())}},
+		{SQL: "ACK ON " + resetConsumer + " $p1", Params: []Value{StringValue(msg.GetReceipt())}},
 	}
 }
 
@@ -228,19 +228,12 @@ func mustExec(ctx context.Context, t *testing.T, c *serverClient, tn string, ste
 	}
 }
 
-// settleOne sends Settle with the ACK of receipt, and returns the reason of
-// the failure of the action.
-func settleOne(ctx context.Context, t *testing.T, c *serverClient, receipt string) string {
+// settleOne sends the ACK of the receipt of the delivery msg of the
+// Consumer consumer in a batch of its own, and returns the reason of its
+// failure, or "" when it took effect.
+func settleOne(ctx context.Context, t *testing.T, c *serverClient, consumer string, msg *osmiav1.DeliveredMessage) string {
 	t.Helper()
-	actions, err := protoSettleActions([]Settlement{{Receipt: receipt, Action: SettleAck}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := c.db.Settle(ctx, &osmiav1.SettleRequest{Actions: actions})
-	if err != nil || len(res.GetResults()) != 1 {
-		t.Fatalf("Settle answered %v with %d results", err, len(res.GetResults()))
-	}
-	return res.GetResults()[0].GetErrorReason()
+	return reasonOfErr(t, sendSettlement(ctx, c.db, Settlement{Receipt: msg.GetReceipt(), Action: SettleAck, Target: consumer, Tenant: deliveryTenant(msg)}))
 }
 
 // reasonOfErr returns the reason of the error err of the server, or "" for

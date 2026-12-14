@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"maps"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -123,42 +125,59 @@ type Emit struct {
 	IgnoreConflict bool              `json:"ignore_conflict,omitempty"`
 }
 
-// The actions of a settlement of a delivery, of a settlement statement of a
-// batch and of an action of Settle.
+// The actions of a settlement of a delivery: of a settlement statement of a
+// batch, of a settlement that a worker sends in a batch of its own, and of
+// an extension that it sends with Extend.
 const (
 	SettleAck    = "ack"
 	SettleNak    = "nak"
 	SettleTerm   = "term"
+	SettleDefer  = "defer"
 	SettleExtend = "extend"
 )
 
-// Settlement is a settlement statement of a batch, or an action of Settle:
-// the action Action on the delivery of the receipt Receipt. DelayMicros is
-// the DELAY of a NAK in microseconds, or nil for none.
+// Settlement is a settlement statement of a batch, or a settlement or an
+// extension that a worker sends on its own: the action Action on the
+// delivery of the receipt Receipt of the Consumer or the Queue Target.
+// DelayMicros is the DELAY of a NAK or a DEFER in microseconds, or nil for
+// none, which a DEFER takes as 0. Tenant
+// is the tenant ref (tenantRef) of the delivery of a settlement that a
+// worker sends on its own, which names the partition of its request.
 type Settlement struct {
 	Receipt     string `json:"receipt"`
 	Action      string `json:"action"`
+	Target      string `json:"target"`
 	DelayMicros *int64 `json:"delay_micros,omitempty"`
+	Tenant      string `json:"tenant,omitempty"`
 }
 
 // settlementSteps returns the statements that settle the deliveries of
-// settlements in a batch: ACK, NAK, and TERM. Only these go in a batch.
+// settlements in a batch: ACK, NAK, DEFER, and TERM ON their targets. Only
+// these go in a batch.
 func settlementSteps(settlements []Settlement) ([]*osmiav1.SqlStep, error) {
 	out := make([]*osmiav1.SqlStep, len(settlements))
 	for i, s := range settlements {
 		receipt := &osmiav1.Value{Kind: &osmiav1.Value_StringValue{StringValue: s.Receipt}}
 		step := &osmiav1.SqlStep{Params: map[string]*osmiav1.Value{"receipt": receipt}}
+		on := " ON " + s.Target + " $receipt"
 		switch s.Action {
 		case SettleAck:
-			step.Sql = "ACK $receipt"
+			step.Sql = "ACK" + on
 		case SettleNak:
-			step.Sql = "NAK $receipt"
+			step.Sql = "NAK" + on
 			if d := protoDelay(s.DelayMicros); d != nil {
 				step.Sql += " DELAY $delay"
 				step.Params["delay"] = &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: d}}
 			}
+		case SettleDefer:
+			step.Sql = "DEFER" + on + " DELAY $delay"
+			d := protoDelay(s.DelayMicros)
+			if d == nil {
+				d = durationpb.New(0)
+			}
+			step.Params["delay"] = &osmiav1.Value{Kind: &osmiav1.Value_IntervalValue{IntervalValue: d}}
 		case SettleTerm:
-			step.Sql = "TERM $receipt"
+			step.Sql = "TERM" + on
 		default:
 			return nil, fmt.Errorf("a settlement of a batch has the action %q, which a batch does not take", s.Action)
 		}
@@ -167,26 +186,30 @@ func settlementSteps(settlements []Settlement) ([]*osmiav1.SqlStep, error) {
 	return out, nil
 }
 
-// protoSettleActions returns the actions of Settle of actions.
-func protoSettleActions(actions []Settlement) ([]*osmiav1.SettleAction, error) {
-	out := make([]*osmiav1.SettleAction, len(actions))
-	for i, s := range actions {
-		m := &osmiav1.SettleAction{Receipt: s.Receipt}
-		switch s.Action {
-		case SettleAck:
-			m.Action = &osmiav1.SettleAction_Ack{Ack: &osmiav1.Ack{}}
-		case SettleNak:
-			m.Action = &osmiav1.SettleAction_Nak{Nak: &osmiav1.Nak{Delay: protoDelay(s.DelayMicros)}}
-		case SettleTerm:
-			m.Action = &osmiav1.SettleAction_Term{Term: &osmiav1.Term{}}
-		case SettleExtend:
-			m.Action = &osmiav1.SettleAction_Extend{Extend: &osmiav1.Extend{}}
-		default:
-			return nil, fmt.Errorf("an action of Settle has the action %q, which the harness does not send", s.Action)
-		}
-		out[i] = m
+// sendSettlement sends the settlement or the extension s on its own: an
+// ACK, a NAK, a DEFER, or a TERM in a batch of the tenant of s, and an extension with
+// Extend. It returns the error of the request.
+func sendSettlement(ctx context.Context, db osmiav1connect.DatabaseServiceClient, s Settlement) error {
+	if s.Action == SettleExtend {
+		_, err := db.Extend(ctx, &osmiav1.ExtendRequest{Tenant: requestTenant(s.Tenant), Receipt: s.Receipt, Target: &osmiav1.ExtendRequest_Delivery{Delivery: s.Target}})
+		return err
 	}
-	return out, nil
+	steps, err := settlementSteps([]Settlement{s})
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecuteTx(ctx, &osmiav1.ExecuteTxRequest{Tenant: requestTenant(s.Tenant), Steps: steps})
+	return err
+}
+
+// deliveryTenant returns the tenant ref of the delivery msg, or "" for an
+// event with no tenant.
+func deliveryTenant(msg *osmiav1.DeliveredMessage) string {
+	tn := msg.GetTenant()
+	if tn == nil {
+		return ""
+	}
+	return tn.GetType() + tenantRefSep + tn.GetId()
 }
 
 // protoDelay returns the DELAY of a NAK of micros microseconds, or nil for

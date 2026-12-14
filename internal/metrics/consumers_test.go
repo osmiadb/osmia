@@ -15,9 +15,8 @@ import (
 // has a series of each metric, a series of osmia_consumer_inflight_events
 // for each shard, and a series of each action and each reason of its
 // counters. A Consumer with no waiting event has no series of
-// osmia_consumer_oldest_pending_age_seconds. osmia_settle_failures_total
-// counts each failed action. When the Consumers cannot give their numbers,
-// /metrics answers 500.
+// osmia_consumer_oldest_pending_age_seconds. When the Consumers cannot give
+// their numbers, /metrics answers 500.
 func TestTheMetricsOfTheConsumersReadTheConsumers(t *testing.T) {
 	r, err := NewRegistry(func() uint64 { return 0 }, 0)
 	if err != nil {
@@ -40,8 +39,6 @@ func TestTheMetricsOfTheConsumersReadTheConsumers(t *testing.T) {
 	}
 	var readErr error
 	r.ObserveConsumers(func() ([]Consumer, error) { return consumers, readErr })
-	r.SettleFailed("ACK", "RECEIPT_INVALID")
-	r.SettleFailed("ACK", "RECEIPT_INVALID")
 	for _, want := range []string{
 		series("osmia_consumer_workers", "w", "") + " 2",
 		series("osmia_consumer_lag_events", "w", "") + " 3",
@@ -63,7 +60,6 @@ func TestTheMetricsOfTheConsumersReadTheConsumers(t *testing.T) {
 		series("osmia_consumer_dead_letter_dropped_events_total", "w", "") + " 15",
 		series("osmia_consumer_redriven_events_total", "w", "") + " 16",
 		series("osmia_consumer_workers", "idle", "") + " 0",
-		`osmia_settle_failures_total{action="ACK",reason="RECEIPT_INVALID"} 2`,
 	} {
 		name := want[:strings.LastIndex(want, " ")]
 		if got := scrapeLine(t, r, name); got != want {
@@ -78,5 +74,26 @@ func TestTheMetricsOfTheConsumersReadTheConsumers(t *testing.T) {
 	r.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("GET /metrics with Consumers that give no numbers = %d, want 500", rec.Code)
+	}
+}
+
+// osmia_consume_streams_active is 0 before the server observes its Consume
+// streams, and then reads their number at each scrape.
+func TestTheGaugeOfTheConsumeStreamsReadsTheirNumber(t *testing.T) {
+	r, err := NewRegistry(func() uint64 { return 0 }, 0)
+	if err != nil {
+		t.Fatalf("NewRegistry: %v", err)
+	}
+	if got, want := scrapeLine(t, r, "osmia_consume_streams_active"), "osmia_consume_streams_active 0"; got != want {
+		t.Errorf("before the server observes its streams, /metrics has %q, want %q", got, want)
+	}
+	open := 3
+	r.ObserveConsumeStreams(func() int { return open })
+	if got, want := scrapeLine(t, r, "osmia_consume_streams_active"), "osmia_consume_streams_active 3"; got != want {
+		t.Errorf("/metrics has %q, want %q", got, want)
+	}
+	open = 1
+	if got, want := scrapeLine(t, r, "osmia_consume_streams_active"), "osmia_consume_streams_active 1"; got != want {
+		t.Errorf("after two streams ended, /metrics has %q, want %q", got, want)
 	}
 }

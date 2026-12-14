@@ -154,20 +154,19 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 			if o := cl.getServerInfo(t); o.code != 0 {
 				t.Errorf("GetServerInfo with an Authorization header = %v, want a response", o)
 			}
+			cl.execDDL(t, sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
 			txRes, txErr := cl.rawTx(t.Context(), &osmiav1.ExecuteTxRequest{
 				IdempotencyKey: markerIdempotencyKey,
 				Steps: []*osmiav1.SqlStep{
 					{Sql: sql, Params: paramsOf(params...)},
 					sqlStep("EMIT INTO orders TYPE 'order_created' ORDERING KEY $p1 HEADERS MAP['source' => $p2] PAYLOAD $p3 VISIBLE AFTER INTERVAL '1 minute' NAMED $p4",
 						stringValue(markerOrderingKey), stringValue(markerHeaderValue), bytesValue([]byte(markerPayload)...), stringValue(markerEventName)),
-					sqlStep("ACK $p1", stringValue(markerReceipt)),
+					sqlStep("ACK ON w $p1", stringValue(markerReceipt)),
 				},
 			})
 			jobRes, jobErr := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: "START JOB DELETE FROM public.users WHERE email = $p1", Params: paramsOf(params[0])})
 			jobControlRes, jobControlErr := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: "PAUSE JOB $p1", Params: paramsOf(params[0])})
-			settleRes, settleErr := cl.db.Settle(t.Context(), &osmiav1.SettleRequest{
-				Actions: []*osmiav1.SettleAction{{Receipt: markerReceipt, Action: &osmiav1.SettleAction_Ack{Ack: &osmiav1.Ack{}}}},
-			})
+			extendRes, extendErr := cl.db.Extend(t.Context(), &osmiav1.ExtendRequest{Receipt: markerReceipt, Target: &osmiav1.ExtendRequest_Delivery{Delivery: "w"}})
 			controlRes, controlErr := cl.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: sql, Params: paramsOf(params...)})
 			bad := secretsClient(t, s, c.entryPoint, header, secretsMalformedBodies[c.entryPoint])
 			infoRes, infoErr := bad.db.GetServerInfo(t.Context(), &osmiav1.GetServerInfoRequest{})
@@ -182,10 +181,10 @@ func TestSecretsAndDataValuesStayOutOfErrorsAndLogs(t *testing.T) {
 					t.Errorf("%v, want an error", o)
 				}
 			}
-			// Settle gives each action its own result: the marker is no
-			// receipt, so its action fails with a reason and no message.
-			if o := secretsCall(t, "Settle", settleRes, settleErr); o.code != 0 || len(settleRes.GetResults()) != 1 || settleRes.GetResults()[0].GetErrorReason() != "RECEIPT_INVALID" {
-				t.Errorf("Settle of a marker = %v, want the result RECEIPT_INVALID", o)
+			// The marker is no receipt, so Extend fails with
+			// RECEIPT_INVALID, and its message holds no part of the marker.
+			if o := secretsCall(t, "Extend", extendRes, extendErr); o.reason != "RECEIPT_INVALID" {
+				t.Errorf("Extend of a marker = %v, want RECEIPT_INVALID", o)
 			}
 
 			if code := s.stop(t); code != 0 {

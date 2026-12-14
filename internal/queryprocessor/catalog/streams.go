@@ -216,6 +216,22 @@ type EventSchema struct {
 // HasTenant reports whether the events have a TENANT KEY column.
 func (e *EventSchema) HasTenant() bool { return e.TenantColumn != 0 }
 
+// TakesTenant reports whether a request in the tenant of the tenant type
+// typeID, or in no tenant when has is false, is in the partition of the
+// events of e: a tenant of the tenant type of e with TENANT KEY, no tenant
+// for events with columns and no TENANT KEY, and any tenant or none for
+// events with no column, which take the tenant of the transaction that
+// emits them.
+func (e *EventSchema) TakesTenant(has bool, typeID ObjectID) bool {
+	switch {
+	case e.HasTenant():
+		return has && typeID == e.TenantType
+	case len(e.Columns) > 0:
+		return !has
+	}
+	return true
+}
+
 // ColumnIndex returns the position of the column id in e.Columns. found is
 // false when e has no such column.
 func (e *EventSchema) ColumnIndex(id ColumnID) (i int, found bool) {

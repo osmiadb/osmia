@@ -201,7 +201,7 @@ func mapKeys(m map[string]string) func(func(string) bool) {
 // /metrics gives the state of each Consumer with the words of
 // system.consumer_stats, the events in process of each shard apart, and the
 // counters of its deliveries, settlements, expiries, and moves to the DLQ.
-// osmia_settle_failures_total counts the actions of Settle that failed. A
+// osmia_consume_streams_active counts the open streams of Consume. A
 // worker that disconnects leaves its deliveries in process until their
 // ack_wait passes, which the counter of the expiries counts. The unmatched
 // events of a 'WORKQUEUE' Stream are those that match no Consumer.
@@ -209,14 +209,12 @@ func TestMetricsOfConsumers(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the metrics do not depend on the send mode"), func(t *testing.T, c combination) {
 		f := newConsumerFixture(t, c)
-		if got := f.g.settleReasons(t, ackAction(f.n1.GetReceipt()+"x"), termAction(f.a1.GetReceipt()+"x", "")); !slices.Equal(got, []string{"RECEIPT_INVALID", "RECEIPT_INVALID"}) {
-			t.Fatalf("Settle of receipts of no delivery = %v, want RECEIPT_INVALID", got)
-		}
 		w := map[string]string{"schema_name": "public", "consumer_name": "w"}
-		// A Settle answers when its entry commits, and /metrics shows the
-		// state that the shard applied, which can be behind it. A Query
+		// A settlement answers when its entry commits, and /metrics shows
+		// the state that the shard applied, which can be behind it. A Query
 		// reads everything that committed before it starts, so after a
-		// Query of every tenant, /metrics shows the Settles of the fixture.
+		// Query of every tenant, /metrics shows the settlements of the
+		// fixture.
 		f.cl.queryNotRecorded(t, "", "SELECT dead_letter_count FROM system.consumer_stats")
 		families := endpointsScrape(t, f.s)
 		for name, want := range map[string]map[string]float64{
@@ -249,8 +247,8 @@ func TestMetricsOfConsumers(t *testing.T) {
 		if inflight != 3 {
 			t.Errorf("the series of osmia_consumer_inflight_events of public.w sum to %v, want 3", inflight)
 		}
-		if got := consumerSeries(families, "osmia_settle_failures_total", nil); got["action=ACK;reason=RECEIPT_INVALID;"] != 1 || got["action=TERM;reason=RECEIPT_INVALID;"] != 1 {
-			t.Errorf("osmia_settle_failures_total = %v, want 1 for ACK and for TERM with RECEIPT_INVALID", got)
+		if got := consumerSeries(families, "osmia_consume_streams_active", nil); !mapsEqual(got, map[string]float64{"": 1}) {
+			t.Errorf("osmia_consume_streams_active = %v, want the one stream of the fixture", got)
 		}
 		wq := map[string]string{"schema_name": "public", "stream_name": "wq"}
 		if got := consumerSeries(families, "osmia_stream_unmatched_events", wq); !mapsEqual(got, map[string]float64{"": 2}) {

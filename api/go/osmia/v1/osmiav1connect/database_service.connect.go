@@ -33,8 +33,8 @@ const (
 	DatabaseServiceTransactionProcedure = "/osmia.v1.DatabaseService/Transaction"
 	// DatabaseServiceConsumeProcedure is the procedure name of the DatabaseService's Consume RPC.
 	DatabaseServiceConsumeProcedure = "/osmia.v1.DatabaseService/Consume"
-	// DatabaseServiceSettleProcedure is the procedure name of the DatabaseService's Settle RPC.
-	DatabaseServiceSettleProcedure = "/osmia.v1.DatabaseService/Settle"
+	// DatabaseServiceExtendProcedure is the procedure name of the DatabaseService's Extend RPC.
+	DatabaseServiceExtendProcedure = "/osmia.v1.DatabaseService/Extend"
 	// DatabaseServiceControlProcedure is the procedure name of the DatabaseService's Control RPC.
 	DatabaseServiceControlProcedure = "/osmia.v1.DatabaseService/Control"
 	// DatabaseServiceExecuteCatalogTxProcedure is the procedure name of the DatabaseService's
@@ -78,11 +78,11 @@ var (
 			Procedure:  DatabaseServiceConsumeProcedure,
 		}
 	})
-	databaseServiceSettleSpec = sync.OnceValue(func() connect.Spec {
+	databaseServiceExtendSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
-			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("Settle"),
-			Procedure:  DatabaseServiceSettleProcedure,
+			Schema:     v1.File_osmia_v1_database_service_proto.Services().ByName("DatabaseService").Methods().ByName("Extend"),
+			Procedure:  DatabaseServiceExtendProcedure,
 		}
 	})
 	databaseServiceControlSpec = sync.OnceValue(func() connect.Spec {
@@ -132,8 +132,8 @@ type DatabaseServiceClient interface {
 	Transaction(context.Context) (DatabaseServiceTransactionClientStream, error)
 	// Consumer subscription. Delivery is a pull with credits, and it has backpressure.
 	Consume(context.Context) (DatabaseServiceConsumeClientStream, error)
-	// Settlement outside a transaction. It sends one or more Ack, Nak, Term, Cancel, or Extend actions.
-	Settle(context.Context, *v1.SettleRequest) (*v1.SettleResponse, error)
+	// Lease extension outside a transaction. It extends one lease of one partition: a delivery or a scheduled event.
+	Extend(context.Context, *v1.ExtendRequest) (*v1.ExtendResponse, error)
 	// Statement for operational control. It is not a transaction. It sends exactly one statement.
 	Control(context.Context, *v1.ControlRequest) (*v1.ControlResponse, error)
 	// Catalog transaction. It commits DDL and statements of authentication atomically on the Meta Shard.
@@ -255,8 +255,8 @@ type DatabaseServiceHandler interface {
 	Transaction(context.Context, DatabaseServiceTransactionServerStream) error
 	// Consumer subscription. Delivery is a pull with credits, and it has backpressure.
 	Consume(context.Context, DatabaseServiceConsumeServerStream) error
-	// Settlement outside a transaction. It sends one or more Ack, Nak, Term, Cancel, or Extend actions.
-	Settle(context.Context, *v1.SettleRequest) (*v1.SettleResponse, error)
+	// Lease extension outside a transaction. It extends one lease of one partition: a delivery or a scheduled event.
+	Extend(context.Context, *v1.ExtendRequest) (*v1.ExtendResponse, error)
 	// Statement for operational control. It is not a transaction. It sends exactly one statement.
 	Control(context.Context, *v1.ControlRequest) (*v1.ControlResponse, error)
 	// Catalog transaction. It commits DDL and statements of authentication atomically on the Meta Shard.
@@ -278,7 +278,7 @@ func RegisterDatabaseServiceHandler(server *connect.Server, svc DatabaseServiceH
 		connect.Method{Spec: databaseServiceExecuteTxSpec(), Handler: adapter.executeTx},
 		connect.Method{Spec: databaseServiceTransactionSpec(), Handler: adapter.transaction},
 		connect.Method{Spec: databaseServiceConsumeSpec(), Handler: adapter.consume},
-		connect.Method{Spec: databaseServiceSettleSpec(), Handler: adapter.settle},
+		connect.Method{Spec: databaseServiceExtendSpec(), Handler: adapter.extend},
 		connect.Method{Spec: databaseServiceControlSpec(), Handler: adapter.control},
 		connect.Method{Spec: databaseServiceExecuteCatalogTxSpec(), Handler: adapter.executeCatalogTx},
 		connect.Method{Spec: databaseServiceStartJobSpec(), Handler: adapter.startJob},
@@ -370,8 +370,8 @@ func (UnimplementedDatabaseServiceHandler) Consume(context.Context, DatabaseServ
 	return connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.Consume is not implemented")
 }
 
-func (UnimplementedDatabaseServiceHandler) Settle(context.Context, *v1.SettleRequest) (*v1.SettleResponse, error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.Settle is not implemented")
+func (UnimplementedDatabaseServiceHandler) Extend(context.Context, *v1.ExtendRequest) (*v1.ExtendResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "osmia.v1.DatabaseService.Extend is not implemented")
 }
 
 func (UnimplementedDatabaseServiceHandler) Control(context.Context, *v1.ControlRequest) (*v1.ControlResponse, error) {
@@ -430,9 +430,9 @@ func (c *databaseServiceClient) Consume(ctx context.Context) (DatabaseServiceCon
 	return DatabaseServiceConsumeClientStream{stream: stream}, nil
 }
 
-func (c *databaseServiceClient) Settle(ctx context.Context, req *v1.SettleRequest) (*v1.SettleResponse, error) {
-	var res v1.SettleResponse
-	if err := c.client.CallUnary(ctx, databaseServiceSettleSpec(), req, &res); err != nil {
+func (c *databaseServiceClient) Extend(ctx context.Context, req *v1.ExtendRequest) (*v1.ExtendResponse, error) {
+	var res v1.ExtendResponse
+	if err := c.client.CallUnary(ctx, databaseServiceExtendSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -508,12 +508,12 @@ func (h databaseServiceHandler) consume(ctx context.Context, _ connect.Spec, str
 	return h.svc.Consume(ctx, DatabaseServiceConsumeServerStream{stream: stream})
 }
 
-func (h databaseServiceHandler) settle(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-	var req v1.SettleRequest
+func (h databaseServiceHandler) extend(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ExtendRequest
 	if err := stream.Receive(&req); err != nil {
 		return err
 	}
-	res, err := h.svc.Settle(ctx, &req)
+	res, err := h.svc.Extend(ctx, &req)
 	if err != nil {
 		return err
 	}

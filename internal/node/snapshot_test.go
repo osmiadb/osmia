@@ -35,7 +35,7 @@ func TestAnInstallOnMetaResetsTheCatalogSyncAndTheConsumers(t *testing.T) {
 		if _, ok := n.syncer.deltasFor(before, after); !ok {
 			t.Fatalf("before the install, the CatalogSyncer has no changes from %d to %d", before, after)
 		}
-		w := n.consumers.attach(1<<40, 1, "public.ghost")
+		w := n.consumers.attach(1<<40, 1, "public.ghost", tenant.Key{})
 		defer w.Close()
 
 		v, err := n.meta.machine.Views().View()

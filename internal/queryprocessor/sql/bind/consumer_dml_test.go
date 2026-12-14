@@ -9,22 +9,64 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
-// bindSettleSQL binds sql on a catalog with the Stream ev and the table t.
-func bindSettleSQL(t *testing.T, sql string) (Bound, error) {
+// eventTargets is a catalog with the untyped Stream ev and its Consumer w,
+// the Queue q with TENANT KEY of the tenant type 9, the Queue g with a
+// column and no TENANT KEY, and the table t.
+type eventTargets struct {
+	objects map[catalog.ObjectID]catalog.Descriptor
+	names   map[string]catalog.ObjectID
+}
+
+func newEventTargets(t *testing.T) eventTargets {
+	t.Helper()
+	ev := catalog.NewStream(40)
+	ev.Consumers = []catalog.AttachedConsumer{{ID: 41, Namespace: catalog.PublicID, Schema: "public", Name: "w", Filter: "#"}}
+	col := catalog.Column{ID: 1, Name: "tn", Type: types.Of(types.String)}
+	q := &catalog.Queue{ID: 42, Schema: catalog.EventSchema{Columns: []catalog.Column{col}, TenantColumn: 1, TenantType: 9}}
+	g := &catalog.Queue{ID: 43, Schema: catalog.EventSchema{Columns: []catalog.Column{col}}}
+	return eventTargets{
+		objects: map[catalog.ObjectID]catalog.Descriptor{
+			40: ev, 41: &catalog.Consumer{ID: 41, Stream: 40, StreamSchema: "public", StreamName: "ev", Filter: "#"}, 42: q, 43: g, 7: items(t),
+		},
+		names: map[string]catalog.ObjectID{"ev": 40, "w": 41, "q": 42, "g": 43, "t": 7},
+	}
+}
+
+func (c eventTargets) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+	if ns == catalog.NoNamespace && name == catalog.PublicName {
+		return catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}, true, nil
+	}
+	id, ok := c.names[name]
+	if ns != catalog.PublicID || !ok {
+		return catalog.NameTarget{}, false, nil
+	}
+	return c.objects[id].Object(), true, nil
+}
+
+func (c eventTargets) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	d, ok := c.objects[id]
+	return d, ok, nil
+}
+
+// bindSettleSQL binds sql on the catalog of newEventTargets, in a
+// transaction of the tenant tn.
+func bindSettleSQL(t *testing.T, sql string, tn tenant.Key) (Bound, error) {
 	t.Helper()
 	p, perr := syntax.Parse(sql)
 	if perr != nil {
 		t.Fatalf("parse %q: %v", sql, perr)
 	}
-	c := streamAndTable{s: catalog.NewStream(40), t: items(t)}
-	return Bind(p, Catalog{Uses: c, Reads: c}, Request{})
+	c := newEventTargets(t)
+	return Bind(p, Catalog{Uses: c, Reads: c}, Request{Tenant: tn})
 }
 
-// ACK, NAK, and TERM bind their receipt and REASON as STRING, and DELAY as
-// INTERVAL. NULL binds in each place, and the statement checks it when it
-// runs. A subquery of an expression is a subquery of the statement.
+// ACK, NAK, DEFER, and TERM bind their target, their receipt and REASON as
+// STRING, and DELAY as INTERVAL. NULL binds in each place, and the
+// statement checks it when it runs. A subquery of an expression is a
+// subquery of the statement.
 func TestSettleBindsItsParts(t *testing.T) {
 	for _, c := range []struct {
 		sql           string
@@ -33,18 +75,20 @@ func TestSettleBindsItsParts(t *testing.T) {
 		delay, reason bool
 		subqueries    int
 	}{
-		{sql: "ACK 'r'", action: statements.Ack},
-		{sql: "ACK $p1", params: []types.Type{types.Of(types.String)}, action: statements.Ack},
-		{sql: "ACK NULL", action: statements.Ack},
-		{sql: "ACK (SELECT 'r')", action: statements.Ack, subqueries: 1},
-		{sql: "NAK 'r'", action: statements.Nak},
-		{sql: "NAK 'r' DELAY INTERVAL '10 minutes'", action: statements.Nak, delay: true},
-		{sql: "NAK 'r' DELAY $p1 REASON $p2", params: []types.Type{types.Of(types.Interval), types.Of(types.String)}, action: statements.Nak, delay: true, reason: true},
-		{sql: "NAK 'r' DELAY NULL REASON NULL", action: statements.Nak, delay: true, reason: true},
-		{sql: "TERM 'r' REASON 'invalid order'", action: statements.Term, reason: true},
-		{sql: "TERM 'r' REASON 'a' || 'b'", action: statements.Term, reason: true},
+		{sql: "ACK ON w 'r'", action: statements.Ack},
+		{sql: "ACK ON w $p1", params: []types.Type{types.Of(types.String)}, action: statements.Ack},
+		{sql: "ACK ON public.w NULL", action: statements.Ack},
+		{sql: "ACK ON w (SELECT 'r')", action: statements.Ack, subqueries: 1},
+		{sql: "NAK ON w 'r'", action: statements.Nak},
+		{sql: "NAK ON w 'r' DELAY INTERVAL '10 minutes'", action: statements.Nak, delay: true},
+		{sql: "NAK ON w 'r' DELAY $p1 REASON $p2", params: []types.Type{types.Of(types.Interval), types.Of(types.String)}, action: statements.Nak, delay: true, reason: true},
+		{sql: "NAK ON w 'r' DELAY NULL REASON NULL", action: statements.Nak, delay: true, reason: true},
+		{sql: "DEFER ON w 'r' DELAY INTERVAL '30 seconds'", action: statements.Defer, delay: true},
+		{sql: "DEFER ON w 'r' DELAY $p1 REASON 'rate limited'", params: []types.Type{types.Of(types.Interval)}, action: statements.Defer, delay: true, reason: true},
+		{sql: "TERM ON w 'r' REASON 'invalid order'", action: statements.Term, reason: true},
+		{sql: "TERM ON w 'r' REASON 'a' || 'b'", action: statements.Term, reason: true},
 	} {
-		b, err := bindSettleSQL(t, c.sql)
+		b, err := bindSettleSQL(t, c.sql, tenant.Key{})
 		if err != nil {
 			t.Errorf("%s: %v", c.sql, err)
 			continue
@@ -55,6 +99,8 @@ func TestSettleBindsItsParts(t *testing.T) {
 			t.Errorf("%s bound to %T, want *Settle", c.sql, b.Statement)
 		case s.Action != c.action || s.Receipt == nil || (s.Delay != nil) != c.delay || (s.Reason != nil) != c.reason || len(s.Subqueries) != c.subqueries:
 			t.Errorf("%s bound to the action %s, the receipt %v, the delay %v, the reason %v, and %d subqueries", c.sql, s.Action, s.Receipt, s.Delay, s.Reason, len(s.Subqueries))
+		case s.Target != (EventTarget{Kind: catalog.KindConsumer, ID: 41, Stream: 40, Schema: "public", Object: "w", Name: "public.w"}):
+			t.Errorf("%s bound to the target %+v, want the Consumer w of the Stream ev", c.sql, s.Target)
 		}
 		if len(b.Params) != len(c.params) {
 			t.Errorf("%s inferred %d params, want %d", c.sql, len(b.Params), len(c.params))
@@ -68,6 +114,52 @@ func TestSettleBindsItsParts(t *testing.T) {
 	}
 }
 
+// A settlement names a Consumer or a Queue, and a CANCEL a Stream or a
+// Queue: another name fails with OBJECT_NOT_FOUND. The target fixes the
+// partition of the transaction before the statement reads its receipt: a
+// target with TENANT KEY takes a transaction of a tenant of its tenant
+// type, and a target whose events have columns and no tenant a transaction
+// without a tenant; the untyped Stream takes any. Another transaction fails
+// with INVALID_REQUEST.
+func TestATargetOfASettlementOrACancelFixesItsPartition(t *testing.T) {
+	acme, err := tenant.Parse(9, "acme", "the tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := tenant.Parse(10, "acme", "the tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		sql  string
+		tn   tenant.Key
+		want reasons.Error
+	}{
+		{"ACK ON w 'r'", tenant.Key{}, reasons.Error{}},
+		{"ACK ON w 'r'", acme, reasons.Error{}},
+		{"NAK ON q 'r'", acme, reasons.Error{}},
+		{"DEFER ON g 'r' DELAY INTERVAL '1 second'", tenant.Key{}, reasons.Error{}},
+		{"CANCEL ON ev RECEIPT 'r'", acme, reasons.Error{}},
+		{"CANCEL ON q NAMED 'n'", acme, reasons.Error{}},
+		{"CANCEL ON g RECEIPT 'r'", tenant.Key{}, reasons.Error{}},
+		{"ACK ON q 'r'", tenant.Key{}, reasons.InvalidRequest},
+		{"ACK ON q 'r'", other, reasons.InvalidRequest},
+		{"TERM ON g 'r'", acme, reasons.InvalidRequest},
+		{"CANCEL ON q RECEIPT 'r'", tenant.Key{}, reasons.InvalidRequest},
+		{"CANCEL ON g NAMED 'n'", acme, reasons.InvalidRequest},
+		{"ACK ON ev 'r'", tenant.Key{}, reasons.ObjectNotFound},
+		{"ACK ON t 'r'", tenant.Key{}, reasons.ObjectNotFound},
+		{"ACK ON missing 'r'", tenant.Key{}, reasons.ObjectNotFound},
+		{"CANCEL ON w RECEIPT 'r'", tenant.Key{}, reasons.ObjectNotFound},
+		{"CANCEL ON t NAMED 'n'", tenant.Key{}, reasons.ObjectNotFound},
+	} {
+		_, err := bindSettleSQL(t, c.sql, c.tn)
+		if got := failureOf(t, err).reason; got != c.want {
+			t.Errorf("%s: %v, want %q", c.sql, err, c.want.Reason())
+		}
+	}
+}
+
 // A receipt or a REASON of another type than STRING, and a DELAY of another
 // type than INTERVAL, fail with TYPE_MISMATCH at the offset of the
 // expression.
@@ -76,18 +168,19 @@ func TestSettleRefusesAPartOfAnotherType(t *testing.T) {
 		sql    string
 		offset int
 	}{
-		{sql: "ACK 1", offset: 4},
-		{sql: "ACK CAST($p1 AS BYTES)", offset: 4},
-		{sql: "NAK X'00'", offset: 4},
-		{sql: "NAK 'r' DELAY 5", offset: 14},
-		{sql: "NAK 'r' DELAY '10 minutes'", offset: 14},
-		{sql: "NAK 'r' DELAY CAST($p1 AS INT64)", offset: 14},
-		{sql: "NAK 'r' REASON 1", offset: 15},
-		{sql: "NAK 'r' DELAY INTERVAL '1 second' REASON TRUE", offset: 41},
-		{sql: "TERM 'r' REASON X'00'", offset: 16},
-		{sql: "TERM CAST(1 AS INT64) REASON 'x'", offset: 5},
+		{sql: "ACK ON w 1", offset: 9},
+		{sql: "ACK ON w CAST($p1 AS BYTES)", offset: 9},
+		{sql: "NAK ON w X'00'", offset: 9},
+		{sql: "NAK ON w 'r' DELAY 5", offset: 19},
+		{sql: "NAK ON w 'r' DELAY '10 minutes'", offset: 19},
+		{sql: "NAK ON w 'r' DELAY CAST($p1 AS INT64)", offset: 19},
+		{sql: "NAK ON w 'r' REASON 1", offset: 20},
+		{sql: "NAK ON w 'r' DELAY INTERVAL '1 second' REASON TRUE", offset: 46},
+		{sql: "DEFER ON w 'r' DELAY 5", offset: 21},
+		{sql: "TERM ON w 'r' REASON X'00'", offset: 21},
+		{sql: "TERM ON w CAST(1 AS INT64) REASON 'x'", offset: 10},
 	} {
-		_, err := bindSettleSQL(t, c.sql)
+		_, err := bindSettleSQL(t, c.sql, tenant.Key{})
 		want := failure{reason: reasons.TypeMismatch, offset: strconv.Itoa(c.offset)}
 		if got := failureOf(t, err); got != want {
 			t.Errorf("%s: %v, want TYPE_MISMATCH at %d", c.sql, err, c.offset)

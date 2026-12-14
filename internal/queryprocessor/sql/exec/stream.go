@@ -412,10 +412,13 @@ func checkEventName(name string) error {
 	return nil
 }
 
-// cancel runs the plan p of a CANCEL. A NULL receipt fails with
+// cancel runs the plan p of a CANCEL. It uses the definition of the Stream
+// or the Queue of the statement, so a DROP of the target after the snapshot
+// is a conflict of the transaction. A NULL receipt fails with
 // INVALID_VALUE. The statement cancels the event of the receipt as
 // cancelReceipt does, and its count is 1.
 func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
+	useTarget(r.tx, p.Target)
 	if p.Receipt == nil {
 		return r.cancelNamed(p, env)
 	}
@@ -426,41 +429,41 @@ func (r *run) cancel(p *plan.Cancel, env *bind.Env) (Result, error) {
 	if v.IsNull() {
 		return Result{}, dberr.New(reasons.InvalidValue, "the receipt of CANCEL is NULL; CANCEL takes the receipt of a scheduled event")
 	}
-	if err := cancelReceipt(r.tx, v.AsString()); err != nil {
+	if err := cancelReceipt(r.tx, p.Target, v.AsString()); err != nil {
 		return Result{}, err
 	}
 	return Result{Count: 1}, nil
 }
 
-// cancelReceipt gives tx the deletion of the scheduled event that the
-// receipt s names, at the commit, where the Adjudicator checks that the
-// event is still scheduled. So it reads no key of the event. A string that
-// is not the receipt of a scheduled event of a Stream that exists fails with
-// RECEIPT_INVALID, and the receipt of an event of another tenant than the
-// transaction with TENANT_MISMATCH, as receiptTenant says. The commit
-// requires that the Stream still exists: a dropped Stream makes the receipts
-// of its events invalid.
-func cancelReceipt(tx Txn, s string) error {
+// useTarget records that a statement of tx used the definition of the
+// Stream or the Queue t.
+func useTarget(tx Txn, t bind.EventTarget) {
+	if t.Kind == catalog.KindQueue {
+		tx.UseQueue(t.ID, t.Schema, t.Object)
+		return
+	}
+	tx.UseStream(t.ID, t.Schema, t.Object)
+}
+
+// cancelReceipt gives tx the deletion of the scheduled event of the Stream
+// or the Queue t that the receipt s names, at the commit, where the
+// Adjudicator checks that the event is still scheduled. So it reads no key
+// of the event. A string that is not the receipt of a scheduled event of t
+// fails with RECEIPT_INVALID, and the receipt of an event of another tenant
+// than the transaction with TENANT_MISMATCH, as receiptTenant says.
+func cancelReceipt(tx Txn, t bind.EventTarget, s string) error {
 	rc, err := keyspace.DecodeReceipt(s)
-	if err != nil || rc.Kind != keyspace.ReceiptScheduled {
-		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not the receipt of a scheduled event")
+	if err != nil {
+		return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL is not a receipt; CANCEL takes the receipt of a scheduled event")
 	}
 	if err := receiptTenant(tx, rc.Tenant); err != nil {
 		return err
 	}
-	stream := catalog.ObjectID(rc.ObjectID)
-	d, found, err := tx.Catalog().Descriptor(stream)
-	if err != nil {
-		return err
+	if rc.Kind != keyspace.ReceiptScheduled || catalog.ObjectID(rc.ObjectID) != t.ID {
+		//msgcheck:allow the message holds the name of a stream or a queue, which the rule allows
+		return dberr.New(reasons.ReceiptInvalid, fmt.Sprintf("the receipt of CANCEL is not the receipt of a scheduled event of %s", t.Name))
 	}
-	if _, ok := d.(*catalog.Stream); !found || !ok {
-		return receiptOfNoStream()
-	}
-	if err := tx.Cancel(rc); err != nil {
-		return err
-	}
-	tx.Require(receiptStream{id: stream})
-	return nil
+	return tx.Cancel(rc)
 }
 
 // receiptTenant fails with TENANT_MISMATCH when the receipt of an event of
@@ -482,60 +485,34 @@ func receiptTenant(tx Txn, tn keyspace.Tenant) error {
 	return nil
 }
 
-// cancelNamed runs the plan p of a CANCEL FROM <stream> NAMED <name>. It
+// cancelNamed runs the plan p of a CANCEL ON <target> NAMED <name>. It
 // cancels the scheduled event with the name of the tenant of the
-// transaction in the Stream, or of no tenant in a transaction without a
-// tenant ID, as the transaction sees it. The count is 1 when there is such
-// an event, and 0 otherwise. A NULL name, and a name that no event can
-// have, fail with INVALID_VALUE, as in an EMIT.
+// transaction in the Stream or the Queue, or of no tenant in a transaction
+// without a tenant ID, as the transaction sees it. The count is 1 when there
+// is such an event, and 0 otherwise. A NULL name, and a name that no event
+// can have, fail with INVALID_VALUE, as in an EMIT.
 func (r *run) cancelNamed(p *plan.Cancel, env *bind.Env) (Result, error) {
-	s := p.Stream
-	r.tx.UseStream(s.Def.ID, s.Schema, s.Object)
 	v, err := p.Name.Eval(nil, env)
 	if err != nil {
 		return Result{}, err
 	}
 	if v.IsNull() {
-		return Result{}, dberr.New(reasons.InvalidValue, "the NAMED of CANCEL is NULL; CANCEL FROM <stream> NAMED takes the name of a scheduled event")
+		return Result{}, dberr.New(reasons.InvalidValue, "the NAMED of CANCEL is NULL; CANCEL ON <target> NAMED takes the name of a scheduled event")
 	}
 	name := v.AsString()
 	if err := checkEventName(name); err != nil {
 		return Result{}, err
 	}
-	has, typeID, tenant := access.EventTenant(s.StreamRef)
+	has, typeID, tenant := access.EventTenant(catalog.StreamRef{Tenant: r.tx.Tenant()})
 	tn := keyspace.NoTenant()
 	if has {
 		tn = keyspace.ForTenant(typeID, tenant)
 	}
-	canceled, err := r.tx.CancelNamed(s.Def.ID, s.Name, tn, name)
+	canceled, err := r.tx.CancelNamed(p.Target.ID, p.Target.Name, tn, name)
 	if err != nil || !canceled {
 		return Result{}, err
 	}
 	return Result{Count: 1}, nil
-}
-
-// receiptOfNoStream returns the RECEIPT_INVALID error of a receipt whose
-// Stream does not exist.
-func receiptOfNoStream() error {
-	return dberr.New(reasons.ReceiptInvalid, "the receipt of CANCEL names an event of a stream that does not exist; the drop of a stream makes the receipts of its events invalid")
-}
-
-// receiptStream is the condition that the Stream with the object ID id, of
-// the receipt of a CANCEL, still exists at the commit.
-type receiptStream struct {
-	id catalog.ObjectID
-}
-
-// Check returns RECEIPT_INVALID when state has no definition of the Stream.
-func (c receiptStream) Check(state txn.State) error {
-	_, found, err := state.Get(catalog.DescriptorKey(c.id))
-	if err != nil {
-		return err
-	}
-	if !found {
-		return receiptOfNoStream()
-	}
-	return nil
 }
 
 // emitReturning collects the rows of RETURNING of an EMIT.

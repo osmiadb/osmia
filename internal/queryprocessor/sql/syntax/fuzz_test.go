@@ -23,6 +23,8 @@ func FuzzParse(f *testing.F) {
 		"CREATE TABLE plans (id plan_id, SHARED, PRIMARY KEY (id), LINK parent (id) TO plans)",
 		"CREATE TABLE orders (id INT64, customer_id INT64, PRIMARY KEY (id), LINK customer (customer_id) TO customers ENFORCED)",
 		"ACK ON billing.worker $receipt",
+		"DEFER ON billing.worker $receipt DELAY INTERVAL '30 seconds' REASON 'rate limited'",
+		"EXTEND ON billing.worker DELIVERY 'receipt'",
 		"CROSS TENANT SELECT * FROM billing.invoices",
 		"CROSS TENANT EXCLUDING FENCED SELECT * FROM billing.invoices",
 		"CREATE CONSUMER w ON s START AT EARLIEST WITH (max_deliver = 5)",

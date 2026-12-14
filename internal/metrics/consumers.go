@@ -65,9 +65,10 @@ const (
 // answers 500.
 func (r *Registry) ObserveConsumers(read func() ([]Consumer, error)) { r.consumers.Store(&read) }
 
-// SettleFailed counts an operation of Settle with the action action that
-// failed with the reason reason.
-func (r *Registry) SettleFailed(action, reason string) { r.settleFailures.Inc(action, reason) }
+// ObserveConsumeStreams makes osmia_consume_streams_active return the
+// number that open returns, at each scrape. Before the server sets it, the
+// gauge is 0.
+func (r *Registry) ObserveConsumeStreams(open func() int) { r.consumeStreams.Store(&open) }
 
 // eachConsumer calls fn with the numbers of each Consumer.
 func (r *Registry) eachConsumer(fn func(c Consumer)) error {
@@ -86,9 +87,14 @@ func (r *Registry) eachConsumer(fn func(c Consumer)) error {
 }
 
 func (r *Registry) registerConsumers() error {
-	var err error
-	if r.settleFailures, err = r.reg.RegisterOsmiaSettleFailuresTotal(); err != nil {
-		return fmt.Errorf("register %s: %w", "osmia_settle_failures_total", err)
+	err := r.reg.RegisterOsmiaConsumeStreamsActiveFunc(func() (float64, error) {
+		if f := r.consumeStreams.Load(); f != nil {
+			return float64((*f)()), nil
+		}
+		return 0, nil
+	})
+	if err != nil {
+		return fmt.Errorf("register %s: %w", "osmia_consume_streams_active", err)
 	}
 	plain := []struct {
 		name     string

@@ -225,11 +225,8 @@ var taintedFields = map[pkgType][]string{
 	{apiV1Pkg, "BeginTx"}:                 {"IdempotencyKey", "GetIdempotencyKey", "IdempotencyFingerprint", "GetIdempotencyFingerprint"},
 	{apiV1Pkg, "ExecuteTxRequest"}:        {"IdempotencyKey", "GetIdempotencyKey"},
 	{apiV1Pkg, "ExecuteCatalogTxRequest"}: {"IdempotencyKey", "GetIdempotencyKey"},
-	{apiV1Pkg, "SettleAction"}:            {"Receipt", "GetReceipt"},
-	{apiV1Pkg, "SettleResult"}:            {"Receipt", "GetReceipt"},
+	{apiV1Pkg, "ExtendRequest"}:           {"Receipt", "GetReceipt"},
 	{apiV1Pkg, "DeliveredMessage"}:        {"Receipt", "GetReceipt", "Payload", "GetPayload", "Headers", "GetHeaders", "OrderingKey", "GetOrderingKey"},
-	{apiV1Pkg, "Nak"}:                     {"Reason", "GetReason"},
-	{apiV1Pkg, "Term"}:                    {"Reason", "GetReason"},
 	{apiV1Pkg, "QueryResponse"}:           {"NextPageToken", "GetNextPageToken", "PrevPageToken", "GetPrevPageToken"},
 	{apiV1Pkg, "StepResult"}:              {"NextPageToken", "GetNextPageToken", "PrevPageToken", "GetPrevPageToken"},
 }

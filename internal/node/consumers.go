@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,12 +34,14 @@ const defectConsumerColdStartIgnoresInflight = "consumer_cold_start_ignores_infl
 // change of it before the entry. The node gives the Adjudicator the
 // Consumers of the catalog of the shard (consumerSet), sends it the
 // requests of the deliveries for the workers of the Consumers
-// (subscription), sends it the settlements (Settle), and runs the changes of
-// the Consumers over time in the pass of the transitions.
+// (subscription), sends it the extensions of the leases (Extend), and runs
+// the changes of the Consumers over time in the pass of the transitions.
 //
 // A worker attaches to a Consumer with Subscribe, and asks for events with
 // credits. The node delivers the events of all the shards of the Consumer to
-// the workers that have credits, in turn. A shard is asked for a delivery
+// the workers that have credits, in turn. A worker that attaches for one
+// tenant has a subscription of its own, which asks only the shard of the
+// tenant, and only for the events of the tenant. A shard is asked for a delivery
 // only while it can have events to deliver: after a worker attached, after
 // the Adjudicator of the shard said that the Consumer can deliver more, and
 // after the pass of the transitions found a redelivery due. So a credit of
@@ -46,8 +49,8 @@ const defectConsumerColdStartIgnoresInflight = "consumer_cold_start_ignores_infl
 // detaches leaves its deliveries in progress: they wait for their ack_wait,
 // and come again after it.
 //
-// Each Consumer with workers has a dispatcher: a task of the executor of
-// the node, which the attach of its first worker registers. Each step asks
+// Each subscription has a dispatcher: a task of the executor of the node,
+// which the attach of its first worker registers. Each step asks
 // one shard for deliveries. The attach of a worker, its credits, and a shard
 // that can deliver more wake the task. The detach of its last worker, the
 // drop of the Consumer, and Close close the task.
@@ -285,9 +288,12 @@ func (n *Node) consumerSource(sh *shardUnit) adjudicator.ConsumerSource {
 
 // consumerEngine holds the subscriptions of the Consumers of the node.
 type consumerEngine struct {
-	n    *Node
-	mu   sync.Mutex
-	subs map[uint64]*subscription
+	n  *Node
+	mu sync.Mutex
+	// subs holds the subscriptions of each Consumer with workers, by the
+	// tenant of their workers: the zero Key for the workers of every
+	// tenant. A Consumer with no subscription has no entry.
+	subs map[uint64]map[tenant.Key]*subscription
 	// live holds the subscriptions whose dispatcher is registered: those of
 	// subs, and those that left subs while their dispatcher closes.
 	live map[*subscription]bool
@@ -302,7 +308,7 @@ type consumerEngine struct {
 
 func newConsumerEngine(n *Node) *consumerEngine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &consumerEngine{n: n, subs: map[uint64]*subscription{}, live: map[*subscription]bool{}, ctx: ctx, cancel: cancel}
+	return &consumerEngine{n: n, subs: map[uint64]map[tenant.Key]*subscription{}, live: map[*subscription]bool{}, ctx: ctx, cancel: cancel}
 }
 
 // stop detaches each worker, and closes the dispatchers, also the ones that
@@ -329,9 +335,9 @@ func (e *consumerEngine) stop() error {
 // subscription.
 func (e *consumerEngine) detachAll(closeErr error) error {
 	e.mu.Lock()
-	subs := make([]*subscription, 0, len(e.subs))
+	var subs []*subscription
 	for _, id := range slices.Sorted(maps.Keys(e.subs)) {
-		subs = append(subs, e.subs[id])
+		subs = append(subs, e.subsOf(id)...)
 	}
 	e.mu.Unlock()
 	var err error
@@ -355,15 +361,52 @@ func (e *consumerEngine) detachMissing(exists func(id uint64) (bool, error)) ([]
 		if err != nil {
 			return gone, err
 		}
+		if ok {
+			continue
+		}
 		e.mu.Lock()
-		sub := e.subs[id]
+		subs := e.subsOf(id)
 		e.mu.Unlock()
-		if !ok && sub != nil {
+		for _, sub := range subs {
 			sub.detach(catalog.NotFound(catalog.ObjectConsumer, sub.name))
 			gone = append(gone, sub)
 		}
 	}
 	return gone, nil
+}
+
+// subsOf returns the subscriptions of the Consumer id, the one of every
+// tenant first and then those of one tenant, in the order of their tenants.
+// The caller holds the mutex of the engine.
+func (e *consumerEngine) subsOf(id uint64) []*subscription {
+	byTenant := e.subs[id]
+	keys := slices.SortedFunc(maps.Keys(byTenant), func(a, b tenant.Key) int {
+		if c := cmp.Compare(a.TypeID(), b.TypeID()); c != 0 {
+			return c
+		}
+		x, _ := a.Get()
+		y, _ := b.Get()
+		return cmp.Compare(x, y)
+	})
+	out := make([]*subscription, len(keys))
+	for i, k := range keys {
+		out[i] = byTenant[k]
+	}
+	return out
+}
+
+// remove takes sub from the subscriptions of the engine, when it is there.
+// The caller holds the mutex of the engine.
+func (e *consumerEngine) remove(sub *subscription) bool {
+	byTenant := e.subs[sub.id]
+	if byTenant[sub.tenant] != sub {
+		return false
+	}
+	delete(byTenant, sub.tenant)
+	if len(byTenant) == 0 {
+		delete(e.subs, sub.id)
+	}
+	return true
 }
 
 // closeDispatchers closes the dispatchers of subs, which left the engine.
@@ -375,13 +418,16 @@ func closeDispatchers(subs []*subscription) error {
 	return err
 }
 
-// subscription is a Consumer with workers. Its dispatcher asks the shards
-// for deliveries while the workers have credits.
+// subscription is a Consumer with workers, of every tenant or of one. Its
+// dispatcher asks the shards for deliveries while the workers have credits.
 type subscription struct {
 	e      *consumerEngine
 	id     uint64
 	stream logentry.StreamID
 	name   string
+	// tenant is the tenant of the workers, or the zero Key for the workers
+	// of every tenant.
+	tenant tenant.Key
 	// task is the dispatcher, or nil for a subscription that attached after
 	// the engine stopped.
 	task *background.Task
@@ -426,9 +472,7 @@ func (sub *subscription) detach(closeErr error) {
 		signal(w.signal)
 	}
 	sub.workers = nil
-	if e.subs[sub.id] == sub {
-		delete(e.subs, sub.id)
-	}
+	e.remove(sub)
 	e.mu.Unlock()
 }
 
@@ -483,28 +527,41 @@ type Delivered struct {
 	AckWait     time.Duration
 }
 
-// Subscribe attaches a worker to the Consumer name: a name with its
-// namespace, or a name in the namespace public. Every Data Shard first
-// catches up with the catalog of Meta, and at least with the catalog
-// version minCatalog. It fails with OBJECT_NOT_FOUND when the Consumer does
-// not exist, and with LEADER_UNAVAILABLE when the node does not lead every
+// Subscribe attaches a worker to the Consumer or the Queue name: a name
+// with its namespace, or a name in the namespace public. With a tenant, the
+// worker takes only the events of the tenant, from the shard of the
+// tenant; with the zero Key, the events of every shard. The shards first
+// catch up with the catalog of Meta, and at least with the catalog version
+// minCatalog. It fails with OBJECT_NOT_FOUND when no Consumer or Queue has
+// the name, with INVALID_REQUEST when the tenant is not in the partition of
+// its events, and with LEADER_UNAVAILABLE when the node does not lead every
 // shard.
-func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.LSN) (*Worker, error) {
+func (n *Node) Subscribe(ctx context.Context, name string, tn tenant.Key, minCatalog logentry.LSN) (*Worker, error) {
 	if n.leader == nil {
 		return nil, dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
-	ids := make([]string, len(n.dataShards))
-	for i, sh := range n.dataShards {
+	if err := n.router.CatchUpCatalog(ctx, minCatalog); err != nil {
+		return nil, err
+	}
+	t, err := n.eventTarget(name, catalog.ObjectConsumer, catalog.KindConsumer, catalog.KindQueue)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.checkPartition(tn, "SubscribeInit"); err != nil {
+		return nil, err
+	}
+	shards, err := n.tenantShards(tn)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(shards))
+	for i, sh := range shards {
 		ids[i] = sh.id
 	}
 	if err := n.router.CatchUpCatalog(ctx, minCatalog, ids...); err != nil {
 		return nil, err
 	}
-	id, stream, qualifiedName, metaVer, err := n.consumerNamed(name)
-	if err != nil {
-		return nil, err
-	}
-	w := n.consumers.attach(uint64(id), logentry.StreamID(stream), qualifiedName)
+	w := n.consumers.attach(uint64(t.id), logentry.StreamID(t.stream), t.qualified, tn)
 	// A term that ended before the attach did not detach the worker.
 	for _, sh := range n.shards {
 		if _, err := sh.leading(); err != nil {
@@ -512,18 +569,45 @@ func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.L
 			return nil, err
 		}
 	}
-	if n.meta.catalogVersion() > metaVer {
-		exists, err := n.consumerExists(id)
+	if n.meta.catalogVersion() > t.version {
+		exists, err := n.consumerExists(t.id)
 		if err != nil {
 			w.Close()
 			return nil, err
 		}
 		if !exists {
 			w.Close()
-			return nil, catalog.NotFound(catalog.ObjectConsumer, qualifiedName)
+			return nil, catalog.NotFound(catalog.ObjectConsumer, t.qualified)
 		}
 	}
 	return w, nil
+}
+
+// tenantShards returns the Data Shards of the events of the tenant tn: the
+// shard of the tenant, or every Data Shard for the zero Key.
+func (n *Node) tenantShards(tn tenant.Key) ([]*shardUnit, error) {
+	if _, has := tn.Get(); !has {
+		return n.dataShards, nil
+	}
+	sh, err := n.partitionShard(tn)
+	if err != nil {
+		return nil, err
+	}
+	return []*shardUnit{sh}, nil
+}
+
+// partitionShard returns the shard of the partition of the tenant tn: the
+// shard of the tenant, or the Global Shard for the zero Key.
+func (n *Node) partitionShard(tn tenant.Key) (*shardUnit, error) {
+	id, has := tn.Get()
+	if !has {
+		return n.global, nil
+	}
+	sh, err := n.router.ShardForTenant(tn.TypeID(), id)
+	if err != nil {
+		return nil, err
+	}
+	return sh.(nodeShard).unit, nil
 }
 
 // consumerExists reports whether the descriptor id of a Consumer or a Queue
@@ -551,68 +635,128 @@ func consumerIn(v *statemachine.View, id catalog.ObjectID) (bool, error) {
 	return false, nil
 }
 
-// consumerNamed returns the object ID of the Consumer or the Queue name in
-// the catalog of Meta, the object ID of its Stream, which is the Queue for a
-// Queue, its qualified name, and Meta's catalog version at the read.
-func (n *Node) consumerNamed(name string) (id, stream catalog.ObjectID, qualified string, version logentry.LSN, err error) {
+// eventTarget is a Consumer, a Queue, or a Stream that a request names, as
+// the catalog of Meta has it.
+type eventTarget struct {
+	kind catalog.ObjectKind
+	// id is the object ID of the target, and stream the object ID of its
+	// Stream: the Stream of a Consumer, and the target itself otherwise.
+	id, stream catalog.ObjectID
+	// qualified is the name of the target with its namespace.
+	qualified string
+	// schema is the definition of the events of the target, which says
+	// the partition of its events.
+	schema *catalog.EventSchema
+	// version is Meta's catalog version at the read.
+	version logentry.LSN
+}
+
+// checkPartition returns the INVALID_REQUEST error of a request of the
+// message message, such as SubscribeInit, whose tenant tn is not in the
+// partition of the events of t, or nil when it is.
+func (t eventTarget) checkPartition(tn tenant.Key, message string) error {
+	_, has := tn.Get()
+	if t.schema.TakesTenant(has, catalog.ObjectID(tn.TypeID())) {
+		return nil
+	}
+	fix := "set the field tenant of " + message + " to a tenant of its tenant type"
+	if !t.schema.HasTenant() {
+		fix = "its events have no tenant, so omit the field tenant of " + message
+	}
+	//msgcheck:allow the message holds the name of a consumer, a queue, or a stream, and the name of a message of the schema of osmia.v1
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the tenant of the request is not in the partition of the events of the %s %s; %s", kindName(t.kind), t.qualified, fix))
+}
+
+// kindName returns the name of the kind k of a target in a message.
+func kindName(k catalog.ObjectKind) string {
+	switch k {
+	case catalog.KindConsumer:
+		return "consumer"
+	case catalog.KindQueue:
+		return "queue"
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindStream, catalog.KindType:
+	}
+	return "stream"
+}
+
+// eventTarget returns the object name of one of the kinds kinds in the
+// catalog of Meta: a name with its namespace, or a name in the namespace
+// public. A name that no object of those kinds has fails with
+// OBJECT_NOT_FOUND of the object type notFound.
+func (n *Node) eventTarget(name, notFound string, kinds ...catalog.ObjectKind) (eventTarget, error) {
 	schema, object, ok := strings.Cut(name, ".")
 	if !ok {
 		schema, object = catalog.PublicName, name
 	}
-	qualified = schema + "." + object
+	qualified := schema + "." + object
 	v, err := n.meta.machine.Views().View()
 	if err != nil {
-		return 0, 0, "", 0, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
+		return eventTarget{}, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
 	}
 	defer func() { _ = v.Close() }()
 	get := catalog.Get(v.Get)
-	notFound := catalog.NotFound(catalog.ObjectConsumer, qualified)
+	missing := catalog.NotFound(notFound, qualified)
 	ns, found, err := get.Name(catalog.NoNamespace, schema)
 	if err != nil {
-		return 0, 0, "", 0, err
+		return eventTarget{}, err
 	}
 	if !found || ns.Kind != catalog.KindNamespace {
-		return 0, 0, "", 0, notFound
+		return eventTarget{}, missing
 	}
 	target, found, err := get.Name(ns.ID, object)
 	if err != nil {
-		return 0, 0, "", 0, err
+		return eventTarget{}, err
 	}
-	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue) {
-		return 0, 0, "", 0, notFound
+	if !found || !slices.Contains(kinds, target.Kind) {
+		return eventTarget{}, missing
 	}
 	d, found, err := get.Descriptor(target.ID)
 	if err != nil {
-		return 0, 0, "", 0, err
+		return eventTarget{}, err
 	}
+	out := eventTarget{kind: target.Kind, id: target.ID, stream: target.ID, qualified: qualified, version: v.CatalogVersion()}
 	switch d := d.(type) {
 	case *catalog.Consumer:
-		if found {
-			return d.ID, d.Stream, qualified, v.CatalogVersion(), nil
+		st, ok, err := get.Descriptor(d.Stream)
+		if err != nil {
+			return eventTarget{}, err
+		}
+		if s, isStream := st.(*catalog.Stream); ok && isStream && found {
+			out.stream, out.schema = d.Stream, &s.Schema
+			return out, nil
 		}
 	case *catalog.Queue:
 		if found {
-			return d.ID, d.ID, qualified, v.CatalogVersion(), nil
+			out.schema = &d.Schema
+			return out, nil
+		}
+	case *catalog.Stream:
+		if found {
+			out.schema = &d.Schema
+			return out, nil
 		}
 	}
-	return 0, 0, "", 0, fmt.Errorf("the name of the consumer or queue %d names no definition of one", target.ID)
+	return eventTarget{}, fmt.Errorf("the name of the object %d names no definition of a consumer, a queue, or a stream", target.ID)
 }
 
 // attach adds a worker to the subscription of the Consumer id of the Stream
-// stream, and registers its dispatcher when it has none. Every shard can
-// then have events to deliver. After the engine stopped, the worker is
-// detached.
-func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string) *Worker {
+// stream for the tenant tn, or for every tenant with the zero Key, and
+// registers its dispatcher when it has none. Every shard can then have
+// events to deliver. After the engine stopped, the worker is detached.
+func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string, tn tenant.Key) *Worker {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	sub, ok := e.subs[id]
+	sub, ok := e.subs[id][tn]
 	if !ok {
-		sub = &subscription{e: e, id: id, stream: stream, name: name, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}}
+		sub = &subscription{e: e, id: id, stream: stream, name: name, tenant: tn, ready: map[*shardUnit]bool{}, signals: map[*shardUnit]uint64{}}
 		if e.ctx.Err() != nil {
 			return &Worker{sub: sub, closed: true, signal: make(chan struct{}, 1)}
 		}
 		sub.task = e.n.o.Executor.Register("dispatcher of the consumer "+name, background.Autonomous, sub.step, sub.failed)
-		e.subs[id] = sub
+		if e.subs[id] == nil {
+			e.subs[id] = map[tenant.Key]*subscription{}
+		}
+		e.subs[id][tn] = sub
 		e.live[sub] = true
 	}
 	w := &Worker{sub: sub, signal: make(chan struct{}, 1)}
@@ -625,18 +769,19 @@ func (e *consumerEngine) attach(id uint64, stream logentry.StreamID, name string
 	return w
 }
 
-// drop removes the subscription of a dropped Consumer id, and fails all
+// drop removes the subscriptions of a dropped Consumer id, and fails all
 // attached workers at once with OBJECT_NOT_FOUND, so that the workers that
-// wait wake, and closes its dispatcher. A step of the dispatcher in flight
+// wait wake, and closes their dispatchers. A step of the dispatcher in flight
 // ends its waits with the end of its context.
 func (e *consumerEngine) drop(id uint64) error {
 	e.mu.Lock()
-	sub, ok := e.subs[id]
+	subs := e.subsOf(id)
 	e.mu.Unlock()
-	if !ok {
-		return nil
+	var err error
+	for _, sub := range subs {
+		err = errors.Join(err, sub.end(catalog.NotFound(catalog.ObjectConsumer, sub.name)))
 	}
-	return sub.end(catalog.NotFound(catalog.ObjectConsumer, sub.name))
+	return err
 }
 
 // ready records that the Consumers ids can have events to deliver on sh.
@@ -644,7 +789,7 @@ func (e *consumerEngine) ready(sh *shardUnit, ids []uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, id := range ids {
-		if sub, ok := e.subs[id]; ok {
+		for _, sub := range e.subs[id] {
 			sub.ready[sh] = true
 			sub.signals[sh]++
 			sub.wake()
@@ -724,11 +869,10 @@ func (w *Worker) detach() bool {
 	defer e.mu.Unlock()
 	w.closed = true
 	sub.workers = slices.DeleteFunc(sub.workers, func(x *Worker) bool { return x == w })
-	if len(sub.workers) > 0 || e.subs[sub.id] != sub {
+	if len(sub.workers) > 0 {
 		return false
 	}
-	delete(e.subs, sub.id)
-	return true
+	return e.remove(sub)
 }
 
 // credits returns the credits of the workers of sub. The caller holds the
@@ -741,10 +885,15 @@ func (sub *subscription) credits() uint64 {
 	return total
 }
 
-// pickShard returns the next shard that can have events to deliver, in turn,
-// or nil. The caller holds the mutex of the engine.
-func (sub *subscription) pickShard() *shardUnit {
-	shards := sub.e.n.dataShards
+// shards returns the shards of the events of sub: the shard of its tenant,
+// or every Data Shard for the subscription of every tenant.
+func (sub *subscription) shards() ([]*shardUnit, error) {
+	return sub.e.n.tenantShards(sub.tenant)
+}
+
+// pickShard returns the next shard of shards that can have events to
+// deliver, in turn, or nil. The caller holds the mutex of the engine.
+func (sub *subscription) pickShard(shards []*shardUnit) *shardUnit {
 	for i := range shards {
 		sh := shards[(sub.next+i)%len(shards)]
 		if sub.ready[sh] {
@@ -755,12 +904,12 @@ func (sub *subscription) pickShard() *shardUnit {
 	return nil
 }
 
-// readyShards returns the number of the shards that can have events to
-// deliver, at least 1. The caller holds the mutex of the engine.
-func (sub *subscription) readyShards() uint64 {
+// readyShards returns the number of the shards of shards that can have
+// events to deliver, at least 1. The caller holds the mutex of the engine.
+func (sub *subscription) readyShards(shards []*shardUnit) uint64 {
 	n := uint64(0)
-	for _, ready := range sub.ready {
-		if ready {
+	for _, sh := range shards {
+		if sub.ready[sh] {
 			n++
 		}
 	}
@@ -771,17 +920,21 @@ func (sub *subscription) readyShards() uint64 {
 // can have events to deliver for deliveries, while the workers of sub have
 // credits, and gives them the events.
 func (sub *subscription) step(ctx context.Context) (background.Next, error) {
+	shards, err := sub.shards()
+	if err != nil {
+		return background.Next{}, fmt.Errorf("find the shard of the tenant of a worker of the consumer %s: %w", sub.name, err)
+	}
 	e := sub.e
 	e.mu.Lock()
 	var sh *shardUnit
 	if credits := sub.credits(); credits > 0 {
-		sh = sub.pickShard()
+		sh = sub.pickShard(shards)
 	}
 	if sh == nil {
 		e.mu.Unlock()
 		return background.Next{}, nil
 	}
-	limit := int(min(max(sub.credits()/sub.readyShards(), 1), maxDeliverBatch))
+	limit := int(min(max(sub.credits()/sub.readyShards(shards), 1), maxDeliverBatch))
 	signals := sub.signals[sh]
 	e.mu.Unlock()
 	more, err := sub.deliver(ctx, sh, limit)
@@ -823,7 +976,11 @@ func (sub *subscription) failed(err error) {
 // deliver asks sh for at most limit deliveries of sub, and gives them to the
 // workers. more is true when sh can have more events to deliver now.
 func (sub *subscription) deliver(ctx context.Context, sh *shardUnit, limit int) (more bool, err error) {
-	ans, err := sub.e.n.consumerCommit(ctx, sh, commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit})
+	op := commitrequest.ConsumerDeliver{Stream: sub.stream, Consumer: sub.id, Max: limit}
+	if id, has := sub.tenant.Get(); has {
+		op.HasTenant, op.TenantTypeID, op.Tenant = true, sub.tenant.TypeID(), id
+	}
+	ans, err := sub.e.n.consumerCommit(ctx, sh, op)
 	if sub.e.asked != nil {
 		sub.e.asked(sh, ans)
 	}
@@ -939,70 +1096,110 @@ func (n *Node) consumerCommit(ctx context.Context, sh *shardUnit, op commitreque
 	}
 }
 
-// SettleKind is the action of a SettleAction.
-type SettleKind uint8
+// LeaseKind is the lease that Extend extends.
+type LeaseKind uint8
 
-// The actions of Settle.
+// The leases of Extend.
 const (
-	SettleAck SettleKind = iota + 1
-	SettleNak
-	SettleTerm
-	SettleExtend
-	SettleCancel
+	// LeaseDelivery is the deadline of a delivery in progress of a
+	// Consumer or a Queue.
+	LeaseDelivery LeaseKind = iota + 1
+	// LeaseScheduled is the visible_at of a VISIBLE AFTER event of a Stream
+	// or a Queue.
+	LeaseScheduled
 )
 
-// SettleAction is one action of Settle.
-type SettleAction struct {
+// Lease is one lease that Extend extends.
+type Lease struct {
+	Kind LeaseKind
+	// Target is the name of the Consumer or the Queue of the delivery, or
+	// of the Stream or the Queue of the scheduled event: a name with its
+	// namespace, or a name in the namespace public.
+	Target string
+	// Tenant is the partition of the request: a tenant of a target with
+	// TENANT KEY, or the zero Key for a global target.
+	Tenant  tenant.Key
 	Receipt string
-	Kind    SettleKind
-	// HasDelay and Delay are the delay of a NAK, and HasReason and Reason
-	// the reason of a NAK or a TERM.
-	HasDelay  bool
-	Delay     time.Duration
-	HasReason bool
-	Reason    string
 }
 
-// Settle applies the actions, each in its own entry, and returns the error of
-// each, or nil when it took effect. It groups the actions by the shard of
-// their receipts, and runs the shards at the same time, each in the order of
-// the actions. An action on a shard that stops gets LEADER_UNAVAILABLE, and
-// the actions of the other shards keep their results.
-func (n *Node) Settle(ctx context.Context, actions []SettleAction) []error {
-	out := make([]error, len(actions))
-	byShard := map[*shardUnit][]int{}
-	var order []*shardUnit
-	for i, a := range actions {
-		r, ok := settleReceipt(a.Receipt)
-		if !ok {
-			out[i] = adjudicatorReceiptInvalid()
-			continue
-		}
-		sh, err := n.receiptShard(r)
-		if err != nil {
-			out[i] = err
-			continue
-		}
-		if _, ok := byShard[sh]; !ok {
-			order = append(order, sh)
-		}
-		byShard[sh] = append(byShard[sh], i)
+// Extend extends the lease l in one entry of the shard of its tenant, or
+// of the Global Shard for no tenant: the deadline of a delivery moves to
+// ack_wait after the leader time of the entry, and the visible_at of a
+// scheduled event to the period of its VISIBLE AFTER after it. The shards
+// first catch up with the catalog of Meta, and at least with the catalog
+// version minCatalog.
+//
+// It checks the target before the receipt: a name that no object of the
+// kinds of the lease has fails with OBJECT_NOT_FOUND, and a tenant that is
+// not in the partition of the events of the target with INVALID_REQUEST.
+// Then a receipt of another partition fails with TENANT_MISMATCH, and a
+// receipt that does not decode, of the other kind of lease, of another
+// object, or of a lease that is no longer held with RECEIPT_INVALID.
+func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) error {
+	if n.leader == nil {
+		return dberr.New(reasons.LeaderUnavailable, "the server is starting, and serves no request until it opened its data")
 	}
-	background.ForkJoin(len(order), func(j int) {
-		sh := order[j]
-		for _, i := range byShard[sh] {
-			out[i] = n.settleOne(ctx, sh, actions[i])
+	if err := n.router.CatchUpCatalog(ctx, minCatalog); err != nil {
+		return err
+	}
+	notFound, kinds, receiptKind := catalog.ObjectConsumer, []catalog.ObjectKind{catalog.KindConsumer, catalog.KindQueue}, keyspace.ReceiptDelivery
+	if l.Kind == LeaseScheduled {
+		notFound, kinds, receiptKind = catalog.ObjectStream, []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue}, keyspace.ReceiptScheduled
+	}
+	t, err := n.eventTarget(l.Target, notFound, kinds...)
+	if err != nil {
+		return err
+	}
+	if err := t.checkPartition(l.Tenant, "ExtendRequest"); err != nil {
+		return err
+	}
+	sh, err := n.partitionShard(l.Tenant)
+	if err != nil {
+		return err
+	}
+	if err := n.router.CatchUpCatalog(ctx, minCatalog, sh.id); err != nil {
+		return err
+	}
+	r, ok := settleReceipt(l.Receipt)
+	if !ok {
+		return receiptInvalid()
+	}
+	id, has := l.Tenant.Get()
+	rid, rhas := r.Tenant.ID()
+	if rhas != has || rid != id || (has && r.Tenant.TypeID() != l.Tenant.TypeID()) {
+		return dberr.New(reasons.TenantMismatch, "the receipt names an event of another partition than the field tenant of the request; send the tenant of the event")
+	}
+	if r.Kind != receiptKind || catalog.ObjectID(r.ObjectID) != t.id {
+		return receiptInvalid()
+	}
+	var op commitrequest.StreamOp
+	switch l.Kind {
+	case LeaseScheduled:
+		op = commitrequest.StreamExtend{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: id, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
+	case LeaseDelivery:
+		stream, ok, err := n.consumerStream(sh, r.ObjectID)
+		if err != nil {
+			return err
 		}
-	})
-	return out
+		if !ok {
+			return receiptInvalid()
+		}
+		op = commitrequest.ConsumerSettle{
+			Stream: stream, Consumer: r.ObjectID, HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: id, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Action: commitrequest.SettleExtend,
+		}
+	default:
+		return fmt.Errorf("a lease has the kind %d, which has no meaning", l.Kind)
+	}
+	_, err = n.consumerCommit(ctx, sh, op)
+	return err
 }
 
-// settleReceipt reads the receipt s of an action of Settle. ok is false when
-// s is no receipt of an event that the DB could have issued: it does not
-// decode, it names the object 0, or its tenant ID breaks the rule of tenant
-// IDs. A receipt of the DB has the right checksum, so a receipt that a
-// client built can pass the decode with such parts, and the action fails
-// alone on them.
+// settleReceipt reads the receipt s of a lease. ok is false when s is no
+// receipt of an event that the DB could have issued: it does not decode, it
+// names the object 0, or its tenant ID breaks the rule of tenant IDs. A
+// receipt of the DB has the right checksum, so a receipt that a client
+// built can pass the decode with such parts, and the request fails on them.
 func settleReceipt(s string) (r keyspace.Receipt, ok bool) {
 	r, err := keyspace.DecodeReceipt(s)
 	if err != nil || r.ObjectID == 0 {
@@ -1019,73 +1216,10 @@ func settleReceipt(s string) (r keyspace.Receipt, ok bool) {
 	return r, true
 }
 
-// adjudicatorReceiptInvalid is the failure of an action whose receipt names
-// no event that the action can settle.
-func adjudicatorReceiptInvalid() error {
-	return dberr.New(reasons.ReceiptInvalid, "the receipt names no delivery in progress and no scheduled event that the action can take")
-}
-
-// receiptShard returns the Data Shard of the event of the receipt r.
-func (n *Node) receiptShard(r keyspace.Receipt) (*shardUnit, error) {
-	id, has := r.Tenant.ID()
-	if !has {
-		return n.global, nil
-	}
-	sh, err := n.router.ShardForTenant(r.Tenant.TypeID(), id)
-	if err != nil {
-		return nil, err
-	}
-	return sh.(nodeShard).unit, nil
-}
-
-// settleOne applies the action a on sh.
-func (n *Node) settleOne(ctx context.Context, sh *shardUnit, a SettleAction) error {
-	r, ok := settleReceipt(a.Receipt)
-	if !ok {
-		return adjudicatorReceiptInvalid()
-	}
-	if a.HasReason && len(a.Reason) > commitrequest.MaxReasonBytes {
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the reason has %d bytes, more than the limit of %d bytes", len(a.Reason), commitrequest.MaxReasonBytes))
-	}
-	if a.HasDelay && (a.Delay < 0 || a.Delay > commitrequest.MaxNakDelayMicros*time.Microsecond) {
-		return dberr.New(reasons.InvalidValue, fmt.Sprintf("the delay of the NAK is outside the range from 0 to %s", time.Duration(commitrequest.MaxNakDelayMicros)*time.Microsecond))
-	}
-	tn, has := r.Tenant.ID()
-	var op commitrequest.StreamOp
-	switch {
-	case r.Kind == keyspace.ReceiptScheduled && a.Kind == SettleCancel:
-		op = commitrequest.StreamCancel{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tn, EventID: r.EventID, Token: r.Token}
-	case r.Kind == keyspace.ReceiptScheduled && a.Kind == SettleExtend:
-		op = commitrequest.StreamExtend{Stream: logentry.StreamID(r.ObjectID), HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tn, EventID: r.EventID, Token: r.Token, LatestMicros: latestTimestampMicros}
-	case r.Kind == keyspace.ReceiptDelivery && a.Kind != SettleCancel:
-		stream, ok, err := n.consumerStream(sh, r.ObjectID)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return adjudicatorReceiptInvalid()
-		}
-		s := commitrequest.ConsumerSettle{
-			Stream: stream, Consumer: r.ObjectID, HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: tn, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-			HasReason: a.HasReason, Reason: a.Reason,
-		}
-		switch a.Kind {
-		case SettleAck:
-			s.Action = commitrequest.SettleAck
-		case SettleNak:
-			s.Action, s.HasDelay, s.DelayMicros = commitrequest.SettleNak, a.HasDelay, a.Delay.Microseconds()
-		case SettleTerm:
-			s.Action = commitrequest.SettleTerm
-		case SettleExtend:
-			s.Action = commitrequest.SettleExtend
-		case SettleCancel:
-		}
-		op = s
-	default:
-		return adjudicatorReceiptInvalid()
-	}
-	_, err := n.consumerCommit(ctx, sh, op)
-	return err
+// receiptInvalid is the failure of a lease whose receipt names no lease that
+// the request can extend.
+func receiptInvalid() error {
+	return dberr.New(reasons.ReceiptInvalid, "the receipt names no delivery in progress and no scheduled event of the target that the request can extend")
 }
 
 // latestTimestampMicros is the last instant of TIMESTAMP, in microseconds

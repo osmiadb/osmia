@@ -48,7 +48,7 @@ func (w *seekWorker) take(t *testing.T, want ...string) []*osmiav1.DeliveredMess
 // ack takes the deliveries of the types want as take does, and acks them.
 func (w *seekWorker) ack(t *testing.T, want ...string) {
 	t.Helper()
-	var actions []*osmiav1.SettleAction
+	var actions []*settleAction
 	for _, m := range w.take(t, want...) {
 		actions = append(actions, ackAction(m.GetReceipt()))
 	}
@@ -138,8 +138,8 @@ func TestASeekGivesTheEventsFromItsPlace(t *testing.T) {
 }
 
 // A SEEK makes the receipts of the deliveries of its tenant invalid at
-// once: ACK, NAK, TERM, and EXTEND with Settle, and ACK, NAK, and TERM in a
-// transaction, fail with RECEIPT_INVALID. Its events in process leave
+// once: ACK, NAK, and TERM in a transaction, and Extend, fail with
+// RECEIPT_INVALID. Its events in process leave
 // max_inflight_per_tenant at once, so the tenant takes a delivery again
 // before their ack_wait passes. The deliveries of the other tenants, and of
 // the events with no tenant, stay valid. A SEEK with no tenant ID moves the
@@ -163,7 +163,7 @@ func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 			ackAction(a1), nakAction(a1, nil, "x"), termAction(a1, "x"), extendAction(a1),
 		), "RECEIPT_INVALID")
 		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
-		for _, sql := range []string{"ACK $p1", "NAK $p1", "TERM $p1"} {
+		for _, sql := range []string{"ACK ON w $p1", "NAK ON w $p1", "TERM ON w $p1"} {
 			checkFailure(t, sql+" in a transaction of a receipt from before the SEEK", cl.executeTx(t, inTenant("acme", sqlStep(sql, stringValue(a1)))), stale)
 		}
 		again := w.take(t, "a1")[0]
@@ -259,7 +259,7 @@ func TestASeekAndTheResetOfATableCommitTogether(t *testing.T) {
 			for _, m := range w.take(t, "book", "pen", "book") {
 				cl.emitIn(t, "",
 					sqlStep("INSERT INTO totals (kind, n) VALUES ($p1, 1) ON CONFLICT (kind) DO UPDATE SET n = totals.n + 1", stringValue(m.GetType())),
-					sqlStep("ACK $p1", stringValue(m.GetReceipt())),
+					sqlStep("ACK ON projector $p1", stringValue(m.GetReceipt())),
 				)
 			}
 		}

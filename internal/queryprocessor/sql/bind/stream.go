@@ -119,17 +119,16 @@ const (
 	VisibleAfter
 )
 
-// Cancel is a CANCEL, which deletes the scheduled event that the receipt
-// names, or the scheduled event of the Stream with the name.
+// Cancel is a CANCEL, which deletes the scheduled event of the Stream or the
+// Queue Target that the receipt names, or that has the name.
 type Cancel struct {
 	Nested
+	Target EventTarget
 	// Receipt is the expression of the receipt, of the type STRING, or nil
-	// when the statement names the event by Stream and name.
+	// when the statement names the event by its name. Name is the
+	// expression of the name, of the type STRING, when Receipt is nil.
 	Receipt *Expr
-	// Stream is the Stream of the event, and Name the expression of its
-	// name, of the type STRING, when Receipt is nil.
-	Stream Stream
-	Name   *Expr
+	Name    *Expr
 }
 
 func (*CreateStream) bound()   {}
@@ -543,35 +542,29 @@ func checkEmitTypes(s *syntax.Emit, out *Emit, items []*syntax.SelectItem) error
 	return nil
 }
 
-// bindCancel binds CANCEL <receipt> and CANCEL FROM <stream> NAMED <name>.
-// The receipt and the name take STRING. A statement with a receipt names no
-// Stream: the receipt names it when the statement runs.
+// bindCancel binds CANCEL ON <target> { RECEIPT <receipt> | NAMED <name> }.
+// The target is a Stream or a Queue whose events are in the partition of
+// the transaction. The receipt and the name take STRING.
 func (b *binder) bindCancel(s *syntax.Cancel) (Statement, error) {
-	if s.On {
-		return nil, notBuilt("this server does not build CANCEL ON <stream>")
-	}
-	if s.Stream == nil {
-		x, err := b.compileForParam(s.Receipt, &scope{}, types.Of(types.String))
-		if err != nil {
-			return nil, err
-		}
-		if !isNull(x.typ) && x.typ.Kind() != types.String {
-			return nil, mismatch(s.Receipt.Pos(), fmt.Sprintf("CANCEL takes a receipt of the type STRING, and the expression has the type %s", x.typ))
-		}
-		return &Cancel{Receipt: x}, nil
-	}
-	st, err := b.useStream(s.Stream)
+	target, err := b.eventTarget(s.Target, "CANCEL", catalog.ObjectStream, catalog.KindStream, catalog.KindQueue)
 	if err != nil {
 		return nil, err
 	}
-	x, err := b.compileForParam(s.Name, &scope{}, types.Of(types.String))
+	what, expr := "RECEIPT", s.Receipt
+	if expr == nil {
+		what, expr = "NAMED", s.Name
+	}
+	x, err := b.compileForParam(expr, &scope{}, types.Of(types.String))
 	if err != nil {
 		return nil, err
 	}
 	if !isNull(x.typ) && x.typ.Kind() != types.String {
-		return nil, mismatch(s.Name.Pos(), fmt.Sprintf("NAMED takes STRING, and the expression has the type %s", x.typ))
+		return nil, mismatch(expr.Pos(), fmt.Sprintf("%s of CANCEL takes STRING, and the expression has the type %s", what, x.typ))
 	}
-	return &Cancel{Stream: st, Name: x}, nil
+	if s.Receipt != nil {
+		return &Cancel{Target: target, Receipt: x}, nil
+	}
+	return &Cancel{Target: target, Name: x}, nil
 }
 
 // kindNames returns the names of the types of the kinds ks, such as "STRING,

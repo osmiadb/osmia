@@ -10,8 +10,10 @@ import (
 // Query sends only queries. ExecuteTx and Transaction send queries, table
 // DML, and operations on streams and consumers, but no DDL, statement of
 // authentication and privileges, or statement of operational control, which
-// ExecuteCatalogTx and Control send. A statement that the RPC cannot send
-// fails with INVALID_REQUEST, and changes nothing.
+// ExecuteCatalogTx and Control send. No RPC of SQL sends EXTEND ON, which a
+// client sends with Extend. A statement that the RPC cannot send fails with
+// INVALID_REQUEST, and changes nothing. EXTEND ON that does not parse fails
+// with SQL_SYNTAX.
 func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -47,6 +49,28 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			if got := record(t, "ExecuteCatalogTx", granted, err); got.code == 0 || got.reason == "INVALID_REQUEST" {
 				t.Errorf("ExecuteCatalogTx of GRANT = %v, want a failure other than INVALID_REQUEST", got)
 			}
+			const extendOn = "EXTEND ON w DELIVERY 'r'"
+			catalogTx := func(sql string) outcome {
+				res, err := cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: []*osmiav1.SqlStep{{Sql: sql}}})
+				return record(t, "ExecuteCatalogTx", res, err)
+			}
+			control := func(sql string) outcome {
+				res, err := cl.db.Control(t.Context(), &osmiav1.ControlRequest{Sql: sql})
+				return record(t, "Control", res, err)
+			}
+			startJob := func(sql string) outcome {
+				res, err := cl.db.StartJob(t.Context(), &osmiav1.StartJobRequest{Sql: sql})
+				return record(t, "StartJob", res, err)
+			}
+			controlJob := func(sql string) outcome {
+				res, err := cl.db.ControlJob(t.Context(), &osmiav1.ControlJobRequest{Sql: sql})
+				return record(t, "ControlJob", res, err)
+			}
+			for _, got := range []outcome{tx("EXTEND ON w 'r'"), query("EXTEND ON w DELIVERY $p1"), control("EXTEND ON w SCHEDULED")} {
+				if got.code != connect.CodeInvalidArgument || got.reason != "SQL_SYNTAX" {
+					t.Errorf("%v, want INVALID_ARGUMENT with SQL_SYNTAX", got)
+				}
+			}
 			// Statements that the RPC cannot send fail with INVALID_REQUEST.
 			for _, got := range []outcome{
 				tx("GRANT SELECT ON accounts TO clerk"),
@@ -55,9 +79,15 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 				query("INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL)"),
 				query("CREATE TABLE others (id INT64, PRIMARY KEY (id))"),
 				query("EMIT INTO orders TYPE 'created' PAYLOAD X''"),
-				query("CANCEL '" + markerReceipt + "'"),
+				query("CANCEL ON orders RECEIPT '" + markerReceipt + "'"),
 				query("GRANT SELECT ON accounts TO clerk"),
 				query("PAUSE JOB j"),
+				tx(extendOn),
+				query(extendOn),
+				catalogTx(extendOn),
+				control(extendOn),
+				startJob(extendOn),
+				controlJob(extendOn),
 			} {
 				if got.code != connect.CodeInvalidArgument || got.reason != "INVALID_REQUEST" {
 					t.Errorf("%v, want INVALID_ARGUMENT with INVALID_REQUEST", got)
@@ -94,6 +124,7 @@ func TestEachRPCSendsOnlyItsClassesOfStatements(t *testing.T) {
 			"CREATE TABLE others (id INT64, PRIMARY KEY (id))",
 			"GRANT SELECT ON accounts TO clerk",
 			"PAUSE JOB j",
+			"EXTEND ON w DELIVERY 'r'",
 		} {
 			got := interactiveTx(sqlStep("INSERT INTO accounts (id, owner, active) VALUES (2, 'b', NULL)"), sqlStep(sql))
 			checkFailure(t, "Transaction of "+sql, got, failure{

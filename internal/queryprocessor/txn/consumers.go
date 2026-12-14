@@ -11,11 +11,11 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 )
 
-// A transaction keeps the settlements of its ACKs, NAKs, and TERMs among its
-// operations on the Streams, in the order of its statements (streams.go).
-// The Adjudicator of the shard applies each when it decides the commit, as
-// it applies the settlement of the Settle RPC: on the state after the last
-// entry, at the leader time of the entry, where a delivery whose ack_wait
+// A transaction keeps the settlements of its ACKs, NAKs, DEFERs, and TERMs
+// among its operations on the Streams, in the order of its statements
+// (streams.go). The Adjudicator of the shard applies each when it decides
+// the commit, as it applies the extension of the Extend RPC: on the state
+// after the last entry, at the leader time of the entry, where a delivery whose ack_wait
 // passed is no longer in progress. The commit fails with RECEIPT_INVALID
 // when a settlement names no delivery in progress then. The transaction
 // reads no key for a settlement, so a commit after its snapshot that
@@ -28,9 +28,8 @@ import (
 // The two keys have different kinds, so the receipt of a scheduled event
 // never equals the receipt of a delivery.
 
-// Settle settles at the commit of t the delivery that s names, as the
-// Adjudicator settles it for the Settle RPC, for a Consumer of a 'WORKQUEUE'
-// Stream when workQueue is true. A settlement counts in the writes of t the
+// Settle settles at the commit of t the delivery that s names, for a
+// Consumer of a 'WORKQUEUE' Stream when workQueue is true. A settlement counts in the writes of t the
 // most that the entry of the commit writes for it, as
 // commitrequest.ConsumerSettle.MaxWrites says. Settle fails with
 // INVALID_REQUEST when t settled or canceled the receipt before, and with

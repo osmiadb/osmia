@@ -41,6 +41,9 @@ type Deps struct {
 	// budget of the KV Store.
 	// The server reads no memory limit of the Go runtime.
 	MemoryLimit int64
+	// MaxConsumeStreams is the most streams of Consume that the node has
+	// open. 0 or less is the limit of 10,000.
+	MaxConsumeStreams int
 }
 
 // StartupError reports that the server did not start.
@@ -180,6 +183,7 @@ func newHTTPServerReading(d Deps, reg *metrics.Registry, st *state, db *database
 	// The first interceptor is the outermost one.
 	rpc := connect.NewServer(traceInterceptor(d), metricsInterceptor(d, reg), errorsInterceptor(d), phaseInterceptor(st), sizeInterceptor())
 	osmiav1connect.RegisterDatabaseServiceHandler(rpc, db)
+	reg.ObserveConsumeStreams(func() int { return int(db.consumeStreams.Load()) })
 	osmiav1connect.RegisterTestServiceHandler(rpc, ts)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, rpc, connecthttp.WithReadMaxBytes(readMax))

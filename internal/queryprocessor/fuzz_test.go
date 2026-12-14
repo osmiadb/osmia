@@ -1560,7 +1560,7 @@ func FuzzMultiShardStatefulSQL(f *testing.F) {
 				if arg&1 == 0 {
 					_ = cluster.execShared(t,
 						step(fmt.Sprintf("EMIT INTO f_stream TYPE 'e_%d' PAYLOAD X'aa' VISIBLE AFTER INTERVAL '1 hour' NAMED '%s' ON CONFLICT IGNORE", arg, nm)),
-						step(fmt.Sprintf("CANCEL FROM f_stream NAMED '%s'", nm)),
+						step(fmt.Sprintf("CANCEL ON f_stream NAMED '%s'", nm)),
 					)
 				} else {
 					_ = cluster.execTenant(t, tn,

@@ -799,7 +799,7 @@ func (w *World) TxOverlayScripts(tn string) []TxOverlayScript {
 			},
 			{
 				Twin: Twin{
-					Indexed: fmt.Sprintf("CANCEL FROM %s NAMED '%s'", w.streamName, nm),
+					Indexed: fmt.Sprintf("CANCEL ON %s NAMED '%s'", w.streamName, nm),
 				},
 			},
 			{

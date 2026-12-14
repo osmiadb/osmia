@@ -14,7 +14,7 @@ import (
 
 // The tests of the checks of the Consumers give the checks committed entries
 // of the state of one Consumer that they write by hand, and the settlements
-// of Settle that succeeded. Each test breaks one rule of a history that
+// of lone settlements that succeeded. Each test breaks one rule of a history that
 // keeps them all, and expects the violation of the invariant of the rule.
 
 // The Consumer of the tests and its definition.
@@ -62,7 +62,7 @@ func (h *consumerHistory) addOp(op Op) {
 	}
 }
 
-// settled records an action of Settle that succeeded on the delivery of
+// settled records a lone settlement that succeeded on the delivery of
 // receipt.
 func (h *consumerHistory) settled(receipt, action string) {
 	h.c.consumes = append(h.c.consumes, ConsumeRecord{Index: len(h.c.consumes), Kind: ConsumeSettle, Consumer: "c_test", Settle: &SettleRecord{
@@ -247,7 +247,7 @@ func expectOnly(t *testing.T, vs []Violation, invariant, want string) {
 }
 
 // keepRules writes a history that keeps the rules: two events wait, the
-// older is delivered first, the newer next, the first is ACKed with Settle,
+// older is delivered first, the newer next, the first is ACKed in a batch of its own,
 // the delivery of the second expires and comes again, and a TERM moves it
 // to the DLQ.
 func keepRules(t *testing.T) *consumerHistory {
@@ -257,7 +257,7 @@ func keepRules(t *testing.T) *consumerHistory {
 	return h
 }
 
-// settleKeepRules records the actions of Settle of keepRules. They come
+// settleKeepRules records the lone settlements of keepRules. They come
 // before the first entry of the history.
 func (h *consumerHistory) settleKeepRules() {
 	h.settled(h.receiptOf("a", 1, 11), SettleAck)
@@ -442,7 +442,7 @@ func TestTheChecksOfTheConsumersReportAnEffectThatAppearsTwice(t *testing.T) {
 	expectOnly(t, h.violations(), "EV-3", "hold 2 rows of the event with the event ID e1")
 }
 
-// A Settle whose outcome is unknown, as after a kill, can have settled its
+// A lone settlement whose outcome is unknown, as after a kill, can have settled its
 // delivery, and need not have.
 func TestTheChecksOfTheConsumersTakeASettleOfAnUnknownOutcomeForACause(t *testing.T) {
 	h := newConsumerHistory(t)
@@ -455,11 +455,11 @@ func TestTheChecksOfTheConsumersTakeASettleOfAnUnknownOutcomeForACause(t *testin
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
 	h.entry(-1, h.delInflight("a", 1))
 	if vs := h.violations(); len(vs) > 0 {
-		t.Fatalf("the checks of the Consumers report %v, and a Settle of an unknown outcome ACKed the first event, and did not run for the second", vs)
+		t.Fatalf("the checks of the Consumers report %v, and a lone settlement of an unknown outcome ACKed the first event, and did not run for the second", vs)
 	}
 }
 
-// A Settle of an ACK whose outcome is unknown does not explain the end of a
+// A lone ACK whose outcome is unknown does not explain the end of a
 // delivery whose deadline passed, which then waits for a redelivery.
 func TestTheChecksOfTheConsumersTakeAnExpiryOverAnACKOfAnUnknownOutcome(t *testing.T) {
 	h := newConsumerHistory(t)
@@ -475,7 +475,7 @@ func TestTheChecksOfTheConsumersTakeAnExpiryOverAnACKOfAnUnknownOutcome(t *testi
 	}
 }
 
-// A Settle of a NAK whose outcome is unknown does not explain the end of a
+// A lone NAK whose outcome is unknown does not explain the end of a
 // delivery whose deadline passed either.
 func TestTheChecksOfTheConsumersTakeAnExpiryOverANAKOfAnUnknownOutcome(t *testing.T) {
 	h := newConsumerHistory(t)
@@ -1140,7 +1140,68 @@ func TestTheChecksOfTheConsumersReportARedeliveryThatSkipsADeliverCount(t *testi
 	h.now += 2e6
 	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now-1e6, true))
 	h.entry(-1, h.inflight("a", 1, "", 3, 12, h.now+1e6, false))
-	expectOnly(t, h.violations(), "EV-1", "again with the deliver_count 3 and the redrive_count 0, after the delivery 1")
+	expectOnly(t, h.violations(), "EV-1", "again with the deliver_count 3, the redrive_count 0, and 0 DEFERs, after the delivery 1")
+}
+
+// deferred returns the write of the event n of the tenant tn in process,
+// deferred after the delivery with the deliver_count count and the token
+// token, with defers DEFERs, until dueAt.
+func (h *consumerHistory) deferred(tn string, n byte, count, token, defers uint64, dueAt int64) logentry.TablePut {
+	h.t.Helper()
+	return h.inflightWith(tn, n, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: dueAt, Token: token, DeliverCount: count, DeferCount: defers})
+}
+
+// A DEFER that commits makes the event wait in the state deferred with one
+// more DEFER, and the delivery after it keeps the deliver_count. A DEFER
+// that leaves the event waiting for a redelivery, and a delivery after a
+// DEFER that counts one more delivery, break EV-4 and EV-1.
+func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// after is the event after the DEFER of the delivery 1 with the
+		// token 11, and again its delivery after it.
+		after, again func(h *consumerHistory) logentry.TablePut
+		check, want  string
+	}{
+		{
+			name:  "a DEFER and a delivery that keeps the deliver_count",
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 1, h.now) },
+			again: func(h *consumerHistory) logentry.TablePut {
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 12, DeliverCount: 1, DeferCount: 1})
+			},
+		},
+		{
+			name:  "a delivery after a DEFER that counts one more",
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 1, h.now) },
+			again: func(h *consumerHistory) logentry.TablePut {
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 12, DeliverCount: 2, DeferCount: 1})
+			},
+			check: "EV-1", want: "again with the deliver_count 2, the redrive_count 0, and 1 DEFERs, after the delivery 1 in the state 3",
+		},
+		{
+			name:  "a DEFER that leaves the event waiting for a redelivery",
+			after: func(h *consumerHistory) logentry.TablePut { return h.inflight("a", 1, "", 1, 11, h.now, true) },
+			check: "EV-4", want: "the DEFER of the event e1.0 to the Consumer c_test commits at LSN 3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHistory(t)
+			h.settled(h.receiptOf("a", 1, 11), SettleDefer)
+			h.entry(-1, h.pending("a", 1, ""))
+			h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+			h.entry(-1, tc.after(h))
+			if tc.again != nil {
+				h.entry(-1, tc.again(h))
+			}
+			if tc.check == "" {
+				if vs := h.violations(); len(vs) > 0 {
+					t.Fatalf("the checks of the Consumers report %v", vs)
+				}
+				return
+			}
+			expectOnly(t, h.violations(), tc.check, tc.want)
+		})
+	}
 }
 
 // A REDRIVE that moves events while the Consumer has an event in delivery

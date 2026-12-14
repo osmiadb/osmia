@@ -12,6 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	"github.com/osmiadb/osmia/api/go/osmia/v1/osmiav1connect"
 
@@ -31,11 +34,13 @@ import (
 //     table of the effects, emits an event to the Stream ev_out, and ACKs
 //     the delivery, with an ACK statement or a structured Settlement. Some
 //     of these Transactions end with RollbackTx, so the delivery stays in
-//     process. It ACKs other deliveries with Settle, at once or after other
-//     deliveries, sometimes after an EXTEND, NAKs some, and keeps some
-//     without settling them, so that their ack_wait passes,
+//     process. It ACKs other deliveries in a batch of their own, at once or
+//     after other deliveries, sometimes after an Extend, DEFERs some, NAKs
+//     some, and keeps some without settling them, so that their ack_wait
+//     passes,
 //   - it NAKs an event of cw.nak, until the event moves to the DLQ, and
-//     TERMs an event of cw.term or cw.big, in a batch or with Settle,
+//     TERMs an event of cw.term or cw.big, in a batch with other writes or
+//     in a batch of its own,
 //   - it processes an event that a REDRIVE moved back from a DLQ, as an
 //     event of cw.job, whatever its type: the cause of its failure was
 //     fixed before the REDRIVE.
@@ -70,7 +75,8 @@ import (
 // its Consumers ends them. In another life, it settles each delivery that it
 // kept at its end.
 //
-// The worker records each delivery, each Settle, and each end of a stream in
+// The worker records each delivery, each settlement and Extend that it
+// sends on its own, and each end of a stream in
 // the record of the Consumers of the run (ConsumeRecord), at its place in
 // the history. Its batches and Transactions go to the history as the other
 // requests do.
@@ -87,8 +93,9 @@ const (
 )
 
 // ConsumeRecord is one record of the Consumers: a delivery that a worker of
-// the Consumers got, a Settle that it sent, or an end of a stream of
-// Consume that it made.
+// the Consumers got, a settlement or an Extend that it sent in a request of
+// its own (a lone settlement), or an end of a stream of Consume that it
+// made.
 type ConsumeRecord struct {
 	// Index is the place of the record in the record of the Consumers, and
 	// At the number of the events of the history when the worker recorded
@@ -105,7 +112,7 @@ type ConsumeRecord struct {
 	Conn     int    `json:"conn"`
 	// Delivery is the delivery of a record of a delivery.
 	Delivery *DeliveryRecord `json:"delivery,omitempty"`
-	// Settle is the Settle of a record of a Settle.
+	// Settle is the lone settlement of its record.
 	Settle *SettleRecord `json:"settle,omitempty"`
 	// Unsettled is the number of the deliveries of the stream that the
 	// worker had not settled when it ended the stream.
@@ -128,9 +135,10 @@ type DeliveryRecord struct {
 	Tag string `json:"tag"`
 }
 
-// SettleRecord is a Settle that a worker sent: its actions, where it started
-// in the history, and its answer. Reasons holds the error_reason of each
-// action of an answer, "" for an action that succeeded.
+// SettleRecord is a lone settlement that a worker sent: its action, where
+// it started in the history, and its answer. Reasons holds the reason of the
+// failure of the receipt of the action, RECEIPT_INVALID, of a request that
+// ran, or "" for an action that succeeded.
 type SettleRecord struct {
 	Invoked int          `json:"invoked"`
 	Actions []Settlement `json:"actions"`
@@ -216,7 +224,7 @@ func openConsume(ctx context.Context, db osmiav1connect.DatabaseServiceClient, c
 		return nil, err
 	}
 	c := &consumeConn{n: n, stream: stream, cancel: cancel}
-	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: consumer}}}
+	init := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: consumer}}}
 	if err := stream.Send(init); err == nil {
 		c.credit(consumerWindow)
 	}
@@ -510,17 +518,17 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 	}
 	switch typ {
 	case cwBigType:
-		return cw.settle(ctx, Settlement{Receipt: receipt, Action: SettleTerm})
+		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleTerm})
 	case cwTermType:
 		if cw.rng.IntN(2) == 0 {
 			return cw.settleBatch(ctx, msg, SettleTerm, MethodExecuteTx, false)
 		}
-		return cw.settle(ctx, Settlement{Receipt: receipt, Action: SettleTerm})
+		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleTerm})
 	case cwNakType:
 		if cw.rng.IntN(2) == 0 {
 			return cw.settleBatch(ctx, msg, SettleNak, MethodExecuteTx, false)
 		}
-		return cw.settle(ctx, cw.nak(receipt))
+		return cw.settle(ctx, msg, cw.nak(receipt))
 	}
 	if cw.acked[ackKey(receipt)] > 1 {
 		// The worker processed the event twice: it leaves it.
@@ -541,15 +549,20 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 		keep(true)
 		return nil
 	case k < 70:
-		return cw.settle(ctx, Settlement{Receipt: receipt, Action: SettleAck})
+		return cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleAck})
 	case k < 75:
-		if err := cw.settle(ctx, Settlement{Receipt: receipt, Action: SettleExtend}); err != nil {
+		if err := cw.settle(ctx, msg, Settlement{Receipt: receipt, Action: SettleExtend}); err != nil {
 			return err
 		}
 		keep(false)
 		return nil
+	case k < 79:
+		if cw.rng.IntN(2) == 0 {
+			return cw.settleBatch(ctx, msg, SettleDefer, MethodExecuteTx, false)
+		}
+		return cw.settle(ctx, msg, cw.deferOf(receipt))
 	case k < 83:
-		return cw.settle(ctx, cw.nak(receipt))
+		return cw.settle(ctx, msg, cw.nak(receipt))
 	case k < 95:
 		keep(false)
 		return cw.settleOneKept(ctx)
@@ -561,12 +574,19 @@ func (cw *consumerWorker) handle(ctx context.Context, msg *osmiav1.DeliveredMess
 // nak returns a NAK of the delivery of receipt: with no DELAY, or a DELAY
 // of 0 or of a few milliseconds.
 func (cw *consumerWorker) nak(receipt string) Settlement {
-	s := Settlement{Receipt: receipt, Action: SettleNak}
+	s := Settlement{Receipt: receipt, Action: SettleNak, Target: cw.consumer}
 	if k := cw.rng.IntN(3); k > 0 {
 		d := int64(k-1) * (3 * time.Millisecond).Microseconds()
 		s.DelayMicros = &d
 	}
 	return s
+}
+
+// deferOf returns a DEFER of the delivery of receipt, with a DELAY of 0 or
+// of a few milliseconds.
+func (cw *consumerWorker) deferOf(receipt string) Settlement {
+	d := int64(cw.rng.IntN(2)) * (3 * time.Millisecond).Microseconds()
+	return Settlement{Receipt: receipt, Action: SettleDefer, Target: cw.consumer, DelayMicros: &d}
 }
 
 // settleOneKept settles one kept delivery that the worker does not keep to
@@ -585,7 +605,7 @@ func (cw *consumerWorker) settleOneKept(ctx context.Context) error {
 	i := early[cw.rng.IntN(len(early))]
 	kd := cw.kept[i]
 	cw.kept = slices.Delete(cw.kept, i, i+1)
-	return cw.settle(ctx, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck})
+	return cw.settle(ctx, kd.msg, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck})
 }
 
 // settleDue settles each kept delivery whose ack_wait passed on the clock
@@ -599,7 +619,7 @@ func (cw *consumerWorker) settleDue(ctx context.Context) error {
 			continue
 		}
 		cw.kept = slices.Delete(cw.kept, i, i+1)
-		if err := cw.settle(ctx, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck}); err != nil {
+		if err := cw.settle(ctx, kd.msg, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck}); err != nil {
 			return err
 		}
 	}
@@ -610,7 +630,7 @@ func (cw *consumerWorker) settleDue(ctx context.Context) error {
 // worker.
 func (cw *consumerWorker) settleKept(ctx context.Context) error {
 	for _, kd := range cw.kept {
-		if err := cw.settle(ctx, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck}); err != nil {
+		if err := cw.settle(ctx, kd.msg, Settlement{Receipt: kd.msg.GetReceipt(), Action: SettleAck}); err != nil {
 			return err
 		}
 	}
@@ -618,42 +638,57 @@ func (cw *consumerWorker) settleKept(ctx context.Context) error {
 	return nil
 }
 
-// settle sends Settle with the actions, and records it.
-func (cw *consumerWorker) settle(ctx context.Context, actions ...Settlement) error {
-	in, err := protoSettleActions(actions)
+// settle sends the settlement or the extension s of the delivery msg on
+// its own, in the partition of msg, with the Consumer of the worker as its
+// target, and records it. A failure that the request answers for s alone,
+// such as RECEIPT_INVALID, is the reason of s in the record, as the answer
+// of a request that ran.
+func (cw *consumerWorker) settle(ctx context.Context, msg *osmiav1.DeliveredMessage, s Settlement) error {
+	s.Target, s.Tenant = cw.consumer, deliveryTenant(msg)
+	rec := &SettleRecord{Invoked: cw.rec.position(), Actions: []Settlement{s}}
+	sendErr := sendSettlement(ctx, cw.client.db, s)
+	o, reason, err := settlementOutcome(sendErr)
 	if err != nil {
-		return err
+		return fmt.Errorf("worker %d: %s: %w", cw.w, s.Action, err)
 	}
-	rec := &SettleRecord{Invoked: cw.rec.position(), Actions: actions}
-	out, sendErr := cw.client.db.Settle(ctx, &osmiav1.SettleRequest{Actions: in})
-	o, _, reason, err := outcomeOf(sendErr)
-	if err != nil {
-		return fmt.Errorf("worker %d: Settle: %w", cw.w, err)
-	}
-	rec.Outcome, rec.Reason = o, reason
+	rec.Outcome = o
 	if sendErr != nil {
 		rec.Error = sendErr.Error()
 	}
 	if o == OK {
-		results := out.GetResults()
-		if len(results) != len(actions) {
-			return fmt.Errorf("worker %d: Settle answered %d results for %d actions", cw.w, len(results), len(actions))
-		}
-		for i, r := range results {
-			rec.Reasons = append(rec.Reasons, r.GetErrorReason())
-			if r.GetErrorReason() != "" {
-				continue
-			}
-			switch actions[i].Action {
+		rec.Reasons = []string{reason}
+		if reason == "" {
+			switch s.Action {
 			case SettleAck:
-				cw.acked[ackKey(actions[i].Receipt)]++
+				cw.acked[ackKey(s.Receipt)]++
 			case SettleTerm:
-				cw.termed[tenantOfReceipt(actions[i].Receipt)]++
+				cw.termed[tenantOfReceipt(s.Receipt)]++
 			}
 		}
+	} else {
+		rec.Reason = reason
 	}
 	cw.rec.consume(ConsumeRecord{Worker: cw.w, Life: cw.life, Kind: ConsumeSettle, Consumer: cw.consumer, Settle: rec})
 	return nil
+}
+
+// settlementOutcome returns the outcome of a settlement or an extension
+// that a worker sent on its own, which failed with err, or nil when it took
+// effect. A failure of the receipt alone, RECEIPT_INVALID, is the outcome
+// OK with that reason: the request ran, and the receipt named no delivery
+// in progress.
+func settlementOutcome(err error) (Outcome, string, error) {
+	if ce, ok := errors.AsType[*connect.Error](err); ok && ce.IsRemote() {
+		reason, rerr := reasonOf(ce)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		if reason == reasons.ReceiptInvalid.Reason() {
+			return OK, reason, nil
+		}
+	}
+	o, _, reason, err := outcomeOf(err)
+	return o, reason, err
 }
 
 // ackKey returns the event ID of a receipt with the epoch of the SEEKs of
@@ -701,9 +736,9 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 			Step{SQL: "EMIT INTO " + cwOutStream + " TYPE $p1 PAYLOAD $p2", Params: []Value{StringValue("cw.done"), BytesValue([]byte(eventTag(m, 0)))}},
 		)
 		if structured {
-			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleAck})
+			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleAck, Target: cw.consumer})
 		} else {
-			steps = append(steps, Step{SQL: "ACK $p1", Params: []Value{receipt}})
+			steps = append(steps, Step{SQL: "ACK ON " + cw.consumer + " $p1", Params: []Value{receipt}})
 		}
 	case SettleNak:
 		s := cw.nak(msg.GetReceipt())
@@ -712,15 +747,23 @@ func (cw *consumerWorker) settleBatch(ctx context.Context, msg *osmiav1.Delivere
 			settlements = append(settlements, s)
 		case s.DelayMicros != nil:
 			iv, _ := timeval.IntervalFromMicros(*s.DelayMicros)
-			steps = append(steps, Step{SQL: "NAK $p1 DELAY $p2", Params: []Value{receipt, IntervalValue(iv)}})
+			steps = append(steps, Step{SQL: "NAK ON " + cw.consumer + " $p1 DELAY $p2", Params: []Value{receipt, IntervalValue(iv)}})
 		default:
-			steps = append(steps, Step{SQL: "NAK $p1 REASON $p2", Params: []Value{receipt, StringValue("retry later")}})
+			steps = append(steps, Step{SQL: "NAK ON " + cw.consumer + " $p1 REASON $p2", Params: []Value{receipt, StringValue("retry later")}})
+		}
+	case SettleDefer:
+		s := cw.deferOf(msg.GetReceipt())
+		if structured {
+			settlements = append(settlements, s)
+		} else {
+			iv, _ := timeval.IntervalFromMicros(*s.DelayMicros)
+			steps = append(steps, Step{SQL: "DEFER ON " + cw.consumer + " $p1 DELAY $p2 REASON $p3", Params: []Value{receipt, IntervalValue(iv), StringValue("rate limited")}})
 		}
 	case SettleTerm:
 		if structured {
-			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleTerm})
+			settlements = append(settlements, Settlement{Receipt: msg.GetReceipt(), Action: SettleTerm, Target: cw.consumer})
 		} else {
-			steps = append(steps, Step{SQL: "TERM $p1 REASON $p2", Params: []Value{receipt, StringValue("poison")}})
+			steps = append(steps, Step{SQL: "TERM ON " + cw.consumer + " $p1 REASON $p2", Params: []Value{receipt, StringValue("poison")}})
 		}
 	}
 	steps = append(steps, markerStepIn(tn, m))

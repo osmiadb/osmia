@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // cliRun is the result of one run of a command of the CLI.
@@ -316,5 +317,80 @@ func TestSQLGivesEachJSONColumnItsOwnKey(t *testing.T) {
 	r.wantExit(t, 0)
 	if got, want := strings.TrimSpace(r.stdout), `{"id":1,"id_2":2,"_3":3}`; got != want {
 		t.Errorf("the record is %s, want %s", got, want)
+	}
+}
+
+// osmia sql sends EXTEND ON outside a transaction with Extend: DELIVERY
+// extends a delivery of a Consumer, and SCHEDULED a scheduled event of a
+// Stream, which then becomes visible later. --tenant gives the request its
+// tenant. In BEGIN and in BEGIN CATALOG, EXTEND ON fails with
+// INVALID_REQUEST, and osmia sql exits with 1. An EXTEND ON that does not
+// parse fails with SQL_SYNTAX.
+func TestSQLCLISendsExtendOnWithExtend(t *testing.T) {
+	parallel(t)
+	s := startServer(t)
+	sqlCLI(t, s, "", "-c", createTKString+"; CREATE STREAM ev; CREATE CONSUMER w ON ev").wantExit(t, 0)
+	receiptOf := func(tenant, sql string) string {
+		t.Helper()
+		args := []string{"-c", sql}
+		if tenant != "" {
+			args = append([]string{"--tenant", "tk_string:" + tenant}, args...)
+		}
+		r := sqlCLI(t, s, "", args...)
+		r.wantExit(t, 0)
+		recs := r.jsonRecords(t)
+		if len(recs) != 1 {
+			t.Fatalf("%s gave %d records, want 1", sql, len(recs))
+		}
+		v, _ := recs[0]["receipt"].(string)
+		return v
+	}
+	visibleAt := func(tenant string) string {
+		t.Helper()
+		sql := "SELECT CAST(visible_at AS STRING) AS receipt FROM scheduled_events(ev)"
+		return receiptOf(tenant, sql)
+	}
+	scheduled := receiptOf("", "EMIT INTO ev TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt")
+	ofAcme := receiptOf("acme", "EMIT INTO ev TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt")
+	before, beforeAcme := visibleAt(""), visibleAt("acme")
+	pause(t, 10*time.Millisecond)
+	sqlCLI(t, s, "", "-c", "EXTEND ON ev SCHEDULED '"+scheduled+"'").wantExit(t, 0)
+	sqlCLI(t, s, "", "--tenant", "tk_string:acme", "-c", "EXTEND ON public.ev SCHEDULED '"+ofAcme+"'").wantExit(t, 0)
+	if after := visibleAt(""); after <= before {
+		t.Errorf("after EXTEND ON SCHEDULED, visible_at is %s, want after %s", after, before)
+	}
+	if after := visibleAt("acme"); after <= beforeAcme {
+		t.Errorf("after EXTEND ON SCHEDULED with --tenant, visible_at is %s, want after %s", after, beforeAcme)
+	}
+	mismatch := sqlCLI(t, s, "", "-c", "EXTEND ON ev SCHEDULED '"+ofAcme+"'")
+	mismatch.wantExit(t, 1)
+	if !strings.Contains(mismatch.stderr, "TENANT_MISMATCH") {
+		t.Errorf("EXTEND ON of a receipt of a tenant without --tenant wrote %q, want TENANT_MISMATCH", mismatch.stderr)
+	}
+
+	cl := newClient(t, s, entryGRPC)
+	cl.batch(t, sqlStep("EMIT INTO ev TYPE 'd' PAYLOAD X''"))
+	cs := cl.consume(t, "w")
+	cs.credit(t, 1)
+	delivery := cs.next(t).GetReceipt()
+	sqlCLI(t, s, "", "-c", "EXTEND ON w DELIVERY '"+delivery+"'").wantExit(t, 0)
+
+	for name, script := range map[string]string{
+		"BEGIN":          "BEGIN; EXTEND ON w DELIVERY '" + delivery + "'; COMMIT",
+		"BEGIN CATALOG":  "BEGIN CATALOG; EXTEND ON w DELIVERY '" + delivery + "'; COMMIT",
+		"a syntax error": "EXTEND ON w DELIVERY $p1",
+	} {
+		r := sqlCLI(t, s, "", "-c", script)
+		r.wantExit(t, 1)
+		want := "INVALID_REQUEST"
+		if name == "a syntax error" {
+			want = "SQL_SYNTAX"
+		}
+		if !strings.Contains(r.stderr, want) {
+			t.Errorf("EXTEND ON in %s wrote %q, want %s", name, r.stderr, want)
+		}
+	}
+	if r := cl.settleReasons(t, ackAction(delivery)); r[0] != "" {
+		t.Errorf("the ACK of the delivery after the refused EXTEND ON = %s, want the delivery in progress", r[0])
 	}
 }

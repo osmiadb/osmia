@@ -87,7 +87,7 @@ func TestTheStreamViewsCountTheScheduledEvents(t *testing.T) {
 			check(stream(7, 5, 2, 5, at(1)), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 			cl.checkQueryIn(t, "gamma", tenantSQL, tenantCols, []*osmiav1.Row{row(stringValue("gamma"), gamma)}, true)
 
-			cl.emitIn(t, "acme", sqlStep("CANCEL $p1", receipt))
+			cl.emitIn(t, "acme", sqlStep("CANCEL ON ev RECEIPT $p1", receipt))
 			acme = tenantRow{1, 0, 0, 1, at(3)}
 			check(stream(6, 3, 2, 4, at(1)), row(stringValue("acme"), acme), row(stringValue("beta"), beta), row(stringValue("gamma"), gamma))
 

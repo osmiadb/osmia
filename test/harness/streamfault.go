@@ -249,7 +249,9 @@ type compactSide interface {
 	waiting(ctx context.Context) (bool, error)
 	send(req *osmiav1.ConsumeRequest) error
 	receive() (*osmiav1.ConsumeResponse, error)
-	settle(ctx context.Context, req *osmiav1.SettleRequest) (*osmiav1.SettleResponse, error)
+	// settle sends the settlement s on its own, and returns its answer. It
+	// fails when the answer is one that the drive does not expect.
+	settle(ctx context.Context, s Settlement) (settleAnswer, error)
 	// close ends the stream of Consume.
 	close()
 }
@@ -315,8 +317,22 @@ func (c *compactConsume) send(req *osmiav1.ConsumeRequest) error { return c.stre
 
 func (c *compactConsume) receive() (*osmiav1.ConsumeResponse, error) { return c.stream.Receive() }
 
-func (c *compactConsume) settle(ctx context.Context, req *osmiav1.SettleRequest) (*osmiav1.SettleResponse, error) {
-	return c.client.db.Settle(ctx, req)
+func (c *compactConsume) settle(ctx context.Context, s Settlement) (settleAnswer, error) {
+	serr := sendSettlement(ctx, c.client.db, s)
+	o, reason, err := settlementOutcome(serr)
+	a := settleAnswer{outcome: o, reason: reason}
+	if serr != nil {
+		a.err = serr.Error()
+	}
+	return a, err
+}
+
+// settleAnswer is the answer to a settlement that the drive of a compaction
+// sent: its outcome, the reason of its failure, as settlementOutcome gives
+// them, and the text of its error, or "" for none.
+type settleAnswer struct {
+	outcome     Outcome
+	reason, err string
 }
 
 func (c *compactConsume) close() {
@@ -335,7 +351,7 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 		defer rec.mu.Unlock()
 		return rec.mark()
 	}
-	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Consumer: cwWorkName}}}
+	initReq := &osmiav1.ConsumeRequest{Action: &osmiav1.ConsumeRequest_Init{Init: &osmiav1.SubscribeInit{Target: cwWorkName}}}
 	if err := side.send(initReq); err != nil {
 		return nil, false, nil
 	}
@@ -377,27 +393,20 @@ func driveCompact(ctx context.Context, side compactSide, life, w int, rec *recor
 			unsettled++
 			break
 		}
-		actions := []Settlement{{Receipt: msg.GetReceipt(), Action: SettleAck}}
-		in, perr := protoSettleActions(actions)
-		if perr != nil {
-			return marks, false, perr
-		}
-		srec := &SettleRecord{Invoked: rec.position(), Actions: actions}
+		s := Settlement{Receipt: msg.GetReceipt(), Action: SettleAck, Target: cwWorkName, Tenant: deliveryTenant(msg)}
+		srec := &SettleRecord{Invoked: rec.position(), Actions: []Settlement{s}}
 		sInv := markNow()
-		out, serr := side.settle(ctx, &osmiav1.SettleRequest{Actions: in})
+		ans, serr := side.settle(ctx, s)
 		sDone := markNow()
-		o, _, reason, oerr := outcomeOf(serr)
-		if oerr != nil {
-			return marks, false, fmt.Errorf("worker %d: compact stream Settle: %w", w, oerr)
-		}
-		srec.Outcome, srec.Reason = o, reason
 		if serr != nil {
-			srec.Error = serr.Error()
+			return marks, false, fmt.Errorf("worker %d: compact stream ACK: %w", w, serr)
 		}
+		o := ans.outcome
+		srec.Outcome, srec.Error = o, ans.err
 		if o == OK {
-			for _, r := range out.GetResults() {
-				srec.Reasons = append(srec.Reasons, r.GetErrorReason())
-			}
+			srec.Reasons = []string{ans.reason}
+		} else {
+			srec.Reason = ans.reason
 		}
 		rec.consume(ConsumeRecord{Worker: w, Life: life, Kind: ConsumeSettle, Consumer: cwWorkName, Settle: srec})
 		marks = append(marks, consumeMark{invoke: sInv, done: sDone})

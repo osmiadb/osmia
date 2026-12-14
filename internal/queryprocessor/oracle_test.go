@@ -884,7 +884,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			"INSERT INTO rc_t (id, code, v) VALUES (4, 'c', 40) ON CONFLICT (code) DO UPDATE SET v = excluded.v",
 			"DELETE FROM rc_t WHERE id = 2",
 			"EMIT INTO rc_s TYPE 'e1' PAYLOAD X'01' VISIBLE AFTER INTERVAL '1 hour' NAMED 'rc_n1'",
-			"CANCEL FROM rc_s NAMED 'rc_n1'",
+			"CANCEL ON rc_s NAMED 'rc_n1'",
 		}
 		for i, sql := range dmlSteps {
 			acct := tx.Statement(i)

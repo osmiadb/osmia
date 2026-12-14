@@ -15,7 +15,7 @@ import (
 )
 
 // The tests in this file move events to the DLQ of a Consumer with Consume
-// and Settle on the gRPC entry point, and read the DLQ with
+// and TERM on the gRPC entry point, and read the DLQ with
 // dead_letters(<consumer>) on each entry point. Each test stops the clock
 // of the server, and moves it between the moves to the DLQ, so that the
 // times of the moves, and the order of the events by dead_lettered_at, are

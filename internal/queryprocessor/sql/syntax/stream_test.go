@@ -114,18 +114,16 @@ func TestStreamStatements(t *testing.T) {
 		},
 
 		// CANCEL.
-		{"CANCEL $p1", "(cancel $p1)"},
 		{"CANCEL ON orders.payment_timers RECEIPT $receipt", "(cancel (on orders.payment_timers) (receipt $receipt))"},
 		{"CANCEL ON orders.payment_timers NAMED 'order:123:expire'", "(cancel (on orders.payment_timers) (named 'order:123:expire'))"},
-		{"cancel 'abc';", "(cancel 'abc')"},
-		{"CANCEL (SELECT receipt FROM scheduled_events(s) WHERE name = $p1)", "(cancel (subquery (query (select [receipt] (from (func scheduled_events s)) (where (= name $p1))))))"},
-		{"CANCEL r || x", "(cancel (|| r x))"},
-		{"EXPLAIN CANCEL $p1", "(explain (cancel $p1))"},
-		{"CANCEL cancel", "(cancel cancel)"},
-		{"CANCEL FROM payment_timers NAMED 'order:123:expire'", "(cancel payment_timers (named 'order:123:expire'))"},
-		{"cancel from app.s named $p1 || 'x';", "(cancel app.s (named (|| $p1 'x')))"},
-		{"EXPLAIN CANCEL FROM s NAMED $p1", "(explain (cancel s (named $p1)))"},
-		{"CANCEL named", "(cancel named)"},
+		{"cancel on s receipt 'abc';", "(cancel (on s) (receipt 'abc'))"},
+		{"CANCEL ON s RECEIPT (SELECT receipt FROM scheduled_events(s) WHERE name = $p1)", "(cancel (on s) (receipt (subquery (query (select [receipt] (from (func scheduled_events s)) (where (= name $p1)))))))"},
+		{"CANCEL ON s RECEIPT r || x", "(cancel (on s) (receipt (|| r x)))"},
+		{"EXPLAIN CANCEL ON s RECEIPT $p1", "(explain (cancel (on s) (receipt $p1)))"},
+		{"CANCEL ON cancel RECEIPT cancel", "(cancel (on cancel) (receipt cancel))"},
+		{"cancel on app.s named $p1 || 'x';", "(cancel (on app.s) (named (|| $p1 'x')))"},
+		{"EXPLAIN CANCEL ON s NAMED $p1", "(explain (cancel (on s) (named $p1)))"},
+		{"CANCEL ON named NAMED named", "(cancel (on named) (named named))"},
 
 		// The words of the Stream statements are not reserved: each is a
 		// name where the grammar does not expect it.
@@ -224,16 +222,14 @@ func TestStreamStatementErrors(t *testing.T) {
 		{"EMIT INTO s TYPE 'a' PAYLOAD p ON ROW SKIP", "SKIP", "expected ERROR, found a name"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p ON ROW ERROR", "", "expected SKIP, found the end of the statement"},
 		{"EMIT INTO s TYPE 'a' PAYLOAD p IN BACKGROUND", "IN B", "expected the end of the statement, found a reserved word"},
-		{"CANCEL", "", "expected an expression, found the end of the statement"},
-		{"CANCEL FROM s", "", "expected NAMED, found the end of the statement"},
-		{"CANCEL FROM s NAMED", "", "expected an expression, found the end of the statement"},
-		{"CANCEL FROM NAMED 'n'", "'n'", "expected NAMED, found a string literal"},
-		{"CANCEL FROM s 'n'", "'n'", "expected NAMED, found a string literal"},
+		{"CANCEL", "", "expected ON, found the end of the statement"},
+		{"CANCEL $p1", "$p1", "expected ON, found a parameter"},
+		{"CANCEL FROM s NAMED 'n'", "FROM", "expected ON, found a reserved word"},
 		{"CANCEL ON s 'n'", "'n'", "expected RECEIPT or NAMED, found a string literal"},
 		{"CANCEL ON s RECEIPT", "", "expected an expression, found the end of the statement"},
 		{"CANCEL ON s NAMED", "", "expected an expression, found the end of the statement"},
-		{"CANCEL $p1 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
-		{"CANCEL $p1, $p2", ",", "expected the end of the statement, found ','"},
+		{"CANCEL ON s RECEIPT $p1 'secret'", "'secret'", "expected the end of the statement, found a string literal"},
+		{"CANCEL ON s RECEIPT $p1, $p2", ",", "expected the end of the statement, found ','"},
 	}
 	for _, tt := range tests {
 		off := len(tt.sql)
@@ -277,7 +273,7 @@ func TestStreamPositions(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := parsed.Statement.(*DropStream)
-	const cancel = "CANCEL  r || $p1"
+	const cancel = "CANCEL ON  q RECEIPT r || $p1"
 	parsed, err = Parse(cancel)
 	if err != nil {
 		t.Fatal(err)
@@ -313,6 +309,7 @@ func TestStreamPositions(t *testing.T) {
 		{drop, d, "DROP"},
 		{drop, d.Name, "s"},
 		{cancel, ca, "CANCEL"},
+		{cancel, ca.Target, "q RECEIPT"},
 		{cancel, ca.Receipt, "r ||"},
 	} {
 		got := tt.node.Pos()

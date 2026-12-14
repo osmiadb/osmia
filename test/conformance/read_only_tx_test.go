@@ -179,8 +179,8 @@ func TestAReadOnlyInteractiveTransactionReadsItsSnapshot(t *testing.T) {
 // A view of the namespace system is for Query alone. A statement that reads
 // one in a transaction fails with INVALID_REQUEST: in a batch that writes,
 // in a dry run, and in a read-only batch, in the FROM of the statement, of
-// a subquery, or of a WITH, and in EXPLAIN of such a SELECT. Query reads
-// the view.
+// a subquery, of a WITH, of INSERT ... SELECT, or of EMIT ... FROM, and in
+// EXPLAIN of such a SELECT, whatever the view reads. Query reads the view.
 func TestATransactionCannotReadASystemView(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -190,15 +190,19 @@ func TestATransactionCannotReadASystemView(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"))
+			cl.execDDL(t, sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM ev"))
 			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT count(*) FROM system.tables"}); got.code != 0 {
 				t.Fatalf("Query of system.tables = %v", got)
 			}
 			for _, sql := range []string{
 				"SELECT count(*) FROM system.tables",
+				"SELECT count(*) FROM system.table_stats",
+				"SELECT count(*) FROM system.inflight",
 				"SELECT id FROM t WHERE id IN (SELECT 1 FROM system.tables)",
-				"WITH v AS (SELECT name FROM system.tables) SELECT count(*) FROM v",
+				"WITH v AS (SELECT table_name FROM system.tables) SELECT count(*) FROM v",
 				"EXPLAIN SELECT count(*) FROM system.tables",
+				"INSERT INTO t (id) SELECT count(*) FROM system.tables",
+				"EMIT INTO ev TYPE table_name PAYLOAD X'' FROM system.tables",
 			} {
 				for _, tc := range []struct {
 					what string

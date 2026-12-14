@@ -21,7 +21,7 @@ const createBlobs = "CREATE TABLE blobs (id INT64, body STRING, PRIMARY KEY (id)
 
 // probeBlobRowValueOverhead measures the exact encoded value overhead (in bytes)
 // for a row of blobs (id INT64, body STRING) whose body uses a 4-byte length
-// prefix (same as a 32 MiB body), using only system.tables and /metrics.
+// prefix (same as a 32 MiB body), using only system.table_stats and /metrics.
 func probeBlobRowValueOverhead(t *testing.T, s *osmiaServer, cl *client) int {
 	t.Helper()
 	// Push shard_0's conflict history past meta's DDL entry so

@@ -19,13 +19,13 @@ func init() { register((*run).systemView) }
 // more.
 var errEnough = errors.New("the receiver of the rows of the view takes no more")
 
-// systemView runs the SystemView n: it reads the view in the transaction of
-// the run, with the state of the server that the leader gives, and passes
-// each row that the transaction sees. The size of a row is the size of its
+// systemView runs the SystemView n: it reads the view in the Query of the
+// run, in the mode of n, with the state of the server that the leader
+// gives, and passes each row that the Query sees. The size of a row is the size of its
 // values in a row of a result. Each row passes its turn through the
 // account.
 func (r *run) systemView(n *plan.SystemView, _ *bind.Env, _ []types.Value, out emit) error {
-	c := &sysview.Context{Catalog: r.tx.Catalog(), Look: r.tx.LookupRange, Tenant: r.tx.Tenant(), Acct: r.acct, Server: r.lead.Server(), Now: r.tx.Time()}
+	c := &sysview.Context{Catalog: r.tx.Catalog(), Look: r.tx.LookupRange, Mode: n.Mode, Tenant: r.tx.Tenant(), Acct: r.acct, Server: r.lead.Server(), Now: r.tx.Time()}
 	if sl, ok := r.tx.(interface {
 		SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error
 	}); ok {

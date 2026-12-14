@@ -581,10 +581,11 @@ func ReadStreamTotals(look Look, acct *account.Statement, id catalog.ObjectID) (
 // TenantStreamStats is what a shard holds of the events of one tenant of a
 // Stream, or of its events with no tenant.
 type TenantStreamStats struct {
-	// HasTenant is false for the events with no tenant, and Tenant is the
-	// tenant ID of the others.
-	HasTenant bool
-	Tenant    string
+	// HasTenant is false for the events with no tenant, and Tenant and
+	// TenantTypeID are the tenant ID and the tenant type of the others.
+	HasTenant    bool
+	Tenant       string
+	TenantTypeID uint64
 	// EventCount is the number of the events, visible and scheduled, and
 	// SizeBytes the sum of their sizes. ScheduledCount is the number of the
 	// scheduled events alone.
@@ -662,7 +663,7 @@ func tenantStats(look Look, acct *account.Statement, id catalog.ObjectID, kt key
 	tid, has := kt.ID()
 	count, size := stats.Events()
 	out := TenantStreamStats{
-		HasTenant: has, Tenant: tid, EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
+		HasTenant: has, Tenant: tid, TenantTypeID: kt.TypeID(), EventCount: count, SizeBytes: size, ScheduledCount: stats.ScheduledCount,
 		OldestVisibleAt: stats.OldestVisibleAt, NextScheduledAt: stats.NextScheduledAt, UnmatchedCount: stats.UnmatchedCount,
 	}
 	if stats.UnmatchedCount > 0 {

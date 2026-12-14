@@ -26,7 +26,7 @@ func columnsOf(t *testing.T, v systemviews.View, names ...string) []*osmiav1.Col
 	return out
 }
 
-// system.streams and system.stream_tenants count the scheduled events in
+// system.stream_stats and system.stream_tenants count the scheduled events in
 // event_count and size_bytes, and apart in scheduled_event_count, with the
 // earliest visible_at of them in next_scheduled_at, NULL when there is none.
 // unmatched_count counts the visible events alone. A tenant with scheduled
@@ -61,8 +61,8 @@ func TestTheStreamViewsCountTheScheduledEvents(t *testing.T) {
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev TYPE 'v' PAYLOAD X''"), scheduled("05", 4, ""))
 			cl.emitIn(t, "gamma", scheduled("", 3.5, ""))
 
-			streamCols := columnsOf(t, systemviews.Streams, "event_count", "size_bytes", "unmatched_count", "scheduled_event_count", "next_scheduled_at")
-			streamSQL := "SELECT " + names(streamCols) + " FROM system.streams"
+			streamCols := columnsOf(t, systemviews.StreamStats, "event_count", "size_bytes", "unmatched_count", "scheduled_event_count", "next_scheduled_at")
+			streamSQL := "SELECT " + names(streamCols) + " FROM system.stream_stats"
 			stream := func(events, size, unmatched, sched uint64, next *osmiav1.Value) []*osmiav1.Row {
 				return []*osmiav1.Row{values(uint64Value(events), uint64Value(size), uint64Value(unmatched), uint64Value(sched), next)}
 			}

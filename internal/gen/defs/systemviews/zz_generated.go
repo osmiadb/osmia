@@ -56,7 +56,7 @@ func (a Access) Description() string {
 	case AccessAuthenticated:
 		return "An authenticated credential can read it with no other privilege"
 	case AccessTenant:
-		return "Read by the rules of a table that declares `TENANT KEY (tenant)`. A transaction or `Query` with a tenant ID sees only the rows of its tenant. A `Query` without a tenant ID sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
+		return "Read by the rules of a table that declares `TENANT KEY (tenant)`. A `Query` with a tenant ID sees only the rows of its tenant. A `CROSS TENANT` query sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
 	case AccessOwner:
 		return "A credential sees and operates on only the rows that the same credential registered or runs. `admin` sees and operates on every row, and `monitor` only reads every row"
 	case AccessOperator:
@@ -103,7 +103,7 @@ func Lookup(name string) (View, bool) {
 
 // All returns every view, in the order of the list.
 func All() []View {
-	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableTenants, Columns, Indexes, Links, Constraints, Streams, StreamTenants, Consumers, ConsumerTenants, Inflight, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
+	return []View{Server, Cluster, Shards, Settings, Schemas, Types, Tables, TableStats, TableTenants, Columns, Indexes, Links, Constraints, Streams, StreamStats, StreamTenants, Consumers, ConsumerStats, ConsumerTenants, Inflight, Jobs, Queries, StatementStats, Tokens, TokenIssuers, Roles, Grants}
 }
 
 // The views of the list, in the order of the list.
@@ -115,23 +115,26 @@ var (
 	Schemas         = View{5}  // system.schemas
 	Types           = View{6}  // system.types
 	Tables          = View{7}  // system.tables
-	TableTenants    = View{8}  // system.table_tenants
-	Columns         = View{9}  // system.columns
-	Indexes         = View{10} // system.indexes
-	Links           = View{11} // system.links
-	Constraints     = View{12} // system.constraints
-	Streams         = View{13} // system.streams
-	StreamTenants   = View{14} // system.stream_tenants
-	Consumers       = View{15} // system.consumers
-	ConsumerTenants = View{16} // system.consumer_tenants
-	Inflight        = View{17} // system.inflight
-	Jobs            = View{18} // system.jobs
-	Queries         = View{19} // system.queries
-	StatementStats  = View{20} // system.statement_stats
-	Tokens          = View{21} // system.tokens
-	TokenIssuers    = View{22} // system.token_issuers
-	Roles           = View{23} // system.roles
-	Grants          = View{24} // system.grants
+	TableStats      = View{8}  // system.table_stats
+	TableTenants    = View{9}  // system.table_tenants
+	Columns         = View{10} // system.columns
+	Indexes         = View{11} // system.indexes
+	Links           = View{12} // system.links
+	Constraints     = View{13} // system.constraints
+	Streams         = View{14} // system.streams
+	StreamStats     = View{15} // system.stream_stats
+	StreamTenants   = View{16} // system.stream_tenants
+	Consumers       = View{17} // system.consumers
+	ConsumerStats   = View{18} // system.consumer_stats
+	ConsumerTenants = View{19} // system.consumer_tenants
+	Inflight        = View{20} // system.inflight
+	Jobs            = View{21} // system.jobs
+	Queries         = View{22} // system.queries
+	StatementStats  = View{23} // system.statement_stats
+	Tokens          = View{24} // system.tokens
+	TokenIssuers    = View{25} // system.token_issuers
+	Roles           = View{26} // system.roles
+	Grants          = View{27} // system.grants
 )
 
 // Column is a column of a view or of the rows of a statement. Code outside
@@ -189,6 +192,8 @@ type Handlers[C, V any] interface {
 	Types(v View) Reader[C, TypesRow[V]]
 	// Tables returns what reads system.tables.
 	Tables(v View) Reader[C, TablesRow[V]]
+	// TableStats returns what reads system.table_stats.
+	TableStats(v View) Reader[C, TableStatsRow[V]]
 	// TableTenants returns what reads system.table_tenants.
 	TableTenants(v View) Reader[C, TableTenantsRow[V]]
 	// Columns returns what reads system.columns.
@@ -201,10 +206,14 @@ type Handlers[C, V any] interface {
 	Constraints(v View) Reader[C, ConstraintsRow[V]]
 	// Streams returns what reads system.streams.
 	Streams(v View) Reader[C, StreamsRow[V]]
+	// StreamStats returns what reads system.stream_stats.
+	StreamStats(v View) Reader[C, StreamStatsRow[V]]
 	// StreamTenants returns what reads system.stream_tenants.
 	StreamTenants(v View) Reader[C, StreamTenantsRow[V]]
 	// Consumers returns what reads system.consumers.
 	Consumers(v View) Reader[C, ConsumersRow[V]]
+	// ConsumerStats returns what reads system.consumer_stats.
+	ConsumerStats(v View) Reader[C, ConsumerStatsRow[V]]
 	// ConsumerTenants returns what reads system.consumer_tenants.
 	ConsumerTenants(v View) Reader[C, ConsumerTenantsRow[V]]
 	// Inflight returns what reads system.inflight.
@@ -235,23 +244,26 @@ func NewTable[C, V any](impl Handlers[C, V]) Table[C, V] {
 	t.r[5] = values(impl.Schemas(Schemas))
 	t.r[6] = values(impl.Types(Types))
 	t.r[7] = values(impl.Tables(Tables))
-	t.r[8] = values(impl.TableTenants(TableTenants))
-	t.r[9] = values(impl.Columns(Columns))
-	t.r[10] = values(impl.Indexes(Indexes))
-	t.r[11] = values(impl.Links(Links))
-	t.r[12] = values(impl.Constraints(Constraints))
-	t.r[13] = values(impl.Streams(Streams))
-	t.r[14] = values(impl.StreamTenants(StreamTenants))
-	t.r[15] = values(impl.Consumers(Consumers))
-	t.r[16] = values(impl.ConsumerTenants(ConsumerTenants))
-	t.r[17] = values(impl.Inflight(Inflight))
-	t.r[18] = values(impl.Jobs(Jobs))
-	t.r[19] = values(impl.Queries(Queries))
-	t.r[20] = values(impl.StatementStats(StatementStats))
-	t.r[21] = values(impl.Tokens(Tokens))
-	t.r[22] = values(impl.TokenIssuers(TokenIssuers))
-	t.r[23] = values(impl.Roles(Roles))
-	t.r[24] = values(impl.Grants(Grants))
+	t.r[8] = values(impl.TableStats(TableStats))
+	t.r[9] = values(impl.TableTenants(TableTenants))
+	t.r[10] = values(impl.Columns(Columns))
+	t.r[11] = values(impl.Indexes(Indexes))
+	t.r[12] = values(impl.Links(Links))
+	t.r[13] = values(impl.Constraints(Constraints))
+	t.r[14] = values(impl.Streams(Streams))
+	t.r[15] = values(impl.StreamStats(StreamStats))
+	t.r[16] = values(impl.StreamTenants(StreamTenants))
+	t.r[17] = values(impl.Consumers(Consumers))
+	t.r[18] = values(impl.ConsumerStats(ConsumerStats))
+	t.r[19] = values(impl.ConsumerTenants(ConsumerTenants))
+	t.r[20] = values(impl.Inflight(Inflight))
+	t.r[21] = values(impl.Jobs(Jobs))
+	t.r[22] = values(impl.Queries(Queries))
+	t.r[23] = values(impl.StatementStats(StatementStats))
+	t.r[24] = values(impl.Tokens(Tokens))
+	t.r[25] = values(impl.TokenIssuers(TokenIssuers))
+	t.r[26] = values(impl.Roles(Roles))
+	t.r[27] = values(impl.Grants(Grants))
 	return t
 }
 
@@ -325,20 +337,22 @@ func (r ClusterRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type ShardsRow[V any] struct {
-	ShardId      V // shard_id STRING
-	Epoch        V // epoch UINT64
-	BucketStart  V // bucket_start Nullable(UINT64)
-	BucketEnd    V // bucket_end Nullable(UINT64)
-	PinnedTenant V // pinned_tenant Nullable(STRING)
-	LeaderNodeId V // leader_node_id Nullable(STRING)
-	Replicas     V // replicas Array(STRING)
-	Learners     V // learners Array(STRING)
-	Splitting    V // splitting BOOL
+	ShardId          V // shard_id STRING
+	ShardKind        V // shard_kind STRING
+	Epoch            V // epoch UINT64
+	BucketStart      V // bucket_start Nullable(UINT64)
+	BucketEnd        V // bucket_end Nullable(UINT64)
+	PinnedTenantType V // pinned_tenant_type Nullable(STRING)
+	PinnedTenant     V // pinned_tenant Nullable(STRING)
+	LeaderNodeId     V // leader_node_id Nullable(STRING)
+	Replicas         V // replicas Array(STRING)
+	Learners         V // learners Array(STRING)
+	Splitting        V // splitting BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ShardsRow[V]) Values() []V {
-	return []V{r.ShardId, r.Epoch, r.BucketStart, r.BucketEnd, r.PinnedTenant, r.LeaderNodeId, r.Replicas, r.Learners, r.Splitting}
+	return []V{r.ShardId, r.ShardKind, r.Epoch, r.BucketStart, r.BucketEnd, r.PinnedTenantType, r.PinnedTenant, r.LeaderNodeId, r.Replicas, r.Learners, r.Splitting}
 }
 
 // SettingsRow is a row of system.settings, with one field for each column. The linter
@@ -378,11 +392,12 @@ type TypesRow[V any] struct {
 	SchemaName V // schema_name STRING
 	TypeName   V // type_name STRING
 	BaseType   V // base_type STRING
+	IsTenant   V // is_tenant BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r TypesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TypeName, r.BaseType}
+	return []V{r.SchemaName, r.TypeName, r.BaseType, r.IsTenant}
 }
 
 // TablesRow is a row of system.tables, with one field for each column. The linter
@@ -390,17 +405,33 @@ func (r TypesRow[V]) Values() []V {
 //
 //exhaustruct:enforce
 type TablesRow[V any] struct {
-	SchemaName   V // schema_name STRING
-	TableName    V // table_name STRING
-	TenantColumn V // tenant_column Nullable(STRING)
-	RowCount     V // row_count UINT64
-	SizeBytes    V // size_bytes UINT64
-	IsShared     V // is_shared BOOL
+	SchemaName      V // schema_name STRING
+	TableName       V // table_name STRING
+	Scope           V // scope STRING
+	TenantType      V // tenant_type Nullable(STRING)
+	TenantKeyColumn V // tenant_key_column Nullable(STRING)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r TablesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.TenantColumn, r.RowCount, r.SizeBytes, r.IsShared}
+	return []V{r.SchemaName, r.TableName, r.Scope, r.TenantType, r.TenantKeyColumn}
+}
+
+// TableStatsRow is a row of system.table_stats, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type TableStatsRow[V any] struct {
+	SchemaName V // schema_name STRING
+	TableName  V // table_name STRING
+	Scope      V // scope STRING
+	RowCount   V // row_count UINT64
+	SizeBytes  V // size_bytes UINT64
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r TableStatsRow[V]) Values() []V {
+	return []V{r.SchemaName, r.TableName, r.Scope, r.RowCount, r.SizeBytes}
 }
 
 // TableTenantsRow is a row of system.table_tenants, with one field for each column. The linter
@@ -410,6 +441,7 @@ func (r TablesRow[V]) Values() []V {
 type TableTenantsRow[V any] struct {
 	SchemaName V // schema_name STRING
 	TableName  V // table_name STRING
+	TenantType V // tenant_type STRING
 	Tenant     V // tenant STRING
 	RowCount   V // row_count UINT64
 	SizeBytes  V // size_bytes UINT64
@@ -417,7 +449,7 @@ type TableTenantsRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r TableTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.Tenant, r.RowCount, r.SizeBytes}
+	return []V{r.SchemaName, r.TableName, r.TenantType, r.Tenant, r.RowCount, r.SizeBytes}
 }
 
 // ColumnsRow is a row of system.columns, with one field for each column. The linter
@@ -426,10 +458,12 @@ func (r TableTenantsRow[V]) Values() []V {
 //exhaustruct:enforce
 type ColumnsRow[V any] struct {
 	SchemaName      V // schema_name STRING
-	TableName       V // table_name STRING
+	ObjectType      V // object_type STRING
+	ObjectName      V // object_name STRING
 	ColumnName      V // column_name STRING
 	OrdinalPosition V // ordinal_position UINT64
 	DataType        V // data_type STRING
+	IsNullable      V // is_nullable BOOL
 	DefaultExpr     V // default_expr Nullable(STRING)
 	GeneratedExpr   V // generated_expr Nullable(STRING)
 	AutoIncrement   V // auto_increment BOOL
@@ -437,7 +471,7 @@ type ColumnsRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r ColumnsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.ColumnName, r.OrdinalPosition, r.DataType, r.DefaultExpr, r.GeneratedExpr, r.AutoIncrement}
+	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.ColumnName, r.OrdinalPosition, r.DataType, r.IsNullable, r.DefaultExpr, r.GeneratedExpr, r.AutoIncrement}
 }
 
 // IndexesRow is a row of system.indexes, with one field for each column. The linter
@@ -446,17 +480,16 @@ func (r ColumnsRow[V]) Values() []V {
 //exhaustruct:enforce
 type IndexesRow[V any] struct {
 	SchemaName         V // schema_name STRING
-	TableName          V // table_name STRING
+	ObjectType         V // object_type STRING
+	ObjectName         V // object_name STRING
 	ColumnName         V // column_name STRING
 	MultiValued        V // multi_valued BOOL
 	KeyEncodingVersion V // key_encoding_version UINT64
-	IsExplicit         V // is_explicit BOOL
-	IsLinkAuto         V // is_link_auto BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r IndexesRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.ColumnName, r.MultiValued, r.KeyEncodingVersion, r.IsExplicit, r.IsLinkAuto}
+	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.ColumnName, r.MultiValued, r.KeyEncodingVersion}
 }
 
 // LinksRow is a row of system.links, with one field for each column. The linter
@@ -465,16 +498,18 @@ func (r IndexesRow[V]) Values() []V {
 //exhaustruct:enforce
 type LinksRow[V any] struct {
 	SchemaName   V // schema_name STRING
-	TableName    V // table_name STRING
+	ObjectType   V // object_type STRING
+	ObjectName   V // object_name STRING
 	LinkName     V // link_name STRING
 	ColumnNames  V // column_names Array(STRING)
 	TargetSchema V // target_schema STRING
 	TargetName   V // target_name STRING
+	IsEnforced   V // is_enforced BOOL
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r LinksRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.LinkName, r.ColumnNames, r.TargetSchema, r.TargetName}
+	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.LinkName, r.ColumnNames, r.TargetSchema, r.TargetName, r.IsEnforced}
 }
 
 // ConstraintsRow is a row of system.constraints, with one field for each column. The linter
@@ -483,16 +518,18 @@ func (r LinksRow[V]) Values() []V {
 //exhaustruct:enforce
 type ConstraintsRow[V any] struct {
 	SchemaName         V // schema_name STRING
-	TableName          V // table_name STRING
+	ObjectType         V // object_type STRING
+	ObjectName         V // object_name STRING
 	ConstraintName     V // constraint_name STRING
 	ConstraintType     V // constraint_type STRING
-	Definition         V // definition STRING
+	ColumnNames        V // column_names Array(STRING)
+	CheckExpr          V // check_expr Nullable(STRING)
 	KeyEncodingVersion V // key_encoding_version Nullable(UINT64)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConstraintsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.TableName, r.ConstraintName, r.ConstraintType, r.Definition, r.KeyEncodingVersion}
+	return []V{r.SchemaName, r.ObjectType, r.ObjectName, r.ConstraintName, r.ConstraintType, r.ColumnNames, r.CheckExpr, r.KeyEncodingVersion}
 }
 
 // StreamsRow is a row of system.streams, with one field for each column. The linter
@@ -513,18 +550,32 @@ type StreamsRow[V any] struct {
 	CronBlockedReason     V // cron_blocked_reason Nullable(STRING)
 	CronLastScheduledAt   V // cron_last_scheduled_at Nullable(TIMESTAMP)
 	CronSkippedCount      V // cron_skipped_count UINT64
-	EventCount            V // event_count UINT64
-	SizeBytes             V // size_bytes UINT64
-	UtilizationPct        V // utilization_pct Nullable(FLOAT64)
-	UnmatchedCount        V // unmatched_count UINT64
-	OldestUnmatchedAge    V // oldest_unmatched_age Nullable(INTERVAL)
-	ScheduledEventCount   V // scheduled_event_count UINT64
-	NextScheduledAt       V // next_scheduled_at Nullable(TIMESTAMP)
 }
 
 // Values returns the values of the row, in the order of the columns.
 func (r StreamsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.StreamName, r.Retention, r.MaxAge, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.OnFull, r.Cron, r.CronTimeZone, r.CronNextAt, r.CronBlockedReason, r.CronLastScheduledAt, r.CronSkippedCount, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge, r.ScheduledEventCount, r.NextScheduledAt}
+	return []V{r.SchemaName, r.StreamName, r.Retention, r.MaxAge, r.MaxSizeBytes, r.MaxSizePerTenantBytes, r.OnFull, r.Cron, r.CronTimeZone, r.CronNextAt, r.CronBlockedReason, r.CronLastScheduledAt, r.CronSkippedCount}
+}
+
+// StreamStatsRow is a row of system.stream_stats, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type StreamStatsRow[V any] struct {
+	SchemaName          V // schema_name STRING
+	StreamName          V // stream_name STRING
+	EventCount          V // event_count UINT64
+	SizeBytes           V // size_bytes UINT64
+	UtilizationPct      V // utilization_pct Nullable(FLOAT64)
+	UnmatchedCount      V // unmatched_count UINT64
+	OldestUnmatchedAge  V // oldest_unmatched_age Nullable(INTERVAL)
+	ScheduledEventCount V // scheduled_event_count UINT64
+	NextScheduledAt     V // next_scheduled_at Nullable(TIMESTAMP)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r StreamStatsRow[V]) Values() []V {
+	return []V{r.SchemaName, r.StreamName, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge, r.ScheduledEventCount, r.NextScheduledAt}
 }
 
 // StreamTenantsRow is a row of system.stream_tenants, with one field for each column. The linter
@@ -534,7 +585,8 @@ func (r StreamsRow[V]) Values() []V {
 type StreamTenantsRow[V any] struct {
 	SchemaName          V // schema_name STRING
 	StreamName          V // stream_name STRING
-	Tenant              V // tenant Nullable(STRING)
+	TenantType          V // tenant_type STRING
+	Tenant              V // tenant STRING
 	EventCount          V // event_count UINT64
 	SizeBytes           V // size_bytes UINT64
 	UtilizationPct      V // utilization_pct Nullable(FLOAT64)
@@ -546,7 +598,7 @@ type StreamTenantsRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r StreamTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.StreamName, r.Tenant, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge, r.ScheduledEventCount, r.NextScheduledAt}
+	return []V{r.SchemaName, r.StreamName, r.TenantType, r.Tenant, r.EventCount, r.SizeBytes, r.UtilizationPct, r.UnmatchedCount, r.OldestUnmatchedAge, r.ScheduledEventCount, r.NextScheduledAt}
 }
 
 // ConsumersRow is a row of system.consumers, with one field for each column. The linter
@@ -566,6 +618,24 @@ type ConsumersRow[V any] struct {
 	RetryDelayMax          V // retry_delay_max INTERVAL
 	DeadLetterMaxAge       V // dead_letter_max_age Nullable(INTERVAL)
 	DeadLetterMaxSizeBytes V // dead_letter_max_size_bytes Nullable(UINT64)
+}
+
+// Values returns the values of the row, in the order of the columns.
+func (r ConsumersRow[V]) Values() []V {
+	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.Filter, r.MaxInflightPerTenant, r.AckWait, r.MaxDeliver, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes}
+}
+
+// ConsumerStatsRow is a row of system.consumer_stats, with one field for each column. The linter
+// exhaustruct fails on a literal of it that does not set every field.
+//
+//exhaustruct:enforce
+type ConsumerStatsRow[V any] struct {
+	SchemaName             V // schema_name STRING
+	ConsumerName           V // consumer_name STRING
+	StreamSchema           V // stream_schema STRING
+	StreamName             V // stream_name STRING
+	State                  V // state STRING
+	PausedAt               V // paused_at Nullable(TIMESTAMP)
 	WorkerCount            V // worker_count UINT64
 	LagCount               V // lag_count UINT64
 	InflightCount          V // inflight_count UINT64
@@ -575,13 +645,11 @@ type ConsumersRow[V any] struct {
 	DeadLetterCount        V // dead_letter_count UINT64
 	DeadLetterSizeBytes    V // dead_letter_size_bytes UINT64
 	DeadLetterDroppedCount V // dead_letter_dropped_count UINT64
-	State                  V // state STRING
-	PausedAt               V // paused_at Nullable(TIMESTAMP)
 }
 
 // Values returns the values of the row, in the order of the columns.
-func (r ConsumersRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.Filter, r.MaxInflightPerTenant, r.AckWait, r.MaxDeliver, r.RetryDelayMin, r.RetryDelayMax, r.DeadLetterMaxAge, r.DeadLetterMaxSizeBytes, r.WorkerCount, r.LagCount, r.InflightCount, r.OldestPendingAge, r.BlockedOrderingKeys, r.DroppedUnconsumedCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterDroppedCount, r.State, r.PausedAt}
+func (r ConsumerStatsRow[V]) Values() []V {
+	return []V{r.SchemaName, r.ConsumerName, r.StreamSchema, r.StreamName, r.State, r.PausedAt, r.WorkerCount, r.LagCount, r.InflightCount, r.OldestPendingAge, r.BlockedOrderingKeys, r.DroppedUnconsumedCount, r.DeadLetterCount, r.DeadLetterSizeBytes, r.DeadLetterDroppedCount}
 }
 
 // ConsumerTenantsRow is a row of system.consumer_tenants, with one field for each column. The linter
@@ -591,7 +659,8 @@ func (r ConsumersRow[V]) Values() []V {
 type ConsumerTenantsRow[V any] struct {
 	SchemaName          V // schema_name STRING
 	ConsumerName        V // consumer_name STRING
-	Tenant              V // tenant Nullable(STRING)
+	TenantType          V // tenant_type STRING
+	Tenant              V // tenant STRING
 	LagCount            V // lag_count UINT64
 	InflightCount       V // inflight_count UINT64
 	OldestPendingAge    V // oldest_pending_age Nullable(INTERVAL)
@@ -602,7 +671,7 @@ type ConsumerTenantsRow[V any] struct {
 
 // Values returns the values of the row, in the order of the columns.
 func (r ConsumerTenantsRow[V]) Values() []V {
-	return []V{r.SchemaName, r.ConsumerName, r.Tenant, r.LagCount, r.InflightCount, r.OldestPendingAge, r.BlockedOrderingKeys, r.DeadLetterCount, r.DeadLetterSizeBytes}
+	return []V{r.SchemaName, r.ConsumerName, r.TenantType, r.Tenant, r.LagCount, r.InflightCount, r.OldestPendingAge, r.BlockedOrderingKeys, r.DeadLetterCount, r.DeadLetterSizeBytes}
 }
 
 // InflightRow is a row of system.inflight, with one field for each column. The linter
@@ -829,9 +898,11 @@ var viewTable = [...]viewEntry{
 	}},
 	{name: "shards", access: AccessOperator, columns: []Column{
 		{name: "shard_id", typeName: "STRING", typ: sqltypes.String, description: "The ID of the shard (`'meta'`, `'global'`, `'shard_1'`, and so on)"},
+		{name: "shard_kind", typeName: "STRING", typ: sqltypes.String, description: "`'META'` for the Meta Shard, `'GLOBAL'` for the Global Shard, and `'TENANT'` for a Tenant Shard"},
 		{name: "epoch", typeName: "UINT64", typ: sqltypes.Uint64, description: "The `epoch` of the current `ShardMap`"},
-		{name: "bucket_start", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The start of the range of the virtual buckets that the shard serves, included. `NULL` for Meta, Shard 0, and a shard dedicated to a pinned tenant"},
+		{name: "bucket_start", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The start of the range of the virtual buckets that the shard serves, included. `NULL` for the Meta Shard, the Global Shard, and a shard dedicated to a pinned tenant"},
 		{name: "bucket_end", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The end of the range of the virtual buckets that the shard serves, not included. `NULL` for the same shards as `bucket_start`"},
+		{name: "pinned_tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type, as `<schema>.<type>`, of the tenant that the shard is dedicated to. `NULL` for any other shard"},
 		{name: "pinned_tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID that the shard is dedicated to. `NULL` for any other shard"},
 		{name: "leader_node_id", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The node ID of the current leader. `NULL` when the shard has no leader"},
 		{name: "replicas", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The node IDs of the nodes that have a replica"},
@@ -851,55 +922,68 @@ var viewTable = [...]viewEntry{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "type_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the nominal type"},
 		{name: "base_type", typeName: "STRING", typ: sqltypes.String, description: "The underlying scalar type"},
+		{name: "is_tenant", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `CREATE TENANT TYPE` defined the type"},
 	}},
 	{name: "tables", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
-		{name: "tenant_column", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the column that `TENANT KEY` declares. `NULL` for a table that does not declare `TENANT KEY`"},
+		{name: "scope", typeName: "STRING", typ: sqltypes.String, description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)"},
+		{name: "tenant_type", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant type of `TENANT KEY`, as `<schema>.<type>`. `NULL` unless `scope` is `'TENANT'`"},
+		{name: "tenant_key_column", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The name of the column that `TENANT KEY` declares. `NULL` unless `scope` is `'TENANT'`"},
+	}},
+	{name: "table_stats", access: AccessAuthenticated, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "scope", typeName: "STRING", typ: sqltypes.String, description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)"},
 		{name: "row_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the rows (an estimate)"},
-		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total size of the table and its indexes, in bytes"},
-		{name: "is_shared", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the table declares `SHARED`"},
+		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total size of the table and its indexes, in bytes: the sum over every Tenant Shard when `scope` is `'TENANT'`, and the size on the Global Shard otherwise"},
 	}},
 	{name: "table_tenants", access: AccessTenant, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "tenant_type", typeName: "STRING", typ: sqltypes.String, description: "The tenant type, as `<schema>.<type>`"},
 		{name: "tenant", typeName: "STRING", typ: sqltypes.String, description: "The tenant ID"},
 		{name: "row_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the rows (an estimate)"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size, in bytes"},
 	}},
 	{name: "columns", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
-		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object: `'TABLE'`"},
+		{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
 		{name: "column_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the column"},
 		{name: "ordinal_position", typeName: "UINT64", typ: sqltypes.Uint64, description: "The position of the column (counted from 1)"},
 		{name: "data_type", typeName: "STRING", typ: sqltypes.String, description: "The name of the type (for example `'INT64'`, `'Nullable(STRING)'`, `'DECIMAL(12, 2)'`)"},
+		{name: "is_nullable", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the column takes `NULL`"},
 		{name: "default_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The `DEFAULT` expression. `NULL` when none is given"},
 		{name: "generated_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The expression of a generated column. `NULL` for an ordinary column"},
 		{name: "auto_increment", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether `AUTO_INCREMENT` is declared"},
 	}},
 	{name: "indexes", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
-		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object: `'TABLE'`"},
+		{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
 		{name: "column_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the indexed column"},
 		{name: "multi_valued", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether it is a multi-valued index of an `Array(T)`"},
 		{name: "key_encoding_version", typeName: "UINT64", typ: sqltypes.Uint64, description: "The version of the encoding of the keys of the entries of the index"},
-		{name: "is_explicit", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether an explicit `INDEX (<column>)` is declared"},
-		{name: "is_link_auto", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether a non-primary-key-prefix `LINK` maintains the index"},
 	}},
 	{name: "links", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
-		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object: `'TABLE'`"},
+		{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object that declares the link"},
 		{name: "link_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the link"},
 		{name: "column_names", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The constituent columns of the link, in order"},
 		{name: "target_schema", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the target table"},
 		{name: "target_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the target table"},
+		{name: "is_enforced", typeName: "BOOL", typ: sqltypes.Bool, description: "Whether the link is `LINK ... ENFORCED`"},
 	}},
 	{name: "constraints", access: AccessAuthenticated, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
-		{name: "table_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the table"},
+		{name: "object_type", typeName: "STRING", typ: sqltypes.String, description: "The kind of the object: `'TABLE'`"},
+		{name: "object_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the object"},
 		{name: "constraint_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the constraint"},
 		{name: "constraint_type", typeName: "STRING", typ: sqltypes.String, description: "`'PRIMARY_KEY'`, `'UNIQUE'`, or `'CHECK'`"},
-		{name: "definition", typeName: "STRING", typ: sqltypes.String, description: "The columns of the constraint in order, or the condition of `CHECK`"},
+		{name: "column_names", typeName: "Array(STRING)", typ: sqltypes.Array, element: sqltypes.String, description: "The columns of a primary key or a unique constraint, in order. An empty array for `'CHECK'`"},
+		{name: "check_expr", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The condition of `'CHECK'`. `NULL` for `'PRIMARY_KEY'` and `'UNIQUE'`"},
 		{name: "key_encoding_version", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The version of the encoding of the keys. For a primary key, the version of the rows of the table. For a unique constraint, the version of its entries. `NULL` for a `CHECK` constraint"},
 	}},
 	{name: "streams", access: AccessAuthenticated, columns: []Column{
@@ -916,6 +1000,10 @@ var viewTable = [...]viewEntry{
 		{name: "cron_blocked_reason", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "Why the tick waits without being emitted: `'STREAM_FULL'` or `'DISK_FULL'`. `NULL` when it does not wait"},
 		{name: "cron_last_scheduled_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The scheduled time of the last tick that was emitted. `NULL` when none has been emitted"},
 		{name: "cron_skipped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the ticks that were not emitted"},
+	}},
+	{name: "stream_stats", access: AccessAuthenticated, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "stream_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Stream"},
 		{name: "event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events that it holds"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of what it holds, in bytes"},
 		{name: "utilization_pct", typeName: "Nullable(FLOAT64)", typ: sqltypes.Float64, nullable: true, description: "The use relative to `max_size` (0 to 100). `NULL` when there is no limit"},
@@ -927,10 +1015,11 @@ var viewTable = [...]viewEntry{
 	{name: "stream_tenants", access: AccessTenant, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "stream_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Stream"},
-		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID. `NULL` for the events with no tenant"},
+		{name: "tenant_type", typeName: "STRING", typ: sqltypes.String, description: "The tenant type, as `<schema>.<type>`"},
+		{name: "tenant", typeName: "STRING", typ: sqltypes.String, description: "The tenant ID"},
 		{name: "event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events that it holds"},
 		{name: "size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of what it holds, in bytes"},
-		{name: "utilization_pct", typeName: "Nullable(FLOAT64)", typ: sqltypes.Float64, nullable: true, description: "The use relative to `max_size_per_tenant`. `NULL` for the row of the events with no tenant, and when there is no limit"},
+		{name: "utilization_pct", typeName: "Nullable(FLOAT64)", typ: sqltypes.Float64, nullable: true, description: "The use relative to `max_size_per_tenant`. `NULL` when there is no limit"},
 		{name: "unmatched_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the visible events of a `'WORKQUEUE'` Stream that match no filter"},
 		{name: "oldest_unmatched_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The age of the oldest of those events"},
 		{name: "scheduled_event_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the scheduled events that it holds and that are not visible"},
@@ -949,6 +1038,14 @@ var viewTable = [...]viewEntry{
 		{name: "retry_delay_max", typeName: "INTERVAL", typ: sqltypes.Interval, description: "The setting `retry_delay_max`"},
 		{name: "dead_letter_max_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "The setting `dead_letter_max_age`. `NULL` when there is no limit"},
 		{name: "dead_letter_max_size_bytes", typeName: "Nullable(UINT64)", typ: sqltypes.Uint64, nullable: true, description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit"},
+	}},
+	{name: "consumer_stats", access: AccessAuthenticated, columns: []Column{
+		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
+		{name: "consumer_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Consumer"},
+		{name: "stream_schema", typeName: "STRING", typ: sqltypes.String, description: "The namespace of the Stream that it reads"},
+		{name: "stream_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Stream that it reads"},
+		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'ACTIVE'` (delivering) or `'PAUSED'` (paused)"},
+		{name: "paused_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The time at which it was paused. `NULL` when it is not paused"},
 		{name: "worker_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the connected `Consume` streams"},
 		{name: "lag_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the pending events"},
 		{name: "inflight_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in process"},
@@ -958,13 +1055,12 @@ var viewTable = [...]viewEntry{
 		{name: "dead_letter_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in the DLQ now"},
 		{name: "dead_letter_size_bytes", typeName: "UINT64", typ: sqltypes.Uint64, description: "The size of the DLQ now, in bytes"},
 		{name: "dead_letter_dropped_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ"},
-		{name: "state", typeName: "STRING", typ: sqltypes.String, description: "`'ACTIVE'` (delivering) or `'PAUSED'` (paused)"},
-		{name: "paused_at", typeName: "Nullable(TIMESTAMP)", typ: sqltypes.Timestamp, nullable: true, description: "The time at which it was paused. `NULL` when it is not paused"},
 	}},
 	{name: "consumer_tenants", access: AccessTenant, columns: []Column{
 		{name: "schema_name", typeName: "STRING", typ: sqltypes.String, description: "The namespace"},
 		{name: "consumer_name", typeName: "STRING", typ: sqltypes.String, description: "The name of the Consumer"},
-		{name: "tenant", typeName: "Nullable(STRING)", typ: sqltypes.String, nullable: true, description: "The tenant ID. `NULL` for the events with no tenant"},
+		{name: "tenant_type", typeName: "STRING", typ: sqltypes.String, description: "The tenant type, as `<schema>.<type>`"},
+		{name: "tenant", typeName: "STRING", typ: sqltypes.String, description: "The tenant ID"},
 		{name: "lag_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the pending events"},
 		{name: "inflight_count", typeName: "UINT64", typ: sqltypes.Uint64, description: "The number of the events in process"},
 		{name: "oldest_pending_age", typeName: "Nullable(INTERVAL)", typ: sqltypes.Interval, nullable: true, description: "How long the oldest pending event has waited"},

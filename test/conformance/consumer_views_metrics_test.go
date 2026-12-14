@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
 	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -71,12 +72,14 @@ func newConsumerFixture(t *testing.T, c combination) *consumerFixture {
 	return f
 }
 
-// system.consumers has a row for each Consumer, with its settings, the
-// number of its workers, and its counts summed over its tenants.
+// system.consumers has a row for each Consumer, with its settings, and
+// system.consumer_stats with the number of its workers and its counts
+// summed over its tenants, both read by a Query without a tenant alone.
 // system.consumer_tenants has a row for each tenant with events that a
-// Consumer has not finished, and system.inflight a row for each event in
-// process. A transaction or a Query with a tenant ID sees the rows of its
-// tenant in the views per tenant, and a Query without one the rows of every
+// Consumer has not finished, with its tenant type, and system.inflight a
+// row for each event in process. A Query with a tenant sees the rows of its
+// tenant in the views per tenant, a Query without one the events without a
+// tenant in system.inflight, and a CROSS TENANT query the rows of every
 // tenant.
 func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 	parallel(t)
@@ -85,30 +88,42 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		cl := f.cl
 		consumers := []string{
 			"schema_name", "consumer_name", "stream_schema", "stream_name", "filter", "max_inflight_per_tenant", "ack_wait", "max_deliver",
-			"retry_delay_min", "retry_delay_max", "dead_letter_max_age", "dead_letter_max_size_bytes", "worker_count", "lag_count",
-			"inflight_count", "oldest_pending_age", "blocked_ordering_keys", "dropped_unconsumed_count", "dead_letter_count",
-			"dead_letter_size_bytes", "dead_letter_dropped_count", "state", "paused_at",
+			"retry_delay_min", "retry_delay_max", "dead_letter_max_age", "dead_letter_max_size_bytes",
 		}
 		sql := "SELECT * FROM system.consumers ORDER BY consumer_name"
 		want := []*osmiav1.Row{
 			values(stringValue("public"), stringValue("q"), stringValue("public"), stringValue("wq"), stringValue("a.#"), uint64Value(16), intervalValue(30, 0), uint64Value(20),
-				intervalValue(1, 0), intervalValue(300, 0), intervalValue(14*24*3600, 0), uint64Value(1<<30), uint64Value(0), uint64Value(1),
-				uint64Value(0), intervalValue(3, 0), uint64Value(0), uint64Value(0), uint64Value(0),
-				uint64Value(0), uint64Value(0), stringValue("ACTIVE"), nullValue()),
+				intervalValue(1, 0), intervalValue(300, 0), intervalValue(14*24*3600, 0), uint64Value(1<<30)),
 			values(stringValue("public"), stringValue("w"), stringValue("public"), stringValue("jobs"), stringValue("#"), uint64Value(5), intervalValue(10, 0), uint64Value(2),
-				intervalValue(2, 0), intervalValue(60, 0), intervalValue(24*3600, 0), uint64Value(2<<20), uint64Value(1), uint64Value(1),
-				uint64Value(3), intervalValue(3, 0), uint64Value(1), uint64Value(0), uint64Value(1),
-				uint64Value(2), uint64Value(0), stringValue("ACTIVE"), nullValue()),
+				intervalValue(2, 0), intervalValue(60, 0), intervalValue(24*3600, 0), uint64Value(2<<20)),
 		}
 		cl.checkQueryIn(t, "", sql, columnsOf(t, systemviews.Consumers, consumers...), want, true)
-		cl.checkQueryIn(t, "acme", sql, columnsOf(t, systemviews.Consumers, consumers...), want, true)
+		invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+		cl.queryFailsIn(t, "acme", sql, invalid)
 
-		tenants := "SELECT consumer_name, tenant, lag_count, inflight_count, oldest_pending_age, blocked_ordering_keys, dead_letter_count, dead_letter_size_bytes FROM system.consumer_tenants WHERE consumer_name = 'w' ORDER BY tenant"
-		tenantCols := columnsOf(t, systemviews.ConsumerTenants, "consumer_name", "tenant", "lag_count", "inflight_count", "oldest_pending_age", "blocked_ordering_keys", "dead_letter_count", "dead_letter_size_bytes")
-		acme := values(stringValue("w"), stringValue("acme"), uint64Value(0), uint64Value(1), nullValue(), uint64Value(0), uint64Value(1), uint64Value(2))
+		stats := []string{
+			"schema_name", "consumer_name", "stream_schema", "stream_name", "state", "paused_at", "worker_count", "lag_count",
+			"inflight_count", "oldest_pending_age", "blocked_ordering_keys", "dropped_unconsumed_count", "dead_letter_count",
+			"dead_letter_size_bytes", "dead_letter_dropped_count",
+		}
+		statsSQL := "SELECT * FROM system.consumer_stats ORDER BY consumer_name"
+		cl.checkQueryIn(t, "", statsSQL, columnsOf(t, systemviews.ConsumerStats, stats...), []*osmiav1.Row{
+			values(stringValue("public"), stringValue("q"), stringValue("public"), stringValue("wq"), stringValue("ACTIVE"), nullValue(), uint64Value(0), uint64Value(1),
+				uint64Value(0), intervalValue(3, 0), uint64Value(0), uint64Value(0), uint64Value(0),
+				uint64Value(0), uint64Value(0)),
+			values(stringValue("public"), stringValue("w"), stringValue("public"), stringValue("jobs"), stringValue("ACTIVE"), nullValue(), uint64Value(1), uint64Value(1),
+				uint64Value(3), intervalValue(3, 0), uint64Value(1), uint64Value(0), uint64Value(1),
+				uint64Value(2), uint64Value(0)),
+		}, true)
+		cl.queryFailsIn(t, "acme", statsSQL, invalid)
+		cl.queryFailsIn(t, "", "CROSS TENANT "+statsSQL, invalid)
+
+		tenants := "SELECT consumer_name, tenant_type, tenant, lag_count, inflight_count, oldest_pending_age, blocked_ordering_keys, dead_letter_count, dead_letter_size_bytes FROM system.consumer_tenants WHERE consumer_name = 'w' ORDER BY tenant"
+		tenantCols := columnsOf(t, systemviews.ConsumerTenants, "consumer_name", "tenant_type", "tenant", "lag_count", "inflight_count", "oldest_pending_age", "blocked_ordering_keys", "dead_letter_count", "dead_letter_size_bytes")
+		acme := values(stringValue("w"), stringValue("public.tk_string"), stringValue("acme"), uint64Value(0), uint64Value(1), nullValue(), uint64Value(0), uint64Value(1), uint64Value(2))
 		cl.checkQueryIn(t, "", "CROSS TENANT "+tenants, tenantCols, []*osmiav1.Row{acme}, true)
 		cl.checkQueryIn(t, "acme", tenants, tenantCols, []*osmiav1.Row{acme}, true)
-		cl.checkQueryIn(t, "acme", tenants, tenantCols, []*osmiav1.Row{acme}, true)
+		cl.queryFailsIn(t, "", tenants, invalid)
 		cl.checkQueryIn(t, "", "CROSS TENANT SELECT consumer_name, tenant, lag_count FROM system.consumer_tenants WHERE consumer_name = 'q'",
 			columnsOf(t, systemviews.ConsumerTenants, "consumer_name", "tenant", "lag_count"), nil, true)
 
@@ -118,15 +133,18 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		a1 := values(stringValue("w"), uint64Value(f.a1.GetSeq()), stringValue("acme"), nullValue(), uint64Value(1), stringValue("INFLIGHT"), intervalValue(1, 0), intervalValue(10, 0))
 		n1 := values(stringValue("w"), uint64Value(f.n1.GetSeq()), nullValue(), stringValue("k"), uint64Value(1), stringValue("INFLIGHT"), intervalValue(1, 0), intervalValue(10, 0))
 		n3 := values(stringValue("w"), uint64Value(3), nullValue(), nullValue(), uint64Value(1), stringValue("RETRY_WAITING"), intervalValue(1, 0), intervalValue(3602, 0))
-		cl.checkQueryIn(t, "", inflight, inflightCols, []*osmiav1.Row{a1, n1, n3}, true)
+		cl.checkQueryIn(t, "", "CROSS TENANT "+inflight, inflightCols, []*osmiav1.Row{a1, n1, n3}, true)
+		cl.checkQueryIn(t, "", inflight, inflightCols, []*osmiav1.Row{n1, n3}, true)
 		cl.checkQueryIn(t, "acme", inflight, inflightCols, []*osmiav1.Row{a1}, true)
+		cl.queryFailsIn(t, "", "CROSS TENANT EXCLUDING FENCED "+inflight, invalid)
 	}))
 }
 
-// The unmatched_count of system.streams and system.stream_tenants counts
-// the visible events of a 'WORKQUEUE' Stream that the filter of no Consumer
-// matches, and oldest_unmatched_age is the age of the oldest of them. A
-// 'LIMITS' Stream has none.
+// The unmatched_count of system.stream_stats and system.stream_tenants
+// counts the visible events of a 'WORKQUEUE' Stream that the filter of no
+// Consumer matches, and oldest_unmatched_age is the age of the oldest of
+// them. A 'LIMITS' Stream has none. system.stream_tenants has no row of the
+// events without a tenant.
 func TestTheStreamViewsCountTheEventsThatMatchNoConsumer(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(EachSendMode(), func(t *testing.T, c combination) {
@@ -136,7 +154,7 @@ func TestTheStreamViewsCountTheEventsThatMatchNoConsumer(t *testing.T) {
 			values(stringValue("jobs"), uint64Value(0), nullValue()),
 			values(stringValue("wq"), uint64Value(2), intervalValue(3, 0)),
 		}
-		f.cl.checkQueryIn(t, "", "SELECT stream_name, unmatched_count, oldest_unmatched_age FROM system.streams ORDER BY stream_name", columnsOf(t, systemviews.Streams, names...), want, true)
+		f.cl.checkQueryIn(t, "", "SELECT stream_name, unmatched_count, oldest_unmatched_age FROM system.stream_stats ORDER BY stream_name", columnsOf(t, systemviews.StreamStats, names...), want, true)
 		f.cl.checkQueryIn(t, "", "CROSS TENANT SELECT stream_name, unmatched_count, oldest_unmatched_age FROM system.stream_tenants WHERE tenant IS NULL ORDER BY stream_name", columnsOf(t, systemviews.StreamTenants, names...), nil, true)
 	}))
 }
@@ -181,7 +199,7 @@ func mapKeys(m map[string]string) func(func(string) bool) {
 }
 
 // /metrics gives the state of each Consumer with the words of
-// system.consumers, the events in process of each shard apart, and the
+// system.consumer_stats, the events in process of each shard apart, and the
 // counters of its deliveries, settlements, expiries, and moves to the DLQ.
 // osmia_settle_failures_total counts the actions of Settle that failed. A
 // worker that disconnects leaves its deliveries in process until their
@@ -199,7 +217,7 @@ func TestMetricsOfConsumers(t *testing.T) {
 		// state that the shard applied, which can be behind it. A Query
 		// reads everything that committed before it starts, so after a
 		// Query of every tenant, /metrics shows the Settles of the fixture.
-		f.cl.queryNotRecorded(t, "", "SELECT dead_letter_count FROM system.consumers")
+		f.cl.queryNotRecorded(t, "", "SELECT dead_letter_count FROM system.consumer_stats")
 		families := endpointsScrape(t, f.s)
 		for name, want := range map[string]map[string]float64{
 			"osmia_consumer_workers":                          {"": 1},
@@ -273,7 +291,7 @@ func mapsEqual(a, b map[string]float64) bool {
 	return true
 }
 
-// system.consumers counts the events that the limits of the Stream deleted
+// system.consumer_stats counts the events that the limits of the Stream deleted
 // before the Consumer finished them, and /metrics counts them too.
 func TestTheConsumersCountTheEventsThatTheStreamDropped(t *testing.T) {
 	parallel(t)
@@ -285,8 +303,8 @@ func TestTheConsumersCountTheEventsThatTheStreamDropped(t *testing.T) {
 		cl.emitIn(t, "", sqlStep("EMIT INTO old TYPE 'e1' PAYLOAD X''"))
 		advance(2 * time.Minute)
 		cl.emitIn(t, "", sqlStep("EMIT INTO old TYPE 'e2' PAYLOAD X''"))
-		cl.checkQueryIn(t, "", "SELECT lag_count, dropped_unconsumed_count FROM system.consumers",
-			columnsOf(t, systemviews.Consumers, "lag_count", "dropped_unconsumed_count"), []*osmiav1.Row{values(uint64Value(1), uint64Value(1))}, true)
+		cl.checkQueryIn(t, "", "SELECT lag_count, dropped_unconsumed_count FROM system.consumer_stats",
+			columnsOf(t, systemviews.ConsumerStats, "lag_count", "dropped_unconsumed_count"), []*osmiav1.Row{values(uint64Value(1), uint64Value(1))}, true)
 		got := consumerSeries(endpointsScrape(t, s), "osmia_consumer_dropped_unconsumed_events_total", map[string]string{"schema_name": "public", "consumer_name": "o"})
 		if !mapsEqual(got, map[string]float64{"": 1}) {
 			t.Errorf("osmia_consumer_dropped_unconsumed_events_total of public.o = %v, want 1", got)

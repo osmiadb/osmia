@@ -311,8 +311,8 @@ func TestARedrivenEventKeepsItsBytesAfterTheStreamDeletesIt(t *testing.T) {
 					g.settleOK(t, ackAction(m.GetReceipt()))
 				}
 			}
-			cl.checkQueryIn(t, "", "SELECT lag_count, inflight_count, dead_letter_count FROM system.consumers",
-				columnsOf(t, systemviews.Consumers, "lag_count", "inflight_count", "dead_letter_count"),
+			cl.checkQueryIn(t, "", "SELECT lag_count, inflight_count, dead_letter_count FROM system.consumer_stats",
+				columnsOf(t, systemviews.ConsumerStats, "lag_count", "inflight_count", "dead_letter_count"),
 				[]*osmiav1.Row{
 					values(uint64Value(0), uint64Value(0), uint64Value(0)),
 					values(uint64Value(0), uint64Value(0), uint64Value(0)),
@@ -436,7 +436,7 @@ func TestARedriveOverTheLimitOfTheWritesRepeatsWithLimit(t *testing.T) {
 				t.Errorf("the REDRIVEs with LIMIT 300 moved %v events, want 300, 300, 300, 100, and 0", moved)
 			}
 			cl.checkQueryIn(t, "", count, []*osmiav1.Column{{Name: "n", Type: "INT64"}}, []*osmiav1.Row{values(int64Value(0))}, true)
-			cl.checkQueryIn(t, "", "SELECT lag_count FROM system.consumers", columnsOf(t, systemviews.Consumers, "lag_count"), []*osmiav1.Row{values(uint64Value(events))}, true)
+			cl.checkQueryIn(t, "", "SELECT lag_count FROM system.consumer_stats", columnsOf(t, systemviews.ConsumerStats, "lag_count"), []*osmiav1.Row{values(uint64Value(events))}, true)
 		},
 	})
 }

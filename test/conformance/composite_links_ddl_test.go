@@ -140,9 +140,9 @@ func TestCompositeLinksIndexesSystemViewsAndExplain(t *testing.T) {
 			)...)
 
 			// The PK-prefix child has no index; idx_child has the 3 indexes that it declares.
-			cl.checkView(t, "SELECT table_name, column_name FROM system.indexes WHERE table_name IN ('pk_child', 'idx_child') ORDER BY table_name, column_name", nil,
+			cl.checkView(t, "SELECT object_name, column_name FROM system.indexes WHERE object_name IN ('pk_child', 'idx_child') ORDER BY object_name, column_name", nil,
 				[]*osmiav1.Column{
-					{Name: "table_name", Type: "STRING"},
+					{Name: "object_name", Type: "STRING"},
 					{Name: "column_name", Type: "STRING"},
 				},
 				[]*osmiav1.Row{
@@ -154,9 +154,9 @@ func TestCompositeLinksIndexesSystemViewsAndExplain(t *testing.T) {
 			cl.execDDLFails(t, invalid, sqlStep("CREATE TABLE no_idx (id INT64, a INT64, b INT64, PRIMARY KEY (id), INDEX (a), LINK p (a, b) TO parents ENFORCED)"))
 
 			// system.links reports every declared link.
-			cl.checkView(t, "SELECT table_name, link_name, column_names, target_schema, target_name FROM system.links ORDER BY table_name, link_name", nil,
+			cl.checkView(t, "SELECT object_name, link_name, column_names, target_schema, target_name FROM system.links ORDER BY object_name, link_name", nil,
 				[]*osmiav1.Column{
-					{Name: "table_name", Type: "STRING"},
+					{Name: "object_name", Type: "STRING"},
 					{Name: "link_name", Type: "STRING"},
 					{Name: "column_names", Type: "Array(STRING)"},
 					{Name: "target_schema", Type: "STRING"},
@@ -188,11 +188,11 @@ func TestCompositeLinksIndexesSystemViewsAndExplain(t *testing.T) {
 				metadata: map[string]string{"objectType": "LINK", "objectName": "public.idx_child.l2"},
 			}, sqlStep("ALTER TABLE idx_child DROP INDEX (b2)"))
 			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP LINK l2"), sqlStep("ALTER TABLE idx_child DROP INDEX (b2)"))
-			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child' ORDER BY column_name", nil,
+			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE object_name = 'idx_child' ORDER BY column_name", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 				[]*osmiav1.Row{values(stringValue("a")), values(stringValue("b1"))}, false)
 			cl.execDDL(t, sqlStep("ALTER TABLE idx_child DROP LINK l1"))
-			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'idx_child' ORDER BY column_name", nil,
+			cl.checkView(t, "SELECT column_name FROM system.indexes WHERE object_name = 'idx_child' ORDER BY column_name", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 				[]*osmiav1.Row{values(stringValue("a")), values(stringValue("b1"))}, false)
 
@@ -378,11 +378,11 @@ func TestDropIndexAfterDropLinkReclaimsTheIndexSpace(t *testing.T) {
 	}
 	// DROP LINK keeps the index; DROP INDEX removes it, and the server stops cleanly.
 	r.cl.execDDL(t, sqlStep("ALTER TABLE children DROP LINK p"))
-	r.cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'children'", nil,
+	r.cl.checkView(t, "SELECT column_name FROM system.indexes WHERE object_name = 'children'", nil,
 		[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 		[]*osmiav1.Row{values(stringValue("pk"))}, false)
 	r.cl.execDDL(t, sqlStep("ALTER TABLE children DROP INDEX (pk)"))
-	r.cl.checkView(t, "SELECT column_name FROM system.indexes WHERE table_name = 'children'", nil,
+	r.cl.checkView(t, "SELECT column_name FROM system.indexes WHERE object_name = 'children'", nil,
 		[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}},
 		[]*osmiav1.Row{}, false)
 

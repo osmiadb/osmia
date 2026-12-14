@@ -10,7 +10,7 @@ import (
 )
 
 // TestNominalTypesCreateDropAndViews verifies CREATE TYPE and DROP TYPE across
-// all 11 ordered scalar base types, system.types and system.columns output,
+// all 11 ordered scalar base types, system.types (with is_tenant) and system.columns output,
 // built-in name and namespace collision rules, DEPENDENTS_EXIST on direct and
 // composite column references, DROP SCHEMA CASCADE cross-schema protection,
 // TENANT KEY / AUTO_INCREMENT / INDEX nominal column capabilities, and
@@ -41,24 +41,25 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				"DROP TYPE IF EXISTS nonexistent_type",
 			)...)
 
-			cl.checkView(t, "SELECT schema_name, type_name, base_type FROM system.types ORDER BY type_name", nil,
+			cl.checkView(t, "SELECT schema_name, type_name, base_type, is_tenant FROM system.types ORDER BY type_name", nil,
 				[]*osmiav1.Column{
 					{Name: "schema_name", Type: "STRING"},
 					{Name: "type_name", Type: "STRING"},
 					{Name: "base_type", Type: "STRING"},
+					{Name: "is_tenant", Type: "BOOL"},
 				},
 				[]*osmiav1.Row{
-					values(stringValue("public"), stringValue("t_bool"), stringValue("BOOL")),
-					values(stringValue("public"), stringValue("t_bytes"), stringValue("BYTES")),
-					values(stringValue("public"), stringValue("t_date"), stringValue("DATE")),
-					values(stringValue("public"), stringValue("t_dec"), stringValue("DECIMAL(12, 2)")),
-					values(stringValue("public"), stringValue("t_f64"), stringValue("FLOAT64")),
-					values(stringValue("public"), stringValue("t_i64"), stringValue("INT64")),
-					values(stringValue("public"), stringValue("t_iv"), stringValue("INTERVAL")),
-					values(stringValue("public"), stringValue("t_str"), stringValue("STRING")),
-					values(stringValue("public"), stringValue("t_ts"), stringValue("TIMESTAMP")),
-					values(stringValue("public"), stringValue("t_u64"), stringValue("UINT64")),
-					values(stringValue("public"), stringValue("t_uuid"), stringValue("UUID")),
+					values(stringValue("public"), stringValue("t_bool"), stringValue("BOOL"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_bytes"), stringValue("BYTES"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_date"), stringValue("DATE"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_dec"), stringValue("DECIMAL(12, 2)"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_f64"), stringValue("FLOAT64"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_i64"), stringValue("INT64"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_iv"), stringValue("INTERVAL"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_str"), stringValue("STRING"), boolValue(true)),
+					values(stringValue("public"), stringValue("t_ts"), stringValue("TIMESTAMP"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_u64"), stringValue("UINT64"), boolValue(false)),
+					values(stringValue("public"), stringValue("t_uuid"), stringValue("UUID"), boolValue(false)),
 				}, false)
 
 			// Reject built-in names (case-insensitively, including Nullable) and invalid bases.
@@ -113,7 +114,7 @@ func TestNominalTypesCreateDropAndViews(t *testing.T) {
 				"CREATE TABLE nom_events (at t_ts, k t_i64, PRIMARY KEY (k), INDEX (at))",
 			)...)
 
-			cl.checkView(t, "SELECT column_name, data_type FROM system.columns WHERE table_name = 'nom_users' ORDER BY ordinal_position", nil,
+			cl.checkView(t, "SELECT column_name, data_type FROM system.columns WHERE object_name = 'nom_users' ORDER BY ordinal_position", nil,
 				[]*osmiav1.Column{{Name: "column_name", Type: "STRING"}, {Name: "data_type", Type: "STRING"}},
 				[]*osmiav1.Row{
 					values(stringValue("tid"), stringValue("public.t_str")),

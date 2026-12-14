@@ -108,13 +108,13 @@ func maxComputedStrBytes(t *testing.T, cl *client) int {
 	})
 }
 
-// tableSizeBytes returns size_bytes for table from system.tables without
+// tableSizeBytes returns size_bytes for table from system.table_stats without
 // recording an outcome.
 func tableSizeBytes(t *testing.T, cl *client, table string) int {
 	t.Helper()
-	rows := cl.queryNotRecorded(t, "", "SELECT size_bytes FROM system.tables WHERE table_name = $p1", stringValue(table))
+	rows := cl.queryNotRecorded(t, "", "SELECT size_bytes FROM system.table_stats WHERE table_name = $p1", stringValue(table))
 	if len(rows) != 1 || len(rows[0].GetValues()) != 1 {
-		t.Fatalf("system.tables for %q returned %d rows, want 1", table, len(rows))
+		t.Fatalf("system.table_stats for %q returned %d rows, want 1", table, len(rows))
 	}
 	return int(rows[0].GetValues()[0].GetUint64Value())
 }

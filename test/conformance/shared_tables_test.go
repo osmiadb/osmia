@@ -10,7 +10,7 @@ import (
 )
 
 // TestSharedTablesReadAfterWriteAndAccessControl verifies SHARED table DDL
-// rules, system.tables.is_shared, immediate TX-4 read-after-write visibility
+// rules, system.tables.scope, immediate TX-4 read-after-write visibility
 // from Shard 0 to tenanted Query/ExecuteTx/Transaction across distinct Data
 // Shards, tenanted DML reading SHARED tables via subqueries, and INVALID_REQUEST
 // rejections for tenanted writes to SHARED tables and tenanted access to
@@ -45,19 +45,19 @@ func TestSharedTablesReadAfterWriteAndAccessControl(t *testing.T) {
 				sqlStep("CREATE TABLE sh_tasks (tn tk_string, id INT64, plan_id INT64, note STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 			)
 
-			// Verify system.tables.is_shared reports true only for sh_plans.
+			// Verify system.tables.scope reports SHARED only for sh_plans.
 			got, res := cl.query(t, &osmiav1.QueryRequest{
-				Sql: "SELECT table_name, is_shared FROM system.tables WHERE schema_name = 'public' ORDER BY table_name",
+				Sql: "SELECT table_name, scope FROM system.tables WHERE schema_name = 'public' ORDER BY table_name",
 			})
 			if got.code != 0 {
 				t.Fatalf("Query system.tables = %v", got)
 			}
-			checkRowSet(t, "system.tables is_shared", res.GetColumns(), res.GetRows(),
-				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "is_shared", Type: "BOOL"}},
+			checkRowSet(t, "system.tables scope", res.GetColumns(), res.GetRows(),
+				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "scope", Type: "STRING"}},
 				[]*osmiav1.Row{
-					values(stringValue("sh_plans"), boolValue(true)),
-					values(stringValue("sh_private"), boolValue(false)),
-					values(stringValue("sh_tasks"), boolValue(false)),
+					values(stringValue("sh_plans"), stringValue("SHARED")),
+					values(stringValue("sh_private"), stringValue("GLOBAL")),
+					values(stringValue("sh_tasks"), stringValue("TENANT")),
 				},
 				true,
 			)

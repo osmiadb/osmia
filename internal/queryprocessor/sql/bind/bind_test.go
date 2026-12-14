@@ -605,7 +605,8 @@ func TestTheSketchAggregatesBind(t *testing.T) {
 // The state of each Mergeable aggregate over values split into parts, which
 // merge in any order, has the result and keeps the bytes of the state that
 // took all the values. A state with no value keeps no byte. count with
-// DISTINCT is not Mergeable.
+// DISTINCT, sum and avg of FLOAT64, and min and max of a type whose values
+// have sizes that vary are not Mergeable.
 func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 	r := rand.New(rand.NewPCG(41, 42))
 	for _, c := range []struct {
@@ -618,7 +619,7 @@ func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 			func() types.Value { return types.DecimalValue(decimalOf38(t, strconv.Itoa(r.IntN(100000))+".5")) }},
 		{"FLOAT64", "SELECT min(c) AS mn, max(c) AS mx, percentile(c, 0.9) AS p, approx_count_distinct(c) AS d, approx_percentile(c, 0.01) AS ap FROM t",
 			func() types.Value { return types.Float64Value(r.NormFloat64() * 1e6) }},
-		{"STRING", "SELECT min(c) AS mn, max(c) AS mx, approx_count_distinct(c) AS d FROM t",
+		{"STRING", "SELECT approx_count_distinct(c) AS d FROM t",
 			func() types.Value { return types.StringValue(strconv.Itoa(r.IntN(4000))) }},
 	} {
 		aggs := aggregatesOf(t, c.typ, c.sql)
@@ -660,7 +661,16 @@ func TestMergedStatesHaveTheResultOfOneState(t *testing.T) {
 			}
 		}
 	}
-	if aggregatesOf(t, "INT64", "SELECT count(DISTINCT c) AS d FROM t")[0].Mergeable() {
-		t.Fatal("count(DISTINCT c) is Mergeable")
+	for _, c := range []struct{ typ, sql string }{
+		{"INT64", "SELECT count(DISTINCT c) AS d FROM t"},
+		{"FLOAT64", "SELECT sum(c) AS s, avg(c) AS v FROM t"},
+		{"STRING", "SELECT min(c) AS mn, max(c) AS mx FROM t"},
+		{"BYTES", "SELECT min(c) AS mn, max(c) AS mx FROM t"},
+	} {
+		for _, a := range aggregatesOf(t, c.typ, c.sql) {
+			if a.Mergeable() {
+				t.Errorf("%s of %s: an aggregate is Mergeable", c.sql, c.typ)
+			}
+		}
 	}
 }

@@ -23,7 +23,7 @@ import (
 // rows.
 const sketchSQL = "SELECT k, approx_count_distinct(s) AS d, approx_count_distinct(x) AS dx, approx_percentile(x, 0.5) AS p50, " +
 	"approx_percentile(x, 0.0) AS p0, approx_percentile(x, 1.0) AS p1, approx_percentile(id, 0.9) AS pid, count(*) AS c, count(s) AS cs, " +
-	"sum(id) AS su, avg(id) AS av, min(s) AS mn, max(x) AS mx, percentile(x, 0.9) AS pe, " +
+	"sum(id) AS su, avg(id) AS av, min(x) AS mn, max(id) AS mx, percentile(x, 0.9) AS pe, " +
 	"approx_count_distinct(s) FILTER (WHERE x > 0) AS df FROM t GROUP BY k"
 
 // sketchRows returns the rows of the table (id INT64, k INT64, s
@@ -208,6 +208,23 @@ func TestAGroupOnShardsReachesTheLimitOfOneShard(t *testing.T) {
 	}
 }
 
+// withTenant returns g with a tenant column in the table that its input
+// reads.
+func withTenant(g *plan.Group) *plan.Group {
+	n := g.Input
+	for {
+		if f, ok := n.(*plan.Filter); ok {
+			n = f.Input
+			continue
+		}
+		s := n.(*plan.Scan)
+		def := *s.Table.Def
+		def.TenantType = 7
+		s.Table.Def = &def
+		return g
+	}
+}
+
 // shardedTxn is a Txn that gives views of its shards.
 type shardedTxn struct {
 	*pageTestTxn
@@ -219,25 +236,12 @@ func (s shardedTxn) ShardViews() []ShardView { return s.views }
 // A Group runs on the shards apart only when its input reads one table with
 // a tenant column through Filters, the statement has no subquery, no
 // expression follows a path or is Volatile, each aggregate is Mergeable and
-// has no DISTINCT, and the Txn gives two views or more.
+// has no DISTINCT, no key has a part of JSON, and the Txn gives two views or
+// more.
 func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 	r := rand.New(rand.NewPCG(25, 26))
 	all, parts := sketchTable(t, r, sketchRows(r), 2)
 	views := viewsOf(t, parts)
-	withTenant := func(g *plan.Group) *plan.Group {
-		n := g.Input
-		for {
-			if f, ok := n.(*plan.Filter); ok {
-				n = f.Input
-				continue
-			}
-			s := n.(*plan.Scan)
-			def := *s.Table.Def
-			def.TenantType = 7
-			s.Table.Def = &def
-			return g
-		}
-	}
 	runOn := func(tx Txn) *run { return &run{statement: newStatement(tx, nil, nil)} }
 	sharded := shardedTxn{pageTestTxn: all, views: views}
 	for _, c := range []struct {
@@ -255,6 +259,10 @@ func TestAGroupRunsOnTheShardsOnlyWhenEachPartIsLocal(t *testing.T) {
 		{"DISTINCT", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(DISTINCT s) AS c FROM t")), nil, false},
 		{"a row of an item before", runOn(sharded), withTenant(groupNode(t, all, sketchSQL)), []types.Value{types.Int64Value(1)}, false},
 		{"a subquery", &run{statement: newStatement(sharded, nil, []plan.Node{&plan.OneRow{}})}, withTenant(groupNode(t, all, sketchSQL)), nil, false},
+		{"a sum of FLOAT64", runOn(sharded), withTenant(groupNode(t, all, "SELECT sum(x) AS s FROM t")), nil, false},
+		{"a min of STRING", runOn(sharded), withTenant(groupNode(t, all, "SELECT min(s) AS m FROM t")), nil, false},
+		{"a key of JSON", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(*) AS c FROM t GROUP BY CAST(s AS JSON)")), nil, false},
+		{"a key of STRING", runOn(sharded), withTenant(groupNode(t, all, "SELECT count(*) AS c, min(x) AS m FROM t GROUP BY s")), nil, true},
 	} {
 		if got := c.run.shardViews(c.g, c.left) != nil; got != c.sharde {
 			t.Errorf("%s: the Group runs on the shards: %t, want %t", c.name, got, c.sharde)

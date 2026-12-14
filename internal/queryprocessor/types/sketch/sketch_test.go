@@ -187,6 +187,24 @@ func TestHLLEstimate(t *testing.T) {
 	}
 }
 
+// The estimate grows with the ranks of the registers up to math.MaxInt64,
+// and never wraps to a negative number: with each register at the rank 50
+// or 51, the estimate is over math.MaxInt64.
+func TestHLLEstimateOfTheHighestRanks(t *testing.T) {
+	last := int64(0)
+	for rho := uint8(rhoMax - 4); rho <= rhoMax; rho++ {
+		var h HLL
+		for reg := range uint32(Registers) {
+			h.AddHash(hashOfRegister(reg, rho))
+		}
+		got := h.Estimate()
+		if got < last || rho >= rhoMax-1 && got != math.MaxInt64 {
+			t.Fatalf("the estimate with each register at the rank %d is %d, after %d", rho, got, last)
+		}
+		last = got
+	}
+}
+
 // mustDecimal returns the DECIMAL value of the text s.
 func mustDecimal(t *testing.T, s string) types.Value {
 	t.Helper()

@@ -180,7 +180,8 @@ func (h *HLL) Sparse() bool { return h.dense == nil }
 // do not depend on the form of h, and adds their terms in a fixed order, so
 // the estimate is the same bit for bit for each order and split of the
 // values. Below 2.5 times the number of the registers, while a register is
-// still zero, it is the estimate of linear counting.
+// still zero, it is the estimate of linear counting. An estimate over
+// math.MaxInt64 is math.MaxInt64.
 func (h *HLL) Estimate() int64 {
 	var counts [rhoMax + 1]int
 	if h.dense != nil {
@@ -206,7 +207,11 @@ func (h *HLL) Estimate() int64 {
 	if e <= 2.5*m && counts[0] > 0 {
 		e = m * math.Log(m/float64(counts[0]))
 	}
-	return int64(math.Round(e))
+	// float64(math.MaxInt64) is 2^63, which int64 does not hold.
+	if e = math.Round(e); e >= math.Ldexp(1, 63) {
+		return math.MaxInt64
+	}
+	return int64(e)
 }
 
 // AppendCanonicalValue appends to dst the canonical encoding of v, and

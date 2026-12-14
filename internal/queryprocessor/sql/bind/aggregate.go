@@ -84,9 +84,13 @@ type Aggregate struct {
 func (a *Aggregate) Keeps() bool { return a.keeps }
 
 // Mergeable reports whether the states of a over parts of the rows of a
-// group combine with State.Merge into its state over all of them: for the
-// calls without DISTINCT of count, sum, avg, min, max, percentile,
-// approx_count_distinct, and approx_percentile.
+// group combine with State.Merge into its state over all of them, and the
+// state over a part fails only when the state over all of them fails, and
+// keeps no more bytes: for the calls without DISTINCT of count, sum and avg
+// of an exact type, min and max of a type of account.FixedSize, percentile,
+// approx_count_distinct, and approx_percentile. A sum of FLOAT64 over a part
+// can overflow when the sum over all the rows does not, and the value that
+// min or max keeps over a part can be larger than the value over all of them.
 func (a *Aggregate) Mergeable() bool { return a.mergeable && !a.Distinct }
 
 // valueKeeper is an accumulator that keeps values of its argument, which the
@@ -431,18 +435,6 @@ func (s *floatSum) add(v types.Value, _ *Env) error {
 	return nil
 }
 
-// merge adds the sum of o, which depends on the order of the parts as the
-// sum of the rows depends on their order.
-func (s *floatSum) merge(o accumulator) error {
-	other := o.(*floatSum)
-	s.sum += other.sum
-	s.n += other.n
-	if math.IsInf(s.sum, 0) {
-		return s.where.err(outside)
-	}
-	return nil
-}
-
 func (s *floatSum) result() (types.Value, error) {
 	if s.avg {
 		return types.Float64Value(s.sum / s.n), nil
@@ -452,9 +444,13 @@ func (s *floatSum) result() (types.Value, error) {
 
 // extremeKernel returns the kernel of min when want is -1, and of max when
 // want is +1: its state is the first value of the values that it took for
-// which types.Compare finds no value before it in the order of want.
+// which types.Compare finds no value before it in the order of want. The
+// state merges only for a type of account.FixedSize.
 func extremeKernel(want int) aggregateKernel {
-	return func(*call) (func() accumulator, error) {
+	return func(c *call) (func() accumulator, error) {
+		if account.FixedSize(c.typ) {
+			return func() accumulator { return &fixedExtreme{extreme{want: want}} }, nil
+		}
 		return func() accumulator { return &extreme{want: want} }, nil
 	}
 }
@@ -479,14 +475,18 @@ func (s *extreme) add(v types.Value, env *Env) error {
 
 func (s *extreme) result() (types.Value, error) { return s.v, nil }
 
+func (s *extreme) keptBytes() int { return account.ValueMemorySize(s.v) }
+
+// fixedExtreme is the state of min or max over the values of a type of
+// account.FixedSize, which merges.
+type fixedExtreme struct{ extreme }
+
 // merge keeps the value of o when it is before the value of s in the order
 // of want, or s has none.
-func (s *extreme) merge(o accumulator) error {
-	v := o.(*extreme).v
+func (s *fixedExtreme) merge(o accumulator) error {
+	v := o.(*fixedExtreme).v
 	if s.v.IsNull() || types.Compare(v, s.v) == s.want {
 		s.v = v
 	}
 	return nil
 }
-
-func (s *extreme) keptBytes() int { return account.ValueMemorySize(s.v) }

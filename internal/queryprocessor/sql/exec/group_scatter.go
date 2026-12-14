@@ -37,15 +37,18 @@ type ShardedTxn interface {
 // table with a tenant column, and the run of its input, its keys, and its
 // aggregates is the same on any part of its rows: n is not in a subquery
 // and reads no row of an item before it, the statement has no subquery,
-// no expression follows a path or is Volatile, and each aggregate is
-// Mergeable.
+// no expression follows a path or is Volatile, each aggregate is
+// Mergeable, and each key is of a type of account.EqualSize. The groups of
+// a part then hold no more working memory than the groups of all the rows:
+// a group keeps the keys of its first row, and the first row of a part can
+// have a longer text of an equal JSON document.
 func (r *run) shardViews(n *plan.Group, left []types.Value) []ShardView {
 	st, ok := r.tx.(ShardedTxn)
 	if !ok || len(left) > 0 || len(r.subqueries) > 0 || !shardLocal(n.Input) {
 		return nil
 	}
 	for _, k := range n.Keys {
-		if !plain(k) {
+		if !plain(k) || !account.EqualSize(k.Type()) {
 			return nil
 		}
 	}

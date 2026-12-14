@@ -55,6 +55,8 @@ const (
 	failDependents
 	failType
 	failAssert
+	failSize
+	failRequest
 )
 
 // failureReasons holds the reason of each failure.
@@ -72,6 +74,8 @@ var failureReasons = [...]struct {
 	{failDependents, reasons.DependentsExist},
 	{failType, reasons.TypeMismatch},
 	{failAssert, reasons.AssertionFailed},
+	{failSize, reasons.SizeLimitExceeded},
+	{failRequest, reasons.InvalidRequest},
 }
 
 // failureOf returns the failure of the reason, or 0 for a reason of no
@@ -193,6 +197,9 @@ func (ev *evaluator) typeOf(e syntax.Expr, want types.Type) (types.Type, error) 
 // eval returns the outcome of the expression e. want is the type that the
 // place of e expects, which a literal takes, or the zero type for none.
 func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
+	if o, ok := ev.group.keyOf(e); ok {
+		return o, nil
+	}
 	switch e := e.(type) {
 	case *syntax.Cast:
 		if _, ok := e.X.(*syntax.Param); ok {
@@ -239,6 +246,9 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		return ev.caseOf(e)
 	case *syntax.Call:
 		if aggregateFuncs[strings.ToLower(e.Name.Name)] {
+			if e.Filter != nil {
+				return ev.filtered(e)
+			}
 			return ev.aggregate(e)
 		}
 		f, ok := exprFuncs[strings.ToLower(e.Name.Name)]
@@ -258,6 +268,46 @@ func (ev *evaluator) eval(e syntax.Expr, want types.Type) (outcome, error) {
 		return ev.arrayQuery(e.Query)
 	}
 	return outcome{}, notRunForm("the expression %T", e)
+}
+
+// filtered returns the outcome of the call e of an aggregate function with
+// FILTER (WHERE <cond>) over the rows of the group of ev. The condition
+// runs on each row of the group first, so its errors are certain, and the
+// argument runs only on the rows whose condition is TRUE: a row whose
+// condition is FALSE or NULL gives no error of the argument.
+func (ev *evaluator) filtered(e *syntax.Call) (outcome, error) {
+	if ev.group == nil {
+		return outcome{}, notRunForm("the aggregate function %s outside a grouped query", e.Name.Name)
+	}
+	passed := &rowGroup{keys: ev.group.keys}
+	var fails failures
+	failed := false
+	for _, f := range ev.group.rows {
+		rev := *ev
+		rev.frame, rev.group = f, nil
+		o, err := rev.eval(e.Filter, boolType)
+		if err != nil {
+			return outcome{}, err
+		}
+		fails |= o.fails
+		switch {
+		case !o.ok:
+			failed = true
+		case o.isTrue():
+			passed.rows = append(passed.rows, f)
+		}
+	}
+	call := *e
+	call.Filter = nil
+	gev := *ev
+	gev.group = passed
+	out, err := gev.aggregate(&call)
+	if err != nil {
+		return outcome{}, err
+	}
+	out.fails |= fails
+	out.ok = out.ok && !failed
+	return out, nil
 }
 
 // withType returns o with the type t.

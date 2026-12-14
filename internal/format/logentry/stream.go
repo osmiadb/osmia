@@ -97,6 +97,10 @@ type StreamEvent struct {
 	// gives them in that order.
 	Headers []StreamHeader
 	Payload []byte
+	// CausedBy are the event IDs of the deliveries that the transaction of
+	// the event settled, without duplicates, in the order of their
+	// settlements.
+	CausedBy [][16]byte
 }
 
 // StreamHeader is one header of an event.
@@ -150,6 +154,17 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 		}
 		msg.Headers[j] = &internalv1.StreamEventHeader{Name: h.Name, Value: h.Value}
 	}
+	if len(e.CausedBy) > 0 {
+		seen := make(map[[16]byte]bool, len(e.CausedBy))
+		msg.CausedBy = make([][]byte, len(e.CausedBy))
+		for j, id := range e.CausedBy {
+			if seen[id] {
+				return nil, fmt.Errorf("encode the event %d: its causing event %d is there twice", e.Seq, j)
+			}
+			seen[id] = true
+			msg.CausedBy[j] = id[:]
+		}
+	}
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
 	if err != nil {
 		return nil, fmt.Errorf("encode the event %d: %w", e.Seq, err)
@@ -158,8 +173,8 @@ func EncodeStreamEvent(e StreamEvent) ([]byte, error) {
 }
 
 // DecodeStreamEvent decodes the bytes of an event that EncodeStreamEvent
-// made. It fails when data is not such bytes: the event ID does not have 16
-// bytes, the tenant ID and the tenant type ID are not both there or both
+// made. It fails when data is not such bytes: the event ID or a causing
+// event ID does not have 16 bytes, the tenant ID and the tenant type ID are not both there or both
 // absent, or the headers are not in increasing order of their names.
 func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 	var msg internalv1.StreamEventRecord
@@ -194,6 +209,15 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 				return StreamEvent{}, fmt.Errorf("decode the event %d: its header %d is not after the header before it in the order of their names", e.Seq, j)
 			}
 			e.Headers[j] = StreamHeader{Name: h.GetName(), Value: h.GetValue()}
+		}
+	}
+	if ids := msg.GetCausedBy(); len(ids) > 0 {
+		e.CausedBy = make([][16]byte, len(ids))
+		for j, id := range ids {
+			if len(id) != 16 {
+				return StreamEvent{}, fmt.Errorf("decode the event %d: its causing event %d has an ID of %d bytes, want 16", e.Seq, j, len(id))
+			}
+			e.CausedBy[j] = [16]byte(id)
 		}
 	}
 	return e, nil

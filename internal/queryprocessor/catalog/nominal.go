@@ -23,14 +23,19 @@ type NominalType struct {
 	// of a tenant type can be the column of TENANT KEY. A type never changes
 	// between a tenant type and another nominal type.
 	IsTenant bool
-	// Users are the table columns that use this nominal type (including inside
-	// Nullable, Array, Struct, or Map), in the order of their tables and then
-	// columns.
+	// Users are the columns of tables, Streams, and Queues that use this
+	// nominal type (including inside Nullable, Array, Struct, or Map), in the
+	// order of the kinds of their objects, then their objects, and then
+	// their columns.
 	Users []TypeUser
 }
 
-// TypeUser is a table column that uses a nominal type.
+// TypeUser is a column of a table, a Stream, or a Queue that uses a nominal
+// type. UserKind is the kind of the object: KindTable, KindStream, or
+// KindQueue. Table is the object ID and TableName the name of the object with
+// its namespace.
 type TypeUser struct {
+	UserKind  ObjectKind
 	Table     ObjectID
 	Column    ColumnID
 	TableName string
@@ -46,8 +51,9 @@ func (n *NominalType) Clone() *NominalType {
 	return &c
 }
 
-// AddUser adds u to Users in sorted (Table, Column) order. If an entry with
-// the same (Table, Column) already exists, it updates TableName in place.
+// AddUser adds u to Users in sorted (UserKind, Table, Column) order. If an
+// entry with the same (UserKind, Table, Column) already exists, it updates
+// TableName in place.
 func (n *NominalType) AddUser(u TypeUser) {
 	i, found := slices.BinarySearchFunc(n.Users, u, compareTypeUsers)
 	if found {
@@ -57,18 +63,18 @@ func (n *NominalType) AddUser(u TypeUser) {
 	n.Users = slices.Insert(n.Users, i, u)
 }
 
-// RemoveUser removes the column (table, col) from Users.
+// RemoveUser removes the column col of the object table from Users.
 func (n *NominalType) RemoveUser(table ObjectID, col ColumnID) {
 	n.Users = slices.DeleteFunc(n.Users, func(u TypeUser) bool { return u.Table == table && u.Column == col })
 }
 
-// RemoveTableUsers removes every column of table from Users.
+// RemoveTableUsers removes every column of the object table from Users.
 func (n *NominalType) RemoveTableUsers(table ObjectID) {
 	n.Users = slices.DeleteFunc(n.Users, func(u TypeUser) bool { return u.Table == table })
 }
 
 func compareTypeUsers(a, b TypeUser) int {
-	return cmp.Or(cmp.Compare(a.Table, b.Table), cmp.Compare(a.Column, b.Column))
+	return cmp.Or(cmp.Compare(a.UserKind, b.UserKind), cmp.Compare(a.Table, b.Table), cmp.Compare(a.Column, b.Column))
 }
 
 func (n *NominalType) validate() error {
@@ -83,8 +89,10 @@ func (n *NominalType) validate() error {
 	}
 	for i, u := range n.Users {
 		switch {
+		case !eventOrTableKind(u.UserKind):
+			return fmt.Errorf("a user of the nominal type %d is a %s, and a user is a table, a stream, or a queue", n.ID, u.UserKind)
 		case u.Table == 0 || u.Column == 0 || u.TableName == "":
-			return fmt.Errorf("a user of the nominal type %d has no table, no column, or no name of its table", n.ID)
+			return fmt.Errorf("a user of the nominal type %d has no object, no column, or no name of its object", n.ID)
 		case i > 0 && compareTypeUsers(n.Users[i-1], u) >= 0:
 			return fmt.Errorf("the users of the nominal type %d are not in their order, or one is there twice", n.ID)
 		}
@@ -99,6 +107,7 @@ func nominalTypeMessage(n *NominalType) *internalv1.TypeDescriptor {
 	}
 	for _, u := range n.Users {
 		msg.Users = append(msg.Users, &internalv1.TypeUser{
+			UserKind:  objectKindMessage(u.UserKind),
 			TableId:   uint64(u.Table),
 			ColumnId:  uint32(u.Column),
 			TableName: u.TableName,
@@ -118,6 +127,7 @@ func nominalType(id ObjectID, msg *internalv1.TypeDescriptor) (*NominalType, err
 	n := &NominalType{ID: id, Base: base, IsTenant: msg.GetIsTenant()}
 	for _, u := range msg.GetUsers() {
 		n.Users = append(n.Users, TypeUser{
+			UserKind:  childKind(u.GetUserKind()),
 			Table:     ObjectID(u.GetTableId()),
 			Column:    ColumnID(u.GetColumnId()),
 			TableName: u.GetTableName(),

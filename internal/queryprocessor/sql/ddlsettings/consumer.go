@@ -17,7 +17,7 @@ var Consumer = Schema{
 	Settings: []Setting{
 		{Name: "filter", Kind: Text, Text: catalog.CheckFilter, Default: Value{Text: "#"}},
 		{Name: "start_at", Kind: Timestamp, Choices: []string{"EARLIEST", "LATEST"}, Default: Value{Enum: "LATEST"}},
-		{Name: "max_inflight_per_tenant", Kind: Integer, Mutable: true, Min: catalog.ConsumerMaxInflightMin, Default: Value{Int: 16}},
+		{Name: "max_inflight_per_tenant", Kind: Integer, Mutable: true, Min: catalog.ConsumerMaxInflightMin, Max: catalog.ConsumerMaxInflightPerTenantMax, Default: Value{Int: 16}},
 		{Name: "ack_wait", Kind: Interval, Mutable: true, Min: catalog.ConsumerAckWaitMinMicros, Max: catalog.ConsumerAckWaitMaxMicros, Default: seconds(30)},
 		{Name: "max_deliver", Kind: Integer, Mutable: true, Min: catalog.ConsumerMaxDeliverMin, Max: catalog.ConsumerMaxDeliverMax, Default: Value{Int: 20}},
 		{Name: "retry_delay_min", Kind: Interval, Mutable: true, Min: catalog.ConsumerRetryDelayMinMicros, Max: catalog.ConsumerRetryDelayMaxMicros, Default: seconds(1)},

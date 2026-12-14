@@ -163,7 +163,7 @@ func linkedState(t *testing.T) (Model, *catalog.Table) {
 	if err := customers.SetPrimaryKey("_pkey", []catalog.ColumnID{id}); err != nil {
 		t.Fatal(err)
 	}
-	customers.AddIncomingTableLink(catalog.IncomingTableLink{Table: 3, Link: 1, TableName: "public.invoices", LinkName: "customer_link"})
+	customers.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: 3, Link: 1, TableName: "public.invoices", LinkName: "customer_link", Enforced: true})
 	invoices := catalog.NewTable(3)
 	if id, err = invoices.AddColumn("id", types.Of(types.Int64)); err != nil {
 		t.Fatal(err)

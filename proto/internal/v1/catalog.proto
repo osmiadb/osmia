@@ -13,7 +13,8 @@ package internal.v1;
 // only where a link between two tables is: a table-level LINK holds the
 // target table name, and the target table holds the incoming table links.
 // A Consumer has the name of its Stream, and a Stream has the names of its
-// Consumers.
+// Consumers. A nominal type has the names of the tables, Streams, and Queues
+// that use it.
 //
 // A build that finds a kind that it does not know refuses the value.
 message Descriptor {
@@ -28,6 +29,8 @@ message Descriptor {
     ConsumerDescriptor consumer = 4;
     // Skip: as stream, for a nominal type.
     TypeDescriptor nominal_type = 5;
+    // Skip: as stream, for a Queue.
+    QueueDescriptor queue = 6;
   }
 }
 
@@ -35,8 +38,9 @@ message Descriptor {
 message TypeDescriptor {
   // The underlying ordered scalar type (never Nullable, never nominal).
   ColumnType base_type = 1;
-  // The table columns that use this nominal type (including inside Nullable,
-  // Array, Struct, or Map), in the order of their table IDs and then column IDs.
+  // The columns of tables, Streams, and Queues that use this nominal type
+  // (including inside Nullable, Array, Struct, or Map), in the order of the
+  // kinds of their objects, then their object IDs, and then their column IDs.
   repeated TypeUser users = 2;
   // Whether the type is a tenant type.
   //
@@ -45,12 +49,20 @@ message TypeDescriptor {
   bool is_tenant = 3;
 }
 
-// TypeUser is a table column that uses a nominal type.
+// TypeUser is a column of a table, a Stream, or a Queue that uses a nominal
+// type.
 message TypeUser {
+  // The object ID of the table, the Stream, or the Queue.
   uint64 table_id = 1;
   uint32 column_id = 2;
-  // The name of the table with its namespace, such as "public.tasks".
+  // The name of the object with its namespace, such as "public.tasks".
   string table_name = 3;
+  // The kind of the object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM, or
+  // OBJECT_KIND_QUEUE. OBJECT_KIND_UNSPECIFIED is a table.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  ObjectKind user_kind = 4;
 }
 
 // NamespaceDescriptor is the definition of a namespace.
@@ -141,18 +153,29 @@ message LinkDescriptor {
   bool enforced = 7;
 }
 
-// IncomingTableLink is a table-level LINK of a table that points to the table
-// of the descriptor.
+// IncomingTableLink is a LINK of a table, a Stream, or a Queue that points to
+// the table of the descriptor.
 message IncomingTableLink {
-  // The object ID of the child table. It is the ID of the table of the
-  // descriptor for a self-referencing link.
+  // The object ID of the child table, Stream, or Queue. It is the ID of the
+  // table of the descriptor for a self-referencing link.
   uint64 table_id = 1;
-  // The ID of the link in the child table.
+  // The ID of the link in the child object.
   uint32 link_id = 2;
-  // The name of the child table with its namespace, such as "public.tasks".
+  // The name of the child object with its namespace, such as "public.tasks".
   string table_name = 3;
-  // The name of the link in the child table.
+  // The name of the link in the child object.
   string link_name = 4;
+  // The kind of the child object: OBJECT_KIND_TABLE, OBJECT_KIND_STREAM, or
+  // OBJECT_KIND_QUEUE. OBJECT_KIND_UNSPECIFIED is a table.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  ObjectKind child_kind = 5;
+  // Whether the link is ENFORCED: a DELETE of a row of the table of the
+  // descriptor checks that no row of the child points to it.
+  //
+  // Skip: as child_kind.
+  bool enforced = 6;
 }
 
 // StreamDescriptor is the definition of a Stream. A limit that the Stream
@@ -178,6 +201,64 @@ message StreamDescriptor {
   // Skip: an old binary that skips this field applies each entry as a new
   // binary does, because the State Machine never reads a descriptor.
   repeated AttachedConsumer consumers = 9;
+  // The columns, the CHECK constraints, the LINKs, and the TENANT KEY of the
+  // events of the Stream.
+  //
+  // Skip: as consumers.
+  EventSchemaDescriptor schema = 10;
+}
+
+// EventSchemaDescriptor is the definition of the events of a Stream or a
+// Queue: their columns, their CHECK constraints, their unenforced LINKs, and
+// their TENANT KEY. It has no primary key, no index, and no unique
+// constraint.
+message EventSchemaDescriptor {
+  // The columns, in the order of their definition.
+  repeated ColumnDescriptor columns = 1;
+  // The highest ID that the definition gave to a column, to a constraint,
+  // and to a LINK. Each only grows. 0 is the value before the definition
+  // gives the first ID.
+  uint32 max_column_id = 2;
+  uint32 max_constraint_id = 3;
+  uint32 max_link_id = 4;
+  // The ID of the column of TENANT KEY, or 0 when the events have no
+  // TENANT KEY, and the object ID of its tenant type, or 0.
+  uint32 tenant_column_id = 5;
+  uint64 tenant_type_id = 6;
+  // The CHECK constraints, in the order of their IDs.
+  repeated CheckDescriptor checks = 7;
+  // The unenforced LINKs, in the order of their IDs.
+  repeated LinkDescriptor links = 8;
+}
+
+// QueueDescriptor is the definition of a Queue. A limit that the Queue does
+// not have has its has_ field false and its value 0. Each time is in
+// microseconds, and each size in bytes.
+message QueueDescriptor {
+  // The columns, the CHECK constraints, the LINKs, and the TENANT KEY of
+  // the events of the Queue.
+  EventSchemaDescriptor schema = 1;
+  // The most bytes of events that the Queue keeps on one shard.
+  bool has_max_size = 2;
+  uint64 max_size_bytes = 3;
+  // The most bytes of events that the Queue keeps for one tenant.
+  bool has_max_size_per_tenant = 4;
+  uint64 max_size_per_tenant_bytes = 5;
+  // The most events in process for one tenant, for a Queue with TENANT
+  // KEY, and for the whole Queue, for a Queue without it. The other is 0.
+  uint64 max_inflight_per_tenant = 6;
+  uint64 max_inflight = 7;
+  int64 ack_wait_micros = 8;
+  uint64 max_deliver = 9;
+  uint64 max_defer = 10;
+  int64 retry_delay_min_micros = 11;
+  int64 retry_delay_max_micros = 12;
+  // How long the DLQ keeps an event.
+  bool has_dead_letter_max_age = 13;
+  int64 dead_letter_max_age_micros = 14;
+  // The most bytes of events that the DLQ keeps on one shard.
+  bool has_dead_letter_max_size = 15;
+  uint64 dead_letter_max_size_bytes = 16;
 }
 
 // AttachedConsumer is a Consumer of a Stream, in the definition of the
@@ -221,6 +302,17 @@ message ConsumerDescriptor {
   // The most bytes of events that the DLQ keeps on one shard.
   bool has_dead_letter_max_size = 14;
   uint64 dead_letter_max_size_bytes = 15;
+  // The most events in process for the whole Consumer, for a Consumer of a
+  // Stream without TENANT KEY. It is 0 for a Consumer of a Stream with
+  // TENANT KEY, which has max_inflight_per_tenant instead.
+  //
+  // Skip: an old binary that skips this field applies each entry as a new
+  // binary does, because the State Machine never reads a descriptor.
+  uint64 max_inflight = 16;
+  // The most DEFERs of one event before the next DEFER moves it to the DLQ.
+  //
+  // Skip: as max_inflight.
+  uint64 max_defer = 17;
 }
 
 // ConsumerStartAt is where a Consumer starts to receive the events. A build
@@ -450,6 +542,7 @@ enum ObjectKind {
   OBJECT_KIND_STREAM = 3;
   OBJECT_KIND_CONSUMER = 4;
   OBJECT_KIND_TYPE = 5;
+  OBJECT_KIND_QUEUE = 6;
 }
 
 // IdCounter is the value of the id_counter key.

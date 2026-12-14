@@ -28,7 +28,11 @@ import (
 //
 // The target table lists each link that points to it in IncomingTableLinks so
 // that DELETE, TRUNCATE TABLE, DROP TABLE, and SET DATA TYPE of its primary key
-// know all dependent links from the target descriptor alone.
+// know all dependent links from the target descriptor alone. The links of a
+// Stream and of a Queue are there too, and are never ENFORCED. Each item says
+// whether its link is ENFORCED: only an ENFORCED link constrains a DELETE or a
+// TRUNCATE TABLE of the target, while DROP TABLE and SET DATA TYPE of the
+// primary key depend on every link.
 
 // Link is a table-level LINK on a standard table: LINK <Name> (<Columns>) TO
 // <TargetSchema>.<TargetName> [ENFORCED].
@@ -43,14 +47,18 @@ type Link struct {
 	Enforced bool
 }
 
-// IncomingTableLink is a table-level LINK of a child table that points to a
-// table: the link Link of the table Table. Table is the ID of the target
-// itself for a self-referencing link.
+// IncomingTableLink is a LINK of a child table, Stream, or Queue that points
+// to a table: the link Link of the object Table, whose kind is ChildKind:
+// KindTable, KindStream, or KindQueue. Table is the ID of the target itself
+// for a self-referencing link. TableName is the name of the child with its
+// namespace. Enforced is true for LINK ... ENFORCED.
 type IncomingTableLink struct {
+	ChildKind ObjectKind
 	Table     ObjectID
 	Link      LinkID
 	TableName string
 	LinkName  string
+	Enforced  bool
 }
 
 // AddLink adds a table-level LINK to t and returns its assigned LinkID.
@@ -158,8 +166,9 @@ func (t *Table) LinkIndexColumns(l Link) []ColumnID {
 	return out
 }
 
-// AddIncomingTableLink adds l to IncomingTableLinks in sorted (Table, Link)
-// order. It does nothing when t already lists the same (Table, Link).
+// AddIncomingTableLink adds l to IncomingTableLinks in sorted (ChildKind,
+// Table, Link) order. It does nothing when t already lists the same
+// (ChildKind, Table, Link).
 func (t *Table) AddIncomingTableLink(l IncomingTableLink) {
 	i, found := slices.BinarySearchFunc(t.IncomingTableLinks, l, compareTableLinks)
 	if !found {
@@ -178,7 +187,7 @@ func (t *Table) RemoveIncomingTableLink(id ObjectID, linkID LinkID) {
 }
 
 func compareTableLinks(a, b IncomingTableLink) int {
-	return cmp.Or(cmp.Compare(a.Table, b.Table), cmp.Compare(a.Link, b.Link))
+	return cmp.Or(cmp.Compare(a.ChildKind, b.ChildKind), cmp.Compare(a.Table, b.Table), cmp.Compare(a.Link, b.Link))
 }
 
 // validateLinks checks the table-level links and incoming links of t.
@@ -217,14 +226,22 @@ func (t *Table) validateLinks() error {
 			}
 		}
 		if l.TargetTable == t.ID {
-			in := IncomingTableLink{Table: t.ID, Link: l.ID}
-			if _, found := slices.BinarySearchFunc(t.IncomingTableLinks, in, compareTableLinks); !found {
+			in := IncomingTableLink{ChildKind: KindTable, Table: t.ID, Link: l.ID}
+			i, found := slices.BinarySearchFunc(t.IncomingTableLinks, in, compareTableLinks)
+			switch {
+			case !found:
 				return fmt.Errorf("%s points to its table, which does not list it", what)
+			case t.IncomingTableLinks[i].Enforced != l.Enforced:
+				return fmt.Errorf("%s points to its table, which lists it with another ENFORCED", what)
 			}
 		}
 	}
 	for i, l := range t.IncomingTableLinks {
 		switch {
+		case !eventOrTableKind(l.ChildKind):
+			return fmt.Errorf("an incoming link of the table %d is from a %s, and a link is from a table, a stream, or a queue", t.ID, l.ChildKind)
+		case l.Enforced && l.ChildKind != KindTable:
+			return fmt.Errorf("an incoming link of the table %d is from the %s %d and is ENFORCED, and only a link of a table is ENFORCED", t.ID, l.ChildKind, l.Table)
 		case l.Table == 0 || l.Link == 0 || l.TableName == "" || l.LinkName == "":
 			return fmt.Errorf("an incoming link of the table %d has no table, link ID, table name, or link name", t.ID)
 		case i > 0 && compareTableLinks(t.IncomingTableLinks[i-1], l) >= 0:

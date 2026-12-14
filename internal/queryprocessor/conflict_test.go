@@ -423,3 +423,97 @@ func TestAQueryRunsWithoutTheAdjudicator(t *testing.T) {
 		t.Errorf("%d snapshots live after the query, want 0", n)
 	}
 }
+
+// ddlSyncedAsNode runs the catalog statements steps on the Meta Shard of e,
+// and commits the entry on each other shard as the catalog syncer of a node
+// does: the put of a definition is no write that decides a conflict, so a
+// transaction that used the definition builds its writes again.
+func ddlSyncedAsNode(t *testing.T, e *multiEnv, steps ...Step) {
+	t.Helper()
+	if _, err := executeTx(e.query, t.Context(), tenant.Key{}, steps, nil, nil); err != nil {
+		t.Fatalf("meta ExecuteTx DDL: %v", err)
+	}
+	meta := e.router.meta
+	lsn := logentry.LSN(len(meta.log.entries))
+	<-meta.machine.Views().Wait(lsn)
+	ent, err := logentry.DecodeEntry(lsn, meta.log.entries[lsn-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes []commitrequest.Range
+	for _, m := range ent.Mutations {
+		switch m := m.(type) {
+		case logentry.TablePut:
+			if id, err := catalog.DecodeDescriptorKey(m.Key); err == nil {
+				if _, err := catalog.DecodeDescriptor(id, m.Value); err == nil {
+					continue
+				}
+			}
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDelete:
+			writes = append(writes, commitrequest.Point(m.Key))
+		case logentry.TableDeleteRange:
+			writes = append(writes, commitrequest.Range{Lower: m.Lower, Upper: m.Upper})
+		}
+	}
+	for _, s := range e.shards[1:] {
+		<-s.machine.Views().Wait(s.log.CommittedLSN())
+		ans, err := s.adj.Commit(t.Context(), commitrequest.Request{
+			Snapshot:       s.log.CommittedLSN(),
+			Writes:         writes,
+			Mutations:      ent.Mutations,
+			Catalog:        s.machine.CatalogVersion(),
+			ChangesCatalog: true,
+			CatalogVersion: lsn,
+		})
+		if err != nil || ans.Kind != commitrequest.Committed {
+			t.Fatalf("shard %s sync DDL %d = (%+v, %v)", s.id, lsn, ans, err)
+		}
+		<-s.machine.Views().Wait(ans.LSN)
+		s.adj.Release(ans.Ticket)
+	}
+}
+
+// A default LINK puts no rule on the rows of the table that it points to, so
+// a link that a concurrent catalog transaction adds to the global table p
+// does not conflict with a transaction that deleted or truncated rows of p
+// at an earlier snapshot: its commit builds its writes again. An ENFORCED
+// link is a rule that the commit checks only with a read, so the same commit
+// conflicts on the definition of p.
+func TestANewDefaultLinkDoesNotConflictWithTheRemovalOfTheRowsOfItsTarget(t *testing.T) {
+	links := []struct {
+		sql      string
+		enforced bool
+	}{
+		{"ALTER TABLE c ADD LINK parent (pid) TO p", false},
+		{"CREATE TABLE c2 (id INT64, pid INT64, PRIMARY KEY (id), LINK parent (pid) TO p)", false},
+		{"CREATE TABLE c2 (id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK parent (pid) TO p ENFORCED)", true},
+	}
+	for _, removal := range []string{"DELETE FROM p WHERE id = 1", "TRUNCATE TABLE p"} {
+		for _, link := range links {
+			t.Run(removal+" and "+link.sql, func(t *testing.T) {
+				e := newMultiEnv(t)
+				e.ddl(step("CREATE TABLE p (id INT64, x INT64, PRIMARY KEY (id))"), step("CREATE TABLE c (id INT64, pid INT64, PRIMARY KEY (id))"))
+				e.execShared(step("INSERT INTO p (id, x) VALUES (1, 0)"), step("INSERT INTO c (id, pid) VALUES (1, 1)"))
+				global := e.router.global.proc
+				a := begin(t, global)
+				runIn(t, a, step(removal))
+				ddlSyncedAsNode(t, e, step(link.sql))
+				err := global.commit(t.Context(), a, global.adj.Commit)
+				if link.enforced {
+					c, ok := errors.AsType[conflictError](err)
+					if !ok || !c.read.Named || c.read.Name.Object != "p" || !c.read.Name.Definition {
+						t.Fatalf("the commit of A after the new ENFORCED link = %v, want a conflict on the definition of p", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("the commit of A after the new default link = %v, want nil", err)
+				}
+				if got := query(t, global, "SELECT id FROM p"); len(got.Rows) != 0 {
+					t.Errorf("p after A has the rows %v, want none", got.Rows)
+				}
+			})
+		}
+	}
+}

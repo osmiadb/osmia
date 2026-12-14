@@ -3,9 +3,12 @@ package catalog
 import (
 	"math"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/typestest"
 )
 
 // someStreams are definitions of Streams that a build can read and write:
@@ -97,5 +100,129 @@ func TestACloneOfAStreamChangesAlone(t *testing.T) {
 	}
 	if c.ID != s.ID || c.Retention != s.Retention {
 		t.Errorf("the clone is %+v, want a copy of %+v", c, s)
+	}
+}
+
+// A typed Stream keeps the definition of its events through the encoding.
+func TestATypedStreamDecodesToTheDefinitionThatWasEncoded(t *testing.T) {
+	s := NewStream(11)
+	s.Schema = typedEvents()
+	s.HasMaxSizePerTenant, s.MaxSizePerTenantBytes = true, StreamMaxSizeMinBytes
+	value, err := EncodeDescriptor(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeDescriptor(11, value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, s) {
+		t.Errorf("DecodeDescriptor(EncodeDescriptor(%+v)) = %+v", s, got)
+	}
+	c := s.Clone()
+	c.Schema.Columns[0].Name = "renamed"
+	if s.Schema.Columns[0].Name != "workspace_id" {
+		t.Error("a change of the columns of the clone changed the stream")
+	}
+}
+
+// invalidEvents are changes that make the definition of events one that no
+// build can use, for a Stream and for a Queue alike.
+var invalidEvents = []struct {
+	name   string
+	change func(*EventSchema)
+}{
+	{"a column ID over the highest", func(e *EventSchema) { e.Columns[1].ID = 6 }},
+	{"a column ID 0", func(e *EventSchema) { e.Columns[1].ID = 0 }},
+	{"two columns with one ID", func(e *EventSchema) { e.Columns[2].ID = 3 }},
+	{"two columns with one name", func(e *EventSchema) { e.Columns[2].Name = "invoice_id" }},
+	{"a column with no name", func(e *EventSchema) { e.Columns[2].Name = "" }},
+	{"a column name that begins with _", func(e *EventSchema) { e.Columns[2].Name = "_amount" }},
+	{"an AUTO_INCREMENT column", func(e *EventSchema) { e.Columns[1].AutoIncrement = true }},
+	{"a DEFAULT and a generated expression", func(e *EventSchema) { e.Columns[2].Generated = &Expression{SQL: "1"} }},
+	{"an origin value of a column of CREATE", func(e *EventSchema) { e.Columns[3].HasOriginDefault = false }},
+	{"a tenant type with no tenant column", func(e *EventSchema) { e.TenantColumn = 0 }},
+	{"a tenant column that is no column", func(e *EventSchema) { e.TenantColumn = 2 }},
+	{"a tenant column of no tenant type", func(e *EventSchema) { e.TenantColumn = 3 }},
+	{"a tenant column of another tenant type", func(e *EventSchema) { e.TenantType = 41 }},
+	{"a tenant column that allows NULL", func(e *EventSchema) { e.Columns[0].Type = typestest.Nullable(e.Columns[0].Type) }},
+	{"a tenant column with a DEFAULT", func(e *EventSchema) { e.Columns[0].Default = &Expression{SQL: "'a'"} }},
+	{"a CHECK ID over the highest", func(e *EventSchema) { e.Checks[0].ID = 3 }},
+	{"a CHECK with no name", func(e *EventSchema) { e.Checks[0].Name = "" }},
+	{"a CHECK with no condition", func(e *EventSchema) { e.Checks[0].Condition.SQL = "" }},
+	{"two CHECKs with one name", func(e *EventSchema) {
+		e.MaxConstraintID = 3
+		e.Checks = append(e.Checks, Check{ID: 3, Name: e.Checks[0].Name, Condition: Expression{SQL: "TRUE"}})
+	}},
+	{"an ENFORCED link", func(e *EventSchema) { e.Links[0].Enforced = true }},
+	{"a link name that begins with _", func(e *EventSchema) { e.Links[0].Name = "_invoice" }},
+	{"a link with the name of a column", func(e *EventSchema) { e.Links[0].Name = "amount" }},
+	{"a link ID over the highest", func(e *EventSchema) { e.Links[0].ID = 2 }},
+	{"a link with no column", func(e *EventSchema) { e.Links[0].Columns = nil }},
+	{"a link of a column that is no column", func(e *EventSchema) { e.Links[0].Columns = []ColumnID{2} }},
+	{"a link of one column twice", func(e *EventSchema) { e.Links[0].Columns = []ColumnID{3, 3} }},
+	{"a link with no target", func(e *EventSchema) { e.Links[0].TargetTable = 0 }},
+}
+
+func TestTheCatalogRefusesEventsThatABuildCannotUse(t *testing.T) {
+	for _, c := range invalidEvents {
+		e := typedEvents()
+		c.change(&e)
+		s := NewStream(5)
+		s.Schema = e
+		q := newQueue(6)
+		q.Schema = e
+		if !e.HasTenant() {
+			q.MaxInflightPerTenant, q.MaxInflight = 0, 16
+		}
+		for _, d := range []Descriptor{s, q} {
+			if value, err := EncodeDescriptor(d); err == nil {
+				t.Errorf("%s: EncodeDescriptor of the %s = %x, want an error", c.name, d.Object().Kind, value)
+			}
+		}
+		value := mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Stream{Stream: streamMessage(s)}})
+		if got, err := DecodeDescriptor(5, value); err == nil {
+			t.Errorf("%s: DecodeDescriptor = %+v, want an error", c.name, got)
+		}
+	}
+}
+
+// The system columns of the reads of events begin with the eight columns of
+// every read, each with "_", and the reads of the scheduled events, of the
+// unsettled events, and of a DLQ add theirs after them.
+func TestTheSystemColumnsOfTheReadsOfEvents(t *testing.T) {
+	base := []string{"_event_id", "_seq", "_emitted_at", "_visible_at", "_ordering_key", "_name", "_headers", "_caused_by"}
+	for _, c := range []struct {
+		name  string
+		cols  []StreamColumn
+		added []string
+	}{
+		{"every read", EventSystemColumns(), nil},
+		{"the scheduled events", ScheduledSystemColumns(), []string{"_receipt"}},
+		{"the unsettled events", UnsettledSystemColumns(), []string{"_state", "_delivered_at", "_due_at", "_deliver_count", "_defer_count", "_redrive_count", "_last_error"}},
+		{"a DLQ", DeadLetterSystemColumns(), []string{"_dead_lettered_at", "_dead_letter_reason", "_deliver_count", "_defer_count", "_redrive_count", "_last_error"}},
+	} {
+		var names []string
+		for _, col := range c.cols {
+			if !strings.HasPrefix(col.Name, eventNamePrefix) || !col.Type.Complete() {
+				t.Errorf("%s: the system column %q of the type %s", c.name, col.Name, col.Type)
+			}
+			names = append(names, col.Name)
+		}
+		if want := append(slices.Clone(base), c.added...); !slices.Equal(names, want) {
+			t.Errorf("%s: the system columns %v, want %v", c.name, names, want)
+		}
+	}
+	for name, want := range map[string]string{
+		"_caused_by": "Array(UUID)", "_headers": "Map(STRING, STRING)", "_ordering_key": "Nullable(STRING)",
+		"_delivered_at": "Nullable(TIMESTAMP)", "_deliver_count": "UINT64", "_receipt": "STRING",
+	} {
+		for _, cols := range [][]StreamColumn{EventSystemColumns(), ScheduledSystemColumns(), UnsettledSystemColumns(), DeadLetterSystemColumns()} {
+			for _, col := range cols {
+				if col.Name == name && col.Type.String() != want {
+					t.Errorf("the system column %s has the type %s, want %s", name, col.Type, want)
+				}
+			}
+		}
 	}
 }

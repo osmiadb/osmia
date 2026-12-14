@@ -123,7 +123,7 @@ func (b *binder) bindCreateConsumer(s *syntax.CreateConsumer) (Statement, error)
 	if err != nil {
 		return nil, err
 	}
-	def := &catalog.Consumer{Stream: st.ID, StreamSchema: streamSchema, StreamName: s.Stream.Name.Name}
+	def := catalog.NewConsumer(st.ID, streamSchema, s.Stream.Name.Name)
 	if err := setConsumer(def, values); err != nil {
 		return nil, err
 	}

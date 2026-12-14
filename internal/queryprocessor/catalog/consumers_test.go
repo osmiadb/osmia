@@ -17,7 +17,7 @@ import (
 func newConsumer(id ObjectID) *Consumer {
 	return &Consumer{
 		ID: id, Stream: 5, StreamSchema: "public", StreamName: "jobs", Filter: "#", StartAt: StartLatest,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20,
+		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: ConsumerMaxDeferDefault,
 		RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 		HasDeadLetterMaxAge: true, DeadLetterMaxAge: 14 * 24 * 3600 * 1_000_000,
 		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 30,
@@ -25,19 +25,35 @@ func newConsumer(id ObjectID) *Consumer {
 }
 
 // someConsumers are definitions of Consumers that a build can read and
-// write: the default one, one at the lowest bounds, and one at the highest.
+// write: the default one, one at the lowest bounds, one at the highest, and
+// one of a Stream without TENANT KEY at the highest max_inflight.
 func someConsumers() []*Consumer {
 	lowest := newConsumer(8)
 	lowest.Filter, lowest.StartAt = "_osmia.*.#", StartEarliest
 	lowest.MaxInflightPerTenant, lowest.AckWaitMicros, lowest.MaxDeliver = ConsumerMaxInflightMin, ConsumerAckWaitMinMicros, ConsumerMaxDeliverMin
+	lowest.MaxDefer = ConsumerMaxDeferMin
 	lowest.RetryDelayMinMicros, lowest.RetryDelayMaxMicros = ConsumerRetryDelayMinMicros, ConsumerRetryDelayMinMicros
 	lowest.DeadLetterMaxAge, lowest.DeadLetterMaxSize = DeadLetterMaxAgeMinMicros, DeadLetterMaxSizeMinBytes
 	highest := newConsumer(math.MaxUint64)
 	highest.Filter, highest.StartAt, highest.StartAtMicros = strings.Repeat("x", FilterMaxBytes), StartTime, -1
-	highest.MaxInflightPerTenant, highest.AckWaitMicros, highest.MaxDeliver = math.MaxUint64, ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
+	highest.MaxInflightPerTenant, highest.AckWaitMicros, highest.MaxDeliver = ConsumerMaxInflightPerTenantMax, ConsumerAckWaitMaxMicros, ConsumerMaxDeliverMax
+	highest.MaxDefer = ConsumerMaxDeferMax
 	highest.RetryDelayMinMicros, highest.RetryDelayMaxMicros = ConsumerRetryDelayMaxMicros, ConsumerRetryDelayMaxMicros
 	highest.HasDeadLetterMaxAge, highest.DeadLetterMaxAge, highest.HasDeadLetterMaxSize, highest.DeadLetterMaxSize = false, 0, false, 0
-	return []*Consumer{newConsumer(7), lowest, highest}
+	global := newConsumer(9)
+	global.MaxInflightPerTenant, global.MaxInflight = 0, ConsumerMaxInflightMax
+	globalLowest := newConsumer(10)
+	globalLowest.MaxInflightPerTenant, globalLowest.MaxInflight = 0, ConsumerMaxInflightMin
+	return []*Consumer{newConsumer(7), lowest, highest, global, globalLowest}
+}
+
+// A new Consumer has the default max_defer, and no limit of its DLQ.
+func TestANewConsumerHasTheDefaultMaxDefer(t *testing.T) {
+	c := NewConsumer(5, "public", "jobs")
+	want := Consumer{Stream: 5, StreamSchema: "public", StreamName: "jobs", MaxDefer: ConsumerMaxDeferDefault}
+	if *c != want {
+		t.Errorf("NewConsumer = %+v, want %+v", *c, want)
+	}
 }
 
 func TestAConsumerDecodesToTheDefinitionThatWasEncoded(t *testing.T) {
@@ -73,7 +89,12 @@ var invalidConsumers = []struct {
 	{"no start", func(c *Consumer) { c.StartAt = 0 }},
 	{"an unknown start", func(c *Consumer) { c.StartAt = 9 }},
 	{"a time with no time to start", func(c *Consumer) { c.StartAtMicros = 1 }},
-	{"a max_inflight_per_tenant of 0", func(c *Consumer) { c.MaxInflightPerTenant = 0 }},
+	{"neither max_inflight_per_tenant nor max_inflight", func(c *Consumer) { c.MaxInflightPerTenant = 0 }},
+	{"both max_inflight_per_tenant and max_inflight", func(c *Consumer) { c.MaxInflight = 1 }},
+	{"a max_inflight_per_tenant over 1000", func(c *Consumer) { c.MaxInflightPerTenant = ConsumerMaxInflightPerTenantMax + 1 }},
+	{"a max_inflight over 10000", func(c *Consumer) { c.MaxInflightPerTenant, c.MaxInflight = 0, ConsumerMaxInflightMax+1 }},
+	{"a max_defer of 0", func(c *Consumer) { c.MaxDefer = 0 }},
+	{"a max_defer over 1000", func(c *Consumer) { c.MaxDefer = ConsumerMaxDeferMax + 1 }},
 	{"an ack_wait under one second", func(c *Consumer) { c.AckWaitMicros = ConsumerAckWaitMinMicros - 1 }},
 	{"an ack_wait over one hour", func(c *Consumer) { c.AckWaitMicros = ConsumerAckWaitMaxMicros + 1 }},
 	{"a max_deliver of 0", func(c *Consumer) { c.MaxDeliver = 0 }},

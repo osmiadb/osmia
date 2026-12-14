@@ -210,7 +210,7 @@ func TestCheckTransactionsReportsAnAlterThatDoesNotFollowItsStatement(t *testing
 		edited := slices.Clone(commits)
 		edited[unlink] = editTable(t, commits[unlink], func(def *catalog.Table) {
 			if len(def.IncomingTableLinks) == 0 {
-				def.IncomingTableLinks = append(def.IncomingTableLinks, catalog.IncomingTableLink{Table: def.ID, Link: 1, TableName: "public.x", LinkName: "pl"})
+				def.IncomingTableLinks = append(def.IncomingTableLinks, catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: def.ID, Link: 1, TableName: "public.x", LinkName: "pl"})
 			}
 		})
 		checkReports(t, ops, edited, "TX-2", "whose links the statements of the batch take away", "links to the table")

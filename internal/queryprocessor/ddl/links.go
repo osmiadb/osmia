@@ -33,7 +33,7 @@ func linkTargets(tx Txn, t *catalog.Table, name string) error {
 		if err != nil {
 			return err
 		}
-		target.AddIncomingTableLink(catalog.IncomingTableLink{Table: t.ID, Link: l.ID, TableName: name, LinkName: l.Name})
+		target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: l.ID, TableName: name, LinkName: l.Name, Enforced: l.Enforced})
 	}
 	return targets.put(tx)
 }
@@ -237,7 +237,7 @@ func addTableTypeUsers(tx Txn, t *catalog.Table, full string) error {
 		}
 		nt = nt.Clone()
 		for _, colID := range byType[tid] {
-			nt.AddUser(catalog.TypeUser{Table: t.ID, Column: colID, TableName: full})
+			nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: t.ID, Column: colID, TableName: full})
 		}
 		if err := putDefinition(tx, nt, names[tid]); err != nil {
 			return err
@@ -325,7 +325,7 @@ func syncAlteredTypeUsers(tx Txn, old, def *catalog.Table, full string) error {
 			nt.RemoveUser(def.ID, colID)
 		}
 		for _, colID := range added[tid] {
-			nt.AddUser(catalog.TypeUser{Table: def.ID, Column: colID, TableName: full})
+			nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: def.ID, Column: colID, TableName: full})
 		}
 		if err := putDefinition(tx, nt, names[tid]); err != nil {
 			return err
@@ -354,7 +354,7 @@ func RenameTableTypeUsers(tx Txn, def *catalog.Table, newFull string) error {
 		}
 		nt = nt.Clone()
 		for _, colID := range byType[tid] {
-			nt.AddUser(catalog.TypeUser{Table: def.ID, Column: colID, TableName: newFull})
+			nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: def.ID, Column: colID, TableName: newFull})
 		}
 		if err := putDefinition(tx, nt, names[tid]); err != nil {
 			return err

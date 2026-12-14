@@ -458,7 +458,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 	t.Run("stale_nominal_type_user", func(t *testing.T) {
 		m := cloneModel(layers)
 		users := slices.Clone(origNT.Users)
-		users = append(users, catalog.TypeUser{Table: cpTableID, Column: cpColID, TableName: "public.cp"})
+		users = append(users, catalog.TypeUser{UserKind: catalog.KindTable, Table: cpTableID, Column: cpColID, TableName: "public.cp"})
 		badNT := &catalog.NominalType{ID: nomTypeID, Base: types.Of(types.Int64), Users: users}
 		enc, err := catalog.EncodeDescriptor(badNT)
 		if err != nil {
@@ -478,7 +478,7 @@ func TestCheckStateDetectsNominalTypeAndSharedSchemaViolations(t *testing.T) {
 		badNT := &catalog.NominalType{
 			ID:    nomTypeID,
 			Base:  types.Of(types.Int64),
-			Users: []catalog.TypeUser{{Table: 99999, Column: 1, TableName: "public.missing"}},
+			Users: []catalog.TypeUser{{UserKind: catalog.KindTable, Table: 99999, Column: 1, TableName: "public.missing"}},
 		}
 		enc, err := catalog.EncodeDescriptor(badNT)
 		if err != nil {

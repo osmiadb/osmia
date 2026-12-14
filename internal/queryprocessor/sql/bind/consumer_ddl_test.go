@@ -18,7 +18,7 @@ func newStreamsCatalog() streamsCatalog {
 	jobs.Consumers = []catalog.AttachedConsumer{{ID: 4, Namespace: catalog.PublicID, Schema: "public", Name: "mail", Filter: "email.#"}}
 	mail := &catalog.Consumer{
 		ID: 4, Stream: 2, StreamSchema: "public", StreamName: "jobs", Filter: "email.#", StartAt: catalog.StartEarliest,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 	}
 	return streamsCatalog{objects: map[catalog.ObjectID]catalog.Descriptor{2: jobs, 3: catalog.NewStream(3), 4: mail}}
 }
@@ -85,7 +85,7 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 	}
 	want := catalog.Consumer{
 		Stream: 3, StreamSchema: "public", StreamName: "log", Filter: "#", StartAt: catalog.StartTime, StartAtMicros: 2_000_000,
-		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
 		HasDeadLetterMaxAge: true, DeadLetterMaxAge: 14 * 24 * 3600 * 1_000_000,
 	}
 	if got := *s.(*CreateConsumer).Def; got != want {

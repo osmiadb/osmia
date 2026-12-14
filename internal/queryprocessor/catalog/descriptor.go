@@ -9,7 +9,7 @@ import (
 )
 
 // Descriptor is the definition of one object: a *Namespace, a *NominalType, a
-// *Table, a *Stream, or a *Consumer.
+// *Table, a *Stream, a *Queue, or a *Consumer.
 type Descriptor interface {
 	// Object returns the kind and the ID of the object.
 	Object() NameTarget
@@ -435,8 +435,10 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 		msg.Kind = &internalv1.Descriptor_Consumer{Consumer: consumerMessage(d)}
 	case *NominalType:
 		msg.Kind = &internalv1.Descriptor_NominalType{NominalType: nominalTypeMessage(d)}
+	case *Queue:
+		msg.Kind = &internalv1.Descriptor_Queue{Queue: queueMessage(d)}
 	default:
-		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *NominalType, *Table, *Stream, and *Consumer", d)
+		return nil, fmt.Errorf("encode a descriptor: the descriptor has the type %T, and the descriptors are the types *Namespace, *NominalType, *Table, *Stream, *Queue, and *Consumer", d)
 	}
 	value, err := marshal(&msg)
 	if err != nil {
@@ -448,7 +450,7 @@ func EncodeDescriptor(d Descriptor) ([]byte, error) {
 // tableMessage returns the message of the definition t.
 func tableMessage(t *Table) *internalv1.TableDescriptor {
 	msg := &internalv1.TableDescriptor{
-		Columns: make([]*internalv1.ColumnDescriptor, len(t.Columns)),
+		Columns: columnMessages(t.Columns),
 		PrimaryKey: &internalv1.PrimaryKeyDescriptor{
 			ConstraintId: uint32(t.PrimaryKey.ID),
 			Name:         t.PrimaryKey.Name,
@@ -462,20 +464,6 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 		IsShared:        t.Shared,
 		MaxLinkId:       uint32(t.MaxLinkID),
 	}
-	for i, c := range t.Columns {
-		msg.Columns[i] = &internalv1.ColumnDescriptor{
-			Id:            uint32(c.ID),
-			Name:          c.Name,
-			Type:          typeMessage(c.Type),
-			MaxFieldId:    uint32(c.MaxFieldID),
-			DefaultValue:  expressionMessage(c.Default),
-			Generated:     expressionMessage(c.Generated),
-			AutoIncrement: c.AutoIncrement,
-
-			HasOriginDefault:     c.HasOriginDefault,
-			OriginDefaultPayload: c.OriginDefault,
-		}
-	}
 	msg.PrimaryKey.ColumnIds = columnIDs(t.PrimaryKey.Columns)
 	for _, ix := range t.Indexes {
 		msg.Indexes = append(msg.Indexes, &internalv1.IndexDescriptor{
@@ -488,11 +476,58 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 	for _, u := range t.Uniques {
 		msg.Uniques = append(msg.Uniques, &internalv1.UniqueDescriptor{ConstraintId: uint32(u.ID), Name: u.Name, ColumnIds: columnIDs(u.Columns), KeyVersion: uint32(u.KeyVersion)})
 	}
-	for _, c := range t.Checks {
-		msg.Checks = append(msg.Checks, &internalv1.CheckDescriptor{ConstraintId: uint32(c.ID), Name: c.Name, Condition: expressionMessage(&c.Condition)})
+	msg.Checks = checkMessages(t.Checks)
+	msg.Links = linkMessages(t.Links)
+	for _, l := range t.IncomingTableLinks {
+		msg.IncomingTableLinks = append(msg.IncomingTableLinks, &internalv1.IncomingTableLink{
+			ChildKind: objectKindMessage(l.ChildKind),
+			TableId:   uint64(l.Table),
+			LinkId:    uint32(l.Link),
+			TableName: l.TableName,
+			LinkName:  l.LinkName,
+			Enforced:  l.Enforced,
+		})
 	}
-	for _, l := range t.Links {
-		msg.Links = append(msg.Links, &internalv1.LinkDescriptor{
+	return msg
+}
+
+// columnMessages returns the messages of the columns cols.
+func columnMessages(cols []Column) []*internalv1.ColumnDescriptor {
+	if len(cols) == 0 {
+		return nil
+	}
+	out := make([]*internalv1.ColumnDescriptor, len(cols))
+	for i, c := range cols {
+		out[i] = &internalv1.ColumnDescriptor{
+			Id:            uint32(c.ID),
+			Name:          c.Name,
+			Type:          typeMessage(c.Type),
+			MaxFieldId:    uint32(c.MaxFieldID),
+			DefaultValue:  expressionMessage(c.Default),
+			Generated:     expressionMessage(c.Generated),
+			AutoIncrement: c.AutoIncrement,
+
+			HasOriginDefault:     c.HasOriginDefault,
+			OriginDefaultPayload: c.OriginDefault,
+		}
+	}
+	return out
+}
+
+// checkMessages returns the messages of the CHECK constraints checks.
+func checkMessages(checks []Check) []*internalv1.CheckDescriptor {
+	var out []*internalv1.CheckDescriptor
+	for _, c := range checks {
+		out = append(out, &internalv1.CheckDescriptor{ConstraintId: uint32(c.ID), Name: c.Name, Condition: expressionMessage(&c.Condition)})
+	}
+	return out
+}
+
+// linkMessages returns the messages of the links links.
+func linkMessages(links []Link) []*internalv1.LinkDescriptor {
+	var out []*internalv1.LinkDescriptor
+	for _, l := range links {
+		out = append(out, &internalv1.LinkDescriptor{
 			Id:            uint32(l.ID),
 			Name:          l.Name,
 			ColumnIds:     columnIDs(l.Columns),
@@ -502,15 +537,7 @@ func tableMessage(t *Table) *internalv1.TableDescriptor {
 			Enforced:      l.Enforced,
 		})
 	}
-	for _, l := range t.IncomingTableLinks {
-		msg.IncomingTableLinks = append(msg.IncomingTableLinks, &internalv1.IncomingTableLink{
-			TableId:   uint64(l.Table),
-			LinkId:    uint32(l.Link),
-			TableName: l.TableName,
-			LinkName:  l.LinkName,
-		})
-	}
-	return msg
+	return out
 }
 
 // columnIDs returns ids as the IDs of a message.
@@ -714,7 +741,17 @@ func DecodeDescriptor(id ObjectID, value []byte) (Descriptor, error) {
 		}
 		d = t
 	case *internalv1.Descriptor_Stream:
-		d = stream(id, kind.Stream)
+		s, err := stream(id, kind.Stream)
+		if err != nil {
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		d = s
+	case *internalv1.Descriptor_Queue:
+		q, err := queue(id, kind.Queue)
+		if err != nil {
+			return nil, fmt.Errorf("decode the descriptor of the object %d: %w", id, err)
+		}
+		d = q
 	case *internalv1.Descriptor_Consumer:
 		d = consumer(id, kind.Consumer)
 	case *internalv1.Descriptor_NominalType:
@@ -746,53 +783,21 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 		Shared:          msg.GetIsShared(),
 		MaxLinkID:       LinkID(msg.GetMaxLinkId()),
 	}
-	if cols := msg.GetColumns(); len(cols) > 0 {
-		t.Columns = make([]Column, len(cols))
-		for i, c := range cols {
-			if c.GetType() == nil {
-				return nil, fmt.Errorf("the column %q of the table %d has no type", c.GetName(), id)
-			}
-			typ, err := columnType(c.GetType())
-			if err != nil {
-				// The functions that build a type fail with the reasons of a
-				// request, such as INVALID_VALUE. A type that a descriptor
-				// holds is broken data, a defect, so the error keeps the
-				// message and drops the reason.
-				return nil, fmt.Errorf("the column %q of the table %d: %s", c.GetName(), id, err.Error())
-			}
-			t.Columns[i] = Column{
-				ID:            ColumnID(c.GetId()),
-				Name:          c.GetName(),
-				Type:          typ,
-				MaxFieldID:    types.FieldID(c.GetMaxFieldId()),
-				Default:       expression(c.GetDefaultValue()),
-				Generated:     expression(c.GetGenerated()),
-				AutoIncrement: c.GetAutoIncrement(),
-
-				HasOriginDefault: c.GetHasOriginDefault(),
-				OriginDefault:    c.GetOriginDefaultPayload(),
-			}
-		}
+	var err error
+	if t.Columns, err = columnsOf(fmt.Sprintf("the table %d", id), msg.GetColumns()); err != nil {
+		return nil, err
 	}
 	pk := msg.GetPrimaryKey()
 	t.PrimaryKey = PrimaryKey{ID: ConstraintID(pk.GetConstraintId()), Name: pk.GetName(), Columns: columnIDsOf(pk.GetColumnIds())}
-	for _, m := range msg.GetLinks() {
-		t.Links = append(t.Links, Link{
-			ID:           LinkID(m.GetId()),
-			Name:         m.GetName(),
-			Columns:      columnIDsOf(m.GetColumnIds()),
-			TargetTable:  ObjectID(m.GetTargetTableId()),
-			TargetSchema: m.GetTargetSchema(),
-			TargetName:   m.GetTargetName(),
-			Enforced:     m.GetEnforced(),
-		})
-	}
+	t.Links = linksOf(msg.GetLinks())
 	for _, m := range msg.GetIncomingTableLinks() {
 		t.IncomingTableLinks = append(t.IncomingTableLinks, IncomingTableLink{
+			ChildKind: childKind(m.GetChildKind()),
 			Table:     ObjectID(m.GetTableId()),
 			Link:      LinkID(m.GetLinkId()),
 			TableName: m.GetTableName(),
 			LinkName:  m.GetLinkName(),
+			Enforced:  m.GetEnforced(),
 		})
 	}
 	for _, m := range msg.GetIndexes() {
@@ -805,12 +810,72 @@ func table(id ObjectID, msg *internalv1.TableDescriptor) (*Table, error) {
 	for _, m := range msg.GetUniques() {
 		t.Uniques = append(t.Uniques, Unique{ID: ConstraintID(m.GetConstraintId()), Name: m.GetName(), Columns: columnIDsOf(m.GetColumnIds()), KeyVersion: KeyVersion(m.GetKeyVersion())})
 	}
-	for _, m := range msg.GetChecks() {
+	t.Checks = checksOf(msg.GetChecks())
+	return t, nil
+}
+
+// columnsOf returns the columns of the messages msgs of the columns of the
+// object that owner names, such as "the table 7". It fails when a column has
+// no type or a type that this build does not know.
+func columnsOf(owner string, msgs []*internalv1.ColumnDescriptor) ([]Column, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	out := make([]Column, len(msgs))
+	for i, c := range msgs {
+		if c.GetType() == nil {
+			return nil, fmt.Errorf("the column %q of %s has no type", c.GetName(), owner)
+		}
+		typ, err := columnType(c.GetType())
+		if err != nil {
+			// The functions that build a type fail with the reasons of a
+			// request, such as INVALID_VALUE. A type that a descriptor
+			// holds is broken data, a defect, so the error keeps the
+			// message and drops the reason.
+			return nil, fmt.Errorf("the column %q of %s: %s", c.GetName(), owner, err.Error())
+		}
+		out[i] = Column{
+			ID:            ColumnID(c.GetId()),
+			Name:          c.GetName(),
+			Type:          typ,
+			MaxFieldID:    types.FieldID(c.GetMaxFieldId()),
+			Default:       expression(c.GetDefaultValue()),
+			Generated:     expression(c.GetGenerated()),
+			AutoIncrement: c.GetAutoIncrement(),
+
+			HasOriginDefault: c.GetHasOriginDefault(),
+			OriginDefault:    c.GetOriginDefaultPayload(),
+		}
+	}
+	return out, nil
+}
+
+// checksOf returns the CHECK constraints of the messages msgs.
+func checksOf(msgs []*internalv1.CheckDescriptor) []Check {
+	var out []Check
+	for _, m := range msgs {
 		c := Check{ID: ConstraintID(m.GetConstraintId()), Name: m.GetName()}
 		if x := expression(m.GetCondition()); x != nil {
 			c.Condition = *x
 		}
-		t.Checks = append(t.Checks, c)
+		out = append(out, c)
 	}
-	return t, nil
+	return out
+}
+
+// linksOf returns the links of the messages msgs.
+func linksOf(msgs []*internalv1.LinkDescriptor) []Link {
+	var out []Link
+	for _, m := range msgs {
+		out = append(out, Link{
+			ID:           LinkID(m.GetId()),
+			Name:         m.GetName(),
+			Columns:      columnIDsOf(m.GetColumnIds()),
+			TargetTable:  ObjectID(m.GetTargetTableId()),
+			TargetSchema: m.GetTargetSchema(),
+			TargetName:   m.GetTargetName(),
+			Enforced:     m.GetEnforced(),
+		})
+	}
+	return out
 }

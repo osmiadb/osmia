@@ -23,16 +23,16 @@ func employees(t testing.TB, id ObjectID) *Table {
 	for _, c := range []ColumnID{2, 3} {
 		mustAdd(t, func() error { _, err := tbl.AddIndex(c); return err })
 	}
-	tbl.AddIncomingTableLink(IncomingTableLink{Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp"})
-	tbl.AddIncomingTableLink(IncomingTableLink{Table: id, Link: 2, TableName: "public.employees", LinkName: "manager"})
+	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp"})
+	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: id, Link: 2, TableName: "public.employees", LinkName: "manager", Enforced: true})
 	return tbl
 }
 
 func TestTheLinksOfATableDecodeToTheDefinitionThatWasEncoded(t *testing.T) {
 	tbl := employees(t, 9)
 	wantIncoming := []IncomingTableLink{
-		{Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp"},
-		{Table: 9, Link: 2, TableName: "public.employees", LinkName: "manager"},
+		{ChildKind: KindTable, Table: 5, Link: 1, TableName: "public.badges", LinkName: "emp"},
+		{ChildKind: KindTable, Table: 9, Link: 2, TableName: "public.employees", LinkName: "manager", Enforced: true},
 	}
 	if !reflect.DeepEqual(tbl.IncomingTableLinks, wantIncoming) {
 		t.Errorf("IncomingTableLinks = %v, want %v", tbl.IncomingTableLinks, wantIncoming)
@@ -100,7 +100,7 @@ func TestSetIDGivesTheLinksOfATableToItselfItsID(t *testing.T) {
 	}
 	mustAdd(t, func() error { _, err := tbl.AddIndex(2); return err })
 	mustAdd(t, func() error { _, err := tbl.AddIndex(3); return err })
-	tbl.AddIncomingTableLink(IncomingTableLink{Table: 0, Link: l1, TableName: "public.t", LinkName: "self"})
+	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 0, Link: l1, TableName: "public.t", LinkName: "self", Enforced: true})
 	tbl.SetID(8)
 	if got := tbl.Links[0].TargetTable; got != 8 {
 		t.Errorf("self-link target = %d, want 8", got)
@@ -118,11 +118,11 @@ func TestSetIDGivesTheLinksOfATableToItselfItsID(t *testing.T) {
 
 func TestRemoveIncomingTableLinkKeepsOtherLinks(t *testing.T) {
 	tbl := employees(t, 6)
-	tbl.AddIncomingTableLink(IncomingTableLink{Table: 5, Link: 2, TableName: "public.badges", LinkName: "other"})
+	tbl.AddIncomingTableLink(IncomingTableLink{ChildKind: KindTable, Table: 5, Link: 2, TableName: "public.badges", LinkName: "other"})
 	tbl.RemoveIncomingTableLink(5, 1)
 	want := []IncomingTableLink{
-		{Table: 5, Link: 2, TableName: "public.badges", LinkName: "other"},
-		{Table: 6, Link: 2, TableName: "public.employees", LinkName: "manager"},
+		{ChildKind: KindTable, Table: 5, Link: 2, TableName: "public.badges", LinkName: "other"},
+		{ChildKind: KindTable, Table: 6, Link: 2, TableName: "public.employees", LinkName: "manager", Enforced: true},
 	}
 	if !reflect.DeepEqual(tbl.IncomingTableLinks, want) {
 		t.Errorf("after RemoveIncomingTableLink(5, 1) = %+v, want %+v", tbl.IncomingTableLinks, want)
@@ -178,5 +178,69 @@ func TestTheIndexesThatAnEnforcedLinkNeedsLeaveOutTheTenantColumn(t *testing.T) 
 		if got := tbl.LinkKeyPrefix(l); c.covered && !slices.Equal(got, c.prefix) {
 			t.Errorf("%s: LinkKeyPrefix = %v, want %v", c.name, got, c.prefix)
 		}
+	}
+}
+
+// The links that point to a table are in the order of the kinds of their
+// children, then of the children, and then of the links, and keep their
+// kinds and whether they are ENFORCED through the encoding. Only a link of
+// a table is ENFORCED.
+func TestTheIncomingLinksOfATableKeepTheKindsOfTheirChildren(t *testing.T) {
+	tbl := accounts(t, 9)
+	for _, l := range []IncomingTableLink{
+		{ChildKind: KindQueue, Table: 3, Link: 1, TableName: "public.jobs", LinkName: "account"},
+		{ChildKind: KindTable, Table: 20, Link: 2, TableName: "public.orders", LinkName: "buyer", Enforced: true},
+		{ChildKind: KindStream, Table: 4, Link: 1, TableName: "public.paid", LinkName: "account"},
+		{ChildKind: KindTable, Table: 20, Link: 1, TableName: "public.orders", LinkName: "seller"},
+	} {
+		tbl.AddIncomingTableLink(l)
+	}
+	var order []string
+	for _, l := range tbl.IncomingTableLinks {
+		order = append(order, l.TableName+"."+l.LinkName)
+	}
+	if want := []string{"public.orders.seller", "public.orders.buyer", "public.paid.account", "public.jobs.account"}; !reflect.DeepEqual(order, want) {
+		t.Errorf("the incoming links are in the order %v, want %v", order, want)
+	}
+	value, err := EncodeDescriptor(tbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := DecodeDescriptor(9, value); err != nil || !reflect.DeepEqual(got, tbl) {
+		t.Errorf("DecodeDescriptor(EncodeDescriptor(%+v)) = %+v, %v", tbl, got, err)
+	}
+	for name, l := range map[string]IncomingTableLink{
+		"an ENFORCED link of a Stream": {ChildKind: KindStream, Table: 5, Link: 1, TableName: "public.s", LinkName: "a", Enforced: true},
+		"a link of no kind":            {Table: 5, Link: 1, TableName: "public.s", LinkName: "a"},
+		"a link of a Consumer":         {ChildKind: KindConsumer, Table: 5, Link: 1, TableName: "public.c", LinkName: "a"},
+	} {
+		bad := tbl.Clone()
+		bad.AddIncomingTableLink(l)
+		if _, err := EncodeDescriptor(bad); err == nil {
+			t.Errorf("EncodeDescriptor took %s", name)
+		}
+	}
+}
+
+// A link that points to a table and a user of a nominal type with no kind in
+// the encoding are of a table.
+func TestALinkAndAUserWithNoKindAreOfATable(t *testing.T) {
+	tbl := accounts(t, 9)
+	msg := tableMessage(tbl)
+	msg.IncomingTableLinks = []*internalv1.IncomingTableLink{{TableId: 20, LinkId: 1, TableName: "public.orders", LinkName: "a"}}
+	got, err := DecodeDescriptor(9, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: msg}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := got.(*Table).IncomingTableLinks[0]; l.ChildKind != KindTable || l.Enforced {
+		t.Errorf("the incoming link %+v, want a default link of a table", l)
+	}
+	nt := &internalv1.TypeDescriptor{BaseType: typeMessage(int64Type), Users: []*internalv1.TypeUser{{TableId: 20, ColumnId: 1, TableName: "public.orders"}}}
+	gotType, err := DecodeDescriptor(7, mustMarshal(t, &internalv1.Descriptor{Kind: &internalv1.Descriptor_NominalType{NominalType: nt}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := gotType.(*NominalType).Users[0]; u.UserKind != KindTable {
+		t.Errorf("the user %+v, want a column of a table", u)
 	}
 }

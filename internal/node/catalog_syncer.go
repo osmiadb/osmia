@@ -336,9 +336,9 @@ func (s *CatalogSyncer) syncShard(ctx context.Context, sh *shardUnit, target log
 // version on the Data Shard sh. The ranges that the entry writes, which
 // decide the conflicts of the transactions of the shard, are the keys that
 // it puts and deletes and the ranges that it deletes, except the put of the
-// definition of a table, a Stream, or a Consumer. A transaction that used
-// such a definition does not conflict with a change of it: when the catalog changed after its
-// snapshot, its commit builds its writes again with the new definitions, as
+// definition of a table, a Stream, a Queue, a Consumer, or a nominal type. A
+// transaction that used such a definition does not conflict with a change
+// of it: when the catalog changed after its snapshot, its commit builds its writes again with the new definitions, as
 // txn.Tx.BuildAgain says. The drop of a table deletes its definition, which
 // conflicts with each transaction that used the table, and the ranges of
 // the keys that a drop or a change of a definition takes away conflict
@@ -494,7 +494,7 @@ func isDefinition(m logentry.TablePut) (bool, error) {
 		return false, err
 	}
 	switch d.(type) {
-	case *catalog.Table, *catalog.Stream, *catalog.Consumer, *catalog.NominalType:
+	case *catalog.Table, *catalog.Stream, *catalog.Queue, *catalog.Consumer, *catalog.NominalType:
 		return true, nil
 	}
 	return false, nil

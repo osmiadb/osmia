@@ -1152,17 +1152,46 @@ func (h *consumerHistory) deferred(tn string, n byte, count, token, defers uint6
 }
 
 // A DEFER that commits makes the event wait in the state deferred with one
-// more DEFER, and the delivery after it keeps the deliver_count. A DEFER
-// that leaves the event waiting for a redelivery, and a delivery after a
-// DEFER that counts one more delivery, break EV-4 and EV-1.
+// more DEFER and the same deliver_count and redrive_count, below max_defer,
+// and the delivery after it keeps the deliver_count. A DEFER that leaves the
+// event waiting for a redelivery, or that comes at max_defer, breaks EV-4. A
+// DEFER that changes the deliver_count or the redrive_count, and a delivery
+// after a DEFER that counts one more delivery, break EV-1.
 func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
 	for _, tc := range []struct {
 		name string
+		// defers is the number of the DEFERs of the delivery 1 with the
+		// token 11, and maxDefer the max_defer of the Consumer, or the
+		// default for 0.
+		defers, maxDefer uint64
 		// after is the event after the DEFER of the delivery 1 with the
 		// token 11, and again its delivery after it.
 		after, again func(h *consumerHistory) logentry.TablePut
 		check, want  string
 	}{
+		{
+			name:  "a DEFER that counts one more delivery",
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 2, 11, 1, h.now) },
+			check: "EV-1", want: "defers the event e1.0 for the Consumer c_test with the deliver_count 2, the redrive_count 0, and 1 DEFERs",
+		},
+		{
+			name: "a DEFER that changes the redrive_count",
+			after: func(h *consumerHistory) logentry.TablePut {
+				return h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDeferred, DueAt: h.now, Token: 11, DeliverCount: 1, DeferCount: 1, RedriveCount: 1})
+			},
+			check: "EV-1", want: "defers the event e1.0 for the Consumer c_test with the deliver_count 1, the redrive_count 1, and 1 DEFERs",
+		},
+		{
+			name:   "a DEFER below max_defer",
+			defers: 1, maxDefer: 2,
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 2, h.now) },
+		},
+		{
+			name:   "a DEFER at max_defer",
+			defers: 2, maxDefer: 2,
+			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 3, h.now) },
+			check: "EV-4", want: "after 2 DEFERs, and max_defer is 2, so the DEFER moves it to the DLQ",
+		},
 		{
 			name:  "a DEFER and a delivery that keeps the deliver_count",
 			after: func(h *consumerHistory) logentry.TablePut { return h.deferred("a", 1, 1, 11, 1, h.now) },
@@ -1186,9 +1215,12 @@ func TestTheChecksOfTheConsumersFollowADefer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConsumerHistory(t)
+			if tc.maxDefer != 0 {
+				h.c.consumers.defs[testConsumer].MaxDefer = tc.maxDefer
+			}
 			h.settled(h.receiptOf("a", 1, 11), SettleDefer)
 			h.entry(-1, h.pending("a", 1, ""))
-			h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+			h.entry(-1, h.delPending("a", 1), h.inflightWith("a", 1, keyspace.ConsumerInflight{State: keyspace.StateDelivering, DueAt: h.now + 1e6, Token: 11, DeliverCount: 1, DeferCount: tc.defers}))
 			h.entry(-1, tc.after(h))
 			if tc.again != nil {
 				h.entry(-1, tc.again(h))

@@ -1342,14 +1342,16 @@ func (c *txChecker) checkSeekPlace(lsn logentry.LSN, g cgroup, ev cevent, b, a c
 	}
 }
 
-// checkCounts checks EV-1 on the deliver_count and the redrive_count of the
-// move of the event ev from b to a at lsn, whose entry REDRIVEs the event
-// when redrive is true. A first delivery has the deliver_count 1, and a
-// redelivery one more than the delivery before it, but after a DEFER, which
-// keeps it and the number of the DEFERs. The redrive_count counts
-// the committed REDRIVEs of the event: a REDRIVE counts one more, and a
-// delivery and a move to the DLQ keep it. An event that its Stream or a SEEK
-// gives, waiting for a delivery or in process, starts again from 0.
+// checkCounts checks EV-1 on the deliver_count, the redrive_count, and the
+// DEFERs, and EV-4 on max_defer, of the move of the event ev from b to a at
+// lsn, whose entry REDRIVEs the event when redrive is true. A first delivery
+// has the deliver_count 1, and a redelivery one more than the delivery
+// before it, but after a DEFER, which keeps it and the number of the DEFERs.
+// A DEFER keeps the deliver_count and the redrive_count, counts one more
+// DEFER, and comes below max_defer. The redrive_count counts the committed
+// REDRIVEs of the event: a REDRIVE counts one more, and a delivery and a
+// move to the DLQ keep it. An event that its Stream or a SEEK gives, waiting
+// for a delivery or in process, starts again from 0.
 func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redrive bool) {
 	cc := c.consumers
 	name, tag := cc.consumerName(ev.consumer), c.eventTagOf(ev.id)
@@ -1390,6 +1392,14 @@ func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redriv
 		}
 		if f.DeliverCount != want || f.RedriveCount != p.RedriveCount || f.DeferCount != p.DeferCount {
 			c.add("EV-1", "the committed entry at LSN %d delivers the event %s to the Consumer %s again with the deliver_count %d, the redrive_count %d, and %d DEFERs, after the delivery %d in the state %d with the redrive_count %d and %d DEFERs", lsn, tag, name, f.DeliverCount, f.RedriveCount, f.DeferCount, p.DeliverCount, p.State, p.RedriveCount, p.DeferCount)
+		}
+	case a.kind == ckInflight && a.val.inflight.State == keyspace.StateDeferred && b.kind == ckInflight && b.val.inflight.Delivering():
+		f, p := a.val.inflight, b.val.inflight
+		if f.DeliverCount != p.DeliverCount || f.RedriveCount != p.RedriveCount || f.DeferCount != p.DeferCount+1 {
+			c.add("EV-1", "the committed entry at LSN %d defers the event %s for the Consumer %s with the deliver_count %d, the redrive_count %d, and %d DEFERs, after the delivery %d with the redrive_count %d and %d DEFERs", lsn, tag, name, f.DeliverCount, f.RedriveCount, f.DeferCount, p.DeliverCount, p.RedriveCount, p.DeferCount)
+		}
+		if d := cc.def(ev.consumer); d != nil && p.DeferCount >= d.MaxDefer {
+			c.add("EV-4", "the committed entry at LSN %d defers the event %s for the Consumer %s after %d DEFERs, and max_defer is %d, so the DEFER moves it to the DLQ", lsn, tag, name, p.DeferCount, d.MaxDefer)
 		}
 	case a.kind == ckDLQ && b.kind == ckInflight:
 		if a.val.dlq.RedriveCount != b.val.inflight.RedriveCount {

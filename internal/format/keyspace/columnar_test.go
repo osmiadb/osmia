@@ -82,8 +82,14 @@ func TestColumnarWatermarkAndMarkKeysRoundTrip(t *testing.T) {
 			if err != nil || id != 9 || got != tn || gotChunk != chunkID {
 				t.Errorf("DecodeColumnarMarkKey = %d, %v, %d, %v, want 9, %v, %d", id, got, gotChunk, err, tn, chunkID)
 			}
-			if !must[keyspace.Span](t)(keyspace.ColumnarMarkSpan(9, tn.Scope())).Contains(m) {
+			span := must[keyspace.Span](t)(keyspace.ColumnarMarkSpan(9, tn.Scope()))
+			if !span.Contains(m) {
 				t.Errorf("the range of the marks of %v does not hold the key %x", tn, m)
+			}
+			for _, k := range [][]byte{m, span.Start} {
+				if id, got, _, err := keyspace.DecodeColumnarMarkPrefix(k, typeID); err != nil || id != 9 || got != tn {
+					t.Errorf("DecodeColumnarMarkPrefix(%x) = %d, %v, %v, want 9, %v", k, id, got, err, tn)
+				}
 			}
 		}
 	}

@@ -116,3 +116,38 @@ func HashEntrySize(values []types.Value) int {
 func GroupMemorySize(keys []types.Value, aggregates, distinctAggregates int) int {
 	return GroupOverhead + ValuesMemorySize(keys) + aggregates*GroupAggregateOverhead + distinctAggregates*GroupDistinctOverhead
 }
+
+// FixedSize reports whether ValueMemorySize returns one size for each value
+// of the type t that is not NULL: whether t is no STRING, BYTES, JSON,
+// Array, Map, or Struct.
+func FixedSize(t types.Type) bool {
+	//exhaustive:ignore
+	switch t.ValueType().Kind() {
+	case types.String, types.Bytes, types.JSON, types.Array, types.Map, types.Struct:
+		return false
+	}
+	return true
+}
+
+// EqualSize reports whether ValueMemorySize returns one size for two values
+// of the type t that = finds equal: whether no part of t is JSON. Two JSON
+// documents with equal content can have texts of different lengths.
+func EqualSize(t types.Type) bool {
+	t = t.ValueType()
+	//exhaustive:ignore
+	switch t.Kind() {
+	case types.JSON:
+		return false
+	case types.Array:
+		return EqualSize(t.Elem())
+	case types.Map:
+		return EqualSize(t.Key()) && EqualSize(t.Value())
+	case types.Struct:
+		for _, f := range t.Fields() {
+			if !EqualSize(f.Type) {
+				return false
+			}
+		}
+	}
+	return true
+}

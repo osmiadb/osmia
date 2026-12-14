@@ -35,6 +35,14 @@ type accumulator interface {
 	result() (types.Value, error)
 }
 
+// mergeable is an accumulator whose states over two parts of the rows of a
+// group combine into its state over all of them.
+type mergeable interface {
+	// merge adds the values that the state other, of the same call over
+	// other rows of the group, took. other is not used after.
+	merge(other accumulator) error
+}
+
 // aggregates holds the kernels of the signatures of the aggregate functions.
 type aggregates struct{}
 
@@ -62,6 +70,9 @@ type Aggregate struct {
 	// keeps is true when the state of the call keeps values of its
 	// argument, as min, max, and percentile do.
 	keeps bool
+	// mergeable is true when the states of the call over parts of the rows
+	// of a group combine with State.Merge.
+	mergeable bool
 	// Optional is 1 + the index of the OPTIONAL item that has the call, or
 	// 0 for a call outside every item. A run that omits the item neither
 	// evaluates the argument nor feeds the state.
@@ -71,6 +82,16 @@ type Aggregate struct {
 // Keeps reports whether the state of a keeps values of its argument, as
 // min, max, and percentile do: State.KeptBytes returns their size.
 func (a *Aggregate) Keeps() bool { return a.keeps }
+
+// Mergeable reports whether the states of a over parts of the rows of a
+// group combine with State.Merge into its state over all of them, and the
+// state over a part fails only when the state over all of them fails, and
+// keeps no more bytes: for the calls without DISTINCT of count, sum and avg
+// of an exact type, min and max of a type of account.FixedSize, percentile,
+// approx_count_distinct, and approx_percentile. A sum of FLOAT64 over a part
+// can overflow when the sum over all the rows does not, and the value that
+// min or max keeps over a part can be larger than the value over all of them.
+func (a *Aggregate) Mergeable() bool { return a.mergeable && !a.Distinct }
 
 // valueKeeper is an accumulator that keeps values of its argument, which the
 // working memory of the statement counts.
@@ -98,14 +119,28 @@ func (s *State) Add(v types.Value, env *Env) error {
 }
 
 // KeptBytes returns the size of the values of the argument that the state
-// keeps, when its call Keeps, and 0 otherwise: account.ValueMemorySize of the
-// value that min or max keeps, and 8 bytes for each value that percentile
-// keeps.
+// keeps, when its call Keeps and it took a value, and 0 otherwise:
+// account.ValueMemorySize of the value that min or max keeps, 8 bytes for
+// each value that percentile keeps, and the size of the sketch of
+// approx_count_distinct and approx_percentile.
 func (s *State) KeptBytes() int {
-	if k, ok := s.acc.(valueKeeper); ok {
+	if k, ok := s.acc.(valueKeeper); ok && s.took {
 		return k.keptBytes()
 	}
 	return 0
+}
+
+// Merge adds to s the values that o, the state of the same Mergeable call
+// over other rows of the group, took. s then is the state of the call over
+// the rows of both, and has the result that one state over them has. The
+// state of min and max keeps the value of s when the values of s and o are
+// equal. o is not used after.
+func (s *State) Merge(o *State) error {
+	if !o.took {
+		return nil
+	}
+	s.took = true
+	return s.acc.(mergeable).merge(o.acc)
 }
 
 // Result returns the value of the call over the values that Add took, or
@@ -145,7 +180,9 @@ func (b *binder) compileAggregate(form functions.Form, e *syntax.Call, sc *scope
 		return nil, err
 	}
 	a := &Aggregate{Distinct: e.Distinct, start: start, Optional: b.optional}
-	_, a.keeps = start().(valueKeeper)
+	first := start()
+	_, a.keeps = first.(valueKeeper)
+	_, a.mergeable = first.(mergeable)
 	var deps Deps
 	if len(c.args) > 0 {
 		a.Arg = c.args[0]
@@ -235,14 +272,25 @@ func (aggregates) PercentileFloat64Float64Literal(functions.Signature) aggregate
 // call, with VALUE_OUT_OF_RANGE.
 func percentileKernel(toFloat func(types.Value) float64) aggregateKernel {
 	return func(c *call) (func() accumulator, error) {
-		v, _ := c.args[1].eval(nil, nil)
-		p := v.AsFloat64()
-		if !(0 <= p && p <= 1) {
-			//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
-			return nil, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the quantile of the function %s at the offset %d is out of the range 0.0 to 1.0", c.name, c.written[1].Pos()))
+		p, err := quantileOf(c)
+		if err != nil {
+			return nil, err
 		}
 		return func() accumulator { return &percentile{p: p, toFloat: toFloat} }, nil
 	}
+}
+
+// quantileOf returns the quantile of the call c of percentile or
+// approx_percentile: its literal argument 2. It fails with
+// VALUE_OUT_OF_RANGE when the literal is out of the range 0 to 1.
+func quantileOf(c *call) (float64, error) {
+	v, _ := c.args[1].eval(nil, nil)
+	p := v.AsFloat64()
+	if !(0 <= p && p <= 1) {
+		//msgcheck:allow the name is the name of a function of the DB, and the offset is a number
+		return 0, dberr.New(reasons.ValueOutOfRange, fmt.Sprintf("the quantile of the function %s at the offset %d is out of the range 0.0 to 1.0", c.name, c.written[1].Pos()))
+	}
+	return p, nil
 }
 
 // percentile is the state of percentile: every value that it took. Its
@@ -281,6 +329,11 @@ func (s *percentile) result() (types.Value, error) {
 // keptBytes counts 8 bytes for each value that the state keeps.
 func (s *percentile) keptBytes() int { return 8 * len(s.values) }
 
+func (s *percentile) merge(o accumulator) error {
+	s.values = append(s.values, o.(*percentile).values...)
+	return nil
+}
+
 func (aggregates) Min(functions.Signature) aggregateKernel { return extremeKernel(-1) }
 func (aggregates) Max(functions.Signature) aggregateKernel { return extremeKernel(1) }
 
@@ -293,6 +346,7 @@ type counter struct{ n int64 }
 
 func (s *counter) add(types.Value, *Env) error  { s.n++; return nil }
 func (s *counter) result() (types.Value, error) { return types.Int64Value(s.n), nil }
+func (s *counter) merge(o accumulator) error    { s.n += o.(*counter).n; return nil }
 
 // exactKernel returns the kernel of sum or avg of INT64, UINT64, or DECIMAL.
 // Its state is the exact sum of the values and their number, so the result
@@ -328,6 +382,13 @@ func (s *exactSum) add(v types.Value, _ *Env) error {
 	}
 	s.sum.Add(d)
 	s.n++
+	return nil
+}
+
+func (s *exactSum) merge(o accumulator) error {
+	other := o.(*exactSum)
+	s.sum.Merge(other.sum)
+	s.n += other.n
 	return nil
 }
 
@@ -383,9 +444,13 @@ func (s *floatSum) result() (types.Value, error) {
 
 // extremeKernel returns the kernel of min when want is -1, and of max when
 // want is +1: its state is the first value of the values that it took for
-// which types.Compare finds no value before it in the order of want.
+// which types.Compare finds no value before it in the order of want. The
+// state merges only for a type of account.FixedSize.
 func extremeKernel(want int) aggregateKernel {
-	return func(*call) (func() accumulator, error) {
+	return func(c *call) (func() accumulator, error) {
+		if account.FixedSize(c.typ) {
+			return func() accumulator { return &fixedExtreme{extreme{want: want}} }, nil
+		}
 		return func() accumulator { return &extreme{want: want} }, nil
 	}
 }
@@ -411,3 +476,17 @@ func (s *extreme) add(v types.Value, env *Env) error {
 func (s *extreme) result() (types.Value, error) { return s.v, nil }
 
 func (s *extreme) keptBytes() int { return account.ValueMemorySize(s.v) }
+
+// fixedExtreme is the state of min or max over the values of a type of
+// account.FixedSize, which merges.
+type fixedExtreme struct{ extreme }
+
+// merge keeps the value of o when it is before the value of s in the order
+// of want, or s has none.
+func (s *fixedExtreme) merge(o accumulator) error {
+	v := o.(*fixedExtreme).v
+	if s.v.IsNull() || types.Compare(v, s.v) == s.want {
+		s.v = v
+	}
+	return nil
+}

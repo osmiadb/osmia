@@ -22,32 +22,48 @@ type Sum struct {
 }
 
 // Add adds d to s.
-func (s *Sum) Add(d Decimal) {
+func (s *Sum) Add(d Decimal) { s.add(wide(d.coef), d.neg, d.scale) }
+
+// Merge adds the sum o of other values to s: s then is the sum of the
+// values of both, whatever the order in which they came.
+func (s *Sum) Merge(o Sum) {
+	if o.over {
+		s.over = true
+		return
+	}
+	s.add(o.mag, o.neg, o.scale)
+}
+
+// add adds (-1)^neg * mag / 10^scale to s.
+func (s *Sum) add(mag uint256, neg bool, scale uint8) {
 	if s.over {
 		return
 	}
-	if d.scale > s.scale {
-		mag, overflow := s.mag.mulPow10(int(d.scale - s.scale))
+	if scale > s.scale {
+		m, overflow := s.mag.mulPow10(int(scale - s.scale))
 		if overflow {
 			s.over = true
 			return
 		}
-		s.mag, s.scale = mag, d.scale
+		s.mag, s.scale = m, scale
 	}
-	// The coefficient is less than 10^38, and the power of 10 is 10^38 or
-	// less, so the product fits in 256 bits.
-	c, _ := wide(d.coef).mulPow10(int(s.scale - d.scale))
+	c, overflow := mag.mulPow10(int(s.scale - scale))
+	if overflow {
+		s.over = true
+		return
+	}
 	switch {
+	case c.isZero():
 	case s.mag.isZero():
-		s.mag, s.neg = c, d.neg
-	case s.neg == d.neg:
+		s.mag, s.neg = c, neg
+	case s.neg == neg:
 		var carry bool
 		s.mag, carry = s.mag.add(c)
 		s.over = carry
 	case s.mag.cmp(c) >= 0:
 		s.mag = s.mag.sub(c)
 	default:
-		s.mag, s.neg = c.sub(s.mag), d.neg
+		s.mag, s.neg = c.sub(s.mag), neg
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/keyspace/internal/keyenc"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
 // ColumnarPartKey returns the key of the manifest record of one .cpart file
@@ -68,4 +70,24 @@ func DecodeColumnarMarkValue(val []byte) (oldestMarkedAtMicros int64, chunk bitm
 		return 0, bitmap.Chunk{}, fmt.Errorf("decode a columnar_mark value: %w", err)
 	}
 	return int64(binary.BigEndian.Uint64(val[1:])), chunk, nil
+}
+
+// DecodeColumnarMarkPrefix reads the table ID and the tenant of a key of
+// the kind columnar_mark, or of the start of a span of its keys, and returns
+// the bytes after them: the encoded chunk ID of a key, and nothing for the
+// start of the span of one tenant.
+func DecodeColumnarMarkPrefix(key []byte, tenantTypeID uint64) (tableID uint64, tenant Tenant, rest []byte, err error) {
+	rest, err = cutTag(key, keys.ColumnarMark)
+	if err != nil {
+		return 0, Tenant{}, nil, err
+	}
+	tableID, rest, err = keyenc.DecodeUint(rest)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a columnar_mark key: %w", err)
+	}
+	tenant, rest, err = decodeTableTenant(rest, tenantTypeID)
+	if err != nil {
+		return 0, Tenant{}, nil, fmt.Errorf("decode a columnar_mark key: %w", err)
+	}
+	return tableID, tenant, rest, nil
 }

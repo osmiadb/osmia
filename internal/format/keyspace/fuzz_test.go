@@ -80,6 +80,10 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	addErr(1, func() ([]byte, error) { return keyspace.ColumnarWatermarkKey(1, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.ColumnarWatermarkKey(1, noTenant) })
 	addErr(1, func() ([]byte, error) { return keyspace.ColumnarMarkKey(1, tenant, 3) })
+	addErr(1, func() ([]byte, error) {
+		span, err := keyspace.ColumnarMarkSpan(1, tenant.Scope())
+		return span.Start, err
+	})
 	addErr(0, func() ([]byte, error) { return keyspace.StreamTenantStatsKey(3, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamBySeqKey(3, tenant, 1) })
 	addErr(0, func() ([]byte, error) { return keyspace.StreamByEmittedAtKey(3, tenant, -1, 1) })
@@ -302,6 +306,19 @@ func fuzzAllKeyspaceKeyDecoders(t *testing.T, data []byte, tenantType uint64, ki
 		fuzzcheck.Alloc(t, n, func() { tid, tn, cid, err = keyspace.DecodeColumnarMarkKey(data, tenantType) })
 		if err == nil {
 			checkCanonicalKey(t, "columnar_mark key", data, func() ([]byte, error) { return keyspace.ColumnarMarkKey(tid, tn, cid) })
+		}
+	}
+	{
+		var tid uint64
+		var tn keyspace.Tenant
+		var rest []byte
+		var err error
+		fuzzcheck.Alloc(t, n, func() { tid, tn, rest, err = keyspace.DecodeColumnarMarkPrefix(data, tenantType) })
+		if err == nil {
+			checkCanonicalPrefix(t, "columnar_mark prefix", data, rest, func() ([]byte, error) {
+				span, err := keyspace.ColumnarMarkSpan(tid, tn.Scope())
+				return span.Start, err
+			})
 		}
 	}
 	{

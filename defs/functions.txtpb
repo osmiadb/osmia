@@ -726,6 +726,51 @@ functions {
   }
 }
 functions {
+  name: "approx_count_distinct"
+  kind: FUNCTION_KIND_AGGREGATE
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "x" }
+    signatures {
+      args { rule: ARG_RULE_EQUALITY }
+      result { type: "INT64" }
+    }
+    description: "Ignores `NULL`. Estimates the number of the distinct values with a deterministic HyperLogLog of 16,384 registers, whose result does not depend on the order of the rows or on the shards"
+    empty: EMPTY_RESULT_ZERO
+  }
+}
+functions {
+  name: "approx_percentile"
+  kind: FUNCTION_KIND_AGGREGATE
+  dependence: DEPENDENCE_ARGUMENTS
+  forms {
+    params { name: "x" }
+    params { name: "p" }
+    signatures {
+      args { type: "INT64" }
+      args { rule: ARG_RULE_FLOAT64_LITERAL }
+      result { type: "FLOAT64" }
+    }
+    signatures {
+      args { type: "UINT64" }
+      args { rule: ARG_RULE_FLOAT64_LITERAL }
+      result { type: "FLOAT64" }
+    }
+    signatures {
+      args { type: "DECIMAL" }
+      args { rule: ARG_RULE_FLOAT64_LITERAL }
+      result { type: "FLOAT64" }
+    }
+    signatures {
+      args { type: "FLOAT64" }
+      args { rule: ARG_RULE_FLOAT64_LITERAL }
+      result { type: "FLOAT64" }
+    }
+    description: "Ignores `NULL`. Returns the quantile `p` (`0.0 <= p <= 1.0`) from a deterministic histogram of fixed buckets of a relative width of 1.5625%: the exact minimum for `p = 0.0`, the exact maximum for `p = 1.0`, and otherwise the geometric midpoint of the bucket of the rank, within the minimum and the maximum"
+    empty: EMPTY_RESULT_NULL
+  }
+}
+functions {
   name: "unnest"
   kind: FUNCTION_KIND_TABLE
   dependence: DEPENDENCE_ARGUMENTS

@@ -41,6 +41,7 @@ func fill(b *ColBatch, n int, str []byte, cols map[uint64]Kind) {
 				v.Bytes16 = append(v.Bytes16, [16]byte{byte(i)})
 			case KindString:
 				v.Strings.Append(str)
+			case KindInvalid:
 			}
 		}
 	}

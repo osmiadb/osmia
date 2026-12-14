@@ -146,6 +146,7 @@ func (v *Vec) Len() int {
 		return len(v.Bytes16)
 	case KindString:
 		return v.Strings.Len()
+	case KindInvalid:
 	}
 	return 0
 }

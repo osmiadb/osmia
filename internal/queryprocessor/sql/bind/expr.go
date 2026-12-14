@@ -129,6 +129,8 @@ type Expr struct {
 	// operator and the operands of a one-step chain of + or -.
 	operands []*Expr
 	additive *additive
+	// constant is the value of a constant, and nil for another expression.
+	constant *types.Value
 }
 
 // additive is a chain of one + or one -: x op y.

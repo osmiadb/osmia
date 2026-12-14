@@ -50,34 +50,39 @@ func (r *run) deadLetterScan(n *plan.DeadLetterScan, env *bind.Env, left []types
 }
 
 // deadLetterTenant returns the tenant whose DLQ the scan n reads for the
-// row left, or every true for a read of every tenant. A value of the column
-// of TENANT KEY that narrows a read of every tenant and that is NULL, or
-// that no tenant has, leaves no event: ok is then false. One whose
-// evaluation fails narrows nothing: the statement then evaluates its term
-// on each event.
+// row left, as ownerTenant says.
 func deadLetterTenant(n *plan.DeadLetterScan, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
-	s := n.Source
+	return ownerTenant(n.Source.EventOwner, n.Keys.Tenant, left, env)
+}
+
+// ownerTenant returns the tenant whose events of the Consumer or the Queue
+// o a read reads for the row left, or every true for a read of every
+// tenant. tenantKey is the value of the column of TENANT KEY that narrows a
+// read of every tenant, or nil. Such a value that is NULL, or that no
+// tenant has, leaves no event: ok is then false. One whose evaluation fails
+// narrows nothing: the statement then evaluates its term on each event.
+func ownerTenant(o bind.EventOwner, tenantKey *bind.Expr, left []types.Value, env *bind.Env) (every bool, kt keyspace.Tenant, ok bool) {
 	switch {
-	case s.Every && n.Keys.Tenant != nil:
-		v, err := n.Keys.Tenant.Eval(left, env)
+	case o.Every && tenantKey != nil:
+		v, err := tenantKey.Eval(left, env)
 		if err != nil {
 			return true, keyspace.Tenant{}, true
 		}
 		if v.IsNull() {
 			return false, keyspace.Tenant{}, false
 		}
-		typeID := uint64(s.Events.TenantType)
+		typeID := uint64(o.Events.TenantType)
 		tn, err := tenant.Of(typeID, v, "the value of the column of TENANT KEY")
 		if err != nil {
 			return false, keyspace.Tenant{}, false
 		}
 		id, _ := tn.Get()
 		return false, keyspace.ForTenant(typeID, id), true
-	case s.Every:
+	case o.Every:
 		return true, keyspace.Tenant{}, true
 	}
-	if id, has := s.Tenant.Get(); has {
-		return false, keyspace.ForTenant(s.Tenant.TypeID(), id), true
+	if id, has := o.Tenant.Get(); has {
+		return false, keyspace.ForTenant(o.Tenant.TypeID(), id), true
 	}
 	return false, keyspace.NoTenant(), true
 }

@@ -375,7 +375,6 @@ func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 	for _, sql := range []string{
 		"EMIT ASYNC INTO s (id) VALUES (1)",
 		"PURGE TENANT FORCE",
-		"SELECT * FROM unsettled_events(w)",
 		"SELECT * FROM completed_events(w)",
 		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
 		"INSERT INTO dead_letters(w) (id) VALUES (1) ON ROW ERROR SKIP",

@@ -14,6 +14,12 @@ const (
 	KeyTypeVisibleAt = "VISIBLE_AT"
 	// KeyTypeDeadLetteredAt is the key of the DLQ of a Consumer.
 	KeyTypeDeadLetteredAt = "DEAD_LETTERED_AT"
+	// KeyTypeOrderingKey and KeyTypeDeliveryState are the keys of the
+	// unsettled events of a Consumer or a Queue by ordering key and by the
+	// state of their delivery. A read of the unsettled events by sequence
+	// number has the key KeyTypeEventSeq.
+	KeyTypeOrderingKey   = "ORDERING_KEY"
+	KeyTypeDeliveryState = "DELIVERY_STATE"
 )
 
 // KeyName returns the kind of the key k of the table def, as EXPLAIN shows

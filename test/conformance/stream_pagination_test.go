@@ -146,6 +146,7 @@ func TestStreamPaginationReadsTheEventsOfOneTenant(t *testing.T) {
 				{"acme", "SELECT type FROM tev WHERE ws = $p1 ORDER BY _seq", []*osmiav1.Value{stringValue("beta")}, nil},
 				{"beta", "SELECT type FROM tev WHERE _emitted_at <= NOW() ORDER BY _seq", nil, []string{"b1", "b2"}},
 				{"", "SELECT type FROM ev ORDER BY _seq DESC", nil, reversed},
+				{"", "SELECT type FROM ev ORDER BY lower(type) DESC, _seq", nil, reversed},
 				{"", "SELECT type FROM ev ORDER BY _ordering_key", nil, byKey},
 				{"", "SELECT type FROM ev ORDER BY _ordering_key DESC", nil, []string{"n7", "n5", "n3", "n1", "n6", "n4", "n2"}},
 				{"acme", "SELECT type FROM tev ORDER BY SWITCH $p1 WHEN 'up' THEN _seq WHEN 'down' THEN _seq DESC END", []*osmiav1.Value{stringValue("down")}, []string{"a5", "a4", "a3", "a2", "a1"}},

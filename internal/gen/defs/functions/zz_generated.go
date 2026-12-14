@@ -196,7 +196,7 @@ func Lookup(name string) (Function, bool) {
 
 // All returns every function, in the order of the list.
 func All() []Function {
-	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, LastInsertValue, Count, Sum, Avg, Min, Max, Percentile, ApproxCountDistinct, ApproxPercentile, Unnest, DeadLetters, ScheduledEvents}
+	return []Function{NonNull, Lower, Upper, CharLength, ByteLength, Trim, Substring, Abs, Round, RoundHalfEven, Now, ToDate, ToTimestamp, ParseTimestamp, DateTrunc, TimeBucket, DatePart, AddMonths, JsonValue, JsonQuery, JsonExists, JsonObject, JsonArray, JsonContains, JsonSet, JsonRemove, Has, HasAny, HasAll, Length, MapContainsKey, MapKeys, Uuidv7, Uuidv4, LastInsertValue, Count, Sum, Avg, Min, Max, Percentile, ApproxCountDistinct, ApproxPercentile, Unnest, DeadLetters, ScheduledEvents, UnsettledEvents}
 }
 
 // The functions of the list, in the order of the list.
@@ -247,6 +247,7 @@ var (
 	Unnest              = Function{44} // unnest
 	DeadLetters         = Function{45} // dead_letters
 	ScheduledEvents     = Function{46} // scheduled_events
+	UnsettledEvents     = Function{47} // unsettled_events
 )
 
 // Scalar is the code that computes the scalar functions. It has one method for
@@ -471,10 +472,12 @@ func AggregateKernels[K any](impl Aggregate[K]) Kernels[K] {
 type Table[K any] interface {
 	// Unnest returns the kernel of unnest(Array).
 	Unnest(s Signature) K
-	// DeadLetters returns the kernel of dead_letters(consumer).
+	// DeadLetters returns the kernel of dead_letters(consumer_or_queue).
 	DeadLetters(s Signature) K
-	// ScheduledEvents returns the kernel of scheduled_events(stream).
+	// ScheduledEvents returns the kernel of scheduled_events(stream_or_queue).
 	ScheduledEvents(s Signature) K
+	// UnsettledEvents returns the kernel of unsettled_events(consumer_or_queue).
+	UnsettledEvents(s Signature) K
 }
 
 // TableKernels returns the kernel of each signature of the table functions.
@@ -483,6 +486,7 @@ func TableKernels[K any](impl Table[K]) Kernels[K] {
 	ks.k[66] = impl.Unnest(Signature{66})
 	ks.k[67] = impl.DeadLetters(Signature{67})
 	ks.k[68] = impl.ScheduledEvents(Signature{68})
+	ks.k[69] = impl.UnsettledEvents(Signature{69})
 	return ks
 }
 
@@ -567,6 +571,7 @@ var functionTable = [...]functionEntry{
 	{name: "unnest", kind: KindTable, dependence: DependenceArguments, forms: []Form{{47}}},
 	{name: "dead_letters", kind: KindTable, dependence: DependenceData, forms: []Form{{48}}},
 	{name: "scheduled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{49}}},
+	{name: "unsettled_events", kind: KindTable, dependence: DependenceData, forms: []Form{{50}}},
 }
 
 // formTable holds the forms. Its first entry is the zero value of Form.
@@ -619,8 +624,9 @@ var formTable = [...]formEntry{
 	{function: Function{42}, params: []Param{{name: "x", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{61}}, empty: EmptyResultZero},
 	{function: Function{43}, params: []Param{{name: "x", optional: false, variadic: false}, {name: "p", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{62}, {63}, {64}, {65}}, empty: EmptyResultNull},
 	{function: Function{44}, params: []Param{{name: "arr", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{66}}},
-	{function: Function{45}, params: []Param{{name: "<consumer>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
-	{function: Function{46}, params: []Param{{name: "<stream>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{68}}},
+	{function: Function{45}, params: []Param{{name: "<consumer|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{67}}},
+	{function: Function{46}, params: []Param{{name: "<stream|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{68}}},
+	{function: Function{47}, params: []Param{{name: "<consumer|queue>", optional: false, variadic: false}}, star: false, distinct: false, signatures: []Signature{{69}}},
 }
 
 // signatureTable holds the signatures. Its first entry is the zero value of
@@ -693,8 +699,9 @@ var signatureTable = [...]signatureEntry{
 	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Decimal), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
 	{form: Form{46}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Float64), sqltypes.ArgByRule(sqltypes.ArgRuleFloat64Literal)}, result: sqltypes.ResultOf(sqltypes.Float64, false), hasResult: true},
 	{form: Form{47}, args: []sqltypes.Arg{sqltypes.ArgOf(sqltypes.Array)}},
-	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumer)}},
-	{form: Form{49}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStream)}},
+	{form: Form{48}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueue)}},
+	{form: Form{49}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleStreamOrQueue)}},
+	{form: Form{50}, args: []sqltypes.Arg{sqltypes.ArgByRule(sqltypes.ArgRuleConsumerOrQueue)}},
 }
 
 // byName holds each function by its name.
@@ -745,4 +752,5 @@ var byName = map[string]Function{
 	"unnest":                Unnest,
 	"dead_letters":          DeadLetters,
 	"scheduled_events":      ScheduledEvents,
+	"unsettled_events":      UnsettledEvents,
 }

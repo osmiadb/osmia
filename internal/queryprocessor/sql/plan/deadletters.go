@@ -156,13 +156,7 @@ func deadLetterPage(s *DeadLetterScan, order []bind.SortKey) *DeadLetterPage {
 // the other items are _dead_lettered_at and then _event_id, in one
 // direction.
 func (p *DeadLetterPage) keyOrder(order []bind.SortKey) KeyOrder {
-	tenant := tenantSlot(p.Scan.Source.Events, len(catalog.DeadLetterSystemColumns()))
-	var keys []bind.SortKey
-	for _, k := range order {
-		if k.Value.Slot != tenant {
-			keys = append(keys, k)
-		}
-	}
+	keys := orderBesideTenant(order, p.Scan.Source.Events, len(catalog.DeadLetterSystemColumns()))
 	index := []int{catalog.DeadLetteredAtColumn, catalog.EventIDColumn}
 	if len(keys) != len(index) {
 		return NoKeyOrder
@@ -237,4 +231,19 @@ func tenantSlot(e *catalog.EventSchema, base int) int {
 	}
 	pos, _ := e.ColumnIndex(e.TenantColumn)
 	return base + pos
+}
+
+// orderBesideTenant returns the items of order but those of the column of
+// TENANT KEY of the events e, in a read whose columns of the events start at
+// the slot base. A read of one tenant gives that column one value, so its
+// items order nothing. Over events with no TENANT KEY, every item stays.
+func orderBesideTenant(order []bind.SortKey, e *catalog.EventSchema, base int) []bind.SortKey {
+	tenant := tenantSlot(e, base)
+	var keys []bind.SortKey
+	for _, k := range order {
+		if tenant < 0 || k.Value.Slot != tenant {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }

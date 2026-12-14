@@ -241,7 +241,7 @@ func planNeeds(p plan.Plan) shardNeeds {
 			if viewNeeds(n, &needs) {
 				shardViews++
 			}
-		case *plan.DeadLetterScan:
+		case *plan.DeadLetterScan, *plan.UnsettledScan:
 			needs.dataShards = true
 		}
 		for _, in := range n.Inputs() {
@@ -536,7 +536,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		mv.acct = req.Transaction(mv.checkExpired)
 
 		bindTx := &metaBindView{mv: mv}
-		pl, values, err := prepare(bindTx, parsed, params, true, page.Size > 0)
+		pl, values, err := prepare(bindTx, parsed, params, true, true, page.Size > 0)
 		if err != nil {
 			qcancel()
 			releaseMeta()

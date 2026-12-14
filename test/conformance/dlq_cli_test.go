@@ -167,3 +167,69 @@ func TestDLQCLITakesTheTenantOfItsTenantType(t *testing.T) {
 		}
 	}))
 }
+
+// osmia dlq takes a Queue as its target, as a Consumer: without --tenant,
+// the events of every tenant of a Queue with TENANT KEY, and the events with
+// no tenant of a Queue without it. The events of a TENANT KEY Queue with
+// more than one column of a tenant type are those of the tenant of its
+// TENANT KEY. Redriven events are delivered again by the Queue.
+func TestDLQCLIRedrivesAndDeletesTheEventsOfAQueue(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
+		s, _, g, _ := dlqOpsServer(t, c)
+		g.execDDL(t, sqlStep(createTKString),
+			sqlStep("CREATE QUEUE tq (ws tk_string, other tk_string, type Nullable(STRING), payload Nullable(BYTES)) TENANT KEY (ws)"),
+			sqlStep("CREATE QUEUE gq (type Nullable(STRING), payload Nullable(BYTES))"))
+		g.emitIn(t, "acme", sqlStep("INSERT INTO dead_letters(tq) (other, type) VALUES ('beta', 'a1'), ('beta', 'a2')"))
+		g.emitIn(t, "beta", sqlStep("INSERT INTO dead_letters(tq) (other, type) VALUES ('acme', 'b1')"))
+		g.emitIn(t, "", sqlStep("INSERT INTO dead_letters(gq) (type) VALUES ('g1'), ('g2')"))
+
+		for _, tc := range []struct {
+			queue   string
+			total   float64
+			tenants []any
+		}{
+			{"tq", 3, []any{"public.tk_string:acme", "public.tk_string:beta"}},
+			{"gq", 2, []any{nil}},
+		} {
+			r := dlqCLI(t, s, "redrive", tc.queue, "--dry-run")
+			r.wantExit(t, 0)
+			recs := r.jsonRecords(t)
+			if len(recs) != 1 || recs[0]["total"] != tc.total {
+				t.Fatalf("osmia dlq redrive %s --dry-run shows %v, want a total of %v", tc.queue, recs, tc.total)
+			}
+			var tenants []any
+			for _, b := range recs[0]["breakdown"].([]any) {
+				if tn := b.(map[string]any)["tenant"]; !slices.Contains(tenants, tn) {
+					tenants = append(tenants, tn)
+				}
+			}
+			if !slices.Equal(tenants, tc.tenants) {
+				t.Errorf("osmia dlq redrive %s --dry-run shows the tenants %v, want %v", tc.queue, tenants, tc.tenants)
+			}
+		}
+
+		dlqCLI(t, s, "redrive", "tq", "--yes", "--where", "type <> 'a2'").wantExit(t, 0)
+		g.checkQueryIn(t, "", "CROSS TENANT SELECT type FROM dead_letters(tq)", typeColumn, typeRows("a2"), false)
+		for _, tn := range []string{"acme", "beta"} {
+			cs := g.consumeFor(t, "tq", tn)
+			cs.credit(t, 1)
+			if m := cs.next(t); m.GetRedriveCount() != 1 || m.GetTenant().GetId() != tn {
+				t.Errorf("the delivery of tq after the redrive is %v, want an event of %s with one redrive", m, tn)
+			}
+			cs.close(t)
+		}
+		dlqCLI(t, s, "delete", "tq", "--yes", "--tenant", "tk_string:acme").wantExit(t, 0)
+		g.checkQueryIn(t, "", "CROSS TENANT SELECT type FROM dead_letters(tq)", typeColumn, nil, false)
+
+		dlqCLI(t, s, "delete", "public.gq", "--yes", "--limit", "1").wantExit(t, 0)
+		g.checkQueryIn(t, "", "SELECT type FROM dead_letters(gq)", typeColumn, typeRows("g2"), false)
+		dlqCLI(t, s, "redrive", "gq", "--yes").wantExit(t, 0)
+		g.checkQueryIn(t, "", "SELECT type FROM dead_letters(gq)", typeColumn, nil, false)
+		cs := g.consume(t, "gq")
+		cs.credit(t, 1)
+		if m := cs.next(t); typeOf(m) != "g2" {
+			t.Errorf("the delivery of gq after the redrive is %s, want g2", typeOf(m))
+		}
+	}))
+}

@@ -34,11 +34,12 @@ import (
 // result of the marker. So the checks of the history check each chunk, as
 // they check the REDRIVEs of the load.
 //
-// The command REDRIVEs the DLQ of c_fan, in one chunk for each tenant with
-// events in the DLQ. It reads the summary with a Query of system.consumers,
-// which says that c_fan is of a Stream with TENANT KEY, a CROSS TENANT Query
-// of the tenants with events in the DLQ, and a Query of the events of each
-// of them. When the summary of the first run,
+// The command REDRIVEs the DLQ of c_fan with REDRIVE FROM dead_letters(), in
+// one chunk for each tenant with events in the DLQ. It reads the summary with
+// Queries of system.consumers and system.streams, which say that c_fan is of
+// a Stream with TENANT KEY, a CROSS TENANT Query of system.consumer_tenants,
+// which lists the tenants with events in the DLQ, and a Query of the events
+// of each of them. When the summary of the first run,
 // which the front server passes, has two tenants or more, the first run gets an interrupt,
 // through its hook of the interrupts (cli.IO.NotifyInterrupt), in the
 // handler of its first chunk, after the chunk committed. The handler still
@@ -87,14 +88,14 @@ type dlqFront struct {
 // Query passes the Query req of the command to the server, and records the
 // tenants of its summary: the tenant of each Query of the summary of one
 // tenant that returns rows, and no tenant for the Query of the summary of
-// the events with no tenant. The Query of system.consumers and the CROSS
-// TENANT Query that lists the tenants add none: they are no summary.
+// the events with no tenant. The Queries of the system views, which read the
+// scope of the target and list its tenants, add none: they are no summary.
 func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osmiav1connect.DatabaseServiceQueryServerStream) error {
 	in, err := f.client.db.Query(ctx, req)
 	if err != nil {
 		return err
 	}
-	cross := strings.HasPrefix(req.GetSql(), "CROSS TENANT ") || strings.Contains(req.GetSql(), "system.consumers")
+	view := strings.Contains(req.GetSql(), " FROM system.")
 	for {
 		res, err := in.Receive()
 		if errors.Is(err, io.EOF) {
@@ -103,7 +104,7 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 		if err != nil {
 			return err
 		}
-		if len(res.GetRows()) > 0 && !cross {
+		if len(res.GetRows()) > 0 && !view {
 			f.mu.Lock()
 			f.tenants[dlqTenantRef(req.GetTenant())] = true
 			f.mu.Unlock()

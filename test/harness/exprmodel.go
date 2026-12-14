@@ -507,7 +507,7 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 				return outcome{}, notRunForm("link %s column %d not found", lnk.Name, colID)
 			}
 			col := cur.t.Columns[colIdx]
-			nullable = nullable || col.Type.Nullable()
+			nullable = nullable || col.Type.Nullable() || !lnk.Enforced
 			vals[i] = cur.value(colIdx, ev.everyTenant)
 			if vals[i].isNull() {
 				anyNull = true
@@ -539,7 +539,7 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 				if err != nil {
 					return outcome{}, err
 				}
-				return fail(t, failReference), nil
+				return missingTarget(lnk, t), nil
 			}
 			cur = &rowScope{t: target.t, row: row}
 			nl := nextLnk
@@ -559,7 +559,7 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 			lnk = nil
 			continue
 		}
-		if pkPos := slices.Index(target.t.PrimaryKey.Columns, target.t.Columns[at].ID); k == len(names)-1 && pkPos >= 0 && pkPos < len(vals) {
+		if pkPos := slices.Index(target.t.PrimaryKey.Columns, target.t.Columns[at].ID); lnk.Enforced && k == len(names)-1 && pkPos >= 0 && pkPos < len(vals) {
 			return give(vals[pkPos], t), nil
 		}
 		tn, _ := rowTenant(cur.t, cur.row)
@@ -569,7 +569,9 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 		}
 		row, found := target.rowOf(key)
 		if !found {
-			return fail(t, failReference), nil
+			o = missingTarget(lnk, t)
+			lnk = nil
+			continue
 		}
 		cur = &rowScope{t: target.t, row: row}
 		o = give(cur.value(at, ev.everyTenant), t)
@@ -1409,7 +1411,7 @@ func (ev *evaluator) projectLinkPath(r *rowScope, lnk *catalog.Link, names []str
 				if err != nil {
 					return outcome{}, err
 				}
-				return fail(st, failReference), nil
+				return missingTarget(lnk, st), nil
 			}
 			cur = &rowScope{t: target.t, row: row}
 			nl := nextLnk
@@ -1436,7 +1438,9 @@ func (ev *evaluator) projectLinkPath(r *rowScope, lnk *catalog.Link, names []str
 		}
 		row, found := target.rowOf(key)
 		if !found {
-			return fail(t, failReference), nil
+			o = missingTarget(lnk, t)
+			lnk = nil
+			continue
 		}
 		cur = &rowScope{t: target.t, row: row}
 		o = give(cur.value(at, ev.everyTenant), t)
@@ -1448,8 +1452,21 @@ func (ev *evaluator) projectLinkPath(r *rowScope, lnk *catalog.Link, names []str
 	return ev.projectLink(cur, lnk, items, nullable)
 }
 
+// missingTarget returns the outcome of a path of type t over the link lnk
+// whose row names no row of the target: NULL for a link without ENFORCED,
+// whose path reads the row only when it exists, and the failure of a
+// reference for LINK ... ENFORCED, whose committed rows always name a row.
+func missingTarget(lnk *catalog.Link, t types.Type) outcome {
+	if !lnk.Enforced {
+		return give(NullValue(), orNull(t))
+	}
+	return fail(t, failReference)
+}
+
 // linkValues extracts the constituent column values of lnk from cur, reporting
-// whether any value is NULL and whether any constituent column type is Nullable.
+// whether any value is NULL, and whether any constituent column type is
+// Nullable or lnk is a link without ENFORCED, whose path gives NULL for a
+// row that it names and that does not exist.
 func (ev *evaluator) linkValues(cur *rowScope, lnk *catalog.Link) (vals []Value, anyNull, nullable bool, err error) {
 	vals = make([]Value, len(lnk.Columns))
 	for i, colID := range lnk.Columns {
@@ -1458,7 +1475,7 @@ func (ev *evaluator) linkValues(cur *rowScope, lnk *catalog.Link) (vals []Value,
 			return nil, false, false, notRunForm("link %s column %d not found", lnk.Name, colID)
 		}
 		col := cur.t.Columns[colIdx]
-		nullable = nullable || col.Type.Nullable()
+		nullable = nullable || col.Type.Nullable() || !lnk.Enforced
 		vals[i] = cur.value(colIdx, ev.everyTenant)
 		if vals[i].isNull() {
 			anyNull = true
@@ -1499,7 +1516,7 @@ func (ev *evaluator) projectLink(cur *rowScope, lnk *catalog.Link, items []*synt
 		if nullable {
 			st = orNull(st)
 		}
-		return fail(st, failReference), nil
+		return missingTarget(lnk, st), nil
 	}
 	nextScope := rowScope{t: target.t, row: row}
 	cev := *ev

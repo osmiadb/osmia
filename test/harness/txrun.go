@@ -190,6 +190,12 @@ func checkServerRun(ctx context.Context, dir, dataDir string, res *Result, clean
 				res.Violations = append(res.Violations, CheckRemovedKeys(sb.commits, liveStates[sid], liveLayers[sid])...)
 			}
 			res.Violations = append(res.Violations, CheckShardPlacement(liveLayers, commitsByShard)...)
+			refVs, matched, err := CheckRefKV(dataDir, liveLayers[shardmap.GlobalID], liveStates[shardmap.GlobalID].LSN)
+			if err != nil {
+				return err
+			}
+			res.Violations = append(res.Violations, refVs...)
+			res.Scenes.Add(Scenes{SceneRefKVMatched: uint64(boolInt(matched))})
 			merged, mergeVs := mergeShardLayers(liveLayers)
 			res.Layers = merged
 			res.Violations = append(res.Violations, mergeVs...)

@@ -83,18 +83,22 @@ func (c *txChecker) rowTableOf(ch *entryChanges, key []byte) *catalog.Table {
 	return c.model.tables[id]
 }
 
-// keyTenant returns the tenant ID of the key of a row of t. ok is false when
-// t is nil, when t has no tenant column, or when the key does not decode,
-// which the check of the state reports.
-func keyTenant(t *catalog.Table, key string) (id string, ok bool) {
+// keyTenant returns the tenant ref (tenantRef) of the key of a row of t. ok
+// is false when t is nil, when t has no tenant column, or when the key does
+// not decode, which the check of the state reports.
+func keyTenant(t *catalog.Table, key string) (ref string, ok bool) {
 	if t == nil || !t.HasTenant() {
 		return "", false
 	}
-	_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(key), tenantType)
+	_, kt, _, err := keyspace.DecodeTableRowPrefix([]byte(key), t.TenantTypeID())
 	if err != nil {
 		return "", false
 	}
-	return kt.ID()
+	id, ok := kt.ID()
+	if !ok {
+		return "", false
+	}
+	return tenantRef(kt.TypeID(), id), true
 }
 
 // describeTenantRow returns the row whose key is key, of the tenant tn, in a
@@ -125,7 +129,7 @@ func (c *txChecker) checkTenantReads() {
 				continue
 			}
 			name := spec.rowsOf()
-			col, ok := c.model.tenantColumn(name)
+			col, typeID, ok := c.model.tenantColumn(name)
 			if !ok {
 				continue
 			}
@@ -136,7 +140,7 @@ func (c *txChecker) checkTenantReads() {
 			}
 			var others []string
 			for _, row := range res[j].Rows {
-				if id := valueTenant(row[pos]); id != tn {
+				if id := valueTenant(typeID, row[pos]); id != tn {
 					others = append(others, fmt.Sprintf("a row of the tenant %q", id))
 				}
 			}
@@ -147,27 +151,27 @@ func (c *txChecker) checkTenantReads() {
 	}
 }
 
-// valueTenant returns the tenant ID of the value v of a tenant column, or
-// "" when v is no tenant ID.
-func valueTenant(v Value) string {
-	id, _ := tenantOf(v)
-	return id
+// valueTenant returns the tenant ref of the value v of a tenant column of
+// the tenant type typeID, or "" when v is no tenant ID.
+func valueTenant(typeID uint64, v Value) string {
+	ref, _ := tenantOf(typeID, v)
+	return ref
 }
 
-// tenantColumn returns the name of the tenant column of the table name, from
-// a version of the name with a table that has a tenant column. ok is false
-// when no table of the name has a tenant column. The load never gives a name
-// tables of two definitions.
-func (m *txModel) tenantColumn(name string) (string, bool) {
+// tenantColumn returns the name of the tenant column of the table name, and
+// the object ID of its tenant type, from a version of the name with a table
+// that has a tenant column. ok is false when no table of the name has a
+// tenant column. The load never gives a name tables of two definitions.
+func (m *txModel) tenantColumn(name string) (col string, typeID uint64, ok bool) {
 	for _, v := range m.versions[name] {
 		if v.table == nil || !v.table.HasTenant() {
 			continue
 		}
 		if i, ok := v.table.ColumnIndex(v.table.TenantColumn); ok {
-			return v.table.Columns[i].Name, true
+			return v.table.Columns[i].Name, v.table.TenantTypeID(), true
 		}
 	}
-	return "", false
+	return "", 0, false
 }
 
 // purge is a committed PURGE TENANT: its tenant, the LSN of its commit, and
@@ -240,7 +244,7 @@ func (c *txChecker) checkPurgedReads() {
 				continue
 			}
 			name := spec.rowsOf()
-			col, ok := c.model.tenantColumn(name)
+			col, typeID, ok := c.model.tenantColumn(name)
 			if !ok {
 				continue
 			}
@@ -251,7 +255,7 @@ func (c *txChecker) checkPurgedReads() {
 			}
 			var purged []string
 			for _, row := range res[j].Rows {
-				tn := valueTenant(row[tenantPos])
+				tn := valueTenant(typeID, row[tenantPos])
 				wrote, ok := c.writerCommit(row[writerPos])
 				if !ok {
 					continue

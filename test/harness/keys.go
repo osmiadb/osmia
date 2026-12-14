@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -68,7 +67,7 @@ func opMarker(op txOp) (m int64, ok bool) {
 		return 0, false
 	}
 	last := op.steps[len(op.steps)-1]
-	if (!strings.HasPrefix(last.SQL, "INSERT INTO "+markerTable+" ") && !strings.HasPrefix(last.SQL, "INSERT INTO "+tenantMarkerTable+" ")) || len(last.Params) != 1 || last.Params[0].Int64 == nil {
+	if !isMarkerInsert(last.SQL) || len(last.Params) != 1 || last.Params[0].Int64 == nil {
 		return 0, false
 	}
 	return *last.Params[0].Int64, true

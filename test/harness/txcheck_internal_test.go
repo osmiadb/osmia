@@ -1003,7 +1003,7 @@ func TestMatchCrossTenantInFindsWideWindowPivotMatch(t *testing.T) {
 	for _, sid := range shards {
 		sv := c.model.version("tn0", midTarget[sid])
 		for _, row := range sv.rows {
-			if tn, ok := rowTenantString(tn0, row); ok && sm.ShardForTenant(tenantType, tn) == sid {
+			if tn, ok := rowTenant(tn0, row); ok && tn != "" && shardOfTenant(sm, tn) == sid {
 				wantRows = append(wantRows, row)
 			}
 		}

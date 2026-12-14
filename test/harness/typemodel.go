@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -437,9 +439,107 @@ func valueOf(v types.Value, t types.Type) (Value, error) {
 	return Value{}, fmt.Errorf("a value of the kind %s, which no type has", v.Kind())
 }
 
-// tenantOf returns the tenant ID that v, a value of a tenant column, holds.
-// ok is false when v holds no tenant ID.
-func tenantOf(v Value) (id string, ok bool) {
+// tenantTypeDef is a tenant type of the loads: its name and the kind of its
+// base type.
+type tenantTypeDef struct {
+	name string
+	base types.Kind
+}
+
+// tenantTypes are the tenant types of the loads, in the order of their
+// object IDs: tenant type i has the object ID tenantType + i. h_tenant is
+// the tenant type of every load that names one tenant type. The load of the
+// tenant types (tenantTypeCreateSteps) creates the others right after it,
+// so that their object IDs follow. The other types reach every base type
+// of a tenant type, and the tenant IDs of the load give the same text in
+// several of them, such as 42, which are different tenants.
+var tenantTypes = []tenantTypeDef{
+	{name: tenantTypeName, base: types.String},
+	{name: "h_org", base: types.String},
+	{name: "h_acct", base: types.Int64},
+	{name: "h_member", base: types.Uint64},
+	{name: "h_dev", base: types.UUID},
+}
+
+// tenantRefSep separates the name of a tenant type from a tenant ID in the
+// text of a tenant (tenantRef). No tenant ID has it.
+const tenantRefSep = "/"
+
+// tenantRef returns the text by which the harness names the tenant of the
+// tenant ID id of the tenant type typeID: id for h_tenant, and
+// <type>/<id> for another type, so that two tenants with the same ID and
+// different types have different texts. A Request names its tenant with
+// it, and the checks compare the tenants of the requests, the rows, and
+// the keys by it. A type that is no type of tenantTypes gives
+// #<object ID>/<id>.
+func tenantRef(typeID uint64, id string) string {
+	if typeID == tenantType {
+		return id
+	}
+	if i := typeID - tenantType; typeID > tenantType && i < uint64(len(tenantTypes)) {
+		return tenantTypes[i].name + tenantRefSep + id
+	}
+	return fmt.Sprintf("#%d%s%s", typeID, tenantRefSep, id)
+}
+
+// splitTenantRef returns the object ID of the tenant type, the kind of its
+// base type, and the tenant ID of the tenant ref, which tenantRef returned.
+// It fails on a ref with the name of no tenant type of tenantTypes.
+func splitTenantRef(ref string) (typeID uint64, base types.Kind, id string, err error) {
+	name, id, found := strings.Cut(ref, tenantRefSep)
+	if !found {
+		return tenantType, types.String, ref, nil
+	}
+	for i, tt := range tenantTypes {
+		if tt.name == name {
+			return tenantType + uint64(i), tt.base, id, nil
+		}
+	}
+	return 0, 0, "", fmt.Errorf("the tenant %q names no tenant type of the loads", ref)
+}
+
+// tenantKeyOf returns the tenant key of the tenant ref. It fails on a ref
+// that splitTenantRef does not take, and on a tenant ID that its type does
+// not take.
+func tenantKeyOf(ref string) (tenant.Key, error) {
+	typeID, base, id, err := splitTenantRef(ref)
+	if err != nil {
+		return tenant.Key{}, err
+	}
+	return tenant.ParseOfKind(typeID, base, id, "the tenant ID")
+}
+
+// tenantTypeOf returns the object ID of the tenant type of the tenant ref,
+// or 0 for a ref that splitTenantRef does not take.
+func tenantTypeOf(ref string) uint64 {
+	typeID, _, _, err := splitTenantRef(ref)
+	if err != nil {
+		return 0
+	}
+	return typeID
+}
+
+// tenantKeyspace returns the tenant of the keys of the tenant ref.
+func tenantKeyspace(ref string) keyspace.Tenant {
+	typeID, _, id, err := splitTenantRef(ref)
+	if err != nil {
+		return keyspace.ForTenant(0, ref)
+	}
+	return keyspace.ForTenant(typeID, id)
+}
+
+// shardOfTenant returns the shard of the tenant ref in sm.
+func shardOfTenant(sm shardmap.Map, ref string) string {
+	typeID, _, id, err := splitTenantRef(ref)
+	if err != nil {
+		return ""
+	}
+	return sm.ShardForTenant(typeID, id)
+}
+
+// tenantOf returns the tenant ref of v, a value of a tenant column of the
+// tenant type typeID. ok is false when v holds no tenant ID.
+func tenantOf(typeID uint64, v Value) (ref string, ok bool) {
 	var tv types.Value
 	// A tenant column has one of these kinds.
 	//exhaustive:ignore
@@ -448,6 +548,8 @@ func tenantOf(v Value) (id string, ok bool) {
 		tv = types.StringValue(*v.String)
 	case types.Int64:
 		tv = types.Int64Value(*v.Int64)
+	case types.Uint64:
+		tv = types.Uint64Value(*v.Uint64)
 	case types.UUID:
 		u, err := uuidvalue.Parse(*v.UUID)
 		if err != nil {
@@ -457,11 +559,15 @@ func tenantOf(v Value) (id string, ok bool) {
 	default:
 		return "", false
 	}
-	tid, err := tenant.Of(tenantType, tv, "")
+	tid, err := tenant.Of(typeID, tv, "")
 	if err != nil {
 		return "", false
 	}
-	return tid.Get()
+	id, ok := tid.Get()
+	if !ok {
+		return "", false
+	}
+	return tenantRef(typeID, id), true
 }
 
 // simpleKinds holds the kind of each type of a statement that has no

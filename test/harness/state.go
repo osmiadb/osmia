@@ -50,14 +50,12 @@ func CheckState(m Model) []Violation {
 }
 
 // decodeRowIDCounterTableID extracts the table ID from a row_id_counter key,
-// accepting either a shared or tenanted key layout.
+// of a table with a tenant column or without one. The key of a tenant does
+// not hold its tenant type, which the table gives.
 func decodeRowIDCounterTableID(key []byte) (catalog.ObjectID, error) {
-	if id, _, err := keyspace.DecodeRowIdCounterKey(key, 0); err == nil {
-		return catalog.ObjectID(id), nil
-	}
-	id, _, err := keyspace.DecodeRowIdCounterKey(key, tenantType)
-	if err != nil {
-		return 0, err
+	kind, id, ok := keyspace.GroupID(key)
+	if !ok || kind != keys.RowIdCounter {
+		return 0, fmt.Errorf("the key %x is no row_id_counter key", key)
 	}
 	return catalog.ObjectID(id), nil
 }
@@ -524,13 +522,17 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 	return vs
 }
 
-// links returns the violations of the links of the row of t at key, with the
-// values row and typed, of the tenant ten: a value of a link that names no
-// row of its target.
+// links returns the violations of the links with ENFORCED of the row of t
+// at key, with the values row and typed, of the tenant ten: a value of a
+// link that names no row of its target. A link without ENFORCED can name a
+// row that does not exist.
 func (s *tableState) links(key string, row []Value, typed []types.Value, ten tenant.Key) []Violation {
 	var vs []Violation
 	t := s.t
 	for _, lnk := range t.Links {
+		if !lnk.Enforced {
+			continue
+		}
 		keyVals := make([]types.Value, len(lnk.Columns))
 		anyNull := false
 		missing := false
@@ -712,8 +714,8 @@ func decodeState(m Model) (decodedState, []Violation) {
 			vs = append(vs, stateViolation("the name %s names the nominal type %d, which has no descriptor", typeNames[id], id))
 			continue
 		}
-		if typeNames[id] == tenantTypeName && uint64(id) != tenantType {
-			vs = append(vs, stateViolation("the tenant type %s has the object ID %d, and the checks of the harness take %d: the load created another object before it", tenantTypeName, id, tenantType))
+		if i := slices.IndexFunc(tenantTypes, func(tt tenantTypeDef) bool { return tt.name == typeNames[id] }); i >= 0 && uint64(id) != tenantType+uint64(i) {
+			vs = append(vs, stateViolation("the tenant type %s has the object ID %d, and the checks of the harness take %d: the load created another object before it", typeNames[id], id, tenantType+uint64(i)))
 		}
 		s.types[typeNames[id]] = d
 	}

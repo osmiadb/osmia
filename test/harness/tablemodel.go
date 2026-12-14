@@ -65,7 +65,8 @@ type tableRules struct {
 	checks []checkRule
 	// uniques holds the positions of the columns of each unique constraint.
 	uniques [][]int
-	// links are the table-level LINKs and their constituent column positions.
+	// links are the table-level LINKs with ENFORCED, whose rows a write
+	// checks, and their constituent column positions.
 	links []linkRule
 	// auto are the positions of the AUTO_INCREMENT columns.
 	auto []int
@@ -112,6 +113,9 @@ func (m *txModel) rulesOf(t *catalog.Table) (*tableRules, error) {
 		}
 	}
 	for _, lnk := range t.Links {
+		if !lnk.Enforced {
+			continue
+		}
 		var pos []int
 		for _, id := range lnk.Columns {
 			i, ok := t.ColumnIndex(id)
@@ -215,11 +219,12 @@ func (r *tableRules) complete(row []Value) (fails failures, failed bool, err err
 }
 
 // counterKey returns the key of the counter of the AUTO_INCREMENT column at
-// pos of t for the tenant tn, or for the table when t has no tenant column.
+// pos of t for the tenant ref tn, or for the table when t has no tenant
+// column.
 func counterKey(t *catalog.Table, pos int, tn string) (string, error) {
 	kt := keyspace.NoTenant()
 	if t.HasTenant() {
-		kt = keyspace.ForTenant(tenantType, tn)
+		kt = tenantKeyspace(tn)
 	}
 	key, err := keyspace.AutoIncrementKey(uint64(t.ID), uint64(t.Columns[pos].ID), kt)
 	return string(key), err
@@ -500,9 +505,9 @@ func refKey(target *catalog.Table, tn string, vs []Value) (string, error) {
 	return string(text), err
 }
 
-// dependents returns failDependents when a link of a table of the state of
-// the batch names the row old of t, which a statement deleted, in the
-// tenant of the row.
+// dependents returns failDependents when a link with ENFORCED of a table of
+// the state of the batch names the row old of t, which a statement deleted,
+// in the tenant of the row.
 func (b *batchRun) dependents(t *catalog.Table, old []Value) (failures, error) {
 	key, err := rowKey(t, old)
 	if err != nil {
@@ -515,7 +520,7 @@ func (b *batchRun) dependents(t *catalog.Table, old []Value) (failures, error) {
 			continue
 		}
 		for _, lnk := range child.Links {
-			if lnk.TargetTable != t.ID {
+			if lnk.TargetTable != t.ID || !lnk.Enforced {
 				continue
 			}
 			positions := make([]int, len(lnk.Columns))
@@ -929,7 +934,7 @@ func typedValue(v Value, t types.Type) (types.Value, error) {
 }
 
 // selfLinked reports whether the rows rows of t have a row and a row whose
-// link names it, in the tenant of the row.
+// link with ENFORCED names it, in the tenant of the row.
 func selfLinked(t *catalog.Table, rows [][]Value) bool {
 	keys := map[string]bool{}
 	for _, row := range rows {
@@ -940,7 +945,7 @@ func selfLinked(t *catalog.Table, rows [][]Value) bool {
 	for _, row := range rows {
 		tn, _ := rowTenant(t, row)
 		for _, lnk := range t.Links {
-			if lnk.TargetTable != t.ID {
+			if lnk.TargetTable != t.ID || !lnk.Enforced {
 				continue
 			}
 			vals := make([]Value, len(lnk.Columns))

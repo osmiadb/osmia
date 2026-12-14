@@ -3,6 +3,8 @@ package harness
 import (
 	"fmt"
 	"maps"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
+	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/journal/commitlog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
@@ -561,4 +564,110 @@ func TestMergeShardLayersReportsStreamSH1Violations(t *testing.T) {
 			t.Fatalf("mergeShardLayers with ConsumerShardMetaKey on shard_0 and shard_1 reported %v, want none", vs)
 		}
 	})
+}
+
+// refKVScript runs requests that create and write the SHARED tables of the
+// load of the tenant types on a server, which stops with SIGTERM, and
+// returns its data directory, and the state and the Table / State layer of
+// its Global Shard from its stop.
+func refKVScript(t *testing.T) (string, State, Model) {
+	t.Helper()
+	NeedProcesses(t)
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	ddl := slices.Concat(tenantTypeCreateSteps(), []Step{{SQL: createMarkerTable}, {SQL: createTenantMarkerTable}}, ktCreateSteps())
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: ddl, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: "INSERT INTO " + ktSh + " (k, v, label, w) VALUES (0, 0, 'L0', 'm2'), (1, 1, 'L1', 'm2'), (2, 2, 'L2', 'm2')"},
+			{SQL: "INSERT INTO " + ktGlob + " (k, v, w) VALUES (0, 0, 'm2')"},
+			markerStep(2),
+		}},
+		{method: MethodExecuteTx, steps: []Step{{SQL: "DELETE FROM " + ktSh + " WHERE k = 1"}, {SQL: "UPDATE " + ktSh + " SET v = 7 WHERE k = 2"}, markerStep(3)}},
+		{method: MethodExecuteTx, tenant: ttOrg, steps: []Step{{SQL: "INSERT INTO " + ktWs + " (name, w) VALUES ('ws', 'm4')"}, markerStepIn(ttOrg, 4)}},
+	}
+	rec := &recorder{}
+	if _, err := runServerLife(Context(t), dir, 0, dataDir, func(addr string) error {
+		return sendAll(Context(t), addr, EntryGRPC, 0, 0, reqs, rec)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	states, layers, err := openStopAll(dataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dataDir, states[shardmap.GlobalID], layers[shardmap.GlobalID]
+}
+
+func TestCheckRefKV(t *testing.T) {
+	dataDir, state, global := refKVScript(t)
+	vs, matched, err := CheckRefKV(dataDir, global, state.LSN)
+	if err != nil || len(vs) > 0 || !matched {
+		t.Fatalf("CheckRefKV reported %v, %t, %v on the projection at the stop, want no violation and a match", vs, matched, err)
+	}
+	var sharedRow string
+	for k := range global.Tables {
+		if kind, _, ok := keyspace.GroupID([]byte(k)); ok && kind == keys.TableRow && refKVKey([]byte(k), map[uint64]bool{sharedTableID(t, global): true}) {
+			sharedRow = k
+		}
+	}
+	if sharedRow == "" {
+		t.Fatal("the Global Shard has no row of kt_sh")
+	}
+	edit := func(f func(m map[string]string)) Model {
+		m := Model{Tables: maps.Clone(global.Tables), Streams: global.Streams}
+		f(m.Tables)
+		return m
+	}
+	for _, tc := range []struct {
+		name  string
+		model Model
+		lsn   logentry.LSN
+		words string
+	}{
+		{"a projection after the Global Shard", global, state.LSN - 1, fmt.Sprintf("holds the Global Shard up to LSN %d, and the Global Shard is at LSN %d", state.LSN, state.LSN-1)},
+		{"a lost row", edit(func(m map[string]string) { m[sharedRow+"\x00"] = "row" }), state.LSN, "lacks keys of the catalog and of the SHARED tables"},
+		{"a row that the Global Shard deleted", edit(func(m map[string]string) { delete(m, sharedRow) }), state.LSN, "has keys that the catalog and the SHARED tables of the Global Shard do not have"},
+		{"another value", edit(func(m map[string]string) { m[sharedRow] += "x" }), state.LSN, "has other values than the Global Shard"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs, matched, err := CheckRefKV(dataDir, tc.model, tc.lsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if matched || !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "OP-3" && strings.Contains(v.Message, tc.words) }) {
+				t.Errorf("CheckRefKV reported %v, %t, want a violation of OP-3 that says %q", vs, matched, tc.words)
+			}
+		})
+	}
+	// A projection before the Global Shard is rebuilt by the next start.
+	if vs, matched, err := CheckRefKV(dataDir, global, state.LSN+1); err != nil || len(vs) > 0 || matched {
+		t.Errorf("CheckRefKV reported %v, %t, %v on a projection before the Global Shard, want no violation and no match", vs, matched, err)
+	}
+}
+
+// sharedTableID returns the ID of the SHARED table kt_sh in the state m.
+func sharedTableID(t *testing.T, m Model) uint64 {
+	t.Helper()
+	ids := map[uint64]bool{}
+	scan := func(lower, upper []byte, fn func(key, value []byte) error) error {
+		for _, k := range slices.Sorted(maps.Keys(m.Tables)) {
+			if k >= string(lower) && (upper == nil || k < string(upper)) {
+				if err := fn([]byte(k), []byte(m.Tables[k])); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := catalog.Scan(scan).SharedTables(func(id catalog.ObjectID) error {
+		ids[uint64(id)] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("the state has the SHARED tables %v, want kt_sh and kt_shx", ids)
+	}
+	return slices.Min(slices.Collect(maps.Keys(ids)))
 }

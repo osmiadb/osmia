@@ -582,9 +582,9 @@ func rowTenantIs(t *catalog.Table, row []Value, tn string) bool {
 	return !ok || id == tn
 }
 
-// rowTenant returns the tenant ID of the row row of t. ok is false when t has
-// no tenant column. A value of the tenant column that is no tenant ID gives
-// "".
+// rowTenant returns the tenant ref (tenantRef) of the row row of t. ok is
+// false when t has no tenant column. A value of the tenant column that is no
+// tenant ID gives "".
 func rowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
 	if !t.HasTenant() {
 		return "", false
@@ -593,7 +593,7 @@ func rowTenant(t *catalog.Table, row []Value) (id string, ok bool) {
 	if !found {
 		return "", true
 	}
-	id, _ = tenantOf(row[pos])
+	id, _ = tenantOf(t.TenantTypeID(), row[pos])
 	return id, true
 }
 
@@ -697,11 +697,12 @@ func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	return tenantSpans(t, tn)
 }
 
-// tenantSpans returns the ranges of the keys of the rows of the tenant tn of
-// t, which has a tenant column, and of their entries: of the indexes, of the
-// unique constraints, of the keys of the links, and of the row ID map.
+// tenantSpans returns the ranges of the keys of the rows of the tenant tn,
+// a tenant ref of the tenant type of t, which has a tenant column, and of
+// their entries: of the indexes, of the unique constraints, of the keys of
+// the links, and of the row ID map.
 func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
-	scope := keyspace.ForTenant(t.TenantTypeID(), tn).Scope()
+	scope := tenantKeyspace(tn).Scope()
 	rows, err := keyspace.TableRowSpan(uint64(t.ID), scope)
 	if err != nil {
 		return nil, err
@@ -731,11 +732,12 @@ func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 
 // purgeSpans returns the ranges of the keys that PURGE TENANT of the tenant
 // tn deletes on the state of the batch: the idempotency keys of the tenant,
-// and of each table with a tenant column, in the order of the object IDs of
-// the tables, the rows of the tenant with their entries, and the counters of
-// the tenant of its AUTO_INCREMENT columns.
+// and of each table whose tenant column has the tenant type of tn, in the
+// order of the object IDs of the tables, the rows of the tenant with their
+// entries, and the counters of the tenant of its AUTO_INCREMENT columns.
 func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
-	scope := keyspace.ForTenant(tenantType, tn).Scope()
+	scope := tenantKeyspace(tn).Scope()
+	typeID := tenantTypeOf(tn)
 	idempotency, err := keyspace.IdempotencyKeySpan(scope)
 	if err != nil {
 		return nil, err
@@ -743,7 +745,7 @@ func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	spans := []keyspace.Span{idempotency}
 	for _, id := range slices.Sorted(maps.Keys(b.m.tables)) {
 		t := b.m.tables[id]
-		if t.TenantTypeID() != tenantType {
+		if !t.HasTenant() || t.TenantTypeID() != typeID {
 			continue
 		}
 		ts, err := tenantSpans(t, tn)
@@ -1221,22 +1223,25 @@ func resultValue(v Value) Value {
 	return v
 }
 
-// tenantTypeName is h_tenant, the tenant type of every tenant of the loads,
-// and tenantType its object ID. A load creates h_tenant before any other
-// object of its instance, so h_tenant has the first object ID that an
-// instance gives, after the namespace public. The check of the state finds
-// a load that breaks that order.
+// tenantTypeName is h_tenant, the first tenant type of tenantTypes, and
+// tenantType its object ID. A load creates h_tenant before any other object
+// of its instance, so h_tenant has the first object ID that an instance
+// gives, after the namespace public. The check of the state finds a load
+// that breaks that order.
 const (
 	tenantTypeName        = "h_tenant"
 	tenantType     uint64 = uint64(catalog.PublicID) + 1
 )
 
-// requestTenant returns the tenant of a request with the tenant ID id of the
-// tenant type h_tenant, or nil for an empty id: the request then has no
-// tenant.
-func requestTenant(id string) *osmiav1.TenantKey {
-	if id == "" {
+// requestTenant returns the tenant of a request with the tenant ref ref
+// (tenantRef), or nil for an empty ref: the request then has no tenant.
+func requestTenant(ref string) *osmiav1.TenantKey {
+	if ref == "" {
 		return nil
 	}
-	return &osmiav1.TenantKey{Type: tenantTypeName, Id: id}
+	name, id, found := strings.Cut(ref, tenantRefSep)
+	if !found {
+		return &osmiav1.TenantKey{Type: tenantTypeName, Id: ref}
+	}
+	return &osmiav1.TenantKey{Type: name, Id: id}
 }

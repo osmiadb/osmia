@@ -465,3 +465,91 @@ func TestCaseWithoutElseAndNullifHaveANullableType(t *testing.T) {
 		})
 	}
 }
+
+// linkTestSource returns the tables c and p, where the column pid of c names
+// a row of p through the link lp, ENFORCED when enforced, and the state
+// where the one row of c names a row of p that does not exist.
+func linkTestSource(t *testing.T, enforced bool) source {
+	t.Helper()
+	st, err := types.StructOf([]types.Field{
+		{Name: "x", ID: 1, Type: types.Of(types.Int64)},
+		{Name: "y", ID: 2, Type: types.Of(types.String)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &catalog.Table{ID: 2, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}, Columns: []catalog.Column{
+		{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+		{ID: 2, Name: "st", Type: st},
+	}}
+	c := &catalog.Table{ID: 1, PrimaryKey: catalog.PrimaryKey{Columns: []catalog.ColumnID{1}}, Columns: []catalog.Column{
+		{ID: 1, Name: "id", Type: types.Of(types.Int64)},
+		{ID: 2, Name: "pid", Type: types.Of(types.Int64)},
+	}, Links: []catalog.Link{{ID: 1, Name: "lp", Columns: []catalog.ColumnID{2}, TargetTable: 2, TargetSchema: catalog.PublicName, TargetName: "p", Enforced: enforced}}}
+	return func(name string) (*catalog.Table, []keyedRow, error) {
+		switch name {
+		case "c":
+			return c, []keyedRow{{key: "1", row: []Value{Int64Value(1), Int64Value(9)}}}, nil
+		case "p":
+			return p, nil, nil
+		}
+		t.Fatalf("the table %s", name)
+		return nil, nil, nil
+	}
+}
+
+// A path over a link without ENFORCED whose row names no row of the target
+// gives NULL, of the type of the end of the path that can be NULL: also for
+// a column of the primary key of the target, whose value the row has, and
+// for a field of a Struct column of the target and a projection of it. The
+// same path over LINK ... ENFORCED fails with a reference error, of the
+// type of the end of the path, except a path to a column of the primary key
+// of the target, which takes the value from the row without a read of the
+// target.
+func TestAPathOverAMissingTargetGivesNullOfTheTypeOfItsEnd(t *testing.T) {
+	sx, err := types.StructOf([]types.Field{{Name: "x", ID: 1, Type: types.Of(types.Int64)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		sql  string
+		want types.Type
+		key  bool
+	}{
+		{"SELECT lp.id FROM c", types.Of(types.Int64), true},
+		{"SELECT lp.st.x FROM c", types.Of(types.Int64), false},
+		{"SELECT lp.st.(x) FROM c", sx, false},
+	}
+	for _, tc := range cases {
+		for _, enforced := range []bool{false, true} {
+			p, perr := syntax.Parse(tc.sql)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			spec, err := readOf(p.Statement.(*syntax.Query))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rel, err := spec.run(newQueryRun(linkTestSource(t, enforced), evaluator{ids: anyVolatile{}}))
+			if err != nil {
+				t.Fatalf("%s (enforced %v): %v", tc.sql, enforced, err)
+			}
+			if enforced && tc.key {
+				if !rel.ok || rel.fails != 0 || len(rel.rows) != 1 || rowText(rel.rows[0]) != rowText([]Value{Int64Value(9)}) {
+					t.Errorf("%s over LINK ... ENFORCED: got ok %v, the errors %s, the rows %v, want 9", tc.sql, rel.ok, rel.fails, rel.rows)
+				}
+				continue
+			}
+			if enforced {
+				if rel.ok || rel.fails != failReference || len(rel.rows) != 1 || !rel.cols[0].Type.Equal(tc.want) {
+					t.Errorf("%s over LINK ... ENFORCED: got ok %v, the errors %s, the type %s, want the error %s of the type %s", tc.sql, rel.ok, rel.fails, rel.cols[0].Type, failReference, tc.want)
+				}
+				continue
+			}
+			want := orNull(tc.want)
+			if !rel.ok || rel.fails != 0 || len(rel.rows) != 1 || !rel.rows[0][0].isNull() || !rel.cols[0].Type.Equal(want) {
+				t.Errorf("%s over LINK: got ok %v, the errors %s, the rows %v of the type %s, want NULL of the type %s", tc.sql, rel.ok, rel.fails, rel.rows, rel.cols[0].Type, want)
+			}
+		}
+	}
+}

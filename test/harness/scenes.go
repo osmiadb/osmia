@@ -587,7 +587,7 @@ func countTxScenes(ops []Op, events int) Scenes {
 				if tn := purgedTenant(op.Request, step); tn != "" {
 					b.purged = append(b.purged, tn)
 				}
-			case strings.HasPrefix(step.SQL, "INSERT INTO "+markerTable+" "), strings.HasPrefix(step.SQL, "INSERT INTO "+tenantMarkerTable+" "):
+			case isMarkerInsert(step.SQL):
 			case strings.HasPrefix(step.SQL, "INSERT INTO "), strings.HasPrefix(step.SQL, "UPDATE "), strings.HasPrefix(step.SQL, "DELETE FROM "):
 				b.rows = true
 			}
@@ -858,7 +858,7 @@ func writeKindsByTable(steps []Step) map[string]writeKindFlags {
 				name, del = st.Table.Name.Name, true
 			}
 		}
-		if name == "" || name == markerTable || name == tenantMarkerTable || (!ins && !upd && !anyUpd && !del) {
+		if name == "" || isMarkerTable(name) || (!ins && !upd && !anyUpd && !del) {
 			continue
 		}
 		if out == nil {
@@ -1114,4 +1114,214 @@ func createdTable(sql string) string {
 		return f[0]
 	}
 	return ""
+}
+
+// The scenes of the load of the tenant types (typeload.go). The checks of
+// the transactions count them from the history and the committed entries,
+// and a run on a server counts SceneRefKVMatched from its data directory.
+const (
+	// SceneSameIDTenantTypes is a tenant ID that committed writes of
+	// tenants of two or more tenant types have.
+	SceneSameIDTenantTypes = "same_tenant_id_in_tenant_types"
+	// ScenePurgeSameIDTenant is a committed PURGE TENANT of a tenant whose
+	// ID a tenant of another tenant type, with committed writes, has.
+	ScenePurgeSameIDTenant = "purge_of_tenant_id_of_other_types"
+	// SceneStaticRefused is a request that a rule of the modes or of the
+	// primary key refuses (staticRefusal), which failed with
+	// INVALID_REQUEST.
+	SceneStaticRefused = "static_rule_refused"
+	// SceneStaticRefusedUnknown is a request that a rule of staticRefusal
+	// refuses, whose outcome is unknown: its client cut its connection, or
+	// the server ended, or did not answer.
+	SceneStaticRefusedUnknown = "static_rule_refused_outcome_unknown"
+	// SceneCrossCorrelated is a CROSS TENANT Query with a correlated
+	// subquery on a table with TENANT KEY that succeeded.
+	SceneCrossCorrelated = "cross_tenant_correlated_subquery"
+	// SceneUnenforcedLinkMissing is a read that succeeded and gives NULL for
+	// the path of a link without ENFORCED whose columns name a row that
+	// does not exist.
+	SceneUnenforcedLinkMissing = "unenforced_link_names_missing_row"
+	// SceneEnforcedLinkRefused is a write of the load of the tenant types
+	// that failed with REFERENCE_VIOLATION or DEPENDENTS_EXIST.
+	SceneEnforcedLinkRefused = "enforced_link_write_refused"
+	// The Transactions of the kinds of Request.Forced of the load of the
+	// tenant types whose batch committed while they ran: one whose batch
+	// wrote a GLOBAL table and that committed, and one whose batch wrote a
+	// SHARED table that it read, which ended either way.
+	SceneGlobalBeforeSharedRead  = "global_write_before_shared_read_commit"
+	SceneGlobalBetweenSharedRead = "global_write_between_shared_reads_commit"
+	SceneSharedBeforeSharedRead  = "shared_write_before_shared_read"
+	SceneSharedBetweenSharedRead = "shared_write_between_shared_reads"
+	// SceneRefKVMatched is a stop of a server whose projection of the SHARED
+	// tables (RefKV) matches the SHARED tables of the Global Shard at the
+	// position that it holds (CheckRefKV).
+	SceneRefKVMatched = "ref_kv_matches_shared_tables"
+)
+
+// TenantTypeSceneNames are the scenes of the load of the tenant types.
+var TenantTypeSceneNames = []string{
+	SceneSameIDTenantTypes, ScenePurgeSameIDTenant, SceneStaticRefused, SceneStaticRefusedUnknown,
+	SceneCrossCorrelated, SceneUnenforcedLinkMissing, SceneEnforcedLinkRefused,
+	SceneGlobalBeforeSharedRead, SceneGlobalBetweenSharedRead, SceneSharedBeforeSharedRead, SceneSharedBetweenSharedRead,
+	SceneRefKVMatched,
+}
+
+// forcedScenes are the scenes of the kinds of Request.Forced of the load of
+// the tenant types, and whether each counts only a commit.
+var forcedScenes = map[string]struct {
+	scene      string
+	commitOnly bool
+}{
+	ForcedGlobalBeforeRead:  {SceneGlobalBeforeSharedRead, true},
+	ForcedGlobalBetweenRead: {SceneGlobalBetweenSharedRead, true},
+	ForcedSharedBeforeRead:  {SceneSharedBeforeSharedRead, false},
+	ForcedSharedBetweenRead: {SceneSharedBetweenSharedRead, false},
+}
+
+// countTenantTypeScenes counts the scenes of TenantTypeSceneNames that the
+// history and the committed entries show, but SceneRefKVMatched.
+func (c *txChecker) countTenantTypeScenes() {
+	for _, name := range TenantTypeSceneNames {
+		if name != SceneRefKVMatched {
+			c.scenes[name] += 0
+		}
+	}
+	scopes := tableScopes(c.statements)
+	// written holds the tenant types of the tenants of each tenant ID with
+	// committed writes.
+	written := map[string]map[string]bool{}
+	idOf := func(ref string) string {
+		_, id, _ := strings.Cut(ref, tenantRefSep)
+		if id == "" {
+			return ref
+		}
+		return id
+	}
+	for i, op := range c.ops {
+		if op.Request == nil {
+			continue
+		}
+		if r, ok := c.staticRefused[i]; ok && r.why != "" {
+			switch {
+			case op.Outcome == Fail && op.Reason == reasons.InvalidRequest.Reason():
+				c.scenes[SceneStaticRefused]++
+			case op.Outcome == Unknown:
+				c.scenes[SceneStaticRefusedUnknown]++
+			}
+			continue
+		}
+		if f, ok := forcedScenes[op.Request.Forced]; ok {
+			if end, ran := forcedRunOf(c.ops, i); ran && (end == committed || !f.commitOnly) {
+				c.scenes[f.scene]++
+			}
+		}
+		tn := op.Request.Tenant
+		if tn != "" && len(c.committed[i]) > 0 {
+			if written[idOf(tn)] == nil {
+				written[idOf(tn)] = map[string]bool{}
+			}
+			written[idOf(tn)][refTypeName(tn)] = true
+		}
+		if op.Outcome == Fail && (op.Reason == reasons.ReferenceViolation.Reason() || op.Reason == reasons.DependentsExist.Reason()) && c.touchesTenantTypeTables(i) {
+			c.scenes[SceneEnforcedLinkRefused]++
+		}
+		res := results(op)
+		for j, s := range c.statements[i] {
+			if j >= len(res) || op.Outcome != OK {
+				break
+			}
+			q, ok := s.(*syntax.Query)
+			if !ok {
+				continue
+			}
+			if q.CrossTenant && op.Request.Method == MethodQuery && crossCorrelated(q, scopes) {
+				c.scenes[SceneCrossCorrelated]++
+			}
+			if unenforcedMissing(res[j]) {
+				c.scenes[SceneUnenforcedLinkMissing]++
+			}
+		}
+	}
+	for _, types := range written {
+		if len(types) >= 2 {
+			c.scenes[SceneSameIDTenantTypes]++
+		}
+	}
+	for _, p := range c.purges() {
+		types := written[idOf(p.tenant)]
+		if len(types) >= 2 || len(types) == 1 && !types[refTypeName(p.tenant)] {
+			c.scenes[ScenePurgeSameIDTenant]++
+		}
+	}
+}
+
+// touchesTenantTypeTables reports whether a statement of operation i writes
+// a table of the load of the tenant types.
+func (c *txChecker) touchesTenantTypeTables(i int) bool {
+	for _, s := range c.statements[i] {
+		if name, _ := writtenTable(s); strings.HasPrefix(name, "kt_") {
+			return true
+		}
+	}
+	return false
+}
+
+// crossCorrelated reports whether the CROSS TENANT query q has a subquery
+// in a SELECT part that reads a table with TENANT KEY of scopes, and names
+// the table of the FROM of that part.
+func crossCorrelated(q *syntax.Query, scopes map[string]tableScope) bool {
+	found := false
+	for _, sel := range q.Selects {
+		if sel.From == nil {
+			continue
+		}
+		_, outer, err := fromName(sel.From.First)
+		if err != nil {
+			continue
+		}
+		exprs := []syntax.Expr{sel.Where}
+		for _, it := range sel.Items {
+			exprs = append(exprs, it.Expr)
+		}
+		for _, e := range exprs {
+			_ = exprQueries(e, func(sub *syntax.Query) error {
+				for _, ss := range sub.Selects {
+					if ss.From == nil {
+						continue
+					}
+					name, _, err := fromName(ss.From.First)
+					if sc, known := scopes[name]; err != nil || !known || sc.tenantType == "" {
+						continue
+					}
+					_ = walkExpr(ss.Where, func(x syntax.Expr) error {
+						if ref, ok := x.(*syntax.ColumnRef); ok && len(ref.Parts) >= 2 && ref.Parts[0].Name == outer {
+							found = true
+						}
+						return nil
+					})
+				}
+				return nil
+			})
+		}
+	}
+	return found
+}
+
+// unenforcedMissing reports whether the result r of a read of the load of
+// the tenant types has a row whose link without ENFORCED names a row that
+// does not exist: a column of the link, cfg or p, that is not NULL, and a
+// column label of the path that is NULL. A row of a target of such a link
+// always has a label.
+func unenforcedMissing(r StepResult) bool {
+	link := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "cfg" || c.Name == "p" })
+	label := slices.IndexFunc(r.Columns, func(c Column) bool { return c.Name == "label" })
+	if link < 0 || label < 0 {
+		return false
+	}
+	for _, row := range r.Rows {
+		if link < len(row) && label < len(row) && !row[link].isNull() && row[label].isNull() {
+			return true
+		}
+	}
+	return false
 }

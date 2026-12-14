@@ -35,8 +35,10 @@ import (
 // they check the REDRIVEs of the load.
 //
 // The command REDRIVEs the DLQ of c_fan, in one chunk for each tenant with
-// events in the DLQ. When the summary of the first run, which the front
-// server passes, has two tenants or more, the first run gets an interrupt,
+// events in the DLQ. It reads the summary with a Query of the events with no
+// tenant, a CROSS TENANT Query of the tenants with events in the DLQ, and a
+// Query of the events of each of them. When the summary of the first run,
+// which the front server passes, has two tenants or more, the first run gets an interrupt,
 // through its hook of the interrupts (cli.IO.NotifyInterrupt), in the
 // handler of its first chunk, after the chunk committed. The handler still
 // gives the result of the chunk. The interrupt comes before the command gets
@@ -81,14 +83,17 @@ type dlqFront struct {
 	interrupted bool
 }
 
-// Query passes the Query req of the command, its summary, to the server, and
-// records the tenants of the summary: the values of its column tenant.
+// Query passes the Query req of the command to the server, and records the
+// tenants of its summary: the tenant of each Query of the summary of one
+// tenant that returns rows, and no tenant for the Query of the summary of
+// the events with no tenant. The CROSS TENANT Query that lists the tenants
+// adds none, as the Query of the summary of each of them follows it.
 func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osmiav1connect.DatabaseServiceQueryServerStream) error {
 	in, err := f.client.db.Query(ctx, req)
 	if err != nil {
 		return err
 	}
-	col := -1
+	cross := strings.HasPrefix(req.GetSql(), "CROSS TENANT ")
 	for {
 		res, err := in.Receive()
 		if errors.Is(err, io.EOF) {
@@ -97,13 +102,10 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 		if err != nil {
 			return err
 		}
-		for i, c := range res.GetColumns() {
-			if c.GetName() == "tenant" {
-				col = i
-			}
-		}
-		if err := f.addTenants(col, res.GetRows()); err != nil {
-			return connect.NewError(connect.CodeInternal, err.Error())
+		if len(res.GetRows()) > 0 && !cross {
+			f.mu.Lock()
+			f.tenants[dlqTenantRef(req.GetTenant())] = true
+			f.mu.Unlock()
 		}
 		if err := out.Send(res); err != nil {
 			return err
@@ -111,25 +113,18 @@ func (f *dlqFront) Query(ctx context.Context, req *osmiav1.QueryRequest, out osm
 	}
 }
 
-// addTenants records the values of the column col of rows among the tenants
-// of the summary.
-func (f *dlqFront) addTenants(col int, rows []*osmiav1.Row) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, row := range rows {
-		vs := row.GetValues()
-		if col < 0 || col >= len(vs) {
-			err := errors.New("the summary of osmia dlq redrive has a row with no column tenant")
-			f.err = errors.Join(f.err, err)
-			return err
-		}
-		tenant := ""
-		if s, ok := vs[col].GetKind().(*osmiav1.Value_StringValue); ok {
-			tenant = "tenant " + s.StringValue
-		}
-		f.tenants[tenant] = true
+// dlqTenantRef returns the tenant ref (tenantRef) of the tenant k of a
+// request of the command, which names its tenant type with its namespace,
+// or "" for no tenant.
+func dlqTenantRef(k *osmiav1.TenantKey) string {
+	if k == nil {
+		return ""
 	}
-	return nil
+	name := strings.TrimPrefix(k.GetType(), "public.")
+	if name == tenantTypeName {
+		return k.GetId()
+	}
+	return name + tenantRefSep + k.GetId()
 }
 
 // ExecuteTx sends the chunk req of the command to the server as a batch of
@@ -162,7 +157,8 @@ func (f *dlqFront) ExecuteTx(_ context.Context, req *osmiav1.ExecuteTxRequest) (
 		steps = append(steps, Step{SQL: sql, Params: params})
 	}
 	f.markers++
-	op := txOp{method: MethodExecuteTx, tenant: req.GetTenant().GetId(), steps: append(steps, markerStepIn(req.GetTenant().GetId(), f.markers))}
+	tn := dlqTenantRef(req.GetTenant())
+	op := txOp{method: MethodExecuteTx, tenant: tn, steps: append(steps, markerStepIn(tn, f.markers))}
 	o, _, res, err := f.client.sendOp(f.ctx, f.life, dlqCLIWorker, op, f.rec)
 	if err != nil {
 		f.err = errors.Join(f.err, err)

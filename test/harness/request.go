@@ -36,8 +36,9 @@ type Request struct {
 	EntryPoint string `json:"entry_point"`
 	// Life is the life of the server that got the request, from 0.
 	Life int `json:"life"`
-	// Tenant is the tenant ID of the transaction or of the Query, or ""
-	// for none.
+	// Tenant is the tenant of the transaction or of the Query, as a tenant
+	// ref (tenantRef): the tenant ID for the tenant type h_tenant, and
+	// <type>/<id> for another tenant type. It is "" for none.
 	Tenant string `json:"tenant,omitempty"`
 	// Key is the idempotency key of a batch or of a Transaction, or "" for
 	// none, and TTLSeconds its idempotency_ttl in seconds, or 0 when the

@@ -183,7 +183,7 @@ func MeasurePurgeCost(ctx context.Context, ex Executors) (_ PurgeCost, err error
 	if c.Before, err = m.purgeTo(1); err != nil {
 		return PurgeCost{}, err
 	}
-	if c.After, err = m.purgeTo(PurgeCostFactor); err != nil {
+	if c.After, err = m.purgeTo(PurgeCostFactor * c.Before.RangeDeletions); err != nil {
 		return PurgeCost{}, err
 	}
 	return c, nil

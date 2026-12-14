@@ -56,7 +56,8 @@ func indexed(t *testing.T, id catalog.ObjectID) *catalog.Table {
 // DroppedSpans gives the entries of each index and unique constraint that
 // the new definition does not have, the counters of each AUTO_INCREMENT
 // column that it does not have, and the row ID map and counters when the
-// last bitmap index goes. A change that keeps them drops nothing.
+// last bitmap index of a SHARED table goes. A table that is not SHARED keeps
+// its row IDs without an index. A change that keeps them drops nothing.
 func TestDroppedSpansHoldTheKeysThatTheChangeTakesAway(t *testing.T) {
 	old := indexed(t, 9)
 	all := keyspace.AllTenants()
@@ -71,25 +72,29 @@ func TestDroppedSpansHoldTheKeysThatTheChangeTakesAway(t *testing.T) {
 	unique := span(keyspace.UniqueEntrySpan(9, uint64(old.Uniques[0].ID), all))
 	counter := span(keyspace.AutoIncrementSpan(9, 4, all))
 	rowIDs := []keyspace.Span{keyspace.RowIdMapGroupSpan(9), keyspace.RowIdCounterGroupSpan(9)}
-	without := func(change func(*catalog.Table)) *catalog.Table {
-		def := old.Clone()
+	shared := old.Clone()
+	shared.Shared = true
+	without := func(from *catalog.Table, change func(*catalog.Table)) *catalog.Table {
+		def := from.Clone()
 		change(def)
 		return def
 	}
 	for _, c := range []struct {
-		name string
-		def  *catalog.Table
-		want []keyspace.Span
+		name     string
+		old, def *catalog.Table
+		want     []keyspace.Span
 	}{
-		{"the same definition", old.Clone(), nil},
-		{"a renamed column", without(func(d *catalog.Table) { d.Columns[1].Name = "title" }), nil},
-		{"no index", without(func(d *catalog.Table) { d.Indexes = nil }), append([]keyspace.Span{index}, rowIDs...)},
-		{"no unique constraint", without(func(d *catalog.Table) { d.Uniques = nil }), []keyspace.Span{unique}},
-		{"no AUTO_INCREMENT column", without(func(d *catalog.Table) { d.Columns = d.Columns[:3] }), []keyspace.Span{counter}},
-		{"a column that is no longer AUTO_INCREMENT", without(func(d *catalog.Table) { d.Columns[3].AutoIncrement = false }), []keyspace.Span{counter}},
-		{"nothing but the key", without(func(d *catalog.Table) { d.Indexes, d.Uniques, d.Columns = nil, nil, d.Columns[:3] }), append([]keyspace.Span{index, unique, counter}, rowIDs...)},
+		{"the same definition", old, old.Clone(), nil},
+		{"a renamed column", old, without(old, func(d *catalog.Table) { d.Columns[1].Name = "title" }), nil},
+		{"no index", old, without(old, func(d *catalog.Table) { d.Indexes = nil }), []keyspace.Span{index}},
+		{"no index of a SHARED table", shared, without(shared, func(d *catalog.Table) { d.Indexes = nil }), append([]keyspace.Span{index}, rowIDs...)},
+		{"no unique constraint", old, without(old, func(d *catalog.Table) { d.Uniques = nil }), []keyspace.Span{unique}},
+		{"no AUTO_INCREMENT column", old, without(old, func(d *catalog.Table) { d.Columns = d.Columns[:3] }), []keyspace.Span{counter}},
+		{"a column that is no longer AUTO_INCREMENT", old, without(old, func(d *catalog.Table) { d.Columns[3].AutoIncrement = false }), []keyspace.Span{counter}},
+		{"nothing but the key", old, without(old, func(d *catalog.Table) { d.Indexes, d.Uniques, d.Columns = nil, nil, d.Columns[:3] }), []keyspace.Span{index, unique, counter}},
+		{"nothing but the key of a SHARED table", shared, without(shared, func(d *catalog.Table) { d.Indexes, d.Uniques, d.Columns = nil, nil, d.Columns[:3] }), append([]keyspace.Span{index, unique, counter}, rowIDs...)},
 	} {
-		got, err := catalog.DroppedSpans(old, c.def)
+		got, err := catalog.DroppedSpans(c.old, c.def)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -142,8 +147,8 @@ func TestAlterTableChecksTheLimitsOfEachDefinitionThatItWrites(t *testing.T) {
 	if v, _, _ := m.get(catalog.DescriptorKey(old.ID)); !bytes.Equal(v, encodedDefinition(t, smaller)) {
 		t.Error("AlterTable did not write the new definition")
 	}
-	if len(m.deleted) != 3 {
-		t.Errorf("AlterTable removed %d ranges, want the entries of the index and the row ID map and counters", len(m.deleted))
+	if len(m.deleted) != 1 {
+		t.Errorf("AlterTable removed %d ranges, want the entries of the index: a table that is not SHARED keeps its row IDs", len(m.deleted))
 	}
 
 	wide := old.Clone()

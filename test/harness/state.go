@@ -265,11 +265,11 @@ func ruleViolations(m Model) []Violation {
 			}
 		}
 		// Verify row_id_counter entries.
-		hasBitmap := catalog.HasBitmapIndexes(t)
+		hasRowIDs, hasBitmap := catalog.HasRowIDs(t), catalog.HasBitmapIndexes(t)
 		counters := map[string]uint64{}
 		for _, key := range within(keyspace.RowIdCounterGroupSpan(uint64(id))) {
-			if !hasBitmap {
-				vs = append(vs, stateViolation("the unindexed table %d has row_id_counter entry %x", id, key))
+			if !hasRowIDs {
+				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_counter entry %x", id, key))
 				continue
 			}
 			if _, _, err := keyspace.DecodeRowIdCounterKey([]byte(key), t.TenantTypeID()); err != nil {
@@ -294,8 +294,8 @@ func ruleViolations(m Model) []Violation {
 		}
 		// Verify row_id_map entries.
 		for _, key := range within(keyspace.RowIdMapGroupSpan(uint64(id))) {
-			if !hasBitmap {
-				vs = append(vs, stateViolation("the unindexed table %d has row_id_map entry %x", id, key))
+			if !hasRowIDs {
+				vs = append(vs, stateViolation("the table %d, which has no row IDs, has row_id_map entry %x", id, key))
 				continue
 			}
 			if _, _, _, err := keyspace.DecodeRowIdMapKey([]byte(key), t.TenantTypeID()); err != nil {
@@ -481,7 +481,7 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 			s.entries[string(k)] = key
 		}
 	}
-	if catalog.HasBitmapIndexes(t) {
+	if catalog.HasRowIDs(t) {
 		if rowID == 0 {
 			vs = append(vs, stateViolation("the row %x of the table %d has no internal row ID", key, t.ID))
 		} else {
@@ -514,10 +514,10 @@ func (s *tableState) row(r *tableRules, key string) []Violation {
 			}
 		}
 	} else if rowID != 0 && t.MaxIndexID == 0 {
-		// A row that a table wrote while it had a single-column bitmap index
-		// keeps its internal row ID after the drop of the last such index,
-		// until the next write of the row: the drop rewrites no row.
-		vs = append(vs, stateViolation("the row %x of the unindexed table %d has non-zero internal row ID %d", key, t.ID, rowID))
+		// A row that a SHARED table wrote while it had a single-column bitmap
+		// index keeps its internal row ID after the drop of the last such
+		// index, until the next write of the row: the drop rewrites no row.
+		vs = append(vs, stateViolation("the row %x of the table %d, which has no row IDs, has non-zero internal row ID %d", key, t.ID, rowID))
 	}
 	return vs
 }

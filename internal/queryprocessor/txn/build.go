@@ -617,8 +617,7 @@ func (r *rebuilt) ClearBitmapBit(chunkKey []byte, offset uint16) error {
 
 // survivingMarks returns marks without the marks of the counters that the
 // catalog c does not keep: of an AUTO_INCREMENT column that c does not have,
-// and of the row IDs of a table that has no single-column bitmap index in
-// c, as b tells. A change of the definition deleted such a counter, and a
+// and of the row IDs of a table that has no row IDs in c, as b tells. A change of the definition deleted such a counter, and a
 // mark would write it again.
 func survivingMarks(c catalog.Reader, b Builder, marks []commitrequest.Mark) ([]commitrequest.Mark, error) {
 	out := marks[:0:0]

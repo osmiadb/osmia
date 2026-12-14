@@ -91,8 +91,16 @@ type Key struct {
 	ID   uint32
 }
 
-// HasBitmapIndexes reports whether def maintains internal row IDs and
-// single-column bitmap indexes: it has an INDEX (<col>).
+// HasRowIDs reports whether def gives each row an internal row ID: the
+// prefix of the value of the row, the row ID counter of each tenant, and
+// the row ID map. Every table that is not SHARED has row IDs, and so does a
+// SHARED table with an INDEX (<col>).
+func HasRowIDs(def *Table) bool {
+	return !def.Shared || HasBitmapIndexes(def)
+}
+
+// HasBitmapIndexes reports whether def has single-column bitmap indexes: an
+// INDEX (<col>). A table with bitmap indexes has row IDs.
 func HasBitmapIndexes(def *Table) bool {
 	return len(def.Indexes) > 0
 }

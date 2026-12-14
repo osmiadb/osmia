@@ -96,6 +96,25 @@ func encoded(t *testing.T, tbl Table, values []types.Value) *Row {
 	return &row
 }
 
+// stored returns the value of the row r with the row ID id, as a table with
+// row IDs stores it.
+func stored(r *Row, id uint64) []byte { return prependRowID(r.value, id) }
+
+// storedRow returns the row of tbl with the values values as tx stores it,
+// with its row ID, as a scan gives it.
+func storedRow(t *testing.T, tx Txn, tbl Table, values []types.Value) *Row {
+	t.Helper()
+	r := encoded(t, tbl, values)
+	v, found, err := tx.Lookup(r.key)
+	if err != nil || !found {
+		t.Fatalf("the row %x is not stored: %v", r.key, err)
+	}
+	if _, r.rowID, err = tbl.DecodeRowWithID(r.key, v); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 // statement returns the account of a statement of a transaction that does
 // not end.
 func statement(t *testing.T) *account.Statement {
@@ -178,7 +197,7 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 			case op < 5:
 				id := some()
 				delete(next, id)
-				changes = append(changes, Change{Old: encoded(t, tbl, rows[id])})
+				changes = append(changes, Change{Old: storedRow(t, m, tbl, rows[id])})
 			case op < 8:
 				id, to := some(), some()
 				if to != id {
@@ -189,7 +208,7 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 				if tenanted {
 					next[to][4] = rows[id][4]
 				}
-				changes = append(changes, Change{Old: encoded(t, tbl, rows[id]), New: encoded(t, tbl, next[to])})
+				changes = append(changes, Change{Old: storedRow(t, m, tbl, rows[id]), New: encoded(t, tbl, next[to])})
 			default:
 				a, b := some(), some()
 				if a == b {
@@ -200,8 +219,8 @@ func TestTheEntriesAreTheEntriesOfTheRows(t *testing.T) {
 				next[b] = rows[b]
 				next[a] = docRowAmong(r, tbl, a, next)
 				changes = append(changes,
-					Change{Old: encoded(t, tbl, rows[a]), New: encoded(t, tbl, rows[b])},
-					Change{Old: encoded(t, tbl, rows[b]), New: encoded(t, tbl, next[a]), N: 1})
+					Change{Old: storedRow(t, m, tbl, rows[a]), New: encoded(t, tbl, rows[b])},
+					Change{Old: storedRow(t, m, tbl, rows[b]), New: encoded(t, tbl, next[a]), N: 1})
 			}
 			if err := Apply(m, statement(t), &tbl, "the rows", changes...); err != nil {
 				t.Fatalf("tenanted %v, step %d: Apply = %v", tenanted, step, err)
@@ -275,7 +294,7 @@ func TestAChangeWritesOnlyTheEntriesThatItChanges(t *testing.T) {
 	w.wrote = nil
 	next := slices.Clone(old)
 	next[2] = types.Int64Value(1)
-	if err := Apply(w, statement(t), &tbl, "the rows", Change{Old: encoded(t, tbl, old), New: encoded(t, tbl, next)}); err != nil {
+	if err := Apply(w, statement(t), &tbl, "the rows", Change{Old: storedRow(t, w, tbl, old), New: encoded(t, tbl, next)}); err != nil {
 		t.Fatal(err)
 	}
 	byUnique := func(id uint64) keyspace.Span {
@@ -363,7 +382,7 @@ func TestTheCheckOfASetGetsTheEntriesAfterEveryChange(t *testing.T) {
 	checked = nil
 	moved := rowsOf(1)
 	moved[3] = types.ArrayValue(nil)
-	if err := apply(m, statement(t), &tbl, "the rows", sets, []Change{{Old: encoded(t, tbl, rowsOf(1)), New: encoded(t, tbl, moved)}}); err != nil {
+	if err := apply(m, statement(t), &tbl, "the rows", sets, []Change{{Old: storedRow(t, m, tbl, rowsOf(1)), New: encoded(t, tbl, moved)}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(checked) != 0 {

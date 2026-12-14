@@ -73,10 +73,12 @@ func historyCounts(t *testing.T, s *osmiaServer) (size, limited float64) {
 // Batch A writes a row of x, and waits at the hold point. Batches B then
 // commit rows of y whose keys add up to exactly the limit of the history,
 // and A commits with no conflict. On a second server, the keys add up to one
-// byte more. The history then drops the first entry of B, which is after the
+// byte more. The table y is SHARED and has no index, so the size of the keys
+// that a row of y writes grows only with its primary key. The history then drops the first entry of B, which is after the
 // snapshot of A. So A conflicts, runs again, and commits, and both counters
 // of the conflicts count it.
 func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
+	const createHistoryKeys = "CREATE TABLE y (id STRING, PRIMARY KEY (id)) SHARED"
 	parallel(t)
 	runScenario(t, scenario{
 		entry:  GRPCOnly("loading 64 MiB of conflict history does not depend on entry point"),
@@ -88,12 +90,12 @@ func TestTheHistoryOfTheCommittedWritesHasALimit(t *testing.T) {
 			// the test servers start with an empty conflict history.
 			probeSrv := startIn(t, configInMemory)
 			probeCl := newClient(t, probeSrv, c.entryPoint)
-			probeCl.execDDL(t, sqlStep("CREATE TABLE y (id STRING, PRIMARY KEY (id))"))
+			probeCl.execDDL(t, sqlStep(createHistoryKeys))
 			sz := measureStringKeyTable(t, probeSrv, probeCl, "y")
 			for over := range 2 {
 				s, control := startControlledIn(t, c.configuration)
 				cl := newClient(t, s, c.entryPoint)
-				cl.execDDL(t, sqlStep("CREATE TABLE y (id STRING, PRIMARY KEY (id))"), sqlStep("CREATE TABLE x (id INT64, PRIMARY KEY (id))"))
+				cl.execDDL(t, sqlStep(createHistoryKeys), sqlStep("CREATE TABLE x (id INT64, PRIMARY KEY (id))"))
 				ids := keysOfSize(t, sz, maxHistoryBytes+over)
 				first, _ := sz.rowBytes(ids[0])
 				dropped := first * min(historyRowsPerBatch, len(ids))

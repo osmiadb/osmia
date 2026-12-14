@@ -38,8 +38,12 @@
 // RoaringBitmap algebra (EvalBitmap), ordered via 0x01 reverse entries
 // (ScanBitmap), and key-order paginated over 0x00 chunks with row_id_map PK
 // tie-breaking and a 64 MiB per-page scanned-byte cutoff (ScanBitmapPage).
-// Tables without bitmap indexes write no row_id_counter, row_id_map, or
-// table_row row ID tag.
+// Every table that is not SHARED gives each row an internal row ID, with or
+// without bitmap indexes: the table_row row ID tag, the row_id_counter of
+// each tenant, and the row_id_map. An UPDATE keeps the row ID, a DELETE
+// removes the row_id_map entry, and no row ID is used twice: TRUNCATE TABLE
+// keeps the row_id_counter. A SHARED table without bitmap indexes writes
+// none of these keys.
 //
 // A scan through the entries of a unique constraint or through single-column
 // bitmap indexes reads no row when the keys that it reads hold every column
@@ -161,7 +165,7 @@ const defectNullInNotNull = "null_in_not_null_column"
 // Row is a row of a table: its values, one for each column of the table in
 // the order of its columns, and its key. A Row from Encode also has the
 // value that the table stores. rowID is the internal monotonic row ID for
-// tables with single-column bitmap indexes (0 when absent).
+// tables with row IDs (0 when absent).
 type Row struct {
 	Values     []types.Value
 	cursor     []types.Value
@@ -170,7 +174,7 @@ type Row struct {
 }
 
 // RowID returns the internal row ID of r, or 0 when r belongs to a table
-// without single-column bitmap indexes.
+// without row IDs.
 func (r Row) RowID() uint64 { return r.rowID }
 
 // CursorValues returns a copy of r.Values with scanned index key columns

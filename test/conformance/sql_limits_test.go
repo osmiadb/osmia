@@ -61,7 +61,9 @@ func probeBlobRowValueOverhead(t *testing.T, s *osmiaServer, cl *client) int {
 
 // A row whose value has exactly 32 MiB is written by INSERT and by UPDATE.
 // A row with one byte more fails with SIZE_LIMIT_EXCEEDED and limit=row, and
-// the failed batch writes nothing.
+// the failed batch writes nothing. The table is SHARED and has no index, so
+// the size that probeBlobRowValueOverhead measures is the size of the key and
+// the value of the row alone.
 func TestARowOverTheSizeLimitFails(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -72,7 +74,7 @@ func TestARowOverTheSizeLimitFails(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			cl.execDDL(t, sqlStep(createBlobs))
+			cl.execDDL(t, sqlStep(createBlobs+" SHARED"))
 			overhead := probeBlobRowValueOverhead(t, s, cl)
 			at := strings.Repeat("a", rowMaxBytes-overhead)
 			over := at + "a"

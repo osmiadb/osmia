@@ -258,8 +258,9 @@ func (db *ShadowDB) FindByPK(ten, tableName string, pk []Value) (int, *ShadowRow
 	return -1, nil
 }
 
-// InsertRow inserts a new row into (ten, tableName), assigning a monotonic
-// RowID when the table has bitmap indexes, and returns the exact WriteFootprint.
+// InsertRow inserts a new row into (ten, tableName), assigning the next
+// monotonic RowID of the table and the tenant, and returns the exact
+// WriteFootprint.
 func (db *ShadowDB) InsertRow(ten, tableName string, values []Value) (WriteFootprint, error) {
 	t := db.Cluster.Tables[tableName]
 	if len(values) != len(t.Columns) {
@@ -282,13 +283,9 @@ func (db *ShadowDB) InsertRow(ten, tableName string, values []Value) (WriteFootp
 			}
 		}
 	}
-	// Assign RowID when the table has bitmap indexes.
-	var rowID uint64
-	if t.HasBitmapIndexes() {
-		rowID = ts.NextRowID
-		ts.NextRowID++
-	}
-	row := ShadowRow{RowID: rowID, Values: slices.Clone(values)}
+	// Every generated table is not SHARED, so each row takes a RowID.
+	row := ShadowRow{RowID: ts.NextRowID, Values: slices.Clone(values)}
+	ts.NextRowID++
 	for i, v := range row.Values {
 		if v.Kind == StringArray {
 			row.Values[i].Elems = slices.Clone(v.Elems)
@@ -451,14 +448,12 @@ func writeFootprintChange(t *TableDef, ten string, old, next *ShadowRow) WriteFo
 	case old == nil && next != nil:
 		pk := ExtractPK(t, next.Values)
 		add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: pk})
-		if t.HasBitmapIndexes() {
-			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRowIDMap, RowID: next.RowID})
-			for _, ix := range t.Indexes {
-				for _, fv := range bitmapForwardValues(next.Values[ix.Col], ix.IsArray) {
-					add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: fv, RowID: next.RowID})
-				}
-				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapRev, IndexName: ix.Name, RowID: next.RowID})
+		add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRowIDMap, RowID: next.RowID})
+		for _, ix := range t.Indexes {
+			for _, fv := range bitmapForwardValues(next.Values[ix.Col], ix.IsArray) {
+				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: fv, RowID: next.RowID})
 			}
+			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapRev, IndexName: ix.Name, RowID: next.RowID})
 		}
 		for _, u := range t.Uniques {
 			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSUnique, IndexName: u.Name, UniqueVals: ExtractUnique(u, next.Values), PK: pk})
@@ -467,14 +462,12 @@ func writeFootprintChange(t *TableDef, ten string, old, next *ShadowRow) WriteFo
 	case old != nil && next == nil:
 		pk := ExtractPK(t, old.Values)
 		add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: pk})
-		if t.HasBitmapIndexes() {
-			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRowIDMap, RowID: old.RowID})
-			for _, ix := range t.Indexes {
-				for _, fv := range bitmapForwardValues(old.Values[ix.Col], ix.IsArray) {
-					add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: fv, RowID: old.RowID})
-				}
-				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapRev, IndexName: ix.Name, RowID: old.RowID})
+		add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRowIDMap, RowID: old.RowID})
+		for _, ix := range t.Indexes {
+			for _, fv := range bitmapForwardValues(old.Values[ix.Col], ix.IsArray) {
+				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: fv, RowID: old.RowID})
 			}
+			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapRev, IndexName: ix.Name, RowID: old.RowID})
 		}
 		for _, u := range t.Uniques {
 			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSUnique, IndexName: u.Name, UniqueVals: ExtractUnique(u, old.Values), PK: pk})
@@ -488,27 +481,25 @@ func writeFootprintChange(t *TableDef, ten string, old, next *ShadowRow) WriteFo
 		if moved {
 			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRow, PK: newPK})
 		}
-		if t.HasBitmapIndexes() {
-			// Same-tenant UPDATE writes row_id_map ONLY when PK moves; RowID is reused.
-			if moved {
-				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRowIDMap, RowID: old.RowID})
+		// Same-tenant UPDATE writes row_id_map ONLY when PK moves; RowID is reused.
+		if moved {
+			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSRowIDMap, RowID: old.RowID})
+		}
+		// Bitmap 0x00 and 0x01 are written ONLY for columns whose encoded value changed.
+		for _, ix := range t.Indexes {
+			ov, nv := old.Values[ix.Col], next.Values[ix.Col]
+			if ov.Equal(nv) {
+				continue
 			}
-			// Bitmap 0x00 and 0x01 are written ONLY for columns whose encoded value changed.
-			for _, ix := range t.Indexes {
-				ov, nv := old.Values[ix.Col], next.Values[ix.Col]
-				if ov.Equal(nv) {
-					continue
+			if ix.IsArray {
+				for _, elem := range ChangedArrayElems(ov, nv) {
+					add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: StrVal(elem), RowID: old.RowID})
 				}
-				if ix.IsArray {
-					for _, elem := range ChangedArrayElems(ov, nv) {
-						add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: StrVal(elem), RowID: old.RowID})
-					}
-				} else {
-					add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: ov, RowID: old.RowID})
-					add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: nv, RowID: old.RowID})
-				}
-				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapRev, IndexName: ix.Name, RowID: old.RowID})
+			} else {
+				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: ov, RowID: old.RowID})
+				add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapFwd, IndexName: ix.Name, BitmapVal: nv, RowID: old.RowID})
 			}
+			add(WriteKey{Tenant: ten, Table: t.Name, Kind: KSBitmapRev, IndexName: ix.Name, RowID: old.RowID})
 		}
 		// UNIQUE entry key is (unique_cols, PK): any column change OR PK move
 		// removes the old entry and inserts the new entry.

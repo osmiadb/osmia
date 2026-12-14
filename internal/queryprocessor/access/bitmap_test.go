@@ -297,13 +297,13 @@ func strArray(elems ...string) types.Value {
 	return types.ArrayValue(vs)
 }
 
-// TestBitmapZeroExtraWriteOnUnindexedTable verifies that tables with zero
-// bitmap indexes write only table_row (no row_id_counter, no row_id_map, and
-// no tag 0x00 prefix in table_row).
-func TestBitmapZeroExtraWriteOnUnindexedTable(t *testing.T) {
+// A SHARED table without bitmap indexes writes only table_row: no
+// row_id_counter, no row_id_map, and no tag 0x00 prefix in table_row.
+func TestAnUnindexedSharedTableWritesNoRowIDKey(t *testing.T) {
 	tbl := accounts(t, 20)
-	if catalog.HasBitmapIndexes(tbl.Def) {
-		t.Fatal("accounts has no indexes or ref keys, want HasBitmapIndexes == false")
+	tbl.Def.Shared = true
+	if catalog.HasRowIDs(tbl.Def) {
+		t.Fatal("an unindexed SHARED table has row IDs")
 	}
 	m := newBitmapMemTxn()
 	row := encoded(t, tbl, []types.Value{
@@ -317,21 +317,169 @@ func TestBitmapZeroExtraWriteOnUnindexedTable(t *testing.T) {
 		t.Fatalf("ApplyBitmap: %v", err)
 	}
 	if len(m.keys) != 1 {
-		t.Fatalf("unindexed table wrote %d keys, want 1 (table_row only)", len(m.keys))
+		t.Fatalf("unindexed SHARED table wrote %d keys, want 1 (table_row only)", len(m.keys))
 	}
 	if len(m.counters) != 0 {
-		t.Fatalf("unindexed table allocated %d row ID counters, want 0", len(m.counters))
+		t.Fatalf("unindexed SHARED table allocated %d row ID counters, want 0", len(m.counters))
 	}
-	val, ok := m.keys[string(row.key)]
-	if !ok {
-		t.Fatal("table_row missing")
+	if val := m.keys[string(row.key)]; !bytes.Equal(val, row.value) {
+		t.Fatalf("unindexed SHARED table_row = %x, want the row without a row ID %x", val, row.value)
 	}
-	if len(val) > 0 && val[0] == 0x00 {
-		t.Fatalf("unindexed table_row unexpectedly starts with tag 0x00: %x", val)
+}
+
+// rowIDState returns the row ID of each row of tbl in m, by its key, and
+// fails the test unless the row_id_map of tbl in m maps each of those row
+// IDs, and no other, to the primary key of its row.
+func rowIDState(t *testing.T, m *bitmapMemTxn, tbl Table) map[string]uint64 {
+	t.Helper()
+	ids := map[string]uint64{}
+	want := map[string]string{}
+	rows := keyspace.TableRowGroupSpan(uint64(tbl.Def.ID))
+	idMap := keyspace.RowIdMapGroupSpan(uint64(tbl.Def.ID))
+	got := map[string]string{}
+	for k, v := range m.keys {
+		switch {
+		case rows.Contains([]byte(k)):
+			_, id, err := tbl.DecodeRowWithID([]byte(k), v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if id == 0 {
+				t.Fatalf("the row %x has no row ID", k)
+			}
+			ids[k] = id
+			_, kt, pk, err := keyspace.DecodeTableRowPrefix([]byte(k), tbl.Def.TenantTypeID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mapKey, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), kt, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want[string(mapKey)] = string(pk)
+		case idMap.Contains([]byte(k)):
+			got[k] = string(v)
+		}
 	}
-	if !bytes.Equal(val, row.value) {
-		t.Fatalf("unindexed table_row bytes changed: got %d want %d", len(val), len(row.value))
+	if !maps.Equal(got, want) {
+		t.Fatalf("the row_id_map is %x, want the row ID of each row to its primary key %x", got, want)
 	}
+	return ids
+}
+
+// Every table that is not SHARED gives each row a row ID, with no bitmap
+// index: INSERT takes the next row ID of the table and the tenant, an
+// UPDATE keeps it and writes no row_id_map entry, a DELETE removes the
+// row_id_map entry, and a row inserted again takes a new row ID. TRUNCATE
+// TABLE keeps the row_id_counter, so no row ID is used twice, and PURGE
+// TENANT removes it.
+func TestAnUnindexedTableGivesEachRowARowID(t *testing.T) {
+	global := accounts(t, 20)
+	tenantKey := tenanted(t, 21, types.String, false)
+	tenantKey.Tenant = tenantID(t, "a")
+	for _, c := range []struct {
+		name string
+		tbl  Table
+		row  func(id int64, note string) []types.Value
+	}{
+		{"GLOBAL", global, func(id int64, note string) []types.Value {
+			return []types.Value{types.Int64Value(id), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.StringValue(note)}
+		}},
+		{"TENANT KEY", tenantKey, func(id int64, note string) []types.Value {
+			return []types.Value{types.StringValue("a"), types.Int64Value(id), types.StringValue(note)}
+		}},
+	} {
+		tbl := c.tbl
+		if catalog.HasBitmapIndexes(tbl.Def) || !catalog.HasRowIDs(tbl.Def) {
+			t.Fatalf("%s: the table has bitmap indexes or no row IDs", c.name)
+		}
+		m := newBitmapMemTxn()
+		apply := func(what string, changes ...Change) {
+			t.Helper()
+			if err := ApplyBitmap(m, statement(t), &tbl, what, changes...); err != nil {
+				t.Fatalf("%s: %s: %v", c.name, what, err)
+			}
+		}
+		idOf := func(id int64) uint64 {
+			t.Helper()
+			return rowIDState(t, m, tbl)[string(encoded(t, tbl, c.row(id, "")).key)]
+		}
+		wantIDs := func(when string, want map[int64]uint64) {
+			t.Helper()
+			ids := rowIDState(t, m, tbl)
+			if len(ids) != len(want) {
+				t.Errorf("%s: %s: the table has %d rows, want %d", c.name, when, len(ids), len(want))
+			}
+			for id, rowID := range want {
+				if got := idOf(id); got != rowID {
+					t.Errorf("%s: %s: the row %d has the row ID %d, want %d", c.name, when, id, got, rowID)
+				}
+			}
+		}
+		apply("INSERT", Change{New: encoded(t, tbl, c.row(1, "a"))}, Change{New: encoded(t, tbl, c.row(2, "b")), N: 1})
+		wantIDs("after INSERT", map[int64]uint64{1: 1, 2: 2})
+
+		m.resetCounters()
+		apply("UPDATE", Change{Old: storedRow(t, m, tbl, c.row(1, "a")), New: encoded(t, tbl, c.row(1, "c"))})
+		wantIDs("after UPDATE", map[int64]uint64{1: 1, 2: 2})
+		mapSpan := keyspace.RowIdMapGroupSpan(uint64(tbl.Def.ID))
+		for k := range m.puts {
+			if mapSpan.Contains([]byte(k)) {
+				t.Errorf("%s: an UPDATE that keeps the primary key writes the row_id_map entry %x", c.name, k)
+			}
+		}
+
+		apply("DELETE", Change{Old: storedRow(t, m, tbl, c.row(2, "b"))})
+		wantIDs("after DELETE", map[int64]uint64{1: 1})
+		apply("INSERT", Change{New: encoded(t, tbl, c.row(2, "d"))})
+		wantIDs("after INSERT again", map[int64]uint64{1: 1, 2: 3})
+
+		if err := TruncateTable(m, tbl); err != nil {
+			t.Fatalf("%s: TRUNCATE TABLE: %v", c.name, err)
+		}
+		wantIDs("after TRUNCATE TABLE", nil)
+		apply("INSERT", Change{New: encoded(t, tbl, c.row(1, "e"))})
+		wantIDs("after TRUNCATE TABLE and INSERT", map[int64]uint64{1: 4})
+
+		if !tbl.Def.HasTenant() {
+			continue
+		}
+		spans, err := PurgeTenantSpans([]*catalog.Table{tbl.Def}, tbl.Tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range spans {
+			m.DeleteRange(s.Start, s.End)
+		}
+		wantIDs("after PURGE TENANT", nil)
+		if len(m.counters) != 0 {
+			t.Errorf("%s: PURGE TENANT keeps the row_id_counter", c.name)
+		}
+		apply("INSERT", Change{New: encoded(t, tbl, c.row(1, "f"))})
+		wantIDs("after PURGE TENANT and INSERT", map[int64]uint64{1: 1})
+	}
+}
+
+// An INSERT into a table without bitmap indexes, after its row_id_counter
+// gave math.MaxUint64, fails with VALUE_OUT_OF_RANGE.
+func TestAnInsertAfterTheLastRowIDFails(t *testing.T) {
+	tbl := accounts(t, 20)
+	snap := &accessTestSnap{values: map[string][]byte{}, lsn: 1, taken: time.Unix(0, 0)}
+	key, err := keyspace.RowIdCounterKey(uint64(tbl.Def.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := &accessTestLeader{counters: map[string]uint64{string(key): math.MaxUint64 - 1}}
+	tx := txn.New(snap, lead, account.NewRequest(t.Context(), tenant.Key{}, account.User))
+	defer func() { _ = tx.Close() }()
+	row := func(id int64) *Row {
+		return encoded(t, tbl, []types.Value{types.Int64Value(id), types.StringValue("o"), types.Int64Value(0), types.BoolValue(true), types.Null()})
+	}
+	if err := Apply(tx, tx.Statement(0), &tbl, "VALUES", Change{New: row(1)}); err != nil {
+		t.Fatalf("INSERT with the last row ID: %v", err)
+	}
+	err = Apply(tx, tx.Statement(1), &tbl, "VALUES", Change{New: row(2)})
+	wantReason(t, "INSERT after the last row ID", err, reasons.ValueOutOfRange)
 }
 
 // TestBitmapRowIDPrefixAnd32MiBLimit verifies [0x00, uvarint(row_id)] prefixing

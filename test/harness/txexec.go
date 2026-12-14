@@ -681,9 +681,9 @@ func (b *batchRun) deleteRanges(spans []keyspace.Span, covers func(ref rowRef, r
 // truncateSpans returns the ranges of the keys that TRUNCATE TABLE of t
 // deletes for the tenant tn of the batch, or for no
 // tenant when tn is "": the rows of the tenant of a table with a tenant
-// column, with their entries, and otherwise every row, index entry, and
-// unique entry of t. It leaves out the counters of the AUTO_INCREMENT
-// columns, which a truncate keeps.
+// column, with their entries, and otherwise every row, index entry, unique
+// entry, and row ID map entry of t. It leaves out the counters of the
+// AUTO_INCREMENT columns and of the row IDs, which a truncate keeps.
 func truncateSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 	if tn == "" || !t.HasTenant() {
 		id := uint64(t.ID)
@@ -734,7 +734,8 @@ func tenantSpans(t *catalog.Table, tn string) ([]keyspace.Span, error) {
 // tn deletes on the state of the batch: the idempotency keys of the tenant,
 // and of each table whose tenant column has the tenant type of tn, in the
 // order of the object IDs of the tables, the rows of the tenant with their
-// entries, and the counters of the tenant of its AUTO_INCREMENT columns.
+// entries, and the counters of the tenant of its AUTO_INCREMENT columns and
+// of its row IDs.
 func (b *batchRun) purgeSpans(tn string) ([]keyspace.Span, error) {
 	scope := tenantKeyspace(tn).Scope()
 	typeID := tenantTypeOf(tn)

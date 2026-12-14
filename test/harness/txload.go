@@ -800,7 +800,7 @@ func createData(name string, ifNotExists bool) string {
 
 // isIndexedDataTable reports whether the load table name carries single-column
 // bitmap indexes on b and n. t0 and tn0 remain unindexed so every run verifies
-// zero row_id overhead on unindexed tables alongside multi-indexed data tables.
+// the row IDs of tables without an index alongside multi-indexed data tables.
 func isIndexedDataTable(name string) bool {
 	return name != "t0" && name != tenantTablePrefix+"0"
 }

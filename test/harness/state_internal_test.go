@@ -196,11 +196,12 @@ func linkedState(t *testing.T) (Model, *catalog.Table) {
 }
 
 // putRow puts the row of def with the values into the state m, with its unique
-// and single-column bitmap entries.
+// entries, and with its row ID entries in a table with row IDs. The row ID
+// is the first value.
 func putRow(t *testing.T, m Model, def *catalog.Table, values ...types.Value) {
 	t.Helper()
 	var rowID uint64
-	if catalog.HasBitmapIndexes(def) {
+	if catalog.HasRowIDs(def) {
 		rowID = uint64(values[0].AsInt64())
 	}
 	key, value, err := access.Table{TableRef: catalog.TableRef{Def: def}}.EncodeRowWithID(values, rowID)
@@ -215,7 +216,7 @@ func putRow(t *testing.T, m Model, def *catalog.Table, values ...types.Value) {
 	for _, k := range ukeys {
 		m.Tables[string(k)] = ""
 	}
-	if catalog.HasBitmapIndexes(def) {
+	if catalog.HasRowIDs(def) {
 		be, err := access.Table{TableRef: catalog.TableRef{Def: def}}.BitmapRowEntries(values, rowID)
 		if err != nil {
 			t.Fatal(err)
@@ -391,10 +392,12 @@ func TestCheckStateReportsALinkToNoRow(t *testing.T) {
 	stateReports(t, CheckState(m), "the link customer_link of the row", "of the table 3 names the row", "which does not exist")
 }
 
-// bitmapArrayState returns a clean Model containing an unindexed table "plain"
-// and a multi-index bitmap table "items" (with scalar INDEX (cat) and
-// Array(STRING) INDEX (tags)) holding two rows with row IDs 1 and 2.
-func bitmapArrayState(t *testing.T) (Model, *catalog.Table, *catalog.Table) {
+// bitmapArrayState returns a clean Model containing an unindexed SHARED table
+// "plain", which has no row IDs, an unindexed GLOBAL table "notes" holding
+// one row with the row ID 1, and a multi-index bitmap table "items" (with
+// scalar INDEX (cat) and Array(STRING) INDEX (tags)) holding two rows with
+// row IDs 1 and 2.
+func bitmapArrayState(t *testing.T) (Model, *catalog.Table, *catalog.Table, *catalog.Table) {
 	t.Helper()
 	m := Model{Tables: map[string]string{}}
 	putTable := func(name string, def *catalog.Table) {
@@ -420,8 +423,14 @@ func bitmapArrayState(t *testing.T) (Model, *catalog.Table, *catalog.Table) {
 	if err := plain.SetPrimaryKey("_pkey", []catalog.ColumnID{pid}); err != nil {
 		t.Fatal(err)
 	}
+	plain.Shared = true
 	putTable("plain", plain)
 	putRow(t, m, plain, types.Int64Value(1), types.Int64Value(10))
+
+	notes := plain.Clone()
+	notes.ID, notes.Shared = 12, false
+	putTable("notes", notes)
+	putRow(t, m, notes, types.Int64Value(1), types.Int64Value(10))
 
 	items := catalog.NewTable(11)
 	iid, err := items.AddColumn("id", types.Of(types.Int64))
@@ -455,11 +464,11 @@ func bitmapArrayState(t *testing.T) (Model, *catalog.Table, *catalog.Table) {
 	if vs := CheckState(m); len(vs) > 0 {
 		t.Fatalf("CheckState on clean bitmapArrayState reported %v, want none", vs)
 	}
-	return m, plain, items
+	return m, plain, notes, items
 }
 
 func TestCheckStateBitmapIndexFalsification(t *testing.T) {
-	base, plain, items := bitmapArrayState(t)
+	base, plain, notes, items := bitmapArrayState(t)
 	row1 := []types.Value{types.Int64Value(1), types.Int64Value(7), types.ArrayValue([]types.Value{types.StringValue("a"), types.StringValue("b")})}
 	be1, err := access.Table{TableRef: catalog.TableRef{Def: items}}.BitmapRowEntries(row1, 1)
 	if err != nil {
@@ -547,17 +556,17 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 		stateReports(t, CheckState(m), "no row_id_counter entry")
 	})
 
-	t.Run("unindexed table row carrying non-zero row_id tag", func(t *testing.T) {
+	t.Run("unindexed SHARED table row carrying non-zero row_id tag", func(t *testing.T) {
 		m := clone()
 		k, v, err := access.Table{TableRef: catalog.TableRef{Def: plain}}.EncodeRowWithID([]types.Value{types.Int64Value(1), types.Int64Value(10)}, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
 		m.Tables[string(k)] = string(v)
-		stateReports(t, CheckState(m), "unindexed table 10 has non-zero internal row ID 1")
+		stateReports(t, CheckState(m), "table 10, which has no row IDs, has non-zero internal row ID 1")
 	})
 
-	t.Run("unindexed table with stray row_id_counter or row_id_map", func(t *testing.T) {
+	t.Run("unindexed SHARED table with stray row_id_counter or row_id_map", func(t *testing.T) {
 		m := clone()
 		ck, err := keyspace.RowIdCounterKey(uint64(plain.ID), keyspace.NoTenant())
 		if err != nil {
@@ -568,7 +577,7 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.Tables[string(ck)] = string(val)
-		stateReports(t, CheckState(m), "unindexed table 10 has row_id_counter")
+		stateReports(t, CheckState(m), "table 10, which has no row IDs, has row_id_counter")
 
 		m2 := clone()
 		mk, err := keyspace.RowIdMapKey(uint64(plain.ID), keyspace.NoTenant(), 1)
@@ -576,7 +585,35 @@ func TestCheckStateBitmapIndexFalsification(t *testing.T) {
 			t.Fatal(err)
 		}
 		m2.Tables[string(mk)] = "pk"
-		stateReports(t, CheckState(m2), "unindexed table 10 has row_id_map")
+		stateReports(t, CheckState(m2), "table 10, which has no row IDs, has row_id_map")
+	})
+
+	t.Run("unindexed GLOBAL table row without a row_id tag", func(t *testing.T) {
+		m := clone()
+		k, v, err := access.Table{TableRef: catalog.TableRef{Def: notes}}.EncodeRow([]types.Value{types.Int64Value(1), types.Int64Value(10)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Tables[string(k)] = string(v)
+		stateReports(t, CheckState(m), "of the table 12 has no internal row ID")
+	})
+
+	t.Run("unindexed GLOBAL table without its row_id_map entry or row_id_counter", func(t *testing.T) {
+		mk, err := keyspace.RowIdMapKey(uint64(notes.ID), keyspace.NoTenant(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := clone()
+		delete(m.Tables, string(mk))
+		stateReports(t, CheckState(m), "the table 12 has no row_id_map entry")
+
+		ck, err := keyspace.RowIdCounterKey(uint64(notes.ID), keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m2 := clone()
+		delete(m2.Tables, string(ck))
+		stateReports(t, CheckState(m2), "the table 12 has live rows up to row_id 1 and no row_id_counter entry")
 	})
 
 	t.Run("leftover row_id_counter and row_id_map with no descriptor", func(t *testing.T) {

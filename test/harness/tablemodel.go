@@ -70,7 +70,8 @@ type tableRules struct {
 	links []linkRule
 	// auto are the positions of the AUTO_INCREMENT columns.
 	auto []int
-	// entries says that the table has entries: an index or a unique constraint.
+	// entries says that the table has entries: row IDs, which every table
+	// with an index has, or a unique constraint.
 	entries bool
 }
 
@@ -92,7 +93,7 @@ func (m *txModel) rulesOf(t *catalog.Table) (*tableRules, error) {
 	if r, ok := m.rules[t]; ok {
 		return r, nil
 	}
-	r := &tableRules{t: t, generated: map[int]syntax.Expr{}, defaults: map[int]syntax.Expr{}, entries: len(t.Indexes)+len(t.Uniques) > 0}
+	r := &tableRules{t: t, generated: map[int]syntax.Expr{}, defaults: map[int]syntax.Expr{}, entries: catalog.HasRowIDs(t) || len(t.Uniques) > 0}
 	for i, c := range t.Columns {
 		if c.Generated != nil {
 			e, err := syntax.ParseExpression(c.Generated.SQL)
@@ -580,7 +581,7 @@ func (b *batchRun) dropped(t *catalog.Table) bool {
 // entries, row_id_map entries, and 0x00 forward bitmap deltas for changes of
 // rows of t.
 func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
-	hasBitmap := catalog.HasBitmapIndexes(t)
+	hasRowIDs := catalog.HasRowIDs(t)
 	tbl := access.Table{Def: t}
 	// Pre-resolve old row IDs before updating b.rowIDs so multi-row PK swaps
 	// read each row's pre-statement row ID.
@@ -603,7 +604,7 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 			if err != nil {
 				return err
 			}
-			if hasBitmap {
+			if hasRowIDs {
 				if id, ok := b.rowIDs[string(pe.oldRawKey)]; ok {
 					pe.oldRowID = id
 				} else if sr, ok := b.m.rows[t.ID][string(pe.oldRawKey)]; ok {
@@ -629,7 +630,7 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		}
 		preps[i] = pe
 	}
-	if hasBitmap {
+	if hasRowIDs {
 		for i, ch := range changes {
 			pe := preps[i]
 			if ch.old != nil && (ch.new == nil || !bytes.Equal(pe.oldRawKey, pe.newRawKey)) {
@@ -660,7 +661,7 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 				b.entries[k] = true
 			}
 		}
-		if !hasBitmap {
+		if !hasRowIDs {
 			continue
 		}
 		oldRowID := pe.oldRowID

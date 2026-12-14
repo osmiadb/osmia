@@ -15,8 +15,8 @@ func TestMeasurePurgeCostKeepsTenTimesAsManyRangeDeletions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Before.RangeDeletions != 1 || c.After.RangeDeletions != harness.PurgeCostFactor {
-		t.Errorf("the measure kept %d and then %d range deletions, want 1 and then %d", c.Before.RangeDeletions, c.After.RangeDeletions, harness.PurgeCostFactor)
+	if c.Before.RangeDeletions == 0 || c.After.RangeDeletions != harness.PurgeCostFactor*c.Before.RangeDeletions {
+		t.Errorf("the measure kept %d and then %d range deletions, want some and then %d times as many", c.Before.RangeDeletions, c.After.RangeDeletions, harness.PurgeCostFactor)
 	}
 	t.Log(c)
 }

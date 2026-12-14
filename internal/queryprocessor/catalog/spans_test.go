@@ -1,0 +1,63 @@
+package catalog
+
+import (
+	"bytes"
+	"slices"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+)
+
+// Every table that is not SHARED has row IDs, with or without an index. A
+// SHARED table has row IDs only with a bitmap index.
+func TestATableHasRowIDsUnlessItIsSharedWithoutAnIndex(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		shared, tenant  bool
+		indexed         bool
+		rowIDs, bitmaps bool
+	}{
+		{name: "GLOBAL", rowIDs: true},
+		{name: "GLOBAL with an index", indexed: true, rowIDs: true, bitmaps: true},
+		{name: "TENANT KEY", tenant: true, rowIDs: true},
+		{name: "TENANT KEY with an index", tenant: true, indexed: true, rowIDs: true, bitmaps: true},
+		{name: "SHARED", shared: true},
+		{name: "SHARED with an index", shared: true, indexed: true, rowIDs: true, bitmaps: true},
+	} {
+		tbl := accounts(t, 9)
+		if c.tenant {
+			withTenant(tbl, 2, 20)
+		}
+		tbl.Shared = c.shared
+		if c.indexed {
+			if _, err := tbl.AddIndex(3); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := HasRowIDs(tbl); got != c.rowIDs {
+			t.Errorf("%s: HasRowIDs = %v, want %v", c.name, got, c.rowIDs)
+		}
+		if got := HasBitmapIndexes(tbl); got != c.bitmaps {
+			t.Errorf("%s: HasBitmapIndexes = %v, want %v", c.name, got, c.bitmaps)
+		}
+	}
+}
+
+// TRUNCATE TABLE removes the row ID map and keeps the row ID counter, so a
+// row inserted after it takes a row ID that no row had. DROP TABLE removes
+// both.
+func TestTruncateSpansKeepTheRowIDCounter(t *testing.T) {
+	contains := func(spans []keyspace.Span, s keyspace.Span) bool {
+		return slices.ContainsFunc(spans, func(x keyspace.Span) bool {
+			return bytes.Equal(x.Start, s.Start) && bytes.Equal(x.End, s.End)
+		})
+	}
+	idMap, counter := keyspace.RowIdMapGroupSpan(9), keyspace.RowIdCounterGroupSpan(9)
+	truncate, drop := TruncateSpans(9), TableSpans(9)
+	if !contains(truncate, idMap) || contains(truncate, counter) {
+		t.Errorf("TruncateSpans = %x, want the row ID map and not the row ID counter", truncate)
+	}
+	if !contains(drop, idMap) || !contains(drop, counter) {
+		t.Errorf("TableSpans = %x, want the row ID map and the row ID counter", drop)
+	}
+}

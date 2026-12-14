@@ -1575,6 +1575,7 @@ func TestMultiHopPullBackThroughZeroBitmapIntermediate(t *testing.T) {
 				},
 			},
 			{
+				Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
 				Origin:   milestones,
 				Target:   projects,
 				PKPrefix: true,
@@ -1670,6 +1671,7 @@ func TestScanPageByteAccountingAndNoLookupOnNoLimit(t *testing.T) {
 
 		opts := CrossLinkPageOptions{
 			Hop: BitmapLinkHop{
+				Link:     catalog.Link{Columns: []catalog.ColumnID{1}},
 				Origin:   milestones,
 				Target:   projects,
 				PKPrefix: true,

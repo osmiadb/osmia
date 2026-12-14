@@ -2138,7 +2138,7 @@ func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop BitmapL
 		return nil, nil
 	}
 	origin := hop.Origin
-	lay, err := origin.layout(catalog.Key{Kind: catalog.PrimaryKeyKind})
+	tenantVal, err := origin.tenantValue()
 	if err != nil {
 		return nil, err
 	}
@@ -2148,9 +2148,12 @@ func pullBackHopToPKs(tx ReverseTxn, acct, scope *account.Statement, hop BitmapL
 	spans := make([]pkSpan, 0, len(targetPKs))
 	seenSpan := map[string]struct{}{}
 	for _, pkVals := range targetPKs {
-		sp, err := lay.span(pkVals)
+		sp, ok, err := linkKeySpan(hop, tenantVal, pkVals)
 		if err != nil {
 			return nil, err
+		}
+		if !ok {
+			continue
 		}
 		sk := string(sp.Start)
 		if _, dup := seenSpan[sk]; dup {
@@ -2255,7 +2258,8 @@ func (p *lazyLinkProbe) release() {
 }
 
 // probeRowID tests whether originRowID satisfies p, optionally reusing
-// knownFirstVal when streaming hop 0's leading constituent column forward index.
+// knownFirstVal, the value of hop 0's first constituent column other than the
+// tenant column, when streaming that column's forward index.
 func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, originRowID uint64, knownFirstVal *types.Value, scannedBytes *int64) (bool, error) {
 	hop0 := p.hops[0]
 	origin := hop0.Origin
@@ -2303,9 +2307,10 @@ func (p *lazyLinkProbe) probeRowID(tx ReverseTxn, acct *account.Statement, origi
 			vals[i] = p.tenantVal
 			continue
 		}
-		if i == 0 && knownFirstVal != nil {
-			vals[0] = *knownFirstVal
-			if vals[0].IsNull() {
+		if knownFirstVal != nil {
+			vals[i] = *knownFirstVal
+			knownFirstVal = nil
+			if vals[i].IsNull() {
 				return p.isNull && !p.not, nil
 			}
 			continue

@@ -493,10 +493,14 @@ func (r *run) accessLinkHops(hops []plan.PlannedLinkHop) []access.BitmapLinkHop 
 			cols[j] = access.LinkColumnAccess{
 				ColPos:      c.ColPos,
 				IndexID:     c.Key.ID,
-				Source:      c.Source,
 				IsSolePK:    c.IsSolePK,
 				IsTenantKey: c.IsTenantKey,
 				Nullable:    c.Nullable,
+			}
+			// A nil *plan.ScanRead in a catalog.ReadSource is not a nil
+			// interface: leave Source nil for a column that needs no read.
+			if c.Source != nil {
+				cols[j].Source = c.Source
 			}
 		}
 		out[i] = access.BitmapLinkHop{
@@ -504,10 +508,12 @@ func (r *run) accessLinkHops(hops []plan.PlannedLinkHop) []access.BitmapLinkHop 
 			Origin:         r.table(h.Origin.TableRef),
 			Target:         r.table(h.Target.TableRef),
 			PKPrefix:       h.PKPrefix,
-			PKSource:       h.PKSource,
 			Cols:           cols,
 			TargetPKSource: h.TargetPKSource,
 			Nullable:       h.Nullable,
+		}
+		if h.PKSource != nil {
+			out[i].PKSource = h.PKSource
 		}
 	}
 	return out

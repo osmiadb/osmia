@@ -1,7 +1,9 @@
 package queryprocessor
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -190,4 +192,79 @@ func TestTheCheckOfAnEnforcedLinkReadsTheTenantOfTheRemovedRow(t *testing.T) {
 	}
 	must(acme, "DELETE FROM uses")
 	must(acme, "DELETE FROM codes WHERE code = CAST('acme' AS tk_string)")
+}
+
+// A condition across an ENFORCED link of a TENANT KEY table selects the rows
+// that point to the matching target rows, in a read-write transaction and in
+// a read-only query. The table reads the INDEX of the other column of the
+// link when the condition matches more than 1024 target rows. Across two
+// links, a middle table without an INDEX finds its rows by its primary key
+// when the condition matches few target rows, and drops a target row whose key has another value than the tenant where
+// the TENANT KEY column of the link points.
+func TestAConditionAcrossAnEnforcedLinkOfTheTenantKeyColumnSelectsTheRowsOfTheTenant(t *testing.T) {
+	l := startLeader(t, newEnv(t, true))
+	batch(t, l,
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE projects (tn tk_string, id INT64, value_col INT64, PRIMARY KEY (tn, id), INDEX (value_col)) TENANT KEY (tn)"),
+		step("CREATE TABLE jobs (tn tk_string, id INT64, pid INT64, PRIMARY KEY (id), INDEX (pid), LINK project (tn, pid) TO projects ENFORCED) TENANT KEY (tn)"),
+		step("CREATE TABLE plain_steps (tn tk_string, pid INT64, id INT64, PRIMARY KEY (pid, id), LINK project (tn, pid) TO projects ENFORCED) TENANT KEY (tn)"),
+		step("CREATE TABLE logs (tn tk_string, id INT64, spid INT64, sid INT64, PRIMARY KEY (id), INDEX (spid), INDEX (sid), LINK step (spid, sid) TO plain_steps ENFORCED) TENANT KEY (tn)"),
+		step("CREATE TABLE boards (tn tk_string, owner tk_string, id INT64, value_col INT64, PRIMARY KEY (owner, id), INDEX (value_col)) TENANT KEY (tn)"),
+		step("CREATE TABLE plain_cards (tn tk_string, bid INT64, id INT64, PRIMARY KEY (bid, id), LINK board (tn, bid) TO boards ENFORCED) TENANT KEY (tn)"),
+		step("CREATE TABLE card_logs (tn tk_string, id INT64, cbid INT64, cid INT64, PRIMARY KEY (id), INDEX (cbid), INDEX (cid), LINK card (cbid, cid) TO plain_cards ENFORCED) TENANT KEY (tn)"),
+	)
+	acme, err := tkString(l, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(sql string) {
+		t.Helper()
+		if _, err := executeTx(l, t.Context(), acme, []Step{step(sql)}, nil, nil); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	const many = 1100
+	for lo := 1; lo <= many; lo += 100 {
+		var vals []string
+		for id := lo; id < lo+100 && id <= many; id++ {
+			vals = append(vals, fmt.Sprintf("(%d, 30)", id))
+		}
+		must("INSERT INTO projects (id, value_col) VALUES " + strings.Join(vals, ", "))
+	}
+	must(fmt.Sprintf("INSERT INTO projects (id, value_col) VALUES (%d, 10)", many+1))
+	must(fmt.Sprintf("INSERT INTO jobs (id, pid) VALUES (1, 1), (2, 1), (3, %d), (4, %d)", many, many+1))
+	must(fmt.Sprintf("INSERT INTO plain_steps (pid, id) VALUES (1, 1), (1, 2), (%d, 3)", many+1))
+	must(fmt.Sprintf("INSERT INTO logs (id, spid, sid) VALUES (1, 1, 1), (2, 1, 2), (3, %d, 3)", many+1))
+	must("INSERT INTO boards (owner, id, value_col) VALUES (CAST('acme' AS tk_string), 1, 30), (CAST('acme' AS tk_string), 2, 10), (CAST('other' AS tk_string), 2, 30)")
+	must("INSERT INTO plain_cards (bid, id) VALUES (1, 1), (2, 2)")
+	must("INSERT INTO card_logs (id, cbid, cid) VALUES (1, 1, 1), (2, 2, 2)")
+
+	ids := func(rows [][]types.Value) []int64 {
+		var out []int64
+		for _, r := range rows {
+			out = append(out, r[0].AsInt64())
+		}
+		slices.Sort(out)
+		return out
+	}
+	for _, c := range []struct {
+		sql  string
+		want []int64
+	}{
+		{"SELECT j.id FROM jobs AS j WHERE j.project.value_col = 30", []int64{1, 2, 3}},
+		{"SELECT j.id FROM jobs AS j WHERE j.project.value_col = 10", []int64{4}},
+		{"SELECT l.id FROM logs AS l WHERE l.step.project.value_col = 30", []int64{1, 2}},
+		{"SELECT l.id FROM logs AS l WHERE l.step.project.value_col = 10", []int64{3}},
+		{"SELECT l.id FROM card_logs AS l WHERE l.card.board.value_col = 30", []int64{1}},
+	} {
+		res, err := executeTx(l, t.Context(), acme, []Step{step(c.sql)}, nil, nil)
+		if err != nil {
+			t.Errorf("%s in a read-write transaction: %v", c.sql, err)
+		} else if got := ids(res[0].Rows); !slices.Equal(got, c.want) {
+			t.Errorf("%s in a read-write transaction = %v, want %v", c.sql, got, c.want)
+		}
+		if got := ids(query1(t, l, acme, c.sql).Rows); !slices.Equal(got, c.want) {
+			t.Errorf("%s in a query = %v, want %v", c.sql, got, c.want)
+		}
+	}
 }

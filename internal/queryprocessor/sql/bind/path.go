@@ -194,8 +194,11 @@ func (b *binder) startLink(defScope *scope, lvl int, rel *relation, lnk *catalog
 			return nil, err
 		}
 	}
-	if rel.table != nil {
+	switch {
+	case rel.table != nil:
 		b.recordUsedLink(rel.table.ID, lnk.ID, rel.schema+"."+rel.object, lnk.Name)
+	case rel.events != nil:
+		b.recordUsedLink(rel.eventsID, lnk.ID, rel.eventsName, lnk.Name)
 	}
 	keys := make([]*Expr, len(lnk.Columns))
 	colPos := make([]int, len(lnk.Columns))

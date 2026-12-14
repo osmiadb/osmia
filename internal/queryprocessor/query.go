@@ -704,6 +704,10 @@ func (q *queryRead) DeferDDLCheck(func(catalog.Reader) error) {}
 func (q *queryRead) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 
+// UseEventColumns records nothing, as UseColumns.
+func (q *queryRead) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
+}
+
 // UseStream records nothing, because a query does not commit.
 func (q *queryRead) UseStream(catalog.ObjectID, string, string) {}
 

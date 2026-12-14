@@ -40,6 +40,11 @@ type Stream struct {
 	// As is the name by which the statement reads the events: the alias
 	// that AS gives in FROM, or Object.
 	As string
+	// Reads holds the columns of the events that the statement reads, by
+	// their positions in Events.Columns: in a read of the events, in
+	// RETURNING, and in the expressions of the generated columns and the
+	// CHECK constraints of an EMIT.
+	Reads *ColumnSet
 }
 
 func (*Stream) source() {}
@@ -232,7 +237,7 @@ func (b *binder) useEvents(name *syntax.ObjectName, notFoundType string, kinds .
 	if err := b.checkEventsAccess(ref); err != nil {
 		return Stream{}, err
 	}
-	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name}, nil
+	return Stream{StreamRef: ref, Schema: nsName, Object: name.Name.Name, As: name.Name.Name, Reads: newColumnSet(len(events.Columns))}, nil
 }
 
 // checkEventsAccess fails with INVALID_REQUEST when the request is out of
@@ -292,7 +297,7 @@ func eventColumns(system []catalog.StreamColumn, e *catalog.EventSchema) []Colum
 // alone, and with qualified also with its namespace.
 func eventRelation(s Stream, system []catalog.StreamColumn, qualified bool, alias *syntax.Ident) *relation {
 	e := s.Events
-	r := &relation{name: s.Object, columns: eventColumns(system, e), schema: s.Schema, object: s.Object, events: e, eventBase: len(system)}
+	r := &relation{name: s.Object, columns: eventColumns(system, e), reads: s.Reads, schema: s.Schema, object: s.Object, events: e, eventBase: len(system), eventsID: s.ID, eventsName: s.Schema + "." + s.Object}
 	if len(e.Links) > 0 {
 		r.links = make(map[string]*catalog.Link, len(e.Links))
 		for i := range e.Links {
@@ -523,7 +528,7 @@ func (b *binder) bindEmit(s *syntax.Emit) (Statement, error) {
 		return nil, err
 	}
 	out := &Emit{Stream: st, HasOrderingKey: s.OrderingKey != nil, HasHeaders: s.Headers != nil}
-	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name, Tenant: st.Tenant}, Schema: st.Schema, Object: st.Object, As: st.Object}
+	t := Table{TableRef: catalog.TableRef{Def: EventTable(st.ID, *st.Events), Name: st.Name, Tenant: st.Tenant}, Schema: st.Schema, Object: st.Object, As: st.Object, Reads: st.Reads}
 	if t.Checks, err = b.rowChecks(t); err != nil {
 		return nil, err
 	}

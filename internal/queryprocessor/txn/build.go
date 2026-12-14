@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -53,6 +54,12 @@ import (
 // again. A dropped column whose DEFAULT or expression alone a statement
 // used is no conflict: after the drop, the statement writes no value of
 // the column, and neither does the commit.
+//
+// The columns and the LINKs of the events of a Stream or a Queue follow the
+// same rules as those of a table: a statement uses the columns of the
+// events that it reads, writes, or computes, and the LINKs of the events
+// that it follows. The events that a transaction emitted are no rows: the
+// commit builds them again with the operations on the Streams.
 //
 // A transaction that wrote nothing but the record of its idempotency key
 // completes on its snapshot, as a transaction that wrote nothing does: its
@@ -104,6 +111,14 @@ type Builder interface {
 	// the truncation checked, does not have, and that a commit checks only
 	// with reads.
 	Truncation(old, def *catalog.Table) error
+	// Event returns the event e of the Stream or the Queue s, whose typed
+	// columns the definition old of its events built, built again with the
+	// definition s.Events: the event has the value of each column of
+	// s.Events, and no value of a column that s.Events does not have. It
+	// fails with ErrNewRule when s.Events has a CHECK constraint that old
+	// does not have, and with SIZE_LIMIT_EXCEEDED when the event grows over
+	// the limit of an event.
+	Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error)
 }
 
 // ErrNewRule is the failure of Builder.Rows for a definition with a rule on
@@ -112,22 +127,28 @@ type Builder interface {
 var ErrNewRule = errors.New("the definition of the table at the commit has a rule on the writes of the transaction that the definition at its snapshot does not have, and the commit checks it only with reads")
 
 // DefinitionChanged is the failure of BuildAgain when a change of the
-// definition of a table after the snapshot conflicts with the transaction.
-// Read names the definition of the table, with the statement whose use of
-// the table the change breaks.
+// definition of an object after the snapshot conflicts with the
+// transaction: a table, a Stream, a Queue, a type, or a link. Read names the
+// definition of the object, with the statement whose use of the object the
+// change breaks.
 type DefinitionChanged struct {
 	Read Conflicted
 }
 
 func (e DefinitionChanged) Error() string {
 	n := e.Read.Name
+	kind := "table"
 	switch n.ObjectType {
 	case catalog.ObjectNominalType:
-		return fmt.Sprintf("the definition of the type %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
+		kind = "type"
 	case catalog.ObjectLink:
-		return fmt.Sprintf("the definition of the link %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
+		kind = "link"
+	case catalog.ObjectStream:
+		kind = "stream"
+	case catalog.ObjectQueue:
+		kind = "queue"
 	}
-	return fmt.Sprintf("the definition of the table %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", n.Schema, n.Object)
+	return fmt.Sprintf("the definition of the %s %s.%s changed after the snapshot of the transaction in a way that its commit cannot follow without reads", kind, n.Schema, n.Object)
 }
 
 // ColumnUse is the use of the columns of one table by a statement, by
@@ -230,40 +251,58 @@ func sameExpression(a, b *catalog.Expression) bool {
 // the commit after a drop of one fails with OBJECT_NOT_FOUND, which names
 // the column, as the statement would, and t does not run again.
 func (t *Tx) UseColumns(def *catalog.Table, schema, object string, use ColumnUse) {
-	t.useParts(def, byName, slices.Concat(use.Read, use.Written))
-	t.useParts(def, byDefault, use.Defaults)
-	t.useParts(def, byGenerated, use.Generated)
+	t.useColumns(def.ID, def.Columns, schema+"."+object, use)
+}
+
+// UseEventColumns records that the statement that runs uses the columns of
+// events, the events of the Stream or the Queue id, whose namespace has the
+// name schema, and which has the name object, as use says, as UseColumns
+// does for a table. The statement also uses the definition of the object,
+// as UseStream or UseQueue records it. The columns that t wrote by their
+// names are a condition of the commit when t wrote events of the object,
+// as the condition that the object still exists.
+func (t *Tx) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use ColumnUse) {
+	t.useColumns(id, events.Columns, schema+"."+object, use)
+}
+
+// useColumns records the use of the columns cols of the object id, whose
+// name with its namespace is name, as UseColumns says.
+func (t *Tx) useColumns(id catalog.ObjectID, cols []catalog.Column, name string, use ColumnUse) {
+	t.useParts(id, cols, byName, slices.Concat(use.Read, use.Written))
+	t.useParts(id, cols, byDefault, use.Defaults)
+	t.useParts(id, cols, byGenerated, use.Generated)
 	if len(use.Written) == 0 {
 		return
 	}
 	if t.written == nil {
 		t.written = map[catalog.ObjectID]*columnsWritten{}
 	}
-	w, ok := t.written[def.ID]
+	w, ok := t.written[id]
 	if !ok {
-		w = &columnsWritten{table: schema + "." + object}
-		t.written[def.ID] = w
+		w = &columnsWritten{object: name}
+		t.written[id] = w
 	}
 	for _, c := range use.Written {
-		pos, found := def.ColumnIndex(c)
+		pos, found := columnIndex(cols, c)
 		if !found || slices.Contains(w.columns, c) {
 			continue
 		}
 		w.columns = append(w.columns, c)
-		w.names = append(w.names, def.Columns[pos].Name)
+		w.names = append(w.names, cols[pos].Name)
 	}
 }
 
-// useParts records the use of the part p of each column of the table def
-// whose ID is in ids by the statement that runs. t keeps each part of a
-// column once, with the first statement that used it.
-func (t *Tx) useParts(def *catalog.Table, p part, ids []catalog.ColumnID) {
+// useParts records the use of the part p of each column of cols, the
+// columns of the object id, whose ID is in ids by the statement that runs.
+// t keeps each part of a column once, with the first statement that used
+// it.
+func (t *Tx) useParts(id catalog.ObjectID, cols []catalog.Column, p part, ids []catalog.ColumnID) {
 	for _, c := range ids {
-		k := usedPart{table: def.ID, column: c, part: p}
+		k := usedPart{table: id, column: c, part: p}
 		if _, ok := t.usedParts[k]; ok {
 			continue
 		}
-		pos, found := def.ColumnIndex(c)
+		pos, found := columnIndex(cols, c)
 		if !found {
 			continue
 		}
@@ -271,51 +310,88 @@ func (t *Tx) useParts(def *catalog.Table, p part, ids []catalog.ColumnID) {
 			t.usedParts = map[usedPart]struct{}{}
 		}
 		t.usedParts[k] = struct{}{}
-		t.columnUses = append(t.columnUses, columnUse{step: t.step, table: def.ID, column: def.Columns[pos], part: p})
+		t.columnUses = append(t.columnUses, columnUse{step: t.step, table: id, column: cols[pos], part: p})
 	}
 }
 
-// WriteCondition is the condition of the commit of a transaction that wrote
-// rows of the table Table: that the table still exists.
-type WriteCondition interface {
-	Precondition
-	Table() catalog.ObjectID
+// columnIndex returns the position of the column id in cols. found is false
+// when cols has no such column.
+func columnIndex(cols []catalog.Column, id catalog.ColumnID) (pos int, found bool) {
+	pos = slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == id })
+	return pos, pos >= 0
 }
 
-// columnsWritten is the columns of a table that the statements of a
-// transaction wrote, with their names at the snapshot.
+// columnsOf returns the columns of d, the definition of a table, a Stream,
+// or a Queue. ok is false for another object.
+func columnsOf(d catalog.Descriptor) (cols []catalog.Column, ok bool) {
+	switch d := d.(type) {
+	case *catalog.Table:
+		return d.Columns, true
+	case *catalog.Stream:
+		return d.Schema.Columns, true
+	case *catalog.Queue:
+		return d.Schema.Columns, true
+	}
+	return nil, false
+}
+
+// hasLink reports whether d, the definition of a table, a Stream, or a
+// Queue, has the LINK id. It is false for another object.
+func hasLink(d catalog.Descriptor, id catalog.LinkID) bool {
+	var links []catalog.Link
+	switch d := d.(type) {
+	case *catalog.Table:
+		links = d.Links
+	case *catalog.Stream:
+		links = d.Schema.Links
+	case *catalog.Queue:
+		links = d.Schema.Links
+	}
+	return slices.ContainsFunc(links, func(l catalog.Link) bool { return l.ID == id })
+}
+
+// WriteCondition is the condition of the commit of a transaction that wrote
+// rows of the table Object, or events of the Stream or the Queue Object:
+// that the object still exists.
+type WriteCondition interface {
+	Precondition
+	Object() catalog.ObjectID
+}
+
+// columnsWritten is the columns of a table, a Stream, or a Queue that the
+// statements of a transaction wrote, with their names at the snapshot.
 type columnsWritten struct {
-	// table is the name of the table with its namespace.
-	table   string
+	// object is the name of the object with its namespace.
+	object  string
 	columns []catalog.ColumnID
 	names   []string
 }
 
 // withColumns is a WriteCondition that also requires the columns that the
-// transaction wrote of its table.
+// transaction wrote of its object.
 type withColumns struct {
 	WriteCondition
 	written *columnsWritten
 }
 
-// Check returns the error of the condition of the table, and else
-// OBJECT_NOT_FOUND for the first column that the definition of the table in
-// state does not have.
+// Check returns the error of the condition of the object, and else
+// OBJECT_NOT_FOUND for the first column that the definition of the object
+// in state does not have.
 func (c withColumns) Check(state State) error {
 	if err := c.WriteCondition.Check(state); err != nil {
 		return err
 	}
-	d, found, err := catalog.Get(state.Get).Descriptor(c.Table())
+	d, found, err := catalog.Get(state.Get).Descriptor(c.Object())
 	if err != nil {
 		return err
 	}
-	def, ok := d.(*catalog.Table)
+	cols, ok := columnsOf(d)
 	if !found || !ok {
 		return nil
 	}
 	for i, id := range c.written.columns {
-		if _, has := def.ColumnIndex(id); !has {
-			return catalog.NotFound(catalog.ObjectColumn, c.written.table+"."+c.written.names[i])
+		if _, has := columnIndex(cols, id); !has {
+			return catalog.NotFound(catalog.ObjectColumn, c.written.object+"."+c.written.names[i])
 		}
 	}
 	return nil
@@ -345,10 +421,11 @@ const defectUsedPartKept = "used_column_part_kept"
 
 // changedUse returns the conflict of the first use of a column by a
 // statement of t that the catalog c breaks, and false when c breaks none: a
-// column that a statement read or wrote by its name and that c does not
-// have, or a column whose definition in c changed a part that a statement
-// used, as columnUse.changed says. A table that c does not have is the drop
-// of the table, which conflicts on its definition.
+// column of a table, a Stream, or a Queue that a statement read or wrote by
+// its name and that c does not have, or a column whose definition in c
+// changed a part that a statement used, as columnUse.changed says. An
+// object that c does not have is the drop of the object, which conflicts on
+// its definition.
 func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
 	kept := testport.Enabled && testport.Defect(defectUsedPartKept)
 	for _, u := range t.columnUses {
@@ -356,29 +433,31 @@ func (t *Tx) changedUse(c catalog.Reader) (Conflicted, bool, error) {
 		if err != nil {
 			return Conflicted{}, false, err
 		}
-		def, ok := d.(*catalog.Table)
+		cols, ok := columnsOf(d)
 		if !found || !ok {
 			continue
 		}
-		pos, has := def.ColumnIndex(u.column.ID)
+		pos, has := columnIndex(cols, u.column.ID)
 		if !has && u.part != byName {
 			continue
 		}
-		if !has || !kept && u.changed(def.Columns[pos]) {
+		if !has || !kept && u.changed(cols[pos]) {
 			return t.definitionRead(u.table, u.step), true, nil
 		}
 	}
 	return Conflicted{}, false, nil
 }
 
-// usedLink identifies one table-level LINK used by a transaction.
+// usedLink identifies one LINK of a table, a Stream, or a Queue used by a
+// transaction.
 type usedLink struct {
 	table catalog.ObjectID
 	link  catalog.LinkID
 }
 
-// linkUse records the first statement that traversed or checked a table-level
-// LINK.
+// linkUse records the first statement that traversed or checked a LINK of a
+// table, a Stream, or a Queue. table is the object of the LINK, and
+// tableName its name with its namespace.
 type linkUse struct {
 	step      int
 	table     catalog.ObjectID
@@ -394,25 +473,16 @@ func (lu linkUse) readName() catalog.ReadName {
 	return catalog.ReadName{Definition: true, ObjectType: catalog.ObjectLink, Schema: schema, Object: table + "." + lu.linkName}
 }
 
-// changedLinks returns the conflict of the first table-level LINK used by a
-// statement of t that no longer exists in catalog c, and false when every used
-// link still exists.
+// changedLinks returns the conflict of the first LINK of a table, a Stream,
+// or a Queue used by a statement of t that no longer exists in catalog c, and
+// false when every used link still exists.
 func (t *Tx) changedLinks(c catalog.Reader) (Conflicted, bool, error) {
 	for _, lu := range t.linkUses {
 		d, found, err := c.Descriptor(lu.table)
 		if err != nil {
 			return Conflicted{}, false, err
 		}
-		def, ok := d.(*catalog.Table)
-		if !found || !ok {
-			return Conflicted{
-				Step:   lu.step,
-				InStep: lu.step >= 0,
-				Named:  true,
-				Name:   lu.readName(),
-			}, true, nil
-		}
-		if _, has := def.LinkByID(lu.link); !has {
+		if !found || !hasLink(d, lu.link) {
 			return Conflicted{
 				Step:   lu.step,
 				InStep: lu.step >= 0,
@@ -545,7 +615,7 @@ func (t *Tx) buildRows(c catalog.Reader, before func([]byte) ([]byte, bool, erro
 const sceneRowsBuiltAgain = "alter_rows_built_again"
 
 // sameDefinition reports whether a and b are the same definition.
-func sameDefinition(a, b *catalog.Table) (bool, error) {
+func sameDefinition(a, b catalog.Descriptor) (bool, error) {
 	if a == b {
 		return true, nil
 	}

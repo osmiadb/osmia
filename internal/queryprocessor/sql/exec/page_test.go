@@ -198,6 +198,8 @@ func (m *pageTestTxn) UseTable(catalog.ObjectID, string, string)                
 func (m *pageTestTxn) UseType(catalog.ObjectID, string, string)                 {}
 func (m *pageTestTxn) UseLink(catalog.ObjectID, catalog.LinkID, string, string) {}
 func (m *pageTestTxn) DeferDDLCheck(func(catalog.Reader) error)                 {}
+func (m *pageTestTxn) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
+}
 func (m *pageTestTxn) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (m *pageTestTxn) DeleteRanges(txn.Ranges) error   { return nil }

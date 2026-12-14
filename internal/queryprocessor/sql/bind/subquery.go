@@ -119,11 +119,12 @@ type UsedType struct {
 	Name   string
 }
 
-// UsedLink is a table-level LINK traversed by a statement.
+// UsedLink is a LINK of a table, a Stream, or a Queue traversed by a
+// statement. TableID is the object of the LINK.
 type UsedLink struct {
 	TableID catalog.ObjectID
 	LinkID  catalog.LinkID
-	// Table is the name of the table of the link, with its namespace.
+	// Table is the name of the object of the link, with its namespace.
 	Table    string
 	LinkName string
 }

@@ -157,7 +157,7 @@ func TestANameIsTakenAsTheTransactionSeesIt(t *testing.T) {
 	if err := tx.Recount(); err != nil {
 		t.Error(err)
 	}
-	ops, err := tx.buildStreamOps(tx.snapshot, catalog.Get(tx.snapshot.Get))
+	ops, err := tx.buildStreamOps(tx.snapshot, catalog.Get(tx.snapshot.Get), nil)
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.ObjectNotFound {
 		t.Fatalf("the operations of events of a Stream that the catalog does not have = %v, %v, want OBJECT_NOT_FOUND", ops, err)
 	}
@@ -179,7 +179,7 @@ func TestTheCancelsOfATransaction(t *testing.T) {
 	if err := tx.Recount(); err != nil {
 		t.Error(err)
 	}
-	ops, err := tx.buildStreamOps(tx.snapshot, catalog.Get(tx.snapshot.Get))
+	ops, err := tx.buildStreamOps(tx.snapshot, catalog.Get(tx.snapshot.Get), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -468,8 +468,9 @@ func (b *binder) recordUsedType(id catalog.ObjectID, schema, name string) {
 	b.usedTypes = append(b.usedTypes, UsedType{ID: id, Schema: schema, Name: name})
 }
 
-// recordUsedLink records a table-level LINK traversed by the statement so
-// execution marks it via tx.UseLink for concurrent DROP LINK conflict checks.
+// recordUsedLink records a LINK of a table, a Stream, or a Queue traversed by
+// the statement so execution marks it via tx.UseLink for concurrent DROP
+// LINK conflict checks.
 func (b *binder) recordUsedLink(tableID catalog.ObjectID, linkID catalog.LinkID, table, linkName string) {
 	if tableID == 0 || linkID == 0 {
 		return

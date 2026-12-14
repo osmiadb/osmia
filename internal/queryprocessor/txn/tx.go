@@ -434,8 +434,8 @@ func markSize(m commitrequest.Mark) int {
 
 // Preconditions returns the conditions that the commit of t requires, in the
 // order of the statements that added them. The condition that a table that
-// t wrote rows of still exists also requires the columns that t wrote of
-// it, as UseColumns says. The request of the commit checks the conditions on
+// t wrote rows of, or a Stream or a Queue that t wrote events of, still
+// exists also requires the columns that t wrote of it, as UseColumns says. The request of the commit checks the conditions on
 // the snapshot, which has those columns, so it checks the existence alone.
 func (t *Tx) Preconditions() []Required {
 	if len(t.written) == 0 {
@@ -444,7 +444,7 @@ func (t *Tx) Preconditions() []Required {
 	out := slices.Clone(t.preconditions)
 	for i, r := range out {
 		if c, ok := r.Precondition.(WriteCondition); ok {
-			if w, ok := t.written[c.Table()]; ok {
+			if w, ok := t.written[c.Object()]; ok {
 				out[i].Precondition = withColumns{WriteCondition: c, written: w}
 			}
 		}
@@ -1174,9 +1174,9 @@ func (t *Tx) UseType(id catalog.ObjectID, schema, object string) {
 	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectNominalType, Schema: schema, Object: object})
 }
 
-// UseLink records that a statement of t traversed or checked the table-level
-// LINK link on table table, whose name with its namespace is tableName and link name
-// is linkName. When t wrote and a commit after the snapshot dropped the link,
+// UseLink records that a statement of t traversed or checked the LINK link
+// of table, a table, a Stream, or a Queue, whose name with its namespace is
+// tableName and link name is linkName. When t wrote and a commit after the snapshot dropped the link,
 // BuildAgain conflicts naming the link (objectType="LINK",
 // objectName="<tableName>.<linkName>", with the namespace of the table).
 func (t *Tx) UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string) {

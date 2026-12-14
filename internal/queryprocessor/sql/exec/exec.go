@@ -101,9 +101,9 @@ type Txn interface {
 	// UseType records that a statement used the nominal type id, whose
 	// namespace and name are schema and object.
 	UseType(id catalog.ObjectID, schema, object string)
-	// UseLink records that a statement traversed or checked the table-level
-	// LINK link on table table, whose name with its namespace is tableName,
-	// and whose link name is linkName.
+	// UseLink records that a statement traversed or checked the LINK link of
+	// table, a table, a Stream, or a Queue, whose name with its namespace is
+	// tableName, and whose link name is linkName.
 	UseLink(table catalog.ObjectID, link catalog.LinkID, tableName, linkName string)
 	// DeferDDLCheck registers fn to run at the end of a DDL transaction
 	// against the transaction's final catalog view before committing.
@@ -116,6 +116,10 @@ type Txn interface {
 	// read such a column, or used a part of the definition of a column that
 	// such a transaction changed, conflicts on the definition of the table.
 	UseColumns(def *catalog.Table, schema, object string, use txn.ColumnUse)
+	// UseEventColumns records that a statement used the columns of events,
+	// the events of the Stream or the Queue id, whose namespace and name
+	// are schema and object, as use says, as UseColumns does for a table.
+	UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse)
 	// DeleteRanges removes the ranges that r builds in the catalog of the
 	// transaction. The commit builds them again in the catalog of the
 	// commit when the catalog changed after the snapshot.
@@ -361,30 +365,35 @@ func transactionTime(tx Txn) time.Time {
 }
 
 // useTables records that the statement of the plan p uses the definition of
-// each table and of each Stream that it scans, and of each table that a
-// path of it reads. It records the columns of each of those tables that the
-// statement reads, and of the table of an INSERT, which RETURNING reads,
-// with the columns that the expressions of the generated columns read, and
-// the columns that an INSERT or an UPDATE writes: the columns that the
-// statement names, whose drop makes the statement fail with
-// OBJECT_NOT_FOUND in the order of the commits. It also records the columns
-// whose DEFAULT an INSERT uses, the columns that it leaves out, and the
-// generated columns whose expressions an INSERT or an UPDATE computes.
+// each table, each Stream, each Queue, and each DLQ that it scans, and of
+// each table that a path of it reads. It records the columns of each of
+// those tables and events that the statement reads, and of the table of an
+// INSERT and the events of an EMIT, which RETURNING reads, with the columns
+// that the expressions of the generated columns read, and the columns that
+// an INSERT, an UPDATE, or an EMIT writes: the columns that the statement
+// names, whose drop makes the statement fail with OBJECT_NOT_FOUND in the
+// order of the commits. It also records the columns whose DEFAULT an INSERT
+// or an EMIT uses, the columns that it leaves out, and the generated
+// columns whose expressions an INSERT, an UPDATE, or an EMIT computes.
 func useTables(tx Txn, p plan.Plan) {
 	for _, s := range plan.Scans(p) {
 		tx.UseTable(s.Table.Def.ID, s.Table.Schema, s.Table.Object)
 		read := readColumns(s.Table)
 		tx.UseColumns(s.Table.Def, s.Table.Schema, s.Table.Object, txn.ColumnUse{Read: read})
-		useColumnNominalTypes(tx, s.Table.Def, read)
+		useColumnNominalTypes(tx, s.Table.Def.Columns, read)
 	}
 	for _, s := range plan.StreamScans(p) {
 		useEvents(tx, s.Stream)
+		useEventColumns(tx, s.Stream.ID, s.Stream.Events, s.Stream.Schema, s.Stream.Object, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
+	}
+	for _, d := range plan.DeadLetterScans(p) {
+		useDeadLetterColumns(tx, &d.Source)
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
 		read := readColumns(path.Target)
 		tx.UseColumns(path.Target.Def, path.Target.Schema, path.Target.Object, txn.ColumnUse{Read: read})
-		useColumnNominalTypes(tx, path.Target.Def, read)
+		useColumnNominalTypes(tx, path.Target.Def.Columns, read)
 	}
 	for _, ut := range plan.UsedTypes(p) {
 		tx.UseType(ut.ID, ut.Schema, ut.Name)
@@ -406,10 +415,7 @@ func useTables(tx Txn, p plan.Plan) {
 			Generated: generatedIDs(def, p.Generated),
 		}
 		tx.UseColumns(def, p.Table.Schema, p.Table.Object, use)
-		useColumnNominalTypes(tx, def, use.Read)
-		useColumnNominalTypes(tx, def, use.Written)
-		useColumnNominalTypes(tx, def, use.Generated)
-		useDefaultNominalTypes(tx, def, use.Defaults)
+		useColumnsUseNominalTypes(tx, def.Columns, use)
 		if p.Table.Links != nil {
 			for i := range p.Table.Links.TableTargets {
 				l := p.Table.Links.TableTargets[i].Link
@@ -421,8 +427,8 @@ func useTables(tx Txn, p plan.Plan) {
 		written := columnIDs(def, p.Targets)
 		generated := generatedIDs(def, p.Generated)
 		tx.UseColumns(def, p.Scan.Table.Schema, p.Scan.Table.Object, txn.ColumnUse{Written: written, Generated: generated})
-		useColumnNominalTypes(tx, def, written)
-		useColumnNominalTypes(tx, def, generated)
+		useColumnNominalTypes(tx, def.Columns, written)
+		useColumnNominalTypes(tx, def.Columns, generated)
 		if p.Scan.Table.Links != nil {
 			for i := range p.Scan.Table.Links.TableTargets {
 				target := &p.Scan.Table.Links.TableTargets[i]
@@ -445,6 +451,18 @@ func useTables(tx Txn, p plan.Plan) {
 				tx.UseLink(in.Def.ID, in.Link.ID, in.Name, in.Link.Name)
 			}
 		}
+	case *plan.Emit:
+		s, def := p.Stream, p.Table.Def
+		useEventColumns(tx, s.ID, s.Events, s.Schema, s.Object, txn.ColumnUse{
+			Read:      readEventColumns(s.Events, s.Reads),
+			Written:   columnIDs(def, p.Targets),
+			Defaults:  leftOut(def, p.Targets),
+			Generated: generatedIDs(def, p.Generated),
+		})
+	case *plan.RedriveConsumer:
+		useDeadLetterColumns(tx, &p.Source)
+	case *plan.DeleteDeadLetters:
+		useDeadLetterColumns(tx, &p.Source)
 	case *plan.CreateTable:
 		useTableNominalTypes(tx, p.Def)
 	case *plan.AlterTable:
@@ -468,20 +486,51 @@ func useColumnsNominalTypes(tx Txn, cols []catalog.Column) {
 	}
 }
 
-func useColumnNominalTypes(tx Txn, def *catalog.Table, ids []catalog.ColumnID) {
-	for _, id := range ids {
-		if pos, found := def.ColumnIndex(id); found {
-			useTypeNominal(tx, def.Columns[pos].Type)
+// useEventColumns records that the statement uses the columns of events,
+// the events of the Stream or the Queue id, as use says, with the nominal
+// types of those columns.
+func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
+	tx.UseEventColumns(id, events, schema, object, use)
+	useColumnsUseNominalTypes(tx, events.Columns, use)
+}
+
+// useDeadLetterColumns records that the statement uses the definition of
+// the object of the events of the DLQ d, the Stream of its Consumer or its
+// Queue, and the columns of the events that it reads.
+func useDeadLetterColumns(tx Txn, d *bind.DeadLetters) {
+	if d.Kind == catalog.KindQueue {
+		tx.UseQueue(d.Stream, d.EventsSchema, d.EventsObject)
+	} else {
+		tx.UseStream(d.Stream, d.EventsSchema, d.EventsObject)
+	}
+	useEventColumns(tx, d.Stream, d.Events, d.EventsSchema, d.EventsObject, txn.ColumnUse{Read: readEventColumns(d.Events, d.Reads)})
+}
+
+// useColumnsUseNominalTypes records the nominal types of the columns of
+// cols that use reads, writes, or computes, and of the columns whose
+// DEFAULT it uses that have one.
+func useColumnsUseNominalTypes(tx Txn, cols []catalog.Column, use txn.ColumnUse) {
+	useColumnNominalTypes(tx, cols, use.Read)
+	useColumnNominalTypes(tx, cols, use.Written)
+	useColumnNominalTypes(tx, cols, use.Generated)
+	for _, id := range use.Defaults {
+		if pos := columnPos(cols, id); pos >= 0 && cols[pos].Default != nil {
+			useTypeNominal(tx, cols[pos].Type)
 		}
 	}
 }
 
-func useDefaultNominalTypes(tx Txn, def *catalog.Table, ids []catalog.ColumnID) {
+func useColumnNominalTypes(tx Txn, cols []catalog.Column, ids []catalog.ColumnID) {
 	for _, id := range ids {
-		if pos, found := def.ColumnIndex(id); found && def.Columns[pos].Default != nil {
-			useTypeNominal(tx, def.Columns[pos].Type)
+		if pos := columnPos(cols, id); pos >= 0 {
+			useTypeNominal(tx, cols[pos].Type)
 		}
 	}
+}
+
+// columnPos returns the position of the column id in cols, or -1.
+func columnPos(cols []catalog.Column, id catalog.ColumnID) int {
+	return slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == id })
 }
 
 func useTypeNominal(tx Txn, t types.Type) {
@@ -539,6 +588,24 @@ func readColumns(t bind.Table) []catalog.ColumnID {
 		}
 	}
 	return columnIDs(t.Def, pos)
+}
+
+// readEventColumns returns the IDs of the columns of events that the
+// statement reads, whose positions are in reads: each column, when reads
+// is nil.
+func readEventColumns(events *catalog.EventSchema, reads *bind.ColumnSet) []catalog.ColumnID {
+	pos := reads.Positions()
+	if pos == nil {
+		pos = make([]int, len(events.Columns))
+		for i := range pos {
+			pos[i] = i
+		}
+	}
+	ids := make([]catalog.ColumnID, len(pos))
+	for i, at := range pos {
+		ids[i] = events.Columns[at].ID
+	}
+	return ids
 }
 
 // columnIDs returns the IDs of the columns of def at the positions pos.

@@ -80,6 +80,17 @@ func (shapes) Truncation(old, def *catalog.Table) error {
 	return nil
 }
 
+// Event gives the event the typed columns "columns=" and the number of the
+// columns of the new definition, and fails with ErrNewRule when the new
+// definition has more CHECK constraints than old.
+func (shapes) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	if len(s.Events.Checks) > len(old.Checks) {
+		return logentry.StreamEvent{}, ErrNewRule
+	}
+	e.Payload = fmt.Appendf(nil, "columns=%d", len(s.Events.Columns))
+	return e, nil
+}
+
 // tableOf returns the definition of the table with the ID id and n INT64
 // columns, as definition encodes it.
 func tableOf(t *testing.T, id catalog.ObjectID, n int) *catalog.Table {
@@ -348,6 +359,23 @@ func TestDeleteRangesFailsWhenItBuildsNoRange(t *testing.T) {
 		}
 		if !tx.WroteNothing() {
 			t.Errorf("DeleteRanges of %s wrote %v, want nothing", name, tx.Writes())
+		}
+	}
+}
+
+// The message of DefinitionChanged names the kind of the object whose
+// definition changed.
+func TestDefinitionChangedNamesTheKindOfTheObject(t *testing.T) {
+	for objectType, kind := range map[string]string{
+		catalog.ObjectTable:       "table",
+		catalog.ObjectStream:      "stream",
+		catalog.ObjectQueue:       "queue",
+		catalog.ObjectNominalType: "type",
+		catalog.ObjectLink:        "link",
+	} {
+		err := DefinitionChanged{Read: Conflicted{Named: true, Name: catalog.ReadName{Definition: true, ObjectType: objectType, Schema: "public", Object: "ev"}}}
+		if want := "the definition of the " + kind + " public.ev changed"; !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("DefinitionChanged of a %s = %q, want it to start with %q", objectType, err.Error(), want)
 		}
 	}
 }

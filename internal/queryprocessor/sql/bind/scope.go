@@ -32,8 +32,8 @@ type relation struct {
 	qualifiers []qualifier
 	// columns are the columns of the relation, in their order.
 	columns []Column
-	// reads holds the columns of the table of the relation that the
-	// statement reads, or is nil for another relation.
+	// reads holds the columns of the table or of the events of the
+	// relation that the statement reads, or is nil for another relation.
 	reads *ColumnSet
 	// item is the index of the relation in the items of FROM of its level,
 	// and offset the slot of its first column. put sets them.
@@ -51,9 +51,14 @@ type relation struct {
 	// events holds the definition of the events of the relation when it is
 	// a read of the events of a Stream or a Queue, and eventBase the
 	// position of the first column of events among the columns, after the
-	// system columns. The LINKs of links are the LINKs of events.
-	events    *catalog.EventSchema
-	eventBase int
+	// system columns. The LINKs of links are the LINKs of events. eventsID
+	// is the object ID of the Stream or the Queue of events, and eventsName
+	// its name with its namespace. reads then holds the columns of events,
+	// by their positions in events.Columns.
+	events     *catalog.EventSchema
+	eventBase  int
+	eventsID   catalog.ObjectID
+	eventsName string
 	// tenant is the position of the tenant column plus 1, in a table whose
 	// rows the statement reads of every tenant, and 0 otherwise.
 	tenant int
@@ -84,7 +89,9 @@ type memberRef struct {
 // query level that is level levels out. 0 is the level of the expression.
 func (c columnRef) expr(level int) *Expr {
 	col := c.rel.columns[c.pos]
-	c.rel.reads.add(c.pos)
+	if pos := c.pos - c.rel.eventBase; pos >= 0 {
+		c.rel.reads.add(pos)
+	}
 	if level > 0 {
 		return outerColumn(level, c.rel.offset+c.pos, col.Name, col.Type)
 	}

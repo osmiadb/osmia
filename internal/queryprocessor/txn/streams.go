@@ -2,6 +2,7 @@ package txn
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -31,7 +32,14 @@ import (
 // event takes the limits of its Stream, and PURGE TENANT deletes the events
 // of its tenant in each Stream of the catalog. The commit builds them again
 // with the catalog of the commit when the catalog changed after the
-// snapshot, as it builds the rows.
+// snapshot, as it builds the rows. An event whose Stream or Queue has
+// another definition of its events in the catalog of the commit is built
+// again with that definition, as a row of a table is, as Builder.Event
+// says: it loses the values of the columns that a change dropped, and has
+// the DEFAULT of each column that a change added at the transaction time,
+// as an EMIT after the change writes it. A new CHECK constraint of the
+// events makes the commit conflict on the definition of the object: the
+// commit evaluates no condition.
 //
 // The transaction decides at the EMIT whether an event with a name
 // conflicts: whether its tenant has a scheduled event with that name in the
@@ -101,8 +109,11 @@ type streamOp struct {
 	stream catalog.ObjectID
 	name   string
 	// event is the event of an EMIT, and schedule when it becomes visible.
+	// def is the definition of the Stream or the Queue whose events built
+	// the typed columns of event, which the request of the commit sets.
 	event    logentry.StreamEvent
 	schedule commitrequest.Schedule
+	def      catalog.Descriptor
 	// cancel is the scheduled event that a CANCEL deletes, and settle the
 	// settlement of an ACK, a NAK, or a TERM.
 	cancel commitrequest.StreamCancel
@@ -460,17 +471,22 @@ func (t *Tx) StreamEventAt(streamID logentry.StreamID, _ []byte, pos uint64) ([]
 // fails, t does not commit, and the commit returns its error.
 func (t *Tx) Finish(fn func(commitrequest.Finalized) error) { t.finish = fn }
 
-// streamOps returns the operations of t on the Streams, built in the
-// catalog c of the state view.
-func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.StreamOp, error) {
+// buildStreamOps returns the operations of t on the Streams, built in the
+// catalog c of the state view. b is nil for the request that Request
+// gives, whose catalog built the events of t: each EMIT keeps the
+// definition of its Stream or Queue in c. BuildAgain gives b, which builds
+// each event again whose Stream or Queue has another definition in c, as
+// emitAgain says.
+func (t *Tx) buildStreamOps(view State, c catalog.Reader, b Builder) ([]commitrequest.StreamOp, error) {
 	if len(t.streamOps) == 0 {
 		return nil, nil
 	}
 	ops := make([]commitrequest.StreamOp, 0, len(t.streamOps))
-	limits := map[catalog.ObjectID]commitrequest.StreamLimits{}
+	limits := map[catalog.ObjectID]eventDef{}
 	var all []catalog.ObjectID
 	listed := false
-	for _, op := range t.streamOps {
+	for i := range t.streamOps {
+		op := &t.streamOps[i]
 		switch op.kind {
 		case opEmit:
 			l, ok := limits[op.stream]
@@ -481,7 +497,15 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 				}
 				limits[op.stream] = l
 			}
-			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l, Event: op.event, Schedule: op.schedule})
+			switch {
+			case b != nil:
+				if err := t.emitAgain(op, l, b); err != nil {
+					return nil, err
+				}
+			case op.def == nil:
+				op.def = l.def
+			}
+			ops = append(ops, commitrequest.StreamEmit{Stream: logentry.StreamID(op.stream), Name: op.name, Limits: l.limits, Event: op.event, Schedule: op.schedule})
 		case opCancel:
 			ops = append(ops, op.cancel)
 		case opSettle:
@@ -524,31 +548,103 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 	return ops, nil
 }
 
-// eventLimits returns the limits of the events of the Stream or the Queue
-// id, of the type objectType, whose name with its namespace is name, in the
-// catalog c, as the Adjudicator takes them. An object that a statement of
-// the transaction used and that c does not have was dropped after the
-// snapshot: the drop wrote the definition, which the transaction read, so
-// the commit conflicts before it builds the operations again. It fails with
-// OBJECT_NOT_FOUND when c has no such object.
-func eventLimits(c catalog.Reader, id catalog.ObjectID, objectType, name string) (commitrequest.StreamLimits, error) {
+// eventDef is the definition of a Stream or a Queue, with the limits of its
+// events. same holds whether each definition that built events of the
+// object is def, as emitAgain finds it.
+type eventDef struct {
+	def    catalog.Descriptor
+	events *catalog.EventSchema
+	limits commitrequest.StreamLimits
+	same   map[catalog.Descriptor]bool
+}
+
+// eventLimits returns the definition of the Stream or the Queue id, of the
+// type objectType, whose name with its namespace is name, in the catalog c,
+// with the limits of its events as the Adjudicator takes them. An object
+// that a statement of the transaction used and that c does not have was
+// dropped after the snapshot: the drop wrote the definition, which the
+// transaction read, so the commit conflicts before it builds the operations
+// again. It fails with OBJECT_NOT_FOUND when c has no such object.
+func eventLimits(c catalog.Reader, id catalog.ObjectID, objectType, name string) (eventDef, error) {
 	d, found, err := c.Descriptor(id)
 	if err != nil {
-		return commitrequest.StreamLimits{}, err
+		return eventDef{}, err
 	}
 	if found {
 		switch d := d.(type) {
 		case *catalog.Stream:
 			if objectType == catalog.ObjectStream {
-				return streamLimits(d), nil
+				return eventDef{def: d, events: &d.Schema, limits: streamLimits(d), same: map[catalog.Descriptor]bool{}}, nil
 			}
 		case *catalog.Queue:
 			if objectType == catalog.ObjectQueue {
-				return queueLimits(d), nil
+				return eventDef{def: d, events: &d.Schema, limits: queueLimits(d), same: map[catalog.Descriptor]bool{}}, nil
 			}
 		}
 	}
-	return commitrequest.StreamLimits{}, catalog.NotFound(objectType, name)
+	return eventDef{}, catalog.NotFound(objectType, name)
+}
+
+// emitAgain builds the event of the EMIT op again through b with the
+// definition d of its Stream or Queue in the catalog of the commit, when the
+// definition that built the event is another, and keeps the event and d in
+// op: a later commit builds the event again from them. The writes of t
+// count the new size of the event. It fails with DefinitionChanged when b
+// finds a new rule on the event, and fails when the event does not build,
+// or the writes grow over their limit: t then must not commit.
+func (t *Tx) emitAgain(op *streamOp, d eventDef, b Builder) error {
+	if op.def == nil {
+		return fmt.Errorf("build the event of the %s %s again: the request of the transaction gave no definition that built it", strings.ToLower(op.objectType), op.name)
+	}
+	same, known := d.same[op.def]
+	if !known {
+		var err error
+		if same, err = sameDefinition(op.def, d.def); err != nil {
+			return err
+		}
+		d.same[op.def] = same
+	}
+	if same {
+		return nil
+	}
+	old, ok := eventsOf(op.def)
+	if !ok {
+		return fmt.Errorf("build the event of the %s %s again: the definition that built it has the type %T", strings.ToLower(op.objectType), op.name, op.def)
+	}
+	kind := catalog.KindStream
+	if op.objectType == catalog.ObjectQueue {
+		kind = catalog.KindQueue
+	}
+	e, err := b.Event(old, catalog.StreamRef{Kind: kind, ID: op.stream, Events: d.events, Name: op.name}, op.event)
+	if errors.Is(err, ErrNewRule) {
+		return DefinitionChanged{Read: t.definitionRead(op.stream, t.firstUse(op.stream))}
+	}
+	if err != nil {
+		return err
+	}
+	switch grown := len(e.Payload) - len(op.event.Payload); {
+	case grown > 0:
+		if err := t.acct.WriteOfSize(nil, grown); err != nil {
+			return err
+		}
+	case grown < 0:
+		t.acct.UnwriteOfSize(nil, -grown)
+	}
+	t.streamBytes += int64(len(e.Payload) - len(op.event.Payload))
+	op.event, op.def = e, d.def
+	return nil
+}
+
+// eventsOf returns the definition of the events of d, a Stream or a Queue.
+// ok is false for another object.
+func eventsOf(d catalog.Descriptor) (events *catalog.EventSchema, ok bool) {
+	switch d := d.(type) {
+	case *catalog.Stream:
+		return &d.Schema, true
+	case *catalog.Queue:
+		return &d.Schema, true
+	}
+	return nil, false
 }
 
 // eventsExist checks that the catalog c has the Stream or the Queue id, of

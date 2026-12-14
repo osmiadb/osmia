@@ -48,6 +48,14 @@ type BitmapScanOptions struct {
 	// row holds their values and NULL in each other column, and the scan
 	// reads no table_row (cover.go).
 	Columns []int
+	// Columnar, when it is not nil, reads the rows of the candidates from
+	// the columnar projection, for a scan without OrderBy that reads the
+	// rows (colscan.go). Its Columns are the Columns of the scan.
+	Columnar *ColumnarScan
+	// Unordered is true when the caller does not need the rows in the order
+	// of their Row IDs: the scan can then read many candidates of the KV
+	// Store in the order of the keys of the rows.
+	Unordered bool
 }
 
 // compareEncodedBitmapValues orders two ascending encoded_val slices (0x01 for
@@ -254,6 +262,9 @@ func ScanBitmap(tx ReverseTxn, acct *account.Statement, t Table, opts BitmapScan
 	}
 
 	if len(opts.OrderBy) == 0 {
+		if cover == nil && opts.Columnar != nil {
+			return scanBitmapColumnar(tx, acct, t, kt, opts, st.localBM.bm, probesMatchRowID, func(rowID uint64) (bool, error) { return fetchAndEmit(rowID, nil) }, fn)
+		}
 		var loopErr error
 		st.localBM.bm.ForEach(func(rowID uint64) bool {
 			ok, err := probesMatchRowID(rowID)

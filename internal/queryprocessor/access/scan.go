@@ -628,6 +628,26 @@ const tenantBatch = 128
 // costs the key of its counter, whatever the number of its rows. Each read
 // adds its range to the reads of tx.
 func scanKept(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, fn func(key, value []byte) (bool, error)) error {
+	return keptTenants(tx, acct, t, keep, src, func(rows keyspace.Span) (bool, error) {
+		more := true
+		err := tx.Scan(src, rows.Start, rows.End, func(key, value []byte) error {
+			var err error
+			if more, err = fn(key, value); err == nil && !more {
+				return errRecorded
+			}
+			return err
+		})
+		if errors.Is(err, errRecorded) {
+			return false, nil
+		}
+		return more, err
+	})
+}
+
+// keptTenants calls span with the range of the keys of the rows of each
+// tenant of t that keep keeps, in the order of the keys, as scanKept reads
+// them. span returns false to stop.
+func keptTenants(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key) (bool, error), src catalog.ReadSource, span func(rows keyspace.Span) (bool, error)) error {
 	if !catalog.HasRowIDs(t.Def) {
 		return fmt.Errorf("a read of the rows of some tenants of the table %d reads the counters of its row IDs, and the table has none", t.Def.ID)
 	}
@@ -677,18 +697,8 @@ func scanKept(tx Txn, acct *account.Statement, t Table, keep func(tenant.Key) (b
 			if err := acct.Pass(len(rows.Start) + len(rows.End)); err != nil {
 				return err
 			}
-			more := true
-			err = tx.Scan(src, rows.Start, rows.End, func(key, value []byte) error {
-				var err error
-				if more, err = fn(key, value); err == nil && !more {
-					return errRecorded
-				}
-				return err
-			})
-			if errors.Is(err, errRecorded) {
-				return nil
-			}
-			if err != nil {
+			more, err := span(rows)
+			if err != nil || !more {
 				return err
 			}
 		}

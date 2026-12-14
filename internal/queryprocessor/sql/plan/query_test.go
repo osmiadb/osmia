@@ -119,7 +119,9 @@ func TestTheRangeOfTheFirstItemFollowsWhere(t *testing.T) {
 // evaluates WHERE itself, and a query of one table or of none has a node
 // for it. A query with no FROM has one row. A sort is not there when the
 // rows of the first table are in the order of ORDER BY, and it stores its
-// keys only when an item of the SELECT takes one.
+// keys only when an item of the SELECT takes one. A Materialize under the
+// items reads the columns of a type of variable size that only the items
+// read, after WHERE and LIMIT, when the scan can give its rows in any order.
 func TestTheNodesOfAQueryRunItsClausesInOneOrder(t *testing.T) {
 	c := joined(t)
 	for _, q := range []struct {
@@ -130,7 +132,9 @@ func TestTheNodesOfAQueryRunItsClausesInOneOrder(t *testing.T) {
 		{"SELECT 1 AS one", "Project(OneRow)", 1},
 		{"SELECT 1 AS one WHERE FALSE", "Project(Filter(OneRow))", 1},
 		{"SELECT a FROM t", "Project(Scan)", 1},
+		{"SELECT a, b FROM t WHERE c = 1", "Project(Materialize(Filter(Scan)))", 2},
 		{"SELECT a, b FROM t WHERE c = 1 LIMIT 1", "Project(Limit(Filter(Scan)))", 2},
+		{"SELECT a, b FROM t WHERE c = 1 ORDER BY c, b, a LIMIT 1", "Project(Limit(Sort(Filter(Scan))))", 2},
 		{"SELECT a FROM t ORDER BY c", "Project(Sort(Scan))", 1},
 		{"SELECT a FROM t ORDER BY c LIMIT 2", "Project(Limit(Sort(Scan)))", 1},
 		{"SELECT c AS x, a FROM t ORDER BY x", "Project(SortStore(Scan))", 2},
@@ -289,4 +293,40 @@ func TestAnItemOfFromWithNoFunctionForItsSourceStopsThePlan(t *testing.T) {
 		}
 	}()
 	Build(sel)
+}
+
+// The scan of the top-level query of a SELECT is Unordered when nothing
+// above it needs the order of the keys: the query has no ORDER BY, or sorts
+// its rows, and has no LIMIT, unless the keys of the sort hold each column
+// of the primary key. Its late columns are the columns of a type of
+// variable size that only the items read, under a filter or LIMIT, which a
+// Materialize reads.
+func TestTheScanOfAQueryIsUnorderedWhenNothingNeedsItsOrder(t *testing.T) {
+	c := joined(t)
+	for _, q := range []struct {
+		sql       string
+		unordered bool
+		late      []int
+	}{
+		{"SELECT a FROM t", true, nil},
+		{"SELECT a, b FROM t", true, nil},
+		{"SELECT a, b FROM t WHERE c = 1", true, []int{1}},
+		{"SELECT a, b FROM t LIMIT 3", false, nil},
+		{"SELECT a, b FROM t WHERE b = 'x'", true, nil},
+		{"SELECT b FROM t ORDER BY c LIMIT 2", false, nil},
+		{"SELECT b FROM t ORDER BY c, a LIMIT 2", false, nil},
+		{"SELECT b FROM t ORDER BY c, b, a + 0 LIMIT 2", false, nil},
+		{"SELECT b FROM t ORDER BY c, b, a LIMIT 2", true, nil},
+		{"SELECT b FROM t ORDER BY b, a LIMIT 2", true, nil},
+		{"SELECT b FROM t ORDER BY c", true, nil},
+		{"SELECT c FROM t ORDER BY a", false, nil},
+		{"SELECT a, count(*) AS n FROM t GROUP BY a", false, nil},
+		{"SELECT x FROM u, unnest(ARRAY[u.a]) AS x", false, nil},
+	} {
+		p := Build(selectOf(t, c, q.sql))
+		s := Scans(p)[0]
+		if s.Unordered != q.unordered || !slices.Equal(s.Late, q.late) {
+			t.Errorf("the scan of %q is Unordered %v with the late columns %v, want %v and %v", q.sql, s.Unordered, s.Late, q.unordered, q.late)
+		}
+	}
 }

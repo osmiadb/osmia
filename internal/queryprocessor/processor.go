@@ -1131,6 +1131,13 @@ func (s *snapshot) Check() error { return s.snapshots.check(s.entry, holderTrans
 
 var _ txn.Snapshot = (*snapshot)(nil)
 
+// Columnar returns the columnar projection of the state of the view of s,
+// or nil when the view has none.
+func (s *snapshot) Columnar() txn.ColumnarView {
+	cv, _ := s.View.(txn.ColumnarView)
+	return cv
+}
+
 // Close removes the snapshot from the registry, releases its catalog, and
 // closes its view.
 func (s *snapshot) Close() error {

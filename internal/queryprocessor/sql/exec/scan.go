@@ -647,6 +647,15 @@ func usedWhere(where *plan.BitmapExpr, env *bind.Env) *plan.BitmapExpr {
 // the keys of the read hold each of its columns, those columns alone, and its
 // size is then the bytes of those keys.
 func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row access.Row, size int) (bool, error)) error {
+	return r.scanCols(s, env, left, nil, fn)
+}
+
+// scanCols reads the rows of s as scan does, and reads the sealed rows of
+// the columnar projection of its table, when the transaction has one: for
+// each candidate of a bitmap that it reads without an order, and for each
+// row of a scan of every row of a tenant when the caller does not need the
+// order of the keys, which hook can say (colscan.go).
+func (r *run) scanCols(s *plan.Scan, env *bind.Env, left []types.Value, hook *colHook, fn func(row access.Row, size int) (bool, error)) error {
 	c := r.claim(s)
 	defer c.release()
 	var scope *account.Statement
@@ -678,7 +687,7 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 		}
 	}
 	if s.Bitmap != nil {
-		return r.scanBitmap(s, c, env, left, getAcct, fn)
+		return r.scanBitmap(s, c, env, left, getAcct, hook, fn)
 	}
 	buf := &rangeBuffer{}
 	if c != nil {
@@ -689,6 +698,15 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 		return err
 	}
 	rng.Tenants = tenants
+	if opts := r.colScan(s, hook, len(rng.Columns) == 0, env); opts != nil {
+		return access.ScanColumnar(r.tx, r.acct, r.table(s.Table.TableRef), rng, s, opts, func(row access.Row, size int) (bool, error) {
+			more, err := fn(row, size)
+			if err != nil || !more {
+				return false, err
+			}
+			return true, r.acct.Pass(size)
+		})
+	}
 	tx, err := r.reader(c)
 	if err != nil {
 		return err
@@ -702,7 +720,7 @@ func (r *run) scan(s *plan.Scan, env *bind.Env, left []types.Value, fn func(row 
 	})
 }
 
-func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, fn func(row access.Row, size int) (bool, error)) error {
+func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Value, getAcct func() *account.Statement, hook *colHook, fn func(row access.Row, size int) (bool, error)) error {
 	tx, err := r.reader(c)
 	if err != nil {
 		return err
@@ -867,6 +885,8 @@ func (r *run) scanBitmap(s *plan.Scan, c *cursor, env *bind.Env, left []types.Va
 		PKSource:    bp.PKSource,
 		RowSource:   rowSource,
 		Columns:     s.Columns,
+		Columnar:    r.colBitmap(s, s.Unordered || hook != nil && hook.unordered, env),
+		Unordered:   s.Unordered || hook != nil && hook.unordered,
 	}
 	return access.ScanBitmap(tx, r.acct, r.table(s.Table.TableRef), opts, func(row access.Row, size int) (bool, error) {
 		more, err := fn(row, size)

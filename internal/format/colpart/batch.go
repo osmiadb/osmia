@@ -196,8 +196,9 @@ type ColBatch struct {
 	// PKs is the encoded primary key of each row: the bytes of the key of
 	// the row after its tenant part.
 	PKs Arena
-	// KVBytes is the size of the key and the value of each row in the KV
-	// Store.
+	// KVBytes is the size of each row in the working memory of a statement
+	// that holds it: the larger of the bytes of its key and its value in the
+	// KV Store and the sizes of all its values.
 	KVBytes []uint32
 	// Cols is the values of the columns that the scan reads, one Vec for
 	// each column ID.

@@ -101,6 +101,9 @@ type Cache struct {
 	// blocks is the number of blocks.
 	blocks int
 	loads  map[Key]*load
+	// hits counts the Gets that found the block, misses the Gets that read
+	// it, and drops the blocks that the cache dropped.
+	hits, misses, drops uint64
 
 	// onDrop, when set, is called with the lock held for each block that
 	// the cache drops. onWait, when set, is called when a reader starts to
@@ -130,6 +133,15 @@ func (c *Cache) Bytes() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.bytes
+}
+
+// Counts returns the number of the Gets that found their block in the
+// cache, of the Gets that read it, and of the blocks that the cache
+// dropped, since New.
+func (c *Cache) Counts() (hits, misses, drops uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.misses, c.drops
 }
 
 // Handle holds a block that Get returned. The zero Handle holds no block.
@@ -175,10 +187,12 @@ func (h *Handle) Release() {
 func (c *Cache) Get(key Key, read func() ([]byte, error)) (Handle, error) {
 	c.mu.Lock()
 	if s, ok := c.slots[key]; ok && c.entries[s].q != inGhost {
+		c.hits++
 		h := c.hit(s)
 		c.mu.Unlock()
 		return h, nil
 	}
+	c.misses++
 	if l := c.loads[key]; l != nil {
 		l.waiters++
 		onWait := c.onWait
@@ -324,6 +338,7 @@ func (c *Cache) dropToGhost(s int32) {
 func (c *Cache) dropBlock(e *entry) {
 	c.bytes -= e.charge
 	c.blocks--
+	c.drops++
 	e.data, e.charge, e.freq = nil, 0, 0
 	if c.onDrop != nil {
 		c.onDrop(e.key)

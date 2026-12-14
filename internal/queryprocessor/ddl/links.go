@@ -20,20 +20,39 @@ import (
 // rows are. So the answer depends only on the schema.
 
 // linkTargets writes the definition of each table that a link of the new
-// table t points to, with the links of t that point to it. name is the name
-// of t with its namespace. A link of t that points to t is in the
-// definition of t.
-func linkTargets(tx Txn, t *catalog.Table, name string) error {
+// object id of the kind kind points to, with the links of the object that
+// point to it. links are the links of the object, and name its name with
+// its namespace. A link of a table that points to the table is in the
+// definition of the table.
+func linkTargets(tx Txn, kind catalog.ObjectKind, id catalog.ObjectID, links []catalog.Link, name string) error {
 	targets := linkedTargets{}
-	for _, l := range t.Links {
-		if l.TargetTable == t.ID {
+	for _, l := range links {
+		if l.TargetTable == id {
 			continue
 		}
 		target, err := targets.get(tx, l.TargetTable, l.TargetSchema+"."+l.TargetName)
 		if err != nil {
 			return err
 		}
-		target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: l.ID, TableName: name, LinkName: l.Name, Enforced: l.Enforced})
+		target.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: kind, Table: id, Link: l.ID, TableName: name, LinkName: l.Name, Enforced: l.Enforced})
+	}
+	return targets.put(tx)
+}
+
+// unlinkTargets writes the definition of each table that a link of links,
+// the links of the object id, points to, without the links of the object,
+// when dropped does not say that the statement drops the table too.
+func unlinkTargets(tx Txn, id catalog.ObjectID, links []catalog.Link, dropped func(catalog.ObjectID) bool) error {
+	targets := linkedTargets{}
+	for _, l := range links {
+		if dropped(l.TargetTable) {
+			continue
+		}
+		target, err := targets.get(tx, l.TargetTable, l.TargetSchema+"."+l.TargetName)
+		if err != nil {
+			return err
+		}
+		target.RemoveIncomingTableLinks(id)
 	}
 	return targets.put(tx)
 }
@@ -107,23 +126,14 @@ func dropTables(tx Txn, tables []droppedTable, what string) error {
 			}
 		}
 	}
-	targets := linkedTargets{}
-	for _, d := range tables {
-		for _, l := range d.def.Links {
-			if dropped(l.TargetTable) {
-				continue
-			}
-			target, err := targets.get(tx, l.TargetTable, l.TargetSchema+"."+l.TargetName)
-			if err != nil {
-				return err
-			}
-			target.RemoveIncomingTableLinks(d.def.ID)
+	users := make([]columnsUser, len(tables))
+	for i, d := range tables {
+		if err := unlinkTargets(tx, d.def.ID, d.def.Links, dropped); err != nil {
+			return err
 		}
+		users[i] = columnsUser{kind: catalog.KindTable, id: d.def.ID, full: d.full, cols: d.def.Columns}
 	}
-	if err := targets.put(tx); err != nil {
-		return err
-	}
-	if err := removeTablesTypeUsers(tx, tables); err != nil {
+	if err := removeTypeUsers(tx, users); err != nil {
 		return err
 	}
 	for _, d := range tables {
@@ -164,8 +174,9 @@ func typeDef(tx Txn, id catalog.ObjectID) (*catalog.NominalType, error) {
 	return nt, nil
 }
 
-// dropType removes dt when no table column uses it, or fails with
-// DEPENDENTS_EXIST naming the first column that still uses it.
+// dropType removes dt when no column of a table, a Stream, or a Queue uses
+// it, or fails with DEPENDENTS_EXIST naming the first column that still uses
+// it.
 func dropType(tx Txn, dt droppedType, what string) error {
 	nt, err := typeDef(tx, dt.id)
 	if err != nil {
@@ -173,17 +184,17 @@ func dropType(tx Txn, dt droppedType, what string) error {
 	}
 	if len(nt.Users) > 0 {
 		u := nt.Users[0]
-		def, err := tableDef(tx, u.Table)
+		cols, err := objectColumns(tx, u.Table)
 		if err != nil {
 			return err
 		}
-		pos, found := def.ColumnIndex(u.Column)
-		if !found {
-			return fmt.Errorf("the column %d of the table %d, which uses the nominal type %s, is no column of the table", u.Column, u.Table, dt.full)
+		i := slices.IndexFunc(cols, func(c catalog.Column) bool { return c.ID == u.Column })
+		if i < 0 {
+			return fmt.Errorf("the column %d of the %s %d, which uses the nominal type %s, is no column of the %s", u.Column, u.UserKind, u.Table, dt.full, u.UserKind)
 		}
-		column := def.Columns[pos].Name
-		//msgcheck:allow the message and the metadata hold the names of a type, a table, and a column, which the rule allows; what is a constant of the callers
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the type %s, which the column %s of the table %s uses; drop or alter that column first", what, dt.full, column, u.TableName),
+		column := cols[i].Name
+		//msgcheck:allow the message and the metadata hold the names of a type, an object, and a column, which the rule allows; what is a constant of the callers
+		return dberr.New(reasons.DependentsExist, fmt.Sprintf("%s of the type %s, which the column %s of the %s %s uses; drop or alter that column first", what, dt.full, column, u.UserKind, u.TableName),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(u.TableName, column)))
@@ -191,6 +202,24 @@ func dropType(tx Txn, dt droppedType, what string) error {
 	tx.Delete(catalog.NameKey(dt.ns, dt.name))
 	tx.Delete(catalog.DescriptorKey(dt.id))
 	return nil
+}
+
+// objectColumns returns the columns of the table, the Stream, or the Queue
+// id, which tx reads.
+func objectColumns(tx Txn, id catalog.ObjectID) ([]catalog.Column, error) {
+	d, found, err := catalog.Get(unnamed(tx)).Descriptor(id)
+	if err != nil {
+		return nil, err
+	}
+	switch d := d.(type) {
+	case *catalog.Table:
+		return d.Columns, nil
+	case *catalog.Stream:
+		return d.Schema.Columns, nil
+	case *catalog.Queue:
+		return d.Schema.Columns, nil
+	}
+	return nil, fmt.Errorf("the object %d, whose column uses a nominal type, has no definition with columns (found %t)", id, found)
 }
 
 // collectNominalTypes adds every nominal type referenced anywhere in t
@@ -217,12 +246,22 @@ func collectNominalTypes(t types.Type, out map[catalog.ObjectID]string) {
 	}
 }
 
-// addTableTypeUsers registers every column of t that uses a nominal type in
-// that nominal type's Users list.
-func addTableTypeUsers(tx Txn, t *catalog.Table, full string) error {
-	names := map[catalog.ObjectID]string{}
+// columnsUser is an object whose columns can use nominal types: a table, a
+// Stream, or a Queue, with its kind, its ID, its name with its namespace,
+// and its columns.
+type columnsUser struct {
+	kind catalog.ObjectKind
+	id   catalog.ObjectID
+	full string
+	cols []catalog.Column
+}
+
+// usedTypes returns the nominal types that the columns of u use (including
+// inside Nullable, Array, Map, and Struct), each with its name, and the IDs
+// of the columns that use each.
+func (u columnsUser) usedTypes(names map[catalog.ObjectID]string) map[catalog.ObjectID][]catalog.ColumnID {
 	byType := map[catalog.ObjectID][]catalog.ColumnID{}
-	for _, c := range t.Columns {
+	for _, c := range u.cols {
 		used := map[catalog.ObjectID]string{}
 		collectNominalTypes(c.Type, used)
 		for tid, tname := range used {
@@ -230,152 +269,121 @@ func addTableTypeUsers(tx Txn, t *catalog.Table, full string) error {
 			byType[tid] = append(byType[tid], c.ID)
 		}
 	}
-	for _, tid := range slices.Sorted(maps.Keys(byType)) {
-		nt, err := typeDef(tx, tid)
-		if err != nil {
-			return err
-		}
-		nt = nt.Clone()
-		for _, colID := range byType[tid] {
-			nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: t.ID, Column: colID, TableName: full})
-		}
-		if err := putDefinition(tx, nt, names[tid]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return byType
 }
 
-// removeTablesTypeUsers removes every column of tables from the Users list of
-// each nominal type those tables reference.
-func removeTablesTypeUsers(tx Txn, tables []droppedTable) error {
-	names := map[catalog.ObjectID]string{}
-	byType := map[catalog.ObjectID][]catalog.ObjectID{}
-	for _, d := range tables {
-		used := map[catalog.ObjectID]string{}
-		for _, c := range d.def.Columns {
-			collectNominalTypes(c.Type, used)
-		}
-		for tid, tname := range used {
-			names[tid] = tname
-			byType[tid] = append(byType[tid], d.def.ID)
-		}
-	}
-	for _, tid := range slices.Sorted(maps.Keys(byType)) {
-		nt, err := typeDef(tx, tid)
-		if err != nil {
-			return err
-		}
-		nt = nt.Clone()
-		for _, tableID := range byType[tid] {
-			nt.RemoveTableUsers(tableID)
-		}
-		if err := putDefinition(tx, nt, names[tid]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// syncAlteredTypeUsers updates NominalType.Users for every nominal type whose
-// referencing columns on table def changed between old and def.
-func syncAlteredTypeUsers(tx Txn, old, def *catalog.Table, full string) error {
-	type colType struct {
-		col catalog.ColumnID
-		tid catalog.ObjectID
-	}
-	oldSet := map[colType]string{}
-	for _, c := range old.Columns {
-		used := map[catalog.ObjectID]string{}
-		collectNominalTypes(c.Type, used)
-		for tid, tname := range used {
-			oldSet[colType{col: c.ID, tid: tid}] = tname
-		}
-	}
-	newSet := map[colType]string{}
-	for _, c := range def.Columns {
-		used := map[catalog.ObjectID]string{}
-		collectNominalTypes(c.Type, used)
-		for tid, tname := range used {
-			newSet[colType{col: c.ID, tid: tid}] = tname
-		}
-	}
-	names := map[catalog.ObjectID]string{}
-	removed := map[catalog.ObjectID][]catalog.ColumnID{}
-	added := map[catalog.ObjectID][]catalog.ColumnID{}
-	for ct, tname := range oldSet {
-		if _, ok := newSet[ct]; !ok {
-			names[ct.tid] = tname
-			removed[ct.tid] = append(removed[ct.tid], ct.col)
-		}
-	}
-	for ct, tname := range newSet {
-		if _, ok := oldSet[ct]; !ok {
-			names[ct.tid] = tname
-			added[ct.tid] = append(added[ct.tid], ct.col)
-		}
-	}
+// changeTypes writes the definition of each nominal type of names, in the
+// order of their IDs, after change changes it.
+func changeTypes(tx Txn, names map[catalog.ObjectID]string, change func(tid catalog.ObjectID, nt *catalog.NominalType)) error {
 	for _, tid := range slices.Sorted(maps.Keys(names)) {
 		nt, err := typeDef(tx, tid)
 		if err != nil {
 			return err
 		}
 		nt = nt.Clone()
-		for _, colID := range removed[tid] {
-			nt.RemoveUser(def.ID, colID)
-		}
-		for _, colID := range added[tid] {
-			nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: def.ID, Column: colID, TableName: full})
-		}
+		change(tid, nt)
 		if err := putDefinition(tx, nt, names[tid]); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// addTypeUsers registers every column of u that uses a nominal type in the
+// Users of that nominal type, with the name of u, which also renames u in
+// the Users that have its columns.
+func addTypeUsers(tx Txn, u columnsUser) error {
+	names := map[catalog.ObjectID]string{}
+	byType := u.usedTypes(names)
+	return changeTypes(tx, names, func(tid catalog.ObjectID, nt *catalog.NominalType) {
+		for _, col := range byType[tid] {
+			nt.AddUser(catalog.TypeUser{UserKind: u.kind, Table: u.id, Column: col, TableName: u.full})
+		}
+	})
+}
+
+// removeTypeUsers removes every column of each object of users from the
+// Users of each nominal type that the object uses.
+func removeTypeUsers(tx Txn, users []columnsUser) error {
+	names := map[catalog.ObjectID]string{}
+	byType := map[catalog.ObjectID][]catalog.ObjectID{}
+	for _, u := range users {
+		for tid := range u.usedTypes(names) {
+			byType[tid] = append(byType[tid], u.id)
+		}
+	}
+	return changeTypes(tx, names, func(tid catalog.ObjectID, nt *catalog.NominalType) {
+		for _, id := range byType[tid] {
+			nt.RemoveTableUsers(id)
+		}
+	})
+}
+
+// syncTypeUsers updates the Users of every nominal type whose columns of
+// the object changed from old to def, whose kind, ID, and name are the same.
+func syncTypeUsers(tx Txn, old, def columnsUser) error {
+	type colType struct {
+		col catalog.ColumnID
+		tid catalog.ObjectID
+	}
+	set := func(u columnsUser, names map[catalog.ObjectID]string) map[colType]bool {
+		out := map[colType]bool{}
+		for tid, cols := range u.usedTypes(names) {
+			for _, col := range cols {
+				out[colType{col: col, tid: tid}] = true
+			}
+		}
+		return out
+	}
+	all := map[catalog.ObjectID]string{}
+	oldSet, newSet := set(old, all), set(def, all)
+	names := map[catalog.ObjectID]string{}
+	for ct := range oldSet {
+		if !newSet[ct] {
+			names[ct.tid] = all[ct.tid]
+		}
+	}
+	for ct := range newSet {
+		if !oldSet[ct] {
+			names[ct.tid] = all[ct.tid]
+		}
+	}
+	return changeTypes(tx, names, func(tid catalog.ObjectID, nt *catalog.NominalType) {
+		for ct := range oldSet {
+			if ct.tid == tid && !newSet[ct] {
+				nt.RemoveUser(def.id, ct.col)
+			}
+		}
+		for ct := range newSet {
+			if ct.tid == tid && !oldSet[ct] {
+				nt.AddUser(catalog.TypeUser{UserKind: def.kind, Table: def.id, Column: ct.col, TableName: def.full})
+			}
+		}
+	})
 }
 
 // RenameTableTypeUsers updates TypeUser.TableName to newFull on every nominal
 // type referenced by any column of def.
 func RenameTableTypeUsers(tx Txn, def *catalog.Table, newFull string) error {
-	names := map[catalog.ObjectID]string{}
-	byType := map[catalog.ObjectID][]catalog.ColumnID{}
-	for _, c := range def.Columns {
-		used := map[catalog.ObjectID]string{}
-		collectNominalTypes(c.Type, used)
-		for tid, tname := range used {
-			names[tid] = tname
-			byType[tid] = append(byType[tid], c.ID)
-		}
-	}
-	for _, tid := range slices.Sorted(maps.Keys(byType)) {
-		nt, err := typeDef(tx, tid)
-		if err != nil {
-			return err
-		}
-		nt = nt.Clone()
-		for _, colID := range byType[tid] {
-			nt.AddUser(catalog.TypeUser{UserKind: catalog.KindTable, Table: def.ID, Column: colID, TableName: newFull})
-		}
-		if err := putDefinition(tx, nt, names[tid]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: def.ID, full: newFull, cols: def.Columns})
 }
 
 // CheckTableLinkTypes verifies at the end of a DDL transaction that every
-// outgoing table-level LINK of tableID, and every incoming LINK of a table,
-// a Stream, or a Queue to it, agrees on exact non-Nullable column types with
+// outgoing table-level LINK of tableID, a table, a Stream, or a Queue, and
+// every incoming LINK of a table, a Stream, or a Queue to a table, agrees on exact non-Nullable column types with
 // the target primary key. It fails with
 // DEPENDENTS_EXIST (objectType = "link", objectName = "<child>.<link>") if any
 // link is left mismatched.
 func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull string) error {
 	d, found, err := c.Descriptor(tableID)
-	if err != nil {
+	if err != nil || !found {
 		return err
 	}
+	if e, err := eventSchema(d); err == nil {
+		return checkEventLinkTypes(c, d.Object().Kind, e, tableFull)
+	}
 	def, ok := d.(*catalog.Table)
-	if !found || !ok {
+	if !ok {
 		return nil
 	}
 	for _, l := range def.Links {
@@ -423,6 +431,26 @@ func CheckTableLinkTypes(c catalog.Reader, tableID catalog.ObjectID, tableFull s
 			continue
 		}
 		if err := checkLinkTypesAgree(in.ChildKind, cols, def, links[i], in.TableName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkEventLinkTypes checks each link of e, the events of the Stream or the
+// Queue full of the kind kind, as CheckTableLinkTypes checks the links of a
+// table.
+func checkEventLinkTypes(c catalog.Reader, kind catalog.ObjectKind, e *catalog.EventSchema, full string) error {
+	for _, l := range e.Links {
+		td, found, err := c.Descriptor(l.TargetTable)
+		if err != nil {
+			return err
+		}
+		target, ok := td.(*catalog.Table)
+		if !found || !ok {
+			continue
+		}
+		if err := checkLinkTypesAgree(kind, e.Columns, target, l, full); err != nil {
 			return err
 		}
 	}

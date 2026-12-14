@@ -113,9 +113,13 @@ type streamOp struct {
 	redrive   commitrequest.ConsumerRedrive
 	deleteDLQ commitrequest.ConsumerDeleteDLQ
 	seek      commitrequest.ConsumerSeek
-	// tenant is the tenant of a TRUNCATE STREAM, the zero Key for its
-	// events with no tenant, and the tenant of a PURGE TENANT.
+	// tenant is the tenant of a TRUNCATE STREAM or a TRUNCATE QUEUE, the
+	// zero Key for its events with no tenant, and the tenant of a PURGE
+	// TENANT.
 	tenant tenant.Key
+	// objectType is the type of the object of a TRUNCATE, as an error names
+	// it: STREAM or QUEUE.
+	objectType string
 }
 
 // streamNames is what the EMITs and the CANCELs of a transaction did to the
@@ -373,7 +377,21 @@ func keyTenant(tn tenant.Key) keyspace.Tenant {
 // TruncateStream deletes the events of the tenant tn of the Stream id at the
 // commit of t, or its events with no tenant when tn is the zero Key.
 func (t *Tx) TruncateStream(id catalog.ObjectID, name string, tn tenant.Key) {
-	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, tenant: tn})
+	t.truncate(id, name, tn, catalog.ObjectStream)
+}
+
+// TruncateQueue deletes the events of the tenant tn of the Queue id at the
+// commit of t, or its events with no tenant when tn is the zero Key, as
+// TruncateStream does for a Stream: the events of a Queue are on the shards
+// as the events of a Stream are.
+func (t *Tx) TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key) {
+	t.truncate(id, name, tn, catalog.ObjectQueue)
+}
+
+// truncate deletes the events of the tenant tn of the Stream or the Queue
+// id, whose type is objectType, at the commit of t.
+func (t *Tx) truncate(id catalog.ObjectID, name string, tn tenant.Key, objectType string) {
+	t.streamOps = append(t.streamOps, streamOp{kind: opTruncate, stream: id, name: name, tenant: tn, objectType: objectType})
 	if t.dlq.truncated == nil {
 		t.dlq.truncated = map[streamTenant]struct{}{}
 	}
@@ -381,8 +399,8 @@ func (t *Tx) TruncateStream(id catalog.ObjectID, name string, tn tenant.Key) {
 }
 
 // PurgeStreams deletes the events of the tenant tn, and every key of each
-// Stream that holds the tenant, in each Stream of the catalog of the commit
-// of t.
+// Stream or Queue that holds the tenant, in each Stream and each Queue of
+// the catalog of the commit of t.
 func (t *Tx) PurgeStreams(tn tenant.Key) {
 	t.streamOps = append(t.streamOps, streamOp{kind: opPurge, tenant: tn})
 	if t.dlq.purged == nil {
@@ -396,6 +414,12 @@ func (t *Tx) PurgeStreams(tn tenant.Key) {
 // UseTable does for a table. The conflict names the Stream.
 func (t *Tx) UseStream(id catalog.ObjectID, schema, object string) {
 	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectStream, Schema: schema, Object: object})
+}
+
+// UseQueue records that a statement of t used the definition of the Queue
+// id, as UseStream does for a Stream. The conflict names the Queue.
+func (t *Tx) UseQueue(id catalog.ObjectID, schema, object string) {
+	t.use(id, catalog.ReadName{ObjectType: catalog.ObjectQueue, Schema: schema, Object: object})
 }
 
 // StreamEvent returns the bytes of the event at the position pos of the
@@ -439,7 +463,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 	}
 	ops := make([]commitrequest.StreamOp, 0, len(t.streamOps))
 	limits := map[catalog.ObjectID]commitrequest.StreamLimits{}
-	var all []*catalog.Stream
+	var all []catalog.ObjectID
 	listed := false
 	for _, op := range t.streamOps {
 		switch op.kind {
@@ -474,7 +498,7 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 			}
 			ops = append(ops, op.seek)
 		case opTruncate:
-			if _, err := streamDef(c, op.stream, op.name); err != nil {
+			if err := eventsExist(c, op.stream, op.objectType, op.name); err != nil {
 				return nil, err
 			}
 			id, has := op.tenant.Get()
@@ -487,9 +511,9 @@ func (t *Tx) buildStreamOps(view State, c catalog.Reader) ([]commitrequest.Strea
 				}
 				listed = true
 			}
-			for _, s := range all {
+			for _, ev := range all {
 				id, _ := op.tenant.Get()
-				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(s.ID), TenantTypeID: op.tenant.TypeID(), Tenant: id})
+				ops = append(ops, commitrequest.StreamPurgeTenant{Stream: logentry.StreamID(ev), TenantTypeID: op.tenant.TypeID(), Tenant: id})
 			}
 		}
 	}
@@ -512,6 +536,30 @@ func streamDef(c catalog.Reader, id catalog.ObjectID, name string) (*catalog.Str
 		return nil, catalog.NotFound(catalog.ObjectStream, name)
 	}
 	return s, nil
+}
+
+// eventsExist checks that the catalog c has the Stream or the Queue id, of
+// the type objectType, whose name with its namespace is name, as streamDef
+// checks a Stream. It fails with OBJECT_NOT_FOUND when c has no such
+// object.
+func eventsExist(c catalog.Reader, id catalog.ObjectID, objectType, name string) error {
+	d, found, err := c.Descriptor(id)
+	if err != nil {
+		return err
+	}
+	if found {
+		switch d.(type) {
+		case *catalog.Stream:
+			if objectType == catalog.ObjectStream {
+				return nil
+			}
+		case *catalog.Queue:
+			if objectType == catalog.ObjectQueue {
+				return nil
+			}
+		}
+	}
+	return catalog.NotFound(objectType, name)
 }
 
 // consumerDef checks that the catalog c has the Consumer id, whose name with
@@ -598,10 +646,11 @@ func fillTime(m commitrequest.Mark, at time.Time, suffix []byte) []byte {
 	return append(value, suffix...)
 }
 
-// objects returns the definition of each table and of each Stream of the
-// catalog c, in the order of their IDs. It finds the IDs in the descriptor
-// keys of view, the state of c. Its reads are not reads of a transaction.
-func objects(view State, c catalog.Reader) ([]*catalog.Table, []*catalog.Stream, error) {
+// objects returns the definition of each table of the catalog c, and the ID
+// of each Stream and each Queue, in the order of their IDs. It finds the IDs
+// in the descriptor keys of view, the state of c. Its reads are not reads of
+// a transaction.
+func objects(view State, c catalog.Reader) ([]*catalog.Table, []catalog.ObjectID, error) {
 	var ids []catalog.ObjectID
 	err := view.Scan(keys.Descriptor.Tag(), keys.Descriptor.End(), func(key, _ []byte) error {
 		id, err := catalog.DecodeDescriptorKey(key)
@@ -615,7 +664,7 @@ func objects(view State, c catalog.Reader) ([]*catalog.Table, []*catalog.Stream,
 		return nil, nil, err
 	}
 	var tabs []*catalog.Table
-	var streams []*catalog.Stream
+	var events []catalog.ObjectID
 	for _, id := range ids {
 		d, found, err := c.Descriptor(id)
 		if err != nil {
@@ -627,9 +676,9 @@ func objects(view State, c catalog.Reader) ([]*catalog.Table, []*catalog.Stream,
 		switch d := d.(type) {
 		case *catalog.Table:
 			tabs = append(tabs, d)
-		case *catalog.Stream:
-			streams = append(streams, d)
+		case *catalog.Stream, *catalog.Queue:
+			events = append(events, d.Object().ID)
 		}
 	}
-	return tabs, streams, nil
+	return tabs, events, nil
 }

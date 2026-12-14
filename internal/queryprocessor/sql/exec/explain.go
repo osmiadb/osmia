@@ -34,6 +34,8 @@ func explain(tx Txn, acct *account.Statement, p *plan.Explain) (Result, error) {
 		}
 	case *plan.TruncateStream:
 		tx.UseStream(of.Stream.Def.ID, of.Stream.Schema, of.Stream.Object)
+	case *plan.TruncateQueue:
+		tx.UseQueue(of.ID, of.Schema, of.Object)
 	}
 	res := collected{acct: acct, rows: [][]types.Value{}}
 	for _, r := range plan.Reads(p.Of) {

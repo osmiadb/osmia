@@ -48,6 +48,9 @@ func (kindBinders) SeekConsumer(statements.Kind) bindFunc { return typed((*binde
 func (kindBinders) TruncateStream(statements.Kind) bindFunc {
 	return typed((*binder).bindTruncateStream)
 }
+func (kindBinders) TruncateQueue(statements.Kind) bindFunc {
+	return typed((*binder).bindTruncateQueue)
+}
 func (kindBinders) PurgeTenant(statements.Kind) bindFunc  { return typed((*binder).bindPurgeTenant) }
 func (kindBinders) CreateSchema(statements.Kind) bindFunc { return typed((*binder).bindCreateSchema) }
 func (kindBinders) DropSchema(statements.Kind) bindFunc   { return typed((*binder).bindDropSchema) }
@@ -59,6 +62,9 @@ func (kindBinders) DropTable(statements.Kind) bindFunc    { return typed((*binde
 func (kindBinders) CreateStream(statements.Kind) bindFunc { return typed((*binder).bindCreateStream) }
 func (kindBinders) AlterStream(statements.Kind) bindFunc  { return typed((*binder).bindAlterStream) }
 func (kindBinders) DropStream(statements.Kind) bindFunc   { return typed((*binder).bindDropStream) }
+func (kindBinders) CreateQueue(statements.Kind) bindFunc  { return typed((*binder).bindCreateQueue) }
+func (kindBinders) AlterQueue(statements.Kind) bindFunc   { return typed((*binder).bindAlterQueue) }
+func (kindBinders) DropQueue(statements.Kind) bindFunc    { return typed((*binder).bindDropQueue) }
 func (kindBinders) CreateConsumer(statements.Kind) bindFunc {
 	return typed((*binder).bindCreateConsumer)
 }

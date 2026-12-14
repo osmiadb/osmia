@@ -2,9 +2,11 @@ package bind
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 )
 
@@ -66,9 +68,12 @@ func (b *binder) checkAlterClass(s *syntax.AlterTable, a *AlterTable, class alte
 	if err != nil {
 		return err
 	}
-	switch {
+	switch _, word := a.object(); {
 	case !existed:
 		return nil
+	case a.kind == catalog.KindStream || a.kind == catalog.KindQueue:
+		//msgcheck:allow the message holds the words of an action and the name of an object, which the rule allows
+		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("ALTER %s ... %s of the %s %s would process the events that it keeps, and the events of a %s do not change; only a %s that the same transaction created takes it", strings.ToUpper(word), s.Action, word, a.Full, word, word))
 	case !b.job:
 		//msgcheck:allow the message holds the words of an action and the name of a table, which the rule allows
 		return dberr.New(reasons.InvalidRequest, fmt.Sprintf("%s of the table %s processes the rows of the table in a job; send it as START JOB ALTER TABLE with StartJob", what, a.Full))

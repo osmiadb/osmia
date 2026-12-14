@@ -663,6 +663,9 @@ func (q *queryRead) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 // UseStream records nothing, because a query does not commit.
 func (q *queryRead) UseStream(catalog.ObjectID, string, string) {}
 
+// UseQueue records nothing, as UseStream.
+func (q *queryRead) UseQueue(catalog.ObjectID, string, string) {}
+
 // StreamEvent returns the bytes of the event at the position pos of the
 // Stream of key, a key of an index of the Stream, at the snapshot of the
 // query.
@@ -733,6 +736,9 @@ func (q *queryRead) Emits() int { return 0 }
 
 // TruncateStream deletes no event, because a query writes nothing.
 func (q *queryRead) TruncateStream(catalog.ObjectID, string, tenant.Key) { q.wroteOnce() }
+
+// TruncateQueue deletes no event, because a query writes nothing.
+func (q *queryRead) TruncateQueue(catalog.ObjectID, string, tenant.Key) { q.wroteOnce() }
 
 // PurgeStreams deletes no event, because a query writes nothing.
 func (q *queryRead) PurgeStreams(tenant.Key) { q.wroteOnce() }

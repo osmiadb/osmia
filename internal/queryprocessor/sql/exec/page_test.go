@@ -127,6 +127,7 @@ func (m *pageTestTxn) RecordReadKey(_ catalog.ReadSource, _ []byte) error      {
 func (m *pageTestTxn) CatalogBytes() (int64, error)                            { return 0, nil }
 func (m *pageTestTxn) TenantTypes() (int, error)                               { return 0, nil }
 func (m *pageTestTxn) UseStream(catalog.ObjectID, string, string)              {}
+func (m *pageTestTxn) UseQueue(catalog.ObjectID, string, string)               {}
 func (m *pageTestTxn) StreamEvent([]byte, uint64) ([]byte, error)              { return nil, nil }
 func (m *pageTestTxn) StreamEventAt(logentry.StreamID, []byte, uint64) ([]byte, error) {
 	return nil, nil
@@ -147,6 +148,7 @@ func (m *pageTestTxn) Seek(commitrequest.ConsumerSeek, string) error {
 }
 func (m *pageTestTxn) Emits() int                                          { return 0 }
 func (m *pageTestTxn) TruncateStream(catalog.ObjectID, string, tenant.Key) {}
+func (m *pageTestTxn) TruncateQueue(catalog.ObjectID, string, tenant.Key)  {}
 func (m *pageTestTxn) PurgeStreams(tenant.Key)                             {}
 func (m *pageTestTxn) NewObjectID() (catalog.ObjectID, error)              { return 100, nil }
 func (m *pageTestTxn) TakeNumber(commitrequest.Mark, uint64) (uint64, error) {

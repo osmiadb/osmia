@@ -14,35 +14,50 @@ type Setting struct {
 	Value Expr
 }
 
-// CreateStream is CREATE STREAM.
-type CreateStream struct {
-	At          int
-	IfNotExists bool
-	Name        *ObjectName
+// EventDef is the definition of the events of a CREATE STREAM or a CREATE
+// QUEUE: the elements in (...), TENANT KEY (<column>) after them, and the
+// settings of WITH (...). The parser takes the elements that a table has,
+// so that the binder refuses those that the events do not have with their
+// reason.
+type EventDef struct {
+	// Elements is true when the statement writes (...) after the name.
+	Elements    bool
 	Columns     []*ColumnDef
 	Constraints []*Constraint
 	Indexes     []*IndexDef
 	Links       []*LinkDef
+	InTupleTTLs []Expr
 	// TenantKey is the column of TENANT KEY (<column>) after the elements,
 	// or nil.
-	TenantKey   *Ident
-	InTupleTTLs []Expr
+	TenantKey *Ident
 	// WithSettings is true when settings were written after WITH (...).
 	WithSettings bool
 	// Settings is nil when the statement writes no settings.
 	Settings []*Setting
 }
 
-// HasSchemaOrWith reports whether the statement uses the typed Stream syntax:
-// column/constraint/table elements or WITH (...).
-func (n *CreateStream) HasSchemaOrWith() bool {
-	return n.WithSettings || len(n.Columns) > 0 || len(n.Constraints) > 0 ||
-		len(n.Indexes) > 0 || len(n.Links) > 0 || n.TenantKey != nil ||
-		len(n.InTupleTTLs) > 0
+// CreateStream is CREATE STREAM. A statement that writes neither elements
+// nor WITH, and a statement with the settings in (<setting> = <value>, ...)
+// after the name, have the form of an untyped Stream: Elements and
+// WithSettings are false.
+type CreateStream struct {
+	At          int
+	IfNotExists bool
+	Name        *ObjectName
+	EventDef
 }
 
-// AlterStream is ALTER STREAM ... SET (...) or ALTER STREAM ... <action>.
-type AlterStream struct {
+// CreateQueue is CREATE QUEUE.
+type CreateQueue struct {
+	At          int
+	IfNotExists bool
+	Name        *ObjectName
+	EventDef
+}
+
+// AlterEvents is the part of ALTER STREAM and ALTER QUEUE after ALTER:
+// SET (...), or an action of the form of an action of ALTER TABLE.
+type AlterEvents struct {
 	At       int
 	Name     *ObjectName
 	Settings []*Setting
@@ -51,8 +66,22 @@ type AlterStream struct {
 	Alter *AlterTable
 }
 
+// AlterStream is ALTER STREAM ... SET (...) or ALTER STREAM ... <action>.
+type AlterStream struct{ AlterEvents }
+
+// AlterQueue is ALTER QUEUE ... SET (...) or ALTER QUEUE ... <action>.
+type AlterQueue struct{ AlterEvents }
+
 // DropStream is DROP STREAM.
 type DropStream struct {
+	At       int
+	IfExists bool
+	Name     *ObjectName
+	Cascade  bool
+}
+
+// DropQueue is DROP QUEUE. CASCADE drops what DROP QUEUE drops without it.
+type DropQueue struct {
 	At       int
 	IfExists bool
 	Name     *ObjectName
@@ -63,6 +92,12 @@ type DropStream struct {
 type TruncateStream struct {
 	At     int
 	Stream *ObjectName
+}
+
+// TruncateQueue is TRUNCATE QUEUE.
+type TruncateQueue struct {
+	At    int
+	Queue *ObjectName
 }
 
 // Emit is EMIT [ASYNC] INTO.
@@ -137,14 +172,23 @@ const (
 // Pos returns the offset of CREATE.
 func (n *CreateStream) Pos() int { return n.At }
 
+// Pos returns the offset of CREATE.
+func (n *CreateQueue) Pos() int { return n.At }
+
 // Pos returns the offset of ALTER.
-func (n *AlterStream) Pos() int { return n.At }
+func (n *AlterEvents) Pos() int { return n.At }
 
 // Pos returns the offset of DROP.
 func (n *DropStream) Pos() int { return n.At }
 
+// Pos returns the offset of DROP.
+func (n *DropQueue) Pos() int { return n.At }
+
 // Pos returns the offset of TRUNCATE.
 func (n *TruncateStream) Pos() int { return n.At }
+
+// Pos returns the offset of TRUNCATE.
+func (n *TruncateQueue) Pos() int { return n.At }
 
 // Pos returns the offset of EMIT.
 func (n *Emit) Pos() int { return n.At }
@@ -155,14 +199,26 @@ func (n *Cancel) Pos() int { return n.At }
 // Kind returns statements.CreateStream.
 func (*CreateStream) Kind() statements.Kind { return statements.CreateStream }
 
+// Kind returns statements.CreateQueue.
+func (*CreateQueue) Kind() statements.Kind { return statements.CreateQueue }
+
 // Kind returns statements.AlterStream.
 func (*AlterStream) Kind() statements.Kind { return statements.AlterStream }
+
+// Kind returns statements.AlterQueue.
+func (*AlterQueue) Kind() statements.Kind { return statements.AlterQueue }
 
 // Kind returns statements.DropStream.
 func (*DropStream) Kind() statements.Kind { return statements.DropStream }
 
+// Kind returns statements.DropQueue.
+func (*DropQueue) Kind() statements.Kind { return statements.DropQueue }
+
 // Kind returns statements.TruncateStream.
 func (*TruncateStream) Kind() statements.Kind { return statements.TruncateStream }
+
+// Kind returns statements.TruncateQueue.
+func (*TruncateQueue) Kind() statements.Kind { return statements.TruncateQueue }
 
 // Kind returns statements.Emit.
 func (*Emit) Kind() statements.Kind { return statements.Emit }
@@ -170,70 +226,102 @@ func (*Emit) Kind() statements.Kind { return statements.Emit }
 // Kind returns statements.Cancel.
 func (*Cancel) Kind() statements.Kind { return statements.Cancel }
 
-// createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<column or
-// constraint>, ...)] [WITH (<setting>, ...)] (as well as the legacy
-// (<setting> = <value>, ...) form).
+// createStream parses CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting>,
+// ...)], and the untyped form CREATE STREAM <stream> (<setting> = <value>,
+// ...).
 func (p *parser) createStream() *CreateStream {
 	c := &CreateStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
-	if isWord(p.peek(), "IF") && p.isKeywordAt(1, "NOT") {
-		p.advance()
-		p.advance()
-		p.expectKeyword("EXISTS")
-		c.IfNotExists = true
-	}
+	c.IfNotExists = p.ifNotExists()
 	c.Name = p.objectName("the name of a stream")
-	if p.peek().kind == tLParen {
-		if !p.startsStreamElements() {
-			c.Settings = p.settings()
-			return c
-		}
-		elems := &CreateTable{}
-		p.tableElements(elems)
-		c.Columns = elems.Columns
-		c.Constraints = elems.Constraints
-		c.Indexes = elems.Indexes
-		c.Links = elems.Links
-		c.InTupleTTLs = elems.InTupleTTLs
-		_, _, c.TenantKey = p.parseTrailingScope(false)
-	}
-	if p.acceptKeyword("WITH") {
-		c.WithSettings = true
+	if p.peek().kind == tLParen && !p.startsStreamElements() {
 		c.Settings = p.settings()
+		return c
 	}
+	p.eventDef(&c.EventDef)
 	return c
 }
 
+// createQueue parses CREATE QUEUE [IF NOT EXISTS] <queue> [(<column,
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting>,
+// ...)].
+func (p *parser) createQueue() *CreateQueue {
+	c := &CreateQueue{At: p.advance().pos}
+	p.expectKeyword("QUEUE")
+	c.IfNotExists = p.ifNotExists()
+	c.Name = p.objectName("the name of a queue")
+	p.eventDef(&c.EventDef)
+	return c
+}
+
+// ifNotExists parses IF NOT EXISTS, and reports whether the statement has
+// it.
+func (p *parser) ifNotExists() bool {
+	if !isWord(p.peek(), "IF") || !p.isKeywordAt(1, "NOT") {
+		return false
+	}
+	p.advance()
+	p.advance()
+	p.expectKeyword("EXISTS")
+	return true
+}
+
+// eventDef parses [(<element>, ...) [TENANT KEY (<column>)]] [WITH
+// (<setting>, ...)] into d. The elements are the elements of a table, and
+// TENANT KEY is the only scope: SHARED is no part of the statement.
+func (p *parser) eventDef(d *EventDef) {
+	if p.peek().kind == tLParen {
+		elems := &CreateTable{}
+		p.tableElements(elems)
+		d.Elements = true
+		d.Columns = elems.Columns
+		d.Constraints = elems.Constraints
+		d.Indexes = elems.Indexes
+		d.Links = elems.Links
+		d.InTupleTTLs = elems.InTupleTTLs
+		_, _, d.TenantKey = p.parseTrailingScope(false)
+	}
+	if p.acceptKeyword("WITH") {
+		d.WithSettings = true
+		d.Settings = p.settings()
+	}
+}
+
 // startsStreamElements reports whether a '(' after the Stream name in CREATE
-// STREAM begins column or constraint definitions rather than legacy
-// (<setting> = <value>, ...) settings.
+// STREAM begins column or constraint definitions rather than untyped
+// (<setting> = <value>, ...) settings: the settings begin with a name and
+// '='.
 func (p *parser) startsStreamElements() bool {
-	t1, t2 := p.peekAt(1), p.peekAt(2)
-	if isKeyword(t1, "CONSTRAINT") || isKeyword(t1, "PRIMARY") || isKeyword(t1, "UNIQUE") || isKeyword(t1, "CHECK") {
-		return true
-	}
-	if (isWord(t1, "INDEX") && t2.kind == tLParen) || (isWord(t1, "TTL") && t2.kind == tLParen) {
-		return true
-	}
-	if isWord(t1, "LINK") && (isName(t2) || t2.kind == tKeyword) {
-		return true
-	}
-	return isName(t1) && (isName(t2) || isKeyword(t2, "ARRAY") || isKeyword(t2, "MAP"))
+	return !isName(p.peekAt(1)) || p.peekAt(2).kind != tEq
 }
 
 // alterStream parses ALTER STREAM <stream> SET (<setting>, ...) or
 // ALTER STREAM <stream> <action>.
 func (p *parser) alterStream() *AlterStream {
-	a := &AlterStream{At: p.advance().pos}
-	p.expectKeyword("STREAM")
-	a.Name = p.objectName("the name of a stream")
+	return &AlterStream{p.alterEvents("STREAM", "the name of a stream")}
+}
+
+// alterQueue parses ALTER QUEUE <queue> SET (<setting>, ...) or ALTER QUEUE
+// <queue> <action>.
+func (p *parser) alterQueue() *AlterQueue {
+	return &AlterQueue{p.alterEvents("QUEUE", "the name of a queue")}
+}
+
+// alterEvents parses ALTER <object> <name> SET (<setting>, ...) or ALTER
+// <object> <name> <action>, where object is the keyword of the kind of the
+// object and want names its name in an error.
+func (p *parser) alterEvents(object, want string) AlterEvents {
+	a := AlterEvents{At: p.advance().pos}
+	p.expectKeyword(object)
+	a.Name = p.objectName(want)
 	if isWord(p.peek(), "SET") && !isWord(p.peekAt(1), "TTL") {
 		p.expectKeyword("SET")
 		a.Settings = p.settings()
 		return a
 	}
 	act := &AlterTable{At: a.At, Name: a.Name}
-	p.alterAction(act, "the name of a stream")
+	p.alterAction(act, want)
 	a.Alter = act
 	return a
 }
@@ -242,14 +330,30 @@ func (p *parser) alterStream() *AlterStream {
 func (p *parser) dropStream() *DropStream {
 	d := &DropStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
-	if isWord(p.peek(), "IF") && isWord(p.peekAt(1), "EXISTS") {
-		p.advance()
-		p.advance()
-		d.IfExists = true
-	}
+	d.IfExists = p.ifExists()
 	d.Name = p.objectName("the name of a stream")
 	d.Cascade = p.acceptKeyword("CASCADE")
 	return d
+}
+
+// dropQueue parses DROP QUEUE [IF EXISTS] <queue> [CASCADE].
+func (p *parser) dropQueue() *DropQueue {
+	d := &DropQueue{At: p.advance().pos}
+	p.expectKeyword("QUEUE")
+	d.IfExists = p.ifExists()
+	d.Name = p.objectName("the name of a queue")
+	d.Cascade = p.acceptKeyword("CASCADE")
+	return d
+}
+
+// ifExists parses IF EXISTS, and reports whether the statement has it.
+func (p *parser) ifExists() bool {
+	if !isWord(p.peek(), "IF") || !isWord(p.peekAt(1), "EXISTS") {
+		return false
+	}
+	p.advance()
+	p.advance()
+	return true
 }
 
 // settings parses '(' <name> = <expression>, ... ')' with at least one
@@ -277,6 +381,14 @@ func (p *parser) truncateStream() *TruncateStream {
 	tr := &TruncateStream{At: p.advance().pos}
 	p.expectKeyword("STREAM")
 	tr.Stream = p.objectName("the name of a stream")
+	return tr
+}
+
+// truncateQueue parses TRUNCATE QUEUE <queue>.
+func (p *parser) truncateQueue() *TruncateQueue {
+	tr := &TruncateQueue{At: p.advance().pos}
+	p.expectKeyword("QUEUE")
+	tr.Queue = p.objectName("the name of a queue")
 	return tr
 }
 

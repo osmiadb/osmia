@@ -310,6 +310,10 @@ func build(s bind.Statement) Plan {
 		return &DropStream{*s}
 	case *bind.TruncateStream:
 		return &TruncateStream{*s}
+	case *bind.CreateQueue:
+		return &CreateQueue{*s}
+	case *bind.TruncateQueue:
+		return &TruncateQueue{*s}
 	case *bind.Emit:
 		return &Emit{Subplans: nested(s.Nested), Emit: *s, Source: query(s.Query)}
 	case *bind.Cancel:

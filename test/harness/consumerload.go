@@ -118,7 +118,7 @@ var consumerSpecs = []consumerSpec{
 		def: catalog.Consumer{
 			Filter: "cw.#", StartAt: catalog.StartLatest, MaxInflightPerTenant: 6, AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 2, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
-			HasDeadLetterMaxAge: true, DeadLetterMaxAge: (14 * 24 * time.Hour).Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+			HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
 		},
 	},
 	{
@@ -126,7 +126,6 @@ var consumerSpecs = []consumerSpec{
 		def: catalog.Consumer{
 			Filter: "cw.paid.*", StartAt: catalog.StartLatest, MaxInflightPerTenant: 16, AckWaitMicros: (30 * time.Second).Microseconds(), MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault,
 			RetryDelayMinMicros: time.Second.Microseconds(), RetryDelayMaxMicros: (5 * time.Minute).Microseconds(),
-			HasDeadLetterMaxAge: true, DeadLetterMaxAge: (14 * 24 * time.Hour).Microseconds(), HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 30,
 		},
 	},
 }

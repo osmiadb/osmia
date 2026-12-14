@@ -121,8 +121,10 @@ type Txn interface {
 	// commit when the catalog changed after the snapshot.
 	DeleteRanges(r txn.Ranges) error
 	// UseStream records that a statement used the definition of the Stream
-	// id, as UseTable does for a table.
+	// id, as UseTable does for a table, and UseQueue the definition of the
+	// Queue id.
 	UseStream(id catalog.ObjectID, schema, object string)
+	UseQueue(id catalog.ObjectID, schema, object string)
 	// Emit adds the event e to the Stream id, whose name with its namespace
 	// is name, at the commit, to become visible as sch says, and counts
 	// size in the writes of the transaction. It returns what it did with the
@@ -152,8 +154,10 @@ type Txn interface {
 	// for the tenant of the transaction, as s says, at the commit.
 	Seek(s commitrequest.ConsumerSeek, name string) error
 	// TruncateStream deletes the events of the tenant tn of the Stream id
-	// at the commit, or its events with no tenant when tn is the zero Key.
+	// at the commit, or its events with no tenant when tn is the zero Key,
+	// and TruncateQueue the events of the Queue id.
 	TruncateStream(id catalog.ObjectID, name string, tn tenant.Key)
+	TruncateQueue(id catalog.ObjectID, name string, tn tenant.Key)
 	// PurgeStreams deletes the events of the tenant tn in each Stream of the
 	// catalog of the commit.
 	PurgeStreams(tn tenant.Key)
@@ -439,11 +443,21 @@ func useTables(tx Txn, p plan.Plan) {
 		useTableNominalTypes(tx, p.Def)
 	case *plan.AlterTable:
 		useTableNominalTypes(tx, p.Def)
+	case *plan.CreateStream:
+		useColumnsNominalTypes(tx, p.Def.Schema.Columns)
+	case *plan.CreateQueue:
+		useColumnsNominalTypes(tx, p.Def.Schema.Columns)
+	case *plan.AlterStream:
+		useColumnsNominalTypes(tx, bind.EventSchemaOf(p.Def).Columns)
 	}
 }
 
 func useTableNominalTypes(tx Txn, def *catalog.Table) {
-	for _, c := range def.Columns {
+	useColumnsNominalTypes(tx, def.Columns)
+}
+
+func useColumnsNominalTypes(tx Txn, cols []catalog.Column) {
+	for _, c := range cols {
 		useTypeNominal(tx, c.Type)
 	}
 }
@@ -586,11 +600,18 @@ func (r *run) execute(p plan.Plan, env *bind.Env) (Result, error) {
 	case *plan.CreateStream:
 		return r.createStream(p)
 	case *plan.AlterStream:
-		return Result{}, ddl.AlterStream(tx, p.Full, p.Def)
+		return r.alterEvents(p, env)
 	case *plan.DropStream:
+		if p.Kind == catalog.KindQueue {
+			return Result{}, ddl.DropQueue(tx, p.Namespace, p.Name, p.Full, p.ID)
+		}
 		return Result{}, ddl.DropStream(tx, p.Namespace, p.Name, p.Full, p.ID, p.Cascade)
 	case *plan.TruncateStream:
 		return r.truncateStream(p)
+	case *plan.CreateQueue:
+		return r.createQueue(p)
+	case *plan.TruncateQueue:
+		return r.truncateQueue(p)
 	case *plan.Emit:
 		return r.emit(p, env)
 	case *plan.Cancel:

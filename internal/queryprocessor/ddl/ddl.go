@@ -1,6 +1,7 @@
 // Package ddl writes the changes of the catalog that the DDL statements
 // make: the definitions and the names of the namespaces, the nominal types,
-// the tables, the Streams, and the Consumers, in the keys of the catalog.
+// the tables, the Streams, the Queues, and the Consumers, in the keys of the
+// catalog.
 //
 // Each function reads and writes through a Txn: the transaction of the
 // statement, which records the reads that decide its conflicts. A statement
@@ -8,11 +9,12 @@
 // name in EXPLAIN. Every definition that a statement writes goes through
 // putDefinition, which checks the limits of the catalog.
 //
-// The definitions of the tables keep the links between them, and the
-// definitions of the nominal types keep the columns that use them, so a
-// statement that changes one object also writes the definitions of the
-// objects on the other side (links.go). A Stream lists its Consumers in the
-// same way (consumer.go).
+// The definitions of the tables keep the links that point to them, also
+// from the events of the Streams and the Queues, and the definitions of the
+// nominal types keep the columns of tables, Streams, and Queues that use
+// them, so a statement that changes one object also writes the definitions
+// of the objects on the other side (links.go, stream.go). A Stream lists its
+// Consumers in the same way (consumer.go).
 //
 // The functions write no row of a table. When a statement takes a table, an
 // index, a unique constraint, or a column with AUTO_INCREMENT away, they
@@ -125,10 +127,10 @@ func CreateTable(tx Txn, ns catalog.ObjectID, name, full string, t *catalog.Tabl
 		return err
 	}
 	tx.Put(catalog.NameKey(ns, name), target)
-	if err := linkTargets(tx, t, full); err != nil {
+	if err := linkTargets(tx, catalog.KindTable, t.ID, t.Links, full); err != nil {
 		return err
 	}
-	return addTableTypeUsers(tx, t, full)
+	return addTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: t.ID, full: full, cols: t.Columns})
 }
 
 // checkColumnTypes fails with INVALID_REQUEST when a column of t has a type

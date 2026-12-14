@@ -24,7 +24,7 @@ func AlterTable(tx Txn, old, def *catalog.Table, full string, peers []catalog.Ta
 			return err
 		}
 	}
-	if err := syncAlteredTypeUsers(tx, old, def, full); err != nil {
+	if err := syncTypeUsers(tx, columnsUser{kind: catalog.KindTable, id: old.ID, full: full, cols: old.Columns}, columnsUser{kind: catalog.KindTable, id: def.ID, full: full, cols: def.Columns}); err != nil {
 		return err
 	}
 	spans, err := catalog.DroppedSpans(old, def)

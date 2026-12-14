@@ -99,28 +99,8 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		return nil, err
 	}
 	t.Shared = s.Scope == syntax.ScopeShared
-	for _, c := range s.Columns {
-		if err := checkColumnName(c.Name.Name); err != nil {
-			return nil, err
-		}
-		typ, err := b.bindColumnType(c.Type)
-		if err != nil {
-			return nil, err
-		}
-		if err := types.CheckStoredColumnType(typ); err != nil {
-			return nil, err
-		}
-		if _, dup := t.ColumnIndexByName(c.Name.Name); dup {
-			column := full + "." + c.Name.Name
-			//msgcheck:allow the message and the metadata hold the names of a column and a table, which the rule allows
-			return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the table %s has two columns with the name %s", full, c.Name.Name),
-				dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
-				//msgcheck:allow the name of an object is allowed in an error
-				dberr.Field(reasons.MetadataObjectName, column))
-		}
-		if _, err := t.AddColumn(c.Name.Name, typ); err != nil {
-			return nil, err
-		}
+	if err := b.declaredColumns(t, s, full); err != nil {
+		return nil, err
 	}
 	var pk *syntax.Constraint
 	for _, c := range s.Constraints {
@@ -173,6 +153,36 @@ func (b *binder) tableDefinition(s *syntax.CreateTable, full string) (*catalog.T
 		}
 	}
 	return t, nil
+}
+
+// declaredColumns adds the columns of the statement s to t, in their order,
+// each with its name and its type, which follow the rules of a column. full
+// is the name of the object of t with its namespace.
+func (b *binder) declaredColumns(t *catalog.Table, s *syntax.CreateTable, full string) error {
+	for _, c := range s.Columns {
+		if err := checkColumnName(c.Name.Name); err != nil {
+			return err
+		}
+		typ, err := b.bindColumnType(c.Type)
+		if err != nil {
+			return err
+		}
+		if err := types.CheckStoredColumnType(typ); err != nil {
+			return err
+		}
+		if _, dup := t.ColumnIndexByName(c.Name.Name); dup {
+			column := full + "." + c.Name.Name
+			//msgcheck:allow the message and the metadata hold the names of a column and an object, which the rule allows
+			return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("%s has two columns with the name %s", full, c.Name.Name),
+				dberr.Field(reasons.MetadataObjectType, catalog.ObjectColumn),
+				//msgcheck:allow the name of an object is allowed in an error
+				dberr.Field(reasons.MetadataObjectName, column))
+		}
+		if _, err := t.AddColumn(c.Name.Name, typ); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // tenantKey makes the column of the TENANT KEY of the statement s, when it

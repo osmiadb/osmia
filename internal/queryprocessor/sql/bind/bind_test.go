@@ -367,16 +367,12 @@ func TestBindProjectionsCastAndUnnestForms(t *testing.T) {
 	}
 }
 
-// Typed CREATE STREAM, column/constraint ALTER STREAM actions, and typed EMIT
-// return UNIMPLEMENTED until their execution support is built.
-func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
+// The statements and the forms that this server does not build, such as
+// typed EMIT, return UNIMPLEMENTED.
+func TestUnbuiltFormsReturnUnimplemented(t *testing.T) {
 	var n int
 	c := oneTable{t: items(t), reads: &n}
 	for _, sql := range []string{
-		"CREATE STREAM s (id INT64, CHECK (id >= 0)) WITH (retention = 'LIMITS')",
-		"CREATE STREAM s WITH (retention = 'WORKQUEUE')",
-		"ALTER STREAM s ADD COLUMN note Nullable(STRING)",
-		"ALTER STREAM s RENAME TO s2",
 		"EMIT INTO s (id) VALUES (1)",
 		"EMIT INTO s",
 		"EMIT ASYNC INTO s (id) VALUES (1)",
@@ -389,8 +385,6 @@ func TestTypedStreamFormsReturnUnimplementedUntilBuilt(t *testing.T) {
 		"SELECT * FROM unsettled_events(w)",
 		"SELECT * FROM completed_events(w)",
 		"CREATE TABLE ttl_t (id INT64, at TIMESTAMP, PRIMARY KEY (id), TTL (at))",
-		"CREATE CONSUMER c2 ON s START AT EARLIEST",
-		"CREATE CONSUMER c3 ON s WITH (ack_wait = '30 seconds')",
 		"REDRIVE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
 		"DELETE FROM dead_letters(w) AS d WHERE d.redrive_count = 0 LIMIT 5",
 		"INSERT INTO dead_letters(w) (id) VALUES (1)",

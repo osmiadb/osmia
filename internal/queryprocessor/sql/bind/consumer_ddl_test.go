@@ -86,7 +86,6 @@ func TestTheDefinitionOfAConsumer(t *testing.T) {
 	want := catalog.Consumer{
 		Stream: 3, StreamSchema: "public", StreamName: "log", Filter: "#", StartAt: catalog.StartTime, StartAtMicros: 2_000_000,
 		MaxInflightPerTenant: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20, MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
-		HasDeadLetterMaxAge: true, DeadLetterMaxAge: 14 * 24 * 3600 * 1_000_000,
 	}
 	if got := *s.(*CreateConsumer).Def; got != want {
 		t.Errorf("CREATE CONSUMER binds to %+v, want %+v", got, want)

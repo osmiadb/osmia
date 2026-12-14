@@ -281,7 +281,8 @@ func (b *binder) dropColumn(s *syntax.AlterTable, a *AlterTable) error {
 // the table in front of a column writes the new name.
 func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 	to := s.NewName.Name
-	if err := types.CheckName("table", to); err != nil {
+	objectType, word := a.object()
+	if err := types.CheckName(word, to); err != nil {
 		return err
 	}
 	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
@@ -294,9 +295,10 @@ func (b *binder) renameTable(s *syntax.AlterTable, a *AlterTable) error {
 		return err
 	}
 	if found {
-		//msgcheck:allow the message and the metadata hold the names of a namespace and a table, which the rule allows
-		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the table %s", nsName, full),
-			dberr.Field(reasons.MetadataObjectType, catalog.ObjectTable),
+		//msgcheck:allow the message and the metadata hold the names of a namespace and an object, which the rule allows
+		return dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the %s %s", nsName, word, full),
+			//msgcheck:allow the type of an object is a constant
+			dberr.Field(reasons.MetadataObjectType, objectType),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, full))
 	}

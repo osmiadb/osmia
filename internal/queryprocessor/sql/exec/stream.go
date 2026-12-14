@@ -176,6 +176,27 @@ func (r *run) createStream(p *plan.CreateStream) (Result, error) {
 	return Result{}, ddl.CreateStream(r.tx, p.Namespace, p.Name, p.Full, def)
 }
 
+// createQueue runs the plan p of a CREATE QUEUE, as createStream runs a
+// CREATE STREAM.
+func (r *run) createQueue(p *plan.CreateQueue) (Result, error) {
+	id, err := r.tx.NewObjectID()
+	if err != nil {
+		return Result{}, err
+	}
+	def := p.Def.Clone()
+	def.ID = id
+	return Result{}, ddl.CreateQueue(r.tx, p.Namespace, p.Name, p.Full, def)
+}
+
+// truncateQueue runs the plan p of a TRUNCATE QUEUE, as truncateStream runs
+// a TRUNCATE STREAM. The commit fails with OBJECT_NOT_FOUND when the Queue
+// is gone.
+func (r *run) truncateQueue(p *plan.TruncateQueue) (Result, error) {
+	r.tx.UseQueue(p.ID, p.Schema, p.Object)
+	r.tx.TruncateQueue(p.ID, p.Name, p.Tenant)
+	return Result{}, nil
+}
+
 // truncateStream runs the plan p of a TRUNCATE STREAM. It deletes the events
 // of the tenant of the transaction, or the events with no tenant, at the
 // commit, so it reads no event, and the reads of the transaction see the

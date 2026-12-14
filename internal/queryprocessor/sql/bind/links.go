@@ -248,7 +248,7 @@ func (b *binder) addTableLink(t *catalog.Table, ld *syntax.LinkDef, s *syntax.Cr
 		if err != nil {
 			return err
 		}
-		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: catalog.KindTable, Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced})
+		peer.AddIncomingTableLink(catalog.IncomingTableLink{ChildKind: a.childKind(), Table: t.ID, Link: linkID, TableName: full, LinkName: name, Enforced: ld.Enforced})
 	}
 	if a != nil {
 		return checkLinkIndexes(t, t.Links[len(t.Links)-1], full)

@@ -228,15 +228,22 @@ func (s *StreamScan) ReadName() catalog.ReadName {
 // CreateStream is the plan of a CREATE STREAM.
 type CreateStream struct{ bind.CreateStream }
 
-// AlterStream is the plan of an ALTER STREAM.
+// CreateQueue is the plan of a CREATE QUEUE.
+type CreateQueue struct{ bind.CreateQueue }
+
+// AlterStream is the plan of an ALTER STREAM or an ALTER QUEUE.
 type AlterStream struct{ bind.AlterStream }
 
-// DropStream is the plan of a DROP STREAM.
+// DropStream is the plan of a DROP STREAM or a DROP QUEUE.
 type DropStream struct{ bind.DropStream }
 
 // TruncateStream is the plan of a TRUNCATE STREAM. It reads no key and no
 // range.
 type TruncateStream struct{ bind.TruncateStream }
+
+// TruncateQueue is the plan of a TRUNCATE QUEUE. It reads no key and no
+// range.
+type TruncateQueue struct{ bind.TruncateQueue }
 
 // Emit is the plan of an EMIT. Source gives the parts of each event, and
 // reads the ranges of its scans.
@@ -258,6 +265,8 @@ type Cancel struct {
 
 func (*CreateStream) planned()   {}
 func (*AlterStream) planned()    {}
+func (*CreateQueue) planned()    {}
+func (*TruncateQueue) planned()  {}
 func (*DropStream) planned()     {}
 func (*TruncateStream) planned() {}
 func (*Emit) planned()           {}

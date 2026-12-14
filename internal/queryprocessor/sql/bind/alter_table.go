@@ -20,6 +20,10 @@ type AlterTable struct {
 	// Peers are the definitions of the other tables that the statement
 	// changes, such as the target of a link that the statement removes.
 	Peers []catalog.TableDefinition
+	// Events are the definitions of the Streams and the Queues that the
+	// statement changes, such as those whose links point to a table that
+	// RENAME TO renames.
+	Events []catalog.Definition
 	// Origin is the DEFAULT of the column that ADD COLUMN adds, when the
 	// rows that are there take it: the statement evaluates it once, at the
 	// transaction time, into the OriginDefault of the column in Def. It is
@@ -32,6 +36,34 @@ type AlterTable struct {
 	// type and its base scalar type, deferring LINK-to-PK exact type validation
 	// to the end of the DDL ExecuteTx.
 	CheckLinks bool
+	// kind is the kind of the object of the statement: KindTable, or
+	// KindStream or KindQueue when ALTER STREAM or ALTER QUEUE changes the
+	// events of the object as the columns of a table without a primary key
+	// (alter_stream.go).
+	kind catalog.ObjectKind
+}
+
+// object returns the type of the object of a, as the metadata of an error
+// names it, such as "TABLE", and its kind in the words of a message, such as
+// "table".
+func (a *AlterTable) object() (objectType, word string) {
+	switch a.kind {
+	case catalog.KindStream:
+		return catalog.ObjectStream, "stream"
+	case catalog.KindQueue:
+		return catalog.ObjectQueue, "queue"
+	case catalog.KindNamespace, catalog.KindTable, catalog.KindConsumer, catalog.KindType:
+	}
+	return catalog.ObjectTable, "table"
+}
+
+// childKind returns the kind of the object of a, as a link that points from
+// it names it.
+func (a *AlterTable) childKind() catalog.ObjectKind {
+	if a.kind == 0 {
+		return catalog.KindTable
+	}
+	return a.kind
 }
 
 // Rename is a new name of a table in its namespace.
@@ -57,7 +89,7 @@ func (b *binder) bindAlterTable(s *syntax.AlterTable) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &AlterTable{Full: nsName + "." + s.Name.Name.Name, Old: t, Def: t.Clone()}
+	a := &AlterTable{Full: nsName + "." + s.Name.Name.Name, Old: t, Def: t.Clone(), kind: catalog.KindTable}
 	if class, fixed := actionClass(s); fixed {
 		if err := b.checkAlterClass(s, a, class); err != nil {
 			return nil, err

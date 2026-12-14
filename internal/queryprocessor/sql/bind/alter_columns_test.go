@@ -177,9 +177,10 @@ func TestAddColumnOfAValueForEveryRowAppliesAtOnce(t *testing.T) {
 }
 
 // ADD COLUMN of a column that does not allow NULL and has no DEFAULT gives
-// no value to the rows that are there, and fails with INVALID_REQUEST, also
-// on a table that the transaction created. The other rules of a column of
-// CREATE TABLE hold.
+// no value to the rows that are there, and fails with INVALID_REQUEST on a
+// table that existed before the transaction. A table that the transaction
+// created has no rows, and takes it. The other rules of a column of CREATE
+// TABLE hold.
 func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 	s := newSchema(t, createItems)
 	none := tables{}
@@ -190,7 +191,6 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 		meta     map[string]string
 	}{
 		{"ALTER TABLE items ADD COLUMN note STRING", s.tabs, reasons.InvalidRequest, nil},
-		{"ALTER TABLE items ADD COLUMN note STRING", none, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN note STRING DEFAULT NULL", s.tabs, reasons.InvalidRequest, nil},
 		{"ALTER TABLE items ADD COLUMN name Nullable(STRING)", s.tabs, reasons.ObjectAlreadyExists, map[string]string{"objectType": "COLUMN", "objectName": "public.items.name"}},
 		{"ALTER TABLE items ADD COLUMN _note Nullable(STRING)", s.tabs, reasons.InvalidValue, nil},
@@ -207,6 +207,14 @@ func TestAddColumnKeepsTheRulesOfAColumn(t *testing.T) {
 	} {
 		_, err := s.alterIn(c.sql, c.snapshot)
 		wantError(t, c.sql, err, c.want, c.meta)
+	}
+	const add = "ALTER TABLE items ADD COLUMN note STRING"
+	a, err := s.alterIn(add, none)
+	if err != nil {
+		t.Fatalf("%s on a table that the transaction created: %v", add, err)
+	}
+	if c := a.Def.Columns[len(a.Def.Columns)-1]; c.Name != "note" || a.Origin != nil {
+		t.Errorf("%s added the column %q with Origin %+v, want note without Origin", add, c.Name, a.Origin)
 	}
 }
 

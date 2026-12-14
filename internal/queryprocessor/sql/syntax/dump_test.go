@@ -422,41 +422,33 @@ func dumpTo(b *strings.Builder, n any) {
 		}
 		list("purge-tenant", items...)
 	case *CreateStream:
-		items := []any{}
-		if n.IfNotExists {
-			items = append(items, "if-not-exists")
-		}
-		items = append(items, n.Name)
-		for _, c := range n.Columns {
-			items = append(items, dumpColumn(c))
-		}
-		for _, c := range n.Constraints {
-			items = append(items, dumpConstraint(c))
-		}
-		for _, ix := range n.Indexes {
-			items = append(items, "(index "+dump(ix.Column)+")")
-		}
-		for _, l := range n.Links {
-			items = append(items, dumpLink(l))
-		}
-		if n.TenantKey != nil {
-			items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
-		}
-		for _, ttl := range n.InTupleTTLs {
-			items = append(items, "(ttl "+dump(ttl)+")")
-		}
-		if n.WithSettings {
-			items = append(items, "(with "+settings(n.Settings)+")")
-		} else if n.Settings != nil {
-			items = append(items, settings(n.Settings))
-		}
-		list("create-stream", items...)
+		list("create-stream", eventItems(n.IfNotExists, n.Name, &n.EventDef)...)
+	case *CreateQueue:
+		list("create-queue", eventItems(n.IfNotExists, n.Name, &n.EventDef)...)
 	case *AlterStream:
 		if n.Alter != nil {
 			list("alter-stream", n.Name, dumpAlter(n.Alter))
 			break
 		}
 		list("alter-stream", n.Name, settings(n.Settings))
+	case *AlterQueue:
+		if n.Alter != nil {
+			list("alter-queue", n.Name, dumpAlter(n.Alter))
+			break
+		}
+		list("alter-queue", n.Name, settings(n.Settings))
+	case *DropQueue:
+		items := []any{}
+		if n.IfExists {
+			items = append(items, "if-exists")
+		}
+		items = append(items, n.Name)
+		if n.Cascade {
+			items = append(items, "cascade")
+		}
+		list("drop-queue", items...)
+	case *TruncateQueue:
+		list("truncate-queue", n.Queue)
 	case *DropStream:
 		items := []any{}
 		if n.IfExists {
@@ -860,4 +852,38 @@ func settings(list []*Setting) string {
 		s[i] = dump(st.Name) + " = " + dump(st.Value)
 	}
 	return "(settings " + strings.Join(s, ", ") + ")"
+}
+
+// eventItems returns the items of the dump of a CREATE STREAM or a CREATE
+// QUEUE.
+func eventItems(ifNotExists bool, name *ObjectName, n *EventDef) []any {
+	items := []any{}
+	if ifNotExists {
+		items = append(items, "if-not-exists")
+	}
+	items = append(items, name)
+	for _, c := range n.Columns {
+		items = append(items, dumpColumn(c))
+	}
+	for _, c := range n.Constraints {
+		items = append(items, dumpConstraint(c))
+	}
+	for _, ix := range n.Indexes {
+		items = append(items, "(index "+dump(ix.Column)+")")
+	}
+	for _, l := range n.Links {
+		items = append(items, dumpLink(l))
+	}
+	if n.TenantKey != nil {
+		items = append(items, "(tenant-key "+dump(n.TenantKey)+")")
+	}
+	for _, ttl := range n.InTupleTTLs {
+		items = append(items, "(ttl "+dump(ttl)+")")
+	}
+	if n.WithSettings {
+		items = append(items, "(with "+settings(n.Settings)+")")
+	} else if n.Settings != nil {
+		items = append(items, settings(n.Settings))
+	}
+	return items
 }

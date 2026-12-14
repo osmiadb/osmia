@@ -18,8 +18,8 @@ func TestGeneratesAHandlerForEachStatement(t *testing.T) {
 	src := string(want["internal/gen/defs/statements/zz_generated.go"])
 	for _, line := range []string{
 		"\t// KillSession returns what handles KILL SESSION.\n\tKillSession(k Kind) H\n",
-		"\tt.h[47] = impl.KillSession(KillSession)\n\tt.h[48] = impl.Begin(Begin)\n",
-		"= Kind{47} // KILL SESSION\n",
+		"\tt.h[51] = impl.KillSession(KillSession)\n\tt.h[52] = impl.Begin(Begin)\n",
+		"= Kind{51} // KILL SESSION\n",
 		"\t{name: \"KILL SESSION\", class: Class{9}, hasCount: false},\n",
 		"\t{name: \"INSERT\", class: Class{2}, hasCount: true},\n",
 		"\t{name: \"PURGE TENANT\", class: Class{4}, hasCount: false},\n",
@@ -73,27 +73,27 @@ func TestRejectsABrokenListOfStatements(t *testing.T) {
 		{
 			name: "a statement whose name is in lower case",
 			edit: edit(statementsPath, `name: "PAUSE JOB"`, `name: "pause job"`),
-			want: `defs/statements.txtpb: statement 40: the name "pause job" must be keywords in upper case`,
+			want: `defs/statements.txtpb: statement 44: the name "pause job" must be keywords in upper case`,
 		},
 		{
 			name: "a statement whose name has two spaces",
 			edit: edit(statementsPath, `name: "PAUSE JOB"`, `name: "PAUSE  JOB"`),
-			want: `defs/statements.txtpb: statement 40: the name "PAUSE  JOB" must be keywords in upper case`,
+			want: `defs/statements.txtpb: statement 44: the name "PAUSE  JOB" must be keywords in upper case`,
 		},
 		{
 			name: "a statement whose name is not unique",
 			edit: edit(statementsPath, `name: "RESUME JOB"`, `name: "PAUSE JOB"`),
-			want: `defs/statements.txtpb: statement 41: the name "PAUSE JOB" is not unique`,
+			want: `defs/statements.txtpb: statement 45: the name "PAUSE JOB" is not unique`,
 		},
 		{
 			name: "a statement of a class that is not in the list",
 			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"", "  name: \"PAUSE JOB\"\n  class: \"jobs\""),
-			want: `defs/statements.txtpb: statement 40: PAUSE JOB has the class "jobs", which is not a class of the list`,
+			want: `defs/statements.txtpb: statement 44: PAUSE JOB has the class "jobs", which is not a class of the list`,
 		},
 		{
 			name: "a statement with no result",
 			edit: edit(statementsPath, "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n  result {}\n", "  name: \"PAUSE JOB\"\n  class: \"job_control\"\n"),
-			want: `defs/statements.txtpb: statement 40: PAUSE JOB has no result; give what it returns, or "result {}"`,
+			want: `defs/statements.txtpb: statement 44: PAUSE JOB has no result; give what it returns, or "result {}"`,
 		},
 		{
 			name: "a count with a link",

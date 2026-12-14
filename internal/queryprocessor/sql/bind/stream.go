@@ -3,6 +3,7 @@ package bind
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -47,25 +48,18 @@ type CreateStream struct {
 	Def *catalog.Stream
 }
 
-// AlterStream is an ALTER STREAM of a Stream that exists.
-type AlterStream struct {
-	// Full is the name of the Stream with its namespace.
-	Full string
-	// Def is the definition of the Stream after the statement: the
-	// definition that the statement read, with the settings of the
-	// statement.
-	Def *catalog.Stream
-}
-
-// DropStream is a DROP STREAM of a Stream that exists.
+// DropStream is a DROP STREAM of a Stream that exists, or a DROP QUEUE of a
+// Queue that exists.
 type DropStream struct {
-	// Namespace is the namespace of the Stream, Name the name of the
-	// Stream in it, Full the name with the namespace, and ID its object ID.
+	// Kind is KindStream or KindQueue.
+	Kind catalog.ObjectKind
+	// Namespace is the namespace of the object, Name the name of the object
+	// in it, Full the name with the namespace, and ID its object ID.
 	Namespace  catalog.ObjectID
 	Name, Full string
 	ID         catalog.ObjectID
 	// Cascade is true when the statement drops the Consumers of the Stream
-	// with it.
+	// with it. Nothing depends on a Queue.
 	Cascade bool
 }
 
@@ -256,70 +250,96 @@ func (b *binder) streamSource(name *syntax.TableName, sc *scope) (Source, error)
 	return &s, nil
 }
 
-// bindCreateStream binds CREATE STREAM [IF NOT EXISTS] <stream> [(<setting>
-// = <value>, ...)]. It reads the names of the namespace and of the Stream
-// through Reads, so the transaction reads that the name is not used. With IF
-// NOT EXISTS, a name that an object already has binds to Nothing, and the
-// statement does not check its settings.
+// bindCreateStream binds CREATE STREAM [IF NOT EXISTS] <stream> [(<column,
+// constraint, or link>, ...) [TENANT KEY (<column>)]] [WITH (<setting> =
+// <value>, ...)], and the untyped form CREATE STREAM <stream> (<setting> =
+// <value>, ...), whose events have no columns and the tenant of the
+// transaction that emits them. A statement that writes neither the
+// elements nor WITH has the form of either, which give the same Stream. It
+// reads the names of the namespace and of the Stream through Reads, so the
+// transaction reads that the name is not used. With IF NOT EXISTS, a name
+// that an object already has binds to Nothing, and the statement does not
+// check its definition.
 func (b *binder) bindCreateStream(s *syntax.CreateStream) (Statement, error) {
-	if s.HasSchemaOrWith() {
-		return nil, notBuilt("this server does not build typed streams")
-	}
-	ns, nsName, err := namespace(s.Name.Schema, b.catalog.Reads)
-	if err != nil {
-		return nil, err
-	}
-	name := s.Name.Name.Name
-	full := nsName + "." + name
-	_, found, err := b.catalog.Reads.Name(ns, name)
-	if err != nil {
-		return nil, err
-	}
-	if found {
-		if s.IfNotExists {
-			return &Nothing{}, nil
-		}
-		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
-		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the stream %s", nsName, full),
-			dberr.Field(reasons.MetadataObjectType, catalog.ObjectStream),
-			//msgcheck:allow the name of an object is allowed in an error
-			dberr.Field(reasons.MetadataObjectName, full))
-	}
-	if err := types.CheckName("stream", name); err != nil {
-		return nil, err
-	}
-	values, err := ddlsettings.Stream.Check(ddlsettings.Create, s.Settings)
-	if err != nil {
-		return nil, err
+	n, err := b.newObject(s.Name, s.IfNotExists, catalog.ObjectStream)
+	if err != nil || n == nil {
+		return nothingOr(n, err)
 	}
 	def := catalog.NewStream(0)
-	if err := setStream(def, values); err != nil {
+	if !s.Elements && !s.WithSettings {
+		values, err := ddlsettings.UntypedStream.Check(ddlsettings.Create, s.Settings)
+		if err != nil {
+			return nil, err
+		}
+		if err := setStream(def, values); err != nil {
+			return nil, err
+		}
+		return &CreateStream{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
+	}
+	if def.Schema, err = b.eventSchema(&s.EventDef, s.Name, n.full, catalog.KindStream); err != nil {
 		return nil, err
 	}
-	return &CreateStream{Namespace: ns, Name: name, Full: full, Def: def}, nil
+	if err := setEventSettings(def, s.Settings, ddlsettings.Create); err != nil {
+		return nil, err
+	}
+	return &CreateStream{Namespace: n.ns, Name: n.name, Full: n.full, Def: def}, nil
+}
+
+// newName is the name of an object that a CREATE makes: its namespace and
+// the name of it, its name in it, and its name with the namespace.
+type newName struct {
+	ns                 catalog.ObjectID
+	schema, name, full string
+}
+
+// newObject returns the name name of the object of the type objectType that
+// a CREATE makes, or nil when IF NOT EXISTS finds an object with the name,
+// as ifNotExists says. It reads the names of the namespace and of the
+// object through Reads, so the transaction reads that the name is not used.
+// A name that an object already has fails with OBJECT_ALREADY_EXISTS
+// without IF NOT EXISTS, and a name that breaks the rules of names fails
+// with INVALID_VALUE.
+func (b *binder) newObject(name *syntax.ObjectName, ifNotExists bool, objectType string) (*newName, error) {
+	ns, nsName, err := namespace(name.Schema, b.catalog.Reads)
+	if err != nil {
+		return nil, err
+	}
+	n := &newName{ns: ns, schema: nsName, name: name.Name.Name, full: nsName + "." + name.Name.Name}
+	_, found, err := b.catalog.Reads.Name(ns, n.name)
+	if err != nil {
+		return nil, err
+	}
+	word := strings.ToLower(objectType)
+	if found {
+		if ifNotExists {
+			return nil, nil
+		}
+		//msgcheck:allow the message and the metadata hold the type and the name of an object, which the rule allows
+		return nil, dberr.New(reasons.ObjectAlreadyExists, fmt.Sprintf("the namespace %s already has an object with the name of the %s %s", nsName, word, n.full),
+			//msgcheck:allow the type of an object is a constant of the callers
+			dberr.Field(reasons.MetadataObjectType, objectType),
+			//msgcheck:allow the name of an object is allowed in an error
+			dberr.Field(reasons.MetadataObjectName, n.full))
+	}
+	if err := types.CheckName(word, n.name); err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+// nothingOr returns Nothing when newObject found the name and IF NOT EXISTS,
+// which n nil and no err say, and err otherwise.
+func nothingOr(n *newName, err error) (Statement, error) {
+	if err == nil && n == nil {
+		return &Nothing{}, nil
+	}
+	return nil, err
 }
 
 // bindAlterStream binds ALTER STREAM <stream> SET (<setting> = <value>,
-// ...). It reads the names and the definition of the Stream through Reads,
-// so the transaction reads the definition that it changes. retention does
-// not change after CREATE STREAM.
+// ...) and ALTER STREAM <stream> <action>, as bindAlterEvents does.
 func (b *binder) bindAlterStream(s *syntax.AlterStream) (Statement, error) {
-	if s.Alter != nil {
-		return nil, notBuilt("this server does not build column or constraint actions on ALTER STREAM")
-	}
-	old, nsName, err := stream(s.Name, b.catalog.Reads)
-	if err != nil {
-		return nil, err
-	}
-	values, err := ddlsettings.Stream.Check(ddlsettings.Alter, s.Settings)
-	if err != nil {
-		return nil, err
-	}
-	def := old.Clone()
-	if err := setStream(def, values); err != nil {
-		return nil, err
-	}
-	return &AlterStream{Full: nsName + "." + s.Name.Name.Name, Def: def}, nil
+	return b.bindAlterEvents(catalog.KindStream, &s.AlterEvents)
 }
 
 // setStream sets the settings values of a CREATE STREAM or an ALTER STREAM in
@@ -369,7 +389,7 @@ func (b *binder) bindDropStream(s *syntax.DropStream) (Statement, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DropStream{Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: def.ID, Cascade: s.Cascade}, nil
+	return &DropStream{Kind: catalog.KindStream, Namespace: ns, Name: s.Name.Name.Name, Full: nsName + "." + s.Name.Name.Name, ID: def.ID, Cascade: s.Cascade}, nil
 }
 
 // bindTruncateStream binds TRUNCATE STREAM <stream>. The statement only uses

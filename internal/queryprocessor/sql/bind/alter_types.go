@@ -211,8 +211,8 @@ func (b *binder) checkLinkedKey(t *catalog.Table, col catalog.Column, to types.T
 	}
 	if isPK && len(t.IncomingTableLinks) > 0 {
 		l := t.IncomingTableLinks[0]
-		//msgcheck:allow the message and the metadata hold the names of tables, a column, and a link, which the rule allows
-		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the link %s of the table %s points to its rows; drop that link first", col.Name, l.LinkName, l.TableName),
+		//msgcheck:allow the message and the metadata hold the names of objects, a column, and a link, and the kind of an object, which the rule allows
+		return dberr.New(reasons.DependentsExist, fmt.Sprintf("SET DATA TYPE changes the type of the primary key column %s, and the link %s of the %s %s points to its rows; drop that link first", col.Name, l.LinkName, l.ChildKind, l.TableName),
 			dberr.Field(reasons.MetadataObjectType, catalog.ObjectLink),
 			//msgcheck:allow the name of an object is allowed in an error
 			dberr.Field(reasons.MetadataObjectName, catalog.LinkName(l.TableName, l.LinkName)))

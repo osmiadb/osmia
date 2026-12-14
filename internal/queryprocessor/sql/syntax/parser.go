@@ -469,6 +469,14 @@ func (p *parser) statement() Statement {
 		return p.alterStream()
 	case isWord(t, "DROP") && isWord(p.peekAt(1), "STREAM"):
 		return p.dropStream()
+	case isWord(t, "TRUNCATE") && isWord(p.peekAt(1), "QUEUE"):
+		return p.truncateQueue()
+	case isWord(t, "CREATE") && isWord(p.peekAt(1), "QUEUE"):
+		return p.createQueue()
+	case isWord(t, "ALTER") && isWord(p.peekAt(1), "QUEUE"):
+		return p.alterQueue()
+	case isWord(t, "DROP") && isWord(p.peekAt(1), "QUEUE"):
+		return p.dropQueue()
 	case isWord(t, "CREATE") && isWord(p.peekAt(1), "CONSUMER"):
 		return p.createConsumer()
 	case isWord(t, "ALTER") && isWord(p.peekAt(1), "CONSUMER"):

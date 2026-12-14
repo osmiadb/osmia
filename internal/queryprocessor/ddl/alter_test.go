@@ -134,14 +134,14 @@ func TestAlterTableChecksTheLimitsOfEachDefinitionThatItWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := full()
-	err := AlterTable(m, old, grown, "public.indexed", nil)
+	err := AlterTable(m, old, grown, "public.indexed", nil, nil)
 	wantLimit(t, "a larger table on a full catalog", err, "catalog")
-	err = AlterTable(m, old, old.Clone(), "public.indexed", []catalog.TableDefinition{{Def: grownPeer, Name: "public.peer"}})
+	err = AlterTable(m, old, old.Clone(), "public.indexed", []catalog.TableDefinition{{Def: grownPeer, Name: "public.peer"}}, nil)
 	wantLimit(t, "a larger peer on a full catalog", err, "catalog")
 
 	smaller := old.Clone()
 	smaller.Indexes = nil
-	if err := AlterTable(m, old, smaller, "public.indexed", nil); err != nil {
+	if err := AlterTable(m, old, smaller, "public.indexed", nil, nil); err != nil {
 		t.Fatalf("a smaller table on a full catalog: %v", err)
 	}
 	if v, _, _ := m.get(catalog.DescriptorKey(old.ID)); !bytes.Equal(v, encodedDefinition(t, smaller)) {
@@ -156,7 +156,7 @@ func TestAlterTableChecksTheLimitsOfEachDefinitionThatItWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	wide.Columns[len(wide.Columns)-1].Default = &catalog.Expression{SQL: "'" + string(bytes.Repeat([]byte("x"), catalog.DefinitionMaxBytes)) + "'"}
-	err = AlterTable(&rangesTxn{memTxn: &memTxn{keys: map[string][]byte{}}}, old, wide, "public.indexed", nil)
+	err = AlterTable(&rangesTxn{memTxn: &memTxn{keys: map[string][]byte{}}}, old, wide, "public.indexed", nil, nil)
 	wantLimit(t, "a definition over its limit", err, "definition")
 }
 
@@ -183,7 +183,7 @@ func TestCreateAndAlterTableRefuseATypeThatNoColumnCanHave(t *testing.T) {
 		old := oneColumnTable(t, 9)
 		r := &rangesTxn{memTxn: &memTxn{keys: map[string][]byte{}}}
 		r.Put(catalog.DescriptorKey(old.ID), encodedDefinition(t, old))
-		err = AlterTable(r, old, tbl, "public.t", nil)
+		err = AlterTable(r, old, tbl, "public.t", nil, nil)
 		wantReason(t, "AlterTable to a column of the type "+typ.String(), err, reasons.InvalidRequest)
 		if v, _, _ := r.get(catalog.DescriptorKey(old.ID)); !bytes.Equal(v, encodedDefinition(t, old)) {
 			t.Errorf("AlterTable to a column of the type %s wrote the definition", typ)

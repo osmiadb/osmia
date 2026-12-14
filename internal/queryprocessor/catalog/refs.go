@@ -44,6 +44,13 @@ type TableDefinition struct {
 	Name string
 }
 
+// Definition is the definition of an object of any kind that a statement
+// writes, with the name of the object and its namespace.
+type Definition struct {
+	Def  Descriptor
+	Name string
+}
+
 // Links holds what the checks of the links of a write to a table read: the
 // targets of the links of the table, and the links that point to the
 // table. bind fills it for a statement that writes the table.

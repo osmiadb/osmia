@@ -9,6 +9,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"github.com/osmiadb/osmia/internal/dberr"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
@@ -25,6 +26,10 @@ func settingsOf(t *testing.T, sql string) (Op, []*syntax.Setting) {
 	case *syntax.CreateStream:
 		return Create, s.Settings
 	case *syntax.AlterStream:
+		return Alter, s.Settings
+	case *syntax.CreateQueue:
+		return Create, s.Settings
+	case *syntax.AlterQueue:
 		return Alter, s.Settings
 	case *syntax.CreateConsumer:
 		return Create, s.Settings
@@ -63,6 +68,23 @@ func TestStreamDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for name, v := range map[string]Value{
+		"max_age":             {Null: true},
+		"max_size":            {Null: true},
+		"max_size_per_tenant": {Null: true},
+		"on_full":             {Enum: "REJECT"},
+	} {
+		if got[name] != v {
+			t.Errorf("%s = %+v, want %+v", name, got[name], v)
+		}
+	}
+	if len(got) != 4 {
+		t.Errorf("CREATE STREAM s has %d settings, want 4", len(got))
+	}
+	got, err = check(t, &UntypedStream, "CREATE STREAM s")
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := map[string]Value{
 		"retention":           {Enum: "LIMITS"},
 		"max_age":             {Null: true},
@@ -82,7 +104,7 @@ func TestStreamDefaults(t *testing.T) {
 
 func TestStreamSettings(t *testing.T) {
 	sevenDays, _ := timeval.IntervalFromMicros(7 * 86_400_000_000)
-	got, err := check(t, &Stream, `CREATE STREAM s (retention = 'WORKQUEUE', MAX_AGE = '7 days', "max_size" = '10 GiB', max_size_per_tenant = '1.5 MiB', on_full = 'DROP_OLDEST')`)
+	got, err := check(t, &UntypedStream, `CREATE STREAM s (retention = 'WORKQUEUE', MAX_AGE = '7 days', "max_size" = '10 GiB', max_size_per_tenant = '1.5 MiB', on_full = 'DROP_OLDEST')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,8 +168,40 @@ func itoa(n int) string {
 	}
 }
 
-func TestStreamSettingErrors(t *testing.T) {
+// WITH (...) of CREATE STREAM takes no retention, and a Stream without
+// TENANT KEY takes no max_size_per_tenant but NULL.
+func TestTypedStreamSettings(t *testing.T) {
 	checkFailures(t, &Stream, []failure{
+		{"CREATE STREAM s WITH (retention = 'LIMITS')", "INVALID_REQUEST", ""},
+		{"ALTER STREAM s SET (retention = 'WORKQUEUE')", "INVALID_REQUEST", ""},
+	})
+	for _, c := range []struct {
+		sql    string
+		tenant bool
+		ok     bool
+	}{
+		{"CREATE STREAM s WITH (max_size_per_tenant = '1 MiB')", false, false},
+		{"CREATE STREAM s WITH (max_size_per_tenant = NULL)", false, true},
+		{"CREATE STREAM s WITH (max_size_per_tenant = '1 MiB')", true, true},
+		{"ALTER STREAM s SET (max_size_per_tenant = '2 MiB')", false, false},
+		{"ALTER STREAM s SET (max_size = '2 MiB')", false, true},
+	} {
+		values, err := check(t, &Stream, c.sql)
+		if err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		err = CheckPerTenant("stream", values, c.tenant)
+		if c.ok && err != nil {
+			t.Errorf("%s with TENANT KEY %t: %v", c.sql, c.tenant, err)
+		}
+		if !c.ok {
+			wantReason(t, c.sql, err, reasons.InvalidRequest)
+		}
+	}
+}
+
+func TestStreamSettingErrors(t *testing.T) {
+	checkFailures(t, &UntypedStream, []failure{
 		// The settings of the statement.
 		{"CREATE STREAM s (max_ages = '7 days')", "INVALID_REQUEST", ""},
 		{`CREATE STREAM s ("MAX_AGE" = '7 days')`, "INVALID_REQUEST", ""},

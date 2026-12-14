@@ -867,6 +867,7 @@ func (b *metaBindView) DeferDDLCheck(func(catalog.Reader) error)                
 func (b *metaBindView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
+func (b *metaBindView) UseQueue(catalog.ObjectID, string, string)  {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
 	return nil, errors.New("the bind of a query reads no event")
 }
@@ -899,6 +900,7 @@ func (b *metaBindView) Seek(commitrequest.ConsumerSeek, string) error {
 }
 func (b *metaBindView) Emits() int                                          { return 0 }
 func (b *metaBindView) TruncateStream(catalog.ObjectID, string, tenant.Key) { b.mv.wroteOnce() }
+func (b *metaBindView) TruncateQueue(catalog.ObjectID, string, tenant.Key)  { b.mv.wroteOnce() }
 func (b *metaBindView) PurgeStreams(tenant.Key)                             { b.mv.wroteOnce() }
 func (mv *MultiView) checkExpired() error {
 	mv.expMu.Lock()
@@ -2017,6 +2019,7 @@ func (mv *MultiView) DeferDDLCheck(func(catalog.Reader) error)                 {
 func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
 func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
+func (mv *MultiView) UseQueue(catalog.ObjectID, string, string)  {}
 func (mv *MultiView) Emit(catalog.ObjectID, string, logentry.StreamEvent, commitrequest.Schedule, int) (txn.Emitted, error) {
 	mv.wroteOnce()
 	return txn.Emitted{}, mv.wrote()
@@ -2043,6 +2046,7 @@ func (mv *MultiView) Seek(commitrequest.ConsumerSeek, string) error {
 }
 func (mv *MultiView) Emits() int                                          { return 0 }
 func (mv *MultiView) TruncateStream(catalog.ObjectID, string, tenant.Key) { mv.wroteOnce() }
+func (mv *MultiView) TruncateQueue(catalog.ObjectID, string, tenant.Key)  { mv.wroteOnce() }
 func (mv *MultiView) PurgeStreams(tenant.Key)                             { mv.wroteOnce() }
 
 // StreamEvent returns the bytes of the event at the position pos of the

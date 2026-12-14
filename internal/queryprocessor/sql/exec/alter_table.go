@@ -23,7 +23,7 @@ func (r *run) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
 		}
 		def = def.Clone()
 		c := &def.Columns[o.Pos]
-		if c.OriginDefault, err = access.OriginDefault(access.Table{Def: def, Name: p.Full}, *c, v); err != nil {
+		if c.OriginDefault, err = access.OriginDefault(catalog.ObjectTable, p.Full, *c, v); err != nil {
 			return Result{}, err
 		}
 	}
@@ -38,7 +38,7 @@ func (r *run) alterTable(p *plan.AlterTable, env *bind.Env) (Result, error) {
 			return Result{}, err
 		}
 	}
-	if err := ddl.AlterTable(r.tx, p.Old, def, full, p.Peers); err != nil {
+	if err := ddl.AlterTable(r.tx, p.Old, def, full, p.Peers, p.Events); err != nil {
 		return Result{}, err
 	}
 	if p.CheckLinks {

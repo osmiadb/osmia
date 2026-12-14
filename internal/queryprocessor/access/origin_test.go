@@ -1,8 +1,10 @@
 package access
 
 import (
+	"errors"
 	"testing"
 
+	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -34,7 +36,7 @@ func TestOriginDefaultIsTheValueOfARowWithoutTheColumn(t *testing.T) {
 		}
 		col := &def.Columns[len(def.Columns)-1]
 		col.HasOriginDefault = true
-		if col.OriginDefault, err = OriginDefault(Table{TableRef: catalog.TableRef{Def: def, Name: "public.items"}}, *col, c.v); err != nil {
+		if col.OriginDefault, err = OriginDefault(catalog.ObjectTable, "public.items", *col, c.v); err != nil {
 			t.Fatalf("OriginDefault of %v: %v", c.v, err)
 		}
 		row, err := Prepare(catalog.TableRef{Def: def}).DecodeRow(key, value)
@@ -49,6 +51,23 @@ func TestOriginDefaultIsTheValueOfARowWithoutTheColumn(t *testing.T) {
 	if _, err := def.AddColumn("extra", int64Type); err != nil {
 		t.Fatal(err)
 	}
-	_, err = OriginDefault(Table{TableRef: catalog.TableRef{Def: def, Name: "public.items"}}, def.Columns[len(def.Columns)-1], types.Null())
+	_, err = OriginDefault(catalog.ObjectTable, "public.items", def.Columns[len(def.Columns)-1], types.Null())
 	wantReason(t, "OriginDefault of NULL in a column without NULL", err, reasons.NotNullViolation)
+}
+
+// The NOT_NULL_VIOLATION of a DEFAULT of NULL names the object of the
+// column by its type: a table, a Stream, or a Queue.
+func TestOriginDefaultNamesTheTypeOfTheObject(t *testing.T) {
+	col := catalog.Column{ID: 3, Name: "extra", Type: int64Type, HasOriginDefault: true}
+	for _, objectType := range []string{catalog.ObjectTable, catalog.ObjectStream, catalog.ObjectQueue} {
+		_, err := OriginDefault(objectType, "public.ev", col, types.Null())
+		de, ok := errors.AsType[*dberr.Error](err)
+		if !ok || de.Reason() != reasons.NotNullViolation {
+			t.Fatalf("OriginDefault of NULL on a %s = %v, want NOT_NULL_VIOLATION", objectType, err)
+		}
+		meta := errMetadata(t, de)
+		if meta[reasons.MetadataObjectType.Name()] != objectType || meta[reasons.MetadataObjectName.Name()] != "public.ev" || meta[reasons.MetadataColumn.Name()] != "extra" {
+			t.Errorf("OriginDefault of NULL on a %s: metadata = %v", objectType, meta)
+		}
+	}
 }

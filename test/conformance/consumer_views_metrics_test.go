@@ -93,7 +93,7 @@ func TestTheConsumerViewsShowTheStateOfTheConsumers(t *testing.T) {
 		sql := "SELECT * FROM system.consumers ORDER BY consumer_name"
 		want := []*osmiav1.Row{
 			values(stringValue("public"), stringValue("q"), stringValue("public"), stringValue("wq"), stringValue("a.#"), uint64Value(16), intervalValue(30, 0), uint64Value(20),
-				intervalValue(1, 0), intervalValue(300, 0), intervalValue(14*24*3600, 0), uint64Value(1<<30)),
+				intervalValue(1, 0), intervalValue(300, 0), nullValue(), nullValue()),
 			values(stringValue("public"), stringValue("w"), stringValue("public"), stringValue("jobs"), stringValue("#"), uint64Value(5), intervalValue(10, 0), uint64Value(2),
 				intervalValue(2, 0), intervalValue(60, 0), intervalValue(24*3600, 0), uint64Value(2<<20)),
 		}

@@ -65,25 +65,34 @@ const defectStreamIgnoresTenant = "stream_ignores_tenant"
 // events to a Stream, which another transaction dropped after its snapshot,
 // fails with OBJECT_NOT_FOUND.
 func WroteStream(tx Txn, s catalog.StreamRef) {
-	tx.Require(streamExists{id: s.Def.ID, name: s.Name})
+	tx.Require(eventsExist{id: s.Def.ID, objectType: catalog.ObjectStream, name: s.Name})
 }
 
-// streamExists is the condition that the Stream with the object ID id, whose
-// name with its namespace is name, still exists at the commit.
-type streamExists struct {
-	id   catalog.ObjectID
-	name string
+// WroteQueue adds to the transaction the condition that the Queue id, whose
+// name with its namespace is name, still exists at the commit, as
+// WroteStream does for a Stream.
+func WroteQueue(tx Txn, id catalog.ObjectID, name string) {
+	tx.Require(eventsExist{id: id, objectType: catalog.ObjectQueue, name: name})
+}
+
+// eventsExist is the condition that the Stream or the Queue with the object
+// ID id, of the type objectType, whose name with its namespace is name,
+// still exists at the commit.
+type eventsExist struct {
+	id         catalog.ObjectID
+	objectType string
+	name       string
 }
 
 // Check returns OBJECT_NOT_FOUND when state has no definition of the
-// Stream.
-func (c streamExists) Check(state txn.State) error {
+// object.
+func (c eventsExist) Check(state txn.State) error {
 	_, found, err := state.Get(catalog.DescriptorKey(c.id))
 	if err != nil {
 		return err
 	}
 	if !found {
-		return catalog.NotFound(catalog.ObjectStream, c.name)
+		return catalog.NotFound(c.objectType, c.name)
 	}
 	return nil
 }

@@ -243,8 +243,9 @@ func TestAlterTableRunsInNoInteractiveTransaction(t *testing.T) {
 
 // On a table that the same DDL transaction created, which has no rows, ADD
 // COLUMN of a generated column, an AUTO_INCREMENT column, a column whose
-// DEFAULT changes at each call, and a link applies at once, with no job.
-// The columns then work as the columns of CREATE TABLE.
+// DEFAULT changes at each call, a link, and a column that does not allow
+// NULL and has no DEFAULT applies at once, with no job. The columns then
+// work as the columns of CREATE TABLE.
 func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -257,16 +258,17 @@ func TestAddColumnOfAValueForEachRowAppliesAtOnceOnANewTable(t *testing.T) {
 			cl.execDDL(t, sqlStep(createTags))
 			cl.batch(t, sqlStep("INSERT INTO tags (name) VALUES ('x')"))
 			const create = "CREATE TABLE logs (id INT64, a INT64, PRIMARY KEY (id))"
-			cl.execDDLFails(t, invalidRequest, sqlStep(create), sqlStep("ALTER TABLE logs ADD COLUMN b STRING"))
 			cl.execDDL(t, sqlStep(create),
+				sqlStep("ALTER TABLE logs ADD COLUMN b STRING"),
 				sqlStep("ALTER TABLE logs ADD COLUMN twice INT64 AS (a * 2) STORED"),
 				sqlStep("ALTER TABLE logs ADD COLUMN n INT64 AUTO_INCREMENT"),
 				sqlStep("ALTER TABLE logs ADD COLUMN u UUID DEFAULT uuidv7()"),
 				sqlStep("ALTER TABLE logs ADD COLUMN tag Nullable(STRING)"),
 				sqlStep("ALTER TABLE logs ADD INDEX (tag)"),
 				sqlStep("ALTER TABLE logs ADD LINK tag_link (tag) TO tags ENFORCED"))
-			cl.batch(t, sqlStep("INSERT INTO logs (id, a, tag) VALUES (1, 3, 'x'), (2, 4, NULL)"))
-			cl.failsAs(t, violation("REFERENCE_VIOLATION"), "INSERT INTO logs (id, a, tag) VALUES (3, 5, 'y')")
+			cl.batch(t, sqlStep("INSERT INTO logs (id, a, b, tag) VALUES (1, 3, 'p', 'x'), (2, 4, 'q', NULL)"))
+			cl.failsAs(t, violation("REFERENCE_VIOLATION"), "INSERT INTO logs (id, a, b, tag) VALUES (3, 5, 'r', 'y')")
+			cl.failsAs(t, violation("NOT_NULL_VIOLATION"), "INSERT INTO logs (id, a) VALUES (4, 6)")
 			cl.checkBoth(t, "SELECT id, twice, n, u IS NOT NULL AS u, tag FROM logs ORDER BY id", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "twice", Type: "INT64"}, {Name: "n", Type: "INT64"}, {Name: "u", Type: "BOOL"}, {Name: "tag", Type: "Nullable(STRING)"}},
 				[]*osmiav1.Row{

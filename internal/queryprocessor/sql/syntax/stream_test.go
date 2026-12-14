@@ -11,6 +11,17 @@ func TestStreamStatements(t *testing.T) {
 	}{
 		// CREATE STREAM.
 		{"CREATE STREAM events", "(create-stream events)"},
+		// CREATE QUEUE, ALTER QUEUE, DROP QUEUE, and TRUNCATE QUEUE.
+		{"CREATE QUEUE jobs", "(create-queue jobs)"},
+		{
+			"CREATE QUEUE IF NOT EXISTS billing.payment_retries (workspace_id billing.workspace_id, note Nullable(STRING), CHECK (note <> ''), LINK ws (workspace_id) TO billing.workspaces) TENANT KEY (workspace_id) WITH (max_inflight_per_tenant = 4)",
+			"(create-queue if-not-exists billing.payment_retries (column workspace_id (named billing.workspace_id)) (column note (NULLABLE STRING)) (check (!= note '')) (link ws (workspace_id) billing.workspaces) (tenant-key workspace_id) (with (settings max_inflight_per_tenant = 4)))",
+		},
+		{"CREATE QUEUE q WITH (max_inflight = 16)", "(create-queue q (with (settings max_inflight = 16)))"},
+		{"ALTER QUEUE q SET (ack_wait = '1 minute')", "(alter-queue q (settings ack_wait = '1 minute'))"},
+		{"ALTER QUEUE q RENAME TO r", "(alter-queue q (rename-to r))"},
+		{"DROP QUEUE IF EXISTS app.q CASCADE", "(drop-queue if-exists app.q cascade)"},
+		{"TRUNCATE QUEUE app.q", "(truncate-queue app.q)"},
 		{
 			"create stream if not exists app.domain_events (retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = 5, m = -1);",
 			"(create-stream if-not-exists app.domain_events (settings retention = 'LIMITS', max_age = '7 days', max_size = NULL, n = 5, m = (neg 1)))",
@@ -154,11 +165,25 @@ func TestStreamStatementErrors(t *testing.T) {
 		at, message string
 	}{
 		{"CREATE STREAM", "", "expected the name of a stream, found the end of the statement"},
-		{"CREATE STREAM s ()", ")", "expected the name of a setting, found ')'"},
-		{"CREATE STREAM s (a 1)", "1", "expected '=', found an integer literal"},
+		{"CREATE STREAM s ()", ")", "expected the name of a column or a constraint, found ')'"},
+		{"CREATE STREAM s (a 1)", "1", "expected a type, found an integer literal"},
 		{"CREATE STREAM s (a = 1,)", ")", "expected the name of a setting, found ')'"},
 		{"CREATE STREAM s (a = )", ")", "expected an expression, found ')'"},
-		{"CREATE STREAM s ('max_age' = NULL)", "'max_age'", "expected the name of a setting, found a string literal"},
+		{"CREATE STREAM s ('max_age' = NULL)", "'max_age'", "expected the name of a column or a constraint, found a string literal"},
+		{"CREATE QUEUE", "", "expected the name of a queue, found the end of the statement"},
+		{"CREATE QUEUE q ()", ")", "expected the name of a column or a constraint, found ')'"},
+		{"CREATE QUEUE q (max_age = '1 day')", "=", "expected a type, found '='"},
+		{"CREATE QUEUE q WITH ()", ")", "expected the name of a setting, found ')'"},
+		{"CREATE QUEUE q (a INT64) SHARED", "SHARED", "expected the end of the statement, found a name"},
+		{"CREATE QUEUE q TENANT KEY (a)", "TENANT", "expected the end of the statement, found a name"},
+		{"CREATE QUEUE q (t tid) TENANT KEY (t) WITH (max_size = NULL) WITH (a = 1)", "WITH (a", "expected the end of the statement, found a reserved word"},
+		{"ALTER QUEUE q SET ()", ")", "expected the name of a setting, found ')'"},
+		{"ALTER QUEUE q", "", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found the end of the statement"},
+		{"DROP QUEUE", "", "expected the name of a queue, found the end of the statement"},
+		{"DROP QUEUE q RESTRICT", "RESTRICT", "expected the end of the statement, found a name"},
+		{"TRUNCATE QUEUE", "", "expected the name of a queue, found the end of the statement"},
+		{"START JOB ALTER QUEUE q ADD COLUMN a INT64", "ALTER QUEUE", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
+		{"START JOB ALTER STREAM s ADD COLUMN a INT64", "ALTER STREAM", "expected ALTER TABLE, CROSS TENANT, UPDATE, DELETE FROM <table>, or INSERT INTO <table>, found a name"},
 		{"CREATE STREAM s SET (a = 1)", "SET", "expected the end of the statement, found a name"},
 		{"CREATE STREAM IF EXISTS s", "EXISTS", "expected the end of the statement, found a name"},
 		{"ALTER STREAM s (a = 1)", "(", "expected ADD, DROP, RENAME, ALTER, REBUILD, or SET, found '('"},

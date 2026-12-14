@@ -3,6 +3,7 @@ package bind
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
@@ -398,5 +399,53 @@ func TestAWriteOfTheDLQTakesAConsumerOrAQueue(t *testing.T) {
 	}
 	if _, err := bindDLQSQL(t, "REDRIVE FROM dead_letters(c) AS d WHERE c.id = 1", tenant.Key{}); reasonOf(err) == (reasons.Error{}) {
 		t.Error("a REDRIVE with an alias reads the columns by the name of the Consumer, want an error")
+	}
+}
+
+// EXPLAIN of a statement that Query does not send binds the statement as in
+// a request that may write, so a read of unsettled_events() in it fails
+// with INVALID_REQUEST, also when the EXPLAIN is sent with Query or in a
+// read-only transaction. EXPLAIN of a query that reads them binds there.
+func TestExplainOfAWriteRefusesUnsettledEventsInAReadOnlyRequest(t *testing.T) {
+	c := newEventTargets(t)
+	bindIn := func(sql string, req Request) error {
+		t.Helper()
+		p, perr := syntax.Parse(sql)
+		if perr != nil {
+			t.Fatalf("parse %q: %v", sql, perr)
+		}
+		_, err := Bind(p, Catalog{Uses: c, Reads: c}, req)
+		return err
+	}
+	requests := []struct {
+		what string
+		req  Request
+	}{
+		{"Query", Request{Query: true, ReadOnly: true}},
+		{"a read-only transaction", Request{ReadOnly: true}},
+	}
+	for _, sql := range []string{
+		"SELECT count(*) FROM unsettled_events(w)",
+		"EXPLAIN SELECT count(*) FROM unsettled_events(w)",
+		"EXPLAIN SELECT id FROM t WHERE id IN (SELECT 1 FROM unsettled_events(w))",
+	} {
+		for _, r := range requests {
+			if err := bindIn(sql, r.req); err != nil {
+				t.Errorf("%s with %s = %v, want bound", sql, r.what, err)
+			}
+		}
+	}
+	for _, sql := range []string{
+		"INSERT INTO t (id) SELECT count(*) FROM unsettled_events(w)",
+		"UPDATE t SET name = 'x' WHERE id IN (SELECT 1 FROM unsettled_events(w))",
+		"DELETE FROM t WHERE id IN (SELECT 1 FROM unsettled_events(w))",
+		"EMIT INTO g (tn) VALUES ('x') FROM unsettled_events(w)",
+	} {
+		for _, r := range requests {
+			err := bindIn("EXPLAIN "+sql, r.req)
+			if reasonOf(err) != reasons.InvalidRequest || !strings.Contains(err.Error(), "unsettled_events()") {
+				t.Errorf("EXPLAIN %s with %s = %v, want INVALID_REQUEST for unsettled_events()", sql, r.what, err)
+			}
+		}
 	}
 }

@@ -238,7 +238,8 @@ func TestUnsettledEventsOfAQueueFollowTheLinksOfItsEvents(t *testing.T) {
 // a read-only batch. A statement of a batch that may write, or of a dry
 // run, that reads it fails with INVALID_REQUEST, in the FROM of the
 // statement, of a subquery, of a WITH, of INSERT ... SELECT, or of EMIT ...
-// FROM, and in EXPLAIN. The name of an object that is not a Consumer or a
+// FROM, and in EXPLAIN. EXPLAIN of a statement that writes and reads it
+// fails with INVALID_REQUEST in Query and in a read-only batch too. The name of an object that is not a Consumer or a
 // Queue fails with OBJECT_NOT_FOUND, and a request out of the partition of
 // the events with INVALID_REQUEST.
 func TestUnsettledEventsIsForReadOnlyRequests(t *testing.T) {
@@ -246,7 +247,7 @@ func TestUnsettledEventsIsForReadOnlyRequests(t *testing.T) {
 	runScenario(t, unsettledScenario(BatchOnly("read_only and dry_run are fields of ExecuteTxRequest; the interactive form has its own test"), func(t *testing.T, c combination) {
 		s := startIn(t, c.configuration)
 		cl := newClient(t, s, c.entryPoint)
-		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE TABLE t (id INT64, PRIMARY KEY (id))"), sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
+		cl.execDDL(t, sqlStep(createTKString), sqlStep("CREATE TABLE t (id INT64, v Nullable(INT64), PRIMARY KEY (id))"), sqlStep("CREATE STREAM jobs (type Nullable(STRING), payload Nullable(BYTES))"),
 			sqlStep("CREATE CONSUMER w ON jobs"), sqlStep("CREATE STREAM tev "+tenantEvents), sqlStep("CREATE CONSUMER tw ON tev"))
 		cl.emitIn(t, "", emitStep("e1"))
 		reads := []string{
@@ -268,6 +269,16 @@ func TestUnsettledEventsIsForReadOnlyRequests(t *testing.T) {
 			} {
 				checkFailure(t, tc.what+" with "+sql, cl.executeTx(t, tc.req), failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
 			}
+		}
+		for _, sql := range []string{
+			"INSERT INTO t (id) SELECT count(*) FROM unsettled_events(w)",
+			"UPDATE t SET v = 1 WHERE id IN (SELECT 1 FROM unsettled_events(w))",
+			"DELETE FROM t WHERE id IN (SELECT 1 FROM unsettled_events(w))",
+			"EMIT INTO jobs (type, payload) VALUES (type, X'') FROM unsettled_events(w)",
+		} {
+			cl.queryFailsIn(t, "", "EXPLAIN "+sql, invalidRequest)
+			got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Steps: sqlSteps("SELECT id FROM t", "EXPLAIN "+sql), ReadOnly: true})
+			checkFailure(t, "the read-only batch of EXPLAIN "+sql, got, failure{connect.CodeInvalidArgument, "INVALID_REQUEST", map[string]string{"stepIndex": "1"}})
 		}
 		for _, sql := range reads {
 			if got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql}); got.code != 0 {

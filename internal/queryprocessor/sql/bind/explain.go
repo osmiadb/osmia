@@ -22,7 +22,9 @@ func (*Explain) bound() {}
 // of EXPLAIN, whatever the names and the values. EXPLAIN is a query itself,
 // and takes no EXPLAIN: an EXPLAIN reads no table, so an EXPLAIN of it would
 // show nothing. EXPLAIN of START JOB takes the job of a DML statement, and no
-// job of ALTER TABLE.
+// job of ALTER TABLE. A statement that Query does not send binds as in a
+// request that may write, as it binds alone, even when the EXPLAIN is sent
+// with Query or in a read-only transaction.
 func (b *binder) bindExplain(e *syntax.Explain) (Statement, error) {
 	kind := e.Statement.Kind()
 	if kind == statements.Explain {
@@ -35,12 +37,12 @@ func (b *binder) bindExplain(e *syntax.Explain) (Statement, error) {
 	if j, ok := e.Statement.(*syntax.StartJob); ok && j.Statement.Kind() == statements.AlterTable {
 		return nil, dberr.New(reasons.InvalidRequest, "EXPLAIN takes no START JOB ALTER TABLE: the job of a DDL statement reads no rows that EXPLAIN shows")
 	}
-	prevQuery := b.query
+	prevQuery, prevReadOnly := b.query, b.readOnly
 	if !kind.Class().Sends(statements.RpcQuery) {
-		b.query = false
+		b.query, b.readOnly = false, false
 	}
 	s, err := b.statement(e.Statement)
-	b.query = prevQuery
+	b.query, b.readOnly = prevQuery, prevReadOnly
 	if err != nil {
 		return nil, err
 	}

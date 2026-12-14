@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -16,6 +17,9 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/decimal"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/uuidvalue"
 )
 
@@ -591,17 +595,27 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		oldRowID             uint64
 		sameTen              bool
 	}
+	// A table with row IDs and no other entry needs only the key of a row,
+	// and no value of its other columns.
+	typed := catalog.HasBitmapIndexes(t) || len(t.Uniques) > 0
+	encode := func(row []Value) ([]types.Value, []byte, error) {
+		if !typed {
+			key, err := rowRawKey(t, row)
+			return nil, key, err
+		}
+		values, err := typedRow(t, row)
+		if err != nil {
+			return nil, nil, err
+		}
+		key, _, err := tbl.EncodeRow(values)
+		return values, key, err
+	}
 	preps := make([]preparedEntry, len(changes))
 	for i, ch := range changes {
 		var pe preparedEntry
 		var err error
 		if ch.old != nil {
-			pe.oldTyped, err = typedRow(t, ch.old)
-			if err != nil {
-				return err
-			}
-			pe.oldRawKey, _, err = tbl.EncodeRow(pe.oldTyped)
-			if err != nil {
+			if pe.oldTyped, pe.oldRawKey, err = encode(ch.old); err != nil {
 				return err
 			}
 			if hasRowIDs {
@@ -613,20 +627,18 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 			}
 		}
 		if ch.new != nil {
-			pe.newTyped, err = typedRow(t, ch.new)
-			if err != nil {
-				return err
-			}
-			pe.newRawKey, _, err = tbl.EncodeRow(pe.newTyped)
-			if err != nil {
+			if pe.newTyped, pe.newRawKey, err = encode(ch.new); err != nil {
 				return err
 			}
 		}
 		pe.sameTen = ch.old != nil && ch.new != nil
 		if pe.sameTen && t.HasTenant() {
-			if pos, ok := t.ColumnIndex(t.TenantColumn); ok {
-				pe.sameTen = types.Equal(pe.oldTyped[pos], pe.newTyped[pos])
+			_, oldKt, _, oerr := keyspace.DecodeTableRowPrefix(pe.oldRawKey, t.TenantTypeID())
+			_, newKt, _, nerr := keyspace.DecodeTableRowPrefix(pe.newRawKey, t.TenantTypeID())
+			if oerr != nil || nerr != nil {
+				return errors.Join(oerr, nerr)
 			}
+			pe.sameTen = oldKt == newKt
 		}
 		preps[i] = pe
 	}
@@ -694,13 +706,13 @@ func (b *batchRun) writeEntries(t *catalog.Table, changes []rowChange) error {
 		}
 		var oldBE, newBE access.BitmapRowEntries
 		if ch.old != nil && oldRowID != 0 {
-			oldBE, err = tbl.BitmapRowEntries(oldTyped, oldRowID)
+			oldBE, err = rowIDEntries(tbl, oldTyped, oldRawKey, oldRowID)
 			if err != nil {
 				return err
 			}
 		}
 		if ch.new != nil && newRowID != 0 {
-			newBE, err = tbl.BitmapRowEntries(newTyped, newRowID)
+			newBE, err = rowIDEntries(tbl, newTyped, newRawKey, newRowID)
 			if err != nil {
 				return err
 			}
@@ -883,6 +895,60 @@ func uniqueKeySet(t *catalog.Table, typed []types.Value) (map[string]bool, error
 	return out, nil
 }
 
+// rowIDEntries returns the row ID entries of the row of tbl with the key
+// rawKey, the row ID rowID, and the values typed: with the entries of its
+// bitmap indexes when the table has them, and otherwise its row ID map
+// entry alone, which the key gives.
+func rowIDEntries(tbl access.Table, typed []types.Value, rawKey []byte, rowID uint64) (access.BitmapRowEntries, error) {
+	if catalog.HasBitmapIndexes(tbl.Def) {
+		return tbl.BitmapRowEntries(typed, rowID)
+	}
+	_, kt, pk, err := keyspace.DecodeTableRowPrefix(rawKey, tbl.Def.TenantTypeID())
+	if err != nil {
+		return access.BitmapRowEntries{}, err
+	}
+	mapKey, err := keyspace.RowIdMapKey(uint64(tbl.Def.ID), kt, rowID)
+	if err != nil {
+		return access.BitmapRowEntries{}, err
+	}
+	return access.BitmapRowEntries{RowIDMapKey: mapKey, PKBytes: pk}, nil
+}
+
+// rowRawKey returns the key of the row row of t in the state, from the
+// values of its primary key and of its tenant column alone.
+func rowRawKey(t *catalog.Table, row []Value) ([]byte, error) {
+	typedAt := func(id catalog.ColumnID) (types.Value, error) {
+		pos, ok := t.ColumnIndex(id)
+		if !ok {
+			return types.Value{}, fmt.Errorf("the key of the table %d has the column ID %d, which the table does not have", t.ID, id)
+		}
+		v, err := typedValue(row[pos], t.Columns[pos].Type.ValueType())
+		if err != nil {
+			return types.Value{}, fmt.Errorf("the column %s of a row of the table %d: %w", t.Columns[pos].Name, t.ID, err)
+		}
+		return v, nil
+	}
+	ten := tenant.Key{}
+	if t.HasTenant() {
+		v, err := typedAt(t.TenantColumn)
+		if err != nil {
+			return nil, err
+		}
+		if ten, err = tenant.Of(t.TenantTypeID(), v, "the tenant column"); err != nil {
+			return nil, err
+		}
+	}
+	pk := make([]types.Value, len(t.PrimaryKey.Columns))
+	for i, id := range t.PrimaryKey.Columns {
+		v, err := typedAt(id)
+		if err != nil {
+			return nil, err
+		}
+		pk[i] = v
+	}
+	return access.Table{Def: t, Tenant: ten}.RowKey(pk)
+}
+
 // typedRow returns the row row of t as the values of the types of its
 // columns.
 func typedRow(t *catalog.Table, row []Value) ([]types.Value, error) {
@@ -898,7 +964,8 @@ func typedRow(t *catalog.Table, row []Value) ([]types.Value, error) {
 }
 
 // typedValue returns v as a value of the type t. It takes the kinds of the
-// columns of the tables with entries of the load.
+// columns of the tables with entries of the load, and the scalar kinds of
+// the columns of a primary key.
 func typedValue(v Value, t types.Type) (types.Value, error) {
 	if v.isNull() {
 		return types.Null(), nil
@@ -911,6 +978,38 @@ func typedValue(v Value, t types.Type) (types.Value, error) {
 		return types.Int64Value(*v.Int64), nil
 	case types.Uint64:
 		return types.Uint64Value(*v.Uint64), nil
+	case types.Float64:
+		return types.Float64Value(*v.Float64), nil
+	case types.Decimal:
+		d, err := decimal.Parse(*v.Decimal)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return types.DecimalValue(d), nil
+	case types.Bytes:
+		b, err := hex.DecodeString(*v.Bytes)
+		if err != nil {
+			return types.Value{}, fmt.Errorf("a BYTES is not in hexadecimal: %w", err)
+		}
+		return types.BytesValue(string(b)), nil
+	case types.Timestamp:
+		ts, err := timeval.ParseTimestamp(*v.Timestamp)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return types.TimestampValue(ts), nil
+	case types.Date:
+		d, err := timeval.ParseDate(*v.Date)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return types.DateValue(d), nil
+	case types.Interval:
+		iv, err := timeval.ParseInterval(*v.Interval)
+		if err != nil {
+			return types.Value{}, err
+		}
+		return types.IntervalValue(iv), nil
 	case types.String:
 		return types.StringValue(*v.String), nil
 	case types.UUID:

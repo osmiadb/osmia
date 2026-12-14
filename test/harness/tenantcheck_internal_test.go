@@ -696,8 +696,9 @@ func TestTheChecksFindNoViolationInTheTenantTypeScript(t *testing.T) {
 			t.Errorf("the state has %d keys of the purged tenant %s in %s, want none", n, ttAcct, name)
 		}
 	}
-	if n := keysIn(ktHten, ttPlain); n != 2 {
-		t.Errorf("the state has %d keys of the tenant %s in %s, want 2", n, ttPlain, ktHten)
+	// Each row of the tenant 42 of h_tenant has its row ID map entry.
+	if n := keysIn(ktHten, ttPlain); n != 4 {
+		t.Errorf("the state has %d keys of the tenant %s in %s, want its 2 rows and their 2 row ID map entries", n, ttPlain, ktHten)
 	}
 }
 

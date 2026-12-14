@@ -2,6 +2,7 @@ package conformance
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
@@ -294,4 +295,148 @@ func tenantPages(t *testing.T, cl *client, tenant, sql string, size uint32) (fwd
 		tok = res.GetPrevPageToken()
 	}
 	return fwd, bwd
+}
+
+// A step to a column of the primary key of the target of a default LINK
+// reads the target row, which can be missing: EXPLAIN shows the read of the
+// target by its primary key, and the step counts as a level of the nesting
+// of its statement. The same step across an ENFORCED link reads no row:
+// EXPLAIN shows no read, and it does not count. A statement whose steps
+// reach one level past the limit of 1000 fails with INVALID_VALUE.
+func TestAStepToTheKeyOfADefaultLinkReadsTheTarget(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, linkSteps(
+				"CREATE TABLE soft (id INT64, up Nullable(INT64), PRIMARY KEY (id), LINK boss (up) TO soft)",
+				"CREATE TABLE hard (id INT64, up Nullable(INT64), PRIMARY KEY (id), INDEX (up), LINK boss (up) TO hard ENFORCED)",
+			)...)
+			for _, table := range []string{"soft", "hard"} {
+				cl.batch(t, sqlStep("INSERT INTO "+table+" (id, up) VALUES (1, NULL), (2, 1), (3, 2), (4, 3)"))
+			}
+			cl.batch(t, sqlStep("DELETE FROM soft WHERE id = 1"))
+			cl.checkBoth(t, "SELECT s.id, s.boss.id AS a, s.boss.(id) AS b FROM soft AS s ORDER BY s.id", nil,
+				cols("id", "INT64", "a", "Nullable(INT64)", "b", "Nullable(Struct(id INT64))"), []*osmiav1.Row{
+					values(int64Value(2), nullValue(), nullValue()),
+					values(int64Value(3), int64Value(2), structValue(int64Value(2))),
+					values(int64Value(4), int64Value(3), structValue(int64Value(3))),
+				}, true)
+			cl.checkBoth(t, "EXPLAIN SELECT s.boss.id FROM soft AS s WHERE s.id = 3", nil, explainColumns,
+				[]*osmiav1.Row{readAs("s", "soft", "id"), readAs("s.boss", "soft", "id")}, true)
+			cl.checkBoth(t, "EXPLAIN SELECT s.boss.(id) FROM soft AS s WHERE s.id = 3", nil, explainColumns,
+				[]*osmiav1.Row{readAs("s", "soft", "id"), readAs("s.boss", "soft", "id")}, true)
+			cl.checkBoth(t, "EXPLAIN SELECT h.boss.id FROM hard AS h WHERE h.id = 3", nil, explainColumns,
+				[]*osmiav1.Row{readAs("h", "hard", "id")}, true)
+
+			// 997 levels of parentheses and the item of FROM are 998 levels:
+			// two more levels reach the limit.
+			nested := func(table, path string) string {
+				return "SELECT " + strings.Repeat("(", 997) + path + strings.Repeat(")", 997) + " AS v FROM " + table + " AS x WHERE x.id = 4"
+			}
+			cl.checkBoth(t, nested("soft", "x.boss.boss.id"), nil, cols("v", "Nullable(INT64)"), []*osmiav1.Row{values(int64Value(2))}, false)
+			cl.checkBoth(t, nested("hard", "x.boss.boss.boss.id"), nil, cols("v", "Nullable(INT64)"), []*osmiav1.Row{values(int64Value(1))}, false)
+			cl.fails(t, failure{code: connect.CodeInvalidArgument, reason: "INVALID_VALUE"}, sqlStep(nested("soft", "x.boss.boss.boss.id")))
+		},
+	})
+}
+
+// An ENFORCED link whose columns are no prefix of the primary key of its
+// table needs an INDEX of each of its columns but the column of a primary
+// key of one column, and the TENANT KEY column of its table: CREATE TABLE
+// without one fails with INVALID_REQUEST. DROP INDEX of any of those
+// columns fails with DEPENDENTS_EXIST while the link reads it, also of a
+// column that two links share.
+func TestAnEnforcedLinkNeedsAnIndexOfEachColumnOutOfThePrimaryKey(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   BatchOnly("the test runs DDL, which runs in ExecuteCatalogTx"),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			cl.execDDL(t, linkSteps(
+				createTKString,
+				"CREATE TABLE pairs (a INT64, b INT64, PRIMARY KEY (a, b))",
+				"CREATE TABLE tpairs (tn tk_string, a INT64, b INT64, PRIMARY KEY (tn, a, b)) TENANT KEY (tn)",
+			)...)
+			for _, sql := range []string{
+				"CREATE TABLE own (a INT64, b INT64, PRIMARY KEY (a), LINK p (a, b) TO pairs ENFORCED)",
+				"CREATE TABLE two (id INT64, a INT64, b INT64, PRIMARY KEY (id), INDEX (a), LINK p (a, b) TO pairs ENFORCED)",
+				"CREATE TABLE ttwo (tn tk_string, id INT64, a INT64, b INT64, PRIMARY KEY (id), INDEX (tn), INDEX (b), LINK p (tn, a, b) TO tpairs ENFORCED) TENANT KEY (tn)",
+			} {
+				cl.execDDLFails(t, invalid, sqlStep(sql))
+			}
+			cl.execDDL(t, linkSteps(
+				"CREATE TABLE own (a INT64, b INT64, PRIMARY KEY (a), INDEX (b), LINK p (a, b) TO pairs ENFORCED)",
+				"CREATE TABLE two (id INT64, a INT64, b INT64, c INT64, PRIMARY KEY (id), INDEX (a), INDEX (b), INDEX (c), LINK p (a, b) TO pairs ENFORCED, LINK q (a, c) TO pairs ENFORCED)",
+				"CREATE TABLE ttwo (tn tk_string, id INT64, a INT64, b INT64, PRIMARY KEY (id), INDEX (tn), INDEX (a), INDEX (b), LINK p (tn, a, b) TO tpairs ENFORCED) TENANT KEY (tn)",
+			)...)
+			for _, cc := range []struct{ table, col, link string }{
+				{"own", "b", "public.own.p"},
+				{"two", "a", "public.two.p"},
+				{"two", "b", "public.two.p"},
+				{"two", "c", "public.two.q"},
+				{"ttwo", "a", "public.ttwo.p"},
+				{"ttwo", "b", "public.ttwo.p"},
+			} {
+				got, err := cl.db.ExecuteCatalogTx(t.Context(), &osmiav1.ExecuteCatalogTxRequest{Statements: []*osmiav1.SqlStep{sqlStep("ALTER TABLE " + cc.table + " DROP INDEX (" + cc.col + ")")}})
+				o := record(t, "ExecuteCatalogTx", got, err)
+				if o.code != connect.CodeFailedPrecondition || o.reason != "DEPENDENTS_EXIST" || o.metadata["objectType"] != "LINK" {
+					t.Errorf("DROP INDEX (%s) of %s = %v, want DEPENDENTS_EXIST of a link", cc.col, cc.table, o)
+				}
+				if cc.col != "a" && o.metadata["objectName"] != cc.link {
+					t.Errorf("DROP INDEX (%s) of %s = %v, want DEPENDENTS_EXIST of %s", cc.col, cc.table, o, cc.link)
+				}
+			}
+			cl.execDDL(t, sqlStep("ALTER TABLE ttwo DROP INDEX (tn)"))
+			cl.batch(t, sqlStep("INSERT INTO pairs (a, b) VALUES (1, 2), (1, 3)"), sqlStep("INSERT INTO own (a, b) VALUES (1, 2)"), sqlStep("INSERT INTO two (id, a, b, c) VALUES (1, 1, 2, 3)"))
+			cl.fails(t, wantLinked("public.own.p"), sqlStep("DELETE FROM pairs WHERE a = 1 AND b = 2"))
+			cl.fails(t, wantLinked("public.two.q"), sqlStep("DELETE FROM pairs WHERE a = 1 AND b = 3"))
+		},
+	})
+}
+
+// The Global Shard holds the GLOBAL and the SHARED tables, so an ENFORCED
+// link of a GLOBAL table can point to a SHARED table, and checks its writes
+// and the removals of its target rows. A SHARED table links to no GLOBAL
+// table, with or without ENFORCED: CREATE TABLE fails with INVALID_REQUEST.
+// One transaction without a tenant removes a GLOBAL row and the SHARED row
+// that it names together.
+func TestAnEnforcedLinkOfAGlobalTableCanPointToASharedTable(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, linkSteps(
+				"CREATE TABLE plans (id INT64, name STRING, PRIMARY KEY (id)) SHARED",
+				"CREATE TABLE accounts (id INT64, plan_id INT64, PRIMARY KEY (id), INDEX (plan_id), LINK plan (plan_id) TO plans ENFORCED)",
+			)...)
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			for _, sql := range []string{
+				"CREATE TABLE bad (id INT64, a INT64, PRIMARY KEY (id), LINK acc (a) TO accounts) SHARED",
+				"CREATE TABLE bad (id INT64, a INT64, PRIMARY KEY (id), INDEX (a), LINK acc (a) TO accounts ENFORCED) SHARED",
+			} {
+				cl.execDDLFails(t, invalid, sqlStep(sql))
+			}
+			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'gold'), (2, 'free')"), sqlStep("INSERT INTO accounts (id, plan_id) VALUES (1, 1)"))
+			cl.fails(t, wantReferenceViolation("public.accounts", "plan"), sqlStep("INSERT INTO accounts (id, plan_id) VALUES (2, 9)"))
+			cl.fails(t, wantLinked("public.accounts.plan"), sqlStep("DELETE FROM plans WHERE id = 1"))
+			cl.fails(t, wantLinked("public.accounts.plan"), sqlStep("TRUNCATE TABLE plans"))
+			cl.checkBoth(t, "SELECT a.id, a.plan.name AS name FROM accounts AS a", nil, cols("id", "INT64", "name", "STRING"),
+				[]*osmiav1.Row{values(int64Value(1), stringValue("gold"))}, false)
+			cl.batch(t, sqlStep("DELETE FROM accounts WHERE id = 1"), sqlStep("DELETE FROM plans WHERE id = 1"))
+			cl.checkBoth(t, "SELECT id FROM plans", nil, cols("id", "INT64"), int64Rows(2), false)
+		},
+	})
 }

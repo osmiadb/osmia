@@ -1,8 +1,12 @@
 package conformance
 
 import (
+	"fmt"
 	"slices"
 	"testing"
+
+	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // The tests in this file run osmia dlq redrive and osmia dlq delete against
@@ -114,5 +118,46 @@ func TestDLQCLIRedrivesAndDeletesTheEventsOfATenant(t *testing.T) {
 		checkDLQ(t, g, "e2")
 		dlqCLI(t, s, "delete", "w", "--yes").wantExit(t, 0)
 		checkDLQ(t, g)
+	}))
+}
+
+// --tenant of osmia dlq names a tenant by its tenant type and its tenant
+// ID, so the commands take the events of that tenant alone, and leave the
+// events of the same tenant ID of another tenant type. The summary names
+// each tenant by the full name of its type and its tenant ID.
+func TestDLQCLITakesTheTenantOfItsTenantType(t *testing.T) {
+	parallel(t)
+	runScenario(t, dlqCLIScenario(func(t *testing.T, c combination) {
+		s, _, g, advance := dlqOpsServer(t, c)
+		g.execDDL(t, sqlStep(createWorkspaceID), sqlStep(createCustomerID), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		g.emitIn(t, "", sqlStep("EMIT INTO jobs TYPE 'e' PAYLOAD X'01'"))
+		g.emitIn(t, ofType("workspace_id", "42"), sqlStep("EMIT INTO jobs TYPE 'ws' PAYLOAD X'02'"))
+		g.emitIn(t, ofType("customer_id", "42"), sqlStep("EMIT INTO jobs TYPE 'cu' PAYLOAD X'03'"))
+		cs := g.consume(t, "w")
+		termInOrder(t, g, advance, deliverByType(t, cs, 3), "e", "ws", "cu")
+
+		r := dlqCLI(t, s, "redrive", "w", "--dry-run")
+		r.wantExit(t, 0)
+		recs := r.jsonRecords(t)
+		if len(recs) != 1 || recs[0]["total"] != float64(3) {
+			t.Fatalf("osmia dlq redrive --dry-run shows %v, want a total of 3", recs)
+		}
+		var tenants []string
+		for _, b := range recs[0]["breakdown"].([]any) {
+			tenants = append(tenants, fmt.Sprint(b.(map[string]any)["tenant"]))
+		}
+		slices.Sort(tenants)
+		if want := []string{"<nil>", "public.customer_id:42", "public.workspace_id:42"}; !slices.Equal(tenants, want) {
+			t.Errorf("osmia dlq redrive --dry-run shows the tenants %v, want %v", tenants, want)
+		}
+
+		dlqCLI(t, s, "delete", "w", "--yes", "--tenant", "customer_id:42").wantExit(t, 0)
+		checkDLQ(t, g, "e", "ws")
+		dlqCLI(t, s, "redrive", "w", "--yes", "--tenant", "workspace_id:42").wantExit(t, 0)
+		checkDLQ(t, g, "e")
+		cs.credit(t, 1)
+		if m := cs.next(t); m.GetType() != "ws" || !proto.Equal(m.GetTenant(), &osmiav1.TenantKey{Type: "public.workspace_id", Id: "42"}) {
+			t.Errorf("the delivery after the redrive is %v, want ws of public.workspace_id:42", m)
+		}
 	}))
 }

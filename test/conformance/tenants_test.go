@@ -4,12 +4,15 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+
+	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 )
 
 // The tests in this file declare tables with TENANT KEY, and run statements
@@ -325,7 +328,9 @@ func TestTheTenantOfARequestFollowsTheRuleOfTenantIDs(t *testing.T) {
 // the namespace public, and a tenant ID in the canonical form of its base
 // type. A request that gives one of them alone fails with INVALID_REQUEST,
 // a type that is not a name of that form or an ID that is not canonical
-// with INVALID_VALUE, a namespace or a type that does not exist with
+// with INVALID_VALUE: an integer with a sign '+', '-0', a leading zero, or
+// out of the range of its type, and a UUID in uppercase, without hyphens,
+// or in braces. A namespace or a type that does not exist fails with
 // OBJECT_NOT_FOUND, and a type that is not a tenant type with
 // INVALID_REQUEST. Each runs no statement.
 func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
@@ -338,6 +343,7 @@ func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
 			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices), sqlStep("CREATE SCHEMA billing"), sqlStep("CREATE TENANT TYPE billing.org AS INT64"), sqlStep("CREATE TYPE plain_code AS STRING"),
+				sqlStep(createTKUint64), sqlStep(createTKUUID),
 				sqlStep("CREATE TABLE billing.members (org billing.org, id INT64, PRIMARY KEY (id)) TENANT KEY (org)"))
 			cl.batchIn(t, ofType("public.tk_string", "a"), sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"))
 			cl.checkIn(t, "a", "SELECT * FROM invoices", invoicesColumns, []*osmiav1.Row{invoice("a", 1, 10)}, false)
@@ -361,6 +367,16 @@ func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
 				{&osmiav1.TenantKey{Type: "STRING", Id: "a"}, invalidRequest},
 				{&osmiav1.TenantKey{Type: "billing.org", Id: "042"}, invalidValue},
 				{&osmiav1.TenantKey{Type: "billing.org", Id: "a"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "billing.org", Id: "+1"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "billing.org", Id: "-0"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "billing.org", Id: "9223372036854775808"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "tk_uint64", Id: "+1"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "tk_uint64", Id: "-0"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "tk_uint64", Id: "007"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "tk_uint64", Id: "18446744073709551616"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "tk_uuid", Id: "0193A4B2-7C1E-7D3F-9A2B-4C5D6E7F8091"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "tk_uuid", Id: "0193a4b27c1e7d3f9a2b4c5d6e7f8091"}, invalidValue},
+				{&osmiav1.TenantKey{Type: "tk_uuid", Id: "{0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091}"}, invalidValue},
 			} {
 				what := fmt.Sprintf("the tenant %v", cc.key)
 				got := cl.executeTx(t, &osmiav1.ExecuteTxRequest{Tenant: cc.key, Steps: []*osmiav1.SqlStep{sqlStep("SELECT 1")}})
@@ -369,6 +385,9 @@ func TestTheTenantOfARequestNamesATenantType(t *testing.T) {
 				checkFailure(t, "Query with "+what, got, cc.want)
 			}
 			cl.checkIn(t, ofType("billing.org", "42"), "SELECT id FROM billing.members", []*osmiav1.Column{{Name: "id", Type: "INT64"}}, int64Rows(1), false)
+			for _, key := range []string{ofType("billing.org", "-1"), ofType("billing.org", "0"), ofType("tk_uint64", "0"), ofType("tk_uuid", "0193a4b2-7c1e-7d3f-9a2b-4c5d6e7f8091")} {
+				cl.checkIn(t, key, "SELECT 1 AS one", []*osmiav1.Column{{Name: "one", Type: "INT64"}}, int64Rows(1), false)
+			}
 		},
 	})
 }
@@ -650,6 +669,195 @@ func TestDDLSeparationAndSingleShardBoundaries(t *testing.T) {
 				qgot, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})
 				checkFailure(t, "Query of "+sql, qgot, invalid)
 			}
+		},
+	})
+}
+
+// The tenant types of the tests of two tenant types with one tenant ID.
+const (
+	createWorkspaceID = "CREATE TENANT TYPE IF NOT EXISTS workspace_id AS STRING"
+	createCustomerID  = "CREATE TENANT TYPE IF NOT EXISTS customer_id AS STRING"
+)
+
+// A tenant is a tenant type and a tenant ID, so one tenant ID of two tenant
+// types is two tenants. Each reads and writes its own rows, with their
+// AUTO_INCREMENT numbers and their indexes, and its own events of a Stream
+// that both emit into, and the views of the tenants show each with its
+// type. An idempotency key of one is no key of the other. TRUNCATE STREAM
+// and PURGE TENANT of one leave the rows, the events, the AUTO_INCREMENT
+// counter, and the idempotency keys of the other, also after the server
+// starts again.
+func TestTwoTenantTypesWithOneTenantIDAreTwoTenants(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createWorkspaceID), sqlStep(createCustomerID),
+				sqlStep("CREATE TABLE docs (ws workspace_id, id INT64 AUTO_INCREMENT, tag STRING, PRIMARY KEY (id), INDEX (tag)) TENANT KEY (ws)"),
+				sqlStep("CREATE TABLE orders (cust customer_id, id INT64 AUTO_INCREMENT, tag STRING, PRIMARY KEY (id), INDEX (tag)) TENANT KEY (cust)"),
+				sqlStep("CREATE STREAM ev"),
+			)
+			ws, cu := ofType("workspace_id", "42"), ofType("customer_id", "42")
+			cl.batchIn(t, ws, sqlStep("INSERT INTO docs (tag) VALUES ('x'), ('y')"))
+			cl.batchIn(t, cu, sqlStep("INSERT INTO orders (tag) VALUES ('y')"))
+			cl.emitIn(t, ws, sqlStep("EMIT INTO ev TYPE 'w1' PAYLOAD X''"), sqlStep("EMIT INTO ev TYPE 'w2' PAYLOAD X''"))
+			cl.emitIn(t, cu, sqlStep("EMIT INTO ev TYPE 'c1' PAYLOAD X''"))
+
+			idTag := []*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "tag", Type: "STRING"}}
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			check := func(cl *client, docs, orders []*osmiav1.Row, wsEvents, cuEvents []string) {
+				t.Helper()
+				cl.checkIn(t, ws, "SELECT id, tag FROM docs ORDER BY id", idTag, docs, true)
+				cl.checkIn(t, cu, "SELECT id, tag FROM orders ORDER BY id", idTag, orders, true)
+				cl.checkIn(t, ws, "SELECT id, tag FROM docs WHERE tag = 'y'", idTag, slices.DeleteFunc(slices.Clone(docs), func(r *osmiav1.Row) bool { return r.GetValues()[1].GetStringValue() != "y" }), false)
+				cl.checkIn(t, ws, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows(wsEvents...), true)
+				cl.checkIn(t, cu, "SELECT type FROM ev ORDER BY seq", typeColumn, typeRows(cuEvents...), true)
+				cl.failsIn(t, cu, invalid, sqlStep("SELECT id FROM docs"))
+				cl.queryFailsIn(t, ws, "SELECT id FROM orders", invalid)
+			}
+			check(cl, []*osmiav1.Row{values(int64Value(1), stringValue("x")), values(int64Value(2), stringValue("y"))},
+				[]*osmiav1.Row{values(int64Value(1), stringValue("y"))}, []string{"w1", "w2"}, []string{"c1"})
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT table_name, tenant_type, tenant FROM system.table_tenants ORDER BY table_name",
+				columnsOf(t, systemviews.TableTenants, "table_name", "tenant_type", "tenant"), []*osmiav1.Row{
+					values(stringValue("docs"), stringValue("public.workspace_id"), stringValue("42")),
+					values(stringValue("orders"), stringValue("public.customer_id"), stringValue("42")),
+				}, true)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant_type, tenant, event_count FROM system.stream_tenants WHERE stream_name = 'ev' ORDER BY tenant_type",
+				columnsOf(t, systemviews.StreamTenants, "tenant_type", "tenant", "event_count"), []*osmiav1.Row{
+					values(stringValue("public.customer_id"), stringValue("42"), uint64Value(1)),
+					values(stringValue("public.workspace_id"), stringValue("42"), uint64Value(2)),
+				}, true)
+
+			// One idempotency key in the two tenants is two keys: both
+			// requests run, and a resend of each gets its first response.
+			keyed := func(tenant, sql string) *osmiav1.ExecuteTxRequest {
+				req := inTenant(tenant, sqlStep(sql))
+				req.IdempotencyKey = "same-key"
+				return req
+			}
+			wsKeyed, cuKeyed := keyed(ws, "INSERT INTO docs (tag) VALUES ('k')"), keyed(cu, "INSERT INTO orders (tag) VALUES ('k')")
+			for i, req := range []*osmiav1.ExecuteTxRequest{wsKeyed, cuKeyed, wsKeyed, cuKeyed} {
+				res, err := cl.rawTx(t.Context(), req)
+				if err != nil || res.GetResults()[0].GetCount() != 1 || res.GetReplayed() != (i >= 2) {
+					t.Fatalf("ExecuteTx %d of %v = %v, %v, want one row with replayed %v", i, req, res, err, i >= 2)
+				}
+			}
+			kept := []*osmiav1.Row{values(int64Value(1), stringValue("y")), values(int64Value(2), stringValue("k"))}
+			cl.checkIn(t, cu, "SELECT id, tag FROM orders ORDER BY id", idTag, kept, true)
+
+			// PURGE TENANT of one removes its rows, its events, its
+			// AUTO_INCREMENT counter, and its idempotency keys alone.
+			cl.batchIn(t, cu, sqlStep("TRUNCATE STREAM ev"))
+			cl.emitIn(t, cu, sqlStep("EMIT INTO ev TYPE 'c2' PAYLOAD X''"))
+			cl.batchIn(t, ws, sqlStep("PURGE TENANT"))
+			for _, tc := range []struct {
+				req      *osmiav1.ExecuteTxRequest
+				replayed bool
+			}{{cuKeyed, true}, {wsKeyed, false}} {
+				res, err := cl.rawTx(t.Context(), tc.req)
+				if err != nil || res.GetReplayed() != tc.replayed {
+					t.Fatalf("ExecuteTx of %v after PURGE TENANT = %v, %v, want replayed %v", tc.req, res, err, tc.replayed)
+				}
+			}
+			after := func(cl *client) {
+				t.Helper()
+				check(cl, []*osmiav1.Row{values(int64Value(1), stringValue("k"))}, kept, nil, []string{"c2"})
+			}
+			after(cl)
+			if c.configuration == configSingleNode {
+				s = s.restart(t)
+				after(newClient(t, s, c.entryPoint))
+			}
+		},
+	})
+}
+
+// A CROSS TENANT query runs in a Query without a tenant and without pages,
+// and reads at least one object with TENANT KEY: another request fails with
+// INVALID_REQUEST, and so does one that reads a table that is neither
+// TENANT KEY nor SHARED, a view of the definitions, or no object with
+// TENANT KEY. A correlated subquery of a CROSS TENANT query that reads a
+// table with TENANT KEY ties the TENANT KEY column of that table to the
+// query around it with = in a term of the top-level AND of its WHERE, or
+// the query fails with INVALID_REQUEST. With that term, each row of the
+// query around it reads the rows of its own tenant, as a Query with that
+// tenant does without the term. An uncorrelated subquery and a correlated
+// subquery of a SHARED table need no such term.
+func TestACrossTenantQueryReadsTheTenantsOnlyInAQuery(t *testing.T) {
+	parallel(t)
+	runScenario(t, scenario{
+		entry:  AllEntryPoints(),
+		config: AllConfigs(),
+		send:   EachSendMode(),
+		run: func(t *testing.T, c combination) {
+			s := startIn(t, c.configuration)
+			cl := newClient(t, s, c.entryPoint)
+			cl.execDDL(t, sqlStep(createTKString), sqlStep(createInvoices), sqlStep(createPlans),
+				sqlStep("CREATE TABLE lines (tn tk_string, id INT64, invoice_id INT64, amount INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+				sqlStep("CREATE TABLE tiers (id INT64, name STRING, PRIMARY KEY (id)) SHARED"),
+			)
+			cl.batch(t, sqlStep("INSERT INTO plans (id, name) VALUES (1, 'basic')"), sqlStep("INSERT INTO tiers (id, name) VALUES (10, 'gold'), (20, 'free')"))
+			cl.batchIn(t, "a", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10), (2, 20)"),
+				sqlStep("INSERT INTO lines (id, invoice_id, amount) VALUES (1, 1, 3), (2, 1, 4), (3, 2, 5)"))
+			cl.batchIn(t, "b", sqlStep("INSERT INTO invoices (id, amount) VALUES (1, 10)"),
+				sqlStep("INSERT INTO lines (id, invoice_id, amount) VALUES (1, 1, 100)"))
+
+			invalid := failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST"}
+			for _, sql := range []string{
+				"CROSS TENANT SELECT id FROM plans",
+				"CROSS TENANT SELECT id FROM invoices WHERE id IN (SELECT id FROM plans)",
+				"CROSS TENANT SELECT id FROM tiers",
+				"CROSS TENANT SELECT 1 AS one",
+				"CROSS TENANT SELECT table_name FROM system.tables",
+				"CROSS TENANT SELECT id FROM invoices WHERE EXISTS (SELECT 1 FROM system.tables)",
+				"EXPLAIN CROSS TENANT SELECT id FROM plans",
+				"CROSS TENANT SELECT i.id, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id) AS n FROM invoices AS i",
+				"CROSS TENANT SELECT i.id FROM invoices AS i WHERE EXISTS (SELECT 1 FROM lines AS l WHERE l.invoice_id = i.id)",
+				"CROSS TENANT SELECT i.id FROM invoices AS i WHERE i.id IN (SELECT l.invoice_id FROM lines AS l WHERE l.amount > i.amount)",
+				"CROSS TENANT SELECT i.id, ARRAY(SELECT l.amount FROM lines AS l WHERE l.invoice_id = i.id) AS a FROM invoices AS i",
+				"CROSS TENANT SELECT i.id FROM invoices AS i WHERE EXISTS (SELECT 1 FROM lines AS l WHERE l.tn = i.tenant_id OR l.invoice_id = i.id)",
+				"CROSS TENANT SELECT i.id FROM invoices AS i WHERE EXISTS (SELECT 1 FROM lines AS l WHERE NOT (l.tn <> i.tenant_id) AND l.invoice_id = i.id)",
+			} {
+				cl.queryFailsIn(t, "", sql, invalid)
+			}
+			for _, sql := range []string{"CROSS TENANT SELECT id FROM invoices", "EXPLAIN CROSS TENANT SELECT id FROM invoices"} {
+				cl.queryFailsIn(t, "a", sql, invalid)
+				cl.failsIn(t, "", invalid, sqlStep(sql))
+				cl.failsIn(t, "a", invalid, sqlStep(sql))
+			}
+			got, _ := queryPage(t, cl, &osmiav1.QueryRequest{Sql: "CROSS TENANT SELECT id FROM invoices ORDER BY id", PageSize: 1})
+			checkFailure(t, "Query of a page of CROSS TENANT SELECT", got, failure{code: connect.CodeInvalidArgument, reason: "INVALID_REQUEST", metadata: map[string]string{}})
+
+			idN := []*osmiav1.Column{{Name: "tenant_id", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "n", Type: "Nullable(INT64)"}}
+			row := func(tn string, id, n int64) *osmiav1.Row {
+				return values(stringValue(tn), int64Value(id), int64Value(n))
+			}
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT i.tenant_id, i.id, (SELECT count(*) FROM lines AS l WHERE l.tn = i.tenant_id AND l.invoice_id = i.id) AS n FROM invoices AS i ORDER BY i.tenant_id, i.id",
+				idN, []*osmiav1.Row{row("a", 1, 2), row("a", 2, 1), row("b", 1, 1)}, true)
+			cl.checkQueryIn(t, "a", "SELECT i.tenant_id, i.id, (SELECT count(*) FROM lines AS l WHERE l.invoice_id = i.id) AS n FROM invoices AS i ORDER BY i.id",
+				idN, []*osmiav1.Row{row("a", 1, 2), row("a", 2, 1)}, true)
+			ids := []*osmiav1.Column{{Name: "tenant_id", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}}
+			for _, sql := range []string{
+				"CROSS TENANT SELECT i.tenant_id, i.id FROM invoices AS i WHERE EXISTS (SELECT 1 FROM lines AS l WHERE l.amount > 4 AND i.tenant_id = l.tn AND l.invoice_id = i.id) ORDER BY i.tenant_id, i.id",
+				"CROSS TENANT SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.id IN (SELECT l.invoice_id FROM lines AS l WHERE l.tn = i.tenant_id AND l.amount > 4) ORDER BY i.tenant_id, i.id",
+			} {
+				cl.checkQueryIn(t, "", sql, ids, []*osmiav1.Row{values(stringValue("a"), int64Value(2)), values(stringValue("b"), int64Value(1))}, true)
+			}
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT i.tenant_id, i.id, ARRAY(SELECT l.amount FROM lines AS l WHERE l.tn = i.tenant_id AND l.invoice_id = i.id ORDER BY l.amount) AS a FROM invoices AS i ORDER BY i.tenant_id, i.id",
+				append(slices.Clone(ids), &osmiav1.Column{Name: "a", Type: "Array(INT64)"}), []*osmiav1.Row{
+					values(stringValue("a"), int64Value(1), arrayValue(int64Value(3), int64Value(4))),
+					values(stringValue("a"), int64Value(2), arrayValue(int64Value(5))),
+					values(stringValue("b"), int64Value(1), arrayValue(int64Value(100))),
+				}, true)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT i.tenant_id, i.id FROM invoices AS i WHERE i.id IN (SELECT invoice_id FROM lines WHERE amount >= 100) ORDER BY i.tenant_id, i.id",
+				ids, []*osmiav1.Row{values(stringValue("a"), int64Value(1)), values(stringValue("b"), int64Value(1))}, true)
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT l.tn, l.id, (SELECT t.name FROM tiers AS t WHERE t.id = l.amount * 2) AS tier FROM lines AS l WHERE l.amount = 5 ORDER BY l.tn, l.id",
+				[]*osmiav1.Column{{Name: "tn", Type: "public.tk_string"}, {Name: "id", Type: "INT64"}, {Name: "tier", Type: "Nullable(STRING)"}},
+				[]*osmiav1.Row{values(stringValue("a"), int64Value(3), stringValue("gold"))}, true)
 		},
 	})
 }

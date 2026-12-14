@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // The tests in this file settle deliveries in transactions: with the
@@ -436,5 +437,53 @@ func TestAnInteractiveTransactionWithNoCommitSettlesNothing(t *testing.T) {
 		}
 		cs.credit(t, 1)
 		cs.quiet(t)
+	}))
+}
+
+// A delivery names its tenant by the tenant type and the tenant ID, and so
+// does its receipt: a transaction of the same tenant ID of another tenant
+// type that settles it with ACK, NAK, or TERM, or that cancels a scheduled
+// event with CANCEL, fails with TENANT_MISMATCH and settles nothing. The
+// transaction of its own tenant settles it, and so does Settle, which takes
+// the tenant from the receipt.
+func TestAReceiptBelongsToTheTenantTypeOfItsEvent(t *testing.T) {
+	parallel(t)
+	runScenario(t, settleScenario(AllConfigs(), EachSendMode(), func(t *testing.T, cl, worker *client) {
+		cl.execDDL(t, sqlStep(createWorkspaceID), sqlStep(createCustomerID), sqlStep("CREATE STREAM jobs"), sqlStep("CREATE CONSUMER w ON jobs"))
+		ws, cu := ofType("workspace_id", "42"), ofType("customer_id", "42")
+		cl.emitIn(t, ws, emitStep("w"))
+		cl.emitIn(t, cu, emitStep("c"))
+		res := cl.sendNotRecorded(t, inTenant(ws, sqlStep("EMIT INTO jobs TYPE 's' PAYLOAD X'' VISIBLE AFTER INTERVAL '1 hour' RETURNING receipt")))
+		scheduled := receiptOf(t, res.GetResults()[0])
+		cs := worker.consume(t, "w")
+		cs.credit(t, 2)
+		got := byType(t, cs.take(t, 2))
+		for typ, want := range map[string]*osmiav1.TenantKey{"w": {Type: "public.workspace_id", Id: "42"}, "c": {Type: "public.customer_id", Id: "42"}} {
+			if !proto.Equal(got[typ].GetTenant(), want) {
+				t.Errorf("the delivery of %s has the tenant %v, want %v", typ, got[typ].GetTenant(), want)
+			}
+		}
+		w, c := stringValue(got["w"].GetReceipt()), stringValue(got["c"].GetReceipt())
+		mismatch := failure{code: connect.CodeInvalidArgument, reason: "TENANT_MISMATCH"}
+		for _, f := range []struct {
+			tenant string
+			step   *osmiav1.SqlStep
+		}{
+			{cu, sqlStep("ACK $p1", w)},
+			{cu, sqlStep("NAK $p1", w)},
+			{cu, sqlStep("TERM $p1", w)},
+			{cu, sqlStep("CANCEL $p1", scheduled)},
+			{ws, sqlStep("ACK $p1", c)},
+		} {
+			cl.failsIn(t, f.tenant, mismatch, f.step)
+		}
+		if r := worker.settleReasons(t, extendAction(w.GetStringValue()), extendAction(c.GetStringValue())); !slices.Equal(r, []string{"", ""}) {
+			t.Fatalf("EXTEND of the deliveries after the transactions that failed = %q, want each in progress", r)
+		}
+		cl.batchIn(t, ws, sqlStep("ACK $p1", w), sqlStep("CANCEL $p1", scheduled))
+		worker.settleOK(t, ackAction(c.GetStringValue()))
+		wantAll(t, "Settle of the receipts that were settled", worker.settleReasons(t,
+			ackAction(w.GetStringValue()), ackAction(c.GetStringValue()), cancelAction(scheduled.GetStringValue()),
+		), "RECEIPT_INVALID")
 	}))
 }

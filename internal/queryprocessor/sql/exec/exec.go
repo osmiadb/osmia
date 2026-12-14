@@ -280,6 +280,9 @@ type statement struct {
 	// statement reads or writes, which Prepare made once for the
 	// statement, by the definition.
 	tables map[*catalog.Table]access.Table
+	// bucketsMade is the number of the buckets that the runs of the Groups
+	// with FILL of the statement made, which MaxFillBuckets bounds.
+	bucketsMade int
 }
 
 // newStatement returns the statement that runs in tx, with the leader

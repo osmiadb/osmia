@@ -41,11 +41,9 @@ func lowerASCII(s string) string {
 // no function has fails with SQL_SYNTAX, as a name that the grammar does not
 // have. A table function gives rows, which FROM reads: this server does not
 // run a call of it in an expression, which fails with UNIMPLEMENTED. The
-// call of a volatile function is Volatile.
+// call of a volatile function is Volatile. FILTER follows only a call of an
+// aggregate function: after another call, it fails with INVALID_REQUEST.
 func (b *binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, error) {
-	if e.Filter != nil {
-		return nil, notBuilt("this server does not build FILTER on aggregate calls")
-	}
 	name := lowerASCII(e.Name.Name)
 	if compile, ok := testCalls[name]; ok {
 		return compile(b, e, sc)
@@ -59,11 +57,16 @@ func (b *binder) compileCall(e *syntax.Call, sc *scope, want expect) (*Expr, err
 			return nil, at(dberr.New(reasons.SqlSyntax, fmt.Sprintf("the DB has no function %s", name)), e.Pos())
 		case e.Star || e.Distinct:
 			return nil, shapeError(name, e)
+		case e.Filter != nil:
+			return nil, filterError(name, e)
 		}
 		return compile(b, e, sc, want)
 	}
 	if err := b.rule.call(f, e.Pos()); err != nil {
 		return nil, err
+	}
+	if e.Filter != nil && f.Kind() != functions.KindAggregate {
+		return nil, filterError(name, e)
 	}
 	if f.Kind() == functions.KindTable {
 		return nil, notBuilt("this server runs the table function " + name + " only as an item of FROM")
@@ -155,6 +158,13 @@ func callForm(f functions.Function, e *syntax.Call) (functions.Form, error) {
 		return functions.Form{}, shapeError(f.Name(), e)
 	}
 	return functions.Form{}, countError(f.Name(), n, orList(takes), e.Pos())
+}
+
+// filterError returns the INVALID_REQUEST error of the call e of the
+// function name, which is no aggregate function, with FILTER.
+func filterError(name string, e *syntax.Call) error {
+	//msgcheck:allow the name is the name of a function in the text of the statement, which the rule allows, and the offset is a number
+	return dberr.New(reasons.InvalidRequest, fmt.Sprintf("the call of the function %s at the offset %d has FILTER, which follows only a call of an aggregate function", name, e.Pos()))
 }
 
 // shapeError returns the SQL_SYNTAX error of the call e of the function

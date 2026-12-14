@@ -1,6 +1,8 @@
 package timeval
 
 import (
+	"math"
+
 	"github.com/osmiadb/osmia/internal/dberr"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/tzdata"
@@ -127,6 +129,88 @@ func DateTrunc(u Unit, t Timestamp, z Zone) (Timestamp, error) {
 		return Timestamp{}, dberr.New(reasons.ValueOutOfRange, "the start of the unit of date_trunc in the time zone is outside the range of TIMESTAMP, 0001-01-01T00:00:00Z to 9999-12-31T23:59:59.999999Z")
 	}
 	return r, nil
+}
+
+// NextStart returns the start of the unit u after the unit that starts at
+// t, on the clock of the zone z: the least value of DateTrunc of u that is
+// after t. t is a value of DateTrunc of u, and u is a unit of
+// ParseTruncUnit. ok is false when the start is after the range of
+// TIMESTAMP. Where the clock goes back by less than the unit, DateTrunc
+// gives the start of a unit again after a later start, and NextStart gives
+// each start once, in order.
+//
+// A unit of a day or longer ends where the next day, week, month, quarter,
+// or year of the calendar starts, so a day of 23 or 25 hours is one unit.
+// The next day can be the first day of the year 10000 on the clock of a
+// zone ahead of UTC, whose start is in the range. An hour or a minute ends
+// where the clock reaches the start of the next one, or where the offset
+// changes and DateTrunc gives a later start: an hour that the clock reads
+// twice is two units, and a change of the offset by less than the unit can
+// start a unit in the middle of an hour of the clock.
+func NextStart(u Unit, t Timestamp, z Zone) (next Timestamp, ok bool) {
+	sec, days, _ := t.wallClock(z)
+	var start int64
+	switch u {
+	case UnitSecond:
+		start = sec + 1
+	case UnitMinute, UnitHour:
+		size := int64(60)
+		if u == UnitHour {
+			size = 3600
+		}
+		return z.nextShort(u, t, size)
+	case UnitYear, UnitQuarter, UnitMonth, UnitWeek, UnitDay, UnitDayOfWeek:
+		start = z.dayStart(nextDay(u, firstDay(u, days)))
+	}
+	return TimestampFromMicros(start * microsPerSecond)
+}
+
+// nextShort returns NextStart of u, an hour or a minute of size seconds,
+// after t. From t, it steps to the next instant at which the clock reaches
+// the start of a unit or the offset changes, until DateTrunc gives a start
+// after t there.
+func (z Zone) nextShort(u Unit, t Timestamp, size int64) (Timestamp, bool) {
+	for at := floorDiv(t.micros, microsPerSecond); ; {
+		end, off := int64(math.MaxInt64), int64(0)
+		if z.loc != nil {
+			end, off = tzdata.Period(z.loc, at)
+		}
+		wall := at + off
+		at = min(at+(floorDiv(wall, size)+1)*size-wall, end)
+		c, ok := TimestampFromMicros(at * microsPerSecond)
+		if !ok {
+			return Timestamp{}, false
+		}
+		n, err := DateTrunc(u, c, z)
+		if err != nil {
+			return Timestamp{}, false
+		}
+		if n.micros > t.micros {
+			return n, true
+		}
+	}
+}
+
+// nextDay returns the first day of the unit u, of a day or longer, after
+// the unit whose first day is first. Days count from 1970-01-01, and the
+// day can be after the range of DATE.
+func nextDay(u Unit, first int64) int64 {
+	y, m, _ := civilFromDays(first)
+	// Only the units of a day or longer reach here.
+	//exhaustive:ignore
+	switch u {
+	case UnitYear:
+		return daysFromCivil(y+1, 1, 1)
+	case UnitQuarter:
+		m += 3
+	case UnitMonth:
+		m++
+	case UnitWeek:
+		return first + 7
+	default:
+		return first + 1
+	}
+	return daysFromCivil(y+(m-1)/12, (m-1)%12+1, 1)
 }
 
 // firstDay returns the first day of the unit u, of a day or longer, that

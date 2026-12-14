@@ -9,11 +9,14 @@ import (
 // keys has one group of every row, which it gives also when Input gives no
 // row. A row of Group holds the value of each key for the rows of the group,
 // and then the value of each aggregate over them. Keys and the arguments
-// of Aggregates read the rows of Input.
+// of Aggregates read the rows of Input. A Group with Fill also gives a row
+// for each bucket of Fill that no row of Input has: the start of the
+// bucket, and the value of each aggregate over no row.
 type Group struct {
 	Input      Node
 	Keys       []*bind.Expr
 	Aggregates []*bind.Aggregate
+	Fill       *bind.Fill
 }
 
 // Inputs returns the input of the node.
@@ -29,7 +32,7 @@ func grouped(rows Node, q *bind.Query) Node {
 	if !q.Grouped() {
 		return rows
 	}
-	var n Node = &Group{Input: rows, Keys: q.Keys, Aggregates: q.Aggregates}
+	var n Node = &Group{Input: rows, Keys: q.Keys, Aggregates: q.Aggregates, Fill: q.Fill}
 	if q.Having != nil {
 		n = &Filter{Input: n, Cond: q.Having}
 	}

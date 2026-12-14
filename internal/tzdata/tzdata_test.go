@@ -35,14 +35,14 @@ func unix(year int) int64 { return time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC).U
 // changes returns the offset of loc at the instant from, and its changes
 // after from and before to, from the embedded data.
 func changes(loc *time.Location, from, to int64) (initial int64, cs []tzdatatest.Change) {
-	_, initial = period(loc, from)
+	_, initial = Period(loc, from)
 	offset := initial
 	for t := from; ; {
-		end, _ := period(loc, t)
+		end, _ := Period(loc, t)
 		if end >= to {
 			return initial, cs
 		}
-		if _, next := period(loc, end); next != offset {
+		if _, next := Period(loc, end); next != offset {
 			cs = append(cs, tzdatatest.Change{At: end, Offset: next})
 			offset = next
 		}

@@ -57,7 +57,11 @@ import (
 // table, a put or a delete of a row whose Row ID is at the watermark or
 // below it sets the mark of the row in the same batch as the row, and counts
 // it in the manifest record of its file. The first mark of a chunk records
-// the leader time of the entry. A put or a delete of a row above the
+// the leader time of the entry. The entries do not take the Row IDs in
+// their order: an entry can put a row with a new Row ID at the watermark or
+// below it, which no file holds. The put sets the mark of that Row ID too,
+// so a reader reads the row from the Table / State layer. No file counts
+// that mark, and no rewrite clears it. A put or a delete of a row above the
 // watermark, at the Row ID up to which a running seal copies the rows or
 // below it, sets no key: the seal keeps the mark in memory, and its install
 // sets it with the watermark that covers the row. So no mark names a row
@@ -303,8 +307,10 @@ func (c *colState) load(m *Machine, tables *kv.EngineStore, dir string) error {
 		if err != nil {
 			return err
 		}
+		// A file with no counted mark has no oldest mark: a mark of a row
+		// that no file holds can be in its range, and no rewrite clears it.
 		chunk.ForEach(func(off uint16) bool {
-			if p := ct.partOf(keyspace.BitmapRowID(chunkID, off)); p != nil && (p.oldestMark == 0 || at < p.oldestMark) {
+			if p := ct.partOf(keyspace.BitmapRowID(chunkID, off)); p != nil && p.meta.GetMarkedRows() > 0 && (p.oldestMark == 0 || at < p.oldestMark) {
 				p.oldestMark = at
 			}
 			return true
@@ -535,9 +541,11 @@ func (c *colState) beginTx(r kv.Reader, at int64) *colTx {
 	return &colTx{c: c, tables: r, at: at, marks: map[string]*pendingMark{}, parts: map[*colPart]*colTable{}, wms: map[*colTenant]*colTable{}, retire: map[uint64][][sha256.Size]byte{}}
 }
 
-// write records the put or the delete of the key of a row: it marks the
-// row of the state before the entry when its Row ID is sealed.
-func (x *colTx) write(key []byte) error {
+// write records the put of the value value, or the delete when value is
+// nil, of the key of a row: it marks the row of the state before the entry
+// when its Row ID is sealed, and the row of value when its Row ID is another
+// one that is sealed.
+func (x *colTx) write(key, value []byte) error {
 	kind, id, ok := keyspace.GroupID(key)
 	if !ok || kind != keys.TableRow {
 		return nil
@@ -560,15 +568,33 @@ func (x *colTx) write(key []byte) error {
 		return nil
 	}
 	old, found, err := x.tables.Get(key)
-	if err != nil || !found {
+	if err != nil {
 		return err
 	}
-	rowID := rowIDOf(old)
-	if rowID == 0 || rowID > wm {
-		return nil
+	var oldID uint64
+	if found {
+		oldID = rowIDOf(old)
 	}
-	s := x.c.steps[id]
-	if s != nil && !s.seal {
+	if oldID != 0 && oldID <= wm {
+		if err := x.markRow(t, tn, enc, oldID, true); err != nil {
+			return err
+		}
+	}
+	// The entries do not take the Row IDs in their order: a new row can
+	// come with a Row ID that a seal covers already, and no file holds it.
+	if newID := rowIDOf(value); newID != 0 && newID != oldID && newID <= wm {
+		return x.markRow(t, tn, enc, newID, false)
+	}
+	return nil
+}
+
+// markRow marks the row rowID of the tenant tn of t, whose part is enc.
+// inFile is false for a row that no file holds: no file counts its mark. A
+// row that is marked already keeps its mark as it is, so a later write of a
+// row that no file holds counts in no file either.
+func (x *colTx) markRow(t *colTable, tn keyspace.Tenant, enc string, rowID uint64, inFile bool) error {
+	s := x.c.steps[t.id]
+	if s != nil && !s.seal && inFile {
 		s.dirtied(enc, rowID, x.at)
 	}
 	if testport.Enabled && testport.Defect(defectSkipMarkOnWrite) {
@@ -576,15 +602,16 @@ func (x *colTx) write(key []byte) error {
 	}
 	if s != nil && s.seal {
 		if ct := t.tenants[enc]; ct == nil || rowID > ct.sealed {
-			s.deferMark(enc, rowID, x.at)
+			s.deferMark(enc, rowID, x.at, inFile)
 			return nil
 		}
 	}
-	return x.mark(t, tn, enc, rowID)
+	return x.mark(t, tn, enc, rowID, inFile)
 }
 
-// mark sets the mark of the row rowID of the tenant tn of t.
-func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64) error {
+// mark sets the mark of the row rowID of the tenant tn of t, and counts it
+// in the file that holds the row when inFile is true.
+func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64, inFile bool) error {
 	chunkID := keyspace.BitmapChunkID(rowID)
 	key, err := keyspace.ColumnarMarkKey(t.id, tn, chunkID)
 	if err != nil {
@@ -609,6 +636,9 @@ func (x *colTx) mark(t *colTable, tn keyspace.Tenant, enc string, rowID uint64) 
 		return nil
 	}
 	pm.chunk.Set(off)
+	if !inFile {
+		return nil
+	}
 	if ct := t.tenants[enc]; ct != nil {
 		if p := ct.partOf(rowID); p != nil {
 			p.meta.MarkedRows++
@@ -977,10 +1007,12 @@ type ColumnarStep struct {
 }
 
 // deferredChunk is a chunk of marks that a seal sets when it installs, and
-// the leader time of its first mark.
+// the leader time of its first mark. uncounted holds the marks of the rows
+// that no file holds.
 type deferredChunk struct {
-	at    int64
-	chunk bitmap.Chunk
+	at        int64
+	chunk     bitmap.Chunk
+	uncounted bitmap.Chunk
 }
 
 // View returns the View of the step. Install and Abort close it.
@@ -1005,8 +1037,9 @@ func (s *ColumnarStep) dirtied(enc string, rowID uint64, at int64) {
 
 // deferMark records that a write changed the row rowID of the tenant part
 // enc above its watermark at the leader time at, after the View of the
-// seal s. The caller holds mu.
-func (s *ColumnarStep) deferMark(enc string, rowID uint64, at int64) {
+// seal s. inFile is false for a row that no file holds. The caller holds
+// mu.
+func (s *ColumnarStep) deferMark(enc string, rowID uint64, at int64, inFile bool) {
 	chunks := s.deferred[enc]
 	if chunks == nil {
 		chunks = map[uint64]*deferredChunk{}
@@ -1018,7 +1051,14 @@ func (s *ColumnarStep) deferMark(enc string, rowID uint64, at int64) {
 		dc = &deferredChunk{at: at}
 		chunks[id] = dc
 	}
-	dc.chunk.Set(keyspace.BitmapChunkOffset(rowID))
+	off := keyspace.BitmapChunkOffset(rowID)
+	if dc.chunk.Contains(off) {
+		return
+	}
+	dc.chunk.Set(off)
+	if !inFile {
+		dc.uncounted.Set(off)
+	}
 }
 
 // SealBasis is the state from which the owner of a Machine chose the
@@ -1391,11 +1431,16 @@ func (s *ColumnarStep) sealMarks(t *colTable, fresh [][sha256.Size]byte, b *kv.B
 	}
 	for _, enc := range slices.Sorted(maps.Keys(s.targets)) {
 		tn, ct, deferred := s.tenants[enc], t.tenants[enc], s.deferred[enc]
-		count := func(chunkID uint64, at int64, chunk *bitmap.Chunk) {
+		// count counts the marks of chunk in the new files, except for the
+		// marks of uncounted, whose rows no file holds.
+		count := func(chunkID uint64, at int64, chunk, uncounted *bitmap.Chunk) {
 			if ct == nil {
 				return
 			}
 			chunk.ForEach(func(off uint16) bool {
+				if uncounted != nil && uncounted.Contains(off) {
+					return true
+				}
 				p := ct.partOf(keyspace.BitmapRowID(chunkID, off))
 				if !isFresh[p] {
 					return true
@@ -1421,6 +1466,7 @@ func (s *ColumnarStep) sealMarks(t *colTable, fresh [][sha256.Size]byte, b *kv.B
 			if err != nil {
 				return diskerr.Corrupted(fmt.Errorf("the columnar_mark key %x: %w", key, err))
 			}
+			var uncounted *bitmap.Chunk
 			if dc := deferred[chunkID]; dc != nil {
 				merged[chunkID] = true
 				dc.chunk.ForEach(func(off uint16) bool {
@@ -1429,8 +1475,9 @@ func (s *ColumnarStep) sealMarks(t *colTable, fresh [][sha256.Size]byte, b *kv.B
 				})
 				at = min(at, dc.at)
 				b.Set(slices.Clone(key), keyspace.EncodeColumnarMarkValue(at, chunk))
+				uncounted = &dc.uncounted
 			}
-			count(chunkID, at, &chunk)
+			count(chunkID, at, &chunk, uncounted)
 			return nil
 		})
 		if err != nil {
@@ -1446,7 +1493,7 @@ func (s *ColumnarStep) sealMarks(t *colTable, fresh [][sha256.Size]byte, b *kv.B
 				return err
 			}
 			b.Set(key, keyspace.EncodeColumnarMarkValue(dc.at, dc.chunk))
-			count(chunkID, dc.at, &dc.chunk)
+			count(chunkID, dc.at, &dc.chunk, &dc.uncounted)
 		}
 	}
 	return nil

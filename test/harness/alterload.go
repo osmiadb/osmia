@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
+	"time"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // The load of a run on a server changes the definitions of six tables of
@@ -153,6 +155,9 @@ const (
 	// writes. An insert that used the DEFAULT alone of a column that the
 	// change drops is one too.
 	StraddleUnusedPartWrite = "unused_part_write"
+	// StraddleAddColumnWrite reads the events of a Stream, and emits an
+	// event without a column that ADD COLUMN added across it.
+	StraddleAddColumnWrite = "add_column_write"
 )
 
 // straddleKinds are the kinds of the transactions across a DROP COLUMN, in
@@ -189,6 +194,8 @@ func alterCreateSteps() []Step {
 		{SQL: createAltP}, {SQL: createAltR}, {SQL: createAltQ},
 		{SQL: createTenantType},
 		{SQL: createAltTenantA}, {SQL: createAltTenantTypes}, {SQL: createAltTenantBitmap},
+		{SQL: createAltEvLink}, {SQL: createAltEvStream}, {SQL: createAltEvTenant},
+		{SQL: createAltEvQueue}, {SQL: createAltEvTenantQueue}, {SQL: createAltEvCap}, {SQL: createAltEvCapQueue},
 	}
 }
 
@@ -227,6 +234,7 @@ func (p *planner) alterSetupSteps(rng *rand.Rand) []Step {
 		Step{SQL: "INSERT INTO " + altParent + " (k, w) VALUES (0, $p1), (1, $p2), (2, $p3)", Params: []Value{p.writer(), p.writer(), p.writer()}},
 		Step{SQL: "INSERT INTO " + altChild + " (k, p, q) VALUES (0, 0, 1), (1, 1, NULL), ($p1, 0, NULL), ($p2, 0, NULL)", Params: []Value{Int64Value(altUsedKey), Int64Value(altUnusedKey)}},
 		p.altGenInsert(rng, []int64{0, 1, altUsedKey, altUnusedKey}, altStructStart),
+		Step{SQL: "INSERT INTO " + altEvLink + " (k, w) VALUES (0, $p1), (1, $p2), (2, $p3)", Params: []Value{p.writer(), p.writer(), p.writer()}},
 	)
 	return steps
 }
@@ -345,6 +353,8 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 		return p.altGenOp(rng)
 	case 4, 5:
 		return p.altTenantOp(rng)
+	case 6:
+		return p.altEventsOp(rng)
 	}
 	name := altNames[rng.IntN(len(altNames))]
 	hot := func() Value { return Int64Value(int64(rng.IntN(altHot))) }
@@ -383,9 +393,10 @@ func (p *planner) altOp(rng *rand.Rand) txOp {
 }
 
 // altPartsOpOneIn says how often a request of a worker on the tables of
-// the changes writes altTypes (2), altChild (1), altGen (1), and tenanted
-// alter tables (2), out of altPartsOpOneIn.
-const altPartsOpOneIn = 9
+// the changes writes altTypes (2), altChild (1), altGen (1), tenanted
+// alter tables (2), and the Streams and the Queues of the changes (1), out
+// of altPartsOpOneIn.
+const altPartsOpOneIn = 10
 
 // altTenantOp returns a concurrent tenanted write/read or a CROSS TENANT
 // scatter-gather Query read on altTenantA while online DDL runs on it.
@@ -731,6 +742,8 @@ func (p *planner) alterPlan(rng *rand.Rand) []txOp {
 	})})
 	ddl("DROP TABLE alt_cp_c", "DROP TABLE alt_cp_p")
 
+	ops = append(ops, p.eventsPlan()...)
+
 	// Planned Shard 0 SHARED OCC straddle: tenanted interactive Transaction
 	// reads sh_cfg (k = shCfgStraddleKey), Shard 0 updates sh_cfg mid-transaction,
 	// tenanted write hits TX_CONFLICT, followed by retry and TX-4 Query check.
@@ -928,6 +941,10 @@ func altFinalReads() []txOp {
 	for _, name := range []string{altTenantA, altTenantTypes, altTenantBitmap} {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT " + selectAll(name).SQL}}})
 	}
+	ops = append(ops, txOp{method: MethodQuery, steps: []Step{selectAll(altEvLink)}})
+	for _, sql := range altEventsFinalReads {
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: sql}}})
+	}
 	return ops
 }
 
@@ -1067,4 +1084,350 @@ func (p *planner) bitmapIndexScannedTxStraddle(tn string) txOp {
 			return more, false
 		},
 	}
+}
+
+// periodValue returns the INTERVAL of the period d, a parameter of VISIBLE
+// AFTER.
+func periodValue(d time.Duration) Value {
+	iv, _ := timeval.IntervalFromMicros(d.Microseconds())
+	return IntervalValue(iv)
+}
+
+// The Streams and the Queues of the changes, whose definitions ALTER STREAM
+// and ALTER QUEUE change while the workers emit to them and read them
+// (alterexec.go). Their names begin with altEventsPrefix:
+//
+//   - altEvStream is a Stream without TENANT KEY with a Struct, a DECIMAL,
+//     a generated column, a column with a DEFAULT, a CHECK constraint, and a
+//     LINK to altEvLink. The workers emit events of the columns k and w to
+//     it, now and VISIBLE AFTER altEventsLater, and read it and its
+//     scheduled events. The worker of the changes adds columns with a
+//     constant DEFAULT, with none, and with the DEFAULT NOW(), which it
+//     drops in the same batch, renames a column and the Stream, changes the
+//     fields of the Struct, the type of the DECIMAL, the DEFAULT, and the
+//     generated column, adds and drops links, drops the CHECK constraint,
+//     adds a column with a CHECK constraint on it in one batch, changes the
+//     settings, and sends the changes that the rules forbid, which fail.
+//     Interactive transactions run across its changes, as across the
+//     changes of the tables.
+//   - altEvTenant is a Stream with TENANT KEY, which the workers emit to in
+//     the tenants of the load, and whose tenant column the forbidden
+//     changes name.
+//   - altEvQueue and altEvTenantQueue are a Queue without TENANT KEY and
+//     one with it. Their events are scheduled: no event becomes visible in
+//     a run, so none waits for a delivery, and scheduled_events() reads
+//     them through the changes.
+//   - altEvCap and altEvCapQueue are a Stream with TENANT KEY and a Queue
+//     whose limits the worker of the changes lowers below the bytes of their
+//     events. An EMIT then fails with TENANT_QUOTA_EXCEEDED or BUFFER_FULL
+//     while on_full is 'REJECT', and deletes the oldest events after
+//     on_full becomes 'DROP_OLDEST'.
+const (
+	altEvLink        = "alt_lnk"
+	altEvStream      = "alt_ev_s"
+	altEvStreamR     = "alt_ev_s2"
+	altEvTenant      = "alt_ev_t"
+	altEvQueue       = "alt_ev_q"
+	altEvQueueR      = "alt_ev_q2"
+	altEvTenantQueue = "alt_ev_qt"
+	altEvCap         = "alt_ev_cap"
+	altEvCapQueue    = "alt_ev_capq"
+)
+
+// The statements that create the table that the links of the events name,
+// and the Streams and the Queues of the changes.
+const (
+	createAltEvLink        = "CREATE TABLE " + altEvLink + " (k INT64, w STRING, PRIMARY KEY (k))"
+	createAltEvStream      = "CREATE STREAM " + altEvStream + " (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), p Nullable(DECIMAL(10, 2)), gx Nullable(INT64) AS (k * 10) STORED, v Nullable(STRING) DEFAULT 'x', lk Nullable(INT64), CONSTRAINT alt_ev_s_ck CHECK (k >= 0), LINK el (lk) TO " + altEvLink + ") WITH (max_size = '64 MiB')"
+	createAltEvTenant      = "CREATE STREAM " + altEvTenant + " (g h_tenant, k INT64, w STRING, v Nullable(STRING) DEFAULT 'x') TENANT KEY (g) WITH (max_size_per_tenant = '16 MiB')"
+	createAltEvQueue       = "CREATE QUEUE " + altEvQueue + " (k INT64, w STRING, s Nullable(Struct(a INT64, b Nullable(STRING))), v Nullable(STRING) DEFAULT 'x') WITH (max_size = '64 MiB', max_inflight = 4)"
+	createAltEvTenantQueue = "CREATE QUEUE " + altEvTenantQueue + " (g h_tenant, k INT64, w STRING) TENANT KEY (g) WITH (max_inflight_per_tenant = 2)"
+	createAltEvCap         = "CREATE STREAM " + altEvCap + " (g h_tenant, k INT64, pad STRING) TENANT KEY (g) WITH (max_size = '8 MiB', max_size_per_tenant = '4 MiB')"
+	createAltEvCapQueue    = "CREATE QUEUE " + altEvCapQueue + " (k INT64, pad STRING) WITH (max_size = '4 MiB')"
+)
+
+// altEventsLater is the period of VISIBLE AFTER of the scheduled events of
+// the objects of the changes: longer than the clock of a run moves, so that
+// they stay scheduled.
+const altEventsLater = 300 * 24 * time.Hour
+
+// altEventsPad is the length of the column pad of the events of altEvCap
+// and altEvCapQueue that fill them: two events hold more than the lowest
+// limit, 1 MiB.
+const altEventsPad = 520 << 10
+
+// altEventsFinalReads are the reads of the objects of the changes after the
+// load, in the next life of the server.
+var altEventsFinalReads = []string{
+	"SELECT * FROM " + altEvStream + " ORDER BY _seq",
+	"SELECT * FROM scheduled_events(" + altEvStream + ")",
+	"CROSS TENANT SELECT * FROM " + altEvTenant,
+	"SELECT * FROM scheduled_events(" + altEvQueue + ")",
+	"CROSS TENANT SELECT * FROM scheduled_events(" + altEvTenantQueue + ")",
+	"CROSS TENANT SELECT _event_id, _seq, k FROM " + altEvCap,
+	"SELECT _event_id, _seq, k FROM scheduled_events(" + altEvCapQueue + ")",
+}
+
+// altEventsOp returns a request of a worker on the objects of the changes,
+// which reads its random numbers from rng: an EMIT of the columns k and w,
+// now or VISIBLE AFTER altEventsLater, under one of the names that the
+// renames give the object, or a read of the events or of the scheduled
+// events.
+func (p *planner) altEventsOp(rng *rand.Rand) txOp {
+	stream, queue := altEvStream, altEvQueue
+	if rng.IntN(4) == 0 {
+		stream, queue = altEvStreamR, altEvQueueR
+	}
+	tn := p.tenants[rng.IntN(len(p.tenants))]
+	kw := []Value{Int64Value(int64(rng.IntN(1000))), p.writer()}
+	emit := func(tn, target string, later bool) txOp {
+		st := Step{SQL: "EMIT INTO " + target + " (k, w) VALUES ($p1, $p2)", Params: kw}
+		if later {
+			st.SQL += " VISIBLE AFTER $p3"
+			st.Params = append(st.Params, periodValue(altEventsLater))
+		}
+		return p.altMode(rng, txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{st})})
+	}
+	switch rng.IntN(9) {
+	case 0, 1:
+		return emit("", stream, rng.IntN(4) == 0)
+	case 2:
+		return emit(tn, altEvTenant, false)
+	case 3:
+		return emit("", queue, true)
+	case 4:
+		return emit(tn, altEvTenantQueue, true)
+	case 5:
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM " + stream + " ORDER BY _seq"}}}
+	case 6:
+		return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM scheduled_events(" + stream + ")"}}}
+	case 7:
+		return txOp{method: MethodQuery, tenant: tn, steps: []Step{{SQL: "SELECT * FROM " + altEvTenant}}}
+	}
+	return txOp{method: MethodQuery, steps: []Step{{SQL: "SELECT * FROM scheduled_events(" + queue + ")"}}}
+}
+
+// eventsPlan returns the requests of the worker of the changes on the
+// Streams and the Queues of the changes.
+func (p *planner) eventsPlan() []txOp {
+	var ops []txOp
+	ddl := func(sqls ...string) *txOp {
+		var steps []Step
+		for _, sql := range sqls {
+			steps = append(steps, Step{SQL: sql})
+		}
+		op := p.ddlOp(steps)
+		op.planned = true
+		ops = append(ops, op)
+		return &ops[len(ops)-1]
+	}
+	probe := func(reason string, sqls ...string) {
+		op := ddl(sqls...)
+		op.failsWith, op.probe = reason, reason == reasons.InvalidRequest.Reason()
+	}
+	tn := altOwnTenant
+	key := int64(0)
+	// row returns the values of k and w of the next event.
+	row := func() []Value {
+		key++
+		return []Value{Int64Value(key), p.writer()}
+	}
+	// emitStep returns an EMIT of the rows of the columns cols to target,
+	// VISIBLE AFTER altEventsLater when later says so.
+	emitStep := func(target string, cols []string, later bool, rows ...[]Value) Step {
+		var tuples []string
+		var params []Value
+		for _, r := range rows {
+			tuples = append(tuples, "("+paramMarks(len(params), len(r))+")")
+			params = append(params, r...)
+		}
+		sql := "EMIT INTO " + target + " (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", ")
+		if later {
+			sql += " VISIBLE AFTER " + mark(len(params))
+			params = append(params, periodValue(altEventsLater))
+		}
+		return Step{SQL: sql, Params: params}
+	}
+	emit := func(tn string, sts ...Step) *txOp {
+		ops = append(ops, txOp{method: MethodExecuteTx, tenant: tn, planned: true, minLatestCatalog: true, steps: p.markedIn(tn, sts)})
+		return &ops[len(ops)-1]
+	}
+	read := func(tn, sql string) {
+		ops = append(ops, txOp{method: MethodQuery, tenant: tn, planned: true, minLatestCatalog: true, steps: []Step{{SQL: sql}}})
+	}
+	kw := []string{"k", "w"}
+	sAB := func(a int64, b string) Value { return StructValue(Int64Value(a), StringValue(b)) }
+	g, te, q, tq := altEvStream, altEvTenant, altEvQueue, altEvTenantQueue
+	alter := func(kind, name, action string) string { return "ALTER " + kind + " " + name + " " + action }
+	stream := func(name, action string) string { return alter("STREAM", name, action) }
+	queue := func(name, action string) string { return alter("QUEUE", name, action) }
+	straddled := []string{StraddleReadOnly, StraddleDisjointWrite, StraddleWriteDropped, StraddleReadDroppedWrite}
+
+	// Events before the changes, scheduled ones among them. A batch of ALTER
+	// statements changes several objects at once, so that the requests after
+	// it wait for one change of the catalog.
+	emit("", emitStep(g, []string{"k", "w", "s", "p", "lk"}, false,
+		append(row(), sAB(1, "b1"), DecimalValue("1.50"), Int64Value(0)),
+		append(row(), NullValue(), NullValue(), NullValue())),
+		emitStep(g, kw, true, row(), row()),
+		emitStep(q, []string{"k", "w", "s"}, true, append(row(), sAB(1, "q1")), append(row(), NullValue())))
+	emit(tn, emitStep(te, kw, false, row(), row()), emitStep(tq, kw, true, row()))
+	ddl(stream(g, "ADD COLUMN c1 Nullable(INT64) DEFAULT 3"), stream(g, "ADD COLUMN c2 INT64 DEFAULT 7"),
+		stream(g, "ADD COLUMN ct Nullable(TIMESTAMP) DEFAULT NOW()"), stream(g, "ALTER COLUMN ct DROP DEFAULT"),
+		stream(te, "ADD COLUMN c Nullable(INT64) DEFAULT 4"), queue(q, "ADD COLUMN c Nullable(INT64) DEFAULT 6"),
+		queue(tq, "ADD COLUMN c Nullable(STRING) DEFAULT 'qt'"), queue(tq, "SET (max_inflight_per_tenant = 3)"))
+	read("", "SELECT * FROM "+g+" ORDER BY _seq")
+	read("", "SELECT * FROM scheduled_events("+g+")")
+	read(tn, "SELECT * FROM "+te)
+	read("", "SELECT * FROM scheduled_events("+q+")")
+	read(tn, "SELECT * FROM scheduled_events("+tq+")")
+	emit("", emitStep(g, []string{"k", "w", "c1"}, false, append(row(), Int64Value(30))))
+	// The columns that the Transactions across a DROP COLUMN drop, which an
+	// event has.
+	change := []string{stream(g, "RENAME COLUMN c1 TO c1r"), queue(q, "RENAME COLUMN c TO cr"), queue(q, "ALTER COLUMN s ADD FIELD c Nullable(INT64)")}
+	dropped := []string{"k", "w"}
+	ds := row()
+	for n := range straddled {
+		col := fmt.Sprintf("d%d", n)
+		change = append(change, stream(g, "ADD COLUMN "+col+" Nullable(INT64)"))
+		dropped, ds = append(dropped, col), append(ds, Int64Value(int64(n)))
+	}
+	ddl(change...)
+	read("", "SELECT * FROM "+g)
+	emit("", emitStep(g, dropped, false, ds), emitStep(q, []string{"k", "w", "s"}, true, append(row(), StructValue(Int64Value(2), StringValue("q2"), Int64Value(3)))))
+	// The Transactions across a DROP COLUMN, and across an ADD COLUMN.
+	readK := Step{SQL: "SELECT _event_id, _seq, k FROM " + g}
+	for n, kind := range straddled {
+		col := fmt.Sprintf("d%d", n)
+		var first, rest []Step
+		switch kind {
+		case StraddleReadOnly:
+			first, rest = []Step{{SQL: "SELECT _event_id, _seq, " + col + " FROM " + g}}, []Step{readK}
+		case StraddleDisjointWrite:
+			first, rest = []Step{readK}, p.marked([]Step{emitStep(g, kw, false, row())})
+		case StraddleWriteDropped:
+			first, rest = []Step{readK}, p.marked([]Step{emitStep(g, []string{"k", "w", col}, false, append(row(), Int64Value(2)))})
+		case StraddleReadDroppedWrite:
+			first, rest = []Step{{SQL: "SELECT * FROM " + g}}, p.marked([]Step{emitStep(g, kw, false, row())})
+		}
+		ops = append(ops, p.eventStraddle(kind, first, []string{stream(g, "DROP COLUMN "+col)}, rest))
+	}
+	ops = append(ops, p.eventStraddle(StraddleAddColumnWrite, []Step{readK}, []string{stream(g, "ADD COLUMN ea Nullable(INT64) DEFAULT 11")}, p.marked([]Step{emitStep(g, kw, false, row())})))
+	// The Transactions across the changes of the parts of the columns. A
+	// read of the column s uses the type of the column in every version: an
+	// EMIT of a Struct value names the fields of one version only.
+	readS := Step{SQL: "SELECT _event_id, _seq, s FROM " + g}
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN v SET DEFAULT 'y'")},
+		[]Step{emitStep(g, kw, false, row())}, []Step{emitStep(g, []string{"k", "w", "v"}, false, append(row(), StringValue("v1")))}))
+	ops = append(ops, p.eventPartStraddle([]string{queue(q, "ALTER COLUMN v SET DEFAULT 'q'")},
+		[]Step{emitStep(q, kw, true, row())}, []Step{emitStep(q, []string{"k", "w", "v"}, true, append(row(), StringValue("qv")))}))
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN p SET DATA TYPE Nullable(DECIMAL(12, 2))")},
+		[]Step{emitStep(g, []string{"k", "w", "p"}, false, append(row(), DecimalValue("2.25")))}, []Step{emitStep(g, []string{"k", "w", "v"}, false, append(row(), StringValue("v2")))}))
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s ADD FIELD c Nullable(INT64)")},
+		[]Step{emitStep(g, []string{"k", "w", "s"}, false, append(row(), sAB(2, "b2")))}, []Step{emitStep(g, kw, false, row())}))
+	emit("", emitStep(g, []string{"k", "w", "s"}, true, append(row(), StructValue(Int64Value(3), StringValue("b3"), Int64Value(4)))))
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s RENAME FIELD b TO bb")}, []Step{readS}, []Step{emitStep(g, kw, false, row())}))
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN s DROP FIELD a")}, []Step{readS}, []Step{emitStep(g, kw, false, row())}))
+	emit("", emitStep(g, []string{"k", "w", "s"}, false, append(row(), StructValue(StringValue("b7"), Int64Value(7)))))
+	ddl(stream(g, "ALTER COLUMN s ADD FIELD a Nullable(INT64)"))
+	emit("", emitStep(g, []string{"k", "w", "s"}, false, append(row(), StructValue(StringValue("b8"), Int64Value(8), Int64Value(9)))))
+	read("", "SELECT * FROM "+g+" ORDER BY _seq")
+	// The emits leave out gx: after DROP EXPRESSION, an event that they emit
+	// has NULL there. A server that runs an EMIT of gx on the definition
+	// before the change rejects it as a write of a generated column.
+	ops = append(ops, p.eventPartStraddle([]string{stream(g, "ALTER COLUMN gx DROP EXPRESSION")},
+		[]Step{emitStep(g, kw, false, row())}, []Step{{SQL: "SELECT _event_id, _seq, gx FROM " + g}}))
+	// The links, the constraints, and the defaults.
+	ddl(stream(g, "ALTER COLUMN v DROP DEFAULT"), stream(g, "ADD LINK el2 (k) TO "+altEvLink), stream(g, "DROP LINK el"),
+		stream(g, "DROP CONSTRAINT alt_ev_s_ck"), stream(g, "ADD COLUMN st STRING DEFAULT 'V1'"), stream(g, "ADD CONSTRAINT alt_ev_s_st CHECK (st IN ('V1', 'V2'))"))
+	emit("", emitStep(g, []string{"k", "w", "st"}, false, append(row(), StringValue("V2"))))
+	// The changes that the rules forbid.
+	invalid := reasons.InvalidRequest.Reason()
+	probe(reasons.CheckViolation.Reason(), stream(g, "ADD COLUMN sx STRING DEFAULT 'V3'"), stream(g, "ADD CONSTRAINT alt_ev_s_sx CHECK (sx IN ('V1', 'V2'))"))
+	probe(reasons.DependentsExist.Reason(), stream(g, "DROP COLUMN k"))
+	for _, action := range []string{
+		"ADD COLUMN u UUID DEFAULT uuidv7()",
+		"ADD COLUMN gy Nullable(INT64) AS (k + 1) STORED",
+		"ADD COLUMN nn INT64",
+		"ADD INDEX (k)",
+		"ADD LINK elx (lk) TO " + altEvLink + " ENFORCED",
+		"ADD CONSTRAINT alt_ev_s_k CHECK (k > 0)",
+		"ADD CONSTRAINT alt_ev_s_u UNIQUE (k)",
+		"ALTER COLUMN k SET DATA TYPE STRING",
+		"ALTER COLUMN s ADD FIELD z INT64",
+		"SET (max_inflight = 3)",
+	} {
+		probe(invalid, stream(g, action))
+	}
+	// The tenant column, which no change takes.
+	for _, action := range []string{"DROP COLUMN g", "ALTER COLUMN g SET DATA TYPE STRING", "ALTER COLUMN g SET DEFAULT 'a'"} {
+		probe(invalid, stream(te, action))
+	}
+	for _, action := range []string{"SET (max_size_per_tenant = '1 MiB')", "SET (max_age = '1 hour')", "SET (max_inflight_per_tenant = 2)", "ADD COLUMN gq Nullable(INT64) AS (k + 1) STORED"} {
+		probe(invalid, queue(q, action))
+	}
+	// The settings, the drops of columns, and RENAME TO, while the workers
+	// emit to both names.
+	ddl(stream(g, "SET (max_age = '720 hours', max_size = '48 MiB')"), stream(g, "SET (max_age = NULL)"), stream(g, "RENAME TO "+altEvStreamR),
+		stream(te, "DROP COLUMN v"), stream(te, "SET (max_size_per_tenant = '32 MiB')"),
+		queue(q, "DROP COLUMN v"), queue(q, "SET (max_inflight = 8, ack_wait = '10 seconds', max_deliver = 5)"), queue(q, "RENAME TO "+altEvQueueR))
+	emit("", emitStep(altEvStreamR, kw, false, row()))
+	read("", "SELECT * FROM "+altEvStreamR+" ORDER BY _seq")
+	read("", "CROSS TENANT SELECT * FROM "+te)
+	read("", "SELECT * FROM scheduled_events("+altEvQueueR+")")
+	ddl(stream(altEvStreamR, "RENAME TO "+g), queue(altEvQueueR, "RENAME TO "+q))
+
+	// altEvCap and altEvCapQueue: the limits lowered below their bytes. The
+	// events that fill them have a pad of altEventsPad bytes, and the others
+	// a pad of one byte.
+	full, small := StringValue(strings.Repeat("p", altEventsPad)), StringValue("p")
+	c, cq := altEvCap, altEvCapQueue
+	capEmit := func(tn, target string, later bool, pad Value, failsWith string) {
+		op := emit(tn, emitStep(target, []string{"k", "pad"}, later, []Value{Int64Value(key + 1), pad}))
+		key++
+		op.failsWith = failsWith
+	}
+	capEmit(tn, c, false, full, "")
+	capEmit(tn, c, false, full, "")
+	capEmit("", cq, true, full, "")
+	capEmit("", cq, true, full, "")
+	ddl(stream(c, "SET (max_size_per_tenant = '1 MiB')"), queue(cq, "SET (max_size = '1 MiB')"))
+	capEmit(tn, c, false, small, reasons.TenantQuotaExceeded.Reason())
+	capEmit("", cq, true, small, reasons.BufferFull.Reason())
+	ddl(stream(c, "SET (max_size_per_tenant = '4 MiB', max_size = '1 MiB')"), queue(cq, "SET (max_size = NULL)"))
+	capEmit(tn, c, false, small, reasons.BufferFull.Reason())
+	capEmit("", cq, true, small, "")
+	ddl(stream(c, "SET (on_full = 'DROP_OLDEST')"))
+	capEmit(tn, c, false, small, "")
+	ddl(stream(c, "SET (max_size = '4 MiB')"))
+	capEmit(tn, c, false, full, "")
+	ddl(stream(c, "SET (max_size = '1 MiB')"))
+	read(tn, "SELECT _event_id, _seq, k FROM "+c)
+	read("", "SELECT _event_id, _seq, k FROM scheduled_events("+cq+")")
+	return ops
+}
+
+// eventStraddle returns a Transaction of the kind kind of the worker of the
+// changes: it sends the statements first, then the batch of the ALTER
+// statements change, then the statements rest, and commits.
+func (p *planner) eventStraddle(kind string, first []Step, change []string, rest []Step) txOp {
+	var steps []Step
+	for _, sql := range change {
+		steps = append(steps, Step{SQL: sql})
+	}
+	ch := p.ddlOp(steps)
+	ch.planned = true
+	return txOp{method: MethodTransaction, planned: true, minLatestCatalog: true, straddle: kind, steps: first, between: &ch, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
+}
+
+// eventPartStraddle returns the request of the worker of the changes for a
+// change of a part of a column of an object of the changes by the ALTER
+// statements change, as partStraddle does for a table: a Transaction of the
+// kind StraddleUsedPartWrite with the statements used, and inside it a
+// Transaction of the kind StraddleUnusedPartWrite with the statements
+// unused. Each ends with the insert of its marker after the change.
+func (p *planner) eventPartStraddle(change []string, used, unused []Step) txOp {
+	in := p.eventStraddle(StraddleUnusedPartWrite, unused, change, p.marked(nil))
+	rest := p.marked(nil)
+	return txOp{method: MethodTransaction, planned: true, minLatestCatalog: true, straddle: StraddleUsedPartWrite, steps: used, between: &in, decide: func([]StepResult) ([]Step, bool) { return rest, false }}
 }

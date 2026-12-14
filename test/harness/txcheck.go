@@ -151,6 +151,8 @@ func checkRunTransactions(ops []Op, commits []Commit, shardOf map[logentry.LSN]s
 	if err := c.checkStreamReads(); err != nil {
 		return nil, err
 	}
+	c.checkAlterEventReads()
+	c.checkEventStraddles()
 	if err := c.checkEmitResults(); err != nil {
 		return nil, err
 	}
@@ -750,7 +752,7 @@ func (ch *entryChanges) noDataOrCatalogEffects() bool {
 		len(ch.puts) == 0 && len(ch.orphans) == 0 && len(ch.deletes) == 0 &&
 		len(ch.ranges) == 0 && len(ch.entries) == 0 &&
 		len(ch.counters) == 0 && len(ch.rowIDCounters) == 0 && len(ch.other) == 0 &&
-		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.events) == 0
+		len(ch.streams) == 0 && len(ch.streamNames) == 0 && len(ch.queues) == 0 && len(ch.events) == 0
 }
 
 // assignMultiCommitOps matches each committed LSN of a key group that committed
@@ -1253,6 +1255,7 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		add("TX-2", "%s", w)
 	}
 	c.checkAlters(lsn, b, ch, add)
+	c.checkEventAlters(lsn, b, ch, add)
 	for name, id := range ch.names {
 		if b.renamed[name] == id && id != 0 {
 			continue
@@ -1280,9 +1283,9 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		if slices.Contains(slices.Collect(maps.Values(ch.typeNames)), id) {
 			continue
 		}
-		// Creating, altering, or dropping a table or a Stream that
+		// Creating, altering, or dropping a table, a Stream, or a Queue that
 		// references a nominal type updates that nominal type's Users list.
-		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 && len(b.createdStreams) == 0 && len(b.droppedStreams) == 0 {
+		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 && len(b.createdStreams) == 0 && len(b.droppedStreams) == 0 && len(b.events.created) == 0 && len(b.events.altered) == 0 {
 			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
 			continue
 		}
@@ -1293,6 +1296,9 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	c.checkEntryWrites(b, ch, add)
 	for id, t := range ch.tables {
 		if _, altered := b.altered[id]; altered || slices.Contains(slices.Collect(maps.Values(ch.names)), id) {
+			continue
+		}
+		if c.eventPeers(b, id, t, ch, add) {
 			continue
 		}
 		// An ALTER TABLE that drops or adds a link writes the definition of the
@@ -1316,6 +1322,10 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		}
 	}
 	for name, id := range ch.streamNames {
+		if isAlterEventsName(name) {
+			// checkEventAlters checks the objects of the changes.
+			continue
+		}
 		s, ok := b.createdStreams[name]
 		if !ok {
 			add("TX-2", "changes the name of the Stream %s, which no statement of the batch creates", name)
@@ -1327,11 +1337,11 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	}
 	c.checkConsumerDefs(b, ch, add)
 	for id, d := range ch.streams {
-		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) && !attachesConsumer(b, d) {
+		if !slices.Contains(slices.Collect(maps.Values(ch.streamNames)), id) && !attachesConsumer(b, d) && !c.model.events.owns(id) {
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.counter && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdConsumers) == 0 {
+	if ch.counter && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdConsumers)+len(b.events.created) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, or a Stream")
 	}
 	if ch.system {
@@ -2117,6 +2127,9 @@ type txModel struct {
 	// streams holds the object ID of the Stream of each name of the
 	// namespace public.
 	streams map[string]catalog.ObjectID
+	// events holds the definitions of the Streams and the Queues of the
+	// changes (alterexec.go).
+	events *eventModel
 	// renames are the renames of the tables and of the columns that the
 	// committed entries made, in their order (alterexec.go).
 	renames []rename
@@ -2162,7 +2175,7 @@ func newTxModel() *txModel {
 		types: map[catalog.ObjectID]*catalog.NominalType{}, typeNames: map[string]catalog.ObjectID{},
 		rows: map[catalog.ObjectID]map[string]storedRow{},
 		keys: map[catalog.ObjectID]map[string]string{}, versions: map[string][]*tableVersion{}, rules: map[*catalog.Table]*tableRules{},
-		fwdChunks: map[string][]byte{}, streams: map[string]catalog.ObjectID{},
+		fwdChunks: map[string][]byte{}, streams: map[string]catalog.ObjectID{}, events: newEventModel(),
 		linkedTo: map[catalog.ObjectID]map[catalog.ObjectID]bool{},
 	}
 }
@@ -2242,6 +2255,9 @@ type entryChanges struct {
 	// it writes.
 	streams     map[catalog.ObjectID]*catalog.Stream
 	streamNames map[string]catalog.ObjectID
+	// queues holds the definitions of the Queues that the entry writes,
+	// whose names streamNames holds with those of the Streams.
+	queues map[catalog.ObjectID]*catalog.Queue
 	// events are the mutations of the entry on the events of the Streams,
 	// in the order of the entry: the appends to the Stream layer and its
 	// deletes, and the writes and the deletes of the keys of the Streams.
@@ -2266,7 +2282,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 		puts: map[string][]byte{}, rowTables: map[string]*catalog.Table{},
 		stored: map[string]storedRow{}, broken: map[string]error{}, deletedRows: map[string]rowRef{}, records: map[string][]byte{},
 		entries: map[string]bool{}, entryValues: map[string][]byte{}, counters: map[string][]byte{}, rowIDCounters: map[string][]byte{},
-		streams: map[catalog.ObjectID]*catalog.Stream{}, streamNames: map[string]catalog.ObjectID{},
+		streams: map[catalog.ObjectID]*catalog.Stream{}, streamNames: map[string]catalog.ObjectID{}, queues: map[catalog.ObjectID]*catalog.Queue{},
 		consumers: map[catalog.ObjectID]*catalog.Consumer{}, consumerNames: map[string]catalog.ObjectID{},
 	}
 	var rowPuts []logentry.TablePut
@@ -2290,6 +2306,8 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 					ch.types[id] = d
 				case *catalog.Stream:
 					ch.streams[id] = d
+				case *catalog.Queue:
+					ch.queues[id] = d
 				case *catalog.Consumer:
 					ch.consumers[id] = d
 				default:
@@ -2308,7 +2326,7 @@ func (m *txModel) decode(e logentry.Entry) (*entryChanges, error) {
 					ch.typeNames[name] = target.ID
 					continue
 				}
-				if ns == catalog.PublicID && target.Kind == catalog.KindStream {
+				if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue) {
 					ch.streamNames[name] = target.ID
 					continue
 				}
@@ -2507,6 +2525,9 @@ func (ch *entryChanges) tableEffects() []string {
 // entry, and then the deletes: the entry holds one write for each key, and
 // a write after a range stays.
 func (m *txModel) apply(lsn logentry.LSN, ch *entryChanges) error {
+	if err := m.events.apply(lsn, ch); err != nil {
+		return err
+	}
 	m.renames = append(m.renames, m.renamesOf(lsn, ch)...)
 	changed := map[string]bool{}
 	// tableChanged marks the names of the table id as changed.

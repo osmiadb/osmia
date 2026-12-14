@@ -63,6 +63,88 @@ const (
 	SceneKillAfterAlter = "kill_after_alter"
 )
 
+// The scenes of the online changes of the definitions of the Streams and
+// the Queues, which the harness counts from the history and from the
+// committed entries (alterexec.go).
+const (
+	// SceneEventsDropColumnReadOnly is a Transaction that read a column of
+	// the events, ran across its DROP COLUMN, and committed, as it only
+	// read.
+	SceneEventsDropColumnReadOnly = "events_drop_column_read_only_commit"
+	// SceneEventsDropColumnDisjointEmit is a Transaction that ran across a
+	// DROP COLUMN of the events, neither read nor wrote the column, emitted
+	// an event, and committed.
+	SceneEventsDropColumnDisjointEmit = "events_drop_column_disjoint_emit_commit"
+	// SceneEventsDropColumnEmitRejected is a Transaction that emitted an
+	// event with a value of a column after its DROP COLUMN committed, and
+	// failed with OBJECT_NOT_FOUND.
+	SceneEventsDropColumnEmitRejected = "events_drop_column_emit_rejected"
+	// SceneEventsDropColumnReadEmitConflict is a Transaction that read a
+	// column of the events, ran across its DROP COLUMN, emitted an event,
+	// and failed with TX_CONFLICT.
+	SceneEventsDropColumnReadEmitConflict = "events_drop_column_read_emit_conflict"
+	// SceneEventsUsedPartEmitConflict is a Transaction whose EMIT or read
+	// used a part of the definition of a column of the events, which ran
+	// across a change of the part, wrote after it, and failed with
+	// TX_CONFLICT.
+	SceneEventsUsedPartEmitConflict = "events_used_part_emit_conflict"
+	// SceneEventsUnusedPartEmitCommit is a Transaction whose EMIT used no
+	// part that a change of the definition of the events changed, which ran
+	// across the change, and committed.
+	SceneEventsUnusedPartEmitCommit = "events_unused_part_emit_commit"
+	// SceneEventsAddColumnEmitCommit is a Transaction that read the events,
+	// ran across an ADD COLUMN, emitted an event without the column, and
+	// committed, with the DEFAULT of the column in the event.
+	SceneEventsAddColumnEmitCommit = "events_add_column_emit_commit"
+	// SceneEventsOriginRead is a read of an event from before a column that
+	// ADD COLUMN added, which returned the value that ADD COLUMN gave it.
+	SceneEventsOriginRead = "events_origin_read"
+	// SceneEventsScheduledOrigin is a read of scheduled_events() of an event
+	// from before a column that ADD COLUMN added, which returned the value
+	// that ADD COLUMN gave it.
+	SceneEventsScheduledOrigin = "events_scheduled_origin_read"
+	// SceneEventsOriginAfterRestart is a read of an event that a life of the
+	// server before the read committed, from before a column that ADD COLUMN
+	// added, which returned the value that ADD COLUMN gave it.
+	SceneEventsOriginAfterRestart = "events_origin_read_after_restart"
+	// SceneEventsDroppedHidden is a read of an event that had a column that
+	// DROP COLUMN dropped after its commit, which did not return the column.
+	SceneEventsDroppedHidden = "events_dropped_column_hidden"
+	// SceneEventsDropOldest is the entry of an EMIT that deleted the oldest
+	// events of a Stream with on_full = 'DROP_OLDEST' to make room for its
+	// event, after ALTER STREAM lowered the limit.
+	SceneEventsDropOldest = "events_drop_oldest_append"
+	// SceneEventsLimitRejected is an EMIT of the worker of the changes that
+	// failed with BUFFER_FULL or TENANT_QUOTA_EXCEEDED by its plan, after an
+	// ALTER lowered a limit below the bytes that the object held.
+	SceneEventsLimitRejected = "events_lowered_limit_rejected"
+	// SceneEventsAlterProbe is an ALTER STREAM or an ALTER QUEUE of the
+	// worker of the changes that the rules of the changes forbid, and that
+	// failed with the reason of its plan.
+	SceneEventsAlterProbe = "events_alter_probe_rejected"
+)
+
+// eventStraddleScenes holds the scene of a Transaction of each kind across a
+// change of a Stream or a Queue that ended as the rules of the changes say.
+var eventStraddleScenes = map[string]string{
+	StraddleReadOnly:         SceneEventsDropColumnReadOnly,
+	StraddleDisjointWrite:    SceneEventsDropColumnDisjointEmit,
+	StraddleWriteDropped:     SceneEventsDropColumnEmitRejected,
+	StraddleReadDroppedWrite: SceneEventsDropColumnReadEmitConflict,
+	StraddleUsedPartWrite:    SceneEventsUsedPartEmitConflict,
+	StraddleUnusedPartWrite:  SceneEventsUnusedPartEmitCommit,
+	StraddleAddColumnWrite:   SceneEventsAddColumnEmitCommit,
+}
+
+// EventAlterSceneNames are the scenes of the online changes of the
+// definitions of the Streams and the Queues.
+var EventAlterSceneNames = []string{
+	SceneEventsDropColumnReadOnly, SceneEventsDropColumnDisjointEmit, SceneEventsDropColumnEmitRejected, SceneEventsDropColumnReadEmitConflict,
+	SceneEventsUsedPartEmitConflict, SceneEventsUnusedPartEmitCommit, SceneEventsAddColumnEmitCommit,
+	SceneEventsOriginRead, SceneEventsScheduledOrigin, SceneEventsOriginAfterRestart, SceneEventsDroppedHidden,
+	SceneEventsDropOldest, SceneEventsLimitRejected, SceneEventsAlterProbe,
+}
+
 // AlterSceneNames are the scenes of the online changes of the definitions.
 // A run of many faults on servers reaches each of them: a single run
 // reaches only some of them.
@@ -70,7 +152,7 @@ var AlterSceneNames = slices.Concat(AlterPortScenes, []string{
 	SceneDropColumnReadOnly, SceneDropColumnDisjointWrite, SceneDropColumnWriteRejected, SceneDropColumnReadWriteConflict,
 	SceneUsedPartWriteConflict, SceneUnusedPartWriteCommit, SceneWritesAcrossPartChange,
 	SceneAlterAborted, SceneKillAfterAlter,
-})
+}, EventAlterSceneNames)
 
 // straddleScenes holds the scene of a Transaction of each kind that ended as
 // the rules of the changes say.
@@ -116,6 +198,17 @@ func countAlterScenes(ops []Op, c *txChecker, killed []int) Scenes {
 		}
 	}
 	s[SceneKillAfterAlter] += countKillsAfterAlter(c, killed)
+	for _, op := range ops {
+		if op.Request == nil || !op.Request.Planned || op.Outcome != Fail || op.Reason != op.Request.FailsWith {
+			continue
+		}
+		switch {
+		case eventAlters(op.Request.Steps):
+			s[SceneEventsAlterProbe]++
+		case op.Reason == reasons.BufferFull.Reason() || op.Reason == reasons.TenantQuotaExceeded.Reason():
+			s[SceneEventsLimitRejected]++
+		}
+	}
 	return s
 }
 

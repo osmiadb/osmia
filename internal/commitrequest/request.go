@@ -352,6 +352,8 @@ const (
 // receipt with SeekEpoch and Token names. When that delivery is not in
 // progress at the leader time of the entry, the request fails with
 // RECEIPT_INVALID.
+// When the new deadline of a SettleExtend is after LatestMicros, the end of
+// the range of TIMESTAMP, it fails with VALUE_OUT_OF_RANGE.
 type ConsumerSettle struct {
 	Stream       logentry.StreamID
 	Consumer     uint64
@@ -371,6 +373,9 @@ type ConsumerSettle struct {
 	// which the DLQ keeps as the last error.
 	HasReason bool
 	Reason    string
+	// LatestMicros is the latest deadline of a SettleExtend, in
+	// microseconds since the Unix epoch.
+	LatestMicros int64
 }
 
 // MaxNakDelayMicros is the longest delay of a NAK or a DEFER, and

@@ -1188,7 +1188,7 @@ func (n *Node) Extend(ctx context.Context, l Lease, minCatalog logentry.LSN) err
 		}
 		op = commitrequest.ConsumerSettle{
 			Stream: stream, Consumer: r.ObjectID, HasTenant: has, TenantTypeID: r.Tenant.TypeID(), Tenant: id, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-			Action: commitrequest.SettleExtend,
+			Action: commitrequest.SettleExtend, LatestMicros: latestTimestampMicros,
 		}
 	default:
 		return fmt.Errorf("a lease has the kind %d, which has no meaning", l.Kind)

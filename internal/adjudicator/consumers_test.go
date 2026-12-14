@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -230,7 +231,7 @@ func (e *consumerEnv) settle(t *testing.T, c Consumer, d commitrequest.Delivery,
 	}
 	_, err = e.commitOps(t, commitrequest.ConsumerSettle{
 		Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
-		Action: action, HasDelay: hasDelay, DelayMicros: delay.Microseconds(),
+		Action: action, HasDelay: hasDelay, DelayMicros: delay.Microseconds(), LatestMicros: latestMicros,
 	})
 	return err
 }
@@ -2762,6 +2763,50 @@ func TestASeekMakesTheReceiptsOfItsTenantInvalid(t *testing.T) {
 	e.settleAll(t, c, commitrequest.SettleAck, got...)
 	if st := e.checkConsumer(t, c); st.meta.ShardInProcessCount != 0 || len(e.deliver(t, c, 10)) != 0 {
 		t.Fatalf("after the ACKs the counts are %+v, want nothing in process and nothing to deliver", st.meta)
+	}
+}
+
+// An extension fails with VALUE_OUT_OF_RANGE when its time plus the ack_wait
+// of the delivery is after LatestMicros, the end of the range of TIMESTAMP,
+// and leaves the delivery as it was. An extension up to LatestMicros moves
+// the deadline there.
+func TestAnExtensionPastTheEndOfTimestampFails(t *testing.T) {
+	c := testConsumer(10, 1)
+	e := newConsumerEnv(newTestSet().add(c, "#"))
+	e.mustCommit(t, e.event(1, "a", "e", ""))
+	d := e.deliver(t, c, 1)[0]
+	r, err := keyspace.DecodeReceipt(d.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extend := func(latest int64) error {
+		_, err := e.commitOps(t, commitrequest.ConsumerSettle{
+			Stream: c.Stream, Consumer: c.ID, HasTenant: d.HasTenant, TenantTypeID: d.TenantTypeID, Tenant: d.Tenant, EventID: r.EventID, SeekEpoch: r.SeekEpoch, Token: r.Token,
+			Action: commitrequest.SettleExtend, LatestMicros: latest,
+		})
+		return err
+	}
+	part, err := keyspace.EncodeStreamTenantPart(keyspace.ForTenant(testTenantType, "a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inflight := func() keyspace.ConsumerInflight {
+		t.Helper()
+		return e.checkConsumer(t, c).tenants[string(part)].inflight[r.EventID]
+	}
+	before := inflight()
+	edge := t0.UnixMicro() + c.AckWaitMicros
+	if err := extend(edge - 1); !hasReason(err, reasons.ValueOutOfRange) {
+		t.Fatalf("an extension past the end of TIMESTAMP = %v, want VALUE_OUT_OF_RANGE", err)
+	}
+	if after := inflight(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("after the extension that failed, the delivery is %+v, want %+v", after, before)
+	}
+	if err := extend(edge); err != nil {
+		t.Fatalf("an extension up to the end of TIMESTAMP = %v", err)
+	}
+	if got := inflight().DueAt; got != edge {
+		t.Errorf("after the extension up to the end of TIMESTAMP, the deadline is %d, want %d", got, edge)
 	}
 }
 

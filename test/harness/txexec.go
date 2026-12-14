@@ -290,6 +290,9 @@ type batchRun struct {
 	// droppedStreams holds the names of the Streams that the statements
 	// drop.
 	droppedStreams map[string]bool
+	// events holds what the statements do to the Streams and the Queues of
+	// the changes (alterexec.go).
+	events *eventBatch
 	// wrong holds what the entry lacks for the statements to run.
 	wrong []string
 	// ids gives the values of NOW() and uuidv7() of the batch.
@@ -393,6 +396,7 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 		bitmapDeltas:   map[string]*bitmapDeltaEdit{}, rowIDs: map[string]uint64{},
 		newRowIDs: map[transientKey][]uint64{}, newRowIDsInit: map[catalog.ObjectID]bool{},
 		altered: map[catalog.ObjectID]*alteredTable{}, renamed: map[string]catalog.ObjectID{},
+		events: newEventBatch(),
 	}
 }
 
@@ -863,6 +867,9 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		return nil, nil
 	case *syntax.CreateStream:
 		name := s.Name.Name.Name
+		if isAlterEventsName(name) {
+			return nil, b.createEvents(name, s)
+		}
 		if _, ok := b.stream(name); ok {
 			if s.IfNotExists {
 				return nil, nil
@@ -894,6 +901,14 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		return nil, nil
 	case *syntax.AlterTable:
 		return nil, b.alterTable(s)
+	case *syntax.CreateQueue:
+		if name := s.Name.Name.Name; isAlterEventsName(name) {
+			return nil, b.createEvents(name, s)
+		}
+	case *syntax.AlterStream:
+		return nil, b.alterEvents(catalog.KindStream, &s.AlterEvents)
+	case *syntax.AlterQueue:
+		return nil, b.alterEvents(catalog.KindQueue, &s.AlterEvents)
 	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).

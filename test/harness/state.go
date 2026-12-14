@@ -83,6 +83,9 @@ func ruleViolations(m Model) []Violation {
 				tables[id] = d
 			case *catalog.Stream:
 				streams[id] = d
+			case *catalog.Queue:
+				// A Queue keeps its events as a Stream does.
+				streams[id] = &catalog.Stream{ID: d.ID, Schema: d.Schema}
 			case *catalog.NominalType:
 				nomTypes[id] = d
 			}
@@ -699,7 +702,8 @@ func decodeState(m Model) (decodedState, []Violation) {
 				nomTypes[id] = nominalTypeText(nt)
 				continue
 			}
-			if _, ok := d.(*catalog.Stream); ok {
+			switch d.(type) {
+			case *catalog.Stream, *catalog.Queue:
 				streams[id] = value
 				continue
 			}
@@ -722,7 +726,7 @@ func decodeState(m Model) (decodedState, []Violation) {
 				typeNames[target.ID] = name
 				continue
 			}
-			if ns == catalog.PublicID && target.Kind == catalog.KindStream {
+			if ns == catalog.PublicID && (target.Kind == catalog.KindStream || target.Kind == catalog.KindQueue) {
 				streamNames[target.ID] = name
 				continue
 			}

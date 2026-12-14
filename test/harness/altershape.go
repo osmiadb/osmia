@@ -490,6 +490,19 @@ func (sh *tableShape) alterField(s *syntax.AlterTable, resolveType typeResolver)
 	return nil
 }
 
+// eventTable returns the definition of a table with the object ID id that
+// has the columns, the CHECK constraints, the links, and the TENANT KEY of
+// the events e, and no primary key, as the statements on the events bind
+// them: the shape of the events is the shape of that table.
+func eventTable(id catalog.ObjectID, e catalog.EventSchema) *catalog.Table {
+	e = e.Clone()
+	t := catalog.NewTable(id)
+	t.Columns, t.MaxColumnID, t.MaxConstraintID, t.MaxLinkID = e.Columns, e.MaxColumnID, e.MaxConstraintID, e.MaxLinkID
+	t.TenantColumn, t.TenantType = e.TenantColumn, e.TenantType
+	t.Checks, t.Links = e.Checks, e.Links
+	return t
+}
+
 // originValue returns the value that the rows from before the column c,
 // which ADD COLUMN added, hold in it, as its definition gives it: the value
 // that a row with no field of the column decodes to.

@@ -432,6 +432,14 @@ func (c *txChecker) batchEvents(i int) ([]wantEvent, []truncation, error) {
 				return nil, nil, fmt.Errorf("statement %d of operation %d: %w", j, op.ID, err)
 			}
 			w.step = j
+			if isAlterEventsName(w.stream) {
+				ws, err := c.alterEmits(i, j, w, s, params)
+				if err != nil {
+					return nil, nil, err
+				}
+				out = append(out, ws...)
+				continue
+			}
 			out = append(out, w)
 		case *syntax.TruncateStream:
 			t := truncation{step: j, stream: s.Stream.Name.Name}
@@ -492,15 +500,18 @@ func emitOf(s *syntax.Emit, params []Value) (wantEvent, error) {
 		return "", false, notRunForm("the %s of an EMIT of the kind %s", what, v.kind())
 	}
 	w := wantEvent{stream: s.Stream.Name.Name, step: -1}
-	if len(s.Values) != 1 || len(s.Columns) != 2 || s.Columns[0].Name != "type" || s.Columns[1].Name != "payload" {
-		return wantEvent{}, notRunForm("an EMIT of other columns than one row of type and payload")
-	}
 	var err error
-	if w.typ, _, err = text(s.Values[0][0], "type"); err != nil {
-		return wantEvent{}, err
-	}
-	if w.payload, _, err = text(s.Values[0][1], "payload"); err != nil {
-		return wantEvent{}, err
+	// The columns of an EMIT to an object of the changes are for alterEmits.
+	if !isAlterEventsName(w.stream) {
+		if len(s.Values) != 1 || len(s.Columns) != 2 || s.Columns[0].Name != "type" || s.Columns[1].Name != "payload" {
+			return wantEvent{}, notRunForm("an EMIT of other columns than one row of type and payload")
+		}
+		if w.typ, _, err = text(s.Values[0][0], "type"); err != nil {
+			return wantEvent{}, err
+		}
+		if w.payload, _, err = text(s.Values[0][1], "payload"); err != nil {
+			return wantEvent{}, err
+		}
 	}
 	if s.OrderingKey != nil {
 		if w.orderingKey, w.hasKey, err = text(s.OrderingKey, "ORDERING KEY"); err != nil {
@@ -664,7 +675,9 @@ func (c *txChecker) applyEvents(lsn logentry.LSN, i int, ch *entryChanges) error
 		}
 		return nil
 	}
-	return c.checkBatchEvents(lsn, i, appended)
+	err := c.checkBatchEvents(lsn, i, appended)
+	c.checkEventLimits(lsn, appended)
+	return err
 }
 
 // putEventKey applies the write m of a key of the Streams of the entry at
@@ -812,6 +825,9 @@ func (c *txChecker) checkBatchEvents(lsn logentry.LSN, i int, appended []*commit
 	got := map[wantEvent][]*committedEvent{}
 	for _, ce := range appended {
 		w := eventContent(sc.names[ce.stream], ce.event)
+		if isAlterEventsName(w.stream) {
+			w = c.alterEventContent(lsn, ce, w)
+		}
 		got[w] = append(got[w], ce)
 		if ce.event.HasTenant != (op.Request.Tenant != "") || ce.event.Tenant != op.Request.Tenant {
 			add("TN-1", "appends the event %s %s, and the transaction has %s", ce.tag(), describeTenant(ce.event.HasTenant, ce.event.Tenant), describeTxTenant(op.Request.Tenant))
@@ -1097,13 +1113,13 @@ func streamRead(s syntax.Statement) (name string, scheduled, ok bool) {
 			return "", false, false
 		}
 		c, isCol := f.Args[0].(*syntax.ColumnRef)
-		if !isCol || len(c.Parts) != 1 || !isStreamName(c.Parts[0].Name) {
+		if !isCol || len(c.Parts) != 1 || !isStreamName(c.Parts[0].Name) && !isAlterEventsName(c.Parts[0].Name) {
 			return "", false, false
 		}
 		return c.Parts[0].Name, true, true
 	}
 	name, _, err := fromName(q.Selects[0].From.First)
-	if err != nil || !isStreamName(name) {
+	if err != nil || !isStreamName(name) && !isAlterEventsName(name) {
 		return "", false, false
 	}
 	return name, false, true
@@ -1266,7 +1282,7 @@ func (c *txChecker) checkStreamReads() error {
 		lower, upper, _ := c.window(i, done)
 		for j, s := range c.statements[i] {
 			name, scheduled, ok := streamRead(s)
-			if !ok || j >= len(res) || op.Outcome != OK {
+			if !ok || isAlterEventsName(name) || j >= len(res) || op.Outcome != OK {
 				continue
 			}
 			q := s.(*syntax.Query)

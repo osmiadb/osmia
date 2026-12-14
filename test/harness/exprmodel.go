@@ -559,7 +559,7 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 			lnk = nil
 			continue
 		}
-		if pkPos := slices.Index(target.t.PrimaryKey.Columns, target.t.Columns[at].ID); k == len(names)-1 && pkPos >= 0 && pkPos < len(vals) {
+		if pkPos := slices.Index(target.t.PrimaryKey.Columns, target.t.Columns[at].ID); lnk.Enforced && k == len(names)-1 && pkPos >= 0 && pkPos < len(vals) {
 			return give(vals[pkPos], t), nil
 		}
 		tn, _ := rowTenant(cur.t, cur.row)
@@ -569,7 +569,9 @@ func (ev *evaluator) column(e *syntax.ColumnRef) (outcome, error) {
 		}
 		row, found := target.rowOf(key)
 		if !found {
-			return missingTarget(lnk, t), nil
+			o = missingTarget(lnk, t)
+			lnk = nil
+			continue
 		}
 		cur = &rowScope{t: target.t, row: row}
 		o = give(cur.value(at, ev.everyTenant), t)
@@ -1436,7 +1438,9 @@ func (ev *evaluator) projectLinkPath(r *rowScope, lnk *catalog.Link, names []str
 		}
 		row, found := target.rowOf(key)
 		if !found {
-			return missingTarget(lnk, t), nil
+			o = missingTarget(lnk, t)
+			lnk = nil
+			continue
 		}
 		cur = &rowScope{t: target.t, row: row}
 		o = give(cur.value(at, ev.everyTenant), t)

@@ -1,6 +1,7 @@
 // Package statemachine is the State Machine. It applies the committed
 // entries that the Journal passes to it, in LSN order, to the Table / State
-// layer and to the Stream layer.
+// layer and to the Stream layer. A third layer, the Columnar Store, holds a
+// copy of the sealed rows of the tables by column, as columnar.go says.
 //
 // The State Machine is deterministic. The same entries in the same order
 // build the same state on every node and in every run, so the package reads
@@ -62,6 +63,7 @@ import (
 	"github.com/osmiadb/osmia/internal/environment/vfs"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
@@ -77,7 +79,11 @@ type Machine struct {
 	// opens its layers, at the open and after an install.
 	tablesOpts  kv.Options
 	streamsOpts stream.Options
+	colOpts     columnar.Options
 	tables      *kv.EngineStore
+	// col is the Columnar Store, and the projection of the tables, as
+	// columnar.go says.
+	col *colState
 	// streams is the Stream layer. The owner goroutine of the Table / State
 	// layer reads it to sync it before each flush.
 	streams    atomic.Pointer[stream.Store]
@@ -87,10 +93,11 @@ type Machine struct {
 	catalog logentry.LSN
 	// views gives the state to other goroutines.
 	views *Views
-	// failed holds the error of a write to a layer that failed. The layers
-	// can then hold a part of an entry, so the Machine applies no more
-	// entries.
-	failed error
+	// failed holds the first error of a write to a layer that failed. The
+	// layers can then hold a part of an entry, so the Machine applies no
+	// more entries. A step of the Columnar Store sets it from the goroutine
+	// of the step.
+	failed atomic.Pointer[error]
 	// broken holds the first error with which a layer broke, which another
 	// goroutine can see first, as a read of a View. The Machine then writes
 	// nothing more.
@@ -101,7 +108,9 @@ type Machine struct {
 	closed   bool
 }
 
-// The directories of the two layers, in the directory that Open gets.
+// The directories of the Table / State layer and of the Stream layer, in
+// the directory that Open gets. The directory of the Columnar Store is
+// columnarDir.
 const (
 	tablesDir  = "kv"
 	streamsDir = "streams"
@@ -150,6 +159,9 @@ type Options struct {
 	// Stream layer ends when Streams.SegmentSize is 0. 0 means the size of the
 	// build.
 	StreamSegmentSize int64
+	// Columnar are the options of the Columnar Store. When OnCorrupt or
+	// OnFatalIO is nil, the Machine reports the error as a broken layer.
+	Columnar columnar.Options
 }
 
 // Open opens the Machine in the directory dir on fsys. It makes the
@@ -214,18 +226,27 @@ func open(fsys vfs.FS, dir string, o Options) (*Machine, error) {
 		m.streamsOpts.SegmentSize = o.StreamSegmentSize
 	}
 	m.streamsOpts.OnBroken = reportStreams
+	m.colOpts = o.Columnar
+	if m.colOpts.OnCorrupt == nil {
+		m.colOpts.OnCorrupt = reportTables
+	}
+	if m.colOpts.OnFatalIO == nil {
+		m.colOpts.OnFatalIO = reportTables
+	}
+	m.col = &colState{}
 	tables, streams, r, err := m.openLayers()
 	if err != nil {
 		return nil, err
 	}
 	m.tables, m.applied, m.leaderTime, m.catalog = tables, r.lsn, r.leaderTime, r.catalog
 	m.streams.Store(streams)
-	m.views.start(tables, streams, r.lsn, r.leaderTime, r.catalog)
+	m.views.start(tables, streams, m.col.store, r.lsn, r.leaderTime, r.catalog)
 	return m, nil
 }
 
 // openLayers opens the Table / State layer at its durable state, reads its
-// root, cuts the Stream layer back to the root, and opens it.
+// root, cuts the Stream layer back to the root, and opens it. Then it opens
+// the Columnar Store with the files that the state names, into m.col.
 func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
 	tables, err := kv.Open(m.fsys, filepath.Join(m.dir, tablesDir), m.tablesOpts)
 	if err != nil {
@@ -242,6 +263,9 @@ func (m *Machine) openLayers() (*kv.EngineStore, *stream.Store, root, error) {
 	if err != nil {
 		return nil, nil, root{}, errors.Join(err, tables.Close())
 	}
+	if err := m.col.load(m, tables, m.dir); err != nil {
+		return nil, nil, root{}, errors.Join(err, tables.Close(), streams.Close())
+	}
 	return tables, streams, r, nil
 }
 
@@ -257,8 +281,12 @@ func (m *Machine) beforeFlush() error {
 }
 
 // afterFlush lets the Stream layer remove the segments and the streams that
-// only the durable state before the flush named.
-func (m *Machine) afterFlush(uint64) { m.views.flushed() }
+// only the durable state before the flush named, and the Columnar Store the
+// files that the durable batches retired.
+func (m *Machine) afterFlush(durable uint64) {
+	m.col.release(durable)
+	m.views.flushed()
+}
 
 // Layers returns the Table / State layer and the Stream layer of m, so that
 // a check can read them without the Machine, and the server can read the
@@ -345,15 +373,15 @@ func (m *Machine) Apply(lsn logentry.LSN, data []byte) error {
 // fail stops m after err, a failed write. The layers can then hold a part of
 // an entry, so m applies no more entries, and Views gives no more Views.
 func (m *Machine) fail(err error) {
-	m.failed = err
+	m.failed.CompareAndSwap(nil, &err)
 	m.views.stop(m.stopped())
 }
 
 // failure returns the error of a failed write of m, or the error with which
 // a layer broke, or nil. A layer that broke stops the Views.
 func (m *Machine) failure() error {
-	if m.failed != nil {
-		return m.failed
+	if err := m.failed.Load(); err != nil {
+		return *err
 	}
 	if err := m.broken.Load(); err != nil {
 		return *err
@@ -401,12 +429,20 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	streams := m.streams.Load()
 	// changed holds each stream that e appends to or deletes from.
 	changed := map[logentry.StreamID]bool{}
+	m.col.mu.Lock()
+	defer m.col.mu.Unlock()
+	x := m.col.beginTx(m.tables, e.LeaderTime.UnixMicro())
 	var b kv.Batch
 	for _, eff := range e.Mutations {
 		switch eff := eff.(type) {
 		case logentry.TablePut:
 			if dropTables {
 				continue
+			}
+			if x != nil {
+				if err := x.write(eff.Key); err != nil {
+					return err
+				}
 			}
 			value := eff.Value
 			if testport.Enabled && testport.Defect(defectWrongTableValue) {
@@ -417,10 +453,21 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 			if dropTables {
 				continue
 			}
+			if x != nil {
+				if err := x.write(eff.Key); err != nil {
+					return err
+				}
+			}
 			b.Delete(eff.Key)
 		case logentry.TableDeleteRange:
 			if dropTables {
 				continue
+			}
+			m.col.rangeDels++
+			if x != nil {
+				if err := x.deleteRange(eff.Lower, eff.Upper); err != nil {
+					return err
+				}
 			}
 			b.DeleteRange(eff.Lower, eff.Upper)
 		case logentry.StreamAppend:
@@ -454,13 +501,33 @@ func (m *Machine) write(e logentry.Entry, r record) error {
 	if len(changed) > 0 {
 		commitStage(StageAfterStreamMutate)
 	}
+	if x != nil {
+		if err := x.finish(&b); err != nil {
+			return err
+		}
+	}
 	data, err := r.encode()
 	if err != nil {
 		return err
 	}
 	b.SetApplied(data)
+	if x.changesStore() {
+		// A View takes the keys and the files of one state. The files
+		// that the batch retires stay until it is durable: the hold comes
+		// before the write, so that no flush makes the batch durable
+		// before the hold.
+		m.views.storeMu.Lock()
+		defer m.views.storeMu.Unlock()
+		written, _ := m.tables.Batches()
+		m.col.hold(written + 1)
+	}
 	if err := m.tables.Write(&b); err != nil {
 		return err
+	}
+	if x.changesStore() {
+		if err := x.installRetired(); err != nil {
+			return err
+		}
 	}
 	commitStage(StageAfterTablesWrite)
 	// The fields change before the publication, which wakes the goroutines
@@ -557,7 +624,7 @@ func (m *Machine) Checkpoint() error {
 	}
 	if err := m.tables.Flush(); err != nil {
 		m.fail(fmt.Errorf("make a checkpoint at LSN %d: %w", m.applied, err))
-		return m.failed
+		return *m.failed.Load()
 	}
 	testport.Scene(sceneCheckpointWritten)
 	return nil
@@ -599,10 +666,18 @@ func (m *Machine) Close() error {
 	m.views.stop(ErrClosed)
 	// The Table / State layer syncs the Stream layer before a flush, so it
 	// closes first. After an install that failed, the layers can be closed
-	// already, and the Stream layer can be nil.
+	// already, and the Stream layer and the Columnar Store can be nil.
 	err = errors.Join(err, m.tables.Close())
 	if streams := m.streams.Load(); streams != nil {
 		err = errors.Join(err, streams.Close())
+	}
+	m.col.mu.Lock()
+	defer m.col.mu.Unlock()
+	// A file that a batch that is not durable retired stays on the disk.
+	m.col.drop()
+	if m.col.store != nil {
+		err = errors.Join(err, m.col.store.Close())
+		m.col.store = nil
 	}
 	return err
 }

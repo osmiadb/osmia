@@ -18,8 +18,9 @@ import (
 // Machine across all three domains (header metadata, Table / State keys, and
 // live Stream events). Two states with identical logical state have the same
 // digest regardless of how the layers split files, when flushes or
-// checkpoints ran, or whether retired or compacted stream segments have been
-// removed. A change to any part of the logical state changes the digest.
+// checkpoints ran, whether retired or compacted stream segments have been
+// removed, or which rows the Columnar Store sealed. A change to any part of
+// the logical state changes the digest.
 type Digest [sha256.Size]byte
 
 // String returns the digest in lowercase hexadecimal.
@@ -35,14 +36,16 @@ const (
 // Digest returns the state digest of m. It hashes three domain-separated
 // sections:
 //  1. Header: applied LSN, leader time, and catalog version.
-//  2. KV: every key and value of the Table / State layer in key order.
+//  2. KV: every key and value of the Table / State layer in key order, but
+//     the keys of the Columnar Store, which each replica keeps for its own
+//     .cpart files.
 //  3. Stream: for each live stream in ID order, the position and payload of
 //     each non-deleted event in position order.
 //
 // Digest fails when a layer cannot be read, and after a failed write.
 func (m *Machine) Digest() (Digest, error) {
-	if m.failed != nil {
-		return Digest{}, fmt.Errorf("compute the state digest: the state machine stopped, because a write of the entry at LSN %d failed: %w", m.applied+1, m.failed)
+	if failed := m.failed.Load(); failed != nil {
+		return Digest{}, fmt.Errorf("compute the state digest: the state machine stopped, because a write of the entry at LSN %d failed: %w", m.applied+1, *failed)
 	}
 	streams := m.streams.Load()
 	return computeDigest(
@@ -158,6 +161,9 @@ func computeDigest(
 
 	w.uint(domainKV)
 	if err := scanKV(func(key, value []byte) error {
+		if isColumnarKey(key) {
+			return nil
+		}
 		w.uint(itemMark)
 		w.bytes(key)
 		w.bytes(value)

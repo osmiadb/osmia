@@ -73,7 +73,7 @@ func checkRecovered(t *testing.T, disk vfs.FS, ex *background.Executor, installe
 	if err != nil {
 		return err
 	}
-	if want := []string{"kv", "streams"}; !slices.Equal(names, want) {
+	if want := []string{"columnar", "kv", "streams"}; !slices.Equal(names, want) {
 		return fmt.Errorf("the directory of the Machine holds %v, want %v", names, want)
 	}
 	return nil

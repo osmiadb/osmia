@@ -1,0 +1,1167 @@
+package statemachine_test
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"path"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/osmiadb/osmia/internal/background"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/colpart"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/keyspace/bitmap"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/internalv1"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
+	"github.com/osmiadb/osmia/internal/storage/kv"
+	"github.com/osmiadb/osmia/internal/storage/statemachine"
+	"github.com/osmiadb/osmia/internal/testkit/backgroundtest"
+	"github.com/osmiadb/osmia/internal/testkit/testport"
+	"github.com/osmiadb/osmia/internal/testkit/testworkers"
+)
+
+// The table of the tests of the Columnar Store: a table with a tenant
+// column of the tenant type colType, whose rows have one INT64 column with
+// the ID 1.
+const (
+	colTable = 7
+	colType  = 100
+)
+
+// colCols are the columns of the files of the tests.
+var colCols = []columnar.Column{{ID: 1, Kind: colpart.KindInt64}}
+
+// colModel is the rows of the table of the tests, by tenant and by primary
+// key, and the highest Row ID that each tenant gave.
+type colModel struct {
+	t       *testing.T
+	m       *statemachine.Machine
+	ex      *background.Executor
+	at      time.Time
+	rows    map[string]map[string]colRow
+	counter map[string]uint64
+}
+
+// colRow is a row of the table: its Row ID and its value.
+type colRow struct {
+	rowID uint64
+	value int64
+}
+
+// tenantOf returns the keyspace tenant of the tenant ID id.
+func tenantOf(id string) keyspace.Tenant { return keyspace.ForTenant(colType, id) }
+
+// newColModel returns a Machine on new layers in fsys with the descriptor of
+// the table of the tests.
+func newColModel(t *testing.T, fsys vfs.FS) *colModel {
+	t.Helper()
+	ex := backgroundtest.New(t, clock.Real{})
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: ex}})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	c := &colModel{t: t, m: m, ex: ex, at: t0, rows: map[string]map[string]colRow{}, counter: map[string]uint64{}}
+	t.Cleanup(func() {
+		if err := c.m.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	desc := &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: &internalv1.TableDescriptor{TenantTypeId: colType}}}
+	c.apply(logentry.TablePut{Key: keyspace.DescriptorKey(colTable), Value: marshal(t, desc)})
+	return c
+}
+
+// apply applies one entry with the mutations to the Machine.
+func (c *colModel) apply(mutations ...logentry.Mutation) {
+	c.t.Helper()
+	c.at = c.at.Add(time.Second)
+	lsn := c.m.AppliedLSN() + 1
+	if err := c.m.Apply(lsn, mustEncode(c.t, logentry.Entry{LeaderTime: c.at, Mutations: mutations})); err != nil {
+		c.t.Fatalf("Apply the entry at LSN %d: %v", lsn, err)
+	}
+}
+
+// colRowKey returns the key of the row pk of the tenant.
+func colRowKey(t *testing.T, tenant, pk string) []byte {
+	t.Helper()
+	prefix, err := keyspace.TableRowPrefix(colTable, tenantOf(tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(prefix, pk...)
+}
+
+// rowValue returns the value of a row with the Row ID and the value.
+func rowValue(rowID uint64, value int64) []byte {
+	b := binary.AppendUvarint([]byte{0}, rowID)
+	return binary.BigEndian.AppendUint64(b, uint64(value))
+}
+
+// put writes the rows pks of the tenant with the value, in one entry: a new
+// row gets the next Row ID of the tenant, and a row that exists keeps its
+// Row ID.
+func (c *colModel) put(tenant string, value int64, pks ...string) {
+	c.t.Helper()
+	if c.rows[tenant] == nil {
+		c.rows[tenant] = map[string]colRow{}
+	}
+	var muts []logentry.Mutation
+	for _, pk := range pks {
+		r, ok := c.rows[tenant][pk]
+		if !ok {
+			c.counter[tenant]++
+			r.rowID = c.counter[tenant]
+			key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), r.rowID)
+			if err != nil {
+				c.t.Fatal(err)
+			}
+			muts = append(muts, logentry.TablePut{Key: key, Value: []byte(pk)})
+		}
+		r.value = value
+		c.rows[tenant][pk] = r
+		muts = append(muts, logentry.TablePut{Key: colRowKey(c.t, tenant, pk), Value: rowValue(r.rowID, value)})
+	}
+	counter, err := keyspace.RowIdCounterKey(colTable, tenantOf(tenant))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	muts = append(muts, logentry.TablePut{Key: counter, Value: marshal(c.t, &internalv1.RowIdCounter{HighestRowId: c.counter[tenant]})})
+	c.apply(muts...)
+}
+
+// del deletes the rows pks of the tenant in one entry.
+func (c *colModel) del(tenant string, pks ...string) {
+	c.t.Helper()
+	var muts []logentry.Mutation
+	for _, pk := range pks {
+		r := c.rows[tenant][pk]
+		key, err := keyspace.RowIdMapKey(colTable, tenantOf(tenant), r.rowID)
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		muts = append(muts, logentry.TableDelete{Key: colRowKey(c.t, tenant, pk)}, logentry.TableDelete{Key: key})
+		delete(c.rows[tenant], pk)
+	}
+	c.apply(muts...)
+}
+
+// purge deletes the rows and the counter of the tenant, as PURGE TENANT
+// does.
+func (c *colModel) purge(tenant string) {
+	c.t.Helper()
+	rows, err := keyspace.TableRowSpan(colTable, tenantOf(tenant).Scope())
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	ids, err := keyspace.RowIdMapSpan(colTable, tenantOf(tenant).Scope())
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	counter, err := keyspace.RowIdCounterKey(colTable, tenantOf(tenant))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.apply(logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End}, logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End}, logentry.TableDelete{Key: counter})
+	delete(c.rows, tenant)
+	delete(c.counter, tenant)
+}
+
+// drop deletes every row of the table, as DROP TABLE does.
+func (c *colModel) drop() {
+	c.t.Helper()
+	rows := keyspace.TableRowGroupSpan(colTable)
+	ids := keyspace.RowIdMapGroupSpan(colTable)
+	c.apply(logentry.TableDeleteRange{Lower: rows.Start, Upper: rows.End}, logentry.TableDeleteRange{Lower: ids.Start, Upper: ids.End})
+	c.rows = map[string]map[string]colRow{}
+}
+
+// pks returns the primary keys from "<prefix>0000" up to n-1.
+func pks(prefix string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("%s%04d", prefix, i)
+	}
+	return out
+}
+
+// basis returns the basis of a seal at the state of the Machine.
+func (c *colModel) basis() statemachine.SealBasis {
+	c.t.Helper()
+	v, basis, err := c.m.SealView()
+	if err != nil {
+		c.t.Fatalf("SealView: %v", err)
+	}
+	if err := v.Close(); err != nil {
+		c.t.Fatal(err)
+	}
+	return basis
+}
+
+// targets returns the targets of a seal of each tenant up to its highest
+// Row ID.
+func (c *colModel) targets(tenants ...string) []statemachine.SealTarget {
+	var targets []statemachine.SealTarget
+	for _, tn := range tenants {
+		targets = append(targets, statemachine.SealTarget{Tenant: tenantOf(tn), RowID: c.counter[tn]})
+	}
+	return targets
+}
+
+// beginSeal begins a seal of each tenant up to its highest Row ID.
+func (c *colModel) beginSeal(tenants ...string) *statemachine.ColumnarStep {
+	c.t.Helper()
+	step, err := c.m.BeginSeal(c.basis(), colTable, colType, c.targets(tenants...))
+	if err != nil {
+		c.t.Fatalf("BeginSeal: %v", err)
+	}
+	return step
+}
+
+// buildSeal builds the files of the seal step of the tenants, from the
+// sealed watermark of each tenant up to its target, from the View of step.
+func (c *colModel) buildSeal(step *statemachine.ColumnarStep, tenants ...string) []columnar.PartInfo {
+	c.t.Helper()
+	v := step.View()
+	var rows []columnar.Row
+	slices.SortFunc(tenants, func(a, b string) int { return bytes.Compare(encOf(c.t, a), encOf(c.t, b)) })
+	for _, tn := range tenants {
+		wm, err := v.ColumnarWatermark(colTable, tenantOf(tn))
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		lower, _ := keyspace.RowIdMapKey(colTable, tenantOf(tn), wm.GetSealedRowId()+1)
+		upper, _ := keyspace.RowIdMapKey(colTable, tenantOf(tn), c.counter[tn]+1)
+		err = v.Scan(lower, upper, func(key, pk []byte) error {
+			_, _, rowID, err := keyspace.DecodeRowIdMapKey(key, colType)
+			if err != nil {
+				return err
+			}
+			value, found, err := v.Get(colRowKey(c.t, tn, string(pk)))
+			if err != nil || !found {
+				return fmt.Errorf("the row %d has no value: %w", rowID, err)
+			}
+			rows = append(rows, columnar.Row{EncTenant: encOf(c.t, tn), RowID: rowID, PK: slices.Clone(pk), KVBytes: uint32(len(value)), Values: []columnar.Value{{Int64: valueOf(value)}}})
+			return nil
+		})
+		if err != nil {
+			c.t.Fatal(err)
+		}
+	}
+	i := 0
+	parts, err := step.Seal(colCols, func(r *columnar.Row) (bool, error) {
+		if i == len(rows) {
+			return false, nil
+		}
+		*r = rows[i]
+		i++
+		return true, nil
+	})
+	if err != nil {
+		c.t.Fatalf("Seal: %v", err)
+	}
+	return parts
+}
+
+// seal seals the rows of the tenants up to the highest Row ID of each.
+func (c *colModel) seal(tenants ...string) {
+	c.t.Helper()
+	step := c.beginSeal(tenants...)
+	if err := step.Install(c.buildSeal(step, tenants...), nil); err != nil {
+		c.t.Fatalf("Install the seal: %v", err)
+	}
+}
+
+// encOf returns the tenant part of the keys of the rows of the tenant.
+func encOf(t *testing.T, tenant string) []byte {
+	t.Helper()
+	prefix, err := keyspace.TableRowPrefix(colTable, tenantOf(tenant))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prefix[len(keyspace.TableRowGroupSpan(colTable).Start):]
+}
+
+// valueOf returns the value of the column of the value of a row.
+func valueOf(value []byte) int64 {
+	_, n := binary.Uvarint(value[1:])
+	return int64(binary.BigEndian.Uint64(value[1+n:]))
+}
+
+// tenantByEnc returns the tenant ID of the tenant part enc.
+func tenantByEnc(enc []byte) string {
+	_, tn, _, err := keyspace.DecodeTableRowPrefix(append(slices.Clone(keyspace.TableRowGroupSpan(colTable).Start), enc...), colType)
+	if err != nil {
+		return "?"
+	}
+	id, _ := tn.ID()
+	return id
+}
+
+// buildRewrite builds the files of the rewrite step: it leaves out the rows
+// that a purge deleted and the rows that are gone, and reads each marked
+// row again from the View. It returns the rows that it read again.
+func (c *colModel) buildRewrite(step *statemachine.ColumnarStep) ([]columnar.PartInfo, map[string]*bitmap.RoaringBitmap) {
+	c.t.Helper()
+	v := step.View()
+	copied := map[string]*bitmap.RoaringBitmap{}
+	marks := map[string]*bitmap.RoaringBitmap{}
+	parts, err := step.Rewrite(colCols, func(r *columnar.Row, present []bool) (bool, error) {
+		tn := tenantByEnc(r.EncTenant)
+		wm, err := v.ColumnarWatermark(colTable, tenantOf(tn))
+		if err != nil {
+			return false, err
+		}
+		if r.RowID <= wm.GetPurgedUpToRowId() {
+			return false, nil
+		}
+		if marks[tn] == nil {
+			if marks[tn], err = v.ColumnarMarks(colTable, tenantOf(tn)); err != nil {
+				return false, err
+			}
+		}
+		if !marks[tn].Contains(r.RowID) {
+			return true, nil
+		}
+		if copied[string(r.EncTenant)] == nil {
+			copied[string(r.EncTenant)] = bitmap.NewRoaring()
+		}
+		copied[string(r.EncTenant)].Add(r.RowID)
+		value, found, err := v.Get(colRowKey(c.t, tn, string(r.PK)))
+		if err != nil || !found || rowIDOfValue(value) != r.RowID {
+			return false, err
+		}
+		r.Values[0] = columnar.Value{Int64: valueOf(value)}
+		return true, nil
+	})
+	if err != nil {
+		c.t.Fatalf("Rewrite: %v", err)
+	}
+	return parts, copied
+}
+
+// rowIDOfValue returns the Row ID of the value of a row.
+func rowIDOfValue(value []byte) uint64 {
+	id, _ := binary.Uvarint(value[1:])
+	return id
+}
+
+// rewrite rewrites the file h.
+func (c *colModel) rewrite(h [sha256.Size]byte) {
+	c.t.Helper()
+	step, err := c.m.BeginRewrite(colTable, h)
+	if err != nil {
+		c.t.Fatalf("BeginRewrite: %v", err)
+	}
+	parts, copied := c.buildRewrite(step)
+	if err := step.Install(parts, copied); err != nil {
+		c.t.Fatalf("Install the rewrite: %v", err)
+	}
+}
+
+// projRow is a row of the projection as a reader of a View reads it: the
+// rows of the files with no mark and above the purged watermark, and the
+// rows of the KV Store above the sealed watermark or with a mark.
+type projRow struct {
+	tenant string
+	rowID  uint64
+	value  int64
+}
+
+// readProjection returns the rows of the table as a reader of the
+// projection in a View of the state reads them, in the order of the tenants
+// and the Row IDs, and the rows that the files hold.
+func (c *colModel) readProjection() (merged, files []projRow) {
+	c.t.Helper()
+	v, err := c.m.Views().View()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer func() {
+		if err := v.Close(); err != nil {
+			c.t.Fatal(err)
+		}
+	}()
+	files = readFiles(c.t, v)
+	wms := map[string]*internalv1.ColumnarWatermark{}
+	marks := map[string]*bitmap.RoaringBitmap{}
+	state := func(tn string) (*internalv1.ColumnarWatermark, *bitmap.RoaringBitmap) {
+		if wms[tn] == nil {
+			wms[tn], err = v.ColumnarWatermark(colTable, tenantOf(tn))
+			if err == nil {
+				marks[tn], err = v.ColumnarMarks(colTable, tenantOf(tn))
+			}
+			if err != nil {
+				c.t.Fatal(err)
+			}
+		}
+		return wms[tn], marks[tn]
+	}
+	for _, r := range files {
+		wm, mk := state(r.tenant)
+		if r.rowID > wm.GetPurgedUpToRowId() && !mk.Contains(r.rowID) {
+			merged = append(merged, r)
+		}
+	}
+	rows := keyspace.TableRowGroupSpan(colTable)
+	err = v.Scan(rows.Start, rows.End, func(key, value []byte) error {
+		tn := tenantByEnc(key[len(rows.Start):])
+		wm, mk := state(tn)
+		if id := rowIDOfValue(value); id > wm.GetSealedRowId() || mk.Contains(id) {
+			merged = append(merged, projRow{tenant: tn, rowID: id, value: valueOf(value)})
+		}
+		return nil
+	})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	slices.SortFunc(merged, compareProj)
+	return merged, files
+}
+
+func compareProj(a, b projRow) int {
+	if c := cmp.Compare(a.tenant, b.tenant); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.rowID, b.rowID)
+}
+
+// readFiles returns the rows of the files of the table in the View v.
+func readFiles(t *testing.T, v *statemachine.View) []projRow {
+	t.Helper()
+	var out []projRow
+	var b colpart.ColBatch
+	for _, p := range v.TableProjection(colTable).Parts() {
+		for rg := range p.RowGroups() {
+			r, err := p.RowGroup(rg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tenants := p.Tenants(rg)
+			for start := 0; start < r.Rows(); start += colpart.MaxBatchRows {
+				n := min(colpart.MaxBatchRows, r.Rows()-start)
+				if err := r.Read(&b, start, n, []uint64{1}); err != nil {
+					t.Fatal(err)
+				}
+				for i := range n {
+					row := uint32(start + i)
+					span := tenants[slices.IndexFunc(tenants, func(s colpart.TenantSpan) bool { return row >= s.StartRow && row < s.StartRow+s.RowCount })]
+					out = append(out, projRow{tenant: tenantByEnc(span.EncTenant), rowID: b.RowIDs[i], value: b.Cols[0].Int64s[i]})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// want returns the rows of the model.
+func (c *colModel) want() []projRow {
+	var out []projRow
+	for _, tn := range slices.Sorted(maps.Keys(c.rows)) {
+		for _, r := range c.rows[tn] {
+			out = append(out, projRow{tenant: tn, rowID: r.rowID, value: r.value})
+		}
+	}
+	slices.SortFunc(out, compareProj)
+	return out
+}
+
+// check fails the test when a reader of the projection does not read the
+// rows of the model.
+func (c *colModel) check(what string) {
+	c.t.Helper()
+	got, _ := c.readProjection()
+	if want := c.want(); !slices.Equal(got, want) {
+		c.t.Fatalf("%s: the projection reads %d rows %v, want %d rows %v", what, len(got), head(got), len(want), head(want))
+	}
+}
+
+// head returns the first rows of rows, for a message.
+func head(rows []projRow) []projRow { return rows[:min(len(rows), 6)] }
+
+// parts returns the live files of the table.
+func (c *colModel) parts() []statemachine.ColumnarPart {
+	var out []statemachine.ColumnarPart
+	for _, p := range c.m.ColumnarParts() {
+		if p.TableID == colTable {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// markedRows returns the sum of the marked rows of the files.
+func (c *colModel) markedRows() uint64 {
+	var n uint64
+	for _, p := range c.parts() {
+		n += p.Meta.GetMarkedRows()
+	}
+	return n
+}
+
+// marks returns the number of the marks of the tenant in the state.
+func (c *colModel) marks(tenant string) uint64 {
+	c.t.Helper()
+	v, err := c.m.Views().View()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer func() {
+		if err := v.Close(); err != nil {
+			c.t.Error(err)
+		}
+	}()
+	b, err := v.ColumnarMarks(colTable, tenantOf(tenant))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return b.Cardinality()
+}
+
+// fileExists reports whether the .cpart file h is on the disk fsys.
+func fileExists(t *testing.T, fsys vfs.FS, h [sha256.Size]byte) bool {
+	t.Helper()
+	_, err := fsys.Stat(path.Join("state", "columnar", fmt.Sprintf("%x.cpart", h)))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// TestASealCopiesTheRowsAndAWriteMarksThem seals the rows of two tenants,
+// and checks that a reader of the projection reads the rows of the model
+// after each later write: an update and a delete of a sealed row mark it,
+// a write of a row of the hot tail marks nothing, and a write during the
+// seal, after its View, marks the row too, and counts in the new file.
+func TestASealCopiesTheRowsAndAWriteMarksThem(t *testing.T) {
+	c := newColModel(t, vfs.NewMem())
+	c.put("a", 1, pks("r", 50)...)
+	c.put("b", 2, pks("r", 30)...)
+	c.check("before a seal")
+
+	step := c.beginSeal("a", "b")
+	// The writes come after the View of the seal, which copies the old
+	// values of the rows.
+	c.put("a", 10, "r0003")
+	c.del("b", "r0007")
+	parts := c.buildSeal(step, "a", "b")
+	if err := step.Install(parts, nil); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := c.markedRows(); got != 2 {
+		t.Fatalf("after writes during the seal the files have %d marked rows, want 2", got)
+	}
+	_, files := c.readProjection()
+	if len(files) != 80 {
+		t.Fatalf("the files hold %d rows, want 80", len(files))
+	}
+	c.check("after the seal")
+
+	c.put("a", 11, "r0004")
+	c.del("b", "r0010")
+	c.put("a", 12, "new0")
+	if got, want := c.markedRows(), uint64(4); got != want {
+		t.Fatalf("after an update and a delete of sealed rows the files have %d marked rows, want %d", got, want)
+	}
+	if got := c.marks("a"); got != 2 {
+		t.Errorf("the tenant a has %d marks, want 2: a row of the hot tail has no mark", got)
+	}
+	c.check("after writes of sealed rows")
+
+	// A write of a row that is marked already counts once.
+	c.put("a", 13, "r0004")
+	if got := c.markedRows(); got != 4 {
+		t.Errorf("after a second write of a marked row the files have %d marked rows, want 4", got)
+	}
+	c.check("after a second write of a marked row")
+}
+
+// TestARewriteKeepsTheMarksOfTheWritesAfterItsView rewrites a file with
+// marked rows, with a write of a marked row and a write of an unmarked row
+// after the View of the rewrite. The rewrite clears the marks of the rows
+// that it read again, but not of the rows that a write marked after its
+// View, and the new file counts them. The old file stays on the disk until
+// the rewrite is durable.
+func TestARewriteKeepsTheMarksOfTheWritesAfterItsView(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 40)...)
+	c.seal("a")
+	c.put("a", 2, pks("r", 10)...)
+	c.del("a", "r0010", "r0011")
+	if got := c.markedRows(); got != 12 {
+		t.Fatalf("the file has %d marked rows, want 12", got)
+	}
+	old := c.parts()[0].Hash
+	step, err := c.m.BeginRewrite(colTable, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.put("a", 3, "r0001") // marked before the View
+	c.put("a", 4, "r0020") // not marked before the View
+	parts, copied := c.buildRewrite(step)
+	if err := step.Install(parts, copied); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := len(c.parts()); got != 1 || c.parts()[0].Hash == old {
+		t.Fatalf("after the rewrite the table has %d files, want one new file", got)
+	}
+	if got := c.parts()[0].Meta.GetRowCount(); got != 38 {
+		t.Errorf("the new file has %d rows, want the 38 live rows", got)
+	}
+	if got := c.markedRows(); got != 2 {
+		t.Errorf("the new file has %d marked rows, want the 2 rows written after the View", got)
+	}
+	if got := c.marks("a"); got != 2 {
+		t.Errorf("the tenant has %d marks after the rewrite, want 2", got)
+	}
+	c.check("after the rewrite")
+	if !fileExists(t, fsys, old) {
+		t.Fatal("the old file is gone before the batch that retired it is durable")
+	}
+	if err := c.m.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(t, fsys, old) {
+		t.Error("the old file stays after the rewrite is durable")
+	}
+}
+
+// TestAPurgeRetiresAndRewritesTheFilesOfItsTenant seals two tenants into a
+// file of both and the tenant b into a file of its own, purges b, inserts
+// rows of b again from the Row ID 1, and rewrites the file of both. The
+// purge retires the file of b at once, flags the file of both, and the
+// rewrite removes every row of b from it, so the watermark of b goes and
+// its new rows are rows of the hot tail.
+func TestAPurgeRetiresAndRewritesTheFilesOfItsTenant(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 20)...)
+	c.put("b", 2, pks("r", 20)...)
+	c.seal("a", "b")
+	c.put("b", 3, pks("s", 30)...)
+	c.seal("b")
+	c.put("a", 4, "r0002")
+	if got := len(c.parts()); got != 2 {
+		t.Fatalf("the table has %d files, want 2", got)
+	}
+	var mixed, single [sha256.Size]byte
+	for _, p := range c.parts() {
+		if p.Meta.GetSingleTenant() {
+			single = p.Hash
+		} else {
+			mixed = p.Hash
+		}
+	}
+	scenes := testport.SceneCount("cpart_single_tenant_unlinked")
+
+	c.purge("b")
+	if got := testport.SceneCount("cpart_single_tenant_unlinked") - scenes; testport.Enabled && got != 1 {
+		t.Errorf("the scene cpart_single_tenant_unlinked happened %d times, want 1", got)
+	}
+	ps := c.parts()
+	if len(ps) != 1 || ps[0].Hash != mixed || ps[0].Meta.GetOldestDeletedAtMicros() != c.at.UnixMicro() {
+		t.Fatalf("after the purge the files are %v, want the file of both tenants, flagged at the purge", ps)
+	}
+	if st := c.m.ColumnarStats(); st.DeletedDataParts != 1 || st.DeletedDataOldestMicros != c.at.UnixMicro() {
+		t.Errorf("after the purge the stats are %+v, want one file with deleted data", st)
+	}
+	if !fileExists(t, fsys, single) {
+		t.Fatal("the file of b is gone before the batch that retired it is durable")
+	}
+	if err := c.m.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(t, fsys, single) {
+		t.Fatal("the file of b stays after the purge is durable")
+	}
+	c.check("after the purge")
+
+	// The purge deleted the counter, so the rows of b start at the Row ID
+	// 1 again, below the Row IDs of its rows in the file.
+	c.put("b", 5, pks("t", 5)...)
+	if got := c.marks("b"); got != 0 {
+		t.Errorf("the new rows of b have %d marks, want none", got)
+	}
+	c.check("after new rows of the purged tenant")
+	if _, err := c.m.BeginSeal(c.basis(), colTable, colType, []statemachine.SealTarget{{Tenant: tenantOf("b"), RowID: 5}}); !errors.Is(err, statemachine.ErrStepStale) {
+		t.Fatalf("BeginSeal of a tenant whose purged rows a file holds = %v, want ErrStepStale", err)
+	}
+
+	c.rewrite(mixed)
+	ps = c.parts()
+	if len(ps) != 1 || ps[0].Meta.GetOldestDeletedAtMicros() != 0 || !ps[0].Meta.GetSingleTenant() || ps[0].Meta.GetRowCount() != 20 {
+		t.Fatalf("after the rewrite the files are %v, want one file of the 20 rows of a", ps)
+	}
+	if st := c.m.ColumnarStats(); st.DeletedDataParts != 0 || st.DeletedDataOldestMicros != 0 {
+		t.Errorf("after the rewrite the stats are %+v, want no file with deleted data", st)
+	}
+	v, err := c.m.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wm, err := v.ColumnarWatermark(colTable, tenantOf("b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range readFiles(t, v) {
+		if r.tenant == "b" {
+			t.Fatalf("a file holds the row %d of b after the rewrite", r.rowID)
+		}
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if wm.GetSealedRowId() != 0 || wm.GetPurgedUpToRowId() != 0 || wm.GetPurgedAtMicros() != 0 {
+		t.Errorf("after the rewrite the watermark of b is %v, want none", wm)
+	}
+	if got := c.marks("a"); got != 0 {
+		t.Errorf("after the rewrite a has %d marks, want none", got)
+	}
+	c.check("after the rewrite")
+
+	c.seal("b")
+	c.check("after a seal of the new rows of b")
+}
+
+// TestADropRetiresTheFilesAfterTheViewsAndTheCheckpoint drops the table
+// while a View is open: its keys go at once, and its files stay on the disk
+// until the View closes and the drop is durable.
+func TestADropRetiresTheFilesAfterTheViewsAndTheCheckpoint(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 20)...)
+	c.seal("a")
+	h := c.parts()[0].Hash
+	v, err := c.m.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.drop()
+	if got := c.m.ColumnarParts(); len(got) != 0 {
+		t.Fatalf("after the drop the table has the files %v", got)
+	}
+	if err := c.m.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if !fileExists(t, fsys, h) {
+		t.Fatal("the file is gone while a View reads it")
+	}
+	if got := readFiles(t, v); len(got) != 20 {
+		t.Errorf("the View reads %d rows of the files, want 20", len(got))
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(t, fsys, h) {
+		t.Error("the file stays after the last View closed")
+	}
+	v, err = c.m.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := v.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var keys int
+	for _, kind := range [][]byte{keyspace.ColumnarPartGroupSpan(colTable).Start, keyspace.ColumnarWatermarkGroupSpan(colTable).Start, keyspace.ColumnarMarkGroupSpan(colTable).Start} {
+		if err := v.Scan(kind, append(slices.Clone(kind), 0xff), func([]byte, []byte) error { keys++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if keys != 0 {
+		t.Errorf("after the drop the state has %d keys of the projection, want none", keys)
+	}
+}
+
+// TestAStepIsStaleAfterAPurgeOfItsTable purges a tenant during a seal and
+// during a rewrite: the install of each fails with ErrStepStale, and leaves
+// no file on the disk.
+func TestAStepIsStaleAfterAPurgeOfItsTable(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 20)...)
+	c.put("b", 2, pks("r", 20)...)
+	step := c.beginSeal("a", "b")
+	parts := c.buildSeal(step, "a", "b")
+	c.purge("b")
+	if err := step.Install(parts, nil); !errors.Is(err, statemachine.ErrStepStale) {
+		t.Fatalf("Install after a purge = %v, want ErrStepStale", err)
+	}
+	for _, p := range parts {
+		if fileExists(t, fsys, p.Hash) {
+			t.Errorf("the file %x of a stale seal stays", p.Hash)
+		}
+	}
+	if got := c.m.ColumnarParts(); len(got) != 0 {
+		t.Errorf("after a stale seal the table has the files %v", got)
+	}
+	c.check("after a stale seal")
+
+	c.seal("a")
+	old := c.parts()[0].Hash
+	c.put("a", 2, pks("r", 10)...)
+	step, err := c.m.BeginRewrite(colTable, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts, copied := c.buildRewrite(step)
+	c.purge("c")
+	if err := step.Install(parts, copied); !errors.Is(err, statemachine.ErrStepStale) {
+		t.Fatalf("Install of a rewrite after a purge = %v, want ErrStepStale", err)
+	}
+	if got := c.parts(); len(got) != 1 || got[0].Hash != old {
+		t.Errorf("after a stale rewrite the files are %v, want the old file", got)
+	}
+	c.check("after a stale rewrite")
+}
+
+// TestTheProjectionOpensAgain closes a Machine with a sealed table and
+// opens it again: the files, their manifest records, and the marks are the
+// same, and the next write marks a sealed row.
+func TestTheProjectionOpensAgain(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 30)...)
+	c.put("b", 1, pks("r", 30)...)
+	c.seal("a", "b")
+	c.put("a", 2, "r0001")
+	before := c.m.ColumnarParts()
+	want, _ := c.readProjection()
+	if err := c.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: c.ex}})
+	if err != nil {
+		t.Fatalf("Open again: %v", err)
+	}
+	c.m = m
+	after := c.m.ColumnarParts()
+	if len(after) != len(before) || after[0].Hash != before[0].Hash || after[0].Meta.GetMarkedRows() != 1 || after[0].OldestMarkMicros != before[0].OldestMarkMicros {
+		t.Fatalf("after an open the files are %v, want %v", after, before)
+	}
+	got, _ := c.readProjection()
+	if !slices.Equal(got, want) {
+		t.Fatalf("after an open the projection reads %v, want %v", head(got), head(want))
+	}
+	c.put("b", 3, "r0002")
+	if got := c.markedRows(); got != 2 {
+		t.Errorf("after an open a write of a sealed row leaves %d marked rows, want 2", got)
+	}
+	c.check("after an open")
+}
+
+// TestAWriteOfATableWithNoProjectionReadsNoKeyOfIt writes rows of a table
+// with no projection: the state has no key of the projection, and the
+// digest is the one of a Machine that never had a Columnar Store key.
+func TestAWriteOfATableWithNoProjectionWritesNoKeyOfIt(t *testing.T) {
+	c := newColModel(t, vfs.NewMem())
+	c.put("a", 1, pks("r", 10)...)
+	c.put("a", 2, pks("r", 5)...)
+	c.del("a", "r0001")
+	tables, _ := c.m.Layers()
+	var n int
+	if err := tables.Scan(nil, nil, func(key, _ []byte) error {
+		if kind, _, ok := keyspace.GroupID(key); ok && (kind.Name() == "columnar_part" || kind.Name() == "columnar_watermark" || kind.Name() == "columnar_mark") {
+			n++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("a table with no projection has %d keys of the projection", n)
+	}
+}
+
+// TestASnapshotCarriesTheFilesOfTheColumnarStore takes a snapshot of a
+// Machine with sealed rows, rewrites the file of the source while a View of
+// the source and the snapshot are open, and installs the snapshot into
+// another Machine. The install gives the files that the state of the
+// snapshot names, and a reader of the projection of the target reads the
+// rows of the source at the snapshot. The file that the rewrite retired
+// stays on the disk of the source until the View and the snapshot close.
+func TestASnapshotCarriesTheFilesOfTheColumnarStore(t *testing.T) {
+	srcFS := vfs.NewMem()
+	src := newColModel(t, srcFS)
+	src.put("a", 1, pks("r", 30)...)
+	src.put("b", 2, pks("r", 30)...)
+	src.seal("a", "b")
+	src.put("a", 3, pks("r", 10)...)
+	want, _ := src.readProjection()
+	old := src.parts()[0].Hash
+	snap, err := src.m.TakeSnapshot()
+	if err != nil {
+		t.Fatalf("TakeSnapshot: %v", err)
+	}
+	var cpart int
+	for _, f := range snap.Files() {
+		if strings.HasPrefix(f.Path, "columnar/") {
+			cpart++
+			if f.Path != fmt.Sprintf("columnar/%x.cpart", old) {
+				t.Errorf("the snapshot has the file %s, want the file %x", f.Path, old)
+			}
+		}
+	}
+	if cpart != 1 {
+		t.Fatalf("the snapshot has %d .cpart files, want 1", cpart)
+	}
+
+	v, err := src.m.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scenes := testport.SceneCount("cpart_step_with_open_view")
+	src.rewrite(old)
+	if got := testport.SceneCount("cpart_step_with_open_view") - scenes; testport.Enabled && got != 1 {
+		t.Errorf("the scene cpart_step_with_open_view happened %d times, want 1", got)
+	}
+	if err := src.m.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if !fileExists(t, srcFS, old) {
+		t.Fatal("the retired file is gone while a View and a snapshot hold it")
+	}
+	if got := readFiles(t, v); len(got) != 60 {
+		t.Errorf("the View reads %d rows of the retired file, want 60", len(got))
+	}
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !fileExists(t, srcFS, old) {
+		t.Fatal("the retired file is gone while a snapshot holds it")
+	}
+
+	dstFS := vfs.NewMem()
+	dst := newColModel(t, dstFS)
+	if err := dst.m.InstallSnapshot(snap); err != nil {
+		t.Fatalf("InstallSnapshot: %v", err)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fileExists(t, srcFS, old) {
+		t.Error("the retired file stays after the snapshot closed")
+	}
+	if got := dst.parts(); len(got) != 1 || got[0].Hash != old || got[0].Meta.GetMarkedRows() != 10 {
+		t.Fatalf("after the install the target has the files %v, want the file %x with 10 marked rows", got, old)
+	}
+	if !fileExists(t, dstFS, old) {
+		t.Fatal("the target has no file of the snapshot on its disk")
+	}
+	got, _ := dst.readProjection()
+	if !slices.Equal(got, want) {
+		t.Errorf("after the install the projection reads %v, want %v", head(got), head(want))
+	}
+	dst.rows, dst.counter, dst.at = src.rows, src.counter, src.at
+	dst.put("b", 4, "r0001")
+	if got := dst.markedRows(); got != 11 {
+		t.Errorf("after the install a write of a sealed row leaves %d marked rows, want 11", got)
+	}
+	dst.check("after a write after the install")
+}
+
+// reopen closes the Machine and opens it again on the same disk.
+func (c *colModel) reopen(fsys vfs.FS) {
+	c.t.Helper()
+	if err := c.m.Close(); err != nil {
+		c.t.Fatalf("Close: %v", err)
+	}
+	m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: c.ex}})
+	if err != nil {
+		c.t.Fatalf("Open again: %v", err)
+	}
+	c.m = m
+}
+
+// markKeys returns the number of the columnar_mark keys in the state.
+func (c *colModel) markKeys() int {
+	c.t.Helper()
+	tables, _ := c.m.Layers()
+	var n int
+	if err := tables.Scan(nil, nil, func(key, _ []byte) error {
+		if kind, _, ok := keyspace.GroupID(key); ok && kind.Name() == "columnar_mark" {
+			n++
+		}
+		return nil
+	}); err != nil {
+		c.t.Fatal(err)
+	}
+	return n
+}
+
+// TestAWriteDuringAFirstSealMarksTheRowAtItsInstall updates and deletes rows
+// of a table with no projection after the View of its first seal. The
+// writes set no mark: neither a snapshot during the seal nor an open after
+// an abort of the seal finds a mark of a table with no projection. The
+// install of a seal sets the marks of such writes, and counts them in its
+// file.
+func TestAWriteDuringAFirstSealMarksTheRowAtItsInstall(t *testing.T) {
+	fsys := vfs.NewMem()
+	c := newColModel(t, fsys)
+	c.put("a", 1, pks("r", 20)...)
+	step := c.beginSeal("a")
+	c.put("a", 2, "r0003")
+	c.del("a", "r0005")
+
+	snap, err := c.m.TakeSnapshot()
+	if err != nil {
+		t.Fatalf("TakeSnapshot: %v", err)
+	}
+	dst := newColModel(t, vfs.NewMem())
+	err = dst.m.InstallSnapshot(snap)
+	err = errors.Join(err, snap.Close())
+	if err != nil {
+		t.Fatalf("InstallSnapshot of a snapshot during a first seal: %v", err)
+	}
+	dst.rows, dst.counter, dst.at = c.rows, c.counter, c.at
+	dst.check("after the install of a snapshot during a first seal")
+
+	if err := step.Abort(nil); err != nil {
+		t.Fatal(err)
+	}
+	c.reopen(fsys)
+	if n := c.markKeys(); n != 0 {
+		t.Fatalf("after an aborted first seal the state has %d columnar_mark keys, want none", n)
+	}
+	c.check("after an aborted first seal")
+
+	step = c.beginSeal("a")
+	c.put("a", 3, "r0004")
+	c.del("a", "r0006")
+	if n := c.markKeys(); n != 0 {
+		t.Fatalf("during a first seal the state has %d columnar_mark keys, want none", n)
+	}
+	if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got, marked := c.marks("a"), c.markedRows(); got != 2 || marked != 2 {
+		t.Fatalf("after the install the tenant has %d marks and the file %d marked rows, want 2 and 2", got, marked)
+	}
+	c.reopen(fsys)
+	if got := c.markedRows(); got != 2 {
+		t.Errorf("after an open the file has %d marked rows, want 2", got)
+	}
+	c.check("after the install of a seal with writes after its View")
+}
+
+// TestASealOfAStateThatChangedIsStale chooses the targets of a seal from a
+// View, and changes the state before BeginSeal: a drop of the table, a
+// purge of a tenant with no file and with a file, and a change of the
+// definition of the table. BeginSeal fails with ErrStepStale, and the
+// projection stays as it was. An insert in the same place does not make
+// the seal stale.
+func TestASealOfAStateThatChangedIsStale(t *testing.T) {
+	changes := []struct {
+		name   string
+		sealed bool
+		change func(c *colModel)
+	}{
+		{"a drop of the table", false, func(c *colModel) {
+			c.drop()
+			c.apply(logentry.TableDelete{Key: keyspace.DescriptorKey(colTable)})
+		}},
+		{"a purge of a tenant with no file", false, func(c *colModel) { c.purge("a") }},
+		{"a purge of a tenant with a file", true, func(c *colModel) { c.purge("a") }},
+		{"a change of the definition", false, func(c *colModel) {
+			desc := &internalv1.Descriptor{Kind: &internalv1.Descriptor_Table{Table: &internalv1.TableDescriptor{TenantTypeId: colType, MaxColumnId: 2}}}
+			c.apply(logentry.TablePut{Key: keyspace.DescriptorKey(colTable), Value: marshal(c.t, desc)})
+		}},
+	}
+	for _, ch := range changes {
+		t.Run(ch.name, func(t *testing.T) {
+			fsys := vfs.NewMem()
+			c := newColModel(t, fsys)
+			c.put("a", 1, pks("r", 20)...)
+			if ch.sealed {
+				// A file of two tenants keeps the purged rows of a.
+				c.put("b", 1, pks("r", 20)...)
+				c.seal("a", "b")
+				c.put("a", 2, pks("s", 10)...)
+			}
+			parts := c.parts()
+			basis, targets := c.basis(), c.targets("a")
+			ch.change(c)
+			if _, err := c.m.BeginSeal(basis, colTable, colType, targets); !errors.Is(err, statemachine.ErrStepStale) {
+				t.Fatalf("BeginSeal after %s = %v, want ErrStepStale", ch.name, err)
+			}
+			if got := c.parts(); len(got) > len(parts) {
+				t.Fatalf("after a stale BeginSeal the table has the files %v, want at most %v", got, parts)
+			}
+			c.reopen(fsys)
+			c.check("after a stale BeginSeal")
+		})
+	}
+	t.Run("an insert", func(t *testing.T) {
+		c := newColModel(t, vfs.NewMem())
+		c.put("a", 1, pks("r", 20)...)
+		basis, targets := c.basis(), c.targets("a")
+		c.put("b", 2, pks("s", 5)...)
+		step, err := c.m.BeginSeal(basis, colTable, colType, targets)
+		if err != nil {
+			t.Fatalf("BeginSeal after an insert: %v", err)
+		}
+		if err := step.Install(c.buildSeal(step, "a"), nil); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		c.check("after a seal with an insert before BeginSeal")
+	})
+}
+
+// TestAFailedInstallStopsTheMachineForTheOtherGoroutines fails the install
+// of a seal on one goroutine, and computes the digest on another one later,
+// with no lock between them: the digest fails, as the failed install
+// stopped the Machine. The race detector checks that the two goroutines
+// share the failure safely. The goroutine of the digest waits on the
+// virtual time of a bubble, which orders nothing between the two.
+func TestAFailedInstallStopsTheMachineForTheOtherGoroutines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fsys := vfs.NewMem()
+		c := newColModel(t, fsys)
+		c.put("a", 1, pks("r", 20)...)
+		step := c.beginSeal("a")
+		var installErr, digestErr error
+		err := testworkers.Start(2, func(i int) error {
+			if i == 0 {
+				// A file that no build returned fails the install in
+				// the Columnar Store.
+				installErr = step.Install([]columnar.PartInfo{{Hash: [sha256.Size]byte{1}}}, nil)
+				return nil
+			}
+			<-clock.NewTimer(clock.Real{}, time.Second).C()
+			_, digestErr = c.m.Digest()
+			return nil
+		}).Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if installErr == nil || digestErr == nil {
+			t.Fatalf("the install failed with %v, and the digest after it with %v, want both to fail", installErr, digestErr)
+		}
+		if err := c.m.Apply(c.m.AppliedLSN()+1, mustEncode(t, logentry.Entry{LeaderTime: c.at.Add(time.Second)})); err == nil {
+			t.Fatal("Apply after a failed install succeeded")
+		}
+		if err := c.m.Close(); err == nil {
+			t.Fatal("Close after a failed install returned no error")
+		}
+		m, err := statemachine.Open(fsys, "state", statemachine.Options{Tables: kv.Options{Clock: clock.Real{}, Executor: c.ex}})
+		if err != nil {
+			t.Fatalf("Open after a failed install: %v", err)
+		}
+		c.m = m
+		c.check("after a failed install")
+	})
+}

@@ -140,7 +140,7 @@ func checkpointState(t *testing.T, dir string) (logentry.LSN, statemachine.Diges
 		for _, e := range names {
 			got = append(got, e.Name())
 		}
-		if want := []string{"kv", "streams"}; !slices.Equal(got, want) {
+		if want := []string{"columnar", "kv", "streams"}; !slices.Equal(got, want) {
 			t.Fatalf("shard %q directory holds %v after the stop, want %v", id, got, want)
 		}
 	}

@@ -446,6 +446,51 @@ names {
   port: PORT_DEFECT
   description: "`REDRIVE CONSUMER` moves an event back from the DLQ with the `redrive_count` that it had in the DLQ, so the count misses the `REDRIVE`"
 }
+names {
+  name: "cpart_seal_drops_a_row"
+  port: PORT_DEFECT
+  description: "A seal of the Columnar Store leaves the first row of each tenant out of its `.cpart` file, and still raises the sealed watermark over it"
+}
+names {
+  name: "cpart_skip_mark_on_write"
+  port: PORT_DEFECT
+  description: "A write of a row that a `.cpart` file holds sets no mark, so a read of the projection gives the stale copy of the row"
+}
+names {
+  name: "cpart_non_deterministic_bytes"
+  port: PORT_DEFECT
+  description: "A seal of the Columnar Store writes a value that depends on the node into its `.cpart` file, so two replicas that seal the same rows write different bytes"
+}
+names {
+  name: "cpart_read_skips_checksums"
+  port: PORT_DEFECT
+  description: "A rewrite of the Columnar Store that reads a `.cpart` file whose checksum does not match retires the file, and does not stop the process"
+}
+names {
+  name: "cpart_unlinked_while_pinned"
+  port: PORT_DEFECT
+  description: "A view of the state does not hold the `.cpart` files of its state, so a step or a drop removes a file that the view reads"
+}
+names {
+  name: "cpart_sealed"
+  port: PORT_SCENE
+  description: "A seal of the Columnar Store installs its `.cpart` files and raises the sealed watermark"
+}
+names {
+  name: "cpart_rewritten"
+  port: PORT_SCENE
+  description: "A rewrite of the Columnar Store replaces a `.cpart` file with the files of its rows that are still live"
+}
+names {
+  name: "cpart_single_tenant_unlinked"
+  port: PORT_SCENE
+  description: "A purge or a truncate of a tenant retires a `.cpart` file that holds only rows of the tenant, with no rewrite"
+}
+names {
+  name: "cpart_step_with_open_view"
+  port: PORT_SCENE
+  description: "A step of the Columnar Store retires a `.cpart` file while a view of the state is open"
+}
 retired: "reclaim_hold"
 retired: "alter_appends_built_again"
 retired: "columnar_flush_drops_a_row"

@@ -179,6 +179,7 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/sysview"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/statemachine"
 	"github.com/osmiadb/osmia/internal/storage/stream"
@@ -284,8 +285,12 @@ func (sh *shardUnit) catalogVersion() logentry.LSN {
 
 // Node is a multi-shard node. Open returns it.
 type Node struct {
-	commitLog  *commitlog.CommitLog
-	pool       *kv.Pool
+	commitLog *commitlog.CommitLog
+	pool      *kv.Pool
+	// colCache is the chunk cache that the Columnar Stores of the shards
+	// share, and columnar the task of their steps, as columnar.go says.
+	colCache   *columnar.ChunkCache
+	columnar   columnarSteps
 	catalogs   *catalog.Versions
 	holding    atomic.Bool
 	shards     []*shardUnit
@@ -368,6 +373,7 @@ func open(o Options) (*Node, error) {
 	}
 	pool := kv.NewPool(kv.PoolOptions{MemoryBudget: o.MemoryBudget})
 	stop := func(err error) { _ = o.Stop(context.Background(), err) }
+	colCache := columnar.NewChunkCache(columnar.DefaultCacheBytes)
 	opts := statemachine.Options{
 		Tables: kv.Options{
 			OnBroken:     stop,
@@ -376,7 +382,8 @@ func open(o Options) (*Node, error) {
 			Pool:         pool,
 			Executor:     o.Executor,
 		},
-		Streams: stream.Options{OnBroken: stop},
+		Streams:  stream.Options{OnBroken: stop},
+		Columnar: columnar.Options{Cache: colCache, OnCorrupt: onColumnarCorrupt(stop), OnFatalIO: stop},
 	}
 
 	ids := AllShardIDs()
@@ -520,7 +527,7 @@ func open(o Options) (*Node, error) {
 		return nil, cleanup(err)
 	}
 
-	n := startNode(cl, pool, shards, ref, !o.InMemory, o)
+	n := startNode(cl, pool, colCache, shards, ref, !o.InMemory, o)
 	return n, nil
 }
 
@@ -539,7 +546,7 @@ func checkWALEnd(id string, m *statemachine.Machine, l *commitlog.ShardLog) erro
 
 // startNode starts the node on the opened parts. It registers the tasks of
 // the node that need no leader, and starts the runs of the Journals.
-func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, ref *refKV, durable bool, o Options) *Node {
+func startNode(cl *commitlog.CommitLog, pool *kv.Pool, colCache *columnar.ChunkCache, shards []*shardUnit, ref *refKV, durable bool, o Options) *Node {
 	if o.MaxSharedDataBytes <= 0 {
 		o.MaxSharedDataBytes = defaultMaxSharedDataBytes
 	}
@@ -557,6 +564,7 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, ref 
 	n := &Node{
 		commitLog:   cl,
 		pool:        pool,
+		colCache:    colCache,
 		catalogs:    catalog.NewVersions(),
 		shards:      shards,
 		byID:        byID,
@@ -584,8 +592,10 @@ func startNode(cl *commitlog.CommitLog, pool *kv.Pool, shards []*shardUnit, ref 
 		o.Metrics.ObserveStorage(n.aggregateStorageStats)
 		o.Metrics.ObserveCheckpoint(n.pending)
 		o.Metrics.ObserveShards(n.shardMetrics)
+		o.Metrics.ObserveColumnar(n.columnarMetrics)
 	}
 	n.checkpointTask = o.Executor.Register("checkpoint by time", background.Maintenance, n.checkpointStep, n.stopOnFailure)
+	n.startColumnar()
 	for _, sh := range n.shards {
 		sh.run = startJournalRun(n, sh)
 	}
@@ -902,7 +912,7 @@ func (n *Node) Close(ctx context.Context, checkpoint bool) error {
 			err = errors.Join(err, fmt.Errorf("pass the committed entries to the state machine: %w", rerr))
 		}
 	}
-	err = errors.Join(err, closeTask("checkpoint by time", n.checkpointTask))
+	err = errors.Join(err, closeTask("checkpoint by time", n.checkpointTask), n.closeColumnar())
 	if err == nil && checkpoint && n.durable {
 		if aerr := n.applyCommitted(); aerr != nil {
 			err = aerr
@@ -988,6 +998,9 @@ func (a shardApplier) Apply(lsn logentry.LSN, data []byte) error {
 	}
 	if fn := n.afterApply.Load(); fn != nil {
 		(*fn)(lsn)
+	}
+	if sh != n.meta {
+		n.columnarApplied()
 	}
 	n.setDue()
 	if pendingBefore < n.amount || n.pending() < n.amount {

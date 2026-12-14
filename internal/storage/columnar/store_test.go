@@ -677,6 +677,35 @@ func TestASnapshotKeepsARetiredFile(t *testing.T) {
 	}
 }
 
+// TestASnapshotClosedAfterTheStoreRemovesNoFile closes a Snapshot that pins
+// a retired file after the Store closed: the file stays, and neither
+// OnCorrupt nor OnFatalIO runs. The owner of the Store removes such a file
+// only when its retire is durable, so a close must not remove it.
+func TestASnapshotClosedAfterTheStoreRemovesNoFile(t *testing.T) {
+	rows := genRows(rand.New(rand.NewPCG(5, 5)), genOptions{tenants: 1, perTenant: 100})
+	disk := vfs.NewMem()
+	var h halts
+	s, err := Open(disk, testDir, nil, h.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := seal(t, s, 10, allColumns, rows)
+	pinned := s.Snapshot()
+	if err := s.Install(10, nil, hashesOf(old)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pinned.Close()
+	if _, err := disk.Stat(filepath.Join(testDir, fileName(old[0].Hash))); err != nil {
+		t.Errorf("the retired file is gone after a Snapshot closed after the Store: %v", err)
+	}
+	if c, f := h.counts(); c != 0 || f != 0 {
+		t.Errorf("OnCorrupt ran %d times and OnFatalIO %d times", c, f)
+	}
+}
+
 // TestRewriteFillsAndChangesRows rewrites a file with a column that the file
 // does not hold and without a column that it holds, changes values, and
 // leaves rows out.

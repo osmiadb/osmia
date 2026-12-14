@@ -671,3 +671,178 @@ func sharedTableID(t *testing.T, m Model) uint64 {
 	}
 	return slices.Min(slices.Collect(maps.Keys(ids)))
 }
+
+// TestCheckShardPlacementReportsMisplacedColumnarKeys places the keys of
+// the projection of a table with no tenant column and of a table with a
+// tenant column: honest placement passes, the key of one .cpart file may be
+// on two shards, and a watermark or a mark on another shard than the one of
+// its tenant, a key on Meta, and a key of a SHARED table are violations of
+// SH-1. The checks of the state report a key of a table with no descriptor.
+func TestCheckShardPlacementReportsMisplacedColumnarKeys(t *testing.T) {
+	reqs := []txOp{
+		{method: MethodExecuteTx, steps: []Step{
+			{SQL: createTenantType},
+			{SQL: createMarkerTable},
+			{SQL: createRuleTables[0]}, // np
+			{SQL: createRuleTables[2]}, // ap
+			{SQL: createRuleTables[5]}, // bm
+			{SQL: createRuleTables[6]}, // tn_bm
+		}, key: ddlMarkerKey(1)},
+	}
+	_, _, merged := runScript(t, reqs, []Outcome{OK})
+	smBytes := merged.Tables[string(keyspace.ShardMapKey())]
+	sm, err := shardmap.Unmarshal([]byte(smBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	globalTbl := tableOf(t, merged, bmTable)
+	tenantTbl := tableOf(t, merged, tbmTable)
+	sharedTbl := *globalTbl
+	sharedTbl.ID = globalTbl.ID + 1000
+	sharedTbl.Shared = true
+	sharedDesc, err := catalog.EncodeDescriptor(&sharedTbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const tn = "tenant-a"
+	kt := keyspace.ForTenant(tenantType, tn)
+	right := sm.ShardForTenant(tenantType, tn)
+	wrong := shardmap.GlobalID
+	if wrong == right {
+		wrong = "shard_1"
+	}
+	var hash [32]byte
+	hash[0] = 1
+	globalPart := keyspace.ColumnarPartKey(uint64(globalTbl.ID), hash)
+	globalWM, err := keyspace.ColumnarWatermarkKey(uint64(globalTbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantPart := keyspace.ColumnarPartKey(uint64(tenantTbl.ID), hash)
+	tenantWM, err := keyspace.ColumnarWatermarkKey(uint64(tenantTbl.ID), kt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantMark, err := keyspace.ColumnarMarkKey(uint64(tenantTbl.ID), kt, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedWM, err := keyspace.ColumnarWatermarkKey(uint64(sharedTbl.ID), keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := func() map[string]Model {
+		m := map[string]Model{
+			shardmap.MetaID: {Tables: map[string]string{
+				string(keyspace.ShardMapKey()):              smBytes,
+				string(catalog.DescriptorKey(globalTbl.ID)): merged.Tables[string(catalog.DescriptorKey(globalTbl.ID))],
+				string(catalog.DescriptorKey(tenantTbl.ID)): merged.Tables[string(catalog.DescriptorKey(tenantTbl.ID))],
+				string(catalog.DescriptorKey(sharedTbl.ID)): string(sharedDesc),
+			}},
+			shardmap.GlobalID: {Tables: map[string]string{}},
+			"shard_1":         {Tables: map[string]string{}},
+		}
+		for _, id := range []string{right, wrong} {
+			if _, ok := m[id]; !ok {
+				m[id] = Model{Tables: map[string]string{}}
+			}
+		}
+		return m
+	}
+	honest := base()
+	honest[shardmap.GlobalID].Tables[string(globalPart)] = "p"
+	honest[shardmap.GlobalID].Tables[string(globalWM)] = "w"
+	honest[right].Tables[string(tenantPart)] = "p"
+	honest[wrong].Tables[string(tenantPart)] = "p"
+	honest[right].Tables[string(tenantWM)] = "w"
+	honest[right].Tables[string(tenantMark)] = "m"
+	if vs := CheckShardPlacement(honest, nil); len(vs) > 0 {
+		t.Fatalf("CheckShardPlacement reported %v on honest placement, want none", vs)
+	}
+	if _, vs := mergeShardLayers(honest); len(vs) > 0 {
+		t.Fatalf("mergeShardLayers reported %v for the key of one .cpart file on two shards, want none", vs)
+	}
+	for _, tc := range []struct {
+		name  string
+		shard string
+		key   []byte
+		want  string
+	}{
+		{"a watermark of a table with no tenant column off the Global Shard", "shard_1", globalWM, "columnar_watermark"},
+		{"a watermark of a tenant on another shard", wrong, tenantWM, "columnar_watermark"},
+		{"a mark of a tenant on another shard", wrong, tenantMark, "columnar_mark"},
+		{"a mark on Meta", shardmap.MetaID, tenantMark, "columnar_mark"},
+		{"a watermark of a SHARED table", shardmap.GlobalID, sharedWM, "SHARED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layers := base()
+			layers[tc.shard] = Model{Tables: maps.Clone(layers[tc.shard].Tables)}
+			layers[tc.shard].Tables[string(tc.key)] = "x"
+			vs := CheckShardPlacement(layers, nil)
+			if !slices.ContainsFunc(vs, func(v Violation) bool { return v.Invariant == "SH-1" && strings.Contains(v.Message, tc.want) }) {
+				t.Errorf("CheckShardPlacement reported %v, want SH-1 mentioning %q", vs, tc.want)
+			}
+		})
+	}
+
+	orphan := Model{Tables: maps.Clone(merged.Tables)}
+	orphanWM, err := keyspace.ColumnarWatermarkKey(uint64(globalTbl.ID)+2000, keyspace.NoTenant())
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan.Tables[string(orphanWM)] = "w"
+	orphan.Tables[string(globalPart)] = "p"
+	vs := ruleViolations(orphan)
+	if len(vs) != 1 || !strings.Contains(vs[0].Message, "columnar_watermark") {
+		t.Errorf("the checks of the state reported %v, want one violation of the watermark of a table with no descriptor", vs)
+	}
+}
+
+// TestMergeShardLayersSkipsTheProjectionOfADroppedTable merges a Data Shard
+// that holds the keys of the projection of a table whose drop committed on
+// meta and has not synced to the shard: the merged state has none of them,
+// and it keeps the keys of the projection of a table that meta has.
+func TestMergeShardLayersSkipsTheProjectionOfADroppedTable(t *testing.T) {
+	const dropped, kept = catalog.ObjectID(300), catalog.ObjectID(301)
+	projection := func(id catalog.ObjectID) []string {
+		t.Helper()
+		var hash [32]byte
+		hash[0] = byte(id)
+		wm, err := keyspace.ColumnarWatermarkKey(uint64(id), keyspace.NoTenant())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mark, err := keyspace.ColumnarMarkKey(uint64(id), keyspace.NoTenant(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []string{string(keyspace.ColumnarPartKey(uint64(id), hash)), string(wm), string(mark)}
+	}
+	data := map[string]string{
+		string(catalog.DescriptorKey(dropped)): "d",
+		string(catalog.DescriptorKey(kept)):    "k",
+	}
+	for _, id := range []catalog.ObjectID{dropped, kept} {
+		for _, k := range projection(id) {
+			data[k] = "v"
+		}
+	}
+	merged, vs := mergeShardLayers(map[string]Model{
+		shardmap.MetaID: {Tables: map[string]string{string(catalog.DescriptorKey(kept)): "k"}},
+		"shard_1":       {Tables: data},
+	})
+	if len(vs) != 0 {
+		t.Fatalf("mergeShardLayers reported %v, want none", vs)
+	}
+	for _, k := range projection(dropped) {
+		if _, ok := merged.Tables[k]; ok {
+			t.Errorf("the merged state has the key %x of the projection of the dropped table", k)
+		}
+	}
+	for _, k := range projection(kept) {
+		if _, ok := merged.Tables[k]; !ok {
+			t.Errorf("the merged state has no key %x of the projection of the table on meta", k)
+		}
+	}
+}

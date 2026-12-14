@@ -150,6 +150,16 @@ func ruleViolations(m Model) []Violation {
 			} else if streams[catalog.ObjectID(id)] == nil {
 				vs = append(vs, stateViolation("the state has stream_end key %x of the stream %d, which has no descriptor", kb, id))
 			}
+		case isColumnarKey(kb):
+			kind, id, ok := keyspace.GroupID(kb)
+			switch {
+			case !ok:
+				vs = append(vs, stateViolation("the key %x of the projection of a table does not decode", kb))
+			case tables[catalog.ObjectID(id)] == nil:
+				vs = append(vs, stateViolation("the state has %s key %x of the table %d, which has no descriptor", kind.Name(), kb, id))
+			case tables[catalog.ObjectID(id)].Shared:
+				vs = append(vs, stateViolation("the state has %s key %x of the SHARED table %d, which has no projection", kind.Name(), kb, id))
+			}
 		}
 	}
 	type streamSeqKey struct {
@@ -690,6 +700,10 @@ func decodeState(m Model) (decodedState, []Violation) {
 			// checks of the Streams and of the Consumers follow them through
 			// the entries.
 			continue
+		case isColumnarKey(k):
+			// The keys of the projection of the tables are local to each
+			// replica: each seals and rewrites on its own time.
+			continue
 		case bytes.HasPrefix(k, keys.IdCounter.Tag()), isEntryKey(k),
 			bytes.HasPrefix(k, keys.RowIdMap.Tag()), bytes.HasPrefix(k, keys.RowIdCounter.Tag()),
 			bytes.HasPrefix(k, keys.AutoIncrement.Tag()):
@@ -896,4 +910,10 @@ func canonicalStreamEvent(ev logentry.StreamEvent) string {
 	b.WriteString("|p=")
 	b.WriteString(hex.EncodeToString(ev.Payload))
 	return b.String()
+}
+
+// isColumnarKey reports whether key is a key of the projection of a table:
+// of the kind columnar_part, columnar_watermark, or columnar_mark.
+func isColumnarKey(key []byte) bool {
+	return bytes.HasPrefix(key, keys.ColumnarPart.Tag()) || bytes.HasPrefix(key, keys.ColumnarWatermark.Tag()) || bytes.HasPrefix(key, keys.ColumnarMark.Tag())
 }

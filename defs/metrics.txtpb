@@ -552,4 +552,47 @@ metrics {
   description: "The number of the files of the state of the storage engine. `kind` is `data` or `value`"
   nodes: METRIC_NODES_ALL
 }
+metrics {
+  name: "osmia_columnar_size_bytes"
+  type: METRIC_TYPE_GAUGE
+  description: "The bytes of all the `.cpart` files of the Columnar Store on the node"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_columnar_parts"
+  type: METRIC_TYPE_GAUGE
+  description: "The number of the live `.cpart` files of the Columnar Store on the node"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_columnar_pinned_bytes"
+  type: METRIC_TYPE_GAUGE
+  description: "The bytes of the `.cpart` files that only views of older states, and steps that run, keep on the disk"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_columnar_cache_bytes"
+  type: METRIC_TYPE_GAUGE
+  description: "The memory of the chunk cache of the Columnar Store"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_columnar_step_bytes_total"
+  type: METRIC_TYPE_COUNTER
+  labels: "kind"
+  description: "The bytes of the `.cpart` files that the steps of the Columnar Store wrote. `kind` is the kind of the step: `seal` or `rewrite`"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_columnar_deleted_data_parts"
+  type: METRIC_TYPE_GAUGE
+  description: "The number of the `.cpart` files that hold rows that a purge or a truncate deleted, and that wait for their rewrite"
+  nodes: METRIC_NODES_ALL
+}
+metrics {
+  name: "osmia_columnar_deleted_data_oldest_age_seconds"
+  type: METRIC_TYPE_GAUGE
+  description: "The age of the oldest purge or truncate whose rows a `.cpart` file still holds, or 0 when no file holds such rows"
+  nodes: METRIC_NODES_ALL
+}
 retired: "osmia_deleted_ranges_waiting"

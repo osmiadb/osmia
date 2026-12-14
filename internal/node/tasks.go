@@ -27,6 +27,8 @@ import (
 //     one request each, as streams.go says.
 //   - Each Consumer with workers has a dispatcher (Autonomous), which runs
 //     one request of deliveries each, as consumers.go says.
+//   - The steps of the Columnar Store (Maintenance) seal or rewrite the
+//     .cpart files of one table of one shard each, as columnar.go says.
 //
 // startNode registers the checkpoint by time, Lead the tasks that need the
 // leader and a stage for each shard that watches its leadership, and the

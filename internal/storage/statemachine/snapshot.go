@@ -7,6 +7,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"path"
 	"path/filepath"
 	"slices"
@@ -15,15 +16,17 @@ import (
 
 	"github.com/osmiadb/osmia/internal/environment/diskerr"
 	"github.com/osmiadb/osmia/internal/environment/vfs"
+	"github.com/osmiadb/osmia/internal/format/colpart"
 	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/storage/columnar"
 	"github.com/osmiadb/osmia/internal/storage/kv"
 	"github.com/osmiadb/osmia/internal/storage/stream"
 	"github.com/osmiadb/osmia/internal/testkit/testport"
 )
 
-// A snapshot is the durable state of the two layers at one LSN, as a set of
-// files: the files of the directory of each layer, with their paths under
-// kv/ and streams/.
+// A snapshot is the durable state of the three layers at one LSN, as a set
+// of files: the files of the directory of each layer, with their paths under
+// kv/, streams/, and columnar/.
 //
 // TakeSnapshot makes a checkpoint, so that the durable state is at the LSN
 // that the Machine applied, and then holds the files of that state on the
@@ -32,19 +35,21 @@ import (
 // manifest, whose file the next flush replaces. The Stream layer holds the
 // segment files of the events that are not deleted, and their sizes then:
 // the Appends after the snapshot make the last segment of a stream longer,
-// and a read of the snapshot stops at the size. TakeSnapshot reads each file
+// and a read of the snapshot stops at the size. The Columnar Store holds the
+// .cpart files that the durable state names. TakeSnapshot reads each file
 // once, to give its CRC-32C.
 //
 // InstallSnapshot copies the files of a snapshot to the directories
-// .incoming.kv and .incoming.streams, next to the layers, in steps of
-// snapshotChunk bytes, checks the size and the CRC-32C of each file, and
-// syncs each file and each directory. It opens the copied layers once to
-// check that they hold a whole state at the LSN of the snapshot. Until then
+// .incoming.kv, .incoming.streams, and .incoming.columnar, next to the
+// layers, in steps of snapshotChunk bytes, checks the size and the CRC-32C
+// of each file, and syncs each file and each directory. It opens the copied
+// layers once to check that they hold a whole state at the LSN of the
+// snapshot, with each .cpart file that it names. Until then
 // the Machine runs on, and a failure removes the copies. Then the install
-// waits until every View is closed, closes the layers, and writes and syncs
-// the file .installing: from that point a crash finishes the install. It
-// renames each layer to .retiring.kv or .retiring.streams, and each copy to
-// the name of its layer. Each rename stays in the directory of the Machine,
+// makes each step of the Columnar Store stale, waits until every View is
+// closed, closes the layers, and writes and syncs the file .installing: from
+// that point a crash finishes the install. It renames each layer to its
+// retiring name, and each copy to the name of its layer. Each rename stays in the directory of the Machine,
 // so a sync of that directory makes the old and the new name durable at
 // once. It removes .installing, and then the old layers. Open finishes an
 // install that .installing names in the same steps, and removes the copies
@@ -64,7 +69,7 @@ const (
 
 // layerDirs are the directories of the layers, in the order in which an
 // install replaces them.
-var layerDirs = []string{tablesDir, streamsDir}
+var layerDirs = []string{tablesDir, streamsDir, columnarDir}
 
 // crcTable is the table of CRC-32C.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -104,6 +109,7 @@ type Snapshot struct {
 	files  []SnapshotFile
 	tables *kv.DurableCopy
 	hold   *stream.Hold
+	cols   colpart.Snapshot
 	views  *Views
 	// sources holds where each file of files is.
 	sources map[string]snapshotSource
@@ -216,6 +222,7 @@ func (s *Snapshot) Close() error {
 	s.closed = true
 	s.mu.Unlock()
 	err := s.tables.Release()
+	s.cols.Close()
 	return errors.Join(err, s.views.release(func() {
 		s.views.forget(s)
 		s.hold.Release()
@@ -235,35 +242,60 @@ func (m *Machine) TakeSnapshot() (*Snapshot, error) {
 	if m.closed {
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, ErrClosed)
 	}
+	// No step of the Columnar Store installs between the checkpoint and
+	// the hold of the files, so the durable state names the files that
+	// the Store holds.
+	m.col.mu.Lock()
 	if err := m.Checkpoint(); err != nil {
+		m.col.mu.Unlock()
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 	}
-	s, err := m.takeSnapshot()
+	tables, err := m.tables.HoldDurable()
+	if err != nil {
+		m.col.mu.Unlock()
+		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
+	}
+	cols, files := m.col.store.Snapshot(), m.col.files()
+	m.col.mu.Unlock()
+	s, err := m.takeSnapshot(tables, cols, files)
 	if err != nil {
 		return nil, fmt.Errorf("take a snapshot at LSN %d: %w", m.applied, err)
 	}
 	return s, nil
 }
 
-// takeSnapshot holds the files of the durable state, which is at the LSN
-// that m applied, and reads them to compute their checksums.
-func (m *Machine) takeSnapshot() (_ *Snapshot, err error) {
-	tables, err := m.tables.HoldDurable()
-	if err != nil {
-		return nil, err
+// files returns the name and the size of each live .cpart file. The caller
+// holds mu.
+func (c *colState) files() []SnapshotFile {
+	var out []SnapshotFile
+	for _, id := range slices.Sorted(maps.Keys(c.tables)) {
+		t := c.tables[id]
+		for _, h := range sortedHashes(t.parts) {
+			out = append(out, SnapshotFile{Path: fmt.Sprintf("%x.cpart", h), Size: int64(t.parts[h].meta.GetSizeBytes())})
+		}
 	}
+	return out
+}
+
+// takeSnapshot holds the files of the durable state, which is at the LSN
+// that m applied, with the hold tables of the Table / State layer, the hold
+// cols of the Columnar Store, and the .cpart files that the state names,
+// and reads them to compute their checksums.
+func (m *Machine) takeSnapshot(tables *kv.DurableCopy, cols colpart.Snapshot, files []SnapshotFile) (_ *Snapshot, err error) {
 	r, err := decodeRecord(tables.Applied)
 	if err == nil && r.lsn != m.applied {
 		err = fmt.Errorf("the durable state of the table / state layer is at LSN %d after a checkpoint at LSN %d", r.lsn, m.applied)
 	}
 	if err != nil {
+		cols.Close()
 		return nil, errors.Join(err, tables.Release())
 	}
 	hold, held, err := m.streams.Load().Hold(m.applied)
 	if err != nil {
+		cols.Close()
 		return nil, errors.Join(err, tables.Release())
 	}
-	s := &Snapshot{fsys: m.fsys, lsn: m.applied, tables: tables, hold: hold, views: m.views, sources: map[string]snapshotSource{}}
+	s := &Snapshot{fsys: m.fsys, lsn: m.applied, tables: tables, hold: hold, cols: cols, views: m.views, sources: map[string]snapshotSource{}}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, s.Close())
@@ -279,6 +311,9 @@ func (m *Machine) takeSnapshot() (_ *Snapshot, err error) {
 	}
 	for i := range held {
 		add(path.Join(streamsDir, held[i].Path), snapshotSource{held: &held[i], size: held[i].Size})
+	}
+	for _, f := range files {
+		add(path.Join(columnarDir, f.Path), snapshotSource{path: filepath.Join(m.dir, columnarDir, f.Path), size: f.Size})
 	}
 	slices.SortFunc(s.files, func(a, b SnapshotFile) int { return strings.Compare(a.Path, b.Path) })
 	commitStage(StageSnapshotHeld)
@@ -359,10 +394,18 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		return errors.Join(err, removeStaged(m.fsys, m.dir))
 	}
 	m.views.endSnapshots()
-	m.views.drain()
+	m.views.drain(func() {
+		m.col.mu.Lock()
+		m.col.gen++
+		m.col.mu.Unlock()
+	})
 	err := m.tables.Close()
 	err = errors.Join(err, m.streams.Load().Close())
 	m.streams.Store(nil)
+	m.col.mu.Lock()
+	m.col.drop()
+	err = errors.Join(err, m.col.store.Close())
+	m.col.mu.Unlock()
 	if err == nil {
 		err = m.swap()
 	}
@@ -370,10 +413,12 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		m.fail(err)
 		return err
 	}
+	m.col.mu.Lock()
 	tables, streams, r, err := m.openLayers()
+	m.col.mu.Unlock()
 	if err == nil && r.lsn != src.LSN() {
 		err = fmt.Errorf("the installed table / state layer is at LSN %d, and the snapshot names LSN %d", r.lsn, src.LSN())
-		err = errors.Join(err, tables.Close(), streams.Close())
+		err = errors.Join(err, tables.Close(), streams.Close(), m.col.store.Close())
 	}
 	if err != nil {
 		m.fail(err)
@@ -386,7 +431,7 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 	m.streams.Store(streams)
 	var hookErr error
 	if beforePublish != nil {
-		m.views.open(tables, streams, r.lsn)
+		m.views.open(tables, streams, m.col.store, r.lsn)
 		v, err := m.views.heldView(r.lsn)
 		if err == nil {
 			err = beforePublish(v)
@@ -394,7 +439,7 @@ func (m *Machine) installSnapshot(src SnapshotSource, beforePublish func(*View) 
 		}
 		hookErr = err
 	}
-	m.views.start(tables, streams, r.lsn, r.leaderTime, r.catalog)
+	m.views.start(tables, streams, m.col.store, r.lsn, r.leaderTime, r.catalog)
 	return hookErr
 }
 
@@ -463,14 +508,14 @@ func splitSnapshotPath(p string) (layer, rest string, err error) {
 	want := 0
 	if len(parts) > 0 {
 		switch parts[0] {
-		case tablesDir:
+		case tablesDir, columnarDir:
 			want = 2
 		case streamsDir:
 			want = 3
 		}
 	}
 	if want == 0 || len(parts) != want || slices.ContainsFunc(parts, func(s string) bool { return s == "" || s == "." || s == ".." || strings.Contains(s, `\`) }) {
-		return "", "", fmt.Errorf("the path %q of a file of the snapshot is not a file of the directory %s or of a stream of the directory %s", p, tablesDir, streamsDir)
+		return "", "", fmt.Errorf("the path %q of a file of the snapshot is not a file of the directory %s or %s, or of a stream of the directory %s", p, tablesDir, columnarDir, streamsDir)
 	}
 	return parts[0], strings.Join(parts[1:], "/"), nil
 }
@@ -534,8 +579,21 @@ func (m *Machine) checkStaged(lsn logentry.LSN) error {
 		return fmt.Errorf("open the copy of the table / state layer: %w", err)
 	}
 	r, err := readRoot(tables)
+	var live []columnar.LivePart
+	if err == nil {
+		live, err = liveParts(tables)
+	}
 	if err = errors.Join(err, tables.Close()); err != nil {
 		return fmt.Errorf("read the root of the copy of the table / state layer: %w", err)
+	}
+	co := m.colOpts
+	co.OnCorrupt, co.OnFatalIO = nil, nil
+	cols, err := columnar.Open(m.fsys, filepath.Join(m.dir, incomingPrefix+columnarDir), live, co)
+	if err != nil {
+		return fmt.Errorf("open the copy of the columnar store: %w", err)
+	}
+	if err := cols.Close(); err != nil {
+		return fmt.Errorf("close the copy of the columnar store: %w", err)
 	}
 	if r.lsn != lsn {
 		return fmt.Errorf("the copy of the table / state layer is at LSN %d, and the snapshot names LSN %d", r.lsn, lsn)

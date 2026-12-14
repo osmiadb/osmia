@@ -108,7 +108,7 @@ func checkOnlyLayers(t *testing.T, fsys vfs.FS) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if want := []string{"kv", "streams"}; !slices.Equal(names, want) {
+	if want := []string{"columnar", "kv", "streams"}; !slices.Equal(names, want) {
 		t.Errorf("the directory of the Machine holds %v, want %v", names, want)
 	}
 }

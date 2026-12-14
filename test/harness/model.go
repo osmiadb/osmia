@@ -212,6 +212,9 @@ func CheckModel(commits []Commit, state State, layers Model) []Violation {
 		w, inModel := want.Tables[k]
 		g, inLayer := layers.Tables[k]
 		switch {
+		case isColumnarKey([]byte(k)):
+			// The State Machine of each replica writes the keys of the
+			// projection of its tables on its own, with no entry.
 		case !inLayer:
 			add("the table / state layer has no value at key %q, and the committed entries up to LSN %d put one there", k, state.LSN)
 		case !inModel:

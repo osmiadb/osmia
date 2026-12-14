@@ -15,8 +15,8 @@ import (
 )
 
 // stopBackground stops the runs of the Journals of n, and closes the
-// checkpoint by time, as Close does before its checkpoint, so that only the
-// test calls the State Machines.
+// checkpoint by time and the steps of the Columnar Store, as Close does
+// before its checkpoint, so that only the test calls the State Machines.
 func stopBackground(t *testing.T, n *Node) {
 	t.Helper()
 	for _, sh := range n.shards {
@@ -24,7 +24,7 @@ func stopBackground(t *testing.T, n *Node) {
 			t.Fatalf("the journal of shard %q stopped with %v, want %v", sh.id, err, context.Canceled)
 		}
 	}
-	if err := closeTask("checkpoint by time", n.checkpointTask); err != nil {
+	if err := errors.Join(closeTask("checkpoint by time", n.checkpointTask), n.closeColumnar()); err != nil {
 		t.Fatal(err)
 	}
 }

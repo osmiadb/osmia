@@ -270,7 +270,7 @@ func TestCloseMakesACheckpoint(t *testing.T) {
 
 // checkFiles fails the test when the data directory dir holds another file
 // than the segments and the lock of the WAL, and the directories of the KV
-// Store and the Stream Store.
+// Store, the Stream Store, and the Columnar Store.
 func checkFiles(t *testing.T, dir string) {
 	t.Helper()
 	wal, err := os.ReadDir(filepath.Join(dir, WALDir))
@@ -291,7 +291,7 @@ func checkFiles(t *testing.T, dir string) {
 		for _, e := range state {
 			names = append(names, e.Name())
 		}
-		if want := []string{"kv", "streams"}; !slices.Equal(names, want) {
+		if want := []string{"columnar", "kv", "streams"}; !slices.Equal(names, want) {
 			t.Errorf("shard %q directory holds %v, want %v", id, names, want)
 		}
 	}

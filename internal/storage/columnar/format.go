@@ -261,6 +261,18 @@ func appendRowGroup(b []byte, rg *rowGroupMeta) []byte {
 	return b
 }
 
+// rowGroupDirSize returns the bytes of the directory entry of rg.
+func rowGroupDirSize(rg *rowGroupMeta) int {
+	n := 8 + len(rg.chunks)*chunkRefSize
+	for _, s := range rg.spans {
+		n += spanFixed + len(s.EncTenant)
+	}
+	for _, z := range rg.zones {
+		n += zoneFixed + len(z.Min) + len(z.Max)
+	}
+	return n
+}
+
 // dirReader reads the parts of a directory, and fails at its end.
 type dirReader struct {
 	b   []byte

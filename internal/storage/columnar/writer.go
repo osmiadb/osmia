@@ -88,36 +88,42 @@ type colBuilder struct {
 
 // writer writes rows into .cpart files of one table. It starts a new file at
 // a tenant when the file has its target bytes, or at a Row Group when one
-// tenant has the target bytes in the file.
+// tenant has the target bytes in the file. The bytes of a file count its
+// directory and its footer, so that a file of many small tenants, whose
+// directory names each tenant, ends near its target too.
 type writer struct {
 	s      *Store
 	h      header
 	target int64
 
 	// The file that the writer fills, or nil.
-	f    vfs.File
-	tmp  string
-	sum  hash.Hash
-	off  int64
-	rgs  []rowGroupMeta
-	info PartInfo
-	// tenantAt is the position in the file of the first Row Group that
+	f   vfs.File
+	tmp string
+	sum hash.Hash
+	off int64
+	// dirBytes is the bytes of the directory entries of rgs.
+	dirBytes int64
+	rgs      []rowGroupMeta
+	info     PartInfo
+	// tenantAt is the size of the file before the first Row Group that
 	// holds only rows of the tenant of the last row, or -1 while the Row
 	// Group that the writer fills holds rows of other tenants.
 	tenantAt int64
 
 	// The Row Group that the writer fills.
-	rows   int
-	rowIDs block
-	pks    block
-	kv     block
-	cols   []colBuilder
-	spans  []colpart.TenantSpan
-	last   Row
-	has    bool
-	out    []PartInfo
-	buf    []byte
-	rawBuf []byte
+	rows int
+	// spanBytes is the bytes of the tenants of spans in the directory.
+	spanBytes int64
+	rowIDs    block
+	pks       block
+	kv        block
+	cols      []colBuilder
+	spans     []colpart.TenantSpan
+	last      Row
+	has       bool
+	out       []PartInfo
+	buf       []byte
+	rawBuf    []byte
 }
 
 // newWriter returns a writer of the table tableID with the columns cols, in
@@ -143,6 +149,7 @@ func newWriter(s *Store, tableID uint64, cols []Column) (*writer, error) {
 func (w *writer) resetRowGroup() {
 	w.rows = 0
 	w.spans = w.spans[:0]
+	w.spanBytes = 0
 	resetBlock(&w.rowIDs, codecRowID, 0)
 	resetBlock(&w.pks, codecPK, 0)
 	resetBlock(&w.kv, codecKVBytes, 0)
@@ -178,7 +185,7 @@ func (w *writer) add(r *Row) error {
 			return fmt.Errorf("%w: the row with the Row ID %d does not follow the row with the Row ID %d", errWriterUse, r.RowID, w.last.RowID)
 		}
 	}
-	if newTenant && w.f != nil && w.off >= w.target {
+	if newTenant && w.f != nil && w.size() >= w.target {
 		if err := w.flush(); err != nil {
 			return err
 		}
@@ -194,7 +201,7 @@ func (w *writer) add(r *Row) error {
 	if newTenant {
 		// The bytes of a tenant count from the first Row Group that holds
 		// only its rows.
-		w.tenantAt = w.off
+		w.tenantAt = w.size()
 		if w.rows > 0 {
 			w.tenantAt = -1
 		}
@@ -210,8 +217,8 @@ func (w *writer) add(r *Row) error {
 			return err
 		}
 		if w.tenantAt < 0 {
-			w.tenantAt = w.off
-		} else if w.off-w.tenantAt >= w.target {
+			w.tenantAt = w.size()
+		} else if w.size()-w.tenantAt >= w.target {
 			return w.finish()
 		}
 	}
@@ -222,6 +229,7 @@ func (w *writer) add(r *Row) error {
 func (w *writer) addRow(r *Row, newTenant bool) error {
 	if newTenant || len(w.spans) == 0 {
 		w.spans = append(w.spans, colpart.TenantSpan{EncTenant: bytes.Clone(r.EncTenant), StartRow: uint32(w.rows), MinRowID: r.RowID})
+		w.spanBytes += int64(spanFixed + len(r.EncTenant))
 	}
 	s := &w.spans[len(w.spans)-1]
 	s.RowCount++
@@ -298,7 +306,7 @@ func (w *writer) start() error {
 	if err != nil {
 		return w.s.fatal(fmt.Errorf("create the .cpart file %s: %w", w.tmp, diskerr.WriteFailed(err)))
 	}
-	w.f, w.sum, w.off, w.rgs, w.tenantAt = f, sha256.New(), 0, nil, 0
+	w.f, w.sum, w.off, w.dirBytes, w.rgs, w.tenantAt = f, sha256.New(), 0, 0, nil, 0
 	w.info = PartInfo{}
 	return w.write(appendHeader(w.buf[:0], &w.h))
 }
@@ -345,6 +353,7 @@ func (w *writer) flush() error {
 		return err
 	}
 	w.rgs = append(w.rgs, rg)
+	w.dirBytes += int64(rowGroupDirSize(&rg))
 	if len(w.rgs) == 1 {
 		w.info.MinTenant = rg.spans[0].EncTenant
 		w.info.MinRowID = rg.spans[0].MinRowID
@@ -361,6 +370,18 @@ func (w *writer) flush() error {
 	w.info.RowCount += uint64(w.rows)
 	w.resetRowGroup()
 	return nil
+}
+
+// size returns the bytes of the file when it ends now, less the chunks and
+// the bounds of the ZoneMaps of the Row Group that the writer fills: the
+// chunks that it wrote, the directory with the entry of that Row Group, and
+// the footer.
+func (w *writer) size() int64 {
+	n := w.off + w.dirBytes + 4 + footerSize
+	if w.rows > 0 {
+		n += 8 + w.spanBytes + int64(sysChunks+len(w.cols))*chunkRefSize + int64(len(w.cols))*zoneFixed
+	}
+	return n
 }
 
 // finish writes the directory and the footer of the file, syncs it, and

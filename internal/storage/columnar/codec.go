@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -130,8 +131,9 @@ type block struct {
 	// strData holds the bytes of strs.
 	strData []byte
 
-	// dict and order are memory that a decode of strings uses.
+	// dict, ends, and order are memory that a decode of strings uses.
 	dict  []strRef
+	ends  []uint32
 	order []uint16
 }
 
@@ -153,7 +155,7 @@ func (b *block) memSize() int64 {
 	n := int64(blockOverhead)
 	n += int64(cap(b.bools)) + 8*int64(cap(b.i64)+cap(b.u64)+cap(b.f64))
 	n += 16 * int64(cap(b.dec)+cap(b.b16))
-	n += 8*int64(cap(b.strs)+cap(b.dict)) + int64(cap(b.strData)) + 2*int64(cap(b.order))
+	n += 8*int64(cap(b.strs)+cap(b.dict)) + int64(cap(b.strData)) + 4*int64(cap(b.ends)) + 2*int64(cap(b.order))
 	return n
 }
 
@@ -566,7 +568,9 @@ func decodeStrings(b []byte, n, rows int, c codec, dst *block) error {
 
 // decodePlain reads n strPlain strings from b, which starts with the mode.
 // distinct says that the encoder would choose strDict when fewer than half of
-// the strings are distinct.
+// the strings are distinct. It checks the lengths, and the number of the
+// distinct strings, before it grows a slice by rows: the check uses memory
+// of a few bytes for each string, and each string has a byte of b.
 func decodePlain(b []byte, n, rows int, limit uint64, distinct bool, dst *block) error {
 	if len(b)-1 < n {
 		return fmt.Errorf("the lengths of %d strings end early", n)
@@ -584,23 +588,41 @@ func decodePlain(b []byte, n, rows int, limit uint64, distinct bool, dst *block)
 	if total != uint64(len(b)-pos) {
 		return fmt.Errorf("the %d strings have %d bytes, and their lengths sum to %d", n, len(b)-pos, total)
 	}
-	dst.strs = grow(dst.strs, rows)
 	data := uint32(pos)
+	if distinct && n > 0 {
+		// ends holds the end of each string in b, so the string i is
+		// b[ends[i-1]:ends[i]], with ends[-1] at data.
+		dst.ends = grow(dst.ends, n)
+		end, at := data, 1
+		for i := range n {
+			l, m, _ := readLength(b[at:], limit)
+			at += m
+			end += uint32(l)
+			dst.ends[i] = end
+		}
+		ends := dst.ends
+		str := func(i uint16) []byte {
+			start := data
+			if i > 0 {
+				start = ends[i-1]
+			}
+			return b[start:ends[i]]
+		}
+		dst.order = grow(dst.order, n)
+		for i := range dst.order {
+			dst.order[i] = uint16(i)
+		}
+		if d := countDistinct(dst.order, str); 2*d < n {
+			return fmt.Errorf("the %d strings have %d distinct values, which strDict holds", n, d)
+		}
+	}
+	dst.strs = grow(dst.strs, rows)
 	pos = 1
 	for i := range n {
 		l, m, _ := readLength(b[pos:], limit)
 		pos += m
 		dst.strs[i] = strRef{off: data, len: uint32(l)}
 		data += uint32(l)
-	}
-	if distinct && n > 0 {
-		dst.order = grow(dst.order, n)
-		for i := range dst.order {
-			dst.order[i] = uint16(i)
-		}
-		if d := countDistinct(dst.order, func(i uint16) []byte { return dst.str(int(i)) }); 2*d < n {
-			return fmt.Errorf("the %d strings have %d distinct values, which strDict holds", n, d)
-		}
 	}
 	return nil
 }
@@ -757,7 +779,7 @@ func (c *codecs) decoder() *zstd.Decoder {
 	d, err := zstd.NewReader(nil,
 		zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderMaxMemory(chunkRawMax),
-		zstd.WithDecodeAllCapLimit(true),
+		zstd.WithDecoderMaxWindow(zstdWindowMax),
 		zstd.WithDecoderLowmem(true))
 	if err != nil {
 		panic(fmt.Sprintf("columnar: make a zstd decoder: %v", err))
@@ -783,10 +805,19 @@ func (c *codecs) compress(dst, raw []byte) []byte {
 // zstdBlockMax is the largest decompressed size of a zstd block.
 const zstdBlockMax = 1 << 17
 
-// decompress returns the n raw bytes of the zstd frame src. It checks the
-// frame header and the sizes of the blocks before it allocates the n bytes,
-// so that a few damaged bytes that name a large n fail without the memory of
-// n bytes. It fails when the frame holds another number of bytes.
+// zstdWindowMax is the largest window of a frame that decompress reads: the
+// window of a frame header without the content size that holds a chunk of
+// chunkRawMax bytes.
+const zstdWindowMax = 1 << 26
+
+// decompress returns the n raw bytes of the zstd frame src. It fails when
+// the frame holds another number of bytes. It checks the frame header and
+// the sizes of the blocks first. Then it grows the output by the bytes that
+// the blocks give, and never by n, so that a few damaged bytes that name a
+// large n, or blocks that give fewer bytes than their sizes allow, fail
+// without the memory of n bytes. The decoder grows its output to the content
+// size that a frame header names, so decompress gives it the blocks of src
+// after a header with no content size.
 func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 	if n < 0 || n > chunkRawMax {
 		return nil, fmt.Errorf("a column chunk has %d raw bytes, outside 0 to %d", n, chunkRawMax)
@@ -799,6 +830,7 @@ func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 	if h.Skippable || h.DictionaryID != 0 || (h.HasFCS && h.FrameContentSize != uint64(n)) {
 		return nil, fmt.Errorf("the zstd frame of a column chunk does not name %d raw bytes", n)
 	}
+	blocks := rem
 	var maxOut uint64
 	for {
 		if len(rem) < 3 {
@@ -836,9 +868,13 @@ func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 	if len(rem) != trail || maxOut < uint64(n) {
 		return nil, fmt.Errorf("the zstd frame of a column chunk does not hold %d raw bytes", n)
 	}
+	frame := make([]byte, 0, 6+len(blocks))
+	frame = append(appendSizelessHeader(frame, &h, src, n), blocks...)
 	d := c.decoder()
 	defer c.releaseDecoder(d)
-	out, err := d.DecodeAll(src, make([]byte, 0, n))
+	// The output starts with room for a few bytes of each byte of src, and
+	// grows past that only by the bytes that the blocks give.
+	out, err := d.DecodeAll(frame, make([]byte, 0, min(n, 4*len(src))))
 	if err != nil {
 		return nil, fmt.Errorf("decompress a column chunk of %d raw bytes: %w", n, err)
 	}
@@ -846,4 +882,22 @@ func (c *codecs) decompress(src []byte, n int) ([]byte, error) {
 		return nil, fmt.Errorf("a column chunk holds %d raw bytes, and its Row Group names %d", len(out), n)
 	}
 	return out, nil
+}
+
+// appendSizelessHeader appends to dst the header h of the zstd frame src of
+// n raw bytes, without the content size and without a dictionary. It keeps
+// the window and the checksum flag of src. The window of a single segment
+// frame is its content size, so its header gets the smallest window of at
+// least n bytes.
+func appendSizelessHeader(dst []byte, h *zstd.Header, src []byte, n int) []byte {
+	var fhd byte
+	if h.HasCheckSum {
+		fhd |= 1 << 2
+	}
+	window := src[5]
+	if h.SingleSegment {
+		// A window is 2^(10+e) bytes for the exponent e in its top 5 bits.
+		window = byte(max(0, bits.Len(uint(max(n, 1)-1))-10)) << 3
+	}
+	return append(append(dst, src[:4]...), fhd, window)
 }

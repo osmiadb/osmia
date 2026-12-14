@@ -86,14 +86,26 @@ func alpDecode(d int64, e, f uint8) float64 {
 // is the smallest by an estimate: the packed bits and the exceptions. A tie
 // goes to the lower e, and then to the lower f.
 func alpChoose(vs []float64) (e, f uint8) {
+	var samples [alpSamples]float64
 	k := min(len(vs), alpSamples)
+	for j := range k {
+		samples[j] = vs[alpSampleAt(j, len(vs))]
+	}
+	return alpChooseSamples(samples[:k])
+}
+
+// alpSampleAt returns the position of the sample j of n values.
+func alpSampleAt(j, n int) int { return j * n / min(n, alpSamples) }
+
+// alpChooseSamples returns the scale of alpChoose for its samples.
+func alpChooseSamples(samples []float64) (e, f uint8) {
 	best := -1
 	for ee := range uint8(alpMaxExp + 1) {
 		for ff := range ee + 1 {
 			lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
 			exceptions := 0
-			for j := range k {
-				d, ok := alpEncode(vs[j*len(vs)/k], ee, ff)
+			for _, v := range samples {
+				d, ok := alpEncode(v, ee, ff)
 				if !ok {
 					exceptions++
 					continue
@@ -104,7 +116,7 @@ func alpChoose(vs []float64) (e, f uint8) {
 			if lo <= hi {
 				width = int(widthOf(uint64(hi - lo)))
 			}
-			if size := k*width + exceptions*(64+16); best < 0 || size < best {
+			if size := len(samples)*width + exceptions*(64+16); best < 0 || size < best {
 				best, e, f = size, ee, ff
 			}
 		}
@@ -158,31 +170,39 @@ func appendFloats(b []byte, vs []float64) []byte {
 
 // decodeFloats reads n FLOAT64 values from b, which holds exactly their
 // encoding, into the start of out, and returns out with room for rows
-// values. It checks the structure of b before it grows out, and fails when b
-// is not the encoding that appendFloats gives for the values.
+// values. It fails when b is not the encoding that appendFloats gives for
+// the values. It checks all of b before it grows out, with memory that does
+// not depend on n: a first pass checks each value and keeps only the samples
+// of the choice of the scale, and a second pass fills out.
 func decodeFloats(b []byte, n, rows int, out []float64) ([]float64, error) {
 	if len(b) == 0 {
 		return out, errors.New("the FLOAT64 values have no mode")
 	}
 	mode, b := b[0], b[1:]
+	var samples [alpSamples]float64
+	k := min(n, alpSamples)
 	switch mode {
 	case alpRaw:
 		if len(b) != 8*n {
 			return out, fmt.Errorf("the raw FLOAT64 values of %d rows have %d bytes, want %d", n, len(b), 8*n)
 		}
-		out = grow(out, rows)
-		for i := range n {
-			out[i] = math.Float64frombits(binary.LittleEndian.Uint64(b[8*i:]))
+		at := func(i int) float64 { return math.Float64frombits(binary.LittleEndian.Uint64(b[8*i:])) }
+		for j := range k {
+			samples[j] = at(alpSampleAt(j, n))
 		}
-		e, f := alpChoose(out[:n])
+		e, f := alpChooseSamples(samples[:k])
 		exceptions := 0
-		for _, v := range out[:n] {
-			if _, ok := alpEncode(v, e, f); !ok {
+		for i := range n {
+			if _, ok := alpEncode(at(i), e, f); !ok {
 				exceptions++
 			}
 		}
 		if exceptions*alpExceptionShare <= n {
 			return out, fmt.Errorf("the raw FLOAT64 values of %d rows have %d exceptions, which the scaled encoding holds", n, exceptions)
+		}
+		out = grow(out, rows)
+		for i := range n {
+			out[i] = at(i)
 		}
 		return out, nil
 	case alpScaled:
@@ -226,30 +246,32 @@ func decodeFloats(b []byte, n, rows int, out []float64) ([]float64, error) {
 		}
 		prev = pos
 	}
-	out = grow(out, rows)
 	u := unpacker{b: packed, width: width}
-	next, lo, hi := 0, uint64(math.MaxUint64), uint64(0)
+	next, sample, lo, hi := 0, 0, uint64(math.MaxUint64), uint64(0)
 	for i := range n {
 		p := u.next()
+		var v float64
 		if next < count && int(binary.LittleEndian.Uint16(rest[10*next:])) == i {
-			v := math.Float64frombits(binary.LittleEndian.Uint64(rest[10*next+2:]))
+			v = math.Float64frombits(binary.LittleEndian.Uint64(rest[10*next+2:]))
 			next++
 			if _, ok := alpEncode(v, e, f); ok || p != 0 {
 				return out, fmt.Errorf("the scaled FLOAT64 value of the row %d is an exception that the scale holds", i)
 			}
-			out[i] = v
-			continue
+		} else {
+			d := base + int64(p)
+			if d <= -alpLimit || d >= alpLimit {
+				return out, fmt.Errorf("the scaled FLOAT64 value of the row %d has the integer %d, outside the scale", i, d)
+			}
+			v = alpDecode(d, e, f)
+			if got, ok := alpEncode(v, e, f); !ok || got != d {
+				return out, fmt.Errorf("the scaled FLOAT64 value of the row %d has the integer %d, which the encoder does not give", i, d)
+			}
+			lo, hi = min(lo, p), max(hi, p)
 		}
-		d := base + int64(p)
-		if d <= -alpLimit || d >= alpLimit {
-			return out, fmt.Errorf("the scaled FLOAT64 value of the row %d has the integer %d, outside the scale", i, d)
+		if sample < k && i == alpSampleAt(sample, n) {
+			samples[sample] = v
+			sample++
 		}
-		v := alpDecode(d, e, f)
-		if got, ok := alpEncode(v, e, f); !ok || got != d {
-			return out, fmt.Errorf("the scaled FLOAT64 value of the row %d has the integer %d, which the encoder does not give", i, d)
-		}
-		out[i] = v
-		lo, hi = min(lo, p), max(hi, p)
 	}
 	if lo > hi {
 		lo, hi = 0, 0
@@ -260,8 +282,20 @@ func decodeFloats(b []byte, n, rows int, out []float64) ([]float64, error) {
 	if lo != 0 || widthOf(hi) != width {
 		return out, fmt.Errorf("the scaled FLOAT64 values of %d rows have the base %d and %d bits, which are not the lowest", n, base, width)
 	}
-	if ce, cf := alpChoose(out[:n]); ce != e || cf != f {
+	if ce, cf := alpChooseSamples(samples[:k]); ce != e || cf != f {
 		return out, fmt.Errorf("the scaled FLOAT64 values of %d rows have the exponents %d and %d, and the encoder chooses %d and %d", n, e, f, ce, cf)
+	}
+	out = grow(out, rows)
+	u = unpacker{b: packed, width: width}
+	next = 0
+	for i := range n {
+		p := u.next()
+		if next < count && int(binary.LittleEndian.Uint16(rest[10*next:])) == i {
+			out[i] = math.Float64frombits(binary.LittleEndian.Uint64(rest[10*next+2:]))
+			next++
+			continue
+		}
+		out[i] = alpDecode(base+int64(p), e, f)
 	}
 	return out, nil
 }

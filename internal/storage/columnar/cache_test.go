@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math/rand/v2"
+	"sync"
 	"testing"
 
 	"github.com/osmiadb/osmia/internal/testkit/testworkers"
@@ -119,5 +120,41 @@ func TestTheCacheKeepsItsBoundUnderConcurrentUse(t *testing.T) {
 	total, n := held(c)
 	if c.Bytes() != total || total > capacity || n == 0 {
 		t.Errorf("after concurrent use the cache counts %d bytes and holds %d in %d chunks, with a capacity of %d", c.Bytes(), total, n, capacity)
+	}
+}
+
+// hold at most its capacity at each stop.
+func TestConcurrentPutsKeepTheBound(t *testing.T) {
+	const capacity = 64 << 10
+	const puts = 8
+	c := NewChunkCache(capacity)
+	var mu sync.Mutex
+	arrived := 0
+	var most, mostHeld int64
+	all := make(chan struct{})
+	c.afterPut = func() {
+		total, _ := held(c)
+		mu.Lock()
+		most, mostHeld = max(most, c.Bytes()), max(mostHeld, total)
+		arrived++
+		if arrived == puts {
+			close(all)
+		}
+		mu.Unlock()
+		<-all
+	}
+	err := testworkers.Start(puts, func(i int) error {
+		c.put(keyOf(byte(i), 0, 0), sizedBlock(capacity/4))
+		return nil
+	}).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if most > capacity || mostHeld > capacity {
+		t.Errorf("during %d puts of %d bytes the cache counted %d bytes and held %d, with a capacity of %d", puts, capacity/4, most, mostHeld, capacity)
+	}
+	total, n := held(c)
+	if c.Bytes() != total || n == 0 {
+		t.Errorf("after the puts the cache counts %d bytes and holds %d in %d chunks", c.Bytes(), total, n)
 	}
 }

@@ -17,9 +17,11 @@ const cacheShards = 16
 // ChunkCache holds decoded column chunks of .cpart files, up to a fixed
 // number of bytes. It is apart from the block cache of the KV Store, so a
 // scan of many chunks evicts only other chunks. It drops the chunks that
-// were used least recently, of all the shards. A chunk of more than a quarter of the capacity
-// is not kept, so that one large chunk does not empty the cache. Its methods
-// are safe for concurrent use: each shard has a lock of its own.
+// were used least recently, of all the shards. A chunk of more than a
+// quarter of the capacity is not kept, so that one large chunk does not
+// empty the cache. Its methods are safe for concurrent use: each shard has a
+// lock of its own. bytes counts each chunk before a shard lists it, so it
+// never passes the capacity.
 type ChunkCache struct {
 	capacity int64
 	bytes    atomic.Int64
@@ -27,6 +29,9 @@ type ChunkCache struct {
 	// least recently used chunk of all the shards.
 	clock  atomic.Uint64
 	shards [cacheShards]cacheShard
+	// afterPut, when it is not nil, runs at the end of each put of a chunk
+	// that the cache may keep. A test sets it to stop puts in turn.
+	afterPut func()
 }
 
 type cacheShard struct {
@@ -85,38 +90,71 @@ func (c *ChunkCache) get(k cacheKey) *block {
 }
 
 // put keeps the chunk b at k, unless it has more than a quarter of the
-// capacity. Then it drops the least recently used chunks until the cache
-// holds at most its capacity.
+// capacity. It first takes the bytes of b from the capacity, and drops the
+// least recently used chunks until they fit, so that the cache never holds
+// more than its capacity, also while other puts run. It does not keep b when
+// nothing is left to drop: the bytes that other puts took fill the cache.
 func (c *ChunkCache) put(k cacheKey, b *block) {
 	size := b.memSize()
 	if size > c.capacity/4 {
 		return
 	}
+	if c.afterPut != nil {
+		defer c.afterPut()
+	}
 	s := c.shard(k)
-	s.mu.Lock()
-	if e, ok := s.items[k]; ok {
-		s.order.MoveToFront(e)
-		e.Value.(*cacheItem).stamp = c.clock.Add(1)
-		s.mu.Unlock()
+	if s.touch(k, c.clock.Add(1)) || !c.reserve(size) {
 		return
 	}
-	e := s.order.PushFront(&cacheItem{key: k, blk: b, size: size, stamp: c.clock.Add(1)})
-	s.items[k] = e
-	c.bytes.Add(size)
-	s.mu.Unlock()
-	c.evict(e)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.items[k]; ok {
+		c.bytes.Add(-size)
+		return
+	}
+	s.items[k] = s.order.PushFront(&cacheItem{key: k, blk: b, size: size, stamp: c.clock.Add(1)})
 }
 
-// evict drops the least recently used chunks of all the shards until the
-// cache holds at most its capacity. It does not drop keep, the chunk that a
-// put just added.
-func (c *ChunkCache) evict(keep *list.Element) {
-	for c.bytes.Load() > c.capacity {
+// touch marks the chunk at k as used, and reports whether the shard has it.
+func (s *cacheShard) touch(k cacheKey, stamp uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.items[k]
+	if ok {
+		s.order.MoveToFront(e)
+		e.Value.(*cacheItem).stamp = stamp
+	}
+	return ok
+}
+
+// reserve takes size bytes from the capacity. It drops the least recently
+// used chunk of all the shards while they do not fit, and reports false when
+// no chunk is left to drop.
+func (c *ChunkCache) reserve(size int64) bool {
+	for {
+		held := c.bytes.Load()
+		if held+size <= c.capacity {
+			if c.bytes.CompareAndSwap(held, held+size) {
+				return true
+			}
+			continue
+		}
+		if !c.evictOne() {
+			return false
+		}
+	}
+}
+
+// evictOne drops the least recently used chunk of all the shards, and
+// reports false when the shards hold no chunk. It holds one lock of a shard
+// at a time.
+func (c *ChunkCache) evictOne() bool {
+	for {
 		victim, oldest := -1, uint64(0)
 		for i := range c.shards {
 			s := &c.shards[i]
 			s.mu.Lock()
-			if e := s.tail(keep); e != nil {
+			if e := s.order.Back(); e != nil {
 				if st := e.Value.(*cacheItem).stamp; victim < 0 || st < oldest {
 					victim, oldest = i, st
 				}
@@ -124,26 +162,20 @@ func (c *ChunkCache) evict(keep *list.Element) {
 			s.mu.Unlock()
 		}
 		if victim < 0 {
-			return
+			return false
 		}
 		s := &c.shards[victim]
 		s.mu.Lock()
-		if e := s.tail(keep); e != nil {
+		e := s.order.Back()
+		if e != nil {
 			it := e.Value.(*cacheItem)
 			s.order.Remove(e)
 			delete(s.items, it.key)
 			c.bytes.Add(-it.size)
 		}
 		s.mu.Unlock()
+		if e != nil {
+			return true
+		}
 	}
-}
-
-// tail returns the least recently used chunk of the shard other than keep,
-// or nil. The caller holds mu.
-func (s *cacheShard) tail(keep *list.Element) *list.Element {
-	e := s.order.Back()
-	if e == keep && e != nil {
-		e = e.Prev()
-	}
-	return e
 }

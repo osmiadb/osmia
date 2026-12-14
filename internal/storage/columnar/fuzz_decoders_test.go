@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 	"math/rand/v2"
 	"testing"
 
@@ -40,6 +41,9 @@ func FuzzDecodeBlock(f *testing.F) {
 		var err error
 		fuzzcheck.Alloc(t, len(raw), func() { err = decodeBlock(raw, cd, n, dst) })
 		if err != nil {
+			// A decode that fails must fail before it allocates by the
+			// number of the rows.
+			fuzzcheck.Alloc(t, len(raw), func() { _ = decodeBlock(raw, cd, n, &block{}) })
 			return
 		}
 		again, err := appendBlock(nil, dst)
@@ -54,7 +58,8 @@ func FuzzDecodeBlock(f *testing.F) {
 // decode that fails must fail before it allocates by the number of the rows.
 func FuzzDecodeDictionary(f *testing.F) {
 	f.Add(appendStrings(nil, toBytes([]string{"a", "b", "a", "a", "a"}), true), uint16(5))
-	f.Add(malformedDict(3, 2, colpart.RowGroupRows, 3), uint16(colpart.RowGroupRows))
+	// The rows argument maps to 1 + rows%colpart.RowGroupRows rows.
+	f.Add(malformedDict(3, 2, colpart.RowGroupRows, 3), uint16(colpart.RowGroupRows-1))
 	f.Fuzz(func(t *testing.T, b []byte, rows uint16) {
 		n := 1 + int(rows)%colpart.RowGroupRows
 		if len(b) == 0 || b[0] != strDict {
@@ -264,12 +269,68 @@ func TestADamagedFrameAllocatesNothingByItsSize(t *testing.T) {
 		"a cut frame":      good[:len(good)/2],
 		"a frame header":   good[:6],
 		"a reserved block": append(bytes.Clone(good[:6]), 0x07, 0, 0),
+		// Each empty compressed block may give 128 KiB, so the blocks may
+		// give the chunk, and give nothing.
+		"empty blocks":             emptyBlocks([]byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 16 << 3}, 257),
+		"empty blocks with a size": emptyBlocks(binary.LittleEndian.AppendUint32([]byte{0x28, 0xb5, 0x2f, 0xfd, 0xa0}, chunkRawMax), 257),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := cs.decompress(src, chunkRawMax); err == nil {
 				t.Fatal("the damaged frame decompresses")
 			}
 			fuzzcheck.Alloc(t, len(src), func() { _, _ = cs.decompress(src, chunkRawMax) })
+		})
+	}
+}
+
+// emptyBlocks returns the zstd frame header h with n compressed blocks of
+// no bytes after it, the last one marked last.
+func emptyBlocks(h []byte, n int) []byte {
+	b := bytes.Clone(h)
+	for i := range n {
+		bh := byte(2 << 1)
+		if i == n-1 {
+			bh |= 1
+		}
+		b = append(b, bh, 0, 0)
+	}
+	return b
+}
+
+// TestADamagedChunkAllocatesNothingByItsRows gives raw chunks that fail
+// after the checks of their lengths: values that the encoder writes in
+// another way. Each must fail before the decoder allocates memory for the
+// rows, so that an empty block allocates within the bound of the bytes of
+// the input.
+func TestADamagedChunkAllocatesNothingByItsRows(t *testing.T) {
+	const n = colpart.RowGroupRows
+	nulls := make([]uint64, n)
+	for i := 1; i < n; i++ {
+		nulls[i] = 1
+	}
+	cases := []struct {
+		name string
+		c    codec
+		raw  []byte
+	}{{
+		// Zeros at the scale (1, 1), where the encoder chooses (0, 0).
+		"FLOAT64 zeros at another scale", codecFloat64,
+		append([]byte{0, alpScaled, 1, 1}, make([]byte, 8+1+2)...),
+	}, {
+		// One raw value of 8191 NULL rows, which the scale (0, 0) holds.
+		"one raw FLOAT64 value", codecFloat64,
+		binary.LittleEndian.AppendUint64(append(appendPacked([]byte{chunkNulls}, nulls, 1), alpRaw), math.Float64bits(1)),
+	}, {
+		// 8192 empty strings, which strDict holds.
+		"one plain STRING value", codecString,
+		make([]byte, 2+n),
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := decodeBlock(tc.raw, tc.c, n, &block{}); err == nil {
+				t.Fatal("the damaged chunk decodes")
+			}
+			fuzzcheck.Alloc(t, len(tc.raw), func() { _ = decodeBlock(tc.raw, tc.c, n, &block{}) })
 		})
 	}
 }

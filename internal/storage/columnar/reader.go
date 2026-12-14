@@ -29,10 +29,18 @@ type part struct {
 	info  PartInfo
 	table uint64
 
-	// Guarded by Store.mu.
-	pins int
-	live bool
+	// Guarded by Store.mu. pins counts the Snapshots and the rewrites that
+	// read the file, and builds the builds that returned it and that
+	// Install or Discard did not end yet. A Discard drops only a pin of a
+	// build, so that it never ends the pin of a reader.
+	pins   int
+	builds int
+	live   bool
 }
+
+// unused reports whether no table holds p and nothing pins it. The caller
+// holds Store.mu.
+func (p *part) unused() bool { return p.pins == 0 && p.builds == 0 && !p.live }
 
 var _ colpart.PartView = (*part)(nil)
 
@@ -188,17 +196,27 @@ func (r *rowGroupReader) Rows() int { return r.p.rgs[r.rg].rows }
 
 // Read resets dst, and fills it with n rows from the row start: their Row
 // IDs, their primary keys, their sizes in the KV Store, and the values of
-// the columns cols. A column of cols that the file does not hold gets a Vec
-// of KindInvalid. It reads each chunk through the ChunkCache of the Store.
-// When a chunk does not have a matching checksum or is not whole, it calls
-// the OnCorrupt function of the Store and fails.
+// the columns cols. It drops each Vec of dst that cols does not name. A
+// column of cols that the file does not hold gets a Vec of KindInvalid. It
+// reads each chunk through the ChunkCache of the Store. When a chunk does
+// not have a matching checksum or is not whole, it calls the OnCorrupt
+// function of the Store, and fails with dst reset.
 func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
 	rows := r.Rows()
-	if start < 0 || n < 0 || n > colpart.MaxBatchRows || start+n > rows {
+	if start < 0 || n < 0 || n > colpart.MaxBatchRows || start > rows-n {
 		return fmt.Errorf("read %d rows from the row %d of a Row Group of %d rows: at most %d rows of the Row Group", n, start, rows, colpart.MaxBatchRows)
 	}
+	dst.Cols = slices.DeleteFunc(dst.Cols, func(v *colpart.Vec) bool { return !slices.Contains(cols, v.ID) })
 	dst.Reset()
-	dst.Len = n
+	if err := r.read(dst, start, n, cols); err != nil {
+		dst.Reset()
+		return err
+	}
+	return nil
+}
+
+// read fills the reset dst for Read.
+func (r *rowGroupReader) read(dst *colpart.ColBatch, start, n int, cols []uint64) error {
 	b, err := r.p.load(r.rg, sysRowID, true)
 	if err != nil {
 		return err
@@ -227,6 +245,7 @@ func (r *rowGroupReader) Read(dst *colpart.ColBatch, start, n int, cols []uint64
 		}
 		fillVec(dst.Col(id, r.p.h.cols[ci].Kind), b, start, n)
 	}
+	dst.Len = n
 	dst.SelectAll()
 	return nil
 }

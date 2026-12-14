@@ -1109,3 +1109,214 @@ func TestInstallAndDiscardCheckTheirFiles(t *testing.T) {
 		t.Errorf("the Stats went below 0: %+v", s.Stats())
 	}
 }
+
+// TestARewriteGivesBytesOfItsOwn changes the bytes of each row that a
+
+// rewrite gives to keep, and checks that each later row still has its own
+// value, and that a Snapshot that read the file before reads the same rows
+// after. The STRING values come from a dictionary, so rows share the bytes
+
+// of a chunk, and the Snapshot puts the chunks in the cache that the rewrite
+// reads.
+func TestARewriteGivesBytesOfItsOwn(t *testing.T) {
+	rows := genRows(rand.New(rand.NewPCG(9, 9)), genOptions{tenants: 2, perTenant: 500, distinct: 3})
+	var h halts
+	s := openStore(t, vfs.NewMem(), nil, h.options())
+	old := seal(t, s, 10, allColumns, rows)
+	pinned := s.Snapshot()
+	defer pinned.Close()
+	checkRows(t, rows, readTable(t, pinned, 10, columnIDs(allColumns)))
+
+	i := 0
+	_, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+		src := rows[i]
+		i++
+		if !bytes.Equal(r.EncTenant, src.EncTenant) || !bytes.Equal(r.PK, src.PK) {
+			return false, fmt.Errorf("the row %d has the tenant %q and the key %q, want %q and %q", i-1, r.EncTenant, r.PK, src.EncTenant, src.PK)
+		}
+		for j := range r.Values {
+			if present[j] && !sameValue(src.Values[j], r.Values[j], false) {
+				return false, fmt.Errorf("the column %d of the row %d is %+v, want %+v", allColumns[j].ID, i-1, r.Values[j], src.Values[j])
+			}
+			if !present[j] {
+				r.Values[j] = src.Values[j]
+			}
+			if v := r.Values[j].String; present[j] && len(v) > 0 {
+				v[0] ^= 0xff
+			}
+		}
+		for _, b := range [][]byte{r.EncTenant, r.PK} {
+			if len(b) > 0 {
+				b[0] ^= 0xff
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRows(t, rows, readTable(t, pinned, 10, columnIDs(allColumns)))
+}
+
+// TestARewriteDropsADecimalOfAnotherScale rewrites a DECIMAL column of the
+
+// scale 2 at the scale 4, and checks that keep gets no value of the file for
+// it, since the same digits are another number at another scale.
+func TestARewriteDropsADecimalOfAnotherScale(t *testing.T) {
+	rows := genRows(rand.New(rand.NewPCG(9, 10)), genOptions{tenants: 1, perTenant: 50})
+	var h halts
+	s := openStore(t, vfs.NewMem(), nil, h.options())
+	old := seal(t, s, 10, allColumns, rows)
+	cols := []Column{{ID: 5, Kind: colpart.KindDecimal, Scale: 4}}
+	_, err := s.BuildRewrite(10, cols, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+		if present[0] {
+			return false, fmt.Errorf("the DECIMAL value %+v of the scale 2 is present at the scale 4", r.Values[0])
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cols[0].Scale = 2
+	_, err = s.BuildRewrite(10, cols, hashesOf(old), func(r *Row, present []bool) (bool, error) {
+		if !present[0] {
+			return false, errors.New("a DECIMAL value of the same scale is not present")
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// chunkOf returns the position and the size of the chunk of the column col
+
+// in the Row Group rg of the file hash of s.
+func chunkOf(t *testing.T, s *Store, hash [32]byte, rg int, col uint64) chunkRef {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.parts[hash]
+	ci, ok := p.column(col)
+	if !ok {
+		t.Fatalf("the file has no column %d", col)
+	}
+	return p.rgs[rg].chunks[sysChunks+ci]
+}
+
+// corruptChunk flips a bit in the middle of the chunk ref of the file name.
+func corruptChunk(t *testing.T, disk vfs.FS, name string, ref chunkRef) {
+	t.Helper()
+	data, err := vfs.ReadFile(disk, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[ref.off+uint64(ref.size)/2] ^= 1
+	write(t, disk, name, data)
+}
+
+// TestARewriteReadsOnlyItsColumns damages the chunk of a column that a
+
+// rewrite drops, and checks that the rewrite does not read it.
+func TestARewriteReadsOnlyItsColumns(t *testing.T) {
+	rows := genRows(rand.New(rand.NewPCG(9, 11)), genOptions{tenants: 1, perTenant: 50})
+	disk := vfs.NewMem()
+	var h halts
+	s, err := Open(disk, testDir, nil, h.options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := seal(t, s, 10, allColumns, rows)
+	ref := chunkOf(t, s, old[0].Hash, 0, 3)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	corruptChunk(t, disk, filepath.Join(testDir, fileName(old[0].Hash)), ref)
+	s = openStore(t, disk, []LivePart{{TableID: 10, Hash: old[0].Hash}}, h.options())
+	cols := []Column{allColumns[0], allColumns[1], allColumns[3]}
+	n := 0
+	if _, err := s.BuildRewrite(10, cols, hashesOf(old), func(*Row, []bool) (bool, error) { n++; return false, nil }); err != nil {
+		t.Fatalf("a rewrite without the damaged column fails: %v", err)
+	}
+	if c, f := h.counts(); n != len(rows) || c != 0 || f != 0 {
+		t.Errorf("the rewrite gave %d rows of %d, and called OnCorrupt %d times and OnFatalIO %d times", n, len(rows), c, f)
+	}
+	if _, err := s.BuildRewrite(10, allColumns, hashesOf(old), func(*Row, []bool) (bool, error) { return false, nil }); !errors.Is(err, diskerr.ErrDataCorrupted) {
+		t.Errorf("a rewrite with the damaged column gives %v, want ErrDataCorrupted", err)
+	}
+}
+
+// TestDiscardEndsOnlyAPinOfABuild calls Discard on files that no build
+// pins: a file that a Snapshot pins after Install retired it, a live file,
+
+// and an unknown file. Each Discard must fail and leave the files and the
+
+// Snapshot as they were.
+func TestDiscardEndsOnlyAPinOfABuild(t *testing.T) {
+	rows := genRows(rand.New(rand.NewPCG(9, 12)), genOptions{tenants: 1, perTenant: 50})
+	disk := vfs.NewMem()
+	var h halts
+	s := openStore(t, disk, nil, h.options())
+	retired := seal(t, s, 10, allColumns, rows)
+	snap := s.Snapshot()
+	live := seal(t, s, 11, allColumns, rows)
+	if err := s.Install(10, nil, hashesOf(retired)); err != nil {
+		t.Fatal(err)
+	}
+	for _, hashes := range [][][32]byte{hashesOf(retired), hashesOf(live), {{1}}} {
+		if err := s.Discard(hashes); err == nil {
+			t.Errorf("Discard of %x, which no build pins, did not fail", hashes[0][:4])
+		}
+	}
+	for _, p := range append(retired, live...) {
+		if _, err := disk.Stat(filepath.Join(testDir, fileName(p.Hash))); err != nil {
+			t.Fatalf("a Discard that failed removed a file: %v", err)
+		}
+	}
+	checkRows(t, rows, readTable(t, snap, 10, columnIDs(allColumns)))
+	snap.Close()
+	if _, err := disk.Stat(filepath.Join(testDir, fileName(retired[0].Hash))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the retired file stays after the Snapshot closed: %v", err)
+	}
+	if st := s.Stats(); st.Parts != 1 || st.PinnedBytes != 0 || st.SizeBytes != int64(live[0].SizeBytes) {
+		t.Errorf("after the Snapshot closed the Stats are %+v", st)
+	}
+}
+
+// TestAFailedReadLeavesAnEmptyBatch damages the chunk of a column, and
+
+// TestReadDropsTheColumnsItDoesNotRead reads a batch with two columns, and
+
+// TestManySmallTenantsSplitNearTheTarget builds one row for each of many
+
+// tenants with long tenant parts, so that the directory, which names each
+// tenant, is most of a file. Each file must end near the target.
+func TestManySmallTenantsSplitNearTheTarget(t *testing.T) {
+	const target = 64 << 10
+	cols := []Column{{ID: 1, Kind: colpart.KindUint64}}
+	var rows []Row
+	for i := range 2000 {
+		tenant := fmt.Appendf(bytes.Repeat([]byte{'t'}, 1000), "%05d", i)
+		rows = append(rows, Row{EncTenant: tenant, RowID: 1, PK: []byte{1}, KVBytes: 10, Values: []Value{{Uint64: uint64(i)}}})
+	}
+	var h halts
+	opts := h.options()
+	opts.TargetFileBytes = target
+	s := openStore(t, vfs.NewMem(), nil, opts)
+	infos := seal(t, s, 10, cols, rows)
+	if len(infos) < 20 {
+		t.Fatalf("the build wrote %d files, want at least 20", len(infos))
+	}
+	for i, p := range infos {
+		if p.SizeBytes > target+4<<10 || (i < len(infos)-1 && p.SizeBytes < target) {
+			t.Errorf("the file %d of %d has %d bytes, want %d to %d", i, len(infos), p.SizeBytes, target, target+4<<10)
+		}
+	}
+	snap := s.Snapshot()
+	defer snap.Close()
+	checkRows(t, rows, readTable(t, snap, 10, []uint64{1}))
+}
+
+// TestConcurrentPutsKeepTheBound stops each of eight puts of a quarter of
+
+// the capacity at its end, until all eight have come there. The cache must

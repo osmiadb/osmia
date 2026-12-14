@@ -63,6 +63,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -163,7 +164,7 @@ func Open(fsys vfs.FS, dir string, live []LivePart, opts Options) (*Store, error
 	if s.targetBytes <= 0 {
 		s.targetBytes = DefaultTargetFileBytes
 	}
-	if err := vfs.MkdirAll(fsys, dir); err != nil {
+	if err := makeDir(fsys, dir); err != nil {
 		return nil, s.fatal(fmt.Errorf("open the columnar store in %s: %w", dir, diskerr.WriteFailed(err)))
 	}
 	names, err := fsys.List(dir)
@@ -246,6 +247,36 @@ func (s *Store) closeAll(err error) error {
 		}
 	}
 	return err
+}
+
+// makeDir makes the directory dir and each parent that does not exist, and
+// syncs the parent of each directory that it makes, so that the name of a
+// new directory is durable before a file in it is. It syncs the parent of
+// dir also when dir exists, because a stop of the process during an earlier
+// Open can leave a directory whose name is not durable.
+func makeDir(fsys vfs.FS, dir string) error {
+	dir = filepath.Clean(dir)
+	parent := filepath.Dir(dir)
+	info, err := fsys.Stat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if parent != dir {
+			if err := makeDir(fsys, parent); err != nil {
+				return err
+			}
+		}
+		if err := fsys.Mkdir(dir); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if parent == dir {
+		return nil
+	}
+	return syncDir(fsys, parent)
 }
 
 // syncDir syncs the directory dir.
@@ -344,7 +375,7 @@ func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
 		return err
 	}
 	if p, ok := s.parts[info.Hash]; ok {
-		p.pins++
+		p.builds++
 		s.mu.Unlock()
 		if err := s.fs.Remove(tmp); err != nil {
 			return s.fatal(fmt.Errorf("remove the .cpart file %s: %w", tmp, diskerr.WriteFailed(err)))
@@ -353,7 +384,7 @@ func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
 	}
 	// The entry holds the name while the file moves to it, so that no
 	// release removes a file of the same name in between.
-	p := &part{s: s, hash: info.Hash, name: name, size: int64(info.SizeBytes), table: table, pins: 1}
+	p := &part{s: s, hash: info.Hash, name: name, size: int64(info.SizeBytes), table: table, builds: 1}
 	s.parts[info.Hash] = p
 	s.mu.Unlock()
 	if err := s.fs.Rename(tmp, name); err != nil {
@@ -374,12 +405,12 @@ func (s *Store) commitFile(tmp string, table uint64, info *PartInfo) error {
 	return nil
 }
 
-// release drops a pin of p, and removes its file when no table holds it and
-// nothing pins it. The caller holds mu. The removal runs under mu, so that a
-// build that writes a file of the same name waits for it.
+// release drops a pin of a reader of p, and removes its file when no table
+// holds it and nothing pins it. The caller holds mu. The removal runs under
+// mu, so that a build that writes a file of the same name waits for it.
 func (s *Store) release(p *part) error {
 	p.pins--
-	if p.pins > 0 || p.live {
+	if !p.unused() {
 		return nil
 	}
 	return s.remove(p)
@@ -429,7 +460,7 @@ func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
 	t := s.table(tableID)
 	for _, h := range add {
 		p, ok := s.parts[h]
-		if !ok || p.live || p.pins == 0 || p.table != tableID || p.f == nil {
+		if !ok || p.live || p.builds == 0 || p.table != tableID || p.f == nil {
 			return fmt.Errorf("install the .cpart file %s in the table %d: it is not a file that a build of the table returned", fileName(h), tableID)
 		}
 	}
@@ -444,7 +475,7 @@ func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
 	for _, h := range add {
 		p := s.parts[h]
 		p.live = true
-		p.pins--
+		p.builds--
 		s.stats.PinnedBytes -= p.size
 		s.addLive(tableID, p)
 	}
@@ -461,7 +492,7 @@ func (s *Store) Install(tableID uint64, add, retire [][sha256.Size]byte) error {
 		p.live = false
 		s.stats.Parts--
 		s.stats.PinnedBytes += p.size
-		if p.pins == 0 {
+		if p.unused() {
 			errs = append(errs, s.remove(p))
 		}
 	}
@@ -476,11 +507,14 @@ func (s *Store) Discard(hashes [][sha256.Size]byte) error {
 	var errs []error
 	for _, h := range hashes {
 		p, ok := s.parts[h]
-		if !ok || p.pins == 0 {
+		if !ok || p.builds == 0 {
 			errs = append(errs, fmt.Errorf("discard the .cpart file %s: no build pins it", fileName(h)))
 			continue
 		}
-		errs = append(errs, s.release(p))
+		p.builds--
+		if p.unused() {
+			errs = append(errs, s.remove(p))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -613,10 +647,13 @@ func (s *Store) BuildSeal(tableID uint64, cols []Column, next func(r *Row) (bool
 // ID, it fills r with the row and calls keep. A value of r is that of the
 // old file when present holds true for its column; else the old file does
 // not hold it, because the column was added after the file, or because the
-// STRING value is oversized, and keep sets it. keep may change any value,
-// and returns false to leave the row out. BuildRewrite returns the files
-// that it wrote, none when it kept no row, each pinned until Install or
-// Discard. It installs nothing, and retires nothing.
+// STRING value is oversized, or because the DECIMAL scale of the column is
+// not that of the file, and keep sets it. keep may change any value, and
+// returns false to leave the row out. The bytes of r belong to the rewrite,
+// and are valid until keep returns: they share no memory with the file, the
+// cache, or a Snapshot. BuildRewrite returns the files that it wrote, none
+// when it kept no row, each pinned until Install or Discard. It installs
+// nothing, and retires nothing.
 func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]byte, keep func(r *Row, present []bool) (bool, error)) ([]PartInfo, error) {
 	var srcs []*rewriteSource
 	s.mu.Lock()
@@ -631,7 +668,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 			break
 		}
 		p.pins++
-		srcs = append(srcs, &rewriteSource{p: p})
+		srcs = append(srcs, &rewriteSource{p: p, want: cols})
 	}
 	s.mu.Unlock()
 	defer func() {
@@ -651,6 +688,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 	}
 	present := make([]bool, len(cols))
 	var r Row
+	var buf []byte
 	for {
 		var cur *rewriteSource
 		for _, src := range srcs {
@@ -667,7 +705,7 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 		if cur == nil {
 			break
 		}
-		cur.row(&r, cols, present)
+		buf = cur.row(&r, present, buf)
 		cur.i++
 		ok, err := keep(&r, present)
 		if err == nil && ok {
@@ -681,9 +719,11 @@ func (s *Store) BuildRewrite(tableID uint64, cols []Column, olds [][sha256.Size]
 }
 
 // rewriteSource reads the rows of one file for BuildRewrite, a Row Group at
-// a time, without the cache.
+// a time, without the cache. It reads only the chunks of the columns of want
+// that the file holds with the same kind.
 type rewriteSource struct {
 	p      *part
+	want   []Column
 	rg     int
 	i      int
 	loaded bool
@@ -708,7 +748,10 @@ func (r *rewriteSource) fill() error {
 			r.sys[j] = b
 		}
 		r.cols = map[uint64]*block{}
-		for _, c := range r.p.h.cols {
+		for _, c := range r.want {
+			if ci, ok := r.p.column(c.ID); !ok || r.p.h.cols[ci].Kind != c.Kind {
+				continue
+			}
 			b, err := r.p.load(r.rg, c.ID, false)
 			if err != nil {
 				return err
@@ -739,23 +782,37 @@ func (r *rewriteSource) compare(o *rewriteSource) int {
 	return cmp.Compare(r.sys[0].u64[r.i], o.sys[0].u64[o.i])
 }
 
-// row fills out with the next row for the columns cols.
-func (r *rewriteSource) row(out *Row, cols []Column, present []bool) {
-	out.EncTenant = append(out.EncTenant[:0], r.tenant()...)
+// row fills out with the next row for the columns want, and returns buf. It
+// copies the bytes of out into buf, so that keep can change them without a
+// change of the chunk, which the cache and the Snapshots share. buf holds
+// the bytes of one row at a time.
+func (r *rewriteSource) row(out *Row, present []bool, buf []byte) []byte {
+	need := len(r.tenant()) + len(r.sys[1].str(r.i))
+	for j, c := range r.want {
+		present[j] = r.has(c)
+		if present[j] && c.Kind == colpart.KindString && !r.cols[c.ID].nulls.has(r.i) {
+			need += len(r.cols[c.ID].str(r.i))
+		}
+	}
+	// buf does not grow below, so each slice of it stays in place.
+	buf = slices.Grow(buf[:0], need)
+	take := func(b []byte) []byte {
+		at := len(buf)
+		buf = append(buf, b...)
+		return buf[at:len(buf):len(buf)]
+	}
+	out.EncTenant = take(r.tenant())
 	out.RowID = r.sys[0].u64[r.i]
-	out.PK = append(out.PK[:0], r.sys[1].str(r.i)...)
+	out.PK = take(r.sys[1].str(r.i))
 	out.KVBytes = uint32(r.sys[2].u64[r.i])
-	out.Values = slices.Grow(out.Values[:0], len(cols))[:len(cols)]
-	for j, c := range cols {
+	out.Values = slices.Grow(out.Values[:0], len(r.want))[:len(r.want)]
+	for j, c := range r.want {
 		v := &out.Values[j]
 		*v = Value{}
-		ci, ok := r.p.column(c.ID)
-		b := r.cols[c.ID]
-		if !ok || r.p.h.cols[ci].Kind != c.Kind || b.oversized.has(r.i) {
-			present[j] = false
+		if !present[j] {
 			continue
 		}
-		present[j] = true
+		b := r.cols[c.ID]
 		if b.nulls.has(r.i) {
 			v.Null = true
 			continue
@@ -774,8 +831,20 @@ func (r *rewriteSource) row(out *Row, cols []Column, present []bool) {
 		case colpart.KindBytes16:
 			v.Bytes16 = b.b16[r.i]
 		case colpart.KindString:
-			v.String = b.str(r.i)
+			v.String = take(b.str(r.i))
 		case colpart.KindInvalid:
 		}
 	}
+	return buf
+}
+
+// has reports whether the file holds the value of the column c at the next
+// row: it has the column with the same kind and, for a DECIMAL column, the
+// same scale, and the value is not oversized.
+func (r *rewriteSource) has(c Column) bool {
+	b, ok := r.cols[c.ID]
+	if !ok || b.oversized.has(r.i) {
+		return false
+	}
+	return c.Kind != colpart.KindDecimal || b.scale == c.Scale
 }

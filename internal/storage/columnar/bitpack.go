@@ -1,6 +1,7 @@
 package columnar
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -76,6 +77,16 @@ type unpacker struct {
 func (u *unpacker) next() uint64 {
 	if u.width == 0 {
 		return 0
+	}
+	// A value that fits in the 8 bytes at its first byte reads in one step.
+	byteAt, bit := u.pos>>3, u.pos&7
+	if int(u.width)+bit <= 64 && byteAt+8 <= len(u.b) {
+		v := binary.LittleEndian.Uint64(u.b[byteAt:]) >> bit
+		if u.width < 64 {
+			v &= 1<<u.width - 1
+		}
+		u.pos += int(u.width)
+		return v
 	}
 	var v uint64
 	got := 0

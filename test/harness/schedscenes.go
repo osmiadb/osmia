@@ -39,6 +39,18 @@ const (
 	// is still scheduled at the commit of a request that started after the
 	// jump.
 	SceneClockBackWhileScheduled = "os_clock_back_while_scheduled"
+	// SceneVisibleAtLimit is an event of an EMIT with VISIBLE AFTER the
+	// longest period that it takes, 365 days, which committed.
+	SceneVisibleAtLimit = "visible_after_limit_committed"
+	// SceneVisibleBeyondLimit is an EMIT with VISIBLE AT or VISIBLE AFTER
+	// past the limit of 365 days, which failed with INVALID_VALUE.
+	SceneVisibleBeyondLimit = "visible_beyond_limit_rejected"
+	// SceneEventCheckRejected is an EMIT whose event breaks the CHECK
+	// constraint of its Stream, which failed with CHECK_VIOLATION.
+	SceneEventCheckRejected = "event_check_rejected"
+	// SceneCancelNamed is a CANCEL ON <stream|queue> NAMED that canceled an
+	// event.
+	SceneCancelNamed = "cancel_named"
 )
 
 // ScheduledSceneNames are the scenes of the scheduled events. A run of many
@@ -46,14 +58,28 @@ const (
 // them.
 var ScheduledSceneNames = []string{
 	SceneTimeAtCommit, SceneCancelAndVisibility, SceneNamedEmitsOverlap, SceneVisibleAfterKill, SceneClockBackWhileScheduled,
+	SceneVisibleAtLimit, SceneVisibleBeyondLimit, SceneEventCheckRejected, SceneCancelNamed,
 }
 
 // countScheduledScenes counts the scenes of the scheduled events that the
 // history and the committed entries show.
 func (c *txChecker) countScheduledScenes() error {
-	s := Scenes{SceneTimeAtCommit: 0, SceneCancelAndVisibility: 0, SceneNamedEmitsOverlap: 0}
+	s := Scenes{SceneTimeAtCommit: 0, SceneCancelAndVisibility: 0, SceneNamedEmitsOverlap: 0, SceneVisibleAtLimit: 0, SceneVisibleBeyondLimit: 0, SceneEventCheckRejected: 0, SceneCancelNamed: c.streams.namedCancels}
+	for _, ce := range c.streams.byID {
+		if ce.event.VisibleAt-ce.event.EmittedAt == visibleLimit.Microseconds() {
+			s[SceneVisibleAtLimit]++
+		}
+	}
 	done := c.done()
 	for i, op := range c.ops {
+		if r := op.Request; r != nil && r.FailsWith != "" && !r.Planned && op.Outcome == Fail && op.Reason == r.FailsWith {
+			switch r.FailsWith {
+			case reasons.InvalidValue.Reason():
+				s[SceneVisibleBeyondLimit]++
+			case reasons.CheckViolation.Reason():
+				s[SceneEventCheckRejected]++
+			}
+		}
 		at := c.committed[i]
 		emits := op.Outcome == OK && len(at) == 1 && len(c.streams.appended[at[0]]) > 0
 		cancels := op.Outcome == Fail && op.Reason == reasons.ReceiptInvalid.Reason()

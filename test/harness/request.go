@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	osmiav1 "github.com/osmiadb/osmia/api/go/osmia/v1"
@@ -134,6 +135,9 @@ const (
 	SettleTerm   = "term"
 	SettleDefer  = "defer"
 	SettleExtend = "extend"
+	// SettleExtendScheduled is an extension of a scheduled event of the
+	// Stream or the Queue Target with Extend.
+	SettleExtendScheduled = "extend_scheduled"
 )
 
 // Settlement is a settlement statement of a batch, or a settlement or an
@@ -190,8 +194,12 @@ func settlementSteps(settlements []Settlement) ([]*osmiav1.SqlStep, error) {
 // ACK, a NAK, a DEFER, or a TERM in a batch of the tenant of s, and an extension with
 // Extend. It returns the error of the request.
 func sendSettlement(ctx context.Context, db osmiav1connect.DatabaseServiceClient, s Settlement) error {
-	if s.Action == SettleExtend {
+	switch s.Action {
+	case SettleExtend:
 		_, err := db.Extend(ctx, &osmiav1.ExtendRequest{Tenant: requestTenant(s.Tenant), Receipt: s.Receipt, Target: &osmiav1.ExtendRequest_Delivery{Delivery: s.Target}})
+		return err
+	case SettleExtendScheduled:
+		_, err := db.Extend(ctx, &osmiav1.ExtendRequest{Tenant: requestTenant(s.Tenant), Receipt: s.Receipt, Target: &osmiav1.ExtendRequest_Scheduled{Scheduled: s.Target}})
 		return err
 	}
 	steps, err := settlementSteps([]Settlement{s})
@@ -202,14 +210,18 @@ func sendSettlement(ctx context.Context, db osmiav1connect.DatabaseServiceClient
 	return err
 }
 
-// deliveryTenant returns the tenant ref of the delivery msg, or "" for an
-// event with no tenant.
+// deliveryTenant returns the tenant ref of the delivery msg (tenantRef), or
+// "" for an event with no tenant.
 func deliveryTenant(msg *osmiav1.DeliveredMessage) string {
 	tn := msg.GetTenant()
 	if tn == nil {
 		return ""
 	}
-	return tn.GetType() + tenantRefSep + tn.GetId()
+	name := strings.TrimPrefix(tn.GetType(), "public.")
+	if name == tenantTypeName {
+		return tn.GetId()
+	}
+	return name + tenantRefSep + tn.GetId()
 }
 
 // protoDelay returns the DELAY of a NAK of micros microseconds, or nil for

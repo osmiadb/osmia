@@ -544,7 +544,7 @@ func (c *txChecker) serialNumbers(i int, req Request, numbers map[string][]Value
 	steps := slices.Clone(req.Steps)
 	for j, st := range c.statements[i] {
 		ins, ok := st.(*syntax.Insert)
-		if !ok || ins.Values == nil {
+		if !ok || ins.Values == nil || ins.Table == nil {
 			continue
 		}
 		t := c.model.tables[c.model.names[ins.Table.Name.Name]]

@@ -82,7 +82,7 @@ func TestARebuildWithASeekMatchesTheProcessingFromScratch(t *testing.T) {
 	// The holder takes a delivery of the tenant before the workers start,
 	// and keeps it across the SEEK. It ends its stream, whose deliveries
 	// stay in process, before the events of the other tenant.
-	holder, err := openConsume(ctx, c.db, resetConsumer, 0)
+	holder, err := openConsume(ctx, c.db, resetConsumer, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func emitResetEvents(ctx context.Context, t *testing.T, c *serverClient, tn stri
 // applies each delivery that it gets, and tolerates RECEIPT_INVALID, which a
 // delivery from before the SEEK gets.
 func runResetWorker(ctx context.Context, c *serverClient, w int, stop *atomic.Bool) error {
-	conn, err := openConsume(ctx, c.db, resetConsumer, w+1)
+	conn, err := openConsume(ctx, c.db, resetConsumer, "", w+1)
 	if err != nil {
 		return err
 	}

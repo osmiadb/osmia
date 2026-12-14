@@ -487,7 +487,7 @@ func commitEmitScript() ([]txOp, []Outcome) {
 	steps, _, _ = p.emitStepsSoon(tn, keyed)
 	again := txOp{method: MethodTransaction, tenant: tn, steps: p.markedIn(tn, steps), commitSteps: 2, commitOnly: true, key: "key-commit-steps", ttlSeconds: longTTLSeconds}
 	return []txOp{
-		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: spec.create()}}, key: ddlMarkerKey(1)},
+		{method: MethodExecuteTx, steps: []Step{{SQL: createTenantType}, {SQL: createMarkerTable}, {SQL: createTenantMarkerTable}, {SQL: "CREATE TYPE " + nomCodeType + " AS STRING"}, {SQL: spec.create()}}, key: ddlMarkerKey(1)},
 		first, rename, again, again,
 	}, []Outcome{OK, OK, OK, OK, OK}
 }

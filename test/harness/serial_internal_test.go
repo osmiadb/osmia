@@ -225,6 +225,7 @@ func TestCheckSerialStateReportsStreamDivergence(t *testing.T) {
 	reqs := []txOp{
 		{method: MethodExecuteTx, steps: []Step{
 			{SQL: createMarkerTable},
+			{SQL: "CREATE TYPE " + nomCodeType + " AS STRING"}, {SQL: createRuleTables[0]},
 			{SQL: globalKeepSpec.create()},
 		}, key: ddlMarkerKey(1)},
 		{method: MethodExecuteTx, steps: []Step{

@@ -252,6 +252,21 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 		}
 	}
 	h.commits[2].leader = evCanceled.EmittedAt
+	// An event VISIBLE AFTER the limit of 365 days, which a CANCEL NAMED
+	// cancels, and an EMIT past the limit and one that breaks a CHECK
+	// constraint, which fail.
+	far := schedEventOf(tenantA, 10, 16, 90000, 90000+visibleLimit.Microseconds(), schedName+".far")
+	farOp := h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitStep(far, " VISIBLE AFTER $p3 NAMED $p4", afterValue(visibleLimit), StringValue(far.Name)))
+	cancelOp := h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "CANCEL ON " + schedStream + " NAMED $p1", Params: []Value{StringValue(far.Name)}})
+	of := func(e logentry.StreamEvent) []streamEventOf { return []streamEventOf{{schedID, e}} }
+	h.commits = append(h.commits,
+		streamCommit{op: farOp, shard: shardA, sched: of(far), leader: far.EmittedAt},
+		streamCommit{op: cancelOp, shard: shardA, more: []logentry.Mutation{scheduledDelete(t, of(far)[0])}, leader: 95000},
+	)
+	for _, reason := range []string{"INVALID_VALUE", "CHECK_VIOLATION"} {
+		k := h.addOp(MethodExecuteTx, tenantA, Fail, nil, emitStep(schedEventOf(tenantA, 11, 17, 0, 0, ""), " VISIBLE AFTER $p3", afterValue(2*visibleLimit)))
+		h.ops[k].Reason, h.ops[k].Request.FailsWith = reason, reason
+	}
 	c := h.checker()
 	if len(c.violations) > 0 {
 		t.Fatalf("the checks reported %v for a history that keeps their rules", c.violations)
@@ -267,4 +282,53 @@ func TestScheduledScenesAreCounted(t *testing.T) {
 			t.Errorf("the checks counted the scene %s %d times, want 1: %v", name, c.scenes[name], c.scenes)
 		}
 	}
+}
+
+// extended returns goodScheduledHistory with a lone extension of the named
+// event that succeeded, and, with entry, the entry without a batch that
+// extends it at the leader time 100000, to the visible_at at.
+func extended(t *testing.T, entry bool, at int64) *streamHistory {
+	h := goodScheduledHistory(t)
+	h.consumes = []ConsumeRecord{{Kind: ConsumeSettle, Settle: &SettleRecord{
+		Actions: []Settlement{{Receipt: receiptOf(t, evNamed), Action: SettleExtendScheduled, Target: schedStream}}, Outcome: OK, Reasons: []string{""},
+	}}}
+	if entry {
+		e := evNamed
+		e.VisibleAt = at
+		h.commits = append(h.commits, streamCommit{op: -1, shard: shardA, more: []logentry.Mutation{scheduledPut(t, streamEventOf{schedID, e}, 0)}, leader: 100000})
+	}
+	return h
+}
+
+// An extension of a scheduled event with VISIBLE AFTER moves its
+// visible_at to the leader time of its entry plus its period, and a lone
+// Extend that succeeded extends its event in a committed entry.
+func TestScheduledChecksFollowAnExtension(t *testing.T) {
+	c := extended(t, true, 100000+time.Hour.Microseconds()).checker()
+	c.checkExtends()
+	if len(c.violations) > 0 {
+		t.Fatalf("the checks reported %v for an extension that keeps their rules", c.violations)
+	}
+	c = extended(t, true, 100001+time.Hour.Microseconds()).checker()
+	wantStreamViolation(t, c.violations, "EV-5", "extends the scheduled event e11.0 to the visible_at")
+	c = extended(t, false, 0).checker()
+	c.checkExtends()
+	wantStreamViolation(t, c.violations, "EV-5", "lone extensions with Extend of the scheduled event e11.0 succeeded, and 0 committed entries extended it")
+}
+
+// A CANCEL NAMED deletes the scheduled event of its name.
+func TestScheduledChecksReportACancelByNameThatKeepsTheEvent(t *testing.T) {
+	h := goodScheduledHistory(t)
+	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, Step{SQL: "CANCEL ON " + schedStream + " NAMED $p1", Params: []Value{StringValue(schedName)}})
+	h.commits = append(h.commits, streamCommit{op: len(h.ops) - 1, shard: shardA, leader: 99000})
+	wantStreamViolation(t, h.check(), "EV-5", "by its name, and keeps the event in the scheduled index")
+}
+
+// No event becomes visible more than 365 days after its commit.
+func TestScheduledChecksReportAnEventVisibleAfterTheLimit(t *testing.T) {
+	h := goodScheduledHistory(t)
+	far := schedEventOf(tenantA, 10, 16, 90000, 90000+visibleLimit.Microseconds()+1, "")
+	h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitStep(far, " VISIBLE AFTER $p3", afterValue(visibleLimit+time.Microsecond)))
+	h.commits = append(h.commits, streamCommit{op: len(h.ops) - 1, shard: shardA, sched: []streamEventOf{{schedID, far}}, leader: far.EmittedAt})
+	wantStreamViolation(t, h.check(), "EV-5", "more than the 31536000000000 that VISIBLE AT and VISIBLE AFTER take")
 }

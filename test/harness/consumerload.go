@@ -23,11 +23,17 @@ import (
 // with the types of consumerTypes, with ordering keys, and some with VISIBLE
 // AFTER a few milliseconds, so that a Consumer delivers scheduled events in
 // the order in which they become visible. Some of these requests truncate a
-// Stream of the Consumers. Each load also has (addConsumerOps):
+// Stream of the Consumers, some emit events of queueTypes to the Queues of
+// loadQueues, with their typed columns (queueOp), and some put events in the
+// DLQ of c_fan or of ev_q with INSERT INTO dead_letters() (dlqInsertOp).
+// Each load also has (addConsumerOps):
 //
 //   - before the other requests of the first worker, a batch of each tenant
 //     of the load that emits keyedEvents events of one ordering key, which
-//     c_fan delivers one at a time, and which c_idle keeps,
+//     c_fan delivers one at a time, and which c_idle keeps, and a batch of
+//     ev_q and of ev_gq that emits an event that the workers DEFER until
+//     max_defer moves it to the DLQ, with events of its ordering key after
+//     it, which wait while it is deferred (deferredKeyOp),
 //   - a flood: a batch of a tenant on the shard of the first tenant of the
 //     load that emits floodEvents events, right before a batch of the first
 //     tenant that emits a few, so that the two tenants of one shard wait
@@ -45,8 +51,11 @@ import (
 //     of its tenant in the same transaction, as a projection is rebuilt:
 //     TO EARLIEST, TO LATEST, TO TIMESTAMP a few milliseconds before NOW(),
 //     or TO SEQ a small number,
-//   - redriveOps REDRIVEs of c_fan or c_work, some with a WHERE on the type
-//     or the reason of the events and some with a LIMIT,
+//   - redriveOps REDRIVEs of c_fan, c_work, ev_q, or ev_gq, some with a
+//     WHERE on the type or the reason of the events and some with a LIMIT,
+//   - an INSERT INTO dead_letters() of an event into the DLQ of c_idle, a
+//     REDRIVE of it, which puts it out of the Stream, and a SEEK of c_idle,
+//     which keeps it (idleKeepOps),
 //   - dlqDeleteOps deletes from the DLQ of c_fan of the tenant of the burst,
 //     some with a LIMIT, after the burst in its worker, each followed by a
 //     SEEK TO EARLIEST or TO SEQ 1 of c_fan of the tenant, which gives the
@@ -60,17 +69,72 @@ import (
 //
 // The PURGE TENANT of the load (removal) deletes the state of the Consumers
 // for the tenant too. The last life reads the tables of the effects, the
-// Streams of the Consumers, and the DLQ of each Consumer with
-// dead_letters().
+// Streams of the Consumers, the DLQ of each Consumer and of each Queue with
+// dead_letters(), and the scheduled events of each Queue.
 
 // consumerStreams are the Streams of the Consumers: the Stream of c_work,
 // the Stream of c_fan and c_idle, and the Stream that the workers of the
 // Consumers emit to when they settle an event. Their limits are out of the
-// reach of the load.
+// reach of the load. The Stream of c_work has the columns of baseShape
+// alone: the load of the compaction of the Stream Store fills its segments
+// with events of a size (newCrashTxLoad).
 var consumerStreams = []streamSpec{
-	{name: "ev_cw", settings: "max_size = '16 MiB'", maxSize: 16 << 20},
-	{name: "ev_cl", settings: "max_size = '16 MiB'", maxSize: 16 << 20},
-	{name: "ev_out", settings: "max_size = '16 MiB'", maxSize: 16 << 20},
+	{name: "ev_cw", shape: baseShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
+	{name: "ev_cl", shape: typedShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
+	{name: "ev_out", shape: typedShape, settings: "max_size = '16 MiB'", maxSize: 16 << 20},
+}
+
+// The Queues of the load. Two workers of the Consumers share ev_q, which
+// has TENANT KEY of h_tenant, one takes ev_gq, which has none, and one
+// takes the events of one tenant of h_org of ev_qo, with
+// SubscribeInit.tenant. The workers DEFER the events of cwDeferType until
+// max_defer moves them to the DLQ. ev_qcap and ev_scap are the Queue and the
+// Stream of the probes of the limits (consumerprobe), which only the worker
+// of the probes writes.
+const (
+	queueName    = "ev_q"
+	gqueueName   = "ev_gq"
+	orgQueueName = "ev_qo"
+	capQueue     = "ev_qcap"
+	capStream    = "ev_scap"
+)
+
+// queueSettings are the settings of the deliveries of the Queues of the
+// workers, after their limit of the events in process.
+const queueSettings = "ack_wait = '1 second', max_deliver = 3, max_defer = 2, retry_delay_min = '5 milliseconds', retry_delay_max = '20 milliseconds', dead_letter_max_size = '1 MiB'"
+
+// queueDef returns the definition of a Queue of the load with
+// queueSettings, the limit of the events in process of a Queue with TENANT
+// KEY perTenant or of one without global, and the max_size size.
+func queueDef(perTenant, global, size uint64) catalog.Queue {
+	return catalog.Queue{
+		HasMaxSize: size > 0, MaxSizeBytes: size, MaxInflightPerTenant: perTenant, MaxInflight: global,
+		AckWaitMicros: time.Second.Microseconds(), MaxDeliver: 3, MaxDefer: 2,
+		RetryDelayMinMicros: (5 * time.Millisecond).Microseconds(), RetryDelayMaxMicros: (20 * time.Millisecond).Microseconds(),
+		HasDeadLetterMaxSize: true, DeadLetterMaxSize: 1 << 20,
+	}
+}
+
+// loadQueues are the Queues of the load, and the Stream of the probes.
+var loadQueues = []streamSpec{
+	{name: queueName, shape: typedShape, queue: true, settings: "max_size = '16 MiB', max_inflight_per_tenant = 3, " + queueSettings, maxSize: 16 << 20, qdef: queueDef(3, 0, 16<<20)},
+	{name: gqueueName, shape: globalShape, queue: true, settings: "max_size = '16 MiB', max_inflight = 4, " + queueSettings, maxSize: 16 << 20, qdef: queueDef(0, 4, 16<<20)},
+	{name: orgQueueName, shape: orgShape, queue: true, settings: "max_inflight_per_tenant = 2, " + queueSettings, qdef: queueDef(2, 0, 0)},
+	{
+		name: capQueue, shape: typedShape, queue: true, settings: "max_size = '1536 KiB', max_size_per_tenant = '1 MiB', max_inflight_per_tenant = 2, " + strings.Replace(queueSettings, "ack_wait = '1 second'", "ack_wait = '30 seconds'", 1),
+		maxSize: 1536 << 10, maxSizePerTenant: 1 << 20,
+		qdef: func() catalog.Queue {
+			q := queueDef(2, 0, 1536<<10)
+			q.HasMaxSizePerTenant, q.MaxSizePerTenantBytes, q.AckWaitMicros = true, 1<<20, (30 * time.Second).Microseconds()
+			return q
+		}(),
+	},
+	{name: capStream, shape: typedShape, settings: "max_size = '1536 KiB', max_size_per_tenant = '1 MiB'", maxSize: 1536 << 10, maxSizePerTenant: 1 << 20},
+}
+
+// isQueueName reports whether name is the name of a Queue of the load.
+func isQueueName(name string) bool {
+	return slices.ContainsFunc(loadQueues, func(s streamSpec) bool { return s.name == name && s.queue })
 }
 
 // The Streams of the Consumers by their roles.
@@ -187,6 +251,9 @@ func consumerCreateSteps() []Step {
 	for _, c := range consumerSpecs {
 		out = append(out, Step{SQL: c.create()})
 	}
+	for _, q := range loadQueues {
+		out = append(out, Step{SQL: q.create()})
+	}
 	return append(out,
 		Step{SQL: "CREATE TABLE " + cwTable + " (k STRING, PRIMARY KEY (k))"},
 		Step{SQL: createTenantType},
@@ -237,6 +304,12 @@ const (
 // random numbers of rng: a batch that emits events, or that truncates a
 // Stream of the Consumers.
 func (p *planner) consumerOp(rng *rand.Rand) txOp {
+	switch rng.IntN(8) {
+	case 0, 1, 2:
+		return p.queueOp(rng)
+	case 3:
+		return p.dlqInsertOp(rng)
+	}
 	tn := p.tenants[rng.IntN(len(p.tenants))]
 	if rng.IntN(consumerTruncateOneIn) == 0 {
 		s := cwWorkStream
@@ -260,10 +333,125 @@ func (p *planner) consumerOp(rng *rand.Rand) txOp {
 		if rng.IntN(5) == 0 {
 			e.vis = visibility{kind: visAfter, after: time.Duration(5+rng.IntN(56)) * time.Millisecond}
 		}
+		if e.stream == cwFanStream && !e.structured {
+			e.cols = typedCols(rng, typedShape)
+		}
 		events[k] = e
 	}
 	steps, emits := p.emitSteps(tn, events)
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+}
+
+// queueTypes are the types of the events that the requests of the workers
+// of the load emit to the Queues. A worker DEFERs an event of cwDeferType
+// at each of its deliveries, so that the DEFER at max_defer moves it to the
+// DLQ.
+var queueTypes = []string{cwJobType, cwJobType, cwPaidType, cwNakType, cwTermType, cwDeferType, cwDeferType}
+
+// cwDeferType is the type of the events that the workers DEFER.
+const cwDeferType = "cw.defer"
+
+// queueOp returns a batch that emits events to a Queue of the load, with
+// the random numbers of rng: to ev_q with a tenant of the load, to ev_gq
+// with none, or to ev_qo with a tenant of h_org, mostly the tenant of the
+// worker of ev_qo, with the typed columns of the Queue, ordering keys, and
+// some with VISIBLE AFTER a few milliseconds.
+func (p *planner) queueOp(rng *rand.Rand) txOp {
+	spec := loadQueues[rng.IntN(3)]
+	tn := ""
+	switch spec.name {
+	case queueName:
+		tn = p.tenants[rng.IntN(len(p.tenants))]
+	case orgQueueName:
+		tn = spec.shape.tenantType + tenantRefSep + p.tenants[0]
+		if rng.IntN(4) == 0 {
+			tn = spec.shape.tenantType + tenantRefSep + p.tenants[rng.IntN(len(p.tenants))]
+		}
+	}
+	events := p.events(rng, tn, 1+rng.IntN(3), false)
+	for k := range events {
+		e := &events[k]
+		// The serial run leaves out the events of the Queues, which a
+		// structured EmitMutation would send.
+		e.stream, e.typ, e.structured = spec.name, queueTypes[rng.IntN(len(queueTypes))], false
+		switch {
+		case !e.join:
+			e.cols = typedCols(rng, spec.shape)
+			e.orderingKey, e.nullKey = "", false
+			if rng.IntN(2) == 0 {
+				e.orderingKey = fmt.Sprintf("ok:%d", rng.IntN(3))
+			}
+			if rng.IntN(5) == 0 {
+				e.vis = visibility{kind: visAfter, after: time.Duration(5+rng.IntN(56)) * time.Millisecond}
+			}
+		default:
+			e.orderingKey, e.cols, e.vis = events[k-1].orderingKey, typedColsFor(rng, colNames(events[k-1].cols)), events[k-1].vis
+		}
+	}
+	steps, emits := p.emitSteps(tn, events)
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+}
+
+// dlqInsertOp returns a batch that puts one or two events in the DLQ of
+// c_fan or of ev_q with INSERT INTO dead_letters(), with the random numbers
+// of rng: with a tenant of the load, the columns type and payload, and some
+// of the writable system columns. Its events go to no other Consumer of
+// their Stream (EV-3).
+func (p *planner) dlqInsertOp(rng *rand.Rand) txOp {
+	tn := p.tenants[rng.IntN(len(p.tenants))]
+	target := cwFanName
+	if rng.IntN(2) == 0 {
+		target = queueName
+	}
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{p.dlqInsertStep(rng, target, 1+rng.IntN(2))})}
+}
+
+// dlqInsertStep returns an INSERT INTO dead_letters() of n events of the
+// type cw.job into the DLQ of target, with the random numbers of rng, and
+// the tags of the next marker.
+func (p *planner) dlqInsertStep(rng *rand.Rand, target string, n int) Step {
+	cols := []string{"type", "payload"}
+	sys := []string{"_ordering_key", "_dead_letter_reason", "_last_error", "_deliver_count", "_headers"}
+	var with []string
+	for _, c := range sys {
+		if rng.IntN(2) == 0 {
+			with = append(with, c)
+		}
+	}
+	cols = append(cols, with...)
+	var tuples []string
+	var params []Value
+	m := p.markers + 1
+	for k := range n {
+		tuples = append(tuples, "("+paramMarks(len(params), len(cols))+")")
+		params = append(params, StringValue(cwJobType), BytesValue([]byte(eventTag(m, k)+"dlq")))
+		for _, c := range with {
+			switch c {
+			case "_ordering_key":
+				params = append(params, StringValue(fmt.Sprintf("ok:%d", rng.IntN(3))))
+			case "_dead_letter_reason":
+				params = append(params, StringValue([]string{"TERM", "MAX_DELIVER"}[rng.IntN(2)]))
+			case "_last_error":
+				params = append(params, StringValue("imported"))
+			case "_deliver_count":
+				params = append(params, Uint64Value(uint64(1+rng.IntN(5))))
+			case "_headers":
+				params = append(params, MapValue(MapEntry{Key: StringValue("source"), Value: StringValue("import")}))
+			}
+		}
+	}
+	return Step{SQL: "INSERT INTO dead_letters(" + target + ") (" + strings.Join(cols, ", ") + ") VALUES " + strings.Join(tuples, ", "), Params: params}
+}
+
+// idleKeepOps returns the batches of the tenant tn that put an event in the
+// DLQ of c_idle with INSERT INTO dead_letters(), move it back with a
+// REDRIVE, which puts it out of the Stream, as no worker takes the events
+// of c_idle, and SEEK c_idle for the tenant, which keeps the event.
+func (p *planner) idleKeepOps(rng *rand.Rand, tn string) []txOp {
+	ins := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{p.dlqInsertStep(rng, cwIdleName, 1)})}
+	redrive := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE FROM dead_letters(" + cwIdleName + ") WHERE type = '" + cwJobType + "'"}})}
+	seek := txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "SEEK CONSUMER " + cwIdleName + " TO LATEST"}})}
+	return []txOp{ins, redrive, seek}
 }
 
 // floodTenant returns the tenant of the flood: a tenant that is not a
@@ -298,6 +486,22 @@ func (p *planner) eventsOf(tn, stream, typ string, n, size int, key string) txOp
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
 }
 
+// deferredKeyOp returns the batch of the tenant tn that emits an event of
+// cwDeferType to the Queue queue, and then keyedEvents events of cw.job, all
+// of the ordering key dk: the workers DEFER the first event until max_defer
+// moves it to the DLQ, and the others of its ordering key wait while it is
+// deferred.
+func (p *planner) deferredKeyOp(tn, queue string) txOp {
+	m := p.markers + 1
+	events := make([]loadEvent, 1+keyedEvents)
+	for k := range events {
+		events[k] = loadEvent{stream: queue, typ: cwJobType, orderingKey: "dk", payload: []byte(eventTag(m, k))}
+	}
+	events[0].typ = cwDeferType
+	steps, emits := p.emitSteps(tn, events)
+	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, steps), emits: emits}
+}
+
 // addConsumerOps adds to l the requests on the Consumers that each load has,
 // with the random numbers of rng: the events of one ordering key of each
 // tenant first, the flood, the events of almost 1 MiB, and an ALTER CONSUMER.
@@ -306,6 +510,7 @@ func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 	for _, tn := range p.tenants {
 		keyed = append(keyed, p.eventsOf(tn, cwFanStream, cwPaidType, keyedEvents, 8, "ok:0"))
 	}
+	keyed = append(keyed, p.deferredKeyOp(p.tenants[0], queueName), p.deferredKeyOp("", gqueueName))
 	l.workers[0].ops = slices.Insert(l.workers[0].ops, 0, keyed...)
 
 	w := &l.workers[rng.IntN(len(l.workers))]
@@ -334,6 +539,8 @@ func (p *planner) addConsumerOps(rng *rand.Rand, l *txLoad) {
 	for range redriveOps {
 		dlqOps = append(dlqOps, p.redriveOp(rng))
 	}
+	w = &l.workers[rng.IntN(len(l.workers))]
+	w.ops = slices.Insert(w.ops, rng.IntN(len(w.ops)+1), p.idleKeepOps(rng, p.tenants[rng.IntN(len(p.tenants))])...)
 	for _, op := range dlqOps {
 		w = &l.workers[rng.IntN(len(l.workers))]
 		w.ops = slices.Insert(w.ops, len(w.ops)/3+rng.IntN(len(w.ops)-len(w.ops)/3+1), op)
@@ -392,8 +599,13 @@ func (p *planner) seekOpTo(tn, target string) txOp {
 func (p *planner) redriveOp(rng *rand.Rand) txOp {
 	tn := p.dlqTenant(rng)
 	consumer := cwFanName
-	if rng.IntN(4) == 0 {
+	switch rng.IntN(6) {
+	case 0:
 		consumer = cwWorkName
+	case 1, 2:
+		consumer = queueName
+	case 3:
+		consumer, tn = gqueueName, ""
 	}
 	return txOp{method: MethodExecuteTx, tenant: tn, steps: p.markedIn(tn, []Step{{SQL: "REDRIVE FROM dead_letters(" + consumer + ")" + dlqSelection(rng)}})}
 }
@@ -420,7 +632,7 @@ func dlqSelection(rng *rand.Rand) string {
 	case 0:
 		out = " WHERE type = '" + []string{cwTermType, cwNakType, cwJobType}[rng.IntN(3)] + "'"
 	case 1:
-		out = " WHERE _dead_letter_reason = '" + []string{"TERM", "MAX_DELIVER"}[rng.IntN(2)] + "'"
+		out = " WHERE _dead_letter_reason = '" + []string{"TERM", "MAX_DELIVER", "MAX_DEFER"}[rng.IntN(3)] + "'"
 	}
 	if rng.IntN(2) == 0 {
 		out += fmt.Sprintf(" LIMIT %d", 1+rng.IntN(3))
@@ -441,6 +653,16 @@ func consumerFinalReads(tenants []string) []txOp {
 	}
 	for _, c := range consumerSpecs {
 		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: "CROSS TENANT SELECT * FROM dead_letters(" + c.name + ")"}}})
+	}
+	for _, q := range loadQueues {
+		cross := "CROSS TENANT "
+		if q.global() {
+			cross = ""
+		}
+		if q.queue {
+			ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: cross + "SELECT * FROM dead_letters(" + q.name + ")"}}})
+		}
+		ops = append(ops, txOp{method: MethodQuery, steps: []Step{{SQL: cross + "SELECT * FROM scheduled_events(" + q.name + ")"}}})
 	}
 	return ops
 }

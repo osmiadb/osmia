@@ -110,6 +110,10 @@ func rowStatement(s syntax.Statement) (names []string, ok bool) {
 	case *syntax.Query:
 		queries = []*syntax.Query{s}
 	case *syntax.Insert:
+		if s.Table == nil {
+			// An INSERT INTO dead_letters() writes no row.
+			return nil, true
+		}
 		target = s.Table.Name.Name
 		for _, tuple := range s.Values {
 			exprs = append(exprs, tuple...)
@@ -164,6 +168,9 @@ func rowStatement(s syntax.Statement) (names []string, ok bool) {
 func (c *txChecker) errorsAt(i int, stmts []int, tables []string, lsn logentry.LSN) (failures, error) {
 	op := c.ops[i]
 	b := newBatchRun(c.model.stateAt(tables, lsn), &entryChanges{}, op.Request.Tenant)
+	b.emitFails = func(s *syntax.Emit, params []Value, tn string) error {
+		return c.emitFails(s, params, tn, c.leaderTime[lsn])
+	}
 	for _, j := range stmts {
 		res, err := b.run(c.statements[i][j], op.Request.Steps[j].Params)
 		if errors.Is(err, errNotRun) {

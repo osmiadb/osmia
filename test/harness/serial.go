@@ -43,7 +43,9 @@ import (
 // those of the run, and become visible at other times, and its Consumers
 // deliver nothing. So the serial run leaves out each CANCEL, ACK, NAK, and
 // TERM, and each structured Settlement, whose receipt names an event of the
-// run, each REDRIVE, delete from a DLQ, and SEEK, and each read of a Stream
+// run, each REDRIVE, delete from a DLQ, and SEEK, each EMIT to a Queue of the
+// load, whose limits count the events that its deliveries did not settle,
+// and each read of a Stream
 // or of the Consumers, and the checks do not compare the result of an EMIT
 // with RETURNING. A CANCEL of the load cancels only an event without a name,
 // or an event with a name of its own of its transaction, which then emits
@@ -223,6 +225,10 @@ func serialLeftOut(sql string) bool {
 		return true
 	case *syntax.Delete:
 		return s.DeadLetters != nil
+	case *syntax.Emit:
+		// The Queues of the serial run deliver nothing, so their events
+		// stay, and their limits do not hold as in the run.
+		return isQueueName(s.Stream.Name.Name)
 	}
 	_, _, read := streamRead(p.Statement)
 	_, consumers := consumerRead(p.Statement)

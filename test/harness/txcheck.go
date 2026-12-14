@@ -1285,7 +1285,7 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		}
 		// Creating, altering, or dropping a table, a Stream, or a Queue that
 		// references a nominal type updates that nominal type's Users list.
-		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 && len(b.createdStreams) == 0 && len(b.droppedStreams) == 0 && len(b.events.created) == 0 && len(b.events.altered) == 0 {
+		if len(b.created) == 0 && len(b.altered) == 0 && len(b.keyDeletes) == 0 && len(b.createdStreams) == 0 && len(b.createdQueues) == 0 && len(b.droppedStreams) == 0 && len(b.events.created) == 0 && len(b.events.altered) == 0 {
 			add("TX-2", "writes the descriptor of the nominal type %d, which no statement of the batch creates or updates", id)
 			continue
 		}
@@ -1317,6 +1317,8 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 		droppedChild := slices.ContainsFunc(slices.Collect(maps.Values(c.model.tables)), func(ct *catalog.Table) bool {
 			return b.dropped(ct) && slices.ContainsFunc(ct.Links, func(l catalog.Link) bool { return l.TargetTable == t.ID })
 		})
+		// The same holds for a Stream or a Queue of the load with a link.
+		createdChild = createdChild || c.eventsLinkTo(b, ch, t.ID)
 		if !createdChild && !droppedChild {
 			add("TX-2", "writes the descriptor of the object %d, which has no name of the entry", id)
 		}
@@ -1324,6 +1326,12 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 	for name, id := range ch.streamNames {
 		if isAlterEventsName(name) {
 			// checkEventAlters checks the objects of the changes.
+			continue
+		}
+		if q, ok := b.createdQueues[name]; ok {
+			if err := sameQueue(q, ch.queues[id]); err != nil {
+				add("TX-2", "creates the Queue %s with another definition than its statement: %v", name, err)
+			}
 			continue
 		}
 		s, ok := b.createdStreams[name]
@@ -1341,7 +1349,7 @@ func (c *txChecker) checkEntryAs(lsn logentry.LSN, i int, ch *entryChanges, stmt
 			add("TX-2", "writes the descriptor of the Stream %d, which has no name of the entry", id)
 		}
 	}
-	if ch.counter && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdConsumers)+len(b.events.created) == 0 {
+	if ch.counter && len(b.created)+len(b.createdTypes)+len(b.createdStreams)+len(b.createdQueues)+len(b.createdConsumers)+len(b.events.created) == 0 {
 		add("TX-2", "writes the id_counter, and no statement of the batch creates a table, a type, or a Stream")
 	}
 	if ch.system {

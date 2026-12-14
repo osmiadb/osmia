@@ -1050,7 +1050,9 @@ func (c *txChecker) checkSharedIsolation() {
 			var writeTable string
 			switch st := s.(type) {
 			case *syntax.Insert:
-				writeTable = st.Table.Name.Name
+				if st.Table != nil {
+					writeTable = st.Table.Name.Name
+				}
 			case *syntax.Update:
 				writeTable = st.Table.Name.Name
 			case *syntax.Delete:

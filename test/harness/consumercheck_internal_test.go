@@ -10,6 +10,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/keyspace"
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
 
 // The tests of the checks of the Consumers give the checks committed entries
@@ -271,7 +272,7 @@ func (h *consumerHistory) keepRules() {
 	h.entry(-1, h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
 	h.entry(-1, h.delInflight("a", 1))
 	h.now += 2e6
-	h.entry(-1, h.inflight("a", 2, "", 1, 12, h.now-1e6, true))
+	h.entry(-1, h.inflight("a", 2, "", 1, 12, h.now, true))
 	h.entry(-1, h.inflight("a", 2, "", 2, 13, h.now+1e6, false))
 	h.entry(-1, h.delInflight("a", 2), h.dlq("a", 2, 100, keyspace.DeadLetterTerm))
 }
@@ -379,7 +380,11 @@ func TestTheChecksOfTheConsumersReportATenantThatTheDeliveriesPass(t *testing.T)
 
 func TestTheChecksOfTheConsumersReportADLQOverItsMaxSize(t *testing.T) {
 	h := newConsumerHistory(t)
-	h.entry(-1, h.dlq("a", 1, 600<<10, keyspace.DeadLetterTerm), h.dlq("a", 2, 600<<10, keyspace.DeadLetterTerm))
+	h.settled(h.receiptOf("a", 1, 11), SettleTerm)
+	h.settled(h.receiptOf("a", 2, 12), SettleTerm)
+	h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
+	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false), h.delPending("a", 2), h.inflight("a", 2, "", 1, 12, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 1), h.dlq("a", 1, 600<<10, keyspace.DeadLetterTerm), h.delInflight("a", 2), h.dlq("a", 2, 600<<10, keyspace.DeadLetterTerm))
 	expectOnly(t, h.violations(), "EV-9", "more than its dead_letter_max_size")
 }
 
@@ -541,7 +546,7 @@ func TestTheChecksOfTheConsumersTakeAnExpiryOverAnACKOfAnUnknownOutcome(t *testi
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.now += 2e6
-	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now-1e6, true))
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
 	if vs := h.violations(); len(vs) > 0 {
 		t.Fatalf("the checks of the Consumers report %v for a delivery whose deadline passed, and an ACK of an unknown outcome", vs)
 	}
@@ -557,7 +562,7 @@ func TestTheChecksOfTheConsumersTakeAnExpiryOverANAKOfAnUnknownOutcome(t *testin
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.now += 2e6
-	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now-1e6, true))
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
 	if vs := h.violations(); len(vs) > 0 {
 		t.Fatalf("the checks of the Consumers report %v for a delivery whose deadline passed, and a NAK of an unknown outcome", vs)
 	}
@@ -1048,7 +1053,12 @@ func TestTheChecksOfTheConsumersReportACountOfTheSendThatMadeTheCommit(t *testin
 func TestTheChecksOfTheConsumersReportARedriveThatSkipsTheOldestEvent(t *testing.T) {
 	h := redriveRules(t, dlqOp(0, "a", "REDRIVE FROM dead_letters(c_test) WHERE type = 't' LIMIT 1", 1))
 	h.now++
-	h.entry(-1, h.dlq("a", 3, 100, keyspace.DeadLetterTerm))
+	if d, ok := deliveryOf(h.receiptOf("a", 3, 31)); ok {
+		h.c.consumers.settles[d] = append(h.c.consumers.settles[d], &settleAct{action: SettleTerm, ev: d.ev, token: d.token})
+	}
+	h.entry(-1, h.pending("a", 3, ""))
+	h.entry(-1, h.delPending("a", 3), h.inflight("a", 3, "", 1, 31, h.now+1e6, false))
+	h.entry(-1, h.delInflight("a", 3), h.dlq("a", 3, 100, keyspace.DeadLetterTerm))
 	newer := h.now
 	h.now++
 	h.entry(0, h.delDLQ("a", 3, newer), h.redriven("a", 3, h.now, 1, 1))
@@ -1231,7 +1241,7 @@ func TestTheChecksOfTheConsumersReportARedeliveryThatSkipsADeliverCount(t *testi
 	h.entry(-1, h.pending("a", 1, ""))
 	h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
 	h.now += 2e6
-	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now-1e6, true))
+	h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now, true))
 	h.entry(-1, h.inflight("a", 1, "", 3, 12, h.now+1e6, false))
 	expectOnly(t, h.violations(), "EV-1", "again with the deliver_count 3, the redrive_count 0, and 0 DEFERs, after the delivery 1")
 }
@@ -1530,6 +1540,269 @@ func TestTheChecksOfTheConsumersTakeTheEventsAfterTheCursorOfABackfillForWaiting
 		}
 		if !backfill {
 			expectOnly(t, vs, "EV-8", "delivers 3 events of the tenant a and 0 events of the tenant b")
+		}
+	}
+}
+
+// asQueue makes testConsumer a Queue with the limits size and perTenant in
+// bytes, or none for 0, and the limit max of the events in process of its
+// events of no tenant.
+func (h *consumerHistory) asQueue(size, perTenant, max uint64) {
+	q := &catalog.Queue{
+		ID: catalog.ObjectID(testConsumer), HasMaxSize: size > 0, MaxSizeBytes: size, HasMaxSizePerTenant: perTenant > 0, MaxSizePerTenantBytes: perTenant,
+		MaxInflightPerTenant: 2, MaxInflight: max, AckWaitMicros: 1e6, MaxDeliver: 3, MaxDefer: 2,
+	}
+	h.c.consumers.queues[testConsumer], h.c.consumers.defs[testConsumer] = q, queueAsConsumer(q)
+}
+
+// queueEvent makes the event n of the tenant tn an event of the Queue that
+// the entry at lsn appended, visible at its commit.
+func (h *consumerHistory) queueEvent(tn string, n byte, lsn logentry.LSN) {
+	ev := testEvent(n, "")
+	h.c.streams.byID[consumerEventID(n)] = &committedEvent{
+		event:  logentry.StreamEvent{EventID: consumerEventID(n), Seq: ev.Seq, VisibleAt: ev.VisibleAt, HasTenant: tn != "", TenantTypeID: tenantType, Tenant: tn, Payload: loadEventBytes("t", fmt.Sprintf("e%d.0;", n))},
+		stream: logentry.StreamID(testConsumer), lsn: lsn,
+	}
+}
+
+// An event of a Queue waits for a delivery from the entry that appends it
+// visible, and not from a later entry: the Queue has no index of the
+// visible events that would hold it.
+func TestTheChecksOfTheQueuesReportAnEventThatWaitsAfterItsEntry(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		h := newConsumerHistory(t)
+		h.asQueue(0, 0, 0)
+		h.queueEvent("a", 1, 1)
+		if late {
+			h.entry(-1)
+		}
+		h.entry(-1, h.pending("a", 1, ""))
+		vs := h.violations()
+		if !late && len(vs) > 0 {
+			t.Errorf("the checks of the Queues report %v for an event that waits from its own entry", vs)
+		}
+		if late {
+			expectOnly(t, vs, "EV-5", "for the Queue c_test, and does not make the event visible")
+		}
+	}
+}
+
+// The events of a Queue that are not settled count in its max_size and
+// its max_size_per_tenant.
+func TestTheChecksOfTheQueuesReportAQueueOverItsLimits(t *testing.T) {
+	for _, perTenant := range []bool{false, true} {
+		h := newConsumerHistory(t)
+		if perTenant {
+			h.asQueue(0, 150, 0)
+		} else {
+			h.asQueue(150, 0, 0)
+		}
+		h.queueEvent("a", 1, 1)
+		h.queueEvent("a", 2, 1)
+		h.entry(-1, h.pending("a", 1, ""), h.pending("a", 2, ""))
+		want := "more than its max_size of 150 bytes"
+		if perTenant {
+			want = "more than its max_size_per_tenant of 150 bytes"
+		}
+		expectOnly(t, h.violations(), "EV-9", want)
+	}
+}
+
+// A Queue without TENANT KEY delivers first at most max_inflight events.
+func TestTheChecksOfTheQueuesReportAGlobalQueueOverMaxInflight(t *testing.T) {
+	for _, max := range []uint64{2, 1} {
+		h := newConsumerHistory(t)
+		h.asQueue(0, 0, max)
+		h.queueEvent("", 1, 1)
+		h.queueEvent("", 2, 1)
+		h.entry(-1, h.pending("", 1, ""), h.pending("", 2, ""))
+		h.entry(-1, h.delPending("", 1), h.inflight("", 1, "", 1, 11, h.now+1e6, false), h.delPending("", 2), h.inflight("", 2, "", 1, 12, h.now+1e6, false))
+		vs := h.violations()
+		if max == 2 && len(vs) > 0 {
+			t.Errorf("the checks of the Queues report %v for two events in process under max_inflight 2", vs)
+		}
+		if max == 1 {
+			expectOnly(t, vs, "EV-7", "more than its max_inflight of 1")
+		}
+	}
+}
+
+// An event that an INSERT INTO dead_letters() put in the DLQ of another
+// Consumer is not delivered (EV-3), and an event enters a DLQ from no state
+// only by such an INSERT (TX-2).
+func TestTheChecksOfTheConsumersReportAnEventOfTheDLQOfAnotherConsumer(t *testing.T) {
+	h := newConsumerHistory(t)
+	h.streamEvent("a", 1, "")
+	h.c.streams.byID[consumerEventID(1)].dlqOf = testConsumer + 1
+	h.entry(-1, h.pending("a", 1, ""))
+	expectOnly(t, h.violations(), "EV-3", "put the event in the DLQ of 78 alone")
+
+	h = newConsumerHistory(t)
+	h.streamEvent("a", 1, "")
+	h.entry(-1, h.dlq("a", 1, 100, keyspace.DeadLetterTerm))
+	expectOnly(t, h.violations(), "TX-2", "and no INSERT INTO dead_letters() of its batch emits it in that entry")
+}
+
+// An INSERT INTO dead_letters() puts its event in the DLQ with the values
+// that its statement gives.
+func TestTheChecksOfTheConsumersFollowAnInsertIntoTheDLQ(t *testing.T) {
+	for _, reason := range []keyspace.DeadLetterReason{keyspace.DeadLetterTerm, keyspace.DeadLetterMaxDeliver} {
+		op := Op{ID: 0, Request: &Request{Method: MethodExecuteTx, Tenant: "a", Steps: []Step{
+			{SQL: "INSERT INTO dead_letters(c_test) (type, payload) VALUES ($p1, $p2)", Params: []Value{StringValue("t"), BytesValue([]byte("e1.0;"))}},
+		}}, Outcome: OK}
+		h := newConsumerHistory(t, op)
+		g, err := types.NullableOf(types.Of(types.String))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.c.streams.tables["ev_test"] = eventTable(1, catalog.EventSchema{Columns: []catalog.Column{
+			{ID: 1, Name: "g", Type: g}, {ID: 2, Name: "type", Type: types.Of(types.String)}, {ID: 3, Name: "payload", Type: types.Of(types.Bytes)},
+		}})
+		consumerSpecs = append(consumerSpecs, consumerSpec{name: "c_test", stream: "ev_test"})
+		t.Cleanup(func() { consumerSpecs = consumerSpecs[:len(consumerSpecs)-1] })
+		h.streamEvent("a", 1, "")
+		h.c.streams.byID[consumerEventID(1)].lsn = 1
+		h.entry(0, h.dlq("a", 1, 100, reason))
+		vs := h.violations()
+		if reason == keyspace.DeadLetterTerm && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for an INSERT INTO dead_letters() that keeps its values", vs)
+		}
+		if reason != keyspace.DeadLetterTerm {
+			expectOnly(t, vs, "TX-2", "with the reason MAX_DELIVER")
+		}
+	}
+}
+
+// A SEEK keeps the events that a REDRIVE moved back out of the Stream.
+func TestTheChecksOfTheConsumersReportASeekThatDeletesAnEventOutOfTheStream(t *testing.T) {
+	for _, out := range []bool{false, true} {
+		h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO EARLIEST", 0))
+		band := keyspace.BandInStream
+		if out {
+			band = keyspace.BandOutOfStream
+		}
+		h.streamEvent("a", 1, "")
+		ev := testEvent(1, "")
+		k, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest("a"), band, keyspace.VisibleQueuePos(ev), consumerEventID(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.entry(-1, logentry.TablePut{Key: k, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev})})
+		h.entry(0, logentry.TableDeleteRange{Lower: k, Upper: append(slices.Clone(k), 0)}, h.stats("a", 1))
+		vs := slices.DeleteFunc(h.violations(), func(v Violation) bool {
+			return v.Invariant == "EV-2" && strings.Contains(v.Message, "did not wait for a delivery after it")
+		})
+		if !out && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a SEEK that deletes an event of the band in the Stream", vs)
+		}
+		if out {
+			expectOnly(t, vs, "EV-2", "which a REDRIVE moved back out of its Stream, and a SEEK keeps such events")
+		}
+	}
+}
+
+// An event whose ack_wait passed waits from retry_delay_min up to
+// retry_delay_max for its redelivery.
+func TestTheChecksOfTheConsumersReportABackoffOutOfItsBounds(t *testing.T) {
+	for _, wait := range []int64{5e3, 1e3, 30e3} {
+		h := newConsumerHistory(t)
+		d := testConsumerDef()
+		d.RetryDelayMinMicros, d.RetryDelayMaxMicros = 5e3, 20e3
+		h.c.consumers.defs[testConsumer] = d
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.now += 2e6
+		h.entry(-1, h.inflight("a", 1, "", 1, 11, h.now+wait, true))
+		vs := h.violations()
+		if wait == 5e3 && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a backoff of %d microseconds", vs, wait)
+		}
+		if wait != 5e3 {
+			expectOnly(t, vs, "EV-2", "out of retry_delay_min 5000 and retry_delay_max 20000")
+		}
+	}
+}
+
+// A stream of Consume of one tenant gets the events of that tenant alone.
+func TestTheChecksOfTheConsumersReportADeliveryOfAnotherTenantToAStreamOfOneTenant(t *testing.T) {
+	for _, tenant := range []string{"a", "b"} {
+		h := newConsumerHistory(t)
+		h.entry(-1, h.pending("a", 1, ""))
+		h.entry(-1, h.delPending("a", 1), h.inflight("a", 1, "", 1, 11, h.now+1e6, false))
+		h.c.consumes = append(h.c.consumes, ConsumeRecord{Index: 0, Kind: ConsumeDelivery, Consumer: "c_test", OneTenant: tenant, Delivery: &DeliveryRecord{
+			Receipt: h.receiptOf("a", 1, 11), EventID: eventIDText(consumerEventID(1)), Seq: 1, Type: "t", Tenant: "a", DeliverCount: 1, AckWaitMicros: 1e6, Tag: "e1.0",
+		}})
+		vs := h.violations()
+		if tenant == "a" && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a delivery of the tenant of the stream", vs)
+		}
+		if tenant == "b" {
+			expectOnly(t, vs, "TN-1", "to a stream of Consume of the tenant b alone")
+		}
+	}
+}
+
+// A step of the probes of the limits fails with its reason and the
+// objectType and the objectName of its object, or succeeds.
+func TestTheChecksOfTheConsumersReportAProbeOfTheLimitsThatDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  ProbeRecord
+		want string
+	}{
+		{"matched", ProbeRecord{Outcome: Fail, Reason: "BUFFER_FULL", ObjectType: "QUEUE", ObjectName: "public.ev_qcap"}, ""},
+		{"other type", ProbeRecord{Outcome: Fail, Reason: "BUFFER_FULL", ObjectType: "STREAM", ObjectName: "public.ev_qcap"}, `the objectType "STREAM"`},
+		{"other reason", ProbeRecord{Outcome: Fail, Reason: "TENANT_QUOTA_EXCEEDED", ObjectType: "QUEUE", ObjectName: "public.ev_qcap"}, "fails with TENANT_QUOTA_EXCEEDED"},
+		{"success", ProbeRecord{Outcome: OK}, "fails with , the objectType"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConsumerHistory(t)
+			p := tc.got
+			p.Step, p.Want, p.WantType, p.WantName = ProbeQueueFull, "BUFFER_FULL", "QUEUE", "public.ev_qcap"
+			h.c.consumes = append(h.c.consumes, ConsumeRecord{Kind: ConsumeProbe, Probe: &p})
+			vs := h.violations()
+			if tc.want == "" {
+				if len(vs) > 0 {
+					t.Errorf("the checks report %v for a probe that the server answered as it says", vs)
+				}
+				if n := h.c.consumers.scenes[ProbeQueueFull]; n != 1 {
+					t.Errorf("the probe counts %d scenes, want 1", n)
+				}
+				return
+			}
+			expectOnly(t, vs, "EV-9", tc.want)
+		})
+	}
+}
+
+// A SEEK leaves the deliveries of the events that a REDRIVE moved back out
+// of the Stream, so their settlements after it are valid, and makes the
+// receipts of the deliveries of the events of the Stream invalid.
+func TestTheChecksOfTheConsumersTakeASettlementOutOfTheStreamAfterASeek(t *testing.T) {
+	for _, band := range []keyspace.ConsumerBand{keyspace.BandOutOfStream, keyspace.BandInStream} {
+		h := newConsumerHistory(t, dlqOp(0, "a", "SEEK CONSUMER c_test TO LATEST", 0))
+		h.settled(h.receiptOf("a", 1, 11), SettleAck)
+		h.streamEvent("a", 1, "")
+		ev := testEvent(1, "")
+		pk, err := keyspace.ConsumerPendingKey(testConsumer, tenantOfTest("a"), band, keyspace.VisibleQueuePos(ev), consumerEventID(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ak, err := keyspace.ConsumerActiveKey(testConsumer, tenantOfTest("a"), band, consumerEventID(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDelivering, DueAt: h.now + 1e6, AckWaitMicros: 1e6, Token: 11, DeliverCount: 1}
+		h.entry(-1, logentry.TablePut{Key: pk, Value: keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev})})
+		h.entry(-1, logentry.TableDelete{Key: pk}, logentry.TablePut{Key: ak, Value: keyspace.EncodeConsumerInflight(f)})
+		h.entry(0, h.stats("a", 1))
+		h.entry(-1, logentry.TableDelete{Key: ak})
+		vs := h.violations()
+		if band == keyspace.BandOutOfStream && len(vs) > 0 {
+			t.Errorf("the checks of the Consumers report %v for a settlement of an event out of the Stream after a SEEK", vs)
+		}
+		if band == keyspace.BandInStream {
+			expectOnly(t, vs, "EV-4", "before the SEEK of its tenant at LSN 3 made its receipt invalid")
 		}
 	}
 }

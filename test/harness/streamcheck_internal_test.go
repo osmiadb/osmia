@@ -11,6 +11,7 @@ import (
 	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
 )
@@ -34,6 +35,11 @@ const (
 type streamHistory struct {
 	t   *testing.T
 	ops []Op
+	// consumes are the records of the lone extensions of scheduled events.
+	consumes []ConsumeRecord
+	// tables holds the shapes of the events of the Streams of the tests by
+	// their names, which take testEventTable when they have none.
+	tables map[string]*catalog.Table
 	// commits are the entries of the history, in the commit order.
 	commits []streamCommit
 }
@@ -162,7 +168,12 @@ func (h *streamHistory) checker() *txChecker {
 	}
 	for id, name := range map[logentry.StreamID]string{keepID: "ev_keep", limitID: "ev_drop", schedID: schedStream} {
 		c.streams.names[id], c.streams.ids[name] = name, id
+		c.streams.tables[name] = testEventTable(id)
+		if t := h.tables[name]; t != nil {
+			c.streams.tables[name] = t
+		}
 	}
+	c.streams.readExtends(h.consumes)
 	ends := map[eventPlace]uint64{}
 	pos := map[[16]byte]uint64{}
 	for k, cm := range h.commits {
@@ -208,6 +219,12 @@ func (h *streamHistory) checker() *txChecker {
 		h.t.Fatal(err)
 	}
 	return c
+}
+
+// testEventTable returns the shape of the events of the Stream id of the
+// tests: the columns type and payload of eventDecodeColumns.
+func testEventTable(id logentry.StreamID) *catalog.Table {
+	return eventTable(catalog.ObjectID(id), catalog.EventSchema{Columns: slices.Clone(eventDecodeColumns), MaxColumnID: 3})
 }
 
 // visiblePut returns the write of the key of the index by sequence number of
@@ -449,4 +466,29 @@ func TestStreamChecksReportAnEventOfAnotherTenant(t *testing.T) {
 	h = goodStreamHistory(t)
 	h.ops[opStreamReadA].Response = &Response{Results: []StepResult{readResult(eventA1, eventA2, event0)}}
 	wantStreamViolation(t, h.check(), "TN-1", "statement 0 of operation 3 with the tenant tenant-a reads the event e3.0 of no tenant")
+}
+
+// TX-2: the entry of a batch appends each event with the values of its
+// typed columns: a column that an EMIT leaves out has its DEFAULT.
+func TestStreamChecksReportAnEventWithOtherValuesOfItsColumns(t *testing.T) {
+	n := catalog.Column{ID: 4, Name: "n", Type: types.Of(types.Int64), Default: &catalog.Expression{SQL: "1"}}
+	cols := append(slices.Clone(eventDecodeColumns), n)
+	for _, value := range []int64{1, 2} {
+		h := &streamHistory{t: t, tables: map[string]*catalog.Table{"ev_keep": eventTable(catalog.ObjectID(keepID), catalog.EventSchema{Columns: cols, MaxColumnID: 4})}}
+		e := eventOf(tenantA, 1, 1, 0, 10)
+		data, err := access.EncodeEventColumns(cols, []types.Value{types.StringValue("order.created"), types.BytesValue(eventTag(1, 0) + strings.Repeat("x", 10)), types.Int64Value(value)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Payload = data
+		h.addOp(MethodExecuteTx, tenantA, OK, &Response{}, emitOfEvent("ev_keep", eventOf(tenantA, 1, 1, 0, 10)))
+		h.commits = []streamCommit{{op: 0, shard: shardA, events: []streamEventOf{{keepID, e}}}}
+		vs := h.check()
+		if value == 1 && len(vs) > 0 {
+			t.Errorf("the checks reported %v for an event with the DEFAULT of the column that its EMIT leaves out", vs)
+		}
+		if value == 2 {
+			wantStreamViolation(t, vs, "TX-2", "does not append the event e1.0")
+		}
+	}
 }

@@ -283,6 +283,13 @@ type batchRun struct {
 	droppedTypes   map[string]bool
 	batchTypes     map[string]*catalog.NominalType
 	createdStreams map[string]*syntax.CreateStream
+	// createdQueues holds the CREATE QUEUE statements of the Queues of the
+	// load (streamSpecOf).
+	createdQueues map[string]*syntax.CreateQueue
+	// emitFails, when it is not nil, returns the failError of an EMIT of a
+	// Stream or a Queue of the load on the state of the batch, or nil
+	// (txChecker.emitFails).
+	emitFails func(s *syntax.Emit, params []Value, tn string) error
 	// createdConsumers holds the statements that create a Consumer, and
 	// alteredConsumers the ALTER CONSUMER statements, in their order.
 	createdConsumers map[string]*syntax.CreateConsumer
@@ -389,7 +396,7 @@ func newBatchRun(m *txModel, ch *entryChanges, tn string) *batchRun {
 	return &batchRun{
 		m: m, ch: ch, tenant: tn, names: map[string]*catalog.Table{}, writes: map[rowRef]batchWrite{}, keyDeletes: map[string]bool{},
 		created: map[string]*syntax.CreateTable{}, createdAlters: map[string][]*syntax.AlterTable{}, createdTypes: map[string]*syntax.CreateType{}, droppedTypes: map[string]bool{}, batchTypes: map[string]*catalog.NominalType{},
-		createdStreams: map[string]*syntax.CreateStream{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: anyVolatile{},
+		createdStreams: map[string]*syntax.CreateStream{}, createdQueues: map[string]*syntax.CreateQueue{}, droppedStreams: map[string]bool{}, createdConsumers: map[string]*syntax.CreateConsumer{}, ids: anyVolatile{},
 		numbers: map[string][]Value{}, counters: map[string]bool{}, entries: map[string]bool{},
 		rowIDMapValues: map[string][]byte{}, revValues: map[string][]byte{}, rowIDCounters: map[string]bool{},
 		expectedRowIDs: map[string]uint64{},
@@ -902,9 +909,17 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 	case *syntax.AlterTable:
 		return nil, b.alterTable(s)
 	case *syntax.CreateQueue:
-		if name := s.Name.Name.Name; isAlterEventsName(name) {
+		name := s.Name.Name.Name
+		if isAlterEventsName(name) {
 			return nil, b.createEvents(name, s)
 		}
+		if _, ok := b.ch.streamNames[name]; !ok {
+			b.wrong = append(b.wrong, fmt.Sprintf("does not create the Queue %s of its statement", name))
+			return nil, nil
+		}
+		b.createdQueues[name] = s
+		delete(b.keyDeletes, string(catalog.NameKey(catalog.PublicID, name)))
+		return nil, nil
 	case *syntax.AlterStream:
 		return nil, b.alterEvents(catalog.KindStream, &s.AlterEvents)
 	case *syntax.AlterQueue:
@@ -912,6 +927,9 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 	case *syntax.Emit, *syntax.TruncateStream, *syntax.Cancel:
 		// The checks of the Streams compare the events of the entry with
 		// these statements (streamcheck.go, schedcheck.go).
+		if e, ok := s.(*syntax.Emit); ok && b.emitFails != nil {
+			return nil, b.emitFails(e, params, b.tenant)
+		}
 		return nil, nil
 	case *syntax.Settle, *syntax.Redrive, *syntax.SeekConsumer:
 		// The checks of the Consumers compare the moves of the events of the
@@ -974,6 +992,12 @@ func (b *batchRun) run(s syntax.Statement, params []Value) (*relation, error) {
 		})
 		return nil, nil
 	case *syntax.Insert:
+		if s.Table == nil {
+			// An insert into dead_letters(), which the checks of the
+			// Streams and of the Consumers compare with the events of the
+			// entry.
+			return nil, nil
+		}
 		t, err := b.table(s.Table.Name.Name)
 		if err != nil {
 			return nil, err

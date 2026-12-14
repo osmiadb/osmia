@@ -174,6 +174,9 @@ func (b *ruleBatch) read(tn string, step Step) {
 	}
 	switch s := p.Statement.(type) {
 	case *syntax.Insert:
+		if s.Table == nil {
+			return
+		}
 		name := s.Table.Name.Name
 		col := func(tuple []syntax.Expr, c string) (Value, bool) {
 			k := slices.IndexFunc(s.Columns, func(n *syntax.Ident) bool { return n.Name == c })

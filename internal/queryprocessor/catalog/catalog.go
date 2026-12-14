@@ -27,8 +27,8 @@
 // write read (Links), the keys of a table that a read uses (Key), the names
 // of the reads that EXPLAIN shows and that a conflict gives (ReadName,
 // ReadSource), the spans of the keys of a table (TableSpans, DroppedSpans),
-// the columns of the events of a Stream and of a DLQ, and the system views
-// that the server builds (SystemViewBuilt).
+// the columns of the events of a Stream and of a DLQ, and how a statement
+// reads each system view (SystemViewSpecOf).
 //
 // # Catalog versions
 //

@@ -156,7 +156,7 @@ func TestDeadLettersReadsTheDLQOfAConsumer(t *testing.T) {
 // 'WORKQUEUE' Stream when the event moves to the DLQ, and a 'LIMITS' Stream
 // when its max_age passes. The limits of the DLQ delete the oldest events:
 // dead_letter_max_age when it passes, and dead_letter_max_size when the
-// DLQ holds more. system.consumers counts the events that they deleted.
+// DLQ holds more. system.consumer_stats counts the events that they deleted.
 func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 	parallel(t)
 	runScenario(t, dlqScenario(BatchOnly("the test checks the reads of the DLQ, which do not depend on the send mode"), func(t *testing.T, c combination) {
@@ -181,7 +181,7 @@ func TestTheDLQKeepsItsEventsUntilItsLimits(t *testing.T) {
 		cl.checkQueryIn(t, "", "SELECT type, payload FROM dead_letters(l)", []*osmiav1.Column{typeColumn[0], streamColumns[9]}, []*osmiav1.Row{values(stringValue("l1"), bytesValue(2))}, true)
 		advance(10 * time.Minute)
 		checkAfterAdvance(t, c.configuration, cl, "", "SELECT type FROM dead_letters(l)", nil)
-		cl.checkQueryIn(t, "", "SELECT dead_letter_count, dead_letter_dropped_count FROM system.consumers WHERE consumer_name = 'l'",
+		cl.checkQueryIn(t, "", "SELECT dead_letter_count, dead_letter_dropped_count FROM system.consumer_stats WHERE consumer_name = 'l'",
 			[]*osmiav1.Column{{Name: "dead_letter_count", Type: "UINT64"}, {Name: "dead_letter_dropped_count", Type: "UINT64"}},
 			[]*osmiav1.Row{values(uint64Value(0), uint64Value(1))}, true)
 

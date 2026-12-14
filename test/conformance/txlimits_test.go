@@ -13,7 +13,7 @@ import (
 
 // The limits of the size of a transaction count the bytes of the keys and
 // the values as the server encodes them. The tests measure those sizes
-// black-box via system.tables (size_bytes) and /metrics (osmia_tx_history_bytes).
+// black-box via system.table_stats (size_bytes) and /metrics (osmia_tx_history_bytes).
 
 // The limits of the size of a transaction.
 const (
@@ -62,7 +62,7 @@ func (m stringKeyRowSize) rowBytes(id string) (key, all int) {
 
 // measureStringKeyTable measures the exact encoded key and row byte sizes of
 // table (which has a STRING primary key column id) using only the 4 KiB key
-// limit boundary and system.tables.size_bytes, then removes its probe rows.
+// limit boundary and system.table_stats.size_bytes, then removes its probe rows.
 func measureStringKeyTable(t *testing.T, _ *osmiaServer, cl *client, table string) stringKeyRowSize {
 	t.Helper()
 	maxIDLen := probeMaxSize(t, table+" key overhead", maxKeyBytes-128, maxKeyBytes, func(n int) bool {

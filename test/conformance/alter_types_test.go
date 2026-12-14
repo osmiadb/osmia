@@ -26,7 +26,7 @@ func (c *client) checkTypes(t *testing.T, table string, nameTypes ...string) {
 	for i := 0; i < len(nameTypes); i += 2 {
 		want = append(want, values(stringValue(nameTypes[i]), stringValue(nameTypes[i+1]), nullValue()))
 	}
-	c.checkView(t, "SELECT column_name, data_type, generated_expr FROM system.columns WHERE table_name = '"+table+"' ORDER BY ordinal_position", nil, typeColumns, want, true)
+	c.checkView(t, "SELECT column_name, data_type, generated_expr FROM system.columns WHERE object_name = '"+table+"' ORDER BY ordinal_position", nil, typeColumns, want, true)
 }
 
 // wantDependent is the failure of an ALTER TABLE after which the object of
@@ -217,7 +217,7 @@ func TestTheFieldActionsChangeTheStructsOfTheRows(t *testing.T) {
 				cl = newClient(t, s, c.entryPoint)
 			}
 			sType := "Struct(aa INT64, c Nullable(STRING), b Nullable(STRING))"
-			cl.checkView(t, "SELECT column_name, data_type, generated_expr FROM system.columns WHERE table_name = 't' ORDER BY ordinal_position", nil, typeColumns,
+			cl.checkView(t, "SELECT column_name, data_type, generated_expr FROM system.columns WHERE object_name = 't' ORDER BY ordinal_position", nil, typeColumns,
 				[]*osmiav1.Row{
 					values(stringValue("id"), stringValue("INT64"), nullValue()),
 					values(stringValue("s"), stringValue(sType), nullValue()),
@@ -225,8 +225,8 @@ func TestTheFieldActionsChangeTheStructsOfTheRows(t *testing.T) {
 					values(stringValue("m"), stringValue("Map(STRING, Struct(y INT64, z Nullable(INT64)))"), nullValue()),
 					values(stringValue("g"), stringValue("INT64"), stringValue("s.aa + 1")),
 				}, true)
-			cl.checkView(t, "SELECT definition FROM system.constraints WHERE constraint_name = 'positive'", nil,
-				[]*osmiav1.Column{{Name: "definition", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("s.aa >= 0"))}, false)
+			cl.checkView(t, "SELECT check_expr FROM system.constraints WHERE constraint_name = 'positive'", nil,
+				[]*osmiav1.Column{{Name: "check_expr", Type: "Nullable(STRING)"}}, []*osmiav1.Row{values(stringValue("s.aa >= 0"))}, false)
 			cl.checkBoth(t, "SELECT * FROM t", nil,
 				[]*osmiav1.Column{{Name: "id", Type: "INT64"}, {Name: "s", Type: sType}, {Name: "xs", Type: "Array(Struct(x INT64, z Nullable(INT64)))"}, {Name: "m", Type: "Map(STRING, Struct(y INT64, z Nullable(INT64)))"}, {Name: "g", Type: "INT64"}},
 				[]*osmiav1.Row{
@@ -279,19 +279,19 @@ func TestTheBackgroundActionsEndAtOnceOnATableOfTheTransaction(t *testing.T) {
 				cl = newClient(t, s, c.entryPoint)
 			}
 			cl.checkTypes(t, "a", "id", "INT64", "b_id", "Nullable(INT64)", "n", "INT64", "k", "INT64")
-			cl.checkView(t, "SELECT table_name, column_name, key_encoding_version FROM system.indexes", nil,
-				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "column_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "UINT64"}},
+			cl.checkView(t, "SELECT object_name, column_name, key_encoding_version FROM system.indexes", nil,
+				[]*osmiav1.Column{{Name: "object_name", Type: "STRING"}, {Name: "column_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "UINT64"}},
 				[]*osmiav1.Row{
 					values(stringValue("a"), stringValue("b_id"), uint64Value(1)),
 					values(stringValue("a"), stringValue("n"), uint64Value(1)),
 					values(stringValue("b"), stringValue("a_id"), uint64Value(1)),
 				}, true)
-			cl.checkView(t, "SELECT constraint_name, constraint_type, definition FROM system.constraints WHERE table_name = 'a'", nil,
-				[]*osmiav1.Column{{Name: "constraint_name", Type: "STRING"}, {Name: "constraint_type", Type: "STRING"}, {Name: "definition", Type: "STRING"}},
+			cl.checkView(t, "SELECT constraint_name, constraint_type, column_names, check_expr FROM system.constraints WHERE object_name = 'a'", nil,
+				[]*osmiav1.Column{{Name: "constraint_name", Type: "STRING"}, {Name: "constraint_type", Type: "STRING"}, {Name: "column_names", Type: "Array(STRING)"}, {Name: "check_expr", Type: "Nullable(STRING)"}},
 				[]*osmiav1.Row{
-					values(stringValue("_pkey"), stringValue("PRIMARY_KEY"), stringValue("id")),
-					values(stringValue("k_key"), stringValue("UNIQUE"), stringValue("k")),
-					values(stringValue("_k_check"), stringValue("CHECK"), stringValue("k > 0")),
+					values(stringValue("_pkey"), stringValue("PRIMARY_KEY"), arrayValue(stringValue("id")), nullValue()),
+					values(stringValue("k_key"), stringValue("UNIQUE"), arrayValue(stringValue("k")), nullValue()),
+					values(stringValue("_k_check"), stringValue("CHECK"), arrayValue(), stringValue("k > 0")),
 				}, false)
 
 			cl.batch(t, sqlStep("INSERT INTO a (id, n, k) VALUES (1, 1, 1)"), sqlStep("INSERT INTO b (id, a_id) VALUES (1, 1)"), sqlStep("UPDATE a SET b_id = 1 WHERE id = 1"))
@@ -482,10 +482,10 @@ func TestNestedFieldPathsChangeTheRowsAndTheExpressions(t *testing.T) {
 				}, true)
 		}
 		check(cl, structValue(int64Value(1), structValue(stringValue("x"), arrayValue(structValue(int64Value(5), nullValue())), nullValue())), 5)
-		cl.checkView(t, "SELECT generated_expr FROM system.columns WHERE table_name = 't' AND column_name = 'h'", nil,
+		cl.checkView(t, "SELECT generated_expr FROM system.columns WHERE object_name = 't' AND column_name = 'h'", nil,
 			[]*osmiav1.Column{{Name: "generated_expr", Type: "Nullable(STRING)"}}, []*osmiav1.Row{values(stringValue("s.b.e[1].ff"))}, false)
-		cl.checkView(t, "SELECT definition FROM system.constraints WHERE constraint_name = 'ck'", nil,
-			[]*osmiav1.Column{{Name: "definition", Type: "STRING"}}, []*osmiav1.Row{values(stringValue("s.b.cc <> ''"))}, false)
+		cl.checkView(t, "SELECT check_expr FROM system.constraints WHERE constraint_name = 'ck'", nil,
+			[]*osmiav1.Column{{Name: "check_expr", Type: "Nullable(STRING)"}}, []*osmiav1.Row{values(stringValue("s.b.cc <> ''"))}, false)
 		cl.fails(t, wantCheckViolation("public.t", "ck"), sqlStep("UPDATE t SET s = STRUCT(3 AS a, STRUCT('' AS cc, ARRAY[STRUCT(7 AS ff, NULL AS g)] AS e, NULL AS d) AS b) WHERE id = 1"))
 		cl.batch(t, sqlStep("UPDATE t SET s = STRUCT(3 AS a, STRUCT('z' AS cc, ARRAY[STRUCT(7 AS ff, NULL AS g)] AS e, NULL AS d) AS b) WHERE id = 1"))
 		updated := structValue(int64Value(3), structValue(stringValue("z"), arrayValue(structValue(int64Value(7), nullValue())), nullValue()))

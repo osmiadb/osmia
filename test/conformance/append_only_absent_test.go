@@ -76,8 +76,8 @@ func TestTheViewsHaveNoColumnsOfAppendOnlyTables(t *testing.T) {
 					t.Errorf("the columns of system.tables are %v, want no %s", got, gone)
 				}
 			}
-			cl.checkView(t, "SELECT table_name, key_encoding_version FROM system.indexes", nil,
-				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "UINT64"}},
+			cl.checkView(t, "SELECT object_name, key_encoding_version FROM system.indexes", nil,
+				[]*osmiav1.Column{{Name: "object_name", Type: "STRING"}, {Name: "key_encoding_version", Type: "UINT64"}},
 				[]*osmiav1.Row{values(stringValue("t"), uint64Value(1))}, false)
 			explain := cl.batch(t, sqlStep("EXPLAIN SELECT * FROM t WHERE n = 1"))[0]
 			if got := names(explain.GetRows().GetColumns()); slices.Contains(got, "filter_indexes") {

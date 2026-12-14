@@ -180,18 +180,37 @@ func statementOf(t *testing.T, expired error) *account.Statement {
 	return account.NewRequest(t.Context(), tenant.Key{}, account.User).Transaction(func() error { return expired }).Statement()
 }
 
-// context returns the context of a read of s by a transaction with the
-// tenant ID tn, or none for "".
+// context returns the context of a read of s by a Query with the tenant ID
+// tn of the tenant type typestest.TenantTypeID, in the mode 1, or by a Query
+// without a tenant, in the mode 2, for "".
 func (s *state) context(t *testing.T, tn string) *Context {
 	t.Helper()
 	var id tenant.Key
+	mode := catalog.ModeNoTenant
 	if tn != "" {
 		var err error
 		if id, err = tenant.Parse(typestest.TenantTypeID, tn, "the tenant ID"); err != nil {
 			t.Fatal(err)
 		}
+		mode = catalog.ModeTenant
 	}
-	return &Context{Catalog: catalog.Get(s.get), Look: s.scan, Tenant: id, Acct: statementOf(t, nil)}
+	return &Context{Catalog: catalog.Get(s.get), Look: s.scan, Mode: mode, Tenant: id, Acct: statementOf(t, nil)}
+}
+
+// crossContext returns the context of a read of s by a CROSS TENANT query,
+// in the mode 3.
+func (s *state) crossContext(t *testing.T) *Context {
+	t.Helper()
+	c := s.context(t, "")
+	c.Mode = catalog.ModeCrossTenant
+	return c
+}
+
+// tenantType writes the tenant type public.tk_string of the ID
+// typestest.TenantTypeID, which the namespace public of s holds.
+func (s *state) tenantType(t *testing.T) {
+	t.Helper()
+	s.object(t, catalog.PublicID, "tk_string", &catalog.NominalType{ID: typestest.TenantTypeID, Base: types.Of(types.String), IsTenant: true})
 }
 
 // read returns the rows of the view v in c, each as its values in SQL.
@@ -250,12 +269,12 @@ func literal(t *testing.T, x types.Value) string {
 	return ""
 }
 
-// catalog.SystemViewBuilt reports a view as built exactly when this package
-// has a reader for it.
+// catalog.SystemViewSpecOf reports a view as built exactly when this
+// package has a reader for it.
 func TestSystemViewBuiltMatchesTheReaders(t *testing.T) {
 	for _, v := range systemviews.All() {
-		if got, want := catalog.SystemViewBuilt(v), views.Of(v) != nil; got != want {
-			t.Errorf("catalog.SystemViewBuilt(%s) = %v, want %v", v, got, want)
+		if got, want := catalog.SystemViewSpecOf(v).Built, views.Of(v) != nil; got != want {
+			t.Errorf("catalog.SystemViewSpecOf(%s).Built = %v, want %v", v, got, want)
 		}
 	}
 	err := Read(systemviews.Jobs, newState().context(t, ""), func([]types.Value) error { return nil })
@@ -284,6 +303,7 @@ func testCatalog(t *testing.T) (*state, []*catalog.Table) {
 	}{{catalog.PublicName, catalog.PublicID}, {"billing", 7}, {"zeta", 9}} {
 		s.object(t, catalog.NoNamespace, ns.name, &catalog.Namespace{ID: ns.id})
 	}
+	s.tenantType(t)
 	accounts := catalog.NewTable(3)
 	for _, c := range []struct {
 		name string
@@ -379,27 +399,32 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 		{systemviews.Schemas, []string{
 			"'billing' | FALSE", "'public' | TRUE", "'system' | TRUE", "'zeta' | FALSE",
 		}},
+		{systemviews.Tables, []string{
+			"'billing' | 'invoices' | 'GLOBAL' | NULL | NULL",
+			"'public' | 'accounts' | 'TENANT' | 'public.tk_string' | 'tn'",
+			"'public' | 'empty' | 'GLOBAL' | NULL | NULL",
+		}},
 		{systemviews.Columns, []string{
-			"'billing' | 'invoices' | 'id' | 1 | 'INT64' | NULL | NULL | FALSE",
-			"'billing' | 'invoices' | 'total' | 2 | 'Nullable(DECIMAL(12, 2))' | NULL | NULL | FALSE",
-			"'billing' | 'invoices' | 'tags' | 3 | 'Array(STRING)' | NULL | NULL | FALSE",
-			"'billing' | 'invoices' | 'doubled' | 4 | 'INT64' | NULL | 'id * 2' | FALSE",
-			"'public' | 'accounts' | 'tn' | 1 | 'public.tk_string' | NULL | NULL | FALSE",
-			"'public' | 'accounts' | 'id' | 2 | 'INT64' | NULL | NULL | FALSE",
-			"'public' | 'accounts' | 'note' | 3 | 'Nullable(STRING)' | '''x''' | NULL | FALSE",
-			"'public' | 'accounts' | 'n' | 4 | 'INT64' | NULL | NULL | TRUE",
-			"'public' | 'empty' | 'id' | 1 | 'INT64' | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'total' | 2 | 'Nullable(DECIMAL(12, 2))' | TRUE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'tags' | 3 | 'Array(STRING)' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'doubled' | 4 | 'INT64' | FALSE | NULL | 'id * 2' | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'tn' | 1 | 'public.tk_string' | FALSE | NULL | NULL | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'id' | 2 | 'INT64' | FALSE | NULL | NULL | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'note' | 3 | 'Nullable(STRING)' | TRUE | '''x''' | NULL | FALSE",
+			"'public' | 'TABLE' | 'accounts' | 'n' | 4 | 'INT64' | FALSE | NULL | NULL | TRUE",
+			"'public' | 'TABLE' | 'empty' | 'id' | 1 | 'INT64' | FALSE | NULL | NULL | FALSE",
 		}},
 		{systemviews.Indexes, []string{
-			"'billing' | 'invoices' | 'tags' | TRUE | 1 | TRUE | FALSE",
-			"'billing' | 'invoices' | 'total' | FALSE | 1 | TRUE | FALSE",
+			"'billing' | 'TABLE' | 'invoices' | 'tags' | TRUE | 1",
+			"'billing' | 'TABLE' | 'invoices' | 'total' | FALSE | 1",
 		}},
 		{systemviews.Constraints, []string{
-			"'billing' | 'invoices' | 'invoices_pk' | 'PRIMARY_KEY' | 'id' | 1",
-			"'billing' | 'invoices' | '_total_key' | 'UNIQUE' | 'total, id' | 1",
-			"'billing' | 'invoices' | 'positive' | 'CHECK' | 'total > 0' | NULL",
-			"'public' | 'accounts' | '_pkey' | 'PRIMARY_KEY' | 'id' | 1",
-			"'public' | 'empty' | '_pkey' | 'PRIMARY_KEY' | 'id' | 1",
+			"'billing' | 'TABLE' | 'invoices' | 'invoices_pk' | 'PRIMARY_KEY' | ['id'] | NULL | 1",
+			"'billing' | 'TABLE' | 'invoices' | '_total_key' | 'UNIQUE' | ['total', 'id'] | NULL | 1",
+			"'billing' | 'TABLE' | 'invoices' | 'positive' | 'CHECK' | [] | 'total > 0' | NULL",
+			"'public' | 'TABLE' | 'accounts' | '_pkey' | 'PRIMARY_KEY' | ['id'] | NULL | 1",
+			"'public' | 'TABLE' | 'empty' | '_pkey' | 'PRIMARY_KEY' | ['id'] | NULL | 1",
 		}},
 	} {
 		if got := read(t, tc.view, c); !slices.Equal(got, tc.want) {
@@ -416,25 +441,24 @@ func TestTheViewsOfTheDefinitionsListTheCatalog(t *testing.T) {
 		sizes[name] = size
 	}
 	want := []string{
-		fmt.Sprintf("'billing' | 'invoices' | NULL | 1 | %d | FALSE", sizes["invoices"].Bytes),
-		fmt.Sprintf("'public' | 'accounts' | 'tn' | 3 | %d | FALSE", sizes["accounts"].Bytes),
-		"'public' | 'empty' | NULL | 0 | 0 | FALSE",
+		fmt.Sprintf("'billing' | 'invoices' | 'GLOBAL' | 1 | %d", sizes["invoices"].Bytes),
+		fmt.Sprintf("'public' | 'accounts' | 'TENANT' | 3 | %d", sizes["accounts"].Bytes),
+		"'public' | 'empty' | 'GLOBAL' | 0 | 0",
 	}
-	if got := read(t, systemviews.Tables, c); !slices.Equal(got, want) || sizes["invoices"].Bytes == 0 {
-		t.Errorf("system.tables has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	if got := read(t, systemviews.TableStats, c); !slices.Equal(got, want) || sizes["invoices"].Bytes == 0 {
+		t.Errorf("system.table_stats has the rows\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
 // system.table_tenants has a row for each tenant with rows in each table
-// with a tenant column, and the sizes of the tenants of a table add up to
-// the size of the table in system.tables. A transaction with a tenant ID
-// sees the row of its tenant alone, and system.tables still shows the
-// whole table to it.
+// with a tenant column in a CROSS TENANT query, and the sizes of the
+// tenants of a table add up to the size of the table in system.table_stats.
+// A Query with a tenant sees the row of its tenant alone.
 func TestTheTenantsOfATableAddUpToTheTable(t *testing.T) {
 	s, tables := testCatalog(t)
 	var sum uint64
-	err := Read(systemviews.TableTenants, s.context(t, ""), func(row []types.Value) error {
-		sum += row[4].AsUint64()
+	err := Read(systemviews.TableTenants, s.crossContext(t), func(row []types.Value) error {
+		sum += row[5].AsUint64()
 		return nil
 	})
 	if err != nil {
@@ -447,10 +471,10 @@ func TestTheTenantsOfATableAddUpToTheTable(t *testing.T) {
 	if sum != total.Bytes {
 		t.Errorf("the sizes of the tenants of accounts add up to %d bytes, and the table has %d", sum, total.Bytes)
 	}
-	got := read(t, systemviews.TableTenants, s.context(t, ""))
+	got := read(t, systemviews.TableTenants, s.crossContext(t))
 	sorted := slices.Clone(got)
 	slices.Sort(sorted)
-	if len(sorted) != 2 || !strings.HasPrefix(sorted[0], "'public' | 'accounts' | 'a' | 2 | ") || !strings.HasPrefix(sorted[1], "'public' | 'accounts' | 'b' | 1 | ") {
+	if len(sorted) != 2 || !strings.HasPrefix(sorted[0], "'public' | 'accounts' | 'public.tk_string' | 'a' | 2 | ") || !strings.HasPrefix(sorted[1], "'public' | 'accounts' | 'public.tk_string' | 'b' | 1 | ") {
 		t.Errorf("system.table_tenants has the rows %q, want the tenant a with 2 rows and b with 1", got)
 	}
 	if one := read(t, systemviews.TableTenants, s.context(t, "a")); !slices.Equal(one, sorted[:1]) {
@@ -459,30 +483,28 @@ func TestTheTenantsOfATableAddUpToTheTable(t *testing.T) {
 	if none := read(t, systemviews.TableTenants, s.context(t, "c")); len(none) != 0 {
 		t.Errorf("a tenant with no row sees the rows %q of system.table_tenants, want none", none)
 	}
-	if all, tn := read(t, systemviews.Tables, s.context(t, "")), read(t, systemviews.Tables, s.context(t, "a")); !slices.Equal(all, tn) {
-		t.Errorf("the tenant a sees the rows %q of system.tables, want the rows of every tenant %q", tn, all)
-	}
 }
 
-// The rule of a view per tenant drops each row of another tenant, and each
-// row with no tenant, for a transaction with a tenant ID, whatever its
-// reader passes. A transaction without one, and a view of another rule,
-// see each row.
-func TestATransactionWithATenantIDSeesTheRowsOfItsTenant(t *testing.T) {
-	a, err := tenant.Parse(typestest.TenantTypeID, "a", "the tenant ID")
-	if err != nil {
-		t.Fatal(err)
-	}
+// The rule of a view per tenant drops each row of another tenant, of
+// another tenant type with the same tenant ID, and each row with no
+// tenant, for a Query with a tenant, whatever its reader passes. A Query
+// without one, and a view of another rule, see each row.
+func TestAQueryWithATenantSeesTheRowsOfItsTenant(t *testing.T) {
+	s := newState()
+	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
+	s.tenantType(t)
+	own, other := types.StringValue("public.tk_string"), types.StringValue("public.org")
 	rows := [][]types.Value{
-		{types.StringValue("s"), types.StringValue("x"), types.StringValue("a")},
-		{types.StringValue("s"), types.StringValue("x"), types.StringValue("b")},
-		{types.StringValue("s"), types.StringValue("x"), types.Null()},
-		{types.StringValue("s"), types.StringValue("y"), types.StringValue("a")},
+		{types.StringValue("s"), types.StringValue("x"), own, types.StringValue("a")},
+		{types.StringValue("s"), types.StringValue("x"), own, types.StringValue("b")},
+		{types.StringValue("s"), types.StringValue("x"), other, types.StringValue("a")},
+		{types.StringValue("s"), types.StringValue("x"), types.Null(), types.Null()},
+		{types.StringValue("s"), types.StringValue("y"), own, types.StringValue("a")},
 	}
-	pass := func(v systemviews.View, tn tenant.Key) int {
+	pass := func(v systemviews.View, tn string) int {
 		t.Helper()
 		n := 0
-		yield, err := visible(v, tn, func([]types.Value) error { n++; return nil })
+		yield, err := visible(v, s.context(t, tn), func([]types.Value) error { n++; return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -493,15 +515,16 @@ func TestATransactionWithATenantIDSeesTheRowsOfItsTenant(t *testing.T) {
 		}
 		return n
 	}
-	// The column tenant of stream_tenants is the third, as in the rows.
-	if got := pass(systemviews.StreamTenants, a); got != 2 {
+	// The columns tenant_type and tenant of stream_tenants are the third
+	// and the fourth, as in the rows.
+	if got := pass(systemviews.StreamTenants, "a"); got != 2 {
 		t.Errorf("the tenant a sees %d rows of a view per tenant, want its 2 rows", got)
 	}
-	if got := pass(systemviews.StreamTenants, tenant.Key{}); got != len(rows) {
-		t.Errorf("a transaction without a tenant ID sees %d rows of a view per tenant, want %d", got, len(rows))
+	if got := pass(systemviews.StreamTenants, ""); got != len(rows) {
+		t.Errorf("a Query without a tenant sees %d rows of a view per tenant, want %d", got, len(rows))
 	}
-	if got := pass(systemviews.Tables, a); got != len(rows) {
-		t.Errorf("the tenant a sees %d rows of a view of totals, want %d", got, len(rows))
+	if got := pass(systemviews.Tables, "a"); got != len(rows) {
+		t.Errorf("the tenant a sees %d rows of a view of the definitions, want %d", got, len(rows))
 	}
 }
 
@@ -557,20 +580,22 @@ func TestAReadStopsWhenTheTransactionFails(t *testing.T) {
 	s.rows(t, tables[1], rows...)
 	c = s.context(t, "")
 	c.Acct = statementOf(t, expired)
-	err = Read(systemviews.Tables, c, func([]types.Value) error { return nil })
+	err = Read(systemviews.TableStats, c, func([]types.Value) error { return nil })
 	if e, ok := errors.AsType[*dberr.Error](err); !ok || e.Reason() != reasons.SnapshotExpired {
-		t.Errorf("a read of system.tables over many rows in a transaction that failed = %v, want SNAPSHOT_EXPIRED", err)
+		t.Errorf("a read of system.table_stats over many rows in a transaction that failed = %v, want SNAPSHOT_EXPIRED", err)
 	}
 
 	stop := errors.New("stop")
-	for _, v := range []systemviews.View{systemviews.Server, systemviews.Schemas, systemviews.Tables, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Constraints} {
+	for _, v := range []systemviews.View{systemviews.Server, systemviews.Schemas, systemviews.Tables, systemviews.TableStats, systemviews.TableTenants, systemviews.Columns, systemviews.Indexes, systemviews.Constraints} {
 		n := 0
-		if err := Read(v, s.context(t, ""), func([]types.Value) error { n++; return stop }); !errors.Is(err, stop) || n != 1 {
+		if err := Read(v, s.crossContext(t), func([]types.Value) error { n++; return stop }); !errors.Is(err, stop) || n != 1 {
 			t.Errorf("a read of %s whose receiver fails = %v after %d rows, want the error of the receiver after 1 row", v, err, n)
 		}
 	}
 }
 
+// system.table_stats sums the size of a table on each shard that
+// SystemLookup reads.
 func TestSystemLookupAggregatesTableSizesAcrossShards(t *testing.T) {
 	meta, tables := testCatalog(t)
 	accounts, invoices := tables[0], tables[2]
@@ -597,7 +622,7 @@ func TestSystemLookupAggregatesTableSizesAcrossShards(t *testing.T) {
 	emptyMeta.object(t, 7, "invoices", invoices)
 	_ = meta
 
-	c := emptyMeta.context(t, "a")
+	c := emptyMeta.context(t, "")
 	c.SystemLookup = func(tbl *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
 		if !tbl.HasTenant() {
 			return shard0.scan(lower, upper, fn)
@@ -621,17 +646,20 @@ func TestSystemLookupAggregatesTableSizesAcrossShards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := read(t, systemviews.Tables, c)
+	got := read(t, systemviews.TableStats, c)
 	want := []string{
-		fmt.Sprintf("'billing' | 'invoices' | NULL | %d | %d | FALSE", s0.Rows, s0.Bytes),
-		fmt.Sprintf("'public' | 'accounts' | 'tn' | %d | %d | FALSE", s1.Rows+s2.Rows, s1.Bytes+s2.Bytes),
-		"'public' | 'empty' | NULL | 0 | 0 | FALSE",
+		fmt.Sprintf("'billing' | 'invoices' | 'GLOBAL' | %d | %d", s0.Rows, s0.Bytes),
+		fmt.Sprintf("'public' | 'accounts' | 'TENANT' | %d | %d", s1.Rows+s2.Rows, s1.Bytes+s2.Bytes),
+		"'public' | 'empty' | 'GLOBAL' | 0 | 0",
 	}
 	if !slices.Equal(got, want) {
-		t.Errorf("system.tables with SystemLookup =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		t.Errorf("system.table_stats with SystemLookup =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
+// The views of the definitions show the nominal types with whether each is
+// a tenant type, the scope of a SHARED table, the columns of the nominal
+// types, the indexes, and the links with whether each is ENFORCED.
 func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 	s := newState()
 	const billingID catalog.ObjectID = 2
@@ -648,6 +676,7 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 	s.object(t, catalog.PublicID, "plan_id", planID)
 	s.object(t, catalog.PublicID, "task_id", taskID)
 	s.object(t, billingID, "amount", amount)
+	s.tenantType(t)
 
 	planType := types.NominalOf(types.NominalTarget{ID: uint64(planID.ID), Schema: "public", Name: "plan_id"}, planID.Base)
 	taskType := types.NominalOf(types.NominalTarget{ID: uint64(taskID.ID), Schema: "public", Name: "task_id"}, taskID.Base)
@@ -665,8 +694,8 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 	_, _ = orders.AddColumn("backup_plan", planType)
 	_, _ = orders.AddColumn("total", amountType)
 	_ = orders.SetPrimaryKey("_pkey", []catalog.ColumnID{1})
-	// ENFORCED links on plan (col 2) and backup_plan (col 3) with their indexes, and an index on total (col 4).
-	if _, err := orders.AddLink("z_backup", []catalog.ColumnID{3}, plans.ID, "public", "plans", true); err != nil {
+	// An ENFORCED link on plan (col 2) and a link on backup_plan (col 3) with their indexes, and an index on total (col 4).
+	if _, err := orders.AddLink("z_backup", []catalog.ColumnID{3}, plans.ID, "public", "plans", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := orders.AddLink("a_plan", []catalog.ColumnID{2}, plans.ID, "public", "plans", true); err != nil {
@@ -689,29 +718,30 @@ func TestNominalTypesLinksSharedAndIndexesInSystemViews(t *testing.T) {
 		want []string
 	}{
 		{systemviews.Types, []string{
-			"'billing' | 'amount' | 'DECIMAL(12, 2)'",
-			"'public' | 'plan_id' | 'STRING'",
-			"'public' | 'task_id' | 'UUID'",
+			"'billing' | 'amount' | 'DECIMAL(12, 2)' | FALSE",
+			"'public' | 'plan_id' | 'STRING' | FALSE",
+			"'public' | 'task_id' | 'UUID' | FALSE",
+			"'public' | 'tk_string' | 'STRING' | TRUE",
 		}},
 		{systemviews.Tables, []string{
-			"'billing' | 'orders' | NULL | 0 | 0 | FALSE",
-			"'public' | 'plans' | NULL | 0 | 0 | TRUE",
+			"'billing' | 'orders' | 'GLOBAL' | NULL | NULL",
+			"'public' | 'plans' | 'SHARED' | NULL | NULL",
 		}},
 		{systemviews.Columns, []string{
-			"'billing' | 'orders' | 'id' | 1 | 'public.task_id' | NULL | NULL | FALSE",
-			"'billing' | 'orders' | 'plan' | 2 | 'public.plan_id' | NULL | NULL | FALSE",
-			"'billing' | 'orders' | 'backup_plan' | 3 | 'public.plan_id' | NULL | NULL | FALSE",
-			"'billing' | 'orders' | 'total' | 4 | 'billing.amount' | NULL | NULL | FALSE",
-			"'public' | 'plans' | 'id' | 1 | 'public.plan_id' | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'id' | 1 | 'public.task_id' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'plan' | 2 | 'public.plan_id' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'backup_plan' | 3 | 'public.plan_id' | FALSE | NULL | NULL | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'total' | 4 | 'billing.amount' | FALSE | NULL | NULL | FALSE",
+			"'public' | 'TABLE' | 'plans' | 'id' | 1 | 'public.plan_id' | FALSE | NULL | NULL | FALSE",
 		}},
 		{systemviews.Indexes, []string{
-			"'billing' | 'orders' | 'backup_plan' | FALSE | 1 | TRUE | FALSE",
-			"'billing' | 'orders' | 'plan' | FALSE | 1 | TRUE | FALSE",
-			"'billing' | 'orders' | 'total' | FALSE | 1 | TRUE | FALSE",
+			"'billing' | 'TABLE' | 'orders' | 'backup_plan' | FALSE | 1",
+			"'billing' | 'TABLE' | 'orders' | 'plan' | FALSE | 1",
+			"'billing' | 'TABLE' | 'orders' | 'total' | FALSE | 1",
 		}},
 		{systemviews.Links, []string{
-			"'billing' | 'orders' | 'a_plan' | ['plan'] | 'public' | 'plans'",
-			"'billing' | 'orders' | 'z_backup' | ['backup_plan'] | 'public' | 'plans'",
+			"'billing' | 'TABLE' | 'orders' | 'a_plan' | ['plan'] | 'public' | 'plans' | TRUE",
+			"'billing' | 'TABLE' | 'orders' | 'z_backup' | ['backup_plan'] | 'public' | 'plans' | FALSE",
 		}},
 	} {
 		if got := read(t, tc.view, c); !slices.Equal(got, tc.want) {

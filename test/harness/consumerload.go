@@ -449,7 +449,7 @@ func consumerFinalReads(tenants []string) []txOp {
 }
 
 // inflightRead is the Query of the events in process of the Consumers.
-const inflightRead = "SELECT * FROM system.inflight"
+const inflightRead = "CROSS TENANT SELECT * FROM system.inflight"
 
 // isConsumerStreamName reports whether name is the name of a Stream of the
 // Consumers.

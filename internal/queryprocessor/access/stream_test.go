@@ -97,7 +97,7 @@ func TestTheTotalsOfAStreamCountTheScheduledEvents(t *testing.T) {
 		return fmt.Sprint(out)
 	}
 	of := func(tid string, n, size, scheduled uint64, oldest, next int64) string {
-		return fmt.Sprintf("%+v", TenantStreamStats{HasTenant: true, Tenant: tid, EventCount: n, SizeBytes: size, ScheduledCount: scheduled, OldestVisibleAt: oldest, NextScheduledAt: next})
+		return fmt.Sprintf("%+v", TenantStreamStats{HasTenant: true, Tenant: tid, TenantTypeID: typestest.TenantTypeID, EventCount: n, SizeBytes: size, ScheduledCount: scheduled, OldestVisibleAt: oldest, NextScheduledAt: next})
 	}
 	all := []string{of("a", 3, 25, 1, 100, 500), of("b", 2, 8, 2, 0, 300), of("c", 1, 7, 0, 50, 0)}
 	slices.Sort(all)

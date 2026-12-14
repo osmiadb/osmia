@@ -17,7 +17,6 @@ import (
 	"github.com/osmiadb/osmia/internal/format/shardmap"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
-	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/account"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/sql/exec"
@@ -162,8 +161,9 @@ const (
 	scopeTenant queryScope = iota
 	// scopeGlobal is a Query without a tenant and without CROSS TENANT: it
 	// reads the tables, the Streams, and the DLQs of the Global Shard alone.
-	// The system views that it reads read the other shards that they need,
-	// and a view with rows of the tenants reads every Data Shard.
+	// A view of the namespace system of totals reads every Data Shard too,
+	// and a Query that reads only views of the catalog or of the node opens
+	// no Data Shard.
 	scopeGlobal
 	// scopeCross is a CROSS TENANT query: it reads every Data Shard, and the
 	// SHARED tables from the projection of the node.
@@ -186,9 +186,16 @@ func crossTenant(s syntax.Statement) bool {
 type shardNeeds struct {
 	global     bool
 	dataShards bool
-	// tenantViews is true when the plan reads a view of the namespace
-	// system with rows of the tenants, which reads every Data Shard.
-	tenantViews bool
+	// allShards is true when the plan reads a view of the namespace system
+	// of totals, which sums the Global Shard and every Tenant Shard.
+	allShards bool
+	// globalShard is true when the plan reads the rows without a tenant of
+	// a view of the namespace system, which are on the Global Shard, also
+	// in a CROSS TENANT query.
+	globalShard bool
+	// catalogOnly is true when the plan reads views of the namespace system
+	// that read no shard, and nothing else: it opens no Data Shard.
+	catalogOnly bool
 }
 
 func planNeeds(p plan.Plan) shardNeeds {
@@ -213,6 +220,7 @@ func planNeeds(p plan.Plan) shardNeeds {
 	if len(plan.StreamScans(p)) > 0 {
 		needs.dataShards = true
 	}
+	views, shardViews := 0, 0
 	seen := map[plan.Node]bool{}
 	var walk func(n plan.Node)
 	walk = func(n plan.Node) {
@@ -222,8 +230,9 @@ func planNeeds(p plan.Plan) shardNeeds {
 		seen[n] = true
 		switch n := n.(type) {
 		case *plan.SystemView:
-			if n.View.Access() == systemviews.AccessTenant {
-				needs.dataShards, needs.tenantViews = true, true
+			views++
+			if viewNeeds(n, &needs) {
+				shardViews++
 			}
 		case *plan.DeadLetterScan:
 			needs.dataShards = true
@@ -240,7 +249,32 @@ func planNeeds(p plan.Plan) shardNeeds {
 	for _, sub := range plan.Subqueries(p) {
 		walk(sub)
 	}
+	needs.catalogOnly = views > 0 && shardViews == 0 && !needs.global && !needs.dataShards
 	return needs
+}
+
+// viewNeeds adds to needs the shards that the view n reads in its mode, as
+// catalog.SystemViewSpecOf gives its source. It reports whether the view
+// reads a shard.
+func viewNeeds(n *plan.SystemView, needs *shardNeeds) bool {
+	switch catalog.SystemViewSpecOf(n.View).Source {
+	case catalog.SourceAllShards:
+		needs.allShards = true
+	case catalog.SourceTenantShards:
+		needs.dataShards = true
+	case catalog.SourceDualPartition:
+		switch n.Mode {
+		case catalog.ModeTenant:
+			needs.dataShards = true
+		case catalog.ModeNoTenant:
+			needs.globalShard = true
+		case catalog.ModeCrossTenant:
+			needs.dataShards, needs.globalShard = true, true
+		}
+	case catalog.SourceMetaOnly, catalog.SourceNode:
+		return false
+	}
+	return true
 }
 
 // sharedTables returns the object IDs of the tables without a tenant column
@@ -489,10 +523,10 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 				targetShards = append(targetShards, p.router.Global())
 			}
 		case scopeGlobal:
-			if p.router.Global().ID() != metaSnap.id {
+			if !needs.catalogOnly && p.router.Global().ID() != metaSnap.id {
 				targetShards = append(targetShards, p.router.Global())
 			}
-			if needs.tenantViews {
+			if needs.allShards {
 				for _, sh := range p.router.DataShards() {
 					if sh.ID() != metaSnap.id {
 						targetShards = append(targetShards, sh)
@@ -506,6 +540,9 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 						targetShards = append(targetShards, sh)
 					}
 				}
+			}
+			if needs.globalShard && p.router.Global().ID() != metaSnap.id {
+				targetShards = append(targetShards, p.router.Global())
 			}
 		}
 		shared := scope == scopeCross && needs.global
@@ -580,7 +617,7 @@ func (p *Processor) queryScatterPage(ctx context.Context, req *account.Request, 
 		switch {
 		case tenantShard != nil:
 			mv.dataShards = []*shardSnap{mv.byID[tenantShard.ID()]}
-		case scope == scopeCross, needs.tenantViews:
+		case scope == scopeCross, needs.allShards:
 			for _, sh := range p.router.DataShards() {
 				if snap, ok := mv.byID[sh.ID()]; ok {
 					mv.dataShards = append(mv.dataShards, snap)
@@ -1762,8 +1799,12 @@ func (mc *multiCursor) Close() error {
 }
 
 // SystemLookup scans the data keys of t across the owning shards ("global"
-// for shared tables, "shard_1".."shard_8" for TENANT KEY tables) without
-// recording conflict reads.
+// for the tables without a tenant column, "shard_1".."shard_8" for TENANT
+// KEY tables), or of the events of the Streams on every shard for a nil t,
+// without recording conflict reads. The views of the namespace system that
+// read every shard read through it: the views of totals of a Query without
+// a tenant, and system.inflight in a CROSS TENANT query, which reads the
+// events without a tenant too.
 func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error {
 	switch {
 	case t == nil:
@@ -1777,13 +1818,9 @@ func (mv *MultiView) SystemLookup(t *catalog.Table, lower, upper []byte, fn func
 	return mv.lookupDataShards(lower, upper, fn, "")
 }
 
-// lookupGlobal scans [lower, upper) on Shard 0, as SystemLookup does. A
-// CROSS TENANT query reads the rows of the tenants alone, so it scans
-// nothing there.
+// lookupGlobal scans [lower, upper) on the Global Shard, as SystemLookup
+// does.
 func (mv *MultiView) lookupGlobal(lower, upper []byte, fn func(key, value []byte) error) error {
-	if mv.cross {
-		return nil
-	}
 	if mv.global != nil {
 		return mv.scanSingle(mv.global, lower, upper, fn)
 	}

@@ -140,7 +140,7 @@ var streamsColumns = viewColumns(systemviews.Streams)
 
 // streamRow returns a row of system.streams of the Stream public.name with
 // no cron. A nil value is NULL.
-func streamRow(name, retention string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string, events, size uint64, utilization *osmiav1.Value, unmatched uint64) *osmiav1.Row {
+func streamRow(name, retention string, maxAge, maxSize, maxSizePerTenant *osmiav1.Value, onFull string) *osmiav1.Row {
 	orNull := func(v *osmiav1.Value) *osmiav1.Value {
 		if v == nil {
 			return nullValue()
@@ -148,13 +148,11 @@ func streamRow(name, retention string, maxAge, maxSize, maxSizePerTenant *osmiav
 		return v
 	}
 	return values(stringValue("public"), stringValue(name), stringValue(retention), orNull(maxAge), orNull(maxSize), orNull(maxSizePerTenant), stringValue(onFull),
-		nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0),
-		uint64Value(events), uint64Value(size), orNull(utilization), uint64Value(unmatched))
+		nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0))
 }
 
-// streamsQuery selects every column of system.streams but
-// oldest_unmatched_age, which depends on the time of the statement.
-const streamsQuery = "SELECT schema_name, stream_name, retention, max_age, max_size_bytes, max_size_per_tenant_bytes, on_full, cron, cron_time_zone, cron_next_at, cron_blocked_reason, cron_last_scheduled_at, cron_skipped_count, event_count, size_bytes, utilization_pct, unmatched_count FROM system.streams"
+// streamsQuery selects every column of system.streams.
+const streamsQuery = "SELECT * FROM system.streams"
 
 // CREATE STREAM creates a Stream with the default settings, or with the
 // settings that it writes, and system.streams shows them. ALTER STREAM
@@ -182,13 +180,13 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 				sqlStep("CREATE STREAM IF NOT EXISTS a (max_size = '1 KiB')"),
 			)
 			week := intervalValue(7*24*3600, 0)
-			cl.checkView(t, streamsQuery+" ORDER BY stream_name", nil, streamsColumns[:17], []*osmiav1.Row{
-				streamRow("a", "LIMITS", nil, nil, nil, "REJECT", 0, 0, nil, 0),
-				streamRow("b", "WORKQUEUE", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST", 0, 0, float64Value(0), 0),
+			cl.checkView(t, streamsQuery+" ORDER BY stream_name", nil, streamsColumns, []*osmiav1.Row{
+				streamRow("a", "LIMITS", nil, nil, nil, "REJECT"),
+				streamRow("b", "WORKQUEUE", week, uint64Value(10<<30), uint64Value(100<<20), "DROP_OLDEST"),
 			}, true)
 			cl.execDDL(t, sqlStep("ALTER STREAM b SET (max_age = NULL, max_size = '1 MiB', max_size_per_tenant = NULL, on_full = 'REJECT')"))
-			cl.checkView(t, streamsQuery+" WHERE stream_name = 'b'", nil, streamsColumns[:17], []*osmiav1.Row{
-				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT", 0, 0, float64Value(0), 0),
+			cl.checkView(t, streamsQuery+" WHERE stream_name = 'b'", nil, streamsColumns, []*osmiav1.Row{
+				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT"),
 			}, true)
 			for _, f := range []struct {
 				sql  string
@@ -230,10 +228,10 @@ func TestCreateAlterAndDropStream(t *testing.T) {
 			cl.emitIn(t, "", sqlStep("EMIT INTO s.x TYPE 'e' PAYLOAD X'00'"))
 			cl.execDDL(t, sqlStep("DROP SCHEMA s CASCADE"), sqlStep("CREATE SCHEMA s"), sqlStep("CREATE STREAM s.x"))
 			cl.checkBoth(t, "SELECT "+eventColumns+" FROM s.x", nil, eventColumnsOf, nil, false)
-			cl.checkView(t, streamsQuery+" ORDER BY schema_name, stream_name", nil, streamsColumns[:17], []*osmiav1.Row{
-				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT", 0, 0, float64Value(0), 0),
+			cl.checkView(t, streamsQuery+" ORDER BY schema_name, stream_name", nil, streamsColumns, []*osmiav1.Row{
+				streamRow("b", "WORKQUEUE", nil, uint64Value(1<<20), nil, "REJECT"),
 				values(stringValue("s"), stringValue("x"), stringValue("LIMITS"), nullValue(), nullValue(), nullValue(), stringValue("REJECT"),
-					nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0), uint64Value(0), uint64Value(0), nullValue(), uint64Value(0)),
+					nullValue(), stringValue("UTC"), nullValue(), nullValue(), nullValue(), uint64Value(0)),
 			}, true)
 		},
 	})
@@ -270,7 +268,7 @@ func TestEmitsOfOneEventMakeTheSameEvent(t *testing.T) {
 			// Each event counts its payload and the names and the values of
 			// its headers: 2 + 11 + 4 + 6 + 7 bytes.
 			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, size_bytes FROM system.stream_tenants", []*osmiav1.Column{
-				{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
+				{Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
 			}, []*osmiav1.Row{
 				values(stringValue("acme"), uint64Value(3), uint64Value(90)),
 			}, false)
@@ -649,14 +647,14 @@ func TestTheSizeLimitsOfAStream(t *testing.T) {
 			} {
 				cl.checkEveryEvent(t, "SELECT tenant, type FROM "+w.stream+" ORDER BY tenant NULLS FIRST, type", typed, w.want, true)
 			}
-			cl.checkQueryIn(t, "", "SELECT stream_name, event_count, size_bytes, utilization_pct FROM system.streams WHERE stream_name IN ('full', 'dropping') ORDER BY stream_name", []*osmiav1.Column{
+			cl.checkQueryIn(t, "", "SELECT stream_name, event_count, size_bytes, utilization_pct FROM system.stream_stats WHERE stream_name IN ('full', 'dropping') ORDER BY stream_name", []*osmiav1.Column{
 				{Name: "stream_name", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"}, {Name: "utilization_pct", Type: "Nullable(FLOAT64)"},
 			}, []*osmiav1.Row{
 				values(stringValue("dropping"), uint64Value(1), uint64Value(600<<10), float64Value(600.0/1024*100)),
 				values(stringValue("full"), uint64Value(1), uint64Value(600<<10), float64Value(600.0/1024*100)),
 			}, true)
-			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, utilization_pct FROM system.stream_tenants WHERE stream_name = 'quota' ORDER BY tenant NULLS FIRST", []*osmiav1.Column{
-				{Name: "tenant", Type: "Nullable(STRING)"}, {Name: "event_count", Type: "UINT64"}, {Name: "utilization_pct", Type: "Nullable(FLOAT64)"},
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT tenant, event_count, utilization_pct FROM system.stream_tenants WHERE stream_name = 'quota' ORDER BY tenant", []*osmiav1.Column{
+				{Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "utilization_pct", Type: "Nullable(FLOAT64)"},
 			}, []*osmiav1.Row{
 				values(stringValue("acme"), uint64Value(1), float64Value(600.0/1024*100)),
 				values(stringValue("beta"), uint64Value(1), float64Value(600.0/1024*100)),
@@ -997,8 +995,8 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 					values(nullValue()), values(stringValue("beta")),
 				}, true)
 			}
-			cl.checkQueryIn(t, "", "CROSS TENANT SELECT stream_name, tenant, event_count, size_bytes FROM system.stream_tenants ORDER BY stream_name, tenant NULLS FIRST", []*osmiav1.Column{
-				{Name: "stream_name", Type: "STRING"}, {Name: "tenant", Type: "Nullable(STRING)"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
+			cl.checkQueryIn(t, "", "CROSS TENANT SELECT stream_name, tenant, event_count, size_bytes FROM system.stream_tenants ORDER BY stream_name, tenant", []*osmiav1.Column{
+				{Name: "stream_name", Type: "STRING"}, {Name: "tenant", Type: "STRING"}, {Name: "event_count", Type: "UINT64"}, {Name: "size_bytes", Type: "UINT64"},
 			}, []*osmiav1.Row{
 				values(stringValue("ev"), stringValue("beta"), uint64Value(1), uint64Value(1)),
 				values(stringValue("other"), stringValue("beta"), uint64Value(1), uint64Value(1)),
@@ -1009,9 +1007,10 @@ func TestPurgeTenantDeletesTheEventsOfTheTenant(t *testing.T) {
 }
 
 // system.stream_tenants has a row for each tenant with events in each
-// Stream. A Query with a tenant ID sees the row of its tenant, and a CROSS
-// TENANT query the rows of every tenant. A Query without a tenant and
-// without CROSS TENANT, and a transaction, cannot read the view.
+// Stream, with its tenant type, and no row for the events without a tenant.
+// A Query with a tenant ID sees the row of its tenant, and a CROSS TENANT
+// query the rows of every tenant. A Query without a tenant and without
+// CROSS TENANT, and a transaction, cannot read the view.
 func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -1025,14 +1024,14 @@ func TestSystemStreamTenantsShowsTheTenantsOfTheTransaction(t *testing.T) {
 			cl.emitIn(t, "", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'0102'"))
 			cl.emitIn(t, "acme", sqlStep("EMIT INTO ev TYPE 'e' HEADERS MAP['k' => 'vv'] PAYLOAD X'01'"), sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X'01'"))
 			cl.emitIn(t, "beta", sqlStep("EMIT INTO ev TYPE 'e' PAYLOAD X''"))
-			const sql = "SELECT schema_name, stream_name, tenant, event_count, size_bytes, utilization_pct, unmatched_count, oldest_unmatched_age IS NOT NULL FROM system.stream_tenants"
-			cols := append(viewColumns(systemviews.StreamTenants)[:7], &osmiav1.Column{Type: "BOOL"})
+			const sql = "SELECT schema_name, stream_name, tenant_type, tenant, event_count, size_bytes, utilization_pct, unmatched_count, oldest_unmatched_age IS NOT NULL FROM system.stream_tenants"
+			cols := append(viewColumns(systemviews.StreamTenants)[:8], &osmiav1.Column{Type: "BOOL"})
 			row := func(tenant *osmiav1.Value, n, size uint64, utilization *osmiav1.Value) *osmiav1.Row {
-				return values(stringValue("public"), stringValue("ev"), tenant, uint64Value(n), uint64Value(size), utilization, uint64Value(n), boolValue(true))
+				return values(stringValue("public"), stringValue("ev"), stringValue("public.tk_string"), tenant, uint64Value(n), uint64Value(size), utilization, uint64Value(n), boolValue(true))
 			}
 			acme := row(stringValue("acme"), 2, 5, float64Value(5.0/(1<<20)*100))
 			cl.checkQueryIn(t, "acme", sql, cols, []*osmiav1.Row{acme}, true)
-			cl.checkQueryIn(t, "", "CROSS TENANT "+sql+" ORDER BY tenant NULLS FIRST", cols, []*osmiav1.Row{
+			cl.checkQueryIn(t, "", "CROSS TENANT "+sql+" ORDER BY tenant", cols, []*osmiav1.Row{
 				acme, row(stringValue("beta"), 1, 0, float64Value(0)),
 			}, true)
 			got, _ := cl.query(t, &osmiav1.QueryRequest{Sql: sql})

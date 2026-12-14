@@ -572,11 +572,12 @@ func TestMultiViewEquivalence(t *testing.T) {
 		"CROSS TENANT WITH high AS (SELECT id, score FROM users WHERE score >= 4) SELECT id, score FROM high ORDER BY id",
 		"CROSS TENANT SELECT id, name FROM plans UNION ALL SELECT id, name FROM users ORDER BY id, name",
 		"SELECT schema_name, built_in FROM system.schemas ORDER BY schema_name",
-		"SELECT schema_name, table_name, column_name FROM system.columns ORDER BY schema_name, table_name, ordinal_position",
-		"SELECT schema_name, table_name, column_name FROM system.indexes ORDER BY schema_name, table_name, column_name",
-		"SELECT schema_name, table_name, constraint_name FROM system.constraints ORDER BY schema_name, table_name, constraint_name",
-		"SELECT schema_name, table_name, tenant_column, row_count, size_bytes FROM system.tables ORDER BY schema_name, table_name",
-		"CROSS TENANT SELECT schema_name, table_name, tenant, row_count, size_bytes FROM system.table_tenants ORDER BY schema_name, table_name, tenant",
+		"SELECT schema_name, object_name, column_name FROM system.columns ORDER BY schema_name, object_name, ordinal_position",
+		"SELECT schema_name, object_name, column_name FROM system.indexes ORDER BY schema_name, object_name, column_name",
+		"SELECT schema_name, object_name, constraint_name FROM system.constraints ORDER BY schema_name, object_name, constraint_name",
+		"SELECT schema_name, table_name, scope, tenant_type, tenant_key_column FROM system.tables ORDER BY schema_name, table_name",
+		"SELECT schema_name, table_name, scope, row_count, size_bytes FROM system.table_stats ORDER BY schema_name, table_name",
+		"CROSS TENANT SELECT schema_name, table_name, tenant_type, tenant, row_count, size_bytes FROM system.table_tenants ORDER BY schema_name, table_name, tenant",
 	}
 	for _, sql := range queries {
 		assertSameQuery(t, e, sql)
@@ -629,6 +630,106 @@ func TestMultiViewEquivalence(t *testing.T) {
 		if !ok || de.Reason() != reasons.Unimplemented {
 			t.Errorf("SELECT * FROM %s = %v, want UNIMPLEMENTED", view, err)
 		}
+	}
+}
+
+// Each view of the namespace system opens the shards of its source in the
+// mode of the Query: a view of the catalog opens no Data Shard, a view of
+// totals the Global Shard and every Tenant Shard, a view of the tenants
+// every Tenant Shard and not the Global Shard in a CROSS TENANT query, and
+// system.inflight the Global Shard alone without a tenant, and the Global
+// Shard and every Tenant Shard in a CROSS TENANT query. A mode that the
+// view does not take fails with INVALID_REQUEST.
+func TestSystemViewsOpenTheShardsOfTheirSource(t *testing.T) {
+	e := newMultiEnv(t)
+	e.ddl(
+		step("CREATE TENANT TYPE IF NOT EXISTS tk_string AS STRING"),
+		step("CREATE TABLE users (tn tk_string, id INT64, PRIMARY KEY (id)) TENANT KEY (tn)"),
+		step("CREATE STREAM events"),
+		step("CREATE CONSUMER w ON events"),
+	)
+	byShard := tenantsAcrossAllDataShards(e.router.placement, tkStringID(t, e.query), 1)
+	for _, tns := range byShard {
+		e.execTenant(tns[0], step("INSERT INTO users (id) VALUES (1)"))
+	}
+	opened := func(sql string) (global int64, data []int64) {
+		t.Helper()
+		e.resetCounters()
+		assertSameQuery(t, e, sql)
+		for _, sh := range e.router.dataShards {
+			data = append(data, sh.viewsOpened.Load())
+		}
+		return e.router.global.viewsOpened.Load(), data
+	}
+	every := func(n int64) []int64 {
+		out := make([]int64, len(e.router.dataShards))
+		for i := range out {
+			out[i] = n
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		sql    string
+		global int64
+		data   []int64
+	}{
+		{"SELECT schema_name, table_name, scope, tenant_type, tenant_key_column FROM system.tables ORDER BY table_name", 0, every(0)},
+		{"SELECT t.table_name, (SELECT COUNT(*) FROM system.columns AS c WHERE c.object_name = t.table_name) FROM system.tables AS t ORDER BY t.table_name", 0, every(0)},
+		{"SELECT schema_name, consumer_name FROM system.consumers", 0, every(0)},
+		{"SELECT table_name, row_count FROM system.table_stats ORDER BY table_name", 1, every(1)},
+		{"SELECT consumer_name, inflight_count FROM system.consumer_stats", 1, every(1)},
+		{"CROSS TENANT SELECT table_name, tenant_type, tenant, row_count FROM system.table_tenants ORDER BY tenant", 0, every(1)},
+		{"CROSS TENANT SELECT consumer_name, tenant_type, tenant FROM system.consumer_tenants ORDER BY tenant", 0, every(1)},
+		{"SELECT consumer_name, tenant FROM system.inflight", 1, every(0)},
+		{"CROSS TENANT SELECT consumer_name, tenant FROM system.inflight", 1, every(1)},
+	} {
+		if global, data := opened(tc.sql); global != tc.global || !slices.Equal(data, tc.data) {
+			t.Errorf("%q opened %d views on the Global Shard and %v on the Tenant Shards, want %d and %v", tc.sql, global, data, tc.global, tc.data)
+		}
+	}
+	got, err := runQueryResult(t.Context(), e.query, tenant.Key{}, "CROSS TENANT SELECT tenant_type, tenant FROM system.table_tenants ORDER BY tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rows) != len(byShard) {
+		t.Errorf("system.table_tenants has %d rows, want one for each of the %d tenants", len(got.Rows), len(byShard))
+	}
+	for _, row := range got.Rows {
+		if row[0].IsNull() || row[0].AsString() != "public.tk_string" || row[1].IsNull() {
+			t.Errorf("a row of system.table_tenants has the tenant %v of the type %v, want a tenant of public.tk_string", row[1], row[0])
+		}
+	}
+
+	tn, err := tkString(e.query, byShard["shard_1"][0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		tn  tenant.Key
+		sql string
+	}{
+		{tn, "SELECT * FROM system.tables"},
+		{tn, "SELECT * FROM system.table_stats"},
+		{tn, "SELECT * FROM system.server"},
+		{tenant.Key{}, "CROSS TENANT SELECT * FROM system.tables"},
+		{tenant.Key{}, "CROSS TENANT SELECT * FROM system.stream_stats"},
+		{tenant.Key{}, "CROSS TENANT SELECT * FROM system.table_tenants WHERE schema_name IN (SELECT schema_name FROM system.schemas)"},
+		{tenant.Key{}, "SELECT * FROM system.table_tenants"},
+		{tenant.Key{}, "SELECT * FROM system.consumer_tenants"},
+		{tenant.Key{}, "CROSS TENANT EXCLUDING FENCED SELECT * FROM system.table_tenants"},
+		{tenant.Key{}, "CROSS TENANT EXCLUDING FENCED SELECT * FROM system.inflight"},
+	} {
+		_, err := runQueryResult(t.Context(), e.query, tc.tn, tc.sql)
+		if de, ok := errors.AsType[*dberr.Error](err); !ok || de.Reason() != reasons.InvalidRequest {
+			t.Errorf("%q with the tenant %v = %v, want INVALID_REQUEST", tc.sql, tc.tn.TypeID() != 0, err)
+		}
+	}
+	rows, err := runQueryResult(t.Context(), e.query, tn, "SELECT tenant_type, tenant FROM system.table_tenants")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := tn.Get(); len(rows.Rows) != 1 || rows.Rows[0][1].AsString() != id {
+		t.Errorf("system.table_tenants of one tenant = %v, want the row of %s alone", rows.Rows, id)
 	}
 }
 

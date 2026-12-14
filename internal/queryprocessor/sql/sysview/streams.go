@@ -7,18 +7,20 @@ import (
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types/timeval"
 )
 
 // The views of the Streams list the Streams by namespace and then by name.
-// Each shard that holds events of a Stream keeps its counts: Shard 0 the
-// counts of the events with no tenant, and each Data Shard the counts of
-// the events of its tenants. system.streams sums the counts of every shard,
-// which it reads through SystemLookup, and its utilization_pct is the use of
-// the shard that is closest to max_size, which bounds one shard. The keys
-// of the oldest events of the tenants on each shard name the tenants that
-// have events, so system.stream_tenants reads one key for each tenant, and
-// not for each event.
+// system.streams reads the definitions alone. Each shard that holds events
+// of a Stream keeps its counts: the Global Shard the counts of the events
+// with no tenant, and each Tenant Shard the counts of the events of its
+// tenants. system.stream_stats sums the counts of every shard, which it
+// reads through SystemLookup, and its utilization_pct is the use of the
+// shard that is closest to max_size, which bounds one shard. The keys of
+// the oldest events of the tenants on each shard name the tenants that have
+// events, so system.stream_tenants reads one key for each tenant, and not
+// for each event. It skips the events with no tenant.
 //
 // The counts of a shard keep the visible and the scheduled events apart.
 // event_count, size_bytes, and utilization_pct count both, because both
@@ -76,15 +78,10 @@ func everyShard(c *Context) access.Look {
 	}
 }
 
-// readStreams reads system.streams: each Stream, with its settings and the
-// sums of the counts of its events on every shard.
+// readStreams reads system.streams: each Stream, with its settings. It
+// reads the catalog alone.
 func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value]) error) error {
-	look := everyShard(c)
 	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
-		t, err := access.ReadStreamTotals(look, c.Acct, s.ID)
-		if err != nil {
-			return err
-		}
 		row := systemviews.StreamsRow[types.Value]{
 			SchemaName:            types.StringValue(schema),
 			StreamName:            types.StringValue(name),
@@ -99,18 +96,6 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 			CronBlockedReason:     types.Null(),
 			CronLastScheduledAt:   types.Null(),
 			CronSkippedCount:      types.Uint64Value(0),
-			EventCount:            types.Uint64Value(t.EventCount),
-			SizeBytes:             types.Uint64Value(t.SizeBytes),
-			UtilizationPct:        types.Null(),
-			UnmatchedCount:        types.Uint64Value(0),
-			OldestUnmatchedAge:    types.Null(),
-			ScheduledEventCount:   types.Uint64Value(t.ScheduledCount),
-			NextScheduledAt:       types.Null(),
-		}
-		if t.HasNextScheduled {
-			if row.NextScheduledAt, err = nextScheduledAt(s, t.NextScheduledAt); err != nil {
-				return err
-			}
 		}
 		if s.HasMaxAge {
 			age, ok := timeval.IntervalFromMicros(s.MaxAgeMicros)
@@ -121,10 +106,41 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 		}
 		if s.HasMaxSize {
 			row.MaxSizeBytes = types.Uint64Value(s.MaxSizeBytes)
-			row.UtilizationPct = utilization(t.MaxShardBytes, s.MaxSizeBytes)
 		}
 		if s.HasMaxSizePerTenant {
 			row.MaxSizePerTenantBytes = types.Uint64Value(s.MaxSizePerTenantBytes)
+		}
+		return yield(row)
+	})
+}
+
+// readStreamStats reads system.stream_stats: each Stream, with the sums of
+// the counts of its events on every shard.
+func readStreamStats(c *Context, yield func(row systemviews.StreamStatsRow[types.Value]) error) error {
+	look := everyShard(c)
+	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
+		t, err := access.ReadStreamTotals(look, c.Acct, s.ID)
+		if err != nil {
+			return err
+		}
+		row := systemviews.StreamStatsRow[types.Value]{
+			SchemaName:          types.StringValue(schema),
+			StreamName:          types.StringValue(name),
+			EventCount:          types.Uint64Value(t.EventCount),
+			SizeBytes:           types.Uint64Value(t.SizeBytes),
+			UtilizationPct:      types.Null(),
+			UnmatchedCount:      types.Uint64Value(0),
+			OldestUnmatchedAge:  types.Null(),
+			ScheduledEventCount: types.Uint64Value(t.ScheduledCount),
+			NextScheduledAt:     types.Null(),
+		}
+		if t.HasNextScheduled {
+			if row.NextScheduledAt, err = nextScheduledAt(s, t.NextScheduledAt); err != nil {
+				return err
+			}
+		}
+		if s.HasMaxSize {
+			row.UtilizationPct = utilization(t.MaxShardBytes, s.MaxSizeBytes)
 		}
 		if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, t.UnmatchedCount, t.HasOldestUnmatched, t.OldestUnmatchedAt); err != nil {
 			return err
@@ -134,15 +150,27 @@ func readStreams(c *Context, yield func(row systemviews.StreamsRow[types.Value])
 }
 
 // readStreamTenants reads system.stream_tenants: each tenant with events in
-// each Stream, and the events with no tenant, with their counts. In a
-// transaction with a tenant ID, it reads the events of that tenant alone.
+// each Stream, with their counts. In the mode 1, it reads the events of the
+// tenant of the Query alone.
 func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[types.Value]) error) error {
+	var only tenant.Key
+	if !c.all() {
+		only = c.Tenant
+	}
 	return eachStream(c, func(schema, name string, s *catalog.Stream) error {
-		return access.ReadTenantStreamStats(access.Look(c.Look), c.Acct, s.ID, c.Tenant, func(st access.TenantStreamStats) error {
+		return access.ReadTenantStreamStats(access.Look(c.Look), c.Acct, s.ID, only, func(st access.TenantStreamStats) error {
+			if !st.HasTenant {
+				return nil
+			}
+			typeName, err := c.tenantTypeName(st.TenantTypeID)
+			if err != nil {
+				return err
+			}
 			row := systemviews.StreamTenantsRow[types.Value]{
 				SchemaName:          types.StringValue(schema),
 				StreamName:          types.StringValue(name),
-				Tenant:              types.Null(),
+				TenantType:          types.StringValue(typeName),
+				Tenant:              types.StringValue(st.Tenant),
 				EventCount:          types.Uint64Value(st.EventCount),
 				SizeBytes:           types.Uint64Value(st.SizeBytes),
 				UtilizationPct:      types.Null(),
@@ -151,17 +179,13 @@ func readStreamTenants(c *Context, yield func(row systemviews.StreamTenantsRow[t
 				ScheduledEventCount: types.Uint64Value(st.ScheduledCount),
 				NextScheduledAt:     types.Null(),
 			}
-			var err error
 			if st.ScheduledCount > 0 {
 				if row.NextScheduledAt, err = nextScheduledAt(s, st.NextScheduledAt); err != nil {
 					return err
 				}
 			}
-			if st.HasTenant {
-				row.Tenant = types.StringValue(st.Tenant)
-				if s.HasMaxSizePerTenant {
-					row.UtilizationPct = utilization(st.SizeBytes, s.MaxSizePerTenantBytes)
-				}
+			if s.HasMaxSizePerTenant {
+				row.UtilizationPct = utilization(st.SizeBytes, s.MaxSizePerTenantBytes)
 			}
 			if row.UnmatchedCount, row.OldestUnmatchedAge, err = unmatched(c, s, st.UnmatchedCount, st.UnmatchedCount > 0, st.OldestUnmatchedAt); err != nil {
 				return err

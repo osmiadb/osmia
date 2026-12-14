@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/osmiadb/osmia/internal/gen/defs/systemviews"
 	"github.com/osmiadb/osmia/internal/queryprocessor/access"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types/tenant"
 )
 
 // The views of the definitions list the namespaces in the byte order of
@@ -24,6 +24,22 @@ const (
 	uniqueType     = "UNIQUE"
 	checkType      = "CHECK"
 )
+
+// tableObject is the object_type of a table in the views of the
+// definitions.
+const tableObject = "TABLE"
+
+// scopeName returns the scope of t as the views show it.
+func scopeName(t *catalog.Table) string {
+	switch t.Scope() {
+	case catalog.ScopeTenant:
+		return "TENANT"
+	case catalog.ScopeShared:
+		return "SHARED"
+	case catalog.ScopeGlobal:
+	}
+	return "GLOBAL"
+}
 
 // eachNamespace calls fn with the name and the ID of each namespace of the
 // catalog of c, in the byte order of the names.
@@ -106,14 +122,49 @@ func readTypes(c *Context, yield func(row systemviews.TypesRow[types.Value]) err
 				SchemaName: types.StringValue(schema),
 				TypeName:   types.StringValue(name),
 				BaseType:   types.StringValue(nt.Base.String()),
+				IsTenant:   types.BoolValue(nt.IsTenant),
 			})
 		})
 	})
 }
 
-// readTables reads system.tables: each table, with its size in every
-// tenant, which access.TableSize measures from its keys.
+// readTables reads system.tables: each table, with its scope and its
+// tenant key. It reads the catalog alone.
 func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) error) error {
+	return eachTable(c, func(schema, name string, t *catalog.Table) error {
+		row := systemviews.TablesRow[types.Value]{
+			SchemaName:      types.StringValue(schema),
+			TableName:       types.StringValue(name),
+			Scope:           types.StringValue(scopeName(t)),
+			TenantType:      types.Null(),
+			TenantKeyColumn: types.Null(),
+		}
+		if t.HasTenant() {
+			col, typeName, err := tenantKey(t)
+			if err != nil {
+				return err
+			}
+			row.TenantType, row.TenantKeyColumn = types.StringValue(typeName), types.StringValue(col)
+		}
+		return yield(row)
+	})
+}
+
+// tenantKey returns the name of the tenant column of t, which has one, and
+// the name of its tenant type as <schema>.<type>.
+func tenantKey(t *catalog.Table) (column, typeName string, err error) {
+	i, found := t.ColumnIndex(t.TenantColumn)
+	if !found {
+		return "", "", fmt.Errorf("the table %d has the tenant column %d, which is not a column of the table", t.ID, t.TenantColumn)
+	}
+	col := t.Columns[i]
+	return col.Name, col.Type.NominalTarget().FullName(), nil
+}
+
+// readTableStats reads system.table_stats: each table, with its size in
+// every tenant, which access.TableSize measures from its keys on every
+// shard that holds them.
+func readTableStats(c *Context, yield func(row systemviews.TableStatsRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
 		look := c.Look
 		if c.SystemLookup != nil {
@@ -125,38 +176,39 @@ func readTables(c *Context, yield func(row systemviews.TablesRow[types.Value]) e
 		if err != nil {
 			return err
 		}
-		tenantColumn := types.Null()
-		if t.HasTenant() {
-			i, found := t.ColumnIndex(t.TenantColumn)
-			if !found {
-				return fmt.Errorf("the table %d has the tenant column %d, which is not a column of the table", t.ID, t.TenantColumn)
-			}
-			tenantColumn = types.StringValue(t.Columns[i].Name)
-		}
-		return yield(systemviews.TablesRow[types.Value]{
-			SchemaName:   types.StringValue(schema),
-			TableName:    types.StringValue(name),
-			TenantColumn: tenantColumn,
-			RowCount:     types.Uint64Value(size.Rows),
-			SizeBytes:    types.Uint64Value(size.Bytes),
-			IsShared:     types.BoolValue(t.Shared),
+		return yield(systemviews.TableStatsRow[types.Value]{
+			SchemaName: types.StringValue(schema),
+			TableName:  types.StringValue(name),
+			Scope:      types.StringValue(scopeName(t)),
+			RowCount:   types.Uint64Value(size.Rows),
+			SizeBytes:  types.Uint64Value(size.Bytes),
 		})
 	})
 }
 
 // readTableTenants reads system.table_tenants: each tenant with rows in
 // each table with a tenant column, with its size, which
-// access.TenantSizes measures from its keys. In a transaction with a tenant
-// ID, it reads the rows of that tenant alone.
+// access.TenantSizes measures from its keys. In the mode 1, it reads the
+// tables of the tenant type of the Query, and the rows of its tenant
+// alone.
 func readTableTenants(c *Context, yield func(row systemviews.TableTenantsRow[types.Value]) error) error {
+	var only tenant.Key
+	if !c.all() {
+		only = c.Tenant
+	}
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
-		if !t.HasTenant() {
+		if !t.HasTenant() || !c.all() && t.TenantTypeID() != only.TypeID() {
 			return nil
 		}
-		return access.TenantSizes(c.Look, c.Acct, t, c.Tenant, func(id string, size access.Size) error {
+		_, typeName, err := tenantKey(t)
+		if err != nil {
+			return err
+		}
+		return access.TenantSizes(c.Look, c.Acct, t, only, func(id string, size access.Size) error {
 			return yield(systemviews.TableTenantsRow[types.Value]{
 				SchemaName: types.StringValue(schema),
 				TableName:  types.StringValue(name),
+				TenantType: types.StringValue(typeName),
 				Tenant:     types.StringValue(id),
 				RowCount:   types.Uint64Value(size.Rows),
 				SizeBytes:  types.Uint64Value(size.Bytes),
@@ -172,10 +224,12 @@ func readColumns(c *Context, yield func(row systemviews.ColumnsRow[types.Value])
 		for i, col := range t.Columns {
 			err := yield(systemviews.ColumnsRow[types.Value]{
 				SchemaName:      types.StringValue(schema),
-				TableName:       types.StringValue(name),
+				ObjectType:      types.StringValue(tableObject),
+				ObjectName:      types.StringValue(name),
 				ColumnName:      types.StringValue(col.Name),
 				OrdinalPosition: types.Uint64Value(uint64(i + 1)),
 				DataType:        types.StringValue(col.Type.String()),
+				IsNullable:      types.BoolValue(col.Type.Nullable()),
 				DefaultExpr:     expression(col.Default),
 				GeneratedExpr:   expression(col.Generated),
 				AutoIncrement:   types.BoolValue(col.AutoIncrement),
@@ -197,7 +251,7 @@ func expression(x *catalog.Expression) types.Value {
 }
 
 // readIndexes reads system.indexes: each single-column secondary index of each
-// table, ordered by (schema_name, table_name, column_name).
+// table, ordered by (schema_name, object_name, column_name).
 func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
 		type entry struct {
@@ -216,12 +270,11 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 		for _, e := range entries {
 			err := yield(systemviews.IndexesRow[types.Value]{
 				SchemaName:         types.StringValue(schema),
-				TableName:          types.StringValue(name),
+				ObjectType:         types.StringValue(tableObject),
+				ObjectName:         types.StringValue(name),
 				ColumnName:         types.StringValue(e.col),
 				MultiValued:        types.BoolValue(e.ix.MultiValued(t)),
 				KeyEncodingVersion: types.Uint64Value(uint64(e.ix.KeyVersion)),
-				IsExplicit:         types.BoolValue(true),
-				IsLinkAuto:         types.BoolValue(false),
 			})
 			if err != nil {
 				return err
@@ -231,8 +284,8 @@ func readIndexes(c *Context, yield func(row systemviews.IndexesRow[types.Value])
 	})
 }
 
-// readLinks reads system.links: each declared table link of each table,
-// ordered by (schema_name, table_name, link_name).
+// readLinks reads system.links: each declared link of each table, ordered
+// by (schema_name, object_name, link_name).
 func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
 		if len(t.Links) == 0 {
@@ -251,11 +304,13 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 			}
 			err := yield(systemviews.LinksRow[types.Value]{
 				SchemaName:   types.StringValue(schema),
-				TableName:    types.StringValue(name),
+				ObjectType:   types.StringValue(tableObject),
+				ObjectName:   types.StringValue(name),
 				LinkName:     types.StringValue(l.Name),
 				ColumnNames:  types.ArrayValue(cols),
 				TargetSchema: types.StringValue(l.TargetSchema),
 				TargetName:   types.StringValue(l.TargetName),
+				IsEnforced:   types.BoolValue(l.Enforced),
 			})
 			if err != nil {
 				return err
@@ -266,19 +321,20 @@ func readLinks(c *Context, yield func(row systemviews.LinksRow[types.Value]) err
 }
 
 // readConstraints reads system.constraints: the primary key, the unique
-// constraints, and the CHECK constraints of each table, in that order. The
-// definition of a key is the names of its columns in its order, with ", "
-// between them, and the definition of a CHECK constraint is the SQL text
-// of its condition.
+// constraints, and the CHECK constraints of each table, in that order. A
+// key has the names of its columns in its order, and a CHECK constraint
+// the SQL text of its condition.
 func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types.Value]) error) error {
 	return eachTable(c, func(schema, name string, t *catalog.Table) error {
-		row := func(constraint, kind, definition string, version types.Value) error {
+		row := func(constraint, kind string, columns []types.Value, check, version types.Value) error {
 			return yield(systemviews.ConstraintsRow[types.Value]{
 				SchemaName:         types.StringValue(schema),
-				TableName:          types.StringValue(name),
+				ObjectType:         types.StringValue(tableObject),
+				ObjectName:         types.StringValue(name),
 				ConstraintName:     types.StringValue(constraint),
 				ConstraintType:     types.StringValue(kind),
-				Definition:         types.StringValue(definition),
+				ColumnNames:        types.ArrayValue(columns),
+				CheckExpr:          check,
 				KeyEncodingVersion: version,
 			})
 		}
@@ -286,7 +342,7 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 		if err != nil {
 			return err
 		}
-		if err := row(t.PrimaryKey.Name, primaryKeyType, pk, types.Uint64Value(uint64(t.KeyVersion))); err != nil {
+		if err := row(t.PrimaryKey.Name, primaryKeyType, pk, types.Null(), types.Uint64Value(uint64(t.KeyVersion))); err != nil {
 			return err
 		}
 		for _, u := range t.Uniques {
@@ -294,12 +350,12 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 			if err != nil {
 				return err
 			}
-			if err := row(u.Name, uniqueType, cols, types.Uint64Value(uint64(u.KeyVersion))); err != nil {
+			if err := row(u.Name, uniqueType, cols, types.Null(), types.Uint64Value(uint64(u.KeyVersion))); err != nil {
 				return err
 			}
 		}
 		for _, ch := range t.Checks {
-			if err := row(ch.Name, checkType, ch.Condition.SQL, types.Null()); err != nil {
+			if err := row(ch.Name, checkType, []types.Value{}, types.StringValue(ch.Condition.SQL), types.Null()); err != nil {
 				return err
 			}
 		}
@@ -307,18 +363,17 @@ func readConstraints(c *Context, yield func(row systemviews.ConstraintsRow[types
 	})
 }
 
-// columnList returns the names of the columns ids of t, in their order,
-// with ", " between them.
-func columnList(t *catalog.Table, ids []catalog.ColumnID) (string, error) {
-	names := make([]string, len(ids))
+// columnList returns the names of the columns ids of t, in their order.
+func columnList(t *catalog.Table, ids []catalog.ColumnID) ([]types.Value, error) {
+	names := make([]types.Value, len(ids))
 	for i, id := range ids {
 		name, err := columnName(t, id)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		names[i] = name
+		names[i] = types.StringValue(name)
 	}
-	return strings.Join(names, ", "), nil
+	return names, nil
 }
 
 // columnName returns the name of the column id of t.

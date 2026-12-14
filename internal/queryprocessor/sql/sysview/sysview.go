@@ -6,38 +6,47 @@
 // The type handlers has one method for each view of the list, which returns
 // the reader of the view, or nil for a view that this server does not
 // build. A view added to the list does not compile until its method exists.
-// catalog.SystemViewBuilt tells bind whether a statement can name a view,
-// so a statement on a view that the server does not build fails with
-// UNIMPLEMENTED before it runs. It names the views that have a reader here.
+// catalog.SystemViewSpecOf is the one table of how a statement reads each
+// view: whether the server builds it, in which modes of a Query a statement
+// names it, and where it reads its rows. Bind checks the modes, and a Query
+// over shards opens the shards that the source of the view names. The views
+// that it builds are the views that have a reader here.
 //
 // A reader reads in a Context: the catalog and the keys as the statement
-// reads them, at the snapshot of its transaction, with the writes of the
-// transaction over it. So a definition that the transaction changed shows
-// in the views of its later statements. What a statement reads of a view
-// is no read of its transaction: it decides no conflict, and EXPLAIN shows
-// no row for it. When SystemLookup is set, system.tables reads the data keys
-// of each table through SystemLookup instead of Look so table sizes aggregate
-// across all shards without recording conflicts.
+// reads them, at the snapshot of its Query. What a statement reads of a view
+// is no read of a transaction: it decides no conflict, and EXPLAIN shows no
+// row for it.
+//
+// The views of the definitions read the catalog alone. The views of totals
+// (system.table_stats, system.stream_stats, system.consumer_stats) read
+// the keys of every shard through SystemLookup, and sum them. The views of
+// the tenants (system.table_tenants, system.stream_tenants,
+// system.consumer_tenants) read the tenant of the Query in the mode 1, and
+// every tenant in the mode 3; they have no row without a tenant, and give
+// the tenant type of each row. system.inflight reads the tenant of the
+// Query in the mode 1, the events without a tenant in the mode 2, and every
+// event in the mode 3, which it reads through SystemLookup.
 //
 // Read applies the rule of the view to the rows of its reader. A view of
-// the rule AccessTenant has the column tenant, and a transaction with a
-// tenant ID sees only the rows of its tenant: Read drops each other row,
-// whatever the reader passes. A reader can still narrow what it reads to
-// the tenant of the context.
+// the rule AccessTenant has the column tenant, and a Query with a tenant
+// sees only the rows of its tenant: Read drops each other row, whatever the
+// reader passes. A row of a view with the column tenant_type is of the
+// tenant only when its tenant type is the tenant type of the Query.
 //
 // Each key that a reader reads passes its turn through the account of the
 // statement, so a read that grows with the catalog or with the data stops
-// when the request is canceled, or the transaction holds its snapshot past
-// its limit. A reader holds no row: it passes each row on as it makes it.
+// when the request is canceled, or the Query holds its snapshot past its
+// limit. A reader holds no row: it passes each row on as it makes it.
 //
 // The readers are in files by area: server.go reads system.server,
-// definitions.go the views of the namespaces, the tables, and their
-// columns, indexes, and constraints, streams.go the views of the Streams,
-// and consumers.go the views of the Consumers.
+// definitions.go the views of the namespaces, the types, the tables, and
+// their columns, indexes, and constraints, streams.go the views of the
+// Streams, and consumers.go the views of the Consumers.
 package sysview
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -50,31 +59,71 @@ import (
 
 // LookupFunc scans the data keys of t in [lower, upper) across all shards
 // that hold rows of t without recording conflict reads. With a nil t, it
-// scans the keys on Shard 0 and on every Data Shard, which hold the events
-// of the Streams, one shard after another.
+// scans the keys on the Global Shard and on every Tenant Shard, which hold
+// the events of the Streams, one shard after another.
 type LookupFunc func(t *catalog.Table, lower, upper []byte, fn func(key, value []byte) error) error
 
 // Context is what a reader of a view reads, in one run of a statement.
 type Context struct {
 	// Catalog reads the definitions, and Look reads the keys, as the
-	// statement reads them: at the snapshot of its transaction, with the
-	// writes of the transaction over it. Neither records a read of the
-	// transaction.
+	// statement reads them: at the snapshot of its Query. Neither records
+	// a read.
 	Catalog catalog.Reader
 	Look    catalog.Scan
-	// SystemLookup, when non-nil, reads table data keys for system.tables
-	// across all relevant shards without recording conflict reads.
+	// SystemLookup, when non-nil, reads the keys across every shard that
+	// holds them, for the views of totals and system.inflight.
 	SystemLookup LookupFunc
-	// Tenant is the tenant ID of the transaction, or the zero ID when it
-	// has none.
+	// Mode is the mode of the Query.
+	Mode catalog.QueryMode
+	// Tenant is the tenant of the Query, or the zero Key when it has none.
 	Tenant tenant.Key
 	// Acct is the account of the statement.
 	Acct *account.Statement
 	// Server is the state of the server.
 	Server Server
-	// Now is the transaction time of the statement.
+	// Now is the time of the snapshot of the statement.
 	Now time.Time
+
+	// tenantTypes holds the name of each tenant type, as <schema>.<type>,
+	// by its ID, once a reader asked for one.
+	tenantTypes map[uint64]string
 }
+
+// tenantTypeName returns the name of the tenant type id as <schema>.<type>.
+// The first call reads the names of every type of the catalog.
+func (c *Context) tenantTypeName(id uint64) (string, error) {
+	if c.tenantTypes == nil {
+		names := map[uint64]string{}
+		err := eachNamespace(c, func(schema string, ns catalog.ObjectID) error {
+			return c.names().Names(ns, func(name string, target catalog.NameTarget) error {
+				if target.Kind != catalog.KindType {
+					return nil
+				}
+				d, found, err := c.Catalog.Descriptor(target.ID)
+				if err != nil {
+					return err
+				}
+				if nt, ok := d.(*catalog.NominalType); found && ok && nt.IsTenant {
+					names[uint64(target.ID)] = schema + "." + name
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			return "", err
+		}
+		c.tenantTypes = names
+	}
+	name, ok := c.tenantTypes[id]
+	if !ok {
+		return "", fmt.Errorf("the tenant type %d of a key has no name in the catalog", id)
+	}
+	return name, nil
+}
+
+// all reports whether the reader of a view of the tenants reads every
+// tenant: in the mode 3. It reads the tenant of the Query otherwise.
+func (c *Context) all() bool { return c.Mode == catalog.ModeCrossTenant }
 
 // names returns a Scan of the keys of c, which passes each key through the
 // account of c.
@@ -116,13 +165,14 @@ var views = systemviews.NewTable[*Context, types.Value](handlers{})
 
 // Read calls yield with each row of the view v that the context c sees, as
 // its values in the order of the columns of v. It stops at the first error
-// of yield, and returns it. v is a view that catalog.SystemViewBuilt reports.
+// of yield, and returns it. v is a view that catalog.SystemViewSpecOf
+// reports as built.
 func Read(v systemviews.View, c *Context, yield func(row []types.Value) error) error {
 	r := views.Of(v)
 	if r == nil {
 		return errors.New("read the view " + v.String() + ", which this server does not build")
 	}
-	seen, err := visible(v, c.Tenant, yield)
+	seen, err := visible(v, c, yield)
 	if err != nil {
 		return err
 	}
@@ -130,21 +180,35 @@ func Read(v systemviews.View, c *Context, yield func(row []types.Value) error) e
 }
 
 // visible returns the function that passes to yield each row of the view v
-// that a transaction with the tenant ID tn sees, and drops the other rows.
-// A view of the rule AccessTenant shows a transaction with a tenant ID only
-// the rows whose column tenant has that ID. Every other transaction, and
-// every other view, sees each row.
-func visible(v systemviews.View, tn tenant.Key, yield func(row []types.Value) error) (func(row []types.Value) error, error) {
-	s, ok := tn.Get()
+// that a Query in the context c sees, and drops the other rows. A view of
+// the rule AccessTenant shows a Query with a tenant only the rows whose
+// column tenant has its tenant ID, and whose column tenant_type, when the
+// view has one, names its tenant type. Every other Query, and every other
+// view, sees each row.
+func visible(v systemviews.View, c *Context, yield func(row []types.Value) error) (func(row []types.Value) error, error) {
+	s, ok := c.Tenant.Get()
 	if v.Access() != systemviews.AccessTenant || !ok {
 		return yield, nil
 	}
-	at := slices.IndexFunc(v.Columns(), func(col systemviews.Column) bool { return col.Name() == "tenant" })
+	column := func(name string) int {
+		return slices.IndexFunc(v.Columns(), func(col systemviews.Column) bool { return col.Name() == name })
+	}
+	at, typeAt := column("tenant"), column("tenant_type")
 	if at < 0 {
 		return nil, errors.New("the view " + v.String() + " is read per tenant, and has no column tenant")
 	}
+	typeName := ""
+	if typeAt >= 0 {
+		var err error
+		if typeName, err = c.tenantTypeName(c.Tenant.TypeID()); err != nil {
+			return nil, err
+		}
+	}
 	return func(row []types.Value) error {
 		if t := row[at]; t.IsNull() || t.AsString() != s {
+			return nil
+		}
+		if typeAt >= 0 && row[typeAt].AsString() != typeName {
 			return nil
 		}
 		return yield(row)
@@ -169,6 +233,10 @@ func (handlers) Types(systemviews.View) systemviews.Reader[*Context, systemviews
 
 func (handlers) Tables(systemviews.View) systemviews.Reader[*Context, systemviews.TablesRow[types.Value]] {
 	return readTables
+}
+
+func (handlers) TableStats(systemviews.View) systemviews.Reader[*Context, systemviews.TableStatsRow[types.Value]] {
+	return readTableStats
 }
 
 func (handlers) TableTenants(systemviews.View) systemviews.Reader[*Context, systemviews.TableTenantsRow[types.Value]] {
@@ -207,12 +275,20 @@ func (handlers) Streams(systemviews.View) systemviews.Reader[*Context, systemvie
 	return readStreams
 }
 
+func (handlers) StreamStats(systemviews.View) systemviews.Reader[*Context, systemviews.StreamStatsRow[types.Value]] {
+	return readStreamStats
+}
+
 func (handlers) StreamTenants(systemviews.View) systemviews.Reader[*Context, systemviews.StreamTenantsRow[types.Value]] {
 	return readStreamTenants
 }
 
 func (handlers) Consumers(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumersRow[types.Value]] {
 	return readConsumers
+}
+
+func (handlers) ConsumerStats(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumerStatsRow[types.Value]] {
+	return readConsumerStats
 }
 
 func (handlers) ConsumerTenants(systemviews.View) systemviews.Reader[*Context, systemviews.ConsumerTenantsRow[types.Value]] {

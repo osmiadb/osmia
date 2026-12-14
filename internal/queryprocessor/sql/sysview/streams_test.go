@@ -70,7 +70,7 @@ func putShard(s *state, id catalog.ObjectID, e events) {
 	}))
 }
 
-// system.streams sums the counts of the shards that SystemLookup reads, and
+// system.stream_stats sums the counts of the shards that SystemLookup reads, and
 // its utilization_pct is that of the shard closest to max_size, which
 // bounds each shard. event_count and size_bytes count the visible and the
 // scheduled events, and scheduled_event_count the scheduled ones, the next
@@ -78,7 +78,7 @@ func putShard(s *state, id catalog.ObjectID, e events) {
 // visible events that no Consumer took, and the oldest of them on any shard
 // gives the age, at the time of the statement: not the oldest visible
 // event, which a Consumer took.
-func TestSystemStreamsSumsTheShards(t *testing.T) {
+func TestSystemStreamStatsSumsTheShards(t *testing.T) {
 	meta, shard0, shard1 := newState(), newState(), newState()
 	def := catalog.NewStream(10)
 	def.Retention, def.HasMaxSize, def.MaxSizeBytes = catalog.RetentionWorkQueue, true, 1<<20
@@ -111,8 +111,8 @@ func TestSystemStreamsSumsTheShards(t *testing.T) {
 		}
 		return shard1.scan(lower, upper, fn)
 	}
-	var rows []systemviews.StreamsRow[types.Value]
-	err := readStreams(c, func(row systemviews.StreamsRow[types.Value]) error {
+	var rows []systemviews.StreamStatsRow[types.Value]
+	err := readStreamStats(c, func(row systemviews.StreamStatsRow[types.Value]) error {
 		rows = append(rows, row)
 		return nil
 	})
@@ -120,32 +120,34 @@ func TestSystemStreamsSumsTheShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(rows) != 1 {
-		t.Fatalf("system.streams has %d rows, want 1", len(rows))
+		t.Fatalf("system.stream_stats has %d rows, want 1", len(rows))
 	}
 	r := rows[0]
 	if r.EventCount.AsUint64() != 8 || r.SizeBytes.AsUint64() != 1<<18+1<<19 || r.UtilizationPct.AsFloat64() != 50 {
-		t.Errorf("system.streams gives %v events of %v bytes and a use of %v%%, want 8 events of %d bytes and a use of 50%%", literal(t, r.EventCount), literal(t, r.SizeBytes), literal(t, r.UtilizationPct), 1<<18+1<<19)
+		t.Errorf("system.stream_stats gives %v events of %v bytes and a use of %v%%, want 8 events of %d bytes and a use of 50%%", literal(t, r.EventCount), literal(t, r.SizeBytes), literal(t, r.UtilizationPct), 1<<18+1<<19)
 	}
 	if r.UnmatchedCount.AsUint64() != 3 || r.OldestUnmatchedAge.AsInterval().Micros() != 2_000_000 {
-		t.Errorf("system.streams gives %v unmatched events, the oldest %v old, want 3, the oldest 2 s old", literal(t, r.UnmatchedCount), literal(t, r.OldestUnmatchedAge))
+		t.Errorf("system.stream_stats gives %v unmatched events, the oldest %v old, want 3, the oldest 2 s old", literal(t, r.UnmatchedCount), literal(t, r.OldestUnmatchedAge))
 	}
 	if r.ScheduledEventCount.AsUint64() != 3 || r.NextScheduledAt.IsNull() || r.NextScheduledAt.AsTimestamp().Micros() != acme.next {
-		t.Errorf("system.streams gives %v scheduled events, the next at %v, want 3, the next at %d", literal(t, r.ScheduledEventCount), literal(t, r.NextScheduledAt), acme.next)
+		t.Errorf("system.stream_stats gives %v scheduled events, the next at %v, want 3, the next at %d", literal(t, r.ScheduledEventCount), literal(t, r.NextScheduledAt), acme.next)
 	}
 }
 
 // system.stream_tenants has a row for each tenant with events, visible or
-// scheduled, and for the events with no tenant: one row, also when a
-// Consumer holds positions of the tenant. A tenant with scheduled events
-// alone has no unmatched event and no age, and a tenant with no scheduled
-// event has a next_scheduled_at of NULL. A transaction with a tenant ID
-// sees the row of its tenant alone.
+// scheduled, in a CROSS TENANT query: one row, also when a Consumer holds
+// positions of the tenant, with its tenant type, and no row for the events
+// with no tenant. A tenant with scheduled events alone has no unmatched
+// event and no age, and a tenant with no scheduled event has a
+// next_scheduled_at of NULL. A Query with a tenant sees the row of its
+// tenant alone.
 func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 	s := newState()
 	def := catalog.NewStream(10)
 	def.Retention = catalog.RetentionWorkQueue
 	s.object(t, catalog.NoNamespace, catalog.PublicName, &catalog.Namespace{ID: catalog.PublicID})
 	s.object(t, catalog.PublicID, "jobs", def)
+	s.tenantType(t)
 	now := time.Unix(1000, 0)
 	tenants := []struct {
 		kt keyspace.Tenant
@@ -175,13 +177,16 @@ func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 	readAs := func(tn string) map[string]systemviews.StreamTenantsRow[types.Value] {
 		t.Helper()
 		c := s.context(t, tn)
+		if tn == "" {
+			c = s.crossContext(t)
+		}
 		c.Now = now
 		got := map[string]systemviews.StreamTenantsRow[types.Value]{}
 		err := readStreamTenants(c, func(row systemviews.StreamTenantsRow[types.Value]) error {
-			name := "NULL"
-			if !row.Tenant.IsNull() {
-				name = row.Tenant.AsString()
+			if row.TenantType.AsString() != "public.tk_string" {
+				t.Errorf("a row of system.stream_tenants has the tenant type %v, want 'public.tk_string'", literal(t, row.TenantType))
 			}
+			name := row.Tenant.AsString()
 			if _, dup := got[name]; dup {
 				t.Errorf("system.stream_tenants has two rows of the tenant %s", name)
 			}
@@ -194,17 +199,16 @@ func TestSystemStreamTenantsCountsTheScheduledEvents(t *testing.T) {
 		return got
 	}
 	all := readAs("")
-	if len(all) != 3 {
-		t.Fatalf("system.stream_tenants has the rows %v, want one for each of the 3 owners of events", all)
+	if len(all) != 2 {
+		t.Fatalf("system.stream_tenants has the rows %v, want one for each of the 2 tenants with events", all)
 	}
 	for name, want := range map[string]struct {
 		events, scheduled, unmatched uint64
 		next                         int64
 		age                          int64
 	}{
-		"NULL": {2, 1, 1, tenants[0].e.next, 1_000_000},
-		"a":    {2, 0, 1, 0, 1_500_000},
-		"b":    {3, 3, 0, tenants[2].e.next, 0},
+		"a": {2, 0, 1, 0, 1_500_000},
+		"b": {3, 3, 0, tenants[2].e.next, 0},
 	} {
 		r := all[name]
 		if r.EventCount.AsUint64() != want.events || r.ScheduledEventCount.AsUint64() != want.scheduled || r.UnmatchedCount.AsUint64() != want.unmatched {

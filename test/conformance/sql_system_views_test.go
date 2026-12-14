@@ -32,11 +32,12 @@ const (
 )
 
 // The views of the definitions list the namespaces, with public and system,
-// and each table with its tenant column, its columns with their types as a
-// statement writes them, its single-column secondary indexes with
-// column_name, multi_valued, and key_encoding_version, and its constraints with their columns in order and the names that
-// the DB gives. A table with rows has rows and bytes in system.tables. Each
-// view has the columns of the list of the views.
+// and each table with its scope and its tenant key, its columns with their
+// types as a statement writes them, its single-column secondary indexes
+// with column_name, multi_valued, and key_encoding_version, and its
+// constraints with their columns in order and the names that the DB gives.
+// A table with rows has rows and bytes in system.table_stats. Each view has
+// the columns of the list of the views.
 func TestSystemViewsListTheDefinitions(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -58,27 +59,31 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 				values(str("system"), boolValue(true)),
 			}, false)
 			cl.checkView(t, "SELECT * FROM system.columns", nil, viewColumns(systemviews.Columns), []*osmiav1.Row{
-				values(str("public"), str("docs"), str("tenant_id"), u64(1), str("public.tk_string"), null(), null(), boolValue(false)),
-				values(str("public"), str("docs"), str("id"), u64(2), str("INT64"), null(), null(), boolValue(false)),
-				values(str("public"), str("docs"), str("total"), u64(3), str("Nullable(DECIMAL(12, 2))"), null(), null(), boolValue(false)),
-				values(str("public"), str("docs"), str("tags"), u64(4), str("Array(STRING)"), null(), null(), boolValue(false)),
-				values(str("public"), str("plans"), str("id"), u64(1), str("INT64"), null(), null(), boolValue(false)),
-				values(str("public"), str("plans"), str("name"), u64(2), str("STRING"), null(), null(), boolValue(false)),
+				values(str("public"), str("TABLE"), str("docs"), str("tenant_id"), u64(1), str("public.tk_string"), boolValue(false), null(), null(), boolValue(false)),
+				values(str("public"), str("TABLE"), str("docs"), str("id"), u64(2), str("INT64"), boolValue(false), null(), null(), boolValue(false)),
+				values(str("public"), str("TABLE"), str("docs"), str("total"), u64(3), str("Nullable(DECIMAL(12, 2))"), boolValue(true), null(), null(), boolValue(false)),
+				values(str("public"), str("TABLE"), str("docs"), str("tags"), u64(4), str("Array(STRING)"), boolValue(false), null(), null(), boolValue(false)),
+				values(str("public"), str("TABLE"), str("plans"), str("id"), u64(1), str("INT64"), boolValue(false), null(), null(), boolValue(false)),
+				values(str("public"), str("TABLE"), str("plans"), str("name"), u64(2), str("STRING"), boolValue(false), null(), null(), boolValue(false)),
 			}, false)
 			cl.checkView(t, "SELECT * FROM system.indexes", nil, viewColumns(systemviews.Indexes), []*osmiav1.Row{
-				values(str("public"), str("docs"), str("tags"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("docs"), str("total"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
+				values(str("public"), str("TABLE"), str("docs"), str("tags"), boolValue(true), u64(1)),
+				values(str("public"), str("TABLE"), str("docs"), str("total"), boolValue(false), u64(1)),
 			}, true)
 			cl.checkView(t, "SELECT * FROM system.constraints", nil, viewColumns(systemviews.Constraints), []*osmiav1.Row{
-				values(str("public"), str("docs"), str("_pkey"), str("PRIMARY_KEY"), str("id"), u64(1)),
-				values(str("public"), str("plans"), str("plans_key"), str("PRIMARY_KEY"), str("id"), u64(1)),
-				values(str("public"), str("plans"), str("_name_id_key"), str("UNIQUE"), str("name, id"), u64(1)),
+				values(str("public"), str("TABLE"), str("docs"), str("_pkey"), str("PRIMARY_KEY"), arrayValue(str("id")), null(), u64(1)),
+				values(str("public"), str("TABLE"), str("plans"), str("plans_key"), str("PRIMARY_KEY"), arrayValue(str("id")), null(), u64(1)),
+				values(str("public"), str("TABLE"), str("plans"), str("_name_id_key"), str("UNIQUE"), arrayValue(str("name"), str("id")), null(), u64(1)),
 			}, false)
-			tables := viewColumns(systemviews.Tables)
-			cl.checkView(t, "SELECT schema_name, table_name, tenant_column, row_count > 0, size_bytes > 0 FROM system.tables", nil,
-				[]*osmiav1.Column{tables[0], tables[1], tables[2], {Type: "BOOL"}, {Type: "BOOL"}}, []*osmiav1.Row{
-					values(str("public"), str("docs"), str("tenant_id"), boolValue(true), boolValue(true)),
-					values(str("public"), str("plans"), null(), boolValue(false), boolValue(false)),
+			cl.checkView(t, "SELECT * FROM system.tables", nil, viewColumns(systemviews.Tables), []*osmiav1.Row{
+				values(str("public"), str("docs"), str("TENANT"), str("public.tk_string"), str("tenant_id")),
+				values(str("public"), str("plans"), str("GLOBAL"), null(), null()),
+			}, false)
+			stats := viewColumns(systemviews.TableStats)
+			cl.checkView(t, "SELECT schema_name, table_name, scope, row_count > 0, size_bytes > 0 FROM system.table_stats", nil,
+				[]*osmiav1.Column{stats[0], stats[1], stats[2], {Type: "BOOL"}, {Type: "BOOL"}}, []*osmiav1.Row{
+					values(str("public"), str("docs"), str("TENANT"), boolValue(true), boolValue(true)),
+					values(str("public"), str("plans"), str("GLOBAL"), boolValue(false), boolValue(false)),
 				}, false)
 			got, res := cl.query(t, &osmiav1.QueryRequest{Sql: "SELECT * FROM system.tables"})
 			if got.code != 0 {
@@ -95,8 +100,8 @@ func TestSystemViewsListTheDefinitions(t *testing.T) {
 }
 
 // system.table_tenants has a row for each tenant with rows in a table with
-// a tenant column. A Query with a tenant ID sees the row of its tenant
-// alone, and system.tables shows it the tables of every tenant.
+// a tenant column, with its tenant type, in a CROSS TENANT query. A Query
+// with a tenant sees the row of its tenant alone.
 func TestSystemTableTenantsShowsTheTenantsOfTheQuery(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -111,20 +116,15 @@ func TestSystemTableTenantsShowsTheTenantsOfTheQuery(t *testing.T) {
 			cl.batchIn(t, "a", sqlStep("INSERT INTO docs (id, total, tags) VALUES (1, NULL, ARRAY[]), (2, 1, ARRAY['y'])"))
 			cl.batchIn(t, "b", sqlStep("INSERT INTO docs (id, total, tags) VALUES (3, NULL, ARRAY[])"))
 
-			const tenants = "SELECT schema_name, table_name, tenant, row_count > 0, size_bytes > 0 FROM system.table_tenants"
+			const tenants = "SELECT schema_name, table_name, tenant_type, tenant, row_count > 0, size_bytes > 0 FROM system.table_tenants"
 			columns := viewColumns(systemviews.TableTenants)
-			columns = []*osmiav1.Column{columns[0], columns[1], columns[2], {Type: "BOOL"}, {Type: "BOOL"}}
+			columns = []*osmiav1.Column{columns[0], columns[1], columns[2], columns[3], {Type: "BOOL"}, {Type: "BOOL"}}
 			row := func(tn string) *osmiav1.Row {
-				return values(stringValue("public"), stringValue("docs"), stringValue(tn), boolValue(true), boolValue(true))
+				return values(stringValue("public"), stringValue("docs"), stringValue("public.tk_string"), stringValue(tn), boolValue(true), boolValue(true))
 			}
 			cl.checkQueryIn(t, "", "CROSS TENANT "+tenants, columns, []*osmiav1.Row{row("a"), row("b")}, false)
 			cl.checkQueryIn(t, "a", tenants, columns, []*osmiav1.Row{row("a")}, false)
 			cl.checkQueryIn(t, "c", tenants, columns, nil, false)
-
-			const tables = "SELECT table_name, row_count > 0 FROM system.tables"
-			cols := []*osmiav1.Column{viewColumns(systemviews.Tables)[1], {Type: "BOOL"}}
-			all := []*osmiav1.Row{values(stringValue("docs"), boolValue(true)), values(stringValue("plans"), boolValue(true))}
-			cl.checkQueryIn(t, "c", tables, cols, all, false)
 		},
 	})
 }
@@ -140,8 +140,8 @@ func TestSystemViewsShowTheCommittedDefinitions(t *testing.T) {
 		run: func(t *testing.T, c combination) {
 			s := startIn(t, c.configuration)
 			cl := newClient(t, s, c.entryPoint)
-			const names = "SELECT table_name, column_name FROM system.columns"
-			columns := viewColumns(systemviews.Columns)[1:3]
+			const names = "SELECT object_name, column_name FROM system.columns"
+			columns := viewColumns(systemviews.Columns)[2:4]
 			cl.checkView(t, names, nil, columns, nil, false)
 			cl.execDDL(t, sqlStep(createViewPlans))
 			plans := []*osmiav1.Row{values(stringValue("plans"), stringValue("id")), values(stringValue("plans"), stringValue("name"))}
@@ -174,7 +174,7 @@ func TestSystemViewsAreReadOnly(t *testing.T) {
 			for _, sql := range []string{
 				"INSERT INTO system.schemas (schema_name, built_in) VALUES ('x', FALSE)",
 				"INSERT INTO system.schemas (schema_name, built_in) SELECT * FROM system.schemas",
-				"UPDATE system.tables SET row_count = 0",
+				"UPDATE system.tables SET table_name = 'x'",
 				"DELETE FROM system.columns",
 				"TRUNCATE TABLE system.indexes",
 			} {
@@ -256,9 +256,10 @@ func TestSystemServerShowsTheServer(t *testing.T) {
 }
 
 // system.indexes lists every declared single-column secondary index, and a
-// LINK adds none, with schema_name, table_name, column_name,
-// multi_valued, key_encoding_version, explicit, and link_auto, ordered by
-// (schema_name, table_name, column_name).
+// LINK adds none, with schema_name, object_type, object_name, column_name,
+// multi_valued, and key_encoding_version, ordered by (schema_name,
+// object_name, column_name). system.links lists each link with whether it
+// is ENFORCED.
 func TestSystemIndexesOrderingAndLinkIndexes(t *testing.T) {
 	parallel(t)
 	runScenario(t, scenario{
@@ -274,19 +275,26 @@ func TestSystemIndexesOrderingAndLinkIndexes(t *testing.T) {
 				sqlStep("CREATE TABLE z_tbl (id INT64, parent INT64, z_col INT64, a_arr Array(STRING), PRIMARY KEY (id), INDEX (z_col), INDEX (a_arr), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
 				sqlStep("CREATE TABLE a_tbl (id INT64, parent Nullable(INT64), m_col STRING, PRIMARY KEY (id), INDEX (m_col), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
 				sqlStep("CREATE TABLE alpha.b_tbl (id INT64, tags Array(INT64), b_col INT64, PRIMARY KEY (id), INDEX (tags), INDEX (b_col))"),
-				sqlStep("CREATE TABLE link_only (id INT64, parent INT64, PRIMARY KEY (id), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent))"),
+				sqlStep("CREATE TABLE link_only (id INT64, parent INT64, PRIMARY KEY (id), LINK parent_link (parent) TO parents ENFORCED, INDEX (parent), LINK soft_link (parent) TO parents)"),
 			)
 			str, u64 := stringValue, uint64Value
 			cl.checkView(t, "SELECT * FROM system.indexes", nil, viewColumns(systemviews.Indexes), []*osmiav1.Row{
-				values(str("alpha"), str("b_tbl"), str("b_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
-				values(str("alpha"), str("b_tbl"), str("tags"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("a_tbl"), str("m_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("a_tbl"), str("parent"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("link_only"), str("parent"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("z_tbl"), str("a_arr"), boolValue(true), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("z_tbl"), str("parent"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
-				values(str("public"), str("z_tbl"), str("z_col"), boolValue(false), u64(1), boolValue(true), boolValue(false)),
+				values(str("alpha"), str("TABLE"), str("b_tbl"), str("b_col"), boolValue(false), u64(1)),
+				values(str("alpha"), str("TABLE"), str("b_tbl"), str("tags"), boolValue(true), u64(1)),
+				values(str("public"), str("TABLE"), str("a_tbl"), str("m_col"), boolValue(false), u64(1)),
+				values(str("public"), str("TABLE"), str("a_tbl"), str("parent"), boolValue(false), u64(1)),
+				values(str("public"), str("TABLE"), str("link_only"), str("parent"), boolValue(false), u64(1)),
+				values(str("public"), str("TABLE"), str("z_tbl"), str("a_arr"), boolValue(true), u64(1)),
+				values(str("public"), str("TABLE"), str("z_tbl"), str("parent"), boolValue(false), u64(1)),
+				values(str("public"), str("TABLE"), str("z_tbl"), str("z_col"), boolValue(false), u64(1)),
 			}, true)
+			links := viewColumns(systemviews.Links)
+			cl.checkView(t, "SELECT object_name, link_name, is_enforced FROM system.links WHERE object_name IN ('a_tbl', 'link_only')", nil,
+				[]*osmiav1.Column{links[2], links[3], links[7]}, []*osmiav1.Row{
+					values(str("a_tbl"), str("parent_link"), boolValue(true)),
+					values(str("link_only"), str("parent_link"), boolValue(true)),
+					values(str("link_only"), str("soft_link"), boolValue(false)),
+				}, false)
 			cl.checkBoth(t, "EXPLAIN SELECT id FROM link_only WHERE parent = 1", nil, explainColumns, []*osmiav1.Row{
 				keyRead("link_only", "INDEX", "parent", "parent"),
 			}, true)

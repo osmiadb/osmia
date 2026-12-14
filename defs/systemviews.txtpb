@@ -9,7 +9,7 @@ accesses {
 accesses {
   name: "tenant"
   title: "Per tenant"
-  description: "Read by the rules of a table that declares `TENANT KEY (tenant)`. A transaction or `Query` with a tenant ID sees only the rows of its tenant. A `Query` without a tenant ID sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
+  description: "Read by the rules of a table that declares `TENANT KEY (tenant)`. A `Query` with a tenant ID sees only the rows of its tenant. A `CROSS TENANT` query sees every row, and needs the privilege to read across tenants. `monitor` reads every row without that privilege"
 }
 accesses {
   name: "owner"
@@ -53,9 +53,11 @@ views {
   name: "shards"
   access: "operator"
   columns { name: "shard_id" type: "STRING" description: "The ID of the shard (`'meta'`, `'global'`, `'shard_1'`, and so on)" }
+  columns { name: "shard_kind" type: "STRING" description: "`'META'` for the Meta Shard, `'GLOBAL'` for the Global Shard, and `'TENANT'` for a Tenant Shard" }
   columns { name: "epoch" type: "UINT64" description: "The `epoch` of the current `ShardMap`" }
-  columns { name: "bucket_start" type: "UINT64" nullable: true description: "The start of the range of the virtual buckets that the shard serves, included. `NULL` for Meta, Shard 0, and a shard dedicated to a pinned tenant" }
+  columns { name: "bucket_start" type: "UINT64" nullable: true description: "The start of the range of the virtual buckets that the shard serves, included. `NULL` for the Meta Shard, the Global Shard, and a shard dedicated to a pinned tenant" }
   columns { name: "bucket_end" type: "UINT64" nullable: true description: "The end of the range of the virtual buckets that the shard serves, not included. `NULL` for the same shards as `bucket_start`" }
+  columns { name: "pinned_tenant_type" type: "STRING" nullable: true description: "The tenant type, as `<schema>.<type>`, of the tenant that the shard is dedicated to. `NULL` for any other shard" }
   columns { name: "pinned_tenant" type: "STRING" nullable: true description: "The tenant ID that the shard is dedicated to. `NULL` for any other shard" }
   columns { name: "leader_node_id" type: "STRING" nullable: true description: "The node ID of the current leader. `NULL` when the shard has no leader" }
   columns { name: "replicas" type: "Array" element: "STRING" description: "The node IDs of the nodes that have a replica" }
@@ -81,22 +83,32 @@ views {
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "type_name" type: "STRING" description: "The name of the nominal type" }
   columns { name: "base_type" type: "STRING" description: "The underlying scalar type" }
+  columns { name: "is_tenant" type: "BOOL" description: "Whether `CREATE TENANT TYPE` defined the type" }
 }
 views {
   name: "tables"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
-  columns { name: "tenant_column" type: "STRING" nullable: true description: "The name of the column that `TENANT KEY` declares. `NULL` for a table that does not declare `TENANT KEY`" }
+  columns { name: "scope" type: "STRING" description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)" }
+  columns { name: "tenant_type" type: "STRING" nullable: true description: "The tenant type of `TENANT KEY`, as `<schema>.<type>`. `NULL` unless `scope` is `'TENANT'`" }
+  columns { name: "tenant_key_column" type: "STRING" nullable: true description: "The name of the column that `TENANT KEY` declares. `NULL` unless `scope` is `'TENANT'`" }
+}
+views {
+  name: "table_stats"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "scope" type: "STRING" description: "`'TENANT'` (the table declares `TENANT KEY`), `'GLOBAL'`, or `'SHARED'` (the table declares `SHARED`)" }
   columns { name: "row_count" type: "UINT64" description: "The number of the rows (an estimate)" }
-  columns { name: "size_bytes" type: "UINT64" description: "The total size of the table and its indexes, in bytes" }
-  columns { name: "is_shared" type: "BOOL" description: "Whether the table declares `SHARED`" }
+  columns { name: "size_bytes" type: "UINT64" description: "The total size of the table and its indexes, in bytes: the sum over every Tenant Shard when `scope` is `'TENANT'`, and the size on the Global Shard otherwise" }
 }
 views {
   name: "table_tenants"
   access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
   columns { name: "tenant" type: "STRING" description: "The tenant ID" }
   columns { name: "row_count" type: "UINT64" description: "The number of the rows (an estimate)" }
   columns { name: "size_bytes" type: "UINT64" description: "The size, in bytes" }
@@ -105,10 +117,12 @@ views {
   name: "columns"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
+  columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "column_name" type: "STRING" description: "The name of the column" }
   columns { name: "ordinal_position" type: "UINT64" description: "The position of the column (counted from 1)" }
   columns { name: "data_type" type: "STRING" description: "The name of the type (for example `'INT64'`, `'Nullable(STRING)'`, `'DECIMAL(12, 2)'`)" }
+  columns { name: "is_nullable" type: "BOOL" description: "Whether the column takes `NULL`" }
   columns { name: "default_expr" type: "STRING" nullable: true description: "The `DEFAULT` expression. `NULL` when none is given" }
   columns { name: "generated_expr" type: "STRING" nullable: true description: "The expression of a generated column. `NULL` for an ordinary column" }
   columns { name: "auto_increment" type: "BOOL" description: "Whether `AUTO_INCREMENT` is declared" }
@@ -117,31 +131,34 @@ views {
   name: "indexes"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
+  columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "column_name" type: "STRING" description: "The name of the indexed column" }
   columns { name: "multi_valued" type: "BOOL" description: "Whether it is a multi-valued index of an `Array(T)`" }
   columns { name: "key_encoding_version" type: "UINT64" description: "The version of the encoding of the keys of the entries of the index" }
-  columns { name: "is_explicit" type: "BOOL" description: "Whether an explicit `INDEX (<column>)` is declared" }
-  columns { name: "is_link_auto" type: "BOOL" description: "Whether a non-primary-key-prefix `LINK` maintains the index" }
 }
 views {
   name: "links"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
+  columns { name: "object_name" type: "STRING" description: "The name of the object that declares the link" }
   columns { name: "link_name" type: "STRING" description: "The name of the link" }
   columns { name: "column_names" type: "Array" element: "STRING" description: "The constituent columns of the link, in order" }
   columns { name: "target_schema" type: "STRING" description: "The namespace of the target table" }
   columns { name: "target_name" type: "STRING" description: "The name of the target table" }
+  columns { name: "is_enforced" type: "BOOL" description: "Whether the link is `LINK ... ENFORCED`" }
 }
 views {
   name: "constraints"
   access: "authenticated"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
-  columns { name: "table_name" type: "STRING" description: "The name of the table" }
+  columns { name: "object_type" type: "STRING" description: "The kind of the object: `'TABLE'`" }
+  columns { name: "object_name" type: "STRING" description: "The name of the object" }
   columns { name: "constraint_name" type: "STRING" description: "The name of the constraint" }
   columns { name: "constraint_type" type: "STRING" description: "`'PRIMARY_KEY'`, `'UNIQUE'`, or `'CHECK'`" }
-  columns { name: "definition" type: "STRING" description: "The columns of the constraint in order, or the condition of `CHECK`" }
+  columns { name: "column_names" type: "Array" element: "STRING" description: "The columns of a primary key or a unique constraint, in order. An empty array for `'CHECK'`" }
+  columns { name: "check_expr" type: "STRING" nullable: true description: "The condition of `'CHECK'`. `NULL` for `'PRIMARY_KEY'` and `'UNIQUE'`" }
   columns { name: "key_encoding_version" type: "UINT64" nullable: true description: "The version of the encoding of the keys. For a primary key, the version of the rows of the table. For a unique constraint, the version of its entries. `NULL` for a `CHECK` constraint" }
 }
 views {
@@ -160,6 +177,12 @@ views {
   columns { name: "cron_blocked_reason" type: "STRING" nullable: true description: "Why the tick waits without being emitted: `'STREAM_FULL'` or `'DISK_FULL'`. `NULL` when it does not wait" }
   columns { name: "cron_last_scheduled_at" type: "TIMESTAMP" nullable: true description: "The scheduled time of the last tick that was emitted. `NULL` when none has been emitted" }
   columns { name: "cron_skipped_count" type: "UINT64" description: "The total number of the ticks that were not emitted" }
+}
+views {
+  name: "stream_stats"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
   columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds, in bytes" }
   columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size` (0 to 100). `NULL` when there is no limit" }
@@ -173,10 +196,11 @@ views {
   access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "stream_name" type: "STRING" description: "The name of the Stream" }
-  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID. `NULL` for the events with no tenant" }
+  columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
+  columns { name: "tenant" type: "STRING" description: "The tenant ID" }
   columns { name: "event_count" type: "UINT64" description: "The number of the events that it holds" }
   columns { name: "size_bytes" type: "UINT64" description: "The size of what it holds, in bytes" }
-  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant`. `NULL` for the row of the events with no tenant, and when there is no limit" }
+  columns { name: "utilization_pct" type: "FLOAT64" nullable: true description: "The use relative to `max_size_per_tenant`. `NULL` when there is no limit" }
   columns { name: "unmatched_count" type: "UINT64" description: "The number of the visible events of a `'WORKQUEUE'` Stream that match no filter" }
   columns { name: "oldest_unmatched_age" type: "INTERVAL" nullable: true description: "The age of the oldest of those events" }
   columns { name: "scheduled_event_count" type: "UINT64" description: "The number of the scheduled events that it holds and that are not visible" }
@@ -197,6 +221,16 @@ views {
   columns { name: "retry_delay_max" type: "INTERVAL" description: "The setting `retry_delay_max`" }
   columns { name: "dead_letter_max_age" type: "INTERVAL" nullable: true description: "The setting `dead_letter_max_age`. `NULL` when there is no limit" }
   columns { name: "dead_letter_max_size_bytes" type: "UINT64" nullable: true description: "The setting `dead_letter_max_size`, in bytes. `NULL` when there is no limit" }
+}
+views {
+  name: "consumer_stats"
+  access: "authenticated"
+  columns { name: "schema_name" type: "STRING" description: "The namespace" }
+  columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
+  columns { name: "stream_schema" type: "STRING" description: "The namespace of the Stream that it reads" }
+  columns { name: "stream_name" type: "STRING" description: "The name of the Stream that it reads" }
+  columns { name: "state" type: "STRING" description: "`'ACTIVE'` (delivering) or `'PAUSED'` (paused)" }
+  columns { name: "paused_at" type: "TIMESTAMP" nullable: true description: "The time at which it was paused. `NULL` when it is not paused" }
   columns { name: "worker_count" type: "UINT64" description: "The number of the connected `Consume` streams" }
   columns { name: "lag_count" type: "UINT64" description: "The number of the pending events" }
   columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process" }
@@ -206,15 +240,14 @@ views {
   columns { name: "dead_letter_count" type: "UINT64" description: "The number of the events in the DLQ now" }
   columns { name: "dead_letter_size_bytes" type: "UINT64" description: "The size of the DLQ now, in bytes" }
   columns { name: "dead_letter_dropped_count" type: "UINT64" description: "The total number of the events that `dead_letter_max_age` or `dead_letter_max_size` removed from the DLQ" }
-  columns { name: "state" type: "STRING" description: "`'ACTIVE'` (delivering) or `'PAUSED'` (paused)" }
-  columns { name: "paused_at" type: "TIMESTAMP" nullable: true description: "The time at which it was paused. `NULL` when it is not paused" }
 }
 views {
   name: "consumer_tenants"
   access: "tenant"
   columns { name: "schema_name" type: "STRING" description: "The namespace" }
   columns { name: "consumer_name" type: "STRING" description: "The name of the Consumer" }
-  columns { name: "tenant" type: "STRING" nullable: true description: "The tenant ID. `NULL` for the events with no tenant" }
+  columns { name: "tenant_type" type: "STRING" description: "The tenant type, as `<schema>.<type>`" }
+  columns { name: "tenant" type: "STRING" description: "The tenant ID" }
   columns { name: "lag_count" type: "UINT64" description: "The number of the pending events" }
   columns { name: "inflight_count" type: "UINT64" description: "The number of the events in process" }
   columns { name: "oldest_pending_age" type: "INTERVAL" nullable: true description: "How long the oldest pending event has waited" }
@@ -344,3 +377,32 @@ retired: "queries.sql"
 retired: "tables.table_kind"
 retired: "tables.time_index_column"
 retired: "tables.ttl_interval"
+retired: "tables.tenant_column"
+retired: "tables.row_count"
+retired: "tables.size_bytes"
+retired: "tables.is_shared"
+retired: "columns.table_name"
+retired: "indexes.table_name"
+retired: "indexes.is_explicit"
+retired: "indexes.is_link_auto"
+retired: "links.table_name"
+retired: "constraints.table_name"
+retired: "constraints.definition"
+retired: "streams.event_count"
+retired: "streams.size_bytes"
+retired: "streams.utilization_pct"
+retired: "streams.unmatched_count"
+retired: "streams.oldest_unmatched_age"
+retired: "streams.scheduled_event_count"
+retired: "streams.next_scheduled_at"
+retired: "consumers.worker_count"
+retired: "consumers.lag_count"
+retired: "consumers.inflight_count"
+retired: "consumers.oldest_pending_age"
+retired: "consumers.blocked_ordering_keys"
+retired: "consumers.dropped_unconsumed_count"
+retired: "consumers.dead_letter_count"
+retired: "consumers.dead_letter_size_bytes"
+retired: "consumers.dead_letter_dropped_count"
+retired: "consumers.state"
+retired: "consumers.paused_at"

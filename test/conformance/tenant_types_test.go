@@ -90,9 +90,9 @@ func TestTheScopeOfATableFollowsItsElements(t *testing.T) {
 				sqlStep("CREATE TABLE notes (tn tk_string, id INT64, body STRING, PRIMARY KEY (id)) TENANT KEY (tn)"),
 				sqlStep("CREATE TABLE plans (id INT64, PRIMARY KEY (id)) SHARED"),
 			)
-			cl.checkQueryIn(t, "", "SELECT table_name, is_shared FROM system.tables WHERE table_name IN ('notes', 'plans') ORDER BY table_name",
-				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "is_shared", Type: "BOOL"}},
-				[]*osmiav1.Row{values(stringValue("notes"), boolValue(false)), values(stringValue("plans"), boolValue(true))}, true)
+			cl.checkQueryIn(t, "", "SELECT table_name, scope, tenant_type FROM system.tables WHERE table_name IN ('notes', 'plans') ORDER BY table_name",
+				[]*osmiav1.Column{{Name: "table_name", Type: "STRING"}, {Name: "scope", Type: "STRING"}, {Name: "tenant_type", Type: "Nullable(STRING)"}},
+				[]*osmiav1.Row{values(stringValue("notes"), stringValue("TENANT"), stringValue("public.tk_string")), values(stringValue("plans"), stringValue("SHARED"), nullValue())}, true)
 		},
 	})
 }

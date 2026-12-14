@@ -267,6 +267,14 @@ func TestThePassBackfillsAndExpiresTheDeliveries(t *testing.T) {
 		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
 			t.Fatal(err)
 		}
+		// The deliveries ended at their ack_wait and wait for the backoff of
+		// their first delivery, at most retry_delay_min and a quarter of it.
+		if _, err := clk.Advance(time.Duration(c.RetryDelayMinMicros+c.RetryDelayMinMicros/4) * time.Microsecond); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.AdvanceTransitions(t.Context(), clk.Now()); err != nil {
+			t.Fatal(err)
+		}
 		again, err := w.Next(t.Context())
 		if err != nil {
 			t.Fatal(err)

@@ -22,8 +22,8 @@ import (
 // ConsumerTotals is what the shards hold of the state of one Consumer: the
 // sums of the counts of each shard.
 type ConsumerTotals struct {
-	// InflightCount is the number of the events in delivery or waiting for
-	// a redelivery.
+	// InflightCount is the number of the events in process: in delivery,
+	// waiting for a redelivery, or deferred.
 	InflightCount uint64
 	// DLQCount is the number of the events in the DLQ, and DLQBytes the sum
 	// of their sizes.
@@ -49,7 +49,7 @@ func ReadConsumerTotals(look Look, acct *account.Statement, id catalog.ObjectID)
 		if err != nil {
 			return err
 		}
-		t.InflightCount += m.ShardInflightCount
+		t.InflightCount += m.ShardInProcessCount
 		t.DLQCount += m.ShardDLQCount
 		t.DLQBytes += m.ShardDLQBytes
 		t.DroppedUnconsumedCount += m.DroppedUnconsumedCount
@@ -127,7 +127,7 @@ func consumerTenant(look Look, acct *account.Statement, id uint64, kt keyspace.T
 		stats = &s
 		return nil
 	})
-	if err != nil || stats == nil || stats.LagCount+stats.InflightCount+stats.DLQCount == 0 {
+	if err != nil || stats == nil || stats.PendingCount()+stats.InProcess()+stats.DLQCount == 0 {
 		return err
 	}
 	return fn(ConsumerTenant{Tenant: kt, Stats: *stats})
@@ -148,38 +148,43 @@ func hasKey(look Look, acct *account.Statement, key func() ([]byte, error)) (boo
 	return found, err
 }
 
-// InflightEvent is an event in delivery or waiting for a redelivery of a
-// Consumer.
+// InflightEvent is an event in process of a Consumer: in delivery, waiting
+// for a redelivery, or deferred.
 type InflightEvent struct {
 	Tenant   keyspace.Tenant
 	EventID  [16]byte
 	Inflight keyspace.ConsumerInflight
 }
 
-// ReadInflight calls fn with each event of the tenant kt in delivery or
-// waiting for a redelivery of the Consumer id, in the order of the event
-// IDs, as look reads them. It passes each key through acct, when it is not
-// nil.
+// ReadInflight calls fn with each event of the tenant kt in process of the
+// Consumer id, in the order of the event IDs in each band of its events, as
+// look reads them. It passes each key through acct, when it is not nil.
 func ReadInflight(look Look, acct *account.Statement, id catalog.ObjectID, kt keyspace.Tenant, fn func(InflightEvent) error) error {
-	span, err := keyspace.ConsumerInflightSpan(uint64(id), kt)
-	if err != nil {
-		// A tenant ID that a key cannot hold has no events.
-		return nil
+	for _, b := range []keyspace.ConsumerBand{keyspace.BandInStream, keyspace.BandOutOfStream} {
+		span, err := keyspace.ConsumerInflightSpan(uint64(id), kt, b)
+		if err != nil {
+			// A tenant ID that a key cannot hold has no events.
+			return nil
+		}
+		err = look(span.Start, span.End, func(k, v []byte) error {
+			if err := pass(acct, len(k)+len(v)); err != nil {
+				return err
+			}
+			_, _, _, eventID, err := keyspace.DecodeConsumerInflightKey(k)
+			if err != nil {
+				return err
+			}
+			f, err := keyspace.DecodeConsumerInflight(v)
+			if err != nil {
+				return err
+			}
+			return fn(InflightEvent{Tenant: kt, EventID: eventID, Inflight: f})
+		})
+		if err != nil {
+			return err
+		}
 	}
-	return look(span.Start, span.End, func(k, v []byte) error {
-		if err := pass(acct, len(k)+len(v)); err != nil {
-			return err
-		}
-		_, _, eventID, err := keyspace.DecodeConsumerInflightKey(k)
-		if err != nil {
-			return err
-		}
-		f, err := keyspace.DecodeConsumerInflight(v)
-		if err != nil {
-			return err
-		}
-		return fn(InflightEvent{Tenant: kt, EventID: eventID, Inflight: f})
-	})
+	return nil
 }
 
 // pass passes size bytes through acct, or through nothing when acct is nil,

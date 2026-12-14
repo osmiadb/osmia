@@ -133,7 +133,7 @@ func TestTheEntryOfASettlementOfARedrivenEventWritesAtMostItsBound(t *testing.T)
 // backfill skips within their bounds.
 func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
 	c := testConsumer(10, 1)
-	c.Start, c.MaxInflightPerTenant = ConsumerStartEarliest, 5000
+	c.Start, c.MaxInflightPerTenant, c.MaxInflight = ConsumerStartEarliest, 5000, 5000
 	e := newConsumerEnv(newTestSet().add(c, "#"))
 	var ops []commitrequest.StreamOp
 	n := commitrequest.MaxSeekEvents + 20
@@ -154,7 +154,7 @@ func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
 	seek := seekOf(c, longTenant, commitrequest.SeekEarliest, 0, 0)
 	checkBound(t, e, "a SEEK that starts a backfill", seek.MaxWrites, seek)
 	st := e.checkConsumer(t, c)
-	if len(st.seeking) != 1 || st.meta.ShardInflightCount != 0 {
+	if len(st.seeking) != 1 || st.meta.ShardInProcessCount != 0 {
 		t.Fatalf("after the SEEK the counts are %+v with %d backfills, want none in process and a backfill", st.meta, len(st.seeking))
 	}
 	redrive := e.redriveOf(t, c, ds[n-1], ds[n-2])
@@ -307,4 +307,49 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 			t.Fatalf("workQueue %t: the counts are %+v, want an empty DLQ and 2 redriven", workQueue, st.meta)
 		}
 	}
+}
+
+// The entry of a DEFER writes at most what MaxWrites counts for it: a DEFER
+// that writes the record again with its new state and moves the key of the
+// earliest waiting event of the tenant, and a DEFER at max_defer, which
+// moves the event to the DLQ. The settlements of a Queue also take their
+// events out of the counts of the Queue, within the same bounds.
+func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.Start, c.MaxDefer = ConsumerStartEarliest, 1
+	q := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1 << 20})
+	e := newConsumerEnv(newTestSet().add(c, "#").add(q, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range 2 {
+		ops = append(ops, e.event(1, longTenant, longType, longKey(byte('a'+i))))
+		ev := e.queueEvent(q, longTenant)
+		ev.Event.Type, ev.Event.HasOrderingKey, ev.Event.OrderingKey = longType, true, longKey(byte('a'+i))
+		ops = append(ops, ev)
+	}
+	e.mustCommit(t, ops...)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	settle := func(name string, c Consumer, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) {
+		t.Helper()
+		op := settleOf(t, c, d, action, reason)
+		op.HasDelay, op.DelayMicros = action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Second.Microseconds()
+		checkBound(t, e, name, func() (int, error) { return op.MaxWrites(false) }, op)
+	}
+	ds := e.deliver(t, c, 2)
+	settle("a DEFER that writes the record again", c, ds[0], commitrequest.SettleDefer, longReason)
+	e.clk.add(time.Second)
+	again := e.deliver(t, c, 1)
+	if len(again) != 1 || again[0].DeferCount != 1 {
+		t.Fatalf("got %+v, want the delivery after the DEFER", again)
+	}
+	settle("a DEFER at max_defer", c, again[0], commitrequest.SettleDefer, "")
+	qs := e.deliver(t, q, 2)
+	if len(qs) != 2 {
+		t.Fatalf("got %d deliveries of the queue, want 2", len(qs))
+	}
+	settle("an ACK of an event of a queue", q, qs[0], commitrequest.SettleAck, "")
+	settle("a TERM of an event of a queue", q, qs[1], commitrequest.SettleTerm, longReason)
+	redrive := e.redriveOf(t, q, qs[1])
+	checkBound(t, e, "a REDRIVE of a queue", redrive.MaxWrites, redrive)
+	e.checkConsumer(t, c)
+	e.checkConsumer(t, q)
 }

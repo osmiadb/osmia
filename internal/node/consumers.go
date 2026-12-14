@@ -66,9 +66,11 @@ type consumerSet struct {
 }
 
 // setStream is a Stream of a consumerSet: its retention, its Consumers in
-// increasing order of their IDs, and the tree of their filters.
+// increasing order of their IDs, and the tree of their filters. The Stream
+// of a Queue has the Queue as its one Consumer, which takes every event.
 type setStream struct {
 	workQueue bool
+	queue     bool
 	ids       []uint64
 	topics    topicTree
 }
@@ -94,6 +96,9 @@ func (s *consumerSet) Match(stream logentry.StreamID, typ string) []uint64 {
 	st, ok := s.streams[stream]
 	if !ok {
 		return nil
+	}
+	if st.queue {
+		return st.ids
 	}
 	return st.topics.match(typ)
 }
@@ -182,7 +187,33 @@ func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
 		}
 		set.streams[logentry.StreamID(d.def.ID)] = st
 	}
+	queues, err := listQueues(v)
+	if err != nil {
+		return nil, err
+	}
+	for _, q := range queues {
+		id := uint64(q.def.ID)
+		set.consumers[id] = adjudicatorQueue(q.def, q.schema+"."+q.name)
+		set.streams[logentry.StreamID(id)] = &setStream{queue: true, ids: []uint64{id}}
+	}
 	return set, nil
+}
+
+// adjudicatorQueue returns the Queue q, whose name with its namespace is
+// name, as the Adjudicator decides its deliveries: the one Consumer of its
+// Stream, with the ID of the Queue, which takes every event of the Stream
+// and holds the size limits of the Queue.
+func adjudicatorQueue(q *catalog.Queue, name string) adjudicator.Consumer {
+	return adjudicator.Consumer{
+		ID: uint64(q.ID), Stream: logentry.StreamID(q.ID), Start: adjudicator.ConsumerStartLatest, IsQueue: true, Name: name,
+		Limits: commitrequest.StreamLimits{
+			HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, HasMaxSizePerTenant: q.HasMaxSizePerTenant, MaxSizePerTenant: q.MaxSizePerTenantBytes, IsQueue: true,
+		},
+		MaxInflightPerTenant: q.MaxInflightPerTenant, MaxInflight: q.MaxInflight, AckWaitMicros: q.AckWaitMicros, MaxDeliver: q.MaxDeliver, MaxDefer: q.MaxDefer,
+		RetryDelayMinMicros: q.RetryDelayMinMicros, RetryDelayMaxMicros: q.RetryDelayMaxMicros,
+		HasDeadLetterMaxAge: q.HasDeadLetterMaxAge, DeadLetterMaxAge: q.DeadLetterMaxAge,
+		HasDeadLetterMaxSize: q.HasDeadLetterMaxSize, DeadLetterMaxSize: q.DeadLetterMaxSize,
+	}
 }
 
 // adjudicatorConsumer returns the Consumer c as the Adjudicator decides its
@@ -190,7 +221,7 @@ func buildConsumerSet(v *statemachine.View) (*consumerSet, error) {
 func adjudicatorConsumer(c *catalog.Consumer) adjudicator.Consumer {
 	out := adjudicator.Consumer{
 		ID: uint64(c.ID), Stream: logentry.StreamID(c.Stream), StartAtMicros: c.StartAtMicros,
-		MaxInflightPerTenant: c.MaxInflightPerTenant, AckWaitMicros: c.AckWaitMicros, MaxDeliver: c.MaxDeliver,
+		MaxInflightPerTenant: c.MaxInflightPerTenant, MaxInflight: c.MaxInflight, AckWaitMicros: c.AckWaitMicros, MaxDeliver: c.MaxDeliver, MaxDefer: c.MaxDefer,
 		RetryDelayMinMicros: c.RetryDelayMinMicros, RetryDelayMaxMicros: c.RetryDelayMaxMicros,
 		HasDeadLetterMaxAge: c.HasDeadLetterMaxAge, DeadLetterMaxAge: c.DeadLetterMaxAge,
 		HasDeadLetterMaxSize: c.HasDeadLetterMaxSize, DeadLetterMaxSize: c.DeadLetterMaxSize,
@@ -469,11 +500,11 @@ func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.L
 	if err := n.router.CatchUpCatalog(ctx, minCatalog, ids...); err != nil {
 		return nil, err
 	}
-	def, qualifiedName, metaVer, err := n.consumerNamed(name)
+	id, stream, qualifiedName, metaVer, err := n.consumerNamed(name)
 	if err != nil {
 		return nil, err
 	}
-	w := n.consumers.attach(uint64(def.ID), logentry.StreamID(def.Stream), qualifiedName)
+	w := n.consumers.attach(uint64(id), logentry.StreamID(stream), qualifiedName)
 	// A term that ended before the attach did not detach the worker.
 	for _, sh := range n.shards {
 		if _, err := sh.leading(); err != nil {
@@ -482,7 +513,7 @@ func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.L
 		}
 	}
 	if n.meta.catalogVersion() > metaVer {
-		exists, err := n.consumerExists(def.ID)
+		exists, err := n.consumerExists(id)
 		if err != nil {
 			w.Close()
 			return nil, err
@@ -495,7 +526,8 @@ func (n *Node) Subscribe(ctx context.Context, name string, minCatalog logentry.L
 	return w, nil
 }
 
-// consumerExists reports whether the Consumer descriptor id exists in Meta.
+// consumerExists reports whether the descriptor id of a Consumer or a Queue
+// exists in Meta.
 func (n *Node) consumerExists(id catalog.ObjectID) (bool, error) {
 	v, err := n.meta.machine.Views().View()
 	if err != nil {
@@ -505,55 +537,65 @@ func (n *Node) consumerExists(id catalog.ObjectID) (bool, error) {
 	return consumerIn(v, id)
 }
 
-// consumerIn reports whether the Consumer descriptor id exists in the
-// catalog of the state v of Meta.
+// consumerIn reports whether the descriptor id of a Consumer or a Queue
+// exists in the catalog of the state v of Meta.
 func consumerIn(v *statemachine.View, id catalog.ObjectID) (bool, error) {
 	d, found, err := catalog.Get(v.Get).Descriptor(id)
 	if err != nil || !found {
 		return false, err
 	}
-	_, ok := d.(*catalog.Consumer)
-	return ok, nil
+	switch d.(type) {
+	case *catalog.Consumer, *catalog.Queue:
+		return true, nil
+	}
+	return false, nil
 }
 
-// consumerNamed returns the definition of the Consumer name in the catalog
-// of Meta, its qualified name, and Meta's catalog version at the read.
-func (n *Node) consumerNamed(name string) (*catalog.Consumer, string, logentry.LSN, error) {
+// consumerNamed returns the object ID of the Consumer or the Queue name in
+// the catalog of Meta, the object ID of its Stream, which is the Queue for a
+// Queue, its qualified name, and Meta's catalog version at the read.
+func (n *Node) consumerNamed(name string) (id, stream catalog.ObjectID, qualified string, version logentry.LSN, err error) {
 	schema, object, ok := strings.Cut(name, ".")
 	if !ok {
 		schema, object = catalog.PublicName, name
 	}
-	qualified := schema + "." + object
+	qualified = schema + "." + object
 	v, err := n.meta.machine.Views().View()
 	if err != nil {
-		return nil, "", 0, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
+		return 0, 0, "", 0, dberr.New(reasons.LeaderUnavailable, "the meta state machine stopped")
 	}
 	defer func() { _ = v.Close() }()
 	get := catalog.Get(v.Get)
 	notFound := catalog.NotFound(catalog.ObjectConsumer, qualified)
 	ns, found, err := get.Name(catalog.NoNamespace, schema)
 	if err != nil {
-		return nil, "", 0, err
+		return 0, 0, "", 0, err
 	}
 	if !found || ns.Kind != catalog.KindNamespace {
-		return nil, "", 0, notFound
+		return 0, 0, "", 0, notFound
 	}
 	target, found, err := get.Name(ns.ID, object)
 	if err != nil {
-		return nil, "", 0, err
+		return 0, 0, "", 0, err
 	}
-	if !found || target.Kind != catalog.KindConsumer {
-		return nil, "", 0, notFound
+	if !found || (target.Kind != catalog.KindConsumer && target.Kind != catalog.KindQueue) {
+		return 0, 0, "", 0, notFound
 	}
 	d, found, err := get.Descriptor(target.ID)
 	if err != nil {
-		return nil, "", 0, err
+		return 0, 0, "", 0, err
 	}
-	c, ok := d.(*catalog.Consumer)
-	if !found || !ok {
-		return nil, "", 0, fmt.Errorf("the name of the consumer %d names no definition of a consumer", target.ID)
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		if found {
+			return d.ID, d.Stream, qualified, v.CatalogVersion(), nil
+		}
+	case *catalog.Queue:
+		if found {
+			return d.ID, d.ID, qualified, v.CatalogVersion(), nil
+		}
 	}
-	return c, qualified, v.CatalogVersion(), nil
+	return 0, 0, "", 0, fmt.Errorf("the name of the consumer or queue %d names no definition of one", target.ID)
 }
 
 // attach adds a worker to the subscription of the Consumer id of the Stream
@@ -1070,14 +1112,16 @@ func (n *Node) consumerStream(sh *shardUnit, id uint64) (logentry.StreamID, bool
 // the pass did not finish, in one request: the backfill of a Consumer that takes the events
 // from before it was on the shard, the backfills of the SEEKs that give
 // their events in later entries, or the expiry of the deliveries whose
-// ack_wait passed and the limits of the DLQs. A Consumer whose redelivery
-// became due can deliver again. It reports false when there is none.
+// ack_wait passed and the limits of the DLQs. A Consumer with an event that
+// waits for a redelivery or is deferred and is due can deliver again: the
+// key of the earliest such event of each tenant in the state says it, and
+// no request is needed. It reports false when there is none.
 //
 // The step reads ConsumerState once for each Consumer that it checks. It
 // takes its decision from that read, and records with pend the next
-// deadline of a delivery or a redelivery that the read found, and the time
-// at which the oldest event of a DLQ passes its dead_letter_max_age, also
-// in a step that runs a request. The Adjudicator moves a deadline out of
+// deadline of a delivery that the read found, the time at which the next
+// waiting event becomes due, and the time at which the oldest event of a
+// DLQ passes its dead_letter_max_age, also in a step that runs a request. The Adjudicator moves a deadline out of
 // the next ones at the first read after it passed, so a later read finds it
 // due, but not next. From the read that found it pending, a deadline that
 // passes later in the pass stays the next transition of the shard, and the
@@ -1123,7 +1167,17 @@ func (n *Node) consumerTransition(ctx context.Context, sh *shardUnit, v *statema
 		if dlqAt > now {
 			p.pend(dlqAt)
 		}
-		coldInflight := !st.Loaded && meta.ShardInflightCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
+		waitAt, waiting, err := waitDue(v, id)
+		if err != nil {
+			return false, err
+		}
+		switch {
+		case waiting && waitAt <= now:
+			n.consumers.ready(sh, []uint64{id})
+		case waiting:
+			p.pend(waitAt)
+		}
+		coldInflight := !st.Loaded && meta.ShardDeliveringCount > 0 && (!testport.Enabled || !testport.Defect(defectConsumerColdStartIgnoresInflight))
 		if w := (passWork{consumerExpireWork, id}); !p.finished(w) && (st.Due || dlqDue || coldInflight) {
 			return true, n.consumerOp(ctx, sh, commitrequest.ConsumerExpire{Stream: c.Stream, Consumer: id}, w)
 		}
@@ -1164,6 +1218,19 @@ func consumerMeta(v *statemachine.View, id uint64) (keyspace.ConsumerShardMeta, 
 	return m, err == nil, err
 }
 
+// waitDue returns the earliest time at which an event of the Consumer id on
+// the shard of v that waits for a redelivery or is deferred is due, and
+// whether it has such an event. At that time, the Consumer can deliver
+// again.
+func waitDue(v *statemachine.View, id uint64) (at int64, found bool, err error) {
+	key, _, found, err := firstKey(v, keyspace.ConsumerWaitDueSpan(id))
+	if err != nil || !found {
+		return 0, false, err
+	}
+	_, at, _, err = keyspace.DecodeConsumerWaitDueKey(key)
+	return at, err == nil, err
+}
+
 // dlqDue returns when the oldest event of the DLQ of c on the shard of v
 // passes its dead_letter_max_age, and whether a limit of the DLQ has events
 // to delete at the leader time now.
@@ -1171,7 +1238,7 @@ func dlqDue(v *statemachine.View, c adjudicator.Consumer, meta keyspace.Consumer
 	if meta.ShardDLQCount == 0 {
 		return 0, false, nil
 	}
-	if c.HasDeadLetterMaxSize && meta.ShardDLQBytes > c.DeadLetterMaxSize {
+	if used := meta.ShardDLQBytes + meta.ShardOutOfStreamBytes; c.HasDeadLetterMaxSize && (used > c.DeadLetterMaxSize || used < meta.ShardDLQBytes) {
 		due = true
 	}
 	if !c.HasDeadLetterMaxAge {

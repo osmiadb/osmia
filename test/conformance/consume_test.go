@@ -599,7 +599,8 @@ func TestTheEventsOfAnOrderingKeyAreInProcessOneAtATime(t *testing.T) {
 	}))
 }
 
-// A delivery whose ack_wait passes comes again at once, with a new receipt.
+// A delivery whose ack_wait passes comes again after the backoff of
+// retry_delay_min, with a new receipt.
 // A settlement with the receipt of the delivery that expired fails with
 // RECEIPT_INVALID. A worker that ends its stream leaves its deliveries in
 // process until their ack_wait passes.
@@ -618,6 +619,8 @@ func TestAnExpiredDeliveryComesAgainAndItsReceiptIsInvalid(t *testing.T) {
 		adv(9 * time.Second)
 		cs.quiet(t)
 		adv(time.Second)
+		cs.quiet(t)
+		adv(1250 * time.Millisecond)
 		second := cs.next(t)
 		if second.GetDeliverCount() != 2 || second.GetReceipt() == first.GetReceipt() || second.GetEventId() != first.GetEventId() {
 			t.Fatalf("after ack_wait, the stream got %v, want the second delivery of %v", second, first)
@@ -626,6 +629,8 @@ func TestAnExpiredDeliveryComesAgainAndItsReceiptIsInvalid(t *testing.T) {
 			t.Errorf("the settlements of an expired delivery = %q, want RECEIPT_INVALID", got)
 		}
 		adv(10 * time.Second)
+		cs.quiet(t)
+		adv(2500 * time.Millisecond)
 		third := cs.next(t)
 		adv(10 * time.Second)
 		cs.quiet(t)
@@ -685,6 +690,8 @@ func TestTheAckWaitOfADeliveryIsTheOneOfItsDelivery(t *testing.T) {
 		adv(9 * time.Second)
 		cs.quiet(t)
 		adv(2 * time.Second)
+		cs.quiet(t)
+		adv(1250 * time.Millisecond)
 		second := cs.next(t)
 		if second.GetAckWait().AsDuration() != time.Minute || second.GetDeliverCount() != 2 {
 			t.Errorf("the delivery after the ALTER = %v, want the ack_wait of 1 minute", second)
@@ -709,6 +716,10 @@ func TestADeliveryThatReachesMaxDeliverComesNoMore(t *testing.T) {
 		again := cs.next(t)
 		cl.settleOK(t, nakAction(again.GetReceipt(), durationpb.New(0), ""))
 		adv(10 * time.Second)
+		cs.quiet(t)
+		// The expired delivery waits for the backoff of retry_delay_min, 1
+		// second, with a jitter of a quarter of it.
+		adv(1250 * time.Millisecond)
 		last := cs.next(t)
 		if last.GetType() != "expire" || last.GetDeliverCount() != 2 {
 			t.Fatalf("after ack_wait, the stream got %v, want the second delivery of expire", last)

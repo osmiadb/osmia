@@ -73,12 +73,12 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 	const id, other = 5, 6
 	live, held, both, done, others := keyspace.ForTenant(typestest.TenantTypeID, "live"), keyspace.ForTenant(typestest.TenantTypeID, "held"), keyspace.ForTenant(typestest.TenantTypeID, "both"), keyspace.ForTenant(typestest.TenantTypeID, "done"), keyspace.ForTenant(typestest.TenantTypeID, "others")
 	s.live(live, 10)
-	s.stats(id, live, keyspace.ConsumerTenantStats{LagCount: 2})
+	s.stats(id, live, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 2}})
 	s.owner(held, 3, keyspace.StreamOwnerConsumer(id))
 	s.stats(id, held, keyspace.ConsumerTenantStats{DLQCount: 1, DLQBytes: 7})
 	s.live(both, 20)
 	s.owner(both, 1, keyspace.StreamOwnerConsumer(id))
-	s.stats(id, both, keyspace.ConsumerTenantStats{InflightCount: 1})
+	s.stats(id, both, keyspace.ConsumerTenantStats{OutOfStream: keyspace.ConsumerBandCounts{DeferredCount: 1}})
 	s.live(done, 30)
 	s.stats(id, done, keyspace.ConsumerTenantStats{SeekEpoch: 4})
 	s.owner(others, 2, keyspace.StreamOwnerConsumer(other))
@@ -102,7 +102,7 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 		return got
 	}
 	all := read(tenant.Key{})
-	if len(all) != 3 || all["live"].LagCount != 2 || all["held"].DLQBytes != 7 || all["both"].InflightCount != 1 {
+	if len(all) != 3 || all["live"].PendingCount() != 2 || all["held"].DLQBytes != 7 || all["both"].InProcess() != 1 {
 		t.Errorf("the tenants of the Consumer = %+v, want live, held, and both with their counts", all)
 	}
 	held1, err := tenant.Parse(typestest.TenantTypeID, "held", "the tenant ID")
@@ -120,7 +120,7 @@ func TestReadConsumerTenantsFindsEachTenantOnce(t *testing.T) {
 func TestReadConsumerTotalsSumsTheShards(t *testing.T) {
 	s := &consumerViewState{t: t, keys: map[string][]byte{}}
 	key := keyspace.ConsumerShardMetaKey(5)
-	s.keys[string(key)] = keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInflightCount: 3, ShardDLQCount: 2, ShardDLQBytes: 20, DroppedUnconsumedCount: 4, DLQDroppedCount: 5, RedrivenCount: 6})
+	s.keys[string(key)] = keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 3, ShardDLQCount: 2, ShardDLQBytes: 20, DroppedUnconsumedCount: 4, DLQDroppedCount: 5, RedrivenCount: 6})
 	twice := func(lower, upper []byte, fn func(key, value []byte) error) error {
 		if err := s.look(lower, upper, fn); err != nil {
 			return err

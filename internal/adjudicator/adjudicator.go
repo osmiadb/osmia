@@ -175,40 +175,60 @@
 // still waits for a delivery, and a backfill that a new leader runs again
 // from the start finds the events that it took and adds none twice.
 //
+// A Queue is a Stream and its one Consumer, with the object ID of the
+// Queue: an event that becomes visible goes straight to the events that wait
+// for a delivery by the Queue, and to no index of the visible events of the
+// Stream. Its bytes count among the visible events of the Stream, so the
+// size limits of the Queue count every event that is not settled, until an
+// ACK, which deletes its position at once, or a move to the DLQ, which holds
+// its position.
+//
+// The state of a Consumer has three states of an event in process: in
+// delivery ('INFLIGHT'), waiting for a redelivery after a NAK or the end of
+// its ack_wait, and deferred by a DEFER. MaxShardInflight bounds the events
+// in delivery of a Consumer on a shard: every delivery waits while the shard
+// is at it. max_inflight_per_tenant (max_inflight for the events with no
+// tenant) bounds the events in process of a tenant, in all three states: a
+// first delivery waits while the tenant is at it, and a due redelivery does
+// not.
+//
 // A ConsumerDeliver makes the deliveries of a Consumer. The scheduler of the
 // Consumer visits the tenants of the shard in the cyclic order of their keys
-// from an in-memory cursor, and holds the deadline of each event in delivery
-// or waiting for a redelivery. At each tenant, the candidates are its due
-// redeliveries and, when max_inflight_per_tenant and MaxShardInflight allow a
-// first delivery, its first event that waits and whose ordering key no event
-// in process holds; a decision delivers the candidate with the smallest place
-// in the queue, where a redelivery has the place of its event by visible_at
-// and seq. Because max_inflight_per_tenant and MaxShardInflight
-// gate only a first delivery, due redeliveries still go out when either cap
-// blocks first deliveries, and at MaxShardInflight a decision visits directly
-// the tenants that have due redeliveries in cyclic key order from the cursor.
+// from an in-memory cursor, and holds the deadline of each event in
+// delivery, which MaxShardInflight bounds. The events that wait for a
+// redelivery or are deferred have no state in memory: the key of the
+// earliest such event of each tenant (keyspace.ConsumerWaitDueKey) says which
+// tenants have such events that are due, and a decision visits them with
+// the members of the ring, in the same cyclic order. At each tenant, the
+// candidates are its due waiting events and, when the tenant has room for a
+// first delivery, its first event that waits in each band and whose ordering
+// key no event in process holds; a decision delivers the candidate with the
+// smallest place in the queue: an event in process keeps the place that it
+// had when it waited for its first delivery.
 // A decision reads a bounded number of keys: the scan of a tenant goes on from
 // a cursor past the events whose ordering keys are held, and a decision that
 // reaches the read bound keeps the cursor on that tenant so the next decision
 // resumes there. An entry that releases an ordering key of the tenant, or adds
-// an event below the cursor, resets it.
+// an event below the cursor, resets it. A ConsumerDeliver for one tenant
+// visits that tenant alone, and leaves the cursor of the other tenants.
 // While the active tenants of the schedulers of the shard fit within their
 // memory budget (16 MiB, and 64 KiB with the small thresholds of the
 // test-only build), the scheduler holds them in a key-ordered ring and parks
-// a tenant that has nothing to deliver now; an entry or a due retry timer
-// that makes the tenant able to deliver puts it back in the ring. When the
-// budget cannot hold them, the scheduler drops its members and walks the
-// tenants in KV from the same cursor, ending an idle walk once a full round
-// with no delivery, no state change, and no newly due timer completes. All
-// cursors live only in leader memory and are never written to Journal
-// entries. The deadlines are bounded by MaxShardInflight per Consumer, and a
-// new leader loads them with a bounded walk over the tenants before the first
-// delivery.
-//
+// a tenant that has nothing to deliver now; an entry that makes the tenant
+// able to deliver puts it back in the ring. When the budget cannot hold
+// them, the scheduler drops its members and walks the tenants in KV from the
+// same cursor, ending an idle walk once a full round with no delivery, no
+// state change, and no due waiting event completes. All cursors live only
+// in leader memory and are never written to Journal entries. A new leader
+// loads the deadlines of the deliveries with a bounded walk over the tenants
+// before the first delivery, and the pass of the node reads the first key of
+// the earliest waiting events to know when a Consumer can deliver again.
+
 // The scheduler keeps three invariants:
 //   - (I1) A decision answers More=false only when no tenant of the shard has
 //     an event it may deliver now (a pending event under both caps with an
-//     unlocked ordering key, or a due redelivery).
+//     unlocked ordering key, or a due waiting event under the cap of the
+//     shard).
 //   - (I2) A tenant's scan cursor never skips an event it may deliver now.
 //   - (I3) The scheduler memory is a hard bound: what cannot fit is dropped
 //     from memory and found again from KV in order, never kept unaccounted,
@@ -218,54 +238,59 @@
 // A ConsumerSettle takes a delivery that is still in process at the leader
 // time of the entry: its receipt has the token and the seek epoch of the
 // record of the event, and its deadline has not passed. An ACK completes the
-// event, a NAK makes it wait for a redelivery, after its delay or after a
-// backoff that doubles from retry_delay_min up to retry_delay_max with a
-// jitter, a TERM, and a NAK or an expiry at max_deliver, move it to the DLQ,
-// and an EXTEND moves the deadline by the ack_wait of the delivery. A
-// 'WORKQUEUE' Stream deletes an event that is completed or in the DLQ. The
-// DLQ holds the position of each of its events, under the lowest positions
-// of the live events of the Stream, so the Stream layer deletes a position
-// only when neither the Stream nor a Consumer holds it. A ConsumerExpire ends the
+// event, a NAK and the end of an ack_wait make it wait for a redelivery,
+// after the delay of the NAK or after a backoff that doubles from
+// retry_delay_min up to retry_delay_max with a jitter, a DEFER makes it wait
+// for the delay of the DEFER, and a TERM, a NAK or an expiry at max_deliver,
+// and a DEFER at max_defer move it to the DLQ. An EXTEND moves the deadline
+// by the ack_wait of the delivery. A redelivery counts in the deliveries of
+// the event, and the delivery after a DEFER does not. A 'WORKQUEUE' Stream
+// and a Queue delete an event that is completed or in the DLQ. The DLQ holds
+// the position of each of its events, under the lowest positions of the live
+// events of the Stream, so the Stream layer deletes a position only when
+// neither the Stream nor a Consumer holds it. A ConsumerExpire ends the
 // deliveries whose deadlines passed and deletes the oldest events of the DLQ
-// past dead_letter_max_age or dead_letter_max_size, in bounded entries.
+// past dead_letter_max_age or dead_letter_max_size, in bounded entries. A
+// ConsumerInsertDLQ puts an event in the DLQ of one Consumer with a new
+// sequence number and position, which no index of the Stream has: the DLQ
+// alone holds it, so no other Consumer and no SEEK gives it.
 // A delivery records its leader time, which the views of the events in
 // process show. The decision of an entry counts its deliveries, its
 // settlements, its expiries, and its moves to the DLQ for each Consumer, and
 // the Adjudicator reports the counts to its Metrics after it appended the
 // entry: a decision that reads more and decides again reports nothing.
 //
-// A ConsumerRedrive moves events from the DLQ back to the queue of the
-// events that wait for a delivery, and a ConsumerDeleteDLQ deletes events
-// from the DLQ. An event that came back from the DLQ (FromRedrive) keeps
-// holding its position until it is completed or deleted: the counts of the
-// tenant count the events that hold positions (HeldCount), the events in the
-// DLQ and those that came back from it, and the key of the lowest held
-// position stays while any does. After every decision, HeldCount is the
-// number of the events in the DLQ and of the records of the events that came
-// back from it and wait for a delivery or are in process. The DLQ holds its
-// positions under one mark of the keys, and the events that came back from
-// it under another (keyspace.HeldByDLQ and keyspace.HeldByRedrive): a
-// REDRIVE moves the hold of each event from the first to the second, and a
-// move to the DLQ of such an event moves it back. Its ACK releases it, and
-// deletes the position when nothing else holds it. On a 'WORKQUEUE' Stream,
-// such an event left the Stream at its first move to the DLQ, so neither of
-// them deletes it from the Stream, and the drop of the Consumer releases it
-// instead of giving it back to the events that no Consumer took.
+// The events of a Consumer that are not settled are in two bands
+// (keyspace.ConsumerBand). A ConsumerRedrive moves events from the DLQ back
+// to the events that wait for a delivery. An event that the Stream still has
+// goes to the band in the Stream, where the Stream holds its position, with
+// a key of its position among the events that came back from the DLQ. An
+// event that the Stream no longer has, or that a ConsumerInsertDLQ put in
+// the DLQ, goes to the band out of the Stream, holds its position there
+// (keyspace.HeldByOutOfStream), and counts in the dead_letter_max_size of
+// the Consumer with the DLQ; the limit deletes the oldest events of the DLQ
+// alone. When the limits of the Stream delete an event of the band in the
+// Stream that came back from the DLQ, its state moves to the band out of the
+// Stream with its place, its state, and its ordering key. The counts of the
+// tenant count the events that hold positions (HeldCount): the events in the
+// DLQ and in the band out of the Stream. A ConsumerDeleteDLQ deletes events
+// from the DLQ, and their positions when nothing else holds them. On a
+// 'WORKQUEUE' Stream, an event left the Stream at its first move to the DLQ,
+// so a REDRIVE puts it out of the Stream, and the drop of the Consumer
+// releases it instead of giving it back to the events that no Consumer
+// took.
 //
 // A ConsumerSeek moves a Consumer for one tenant. It deletes with one range
-// the state of the tenant that it replaces (keyspace.ConsumerTransientSpan):
-// the events that wait for a delivery, the events in process with their
-// deadlines and ordering keys, and the positions that the events that came
-// back from the DLQ hold. It counts one more SEEK of the tenant (SeekEpoch),
-// which each receipt names, so a settlement of a receipt from before it
-// fails, and HeldCount becomes the number of the events in the DLQ, whose
-// positions and records stay. So the entry of a SEEK writes a bounded
-// number of keys, whatever the state of the tenant. A position that only an
-// event that came back from the DLQ held, and that the Stream no longer
-// holds because it deleted the event, is not deleted by the SEEK: no key
-// holds it any longer, so it is below the lowest positions of the live
-// events of the Stream once the positions before it die, and leaves with
-// the dead positions, as after TRUNCATE STREAM. Then the visible events of
+// the band in the Stream of the tenant (keyspace.ConsumerTransientSpan): the
+// events that wait for a delivery, the events in process with their
+// deadlines and ordering keys, and the keys of the events that came back
+// from the DLQ while the Stream has them. It counts one more SEEK of the
+// tenant (SeekEpoch), which each delivery in the band in the Stream names,
+// so a settlement of a receipt from before it fails. The DLQ and the band
+// out of the Stream stay, with their positions, their states, and the
+// receipts of their deliveries, which name the epoch of their delivery. So
+// the entry of a SEEK writes a bounded number of keys, whatever the state
+// of the tenant. Then the visible events of
 // the tenant from the place of the SEEK, of the filter of the Consumer, and
 // not in its DLQ, wait for a delivery: at most commitrequest.MaxSeekEvents
 // in the entry of the SEEK, and the rest in the entries of the
@@ -273,41 +298,40 @@
 // tenant up to the events that were visible at the commit of the SEEK. An
 // event that becomes visible ahead of the cursor waits for the backfill, so
 // no event waits twice. While the backfill goes on, the tenant delivers only
-// the events that wait at the place of the cursor or before it: an event
-// that became visible later, or that a REDRIVE moved back after the SEEK,
-// has a later place and waits until the backfill ends, so the tenant and
-// each ordering key deliver in the order of the places. A redelivery does
-// not wait. Each step of the backfill says that the Consumer can deliver
-// more. An event that leaves the DLQ ahead of the cursor
-// (REDRIVE, deletion, or a limit of the DLQ) leaves a key that the backfill
-// skips, so that the backfill does not give an event that was in the DLQ
-// at the SEEK. The counts of the tenant keep the place of the SEEK: the
-// events that become visible later wait only from it, and the backfill of
-// the start_at of the Consumer skips a tenant that had a SEEK.
+// the events in the Stream that wait at the place of the cursor or before
+// it: an event that became visible later, or that a REDRIVE moved back after
+// the SEEK, has a later place and waits until the backfill ends, so the
+// tenant and each ordering key deliver in the order of the places. A
+// redelivery does not wait. Each step of the backfill says that the
+// Consumer can deliver more. An event that leaves the DLQ ahead of the
+// cursor (REDRIVE, deletion, or a limit of the DLQ) leaves a key that the
+// backfill skips, so that the backfill does not give an event that was in
+// the DLQ at the SEEK. The counts of the tenant keep the place of the SEEK:
+// the events that become visible later wait only from it, and the backfill
+// of the start_at of the Consumer skips a tenant that had a SEEK.
 //
 // The queue of the events of a tenant that wait for a delivery is in the
-// order of their places (keyspace.ConsumerQueuePos). An event that becomes
-// visible has its place by visible_at and seq, at queue_gen 0, which the
-// event alone gives. The events of one REDRIVE take one place after every
-// event that waits before the commit, in the order of seq within it: the
-// commit time at queue_gen 1 when it is after the last place of the tenant,
-// and else the last place with the next queue_gen, which a stopped clock
-// needs. So the events of a REDRIVE come after the events that waited
-// before it, and the REDRIVEs of one transaction in the order of their
-// statements. An event that becomes visible in the same microsecond as a
-// REDRIVE, after it, comes before the events of that REDRIVE: both became
-// visible in that microsecond, an order that no promise gives. A redriven
-// event never has the queue_gen 0, so the place of an event that became
-// visible is its place by visible_at and seq, whatever came before it: the
-// deletion by the limits of a Stream and a backfill find the key of the
-// event from the event alone, with no index by event ID.
+// order of their places (keyspace.ConsumerQueuePos): their effective visible
+// time, and then their enqueue_seq. An event that becomes visible has its
+// place by visible_at and seq, which the event alone gives. The events of
+// one REDRIVE take places after every event that waits before the commit,
+// in the order of seq within it: the commit time, or the last place of the
+// tenant when that is later, which a stopped clock needs, with the next
+// enqueue_seqs after the places at that time
+// (ConsumerTenantStats.NextEnqueueSeq). An event that becomes visible in the
+// same microsecond as a REDRIVE, after it, can come before the events of
+// that REDRIVE: both became visible in that microsecond, an order that no
+// promise gives. The deletion by the limits of a Stream and a backfill find
+// the key of an event that became visible from the event alone, with no
+// index by event ID.
 //
 // The deletion of the oldest events by the limits of a Stream deletes the
 // state of each Consumer for the event that is not in its DLQ and did not
 // come back from it, which ends a delivery and releases its ordering key. TRUNCATE STREAM and PURGE TENANT
 // delete the state of each Consumer for the tenant with one range, and the
 // keys under the keys of the shard and of the Stream that name the tenant,
-// which the counts of the tenant name. The drop of a Consumer deletes its
+// which the counts of the tenant name, with the key of its earliest waiting
+// event. The drop of a Consumer deletes its
 // state on the shard in entries of their own before the entry of the drop,
 // one range for each tenant; on a 'WORKQUEUE' Stream it first gives the
 // events that the Consumer did not finish back to the events that no
@@ -364,13 +388,14 @@ type Metrics interface {
 type ConsumerCounts struct {
 	// Delivered counts the deliveries, and the redeliveries.
 	Delivered uint64
-	// Acked, Naked, and Termed count the settlements of each action.
-	Acked, Naked, Termed uint64
+	// Acked, Naked, Deferred, and Termed count the settlements of each
+	// action.
+	Acked, Naked, Deferred, Termed uint64
 	// Expired counts the deliveries whose ack_wait passed.
 	Expired uint64
-	// DeadLetteredMaxDeliver and DeadLetteredTerm count the events that
-	// moved to the DLQ, by the reason of the move.
-	DeadLetteredMaxDeliver, DeadLetteredTerm uint64
+	// DeadLetteredMaxDeliver, DeadLetteredMaxDefer, and DeadLetteredTerm
+	// count the events that moved to the DLQ, by the reason of the move.
+	DeadLetteredMaxDeliver, DeadLetteredMaxDefer, DeadLetteredTerm uint64
 }
 
 // Config is what an Adjudicator runs on.

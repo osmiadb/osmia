@@ -79,7 +79,7 @@ func TestTheDefectCapBlocksRedeliveryHoldsBackARedelivery(t *testing.T) {
 	testport.SetDefect("cap_blocks_redelivery", true)
 	t.Cleanup(func() { testport.SetDefect("cap_blocks_redelivery", false) })
 	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant = 1
+	c.MaxInflightPerTenant, c.MaxInflight = 1, 1
 	e := newConsumerEnv(newTestSet().add(c, "#"))
 	e.mustCommit(t, e.event(1, "a", "e", ""))
 	first := e.deliver(t, c, 1)
@@ -145,7 +145,7 @@ func TestAWalkingSchedulerGoesOnPastHeldEvents(t *testing.T) {
 	testport.SetSmallThresholds(true)
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant = 100
+	c.MaxInflightPerTenant, c.MaxInflight = 100, 100
 	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 	var ops []commitrequest.StreamOp
 	for i := range 150 {
@@ -175,7 +175,7 @@ func TestAWalkingSchedulerHasMoreAfterItsDeliveries(t *testing.T) {
 	for _, limit := range []int{100, commitrequest.MaxDeliveredEvents} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			c := testConsumer(10, 1)
-			c.MaxInflightPerTenant = 100
+			c.MaxInflightPerTenant, c.MaxInflight = 100, 100
 			e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 			var ops []commitrequest.StreamOp
 			for i := range 150 {
@@ -204,7 +204,7 @@ func TestAWalkingSchedulerGoesRoundAgainAfterAChange(t *testing.T) {
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	const tenants = 720
 	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant = 100
+	c.MaxInflightPerTenant, c.MaxInflight = 100, 100
 	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 	var ops []commitrequest.StreamOp
 	for i := range tenants {
@@ -331,7 +331,9 @@ func TestAWalkingSchedulerDeliversARedeliveryDueAfterTheWalkPassedItsTenant(t *t
 	if err != nil || len(ans.Deliveries) != 0 || !ans.More {
 		t.Fatalf("first idle walk = %+v, %v, want 0 deliveries and More=true", ans, err)
 	}
-	if bytes.Compare(s.cursor, best) <= 0 {
+	// The walk passed the tenant when its cursor is after it, or when it
+	// wrapped past the end of the keys to a cursor before where it started.
+	if bytes.Compare(s.cursor, best) <= 0 && bytes.Compare(s.cursor, from) >= 0 {
 		t.Fatalf("walk did not pass %s", target.Tenant)
 	}
 	e.clk.add(2 * time.Second)
@@ -426,7 +428,7 @@ func TestAWalkingSchedulerKeepsTheScanCursorAcrossWrapAround(t *testing.T) {
 	t.Cleanup(func() { testport.SetSmallThresholds(false) })
 	const tenants = 150
 	c := testConsumer(10, 1)
-	c.MaxInflightPerTenant = 100
+	c.MaxInflightPerTenant, c.MaxInflight = 100, 100
 	e := newConsumerEnvWithBudget(newTestSet().add(c, "#"), 4096)
 
 	var early, late string

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/osmiadb/osmia/internal/background"
 	"log/slog"
 	"testing"
 	"testing/synctest"
@@ -36,10 +37,32 @@ func sleepBubble(d time.Duration) {
 
 func openMemNode(t *testing.T, mem vfs.FS) (*Node, *queryprocessor.Processor, *[]int, *bytes.Buffer) {
 	t.Helper()
+	return openMemNodeOn(t, mem, withExecutor)
+}
+
+// manualExecutor returns o with an executor in the stepped mode also with
+// the flag -background-free: the background tasks of the node run only
+// when the test asks for quiet, such as with AdvanceTransitions, so the test
+// sees the state of the node before its first pass.
+func manualExecutor(t testing.TB, o Options) Options {
+	t.Helper()
+	o.Executor = background.New(background.Options{Clock: o.Clock, Stepped: true})
+	t.Cleanup(func() {
+		if err := o.Executor.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return o
+}
+
+// openMemNodeOn opens and leads a node on mem with the executor that
+// executor gives it.
+func openMemNodeOn(t *testing.T, mem vfs.FS, executor func(testing.TB, Options) Options) (*Node, *queryprocessor.Processor, *[]int, *bytes.Buffer) {
+	t.Helper()
 	var buf bytes.Buffer
 	var codes []int
 	h := halt.New(logging.New(&buf, slog.LevelInfo), func(code int) { codes = append(codes, code) })
-	n, err := Open(withExecutor(t, Options{
+	n, err := Open(executor(t, Options{
 		FS:    mem,
 		Dir:   "data",
 		Clock: clock.Real{},
@@ -269,8 +292,10 @@ func TestConsumerLifecycleDropRecreateAndMultiShardRoundRobin(t *testing.T) {
 
 // C2: Orphan delivery when a worker disconnects in the window after
 // ConsumerDeliver commits to WAL and before give / client read: zero
-// redelivery at ack_wait - 1ns, exact redelivery (DeliverCount == 2, new
-// receipt, stale receipt rejected with RECEIPT_INVALID) at ack_wait.
+// redelivery at ack_wait - 1ns; at ack_wait the deliveries end and wait for
+// the backoff of retry_delay_min, so still zero redelivery; after the
+// backoff, redelivery (DeliverCount == 2, new receipt, stale receipt
+// rejected with RECEIPT_INVALID).
 func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, lead, codes, _ := openMemNode(t, vfs.NewMem())
@@ -288,11 +313,11 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 			"CREATE STREAM s",
 			"CREATE CONSUMER c ON s (filter = '#', ack_wait = '10 seconds', max_deliver = 3)",
 		)
-		def, _, _, err := n.consumerNamed("c")
+		id, _, _, _, err := n.consumerNamed("c")
 		if err != nil {
 			t.Fatal(err)
 		}
-		cid := uint64(def.ID)
+		cid := uint64(id)
 
 		// Emit 2 events:
 		//  - Event 1 disconnects in the dispatcher hook (after ConsumerDeliver commits, before sub.give).
@@ -342,8 +367,8 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 		}
 		meta, found, err := consumerMeta(v, cid)
 		_ = v.Close()
-		if err != nil || !found || meta.ShardInflightCount != 1 {
-			t.Fatalf("after orphan before give: meta=%+v found=%v err=%v, want ShardInflightCount=1", meta, found, err)
+		if err != nil || !found || meta.ShardInProcessCount != 1 {
+			t.Fatalf("after orphan before give: meta=%+v found=%v err=%v, want ShardInProcessCount=1", meta, found, err)
 		}
 
 		// Also create an orphan after give / before client read, capturing its stale receipt.
@@ -399,8 +424,19 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 			t.Fatalf("redelivered %d events at ack_wait - 1ns, want 0", len(deliveredCh))
 		}
 
-		// Advance the final 1ns to exact ack_wait: both events must redeliver with DeliverCount == 2.
+		// Advance the final 1ns to exact ack_wait: both deliveries end, and
+		// wait for the backoff of their first delivery.
 		sleepBubble(time.Nanosecond)
+		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(deliveredCh) != 0 {
+			t.Fatalf("redelivered %d events at ack_wait, want 0 before the backoff", len(deliveredCh))
+		}
+		// After the backoff (retry_delay_min of 1 second with a jitter of a
+		// quarter of it), both events redeliver with DeliverCount == 2.
+		sleepBubble(1250 * time.Millisecond)
 		if err := n.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
@@ -434,8 +470,11 @@ func TestConsumerLifecycleOrphanDeliveryAckWaitBoundary(t *testing.T) {
 }
 
 // C3: Cold-start restart (Close -> Open + Lead with Loaded == false &&
-// ShardInflightCount > 0 and DLQ items) rebuilds expiry timers and DLQ
-// age/size eviction accurately.
+// ShardDeliveringCount > 0 and DLQ items) rebuilds expiry timers and DLQ
+// age/size eviction accurately. The node of the restart runs its background
+// tasks only when the test asks for them, also with -background-free, so
+// that the Adjudicator has not loaded the Consumer before the first pass:
+// a pass on a goroutine could load it before the first read of the test.
 func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mem := vfs.NewMem()
@@ -460,15 +499,15 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 				"CREATE CONSUMER c1 ON s (filter = 'a.*', ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_age = '30 seconds')",
 				"CREATE CONSUMER c2 ON s (filter = 'b.*', ack_wait = '10 seconds', max_deliver = 3, dead_letter_max_size = '2 MiB')",
 			)
-			d1, _, _, err := n1.consumerNamed("c1")
+			d1, _, _, _, err := n1.consumerNamed("c1")
 			if err != nil {
 				t.Fatal(err)
 			}
-			d2, _, _, err := n1.consumerNamed("c2")
+			d2, _, _, _, err := n1.consumerNamed("c2")
 			if err != nil {
 				t.Fatal(err)
 			}
-			cid1, cid2 = uint64(d1.ID), uint64(d2.ID)
+			cid1, cid2 = uint64(d1), uint64(d2)
 
 			emit := func(typ string, payload []byte) queryprocessor.Step {
 				return queryprocessor.Step{SQL: "EMIT INTO s TYPE '" + typ + "' PAYLOAD $p1", Params: paramsOf(types.BytesValue(string(payload)))}
@@ -541,7 +580,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		}()
 
 		// Session 2: cold restart from the same VFS.
-		n2, _, codes2, _ := openMemNode(t, mem)
+		n2, _, codes2, _ := openMemNodeOn(t, mem, manualExecutor)
 		defer func() {
 			if err := n2.Close(context.Background(), true); err != nil {
 				t.Errorf("Close session 2: %v", err)
@@ -552,7 +591,7 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 		}()
 
 		// Confirm cold-start Adjudicator starts with Loaded == false before transitions run,
-		// and ShardInflightCount == 1 in KV.
+		// and ShardDeliveringCount == 1 in KV.
 		stBefore, err := n2.global.adj.Load().ConsumerState(t.Context(), cid1)
 		if err != nil {
 			t.Fatal(err)
@@ -594,11 +633,12 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			t.Fatalf("c2 DLQ after cold-start size eviction: count=%d bytes=%d, want count=1 bytes<=1MiB", m2.ShardDLQCount, m2.ShardDLQBytes)
 		}
 		// c1's DLQ item is not yet expired (0s < 30s).
-		if m1 := readMeta(cid1); m1.ShardDLQCount != 1 || m1.ShardInflightCount != 1 {
+		if m1 := readMeta(cid1); m1.ShardDLQCount != 1 || m1.ShardDeliveringCount != 1 || m1.ShardInProcessCount != 1 {
 			t.Fatalf("c1 meta right after cold start: %+v, want inflight=1 dlq=1", m1)
 		}
 
-		// Attach worker to c1 and verify inflight event redelivers at exact ack_wait.
+		// Attach worker to c1 and verify that the inflight event expires at
+		// exact ack_wait, and redelivers after the backoff of its delivery.
 		w, err := n2.Subscribe(t.Context(), "c1", 0)
 		if err != nil {
 			t.Fatal(err)
@@ -623,6 +663,14 @@ func TestConsumerLifecycleColdStartRestartRebuildsTimersAndDLQ(t *testing.T) {
 			t.Fatal("c1 redelivered inflight event before ack_wait after cold restart")
 		}
 		sleepBubble(time.Nanosecond)
+		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if m1 := readMeta(cid1); len(delCh) != 0 || m1.ShardDeliveringCount != 0 || m1.ShardInProcessCount != 1 {
+			t.Fatalf("c1 at ack_wait after cold restart: %d deliveries and the meta %+v, want the delivery ended and waiting for its backoff", len(delCh), m1)
+		}
+		sleepBubble(1250 * time.Millisecond)
 		if err := n2.AdvanceTransitions(t.Context(), clock.Real{}.Now()); err != nil {
 			t.Fatal(err)
 		}
@@ -659,11 +707,11 @@ func TestConsumerLifecycleCorruptionHaltsOnceAndDetachesWorkers(t *testing.T) {
 			"CREATE STREAM s",
 			"CREATE CONSUMER c ON s (filter = '#')",
 		)
-		def, _, _, err := n.consumerNamed("c")
+		id, _, _, _, err := n.consumerNamed("c")
 		if err != nil {
 			t.Fatal(err)
 		}
-		cid := uint64(def.ID)
+		cid := uint64(id)
 
 		// Attach 2 workers before injecting corruption so both are subscribed.
 		w1, err := n.Subscribe(t.Context(), "c", 0)

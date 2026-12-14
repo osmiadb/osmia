@@ -822,7 +822,7 @@ func probeScheduledAndConsumer(
 }
 
 func countActiveConsumerInflight(v *statemachine.View, consumerID uint64) (int, error) {
-	sp, err := keyspace.ConsumerInflightSpan(consumerID, keyspace.NoTenant())
+	sp, err := keyspace.ConsumerInflightSpan(consumerID, keyspace.NoTenant(), keyspace.BandInStream)
 	if err != nil {
 		return 0, err
 	}
@@ -832,7 +832,7 @@ func countActiveConsumerInflight(v *statemachine.View, consumerID uint64) (int, 
 		if derr != nil {
 			return derr
 		}
-		if !f.RetryWaiting {
+		if f.Delivering() {
 			count++
 		}
 		return nil

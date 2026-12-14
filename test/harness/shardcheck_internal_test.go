@@ -363,6 +363,10 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	consWaitKey, err := keyspace.ConsumerWaitDueKey(99, 1000, keyspace.ForTenant(tenantType, tn))
+	if err != nil {
+		t.Fatal(err)
+	}
 	consSeekKey, err := keyspace.ConsumerSeekKey(99, keyspace.ForTenant(tenantType, tn))
 	if err != nil {
 		t.Fatal(err)
@@ -405,6 +409,7 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 	honest["shard_1"].Tables[string(consShardMetaKey)] = "x"
 	honest[rightTenantShard].Tables[string(consDLQAgeKey)] = "x"
 	honest[rightTenantShard].Tables[string(consSeekKey)] = ""
+	honest[rightTenantShard].Tables[string(consWaitKey)] = ""
 	honest[shardmap.GlobalID].Tables[string(streamEndKey)] = "x"
 	honest[shardmap.GlobalID].Tables[string(streamMetaKey)] = "x"
 	honest[shardmap.GlobalID].Streams[keepID] = []StreamEvent{{Pos: 0, Data: string(sharedEvBytes)}}
@@ -447,6 +452,10 @@ func TestCheckShardPlacementReportsMisplacedStreamState(t *testing.T) {
 		l6 := baseLayers()
 		l6[wrongTenantShard].Tables[string(consSeekKey)] = ""
 		assertSH1(t, CheckShardPlacement(l6, nil), "consumer_state SEEK backfill")
+
+		l7 := baseLayers()
+		l7[wrongTenantShard].Tables[string(consWaitKey)] = ""
+		assertSH1(t, CheckShardPlacement(l7, nil), "consumer_state earliest waiting event")
 	})
 
 	t.Run("stream_end and stream_meta on meta", func(t *testing.T) {

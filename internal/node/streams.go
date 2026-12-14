@@ -96,25 +96,45 @@ type streamDef struct {
 	def          *catalog.Stream
 }
 
-// streamCatalog keeps the Streams of the last catalog version that it read,
-// so that a pass over the shards decodes the catalog once for each version.
+// eventObject is a Stream or a Queue, as the passes over the shards run its
+// changes over time: its object ID, and its max_age when it has one.
+type eventObject struct {
+	id           catalog.ObjectID
+	hasMaxAge    bool
+	maxAgeMicros int64
+}
+
+// streamCatalog keeps the Streams and the Queues of the last catalog version
+// that it read, so that a pass over the shards decodes the catalog once for
+// each version.
 type streamCatalog struct {
 	mu      sync.Mutex
 	version logentry.LSN
 	read    bool
-	defs    []streamDef
+	defs    []eventObject
 }
 
-// of returns the Streams of the catalog of the state v.
-func (c *streamCatalog) of(v *statemachine.View) ([]streamDef, error) {
+// of returns the Streams and then the Queues of the catalog of the state v.
+func (c *streamCatalog) of(v *statemachine.View) ([]eventObject, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.read && c.version == v.CatalogVersion() {
 		return c.defs, nil
 	}
-	defs, err := listStreams(v)
+	streams, err := listStreams(v)
 	if err != nil {
 		return nil, err
+	}
+	queues, err := listQueues(v)
+	if err != nil {
+		return nil, err
+	}
+	defs := make([]eventObject, 0, len(streams)+len(queues))
+	for _, d := range streams {
+		defs = append(defs, eventObject{id: d.def.ID, hasMaxAge: d.def.HasMaxAge, maxAgeMicros: d.def.MaxAgeMicros})
+	}
+	for _, q := range queues {
+		defs = append(defs, eventObject{id: q.def.ID})
 	}
 	c.version, c.read, c.defs = v.CatalogVersion(), true, defs
 	return defs, nil
@@ -125,6 +145,42 @@ func (c *streamCatalog) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.read, c.defs = false, nil
+}
+
+// queueDef is a Queue of a catalog, with the name of its namespace and its
+// name.
+type queueDef struct {
+	schema, name string
+	def          *catalog.Queue
+}
+
+// listQueues returns the Queues of the catalog of v, by namespace and then
+// by name.
+func listQueues(v *statemachine.View) ([]queueDef, error) {
+	names := catalog.Scan(v.Scan)
+	get := catalog.Get(v.Get)
+	var defs []queueDef
+	err := names.Names(catalog.NoNamespace, func(schema string, ns catalog.NameTarget) error {
+		if ns.Kind != catalog.KindNamespace {
+			return nil
+		}
+		return names.Names(ns.ID, func(name string, target catalog.NameTarget) error {
+			if target.Kind != catalog.KindQueue {
+				return nil
+			}
+			d, found, err := get.Descriptor(target.ID)
+			if err != nil {
+				return err
+			}
+			q, ok := d.(*catalog.Queue)
+			if !found || !ok {
+				return fmt.Errorf("the name of the queue %d names no definition of a queue", target.ID)
+			}
+			defs = append(defs, queueDef{schema: schema, name: name, def: q})
+			return nil
+		})
+	})
+	return defs, err
 }
 
 // listStreams returns the Streams of the catalog of v, by namespace and then
@@ -213,18 +269,18 @@ func readStreamTimes(v *statemachine.View, id uint64) (streamTimes, error) {
 // nextExpiry returns the time at which the next event of the stream d
 // expires, or becomes visible and can expire, as st shows them. ok is false
 // when no event can expire.
-func (st streamTimes) nextExpiry(d *catalog.Stream) (at int64, ok bool) {
-	if !d.HasMaxAge {
+func (st streamTimes) nextExpiry(d eventObject) (at int64, ok bool) {
+	if !d.hasMaxAge {
 		return 0, false
 	}
 	first, ok := st.oldest, st.hasOldest
 	if st.hasNext && (!ok || st.next < first) {
 		first, ok = st.next, true
 	}
-	if !ok || first > math.MaxInt64-d.MaxAgeMicros {
+	if !ok || first > math.MaxInt64-d.maxAgeMicros {
 		return 0, false
 	}
-	return first + d.MaxAgeMicros, true
+	return first + d.maxAgeMicros, true
 }
 
 // deadRanges returns the ranges of the positions of a stream below below
@@ -313,10 +369,10 @@ func (n *Node) shardTransition(ctx context.Context, sh *shardUnit) (bool, error)
 // pass did not finish: it makes the due scheduled events of a stream
 // visible, or deletes its expired events. It reports false when there is
 // none.
-func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []streamDef, now int64) (bool, error) {
+func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemachine.View, defs []eventObject, now int64) (bool, error) {
 	p := &n.transitions
 	for _, d := range defs {
-		id := uint64(d.def.ID)
+		id := uint64(d.id)
 		st, err := readStreamTimes(v, id)
 		if err != nil {
 			return false, err
@@ -324,9 +380,9 @@ func (n *Node) streamTransition(ctx context.Context, sh *shardUnit, v *statemach
 		if w := (passWork{promoteWork, id}); st.hasNext && st.next <= now && !p.finished(w) && !promotionHeld() {
 			return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamPromote{Stream: logentry.StreamID(id)}, w)
 		}
-		if at, ok := st.nextExpiry(d.def); ok && at <= now {
+		if at, ok := st.nextExpiry(d); ok && at <= now {
 			if w := (passWork{expireWork, id}); !p.finished(w) {
-				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: d.def.MaxAgeMicros}, w)
+				return true, n.transition(ctx, sh, v.CatalogVersion(), commitrequest.StreamExpire{Stream: logentry.StreamID(id), MaxAgeMicros: d.maxAgeMicros}, w)
 			}
 		}
 	}
@@ -424,7 +480,7 @@ func (n *Node) retireFirst(ctx context.Context, sh *shardUnit, v *statemachine.V
 		return false, err
 	}
 	for _, d := range defs {
-		id := uint64(d.def.ID)
+		id := uint64(d.id)
 		w := passWork{retireWork, id}
 		if n.retirement.finished(w) {
 			continue
@@ -540,17 +596,17 @@ func (n *Node) retire(ctx context.Context, sh *shardUnit, v *statemachine.View, 
 // state, such as a request that lost to another: it runs again
 // transitionInterval after now. A pending deadline that passed since its
 // read stays: the pass is due again at once, and runs it.
-func setNextTransition(sh *shardUnit, v *statemachine.View, defs []streamDef, now, pending int64) error {
+func setNextTransition(sh *shardUnit, v *statemachine.View, defs []eventObject, now, pending int64) error {
 	next := int64(noTransition)
 	for _, d := range defs {
-		st, err := readStreamTimes(v, uint64(d.def.ID))
+		st, err := readStreamTimes(v, uint64(d.id))
 		if err != nil {
 			return err
 		}
 		if st.hasNext {
 			next = min(next, st.next)
 		}
-		if at, ok := st.nextExpiry(d.def); ok {
+		if at, ok := st.nextExpiry(d); ok {
 			next = min(next, at)
 		}
 	}

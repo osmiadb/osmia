@@ -8,92 +8,164 @@ import (
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 )
 
-// The keys of the kind consumer_state hold the state of one Consumer on one
-// shard. After its prefix, the consumer ID and the tenant part, a key has
-// one byte that says what it is.
+// The keys of the kind consumer_state hold the state of one Consumer, or of
+// one Queue, on one shard. After its prefix, the consumer ID and the tenant
+// part, a key has one byte that says what it is.
 //
-// Three of them hold the state of the whole shard, and have the prefix of no
+// Four of them hold the state of the whole shard, and have the prefix of no
 // tenant:
 //
 //   - 0x00, the state of the Consumer on the shard: prefix || 0x00. The
 //     value is a ConsumerShardMeta.
-//   - 0x0B, the oldest event in the DLQ of each tenant with events in the
-//     DLQ: prefix || 0x0B || oldest_dlq_at || tenant part. The value is
+//   - 0x17, the oldest event in the DLQ of each tenant with events in the
+//     DLQ: prefix || 0x17 || oldest_dlq_at || tenant part. The value is
 //     empty.
-//   - 0x0C, the tenants whose last SEEK still gives them events in later
-//     entries: prefix || 0x0C || tenant part. The value is empty.
+//   - 0x18, the tenants whose last SEEK still gives them events in later
+//     entries: prefix || 0x18 || tenant part. The value is empty.
+//   - 0x19, the earliest time at which an event of each tenant that waits
+//     for a redelivery or is deferred is due: prefix || 0x19 || due_at ||
+//     tenant part. The value is empty.
 //
-// The keys 0x0B and 0x0C are the only keys under the prefix of no tenant
+// The keys 0x17 to 0x19 are the only keys under the prefix of no tenant
 // that name another tenant, so the removal of the state of a tenant removes
 // such keys with the range of the tenant. They come after every key of the
 // tenants (ConsumerShardTailSpan).
 //
 // The others hold the state of the Consumer for one tenant, or for the
-// events with no tenant:
+// events with no tenant. The key 0x01 holds the counts of the tenant: prefix
+// || 0x01, with a ConsumerTenantStats. The events that are not settled are in
+// one of two bands (ConsumerBand), each with the same six kinds of keys at
+// the same offsets from the first mark of the band:
 //
-//   - 0x01, the counts of the tenant: prefix || 0x01. The value is a
-//     ConsumerTenantStats.
-//   - 0x02, the events that wait for a delivery, in the order of their
-//     delivery: prefix || 0x02 || queued_at || queue_gen || seq ||
-//     event_id. The value is a ConsumerPending. ConsumerQueuePos says what
-//     the place of an event in this order is.
-//   - 0x03, the events in delivery or waiting for a redelivery: prefix ||
-//     0x03 || event_id. The value is a ConsumerInflight.
-//   - 0x04, the times at which a delivery expires or a redelivery is due:
-//     prefix || 0x04 || due_at || seq || event_id. The value is empty.
-//   - 0x05, the ordering keys of the events in delivery or waiting for a
-//     redelivery: prefix || 0x05 || ordering_key. The value is the event ID.
-//   - 0x06, the positions of the Stream layer that the events that came
-//     back from the DLQ hold: prefix || 0x06 || pos. The value is the
-//     number of such events at the position, more than 0.
-//   - 0x07, the events that left the DLQ while the last SEEK still gives
-//     events in later entries, which it does not give: prefix || 0x07 ||
+//   - +0, the events that wait for a delivery, in the order of their
+//     delivery: prefix || mark || queued_at || enqueue_seq || event_id. The
+//     value is a ConsumerPending. ConsumerQueuePos says what the place of an
+//     event in this order is.
+//   - +1, the events in process (in delivery, waiting for a redelivery, or
+//     deferred): prefix || mark || event_id. The value is a
+//     ConsumerInflight.
+//   - +2, the events in process by their state and the time of their next
+//     change: prefix || mark || state || due_at || seq. The value is a
+//     ConsumerUnsettled.
+//   - +3, the ordering keys that events in process hold: prefix || mark ||
+//     ordering_key. The value is the event ID.
+//   - +4, the events that are not settled by sequence number: prefix ||
+//     mark || seq. The value is a ConsumerUnsettled.
+//   - +5, the events that are not settled and have an ordering key, by
+//     ordering key and then by sequence number: prefix || mark ||
+//     ordering_key || seq. The value is the event ID.
+//
+// The band in the Stream (BandInStream) starts at 0x02, and has two more
+// kinds of keys:
+//
+//   - 0x08, the positions of the events that came back from the DLQ while
+//     the Stream still has them: prefix || 0x08 || pos. The value is empty.
+//   - 0x09, the events that left the DLQ while the last SEEK still gives
+//     events in later entries, which it does not give: prefix || 0x09 ||
 //     visible_at || seq. The value is empty.
-//   - 0x08, the events in the DLQ, in the order of the time at which they
-//     moved there: prefix || 0x08 || dead_lettered_at || event_id. The
-//     value is a ConsumerDeadLetter.
-//   - 0x09, the events in the DLQ by event ID: prefix || 0x09 || event_id.
-//     The value is the time at which the event moved to the DLQ.
-//   - 0x0A, the positions of the Stream layer that the events in the DLQ
-//     hold: prefix || 0x0A || pos. The value is the number of such events
-//     at the position, more than 0.
 //
-// The keys 0x02 to 0x07 are the state that a SEEK replaces
-// (ConsumerTransientSpan). The keys 0x08 to 0x0A are the DLQ, which a SEEK
-// keeps.
+// The keys 0x02 to 0x09 are the state that a SEEK replaces
+// (ConsumerTransientSpan). The DLQ has the keys 0x0A to 0x0D, which a SEEK
+// keeps:
+//
+//   - 0x0A, the events in the DLQ, in the order of the time at which they
+//     moved there: prefix || 0x0A || dead_lettered_at || event_id. The value
+//     is a ConsumerDeadLetter.
+//   - 0x0B, the events in the DLQ by event ID: prefix || 0x0B || event_id.
+//     The value is the time at which the event moved to the DLQ.
+//   - 0x0C, the events in the DLQ with an ordering key, by ordering key:
+//     prefix || 0x0C || ordering_key || dead_lettered_at || event_id. The
+//     value is empty.
+//   - 0x0D, the positions of the Stream layer that the events in the DLQ
+//     hold: prefix || 0x0D || pos. The value is the number of such events at
+//     the position, more than 0.
+//
+// The band out of the Stream (BandOutOfStream) starts at 0x10, and a SEEK
+// keeps it too. It has one more kind of key:
+//
+//   - 0x16, the positions of the Stream layer that its events hold: prefix
+//     || 0x16 || pos. The value is the number of such events at the
+//     position, more than 0.
 //
 // The keys have the encodings of the keys of the kind stream_event: a
-// sequence number, a queue_gen, and a position are 8 bytes, and an event ID
-// 16 bytes, in big endian order, a time in microseconds since the Unix epoch
-// is 8 bytes
-// in the encoding that keeps the order of the values, and an ordering key
-// has the encoding of a string. The values have the encodings of the values
-// of the kind stream_event.
+// sequence number, an enqueue_seq, and a position are 8 bytes, and an event
+// ID 16 bytes, in big endian order, a time in microseconds since the Unix
+// epoch is 8 bytes in the encoding that keeps the order of the values, a
+// state is 1 byte, and an ordering key has the encoding of a string. The
+// values have the encodings of the values of the kind stream_event.
 
 // The bytes after the prefix of a key of the kind consumer_state.
 const (
 	consumerShardMetaMark   byte = 0x00
 	consumerTenantStatsMark byte = 0x01
-	consumerPendingMark     byte = 0x02
-	consumerInflightMark    byte = 0x03
-	consumerTimerMark       byte = 0x04
-	consumerOrderingMark    byte = 0x05
-	consumerRedrivePosMark  byte = 0x06
-	consumerSeekSkipMark    byte = 0x07
-	consumerDLQMark         byte = 0x08
-	consumerDLQByIDMark     byte = 0x09
-	consumerDLQPosMark      byte = 0x0A
-	consumerDLQAgeMark      byte = 0x0B
-	consumerSeekMark        byte = 0x0C
+	consumerInStreamMark    byte = 0x02
+	consumerRedrivePosMark  byte = 0x08
+	consumerSeekSkipMark    byte = 0x09
+	consumerDLQMark         byte = 0x0A
+	consumerDLQByIDMark     byte = 0x0B
+	consumerDLQByOrdMark    byte = 0x0C
+	consumerDLQPosMark      byte = 0x0D
+	consumerOutOfStreamMark byte = 0x10
+	consumerOutOfStreamPos  byte = 0x16
+	consumerDLQAgeMark      byte = 0x17
+	consumerSeekMark        byte = 0x18
+	consumerWaitDueMark     byte = 0x19
+)
+
+// The offsets of the kinds of the keys of a band from its first mark.
+const (
+	bandPending  byte = 0
+	bandActive   byte = 1
+	bandStateDue byte = 2
+	bandOrdLock  byte = 3
+	bandBySeq    byte = 4
+	bandByOrd    byte = 5
 )
 
 // The sizes of the fixed values of the keys of the kind consumer_state.
 const (
-	consumerShardMetaValueSize   = 8 + 1 + 6*8
-	consumerTenantStatsValueSize = 12*8 + 2 + 5*8
+	consumerShardMetaValueSize   = 8 + 1 + 8*8
+	consumerTenantStatsValueSize = 9*8 + 2*consumerBandCountsSize + 6*8 + 2
+	consumerBandCountsSize       = 5*8 + 8
 	consumerTimeValueSize        = 8
 	consumerCountValueSize       = 8
+	consumerUnsettledValueSize   = 16 + 8 + 8 + 8
 )
+
+// ConsumerBand is a band of the events of a Consumer for a tenant that are
+// not settled. BandInStream holds the events whose bytes the Stream keeps:
+// the events that became visible, and the events that came back from the DLQ
+// while the Stream still had them. BandOutOfStream holds the events that came
+// back from the DLQ after the Stream no longer had them, or that the DLQ took
+// with no delivery: they hold their positions themselves, and a SEEK keeps
+// them. A Queue has only BandInStream.
+type ConsumerBand uint8
+
+// The bands.
+const (
+	BandInStream ConsumerBand = iota
+	BandOutOfStream
+)
+
+// first returns the first mark of b.
+func (b ConsumerBand) first() byte {
+	if b == BandOutOfStream {
+		return consumerOutOfStreamMark
+	}
+	return consumerInStreamMark
+}
+
+// bandOf returns the band whose kind of key at offset has the mark mark, or
+// false when no band has it.
+func bandOf(mark, offset byte) (ConsumerBand, bool) {
+	switch mark {
+	case consumerInStreamMark + offset:
+		return BandInStream, true
+	case consumerOutOfStreamMark + offset:
+		return BandOutOfStream, true
+	}
+	return 0, false
+}
 
 // consumerKey returns the prefix of the keys of the Consumer and the tenant,
 // with mark after it.
@@ -152,6 +224,27 @@ func cutConsumerKeySize(key []byte, mark byte, size int, what string) (consumerI
 	return consumerID, tenant, rest, nil
 }
 
+// cutBandKey reads the consumer ID, the tenant, and the band of a key of the
+// kind of the offset in a band, and checks that size bytes follow the mark.
+func cutBandKey(key []byte, offset byte, size int, what string) (consumerID uint64, tenant Tenant, band ConsumerBand, rest []byte, err error) {
+	consumerID, tenant, rest, err = DecodeConsumerStatePrefix(key)
+	if err != nil {
+		return 0, Tenant{}, 0, nil, err
+	}
+	ok := len(rest) > 0
+	if ok {
+		band, ok = bandOf(rest[0], offset)
+	}
+	if !ok {
+		return 0, Tenant{}, 0, nil, fmt.Errorf("decode a consumer_state key: the key is not a key %s", what)
+	}
+	rest = rest[1:]
+	if size >= 0 && len(rest) != size {
+		return 0, Tenant{}, 0, nil, fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after its mark, want %d", what, len(rest), size)
+	}
+	return consumerID, tenant, band, rest, nil
+}
+
 // cutShardKey checks that a key that cutConsumerKey read has the prefix of
 // no tenant, as the keys of the state of the shard have.
 func cutShardKey(tenant Tenant, err error, what string) error {
@@ -189,30 +282,21 @@ func (k ConsumerTenantKeys) StatsKey() []byte { return k.key(consumerTenantStats
 // StateSpan returns the range of the keys of the state of the tenant
 // (ConsumerTenantStateSpan).
 func (k ConsumerTenantKeys) StateSpan() Span {
-	return markSpan(k.prefix, consumerTenantStatsMark, consumerDLQAgeMark)
+	return markSpan(k.prefix, consumerTenantStatsMark, ConsumerTenantEndMark)
 }
 
-// PendingSpan returns the range of the keys of the events that wait for a
-// delivery (ConsumerPendingSpan).
-func (k ConsumerTenantKeys) PendingSpan() Span { return k.span(consumerPendingMark) }
-
-// InflightSpan returns the range of the keys of the events in delivery or
-// waiting for a redelivery (ConsumerInflightSpan).
-func (k ConsumerTenantKeys) InflightSpan() Span { return k.span(consumerInflightMark) }
-
-// TimerSpan returns the range of the keys of the times of the deliveries
-// (ConsumerTimerSpan).
-func (k ConsumerTenantKeys) TimerSpan() Span { return k.span(consumerTimerMark) }
+// PendingSpan, ActiveSpan, StateDueSpan, and BySeqSpan return the ranges of
+// the keys of the band b of the events that wait for a delivery, of the
+// events in process, of the events in process by state, and of the events
+// that are not settled by sequence number.
+func (k ConsumerTenantKeys) PendingSpan(b ConsumerBand) Span  { return k.span(b.first() + bandPending) }
+func (k ConsumerTenantKeys) ActiveSpan(b ConsumerBand) Span   { return k.span(b.first() + bandActive) }
+func (k ConsumerTenantKeys) StateDueSpan(b ConsumerBand) Span { return k.span(b.first() + bandStateDue) }
+func (k ConsumerTenantKeys) BySeqSpan(b ConsumerBand) Span    { return k.span(b.first() + bandBySeq) }
 
 // DLQSpan returns the range of the keys of the events in the DLQ
 // (ConsumerDLQSpan).
 func (k ConsumerTenantKeys) DLQSpan() Span { return k.span(consumerDLQMark) }
-
-// DLQPosSpan and RedrivePosSpan return the ranges of the keys of the
-// positions that the events in the DLQ and the events that came back from it
-// hold (ConsumerHeldPosSpan with HeldByDLQ and HeldByRedrive).
-func (k ConsumerTenantKeys) DLQPosSpan() Span     { return k.span(consumerDLQPosMark) }
-func (k ConsumerTenantKeys) RedrivePosSpan() Span { return k.span(consumerRedrivePosMark) }
 
 // HeldPosSpan returns the range of the keys of the positions that h holds
 // (ConsumerHeldPosSpan).
@@ -242,18 +326,14 @@ func ConsumerTenantStateSpan(consumerID uint64, tenant Tenant) (Span, error) {
 const ConsumerTenantEndMark = consumerDLQAgeMark
 
 // ConsumerTransientSpan returns the range of the keys of the state of the
-// Consumer for the tenant that a SEEK replaces: the events that wait for a
-// delivery, the events in delivery or waiting for a redelivery with their
-// times and ordering keys, the positions that the events that came back
-// from the DLQ hold, and the events that the SEEK does not give. The DLQ is
-// not in it.
+// Consumer for the tenant that a SEEK replaces: the band in the Stream. The
+// DLQ and the band out of the Stream are not in it.
 func ConsumerTransientSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	start, err := consumerKey(consumerID, tenant, consumerPendingMark)
+	prefix, err := ConsumerStatePrefix(consumerID, tenant)
 	if err != nil {
 		return Span{}, err
 	}
-	end := append(start[:len(start)-1:len(start)-1], consumerDLQMark)
-	return Span{Start: start, End: end}, nil
+	return markSpan(prefix, consumerInStreamMark, consumerDLQMark), nil
 }
 
 // ConsumerShardTailSpan returns the range of the keys of the state of the
@@ -355,6 +435,46 @@ func ConsumerSeekSpan(consumerID uint64) Span {
 	return prefixSpan(consumerShardKey(consumerID, consumerSeekMark))
 }
 
+// ConsumerWaitDueKey returns the key of the earliest time dueAt, in
+// microseconds since the Unix epoch, at which an event of the tenant that
+// waits for a redelivery or is deferred is due. It fails when the tenant ID
+// has the byte that ends a tenant ID in a key.
+func ConsumerWaitDueKey(consumerID uint64, dueAt int64, tenant Tenant) ([]byte, error) {
+	key := keyenc.AppendInt64(consumerShardKey(consumerID, consumerWaitDueMark), dueAt)
+	key, err := appendTenant(key, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("encode a key of the kind %s: %w", keys.ConsumerState.Name(), err)
+	}
+	return key, nil
+}
+
+// DecodeConsumerWaitDueKey reads a key that ConsumerWaitDueKey made.
+func DecodeConsumerWaitDueKey(key []byte) (consumerID uint64, dueAt int64, tenant Tenant, err error) {
+	const what = "of the earliest waiting event of a tenant"
+	consumerID, prefixTenant, rest, err := cutConsumerKey(key, consumerWaitDueMark, what)
+	if err := cutShardKey(prefixTenant, err, what); err != nil {
+		return 0, 0, Tenant{}, err
+	}
+	dueAt, rest, err = keyenc.DecodeInt64(rest)
+	if err != nil {
+		return 0, 0, Tenant{}, fmt.Errorf("decode a consumer_state key %s: %w", what, err)
+	}
+	tenant, rest, err = decodeTenant(rest)
+	if err != nil {
+		return 0, 0, Tenant{}, fmt.Errorf("decode a consumer_state key %s: %w", what, err)
+	}
+	if len(rest) != 0 {
+		return 0, 0, Tenant{}, fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after the tenant", what, len(rest))
+	}
+	return consumerID, dueAt, tenant, nil
+}
+
+// ConsumerWaitDueSpan returns the range of the keys of the earliest waiting
+// events of the tenants of the Consumer.
+func ConsumerWaitDueSpan(consumerID uint64) Span {
+	return prefixSpan(consumerShardKey(consumerID, consumerWaitDueMark))
+}
+
 // ConsumerTenantStatsKey returns the key of the counts of the Consumer for
 // the tenant. It fails when the tenant ID has the byte that ends a tenant ID
 // in a key, as each key of the state of a tenant does.
@@ -373,124 +493,183 @@ func DecodeConsumerTenantStatsKey(key []byte) (consumerID uint64, tenant Tenant,
 }
 
 // ConsumerQueuePos is the place of an event in the order of the delivery of
-// the events of a tenant that wait for a delivery, from the first: by
-// QueuedAt, then by Gen, then by Seq, and then by the event ID.
-//
-// An event that becomes visible has the place {visible_at, 0, seq}, which
-// the event alone gives. An event that REDRIVE moved back from the DLQ has
-// the place {QueuedAt, Gen, seq} with a Gen above 0: QueuedAt and Gen are
-// after the place of each event that waited before it
-// (ConsumerTenantStats.LastQueuedAt and LastQueueGen).
+// the events of a tenant: by QueuedAt, then by EnqueueSeq, and then by the
+// event ID. The place of an event does not change while it is not settled:
+// a NAK, the end of its ack_wait, and a DEFER keep it.
 type ConsumerQueuePos struct {
-	// QueuedAt is the time at which the event joined the queue, in
-	// microseconds since the Unix epoch, and Gen tells apart the REDRIVEs of
-	// one such time.
+	// QueuedAt is the effective visible time of the event, in microseconds
+	// since the Unix epoch: its visible_at, or the commit time of the
+	// REDRIVE that moved it back from the DLQ.
 	QueuedAt int64
-	Gen      uint64
-	Seq      uint64
+	// EnqueueSeq orders the events with one QueuedAt: the sequence number of
+	// an event that became visible, and for a REDRIVE, a number after the
+	// place of each event that waited before it
+	// (ConsumerTenantStats.NextEnqueueSeq).
+	EnqueueSeq uint64
 }
 
 // VisibleQueuePos returns the place of the event ev that became visible.
 func VisibleQueuePos(ev ConsumerEvent) ConsumerQueuePos {
-	return ConsumerQueuePos{QueuedAt: ev.VisibleAt, Seq: ev.Seq}
+	return ConsumerQueuePos{QueuedAt: ev.VisibleAt, EnqueueSeq: ev.Seq}
+}
+
+// Compare returns -1, 0, or +1 when p is before, at, or after q.
+func (p ConsumerQueuePos) Compare(q ConsumerQueuePos) int {
+	switch {
+	case p.QueuedAt != q.QueuedAt:
+		if p.QueuedAt < q.QueuedAt {
+			return -1
+		}
+		return 1
+	case p.EnqueueSeq != q.EnqueueSeq:
+		if p.EnqueueSeq < q.EnqueueSeq {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 // ConsumerPendingKey returns the key of the event eventID of the tenant that
-// waits for a delivery by the Consumer, at the place pos.
-func ConsumerPendingKey(consumerID uint64, tenant Tenant, pos ConsumerQueuePos, eventID [16]byte) ([]byte, error) {
-	key, err := consumerKey(consumerID, tenant, consumerPendingMark)
+// waits for a delivery by the Consumer in the band b, at the place pos.
+func ConsumerPendingKey(consumerID uint64, tenant Tenant, b ConsumerBand, pos ConsumerQueuePos, eventID [16]byte) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandPending)
 	if err != nil {
 		return nil, err
 	}
-	key = binary.BigEndian.AppendUint64(keyenc.AppendInt64(key, pos.QueuedAt), pos.Gen)
-	return append(binary.BigEndian.AppendUint64(key, pos.Seq), eventID[:]...), nil
+	return append(appendQueuePos(key, pos), eventID[:]...), nil
+}
+
+// appendQueuePos appends the place pos as the keys have it.
+func appendQueuePos(key []byte, pos ConsumerQueuePos) []byte {
+	return binary.BigEndian.AppendUint64(keyenc.AppendInt64(key, pos.QueuedAt), pos.EnqueueSeq)
+}
+
+// appendPlace appends the place pos as the values have it.
+func appendPlace(v []byte, pos ConsumerQueuePos) []byte {
+	return binary.BigEndian.AppendUint64(appendTime(v, pos.QueuedAt), pos.EnqueueSeq)
+}
+
+// decodePlace reads the 16 bytes that appendPlace appended.
+func decodePlace(v []byte) ConsumerQueuePos {
+	return ConsumerQueuePos{QueuedAt: decodeTime(v), EnqueueSeq: binary.BigEndian.Uint64(v[8:])}
 }
 
 // DecodeConsumerPendingKey reads a key that ConsumerPendingKey made.
-func DecodeConsumerPendingKey(key []byte) (consumerID uint64, tenant Tenant, pos ConsumerQueuePos, eventID [16]byte, err error) {
-	consumerID, tenant, rest, err := cutConsumerKeySize(key, consumerPendingMark, 8+8+8+16, "of an event that waits for a delivery")
+func DecodeConsumerPendingKey(key []byte) (consumerID uint64, tenant Tenant, b ConsumerBand, pos ConsumerQueuePos, eventID [16]byte, err error) {
+	consumerID, tenant, b, rest, err := cutBandKey(key, bandPending, 8+8+16, "of an event that waits for a delivery")
 	if err != nil {
-		return 0, Tenant{}, ConsumerQueuePos{}, eventID, err
+		return 0, Tenant{}, 0, ConsumerQueuePos{}, eventID, err
 	}
 	pos.QueuedAt, rest, _ = keyenc.DecodeInt64(rest)
-	pos.Gen, pos.Seq = binary.BigEndian.Uint64(rest), binary.BigEndian.Uint64(rest[8:])
-	return consumerID, tenant, pos, [16]byte(rest[16:]), nil
+	pos.EnqueueSeq = binary.BigEndian.Uint64(rest)
+	return consumerID, tenant, b, pos, [16]byte(rest[8:]), nil
 }
 
 // ConsumerPendingSpan returns the range of the keys of the events of the
-// tenant that wait for a delivery by the Consumer.
-func ConsumerPendingSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	k, err := NewConsumerTenantKeys(consumerID, tenant)
-	if err != nil {
-		return Span{}, err
-	}
-	return k.PendingSpan(), nil
+// tenant that wait for a delivery by the Consumer in the band b.
+func ConsumerPendingSpan(consumerID uint64, tenant Tenant, b ConsumerBand) (Span, error) {
+	return consumerSpan(consumerID, tenant, b.first()+bandPending)
 }
 
-// ConsumerInflightKey returns the key of the event eventID of the tenant
-// that the Consumer delivered, or that waits for a redelivery.
+// ConsumerInflightKey returns the key of the event eventID of the tenant in
+// process in the band in the Stream. ConsumerActiveKey gives the key in
+// either band.
 func ConsumerInflightKey(consumerID uint64, tenant Tenant, eventID [16]byte) ([]byte, error) {
-	key, err := consumerKey(consumerID, tenant, consumerInflightMark)
+	return ConsumerActiveKey(consumerID, tenant, BandInStream, eventID)
+}
+
+// ConsumerActiveKey returns the key of the event eventID of the tenant in
+// process in the band b: in delivery, waiting for a redelivery, or
+// deferred.
+func ConsumerActiveKey(consumerID uint64, tenant Tenant, b ConsumerBand, eventID [16]byte) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandActive)
 	if err != nil {
 		return nil, err
 	}
 	return append(key, eventID[:]...), nil
 }
 
-// DecodeConsumerInflightKey reads a key that ConsumerInflightKey made.
-func DecodeConsumerInflightKey(key []byte) (consumerID uint64, tenant Tenant, eventID [16]byte, err error) {
-	consumerID, tenant, rest, err := cutConsumerKeySize(key, consumerInflightMark, 16, "of an event in delivery")
+// DecodeConsumerInflightKey reads a key that ConsumerActiveKey made.
+func DecodeConsumerInflightKey(key []byte) (consumerID uint64, tenant Tenant, b ConsumerBand, eventID [16]byte, err error) {
+	consumerID, tenant, b, rest, err := cutBandKey(key, bandActive, 16, "of an event in process")
 	if err != nil {
-		return 0, Tenant{}, eventID, err
+		return 0, Tenant{}, 0, eventID, err
 	}
-	return consumerID, tenant, [16]byte(rest), nil
+	return consumerID, tenant, b, [16]byte(rest), nil
 }
 
 // ConsumerInflightSpan returns the range of the keys of the events of the
-// tenant that the Consumer delivered, or that wait for a redelivery.
-func ConsumerInflightSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	k, err := NewConsumerTenantKeys(consumerID, tenant)
-	if err != nil {
-		return Span{}, err
-	}
-	return k.InflightSpan(), nil
+// tenant in process in the band b.
+func ConsumerInflightSpan(consumerID uint64, tenant Tenant, b ConsumerBand) (Span, error) {
+	return consumerSpan(consumerID, tenant, b.first()+bandActive)
 }
 
-// ConsumerTimerKey returns the key of the time dueAt, in microseconds since
-// the Unix epoch, at which the delivery of the event eventID of the tenant,
-// with the sequence number seq, expires, or its redelivery is due.
-func ConsumerTimerKey(consumerID uint64, tenant Tenant, dueAt int64, seq uint64, eventID [16]byte) ([]byte, error) {
-	key, err := consumerKey(consumerID, tenant, consumerTimerMark)
+// ConsumerDeliveryState is the state of an event in process.
+type ConsumerDeliveryState byte
+
+// The states of an event in process.
+const (
+	// StateDelivering is an event in delivery, which waits for its
+	// settlement until its ack_wait passes.
+	StateDelivering ConsumerDeliveryState = iota + 1
+	// StateRetryWaiting is an event that waits for a redelivery after a NAK
+	// or the end of its ack_wait.
+	StateRetryWaiting
+	// StateDeferred is an event that a DEFER made wait for its next
+	// delivery.
+	StateDeferred
+)
+
+// valid reports whether s is one of the states.
+func (s ConsumerDeliveryState) valid() bool { return s >= StateDelivering && s <= StateDeferred }
+
+// ConsumerStateDueKey returns the key of the event of the tenant in process
+// in the band b with the state state, the time of its next change dueAt, in
+// microseconds since the Unix epoch, and the sequence number seq.
+func ConsumerStateDueKey(consumerID uint64, tenant Tenant, b ConsumerBand, state ConsumerDeliveryState, dueAt int64, seq uint64) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandStateDue)
 	if err != nil {
 		return nil, err
 	}
-	return append(appendTimeSeq(key, dueAt, seq), eventID[:]...), nil
+	return appendTimeSeq(append(key, byte(state)), dueAt, seq), nil
 }
 
-// DecodeConsumerTimerKey reads a key that ConsumerTimerKey made.
-func DecodeConsumerTimerKey(key []byte) (consumerID uint64, tenant Tenant, dueAt int64, seq uint64, eventID [16]byte, err error) {
-	consumerID, tenant, rest, err := cutConsumerKeySize(key, consumerTimerMark, 8+8+16, "of the time of a delivery")
+// DecodeConsumerStateDueKey reads a key that ConsumerStateDueKey made.
+func DecodeConsumerStateDueKey(key []byte) (consumerID uint64, tenant Tenant, b ConsumerBand, state ConsumerDeliveryState, dueAt int64, seq uint64, err error) {
+	consumerID, tenant, b, rest, err := cutBandKey(key, bandStateDue, 1+8+8, "of an event in process by state")
 	if err != nil {
-		return 0, Tenant{}, 0, 0, eventID, err
+		return 0, Tenant{}, 0, 0, 0, 0, err
 	}
-	dueAt, seq, _ = decodeTimeSeq(rest[:16], "of the times of the deliveries")
-	return consumerID, tenant, dueAt, seq, [16]byte(rest[16:]), nil
+	state = ConsumerDeliveryState(rest[0])
+	if !state.valid() {
+		return 0, Tenant{}, 0, 0, 0, 0, fmt.Errorf("decode a consumer_state key of an event in process by state: the state %d has no meaning", state)
+	}
+	dueAt, seq, _ = decodeTimeSeq(rest[1:], "of the events in process by state")
+	return consumerID, tenant, b, state, dueAt, seq, nil
 }
 
-// ConsumerTimerSpan returns the range of the keys of the times of the
-// deliveries of the events of the tenant.
-func ConsumerTimerSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	k, err := NewConsumerTenantKeys(consumerID, tenant)
+// ConsumerStateDueSpan returns the range of the keys of the events of the
+// tenant in process in the band b by state.
+func ConsumerStateDueSpan(consumerID uint64, tenant Tenant, b ConsumerBand) (Span, error) {
+	return consumerSpan(consumerID, tenant, b.first()+bandStateDue)
+}
+
+// ConsumerStateDueStateSpan returns the range of the keys of the events of the
+// tenant in process in the band b in the state state, by the time of their
+// next change.
+func ConsumerStateDueStateSpan(consumerID uint64, tenant Tenant, b ConsumerBand, state ConsumerDeliveryState) (Span, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandStateDue)
 	if err != nil {
 		return Span{}, err
 	}
-	return k.TimerSpan(), nil
+	return prefixSpan(append(key, byte(state))), nil
 }
 
 // ConsumerOrderingKey returns the key of the ordering key orderingKey of the
-// tenant, which an event in delivery or waiting for a redelivery holds.
-func ConsumerOrderingKey(consumerID uint64, tenant Tenant, orderingKey string) ([]byte, error) {
-	key, err := consumerKey(consumerID, tenant, consumerOrderingMark)
+// tenant, which an event in process in the band b holds.
+func ConsumerOrderingKey(consumerID uint64, tenant Tenant, b ConsumerBand, orderingKey string) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandOrdLock)
 	if err != nil {
 		return nil, err
 	}
@@ -498,26 +677,91 @@ func ConsumerOrderingKey(consumerID uint64, tenant Tenant, orderingKey string) (
 }
 
 // DecodeConsumerOrderingKey reads a key that ConsumerOrderingKey made.
-func DecodeConsumerOrderingKey(key []byte) (consumerID uint64, tenant Tenant, orderingKey string, err error) {
-	const what = "of an ordering key in delivery"
-	consumerID, tenant, rest, err := cutConsumerKey(key, consumerOrderingMark, what)
+func DecodeConsumerOrderingKey(key []byte) (consumerID uint64, tenant Tenant, b ConsumerBand, orderingKey string, err error) {
+	const what = "of an ordering key in process"
+	consumerID, tenant, b, rest, err := cutBandKey(key, bandOrdLock, -1, what)
 	if err != nil {
-		return 0, Tenant{}, "", err
+		return 0, Tenant{}, 0, "", err
 	}
 	orderingKey, rest, err = keyenc.DecodeString(rest)
 	if err != nil {
-		return 0, Tenant{}, "", fmt.Errorf("decode a consumer_state key %s: %w", what, err)
+		return 0, Tenant{}, 0, "", fmt.Errorf("decode a consumer_state key %s: %w", what, err)
 	}
 	if len(rest) != 0 {
-		return 0, Tenant{}, "", fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after the ordering key", what, len(rest))
+		return 0, Tenant{}, 0, "", fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after the ordering key", what, len(rest))
 	}
-	return consumerID, tenant, orderingKey, nil
+	return consumerID, tenant, b, orderingKey, nil
 }
 
 // ConsumerOrderingSpan returns the range of the keys of the ordering keys of
-// the tenant that events in delivery or waiting for a redelivery hold.
-func ConsumerOrderingSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	return consumerSpan(consumerID, tenant, consumerOrderingMark)
+// the tenant that events in process in the band b hold.
+func ConsumerOrderingSpan(consumerID uint64, tenant Tenant, b ConsumerBand) (Span, error) {
+	return consumerSpan(consumerID, tenant, b.first()+bandOrdLock)
+}
+
+// ConsumerUnsettledKey returns the key of the event of the tenant with the
+// sequence number seq that is not settled in the band b.
+func ConsumerUnsettledKey(consumerID uint64, tenant Tenant, b ConsumerBand, seq uint64) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandBySeq)
+	if err != nil {
+		return nil, err
+	}
+	return binary.BigEndian.AppendUint64(key, seq), nil
+}
+
+// DecodeConsumerUnsettledKey reads a key that ConsumerUnsettledKey made.
+func DecodeConsumerUnsettledKey(key []byte) (consumerID uint64, tenant Tenant, b ConsumerBand, seq uint64, err error) {
+	consumerID, tenant, b, rest, err := cutBandKey(key, bandBySeq, 8, "of an event that is not settled")
+	if err != nil {
+		return 0, Tenant{}, 0, 0, err
+	}
+	return consumerID, tenant, b, binary.BigEndian.Uint64(rest), nil
+}
+
+// ConsumerUnsettledSpan returns the range of the keys of the events of the
+// tenant that are not settled in the band b, by sequence number.
+func ConsumerUnsettledSpan(consumerID uint64, tenant Tenant, b ConsumerBand) (Span, error) {
+	return consumerSpan(consumerID, tenant, b.first()+bandBySeq)
+}
+
+// ConsumerUnsettledByOrdKey returns the key of the event of the tenant with
+// the ordering key orderingKey and the sequence number seq that is not
+// settled in the band b.
+func ConsumerUnsettledByOrdKey(consumerID uint64, tenant Tenant, b ConsumerBand, orderingKey string, seq uint64) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandByOrd)
+	if err != nil {
+		return nil, err
+	}
+	return binary.BigEndian.AppendUint64(keyenc.AppendString(key, orderingKey), seq), nil
+}
+
+// DecodeConsumerUnsettledByOrdKey reads a key that ConsumerUnsettledByOrdKey
+// made.
+func DecodeConsumerUnsettledByOrdKey(key []byte) (consumerID uint64, tenant Tenant, b ConsumerBand, orderingKey string, seq uint64, err error) {
+	const what = "of an event that is not settled by ordering key"
+	consumerID, tenant, b, rest, err := cutBandKey(key, bandByOrd, -1, what)
+	if err != nil {
+		return 0, Tenant{}, 0, "", 0, err
+	}
+	orderingKey, rest, err = keyenc.DecodeString(rest)
+	if err != nil {
+		return 0, Tenant{}, 0, "", 0, fmt.Errorf("decode a consumer_state key %s: %w", what, err)
+	}
+	if len(rest) != 8 {
+		return 0, Tenant{}, 0, "", 0, fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after the ordering key, want 8", what, len(rest))
+	}
+	return consumerID, tenant, b, orderingKey, binary.BigEndian.Uint64(rest), nil
+}
+
+// ConsumerUnsettledByOrdSpan returns the range of the keys of the events of
+// the tenant with the ordering key orderingKey that are not settled in the
+// band b.
+func ConsumerUnsettledByOrdSpan(consumerID uint64, tenant Tenant, b ConsumerBand, orderingKey string) (Span, error) {
+	key, err := consumerKey(consumerID, tenant, b.first()+bandByOrd)
+	if err != nil {
+		return Span{}, err
+	}
+	return prefixSpan(keyenc.AppendString(key, orderingKey)), nil
 }
 
 // ConsumerDLQKey returns the key of the event eventID of the tenant in the
@@ -544,11 +788,7 @@ func DecodeConsumerDLQKey(key []byte) (consumerID uint64, tenant Tenant, deadLet
 // ConsumerDLQSpan returns the range of the keys of the events of the tenant
 // in the DLQ of the Consumer.
 func ConsumerDLQSpan(consumerID uint64, tenant Tenant) (Span, error) {
-	k, err := NewConsumerTenantKeys(consumerID, tenant)
-	if err != nil {
-		return Span{}, err
-	}
-	return k.DLQSpan(), nil
+	return consumerSpan(consumerID, tenant, consumerDLQMark)
 }
 
 // ConsumerDLQByIDKey returns the key of the event eventID of the tenant in
@@ -576,15 +816,53 @@ func ConsumerDLQByIDSpan(consumerID uint64, tenant Tenant) (Span, error) {
 	return consumerSpan(consumerID, tenant, consumerDLQByIDMark)
 }
 
+// ConsumerDLQByOrdKey returns the key of the event eventID of the tenant
+// with the ordering key orderingKey in the DLQ of the Consumer, which moved
+// there at deadLetteredAt, in microseconds since the Unix epoch.
+func ConsumerDLQByOrdKey(consumerID uint64, tenant Tenant, orderingKey string, deadLetteredAt int64, eventID [16]byte) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, consumerDLQByOrdMark)
+	if err != nil {
+		return nil, err
+	}
+	return append(keyenc.AppendInt64(keyenc.AppendString(key, orderingKey), deadLetteredAt), eventID[:]...), nil
+}
+
+// DecodeConsumerDLQByOrdKey reads a key that ConsumerDLQByOrdKey made.
+func DecodeConsumerDLQByOrdKey(key []byte) (consumerID uint64, tenant Tenant, orderingKey string, deadLetteredAt int64, eventID [16]byte, err error) {
+	const what = "of an event in the DLQ by ordering key"
+	consumerID, tenant, rest, err := cutConsumerKey(key, consumerDLQByOrdMark, what)
+	if err != nil {
+		return 0, Tenant{}, "", 0, eventID, err
+	}
+	orderingKey, rest, err = keyenc.DecodeString(rest)
+	if err != nil {
+		return 0, Tenant{}, "", 0, eventID, fmt.Errorf("decode a consumer_state key %s: %w", what, err)
+	}
+	if len(rest) != 8+16 {
+		return 0, Tenant{}, "", 0, eventID, fmt.Errorf("decode a consumer_state key %s: the key has %d bytes after the ordering key, want 24", what, len(rest))
+	}
+	deadLetteredAt, rest, _ = keyenc.DecodeInt64(rest)
+	return consumerID, tenant, orderingKey, deadLetteredAt, [16]byte(rest), nil
+}
+
+// ConsumerDLQByOrdSpan returns the range of the keys of the events of the
+// tenant with the ordering key orderingKey in the DLQ of the Consumer.
+func ConsumerDLQByOrdSpan(consumerID uint64, tenant Tenant, orderingKey string) (Span, error) {
+	key, err := consumerKey(consumerID, tenant, consumerDLQByOrdMark)
+	if err != nil {
+		return Span{}, err
+	}
+	return prefixSpan(keyenc.AppendString(key, orderingKey)), nil
+}
+
 // ConsumerHolder is what holds a position of the Stream layer for a
-// Consumer: an event in its DLQ, or an event that came back from it and
-// waits for a delivery, is in delivery, or waits for a redelivery.
+// Consumer: an event in its DLQ, or an event in its band out of the Stream.
 type ConsumerHolder byte
 
 // The holders of positions.
 const (
 	HeldByDLQ ConsumerHolder = iota + 1
-	HeldByRedrive
+	HeldByOutOfStream
 )
 
 // mark returns the mark of the keys of the positions that h holds.
@@ -592,8 +870,8 @@ func (h ConsumerHolder) mark() (byte, error) {
 	switch h {
 	case HeldByDLQ:
 		return consumerDLQPosMark, nil
-	case HeldByRedrive:
-		return consumerRedrivePosMark, nil
+	case HeldByOutOfStream:
+		return consumerOutOfStreamPos, nil
 	}
 	return 0, fmt.Errorf("encode a key of the kind %s: the holder %d has no meaning", keys.ConsumerState.Name(), h)
 }
@@ -621,8 +899,8 @@ func DecodeConsumerHeldPosKey(key []byte) (consumerID uint64, tenant Tenant, h C
 	switch {
 	case len(rest) > 0 && rest[0] == consumerDLQPosMark:
 		h = HeldByDLQ
-	case len(rest) > 0 && rest[0] == consumerRedrivePosMark:
-		h = HeldByRedrive
+	case len(rest) > 0 && rest[0] == consumerOutOfStreamPos:
+		h = HeldByOutOfStream
 	default:
 		return 0, Tenant{}, 0, 0, fmt.Errorf("decode a consumer_state key: the key is not a key of a held position")
 	}
@@ -640,6 +918,26 @@ func ConsumerHeldPosSpan(consumerID uint64, tenant Tenant, h ConsumerHolder) (Sp
 		return Span{}, err
 	}
 	return k.HeldPosSpan(h)
+}
+
+// ConsumerRedrivePosKey returns the key that says that the event of the
+// tenant at the position pos came back from the DLQ while the Stream still
+// has it: its state is in the band in the Stream.
+func ConsumerRedrivePosKey(consumerID uint64, tenant Tenant, pos uint64) ([]byte, error) {
+	key, err := consumerKey(consumerID, tenant, consumerRedrivePosMark)
+	if err != nil {
+		return nil, err
+	}
+	return binary.BigEndian.AppendUint64(key, pos), nil
+}
+
+// DecodeConsumerRedrivePosKey reads a key that ConsumerRedrivePosKey made.
+func DecodeConsumerRedrivePosKey(key []byte) (consumerID uint64, tenant Tenant, pos uint64, err error) {
+	consumerID, tenant, rest, err := cutConsumerKeySize(key, consumerRedrivePosMark, 8, "of an event that came back from the DLQ in the Stream")
+	if err != nil {
+		return 0, Tenant{}, 0, err
+	}
+	return consumerID, tenant, binary.BigEndian.Uint64(rest), nil
 }
 
 // ConsumerSeekSkipKey returns the key of the event of the tenant with the
@@ -681,13 +979,20 @@ type ConsumerShardMeta struct {
 	// BackfillDone says that the Consumer took every event before its
 	// creation that it takes.
 	BackfillDone bool
-	// ShardInflightCount is the number of the events of the shard in
-	// delivery or waiting for a redelivery.
-	ShardInflightCount uint64
+	// ShardDeliveringCount is the number of the events of the shard in
+	// delivery ('INFLIGHT'), which the cap of the shard bounds, and
+	// ShardInProcessCount the number of the events of the shard in process:
+	// in delivery, waiting for a redelivery, or deferred.
+	ShardDeliveringCount uint64
+	ShardInProcessCount  uint64
 	// ShardDLQCount is the number of the events of the shard in the DLQ, and
 	// ShardDLQBytes the sum of their sizes.
 	ShardDLQCount uint64
 	ShardDLQBytes uint64
+	// ShardOutOfStreamBytes is the sum of the sizes of the events of the
+	// shard in the band out of the Stream, which count in the
+	// dead_letter_max_size of the Consumer with the DLQ.
+	ShardOutOfStreamBytes uint64
 	// DroppedUnconsumedCount is the number of the events that the limits of
 	// the Stream removed before the Consumer finished them, and
 	// DLQDroppedCount the number of the events that the limits of the DLQ
@@ -717,7 +1022,10 @@ func EncodeConsumerShardMeta(m ConsumerShardMeta) []byte {
 		flags |= consumerBackfillDoneFlag
 	}
 	v = append(v, flags)
-	for _, n := range []uint64{m.ShardInflightCount, m.ShardDLQCount, m.ShardDLQBytes, m.DroppedUnconsumedCount, m.DLQDroppedCount, m.RedrivenCount} {
+	for _, n := range []uint64{
+		m.ShardDeliveringCount, m.ShardInProcessCount, m.ShardDLQCount, m.ShardDLQBytes, m.ShardOutOfStreamBytes,
+		m.DroppedUnconsumedCount, m.DLQDroppedCount, m.RedrivenCount,
+	} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
 	return v
@@ -733,49 +1041,120 @@ func DecodeConsumerShardMeta(value []byte) (ConsumerShardMeta, error) {
 		return ConsumerShardMeta{}, fmt.Errorf("decode the state of a Consumer on a shard: the flags %#02x have bits with no meaning", flags)
 	}
 	n := func(i int) uint64 { return binary.BigEndian.Uint64(value[9+8*i:]) }
-	return ConsumerShardMeta{
+	m := ConsumerShardMeta{
 		StartVisibleAt: decodeTime(value), LatestMode: flags&consumerLatestModeFlag != 0, BackfillDone: flags&consumerBackfillDoneFlag != 0,
-		ShardInflightCount: n(0), ShardDLQCount: n(1), ShardDLQBytes: n(2), DroppedUnconsumedCount: n(3), DLQDroppedCount: n(4),
-		RedrivenCount: n(5),
-	}, nil
+		ShardDeliveringCount: n(0), ShardInProcessCount: n(1), ShardDLQCount: n(2), ShardDLQBytes: n(3), ShardOutOfStreamBytes: n(4),
+		DroppedUnconsumedCount: n(5), DLQDroppedCount: n(6), RedrivenCount: n(7),
+	}
+	if m.ShardDeliveringCount > m.ShardInProcessCount {
+		return ConsumerShardMeta{}, fmt.Errorf("decode the state of a Consumer on a shard: %d events in delivery, more than the %d events in process", m.ShardDeliveringCount, m.ShardInProcessCount)
+	}
+	return m, nil
+}
+
+// ConsumerBandCounts are the counts of the events of a tenant in one band.
+type ConsumerBandCounts struct {
+	// PendingCount is the number of the events that wait for a delivery
+	// ('PENDING'), and DeliveringCount, RetryWaitingCount, and DeferredCount
+	// the numbers of the events in process in each of their states
+	// ('INFLIGHT', 'RETRY_WAITING', 'DEFERRED').
+	PendingCount      uint64
+	DeliveringCount   uint64
+	RetryWaitingCount uint64
+	DeferredCount     uint64
+	// BlockedKeyCount is the number of the ordering keys that the events in
+	// process hold.
+	BlockedKeyCount uint64
+	// OldestPendingAt is the QueuedAt of the first event that waits for a
+	// delivery, in microseconds since the Unix epoch, or 0 when PendingCount
+	// is 0.
+	OldestPendingAt int64
+}
+
+// InProcess returns the number of the events of c in process.
+func (c ConsumerBandCounts) InProcess() uint64 {
+	return c.DeliveringCount + c.RetryWaitingCount + c.DeferredCount
+}
+
+// Add counts n more events in the state state. A negative n counts fewer.
+func (c *ConsumerBandCounts) Add(state ConsumerDeliveryState, n int) {
+	switch state {
+	case StateDelivering:
+		c.DeliveringCount += uint64(n)
+	case StateRetryWaiting:
+		c.RetryWaitingCount += uint64(n)
+	case StateDeferred:
+		c.DeferredCount += uint64(n)
+	}
+}
+
+// Of returns the number of the events of c in the state state.
+func (c ConsumerBandCounts) Of(state ConsumerDeliveryState) uint64 {
+	switch state {
+	case StateDelivering:
+		return c.DeliveringCount
+	case StateRetryWaiting:
+		return c.RetryWaitingCount
+	case StateDeferred:
+		return c.DeferredCount
+	}
+	return 0
+}
+
+func appendBandCounts(v []byte, c ConsumerBandCounts) []byte {
+	for _, n := range []uint64{c.PendingCount, c.DeliveringCount, c.RetryWaitingCount, c.DeferredCount, c.BlockedKeyCount} {
+		v = binary.BigEndian.AppendUint64(v, n)
+	}
+	return appendTime(v, c.OldestPendingAt)
+}
+
+func decodeBandCounts(v []byte) ConsumerBandCounts {
+	n := func(i int) uint64 { return binary.BigEndian.Uint64(v[8*i:]) }
+	return ConsumerBandCounts{
+		PendingCount: n(0), DeliveringCount: n(1), RetryWaitingCount: n(2), DeferredCount: n(3), BlockedKeyCount: n(4),
+		OldestPendingAt: decodeTime(v[40:]),
+	}
 }
 
 // ConsumerTenantStats is the value of the key of the counts of a Consumer for
 // a tenant.
 type ConsumerTenantStats struct {
 	// SeekEpoch is the number of the SEEKs of the tenant, which each receipt
-	// names, so that a SEEK makes the receipts before it invalid.
+	// names, so that a SEEK makes the receipts of the band in the Stream
+	// before it invalid.
 	SeekEpoch uint64
-	// LagCount is the number of the events that wait for a delivery,
-	// InflightCount the number in delivery or waiting for a redelivery, and
-	// BlockedKeyCount the number of the ordering keys that such events hold.
-	LagCount        uint64
-	InflightCount   uint64
-	BlockedKeyCount uint64
+	// InStream and OutOfStream are the counts of the events of each band.
+	InStream    ConsumerBandCounts
+	OutOfStream ConsumerBandCounts
+	// OutOfStreamBytes is the sum of the sizes of the events in the band out
+	// of the Stream.
+	OutOfStreamBytes uint64
 	// DLQCount is the number of the events in the DLQ, and DLQBytes the sum
 	// of their sizes.
 	DLQCount uint64
 	DLQBytes uint64
-	// OldestPendingAt is the QueuedAt of the first event that waits for a
-	// delivery, and OldestDLQAt the time at which the oldest event in the
-	// DLQ moved there, both in microseconds since the Unix epoch. Each is 0
-	// when its count is 0.
-	OldestPendingAt int64
-	OldestDLQAt     int64
+	// OldestDLQAt is the time at which the oldest event in the DLQ moved
+	// there, in microseconds since the Unix epoch, or 0 when DLQCount is 0.
+	OldestDLQAt int64
+	// WaitDueAt is the earliest time at which an event that waits for a
+	// redelivery or is deferred is due, in either band, in microseconds
+	// since the Unix epoch, or 0 when none waits: the time of the key of
+	// the tenant among the earliest waiting events (ConsumerWaitDueKey).
+	WaitDueAt int64
 	// HeldCount is the number of the events that hold their positions in
 	// the keys of the held positions: the events in the DLQ (HeldByDLQ), and
-	// the events that came back from it and wait for a delivery, are in
-	// delivery, or wait for a redelivery (HeldByRedrive). MinHeldPos is the
-	// lowest of those positions when HeldCount is more than 0: the part of
-	// the key of the Consumer among the lowest positions of the live events
-	// of the stream.
+	// the events of the band out of the Stream (HeldByOutOfStream).
+	// MinHeldPos is the lowest of those positions when HeldCount is more
+	// than 0: the part of the key of the Consumer among the lowest positions
+	// of the live events of the stream.
 	HeldCount  uint64
 	MinHeldPos uint64
-	// LastQueuedAt and LastQueueGen are the latest ConsumerQueuePos.QueuedAt
-	// and ConsumerQueuePos.Gen that an event of the tenant got: no event
-	// that waits for a delivery has a later place.
-	LastQueuedAt int64
-	LastQueueGen uint64
+	// LastQueuedAt is the latest ConsumerQueuePos.QueuedAt that an event of
+	// the tenant got, and NextEnqueueSeq the lowest EnqueueSeq after each
+	// place with that QueuedAt: no event that waits for a delivery has a
+	// later place than (LastQueuedAt, NextEnqueueSeq).
+	LastQueuedAt   int64
+	NextEnqueueSeq uint64
 	// SeekFloor says which of the events that become visible the last SEEK
 	// of the tenant takes: the events whose visible_at is SeekFloorAt or
 	// after it, or whose sequence number is SeekFloorSeq or more. With
@@ -791,6 +1170,56 @@ type ConsumerTenantStats struct {
 	SeekBackfillAt    int64
 	SeekBackfillSeq   uint64
 	SeekBackfillUntil int64
+}
+
+// Band returns the counts of the band b of s.
+func (s *ConsumerTenantStats) Band(b ConsumerBand) *ConsumerBandCounts {
+	if b == BandOutOfStream {
+		return &s.OutOfStream
+	}
+	return &s.InStream
+}
+
+// PendingCount returns the number of the events of s that wait for a
+// delivery, in both bands.
+func (s ConsumerTenantStats) PendingCount() uint64 {
+	return s.InStream.PendingCount + s.OutOfStream.PendingCount
+}
+
+// InProcess returns the number of the events of s in process, in both
+// bands: the count that max_inflight_per_tenant and max_inflight bound.
+func (s ConsumerTenantStats) InProcess() uint64 {
+	return s.InStream.InProcess() + s.OutOfStream.InProcess()
+}
+
+// Waiting returns the number of the events of s that wait for a redelivery
+// or are deferred, in both bands.
+func (s ConsumerTenantStats) Waiting() uint64 {
+	return s.Of(StateRetryWaiting) + s.Of(StateDeferred)
+}
+
+// Of returns the number of the events of s in the state state, in both
+// bands.
+func (s ConsumerTenantStats) Of(state ConsumerDeliveryState) uint64 {
+	return s.InStream.Of(state) + s.OutOfStream.Of(state)
+}
+
+// BlockedKeyCount returns the number of the ordering keys that the events of
+// s in process hold, in both bands.
+func (s ConsumerTenantStats) BlockedKeyCount() uint64 {
+	return s.InStream.BlockedKeyCount + s.OutOfStream.BlockedKeyCount
+}
+
+// OldestPendingAt returns the earliest QueuedAt of the events of s that wait
+// for a delivery, or 0 when none waits.
+func (s ConsumerTenantStats) OldestPendingAt() int64 {
+	switch {
+	case s.InStream.PendingCount == 0:
+		return s.OutOfStream.OldestPendingAt
+	case s.OutOfStream.PendingCount == 0:
+		return s.InStream.OldestPendingAt
+	}
+	return min(s.InStream.OldestPendingAt, s.OutOfStream.OldestPendingAt)
 }
 
 // ConsumerSeekFloor is the kind of the bound below which the last SEEK of a
@@ -812,18 +1241,18 @@ const consumerSeekBackfillFlag byte = 1 << 0
 // Consumer for a tenant.
 func EncodeConsumerTenantStats(s ConsumerTenantStats) []byte {
 	v := make([]byte, 0, consumerTenantStatsValueSize)
-	for _, n := range []uint64{s.SeekEpoch, s.LagCount, s.InflightCount, s.BlockedKeyCount, s.DLQCount, s.DLQBytes} {
+	for _, n := range []uint64{s.SeekEpoch, s.OutOfStreamBytes, s.DLQCount, s.DLQBytes, s.HeldCount, s.MinHeldPos, s.NextEnqueueSeq, s.SeekFloorSeq, s.SeekBackfillSeq} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
-	v = appendTime(appendTime(v, s.OldestPendingAt), s.OldestDLQAt)
-	v = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(v, s.HeldCount), s.MinHeldPos)
-	v = binary.BigEndian.AppendUint64(appendTime(v, s.LastQueuedAt), s.LastQueueGen)
+	v = appendBandCounts(appendBandCounts(v, s.InStream), s.OutOfStream)
+	for _, at := range []int64{s.OldestDLQAt, s.LastQueuedAt, s.SeekFloorAt, s.SeekBackfillAt, s.SeekBackfillUntil, s.WaitDueAt} {
+		v = appendTime(v, at)
+	}
 	var flags byte
 	if s.HasSeekBackfill {
 		flags |= consumerSeekBackfillFlag
 	}
-	v = binary.BigEndian.AppendUint64(appendTime(append(v, byte(s.SeekFloor), flags), s.SeekFloorAt), s.SeekFloorSeq)
-	return appendTime(binary.BigEndian.AppendUint64(appendTime(v, s.SeekBackfillAt), s.SeekBackfillSeq), s.SeekBackfillUntil)
+	return append(v, byte(s.SeekFloor), flags)
 }
 
 // DecodeConsumerTenantStats reads a value that EncodeConsumerTenantStats
@@ -833,7 +1262,10 @@ func DecodeConsumerTenantStats(value []byte) (ConsumerTenantStats, error) {
 		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the value has %d bytes, want %d", len(value), consumerTenantStatsValueSize)
 	}
 	n := func(i int) uint64 { return binary.BigEndian.Uint64(value[8*i:]) }
-	floor, flags, seek := ConsumerSeekFloor(value[96]), value[97], value[98:]
+	bands := value[9*8:]
+	times := bands[2*consumerBandCountsSize:]
+	at := func(i int) int64 { return decodeTime(times[8*i:]) }
+	floor, flags := ConsumerSeekFloor(times[48]), times[49]
 	if floor > SeekFloorSeq {
 		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the bound of the SEEK %d has no meaning", floor)
 	}
@@ -841,12 +1273,11 @@ func DecodeConsumerTenantStats(value []byte) (ConsumerTenantStats, error) {
 		return ConsumerTenantStats{}, fmt.Errorf("decode the counts of a Consumer for a tenant: the flags %#02x have bits with no meaning", flags)
 	}
 	return ConsumerTenantStats{
-		SeekEpoch: n(0), LagCount: n(1), InflightCount: n(2), BlockedKeyCount: n(3), DLQCount: n(4), DLQBytes: n(5),
-		OldestPendingAt: decodeTime(value[48:]), OldestDLQAt: decodeTime(value[56:]), HeldCount: n(8), MinHeldPos: n(9),
-		LastQueuedAt: decodeTime(value[80:]), LastQueueGen: n(11),
-		SeekFloor: floor, SeekFloorAt: decodeTime(seek), SeekFloorSeq: binary.BigEndian.Uint64(seek[8:]),
-		HasSeekBackfill: flags&consumerSeekBackfillFlag != 0, SeekBackfillAt: decodeTime(seek[16:]), SeekBackfillSeq: binary.BigEndian.Uint64(seek[24:]),
-		SeekBackfillUntil: decodeTime(seek[32:]),
+		SeekEpoch: n(0), OutOfStreamBytes: n(1), DLQCount: n(2), DLQBytes: n(3), HeldCount: n(4), MinHeldPos: n(5), NextEnqueueSeq: n(6),
+		SeekFloorSeq: n(7), SeekBackfillSeq: n(8),
+		InStream: decodeBandCounts(bands), OutOfStream: decodeBandCounts(bands[consumerBandCountsSize:]),
+		OldestDLQAt: at(0), LastQueuedAt: at(1), SeekFloorAt: at(2), SeekBackfillAt: at(3), SeekBackfillUntil: at(4), WaitDueAt: at(5),
+		SeekFloor: floor, HasSeekBackfill: flags&consumerSeekBackfillFlag != 0,
 	}, nil
 }
 
@@ -923,20 +1354,18 @@ type ConsumerPending struct {
 	Event ConsumerEvent
 	// RedriveCount is the number of the times that REDRIVE moved the event
 	// back from the DLQ, and FromRedrive says that the event came back from
-	// the DLQ, so that it holds its position.
+	// the DLQ.
 	RedriveCount uint64
 	FromRedrive  bool
-	// HasLastError says whether a NAK or a TERM gave a reason before the
-	// event came back from the DLQ, and LastError is the last such reason.
+	// HasLastError says whether a NAK, a DEFER, or a TERM gave a reason
+	// before the event came back from the DLQ, and LastError is the last
+	// such reason.
 	HasLastError bool
 	LastError    string
 }
 
 // The bits of the flags of the values of the state of a Consumer.
-const (
-	consumerFromRedriveFlag  byte = 1 << 0
-	consumerRetryWaitingFlag byte = 1 << 1
-)
+const consumerFromRedriveFlag byte = 1 << 0
 
 // EncodeConsumerPending returns the value of a key of an event that waits
 // for a delivery.
@@ -963,51 +1392,58 @@ func DecodeConsumerPending(value []byte) (ConsumerPending, error) {
 	return p, nil
 }
 
-// ConsumerInflight is the value of a key of an event in delivery or waiting
-// for a redelivery.
+// ConsumerInflight is the value of a key of an event in process.
 type ConsumerInflight struct {
 	Event ConsumerEvent
-	// DueAt is the time at which the delivery expires, or at which the
-	// redelivery is due when RetryWaiting is true, in microseconds since the
-	// Unix epoch: the time of the key of the event among the times of the
-	// deliveries.
-	DueAt        int64
-	RetryWaiting bool
+	// State is the state of the event, and DueAt the time of its next
+	// change, in microseconds since the Unix epoch: the end of its ack_wait
+	// in delivery, and the time of its next delivery when it waits for a
+	// redelivery or is deferred. It is the time of the key of the event by
+	// state.
+	State ConsumerDeliveryState
+	DueAt int64
+	// Place is the place of the event in the order of the delivery, which
+	// it keeps while it is in process.
+	Place ConsumerQueuePos
 	// DeliveredAt is the leader time of the last delivery of the event, in
 	// microseconds since the Unix epoch.
 	DeliveredAt int64
 	// AckWaitMicros is the ack_wait of the delivery, as the Consumer had it
 	// when it delivered the event, and Token the token of its receipt.
-	AckWaitMicros int64
-	Token         uint64
+	// ReceiptSeekEpoch is the SEEK epoch of the tenant that the receipt of
+	// the delivery names.
+	AckWaitMicros    int64
+	Token            uint64
+	ReceiptSeekEpoch uint64
 	// DeliverCount is the number of the deliveries of the event since it
-	// became visible or came back from the DLQ, and RedriveCount the number
-	// of the times that it came back from the DLQ.
+	// became visible or came back from the DLQ, without the deliveries after
+	// a DEFER, DeferCount the number of its DEFERs, and RedriveCount the
+	// number of the times that it came back from the DLQ.
 	DeliverCount uint64
+	DeferCount   uint64
 	RedriveCount uint64
-	// HasLastError says whether a NAK or a TERM gave a reason, and LastError
-	// is the last such reason.
+	// HasLastError says whether a NAK, a DEFER, or a TERM gave a reason, and
+	// LastError is the last such reason.
 	HasLastError bool
 	LastError    string
-	// FromRedrive says that the event came back from the DLQ, so that it
-	// holds its position.
+	// FromRedrive says that the event came back from the DLQ.
 	FromRedrive bool
 }
 
-// EncodeConsumerInflight returns the value of a key of an event in delivery
-// or waiting for a redelivery.
+// Delivering reports whether the event of f is in delivery.
+func (f ConsumerInflight) Delivering() bool { return f.State == StateDelivering }
+
+// EncodeConsumerInflight returns the value of a key of an event in process.
 func EncodeConsumerInflight(f ConsumerInflight) []byte {
 	v := appendConsumerEvent(nil, f.Event)
-	v = appendTime(appendTime(appendTime(v, f.DueAt), f.AckWaitMicros), f.DeliveredAt)
-	for _, n := range []uint64{f.Token, f.DeliverCount, f.RedriveCount} {
+	v = append(v, byte(f.State))
+	v = appendPlace(appendTime(appendTime(appendTime(v, f.DueAt), f.AckWaitMicros), f.DeliveredAt), f.Place)
+	for _, n := range []uint64{f.Token, f.ReceiptSeekEpoch, f.DeliverCount, f.DeferCount, f.RedriveCount} {
 		v = binary.BigEndian.AppendUint64(v, n)
 	}
 	var flags byte
 	if f.FromRedrive {
 		flags |= consumerFromRedriveFlag
-	}
-	if f.RetryWaiting {
-		flags |= consumerRetryWaitingFlag
 	}
 	v = append(v, flags)
 	return appendOptional(v, f.HasLastError, f.LastError)
@@ -1015,18 +1451,48 @@ func EncodeConsumerInflight(f ConsumerInflight) []byte {
 
 // DecodeConsumerInflight reads a value that EncodeConsumerInflight made.
 func DecodeConsumerInflight(value []byte) (ConsumerInflight, error) {
-	r := fieldReader{rest: value, what: "an event in delivery"}
+	r := fieldReader{rest: value, what: "an event in process"}
 	f := ConsumerInflight{Event: r.consumerEvent()}
-	v := r.fixed(6 * 8)
+	f.State = ConsumerDeliveryState(r.fixed(1)[0])
+	if r.err == nil && !f.State.valid() {
+		r.err = fmt.Errorf("decode the value of an event in process: the state %d has no meaning", f.State)
+	}
+	v := r.fixed(10 * 8)
 	f.DueAt, f.AckWaitMicros, f.DeliveredAt = decodeTime(v), decodeTime(v[8:]), decodeTime(v[16:])
-	f.Token, f.DeliverCount, f.RedriveCount = binary.BigEndian.Uint64(v[24:]), binary.BigEndian.Uint64(v[32:]), binary.BigEndian.Uint64(v[40:])
-	flags := r.flags(consumerFromRedriveFlag | consumerRetryWaitingFlag)
-	f.FromRedrive, f.RetryWaiting = flags&consumerFromRedriveFlag != 0, flags&consumerRetryWaitingFlag != 0
+	f.Place = decodePlace(v[24:])
+	n := func(i int) uint64 { return binary.BigEndian.Uint64(v[40+8*i:]) }
+	f.Token, f.ReceiptSeekEpoch, f.DeliverCount, f.DeferCount, f.RedriveCount = n(0), n(1), n(2), n(3), n(4)
+	f.FromRedrive = r.flags(consumerFromRedriveFlag)&consumerFromRedriveFlag != 0
 	f.HasLastError, f.LastError = r.optional()
 	if err := r.end(); err != nil {
 		return ConsumerInflight{}, err
 	}
 	return f, nil
+}
+
+// ConsumerUnsettled is the value of a key of an event that is not settled,
+// by sequence number, and of an event in process by state: what finds its
+// state, which the place of the event and its event ID give.
+type ConsumerUnsettled struct {
+	EventID [16]byte
+	// Pos is the position of the event in the Stream layer.
+	Pos   uint64
+	Place ConsumerQueuePos
+}
+
+// EncodeConsumerUnsettled returns the value of a key of an event that is not
+// settled.
+func EncodeConsumerUnsettled(u ConsumerUnsettled) []byte {
+	v := append(make([]byte, 0, consumerUnsettledValueSize), u.EventID[:]...)
+	return appendPlace(binary.BigEndian.AppendUint64(v, u.Pos), u.Place)
+}
+
+// DecodeConsumerUnsettled reads a value that EncodeConsumerUnsettled made.
+func DecodeConsumerUnsettled(value []byte) (ConsumerUnsettled, error) {
+	if len(value) != consumerUnsettledValueSize {
+		return ConsumerUnsettled{}, fmt.Errorf("decode an event that is not settled: the value has %d bytes, want %d", len(value), consumerUnsettledValueSize)
+	}
+	return ConsumerUnsettled{EventID: [16]byte(value), Pos: binary.BigEndian.Uint64(value[16:]), Place: decodePlace(value[24:])}, nil
 }
 
 // DeadLetterReason is why an event moved to the DLQ.
@@ -1037,27 +1503,33 @@ const (
 	DeadLetterMaxDeliver DeadLetterReason = 1
 	// DeadLetterTerm is an event that a TERM moved.
 	DeadLetterTerm DeadLetterReason = 2
+	// DeadLetterMaxDefer is an event whose DEFERs reached max_defer, and
+	// that a DEFER moved.
+	DeadLetterMaxDefer DeadLetterReason = 3
 )
 
 // ConsumerDeadLetter is the value of a key of an event in the DLQ.
 type ConsumerDeadLetter struct {
 	Event  ConsumerEvent
 	Reason DeadLetterReason
-	// HasLastError says whether a NAK or a TERM gave a reason, and LastError
-	// is the last such reason.
+	// HasLastError says whether a NAK, a DEFER, or a TERM gave a reason, and
+	// LastError is the last such reason.
 	HasLastError bool
 	LastError    string
 	// DeliverCount is the number of the deliveries before the event moved to
-	// the DLQ, and RedriveCount the number of the times that it came back
-	// from the DLQ before.
+	// the DLQ, DeferCount the number of its DEFERs, and RedriveCount the
+	// number of the times that it came back from the DLQ before.
 	DeliverCount uint64
+	DeferCount   uint64
 	RedriveCount uint64
 }
 
 // EncodeConsumerDeadLetter returns the value of a key of an event in the DLQ.
 func EncodeConsumerDeadLetter(d ConsumerDeadLetter) []byte {
 	v := appendConsumerEvent(nil, d.Event)
-	v = binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(v, d.DeliverCount), d.RedriveCount)
+	for _, n := range []uint64{d.DeliverCount, d.DeferCount, d.RedriveCount} {
+		v = binary.BigEndian.AppendUint64(v, n)
+	}
 	v = append(v, byte(d.Reason))
 	return appendOptional(v, d.HasLastError, d.LastError)
 }
@@ -1066,10 +1538,10 @@ func EncodeConsumerDeadLetter(d ConsumerDeadLetter) []byte {
 func DecodeConsumerDeadLetter(value []byte) (ConsumerDeadLetter, error) {
 	r := fieldReader{rest: value, what: "an event in the DLQ"}
 	d := ConsumerDeadLetter{Event: r.consumerEvent()}
-	v := r.fixed(2 * 8)
-	d.DeliverCount, d.RedriveCount = binary.BigEndian.Uint64(v), binary.BigEndian.Uint64(v[8:])
+	v := r.fixed(3 * 8)
+	d.DeliverCount, d.DeferCount, d.RedriveCount = binary.BigEndian.Uint64(v), binary.BigEndian.Uint64(v[8:]), binary.BigEndian.Uint64(v[16:])
 	d.Reason = DeadLetterReason(r.fixed(1)[0])
-	if r.err == nil && d.Reason != DeadLetterMaxDeliver && d.Reason != DeadLetterTerm {
+	if r.err == nil && (d.Reason < DeadLetterMaxDeliver || d.Reason > DeadLetterMaxDefer) {
 		r.err = fmt.Errorf("decode the value of an event in the DLQ: the reason %d has no meaning", d.Reason)
 	}
 	d.HasLastError, d.LastError = r.optional()

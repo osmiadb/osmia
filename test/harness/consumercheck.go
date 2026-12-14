@@ -185,7 +185,7 @@ type queuePlace struct {
 
 // compareQueuePlaces orders the places of the events of a queue.
 func compareQueuePlaces(a, b queuePlace) int {
-	return cmp.Or(cmp.Compare(a.pos.QueuedAt, b.pos.QueuedAt), cmp.Compare(a.pos.Gen, b.pos.Gen), cmp.Compare(a.pos.Seq, b.pos.Seq), bytes.Compare(a.id[:], b.id[:]))
+	return cmp.Or(a.pos.Compare(b.pos), bytes.Compare(a.id[:], b.id[:]))
 }
 
 // placeOf returns the place of v, a key of an event that waits.
@@ -588,7 +588,7 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	if c, tn, pos, id, err := keyspace.DecodeConsumerPendingKey(key); err == nil {
+	if c, tn, _, pos, id, err := keyspace.DecodeConsumerPendingKey(key); err == nil {
 		v := cval{kind: ckPending, group: cgroup{consumer: c, tenant: tn}, id: id, place: pos}
 		if value != nil {
 			p, err := keyspace.DecodeConsumerPending(value)
@@ -599,7 +599,7 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 		}
 		return v, nil
 	}
-	if c, tn, id, err := keyspace.DecodeConsumerInflightKey(key); err == nil {
+	if c, tn, _, id, err := keyspace.DecodeConsumerInflightKey(key); err == nil {
 		v := cval{kind: ckInflight, group: cgroup{consumer: c, tenant: tn}, id: id}
 		if value != nil {
 			f, err := keyspace.DecodeConsumerInflight(value)
@@ -624,7 +624,7 @@ func decodeConsumerKey(key, value []byte) (cval, error) {
 	if c, tn, err := keyspace.DecodeConsumerSeekKey(key); err == nil {
 		return cval{kind: ckSeek, group: cgroup{consumer: c, tenant: tn}}, nil
 	}
-	if c, tn, ok, err := keyspace.DecodeConsumerOrderingKey(key); err == nil {
+	if c, tn, _, ok, err := keyspace.DecodeConsumerOrderingKey(key); err == nil {
 		v := cval{kind: ckLock, group: cgroup{consumer: c, tenant: tn}, orderingKey: ok}
 		if len(value) == 16 {
 			copy(v.id[:], value)
@@ -896,8 +896,8 @@ func (c *txChecker) applyConsumers(lsn logentry.LSN, i int, ch *entryChanges) er
 			}
 			firsts[g] = append(firsts[g], firstDelivery{val: a.val, place: place})
 			delivered[g]++
-		case b.kind == ckInflight && a.kind == ckInflight && !a.val.inflight.RetryWaiting &&
-			(b.val.inflight.RetryWaiting || b.val.inflight.Token != a.val.inflight.Token):
+		case b.kind == ckInflight && a.kind == ckInflight && a.val.inflight.Delivering() &&
+			(!b.val.inflight.Delivering() || b.val.inflight.Token != a.val.inflight.Token):
 			delivered[g]++
 		case b.kind == ckPending && a.kind != ckPending:
 			shrunk[g] = true
@@ -1047,13 +1047,13 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		f := b.val.inflight
 		var wanted []string
 		switch {
-		case f.RetryWaiting, a.kind == ckOther && c.leftLegally(lsn, ev, ranged):
+		case !f.Delivering(), a.kind == ckOther && c.leftLegally(lsn, ev, ranged):
 			// A deletion of the event or of its tenant ends the delivery.
 		case a.kind == ckDLQ:
 			wanted = []string{SettleTerm, SettleNak}
 		case a.kind == ckOther:
 			wanted = []string{SettleAck, SettleTerm, SettleNak}
-		case a.val.inflight.RetryWaiting:
+		case !a.val.inflight.Delivering():
 			wanted = []string{SettleNak, SettleAck}
 		case a.val.inflight.Token == f.Token:
 			wanted = []string{SettleExtend}
@@ -1062,8 +1062,8 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 		// for a redelivery, or at max_deliver to the DLQ, needs no
 		// settlement: a Settle whose outcome is unknown does not explain it.
 		maxed := cc.def(ev.consumer) != nil && f.DeliverCount >= cc.def(ev.consumer).MaxDeliver
-		expiry := f.DueAt <= now && !f.RetryWaiting &&
-			(a.kind == ckInflight && a.val.inflight.RetryWaiting || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(ev.consumer, dlqBytes)))
+		expiry := f.DueAt <= now && f.Delivering() &&
+			(a.kind == ckInflight && !a.val.inflight.Delivering() || maxed && (a.kind == ckDLQ || a.kind == ckOther && c.dlqOver(ev.consumer, dlqBytes)))
 		fromSettle, settled := false, false
 		if len(wanted) > 0 {
 			action, fromSettle, settled = cc.takeAct(acts, ev, f.Token, !expiry, wanted...)
@@ -1094,10 +1094,10 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 			if a.val.dlq.Reason == keyspace.DeadLetterMaxDeliver {
 				cc.scenes[SceneDLQMaxDeliver]++
 			}
-			if !settled && f.DueAt > now && !f.RetryWaiting {
+			if !settled && f.DueAt > now && f.Delivering() {
 				c.add("EV-4", "the committed entry at LSN %d moves the event %s to the DLQ of the Consumer %s with no settlement, before the deadline of its delivery", lsn, tag, name)
 			}
-		case a.kind == ckInflight && a.val.inflight.RetryWaiting && !f.RetryWaiting:
+		case a.kind == ckInflight && !a.val.inflight.Delivering() && f.Delivering():
 			switch {
 			case settled && action == SettleAck:
 				c.add("EV-3", "the ACK of the event %s to the Consumer %s commits at LSN %d, and the Consumer keeps the event waiting for a redelivery", tag, name, lsn)
@@ -1106,7 +1106,7 @@ func (c *txChecker) consumerMove(lsn logentry.LSN, i int, shard string, g cgroup
 			case !settled:
 				cc.expired[deliveryKey{ev: ev, token: f.Token}] = lsn
 			}
-		case a.kind == ckInflight && a.val.inflight.Token != f.Token && !f.RetryWaiting:
+		case a.kind == ckInflight && a.val.inflight.Token != f.Token && f.Delivering():
 			// An expiry and a redelivery in one entry.
 			if !settled && f.DueAt > now {
 				c.add("EV-4", "the committed entry at LSN %d delivers the event %s to the Consumer %s again before the deadline of its delivery", lsn, tag, name)
@@ -1166,7 +1166,7 @@ func (c *txChecker) holdSpans(lsn logentry.LSN, ev cevent, b, a cstate) {
 // tenant.
 func (c *txChecker) trackDelivery(lsn logentry.LSN, s *cshard, g cgroup, ev cevent, b, a cstate, seeking bool) {
 	cc := c.consumers
-	active := func(st cstate) bool { return st.kind == ckInflight && !st.val.inflight.RetryWaiting }
+	active := func(st cstate) bool { return st.kind == ckInflight && st.val.inflight.Delivering() }
 	same := active(b) && active(a) && b.val.inflight.Token == a.val.inflight.Token
 	if active(b) && !same {
 		key := deliveryKey{ev: ev, token: b.val.inflight.Token}
@@ -1347,7 +1347,7 @@ func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redriv
 			c.add("EV-1", "the committed entry at LSN %d %s the event %s with the redrive_count %d for the Consumer %s, and %d committed REDRIVEs moved it back from its DLQ since its Stream or a SEEK gave it", lsn, what, tag, got, name, n)
 		}
 	}
-	active := a.kind == ckInflight && !a.val.inflight.RetryWaiting
+	active := a.kind == ckInflight && a.val.inflight.Delivering()
 	switch {
 	case redrive:
 		cc.redriven[ev]++
@@ -1370,7 +1370,7 @@ func (c *txChecker) checkCounts(lsn logentry.LSN, ev cevent, b, a cstate, redriv
 			c.add("EV-1", "the committed entry at LSN %d delivers the event %s to the Consumer %s with the redrive_count %d, and the event had %d while it waited", lsn, tag, name, f.RedriveCount, b.val.pending.RedriveCount)
 		}
 		known(f.RedriveCount, "delivers")
-	case active && b.kind == ckInflight && (b.val.inflight.RetryWaiting || b.val.inflight.Token != a.val.inflight.Token):
+	case active && b.kind == ckInflight && (!b.val.inflight.Delivering() || b.val.inflight.Token != a.val.inflight.Token):
 		f, p := a.val.inflight, b.val.inflight
 		if f.DeliverCount != p.DeliverCount+1 || f.RedriveCount != p.RedriveCount {
 			c.add("EV-1", "the committed entry at LSN %d delivers the event %s to the Consumer %s again with the deliver_count %d and the redrive_count %d, after the delivery %d with the redrive_count %d", lsn, tag, name, f.DeliverCount, f.RedriveCount, p.DeliverCount, p.RedriveCount)
@@ -1479,7 +1479,7 @@ func (c *txChecker) consumerDelivering(s *cshard, id uint64) bool {
 			continue
 		}
 		for _, v := range st.inflight {
-			if !v.inflight.RetryWaiting {
+			if v.inflight.Delivering() {
 				return true
 			}
 		}
@@ -1599,7 +1599,7 @@ func describeCState(st cstate) string {
 	case ckPending:
 		return "waiting for a delivery"
 	case ckInflight:
-		if st.val.inflight.RetryWaiting {
+		if !st.val.inflight.Delivering() {
 			return "waiting for a redelivery"
 		}
 		return fmt.Sprintf("in delivery %d", st.val.inflight.DeliverCount)
@@ -1750,7 +1750,7 @@ func (c *txChecker) capacity(shard string, g cgroup, now int64) int {
 	}
 	due := 0
 	for _, v := range st.inflight {
-		if v.inflight.RetryWaiting && v.inflight.DueAt <= now {
+		if !v.inflight.Delivering() && v.inflight.DueAt <= now {
 			due++
 		}
 	}
@@ -1795,7 +1795,7 @@ func (c *txChecker) seekGate(shard string, g cgroup) (gate queuePlace, gated boo
 	if v == nil || !v.stats.HasSeekBackfill {
 		return queuePlace{}, false
 	}
-	gate.pos = keyspace.ConsumerQueuePos{QueuedAt: v.stats.SeekBackfillAt, Seq: v.stats.SeekBackfillSeq}
+	gate.pos = keyspace.ConsumerQueuePos{QueuedAt: v.stats.SeekBackfillAt, EnqueueSeq: v.stats.SeekBackfillSeq}
 	for i := range gate.id {
 		gate.id[i] = 0xff
 	}

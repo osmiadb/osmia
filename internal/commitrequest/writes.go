@@ -42,16 +42,18 @@ var (
 )
 
 // The sizes of the values that the operations write: the largest record of
-// an event in delivery and in the DLQ, and the fixed values.
+// an event in process and in the DLQ, and the fixed values.
 var (
 	maxInflightBytes = len(keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{
-		Event: largestEvent, HasLastError: true, LastError: longestReason,
+		Event: largestEvent, State: keyspace.StateDelivering, HasLastError: true, LastError: longestReason,
 	}))
 	maxDeadLetterBytes = len(keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{
 		Event: largestEvent, Reason: keyspace.DeadLetterTerm, HasLastError: true, LastError: longestReason,
 	}))
 	maxPendingBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent, FromRedrive: true, HasLastError: true, LastError: longestReason}))
 	maxVisibleBytes    = len(keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: largestEvent}))
+	unsettledBytes     = len(keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{}))
+	eventIDBytes       = len(keyspace.EncodeStreamEventIDValue([16]byte{}))
 	consumerMetaBytes  = len(keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{}))
 	consumerStatsBytes = len(keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{}))
 	consumerTimeBytes  = len(keyspace.EncodeConsumerTimeValue(0))
@@ -89,28 +91,61 @@ func tenantPart(has bool, typeID uint64, id string) (keyspace.Tenant, int, error
 	return tenant, len(part), err
 }
 
+// unsettledBound adds to b the keys of an event of the tenant of the
+// Consumer c among the events that are not settled, which an operation
+// puts with their values when put is true, or deletes: by sequence number,
+// and by the largest ordering key.
+func unsettledBound(b *writeBound, c uint64, tenant keyspace.Tenant, put bool) {
+	b.add(keyspace.ConsumerUnsettledKey(c, tenant, keyspace.BandInStream, 0))
+	b.add(keyspace.ConsumerUnsettledByOrdKey(c, tenant, keyspace.BandInStream, largestEvent.OrderingKey, 0))
+	if put {
+		b.n += unsettledBytes + eventIDBytes
+	}
+}
+
+// queueBound adds to b what an operation writes in the Stream of a Queue
+// when an event leaves the Queue or comes back to it: the counts of the
+// tenant and of the shard, the key of the tenant among the lowest positions,
+// which moves, and the position.
+func queueBound(b *writeBound, st uint64, tenant keyspace.Tenant, part int) {
+	b.add(keyspace.StreamTenantStatsKey(st, tenant))
+	b.n += streamStatsBytes
+	b.add(keyspace.StreamShardStatsKey(st), nil)
+	b.n += streamShardBytes
+	lowest := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerTenant)
+	b.add(lowest, nil)
+	b.add(lowest, nil)
+	b.n += part + StreamDeleteBytes
+}
+
 // MaxWrites returns the most bytes that the entry of a request writes for
 // the settlement s, as a transaction counts its writes, for a Consumer of a
 // 'WORKQUEUE' Stream when workQueue is true. It fails when a key cannot hold
 // the tenant of s.
 //
-// An ACK deletes the record of the delivery, its deadline, and the ordering
-// key that it holds, and writes the counts of the Consumer. The ACK of an
-// event that came back from the DLQ also releases its position: it writes
-// the count of the position, moves the key of the lowest held position,
-// and deletes the position. A TERM deletes the same keys as an ACK, and
-// puts the event in the DLQ: its record, its key by event ID, the key of
-// the oldest event of the DLQ of the tenant, the count of the position that
-// the DLQ holds, and the key of the lowest held position, and deletes the
-// count of the position that the event held when it came back from the
-// DLQ. A NAK writes the record with a new deadline, or, at max_deliver,
-// moves the event to the DLQ as a TERM does. An EXTEND writes the record with a new
-// deadline. A record keeps the reason of an earlier NAK when s gives none,
-// so each record counts the longest reason. On a 'WORKQUEUE' Stream, an ACK
-// and a move to the DLQ also delete the event from the Stream: its keys by
-// visible_at, by sequence number, and by emitted_at, the keys of the tenant
-// among the oldest events and the lowest positions of the Stream, the counts
-// of the tenant and of the shard, and its position.
+// An ACK deletes the record of the event in process, its key by state, the
+// ordering key that it holds, and its keys among the events that are not
+// settled, and writes the counts of the Consumer, of the tenant and of the
+// shard. The ACK of an event out of the Stream also releases its position:
+// it writes the count of the position, moves the key of the lowest held
+// position, and deletes the position, and the ACK of an event that came
+// back from the DLQ while the Stream has it deletes the key of its
+// position. The ACK of an event of a Queue takes it out of the counts of
+// the Queue, moves the key of the lowest position of the tenant, and
+// deletes the position. A TERM deletes the same keys as an ACK, and puts
+// the event in the DLQ: its record, its keys by event ID and by ordering
+// key, the key of the oldest event of the DLQ of the tenant, the count of
+// the position that the DLQ holds, and the key of the lowest held position.
+// A NAK or a DEFER writes the record with a new state and a new time, which
+// moves its key by state and the key of the tenant among the earliest
+// waiting events, or, at max_deliver or max_defer, moves the event to the
+// DLQ as a TERM does. An EXTEND writes the record with a new deadline. A
+// record keeps the reason of an earlier NAK, DEFER, or TERM when s gives
+// none, so each record counts the longest reason. On a 'WORKQUEUE' Stream,
+// an ACK and a move to the DLQ also delete the event from the Stream: its
+// keys by visible_at, by sequence number, and by emitted_at, the keys of the
+// tenant among the oldest events and the lowest positions of the Stream,
+// the counts of the tenant and of the shard, and its position.
 //
 // A move to the DLQ can also delete the oldest events of the DLQ, to keep
 // it within dead_letter_max_size. MaxWrites does not count those deletions:
@@ -127,65 +162,63 @@ func (s ConsumerSettle) MaxWrites(workQueue bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	timer, err := keyspace.ConsumerTimerKey(c, tenant, 0, 0, s.EventID)
+	state, err := keyspace.ConsumerStateDueKey(c, tenant, keyspace.BandInStream, keyspace.StateDelivering, 0, 0)
 	if err != nil {
 		return 0, err
 	}
-	// rewrite writes the record with a new deadline: it deletes the key of
-	// the old deadline, and puts the record and the key of the new one.
-	rewrite := len(inflight) + maxInflightBytes + 2*len(timer)
+	wait, err := keyspace.ConsumerWaitDueKey(c, 0, tenant)
+	if err != nil {
+		return 0, err
+	}
+	// rewrite writes the record with a new state or deadline: it deletes
+	// the key by state, puts the record and the new key by state, and moves
+	// the key of the tenant among the earliest waiting events.
+	rewrite := len(inflight) + maxInflightBytes + 2*len(state) + unsettledBytes + 2*len(wait)
 	if s.Action == SettleExtend {
 		return rewrite, nil
 	}
 	var end writeBound
 	end.add(inflight, nil)
-	end.add(timer, nil)
-	end.add(keyspace.ConsumerOrderingKey(c, tenant, largestEvent.OrderingKey))
+	end.add(state, nil)
+	end.add(keyspace.ConsumerOrderingKey(c, tenant, keyspace.BandInStream, largestEvent.OrderingKey))
+	unsettledBound(&end, c, tenant, false)
+	end.add(keyspace.ConsumerRedrivePosKey(c, tenant, 0))
 	end.add(keyspace.ConsumerTenantStatsKey(c, tenant))
 	end.n += consumerStatsBytes
 	end.add(keyspace.ConsumerShardMetaKey(c), nil)
 	end.n += consumerMetaBytes
 	held := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerConsumer(c))
-	end.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByRedrive, 0))
+	end.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByOutOfStream, 0))
 	end.n += consumerHeldBytes
+	end.add(held, nil)
+	end.add(held, nil)
+	end.n += part
 	if s.Action == SettleAck {
-		end.add(held, nil)
-		end.add(held, nil)
-		end.n += part + StreamDeleteBytes
+		end.n += StreamDeleteBytes
 	} else {
 		end.add(keyspace.ConsumerDLQKey(c, tenant, 0, s.EventID))
 		end.n += maxDeadLetterBytes
 		end.add(keyspace.ConsumerDLQByIDKey(c, tenant, s.EventID))
 		end.n += consumerTimeBytes
+		end.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestEvent.OrderingKey, 0, s.EventID))
 		end.add(keyspace.ConsumerDLQAgeKey(c, 0, tenant))
 		end.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
 		end.n += consumerHeldBytes
-		end.add(held, nil)
-		end.add(held, nil)
-		end.n += part
 	}
+	queueBound(&end, st, tenant, part)
 	if workQueue {
 		end.add(keyspace.StreamByVisibleAtKey(st, tenant, 0, 0))
 		end.add(keyspace.StreamBySeqKey(st, tenant, 0))
 		end.add(keyspace.StreamByEmittedAtKey(st, tenant, 0, 0))
-		end.add(keyspace.StreamTenantStatsKey(st, tenant))
-		end.n += streamStatsBytes
-		end.add(keyspace.StreamShardStatsKey(st), nil)
-		end.n += streamShardBytes
 		age := keyspace.StreamShardAgeKey(st, 0, 0)
 		end.add(age, nil)
 		end.add(age, nil)
 		end.n += part
-		lowest := keyspace.StreamShardMinPosKey(st, 0, keyspace.StreamOwnerTenant)
-		end.add(lowest, nil)
-		end.add(lowest, nil)
-		end.n += part
-		end.n += StreamDeleteBytes
 	}
 	if end.err != nil {
 		return 0, end.err
 	}
-	if s.Action == SettleNak {
+	if s.Action == SettleNak || s.Action == SettleDefer {
 		return max(end.n, rewrite), nil
 	}
 	return end.n, nil
@@ -229,14 +262,14 @@ func (c StreamCancel) MaxWrites() (int, error) {
 // dlqBound returns the bound of what the entry of a request writes for the
 // removal of the events items from the DLQ of the Consumer c, of the tenant
 // with the ID id of the tenant type typeID, or with no tenant when has is
-// false, for the caller to add
-// to: for each event, the deletion of its key, of its key by event ID, and
-// of the key of the oldest event of the DLQ of the tenant, which the next
-// event replaces, the count of the position that the DLQ holds, and the key
-// of the event among the events that the last SEEK does not give; and once,
-// the key of the oldest event that remains, the counts of the tenant, and
-// the state of the Consumer on the shard. It returns the tenant too, and
-// part, the size of the tenant in a key.
+// false, for the caller to add to: for each event, the deletion of its key,
+// of its keys by event ID and by ordering key, and of the key of the oldest
+// event of the DLQ of the tenant, which the next event replaces, the count
+// of the position that the DLQ holds, and the key of the event among the
+// events that the last SEEK does not give; and once, the key of the oldest
+// event that remains, the counts of the tenant, and the state of the
+// Consumer on the shard. It returns the tenant too, and part, the size of
+// the tenant in a key.
 func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) (b writeBound, tenant keyspace.Tenant, part int) {
 	tenant, part, err := tenantPart(has, typeID, id)
 	if err != nil {
@@ -245,6 +278,7 @@ func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) 
 	for _, it := range items {
 		b.add(keyspace.ConsumerDLQKey(c, tenant, it.DeadLetteredAt, it.EventID))
 		b.add(keyspace.ConsumerDLQByIDKey(c, tenant, it.EventID))
+		b.add(keyspace.ConsumerDLQByOrdKey(c, tenant, largestEvent.OrderingKey, it.DeadLetteredAt, it.EventID))
 		b.add(keyspace.ConsumerDLQAgeKey(c, it.DeadLetteredAt, tenant))
 		b.add(keyspace.ConsumerHeldPosKey(c, tenant, keyspace.HeldByDLQ, 0))
 		b.n += consumerHeldBytes
@@ -262,18 +296,27 @@ func dlqBound(c uint64, has bool, typeID uint64, id string, items []DeadLetter) 
 // the REDRIVE r, as a transaction counts its writes. It fails when a key
 // cannot hold the tenant of r. Each event leaves the DLQ, as dlqBound
 // counts, and waits for a delivery: the entry puts its key and its record,
-// which counts the largest event and the longest reason. The event keeps
-// holding its position in the Stream layer, as an event that came back from
-// the DLQ: the entry puts the count of the position for it, and the lowest
-// held position does not move.
+// which counts the largest event and the longest reason, and its keys among
+// the events that are not settled. An event that the Stream still has gets
+// the key of its position, and an event that it no longer has holds its
+// position in the band out of the Stream: the entry puts the count of the
+// position for it. The lowest held position can move once. An event of a
+// Queue counts in the Queue again, which moves the key of the lowest
+// position of the tenant once.
 func (r ConsumerRedrive) MaxWrites() (int, error) {
-	b, tenant, _ := dlqBound(r.Consumer, r.HasTenant, r.TenantTypeID, r.Tenant, r.Items)
+	b, tenant, part := dlqBound(r.Consumer, r.HasTenant, r.TenantTypeID, r.Tenant, r.Items)
 	for _, it := range r.Items {
-		b.add(keyspace.ConsumerPendingKey(r.Consumer, tenant, keyspace.ConsumerQueuePos{}, it.EventID))
+		b.add(keyspace.ConsumerPendingKey(r.Consumer, tenant, keyspace.BandInStream, keyspace.ConsumerQueuePos{}, it.EventID))
 		b.n += maxPendingBytes
-		b.add(keyspace.ConsumerHeldPosKey(r.Consumer, tenant, keyspace.HeldByRedrive, 0))
+		unsettledBound(&b, r.Consumer, tenant, true)
+		b.add(keyspace.ConsumerHeldPosKey(r.Consumer, tenant, keyspace.HeldByOutOfStream, 0))
 		b.n += consumerHeldBytes
 	}
+	held := keyspace.StreamShardMinPosKey(uint64(r.Stream), 0, keyspace.StreamOwnerConsumer(r.Consumer))
+	b.add(held, nil)
+	b.add(held, nil)
+	b.n += part
+	queueBound(&b, uint64(r.Stream), tenant, part)
 	return b.n, b.err
 }
 
@@ -301,14 +344,15 @@ func (d ConsumerDeleteDLQ) MaxWrites() (int, error) {
 // the SEEK s, as a transaction counts its writes. It fails when a key cannot
 // hold the tenant of s. The SEEK deletes the range of the keys of the
 // tenant that it replaces, writes the counts of the tenant and the state of
-// the Consumer on the shard, moves the key of the lowest held position to
-// the lowest position that the DLQ holds, and puts or deletes the key that
-// says that its events go on in later entries. It gives at most
+// the Consumer on the shard, moves the key of the tenant among the earliest
+// waiting events to the band out of the Stream, and puts or deletes the key
+// that says that its events go on in later entries. It gives at most
 // MaxSeekEvents events, each with its key and its record, which counts the
-// largest event: a SEEK gives an event that is in the Stream, with no
-// reason of an earlier NAK or TERM.
+// largest event, and its keys among the events that are not settled: a
+// SEEK gives an event that is in the Stream, with no reason of an earlier
+// NAK, DEFER, or TERM.
 func (s ConsumerSeek) MaxWrites() (int, error) {
-	tenant, part, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
+	tenant, _, err := tenantPart(s.HasTenant, s.TenantTypeID, s.Tenant)
 	if err != nil {
 		return 0, err
 	}
@@ -321,13 +365,17 @@ func (s ConsumerSeek) MaxWrites() (int, error) {
 	b.n += consumerStatsBytes
 	b.add(keyspace.ConsumerShardMetaKey(s.Consumer), nil)
 	b.n += consumerMetaBytes
-	held := keyspace.StreamShardMinPosKey(uint64(s.Stream), 0, keyspace.StreamOwnerConsumer(s.Consumer))
-	b.add(held, nil)
-	b.add(held, nil)
-	b.n += part
+	wait, err := keyspace.ConsumerWaitDueKey(s.Consumer, 0, tenant)
+	b.add(wait, err)
+	b.add(wait, nil)
 	b.add(keyspace.ConsumerSeekKey(s.Consumer, tenant))
-	pending, err := keyspace.ConsumerPendingKey(s.Consumer, tenant, keyspace.ConsumerQueuePos{}, [16]byte{})
-	b.add(pending, err)
-	b.n += (MaxSeekEvents-1)*len(pending) + MaxSeekEvents*maxVisibleBytes
+	var event writeBound
+	event.add(keyspace.ConsumerPendingKey(s.Consumer, tenant, keyspace.BandInStream, keyspace.ConsumerQueuePos{}, [16]byte{}))
+	event.n += maxVisibleBytes
+	unsettledBound(&event, s.Consumer, tenant, true)
+	if event.err != nil {
+		return 0, event.err
+	}
+	b.n += MaxSeekEvents * event.n
 	return b.n, b.err
 }

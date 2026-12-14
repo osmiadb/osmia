@@ -123,6 +123,29 @@ type uRetry struct {
 	nextRetry    int64
 }
 
+// retryDue returns the time at which the redelivery of ev of the Consumer
+// cid is due, as its record in the state says: an expiry makes it wait for
+// the backoff of its deliveries, with a jitter.
+func (m *unifiedAdjModel) retryDue(cid uint64, ev uConsEvent) int64 {
+	m.t.Helper()
+	key, err := keyspace.ConsumerInflightKey(cid, tenantOf(ev.hasTenant, testTenantType, ev.tenant), ev.eventID)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	raw, _, err := m.cs.read(m.t.Context(), key, m.j.last)
+	if err != nil || len(raw) == 0 {
+		m.t.Fatalf("read the record of %x after its expiry = %d bytes, %v", ev.eventID, len(raw), err)
+	}
+	f, err := keyspace.DecodeConsumerInflight(raw)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	if f.State != keyspace.StateRetryWaiting {
+		m.t.Fatalf("the record of %x after its expiry has the state %d, want waiting for a redelivery", ev.eventID, f.State)
+	}
+	return f.DueAt
+}
+
 func newUnifiedAdjModel(t *testing.T, cfg Config) *unifiedAdjModel {
 	t.Helper()
 	j := newJournal(cfg.Floor)
@@ -412,6 +435,11 @@ func (m *unifiedAdjModel) verifyD1(cid uint64, now int64) {
 	if mc == nil {
 		return
 	}
+	// The limit of the shard counts the events in delivery, and stops every
+	// delivery.
+	if uint64(len(mc.inflight)) >= m.a.streams.cons.maxShardInflight {
+		return
+	}
 	// Check for any due retry (redeliveries bypass max_inflight caps).
 	for _, rt := range mc.retry {
 		if rt.nextRetry <= now {
@@ -450,7 +478,7 @@ func (m *unifiedAdjModel) verifyD1(cid uint64, now int64) {
 		}
 	}
 	for _, ev := range mc.pending {
-		if inflightPerTenant[ev.tenant] >= mc.def.MaxInflightPerTenant {
+		if inflightPerTenant[ev.tenant] >= mc.def.inflightCap(tenantOf(ev.hasTenant, testTenantType, ev.tenant)) {
 			continue
 		}
 		if ev.orderingKey != "" && lockedKeys[ev.tenant][ev.orderingKey] {
@@ -876,6 +904,8 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 					case commitrequest.SettleExtend:
 						target.deadline = now + mc.def.AckWaitMicros
 						seenSettleExtend++
+					case commitrequest.SettleDefer:
+						t.Fatalf("the model settled with a DEFER, which it does not send")
 					case commitrequest.SettleNak:
 						delete(mc.inflight, target.ev.eventID)
 						if target.deliverCount >= mc.def.MaxDeliver {
@@ -919,7 +949,7 @@ func TestUnifiedAdjudicator4CacheModel(t *testing.T) {
 							if inf.deliverCount >= mc.def.MaxDeliver {
 								mc.dlq[id] = true
 							} else {
-								mc.retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: now}
+								mc.retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: m.retryDue(c.ID, inf.ev)}
 							}
 						}
 					}
@@ -1411,7 +1441,14 @@ func TestColdStartConsumerLoadInterleavedWithLiveOps(t *testing.T) {
 	for id, inf := range m.consumers[c.ID].inflight {
 		if inf.deadline <= now {
 			delete(m.consumers[c.ID].inflight, id)
-			m.consumers[c.ID].retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: now}
+			m.consumers[c.ID].retry[id] = &uRetry{ev: inf.ev, deliverCount: inf.deliverCount, nextRetry: m.retryDue(c.ID, inf.ev)}
+		}
+	}
+	// The expired deliveries wait for their backoff: the clock passes it.
+	for _, rt := range m.consumers[c.ID].retry {
+		if rt.nextRetry > now {
+			m.clk.add(time.Duration(rt.nextRetry-now) * time.Microsecond)
+			now = m.clk.now.UnixMicro()
 		}
 	}
 
@@ -1766,7 +1803,7 @@ func TestAdjudicatorWindowW1W2InterleavingAll5Caches(t *testing.T) {
 			}
 		}
 		var lsnBeforeDetach logentry.LSN
-		for round := range 8 {
+		for round := range 16 {
 			<-pW1.Entered()
 			evictBM2(uint16(40 + round*10))
 			lsnBeforeDetach = m.j.last

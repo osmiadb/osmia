@@ -131,13 +131,18 @@ func TestThePassEndsAndRunsTheWorkOfAConsumerOnce(t *testing.T) {
 			boundedQuiet(t, ex)
 			advance(t, clk, time.Duration(def.RetryDelayMaxMicros)*time.Microsecond)
 			boundedQuiet(t, ex)
-			st, err := n.global.adj.Load().ConsumerState(t.Context(), id)
-			if err != nil || !st.Due {
-				t.Fatalf("the state of the deliveries is %+v, %v, want a redelivery that is due", st, err)
+			v, err := n.global.machine.Views().View()
+			if err != nil {
+				t.Fatal(err)
+			}
+			at, waiting, err := waitDue(v, id)
+			_ = v.Close()
+			if err != nil || !waiting || at > clk.Now().UnixMicro() {
+				t.Fatalf("the earliest waiting event of the Consumer is due at %d, %v, %v, want a redelivery that is due", at, waiting, err)
 			}
 			n.transitions.wake()
-			if got := boundedQuiet(t, ex); got != len(n.dataShards)+1 {
-				t.Errorf("a pass with a due redelivery took %d steps, want %d: one request for the Consumer", got, len(n.dataShards)+1)
+			if got := boundedQuiet(t, ex); got != len(n.dataShards) {
+				t.Errorf("a pass with a due redelivery took %d steps, want %d: no request, the Consumer can deliver", got, len(n.dataShards))
 			}
 		})
 	})

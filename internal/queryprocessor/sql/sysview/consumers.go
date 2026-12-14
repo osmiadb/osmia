@@ -110,10 +110,10 @@ func readConsumerStats(c *Context, yield func(row systemviews.ConsumerStatsRow[t
 		var lag, blocked uint64
 		oldest := int64(math.MaxInt64)
 		err = access.ReadConsumerTenants(look, c.Acct, d, tenant.Key{}, func(ct access.ConsumerTenant) error {
-			lag += ct.Stats.LagCount
-			blocked += ct.Stats.BlockedKeyCount
-			if ct.Stats.LagCount > 0 {
-				oldest = min(oldest, ct.Stats.OldestPendingAt)
+			lag += ct.Stats.PendingCount()
+			blocked += ct.Stats.BlockedKeyCount()
+			if ct.Stats.PendingCount() > 0 {
+				oldest = min(oldest, ct.Stats.OldestPendingAt())
 			}
 			return nil
 		})
@@ -173,15 +173,15 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 				ConsumerName:        types.StringValue(name),
 				TenantType:          types.StringValue(typeName),
 				Tenant:              types.StringValue(id),
-				LagCount:            types.Uint64Value(ct.Stats.LagCount),
-				InflightCount:       types.Uint64Value(ct.Stats.InflightCount),
+				LagCount:            types.Uint64Value(ct.Stats.PendingCount()),
+				InflightCount:       types.Uint64Value(ct.Stats.InProcess()),
 				OldestPendingAge:    types.Null(),
-				BlockedOrderingKeys: types.Uint64Value(ct.Stats.BlockedKeyCount),
+				BlockedOrderingKeys: types.Uint64Value(ct.Stats.BlockedKeyCount()),
 				DeadLetterCount:     types.Uint64Value(ct.Stats.DLQCount),
 				DeadLetterSizeBytes: types.Uint64Value(ct.Stats.DLQBytes),
 			}
-			if ct.Stats.LagCount > 0 {
-				if row.OldestPendingAge, err = age(c, d, ct.Stats.OldestPendingAt); err != nil {
+			if ct.Stats.PendingCount() > 0 {
+				if row.OldestPendingAge, err = age(c, d, ct.Stats.OldestPendingAt()); err != nil {
 					return err
 				}
 			}
@@ -191,7 +191,7 @@ func readConsumerTenants(c *Context, yield func(row systemviews.ConsumerTenantsR
 }
 
 // readInflight reads system.inflight: each event of each Consumer in
-// delivery or waiting for a redelivery, of each tenant with such events,
+// process, of each tenant with such events,
 // in the order of the event IDs within a tenant. It reads the tenant of the
 // Query in the mode 1, the events with no tenant in the mode 2, and every
 // event of every shard in the mode 3.
@@ -202,7 +202,7 @@ func readInflight(c *Context, yield func(row systemviews.InflightRow[types.Value
 	}
 	return eachConsumer(c, func(schema, name string, d *catalog.Consumer) error {
 		return access.ReadConsumerTenants(look, c.Acct, d, c.Tenant, func(ct access.ConsumerTenant) error {
-			if ct.Stats.InflightCount == 0 || c.Mode == catalog.ModeNoTenant && ct.Tenant.HasTenant() {
+			if ct.Stats.InProcess() == 0 || c.Mode == catalog.ModeNoTenant && ct.Tenant.HasTenant() {
 				return nil
 			}
 			return access.ReadInflight(look, c.Acct, d.ID, ct.Tenant, func(e access.InflightEvent) error {
@@ -216,7 +216,7 @@ func readInflight(c *Context, yield func(row systemviews.InflightRow[types.Value
 					return err
 				}
 				state := inflightDelivered
-				if f.RetryWaiting {
+				if !f.Delivering() {
 					state = inflightRetryWaiting
 				}
 				orderingKey := types.Null()

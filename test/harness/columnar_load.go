@@ -45,8 +45,9 @@ import (
 //     every row of it again through the file that its snapshot holds.
 //   - Queries over the sealed rows that the server refuses at a limit: a
 //     FILL of more than maxFillBuckets buckets (fill_buckets), with a
-//     tenant, CROSS TENANT, and without a tenant, and a GROUP BY whose keys
-//     need more working memory than a statement has (statement_memory).
+//     tenant, CROSS TENANT, and without a tenant, and aggregates of the
+//     events with long values that need more working memory than a
+//     statement has (statement_memory, clMemoryProbe).
 //   - A TRUNCATE TABLE or a PURGE TENANT of clDevTenant, which retires its
 //     file of one tenant, and a TRUNCATE TABLE of the tenant of the third
 //     bulk insert, whose file can hold rows of other tenants, which a

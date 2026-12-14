@@ -422,7 +422,10 @@ func checkFileRow(v *statemachine.View, tbl access.Table, t *colTenantState, r *
 	same := true
 	for i, c := range tbl.Def.Columns {
 		got, ok := r.values[uint64(c.ID)]
-		if !ok {
+		vt := c.Type.ValueType()
+		if !ok || projectedKind(vt.Kind()) != got.kind || uint8(vt.Scale()) != got.scale {
+			// A file of the definition before a change of the type of
+			// the column holds values of another kind.
 			continue
 		}
 		want, err := kvProjValue(row[i], got.kind, got.scale)

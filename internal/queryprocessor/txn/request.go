@@ -82,7 +82,7 @@ func (t *Tx) Request() (req commitrequest.Request, failure, err error) {
 		req.Marks = []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}}
 	}
 	req.Marks = append(req.Marks, t.counterMarks()...)
-	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog()); err != nil {
+	if req.StreamOps, err = t.buildStreamOps(t.snapshot, t.Catalog(), nil); err != nil {
 		return commitrequest.Request{}, nil, err
 	}
 	t.addRecord(&req)
@@ -216,7 +216,7 @@ func (t *Tx) BuildAgain(req commitrequest.Request, s State, v *catalog.Version, 
 	if t.record != nil {
 		req.Writes = append(req.Writes, commitrequest.Point(t.record.Key))
 	}
-	ops, err := t.buildStreamOps(view, c)
+	ops, err := t.buildStreamOps(view, c, b)
 	if err != nil {
 		return commitrequest.Request{}, err
 	}

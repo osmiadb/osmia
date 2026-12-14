@@ -60,6 +60,12 @@ type DeadLetters struct {
 	// the name of the Consumer or the Queue. It is empty for the DLQ that a REDRIVE or a DELETE FROM
 	// dead_letters() takes from.
 	As string
+	// EventsSchema and EventsObject are the name of the object of the
+	// events, the Stream of the Consumer or the Queue, with its namespace
+	// and in it. Reads holds the columns of the events that the statement
+	// reads, by their positions in Events.Columns.
+	EventsSchema, EventsObject string
+	Reads                      *ColumnSet
 }
 
 func (*DeadLetters) source() {}
@@ -588,6 +594,7 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 	}
 	dl := catalog.DeadLetters{Kind: target.Kind, ID: target.ID, Stream: target.ID}
 	var events *catalog.EventSchema
+	eventsSchema, eventsObject := nsName, name.Name.Name
 	switch d := d.(type) {
 	case *catalog.Consumer:
 		st, ok, err := b.catalog.Uses.Descriptor(d.Stream)
@@ -596,6 +603,7 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 		}
 		if s, isStream := st.(*catalog.Stream); ok && isStream {
 			dl.Stream, events = d.Stream, &s.Schema
+			eventsSchema, eventsObject = d.StreamSchema, d.StreamName
 		}
 	case *catalog.Queue:
 		events = &d.Schema
@@ -612,12 +620,15 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 		return nil, at(err, pos)
 	}
 	return &DeadLetters{
-		DeadLetters: dl,
-		Schema:      nsName,
-		Object:      name.Name.Name,
-		Name:        full,
-		Tenant:      b.tenant,
-		Every:       b.cross,
+		DeadLetters:  dl,
+		Schema:       nsName,
+		Object:       name.Name.Name,
+		Name:         full,
+		Tenant:       b.tenant,
+		Every:        b.cross,
+		EventsSchema: eventsSchema,
+		EventsObject: eventsObject,
+		Reads:        newColumnSet(len(events.Columns)),
 	}, nil
 }
 
@@ -626,8 +637,9 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 // the events, at the offset at. alias is the name that AS gives, or nil:
 // then the name of the Consumer or the Queue names the relation.
 func deadLetterRelation(d *DeadLetters, at int, alias *syntax.Ident) *relation {
-	s := Stream{StreamRef: catalog.StreamRef{Events: d.Events, Every: d.Every}, Schema: d.Schema, Object: d.Object}
+	s := Stream{StreamRef: catalog.StreamRef{Events: d.Events, Every: d.Every}, Schema: d.Schema, Object: d.Object, Reads: d.Reads}
 	r := eventRelation(s, catalog.DeadLetterSystemColumns(), false, alias)
 	r.at = at
+	r.eventsID, r.eventsName = d.Stream, d.EventsSchema+"."+d.EventsObject
 	return r
 }

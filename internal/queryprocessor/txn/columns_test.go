@@ -9,6 +9,7 @@ import (
 
 	"github.com/osmiadb/osmia/internal/commitrequest"
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/types"
@@ -42,6 +43,10 @@ func (r *changeRecorder) Rows(_ Rows, def *catalog.Table, changes []RowChange, _
 func (*changeRecorder) Counter(*catalog.Table, []byte) (bool, error) { return true, nil }
 
 func (*changeRecorder) Truncation(_, _ *catalog.Table) error { return nil }
+
+func (*changeRecorder) Event(_ *catalog.EventSchema, _ catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	return e, nil
+}
 
 // withoutColumn returns the definition of the table id with the n INT64
 // columns of definition, without the column of the ID col, as after DROP
@@ -108,7 +113,7 @@ func TestBuildAgainGivesTheBuilderTheOriginOfEachRow(t *testing.T) {
 // the state has a definition of the table.
 type wroteTable struct{ id catalog.ObjectID }
 
-func (c wroteTable) Table() catalog.ObjectID { return c.id }
+func (c wroteTable) Object() catalog.ObjectID { return c.id }
 
 func (c wroteTable) Check(state State) error {
 	if _, found, err := state.Get(catalog.DescriptorKey(c.id)); err != nil || !found {

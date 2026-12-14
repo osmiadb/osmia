@@ -84,6 +84,11 @@ type eventsExist struct {
 	name       string
 }
 
+var _ txn.WriteCondition = eventsExist{}
+
+// Object returns the object ID of the Stream or the Queue.
+func (c eventsExist) Object() catalog.ObjectID { return c.id }
+
 // Check returns OBJECT_NOT_FOUND when state has no definition of the
 // object.
 func (c eventsExist) Check(state txn.State) error {
@@ -184,13 +189,23 @@ func NewEvent(s catalog.StreamRef, e Event, id [16]byte) (logentry.StreamEvent, 
 	if err != nil {
 		return logentry.StreamEvent{}, err
 	}
-	if size := len(payload) + headerBytes; size > eventMaxBytes {
-		//msgcheck:allow the message holds the kind and the name of an object and sizes, which the rule allows
-		return logentry.StreamEvent{}, dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", strings.ToLower(s.ObjectType()), s.Name, size, eventMaxBytes),
-			dberr.Field(reasons.MetadataLimit, "event"))
+	if err := checkEventSize(s, len(payload)+headerBytes); err != nil {
+		return logentry.StreamEvent{}, err
 	}
 	out.Headers, out.Payload = headers, payload
 	return out, nil
+}
+
+// checkEventSize fails with SIZE_LIMIT_EXCEEDED when size, the bytes of the
+// typed columns and of the headers of an event of s, is over the limit of
+// an event.
+func checkEventSize(s catalog.StreamRef, size int) error {
+	if size > eventMaxBytes {
+		//msgcheck:allow the message holds the kind and the name of an object and sizes, which the rule allows
+		return dberr.New(reasons.SizeLimitExceeded, fmt.Sprintf("an event of the %s %s has %d bytes of columns and headers, more than the limit of %d bytes of an event", strings.ToLower(s.ObjectType()), s.Name, size, eventMaxBytes),
+			dberr.Field(reasons.MetadataLimit, "event"))
+	}
+	return nil
 }
 
 // checkEventTenant fails with TENANT_MISMATCH when the column of TENANT KEY

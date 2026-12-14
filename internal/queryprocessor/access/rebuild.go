@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
 	"github.com/osmiadb/osmia/internal/gen/defs/keys"
 	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
 	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
@@ -16,7 +17,9 @@ import (
 // DEFAULT of the column c of the table def, at the transaction time of the
 // transaction, or NULL when c has no DEFAULT: the value of a column that
 // the definition of the commit added, in a row that the transaction
-// inserted, as an INSERT after the change of the definition writes it.
+// inserted, as an INSERT after the change of the definition writes it. The
+// columns of the events of a Stream or a Queue take it as a table of those
+// columns, for an event that the transaction emitted.
 //
 // A row of the commit is the last write of the transaction to its key,
 // decoded with the definition of the commit: a field of a column that the
@@ -166,6 +169,55 @@ func (b Builder) defaults(def, old *catalog.Table, values []types.Value) error {
 		values[pos] = v
 	}
 	return nil
+}
+
+// Event builds the typed columns of the event e of s again with s.Events,
+// the definition of the events of the commit, as txn.Builder says: they
+// decode with s.Events as a read of the event does, and each column that
+// old, the definition that built them, does not have takes the DEFAULT of
+// Default, as a row that the transaction inserted does. It fails with
+// txn.ErrNewRule when s.Events has a CHECK constraint that old does not
+// have: the commit evaluates no condition. It fails with
+// SIZE_LIMIT_EXCEEDED when the event grows over the limit of an event.
+func (b Builder) Event(old *catalog.EventSchema, s catalog.StreamRef, e logentry.StreamEvent) (logentry.StreamEvent, error) {
+	def := s.Events
+	for _, c := range def.Checks {
+		if !slices.ContainsFunc(old.Checks, func(o catalog.Check) bool { return o.ID == c.ID }) {
+			return logentry.StreamEvent{}, txn.ErrNewRule
+		}
+	}
+	values := make([]types.Value, len(def.Columns))
+	if err := DecodeEventColumnsInto(def.Columns, nil, e.Payload, values); err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	var t *catalog.Table
+	for pos, c := range def.Columns {
+		if _, had := old.ColumnIndex(c.ID); had {
+			continue
+		}
+		if t == nil {
+			t = catalog.NewTable(s.ID)
+			t.Columns = def.Columns
+		}
+		v, err := b.Default(t, c)
+		if err != nil {
+			return logentry.StreamEvent{}, err
+		}
+		values[pos] = v
+	}
+	payload, err := EncodeEventColumns(def.Columns, values)
+	if err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	headerBytes, err := checkHeaders(e.Headers)
+	if err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	if err := checkEventSize(s, len(payload)+headerBytes); err != nil {
+		return logentry.StreamEvent{}, err
+	}
+	e.Payload = payload
+	return e, nil
 }
 
 // Truncation fails with txn.ErrNewRule when def has an ENFORCED link that

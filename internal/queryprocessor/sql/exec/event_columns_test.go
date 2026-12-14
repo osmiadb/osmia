@@ -1,0 +1,210 @@
+package exec
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/plan"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/txn"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// eventsCatalog is a catalog in a test with the table public.p (code STRING,
+// name STRING, PRIMARY KEY (code)), the Stream or the Queue public.ev, whose
+// events have the columns k INT64, v STRING DEFAULT 'x', e Nullable(INT64),
+// g INT64 AS (k * 10) STORED, and code Nullable(STRING), and the LINK pl
+// (code) TO p, and, for a Stream, the Consumer public.w of ev.
+type eventsCatalog struct {
+	p        *catalog.Table
+	events   catalog.Descriptor
+	consumer *catalog.Consumer
+}
+
+func (c eventsCatalog) Name(ns catalog.ObjectID, name string) (catalog.NameTarget, bool, error) {
+	switch {
+	case ns == catalog.NoNamespace && name == catalog.PublicName:
+		return catalog.NameTarget{Kind: catalog.KindNamespace, ID: catalog.PublicID}, true, nil
+	case ns != catalog.PublicID:
+	case name == "p":
+		return c.p.Object(), true, nil
+	case name == "ev":
+		return c.events.Object(), true, nil
+	case name == "w" && c.consumer != nil:
+		return c.consumer.Object(), true, nil
+	}
+	return catalog.NameTarget{}, false, nil
+}
+
+func (c eventsCatalog) Descriptor(id catalog.ObjectID) (catalog.Descriptor, bool, error) {
+	switch {
+	case id == c.p.ID:
+		return c.p, true, nil
+	case id == c.events.Object().ID:
+		return c.events, true, nil
+	case c.consumer != nil && id == c.consumer.ID:
+		return c.consumer, true, nil
+	}
+	return nil, false, nil
+}
+
+// newEventsCatalog returns the eventsCatalog of the kind kind.
+func newEventsCatalog(t *testing.T, kind catalog.ObjectKind) eventsCatalog {
+	t.Helper()
+	p := catalog.NewTable(8)
+	for _, name := range []string{"code", "name"} {
+		if _, err := p.AddColumn(name, types.Of(types.String)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.SetPrimaryKey("_pkey", []catalog.ColumnID{1}); err != nil {
+		t.Fatal(err)
+	}
+	nullInt64, err := types.NullableOf(types.Of(types.Int64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullString, err := types.NullableOf(types.Of(types.String))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := catalog.NewTable(7)
+	for _, c := range []catalog.Column{{Name: "k", Type: types.Of(types.Int64)}, {Name: "v", Type: types.Of(types.String)}, {Name: "e", Type: nullInt64}, {Name: "g", Type: types.Of(types.Int64)}, {Name: "code", Type: nullString}} {
+		if _, err := ev.AddColumn(c.Name, c.Type); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ev.Columns[1].Default = &catalog.Expression{SQL: "'x'"}
+	ev.Columns[3].Generated = &catalog.Expression{SQL: "k * 10"}
+	if _, err := ev.AddLink("pl", []catalog.ColumnID{5}, 8, "public", "p", false); err != nil {
+		t.Fatal(err)
+	}
+	events := catalog.EventSchema{Columns: ev.Columns, MaxColumnID: ev.MaxColumnID, MaxLinkID: ev.MaxLinkID, Links: ev.Links}
+	if kind == catalog.KindQueue {
+		return eventsCatalog{p: p, events: &catalog.Queue{ID: 7, Schema: events}}
+	}
+	s := catalog.NewStream(7)
+	s.Schema = events
+	w := catalog.NewConsumer(7, "public", "ev")
+	w.ID = 9
+	return eventsCatalog{p: p, events: s, consumer: w}
+}
+
+// usedEvents is a Txn that keeps the columns of the events of public.ev
+// and the LINKs that the statements use. It has no other method of a
+// transaction.
+type usedEvents struct {
+	Txn
+	use   txn.ColumnUse
+	links []string
+	// defs counts the uses of the definition of public.ev.
+	defs int
+}
+
+func (u *usedEvents) UseTable(catalog.ObjectID, string, string)                {}
+func (u *usedEvents) UseType(catalog.ObjectID, string, string)                 {}
+func (u *usedEvents) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {}
+func (u *usedEvents) UseStream(id catalog.ObjectID, schema, object string) {
+	u.useDef(id, schema, object)
+}
+func (u *usedEvents) UseQueue(id catalog.ObjectID, schema, object string) {
+	u.useDef(id, schema, object)
+}
+func (u *usedEvents) UseLink(id catalog.ObjectID, link catalog.LinkID, owner, name string) {
+	u.links = append(u.links, owner+"."+name)
+	if id != 7 || link != 1 {
+		panic("the statement used another LINK than the LINK 1 of the events 7")
+	}
+}
+
+func (u *usedEvents) useDef(id catalog.ObjectID, schema, object string) {
+	if id != 7 || schema != "public" || object != "ev" {
+		panic("the statement used the definition of another object than public.ev")
+	}
+	u.defs++
+}
+
+func (u *usedEvents) UseEventColumns(id catalog.ObjectID, events *catalog.EventSchema, schema, object string, use txn.ColumnUse) {
+	if id != 7 || schema != "public" || object != "ev" || len(events.Columns) != 5 {
+		panic("the statement used the columns of another object than public.ev")
+	}
+	u.use.Read = append(u.use.Read, use.Read...)
+	u.use.Written = append(u.use.Written, use.Written...)
+	u.use.Defaults = append(u.use.Defaults, use.Defaults...)
+	u.use.Generated = append(u.use.Generated, use.Generated...)
+}
+
+// A statement records the columns of the events of a Stream or a Queue that
+// it reads, as of a table: the columns that FROM the Stream,
+// scheduled_events(), dead_letters(), RETURNING, and the WHERE of a REDRIVE
+// and of a DELETE FROM dead_letters() name, also through *, the columns of
+// the LINKs that it follows, and the columns that the expressions of the
+// generated columns that an EMIT computes read. An EMIT records each
+// column that it writes by its name, the columns whose DEFAULT it uses, and
+// each generated column. A statement that follows a LINK of the events
+// records the LINK, with the object of the events, and a read of the DLQ of
+// a Consumer uses the definition of its Stream. An EMIT uses the definition
+// of its object when it runs.
+func TestAStatementUsesTheColumnsOfTheEventsThatItNames(t *testing.T) {
+	type ids = []catalog.ColumnID
+	for _, kind := range []catalog.ObjectKind{catalog.KindStream, catalog.KindQueue} {
+		dlq := "ev"
+		if kind == catalog.KindStream {
+			dlq = "w"
+		}
+		for _, c := range []struct {
+			sql    string
+			use    txn.ColumnUse
+			links  []string
+			stream bool
+		}{
+			{sql: "SELECT e FROM ev", use: txn.ColumnUse{Read: ids{3}}, stream: true},
+			{sql: "SELECT * FROM ev", use: txn.ColumnUse{Read: ids{1, 2, 3, 4, 5}}, stream: true},
+			{sql: "SELECT count(*) FROM ev", use: txn.ColumnUse{}, stream: true},
+			{sql: "SELECT k FROM scheduled_events(ev) WHERE e = 1", use: txn.ColumnUse{Read: ids{1, 3}}},
+			{sql: "SELECT _receipt FROM scheduled_events(ev)", use: txn.ColumnUse{}},
+			{sql: "SELECT ev.pl.name FROM scheduled_events(ev)", use: txn.ColumnUse{Read: ids{5}}, links: []string{"public.ev.pl"}},
+			{sql: "SELECT e FROM dead_letters(" + dlq + ")", use: txn.ColumnUse{Read: ids{3}}},
+			{sql: "SELECT * FROM dead_letters(" + dlq + ")", use: txn.ColumnUse{Read: ids{1, 2, 3, 4, 5}}},
+			{sql: "EMIT INTO ev (k) VALUES (1)", use: txn.ColumnUse{Read: ids{1}, Written: ids{1}, Defaults: ids{2, 3, 5}, Generated: ids{4}}},
+			{sql: "EMIT INTO ev (k, e) VALUES (1, 2) RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}, Written: ids{1, 3}, Defaults: ids{2, 5}, Generated: ids{4}}},
+			{sql: "EMIT INTO ev (k, code) VALUES (s.k, s.code) FROM scheduled_events(ev) AS s", use: txn.ColumnUse{Read: ids{1, 1, 5}, Written: ids{1, 5}, Defaults: ids{2, 3}, Generated: ids{4}}},
+			{sql: "REDRIVE CONSUMER w WHERE e IS NULL", use: txn.ColumnUse{Read: ids{3}}, stream: true},
+			{sql: "DELETE FROM dead_letters(w) WHERE k = 1 RETURNING e", use: txn.ColumnUse{Read: ids{1, 3}}, stream: true},
+		} {
+			if c.stream && kind != catalog.KindStream {
+				continue
+			}
+			u := &usedEvents{}
+			useTables(u, bindEventsPlan(t, newEventsCatalog(t, kind), c.sql))
+			slices.Sort(u.use.Read)
+			if !slices.Equal(u.use.Read, c.use.Read) || !slices.Equal(u.use.Written, c.use.Written) || !slices.Equal(u.use.Defaults, c.use.Defaults) || !slices.Equal(u.use.Generated, c.use.Generated) {
+				t.Errorf("%s: %s: uses %+v, want %+v", kind, c.sql, u.use, c.use)
+			}
+			if !slices.Equal(u.links, c.links) {
+				t.Errorf("%s: %s: uses the LINKs %v, want %v", kind, c.sql, u.links, c.links)
+			}
+			if !strings.HasPrefix(c.sql, "EMIT") && u.defs == 0 {
+				t.Errorf("%s: %s: uses no definition of public.ev", kind, c.sql)
+			}
+		}
+	}
+}
+
+// bindEventsPlan returns the plan of the statement sql bound with the
+// catalog c.
+func bindEventsPlan(t *testing.T, c eventsCatalog, sql string) plan.Plan {
+	t.Helper()
+	parsed, perr := syntax.Parse(sql)
+	if perr != nil {
+		t.Fatalf("parse %q: %v", sql, perr)
+	}
+	s, err := bind.Bind(parsed, bind.Catalog{Uses: c, Reads: c}, bind.Request{})
+	if err != nil {
+		t.Fatalf("bind %q: %v", sql, err)
+	}
+	return plan.Build(s.Statement)
+}

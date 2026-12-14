@@ -362,8 +362,8 @@ type tableExists struct {
 
 var _ txn.WriteCondition = tableExists{}
 
-// Table returns the object ID of the table.
-func (c tableExists) Table() catalog.ObjectID { return c.id }
+// Object returns the object ID of the table.
+func (c tableExists) Object() catalog.ObjectID { return c.id }
 
 // Check returns OBJECT_NOT_FOUND when state has no definition of the table.
 func (c tableExists) Check(state txn.State) error {

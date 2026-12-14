@@ -872,6 +872,8 @@ func (b *metaBindView) UseLink(catalog.ObjectID, catalog.LinkID, string, string)
 func (b *metaBindView) DeferDDLCheck(func(catalog.Reader) error)                 {}
 func (b *metaBindView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
 }
+func (b *metaBindView) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
+}
 func (b *metaBindView) UseStream(catalog.ObjectID, string, string) {}
 func (b *metaBindView) UseQueue(catalog.ObjectID, string, string)  {}
 func (b *metaBindView) StreamEvent([]byte, uint64) ([]byte, error) {
@@ -2165,6 +2167,10 @@ func (mv *MultiView) DeferDDLCheck(func(catalog.Reader) error)                 {
 
 // UseColumns records nothing: a query does not commit.
 func (mv *MultiView) UseColumns(*catalog.Table, string, string, txn.ColumnUse) {
+}
+
+// UseEventColumns records nothing, as UseColumns.
+func (mv *MultiView) UseEventColumns(catalog.ObjectID, *catalog.EventSchema, string, string, txn.ColumnUse) {
 }
 func (mv *MultiView) UseStream(catalog.ObjectID, string, string) {}
 func (mv *MultiView) UseQueue(catalog.ObjectID, string, string)  {}

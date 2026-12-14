@@ -56,7 +56,7 @@ func TestTheAccountOfAStatementCountsTheRowsThatItHolds(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, _, err := prepare(tx, parsed, nil, false, false)
+		p, _, err := prepare(tx, parsed, nil, false, false, false)
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}

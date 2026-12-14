@@ -104,7 +104,7 @@ func (p *Processor) checkJob(ctx context.Context, req *account.Request, parsed *
 	}
 	q := &queryRead{snapshot: s, view: s.View}
 	q.acct = req.Transaction(func() error { return p.snapshots.check(s.entry, holderQuery) })
-	_, _, err = prepare(q, parsed, params, false, false)
+	_, _, err = prepare(q, parsed, params, false, false, false)
 	if err == nil {
 		err = dberr.New(reasons.Unimplemented, "this server does not run the job of START JOB")
 	}

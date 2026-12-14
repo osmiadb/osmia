@@ -390,8 +390,8 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires FROM a single table")
 	}
 	// The unique key of the target: the primary key of a table, seq of the
-	// events of a Stream and of its scheduled events, and event_id of the
-	// events of a DLQ.
+	// events of a Stream, of its scheduled events, and of the unsettled
+	// events of a Consumer or a Queue, and event_id of the events of a DLQ.
 	var unique []int
 	switch src := out.From[0].Source.(type) {
 	case *Table:
@@ -399,12 +399,12 @@ func (b *binder) bindPaginatedSelect(q *syntax.Query) (Statement, error) {
 			pos, _ := src.Def.ColumnIndex(colID)
 			unique = append(unique, pos)
 		}
-	case *Stream, *ScheduledEvents:
+	case *Stream, *ScheduledEvents, *UnsettledEvents:
 		unique = []int{catalog.SeqColumn}
 	case *DeadLetters:
 		unique = []int{catalog.EventIDColumn}
 	default:
-		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), or dead_letters() in FROM")
+		return nil, dberr.New(reasons.InvalidRequest, "a paginated SELECT requires a standard base table, a stream, scheduled_events(), dead_letters(), or unsettled_events() in FROM")
 	}
 	baseRel := sel.sc.relations[0]
 	complete := func(order []SortKey) []SortKey { return completeOrder(order, unique, baseRel) }
@@ -454,6 +454,7 @@ type pageShapeTables struct{}
 func (pageShapeTables) Unnest(functions.Signature) bool          { return false }
 func (pageShapeTables) ScheduledEvents(functions.Signature) bool { return true }
 func (pageShapeTables) DeadLetters(functions.Signature) bool     { return true }
+func (pageShapeTables) UnsettledEvents(functions.Signature) bool { return true }
 
 var pageShapeTableAllowed = functions.TableKernels[bool](pageShapeTables{})
 

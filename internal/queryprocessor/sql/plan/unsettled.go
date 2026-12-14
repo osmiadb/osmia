@@ -1,0 +1,322 @@
+package plan
+
+import (
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/bind"
+	"github.com/osmiadb/osmia/internal/queryprocessor/sql/syntax"
+	"github.com/osmiadb/osmia/internal/queryprocessor/types"
+)
+
+// unsettled_events(<consumer|queue>) reads the unsettled events of a
+// Consumer or a Queue by one of three indexes, which the terms of the
+// outermost AND of WHERE choose, in this order of preference, from the text
+// of the statement alone:
+//
+//  1. ORDERING_KEY: a term that compares _ordering_key with = to a value, IN
+//     with a list of values, or has(<array>, _ordering_key) reads the events
+//     of those ordering keys, each in the order of _seq.
+//  2. DELIVERY_STATE: a term that compares _state with = , IN, or has(), a
+//     term _state != 'PENDING', or a term that compares _due_at with a
+//     value, which _due_at of an event that waits for a delivery never
+//     matches, reads the events in the states that those terms leave. When
+//     they leave no event that waits for a delivery, the read takes the
+//     index of the events in process by state, in the order of _due_at and
+//     then of _seq. Otherwise it reads the events in the order of _seq, and
+//     skips those in the other states.
+//  3. EVENT_SEQ: the read takes every unsettled event, in the order of _seq.
+//
+// The terms that compare _seq with a value narrow each read by _seq. Each
+// value is fixed for the read. The values of the parameters never change
+// the choice: a term _state = $s can leave the events that wait for a
+// delivery, so only literals of _state say that a read leaves them.
+//
+// A read of every tenant, which a CROSS TENANT query makes, reads the events
+// of each tenant, unless a term compares the column of TENANT KEY with a
+// value that is fixed for the read: then it reads the events of that tenant
+// alone. Its row of EXPLAIN names the Consumer or the Queue, with the key of
+// its index.
+
+// The positions of the columns of the state of a delivery in a read of the
+// unsettled events, after the columns of catalog.EventSystemColumns.
+const (
+	UnsettledStateColumn = catalog.EventSystemColumnCount + iota
+	UnsettledDeliveredAtColumn
+	UnsettledDueAtColumn
+)
+
+// The names of the columns of the unsettled events that narrow a read.
+var (
+	stateName = catalog.UnsettledSystemColumns()[UnsettledStateColumn].Name
+	dueAtName = catalog.UnsettledSystemColumns()[UnsettledDueAtColumn].Name
+)
+
+// statePending is the value of _state of an event that waits for a
+// delivery.
+const statePending = "PENDING"
+
+// KeySet is the values of a term of WHERE that compares a column with
+// fixed values: Values for = and IN, each a value of the column, and Array
+// for has(<array>, <column>), whose elements are the values.
+type KeySet struct {
+	Values []*bind.Expr
+	Array  *bind.Expr
+}
+
+// UnsettledKeys are the terms of WHERE that choose and narrow a read of the
+// unsettled events, each fixed for the read.
+type UnsettledKeys struct {
+	// KeyType is the key of the read: catalog.KeyTypeOrderingKey,
+	// catalog.KeyTypeDeliveryState, or catalog.KeyTypeEventSeq.
+	KeyType string
+	// OrderingKeys are the ordering keys of a read by ordering key.
+	OrderingKeys KeySet
+	// States are the sets of the values of _state that the terms of a read
+	// by state leave: an event in each of them. NotPending is true when a
+	// term _state != 'PENDING' leaves no event that waits for a delivery.
+	States     []KeySet
+	NotPending bool
+	// DueLower and DueUpper bound _due_at in a read by state, and SeqLower
+	// and SeqUpper bound _seq in every read.
+	DueLower, DueUpper []Bound
+	SeqLower, SeqUpper []Bound
+	// InProcess is true for a read by state whose terms leave no event that
+	// waits for a delivery, whatever the values of the parameters.
+	InProcess bool
+	// Tenant is the value of the column of TENANT KEY that narrows a read of
+	// every tenant to the events of one tenant, or nil.
+	Tenant *bind.Expr
+}
+
+// unsettledKeys returns the terms conds of WHERE that choose and narrow the
+// read of the unsettled events u, which reads its columns from the item of
+// FROM at place.
+func unsettledKeys(u bind.UnsettledEvents, conds []*bind.Expr, place Place) UnsettledKeys {
+	var k UnsettledKeys
+	if u.Every {
+		if slot := tenantSlot(u.Events, len(catalog.UnsettledSystemColumns())); slot >= 0 {
+			k.Tenant = streamKey(conds, place, slot)
+		}
+	}
+	k.SeqLower, k.SeqUpper = streamBounds(conds, place, catalog.SeqColumn)
+	if sets := keySets(conds, place, catalog.OrderingKeyColumn); len(sets) > 0 {
+		k.KeyType, k.OrderingKeys = catalog.KeyTypeOrderingKey, sets[0]
+		return k
+	}
+	k.States = keySets(conds, place, UnsettledStateColumn)
+	k.NotPending = notPending(conds, place)
+	k.DueLower, k.DueUpper = streamBounds(conds, place, UnsettledDueAtColumn)
+	byDue := len(k.DueLower)+len(k.DueUpper) > 0
+	if len(k.States) == 0 && !k.NotPending && !byDue {
+		k.KeyType = catalog.KeyTypeEventSeq
+		return k
+	}
+	k.KeyType = catalog.KeyTypeDeliveryState
+	k.InProcess = k.NotPending || byDue
+	for _, s := range k.States {
+		k.InProcess = k.InProcess || inProcessLiterals(s)
+	}
+	return k
+}
+
+// keySets returns the sets of values of the terms of conds that compare the
+// column pos of the item at place with = to a value, with IN to a list of
+// values, or with has(<array>, <column>), each fixed for the read.
+func keySets(conds []*bind.Expr, place Place, pos int) []KeySet {
+	var out []KeySet
+	for _, x := range conds {
+		switch x.Form {
+		case bind.FormCompare:
+			if x.Op != syntax.OpEq {
+				continue
+			}
+			if l, r := x.Args[0], x.Args[1]; streamColumn(l, place, pos) && fixedExprs(place, r) {
+				out = append(out, KeySet{Values: []*bind.Expr{r}})
+			} else if streamColumn(r, place, pos) && fixedExprs(place, l) {
+				out = append(out, KeySet{Values: []*bind.Expr{l}})
+			}
+		case bind.FormIn:
+			if streamColumn(x.Args[0], place, pos) && fixedExprs(place, x.Args[1:]...) {
+				out = append(out, KeySet{Values: x.Args[1:]})
+			}
+		case bind.FormHas:
+			if streamColumn(x.Args[1], place, pos) && fixedExprs(place, x.Args[0]) {
+				out = append(out, KeySet{Array: x.Args[0]})
+			}
+		case bind.FormOther, bind.FormAnd, bind.FormOr, bind.FormNot, bind.FormIsNull, bind.FormBetween,
+			bind.FormHasAny, bind.FormHasAll, bind.FormInQuery, bind.FormOptional:
+		}
+	}
+	return out
+}
+
+// notPending reports whether a term of conds is _state != 'PENDING' for the
+// item at place.
+func notPending(conds []*bind.Expr, place Place) bool {
+	for _, x := range conds {
+		if x.Form != bind.FormCompare || x.Op != syntax.OpNe {
+			continue
+		}
+		l, r := x.Args[0], x.Args[1]
+		if streamColumn(r, place, UnsettledStateColumn) {
+			l, r = r, l
+		}
+		if streamColumn(l, place, UnsettledStateColumn) && isConstant(r, statePending) {
+			return true
+		}
+	}
+	return false
+}
+
+// inProcessLiterals reports whether the set s is a list of constants, none of
+// which is 'PENDING'.
+func inProcessLiterals(s KeySet) bool {
+	if s.Array != nil {
+		return false
+	}
+	for _, v := range s.Values {
+		c, ok := v.Constant()
+		if !ok || !c.IsNull() && c.Kind() == types.String && c.AsString() == statePending {
+			return false
+		}
+	}
+	return true
+}
+
+// isConstant reports whether x is the constant STRING s.
+func isConstant(x *bind.Expr, s string) bool {
+	c, ok := x.Constant()
+	return ok && !c.IsNull() && c.Kind() == types.String && c.AsString() == s
+}
+
+// rangeColumns returns the columns that narrow the read of the unsettled
+// events whose events are e, as EXPLAIN shows them.
+func (k UnsettledKeys) rangeColumns(e *catalog.EventSchema) []string {
+	var out []string
+	if k.Tenant != nil {
+		pos, _ := e.ColumnIndex(e.TenantColumn)
+		out = append(out, e.Columns[pos].Name)
+	}
+	switch k.KeyType {
+	case catalog.KeyTypeOrderingKey:
+		out = append(out, orderingKeyName)
+	case catalog.KeyTypeDeliveryState:
+		if len(k.States) > 0 || k.NotPending {
+			out = append(out, stateName)
+		}
+		if len(k.DueLower)+len(k.DueUpper) > 0 {
+			out = append(out, dueAtName)
+		}
+	}
+	if len(k.SeqLower)+len(k.SeqUpper) > 0 {
+		out = append(out, seqName)
+	}
+	return out
+}
+
+// UnsettledScan gives the unsettled events of a Consumer or a Queue, each
+// with the columns of catalog.UnsettledSystemColumns and then the columns
+// of the events.
+type UnsettledScan struct {
+	Source bind.UnsettledEvents
+	// At is the offset of the item in the text of the statement.
+	At int
+	// Keys choose and narrow the read.
+	Keys UnsettledKeys
+}
+
+// Inputs returns no node.
+func (*UnsettledScan) Inputs() []Node { return nil }
+
+// Width returns the number of the columns of the unsettled events.
+func (s *UnsettledScan) Width() int {
+	return len(catalog.UnsettledSystemColumns()) + len(s.Source.Events.Columns)
+}
+
+func init() {
+	registerSource(func(s *bind.UnsettledEvents, item bind.FromItem, at Place, ctx fromContext) Node {
+		return &UnsettledScan{Source: *s, At: item.At, Keys: unsettledKeys(*s, terms(ctx.where), at)}
+	})
+}
+
+// ReadName returns the name of the read of the scan s, as EXPLAIN shows it.
+// A scan is the source of its reads.
+func (s *UnsettledScan) ReadName() catalog.ReadName {
+	objectType := catalog.ObjectConsumer
+	if s.Source.Kind == catalog.KindQueue {
+		objectType = catalog.ObjectQueue
+	}
+	return catalog.ReadName{
+		ObjectType: objectType, Schema: s.Source.Schema, Object: s.Source.Object, Path: s.Source.As,
+		KeyType: s.Keys.KeyType, RangeColumns: s.Keys.rangeColumns(s.Source.Events),
+	}
+}
+
+// UnsettledPage is the read of the unsettled events by a paginated SELECT,
+// which reads one tenant, or the events with no tenant. A read in the order
+// of _seq reads the index of the scan in the order of _seq: the index by
+// sequence number, or by the ordering key of one value. A read by state
+// that leaves no event that waits for a delivery, in the order of _due_at
+// and then of _seq, reads the index of the events in process by state.
+type UnsettledPage struct {
+	Scan *UnsettledScan
+	// SeqKey is the position of the item _seq in the ORDER BY, and DueKey
+	// the position of the item _due_at, or -1.
+	SeqKey, DueKey int
+	// ByDue is true when the page reads in the order of _due_at and then
+	// of _seq.
+	ByDue bool
+}
+
+// unsettledPage returns the read of the paginated SELECT whose scan is s,
+// and whose ORDER BY, with _seq at its end or before, is order.
+func unsettledPage(s *UnsettledScan, order []bind.SortKey) *UnsettledPage {
+	p := &UnsettledPage{Scan: s, SeqKey: -1, DueKey: -1}
+	for k, key := range order {
+		switch slot := key.Value.Slot; {
+		case slot == catalog.SeqColumn && p.SeqKey < 0:
+			p.SeqKey = k
+		case slot == UnsettledDueAtColumn && p.DueKey < 0:
+			p.DueKey = k
+		}
+	}
+	return p
+}
+
+// keyOrder returns how the order of the read of p relates to order, and
+// sets ByDue. The read has one tenant, so an item of the column of TENANT
+// KEY has one value and orders nothing. The order is the order of the keys
+// when the other items are _seq alone, and the index of the scan gives the
+// events in the order of _seq: every index but the index by ordering key of
+// several values. It is the order of the keys of a read by state that
+// leaves no event that waits for a delivery, too, when the other items are
+// _due_at and then _seq, in one direction.
+func (p *UnsettledPage) keyOrder(order []bind.SortKey) KeyOrder {
+	k := p.Scan.Keys
+	tenant := tenantSlot(p.Scan.Source.Events, len(catalog.UnsettledSystemColumns()))
+	var keys []bind.SortKey
+	for _, o := range order {
+		if o.Value.Slot != tenant {
+			keys = append(keys, o)
+		}
+	}
+	var index []int
+	switch {
+	case len(keys) == 1 && (k.KeyType != catalog.KeyTypeOrderingKey || len(k.OrderingKeys.Values) == 1):
+		index = []int{catalog.SeqColumn}
+	case len(keys) == 2 && k.KeyType == catalog.KeyTypeDeliveryState && k.InProcess:
+		index = []int{UnsettledDueAtColumn, catalog.SeqColumn}
+		p.ByDue = true
+	default:
+		return NoKeyOrder
+	}
+	for i, o := range keys {
+		if o.Value.Slot != index[i] || o.Desc != keys[0].Desc {
+			p.ByDue = false
+			return NoKeyOrder
+		}
+	}
+	if keys[0].Desc {
+		return ReverseKeyOrder
+	}
+	return ForwardKeyOrder
+}

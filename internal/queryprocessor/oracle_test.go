@@ -892,7 +892,7 @@ func TestWorld3StoreTxOverlayAndRecountOracle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse %q: %v", sql, err)
 			}
-			pl, _, err := prepare(tx, parsed, nil, false, false)
+			pl, _, err := prepare(tx, parsed, nil, false, false, false)
 			if err != nil {
 				t.Fatalf("prepare %q: %v", sql, err)
 			}

@@ -349,7 +349,7 @@ func TestAWriteOfRowsRequiresThatTheTableStillExists(t *testing.T) {
 			t.Fatal(perr)
 		}
 		acct := tx.Statement(0)
-		p, _, err := prepare(tx, parsed, nil, false, false)
+		p, _, err := prepare(tx, parsed, nil, false, false, false)
 		if err != nil {
 			t.Fatalf("%s: %v", sql, err)
 		}

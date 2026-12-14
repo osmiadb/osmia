@@ -114,6 +114,10 @@ type Request struct {
 	Query bool
 	// Paginated is true when the request sets page_size > 0.
 	Paginated bool
+	// ReadOnly is true for a request that only reads its snapshot and
+	// commits nothing: Query, and a read-only transaction. Only such a
+	// request reads unsettled_events().
+	ReadOnly bool
 }
 
 // Statement is a statement after bind: *Select, *Explain, *Insert,
@@ -329,6 +333,8 @@ type binder struct {
 	tenant    tenant.Key
 	query     bool
 	paginated bool
+	// readOnly is the ReadOnly of the request.
+	readOnly bool
 	// cross is true while the binder checks a CROSS TENANT query, and
 	// crossTargets counts the objects that the query reads across
 	// tenants: the TENANT KEY tables, the Streams, the DLQs, and the
@@ -422,6 +428,7 @@ func Bind(p *syntax.Parsed, c Catalog, req Request) (Bound, error) {
 		tenant:    req.Tenant,
 		query:     req.Query,
 		paginated: req.Paginated,
+		readOnly:  req.ReadOnly,
 	}
 	st, err := b.statement(p.Statement)
 	if err != nil {

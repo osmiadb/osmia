@@ -122,12 +122,12 @@ const (
 	// a column, written as `<table>.<column>`
 	// The name of a table and of one of its columns, and not an expression.
 	ArgRuleColumn ArgRule = 8
-	// the name of a Consumer
-	// The name of a Consumer, and not an expression.
-	ArgRuleConsumer ArgRule = 9
-	// the name of a Stream
-	// The name of a Stream, and not an expression.
-	ArgRuleStream ArgRule = 10
+	// the name of a Consumer or a Queue
+	// The name of a Consumer or a Queue, and not an expression.
+	ArgRuleConsumerOrQueue ArgRule = 9
+	// the name of a Stream or a Queue
+	// The name of a Stream or a Queue, and not an expression.
+	ArgRuleStreamOrQueue ArgRule = 10
 	// a string literal
 	// A STRING that the statement writes as a literal, so that its value is
 	// known before the statement runs.
@@ -164,10 +164,10 @@ func (v ArgRule) String() string {
 		return "json_value"
 	case ArgRuleColumn:
 		return "column"
-	case ArgRuleConsumer:
-		return "consumer"
-	case ArgRuleStream:
-		return "stream"
+	case ArgRuleConsumerOrQueue:
+		return "consumer_or_queue"
+	case ArgRuleStreamOrQueue:
+		return "stream_or_queue"
 	case ArgRuleStringLiteral:
 		return "string_literal"
 	case ArgRuleFloat64Literal:

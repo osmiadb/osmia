@@ -175,7 +175,7 @@ func (r *reader) queryPageOn(s, shared *snapshot, req *account.Request, parsed *
 	if shared != nil {
 		shared.snapshots.watch(shared.entry, holderQuery, q.expire)
 	}
-	p, values, err := prepare(q, parsed, params, true, page.Size > 0)
+	p, values, err := prepare(q, parsed, params, true, true, page.Size > 0)
 	var tokens exec.PageTokens
 	if err == nil {
 		var st *account.Statement

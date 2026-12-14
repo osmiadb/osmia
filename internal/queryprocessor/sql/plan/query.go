@@ -92,13 +92,15 @@ const (
 // WHERE filter, completed ORDER BY keys, select-list items, and key-order
 // classification.
 type PagePlan struct {
-	// Scan is the scan of a table, and nil for a read of a Stream or of a
-	// DLQ.
+	// Scan is the scan of a table, and nil for a read of a Stream, of a
+	// DLQ, or of the unsettled events.
 	Scan *Scan
-	// Stream is the scan of a Stream, and DeadLetters the scan of a DLQ.
+	// Stream is the scan of a Stream, DeadLetters the scan of a DLQ, and
+	// Unsettled the scan of the unsettled events of a Consumer or a Queue.
 	// Each is nil for a read of another source.
 	Stream      *StreamPage
 	DeadLetters *DeadLetterPage
+	Unsettled   *UnsettledPage
 	Where       *bind.Expr
 	Order       []bind.SortKey
 	Items       []*bind.Expr
@@ -194,6 +196,9 @@ func pagedRoot(q *bind.Query) (Node, *PagePlan) {
 	case *DeadLetterScan:
 		page.DeadLetters = deadLetterPage(n, q.Order)
 		page.KeyOrder = page.DeadLetters.keyOrder(q.Order)
+	case *UnsettledScan:
+		page.Unsettled = unsettledPage(n, q.Order)
+		page.KeyOrder = page.Unsettled.keyOrder(q.Order)
 	default:
 		page.Scan = scanNode.(*Scan)
 		page.KeyOrder = keyOrderMatch(q.Order, rows, true)

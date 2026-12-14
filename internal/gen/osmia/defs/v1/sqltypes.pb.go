@@ -52,12 +52,12 @@ const (
 	// a column, written as `<table>.<column>`
 	// The name of a table and of one of its columns, and not an expression.
 	ArgRule_ARG_RULE_COLUMN ArgRule = 8
-	// the name of a Consumer
-	// The name of a Consumer, and not an expression.
-	ArgRule_ARG_RULE_CONSUMER ArgRule = 9
-	// the name of a Stream
-	// The name of a Stream, and not an expression.
-	ArgRule_ARG_RULE_STREAM ArgRule = 10
+	// the name of a Consumer or a Queue
+	// The name of a Consumer or a Queue, and not an expression.
+	ArgRule_ARG_RULE_CONSUMER_OR_QUEUE ArgRule = 9
+	// the name of a Stream or a Queue
+	// The name of a Stream or a Queue, and not an expression.
+	ArgRule_ARG_RULE_STREAM_OR_QUEUE ArgRule = 10
 	// a string literal
 	// A STRING that the statement writes as a literal, so that its value is
 	// known before the statement runs.
@@ -86,29 +86,29 @@ var (
 		6:  "ARG_RULE_SAME_ARRAY",
 		7:  "ARG_RULE_JSON_VALUE",
 		8:  "ARG_RULE_COLUMN",
-		9:  "ARG_RULE_CONSUMER",
-		10: "ARG_RULE_STREAM",
+		9:  "ARG_RULE_CONSUMER_OR_QUEUE",
+		10: "ARG_RULE_STREAM_OR_QUEUE",
 		11: "ARG_RULE_STRING_LITERAL",
 		12: "ARG_RULE_FLOAT64_LITERAL",
 		13: "ARG_RULE_KEY",
 		14: "ARG_RULE_NULLABLE",
 	}
 	ArgRule_value = map[string]int32{
-		"ARG_RULE_UNSPECIFIED":     0,
-		"ARG_RULE_ANY":             1,
-		"ARG_RULE_EQUALITY":        2,
-		"ARG_RULE_ORDER":           3,
-		"ARG_RULE_INTEGER_LITERAL": 4,
-		"ARG_RULE_ELEMENT":         5,
-		"ARG_RULE_SAME_ARRAY":      6,
-		"ARG_RULE_JSON_VALUE":      7,
-		"ARG_RULE_COLUMN":          8,
-		"ARG_RULE_CONSUMER":        9,
-		"ARG_RULE_STREAM":          10,
-		"ARG_RULE_STRING_LITERAL":  11,
-		"ARG_RULE_FLOAT64_LITERAL": 12,
-		"ARG_RULE_KEY":             13,
-		"ARG_RULE_NULLABLE":        14,
+		"ARG_RULE_UNSPECIFIED":       0,
+		"ARG_RULE_ANY":               1,
+		"ARG_RULE_EQUALITY":          2,
+		"ARG_RULE_ORDER":             3,
+		"ARG_RULE_INTEGER_LITERAL":   4,
+		"ARG_RULE_ELEMENT":           5,
+		"ARG_RULE_SAME_ARRAY":        6,
+		"ARG_RULE_JSON_VALUE":        7,
+		"ARG_RULE_COLUMN":            8,
+		"ARG_RULE_CONSUMER_OR_QUEUE": 9,
+		"ARG_RULE_STREAM_OR_QUEUE":   10,
+		"ARG_RULE_STRING_LITERAL":    11,
+		"ARG_RULE_FLOAT64_LITERAL":   12,
+		"ARG_RULE_KEY":               13,
+		"ARG_RULE_NULLABLE":          14,
 	}
 )
 
@@ -700,7 +700,7 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x04type\x18\x01 \x01(\tH\x00R\x04type\x12/\n" +
 	"\x04rule\x18\x02 \x01(\x0e2\x19.osmia.defs.v1.ResultRuleH\x00R\x04rule\x12\x1a\n" +
 	"\bnullable\x18\x03 \x01(\bR\bnullableB\x04\n" +
-	"\x02of*\xeb\x02\n" +
+	"\x02of*\xfd\x02\n" +
 	"\aArgRule\x12\x18\n" +
 	"\x14ARG_RULE_UNSPECIFIED\x10\x00\x12\x10\n" +
 	"\fARG_RULE_ANY\x10\x01\x12\x15\n" +
@@ -710,9 +710,9 @@ const file_osmia_defs_v1_sqltypes_proto_rawDesc = "" +
 	"\x10ARG_RULE_ELEMENT\x10\x05\x12\x17\n" +
 	"\x13ARG_RULE_SAME_ARRAY\x10\x06\x12\x17\n" +
 	"\x13ARG_RULE_JSON_VALUE\x10\a\x12\x13\n" +
-	"\x0fARG_RULE_COLUMN\x10\b\x12\x15\n" +
-	"\x11ARG_RULE_CONSUMER\x10\t\x12\x13\n" +
-	"\x0fARG_RULE_STREAM\x10\n" +
+	"\x0fARG_RULE_COLUMN\x10\b\x12\x1e\n" +
+	"\x1aARG_RULE_CONSUMER_OR_QUEUE\x10\t\x12\x1c\n" +
+	"\x18ARG_RULE_STREAM_OR_QUEUE\x10\n" +
 	"\x12\x1b\n" +
 	"\x17ARG_RULE_STRING_LITERAL\x10\v\x12\x1c\n" +
 	"\x18ARG_RULE_FLOAT64_LITERAL\x10\f\x12\x10\n" +

@@ -125,6 +125,9 @@ func (r *run) selectPage(p *plan.Select, env *bind.Env, page PageRequest, out Ro
 	if pp.DeadLetters != nil {
 		return r.deadLetterSelectPage(pp, hasTok, tok, page, env, out)
 	}
+	if pp.Unsettled != nil {
+		return r.unsettledSelectPage(pp, hasTok, tok, page, env, out)
+	}
 	if pp.KeyOrder != plan.NoKeyOrder {
 		// left is the row on which the bounds of the scan read the tenant
 		// column of the table, and the paths that start at it.

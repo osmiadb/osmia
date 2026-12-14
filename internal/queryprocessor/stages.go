@@ -30,13 +30,15 @@ type statementTx interface {
 // parameters by their ParamIDs, with the OPTIONAL items that params omit. A
 // request that sends a part of the parameters that control one OPTIONAL
 // item fails with INVALID_REQUEST before the statement runs. query is true
-// when running via Query RPC, false for ExecuteTx and Transaction.
-func prepare(tx statementTx, parsed *syntax.Parsed, params ParamMap, query, paginated bool) (plan.Plan, *bind.ParamValues, error) {
+// when running via Query RPC, false for ExecuteTx and Transaction. readOnly
+// is true for a request that commits nothing: Query, and a read-only
+// transaction.
+func prepare(tx statementTx, parsed *syntax.Parsed, params ParamMap, query, readOnly, paginated bool) (plan.Plan, *bind.ParamValues, error) {
 	// The statements that change the definitions read the catalog through
 	// the transaction, and those reads have no source.
 	reads := catalog.Get(func(key []byte) ([]byte, bool, error) { return tx.Get(nil, key) })
 	c := bind.Catalog{Uses: tx.Catalog(), Reads: reads, Snapshot: tx.SnapshotCatalog()}
-	bound, err := bind.Bind(parsed, c, bind.Request{Tenant: tx.Tenant(), Query: query, Paginated: paginated})
+	bound, err := bind.Bind(parsed, c, bind.Request{Tenant: tx.Tenant(), Query: query, ReadOnly: readOnly, Paginated: paginated})
 	if err != nil {
 		return nil, nil, err
 	}

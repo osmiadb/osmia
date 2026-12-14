@@ -273,7 +273,7 @@ func (it *Interactive) run(s Step, deferred error) (exec.Result, error) {
 	if err != nil {
 		return exec.Result{}, err
 	}
-	return execute(it.tx, i, parsed, s, page, it.p.lead, deferred)
+	return execute(it.tx, i, parsed, s, page, it.p.lead, it.readOnly, deferred)
 }
 
 // CommitSteps runs steps, the statements that the commit of the transaction

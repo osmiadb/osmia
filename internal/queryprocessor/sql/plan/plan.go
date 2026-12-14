@@ -472,6 +472,13 @@ func Reads(p Plan) []Read {
 		}
 		all = append(all, placed{read: r, at: s.At, path: -1})
 	}
+	for _, s := range UnsettledScans(p) {
+		r := Read{ReadName: s.ReadName(), Optional: optional[s], top: top == Node(s)}
+		if page != nil && page.Unsettled != nil && page.Unsettled.Scan == s {
+			r.Order = page.order()
+		}
+		all = append(all, placed{read: r, at: s.At, path: -1})
+	}
 	for _, path := range Paths(p) {
 		if hrs, ok := hopByPath[path.Index]; ok {
 			for _, r := range hrs {
@@ -538,6 +545,15 @@ func DeadLetterScans(p Plan) []*DeadLetterScan {
 	w := walkPlan(p)
 	slices.SortStableFunc(w.deadLetters, func(a, b *DeadLetterScan) int { return cmp.Compare(a.At, b.At) })
 	return w.deadLetters
+}
+
+// UnsettledScans returns the scans of the unsettled events of the plan p, in
+// the order in which they appear in the text of the statement, as Scans
+// does.
+func UnsettledScans(p Plan) []*UnsettledScan {
+	w := walkPlan(p)
+	slices.SortStableFunc(w.unsettled, func(a, b *UnsettledScan) int { return cmp.Compare(a.At, b.At) })
+	return w.unsettled
 }
 
 // deadLetterMatchOf returns the read of the DLQ of the plan p of a REDRIVE or
@@ -616,6 +632,7 @@ type walk struct {
 	scans       []*Scan
 	streams     []*StreamScan
 	deadLetters []*DeadLetterScan
+	unsettled   []*UnsettledScan
 }
 
 // node collects the scans of the node n and of the nodes under it, unless
@@ -635,6 +652,8 @@ func (w *walk) node(n Node) {
 		w.streams = append(w.streams, n)
 	case *DeadLetterScan:
 		w.deadLetters = append(w.deadLetters, n)
+	case *UnsettledScan:
+		w.unsettled = append(w.unsettled, n)
 	}
 	for _, in := range n.Inputs() {
 		w.node(in)

@@ -42,23 +42,22 @@ type ScheduledEvents struct {
 
 func (*ScheduledEvents) source() {}
 
-// DeadLetters is the source of the item dead_letters(<consumer|queue>) of
-// FROM: the events in the DLQ of the Consumer or the Queue. The row of an
-// event has the columns of catalog.DeadLetterSystemColumns, and then the
-// columns of the events.
-type DeadLetters struct {
+// EventOwner is a Consumer or a Queue whose state a statement reads: its
+// DLQ, or its unsettled events. The row of an event has system columns of
+// the read, and then the columns of the events.
+type EventOwner struct {
 	catalog.DeadLetters
 	// Schema is the name of the namespace of the Consumer or the Queue, and
 	// Object its name. Name is the two joined by a dot.
 	Schema, Object, Name string
 	// Tenant is the tenant ID of the transaction, or the zero ID when it has
-	// none. Every is true when the statement reads the DLQ of every tenant:
-	// a CROSS TENANT query.
+	// none. Every is true when the statement reads the events of every
+	// tenant: a CROSS TENANT query.
 	Tenant tenant.Key
 	Every  bool
 	// As is the name of the item of FROM: the name that AS gives, or else
-	// the name of the Consumer or the Queue. It is empty for the DLQ that a REDRIVE or a DELETE FROM
-	// dead_letters() takes from.
+	// the name of the Consumer or the Queue. It is empty for the DLQ that a
+	// REDRIVE or a DELETE FROM dead_letters() takes from.
 	As string
 	// EventsSchema and EventsObject are the name of the object of the
 	// events, the Stream of the Consumer or the Queue, with its namespace
@@ -68,7 +67,26 @@ type DeadLetters struct {
 	Reads                      *ColumnSet
 }
 
+// DeadLetters is the source of the item dead_letters(<consumer|queue>) of
+// FROM: the events in the DLQ of the Consumer or the Queue. The row of an
+// event has the columns of catalog.DeadLetterSystemColumns, and then the
+// columns of the events.
+type DeadLetters struct {
+	EventOwner
+}
+
 func (*DeadLetters) source() {}
+
+// UnsettledEvents is the source of the item unsettled_events(<consumer|queue>)
+// of FROM: the visible events of the Consumer or the Queue that are not
+// settled, with the state of their delivery. The row of an event has the
+// columns of catalog.UnsettledSystemColumns, and then the columns of the
+// events.
+type UnsettledEvents struct {
+	EventOwner
+}
+
+func (*UnsettledEvents) source() {}
 
 // tableKernel is the kernel of a signature of a table function: it adds the
 // relation of the rows of the call c, the item f of FROM, to the scope sc of
@@ -89,8 +107,8 @@ var tableKernels = functions.TableKernels[tableKernel](tableFunctions{})
 // function in an expression.
 func (b *binder) tableFunction(f *syntax.TableFunc, sc *scope) (Source, error) {
 	name := lowerASCII(f.Name.Name)
-	if name == "unsettled_events" {
-		return nil, notBuilt("this server does not build unsettled_events")
+	if name == "unsettled_events" && !b.readOnly {
+		return nil, at(dberr.New(reasons.InvalidRequest, "a statement of a transaction that writes cannot read unsettled_events(), whose rows change with each delivery; read them with Query, or in a read-only transaction"), f.Pos())
 	}
 	if name == "completed_events" {
 		return nil, notBuilt("this server does not build completed_events")
@@ -574,12 +592,23 @@ func (tableFunctions) DeadLetters(functions.Signature) tableKernel {
 }
 
 // deadLetters returns the DLQ of the Consumer or the Queue name, written at
-// the offset pos, as the statement reads it: of the tenant of the
-// transaction, of the events with no tenant for a request without a tenant,
-// or of every tenant for a CROSS TENANT query, whose target the DLQ is. The
-// statement uses the definition of the Consumer or the Queue. A request out
-// of the partition of the events fails with INVALID_REQUEST.
+// the offset pos, as eventOwner returns the object.
 func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, error) {
+	owner, err := b.eventOwner(name, pos)
+	if err != nil {
+		return nil, err
+	}
+	return &DeadLetters{EventOwner: *owner}, nil
+}
+
+// eventOwner returns the Consumer or the Queue name, written at the offset
+// pos, as the statement reads its DLQ or its unsettled events: of the tenant
+// of the transaction, of the events with no tenant for a request without a
+// tenant, or of every tenant for a CROSS TENANT query, whose target the
+// object is. The statement uses the definition of the Consumer or the
+// Queue. A request out of the partition of the events fails with
+// INVALID_REQUEST.
+func (b *binder) eventOwner(name *syntax.ObjectName, pos int) (*EventOwner, error) {
 	target, nsName, found, err := lookupObject(name, b.catalog.Uses)
 	if err != nil {
 		return nil, at(err, pos)
@@ -619,7 +648,7 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 	if err := b.checkEventsAccess(catalog.StreamRef{Kind: kind, ID: dl.Stream, Events: events, Name: full}); err != nil {
 		return nil, at(err, pos)
 	}
-	return &DeadLetters{
+	return &EventOwner{
 		DeadLetters:  dl,
 		Schema:       nsName,
 		Object:       name.Name.Name,
@@ -637,9 +666,41 @@ func (b *binder) deadLetters(name *syntax.ObjectName, pos int) (*DeadLetters, er
 // the events, at the offset at. alias is the name that AS gives, or nil:
 // then the name of the Consumer or the Queue names the relation.
 func deadLetterRelation(d *DeadLetters, at int, alias *syntax.Ident) *relation {
-	s := Stream{StreamRef: catalog.StreamRef{Events: d.Events, Every: d.Every}, Schema: d.Schema, Object: d.Object, Reads: d.Reads}
-	r := eventRelation(s, catalog.DeadLetterSystemColumns(), false, alias)
+	return ownerRelation(&d.EventOwner, catalog.DeadLetterSystemColumns(), at, alias)
+}
+
+// ownerRelation returns the relation of the events of the Consumer or the
+// Queue o, with the system columns system and then the columns of the
+// events, at the offset at, as deadLetterRelation says.
+func ownerRelation(o *EventOwner, system []catalog.StreamColumn, at int, alias *syntax.Ident) *relation {
+	s := Stream{StreamRef: catalog.StreamRef{Events: o.Events, Every: o.Every}, Schema: o.Schema, Object: o.Object, Reads: o.Reads}
+	r := eventRelation(s, system, false, alias)
 	r.at = at
-	r.eventsID, r.eventsName = d.Stream, d.EventsSchema+"."+d.EventsObject
+	r.eventsID, r.eventsName = o.Stream, o.EventsSchema+"."+o.EventsObject
 	return r
+}
+
+// UnsettledEvents is the kernel of unsettled_events(<consumer|queue>). The
+// argument is the name of a Consumer or a Queue, as for dead_letters(). The
+// statement reads the unsettled events of the tenants that a read of the
+// events of the Consumer or the Queue reads. The item has the name that AS
+// gives, or else the name of the Consumer or the Queue.
+func (tableFunctions) UnsettledEvents(functions.Signature) tableKernel {
+	return func(b *binder, c *call, f *syntax.TableFunc, sc *scope) (Source, error) {
+		name, err := objectArg(c, "a consumer or a queue")
+		if err != nil {
+			return nil, err
+		}
+		owner, err := b.eventOwner(name, c.written[0].Pos())
+		if err != nil {
+			return nil, err
+		}
+		src := &UnsettledEvents{EventOwner: *owner}
+		r := ownerRelation(&src.EventOwner, catalog.UnsettledSystemColumns(), f.Pos(), f.Alias)
+		if err := sc.add(r, f.Pos()); err != nil {
+			return nil, err
+		}
+		src.As = r.name
+		return src, nil
+	}
 }

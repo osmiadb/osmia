@@ -30,7 +30,7 @@ func runCounted(t *testing.T, tx *txn.Tx, i int, sql string) (rows, reads int) {
 	}
 	before := len(tx.Reads())
 	st := tx.Statement(i)
-	p, _, err := prepare(tx, parsed, nil, false, false)
+	p, _, err := prepare(tx, parsed, nil, false, false, false)
 	if err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
@@ -223,7 +223,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, _, err := prepare(tx, parsed, nil, false, false)
+		p, _, err := prepare(tx, parsed, nil, false, false, false)
 		if err != nil {
 			t.Fatalf("%s: %v", c.sql, err)
 		}
@@ -264,7 +264,7 @@ func TestAQueryWithUnnestCountsTheRowsThatItHolds(t *testing.T) {
 			t.Fatal(err)
 		}
 		st := tx.Statement(i)
-		p, _, err := prepare(tx, parsed, nil, false, false)
+		p, _, err := prepare(tx, parsed, nil, false, false, false)
 		if err != nil {
 			t.Fatal(err)
 		}

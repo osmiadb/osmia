@@ -391,7 +391,10 @@ func useTables(tx Txn, p plan.Plan) {
 		useEventColumns(tx, s.Stream.ID, s.Stream.Events, s.Stream.Schema, s.Stream.Object, txn.ColumnUse{Read: readEventColumns(s.Stream.Events, s.Stream.Reads)})
 	}
 	for _, d := range plan.DeadLetterScans(p) {
-		useDeadLetterColumns(tx, &d.Source, txn.ColumnUse{})
+		useDeadLetterColumns(tx, &d.Source.EventOwner, txn.ColumnUse{})
+	}
+	for _, u := range plan.UnsettledScans(p) {
+		useDeadLetterColumns(tx, &u.Source.EventOwner, txn.ColumnUse{})
 	}
 	for _, path := range plan.Paths(p) {
 		tx.UseTable(path.Target.Def.ID, path.Target.Schema, path.Target.Object)
@@ -464,12 +467,12 @@ func useTables(tx Txn, p plan.Plan) {
 			Generated: generatedIDs(def, p.Generated),
 		})
 	case *plan.Redrive:
-		useDeadLetterColumns(tx, &p.Source, txn.ColumnUse{})
+		useDeadLetterColumns(tx, &p.Source.EventOwner, txn.ColumnUse{})
 	case *plan.DeleteDeadLetters:
-		useDeadLetterColumns(tx, &p.Source, txn.ColumnUse{})
+		useDeadLetterColumns(tx, &p.Source.EventOwner, txn.ColumnUse{})
 	case *plan.InsertDeadLetters:
 		def := p.Table.Def
-		useDeadLetterColumns(tx, &p.Target, txn.ColumnUse{
+		useDeadLetterColumns(tx, &p.Target.EventOwner, txn.ColumnUse{
 			Written:   eventIDs(p.Target.Events, columnIDs(def, p.Targets)),
 			Defaults:  eventIDs(p.Target.Events, leftOut(def, p.Targets)),
 			Generated: generatedIDs(def, p.Generated),
@@ -506,10 +509,11 @@ func useEventColumns(tx Txn, id catalog.ObjectID, events *catalog.EventSchema, s
 }
 
 // useDeadLetterColumns records that the statement uses the definition of
-// the object of the events of the DLQ d, the Stream of its Consumer or its
+// the object of the events of the Consumer or the Queue d, whose DLQ or
+// unsettled events it reads or writes: the Stream of its Consumer, or its
 // Queue, the columns of the events that it reads, and the columns that use
 // writes or computes.
-func useDeadLetterColumns(tx Txn, d *bind.DeadLetters, use txn.ColumnUse) {
+func useDeadLetterColumns(tx Txn, d *bind.EventOwner, use txn.ColumnUse) {
 	if d.Kind == catalog.KindQueue {
 		tx.UseQueue(d.Stream, d.EventsSchema, d.EventsObject)
 	} else {

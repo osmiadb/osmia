@@ -106,12 +106,12 @@ enum ArgRule {
   // a column, written as `<table>.<column>`
   // The name of a table and of one of its columns, and not an expression.
   ARG_RULE_COLUMN = 8;
-  // the name of a Consumer
-  // The name of a Consumer, and not an expression.
-  ARG_RULE_CONSUMER = 9;
-  // the name of a Stream
-  // The name of a Stream, and not an expression.
-  ARG_RULE_STREAM = 10;
+  // the name of a Consumer or a Queue
+  // The name of a Consumer or a Queue, and not an expression.
+  ARG_RULE_CONSUMER_OR_QUEUE = 9;
+  // the name of a Stream or a Queue
+  // The name of a Stream or a Queue, and not an expression.
+  ARG_RULE_STREAM_OR_QUEUE = 10;
   // a string literal
   // A STRING that the statement writes as a literal, so that its value is
   // known before the statement runs.

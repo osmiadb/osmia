@@ -116,7 +116,18 @@ func negativeNumber(e *syntax.Unary) (*syntax.Literal, bool) {
 
 // constantOf returns the expression whose value is v, of the type t.
 func constantOf(v types.Value, t types.Type) *Expr {
-	return newExpr(t, func([]types.Value, *Env) (types.Value, error) { return v, nil })
+	x := newExpr(t, func([]types.Value, *Env) (types.Value, error) { return v, nil })
+	x.constant = &v
+	return x
+}
+
+// Constant returns the value of x when x is a constant, such as a literal,
+// whose value the text of the statement gives: no parameter and no column.
+func (x *Expr) Constant() (types.Value, bool) {
+	if x.constant == nil {
+		return types.Value{}, false
+	}
+	return *x.constant, true
 }
 
 // literal returns the expression of the literal l, where its place expects

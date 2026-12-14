@@ -613,7 +613,7 @@ func runSteps(tx *txn.Tx, b *batchRun, lead exec.Leader, deferred error) ([]exec
 		if i < len(b.pages) {
 			page = b.pages[i]
 		}
-		res, err := execute(tx, i, b.parsed[i], s, page, lead, deferred)
+		res, err := execute(tx, i, b.parsed[i], s, page, lead, b.readOnly, deferred)
 		if err != nil {
 			return nil, AtStep(i, err)
 		}
@@ -660,9 +660,10 @@ func complete(out []exec.Result, f commitrequest.Finalized, fit func([]exec.Resu
 // deferred is nil when the commit completes the result. Otherwise the
 // result goes to the client without the values that the commit gives the
 // events of an EMIT, and a RETURNING that reads them fails with deferred.
-func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, deferred error) (exec.Result, error) {
+// readOnly is true for a read-only transaction.
+func execute(tx *txn.Tx, i int, parsed *syntax.Parsed, s Step, page exec.PageRequest, lead exec.Leader, readOnly bool, deferred error) (exec.Result, error) {
 	acct := tx.Statement(i)
-	p, values, err := prepare(tx, parsed, s.Params, false, page.Size > 0)
+	p, values, err := prepare(tx, parsed, s.Params, false, readOnly, page.Size > 0)
 	if err != nil {
 		return exec.Result{}, err
 	}

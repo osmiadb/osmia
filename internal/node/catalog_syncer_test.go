@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -309,8 +310,9 @@ func testConsumer(id, stream catalog.ObjectID) *catalog.Consumer {
 }
 
 // TestDropMutations checks that the deletion of the definition of a
-// Consumer deletes the keys of its state on a Data Shard, and that of a
-// namespace deletes nothing more.
+// Consumer deletes the keys of its state on a Data Shard, that of a Queue
+// the keys of its Stream and of its state, and that of a namespace nothing
+// more.
 func TestDropMutations(t *testing.T) {
 	got := dropMutations(testConsumer(11, 10))
 	span := keyspace.ConsumerStateGroupSpan(11)
@@ -319,6 +321,11 @@ func TestDropMutations(t *testing.T) {
 	}
 	if r, ok := got[0].(logentry.TableDeleteRange); !ok || !bytes.Equal(r.Lower, span.Start) || !bytes.Equal(r.Upper, span.End) {
 		t.Errorf("the drop of a consumer gives %v, want the range [%x, %x)", got[0], span.Start, span.End)
+	}
+	q := dropMutations(&catalog.Queue{ID: 12})
+	want := append(streamDropMutations(12), logentry.TableDeleteRange{Lower: keyspace.ConsumerStateGroupSpan(12).Start, Upper: keyspace.ConsumerStateGroupSpan(12).End})
+	if !reflect.DeepEqual(q, want) {
+		t.Errorf("the drop of a queue gives %v, want the drop of its Stream and of its state %v", q, want)
 	}
 	if got := dropMutations(&catalog.Namespace{ID: 5}); got != nil {
 		t.Errorf("the drop of a namespace gives %v, want nothing", got)

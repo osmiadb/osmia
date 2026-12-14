@@ -75,7 +75,8 @@ type Request struct {
 	// order in which the transaction ran them: each a StreamEmit, a
 	// StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote,
 	// a StreamCancel, or a StreamExtend, or an operation on a Consumer: a
-	// ConsumerSettle, a ConsumerRedrive, or a ConsumerDeleteDLQ, or the one
+	// ConsumerSettle, a ConsumerRedrive, a ConsumerDeleteDLQ, a
+	// ConsumerInsertDLQ, or a ConsumerSeek, or the one
 	// operation of its request on a Consumer: a ConsumerDeliver, a
 	// ConsumerExpire, or a ConsumerBackfill. The Adjudicator applies them
 	// when it decides the commit, so it gives the events their sequence
@@ -119,9 +120,11 @@ func (r Request) NoWrite() bool {
 
 // StreamOp is an operation on a Stream of a commit request: a StreamEmit, a
 // StreamTruncate, a StreamPurgeTenant, a StreamExpire, a StreamPromote, a
-// StreamCancel, a StreamExtend, or an operation on a Consumer of a Stream: a
-// ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, a ConsumerBackfill, a
-// ConsumerRedrive, or a ConsumerDeleteDLQ.
+// StreamCancel, a StreamExtend, or an operation on a Consumer of a Stream or
+// on a Queue: a ConsumerDeliver, a ConsumerSettle, a ConsumerExpire, a
+// ConsumerBackfill, a ConsumerRedrive, a ConsumerDeleteDLQ, a
+// ConsumerInsertDLQ, or a ConsumerSeek. A Queue is a Stream and its one
+// Consumer with the object ID of the Queue: StreamLimits.IsQueue says it.
 type StreamOp interface {
 	isStreamOp()
 }
@@ -210,6 +213,11 @@ type StreamLimits struct {
 	// its event: delete the oldest events until it fits, when it is true,
 	// and reject the request otherwise.
 	DropOldest bool
+	// IsQueue says that the Stream is a Queue: its events wait for a
+	// delivery by the Queue when they become visible, and leave it when
+	// they are settled or move to its DLQ. A Queue has no max_age and
+	// rejects an EMIT that a size limit has no room for.
+	IsQueue bool
 }
 
 // StreamTruncate deletes the events of one tenant of a Stream, or the events
@@ -297,15 +305,21 @@ type StreamExtend struct {
 
 // ConsumerDeliver delivers at most Max events of the Consumer Consumer of
 // the Stream Stream on the shard, more than 0 and at most
-// MaxDeliveredEvents: the events whose redelivery is due, and then the
-// events that wait for a delivery, one for each tenant in turn. The answer
-// has the deliveries, and More when the Consumer can deliver more events
-// now. A request of ConsumerDeliver has no other operation, and makes no
-// entry when it delivers nothing.
+// MaxDeliveredEvents: one event for each tenant in turn, the event of the
+// earliest place among its events whose redelivery is due and the first of
+// its events that wait for a delivery. With HasTenant, it delivers the
+// events of the tenant Tenant of the tenant type TenantTypeID alone, and
+// the turn of the other tenants does not move. The answer has the
+// deliveries, and More when the Consumer can deliver more events now. A
+// request of ConsumerDeliver has no other operation, and makes no entry
+// when it delivers nothing.
 type ConsumerDeliver struct {
-	Stream   logentry.StreamID
-	Consumer uint64
-	Max      int
+	Stream       logentry.StreamID
+	Consumer     uint64
+	Max          int
+	HasTenant    bool
+	TenantTypeID uint64
+	Tenant       string
 }
 
 // MaxDeliveredEvents is the most events that one ConsumerDeliver delivers.
@@ -326,6 +340,10 @@ const (
 	// SettleExtend moves the deadline of the delivery to the leader time of
 	// the entry plus the ack_wait of the delivery.
 	SettleExtend
+	// SettleDefer makes the event wait for its next delivery for the delay
+	// of the settlement, which does not count in its deliveries, or moves
+	// it to the DLQ when its DEFERs reached max_defer.
+	SettleDefer
 )
 
 // ConsumerSettle settles the delivery of the event with the event ID
@@ -344,19 +362,19 @@ type ConsumerSettle struct {
 	SeekEpoch    uint64
 	Token        uint64
 	Action       SettleAction
-	// HasDelay and DelayMicros are the delay of a NAK, from 0 up to
-	// MaxNakDelayMicros. A NAK with no delay waits for the backoff of the
-	// Consumer.
+	// HasDelay and DelayMicros are the delay of a NAK or a DEFER, from 0 up
+	// to MaxNakDelayMicros. A NAK with no delay waits for the backoff of the
+	// Consumer. A DEFER has a delay.
 	HasDelay    bool
 	DelayMicros int64
-	// HasReason and Reason are the reason of a NAK or a TERM, which the DLQ
-	// keeps as the last error.
+	// HasReason and Reason are the reason of a NAK, a DEFER, or a TERM,
+	// which the DLQ keeps as the last error.
 	HasReason bool
 	Reason    string
 }
 
-// MaxNakDelayMicros is the longest delay of a NAK, and MaxReasonBytes the
-// longest reason of a NAK or a TERM.
+// MaxNakDelayMicros is the longest delay of a NAK or a DEFER, and
+// MaxReasonBytes the longest reason of a NAK, a DEFER, or a TERM.
 const (
 	MaxNakDelayMicros = 24 * 60 * 60 * 1_000_000
 	MaxReasonBytes    = 1 << 10
@@ -402,8 +420,10 @@ type DeadLetter struct {
 // the Consumer, as one REDRIVE does: after every event that waits for a
 // delivery before the commit, in the order of their sequence numbers. Each
 // event keeps its position in the Stream layer until it is settled or
-// deleted, also when the Stream deletes it, and its deliveries start again
-// from 0.
+// deleted, also when the Stream deletes it, and its deliveries and its
+// DEFERs start again from 0. The events of a Queue count in its size
+// limits again: the request fails with STREAM_FULL or
+// TENANT_QUOTA_EXCEEDED when they have no room.
 //
 // The transaction read the DLQ where the events are, so a commit after its
 // snapshot that changed them is a conflict. Only an earlier operation of
@@ -475,6 +495,27 @@ type ConsumerSeek struct {
 	Seq        uint64
 }
 
+// ConsumerInsertDLQ puts the event Event in the DLQ of the Consumer
+// Consumer of the Stream Stream, as one row of INSERT INTO dead_letters()
+// does: the event gets a sequence number and a position of the Stream, the
+// commit time as its times, and the reason, the last error, and the counts
+// of the request. No Consumer delivers it, and the Stream does not keep it:
+// the DLQ alone holds its position. The answer gives what the Adjudicator
+// gave the event in Answer.Emits.
+type ConsumerInsertDLQ struct {
+	Stream   logentry.StreamID
+	Consumer uint64
+	// Event is the event, with its event ID, its tenant, and its parts. The
+	// Adjudicator gives its sequence number and its times.
+	Event        logentry.StreamEvent
+	Reason       keyspace.DeadLetterReason
+	HasLastError bool
+	LastError    string
+	DeliverCount uint64
+	DeferCount   uint64
+	RedriveCount uint64
+}
+
 func (StreamEmit) isStreamOp()        {}
 func (StreamTruncate) isStreamOp()    {}
 func (StreamPurgeTenant) isStreamOp() {}
@@ -489,6 +530,7 @@ func (ConsumerBackfill) isStreamOp()  {}
 func (ConsumerRedrive) isStreamOp()   {}
 func (ConsumerDeleteDLQ) isStreamOp() {}
 func (ConsumerSeek) isStreamOp()      {}
+func (ConsumerInsertDLQ) isStreamOp() {}
 
 // Delivery is one delivery of an event to a Consumer, which a
 // ConsumerDeliver made.
@@ -508,9 +550,11 @@ type Delivery struct {
 	Type           string
 	HasOrderingKey bool
 	OrderingKey    string
-	// DeliverCount counts this delivery, and RedriveCount the times that
-	// the event came back from the DLQ.
+	// DeliverCount counts the deliveries of the event without the
+	// deliveries after a DEFER, DeferCount its DEFERs, and RedriveCount the
+	// times that the event came back from the DLQ.
 	DeliverCount uint64
+	DeferCount   uint64
 	RedriveCount uint64
 	// AckWaitMicros is the ack_wait of the delivery.
 	AckWaitMicros int64
@@ -518,14 +562,15 @@ type Delivery struct {
 }
 
 // Finalized is what Finalize gets: the commit time of the entry, and what
-// the Adjudicator gave each StreamEmit of the request, in the order of the
-// StreamOps.
+// the Adjudicator gave each StreamEmit and ConsumerInsertDLQ of the request,
+// in the order of the StreamOps.
 type Finalized struct {
 	CommitTime time.Time
 	Emits      []AssignedEmit
 }
 
-// AssignedEmit is what the Adjudicator gave the event of a StreamEmit.
+// AssignedEmit is what the Adjudicator gave the event of a StreamEmit or of
+// a ConsumerInsertDLQ.
 type AssignedEmit struct {
 	EventID [16]byte
 	// Ignored is true when the StreamEmit emitted no event, because its
@@ -724,7 +769,8 @@ type Answer struct {
 	// Err is the error of Unknown.
 	Err error
 	// Emits is, for Committed, what the Adjudicator gave the event of each
-	// StreamEmit of the request, in the order of the StreamOps.
+	// StreamEmit and ConsumerInsertDLQ of the request, in the order of the
+	// StreamOps.
 	Emits []AssignedEmit
 	// Deliveries are, for Committed, the deliveries of the ConsumerDeliver
 	// of the request, in the order in which it made them.

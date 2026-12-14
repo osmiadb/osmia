@@ -133,24 +133,36 @@ func (s *CatalogSyncer) droppedObject(key []byte) ([]logentry.Mutation, uint64, 
 		return nil, 0, err
 	}
 	var consumerID uint64
-	if c, ok := d.(*catalog.Consumer); ok {
-		consumerID = uint64(c.ID)
+	switch d := d.(type) {
+	case *catalog.Consumer:
+		consumerID = uint64(d.ID)
+	case *catalog.Queue:
+		consumerID = uint64(d.ID)
 	}
 	return dropMutations(d), consumerID, nil
 }
 
-// dropMutations returns the mutations that delete the keys of the Stream or
-// the Consumer d from a Data Shard when its definition is deleted, or none
-// for another object.
+// dropMutations returns the mutations that delete the keys of the Stream,
+// the Consumer, or the Queue d from a Data Shard when its definition is
+// deleted, or none for another object. A Queue has the keys of a Stream and
+// of a Consumer, both with its object ID.
 func dropMutations(d catalog.Descriptor) []logentry.Mutation {
 	switch d := d.(type) {
 	case *catalog.Stream:
 		return streamDropMutations(d.ID)
 	case *catalog.Consumer:
-		state := keyspace.ConsumerStateGroupSpan(uint64(d.ID))
-		return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
+		return consumerDropMutations(d.ID)
+	case *catalog.Queue:
+		return append(streamDropMutations(d.ID), consumerDropMutations(d.ID)...)
 	}
 	return nil
+}
+
+// consumerDropMutations returns the mutation that deletes the state of the
+// Consumer or the Queue id from a Data Shard.
+func consumerDropMutations(id catalog.ObjectID) []logentry.Mutation {
+	state := keyspace.ConsumerStateGroupSpan(uint64(id))
+	return []logentry.Mutation{logentry.TableDeleteRange{Lower: state.Start, Upper: state.End}}
 }
 
 func (s *CatalogSyncer) deltasFor(cur, target logentry.LSN) ([]catalogDelta, bool) {

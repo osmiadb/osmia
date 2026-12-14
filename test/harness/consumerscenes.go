@@ -117,7 +117,7 @@ func (c *txChecker) countAlterScene(i int) {
 					continue
 				}
 				for _, v := range st.inflight {
-					if !v.inflight.RetryWaiting {
+					if v.inflight.Delivering() {
 						cc.scenes[SceneAlterWhileDelivering]++
 						return
 					}
@@ -187,7 +187,7 @@ func (c *txChecker) countMoveScenes(shard string, g cgroup, ev cevent, b, a csta
 		return false
 	}
 	switch {
-	case b.kind == ckInflight && !b.val.inflight.RetryWaiting && a.kind == ckInflight && a.val.inflight.RetryWaiting:
+	case b.kind == ckInflight && b.val.inflight.Delivering() && a.kind == ckInflight && !a.val.inflight.Delivering():
 		if action == "" {
 			cc.lastExpired[ev] = true
 		} else {
@@ -196,7 +196,7 @@ func (c *txChecker) countMoveScenes(shard string, g cgroup, ev cevent, b, a csta
 		if action == SettleNak && waits() {
 			cc.scenes[SceneOrderingKeyBlockedByNak]++
 		}
-	case b.kind == ckInflight && b.val.inflight.RetryWaiting && a.kind == ckInflight && !a.val.inflight.RetryWaiting:
+	case b.kind == ckInflight && !b.val.inflight.Delivering() && a.kind == ckInflight && a.val.inflight.Delivering():
 		if cc.lastExpired[ev] {
 			cc.scenes[SceneRedeliveredAfterExpiry]++
 		}

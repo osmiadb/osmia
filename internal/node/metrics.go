@@ -401,10 +401,10 @@ func (n *Node) consumerMetrics() ([]metrics.Consumer, error) {
 			c.DeadLetterDropped += t.DLQDroppedCount
 			c.Redriven += t.RedrivenCount
 			err = access.ReadConsumerTenants(look, nil, d.def, tenant.Key{}, func(ct access.ConsumerTenant) error {
-				c.LagEvents += ct.Stats.LagCount
-				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount
-				if ct.Stats.LagCount > 0 {
-					oldest[i] = min(oldest[i], ct.Stats.OldestPendingAt)
+				c.LagEvents += ct.Stats.PendingCount()
+				c.BlockedOrderingKeys += ct.Stats.BlockedKeyCount()
+				if ct.Stats.PendingCount() > 0 {
+					oldest[i] = min(oldest[i], ct.Stats.OldestPendingAt())
 				}
 				return nil
 			})

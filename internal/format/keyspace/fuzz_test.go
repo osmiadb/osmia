@@ -103,16 +103,24 @@ func FuzzDecodeKeyspaceKeys(f *testing.F) {
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQAgeKey(4, 10, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerTenantStatsKey(4, tenant) })
 	addErr(0, func() ([]byte, error) {
-		return keyspace.ConsumerPendingKey(4, tenant, keyspace.ConsumerQueuePos{QueuedAt: 10, Gen: 1, Seq: 2}, id)
+		return keyspace.ConsumerPendingKey(4, tenant, keyspace.BandOutOfStream, keyspace.ConsumerQueuePos{QueuedAt: 10, EnqueueSeq: 2}, id)
 	})
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerActiveKey(4, tenant, keyspace.BandOutOfStream, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerInflightKey(4, tenant, id) })
-	addErr(0, func() ([]byte, error) { return keyspace.ConsumerTimerKey(4, tenant, 10, 2, id) })
-	addErr(0, func() ([]byte, error) { return keyspace.ConsumerOrderingKey(4, tenant, "ord") })
+	addErr(0, func() ([]byte, error) {
+		return keyspace.ConsumerStateDueKey(4, tenant, keyspace.BandInStream, keyspace.StateRetryWaiting, 10, 2)
+	})
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerOrderingKey(4, tenant, keyspace.BandInStream, "ord") })
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerUnsettledKey(4, tenant, keyspace.BandInStream, 2) })
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerUnsettledByOrdKey(4, tenant, keyspace.BandOutOfStream, "ord", 2) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQKey(4, tenant, 10, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQByIDKey(4, tenant, id) })
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerDLQByOrdKey(4, tenant, "ord", 10, id) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerHeldPosKey(4, tenant, keyspace.HeldByDLQ, 7) })
-	addErr(0, func() ([]byte, error) { return keyspace.ConsumerHeldPosKey(4, tenant, keyspace.HeldByRedrive, 7) })
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerHeldPosKey(4, tenant, keyspace.HeldByOutOfStream, 7) })
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerRedrivePosKey(4, tenant, 7) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerSeekSkipKey(4, tenant, 10, 2) })
+	addErr(0, func() ([]byte, error) { return keyspace.ConsumerWaitDueKey(4, 10, tenant) })
 	addErr(0, func() ([]byte, error) { return keyspace.ConsumerSeekKey(4, tenant) })
 	f.Add(byte(0), []byte{})
 	f.Add(byte(1), []byte{0xff, 0xff})
@@ -587,44 +595,100 @@ func fuzzConsumerKeyDecoders(t *testing.T, data []byte) {
 	}
 	{
 		var cid uint64
+		var b keyspace.ConsumerBand
 		var pos keyspace.ConsumerQueuePos
 		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, pos, id, err = keyspace.DecodeConsumerPendingKey(data) })
+		fuzzcheck.Alloc(t, n, func() { cid, tn, b, pos, id, err = keyspace.DecodeConsumerPendingKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer pending key", data, func() ([]byte, error) { return keyspace.ConsumerPendingKey(cid, tn, pos, id) })
+			checkCanonicalKey(t, "consumer pending key", data, func() ([]byte, error) { return keyspace.ConsumerPendingKey(cid, tn, b, pos, id) })
 		}
 	}
 	{
 		var cid uint64
+		var b keyspace.ConsumerBand
 		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, id, err = keyspace.DecodeConsumerInflightKey(data) })
+		fuzzcheck.Alloc(t, n, func() { cid, tn, b, id, err = keyspace.DecodeConsumerInflightKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer inflight key", data, func() ([]byte, error) { return keyspace.ConsumerInflightKey(cid, tn, id) })
+			checkCanonicalKey(t, "consumer inflight key", data, func() ([]byte, error) { return keyspace.ConsumerActiveKey(cid, tn, b, id) })
 		}
 	}
 	{
 		var cid, seq uint64
+		var b keyspace.ConsumerBand
+		var st keyspace.ConsumerDeliveryState
 		var at int64
-		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, at, seq, id, err = keyspace.DecodeConsumerTimerKey(data) })
+		fuzzcheck.Alloc(t, n, func() { cid, tn, b, st, at, seq, err = keyspace.DecodeConsumerStateDueKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer timer key", data, func() ([]byte, error) { return keyspace.ConsumerTimerKey(cid, tn, at, seq, id) })
+			checkCanonicalKey(t, "consumer state due key", data, func() ([]byte, error) { return keyspace.ConsumerStateDueKey(cid, tn, b, st, at, seq) })
+		}
+	}
+	{
+		var cid uint64
+		var b keyspace.ConsumerBand
+		var ord string
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { cid, tn, b, ord, err = keyspace.DecodeConsumerOrderingKey(data) })
+		if err == nil {
+			checkCanonicalKey(t, "consumer ordering key", data, func() ([]byte, error) { return keyspace.ConsumerOrderingKey(cid, tn, b, ord) })
+		}
+	}
+	{
+		var cid, seq uint64
+		var b keyspace.ConsumerBand
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { cid, tn, b, seq, err = keyspace.DecodeConsumerUnsettledKey(data) })
+		if err == nil {
+			checkCanonicalKey(t, "consumer unsettled key", data, func() ([]byte, error) { return keyspace.ConsumerUnsettledKey(cid, tn, b, seq) })
+		}
+	}
+	{
+		var cid, seq uint64
+		var b keyspace.ConsumerBand
+		var ord string
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { cid, tn, b, ord, seq, err = keyspace.DecodeConsumerUnsettledByOrdKey(data) })
+		if err == nil {
+			checkCanonicalKey(t, "consumer unsettled by ordering key", data, func() ([]byte, error) { return keyspace.ConsumerUnsettledByOrdKey(cid, tn, b, ord, seq) })
 		}
 	}
 	{
 		var cid uint64
 		var ord string
+		var at int64
+		var id [16]byte
 		var tn keyspace.Tenant
 		var err error
-		fuzzcheck.Alloc(t, n, func() { cid, tn, ord, err = keyspace.DecodeConsumerOrderingKey(data) })
+		fuzzcheck.Alloc(t, n, func() { cid, tn, ord, at, id, err = keyspace.DecodeConsumerDLQByOrdKey(data) })
 		if err == nil {
-			checkCanonicalKey(t, "consumer ordering key", data, func() ([]byte, error) { return keyspace.ConsumerOrderingKey(cid, tn, ord) })
+			checkCanonicalKey(t, "consumer dlq by ordering key", data, func() ([]byte, error) { return keyspace.ConsumerDLQByOrdKey(cid, tn, ord, at, id) })
+		}
+	}
+	{
+		var cid uint64
+		var at int64
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { cid, at, tn, err = keyspace.DecodeConsumerWaitDueKey(data) })
+		if err == nil {
+			checkCanonicalKey(t, "consumer wait due key", data, func() ([]byte, error) { return keyspace.ConsumerWaitDueKey(cid, at, tn) })
+		}
+	}
+	{
+		var cid, pos uint64
+		var tn keyspace.Tenant
+		var err error
+		fuzzcheck.Alloc(t, n, func() { cid, tn, pos, err = keyspace.DecodeConsumerRedrivePosKey(data) })
+		if err == nil {
+			checkCanonicalKey(t, "consumer redrive pos key", data, func() ([]byte, error) { return keyspace.ConsumerRedrivePosKey(cid, tn, pos) })
 		}
 	}
 	{
@@ -707,13 +771,14 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 	f.Add(byte(0), keyspace.EncodeStreamTenantStats(keyspace.StreamTenantStats{VisibleCount: 1, MinLivePos: 2}))
 	f.Add(byte(0), keyspace.EncodeStreamShardStats(keyspace.StreamShardStats{NextSeq: 1}))
 	f.Add(byte(0), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{StartVisibleAt: 1, LatestMode: true, BackfillDone: true}))
-	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, LagCount: 2}))
+	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, InStream: keyspace.ConsumerBandCounts{PendingCount: 2}}))
 	f.Add(byte(0), keyspace.EncodeConsumerTenantStats(keyspace.ConsumerTenantStats{SeekEpoch: 1, SeekFloor: keyspace.SeekFloorTime, SeekFloorAt: -3, HasSeekBackfill: true, SeekBackfillSeq: 4}))
 	f.Add(byte(0), keyspace.EncodeConsumerPending(keyspace.ConsumerPending{Event: ev, RedriveCount: 1, FromRedrive: true}))
-	f.Add(byte(0), keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, DueAt: 5, RetryWaiting: true, AckWaitMicros: 10, Token: 3, DeliverCount: 1, HasLastError: true, LastError: "err", FromRedrive: true}))
-	f.Add(byte(0), keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{Event: ev, Reason: keyspace.DeadLetterTerm, HasLastError: true, LastError: "err", DeliverCount: 2, RedriveCount: 1}))
+	f.Add(byte(0), keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: ev, State: keyspace.StateDeferred, DueAt: 5, Place: keyspace.ConsumerQueuePos{QueuedAt: 4, EnqueueSeq: 9}, AckWaitMicros: 10, Token: 3, DeliverCount: 1, DeferCount: 2, HasLastError: true, LastError: "err", FromRedrive: true}))
+	f.Add(byte(0), keyspace.EncodeConsumerDeadLetter(keyspace.ConsumerDeadLetter{Event: ev, Reason: keyspace.DeadLetterMaxDefer, HasLastError: true, LastError: "err", DeliverCount: 2, DeferCount: 3, RedriveCount: 1}))
 	f.Add(byte(0), keyspace.EncodeConsumerTimeValue(math.MinInt64))
 	f.Add(byte(0), keyspace.EncodeConsumerHeldCount(1))
+	f.Add(byte(0), keyspace.EncodeConsumerUnsettled(keyspace.ConsumerUnsettled{EventID: id, Pos: 7, Place: keyspace.ConsumerQueuePos{QueuedAt: -1, EnqueueSeq: 2}}))
 	// Mark chunks in the Array, the Run, and the Bitmap encoding.
 	for _, step := range []uint16{1000, 1, 2} {
 		var c bitmap.Chunk
@@ -896,6 +961,14 @@ func FuzzDecodeKeyspaceValues(f *testing.F) {
 			fuzzcheck.Alloc(t, n, func() { v, err = keyspace.DecodeConsumerTimeValue(data) })
 			if err == nil {
 				fuzzcheck.SameBytes(t, "consumer time value", data, keyspace.EncodeConsumerTimeValue(v))
+			}
+		}
+		{
+			var v keyspace.ConsumerUnsettled
+			var err error
+			fuzzcheck.Alloc(t, n, func() { v, err = keyspace.DecodeConsumerUnsettled(data) })
+			if err == nil {
+				fuzzcheck.SameBytes(t, "consumer unsettled", data, keyspace.EncodeConsumerUnsettled(v))
 			}
 		}
 		{

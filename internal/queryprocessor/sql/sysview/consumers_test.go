@@ -56,12 +56,12 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 		}
 		s.Put(key, keyspace.EncodeConsumerTenantStats(st))
 	}
-	stats(none, keyspace.ConsumerTenantStats{LagCount: 1, InflightCount: 2, BlockedKeyCount: 1, OldestPendingAt: now.Add(-3 * time.Second).UnixMicro()})
-	stats(acme, keyspace.ConsumerTenantStats{InflightCount: 1, DLQCount: 1, DLQBytes: 7, OldestDLQAt: now.UnixMicro()})
+	stats(none, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{PendingCount: 1, DeliveringCount: 1, RetryWaitingCount: 1, BlockedKeyCount: 1, OldestPendingAt: now.Add(-3 * time.Second).UnixMicro()}})
+	stats(acme, keyspace.ConsumerTenantStats{InStream: keyspace.ConsumerBandCounts{DeliveringCount: 1}, DLQCount: 1, DLQBytes: 7, OldestDLQAt: now.UnixMicro()})
 	delivered := now.Add(-2 * time.Second).UnixMicro()
 	for i, f := range []keyspace.ConsumerInflight{
-		{Event: keyspace.ConsumerEvent{Seq: 1, HasOrderingKey: true, OrderingKey: "k"}, DeliveredAt: delivered, DueAt: delivered + 10_000_000, DeliverCount: 1},
-		{Event: keyspace.ConsumerEvent{Seq: 3}, DeliveredAt: delivered, DueAt: delivered + 60_000_000, RetryWaiting: true, DeliverCount: 2},
+		{Event: keyspace.ConsumerEvent{Seq: 1, HasOrderingKey: true, OrderingKey: "k"}, State: keyspace.StateDelivering, DeliveredAt: delivered, DueAt: delivered + 10_000_000, DeliverCount: 1},
+		{Event: keyspace.ConsumerEvent{Seq: 3}, DeliveredAt: delivered, DueAt: delivered + 60_000_000, State: keyspace.StateRetryWaiting, DeliverCount: 2},
 	} {
 		key, err := keyspace.ConsumerInflightKey(11, none, [16]byte{15: byte(i + 1)})
 		if err != nil {
@@ -73,9 +73,9 @@ func consumerViews(t *testing.T, s, shard *state, now time.Time) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Put(key, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{Event: keyspace.ConsumerEvent{Seq: 4}, DeliveredAt: delivered, DueAt: delivered + 10_000_000, DeliverCount: 1}))
-	s.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInflightCount: 2, DroppedUnconsumedCount: 1}))
-	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInflightCount: 1, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2}))
+	s.Put(key, keyspace.EncodeConsumerInflight(keyspace.ConsumerInflight{State: keyspace.StateDelivering, Event: keyspace.ConsumerEvent{Seq: 4}, DeliveredAt: delivered, DueAt: delivered + 10_000_000, DeliverCount: 1}))
+	s.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 2, DroppedUnconsumedCount: 1}))
+	shard.Put(keyspace.ConsumerShardMetaKey(11), keyspace.EncodeConsumerShardMeta(keyspace.ConsumerShardMeta{ShardInProcessCount: 1, ShardDLQCount: 1, ShardDLQBytes: 7, DLQDroppedCount: 2}))
 }
 
 // system.consumers has the settings of each Consumer. system.consumer_stats

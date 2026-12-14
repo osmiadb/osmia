@@ -354,6 +354,9 @@ func TestTheCommitChecksTheReceiptsOfItsSettlements(t *testing.T) {
 		stale := failure{connect.CodeFailedPrecondition, "RECEIPT_INVALID", map[string]string{}}
 		got := cl.executeTx(t, inTenant("", sqlStep("INSERT INTO done (id) VALUES (1)"), sqlStep("ACK $p1", stringValue(first.GetReceipt()))))
 		checkFailure(t, "a transaction that acks a delivery at its deadline", got, stale)
+		// The expired delivery waits for the backoff of retry_delay_min, 1
+		// second, with a jitter of a quarter of it.
+		adv(1250 * time.Millisecond)
 		cs.credit(t, 1)
 		second := cs.next(t)
 		if second.GetDeliverCount() != 2 {

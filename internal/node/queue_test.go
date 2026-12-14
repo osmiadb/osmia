@@ -1,0 +1,174 @@
+package node
+
+import (
+	"bytes"
+	"testing"
+	"testing/synctest"
+
+	"github.com/osmiadb/osmia/internal/commitrequest"
+	"github.com/osmiadb/osmia/internal/environment/clock"
+	"github.com/osmiadb/osmia/internal/format/keyspace"
+	"github.com/osmiadb/osmia/internal/format/logentry"
+	"github.com/osmiadb/osmia/internal/gen/defs/reasons"
+	"github.com/osmiadb/osmia/internal/queryprocessor/catalog"
+)
+
+// createQueue creates the global Queue q with the name name in the
+// namespace public, and returns its ID.
+func createQueue(t *testing.T, n *Node, name string, q catalog.Queue) catalog.ObjectID {
+	t.Helper()
+	id, err := n.metaAdj.NewObjectID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.ID = catalog.ObjectID(id)
+	target, err := catalog.EncodeNameTarget(q.Object())
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := catalog.EncodeDescriptor(&q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeCatalog(t, n, []logentry.Mutation{
+		logentry.TablePut{Key: catalog.NameKey(catalog.PublicID, name), Value: target},
+		logentry.TablePut{Key: catalog.DescriptorKey(q.ID), Value: desc},
+	}, []commitrequest.Mark{{Key: catalog.IDCounterKey(), Prefix: catalog.IDCounterPrefix(), Value: commitrequest.HighestObjectID}})
+	return q.ID
+}
+
+// testQueueDef returns a global Queue with a max_size of 1 MiB.
+func testQueueDef() catalog.Queue {
+	return catalog.Queue{
+		HasMaxSize: true, MaxSizeBytes: catalog.StreamMaxSizeMinBytes, MaxInflight: 16, AckWaitMicros: 30_000_000, MaxDeliver: 20,
+		MaxDefer: catalog.ConsumerMaxDeferDefault, RetryDelayMinMicros: 1_000_000, RetryDelayMaxMicros: 300_000_000,
+	}
+}
+
+// emitQueue commits an EMIT of an event of size bytes to the global Queue
+// q, and returns its error.
+func emitQueue(t *testing.T, n *Node, q catalog.Queue, b byte, size int) error {
+	t.Helper()
+	sh := n.global
+	ans, err := sh.adj.Load().Commit(t.Context(), commitrequest.Request{
+		Snapshot: sh.log.CommittedLSN(), Catalog: sh.catalogVersion(),
+		StreamOps: []commitrequest.StreamOp{commitrequest.StreamEmit{
+			Stream: logentry.StreamID(q.ID),
+			Limits: commitrequest.StreamLimits{HasMaxSize: q.HasMaxSize, MaxSize: q.MaxSizeBytes, IsQueue: true},
+			Event:  logentry.StreamEvent{EventID: [16]byte{0x07, 15: b}, Type: "job", Payload: bytes.Repeat([]byte{b}, size)},
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	if ans.Kind != commitrequest.Committed {
+		t.Fatalf("the EMIT to the queue = %+v", ans)
+	}
+	sh.adj.Load().Release(ans.Ticket)
+	return waitShardAppliedLSN(t.Context(), sh, ans.LSN)
+}
+
+// keysOf returns the number of the keys of the state of the Global Shard in
+// span, after the shard applied its committed entries.
+func keysOf(t *testing.T, n *Node, span keyspace.Span) int {
+	t.Helper()
+	if err := waitShardApplied(t.Context(), n.global); err != nil {
+		t.Fatal(err)
+	}
+	v, err := n.global.machine.Views().View()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = v.Close() }()
+	count := 0
+	if err := v.Scan(span.Start, span.End, func(_, _ []byte) error { count++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// A worker subscribes to a Queue by its name and gets its events, which go
+// straight to the Queue and to no visible index of a Stream. Its ACK takes
+// the event out of the Queue at once: its bytes leave the max_size of the
+// Queue, so an EMIT that did not fit fits after it.
+func TestAWorkerOfAQueueGetsItsEventsAndAnACKFreesItsRoom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		q := testQueueDef()
+		q.ID = createQueue(t, n, "jobs", q)
+		if err := emitQueue(t, n, q, 1, 700<<10); err != nil {
+			t.Fatal(err)
+		}
+		if err := emitQueue(t, n, q, 2, 700<<10); reasonOf(err) != reasons.StreamFull {
+			t.Fatalf("an EMIT over the max_size of the queue = %v, want STREAM_FULL", err)
+		}
+		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(uint64(q.ID))); got != 1 {
+			t.Fatalf("the Stream of the queue has %d keys, want the counts of the events alone", got)
+		}
+		w, err := n.Subscribe(t.Context(), "jobs", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AddCredits(1); err != nil {
+			t.Fatal(err)
+		}
+		n.o.Executor.RunUntilQuiet()
+		d, err := w.Next(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.EventID != ([16]byte{0x07, 15: 1}) || d.DeliverCount != 1 || len(d.Payload) != 700<<10 {
+			t.Fatalf("the delivery of the queue is %x with %d deliveries and %d bytes, want the event", d.EventID, d.DeliverCount, len(d.Payload))
+		}
+		if errs := n.Settle(t.Context(), []SettleAction{{Receipt: d.Receipt, Kind: SettleAck}}); errs[0] != nil {
+			t.Fatalf("the ACK of the delivery of the queue = %v", errs[0])
+		}
+		if got := keysOf(t, n, keyspace.StreamEventGroupSpan(uint64(q.ID))); got != 0 {
+			t.Fatalf("after the ACK the Stream of the queue has %d keys, want none", got)
+		}
+		if err := emitQueue(t, n, q, 2, 700<<10); err != nil {
+			t.Fatalf("an EMIT after the ACK = %v, want room for it", err)
+		}
+	})
+}
+
+// The drop of a Queue detaches its workers with OBJECT_NOT_FOUND, and the
+// sync of the catalog deletes the keys of its events and of its state on
+// the shard.
+func TestTheDropOfAQueueDetachesItsWorkersAndDeletesItsState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := streamNode(t, clock.NewVirtual(clock.Real{}), nil)
+		q := testQueueDef()
+		q.ID = createQueue(t, n, "jobs", q)
+		if err := emitQueue(t, n, q, 1, 10); err != nil {
+			t.Fatal(err)
+		}
+		w, err := n.Subscribe(t.Context(), "jobs", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if got := keysOf(t, n, keyspace.ConsumerStateGroupSpan(uint64(q.ID))); got == 0 {
+			t.Fatal("the queue has no state on the shard before its drop")
+		}
+		changeCatalog(t, n, []logentry.Mutation{
+			logentry.TableDelete{Key: catalog.NameKey(catalog.PublicID, "jobs")},
+			logentry.TableDelete{Key: catalog.DescriptorKey(q.ID)},
+		}, nil)
+		if _, err := w.Next(t.Context()); reasonOf(err) != reasons.ObjectNotFound {
+			t.Fatalf("the worker of a dropped queue gets %v, want OBJECT_NOT_FOUND", err)
+		}
+		for name, span := range map[string]keyspace.Span{
+			"events": keyspace.StreamEventGroupSpan(uint64(q.ID)), "counts": keyspace.StreamMetaGroupSpan(uint64(q.ID)),
+			"state": keyspace.ConsumerStateGroupSpan(uint64(q.ID)),
+		} {
+			if got := keysOf(t, n, span); got != 0 {
+				t.Errorf("after the drop of the queue its %s have %d keys, want none", name, got)
+			}
+		}
+		if _, err := n.Subscribe(t.Context(), "jobs", 0); reasonOf(err) != reasons.ObjectNotFound {
+			t.Fatalf("a subscription to the dropped queue = %v, want OBJECT_NOT_FOUND", err)
+		}
+	})
+}

@@ -378,6 +378,8 @@ func opStream(op commitrequest.StreamOp) logentry.StreamID {
 		return op.Stream
 	case commitrequest.ConsumerSeek:
 		return op.Stream
+	case commitrequest.ConsumerInsertDLQ:
+		return op.Stream
 	}
 	return 0
 }
@@ -472,13 +474,20 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 			if op.Max <= 0 || op.Max > commitrequest.MaxDeliveredEvents {
 				return fmt.Errorf("stream operation %d of %d delivers %d events, and a delivery takes 1 to %d", i, len(req.StreamOps), op.Max, commitrequest.MaxDeliveredEvents)
 			}
+			if op.HasTenant {
+				tenant = keyspace.ForTenant(op.TenantTypeID, op.Tenant)
+			}
 		case commitrequest.ConsumerSettle:
 			tenant = tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant)
-			if op.Action < commitrequest.SettleAck || op.Action > commitrequest.SettleExtend {
+			if op.Action < commitrequest.SettleAck || op.Action > commitrequest.SettleDefer {
 				return fmt.Errorf("stream operation %d of %d settles with the action %d, which has no meaning", i, len(req.StreamOps), op.Action)
 			}
-			if op.HasDelay && (op.Action != commitrequest.SettleNak || op.DelayMicros < 0 || op.DelayMicros > commitrequest.MaxNakDelayMicros) {
-				return fmt.Errorf("stream operation %d of %d settles with a delay that a NAK cannot have", i, len(req.StreamOps))
+			delayed := op.Action == commitrequest.SettleNak || op.Action == commitrequest.SettleDefer
+			if op.HasDelay && (!delayed || op.DelayMicros < 0 || op.DelayMicros > commitrequest.MaxNakDelayMicros) {
+				return fmt.Errorf("stream operation %d of %d settles with a delay that a NAK or a DEFER cannot have", i, len(req.StreamOps))
+			}
+			if op.Action == commitrequest.SettleDefer && !op.HasDelay {
+				return fmt.Errorf("stream operation %d of %d defers with no delay", i, len(req.StreamOps))
 			}
 		case commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill:
 		case commitrequest.ConsumerRedrive:
@@ -490,8 +499,16 @@ func checkStreamOps(req commitrequest.Request, streams []logentry.StreamID, read
 			if op.To < commitrequest.SeekEarliest || op.To > commitrequest.SeekSeq {
 				return fmt.Errorf("stream operation %d of %d seeks to the place %d, which has no meaning", i, len(req.StreamOps), op.To)
 			}
+		case commitrequest.ConsumerInsertDLQ:
+			tenant = tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
+			switch {
+			case op.Reason < keyspace.DeadLetterMaxDeliver || op.Reason > keyspace.DeadLetterMaxDefer:
+				return fmt.Errorf("stream operation %d of %d puts an event in a DLQ with the reason %d, which has no meaning", i, len(req.StreamOps), op.Reason)
+			case op.Event.Size() > math.MaxUint32:
+				return fmt.Errorf("stream operation %d of %d puts an event of %d bytes in a DLQ, more than %d", i, len(req.StreamOps), op.Event.Size(), uint64(math.MaxUint32))
+			}
 		default:
-			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, and ConsumerSeek", i, len(req.StreamOps), op)
+			return fmt.Errorf("stream operation %d of %d has the type %T, and the operations are the types StreamEmit, StreamTruncate, StreamPurgeTenant, StreamExpire, StreamPromote, StreamCancel, StreamExtend, ConsumerDeliver, ConsumerSettle, ConsumerExpire, ConsumerBackfill, ConsumerRedrive, ConsumerDeleteDLQ, ConsumerSeek, and ConsumerInsertDLQ", i, len(req.StreamOps), op)
 		}
 		if _, alone := consumerOp(op); alone && (len(req.StreamOps) > 1 || len(req.Mutations) > 0 || len(req.Marks) > 0) {
 			return fmt.Errorf("stream operation %d of %d is a %T, which runs alone in its request", i, len(req.StreamOps), op)
@@ -515,6 +532,8 @@ func checkEmit(e commitrequest.StreamEmit) error {
 	switch {
 	case (l.HasMaxAge && l.MaxAgeMicros <= 0) || (l.HasMaxSize && l.MaxSize == 0) || (l.HasMaxSizePerTenant && l.MaxSizePerTenant == 0):
 		return errors.New("which has a limit that is not more than 0")
+	case l.IsQueue && (l.HasMaxAge || l.DropOldest):
+		return errors.New("which is a queue with max_age or DROP_OLDEST")
 	case e.Event.Size() > math.MaxUint32:
 		return fmt.Errorf("an event of %d bytes, more than %d", e.Event.Size(), uint64(math.MaxUint32))
 	case s.Kind > commitrequest.ScheduleAfter:
@@ -596,13 +615,20 @@ func initialWants(req commitrequest.Request, streams []logentry.StreamID) *strea
 			if key, err := keyspace.ConsumerTenantStatsKey(op.Consumer, tenant); err == nil {
 				l.wantPoint(key)
 			}
-			if key, err := keyspace.ConsumerInflightKey(op.Consumer, tenant, op.EventID); err == nil {
-				l.wantPoint(key)
+			for _, b := range bands {
+				if key, err := keyspace.ConsumerActiveKey(op.Consumer, tenant, b, op.EventID); err == nil {
+					l.wantPoint(key)
+				}
 			}
 		case commitrequest.ConsumerDeliver, commitrequest.ConsumerExpire, commitrequest.ConsumerBackfill:
 			if id, ok := consumerOp(op); ok {
 				l.wantPoint(keyspace.ConsumerShardMetaKey(id))
 			}
+		case commitrequest.ConsumerInsertDLQ:
+			s, tenant := uint64(op.Stream), tenantOf(op.Event.HasTenant, op.Event.TenantTypeID, op.Event.Tenant)
+			l.wantPoint(keyspace.StreamShardStatsKey(s))
+			l.wantPoint(keyspace.StreamEndKey(s))
+			wantDLQ(l, op.Consumer, tenant, nil)
 		case commitrequest.ConsumerRedrive:
 			wantDLQ(l, op.Consumer, tenantOf(op.HasTenant, op.TenantTypeID, op.Tenant), op.Items)
 		case commitrequest.ConsumerDeleteDLQ:
@@ -1664,7 +1690,7 @@ func (r *streamRun) promoteNext(s *runStream) (done, ok bool) {
 		StreamEventRef: ev.StreamEventRef, EmittedAt: ev.EmittedAt, EventID: id,
 		Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 	}
-	if !r.addVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
+	if !r.becomeVisible(s, t, ev.Seq, ev.VisibleAt, byVisible) {
 		return false, false
 	}
 	r.putStats(t)
@@ -1756,6 +1782,20 @@ func (r *streamRun) addVisible(s *runStream, t *runTenant, seq uint64, visibleAt
 	t.stats.VisibleCount++
 	t.stats.VisibleBytes += size
 	return r.routeVisible(s, t, byVisible, ev)
+}
+
+// becomeVisible makes the event ev of t, a tenant of s, with the sequence
+// number seq, visible at visibleAt: in the indexes of the visible events of
+// a Stream, which give it to its Consumers, or straight in the events that
+// wait for a delivery by a Queue.
+func (r *streamRun) becomeVisible(s *runStream, t *runTenant, seq uint64, visibleAt int64, ev keyspace.StreamByVisibleAtValue) bool {
+	if _, ok := queueOf(r.set, s.id); !ok {
+		return r.addVisible(s, t, seq, visibleAt, ev)
+	}
+	return r.routeQueue(s, t, ev.EventID, keyspace.ConsumerEvent{
+		StreamEventRef: ev.StreamEventRef, Seq: seq, EmittedAt: ev.EmittedAt, VisibleAt: visibleAt,
+		Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
+	})
 }
 
 // addScheduled writes the keys of the scheduled event ev of t, a tenant of
@@ -1851,6 +1891,9 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 	s := r.stream(e.Stream)
 	if !r.shardStats(s) || !r.streamEnd(s) {
 		return nil
+	}
+	if _, queue := queueOf(r.set, s.id); queue != e.Limits.IsQueue {
+		return fmt.Errorf("an EMIT to the stream %d says that it is a queue: %v, and the catalog of the request says %v", s.id, e.Limits.IsQueue, queue)
 	}
 	tenant := tenantOf(e.Event.HasTenant, e.Event.TenantTypeID, e.Event.Tenant)
 	t, ok := r.tenant(s, tenant)
@@ -1953,7 +1996,7 @@ func (r *streamRun) emit(e commitrequest.StreamEmit) error {
 			StreamEventRef: ref, EmittedAt: r.now, EventID: ev.EventID,
 			Type: ev.Type, HasOrderingKey: ev.HasOrderingKey, OrderingKey: ev.OrderingKey,
 		}
-		if !r.addVisible(s, t, seq, visibleAt, visible) {
+		if !r.becomeVisible(s, t, seq, visibleAt, visible) {
 			return nil
 		}
 	}
@@ -2086,7 +2129,9 @@ func (r *streamRun) truncate(id logentry.StreamID, tenant keyspace.Tenant, keepC
 		s.shard.ScheduledBytes -= st.ScheduledBytes
 		s.shard.UnmatchedCount -= st.UnmatchedCount
 		s.shardDirty = true
-		if st.VisibleCount > 0 {
+		// The events of a Queue wait in the Queue, with no key among the
+		// oldest visible events.
+		if _, queue := queueOf(r.set, s.id); st.VisibleCount > 0 && !queue {
 			r.dropAge(s, t)
 		}
 		if st.ScheduledCount > 0 {
@@ -2139,7 +2184,13 @@ func (r *streamRun) finish() bool {
 // with events.
 func (r *streamRun) lowestPos(s *runStream, t *runTenant) (uint64, bool) {
 	pos := uint64(math.MaxUint64)
-	if t.stats.VisibleCount > 0 {
+	if _, queue := queueOf(r.set, s.id); queue && t.stats.VisibleCount > 0 {
+		low, ok := r.lowestQueued(s, t)
+		if !ok {
+			return 0, false
+		}
+		pos = low
+	} else if t.stats.VisibleCount > 0 {
 		kv, found, ok := r.first(t.bySeq())
 		if !ok {
 			return 0, false
@@ -2180,6 +2231,38 @@ func (r *streamRun) lowestPos(s *runStream, t *runTenant) (uint64, bool) {
 		pos = min(pos, ev.Pos)
 	}
 	return pos, true
+}
+
+// lowestQueued returns the lowest position of the events of t, a tenant of
+// the Queue s, that the Queue holds: the first of its events that are not
+// settled by sequence number.
+func (r *streamRun) lowestQueued(s *runStream, t *runTenant) (uint64, bool) {
+	c, ok := r.consumerOf(uint64(s.id), s.id)
+	if !ok {
+		return 0, false
+	}
+	if c == nil {
+		r.err = fmt.Errorf("queue %d has no definition of a queue in the catalog of the request", s.id)
+		return 0, false
+	}
+	ct, ok := r.ctenant(c, t.tenant)
+	if !ok {
+		return 0, false
+	}
+	kv, found, ok := r.first(ct.unsettled(keyspace.BandInStream))
+	if !ok {
+		return 0, false
+	}
+	if !found {
+		r.err = fmt.Errorf("queue %d has a tenant with %d events and no event that is not settled", s.id, t.stats.VisibleCount)
+		return 0, false
+	}
+	u, err := keyspace.DecodeConsumerUnsettled(kv.Value)
+	if err != nil {
+		r.err = fmt.Errorf("queue %d: %w", s.id, err)
+		return 0, false
+	}
+	return u.Pos, true
 }
 
 // noStreamRun is the run of a request with no StreamOps. It writes nothing.
@@ -2245,11 +2328,13 @@ func (c *streamCache) prepare(ops []commitrequest.StreamOp, loads *streamLoads, 
 		case commitrequest.ConsumerBackfill:
 			r.backfill(op)
 		case commitrequest.ConsumerRedrive:
-			r.redrive(op)
+			err = r.redrive(op)
 		case commitrequest.ConsumerDeleteDLQ:
 			r.deleteDLQ(op)
 		case commitrequest.ConsumerSeek:
 			err = r.seek(op)
+		case commitrequest.ConsumerInsertDLQ:
+			err = r.insertDLQ(op)
 		}
 		if err != nil {
 			return nil, err

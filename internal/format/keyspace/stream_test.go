@@ -414,8 +414,8 @@ func TestTheStreamValuesRefuseBrokenBytes(t *testing.T) {
 		"by visible_at": {overlong(36, 0), func(b []byte) error { _, err := keyspace.DecodeStreamByVisibleAtValue(b); return err }},
 		"scheduled":     {append(make([]byte, 52), 0, 0x80, 0x00, 0), func(b []byte) error { _, err := keyspace.DecodeStreamScheduled(b); return err }},
 		"pending":       {overlong(36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), func(b []byte) error { _, err := keyspace.DecodeConsumerPending(b); return err }},
-		"inflight":      {overlong(36, append(make([]byte, 42), 0)...), func(b []byte) error { _, err := keyspace.DecodeConsumerInflight(b); return err }},
-		"dead letter":   {overlong(36, append(make([]byte, 17), byte(keyspace.DeadLetterTerm), 0)...), func(b []byte) error { _, err := keyspace.DecodeConsumerDeadLetter(b); return err }},
+		"inflight":      {overlong(36, append(make([]byte, 1+10*8+1), 0)...), func(b []byte) error { _, err := keyspace.DecodeConsumerInflight(b); return err }},
+		"dead letter":   {overlong(36, append(make([]byte, 25), byte(keyspace.DeadLetterTerm), 0)...), func(b []byte) error { _, err := keyspace.DecodeConsumerDeadLetter(b); return err }},
 	}
 	for name, c := range overlongCases {
 		if c.decode(c.raw) == nil {

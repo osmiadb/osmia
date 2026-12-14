@@ -374,7 +374,7 @@ names {
 names {
   name: "cap_blocks_redelivery"
   port: PORT_DEFECT
-  description: "A redelivery counts against the in-flight limit of a Consumer on a shard and against `max_inflight_per_tenant`, as a first delivery does, so the deliveries stop when every place waits for a redelivery"
+  description: "The delivery of an event that waits for a redelivery or is deferred waits while its tenant is at `max_inflight_per_tenant`, as a first delivery does, so the deliveries stop when every place of the tenant waits for a redelivery"
 }
 names {
   name: "consumer_drops_expired_delivery"

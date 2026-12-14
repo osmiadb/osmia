@@ -1,6 +1,7 @@
 package adjudicator
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strings"
@@ -133,7 +134,7 @@ func TestTheEntryOfASettlementOfARedrivenEventWritesAtMostItsBound(t *testing.T)
 // backfill skips within their bounds.
 func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
 	c := testConsumer(10, 1)
-	c.Start, c.MaxInflightPerTenant = ConsumerStartEarliest, 5000
+	c.Start, c.MaxInflightPerTenant, c.MaxInflight = ConsumerStartEarliest, 5000, 5000
 	e := newConsumerEnv(newTestSet().add(c, "#"))
 	var ops []commitrequest.StreamOp
 	n := commitrequest.MaxSeekEvents + 20
@@ -154,7 +155,7 @@ func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
 	seek := seekOf(c, longTenant, commitrequest.SeekEarliest, 0, 0)
 	checkBound(t, e, "a SEEK that starts a backfill", seek.MaxWrites, seek)
 	st := e.checkConsumer(t, c)
-	if len(st.seeking) != 1 || st.meta.ShardInflightCount != 0 {
+	if len(st.seeking) != 1 || st.meta.ShardInProcessCount != 0 {
 		t.Fatalf("after the SEEK the counts are %+v with %d backfills, want none in process and a backfill", st.meta, len(st.seeking))
 	}
 	redrive := e.redriveOf(t, c, ds[n-1], ds[n-2])
@@ -177,9 +178,10 @@ func TestTheEntryOfASeekWritesAtMostItsBound(t *testing.T) {
 // on each path of its decision, with the largest events: an ACK that
 // releases an ordering key, a NAK that writes the record again with a new
 // deadline, a NAK at max_deliver that keeps the reason of the NAK before,
-// and the TERMs that start the DLQ of a tenant and that move its lowest
-// held position. On a 'WORKQUEUE' Stream, the events leave the Stream, and
-// the oldest event and the lowest position of the tenant move.
+// an EXTEND that writes the record with a new deadline and not the counts
+// of the tenant, and the TERMs that start the DLQ of a tenant and that move
+// its lowest held position. On a 'WORKQUEUE' Stream, the events leave the
+// Stream, and the oldest event and the lowest position of the tenant move.
 func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 	for _, workQueue := range []bool{false, true} {
 		c := testConsumer(10, 1)
@@ -197,7 +199,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 		if len(ds) != 4 {
 			t.Fatalf("got %d deliveries, want 4", len(ds))
 		}
-		settle := func(name string, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) {
+		settle := func(name string, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) logentry.LSN {
 			t.Helper()
 			r, err := keyspace.DecodeReceipt(d.Receipt)
 			if err != nil {
@@ -215,6 +217,7 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 			if got := entryWrites(t, e.j, ans.LSN); got > bound {
 				t.Errorf("workQueue %t: %s writes %d bytes, over its bound of %d", workQueue, name, got, bound)
 			}
+			return ans.LSN
 		}
 		settle("the first TERM of the tenant", ds[1], commitrequest.SettleTerm, longReason)
 		settle("a TERM of a lower position than the DLQ holds", ds[0], commitrequest.SettleTerm, longReason)
@@ -224,6 +227,16 @@ func TestTheEntryOfASettlementWritesAtMostItsBound(t *testing.T) {
 			t.Fatalf("got %+v, want the second delivery of the event of the NAK", again)
 		}
 		settle("a NAK at max_deliver", again[0], commitrequest.SettleNak, "")
+		lsn := settle("an EXTEND", ds[3], commitrequest.SettleExtend, "")
+		stats, err := keyspace.ConsumerTenantStatsKey(c.ID, keyspace.ForTenant(testTenantType, longTenant))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range e.j.entry(t, lsn).Mutations {
+			if p, ok := m.(logentry.TablePut); ok && bytes.Equal(p.Key, stats) {
+				t.Errorf("workQueue %t: the EXTEND writes the counts of the tenant, which it does not change", workQueue)
+			}
+		}
 		settle("an ACK of the oldest event", ds[3], commitrequest.SettleAck, "")
 		e.checkConsumer(t, c)
 	}
@@ -256,13 +269,14 @@ func TestTheEntryOfACancelWritesAtMostItsBound(t *testing.T) {
 // keeps their reasons and moves the key of the oldest event of the tenant,
 // and a deletion of the rest, which moves the lowest held position and
 // deletes positions that nothing else holds. On a 'LIMITS' Stream, max_age
-// deleted the events from the Stream before.
+// deleted the events from the Stream before, or the Stream still has them:
+// the REDRIVE then releases the lowest held position for each event.
 func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
-	for _, workQueue := range []bool{false, true} {
+	for _, x := range []struct{ workQueue, expire bool }{{false, true}, {false, false}, {true, false}} {
 		c := testConsumer(10, 1)
 		c.Start = ConsumerStartEarliest
 		set := newTestSet()
-		set.workQueue[1] = workQueue
+		set.workQueue[1] = x.workQueue
 		e := newConsumerEnv(set.add(c, "#"))
 		var ops []commitrequest.StreamOp
 		for i := range 6 {
@@ -285,7 +299,7 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 				Action: commitrequest.SettleTerm, HasReason: true, Reason: longReason,
 			})
 		}
-		if !workQueue {
+		if x.expire {
 			e.clk.add(time.Hour)
 			e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
 		}
@@ -297,14 +311,59 @@ func TestTheEntryOfADLQOperationWritesAtMostItsBound(t *testing.T) {
 			}
 			ans := e.mustCommit(t, op.(commitrequest.StreamOp))
 			if got := entryWrites(t, e.j, ans.LSN); got > bound {
-				t.Errorf("workQueue %t: %s writes %d bytes, over its bound of %d", workQueue, name, got, bound)
+				t.Errorf("%+v: %s writes %d bytes, over its bound of %d", x, name, got, bound)
 			}
 		}
 		check("a REDRIVE of the two oldest events", e.redriveOf(t, c, ds[0], ds[1]))
 		check("a deletion of the other events", e.deleteOf(t, c, ds[2], ds[3], ds[4], ds[5]))
 		st := e.checkConsumer(t, c)
 		if st.meta.ShardDLQCount != 0 || st.meta.RedrivenCount != 2 {
-			t.Fatalf("workQueue %t: the counts are %+v, want an empty DLQ and 2 redriven", workQueue, st.meta)
+			t.Fatalf("%+v: the counts are %+v, want an empty DLQ and 2 redriven", x, st.meta)
 		}
 	}
+}
+
+// The entry of a DEFER writes at most what MaxWrites counts for it: a DEFER
+// that writes the record again with its new state and moves the key of the
+// earliest waiting event of the tenant, and a DEFER at max_defer, which
+// moves the event to the DLQ. The settlements of a Queue also take their
+// events out of the counts of the Queue, within the same bounds.
+func TestTheEntryOfADeferAndOfASettlementOfAQueueWritesAtMostItsBound(t *testing.T) {
+	c := testConsumer(10, 1)
+	c.Start, c.MaxDefer = ConsumerStartEarliest, 1
+	q := testQueue(5, commitrequest.StreamLimits{HasMaxSize: true, MaxSize: 1 << 20})
+	e := newConsumerEnv(newTestSet().add(c, "#").add(q, "#"))
+	var ops []commitrequest.StreamOp
+	for i := range 2 {
+		ops = append(ops, e.event(1, longTenant, longType, longKey(byte('a'+i))))
+		ev := e.queueEvent(q, longTenant)
+		ev.Event.Type, ev.Event.HasOrderingKey, ev.Event.OrderingKey = longType, true, longKey(byte('a'+i))
+		ops = append(ops, ev)
+	}
+	e.mustCommit(t, ops...)
+	e.run(t, commitrequest.ConsumerBackfill{Stream: 1, Consumer: c.ID})
+	settle := func(name string, c Consumer, d commitrequest.Delivery, action commitrequest.SettleAction, reason string) {
+		t.Helper()
+		op := settleOf(t, c, d, action, reason)
+		op.HasDelay, op.DelayMicros = action == commitrequest.SettleNak || action == commitrequest.SettleDefer, time.Second.Microseconds()
+		checkBound(t, e, name, func() (int, error) { return op.MaxWrites(false) }, op)
+	}
+	ds := e.deliver(t, c, 2)
+	settle("a DEFER that writes the record again", c, ds[0], commitrequest.SettleDefer, longReason)
+	e.clk.add(time.Second)
+	again := e.deliver(t, c, 1)
+	if len(again) != 1 || again[0].DeferCount != 1 {
+		t.Fatalf("got %+v, want the delivery after the DEFER", again)
+	}
+	settle("a DEFER at max_defer", c, again[0], commitrequest.SettleDefer, "")
+	qs := e.deliver(t, q, 2)
+	if len(qs) != 2 {
+		t.Fatalf("got %d deliveries of the queue, want 2", len(qs))
+	}
+	settle("an ACK of an event of a queue", q, qs[0], commitrequest.SettleAck, "")
+	settle("a TERM of an event of a queue", q, qs[1], commitrequest.SettleTerm, longReason)
+	redrive := e.redriveOf(t, q, qs[1])
+	checkBound(t, e, "a REDRIVE of a queue", redrive.MaxWrites, redrive)
+	e.checkConsumer(t, c)
+	e.checkConsumer(t, q)
 }

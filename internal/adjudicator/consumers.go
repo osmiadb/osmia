@@ -3934,9 +3934,10 @@ func (t *runCTenant) atBand(b keyspace.ConsumerBand, key []byte) []byte {
 // ordering key no event in process holds, with its band. It scans the two
 // bands together in the order of the places, from the place of start, and
 // stops at the first event with a later place than bound when bound is not
-// nil. While the SEEK of t gives events in later entries, an event of the
-// band in the Stream after the cursor of its backfill waits for them: the
-// scan of that band stops there (seekGate). nextSkip is the cursor of the
+// nil. While the SEEK of t gives events in later entries, an event of
+// either band after the place of the cursor of its backfill waits for them:
+// the scan of each band stops there (seekGate), so that its cursor never
+// passes an event that waits. nextSkip is the cursor of the
 // scan, a key of the band in the Stream: every event of either band whose
 // place is before it has an ordering key that an event in process holds. A
 // scan that reached the keys of the decision pauses once it read one key,
@@ -3953,20 +3954,12 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 			continue
 		}
 		s := &bandScan{band: b, from: t.atBand(b, start)}
-		if b == keyspace.BandInStream {
-			s.gate = gate
+		if gate != nil {
+			s.gate = t.atBand(b, gate)
 		}
 		scans = append(scans, s)
 	}
-	// skip passes no event of the band in the Stream after the gate: such
-	// an event waits for the backfill, and is not held.
 	skip := start
-	capped := func() []byte {
-		if gate != nil && bytes.Compare(skip, gate) > 0 {
-			return append(bytes.Clone(gate), 0)
-		}
-		return skip
-	}
 	n := len(t.keys.PendingSpan(keyspace.BandInStream).Start)
 	newest := consumerDefect(defectOutOfOrder)
 	var found *commitrequest.KeyValue
@@ -4000,7 +3993,7 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 		}
 		if read && r.scanned >= r.c.cons.maxScan {
 			r.more = true
-			return 0, kv, capped(), scanPaused, true
+			return 0, kv, skip, scanPaused, true
 		}
 		r.scanned++
 		read = true
@@ -4030,17 +4023,17 @@ func (r *streamRun) unlockedHead(c *runConsumer, t *runCTenant, start []byte, bo
 	if found != nil {
 		return foundBand, *found, t.atBand(keyspace.BandInStream, found.Key), scanFound, true
 	}
-	return 0, kv, capped(), scanNone, true
+	return 0, kv, skip, scanNone, true
 }
 
-// seekGate returns the last key of the events of t, a tenant of c, that wait
-// for a delivery in the band in the Stream and that a delivery can take
-// while the SEEK of t gives events in later entries: the events at the place
-// of the cursor of its backfill or before it. The events after it, which
-// became visible or came back from the DLQ after the SEEK, have later
-// places, and wait until the backfill ends, so that the tenant and each
-// ordering key deliver in the order of the places. It returns nil when t
-// has no such backfill.
+// seekGate returns, as a key of the band in the Stream, the last place of
+// the events of t, a tenant of c, that wait for a delivery in either band
+// and that a delivery can take while the SEEK of t gives events in later
+// entries: the events at the place of the cursor of its backfill or before
+// it. The events after it, which became visible or came back from the DLQ
+// after the SEEK, have later places, and wait until the backfill ends, so
+// that the tenant and each ordering key deliver in the order of the places.
+// It returns nil when t has no such backfill.
 func seekGate(c *runConsumer, t *runCTenant) ([]byte, error) {
 	if !t.stats.HasSeekBackfill {
 		return nil, nil

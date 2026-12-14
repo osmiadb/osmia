@@ -389,3 +389,142 @@ func TestManyTenantsWithTwoDueWaitingEventsTakeTurns(t *testing.T) {
 	}
 	e.checkConsumer(t, c)
 }
+
+// redrivenAfterASeek gives the tenant "a" of the Consumer c of e the events
+// keyed, which leave the Stream in its DLQ, and then the events rest, which
+// its deliveries settle. A SEEK TO EARLIEST of the tenant gives the events
+// of rest in later entries, and a REDRIVE after it moves the events keyed
+// back, out of the Stream, at places after every event that the SEEK gives.
+// It returns the deliveries of the events keyed.
+func redrivenAfterASeek(t *testing.T, e *consumerEnv, c Consumer, keyed, rest []commitrequest.StreamOp) []commitrequest.Delivery {
+	t.Helper()
+	e.mustCommit(t, keyed...)
+	var dlq []commitrequest.Delivery
+	for range 2 * len(keyed) {
+		ds := e.deliver(t, c, len(keyed))
+		e.settleAll(t, c, commitrequest.SettleTerm, ds...)
+		if dlq = append(dlq, ds...); len(dlq) == len(keyed) {
+			break
+		}
+	}
+	if !slices.Equal(ids(dlq), emitIDs(keyed...)) {
+		t.Fatalf("%d events moved to the DLQ, want the %d events keyed in order", len(dlq), len(keyed))
+	}
+	e.clk.add(time.Hour)
+	e.commitMany(t, rest)
+	if ds := e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents); len(ds) != len(rest) {
+		t.Fatalf("got %d deliveries, want %d", len(ds), len(rest))
+	} else {
+		e.settleAll(t, c, commitrequest.SettleAck, ds...)
+	}
+	e.mustCommit(t, commitrequest.StreamExpire{Stream: 1, MaxAgeMicros: time.Minute.Microseconds()})
+	e.mustCommit(t, seekOf(c, "a", commitrequest.SeekEarliest, 0, 0))
+	if st := e.checkConsumer(t, c); len(st.seeking) != 1 {
+		t.Fatal("the SEEK gave every event in its entry, and the test needs a backfill")
+	}
+	return dlq
+}
+
+// While the SEEK of a tenant gives events in later entries, an event that a
+// REDRIVE after the SEEK moves back out of the Stream waits for them, as an
+// event that becomes visible after the SEEK does: the tenant delivers in the
+// order of the places across both bands, and the redriven event does not
+// make the scan pass the newer event. A last step of the backfill that gives
+// no event, because the filter of the Consumer no longer matches the rest of
+// the events, ends the backfill, and the tenant delivers the newer event and
+// then the redriven one, in ring mode and when the scheduler walks the
+// tenants.
+func TestARedriveOutOfTheStreamWaitsForTheBackfillOfASeek(t *testing.T) {
+	for _, walking := range []bool{false, true} {
+		t.Run(fmt.Sprintf("walking=%t", walking), func(t *testing.T) {
+			c := testConsumer(10, 1)
+			c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
+			c.AckWaitMicros = (2 * time.Hour).Microseconds()
+			e := newConsumerEnv(newTestSet().add(c, "#"))
+			var rest []commitrequest.StreamOp
+			for i := range commitrequest.MaxSeekEvents + 5 {
+				typ := "e"
+				if i >= commitrequest.MaxSeekEvents {
+					typ = "x"
+				}
+				rest = append(rest, e.event(1, "a", typ, ""))
+			}
+			dlq := redrivenAfterASeek(t, e, c, []commitrequest.StreamOp{e.event(1, "a", "e", "")}, rest)
+			set := newTestSet().add(c, "e")
+			set.catalog = e.set.catalog
+			e.changeCatalog(t, set)
+			e.clk.add(time.Second)
+			newer := e.event(1, "a", "e", "")
+			e.mustCommit(t, newer)
+			e.clk.add(time.Second)
+			e.mustCommit(t, e.redriveOf(t, c, dlq...))
+			if walking {
+				cs := &e.a.streams.cons
+				cs.overflowed(cs.scheds[c.ID])
+			}
+			first := e.deliverAll(t, c, commitrequest.MaxSeekEvents+2, commitrequest.MaxDeliveredEvents)
+			if want := emitIDs(rest[:commitrequest.MaxSeekEvents]...); !slices.Equal(ids(first), want) {
+				t.Fatalf("before the end of the backfill the tenant gave %x, want the %d events of the entry of the SEEK", ids(first), len(want))
+			}
+			e.settleAll(t, c, commitrequest.SettleAck, first...)
+			e.backfillAll(t, c)
+			if st := e.checkConsumer(t, c); len(st.seeking) != 0 {
+				t.Fatal("the backfill of the SEEK did not end")
+			}
+			got := e.deliverAll(t, c, 4, commitrequest.MaxDeliveredEvents)
+			if want := [][16]byte{newer.Event.EventID, dlq[0].EventID}; !slices.Equal(ids(got), want) {
+				t.Fatalf("after the end of the backfill the tenant gave %x, want the newer event and then the redriven one %x", ids(got), want)
+			}
+			e.checkConsumer(t, c)
+		})
+	}
+}
+
+// While the SEEK of a tenant gives events in later entries, more events out
+// of the Stream after the cursor of its backfill than the keys of a
+// decision, behind an ordering key that an event in delivery holds, do not
+// keep the decisions busy: the tenant delivers the events of the SEEK, and
+// then the decisions end with no more work, in ring mode and when the
+// scheduler walks the tenants. The test lowers the keys of a decision.
+func TestHeldEventsOutOfTheStreamAfterASeekDoNotKeepTheDecisionsBusy(t *testing.T) {
+	for _, walking := range []bool{false, true} {
+		t.Run(fmt.Sprintf("walking=%t", walking), func(t *testing.T) {
+			c := testConsumer(10, 1)
+			c.MaxInflightPerTenant, c.MaxInflight = 5000, 5000
+			c.AckWaitMicros = (2 * time.Hour).Microseconds()
+			e := newConsumerEnv(newTestSet().add(c, "#"))
+			var keyed []commitrequest.StreamOp
+			for range 10 {
+				keyed = append(keyed, e.event(1, "a", "e", "k"))
+			}
+			rest := []commitrequest.StreamOp{e.event(1, "a", "e", "k")}
+			for range commitrequest.MaxSeekEvents + 10 {
+				rest = append(rest, e.event(1, "a", "e", ""))
+			}
+			dlq := redrivenAfterASeek(t, e, c, keyed, rest)
+			e.clk.add(time.Second)
+			e.mustCommit(t, e.redriveOf(t, c, dlq...))
+			cs := &e.a.streams.cons
+			if walking {
+				cs.overflowed(cs.scheds[c.ID])
+			}
+			cs.maxScan = 4
+			var got []commitrequest.Delivery
+			more := true
+			for range 4 * commitrequest.MaxSeekEvents {
+				ans := e.mustCommit(t, commitrequest.ConsumerDeliver{Stream: 1, Consumer: c.ID, Max: 10})
+				got = append(got, ans.Deliveries...)
+				if more = ans.More; !more {
+					break
+				}
+			}
+			if more {
+				t.Fatalf("the decisions still have more work after %d deliveries", len(got))
+			}
+			if want := emitIDs(rest[:commitrequest.MaxSeekEvents]...); !slices.Equal(ids(got), want) {
+				t.Fatalf("before the end of the backfill the tenant gave %x, want the %d events of the entry of the SEEK", ids(got), len(want))
+			}
+			e.checkConsumer(t, c)
+		})
+	}
+}
